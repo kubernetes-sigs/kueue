@@ -38,6 +38,7 @@ type cohortMetricPoint struct {
 	flavorResource  resources.FlavorResource
 	quotaQty        resources.Amount
 	reservationsQty resources.Amount
+	lendableQty     resources.Amount
 }
 
 func (c *Cache) RecordCohortMetrics(log logr.Logger, cohortName kueue.CohortReference) {
@@ -85,27 +86,37 @@ func (c *Cache) collectCohortMetricPoints(cohortName kueue.CohortReference, simu
 		return nil
 	}
 
-	// Memoize subtree reservation totals across the ancestor walk so each subtree is
-	// aggregated once per call instead of being recomputed from each ancestor.
+	// Memoize subtree reservation and lendable totals across the ancestor walk so
+	// each subtree is aggregated once per call instead of being recomputed from
+	// each ancestor.
 	reservationMemo := newSubtreeReservationMemo()
+	lendableMemo := newActiveSubtreeResourcesMemo(nil)
 	chSubtreeReservations := reservationMemo.total(ch)
+	if simulateRemoval {
+		lendableMemo = newActiveSubtreeResourcesMemo(ch)
+	}
 
 	var points []cohortMetricPoint
 	for ancestor := range ch.PathSelfToRoot() {
 		ancestorSubtreeQuota := ancestor.resourceNode.SubtreeQuota
 		ancestorSubtreeReservations := reservationMemo.total(ancestor)
+		var ancestorSubtreeLendable resources.FlavorResourceQuantities
+		if features.Enabled(features.MetricsForCohorts) {
+			ancestorSubtreeLendable = lendableMemo.lendable(ancestor)
+		}
 
 		if simulateRemoval {
 			ancestorSubtreeQuota = ancestorSubtreeQuota.Sub(ch.resourceNode.SubtreeQuota)
 			ancestorSubtreeReservations = ancestorSubtreeReservations.Sub(chSubtreeReservations)
 		}
 
-		for fr := range flavorResourceKeys(ancestorSubtreeQuota, ancestorSubtreeReservations) {
+		for fr := range flavorResourceKeys(ancestorSubtreeQuota, ancestorSubtreeReservations, ancestorSubtreeLendable) {
 			points = append(points, cohortMetricPoint{
 				cohortName:      ancestor.Name,
 				flavorResource:  fr,
 				quotaQty:        ancestorSubtreeQuota[fr],
 				reservationsQty: ancestorSubtreeReservations[fr],
+				lendableQty:     ancestorSubtreeLendable[fr],
 			})
 		}
 	}
@@ -116,10 +127,11 @@ func (c *Cache) withCohortLogger(log logr.Logger, cohortName kueue.CohortReferen
 	return log.WithValues("cohort", klog.KRef("", string(cohortName)))
 }
 
-func flavorResourceKeys(quota, reservations resources.FlavorResourceQuantities) sets.Set[resources.FlavorResource] {
+func flavorResourceKeys(quota, reservations, lendable resources.FlavorResourceQuantities) sets.Set[resources.FlavorResource] {
 	keys := sets.New[resources.FlavorResource]()
 	keys.Insert(slices.Collect(maps.Keys(quota))...)
 	keys.Insert(slices.Collect(maps.Keys(reservations))...)
+	keys.Insert(slices.Collect(maps.Keys(lendable))...)
 	return keys
 }
 
@@ -141,6 +153,18 @@ func (c *Cache) applyCohortMetricPoint(p cohortMetricPoint) {
 			p.reservationsQty.AsApproximateFloat64(resource),
 			c.customLabels.CohortGet(p.cohortName), c.roleTracker,
 		)
+	}
+
+	if features.Enabled(features.MetricsForCohorts) {
+		if p.lendableQty.CmpInt64(0) <= 0 {
+			metrics.ClearCohortLendableResources(p.cohortName, flavor, resource)
+		} else {
+			metrics.ReportCohortLendableResources(
+				p.cohortName, flavor, resource,
+				p.lendableQty.AsApproximateFloat64(resource),
+				c.customLabels.CohortGet(p.cohortName), c.roleTracker,
+			)
+		}
 	}
 }
 
@@ -172,6 +196,66 @@ func (m subtreeReservationMemo) total(ch *cohort) resources.FlavorResourceQuanti
 
 	m.cache[ch] = total
 	return total
+}
+
+type activeSubtreeResourcesMemo struct {
+	cache    map[*cohort]resourceNode
+	excluded *cohort
+}
+
+func newActiveSubtreeResourcesMemo(excluded *cohort) activeSubtreeResourcesMemo {
+	return activeSubtreeResourcesMemo{
+		cache:    make(map[*cohort]resourceNode),
+		excluded: excluded,
+	}
+}
+
+func (m activeSubtreeResourcesMemo) total(ch *cohort) resourceNode {
+	if ch == m.excluded {
+		return resourceNode{}
+	}
+	if cached, found := m.cache[ch]; found {
+		return cached
+	}
+
+	total := resourceNode{
+		Quotas:       ch.resourceNode.Quotas,
+		SubtreeQuota: make(resources.FlavorResourceQuantities, len(ch.resourceNode.SubtreeQuota)),
+		Usage:        make(resources.FlavorResourceQuantities),
+	}
+	for fr := range ch.resourceNode.SubtreeQuota {
+		total.SubtreeQuota[fr] = resources.NewAmount(0)
+	}
+	for fr, quota := range ch.resourceNode.Quotas {
+		total.SubtreeQuota[fr] = quota.Nominal
+	}
+
+	for _, cq := range ch.ChildCQs() {
+		parent := total
+		if !cq.Active() {
+			// Discard lending capacity, but retain shared reservations using the CQ's original local quota.
+			parent.SubtreeQuota = make(resources.FlavorResourceQuantities)
+		}
+		accumulateResourceNode(parent, cq.resourceNode)
+	}
+
+	for _, child := range ch.ChildCohorts() {
+		accumulateResourceNode(total, m.total(child))
+	}
+
+	m.cache[ch] = total
+	return total
+}
+
+// lendable returns the cohort's remaining quota in its subtree, excluding
+// inactive ClusterQueues as lenders at every depth.
+func (m activeSubtreeResourcesMemo) lendable(ch *cohort) resources.FlavorResourceQuantities {
+	subtree := m.total(ch)
+	lendable := make(resources.FlavorResourceQuantities, len(subtree.SubtreeQuota))
+	for fr, quota := range subtree.SubtreeQuota {
+		lendable[fr] = resources.MaxAmount(resources.NewAmount(0), quota.Sub(subtree.Usage[fr]))
+	}
+	return lendable
 }
 
 func accumulateReservations(total, usage resources.FlavorResourceQuantities) {
