@@ -2001,6 +2001,8 @@ func EquivalentToWorkload(ctx context.Context, c client.Client, job GenericJob, 
 	}
 	if !features.Enabled(features.TopologyAwareScheduling) || admittedWithoutTAS(wl) {
 		opts = append(opts, equality.WithIgnoreTopologyRequest())
+	} else if PrebuiltWorkloadNameFor(job.Object()) != "" && !features.Enabled(features.TASWithStrictPrebuiltWorkloadEquivalence) {
+		opts = append(opts, equality.WithIgnoreTopologyIndexLabels())
 	}
 	if optJob, ok := job.(JobWithCustomEquivalenceOptions); ok {
 		opts = append(opts, optJob.CustomEquivalenceOptions(ctx, c, wl)...)
