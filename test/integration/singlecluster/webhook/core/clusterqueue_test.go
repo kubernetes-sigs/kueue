@@ -28,6 +28,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	kueue "sigs.k8s.io/kueue/apis/kueue/v1beta2"
@@ -265,9 +266,6 @@ var _ = ginkgo.Describe("ClusterQueue Webhook", func() {
 					ResourceGroup(*utiltestingapi.MakeFlavorQuotas("x86").Resource(corev1.ResourceCPU, "-1").Obj()).
 					Obj(),
 				utiltesting.BeForbiddenError()),
-			ginkgo.Entry("Should have at least one flavor",
-				utiltestingapi.MakeClusterQueue("cluster-queue").ResourceGroup().Obj(),
-				utiltesting.BeInvalidError()),
 			ginkgo.Entry("Should have at least one resource",
 				utiltestingapi.MakeClusterQueue("cluster-queue").
 					ResourceGroup(*utiltestingapi.MakeFlavorQuotas("foo").Obj()).
@@ -433,6 +431,27 @@ var _ = ginkgo.Describe("ClusterQueue Webhook", func() {
 							Obj(),
 					).
 					Obj(),
+				gomega.Succeed()),
+			ginkgo.Entry("Should allow to create clusterQueue with a resource group with empty flavors",
+				&kueue.ClusterQueue{
+					Name: "cluster-queue",
+					Spec: kueue.ClusterQueueSpec{
+						ResourceGroups: []kueue.ResourceGroup{
+							{
+								CoveredResources: []corev1.ResourceName{corev1.ResourceCPU},
+								Flavors:          []kueue.FlavorQuotas{},
+							},
+						},
+					},
+				},
+				gomega.Succeed()),
+			ginkgo.Entry("Should allow to create clusterQueue with no resource groups",
+				&kueue.ClusterQueue{
+					Name: "cluster-queue",
+					Spec: kueue.ClusterQueueSpec{
+						ResourceGroups: nil,
+					},
+				},
 				gomega.Succeed()),
 			ginkgo.Entry("Should forbid to create clusterQueue with resources in a flavor in different order",
 				&kueue.ClusterQueue{
@@ -608,6 +627,41 @@ var _ = ginkgo.Describe("ClusterQueue Webhook", func() {
 					FairWeight(resource.MustParse("-1")).
 					Obj(),
 				utiltesting.BeForbiddenError()),
+		)
+
+		ginkgo.DescribeTable("Validate ClusterQueue resourceGroup flavors wire representation on creation",
+			func(resourceGroup map[string]any) {
+				cq := &unstructured.Unstructured{
+					Object: map[string]any{
+						"apiVersion": kueue.SchemeGroupVersion.String(),
+						"kind":       "ClusterQueue",
+						"metadata": map[string]any{
+							"name": "cluster-queue",
+						},
+						"spec": map[string]any{
+							"resourceGroups": []any{resourceGroup},
+						},
+					},
+				}
+				gomega.Expect(k8sClient.Create(ctx, cq)).To(gomega.Succeed())
+				defer func() {
+					behavioral.ExpectObjectToBeDeleted(ctx, k8sClient, utiltestingapi.MakeClusterQueue("cluster-queue").Obj(), true)
+				}()
+			},
+			ginkgo.Entry("Should allow explicit empty flavors list",
+				map[string]any{
+					"coveredResources": []any{string(corev1.ResourceCPU)},
+					"flavors":          []any{},
+				}),
+			ginkgo.Entry("Should allow omitted flavors field",
+				map[string]any{
+					"coveredResources": []any{string(corev1.ResourceCPU)},
+				}),
+			ginkgo.Entry("Should allow null flavors field",
+				map[string]any{
+					"coveredResources": []any{string(corev1.ResourceCPU)},
+					"flavors":          nil,
+				}),
 		)
 	})
 

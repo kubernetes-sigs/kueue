@@ -3560,6 +3560,12 @@ func TestClusterQueuesUsingAdmissionChecks(t *testing.T) {
 }
 
 func TestClusterQueueReadiness(t *testing.T) {
+	emptyResourceGroup := kueue.ResourceGroup{
+		CoveredResources: []corev1.ResourceName{corev1.ResourceCPU},
+		Flavors:          []kueue.FlavorQuotas{},
+	}
+	emptyQueue := utiltestingapi.MakeClusterQueue("queue1").Obj()
+	emptyQueue.Spec.ResourceGroups = []kueue.ResourceGroup{emptyResourceGroup}
 	baseFlavor := utiltestingapi.MakeResourceFlavor("flavor1").Obj()
 	baseCheck := utiltestingapi.MakeAdmissionCheck("check1").Active(metav1.ConditionTrue).Obj()
 	baseQueue := utiltestingapi.MakeClusterQueue("queue1").
@@ -3568,6 +3574,11 @@ func TestClusterQueueReadiness(t *testing.T) {
 				Resource(corev1.ResourceCPU, "10", "10").Obj()).
 		AdmissionChecks(kueue.AdmissionCheckReference(baseCheck.Name)).
 		Obj()
+	mixedQueue := baseQueue.DeepCopy()
+	mixedQueue.Spec.ResourceGroups = append(mixedQueue.Spec.ResourceGroups, kueue.ResourceGroup{
+		CoveredResources: []corev1.ResourceName{corev1.ResourceMemory},
+		Flavors:          []kueue.FlavorQuotas{},
+	})
 
 	cases := map[string]struct {
 		clusterQueues    []*kueue.ClusterQueue
@@ -3646,6 +3657,30 @@ func TestClusterQueueReadiness(t *testing.T) {
 			wantStatus:       metav1.ConditionFalse,
 			wantReason:       "Stopped",
 			wantMessage:      "Can't admit new workloads: is stopped.",
+		},
+		"empty resource group flavors": {
+			clusterQueues:    []*kueue.ClusterQueue{emptyQueue},
+			clusterQueueName: "queue1",
+			wantStatus:       metav1.ConditionFalse,
+			wantReason:       "EmptyResourceGroup",
+			wantMessage:      "Can't admit new workloads: has at least one resource group with no flavors.",
+		},
+		"no resource groups": {
+			clusterQueues:    []*kueue.ClusterQueue{utiltestingapi.MakeClusterQueue("queue1").Obj()},
+			clusterQueueName: "queue1",
+			wantStatus:       metav1.ConditionTrue,
+			wantReason:       "Ready",
+			wantMessage:      "Can admit new workloads",
+			wantActive:       true,
+		},
+		"mixed resource groups with empty flavors": {
+			clusterQueues:    []*kueue.ClusterQueue{mixedQueue},
+			resourceFlavors:  []*kueue.ResourceFlavor{baseFlavor},
+			admissionChecks:  []*kueue.AdmissionCheck{baseCheck},
+			clusterQueueName: "queue1",
+			wantStatus:       metav1.ConditionFalse,
+			wantReason:       "EmptyResourceGroup",
+			wantMessage:      "Can't admit new workloads: has at least one resource group with no flavors.",
 		},
 	}
 

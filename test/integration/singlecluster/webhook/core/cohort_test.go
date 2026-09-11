@@ -27,6 +27,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	kueue "sigs.k8s.io/kueue/apis/kueue/v1beta2"
@@ -61,9 +62,19 @@ var _ = ginkgo.Describe("Cohort Webhook", func() {
 			ginkgo.Entry("Should reject invalid parent name",
 				utiltestingapi.MakeCohort("cohort").Parent("@prod").Obj(),
 				utiltesting.BeInvalidError()),
-			ginkgo.Entry("ResourceGroup should have at least one flavor",
+			ginkgo.Entry("ResourceGroup should have at least one covered resource",
 				utiltestingapi.MakeCohort("cohort").ResourceGroup().Obj(),
 				utiltesting.BeInvalidError()),
+			ginkgo.Entry("Should allow resource group with covered resources and empty flavors",
+				func() *kueue.Cohort {
+					cohort := utiltestingapi.MakeCohort("cohort").Obj()
+					cohort.Spec.ResourceGroups = []kueue.ResourceGroup{{
+						CoveredResources: []corev1.ResourceName{corev1.ResourceCPU},
+						Flavors:          []kueue.FlavorQuotas{},
+					}}
+					return cohort
+				}(),
+				gomega.Succeed()),
 			ginkgo.Entry("FlavorQuota should have at least one resource",
 				utiltestingapi.MakeCohort("cohort").
 					ResourceGroup(*utiltestingapi.MakeFlavorQuotas("foo").Obj()).
@@ -341,6 +352,41 @@ var _ = ginkgo.Describe("Cohort Webhook", func() {
 				// 10^-10
 				utiltestingapi.MakeCohort("cohort").FairWeight(resource.MustParse("0.0000000001")).Obj(),
 				utiltesting.BeForbiddenError()),
+		)
+
+		ginkgo.DescribeTable("Validate Cohort resourceGroup flavors wire representation on creation",
+			func(resourceGroup map[string]any) {
+				cohort := &unstructured.Unstructured{
+					Object: map[string]any{
+						"apiVersion": kueue.SchemeGroupVersion.String(),
+						"kind":       "Cohort",
+						"metadata": map[string]any{
+							"name": "cohort",
+						},
+						"spec": map[string]any{
+							"resourceGroups": []any{resourceGroup},
+						},
+					},
+				}
+				gomega.Expect(k8sClient.Create(ctx, cohort)).To(gomega.Succeed())
+				defer func() {
+					behavioral.ExpectObjectToBeDeleted(ctx, k8sClient, utiltestingapi.MakeCohort("cohort").Obj(), true)
+				}()
+			},
+			ginkgo.Entry("Should allow explicit empty flavors list",
+				map[string]any{
+					"coveredResources": []any{string(corev1.ResourceCPU)},
+					"flavors":          []any{},
+				}),
+			ginkgo.Entry("Should allow omitted flavors field",
+				map[string]any{
+					"coveredResources": []any{string(corev1.ResourceCPU)},
+				}),
+			ginkgo.Entry("Should allow null flavors field",
+				map[string]any{
+					"coveredResources": []any{string(corev1.ResourceCPU)},
+					"flavors":          nil,
+				}),
 		)
 	})
 

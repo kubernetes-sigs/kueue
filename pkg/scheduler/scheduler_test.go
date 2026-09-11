@@ -660,8 +660,30 @@ func TestSchedule(t *testing.T) {
 		*utiltestingapi.MakeLocalQueue("lq-a", "default").ClusterQueue("cq-a").Obj(),
 		*utiltestingapi.MakeLocalQueue("lq-b", "default").ClusterQueue("cq-b").Obj(),
 	}
+	mixedResourceGroupsQueue := utiltestingapi.MakeClusterQueue("mixed-resource-groups").
+		ResourceGroup(*utiltestingapi.MakeFlavorQuotas("default").Resource(corev1.ResourceCPU, "10").Obj()).
+		Obj()
+	mixedResourceGroupsQueue.Spec.ResourceGroups = append(mixedResourceGroupsQueue.Spec.ResourceGroups, kueue.ResourceGroup{
+		CoveredResources: []corev1.ResourceName{corev1.ResourceMemory},
+		Flavors:          []kueue.FlavorQuotas{},
+	})
 
 	cases := map[string]scheduleTestCase{
+		"CPU workload stays queued when another resource group has empty flavors": {
+			additionalClusterQueues: []kueue.ClusterQueue{*mixedResourceGroupsQueue},
+			additionalLocalQueues: []kueue.LocalQueue{
+				*utiltestingapi.MakeLocalQueue("mixed", "default").ClusterQueue("mixed-resource-groups").Obj(),
+			},
+			workloads: []kueue.Workload{
+				*utiltestingapi.MakeWorkload("cpu-only", "default").Queue("mixed").Request(corev1.ResourceCPU, "1").Obj(),
+			},
+			wantWorkloads: []kueue.Workload{
+				*utiltestingapi.MakeWorkload("cpu-only", "default").Queue("mixed").Request(corev1.ResourceCPU, "1").Obj(),
+			},
+			wantLeft: map[kueue.ClusterQueueReference][]workload.Reference{
+				"mixed-resource-groups": {"default/cpu-only"},
+			},
+		},
 		"use second flavor when the first has no preemption candidates; WhenCanPreempt: MayStopSearch": {
 			additionalClusterQueues: []kueue.ClusterQueue{
 				*utiltestingapi.MakeClusterQueue("other-alpha").
