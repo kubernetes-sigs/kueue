@@ -131,6 +131,7 @@ func managerSetupWithClientTransform(
 			schdcache.WithLocalQueueMetrics(lqMetrics),
 			schdcache.WithCustomLabels(customLabels),
 		}
+		cacheOptions = append(cacheOptions, integration.SimulatorFactoryCacheOptions(ctx, mgr.GetConfig())...)
 		cCache := schdcache.New(mgr.GetClient(), cacheOptions...)
 		schedulerCache = cCache
 		preemptionExpectations := preemptexpectations.New()
