@@ -23,6 +23,7 @@
 | [kueue-pr-evidence-state-diff](kueue-pr-evidence-state-diff/SKILL.md) | "show the state change in this PR", "before/after Kueue state", scheduling, preemption, admission, MultiKueue, metrics, or TAS |
 | [kueue-pr-evidence-red-green](kueue-pr-evidence-red-green/SKILL.md) | "show red/green for this PR", "fails before, passes after", proof that a new or changed test catches the bug |
 | [kueue-pr-evidence-perf-delta](kueue-pr-evidence-perf-delta/SKILL.md) | "did this change scheduler performance" or "perf delta for this PR" for changes under `pkg/scheduler/`, `pkg/cache/`, `pkg/resources/`, `pkg/workload/`, `pkg/controller/core/`, or `test/performance/scheduler/` |
+| [kueue-pr-evidence-contract-delta](kueue-pr-evidence-contract-delta/SKILL.md) | "what changes for users in this PR", "before/after user-facing contract", "does this need ACTION REQUIRED", API, CRD, flags, config, or metrics |
 
 ---
 
@@ -71,3 +72,4 @@
 @kueue-pr-evidence-red-green/SKILL.md
 
 @kueue-pr-evidence-perf-delta/SKILL.md
+@kueue-pr-evidence-contract-delta/SKILL.md
