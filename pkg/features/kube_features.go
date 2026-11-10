@@ -372,6 +372,10 @@ const (
 	// Enables pod labeling with corresponding cluster and local queue names
 	AssignQueueLabelsForPods featuregate.Feature = "AssignQueueLabelsForPods"
 
+	// kep: https://github.com/kubernetes-sigs/kueue/tree/main/keps/18586-workload-priority-class-pod-label
+	// Enables pod labeling with the name of the priority class the Workload was admitted with.
+	AssignWorkloadPriorityClassLabelForPods featuregate.Feature = "AssignWorkloadPriorityClassLabelForPods"
+
 	// kep: https://github.com/kubernetes-sigs/kueue/tree/main/keps/2724-topology-aware-scheduling
 	//
 	// Enable multi-layer topology constraints for TAS, allowing up to 3 slice
@@ -1358,6 +1362,9 @@ var defaultVersionedFeatureGates = map[featuregate.Feature]featuregate.Versioned
 	AssignQueueLabelsForPods: {
 		{Version: version.MustParse("0.17"), Default: true, PreRelease: featuregate.Beta},                    // GA in 0.21
 		{Version: version.MustParse("0.21"), Default: true, PreRelease: featuregate.GA, LockToDefault: true}, // remove in 0.23
+	},
+	AssignWorkloadPriorityClassLabelForPods: {
+		{Version: version.MustParse("0.22"), Default: true, PreRelease: featuregate.Beta},
 	},
 	TASMultiLayerTopology: {
 		{Version: version.MustParse("0.17"), Default: false, PreRelease: featuregate.Alpha},
