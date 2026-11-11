@@ -55,6 +55,7 @@ import (
 	"sigs.k8s.io/kueue/pkg/util/admissioncheck"
 	"sigs.k8s.io/kueue/pkg/util/api"
 	equalityutil "sigs.k8s.io/kueue/pkg/util/equality"
+	utilresource "sigs.k8s.io/kueue/pkg/util/resource"
 	"sigs.k8s.io/kueue/pkg/util/roletracker"
 	"sigs.k8s.io/kueue/pkg/util/slices"
 	utilstrings "sigs.k8s.io/kueue/pkg/util/strings"
@@ -1199,13 +1200,16 @@ func arePodTemplatesSimilar(template1, template2 *corev1.PodTemplateSpec) bool {
 		equality.Semantic.DeepEqual(template1.Spec.ResourceClaims, template2.Spec.ResourceClaims)
 }
 
-// areContainersEqual compares the resource requests of containers between two lists of PodSet containers.
+// areContainersEqual reports whether the containers at each position have the same requests,
+// both as written and with missing requests taken from the limits, as the Pods get them.
 func areContainersEqual(ps1Containers []corev1.Container, ps2Containers []corev1.Container) bool {
 	if len(ps1Containers) != len(ps2Containers) {
 		return false
 	}
 	for i := range ps1Containers {
-		if !equality.Semantic.DeepEqual(ps1Containers[i].Resources.Requests, ps2Containers[i].Resources.Requests) {
+		res1, res2 := &ps1Containers[i].Resources, &ps2Containers[i].Resources
+		if !equality.Semantic.DeepEqual(res1.Requests, res2.Requests) ||
+			!equality.Semantic.DeepEqual(utilresource.MergeResourceListKeepFirst(res1.Requests, res1.Limits), utilresource.MergeResourceListKeepFirst(res2.Requests, res2.Limits)) {
 			return false
 		}
 	}
