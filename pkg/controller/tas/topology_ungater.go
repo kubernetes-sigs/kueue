@@ -468,6 +468,11 @@ func (r *topologyUngater) podsForPodSet(ctx context.Context, ns, workloadSliceNa
 			// so we don't want to count them as already ungated Pods.
 			continue
 		}
+		if utilpod.HasGate(pod, kueue.TopologySchedulingGate) && utilpod.HasGate(pod, kueue.ElasticJobSchedulingGate) {
+			// ElasticJobUngater selects the pods first. Wait for it, so both ungaters pick the same pod.
+			log.V(4).Info("Skipping pod that still has the elastic job scheduling gate", "pod", klog.KObj(pod))
+			continue
+		}
 		if !utilpod.HasGate(pod, kueue.TopologySchedulingGate) {
 			domainID := utiltas.DomainID(utiltas.LevelValues(psa.TopologyAssignment.Levels, pod.Spec.NodeSelector))
 			if !assignedDomains.Has(domainID) {
