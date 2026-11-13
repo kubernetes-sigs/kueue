@@ -134,6 +134,27 @@ const (
 	fit
 )
 
+type tasMode struct {
+	PreemptionMode preemptionMode
+	Reasons        []string
+}
+
+type tasFlavorKey struct {
+	GroupKey tas.PodSetGroupKey
+	Flavor   kueue.ResourceFlavorReference
+}
+
+// TASFlavorModes tracks TAS mode downgrades keyed by PodSet group and flavor name.
+type TASFlavorModes map[tasFlavorKey]tasMode
+
+func (m TASFlavorModes) modeForGroup(groupKey tas.PodSetGroupKey, flavor kueue.ResourceFlavorReference) (tasMode, bool) {
+	if m == nil {
+		return tasMode{}, false
+	}
+	mode, ok := m[tasFlavorKey{GroupKey: groupKey, Flavor: flavor}]
+	return mode, ok
+}
+
 // isPreferred returns true if mode a is better than b according to the selected policy
 func isPreferred(a, b granularMode, fungibilityConfig kueue.FlavorFungibility) bool {
 	if a.preemptionMode == noFit {
@@ -297,6 +318,17 @@ func (a *FlavorAssigner) AssignFlavors(
 	log logr.Logger,
 	counts workload.PodSetsCounts,
 ) Assignment {
+	return a.AssignFlavorsWithTASModes(ctx, log, counts, nil)
+}
+
+// AssignFlavorsWithTASModes performs quota-based flavor selection, applying any TAS
+// mode downgrades in tasModes to allow TryNextFlavor fallback.
+func (a *FlavorAssigner) AssignFlavorsWithTASModes(
+	ctx context.Context,
+	log logr.Logger,
+	counts workload.PodSetsCounts,
+	tasModes TASFlavorModes,
+) Assignment {
 	requests := a.scaledRequests(counts)
 	assignment := a.newAssignment(len(requests))
 	groupedRequests := a.groupPodSets(requests)
@@ -305,13 +337,15 @@ func (a *FlavorAssigner) AssignFlavors(
 	// contain replacement deltas, including negative values for shrinking PodSets.
 	assignedRequests := make(resources.FlavorResourceQuantities)
 	unvisitedShrinkingUsage := a.shrinkingQuotaDeltas(groupedRequests)
+	quotaMode := Fit
 	for _, podSets := range groupedRequests.InOrder {
 		for fr, delta := range a.groupShrinkingQuotaDeltas(podSets) {
 			unvisitedShrinkingUsage[fr] = unvisitedShrinkingUsage[fr].Sub(delta)
 		}
 		quotaUsage := withShrinkingUsage(assignment.Usage.Quota.Assigned, unvisitedShrinkingUsage)
 
-		groupFlavors, groupStatus, consideredFlavors := a.assignGroupFlavors(ctx, log, &assignment, podSets, quotaUsage, assignedRequests)
+		groupFlavors, groupStatus, consideredFlavors, groupQuotaMode := a.assignGroupFlavors(ctx, log, &assignment, podSets, quotaUsage, assignedRequests, tasModes)
+		quotaMode = min(quotaMode, groupQuotaMode)
 
 		// The quota check kept this total exactly. resourceUsage is a Quantity,
 		// which cannot hold it, so writing the cap would make the cache account
@@ -328,10 +362,13 @@ func (a *FlavorAssigner) AssignFlavors(
 
 		finalConsidered := finalizeFlavorAssignmentAttempts(consideredFlavors)
 		if a.recordGroupAssignment(log, &assignment, podSets, groupFlavors, groupStatus, finalConsidered, assignedRequests) {
+			noFitMode := NoFit
+			assignment.quotaMode = &noFitMode
 			a.resolveNoFitReason(&assignment)
 			return assignment
 		}
 	}
+	assignment.quotaMode = &quotaMode
 	if assignment.RepresentativeMode() == NoFit {
 		a.resolveNoFitReason(&assignment)
 	}
@@ -487,7 +524,8 @@ func (a *FlavorAssigner) assignGroupFlavors(
 	podSets []indexedPodSet,
 	quotaUsage resources.FlavorResourceQuantities,
 	assignedRequests resources.FlavorResourceQuantities,
-) (ResourceAssignment, Status, map[kueue.ResourceFlavorReference]FlavorAssignmentAttempt) {
+	tasModes TASFlavorModes,
+) (ResourceAssignment, Status, map[kueue.ResourceFlavorReference]FlavorAssignmentAttempt, FlavorAssignmentMode) {
 	groupRequests := resources.NewRequests()
 	psIDs := make([]int, len(podSets))
 	for idx, podset := range podSets {
@@ -504,6 +542,7 @@ func (a *FlavorAssigner) assignGroupFlavors(
 		maps.Copy(groupFlavors, ips.podSetAssignment.Flavors)
 	}
 	var groupStatus Status
+	groupQuotaMode := Fit
 	for resName, quantity := range groupRequests.Iter() {
 		// Skip zero-quantity requests for resources not defined in the ClusterQueue (#8079) or
 		// If quotaCheckStrategy is IgnoreUndeclared, skip resources not declared in the ClusterQueue.
@@ -523,7 +562,8 @@ func (a *FlavorAssigner) assignGroupFlavors(
 			continue
 		}
 
-		flavors, status, considered, fallback := a.findFlavorWithProbeFallback(ctx, log, psIDs, groupRequests, probeRequests, resName, quotaUsage, assignedRequests)
+		flavors, status, considered, fallback, resQuotaMode := a.findFlavorWithProbeFallback(ctx, log, psIDs, groupRequests, probeRequests, resName, quotaUsage, assignedRequests, tasModes)
+		groupQuotaMode = min(groupQuotaMode, resQuotaMode)
 		if fallback != nil && len(flavors) > 0 && !status.IsError() {
 			if assignment.ZeroCountFlavorFallback != "" {
 				assignment.ZeroCountFlavorFallback += " "
@@ -532,14 +572,14 @@ func (a *FlavorAssigner) assignGroupFlavors(
 		}
 		mergeFlavorAttemptsForResource(consideredFlavors, considered, resName, a.cq)
 		if status.IsError() || (len(flavors) == 0 && groupRequests.Len() > 0) {
-			return nil, *status, consideredFlavors
+			return nil, *status, consideredFlavors, NoFit
 		}
 		maps.Copy(groupFlavors, flavors)
 		if status != nil {
 			groupStatus.reasons = append(groupStatus.reasons, status.reasons...)
 		}
 	}
-	return groupFlavors, groupStatus, consideredFlavors
+	return groupFlavors, groupStatus, consideredFlavors, groupQuotaMode
 }
 
 // probeFallback records that the search for flavors fitting the probe requests
@@ -561,15 +601,16 @@ func (a *FlavorAssigner) findFlavorWithProbeFallback(
 	resName corev1.ResourceName,
 	quotaUsage resources.FlavorResourceQuantities,
 	assignedRequests resources.FlavorResourceQuantities,
-) (ResourceAssignment, *Status, FlavorAssignmentAttempts, *probeFallback) {
+	tasModes TASFlavorModes,
+) (ResourceAssignment, *Status, FlavorAssignmentAttempts, *probeFallback, FlavorAssignmentMode) {
 	zeroCount := probeRequests != nil
-	flavors, status, considered := a.findFlavorForPodSets(ctx, log, psIDs, groupRequests, probeRequests, zeroCount, resName, quotaUsage, assignedRequests)
+	flavors, status, considered, quotaMode := a.findFlavorForPodSets(ctx, log, psIDs, groupRequests, probeRequests, zeroCount, resName, quotaUsage, assignedRequests, tasModes)
 	if !zeroCount || len(flavors) != 0 || status.IsError() {
-		return flavors, status, considered, nil
+		return flavors, status, considered, nil, quotaMode
 	}
 	fallback := &probeFallback{probeReason: status.Message()}
-	flavors, status, considered = a.findFlavorForPodSets(ctx, log, psIDs, groupRequests, nil, zeroCount, resName, quotaUsage, assignedRequests)
-	return flavors, status, considered, fallback
+	flavors, status, considered, quotaMode = a.findFlavorForPodSets(ctx, log, psIDs, groupRequests, nil, zeroCount, resName, quotaUsage, assignedRequests, tasModes)
+	return flavors, status, considered, fallback, quotaMode
 }
 
 // recordGroupAssignment writes the group's result into the assignment and accounts
@@ -606,14 +647,35 @@ func (a *FlavorAssigner) recordGroupAssignment(
 
 // AssignTopology updates the assignment based on topology requirements.
 func (a *FlavorAssigner) AssignTopology(ctx context.Context, log logr.Logger, assignment *Assignment, opts ...schdcache.FindTopologyAssignmentsOption) {
+	a.AssignTopologyWithModes(ctx, log, assignment, nil, opts...)
+}
+
+// AssignTopologyWithModes runs TAS placement for the given assignment. When a flavor
+// was selected purely on quota but fails topology placement and
+// whenCanPreempt: TryNextFlavor is set, the failure is recorded in tasModes
+// and the function returns true, signalling the caller to retry quota-based
+// flavor selection with the downgrade taken into account.
+func (a *FlavorAssigner) AssignTopologyWithModes(
+	ctx context.Context,
+	log logr.Logger,
+	assignment *Assignment,
+	tasModes TASFlavorModes,
+	opts ...schdcache.FindTopologyAssignmentsOption,
+) bool {
 	if !features.Enabled(features.TopologyAwareScheduling) {
-		return
+		return false
 	}
 	tasRequests := assignment.WorkloadsTopologyRequests(log, a.wl, a.cq)
 	if assignment.RepresentativeMode() == Fit {
 		findOpts := append([]schdcache.FindTopologyAssignmentsOption{schdcache.WithWorkloadInfo(a.wl)}, opts...)
 		result := assignment.FindTopologyAssignments(ctx, a.cq, tasRequests, findOpts...)
 		if failure := result.Failure(); failure != nil {
+			// Flavor fit quota but cannot fit TAS without preemption; if
+			// TryNextFlavor is in effect, record the downgrade and retry.
+			if a.ShouldRetryTASFlavorAssignment() &&
+				a.downgradeTASFlavorMode(tasModes, failure, preempt) {
+				return true
+			}
 			// There is at least one PodSet which does not fit
 			assignment.ResolvePodSetFailure(
 				failure.PodSetName,
@@ -626,6 +688,32 @@ func (a *FlavorAssigner) AssignTopology(ctx context.Context, log logr.Logger, as
 		}
 	}
 	if assignment.RepresentativeMode() == Preempt && !workload.HasUnhealthyNodes(a.wl.Obj) {
+		// When another PodSet forced the overall mode to Preempt (e.g. quota
+		// preemption), a PodSet whose own flavor fit quota may still need TAS
+		// preemption. Probe non-empty placement first so its flavor can fall back
+		// under TryNextFlavor.
+		if tasModes != nil && a.ShouldRetryTASFlavorAssignment() {
+			fitRequests := make(schdcache.WorkloadTASRequests)
+			for flavor, reqs := range tasRequests {
+				var fitReqs schdcache.FlavorTASRequests
+				for _, req := range reqs {
+					if psAsgn := assignment.PodSetAssignmentByName(req.PodSet.Name); psAsgn != nil && psAsgn.RepresentativeMode() == Fit {
+						fitReqs = append(fitReqs, req)
+					}
+				}
+				if len(fitReqs) > 0 {
+					fitRequests[flavor] = fitReqs
+				}
+			}
+			if len(fitRequests) > 0 {
+				nonEmptyOpts := append([]schdcache.FindTopologyAssignmentsOption{schdcache.WithWorkloadInfo(a.wl)}, opts...)
+				nonEmptyResult := assignment.FindTopologyAssignments(ctx, a.cq, fitRequests, nonEmptyOpts...)
+				if failure := nonEmptyResult.Failure(); failure != nil &&
+					a.downgradeTASFlavorMode(tasModes, failure, preempt) {
+					return true
+				}
+			}
+		}
 		// Don't preempt other workloads if looking for a failed node replacement
 		findOpts := append([]schdcache.FindTopologyAssignmentsOption{
 			schdcache.WithSimulateEmpty(true),
@@ -640,6 +728,10 @@ func (a *FlavorAssigner) AssignTopology(ctx context.Context, log logr.Logger, as
 		if failure := result.Failure(); failure != nil {
 			// There is at least one PodSet which does not fit even if
 			// all workloads are preempted.
+			if a.ShouldRetryTASFlavorAssignment() &&
+				a.downgradeTASFlavorMode(tasModes, failure, noFit) {
+				return true
+			}
 			psAssignment := assignment.PodSetAssignmentByName(failure.PodSetName)
 			if features.Enabled(features.UnadmittedWorkloadsObservability) {
 				psAssignment.MarkFlavorAttempt(failure.Flavor, NoFit, kueue.WorkloadQuotaReservedReasonTopologyPlacementFailed)
@@ -661,6 +753,66 @@ func (a *FlavorAssigner) AssignTopology(ctx context.Context, log logr.Logger, as
 			assignment.updateModeForTASRequests(tasRequests, Preempt)
 		}
 	}
+	return false
+}
+
+// downgradeTASFlavorMode records a TAS failure for the failing flavor in tasModes
+// at targetMode, only if the mode would be a downgrade from whatever is already
+// recorded. Returns true when a new downgrade was recorded (triggering a retry).
+func (a *FlavorAssigner) downgradeTASFlavorMode(
+	tasModes TASFlavorModes,
+	failure *schdcache.FailureInfo,
+	targetMode preemptionMode,
+) bool {
+	if failure == nil || tasModes == nil {
+		return false
+	}
+	psIdx := slices.IndexFunc(a.wl.Obj.Spec.PodSets, func(s kueue.PodSet) bool {
+		return s.Name == failure.PodSetName
+	})
+	if psIdx == -1 {
+		return false
+	}
+	groupKey := tas.GroupKeyForPodSet(&a.wl.Obj.Spec.PodSets[psIdx])
+	key := tasFlavorKey{GroupKey: groupKey, Flavor: failure.Flavor}
+	current, exists := tasModes[key]
+	if !exists || current.PreemptionMode > targetMode {
+		tasModes[key] = tasMode{
+			PreemptionMode: targetMode,
+			Reasons:        []string{failure.Reason},
+		}
+		return true
+	}
+	return false
+}
+
+// ShouldRetryTASFlavorAssignment returns true when same-cycle TAS flavor retry
+// is enabled and applicable: TopologyAwareScheduling, FlavorFungibility, and
+// TASFlavorRetryOnPreemption are enabled, the workload uses TAS, the
+// ClusterQueue has WhenCanPreempt: TryNextFlavor with multiple flavors in at
+// least one ResourceGroup, and this is neither a nomination-mapping run nor a
+// failed-node replacement.
+func (a *FlavorAssigner) ShouldRetryTASFlavorAssignment() bool {
+	if !features.Enabled(features.TopologyAwareScheduling) ||
+		!features.Enabled(features.FlavorFungibility) ||
+		!features.Enabled(features.TASFlavorRetryOnPreemption) {
+		return false
+	}
+	if a.cq == nil || a.cq.FlavorFungibility.WhenCanPreempt != kueue.TryNextFlavor {
+		return false
+	}
+	if a.shouldRespectNominationMapping() || workload.HasUnhealthyNodes(a.wl.Obj) {
+		return false
+	}
+	if !workload.IsExplicitlyRequestingTAS(a.wl.Obj.Spec.PodSets...) && !a.cq.IsTASOnly() {
+		return false
+	}
+	for _, rg := range a.cq.ResourceGroups {
+		if len(rg.Flavors) > 1 {
+			return true
+		}
+	}
+	return false
 }
 
 // resolvePodSetFlavors returns the flavors podSet should be assigned, given the flavors
@@ -881,12 +1033,13 @@ func (a *FlavorAssigner) findFlavorForPodSets(
 	resName corev1.ResourceName,
 	assignmentUsage resources.FlavorResourceQuantities,
 	assignedRequests resources.FlavorResourceQuantities,
-) (ResourceAssignment, *Status, FlavorAssignmentAttempts) {
+	tasModes TASFlavorModes,
+) (ResourceAssignment, *Status, FlavorAssignmentAttempts, FlavorAssignmentMode) {
 	resourceGroup := a.cq.RGByResource(resName)
 	if resourceGroup == nil {
 		status := NewStatus(fmt.Sprintf("resource %s unavailable in ClusterQueue", resName))
 		status.noFitReason = kueue.WorkloadQuotaReservedReasonNoMatchingFlavor
-		return nil, status, nil
+		return nil, status, nil, NoFit
 	}
 
 	status := NewStatus()
@@ -917,7 +1070,7 @@ func (a *FlavorAssigner) findFlavorForPodSets(
 
 		fits, err := a.flavorFitsPodSets(log, fName, psIDs, podSets, resourceGroup, status, &consideredFlavors)
 		if err != nil {
-			return nil, status, consideredFlavors
+			return nil, status, consideredFlavors, NoFit
 		}
 		if !fits {
 			continue
@@ -932,6 +1085,14 @@ func (a *FlavorAssigner) findFlavorForPodSets(
 		}
 
 		result := a.evaluateFlavorResources(ctx, log, fName, psIDs, requests, assignmentUsage)
+		result.quotaMode = result.mode.preemptionMode
+		// Apply any TAS mode downgrade recorded from a previous attempt for this
+		// flavor. When flavor-a fit quota (mode=fit) but later failed TAS
+		// placement, downgradeTASFlavorMode recorded it as preempt/noFit.
+		// Capping result.mode here makes shouldTryNextFlavor return true
+		// (when whenCanPreempt: TryNextFlavor is set), so the loop keeps going
+		// and evaluates flavor-b.
+		a.applyTASModeDowngrade(&result, fName, psIDs, tasModes)
 		status.reasons = append(status.reasons, result.quotaReasons...)
 		if result.mode.preemptionMode > noPreemptionCandidates {
 			triedFlavors.Delete(fName)
@@ -946,16 +1107,44 @@ func (a *FlavorAssigner) findFlavorForPodSets(
 	if !features.Enabled(features.FlavorFungibility) {
 		if best.mode.preemptionMode == fit {
 			// All the resources fit in the cohort, no need to check more flavors.
-			return best.assignments, nil, consideredFlavors
+			return best.assignments, nil, consideredFlavors, best.quotaMode.flavorAssignmentMode()
 		}
-		return best.assignments, status, consideredFlavors
+		return best.assignments, status, consideredFlavors, best.quotaMode.flavorAssignmentMode()
 	}
 
 	recordTriedFlavors(best, resName, triedFlavors, zeroCount, resourceGroup.Flavors)
 	if best.mode.preemptionMode == fit {
-		return best.assignments, nil, consideredFlavors
+		return best.assignments, nil, consideredFlavors, best.quotaMode.flavorAssignmentMode()
 	}
-	return best.assignments, status, consideredFlavors
+	return best.assignments, status, consideredFlavors, best.quotaMode.flavorAssignmentMode()
+}
+
+// applyTASModeDowngrade caps result.mode if a TAS placement downgrade was
+// recorded for fName in tasModes.
+func (a *FlavorAssigner) applyTASModeDowngrade(
+	result *flavorEvaluation,
+	fName kueue.ResourceFlavorReference,
+	psIDs []int,
+	tasModes TASFlavorModes,
+) {
+	if result.mode.preemptionMode <= noFit || len(psIDs) == 0 {
+		return
+	}
+	groupKey := tas.GroupKeyForPodSet(&a.wl.Obj.Spec.PodSets[psIDs[0]])
+	tasM, ok := tasModes.modeForGroup(groupKey, fName)
+	if !ok || tasM.PreemptionMode >= result.mode.preemptionMode {
+		return
+	}
+	result.mode.preemptionMode = tasM.PreemptionMode
+	for _, asgn := range result.assignments {
+		asgn.Mode = tasM.PreemptionMode.flavorAssignmentMode()
+	}
+	for _, r := range tasM.Reasons {
+		result.quotaReasons = append(result.quotaReasons, fmt.Sprintf("in flavor %s: %s", fName, r))
+	}
+	if tasM.PreemptionMode == noFit {
+		result.noFitReason = mostSevereReason(result.noFitReason, kueue.WorkloadQuotaReservedReasonTopologyPlacementFailed)
+	}
 }
 
 // flavorEvaluation is the result of assigning one flavor to every resource
@@ -964,6 +1153,7 @@ type flavorEvaluation struct {
 	assignments ResourceAssignment
 	// mode is the worst mode among all the requested resources.
 	mode         granularMode
+	quotaMode    preemptionMode
 	maxBorrow    int
 	quotaReasons []string
 	noFitReason  string

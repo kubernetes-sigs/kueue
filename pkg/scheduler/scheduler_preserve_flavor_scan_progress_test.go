@@ -138,6 +138,26 @@ func TestScheduleForPreserveFlavorScanProgress(t *testing.T) {
 			},
 			wantPendingFlavor: "tas-flavor-2",
 		},
+		"gate disabled, TryNextFlavor (same-cycle retry)": {
+			featureGates: map[featuregate.Feature]bool{
+				features.FlavorFungibilityPreserveScanProgress: false,
+				features.TASFlavorRetryOnPreemption:            true,
+			},
+			flavors: []testFlavor{
+				{
+					quotas: *utiltestingapi.MakeFlavorQuotas("tas-flavor-1").
+						Resource(corev1.ResourceCPU, "4").
+						Obj(),
+					blocked: true,
+				},
+				{
+					quotas: *utiltestingapi.MakeFlavorQuotas("tas-flavor-2").
+						Resource(corev1.ResourceCPU, "4").
+						Obj(),
+				},
+			},
+			wantPendingFlavor: "tas-flavor-2",
+		},
 		"three flavors: first two fail TAS, reaches third flavor with gate enabled": {
 			flavors: []testFlavor{
 				{

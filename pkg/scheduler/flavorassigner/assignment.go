@@ -85,6 +85,20 @@ type Assignment struct {
 	// ZeroCountFlavorFallback records why zero-count PodSets needed a flavor
 	// assignment without the capacity probe, for a warning after quota reservation.
 	ZeroCountFlavorFallback string
+
+	// quotaMode stores the genuine quota-evaluation mode before any TAS mode caps
+	// are applied, so residual TAS pod deferral can distinguish quota Fit from
+	// quota Preempt even after TAS downgrades.
+	quotaMode *FlavorAssignmentMode
+}
+
+// QuotaMode returns the genuine quota-evaluation mode of the assignment before
+// any TAS mode caps were applied.
+func (a *Assignment) QuotaMode() FlavorAssignmentMode {
+	if a.quotaMode != nil {
+		return *a.quotaMode
+	}
+	return a.RepresentativeMode()
 }
 
 // FindTopologyAssignments accounts for the predecessor exactly once when placing

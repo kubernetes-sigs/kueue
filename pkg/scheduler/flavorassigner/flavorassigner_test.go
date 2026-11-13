@@ -9771,3 +9771,137 @@ func TestAssignment_DemoteTo(t *testing.T) {
 		})
 	}
 }
+
+func TestAssignFlavorsWithTASModes_PrefixedReason(t *testing.T) {
+	features.SetFeatureGateDuringTest(t, features.TopologyAwareScheduling, true)
+	features.SetFeatureGateDuringTest(t, features.FlavorFungibility, true)
+	log := testr.New(t)
+	ctx := t.Context()
+
+	cqSnapshot, _ := newBookmarkSnapshot(ctx, t, log, "10", "0", kueue.FlavorFungibility{WhenCanPreempt: kueue.TryNextFlavor})
+	wlInfo := bookmarkTestWorkload(log, "1")
+
+	resourceFlavors := make(map[kueue.ResourceFlavorReference]*kueue.ResourceFlavor)
+	for _, rf := range bookmarkTestFlavors() {
+		resourceFlavors[kueue.ResourceFlavorReference(rf.Name)] = rf
+	}
+
+	assigner := New(
+		wlInfo, cqSnapshot, resourceFlavors, false,
+		&testOracle{}, nil, configapi.QuotaCheckBlockUndeclared, resources.NewResourceFormatter(), 0,
+	)
+
+	groupKey := tas.GroupKeyForPodSet(&wlInfo.Obj.Spec.PodSets[0])
+	tasModes := TASFlavorModes{
+		tasFlavorKey{GroupKey: groupKey, Flavor: "flavor-1"}: tasMode{
+			PreemptionMode: preempt,
+			Reasons:        []string{"no topology domains at level: kubernetes.io/hostname"},
+		},
+	}
+
+	assignment := assigner.AssignFlavorsWithTASModes(ctx, log, nil, tasModes)
+	var foundReason bool
+	wantReason := "in flavor flavor-1: no topology domains at level: kubernetes.io/hostname"
+	for _, attempt := range assignment.PodSets[0].FlavorAssignmentAttempts {
+		if attempt.Flavor == "flavor-1" && slices.Contains(attempt.Reasons, wantReason) {
+			foundReason = true
+			break
+		}
+	}
+	if !foundReason {
+		t.Errorf("expected FlavorAssignmentAttempts for flavor-1 to contain reason %q", wantReason)
+	}
+}
+
+// TestAssignFlavors_UnrecordableUsageFollowedByTASPodSet verifies that when an
+// earlier PodSet group fails with unrecordable resource usage and returns early,
+// Assignment.QuotaMode() is NoFit (preventing misleading residual deferral) and
+// WorkloadsTopologyRequests handles the missing later TAS PodSet without panicking.
+func TestAssignFlavors_UnrecordableUsageFollowedByTASPodSet(t *testing.T) {
+	features.SetFeatureGateDuringTest(t, features.TopologyAwareScheduling, true)
+	features.SetFeatureGateDuringTest(t, features.UnadmittedWorkloadsObservability, true)
+	log := testr.New(t)
+	ctx := t.Context()
+
+	const (
+		gpu     = corev1.ResourceName("example.com/gpu")
+		nominal = "5000000000000000000"
+	)
+
+	topology := utiltestingapi.MakeTopology("topology").Levels(corev1.LabelHostname).Obj()
+	tasFlavor := utiltestingapi.MakeResourceFlavor("tas-flavor").TopologyName(topology.Name).Obj()
+	cqA := utiltestingapi.MakeClusterQueue("cq-a").
+		Cohort("gpu-cohort").
+		ResourceGroup(
+			*utiltestingapi.MakeFlavorQuotas(tasFlavor.Name).
+				Resource(gpu, nominal).
+				Resource(corev1.ResourceCPU, "10").
+				Obj(),
+		).
+		Obj()
+	cqB := utiltestingapi.MakeClusterQueue("cq-b").
+		Cohort("gpu-cohort").
+		ResourceGroup(
+			*utiltestingapi.MakeFlavorQuotas(tasFlavor.Name).
+				Resource(gpu, nominal).
+				Resource(corev1.ResourceCPU, "10").
+				Obj(),
+		).
+		Obj()
+
+	cache := schdcache.New(utiltesting.NewFakeClient())
+	cache.AddOrUpdateTopology(log, topology)
+	cache.AddOrUpdateResourceFlavor(log, tasFlavor)
+	for _, cq := range []*kueue.ClusterQueue{cqA, cqB} {
+		if err := cache.AddClusterQueue(ctx, cq); err != nil {
+			t.Fatalf("adding %s: %v", cq.Name, err)
+		}
+	}
+	snapshot, err := cache.Snapshot(ctx)
+	if err != nil {
+		t.Fatalf("snapshot: %v", err)
+	}
+	cq := snapshot.ClusterQueue("cq-a")
+	if cq == nil {
+		t.Fatal("cq-a missing from snapshot")
+	}
+
+	wl := utiltestingapi.MakeWorkload("wl", "default").
+		PodSets(
+			*utiltestingapi.MakePodSet("unrecordable", 2).Request(gpu, nominal).Obj(),
+			*utiltestingapi.MakePodSet("tas-ps", 1).
+				RequiredTopologyRequest(corev1.LabelHostname).
+				Request(corev1.ResourceCPU, "1").
+				Obj(),
+		).
+		Obj()
+	wlInfo := workload.NewInfo(log, wl)
+	assigner := New(
+		wlInfo,
+		cq,
+		map[kueue.ResourceFlavorReference]*kueue.ResourceFlavor{
+			kueue.ResourceFlavorReference(tasFlavor.Name): tasFlavor,
+		},
+		false,
+		&testOracle{},
+		nil,
+		configapi.QuotaCheckBlockUndeclared,
+		resources.NewResourceFormatter(),
+		0,
+	)
+
+	got := assigner.AssignFlavors(ctx, log, nil)
+	if got.RepresentativeMode() != NoFit {
+		t.Errorf("RepresentativeMode() = %v, want NoFit", got.RepresentativeMode())
+	}
+	if got.QuotaMode() != NoFit {
+		t.Errorf("QuotaMode() = %v, want NoFit", got.QuotaMode())
+	}
+	if got.NoFitReason != kueue.WorkloadQuotaReservedReasonUnrecordableResourceUsage {
+		t.Errorf("NoFitReason = %q, want %q", got.NoFitReason, kueue.WorkloadQuotaReservedReasonUnrecordableResourceUsage)
+	}
+	// Must not panic when "tas-ps" was not appended due to early return on "unrecordable".
+	if reqs := got.WorkloadsTopologyRequests(log, wlInfo, cq); len(reqs) != 0 {
+		t.Errorf("WorkloadsTopologyRequests() = %v, want empty", reqs)
+	}
+}
