@@ -1198,7 +1198,9 @@ func TestValidateUpdate(t *testing.T) {
 				PodLevelLimit(corev1.ResourceCPU, "6").
 				Obj(),
 		},
-		"attempt to raise a pod-level limit of a resource that the container requests": {
+		"allow raising a pod-level limit of a resource that the container requests": {
+			// The container requests cpu, so the pod-level request defaults from
+			// the container aggregate and the limit does not move it.
 			oldObj: testingstatefulset.MakeStatefulSet("test-sts", "test-ns").
 				Queue("test-queue").
 				Request(corev1.ResourceCPU, "1").
@@ -1209,14 +1211,10 @@ func TestValidateUpdate(t *testing.T) {
 				Request(corev1.ResourceCPU, "1").
 				PodLevelLimit(corev1.ResourceCPU, "6").
 				Obj(),
-			wantErr: field.ErrorList{
-				&field.Error{
-					Type:  field.ErrorTypeForbidden,
-					Field: podSpecPath.String(),
-				},
-			}.ToAggregate(),
 		},
-		"allow changing an init container into a sidecar container under a pod-level limit": {
+		"reject changing an init container into a sidecar container under a pod-level limit": {
+			// The sidecar is added to the regular containers, so the aggregate
+			// grows from 1 to 2 even though the pod-level limit is 4.
 			oldObj: testingstatefulset.MakeStatefulSet("test-sts", "test-ns").
 				Queue("test-queue").
 				Request(corev1.ResourceCPU, "1").
@@ -1229,8 +1227,16 @@ func TestValidateUpdate(t *testing.T) {
 				PodLevelLimit(corev1.ResourceCPU, "4").
 				InitContainer(*utiltesting.MakeContainer().Name("ic").WithResourceReq(corev1.ResourceCPU, "1").AsSidecar().Obj()).
 				Obj(),
+			wantErr: field.ErrorList{
+				&field.Error{
+					Type:  field.ErrorTypeForbidden,
+					Field: podSpecPath.String(),
+				},
+			}.ToAggregate(),
 		},
-		"allow raising the limit of a resource that the container does not request under a higher pod-level limit": {
+		"reject raising the limit that defaults the request under a higher pod-level limit": {
+			// The container limit defaults the container request, so the
+			// aggregate follows it below the pod-level limit.
 			oldObj: testingstatefulset.MakeStatefulSet("test-sts", "test-ns").
 				Queue("test-queue").
 				Limit(corev1.ResourceCPU, "1").
@@ -1241,6 +1247,12 @@ func TestValidateUpdate(t *testing.T) {
 				Limit(corev1.ResourceCPU, "3").
 				PodLevelLimit(corev1.ResourceCPU, "4").
 				Obj(),
+			wantErr: field.ErrorList{
+				&field.Error{
+					Type:  field.ErrorTypeForbidden,
+					Field: podSpecPath.String(),
+				},
+			}.ToAggregate(),
 		},
 		"allow adding a limit of a resource that the container does not request when ValidateEffectiveRequestsOnPodTemplateUpdate is disabled": {
 			featureGates: map[featuregate.Feature]bool{features.ValidateEffectiveRequestsOnPodTemplateUpdate: false},
