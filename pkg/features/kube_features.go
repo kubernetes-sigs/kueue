@@ -1121,6 +1121,19 @@ const (
 	// names it. Disable this gate to leave such objects to the reconcile retry,
 	// which can take up to about 17 minutes.
 	JobsWatchWorkloadPriorityClasses featuregate.Feature = "JobsWatchWorkloadPriorityClasses"
+
+	// owner: @bolubo
+	// issue: https://github.com/kubernetes-sigs/kueue/issues/15702
+	//
+	// Mirrors the pod-level resource defaulting order of the API server version
+	// Kueue runs against: servers 1.37 and newer default the pod-level requests
+	// after admission, so the container LimitRange defaults are part of the
+	// aggregates they read; older servers default them before admission and only
+	// see what the user wrote. Disable it on a 1.37+ cluster that runs the API
+	// server with PodLevelResourcesFixDefaulting off, which Kueue cannot detect.
+	// Remove it together with the server version detection (the
+	// podLevelDefaultingAfterAdmissionMinor constant) once the old order is gone.
+	PodLevelResourceFixDefaultingForNewServer featuregate.Feature = "PodLevelResourceFixDefaultingForNewServer"
 )
 
 func init() {
@@ -1729,6 +1742,10 @@ var defaultVersionedFeatureGates = map[featuregate.Feature]featuregate.Versioned
 	},
 
 	JobsWatchWorkloadPriorityClasses: {
+		{Version: version.MustParse("0.22"), Default: true, PreRelease: featuregate.Beta},
+	},
+
+	PodLevelResourceFixDefaultingForNewServer: {
 		{Version: version.MustParse("0.22"), Default: true, PreRelease: featuregate.Beta},
 	},
 }
