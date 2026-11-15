@@ -983,6 +983,12 @@ func (e *entry) bookedUsage(log logr.Logger) (workload.Usage, *workload.Info) {
 
 func (e *entry) checkFits(log logr.Logger, snapshot *schdcache.Snapshot, cq *schdcache.ClusterQueueSnapshot, preemptedWorkloads preemption.PreemptedWorkloads) schdcache.FitsCheck {
 	usage, _ := e.bookedUsage(log)
+	// With the WAS planner, a Fit is admitted right away, so it must fit the
+	// cluster as it is: the victims of the preemptions issued earlier in this
+	// cycle still hold their usage.
+	if cq.UsesWASPlanner() && e.assignment.RepresentativeMode() == flavorassigner.Fit {
+		preemptedWorkloads = nil
+	}
 	return fits(snapshot, cq, &usage, preemptedWorkloads, e.preemptionTargets)
 }
 
@@ -1181,7 +1187,7 @@ func (s *Scheduler) updateAssignmentIfNeeded(
 	if !needsLimitsRecompute {
 		e.assignment.FlavorScanState.RestoreAfterRecompute(nominationScanState)
 	}
-	if needsOverlapRecompute && e.assignment.RepresentativeMode() == flavorassigner.Fit {
+	if needsOverlapRecompute && e.assignment.RepresentativeMode() == flavorassigner.Fit && !cq.UsesWASPlanner() {
 		e.assignment.SetRepresentativeMode(flavorassigner.DeferredFit)
 		e.waitingForOverlappingPreemptions = true
 	}
@@ -1194,6 +1200,15 @@ func (s *Scheduler) updateAssignmentIfNeeded(
 		e.waitingForOtherPreemptionsBlockedByPreemptionLimits = true
 	}
 	fitsCheck = e.checkFitsWithDevices(ctx, log, snapshot, cq, preemptedWorkloads)
+	// The recompute counts on the usage of the other victims. With the WAS
+	// planner, a Fit which also fits while they still hold it is admitted
+	// right away; any other waits for them.
+	if needsOverlapRecompute && e.assignment.RepresentativeMode() == flavorassigner.Fit && cq.UsesWASPlanner() &&
+		fitsCheck != schdcache.FitsCheckOk {
+		e.assignment.SetRepresentativeMode(flavorassigner.DeferredFit)
+		e.waitingForOverlappingPreemptions = true
+		fitsCheck = e.checkFitsWithDevices(ctx, log, snapshot, cq, preemptedWorkloads)
+	}
 	log.V(3).Info("Re-computed assignment", "newMode", e.assignment.RepresentativeMode(), "fitsCheck", fitsCheck)
 
 	// Determine the overlap recomputation result for metrics reporting.
