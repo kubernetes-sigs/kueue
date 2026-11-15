@@ -509,6 +509,13 @@ func (p *Preemptor) SatisfyPreemptionExpectation(log logr.Logger, wl *kueue.Work
 	p.preemptionExpectations.ObservedUID(log, targetKey, wl.UID)
 }
 
+// HasPendingPreemption reports whether the preemption of the Workload was
+// issued, but its eviction has not been observed yet.
+func (p *Preemptor) HasPendingPreemption(wl *kueue.Workload) bool {
+	return p.preemptionExpectations != nil &&
+		slices.Contains(p.preemptionExpectations.ExpectedUIDs(client.ObjectKeyFromObject(wl)), wl.UID)
+}
+
 // IssuePreemptions marks the target workloads as evicted.
 func (p *Preemptor) IssuePreemptions(
 	ctx context.Context,
