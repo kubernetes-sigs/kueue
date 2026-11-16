@@ -694,6 +694,12 @@ func deferUntilPreemptionsComplete(ctx context.Context, log logr.Logger, e *entr
 	setDeferredFitMessage(e, cq)
 	e.quotaReservedReason = kueue.WorkloadQuotaReservedReasonWaitingForPreemptedWorkloads
 	e.requeueReason = qcache.RequeueReasonPendingPreemption
+	// With the WAS planner, a DeferredFit may wait for the victims of another
+	// workload: only the preemptor of the ClusterQueue keeps its place at the head.
+	if cq.UsesWASPlanner() && !e.assignment.WaitingForResidualTASPods &&
+		!e.assignment.WaitingForDeallocatingDevices && !e.IsPreemptor {
+		e.requeueReason = qcache.RequeueReasonWaitingForEvictions
+	}
 	bookUsage(ctx, log, snapshot, cq, e)
 }
 
