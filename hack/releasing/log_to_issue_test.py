@@ -336,6 +336,62 @@ class WorkflowTest(unittest.TestCase):
                     else:
                         self.assertEqual(want_comment, comment_path.read_text())
 
+    def test_wait_for_images_check_provenance_parsing(self) -> None:
+        workflow = yaml.safe_load(WORKFLOW_PATH.read_text())
+        parse = next(step for step in workflow["jobs"]["authorize"]["steps"] if step.get("id") == "parse")
+        cases = {
+            "/wait-for-images": ("wait-for-images", "false"),
+            "/wait-for-images\nThanks": ("wait-for-images", "false"),
+            "/wait-for-images --check-provenance": ("wait-for-images", "true"),
+            "/wait-for-images --check-provenance\r\nThanks": ("wait-for-images", "true"),
+            # Both forms in one comment are two commands, which are rejected.
+            "/wait-for-images\n/wait-for-images --check-provenance": None,
+            "/wait-for-images --check-provenance\r\n/wait-for-images": None,
+            "/wait-for-images --skip-provenance": None,
+            "/wait-for-images --check-provenance 123": None,
+            "/wait-for-images --check-provenance; echo extra": None,
+            "/wait-for-prod-images --check-provenance": None,
+        }
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            write_fake_gh_for_parse(root)
+            output = root / "output"
+            event = root / "event.json"
+            for body, expected in cases.items():
+                with self.subTest(body=body):
+                    output.write_text("")
+                    (root / "updated.md").unlink(missing_ok=True)
+                    comment = {
+                        "id": 101,
+                        "body": body,
+                        "html_url": "https://example.com/comment",
+                        "created_at": "2026-12-01T10:00:00Z",
+                        "updated_at": "2026-12-01T10:00:00Z",
+                        "user": {"login": "mbobrovskyi", "type": "User"},
+                    }
+                    (root / "issue.json").write_text(json.dumps({"title": "Release v0.21.0", "body": ""}))
+                    (root / "comments.json").write_text(json.dumps([comment]))
+                    event.write_text(json.dumps({"comment": comment}))
+                    result = subprocess.run(
+                        ["bash", "-e", "-c", parse["run"]],
+                        cwd=REPO_ROOT,
+                        env={**os.environ,
+                             "PATH": directory + os.pathsep + str(Path(sys.executable).parent) + os.pathsep + os.environ["PATH"],
+                             "GH_DIR": directory, "ISSUE_NUMBER": "42",
+                             "TARGET_REPO": "kubernetes-sigs/kueue",
+                             "GITHUB_EVENT_PATH": str(event), "GITHUB_OUTPUT": str(output)},
+                        text=True, capture_output=True,
+                    )
+                    lines = output.read_text().splitlines()
+                    if expected is None:
+                        self.assertEqual(1, result.returncode, result.stderr)
+                        self.assertFalse(any(line.startswith("command=") for line in lines))
+                    else:
+                        command, check_provenance = expected
+                        self.assertEqual(0, result.returncode, result.stderr)
+                        self.assertIn(f"command={command}", lines)
+                        self.assertIn(f"check_provenance={check_provenance}", lines)
+
     def test_release_pin_cli_arguments_and_failures(self) -> None:
         workflow = yaml.safe_load(WORKFLOW_PATH.read_text())
         steps = workflow["jobs"]["release-issue-pin"]["steps"]
