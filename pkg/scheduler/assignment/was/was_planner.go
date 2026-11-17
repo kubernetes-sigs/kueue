@@ -20,7 +20,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"maps"
 	"slices"
 
 	corev1 "k8s.io/api/core/v1"
@@ -175,8 +174,7 @@ func (p *wasPlanner) scheduleWithoutPreemption(
 	pods []*corev1.Pod,
 	assignment *flavorassigner.Assignment,
 ) (podSetPlacementSummary, podSetFailureSummary, error) {
-	result, placementSummary, failures, err := p.scheduleInternal(
-		ctx, pods, simulator.WithCommittedPreemptionVictims(p.sortedCommittedVictimWorkloads()))
+	result, placementSummary, failures, err := p.scheduleInternal(ctx, pods, p.snapshot.CommittedVictimsScheduleOptions()...)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -187,6 +185,7 @@ func (p *wasPlanner) scheduleWithoutPreemption(
 		}
 	case result.WaitingForPreemption:
 		assignment.DemoteTo(flavorassigner.DeferredFit)
+		p.markWaitingForCommittedVictimPods(assignment, placementSummary)
 	}
 	return placementSummary, failures, nil
 }
@@ -196,7 +195,10 @@ func (p *wasPlanner) scheduleWithPreemption(
 	pods []*corev1.Pod,
 	assignment *flavorassigner.Assignment,
 ) (podSetPlacementSummary, podSetFailureSummary, []*preemption.Target, error) {
-	committedVictims := p.sortedCommittedVictimWorkloads()
+	committedVictimsOpts := p.snapshot.CommittedVictimsScheduleOptions()
+	// The search for targets runs as if the committed victims were gone, which
+	// matches the simulator, where their Pods are gone already. They are thus
+	// never candidates themselves.
 	revert := p.snapshot.SimulateCommittedVictimsRemoval()
 	defer revert()
 	for strategy := range p.preemptor.GetPreemptionStrategyIterator(ctx, *p.wl, p.snapshot, *assignment, preemption.WithNodeFeasibilityEvaluator(p.snapshot.DeepSimulator)) {
@@ -204,9 +206,10 @@ func (p *wasPlanner) scheduleWithPreemption(
 		result, placementSummary, failures, err := p.scheduleInternal(
 			ctx,
 			pods,
-			simulator.WithPreemptionCandidates(strategy.Candidates()),
-			simulator.WithPreemptionFilter(filter),
-			simulator.WithCommittedPreemptionVictims(committedVictims),
+			slices.Concat([]simulator.ScheduleOption{
+				simulator.WithPreemptionCandidates(strategy.Candidates()),
+				simulator.WithPreemptionFilter(filter),
+			}, committedVictimsOpts)...,
 		)
 		filter.Reset()
 		strategy.Reset()
@@ -214,8 +217,9 @@ func (p *wasPlanner) scheduleWithPreemption(
 			return nil, nil, nil, err
 		}
 		if len(failures) == 0 {
-			if result.WaitingForPreemption && len(result.PreemptionVictims) == 0 && len(committedVictims) > 0 {
+			if result.WaitingForPreemption && len(result.PreemptionVictims) == 0 && p.snapshot.HasCommittedVictims() {
 				setDeferredFit(assignment)
+				p.markWaitingForCommittedVictimPods(assignment, placementSummary)
 				return placementSummary, nil, nil, nil
 			}
 			targets, err := strategy.GetTargets(result.PreemptionVictims)
@@ -239,8 +243,19 @@ func (p *wasPlanner) scheduleWithPreemption(
 	return placementSummary, failures, nil, nil
 }
 
-func (p *wasPlanner) sortedCommittedVictimWorkloads() []workload.Reference {
-	return slices.Sorted(maps.Keys(p.snapshot.CommittedVictims().Workloads))
+// markWaitingForCommittedVictimPods marks a DeferredFit placing Pods on the
+// nodes of committed victim Pods as waiting for residual TAS Pods, as without
+// SchedulerLibraryDeepIntegration: their quota is free already, so the Workload
+// keeps its place at the head of its ClusterQueue while they terminate.
+func (p *wasPlanner) markWaitingForCommittedVictimPods(assignment *flavorassigner.Assignment, placementSummary podSetPlacementSummary) {
+	for _, nodes := range placementSummary {
+		for node := range nodes {
+			if p.snapshot.HasCommittedVictimPodsOnNode(string(node)) {
+				assignment.WaitingForResidualTASPods = true
+				return
+			}
+		}
+	}
 }
 
 func setDeferredFit(assignment *flavorassigner.Assignment) {
