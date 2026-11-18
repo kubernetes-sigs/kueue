@@ -330,7 +330,7 @@ func (c *Cache) Snapshot(ctx context.Context, options ...SnapshotOption) (*Snaps
 
 	log := ctrl.LoggerFrom(ctx)
 	clusterQueues := c.hm.ClusterQueues()
-	recordInactiveClusterQueues(log, &snap, clusterQueues)
+	keepInTree := recordInactiveClusterQueues(log, &snap, clusterQueues)
 
 	var tasSnapshots map[kueue.ResourceFlavorReference]*TASFlavorSnapshot
 	if tasEnabled {
@@ -341,7 +341,7 @@ func (c *Cache) Snapshot(ctx context.Context, options ...SnapshotOption) (*Snaps
 		}
 	}
 
-	if err := c.snapshotActiveClusterQueues(ctx, &snap, clusterQueues, opts.afsUsageLedger, tasSnapshots); err != nil {
+	if err := c.snapshotActiveClusterQueues(ctx, &snap, clusterQueues, keepInTree, opts.afsUsageLedger, tasSnapshots); err != nil {
 		return nil, err
 	}
 
@@ -364,13 +364,24 @@ func (c *Cache) snapshotCohorts(snap *Snapshot) {
 	}
 }
 
-func recordInactiveClusterQueues(log logr.Logger, snap *Snapshot, clusterQueues map[kueue.ClusterQueueReference]*clusterQueue) {
+// recordInactiveClusterQueues returns the inactive ClusterQueues that stay in
+// the snapshot tree.
+// An inactive ClusterQueue cannot admit, but its admitted Workloads still
+// count in the Cohort's usage.
+// It stays in the tree, so that the quota it borrows can be reclaimed by
+// preempting them.
+func recordInactiveClusterQueues(log logr.Logger, snap *Snapshot, clusterQueues map[kueue.ClusterQueueReference]*clusterQueue) sets.Set[kueue.ClusterQueueReference] {
+	keepInTree := sets.New[kueue.ClusterQueueReference]()
 	for _, cq := range clusterQueues {
 		if reason := skipInactiveCQReason(cq); reason != "" {
 			log.V(3).Info("Skipping ClusterQueue", "clusterQueue", klog.KRef("", string(cq.Name)), "reason", reason)
 			snap.InactiveClusterQueueSets.Insert(cq.Name)
+			if reason == inactiveCQReasonNotActive {
+				keepInTree.Insert(cq.Name)
+			}
 		}
 	}
+	return keepInTree
 }
 
 func (c *Cache) snapshotTASFlavors(
@@ -434,11 +445,12 @@ func (c *Cache) snapshotActiveClusterQueues(
 	ctx context.Context,
 	snap *Snapshot,
 	clusterQueues map[kueue.ClusterQueueReference]*clusterQueue,
+	keepInTree sets.Set[kueue.ClusterQueueReference],
 	afsUsageLedger *queueafs.AfsUsageLedger,
 	tasSnapshots map[kueue.ResourceFlavorReference]*TASFlavorSnapshot,
 ) error {
 	for _, cq := range clusterQueues {
-		if snap.InactiveClusterQueueSets.Has(cq.Name) {
+		if snap.InactiveClusterQueueSets.Has(cq.Name) && !keepInTree.Has(cq.Name) {
 			continue
 		}
 		cqSnapshot, err := c.snapshotClusterQueue(ctx, cq, afsUsageLedger)
@@ -495,15 +507,18 @@ func (c *Cache) snapshotTopologyDomainUsages(
 // admitting workloads in this scheduler snapshot. If the CQ can be considered,
 // an empty reason is returned.
 func skipInactiveCQReason(cq *clusterQueue) inactiveCQReason {
-	if !cq.Active() {
-		return inactiveCQReasonNotActive
-	}
+	// NotActive is checked last: it is the only reason that keeps the
+	// ClusterQueue in the snapshot tree, and a ClusterQueue in a cycle is
+	// also not active.
 	if cq.HasParent() && hierarchy.HasCycle(cq.Parent()) {
 		return inactiveCQReasonHasCycle
 	}
 	if features.Enabled(features.TopologyAwareScheduling) && len(cq.tasFlavors) > 0 && !cq.isTASSynced {
 		// The CQ uses a TAS flavor, but TAS usage is not synced yet.
 		return inactiveCQReasonTASUsageNotSynced
+	}
+	if !cq.Active() {
+		return inactiveCQReasonNotActive
 	}
 	return ""
 }
