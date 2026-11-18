@@ -2743,7 +2743,10 @@ func (r *JobReconciler) reconcilePodsReadyCondition(ctx context.Context, job Gen
 	condition := generatePodsReadyCondition(ctx, r.client, job, wl, r.clock, r.podsScheduledTrackingEnabled())
 	if prev := apimeta.FindStatusCondition(wl.Status.Conditions, condition.Type); prev != nil &&
 		prev.Status == condition.Status && prev.Reason == condition.Reason {
-		if prev.Message == api.TruncateConditionMessage(condition.Message) {
+		// Status and reason are unchanged. Skip the write when the message is the same,
+		// or when the workload is evicted or no longer admitted, so teardown does not
+		// rewrite the message. A status or reason change is still written below.
+		if prev.Message == api.TruncateConditionMessage(condition.Message) || !workload.IsAdmitted(wl) || workload.IsEvicted(wl) {
 			log.V(5).Info("No update for PodsReady condition")
 			return false, nil
 		}
