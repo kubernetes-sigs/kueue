@@ -894,7 +894,7 @@ func isProgressingPod(pod *corev1.Pod) bool {
 
 // listPodsOnNode returns the pods of the workload slice that are bound to the node.
 func (r *nodeReconciler) listPodsOnNode(ctx context.Context, wl *kueue.Workload, nodeName string) ([]*corev1.Pod, error) {
-	return workloadslicing.ListPodsForWorkloadSlice(ctx, r.client, wl.Namespace, workloadslicing.SliceName(wl), client.MatchingFields{
+	return workloadslicing.ListPodsForWorkloadSlice(ctx, r.client, wl.Namespace, podsSliceName(wl), client.MatchingFields{
 		indexer.PodNodeNameKey: nodeName,
 	})
 }
