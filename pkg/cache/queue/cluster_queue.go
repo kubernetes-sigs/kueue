@@ -316,7 +316,7 @@ func newClusterQueueImpl(ctx context.Context, cl *metrics.CustomLabels, wo workl
 			pendingResourcesTotal: make(map[corev1.ResourceName]resources.Amount),
 			variantResources:      newVariantPendingResources(),
 			schedulingHashes:      newSchedulingHashCounts(),
-			variantParents:        newVariantParentCounts(),
+			variantParents:        newVariantParentCounts(cl),
 			inflight:              make(map[workload.Reference]*workload.Info),
 			localQueueCounts:      newLocalQueueCounts(cl),
 		},
