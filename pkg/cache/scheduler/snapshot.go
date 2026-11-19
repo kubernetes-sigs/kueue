@@ -374,12 +374,9 @@ func (c *Cache) snapshotCohorts(snap *Snapshot) {
 	}
 }
 
-// recordInactiveClusterQueues returns the inactive ClusterQueues that stay in
-// the snapshot tree.
-// An inactive ClusterQueue cannot admit, but its admitted Workloads still
-// count in the Cohort's usage.
-// It stays in the tree, so that the quota it borrows can be reclaimed by
-// preempting them.
+// recordInactiveClusterQueues returns the inactive ClusterQueues that stay in the snapshot tree.
+// An inactive ClusterQueue cannot admit, but its admitted Workloads still count in the Cohort's usage.
+// It stays in the tree, so that the quota it borrows can be reclaimed by preempting them.
 func recordInactiveClusterQueues(log logr.Logger, snap *Snapshot, clusterQueues map[kueue.ClusterQueueReference]*clusterQueue) sets.Set[kueue.ClusterQueueReference] {
 	keepInTree := sets.New[kueue.ClusterQueueReference]()
 	for _, cq := range clusterQueues {
@@ -560,9 +557,7 @@ func (c *Cache) snapshotTopologyDomainUsages(
 // admitting workloads in this scheduler snapshot. If the CQ can be considered,
 // an empty reason is returned.
 func skipInactiveCQReason(cq *clusterQueue) inactiveCQReason {
-	// NotActive is checked last: it is the only reason that keeps the
-	// ClusterQueue in the snapshot tree, and a ClusterQueue in a cycle is
-	// also not active.
+	// NotActive is checked last: it is the only reason that keeps the ClusterQueue in the snapshot tree, and a ClusterQueue in a cycle is also not active.
 	if cq.HasParent() && hierarchy.HasCycle(cq.Parent()) {
 		return inactiveCQReasonHasCycle
 	}
