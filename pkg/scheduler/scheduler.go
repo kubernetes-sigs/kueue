@@ -44,6 +44,7 @@ import (
 	qcache "sigs.k8s.io/kueue/pkg/cache/queue"
 	queueafs "sigs.k8s.io/kueue/pkg/cache/queue/afs"
 	schdcache "sigs.k8s.io/kueue/pkg/cache/scheduler"
+	wassim "sigs.k8s.io/kueue/pkg/cache/scheduler/was"
 	controllerconstants "sigs.k8s.io/kueue/pkg/controller/constants"
 	"sigs.k8s.io/kueue/pkg/features"
 	"sigs.k8s.io/kueue/pkg/metrics"
@@ -327,14 +328,15 @@ func (e *entry) markAssumed() {
 	e.status = assumed
 }
 
-// recordAssignment stores a flavor assignment, its preemption targets, and
-// retains the earliest retry timestamp across in-cycle recomputations,
-// appending any blocking PreemptionLimit to inadmissibleMsg.
+// recordAssignment stores a flavor assignment, its preemption targets and
+// placed virtual Pods, and retains the earliest retry timestamp across in-cycle
+// recomputations, appending any blocking PreemptionLimit to inadmissibleMsg.
 // FlavorScanState aliases the stored assignment's FlavorScanState so it
 // tracks any later mutation.
 func (e *entry) recordAssignment(r assignmentResult) {
 	e.assignment = r.assignment
 	e.preemptionTargets = r.targets
+	e.placedPods = r.placedPods
 	e.retryAt = cmputil.EarliestTime(e.retryAt, r.retryAt)
 	e.inadmissibleMsg = appendBlockingLimitMessage(e.assignment.Message(), r.blockingLimit)
 	e.FlavorScanState = &e.assignment.FlavorScanState
@@ -567,8 +569,10 @@ func (s *Scheduler) processEntry(
 	// If the workload only fits because of other preemptions in this cycle,
 	// we must wait for those preemptions to complete.
 	if mode == flavorassigner.DeferredFit {
-		// With the WAS planner, a DeferredFit that conflicts with workloads
-		// booked earlier in this cycle is dropped like a Fit.
+		// With the WAS planner, the placement of a DeferredFit accounts for the
+		// workloads booked before in this cycle, unless one of them could not be
+		// placed in the deep simulator: a DeferredFit which then conflicts with
+		// it is dropped like a Fit.
 		if cq.UsesWASPlanner() && !fits {
 			e.markSkipped("Workload no longer fits after processing another workload")
 			e.quotaReservedReason = kueue.WorkloadQuotaReservedReasonWaitingForQuota
@@ -582,16 +586,19 @@ func (s *Scheduler) processEntry(
 		return
 	}
 	preemptedWorkloads.Insert(e.preemptionTargets)
-	bookUsage(ctx, log, snapshot, cq, e)
 
 	// Filter out the old workload slice from the preemption targets.
 	// The old workload slice is initially included in the preemption targets because it is treated
 	// as a preemptible target during flavor assignment. However, it should be evicted rather than preempted.
 	// Note: it is valid for either or both preemptionTargets and oldWorkloadSlice to be nil.
-	preemptionTargets, oldWorkloadSlice := workloadslicing.FindReplacedSliceTarget(e.Obj, e.preemptionTargets)
+	// The filtering works on a copy, as booking the usage needs the replaced slice.
+	preemptionTargets, oldWorkloadSlice := workloadslicing.FindReplacedSliceTarget(e.Obj, slices.Clone(e.preemptionTargets))
 	// The targets stay committed victims for the rest of the cycle, even if
 	// issuing their preemption fails: this only makes later decisions wait.
+	// Their Pods leave the scheduling simulator before the usage is booked,
+	// which places the Pods of this workload there.
 	snapshot.AddCommittedVictims(ctx, targetWorkloads(preemptionTargets)...)
+	bookUsage(ctx, log, snapshot, cq, e)
 
 	if mode == flavorassigner.Preempt {
 		e.quotaReservedReason = kueue.WorkloadQuotaReservedReasonWaitingForPreemptedWorkloads
@@ -971,6 +978,7 @@ type entry struct {
 	inadmissibleMsg      string
 	requeueReason        qcache.RequeueReason
 	preemptionTargets    []*preemption.Target
+	placedPods           []*corev1.Pod
 	retryAt              *time.Time
 	clusterQueueSnapshot *schdcache.ClusterQueueSnapshot
 	quotaReservedReason  string
@@ -1048,6 +1056,9 @@ func (e *entry) checkFitsWithDevices(
 // slice replacement this completes the move from the replaced slice, which
 // stays in its ClusterQueue so that another replacement of the same slice
 // still conflicts with this one.
+// With the deep simulator, it also places the entry's Pods into it, so that the
+// workloads which the WAS planner processes later in the cycle plan around them;
+// except for a slice replacement, as the Pods of the replaced slice still run there.
 func bookUsage(ctx context.Context, log logr.Logger, snapshot *schdcache.Snapshot, cq *schdcache.ClusterQueueSnapshot, e *entry) {
 	usage, replaced := e.bookedUsage(log)
 	if replaced != nil {
@@ -1065,6 +1076,21 @@ func bookUsage(ctx context.Context, log logr.Logger, snapshot *schdcache.Snapsho
 		// devicesFit checked the assignment, so this is not expected.
 		log.Info("Booked a Workload whose devices do not fit what is left in the cycle")
 	}
+	if replaced == nil && snapshot.DeepSimulator != nil {
+		snapshot.BookInSimulator(ctx, e.Obj, e.podsToBook(log, cq))
+	}
+}
+
+// podsToBook returns the Pods of the entry to place into the deep simulator: the
+// virtual Pods placed by the WAS planner, or those of the TAS assignment of
+// another planner.
+func (e *entry) podsToBook(log logr.Logger, cq *schdcache.ClusterQueueSnapshot) []*corev1.Pod {
+	if cq.UsesWASPlanner() {
+		return e.placedPods
+	}
+	wl := e.Obj.DeepCopy()
+	wl.Status.Admission = &kueue.Admission{ClusterQueue: e.ClusterQueue, PodSetAssignments: e.assignment.ToAPI(log, e.Obj)}
+	return wassim.VirtualPodsForWorkload(wl).Pods()
 }
 
 func (e *entry) readResourceToFlavorMapping() workload.PodSetResourcesToFlavors {
@@ -1980,6 +2006,8 @@ type assignmentResult struct {
 	// blockingLimit is the PreemptionLimit which blocked preemption candidates
 	// during the computation. It is set only when the workload cannot fit.
 	blockingLimit *policy.BlockingPreemptionLimit
+	// placedPods are the virtual Pods placed by the scheduling simulator.
+	placedPods []*corev1.Pod
 }
 
 // getAssignments computes the assignment of the workload, and adds what the
@@ -1996,7 +2024,7 @@ func (s *Scheduler) getAssignments(ctx context.Context, log logr.Logger, wl *wor
 	if err != nil {
 		return result, err
 	}
-	result.assignment, result.targets = *plan.Assignment, plan.PreemptionTargets
+	result.assignment, result.targets, result.placedPods = *plan.Assignment, plan.PreemptionTargets, plan.PlacedPods
 	// A limit which blocked a flavor that the workload does not end up needing
 	// explains nothing, so report it only when the workload cannot fit.
 	if !plan.CanFit() {

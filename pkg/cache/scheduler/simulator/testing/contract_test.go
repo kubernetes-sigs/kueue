@@ -105,6 +105,10 @@ func (f *fakeSimulator) RemoveCompositePodGroup(context.Context, *schedulingv1al
 	return nil
 }
 
+func (f *fakeSimulator) BookWorkload(context.Context, []*corev1.Pod) error {
+	return nil
+}
+
 func candidatesSeq(cs ...simulator.Candidate) iter.Seq[simulator.Candidate] {
 	return func(yield func(simulator.Candidate) bool) {
 		for _, c := range cs {
