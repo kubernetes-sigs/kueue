@@ -886,12 +886,12 @@ func TestLabelValsTracker(t *testing.T) {
 }
 
 func TestValsSetFrom(t *testing.T) {
-	got := ValsSetFrom([]string{"v1", "v2"})
+	got := valsSetFrom([]string{"v1", "v2"})
 	if diff := cmp.Diff([]string{"v1", "v2"}, got.OrderedList()); diff != "" {
 		t.Errorf("unexpected OrderedList: %s", diff)
 	}
-	if ValsSetFrom(nil) != EmptyValsSet() {
-		t.Error("expected ValsSetFrom(nil) to equal EmptyValsSet")
+	if valsSetFrom(nil) != EmptyValsSet() {
+		t.Error("expected valsSetFrom(nil) to equal EmptyValsSet")
 	}
 }
 
@@ -927,7 +927,7 @@ func TestCustomLabelsWithWorkloadValues(t *testing.T) {
 			cl := NewCustomLabels(allSourceKindEntries())
 			t.Cleanup(func() { InitMetricVectors(nil) })
 
-			got := cl.WithWorkloadValues(tc.kind, tc.values, ValsSetFrom(tc.wlVals))
+			got := cl.WithWorkloadValues(tc.kind, tc.values, valsSetFrom(tc.wlVals))
 			if diff := cmp.Diff(tc.want, got); diff != "" {
 				t.Errorf("Unexpected WithWorkloadValues (-want,+got):\n%s", diff)
 			}
