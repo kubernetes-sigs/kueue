@@ -354,12 +354,26 @@ func hasWaitForPodsReadyAnnotationChanged(oldObj, newObj client.Object) bool {
 	return false
 }
 
+// becomesManaged reports whether newObj becomes managed on this update by
+// gaining a queue-name label. The check applies to every integration, not only
+// Ray and Spark. An object that already has a queue-name is already managed.
+// With manageJobsWithoutQueueName, an object is managed before it has the label,
+// so gaining the label is not the only way an object becomes managed.
+func becomesManaged(oldObj, newObj client.Object) bool {
+	return QueueNameForObject(oldObj) == "" && QueueNameForObject(newObj) != ""
+}
+
+// ValidateWaitForPodsReadyAnnotationOnUpdate checks the annotation when its
+// parsed value changes, or when the object becomes managed (see becomesManaged).
+// Updates to unmanaged Ray and Spark objects are not validated, so an annotation
+// above maxTimeoutOnWorkload can be stored until the queue-name label is added.
+// An unchanged annotation on an already managed object is not rechecked, so a
+// lowered maxTimeoutOnWorkload does not block later updates such as suspension.
 func ValidateWaitForPodsReadyAnnotationOnUpdate(oldObj, newObj client.Object, maxTimeoutOnWorkload *metav1.Duration) field.ErrorList {
 	if !features.Enabled(features.WorkloadLevelWaitForPodsReady) {
 		return nil
 	}
-	hasChange := hasWaitForPodsReadyAnnotationChanged(oldObj, newObj)
-	if !hasChange {
+	if !hasWaitForPodsReadyAnnotationChanged(oldObj, newObj) && !becomesManaged(oldObj, newObj) {
 		return nil
 	}
 	return ValidateWaitForPodsReadyAnnotation(newObj, maxTimeoutOnWorkload)
