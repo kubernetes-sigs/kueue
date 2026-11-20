@@ -177,7 +177,12 @@ func WithCommittedPreemptionVictims(targets []workload.Reference) ScheduleOption
 type SchedulingResult struct {
 	PodPlacements     PodPlacements
 	PreemptionVictims []workload.Reference
-	Error             error
+	// WaitingForPreemption reports a "deferred fit":
+	// the placements are feasible only once some victims of preemption are gone
+	// (either the new PreemptionVictims, or just the
+	// committed victims passed with WithCommittedPreemptionVictims).
+	WaitingForPreemption bool
+	Error                error
 }
 
 type PodPlacements map[client.ObjectKey]*PodPlacement

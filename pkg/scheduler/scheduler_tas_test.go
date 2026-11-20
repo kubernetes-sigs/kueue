@@ -6560,6 +6560,11 @@ type tasScheduleTestCase struct {
 	// checkLogs, when set, enables buffered logging at verbosity 3 and is called
 	// after scheduling completes with the captured log entries.
 	checkLogs func(t *testing.T, entries ktesting.Log)
+
+	// wantSimulatorCommittedVictims are the Workloads that stay out of the simulator
+	// for the rest of the cycle, as committed preemption victims. All other
+	// Workloads released from the simulator must be put back.
+	wantSimulatorCommittedVictims []workload.Reference
 }
 
 type simulatorFactoryOverride struct {
@@ -6733,7 +6738,7 @@ func runTASScheduleTestCases(t *testing.T, cfg tasScheduleTestConfig, cases map[
 					// The recording simulator is installed only when the case enables
 					// SchedulerLibraryIntegration, so simulator expectations set without
 					// the gate would never be checked.
-					hasSimulatorExpectations := tc.failSimulatorPreemption || tc.wantSimulatorPreemptions != nil || tc.wantSimulatorReleasedTogether != nil
+					hasSimulatorExpectations := tc.failSimulatorPreemption || tc.wantSimulatorPreemptions != nil || tc.wantSimulatorReleasedTogether != nil || tc.wantSimulatorCommittedVictims != nil
 					if hasSimulatorExpectations && !tc.featureGates[features.SchedulerLibraryIntegration] {
 						t.Fatal("simulator expectations are set, but SchedulerLibraryIntegration is not enabled in featureGates")
 					}
@@ -6943,10 +6948,15 @@ func runTASScheduleTestCases(t *testing.T, cfg tasScheduleTestConfig, cases map[
 						if diff := cmp.Diff(tc.wantSimulatorPreemptions, gotPreemptions, cmpopts.EquateEmpty(), sortRefs); diff != "" {
 							t.Errorf("unexpected preemptions reported to the simulator (-want/+got):\n%s", diff)
 						}
+						var notReverted []workload.Reference
 						for i, r := range recordingFactory.recorders {
-							if r.reverted != r.released {
-								t.Errorf("simulator %d: preemptions reverted = %d, want %d: the simulated cluster must be restored", i, r.reverted, r.released)
+							if got, want := r.released-r.reverted, r.releasedNow.Len(); got != want {
+								t.Errorf("simulator %d: %d preemptions not reverted, but %d Workloads still out of it", i, got, want)
 							}
+							notReverted = append(notReverted, sets.List(r.releasedNow)...)
+						}
+						if diff := cmp.Diff(tc.wantSimulatorCommittedVictims, notReverted, cmpopts.EquateEmpty(), sortRefs); diff != "" {
+							t.Errorf("unexpected Workloads left out of the simulators: the simulated cluster must be restored, except for committed victims (-want/+got):\n%s", diff)
 						}
 						if tc.wantSimulatorReleasedTogether != nil {
 							gotTogether := sets.List(recordingFactory.releasedTogether())

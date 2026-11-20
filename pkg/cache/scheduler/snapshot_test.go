@@ -66,7 +66,18 @@ var snapCmpOpts = cmp.Options{
 	cmpopts.IgnoreUnexported(hierarchy.ClusterQueue[*CohortSnapshot]{}),
 	cmpopts.IgnoreUnexported(hierarchy.Manager[*ClusterQueueSnapshot, *CohortSnapshot]{}),
 	cmpopts.IgnoreFields(metav1.Condition{}, "LastTransitionTime"),
-	cmpopts.IgnoreFields(Snapshot{}, "ShallowSimulator", "DeepSimulator", "NativeNodeEvaluator", "DRAChecker", "hostnameLeafTASFlavors", "nodesSnapshot", "candidateOrderCache", "residualTASPods"),
+	cmpopts.IgnoreFields(
+		Snapshot{},
+		"ShallowSimulator",
+		"DeepSimulator",
+		"NativeNodeEvaluator",
+		"DRAChecker",
+		"hostnameLeafTASFlavors",
+		"nodesSnapshot",
+		"candidateOrderCache",
+		"residualTASPods",
+		"committedVictims",
+	),
 	cmpopts.IgnoreFields(ClusterQueueSnapshot{}, "released"),
 }
 
@@ -3112,9 +3123,9 @@ func TestSimulatePodRemovalUsesTheSimulatorOfThePlanner(t *testing.T) {
 			planner:     kueue.KubeSchedulerShallowIntegration,
 			wantShallow: []workload.Reference{"default/victim"},
 		},
+		// The Pods of the victims, committed ones, are out of the deep simulator already.
 		"WAS planner": {
-			planner:  kueue.KubeSchedulerDeepIntegration,
-			wantDeep: []workload.Reference{"default/victim"},
+			planner: kueue.KubeSchedulerDeepIntegration,
 		},
 	}
 	for name, tc := range cases {

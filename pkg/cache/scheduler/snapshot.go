@@ -85,6 +85,9 @@ type Snapshot struct {
 	// reservation covers them. Retained only for this scheduling cycle so the
 	// planner can distinguish eventual release from capacity to preempt.
 	residualTASPods []tasPodUsageValue
+
+	// committedVictims are the Workloads whose eviction is committed, see the type comment.
+	committedVictims CommittedVictims
 }
 
 func (s *Snapshot) CandidateOrder() *CandidateOrderCache {
@@ -705,7 +708,9 @@ func (s *Snapshot) SimulatePodRemoval(ctx context.Context, log logr.Logger, cq *
 	sim := s.SimulatorFor(cq)
 	// The default simulator reports the same cluster whatever is running, so there is
 	// nothing to take out of it and nothing cached to drop.
-	if sim == nil || !features.Enabled(features.SchedulerLibraryIntegration) {
+	// With the WAS planner, the Pods belong to committed victim Workloads, and
+	// hence have been already removed from the deep simulator for the whole cycle.
+	if sim == nil || !features.Enabled(features.SchedulerLibraryIntegration) || cq.UsesWASPlanner() {
 		return func() {}
 	}
 	reverts := make([]func() error, 0, len(workloads))

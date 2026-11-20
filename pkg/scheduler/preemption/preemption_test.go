@@ -70,6 +70,7 @@ var snapCmpOpts = cmp.Options{
 		"nodesSnapshot",
 		"candidateOrderCache",
 		"residualTASPods",
+		"committedVictims",
 	),
 	cmp.AllowUnexported(hierarchy.Manager[*schdcache.ClusterQueueSnapshot, *schdcache.CohortSnapshot]{}),
 	cmpopts.IgnoreFields(hierarchy.Manager[*schdcache.ClusterQueueSnapshot, *schdcache.CohortSnapshot]{}, "cohortFactory"),
