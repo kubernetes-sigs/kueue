@@ -2079,6 +2079,9 @@ func TestStrictFIFORequeueIfNotPresent(t *testing.T) {
 		RequeueReasonNamespaceMismatch: {
 			wantInadmissible: true,
 		},
+		RequeueReasonReplacementClusterMismatch: {
+			wantInadmissible: true,
+		},
 		RequeueReasonGeneric: {
 			wantInadmissible: false,
 		},
@@ -2103,6 +2106,9 @@ func TestStrictFIFORequeueIfNotPresent(t *testing.T) {
 			gotInadmissible := cq.workloads.inadmissible.hasKey(workload.Key(wl))
 			if test.wantInadmissible != gotInadmissible {
 				t.Errorf("Got inadmissible after requeue %t, want %t", gotInadmissible, test.wantInadmissible)
+			}
+			if gotActive := cq.workloads.GetActive(workload.Key(wl)) != nil; gotActive == test.wantInadmissible {
+				t.Errorf("Got active after requeue %t, want %t", gotActive, !test.wantInadmissible)
 			}
 
 			if ok := cq.RequeueIfNotPresent(ctx, workload.NewInfo(log, wl), reason, ""); ok {

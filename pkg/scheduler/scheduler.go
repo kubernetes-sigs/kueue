@@ -29,10 +29,13 @@ import (
 
 	"github.com/go-logr/logr"
 	corev1 "k8s.io/api/core/v1"
+	apiequality "k8s.io/apimachinery/pkg/api/equality"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	apimeta "k8s.io/apimachinery/pkg/api/meta"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/sets"
 	"k8s.io/client-go/tools/events"
+	"k8s.io/client-go/util/retry"
 	"k8s.io/klog/v2"
 	"k8s.io/utils/clock"
 	"k8s.io/utils/ptr"
@@ -77,14 +80,16 @@ const (
 )
 
 var (
-	realClock                  = clock.RealClock{}
-	plannersWithDevicesSupport = sets.New(kueue.KueueNative, kueue.KubeSchedulerShallowIntegration)
+	realClock                   = clock.RealClock{}
+	errAdmissionSnapshotChanged = errors.New("workload changed before first-pass admission")
+	plannersWithDevicesSupport  = sets.New(kueue.KueueNative, kueue.KubeSchedulerShallowIntegration)
 )
 
 type Scheduler struct {
 	queues                              *qcache.Manager
 	cache                               *schdcache.Cache
 	client                              client.Client
+	admissionReader                     client.Reader
 	recorder                            events.EventRecorder
 	admissionRoutineWrapper             routine.Wrapper
 	preemptor                           *preemption.Preemptor
@@ -105,6 +110,7 @@ type Scheduler struct {
 }
 
 type options struct {
+	admissionReader                     client.Reader
 	podsReadyRequeuingTimestamp         config.RequeuingTimestamp
 	fairSharing                         *config.FairSharing
 	admissionFairSharing                *config.AdmissionFairSharing
@@ -216,10 +222,21 @@ func WithFailedTASReplacementRecoveryTimeout(timeout *time.Duration) Option {
 	}
 }
 
+// WithAdmissionReader sets the uncached reader used to refresh conflicting
+// first-pass admission writes. It defaults to the scheduler client.
+func WithAdmissionReader(reader client.Reader) Option {
+	return func(o *options) {
+		o.admissionReader = reader
+	}
+}
+
 func New(queues *qcache.Manager, cache *schdcache.Cache, cl client.Client, recorder events.EventRecorder, opts ...Option) *Scheduler {
 	options := defaultOptions
 	for _, opt := range opts {
 		opt(&options)
+	}
+	if options.admissionReader == nil {
+		options.admissionReader = cl
 	}
 	if options.resourceFormatter == nil {
 		options.resourceFormatter = resources.NewResourceFormatter()
@@ -228,11 +245,12 @@ func New(queues *qcache.Manager, cache *schdcache.Cache, cl client.Client, recor
 		PodsReadyRequeuingTimestamp: options.podsReadyRequeuingTimestamp,
 	}
 	s := &Scheduler{
-		fairSharing: options.fairSharing,
-		queues:      queues,
-		cache:       cache,
-		client:      cl,
-		recorder:    recorder,
+		fairSharing:     options.fairSharing,
+		queues:          queues,
+		cache:           cache,
+		client:          cl,
+		admissionReader: options.admissionReader,
+		recorder:        recorder,
 		preemptor: preemption.New(
 			cl,
 			wo,
@@ -586,12 +604,6 @@ func (s *Scheduler) processEntry(
 	}
 
 	s.waitForPodsReadyIfNeeded(ctx, log, e)
-
-	// Copy ClusterName from old slice before admission (needed for MultiKueue).
-	if features.Enabled(features.ElasticJobsViaWorkloadSlices) && oldWorkloadSlice != nil {
-		e.Obj = e.Obj.DeepCopy()
-		e.Obj.Status.ClusterName = oldWorkloadSlice.WorkloadInfo.Obj.Status.ClusterName
-	}
 
 	if features.Enabled(features.ConcurrentAdmission) && concurrentadmission.IsVariant(e.Obj) {
 		if lessFavorableSibling := s.findAdmittedLessFavorableSibling(&e.Info, snapshot); lessFavorableSibling != nil {
@@ -1087,6 +1099,14 @@ func (s *Scheduler) nominateWorkload(ctx context.Context, log logr.Logger, h qca
 				e.requeueReason = qcache.RequeueReasonNamespaceMismatch
 			}
 		}
+	} else if predecessor := replacementWithConflictingCluster(&e.Info, snap); predecessor != nil {
+		// An incompatible replacement cannot reserve quota or issue preemptions.
+		// Let the queue handle it as an un-nominated workload while the conflict persists.
+		e.inadmissibleMsg = fmt.Sprintf("A workload assigned to cluster %q cannot replace a Workload assigned to cluster %q",
+			workload.ClusterName(e.Obj), workload.ClusterName(predecessor.Obj))
+		e.requeueReason = qcache.RequeueReasonReplacementClusterMismatch
+		e.quotaReservedReason = kueue.WorkloadQuotaReservedReasonMisconfigured
+		e.FlavorScanState = nil
 	} else if result, err := s.getAssignments(ctx, log, &e.Info, snap); err != nil {
 		log.Error(err, "Failed to compute the initial assignment")
 		e.inadmissibleMsg = err.Error()
@@ -1097,6 +1117,20 @@ func (s *Scheduler) nominateWorkload(ctx context.Context, log logr.Logger, h qca
 		return e, true
 	}
 	return e, false
+}
+
+func replacementWithConflictingCluster(wl *workload.Info, snap *schdcache.Snapshot) *workload.Info {
+	if wl.Obj.Status.ClusterName != nil {
+		_, predecessor := workloadslicing.ReplacedWorkloadSlice(wl, snap)
+		if predecessor != nil && hasReplacementClusterMismatch(wl.Obj.Status.ClusterName, predecessor.Obj.Status.ClusterName) {
+			return predecessor
+		}
+	}
+	return nil
+}
+
+func hasReplacementClusterMismatch(assigned, inherited *string) bool {
+	return assigned != nil && inherited != nil && *assigned != *inherited
 }
 
 func (s *Scheduler) updateAssignmentIfNeeded(
@@ -1297,15 +1331,21 @@ func (s *Scheduler) admit(ctx context.Context, e *entry, cq *schdcache.ClusterQu
 		PodSetAssignments: e.assignment.ToAPI(log, e.Obj),
 	}
 
+	// A MultiKueue replacement must run in the same cluster as its predecessor.
+	var inheritedCluster *string
+	if features.Enabled(features.ElasticJobsViaWorkloadSlices) && oldWorkloadSlice != nil {
+		inheritedCluster = oldWorkloadSlice.WorkloadInfo.Obj.Status.ClusterName
+	}
+
 	consideredStr := flavorassigner.FormatFlavorAssignmentAttemptsForEvents(e.assignment)
-	cacheWl, err := s.assumeWorkload(ctx, log, e, cq, admission)
+	cacheWl, err := s.assumeWorkload(ctx, log, e, cq, admission, inheritedCluster)
 	if err != nil {
 		return err
 	}
 
 	newWorkload := e.Obj.DeepCopy()
 	s.admissionRoutineWrapper.Run(func() {
-		err := s.patchWorkloadAdmission(ctx, log, newWorkload, cq, admission)
+		err := s.patchWorkloadAdmission(ctx, log, newWorkload, cq, admission, inheritedCluster)
 		if err == nil {
 			// Make sure the preemption expectation for an assumed workload is satisfied.
 			// See: https://github.com/kubernetes-sigs/kueue/issues/11480
@@ -1346,7 +1386,7 @@ func (s *Scheduler) admit(ctx context.Context, e *entry, cq *schdcache.ClusterQu
 			return
 		}
 
-		if apierrors.IsConflict(err) && workload.NeedsSecondPass(e.Obj) {
+		if apierrors.IsConflict(err) || errors.Is(err, errAdmissionSnapshotChanged) {
 			log.V(3).Info("Skipped admission write for a workload whose state changed during scheduling")
 			s.recorder.Eventf(e.Obj, nil, corev1.EventTypeWarning, "OutdatedScheduleCycle", "OutdatedScheduleCycle",
 				api.TruncateEventMessage("Skipped admission write because the workload changed while it was being scheduled"))
@@ -1365,32 +1405,93 @@ func (s *Scheduler) patchWorkloadAdmission(
 	wl *kueue.Workload,
 	cq *schdcache.ClusterQueueSnapshot,
 	admission *kueue.Admission,
+	inheritedCluster *string,
 ) error {
-	replacedNodeName := workload.FirstUnhealthyNodeName(wl)
-	// Count a replacement only when this admission moves the workload off the
-	// unhealthy node it was assigned to. A successful write that still places
-	// pods on that node is not a replacement.
-	replacingAssignedNode := utiltas.HasTASAssignmentOnNode(wl.Status.Admission, replacedNodeName)
-	patchOptions := []workloadpatching.PatchStatusOption{
-		workloadpatching.WithRetryOnConflict(),
-		workloadpatching.WithLooseOnApply(),
+	patch := func(current *kueue.Workload) error {
+		replacedNodeName := workload.FirstUnhealthyNodeName(current)
+		// Count a replacement only when the write moves the workload off the
+		// unhealthy node it was assigned to.
+		replacingAssignedNode := utiltas.HasTASAssignmentOnNode(current.Status.Admission, replacedNodeName)
+		err := workloadpatching.PatchAdmissionStatus(ctx, s.client, current, s.clock, func(current *kueue.Workload) (bool, error) {
+			if hasReplacementClusterMismatch(current.Status.ClusterName, inheritedCluster) {
+				return false, errAdmissionSnapshotChanged
+			}
+			s.prepareWorkload(log, current, cq, admission, inheritedCluster)
+			updateUnhealthyNodesAfterTASReplacement(log, current, replacedNodeName)
+			return true, nil
+		}, workloadpatching.WithStrictPatch(), workloadpatching.WithStrictApply())
+		if err == nil && admission != nil && replacingAssignedNode && !utiltas.HasTASAssignmentOnNode(admission, replacedNodeName) {
+			metrics.ReportTASNodeReplacement(admission.ClusterQueue, metrics.TASNodeReplacementResultReplaced, s.customLabels.CQGet(admission.ClusterQueue), s.roleTracker)
+		}
+		return err
 	}
 	if workload.NeedsSecondPass(wl) {
-		// Send the workload's resourceVersion, without retry, so a write based on an outdated copy fails with Conflict instead of overwriting newer state.
-		patchOptions = []workloadpatching.PatchStatusOption{
-			workloadpatching.WithStrictPatch(),
-			workloadpatching.WithStrictApply(),
+		// Second-pass recovery is tied to this exact status snapshot.
+		return patch(wl)
+	}
+
+	// Start with the evaluated version. On conflict, reuse the assignment
+	// only if the same Workload still has the evaluated spec and can be
+	// admitted. Job ownership, annotations, Ready check updates, and
+	// reclaimable pod counts can change placement without advancing the
+	// generation. The retry must also be strict, since another update
+	// can land after the read.
+	current := wl
+	return retry.RetryOnConflict(retry.DefaultRetry, func() error {
+		if current == nil {
+			latest := &kueue.Workload{}
+			if err := s.admissionReader.Get(ctx, client.ObjectKeyFromObject(wl), latest); err != nil {
+				return err
+			}
+			if latest.UID != wl.UID || latest.Generation != wl.Generation ||
+				latest.Labels[controllerconstants.JobUIDLabel] != wl.Labels[controllerconstants.JobUIDLabel] ||
+				!maps.Equal(latest.Annotations, wl.Annotations) {
+				return errAdmissionSnapshotChanged
+			}
+			if !apiequality.Semantic.DeepEqual(readyPodSetUpdates(latest), readyPodSetUpdates(wl)) {
+				return errAdmissionSnapshotChanged
+			}
+			if features.Enabled(features.ReclaimablePods) &&
+				!workload.ReclaimablePodsAreEqual(latest.Status.ReclaimablePods, wl.Status.ReclaimablePods) {
+				return errAdmissionSnapshotChanged
+			}
+			if !latest.DeletionTimestamp.IsZero() || !workload.IsAdmissible(latest) ||
+				workload.HasRetryChecks(latest) || workload.HasRejectedChecks(latest) ||
+				apimeta.IsStatusConditionFalse(latest.Status.Conditions, kueue.WorkloadRequeued) {
+				return errAdmissionSnapshotChanged
+			}
+			if state := latest.Status.RequeueState; state != nil && state.RequeueAt != nil && s.clock.Now().Before(state.RequeueAt.Time) {
+				return errAdmissionSnapshotChanged
+			}
+			current = latest
+		}
+		if err := patch(current); err != nil {
+			current = nil
+			return err
+		}
+		*wl = *current
+		return nil
+	})
+}
+
+func readyPodSetUpdates(wl *kueue.Workload) map[kueue.PodSetReference][]kueue.PodSetUpdate {
+	var updates map[kueue.PodSetReference][]kueue.PodSetUpdate
+	for _, check := range wl.Status.AdmissionChecks {
+		if check.State != kueue.CheckStateReady {
+			continue
+		}
+		for _, update := range check.PodSetUpdates {
+			if apiequality.Semantic.DeepEqual(update, kueue.PodSetUpdate{Name: update.Name}) {
+				continue
+			}
+			if updates == nil {
+				updates = make(map[kueue.PodSetReference][]kueue.PodSetUpdate)
+			}
+			// The placement code merges the updates in check order for each PodSet.
+			updates[update.Name] = append(updates[update.Name], update)
 		}
 	}
-	err := workloadpatching.PatchAdmissionStatus(ctx, s.client, wl, s.clock, func(wl *kueue.Workload) (bool, error) {
-		s.prepareWorkload(log, wl, cq, admission)
-		updateUnhealthyNodesAfterTASReplacement(log, wl, replacedNodeName)
-		return true, nil
-	}, patchOptions...)
-	if err == nil && admission != nil && replacingAssignedNode && !utiltas.HasTASAssignmentOnNode(admission, replacedNodeName) {
-		metrics.ReportTASNodeReplacement(admission.ClusterQueue, metrics.TASNodeReplacementResultReplaced, s.customLabels.CQGet(admission.ClusterQueue), s.roleTracker)
-	}
-	return err
+	return updates
 }
 
 func updateUnhealthyNodesAfterTASReplacement(log logr.Logger, wl *kueue.Workload, replacedNodeName string) {
@@ -1414,7 +1515,11 @@ func updateUnhealthyNodesAfterTASReplacement(log logr.Logger, wl *kueue.Workload
 	wl.Status.UnhealthyNodes = nil
 }
 
-func (s *Scheduler) prepareWorkload(log logr.Logger, wl *kueue.Workload, cq *schdcache.ClusterQueueSnapshot, admission *kueue.Admission) {
+func (s *Scheduler) prepareWorkload(log logr.Logger, wl *kueue.Workload, cq *schdcache.ClusterQueueSnapshot, admission *kueue.Admission, inheritedCluster *string) {
+	if inheritedCluster != nil {
+		wl.Status.ClusterName = inheritedCluster
+		wl.Status.NominatedClusterNames = nil
+	}
 	workload.SetQuotaReservation(wl, admission, s.clock)
 	if workload.HasAllRequiredChecks(log, wl, cq.AdmissionChecks) {
 		// sync Admitted, ignore the result since an API update is always done.
@@ -1422,9 +1527,9 @@ func (s *Scheduler) prepareWorkload(log logr.Logger, wl *kueue.Workload, cq *sch
 	}
 }
 
-func (s *Scheduler) assumeWorkload(ctx context.Context, log logr.Logger, e *entry, cq *schdcache.ClusterQueueSnapshot, admission *kueue.Admission) (*kueue.Workload, error) {
+func (s *Scheduler) assumeWorkload(ctx context.Context, log logr.Logger, e *entry, cq *schdcache.ClusterQueueSnapshot, admission *kueue.Admission, inheritedCluster *string) (*kueue.Workload, error) {
 	cacheWl := e.Obj.DeepCopy()
-	s.prepareWorkload(log, cacheWl, cq, admission)
+	s.prepareWorkload(log, cacheWl, cq, admission, inheritedCluster)
 	if workload.NeedsSecondPass(e.Obj) {
 		// A missing cache entry or another resourceVersion means the cache and this pass saw different versions, so retry the pass instead of overwriting the entry.
 		if !s.cache.UpdateWorkloadIfUnchanged(ctx, log, cacheWl, workload.WithEffectivePodSpecs(e.EffectivePodSpecs)) {
@@ -1561,6 +1666,11 @@ func (s *Scheduler) requeueAndUpdate(ctx context.Context, e entry) {
 
 	// RequeueWorkload resets e.ClusterQueue for non-admitted workloads.
 	cqName := e.ClusterQueue
+	mismatch := e.requeueReason == qcache.RequeueReasonReplacementClusterMismatch
+	// RequeueWorkload refreshes e.Info in place with the newest workload, so
+	// remember the snapshot this verdict was computed on; a refresh to a newer
+	// version makes the verdict stale.
+	verdictRV := e.Obj.ResourceVersion
 	added := s.queues.RequeueWorkload(ctx, &e.Info, e.requeueReason, qcache.QuotaReservedReason(e.quotaReservedReason))
 	if added && e.mayNeedDelayedInadmissibleNotify() && e.retryAt != nil {
 		qcache.NotifyRetryInadmissibleAfter(s.queues, sets.New(cqName), e.retryAt.Sub(s.clock.Now()))
@@ -1572,8 +1682,24 @@ func (s *Scheduler) requeueAndUpdate(ctx context.Context, e entry) {
 			log.V(3).Info("Skipping Workload status update", "workload", klog.KObj(e.Obj), "reason", e.inadmissibleMsg)
 			return
 		}
+		if mismatch && e.Obj.ResourceVersion != verdictRV {
+			// RequeueWorkload refreshed the checked-out snapshot with a newer
+			// object, so this verdict is stale. The workload is already requeued
+			// and will be judged again; drop the write instead of landing the
+			// stale conditions and event on the new version.
+			log.V(3).Info("Workload status not updated because the requeue refreshed the checked-out snapshot", "workload", klog.KObj(e.Obj))
+			return
+		}
 		wl := e.Obj.DeepCopy()
 		condReason := workload.UnadmittedWorkloadReasonWithFallback(e.quotaReservedReason, "Pending")
+		// The replacement-cluster mismatch write must not restore an assignment
+		// another controller cleared concurrently, so it uses a strict patch and
+		// treats a conflict as stale. Other status writes keep tolerating
+		// concurrent changes.
+		patchOpts := []workloadpatching.PatchStatusOption{workloadpatching.WithLooseOnApply(), workloadpatching.WithRetryOnConflict()}
+		if mismatch {
+			patchOpts = []workloadpatching.PatchStatusOption{workloadpatching.WithStrictPatch(), workloadpatching.WithStrictApply()}
+		}
 		if err := workloadpatching.PatchAdmissionStatus(ctx, s.client, wl, s.clock, func(wl *kueue.Workload) (bool, error) {
 			updated := workload.UnsetQuotaReservationWithCondition(wl, condReason, e.inadmissibleMsg, s.clock.Now())
 			if workload.PropagateResourceRequests(wl, &e.Info, s.resourceFormatter) {
@@ -1583,9 +1709,16 @@ func (s *Scheduler) requeueAndUpdate(ctx context.Context, e entry) {
 				updated = true
 			}
 			return updated, nil
-		}, workloadpatching.WithLooseOnApply(), workloadpatching.WithRetryOnConflict()); err != nil {
+		}, patchOpts...); err != nil {
 			if apierrors.IsNotFound(err) {
 				log.V(3).Info("Workload status not updated because it was deleted")
+				return
+			}
+			if mismatch && apierrors.IsConflict(err) {
+				// The Workload changed since the scheduler read it. It is already
+				// requeued, so drop this stale snapshot instead of restoring fields
+				// another controller may have cleared.
+				log.V(3).Info("Workload status not updated because it changed")
 				return
 			}
 			log.Error(err, "Could not update Workload status")
