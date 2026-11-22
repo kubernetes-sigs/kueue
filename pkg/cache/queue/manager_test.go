@@ -2189,8 +2189,10 @@ func TestRequeueWorkload(t *testing.T) {
 		popped   bool
 		// requeueWorkload is what the cluster holds by the time of the requeue,
 		// when it changed after the pop. Defaults to workload.
-		requeueWorkload *kueue.Workload
-		wantRequeued    bool
+		requeueWorkload        *kueue.Workload
+		requeueReason          RequeueReason
+		wantRequeued           bool
+		wantActiveAfterRequeue *bool
 		// wantTrackedClusterQueue is where the workload ends up right after the
 		// requeue.
 		wantTrackedClusterQueue kueue.ClusterQueueReference
@@ -2322,6 +2324,25 @@ func TestRequeueWorkload(t *testing.T) {
 			wantRequeued:              false,
 			wantRecoveredClusterQueue: "cq",
 		},
+		"replacement cluster assignment unchanged while popped": {
+			workload:               utiltestingapi.MakeWorkload("wl", "").Queue("foo").ClusterName("other").Obj(),
+			inClient:               true,
+			inQueue:                true,
+			popped:                 true,
+			requeueReason:          RequeueReasonReplacementClusterMismatch,
+			wantRequeued:           true,
+			wantActiveAfterRequeue: new(false),
+		},
+		"replacement cluster assignment cleared while popped": {
+			workload:               utiltestingapi.MakeWorkload("wl", "").Queue("foo").ClusterName("other").Obj(),
+			inClient:               true,
+			inQueue:                true,
+			popped:                 true,
+			requeueWorkload:        utiltestingapi.MakeWorkload("wl", "").Queue("foo").Obj(),
+			requeueReason:          RequeueReasonReplacementClusterMismatch,
+			wantRequeued:           true,
+			wantActiveAfterRequeue: new(true),
+		},
 		"queue name points at another ClusterQueue": {
 			workload: utiltestingapi.MakeWorkload("wl", "").
 				Queue("foo").
@@ -2377,8 +2398,14 @@ func TestRequeueWorkload(t *testing.T) {
 					t.Fatalf("ClusterQueue %q does not claim %q after the pop", "cq", workload.Key(tc.workload))
 				}
 			}
-			if requeued := manager.RequeueWorkload(ctx, info, RequeueReasonGeneric, ""); requeued != tc.wantRequeued {
+			if requeued := manager.RequeueWorkload(ctx, info, tc.requeueReason, ""); requeued != tc.wantRequeued {
 				t.Errorf("RequeueWorkload returned %t, want %t", requeued, tc.wantRequeued)
+			}
+			if tc.wantActiveAfterRequeue != nil {
+				active := manager.hm.ClusterQueue("cq").workloads.GetActive(workload.Key(tc.workload)) != nil
+				if active != *tc.wantActiveAfterRequeue {
+					t.Errorf("Workload active after requeue = %t, want %t", active, *tc.wantActiveAfterRequeue)
+				}
 			}
 			if tc.popped && manager.hm.ClusterQueue("cq").workloads.HasInflight(workload.Key(tc.workload)) {
 				t.Errorf("ClusterQueue %q still claims %q", "cq", workload.Key(tc.workload))

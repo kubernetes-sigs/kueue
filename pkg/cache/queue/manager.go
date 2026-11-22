@@ -28,6 +28,7 @@ import (
 	"k8s.io/apimachinery/pkg/util/sets"
 	"k8s.io/klog/v2"
 	"k8s.io/utils/clock"
+	"k8s.io/utils/ptr"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/event"
@@ -924,6 +925,10 @@ func (m *Manager) requeueWorkloadLocked(ctx context.Context, info *workload.Info
 		}
 		options = append(options, workload.WithPreserveTotalRequests())
 	}
+	// A cluster assignment can change while a replacement is checked out,
+	// when PushOrUpdate cannot move it back to the active queue.
+	clusterAssignmentChanged := reason == RequeueReasonReplacementClusterMismatch &&
+		!ptr.Equal(info.Obj.Status.ClusterName, w.Status.ClusterName)
 	info.Update(log, &w, options...)
 	m.addWorkload(info, q)
 
@@ -934,7 +939,7 @@ func (m *Manager) requeueWorkloadLocked(ctx context.Context, info *workload.Info
 	}
 
 	var added bool
-	if draRequestsRefreshed && reason != RequeueReasonNamespaceMismatch {
+	if clusterAssignmentChanged || (draRequestsRefreshed && reason != RequeueReasonNamespaceMismatch) {
 		added = cq.requeueIfNotPresent(log, info, true, reason, quotaReservedReason)
 	} else {
 		added = cq.RequeueIfNotPresent(ctx, info, reason, quotaReservedReason)
