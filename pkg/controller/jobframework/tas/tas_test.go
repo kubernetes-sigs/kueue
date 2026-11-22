@@ -19,6 +19,7 @@ package tas
 import (
 	"strconv"
 	"testing"
+	"time"
 
 	"github.com/google/go-cmp/cmp"
 	"github.com/google/go-cmp/cmp/cmpopts"
@@ -29,6 +30,7 @@ import (
 
 	kueue "sigs.k8s.io/kueue/apis/kueue/v1beta2"
 	"sigs.k8s.io/kueue/pkg/features"
+	utiltestingapi "sigs.k8s.io/kueue/pkg/util/testing/v1beta2"
 )
 
 func TestPodSetTopologyRequestBuilder(t *testing.T) {
@@ -38,6 +40,7 @@ func TestPodSetTopologyRequestBuilder(t *testing.T) {
 		podIndexLabel      *string
 		subGroupIndexLabel *string
 		subGroupCount      *int32
+		existing           *kueue.PodSetTopologyRequest
 		wantReq            *kueue.PodSetTopologyRequest
 		wantErr            error
 	}{
@@ -301,6 +304,47 @@ func TestPodSetTopologyRequestBuilder(t *testing.T) {
 			},
 			wantErr: errParseTopologyConstraints,
 		},
+		"existing reservation: multi-layer constraints retained with TASMultiLayerTopology off": {
+			featureGates: map[featuregate.Feature]bool{
+				features.TASMultiLayerTopology: false,
+			},
+			meta: &metav1.ObjectMeta{
+				Annotations: map[string]string{
+					kueue.PodSetRequiredTopologyAnnotation:                 "cloud.com/block",
+					kueue.PodSetSliceRequiredTopologyConstraintsAnnotation: `[{"topology":"cloud.com/rack","size":16},{"topology":"kubernetes.io/hostname","size":2}]`,
+				},
+			},
+			existing: &kueue.PodSetTopologyRequest{
+				Required: new("cloud.com/block"),
+				PodsetSliceRequiredTopologyConstraints: []kueue.PodsetSliceRequiredTopologyConstraint{
+					{Topology: "cloud.com/rack", Size: 16},
+					{Topology: "kubernetes.io/hostname", Size: 2},
+				},
+			},
+			wantReq: &kueue.PodSetTopologyRequest{
+				Required: new("cloud.com/block"),
+				PodsetSliceRequiredTopologyConstraints: []kueue.PodsetSliceRequiredTopologyConstraint{
+					{Topology: "cloud.com/rack", Size: 16},
+					{Topology: "kubernetes.io/hostname", Size: 2},
+				},
+			},
+		},
+		"existing reservation: legacy Unconstrained=false kept with TASRejectFalseUnconstrainedTopology on": {
+			featureGates: map[featuregate.Feature]bool{
+				features.TASRejectFalseUnconstrainedTopology: true,
+			},
+			meta: &metav1.ObjectMeta{
+				Annotations: map[string]string{
+					kueue.PodSetUnconstrainedTopologyAnnotation: "false",
+				},
+			},
+			existing: &kueue.PodSetTopologyRequest{
+				Unconstrained: new(false),
+			},
+			wantReq: &kueue.PodSetTopologyRequest{
+				Unconstrained: new(false),
+			},
+		},
 	}
 	for name, tc := range testCases {
 		t.Run(name, func(t *testing.T) {
@@ -311,7 +355,13 @@ func TestPodSetTopologyRequestBuilder(t *testing.T) {
 			b.PodIndexLabel(tc.podIndexLabel)
 			b.SubGroup(tc.subGroupIndexLabel, tc.subGroupCount)
 
-			gotReq, gotErr := b.Build()
+			var gotReq *kueue.PodSetTopologyRequest
+			var gotErr error
+			if tc.existing != nil {
+				gotReq, gotErr = b.BuildForExistingReservation(tc.existing)
+			} else {
+				gotReq, gotErr = b.Build()
+			}
 
 			if diff := cmp.Diff(tc.wantReq, gotReq); len(diff) != 0 {
 				t.Errorf("Unexpected request (-want,+got):\n%s", diff)
@@ -377,6 +427,66 @@ func TestDefaultPodIndexOffsetForPodSetGroup(t *testing.T) {
 
 			if diff := cmp.Diff(tc.wantMeta, tc.meta); len(diff) != 0 {
 				t.Errorf("Unexpected metadata (-want,+got):\n%s", diff)
+			}
+		})
+	}
+}
+
+func TestNeedsTopologyCheck(t *testing.T) {
+	now := time.Now()
+	group := utiltestingapi.MakeWorkload("workload", "namespace").Group()
+	admission := utiltestingapi.MakeAdmission("cluster-queue").Obj()
+	reserved := group.Clone().ReserveQuotaAt(admission, now)
+
+	testCases := map[string]struct {
+		workload *kueue.Workload
+		want     bool
+	}{
+		"pending without quota reservation": {
+			workload: group.Obj(),
+			want:     true,
+		},
+		"admission without quota reservation": {
+			workload: group.Clone().Admission(admission).Obj(),
+		},
+		"quota reserved with a pending admission check": {
+			workload: reserved.Clone().AdmissionCheck(kueue.AdmissionCheckState{State: kueue.CheckStatePending}).Obj(),
+			want:     true,
+		},
+		"quota reserved without admission checks": {
+			workload: reserved.Obj(),
+		},
+		"admitted": {
+			workload: reserved.Clone().
+				AdmissionCheck(kueue.AdmissionCheckState{State: kueue.CheckStateReady}).
+				AdmittedAt(true, now).Obj(),
+		},
+		"evicted": {
+			workload: group.Clone().EvictedAt(now).Obj(),
+		},
+		"retrying admission check": {
+			workload: reserved.Clone().AdmissionCheck(kueue.AdmissionCheckState{State: kueue.CheckStateRetry}).Obj(),
+		},
+		"rejected admission check": {
+			workload: reserved.Clone().AdmissionCheck(kueue.AdmissionCheckState{State: kueue.CheckStateRejected}).Obj(),
+		},
+		"not a group workload": {
+			workload: utiltestingapi.MakeWorkload("workload", "namespace").Obj(),
+		},
+		"deleting": {
+			workload: group.Clone().DeletionTimestamp(now).Obj(),
+		},
+		"inactive": {
+			workload: group.Clone().Active(false).Obj(),
+		},
+		"finished": {
+			workload: group.Clone().FinishedAt(now).Obj(),
+		},
+	}
+	for name, tc := range testCases {
+		t.Run(name, func(t *testing.T) {
+			if got := NeedsTopologyCheck(tc.workload); got != tc.want {
+				t.Errorf("NeedsTopologyCheck() = %t, want %t", got, tc.want)
 			}
 		})
 	}

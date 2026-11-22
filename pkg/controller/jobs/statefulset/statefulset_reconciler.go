@@ -19,6 +19,7 @@ package statefulset
 import (
 	"context"
 	"fmt"
+	"slices"
 	"time"
 
 	"github.com/go-logr/logr"
@@ -53,11 +54,14 @@ import (
 	podconstants "sigs.k8s.io/kueue/pkg/controller/jobs/pod/constants"
 	"sigs.k8s.io/kueue/pkg/features"
 	"sigs.k8s.io/kueue/pkg/metrics"
+	"sigs.k8s.io/kueue/pkg/util/admissioncheck"
 	clientutil "sigs.k8s.io/kueue/pkg/util/client"
+	"sigs.k8s.io/kueue/pkg/util/equality"
 	"sigs.k8s.io/kueue/pkg/util/parallelize"
 	utilpod "sigs.k8s.io/kueue/pkg/util/pod"
 	"sigs.k8s.io/kueue/pkg/util/roletracker"
 	utilstatefulset "sigs.k8s.io/kueue/pkg/util/statefulset"
+	utiltas "sigs.k8s.io/kueue/pkg/util/tas"
 	"sigs.k8s.io/kueue/pkg/util/waitforpodsready"
 	"sigs.k8s.io/kueue/pkg/workload"
 )
@@ -287,9 +291,9 @@ func findWorkload(ctx context.Context, c client.Client, sts *appsv1.StatefulSet)
 func (r *Reconciler) reconcileWorkload(ctx context.Context, sts *appsv1.StatefulSet, wl *kueue.Workload) (time.Duration, error) {
 	replicas := ptr.Deref(sts.Spec.Replicas, 1)
 	queueName := jobframework.QueueNameForObject(sts)
+	_, isMultiKueueRemote := sts.Labels[kueue.MultiKueueOriginLabel]
 
 	if wl == nil {
-		_, isMultiKueueRemote := sts.Labels[kueue.MultiKueueOriginLabel]
 		if replicas > 0 && (queueName != "" || r.manageJobsWithoutQueueName) && !isMultiKueueRemote {
 			return 0, r.createPrebuiltWorkload(ctx, sts)
 		}
@@ -308,6 +312,13 @@ func (r *Reconciler) reconcileWorkload(ctx context.Context, sts *appsv1.Stateful
 	isActiveUnfinished := !workload.IsFinished(wl) && workload.IsActive(wl)
 	shouldPutOnHold := replicas == 0 && isActiveUnfinished && !workload.IsOnHold(wl)
 	shouldClearOnHold := replicas > 0 && workload.IsOnHold(wl)
+
+	if replicas > 0 && hasOwnerReference && !isMultiKueueRemote {
+		handled, recheckAfter, err := r.replaceStaleTopologyReservation(ctx, sts, wl)
+		if handled || err != nil {
+			return recheckAfter, err
+		}
+	}
 
 	switch {
 	case hasOwnerReference && replicas == 0:
@@ -400,6 +411,70 @@ func (r *Reconciler) reconcileWorkload(ctx context.Context, sts *appsv1.Stateful
 	}
 
 	return 0, nil
+}
+
+func reservedTopologyRequestChanged(wl *kueue.Workload, desired *kueue.PodSetTopologyRequest) bool {
+	current := wl.Spec.PodSets[0].TopologyRequest
+	if equality.TopologyRequestsEqual(current, desired) {
+		return false
+	}
+	if utiltas.HasTopologyConstraint(current) || utiltas.HasTopologyConstraint(desired) {
+		return true
+	}
+	// Enabling TAS can add index metadata to an unchanged template. A quota
+	// reservation without a TAS placement should survive that transition.
+	return wl.Status.Admission != nil && slices.ContainsFunc(wl.Status.Admission.PodSetAssignments, func(assignment kueue.PodSetAssignment) bool {
+		return assignment.TopologyAssignment != nil || assignment.DelayedTopologyRequest != nil
+	})
+}
+
+func (r *Reconciler) isLocalReservation(ctx context.Context, wl *kueue.Workload) (bool, error) {
+	// A MultiKueue check can still be Pending after creation of the worker
+	// StatefulSet. Local Pod state cannot establish that replacement is safe.
+	skip, err := admissioncheck.ShouldSkipLocalExecution(ctx, r.client, wl)
+	if err != nil {
+		return false, err
+	}
+	return !skip, nil
+}
+
+// replaceStaleTopologyReservation reports whether reconciliation must stop to
+// wait for owned Pods to exit or for the stale Workload to be replaced.
+func (r *Reconciler) replaceStaleTopologyReservation(ctx context.Context, sts *appsv1.StatefulSet, wl *kueue.Workload) (bool, time.Duration, error) {
+	if !features.Enabled(features.TopologyAwareScheduling) || !sts.DeletionTimestamp.IsZero() ||
+		len(wl.Spec.PodSets) != 1 || wl.Spec.PodSets[0].Name != kueue.DefaultPodSetName ||
+		!workload.HasQuotaReservation(wl) || !jobframeworktas.NeedsTopologyCheck(wl) {
+		return false, 0, nil
+	}
+	topologyRequest, err := jobframeworktas.NewPodSetTopologyRequest(&sts.Spec.Template.ObjectMeta).
+		PodIndexLabel(new(appsv1.PodIndexLabel)).BuildForExistingReservation(wl.Spec.PodSets[0].TopologyRequest)
+	if err != nil || !reservedTopologyRequestChanged(wl, topologyRequest) {
+		return false, 0, err
+	}
+	local, err := r.isLocalReservation(ctx, wl)
+	if err != nil || !local {
+		return false, 0, err
+	}
+	hasActivePods, recheckAfter, err := r.hasActiveOwnedPods(ctx, sts, time.Now())
+	if err != nil || hasActivePods {
+		return true, recheckAfter, err
+	}
+	return true, 0, r.deleteWorkloadWithStaleTopology(ctx, sts, wl)
+}
+
+func (r *Reconciler) deleteWorkloadWithStaleTopology(ctx context.Context, sts *appsv1.StatefulSet, wl *kueue.Workload) error {
+	// Reserved PodSets are immutable. Let the PodGroup controller finalize the
+	// old Workload so its admission checks are not carried over to the new one.
+	// The preconditions prevent deleting a Workload that has since been admitted
+	// or replaced.
+	if err := r.client.Delete(ctx, wl, client.Preconditions{
+		UID: &wl.UID, ResourceVersion: &wl.ResourceVersion,
+	}); err != nil {
+		return client.IgnoreNotFound(err)
+	}
+	r.record.Eventf(sts, nil, corev1.EventTypeNormal, jobframework.ReasonDeletedWorkload, "DeletedWorkload",
+		"Deleted Workload %s because its reserved topology request no longer matches the StatefulSet template", workload.Key(wl))
+	return nil
 }
 
 func (r *Reconciler) hasActiveOwnedPods(ctx context.Context, sts *appsv1.StatefulSet, now time.Time) (bool, time.Duration, error) {
