@@ -13783,7 +13783,7 @@ func TestPatchWorkloadAdmissionTASNodeReplacement(t *testing.T) {
 				clock:    testingclock.NewFakeClock(now),
 				recorder: &utiltesting.EventRecorder{},
 			}
-			if err := s.patchWorkloadAdmission(ctx, log, wl, &schdcache.ClusterQueueSnapshot{}, admissionFor(tc.newNodes...)); err != nil {
+			if err := s.patchWorkloadAdmission(ctx, log, wl, &schdcache.ClusterQueueSnapshot{}, admissionFor(tc.newNodes...), nil); err != nil {
 				t.Fatalf("patchWorkloadAdmission: %v", err)
 			}
 			if tc.want == 0 {
