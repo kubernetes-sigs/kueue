@@ -25,7 +25,10 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
 	kueue "sigs.k8s.io/kueue/apis/kueue/v1beta2"
+	podconstants "sigs.k8s.io/kueue/pkg/controller/jobs/pod/constants"
 	"sigs.k8s.io/kueue/pkg/features"
+	utiltas "sigs.k8s.io/kueue/pkg/util/tas"
+	"sigs.k8s.io/kueue/pkg/workload"
 )
 
 var (
@@ -69,6 +72,18 @@ func NewPodSetTopologyRequest(meta *metav1.ObjectMeta) *podSetTopologyRequestBui
 }
 
 func (p *podSetTopologyRequestBuilder) Build() (*kueue.PodSetTopologyRequest, error) {
+	return p.build(features.Enabled(features.TASMultiLayerTopology), features.Enabled(features.TASRejectFalseUnconstrainedTopology))
+}
+
+// BuildForExistingReservation retains previously recorded topology fields for
+// comparison across feature gate changes. Use Build for new Workloads.
+func (p *podSetTopologyRequestBuilder) BuildForExistingReservation(existing *kueue.PodSetTopologyRequest) (*kueue.PodSetTopologyRequest, error) {
+	readMultiLayer := features.Enabled(features.TASMultiLayerTopology) || len(utiltas.PodSetSliceRequiredTopologyConstraints(existing)) > 0
+	hasLegacyFalse := existing != nil && existing.Unconstrained != nil && !*existing.Unconstrained
+	return p.build(readMultiLayer, features.Enabled(features.TASRejectFalseUnconstrainedTopology) && !hasLegacyFalse)
+}
+
+func (p *podSetTopologyRequestBuilder) build(readMultiLayer, rejectFalseUnconstrained bool) (*kueue.PodSetTopologyRequest, error) {
 	psTopologyReq := kueue.PodSetTopologyRequest{}
 	requiredValue, requiredFound := p.meta.Annotations[kueue.PodSetRequiredTopologyAnnotation]
 	preferredValue, preferredFound := p.meta.Annotations[kueue.PodSetPreferredTopologyAnnotation]
@@ -90,7 +105,7 @@ func (p *podSetTopologyRequestBuilder) Build() (*kueue.PodSetTopologyRequest, er
 		if err != nil {
 			return nil, err
 		}
-		if !unconstrained && features.Enabled(features.TASRejectFalseUnconstrainedTopology) {
+		if !unconstrained && rejectFalseUnconstrained {
 			return nil, errUnconstrainedTopologyNotTrue
 		}
 		psTopologyReq.Unconstrained = &unconstrained
@@ -102,7 +117,7 @@ func (p *podSetTopologyRequestBuilder) Build() (*kueue.PodSetTopologyRequest, er
 	}
 
 	// Parse multi-level constraints annotation (mutually exclusive with two-level fields).
-	if features.Enabled(features.TASMultiLayerTopology) && constraintsFound {
+	if readMultiLayer && constraintsFound {
 		var constraints []kueue.PodsetSliceRequiredTopologyConstraint
 		if err := json.Unmarshal([]byte(constraintsJSON), &constraints); err != nil {
 			return nil, fmt.Errorf("%w: %w", errParseTopologyConstraints, err)
@@ -154,4 +169,19 @@ func NeedsDefaultPodIndexOffset(meta *metav1.ObjectMeta) bool {
 	_, grouped := meta.Annotations[kueue.PodSetGroupName]
 	_, found := meta.Annotations[kueue.PodIndexOffsetAnnotation]
 	return grouped && !found
+}
+
+// NeedsTopologyCheck reports whether a pending PodGroup Workload is eligible
+// for a topology request refresh, or for replacement while it holds quota.
+func NeedsTopologyCheck(wl *kueue.Workload) bool {
+	if !wl.DeletionTimestamp.IsZero() || !workload.IsActive(wl) || workload.IsFinished(wl) ||
+		wl.Annotations[podconstants.IsGroupWorkloadAnnotationKey] != podconstants.IsGroupWorkloadAnnotationValue ||
+		workload.IsAdmitted(wl) || workload.IsEvicted(wl) ||
+		workload.HasRetryChecks(wl) || workload.HasRejectedChecks(wl) {
+		return false
+	}
+	if workload.HasQuotaReservation(wl) {
+		return len(wl.Status.AdmissionChecks) > 0
+	}
+	return wl.Status.Admission == nil
 }
