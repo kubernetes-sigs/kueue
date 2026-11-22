@@ -28,6 +28,7 @@ import (
 	"k8s.io/apimachinery/pkg/util/sets"
 	"k8s.io/klog/v2"
 	"k8s.io/utils/clock"
+	"k8s.io/utils/ptr"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/event"
@@ -930,6 +931,10 @@ func (m *Manager) requeueWorkloadLocked(ctx context.Context, info *workload.Info
 	// status updates do not bump metadata.generation, so PushOrUpdate cannot
 	// detect them via LastEvaluatedGeneration if the update arrived while inflight.
 	statusChanged := admissibilityStatusChanged(info.Obj, &w)
+	// A cluster assignment can change while a replacement is checked out,
+	// when PushOrUpdate cannot move it back to the active queue.
+	clusterAssignmentChanged := reason == RequeueReasonReplacementClusterMismatch &&
+		!ptr.Equal(info.Obj.Status.ClusterName, w.Status.ClusterName)
 	info.Update(log, &w, options...)
 	m.addWorkload(info, q)
 
@@ -941,7 +946,7 @@ func (m *Manager) requeueWorkloadLocked(ctx context.Context, info *workload.Info
 
 	var requeueImmediate bool
 	if reason != RequeueReasonNamespaceMismatch {
-		requeueImmediate = draRequestsRefreshed || statusChanged
+		requeueImmediate = draRequestsRefreshed || statusChanged || clusterAssignmentChanged
 	}
 	var added bool
 	if requeueImmediate {

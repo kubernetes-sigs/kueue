@@ -151,8 +151,6 @@ type scheduleTestCase struct {
 	wantAssignments map[workload.Reference]kueue.Admission
 	// wantWorkloads is the subset of workloads that got admitted in this cycle.
 	wantWorkloads []kueue.Workload
-	// workload version to compensate for the difference between use of Apply and Merge patch in FakeClient
-	wantWorkloadUseMergePatch []kueue.Workload
 	// wantLeft is the workload keys that are left in the queues after this cycle.
 	wantLeft map[kueue.ClusterQueueReference][]workload.Reference
 	// wantInadmissibleLeft is the workload keys that are left in the inadmissible state after this cycle.
@@ -246,17 +244,6 @@ func runScheduleTestCases(t *testing.T, cfg scheduleTestConfig, cases map[string
 						}
 						if !scenario[features.UnadmittedWorkloadsObservability] {
 							utiltesting.AdjustWorkloadsForDisabledObservabilityInScheduler(wantWorkloads)
-						}
-					}
-
-					var wantWorkloadUseMergePatch []kueue.Workload
-					if tc.wantWorkloadUseMergePatch != nil {
-						wantWorkloadUseMergePatch = make([]kueue.Workload, len(tc.wantWorkloadUseMergePatch))
-						for i := range tc.wantWorkloadUseMergePatch {
-							wantWorkloadUseMergePatch[i] = *tc.wantWorkloadUseMergePatch[i].DeepCopy()
-						}
-						if !scenario[features.UnadmittedWorkloadsObservability] {
-							utiltesting.AdjustWorkloadsForDisabledObservabilityInScheduler(wantWorkloadUseMergePatch)
 						}
 					}
 
@@ -419,7 +406,6 @@ func runScheduleTestCases(t *testing.T, cfg scheduleTestConfig, cases map[string
 					}
 
 					sortWorkloadConditions(wantWorkloads)
-					sortWorkloadConditions(wantWorkloadUseMergePatch)
 					sortWorkloadConditions(gotWorkloads.Items)
 					workloadCmpOpts := cmp.Options{
 						cmpEquateEmpty,
@@ -430,14 +416,8 @@ func runScheduleTestCases(t *testing.T, cfg scheduleTestConfig, cases map[string
 						workloadCmpOpts = append(workloadCmpOpts, cmpopts.SortSlices(func(a, b kueue.Workload) bool { return a.Name < b.Name }))
 					}
 
-					if features.Enabled(features.WorkloadRequestUseMergePatch) && wantWorkloadUseMergePatch != nil {
-						if diff := cmp.Diff(wantWorkloadUseMergePatch, gotWorkloads.Items, workloadCmpOpts); diff != "" {
-							t.Errorf("Unexpected workloads (-want,+got):\n%s", diff)
-						}
-					} else {
-						if diff := cmp.Diff(wantWorkloads, gotWorkloads.Items, workloadCmpOpts); diff != "" {
-							t.Errorf("Unexpected workloads (-want,+got):\n%s", diff)
-						}
+					if diff := cmp.Diff(wantWorkloads, gotWorkloads.Items, workloadCmpOpts); diff != "" {
+						t.Errorf("Unexpected workloads (-want,+got):\n%s", diff)
 					}
 
 					if len(gotAssignments) == 0 {
@@ -10124,17 +10104,6 @@ func TestSchedule(t *testing.T) {
 			},
 		},
 	}
-	// The merge-patch path currently only patches fields changed by its callback.
-	// Keep its existing ClusterName behavior while testing queued-object ownership.
-	sliceCase := cases["workload-slice fits in single clusterQueue"]
-	for _, wl := range sliceCase.wantWorkloads {
-		copy := wl.DeepCopy()
-		if copy.Name == "foo-2" {
-			copy.Status.ClusterName = nil
-		}
-		sliceCase.wantWorkloadUseMergePatch = append(sliceCase.wantWorkloadUseMergePatch, *copy)
-	}
-	cases["workload-slice fits in single clusterQueue"] = sliceCase
 	runScheduleTestCases(t, scheduleTestConfig{
 		queues:          queues,
 		clusterQueues:   clusterQueues,
@@ -11618,6 +11587,87 @@ func TestRequeueAndUpdate(t *testing.T) {
 	}
 }
 
+// TestRequeueAndUpdateDropsStaleReplacementMismatch covers a
+// ReplacementClusterMismatch verdict computed on a snapshot that another
+// controller refreshed while the workload was checked out: the requeue status
+// write must not land on the newer object.
+func TestRequeueAndUpdateDropsStaleReplacementMismatch(t *testing.T) {
+	ctx, log := utiltesting.ContextWithLog(t)
+
+	cq := utiltestingapi.MakeClusterQueue("cq").Obj()
+	lq := utiltestingapi.MakeLocalQueue("lq", "ns").ClusterQueue(cq.Name).Obj()
+	// The snapshot the scheduler checked out and computed the mismatch verdict on.
+	checkedOut := utiltestingapi.MakeWorkload("wl", "ns").
+		Queue(kueue.LocalQueueName(lq.Name)).
+		ResourceVersion("1").
+		ClusterName("worker-a").
+		Obj()
+	// The workload controller cleared the assignment while the workload was
+	// checked out; RequeueWorkload's Get returns this newer object.
+	cleared := checkedOut.DeepCopy()
+	cleared.ResourceVersion = "2"
+	cleared.Status.ClusterName = nil
+
+	updates := 0
+	objs := []client.Object{cleared, lq, utiltesting.MakeNamespace("ns")}
+	cl := utiltesting.NewClientBuilder().WithInterceptorFuncs(interceptor.Funcs{
+		SubResourcePatch: func(ctx context.Context, client client.Client, subResourceName string, obj client.Object, patch client.Patch, opts ...client.SubResourcePatchOption) error {
+			updates++
+			return client.SubResource(subResourceName).Patch(ctx, obj, patch, opts...)
+		},
+		SubResourceApply: func(ctx context.Context, client client.Client, subResourceName string, applyConf runtime.ApplyConfiguration, opts ...client.SubResourceApplyOption) error {
+			updates++
+			return utiltesting.TreatSSAAsStrategicMergeForApplyConfiguration(ctx, client, subResourceName, applyConf, opts...)
+		},
+	}).WithIndex(&corev1.LimitRange{}, indexer.LimitRangeHasContainerOrPodType, indexer.IndexLimitRangeHasContainerOrPodType).WithObjects(objs...).WithStatusSubresource(objs...).Build()
+	recorder := &utiltesting.EventRecorder{}
+	cqCache := schdcache.New(cl)
+	qManager := qcache.NewManagerForUnitTests(cl, cqCache, qcache.WithPreemptionExpectations(preemptexpectations.New()))
+	scheduler := New(qManager, cqCache, cl, recorder, WithPreemptionExpectations(preemptexpectations.New()))
+	if err := qManager.AddLocalQueue(ctx, lq); err != nil {
+		t.Fatalf("Inserting queue %s/%s in manager: %v", lq.Namespace, lq.Name, err)
+	}
+	if err := qManager.AddClusterQueue(ctx, cq); err != nil {
+		t.Fatalf("Inserting clusterQueue %s in manager: %v", cq.Name, err)
+	}
+	if err := cqCache.AddClusterQueue(ctx, cq); err != nil {
+		t.Fatalf("Inserting clusterQueue %s to cache: %v", cq.Name, err)
+	}
+	if !cqCache.ClusterQueueActive(kueue.ClusterQueueReference(cq.Name)) {
+		t.Fatalf("Status of ClusterQueue %s should be active", cq.Name)
+	}
+	if err := qManager.AddOrUpdateWorkload(ctx, log, checkedOut); err != nil {
+		t.Fatalf("Adding checked out workload: %v", err)
+	}
+
+	wInfos := qManager.Heads(ctx)
+	if len(wInfos) != 1 {
+		t.Fatalf("Failed getting heads in cluster queue")
+	}
+	e := entry{
+		Head:                wInfos[0],
+		status:              notNominated,
+		requeueReason:       qcache.RequeueReasonReplacementClusterMismatch,
+		quotaReservedReason: kueue.WorkloadQuotaReservedReasonMisconfigured,
+		inadmissibleMsg:     `A workload assigned to cluster "worker-a" cannot replace a Workload assigned to cluster "worker-b"`,
+	}
+	scheduler.requeueAndUpdate(ctx, e)
+
+	var updated kueue.Workload
+	if err := cl.Get(ctx, client.ObjectKeyFromObject(checkedOut), &updated); err != nil {
+		t.Fatalf("Failed obtaining updated object: %v", err)
+	}
+	if diff := cmp.Diff(cleared.Status, updated.Status); diff != "" {
+		t.Errorf("Unexpected status on the refreshed workload (-want,+got):\n%s", diff)
+	}
+	if updates != 0 {
+		t.Errorf("Observed %d status updates, want 0", updates)
+	}
+	if len(recorder.RecordedEvents) != 0 {
+		t.Errorf("Unexpected events: %v", recorder.RecordedEvents)
+	}
+}
+
 // TestStatusUpdateWhenWorkloadDeleted covers a pending Workload that is deleted
 // while a scheduling cycle holds it: the failed status write is expected, so it must
 // not be logged as an error, and no event is recorded for the deleted Workload.
@@ -12579,17 +12629,20 @@ func TestSchedulerDropsAssumedWorkloadWhenFirstPassAdmissionWriteFails(t *testin
 
 	cases := map[string]struct {
 		// writeErr is returned by every workload status write.
-		writeErr error
-		// wantMergePatchWrites is the number of writes with merge patch, which retries on conflict.
-		wantMergePatchWrites int
+		writeErr   error
+		wantWrites int
+		wantEvents []utiltesting.EventRecord
 	}{
 		"internal error": {
-			writeErr:             apierrors.NewInternalError(errors.New("etcd unavailable")),
-			wantMergePatchWrites: 1,
+			writeErr:   apierrors.NewInternalError(errors.New("etcd unavailable")),
+			wantWrites: 1,
 		},
 		"conflict": {
-			writeErr:             apierrors.NewConflict(kueue.Resource("workloads"), wl.Name, errors.New("the object has been modified")),
-			wantMergePatchWrites: retry.DefaultRetry.Steps,
+			writeErr:   apierrors.NewConflict(kueue.Resource("workloads"), wl.Name, errors.New("the object has been modified")),
+			wantWrites: retry.DefaultRetry.Steps,
+			wantEvents: []utiltesting.EventRecord{
+				utiltesting.MakeEventRecord(ns.Name, wl.Name, "OutdatedScheduleCycle", corev1.EventTypeWarning).Obj(),
+			},
 		},
 	}
 
@@ -12652,12 +12705,8 @@ func TestSchedulerDropsAssumedWorkloadWhenFirstPassAdmissionWriteFails(t *testin
 				scheduler.schedule(ctx)
 				wg.Wait()
 
-				wantWrites := 1
-				if useMergePatch {
-					wantWrites = tc.wantMergePatchWrites
-				}
-				if statusWrites != wantWrites {
-					t.Errorf("got %d workload status writes, want %d", statusWrites, wantWrites)
+				if statusWrites != tc.wantWrites {
+					t.Errorf("got %d workload status writes, want %d", statusWrites, tc.wantWrites)
 				}
 				if !cqCache.ClusterQueueEmpty(kueue.ClusterQueueReference(cq.Name)) {
 					t.Error("the assumed workload is still in the ClusterQueue cache")
@@ -12665,7 +12714,7 @@ func TestSchedulerDropsAssumedWorkloadWhenFirstPassAdmissionWriteFails(t *testin
 				if watcher.oldWl == nil || watcher.newWl != nil {
 					t.Errorf("workload update watchers got old=%v, new=%v; want the workload's removal", watcher.oldWl != nil, watcher.newWl != nil)
 				}
-				if diff := cmp.Diff([]utiltesting.EventRecord(nil), recorder.RecordedEvents, cmpopts.IgnoreFields(utiltesting.EventRecord{}, "Message")); diff != "" {
+				if diff := cmp.Diff(tc.wantEvents, recorder.RecordedEvents, cmpopts.IgnoreFields(utiltesting.EventRecord{}, "Message")); diff != "" {
 					t.Errorf("unexpected events (-want,+got):\n%s", diff)
 				}
 				wantQueues := map[kueue.ClusterQueueReference][]workload.Reference{
