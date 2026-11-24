@@ -82,6 +82,20 @@ func (ss *StatefulSetWrapper) Obj() *appsv1.StatefulSet {
 	return &ss.StatefulSet
 }
 
+// Clone returns a deep copy of the wrapper.
+func (ss *StatefulSetWrapper) Clone() *StatefulSetWrapper {
+	return &StatefulSetWrapper{StatefulSet: *ss.DeepCopy()}
+}
+
+// RollingUpdatePartition sets the rolling update partition of the StatefulSet.
+func (ss *StatefulSetWrapper) RollingUpdatePartition(partition int32) *StatefulSetWrapper {
+	if ss.Spec.UpdateStrategy.RollingUpdate == nil {
+		ss.Spec.UpdateStrategy.RollingUpdate = &appsv1.RollingUpdateStatefulSetStrategy{}
+	}
+	ss.Spec.UpdateStrategy.RollingUpdate.Partition = &partition
+	return ss
+}
+
 // Annotation sets the annotation of the StatefulSet
 func (ss *StatefulSetWrapper) Annotation(k, v string) *StatefulSetWrapper {
 	if ss.Annotations == nil {

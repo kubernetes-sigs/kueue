@@ -48,6 +48,7 @@ import (
 	kueueconstants "sigs.k8s.io/kueue/pkg/constants"
 	"sigs.k8s.io/kueue/pkg/controller/constants"
 	"sigs.k8s.io/kueue/pkg/controller/jobframework"
+	"sigs.k8s.io/kueue/pkg/controller/jobs/disaggregatedset"
 	podconstants "sigs.k8s.io/kueue/pkg/controller/jobs/pod/constants"
 	"sigs.k8s.io/kueue/pkg/features"
 	utiltesting "sigs.k8s.io/kueue/pkg/util/testing"
@@ -79,6 +80,7 @@ var (
 func TestReconciler(t *testing.T) {
 	now := time.Now().Truncate(time.Second)
 	request := reconcile.Request{Name: testLWS, Namespace: testNS}
+	leaderReadErr := apierrors.NewServiceUnavailable("leader StatefulSet unavailable")
 	workloadUpdateErr := errors.New("workload update failed")
 	workloadName := GetWorkloadName(testLWS, testLWS, "0")
 	invalidWorkloadCreateErr := apierrors.NewInvalid(
@@ -104,19 +106,143 @@ func TestReconciler(t *testing.T) {
 	)
 	oversizedMessage := fmt.Sprintf("Failed to create Workload: %v", oversizedForbiddenWorkloadCreateErr)
 	truncatedOversizedMessage := oversizedMessage[:maxEventMessageLength-len(truncatedMessageSuffix)] + truncatedMessageSuffix
+	topologyLWS := leaderworkerset.MakeLeaderWorkerSet(testLWS, testNS).UID(testLWS).Queue("lq").
+		Replicas(2).Size(2).RolloutStrategy(leaderworkersetv1.RollingUpdateStrategyType).
+		LeaderTemplate(corev1.PodTemplateSpec{}).
+		LeaderTemplateSpecAnnotation(kueue.PodSetRequiredTopologyAnnotation, utiltesting.DefaultBlockTopologyLevel).
+		WorkerTemplateSpecAnnotation(kueue.PodSetRequiredTopologyAnnotation, corev1.LabelHostname)
+	updatedTopologyLWS := topologyLWS.Obj()
+	partitionedLWS := topologyLWS.Clone().Partition(1).Obj()
+	rollingLeaderWrapper := statefulset.MakeStatefulSet(testLWS, testNS).Label(leaderworkersetv1.SetNameLabelKey, testLWS).
+		OwnerReferenceWithUID(testLWS, gvk, testLWS).
+		RollingUpdatePartition(1).
+		Template(*updatedTopologyLWS.Spec.LeaderWorkerTemplate.LeaderTemplate.DeepCopy()).
+		PodTemplateSpecLabel(leaderworkersetv1.RevisionKey, "updated")
+	rollingLeader := rollingLeaderWrapper.Obj()
+	leaderBeforeRollout := rollingLeaderWrapper.Clone().
+		RollingUpdatePartition(0).
+		Label(leaderworkersetv1.RevisionKey, "old").
+		PodTemplateSpecLabel(leaderworkersetv1.RevisionKey, "old").Obj()
+	unobservedTopologyLWS := topologyLWS.Clone().Replicas(1).Generation(2).ObservedGeneration(1)
+	unobservedLWS := unobservedTopologyLWS.Obj()
+	observedLWS := topologyLWS.Clone().Generation(2).ObservedGeneration(2).Obj()
+	previousLWS := unobservedTopologyLWS.Clone().
+		WorkerTemplateSpecAnnotation(kueue.PodSetRequiredTopologyAnnotation, utiltesting.DefaultBlockTopologyLevel).Obj()
+	revisionClient := utiltesting.NewClientBuilder().Build()
+	oldRevision, err := leaderworkerset.MakeControllerRevision(t.Context(), revisionClient, previousLWS, "old")
+	if err != nil {
+		t.Fatal(err)
+	}
+	updatedRevision, err := leaderworkerset.MakeControllerRevision(t.Context(), revisionClient, observedLWS, "updated")
+	if err != nil {
+		t.Fatal(err)
+	}
+	workerPodSet := utiltestingapi.MakePodSet(workerPodSetName, 1).
+		RequiredTopologyRequest(utiltesting.DefaultBlockTopologyLevel).PodIndexLabel(new(leaderworkersetv1.WorkerIndexLabelKey))
+	hostnameWorkerPodSet := workerPodSet.Clone().RequiredTopologyRequest(corev1.LabelHostname)
+	leaderPodSet := utiltestingapi.MakePodSet(leaderPodSetName, 1).RequiredTopologyRequest(utiltesting.DefaultBlockTopologyLevel)
+	groupBase := utiltestingapi.MakeWorkload("", testNS).
+		Queue("lq").Group().OwnerReference(gvk, testLWS, testLWS).
+		PodSets(*workerPodSet.Obj(), *leaderPodSet.Obj())
+	reservedBase := groupBase.Clone().ReserveQuotaAt(utiltestingapi.MakeAdmission("cq").Obj(), now).AdmittedAt(false, now).
+		AdmissionCheck(kueue.AdmissionCheckState{Name: "check", State: kueue.CheckStatePending})
+	reservedGroup0W := reservedBase.Clone().Name(GetWorkloadName(testLWS, testLWS, "0")).UID("wl-0").
+		Annotation(constants.ComponentWorkloadIndexAnnotation, "0")
+	reservedGroup0 := reservedGroup0W.Obj()
+	reservedGroup1W := reservedBase.Clone().Name(GetWorkloadName(testLWS, testLWS, "1")).UID("wl-1").
+		Annotation(constants.ComponentWorkloadIndexAnnotation, "1")
+	reservedGroup1 := reservedGroup1W.Obj()
+	unreservedLWS := topologyLWS.Clone().Replicas(1).Obj()
+	unreservedGroupW := groupBase.Clone().Name(GetWorkloadName(testLWS, testLWS, "0")).UID("wl-0").
+		Annotation(constants.ComponentWorkloadIndexAnnotation, "0")
+	unreservedGroup := unreservedGroupW.Obj()
+	refreshedGroupW := unreservedGroupW.Clone().PodSets(*hostnameWorkerPodSet.Obj(), *leaderPodSet.Obj())
+	refreshedGroup := refreshedGroupW.Obj()
+	spreadingKey := kueue.PodSetTopologySpreadingAnnotation
+	spreadingRule := fmt.Sprintf(`{"rules":[{"topologyKey":%q,"maxShareAllowingPlacement":"0.5"}]}`, corev1.LabelHostname)
+	spreadingLWSW := topologyLWS.Clone().Replicas(1).WorkerTemplateSpecAnnotation(spreadingKey, spreadingRule)
+	spreadingLWS := spreadingLWSW.Obj()
+	observedSpreadingLWS := spreadingLWSW.Clone().
+		Generation(observedLWS.Generation).ObservedGeneration(observedLWS.Status.ObservedGeneration).Obj()
+	leaderWithoutSpreadingRevision := rollingLeaderWrapper.Clone().RollingUpdatePartition(0).Obj()
+	oldSpreadingRule := fmt.Sprintf(`{"rules":[{"topologyKey":%q,"maxShareAllowingPlacement":"0.4"}]}`, corev1.LabelHostname)
+	annotatedLeader := leaderPodSet.Clone().Annotations(map[string]string{"example.com/keep": "leader"})
+	spreadingWorker := hostnameWorkerPodSet.Clone().Annotations(map[string]string{spreadingKey: spreadingRule, "example.com/keep": "worker"})
+	groupWithOldSpreading := refreshedGroupW.Clone().PodSets(
+		*hostnameWorkerPodSet.Clone().Annotations(map[string]string{spreadingKey: oldSpreadingRule, "example.com/keep": "worker"}).Obj(),
+		*annotatedLeader.Clone().Obj(),
+	).Obj()
+	groupWithUpdatedSpreading := refreshedGroupW.Clone().PodSets(*spreadingWorker.Clone().Obj(), *annotatedLeader.Clone().Obj()).Obj()
+	groupWithoutSpreading := refreshedGroupW.Clone().PodSets(
+		*hostnameWorkerPodSet.Clone().Annotations(map[string]string{"example.com/keep": "worker"}).Obj(),
+		*annotatedLeader.Clone().Obj(),
+	).Obj()
+	groupWithNewSpreading := refreshedGroupW.Clone().PodSets(
+		*hostnameWorkerPodSet.Clone().Annotations(map[string]string{spreadingKey: spreadingRule}).Obj(),
+		*leaderPodSet.Clone().Obj(),
+	).Obj()
+	reservedSpreadingGroup := reservedGroup0W.Clone().PodSets(*spreadingWorker.Clone().Obj(), *annotatedLeader.Clone().Obj()).Obj()
+	tighterSpreadingLWS := spreadingLWSW.Clone().WorkerTemplateSpecAnnotation(spreadingKey, oldSpreadingRule).Obj()
+	deletedGroup1Event := utiltesting.EventRecord{
+		Key:       request.NamespacedName,
+		EventType: corev1.EventTypeNormal,
+		Reason:    jobframework.ReasonDeletedWorkload,
+		Message:   fmt.Sprintf("Deleted Workload %s because its reserved topology request no longer matches the LeaderWorkerSet template", workload.Key(reservedGroup1)),
+	}
+	deletedGroup0Event := deletedGroup1Event
+	deletedGroup0Event.Message = fmt.Sprintf("Deleted Workload %s because its reserved topology request no longer matches the LeaderWorkerSet template", workload.Key(reservedGroup0))
+	boundPendingPod := testingjobspod.MakePod("pod0", testNS).OwnerReference(testSTS, stsGVK).
+		ManagedByKueueLabel().Label(leaderworkersetv1.SetNameLabelKey, testLWS).
+		Label(leaderworkersetv1.GroupIndexLabelKey, "0").NodeName("node").StatusPhase(corev1.PodPending).Obj()
+	foreignPodBase := testingjobspod.MakePod("ds-pod", testNS).OwnerReference(testSTS, stsGVK).
+		Label(leaderworkersetv1.SetNameLabelKey, testLWS)
+	foreignPod := foreignPodBase.Clone().
+		SuspendedByParent(disaggregatedset.FrameworkName).KueueSchedulingGate().TopologySchedulingGate().Obj()
+	unowned := foreignPodBase.Clone().KueueSchedulingGate().TopologySchedulingGate().Obj()
+
+	scaleUpLWS := leaderworkerset.MakeLeaderWorkerSet(testLWS, testNS).UID(testLWS).Replicas(2).Obj()
+	indexOnlyGroup := utiltestingapi.MakeWorkload(GetWorkloadName(testLWS, testLWS, "0"), testNS).
+		JobUID(testLWS).OwnerReference(gvk, testLWS, testLWS).Group().
+		Annotation(constants.JobOwnerGVKAnnotation, gvk.String()).
+		Annotation(constants.JobOwnerNameAnnotation, testLWS).
+		Annotation(constants.ComponentWorkloadIndexAnnotation, "0").
+		Finalizers(kueue.ResourceInUseFinalizerName).
+		PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 1).
+			RestartPolicy("").Image(utiltestingjobs.TestDefaultContainerImage).
+			PodIndexLabel(new(leaderworkersetv1.WorkerIndexLabelKey)).Obj()).Priority(0)
+	nextGroup := indexOnlyGroup.Clone().Name(GetWorkloadName(testLWS, testLWS, "1")).
+		Annotation(constants.ComponentWorkloadIndexAnnotation, "1").Obj()
+	legacyLWS := leaderworkerset.MakeLeaderWorkerSet(testLWS, testNS).UID(testLWS).Queue("lq").Replicas(1).
+		WorkerTemplateSpecAnnotation(kueue.PodSetUnconstrainedTopologyAnnotation, "false").Obj()
+	orphanedPod := foreignPodBase.Clone().SuspendedByParent(FrameworkName)
+	noPlacementLWS := leaderworkerset.MakeLeaderWorkerSet(testLWS, testNS).UID(testLWS).Queue("lq").Replicas(1).Size(2).LeaderTemplate(corev1.PodTemplateSpec{}).Obj()
+	noPlacementGroup := reservedGroup0W.Clone().PodSets(
+		*utiltestingapi.MakePodSet(workerPodSetName, 1).Obj(),
+		*utiltestingapi.MakePodSet(leaderPodSetName, 1).Obj(),
+	).Obj()
+	evictedCondition := metav1.Condition{Type: kueue.WorkloadEvicted, Status: metav1.ConditionTrue, Reason: "Preempted", LastTransitionTime: metav1.NewTime(now)}
+	evicted := unreservedGroupW.Clone().Condition(evictedCondition).Obj()
+	refreshedEvicted := refreshedGroupW.Clone().Condition(evictedCondition).Obj()
+	evicting := reservedGroup0W.Clone().Condition(evictedCondition).Obj()
+	multikueueCheck := utiltestingapi.MakeAdmissionCheck("multikueue-check").ControllerName(kueue.MultiKueueControllerName).Obj()
+	multikueuePendingGroup1 := reservedGroup1W.Clone().
+		AdmissionCheck(kueue.AdmissionCheckState{Name: "multikueue-check", State: kueue.CheckStatePending}).Obj()
 
 	cases := map[string]struct {
 		featureGates            map[featuregate.Feature]bool
 		labelKeysToCopy         sets.Set[string]
 		annotationsToCopy       sets.Set[string]
+		onlyManageQueuedJobs    bool
 		leaderWorkerSet         *leaderworkersetv1.LeaderWorkerSet
 		statefulSets            []appsv1.StatefulSet
 		workloads               []kueue.Workload
 		pods                    []corev1.Pod
+		admissionChecks         []kueue.AdmissionCheck
 		workloadPriorityClasses []kueue.WorkloadPriorityClass
 		// staleWorkloadCache makes the reconciler list no Workloads, as a cache
 		// that has not seen an earlier create would.
 		staleWorkloadCache   bool
+		leaderReadErr        error
 		workloadCreateErr    error
 		wantLeaderWorkerSets []leaderworkersetv1.LeaderWorkerSet
 		wantWorkloads        []kueue.Workload
@@ -124,6 +250,203 @@ func TestReconciler(t *testing.T) {
 		wantEvents           []utiltesting.EventRecord
 		wantErr              error
 	}{
+		"leader StatefulSet read failure blocks creation but not queue updates or scale-down": {
+			leaderWorkerSet: updatedTopologyLWS.DeepCopy(),
+			leaderReadErr:   leaderReadErr,
+			workloads: []kueue.Workload{
+				*refreshedGroupW.Clone().Queue("old-queue").Obj(),
+				*refreshedGroupW.Clone().Name(GetWorkloadName(testLWS, testLWS, "2")).UID("wl-2").
+					Annotation(constants.ComponentWorkloadIndexAnnotation, "2").Obj(),
+			},
+			wantLeaderWorkerSets: []leaderworkersetv1.LeaderWorkerSet{*updatedTopologyLWS},
+			wantWorkloads:        []kueue.Workload{*refreshedGroup},
+			wantErr:              leaderReadErr,
+		},
+		"leader StatefulSet read failure skips topology refresh but updates the queue": {
+			leaderWorkerSet:      unreservedLWS.DeepCopy(),
+			leaderReadErr:        leaderReadErr,
+			workloads:            []kueue.Workload{*unreservedGroupW.Clone().Queue("old-queue").Obj()},
+			wantLeaderWorkerSets: []leaderworkersetv1.LeaderWorkerSet{*unreservedLWS},
+			wantWorkloads:        []kueue.Workload{*unreservedGroup},
+			wantErr:              leaderReadErr,
+		},
+		"scales up without reading the leader StatefulSet when only the worker index is set": {
+			leaderWorkerSet:      scaleUpLWS.DeepCopy(),
+			leaderReadErr:        leaderReadErr,
+			workloads:            []kueue.Workload{*indexOnlyGroup.Obj()},
+			wantLeaderWorkerSets: []leaderworkersetv1.LeaderWorkerSet{*scaleUpLWS},
+			wantWorkloads:        []kueue.Workload{*indexOnlyGroup.Obj(), *nextGroup},
+			wantEvents: []utiltesting.EventRecord{{
+				Key:       request.NamespacedName,
+				EventType: corev1.EventTypeNormal,
+				Reason:    jobframework.ReasonCreatedWorkload,
+				Message:   fmt.Sprintf("Created Workload: %s/%s", testNS, nextGroup.Name),
+			}},
+		},
+		"updates the queue and reconciles Pods when stricter validation rejects a legacy topology annotation": {
+			featureGates:         map[featuregate.Feature]bool{features.TASRejectFalseUnconstrainedTopology: true},
+			leaderWorkerSet:      legacyLWS.DeepCopy(),
+			workloads:            []kueue.Workload{*indexOnlyGroup.Clone().Queue("old-queue").Obj()},
+			pods:                 []corev1.Pod{*orphanedPod.Clone().KueueSchedulingGate().Obj()},
+			wantLeaderWorkerSets: []leaderworkersetv1.LeaderWorkerSet{*legacyLWS},
+			wantWorkloads:        []kueue.Workload{*indexOnlyGroup.Clone().Queue("lq").Obj()},
+			wantPods:             []corev1.Pod{*orphanedPod.Obj()},
+		},
+		"retains quota when enabling TAS only adds a derived worker index": {
+			leaderWorkerSet: noPlacementLWS.DeepCopy(), workloads: []kueue.Workload{*noPlacementGroup},
+			wantLeaderWorkerSets: []leaderworkersetv1.LeaderWorkerSet{*noPlacementLWS}, wantWorkloads: []kueue.Workload{*noPlacementGroup},
+		},
+		"refreshes topology after eviction releases quota": {
+			leaderWorkerSet: unreservedLWS.DeepCopy(), workloads: []kueue.Workload{*evicted},
+			wantLeaderWorkerSets: []leaderworkersetv1.LeaderWorkerSet{*unreservedLWS}, wantWorkloads: []kueue.Workload{*refreshedEvicted},
+		},
+		"keeps the reservation during eviction": {
+			leaderWorkerSet: unreservedLWS.DeepCopy(), workloads: []kueue.Workload{*evicting},
+			wantLeaderWorkerSets: []leaderworkersetv1.LeaderWorkerSet{*unreservedLWS}, wantWorkloads: []kueue.Workload{*evicting},
+		},
+		"leaves an orphan without a suspended parent gated": {pods: []corev1.Pod{*unowned}, wantPods: []corev1.Pod{*unowned}},
+		"keeps a reservation when the leader StatefulSet still uses the old template after the generation is observed": {
+			leaderWorkerSet:      observedLWS.DeepCopy(),
+			statefulSets:         []appsv1.StatefulSet{*leaderBeforeRollout},
+			workloads:            []kueue.Workload{*reservedGroup0, *reservedGroup1},
+			wantLeaderWorkerSets: []leaderworkersetv1.LeaderWorkerSet{*observedLWS},
+			wantWorkloads:        []kueue.Workload{*reservedGroup0, *reservedGroup1},
+		},
+		"refreshes only the changed PodSet topology of an unreserved group": {
+			leaderWorkerSet:      unreservedLWS.DeepCopy(),
+			workloads:            []kueue.Workload{*unreservedGroup},
+			wantLeaderWorkerSets: []leaderworkersetv1.LeaderWorkerSet{*unreservedLWS},
+			wantWorkloads:        []kueue.Workload{*refreshedGroup},
+		},
+		"replaces a reservation when only the spreading rule tightens": {
+			featureGates:         map[featuregate.Feature]bool{features.TASTopologySpreading: true},
+			leaderWorkerSet:      tighterSpreadingLWS.DeepCopy(),
+			workloads:            []kueue.Workload{*reservedSpreadingGroup},
+			wantLeaderWorkerSets: []leaderworkersetv1.LeaderWorkerSet{*tighterSpreadingLWS},
+			wantEvents:           []utiltesting.EventRecord{deletedGroup0Event},
+		},
+		"keeps a reservation when only the spreading rule changes with spreading disabled": {
+			featureGates:         map[featuregate.Feature]bool{features.TASTopologySpreading: false},
+			leaderWorkerSet:      tighterSpreadingLWS.DeepCopy(),
+			workloads:            []kueue.Workload{*reservedSpreadingGroup},
+			wantLeaderWorkerSets: []leaderworkersetv1.LeaderWorkerSet{*tighterSpreadingLWS},
+			wantWorkloads:        []kueue.Workload{*reservedSpreadingGroup},
+		},
+		"keeps a reservation when the spreading rule is unchanged": {
+			featureGates:         map[featuregate.Feature]bool{features.TASTopologySpreading: true},
+			leaderWorkerSet:      spreadingLWS.DeepCopy(),
+			workloads:            []kueue.Workload{*reservedSpreadingGroup},
+			wantLeaderWorkerSets: []leaderworkersetv1.LeaderWorkerSet{*spreadingLWS},
+			wantWorkloads:        []kueue.Workload{*reservedSpreadingGroup},
+		},
+		"adds a spreading annotation to an unreserved group without changing its topology request": {
+			featureGates:         map[featuregate.Feature]bool{features.TASTopologySpreading: true},
+			leaderWorkerSet:      spreadingLWS.DeepCopy(),
+			workloads:            []kueue.Workload{*refreshedGroup},
+			wantLeaderWorkerSets: []leaderworkersetv1.LeaderWorkerSet{*spreadingLWS},
+			wantWorkloads:        []kueue.Workload{*groupWithNewSpreading},
+		},
+		"refreshes a spreading annotation without replacing other PodSet annotations": {
+			featureGates:         map[featuregate.Feature]bool{features.TASTopologySpreading: true},
+			leaderWorkerSet:      spreadingLWS.DeepCopy(),
+			workloads:            []kueue.Workload{*groupWithOldSpreading},
+			wantLeaderWorkerSets: []leaderworkersetv1.LeaderWorkerSet{*spreadingLWS},
+			wantWorkloads:        []kueue.Workload{*groupWithUpdatedSpreading},
+		},
+		"removes only the spreading annotation when it is removed from the template": {
+			featureGates:         map[featuregate.Feature]bool{features.TASTopologySpreading: true},
+			leaderWorkerSet:      unreservedLWS.DeepCopy(),
+			workloads:            []kueue.Workload{*groupWithOldSpreading},
+			wantLeaderWorkerSets: []leaderworkersetv1.LeaderWorkerSet{*unreservedLWS},
+			wantWorkloads:        []kueue.Workload{*groupWithoutSpreading},
+		},
+		"keeps a spreading annotation when topology spreading is disabled": {
+			featureGates:         map[featuregate.Feature]bool{features.TASTopologySpreading: false},
+			leaderWorkerSet:      spreadingLWS.DeepCopy(),
+			workloads:            []kueue.Workload{*groupWithOldSpreading},
+			wantLeaderWorkerSets: []leaderworkersetv1.LeaderWorkerSet{*spreadingLWS},
+			wantWorkloads:        []kueue.Workload{*groupWithOldSpreading},
+		},
+		"keeps a spreading annotation while the worker revision has not applied the new rule": {
+			featureGates:         map[featuregate.Feature]bool{features.TASTopologySpreading: true},
+			leaderWorkerSet:      observedSpreadingLWS,
+			statefulSets:         []appsv1.StatefulSet{*leaderWithoutSpreadingRevision},
+			workloads:            []kueue.Workload{*groupWithOldSpreading},
+			wantLeaderWorkerSets: []leaderworkersetv1.LeaderWorkerSet{*observedSpreadingLWS},
+			wantWorkloads:        []kueue.Workload{*groupWithOldSpreading},
+		},
+		"keeps an unreserved group's topology below the effective rollout partition": {
+			leaderWorkerSet:      unreservedLWS.DeepCopy(),
+			statefulSets:         []appsv1.StatefulSet{*rollingLeader},
+			workloads:            []kueue.Workload{*unreservedGroup},
+			wantLeaderWorkerSets: []leaderworkersetv1.LeaderWorkerSet{*unreservedLWS},
+			wantWorkloads:        []kueue.Workload{*unreservedGroup},
+		},
+		"keeps an unreserved group's topology while a Pod is active": {
+			leaderWorkerSet:      unreservedLWS.DeepCopy(),
+			statefulSets:         []appsv1.StatefulSet{*statefulset.MakeStatefulSet(testSTS, testNS).Label(leaderworkersetv1.SetNameLabelKey, testLWS).Obj()},
+			pods:                 []corev1.Pod{*boundPendingPod},
+			workloads:            []kueue.Workload{*unreservedGroup},
+			wantLeaderWorkerSets: []leaderworkersetv1.LeaderWorkerSet{*unreservedLWS},
+			wantWorkloads:        []kueue.Workload{*unreservedGroup},
+			wantPods:             []corev1.Pod{*boundPendingPod},
+		},
+		"replaces the stale reservation of an inactive group independently of a sibling with a bound Pending pod": {
+			leaderWorkerSet:      updatedTopologyLWS.DeepCopy(),
+			statefulSets:         []appsv1.StatefulSet{*statefulset.MakeStatefulSet(testSTS, testNS).Label(leaderworkersetv1.SetNameLabelKey, testLWS).Obj()},
+			pods:                 []corev1.Pod{*boundPendingPod},
+			workloads:            []kueue.Workload{*reservedGroup0, *reservedGroup1},
+			wantLeaderWorkerSets: []leaderworkersetv1.LeaderWorkerSet{*updatedTopologyLWS},
+			wantWorkloads:        []kueue.Workload{*reservedGroup0},
+			wantPods:             []corev1.Pod{*boundPendingPod},
+			wantEvents:           []utiltesting.EventRecord{deletedGroup1Event},
+		},
+		"keeps an inactive group's reservation when topology aware scheduling is disabled": {
+			featureGates:         map[featuregate.Feature]bool{features.TopologyAwareScheduling: false},
+			leaderWorkerSet:      updatedTopologyLWS.DeepCopy(),
+			statefulSets:         []appsv1.StatefulSet{*statefulset.MakeStatefulSet(testSTS, testNS).Label(leaderworkersetv1.SetNameLabelKey, testLWS).Obj()},
+			pods:                 []corev1.Pod{*boundPendingPod},
+			workloads:            []kueue.Workload{*reservedGroup0, *reservedGroup1},
+			wantLeaderWorkerSets: []leaderworkersetv1.LeaderWorkerSet{*updatedTopologyLWS},
+			wantWorkloads:        []kueue.Workload{*reservedGroup0, *reservedGroup1},
+			wantPods:             []corev1.Pod{*boundPendingPod},
+		},
+		"keeps the reserved topology for a group below the rolling update partition": {
+			leaderWorkerSet:      partitionedLWS.DeepCopy(),
+			workloads:            []kueue.Workload{*reservedGroup0, *reservedGroup1},
+			wantLeaderWorkerSets: []leaderworkersetv1.LeaderWorkerSet{*partitionedLWS},
+			wantWorkloads:        []kueue.Workload{*reservedGroup0},
+			wantEvents:           []utiltesting.EventRecord{deletedGroup1Event},
+		},
+		"keeps a stale reservation while a MultiKueue admission check is pending": {
+			leaderWorkerSet:      partitionedLWS.DeepCopy(),
+			admissionChecks:      []kueue.AdmissionCheck{*multikueueCheck},
+			workloads:            []kueue.Workload{*reservedGroup0, *multikueuePendingGroup1},
+			wantLeaderWorkerSets: []leaderworkersetv1.LeaderWorkerSet{*partitionedLWS},
+			wantWorkloads:        []kueue.Workload{*reservedGroup0, *multikueuePendingGroup1},
+		},
+		"keeps the reserved topology below the leader StatefulSet's effective partition": {
+			leaderWorkerSet:      updatedTopologyLWS.DeepCopy(),
+			statefulSets:         []appsv1.StatefulSet{*rollingLeader},
+			workloads:            []kueue.Workload{*reservedGroup0, *reservedGroup1},
+			wantLeaderWorkerSets: []leaderworkersetv1.LeaderWorkerSet{*updatedTopologyLWS},
+			wantWorkloads:        []kueue.Workload{*reservedGroup0},
+			wantEvents:           []utiltesting.EventRecord{deletedGroup1Event},
+		},
+		"keeps the reservation until the LeaderWorkerSet controller observes the template change": {
+			leaderWorkerSet:      unobservedLWS.DeepCopy(),
+			statefulSets:         []appsv1.StatefulSet{*leaderBeforeRollout},
+			workloads:            []kueue.Workload{*reservedGroup0},
+			wantLeaderWorkerSets: []leaderworkersetv1.LeaderWorkerSet{*unobservedLWS},
+			wantWorkloads:        []kueue.Workload{*reservedGroup0},
+		},
+		"should ignore a LeaderWorkerSet without a queue when only queued jobs are managed": {
+			onlyManageQueuedJobs: true,
+			leaderWorkerSet:      leaderworkerset.MakeLeaderWorkerSet(testLWS, testNS).UID(testLWS).Obj(),
+			wantLeaderWorkerSets: []leaderworkersetv1.LeaderWorkerSet{
+				*leaderworkerset.MakeLeaderWorkerSet(testLWS, testNS).UID(testLWS).Obj(),
+			},
+		},
 		"should create prebuilt workload": {
 			leaderWorkerSet: leaderworkerset.MakeLeaderWorkerSet(testLWS, testNS).UID(testLWS).Obj(),
 			wantLeaderWorkerSets: []leaderworkersetv1.LeaderWorkerSet{
@@ -2450,6 +2773,10 @@ func TestReconciler(t *testing.T) {
 				},
 			},
 		},
+		"should keep gates for a Pod suspended by another framework after LeaderWorkerSet deletion": {
+			pods:     []corev1.Pod{*foreignPod.DeepCopy()},
+			wantPods: []corev1.Pod{*foreignPod.DeepCopy()},
+		},
 		"should ungate pods if leaderworkerset is deleted": {
 			featureGates:    map[featuregate.Feature]bool{features.WorkloadIdentifierAnnotations: false},
 			leaderWorkerSet: nil,
@@ -3497,6 +3824,12 @@ func TestReconciler(t *testing.T) {
 			clientBuilder := utiltesting.NewClientBuilder(leaderworkersetv1.AddToScheme)
 			staleWorkloadCache := tc.staleWorkloadCache
 			clientBuilder = clientBuilder.WithInterceptorFuncs(interceptor.Funcs{
+				Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+					if _, ok := obj.(*appsv1.StatefulSet); ok && tc.leaderReadErr != nil {
+						return tc.leaderReadErr
+					}
+					return c.Get(ctx, key, obj, opts...)
+				},
 				Create: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.CreateOption) error {
 					if _, ok := obj.(*kueue.Workload); ok && tc.workloadCreateErr != nil {
 						return tc.workloadCreateErr
@@ -3525,7 +3858,8 @@ func TestReconciler(t *testing.T) {
 			})
 			indexer := utiltesting.AsIndexer(clientBuilder)
 
-			objs := make([]client.Object, 0, len(tc.workloads)+len(tc.workloadPriorityClasses)+1)
+			objs := make([]client.Object, 0, len(tc.workloads)+len(tc.workloadPriorityClasses)+3)
+			objs = append(objs, oldRevision.DeepCopy(), updatedRevision.DeepCopy())
 			if tc.leaderWorkerSet != nil {
 				objs = append(objs, tc.leaderWorkerSet)
 			}
@@ -3538,6 +3872,9 @@ func TestReconciler(t *testing.T) {
 			for _, pod := range tc.pods {
 				objs = append(objs, &pod)
 			}
+			for _, ac := range tc.admissionChecks {
+				objs = append(objs, &ac)
+			}
 			for _, wpc := range tc.workloadPriorityClasses {
 				objs = append(objs, &wpc)
 			}
@@ -3548,6 +3885,7 @@ func TestReconciler(t *testing.T) {
 			reconciler, err := NewReconciler(ctx, kClient, indexer, recorder,
 				jobframework.WithLabelKeysToCopy(tc.labelKeysToCopy),
 				jobframework.WithAnnotationsToCopy(tc.annotationsToCopy),
+				jobframework.WithManageJobsWithoutQueueName(!tc.onlyManageQueuedJobs),
 			)
 			if err != nil {
 				t.Errorf("Error creating the reconciler: %v", err)
@@ -3593,6 +3931,69 @@ func TestReconciler(t *testing.T) {
 				t.Errorf("Unexpected events (-want/+got):\n%s", diff)
 			}
 		})
+	}
+}
+
+func TestDeleteWorkloadPreservesConcurrentAdmission(t *testing.T) {
+	ctx, _ := utiltesting.ContextWithLog(t)
+	lws := leaderworkerset.MakeLeaderWorkerSet(testLWS, testNS).UID(testLWS).Obj()
+	wl := utiltestingapi.MakeWorkload(GetWorkloadName(lws.UID, lws.Name, "0"), lws.Namespace).
+		UID("workload-uid").ReserveQuotaAt(utiltestingapi.MakeAdmission("cq").Obj(), time.Now()).Obj()
+	c := utiltesting.NewClientBuilder().WithObjects(wl).WithStatusSubresource(wl).Build()
+	stale := &kueue.Workload{}
+	key := client.ObjectKeyFromObject(wl)
+	if err := c.Get(ctx, key, stale); err != nil {
+		t.Fatalf("Get Workload: %v", err)
+	}
+	admitted := (&utiltestingapi.WorkloadWrapper{Workload: *stale.DeepCopy()}).AdmittedAt(true, time.Now()).Obj()
+	if err := c.Status().Update(ctx, admitted); err != nil {
+		t.Fatalf("Admit Workload: %v", err)
+	}
+	recorder := &utiltesting.EventRecorder{}
+	r := &Reconciler{client: c, record: recorder}
+	if err := r.deleteWorkloadWithStaleTopology(ctx, lws, stale); !apierrors.IsConflict(err) {
+		t.Fatalf("Delete Workload got error %v, want conflict", err)
+	}
+	if err := c.Get(ctx, key, admitted); err != nil {
+		t.Fatalf("Get Workload after delete conflict: %v", err)
+	}
+	if !workload.IsAdmitted(admitted) {
+		t.Error("Workload admission was lost")
+	}
+	if len(recorder.RecordedEvents) != 0 {
+		t.Errorf("Unexpected events after delete conflict: %v", recorder.RecordedEvents)
+	}
+}
+
+func TestRefreshTopologyPreservesConcurrentQuotaReservation(t *testing.T) {
+	ctx, _ := utiltesting.ContextWithLog(t)
+	lws := leaderworkerset.MakeLeaderWorkerSet(testLWS, testNS).UID(testLWS).Queue("lq").Obj()
+	wl := utiltestingapi.MakeWorkload(GetWorkloadName(lws.UID, lws.Name, "0"), lws.Namespace).
+		Queue("lq").
+		PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 1).
+			RequiredTopologyRequest(utiltesting.DefaultBlockTopologyLevel).Obj()).Obj()
+	c := utiltesting.NewClientBuilder().WithObjects(wl).WithStatusSubresource(wl).Build()
+	stale := &kueue.Workload{}
+	key := client.ObjectKeyFromObject(wl)
+	if err := c.Get(ctx, key, stale); err != nil {
+		t.Fatalf("Get Workload: %v", err)
+	}
+	reserved := (&utiltestingapi.WorkloadWrapper{Workload: *stale.DeepCopy()}).
+		ReserveQuotaAt(utiltestingapi.MakeAdmission("cq").Obj(), time.Now()).Obj()
+	if err := c.Status().Update(ctx, reserved); err != nil {
+		t.Fatalf("Reserve quota: %v", err)
+	}
+	r := &Reconciler{client: c}
+	updates := []topologyRequestUpdate{{index: 0, request: &kueue.PodSetTopologyRequest{Required: new(corev1.LabelHostname)}}}
+	if err := r.updateWorkload(ctx, lws, stale, updates); !apierrors.IsConflict(err) {
+		t.Fatalf("Refresh topology got error %v, want conflict", err)
+	}
+	got := &kueue.Workload{}
+	if err := c.Get(ctx, key, got); err != nil {
+		t.Fatalf("Get Workload after conflict: %v", err)
+	}
+	if diff := cmp.Diff(reserved, got); diff != "" {
+		t.Errorf("Workload after conflict (-want/+got):\n%s", diff)
 	}
 }
 

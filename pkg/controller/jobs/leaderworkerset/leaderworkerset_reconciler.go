@@ -18,6 +18,7 @@ package leaderworkerset
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"maps"
@@ -29,6 +30,9 @@ import (
 	"golang.org/x/sync/errgroup"
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
+	apiequality "k8s.io/apimachinery/pkg/api/equality"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	apimeta "k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/util/intstr"
@@ -47,6 +51,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/predicate"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 	leaderworkersetv1 "sigs.k8s.io/lws/api/leaderworkerset/v1"
+	revisionutils "sigs.k8s.io/lws/pkg/utils/revision"
 
 	kueue "sigs.k8s.io/kueue/apis/kueue/v1beta2"
 	qcache "sigs.k8s.io/kueue/pkg/cache/queue"
@@ -59,12 +64,14 @@ import (
 	podconstants "sigs.k8s.io/kueue/pkg/controller/jobs/pod/constants"
 	"sigs.k8s.io/kueue/pkg/features"
 	"sigs.k8s.io/kueue/pkg/metrics"
+	"sigs.k8s.io/kueue/pkg/util/admissioncheck"
 	clientutil "sigs.k8s.io/kueue/pkg/util/client"
 	"sigs.k8s.io/kueue/pkg/util/parallelize"
 	utilpod "sigs.k8s.io/kueue/pkg/util/pod"
 	"sigs.k8s.io/kueue/pkg/util/roletracker"
 	utilslices "sigs.k8s.io/kueue/pkg/util/slices"
 	utilstatefulset "sigs.k8s.io/kueue/pkg/util/statefulset"
+	utiltas "sigs.k8s.io/kueue/pkg/util/tas"
 	utiltolerations "sigs.k8s.io/kueue/pkg/util/tolerations"
 	"sigs.k8s.io/kueue/pkg/util/waitforpodsready"
 	"sigs.k8s.io/kueue/pkg/workload"
@@ -86,6 +93,7 @@ type Reconciler struct {
 	integrationManager           *jobframework.IntegrationManager
 	queues                       *qcache.Manager
 	client                       client.Client
+	apiReader                    client.Reader
 	logName                      string
 	record                       events.EventRecorder
 	labelKeysToCopy              sets.Set[string]
@@ -105,6 +113,7 @@ func NewReconciler(_ context.Context, client client.Client, _ client.FieldIndexe
 		integrationManager:           options.IntegrationManager,
 		queues:                       options.Queues,
 		client:                       client,
+		apiReader:                    client,
 		logName:                      "leaderworkerset-reconciler",
 		record:                       eventRecorder,
 		labelKeysToCopy:              options.LabelKeysToCopy,
@@ -124,10 +133,12 @@ var _ jobframework.JobReconcilerInterface = (*Reconciler)(nil)
 
 func (r *Reconciler) SetupWithManager(mgr ctrl.Manager) error {
 	mgr.GetLogger().WithName(r.logName).V(1).Info("Setting up LeaderWorkerSet reconciler")
+	r.apiReader = mgr.GetAPIReader()
 
 	b := ctrl.NewControllerManagedBy(mgr).
 		For(&leaderworkersetv1.LeaderWorkerSet{}, builder.WithPredicates(r)).
 		Named(controllerName).
+		Owns(&appsv1.StatefulSet{}, builder.WithPredicates(predicate.GenerationChangedPredicate{})).
 		Watches(&kueue.Workload{}, &lwsWorkloadHandler{}).
 		Watches(&corev1.Pod{}, &lwsPodHandler{}).
 		WithOptions(controller.Options{
@@ -147,6 +158,7 @@ func (r *Reconciler) managedRequests(ctx context.Context, obj client.Object) []r
 
 // +kubebuilder:rbac:groups=leaderworkerset.x-k8s.io,resources=leaderworkersets,verbs=get;list;watch
 // +kubebuilder:rbac:groups=leaderworkerset.x-k8s.io,resources=leaderworkersets/status,verbs=get;patch;update
+// +kubebuilder:rbac:groups=apps,resources=controllerrevisions,verbs=list
 
 func (r *Reconciler) Reconcile(ctx context.Context, req reconcile.Request) (reconcile.Result, error) {
 	log := ctrl.LoggerFrom(ctx)
@@ -155,6 +167,17 @@ func (r *Reconciler) Reconcile(ctx context.Context, req reconcile.Request) (reco
 	lws, err := r.getLeaderWorkerSet(ctx, req)
 	if err != nil {
 		return ctrl.Result{}, err
+	}
+
+	// Child object watches bypass the LeaderWorkerSet event predicate.
+	if lws != nil {
+		managed, err := r.shouldManage(ctx, lws)
+		if err != nil {
+			return ctrl.Result{}, err
+		}
+		if !managed {
+			return ctrl.Result{}, nil
+		}
 	}
 
 	statefulSets, err := r.getStatefulSets(ctx, req)
@@ -169,7 +192,7 @@ func (r *Reconciler) Reconcile(ctx context.Context, req reconcile.Request) (reco
 
 	// If the LeaderWorkerSet is deleted, there is nothing to do with the workloads.
 	if lws != nil {
-		err = r.reconcileWorkloads(ctx, lws)
+		err = r.reconcileWorkloads(ctx, lws, pods)
 		if err != nil {
 			return ctrl.Result{}, err
 		}
@@ -216,7 +239,7 @@ func (r *Reconciler) getPods(ctx context.Context, req reconcile.Request) ([]core
 	return pods.Items, nil
 }
 
-func (r *Reconciler) reconcileWorkloads(ctx context.Context, lws *leaderworkersetv1.LeaderWorkerSet) error {
+func (r *Reconciler) reconcileWorkloads(ctx context.Context, lws *leaderworkersetv1.LeaderWorkerSet, pods []corev1.Pod) error {
 	log := ctrl.LoggerFrom(ctx)
 	log.V(4).Info("Reconcile LeaderWorkerSet Workloads")
 
@@ -232,6 +255,11 @@ func (r *Reconciler) reconcileWorkloads(ctx context.Context, lws *leaderworkerse
 		return err
 	}
 
+	// Scan the shared Workload list before updates and deletions can mutate it.
+	// Keep the API read in the create branch so a failure only blocks creation.
+	needsLeaderSnapshot := len(toCreate) > 0 && features.Enabled(features.TopologyAwareScheduling) && lws.Spec.GroupIdentity != leaderworkersetv1.GroupIdentityHash &&
+		(lwsRequestsTopology(lws) || slices.ContainsFunc(wlList.Items, workloadRequestsTopology))
+
 	// The branches hold disjoint sets of Workloads, so one failing is no reason
 	// to abandon the others. A derived context would cancel them, and
 	// parallelize.Until checks for cancellation before each item, so a delete
@@ -240,8 +268,37 @@ func (r *Reconciler) reconcileWorkloads(ctx context.Context, lws *leaderworkerse
 	var eg errgroup.Group
 
 	eg.Go(func() error {
+		var sts *appsv1.StatefulSet
+		partition := rollingUpdatePartition(fromObject(lws))
+		if needsLeaderSnapshot {
+			var err error
+			sts, err = r.getLeaderStatefulSet(ctx, lws)
+			if err != nil {
+				return err
+			}
+			if sts != nil && metav1.IsControlledBy(sts, lws) {
+				partition = max(partition, statefulSetPartition(sts))
+			} else {
+				sts = nil
+			}
+		}
+
 		return parallelize.Until(ctx, len(toCreate), func(i int) error {
-			return r.createWorkload(ctx, lws, toCreate[i].name, toCreate[i].index)
+			group := toCreate[i]
+			var expectedPodSets []kueue.PodSet
+			var err error
+			if sts != nil && group.index < int(partition) {
+				expectedPodSets, err = r.podSetsForLeaderRevision(ctx, lws, sts, group.index)
+			} else {
+				expectedPodSets, err = podSets(lws)
+			}
+			if err != nil {
+				return fmt.Errorf("building PodSets for Workload %s: %w", klog.KRef(lws.Namespace, group.name), err)
+			}
+			if len(expectedPodSets) == 0 {
+				return nil
+			}
+			return r.createWorkload(ctx, lws, group.name, group.index, expectedPodSets)
 		})
 	})
 
@@ -253,10 +310,75 @@ func (r *Reconciler) reconcileWorkloads(ctx context.Context, lws *leaderworkerse
 		if priorityErr != nil {
 			log.Error(priorityErr, "Failed to update Workload priority")
 		}
+		var rolloutErr error
+		var topologyUpdates map[string][]topologyRequestUpdate
+		var protectedWorkloads sets.Set[string]
+		partition := rollingUpdatePartition(fromObject(lws))
+		_, isMultiKueueRemote := lws.Labels[kueue.MultiKueueOriginLabel]
+		if features.Enabled(features.TopologyAwareScheduling) && !isMultiKueueRemote && lws.DeletionTimestamp.IsZero() &&
+			lws.Spec.GroupIdentity != leaderworkersetv1.GroupIdentityHash &&
+			slices.ContainsFunc(toUpdate, needsTopologyCheck) {
+			desired, err := podSets(lws)
+			if err != nil {
+				// A feature gate can invalidate a previously accepted template.
+				// Keep the existing topology and continue queue and Pod reconciliation.
+				log.V(2).Info("Skipping topology refresh for existing Workloads", "error", err)
+			} else {
+				topologyUpdates = make(map[string][]topologyRequestUpdate)
+				for _, wl := range toUpdate {
+					// Groups below the user partition keep their previous template;
+					// skip them before any uncached reads.
+					if !needsTopologyCheck(wl) || !usesCurrentTemplate(wl, partition) {
+						continue
+					}
+					updates, err := changedTopologyRequests(wl.Spec.PodSets, desired)
+					if err != nil {
+						// A template annotation the gate hides from Build cannot be
+						// compared. Keep the existing topology.
+						log.V(2).Info("Skipping topology refresh for existing Workloads", "error", err)
+						topologyUpdates = nil
+						break
+					}
+					if len(updates) > 0 {
+						topologyUpdates[wl.Name] = updates
+					}
+				}
+			}
+			if len(topologyUpdates) > 0 {
+				var rollout *appliedTopologyRollout
+				rollout, rolloutErr = r.appliedTopologyRollout(ctx, lws, desired)
+				if rolloutErr != nil || rollout == nil {
+					// Queue updates can proceed even when the rollout cannot be verified.
+					topologyUpdates = nil
+				} else {
+					partition = max(partition, rollout.partition)
+					protectedWorkloads = workloadsWithActivePods(lws, pods)
+				}
+			}
+		}
 		updateErr := parallelize.Until(ctx, len(toUpdate), func(i int) error {
-			return r.updateWorkload(ctx, lws, toUpdate[i])
+			wl := toUpdate[i]
+			updates := topologyUpdates[wl.Name]
+			if len(updates) > 0 {
+				if protectedWorkloads.Has(wl.Name) || !usesCurrentTemplate(wl, partition) {
+					updates = nil
+				} else if workload.HasQuotaReservation(wl) {
+					local, err := r.isLocalReservation(ctx, wl)
+					if err != nil {
+						return err
+					}
+					if !local {
+						// The Workload may already be dispatched to a MultiKueue
+						// worker while its check is still Pending on the manager.
+						updates = nil
+					} else {
+						return r.deleteWorkloadWithStaleTopology(ctx, lws, wl)
+					}
+				}
+			}
+			return r.updateWorkload(ctx, lws, wl, updates)
 		})
-		return errors.Join(priorityErr, updateErr)
+		return errors.Join(priorityErr, rolloutErr, updateErr)
 	})
 
 	eg.Go(func() error {
@@ -331,13 +453,13 @@ func isRollingUpdateWithSurge(lws *leaderworkersetv1.LeaderWorkerSet) (bool, err
 	return maxSurge > 0 && lws.Status.UpdatedReplicas < replicas, nil
 }
 
-func (r *Reconciler) createWorkload(ctx context.Context, lws *leaderworkersetv1.LeaderWorkerSet, workloadName string, index int) error {
+func (r *Reconciler) createWorkload(ctx context.Context, lws *leaderworkersetv1.LeaderWorkerSet, workloadName string, index int, podSets []kueue.PodSet) error {
 	log := ctrl.LoggerFrom(ctx).WithValues(
 		"workload", klog.ObjectRef{Name: workloadName, Namespace: lws.Namespace},
 		"index", index,
 	)
 
-	createdWorkload, err := r.constructWorkload(lws, workloadName, index)
+	createdWorkload, err := r.constructWorkload(lws, workloadName, index, podSets)
 	if err != nil {
 		log.Error(err, "Failed to construct Workload")
 		return fmt.Errorf("constructing Workload %s: %w", klog.KRef(lws.Namespace, workloadName), err)
@@ -358,12 +480,7 @@ func (r *Reconciler) createWorkload(ctx context.Context, lws *leaderworkersetv1.
 	return nil
 }
 
-func (r *Reconciler) constructWorkload(lws *leaderworkersetv1.LeaderWorkerSet, workloadName string, index int) (*kueue.Workload, error) {
-	podSets, err := podSets(lws)
-	if err != nil {
-		return nil, err
-	}
-
+func (r *Reconciler) constructWorkload(lws *leaderworkersetv1.LeaderWorkerSet, workloadName string, index int, podSets []kueue.PodSet) (*kueue.Workload, error) {
 	createdWorkload := podcontroller.NewGroupWorkload(workloadName, lws, podSets, r.labelKeysToCopy, r.annotationsToCopy)
 
 	if createdWorkload.Labels == nil {
@@ -452,19 +569,437 @@ func podSets(lws *leaderworkersetv1.LeaderWorkerSet) ([]kueue.PodSet, error) {
 	return podSets, nil
 }
 
-func (r *Reconciler) updateWorkload(ctx context.Context, lws *leaderworkersetv1.LeaderWorkerSet, wl *kueue.Workload) error {
+func needsTopologyCheck(wl *kueue.Workload) bool {
+	hasReservation := workload.HasQuotaReservation(wl)
+	canRefresh := !hasReservation && wl.Status.Admission == nil
+	// Evicted stays true until the next reservation. A released group must
+	// be able to refresh its topology before it can reserve again.
+	canReplace := hasReservation && !workload.IsEvicted(wl) && len(wl.Status.AdmissionChecks) > 0
+	return wl.DeletionTimestamp.IsZero() && workload.IsActive(wl) && !workload.IsFinished(wl) &&
+		wl.Annotations[podconstants.IsGroupWorkloadAnnotationKey] == podconstants.IsGroupWorkloadAnnotationValue &&
+		!workload.IsAdmitted(wl) &&
+		!workload.HasRetryChecks(wl) && !workload.HasRejectedChecks(wl) && (canRefresh || canReplace)
+}
+
+type appliedTopologyRollout struct {
+	partition int32
+}
+
+func (r *Reconciler) appliedTopologyRollout(ctx context.Context, lws *leaderworkersetv1.LeaderWorkerSet, desired []kueue.PodSet) (*appliedTopologyRollout, error) {
+	if lws.Spec.Scheduling != nil {
+		condition := apimeta.FindStatusCondition(lws.Status.Conditions, string(leaderworkersetv1.LeaderWorkerSetWorkloadSchedulingCreated))
+		if condition == nil || condition.ObservedGeneration != lws.Generation || condition.Status != metav1.ConditionTrue {
+			return nil, nil
+		}
+	}
+	// LeaderWorkerSet status and StatefulSet updates can reach separate caches
+	// in different orders. Read the leader StatefulSet's effective partition
+	// directly before replacing reservations for groups in the rollout.
+	sts, err := r.getLeaderStatefulSet(ctx, lws)
+	if err != nil {
+		return nil, err
+	}
+	if sts == nil {
+		// Kueue can reserve quota before the LWS controller creates Pods.
+		return &appliedTopologyRollout{}, nil
+	}
+	if !metav1.IsControlledBy(sts, lws) {
+		return nil, nil
+	}
+	if lws.Status.ObservedGeneration < lws.Generation || !sts.DeletionTimestamp.IsZero() {
+		return nil, nil
+	}
+	// LWS can publish ObservedGeneration before successfully applying the new
+	// template. Only a partition for the applied topology can release quota.
+	if matches, err := r.appliedTopologyMatches(ctx, lws, sts, desired); !matches || err != nil {
+		return nil, err
+	}
+	return &appliedTopologyRollout{
+		partition: statefulSetPartition(sts),
+	}, nil
+}
+
+func (r *Reconciler) getLeaderStatefulSet(ctx context.Context, lws *leaderworkersetv1.LeaderWorkerSet) (*appsv1.StatefulSet, error) {
+	sts := &appsv1.StatefulSet{}
+	key := client.ObjectKeyFromObject(lws)
+	if err := r.apiReader.Get(ctx, key, sts); err != nil {
+		if apierrors.IsNotFound(err) {
+			return nil, nil
+		}
+		return nil, fmt.Errorf("getting leader StatefulSet %s: %w", key, err)
+	}
+	return sts, nil
+}
+
+func statefulSetPartition(sts *appsv1.StatefulSet) int32 {
+	if rollingUpdate := sts.Spec.UpdateStrategy.RollingUpdate; rollingUpdate != nil {
+		return ptr.Deref(rollingUpdate.Partition, 0)
+	}
+	return 0
+}
+
+func (r *Reconciler) podSetsForLeaderRevision(ctx context.Context, lws *leaderworkersetv1.LeaderWorkerSet, sts *appsv1.StatefulSet, index int) ([]kueue.PodSet, error) {
+	if !sts.DeletionTimestamp.IsZero() {
+		return nil, nil
+	}
+	// Below the partition a new Pod can use an older revision, even though
+	// the StatefulSet template is already updated. Wait for the actual Pod
+	// and use its revision key to read the template directly.
+	var leader corev1.Pod
+	key := client.ObjectKey{Namespace: sts.Namespace, Name: fmt.Sprintf("%s-%d", sts.Name, index)}
+	if err := r.apiReader.Get(ctx, key, &leader); err != nil {
+		return nil, client.IgnoreNotFound(err)
+	}
+	if !metav1.IsControlledBy(&leader, sts) || !leader.DeletionTimestamp.IsZero() || utilpod.IsTerminated(&leader) {
+		return nil, nil
+	}
+	// Trust the recorded revision for intact, LWS-managed history. Recovery
+	// from missing history is tracked separately.
+	return r.podSetsForRevision(ctx, lws, leader.Labels[leaderworkersetv1.RevisionKey])
+}
+
+// isLocalReservation reports whether the Workload's quota reservation is
+// local. A MultiKueue check can still be Pending while the Workload reserves
+// quota on the manager cluster, and it may already be dispatched to a worker,
+// so replacing the reservation cannot be established as safe.
+func (r *Reconciler) isLocalReservation(ctx context.Context, wl *kueue.Workload) (bool, error) {
+	skip, err := admissioncheck.ShouldSkipLocalExecution(ctx, r.client, wl)
+	if err != nil {
+		return false, err
+	}
+	return !skip, nil
+}
+
+// lwsRequestsTopology reports whether the LeaderWorkerSet's current templates
+// request TAS topology.
+func lwsRequestsTopology(lws *leaderworkersetv1.LeaderWorkerSet) bool {
+	template := lws.Spec.LeaderWorkerTemplate
+	if template.LeaderTemplate != nil && templateRequestsTopology(&template.LeaderTemplate.ObjectMeta) {
+		return true
+	}
+	return templateRequestsTopology(&template.WorkerTemplate.ObjectMeta)
+}
+
+// templateRequestsTopology reports whether the template carries any annotation
+// read by the TAS topology request builder.
+func templateRequestsTopology(meta *metav1.ObjectMeta) bool {
+	_, required := meta.Annotations[kueue.PodSetRequiredTopologyAnnotation]
+	_, preferred := meta.Annotations[kueue.PodSetPreferredTopologyAnnotation]
+	_, unconstrained := meta.Annotations[kueue.PodSetUnconstrainedTopologyAnnotation]
+	_, sliceRequired := meta.Annotations[kueue.PodSetSliceRequiredTopologyAnnotation]
+	_, sliceSize := meta.Annotations[kueue.PodSetSliceSizeAnnotation]
+	_, constraints := meta.Annotations[kueue.PodSetSliceRequiredTopologyConstraintsAnnotation]
+	return required || preferred || unconstrained || sliceRequired || sliceSize || constraints
+}
+
+// workloadRequestsTopology reports whether the Workload records a topology
+// request, so an earlier revision requested topology even if the current
+// templates no longer do.
+func workloadRequestsTopology(wl kueue.Workload) bool {
+	return slices.ContainsFunc(wl.Spec.PodSets, func(ps kueue.PodSet) bool {
+		return hasRequestedTopology(ps.TopologyRequest)
+	})
+}
+
+func (r *Reconciler) appliedTopologyMatches(ctx context.Context, lws *leaderworkersetv1.LeaderWorkerSet, sts *appsv1.StatefulSet, desired []kueue.PodSet) (bool, error) {
+	// The leader's revision supplies the worker template, which is absent
+	// from the StatefulSet when the roles use separate templates.
+	appliedPodSets, err := r.podSetsForRevision(ctx, lws, sts.Spec.Template.Labels[leaderworkersetv1.RevisionKey])
+	if err != nil {
+		return false, err
+	}
+	// Read the constraints annotation as present on both sides, so toggling
+	// TASMultiLayerTopology cannot make the applied revision look current or
+	// stale.
+	appliedPodSets, err = podSetsWithConstraintsAsPresent(appliedPodSets)
+	if err != nil {
+		return false, err
+	}
+	desired, err = podSetsWithConstraintsAsPresent(desired)
+	if err != nil {
+		return false, err
+	}
+	if !slices.EqualFunc(appliedPodSets, desired, func(a, b kueue.PodSet) bool {
+		return a.Name == b.Name && a.Count == b.Count && podSetTopologyMatches(a, b)
+	}) {
+		return false, nil
+	}
+	// The revision label can lag the template. Verify the leader portion
+	// against the actual StatefulSet template, which is what new Pods use.
+	return podTemplateTopologyMatches(&sts.Spec.Template, desired[0])
+}
+
+func (r *Reconciler) podSetsForRevision(ctx context.Context, lws *leaderworkersetv1.LeaderWorkerSet, key string) ([]kueue.PodSet, error) {
+	if key == "" {
+		return nil, nil
+	}
+	var revisions appsv1.ControllerRevisionList
+	if err := r.apiReader.List(ctx, &revisions, client.InNamespace(lws.Namespace), client.MatchingLabels{
+		leaderworkersetv1.SetNameLabelKey: lws.Name,
+		leaderworkersetv1.RevisionKey:     key,
+	}); err != nil {
+		return nil, fmt.Errorf("listing LeaderWorkerSet revisions: %w", err)
+	}
+	var applied *appsv1.ControllerRevision
+	for i := range revisions.Items {
+		rev := &revisions.Items[i]
+		if metav1.IsControlledBy(rev, lws) && (applied == nil || rev.Revision > applied.Revision) {
+			applied = rev
+		}
+	}
+	if applied == nil {
+		return nil, nil
+	}
+	restored, err := revisionutils.ApplyRevision(lws, applied)
+	if err != nil {
+		return nil, fmt.Errorf("applying LeaderWorkerSet revision %q: %w", applied.Name, err)
+	}
+	appliedPodSets, err := podSets(&leaderworkersetv1.LeaderWorkerSet{Spec: leaderworkersetv1.LeaderWorkerSetSpec{
+		LeaderWorkerTemplate: restored.Spec.LeaderWorkerTemplate,
+	}})
+	if err != nil {
+		return nil, fmt.Errorf("building PodSets for LeaderWorkerSet revision %q: %w", applied.Name, err)
+	}
+	return appliedPodSets, nil
+}
+
+func podTemplateTopologyMatches(template *corev1.PodTemplateSpec, desired kueue.PodSet) (bool, error) {
+	topology, err := podSetTopologyFrom(&template.ObjectMeta, desired)
+	if err != nil {
+		return false, err
+	}
+	topology, err = withConstraintsAsPresent(topology, &template.ObjectMeta)
+	if err != nil {
+		return false, err
+	}
+	return topologyRequestsEqual(topology, desired.TopologyRequest) &&
+		topologySpreadingMatches(template.Annotations, desired.Template.Annotations), nil
+}
+
+func podSetTopologyMatches(a, b kueue.PodSet) bool {
+	return topologyRequestsEqual(a.TopologyRequest, b.TopologyRequest) &&
+		topologySpreadingMatches(a.Template.Annotations, b.Template.Annotations)
+}
+
+func topologySpreadingMatches(a, b map[string]string) bool {
+	if !features.Enabled(features.TASTopologySpreading) {
+		return true
+	}
+	first, firstFound := a[kueue.PodSetTopologySpreadingAnnotation]
+	second, secondFound := b[kueue.PodSetTopologySpreadingAnnotation]
+	return firstFound == secondFound && (!firstFound || utiltas.SpreadingAnnotationsAgree(first, second))
+}
+
+func topologySpreadingAnnotation(annotations map[string]string) *string {
+	if value, found := annotations[kueue.PodSetTopologySpreadingAnnotation]; found {
+		return &value
+	}
+	return nil
+}
+
+func setTopologySpreadingAnnotation(podSet *kueue.PodSet, value *string) {
+	if !features.Enabled(features.TASTopologySpreading) {
+		return
+	}
+	if value == nil {
+		delete(podSet.Template.Annotations, kueue.PodSetTopologySpreadingAnnotation)
+		return
+	}
+	if podSet.Template.Annotations == nil {
+		podSet.Template.Annotations = make(map[string]string)
+	}
+	podSet.Template.Annotations[kueue.PodSetTopologySpreadingAnnotation] = *value
+}
+
+func podSetTopologyFrom(meta *metav1.ObjectMeta, desired kueue.PodSet) (*kueue.PodSetTopologyRequest, error) {
+	var podIndexLabel *string
+	if desired.TopologyRequest != nil {
+		podIndexLabel = desired.TopologyRequest.PodIndexLabel
+	}
+	return jobframeworktas.NewPodSetTopologyRequest(meta).PodIndexLabel(podIndexLabel).Build()
+}
+
+// topologyRequestsEqual compares topology requests after normalizing the
+// legacy single-layer slice fields with the unified constraints slice, so a
+// request persisted before the unification equals its current form.
+func topologyRequestsEqual(a, b *kueue.PodSetTopologyRequest) bool {
+	if apiequality.Semantic.DeepEqual(a, b) {
+		return true
+	}
+	if a == nil || b == nil {
+		return false
+	}
+	aConstraints := utiltas.PodSetSliceRequiredTopologyConstraints(a)
+	bConstraints := utiltas.PodSetSliceRequiredTopologyConstraints(b)
+	if aConstraints == nil || bConstraints == nil {
+		return false
+	}
+	normalizedA := a.DeepCopy()
+	normalizedB := b.DeepCopy()
+	normalizedA.PodsetSliceRequiredTopologyConstraints = aConstraints
+	normalizedA.PodSetSliceRequiredTopology = nil
+	normalizedA.PodSetSliceSize = nil
+	normalizedB.PodsetSliceRequiredTopologyConstraints = bConstraints
+	normalizedB.PodSetSliceRequiredTopology = nil
+	normalizedB.PodSetSliceSize = nil
+	return apiequality.Semantic.DeepEqual(normalizedA, normalizedB)
+}
+
+// withConstraintsAsPresent re-reads the multi-layer constraints annotation
+// regardless of the TASMultiLayerTopology gate. Comparisons must not turn a
+// gate toggle into a topology change, while new and updated Workloads keep
+// the gate-respecting Build form.
+func withConstraintsAsPresent(request *kueue.PodSetTopologyRequest, meta *metav1.ObjectMeta) (*kueue.PodSetTopologyRequest, error) {
+	if features.Enabled(features.TASMultiLayerTopology) {
+		return request, nil
+	}
+	constraintsJSON, found := meta.Annotations[kueue.PodSetSliceRequiredTopologyConstraintsAnnotation]
+	if !found {
+		return request, nil
+	}
+	var constraints []kueue.PodsetSliceRequiredTopologyConstraint
+	if err := json.Unmarshal([]byte(constraintsJSON), &constraints); err != nil {
+		return nil, fmt.Errorf("parsing multi-layer topology constraints annotation: %w", err)
+	}
+	if len(constraints) == 0 || len(constraints) > 3 {
+		return nil, fmt.Errorf("multi-layer topology constraints must contain between 1 and 3 entries, got %d", len(constraints))
+	}
+	result := request.DeepCopy()
+	if result == nil {
+		result = &kueue.PodSetTopologyRequest{}
+	}
+	result.PodsetSliceRequiredTopologyConstraints = constraints
+	return result, nil
+}
+
+// podSetsWithConstraintsAsPresent reads the multi-layer constraints
+// annotation on every PodSet regardless of the TASMultiLayerTopology gate.
+func podSetsWithConstraintsAsPresent(podSets []kueue.PodSet) ([]kueue.PodSet, error) {
+	if features.Enabled(features.TASMultiLayerTopology) {
+		return podSets, nil
+	}
+	result := make([]kueue.PodSet, len(podSets))
+	for i := range podSets {
+		result[i] = *podSets[i].DeepCopy()
+		request, err := withConstraintsAsPresent(result[i].TopologyRequest, &result[i].Template.ObjectMeta)
+		if err != nil {
+			return nil, err
+		}
+		result[i].TopologyRequest = request
+	}
+	return result, nil
+}
+
+func usesCurrentTemplate(wl *kueue.Workload, partition int32) bool {
+	if partition == 0 {
+		return true
+	}
+	// The groups below a rolling update's partition keep their previous template.
+	index, err := strconv.ParseInt(wl.Annotations[controllerconstants.ComponentWorkloadIndexAnnotation], 10, 32)
+	return err == nil && index >= int64(partition)
+}
+
+func workloadsWithActivePods(lws *leaderworkersetv1.LeaderWorkerSet, pods []corev1.Pod) sets.Set[string] {
+	active := sets.New[string]()
+	for i := range pods {
+		pod := &pods[i]
+		// A gated, unbound Pod cannot use the old reservation.
+		if utilpod.IsTerminated(pod) ||
+			(pod.Spec.NodeName == "" && pod.Status.Phase != corev1.PodRunning && utilpod.HasGate(pod, podconstants.SchedulingGateName)) {
+			continue
+		}
+		if group := pod.Labels[leaderworkersetv1.GroupIndexLabelKey]; group != "" {
+			active.Insert(GetWorkloadName(lws.UID, lws.Name, group))
+		}
+	}
+	return active
+}
+
+type topologyRequestUpdate struct {
+	index     int
+	request   *kueue.PodSetTopologyRequest
+	spreading *string
+}
+
+func changedTopologyRequests(current, desired []kueue.PodSet) ([]topologyRequestUpdate, error) {
+	// Only reconcile topology for the same group shape.
+	if len(current) != len(desired) {
+		return nil, nil
+	}
+	var updates []topologyRequestUpdate
+	for _, want := range desired {
+		i := slices.IndexFunc(current, func(ps kueue.PodSet) bool {
+			return ps.Name == want.Name && ps.Count == want.Count
+		})
+		if i < 0 {
+			return nil, nil
+		}
+		have := current[i].TopologyRequest
+		wantRequest := want.TopologyRequest
+		if !features.Enabled(features.TASMultiLayerTopology) && len(utiltas.PodSetSliceRequiredTopologyConstraints(have)) > 0 {
+			// The gate hides constraints the reservation still records. Read
+			// the template as present so a gate toggle alone cannot fabricate
+			// a change.
+			var err error
+			wantRequest, err = withConstraintsAsPresent(wantRequest, &want.Template.ObjectMeta)
+			if err != nil {
+				return nil, err
+			}
+		}
+		spreadingChanged := !topologySpreadingMatches(current[i].Template.Annotations, want.Template.Annotations)
+		// Enabling TAS adds a derived worker index even without a placement
+		// constraint. That alone must not discard an existing reservation.
+		if !spreadingChanged && !hasRequestedTopology(have) && !hasRequestedTopology(wantRequest) {
+			continue
+		}
+		if spreadingChanged || !topologyRequestsEqual(have, wantRequest) {
+			updates = append(updates, topologyRequestUpdate{
+				index:     i,
+				request:   want.TopologyRequest,
+				spreading: topologySpreadingAnnotation(want.Template.Annotations),
+			})
+		}
+	}
+	return updates, nil
+}
+
+func hasRequestedTopology(request *kueue.PodSetTopologyRequest) bool {
+	return utiltas.HasTopologyConstraint(request) || (request != nil && request.PodSetGroupName != nil)
+}
+
+func (r *Reconciler) deleteWorkloadWithStaleTopology(ctx context.Context, lws *leaderworkersetv1.LeaderWorkerSet, wl *kueue.Workload) error {
+	// Let the PodGroup controller finalize the old Workload. Keep the
+	// preconditions so a concurrent admission or replacement survives.
+	if err := r.client.Delete(ctx, wl, client.Preconditions{
+		UID: &wl.UID, ResourceVersion: &wl.ResourceVersion,
+	}); err != nil {
+		return client.IgnoreNotFound(err)
+	}
+	r.record.Eventf(lws, nil, corev1.EventTypeNormal, jobframework.ReasonDeletedWorkload, "DeletedWorkload",
+		"Deleted Workload %s because its reserved topology request no longer matches the LeaderWorkerSet template", workload.Key(wl))
+	return nil
+}
+
+func (r *Reconciler) updateWorkload(ctx context.Context, lws *leaderworkersetv1.LeaderWorkerSet, wl *kueue.Workload, topologyUpdates []topologyRequestUpdate) error {
 	log := ctrl.LoggerFrom(ctx).WithValues("workload", klog.KObj(wl))
 	ctx = ctrl.LoggerInto(ctx, log)
 	log.V(5).Info("Update LeaderWorkerSet Workload")
 
 	previousQueueName := wl.Spec.QueueName
 	res := syncWorkload(ctx, lws, wl)
-	if !res.updated {
+	if !res.updated && len(topologyUpdates) == 0 {
 		if res.waitForPodsReadyEvent == jobframework.WaitForPodsReadyEventInvalid {
 			jobframework.RecordWaitForPodsReadyUpdateEvent(r.record, lws, wl, res.waitForPodsReadyEvent, res.waitForPodsReadyErr)
 		}
 		return nil
 	}
+	for _, update := range topologyUpdates {
+		podSet := &wl.Spec.PodSets[update.index]
+		podSet.TopologyRequest = update.request.DeepCopy()
+		setTopologySpreadingAnnotation(podSet, update.spreading)
+	}
+	// The Workload's resource version protects these changes if the scheduler
+	// reserves quota between the list and the update.
 	if err := r.client.Update(ctx, wl); err != nil {
 		log.Error(err, "Failed to update Workload")
 		return fmt.Errorf("updating Workload %s: %w", klog.KObj(wl), err)
@@ -605,6 +1140,10 @@ func (r *Reconciler) reconcilePod(ctx context.Context, lws *leaderworkersetv1.Le
 
 	// Kueue stops managing the Pods of a deleted LeaderWorkerSet or StatefulSet, so it releases them.
 	if lws == nil || sts == nil {
+		// A child can disappear while another integration still owns the Pod.
+		if pod.Annotations[podconstants.SuspendedByParentAnnotation] != FrameworkName {
+			return nil
+		}
 		var ungated bool
 		err := clientutil.Patch(ctx, r.client, pod, func() (bool, error) {
 			ungated = utilstatefulset.UngatePod(pod)
@@ -722,13 +1261,16 @@ func (r *Reconciler) isManaged(ctx context.Context, obj client.Object) bool {
 	log := r.logger().WithValues("leaderWorkerSet", klog.KObj(lws))
 	ctx = ctrl.LoggerInto(ctx, log)
 
-	// Handle only leaderworkerset managed by kueue.
-	suspend, err := r.integrationManager.WorkloadShouldBeSuspended(ctx, lws, r.client, r.manageJobsWithoutQueueName, r.managedJobsNamespaceSelector)
+	managed, err := r.shouldManage(ctx, lws)
 	if err != nil {
 		log.Error(err, "Failed to determine if the LeaderWorkerSet should be managed by Kueue")
 	}
 
-	return suspend
+	return managed
+}
+
+func (r *Reconciler) shouldManage(ctx context.Context, lws *leaderworkersetv1.LeaderWorkerSet) (bool, error) {
+	return r.integrationManager.WorkloadShouldBeSuspended(ctx, lws, r.client, r.manageJobsWithoutQueueName, r.managedJobsNamespaceSelector)
 }
 
 // lwsWorkloadHandler watches for workload deletions and triggers reconciliation
@@ -780,7 +1322,7 @@ func (h *lwsWorkloadHandler) enqueue(ctx context.Context, obj client.Object, q w
 	}
 }
 
-// lwsPodHandler watches for Pod create and update events and triggers reconciliation
+// lwsPodHandler watches for Pod events and triggers reconciliation
 // of the owning LeaderWorkerSet. This ensures that we will ungate Pods and set
 // default values.
 type lwsPodHandler struct{}
@@ -795,7 +1337,10 @@ func (h *lwsPodHandler) Update(ctx context.Context, e event.UpdateEvent, q workq
 	h.enqueue(ctx, e.ObjectNew, q)
 }
 
-func (h *lwsPodHandler) Delete(_ context.Context, _ event.DeleteEvent, _ workqueue.TypedRateLimitingInterface[reconcile.Request]) {
+func (h *lwsPodHandler) Delete(ctx context.Context, e event.DeleteEvent, q workqueue.TypedRateLimitingInterface[reconcile.Request]) {
+	if pod, ok := e.Object.(*corev1.Pod); ok && pod.Labels[leaderworkersetv1.GroupIndexLabelKey] != "" {
+		h.enqueue(ctx, pod, q)
+	}
 }
 
 func (h *lwsPodHandler) Generic(_ context.Context, _ event.GenericEvent, _ workqueue.TypedRateLimitingInterface[reconcile.Request]) {
