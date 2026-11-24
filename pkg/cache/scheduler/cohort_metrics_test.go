@@ -2428,6 +2428,104 @@ func TestCohortSubtreeAdmittedActiveWorkloadsWorkloadLabels(t *testing.T) {
 				{labels: cohortOnly("root"), count: 2},
 			},
 		},
+		"a relabel leaves no zero series behind": {
+			cohorts: []*kueue.Cohort{
+				utiltestingapi.MakeCohort("root").Obj(),
+				utiltestingapi.MakeCohort("child").Parent("root").Obj(),
+			},
+			cqs: []*kueue.ClusterQueue{cq1.Clone().Cohort("child").Label("team", "alpha").Obj()},
+			workloads: []*kueue.Workload{
+				admitted("wl1", "cq1", "training"),
+				admitted("wl2", "cq1", "inference"),
+			},
+			change: func(t *testing.T, log logr.Logger, cache *Cache, customLabels *kueuemetrics.CustomLabels) {
+				if err := cache.DeleteWorkload(log, workload.NewReference("ns", "wl2")); err != nil {
+					t.Fatal(err)
+				}
+				expectGaugeValue(t, kueuemetrics.CohortSubtreeAdmittedActiveWorkloads, series("child", "alpha", "inference"), 0)
+				relabel(t, log, cache, customLabels, cq1.Clone().Cohort("child").Label("team", "beta").Obj())
+			},
+			wantAdmitted: map[kueue.CohortReference]int{"child": 1, "root": 1},
+			wantValues: []seriesValue{
+				{labels: series("child", "beta", "training"), value: 1},
+				{labels: series("root", "beta", "training"), value: 1},
+			},
+			wantCounts: []seriesCount{
+				{labels: cohortOnly("child"), count: 1},
+				{labels: cohortOnly("root"), count: 1},
+			},
+		},
+		"a relabel under an implicit cohort leaves no zero series behind": {
+			cqs: []*kueue.ClusterQueue{cq1.Clone().Cohort("implicit").Label("team", "alpha").Obj()},
+			workloads: []*kueue.Workload{
+				admitted("wl1", "cq1", "training"),
+				admitted("wl2", "cq1", "inference"),
+			},
+			change: func(t *testing.T, log logr.Logger, cache *Cache, customLabels *kueuemetrics.CustomLabels) {
+				if err := cache.DeleteWorkload(log, workload.NewReference("ns", "wl2")); err != nil {
+					t.Fatal(err)
+				}
+				expectGaugeValue(t, kueuemetrics.CohortSubtreeAdmittedActiveWorkloads, series("implicit", "alpha", "inference"), 0)
+				relabel(t, log, cache, customLabels, cq1.Clone().Cohort("implicit").Label("team", "beta").Obj())
+			},
+			wantAdmitted: map[kueue.CohortReference]int{"implicit": 1},
+			wantValues:   []seriesValue{{labels: series("implicit", "beta", "training"), value: 1}},
+			wantCounts:   []seriesCount{{labels: cohortOnly("implicit"), count: 1}},
+		},
+		"a resync leaves no zero series behind": {
+			cohorts: []*kueue.Cohort{
+				utiltestingapi.MakeCohort("root").Obj(),
+				utiltestingapi.MakeCohort("child").Parent("root").Obj(),
+			},
+			cqs: []*kueue.ClusterQueue{cq1.Clone().Cohort("child").Label("team", "alpha").Obj()},
+			workloads: []*kueue.Workload{
+				admitted("wl1", "cq1", "training"),
+				admitted("wl2", "cq1", "inference"),
+			},
+			change: func(t *testing.T, log logr.Logger, cache *Cache, _ *kueuemetrics.CustomLabels) {
+				if err := cache.DeleteWorkload(log, workload.NewReference("ns", "wl2")); err != nil {
+					t.Fatal(err)
+				}
+				expectGaugeValue(t, kueuemetrics.CohortSubtreeAdmittedActiveWorkloads, series("child", "alpha", "inference"), 0)
+				cache.ResyncGaugeMetrics(log)
+				expectGaugeCount(t, kueuemetrics.CohortSubtreeAdmittedActiveWorkloads, 1, cohortOnly("child"))
+				// A later rebuild must not bring the dropped series back.
+				if err := cache.AddOrUpdateCohort(utiltestingapi.MakeCohort("root").Obj()); err != nil {
+					t.Fatal(err)
+				}
+			},
+			wantAdmitted: map[kueue.CohortReference]int{"child": 1, "root": 1},
+			wantValues: []seriesValue{
+				{labels: series("child", "alpha", "training"), value: 1},
+				{labels: series("root", "alpha", "training"), value: 1},
+			},
+			wantCounts: []seriesCount{
+				{labels: cohortOnly("child"), count: 1},
+				{labels: cohortOnly("root"), count: 1},
+			},
+		},
+		"a cohort update keeps the zero series of a finished workload": {
+			cohorts: []*kueue.Cohort{utiltestingapi.MakeCohort("a").Obj()},
+			cqs:     []*kueue.ClusterQueue{cq1.Clone().Cohort("a").Label("team", "alpha").Obj()},
+			workloads: []*kueue.Workload{
+				admitted("wl1", "cq1", "training"),
+				admitted("wl2", "cq1", "inference"),
+			},
+			change: func(t *testing.T, log logr.Logger, cache *Cache, _ *kueuemetrics.CustomLabels) {
+				if err := cache.DeleteWorkload(log, workload.NewReference("ns", "wl2")); err != nil {
+					t.Fatal(err)
+				}
+				// Every Cohort reconcile does this, also after a ClusterQueue status write.
+				if err := cache.AddOrUpdateCohort(utiltestingapi.MakeCohort("a").Obj()); err != nil {
+					t.Fatal(err)
+				}
+			},
+			wantAdmitted: map[kueue.CohortReference]int{"a": 1},
+			wantValues: []seriesValue{
+				{labels: series("a", "alpha", "training"), value: 1},
+				{labels: series("a", "alpha", "inference"), value: 0},
+			},
+		},
 		"a cluster queue moved to another cohort takes its series along": {
 			cohorts: []*kueue.Cohort{
 				utiltestingapi.MakeCohort("a").Obj(),

@@ -293,11 +293,11 @@ func (c *Cache) reportClusterQueueAdmittedActiveWorkloads(cq *clusterQueue, oldP
 			c.reportRelabeledAdmittedActiveWorkloads(cq, newParent, cq.reportedLabelVals, newVals)
 			return
 		}
-		cq.reportedLabelVals = newVals
+		cq.applyCustomLabelValues(newVals)
 		c.reportTreeAdmittedActiveWorkloadsIfNoCycle(newParent)
 		return
 	}
-	cq.reportedLabelVals = newVals
+	cq.applyCustomLabelValues(newVals)
 	c.reportTreeAdmittedActiveWorkloadsIfNoCycle(liveOld)
 	c.reportTreeAdmittedActiveWorkloadsIfNoCycle(newParent)
 }
@@ -305,13 +305,14 @@ func (c *Cache) reportClusterQueueAdmittedActiveWorkloads(cq *clusterQueue, oldP
 // reportRelabeledAdmittedActiveWorkloads moves incremental per-label counts
 // when a ClusterQueue's custom labels change under the same parent. An old
 // series is deleted only when no ClusterQueue in the subtree still uses those
-// labels.
+// labels. With Workload labels, a new series at 0 is not reported.
 func (c *Cache) reportRelabeledAdmittedActiveWorkloads(cq *clusterQueue, parent *cohort, oldVals, newVals []string) {
 	if parent == nil || hierarchy.HasCycle(parent) {
-		cq.reportedLabelVals = slices.Clone(newVals)
+		cq.applyCustomLabelValues(newVals)
 		return
 	}
 	if !slices.Equal(oldVals, newVals) {
+		reportZero := !c.customLabels.KindConfigured(configapi.SourceKindWorkload)
 		moved := maps.Collect(cq.admittedLabelVals(oldVals))
 		for oldSeries, count := range moved {
 			parent.moveAdmittedLabelCounts(oldSeries, oldSeries.WithCQ(newVals), count)
@@ -326,11 +327,13 @@ func (c *Cache) reportRelabeledAdmittedActiveWorkloads(cq *clusterQueue, parent 
 				} else {
 					metrics.ReportCohortSubtreeAdmittedActiveWorkloads(ancestor.Name, oldCount, c.customLabels.CQWorkloadLabelValues(oldSeries), c.roleTracker)
 				}
-				metrics.ReportCohortSubtreeAdmittedActiveWorkloads(ancestor.Name, ancestor.admittedCountForLabels(newSeries), c.customLabels.CQWorkloadLabelValues(newSeries), c.roleTracker)
+				if newCount := ancestor.admittedCountForLabels(newSeries); newCount > 0 || reportZero {
+					metrics.ReportCohortSubtreeAdmittedActiveWorkloads(ancestor.Name, newCount, c.customLabels.CQWorkloadLabelValues(newSeries), c.roleTracker)
+				}
 			}
 		}
 	}
-	cq.reportedLabelVals = slices.Clone(newVals)
+	cq.applyCustomLabelValues(newVals)
 }
 
 // reportTreeAdmittedActiveWorkloadsIfNoCycle rebuilds subtree admitted gauges

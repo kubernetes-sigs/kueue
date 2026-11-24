@@ -149,7 +149,9 @@ apply to these metrics:
   labels. A Cohort gets a series for a set of values when a workload with
   those values is first admitted in its subtree, so a ClusterQueue with no
   admitted workloads adds no series. As with `kueue_admitted_active_workloads`,
-  the series then stays, at 0 once those workloads finish or are deleted.
+  a series goes to 0 when those workloads finish or are deleted, and a series at
+  0 is dropped when a custom label value of its ClusterQueue changes or another
+  replica becomes the leader.
 
 Using the `workload_type` entry from the configuration above:
 

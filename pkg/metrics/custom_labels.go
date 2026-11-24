@@ -18,6 +18,7 @@ package metrics
 
 import (
 	"iter"
+	"maps"
 	"slices"
 	"sync"
 
@@ -514,6 +515,13 @@ func (c *valsTracker[K]) Total() int {
 	c.RLock()
 	defer c.RUnlock()
 	return c.total
+}
+
+// DropZeros removes the entries whose count is 0.
+func (c *valsTracker[K]) DropZeros() {
+	c.Lock()
+	defer c.Unlock()
+	maps.DeleteFunc(c.counts, func(_ K, count int) bool { return count == 0 })
 }
 
 // Merge adds the counts of other into c in place and returns c.
