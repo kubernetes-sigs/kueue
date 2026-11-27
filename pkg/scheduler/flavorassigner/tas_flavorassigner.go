@@ -42,18 +42,29 @@ func (a *Assignment) WorkloadsTopologyRequests(log logr.Logger, wl *workload.Inf
 			continue
 		}
 		if !isTASRequested(&podSet, cq) {
-			if psAssignment.Status.IsError() || !hasPendingDelayedTopologyRequest(psAssignment) || cq.HasMultiKueueAdmissionCheck() {
+			if psAssignment.Status.IsError() {
 				continue
 			}
 			// Second pass for an implicit-TAS workload whose ClusterQueue is no
 			// longer TAS-only (for example, after unsetting topologyName on one
-			// or more flavors while waiting for a ProvisioningRequest):
-			// - If the PodSet's reserved flavor is still a TAS flavor, continue
-			//   below to compute its TopologyAssignment as implied TAS.
-			// - If its reserved flavor is no longer a TAS flavor, clear the
+			// or more flavors):
+			// - For a pending delayed topology request (not MultiKueue): compute
+			//   topology if the reserved flavor is still a TAS flavor, or clear the
 			//   delayed request so admission completes without a TopologyAssignment.
-			if !hasAssignedTASFlavor(psAssignment.Flavors, cq.TASFlavors) {
-				psAssignment.DelayedTopologyRequest = nil
+			// - For an admitted workload replacing an unhealthy node: continue below
+			//   so still-TAS flavors compute a replacement domain, and unset flavors
+			//   report ErrNoTASCacheInformation/ErrNoTASFlavorAssigned (matching
+			//   explicit-TAS workloads, which triggers fail-fast eviction when
+			//   TASFailedNodeReplacementFailFast is enabled).
+			switch {
+			case hasPendingDelayedTopologyRequest(psAssignment) && !cq.HasMultiKueueAdmissionCheck():
+				if !hasAssignedTASFlavor(psAssignment.Flavors, cq.TASFlavors) {
+					psAssignment.DelayedTopologyRequest = nil
+					continue
+				}
+			case psAssignment.TopologyAssignment != nil && psAssignment.HasUnhealthyNode(wl):
+				// Fall through to podSetTopologyRequest with isTASImplied = true.
+			default:
 				continue
 			}
 		}

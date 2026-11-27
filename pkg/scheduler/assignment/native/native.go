@@ -87,7 +87,8 @@ func (p *nativePlanner) deferForResidualTASPods(ctx context.Context, asgn *flavo
 	log := log.FromContext(ctx)
 	cq := p.snapshot.ClusterQueue(p.wl.ClusterQueue)
 	if !features.Enabled(features.TASResidualPodAccounting) || !features.Enabled(features.TopologyAwareScheduling) || quotaMode == flavorassigner.NoFit ||
-		(!workload.IsExplicitlyRequestingTAS(p.wl.Obj.Spec.PodSets...) && !cq.IsTASOnly() && !workload.HasTopologyAssignmentsPending(p.wl.Obj)) {
+		(!workload.IsExplicitlyRequestingTAS(p.wl.Obj.Spec.PodSets...) && !cq.IsTASOnly() &&
+			!workload.HasTopologyAssignmentsPending(p.wl.Obj) && !workload.HasTopologyAssignmentWithUnhealthyNode(p.wl.Obj)) {
 		return false
 	}
 	tasRequests := asgn.WorkloadsTopologyRequests(log, p.wl, cq)
