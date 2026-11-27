@@ -110,7 +110,9 @@ When a ResourceFlavor references a Topology:
     remain compatible.
   - **Kueue v0.20 and later**: `.spec.nodeLabels` (as long as at least one
     label remains), `.spec.nodeTaints`, and `.spec.tolerations` can be updated
-    in place.
+    in place. In Kueue v0.20 specifically, `.spec.topologyName` remains
+    immutable once set (clearing or changing it is rejected by the `v1beta2`
+    CRD).
   - **Kueue v0.18 and v0.19**: `.spec.nodeLabels`, `.spec.tolerations`, and
     `.spec.topologyName` are immutable once `.spec.topologyName` is set.
 
@@ -138,12 +140,17 @@ place by unsetting `.spec.topologyName` (as an alternative to blue/green
   [mixed-flavor `ClusterQueue`](/docs/concepts/topology_aware_scheduling/#implicit-tas-and-mixed-flavor-clusterqueues),
   which disables implicit TAS on any remaining TAS flavors. New workloads with
   explicit TAS annotations cannot use the flavor without `.spec.topologyName`
-  and stay pending (if no other TAS flavor fits) with
+  for resources requested by the PodSet (a separate non-TAS `resourceGroup` may
+  still provide quota-only resources added by `ResourceTransformations`) and
+  stay pending (if no other TAS flavor fits) with
   `Flavor "<name>" does not support TopologyAwareScheduling`.
 - For workloads admitted earlier through TAS, recreated Pods continue to be
-  ungated by the TAS topology ungater onto the node recorded in
-  `status.admission`; a non-TAS Pod admitted in the meantime may already occupy
-  capacity on that node. If an assigned node fails while `.spec.topologyName` is
+  ungated by the TAS topology ungater with the topology domain labels recorded
+  in `status.admission` (pinning a Pod to a single node when
+  `kubernetes.io/hostname` is the lowest level, or constraining it to matching
+  nodes in the assigned domain otherwise); non-TAS Pods admitted in the meantime
+  may already occupy capacity on nodes in that domain. If an assigned node fails
+  while `.spec.topologyName` is
   unset (`TASFailedNodeReplacement`), Kueue cannot compute a replacement domain:
   - An explicit-TAS workload is evicted immediately when
     `TASFailedNodeReplacementFailFast` is enabled, or retried in the
