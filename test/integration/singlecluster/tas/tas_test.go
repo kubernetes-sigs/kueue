@@ -751,6 +751,132 @@ var _ = ginkgo.Describe("Topology Aware Scheduling", func() {
 				})
 			})
 
+			ginkgo.It("should not trigger spurious preemption or eviction across unset and re-set when preemption is enabled", func() {
+				ginkgo.By("enabling lower-priority preemption within the ClusterQueue", func() {
+					var updatedGen int64
+					gomega.Eventually(func(g gomega.Gomega) {
+						var updatedCQ kueue.ClusterQueue
+						g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(clusterQueue), &updatedCQ)).To(gomega.Succeed())
+						updatedCQ.Spec.Preemption = &kueue.ClusterQueuePreemption{
+							WithinClusterQueue: kueue.PreemptionPolicyLowerPriority,
+						}
+						g.Expect(k8sClient.Update(ctx, &updatedCQ)).To(gomega.Succeed())
+						updatedGen = updatedCQ.Generation
+					}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
+					gomega.Eventually(func(g gomega.Gomega) {
+						var gotCQ kueue.ClusterQueue
+						g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(clusterQueue), &gotCQ)).To(gomega.Succeed())
+						cond := apimeta.FindStatusCondition(gotCQ.Status.Conditions, kueue.ClusterQueueActive)
+						g.Expect(cond).NotTo(gomega.BeNil())
+						g.Expect(cond.Status).To(gomega.Equal(metav1.ConditionTrue))
+						g.Expect(cond.ObservedGeneration).To(gomega.Equal(updatedGen))
+					}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
+				})
+
+				lowPrioWl := utiltestingapi.MakeWorkload("low-prio-wl", ns.Name).
+					Priority(1).
+					Queue(kueue.LocalQueueName(localQueue.Name)).
+					PodSets(*utiltestingapi.MakePodSet("worker", 1).
+						RequiredTopologyRequest(corev1.LabelHostname).
+						Request(corev1.ResourceCPU, "3").
+						Obj()).
+					Obj()
+				equalPrioWl := utiltestingapi.MakeWorkload("equal-prio-wl", ns.Name).
+					Priority(1).
+					Queue(kueue.LocalQueueName(localQueue.Name)).
+					PodSets(*utiltestingapi.MakePodSet("worker", 1).
+						RequiredTopologyRequest(corev1.LabelHostname).
+						Request(corev1.ResourceCPU, "2").
+						Obj()).
+					Obj()
+
+				ginkgo.By("admitting lowPrioWl and leaving equalPrioWl waiting for capacity on x1", func() {
+					behavioral.MustCreate(ctx, k8sClient, lowPrioWl)
+					behavioral.ExpectWorkloadsToBeAdmitted(ctx, k8sClient, lowPrioWl)
+
+					behavioral.MustCreate(ctx, k8sClient, equalPrioWl)
+					gomega.Eventually(func(g gomega.Gomega) {
+						var got kueue.Workload
+						g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(equalPrioWl), &got)).To(gomega.Succeed())
+						cond := apimeta.FindStatusCondition(got.Status.Conditions, kueue.WorkloadQuotaReserved)
+						g.Expect(cond).NotTo(gomega.BeNil())
+						g.Expect(cond.Status).To(gomega.Equal(metav1.ConditionFalse))
+						g.Expect(cond.Reason).To(gomega.Equal(kueue.WorkloadQuotaReservedReasonWaitingForQuota))
+					}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
+				})
+
+				ginkgo.By("unsetting topologyName and verifying lowPrioWl is neither evicted nor preempted", func() {
+					gomega.Eventually(func(g gomega.Gomega) {
+						var updated kueue.ResourceFlavor
+						g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(tasFlavor), &updated)).To(gomega.Succeed())
+						updated.Spec.TopologyName = nil
+						g.Expect(k8sClient.Update(ctx, &updated)).To(gomega.Succeed())
+					}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
+
+					gomega.Eventually(func(g gomega.Gomega) {
+						var got kueue.Workload
+						g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(equalPrioWl), &got)).To(gomega.Succeed())
+						cond := apimeta.FindStatusCondition(got.Status.Conditions, kueue.WorkloadQuotaReserved)
+						g.Expect(cond).NotTo(gomega.BeNil())
+						g.Expect(cond.Status).To(gomega.Equal(metav1.ConditionFalse))
+						g.Expect(cond.Reason).To(gomega.Equal(kueue.WorkloadQuotaReservedReasonNoMatchingFlavor))
+						g.Expect(cond.Message).To(gomega.ContainSubstring(`Flavor "tas-flavor" does not support TopologyAwareScheduling`))
+					}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
+
+					gomega.Consistently(func(g gomega.Gomega) {
+						var got kueue.Workload
+						g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(lowPrioWl), &got)).To(gomega.Succeed())
+						g.Expect(workload.IsAdmitted(&got)).To(gomega.BeTrue())
+						g.Expect(apimeta.FindStatusCondition(got.Status.Conditions, kueue.WorkloadEvicted)).To(gomega.BeNil())
+						g.Expect(apimeta.FindStatusCondition(got.Status.Conditions, kueue.WorkloadPreempted)).To(gomega.BeNil())
+					}, behavioral.ConsistentDuration, behavioral.ShortInterval).Should(gomega.Succeed())
+				})
+
+				ginkgo.By("re-setting topologyName and verifying equalPrioWl stays pending without over-admitting or preempting lowPrioWl", func() {
+					gomega.Eventually(func(g gomega.Gomega) {
+						var updated kueue.ResourceFlavor
+						g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(tasFlavor), &updated)).To(gomega.Succeed())
+						updated.Spec.TopologyName = new(kueue.TopologyReference(topology.Name))
+						g.Expect(k8sClient.Update(ctx, &updated)).To(gomega.Succeed())
+					}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
+
+					gomega.Eventually(func(g gomega.Gomega) {
+						var got kueue.Workload
+						g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(equalPrioWl), &got)).To(gomega.Succeed())
+						cond := apimeta.FindStatusCondition(got.Status.Conditions, kueue.WorkloadQuotaReserved)
+						g.Expect(cond).NotTo(gomega.BeNil())
+						g.Expect(cond.Status).To(gomega.Equal(metav1.ConditionFalse))
+						g.Expect(cond.Reason).To(gomega.Equal(kueue.WorkloadQuotaReservedReasonWaitingForQuota))
+					}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
+
+					gomega.Consistently(func(g gomega.Gomega) {
+						var gotLow, gotEqual kueue.Workload
+						g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(lowPrioWl), &gotLow)).To(gomega.Succeed())
+						g.Expect(workload.IsAdmitted(&gotLow)).To(gomega.BeTrue())
+						g.Expect(apimeta.FindStatusCondition(gotLow.Status.Conditions, kueue.WorkloadEvicted)).To(gomega.BeNil())
+						g.Expect(apimeta.FindStatusCondition(gotLow.Status.Conditions, kueue.WorkloadPreempted)).To(gomega.BeNil())
+
+						g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(equalPrioWl), &gotEqual)).To(gomega.Succeed())
+						g.Expect(workload.HasQuotaReservation(&gotEqual)).To(gomega.BeFalse())
+					}, behavioral.ConsistentDuration, behavioral.ShortInterval).Should(gomega.Succeed())
+				})
+
+				ginkgo.By("verifying a strictly higher-priority workload still preempts lowPrioWl on the rebuilt TAS cache", func() {
+					highPrioWl := utiltestingapi.MakeWorkload("high-prio-wl", ns.Name).
+						Priority(2).
+						Queue(kueue.LocalQueueName(localQueue.Name)).
+						PodSets(*utiltestingapi.MakePodSet("worker", 1).
+							RequiredTopologyRequest(corev1.LabelHostname).
+							Request(corev1.ResourceCPU, "3").
+							Obj()).
+						Obj()
+					behavioral.MustCreate(ctx, k8sClient, highPrioWl)
+					behavioral.ExpectWorkloadsToBePreempted(ctx, k8sClient, lowPrioWl)
+					behavioral.FinishEvictionForWorkloads(ctx, k8sClient, lowPrioWl)
+					behavioral.ExpectWorkloadsToBeAdmitted(ctx, k8sClient, highPrioWl)
+				})
+			})
+
 			ginkgo.It("should remove the resource-in-use finalizer from a Terminating Topology when topologyName is unset", func() {
 				ginkgo.By("waiting for the Topology to get the resource-in-use finalizer", func() {
 					gomega.Eventually(func(g gomega.Gomega) {
