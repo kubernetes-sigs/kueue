@@ -498,11 +498,13 @@ var _ = ginkgo.Describe("Topology Aware Scheduling", func() {
 						updated.Spec.TopologyName = nil
 						g.Expect(k8sClient.Update(ctx, &updated)).To(gomega.Succeed())
 					}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
+					// Request more CPU than x1's 4 CPU allocatable so the probe cannot be
+					// admitted if evaluated before the unset reaches the scheduler cache.
 					probeWl := utiltestingapi.MakeWorkload("unset-probe-wl", ns.Name).
 						Queue(kueue.LocalQueueName(localQueue.Name)).
 						PodSets(*utiltestingapi.MakePodSet("worker", 1).
 							RequiredTopologyRequest(corev1.LabelHostname).
-							Request(corev1.ResourceCPU, "1").
+							Request(corev1.ResourceCPU, "5").
 							Obj()).
 						Obj()
 					behavioral.MustCreate(ctx, k8sClient, probeWl)
@@ -543,6 +545,7 @@ var _ = ginkgo.Describe("Topology Aware Scheduling", func() {
 				})
 
 				ginkgo.By("making the ClusterQueue mixed so an unannotated workload is blocked before unset", func() {
+					var updatedGen int64
 					gomega.Eventually(func(g gomega.Gomega) {
 						var updatedCQ kueue.ClusterQueue
 						g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(clusterQueue), &updatedCQ)).To(gomega.Succeed())
@@ -554,8 +557,16 @@ var _ = ginkgo.Describe("Topology Aware Scheduling", func() {
 							},
 						}}
 						g.Expect(k8sClient.Update(ctx, &updatedCQ)).To(gomega.Succeed())
+						updatedGen = updatedCQ.Generation
 					}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
-					behavioral.ExpectClusterQueuesToBeActive(ctx, k8sClient, clusterQueue)
+					gomega.Eventually(func(g gomega.Gomega) {
+						var gotCQ kueue.ClusterQueue
+						g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(clusterQueue), &gotCQ)).To(gomega.Succeed())
+						cond := apimeta.FindStatusCondition(gotCQ.Status.Conditions, kueue.ClusterQueueActive)
+						g.Expect(cond).NotTo(gomega.BeNil())
+						g.Expect(cond.Status).To(gomega.Equal(metav1.ConditionTrue))
+						g.Expect(cond.ObservedGeneration).To(gomega.Equal(updatedGen))
+					}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
 				})
 
 				retriedNonTasWl := utiltestingapi.MakeWorkload("retried-non-tas-wl", ns.Name).
@@ -564,9 +575,17 @@ var _ = ginkgo.Describe("Topology Aware Scheduling", func() {
 						Request(corev1.ResourceCPU, "1").
 						Obj()).
 					Obj()
-				ginkgo.By("creating an unannotated workload that is pending while tas-flavor requires TAS", func() {
+				ginkgo.By("creating an unannotated workload that is rejected while tas-flavor requires TAS", func() {
 					behavioral.MustCreate(ctx, k8sClient, retriedNonTasWl)
-					behavioral.ExpectWorkloadsToBePending(ctx, k8sClient, retriedNonTasWl)
+					gomega.Eventually(func(g gomega.Gomega) {
+						var got kueue.Workload
+						g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(retriedNonTasWl), &got)).To(gomega.Succeed())
+						cond := apimeta.FindStatusCondition(got.Status.Conditions, kueue.WorkloadQuotaReserved)
+						g.Expect(cond).NotTo(gomega.BeNil())
+						g.Expect(cond.Status).To(gomega.Equal(metav1.ConditionFalse))
+						g.Expect(cond.Reason).To(gomega.Equal(kueue.WorkloadQuotaReservedReasonExceedsMaxQuota))
+						g.Expect(cond.Message).To(gomega.ContainSubstring(`Flavor "tas-flavor" supports only TopologyAwareScheduling`))
+					}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
 				})
 
 				ginkgo.By("unsetting topologyName and verifying the previously inadmissible workload is retried and admitted without TopologyAssignment", func() {
@@ -672,11 +691,13 @@ var _ = ginkgo.Describe("Topology Aware Scheduling", func() {
 						updated.Spec.TopologyName = nil
 						g.Expect(k8sClient.Update(ctx, &updated)).To(gomega.Succeed())
 					}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
+					// Request more CPU than x1's 4 CPU allocatable so the probe cannot be
+					// admitted if evaluated before the unset reaches the scheduler cache.
 					probeWl := utiltestingapi.MakeWorkload("unset-probe-wl", ns.Name).
 						Queue(kueue.LocalQueueName(localQueue.Name)).
 						PodSets(*utiltestingapi.MakePodSet("worker", 1).
 							RequiredTopologyRequest(corev1.LabelHostname).
-							Request(corev1.ResourceCPU, "1").
+							Request(corev1.ResourceCPU, "5").
 							Obj()).
 						Obj()
 					behavioral.MustCreate(ctx, k8sClient, probeWl)
