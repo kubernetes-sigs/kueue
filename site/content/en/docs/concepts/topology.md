@@ -150,16 +150,17 @@ place by unsetting `.spec.topologyName` (as an alternative to blue/green
   `kubernetes.io/hostname` is the lowest level, or constraining it to matching
   nodes in the assigned domain otherwise); non-TAS Pods admitted in the meantime
   may already occupy capacity on nodes in that domain. If an assigned node fails
-  while `.spec.topologyName` is
-  unset (`TASFailedNodeReplacement`), Kueue cannot compute a replacement domain:
-  - An explicit-TAS workload is evicted immediately when
-    `TASFailedNodeReplacementFailFast` is enabled, or retried in the
-    second-pass queue otherwise.
-  - For an implicit-TAS workload, the second pass keeps the existing
-    `TopologyAssignment` referencing the failed node and clears
-    `status.unhealthyNodes`. Any recreated Pods are therefore ungated onto that
-    failed node and cannot run until the workload is recovered (for example,
-    via `waitForPodsReady`).
+  while `.spec.topologyName` is unset (`TASFailedNodeReplacement`), Kueue cannot
+  compute a replacement domain on that flavor: both explicit-TAS and
+  implicit-TAS workloads are evicted immediately when
+  `TASFailedNodeReplacementFailFast` is enabled (so an implicit-TAS workload can
+  re-admit as non-TAS onto a healthy node), or retried in the second-pass queue
+  otherwise.
+- If a `ClusterQueue` uses the alpha `KubeSchedulerDeepIntegration` assignment
+  planner (`kueue.x-k8s.io/preferred-assignment-planner: KubeSchedulerDeepIntegration`),
+  remove that annotation before unsetting `.spec.topologyName`; `KubeSchedulerDeepIntegration`
+  currently requires every assigned flavor to have a TAS cache entry and reports
+  an assignment error otherwise.
 - Setting `.spec.topologyName` again restores TAS domain reservations for
   still-running workloads that retain a `TopologyAssignment` (for compatible
   topology levels). Workloads admitted while `.spec.topologyName` was unset have
