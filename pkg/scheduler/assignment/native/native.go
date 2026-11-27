@@ -87,7 +87,7 @@ func (p *nativePlanner) deferForResidualTASPods(ctx context.Context, asgn *flavo
 	log := log.FromContext(ctx)
 	cq := p.snapshot.ClusterQueue(p.wl.ClusterQueue)
 	if !features.Enabled(features.TASResidualPodAccounting) || !features.Enabled(features.TopologyAwareScheduling) || quotaMode == flavorassigner.NoFit ||
-		(!workload.IsExplicitlyRequestingTAS(p.wl.Obj.Spec.PodSets...) && !cq.IsTASOnly()) {
+		(!workload.IsExplicitlyRequestingTAS(p.wl.Obj.Spec.PodSets...) && !cq.IsTASOnly() && !workload.HasTopologyAssignmentsPending(p.wl.Obj)) {
 		return false
 	}
 	tasRequests := asgn.WorkloadsTopologyRequests(log, p.wl, cq)
@@ -159,7 +159,7 @@ func (p *nativePlanner) updateAssignmentForTAS(
 	log := log.FromContext(ctx)
 
 	if features.Enabled(features.TopologyAwareScheduling) && asgn.RepresentativeMode() == flavorassigner.Preempt &&
-		(workload.IsExplicitlyRequestingTAS(p.wl.Obj.Spec.PodSets...) || cq.IsTASOnly()) && !workload.HasTopologyAssignmentWithUnhealthyNode(p.wl.Obj) {
+		(workload.IsExplicitlyRequestingTAS(p.wl.Obj.Spec.PodSets...) || cq.IsTASOnly() || workload.HasTopologyAssignmentsPending(p.wl.Obj)) && !workload.HasTopologyAssignmentWithUnhealthyNode(p.wl.Obj) {
 		tasRequests := asgn.WorkloadsTopologyRequests(log, p.wl, cq)
 		var tasResult schdcache.TASAssignmentsResult
 		log = log.WithValues("workload", klog.KRef(p.wl.Obj.Namespace, p.wl.Obj.Name))
