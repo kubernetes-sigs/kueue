@@ -67,8 +67,6 @@ type tasScheduleForTASCase struct {
 	// draResources stands in for the workload controller, which resolves a Workload's
 	// ResourceClaims before it reaches the queue.
 	draResources map[workload.Reference]map[kueue.PodSetReference]corev1.ResourceList
-	// deviceTaintRulesUnserved makes the cache treat DeviceTaintRules as not served.
-	deviceTaintRulesUnserved bool
 
 	// wantNewAssignments is a summary of all new admissions in the cache after this cycle.
 	wantNewAssignments map[workload.Reference]kueue.Admission
@@ -188,7 +186,7 @@ func runScheduleForTASCases(t *testing.T, queues []kueue.LocalQueue, now time.Ti
 					cacheOptions := []schdcache.Option{
 						schdcache.WithResourceTransformations(tc.resourceTransformations),
 						// The fake client serves every kind, DeviceTaintRules included.
-						schdcache.WithDeviceTaintRules(!tc.deviceTaintRulesUnserved),
+						schdcache.WithDeviceTaintRules(true),
 						schdcache.WithFairSharing(tc.fairSharing != nil),
 					}
 					if features.Enabled(features.SchedulerLibraryIntegration) {

@@ -22,7 +22,6 @@ import (
 	"fmt"
 	"slices"
 	"strings"
-	"sync"
 	"time"
 
 	"github.com/go-logr/logr"
@@ -194,7 +193,7 @@ func (r *nodeReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.
 	}
 
 	if !nodeExists {
-		r.deviceTaintMarks.retain(req.Name, sets.New[types.NamespacedName]())
+		r.deviceTaintMarks.retainWorkloads(req.Name, sets.New[types.NamespacedName]())
 		log.V(3).Info("Node not found. Marking as failed immediately")
 		_, err := r.handleUnhealthyNode(ctx, req.Name, affectedWorkloads)
 		return ctrl.Result{}, err
@@ -401,7 +400,7 @@ func (r *nodeReconciler) getWorkloadStatus(
 
 	switch {
 	case !hasTASAssignment:
-		r.deviceTaintMarks.remove(nodeName, wlKey)
+		r.deviceTaintMarks.removeWorkload(nodeName, wlKey)
 		// If a pod arrives late (via nodeSelector) and its node is no longer part
 		// of the topology assignment, we must always check pods
 		// to catch and fail the stray pod.
@@ -412,7 +411,7 @@ func (r *nodeReconciler) getWorkloadStatus(
 		}
 		return r.checkPodsOnNode(ctx, node.Name, wl, false, hasTASAssignment, nodeSelectorAssignedPods)
 	case !features.Enabled(features.TASReplaceNodeOnNodeTaints) || !hasSchedulingTaints(node.Spec.Taints):
-		return r.checkDeviceTaintEviction(ctx, nodeName, node.Name, wlKey, wl, nodeSelectorAssignedPods)
+		return r.checkDeviceTaintEviction(ctx, nodeName, node.Name, wl, nodeSelectorAssignedPods)
 	default:
 		podSets, err := r.podSetsWithEffectiveTolerationsOnNode(ctx, wl, nodeName)
 		if err != nil {
@@ -429,7 +428,7 @@ func (r *nodeReconciler) getWorkloadStatus(
 		if len(temporarilyTolerated) > 0 {
 			return r.checkPodsOnNode(ctx, node.Name, wl, false, hasTASAssignment, nodeSelectorAssignedPods)
 		}
-		return r.checkDeviceTaintEviction(ctx, nodeName, node.Name, wlKey, wl, nodeSelectorAssignedPods)
+		return r.checkDeviceTaintEviction(ctx, nodeName, node.Name, wl, nodeSelectorAssignedPods)
 	}
 }
 
@@ -441,7 +440,6 @@ func (r *nodeReconciler) getWorkloadStatus(
 func (r *nodeReconciler) checkDeviceTaintEviction(
 	ctx context.Context,
 	hostname, nodeName string,
-	wlKey types.NamespacedName,
 	wl *kueue.Workload,
 	nodeSelectorAssignedPods []*corev1.Pod,
 ) (workloadHealthCheck, error) {
@@ -452,16 +450,16 @@ func (r *nodeReconciler) checkDeviceTaintEviction(
 	if err != nil {
 		return workloadHealthCheck{status: workloadHealthUnknown}, err
 	}
-	if slices.ContainsFunc(pods, isProgressing) {
-		r.deviceTaintMarks.inUse(hostname, wl)
-		return workloadHealthCheck{status: workloadHealthy}, nil
-	}
 	for _, pod := range pods {
 		if isEvictedByDeviceTaint(pod) {
-			r.deviceTaintMarks.observe(hostname, wl, pod.UID)
+			r.deviceTaintMarks.recordEvictedPod(hostname, wl, pod.UID)
 		}
 	}
-	status := r.deviceTaintMarks.status(hostname, wl)
+	if slices.ContainsFunc(pods, isProgressing) {
+		r.deviceTaintMarks.markNodeReplaced(hostname, wl)
+		return workloadHealthCheck{status: workloadHealthy}, nil
+	}
+	status := r.deviceTaintMarks.checkNodeStatus(hostname, wl)
 	if status != workloadUnhealthy {
 		return workloadHealthCheck{status: status}, nil
 	}
@@ -610,7 +608,7 @@ func (r *nodeReconciler) handleUnhealthyNode(ctx context.Context, nodeName strin
 			workloadProcessingErrors = append(workloadProcessingErrors, utillogging.ErrorWithValues(err, "workload", wlRef))
 			continue
 		}
-		r.deviceTaintMarks.reported(nodeName, wlKey)
+		r.deviceTaintMarks.markNodeReported(nodeName, wlKey)
 	}
 	if len(workloadProcessingErrors) > 0 {
 		return evictedWorkloads, errors.Join(workloadProcessingErrors...)
@@ -625,7 +623,7 @@ func (r *nodeReconciler) reconcileWorkloadsOnNode(
 	allTASWorkloads sets.Set[types.NamespacedName],
 	nodeSelectorPodsByWorkload map[types.NamespacedName][]*corev1.Pod,
 ) (ctrl.Result, error) {
-	r.deviceTaintMarks.retain(nodeName, allTASWorkloads)
+	r.deviceTaintMarks.retainWorkloads(nodeName, allTASWorkloads)
 	if allTASWorkloads.Len() == 0 {
 		return ctrl.Result{}, nil
 	}
@@ -813,138 +811,6 @@ func isEvictedByDeviceTaint(pod *corev1.Pod) bool {
 	})
 }
 
-// deviceTaintMarks remembers, per Node and workload, the Pods that the device
-// taint eviction controller evicted.
-type deviceTaintMarks struct {
-	mu    sync.Mutex
-	marks map[deviceTaintKey]*deviceTaintMark
-}
-
-type deviceTaintKey struct {
-	hostname string
-	wlKey    types.NamespacedName
-}
-
-type deviceTaintMark struct {
-	wlUID types.UID
-	// pending holds the evicted Pods that are not yet reported in unhealthyNodes.
-	pending sets.Set[types.UID]
-	// reported holds the evicted Pods that are, so that a late event for one of
-	// them does not mark the Node again after the scheduler replaced it.
-	reported sets.Set[types.UID]
-	// seen is set once the Node was seen in unhealthyNodes after the report, and
-	// replaced once it was seen gone from there again or a Pod of the workload
-	// progresses on the Node.
-	seen, replaced bool
-}
-
-// observe records a Pod of the workload that the device taint eviction
-// controller evicted on the Node.
-func (m *deviceTaintMarks) observe(hostname string, wl *kueue.Workload, podUID types.UID) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	key := deviceTaintKey{hostname: hostname, wlKey: client.ObjectKeyFromObject(wl)}
-	mark := m.marks[key]
-	if mark == nil || mark.wlUID != wl.UID {
-		mark = &deviceTaintMark{wlUID: wl.UID, pending: sets.New[types.UID](), reported: sets.New[types.UID]()}
-		if m.marks == nil {
-			m.marks = make(map[deviceTaintKey]*deviceTaintMark)
-		}
-		m.marks[key] = mark
-	}
-	if !mark.reported.Has(podUID) {
-		mark.pending.Insert(podUID)
-	}
-}
-
-// reported records that the Node is in the workload's unhealthyNodes, which
-// covers the pending Pods.
-func (m *deviceTaintMarks) reported(hostname string, wlKey types.NamespacedName) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	mark := m.marks[deviceTaintKey{hostname: hostname, wlKey: wlKey}]
-	if mark == nil || mark.pending.Len() == 0 {
-		return
-	}
-	mark.reported = mark.reported.Union(mark.pending)
-	mark.pending = sets.New[types.UID]()
-	mark.seen, mark.replaced = false, false
-}
-
-// status tells whether the Node is unhealthy for the workload: an evicted Pod
-// is not reported yet, or the Node was reported and the scheduler has not
-// replaced it yet. The Node counts as replaced only once it was seen in
-// unhealthyNodes and then gone, because the cached workload can lag behind the
-// report. Until then, a Node missing from unhealthyNodes is left alone.
-func (m *deviceTaintMarks) status(hostname string, wl *kueue.Workload) workloadStatus {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	key := deviceTaintKey{hostname: hostname, wlKey: client.ObjectKeyFromObject(wl)}
-	mark := m.marks[key]
-	if mark == nil {
-		return workloadHealthy
-	}
-	if mark.wlUID != wl.UID {
-		delete(m.marks, key)
-		return workloadHealthy
-	}
-	listed := workload.HasUnhealthyNode(wl, hostname)
-	switch {
-	case mark.replaced:
-	case listed:
-		mark.seen = true
-	case mark.seen:
-		mark.replaced = true
-	}
-	switch {
-	case mark.pending.Len() > 0:
-		return workloadUnhealthy
-	case mark.reported.Len() == 0 || mark.replaced:
-		return workloadHealthy
-	case listed:
-		return workloadUnhealthy
-	default:
-		return workloadHealthUnknown
-	}
-}
-
-// inUse records that a Pod of the workload progresses on the Node. It forgets
-// the pending Pods and counts the reports as done, but keeps the reported Pods,
-// so that one of them that is still terminating does not mark the Node again
-// once the Pods there finish.
-func (m *deviceTaintMarks) inUse(hostname string, wl *kueue.Workload) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	key := deviceTaintKey{hostname: hostname, wlKey: client.ObjectKeyFromObject(wl)}
-	mark := m.marks[key]
-	if mark == nil {
-		return
-	}
-	if mark.wlUID != wl.UID || mark.reported.Len() == 0 {
-		delete(m.marks, key)
-		return
-	}
-	mark.pending = sets.New[types.UID]()
-	mark.replaced = true
-}
-
-func (m *deviceTaintMarks) remove(hostname string, wlKey types.NamespacedName) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	delete(m.marks, deviceTaintKey{hostname: hostname, wlKey: wlKey})
-}
-
-// retain forgets the marks on the hostname for workloads that are not in wlKeys.
-func (m *deviceTaintMarks) retain(hostname string, wlKeys sets.Set[types.NamespacedName]) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	for key := range m.marks {
-		if key.hostname == hostname && !wlKeys.Has(key.wlKey) {
-			delete(m.marks, key)
-		}
-	}
-}
-
 func checkTaintTolerations(logger logr.Logger, taint *corev1.Taint, podSets []kueue.PodSet) taintToleration {
 	isUntolerated := true
 	isPermanentlyTolerated := true
@@ -1070,5 +936,5 @@ func (h *nodeFailurePodHandler) recordDeviceTaintEviction(ctx context.Context, p
 	if err != nil || wl == nil {
 		return
 	}
-	h.deviceTaintMarks.observe(hostname, wl, pod.UID)
+	h.deviceTaintMarks.recordEvictedPod(hostname, wl, pod.UID)
 }

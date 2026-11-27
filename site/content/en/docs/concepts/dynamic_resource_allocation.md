@@ -313,8 +313,8 @@ quota reserved. With the alpha
 [`TASReplaceNodeOnDeviceTaintEviction`](/docs/concepts/topology_aware_scheduling/#replace-node-on-device-taint-eviction)
 feature gate, for TAS workloads whose topology has `kubernetes.io/hostname` at the
 lowest level, Kueue marks the node as failed once all of the workload's Pods on it are
-terminating or terminated, and replaces it. That section explains when Kueue reuses the
-node or evicts the workload instead.
+terminating or terminated, and replaces it. That section explains when Kueue evicts the
+workload instead.
 In other cases, including TAS workloads with other topologies or with Pods still
 running on the node, enable [WaitForPodsReady](/docs/tasks/manage/setup_wait_for_pods_ready/)
 with a `recoveryTimeout` to requeue them; the check then keeps them pending until the taint is removed.

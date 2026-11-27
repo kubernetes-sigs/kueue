@@ -372,16 +372,14 @@ The replacement Pods are still pinned to that node. When the Kubernetes device t
 controller deletes a Pod of the workload, it sets the `DisruptionTarget` condition with the
 `DeletionByDeviceTaintManager` reason. Kueue then treats the node as failed once all of the
 workload's Pods on it are terminating or terminated. While other Pods of the workload still
-run there, Kueue keeps the node. Kueue reads only the Pod condition, so this does not need
+run there, Kueue keeps the node. This includes a replacement Pod running on a healthy device
+of the node, until it stops. Kueue reads only the Pod condition, so this does not need
 Kueue's DRA feature gates.
 
-The failed node stays Ready, so the replacement skips the nodes listed in `unhealthyNodes`.
-When no other node fits, it reuses such a node only with the `KueueDRADeviceFeasibility` and
-`KueueDRAIntegrationDeviceTaints` feature gates, on a cluster that serves DeviceTaintRules as
-`resource.k8s.io/v1`. Then Kueue skips tainted devices, so the reused node still has a usable
-device. Without them, Kueue cannot tell whether the node still has a usable device. When no
-other node fits, the replacement fails as for other failed nodes, and Kueue can evict the
-workload, including its Pods still running on other nodes.
+The failed node stays Ready, so the replacement skips the nodes listed in `unhealthyNodes`,
+even when such a node still has healthy devices. When no other node fits, the replacement
+fails as for other failed nodes, and Kueue can evict the workload, including its Pods still
+running on other nodes.
 Like the rest of node hot swap, this needs
 `kubernetes.io/hostname` as the lowest topology level.
 

@@ -31,7 +31,6 @@ import (
 	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
 	eventsv1 "k8s.io/api/events/v1"
-	"k8s.io/apimachinery/pkg/api/equality"
 	apimeta "k8s.io/apimachinery/pkg/api/meta"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -278,6 +277,21 @@ func finishPodTermination(pod *corev1.Pod) {
 		gomega.Expect(client.IgnoreNotFound(k8sClient.Delete(ctx, pod, client.GracePeriodSeconds(0)))).To(gomega.Succeed())
 		behavioral.ExpectObjectToBeDeletedWithTimeout(ctx, k8sClient, pod, false, behavioral.Timeout)
 	})
+}
+
+// admitBlockingWorkload admits a workload that fills the nodes the device taint workload does not use, x2 and x4.
+func admitBlockingWorkload(nsName, localQueueName string) *kueue.Workload {
+	ginkgo.GinkgoHelper()
+	wl := utiltestingapi.MakeWorkload("wl2", nsName).
+		PodSets(*utiltestingapi.MakePodSet("worker", 2).
+			PreferredTopologyRequest(utiltesting.DefaultBlockTopologyLevel).
+			Obj()).
+		Queue(kueue.LocalQueueName(localQueueName)).Request(corev1.ResourceCPU, "1").Obj()
+	ginkgo.By("filling the other nodes with a second workload", func() {
+		behavioral.MustCreate(ctx, k8sClient, wl)
+		behavioral.ExpectWorkloadsToBeAdmitted(ctx, k8sClient, wl)
+	})
+	return wl
 }
 
 // expectDeviceTaintNodeReplaced waits until the workload moves from x3 to x4 and x3 leaves unhealthyNodes.
@@ -3126,18 +3140,26 @@ var _ = ginkgo.Describe("Topology Aware Scheduling", func() {
 						})
 
 						ginkgo.It("should replace the node when the evicted pod is gone before the node is replaced", framework.SlowSpec, func() {
+							features.SetFeatureGateDuringTest(ginkgo.GinkgoTB(), features.TASFailedNodeReplacementFailFast, false)
+							wl2 := admitBlockingWorkload(ns.Name, localQueue.Name)
 							evictPodWithReason(pod, "DeletionByDeviceTaintManager")
-							ginkgo.By("waiting until the node is marked unhealthy or replaced", func() {
-								// The scheduler can replace the node before a poll sees it in unhealthyNodes.
+							ginkgo.By("waiting until the node is marked unhealthy", func() {
 								gomega.Eventually(func(g gomega.Gomega) {
 									g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(wl1), wl1)).To(gomega.Succeed())
-									listed := slices.Contains(wl1.Status.UnhealthyNodes, kueue.UnhealthyNode{Name: deviceTaintEvictedNode})
-									replaced := !equality.Semantic.DeepEqual(wl1.Status.Admission.PodSetAssignments[0].TopologyAssignment, deviceTaintOriginalAssignment())
-									g.Expect(listed || replaced).To(gomega.BeTrue(), "node %s is neither in unhealthyNodes nor replaced", deviceTaintEvictedNode)
-								}, behavioral.Timeout, behavioral.ShortInterval).Should(gomega.Succeed())
+									g.Expect(wl1.Status.UnhealthyNodes).To(gomega.ContainElement(kueue.UnhealthyNode{Name: deviceTaintEvictedNode}))
+								}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
 							})
 							finishPodTermination(pod)
 							podWithFinalizer = nil
+							ginkgo.By("checking that the node stays unhealthy after the pod is gone", func() {
+								gomega.Consistently(func(g gomega.Gomega) {
+									g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(wl1), wl1)).To(gomega.Succeed())
+									g.Expect(wl1.Status.UnhealthyNodes).To(gomega.ContainElement(kueue.UnhealthyNode{Name: deviceTaintEvictedNode}))
+								}, behavioral.ConsistentDuration, behavioral.ShortInterval).Should(gomega.Succeed())
+							})
+							ginkgo.By("finishing the blocking workload to free x4", func() {
+								integration.FinishWorkloads(ctx, k8sClient, wl2)
+							})
 							expectDeviceTaintNodeReplaced(wl1)
 						})
 
@@ -3177,15 +3199,7 @@ var _ = ginkgo.Describe("Topology Aware Scheduling", func() {
 						behavioral.MustCreate(ctx, k8sClient, otherPod)
 						integration.SetPodsPhase(ctx, k8sClient, corev1.PodRunning, otherPod)
 					})
-					ginkgo.By("filling the other nodes with a second workload", func() {
-						wl2 := utiltestingapi.MakeWorkload("wl2", ns.Name).
-							PodSets(*utiltestingapi.MakePodSet("worker", 2).
-								PreferredTopologyRequest(utiltesting.DefaultBlockTopologyLevel).
-								Obj()).
-							Queue(kueue.LocalQueueName(localQueue.Name)).Request(corev1.ResourceCPU, "1").Obj()
-						behavioral.MustCreate(ctx, k8sClient, wl2)
-						behavioral.ExpectWorkloadsToBeAdmitted(ctx, k8sClient, wl2)
-					})
+					admitBlockingWorkload(ns.Name, localQueue.Name)
 					evictPodWithReason(pod, "DeletionByDeviceTaintManager")
 					finishPodTermination(pod)
 					podWithFinalizer = nil

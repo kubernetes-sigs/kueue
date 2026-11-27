@@ -204,8 +204,6 @@ func TestScheduleForTASDRA(t *testing.T) {
 		ReserveQuotaAt(admissionOnX1.DeepCopy(), now).
 		AdmittedAt(true, now).
 		Obj()
-	x1Rule := utiltesting.MakeDeviceTaintRule("maintenance", "example.com/maintenance").
-		Driver("gpu.example.com").Pool("x1-gpus").Obj()
 	replacementGates := map[featuregate.Feature]bool{
 		features.KueueDRAIntegration:                 true,
 		features.KueueDRADeviceFeasibility:           true,
@@ -2527,47 +2525,14 @@ func TestScheduleForTASDRA(t *testing.T) {
 				features.TASResidualPodAccounting:       false,
 			},
 		},
-		"replacement, the unhealthy node still has a free device and no other node has room: reused": {
+		"replacement, the unhealthy node still has a free device and no other node has room: not reused": {
 			nodes:           replacementNodes,
 			topologies:      []kueue.Topology{topology},
 			resourceFlavors: []kueue.ResourceFlavor{tasFlavor},
 			clusterQueues:   []kueue.ClusterQueue{clusterQueue},
-			objects:         devices,
+			objects:         twoGPUDevices,
 			draResources:    draResources,
 			workloads:       []kueue.Workload{*replacedWorkload.DeepCopy()},
-			wantNewAssignments: map[workload.Reference]kueue.Admission{
-				"default/wl": *admissionOnX1.DeepCopy(),
-			},
-			featureGates: replacementGates,
-		},
-		"replacement, a DeviceTaintRule on the unhealthy node's device and no other node has room: not reused": {
-			nodes:           replacementNodes,
-			topologies:      []kueue.Topology{topology},
-			resourceFlavors: []kueue.ResourceFlavor{tasFlavor},
-			clusterQueues:   []kueue.ClusterQueue{clusterQueue},
-			objects:         append([]client.Object{x1Rule.DeepCopy()}, devices...),
-			draResources:    draResources,
-			workloads:       []kueue.Workload{*replacedWorkload.DeepCopy()},
-			// The workload keeps its admission on the unhealthy node.
-			wantNewAssignments: map[workload.Reference]kueue.Admission{
-				"default/wl": *admissionOnX1.DeepCopy(),
-			},
-			wantEvents: []utiltesting.EventRecord{
-				utiltesting.MakeEventRecord("default", "wl", "SecondPassFailed", corev1.EventTypeWarning).
-					Message(`couldn't assign flavors to pod set main: topology "tas-single-level" doesn't allow to fit any of 1 pod(s); all pods must fit in a single "kubernetes.io/hostname" topology domain. Total nodes: 2; excluded: draNoFit: 1, resource "cpu": 1`).
-					Obj(),
-			},
-			featureGates: replacementGates,
-		},
-		"replacement, DeviceTaintRules not served and no other node has room: the unhealthy node is not reused": {
-			nodes:                    replacementNodes,
-			topologies:               []kueue.Topology{topology},
-			resourceFlavors:          []kueue.ResourceFlavor{tasFlavor},
-			clusterQueues:            []kueue.ClusterQueue{clusterQueue},
-			objects:                  append([]client.Object{x1Rule.DeepCopy()}, devices...),
-			deviceTaintRulesUnserved: true,
-			draResources:             draResources,
-			workloads:                []kueue.Workload{*replacedWorkload.DeepCopy()},
 			// The workload keeps its admission on the unhealthy node.
 			wantNewAssignments: map[workload.Reference]kueue.Admission{
 				"default/wl": *admissionOnX1.DeepCopy(),

@@ -325,10 +325,6 @@ type TASFlavorSnapshot struct {
 	// Cache.Snapshot calls it before the snapshot is used.
 	domainFreeCapacities map[utiltas.TopologyDomainID]resources.Requests
 
-	// deviceTaintsChecked is whether the per-node device check skips tainted
-	// devices, DeviceTaintRules included.
-	deviceTaintsChecked bool
-
 	resourceFormatter *resources.ResourceFormatter
 }
 
@@ -1753,37 +1749,17 @@ func (s *TASFlavorSnapshot) findIncompleteSliceDomain(ta *utiltas.TopologyAssign
 	return ""
 }
 
-// findTopologyAssignment looks for an assignment without the nodes in the
-// workload's unhealthyNodes. A node marked after a device taint eviction is
-// still Ready and untainted, so it stays in the snapshot. When nothing else
-// fits, it falls back to all nodes only if the per-node device check skips
-// tainted devices, since only then does it reuse a node with a usable device.
-func (s *TASFlavorSnapshot) findTopologyAssignment(
-	ctx context.Context,
-	workersTasPodSetRequests TASPodSetRequests,
-	leaderTasPodSetRequests *TASPodSetRequests,
-	assumedUsage *assumedUsage,
-	simulateEmpty bool,
-	requiredReplacementDomain utiltas.TopologyDomainID,
-	wl *workload.Info,
-	podSetGroupCounts *SpreadTreeCount,
-	nodesEvaluator simulator.NodeFeasibilityEvaluator,
-	draChecker *schddra.Checker,
-) (assignments, leafAssignments map[kueue.PodSetReference]*utiltas.TopologyAssignment, reason string) {
-	if wl != nil &&
-		features.Enabled(features.TASFailedNodeReplacement) &&
-		features.Enabled(features.TASReplaceNodeOnDeviceTaintEviction) &&
-		workload.HasUnhealthyNodes(wl.Obj) {
-		unhealthyNodes := workload.UnhealthyNodeNames(wl.Obj)
-		assignments, leafAssignments, reason = s.findTopologyAssignmentExcluding(ctx, workersTasPodSetRequests, leaderTasPodSetRequests,
-			assumedUsage, simulateEmpty, requiredReplacementDomain, wl, podSetGroupCounts, nodesEvaluator, draChecker, sets.New(unhealthyNodes...))
-		if len(reason) == 0 || !s.deviceTaintsChecked {
-			return assignments, leafAssignments, reason
-		}
-		s.log.V(3).Info("No fit without the unhealthy nodes, retrying with them", "workload", klog.KObj(wl.Obj), "unhealthyNodes", unhealthyNodes, "reason", reason)
+// unhealthyNodesToSkip returns the nodes in the workload's unhealthyNodes,
+// which the node replacement skips. A node marked after a device taint
+// eviction is still Ready and untainted, so it stays in the snapshot.
+func unhealthyNodesToSkip(wl *workload.Info) sets.Set[string] {
+	if wl == nil ||
+		!features.Enabled(features.TASFailedNodeReplacement) ||
+		!features.Enabled(features.TASReplaceNodeOnDeviceTaintEviction) ||
+		!workload.HasUnhealthyNodes(wl.Obj) {
+		return nil
 	}
-	return s.findTopologyAssignmentExcluding(ctx, workersTasPodSetRequests, leaderTasPodSetRequests,
-		assumedUsage, simulateEmpty, requiredReplacementDomain, wl, podSetGroupCounts, nodesEvaluator, draChecker, nil)
+	return sets.New(workload.UnhealthyNodeNames(wl.Obj)...)
 }
 
 // Algorithm overview:
@@ -1799,7 +1775,7 @@ func (s *TASFlavorSnapshot) findTopologyAssignment(
 //	c) traverse the structure down level-by-level optimizing the number of used
 //	domains at each level
 //	d) build the assignment for the lowest level in the hierarchy
-func (s *TASFlavorSnapshot) findTopologyAssignmentExcluding(
+func (s *TASFlavorSnapshot) findTopologyAssignment(
 	ctx context.Context,
 	workersTasPodSetRequests TASPodSetRequests,
 	leaderTasPodSetRequests *TASPodSetRequests,
@@ -1810,7 +1786,6 @@ func (s *TASFlavorSnapshot) findTopologyAssignmentExcluding(
 	podSetGroupCounts *SpreadTreeCount,
 	nodesEvaluator simulator.NodeFeasibilityEvaluator,
 	draChecker *schddra.Checker,
-	unhealthyNodes sets.Set[string],
 ) (assignments, leafAssignments map[kueue.PodSetReference]*utiltas.TopologyAssignment, reason string) {
 	info, reason := podSetInfo(workersTasPodSetRequests)
 	if reason != "" {
@@ -1826,7 +1801,6 @@ func (s *TASFlavorSnapshot) findTopologyAssignmentExcluding(
 	if reason != "" {
 		return nil, nil, reason
 	}
-	requirements.unhealthyNodes = unhealthyNodes
 
 	// phase 1 - determine the number of pods and slices which can fit in each topology domain
 	if err := s.fillInCounts(ctx, requirements, state, nodesEvaluator); err != nil {
@@ -1946,6 +1920,7 @@ func (s *TASFlavorSnapshot) newTopologyAssignmentPodRequirements(
 		podRequests:               newPodRequests(workersTasPodSetRequests),
 		assumedUsage:              assumedUsage,
 		requiredReplacementDomain: requiredReplacementDomain,
+		unhealthyNodes:            unhealthyNodesToSkip(wl),
 	}
 	if leaderTasPodSetRequests != nil {
 		requirements.leader = &leaderRequirements{podRequests: newPodRequests(*leaderTasPodSetRequests)}

@@ -1673,14 +1673,19 @@ taint eviction controller has deleted a pod of the workload (the pod has the `Di
 `DeletionByDeviceTaintManager` reason), and the workload tolerates the node's taints, the node is considered unhealthy
 once all pods of the workload on it are terminating or terminated. Kueue records the evicted pods in memory when it
 sees them, so the node stays unhealthy after they are gone, until the scheduler replaces it. Only the leading replica
-records them, and a restart or a leader change loses the record. Such a node is still in
-the TAS snapshot, so node replacement looks for a placement without the nodes listed in `unhealthyNodes`. When
-nothing else fits, it falls back to them only with the `KueueDRADeviceFeasibility` and `KueueDRAIntegrationDeviceTaints`
-feature gates, on a cluster that serves DeviceTaintRules as `resource.k8s.io/v1`. Then Kueue skips tainted devices, so
-a reused node still has a usable device. Without them, Kueue cannot tell whether the node still has a usable device,
-so when nothing else fits, the replacement fails and the workload can be evicted, including its pods on other nodes.
-This is why the feature gate is
-Alpha and disabled by default.
+records them, and a restart or a leader change loses the record. A pod of the workload that keeps running on the
+node, including a replacement pod on a healthy device, only delays marking the node until it stops. Such a node is still in
+the TAS snapshot, so node replacement looks for a placement without the nodes listed in `unhealthyNodes`, even when
+such a node still has healthy devices. When nothing else fits, the replacement fails as for other failed nodes, and
+the workload can be evicted, including its pods on other nodes. This is why the feature gate is Alpha and disabled
+by default.
+
+Graduation of `TASReplaceNodeOnDeviceTaintEviction` to Beta requires:
+- keeping the node when its remaining healthy devices fit the workload's pods there, instead of always replacing it.
+  This needs Kueue to see the devices, through the `KueueDRADeviceFeasibility` and `KueueDRAIntegrationDeviceTaints`
+  feature gates.
+- enabling the feature gate by default only when it does not evict workloads that keep running without it, for
+  example when the replacement pod still fits a free device on the same node.
 
 ##### User stories
 
@@ -2234,6 +2239,8 @@ The new validations which are for MVP, but likely will be relaxed in the future:
   eviction-vs-incremental tradeoff is exposed as a per-ClusterQueue/per-Workload policy (see the
   open questions in [Node failures](#node-failures) and
   [#6514](https://github.com/kubernetes-sigs/kueue/issues/6514)).
+- graduate the `TASReplaceNodeOnDeviceTaintEviction` sub-feature as described in
+  [Tainted nodes treatment](#tainted-nodes-treatment).
 
 #### Stable
 
