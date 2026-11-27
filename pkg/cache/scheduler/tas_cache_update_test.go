@@ -810,3 +810,131 @@ func TestCacheSharedTASFlavorRebuildRestoresInactiveCQUsage(t *testing.T) {
 		})
 	}
 }
+
+func TestCacheIncompatibleTopologySwitchFallsBackToResidualPodAccounting(t *testing.T) {
+	topoHost := utiltestingapi.MakeDefaultOneLevelTopology("topo-host")
+	topoRack := utiltestingapi.MakeTopology("topo-rack").
+		Levels(utiltesting.DefaultRackTopologyLevel).
+		Obj()
+
+	const (
+		tasFlavorName = kueue.ResourceFlavorReference("tas-flavor")
+		cqName        = kueue.ClusterQueueReference("cq")
+	)
+
+	cases := map[string]struct {
+		initialTopology        *kueue.Topology
+		targetTopology         *kueue.Topology
+		initialAssignmentLevel string
+		initialDomainValue     string
+		wantSerializedCapacity string
+	}{
+		"hostname to rack switch falls back to residual pod accounting for bound pods": {
+			initialTopology:        topoHost,
+			targetTopology:         topoRack,
+			initialAssignmentLevel: corev1.LabelHostname,
+			initialDomainValue:     "node-a",
+			wantSerializedCapacity: `{"node-a":{"freeCapacity":{"cpu":"2","pods":"9"},"tasUsage":{}},"rack-1":{"freeCapacity":{"cpu":"2","pods":"9"},"tasUsage":{}}}`,
+		},
+		"rack to hostname switch falls back to residual pod accounting for bound pods": {
+			initialTopology:        topoRack,
+			targetTopology:         topoHost,
+			initialAssignmentLevel: utiltesting.DefaultRackTopologyLevel,
+			initialDomainValue:     "rack-1",
+			wantSerializedCapacity: `{"node-a":{"freeCapacity":{"cpu":"2","pods":"9"},"tasUsage":{}}}`,
+		},
+	}
+
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			features.SetFeatureGateDuringTest(t, features.TASResidualPodAccounting, true)
+			ctx, log := utiltesting.ContextWithLog(t)
+
+			clientBuilder := utiltesting.NewClientBuilder()
+			if err := utiltesting.AsIndexer(clientBuilder).IndexField(ctx, &corev1.LimitRange{},
+				coreindexer.LimitRangeHasContainerOrPodType, coreindexer.IndexLimitRangeHasContainerOrPodType); err != nil {
+				t.Fatalf("setting up LimitRange index: %v", err)
+			}
+			if err := tasindexer.SetupIndexes(ctx, utiltesting.AsIndexer(clientBuilder)); err != nil {
+				t.Fatalf("setting up TAS indexes: %v", err)
+			}
+
+			c := New(clientBuilder.Build())
+			c.AddOrUpdateTopology(log, tc.initialTopology.DeepCopy())
+			c.AddOrUpdateTopology(log, tc.targetTopology.DeepCopy())
+			c.AddOrUpdateResourceFlavor(log, utiltestingapi.MakeResourceFlavor(string(tasFlavorName)).
+				NodeLabel("node-group", "tas").
+				TopologyName(tc.initialTopology.Name).
+				Obj())
+
+			c.TASCache().SyncNode(testingnode.MakeNode("node-a").
+				Label("node-group", "tas").
+				Label(utiltesting.DefaultRackTopologyLevel, "rack-1").
+				Label(corev1.LabelHostname, "node-a").
+				StatusAllocatable(corev1.ResourceList{
+					corev1.ResourceCPU:  resource.MustParse("4"),
+					corev1.ResourcePods: resource.MustParse("10"),
+				}).
+				Ready().
+				Obj())
+
+			cq := utiltestingapi.MakeClusterQueue(string(cqName)).
+				ResourceGroup(*utiltestingapi.MakeFlavorQuotas(string(tasFlavorName)).Resource(corev1.ResourceCPU, "10").Obj()).
+				Obj()
+			if err := c.AddClusterQueue(ctx, cq); err != nil {
+				t.Fatalf("adding ClusterQueue: %v", err)
+			}
+
+			wl := utiltestingapi.MakeWorkload("wl1", "ns").
+				PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 1).
+					Request(corev1.ResourceCPU, "2").
+					RequiredTopologyRequest(tc.initialAssignmentLevel).
+					Obj()).
+				ReserveQuotaAt(utiltestingapi.MakeAdmission(cqName).PodSets(
+					utiltestingapi.MakePodSetAssignment(kueue.DefaultPodSetName).
+						Assignment(corev1.ResourceCPU, tasFlavorName, "2").
+						TopologyAssignment(utiltestingapi.MakeTopologyAssignment([]string{tc.initialAssignmentLevel}).
+							Domain(utiltas.TopologyDomainAssignment{Count: 1, Values: []string{tc.initialDomainValue}}).
+							Obj()).
+						Obj(),
+				).Obj(), time.Now()).
+				Obj()
+			if !c.AddOrUpdateWorkload(ctx, log, wl) {
+				t.Fatal("expected wl1 to be added to cache")
+			}
+
+			pod := testingpod.MakePod("wl1-pod", "ns").
+				NodeName("node-a").
+				Request(corev1.ResourceCPU, "2").
+				Annotation(kueue.WorkloadAnnotation, wl.Name).
+				Annotation(kueue.PodSetUnconstrainedTopologyAnnotation, "true").
+				Obj()
+			c.TASCache().UpdateTASPodUsage(pod, log)
+
+			// Switch to the incompatible target Topology via unset -> set while wl1 is still running.
+			c.AddOrUpdateResourceFlavor(log, utiltestingapi.MakeResourceFlavor(string(tasFlavorName)).
+				NodeLabel("node-group", "tas").
+				Obj())
+			c.AddOrUpdateResourceFlavor(log, utiltestingapi.MakeResourceFlavor(string(tasFlavorName)).
+				NodeLabel("node-group", "tas").
+				TopologyName(tc.targetTopology.Name).
+				Obj())
+
+			snap, err := c.Snapshot(ctx)
+			if err != nil {
+				t.Fatalf("building snapshot: %v", err)
+			}
+			tasSnap := snap.ClusterQueue(cqName).TASFlavors[tasFlavorName]
+			if tasSnap == nil {
+				t.Fatalf("expected %q TASFlavorSnapshot in %q", tasFlavorName, cqName)
+			}
+			gotCapacity, err := tasSnap.SerializeFreeCapacityPerDomain()
+			if err != nil {
+				t.Fatalf("serializing free capacity: %v", err)
+			}
+			if diff := cmp.Diff(tc.wantSerializedCapacity, gotCapacity); diff != "" {
+				t.Errorf("Unexpected capacity per domain (-want +got):\n%s", diff)
+			}
+		})
+	}
+}

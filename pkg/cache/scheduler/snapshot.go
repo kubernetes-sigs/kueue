@@ -309,6 +309,20 @@ func WithAfsUsageLedger(ledger *queueafs.AfsUsageLedger) SnapshotOption {
 	}
 }
 
+// hasTrackedDomain reports whether tasSnap tracks at least one of the workload's
+// recorded TAS domain IDs. When a flavor switched to a Topology with an
+// incompatible lowest level while a workload remained admitted, none of its
+// recorded domain IDs exist in the new snapshot, so omitting it from reserved
+// lets TASResidualPodAccounting account its bound Pods on their nodes.
+func hasTrackedDomain(tasSnap *TASFlavorSnapshot, domReqs []workload.TopologyDomainRequests) bool {
+	for _, req := range domReqs {
+		if tasSnap.hasDomain(utiltas.DomainID(req.Values)) {
+			return true
+		}
+	}
+	return false
+}
+
 // Snapshot returns a point-in-time copy of the ClusterQueue and Cohort trees for
 // one scheduling cycle. Quota is fixed for the snapshot's lifetime while Usage is
 // cloned, so callers can simulate admission and preemption against it without
@@ -389,7 +403,6 @@ func (c *Cache) snapshotTASFlavors(
 	snap *Snapshot,
 ) (map[kueue.ResourceFlavorReference]*TASFlavorSnapshot, error) {
 	flvTASCache := c.tasCache.Clone()
-	reserved := c.reservedTASWorkloads(flvTASCache)
 
 	snap.hostnameLeafTASFlavors = make(map[kueue.ResourceFlavorReference]*TASFlavorSnapshot)
 	aggregatedDomainUsages := make(map[utiltas.TopologyDomainID]resources.Requests)
@@ -416,26 +429,37 @@ func (c *Cache) snapshotTASFlavors(
 		}
 	}
 
+	reserved := c.reservedTASWorkloads(flvTASCache, tasSnapshots)
 	c.applyResidualTASUsage(snap, tasSnapshots, reserved)
 	return tasSnapshots, nil
 }
 
-func (c *Cache) reservedTASWorkloads(flvTASCache map[kueue.ResourceFlavorReference]*TASFlavorCache) map[workload.Reference]*workload.Info {
+func (c *Cache) reservedTASWorkloads(
+	flvTASCache map[kueue.ResourceFlavorReference]*TASFlavorCache,
+	tasSnapshots map[kueue.ResourceFlavorReference]*TASFlavorSnapshot,
+) map[workload.Reference]*workload.Info {
 	if !features.Enabled(features.TASResidualPodAccounting) {
 		return nil
 	}
 	reserved := make(map[workload.Reference]*workload.Info)
-	for _, flavorCache := range flvTASCache {
-		c.collectFlavorReservedWorkloads(flavorCache, reserved)
+	for flavor, flavorCache := range flvTASCache {
+		c.collectFlavorReservedWorkloads(flavorCache, tasSnapshots[flavor], reserved)
 	}
 	return reserved
 }
 
-func (c *Cache) collectFlavorReservedWorkloads(flavorCache *TASFlavorCache, reserved map[workload.Reference]*workload.Info) {
+func (c *Cache) collectFlavorReservedWorkloads(
+	flavorCache *TASFlavorCache,
+	tasSnap *TASFlavorSnapshot,
+	reserved map[workload.Reference]*workload.Info,
+) {
 	flavorCache.RLock()
 	defer flavorCache.RUnlock()
 
-	for ref := range flavorCache.wlUsage {
+	for ref, domReqs := range flavorCache.wlUsage {
+		if !hasTrackedDomain(tasSnap, domReqs) {
+			continue
+		}
 		cq := c.hm.ClusterQueue(c.workloadAssignedQueues[ref])
 		if cq == nil {
 			continue
