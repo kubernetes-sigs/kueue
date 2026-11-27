@@ -669,3 +669,144 @@ func TestClusterQueueSkipInactiveReasonDuringTASResync(t *testing.T) {
 		})
 	}
 }
+
+func TestCacheSharedTASFlavorRebuildRestoresInactiveCQUsage(t *testing.T) {
+	topoF := utiltestingapi.MakeDefaultOneLevelTopology("topo-f")
+	topoG := utiltestingapi.MakeDefaultOneLevelTopology("topo-g")
+
+	const (
+		flavorF = kueue.ResourceFlavorReference("flavor-f")
+		flavorG = kueue.ResourceFlavorReference("flavor-g")
+		cqAName = kueue.ClusterQueueReference("cq-a")
+		cqBName = kueue.ClusterQueueReference("cq-b")
+	)
+
+	cases := map[string]struct {
+		rebuildViaTopology bool
+	}{
+		"unset and re-set shared flavor restores inactive CQ usage": {
+			rebuildViaTopology: false,
+		},
+		"delete and re-add shared flavor topology restores inactive CQ usage": {
+			rebuildViaTopology: true,
+		},
+	}
+
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			ctx, log := utiltesting.ContextWithLog(t)
+
+			clientBuilder := utiltesting.NewClientBuilder()
+			if err := utiltesting.AsIndexer(clientBuilder).IndexField(ctx, &corev1.LimitRange{},
+				coreindexer.LimitRangeHasContainerOrPodType, coreindexer.IndexLimitRangeHasContainerOrPodType); err != nil {
+				t.Fatalf("setting up LimitRange index: %v", err)
+			}
+			if err := tasindexer.SetupIndexes(ctx, utiltesting.AsIndexer(clientBuilder)); err != nil {
+				t.Fatalf("setting up TAS indexes: %v", err)
+			}
+
+			c := New(clientBuilder.Build())
+			c.AddOrUpdateTopology(log, topoF.DeepCopy())
+			c.AddOrUpdateTopology(log, topoG.DeepCopy())
+			c.AddOrUpdateResourceFlavor(log, utiltestingapi.MakeResourceFlavor(string(flavorF)).
+				NodeLabel("node-group", "tas").
+				TopologyName(topoF.Name).
+				Obj())
+			c.AddOrUpdateResourceFlavor(log, utiltestingapi.MakeResourceFlavor(string(flavorG)).
+				NodeLabel("node-group", "other").
+				TopologyName(topoG.Name).
+				Obj())
+
+			c.TASCache().SyncNode(testingnode.MakeNode("node-a").
+				Label("node-group", "tas").
+				Label(corev1.LabelHostname, "node-a").
+				StatusAllocatable(corev1.ResourceList{
+					corev1.ResourceCPU:  resource.MustParse("4"),
+					corev1.ResourcePods: resource.MustParse("10"),
+				}).
+				Ready().
+				Obj())
+
+			cqA := utiltestingapi.MakeClusterQueue(string(cqAName)).
+				ResourceGroup(
+					*utiltestingapi.MakeFlavorQuotas(string(flavorF)).Resource(corev1.ResourceCPU, "10").Obj(),
+					*utiltestingapi.MakeFlavorQuotas(string(flavorG)).Resource(corev1.ResourceCPU, "10").Obj(),
+				).
+				Obj()
+			cqB := utiltestingapi.MakeClusterQueue(string(cqBName)).
+				ResourceGroup(*utiltestingapi.MakeFlavorQuotas(string(flavorF)).Resource(corev1.ResourceCPU, "10").Obj()).
+				Obj()
+			for _, cq := range []*kueue.ClusterQueue{cqA, cqB} {
+				if err := c.AddClusterQueue(ctx, cq); err != nil {
+					t.Fatalf("adding ClusterQueue %s: %v", cq.Name, err)
+				}
+			}
+
+			wlA := utiltestingapi.MakeWorkload("wl-a", "ns").
+				PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 1).
+					Request(corev1.ResourceCPU, "3").
+					RequiredTopologyRequest(corev1.LabelHostname).
+					Obj()).
+				ReserveQuotaAt(utiltestingapi.MakeAdmission(cqAName).PodSets(
+					utiltestingapi.MakePodSetAssignment(kueue.DefaultPodSetName).
+						Assignment(corev1.ResourceCPU, flavorF, "3").
+						TopologyAssignment(utiltestingapi.MakeTopologyAssignment([]string{corev1.LabelHostname}).
+							Domain(utiltas.TopologyDomainAssignment{Count: 1, Values: []string{"node-a"}}).
+							Obj()).
+						Obj(),
+				).Obj(), time.Now()).
+				Obj()
+			if !c.AddOrUpdateWorkload(ctx, log, wlA) {
+				t.Fatal("expected wl-a to be added to cache")
+			}
+
+			// Make cq-a inactive by deleting flavor-g's topology while keeping cq-b active on flavor-f.
+			c.DeleteTopology(log, kueue.TopologyReference(topoG.Name))
+
+			if tc.rebuildViaTopology {
+				c.DeleteTopology(log, kueue.TopologyReference(topoF.Name))
+				c.AddOrUpdateTopology(log, topoF.DeepCopy())
+			} else {
+				c.AddOrUpdateResourceFlavor(log, utiltestingapi.MakeResourceFlavor(string(flavorF)).
+					NodeLabel("node-group", "tas").
+					Obj())
+				c.AddOrUpdateResourceFlavor(log, utiltestingapi.MakeResourceFlavor(string(flavorF)).
+					NodeLabel("node-group", "tas").
+					TopologyName(topoF.Name).
+					Obj())
+			}
+
+			gotStatusA, gotReasonA, _ := c.ClusterQueueReadiness(cqAName)
+			if gotStatusA != metav1.ConditionFalse || gotReasonA != kueue.ClusterQueueActiveReasonTopologyNotFound {
+				t.Errorf("ClusterQueueReadiness(%q) = (%v, %q), want (False, %q)", cqAName, gotStatusA, gotReasonA, kueue.ClusterQueueActiveReasonTopologyNotFound)
+			}
+			gotStatusB, gotReasonB, _ := c.ClusterQueueReadiness(cqBName)
+			if gotStatusB != metav1.ConditionTrue || gotReasonB != kueue.ClusterQueueActiveReasonReady {
+				t.Errorf("ClusterQueueReadiness(%q) = (%v, %q), want (True, %q)", cqBName, gotStatusB, gotReasonB, kueue.ClusterQueueActiveReasonReady)
+			}
+
+			snap, err := c.Snapshot(ctx)
+			if err != nil {
+				t.Fatalf("building snapshot: %v", err)
+			}
+			if !snap.InactiveClusterQueueSets.Has(cqAName) {
+				t.Errorf("expected %q to remain inactive in snapshot", cqAName)
+			}
+			if snap.InactiveClusterQueueSets.Has(cqBName) {
+				t.Fatalf("expected %q to be active in snapshot", cqBName)
+			}
+			tasSnap := snap.ClusterQueue(cqBName).TASFlavors[flavorF]
+			if tasSnap == nil {
+				t.Fatalf("expected %q TASFlavorSnapshot in %q", flavorF, cqBName)
+			}
+			gotCapacity, err := tasSnap.SerializeFreeCapacityPerDomain()
+			if err != nil {
+				t.Fatalf("serializing free capacity: %v", err)
+			}
+			wantCapacity := `{"node-a":{"freeCapacity":{"cpu":"4","pods":"10"},"tasUsage":{"cpu":"3","pods":"1"}}}`
+			if diff := cmp.Diff(wantCapacity, gotCapacity); diff != "" {
+				t.Errorf("Unexpected capacity per domain (-want +got):\n%s", diff)
+			}
+		})
+	}
+}

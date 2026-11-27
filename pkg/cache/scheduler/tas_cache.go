@@ -78,11 +78,12 @@ func (t *tasCache) Clone() map[kueue.ResourceFlavorReference]*TASFlavorCache {
 
 // AddOrUpdateFlavor registers or updates a TAS flavor in the cache.
 // If flavor.Spec.TopologyName is nil, any existing entry for the flavor is removed.
-func (t *tasCache) AddOrUpdateFlavor(flavor *kueue.ResourceFlavor) {
+// It reports whether a new TASFlavorCache entry was created for the flavor.
+func (t *tasCache) AddOrUpdateFlavor(flavor *kueue.ResourceFlavor) bool {
 	name := kueue.ResourceFlavorReference(flavor.Name)
 	if flavor.Spec.TopologyName == nil {
 		t.DeleteFlavor(name)
-		return
+		return false
 	}
 	t.Lock()
 	defer t.Unlock()
@@ -97,7 +98,7 @@ func (t *tasCache) AddOrUpdateFlavor(flavor *kueue.ResourceFlavor) {
 				flavorCache.updateTolerations(tolerations)
 				flavorCache.updateNodeLabels(nodeLabels)
 			}
-			return
+			return false
 		}
 		delete(t.flavorCache, name)
 	}
@@ -109,10 +110,14 @@ func (t *tasCache) AddOrUpdateFlavor(flavor *kueue.ResourceFlavor) {
 	t.flavors[name] = flavorInfo
 	if tInfo, ok := t.topologies[flavorInfo.TopologyName]; ok {
 		t.flavorCache[name] = t.NewTASFlavorCache(tInfo, flavorInfo)
+		return true
 	}
+	return false
 }
 
-func (t *tasCache) AddTopology(topology *kueue.Topology) {
+// AddTopology registers or updates a Topology in the cache and returns the
+// flavors for which a new TASFlavorCache entry was created.
+func (t *tasCache) AddTopology(topology *kueue.Topology) []kueue.ResourceFlavorReference {
 	t.Lock()
 	defer t.Unlock()
 	name := kueue.TopologyReference(topology.Name)
@@ -120,6 +125,7 @@ func (t *tasCache) AddTopology(topology *kueue.Topology) {
 		Levels: utiltas.Levels(topology),
 	}
 	t.topologies[name] = tInfo
+	var created []kueue.ResourceFlavorReference
 	for fName, flavorInfo := range t.flavors {
 		if flavorInfo.TopologyName != name {
 			continue
@@ -130,8 +136,10 @@ func (t *tasCache) AddTopology(topology *kueue.Topology) {
 			c.updateTopology(tInfo)
 		} else {
 			t.flavorCache[fName] = t.NewTASFlavorCache(tInfo, flavorInfo)
+			created = append(created, fName)
 		}
 	}
+	return created
 }
 
 func (t *tasCache) DeleteFlavor(name kueue.ResourceFlavorReference) {
