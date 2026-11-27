@@ -162,6 +162,11 @@ func (c *ContainerWrapper) Obj() *corev1.Container {
 	return &c.Container
 }
 
+// Clone returns a deep copy of the ContainerWrapper.
+func (c *ContainerWrapper) Clone() *ContainerWrapper {
+	return &ContainerWrapper{Container: *c.DeepCopy()}
+}
+
 // Name sets the name of the container.
 func (c *ContainerWrapper) Name(name string) *ContainerWrapper {
 	c.Container.Name = name
