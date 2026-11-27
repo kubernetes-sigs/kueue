@@ -369,6 +369,84 @@ func TestRfReconciler_Reconcile(t *testing.T) {
 	}
 }
 
+func TestRfReconciler_PredicatesDoNotOverwriteCache(t *testing.T) {
+	initialTASRF := utiltestingapi.MakeResourceFlavor("tas-flavor").
+		NodeLabel("node-group", "a").
+		TopologyName("default").
+		Obj()
+	updatedLabelsTASRF := utiltestingapi.MakeResourceFlavor("tas-flavor").
+		NodeLabel("node-group", "b").
+		TopologyName("default").
+		Obj()
+	unsetRF := utiltestingapi.MakeResourceFlavor("tas-flavor").
+		NodeLabel("node-group", "b").
+		Obj()
+
+	testCases := map[string]struct {
+		events      []any
+		wantResults []bool
+	}{
+		"stale TAS update followed by unset does not restore TAS cache": {
+			events: []any{
+				event.TypedUpdateEvent[*kueue.ResourceFlavor]{
+					ObjectOld: initialTASRF,
+					ObjectNew: updatedLabelsTASRF,
+				},
+				event.TypedUpdateEvent[*kueue.ResourceFlavor]{
+					ObjectOld: updatedLabelsTASRF,
+					ObjectNew: unsetRF,
+				},
+			},
+			wantResults: []bool{true, false},
+		},
+		"stale TAS create after unset does not restore TAS cache": {
+			events: []any{
+				event.TypedCreateEvent[*kueue.ResourceFlavor]{
+					Object: initialTASRF,
+				},
+			},
+			wantResults: []bool{true},
+		},
+	}
+
+	for name, tc := range testCases {
+		t.Run(name, func(t *testing.T) {
+			ctx, log := utiltesting.ContextWithLog(t)
+			cl := utiltesting.NewFakeClient()
+			cache := schdcache.New(cl)
+			cache.AddOrUpdateTopology(log, utiltestingapi.MakeTopology("default").Levels(corev1.LabelHostname).Obj())
+			// Simulate the core ResourceFlavor listener already observing the newer unset.
+			cache.AddOrUpdateResourceFlavor(log, initialTASRF.DeepCopy())
+			cache.AddOrUpdateResourceFlavor(log, unsetRF.DeepCopy())
+
+			r := newRfReconciler(cl, nil, cache, nil, nil)
+			gotResults := make([]bool, 0, len(tc.events))
+			for _, e := range tc.events {
+				switch ev := e.(type) {
+				case event.TypedCreateEvent[*kueue.ResourceFlavor]:
+					gotResults = append(gotResults, r.Create(ev))
+				case event.TypedUpdateEvent[*kueue.ResourceFlavor]:
+					gotResults = append(gotResults, r.Update(ev))
+				}
+			}
+
+			if diff := cmp.Diff(tc.wantResults, gotResults); diff != "" {
+				t.Errorf("Unexpected predicate results (-want,+got):\n%s", diff)
+			}
+			if cache.TASCache().Get("tas-flavor") != nil {
+				t.Error("expected TAS flavor cache to remain deleted after stale TAS listener events")
+			}
+			snap, err := cache.Snapshot(ctx)
+			if err != nil {
+				t.Fatalf("building snapshot: %v", err)
+			}
+			if gotRF := snap.ResourceFlavors["tas-flavor"]; gotRF == nil || gotRF.Spec.TopologyName != nil {
+				t.Errorf("expected snapshot ResourceFlavor topologyName to stay nil, got %+v", gotRF)
+			}
+		})
+	}
+}
+
 func TestDRADeviceHandler(t *testing.T) {
 	testCases := map[string]struct {
 		event       any
