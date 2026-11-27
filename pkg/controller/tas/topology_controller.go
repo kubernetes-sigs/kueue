@@ -49,25 +49,26 @@ const (
 )
 
 type topologyReconciler struct {
-	logName          string
-	client           client.Client
-	queues           *qcache.Manager
-	cache            *schdcache.Cache
-	topologyUpdateCh chan event.GenericEvent
-	roleTracker      *roletracker.RoleTracker
+	logName     string
+	client      client.Client
+	queues      *qcache.Manager
+	cache       *schdcache.Cache
+	rfUpdateCh  chan event.GenericEvent
+	roleTracker *roletracker.RoleTracker
 }
 
 var _ reconcile.Reconciler = (*topologyReconciler)(nil)
 var _ predicate.TypedPredicate[*kueue.Topology] = (*topologyReconciler)(nil)
+var _ qcache.ResourceFlavorUpdateWatcher = (*topologyReconciler)(nil)
 
 func newTopologyReconciler(c client.Client, queues *qcache.Manager, cache *schdcache.Cache, roleTracker *roletracker.RoleTracker) *topologyReconciler {
 	return &topologyReconciler{
-		logName:          "tas-topology-reconciler",
-		client:           c,
-		queues:           queues,
-		cache:            cache,
-		topologyUpdateCh: make(chan event.GenericEvent, updateChBuffer),
-		roleTracker:      roleTracker,
+		logName:     "tas-topology-reconciler",
+		client:      c,
+		queues:      queues,
+		cache:       cache,
+		rfUpdateCh:  make(chan event.GenericEvent, updateChBuffer),
+		roleTracker: roleTracker,
 	}
 }
 
@@ -89,7 +90,7 @@ func (r *topologyReconciler) setupWithManager(mgr ctrl.Manager, cfg *configapi.C
 			MaxConcurrentReconciles: mgr.GetControllerOptions().GroupKindConcurrency[kueue.SchemeGroupVersion.WithKind("Topology").GroupKind().String()],
 		}).
 		WithLogConstructor(roletracker.NewLogConstructor(r.roleTracker, "tas-topology-reconciler")).
-		Watches(&kueue.ResourceFlavor{}, &resourceFlavorHandler{}).
+		WatchesRawSource(source.Channel(r.rfUpdateCh, &resourceFlavorHandler{})).
 		Complete(core.WithLeadingManager(mgr, r, &kueue.Topology{}, cfg))
 }
 
@@ -178,31 +179,38 @@ func (r *topologyReconciler) Delete(e event.TypedDeleteEvent[*kueue.Topology]) b
 	return true
 }
 
+// NotifyResourceFlavorUpdate notifies the topology controller after the core
+// ResourceFlavor controller has updated the scheduler cache, so finalizer
+// checks always observe the updated TAS cache.
+func (r *topologyReconciler) NotifyResourceFlavorUpdate(oldRF, newRF *kueue.ResourceFlavor) {
+	if oldRF == nil || oldRF.Spec.TopologyName == nil {
+		return
+	}
+	if newRF != nil && ptr.Equal(oldRF.Spec.TopologyName, newRF.Spec.TopologyName) {
+		return
+	}
+	r.rfUpdateCh <- event.GenericEvent{Object: oldRF}
+}
+
 var _ handler.EventHandler = (*resourceFlavorHandler)(nil)
 
 type resourceFlavorHandler struct{}
 
 func (h *resourceFlavorHandler) Generic(_ context.Context, e event.GenericEvent, q workqueue.TypedRateLimitingInterface[reconcile.Request]) {
-}
-
-func (h *resourceFlavorHandler) Create(context.Context, event.CreateEvent, workqueue.TypedRateLimitingInterface[reconcile.Request]) {
-}
-
-func (h *resourceFlavorHandler) Update(_ context.Context, e event.UpdateEvent, q workqueue.TypedRateLimitingInterface[reconcile.Request]) {
-	oldRF, isOldRF := e.ObjectOld.(*kueue.ResourceFlavor)
-	newRF, isNewRF := e.ObjectNew.(*kueue.ResourceFlavor)
-	if !isOldRF || !isNewRF || ptr.Equal(oldRF.Spec.TopologyName, newRF.Spec.TopologyName) {
-		return
-	}
-	enqueueTopologyForFlavor(q, oldRF.Spec.TopologyName)
-}
-
-func (h *resourceFlavorHandler) Delete(_ context.Context, e event.DeleteEvent, q workqueue.TypedRateLimitingInterface[reconcile.Request]) {
 	resourceFlavor, isResourceFlavor := e.Object.(*kueue.ResourceFlavor)
 	if !isResourceFlavor {
 		return
 	}
 	enqueueTopologyForFlavor(q, resourceFlavor.Spec.TopologyName)
+}
+
+func (h *resourceFlavorHandler) Create(context.Context, event.CreateEvent, workqueue.TypedRateLimitingInterface[reconcile.Request]) {
+}
+
+func (h *resourceFlavorHandler) Update(context.Context, event.UpdateEvent, workqueue.TypedRateLimitingInterface[reconcile.Request]) {
+}
+
+func (h *resourceFlavorHandler) Delete(context.Context, event.DeleteEvent, workqueue.TypedRateLimitingInterface[reconcile.Request]) {
 }
 
 func enqueueTopologyForFlavor(q workqueue.TypedRateLimitingInterface[reconcile.Request], topologyName *kueue.TopologyReference) {

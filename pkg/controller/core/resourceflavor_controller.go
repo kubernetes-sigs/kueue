@@ -133,6 +133,9 @@ func (r *ResourceFlavorReconciler) notifyWatchers(oldRF, newRF *kueue.ResourceFl
 	for _, w := range r.watchers {
 		w.NotifyResourceFlavorUpdate(oldRF, newRF)
 	}
+	if r.qManager != nil {
+		r.qManager.NotifyResourceFlavorUpdateWatchers(oldRF, newRF)
+	}
 }
 
 func (r *ResourceFlavorReconciler) Create(e event.TypedCreateEvent[*kueue.ResourceFlavor]) bool {
