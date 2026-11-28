@@ -18,6 +18,7 @@ package api
 
 import (
 	"maps"
+	"unicode/utf8"
 
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 )
@@ -36,13 +37,18 @@ func TruncateConditionMessage(message string) string {
 	return truncateMessage(message, maxConditionMsgSize)
 }
 
-// truncateMessage truncates a message if it hits the NoteLengthLimit.
+// truncateMessage truncates a message to at most limit bytes, ending with " ...".
+// The cut is moved back to a rune boundary so that the result is valid UTF-8.
 func truncateMessage(message string, limit int) string {
 	if len(message) <= limit {
 		return message
 	}
 	suffix := " ..."
-	return message[:limit-len(suffix)] + suffix
+	cut := limit - len(suffix)
+	for cut > 0 && !utf8.RuneStart(message[cut]) {
+		cut--
+	}
+	return message[:cut] + suffix
 }
 
 // CloneObjectMetaForCreation creates a copy of the provided ObjectMeta containing
