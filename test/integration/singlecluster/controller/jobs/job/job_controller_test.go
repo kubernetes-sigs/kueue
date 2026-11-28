@@ -157,6 +157,56 @@ var _ = ginkgo.Describe("Job controller", ginkgo.Label("job:batch", "area:jobs")
 		})
 	})
 
+	ginkgo.It("Should finish the workload of a job whose wait-for-pods-ready annotation was not validated", ginkgo.Label("feature:workloadlevelwaitforpodsready"), func() {
+		ginkgo.By("creating a job with an invalid annotation while the feature gate is disabled, so the webhook does not validate it")
+		features.SetFeatureGateDuringTest(ginkgo.GinkgoTB(), features.WorkloadLevelWaitForPodsReady, false)
+		job := testingjob.MakeJob(jobName, ns.Name).
+			Suspend(true).
+			SetAnnotation(constants.WaitForPodsReadyAnnotation, `{}`).
+			Obj()
+		behavioral.MustCreate(ctx, k8sClient, job)
+
+		createdWorkload := &kueue.Workload{}
+		wlLookupKey := types.NamespacedName{Name: workloadjob.GetWorkloadNameForJob(job.Name, job.UID), Namespace: ns.Name}
+		gomega.Eventually(func(g gomega.Gomega) {
+			g.Expect(k8sClient.Get(ctx, wlLookupKey, createdWorkload)).Should(gomega.Succeed())
+		}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
+
+		ginkgo.By("enabling the feature gate")
+		features.SetFeatureGateDuringTest(ginkgo.GinkgoTB(), features.WorkloadLevelWaitForPodsReady, true)
+
+		ginkgo.By("completing the job")
+		createdJob := &batchv1.Job{}
+		gomega.Eventually(func(g gomega.Gomega) {
+			g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(job), createdJob)).Should(gomega.Succeed())
+			now := metav1.Now()
+			createdJob.Status.StartTime = new(now)
+			createdJob.Status.CompletionTime = new(now)
+			createdJob.Status.Conditions = append(createdJob.Status.Conditions,
+				batchv1.JobCondition{
+					Type:               batchv1.JobSuccessCriteriaMet,
+					Status:             corev1.ConditionTrue,
+					LastProbeTime:      now,
+					LastTransitionTime: now,
+				},
+				batchv1.JobCondition{
+					Type:               batchv1.JobComplete,
+					Status:             corev1.ConditionTrue,
+					LastProbeTime:      now,
+					LastTransitionTime: now,
+				},
+			)
+			g.Expect(k8sClient.Status().Update(ctx, createdJob)).Should(gomega.Succeed())
+		}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
+
+		ginkgo.By("checking the workload is finished and keeps the cluster-level configuration")
+		gomega.Eventually(func(g gomega.Gomega) {
+			g.Expect(k8sClient.Get(ctx, wlLookupKey, createdWorkload)).Should(gomega.Succeed())
+			g.Expect(createdWorkload.Status.Conditions).Should(utiltesting.HaveConditionStatusTrue(kueue.WorkloadFinished))
+			g.Expect(createdWorkload.Spec.WaitForPodsReady).Should(gomega.BeNil())
+		}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
+	})
+
 	ginkgo.It("Should not crash the reconcile when a Workload has a non-controller owner reference matching the job", func() {
 		ginkgo.By("creating a Workload that references the job name through a non-controller owner reference")
 		craftedWl := utiltestingapi.MakeWorkload("crafted", ns.Name).

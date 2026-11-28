@@ -567,6 +567,35 @@ func TestReconcileGenericJob(t *testing.T) {
 					Obj(),
 			},
 		},
+		"job with WaitForPodsReadyAnnotation annotation creates workload with spec.waitForPodsReady": {
+			featureGates: map[featuregate.Feature]bool{features.WorkloadLevelWaitForPodsReady: true},
+			req:          baseReq,
+			job: baseJob.Clone().
+				SetAnnotation(constants.WaitForPodsReadyAnnotation, `{"timeoutSeconds":100}`).
+				Obj(),
+			podSets: basePodSets,
+			wantWorkloads: []kueue.Workload{
+				*baseWl.Clone().
+					Name("job-test-job-ce737").
+					WaitForPodsReady(&kueue.WaitForPodsReady{TimeoutSeconds: new(int64(100))}).
+					Obj(),
+			},
+		},
+		// The webhook does not validate the annotation while the feature gate is disabled,
+		// so a job created then can carry an annotation that the webhook rejects later.
+		"job with invalid WaitForPodsReadyAnnotation annotation creates workload with cluster-level configuration": {
+			featureGates: map[featuregate.Feature]bool{features.WorkloadLevelWaitForPodsReady: true},
+			req:          baseReq,
+			job: baseJob.Clone().
+				SetAnnotation(constants.WaitForPodsReadyAnnotation, `{}`).
+				Obj(),
+			podSets: basePodSets,
+			wantWorkloads: []kueue.Workload{
+				*baseWl.Clone().
+					Name("job-test-job-ce737").
+					Obj(),
+			},
+		},
 		"elastic job with WaitForPodsReadyAnnotation annotation when feature gate disabled should not propagate annotation": {
 			featureGates: map[featuregate.Feature]bool{
 				features.WorkloadLevelWaitForPodsReady: false,
