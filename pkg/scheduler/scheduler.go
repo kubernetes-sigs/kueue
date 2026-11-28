@@ -1705,10 +1705,10 @@ const (
 	subtract
 )
 
-// filterByNames returns a new ResourceList containing only resources whose names
+// filterByNames returns a new Resources containing only resources whose names
 // are in the allowed set.
-func filterByNames(requests corev1.ResourceList, allowed sets.Set[corev1.ResourceName]) corev1.ResourceList {
-	filtered := make(corev1.ResourceList, len(requests))
+func filterByNames(requests resources.Resources, allowed sets.Set[corev1.ResourceName]) resources.Resources {
+	filtered := make(resources.Resources, len(requests))
 	for name, qty := range requests {
 		if allowed.Has(name) {
 			filtered[name] = qty
@@ -1743,7 +1743,7 @@ func (s *Scheduler) updateEntryPenalty(log logr.Logger, e *entry, op usageOp) {
 
 	switch op {
 	case add:
-		totalRequests := e.SumTotalRequests(s.resourceFormatter)
+		totalRequests := e.SumTotalRequests()
 		if flavorassigner.IgnoreUndeclaredResources(s.quotaCheckStrategy) {
 			totalRequests = filterByNames(totalRequests, resourcegroups.AllCoveredResources(e.clusterQueueSnapshot.ResourceGroups))
 		}

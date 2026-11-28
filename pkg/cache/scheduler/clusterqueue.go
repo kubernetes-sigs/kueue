@@ -100,7 +100,6 @@ type clusterQueue struct {
 	admittedWorkloadsCount             int
 	isStopped                          bool
 	workloadInfoOptions                []workload.InfoOption
-	resourceFormatter                  *resources.ResourceFormatter
 
 	resourceNode resourceNode
 	hierarchy.ClusterQueue[*cohort]
@@ -908,7 +907,6 @@ func (c *clusterQueue) addLocalQueue(q *kueue.LocalQueue) error {
 		reservedUsage:      make(resources.FlavorResourceQuantities),
 		customLabels:       c.customLabels,
 		labels:             q.GetLabels(),
-		resourceFormatter:  c.resourceFormatter,
 	}
 	if features.Enabled(features.CustomMetricLabels) {
 		c.customLabels.LQStore(qKey, q.Labels, q.Annotations)

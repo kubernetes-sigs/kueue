@@ -603,8 +603,8 @@ func (i *Info) ComputeLocalQueueFSUsage(
 	lqKey := queue.KeyFromWorkload(i.Obj)
 
 	// One Get, so the (consumed, penalty) pair is consistent.
-	consumed := corev1.ResourceList{}
-	penalty := corev1.ResourceList{}
+	consumed := resources.Resources{}
+	penalty := resources.Resources{}
 	if afsUsageLedger != nil {
 		if entry, found := afsUsageLedger.Get(lqKey); found {
 			consumed = entry.Resources
@@ -668,14 +668,14 @@ func (i *Info) TASUsage() TASUsage {
 	return result
 }
 
-func (i *Info) SumTotalRequests(formatter *resources.ResourceFormatter) corev1.ResourceList {
+func (i *Info) SumTotalRequests() resources.Resources {
 	reqs := resources.NewRequests()
 	for _, psReqs := range i.TotalRequests {
 		if psReqs.Requests != nil {
 			reqs.Add(psReqs.Requests)
 		}
 	}
-	return reqs.ToResourceList(formatter)
+	return resources.ResourcesFromRequests(reqs)
 }
 
 func applyResourceTransformations(input, multiplierInput corev1.ResourceList, transforms map[corev1.ResourceName]*config.ResourceTransformation) (retained, generated corev1.ResourceList) {
