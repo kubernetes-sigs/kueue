@@ -133,6 +133,9 @@ var _ = ginkgo.Describe("ConfigurablePreemptions with TimeConstraints", ginkgo.L
 					Obj()
 				behavioral.MustCreate(ctx, k8sClient, preemptor)
 				behavioral.ExpectWorkloadsToBePending(ctx, k8sClient, preemptor)
+				gomega.Consistently(func(g gomega.Gomega) {
+					g.Expect(behavioral.FilterEvictedWorkloads(ctx, k8sClient, longRunningWorkload, shortRunningWorkload)).To(gomega.BeEmpty())
+				}, behavioral.ConsistentDuration, behavioral.ShortInterval).Should(gomega.Succeed())
 			})
 
 			ginkgo.By("'preemptor' evicts long-running-workload after some time once matching preemption configuration", func() {
@@ -143,6 +146,9 @@ var _ = ginkgo.Describe("ConfigurablePreemptions with TimeConstraints", ginkgo.L
 				behavioral.ExpectWorkloadsToBeAdmitted(ctx, k8sClient, preemptor)
 				behavioral.ExpectWorkloadsToBePending(ctx, k8sClient, longRunningWorkload)
 				behavioral.ExpectWorkloadsToBeAdmitted(ctx, k8sClient, shortRunningWorkload)
+				gomega.Consistently(func(g gomega.Gomega) {
+					g.Expect(behavioral.FilterEvictedWorkloads(ctx, k8sClient, shortRunningWorkload)).To(gomega.BeEmpty())
+				}, behavioral.ConsistentDuration, behavioral.ShortInterval).Should(gomega.Succeed())
 			})
 		})
 	})
