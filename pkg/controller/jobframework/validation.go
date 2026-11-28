@@ -354,12 +354,15 @@ func validateCreateForMaxExecTime(job GenericJob) field.ErrorList {
 }
 
 func validateUpdateForMaxExecTime(oldJob, newJob GenericJob) field.ErrorList {
+	newValue, newFound := newJob.Object().GetLabels()[constants.MaxExecTimeSecondsLabel]
+	oldValue, oldFound := oldJob.Object().GetLabels()[constants.MaxExecTimeSecondsLabel]
 	if !newJob.IsSuspended() || !oldJob.IsSuspended() {
-		return apivalidation.ValidateImmutableField(
-			newJob.Object().GetLabels()[constants.MaxExecTimeSecondsLabel],
-			oldJob.Object().GetLabels()[constants.MaxExecTimeSecondsLabel],
-			maxExecTimeLabelPath,
-		)
+		return apivalidation.ValidateImmutableField(newValue, oldValue, maxExecTimeLabelPath)
+	}
+	if newFound && (!oldFound || newValue != oldValue) {
+		// Only a changed value is validated, so jobs already persisted with an invalid
+		// value stay updatable, e.g. for finalizer removal.
+		return validateCreateForMaxExecTime(newJob)
 	}
 	return nil
 }
