@@ -305,7 +305,7 @@ remote.count[i]    = min(target[i], managerEffective[i])
 remote.minCount[i] = min(minCount[i], remote.count[i])
 ```
 
-PodSets without a `minCount` are copied unchanged. The worker reducer searches `[remote.minCount[i], remote.count[i]]`, so `workerEffective[i] <= managerEffective[i]` for every slice dispatched under this rule: a worker never runs Pods the manager has not reserved quota for.
+PodSets without a `minCount` are copied unchanged. The worker reducer searches `[remote.minCount[i], remote.count[i]]`, so `workerEffective[i] <= managerEffective[i]` for every slice dispatched under this rule: a worker never ungates Pods the manager has not reserved quota for.
 
 #### Reflecting a smaller worker grant
 
@@ -323,7 +323,7 @@ A worker grant above the manager reservation can only predate the bounded reques
 
 #### Worker-side autoscaling
 
-With [KEP-13243](../13243-multikueue-worker-cluster-autoscaling/README.md) (the `MultiKueueRayInTreeAutoscaling` feature gate, off by default, and `enableInTreeAutoscaling` on the RayCluster), the Ray autoscaler on the worker raises the desired counts, MultiKueue reflects them onto the manager object, and the manager's job controller creates the probe. The rules above apply unchanged.
+With [KEP-13243](../13243-multikueue-worker-cluster-autoscaling/README.md), given the feature gates and `enableInTreeAutoscaling` setting it requires, the Ray autoscaler on the worker raises the desired counts, MultiKueue reflects them onto the manager object, and the manager's job controller creates the probe. The rules above apply unchanged.
 
 #### Example: asymmetric grants
 
