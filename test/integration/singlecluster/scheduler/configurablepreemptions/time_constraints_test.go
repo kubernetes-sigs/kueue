@@ -35,10 +35,14 @@ import (
 
 var _ = ginkgo.Describe("ConfigurablePreemptions with TimeConstraints", ginkgo.Label("feature:configurablepreemptions"), func() {
 	var (
-		ns *corev1.Namespace
+		ns        *corev1.Namespace
+		fakeClock *testingclock.FakeClock
 	)
 
 	ginkgo.BeforeEach(func() {
+		fakeClock = testingclock.NewFakeClock(time.Now().Truncate(time.Second))
+		fwk.StartManagerForSpec(ctx, cfg, managerAndSchedulerSetup(fakeClock))
+
 		ns = behavioral.CreateNamespaceFromPrefixWithLog(ctx, k8sClient, "configurablepreemptions-")
 	})
 
@@ -48,20 +52,15 @@ var _ = ginkgo.Describe("ConfigurablePreemptions with TimeConstraints", ginkgo.L
 
 	ginkgo.When("Execution constraint is configured to evict long-running workloads", func() {
 		var (
-			flavor    *kueue.ResourceFlavor
-			cq        *kueue.ClusterQueue
-			lq        *kueue.LocalQueue
-			config    *kueuealpha.PreemptionConfig
-			fakeClock *testingclock.FakeClock
+			flavor *kueue.ResourceFlavor
+			cq     *kueue.ClusterQueue
+			lq     *kueue.LocalQueue
+			config *kueuealpha.PreemptionConfig
 		)
 
 		minimumAcceptanceDuration := time.Hour
 
 		ginkgo.BeforeEach(func() {
-			fakeClock = testingclock.NewFakeClock(time.Now().Truncate(time.Second))
-			fwk.StopManager(ctx)
-			fwk.StartManagerForSpec(ctx, cfg, managerAndSchedulerSetup(fakeClock))
-
 			configName := "execution-config"
 			config = kueuetestalpha1.MakePreemptionConfig(configName).
 				Rule("execution-constraint",
@@ -150,20 +149,15 @@ var _ = ginkgo.Describe("ConfigurablePreemptions with TimeConstraints", ginkgo.L
 
 	ginkgo.When("SinceCreation constraint is configured to evict long-running workloads", func() {
 		var (
-			flavor    *kueue.ResourceFlavor
-			cq        *kueue.ClusterQueue
-			lq        *kueue.LocalQueue
-			config    *kueuealpha.PreemptionConfig
-			fakeClock *testingclock.FakeClock
+			flavor *kueue.ResourceFlavor
+			cq     *kueue.ClusterQueue
+			lq     *kueue.LocalQueue
+			config *kueuealpha.PreemptionConfig
 		)
 
 		minimumAcceptanceDuration := time.Hour
 
 		ginkgo.BeforeEach(func() {
-			fakeClock = testingclock.NewFakeClock(time.Now().Truncate(time.Second))
-			fwk.StopManager(ctx)
-			fwk.StartManagerForSpec(ctx, cfg, managerAndSchedulerSetup(fakeClock))
-
 			configName := "since-creation-config"
 			config = kueuetestalpha1.MakePreemptionConfig(configName).
 				Rule("since-creation-constraint",
