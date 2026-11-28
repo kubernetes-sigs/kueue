@@ -90,6 +90,19 @@ var _ = ginkgo.Describe("PreemptionLimits", ginkgo.Label("feature:configurablepr
 		}, behavioral.Timeout, behavioral.ShortInterval).Should(gomega.Succeed())
 	}
 
+	updatePreemptionConfig := func(config *kueuealpha.PreemptionConfig, mutate func(*kueuealpha.PreemptionConfig)) {
+		ginkgo.GinkgoHelper()
+		gomega.Eventually(func(g gomega.Gomega) {
+			g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(config), config)).To(gomega.Succeed())
+			mutate(config)
+			err := k8sClient.Update(ctx, config)
+			if err != nil && !apierrors.IsConflict(err) {
+				gomega.StopTrying("failed to update PreemptionConfig").Wrap(err).Now()
+			}
+			g.Expect(err).To(gomega.Succeed())
+		}, behavioral.Timeout, behavioral.ShortInterval).Should(gomega.Succeed())
+	}
+
 	expectWorkloadsNotEvictedConsistently := func(wls ...*kueue.Workload) {
 		ginkgo.GinkgoHelper()
 		gomega.Consistently(func(g gomega.Gomega) {
@@ -287,6 +300,33 @@ var _ = ginkgo.Describe("PreemptionLimits", ginkgo.Label("feature:configurablepr
 					expectPreemptionLimitCounts(limit, []kueuealpha.PreemptionLimitTopAggregatedCount{
 						{Key: string(policy.GlobalAggregationKey), Value: 2},
 					})
+				})
+			})
+
+			ginkgo.It("should requeue a blocked workload when a PreemptionConfig label change makes the limit stop applying", func() {
+				var lowWl1, lowWl2, highWl1 *kueue.Workload
+
+				ginkgo.By("Admitting two low-priority workloads that saturate the ClusterQueue", func() {
+					lowWl1 = createWorkload("low-1", lq.Name, 10, "1")
+					lowWl2 = createWorkload("low-2", lq.Name, 20, "1")
+					behavioral.ExpectWorkloadsToBeAdmitted(ctx, k8sClient, lowWl1, lowWl2)
+				})
+
+				ginkgo.By("Blocking preemption while the PreemptionConfig matches the limit's configSelector", func() {
+					highWl1 = createWorkload("high-1", lq.Name, 100, "1")
+					behavioral.ExpectWorkloadsToBePending(ctx, k8sClient, highWl1)
+					expectWorkloadsNotEvictedConsistently(lowWl1, lowWl2)
+				})
+
+				ginkgo.By("Removing the matching label without changing the spec so highWl1 is automatically requeued", func() {
+					updatePreemptionConfig(config, func(pc *kueuealpha.PreemptionConfig) {
+						delete(pc.Labels, "rollout")
+					})
+
+					behavioral.FinishEvictionForWorkloads(ctx, k8sClient, lowWl1)
+					behavioral.ExpectWorkloadsToBeAdmitted(ctx, k8sClient, highWl1)
+					behavioral.ExpectWorkloadsToBePending(ctx, k8sClient, lowWl1)
+					expectPreemptionLimitCounts(limit, nil)
 				})
 			})
 		})
