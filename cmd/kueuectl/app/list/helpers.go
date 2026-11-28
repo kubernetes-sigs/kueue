@@ -90,7 +90,10 @@ func decodeResourceTypeName(mapper meta.RESTMapper, s string) (gvk schema.GroupV
 		}
 		return
 	}
-	resource, name := seg[0], seg[1]
+	if len(seg[0]) == 0 || len(seg[1]) == 0 {
+		return
+	}
+	resource := seg[0]
 
 	fullySpecifiedGVR, groupResource := schema.ParseResourceArg(strings.ToLower(resource))
 	gvr := schema.GroupVersionResource{}
@@ -108,6 +111,7 @@ func decodeResourceTypeName(mapper meta.RESTMapper, s string) (gvk schema.GroupV
 	if err != nil {
 		return
 	}
+	name = seg[1]
 	found = true
 
 	return

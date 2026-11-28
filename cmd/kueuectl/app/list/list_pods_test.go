@@ -19,6 +19,7 @@ package list
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -85,6 +86,34 @@ func TestPodCmd(t *testing.T) {
 			mapperGVKs: []schema.GroupVersionKind{batchv1.SchemeGroupVersion.WithKind("Job"), corev1.SchemeGroupVersion.WithKind("Pod")},
 			args:       []string{"--for", "job/test-job", "pod1"},
 			wantErr:    cmpopts.AnyError,
+		},
+		"invalid --for without slash": {
+			job: &batchv1.Job{
+				Kind:      "Job",
+				Name:      "test-job",
+				Namespace: metav1.NamespaceDefault,
+			},
+			args:    []string{"--for", "job"},
+			wantErr: errors.New("invalid value 'job' used in --for flag; value must be in the format TYPE[.API-GROUP]/NAME"),
+		},
+		"invalid --for with trailing slash": {
+			job: &batchv1.Job{
+				Kind:      "Job",
+				Name:      "test-job",
+				Namespace: metav1.NamespaceDefault,
+			},
+			mapperGVKs: []schema.GroupVersionKind{batchv1.SchemeGroupVersion.WithKind("Job")},
+			args:       []string{"--for", "job/"},
+			wantErr:    errors.New("invalid value 'job/' used in --for flag; value must be in the format TYPE[.API-GROUP]/NAME"),
+		},
+		"invalid --for with multiple slashes": {
+			job: &batchv1.Job{
+				Kind:      "Job",
+				Name:      "test-job",
+				Namespace: metav1.NamespaceDefault,
+			},
+			args:    []string{"--for", "job/test/extra"},
+			wantErr: errors.New("arguments in resource/name form may not have more than one slash"),
 		},
 		"list pods of batch/job with wide output": {
 			job: &batchv1.Job{
@@ -900,7 +929,15 @@ valid-pod-1   1/1     Running   0          <unknown>
 
 			gotErr := cmd.Execute()
 
-			if diff := cmp.Diff(tc.wantErr, gotErr, cmpopts.EquateErrors()); diff != "" {
+			if tc.wantErr != nil && tc.wantErr != cmpopts.AnyError {
+				var gotErrStr string
+				if gotErr != nil {
+					gotErrStr = gotErr.Error()
+				}
+				if diff := cmp.Diff(tc.wantErr.Error(), gotErrStr); diff != "" {
+					t.Errorf("Unexpected error (-want/+got)\n%s", diff)
+				}
+			} else if diff := cmp.Diff(tc.wantErr, gotErr, cmpopts.EquateErrors()); diff != "" {
 				t.Errorf("Unexpected error (-want/+got)\n%s", diff)
 			}
 
