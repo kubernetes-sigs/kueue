@@ -17,8 +17,6 @@ limitations under the License.
 package resource
 
 import (
-	"fmt"
-	"strconv"
 	"strings"
 
 	"gopkg.in/inf.v0"
@@ -86,32 +84,6 @@ func QuantityToFloat(q *resource.Quantity) float64 {
 		return 0
 	}
 	return q.AsApproximateFloat64()
-}
-
-// Decimal multiplication grows the scale on every call, and callers re-multiply
-// the same value indefinitely, so results are rounded back to a fixed scale.
-const mulByFloatScale = 9
-
-// MulByFloat multiplies every element in q by f, which must be finite.
-// Uses arbitrary-precision decimals so that results below one milli-unit are not
-// truncated to zero and large quantities cannot overflow int64. Results are rounded
-// down so that repeatedly scaling a value by a factor below 1 decays it to zero
-// rather than settling on a non-zero fixed point.
-func MulByFloat(q corev1.ResourceList, f float64) corev1.ResourceList {
-	if q == nil {
-		return nil
-	}
-	factor, ok := new(inf.Dec).SetString(strconv.FormatFloat(f, 'f', -1, 64))
-	if !ok {
-		panic(fmt.Sprintf("MulByFloat called with a non-finite factor: %v", f))
-	}
-	ret := make(corev1.ResourceList, len(q))
-	for k, v := range q {
-		scaled := new(inf.Dec).Mul(v.AsDec(), factor)
-		scaled.Round(scaled, mulByFloatScale, inf.RoundDown)
-		ret[k] = *resource.NewDecimalQuantity(*scaled, resource.DecimalSI)
-	}
-	return ret
 }
 
 // IsExtendedResourceName returns true if the resource name is an extended resource.
