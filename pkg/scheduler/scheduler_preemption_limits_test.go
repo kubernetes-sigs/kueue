@@ -103,10 +103,11 @@ func TestGetAssignmentsPreemptionLimits(t *testing.T) {
 			lq := utiltestingapi.MakeLocalQueue("limits-lq", "default").ClusterQueue("limits-cq").Obj()
 			cl := utiltesting.NewClientBuilder().WithObjects(
 				utiltesting.MakeNamespace("default"),
-				rfOnDemand, rfSpot, cq, lq, preemptionCfg, preemptionLimit, limitExhaustedVictim, incoming,
+				rfOnDemand, rfSpot, cq, lq, preemptionLimit, limitExhaustedVictim, incoming,
 			).Build()
 
 			cqCache := schdcache.New(cl)
+			cqCache.AddOrUpdatePreemptionConfig(preemptionCfg.DeepCopy())
 			cqCache.AddOrUpdateResourceFlavor(log, rfOnDemand)
 			cqCache.AddOrUpdateResourceFlavor(log, rfSpot)
 			if err := cqCache.AddClusterQueue(ctx, cq); err != nil {

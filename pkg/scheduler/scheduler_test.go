@@ -304,6 +304,11 @@ func runScheduleTestCases(t *testing.T, cfg scheduleTestConfig, cases map[string
 					for i := range tc.topologies {
 						cqCache.AddOrUpdateTopology(log, &tc.topologies[i])
 					}
+					for _, obj := range tc.objects {
+						if pc, ok := obj.(*kueuealpha.PreemptionConfig); ok {
+							cqCache.AddOrUpdatePreemptionConfig(pc.DeepCopy())
+						}
+					}
 					for i := range tc.nodes {
 						cqCache.TASCache().SyncNode(&tc.nodes[i])
 					}
