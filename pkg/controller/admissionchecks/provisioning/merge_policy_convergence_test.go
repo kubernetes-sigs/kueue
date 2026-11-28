@@ -31,6 +31,7 @@ import (
 	autoscaling "k8s.io/autoscaler/cluster-autoscaler/apis/provisioningrequest/autoscaling.x-k8s.io/v1"
 	"k8s.io/client-go/util/workqueue"
 	"k8s.io/klog/v2"
+	"k8s.io/utils/ptr"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
@@ -42,6 +43,7 @@ import (
 	"sigs.k8s.io/kueue/pkg/util/admissioncheck"
 	utiltesting "sigs.k8s.io/kueue/pkg/util/testing"
 	utiltestingapi "sigs.k8s.io/kueue/pkg/util/testing/v1beta2"
+	"sigs.k8s.io/kueue/pkg/workload/evict"
 )
 
 func TestDeleteUnusedProvisioningRequestsRejectsStaleVersion(t *testing.T) {
@@ -323,7 +325,8 @@ func TestMergePolicyChangeReconcilesPendingProvisioningRequest(t *testing.T) {
 		if err := cl.Status().Update(ctx, failed); err != nil {
 			t.Fatalf("mark request failed: %v", err)
 		}
-		// Reconciliation of the same failure must not consume another retry.
+		// The provisioning controller sets Retry and backoff, but the
+		// eviction path owns RetryCount. Repeated reconciles must not increment it.
 		for range 2 {
 			if _, err := controller.Reconcile(ctx, reconcile.Request{NamespacedName: key}); err != nil {
 				t.Fatalf("Reconcile failure: %v", err)
@@ -333,33 +336,39 @@ func TestMergePolicyChangeReconcilesPendingProvisioningRequest(t *testing.T) {
 				t.Fatalf("Get Workload: %v", err)
 			}
 			state := admissioncheck.FindAdmissionCheck(current.Status.AdmissionChecks, "check")
-			if state == nil || state.State != wantState || state.RetryCount == nil || *state.RetryCount != wantRetries {
+			if state == nil || state.State != wantState || ptr.Deref(state.RetryCount, 0) != wantRetries {
 				t.Fatalf("admission check = %+v, want %s with %d retries", state, wantState, wantRetries)
 			}
 		}
 	}
-	// Simulate the scheduler making the admission check Pending again.
-	resume := func() {
+	// Model the actual eviction reset: it advances RetryCount when transitioning
+	// from Retry to Pending. Keep the reservation in this controller-level test
+	// so the next reconcile can exercise the request retry path.
+	resume := func(wantRetries int32) {
 		t.Helper()
 		current := &kueue.Workload{}
 		if err := cl.Get(ctx, key, current); err != nil {
 			t.Fatalf("Get Workload: %v", err)
 		}
-		admissioncheck.FindAdmissionCheck(current.Status.AdmissionChecks, "check").State = kueue.CheckStatePending
+		evict.ResetChecksOnEviction(current, time.Now())
+		state := admissioncheck.FindAdmissionCheck(current.Status.AdmissionChecks, "check")
+		if state == nil || state.State != kueue.CheckStatePending || ptr.Deref(state.RetryCount, 0) != wantRetries {
+			t.Fatalf("admission check after eviction reset = %+v, want Pending with %d retries", state, wantRetries)
+		}
 		if err := cl.Status().Update(ctx, current); err != nil {
 			t.Fatalf("reset admission check: %v", err)
 		}
 	}
-	failAndCheck(replacement, autoscaling.Failed, kueue.CheckStateRetry, 1)
-	resume()
+	failAndCheck(replacement, autoscaling.Failed, kueue.CheckStateRetry, 0)
+	resume(1)
 	retry := reconcileOnce(5)
 	compareRequest(expectedRequest(5, "2", podSet(5, "head", 2)), retry)
-	failAndCheck(retry, autoscaling.BookingExpired, kueue.CheckStateRetry, 2)
-	resume()
+	failAndCheck(retry, autoscaling.BookingExpired, kueue.CheckStateRetry, 1)
+	resume(2)
 	retry = reconcileOnce(6)
 	compareRequest(expectedRequest(6, "3", podSet(6, "head", 2)), retry)
-	failAndCheck(retry, autoscaling.Failed, kueue.CheckStateRetry, 3)
-	resume()
+	failAndCheck(retry, autoscaling.Failed, kueue.CheckStateRetry, 2)
+	resume(3)
 	retry = reconcileOnce(7)
 	compareRequest(expectedRequest(7, "4", podSet(7, "head", 2)), retry)
 	failAndCheck(retry, autoscaling.Failed, kueue.CheckStateRejected, 3)
