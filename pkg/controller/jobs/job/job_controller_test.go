@@ -4358,6 +4358,153 @@ func TestReconciler(t *testing.T) {
 				},
 			},
 		},
+		"a completed running job whose label names a missing WorkloadPriorityClass still finishes its workload": {
+			job: baseJobWrapper.Clone().
+				Suspend(false).
+				WorkloadPriorityClass("missing-wpc").
+				Condition(batchv1.JobCondition{
+					Type:    batchv1.JobComplete,
+					Status:  corev1.ConditionTrue,
+					Message: "Job finished successfully",
+				}).
+				Obj(),
+			priorityClasses: []client.Object{
+				baseWPCWrapper.Obj(),
+			},
+			workloads: []kueue.Workload{
+				*baseWorkloadWrapper.Clone().
+					Priority(baseWPCWrapper.Value).
+					WorkloadPriorityClassRef(baseWPCWrapper.Name).
+					AdmittedAt(true, now).
+					Generation(1).
+					Obj(),
+			},
+			wantJob: *baseJobWrapper.Clone().
+				Suspend(false).
+				WorkloadPriorityClass("missing-wpc").
+				Condition(batchv1.JobCondition{
+					Type:    batchv1.JobComplete,
+					Status:  corev1.ConditionTrue,
+					Message: "Job finished successfully",
+				}).
+				Obj(),
+			wantWorkloads: []kueue.Workload{
+				*baseWorkloadWrapper.Clone().
+					Priority(baseWPCWrapper.Value).
+					WorkloadPriorityClassRef(baseWPCWrapper.Name).
+					AdmittedAt(true, now).
+					Condition(metav1.Condition{
+						Type:               kueue.WorkloadFinished,
+						Status:             metav1.ConditionTrue,
+						Reason:             kueue.WorkloadFinishedReasonSucceeded,
+						Message:            "Job finished successfully",
+						ObservedGeneration: 1,
+					}).
+					Generation(1).
+					Obj(),
+			},
+			wantEvents: []utiltesting.EventRecord{
+				{
+					Key:       types.NamespacedName{Name: "job", Namespace: "ns"},
+					EventType: "Warning",
+					Reason:    jobframework.ReasonWorkloadPriorityClassNotFound,
+					Message:   `WorkloadPriorityClass "missing-wpc" not found`,
+				},
+				{
+					Key:       types.NamespacedName{Name: "job", Namespace: "ns"},
+					EventType: "Normal",
+					Reason:    "FinishedWorkload",
+					Message:   "Workload 'ns/wl' is declared finished",
+				},
+			},
+		},
+		"a running job whose label names a missing WorkloadPriorityClass is still stopped when its workload is evicted": {
+			job: baseJobWrapper.Clone().
+				Suspend(false).
+				WorkloadPriorityClass("missing-wpc").
+				StartTime(now).
+				Active(10).
+				Obj(),
+			priorityClasses: []client.Object{
+				baseWPCWrapper.Obj(),
+			},
+			workloads: []kueue.Workload{
+				*baseWorkloadWrapper.Clone().
+					Priority(baseWPCWrapper.Value).
+					WorkloadPriorityClassRef(baseWPCWrapper.Name).
+					AdmittedAt(true, now).
+					Condition(metav1.Condition{
+						Type:   kueue.WorkloadEvicted,
+						Status: metav1.ConditionTrue,
+					}).
+					Obj(),
+			},
+			wantJob: *baseJobWrapper.Clone().
+				Suspend(true).
+				WorkloadPriorityClass("missing-wpc").
+				Active(10).
+				Obj(),
+			wantWorkloads: []kueue.Workload{
+				*baseWorkloadWrapper.Clone().
+					Priority(baseWPCWrapper.Value).
+					WorkloadPriorityClassRef(baseWPCWrapper.Name).
+					AdmittedAt(true, now).
+					Condition(metav1.Condition{
+						Type:   kueue.WorkloadEvicted,
+						Status: metav1.ConditionTrue,
+					}).
+					Obj(),
+			},
+			wantEvents: []utiltesting.EventRecord{
+				{
+					Key:       types.NamespacedName{Name: "job", Namespace: "ns"},
+					EventType: "Warning",
+					Reason:    jobframework.ReasonWorkloadPriorityClassNotFound,
+					Message:   `WorkloadPriorityClass "missing-wpc" not found`,
+				},
+				{
+					Key:       types.NamespacedName{Name: "job", Namespace: "ns"},
+					EventType: "Normal",
+					Reason:    "Stopped",
+				},
+			},
+		},
+		// The state a later reconcile finds once the missing class is created.
+		"a running job whose label names another existing WorkloadPriorityClass updates its workload": {
+			job: baseJobWrapper.Clone().
+				Suspend(false).
+				WorkloadPriorityClass(highWPCWrapper.Name).
+				Obj(),
+			priorityClasses: []client.Object{
+				baseWPCWrapper.Obj(), highWPCWrapper.Obj(),
+			},
+			workloads: []kueue.Workload{
+				*baseWorkloadWrapper.Clone().
+					Priority(baseWPCWrapper.Value).
+					WorkloadPriorityClassRef(baseWPCWrapper.Name).
+					AdmittedAt(true, now).
+					Obj(),
+			},
+			wantJob: *baseJobWrapper.Clone().
+				Suspend(false).
+				WorkloadPriorityClass(highWPCWrapper.Name).
+				Obj(),
+			wantWorkloads: []kueue.Workload{
+				*baseWorkloadWrapper.Clone().
+					Priority(highWPCWrapper.Value).
+					WorkloadPriorityClassRef(highWPCWrapper.Name).
+					AdmittedAt(true, now).
+					Obj(),
+			},
+			wantEvents: []utiltesting.EventRecord{
+				{
+					Key:       types.NamespacedName{Name: "job", Namespace: "ns"},
+					EventType: "Normal",
+					Reason:    "UpdatedWorkload",
+					Message:   "Updated workload priority class: ns/wl",
+				},
+			},
+		},
 		"when the workload is finished, its finalizer is removed": {
 			job: baseJobWrapper.DeepCopy(),
 			workloads: []kueue.Workload{
