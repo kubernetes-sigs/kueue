@@ -23,61 +23,20 @@ import (
 	"strings"
 
 	"github.com/go-logr/logr"
-	apimeta "k8s.io/apimachinery/pkg/api/meta"
 	autoscaling "k8s.io/autoscaler/cluster-autoscaler/apis/provisioningrequest/autoscaling.x-k8s.io/v1"
 	"k8s.io/klog/v2"
 
 	kueue "sigs.k8s.io/kueue/apis/kueue/v1beta2"
 	"sigs.k8s.io/kueue/pkg/controller/constants"
 	"sigs.k8s.io/kueue/pkg/util/admissioncheck"
-	"sigs.k8s.io/kueue/pkg/workload"
+	"sigs.k8s.io/kueue/pkg/util/provreq"
 )
-
-func isProvisioned(pr *autoscaling.ProvisioningRequest) bool {
-	return apimeta.IsStatusConditionTrue(pr.Status.Conditions, autoscaling.Provisioned)
-}
-
-func isAccepted(pr *autoscaling.ProvisioningRequest) bool {
-	return apimeta.IsStatusConditionTrue(pr.Status.Conditions, autoscaling.Accepted)
-}
-
-func isFailed(pr *autoscaling.ProvisioningRequest) bool {
-	return apimeta.IsStatusConditionTrue(pr.Status.Conditions, autoscaling.Failed)
-}
-
-func isBookingExpired(pr *autoscaling.ProvisioningRequest) bool {
-	return apimeta.IsStatusConditionTrue(pr.Status.Conditions, autoscaling.BookingExpired)
-}
-
-func isCapacityRevoked(pr *autoscaling.ProvisioningRequest) bool {
-	return apimeta.IsStatusConditionTrue(pr.Status.Conditions, autoscaling.CapacityRevoked)
-}
-
-// IsTerminal reports whether the request can no longer deliver capacity: it is
-// Failed, BookingExpired or CapacityRevoked. The autoscaler does not act on it
-// again, nor on pods bound to it.
-func IsTerminal(pr *autoscaling.ProvisioningRequest) bool {
-	return isFailed(pr) || isBookingExpired(pr) || isCapacityRevoked(pr)
-}
-
-// HandlesTerminalRequest reports whether syncCheckStates acts on the terminal
-// request pr of the live (active, unfinished) Workload wl: Failed and
-// CapacityRevoked always, BookingExpired only before admission.
-func HandlesTerminalRequest(wl *kueue.Workload, pr *autoscaling.ProvisioningRequest) bool {
-	switch {
-	case isFailed(pr), isCapacityRevoked(pr):
-		return true
-	case isBookingExpired(pr):
-		return !workload.IsAdmitted(wl)
-	}
-	return false
-}
 
 // hasLiveBooking reports whether the autoscaler still honours the request's
 // booking: it is Provisioned and not terminal. Only such a request can have
 // pods bound to it that are still waiting for the capacity it triggered.
 func hasLiveBooking(pr *autoscaling.ProvisioningRequest) bool {
-	return isProvisioned(pr) && !IsTerminal(pr)
+	return provreq.IsProvisioned(pr) && !provreq.IsTerminal(pr)
 }
 
 func ProvisioningRequestName(workloadName string, checkName kueue.AdmissionCheckReference, attempt int32) string {

@@ -177,6 +177,8 @@ func managerAndControllersSetup(
 		if features.Enabled(features.ElasticJobsViaWorkloadSlices) {
 			failedCtrl, err = elasticjobs.SetupWithManager(mgr, configuration, nil, customLabels)
 			gomega.Expect(err).ToNot(gomega.HaveOccurred(), "ElasticJobUngater controller", failedCtrl)
+			failedCtrl, err = elasticjobs.SetupProvisioningRequestDetacher(mgr, configuration, nil)
+			gomega.Expect(err).ToNot(gomega.HaveOccurred(), "ElasticJobProvisioningRequestDetacher controller", failedCtrl)
 		}
 
 		if enableScheduler {

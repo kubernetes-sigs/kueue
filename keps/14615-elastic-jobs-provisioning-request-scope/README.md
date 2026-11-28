@@ -347,12 +347,17 @@ loses its Workload once a later slice replaces it, or it turns Failed or
 CapacityRevoked on a replaced slice. The provisioning controller only retries
 while the AdmissionCheck is Pending, and the cluster autoscaler skips pods
 bound to a request in its regular scale-up, so such pods would stay Pending.
+A request the provisioning controller still acts on, Failed or
+CapacityRevoked on a live slice, is out of scope: that path retries or
+deactivates the Workload, so its pods are left bound.
 
-The ElasticJobUngater therefore removes the `consume-provisioning-request` and
-`provisioning-class-name` annotations from released pods the scheduler reports
-Unschedulable on such a request, and records a `ProvisioningRequestDetached`
-event on each. Those pods become eligible for the autoscaler's regular
-scale-up: they lose the request's class semantics, for
+A separate pod-keyed controller, the ElasticJobProvisioningRequestDetacher,
+removes the `consume-provisioning-request` and `provisioning-class-name`
+annotations from released pods the scheduler reports Unschedulable on an
+in-scope request, and records a `ProvisioningRequestDetached` event on each.
+It is independent of the ElasticJobUngater, which only writes to gated pods;
+the two never touch the same pod. Those pods become eligible for the
+autoscaler's regular scale-up. They lose the request's class semantics, for
 `best-effort-atomic-scale-up.autoscaling.x-k8s.io` the all-or-nothing resize,
 and may land on capacity the class would not have chosen.
 
@@ -366,11 +371,10 @@ would without the detach: the scheduler keeps reporting `Unschedulable`
 `ProvisioningRequestDetached` event is the only addition, telling the user why
 the request will not deliver. The detach path does not handle this case;
 recovering such a pod means deleting it so the Job replaces it under the
-current active request. Quota is unaffected;
-the pods were released within the active slice's granted counts and remain
-counted there. Pods on a request the provisioning controller still acts on
-(Failed or CapacityRevoked on a live slice) are left bound, since that path
-retries or deactivates the Workload.
+current active request.
+
+Quota is unaffected. The pods were released within the active slice's granted
+counts and remain counted there.
 
 Alpha applies this unconditionally once the gate is on. For Beta, making the
 detach opt-in per ProvisioningRequestConfig will be reevaluated, so operators
