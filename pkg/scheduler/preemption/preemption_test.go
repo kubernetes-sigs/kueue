@@ -4370,7 +4370,6 @@ func TestPreemption(t *testing.T) {
 				ctx, log := utiltesting.ContextWithLog(t)
 				cl := utiltesting.NewClientBuilder().
 					WithLists(&kueue.WorkloadList{Items: tc.admitted}).
-					WithLists(&kueuealpha.PreemptionConfigList{Items: []kueuealpha.PreemptionConfig{tc.config}}).
 					WithStatusSubresource(&kueue.Workload{}).
 					WithInterceptorFuncs(interceptor.Funcs{
 						SubResourceApply: utiltesting.TreatSSAAsStrategicMergeForApplyConfiguration,
@@ -4378,6 +4377,9 @@ func TestPreemption(t *testing.T) {
 					Build()
 
 				cqCache := schdcache.New(cl)
+				if tc.config.Name != "" {
+					cqCache.AddOrUpdatePreemptionConfig(tc.config.DeepCopy())
+				}
 				for _, flv := range flavors {
 					cqCache.AddOrUpdateResourceFlavor(log, flv)
 				}
