@@ -171,6 +171,7 @@ func SetupControllers(mgr ctrl.Manager, qManager *qcache.Manager, cc *schdcache.
 		if opts.PreemptionLimitTracker == nil {
 			return "PreemptionLimit", errors.New("PreemptionLimitTracker is required when the ConfigurablePreemptionLimits feature gate is enabled")
 		}
+
 		var plOpts []PreemptionLimitReconcilerOption
 		if opts.Clock != nil {
 			plOpts = append(plOpts, WithPreemptionLimitClock(opts.Clock))
