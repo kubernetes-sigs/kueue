@@ -645,7 +645,7 @@ func deferRefilledEntry(log logr.Logger, e *entry, mode flavorassigner.FlavorAss
 		msg += ": " + detail
 	}
 	e.markSkipped(msg)
-	e.requeueReason = qcache.RequeueReasonFailedAfterNomination
+	e.requeueReason = qcache.RequeueReasonRefillDeferred
 	e.quotaReservedReason = kueue.WorkloadQuotaReservedReasonWaitingForQuota
 	// The scan progress was shaped by the transient reservations, so the
 	// next cycle re-evaluates every flavor, as for overlapping preemptions.

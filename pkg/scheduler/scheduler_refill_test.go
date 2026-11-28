@@ -1469,6 +1469,150 @@ func TestRefillDeferralClearsFlavorScanProgress(t *testing.T) {
 	}
 }
 
+// TestRefillDeferralKeepsPreemptorStatus covers a StrictFIFO ClusterQueue whose
+// preemptor waits behind a higher-priority head that arrives while its victim is
+// terminating. Without refill the preemptor is not evaluated in that cycle. With
+// refill it is popped after the head admits and deferred, which must not end its
+// preemptor status: the deferral is not an evaluation.
+//
+// Not expressible as a scheduleTestCase: the harness runs a single schedule().
+func TestRefillDeferralKeepsPreemptorStatus(t *testing.T) {
+	cases := map[string]struct {
+		refill bool
+	}{
+		"refill disabled": {refill: false},
+		"refill enabled":  {refill: true},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			ctx, log := utiltesting.ContextWithLog(t)
+			features.SetFeatureGateDuringTest(t, features.FairSharingRefill, tc.refill)
+
+			now := time.Now().Truncate(time.Second)
+			flavor := utiltestingapi.MakeResourceFlavor("default").Obj()
+			cq := utiltestingapi.MakeClusterQueue("pre-cq").
+				Cohort("pre").
+				QueueingStrategy(kueue.StrictFIFO).
+				ResourceGroup(*utiltestingapi.MakeFlavorQuotas("default").
+					Resource(corev1.ResourceCPU, "5", "0").Obj()).
+				Preemption(kueue.ClusterQueuePreemption{
+					WithinClusterQueue: kueue.PreemptionPolicyLowerPriority,
+				}).
+				Obj()
+			lq := utiltestingapi.MakeLocalQueue("pre-lq", "default").ClusterQueue("pre-cq").Obj()
+			victim := utiltestingapi.MakeWorkload("pre-victim", "default").
+				Queue("pre-lq").
+				Priority(0).
+				PodSets(*utiltestingapi.MakePodSet("one", 1).
+					Request(corev1.ResourceCPU, "3").
+					Obj()).
+				ReserveQuotaAt(utiltestingapi.MakeAdmission("pre-cq").PodSets(
+					utiltestingapi.MakePodSetAssignment("one").
+						Assignment(corev1.ResourceCPU, "default", "3").Count(1).Obj(),
+				).Obj(), now).
+				Obj()
+			preemptor := utiltestingapi.MakeWorkload("pre-preemptor", "default").
+				Queue("pre-lq").
+				Priority(50).
+				Creation(now.Add(-2 * time.Minute)).
+				PodSets(*utiltestingapi.MakePodSet("one", 1).
+					Request(corev1.ResourceCPU, "3").
+					Obj()).
+				Obj()
+			high := utiltestingapi.MakeWorkload("pre-high", "default").
+				Queue("pre-lq").
+				Priority(100).
+				Creation(now.Add(-time.Minute)).
+				PodSets(*utiltestingapi.MakePodSet("one", 1).
+					Request(corev1.ResourceCPU, "1").
+					Obj()).
+				Obj()
+
+			cl := utiltesting.NewClientBuilder().
+				WithLists(
+					&kueue.WorkloadList{Items: []kueue.Workload{*victim, *preemptor}},
+					&kueue.LocalQueueList{Items: []kueue.LocalQueue{*lq}},
+				).
+				WithObjects(utiltesting.MakeNamespaceWrapper("default").Obj()).
+				WithStatusSubresource(&kueue.Workload{}).
+				Build()
+
+			cqCache := schdcache.New(cl)
+			qManager := qcache.NewManagerForUnitTests(cl, cqCache,
+				qcache.WithPreemptionExpectations(preemptexpectations.New()))
+			cqCache.AddOrUpdateResourceFlavor(log, flavor)
+			if err := cqCache.AddClusterQueue(ctx, cq); err != nil {
+				t.Fatalf("Inserting clusterQueue in cache: %v", err)
+			}
+			if err := qManager.AddClusterQueue(ctx, cq); err != nil {
+				t.Fatalf("Inserting clusterQueue in manager: %v", err)
+			}
+			if err := qManager.AddLocalQueue(ctx, lq); err != nil {
+				t.Fatalf("Inserting localQueue in manager: %v", err)
+			}
+			if !cqCache.AddOrUpdateWorkload(ctx, log, victim.DeepCopy()) {
+				t.Fatal("Failed to account the admitted workload in the scheduler cache")
+			}
+
+			scheduler := New(qManager, cqCache, cl, &utiltesting.EventRecorder{},
+				WithFairSharing(&config.FairSharing{}),
+				WithClock(t, testingclock.NewFakeClock(now)),
+				WithPreemptionExpectations(preemptexpectations.New()),
+			)
+			wg := sync.WaitGroup{}
+			scheduler.setAdmissionRoutineWrapper(routine.NewWrapper(
+				func() { wg.Add(1) },
+				func() { wg.Done() },
+			))
+			ctx, cancel := context.WithTimeout(ctx, queueingTimeout)
+			defer cancel()
+			go qManager.CleanUpOnContext(ctx)
+
+			// Cycle 1: pre-preemptor evicts pre-victim, which keeps its quota
+			// while it terminates, and becomes the ClusterQueue's preemptor.
+			scheduler.schedule(ctx)
+			wg.Wait()
+
+			var gotVictim kueue.Workload
+			if err := cl.Get(ctx, client.ObjectKeyFromObject(victim), &gotVictim); err != nil {
+				t.Fatalf("Getting workload %s: %v", victim.Name, err)
+			}
+			if !meta.IsStatusConditionTrue(gotVictim.Status.Conditions, kueue.WorkloadEvicted) {
+				t.Fatal("The preemptor did not evict the victim in the first cycle")
+			}
+
+			// Cycle 2: pre-high arrives, is the StrictFIFO head, and admits. Only
+			// refill evaluates pre-preemptor in this cycle, which still needs
+			// the victim's quota and is deferred.
+			if err := cl.Create(ctx, high); err != nil {
+				t.Fatalf("Creating workload %s: %v", high.Name, err)
+			}
+			if err := qManager.AddOrUpdateWorkload(ctx, log, high); err != nil {
+				t.Fatalf("Queueing workload %s: %v", high.Name, err)
+			}
+			scheduler.schedule(ctx)
+			wg.Wait()
+
+			var gotHigh kueue.Workload
+			if err := cl.Get(ctx, client.ObjectKeyFromObject(high), &gotHigh); err != nil {
+				t.Fatalf("Getting workload %s: %v", high.Name, err)
+			}
+			if !workload.HasQuotaReservation(&gotHigh) {
+				t.Fatalf("Workload %s has no quota reservation after the second cycle", high.Name)
+			}
+
+			wantPreemptors := map[workload.Reference]bool{"default/pre-preemptor": true}
+			gotPreemptors := make(map[workload.Reference]bool)
+			for _, head := range qManager.Heads(ctx) {
+				gotPreemptors[workload.Key(head.Obj)] = head.IsPreemptor
+			}
+			if diff := cmp.Diff(wantPreemptors, gotPreemptors); diff != "" {
+				t.Errorf("Unexpected preemptor status of the heads after the second cycle (-want,+got):\n%s", diff)
+			}
+		})
+	}
+}
+
 // TestTryRefillStopsBeforePopping covers the stop reasons reachable without
 // popping a successor, including every entryStatus that must not start a chain.
 // BudgetExhausted must mean the budget actually bound, not merely that it was
