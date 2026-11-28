@@ -3401,6 +3401,11 @@ func TestSetDeactivationTarget(t *testing.T) {
 			message:     rejectedCheckMessage,
 			wantMessage: rejectedCheckMessage[:maxConditionMsgSize-len(" ...")] + " ...",
 		},
+		"multi-byte message is truncated on a rune boundary": {
+			// 10923 * 3 = 32769 bytes; the byte cut would split the 10922nd rune.
+			message:     strings.Repeat("€", 10923),
+			wantMessage: strings.Repeat("€", 10921) + " ...",
+		},
 	}
 
 	for name, tc := range cases {
