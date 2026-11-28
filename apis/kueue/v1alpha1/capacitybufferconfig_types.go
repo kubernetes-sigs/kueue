@@ -54,7 +54,10 @@ type CapacityBufferConfigSpec struct {
 	// timeoutSeconds is how long Kueue waits for the CapacityBuffers to reach
 	// FitsExistingCapacity before setting the AdmissionCheck to Retry, which
 	// evicts the workload and releases its quota. The timeout is measured from
-	// the creation of the CapacityBuffers.
+	// the quota reservation, so it also applies when the CapacityBuffers cannot
+	// be created. With Topology Aware Scheduling, it also limits the wait for the
+	// topology assignment after the check is Ready. That wait is measured from
+	// the time the check became Ready.
 	//
 	// If unset, Kueue waits indefinitely.
 	//
@@ -73,23 +76,25 @@ type CapacityBufferConfigSpec struct {
 
 // CapacityBufferRetryStrategy defines the backoff for requeuing a workload
 // after its CapacityBuffers did not fit existing capacity within timeoutSeconds.
+// +kubebuilder:validation:XValidation:rule="!has(self.backoffBaseSeconds) || !has(self.backoffMaxSeconds) || self.backoffBaseSeconds <= self.backoffMaxSeconds",message="backoffBaseSeconds must be less than or equal to backoffMaxSeconds"
 type CapacityBufferRetryStrategy struct {
 	// backoffBaseSeconds is the base of the exponential backoff for requeuing
 	// a workload after a timeout. The delays are about b*2^(n-1), where n is
 	// the number of retries.
 	//
-	// Defaults to 60.
+	// It must be at least 1, since Kueue retries without a limit, and at most
+	// backoffMaxSeconds. Defaults to 60.
 	// +optional
 	// +kubebuilder:default=60
-	// +kubebuilder:validation:Minimum=0
+	// +kubebuilder:validation:Minimum=1
 	BackoffBaseSeconds *int32 `json:"backoffBaseSeconds,omitempty"`
 
 	// backoffMaxSeconds is the maximum backoff.
 	//
-	// Defaults to 1800.
+	// It must be at least 1. Defaults to 1800.
 	// +optional
 	// +kubebuilder:default=1800
-	// +kubebuilder:validation:Minimum=0
+	// +kubebuilder:validation:Minimum=1
 	BackoffMaxSeconds *int32 `json:"backoffMaxSeconds,omitempty"`
 }
 

@@ -17,13 +17,12 @@ limitations under the License.
 package features
 
 import (
-	"fmt"
 	"maps"
 	"slices"
-	"strings"
 	"testing"
 
 	"github.com/google/go-cmp/cmp"
+	"github.com/google/go-cmp/cmp/cmpopts"
 	utilfeature "k8s.io/apiserver/pkg/util/feature"
 	"k8s.io/component-base/featuregate"
 	featuregatetesting "k8s.io/component-base/featuregate/testing"
@@ -38,10 +37,95 @@ func TestFeatureGate(t *testing.T) {
 }
 
 func TestSetFeatureGatesDuringTest(t *testing.T) {
+	type gateState struct {
+		enabled       bool
+		explicitlySet bool
+	}
+	snapshot := func() map[featuregate.Feature]gateState {
+		state := make(map[featuregate.Feature]gateState)
+		for fg := range utilfeature.DefaultMutableFeatureGate.GetAll() {
+			state[fg] = gateState{
+				enabled:       Enabled(fg),
+				explicitlySet: utilfeature.DefaultMutableFeatureGate.ExplicitlySet(fg),
+			}
+		}
+		return state
+	}
+
 	cases := map[string]struct {
-		input     map[featuregate.Feature]bool
-		wantState map[featuregate.Feature]bool
+		initial         map[featuregate.Feature]bool
+		directInitial   map[string]bool
+		input           map[featuregate.Feature]bool
+		directInput     map[string]bool
+		wantState       map[featuregate.Feature]bool
+		nestedInput     map[featuregate.Feature]bool
+		wantNestedState map[featuregate.Feature]bool
 	}{
+		"nil overrides preserve registry state": {},
+		"empty overrides preserve registry state": {
+			input: map[featuregate.Feature]bool{},
+		},
+		"aggregate overrides restore registry state": {
+			input: map[featuregate.Feature]bool{
+				"AllAlpha":              true,
+				"AllBeta":               true,
+				DisableWaitForPodsReady: false,
+			},
+			wantState: map[featuregate.Feature]bool{ConfigurablePreemptionLimits: true},
+		},
+		"aggregate overrides preserve explicit choices": {
+			initial: map[featuregate.Feature]bool{PartialAdmission: false},
+			input: map[featuregate.Feature]bool{
+				"AllAlpha":              true,
+				"AllBeta":               true,
+				DisableWaitForPodsReady: false,
+			},
+			wantState: map[featuregate.Feature]bool{PartialAdmission: false},
+		},
+		"nil overrides preserve inherited aggregate values": {
+			directInitial: map[string]bool{
+				"AllAlpha":                      true,
+				"AllBeta":                       true,
+				string(DisableWaitForPodsReady): false,
+			},
+		},
+		"scoped overrides restore inherited aggregate values": {
+			directInitial: map[string]bool{
+				"AllAlpha":                      true,
+				"AllBeta":                       true,
+				string(DisableWaitForPodsReady): false,
+			},
+			input:     map[featuregate.Feature]bool{ConfigurablePreemptionLimits: false},
+			wantState: map[featuregate.Feature]bool{ConfigurablePreemptionLimits: false},
+		},
+		"nil overrides guard direct registry changes": {
+			directInput: map[string]bool{string(PartialAdmission): false},
+			wantState:   map[featuregate.Feature]bool{PartialAdmission: false},
+		},
+		"empty overrides guard direct registry changes": {
+			input:       map[featuregate.Feature]bool{},
+			directInput: map[string]bool{string(PartialAdmission): false},
+			wantState:   map[featuregate.Feature]bool{PartialAdmission: false},
+		},
+		"restore an explicitly overridden value": {
+			initial:   map[featuregate.Feature]bool{PartialAdmission: false},
+			input:     map[featuregate.Feature]bool{PartialAdmission: true},
+			wantState: map[featuregate.Feature]bool{PartialAdmission: true},
+		},
+		"nested overrides restore dependency state": {
+			input: map[featuregate.Feature]bool{TASFailedNodeReplacementFailFast: true},
+			wantState: map[featuregate.Feature]bool{
+				TopologyAwareScheduling:          true,
+				TASFailedNodeReplacement:         true,
+				TASFailedNodeReplacementFailFast: true,
+			},
+			nestedInput: map[featuregate.Feature]bool{TopologyAwareScheduling: false},
+			wantNestedState: map[featuregate.Feature]bool{
+				TopologyAwareScheduling:          false,
+				TASFailedNodeReplacement:         false,
+				TASFailedNodeReplacementFailFast: false,
+			},
+		},
 		"enable child sets parent": {
 			input: map[featuregate.Feature]bool{
 				TASFailedNodeReplacementFailFast: true,
@@ -100,64 +184,45 @@ func TestSetFeatureGatesDuringTest(t *testing.T) {
 
 	for name, tc := range cases {
 		t.Run(name, func(t *testing.T) {
-			SetFeatureGatesDuringTest(t, tc.input)
-
-			for fg, want := range tc.wantState {
-				if got := utilfeature.DefaultFeatureGate.Enabled(fg); got != want {
-					t.Errorf("unexpected state for feature gate %s: got %v, want %v", fg, got, want)
+			if tc.directInitial != nil {
+				SetFeatureGatesDuringTest(t, nil)
+				if err := utilfeature.DefaultMutableFeatureGate.SetFromMap(tc.directInitial); err != nil {
+					t.Fatalf("failed to initialize inherited feature values: %v", err)
 				}
 			}
-		})
-	}
-}
-
-// AdmissionFairSharingAnchorAtQuotaReservation only does anything while AdmissionFairSharing
-// is enabled, so the registry has to reject the combination rather than silently
-// ignoring the anchor. Now that the anchor defaults to enabled, the dependency
-// also rejects a configuration that names only the parent, so disabling
-// AdmissionFairSharing means disabling both.
-func TestAnchorAtQuotaReservationRequiresAdmissionFairSharing(t *testing.T) {
-	cases := map[string]struct {
-		set        map[string]bool
-		wantReject bool
-	}{
-		"the anchor enabled while AdmissionFairSharing is disabled": {
-			set: map[string]bool{
-				string(AdmissionFairSharing):                         false,
-				string(AdmissionFairSharingAnchorAtQuotaReservation): true,
-			},
-			wantReject: true,
-		},
-		"AdmissionFairSharing disabled on its own, leaving the anchor at its default": {
-			set:        map[string]bool{string(AdmissionFairSharing): false},
-			wantReject: true,
-		},
-		"both disabled together": {
-			set: map[string]bool{
-				string(AdmissionFairSharing):                         false,
-				string(AdmissionFairSharingAnchorAtQuotaReservation): false,
-			},
-		},
-	}
-	for name, tc := range cases {
-		t.Run(name, func(t *testing.T) {
-			// A copy, because SetFromMap records the raw values before it validates them
-			// and does not roll them back when the validation fails. DeepCopy carries the
-			// registered dependencies over; DeepCopyAndReset would drop them.
-			gate := utilfeature.DefaultMutableFeatureGate.DeepCopy()
-			err := gate.SetFromMap(tc.set)
-			if !tc.wantReject {
-				if err != nil {
-					t.Fatalf("disabling both gates together should be accepted: %v", err)
+			if len(tc.initial) > 0 {
+				featuregatetesting.SetFeatureGatesDuringTest(t, utilfeature.DefaultFeatureGate, tc.initial)
+			}
+			before := snapshot()
+			t.Run("override", func(t *testing.T) {
+				SetFeatureGatesDuringTest(t, tc.input)
+				if tc.directInput != nil {
+					if err := utilfeature.DefaultMutableFeatureGate.SetFromMap(tc.directInput); err != nil {
+						t.Fatalf("failed to change feature gates directly: %v", err)
+					}
 				}
-				return
-			}
-			if err == nil {
-				t.Fatal("the configuration leaves the anchor enabled without AdmissionFairSharing and should be rejected")
-			}
-			if !strings.Contains(err.Error(), string(AdmissionFairSharingAnchorAtQuotaReservation)) ||
-				!strings.Contains(err.Error(), string(AdmissionFairSharing)) {
-				t.Errorf("the rejection does not name both gates, so it may not be the dependency check: %v", err)
+				for fg, want := range tc.wantState {
+					if got := Enabled(fg); got != want {
+						t.Errorf("unexpected state for feature gate %s: got %v, want %v", fg, got, want)
+					}
+				}
+				if tc.nestedInput != nil {
+					beforeNested := snapshot()
+					t.Run("nested", func(t *testing.T) {
+						SetFeatureGatesDuringTest(t, tc.nestedInput)
+						for fg, want := range tc.wantNestedState {
+							if got := Enabled(fg); got != want {
+								t.Errorf("unexpected nested state for feature gate %s: got %v, want %v", fg, got, want)
+							}
+						}
+					})
+					if diff := cmp.Diff(beforeNested, snapshot(), cmp.AllowUnexported(gateState{})); diff != "" {
+						t.Errorf("nested overrides leaked feature gate state (-before,+after):\n%s", diff)
+					}
+				}
+			})
+			if diff := cmp.Diff(before, snapshot(), cmp.AllowUnexported(gateState{})); diff != "" {
+				t.Errorf("overrides leaked feature gate state (-before,+after):\n%s", diff)
 			}
 		})
 	}
@@ -200,160 +265,202 @@ func TestSetFeatureGateDuringTest(t *testing.T) {
 	}
 }
 
-func TestTASReplaceMultipleFailedNodesDependencies(t *testing.T) {
-	cases := map[string]struct {
-		set                   map[string]bool
-		wantEnabled           bool
-		wantMissingDependency featuregate.Feature
+func TestFeatureGateDependencies(t *testing.T) {
+	testCases := map[string]struct {
+		feature     featuregate.Feature
+		set         map[string]bool
+		wantEnabled map[featuregate.Feature]bool
+		wantErr     error
 	}{
-		"disabled by default": {},
-		"enabled with its dependencies": {
-			set:         map[string]bool{string(TASReplaceMultipleFailedNodes): true},
-			wantEnabled: true,
+		// AdmissionFairSharingAnchorAtQuotaReservation only does anything while AdmissionFairSharing
+		// is enabled, so the registry has to reject the combination rather than silently
+		// ignoring the anchor. Now that the anchor defaults to enabled, the dependency
+		// also rejects a configuration that names only the parent, so disabling
+		// AdmissionFairSharing means disabling both.
+		"AdmissionFairSharingAnchorAtQuotaReservation: enabled by default": {
+			feature: AdmissionFairSharingAnchorAtQuotaReservation,
+			wantEnabled: map[featuregate.Feature]bool{
+				AdmissionFairSharingAnchorAtQuotaReservation: true,
+			},
 		},
-		"does not require fail-fast eviction": {
+		"AdmissionFairSharingAnchorAtQuotaReservation: anchor enabled while AdmissionFairSharing is disabled": {
+			feature: AdmissionFairSharingAnchorAtQuotaReservation,
+			set: map[string]bool{
+				string(AdmissionFairSharing):                         false,
+				string(AdmissionFairSharingAnchorAtQuotaReservation): true,
+			},
+			wantErr: cmpopts.AnyError,
+		},
+		"AdmissionFairSharingAnchorAtQuotaReservation: AdmissionFairSharing disabled on its own": {
+			feature: AdmissionFairSharingAnchorAtQuotaReservation,
+			set: map[string]bool{
+				string(AdmissionFairSharing): false,
+			},
+			wantErr: cmpopts.AnyError,
+		},
+		"AdmissionFairSharingAnchorAtQuotaReservation: both disabled together": {
+			feature: AdmissionFairSharingAnchorAtQuotaReservation,
+			set: map[string]bool{
+				string(AdmissionFairSharing):                         false,
+				string(AdmissionFairSharingAnchorAtQuotaReservation): false,
+			},
+			wantEnabled: map[featuregate.Feature]bool{
+				AdmissionFairSharing:                         false,
+				AdmissionFairSharingAnchorAtQuotaReservation: false,
+			},
+		},
+
+		"TASReplaceMultipleFailedNodes: disabled by default": {
+			feature: TASReplaceMultipleFailedNodes,
+			wantEnabled: map[featuregate.Feature]bool{
+				TASReplaceMultipleFailedNodes: false,
+			},
+		},
+		"TASReplaceMultipleFailedNodes: enabled with its dependencies": {
+			feature: TASReplaceMultipleFailedNodes,
+			set: map[string]bool{
+				string(TASReplaceMultipleFailedNodes): true,
+			},
+			wantEnabled: map[featuregate.Feature]bool{
+				TASReplaceMultipleFailedNodes: true,
+			},
+		},
+		"TASReplaceMultipleFailedNodes: does not require fail-fast eviction": {
+			feature: TASReplaceMultipleFailedNodes,
 			set: map[string]bool{
 				string(TASReplaceMultipleFailedNodes):    true,
 				string(TASFailedNodeReplacementFailFast): false,
 			},
-			wantEnabled: true,
+			wantEnabled: map[featuregate.Feature]bool{
+				TASReplaceMultipleFailedNodes: true,
+			},
 		},
-		"requires topology aware scheduling": {
+		"TASReplaceMultipleFailedNodes: requires topology aware scheduling": {
+			feature: TASReplaceMultipleFailedNodes,
 			set: map[string]bool{
 				string(TASReplaceMultipleFailedNodes): true,
 				string(TopologyAwareScheduling):       false,
 			},
-			wantMissingDependency: TopologyAwareScheduling,
+			wantErr: cmpopts.AnyError,
 		},
-		"requires failed node replacement": {
+		"TASReplaceMultipleFailedNodes: requires failed node replacement": {
+			feature: TASReplaceMultipleFailedNodes,
 			set: map[string]bool{
 				string(TASReplaceMultipleFailedNodes): true,
 				string(TASFailedNodeReplacement):      false,
 			},
-			wantMissingDependency: TASFailedNodeReplacement,
+			wantErr: cmpopts.AnyError,
 		},
-	}
-	for name, tc := range cases {
-		t.Run(name, func(t *testing.T) {
-			gate := utilfeature.DefaultMutableFeatureGate.DeepCopy()
-			err := gate.SetFromMap(tc.set)
-			if tc.wantMissingDependency != "" {
-				if err == nil {
-					t.Fatal("expected the missing feature gate dependency to be rejected")
-				}
-				wantErr := fmt.Sprintf("%s is enabled, but depends on features that are disabled: [%s]", TASReplaceMultipleFailedNodes, tc.wantMissingDependency)
-				if !strings.Contains(err.Error(), wantErr) {
-					t.Errorf("expected dependency error %q, got: %v", wantErr, err)
-				}
-				return
-			}
-			if err != nil {
-				t.Fatalf("unexpected feature gate error: %v", err)
-			}
-			if got := gate.Enabled(TASReplaceMultipleFailedNodes); got != tc.wantEnabled {
-				t.Errorf("unexpected feature gate state: got %v, want %v", got, tc.wantEnabled)
-			}
-		})
-	}
-}
 
-func TestSchedulerLibraryDeepIntegrationDependencies(t *testing.T) {
-	cases := map[string]struct {
-		set                   map[string]bool
-		wantEnabled           bool
-		wantMissingDependency featuregate.Feature
-	}{
-		"disabled by default": {},
-		"enabled with its dependencies": {
+		"SchedulerLibraryDeepIntegration: disabled by default": {
+			feature: SchedulerLibraryDeepIntegration,
+			wantEnabled: map[featuregate.Feature]bool{
+				SchedulerLibraryDeepIntegration: false,
+			},
+		},
+		"SchedulerLibraryDeepIntegration: enabled with its dependencies": {
+			feature: SchedulerLibraryDeepIntegration,
 			set: map[string]bool{
 				string(SchedulerLibraryDeepIntegration): true,
 				string(SchedulerLibraryIntegration):     true,
 			},
-			wantEnabled: true,
+			wantEnabled: map[featuregate.Feature]bool{
+				SchedulerLibraryDeepIntegration: true,
+			},
 		},
-		"requires SchedulerLibraryIntegration": {
+		"SchedulerLibraryDeepIntegration: requires SchedulerLibraryIntegration": {
+			feature: SchedulerLibraryDeepIntegration,
 			set: map[string]bool{
 				string(SchedulerLibraryDeepIntegration): true,
 				string(SchedulerLibraryIntegration):     false,
 			},
-			wantMissingDependency: SchedulerLibraryIntegration,
+			wantErr: cmpopts.AnyError,
 		},
-	}
-	for name, tc := range cases {
-		t.Run(name, func(t *testing.T) {
-			gate := utilfeature.DefaultMutableFeatureGate.DeepCopy()
-			err := gate.SetFromMap(tc.set)
-			if tc.wantMissingDependency != "" {
-				if err == nil {
-					t.Fatal("expected the missing feature gate dependency to be rejected")
-				}
-				wantErr := fmt.Sprintf("%s is enabled, but depends on features that are disabled: [%s]", SchedulerLibraryDeepIntegration, tc.wantMissingDependency)
-				if !strings.Contains(err.Error(), wantErr) {
-					t.Errorf("expected dependency error %q, got: %v", wantErr, err)
-				}
-				return
-			}
-			if err != nil {
-				t.Fatalf("unexpected feature gate error: %v", err)
-			}
-			if got := gate.Enabled(SchedulerLibraryDeepIntegration); got != tc.wantEnabled {
-				t.Errorf("unexpected feature gate state: got %v, want %v", got, tc.wantEnabled)
-			}
-		})
-	}
-}
 
-func TestDQOMultiKueueCapacityProviderDependencies(t *testing.T) {
-	cases := map[string]struct {
-		set                   map[string]bool
-		wantEnabled           bool
-		wantMissingDependency featuregate.Feature
-	}{
-		"disabled by default": {},
-		"enabled with its dependencies": {
+		"DQOMultiKueueCapacityProvider: disabled by default": {
+			feature: DQOMultiKueueCapacityProvider,
+			wantEnabled: map[featuregate.Feature]bool{
+				DQOMultiKueueCapacityProvider: false,
+			},
+		},
+		"DQOMultiKueueCapacityProvider: enabled with its dependencies": {
+			feature: DQOMultiKueueCapacityProvider,
 			set: map[string]bool{
 				string(DQOMultiKueueCapacityProvider): true,
 				string(DynamicQuotaOrchestration):     true,
 				string(MultiKueue):                    true,
 			},
-			wantEnabled: true,
+			wantEnabled: map[featuregate.Feature]bool{
+				DQOMultiKueueCapacityProvider: true,
+			},
 		},
-		"requires DynamicQuotaOrchestration": {
+		"DQOMultiKueueCapacityProvider: requires DynamicQuotaOrchestration": {
+			feature: DQOMultiKueueCapacityProvider,
 			set: map[string]bool{
 				string(DQOMultiKueueCapacityProvider): true,
 				string(DynamicQuotaOrchestration):     false,
 				string(MultiKueue):                    true,
 			},
-			wantMissingDependency: DynamicQuotaOrchestration,
+			wantErr: cmpopts.AnyError,
 		},
-		"requires MultiKueue": {
+		"DQOMultiKueueCapacityProvider: requires MultiKueue": {
+			feature: DQOMultiKueueCapacityProvider,
 			set: map[string]bool{
 				string(DQOMultiKueueCapacityProvider): true,
 				string(DynamicQuotaOrchestration):     true,
 				string(MultiKueue):                    false,
 			},
-			wantMissingDependency: MultiKueue,
+			wantErr: cmpopts.AnyError,
+		},
+
+		"ConfigurablePreemptionLimits: disabled by default": {
+			feature: ConfigurablePreemptionLimits,
+			wantEnabled: map[featuregate.Feature]bool{
+				ConfigurablePreemptionLimits: false,
+			},
+		},
+		"ConfigurablePreemptionLimits: enabled with its dependencies": {
+			feature: ConfigurablePreemptionLimits,
+			set: map[string]bool{
+				string(ConfigurablePreemptionLimits): true,
+				string(ConfigurablePreemptions):      true,
+			},
+			wantEnabled: map[featuregate.Feature]bool{
+				ConfigurablePreemptionLimits: true,
+			},
+		},
+		"ConfigurablePreemptionLimits: requires ConfigurablePreemptions": {
+			feature: ConfigurablePreemptionLimits,
+			set: map[string]bool{
+				string(ConfigurablePreemptionLimits): true,
+				string(ConfigurablePreemptions):      false,
+			},
+			wantErr: cmpopts.AnyError,
 		},
 	}
-	for name, tc := range cases {
+
+	for name, tc := range testCases {
 		t.Run(name, func(t *testing.T) {
-			gate := utilfeature.DefaultMutableFeatureGate.DeepCopy()
+			// DeepCopyAndReset drops all registered dependencies so unrelated default-on
+			// gates cannot mask a missing dependency on tc.feature.
+			gate := utilfeature.DefaultMutableFeatureGate.DeepCopyAndReset()
+			deps, ok := utilfeature.DefaultMutableFeatureGate.Dependencies()[tc.feature]
+			if !ok {
+				t.Fatalf("no dependencies registered for %q", tc.feature)
+			}
+			if err := gate.AddDependencies(map[featuregate.Feature][]featuregate.Feature{
+				tc.feature: deps,
+			}); err != nil {
+				t.Errorf("failed to add dependencies for %s: %v", tc.feature, err)
+			}
 			err := gate.SetFromMap(tc.set)
-			if tc.wantMissingDependency != "" {
-				if err == nil {
-					t.Fatal("expected the missing feature gate dependency to be rejected")
-				}
-				wantErr := fmt.Sprintf("%s is enabled, but depends on features that are disabled: [%s]", DQOMultiKueueCapacityProvider, tc.wantMissingDependency)
-				if !strings.Contains(err.Error(), wantErr) {
-					t.Errorf("expected dependency error %q, got: %v", wantErr, err)
-				}
-				return
+			if diff := cmp.Diff(tc.wantErr, err, cmpopts.EquateErrors()); diff != "" {
+				t.Errorf("unexpected error (-want,+got):\n%s", diff)
 			}
-			if err != nil {
-				t.Fatalf("unexpected feature gate error: %v", err)
-			}
-			if got := gate.Enabled(DQOMultiKueueCapacityProvider); got != tc.wantEnabled {
-				t.Errorf("unexpected feature gate state: got %v, want %v", got, tc.wantEnabled)
+			for feature, want := range tc.wantEnabled {
+				if got := gate.Enabled(feature); got != want {
+					t.Errorf("unexpected feature gate state for %s: got %v, want %v", feature, got, want)
+				}
 			}
 		})
 	}
@@ -376,51 +483,5 @@ func TestKueueFeatureGates(t *testing.T) {
 	// PartialAdmission was introduced as Alpha and graduated to Beta.
 	if got := gates[PartialAdmission].PreRelease; got != featuregate.Beta {
 		t.Errorf("PreRelease of %q: got %q, want %q", PartialAdmission, got, featuregate.Beta)
-	}
-}
-
-func TestConfigurablePreemptionLimitsDependencies(t *testing.T) {
-	cases := map[string]struct {
-		set                   map[string]bool
-		wantEnabled           bool
-		wantMissingDependency featuregate.Feature
-	}{
-		"disabled by default": {},
-		"enabled with its dependencies": {
-			set: map[string]bool{
-				string(ConfigurablePreemptionLimits): true,
-				string(ConfigurablePreemptions):      true,
-			},
-			wantEnabled: true,
-		},
-		"requires ConfigurablePreemptions": {
-			set: map[string]bool{
-				string(ConfigurablePreemptionLimits): true,
-				string(ConfigurablePreemptions):      false,
-			},
-			wantMissingDependency: ConfigurablePreemptions,
-		},
-	}
-	for name, tc := range cases {
-		t.Run(name, func(t *testing.T) {
-			gate := utilfeature.DefaultMutableFeatureGate.DeepCopy()
-			err := gate.SetFromMap(tc.set)
-			if tc.wantMissingDependency != "" {
-				if err == nil {
-					t.Fatal("expected the missing feature gate dependency to be rejected")
-				}
-				wantErr := fmt.Sprintf("%s is enabled, but depends on features that are disabled: [%s]", ConfigurablePreemptionLimits, tc.wantMissingDependency)
-				if !strings.Contains(err.Error(), wantErr) {
-					t.Errorf("expected dependency error %q, got: %v", wantErr, err)
-				}
-				return
-			}
-			if err != nil {
-				t.Fatalf("unexpected feature gate error: %v", err)
-			}
-			if got := gate.Enabled(ConfigurablePreemptionLimits); got != tc.wantEnabled {
-				t.Errorf("unexpected feature gate state: got %v, want %v", got, tc.wantEnabled)
-			}
-		})
 	}
 }

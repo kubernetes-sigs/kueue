@@ -112,6 +112,9 @@ func fakeClientBuilder(ctx context.Context) func(context.Context, *clientConfig,
 				if strings.Contains(string(kubeconfig), "nowatch") {
 					return nil, errCannotWatch
 				}
+				if _, isJobList := obj.(*batchv1.JobList); isJobList && strings.Contains(string(kubeconfig), "nojobwatch") {
+					return nil, errCannotWatch
+				}
 				return client.Watch(ctx, obj, opts...)
 			},
 		})
@@ -450,6 +453,29 @@ func TestUpdateConfig(t *testing.T) {
 			wantRequeueAfter: 20 * time.Second,
 			wantCancelCalled: 1,
 		},
+		"update client config, no watch for the job kind": {
+			reconcileFor: "worker1",
+			clusters: []kueue.MultiKueueCluster{
+				*utiltestingapi.MakeMultiKueueCluster("worker1").
+					KubeConfig(kueue.SecretLocationType, "worker1").
+					Generation(1).
+					Obj(),
+			},
+			secrets: []corev1.Secret{
+				makeTestSecret("worker1", testKubeconfig("nojobwatch")),
+			},
+			wantRemoteClients: map[string]*remoteClient{
+				"worker1": setReconnectState(newTestClient(ctx, []byte(testKubeconfig("nojobwatch")), nil, nil), 1),
+			},
+			wantClusters: []kueue.MultiKueueCluster{
+				*utiltestingapi.MakeMultiKueueCluster("worker1").
+					KubeConfig(kueue.SecretLocationType, "worker1").
+					Active(metav1.ConditionFalse, "ClientConnectionFailed", "establishing watcher for batch/v1, Kind=Job: client cannot watch; connection attempts: 1", 1).
+					Generation(1).
+					Obj(),
+			},
+			wantRequeueAfter: 5 * time.Second,
+		},
 		"failed attempts are set to 0 on successful connection": {
 			reconcileFor: "worker1",
 			clusters: []kueue.MultiKueueCluster{
@@ -523,7 +549,29 @@ func TestUpdateConfig(t *testing.T) {
 					Generation(1).
 					Obj(),
 			},
+			wantRemoteClients: map[string]*remoteClient{
+				"worker1": {},
+			},
 			wantErr: fmt.Errorf("failed to load client config, reason: InsecureKubeConfig, error: %w", errors.New("tokenFile is not allowed")),
+		},
+		"missing kubeconfig secret": {
+			reconcileFor: "worker1",
+			clusters: []kueue.MultiKueueCluster{
+				*utiltestingapi.MakeMultiKueueCluster("worker1").
+					KubeConfig(kueue.SecretLocationType, "worker1").
+					Generation(1).
+					Obj(),
+			},
+			wantClusters: []kueue.MultiKueueCluster{
+				*utiltestingapi.MakeMultiKueueCluster("worker1").
+					KubeConfig(kueue.SecretLocationType, "worker1").
+					Active(metav1.ConditionFalse, "BadKubeConfig", `load client config failed: secrets "worker1" not found`, 1).
+					Generation(1).
+					Obj(),
+			},
+			wantRemoteClients: map[string]*remoteClient{
+				"worker1": {},
+			},
 		},
 		"remove client with invalid kubeconfig": {
 			reconcileFor: "worker1",
@@ -606,6 +654,9 @@ func TestUpdateConfig(t *testing.T) {
 					Generation(1).
 					Obj(),
 			},
+			wantRemoteClients: map[string]*remoteClient{
+				"worker1": {},
+			},
 			wantErr: fmt.Errorf("failed to load client config, reason: BadClusterProfile, error: %w", errors.New("unsupported access provider")),
 		},
 		"cluster profile not found": {
@@ -630,6 +681,9 @@ func TestUpdateConfig(t *testing.T) {
 					Generation(1).
 					Obj(),
 			},
+			wantRemoteClients: map[string]*remoteClient{
+				"worker1": {},
+			},
 			wantErr: nil,
 		},
 		"cluster profile feature gate disabled": {
@@ -651,6 +705,9 @@ func TestUpdateConfig(t *testing.T) {
 					Active(metav1.ConditionFalse, "MultiKueueClusterProfileFeatureDisabled", "load client config failed: MultiKueueClusterProfile feature gate is disabled", 1).
 					Generation(1).
 					Obj(),
+			},
+			wantRemoteClients: map[string]*remoteClient{
+				"worker1": {},
 			},
 			wantErr: fmt.Errorf("failed to load client config, reason: MultiKueueClusterProfileFeatureDisabled, error: %w", errors.New("MultiKueueClusterProfile feature gate is disabled")),
 		},
@@ -677,6 +734,9 @@ func TestUpdateConfig(t *testing.T) {
 					Active(metav1.ConditionFalse, "BadClusterProfile", "load client config failed: the ClusterProfile API is not served", 1).
 					Generation(1).
 					Obj(),
+			},
+			wantRemoteClients: map[string]*remoteClient{
+				"worker1": {},
 			},
 			wantErr: fmt.Errorf("failed to load client config, reason: BadClusterProfile, error: %w", errors.New("the ClusterProfile API is not served")),
 		},
@@ -731,6 +791,9 @@ func TestUpdateConfig(t *testing.T) {
 					Active(metav1.ConditionFalse, "BadRestConfig", "load client config failed: bearerTokenFile is not allowed", 1).
 					Generation(1).
 					Obj(),
+			},
+			wantRemoteClients: map[string]*remoteClient{
+				"invalid": {},
 			},
 			wantErr: fmt.Errorf("failed to load client config, reason: BadRestConfig, error: %w", errors.New("bearerTokenFile is not allowed")),
 		},

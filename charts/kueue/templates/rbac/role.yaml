@@ -185,6 +185,13 @@ rules:
       - update
       - watch
   - apiGroups:
+      - autoscaling.x-k8s.io
+    resources:
+      - provisioningrequests/finalizers
+    verbs:
+      - get
+      - update
+  - apiGroups:
       - batch
     resources:
       - jobs
@@ -334,6 +341,7 @@ rules:
       - dynamicquotaorchestrators/status
       - localqueues/status
       - multikueueclusters/status
+      - preemptionlimits/status
       - workloads/status
     verbs:
       - get
@@ -351,6 +359,7 @@ rules:
       - multikueueclusters
       - multikueueconfigs
       - preemptionconfigs
+      - preemptionlimits
       - provisioningrequestconfigs
       - workloadpriorityclasses
     verbs:
@@ -456,6 +465,13 @@ rules:
       - patch
       - update
       - watch
+  - apiGroups:
+      - sparkoperator.k8s.io
+    resources:
+      - sparkapplications/finalizers
+    verbs:
+      - get
+      - update
   - apiGroups:
       - trainer.kubeflow.org
     resources:

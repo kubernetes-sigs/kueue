@@ -245,7 +245,10 @@ the workload is considered ready.</p>
    <p>timeoutSeconds is how long Kueue waits for the CapacityBuffers to reach
 FitsExistingCapacity before setting the AdmissionCheck to Retry, which
 evicts the workload and releases its quota. The timeout is measured from
-the creation of the CapacityBuffers.</p>
+the quota reservation, so it also applies when the CapacityBuffers cannot
+be created. With Topology Aware Scheduling, it also limits the wait for the
+topology assignment after the check is Ready. That wait is measured from
+the time the check became Ready.</p>
 <p>If unset, Kueue waits indefinitely.</p>
 </td>
 </tr>
@@ -285,7 +288,8 @@ after its CapacityBuffers did not fit existing capacity within timeoutSeconds.</
    <p>backoffBaseSeconds is the base of the exponential backoff for requeuing
 a workload after a timeout. The delays are about b*2^(n-1), where n is
 the number of retries.</p>
-<p>Defaults to 60.</p>
+<p>It must be at least 1, since Kueue retries without a limit, and at most
+backoffMaxSeconds. Defaults to 60.</p>
 </td>
 </tr>
 <tr><td><code>backoffMaxSeconds</code><br/>
@@ -293,7 +297,7 @@ the number of retries.</p>
 </td>
 <td>
    <p>backoffMaxSeconds is the maximum backoff.</p>
-<p>Defaults to 1800.</p>
+<p>It must be at least 1. Defaults to 1800.</p>
 </td>
 </tr>
 </tbody>

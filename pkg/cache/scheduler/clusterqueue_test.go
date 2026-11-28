@@ -21,11 +21,15 @@ import (
 	"time"
 
 	"github.com/google/go-cmp/cmp"
+	"github.com/google/go-cmp/cmp/cmpopts"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/util/sets"
 	"k8s.io/component-base/featuregate"
 
+	kueuealpha "sigs.k8s.io/kueue/apis/kueue/v1alpha1"
 	kueue "sigs.k8s.io/kueue/apis/kueue/v1beta2"
+	"sigs.k8s.io/kueue/pkg/cache/scheduler/was"
 	tasindexer "sigs.k8s.io/kueue/pkg/controller/tas/indexer"
 	"sigs.k8s.io/kueue/pkg/features"
 	"sigs.k8s.io/kueue/pkg/metrics"
@@ -41,43 +45,38 @@ func TestClusterQueueUpdateWithFlavors(t *testing.T) {
 		ResourceGroup(*utiltestingapi.MakeFlavorQuotas("x86").Resource("cpu", "5").Obj()).
 		Obj()
 
-	testcases := []struct {
-		name       string
+	testCases := map[string]struct {
 		curStatus  metrics.ClusterQueueStatus
 		flavors    map[kueue.ResourceFlavorReference]*kueue.ResourceFlavor
 		wantStatus metrics.ClusterQueueStatus
 	}{
-		{
-			name:      "Pending clusterQueue updated existent flavors",
+		"Pending clusterQueue updated existent flavors": {
 			curStatus: pending,
 			flavors: map[kueue.ResourceFlavorReference]*kueue.ResourceFlavor{
 				kueue.ResourceFlavorReference(rf.Name): rf,
 			},
 			wantStatus: active,
 		},
-		{
-			name:       "Active clusterQueue updated with not found flavors",
+		"Active clusterQueue updated with not found flavors": {
 			curStatus:  active,
 			flavors:    map[kueue.ResourceFlavorReference]*kueue.ResourceFlavor{},
 			wantStatus: pending,
 		},
-		{
-			name:      "Terminating clusterQueue updated with existent flavors",
+		"Terminating clusterQueue updated with existent flavors": {
 			curStatus: terminating,
 			flavors: map[kueue.ResourceFlavorReference]*kueue.ResourceFlavor{
 				kueue.ResourceFlavorReference(rf.Name): rf,
 			},
 			wantStatus: terminating,
 		},
-		{
-			name:       "Terminating clusterQueue updated with not found flavors",
+		"Terminating clusterQueue updated with not found flavors": {
 			curStatus:  terminating,
 			wantStatus: terminating,
 		},
 	}
 
-	for _, tc := range testcases {
-		t.Run(tc.name, func(t *testing.T) {
+	for name, tc := range testCases {
+		t.Run(name, func(t *testing.T) {
 			_, log := utiltesting.ContextWithLog(t)
 			cache := New(utiltesting.NewFakeClient())
 			cq, err := cache.newClusterQueue(log, cq)
@@ -130,27 +129,24 @@ func TestClusterQueueUpdate(t *testing.T) {
 				*utiltestingapi.MakeFlavorQuotas("spot").
 					Resource(corev1.ResourceCPU, "100", "0").Obj(),
 			).Obj()
-	cases := []struct {
-		name                              string
+	cases := map[string]struct {
 		cq                                *kueue.ClusterQueue
 		newcq                             *kueue.ClusterQueue
 		wantAllocatableResourceGeneration int64
 	}{
-		{
-			name:                              "RGs not change",
+		"RGs not change": {
 			cq:                                &clusterQueue,
 			newcq:                             clusterQueue.DeepCopy(),
 			wantAllocatableResourceGeneration: 1,
 		},
-		{
-			name:                              "RGs changed",
+		"RGs changed": {
 			cq:                                &clusterQueue,
 			newcq:                             newClusterQueue,
 			wantAllocatableResourceGeneration: 2,
 		},
 	}
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
 			ctx, log := utiltesting.ContextWithLog(t)
 			clientBuilder := utiltesting.NewClientBuilder().
 				WithObjects(
@@ -194,8 +190,7 @@ func TestClusterQueueUpdateWithAdmissionCheck(t *testing.T) {
 			*utiltestingapi.MakeAdmissionCheckStrategyRule("check3").Obj()).
 		Obj()
 
-	testcases := []struct {
-		name            string
+	testCases := map[string]struct {
 		cq              *kueue.ClusterQueue
 		cqStatus        metrics.ClusterQueueStatus
 		admissionChecks map[kueue.AdmissionCheckReference]AdmissionCheck
@@ -203,8 +198,7 @@ func TestClusterQueueUpdateWithAdmissionCheck(t *testing.T) {
 		wantReason      string
 		wantMessage     string
 	}{
-		{
-			name:     "Pending clusterQueue updated valid AC list",
+		"Pending clusterQueue updated valid AC list": {
 			cq:       cqWithAC,
 			cqStatus: pending,
 			admissionChecks: map[kueue.AdmissionCheckReference]AdmissionCheck{
@@ -225,8 +219,7 @@ func TestClusterQueueUpdateWithAdmissionCheck(t *testing.T) {
 			wantReason:  "Ready",
 			wantMessage: "Can admit new workloads",
 		},
-		{
-			name:     "Pending clusterQueue with an AC strategy updated valid AC list",
+		"Pending clusterQueue with an AC strategy updated valid AC list": {
 			cq:       cqWithACStrategy,
 			cqStatus: pending,
 			admissionChecks: map[kueue.AdmissionCheckReference]AdmissionCheck{
@@ -247,8 +240,7 @@ func TestClusterQueueUpdateWithAdmissionCheck(t *testing.T) {
 			wantReason:  "Ready",
 			wantMessage: "Can admit new workloads",
 		},
-		{
-			name:     "Active clusterQueue updated with not found AC",
+		"Active clusterQueue updated with not found AC": {
 			cq:       cqWithAC,
 			cqStatus: active,
 			admissionChecks: map[kueue.AdmissionCheckReference]AdmissionCheck{
@@ -265,8 +257,7 @@ func TestClusterQueueUpdateWithAdmissionCheck(t *testing.T) {
 			wantReason:  "AdmissionCheckNotFound",
 			wantMessage: "Can't admit new workloads: references missing AdmissionCheck(s): check3.",
 		},
-		{
-			name:     "Active clusterQueue with an AC strategy updated with not found AC",
+		"Active clusterQueue with an AC strategy updated with not found AC": {
 			cq:       cqWithACStrategy,
 			cqStatus: active,
 			admissionChecks: map[kueue.AdmissionCheckReference]AdmissionCheck{
@@ -283,8 +274,7 @@ func TestClusterQueueUpdateWithAdmissionCheck(t *testing.T) {
 			wantReason:  "AdmissionCheckNotFound",
 			wantMessage: "Can't admit new workloads: references missing AdmissionCheck(s): check3.",
 		},
-		{
-			name:     "Active clusterQueue updated with inactive AC",
+		"Active clusterQueue updated with inactive AC": {
 			cq:       cqWithAC,
 			cqStatus: active,
 			admissionChecks: map[kueue.AdmissionCheckReference]AdmissionCheck{
@@ -305,8 +295,7 @@ func TestClusterQueueUpdateWithAdmissionCheck(t *testing.T) {
 			wantReason:  "AdmissionCheckInactive",
 			wantMessage: "Can't admit new workloads: references inactive AdmissionCheck(s): check3.",
 		},
-		{
-			name:     "Active clusterQueue with an AC strategy updated with inactive AC",
+		"Active clusterQueue with an AC strategy updated with inactive AC": {
 			cq:       cqWithACStrategy,
 			cqStatus: active,
 			admissionChecks: map[kueue.AdmissionCheckReference]AdmissionCheck{
@@ -327,8 +316,7 @@ func TestClusterQueueUpdateWithAdmissionCheck(t *testing.T) {
 			wantReason:  "AdmissionCheckInactive",
 			wantMessage: "Can't admit new workloads: references inactive AdmissionCheck(s): check3.",
 		},
-		{
-			name:     "Active clusterQueue with an MultiKueue AC strategy updated with duplicate single instance AC Controller",
+		"Active clusterQueue with an MultiKueue AC strategy updated with duplicate single instance AC Controller": {
 			cq:       cqWithACStrategy,
 			cqStatus: active,
 			admissionChecks: map[kueue.AdmissionCheckReference]AdmissionCheck{
@@ -349,8 +337,7 @@ func TestClusterQueueUpdateWithAdmissionCheck(t *testing.T) {
 			wantReason:  kueue.ClusterQueueActiveReasonMultipleMultiKueueAdmissionChecks,
 			wantMessage: `Can't admit new workloads: Cannot use multiple MultiKueue AdmissionChecks on the same ClusterQueue, found: check1,check3.`,
 		},
-		{
-			name:     "Active clusterQueue with both MultiKueue and ProvisioningRequest ACs",
+		"Active clusterQueue with both MultiKueue and ProvisioningRequest ACs": {
 			cq:       cqWithAC,
 			cqStatus: active,
 			admissionChecks: map[kueue.AdmissionCheckReference]AdmissionCheck{
@@ -371,8 +358,28 @@ func TestClusterQueueUpdateWithAdmissionCheck(t *testing.T) {
 			wantReason:  kueue.ClusterQueueActiveReasonMultiKueueWithProvisioningRequest,
 			wantMessage: `Can't admit new workloads: Cannot use both MultiKueue and ProvisioningRequest AdmissionChecks together, found: check1, check3.`,
 		},
-		{
-			name:     "Terminating clusterQueue updated with valid AC list",
+		"Active clusterQueue with both MultiKueue and CapacityBuffer ACs stays active": {
+			cq:       cqWithAC,
+			cqStatus: active,
+			admissionChecks: map[kueue.AdmissionCheckReference]AdmissionCheck{
+				"check1": {
+					Active:     true,
+					Controller: kueue.MultiKueueControllerName,
+				},
+				"check2": {
+					Active:     true,
+					Controller: "controller2",
+				},
+				"check3": {
+					Active:     true,
+					Controller: kueuealpha.CapacityBufferControllerName,
+				},
+			},
+			wantStatus:  active,
+			wantReason:  "Ready",
+			wantMessage: "Can admit new workloads",
+		},
+		"Terminating clusterQueue updated with valid AC list": {
 			cq:       cqWithAC,
 			cqStatus: terminating,
 			admissionChecks: map[kueue.AdmissionCheckReference]AdmissionCheck{
@@ -393,8 +400,7 @@ func TestClusterQueueUpdateWithAdmissionCheck(t *testing.T) {
 			wantReason:  "Terminating",
 			wantMessage: "Can't admit new workloads; clusterQueue is terminating",
 		},
-		{
-			name:     "Terminating clusterQueue with an AC strategy updated with valid AC list",
+		"Terminating clusterQueue with an AC strategy updated with valid AC list": {
 			cq:       cqWithACStrategy,
 			cqStatus: terminating,
 			admissionChecks: map[kueue.AdmissionCheckReference]AdmissionCheck{
@@ -415,8 +421,7 @@ func TestClusterQueueUpdateWithAdmissionCheck(t *testing.T) {
 			wantReason:  "Terminating",
 			wantMessage: "Can't admit new workloads; clusterQueue is terminating",
 		},
-		{
-			name:     "Terminating clusterQueue updated with not found AC",
+		"Terminating clusterQueue updated with not found AC": {
 			cq:       cqWithAC,
 			cqStatus: terminating,
 			admissionChecks: map[kueue.AdmissionCheckReference]AdmissionCheck{
@@ -433,8 +438,7 @@ func TestClusterQueueUpdateWithAdmissionCheck(t *testing.T) {
 			wantReason:  "Terminating",
 			wantMessage: "Can't admit new workloads; clusterQueue is terminating",
 		},
-		{
-			name:     "Terminating clusterQueue with an AC strategy updated with not found AC",
+		"Terminating clusterQueue with an AC strategy updated with not found AC": {
 			cq:       cqWithACStrategy,
 			cqStatus: terminating,
 			admissionChecks: map[kueue.AdmissionCheckReference]AdmissionCheck{
@@ -451,8 +455,7 @@ func TestClusterQueueUpdateWithAdmissionCheck(t *testing.T) {
 			wantReason:  "Terminating",
 			wantMessage: "Can't admit new workloads; clusterQueue is terminating",
 		},
-		{
-			name:     "Active clusterQueue with an AC strategy updated",
+		"Active clusterQueue with an AC strategy updated": {
 			cq:       cqWithACStrategy,
 			cqStatus: active,
 			admissionChecks: map[kueue.AdmissionCheckReference]AdmissionCheck{
@@ -475,8 +478,8 @@ func TestClusterQueueUpdateWithAdmissionCheck(t *testing.T) {
 		},
 	}
 
-	for _, tc := range testcases {
-		t.Run(tc.name, func(t *testing.T) {
+	for name, tc := range testCases {
+		t.Run(name, func(t *testing.T) {
 			_, log := utiltesting.ContextWithLog(t)
 			cache := New(utiltesting.NewFakeClient())
 			cq, err := cache.newClusterQueue(log, tc.cq)
@@ -511,9 +514,121 @@ func TestClusterQueueUpdateWithAdmissionCheck(t *testing.T) {
 	}
 }
 
+func TestClusterQueueFlavorsWithProvReqAdmissionCheck(t *testing.T) {
+	checks := map[kueue.AdmissionCheckReference]AdmissionCheck{
+		"prov-check":   {Active: true, Controller: kueue.ProvisioningRequestControllerName},
+		"buffer-check": {Active: true, Controller: kueuealpha.CapacityBufferControllerName},
+		"custom-check": {Active: true, Controller: "custom-controller"},
+	}
+	resourceGroup := *utiltestingapi.MakeFlavorQuotas("tas").Resource(corev1.ResourceCPU, "10").Obj()
+	otherFlavor := *utiltestingapi.MakeFlavorQuotas("other").Resource(corev1.ResourceCPU, "10").Obj()
+
+	testCases := map[string]struct {
+		rules []kueue.AdmissionCheckStrategyRule
+		// disableCapacityBuffer turns off the CapacityBufferACC feature gate.
+		disableCapacityBuffer bool
+		// disableTAS turns off the TopologyAwareScheduling feature gate.
+		disableTAS bool
+		// disableCapacityBufferAfterUpdate turns off the CapacityBufferACC feature
+		// gate after the ClusterQueue tracked its checks, so that only the gate
+		// check of the topology delay can drop the CapacityBuffer flavors.
+		disableCapacityBufferAfterUpdate bool
+		// wantTracked are the CapacityBuffer checks the ClusterQueue tracks.
+		wantTracked []kueue.AdmissionCheckReference
+		want        sets.Set[kueue.ResourceFlavorReference]
+	}{
+		"CapacityBuffer check on all flavors": {
+			rules: []kueue.AdmissionCheckStrategyRule{
+				*utiltestingapi.MakeAdmissionCheckStrategyRule("buffer-check").Obj(),
+			},
+			wantTracked: []kueue.AdmissionCheckReference{"buffer-check"},
+			want:        sets.New[kueue.ResourceFlavorReference]("tas", "other"),
+		},
+		"CapacityBuffer check on one flavor": {
+			rules: []kueue.AdmissionCheckStrategyRule{
+				*utiltestingapi.MakeAdmissionCheckStrategyRule("buffer-check", "tas").Obj(),
+			},
+			wantTracked: []kueue.AdmissionCheckReference{"buffer-check"},
+			want:        sets.New[kueue.ResourceFlavorReference]("tas"),
+		},
+		"ProvisioningRequest and CapacityBuffer checks on different flavors": {
+			rules: []kueue.AdmissionCheckStrategyRule{
+				*utiltestingapi.MakeAdmissionCheckStrategyRule("prov-check", "other").Obj(),
+				*utiltestingapi.MakeAdmissionCheckStrategyRule("buffer-check", "tas").Obj(),
+			},
+			wantTracked: []kueue.AdmissionCheckReference{"buffer-check"},
+			want:        sets.New[kueue.ResourceFlavorReference]("tas", "other"),
+		},
+		"CapacityBuffer check does not delay the topology assignment when CapacityBufferACC is disabled": {
+			rules: []kueue.AdmissionCheckStrategyRule{
+				*utiltestingapi.MakeAdmissionCheckStrategyRule("buffer-check").Obj(),
+			},
+			disableCapacityBuffer: true,
+			want:                  sets.New[kueue.ResourceFlavorReference](),
+		},
+		"ProvisioningRequest check delays the topology assignment when CapacityBufferACC is disabled": {
+			rules: []kueue.AdmissionCheckStrategyRule{
+				*utiltestingapi.MakeAdmissionCheckStrategyRule("prov-check", "other").Obj(),
+				*utiltestingapi.MakeAdmissionCheckStrategyRule("buffer-check", "tas").Obj(),
+			},
+			disableCapacityBuffer: true,
+			want:                  sets.New[kueue.ResourceFlavorReference]("other"),
+		},
+		"CapacityBuffer check does not delay the topology assignment when TopologyAwareScheduling is disabled": {
+			rules: []kueue.AdmissionCheckStrategyRule{
+				*utiltestingapi.MakeAdmissionCheckStrategyRule("prov-check", "other").Obj(),
+				*utiltestingapi.MakeAdmissionCheckStrategyRule("buffer-check", "tas").Obj(),
+			},
+			disableTAS:  true,
+			wantTracked: []kueue.AdmissionCheckReference{"buffer-check"},
+			want:        sets.New[kueue.ResourceFlavorReference]("other"),
+		},
+		"CapacityBuffer check does not delay the topology assignment when CapacityBufferACC is disabled after the check was tracked": {
+			rules: []kueue.AdmissionCheckStrategyRule{
+				*utiltestingapi.MakeAdmissionCheckStrategyRule("buffer-check").Obj(),
+			},
+			disableCapacityBufferAfterUpdate: true,
+			wantTracked:                      []kueue.AdmissionCheckReference{"buffer-check"},
+			want:                             sets.New[kueue.ResourceFlavorReference](),
+		},
+		"custom check does not delay the topology assignment": {
+			rules: []kueue.AdmissionCheckStrategyRule{
+				*utiltestingapi.MakeAdmissionCheckStrategyRule("custom-check").Obj(),
+			},
+			want: sets.New[kueue.ResourceFlavorReference](),
+		},
+	}
+
+	for name, tc := range testCases {
+		t.Run(name, func(t *testing.T) {
+			features.SetFeatureGateDuringTest(t, features.CapacityBufferACC, !tc.disableCapacityBuffer)
+			features.SetFeatureGateDuringTest(t, features.TopologyAwareScheduling, !tc.disableTAS)
+			_, log := utiltesting.ContextWithLog(t)
+			cache := New(utiltesting.NewFakeClient())
+			cq, err := cache.newClusterQueue(log, utiltestingapi.MakeClusterQueue("cq").
+				ResourceGroup(resourceGroup, otherFlavor).
+				AdmissionCheckStrategy(tc.rules...).
+				Obj())
+			if err != nil {
+				t.Fatalf("failed to create clusterQueue: %v", err)
+			}
+			cq.updateWithAdmissionChecks(log, checks)
+
+			if diff := cmp.Diff(tc.wantTracked, cq.capacityBufferAdmissionChecks, cmpopts.EquateEmpty()); diff != "" {
+				t.Errorf("Unexpected tracked CapacityBuffer checks (-want,+got):\n%s", diff)
+			}
+			if tc.disableCapacityBufferAfterUpdate {
+				features.SetFeatureGateDuringTest(t, features.CapacityBufferACC, false)
+			}
+			if diff := cmp.Diff(tc.want, cq.flavorsWithProvReqAdmissionCheck()); diff != "" {
+				t.Errorf("Unexpected flavors (-want,+got):\n%s", diff)
+			}
+		})
+	}
+}
+
 func TestClusterQueueReadinessWithTAS(t *testing.T) {
-	cases := []struct {
-		name         string
+	cases := map[string]struct {
 		featureGates map[featuregate.Feature]bool
 		skipTopology bool
 		cq           *kueue.ClusterQueue
@@ -522,8 +637,7 @@ func TestClusterQueueReadinessWithTAS(t *testing.T) {
 		wantReason   string
 		wantMessage  string
 	}{
-		{
-			name: "TAS CQ goes active state",
+		"TAS CQ goes active state": {
 			cq: utiltestingapi.MakeClusterQueue("cq").
 				ResourceGroup(
 					*utiltestingapi.MakeFlavorQuotas("tas-flavor").
@@ -533,8 +647,7 @@ func TestClusterQueueReadinessWithTAS(t *testing.T) {
 			wantReason:  "Ready",
 			wantMessage: "Can admit new workloads",
 		},
-		{
-			name: "TAS do not support Cohorts",
+		"TAS do not support Cohorts": {
 			cq: utiltestingapi.MakeClusterQueue("cq").
 				ResourceGroup(
 					*utiltestingapi.MakeFlavorQuotas("tas-flavor").
@@ -550,8 +663,7 @@ func TestClusterQueueReadinessWithTAS(t *testing.T) {
 			wantReason:  kueue.ClusterQueueActiveReasonReady,
 			wantMessage: "Can admit new workloads",
 		},
-		{
-			name: "TAS do not support Preemption",
+		"TAS do not support Preemption": {
 			cq: utiltestingapi.MakeClusterQueue("cq").
 				ResourceGroup(
 					*utiltestingapi.MakeFlavorQuotas("tas-flavor").
@@ -574,8 +686,7 @@ func TestClusterQueueReadinessWithTAS(t *testing.T) {
 			wantReason:  kueue.ClusterQueueActiveReasonReady,
 			wantMessage: "Can admit new workloads",
 		},
-		{
-			name: "TAS supports MultiKueue AdmissionCheck",
+		"TAS supports MultiKueue AdmissionCheck": {
 			cq: utiltestingapi.MakeClusterQueue("cq").
 				ResourceGroup(
 					*utiltestingapi.MakeFlavorQuotas("tas-flavor").
@@ -591,8 +702,7 @@ func TestClusterQueueReadinessWithTAS(t *testing.T) {
 			wantReason:  kueue.ClusterQueueActiveReasonReady,
 			wantMessage: "Can admit new workloads",
 		},
-		{
-			name:         "Referenced TAS flavor without topology",
+		"Referenced TAS flavor without topology": {
 			skipTopology: true,
 			cq: utiltestingapi.MakeClusterQueue("cq").
 				ResourceGroup(
@@ -603,8 +713,7 @@ func TestClusterQueueReadinessWithTAS(t *testing.T) {
 			wantReason:  kueue.ClusterQueueActiveReasonTopologyNotFound,
 			wantMessage: `Can't admit new workloads: there is no Topology "example-topology" for TAS flavor "tas-flavor".`,
 		},
-		{
-			name:         "Multiple referenced TAS flavors without topology are listed by name",
+		"Multiple referenced TAS flavors without topology are listed by name": {
 			skipTopology: true,
 			cq: utiltestingapi.MakeClusterQueue("cq").
 				ResourceGroup(
@@ -623,8 +732,7 @@ func TestClusterQueueReadinessWithTAS(t *testing.T) {
 				`there is no Topology "example-topology" for TAS flavor "tas-flavor-2", ` +
 				`there is no Topology "example-topology" for TAS flavor "tas-flavor-3".`,
 		},
-		{
-			name:         "Missing topology on TAS flavor is ignored when TAS is disabled",
+		"Missing topology on TAS flavor is ignored when TAS is disabled": {
 			featureGates: map[featuregate.Feature]bool{features.TopologyAwareScheduling: false},
 			skipTopology: true,
 			cq: utiltestingapi.MakeClusterQueue("cq").
@@ -638,8 +746,8 @@ func TestClusterQueueReadinessWithTAS(t *testing.T) {
 		},
 	}
 
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
 			features.SetFeatureGatesDuringTest(t, tc.featureGates)
 			ctx, log := utiltesting.ContextWithLog(t)
 
@@ -986,7 +1094,11 @@ func TestClusterQueueAssignmentPlanner(t *testing.T) {
 			t.Run(name, func(t *testing.T) {
 				features.SetFeatureGateDuringTest(t, features.SchedulerLibraryDeepIntegration, tc.deepIntegration)
 				ctx, _ := utiltesting.ContextWithLog(t)
-				cache := New(utiltesting.NewFakeClient())
+				simFactory, err := was.NewWASSimulatorFactory(ctx, nil)
+				if err != nil {
+					t.Fatalf("NewWASSimulatorFactory failed: %v", err)
+				}
+				cache := New(utiltesting.NewFakeClient(), WithSimulatorFactory(simFactory))
 
 				cqBuilder := utiltestingapi.MakeClusterQueue(string(cqName))
 				if tc.annotation != nil {
@@ -1010,7 +1122,11 @@ func TestClusterQueueAssignmentPlanner(t *testing.T) {
 	t.Run("switching annotation values updates cache and snapshot", func(t *testing.T) {
 		features.SetFeatureGateDuringTest(t, features.SchedulerLibraryDeepIntegration, true)
 		ctx, log := utiltesting.ContextWithLog(t)
-		cache := New(utiltesting.NewFakeClient())
+		simFactory, err := was.NewWASSimulatorFactory(ctx, nil)
+		if err != nil {
+			t.Fatalf("NewWASSimulatorFactory failed: %v", err)
+		}
+		cache := New(utiltesting.NewFakeClient(), WithSimulatorFactory(simFactory))
 
 		cq := utiltestingapi.MakeClusterQueue(string(cqName)).Obj()
 		if err := cache.AddClusterQueue(ctx, cq); err != nil {

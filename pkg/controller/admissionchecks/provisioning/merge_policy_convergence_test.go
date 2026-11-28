@@ -28,7 +28,6 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 	autoscaling "k8s.io/autoscaler/cluster-autoscaler/apis/provisioningrequest/autoscaling.x-k8s.io/v1"
 	"k8s.io/client-go/util/workqueue"
-	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 	"sigs.k8s.io/controller-runtime/pkg/event"
@@ -71,19 +70,19 @@ func TestPRCHandlerMergePolicyUpdate(t *testing.T) {
 		wantQueue bool
 	}{
 		"add merge policy": {
-			newPolicy: ptr.To(kueue.IdenticalPodTemplates), wantQueue: true,
+			newPolicy: new(kueue.IdenticalPodTemplates), wantQueue: true,
 		},
 		"remove merge policy": {
-			oldPolicy: ptr.To(kueue.IdenticalPodTemplates), wantQueue: true,
+			oldPolicy: new(kueue.IdenticalPodTemplates), wantQueue: true,
 		},
 		"change merge policy": {
-			oldPolicy: ptr.To(kueue.IdenticalPodTemplates),
-			newPolicy: ptr.To(kueue.IdenticalWorkloadSchedulingRequirements),
+			oldPolicy: new(kueue.IdenticalPodTemplates),
+			newPolicy: new(kueue.IdenticalWorkloadSchedulingRequirements),
 			wantQueue: true,
 		},
 		"same policy": {
-			oldPolicy: ptr.To(kueue.IdenticalPodTemplates),
-			newPolicy: ptr.To(kueue.IdenticalPodTemplates),
+			oldPolicy: new(kueue.IdenticalPodTemplates),
+			newPolicy: new(kueue.IdenticalPodTemplates),
 		},
 		"no policy": {},
 	}
@@ -183,9 +182,9 @@ func TestMergePolicyChangeReconcilesPendingProvisioningRequest(t *testing.T) {
 		Obj()
 	cfg := utiltestingapi.MakeProvisioningRequestConfig("config").ProvisioningClass("class").
 		RetryStrategy(&kueue.ProvisioningRequestRetryStrategy{
-			BackoffLimitCount:  ptr.To(int32(3)),
-			BackoffBaseSeconds: ptr.To(int32(60)),
-			BackoffMaxSeconds:  ptr.To(int32(1800)),
+			BackoffLimitCount:  new(int32(3)),
+			BackoffBaseSeconds: new(int32(60)),
+			BackoffMaxSeconds:  new(int32(1800)),
 		}).Obj()
 	flavor := utiltestingapi.MakeResourceFlavor("flavor").Obj()
 
@@ -299,9 +298,9 @@ func TestMergePolicyChangePreservesProvisionedRequest(t *testing.T) {
 		Obj()
 	cfg := utiltestingapi.MakeProvisioningRequestConfig("config").ProvisioningClass("class").
 		RetryStrategy(&kueue.ProvisioningRequestRetryStrategy{
-			BackoffLimitCount:  ptr.To(int32(3)),
-			BackoffBaseSeconds: ptr.To(int32(60)),
-			BackoffMaxSeconds:  ptr.To(int32(1800)),
+			BackoffLimitCount:  new(int32(3)),
+			BackoffBaseSeconds: new(int32(60)),
+			BackoffMaxSeconds:  new(int32(1800)),
 		}).Obj()
 	flavor := utiltestingapi.MakeResourceFlavor("flavor").Obj()
 	pr := utiltestingapi.MakeProvisioningRequest(ProvisioningRequestName("wl", "check", 1), TestNamespace).
