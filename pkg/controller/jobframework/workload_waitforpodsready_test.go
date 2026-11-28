@@ -162,6 +162,45 @@ func TestUpdateWaitForPodsReady(t *testing.T) {
 			wantSpec:  nil,
 			wantEvent: nil,
 		},
+		// The cases below cover annotations that the webhook rejects. A job can carry one
+		// when it was created while the WorkloadLevelWaitForPodsReady feature gate was disabled.
+		"job annotation without timeouts is ignored; spec unchanged and no event": {
+			workload: utiltestingapi.MakeWorkload(workloadName, namespace).
+				Obj(),
+			job: testingjob.MakeJob(jobName, namespace).
+				SetAnnotation(controllerconsts.WaitForPodsReadyAnnotation, `{}`).
+				Obj(),
+			wantSpec:  nil,
+			wantEvent: nil,
+		},
+		"job annotation with an unknown key is ignored; spec unchanged and no event": {
+			workload: utiltestingapi.MakeWorkload(workloadName, namespace).
+				Obj(),
+			job: testingjob.MakeJob(jobName, namespace).
+				SetAnnotation(controllerconsts.WaitForPodsReadyAnnotation, `{"timeout":600}`).
+				Obj(),
+			wantSpec:  nil,
+			wantEvent: nil,
+		},
+		"job annotation with zero timeoutSeconds is ignored; spec unchanged and no event": {
+			workload: utiltestingapi.MakeWorkload(workloadName, namespace).
+				WaitForPodsReady(&kueue.WaitForPodsReady{TimeoutSeconds: new(int64(50))}).
+				Obj(),
+			job: testingjob.MakeJob(jobName, namespace).
+				SetAnnotation(controllerconsts.WaitForPodsReadyAnnotation, `{"timeoutSeconds":0}`).
+				Obj(),
+			wantSpec:  &kueue.WaitForPodsReady{TimeoutSeconds: new(int64(50))},
+			wantEvent: nil,
+		},
+		"job annotation with negative recoveryTimeoutSeconds is ignored; spec unchanged and no event": {
+			workload: utiltestingapi.MakeWorkload(workloadName, namespace).
+				Obj(),
+			job: testingjob.MakeJob(jobName, namespace).
+				SetAnnotation(controllerconsts.WaitForPodsReadyAnnotation, `{"timeoutSeconds":60,"recoveryTimeoutSeconds":-1}`).
+				Obj(),
+			wantSpec:  nil,
+			wantEvent: nil,
+		},
 	}
 
 	for name, tc := range cases {
