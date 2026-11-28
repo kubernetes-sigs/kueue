@@ -257,7 +257,7 @@ This section is normative for how a scale-up replacement Workload ("probe") move
 
 1. When the Job's desired replica counts increase, the controller creates a probe Workload targeting the new desired counts (`target`), annotated as a replacement for the currently admitted Workload slice (see [Baseline and target semantics](#baseline-and-target-semantics)).
 2. If no assignment above the baseline fits the available quota, the probe remains `Pending` and the previous slice keeps running unchanged; it is re-evaluated on every scheduling cycle like any other pending Workload.
-3. If the probe is partially admitted, its granted counts become the baseline for the next probe for as long as it stays admitted (see [Opportunistic scale up when capacity is freed](#opportunistic-scale-up-when-capacity-is-freed)).
+3. If the probe is partially admitted, its granted counts, capped at its current PodSet counts, become the baseline for the next probe for as long as it stays admitted (see [Opportunistic scale up when capacity is freed](#opportunistic-scale-up-when-capacity-is-freed)).
 4. Probing stops once granted counts equal target counts for every PodSet.
 5. The target must track the job's actual desired counts while a probe is pending: the job controller must update it upward when the desired count increases further (as in Step 2, from 10 to 12), but must never narrow it down to match the currently running count, or a later quota increase would have nothing left to scale into.
 
