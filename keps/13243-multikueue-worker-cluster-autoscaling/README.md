@@ -144,7 +144,12 @@ temporarily.
 - The feature is gated by the new `MultiKueueRayInTreeAutoscaling` feature gate
   (alpha, off by default) and applies only to elastic
   (`ElasticJobsViaWorkloadSlices`) Ray objects dispatched through MultiKueue with
-  `enableInTreeAutoscaling` set.
+  `enableInTreeAutoscaling` set. It also requires the `SkipChildJobSuspension`
+  gate (off by default): during slice replacement the old remote Workload can be
+  finished before the replacement is claimed, and the generic child-job
+  reconciler would otherwise suspend a running child such as a RayJob's
+  RayCluster. Kueue rejects the gate combination at startup
+  ([#16470](https://github.com/kubernetes-sigs/kueue/pull/16470)).
 - Only effective pod counts move in the worker→manager direction, and
   only as annotations — the manager spec is never rewritten. Structural changes
   (adding/removing worker groups, resource shapes) remain manager-owned.
@@ -396,7 +401,7 @@ None beyond the coverage described below.
 
 The Alpha Ray implementation follows the standard Kueue maturity progression on
 the `MultiKueueRayInTreeAutoscaling` feature gate; it additionally requires
-`ElasticJobsViaWorkloadSlices` and MultiKueue. The feature-gate boundary is
+`ElasticJobsViaWorkloadSlices`, `SkipChildJobSuspension` and MultiKueue. The feature-gate boundary is
 revisited when the adapter contract becomes integration-neutral for Beta.
 
 **Alpha**: The integration-neutral lifecycle is defined by this KEP, and reverse
