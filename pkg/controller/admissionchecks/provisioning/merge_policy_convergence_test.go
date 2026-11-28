@@ -184,6 +184,9 @@ func TestMergePolicyChangeReconcilesPendingProvisioningRequest(t *testing.T) {
 		).Obj(), time.Now()).
 		AdmissionChecks(kueue.AdmissionCheckState{Name: "check", State: kueue.CheckStatePending}).
 		Obj()
+	// The fake client does not assign API-server UIDs. Distinct identities are
+	// required for the Workload-to-ProvisioningRequest ownership transfer.
+	wl.UID = "workload-uid"
 	ac := utiltestingapi.MakeAdmissionCheck("check").
 		ControllerName(kueue.ProvisioningRequestControllerName).
 		Parameters(kueue.SchemeGroupVersion.Group, ConfigKind, "config").
@@ -199,6 +202,12 @@ func TestMergePolicyChangeReconcilesPendingProvisioningRequest(t *testing.T) {
 	failFlavorLookup := false
 	cl := builder.WithObjects(wl, ac, cfg, flavor).WithStatusSubresource(wl, &autoscaling.ProvisioningRequest{}).
 		WithInterceptorFuncs(interceptor.Funcs{
+			Create: func(ctx context.Context, cl client.WithWatch, obj client.Object, opts ...client.CreateOption) error {
+				if pr, ok := obj.(*autoscaling.ProvisioningRequest); ok {
+					pr.UID = types.UID("provisioning-request-" + pr.Name)
+				}
+				return cl.Create(ctx, obj, opts...)
+			},
 			Get: func(ctx context.Context, reader client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
 				if _, ok := obj.(*kueue.ResourceFlavor); ok && failFlavorLookup {
 					return errGetResourceFlavor
@@ -221,6 +230,16 @@ func TestMergePolicyChangeReconcilesPendingProvisioningRequest(t *testing.T) {
 		if err := cl.Get(ctx, prKey, pr); err != nil {
 			t.Fatalf("Get ProvisioningRequest: %v", err)
 		}
+		for _, ps := range pr.Spec.PodSets {
+			pt := &corev1.PodTemplate{}
+			if err := cl.Get(ctx, client.ObjectKey{Namespace: pr.Namespace, Name: ps.PodTemplateRef.Name}, pt); err != nil {
+				t.Fatalf("Get PodTemplate %q: %v", ps.PodTemplateRef.Name, err)
+			}
+			owner := metav1.GetControllerOf(pt)
+			if owner == nil || owner.UID != pr.UID || owner.Name != pr.Name || owner.Kind != "ProvisioningRequest" {
+				t.Fatalf("PodTemplate %q controller = %+v, want ProvisioningRequest %q (UID %q)", pt.Name, owner, pr.Name, pr.UID)
+			}
+		}
 		return pr
 	}
 
@@ -236,6 +255,7 @@ func TestMergePolicyChangeReconcilesPendingProvisioningRequest(t *testing.T) {
 		want := utiltestingapi.MakeProvisioningRequest(name, TestNamespace).
 			Label(constants.ManagedByKueueLabelKey, constants.ManagedByKueueLabelValue).
 			ProvisioningClass("class").
+			UID(types.UID("provisioning-request-" + name)).
 			Obj()
 		if err := ctrl.SetControllerReference(wl, want, cl.Scheme()); err != nil {
 			t.Fatalf("set expected owner reference: %v", err)
