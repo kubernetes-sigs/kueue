@@ -21,6 +21,7 @@ import (
 	"testing"
 
 	"github.com/google/go-cmp/cmp"
+	"github.com/google/go-cmp/cmp/cmpopts"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/component-base/featuregate"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -49,19 +50,35 @@ func TestPreemptionConfigReconciler_Reconcile(t *testing.T) {
 	testCases := map[string]struct {
 		disableGate bool
 		// configs are the PreemptionConfigs that exist in the API server.
-		configs      []string
+		configs []string
+		// cached are the PreemptionConfigs in the cache before Reconcile, in an
+		// older version than the API server's.
+		cached       []string
 		config       string
 		wantRequeued []kueue.ClusterQueueReference
+		// wantCached is the version of the PreemptionConfig that the snapshot of
+		// each ClusterQueue carries after Reconcile, if any.
+		wantCached map[kueue.ClusterQueueReference]string
 	}{
-		"PreemptionConfig created or updated requeues only the ClusterQueues referencing it": {
+		"PreemptionConfig created is cached and requeues only the ClusterQueues referencing it": {
 			configs:      []string{"config-a", "config-b"},
 			config:       "config-a",
 			wantRequeued: []kueue.ClusterQueueReference{"cq-a"},
+			wantCached:   map[kueue.ClusterQueueReference]string{"cq-a": "new"},
 		},
-		"PreemptionConfig deleted requeues the ClusterQueues still referencing it": {
-			configs:      []string{"config-b"},
+		"PreemptionConfig updated replaces only its cached version": {
+			configs:      []string{"config-a", "config-b"},
+			cached:       []string{"config-a", "config-b"},
 			config:       "config-a",
 			wantRequeued: []kueue.ClusterQueueReference{"cq-a"},
+			wantCached:   map[kueue.ClusterQueueReference]string{"cq-a": "new", "cq-b": "old"},
+		},
+		"PreemptionConfig deleted is removed from the cache and requeues the ClusterQueues still referencing it": {
+			configs:      []string{"config-b"},
+			cached:       []string{"config-a", "config-b"},
+			config:       "config-a",
+			wantRequeued: []kueue.ClusterQueueReference{"cq-a"},
+			wantCached:   map[kueue.ClusterQueueReference]string{"cq-b": "old"},
 		},
 		"PreemptionConfig not referenced by any ClusterQueue requeues nothing": {
 			configs: []string{"config-a", "config-b", "unused-config"},
@@ -81,7 +98,7 @@ func TestPreemptionConfigReconciler_Reconcile(t *testing.T) {
 			flavor := utiltestingapi.MakeResourceFlavor("default").Obj()
 			objs := []client.Object{utiltesting.MakeNamespace("ns"), flavor}
 			for _, config := range tc.configs {
-				objs = append(objs, utiltestingalpha.MakePreemptionConfig(config).Obj())
+				objs = append(objs, utiltestingalpha.MakePreemptionConfig(config).Label("version", "new").Obj())
 			}
 			var cqs []*kueue.ClusterQueue
 			var lqs []*kueue.LocalQueue
@@ -105,6 +122,9 @@ func TestPreemptionConfigReconciler_Reconcile(t *testing.T) {
 			cl := utiltesting.NewClientBuilder().WithObjects(objs...).Build()
 			cache := schdcache.New(cl)
 			cache.AddOrUpdateResourceFlavor(log, flavor)
+			for _, config := range tc.cached {
+				cache.AddOrUpdatePreemptionConfig(utiltestingalpha.MakePreemptionConfig(config).Label("version", "old").Obj())
+			}
 			queues, requeuer := qcache.NewManagerForUnitTestsWithRequeuer(cl, cache, qcache.WithPreemptionExpectations(preemptexpectations.New()))
 			for _, cq := range cqs {
 				if err := cache.AddClusterQueue(ctx, cq); err != nil {
@@ -125,7 +145,7 @@ func TestPreemptionConfigReconciler_Reconcile(t *testing.T) {
 				queues.RequeueWorkload(ctx, &head.Info, qcache.RequeueReasonNoFit, qcache.QuotaReservedReasonWaitingForQuota)
 			}
 
-			r := NewPreemptionConfigReconciler(queues, cache, nil)
+			r := NewPreemptionConfigReconciler(cl, queues, cache, nil)
 			if _, err := r.Reconcile(ctx, reconcile.Request{Name: tc.config}); err != nil {
 				t.Fatal(err)
 			}
@@ -133,6 +153,20 @@ func TestPreemptionConfigReconciler_Reconcile(t *testing.T) {
 
 			if diff := cmp.Diff(wantInadmissible, queues.DumpInadmissible()); diff != "" {
 				t.Errorf("Unexpected inadmissible workloads (-want,+got):\n%s", diff)
+			}
+
+			snapshot, err := cache.Snapshot(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			gotCached := make(map[kueue.ClusterQueueReference]string)
+			for cqName := range cqConfigs {
+				if pc := snapshot.ClusterQueue(cqName).PreemptionConfig; pc != nil {
+					gotCached[cqName] = pc.Labels["version"]
+				}
+			}
+			if diff := cmp.Diff(tc.wantCached, gotCached, cmpopts.EquateEmpty()); diff != "" {
+				t.Errorf("Unexpected cached PreemptionConfigs (-want,+got):\n%s", diff)
 			}
 		})
 	}

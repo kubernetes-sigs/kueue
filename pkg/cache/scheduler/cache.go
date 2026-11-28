@@ -36,6 +36,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	config "sigs.k8s.io/kueue/apis/config/v1beta2"
+	kueuealpha "sigs.k8s.io/kueue/apis/kueue/v1alpha1"
 	kueue "sigs.k8s.io/kueue/apis/kueue/v1beta2"
 	"sigs.k8s.io/kueue/pkg/cache/hierarchy"
 	schddra "sigs.k8s.io/kueue/pkg/cache/scheduler/dra"
@@ -176,6 +177,9 @@ type Cache struct {
 	// Tracks Workload's ClusterQueue assignment throughout its presence in the cache, which is when they reserve quota (`QuotaReserved=True`).
 	workloadAssignedQueues map[workload.Reference]kueue.ClusterQueueReference
 
+	// preemptionConfigs are shared with the snapshots, so they are replaced, never modified.
+	preemptionConfigs map[string]*kueuealpha.PreemptionConfig
+
 	// draBackedResources is the caller's, shared with the queue manager and written
 	// by the DeviceClass handler, which is why it arrives as an option.
 	draBackedResources *dra.ExtendedResourceCache
@@ -208,6 +212,7 @@ func New(client client.Client, options ...Option) *Cache {
 		client:                 client,
 		resourceFlavors:        make(map[kueue.ResourceFlavorReference]*kueue.ResourceFlavor),
 		admissionChecks:        make(map[kueue.AdmissionCheckReference]AdmissionCheck),
+		preemptionConfigs:      make(map[string]*kueuealpha.PreemptionConfig),
 		workloadAssignedQueues: make(map[workload.Reference]kueue.ClusterQueueReference),
 		hm:                     hierarchy.NewManager(newCohort),
 		resourceFormatter:      resourceFormatter,
@@ -1367,6 +1372,20 @@ func (c *Cache) ClusterQueuesUsingAdmissionCheck(ac kueue.AdmissionCheckReferenc
 		}
 	}
 	return cqs
+}
+
+// AddOrUpdatePreemptionConfig stores pc. The snapshots share it, so the caller must
+// not modify it afterwards.
+func (c *Cache) AddOrUpdatePreemptionConfig(pc *kueuealpha.PreemptionConfig) {
+	c.Lock()
+	defer c.Unlock()
+	c.preemptionConfigs[pc.Name] = pc
+}
+
+func (c *Cache) DeletePreemptionConfig(name string) {
+	c.Lock()
+	defer c.Unlock()
+	delete(c.preemptionConfigs, name)
 }
 
 func (c *Cache) ClusterQueuesUsingPreemptionConfig(name string) []kueue.ClusterQueueReference {
