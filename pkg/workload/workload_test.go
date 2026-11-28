@@ -21,6 +21,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"strings"
 	"testing"
 	"time"
 
@@ -3370,6 +3371,55 @@ func TestWithPreprocessedDRAResourcesReplacesExtendedResources(t *testing.T) {
 
 			if diff := cmp.Diff(tc.wantInfo.TotalRequests, info.TotalRequests, cmp.Comparer(resources.Equal)); diff != "" {
 				t.Errorf("Unexpected TotalRequests (-want,+got):\n%s", diff)
+			}
+		})
+	}
+}
+
+func TestSetDeactivationTarget(t *testing.T) {
+	// metav1.Condition.Message is limited to 32768 bytes by the Workload CRD,
+	// so a longer message makes the API server reject the status patch.
+	const maxConditionMsgSize = 32 * 1024
+	const generation int64 = 3
+	// The workload controller builds this message from every rejected
+	// AdmissionCheck, and each check message alone may be 32768 bytes.
+	rejectedCheckMessage := `AdmissionCheck in Rejected state: "check" (` + strings.Repeat("a", maxConditionMsgSize) + `)`
+
+	cases := map[string]struct {
+		message     string
+		wantMessage string
+	}{
+		"short message is unchanged": {
+			message:     "exceeding the maximum number of re-queuing retries",
+			wantMessage: "exceeding the maximum number of re-queuing retries",
+		},
+		"message at the limit is unchanged": {
+			message:     strings.Repeat("a", maxConditionMsgSize),
+			wantMessage: strings.Repeat("a", maxConditionMsgSize),
+		},
+		"message built from a long rejected admission check is truncated": {
+			message:     rejectedCheckMessage,
+			wantMessage: rejectedCheckMessage[:maxConditionMsgSize-len(" ...")] + " ...",
+		},
+	}
+
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			wl := utiltestingapi.MakeWorkload("wl", "ns").Generation(generation).Obj()
+
+			if !SetDeactivationTarget(wl, kueue.WorkloadEvictedByAdmissionCheck, tc.message) {
+				t.Fatal("SetDeactivationTarget reported no change")
+			}
+
+			want := []metav1.Condition{{
+				Type:               kueue.WorkloadDeactivationTarget,
+				Status:             metav1.ConditionTrue,
+				Reason:             kueue.WorkloadEvictedByAdmissionCheck,
+				Message:            tc.wantMessage,
+				ObservedGeneration: generation,
+			}}
+			if diff := cmp.Diff(want, wl.Status.Conditions, cmpopts.IgnoreFields(metav1.Condition{}, "LastTransitionTime")); diff != "" {
+				t.Errorf("Unexpected conditions (-want,+got):\n%s", diff)
 			}
 		})
 	}
