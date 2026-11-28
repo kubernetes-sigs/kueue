@@ -212,6 +212,10 @@ func FindLatestAdmittedWorkloadForSlice(ctx context.Context, c client.Client, na
 // This is the baseline an incremental scale-up (e.g. a ProvisioningRequest or
 // a partial atomic scale-up) should subtract from wl's own counts.
 func PreviousAdmittedPodSetCounts(ctx context.Context, c client.Client, wl *kueue.Workload) (workload.PodSetsCounts, error) {
+	// An evicted slice stopped the job, so no predecessor pod is left running.
+	if apimeta.FindStatusCondition(wl.Status.Conditions, kueue.WorkloadEvicted) != nil {
+		return nil, nil
+	}
 	prev, err := FindLatestAdmittedWorkloadForSlice(ctx, c, wl.Namespace, SliceName(wl), WithFinishedWorkloads())
 	if err != nil || prev == nil || prev.Name == wl.Name {
 		return nil, err
