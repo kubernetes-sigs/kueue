@@ -44,6 +44,7 @@ var _ = ginkgo.Describe("Provisioning with pod-level resources",
 		})
 
 		ginkgo.It("waits for provisioning when managed CPU is requested at pod level", func() {
+			ginkgo.By("setting up queues and a ProvisioningRequest admission check that manages CPU")
 			ns := behavioral.CreateNamespaceFromPrefixWithLog(ctx, k8sClient, "pod-level-provisioning-")
 			prc := utiltestingapi.MakeProvisioningRequestConfig("pod-level-config").
 				ProvisioningClass("check-capacity.autoscaling.x-k8s.io").
@@ -78,12 +79,11 @@ var _ = ginkgo.Describe("Provisioning with pod-level resources",
 			behavioral.MustCreate(ctx, k8sClient, lq)
 			behavioral.ExpectLocalQueuesToBeActive(ctx, k8sClient, lq)
 
+			ginkgo.By("creating a Job that requests CPU only at pod level")
 			job := testingjob.MakeJob("pod-level-cpu", ns.Name).
 				Queue(kueue.LocalQueueName(lq.Name)).
+				PodLevelRequest(corev1.ResourceCPU, "2").
 				Obj()
-			job.Spec.Template.Spec.Resources = &corev1.ResourceRequirements{
-				Requests: corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("2")},
-			}
 			behavioral.MustCreate(ctx, k8sClient, job)
 			jobKey := client.ObjectKeyFromObject(job)
 			wlKey := types.NamespacedName{
@@ -95,6 +95,7 @@ var _ = ginkgo.Describe("Provisioning with pod-level resources",
 				Name:      provisioning.ProvisioningRequestName(wlKey.Name, checkName, 1),
 			}
 
+			ginkgo.By("checking that quota is reserved and provisioning is pending while the Job remains suspended")
 			var wl kueue.Workload
 			var req autoscaling.ProvisioningRequest
 			gomega.Eventually(func(g gomega.Gomega) {
@@ -116,6 +117,7 @@ var _ = ginkgo.Describe("Provisioning with pod-level resources",
 				g.Expect(job.Spec.Suspend).To(gomega.HaveValue(gomega.BeTrue()))
 			}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
 
+			ginkgo.By("checking that the ProvisioningRequest pod template preserves the pod-level CPU request")
 			var template corev1.PodTemplate
 			templateKey := types.NamespacedName{Namespace: ns.Name, Name: req.Spec.PodSets[0].PodTemplateRef.Name}
 			gomega.Expect(k8sClient.Get(ctx, templateKey, &template)).To(gomega.Succeed())
@@ -124,6 +126,7 @@ var _ = ginkgo.Describe("Provisioning with pod-level resources",
 				corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("2")},
 			))
 
+			ginkgo.By("ensuring the Workload stays unadmitted and the Job stays suspended before provisioning")
 			gomega.Consistently(func(g gomega.Gomega) {
 				g.Expect(k8sClient.Get(ctx, wlKey, &wl)).To(gomega.Succeed())
 				check := admissioncheck.FindAdmissionCheck(wl.Status.AdmissionChecks, checkName)
@@ -134,6 +137,7 @@ var _ = ginkgo.Describe("Provisioning with pod-level resources",
 				g.Expect(job.Spec.Suspend).To(gomega.HaveValue(gomega.BeTrue()))
 			}, behavioral.ConsistentDuration, behavioral.ShortInterval).Should(gomega.Succeed())
 
+			ginkgo.By("marking the ProvisioningRequest as provisioned")
 			gomega.Eventually(func(g gomega.Gomega) {
 				g.Expect(k8sClient.Get(ctx, reqKey, &req)).To(gomega.Succeed())
 				apimeta.SetStatusCondition(&req.Status.Conditions, metav1.Condition{
@@ -143,6 +147,7 @@ var _ = ginkgo.Describe("Provisioning with pod-level resources",
 				})
 				g.Expect(k8sClient.Status().Update(ctx, &req)).To(gomega.Succeed())
 			}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
+			ginkgo.By("checking that the admission check becomes ready and the Job is unsuspended")
 			behavioral.ExpectAdmissionCheckState(ctx, k8sClient, wlKey, ac.Name, kueue.CheckStateReady,
 				kueue.PodSetUpdate{Name: kueue.DefaultPodSetName, Annotations: map[string]string{
 					autoscaling.ProvisioningRequestPodAnnotationKey: req.Name,
