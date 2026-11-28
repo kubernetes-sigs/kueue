@@ -20,8 +20,6 @@ import (
 	"maps"
 	"sync"
 
-	corev1 "k8s.io/api/core/v1"
-
 	"sigs.k8s.io/kueue/pkg/metrics"
 	"sigs.k8s.io/kueue/pkg/resources"
 	"sigs.k8s.io/kueue/pkg/util/queue"
@@ -39,27 +37,26 @@ type LocalQueue struct {
 	admittedUsage resources.FlavorResourceQuantities
 
 	// allows access to values extracted from K8s labels/annotations, used as custom Prometheus metric labels
-	customLabels      *metrics.CustomLabels
-	labels            map[string]string
-	resourceFormatter *resources.ResourceFormatter
+	customLabels *metrics.CustomLabels
+	labels       map[string]string
 }
 
 func (q *LocalQueue) customMetricLabelValues() []string {
 	return q.customLabels.LQGet(q.key)
 }
 
-func (q *LocalQueue) AdmittedUsage() corev1.ResourceList {
+func (q *LocalQueue) AdmittedUsage() resources.Resources {
 	q.RLock()
 	defer q.RUnlock()
-	return q.admittedUsage.ToResourceList(q.resourceFormatter)
+	return q.admittedUsage.ToResources()
 }
 
 // ReservedUsage returns the usage of every Workload actively holding a quota
 // reservation.
-func (q *LocalQueue) ReservedUsage() corev1.ResourceList {
+func (q *LocalQueue) ReservedUsage() resources.Resources {
 	q.RLock()
 	defer q.RUnlock()
-	return q.reservedUsage.ToResourceList(q.resourceFormatter)
+	return q.reservedUsage.ToResources()
 }
 
 func (q *LocalQueue) GetLabels() map[string]string {

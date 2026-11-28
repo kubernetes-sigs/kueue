@@ -72,7 +72,6 @@ import (
 	"sigs.k8s.io/kueue/pkg/util/expectations"
 	"sigs.k8s.io/kueue/pkg/util/priority"
 	qutil "sigs.k8s.io/kueue/pkg/util/queue"
-	"sigs.k8s.io/kueue/pkg/util/resource"
 	"sigs.k8s.io/kueue/pkg/util/roletracker"
 	utilslices "sigs.k8s.io/kueue/pkg/util/slices"
 	stringsutils "sigs.k8s.io/kueue/pkg/util/strings"
@@ -1884,7 +1883,7 @@ func reachedAfsAnchor(e event.TypedUpdateEvent[*kueue.Workload], status, prevSta
 // entry-penalty anchor: both move to quota reservation only for ClusterQueues
 // that admit on usage. Sampling behind the anchor would let a Workload's cost
 // decay away while it still holds quota.
-func afsAccountedUsage(cache *schdcache.Cache, cqName kueue.ClusterQueueReference, lq *schdcache.LocalQueue) corev1.ResourceList {
+func afsAccountedUsage(cache *schdcache.Cache, cqName kueue.ClusterQueueReference, lq *schdcache.LocalQueue) resources.Resources {
 	if features.Enabled(features.AdmissionFairSharingAnchorAtQuotaReservation) &&
 		cache.ClusterQueueUsesAdmissionFairSharing(cqName) {
 		return lq.ReservedUsage()
@@ -1906,7 +1905,7 @@ func (r *WorkloadReconciler) updateAfsConsumedUsage(log logr.Logger, wl *kueue.W
 	// ledger while holding the cache lock, so do not read the cache inside Update.
 	newUsage := afsAccountedUsage(r.cache, wl.Status.Admission.ClusterQueue, cacheLq)
 
-	var settled corev1.ResourceList
+	var settled resources.Resources
 	updated := r.queues.AfsUsageLedger.Update(lqKey, func(old queueafs.UsageLedgerEntry, found bool) queueafs.UsageLedgerEntry {
 		lastUpdate := old.LastUpdate
 		if !found {
@@ -1927,7 +1926,7 @@ func (r *WorkloadReconciler) updateAfsConsumedUsage(log logr.Logger, wl *kueue.W
 		// restart) folds nothing; restart recovery is out of scope.
 		remaining, penalty := old.WithoutPenalty(wlKey)
 		settled = penalty
-		remaining.Resources = resource.MergeResourceListKeepSum(newConsumed, penalty)
+		remaining.Resources = newConsumed.Add(penalty)
 		remaining.LastUpdate = storedLastUpdate
 		return remaining
 	})

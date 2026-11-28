@@ -21,6 +21,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
 
+	"sigs.k8s.io/kueue/pkg/resources"
 	utilqueue "sigs.k8s.io/kueue/pkg/util/queue"
 )
 
@@ -118,7 +119,7 @@ func TestPenaltyBookkeepingIsIdempotentAndExact(t *testing.T) {
 			ledger := NewAfsUsageLedger()
 			for _, op := range tc.ops {
 				if op.push != nil {
-					ledger.PushPenalty(lqKey, op.wl, op.push, now)
+					ledger.PushPenalty(lqKey, op.wl, resources.FromResourceList(op.push), now)
 				} else {
 					ledger.SubPenalty(lqKey, op.wl)
 				}
@@ -128,7 +129,7 @@ func TestPenaltyBookkeepingIsIdempotentAndExact(t *testing.T) {
 				t.Fatalf("HasPendingPenalty() = %t, want %t (peek: %v)", got, tc.wantHas, ledger.PeekPenalty(lqKey))
 			}
 			for resName, wantMilli := range tc.wantMilli {
-				got := ledger.PeekPenalty(lqKey)[resName]
+				got := ledger.PeekPenalty(lqKey).AsResourceList()[resName]
 				if got.MilliValue() != wantMilli {
 					t.Errorf("unexpected %s penalty: want %dm, got %dm", resName, wantMilli, got.MilliValue())
 				}
@@ -145,7 +146,7 @@ func TestPushPenaltySeedsLastUpdateOnlyWhenCreating(t *testing.T) {
 	created := time.Now()
 
 	ledger := NewAfsUsageLedger()
-	ledger.PushPenalty(lqKey, "ns/wl1", corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("1")}, created)
+	ledger.PushPenalty(lqKey, "ns/wl1", resources.FromResourceList(corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("1")}), created)
 
 	entry, found := ledger.Get(lqKey)
 	if !found {
@@ -158,12 +159,12 @@ func TestPushPenaltySeedsLastUpdateOnlyWhenCreating(t *testing.T) {
 		t.Error("expected StatusAccounted to stay false so the persisted status is still merged")
 	}
 
-	ledger.PushPenalty(lqKey, "ns/wl2", corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("1")}, created.Add(time.Hour))
+	ledger.PushPenalty(lqKey, "ns/wl2", resources.FromResourceList(corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("1")}), created.Add(time.Hour))
 	entry, _ = ledger.Get(lqKey)
 	if !entry.LastUpdate.Equal(created) {
 		t.Errorf("a later push moved LastUpdate to %v, want it left at %v", entry.LastUpdate, created)
 	}
-	if got := entry.PendingPenalty()[corev1.ResourceCPU]; got.MilliValue() != 2_000 {
+	if got := entry.PendingPenalty().AsResourceList()[corev1.ResourceCPU]; got.MilliValue() != 2_000 {
 		t.Errorf("pending CPU = %dm, want 2000m", got.MilliValue())
 	}
 }
@@ -184,9 +185,9 @@ func TestSubPenaltyDoesNotCreateEntry(t *testing.T) {
 	// Same for a present entry: subtracting an unknown workload must not add or
 	// remove anything.
 	now := time.Now()
-	ledger.PushPenalty(lqKey, "ns/other", corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("2")}, now)
+	ledger.PushPenalty(lqKey, "ns/other", resources.FromResourceList(corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("2")}), now)
 	ledger.SubPenalty(lqKey, "ns/wl1")
-	if got := ledger.PeekPenalty(lqKey)[corev1.ResourceCPU]; got.MilliValue() != 2_000 {
+	if got := ledger.PeekPenalty(lqKey).AsResourceList()[corev1.ResourceCPU]; got.MilliValue() != 2_000 {
 		t.Errorf("pending CPU = %dm, want 2000m", got.MilliValue())
 	}
 }

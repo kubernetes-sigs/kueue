@@ -1674,7 +1674,7 @@ func TestUpdateSettlesAfsEntryPenalty(t *testing.T) {
 
 			// Seed the per-Workload penalty record the scheduler would have
 			// pushed at assume time; the settlement folds exactly this record.
-			seeded := afs.CalculateEntryPenalty(workload.NewInfo(log, tc.newWl).SumTotalRequests(reconciler.resourceFormatter), afsConfig)
+			seeded := afs.CalculateEntryPenalty(workload.NewInfo(log, tc.newWl).SumTotalRequests(), afsConfig)
 			if len(seeded) == 0 {
 				t.Fatal("the seeded penalty is empty, so the settlement would subtract nothing and every case would pass")
 			}
@@ -1689,7 +1689,7 @@ func TestUpdateSettlesAfsEntryPenalty(t *testing.T) {
 				t.Errorf("HasPendingPenalty() = %t, want %t", hasPending, tc.wantPending)
 			}
 			entry, _ := qManager.AfsUsageLedger.Get(lqKey)
-			cpu := entry.Resources[corev1.ResourceCPU]
+			cpu := entry.Resources.AsResourceList()[corev1.ResourceCPU]
 			if folded := !cpu.IsZero(); folded != tc.wantFolded {
 				t.Errorf("penalty folded into consumed usage = %t, want %t (consumed: %v)", folded, tc.wantFolded, entry.Resources)
 			}
@@ -1775,7 +1775,7 @@ func TestUpdateSettlesAfsEntryPenaltyPerReservation(t *testing.T) {
 			reserve := func() {
 				// The penalty the scheduler pushes when it assumes the Workload.
 				penalty := afs.CalculateEntryPenalty(
-					workload.NewInfo(log, quotaReserved).SumTotalRequests(reconciler.resourceFormatter),
+					workload.NewInfo(log, quotaReserved).SumTotalRequests(),
 					reconciler.admissionFSConfig)
 				qManager.AfsUsageLedger.PushPenalty(lqKey, queueafs.WorkloadReference(workload.Key(quotaReserved)), penalty, now)
 				reconciler.handleUpdate(ctx, event.TypedUpdateEvent[*kueue.Workload]{
@@ -1785,7 +1785,7 @@ func TestUpdateSettlesAfsEntryPenaltyPerReservation(t *testing.T) {
 			}
 			consumedMilli := func() int64 {
 				entry, _ := qManager.AfsUsageLedger.Get(lqKey)
-				cpu := entry.Resources[corev1.ResourceCPU]
+				cpu := entry.Resources.AsResourceList()[corev1.ResourceCPU]
 				return cpu.MilliValue()
 			}
 
@@ -4042,7 +4042,7 @@ func TestUpdateAfsConsumedUsage(t *testing.T) {
 		},
 		"folds into an existing entry and preserves StatusAccounted": {
 			initialEntry: &queueafs.UsageLedgerEntry{
-				Resources:       corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("8")},
+				Resources:       resources.FromResourceList(corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("8")}),
 				LastUpdate:      now,
 				StatusAccounted: true,
 			},
@@ -4056,7 +4056,7 @@ func TestUpdateAfsConsumedUsage(t *testing.T) {
 			// instead of the negative-elapsed path inflating it. The stored
 			// timestamp stays monotonic at the later value rather than rewinding.
 			initialEntry: &queueafs.UsageLedgerEntry{
-				Resources:       corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("8")},
+				Resources:       resources.FromResourceList(corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("8")}),
 				LastUpdate:      now.Add(5 * time.Minute),
 				StatusAccounted: true,
 			},
@@ -4100,7 +4100,7 @@ func TestUpdateAfsConsumedUsage(t *testing.T) {
 			// push the scheduler would have done at assume time: half of the 4 CPU
 			// request under halfLifeTime == samplingInterval.
 			qManager.AfsUsageLedger.PushPenalty(lqKey, queueafs.WorkloadReference(workload.Key(wl)),
-				corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("2")}, now)
+				resources.FromResourceList(corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("2")}), now)
 
 			reconciler.updateAfsConsumedUsage(log, wl)
 
@@ -4108,7 +4108,7 @@ func TestUpdateAfsConsumedUsage(t *testing.T) {
 			if !found {
 				t.Fatal("expected an AfsUsageLedger entry after settlement")
 			}
-			gotCPU := gotEntry.Resources[corev1.ResourceCPU]
+			gotCPU := gotEntry.Resources.AsResourceList()[corev1.ResourceCPU]
 			if gotCPU.MilliValue() != tc.wantCPUMilli {
 				t.Errorf("unexpected consumed CPU: want %dm, got %dm", tc.wantCPUMilli, gotCPU.MilliValue())
 			}
@@ -4179,7 +4179,7 @@ func TestUpdateAfsConsumedUsageReadsAnchoredUsage(t *testing.T) {
 			if !found {
 				t.Fatal("expected an AfsUsageLedger entry after settlement")
 			}
-			gotCPU := gotEntry.Resources[corev1.ResourceCPU]
+			gotCPU := gotEntry.Resources.AsResourceList()[corev1.ResourceCPU]
 			if gotCPU.MilliValue() != tc.wantCPUMilli {
 				t.Errorf("unexpected consumed CPU: want %dm, got %dm", tc.wantCPUMilli, gotCPU.MilliValue())
 			}
@@ -4244,7 +4244,7 @@ func TestDeleteSubtractsPendingAfsEntryPenalty(t *testing.T) {
 		Obj()
 	lqKey := utilqueue.KeyFromWorkload(wl)
 	qManager.AfsUsageLedger.PushPenalty(lqKey, queueafs.WorkloadReference(workload.Key(wl)),
-		corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("2")}, now)
+		resources.FromResourceList(corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("2")}), now)
 
 	reconciler.handleDelete(t.Context(), event.TypedDeleteEvent[*kueue.Workload]{Object: wl})
 
@@ -4253,7 +4253,7 @@ func TestDeleteSubtractsPendingAfsEntryPenalty(t *testing.T) {
 			qManager.AfsUsageLedger.PeekPenalty(lqKey))
 	}
 	if entry, found := qManager.AfsUsageLedger.Get(lqKey); found {
-		if gotCPU := entry.Resources[corev1.ResourceCPU]; !gotCPU.IsZero() {
+		if gotCPU := entry.Resources.AsResourceList()[corev1.ResourceCPU]; !gotCPU.IsZero() {
 			t.Errorf("deletion settled the penalty into consumed usage instead of dropping it: got %s CPU", gotCPU.String())
 		}
 	}
@@ -4310,7 +4310,7 @@ func TestUpdateDropsUnsettleableAfsEntryPenalty(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			qManager, reconciler, _, _ := setupAfsPenaltyTest(t, now)
 			qManager.AfsUsageLedger.PushPenalty("ns/lq", queueafs.WorkloadReference(workload.Key(tc.oldWl)),
-				corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("2")}, now)
+				resources.FromResourceList(corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("2")}), now)
 
 			reconciler.handleUpdate(t.Context(), event.TypedUpdateEvent[*kueue.Workload]{
 				ObjectOld: tc.oldWl.DeepCopy(),
@@ -4345,7 +4345,7 @@ func TestRepeatedAfsSettlementFoldsPenaltyOnce(t *testing.T) {
 		Obj()
 	lqKey := utilqueue.KeyFromWorkload(wl)
 	qManager.AfsUsageLedger.PushPenalty(lqKey, queueafs.WorkloadReference(workload.Key(wl)),
-		corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("2")}, now)
+		resources.FromResourceList(corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("2")}), now)
 
 	reconciler.updateAfsConsumedUsage(log, wl)
 	reconciler.updateAfsConsumedUsage(log, wl)
@@ -4354,7 +4354,7 @@ func TestRepeatedAfsSettlementFoldsPenaltyOnce(t *testing.T) {
 	if !found {
 		t.Fatal("expected an AfsUsageLedger entry after settlement")
 	}
-	if gotCPU := entry.Resources[corev1.ResourceCPU]; gotCPU.MilliValue() != 2_000 {
+	if gotCPU := entry.Resources.AsResourceList()[corev1.ResourceCPU]; gotCPU.MilliValue() != 2_000 {
 		t.Errorf("consumed CPU after settling twice = %dm, want 2000m (folded once)", gotCPU.MilliValue())
 	}
 	if qManager.AfsUsageLedger.HasPendingPenalty(lqKey) {
