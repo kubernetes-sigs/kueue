@@ -22,18 +22,24 @@ import (
 	"testing"
 	"time"
 
+	"github.com/google/go-cmp/cmp"
+	"github.com/google/go-cmp/cmp/cmpopts"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	autoscaling "k8s.io/autoscaler/cluster-autoscaler/apis/provisioningrequest/autoscaling.x-k8s.io/v1"
 	"k8s.io/client-go/util/workqueue"
+	"k8s.io/klog/v2"
+	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 	"sigs.k8s.io/controller-runtime/pkg/event"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
 	kueue "sigs.k8s.io/kueue/apis/kueue/v1beta2"
+	"sigs.k8s.io/kueue/pkg/constants"
+	"sigs.k8s.io/kueue/pkg/util/admissioncheck"
 	utiltesting "sigs.k8s.io/kueue/pkg/util/testing"
 	utiltestingapi "sigs.k8s.io/kueue/pkg/util/testing/v1beta2"
 )
@@ -189,7 +195,7 @@ func TestMergePolicyChangeReconcilesPendingProvisioningRequest(t *testing.T) {
 	flavor := utiltestingapi.MakeResourceFlavor("flavor").Obj()
 
 	failFlavorLookup := false
-	cl := builder.WithObjects(wl, ac, cfg, flavor).WithStatusSubresource(wl).
+	cl := builder.WithObjects(wl, ac, cfg, flavor).WithStatusSubresource(wl, &autoscaling.ProvisioningRequest{}).
 		WithInterceptorFuncs(interceptor.Funcs{
 			Get: func(ctx context.Context, reader client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
 				if _, ok := obj.(*kueue.ResourceFlavor); ok && failFlavorLookup {
@@ -216,21 +222,37 @@ func TestMergePolicyChangeReconcilesPendingProvisioningRequest(t *testing.T) {
 		return pr
 	}
 
-	assertLayout := func(pr *autoscaling.ProvisioningRequest, names []kueue.PodSetReference, counts []int32) {
+	compareRequest := func(want, got *autoscaling.ProvisioningRequest) {
 		t.Helper()
-		if len(pr.Spec.PodSets) != len(names) {
-			t.Fatalf("number of PodSets = %d, want %d", len(pr.Spec.PodSets), len(names))
+		if diff := cmp.Diff(want, got, cmpopts.EquateEmpty(), cmpopts.IgnoreTypes(metav1.TypeMeta{}), cmpopts.IgnoreFields(metav1.ObjectMeta{}, "ResourceVersion")); diff != "" {
+			t.Fatalf("ProvisioningRequest mismatch (-want +got):\n%s", diff)
 		}
-		for i := range names {
-			wantTemplate := getProvisioningRequestPodTemplateName(pr.Name, names[i])
-			if ps := pr.Spec.PodSets[i]; ps.PodTemplateRef.Name != wantTemplate || ps.Count != counts[i] {
-				t.Errorf("PodSet %d = %+v; want template %q with count %d", i, ps, wantTemplate, counts[i])
-			}
+	}
+	expectedRequest := func(attempt int32, failureAttempt string, podSets ...autoscaling.PodSet) *autoscaling.ProvisioningRequest {
+		t.Helper()
+		name := ProvisioningRequestName(wl.Name, "check", attempt)
+		want := utiltestingapi.MakeProvisioningRequest(name, TestNamespace).
+			Label(constants.ManagedByKueueLabelKey, constants.ManagedByKueueLabelValue).
+			ProvisioningClass("class").
+			Obj()
+		if err := ctrl.SetControllerReference(wl, want, cl.Scheme()); err != nil {
+			t.Fatalf("set expected owner reference: %v", err)
+		}
+		want.Spec.PodSets = podSets
+		if failureAttempt != "" {
+			want.Annotations = map[string]string{provisioningFailureAttemptAnnotation: failureAttempt}
+		}
+		return want
+	}
+	podSet := func(attempt int32, name kueue.PodSetReference, count int32) autoscaling.PodSet {
+		return autoscaling.PodSet{
+			PodTemplateRef: autoscaling.Reference{Name: getProvisioningRequestPodTemplateName(ProvisioningRequestName(wl.Name, "check", attempt), name)},
+			Count:          count,
 		}
 	}
 
 	initial := reconcileOnce(1)
-	assertLayout(initial, []kueue.PodSetReference{"head", "worker"}, []int32{1, 1})
+	compareRequest(expectedRequest(1, "", podSet(1, "head", 1), podSet(1, "worker", 1)), initial)
 
 	// Policy-only updates must invalidate a previously valid, Pending request.
 	policy := kueue.IdenticalPodTemplates
@@ -252,7 +274,7 @@ func TestMergePolicyChangeReconcilesPendingProvisioningRequest(t *testing.T) {
 	if err := cl.Get(ctx, client.ObjectKeyFromObject(initial), old); err != nil {
 		t.Fatalf("pending request was removed after lookup failure: %v", err)
 	}
-	assertLayout(old, []kueue.PodSetReference{"head", "worker"}, []int32{1, 1})
+	compareRequest(initial, old)
 	for _, ps := range old.Spec.PodSets {
 		if err := cl.Get(ctx, client.ObjectKey{Namespace: TestNamespace, Name: ps.PodTemplateRef.Name}, &corev1.PodTemplate{}); err != nil {
 			t.Fatalf("PodTemplate %q was removed after lookup failure: %v", ps.PodTemplateRef.Name, err)
@@ -263,7 +285,7 @@ func TestMergePolicyChangeReconcilesPendingProvisioningRequest(t *testing.T) {
 	if merged.Name == initial.Name {
 		t.Fatal("replacement must use a distinct name and distinct PodTemplates")
 	}
-	assertLayout(merged, []kueue.PodSetReference{"head"}, []int32{2})
+	compareRequest(expectedRequest(2, "1", podSet(2, "head", 2)), merged)
 
 	// Reversing the policy must also restore the unmerged PodSets.
 	cfg = &kueue.ProvisioningRequestConfig{}
@@ -275,7 +297,72 @@ func TestMergePolicyChangeReconcilesPendingProvisioningRequest(t *testing.T) {
 		t.Fatalf("remove policy: %v", err)
 	}
 	unmerged := reconcileOnce(3)
-	assertLayout(unmerged, []kueue.PodSetReference{"head", "worker"}, []int32{1, 1})
+	compareRequest(expectedRequest(3, "1", podSet(3, "head", 1), podSet(3, "worker", 1)), unmerged)
+
+	// Three policy-only replacements exceed the configured retry limit in
+	// the name sequence, but the first real failure must still be retryable.
+	if err := cl.Get(ctx, client.ObjectKey{Name: "config"}, cfg); err != nil {
+		t.Fatalf("Get config: %v", err)
+	}
+	cfg.Spec.PodSetMergePolicy = &policy
+	if err := cl.Update(ctx, cfg); err != nil {
+		t.Fatalf("update policy: %v", err)
+	}
+	replacement := reconcileOnce(4)
+	compareRequest(expectedRequest(4, "1", podSet(4, "head", 2)), replacement)
+	compareRequest(replacement, reconcileOnce(4))
+	for _, previous := range []*autoscaling.ProvisioningRequest{initial, merged, unmerged} {
+		if err := cl.Get(ctx, client.ObjectKeyFromObject(previous), &autoscaling.ProvisioningRequest{}); !apierrors.IsNotFound(err) {
+			t.Fatalf("superseded request %q: expected NotFound, got %v", previous.Name, err)
+		}
+	}
+
+	failAndCheck := func(pr *autoscaling.ProvisioningRequest, condition string, wantState kueue.CheckState, wantRetries int32) {
+		t.Helper()
+		failed := requestWithCondition(pr, condition, metav1.ConditionTrue)
+		if err := cl.Status().Update(ctx, failed); err != nil {
+			t.Fatalf("mark request failed: %v", err)
+		}
+		// Reconciliation of the same failure must not consume another retry.
+		for range 2 {
+			if _, err := controller.Reconcile(ctx, reconcile.Request{NamespacedName: key}); err != nil {
+				t.Fatalf("Reconcile failure: %v", err)
+			}
+			current := &kueue.Workload{}
+			if err := cl.Get(ctx, key, current); err != nil {
+				t.Fatalf("Get Workload: %v", err)
+			}
+			state := admissioncheck.FindAdmissionCheck(current.Status.AdmissionChecks, "check")
+			if state == nil || state.State != wantState || state.RetryCount == nil || *state.RetryCount != wantRetries {
+				t.Fatalf("admission check = %+v, want %s with %d retries", state, wantState, wantRetries)
+			}
+		}
+	}
+	// Simulate the scheduler making the admission check Pending again.
+	resume := func() {
+		t.Helper()
+		current := &kueue.Workload{}
+		if err := cl.Get(ctx, key, current); err != nil {
+			t.Fatalf("Get Workload: %v", err)
+		}
+		admissioncheck.FindAdmissionCheck(current.Status.AdmissionChecks, "check").State = kueue.CheckStatePending
+		if err := cl.Status().Update(ctx, current); err != nil {
+			t.Fatalf("reset admission check: %v", err)
+		}
+	}
+	failAndCheck(replacement, autoscaling.Failed, kueue.CheckStateRetry, 1)
+	resume()
+	retry := reconcileOnce(5)
+	compareRequest(expectedRequest(5, "2", podSet(5, "head", 2)), retry)
+	failAndCheck(retry, autoscaling.BookingExpired, kueue.CheckStateRetry, 2)
+	resume()
+	retry = reconcileOnce(6)
+	compareRequest(expectedRequest(6, "3", podSet(6, "head", 2)), retry)
+	failAndCheck(retry, autoscaling.Failed, kueue.CheckStateRetry, 3)
+	resume()
+	retry = reconcileOnce(7)
+	compareRequest(expectedRequest(7, "4", podSet(7, "head", 2)), retry)
+	failAndCheck(retry, autoscaling.Failed, kueue.CheckStateRejected, 3)
 }
 
 func TestMergePolicyChangePreservesProvisionedRequest(t *testing.T) {
@@ -309,12 +396,17 @@ func TestMergePolicyChangePreservesProvisionedRequest(t *testing.T) {
 		PodSet(getProvisioningRequestPodTemplateName(ProvisioningRequestName("wl", "check", 1), "head"), 1).
 		PodSet(getProvisioningRequestPodTemplateName(ProvisioningRequestName("wl", "check", 1), "worker"), 1).
 		Obj()
+	pr.UID = "provisioned-request-uid"
 	pr.Status.Conditions = []metav1.Condition{{Type: autoscaling.Provisioned, Status: metav1.ConditionTrue, Reason: "Provisioned"}}
 
 	cl := builder.WithObjects(wl, ac, cfg, flavor, pr).WithStatusSubresource(wl, pr).Build()
 	controller, err := NewController(cl, &utiltesting.EventRecorder{}, nil)
 	if err != nil {
 		t.Fatalf("NewController: %v", err)
+	}
+	original := &autoscaling.ProvisioningRequest{}
+	if err := cl.Get(ctx, client.ObjectKeyFromObject(pr), original); err != nil {
+		t.Fatalf("Get provisioned request: %v", err)
 	}
 	policy := kueue.IdenticalPodTemplates
 	cfg = &kueue.ProvisioningRequestConfig{}
@@ -332,7 +424,33 @@ func TestMergePolicyChangePreservesProvisionedRequest(t *testing.T) {
 	if err := cl.Get(ctx, client.ObjectKeyFromObject(pr), kept); err != nil {
 		t.Fatalf("provisioned request was removed: %v", err)
 	}
-	if len(kept.Spec.PodSets) != 2 {
-		t.Errorf("provisioned request was unexpectedly rewritten to %d PodSets", len(kept.Spec.PodSets))
+	if diff := cmp.Diff(original, kept, cmpopts.IgnoreFields(metav1.ObjectMeta{}, "ResourceVersion")); diff != "" {
+		t.Errorf("provisioned request changed (-want +got):\n%s", diff)
+	}
+}
+
+func TestProvisioningFailureAttempt(t *testing.T) {
+	cases := map[string]struct {
+		annotation string
+		want       int32
+	}{
+		"legacy request":     {want: 4},
+		"layout replacement": {annotation: "1", want: 1},
+		"ordinary retry":     {annotation: "2", want: 2},
+		"invalid annotation": {annotation: "invalid", want: 4},
+		"zero":               {annotation: "0", want: 4},
+		"negative":           {annotation: "-1", want: 4},
+		"above name attempt": {annotation: "5", want: 4},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			req := utiltestingapi.MakeProvisioningRequest(ProvisioningRequestName("wl", "check", 4), TestNamespace).Obj()
+			if tc.annotation != "" {
+				req.Annotations = map[string]string{provisioningFailureAttemptAnnotation: tc.annotation}
+			}
+			if got := provisioningFailureAttempt(klog.Background(), req, "wl", "check"); got != tc.want {
+				t.Errorf("failure attempt = %d, want %d", got, tc.want)
+			}
+		})
 	}
 }

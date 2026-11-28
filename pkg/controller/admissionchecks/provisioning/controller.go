@@ -25,6 +25,7 @@ import (
 	"fmt"
 	"maps"
 	arrayslices "slices"
+	"strconv"
 
 	"github.com/go-logr/logr"
 	corev1 "k8s.io/api/core/v1"
@@ -377,14 +378,18 @@ func (c *Controller) syncOwnedProvisionRequest(
 
 		req := activeOrLastPRForChecks[checkName]
 		if attempt, create := nextProvisioningRequestAttempt(log, wl, checkName, ac, req); create {
-			// Use a distinct attempt for a stale layout so its replacement does
-			// not reuse PodTemplate names while garbage collection is in flight.
-			if req == nil && staleLayoutAttempts[checkName] > 0 {
-				attempt = max(attempt, staleLayoutAttempts[checkName]+1)
+			// The name sequence also advances for policy-only replacements, but
+			// the failure attempt must advance only for an actual retry.
+			failureAttempt := attempt
+			if req != nil {
+				failureAttempt = provisioningFailureAttempt(log, req, wl.Name, checkName) + 1
+			}
+			if staleAttempt := staleLayoutAttempts[checkName]; staleAttempt > 0 {
+				attempt = max(attempt, staleAttempt+1)
 			}
 			requestName := ProvisioningRequestName(wl.Name, checkName, attempt)
 			log.V(4).Info("Creating ProvisioningRequest", "provisioningRequest", klog.KRef(wl.Namespace, requestName), "attempt", attempt)
-			req, err = c.createProvisioningRequest(ctx, wl, ac, prc, requestName)
+			req, err = c.createProvisioningRequest(ctx, wl, ac, prc, requestName, attempt, failureAttempt)
 			if err != nil {
 				return err
 			}
@@ -428,6 +433,7 @@ func (c *Controller) createProvisioningRequest(
 	ac *kueue.AdmissionCheckState,
 	prc *kueue.ProvisioningRequestConfig,
 	requestName string,
+	nameAttempt, failureAttempt int32,
 ) (*autoscaling.ProvisioningRequest, error) {
 	req := &autoscaling.ProvisioningRequest{
 		Name:      requestName,
@@ -439,6 +445,13 @@ func (c *Controller) createProvisioningRequest(
 			ProvisioningClassName: prc.Spec.ProvisioningClassName,
 			Parameters:            parametersKueueToProvisioning(prc.Spec.Parameters),
 		},
+	}
+	// Persist the logical attempt on requests whose name sequence differs.
+	// Ordinary requests retain their historical metadata and naming semantics.
+	if failureAttempt != nameAttempt {
+		req.Annotations = map[string]string{
+			provisioningFailureAttemptAnnotation: strconv.FormatInt(int64(failureAttempt), 10),
+		}
 	}
 	passProvReqParams(wl, req)
 
@@ -860,11 +873,11 @@ func (c *Controller) syncCheckStates(
 				backoffLimitCount := *prc.Spec.RetryStrategy.BackoffLimitCount
 				switch {
 				case isFailed(pr):
-					if attempt := getAttempt(log, pr, wl.Name, check); attempt <= backoffLimitCount {
+					if attempt := provisioningFailureAttempt(log, pr, wl.Name, check); attempt <= backoffLimitCount {
 						// it is going to be retried
 						message := fmt.Sprintf("Retrying after failure: %s", apimeta.FindStatusCondition(pr.Status.Conditions, autoscaling.Failed).Message)
 						updated = updateCheckMessage(&checkState, message) || updated
-						if getAttempt(log, pr, wl.Name, check) > ptr.Deref(checkState.RetryCount, 0) {
+						if attempt > ptr.Deref(checkState.RetryCount, 0) {
 							// We don't want to Retry on old ProvisioningRequests
 							updated = true
 							setAdmissionCheckRetry(&checkState, prc, c.clock)
@@ -884,11 +897,11 @@ func (c *Controller) syncCheckStates(
 					}
 				case isBookingExpired(pr):
 					if !workload.IsAdmitted(wl) {
-						if attempt := getAttempt(log, pr, wl.Name, check); attempt <= backoffLimitCount {
+						if attempt := provisioningFailureAttempt(log, pr, wl.Name, check); attempt <= backoffLimitCount {
 							// it is going to be retried
 							message := fmt.Sprintf("Retrying after booking expired: %s", apimeta.FindStatusCondition(pr.Status.Conditions, autoscaling.BookingExpired).Message)
 							updated = updateCheckMessage(&checkState, message) || updated
-							if getAttempt(log, pr, wl.Name, check) > ptr.Deref(checkState.RetryCount, 0) {
+							if attempt > ptr.Deref(checkState.RetryCount, 0) {
 								updated = true
 								setAdmissionCheckRetry(&checkState, prc, c.clock)
 							}
