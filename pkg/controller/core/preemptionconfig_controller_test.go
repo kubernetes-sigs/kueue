@@ -161,6 +161,7 @@ func TestPreemptionConfigReconciler_Predicates(t *testing.T) {
 			want: true,
 		},
 		"update that changes a label while PreemptionLimits are disabled": {
+			featureGates: map[featuregate.Feature]bool{features.ConfigurablePreemptionLimits: false},
 			event: event.TypedUpdateEvent[*kueuealpha.PreemptionConfig]{
 				ObjectOld: config(1).Obj(),
 				ObjectNew: config(1).Label("team", "ml").Obj(),
