@@ -4003,6 +4003,14 @@ func TestEvictionPendingLatency(t *testing.T) {
 }
 
 func TestSchedulingHash(t *testing.T) {
+	const spreadingAnnotation = `{"rules":[{"topologyKey":"kubernetes.io/hostname","maxShareAllowingPlacement":"0.5"}]}`
+	spreadingPodSet := utiltestingapi.MakePodSet("main", 1).
+		RequiredTopologyRequest(corev1.LabelHostname).
+		Annotations(map[string]string{kueue.PodSetTopologySpreadingAnnotation: spreadingAnnotation})
+	spreadingWorkload := utiltestingapi.MakeWorkload("wl", "ns").JobUID("job-a").PodSets(*spreadingPodSet.Obj())
+	explicitSelectorPodSet := spreadingPodSet.Clone().Annotations(map[string]string{
+		kueue.PodSetTopologySpreadingAnnotation: `{"workloadLabelSelectors":[{"key":"app","operator":"In","values":["training"]}],"rules":[{"topologyKey":"kubernetes.io/hostname","maxShareAllowingPlacement":"0.5"}]}`,
+	})
 	cases := map[string]struct {
 		wl1          *kueue.Workload
 		wl2          *kueue.Workload
@@ -4019,6 +4027,60 @@ func TestSchedulingHash(t *testing.T) {
 				Request(corev1.ResourceCPU, "2").
 				Request(corev1.ResourceMemory, "1Gi").Obj(),
 			wantSame: true,
+		},
+		"different jobs with default spreading selectors": {
+			wl1:          spreadingWorkload.Clone().Obj(),
+			wl2:          spreadingWorkload.Clone().Name("other").JobUID("job-b").Obj(),
+			featureGates: map[featuregate.Feature]bool{features.TASTopologySpreading: true},
+		},
+		"same default spreading group": {
+			wl1:          spreadingWorkload.Clone().Obj(),
+			wl2:          spreadingWorkload.Clone().Name("other").Obj(),
+			wantSame:     true,
+			featureGates: map[featuregate.Feature]bool{features.TASTopologySpreading: true},
+		},
+		"different namespaces with default spreading selectors": {
+			wl1:          spreadingWorkload.Clone().Obj(),
+			wl2:          utiltestingapi.MakeWorkload("other", "other-ns").JobUID("job-a").PodSets(*spreadingPodSet.Obj()).Obj(),
+			featureGates: map[featuregate.Feature]bool{features.TASTopologySpreading: true},
+		},
+		"different jobs with the same explicit spreading selector": {
+			wl1:          spreadingWorkload.Clone().PodSets(*explicitSelectorPodSet.Obj()).Obj(),
+			wl2:          spreadingWorkload.Clone().Name("other").JobUID("job-b").PodSets(*explicitSelectorPodSet.Obj()).Obj(),
+			wantSame:     true,
+			featureGates: map[featuregate.Feature]bool{features.TASTopologySpreading: true},
+		},
+		"different namespaces with the same explicit spreading selector": {
+			wl1:          spreadingWorkload.Clone().PodSets(*explicitSelectorPodSet.Obj()).Obj(),
+			wl2:          utiltestingapi.MakeWorkload("other", "other-ns").JobUID("job-a").PodSets(*explicitSelectorPodSet.Obj()).Obj(),
+			featureGates: map[featuregate.Feature]bool{features.TASTopologySpreading: true},
+		},
+		"different spreading PodSet names even when ordinary PodSet names are ignored": {
+			wl1: spreadingWorkload.Clone().Obj(),
+			wl2: spreadingWorkload.Clone().Name("other").PodSets(*utiltestingapi.MakePodSet("other", 1).
+				RequiredTopologyRequest(corev1.LabelHostname).
+				Annotations(map[string]string{kueue.PodSetTopologySpreadingAnnotation: spreadingAnnotation}).Obj()).Obj(),
+			featureGates: map[featuregate.Feature]bool{
+				features.TASTopologySpreading:                         true,
+				features.SchedulingEquivalenceHashingIgnorePodSetName: true,
+			},
+		},
+		"default spreading selector before job adoption": {
+			wl1:          spreadingWorkload.Clone().JobUID("").Obj(),
+			wl2:          spreadingWorkload.Clone().Obj(),
+			featureGates: map[featuregate.Feature]bool{features.TASTopologySpreading: true},
+		},
+		"spreading disabled ignores namespace and job UID": {
+			wl1:          spreadingWorkload.Clone().Obj(),
+			wl2:          utiltestingapi.MakeWorkload("other", "other-ns").JobUID("job-b").PodSets(*spreadingPodSet.Obj()).Obj(),
+			wantSame:     true,
+			featureGates: map[featuregate.Feature]bool{features.TASTopologySpreading: false},
+		},
+		"different jobs without spreading stay equivalent": {
+			wl1:          utiltestingapi.MakeWorkload("wl", "ns").JobUID("job-a").Obj(),
+			wl2:          utiltestingapi.MakeWorkload("other", "other-ns").JobUID("job-b").Obj(),
+			wantSame:     true,
+			featureGates: map[featuregate.Feature]bool{features.TASTopologySpreading: true},
 		},
 		"different resource requests": {
 			wl1: utiltestingapi.MakeWorkload("wl1", "ns").
@@ -4311,7 +4373,7 @@ func TestUpdateSchedulingHashReuse(t *testing.T) {
 			}
 			// A recomputed hash must describe the inputs the Info now holds.
 			if !tc.wantReuse {
-				want := computeSchedulingHash(log, tc.info.Obj, tc.info.TotalRequests, tc.info.EffectivePodSpecs)
+				want := computeSchedulingHash(log, tc.info.Obj, tc.info.TotalRequests, tc.info.EffectivePodSpecs, tc.info.TopologySpreading)
 				if tc.info.SchedulingHash != want {
 					t.Errorf("SchedulingHash = %q, does not describe the Info's own inputs (%q)", tc.info.SchedulingHash, want)
 				}
