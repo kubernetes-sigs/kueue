@@ -150,6 +150,7 @@ type Job batchv1.Job
 
 var _ jobframework.GenericJob = (*Job)(nil)
 var _ jobframework.JobWithReclaimablePods = (*Job)(nil)
+var _ jobframework.JobWithWorkloadReclaimablePods = (*Job)(nil)
 var _ jobframework.JobWithCustomStop = (*Job)(nil)
 var _ jobframework.JobWithManagedBy = (*Job)(nil)
 
@@ -222,6 +223,25 @@ func (j *Job) PodLabelSelector() string {
 }
 
 func (j *Job) ReclaimablePods(ctx context.Context, _ client.Client) ([]kueue.ReclaimablePod, error) {
+	return j.reclaimablePods(ctx, j.podsCount())
+}
+
+// ReclaimablePodsForWorkload uses the original request as the reclaim baseline.
+// Admission limits concurrency independently; completions describe remaining work.
+func (j *Job) ReclaimablePodsForWorkload(ctx context.Context, c client.Client, wl *kueue.Workload) ([]kueue.ReclaimablePod, error) {
+	// Work-queue Jobs, mutable completion targets, and workload slices retain
+	// their existing accounting; the original-request baseline requires fixed work.
+	if j.Spec.Completions != nil && j.partialAdmissionRequested() && !j.syncCompletionWithParallelism() && !jobframework.WorkloadSliceEnabled(j) {
+		for _, ps := range wl.Spec.PodSets {
+			if ps.Name == kueue.DefaultPodSetName {
+				return j.reclaimablePods(ctx, ps.Count)
+			}
+		}
+	}
+	return j.ReclaimablePods(ctx, c)
+}
+
+func (j *Job) reclaimablePods(ctx context.Context, count int32) ([]kueue.ReclaimablePod, error) {
 	log := ctrl.LoggerFrom(ctx)
 	parallelism := ptr.Deref(j.Spec.Parallelism, 1)
 	completions := ptr.Deref(j.Spec.Completions, parallelism)
@@ -242,7 +262,6 @@ func (j *Job) ReclaimablePods(ctx context.Context, _ client.Client) ([]kueue.Rec
 	// A single-pod Job or one with no terminal pods has nothing to reclaim; so
 	// does one whose remaining work still needs every Pod in the PodSet. Measure
 	// against the PodSet count rather than parallelism, which can exceed it.
-	count := j.podsCount()
 	reclaimable := int32(0)
 	if count > 1 && terminalCount > 0 {
 		if remaining := max(completions-terminalCount, 0); remaining < count {
