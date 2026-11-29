@@ -30,8 +30,10 @@ import "github.com/quasilyte/go-ruleguard/dsl"
 
 // discardedContext reports contexts silenced instead of used or propagated.
 func discardedContext(m dsl.Matcher) {
-	m.Match(`_ = $ctx`, `var _ = $ctx`).
-		Where(m["ctx"].Type.Implements("context.Context")).
+	// Match individual declaration specs, including those inside var groups.
+	// Require an omitted type so interface implementation assertions stay valid.
+	m.Match(`_ = $ctx`, `_ $*_ = $ctx`).
+		Where(!m["$$"].Contains(`_ $_ = $_`) && m["ctx"].Type.Implements("context.Context")).
 		Report(`do not discard context.Context; use or propagate $ctx, or name an unused context parameter _`)
 }
 
