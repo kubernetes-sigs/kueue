@@ -19,7 +19,6 @@ package list
 import (
 	"bytes"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -30,7 +29,6 @@ import (
 	"time"
 
 	"github.com/google/go-cmp/cmp"
-	"github.com/google/go-cmp/cmp/cmpopts"
 	kftraining "github.com/kubeflow/training-operator/pkg/apis/kubeflow.org/v1"
 	rayv1 "github.com/ray-project/kuberay/ray-operator/apis/ray/v1"
 	rayutils "github.com/ray-project/kuberay/ray-operator/controllers/ray/utils"
@@ -68,7 +66,7 @@ type podTestCase struct {
 	wantPodListNames     []string
 	podListFormat        string
 	wantOutErr           string
-	wantErr              error
+	wantErr              string
 }
 
 func TestPodCmd(t *testing.T) {
@@ -85,7 +83,7 @@ func TestPodCmd(t *testing.T) {
 			},
 			mapperGVKs: []schema.GroupVersionKind{batchv1.SchemeGroupVersion.WithKind("Job"), corev1.SchemeGroupVersion.WithKind("Pod")},
 			args:       []string{"--for", "job/test-job", "pod1"},
-			wantErr:    cmpopts.AnyError,
+			wantErr:    `unknown command "pod1" for "pods"`,
 		},
 		"invalid --for without slash": {
 			job: &batchv1.Job{
@@ -94,7 +92,7 @@ func TestPodCmd(t *testing.T) {
 				Namespace: metav1.NamespaceDefault,
 			},
 			args:    []string{"--for", "job"},
-			wantErr: errors.New("invalid value 'job' used in --for flag; value must be in the format TYPE[.API-GROUP]/NAME"),
+			wantErr: "invalid value 'job' used in --for flag; value must be in the format TYPE[.API-GROUP]/NAME",
 		},
 		"invalid --for with trailing slash": {
 			job: &batchv1.Job{
@@ -104,7 +102,7 @@ func TestPodCmd(t *testing.T) {
 			},
 			mapperGVKs: []schema.GroupVersionKind{batchv1.SchemeGroupVersion.WithKind("Job")},
 			args:       []string{"--for", "job/"},
-			wantErr:    errors.New("invalid value 'job/' used in --for flag; value must be in the format TYPE[.API-GROUP]/NAME"),
+			wantErr:    "invalid value 'job/' used in --for flag; value must be in the format TYPE[.API-GROUP]/NAME",
 		},
 		"invalid --for with multiple slashes": {
 			job: &batchv1.Job{
@@ -113,7 +111,7 @@ func TestPodCmd(t *testing.T) {
 				Namespace: metav1.NamespaceDefault,
 			},
 			args:    []string{"--for", "job/test/extra"},
-			wantErr: errors.New("arguments in resource/name form may not have more than one slash"),
+			wantErr: "arguments in resource/name form may not have more than one slash",
 		},
 		"list pods of batch/job with wide output": {
 			job: &batchv1.Job{
@@ -928,16 +926,11 @@ valid-pod-1   1/1     Running   0          <unknown>
 			cmd.SetArgs(tc.args)
 
 			gotErr := cmd.Execute()
-
-			if tc.wantErr != nil && tc.wantErr != cmpopts.AnyError {
-				var gotErrStr string
-				if gotErr != nil {
-					gotErrStr = gotErr.Error()
-				}
-				if diff := cmp.Diff(tc.wantErr.Error(), gotErrStr); diff != "" {
-					t.Errorf("Unexpected error (-want/+got)\n%s", diff)
-				}
-			} else if diff := cmp.Diff(tc.wantErr, gotErr, cmpopts.EquateErrors()); diff != "" {
+			var gotErrStr string
+			if gotErr != nil {
+				gotErrStr = gotErr.Error()
+			}
+			if diff := cmp.Diff(tc.wantErr, gotErrStr); diff != "" {
 				t.Errorf("Unexpected error (-want/+got)\n%s", diff)
 			}
 

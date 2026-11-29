@@ -80,8 +80,9 @@ func addForObjectFlagVar(cmd *cobra.Command, p *string) {
 }
 
 // decodeResourceTypeName handles type/name resource formats and returns a resource tuple
-// (empty or not), whether it successfully found one, and an error
-// copied from https://github.com/kubernetes/kubernetes/blob/8565e375251450a291f0af3c6195c7a5bf890292/staging/src/k8s.io/kubectl/pkg/cmd/events/events.go#L380
+// (empty or not), whether it successfully found one, and an error.
+// Returns found=false when either the resource type or name is empty.
+// Adapted from https://github.com/kubernetes/kubernetes/blob/8565e375251450a291f0af3c6195c7a5bf890292/staging/src/k8s.io/kubectl/pkg/cmd/events/events.go#L380
 func decodeResourceTypeName(mapper meta.RESTMapper, s string) (gvk schema.GroupVersionKind, name string, found bool, err error) {
 	seg := strings.Split(s, "/")
 	if len(seg) != 2 {
