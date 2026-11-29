@@ -7797,15 +7797,31 @@ var _ = ginkgo.Describe("Job with elastic jobs via workload-slices support", fun
 		})
 
 		// On its own the assertion above would also hold if the controller had
-		// simply not reconciled yet. Creating the class makes the slice move,
-		// which shows the reconcile was live and had been refusing the label.
-		ginkgo.By("checking the slice moves once the class exists", func() {
-			missingClass := utiltestingapi.MakeWorkloadPriorityClass("missing-wpc").PriorityValue(int32(highPriorityValue)).Obj()
-			behavioral.MustCreate(ctx, k8sClient, missingClass)
-			ginkgo.DeferCleanup(func() {
-				gomega.Expect(k8sClient.Delete(ctx, missingClass)).To(gomega.Succeed())
-			})
-			behavioral.ExpectWorkloadsWithWorkloadPriority(ctx, k8sClient, missingClass.Name, missingClass.Value, sliceKey)
+		// simply not reconciled yet. Completing the job shows the reconcile kept
+		// going past the missing class and finished the workload.
+		ginkgo.By("checking the slice finishes when the job completes", func() {
+			gomega.Eventually(func(g gomega.Gomega) {
+				g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(job), job)).Should(gomega.Succeed())
+				now := metav1.Now()
+				job.Status.StartTime = new(now)
+				job.Status.CompletionTime = new(now)
+				job.Status.Conditions = append(job.Status.Conditions,
+					batchv1.JobCondition{
+						Type:               batchv1.JobSuccessCriteriaMet,
+						Status:             corev1.ConditionTrue,
+						LastProbeTime:      now,
+						LastTransitionTime: now,
+					},
+					batchv1.JobCondition{
+						Type:               batchv1.JobComplete,
+						Status:             corev1.ConditionTrue,
+						LastProbeTime:      now,
+						LastTransitionTime: now,
+					},
+				)
+				g.Expect(k8sClient.Status().Update(ctx, job)).Should(gomega.Succeed())
+			}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
+			behavioral.ExpectWorkloadToFinish(ctx, k8sClient, sliceKey)
 		})
 	})
 

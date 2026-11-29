@@ -21,6 +21,7 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	arrayslices "slices"
 	"strconv"
 	"strings"
 	"time"
@@ -1725,7 +1726,7 @@ func updateWorkloadPriority(
 		// done, and failing here would stop the reconcile before its finish or
 		// eviction is handled. Its priority is left as it is until a later
 		// reconcile finds the class.
-		if apierrors.IsNotFound(err) && anyHasQuotaReservation(needsClassChange) {
+		if apierrors.IsNotFound(err) && arrayslices.ContainsFunc(needsClassChange, workload.HasQuotaReservation) {
 			log.V(4).Info("Leaving the priority of workloads that reserved quota unchanged, since the class the object asks for is not found")
 			return nil
 		}
@@ -1800,15 +1801,6 @@ func classifyWorkloadsForPriorityUpdate(log logr.Logger, jobPriorityClassName st
 		}
 	}
 	return sameClassName, needsClassChange
-}
-
-func anyHasQuotaReservation(wls []*kueue.Workload) bool {
-	for _, wl := range wls {
-		if workload.HasQuotaReservation(wl) {
-			return true
-		}
-	}
-	return false
 }
 
 // hasSameOrEmptyPriorityClass reports whether cur and ref agree on everything the
