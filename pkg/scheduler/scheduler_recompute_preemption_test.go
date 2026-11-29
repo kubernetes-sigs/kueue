@@ -18,8 +18,11 @@ package scheduler
 
 import (
 	"fmt"
+	"maps"
 	"testing"
 	"time"
+
+	"github.com/google/go-cmp/cmp"
 
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
@@ -30,7 +33,16 @@ import (
 
 	kueuealpha "sigs.k8s.io/kueue/apis/kueue/v1alpha1"
 	kueue "sigs.k8s.io/kueue/apis/kueue/v1beta2"
+	qcache "sigs.k8s.io/kueue/pkg/cache/queue"
+	schdcache "sigs.k8s.io/kueue/pkg/cache/scheduler"
+	"sigs.k8s.io/kueue/pkg/constants"
+	"sigs.k8s.io/kueue/pkg/controller/core/indexer"
 	"sigs.k8s.io/kueue/pkg/features"
+	"sigs.k8s.io/kueue/pkg/scheduler/flavorassigner"
+	"sigs.k8s.io/kueue/pkg/scheduler/preemption"
+	"sigs.k8s.io/kueue/pkg/scheduler/preemption/limits"
+	"sigs.k8s.io/kueue/pkg/scheduler/preemption/policy"
+	utiltesting "sigs.k8s.io/kueue/pkg/util/testing"
 	utiltestingalpha "sigs.k8s.io/kueue/pkg/util/testing/v1alpha1"
 	utiltestingapi "sigs.k8s.io/kueue/pkg/util/testing/v1beta2"
 	testingnode "sigs.k8s.io/kueue/pkg/util/testingjobs/node"
@@ -2671,4 +2683,102 @@ func TestScheduleRecomputePreemptionTargets(t *testing.T) {
 		resourceFlavors: resourceFlavors,
 		fakeClock:       fakeClock,
 	}, cases)
+}
+
+// TestRecomputeAssignmentAfterPartialPreemption checks both recomputation paths
+// against an earlier shrink from five CPUs to two, leaving another three-CPU
+// workload running. The recomputation must retain both workloads' usage.
+func TestRecomputeAssignmentAfterPartialPreemption(t *testing.T) {
+	cases := map[string]struct {
+		limits   bool
+		request  string
+		wantMode flavorassigner.FlavorAssignmentMode
+	}{
+		"overlap fits after shrink":    {request: "3", wantMode: flavorassigner.DeferredFit},
+		"overlap retains victim usage": {request: "4", wantMode: flavorassigner.Preempt},
+		"limits fits after shrink":     {limits: true, request: "3", wantMode: flavorassigner.DeferredFit},
+		"limits retains victim usage":  {limits: true, request: "4", wantMode: flavorassigner.Preempt},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			features.SetFeatureGatesDuringTest(t, map[featuregate.Feature]bool{
+				features.PartialPreemption:                               true,
+				features.ConfigurablePreemptions:                         tc.limits,
+				features.SchedulerLibraryIntegration:                     false,
+				features.RecomputeAssignmentUponPreemptionTargetsOverlap: true,
+				features.ConfigurablePreemptionLimits:                    tc.limits,
+			})
+			ctx, log := utiltesting.ContextWithLog(t)
+			now := time.Unix(1700000000, 0)
+			victim := utiltestingapi.MakeWorkload("victim", "default").
+				Annotation(constants.PartialPreemptionAnnotation, "true").
+				PodSets(*utiltestingapi.MakePodSet("main", 5).Request(corev1.ResourceCPU, "1").PartialPreemptionMinRetainedCount(2).Obj()).
+				SimpleReserveQuota("a", "default", now).Obj()
+			other := utiltestingapi.MakeWorkload("other", "default").Request(corev1.ResourceCPU, "3").
+				SimpleReserveQuota("a", "default", now).Obj()
+			cl := utiltesting.NewClientBuilder().WithObjects(victim, other).
+				WithIndex(&corev1.LimitRange{}, indexer.LimitRangeHasContainerOrPodType, indexer.IndexLimitRangeHasContainerOrPodType).Build()
+			cache := schdcache.New(cl)
+			cache.AddOrUpdateResourceFlavor(log, utiltestingapi.MakeResourceFlavor("default").Obj())
+			if err := cache.AddClusterQueue(ctx, utiltestingapi.MakeClusterQueue("a").ResourceGroup(
+				*utiltestingapi.MakeFlavorQuotas("default").Resource(corev1.ResourceCPU, "8").Obj(),
+			).Obj()); err != nil {
+				t.Fatal(err)
+			}
+			snapshot, err := cache.Snapshot(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			cq := snapshot.ClusterQueue("a")
+			beforeWorkloads := maps.Clone(cq.Workloads)
+			beforeUsage := maps.Clone(cq.ResourceNode.Usage)
+			full := cq.Workloads[workload.Key(victim)]
+			reduced := *full
+			reduced.TotalRequests = []workload.PodSetResources{*full.TotalRequests[0].ScaledTo(2)}
+			earlier := &preemption.Target{WorkloadInfo: full, WorkloadCq: cq,
+				PartialPreemption: &policy.PartialPreemptionTarget{PodSet: "main", RetainedCount: 2, ReducedInfo: &reduced},
+			}
+			preempted := preemption.PreemptedWorkloads{workload.Key(victim): earlier}
+			nominatedTarget := earlier
+			tracker := limits.NewPreemptionLimitTracker()
+			if tc.limits {
+				limit := utiltestingalpha.MakePreemptionLimit("global", kueuealpha.GlobalLimitAggregation).
+					UID("global").Limit(1).WindowSeconds(60).Obj()
+				consumed := policy.ConsumedLimits{"global": policy.NewConsumedLimit(limit, "")}
+				tracker.Sync(limit)
+				tracker.Record(now, consumed)
+				nominatedTarget = &preemption.Target{WorkloadInfo: cq.Workloads[workload.Key(other)], WorkloadCq: cq,
+					ConfigurablePreemptionReasonData: &policy.ConfigurablePreemptionReasonData{ConsumedLimits: consumed},
+				}
+			}
+			sched := New(nil, cache, cl, &utiltesting.EventRecorder{},
+				WithClock(t, testingclock.NewFakeClock(now)), WithPreemptionLimitTracker(tracker))
+			sched.preemptor.SnapshotPreemptionLimits()
+			incoming := workload.NewInfo(log, utiltestingapi.MakeWorkload("incoming", "default").Request(corev1.ResourceCPU, tc.request).Obj())
+			incoming.ClusterQueue = "a"
+			result, err := sched.getAssignments(ctx, log, incoming, snapshot)
+			if err != nil {
+				t.Fatal(err)
+			}
+			e := &entry{Head: qcache.Head{Info: *incoming}, clusterQueueSnapshot: cq}
+			e.recordAssignment(result)
+			// The nomination preceded the earlier in-cycle partial preemption.
+			e.preemptionTargets = []*preemption.Target{nominatedTarget}
+			if _, err := sched.updateAssignmentIfNeeded(ctx, log, e, snapshot, cq, preempted); err != nil {
+				t.Fatal(err)
+			}
+			if got := e.assignment.RepresentativeMode(); got != tc.wantMode {
+				t.Errorf("assignment mode: got %v, want %v", got, tc.wantMode)
+			}
+			if len(e.preemptionTargets) != 0 {
+				t.Errorf("unexpected new preemption targets: %v", e.preemptionTargets)
+			}
+			if diff := cmp.Diff(beforeWorkloads, cq.Workloads, cmp.Comparer(func(a, b *workload.Info) bool { return a == b })); diff != "" {
+				t.Errorf("workloads not restored (-want,+got):\n%s", diff)
+			}
+			if diff := cmp.Diff(beforeUsage, cq.ResourceNode.Usage); diff != "" {
+				t.Errorf("quota not restored (-want,+got):\n%s", diff)
+			}
+		})
+	}
 }
