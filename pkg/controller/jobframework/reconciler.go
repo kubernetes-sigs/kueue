@@ -1725,8 +1725,10 @@ func updateWorkloadPriority(
 		// a workload that reserved quota belongs to a job that may be running or
 		// done, and failing here would stop the reconcile before its finish or
 		// eviction is handled. Its priority is left as it is until a later
-		// reconcile finds the class.
-		if apierrors.IsNotFound(err) && arrayslices.ContainsFunc(needsClassChange, workload.HasQuotaReservation) {
+		// reconcile finds the class. A reserved workload that already names the
+		// class counts too, since an earlier partial write can leave it there.
+		if apierrors.IsNotFound(err) && (arrayslices.ContainsFunc(needsClassChange, workload.HasQuotaReservation) ||
+			arrayslices.ContainsFunc(sameClassName, workload.HasQuotaReservation)) {
 			log.V(4).Info("Leaving the priority of workloads that reserved quota unchanged, since the class the object asks for is not found")
 			return nil
 		}
