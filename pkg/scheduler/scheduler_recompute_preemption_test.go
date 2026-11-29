@@ -23,7 +23,6 @@ import (
 	"time"
 
 	"github.com/google/go-cmp/cmp"
-
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -33,7 +32,6 @@ import (
 
 	kueuealpha "sigs.k8s.io/kueue/apis/kueue/v1alpha1"
 	kueue "sigs.k8s.io/kueue/apis/kueue/v1beta2"
-	qcache "sigs.k8s.io/kueue/pkg/cache/queue"
 	schdcache "sigs.k8s.io/kueue/pkg/cache/scheduler"
 	"sigs.k8s.io/kueue/pkg/constants"
 	"sigs.k8s.io/kueue/pkg/controller/core/indexer"
@@ -2760,7 +2758,7 @@ func TestRecomputeAssignmentAfterPartialPreemption(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			e := &entry{Head: qcache.Head{Info: *incoming}, clusterQueueSnapshot: cq}
+			e := &entry{Info: *incoming, clusterQueueSnapshot: cq}
 			e.recordAssignment(result)
 			// The nomination preceded the earlier in-cycle partial preemption.
 			e.preemptionTargets = []*preemption.Target{nominatedTarget}
