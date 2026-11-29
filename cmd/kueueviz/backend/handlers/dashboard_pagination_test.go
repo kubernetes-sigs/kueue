@@ -169,7 +169,6 @@ func TestPaginatedDashboardLinksOffPagePreemptor(t *testing.T) {
 	if diff := cmp.Diff(want, data.(map[string]any)["workloads_by_uid"]); diff != "" {
 		t.Errorf("namespace filter leaked a preemptor link (-want,+got):\n%s", diff)
 	}
-
 }
 
 func TestDashboardRejectsInvalidPagination(t *testing.T) {
@@ -211,7 +210,7 @@ func BenchmarkDashboardPagination(b *testing.B) {
 		for _, paginated := range []bool{false, true} {
 			b.Run(fmt.Sprintf("workloads=%d/paginated=%t", count, paginated), func(b *testing.B) {
 				client := &fakeDashboardClient{}
-				for i := 0; i < count; i++ {
+				for i := range count {
 					client.workloads = append(client.workloads, makeDashboardWorkload(fmt.Sprintf("wl-%05d", i), "ns", fmt.Sprintf("uid-%d", i), fmt.Sprintf("job-%d", i)))
 				}
 				h := &Handlers{client: client}
