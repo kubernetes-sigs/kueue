@@ -20,8 +20,9 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"maps"
 	"reflect"
+	"slices"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -30,12 +31,17 @@ import (
 	"github.com/google/go-cmp/cmp"
 	"github.com/google/go-cmp/cmp/cmpopts"
 	corev1 "k8s.io/api/core/v1"
+	resourcev1 "k8s.io/api/resource/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/util/managedfields"
+	utilruntime "k8s.io/apimachinery/pkg/util/runtime"
 	"k8s.io/apimachinery/pkg/util/sets"
 	"k8s.io/apimachinery/pkg/util/validation/field"
+	clientgoapplyconfigurations "k8s.io/client-go/applyconfigurations"
+	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
 	"k8s.io/client-go/util/retry"
 	"k8s.io/component-base/featuregate"
 	"k8s.io/component-base/metrics/testutil"
@@ -43,9 +49,11 @@ import (
 	testingclock "k8s.io/utils/clock/testing"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 
 	config "sigs.k8s.io/kueue/apis/config/v1beta2"
+	kueuealpha "sigs.k8s.io/kueue/apis/kueue/v1alpha1"
 	kueue "sigs.k8s.io/kueue/apis/kueue/v1beta2"
 	qcache "sigs.k8s.io/kueue/pkg/cache/queue"
 	schdcache "sigs.k8s.io/kueue/pkg/cache/scheduler"
@@ -56,6 +64,8 @@ import (
 	"sigs.k8s.io/kueue/pkg/scheduler/flavorassigner"
 	"sigs.k8s.io/kueue/pkg/scheduler/preemption"
 	preemptexpectations "sigs.k8s.io/kueue/pkg/scheduler/preemption/expectations"
+	"sigs.k8s.io/kueue/pkg/scheduler/preemption/limits"
+	"sigs.k8s.io/kueue/pkg/scheduler/preemption/policy"
 	"sigs.k8s.io/kueue/pkg/util/limitrange"
 	"sigs.k8s.io/kueue/pkg/util/roletracker"
 	"sigs.k8s.io/kueue/pkg/util/routine"
@@ -74,6 +84,38 @@ var cmpDump = cmp.Options{
 	// Queue dumps have no defined order: DumpInadmissible iterates a map, DumpActive
 	// walks the heap. Sort so cases with several workloads per ClusterQueue are stable.
 	cmpopts.SortSlices(func(a, b workload.Reference) bool { return a < b }),
+}
+
+// EquateEmpty only applies to slices and maps. Check the type without a
+// reflected filter call for every scalar field in a Workload.
+var cmpEquateEmpty = cmp.FilterPath(func(p cmp.Path) bool {
+	t := p.Last().Type()
+	return t != nil && (t.Kind() == reflect.Slice || t.Kind() == reflect.Map)
+}, cmpopts.EquateEmpty())
+
+// sortWorkloadConditions sorts caller-owned copies before comparison, avoiding
+// a reflection-based SortSlices filter on every field of each Workload.
+func sortWorkloadConditions(workloads []kueue.Workload) {
+	for i := range workloads {
+		slices.SortStableFunc(workloads[i].Status.Conditions, func(a, b metav1.Condition) int {
+			return strings.Compare(a.Type, b.Type)
+		})
+	}
+}
+
+func newSchedulerClientBuilder() *fake.ClientBuilder {
+	// The managed-fields tracker rebuilds its RESTMapper from the entire scheme
+	// on writes. Register only the APIs these tests use, in a fresh scheme for
+	// each client, to keep both mapper construction and test state isolated.
+	scheme := runtime.NewScheme()
+	utilruntime.Must(corev1.AddToScheme(scheme))
+	utilruntime.Must(resourcev1.AddToScheme(scheme))
+	utilruntime.Must(kueue.AddToScheme(scheme))
+	utilruntime.Must(kueuealpha.AddToScheme(scheme))
+	return utiltesting.NewClientBuilderWithScheme(scheme).
+		// These are the fake client's default converters. Reuse the read-only
+		// client-go scheme instead of registering it again for each Build call.
+		WithTypeConverters(clientgoapplyconfigurations.NewTypeConverter(clientgoscheme.Scheme), managedfields.NewDeducedTypeConverter())
 }
 
 // scheduleTestCase is the shared case definition for the core scheduling tests
@@ -125,6 +167,16 @@ type scheduleTestCase struct {
 	// wantPreemptionTargetRecomputations is a map of (cluster_queue, result) -> expected counter value
 	// for the preemption_target_recomputations_total metric.
 	wantPreemptionTargetRecomputations map[string]map[string]int
+
+	// recordedPreemptions are recorded in the PreemptionLimitTracker before the cycle.
+	recordedPreemptions           []recordedPreemption
+	wantClusterQueueRequeueDelays map[kueue.ClusterQueueReference]time.Duration
+	wantCohortRequeueDelays       map[kueue.CohortReference]time.Duration
+}
+
+type recordedPreemption struct {
+	at       time.Time
+	consumed policy.ConsumedLimits
 }
 
 // scheduleTestConfig carries the per-suite fixtures and knobs shared by the core
@@ -174,9 +226,9 @@ func runScheduleTestCases(t *testing.T, cfg scheduleTestConfig, cases map[string
 					features.SetFeatureGatesDuringTest(t, scenario)
 					metrics.AdmissionCyclePreemptionSkips.Reset()
 					metrics.PreemptionTargetRecomputationsTotal.Reset()
-					fg := map[featuregate.Feature]bool{}
-					maps.Copy(fg, tc.featureGates)
-					features.SetFeatureGatesDuringTest(t, fg)
+					if len(tc.featureGates) > 0 {
+						features.SetFeatureGatesDuringTest(t, tc.featureGates)
+					}
 
 					ctx, log := utiltesting.ContextWithLog(t)
 
@@ -205,7 +257,7 @@ func runScheduleTestCases(t *testing.T, cfg scheduleTestConfig, cases map[string
 					allQueues := append(cfg.queues, tc.additionalLocalQueues...)
 					allClusterQueues := append(cfg.clusterQueues, tc.additionalClusterQueues...)
 
-					clientBuilder := utiltesting.NewClientBuilder().
+					clientBuilder := newSchedulerClientBuilder().
 						WithLists(&kueue.WorkloadList{Items: tc.workloads}, &kueue.LocalQueueList{Items: allQueues}).
 						WithObjects(append(
 							[]client.Object{
@@ -236,7 +288,7 @@ func runScheduleTestCases(t *testing.T, cfg scheduleTestConfig, cases map[string
 					cl := clientBuilder.Build()
 					recorder := &utiltesting.EventRecorder{}
 					cqCache := schdcache.New(cl)
-					qManager := qcache.NewManagerForUnitTests(cl, cqCache)
+					qManager, requeuer := qcache.NewManagerForUnitTestsWithRequeuer(cl, cqCache)
 					// Workloads are loaded into queues or clusterQueues as we add them.
 					for _, q := range allQueues {
 						if err := qManager.AddLocalQueue(ctx, &q); err != nil {
@@ -282,6 +334,24 @@ func runScheduleTestCases(t *testing.T, cfg scheduleTestConfig, cases map[string
 					}
 					if tc.refillBudget != nil {
 						schedulerOpts = append(schedulerOpts, WithRefillBudget(*tc.refillBudget))
+					}
+					var limitObjs []*kueuealpha.PreemptionLimit
+					for _, obj := range tc.objects {
+						if limit, ok := obj.(*kueuealpha.PreemptionLimit); ok {
+							limitObjs = append(limitObjs, limit)
+						}
+					}
+					if features.Enabled(features.ConfigurablePreemptionLimits) || len(limitObjs) > 0 || len(tc.recordedPreemptions) > 0 {
+						// Sync any PreemptionLimits configured in the test so FG-off cases also
+						// exercise the scheduler's feature-gate guards against a populated tracker.
+						tracker := limits.NewPreemptionLimitTracker()
+						for _, limit := range limitObjs {
+							tracker.Sync(limit)
+						}
+						for _, rec := range tc.recordedPreemptions {
+							tracker.Record(rec.at, rec.consumed)
+						}
+						schedulerOpts = append(schedulerOpts, WithPreemptionLimitTracker(tracker))
 					}
 					scheduler := New(qManager, cqCache, cl, recorder, schedulerOpts...)
 					wg := sync.WaitGroup{}
@@ -337,11 +407,13 @@ func runScheduleTestCases(t *testing.T, cfg scheduleTestConfig, cases map[string
 						t.Fatalf("Unexpected list workloads error: %v", err)
 					}
 
+					sortWorkloadConditions(wantWorkloads)
+					sortWorkloadConditions(wantWorkloadUseMergePatch)
+					sortWorkloadConditions(gotWorkloads.Items)
 					workloadCmpOpts := cmp.Options{
-						cmpopts.EquateEmpty(),
+						cmpEquateEmpty,
 						cmpopts.IgnoreFields(kueue.AdmissionCheckState{}, "LastTransitionTime"),
 						cmpopts.IgnoreFields(kueue.Workload{}, "ObjectMeta.ResourceVersion", "ObjectMeta.CreationTimestamp"),
-						cmpopts.SortSlices(func(a, b metav1.Condition) bool { return a.Type < b.Type }),
 					}
 					if cfg.unorderedWorkloads {
 						workloadCmpOpts = append(workloadCmpOpts, cmpopts.SortSlices(func(a, b kueue.Workload) bool { return a.Name < b.Name }))
@@ -371,6 +443,12 @@ func runScheduleTestCases(t *testing.T, cfg scheduleTestConfig, cases map[string
 					qDumpInadmissible := qManager.DumpInadmissible()
 					if diff := cmp.Diff(tc.wantInadmissibleLeft, qDumpInadmissible, cmpDump...); diff != "" {
 						t.Errorf("Unexpected elements left in inadmissible workloads (-want,+got):\n%s", diff)
+					}
+					if diff := cmp.Diff(tc.wantClusterQueueRequeueDelays, requeuer.ClusterQueueDelays(), cmpopts.EquateEmpty()); diff != "" {
+						t.Errorf("Unexpected ClusterQueue requeue delays (-want,+got):\n%s", diff)
+					}
+					if diff := cmp.Diff(tc.wantCohortRequeueDelays, requeuer.CohortDelays(), cmpopts.EquateEmpty()); diff != "" {
+						t.Errorf("Unexpected Cohort requeue delays (-want,+got):\n%s", diff)
 					}
 					// Every workload the cycle popped owes the queue an exit; only the
 					// admitted ones keep their claim, until the cache hands them over.
@@ -9396,10 +9474,6 @@ func TestSchedule(t *testing.T) {
 		// evaluated. It fails with NoFit, so the siblings sharing its hash are bulk-moved
 		// to inadmissible and carry no condition.
 		"equivalent workloads sharing PodSet names are bulk-moved to inadmissible": {
-			featureGates: map[featuregate.Feature]bool{
-				features.SchedulingEquivalenceHashing:          true,
-				features.FlavorFungibilityPreserveScanProgress: true,
-			},
 			additionalClusterQueues: []kueue.ClusterQueue{
 				*utiltestingapi.MakeClusterQueue("hash-cq").
 					ResourceGroup(
@@ -9498,11 +9572,7 @@ func TestSchedule(t *testing.T) {
 		// do via the kueue.x-k8s.io/role-hash annotation. With the name in the hash the
 		// bulk-move matches nothing and the siblings stay in the active heap.
 		"equivalent workloads with distinct PodSet names are not bulk-moved; SchedulingEquivalenceHashingIgnorePodSetName disabled": {
-			featureGates: map[featuregate.Feature]bool{
-				features.SchedulingEquivalenceHashing:                 true,
-				features.SchedulingEquivalenceHashingIgnorePodSetName: false,
-				features.FlavorFungibilityPreserveScanProgress:        true,
-			},
+			featureGates: map[featuregate.Feature]bool{features.SchedulingEquivalenceHashingIgnorePodSetName: false},
 			additionalClusterQueues: []kueue.ClusterQueue{
 				*utiltestingapi.MakeClusterQueue("hash-cq").
 					ResourceGroup(
@@ -9603,11 +9673,7 @@ func TestSchedule(t *testing.T) {
 		// The same distinct-name workloads once the name is out of the hash. They now
 		// share one class, so the siblings are bulk-moved after the head fails.
 		"equivalent workloads with distinct PodSet names are bulk-moved; SchedulingEquivalenceHashingIgnorePodSetName enabled": {
-			featureGates: map[featuregate.Feature]bool{
-				features.SchedulingEquivalenceHashing:                 true,
-				features.SchedulingEquivalenceHashingIgnorePodSetName: true,
-				features.FlavorFungibilityPreserveScanProgress:        true,
-			},
+			featureGates: map[featuregate.Feature]bool{features.SchedulingEquivalenceHashingIgnorePodSetName: true},
 			additionalClusterQueues: []kueue.ClusterQueue{
 				*utiltestingapi.MakeClusterQueue("hash-cq").
 					ResourceGroup(
@@ -9706,9 +9772,7 @@ func TestSchedule(t *testing.T) {
 		// independent of the PodSet name, so the siblings still get their own class.
 		"equivalent workloads with distinct PodSet names are not bulk-moved; ConcurrentAdmission enabled, SchedulingEquivalenceHashingIgnorePodSetName disabled": {
 			featureGates: map[featuregate.Feature]bool{
-				features.SchedulingEquivalenceHashing:                 true,
 				features.SchedulingEquivalenceHashingIgnorePodSetName: false,
-				features.FlavorFungibilityPreserveScanProgress:        true,
 				features.ConcurrentAdmission:                          true,
 			},
 			additionalClusterQueues: []kueue.ClusterQueue{
@@ -9796,9 +9860,6 @@ func TestSchedule(t *testing.T) {
 		// old-1, while new-2 needs 6 more on top of old-2. Only 2 CPUs are free, so new-1
 		// fits and new-2 does not. The NoFit of new-2 must not bulk-move new-1.
 		"replacement workload slices with the same requests are not bulk-moved when they replace different slices": {
-			featureGates: map[featuregate.Feature]bool{
-				features.SchedulingEquivalenceHashing: true,
-			},
 			additionalClusterQueues: []kueue.ClusterQueue{
 				*utiltestingapi.MakeClusterQueue("hash-cq").
 					ResourceGroup(

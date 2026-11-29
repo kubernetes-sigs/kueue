@@ -25,7 +25,6 @@ import (
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
-	"k8s.io/apimachinery/pkg/api/equality"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	apimeta "k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -75,11 +74,16 @@ const (
 	ProvisioningCondition      = "Provisioning"
 	ReasonFitsExistingCapacity = "FitsExistingCapacity"
 
-	CheckInactiveMessage    = "the check is not active"
-	NoBufferNeededMessage   = "the workload has no podsets requesting managed resources"
-	buffersReadyMessage     = "CapacityBuffers fit existing capacity"
-	buffersPendingMessage   = "waiting for CapacityBuffers to fit existing capacity"
-	buffersTimedOutTemplate = "CapacityBuffers did not fit existing capacity within %ds"
+	CheckInactiveMessage       = "the check is not active"
+	NoBufferNeededMessage      = "the workload has no podsets requesting managed resources"
+	AdmittedBeforeCheckMessage = "the workload was admitted before the check was added"
+	buffersReadyMessage        = "CapacityBuffers fit existing capacity"
+	buffersPendingMessage      = "waiting for CapacityBuffers to fit existing capacity"
+	buffersTimedOutTemplate    = "CapacityBuffers did not fit existing capacity within %ds"
+	// topologyTimedOutTemplate is used when the check is Ready, but Topology Aware
+	// Scheduling could not assign a topology to the workload in time. The check
+	// can be Ready without buffers, so the message does not mention them.
+	topologyTimedOutTemplate = "the topology was not assigned within %ds after the check became Ready"
 
 	defaultBackoffBaseSeconds = 60
 	defaultBackoffMaxSeconds  = 1800
@@ -200,6 +204,27 @@ func (c *Controller) Reconcile(ctx context.Context, req reconcile.Request) (reco
 			continue
 		}
 
+		// With Topology Aware Scheduling, the topology is assigned only after the
+		// check is Ready. If the topology never fits, for example because the
+		// autoscaler spread the capacity across topology domains, the workload
+		// would keep its quota and its buffers. The timeout also covers this wait.
+		// It is measured from the Ready transition, so buffers that fit late still
+		// give the scheduler time to assign the topology.
+		//
+		// This looks at every PodSet of the workload, also PodSets that another
+		// check delays, as ProvisioningRequest does when its booking expires.
+		if checkState.State == kueue.CheckStateReady && workload.HasTopologyAssignmentsPending(wl) {
+			remaining, hasTimeout := topologyTimeoutRemaining(cbc, &checkState, c.clock)
+			switch {
+			case hasTimeout && remaining <= 0:
+				c.setTimedOut(&checkState, cbc, topologyTimedOutTemplate)
+				newStates = append(newStates, checkState)
+			case hasTimeout && (requeueAfter == 0 || remaining < requeueAfter):
+				requeueAfter = remaining
+			}
+			continue
+		}
+
 		// A ready check keeps its buffers until the workload is admitted, so that the
 		// capacity is not released while other admission checks are pending. A Retry
 		// check is reset to Pending when Kueue evicts the workload.
@@ -244,6 +269,13 @@ func (c *Controller) syncPendingCheck(
 	checkState kueue.AdmissionCheckState,
 	buffers []*autoscaling.CapacityBuffer,
 ) (kueue.AdmissionCheckState, time.Duration, error) {
+	// Kueue adds a new check to admitted workloads too, and a check that times out
+	// would evict a workload that does not need the buffers.
+	if workload.IsAdmitted(wl) {
+		setCheckState(&checkState, kueue.CheckStateReady, AdmittedBeforeCheckMessage)
+		return checkState, 0, nil
+	}
+
 	podSets := requiredPodSets(wl, cbc)
 	if len(podSets) == 0 {
 		setCheckState(&checkState, kueue.CheckStateReady, NoBufferNeededMessage)
@@ -254,7 +286,7 @@ func (c *Controller) syncPendingCheck(
 	// quota of a workload whose buffers cannot be created.
 	remaining, hasTimeout := timeoutRemaining(cbc, wl, c.clock)
 	if hasTimeout && remaining <= 0 && !buffersReadyForPodSets(podSets, buffers) {
-		c.setTimedOut(&checkState, cbc)
+		c.setTimedOut(&checkState, cbc, buffersTimedOutTemplate)
 		return checkState, 0, nil
 	}
 
@@ -273,7 +305,7 @@ func (c *Controller) syncPendingCheck(
 		setCheckState(&checkState, kueue.CheckStateReady, buffersReadyMessage)
 		checkState.PodSetUpdates = gatedPodSetUpdates(podSets)
 	case hasTimeout && remaining <= 0:
-		c.setTimedOut(&checkState, cbc)
+		c.setTimedOut(&checkState, cbc, buffersTimedOutTemplate)
 	case hasTimeout:
 		setCheckState(&checkState, kueue.CheckStatePending, buffersPendingMessage)
 		return checkState, remaining, nil
@@ -570,9 +602,7 @@ func (c *Controller) syncPodTemplate(ctx context.Context, wl *kueue.Workload, de
 		if !metav1.IsControlledBy(existing, wl) {
 			return &foreignObjectError{kind: "PodTemplate", name: existing.Name}
 		}
-		if equalityutil.ComparePodTemplate(&existing.Template.Spec, &desired.Template.Spec) &&
-			equality.Semantic.DeepEqual(existing.Template.Spec.NodeSelector, desired.Template.Spec.NodeSelector) &&
-			equality.Semantic.DeepEqual(existing.Template.Spec.Affinity, desired.Template.Spec.Affinity) {
+		if equalityutil.CompareProvisioningPodTemplates(existing, desired) {
 			return nil
 		}
 		if err := c.client.Delete(ctx, existing); client.IgnoreNotFound(err) != nil {
@@ -684,8 +714,19 @@ func timeoutRemaining(cbc *kueuealpha.CapacityBufferConfig, wl *kueue.Workload, 
 	return timeout - workload.QuotaReservedWaitTime(wl, clk), true
 }
 
-func (c *Controller) setTimedOut(checkState *kueue.AdmissionCheckState, cbc *kueuealpha.CapacityBufferConfig) {
-	setCheckState(checkState, kueue.CheckStateRetry, fmt.Sprintf(buffersTimedOutTemplate, *cbc.Spec.TimeoutSeconds))
+// topologyTimeoutRemaining returns how long a Ready check can still wait for the
+// delayed topology assignment, and false if the config has no timeout. The wait
+// starts when the check became Ready.
+func topologyTimeoutRemaining(cbc *kueuealpha.CapacityBufferConfig, checkState *kueue.AdmissionCheckState, clk clock.Clock) (time.Duration, bool) {
+	if cbc.Spec.TimeoutSeconds == nil {
+		return 0, false
+	}
+	timeout := time.Duration(*cbc.Spec.TimeoutSeconds) * time.Second
+	return timeout - clk.Since(checkState.LastTransitionTime.Time), true
+}
+
+func (c *Controller) setTimedOut(checkState *kueue.AdmissionCheckState, cbc *kueuealpha.CapacityBufferConfig, template string) {
+	setCheckState(checkState, kueue.CheckStateRetry, fmt.Sprintf(template, *cbc.Spec.TimeoutSeconds))
 	// Without a backoff the workload would reserve quota again right away.
 	workload.UpdateAdmissionCheckRequeueState(checkState, backoffBaseSeconds(cbc), backoffMaxSeconds(cbc), c.clock)
 }

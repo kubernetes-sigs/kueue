@@ -476,6 +476,22 @@ func (w *CandidateSelectorWrapper) NumericLabels(constraints ...kueuealpha.Preem
 	return w
 }
 
+func (w *CandidateSelectorWrapper) Execution(constraint *kueuealpha.PreemptionConfigDurationConstraint) *CandidateSelectorWrapper {
+	if w.TimeConstraints == nil {
+		w.TimeConstraints = &kueuealpha.PreemptionConfigTimeConstraints{}
+	}
+	w.TimeConstraints.Execution = constraint
+	return w
+}
+
+func (w *CandidateSelectorWrapper) SinceCreation(constraint *kueuealpha.PreemptionConfigDurationConstraint) *CandidateSelectorWrapper {
+	if w.TimeConstraints == nil {
+		w.TimeConstraints = &kueuealpha.PreemptionConfigTimeConstraints{}
+	}
+	w.TimeConstraints.SinceCreation = constraint
+	return w
+}
+
 // Obj returns the inner PreemptionConfigPreemptionCandidateSelector.
 func (w *CandidateSelectorWrapper) Obj() kueuealpha.PreemptionConfigPreemptionCandidateSelector {
 	return w.PreemptionConfigPreemptionCandidateSelector
@@ -507,6 +523,63 @@ func appendPriorityClassRequirement(
 		Operator: operator,
 		Values:   names,
 	})
+}
+
+type PreemptionConfigTimeConstraintsWrapper struct {
+	kueuealpha.PreemptionConfigTimeConstraints
+}
+
+func MakeTimeConstraints() *PreemptionConfigTimeConstraintsWrapper {
+	return &PreemptionConfigTimeConstraintsWrapper{}
+}
+
+func (w *PreemptionConfigTimeConstraintsWrapper) Execution(constraint *kueuealpha.PreemptionConfigDurationConstraint) *PreemptionConfigTimeConstraintsWrapper {
+	w.PreemptionConfigTimeConstraints.Execution = constraint
+	return w
+}
+
+func (w *PreemptionConfigTimeConstraintsWrapper) SinceCreation(constraint *kueuealpha.PreemptionConfigDurationConstraint) *PreemptionConfigTimeConstraintsWrapper {
+	w.PreemptionConfigTimeConstraints.SinceCreation = constraint
+	return w
+}
+
+func (w *PreemptionConfigTimeConstraintsWrapper) Clone() *PreemptionConfigTimeConstraintsWrapper {
+	return &PreemptionConfigTimeConstraintsWrapper{PreemptionConfigTimeConstraints: *w.DeepCopy()}
+}
+
+func (w *PreemptionConfigTimeConstraintsWrapper) Obj() *kueuealpha.PreemptionConfigTimeConstraints {
+	return &w.PreemptionConfigTimeConstraints
+}
+
+type PreemptionConfigDurationConstraintWrapper struct {
+	kueuealpha.PreemptionConfigDurationConstraint
+}
+
+func MakeDurationConstraint() *PreemptionConfigDurationConstraintWrapper {
+	return &PreemptionConfigDurationConstraintWrapper{}
+}
+
+func (w *PreemptionConfigDurationConstraintWrapper) MinSeconds(value int32) *PreemptionConfigDurationConstraintWrapper {
+	w.PreemptionConfigDurationConstraint.MinSeconds = &value
+	return w
+}
+
+func (w *PreemptionConfigDurationConstraintWrapper) MaxSeconds(value int32) *PreemptionConfigDurationConstraintWrapper {
+	w.PreemptionConfigDurationConstraint.MaxSeconds = &value
+	return w
+}
+
+func (w *PreemptionConfigDurationConstraintWrapper) Comparison(value kueuealpha.NumericComparison) *PreemptionConfigDurationConstraintWrapper {
+	w.PreemptionConfigDurationConstraint.Comparison = &value
+	return w
+}
+
+func (w *PreemptionConfigDurationConstraintWrapper) Clone() *PreemptionConfigDurationConstraintWrapper {
+	return &PreemptionConfigDurationConstraintWrapper{PreemptionConfigDurationConstraint: *w.DeepCopy()}
+}
+
+func (w *PreemptionConfigDurationConstraintWrapper) Obj() *kueuealpha.PreemptionConfigDurationConstraint {
+	return &w.PreemptionConfigDurationConstraint
 }
 
 // MultiKueueCapacityProviderConfigWrapper wraps a MultiKueueCapacityProviderConfig.
@@ -618,5 +691,11 @@ func (pl *PreemptionLimitWrapper) PreemptorClusterQueueSelector(selector *metav1
 // PreempteeClusterQueueSelector sets the selector of the preemptee ClusterQueues the limit applies to.
 func (pl *PreemptionLimitWrapper) PreempteeClusterQueueSelector(selector *metav1.LabelSelector) *PreemptionLimitWrapper {
 	pl.Spec.PreempteeClusterQueueSelector = selector
+	return pl
+}
+
+// Generation sets the generation of the PreemptionLimit.
+func (pl *PreemptionLimitWrapper) Generation(generation int64) *PreemptionLimitWrapper {
+	pl.ObjectMeta.Generation = generation
 	return pl
 }
