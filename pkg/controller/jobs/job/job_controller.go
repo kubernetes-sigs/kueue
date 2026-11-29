@@ -229,9 +229,10 @@ func (j *Job) ReclaimablePods(ctx context.Context, _ client.Client) ([]kueue.Rec
 // ReclaimablePodsForWorkload uses the original request as the reclaim baseline.
 // Admission limits concurrency independently; completions describe remaining work.
 func (j *Job) ReclaimablePodsForWorkload(ctx context.Context, c client.Client, wl *kueue.Workload) ([]kueue.ReclaimablePod, error) {
-	// Work-queue Jobs, mutable completion targets, and workload slices retain
-	// their existing accounting; the original-request baseline requires fixed work.
-	if j.Spec.Completions != nil && j.partialAdmissionRequested() && !j.syncCompletionWithParallelism() && !jobframework.WorkloadSliceEnabled(j) {
+	// Work-queue Jobs and mutable completion targets retain their existing accounting;
+	// the original-request baseline requires fixed work. The webhook rejects combining
+	// partial admission with workload slicing, so elastic Jobs use the fallback below.
+	if j.Spec.Completions != nil && j.partialAdmissionRequested() && !j.syncCompletionWithParallelism() {
 		for _, ps := range wl.Spec.PodSets {
 			if ps.Name == kueue.DefaultPodSetName {
 				return j.reclaimablePods(ctx, ps.Count)

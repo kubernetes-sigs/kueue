@@ -98,10 +98,12 @@ func TestReclaimablePodsForWorkload(t *testing.T) {
 			want:     []kueue.ReclaimablePod{{Name: kueue.DefaultPodSetName, Count: 1}},
 		},
 		"elastic jobs keep their existing calculation": {
+			// The webhook rejects combining elastic Jobs with partial admission.
 			job: utiltestingjob.MakeJob("job", "ns").Parallelism(6).Completions(9).Succeeded(4).
 				SetAnnotation(workloadslicing.EnabledAnnotationKey, workloadslicing.EnabledAnnotationValue).Obj(),
-			workload: baseWorkload.Clone().Obj(),
-			want:     []kueue.ReclaimablePod{{Name: kueue.DefaultPodSetName, Count: 1}},
+			workload: utiltestingapi.MakeWorkload("wl", "ns").
+				PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 9).Obj()).Obj(),
+			want: []kueue.ReclaimablePod{{Name: kueue.DefaultPodSetName, Count: 1}},
 		},
 	}
 	for name, tc := range cases {
