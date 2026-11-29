@@ -36,6 +36,7 @@ import (
 	utiltesting "sigs.k8s.io/kueue/pkg/util/testing"
 	utiltestingapi "sigs.k8s.io/kueue/pkg/util/testing/v1beta2"
 	testingnode "sigs.k8s.io/kueue/pkg/util/testingjobs/node"
+	"sigs.k8s.io/kueue/pkg/workload"
 	"sigs.k8s.io/kueue/test/util/behavioral"
 	"sigs.k8s.io/kueue/test/util/behavioral/integration"
 )
@@ -307,6 +308,10 @@ var _ = ginkgo.Describe("TAS topology spreading", func() {
 			behavioral.MustCreate(ctx, k8sClient, other)
 			behavioral.ExpectWorkloadsToBeAdmitted(ctx, k8sClient, other)
 			gomega.Expect(blockOf(other)).To(gomega.Equal("b1"))
+			gomega.Consistently(func(g gomega.Gomega) {
+				g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(blocked), blocked)).To(gomega.Succeed())
+				g.Expect(workload.HasQuotaReservation(blocked)).To(gomega.BeFalse())
+			}, behavioral.ConsistentDuration, behavioral.ShortInterval).Should(gomega.Succeed())
 		})
 
 		ginkgo.It("should still admit a Preferred-spread Workload into the over-allowance block if that block still has room", func() {
