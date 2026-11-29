@@ -59,7 +59,6 @@ import (
 	config "sigs.k8s.io/kueue/apis/config/v1beta2"
 	kueuealpha "sigs.k8s.io/kueue/apis/kueue/v1alpha1"
 	kueue "sigs.k8s.io/kueue/apis/kueue/v1beta2"
-	"sigs.k8s.io/kueue/client-go/clientset/versioned/scheme"
 	"sigs.k8s.io/kueue/test/util/behavioral"
 )
 
@@ -119,7 +118,9 @@ func (f *Framework) Init() *rest.Config {
 		}
 		// Keep conversion webhook type registration local to this environment so
 		// independent control planes can start concurrently without mutating a shared scheme.
-		err := scheme.AddToScheme(f.testEnv.Scheme)
+		err := kueue.AddToScheme(f.testEnv.Scheme)
+		gomega.Expect(err).NotTo(gomega.HaveOccurred())
+		err = kueuealpha.AddToScheme(f.testEnv.Scheme)
 		gomega.Expect(err).NotTo(gomega.HaveOccurred())
 
 		if len(f.WebhookPath) > 0 {
