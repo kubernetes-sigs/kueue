@@ -21,10 +21,12 @@ import (
 	"maps"
 	"testing"
 
+	"github.com/google/go-cmp/cmp"
 	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
 
 	kueue "sigs.k8s.io/kueue/apis/kueue/v1beta2"
+	utilpod "sigs.k8s.io/kueue/pkg/util/pod"
 	testingpod "sigs.k8s.io/kueue/pkg/util/testingjobs/pod"
 )
 
@@ -126,6 +128,82 @@ func TestReadRanksForLabels(t *testing.T) {
 			}
 			if !maps.Equal(gotNames, tc.wantRanks) {
 				t.Errorf("ReadRanksForLabels() = %v, want %v", gotNames, tc.wantRanks)
+			}
+		})
+	}
+}
+
+func TestIndexesForPod(t *testing.T) {
+	const subGroupLabel = "subgroup-index"
+	basePod := testingpod.MakePod("pod", "ns")
+	indexOnly := &kueue.PodSetTopologyRequest{
+		PodIndexLabel: new(batchv1.JobCompletionIndexAnnotation),
+	}
+	withSubGroup := &kueue.PodSetTopologyRequest{
+		PodIndexLabel:      new(batchv1.JobCompletionIndexAnnotation),
+		SubGroupIndexLabel: new(subGroupLabel),
+		SubGroupCount:      new(int32(2)),
+	}
+
+	cases := map[string]struct {
+		pod               *corev1.Pod
+		psReq             *kueue.PodSetTopologyRequest
+		wantPodIndex      int
+		wantSubGroupIndex *int
+		wantErr           error
+	}{
+		"reads the pod index": {
+			pod:          basePod.Clone().Label(batchv1.JobCompletionIndexAnnotation, "3").Obj(),
+			psReq:        indexOnly,
+			wantPodIndex: 3,
+		},
+		"reads the pod index and the sub-group index": {
+			pod: basePod.Clone().Label(batchv1.JobCompletionIndexAnnotation, "3").
+				Label(subGroupLabel, "1").Obj(),
+			psReq:             withSubGroup,
+			wantPodIndex:      3,
+			wantSubGroupIndex: new(1),
+		},
+		"missing pod index label": {
+			pod:     basePod.Clone().Obj(),
+			psReq:   indexOnly,
+			wantErr: utilpod.ErrLabelNotFound,
+		},
+		"missing sub-group index label": {
+			pod:     basePod.Clone().Label(batchv1.JobCompletionIndexAnnotation, "3").Obj(),
+			psReq:   withSubGroup,
+			wantErr: utilpod.ErrLabelNotFound,
+		},
+		"sub-group index not below SubGroupCount": {
+			pod: basePod.Clone().Label(batchv1.JobCompletionIndexAnnotation, "3").
+				Label(subGroupLabel, "2").Obj(),
+			psReq:   withSubGroup,
+			wantErr: utilpod.ErrValidation,
+		},
+		"SubGroupCount unset": {
+			pod: basePod.Clone().Label(batchv1.JobCompletionIndexAnnotation, "3").
+				Label(subGroupLabel, "0").Obj(),
+			psReq: &kueue.PodSetTopologyRequest{
+				PodIndexLabel:      new(batchv1.JobCompletionIndexAnnotation),
+				SubGroupIndexLabel: new(subGroupLabel),
+			},
+			wantErr: ErrInvalidSubGroupCount,
+		},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			gotPodIndex, gotSubGroupIndex, err := IndexesForPod(tc.pod, tc.psReq)
+			if !errors.Is(err, tc.wantErr) {
+				t.Fatalf("IndexesForPod() error = %v, want %v", err, tc.wantErr)
+			}
+			if tc.wantErr != nil {
+				return
+			}
+			if diff := cmp.Diff(tc.wantPodIndex, gotPodIndex); diff != "" {
+				t.Errorf("Unexpected pod index (-want,+got):\n%s", diff)
+			}
+			if diff := cmp.Diff(tc.wantSubGroupIndex, gotSubGroupIndex); diff != "" {
+				t.Errorf("Unexpected sub-group index (-want,+got):\n%s", diff)
 			}
 		})
 	}
