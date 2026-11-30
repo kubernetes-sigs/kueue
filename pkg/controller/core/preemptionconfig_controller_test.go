@@ -196,11 +196,7 @@ func TestPreemptionConfigReconciler_Predicates(t *testing.T) {
 			featureGates: map[featuregate.Feature]bool{features.ConfigurablePreemptionLimits: true},
 			event: event.TypedUpdateEvent[*kueuealpha.PreemptionConfig]{
 				ObjectOld: config(1).Label("rollout", "canary").Obj(),
-				ObjectNew: func() *kueuealpha.PreemptionConfig {
-					pc := config(1).Label("rollout", "canary").Obj()
-					pc.Annotations = map[string]string{"note": "unrelated"}
-					return pc
-				}(),
+				ObjectNew: config(1).Label("rollout", "canary").Annotation("note", "unrelated").Obj(),
 			},
 			want: false,
 		},
