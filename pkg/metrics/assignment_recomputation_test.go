@@ -39,6 +39,7 @@ func TestReportAssignmentRecomputation(t *testing.T) {
 		"unchanged TAS assignment":             {beforeMode: "Fit", afterMode: "Fit", reason: AssignmentRecomputationReasonNoTAS, role: roletracker.RoleStandalone},
 		"completed TAS assignment with no fit": {beforeMode: "Fit", afterMode: "NoFit", reason: AssignmentRecomputationReasonNoTAS, role: roletracker.RoleLeader},
 		"deferred overlap assignment":          {beforeMode: "Preempt", afterMode: "DeferredFit", reason: AssignmentRecomputationReasonOverlappingPreemptionTargets, role: roletracker.RoleFollower},
+		"preemption limits fallback to fit":    {beforeMode: "Preempt", afterMode: "Fit", reason: AssignmentRecomputationReasonPreemptionLimitsExceeded, role: roletracker.RoleLeader},
 		"custom ClusterQueue labels": {
 			beforeMode:   "Preempt",
 			afterMode:    "Preempt",
