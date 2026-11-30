@@ -19,6 +19,7 @@ package list
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -1054,7 +1055,7 @@ func mockRESTClient(codec runtime.Codec, tc podTestCase, gotPodsQuery *url.Value
 		forObj = tc.forObjectListItems[0]
 	}
 	if forObj == nil {
-		return nil, fmt.Errorf("test case missing --for object fixture")
+		return nil, errors.New("test case missing --for object fixture")
 	}
 	forMeta, ok := forObj.(metav1.Object)
 	if !ok {
