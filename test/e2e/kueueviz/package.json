@@ -1,6 +1,6 @@
 {
   "name": "kueueviz-frontend-tests",
-  "version": "0.19.15",
+  "version": "0.19.16",
   "scripts": {
     "cypress:run": "cypress run --headless",
     "check-unused": "depcheck"
