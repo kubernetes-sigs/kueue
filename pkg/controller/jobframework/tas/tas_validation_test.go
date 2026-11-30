@@ -43,28 +43,24 @@ func TestValidateSliceRequiredTopologyConstraintsAnnotation(t *testing.T) {
 		wantErr      field.ErrorList
 	}{
 		"valid: single constraint layer": {
-			featureGates: map[featuregate.Feature]bool{features.TASMultiLayerTopology: true},
 			annotations: map[string]string{
 				kueue.PodSetRequiredTopologyAnnotation:                 "cloud.com/block",
 				kueue.PodSetSliceRequiredTopologyConstraintsAnnotation: `[{"topology":"cloud.com/rack","size":16}]`,
 			},
 		},
 		"valid: two constraint layers": {
-			featureGates: map[featuregate.Feature]bool{features.TASMultiLayerTopology: true},
 			annotations: map[string]string{
 				kueue.PodSetRequiredTopologyAnnotation:                 "cloud.com/block",
 				kueue.PodSetSliceRequiredTopologyConstraintsAnnotation: `[{"topology":"cloud.com/rack","size":16},{"topology":"kubernetes.io/hostname","size":4}]`,
 			},
 		},
 		"valid: three constraint layers": {
-			featureGates: map[featuregate.Feature]bool{features.TASMultiLayerTopology: true},
 			annotations: map[string]string{
 				kueue.PodSetRequiredTopologyAnnotation:                 "cloud.com/block",
 				kueue.PodSetSliceRequiredTopologyConstraintsAnnotation: `[{"topology":"cloud.com/rack","size":16},{"topology":"cloud.com/sub-rack","size":4},{"topology":"kubernetes.io/hostname","size":2}]`,
 			},
 		},
 		"invalid: not valid JSON": {
-			featureGates: map[featuregate.Feature]bool{features.TASMultiLayerTopology: true},
 			annotations: map[string]string{
 				kueue.PodSetRequiredTopologyAnnotation:                 "cloud.com/block",
 				kueue.PodSetSliceRequiredTopologyConstraintsAnnotation: `invalid-json`,
@@ -73,7 +69,6 @@ func TestValidateSliceRequiredTopologyConstraintsAnnotation(t *testing.T) {
 			wantErr: field.ErrorList{&field.Error{Type: field.ErrorTypeInvalid, Field: constraintsPath.String()}},
 		},
 		"invalid: empty array": {
-			featureGates: map[featuregate.Feature]bool{features.TASMultiLayerTopology: true},
 			annotations: map[string]string{
 				kueue.PodSetRequiredTopologyAnnotation:                 "cloud.com/block",
 				kueue.PodSetSliceRequiredTopologyConstraintsAnnotation: `[]`,
@@ -82,7 +77,6 @@ func TestValidateSliceRequiredTopologyConstraintsAnnotation(t *testing.T) {
 			wantErr: field.ErrorList{&field.Error{Type: field.ErrorTypeInvalid, Field: constraintsPath.String()}},
 		},
 		"invalid: more than 3 entries": {
-			featureGates: map[featuregate.Feature]bool{features.TASMultiLayerTopology: true},
 			annotations: map[string]string{
 				kueue.PodSetRequiredTopologyAnnotation:                 "cloud.com/block",
 				kueue.PodSetSliceRequiredTopologyConstraintsAnnotation: `[{"topology":"a","size":64},{"topology":"b","size":16},{"topology":"c","size":4},{"topology":"d","size":1}]`,
@@ -91,7 +85,6 @@ func TestValidateSliceRequiredTopologyConstraintsAnnotation(t *testing.T) {
 			wantErr: field.ErrorList{&field.Error{Type: field.ErrorTypeInvalid, Field: constraintsPath.String()}},
 		},
 		"invalid: size less than 1": {
-			featureGates: map[featuregate.Feature]bool{features.TASMultiLayerTopology: true},
 			annotations: map[string]string{
 				kueue.PodSetRequiredTopologyAnnotation:                 "cloud.com/block",
 				kueue.PodSetSliceRequiredTopologyConstraintsAnnotation: `[{"topology":"cloud.com/rack","size":0}]`,
@@ -117,7 +110,6 @@ func TestValidateSliceRequiredTopologyConstraintsAnnotation(t *testing.T) {
 			},
 		},
 		"invalid: size does not divide parent": {
-			featureGates: map[featuregate.Feature]bool{features.TASMultiLayerTopology: true},
 			annotations: map[string]string{
 				kueue.PodSetRequiredTopologyAnnotation:                 "cloud.com/block",
 				kueue.PodSetSliceRequiredTopologyConstraintsAnnotation: `[{"topology":"cloud.com/rack","size":16},{"topology":"kubernetes.io/hostname","size":5}]`,
@@ -126,7 +118,6 @@ func TestValidateSliceRequiredTopologyConstraintsAnnotation(t *testing.T) {
 			wantErr: field.ErrorList{&field.Error{Type: field.ErrorTypeInvalid, Field: constraintsPath.Index(1).Child("size").String()}},
 		},
 		"invalid: mutual exclusivity with podset-slice-required-topology": {
-			featureGates: map[featuregate.Feature]bool{features.TASMultiLayerTopology: true},
 			annotations: map[string]string{
 				kueue.PodSetRequiredTopologyAnnotation:                 "cloud.com/block",
 				kueue.PodSetSliceRequiredTopologyAnnotation:            "cloud.com/rack",
@@ -140,10 +131,7 @@ func TestValidateSliceRequiredTopologyConstraintsAnnotation(t *testing.T) {
 			},
 		},
 		"invalid: with podset-group-name when TASGroupedPodSetSlicing is disabled": {
-			featureGates: map[featuregate.Feature]bool{
-				features.TASMultiLayerTopology:   true,
-				features.TASGroupedPodSetSlicing: false,
-			},
+			featureGates: map[featuregate.Feature]bool{features.TASGroupedPodSetSlicing: false},
 			annotations: map[string]string{
 				kueue.PodSetRequiredTopologyAnnotation:                 "cloud.com/block",
 				kueue.PodSetSliceRequiredTopologyConstraintsAnnotation: `[{"topology":"cloud.com/rack","size":16}]`,
@@ -153,10 +141,7 @@ func TestValidateSliceRequiredTopologyConstraintsAnnotation(t *testing.T) {
 			wantErr: field.ErrorList{&field.Error{Type: field.ErrorTypeForbidden, Field: annotationsPath.Key(kueue.PodSetGroupName).String()}},
 		},
 		"valid: with podset-group-name when TASGroupedPodSetSlicing is enabled": {
-			featureGates: map[featuregate.Feature]bool{
-				features.TASMultiLayerTopology:   true,
-				features.TASGroupedPodSetSlicing: true,
-			},
+			featureGates: map[featuregate.Feature]bool{features.TASGroupedPodSetSlicing: true},
 			annotations: map[string]string{
 				kueue.PodSetRequiredTopologyAnnotation:                 "cloud.com/block",
 				kueue.PodSetSliceRequiredTopologyConstraintsAnnotation: `[{"topology":"cloud.com/rack","size":16}]`,
@@ -175,7 +160,6 @@ func TestValidateSliceRequiredTopologyConstraintsAnnotation(t *testing.T) {
 			wantErr: field.ErrorList{&field.Error{Type: field.ErrorTypeForbidden, Field: constraintsPath.String()}},
 		},
 		"invalid: duplicate topology labels": {
-			featureGates: map[featuregate.Feature]bool{features.TASMultiLayerTopology: true},
 			annotations: map[string]string{
 				kueue.PodSetRequiredTopologyAnnotation:                 "cloud.com/block",
 				kueue.PodSetSliceRequiredTopologyConstraintsAnnotation: `[{"topology":"cloud.com/rack","size":16},{"topology":"cloud.com/rack","size":4}]`,
@@ -183,7 +167,6 @@ func TestValidateSliceRequiredTopologyConstraintsAnnotation(t *testing.T) {
 			wantErr: field.ErrorList{&field.Error{Type: field.ErrorTypeDuplicate, Field: constraintsPath.Index(1).Child("topology").String()}},
 		},
 		"invalid: duplicate topology label among three entries": {
-			featureGates: map[featuregate.Feature]bool{features.TASMultiLayerTopology: true},
 			annotations: map[string]string{
 				kueue.PodSetRequiredTopologyAnnotation:                 "cloud.com/block",
 				kueue.PodSetSliceRequiredTopologyConstraintsAnnotation: `[{"topology":"cloud.com/rack","size":16},{"topology":"kubernetes.io/hostname","size":4},{"topology":"cloud.com/rack","size":2}]`,
@@ -290,10 +273,7 @@ func TestValidateTASPodSetRequest_GroupingWithSlicing(t *testing.T) {
 			},
 		},
 		"invalid: podset grouping with multi-layer slicing when TASGroupedPodSetSlicing is disabled": {
-			featureGates: map[featuregate.Feature]bool{
-				features.TASMultiLayerTopology:   true,
-				features.TASGroupedPodSetSlicing: false,
-			},
+			featureGates: map[featuregate.Feature]bool{features.TASGroupedPodSetSlicing: false},
 			annotations: map[string]string{
 				kueue.PodSetGroupName:                                  "group1",
 				kueue.PodSetRequiredTopologyAnnotation:                 "cloud.com/block",

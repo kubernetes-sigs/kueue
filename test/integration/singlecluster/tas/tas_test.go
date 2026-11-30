@@ -11531,8 +11531,6 @@ var _ = ginkgo.Describe("Topology Aware Scheduling", func() {
 			)
 
 			ginkgo.BeforeEach(func() {
-				features.SetFeatureGateDuringTest(ginkgo.GinkgoTB(), features.TASMultiLayerTopology, true)
-
 				// Topology:
 				//             b1
 				//         /         \
