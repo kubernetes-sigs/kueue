@@ -31,6 +31,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/apimachinery/pkg/util/sets"
 	testingclock "k8s.io/utils/clock/testing"
 
 	config "sigs.k8s.io/kueue/apis/config/v1beta2"
@@ -38,6 +39,7 @@ import (
 	queueafs "sigs.k8s.io/kueue/pkg/cache/queue/afs"
 	"sigs.k8s.io/kueue/pkg/features"
 	"sigs.k8s.io/kueue/pkg/metrics"
+	"sigs.k8s.io/kueue/pkg/resources"
 	afs "sigs.k8s.io/kueue/pkg/util/admissionfairsharing"
 	utilqueue "sigs.k8s.io/kueue/pkg/util/queue"
 	utiltesting "sigs.k8s.io/kueue/pkg/util/testing"
@@ -945,25 +947,25 @@ func TestPendingResources(t *testing.T) {
 	got := cq.pendingResources()
 
 	// All three workloads (heap + inadmissible + inflight) should be counted.
-	if got[corev1.ResourceCPU] == 0 {
+	if got[corev1.ResourceCPU].Sign() == 0 {
 		t.Errorf("expected non-zero CPU in PendingResources, got %v", got)
 	}
-	if got[corev1.ResourceMemory] == 0 {
+	if got[corev1.ResourceMemory].Sign() == 0 {
 		t.Errorf("expected non-zero memory in PendingResources, got %v", got)
 	}
 
 	// Sum should equal wl1 + wl2 + wl3: CPU = 2+1+3 = 6000m, Memory = 1Gi+512Mi+2Gi.
-	wantCPU := wl1.TotalRequests[0].Requests.ResourceValue(corev1.ResourceCPU) +
-		wl2.TotalRequests[0].Requests.ResourceValue(corev1.ResourceCPU) +
-		wl3.TotalRequests[0].Requests.ResourceValue(corev1.ResourceCPU)
-	wantMemory := wl1.TotalRequests[0].Requests.ResourceValue(corev1.ResourceMemory) +
-		wl2.TotalRequests[0].Requests.ResourceValue(corev1.ResourceMemory) +
-		wl3.TotalRequests[0].Requests.ResourceValue(corev1.ResourceMemory)
-	if got[corev1.ResourceCPU] != wantCPU {
-		t.Errorf("CPU mismatch: want %d, got %d", wantCPU, got[corev1.ResourceCPU])
+	wantCPU := wl1.TotalRequests[0].Requests.ResourceValue(corev1.ResourceCPU).
+		Add(wl2.TotalRequests[0].Requests.ResourceValue(corev1.ResourceCPU)).
+		Add(wl3.TotalRequests[0].Requests.ResourceValue(corev1.ResourceCPU))
+	wantMemory := wl1.TotalRequests[0].Requests.ResourceValue(corev1.ResourceMemory).
+		Add(wl2.TotalRequests[0].Requests.ResourceValue(corev1.ResourceMemory)).
+		Add(wl3.TotalRequests[0].Requests.ResourceValue(corev1.ResourceMemory))
+	if !got[corev1.ResourceCPU].Equal(wantCPU) {
+		t.Errorf("CPU mismatch: want %s, got %s", wantCPU, got[corev1.ResourceCPU])
 	}
-	if got[corev1.ResourceMemory] != wantMemory {
-		t.Errorf("memory mismatch: want %d, got %d", wantMemory, got[corev1.ResourceMemory])
+	if !got[corev1.ResourceMemory].Equal(wantMemory) {
+		t.Errorf("memory mismatch: want %s, got %s", wantMemory, got[corev1.ResourceMemory])
 	}
 }
 
@@ -983,7 +985,7 @@ func TestPendingResourcesAfterLocalQueueResync(t *testing.T) {
 		wantInInadmissible bool
 		wantInInflight     bool
 		wantPendingActive  int
-		wantCPU            func(wInfo *workload.Info) int64
+		wantCPU            func(wInfo *workload.Info) resources.Amount
 	}{
 		"the workload stays tracked as inadmissible": {
 			beforeResync: func(_ *testing.T, cq *ClusterQueue, wInfo *workload.Info) {
@@ -1011,7 +1013,7 @@ func TestPendingResourcesAfterLocalQueueResync(t *testing.T) {
 			afterResync: func(cq *ClusterQueue, wInfo *workload.Info) {
 				cq.Delete(log, workloadKey(wInfo))
 			},
-			wantCPU: func(*workload.Info) int64 { return 0 },
+			wantCPU: func(*workload.Info) resources.Amount { return resources.Amount{} },
 		},
 		"the workload stays tracked as inflight": {
 			beforeResync: func(t *testing.T, cq *ClusterQueue, wInfo *workload.Info) {
@@ -1063,14 +1065,14 @@ func TestPendingResourcesAfterLocalQueueResync(t *testing.T) {
 			if got := cq.workloads.pendingActive(); got.Total() != tc.wantPendingActive {
 				t.Errorf("pending active workloads = %d, want %d", got.Total(), tc.wantPendingActive)
 			}
-			if gotCPU, wantCPU := cq.pendingResources()[corev1.ResourceCPU], tc.wantCPU(wInfo); gotCPU != wantCPU {
-				t.Errorf("pending CPU = %d, want %d", gotCPU, wantCPU)
+			if gotCPU, wantCPU := cq.pendingResources()[corev1.ResourceCPU], tc.wantCPU(wInfo); !gotCPU.Equal(wantCPU) {
+				t.Errorf("pending CPU = %s, want %s", gotCPU, wantCPU)
 			}
 		})
 	}
 }
 
-func singleWorkloadCPU(wInfo *workload.Info) int64 {
+func singleWorkloadCPU(wInfo *workload.Info) resources.Amount {
 	return wInfo.TotalRequests[0].Requests.ResourceValue(corev1.ResourceCPU)
 }
 
@@ -1113,6 +1115,182 @@ func TestPendingInLocalQueueCountsInflight(t *testing.T) {
 	activeB, inadmissibleB := cq.PendingInLocalQueue(lqB)
 	if activeB != 1 || inadmissibleB != 0 {
 		t.Fatalf("LocalQueue lq-b pending mismatch: active=%d inadmissible=%d, want active=1 inadmissible=0", activeB, inadmissibleB)
+	}
+}
+
+func TestPendingCountsInflight(t *testing.T) {
+	ctx, log := utiltesting.ContextWithLog(t)
+	now := time.Now()
+	cq := newClusterQueueImpl(ctx, nil, defaultOrdering, testingclock.NewFakeClock(now))
+
+	for i := range 3 {
+		wl := utiltestingapi.MakeWorkload(fmt.Sprintf("wl-%d", i), defaultNamespace).
+			Queue("lq").
+			Creation(now.Add(time.Duration(i) * time.Second)).
+			Obj()
+		cq.PushOrUpdate(workload.NewInfo(log, wl))
+	}
+	inflight := cq.Pop()
+	if inflight == nil {
+		t.Fatal("expected to pop a workload")
+	}
+	cq.requeueIfNotPresent(log, cq.Pop(), false, RequeueReasonGeneric, "")
+
+	active, inadmissible := cq.Pending()
+	if active != 2 || inadmissible != 1 {
+		t.Fatalf("Pending mismatch: active=%d inadmissible=%d, want active=2 inadmissible=1", active, inadmissible)
+	}
+	if got := cq.PendingTotal(); got != 3 {
+		t.Fatalf("PendingTotal mismatch: got %d, want 3", got)
+	}
+}
+
+func TestPendingInLocalQueue(t *testing.T) {
+	now := time.Now()
+	lqA := utilqueue.NewLocalQueueReference(defaultNamespace, "lq-a")
+	lqB := utilqueue.NewLocalQueueReference(defaultNamespace, "lq-b")
+
+	cases := map[string]struct {
+		ops              func(context.Context, logr.Logger, *ClusterQueue)
+		wantActive       map[utilqueue.LocalQueueReference]int
+		wantInadmissible map[utilqueue.LocalQueueReference]int
+	}{
+		"push to two LocalQueues": {
+			ops: func(ctx context.Context, log logr.Logger, cq *ClusterQueue) {
+				cq.PushOrUpdate(workload.NewInfo(log, utiltestingapi.MakeWorkload("wl1", defaultNamespace).Queue("lq-a").Obj()))
+				cq.PushOrUpdate(workload.NewInfo(log, utiltestingapi.MakeWorkload("wl2", defaultNamespace).Queue("lq-a").Obj()))
+				cq.PushOrUpdate(workload.NewInfo(log, utiltestingapi.MakeWorkload("wl3", defaultNamespace).Queue("lq-b").Obj()))
+			},
+			wantActive: map[utilqueue.LocalQueueReference]int{lqA: 2, lqB: 1},
+		},
+		"update of an active workload": {
+			ops: func(ctx context.Context, log logr.Logger, cq *ClusterQueue) {
+				cq.PushOrUpdate(workload.NewInfo(log, utiltestingapi.MakeWorkload("wl1", defaultNamespace).Queue("lq-a").Obj()))
+				cq.PushOrUpdate(workload.NewInfo(log, utiltestingapi.MakeWorkload("wl1", defaultNamespace).Queue("lq-a").Priority(1).Obj()))
+			},
+			wantActive: map[utilqueue.LocalQueueReference]int{lqA: 1},
+		},
+		"update moves an active workload to another LocalQueue": {
+			ops: func(ctx context.Context, log logr.Logger, cq *ClusterQueue) {
+				cq.PushOrUpdate(workload.NewInfo(log, utiltestingapi.MakeWorkload("wl1", defaultNamespace).Queue("lq-a").Obj()))
+				cq.PushOrUpdate(workload.NewInfo(log, utiltestingapi.MakeWorkload("wl1", defaultNamespace).Queue("lq-b").Obj()))
+			},
+			wantActive: map[utilqueue.LocalQueueReference]int{lqB: 1},
+		},
+		"popped workload stays active": {
+			ops: func(ctx context.Context, log logr.Logger, cq *ClusterQueue) {
+				cq.PushOrUpdate(workload.NewInfo(log, utiltestingapi.MakeWorkload("wl1", defaultNamespace).Queue("lq-a").Obj()))
+				cq.Pop()
+			},
+			wantActive: map[utilqueue.LocalQueueReference]int{lqA: 1},
+		},
+		"requeue after pop": {
+			ops: func(ctx context.Context, log logr.Logger, cq *ClusterQueue) {
+				cq.PushOrUpdate(workload.NewInfo(log, utiltestingapi.MakeWorkload("wl1", defaultNamespace).Queue("lq-a").Obj()))
+				cq.RequeueIfNotPresent(ctx, cq.Pop(), RequeueReasonNoFit, QuotaReservedReason(""))
+			},
+			wantInadmissible: map[utilqueue.LocalQueueReference]int{lqA: 1},
+		},
+		"immediate requeue after pop": {
+			ops: func(ctx context.Context, log logr.Logger, cq *ClusterQueue) {
+				cq.PushOrUpdate(workload.NewInfo(log, utiltestingapi.MakeWorkload("wl1", defaultNamespace).Queue("lq-a").Obj()))
+				cq.requeueIfNotPresent(log, cq.Pop(), true, RequeueReasonGeneric, "")
+			},
+			wantActive: map[utilqueue.LocalQueueReference]int{lqA: 1},
+		},
+		"update of an inadmissible workload": {
+			ops: func(ctx context.Context, log logr.Logger, cq *ClusterQueue) {
+				wInfo := workload.NewInfo(log, utiltestingapi.MakeWorkload("wl1", defaultNamespace).Queue("lq-a").Obj())
+				cq.requeueIfNotPresent(log, wInfo, false, RequeueReasonGeneric, "")
+				cq.PushOrUpdate(wInfo)
+			},
+			wantInadmissible: map[utilqueue.LocalQueueReference]int{lqA: 1},
+		},
+		"update moves an inadmissible workload to another LocalQueue": {
+			ops: func(ctx context.Context, log logr.Logger, cq *ClusterQueue) {
+				oldInfo := workload.NewInfo(log, utiltestingapi.MakeWorkload("wl1", defaultNamespace).Queue("lq-a").Obj())
+				cq.requeueIfNotPresent(log, oldInfo, false, RequeueReasonGeneric, "")
+				newInfo := workload.NewInfo(log, utiltestingapi.MakeWorkload("wl1", defaultNamespace).Queue("lq-b").Obj())
+				cq.workloads.UpdateInadmissible(workloadKey(oldInfo), oldInfo, newInfo)
+			},
+			wantInadmissible: map[utilqueue.LocalQueueReference]int{lqB: 1},
+		},
+		"inadmissible workloads move back to active": {
+			ops: func(ctx context.Context, log logr.Logger, cq *ClusterQueue) {
+				cq.requeueIfNotPresent(log, workload.NewInfo(log, utiltestingapi.MakeWorkload("wl1", defaultNamespace).Queue("lq-a").Obj()), false, RequeueReasonGeneric, "")
+				cq.requeueIfNotPresent(log, workload.NewInfo(log, utiltestingapi.MakeWorkload("wl2", defaultNamespace).Queue("lq-b").Obj()), false, RequeueReasonGeneric, "")
+				cq.namespaceSelector = labels.Everything()
+				queueInadmissibleWorkloads(ctx, cq, utiltesting.NewFakeClient(utiltesting.MakeNamespace(defaultNamespace)))
+			},
+			wantActive: map[utilqueue.LocalQueueReference]int{lqA: 1, lqB: 1},
+		},
+		"bulk move by scheduling hash": {
+			ops: func(ctx context.Context, log logr.Logger, cq *ClusterQueue) {
+				cq.queueingStrategy = kueue.BestEffortFIFO
+				wl1 := workload.NewInfo(log, utiltestingapi.MakeWorkload("wl1", defaultNamespace).Queue("lq-a").Obj())
+				wl1.SchedulingHash = "hash-a"
+				wl2 := workload.NewInfo(log, utiltestingapi.MakeWorkload("wl2", defaultNamespace).Queue("lq-b").Obj())
+				wl2.SchedulingHash = "hash-a"
+				wl3 := workload.NewInfo(log, utiltestingapi.MakeWorkload("wl3", defaultNamespace).Queue("lq-a").Obj())
+				wl3.SchedulingHash = "hash-b"
+				cq.PushOrUpdate(wl1)
+				cq.PushOrUpdate(wl2)
+				cq.PushOrUpdate(wl3)
+				cq.handleInadmissibleHash("hash-a", "dummy-reason")
+			},
+			wantActive:       map[utilqueue.LocalQueueReference]int{lqA: 1},
+			wantInadmissible: map[utilqueue.LocalQueueReference]int{lqA: 1, lqB: 1},
+		},
+		"delete active, inflight and inadmissible workloads": {
+			ops: func(ctx context.Context, log logr.Logger, cq *ClusterQueue) {
+				wl1 := utiltestingapi.MakeWorkload("wl1", defaultNamespace).Queue("lq-a").Creation(now).Obj()
+				wl2 := utiltestingapi.MakeWorkload("wl2", defaultNamespace).Queue("lq-a").Creation(now.Add(time.Second)).Obj()
+				wl3 := utiltestingapi.MakeWorkload("wl3", defaultNamespace).Queue("lq-b").Obj()
+				cq.PushOrUpdate(workload.NewInfo(log, wl1))
+				cq.PushOrUpdate(workload.NewInfo(log, wl2))
+				cq.Pop()
+				cq.requeueIfNotPresent(log, workload.NewInfo(log, wl3), false, RequeueReasonGeneric, "")
+				cq.Delete(log, workload.Key(wl1))
+				cq.Delete(log, workload.Key(wl2))
+				cq.Delete(log, workload.Key(wl3))
+			},
+		},
+		"delete LocalQueue with an inflight workload": {
+			ops: func(ctx context.Context, log logr.Logger, cq *ClusterQueue) {
+				cq.PushOrUpdate(workload.NewInfo(log, utiltestingapi.MakeWorkload("wl1", defaultNamespace).Queue("lq-a").Creation(now).Obj()))
+				cq.PushOrUpdate(workload.NewInfo(log, utiltestingapi.MakeWorkload("wl2", defaultNamespace).Queue("lq-b").Creation(now.Add(time.Second)).Obj()))
+				cq.Pop()
+				cq.DeleteFromLocalQueue(log, newLocalQueue(utiltestingapi.MakeLocalQueue("lq-a", defaultNamespace).ClusterQueue("cq").Obj()), nil, nil)
+			},
+			wantActive: map[utilqueue.LocalQueueReference]int{lqB: 1},
+		},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			ctx, log := utiltesting.ContextWithLog(t)
+			cq := newClusterQueueImpl(ctx, nil, defaultOrdering, testingclock.NewFakeClock(now))
+			tc.ops(ctx, log, cq)
+			gotActive := make(map[utilqueue.LocalQueueReference]int)
+			for lqRef, tracker := range cq.workloads.localQueueCounts.active {
+				gotActive[lqRef] = tracker.Total()
+			}
+			if diff := cmp.Diff(tc.wantActive, gotActive, cmpopts.EquateEmpty()); diff != "" {
+				t.Errorf("Unexpected active counts (-want,+got):\n%s", diff)
+			}
+			gotInadmissible := make(map[utilqueue.LocalQueueReference]int)
+			for lqRef, tracker := range cq.workloads.localQueueCounts.inadmissible {
+				gotInadmissible[lqRef] = tracker.Total()
+			}
+			if diff := cmp.Diff(tc.wantInadmissible, gotInadmissible, cmpopts.EquateEmpty()); diff != "" {
+				t.Errorf("Unexpected inadmissible counts (-want,+got):\n%s", diff)
+			}
+			for _, lqRef := range []utilqueue.LocalQueueReference{lqA, lqB} {
+				active, inadmissible := cq.PendingInLocalQueue(lqRef)
+				if active != tc.wantActive[lqRef] || inadmissible != tc.wantInadmissible[lqRef] {
+					t.Errorf("PendingInLocalQueue(%s) = (%d, %d), want (%d, %d)", lqRef, active, inadmissible, tc.wantActive[lqRef], tc.wantInadmissible[lqRef])
+				}
+			}
+		})
 	}
 }
 
@@ -1502,13 +1680,13 @@ func TestBestEffortFIFORequeueIfNotPresent(t *testing.T) {
 		"didn't fit and no pending flavors": {
 			reason: RequeueReasonGeneric,
 			flavorScanState: &workload.FlavorScanState{
-				LastTriedFlavorIndexes: []map[corev1.ResourceName]int{
+				TriedFlavors: []map[corev1.ResourceName]sets.Set[kueue.ResourceFlavorReference]{
 					{
-						corev1.ResourceMemory: -1,
+						corev1.ResourceMemory: nil,
 					},
 					{
-						corev1.ResourceCPU:    -1,
-						corev1.ResourceMemory: -1,
+						corev1.ResourceCPU:    nil,
+						corev1.ResourceMemory: nil,
 					},
 				},
 			},
@@ -1517,13 +1695,13 @@ func TestBestEffortFIFORequeueIfNotPresent(t *testing.T) {
 		"didn't fit but pending flavors": {
 			reason: RequeueReasonGeneric,
 			flavorScanState: &workload.FlavorScanState{
-				LastTriedFlavorIndexes: []map[corev1.ResourceName]int{
+				TriedFlavors: []map[corev1.ResourceName]sets.Set[kueue.ResourceFlavorReference]{
 					{
-						corev1.ResourceCPU:    -1,
-						corev1.ResourceMemory: 0,
+						corev1.ResourceCPU:    nil,
+						corev1.ResourceMemory: sets.New[kueue.ResourceFlavorReference]("flavor-0"),
 					},
 					{
-						corev1.ResourceMemory: 1,
+						corev1.ResourceMemory: sets.New[kueue.ResourceFlavorReference]("flavor-0", "flavor-1"),
 					},
 				},
 			},
@@ -1692,15 +1870,13 @@ func TestStrictFIFO(t *testing.T) {
 	t1 := time.Now()
 	t2 := t1.Add(time.Second)
 	t3 := t2.Add(time.Second)
-	for _, tt := range []struct {
-		name             string
+	cases := map[string]struct {
 		w1               *kueue.Workload
 		w2               *kueue.Workload
 		workloadOrdering *workload.Ordering
 		expected         string
 	}{
-		{
-			name: "w1.priority is higher than w2.priority",
+		"w1.priority is higher than w2.priority": {
 			w1: utiltestingapi.MakeWorkload("w1", "").
 				Creation(t1).
 				PodPriorityClassRef("highPriority").
@@ -1713,8 +1889,7 @@ func TestStrictFIFO(t *testing.T) {
 				Obj(),
 			expected: "w1",
 		},
-		{
-			name: "w1.priority equals w2.priority and w1.create time is earlier than w2.create time",
+		"w1.priority equals w2.priority and w1.create time is earlier than w2.create time": {
 			w1: utiltestingapi.MakeWorkload("w1", "").
 				Creation(t1).
 				Obj(),
@@ -1723,8 +1898,7 @@ func TestStrictFIFO(t *testing.T) {
 				Obj(),
 			expected: "w1",
 		},
-		{
-			name: "w1.priority equals w2.priority and w1.create time is earlier than w2.create time but w1 was evicted",
+		"w1.priority equals w2.priority and w1.create time is earlier than w2.create time but w1 was evicted": {
 			w1: utiltestingapi.MakeWorkload("w1", "").
 				Creation(t1).
 				Condition(metav1.Condition{
@@ -1740,8 +1914,7 @@ func TestStrictFIFO(t *testing.T) {
 				Obj(),
 			expected: "w2",
 		},
-		{
-			name: "w1.priority equals w2.priority and w1.create time is earlier than w2.create time and w1 was evicted but kueue is configured to always use the creation timestamp",
+		"w1.priority equals w2.priority and w1.create time is earlier than w2.create time and w1 was evicted but kueue is configured to always use the creation timestamp": {
 			w1: utiltestingapi.MakeWorkload("w1", "").
 				Creation(t1).
 				Condition(metav1.Condition{
@@ -1760,8 +1933,7 @@ func TestStrictFIFO(t *testing.T) {
 			},
 			expected: "w1",
 		},
-		{
-			name: "p1.priority is lower than p2.priority and w1.create time is earlier than w2.create time",
+		"p1.priority is lower than p2.priority and w1.create time is earlier than w2.create time": {
 			w1: utiltestingapi.MakeWorkload("w1", "").
 				Creation(t1).
 				PodPriorityClassRef("lowPriority").
@@ -1774,11 +1946,12 @@ func TestStrictFIFO(t *testing.T) {
 				Obj(),
 			expected: "w2",
 		},
-	} {
-		t.Run(tt.name, func(t *testing.T) {
-			if tt.workloadOrdering == nil {
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			if tc.workloadOrdering == nil {
 				// The default ordering:
-				tt.workloadOrdering = &workload.Ordering{PodsReadyRequeuingTimestamp: config.EvictionTimestamp}
+				tc.workloadOrdering = &workload.Ordering{PodsReadyRequeuingTimestamp: config.EvictionTimestamp}
 			}
 			ctx, log := utiltesting.ContextWithLog(t)
 			q, err := newClusterQueue(ctx,
@@ -1787,21 +1960,21 @@ func TestStrictFIFO(t *testing.T) {
 						QueueingStrategy: kueue.StrictFIFO,
 					},
 				}, nil,
-				*tt.workloadOrdering,
+				*tc.workloadOrdering,
 				nil, nil)
 			if err != nil {
 				t.Fatalf("Failed creating ClusterQueue %v", err)
 			}
 
-			q.PushOrUpdate(workload.NewInfo(log, tt.w1))
-			q.PushOrUpdate(workload.NewInfo(log, tt.w2))
+			q.PushOrUpdate(workload.NewInfo(log, tc.w1))
+			q.PushOrUpdate(workload.NewInfo(log, tc.w2))
 
 			got := q.Pop()
 			if got == nil {
 				t.Fatal("Queue is empty")
 			}
-			if got.Obj.Name != tt.expected {
-				t.Errorf("Popped workload %q want %q", got.Obj.Name, tt.expected)
+			if got.Obj.Name != tc.expected {
+				t.Errorf("Popped workload %q want %q", got.Obj.Name, tc.expected)
 			}
 		})
 	}
@@ -2143,8 +2316,6 @@ func TestPushOrUpdateRespectsInadmissibleHashes(t *testing.T) {
 }
 
 func TestQueueInadmissibleWorkloadsClearsHashes(t *testing.T) {
-	features.SetFeatureGateDuringTest(t, features.SchedulingEquivalenceHashing, true)
-
 	ctx, log := utiltesting.ContextWithLog(t)
 	cq := newClusterQueueImpl(ctx, nil, defaultOrdering, testingclock.NewFakeClock(time.Now()))
 	cq.queueingStrategy = kueue.BestEffortFIFO
@@ -2212,7 +2383,6 @@ func TestRequeueHashTriggerByReason(t *testing.T) {
 
 	for name, tc := range tests {
 		t.Run(name, func(t *testing.T) {
-			features.SetFeatureGateDuringTest(t, features.SchedulingEquivalenceHashing, true)
 			ctx, log := utiltesting.ContextWithLog(t)
 			cq, _ := newClusterQueue(ctx,
 				&kueue.ClusterQueue{
@@ -2238,7 +2408,6 @@ func TestRequeueHashTriggerByReason(t *testing.T) {
 }
 
 func TestGetNoFitReason(t *testing.T) {
-	features.SetFeatureGateDuringTest(t, features.SchedulingEquivalenceHashing, true)
 	cases := map[string]struct {
 		conditionReason        string
 		requeueReason          RequeueReason
@@ -2310,6 +2479,147 @@ func TestGetNoFitReason(t *testing.T) {
 			}
 			if ok && reason != tc.wantReason {
 				t.Errorf("GetNoFitReason() reason = %q, want %q", reason, tc.wantReason)
+			}
+		})
+	}
+}
+
+func TestPendingBreakdownInLocalQueue(t *testing.T) {
+	projectLabel := config.ControllerMetricsCustomLabel{
+		Name:           "workload-project",
+		SourceLabelKey: "project",
+		SourceKind:     new(config.SourceKindWorkload),
+		TrackedValues:  []string{"project-a", "project-b"},
+	}
+	projectA := [6]string{"project-a"}
+	projectB := [6]string{"project-b"}
+	untracked := [6]string{config.UntrackedCustomLabelValue}
+	lqA := utilqueue.NewLocalQueueReference(defaultNamespace, "lq-a")
+	lqB := utilqueue.NewLocalQueueReference(defaultNamespace, "lq-b")
+
+	cases := map[string]struct {
+		ops              func(context.Context, logr.Logger, *ClusterQueue)
+		wantActive       map[utilqueue.LocalQueueReference]map[[6]string]int
+		wantInadmissible map[utilqueue.LocalQueueReference]map[[6]string]int
+	}{
+		"push to two LocalQueues": {
+			ops: func(ctx context.Context, log logr.Logger, cq *ClusterQueue) {
+				cq.PushOrUpdate(workload.NewInfo(log, utiltestingapi.MakeWorkload("wl1", defaultNamespace).Queue("lq-a").Label("project", "project-a").Obj()))
+				cq.PushOrUpdate(workload.NewInfo(log, utiltestingapi.MakeWorkload("wl2", defaultNamespace).Queue("lq-a").Label("project", "project-a").Obj()))
+				cq.PushOrUpdate(workload.NewInfo(log, utiltestingapi.MakeWorkload("wl3", defaultNamespace).Queue("lq-b").Label("project", "project-b").Obj()))
+			},
+			wantActive: map[utilqueue.LocalQueueReference]map[[6]string]int{
+				lqA: {projectA: 2},
+				lqB: {projectB: 1},
+			},
+		},
+		"untracked label value": {
+			ops: func(ctx context.Context, log logr.Logger, cq *ClusterQueue) {
+				cq.PushOrUpdate(workload.NewInfo(log, utiltestingapi.MakeWorkload("wl1", defaultNamespace).Queue("lq-a").Label("project", "project-c").Obj()))
+			},
+			wantActive: map[utilqueue.LocalQueueReference]map[[6]string]int{
+				lqA: {untracked: 1},
+			},
+		},
+		"update changes the label value": {
+			ops: func(ctx context.Context, log logr.Logger, cq *ClusterQueue) {
+				cq.PushOrUpdate(workload.NewInfo(log, utiltestingapi.MakeWorkload("wl1", defaultNamespace).Queue("lq-a").Label("project", "project-a").Obj()))
+				cq.PushOrUpdate(workload.NewInfo(log, utiltestingapi.MakeWorkload("wl1", defaultNamespace).Queue("lq-a").Label("project", "project-b").Obj()))
+			},
+			wantActive: map[utilqueue.LocalQueueReference]map[[6]string]int{
+				lqA: {projectB: 1},
+			},
+		},
+		"popped workload stays active": {
+			ops: func(ctx context.Context, log logr.Logger, cq *ClusterQueue) {
+				cq.PushOrUpdate(workload.NewInfo(log, utiltestingapi.MakeWorkload("wl1", defaultNamespace).Queue("lq-a").Label("project", "project-a").Obj()))
+				cq.Pop()
+			},
+			wantActive: map[utilqueue.LocalQueueReference]map[[6]string]int{
+				lqA: {projectA: 1},
+			},
+		},
+		"requeue after pop": {
+			ops: func(ctx context.Context, log logr.Logger, cq *ClusterQueue) {
+				cq.PushOrUpdate(workload.NewInfo(log, utiltestingapi.MakeWorkload("wl1", defaultNamespace).Queue("lq-a").Label("project", "project-a").Obj()))
+				cq.RequeueIfNotPresent(ctx, cq.Pop(), RequeueReasonNoFit, QuotaReservedReason(""))
+			},
+			wantInadmissible: map[utilqueue.LocalQueueReference]map[[6]string]int{
+				lqA: {projectA: 1},
+			},
+		},
+		"inadmissible workloads move back to active": {
+			ops: func(ctx context.Context, log logr.Logger, cq *ClusterQueue) {
+				wl1 := utiltestingapi.MakeWorkload("wl1", defaultNamespace).Queue("lq-a").Label("project", "project-a").Obj()
+				wl2 := utiltestingapi.MakeWorkload("wl2", defaultNamespace).Queue("lq-b").Label("project", "project-b").Obj()
+				cq.requeueIfNotPresent(log, workload.NewInfo(log, wl1), false, RequeueReasonGeneric, "")
+				cq.requeueIfNotPresent(log, workload.NewInfo(log, wl2), false, RequeueReasonGeneric, "")
+				queueInadmissibleWorkloads(ctx, cq, utiltesting.NewFakeClient(utiltesting.MakeNamespace(defaultNamespace)))
+			},
+			wantActive: map[utilqueue.LocalQueueReference]map[[6]string]int{
+				lqA: {projectA: 1},
+				lqB: {projectB: 1},
+			},
+		},
+		"delete one of two workloads with the same label value": {
+			ops: func(ctx context.Context, log logr.Logger, cq *ClusterQueue) {
+				wl1 := utiltestingapi.MakeWorkload("wl1", defaultNamespace).Queue("lq-a").Label("project", "project-a").Obj()
+				cq.PushOrUpdate(workload.NewInfo(log, wl1))
+				cq.PushOrUpdate(workload.NewInfo(log, utiltestingapi.MakeWorkload("wl2", defaultNamespace).Queue("lq-a").Label("project", "project-a").Obj()))
+				cq.PushOrUpdate(workload.NewInfo(log, utiltestingapi.MakeWorkload("wl3", defaultNamespace).Queue("lq-a").Label("project", "project-b").Obj()))
+				cq.Delete(log, workload.Key(wl1))
+			},
+			wantActive: map[utilqueue.LocalQueueReference]map[[6]string]int{
+				lqA: {projectA: 1, projectB: 1},
+			},
+		},
+		"delete the last workload of a label value": {
+			ops: func(ctx context.Context, log logr.Logger, cq *ClusterQueue) {
+				wl1 := utiltestingapi.MakeWorkload("wl1", defaultNamespace).Queue("lq-a").Label("project", "project-a").Obj()
+				cq.PushOrUpdate(workload.NewInfo(log, wl1))
+				cq.PushOrUpdate(workload.NewInfo(log, utiltestingapi.MakeWorkload("wl2", defaultNamespace).Queue("lq-a").Label("project", "project-b").Obj()))
+				cq.Delete(log, workload.Key(wl1))
+			},
+			wantActive: map[utilqueue.LocalQueueReference]map[[6]string]int{
+				lqA: {projectB: 1},
+			},
+		},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			t.Cleanup(func() { metrics.InitMetricVectors(nil) })
+			ctx, log := utiltesting.ContextWithLog(t)
+			cl := metrics.NewCustomLabels([]config.ControllerMetricsCustomLabel{projectLabel})
+			cq := newClusterQueueImpl(ctx, cl, defaultOrdering, testingclock.NewFakeClock(time.Now()))
+			cq.namespaceSelector = labels.Everything()
+			tc.ops(ctx, log, cq)
+
+			gotActive := make(map[utilqueue.LocalQueueReference]map[[6]string]int)
+			gotInadmissible := make(map[utilqueue.LocalQueueReference]map[[6]string]int)
+			for _, lqRef := range []utilqueue.LocalQueueReference{lqA, lqB} {
+				active, inadmissible := cq.PendingBreakdownInLocalQueue(lqRef)
+				for vals, count := range active.Iter() {
+					if gotActive[lqRef] == nil {
+						gotActive[lqRef] = make(map[[6]string]int)
+					}
+					key := [6]string{}
+					copy(key[:], vals.OrderedList())
+					gotActive[lqRef][key] = count
+				}
+				for vals, count := range inadmissible.Iter() {
+					if gotInadmissible[lqRef] == nil {
+						gotInadmissible[lqRef] = make(map[[6]string]int)
+					}
+					key := [6]string{}
+					copy(key[:], vals.OrderedList())
+					gotInadmissible[lqRef][key] = count
+				}
+			}
+			if diff := cmp.Diff(tc.wantActive, gotActive, cmpopts.EquateEmpty()); diff != "" {
+				t.Errorf("Unexpected active breakdown (-want,+got):\n%s", diff)
+			}
+			if diff := cmp.Diff(tc.wantInadmissible, gotInadmissible, cmpopts.EquateEmpty()); diff != "" {
+				t.Errorf("Unexpected inadmissible breakdown (-want,+got):\n%s", diff)
 			}
 		})
 	}
@@ -2499,7 +2809,6 @@ func TestClusterQueuePendingTrackers(t *testing.T) {
 	for name, tc := range cases {
 		t.Run(name, func(t *testing.T) {
 			t.Cleanup(func() { metrics.InitMetricVectors(nil) })
-			features.SetFeatureGateDuringTest(t, features.CustomMetricLabels, true)
 			features.SetFeatureGateDuringTest(t, features.SchedulingEquivalenceHashing, false)
 			ctx, log := utiltesting.ContextWithLog(t)
 			cl := metrics.NewCustomLabels(*tc.labels)

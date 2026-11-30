@@ -41,11 +41,38 @@ const (
 	NeuronCoreRayResourceName          = "neuron_cores"
 	TPUContainerResourceName           = "google.com/tpu"
 	TPURayResourceName                 = "TPU"
+	AscendRayResourceName              = "NPU"
 )
 
 var customAcceleratorToRayResourceMap = map[string]string{
 	NeuronCoreContainerResourceName: NeuronCoreRayResourceName,
 	TPUContainerResourceName:        TPURayResourceName,
+}
+
+func isNPUResourceKey(key string) bool {
+	lowerKey := strings.ToLower(key)
+	if strings.HasPrefix(lowerKey, "huawei.com/ascend") {
+		// Skip metadata resource keys like huawei.com/Ascend910B-memory and huawei.com/Ascend910B-core,
+		// which describe accelerator capacity rather than being actual Ray compute resources.
+		if strings.HasSuffix(lowerKey, "-memory") || strings.HasSuffix(lowerKey, "-core") {
+			return false
+		}
+		return true
+	}
+	if lowerKey == "huawei.com/npu" {
+		return true
+	}
+	return false
+}
+
+func getCustomAcceleratorRayResourceName(resourceKeyString string) string {
+	if rayResourceName, ok := customAcceleratorToRayResourceMap[resourceKeyString]; ok {
+		return rayResourceName
+	}
+	if isNPUResourceKey(resourceKeyString) {
+		return AscendRayResourceName
+	}
+	return ""
 }
 
 // Get the port required to connect to the Ray cluster by worker nodes and drivers
@@ -252,11 +279,6 @@ func DefaultHeadPodTemplate(ctx context.Context, instance rayv1.RayCluster, head
 		// inject autoscaler container into head pod
 		autoscalerContainer := BuildAutoscalerContainer(autoscalerImage)
 
-		// Configure RAY_AUTH_TOKEN and RAY_AUTH_MODE if auth is enabled.
-		if utils.IsAuthEnabled(&instance.Spec) {
-			SetContainerTokenAuthEnvVars(instance.Name, &autoscalerContainer, instance.Spec.AuthOptions)
-		}
-
 		// Configure mTLS env vars and volume mount for the autoscaler sidecar.
 		// validateTLSOptions rejects forbidden TLS env vars in autoscalerOptions.env,
 		// preventing the user from overriding these via the merge below.
@@ -277,7 +299,9 @@ func DefaultHeadPodTemplate(ctx context.Context, instance rayv1.RayCluster, head
 
 		if utils.IsAutoscalingV2Enabled(&instance.Spec) {
 			setAutoscalerV2EnvVars(&podTemplate)
-			podTemplate.Spec.RestartPolicy = corev1.RestartPolicyNever
+			if !utils.SupportsFlexibleRestartPolicy(instance.Spec.RayVersion) {
+				podTemplate.Spec.RestartPolicy = corev1.RestartPolicyNever
+			}
 		} else if utils.IsAutoscalingV1Enabled(&instance.Spec) {
 			setAutoscalerV1EnvVars(&podTemplate)
 		}
@@ -295,21 +319,17 @@ func DefaultHeadPodTemplate(ctx context.Context, instance rayv1.RayCluster, head
 		podTemplate.Spec.Containers[utils.RayContainerIndex].Ports = append(podTemplate.Spec.Containers[utils.RayContainerIndex].Ports, metricsPort)
 	}
 
-	if utils.IsAuthEnabled(&instance.Spec) {
-		configureTokenAuth(instance.Name, &podTemplate, instance.Spec.AuthOptions)
-	}
+	configureTokenAuth(instance.Name, &podTemplate, instance.Spec.AuthOptions)
 
 	configureTLS(&podTemplate, instance, rayv1.HeadNode)
 
-	if features.Enabled(features.RayClusterHistoryServer) && instance.Spec.HistoryServerOptions != nil && instance.Spec.HistoryServerOptions.CollectorOptions != nil {
+	if utils.IsCollectorEnabled(&instance.Spec) {
 		fqdnRayIP := utils.GenerateFQDNServiceName(ctx, instance, instance.Namespace)
 		collectorContainer := BuildCollectorContainer(instance.Spec.HistoryServerOptions.CollectorOptions, rayv1.HeadNode, instance.Name, instance.Namespace, fqdnRayIP, instance.Labels)
 
 		// The collector queries the Ray Dashboard, so it needs the same credentials as the Ray
 		// container.
-		if utils.IsAuthEnabled(&instance.Spec) {
-			SetContainerTokenAuthEnvVars(instance.Name, &collectorContainer, instance.Spec.AuthOptions)
-		}
+		SetContainerTokenAuthEnvVars(instance.Name, &collectorContainer, instance.Spec.AuthOptions)
 
 		podTemplate.Spec.Containers = append(podTemplate.Spec.Containers, collectorContainer)
 	}
@@ -343,7 +363,15 @@ func setAutoscalerV1EnvVars(podTemplate *corev1.PodTemplateSpec) {
 
 // configureTokenAuth sets environment variables required for Ray token authentication
 func configureTokenAuth(clusterName string, podTemplate *corev1.PodTemplateSpec, authOptions *rayv1.AuthOptions) {
-	SetContainerTokenAuthEnvVars(clusterName, &podTemplate.Spec.Containers[utils.RayContainerIndex], authOptions)
+	if authOptions != nil && authOptions.Mode != "" {
+		SetContainerTokenAuthEnvVars(clusterName, &podTemplate.Spec.Containers[utils.RayContainerIndex], authOptions)
+	}
+
+	for i := range podTemplate.Spec.Containers {
+		if podTemplate.Spec.Containers[i].Name == AutoscalerContainerName {
+			SetContainerTokenAuthEnvVars(clusterName, &podTemplate.Spec.Containers[i], authOptions)
+		}
+	}
 
 	if utils.IsK8sAuthEnabled(authOptions) {
 		AddRayTokenVolume(&podTemplate.Spec)
@@ -384,12 +412,25 @@ func AddRayTokenVolume(podSpec *corev1.PodSpec) {
 }
 
 // SetContainerTokenAuthEnvVars sets Ray authentication env vars for a container.
+// Ray 2.61+ enables token auth by default (https://github.com/ray-project/ray/pull/67523),
+// so a cluster without token auth must opt out explicitly with RAY_AUTH_MODE=disabled on
+// every container. A RAY_AUTH_MODE already in container.Env is never overridden.
+//
+// NOTE: only `env` is checked, so a RAY_AUTH_MODE set only via `envFrom` is overridden by the injected value.
 func SetContainerTokenAuthEnvVars(clusterName string, container *corev1.Container, authOptions *rayv1.AuthOptions) {
+	tokenAuth := authOptions != nil && authOptions.Mode == rayv1.AuthModeToken
 	if !utils.EnvVarExists(utils.RAY_AUTH_MODE_ENV_VAR, container.Env) {
+		mode := rayv1.AuthModeDisabled
+		if tokenAuth {
+			mode = rayv1.AuthModeToken
+		}
 		container.Env = append(container.Env, corev1.EnvVar{
 			Name:  utils.RAY_AUTH_MODE_ENV_VAR,
-			Value: string(rayv1.AuthModeToken),
+			Value: string(mode),
 		})
+	}
+	if !tokenAuth {
+		return
 	}
 
 	if utils.IsK8sAuthEnabled(authOptions) {
@@ -695,22 +736,19 @@ func DefaultWorkerPodTemplate(ctx context.Context, instance rayv1.RayCluster, wo
 		podTemplate.Spec.Containers[utils.RayContainerIndex].Ports = append(podTemplate.Spec.Containers[utils.RayContainerIndex].Ports, metricsPort)
 	}
 
-	if utils.IsAutoscalingEnabled(&instance.Spec) && utils.IsAutoscalingV2Enabled(&instance.Spec) {
+	if utils.IsAutoscalingEnabled(&instance.Spec) && utils.IsAutoscalingV2Enabled(&instance.Spec) && !utils.SupportsFlexibleRestartPolicy(instance.Spec.RayVersion) {
+		// Use the autoscaler version to determine whether the RestartPolicy should be Never or not.
 		podTemplate.Spec.RestartPolicy = corev1.RestartPolicyNever
 	}
 
-	if utils.IsAuthEnabled(&instance.Spec) {
-		configureTokenAuth(instance.Name, &podTemplate, instance.Spec.AuthOptions)
-	}
+	configureTokenAuth(instance.Name, &podTemplate, instance.Spec.AuthOptions)
 
 	configureTLS(&podTemplate, instance, rayv1.WorkerNode)
 
-	if features.Enabled(features.RayClusterHistoryServer) && instance.Spec.HistoryServerOptions != nil && instance.Spec.HistoryServerOptions.CollectorOptions != nil {
+	if utils.IsCollectorEnabled(&instance.Spec) {
 		collectorContainer := BuildCollectorContainer(instance.Spec.HistoryServerOptions.CollectorOptions, rayv1.WorkerNode, instance.Name, instance.Namespace, fqdnRayIP, instance.Labels)
 
-		if utils.IsAuthEnabled(&instance.Spec) {
-			SetContainerTokenAuthEnvVars(instance.Name, &collectorContainer, instance.Spec.AuthOptions)
-		}
+		SetContainerTokenAuthEnvVars(instance.Name, &collectorContainer, instance.Spec.AuthOptions)
 
 		podTemplate.Spec.Containers = append(podTemplate.Spec.Containers, collectorContainer)
 	}
@@ -1063,6 +1101,24 @@ func getCollectorContainerIndex(pod corev1.Pod) int {
 	return -1
 }
 
+// SetDefaultCollectorImage sets the image of the injected collector container to defaultImage if the
+// RayCluster doesn't specify `historyServerOptions.collectorOptions.image`. It is a no-op if the
+// collector is not defined through `historyServerOptions.collectorOptions`.
+func SetDefaultCollectorImage(instance *rayv1.RayCluster, podTemplate *corev1.PodTemplateSpec, defaultImage string) {
+	if !utils.IsCollectorEnabled(&instance.Spec) {
+		return
+	}
+	for i := range podTemplate.Spec.Containers {
+		container := &podTemplate.Spec.Containers[i]
+		if container.Name == utils.CollectorContainerName {
+			if container.Image == "" {
+				container.Image = defaultImage
+			}
+			return
+		}
+	}
+}
+
 // BuildCollectorContainer builds a history server collector container which can be appended to the head and worker pods.
 func BuildCollectorContainer(collectorOptions *rayv1.CollectorOptions, nodeType rayv1.RayNodeType, rayClusterName string, rayClusterNamespace string, fqdnRayIP string, labels map[string]string) corev1.Container {
 	image := ""
@@ -1097,6 +1153,7 @@ func BuildCollectorContainer(collectorOptions *rayv1.CollectorOptions, nodeType 
 		Image:           image,
 		ImagePullPolicy: pullPolicy,
 		Resources:       resources,
+		SecurityContext: collectorOptions.SecurityContext,
 		Env: []corev1.EnvVar{
 			{
 				Name: utils.POD_IP,
@@ -1216,6 +1273,15 @@ func setContainerEnvVars(pod *corev1.Pod, rayNodeType rayv1.RayNodeType, fqdnRay
 		if !utils.EnvVarExists(defaultEnv.Name, container.Env) {
 			container.Env = append(container.Env, defaultEnv)
 		}
+	}
+
+	// Ray 2.61+ enables token auth by default, so opt out explicitly unless RAY_AUTH_MODE was
+	// already set by the user, by authOptions (see configureTokenAuth), or by defaultContainerEnvs.
+	if !utils.EnvVarExists(utils.RAY_AUTH_MODE_ENV_VAR, container.Env) {
+		container.Env = append(container.Env, corev1.EnvVar{
+			Name:  utils.RAY_AUTH_MODE_ENV_VAR,
+			Value: string(rayv1.AuthModeDisabled),
+		})
 	}
 
 	// case 1: head   => Use LOCAL_HOST
@@ -1458,7 +1524,7 @@ func addWellKnownAcceleratorResources(rayStartParams map[string]string, resource
 
 		// Add the first encountered custom accelerator resource from the resource limits to the rayStartParams if not already present
 		if !isCustomAcceleratorResourceAdded {
-			if rayResourceName, ok := customAcceleratorToRayResourceMap[resourceKeyString]; ok && !resourceValue.IsZero() {
+			if rayResourceName := getCustomAcceleratorRayResourceName(resourceKeyString); rayResourceName != "" && !resourceValue.IsZero() {
 				if _, exists := resourcesMap[rayResourceName]; !exists {
 					resourcesMap[rayResourceName] = resourceValue.AsApproximateFloat64()
 
@@ -1485,6 +1551,10 @@ func isCustomAcceleratorPresentInResources(resourcesMap map[string]float64) bool
 			if _, ok := resourcesMap[customAcceleratorRayResource]; ok {
 				return true
 			}
+		}
+
+		if _, ok := resourcesMap[AscendRayResourceName]; ok {
+			return true
 		}
 	}
 
@@ -1669,6 +1739,8 @@ func updateRayStartParamsResources(ctx context.Context, rayStartParams map[strin
 			rayStartParams["memory"] = strconv.FormatInt(q.Value(), 10)
 		} else if utils.IsGPUResourceKey(normalizedName) {
 			rayStartParams["num-gpus"] = strconv.FormatInt(q.Value(), 10)
+		} else if rayResourceName := getCustomAcceleratorRayResourceName(name); rayResourceName != "" {
+			rayResourcesJson[rayResourceName] = q.AsApproximateFloat64()
 		} else {
 			rayResourcesJson[name] = q.AsApproximateFloat64()
 		}

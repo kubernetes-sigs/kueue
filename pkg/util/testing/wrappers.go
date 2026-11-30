@@ -17,6 +17,8 @@ limitations under the License.
 package testing
 
 import (
+	"time"
+
 	corev1 "k8s.io/api/core/v1"
 	nodev1 "k8s.io/api/node/v1"
 	rbacv1 "k8s.io/api/rbac/v1"
@@ -230,6 +232,12 @@ func (c *ContainerWrapper) VolumeMount(name, mountPath string) *ContainerWrapper
 
 func (c *ContainerWrapper) Command(cmd ...string) *ContainerWrapper {
 	c.Container.Command = cmd
+	return c
+}
+
+// Args sets the arguments of the container.
+func (c *ContainerWrapper) Args(args ...string) *ContainerWrapper {
+	c.Container.Args = args
 	return c
 }
 
@@ -749,6 +757,49 @@ func (r *ResourceClaimWrapper) Allocated(requestName, driver, pool string, devic
 	return r
 }
 
+// AllocatedOnNode restricts the allocation to the node, as the allocator does for devices
+// local to one node. Call it after Allocated.
+func (r *ResourceClaimWrapper) AllocatedOnNode(nodeName string) *ResourceClaimWrapper {
+	r.Status.Allocation.NodeSelector = &corev1.NodeSelector{NodeSelectorTerms: []corev1.NodeSelectorTerm{{
+		MatchFields: []corev1.NodeSelectorRequirement{{Key: metav1.ObjectNameField, Operator: corev1.NodeSelectorOpIn, Values: []string{nodeName}}},
+	}}}
+	return r
+}
+
+// ReservedFor reserves the claim for the named Pod. The UID equals the Pod name.
+func (r *ResourceClaimWrapper) ReservedFor(podName string) *ResourceClaimWrapper {
+	r.Status.ReservedFor = append(r.Status.ReservedFor, resourcev1.ResourceClaimConsumerReference{
+		Resource: "pods",
+		Name:     podName,
+		UID:      types.UID(podName),
+	})
+	return r
+}
+
+// ReservedForConsumer reserves the claim for the named object of a resource other
+// than Pods. The UID equals the name.
+func (r *ResourceClaimWrapper) ReservedForConsumer(apiGroup, resource, name string) *ResourceClaimWrapper {
+	r.Status.ReservedFor = append(r.Status.ReservedFor, resourcev1.ResourceClaimConsumerReference{
+		APIGroup: apiGroup,
+		Resource: resource,
+		Name:     name,
+		UID:      types.UID(name),
+	})
+	return r
+}
+
+// DeletionTimestamp sets a deletion timestamp for the ResourceClaim.
+func (r *ResourceClaimWrapper) DeletionTimestamp(t time.Time) *ResourceClaimWrapper {
+	r.ResourceClaim.DeletionTimestamp = &metav1.Time{Time: t}
+	return r
+}
+
+// Finalizers sets the finalizers on the ResourceClaim.
+func (r *ResourceClaimWrapper) Finalizers(fin ...string) *ResourceClaimWrapper {
+	r.ObjectMeta.Finalizers = fin
+	return r
+}
+
 // Obj returns the underlying ResourceClaim
 func (r *ResourceClaimWrapper) Obj() *resourcev1.ResourceClaim {
 	return &r.ResourceClaim
@@ -966,98 +1017,4 @@ func (w *DeviceTaintRuleWrapper) NoSelector() *DeviceTaintRuleWrapper {
 
 func (w *DeviceTaintRuleWrapper) Obj() *resourcev1.DeviceTaintRule {
 	return &w.DeviceTaintRule
-}
-
-type ResourceSliceWrapper struct{ resourcev1.ResourceSlice }
-
-func MakeResourceSlice(name, driver string) *ResourceSliceWrapper {
-	return &ResourceSliceWrapper{
-		resourcev1.ResourceSlice{
-			Name: name,
-			Spec: resourcev1.ResourceSliceSpec{
-				Driver: driver,
-				Pool: resourcev1.ResourcePool{
-					Name:               "default-pool",
-					Generation:         1,
-					ResourceSliceCount: 1,
-				},
-				NodeName: new("fake-node"),
-			},
-		},
-	}
-}
-
-func (w *ResourceSliceWrapper) Pool(name string, generation int64, sliceCount int64) *ResourceSliceWrapper {
-	w.Spec.Pool = resourcev1.ResourcePool{
-		Name:               name,
-		Generation:         generation,
-		ResourceSliceCount: sliceCount,
-	}
-	return w
-}
-
-func (w *ResourceSliceWrapper) Device(name string) *ResourceSliceWrapper {
-	w.Spec.Devices = append(w.Spec.Devices, resourcev1.Device{
-		Name:       name,
-		Attributes: make(map[resourcev1.QualifiedName]resourcev1.DeviceAttribute),
-	})
-	return w
-}
-
-func (w *ResourceSliceWrapper) Attribute(name, value string) *ResourceSliceWrapper {
-	if len(w.Spec.Devices) > 0 {
-		last := &w.Spec.Devices[len(w.Spec.Devices)-1]
-		last.Attributes[resourcev1.QualifiedName(name)] = resourcev1.DeviceAttribute{StringValue: new(value)}
-	}
-	return w
-}
-
-func (w *ResourceSliceWrapper) CounterConsumption(counterSet, counterName, value string) *ResourceSliceWrapper {
-	if len(w.Spec.Devices) > 0 {
-		last := &w.Spec.Devices[len(w.Spec.Devices)-1]
-		last.ConsumesCounters = append(last.ConsumesCounters, resourcev1.DeviceCounterConsumption{
-			CounterSet: counterSet,
-			Counters:   map[string]resourcev1.Counter{counterName: {Value: resource.MustParse(value)}},
-		})
-	}
-	return w
-}
-
-func (w *ResourceSliceWrapper) DeviceCapacity(name, value string, policy *resourcev1.CapacityRequestPolicy) *ResourceSliceWrapper {
-	if len(w.Spec.Devices) > 0 {
-		last := &w.Spec.Devices[len(w.Spec.Devices)-1]
-		if last.Capacity == nil {
-			last.Capacity = make(map[resourcev1.QualifiedName]resourcev1.DeviceCapacity)
-		}
-		last.Capacity[resourcev1.QualifiedName(name)] = resourcev1.DeviceCapacity{
-			Value:         resource.MustParse(value),
-			RequestPolicy: policy,
-		}
-	}
-	return w
-}
-
-func (w *ResourceSliceWrapper) AllowMultipleAllocations(allow bool) *ResourceSliceWrapper {
-	if len(w.Spec.Devices) > 0 {
-		last := &w.Spec.Devices[len(w.Spec.Devices)-1]
-		last.AllowMultipleAllocations = &allow
-	}
-	return w
-}
-
-func (w *ResourceSliceWrapper) DeviceTaint(key string, effect resourcev1.DeviceTaintEffect) *ResourceSliceWrapper {
-	if len(w.Spec.Devices) > 0 {
-		last := &w.Spec.Devices[len(w.Spec.Devices)-1]
-		last.Taints = append(last.Taints, resourcev1.DeviceTaint{Key: key, Effect: effect})
-	}
-	return w
-}
-
-func (w *ResourceSliceWrapper) NodeName(name string) *ResourceSliceWrapper {
-	w.Spec.NodeName = &name
-	return w
-}
-
-func (w *ResourceSliceWrapper) Obj() *resourcev1.ResourceSlice {
-	return &w.ResourceSlice
 }

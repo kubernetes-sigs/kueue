@@ -21,6 +21,7 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"time"
 
 	"github.com/go-logr/logr"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -33,10 +34,14 @@ import (
 	kueuealpha "sigs.k8s.io/kueue/apis/kueue/v1alpha1"
 	kueue "sigs.k8s.io/kueue/apis/kueue/v1beta2"
 	schdcache "sigs.k8s.io/kueue/pkg/cache/scheduler"
+	"sigs.k8s.io/kueue/pkg/features"
 	"sigs.k8s.io/kueue/pkg/resources"
 	"sigs.k8s.io/kueue/pkg/scheduler/preemption/classical"
-	"sigs.k8s.io/kueue/pkg/scheduler/preemption/common"
 	"sigs.k8s.io/kueue/pkg/scheduler/preemption/config/filters"
+	"sigs.k8s.io/kueue/pkg/scheduler/preemption/limits"
+	"sigs.k8s.io/kueue/pkg/scheduler/preemption/policy"
+	cmputil "sigs.k8s.io/kueue/pkg/util/cmp"
+	"sigs.k8s.io/kueue/pkg/util/expectations"
 	"sigs.k8s.io/kueue/pkg/workload"
 )
 
@@ -47,41 +52,68 @@ import (
 // yield any candidate at all. A nil PreemptionEvaluator holds no rule, and therefore
 // never yields any candidate.
 type PreemptionEvaluator struct {
-	ctx    context.Context
-	log    logr.Logger
-	clock  clock.Clock
-	config kueuealpha.PreemptionConfig
+	ctx       context.Context
+	log       logr.Logger
+	clock     clock.Clock
+	config    kueuealpha.PreemptionConfig
+	preemptor *workload.Info
 	// candidatesOrdering orders the candidates of a trigger from the most to the
 	// least preferred one.
 	candidatesOrdering func(a, b *workload.Info) int
+	// preemptionLimiter enforces the PreemptionLimits applying to the PreemptionConfig.
+	// It is nil when the ConfigurablePreemptionLimits feature is disabled.
+	preemptionLimiter *limits.PreemptionLimiter
+	// retryAt is the earliest time a skipped candidate may become eligible.
+	retryAt *time.Time
+	// blockingLimit holds information about the preemption limit blocking the
+	// selection of some candidates. If multiple PreemptionLimits are blocking
+	// selection, it contains the limit expected to unlock candidates at the
+	// earliest possible time. If selection is blocked and the limit is not
+	// expected to elapse at any point, RetryAt is nil; otherwise
+	// retryAt <= blockingLimit.RetryAt.
+	blockingLimit *policy.BlockingPreemptionLimit
+	// newCandidateFilters is replaced in tests to add WorkloadTimeFilters.
+	// TODO(#17600): Drop once NewCandidateFilters builds them.
+	newCandidateFilters func(logr.Logger, time.Time, *kueuealpha.PreemptionConfigPreemptionCandidateSelector, *workload.Info, *schdcache.Snapshot) (filters.CandidateFilters, []*filters.FilterBuildError)
 }
 
-// NewPreemptionEvaluator returns the PreemptionEvaluator for the given PreemptionConfig,
-// which yields the candidates of each trigger in the order defined by candidatesOrdering.
+// NewPreemptionEvaluator returns the PreemptionEvaluator of the given preemptor for the
+// given PreemptionConfig, which yields the candidates of each trigger in the order defined
+// by candidatesOrdering, within the PreemptionLimits enforced by preemptionLimiter.
 func NewPreemptionEvaluator(
 	ctx context.Context,
 	log logr.Logger,
 	clock clock.Clock,
 	config kueuealpha.PreemptionConfig,
+	preemptionLimiter *limits.PreemptionLimiter,
+	preemptor *workload.Info,
 	candidatesOrdering func(a, b *workload.Info) int,
 ) *PreemptionEvaluator {
 	return &PreemptionEvaluator{
-		ctx:                ctx,
-		log:                log,
-		clock:              clock,
-		config:             config,
-		candidatesOrdering: candidatesOrdering,
+		ctx:                 ctx,
+		log:                 log,
+		clock:               clock,
+		config:              config,
+		preemptionLimiter:   preemptionLimiter,
+		preemptor:           preemptor,
+		candidatesOrdering:  candidatesOrdering,
+		newCandidateFilters: filters.NewCandidateFilters,
 	}
 }
 
-// NewEvaluatorForPreemptionConfig returns the PreemptionEvaluator for the PreemptionConfig
-// with the given name, or nil if it cannot be read.
+// NewEvaluatorForPreemptionConfig returns the PreemptionEvaluator of the given preemptor for
+// the PreemptionConfig with the given name, within the given limitsSnapshot. It returns nil if
+// the PreemptionConfig cannot be read, or if ConfigurablePreemptionLimits is enabled and
+// limitsSnapshot is nil or a PreemptionLimit in it is invalid.
 func NewEvaluatorForPreemptionConfig(
 	ctx context.Context,
 	log logr.Logger,
 	clock clock.Clock,
 	cl client.Client,
+	limitsSnapshot *limits.PreemptionLimitsSnapshot,
+	preemptionExpectations *expectations.Store,
 	preemptionConfigName string,
+	preemptor *workload.Info,
 	candidatesOrdering func(a, b *workload.Info) int,
 ) *PreemptionEvaluator {
 	preemptionConfig := &kueuealpha.PreemptionConfig{}
@@ -89,7 +121,20 @@ func NewEvaluatorForPreemptionConfig(
 		log.Error(err, "Failed to get PreemptionConfig", "preemptionConfigName", preemptionConfigName)
 		return nil
 	}
-	return NewPreemptionEvaluator(ctx, log, clock, *preemptionConfig, candidatesOrdering)
+	var preemptionLimiter *limits.PreemptionLimiter
+	if features.Enabled(features.ConfigurablePreemptionLimits) {
+		// Fail closed so preemptions cannot exceed unreadable or invalid limits.
+		if limitsSnapshot == nil {
+			return nil
+		}
+		var err error
+		preemptionLimiter, err = limits.NewPreemptionLimiter(log, limitsSnapshot, preemptionConfig, preemptionExpectations)
+		if err != nil {
+			log.Error(err, "Invalid PreemptionLimit, skipping configurable preemptions", "preemptionConfigName", preemptionConfigName)
+			return nil
+		}
+	}
+	return NewPreemptionEvaluator(ctx, log, clock, *preemptionConfig, preemptionLimiter, preemptor, candidatesOrdering)
 }
 
 // HasRules returns whether the PreemptionConfig holds any rule at all. It only
@@ -98,6 +143,24 @@ func NewEvaluatorForPreemptionConfig(
 func (p *PreemptionEvaluator) HasRules() bool {
 	return p != nil &&
 		p.hasRulesFor(kueuealpha.Always, kueuealpha.InsufficientQuota, kueuealpha.QuotaFeasibleAndInsufficientTopology)
+}
+
+// RetryAt returns the earliest time a candidate skipped so far may become eligible,
+// or nil if waiting alone would not make any eligible.
+func (p *PreemptionEvaluator) RetryAt() *time.Time {
+	if p == nil {
+		return nil
+	}
+	return p.retryAt
+}
+
+// BlockingLimit returns the recorded BlockingPreemptionLimit, or nil if no
+// candidate was skipped because of a PreemptionLimit.
+func (p *PreemptionEvaluator) BlockingLimit() *policy.BlockingPreemptionLimit {
+	if p == nil {
+		return nil
+	}
+	return p.blockingLimit
 }
 
 // FindCandidates evaluates candidates across applicable PreemptionConfig
@@ -110,27 +173,35 @@ func (p *PreemptionEvaluator) HasRules() bool {
 // and finally QuotaFeasibleAndInsufficientTopology once the quota is sufficient but no
 // topology assignment can be found.
 //
+// Whatever the trigger, candidates must use one of the flavor resources needing
+// preemption, which frees the quota the preemptor needs, or hold TAS capacity on
+// nodes of the flavors needing preemption, which frees node capacity in their
+// topologies.
+//
 // Because candidates are removed from the snapshot as they are evaluated, subsequent
 // fit checks observe the updated snapshot state, and the evaluator only returns
 // candidates still admitted in the snapshot.
+//
+// Candidates exceeding the budget of a PreemptionLimit are skipped. The budget is
+// shared by all the triggers of a call, and starts afresh at each call.
 func (p *PreemptionEvaluator) FindCandidates(
 	snapshot *schdcache.Snapshot,
-	preemptor *workload.Info,
 	frsNeedPreemption sets.Set[resources.FlavorResource],
 	workloadQuotaFits func() bool,
-	yield func(*common.Target) bool,
+	yield func(*policy.Target) bool,
 ) (interrupted bool) {
-	yield = common.YieldFromSnapshot(snapshot, yield)
+	yield = policy.YieldFromSnapshot(snapshot, yield)
 
 	if !p.HasRules() {
 		return
 	}
 
-	candidates, err := p.orderedCandidates(snapshot, preemptor, frsNeedPreemption, kueuealpha.Always)
+	budget := p.preemptionLimiter.NewBudget()
+	candidates, err := p.orderedCandidates(snapshot, frsNeedPreemption, kueuealpha.Always)
 	if err != nil {
 		return
 	}
-	if iterateOverCandidates(snapshot, candidates, yield) {
+	if p.iterateOverCandidates(snapshot, candidates, budget, yield) {
 		return true
 	}
 
@@ -141,11 +212,11 @@ func (p *PreemptionEvaluator) FindCandidates(
 	}
 
 	if !workloadQuotaFits() {
-		candidates, err = p.orderedCandidates(snapshot, preemptor, frsNeedPreemption, kueuealpha.InsufficientQuota)
+		candidates, err = p.orderedCandidates(snapshot, frsNeedPreemption, kueuealpha.InsufficientQuota)
 		if err != nil {
 			return
 		}
-		if iterateOverCandidates(snapshot, candidates, yield) {
+		if p.iterateOverCandidates(snapshot, candidates, budget, yield) {
 			return true
 		}
 	}
@@ -154,11 +225,11 @@ func (p *PreemptionEvaluator) FindCandidates(
 	// the quota fits while the workload still doesn't fit (meaning topology is
 	// what keeps the workload out).
 	if workloadQuotaFits() {
-		candidates, err = p.orderedCandidates(snapshot, preemptor, frsNeedPreemption, kueuealpha.QuotaFeasibleAndInsufficientTopology)
+		candidates, err = p.orderedCandidates(snapshot, frsNeedPreemption, kueuealpha.QuotaFeasibleAndInsufficientTopology)
 		if err != nil {
 			return
 		}
-		if iterateOverCandidates(snapshot, candidates, yield) {
+		if p.iterateOverCandidates(snapshot, candidates, budget, yield) {
 			return true
 		}
 	}
@@ -166,19 +237,29 @@ func (p *PreemptionEvaluator) FindCandidates(
 	return
 }
 
-func iterateOverCandidates(
+func (p *PreemptionEvaluator) iterateOverCandidates(
 	snapshot *schdcache.Snapshot,
 	candidates []*configurableCandidate,
-	yield func(*common.Target) bool,
+	budget *limits.PreemptionLimitBudget,
+	yield func(*policy.Target) bool,
 ) (interrupted bool) {
+	preemptorCQ := snapshot.ClusterQueue(p.preemptor.ClusterQueue)
 	for _, candidate := range candidates {
-		if !yield(&common.Target{
+		targetCQ := snapshot.ClusterQueue(candidate.WlInfo.ClusterQueue)
+		consumedLimits, blockingLimit, withinLimits := budget.TryConsume(p.preemptor, candidate.WlInfo, preemptorCQ, targetCQ)
+		if !withinLimits {
+			p.retryAt = cmputil.EarliestTime(p.retryAt, blockingLimit.RetryAt)
+			p.blockingLimit = p.blockingLimit.Earlier(blockingLimit)
+			continue
+		}
+		if !yield(&policy.Target{
 			WorkloadInfo: candidate.WlInfo,
 			Reason:       kueue.ConfigurablePreemptionReason,
-			WorkloadCq:   snapshot.ClusterQueue(candidate.WlInfo.ClusterQueue),
-			ConfigurablePreemptionReasonData: &common.ConfigurablePreemptionReasonData{
+			WorkloadCq:   targetCQ,
+			ConfigurablePreemptionReasonData: &policy.ConfigurablePreemptionReasonData{
 				ConfigName:                candidate.ConfigName,
 				RuleNameToSelectorIndexes: candidate.RuleNameToSelectorIndexes,
+				ConsumedLimits:            consumedLimits,
 			},
 		}) {
 			return true
@@ -211,8 +292,8 @@ func (p *PreemptionEvaluator) hasConditionalRules() bool {
 // together with the configuration rules and selectors that selected it.
 type configurableCandidate struct {
 	WlInfo                    *workload.Info
-	ConfigName                string
-	RuleNameToSelectorIndexes map[string][]int
+	ConfigName                policy.PreemptionConfigReference
+	RuleNameToSelectorIndexes map[policy.PreemptionConfigRuleReference][]int
 }
 
 // orderedCandidates returns the candidates selected by the rules of the
@@ -223,11 +304,10 @@ type configurableCandidate struct {
 // Returns an error if a matching rule cannot be evaluated.
 func (p *PreemptionEvaluator) orderedCandidates(
 	snapshot *schdcache.Snapshot,
-	preemptor *workload.Info,
 	frsNeedPreemption sets.Set[resources.FlavorResource],
 	trigger kueuealpha.PreemptionConfigActivationTrigger,
 ) ([]*configurableCandidate, error) {
-	candidates, err := p.candidatesFor(snapshot, preemptor, frsNeedPreemption, trigger)
+	candidates, err := p.candidatesFor(snapshot, frsNeedPreemption, trigger)
 	if err != nil {
 		p.log.Error(err, "Failed to get candidates for preemption", "trigger", trigger)
 		return nil, err
@@ -243,24 +323,29 @@ func (p *PreemptionEvaluator) orderedCandidates(
 // selectors of the trigger.
 func (p *PreemptionEvaluator) candidatesFor(
 	snapshot *schdcache.Snapshot,
-	preemptor *workload.Info,
 	flavorsNeedPreemption sets.Set[resources.FlavorResource],
 	trigger kueuealpha.PreemptionConfigActivationTrigger,
 ) ([]*configurableCandidate, error) {
+	now := p.clock.Now()
 	var (
 		candidates []*configurableCandidate
 		errs       []error
 	)
+	neededFlavors := sets.New[kueue.ResourceFlavorReference]()
+	for fr := range flavorsNeedPreemption {
+		neededFlavors.Insert(fr.Flavor)
+	}
 	// Several rules, or several selectors of a rule, can select the same workload.
 	// Therefore, we need to keep track of the UIDs of the selected workloads
 	// to avoid duplicates. Additionally map's value is used as index of already recorded candidate
 	// for effective look up to add another selector's index in case of another match.
 	seen := map[types.UID]int{}
+	var retryAt *time.Time
 	for _, rule := range p.config.Spec.Rules {
 		if rule.ActivationPolicy.Trigger != trigger {
 			continue
 		}
-		matches, err := workloadMatchesSelector(rule.PreemptorSelector, preemptor)
+		matches, err := matchesPreemptor(&rule, p.preemptor)
 		if err != nil {
 			errs = append(errs, fmt.Errorf("preemptionConfig %q rule %q: %w", p.config.Name, rule.Name, err))
 			continue
@@ -269,8 +354,10 @@ func (p *PreemptionEvaluator) candidatesFor(
 			continue
 		}
 
+		ruleReference := policy.PreemptionConfigRuleReference(rule.Name)
+		retryAtByUID := map[types.UID]*time.Time{}
 		for selectorIndex, selector := range rule.CandidateSelectors {
-			filter, buildErrs := filters.NewCandidateFilters(p.log, &selector, preemptor, snapshot)
+			filter, buildErrs := p.newCandidateFilters(p.log, now, &selector, p.preemptor, snapshot)
 			if len(buildErrs) > 0 {
 				for _, bErr := range buildErrs {
 					errs = append(errs, fmt.Errorf("preemptionConfig %q rule %q candidateSelectors[%d]: %w", p.config.Name, rule.Name, selectorIndex, bErr))
@@ -278,7 +365,13 @@ func (p *PreemptionEvaluator) candidatesFor(
 				continue
 			}
 
-			p.addMatchingCandidates(&filter, snapshot, flavorsNeedPreemption, rule.Name, seen, &candidates, selectorIndex)
+			p.addMatchingCandidates(&filter, snapshot, flavorsNeedPreemption, neededFlavors, ruleReference, seen, retryAtByUID, &candidates, selectorIndex)
+		}
+		// A workload selected by another rule may still be selected by this one later.
+		for uid, workloadRetryAt := range retryAtByUID {
+			if index, found := seen[uid]; !found || len(candidates[index].RuleNameToSelectorIndexes[ruleReference]) == 0 {
+				retryAt = cmputil.EarliestTime(retryAt, workloadRetryAt)
+			}
 		}
 	}
 
@@ -286,6 +379,7 @@ func (p *PreemptionEvaluator) candidatesFor(
 		return nil, errors.Join(errs...)
 	}
 
+	p.retryAt = cmputil.EarliestTime(p.retryAt, retryAt)
 	return candidates, nil
 }
 
@@ -293,8 +387,10 @@ func (p *PreemptionEvaluator) addMatchingCandidates(
 	filter *filters.CandidateFilters,
 	snapshot *schdcache.Snapshot,
 	flavorsNeedPreemption sets.Set[resources.FlavorResource],
-	ruleName string,
+	neededFlavors sets.Set[kueue.ResourceFlavorReference],
+	ruleReference policy.PreemptionConfigRuleReference,
 	seen map[types.UID]int,
+	retryAtByUID map[types.UID]*time.Time,
 	candidates *[]*configurableCandidate,
 	selectorIndex int,
 ) {
@@ -304,11 +400,21 @@ func (p *PreemptionEvaluator) addMatchingCandidates(
 		}
 
 		for _, wlInfo := range targetCq.Workloads {
-			if matchesWorkload(filter, wlInfo) && classical.WorkloadUsesResources(wlInfo, flavorsNeedPreemption) {
-				candidate := p.ensureCandidate(seen, candidates, wlInfo)
-
-				candidate.RuleNameToSelectorIndexes[ruleName] = append(candidate.RuleNameToSelectorIndexes[ruleName], selectorIndex)
+			if !classical.WorkloadUsesResources(wlInfo, flavorsNeedPreemption) &&
+				!snapshot.UsesTASNodesOf(wlInfo, neededFlavors) {
+				continue
 			}
+			retryAt, matches := matchesWorkload(filter, wlInfo)
+			if !matches {
+				if retryAt != nil {
+					retryAtByUID[wlInfo.Obj.UID] = cmputil.EarliestTime(retryAtByUID[wlInfo.Obj.UID], retryAt)
+				}
+				continue
+			}
+			candidate := p.ensureCandidate(seen, candidates, wlInfo)
+
+			indexes := candidate.RuleNameToSelectorIndexes[ruleReference]
+			candidate.RuleNameToSelectorIndexes[ruleReference] = append(indexes, selectorIndex)
 		}
 	}
 }
@@ -325,8 +431,8 @@ func (p *PreemptionEvaluator) ensureCandidate(
 	seen[wlInfo.Obj.UID] = len(*candidates)
 	candidate := &configurableCandidate{
 		WlInfo:                    wlInfo,
-		ConfigName:                p.config.Name,
-		RuleNameToSelectorIndexes: map[string][]int{},
+		ConfigName:                policy.PreemptionConfigReference(p.config.Name),
+		RuleNameToSelectorIndexes: map[policy.PreemptionConfigRuleReference][]int{},
 	}
 
 	*candidates = append(*candidates, candidate)
@@ -342,13 +448,53 @@ func matchesClusterQueue(filter *filters.CandidateFilters, cq *schdcache.Cluster
 	return true
 }
 
-func matchesWorkload(filter *filters.CandidateFilters, wl *workload.Info) bool {
+// matchesWorkload reports whether wl matches all workload filters.
+//
+// When unmatched, retryAt is the earliest time all failing time filters may match,
+// or nil if waiting alone cannot make wl match.
+func matchesWorkload(filter *filters.CandidateFilters, wl *workload.Info) (retryAt *time.Time, matches bool) {
 	for _, wlFilter := range filter.WLFilters {
 		if !wlFilter.Matches(wl) {
-			return false
+			return nil, false
 		}
 	}
-	return true
+	var candidateRetryAt *time.Time
+	for _, timeFilter := range filter.WLTimeFilters {
+		filterRetryAt, filterMatches := timeFilter.Matches(wl)
+		if filterMatches {
+			continue
+		}
+		if filterRetryAt == nil {
+			return nil, false
+		}
+		if candidateRetryAt == nil || filterRetryAt.After(*candidateRetryAt) {
+			candidateRetryAt = filterRetryAt
+		}
+	}
+	return candidateRetryAt, candidateRetryAt == nil
+}
+
+func matchesPreemptor(rule *kueuealpha.PreemptionConfigPreemptionRule, preemptor *workload.Info) (bool, *filters.FilterBuildError) {
+	matches, err := workloadMatchesSelector(rule.PreemptorSelector, preemptor)
+	if err != nil || !matches {
+		return false, err
+	}
+	return workloadMatchesPriorityClassSelector(rule.PreemptorPriorityClassSelector, preemptor)
+}
+
+func workloadMatchesPriorityClassSelector(selector *kueuealpha.PreemptionConfigPriorityClassSelector, wlInfo *workload.Info) (bool, *filters.FilterBuildError) {
+	if selector == nil {
+		return true, nil
+	}
+	filter, err := filters.NewPriorityClassFilter(*selector)
+	if err != nil {
+		return false, &filters.FilterBuildError{
+			Filter: filters.FilterPreemptorPriorityClassSelector,
+			Reason: err.Reason,
+			Err:    err.Err,
+		}
+	}
+	return filter.Matches(wlInfo), nil
 }
 
 // workloadMatchesSelector returns whether the labels of the workload match the

@@ -47,6 +47,12 @@ rules:
   - apiGroups:
       - ""
     resources:
+      - pods/eviction
+    verbs:
+      - create
+  - apiGroups:
+      - ""
+    resources:
       - pods/finalizers
     verbs:
       - get
@@ -124,6 +130,22 @@ rules:
       - get
       - update
   - apiGroups:
+      - apiregistration.k8s.io
+    resources:
+      - apiservices
+    verbs:
+      - list
+      - watch
+  - apiGroups:
+      - apiregistration.k8s.io
+    resourceNames:
+      - v1beta2.visibility.kueue.x-k8s.io
+    resources:
+      - apiservices
+    verbs:
+      - get
+      - update
+  - apiGroups:
       - apps
     resources:
       - deployments
@@ -133,6 +155,23 @@ rules:
       - get
       - list
       - watch
+  - apiGroups:
+      - autoscaling.x-k8s.io
+    resources:
+      - capacitybuffers
+    verbs:
+      - create
+      - delete
+      - get
+      - list
+      - watch
+  - apiGroups:
+      - autoscaling.x-k8s.io
+    resources:
+      - capacitybuffers/status
+      - provisioningrequests/status
+    verbs:
+      - get
   - apiGroups:
       - autoscaling.x-k8s.io
     resources:
@@ -148,9 +187,10 @@ rules:
   - apiGroups:
       - autoscaling.x-k8s.io
     resources:
-      - provisioningrequests/status
+      - provisioningrequests/finalizers
     verbs:
       - get
+      - update
   - apiGroups:
       - batch
     resources:
@@ -171,6 +211,14 @@ rules:
       - get
       - patch
       - update
+  - apiGroups:
+      - disaggregatedset.x-k8s.io
+    resources:
+      - disaggregatedsets
+    verbs:
+      - get
+      - list
+      - watch
   - apiGroups:
       - events.k8s.io
     resources:
@@ -287,11 +335,13 @@ rules:
       - kueue.x-k8s.io
     resources:
       - admissionchecks/status
+      - capacityproviders/status
       - clusterqueues/status
       - cohorts/status
       - dynamicquotaorchestrators/status
       - localqueues/status
       - multikueueclusters/status
+      - preemptionlimits/status
       - workloads/status
     verbs:
       - get
@@ -300,13 +350,16 @@ rules:
   - apiGroups:
       - kueue.x-k8s.io
     resources:
+      - capacitybufferconfigs
       - capacityproviders
       - cohorts
       - dynamicquotaorchestrators
       - localqueues
+      - multikueuecapacityproviderconfigs
       - multikueueclusters
       - multikueueconfigs
       - preemptionconfigs
+      - preemptionlimits
       - provisioningrequestconfigs
       - workloadpriorityclasses
     verbs:
@@ -412,6 +465,13 @@ rules:
       - patch
       - update
       - watch
+  - apiGroups:
+      - sparkoperator.k8s.io
+    resources:
+      - sparkapplications/finalizers
+    verbs:
+      - get
+      - update
   - apiGroups:
       - trainer.kubeflow.org
     resources:

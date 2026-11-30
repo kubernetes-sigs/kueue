@@ -17,6 +17,8 @@ limitations under the License.
 package dra
 
 import (
+	"fmt"
+
 	resourcev1 "k8s.io/api/resource/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -198,4 +200,141 @@ func (d *DeviceSubRequestWrapper) CapacityRequests(requests map[string]string) *
 	}
 	d.Capacity = &resourcev1.CapacityRequirements{Requests: quantities}
 	return d
+}
+
+// ResourceSliceWrapper wraps a resourcev1.ResourceSlice.
+type ResourceSliceWrapper struct{ resourcev1.ResourceSlice }
+
+// MakeResourceSlice creates a ResourceSliceWrapper with the provided name and driver.
+func MakeResourceSlice(name, driver string) *ResourceSliceWrapper {
+	return &ResourceSliceWrapper{
+		resourcev1.ResourceSlice{
+			Name: name,
+			Spec: resourcev1.ResourceSliceSpec{
+				Driver: driver,
+				Pool: resourcev1.ResourcePool{
+					Name:               "default-pool",
+					Generation:         1,
+					ResourceSliceCount: 1,
+				},
+				NodeName: new("fake-node"),
+			},
+		},
+	}
+}
+
+func (w *ResourceSliceWrapper) Pool(name string, generation int64, sliceCount int64) *ResourceSliceWrapper {
+	w.Spec.Pool = resourcev1.ResourcePool{
+		Name:               name,
+		Generation:         generation,
+		ResourceSliceCount: sliceCount,
+	}
+	return w
+}
+
+func (w *ResourceSliceWrapper) Device(name string) *ResourceSliceWrapper {
+	w.Spec.Devices = append(w.Spec.Devices, resourcev1.Device{
+		Name:       name,
+		Attributes: make(map[resourcev1.QualifiedName]resourcev1.DeviceAttribute),
+	})
+	return w
+}
+
+func (w *ResourceSliceWrapper) Attribute(name, value string) *ResourceSliceWrapper {
+	if len(w.Spec.Devices) > 0 {
+		last := &w.Spec.Devices[len(w.Spec.Devices)-1]
+		last.Attributes[resourcev1.QualifiedName(name)] = resourcev1.DeviceAttribute{StringValue: new(value)}
+	}
+	return w
+}
+
+// Devices adds count devices, <prefix>-0 onward, each with the string attribute name=value.
+func (w *ResourceSliceWrapper) Devices(prefix string, count int, name, value string) *ResourceSliceWrapper {
+	for i := range count {
+		w.Device(fmt.Sprintf("%s-%d", prefix, i)).Attribute(name, value)
+	}
+	return w
+}
+
+func (w *ResourceSliceWrapper) CounterConsumption(counterSet, counterName, value string) *ResourceSliceWrapper {
+	if len(w.Spec.Devices) > 0 {
+		last := &w.Spec.Devices[len(w.Spec.Devices)-1]
+		last.ConsumesCounters = append(last.ConsumesCounters, resourcev1.DeviceCounterConsumption{
+			CounterSet: counterSet,
+			Counters:   map[string]resourcev1.Counter{counterName: {Value: resource.MustParse(value)}},
+		})
+	}
+	return w
+}
+
+// CounterSet adds a counter to the shared counter set with the given name,
+// creating the counter set if it does not exist yet.
+func (w *ResourceSliceWrapper) CounterSet(name, counterName, value string) *ResourceSliceWrapper {
+	for i := range w.Spec.SharedCounters {
+		if w.Spec.SharedCounters[i].Name == name {
+			if w.Spec.SharedCounters[i].Counters == nil {
+				w.Spec.SharedCounters[i].Counters = make(map[string]resourcev1.Counter)
+			}
+			w.Spec.SharedCounters[i].Counters[counterName] = resourcev1.Counter{Value: resource.MustParse(value)}
+			return w
+		}
+	}
+	w.Spec.SharedCounters = append(w.Spec.SharedCounters, resourcev1.CounterSet{
+		Name:     name,
+		Counters: map[string]resourcev1.Counter{counterName: {Value: resource.MustParse(value)}},
+	})
+	return w
+}
+
+func (w *ResourceSliceWrapper) DeviceCapacity(name, value string, policy *resourcev1.CapacityRequestPolicy) *ResourceSliceWrapper {
+	if len(w.Spec.Devices) > 0 {
+		last := &w.Spec.Devices[len(w.Spec.Devices)-1]
+		if last.Capacity == nil {
+			last.Capacity = make(map[resourcev1.QualifiedName]resourcev1.DeviceCapacity)
+		}
+		last.Capacity[resourcev1.QualifiedName(name)] = resourcev1.DeviceCapacity{
+			Value:         resource.MustParse(value),
+			RequestPolicy: policy,
+		}
+	}
+	return w
+}
+
+func (w *ResourceSliceWrapper) AllowMultipleAllocations(allow bool) *ResourceSliceWrapper {
+	if len(w.Spec.Devices) > 0 {
+		last := &w.Spec.Devices[len(w.Spec.Devices)-1]
+		last.AllowMultipleAllocations = &allow
+	}
+	return w
+}
+
+func (w *ResourceSliceWrapper) DeviceTaint(key string, effect resourcev1.DeviceTaintEffect) *ResourceSliceWrapper {
+	if len(w.Spec.Devices) > 0 {
+		last := &w.Spec.Devices[len(w.Spec.Devices)-1]
+		last.Taints = append(last.Taints, resourcev1.DeviceTaint{Key: key, Effect: effect})
+	}
+	return w
+}
+
+func (w *ResourceSliceWrapper) BindingConditions(conditions ...string) *ResourceSliceWrapper {
+	if len(w.Spec.Devices) > 0 {
+		last := &w.Spec.Devices[len(w.Spec.Devices)-1]
+		last.BindingConditions = append(last.BindingConditions, conditions...)
+	}
+	return w
+}
+
+func (w *ResourceSliceWrapper) NodeName(name string) *ResourceSliceWrapper {
+	w.Spec.NodeName = &name
+	return w
+}
+
+func (w *ResourceSliceWrapper) AllNodes() *ResourceSliceWrapper {
+	w.Spec.NodeName = nil
+	w.Spec.AllNodes = new(true)
+	return w
+}
+
+func (w *ResourceSliceWrapper) Obj() *resourcev1.ResourceSlice {
+	return &w.ResourceSlice
 }

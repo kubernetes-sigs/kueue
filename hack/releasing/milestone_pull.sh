@@ -33,18 +33,21 @@ TEST_INFRA_WORK_BRANCH=""
 function usage() {
   echo "${0} <release-version>"
   echo
-  echo "  Create the next minor's milestone and the prow milestone_applier PR in test-infra."
+  echo "  Create the prow milestone_applier PR in test-infra, and optionally the next minor's milestone."
   echo
   echo "  Example:"
   echo "    $0 v0.20.0"
   echo
   echo "  Applies to major and minor releases only; patch releases have no milestone step."
   echo
-  echo "  Set the DRY_RUN environment var to skip the milestone creation, git push and PR."
+  echo "  Set the DRY_RUN environment var to skip the git push and PR creation."
+  echo "  When CREATE_MILESTONE is also set, DRY_RUN additionally skips the milestone creation."
   echo "  When DRY_RUN is set the script will leave you in a branch containing the commits."
   echo
-  echo "  Set SKIP_MILESTONE to skip the milestone phase, or SKIP_PR to skip the pull request"
-  echo "  phase. The two phases write to different repositories and need different credentials."
+  echo "  The next minor's milestone is created by the /create-milestone ChatOps command. Set CREATE_MILESTONE"
+  echo "  to create it from this script instead; that needs write access to the Kueue repository."
+  echo
+  echo "  Set SKIP_PR to skip the pull request phase."
   echo
   echo "  Set KUBERNETES_TEST_INFRA_UPSTREAM_REMOTE (default: upstream) and KUBERNETES_TEST_INFRA_FORK_REMOTE (default: origin)"
   echo "  to override the default remote names to what you have locally."
@@ -80,12 +83,12 @@ function derive_values() {
 
 # read_mapping_state prints "<main-value> <yes|no>" for the milestone_applier Kueue block.
 #
-# Scoped to the `milestone_applier` section because plugins.yaml carries four blocks keyed
-# `kubernetes-sigs/kueue:` — the others configure repo_milestone, plugins and external_plugins.
+# Scoped to the `milestone_applier` section so that any other section keyed
+# `kubernetes-sigs/kueue:` is never read.
 # Exits 3 when the section, the block, or its `main` entry cannot be found, so an upstream
 # restructure surfaces as a refusal rather than an edit against a guess.
 #
-# $1 - path to plugins.yaml
+# $1 - path to the Kueue supplemental plugin config
 # $2 - release branch key, e.g. release-0.20
 function read_mapping_state() {
   awk -v branch="$2" '
@@ -111,7 +114,7 @@ function read_mapping_state() {
 # directly below it, streaming every other byte through unchanged. Exits 3 when nothing
 # matched, so a silent no-op can never become an empty pull request.
 #
-# $1 - input plugins.yaml
+# $1 - input Kueue supplemental plugin config
 # $2 - output path
 # $3 - next minor, e.g. v0.21
 # $4 - release branch key, e.g. release-0.20
@@ -144,15 +147,20 @@ function apply_mapping_edit() {
   ' "$1" > "$2"
 }
 
-# ensure_milestone creates the milestone when absent and leaves any existing one alone,
-# including a closed one — reopening it would be a surprising write to state the release
-# team owns. The lookup uses state=all so a closed milestone is found rather than duplicated,
-# which GitHub would reject with a 422.
+# ensure_milestone, when CREATE_MILESTONE is set, creates the milestone when absent and leaves any
+# existing one alone, including a closed one — reopening it would be a surprising write to state
+# the release team owns. The lookup uses state=all so a closed milestone is found rather than
+# duplicated, which GitHub would reject with a 422.
 #
 # $1 - repository, e.g. kubernetes-sigs/kueue
 # $2 - milestone title, e.g. v0.21
 function ensure_milestone() {
   local repo="$1" title="$2" state
+
+  if [[ -z "${CREATE_MILESTONE:-}" ]]; then
+    MILESTONE_RESULT="skipped (use /create-milestone, or set CREATE_MILESTONE)"
+    return 0
+  fi
 
   state=$(gh api "repos/${repo}/milestones?state=all" --paginate \
     | jq -r --arg t "${title}" 'first(.[] | select(.title == $t) | .state) // empty')
@@ -187,13 +195,14 @@ function update_release_issue() {
 
   body=$(gh issue view "${RELEASE_ISSUE_NUMBER}" --repo="$1" --json body | jq -r '.body')
   new_body=${body//<!-- MILESTONE_PULL -->/$2#${pr_number}}
+  new_body=$(printf '%s' "${new_body}" | python3 "${KUBERNETES_SIGS_KUEUE_PATH}/hack/releasing/mark_step_done.py" milestone-pull)
 
   if [[ "${new_body}" == "${body}" ]]; then
     echo "!!! The <!-- MILESTONE_PULL --> placeholder was not found in the release issue; leaving the body unchanged."
     return 0
   fi
 
-  gh issue edit "${RELEASE_ISSUE_NUMBER}" --body "${new_body}" --repo="$1" || {
+  printf '%s' "${new_body}" | gh issue edit "${RELEASE_ISSUE_NUMBER}" --body-file - --repo="$1" || {
     echo "!!! Failed to edit release issue \"${RELEASE_ISSUE_NAME}\": gh issue edit command failed."
   }
 }
@@ -246,15 +255,9 @@ function submit_mapping_pr() {
     exit 2
   fi
 
-  local plugins_file="config/prow/plugins.yaml"
+  local plugins_file="config/prow/plugins/kubernetes-sigs/kueue/kueue_pluginconfig.yaml"
 
   cd "${KUBERNETES_TEST_INFRA_PATH}"
-
-  if [[ ! -f "${plugins_file}" ]]; then
-    echo "!!! ${KUBERNETES_TEST_INFRA_PATH}/${plugins_file} does not exist."
-    PR_RESULT="FAILED"
-    exit 2
-  fi
 
   if git_status=$(git status --porcelain --untracked=no 2>/dev/null) && [[ -n "${git_status}" ]]; then
     echo "!!! Dirty tree in ${KUBERNETES_TEST_INFRA_PATH}. Clean up and try again."
@@ -287,6 +290,12 @@ function submit_mapping_pr() {
 
   echo "+++ Creating local branch ${TEST_INFRA_WORK_BRANCH}"
   git checkout -b "${TEST_INFRA_WORK_BRANCH}" "${upstream_remote}/master"
+
+  if ! git cat-file -e "${upstream_remote}/master:${plugins_file}" 2>/dev/null; then
+    echo "!!! ${plugins_file} does not exist in ${upstream_remote}/master."
+    PR_RESULT="FAILED"
+    exit 2
+  fi
 
   local state main_val has_entry
   if ! state=$(read_mapping_state "${plugins_file}" "${RELEASE_BRANCH}"); then
@@ -399,6 +408,11 @@ function main() {
     exit 2
   fi
 
+  if ! command -v python3 > /dev/null; then
+    echo "!!! Can't find 'python3' tool in PATH, please install Python 3"
+    exit 2
+  fi
+
   if ! gh auth status; then
     echo "!!! gh is not authenticated. Run 'gh auth login' or export GH_TOKEN."
     exit 2
@@ -418,11 +432,7 @@ function main() {
 
   trap on_exit EXIT
 
-  if [[ -n "${SKIP_MILESTONE:-}" ]]; then
-    MILESTONE_RESULT="skipped (SKIP_MILESTONE)"
-  else
-    ensure_milestone "${kueue_repo}" "${MILESTONE_TITLE}"
-  fi
+  ensure_milestone "${kueue_repo}" "${MILESTONE_TITLE}"
 
   if [[ -n "${SKIP_PR:-}" ]]; then
     PR_RESULT="skipped (SKIP_PR)"

@@ -31,9 +31,13 @@ import (
 	"sigs.k8s.io/kueue/client-go/clientset/versioned/scheme"
 	kueuev1beta2 "sigs.k8s.io/kueue/client-go/clientset/versioned/typed/kueue/v1beta2"
 	"sigs.k8s.io/kueue/cmd/kueuectl/app/clientgetter"
+	"sigs.k8s.io/kueue/cmd/kueuectl/app/listlimit"
 )
 
 var (
+	rfLong = listLongDesc(`
+		Lists ResourceFlavors that match the given criteria.
+	`)
 	rfExample = templates.Examples(`
 		# List ResourceFlavor
 		kueuectl list resourceflavor
@@ -69,7 +73,9 @@ func NewResourceFlavorCmd(clientGetter clientgetter.ClientGetter, streams generi
 		DisableFlagsInUseLine: true,
 		Aliases:               []string{"rf"},
 		Short:                 "List ResourceFlavor",
+		Long:                  rfLong,
 		Example:               rfExample,
+		Args:                  cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			cmd.SilenceUsage = true
 			err := o.Complete(clientGetter)
@@ -92,7 +98,7 @@ func NewResourceFlavorCmd(clientGetter clientgetter.ClientGetter, streams generi
 func (o *ResourceFlavorOptions) Complete(clientGetter clientgetter.ClientGetter) error {
 	var err error
 
-	o.Limit, err = listRequestLimit()
+	o.Limit, err = listlimit.ListRequestLimit()
 	if err != nil {
 		return err
 	}

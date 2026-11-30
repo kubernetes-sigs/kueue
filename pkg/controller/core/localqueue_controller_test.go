@@ -18,6 +18,7 @@ package core
 
 import (
 	"context"
+	"slices"
 	"testing"
 	"time"
 
@@ -27,9 +28,12 @@ import (
 	"k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/labels"
+	"k8s.io/apimachinery/pkg/util/wait"
 	testingclock "k8s.io/utils/clock/testing"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
+	"sigs.k8s.io/controller-runtime/pkg/event"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
 	config "sigs.k8s.io/kueue/apis/config/v1beta2"
@@ -37,13 +41,15 @@ import (
 	qcache "sigs.k8s.io/kueue/pkg/cache/queue"
 	queueafs "sigs.k8s.io/kueue/pkg/cache/queue/afs"
 	schdcache "sigs.k8s.io/kueue/pkg/cache/scheduler"
+	"sigs.k8s.io/kueue/pkg/controller/core/indexer"
 	"sigs.k8s.io/kueue/pkg/features"
 	kueuemetrics "sigs.k8s.io/kueue/pkg/metrics"
+	preemptexpectations "sigs.k8s.io/kueue/pkg/scheduler/preemption/expectations"
 	utilqueue "sigs.k8s.io/kueue/pkg/util/queue"
 	utiltesting "sigs.k8s.io/kueue/pkg/util/testing"
 	utiltestingmetrics "sigs.k8s.io/kueue/pkg/util/testing/metrics"
 	utiltestingapi "sigs.k8s.io/kueue/pkg/util/testing/v1beta2"
-	"sigs.k8s.io/kueue/test/util"
+	"sigs.k8s.io/kueue/test/util/behavioral"
 )
 
 const (
@@ -57,6 +63,7 @@ func TestLocalQueueReconcile(t *testing.T) {
 	clock := testingclock.NewFakeClock(time.Now().Truncate(time.Second))
 	cases := map[string]struct {
 		clusterQueue             *kueue.ClusterQueue
+		clusterQueueNotCached    bool
 		deleteClusterQueue       bool
 		localQueue               *kueue.LocalQueue
 		wantLocalQueue           *kueue.LocalQueue
@@ -136,7 +143,123 @@ func TestLocalQueueReconcile(t *testing.T) {
 					1,
 				).
 				Obj(),
-			wantError: nil,
+			wantRequeueAfter: new(time.Duration(0)),
+			wantError:        nil,
+		},
+		"local queue still updates AFS consumed usage while its cluster queue is held": {
+			clusterQueue: utiltestingapi.MakeClusterQueue("cq-hold-afs").
+				StopPolicy(kueue.Hold).
+				Active(metav1.ConditionFalse).
+				Obj(),
+			localQueue: utiltestingapi.MakeLocalQueue("lq-cq-hold-afs", "default").
+				ClusterQueue("cq-hold-afs").
+				Generation(1).
+				FairSharing(&kueue.FairSharing{
+					Weight: new(resource.MustParse("1")),
+				}).
+				Obj(),
+			initialConsumedResources: queueafs.UsageLedgerEntry{
+				Resources: corev1.ResourceList{
+					corev1.ResourceCPU: resource.MustParse("8"),
+				},
+				LastUpdate:      clock.Now().Add(-5 * time.Minute),
+				StatusAccounted: true,
+			},
+			runningWls: []kueue.Workload{
+				*utiltestingapi.MakeWorkload("wl-cq-hold-afs", "default").
+					Queue("lq-cq-hold-afs").
+					Request(corev1.ResourceCPU, "4").
+					SimpleReserveQuota("cq-hold-afs", "rf", clock.Now()).
+					AdmittedAt(true, now).
+					Obj(),
+			},
+			wantLocalQueue: utiltestingapi.MakeLocalQueue("lq-cq-hold-afs", "default").
+				ClusterQueue("cq-hold-afs").
+				Generation(1).
+				ReservingWorkloads(1).
+				AdmittedWorkloads(1).
+				Condition(
+					kueue.LocalQueueActive,
+					metav1.ConditionFalse,
+					clusterQueueIsInactiveReason,
+					clusterQueueIsInactiveMsg,
+					1,
+				).
+				FairSharing(&kueue.FairSharing{
+					Weight: new(resource.MustParse("1")),
+				}).
+				FairSharingStatus(
+					&kueue.LocalQueueFairSharingStatus{
+						AdmissionFairSharingStatus: &kueue.LocalQueueAdmissionFairSharingStatus{
+							ConsumedResources: map[corev1.ResourceName]resource.Quantity{
+								corev1.ResourceCPU: resource.MustParse("6"),
+							},
+						},
+					}).
+				Obj(),
+			wantConsumedResources: &queueafs.UsageLedgerEntry{
+				Resources: corev1.ResourceList{
+					corev1.ResourceCPU: resource.MustParse("6"),
+				},
+				LastUpdate:      clock.Now(),
+				StatusAccounted: true,
+			},
+			wantRequeueAfter: new(5 * time.Minute),
+			afsConfig: &config.AdmissionFairSharing{
+				UsageHalfLifeTime:     metav1.Duration{Duration: 5 * time.Minute},
+				UsageSamplingInterval: metav1.Duration{Duration: 5 * time.Minute},
+			},
+		},
+		"local queue retries the AFS sample while its new cluster queue isn't cached": {
+			clusterQueue: utiltestingapi.MakeClusterQueue("cq-not-cached").
+				Obj(),
+			clusterQueueNotCached: true,
+			localQueue: utiltestingapi.MakeLocalQueue("lq-cq-not-cached", "default").
+				ClusterQueue("cq-not-cached").
+				Generation(1).
+				Obj(),
+			wantLocalQueue: utiltestingapi.MakeLocalQueue("lq-cq-not-cached", "default").
+				ClusterQueue("cq-not-cached").
+				Generation(1).
+				Condition(
+					kueue.LocalQueueActive,
+					metav1.ConditionFalse,
+					clusterQueueIsInactiveReason,
+					clusterQueueIsInactiveMsg,
+					1,
+				).
+				Obj(),
+			wantRequeueAfter: new(5 * time.Minute),
+			afsConfig: &config.AdmissionFairSharing{
+				UsageHalfLifeTime:     metav1.Duration{Duration: 5 * time.Minute},
+				UsageSamplingInterval: metav1.Duration{Duration: 5 * time.Minute},
+			},
+		},
+		"local queue retries the AFS sample while its active cluster queue isn't cached yet": {
+			clusterQueue: utiltestingapi.MakeClusterQueue("cq-not-cached").
+				Active(metav1.ConditionTrue).
+				Obj(),
+			clusterQueueNotCached: true,
+			localQueue: utiltestingapi.MakeLocalQueue("lq-cq-not-cached", "default").
+				ClusterQueue("cq-not-cached").
+				Generation(1).
+				Obj(),
+			wantLocalQueue: utiltestingapi.MakeLocalQueue("lq-cq-not-cached", "default").
+				ClusterQueue("cq-not-cached").
+				Generation(1).
+				Condition(
+					kueue.LocalQueueActive,
+					metav1.ConditionTrue,
+					"Ready",
+					"Can submit new workloads to localQueue",
+					1,
+				).
+				Obj(),
+			wantRequeueAfter: new(5 * time.Minute),
+			afsConfig: &config.AdmissionFairSharing{
+				UsageHalfLifeTime:     metav1.Duration{Duration: 5 * time.Minute},
+				UsageSamplingInterval: metav1.Duration{Duration: 5 * time.Minute},
+			},
 		},
 		"cluster queue deleted while its scheduler cache entry is still present": {
 			clusterQueue: utiltestingapi.MakeClusterQueue("test-cluster-queue").
@@ -917,16 +1040,18 @@ func TestLocalQueueReconcile(t *testing.T) {
 
 			ctxWithLogger, log := utiltesting.ContextWithLog(t)
 			cqCache := schdcache.New(cl)
-			if err := cqCache.AddClusterQueue(ctxWithLogger, tc.clusterQueue); err != nil {
-				t.Fatalf("Unexpected error: %v", err)
+			qManager := qcache.NewManagerForUnitTests(cl, cqCache)
+			if !tc.clusterQueueNotCached {
+				if err := cqCache.AddClusterQueue(ctxWithLogger, tc.clusterQueue); err != nil {
+					t.Fatalf("Unexpected error: %v", err)
+				}
+				if err := qManager.AddClusterQueue(ctxWithLogger, tc.clusterQueue); err != nil {
+					t.Fatalf("Unexpected error: %v", err)
+				}
 			}
 			_ = cqCache.AddLocalQueue(tc.localQueue)
 			for _, wl := range tc.runningWls {
 				cqCache.AddOrUpdateWorkload(t.Context(), log, &wl)
-			}
-			qManager := qcache.NewManagerForUnitTests(cl, cqCache)
-			if err := qManager.AddClusterQueue(ctxWithLogger, tc.clusterQueue); err != nil {
-				t.Fatalf("Unexpected error: %v", err)
 			}
 			_ = qManager.AddLocalQueue(ctxWithLogger, tc.localQueue)
 			if tc.deleteClusterQueue {
@@ -976,8 +1101,8 @@ func TestLocalQueueReconcile(t *testing.T) {
 
 			cmpOpts := cmp.Options{
 				cmpopts.EquateEmpty(),
-				util.IgnoreConditionTimestamps,
-				util.IgnoreObjectMetaResourceVersion,
+				behavioral.IgnoreConditionTimestamps,
+				behavioral.IgnoreObjectMetaResourceVersion,
 				cmpopts.IgnoreFields(kueue.LocalQueueAdmissionFairSharingStatus{}, "LastUpdate"),
 			}
 			if diff := cmp.Diff(tc.wantLocalQueue, gotLocalQueue, cmpOpts...); diff != "" {
@@ -1013,9 +1138,6 @@ func TestLocalQueueReconcile(t *testing.T) {
 }
 
 func TestLocalQueueReconcileReportsAdmissionFairSharingUsageMetric(t *testing.T) {
-	features.SetFeatureGateDuringTest(t, features.AdmissionFairSharing, true)
-	features.SetFeatureGateDuringTest(t, features.LocalQueueMetrics, true)
-
 	now := time.Now().Truncate(time.Second)
 	clock := testingclock.NewFakeClock(now)
 	afsConfig := &config.AdmissionFairSharing{
@@ -1189,7 +1311,7 @@ func TestLocalQueueUpdateStatusIfChanged(t *testing.T) {
 				t.Fatalf("Updating localQueue status: %v", err)
 			}
 			statusCmpOpts := cmp.Options{
-				util.IgnoreConditionTimestamps,
+				behavioral.IgnoreConditionTimestamps,
 				cmpopts.EquateEmpty(),
 			}
 			if diff := cmp.Diff(tc.wantLocalQueue.Status, tc.localQueue.Status, statusCmpOpts...); diff != "" {
@@ -1232,7 +1354,6 @@ func TestLocalQueueReconcileSamplesAnchoredUsage(t *testing.T) {
 	}
 	for name, tc := range cases {
 		t.Run(name, func(t *testing.T) {
-			features.SetFeatureGateDuringTest(t, features.AdmissionFairSharing, true)
 			features.SetFeatureGateDuringTest(t, features.AdmissionFairSharingAnchorAtQuotaReservation, tc.atQuotaReservation)
 			clock := testingclock.NewFakeClock(now)
 			afsConfig := &config.AdmissionFairSharing{
@@ -1305,6 +1426,338 @@ func TestLocalQueueReconcileSamplesAnchoredUsage(t *testing.T) {
 			gotCPU := got.Status.FairSharing.AdmissionFairSharingStatus.ConsumedResources[corev1.ResourceCPU]
 			if gotCPU.MilliValue() != tc.wantCPUMilli {
 				t.Errorf("unexpected consumed CPU: want %dm, got %dm", tc.wantCPUMilli, gotCPU.MilliValue())
+			}
+		})
+	}
+}
+
+func TestLocalQueueCustomLabelUpdateMetricRefresh(t *testing.T) {
+	unbounded := []config.ControllerMetricsCustomLabel{
+		utiltestingapi.MakeCustomLabel("team_lq").SourceLabelKey("team").SourceKind(config.SourceKindLocalQueue).Obj(),
+	}
+	bounded := []config.ControllerMetricsCustomLabel{
+		utiltestingapi.MakeCustomLabel("team_lq").SourceLabelKey("team").SourceKind(config.SourceKindLocalQueue).TrackedValues("alpha", "beta").Obj(),
+	}
+	mixed := []config.ControllerMetricsCustomLabel{
+		utiltestingapi.MakeCustomLabel("team_lq").SourceLabelKey("team").SourceKind(config.SourceKindLocalQueue).TrackedValues("alpha", "beta").Obj(),
+		utiltestingapi.MakeCustomLabel("cost_lq").SourceLabelKey("cost").SourceKind(config.SourceKindLocalQueue).Obj(),
+	}
+
+	testCases := map[string]struct {
+		clConfig              []config.ControllerMetricsCustomLabel
+		reconcileBeforeUpdate bool
+		stopPolicy            kueue.StopPolicy
+		queueSelector         labels.Selector
+		wantExposed           bool
+		// A stopped queue no longer reports pending workloads, but it keeps
+		// its admitted Workloads, so these gauges are expected separately.
+		wantActiveWorkloadsExposed bool
+		wantOldCountersKept        bool
+	}{
+		"unbounded labels, reconcile before update": {
+			clConfig:                   unbounded,
+			reconcileBeforeUpdate:      true,
+			queueSelector:              labels.Everything(),
+			wantExposed:                true,
+			wantActiveWorkloadsExposed: true,
+		},
+		"unbounded labels, update before reconcile": {
+			clConfig:                   unbounded,
+			queueSelector:              labels.Everything(),
+			wantExposed:                true,
+			wantActiveWorkloadsExposed: true,
+		},
+		"bounded labels, reconcile before update": {
+			clConfig:                   bounded,
+			reconcileBeforeUpdate:      true,
+			queueSelector:              labels.Everything(),
+			wantExposed:                true,
+			wantActiveWorkloadsExposed: true,
+			wantOldCountersKept:        true,
+		},
+		"bounded labels, update before reconcile": {
+			clConfig:                   bounded,
+			queueSelector:              labels.Everything(),
+			wantExposed:                true,
+			wantActiveWorkloadsExposed: true,
+			wantOldCountersKept:        true,
+		},
+		"mixed labels": {
+			clConfig:                   mixed,
+			queueSelector:              labels.Everything(),
+			wantExposed:                true,
+			wantActiveWorkloadsExposed: true,
+		},
+		"bounded labels, the same update stops the queue": {
+			clConfig:                   bounded,
+			stopPolicy:                 kueue.Hold,
+			queueSelector:              labels.Everything(),
+			wantActiveWorkloadsExposed: true,
+			wantOldCountersKept:        true,
+		},
+		"unbounded labels, the same update stops the queue": {
+			clConfig:                   unbounded,
+			stopPolicy:                 kueue.Hold,
+			queueSelector:              labels.Everything(),
+			wantActiveWorkloadsExposed: true,
+		},
+		"bounded labels, label change makes the queue stop matching the metrics selector": {
+			clConfig:      bounded,
+			queueSelector: labels.SelectorFromSet(labels.Set{"team": "alpha"}),
+		},
+		"unbounded labels, label change makes the queue start matching the metrics selector, the same update stops the queue": {
+			clConfig:                   unbounded,
+			stopPolicy:                 kueue.Hold,
+			queueSelector:              labels.SelectorFromSet(labels.Set{"team": "beta"}),
+			wantActiveWorkloadsExposed: true,
+		},
+	}
+
+	for name, tc := range testCases {
+		t.Run(name, func(t *testing.T) {
+			ctx, log := utiltesting.ContextWithLog(t)
+			cLabels := kueuemetrics.NewCustomLabels(tc.clConfig)
+			t.Cleanup(func() {
+				kueuemetrics.InitMetricVectors(nil)
+			})
+
+			cq := utiltestingapi.MakeClusterQueue("cq").
+				Active(metav1.ConditionTrue).
+				Obj()
+			lq := utiltestingapi.MakeLocalQueue("lq", "default").
+				ClusterQueue(cq.Name).
+				Label("team", "alpha").
+				Obj()
+			updatedLQ := lq.DeepCopy()
+			updatedLQ.Labels["team"] = "beta"
+			if tc.stopPolicy != "" {
+				updatedLQ.Spec.StopPolicy = new(tc.stopPolicy)
+			}
+
+			cl := utiltesting.NewClientBuilder().
+				WithIndex(&corev1.LimitRange{}, indexer.LimitRangeHasContainerOrPodType, indexer.IndexLimitRangeHasContainerOrPodType).
+				WithObjects(cq, lq).WithStatusSubresource(cq, lq).Build()
+			lqMetrics := &kueuemetrics.LocalQueueMetricsConfig{
+				Enabled:       true,
+				QueueSelector: tc.queueSelector,
+			}
+			cqCache := schdcache.New(cl,
+				schdcache.WithCustomLabels(cLabels),
+				schdcache.WithLocalQueueMetrics(lqMetrics),
+			)
+			if err := cqCache.AddClusterQueue(ctx, cq); err != nil {
+				t.Fatalf("Adding clusterQueue to cache: %v", err)
+			}
+			qManager := qcache.NewManagerForUnitTests(cl, cqCache,
+				qcache.WithCustomLabels(cLabels),
+				qcache.WithLocalQueueMetrics(lqMetrics),
+				qcache.WithPreemptionExpectations(preemptexpectations.New()),
+			)
+			r := NewLocalQueueReconciler(cl, qManager, cqCache,
+				WithCustomLabels(cLabels),
+				WithLocalQueueMetrics(lqMetrics),
+			)
+
+			if err := qManager.AddClusterQueue(ctx, cq); err != nil {
+				t.Fatalf("Adding clusterQueue to manager: %v", err)
+			}
+			r.Create(event.TypedCreateEvent[*kueue.LocalQueue]{Object: lq})
+			wl := utiltestingapi.MakeWorkload("wl", "default").Queue(kueue.LocalQueueName(lq.Name)).Obj()
+			if err := qManager.AddOrUpdateWorkload(ctx, log, wl); err != nil {
+				t.Fatalf("Adding workload to manager: %v", err)
+			}
+			now := time.Now()
+			admittedWl := utiltestingapi.MakeWorkload("admitted-wl", "default").
+				Queue(kueue.LocalQueueName(lq.Name)).
+				Request(corev1.ResourceCPU, "1").
+				SimpleReserveQuota("cq", "default", now).
+				AdmittedAt(true, now).
+				Obj()
+			cqCache.AddOrUpdateWorkload(ctx, log, admittedWl)
+
+			// Verify initial metric with custom_team_lq=alpha, which is
+			// reported only while the queue matches the metrics selector
+			initialAlpha := utiltestingmetrics.CollectFilteredGaugeVec(kueuemetrics.LocalQueuePendingWorkloads, map[string]string{
+				"name":           lq.Name,
+				"namespace":      lq.Namespace,
+				"custom_team_lq": "alpha",
+			})
+			if tc.queueSelector.Matches(labels.Set(lq.Labels)) && len(initialAlpha) == 0 {
+				t.Fatal("Expected pending workload metric with custom_team_lq=alpha")
+			}
+			lqRef := kueuemetrics.LocalQueueReference{Name: kueue.LocalQueueName(lq.Name), Namespace: lq.Namespace}
+			kueuemetrics.LocalQueueAdmittedWorkload(lqRef, "", time.Second, cLabels.LQGet(utilqueue.Key(lq)), nil)
+
+			// The caches were built from the old LocalQueue, as they are when
+			// the update event arrives
+			if err := cl.Patch(ctx, updatedLQ, client.MergeFrom(lq)); err != nil {
+				t.Fatalf("Updating localQueue: %v", err)
+			}
+			req := reconcile.Request{NamespacedName: client.ObjectKeyFromObject(lq)}
+			updateEvt := event.TypedUpdateEvent[*kueue.LocalQueue]{ObjectOld: lq, ObjectNew: updatedLQ}
+
+			if tc.reconcileBeforeUpdate {
+				if _, err := r.Reconcile(ctx, req); err != nil {
+					t.Fatalf("Reconcile error: %v", err)
+				}
+				if !r.Update(updateEvt) {
+					t.Fatal("Update returned false")
+				}
+			} else {
+				if !r.Update(updateEvt) {
+					t.Fatal("Update returned false")
+				}
+				if _, err := r.Reconcile(ctx, req); err != nil {
+					t.Fatalf("Reconcile error: %v", err)
+				}
+			}
+
+			// Stale alpha series must be cleaned up
+			gotAlpha := utiltestingmetrics.CollectFilteredGaugeVec(kueuemetrics.LocalQueuePendingWorkloads, map[string]string{
+				"name":           lq.Name,
+				"namespace":      lq.Namespace,
+				"custom_team_lq": "alpha",
+			})
+			if len(gotAlpha) != 0 {
+				t.Errorf("Expected stale custom_team_lq=alpha series to be cleaned up, got %v", gotAlpha)
+			}
+
+			// Beta series must be present only while the queue exposes metrics
+			gotBeta := utiltestingmetrics.CollectFilteredGaugeVec(kueuemetrics.LocalQueuePendingWorkloads, map[string]string{
+				"name":           lq.Name,
+				"namespace":      lq.Namespace,
+				"custom_team_lq": "beta",
+			})
+			if gotExposed := len(gotBeta) != 0; gotExposed != tc.wantExposed {
+				t.Errorf("Unexpected custom_team_lq=beta series: wantExposed=%v, got %v", tc.wantExposed, gotBeta)
+			}
+
+			betaLabels := map[string]string{"name": lq.Name, "namespace": lq.Namespace, "custom_team_lq": "beta"}
+			gotActive := map[string][]utiltestingmetrics.MetricDataPoint{
+				"admitted active workloads":  utiltestingmetrics.CollectFilteredGaugeVec(kueuemetrics.LocalQueueAdmittedActiveWorkloads, betaLabels),
+				"reserving active workloads": utiltestingmetrics.CollectFilteredGaugeVec(kueuemetrics.LocalQueueReservingActiveWorkloads, betaLabels),
+			}
+			wantActive := 0
+			if tc.wantActiveWorkloadsExposed {
+				wantActive = 1
+			}
+			for gauge, got := range gotActive {
+				if len(got) != wantActive {
+					t.Errorf("Unexpected %s gauge with custom_team_lq=beta: want %d series, got %v", gauge, wantActive, got)
+				} else if len(got) == 1 && got[0].Value != 1 {
+					t.Errorf("Expected the %s gauge with custom_team_lq=beta to count the admitted workload, got %v", gauge, got)
+				}
+			}
+
+			// Counters and histograms keep their old series only for bounded
+			// labels on a queue that still exposes metrics
+			alphaLabels := map[string]string{"name": lq.Name, "namespace": lq.Namespace, "custom_team_lq": "alpha"}
+			wantKept := 0
+			if tc.wantOldCountersKept {
+				wantKept = 1
+			}
+			if got := utiltestingmetrics.CollectFilteredGaugeVec(kueuemetrics.LocalQueueAdmittedWorkloadsTotal, alphaLabels); len(got) != wantKept {
+				t.Errorf("Unexpected admitted workloads counter with custom_team_lq=alpha: want %d series, got %v", wantKept, got)
+			} else if len(got) == 1 && got[0].Value != 1 {
+				t.Errorf("Expected the kept admitted workloads counter with custom_team_lq=alpha to keep value 1, got %v", got)
+			}
+			if got := utiltestingmetrics.CollectFilteredGaugeVec(kueuemetrics.LocalQueueAdmissionWaitTime, alphaLabels); len(got) != wantKept {
+				t.Errorf("Unexpected admission wait time histogram with custom_team_lq=alpha: want %d series, got %v", wantKept, got)
+			}
+		})
+	}
+}
+
+func TestLocalQueueDeleteWithConcurrentFinish(t *testing.T) {
+	// Delete drops the custom label values before it takes the queue manager
+	// lock, which gives the test a point to wait for.
+
+	testCases := map[string]struct {
+		stopPolicy kueue.StopPolicy
+	}{
+		"active LocalQueue": {
+			stopPolicy: kueue.None,
+		},
+		"LocalQueue on Hold": {
+			stopPolicy: kueue.Hold,
+		},
+	}
+
+	for name, tc := range testCases {
+		t.Run(name, func(t *testing.T) {
+			ctx, log := utiltesting.ContextWithLog(t)
+			cLabels := kueuemetrics.NewCustomLabels([]config.ControllerMetricsCustomLabel{
+				utiltestingapi.MakeCustomLabel("team").SourceLabelKey("team").SourceKind(config.SourceKindLocalQueue).Obj(),
+			})
+			t.Cleanup(func() { kueuemetrics.InitMetricVectors(nil) })
+
+			cq := utiltestingapi.MakeClusterQueue("cq").Active(metav1.ConditionTrue).Obj()
+			lq := utiltestingapi.MakeLocalQueue("lq", "default").
+				ClusterQueue(cq.Name).
+				Label("team", "a").
+				StopPolicy(tc.stopPolicy).
+				Obj()
+			wl := utiltestingapi.MakeWorkload("wl", "default").
+				Queue(kueue.LocalQueueName(lq.Name)).
+				ReserveQuotaAt(utiltestingapi.MakeAdmission(kueue.ClusterQueueReference(cq.Name)).Obj(), time.Now()).
+				Obj()
+
+			cl := utiltesting.NewClientBuilder().WithObjects(cq, lq).WithStatusSubresource(cq, lq).Build()
+			lqMetrics := &kueuemetrics.LocalQueueMetricsConfig{
+				Enabled:       true,
+				QueueSelector: labels.Everything(),
+			}
+			cqCache := schdcache.New(cl, schdcache.WithCustomLabels(cLabels), schdcache.WithLocalQueueMetrics(lqMetrics))
+			if err := cqCache.AddClusterQueue(ctx, cq); err != nil {
+				t.Fatalf("Adding clusterQueue to cache: %v", err)
+			}
+			qManager := qcache.NewManagerForUnitTests(cl, cqCache,
+				qcache.WithCustomLabels(cLabels),
+				qcache.WithLocalQueueMetrics(lqMetrics),
+				qcache.WithPreemptionExpectations(preemptexpectations.New()),
+			)
+			if err := qManager.AddClusterQueue(ctx, cq); err != nil {
+				t.Fatalf("Adding clusterQueue to manager: %v", err)
+			}
+
+			r := NewLocalQueueReconciler(cl, qManager, cqCache,
+				WithCustomLabels(cLabels),
+				WithLocalQueueMetrics(lqMetrics),
+			)
+			wlReconciler := NewWorkloadReconciler(cl, qManager, cqCache, nil, WithWorkloadCustomLabels(cLabels))
+
+			r.Create(event.TypedCreateEvent[*kueue.LocalQueue]{Object: lq})
+
+			// Hold the queue manager lock so that Delete stops before
+			// Manager.DeleteLocalQueue, while the LocalQueue is still in the cache.
+			qManager.Lock()
+			deleted := make(chan struct{})
+			go func() {
+				r.Delete(event.TypedDeleteEvent[*kueue.LocalQueue]{Object: lq})
+				close(deleted)
+			}()
+
+			lqKey := string(utilqueue.Key(lq))
+			err := wait.PollUntilContextTimeout(ctx, time.Millisecond, wait.ForeverTestTimeout, true, func(context.Context) (bool, error) {
+				return !slices.Contains(cLabels.StoredRefsForTest(config.SourceKindLocalQueue), lqKey), nil
+			})
+			lbls := map[string]string{"name": lq.Name, "namespace": lq.Namespace}
+			var recorded []utiltestingmetrics.MetricDataPoint
+			if err == nil {
+				wlReconciler.reportFinishedWorkload(log, wl)
+				recorded = utiltestingmetrics.CollectFilteredGaugeVec(kueuemetrics.LocalQueueFinishedWorkloadsTotal, lbls)
+			}
+			qManager.Unlock()
+			<-deleted
+
+			if err != nil {
+				t.Fatalf("Waiting for Delete to drop the custom label values: %v", err)
+			}
+			if len(recorded) == 0 {
+				t.Fatal("The finished workloads counter was not recorded during Delete")
+			}
+			if got := utiltestingmetrics.CollectFilteredGaugeVec(kueuemetrics.LocalQueueFinishedWorkloadsTotal, lbls); len(got) != 0 {
+				t.Errorf("Unexpected finished workloads counter after Delete: %v", got)
 			}
 		})
 	}

@@ -17,6 +17,7 @@ limitations under the License.
 package scheduler
 
 import (
+	"fmt"
 	"testing"
 	"time"
 
@@ -25,12 +26,16 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/component-base/featuregate"
 	testingclock "k8s.io/utils/clock/testing"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 
+	kueuealpha "sigs.k8s.io/kueue/apis/kueue/v1alpha1"
 	kueue "sigs.k8s.io/kueue/apis/kueue/v1beta2"
 	"sigs.k8s.io/kueue/pkg/features"
+	utiltestingalpha "sigs.k8s.io/kueue/pkg/util/testing/v1alpha1"
 	utiltestingapi "sigs.k8s.io/kueue/pkg/util/testing/v1beta2"
 	testingnode "sigs.k8s.io/kueue/pkg/util/testingjobs/node"
 	"sigs.k8s.io/kueue/pkg/workload"
+	"sigs.k8s.io/kueue/pkg/workloadslicing"
 )
 
 func defaultCohorts() []kueue.Cohort {
@@ -114,6 +119,201 @@ func TestScheduleRecomputePreemptionTargets(t *testing.T) {
 		*utiltestingapi.MakeLocalQueue("lq-rest", "eng-alpha").ClusterQueue("cq-rest").Obj(),
 	}
 
+	// In the workload slice cases "x" reclaims from the borrowing "v", and
+	// "grow" replaces "old" and overlaps x's targets, so grow is deferred until
+	// v is gone.
+	sliceClusterQueues := []kueue.ClusterQueue{
+		*utiltestingapi.MakeClusterQueue("cq-v").
+			Cohort("slice-cohort").
+			ResourceGroup(*utiltestingapi.MakeFlavorQuotas("default").
+				Resource(corev1.ResourceCPU, "0").Obj()).
+			Preemption(kueue.ClusterQueuePreemption{
+				ReclaimWithinCohort: kueue.PreemptionPolicyAny,
+			}).
+			Obj(),
+		*utiltestingapi.MakeClusterQueue("cq-x").
+			Cohort("slice-cohort").
+			ResourceGroup(*utiltestingapi.MakeFlavorQuotas("default").
+				Resource(corev1.ResourceCPU, "4").Obj()).
+			Preemption(kueue.ClusterQueuePreemption{
+				ReclaimWithinCohort: kueue.PreemptionPolicyAny,
+			}).
+			Obj(),
+		*utiltestingapi.MakeClusterQueue("cq-a").
+			Cohort("slice-cohort").
+			ResourceGroup(*utiltestingapi.MakeFlavorQuotas("default").
+				Resource(corev1.ResourceCPU, "6").Obj()).
+			Preemption(kueue.ClusterQueuePreemption{
+				ReclaimWithinCohort: kueue.PreemptionPolicyAny,
+			}).
+			Obj(),
+		*utiltestingapi.MakeClusterQueue("cq-l").
+			Cohort("slice-cohort").
+			ResourceGroup(*utiltestingapi.MakeFlavorQuotas("default").
+				Resource(corev1.ResourceCPU, "0").Obj()).
+			Preemption(kueue.ClusterQueuePreemption{
+				ReclaimWithinCohort: kueue.PreemptionPolicyAny,
+			}).
+			Obj(),
+	}
+	sliceLocalQueues := []kueue.LocalQueue{
+		*utiltestingapi.MakeLocalQueue("lq-v", "default").ClusterQueue("cq-v").Obj(),
+		*utiltestingapi.MakeLocalQueue("lq-x", "default").ClusterQueue("cq-x").Obj(),
+		*utiltestingapi.MakeLocalQueue("lq-a", "default").ClusterQueue("cq-a").Obj(),
+		*utiltestingapi.MakeLocalQueue("lq-l", "default").ClusterQueue("cq-l").Obj(),
+	}
+	const sliceDeferredMsg = "Workload has overlapping preemption targets with another workload, but will fit after these preemptions complete"
+
+	// Shared fixtures for PreemptionLimit cases: p1 (cq-p1, cfg-one) is older than p2 (cq-p2, cfg-two),
+	// so it preempts first. Each config selects candidates with its "group" label from borrowing cq-v and cq-w.
+	cqP1 := *utiltestingapi.MakeClusterQueue("cq-p1").
+		Cohort("limits-cohort").
+		ResourceGroup(*utiltestingapi.MakeFlavorQuotas("default").Resource(corev1.ResourceCPU, "1").Obj()).
+		Annotation(kueuealpha.PreemptionConfigNameAnnotation, "cfg-one").
+		Obj()
+	cqP2 := *utiltestingapi.MakeClusterQueue("cq-p2").
+		Cohort("limits-cohort").
+		ResourceGroup(*utiltestingapi.MakeFlavorQuotas("default").Resource(corev1.ResourceCPU, "2").Obj()).
+		Annotation(kueuealpha.PreemptionConfigNameAnnotation, "cfg-two").
+		Obj()
+	cqP2FallbackBase := utiltestingapi.MakeClusterQueue("cq-p2").
+		Cohort("limits-cohort").
+		ResourceGroup(
+			*utiltestingapi.MakeFlavorQuotas("default").Resource(corev1.ResourceCPU, "1").Obj(),
+			*utiltestingapi.MakeFlavorQuotas("on-demand").Resource(corev1.ResourceCPU, "1").Obj(),
+		).
+		FlavorFungibility(kueue.FlavorFungibility{WhenCanBorrow: kueue.MayStopSearch, WhenCanPreempt: kueue.MayStopSearch}).
+		Annotation(kueuealpha.PreemptionConfigNameAnnotation, "cfg-two")
+	// cq-v (v1, v2) and cq-w (w1) are separate victim ClusterQueues so ByPreempteeClusterQueue
+	// limits track them independently: when p1 exhausts cq-v's limit, p2 can fall back to w1 in cq-w.
+	cqV := *utiltestingapi.MakeClusterQueue("cq-v").
+		Cohort("limits-cohort").
+		ResourceGroup(*utiltestingapi.MakeFlavorQuotas("default").Resource(corev1.ResourceCPU, "0").Obj()).
+		Obj()
+	cqW := *utiltestingapi.MakeClusterQueue("cq-w").
+		Cohort("limits-cohort").
+		ResourceGroup(*utiltestingapi.MakeFlavorQuotas("default").Resource(corev1.ResourceCPU, "0").Obj()).
+		Obj()
+	limitsClusterQueues := []kueue.ClusterQueue{cqP1, cqP2, cqV, cqW}
+	limitsLocalQueues := []kueue.LocalQueue{
+		*utiltestingapi.MakeLocalQueue("lq-p1", "default").ClusterQueue("cq-p1").Obj(),
+		*utiltestingapi.MakeLocalQueue("lq-p2", "default").ClusterQueue("cq-p2").Obj(),
+		*utiltestingapi.MakeLocalQueue("lq-v", "default").ClusterQueue("cq-v").Obj(),
+		*utiltestingapi.MakeLocalQueue("lq-w", "default").ClusterQueue("cq-w").Obj(),
+	}
+	limitsFeatureGates := map[featuregate.Feature]bool{
+		features.ConfigurablePreemptions:      true,
+		features.ConfigurablePreemptionLimits: true,
+	}
+	cfgOne := utiltestingalpha.MakePreemptionConfig("cfg-one").
+		Rule("rule-one", kueuealpha.Always,
+			utiltestingalpha.MakeCandidateSelector(kueuealpha.AnyClusterQueue).
+				LabelSelector(&metav1.LabelSelector{MatchLabels: map[string]string{"group": "one"}}).
+				Obj(),
+		).Obj()
+	cfgTwo := utiltestingalpha.MakePreemptionConfig("cfg-two").
+		Rule("rule-two", kueuealpha.Always,
+			utiltestingalpha.MakeCandidateSelector(kueuealpha.AnyClusterQueue).
+				LabelSelector(&metav1.LabelSelector{MatchLabels: map[string]string{"group": "two"}}).
+				Obj(),
+		).Obj()
+	perPreempteeCQLimit := utiltestingalpha.MakePreemptionLimit("per-preemptee-cq", kueuealpha.ByPreempteeCQLimitAggregation).
+		UID("per-preemptee-cq-uid").
+		Limit(1).WindowSeconds(60)
+	admCQV1 := utiltestingapi.MakeAdmission("cq-v").
+		PodSets(utiltestingapi.MakePodSetAssignment(kueue.DefaultPodSetName).Assignment(corev1.ResourceCPU, "default", "1").Obj()).
+		Obj()
+	admCQV2 := utiltestingapi.MakeAdmission("cq-v").
+		PodSets(utiltestingapi.MakePodSetAssignment(kueue.DefaultPodSetName).Assignment(corev1.ResourceCPU, "default", "2").Obj()).
+		Obj()
+	admCQW1 := utiltestingapi.MakeAdmission("cq-w").
+		PodSets(utiltestingapi.MakePodSetAssignment(kueue.DefaultPodSetName).Assignment(corev1.ResourceCPU, "default", "1").Obj()).
+		Obj()
+	admCQW2 := utiltestingapi.MakeAdmission("cq-w").
+		PodSets(utiltestingapi.MakePodSetAssignment(kueue.DefaultPodSetName).Assignment(corev1.ResourceCPU, "default", "2").Obj()).
+		Obj()
+	admOnDemand1 := utiltestingapi.MakeAdmission("cq-p2").
+		PodSets(utiltestingapi.MakePodSetAssignment(kueue.DefaultPodSetName).Assignment(corev1.ResourceCPU, "on-demand", "1").Obj()).
+		Obj()
+	admOnDemand2 := utiltestingapi.MakeAdmission("cq-p2").
+		PodSets(utiltestingapi.MakePodSetAssignment(kueue.DefaultPodSetName).Assignment(corev1.ResourceCPU, "on-demand", "2").Obj()).
+		Obj()
+	const (
+		insufficientQuotaMsg = "couldn't assign flavors to pod set main: insufficient unused quota for cpu in flavor default, 1 more needed"
+		pendingPreemptionMsg = insufficientQuotaMsg + ". Pending the preemption of 1 workload(s)"
+		limitsDeferredFitMsg = "Workload's preemption targets exceed remaining preemption limits, but it will fit after earlier preemptions complete"
+		p1PreemptMsg         = "Preempted by default/p1 because of preemption config cfg-one rule rule-one/0"
+		p2PreemptMsg         = "Preempted by default/p2 because of preemption config cfg-two rule rule-two/0"
+	)
+	noReservationCond := metav1.Condition{
+		Type:               kueue.WorkloadAdmitted,
+		Status:             metav1.ConditionFalse,
+		Reason:             kueue.WorkloadAdmittedReasonNoReservation,
+		Message:            "The workload has no reservation",
+		LastTransitionTime: metav1.NewTime(now),
+	}
+	cqP2QuotaReservedCond := metav1.Condition{
+		Type:               kueue.WorkloadQuotaReserved,
+		Status:             metav1.ConditionTrue,
+		Reason:             "QuotaReserved",
+		Message:            "Quota reserved in ClusterQueue cq-p2",
+		LastTransitionTime: metav1.NewTime(now),
+	}
+	admittedCond := metav1.Condition{
+		Type:               kueue.WorkloadAdmitted,
+		Status:             metav1.ConditionTrue,
+		Reason:             "Admitted",
+		Message:            "The workload is admitted",
+		LastTransitionTime: metav1.NewTime(now),
+	}
+	oneCPURequest := kueue.PodSetRequest{
+		Name:      kueue.DefaultPodSetName,
+		Resources: corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("1")},
+	}
+	basePreemptorP1 := utiltestingapi.MakeWorkload("p1", "default").
+		UID("p1").Queue("lq-p1").Request(corev1.ResourceCPU, "1").Creation(now.Add(-2 * time.Minute))
+	wantP1Preempting := basePreemptorP1.Clone().
+		Condition(metav1.Condition{
+			Type:               kueue.WorkloadQuotaReserved,
+			Status:             metav1.ConditionFalse,
+			Reason:             kueue.WorkloadQuotaReservedReasonWaitingForPreemptedWorkloads,
+			Message:            pendingPreemptionMsg,
+			LastTransitionTime: metav1.NewTime(now),
+		}).
+		Condition(noReservationCond).
+		ResourceRequests(oneCPURequest)
+	basePreemptorP2 := utiltestingapi.MakeWorkload("p2", "default").
+		UID("p2").Queue("lq-p2").Request(corev1.ResourceCPU, "1").Creation(now.Add(-time.Minute))
+	baseV1 := utiltestingapi.MakeWorkload("v1", "default").
+		UID("v1").Queue("lq-v").Label("group", "one").Request(corev1.ResourceCPU, "1").
+		ReserveQuotaAt(admCQV1, now).AdmittedAt(true, now)
+	wantV1Preempted := baseV1.Clone().
+		Condition(metav1.Condition{
+			Type:               kueue.WorkloadEvicted,
+			Status:             metav1.ConditionTrue,
+			Reason:             kueue.WorkloadEvictedByPreemption,
+			Message:            p1PreemptMsg,
+			LastTransitionTime: metav1.NewTime(now),
+		}).
+		Condition(metav1.Condition{
+			Type:               kueue.WorkloadPreempted,
+			Status:             metav1.ConditionTrue,
+			Reason:             kueue.ConfigurablePreemptionReason,
+			Message:            p1PreemptMsg,
+			LastTransitionTime: metav1.NewTime(now),
+		}).
+		SchedulingStatsEviction(kueue.WorkloadSchedulingStatsEviction{
+			Reason:          kueue.WorkloadEvictedByPreemption,
+			UnderlyingCause: "cfg-one",
+			Count:           1,
+		})
+	baseV2 := utiltestingapi.MakeWorkload("v2", "default").
+		UID("v2").Queue("lq-v").Label("group", "two").Request(corev1.ResourceCPU, "1").
+		ReserveQuotaAt(admCQV1, now).AdmittedAt(true, now)
+	baseW1 := utiltestingapi.MakeWorkload("w1", "default").
+		UID("w1").Queue("lq-w").Label("group", "two").Priority(1).Request(corev1.ResourceCPU, "1").
+		ReserveQuotaAt(admCQW1, now).AdmittedAt(true, now)
+
 	cases := map[string]scheduleTestCase{
 		"with fair sharing: hierarchical nominal-first prefers non-borrowing leaf CQ": {
 			// Admitted state:
@@ -125,13 +325,10 @@ func TestScheduleRecomputePreemptionTargets(t *testing.T) {
 			// - wl-hero (cq-hero): requests 2990 CPU (fits within its nominal 3000 CPU, so cq-hero is not borrowing)
 			// - wl-tiny-pending (cq-tiny): requests 10 CPU (already borrowing, needs to borrow even more)
 			//
-			// Since cq-rest is borrowing a lot of quota, both cq-hero and cq-tiny initially choose
-			// the same candidate for preemption (wl-rest-admitted from cq-rest).
-			// Within the scheduling cycle, wl-tiny-pending is considered before wl-hero (due to
-			// Fair Sharing prioritization). So, wl-hero would normally be requeued due to
-			// overlapping preemption targets. But with RecomputePreemptionTargetsUponOverlap
-			// featuregate, it refreshes its targets, finds wl-noisy-admitted from cq-noisy
-			// and preempts it in the same scheduling cycle.
+			// wl-tiny-pending is considered first (Fair Sharing prioritization) and preempts
+			// wl-rest-admitted. wl-hero has no nominal claim on wl-rest-admitted, because
+			// parent-cohort-a (its AlmostLCA with cq-rest) is borrowing, so it reclaims
+			// wl-noisy-admitted from cq-noisy without overlapping targets.
 			enableFairSharing: true,
 			cohorts:           defaultCohorts(),
 			workloads: []kueue.Workload{
@@ -191,7 +388,7 @@ func TestScheduleRecomputePreemptionTargets(t *testing.T) {
 						Type:               kueue.WorkloadQuotaReserved,
 						Status:             metav1.ConditionFalse,
 						Reason:             kueue.WorkloadQuotaReservedReasonWaitingForPreemptedWorkloads,
-						Message:            "couldn't assign flavors to pod set main: insufficient unused quota for cpu in flavor default, 5 more needed. Pending the preemption of 1 workload(s)",
+						Message:            "couldn't assign flavors to pod set main: insufficient unused quota for cpu in flavor default, 2990 more needed. Pending the preemption of 1 workload(s)",
 						LastTransitionTime: metav1.NewTime(now),
 					}).
 					Condition(metav1.Condition{
@@ -305,10 +502,8 @@ func TestScheduleRecomputePreemptionTargets(t *testing.T) {
 				"cq-hero": {"eng-alpha/wl-hero"},
 				"cq-tiny": {"eng-alpha/wl-tiny-pending"},
 			},
-			// wl-hero initially targeted wl-rest-admitted (same as wl-tiny-pending), then
-			// recomputed and found wl-noisy-admitted as a non-overlapping alternative.
 			wantPreemptionTargetRecomputations: map[string]map[string]int{
-				"cq-hero": {"new_targets": 1},
+				"cq-hero": {"new_targets": 0},
 			},
 		},
 		"with fair sharing: two workloads reclaim nominal quota; RecomputePreemptionTargetsUponOverlap enabled": {
@@ -1001,7 +1196,6 @@ func TestScheduleRecomputePreemptionTargets(t *testing.T) {
 		"flavor stickiness with RecomputePreemptionTargetsUponOverlap and TAS recomputation disabled": {
 			featureGates: map[featuregate.Feature]bool{
 				features.RecomputeAssignmentUponPreemptionTargetsOverlap: true,
-				features.TopologyAwareScheduling:                         true,
 				features.TASRecomputeAssignmentWithinSchedulingCycle:     false,
 			},
 			enableFairSharing: true,
@@ -1186,7 +1380,6 @@ func TestScheduleRecomputePreemptionTargets(t *testing.T) {
 		"legacy overlap skip with RecomputePreemptionTargetsUponOverlap disabled": {
 			featureGates: map[featuregate.Feature]bool{
 				features.RecomputeAssignmentUponPreemptionTargetsOverlap: false,
-				features.TopologyAwareScheduling:                         false,
 				features.TASRecomputeAssignmentWithinSchedulingCycle:     false,
 			},
 			enableFairSharing: true,
@@ -1371,8 +1564,6 @@ func TestScheduleRecomputePreemptionTargets(t *testing.T) {
 		},
 		"sibling TAS flavor usage is updated for overlapping preemption targets": {
 			featureGates: map[featuregate.Feature]bool{
-				features.TopologyAwareScheduling:                         true,
-				features.TASHandleOverlappingFlavors:                     true,
 				features.TASRecomputeAssignmentWithinSchedulingCycle:     true,
 				features.RecomputeAssignmentUponPreemptionTargetsOverlap: true,
 				features.TASCachingRemainingResources:                    true,
@@ -1762,6 +1953,715 @@ func TestScheduleRecomputePreemptionTargets(t *testing.T) {
 			// frees y1, so the overlapping workload defers instead of picking new targets.
 			wantPreemptionTargetRecomputations: map[string]map[string]int{
 				"overlapping": {"deferred_fit": 1},
+			},
+		},
+		// After the preemptions x takes 3 and grow 5, leaving room for l.
+		"workload slice replacement deferred by overlapping targets: a later entry does not see the replaced slice twice": {
+			featureGates: map[featuregate.Feature]bool{
+				features.RecomputeAssignmentUponPreemptionTargetsOverlap: true,
+			},
+			additionalClusterQueues: sliceClusterQueues,
+			additionalLocalQueues:   sliceLocalQueues,
+			workloads: []kueue.Workload{
+				*utiltestingapi.MakeWorkload("v", "default").
+					UID("v").
+					JobUID("job-v").
+					Queue("lq-v").
+					Creation(now.Add(-10*time.Minute)).
+					PodSets(*utiltestingapi.MakePodSet("one", 6).Request(corev1.ResourceCPU, "1").Obj()).
+					ReserveQuotaAt(utiltestingapi.MakeAdmission("cq-v").
+						PodSets(utiltestingapi.MakePodSetAssignment("one").
+							Assignment(corev1.ResourceCPU, "default", "6").
+							Count(6).
+							Obj()).
+						Obj(), now.Add(-10*time.Minute)).
+					Obj(),
+				*utiltestingapi.MakeWorkload("old", "default").
+					UID("old").
+					JobUID("job-old").
+					Queue("lq-a").
+					Creation(now.Add(-9*time.Minute)).
+					PodSets(*utiltestingapi.MakePodSet("one", 2).Request(corev1.ResourceCPU, "1").Obj()).
+					Annotation(workloadslicing.EnabledAnnotationKey, workloadslicing.EnabledAnnotationValue).
+					ReserveQuotaAt(utiltestingapi.MakeAdmission("cq-a").
+						PodSets(utiltestingapi.MakePodSetAssignment("one").
+							Assignment(corev1.ResourceCPU, "default", "2").
+							Count(2).
+							Obj()).
+						Obj(), now.Add(-9*time.Minute)).
+					Obj(),
+				*utiltestingapi.MakeWorkload("x", "default").
+					UID("x").
+					JobUID("job-x").
+					Queue("lq-x").
+					Creation(now.Add(-3 * time.Minute)).
+					PodSets(*utiltestingapi.MakePodSet("one", 3).Request(corev1.ResourceCPU, "1").Obj()).
+					Obj(),
+				*utiltestingapi.MakeWorkload("grow", "default").
+					UID("grow").
+					JobUID("job-grow").
+					Queue("lq-a").
+					Creation(now.Add(-2*time.Minute)).
+					PodSets(*utiltestingapi.MakePodSet("one", 5).Request(corev1.ResourceCPU, "1").Obj()).
+					Annotation(workloadslicing.EnabledAnnotationKey, workloadslicing.EnabledAnnotationValue).
+					Annotation(workloadslicing.WorkloadSliceReplacementFor, "default/old").
+					Obj(),
+				*utiltestingapi.MakeWorkload("l", "default").
+					UID("l").
+					JobUID("job-l").
+					Queue("lq-l").
+					Creation(now.Add(-time.Minute)).
+					PodSets(*utiltestingapi.MakePodSet("one", 2).Request(corev1.ResourceCPU, "1").Obj()).
+					Obj(),
+			},
+			wantWorkloads: []kueue.Workload{
+				*utiltestingapi.MakeWorkload("grow", "default").
+					UID("grow").
+					JobUID("job-grow").
+					Queue("lq-a").
+					Creation(now.Add(-2*time.Minute)).
+					PodSets(*utiltestingapi.MakePodSet("one", 5).Request(corev1.ResourceCPU, "1").Obj()).
+					Annotation(workloadslicing.EnabledAnnotationKey, workloadslicing.EnabledAnnotationValue).
+					Annotation(workloadslicing.WorkloadSliceReplacementFor, "default/old").
+					Condition(metav1.Condition{
+						Type:               kueue.WorkloadQuotaReserved,
+						Status:             metav1.ConditionFalse,
+						Reason:             kueue.WorkloadQuotaReservedReasonWaitingForPreemptedWorkloads,
+						Message:            sliceDeferredMsg,
+						LastTransitionTime: metav1.NewTime(now),
+					}).
+					Condition(metav1.Condition{
+						Type:               kueue.WorkloadAdmitted,
+						Status:             metav1.ConditionFalse,
+						Reason:             kueue.WorkloadAdmittedReasonNoReservation,
+						Message:            "The workload has no reservation",
+						LastTransitionTime: metav1.NewTime(now),
+					}).
+					ResourceRequests(kueue.PodSetRequest{
+						Name:      "one",
+						Resources: corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("5")},
+					}).
+					Obj(),
+				*utiltestingapi.MakeWorkload("l", "default").
+					UID("l").
+					JobUID("job-l").
+					Queue("lq-l").
+					Creation(now.Add(-time.Minute)).
+					PodSets(*utiltestingapi.MakePodSet("one", 2).Request(corev1.ResourceCPU, "1").Obj()).
+					Condition(metav1.Condition{
+						Type:               kueue.WorkloadQuotaReserved,
+						Status:             metav1.ConditionTrue,
+						Reason:             "QuotaReserved",
+						Message:            "Quota reserved in ClusterQueue cq-l",
+						LastTransitionTime: metav1.NewTime(now),
+					}).
+					Condition(metav1.Condition{
+						Type:               kueue.WorkloadAdmitted,
+						Status:             metav1.ConditionTrue,
+						Reason:             "Admitted",
+						Message:            "The workload is admitted",
+						LastTransitionTime: metav1.NewTime(now),
+					}).
+					Admission(utiltestingapi.MakeAdmission("cq-l").
+						PodSets(utiltestingapi.MakePodSetAssignment("one").
+							Assignment(corev1.ResourceCPU, "default", "2").
+							Count(2).
+							Obj()).
+						Obj()).
+					Obj(),
+				*utiltestingapi.MakeWorkload("old", "default").
+					UID("old").
+					JobUID("job-old").
+					Queue("lq-a").
+					Creation(now.Add(-9*time.Minute)).
+					PodSets(*utiltestingapi.MakePodSet("one", 2).Request(corev1.ResourceCPU, "1").Obj()).
+					Annotation(workloadslicing.EnabledAnnotationKey, workloadslicing.EnabledAnnotationValue).
+					ReserveQuotaAt(utiltestingapi.MakeAdmission("cq-a").
+						PodSets(utiltestingapi.MakePodSetAssignment("one").
+							Assignment(corev1.ResourceCPU, "default", "2").
+							Count(2).
+							Obj()).
+						Obj(), now.Add(-9*time.Minute)).
+					Obj(),
+				*utiltestingapi.MakeWorkload("v", "default").
+					UID("v").
+					JobUID("job-v").
+					Queue("lq-v").
+					Creation(now.Add(-10*time.Minute)).
+					PodSets(*utiltestingapi.MakePodSet("one", 6).Request(corev1.ResourceCPU, "1").Obj()).
+					ReserveQuotaAt(utiltestingapi.MakeAdmission("cq-v").
+						PodSets(utiltestingapi.MakePodSetAssignment("one").
+							Assignment(corev1.ResourceCPU, "default", "6").
+							Count(6).
+							Obj()).
+						Obj(), now.Add(-10*time.Minute)).
+					Condition(metav1.Condition{
+						Type:               kueue.WorkloadEvicted,
+						Status:             metav1.ConditionTrue,
+						Reason:             "Preempted",
+						Message:            "Preempted to accommodate a workload (UID: x, JobUID: job-x) due to reclamation within the cohort; preemptor path: /slice-cohort/cq-x; preemptee path: /slice-cohort/cq-v",
+						LastTransitionTime: metav1.NewTime(now),
+					}).
+					Condition(metav1.Condition{
+						Type:               kueue.WorkloadPreempted,
+						Status:             metav1.ConditionTrue,
+						Reason:             "InCohortReclamation",
+						Message:            "Preempted to accommodate a workload (UID: x, JobUID: job-x) due to reclamation within the cohort; preemptor path: /slice-cohort/cq-x; preemptee path: /slice-cohort/cq-v",
+						LastTransitionTime: metav1.NewTime(now),
+					}).
+					SchedulingStatsEviction(kueue.WorkloadSchedulingStatsEviction{Reason: "Preempted", Count: 1}).
+					Obj(),
+				*utiltestingapi.MakeWorkload("x", "default").
+					UID("x").
+					JobUID("job-x").
+					Queue("lq-x").
+					Creation(now.Add(-3 * time.Minute)).
+					PodSets(*utiltestingapi.MakePodSet("one", 3).Request(corev1.ResourceCPU, "1").Obj()).
+					Condition(metav1.Condition{
+						Type:               kueue.WorkloadQuotaReserved,
+						Status:             metav1.ConditionFalse,
+						Reason:             kueue.WorkloadQuotaReservedReasonWaitingForPreemptedWorkloads,
+						Message:            "couldn't assign flavors to pod set one: insufficient unused quota for cpu in flavor default, 1 more needed. Pending the preemption of 1 workload(s)",
+						LastTransitionTime: metav1.NewTime(now),
+					}).
+					Condition(metav1.Condition{
+						Type:               kueue.WorkloadAdmitted,
+						Status:             metav1.ConditionFalse,
+						Reason:             kueue.WorkloadAdmittedReasonNoReservation,
+						Message:            "The workload has no reservation",
+						LastTransitionTime: metav1.NewTime(now),
+					}).
+					ResourceRequests(kueue.PodSetRequest{
+						Name:      "one",
+						Resources: corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("3")},
+					}).
+					Obj(),
+			},
+			wantAssignments: map[workload.Reference]kueue.Admission{
+				"default/v": *utiltestingapi.MakeAdmission("cq-v").
+					PodSets(utiltestingapi.MakePodSetAssignment("one").
+						Assignment(corev1.ResourceCPU, "default", "6").
+						Count(6).
+						Obj()).
+					Obj(),
+				"default/old": *utiltestingapi.MakeAdmission("cq-a").
+					PodSets(utiltestingapi.MakePodSetAssignment("one").
+						Assignment(corev1.ResourceCPU, "default", "2").
+						Count(2).
+						Obj()).
+					Obj(),
+				"default/l": *utiltestingapi.MakeAdmission("cq-l").
+					PodSets(utiltestingapi.MakePodSetAssignment("one").
+						Assignment(corev1.ResourceCPU, "default", "2").
+						Count(2).
+						Obj()).
+					Obj(),
+			},
+			wantLeft: map[kueue.ClusterQueueReference][]workload.Reference{
+				"cq-x": {"default/x"},
+				"cq-a": {"default/grow"},
+			},
+			wantPreemptionTargetRecomputations: map[string]map[string]int{
+				"cq-a": {"deferred_fit": 1},
+			},
+		},
+		// After the preemptions x takes 4 and grow 5, leaving 1 for l.
+		"workload slice replacement deferred by overlapping targets: a later entry sees the replacement's full quota": {
+			featureGates: map[featuregate.Feature]bool{
+				features.RecomputeAssignmentUponPreemptionTargetsOverlap: true,
+			},
+			additionalClusterQueues: sliceClusterQueues,
+			additionalLocalQueues:   sliceLocalQueues,
+			workloads: []kueue.Workload{
+				*utiltestingapi.MakeWorkload("v", "default").
+					UID("v").
+					JobUID("job-v").
+					Queue("lq-v").
+					Creation(now.Add(-10*time.Minute)).
+					PodSets(*utiltestingapi.MakePodSet("one", 6).Request(corev1.ResourceCPU, "1").Obj()).
+					ReserveQuotaAt(utiltestingapi.MakeAdmission("cq-v").
+						PodSets(utiltestingapi.MakePodSetAssignment("one").
+							Assignment(corev1.ResourceCPU, "default", "6").
+							Count(6).
+							Obj()).
+						Obj(), now.Add(-10*time.Minute)).
+					Obj(),
+				*utiltestingapi.MakeWorkload("old", "default").
+					UID("old").
+					JobUID("job-old").
+					Queue("lq-a").
+					Creation(now.Add(-9*time.Minute)).
+					PodSets(*utiltestingapi.MakePodSet("one", 1).Request(corev1.ResourceCPU, "1").Obj()).
+					Annotation(workloadslicing.EnabledAnnotationKey, workloadslicing.EnabledAnnotationValue).
+					ReserveQuotaAt(utiltestingapi.MakeAdmission("cq-a").
+						PodSets(utiltestingapi.MakePodSetAssignment("one").
+							Assignment(corev1.ResourceCPU, "default", "1").
+							Count(1).
+							Obj()).
+						Obj(), now.Add(-9*time.Minute)).
+					Obj(),
+				*utiltestingapi.MakeWorkload("x", "default").
+					UID("x").
+					JobUID("job-x").
+					Queue("lq-x").
+					Creation(now.Add(-3 * time.Minute)).
+					PodSets(*utiltestingapi.MakePodSet("one", 4).Request(corev1.ResourceCPU, "1").Obj()).
+					Obj(),
+				*utiltestingapi.MakeWorkload("grow", "default").
+					UID("grow").
+					JobUID("job-grow").
+					Queue("lq-a").
+					Creation(now.Add(-2*time.Minute)).
+					PodSets(*utiltestingapi.MakePodSet("one", 5).Request(corev1.ResourceCPU, "1").Obj()).
+					Annotation(workloadslicing.EnabledAnnotationKey, workloadslicing.EnabledAnnotationValue).
+					Annotation(workloadslicing.WorkloadSliceReplacementFor, "default/old").
+					Obj(),
+				*utiltestingapi.MakeWorkload("l", "default").
+					UID("l").
+					JobUID("job-l").
+					Queue("lq-l").
+					Creation(now.Add(-time.Minute)).
+					PodSets(*utiltestingapi.MakePodSet("one", 2).Request(corev1.ResourceCPU, "1").Obj()).
+					Obj(),
+			},
+			wantWorkloads: []kueue.Workload{
+				*utiltestingapi.MakeWorkload("grow", "default").
+					UID("grow").
+					JobUID("job-grow").
+					Queue("lq-a").
+					Creation(now.Add(-2*time.Minute)).
+					PodSets(*utiltestingapi.MakePodSet("one", 5).Request(corev1.ResourceCPU, "1").Obj()).
+					Annotation(workloadslicing.EnabledAnnotationKey, workloadslicing.EnabledAnnotationValue).
+					Annotation(workloadslicing.WorkloadSliceReplacementFor, "default/old").
+					Condition(metav1.Condition{
+						Type:               kueue.WorkloadQuotaReserved,
+						Status:             metav1.ConditionFalse,
+						Reason:             kueue.WorkloadQuotaReservedReasonWaitingForPreemptedWorkloads,
+						Message:            sliceDeferredMsg,
+						LastTransitionTime: metav1.NewTime(now),
+					}).
+					Condition(metav1.Condition{
+						Type:               kueue.WorkloadAdmitted,
+						Status:             metav1.ConditionFalse,
+						Reason:             kueue.WorkloadAdmittedReasonNoReservation,
+						Message:            "The workload has no reservation",
+						LastTransitionTime: metav1.NewTime(now),
+					}).
+					ResourceRequests(kueue.PodSetRequest{
+						Name:      "one",
+						Resources: corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("5")},
+					}).
+					Obj(),
+				*utiltestingapi.MakeWorkload("l", "default").
+					UID("l").
+					JobUID("job-l").
+					Queue("lq-l").
+					Creation(now.Add(-time.Minute)).
+					PodSets(*utiltestingapi.MakePodSet("one", 2).Request(corev1.ResourceCPU, "1").Obj()).
+					Condition(metav1.Condition{
+						Type:               kueue.WorkloadQuotaReserved,
+						Status:             metav1.ConditionFalse,
+						Reason:             kueue.WorkloadQuotaReservedReasonWaitingForQuota,
+						Message:            "Workload no longer fits after processing another workload",
+						LastTransitionTime: metav1.NewTime(now),
+					}).
+					Condition(metav1.Condition{
+						Type:               kueue.WorkloadAdmitted,
+						Status:             metav1.ConditionFalse,
+						Reason:             kueue.WorkloadAdmittedReasonNoReservation,
+						Message:            "The workload has no reservation",
+						LastTransitionTime: metav1.NewTime(now),
+					}).
+					ResourceRequests(kueue.PodSetRequest{
+						Name:      "one",
+						Resources: corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("2")},
+					}).
+					Obj(),
+				*utiltestingapi.MakeWorkload("old", "default").
+					UID("old").
+					JobUID("job-old").
+					Queue("lq-a").
+					Creation(now.Add(-9*time.Minute)).
+					PodSets(*utiltestingapi.MakePodSet("one", 1).Request(corev1.ResourceCPU, "1").Obj()).
+					Annotation(workloadslicing.EnabledAnnotationKey, workloadslicing.EnabledAnnotationValue).
+					ReserveQuotaAt(utiltestingapi.MakeAdmission("cq-a").
+						PodSets(utiltestingapi.MakePodSetAssignment("one").
+							Assignment(corev1.ResourceCPU, "default", "1").
+							Count(1).
+							Obj()).
+						Obj(), now.Add(-9*time.Minute)).
+					Obj(),
+				*utiltestingapi.MakeWorkload("v", "default").
+					UID("v").
+					JobUID("job-v").
+					Queue("lq-v").
+					Creation(now.Add(-10*time.Minute)).
+					PodSets(*utiltestingapi.MakePodSet("one", 6).Request(corev1.ResourceCPU, "1").Obj()).
+					ReserveQuotaAt(utiltestingapi.MakeAdmission("cq-v").
+						PodSets(utiltestingapi.MakePodSetAssignment("one").
+							Assignment(corev1.ResourceCPU, "default", "6").
+							Count(6).
+							Obj()).
+						Obj(), now.Add(-10*time.Minute)).
+					Condition(metav1.Condition{
+						Type:               kueue.WorkloadEvicted,
+						Status:             metav1.ConditionTrue,
+						Reason:             "Preempted",
+						Message:            "Preempted to accommodate a workload (UID: x, JobUID: job-x) due to reclamation within the cohort; preemptor path: /slice-cohort/cq-x; preemptee path: /slice-cohort/cq-v",
+						LastTransitionTime: metav1.NewTime(now),
+					}).
+					Condition(metav1.Condition{
+						Type:               kueue.WorkloadPreempted,
+						Status:             metav1.ConditionTrue,
+						Reason:             "InCohortReclamation",
+						Message:            "Preempted to accommodate a workload (UID: x, JobUID: job-x) due to reclamation within the cohort; preemptor path: /slice-cohort/cq-x; preemptee path: /slice-cohort/cq-v",
+						LastTransitionTime: metav1.NewTime(now),
+					}).
+					SchedulingStatsEviction(kueue.WorkloadSchedulingStatsEviction{Reason: "Preempted", Count: 1}).
+					Obj(),
+				*utiltestingapi.MakeWorkload("x", "default").
+					UID("x").
+					JobUID("job-x").
+					Queue("lq-x").
+					Creation(now.Add(-3 * time.Minute)).
+					PodSets(*utiltestingapi.MakePodSet("one", 4).Request(corev1.ResourceCPU, "1").Obj()).
+					Condition(metav1.Condition{
+						Type:               kueue.WorkloadQuotaReserved,
+						Status:             metav1.ConditionFalse,
+						Reason:             kueue.WorkloadQuotaReservedReasonWaitingForPreemptedWorkloads,
+						Message:            "couldn't assign flavors to pod set one: insufficient unused quota for cpu in flavor default, 1 more needed. Pending the preemption of 1 workload(s)",
+						LastTransitionTime: metav1.NewTime(now),
+					}).
+					Condition(metav1.Condition{
+						Type:               kueue.WorkloadAdmitted,
+						Status:             metav1.ConditionFalse,
+						Reason:             kueue.WorkloadAdmittedReasonNoReservation,
+						Message:            "The workload has no reservation",
+						LastTransitionTime: metav1.NewTime(now),
+					}).
+					ResourceRequests(kueue.PodSetRequest{
+						Name:      "one",
+						Resources: corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("4")},
+					}).
+					Obj(),
+			},
+			wantAssignments: map[workload.Reference]kueue.Admission{
+				"default/v": *utiltestingapi.MakeAdmission("cq-v").
+					PodSets(utiltestingapi.MakePodSetAssignment("one").
+						Assignment(corev1.ResourceCPU, "default", "6").
+						Count(6).
+						Obj()).
+					Obj(),
+				"default/old": *utiltestingapi.MakeAdmission("cq-a").
+					PodSets(utiltestingapi.MakePodSetAssignment("one").
+						Assignment(corev1.ResourceCPU, "default", "1").
+						Count(1).
+						Obj()).
+					Obj(),
+			},
+			wantLeft: map[kueue.ClusterQueueReference][]workload.Reference{
+				"cq-x": {"default/x"},
+				"cq-a": {"default/grow"},
+				"cq-l": {"default/l"},
+			},
+			wantPreemptionTargetRecomputations: map[string]map[string]int{
+				"cq-a": {"deferred_fit": 1},
+			},
+		},
+		// p2 nominates v2 (lower priority than w1), but p1's preemption of v1 uses up cq-v's
+		// limit, so p2 recomputes and preempts w1 in cq-w instead.
+		"preemption limits: recompute selects a candidate in another ClusterQueue after an earlier preemption exhausts the limit": {
+			featureGates:            limitsFeatureGates,
+			additionalClusterQueues: limitsClusterQueues,
+			additionalLocalQueues:   limitsLocalQueues,
+			objects:                 []client.Object{cfgOne.DeepCopy(), cfgTwo.DeepCopy(), perPreempteeCQLimit.Clone().Obj()},
+			workloads: []kueue.Workload{
+				*basePreemptorP1.Clone().Obj(),
+				*basePreemptorP2.Clone().Obj(),
+				*baseV1.Clone().Obj(),
+				*baseV2.Clone().Obj(),
+				*baseW1.Clone().Obj(),
+			},
+			wantWorkloads: []kueue.Workload{
+				*wantP1Preempting.Clone().Obj(),
+				*basePreemptorP2.Clone().
+					Condition(metav1.Condition{
+						Type:               kueue.WorkloadQuotaReserved,
+						Status:             metav1.ConditionFalse,
+						Reason:             kueue.WorkloadQuotaReservedReasonWaitingForPreemptedWorkloads,
+						Message:            pendingPreemptionMsg,
+						LastTransitionTime: metav1.NewTime(now),
+					}).
+					Condition(noReservationCond).
+					ResourceRequests(oneCPURequest).
+					Obj(),
+				*wantV1Preempted.Clone().Obj(),
+				*baseV2.Clone().Obj(),
+				*baseW1.Clone().
+					Condition(metav1.Condition{
+						Type:               kueue.WorkloadEvicted,
+						Status:             metav1.ConditionTrue,
+						Reason:             kueue.WorkloadEvictedByPreemption,
+						Message:            p2PreemptMsg,
+						LastTransitionTime: metav1.NewTime(now),
+					}).
+					Condition(metav1.Condition{
+						Type:               kueue.WorkloadPreempted,
+						Status:             metav1.ConditionTrue,
+						Reason:             kueue.ConfigurablePreemptionReason,
+						Message:            p2PreemptMsg,
+						LastTransitionTime: metav1.NewTime(now),
+					}).
+					SchedulingStatsEviction(kueue.WorkloadSchedulingStatsEviction{
+						Reason:          kueue.WorkloadEvictedByPreemption,
+						UnderlyingCause: "cfg-two",
+						Count:           1,
+					}).
+					Obj(),
+			},
+			wantAssignments: map[workload.Reference]kueue.Admission{
+				"default/v1": *admCQV1,
+				"default/v2": *admCQV1,
+				"default/w1": *admCQW1,
+			},
+			wantLeft: map[kueue.ClusterQueueReference][]workload.Reference{
+				"cq-p1": {"default/p1"},
+				"cq-p2": {"default/p2"},
+			},
+			// Limits recompute does not report the overlap metric.
+			wantPreemptionTargetRecomputations: map[string]map[string]int{
+				"cq-p2": {"new_targets": 0},
+			},
+		},
+		// Like the case above, but a global limit also blocks w1 in cq-w.
+		"preemption limits: workload is requeued as inadmissible when an earlier preemption exhausts the limit for all candidates": {
+			featureGates:            limitsFeatureGates,
+			additionalClusterQueues: limitsClusterQueues,
+			additionalLocalQueues:   limitsLocalQueues,
+			objects: []client.Object{
+				cfgOne.DeepCopy(), cfgTwo.DeepCopy(),
+				utiltestingalpha.MakePreemptionLimit("global", kueuealpha.GlobalLimitAggregation).UID("global-uid").Limit(1).WindowSeconds(60).Obj(),
+			},
+			workloads: []kueue.Workload{
+				*basePreemptorP1.Clone().Obj(),
+				*basePreemptorP2.Clone().Obj(),
+				*baseV1.Clone().Obj(),
+				*baseV2.Clone().Obj(),
+				*baseW1.Clone().Obj(),
+			},
+			wantWorkloads: []kueue.Workload{
+				*wantP1Preempting.Clone().Obj(),
+				*basePreemptorP2.Clone().
+					Condition(metav1.Condition{
+						Type:               kueue.WorkloadQuotaReserved,
+						Status:             metav1.ConditionFalse,
+						Reason:             kueue.WorkloadQuotaReservedReasonWaitingForQuota,
+						Message:            fmt.Sprintf("%s; preemptions blocked by PreemptionLimit global (aggregation Global) until %s", insufficientQuotaMsg, now.Add(60*time.Second).UTC().Format(time.RFC3339)),
+						LastTransitionTime: metav1.NewTime(now),
+					}).
+					Condition(noReservationCond).
+					ResourceRequests(oneCPURequest).
+					Obj(),
+				*wantV1Preempted.Clone().Obj(),
+				*baseV2.Clone().Obj(),
+				*baseW1.Clone().Obj(),
+			},
+			wantAssignments: map[workload.Reference]kueue.Admission{
+				"default/v1": *admCQV1,
+				"default/v2": *admCQV1,
+				"default/w1": *admCQW1,
+			},
+			wantLeft: map[kueue.ClusterQueueReference][]workload.Reference{
+				"cq-p1": {"default/p1"},
+			},
+			wantInadmissibleLeft: map[kueue.ClusterQueueReference][]workload.Reference{
+				"cq-p2": {"default/p2"},
+			},
+			wantCohortRequeueDelays: map[kueue.CohortReference]time.Duration{
+				"limits-cohort": 60 * time.Second,
+			},
+		},
+		// p2 first settles on default, planning to preempt v2. After p1 uses up cq-v's
+		// limit, p2's recompute considers every flavor again and fits on on-demand.
+		"preemption limits: recompute falls back to another flavor when an earlier preemption exhausts the limit": {
+			featureGates:            limitsFeatureGates,
+			additionalClusterQueues: []kueue.ClusterQueue{cqP1, *cqP2FallbackBase.Clone().Obj(), cqV},
+			additionalLocalQueues:   limitsLocalQueues,
+			objects:                 []client.Object{cfgOne.DeepCopy(), cfgTwo.DeepCopy(), perPreempteeCQLimit.Clone().Obj()},
+			workloads: []kueue.Workload{
+				*basePreemptorP1.Clone().Obj(),
+				*basePreemptorP2.Clone().Obj(),
+				*baseV1.Clone().Obj(),
+				*baseV2.Clone().Obj(),
+			},
+			wantWorkloads: []kueue.Workload{
+				*wantP1Preempting.Clone().Obj(),
+				*basePreemptorP2.Clone().Condition(cqP2QuotaReservedCond).Condition(admittedCond).Admission(admOnDemand1).Obj(),
+				*wantV1Preempted.Clone().Obj(),
+				*baseV2.Clone().Obj(),
+			},
+			wantAssignments: map[workload.Reference]kueue.Admission{
+				"default/p2": *admOnDemand1,
+				"default/v1": *admCQV1,
+				"default/v2": *admCQV1,
+			},
+			wantLeft: map[kueue.ClusterQueueReference][]workload.Reference{
+				"cq-p1": {"default/p1"},
+			},
+		},
+		// v1 frees 2 CPUs while p1 needs 1. After p1 uses up cq-v's limit, p2 can't preempt v2,
+		// so it waits to fit once v1 finishes terminating rather than switching to w1 in cq-w.
+		"preemption limits: recompute defers a workload that fits only after earlier preemptions complete": {
+			featureGates: limitsFeatureGates,
+			additionalClusterQueues: []kueue.ClusterQueue{
+				cqP1, cqV, cqW,
+				*utiltestingapi.MakeClusterQueue("cq-p2").
+					Cohort("limits-cohort").
+					ResourceGroup(*utiltestingapi.MakeFlavorQuotas("default").Resource(corev1.ResourceCPU, "4").Obj()).
+					Annotation(kueuealpha.PreemptionConfigNameAnnotation, "cfg-two").
+					Obj(),
+			},
+			additionalLocalQueues: limitsLocalQueues,
+			objects:               []client.Object{cfgOne.DeepCopy(), cfgTwo.DeepCopy(), perPreempteeCQLimit.Clone().Obj()},
+			workloads: []kueue.Workload{
+				*basePreemptorP1.Clone().Obj(),
+				*basePreemptorP2.Clone().Obj(),
+				*baseV1.Clone().Request(corev1.ResourceCPU, "2").Admission(admCQV2).Obj(),
+				*baseV2.Clone().Obj(),
+				*baseW1.Clone().Request(corev1.ResourceCPU, "2").Admission(admCQW2).Obj(),
+			},
+			wantWorkloads: []kueue.Workload{
+				*wantP1Preempting.Clone().Obj(),
+				*basePreemptorP2.Clone().
+					Condition(metav1.Condition{
+						Type:               kueue.WorkloadQuotaReserved,
+						Status:             metav1.ConditionFalse,
+						Reason:             kueue.WorkloadQuotaReservedReasonWaitingForPreemptedWorkloads,
+						Message:            limitsDeferredFitMsg,
+						LastTransitionTime: metav1.NewTime(now),
+					}).
+					Condition(noReservationCond).
+					ResourceRequests(oneCPURequest).
+					Obj(),
+				*wantV1Preempted.Clone().Request(corev1.ResourceCPU, "2").Admission(admCQV2).Obj(),
+				*baseV2.Clone().Obj(),
+				*baseW1.Clone().Request(corev1.ResourceCPU, "2").Admission(admCQW2).Obj(),
+			},
+			wantAssignments: map[workload.Reference]kueue.Admission{
+				"default/v1": *admCQV2,
+				"default/v2": *admCQV1,
+				"default/w1": *admCQW2,
+			},
+			wantLeft: map[kueue.ClusterQueueReference][]workload.Reference{
+				"cq-p1": {"default/p1"},
+				"cq-p2": {"default/p2"},
+			},
+		},
+		// p1 and p2 share cfg-one, so both nominate v1. Target overlap takes precedence over
+		// limits recompute, keeping NominationMapping pinned to default (so on-demand is skipped)
+		// while cq-v's exhausted limit blocks v2.
+		"preemption limits: overlapping targets keep the nominated flavor even when an earlier preemption exhausts the limit": {
+			featureGates:            limitsFeatureGates,
+			additionalClusterQueues: []kueue.ClusterQueue{cqP1, *cqP2FallbackBase.Clone().Annotation(kueuealpha.PreemptionConfigNameAnnotation, "cfg-one").Obj(), cqV},
+			additionalLocalQueues:   limitsLocalQueues,
+			objects:                 []client.Object{cfgOne.DeepCopy(), perPreempteeCQLimit.Clone().Obj()},
+			workloads: []kueue.Workload{
+				*basePreemptorP1.Clone().Obj(),
+				*basePreemptorP2.Clone().Obj(),
+				*baseV1.Clone().Obj(),
+				*baseV2.Clone().Label("group", "one").Priority(1).Obj(),
+			},
+			wantWorkloads: []kueue.Workload{
+				*wantP1Preempting.Clone().Obj(),
+				*basePreemptorP2.Clone().
+					Condition(metav1.Condition{
+						Type:               kueue.WorkloadQuotaReserved,
+						Status:             metav1.ConditionFalse,
+						Reason:             kueue.WorkloadQuotaReservedReasonWaitingForQuota,
+						Message:            fmt.Sprintf("%s, skipping flavor on-demand as it is not found in the nomination mapping for resource cpu; preemptions blocked by PreemptionLimit per-preemptee-cq (aggregation ByPreempteeClusterQueue) until %s", insufficientQuotaMsg, now.Add(60*time.Second).UTC().Format(time.RFC3339)),
+						LastTransitionTime: metav1.NewTime(now),
+					}).
+					Condition(noReservationCond).
+					ResourceRequests(oneCPURequest).
+					Obj(),
+				*wantV1Preempted.Clone().Obj(),
+				*baseV2.Clone().Label("group", "one").Priority(1).Obj(),
+			},
+			wantAssignments: map[workload.Reference]kueue.Admission{
+				"default/v1": *admCQV1,
+				"default/v2": *admCQV1,
+			},
+			wantLeft: map[kueue.ClusterQueueReference][]workload.Reference{
+				"cq-p1": {"default/p1"},
+			},
+			wantInadmissibleLeft: map[kueue.ClusterQueueReference][]workload.Reference{
+				"cq-p2": {"default/p2"},
+			},
+			wantCohortRequeueDelays: map[kueue.CohortReference]time.Duration{
+				"limits-cohort": 60 * time.Second,
+			},
+			wantPreemptionTargetRecomputations: map[string]map[string]int{
+				"cq-p2": {"skipped": 1},
+			},
+		},
+		// e0 fits on on-demand, so refill brings in refilled, which nominates v2 on default.
+		// After p1 exhausts cq-v's limit, the refill guard skips limits recompute so refilled is
+		// deferred to the next cycle rather than falling back to on-demand mid-cycle.
+		"preemption limits: refilled workload with limit-exhausted preemption targets is deferred without recomputing": {
+			enableFairSharing: true,
+			featureGates: map[featuregate.Feature]bool{
+				features.ConfigurablePreemptions:      true,
+				features.ConfigurablePreemptionLimits: true,
+				features.FairSharingRefill:            true,
+			},
+			additionalClusterQueues: []kueue.ClusterQueue{
+				cqP1,
+				*utiltestingapi.MakeClusterQueue("cq-p2").
+					Cohort("limits-cohort").
+					ResourceGroup(
+						*utiltestingapi.MakeFlavorQuotas("default").Resource(corev1.ResourceCPU, "1").Obj(),
+						*utiltestingapi.MakeFlavorQuotas("on-demand").Resource(corev1.ResourceCPU, "3").Obj(),
+					).
+					FlavorFungibility(kueue.FlavorFungibility{WhenCanBorrow: kueue.MayStopSearch, WhenCanPreempt: kueue.MayStopSearch}).
+					Annotation(kueuealpha.PreemptionConfigNameAnnotation, "cfg-two").
+					Obj(),
+				cqV,
+			},
+			additionalLocalQueues: limitsLocalQueues,
+			objects:               []client.Object{cfgOne.DeepCopy(), cfgTwo.DeepCopy(), perPreempteeCQLimit.Clone().Obj()},
+			workloads: []kueue.Workload{
+				*utiltestingapi.MakeWorkload("e0", "default").UID("e0").Queue("lq-p2").Request(corev1.ResourceCPU, "2").Creation(now.Add(-3 * time.Minute)).Obj(),
+				*basePreemptorP1.Clone().Obj(),
+				*utiltestingapi.MakeWorkload("refilled", "default").UID("refilled").Queue("lq-p2").Request(corev1.ResourceCPU, "1").Creation(now.Add(-time.Minute)).Obj(),
+				*baseV1.Clone().Obj(),
+				*baseV2.Clone().Obj(),
+			},
+			wantWorkloads: []kueue.Workload{
+				*utiltestingapi.MakeWorkload("e0", "default").UID("e0").Queue("lq-p2").Request(corev1.ResourceCPU, "2").Creation(now.Add(-3 * time.Minute)).
+					Condition(cqP2QuotaReservedCond).Condition(admittedCond).Admission(admOnDemand2).Obj(),
+				*wantP1Preempting.Clone().Obj(),
+				*utiltestingapi.MakeWorkload("refilled", "default").UID("refilled").Queue("lq-p2").Request(corev1.ResourceCPU, "1").Creation(now.Add(-time.Minute)).
+					Condition(metav1.Condition{
+						Type:               kueue.WorkloadQuotaReserved,
+						Status:             metav1.ConditionFalse,
+						Reason:             kueue.WorkloadQuotaReservedReasonWaitingForQuota,
+						Message:            "Workload was evaluated mid-cycle and is deferred to the next scheduling cycle: " + insufficientQuotaMsg,
+						LastTransitionTime: metav1.NewTime(now),
+					}).
+					Condition(noReservationCond).
+					ResourceRequests(oneCPURequest).
+					Obj(),
+				*wantV1Preempted.Clone().Obj(),
+				*baseV2.Clone().Obj(),
+			},
+			wantAssignments: map[workload.Reference]kueue.Admission{
+				"default/e0": *admOnDemand2,
+				"default/v1": *admCQV1,
+				"default/v2": *admCQV1,
+			},
+			wantLeft: map[kueue.ClusterQueueReference][]workload.Reference{
+				"cq-p1": {"default/p1"},
+				"cq-p2": {"default/refilled"},
 			},
 		},
 	}

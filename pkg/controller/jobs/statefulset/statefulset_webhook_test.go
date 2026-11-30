@@ -52,7 +52,6 @@ import (
 	testingstatefulset "sigs.k8s.io/kueue/pkg/util/testingjobs/statefulset"
 	"sigs.k8s.io/kueue/pkg/util/webhook"
 	"sigs.k8s.io/kueue/pkg/workloadslicing"
-	testutil "sigs.k8s.io/kueue/test/util"
 )
 
 var (
@@ -60,8 +59,10 @@ var (
 )
 
 func TestDefault(t *testing.T) {
+	defaultWPC := utiltestingapi.MakeWorkloadPriorityClass(constants.DefaultWorkloadPriorityClassName).PriorityValue(100).Obj()
 	testCases := map[string]struct {
 		initObjs                   []client.Object
+		oldStatefulSet             *appsv1.StatefulSet
 		statefulset                *appsv1.StatefulSet
 		manageJobsWithoutQueueName bool
 		defaultLqExist             bool
@@ -150,6 +151,76 @@ func TestDefault(t *testing.T) {
 			statefulset:    testingstatefulset.MakeStatefulSet("test-pod", "").Obj(),
 			want:           testingstatefulset.MakeStatefulSet("test-pod", "").Obj(),
 		},
+		"update of a not ready statefulset sets the default LocalQueue": {
+			defaultLqExist: true,
+			oldStatefulSet: testingstatefulset.MakeStatefulSet("test-pod", "default").Obj(),
+			statefulset:    testingstatefulset.MakeStatefulSet("test-pod", "default").Obj(),
+			want: testingstatefulset.MakeStatefulSet("test-pod", "default").
+				Queue("default").
+				PodTemplateAnnotation(podconstants.SuspendedByParentAnnotation, FrameworkName).
+				Obj(),
+		},
+		"update of a ready statefulset without the queue-name label does not set the default LocalQueue": {
+			defaultLqExist: true,
+			oldStatefulSet: testingstatefulset.MakeStatefulSet("test-pod", "default").ReadyReplicas(1).Obj(),
+			statefulset:    testingstatefulset.MakeStatefulSet("test-pod", "default").ReadyReplicas(1).Obj(),
+			want:           testingstatefulset.MakeStatefulSet("test-pod", "default").ReadyReplicas(1).Obj(),
+		},
+		"update of a ready statefulset that drops a non-default queue-name label does not set the default LocalQueue": {
+			defaultLqExist: true,
+			oldStatefulSet: testingstatefulset.MakeStatefulSet("test-pod", "default").Queue("foo").ReadyReplicas(1).Obj(),
+			statefulset:    testingstatefulset.MakeStatefulSet("test-pod", "default").ReadyReplicas(1).Obj(),
+			want:           testingstatefulset.MakeStatefulSet("test-pod", "default").ReadyReplicas(1).Obj(),
+		},
+		"update of a ready statefulset that drops the default queue-name label sets the default LocalQueue": {
+			defaultLqExist: true,
+			oldStatefulSet: testingstatefulset.MakeStatefulSet("test-pod", "default").Queue("default").ReadyReplicas(1).Obj(),
+			statefulset:    testingstatefulset.MakeStatefulSet("test-pod", "default").ReadyReplicas(1).Obj(),
+			want: testingstatefulset.MakeStatefulSet("test-pod", "default").
+				Queue("default").
+				PodTemplateAnnotation(podconstants.SuspendedByParentAnnotation, FrameworkName).
+				ReadyReplicas(1).
+				Obj(),
+		},
+		"create sets the default WorkloadPriorityClass": {
+			initObjs:    []client.Object{defaultWPC},
+			statefulset: testingstatefulset.MakeStatefulSet("test-pod", "").Obj(),
+			want: testingstatefulset.MakeStatefulSet("test-pod", "").
+				Label(constants.WorkloadPriorityClassLabel, constants.DefaultWorkloadPriorityClassName).
+				Obj(),
+		},
+		"update of a not ready statefulset sets the default WorkloadPriorityClass": {
+			initObjs:       []client.Object{defaultWPC},
+			oldStatefulSet: testingstatefulset.MakeStatefulSet("test-pod", "").Obj(),
+			statefulset:    testingstatefulset.MakeStatefulSet("test-pod", "").Obj(),
+			want: testingstatefulset.MakeStatefulSet("test-pod", "").
+				Label(constants.WorkloadPriorityClassLabel, constants.DefaultWorkloadPriorityClassName).
+				Obj(),
+		},
+		"update of a ready statefulset without the priority class label does not set the default WorkloadPriorityClass": {
+			initObjs:       []client.Object{defaultWPC},
+			oldStatefulSet: testingstatefulset.MakeStatefulSet("test-pod", "").ReadyReplicas(1).Obj(),
+			statefulset:    testingstatefulset.MakeStatefulSet("test-pod", "").ReadyReplicas(1).Obj(),
+			want:           testingstatefulset.MakeStatefulSet("test-pod", "").ReadyReplicas(1).Obj(),
+		},
+		"update that marks a ready statefulset as not ready does not set the default WorkloadPriorityClass": {
+			initObjs:       []client.Object{defaultWPC},
+			oldStatefulSet: testingstatefulset.MakeStatefulSet("test-pod", "").ReadyReplicas(1).Obj(),
+			statefulset:    testingstatefulset.MakeStatefulSet("test-pod", "").Obj(),
+			want:           testingstatefulset.MakeStatefulSet("test-pod", "").Obj(),
+		},
+		"update of a ready statefulset that drops the priority class label sets the default WorkloadPriorityClass": {
+			initObjs: []client.Object{defaultWPC},
+			oldStatefulSet: testingstatefulset.MakeStatefulSet("test-pod", "").
+				Label(constants.WorkloadPriorityClassLabel, constants.DefaultWorkloadPriorityClassName).
+				ReadyReplicas(1).
+				Obj(),
+			statefulset: testingstatefulset.MakeStatefulSet("test-pod", "").ReadyReplicas(1).Obj(),
+			want: testingstatefulset.MakeStatefulSet("test-pod", "").
+				Label(constants.WorkloadPriorityClassLabel, constants.DefaultWorkloadPriorityClassName).
+				ReadyReplicas(1).
+				Obj(),
+		},
 	}
 
 	for name, tc := range testCases {
@@ -157,6 +228,9 @@ func TestDefault(t *testing.T) {
 			integrationManager := newTestIntegrationManager(t)
 			t.Cleanup(integrationManager.EnableIntegrationsForTest(t, tc.enableIntegrations...))
 			ctx, _ := utiltesting.ContextWithLog(t)
+			if tc.oldStatefulSet != nil {
+				ctx = utiltesting.ContextWithUpdateRequest(ctx, t, tc.oldStatefulSet)
+			}
 
 			builder := utiltesting.NewClientBuilder().WithObjects(tc.initObjs...)
 			cli := builder.Build()
@@ -223,48 +297,42 @@ func TestValidateCreate(t *testing.T) {
 				Queue("queue").
 				Annotation(kueueconstants.AdmissionGatedByAnnotation, "example.com/controller").
 				Obj(),
-			wantErr:      nil,
-			featureGates: map[featuregate.Feature]bool{features.AdmissionGatedBy: true},
+			wantErr: nil,
 		},
 		"AdmissionGatedBy annotation - trailing space": {
 			sts: testingstatefulset.MakeStatefulSet("test-sts", "default").
 				Queue("queue").
 				Annotation(kueueconstants.AdmissionGatedByAnnotation, "example.com/gate ").
 				Obj(),
-			wantErr:      nil,
-			featureGates: map[featuregate.Feature]bool{features.AdmissionGatedBy: true},
+			wantErr: nil,
 		},
 		"AdmissionGatedBy annotation - space before comma": {
 			sts: testingstatefulset.MakeStatefulSet("test-sts", "default").
 				Queue("queue").
 				Annotation(kueueconstants.AdmissionGatedByAnnotation, "example.com/gate ,example.com/gate2").
 				Obj(),
-			wantErr:      nil,
-			featureGates: map[featuregate.Feature]bool{features.AdmissionGatedBy: true},
+			wantErr: nil,
 		},
 		"AdmissionGatedBy annotation - space after comma": {
 			sts: testingstatefulset.MakeStatefulSet("test-sts", "default").
 				Queue("queue").
 				Annotation(kueueconstants.AdmissionGatedByAnnotation, "example.com/gate, example.com/gate2").
 				Obj(),
-			wantErr:      nil,
-			featureGates: map[featuregate.Feature]bool{features.AdmissionGatedBy: true},
+			wantErr: nil,
 		},
 		"AdmissionGatedBy annotation - leading space": {
 			sts: testingstatefulset.MakeStatefulSet("test-sts", "default").
 				Queue("queue").
 				Annotation(kueueconstants.AdmissionGatedByAnnotation, " example.com/gate").
 				Obj(),
-			wantErr:      nil,
-			featureGates: map[featuregate.Feature]bool{features.AdmissionGatedBy: true},
+			wantErr: nil,
 		},
 		"AdmissionGatedBy annotation - multiple gates": {
 			sts: testingstatefulset.MakeStatefulSet("test-sts", "default").
 				Queue("queue").
 				Annotation(kueueconstants.AdmissionGatedByAnnotation, "example.com/a,not.example.com/b").
 				Obj(),
-			wantErr:      nil,
-			featureGates: map[featuregate.Feature]bool{features.AdmissionGatedBy: true},
+			wantErr: nil,
 		},
 		"invalid AdmissionGatedBy annotation - not in subdomain/path format": {
 			sts: testingstatefulset.MakeStatefulSet("test-sts", "default").
@@ -274,7 +342,6 @@ func TestValidateCreate(t *testing.T) {
 			wantErr: field.ErrorList{
 				field.Invalid(admissionGatedByAnnotationsPath, "this is an invalid value", "must be a domain-prefixed path (such as \"acme.io/foo\")"),
 			}.ToAggregate(),
-			featureGates: map[featuregate.Feature]bool{features.AdmissionGatedBy: true},
 		},
 		"invalid AdmissionGatedBy annotation - duplicate gates": {
 			sts: testingstatefulset.MakeStatefulSet("test-sts", "default").
@@ -284,7 +351,6 @@ func TestValidateCreate(t *testing.T) {
 			wantErr: field.ErrorList{
 				field.Invalid(admissionGatedByAnnotationsPath, "duplicates.are/invalid,duplicates.are/invalid", "duplicate gate name: duplicates.are/invalid"),
 			}.ToAggregate(),
-			featureGates: map[featuregate.Feature]bool{features.AdmissionGatedBy: true},
 		},
 		"invalid AdmissionGatedBy annotation - gate name too long": {
 			sts: testingstatefulset.MakeStatefulSet("test-sts", "default").
@@ -294,7 +360,6 @@ func TestValidateCreate(t *testing.T) {
 			wantErr: field.ErrorList{
 				field.TooLong(admissionGatedByAnnotationsPath, "", webhook.MaxGateNameLengthForAdmissionGatedBy),
 			}.ToAggregate(),
-			featureGates: map[featuregate.Feature]bool{features.AdmissionGatedBy: true},
 		},
 		"invalid AdmissionGatedBy annotation - space in path component": {
 			sts: testingstatefulset.MakeStatefulSet("test-sts", "default").
@@ -302,9 +367,8 @@ func TestValidateCreate(t *testing.T) {
 				Annotation(kueueconstants.AdmissionGatedByAnnotation, "example.com/gate name").
 				Obj(),
 			wantErr: field.ErrorList{
-				field.Invalid(admissionGatedByAnnotationsPath, "gate name", testutil.InvalidPathMessage),
+				field.Invalid(admissionGatedByAnnotationsPath, "gate name", utiltesting.InvalidPathMessage),
 			}.ToAggregate(),
-			featureGates: map[featuregate.Feature]bool{features.AdmissionGatedBy: true},
 		},
 		"invalid AdmissionGatedBy annotation - space in domain component": {
 			sts: testingstatefulset.MakeStatefulSet("test-sts", "default").
@@ -312,9 +376,8 @@ func TestValidateCreate(t *testing.T) {
 				Annotation(kueueconstants.AdmissionGatedByAnnotation, "example .com/gate").
 				Obj(),
 			wantErr: field.ErrorList{
-				field.Invalid(admissionGatedByAnnotationsPath, "example .com", testutil.InvalidRFC1123Message),
+				field.Invalid(admissionGatedByAnnotationsPath, "example .com", utiltesting.InvalidRFC1123Message),
 			}.ToAggregate(),
-			featureGates: map[featuregate.Feature]bool{features.AdmissionGatedBy: true},
 		},
 		"invalid AdmissionGatedBy annotation - multiple gates with one containing space": {
 			sts: testingstatefulset.MakeStatefulSet("test-sts", "default").
@@ -322,9 +385,8 @@ func TestValidateCreate(t *testing.T) {
 				Annotation(kueueconstants.AdmissionGatedByAnnotation, "valid.com/gate,invalid gate.com/controller").
 				Obj(),
 			wantErr: field.ErrorList{
-				field.Invalid(admissionGatedByAnnotationsPath, "invalid gate.com", testutil.InvalidRFC1123Message),
+				field.Invalid(admissionGatedByAnnotationsPath, "invalid gate.com", utiltesting.InvalidRFC1123Message),
 			}.ToAggregate(),
-			featureGates: map[featuregate.Feature]bool{features.AdmissionGatedBy: true},
 		},
 		"AdmissionGatedBy annotation with feature gate disabled - valid value": {
 			sts: testingstatefulset.MakeStatefulSet("test-sts", "default").
@@ -347,8 +409,7 @@ func TestValidateCreate(t *testing.T) {
 				Queue("queue").
 				Annotation(kueueconstants.AdmissionGatedByAnnotation, "").
 				Obj(),
-			wantErr:      nil,
-			featureGates: map[featuregate.Feature]bool{features.AdmissionGatedBy: true},
+			wantErr: nil,
 		},
 		"elastic job annotation is rejected": {
 			sts: testingstatefulset.MakeStatefulSet("test-sts", "default").
@@ -361,7 +422,6 @@ func TestValidateCreate(t *testing.T) {
 					Field: "metadata.annotations[" + workloadslicing.EnabledAnnotationKey + "]",
 				},
 			}.ToAggregate(),
-			featureGates: map[featuregate.Feature]bool{features.ElasticJobsViaWorkloadSlices: true},
 		},
 		"unconstrained topology false with required topology": {
 			sts: testingstatefulset.MakeStatefulSet("test-sts", "default").
@@ -380,7 +440,6 @@ func TestValidateCreate(t *testing.T) {
 				},
 			}.ToAggregate(),
 			featureGates: map[featuregate.Feature]bool{
-				features.TopologyAwareScheduling:             true,
 				features.TASRejectFalseUnconstrainedTopology: true,
 			},
 		},
@@ -455,6 +514,100 @@ func TestValidateUpdate(t *testing.T) {
 				Queue("test-queue").
 				Obj(),
 			newObj: testingstatefulset.MakeStatefulSet("test-sts", "test-ns").
+				Queue("test-queue-new").
+				Obj(),
+		},
+		"change in queue label with quota reserved but no ready replicas": {
+			objs: []runtime.Object{
+				utiltestingapi.MakeWorkload(GetWorkloadName("test-uid", "test-sts"), "test-ns").
+					Queue("test-queue").
+					Admission(&kueue.Admission{ClusterQueue: "cluster-queue"}).
+					Conditions(metav1.Condition{
+						Type:   kueue.WorkloadQuotaReserved,
+						Status: metav1.ConditionTrue,
+					}).
+					Obj(),
+			},
+			oldObj: testingstatefulset.MakeStatefulSet("test-sts", "test-ns").
+				UID("test-uid").
+				Queue("test-queue").
+				Obj(),
+			newObj: testingstatefulset.MakeStatefulSet("test-sts", "test-ns").
+				UID("test-uid").
+				Queue("test-queue-new").
+				Obj(),
+			wantErr: field.ErrorList{
+				&field.Error{
+					Type:  field.ErrorTypeInvalid,
+					Field: queueNameLabelPath.String(),
+				},
+			}.ToAggregate(),
+		},
+		"change in queue label with quota reserved in legacy workload when fallback enabled": {
+			featureGates: map[featuregate.Feature]bool{
+				features.DisableStatefulSetWorkloadNameFallback: false,
+			},
+			objs: []runtime.Object{
+				utiltestingapi.MakeWorkload(GetWorkloadName("", "test-sts"), "test-ns").
+					Queue("test-queue").
+					Admission(&kueue.Admission{ClusterQueue: "cluster-queue"}).
+					Conditions(metav1.Condition{
+						Type:   kueue.WorkloadQuotaReserved,
+						Status: metav1.ConditionTrue,
+					}).
+					Obj(),
+			},
+			oldObj: testingstatefulset.MakeStatefulSet("test-sts", "test-ns").
+				UID("test-uid").
+				Queue("test-queue").
+				Obj(),
+			newObj: testingstatefulset.MakeStatefulSet("test-sts", "test-ns").
+				UID("test-uid").
+				Queue("test-queue-new").
+				Obj(),
+			wantErr: field.ErrorList{
+				&field.Error{
+					Type:  field.ErrorTypeInvalid,
+					Field: queueNameLabelPath.String(),
+				},
+			}.ToAggregate(),
+		},
+		"change in queue label with quota reserved in legacy workload when fallback disabled (default)": {
+			objs: []runtime.Object{
+				utiltestingapi.MakeWorkload(GetWorkloadName("", "test-sts"), "test-ns").
+					Queue("test-queue").
+					Admission(&kueue.Admission{ClusterQueue: "cluster-queue"}).
+					Conditions(metav1.Condition{
+						Type:   kueue.WorkloadQuotaReserved,
+						Status: metav1.ConditionTrue,
+					}).
+					Obj(),
+			},
+			oldObj: testingstatefulset.MakeStatefulSet("test-sts", "test-ns").
+				UID("test-uid").
+				Queue("test-queue").
+				Obj(),
+			newObj: testingstatefulset.MakeStatefulSet("test-sts", "test-ns").
+				UID("test-uid").
+				Queue("test-queue-new").
+				Obj(),
+		},
+		"change in queue label after quota released": {
+			objs: []runtime.Object{
+				utiltestingapi.MakeWorkload(GetWorkloadName("test-uid", "test-sts"), "test-ns").
+					Queue("test-queue").
+					Conditions(metav1.Condition{
+						Type:   kueue.WorkloadQuotaReserved,
+						Status: metav1.ConditionFalse,
+					}).
+					Obj(),
+			},
+			oldObj: testingstatefulset.MakeStatefulSet("test-sts", "test-ns").
+				UID("test-uid").
+				Queue("test-queue").
+				Obj(),
+			newObj: testingstatefulset.MakeStatefulSet("test-sts", "test-ns").
+				UID("test-uid").
 				Queue("test-queue-new").
 				Obj(),
 		},
@@ -956,7 +1109,6 @@ func TestValidateUpdate(t *testing.T) {
 			wantErr: field.ErrorList{
 				field.Forbidden(admissionGatedByAnnotationsPath, "cannot add admission gate after creation"),
 			}.ToAggregate(),
-			featureGates: map[featuregate.Feature]bool{features.AdmissionGatedBy: true},
 		},
 		"allow removing AdmissionGatedBy annotation with single gate": {
 			oldObj: testingstatefulset.MakeStatefulSet("test-sts", "default").
@@ -966,8 +1118,7 @@ func TestValidateUpdate(t *testing.T) {
 			newObj: testingstatefulset.MakeStatefulSet("test-sts", "default").
 				Queue("queue").
 				Obj(),
-			wantErr:      nil,
-			featureGates: map[featuregate.Feature]bool{features.AdmissionGatedBy: true},
+			wantErr: nil,
 		},
 		"allow removing AdmissionGatedBy annotation with multiple gates": {
 			oldObj: testingstatefulset.MakeStatefulSet("test-sts", "default").
@@ -977,8 +1128,7 @@ func TestValidateUpdate(t *testing.T) {
 			newObj: testingstatefulset.MakeStatefulSet("test-sts", "default").
 				Queue("queue").
 				Obj(),
-			wantErr:      nil,
-			featureGates: map[featuregate.Feature]bool{features.AdmissionGatedBy: true},
+			wantErr: nil,
 		},
 		"allow removing one gate from AdmissionGatedBy annotation": {
 			oldObj: testingstatefulset.MakeStatefulSet("test-sts", "default").
@@ -989,8 +1139,7 @@ func TestValidateUpdate(t *testing.T) {
 				Queue("queue").
 				Annotation(kueueconstants.AdmissionGatedByAnnotation, "example.com/controller2").
 				Obj(),
-			wantErr:      nil,
-			featureGates: map[featuregate.Feature]bool{features.AdmissionGatedBy: true},
+			wantErr: nil,
 		},
 		"reject injecting new gate in AdmissionGatedBy annotation": {
 			oldObj: testingstatefulset.MakeStatefulSet("test-sts", "default").
@@ -1004,7 +1153,6 @@ func TestValidateUpdate(t *testing.T) {
 			wantErr: field.ErrorList{
 				field.Forbidden(admissionGatedByAnnotationsPath, "can only remove gates, not add new ones"),
 			}.ToAggregate(),
-			featureGates: map[featuregate.Feature]bool{features.AdmissionGatedBy: true},
 		},
 		"allow reordering gates in AdmissionGatedBy annotation": {
 			oldObj: testingstatefulset.MakeStatefulSet("test-sts", "default").
@@ -1015,8 +1163,7 @@ func TestValidateUpdate(t *testing.T) {
 				Queue("queue").
 				Annotation(kueueconstants.AdmissionGatedByAnnotation, "example.com/controller2,example.com/controller1").
 				Obj(),
-			wantErr:      nil,
-			featureGates: map[featuregate.Feature]bool{features.AdmissionGatedBy: true},
+			wantErr: nil,
 		},
 		"elastic job annotation is rejected on update": {
 			oldObj: testingstatefulset.MakeStatefulSet("test-sts", "default").
@@ -1032,7 +1179,6 @@ func TestValidateUpdate(t *testing.T) {
 					Field: "metadata.annotations[" + workloadslicing.EnabledAnnotationKey + "]",
 				},
 			}.ToAggregate(),
-			featureGates: map[featuregate.Feature]bool{features.ElasticJobsViaWorkloadSlices: true},
 		},
 		"adding conflicting TAS annotations is rejected": {
 			oldObj: testingstatefulset.MakeStatefulSet("test-sts", "test-ns").
@@ -1050,7 +1196,6 @@ func TestValidateUpdate(t *testing.T) {
 					Field: "spec.template.metadata.annotations",
 				},
 			}.ToAggregate(),
-			featureGates: map[featuregate.Feature]bool{features.TopologyAwareScheduling: true},
 		},
 		"correcting invalid TAS annotations is accepted": {
 			oldObj: testingstatefulset.MakeStatefulSet("test-sts", "test-ns").
@@ -1062,7 +1207,6 @@ func TestValidateUpdate(t *testing.T) {
 				Queue("test-queue").
 				PodTemplateAnnotation(kueue.PodSetRequiredTopologyAnnotation, "cloud.com/block").
 				Obj(),
-			featureGates: map[featuregate.Feature]bool{features.TopologyAwareScheduling: true},
 		},
 		"conflicting TAS annotations are accepted when TAS is disabled": {
 			oldObj: testingstatefulset.MakeStatefulSet("test-sts", "test-ns").

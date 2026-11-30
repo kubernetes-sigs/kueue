@@ -70,7 +70,15 @@ domain (like a given rack) by:
   of only ready (with `Ready=True` condition) and schedulable (with `.spec.unschedulable=false`) Nodes,
 - subtracting the usage coming from all other admitted TAS workloads,
 - subtracting the usage coming from all other non-TAS Pods (owned mainly by
-  DaemonSets, but also including static Pods, Deployments, etc.).
+  DaemonSets, but also including static Pods, Deployments, etc.),
+- subtracting the physical usage of bound, non-terminal TAS Pods whose
+  Workload no longer has an active TAS reservation. Pods covered by an active
+  reservation are accounted for by that reservation instead, not twice.
+
+Residual TAS Pod accounting is controlled by `TASResidualPodAccounting`, a beta
+feature enabled by default in v0.21. Disabling it restores reservation-only TAS
+accounting; non-TAS Pods continue to consume physical capacity. The feature also
+defers admission when waiting for releasing Pods can avoid additional preemption.
 
 ### Admin-facing APIs
 
@@ -159,9 +167,8 @@ Whether a PodSet without an explicit TAS annotation can use a TAS
 If **every** `ResourceFlavor` referenced across all `spec.resourceGroups` of the
 `ClusterQueue` has `.spec.topologyName` set (a TAS-only `ClusterQueue`),
 unannotated PodSets implicitly use TAS with unconstrained placement at the
-lowest topology level (using the `LeastFreeCapacity` strategy when
-`TASProfileMixed` is enabled, as opposed to `BestFit` used by `required` and
-`preferred` annotations).
+lowest topology level (using the `LeastFreeCapacity` strategy, as opposed to
+`BestFit` used by `required` and `preferred` annotations).
 
 If any `ResourceFlavor` listed in the `ClusterQueue` (even one with `0`
 `nominalQuota`) does not set `.spec.topologyName`, implicit TAS is disabled:
@@ -260,13 +267,8 @@ still-running Pods is not considered failed, no matter how long its
 amount of time, and reassigning while the Pods are alive makes the stored assignment
 diverge from where the Pods actually run.
 
-Before v0.19, a node was additionally assumed to have failed once its
-`conditions.Status.Ready` was not `True` for at least 30 seconds, regardless of Pod
-state. This fixed-time marking is deprecated: it remains available behind the
-`TASReplaceNodeDueToNotReadyOverFixedTime` feature gate (enabled by default in
-v0.17–v0.18, disabled by default and deprecated since v0.19) and is planned for
-removal. Disabling `TASReplaceNodeOnPodTermination` retains the pre-v0.14 behavior of
-marking the node after the fixed time regardless of Pod state.
+If you disable `TASReplaceNodeOnPodTermination`, the node is assumed to have failed as
+soon as its `conditions.Status.Ready` is not `True`, regardless of Pod state.
 
 Note that finding a replacement node that meets all the requirements (e.g. the same type of machine placed in the rack that Kueue had previously assigned to the workload) may not always be possible.
 If a workload is big enough to cover the whole topology domain (e.g. block or rack) it's inevitable that there will be no replacement within the same domain.
@@ -284,9 +286,26 @@ You can disable it by editing the `TASFailedNodeReplacementFailFast` feature gat
 for instructions on configuring feature gates.
 {{% /alert %}}
 
-If the `TASFailedNodeReplacementFailFast` feature gate is disabled, Kueue tries to find a replacement for a failed node until it succeeds or until the workload is evicted (for example, by `waitForPodsReady.recoveryTimeout`). To prevent Kueue from retrying indefinitely, keep the `TASFailedNodeReplacementFailFast` feature gate enabled (the default). When enabled, Kueue will only attempt to find a replacement node once. If it fails, it will not try again, and the workload will get evicted and requeued.
+With `TASFailedNodeReplacementFailFast` disabled, Kueue keeps trying to find a replacement
+until one fits or the workload is evicted, for example when `waitForPodsReady.recoveryTimeout`
+expires. With fail-fast enabled, a failed replacement attempt evicts and requeues the
+workload unless Kueue can defer the eviction as described below.
 
-When the `TASNodeReplacementDeferFailFastWhenUsefulInflightEvictions` feature gate is enabled, Kueue does not evict the workload if evictions already in progress are expected to free a suitable placement.
+##### Deferring fail-fast eviction
+
+`TASNodeReplacementDeferFailFastWhenUsefulInflightEvictions` is a beta feature enabled by
+default since v0.21. It applies when node replacement and fail-fast are enabled and
+[WaitForPodsReady](/docs/tasks/manage/setup_wait_for_pods_ready/) has a positive
+`waitForPodsReady.recoveryTimeout`. If the recovery timeout is omitted, it defaults to
+`waitForPodsReady.timeout`. Setting `recoveryTimeout: 0s` disables recovery timeout checking
+and prevents this deferral.
+
+If the initial replacement attempt fails, Kueue simulates the removal of workloads already
+marked `Evicted` that still hold quota or topology usage. If a replacement fits in the
+simulation, Kueue keeps the affected workload admitted and retries placement in subsequent
+scheduling cycles. If the simulated replacement still cannot fit, Kueue evicts and requeues
+the affected workload. The recovery timeout can still evict a workload whose Pods fail to
+become ready again.
 
 #### Replace Node on Node Taints
 {{< feature-state state="beta" for_version="v0.17" >}}
@@ -374,7 +393,10 @@ assignment while its pod is still draining the termination grace period on the
 original node — an assignment no pod can consume, blocking the newly assigned
 node's capacity for the full grace period. With the gate enabled, evicted pod-owned
 Workloads get `Requeued=False` instead: the Workload finishes with its pod, and the
-owning controller's replacement pod arrives as a new Workload.
+owning controller's replacement pod arrives as a new Workload. This applies only once
+the pod's `kueue.x-k8s.io/admission` scheduling gate has been removed. A pod that still
+carries that gate at eviction time, for example because an AdmissionCheck was still
+pending, has not been placed and is not deleted, so its Workload is requeued as usual.
 
 #### Usage Scenarios
 
@@ -391,8 +413,8 @@ Here are a few scenarios that can happen when both `TASReplaceNodeOnPodTerminati
    - A node running a pod from a TAS workload becomes `NotReady`.
    - The pods on that node are terminated.
    - Kueue immediately looks for a replacement but cannot find one.
-   - With `TASFailedNodeReplacementFailFast` enabled, Kueue will not retry.
-   - The workload immediately gets evicted and requeued (doesn't wait 30s or until `waitForPodsReady.recoveryTimeout` expires)
+   - Kueue evicts and requeues the workload immediately unless
+     [deferral applies](#deferring-fail-fast-eviction).
 
 3. **Node gets deleted**
    - Same scenarios apply as in 1. and 2.
@@ -401,8 +423,8 @@ Here are a few scenarios that can happen when both `TASReplaceNodeOnPodTerminati
    - A node running a pod from a TAS workload becomes `NotReady`.
    - The pods on that node are terminated.
    - Kueue immediately looks for a replacement but since the workload requires the whole rack, it cannot find the replacement.
-   - With `TASFailedNodeReplacementFailFast` enabled, Kueue does not retry the replacement search.
-   - The workload immediately gets evicted and requeued (doesn't wait 30s or until `waitForPodsReady.recoveryTimeout` expires)
+   - If in-flight evictions cannot free a suitable placement within the rack, Kueue
+     evicts and requeues the workload immediately.
 
 ##### Feature Gate Interaction Matrix
 
@@ -419,22 +441,15 @@ so when `TASFailedNodeReplacement` is `false` they must be `false` too; otherwis
 | :---- | :---- | :---- | :----------- |
 | `false` | `false` | `false` | **Hot swap is disabled.**<br>Workloads will not have failed nodes replaced and may get stuck. |
 | `true` | `true` | `false` | **Hot Swap**<ul><li>**Trigger**: Node is `NotReady` AND its workload pods are terminating or terminated.</li><li>**Behavior**: Retries replacement until it succeeds or the workload is evicted.</li></ul> |
-| `true` | `false` | `false` | **Hot Swap**<ul><li>**Trigger**: Node is `NotReady` for 30 seconds.</li><li>**Behavior**: Retries replacement until it succeeds or the workload is evicted.</li></ul> |
-| `true` | `true` | `true` | **Fast Hot Swap (default)**<ul><li>**Trigger**: Node is `NotReady` AND its workload pods are terminating or terminated.</li><li>**Behavior**: Attempts replacement **only once**. Evicts the workload if it fails, unless evictions already in progress are expected to free a suitable placement.</li></ul> |
-| `true` | `false` | `true` | **Fast Hot Swap**<ul><li>**Trigger**: Node is `NotReady` for 30 seconds.</li><li>**Behavior**: Attempts replacement **only once**. Evicts the workload if it fails, unless evictions already in progress are expected to free a suitable placement.</li></ul> |
+| `true` | `false` | `false` | **Hot Swap**<ul><li>**Trigger**: Node is `NotReady`.</li><li>**Behavior**: Retries replacement until it succeeds or the workload is evicted.</li></ul> |
+| `true` | `true` | `true` | **Fast Hot Swap (default)**<ul><li>**Trigger**: Node is `NotReady` AND its workload pods are terminating or terminated.</li><li>**Behavior**: Evicts the workload after a failed replacement attempt unless [deferral applies](#deferring-fail-fast-eviction).</li></ul> |
+| `true` | `false` | `true` | **Fast Hot Swap**<ul><li>**Trigger**: Node is `NotReady`.</li><li>**Behavior**: Evicts the workload after a failed replacement attempt unless [deferral applies](#deferring-fail-fast-eviction).</li></ul> |
 
-With the deprecated `TASReplaceNodeDueToNotReadyOverFixedTime` gate enabled, the
-not-ready trigger depends on `TASReplaceNodeOnPodTermination` (`RNO`):
-- `RNO` enabled: the node is treated as failed when its workload Pods are terminating
-  or terminated, or after 30 seconds of `NotReady`, whichever comes first.
-- `RNO` disabled: the node is treated as failed only after 30 seconds of `NotReady`
-  (the pre-v0.14 behavior), regardless of Pod state.
-
-With the gate disabled (the default since v0.19), Pod termination is the only
-not-ready trigger while `RNO` remains enabled (its default); disabling `RNO`
-retains the fixed-time marking. Nodes that are deleted or lack a `Ready`
-condition are treated as failed immediately in all configurations. To disable node
-replacement entirely, use the `TASFailedNodeReplacement` feature gate instead.
+While `RNO` is enabled (its default), Pod termination is the only not-ready trigger.
+When `RNO` is disabled, the node is treated as failed as soon as it is `NotReady`,
+regardless of Pod state. Nodes that are deleted or lack
+a `Ready` condition are treated as failed immediately in all configurations. To disable
+node replacement entirely, use the `TASFailedNodeReplacement` feature gate instead.
 
 {{% alert title="Note" color="primary" %}}
 `TASReplaceNodeOnNodeTaints` adds taints as an additional failure signal on top of the

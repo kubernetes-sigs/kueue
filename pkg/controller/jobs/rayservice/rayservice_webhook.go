@@ -41,9 +41,9 @@ import (
 )
 
 var (
-	headGroupSpecsPath   = field.NewPath("spec", "rayClusterSpec", "headGroupSpec")
+	headGroupSpecsPath   = field.NewPath("spec", "rayClusterConfig", "headGroupSpec")
 	headGroupMetaPath    = headGroupSpecsPath.Child("template", "metadata")
-	workerGroupSpecsPath = field.NewPath("spec", "rayClusterSpec", "workerGroupSpecs")
+	workerGroupSpecsPath = field.NewPath("spec", "rayClusterConfig", "workerGroupSpecs")
 	upgradeStrategyPath  = field.NewPath("spec", "upgradeStrategy", "type")
 )
 
@@ -64,9 +64,6 @@ func fromObject(obj runtime.Object) *RayService {
 // SetupRayServiceWebhook configures the webhook for rayv1 RayService.
 func SetupRayServiceWebhook(mgr ctrl.Manager, opts ...jobframework.Option) error {
 	options := jobframework.ProcessOptions(opts...)
-	for _, opt := range opts {
-		opt(&options)
-	}
 	wh := &RayServiceWebhook{
 		integrationManager:           options.IntegrationManager,
 		client:                       mgr.GetClient(),
@@ -105,7 +102,9 @@ func (w *RayServiceWebhook) Default(ctx context.Context, obj *rayv1.RayService) 
 	if err := w.integrationManager.ApplyDefaultForSuspend(ctx, job, w.client, w.manageJobsWithoutQueueName, w.managedJobsNamespaceSelector); err != nil {
 		return err
 	}
-	jobframework.ApplyDefaultForManagedBy(job, w.queues, w.cache, log)
+	if err := jobframework.ApplyDefaultForManagedBy(ctx, job, w.queues, w.cache, w.client, w.managedJobsNamespaceSelector, log); err != nil {
+		return err
+	}
 
 	if isAnElasticJob(obj) {
 		// Ensure that the PodSchedulingGate is present in the RayService's pod Templates for its Head and all its Workers
@@ -133,6 +132,10 @@ func (w *RayServiceWebhook) ValidateCreate(ctx context.Context, obj *rayv1.RaySe
 	if err != nil {
 		return nil, err
 	}
+	// Validated only on create so that existing elastic jobs with required or
+	// preferred topology remain updatable (e.g. by the autoscaler or Kueue) after
+	// an upgrade or after enabling ElasticJobsViaWorkloadSlicesWithTAS.
+	validationErrs = append(validationErrs, raycluster.ValidateElasticJobTopologyRequest(obj, &obj.Spec.RayClusterSpec, headGroupMetaPath, workerGroupSpecsPath)...)
 	// Validated only on create so that existing RayServices remain updatable
 	// (e.g. unsuspend or finalizer removal by Kueue) after an upgrade.
 	if w.manageJobsWithoutQueueName || jobframework.QueueName(fromObject(obj)) != "" {
@@ -155,7 +158,7 @@ func (w *RayServiceWebhook) validateCreate(ctx context.Context, job *rayv1.RaySe
 		specPath := field.NewPath("spec")
 
 		clusterSpec := &spec.RayClusterSpec
-		clusterSpecPath := specPath.Child("rayClusterSpec")
+		clusterSpecPath := specPath.Child("rayClusterConfig")
 		rayClusterSpecErrors := raycluster.ValidateCreate(job, clusterSpec, clusterSpecPath)
 		allErrors = append(allErrors, rayClusterSpecErrors...)
 		if len(rayClusterSpecErrors) > 0 {

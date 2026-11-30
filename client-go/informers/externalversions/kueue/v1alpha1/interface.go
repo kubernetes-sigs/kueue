@@ -24,12 +24,18 @@ import (
 
 // Interface provides access to all the informers in this group version.
 type Interface interface {
+	// CapacityBufferConfigs returns a CapacityBufferConfigInformer.
+	CapacityBufferConfigs() TypedCapacityBufferConfigInformer
 	// CapacityProviders returns a CapacityProviderInformer.
 	CapacityProviders() TypedCapacityProviderInformer
 	// DynamicQuotaOrchestrators returns a DynamicQuotaOrchestratorInformer.
 	DynamicQuotaOrchestrators() TypedDynamicQuotaOrchestratorInformer
+	// MultiKueueCapacityProviderConfigs returns a MultiKueueCapacityProviderConfigInformer.
+	MultiKueueCapacityProviderConfigs() TypedMultiKueueCapacityProviderConfigInformer
 	// PreemptionConfigs returns a PreemptionConfigInformer.
 	PreemptionConfigs() TypedPreemptionConfigInformer
+	// PreemptionLimits returns a PreemptionLimitInformer.
+	PreemptionLimits() TypedPreemptionLimitInformer
 }
 
 type version struct {
@@ -43,6 +49,11 @@ func New(f internalinterfaces.SharedInformerFactory, namespace string, tweakList
 	return &version{factory: f, namespace: namespace, tweakListOptions: tweakListOptions}
 }
 
+// CapacityBufferConfigs returns a TypedCapacityBufferConfigInformer.
+func (v *version) CapacityBufferConfigs() TypedCapacityBufferConfigInformer {
+	return &capacityBufferConfigInformer{factory: v.factory, tweakListOptions: v.tweakListOptions}
+}
+
 // CapacityProviders returns a TypedCapacityProviderInformer.
 func (v *version) CapacityProviders() TypedCapacityProviderInformer {
 	return &capacityProviderInformer{factory: v.factory, tweakListOptions: v.tweakListOptions}
@@ -53,7 +64,17 @@ func (v *version) DynamicQuotaOrchestrators() TypedDynamicQuotaOrchestratorInfor
 	return &dynamicQuotaOrchestratorInformer{factory: v.factory, tweakListOptions: v.tweakListOptions}
 }
 
+// MultiKueueCapacityProviderConfigs returns a TypedMultiKueueCapacityProviderConfigInformer.
+func (v *version) MultiKueueCapacityProviderConfigs() TypedMultiKueueCapacityProviderConfigInformer {
+	return &multiKueueCapacityProviderConfigInformer{factory: v.factory, tweakListOptions: v.tweakListOptions}
+}
+
 // PreemptionConfigs returns a TypedPreemptionConfigInformer.
 func (v *version) PreemptionConfigs() TypedPreemptionConfigInformer {
 	return &preemptionConfigInformer{factory: v.factory, tweakListOptions: v.tweakListOptions}
+}
+
+// PreemptionLimits returns a TypedPreemptionLimitInformer.
+func (v *version) PreemptionLimits() TypedPreemptionLimitInformer {
+	return &preemptionLimitInformer{factory: v.factory, tweakListOptions: v.tweakListOptions}
 }

@@ -153,3 +153,99 @@ kind: Issuer
 name: '{{ include "kueue.fullname" . }}-selfsigned-issuer'
 {{- end }}
 {{- end }}
+
+{{/*
+Apply structured manager configuration to the defaults in place.
+Maps merge recursively, lists and scalars replace, and null removes a key.
+*/}}
+{{- define "kueue.mergeManagerConfig" -}}
+{{- range $key, $value := .source }}
+{{- if eq $value nil }}
+{{- $_ := unset $.target $key }}
+{{- else if kindIs "map" $value }}
+{{- if not (kindIs "map" (get $.target $key)) }}
+{{- $_ := set $.target $key (dict) }}
+{{- end }}
+{{- $_ := include "kueue.mergeManagerConfig" (dict "target" (get $.target $key) "source" $value) }}
+{{- else }}
+{{- $_ := set $.target $key (deepCopy $value) }}
+{{- end }}
+{{- end }}
+{{- end }}
+
+{{/*
+Select the manager configuration input: "yaml", "structured" or "defaults".
+An explicit mode selects the input. Otherwise, a supplied YAML string takes
+precedence, including an empty string; structured overrides apply when YAML is
+absent. Null inputs are treated as absent. The installation notes use the same
+selection.
+*/}}
+{{- define "kueue.managerConfigSource" -}}
+{{- $values := dict }}
+{{- if hasKey .Values "managerConfig" }}
+{{- $values = .Values.managerConfig }}
+{{- end }}
+{{- if not (kindIs "map" $values) }}
+{{- fail "managerConfig must be a map" }}
+{{- end }}
+{{- $mode := default "" $values.mode }}
+{{- if and (ne $mode "structured") (ne $values.controllerManagerConfigYaml nil) }}yaml
+{{- else if and (ne $mode "yaml") (ne $values.structuredOverrides nil) }}structured
+{{- else }}defaults
+{{- end }}
+{{- end }}
+
+{{/*
+Resolve manager configuration once for every consumer.
+*/}}
+{{- define "kueue.managerConfig" -}}
+{{- $source := include "kueue.managerConfigSource" . | trim }}
+{{- $values := .Values.managerConfig | default dict }}
+{{- if eq $source "yaml" }}
+{{- $values.controllerManagerConfigYaml | fromYaml | toYaml }}
+{{- else }}
+{{- if ne $values.structuredOverrides nil }}
+{{- if not (kindIs "map" $values.structuredOverrides) }}
+{{- fail "managerConfig.structuredOverrides must be a map" }}
+{{- end }}
+{{- end }}
+{{- $config := include "kueue.managerConfigDefaults" . | fromYaml }}
+{{- if eq $source "structured" }}
+{{- $_ := include "kueue.mergeManagerConfig" (dict "target" $config "source" $values.structuredOverrides) }}
+{{- end }}
+{{- toYaml $config }}
+{{- end }}
+{{- end }}
+
+{{/* ControllerManager ingress ports follow its configuration rather than chart defaults. */}}
+{{- define "kueue.networkPolicy.managerIngress" -}}
+{{- $config := include "kueue.managerConfig" . | fromYaml -}}
+{{- $metricsAddress := get (get $config "metrics" | default dict) "bindAddress" | default ":8443" -}}
+{{- $healthAddress := get (get $config "health" | default dict) "healthProbeBindAddress" | default ":8081" -}}
+{{- $webhookPort := get (get $config "webhook" | default dict) "port" | default 9443 | int -}}
+{{- $visibility := get $config "visibilityServer" | default dict -}}
+{{- $visibilityPort := 8082 -}}
+{{- if and (hasKey $visibility "bindPort") (ne $visibility.bindPort nil) -}}
+{{- $visibilityPort = int $visibility.bindPort -}}
+{{- end -}}
+{{- with .Values.networkPolicy.extraIngress }}
+{{ toYaml . }}
+{{- end }}
+- ports:
+{{- if gt $webhookPort 0 }}
+    - protocol: TCP
+      port: {{ $webhookPort }}
+{{- end }}
+    - protocol: TCP
+      port: {{ $visibilityPort }}
+{{- if ne $metricsAddress "0" }}
+- ports:
+    - protocol: TCP
+      port: {{ last (splitList ":" $metricsAddress) | int }}
+{{- end }}
+{{- if ne $healthAddress "0" }}
+- ports:
+    - protocol: TCP
+      port: {{ last (splitList ":" $healthAddress) | int }}
+{{- end }}
+{{- end }}

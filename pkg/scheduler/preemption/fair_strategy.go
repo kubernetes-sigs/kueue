@@ -17,23 +17,47 @@ limitations under the License.
 package preemption
 
 import (
+	"cmp"
 	"context"
+	"fmt"
 	"iter"
 	"slices"
 
 	"github.com/go-logr/logr"
+	"k8s.io/apimachinery/pkg/util/sets"
 	"k8s.io/klog/v2"
 	"sigs.k8s.io/controller-runtime/pkg/log"
 
 	kueue "sigs.k8s.io/kueue/apis/kueue/v1beta2"
 	schdcache "sigs.k8s.io/kueue/pkg/cache/scheduler"
 	"sigs.k8s.io/kueue/pkg/features"
-	"sigs.k8s.io/kueue/pkg/scheduler/preemption/common"
+	"sigs.k8s.io/kueue/pkg/resources"
 	"sigs.k8s.io/kueue/pkg/scheduler/preemption/fairsharing"
+	"sigs.k8s.io/kueue/pkg/scheduler/preemption/policy"
 	"sigs.k8s.io/kueue/pkg/util/logging"
+	utilslices "sigs.k8s.io/kueue/pkg/util/slices"
 	"sigs.k8s.io/kueue/pkg/workload"
 )
 
+// fairPreemptionStrategy finds workloads to preempt using fair sharing rules.
+//
+// While picking candidates, it adds the incoming workload's usage to the
+// preemptor queue so share comparisons reflect the state after admission. It
+// temporarily removes this usage each time it yields a candidate so the caller
+// can test if the workload fits.
+//
+// It yields candidates in up to three steps:
+//  1. First fair sharing rule (usually LessThanOrEqualToFinalShare). If an own
+//     workload is evicted and lowers the preemptor's share, this step can run
+//     again when FairSharingReevaluatePreemptionCandidates is enabled.
+//  2. Second fair sharing rule (LessThanInitialShare), if configured, for
+//     candidates skipped in step 1.
+//  3. Configurable preemption rules, if enabled.
+//
+// The returned strategy provides a validate function. Callers can use it to
+// verify that a proposed set of preemption targets still satisfies at least one
+// fair sharing rule against the snapshot state.
+// With FairSharingPreemptWithinClusterQueueFallback, a rejected plan that fits is retried with the same search over the preemptor ClusterQueue's own candidates.
 func fairPreemptionStrategy(
 	ctx context.Context,
 	preemptor *Preemptor,
@@ -47,7 +71,14 @@ func fairPreemptionStrategy(
 	if noCandidates(preemptionCtx, candidateWls) {
 		return func(yieldStrategy func(PreemptionStrategy) bool) {}
 	}
-	slices.SortFunc(candidateWls, preemptor.candidatesOrdering(log, preemptionCtx.preemptorCQ.Name))
+	// With AdmissionFairSharing, candidatesOrdering compares LocalQueue usage
+	// only between Workloads of the same ClusterQueue, so it can't order
+	// candidates from different ClusterQueues consistently. Only the order
+	// within each ClusterQueue matters here, so group them by ClusterQueue.
+	candidatesOrdering := preemptor.candidatesOrdering(log, preemptionCtx.preemptorCQ.Name)
+	slices.SortFunc(candidateWls, func(a, b *workload.Info) int {
+		return cmp.Or(cmp.Compare(a.ClusterQueue, b.ClusterQueue), candidatesOrdering(a, b))
+	})
 	if logV := log.V(5); logV.Enabled() {
 		logV.Info(
 			"Simulating fair preemption",
@@ -60,8 +91,7 @@ func fairPreemptionStrategy(
 		)
 	}
 
-	candidatesIter := func(yieldCandidate func(*Target) bool) {
-		var cont bool
+	iterateCandidates := func(candidateWls []*workload.Info, yieldCandidate func(*Target) bool) {
 		targetsInPreemptorCQ := false
 
 		yieldedCandidates := make([]*Target, 0)
@@ -81,7 +111,7 @@ func fairPreemptionStrategy(
 
 		revertSimulation := preemptionCtx.preemptorCQ.SimulateUsageAddition(preemptionCtx.workloadUsage)
 
-		candidateWls, cont = iterateWithFirstFsStrategy(log, preemptionCtx, candidateWls, fsStrategies[0], func(t *Target) bool {
+		retryCandidates, cont := iterateWithFirstFsStrategy(log, preemptionCtx, candidateWls, fsStrategies[0], func(t *Target) bool {
 			if t.WorkloadInfo.ClusterQueue == preemptionCtx.preemptorCQ.Name {
 				targetsInPreemptorCQ = true
 			}
@@ -95,7 +125,7 @@ func fairPreemptionStrategy(
 			// succeed now.
 			// No need to run the strategy a third time as first run already iterated
 			// though whole tree and removed all the preemptor's workloads.
-			candidateWls, cont = iterateWithFirstFsStrategy(log, preemptionCtx, candidateWls, fsStrategies[0], yieldWithoutSimulatedUsage)
+			retryCandidates, cont = iterateWithFirstFsStrategy(log, preemptionCtx, retryCandidates, fsStrategies[0], yieldWithoutSimulatedUsage)
 		}
 
 		if cont && len(fsStrategies) > 1 {
@@ -103,9 +133,9 @@ func fairPreemptionStrategy(
 				logV.Info("First fair sharing strategy failed, trying second strategy",
 					"preemptingWorkload", klog.KObj(preemptionCtx.preemptor.Obj),
 					"targets", logging.GetObjectReferences(yieldedCandidates),
-					"retryCandidates", workload.References(candidateWls))
+					"retryCandidates", workload.References(retryCandidates))
 			}
-			cont = iterateWithSecondFsStrategy(log, preemptionCtx, candidateWls, yieldWithoutSimulatedUsage)
+			cont = iterateWithSecondFsStrategy(log, preemptionCtx, retryCandidates, yieldWithoutSimulatedUsage)
 		}
 
 		revertSimulation()
@@ -113,7 +143,6 @@ func fairPreemptionStrategy(
 		if cont && features.Enabled(features.ConfigurablePreemptions) {
 			interrupted := preemptionCtx.configurableEvaluator.FindCandidates(
 				preemptionCtx.snapshot,
-				&preemptionCtx.preemptor,
 				preemptionCtx.frsNeedPreemption,
 				func() bool { return workloadQuotaFits(preemptionCtx, allowBorrowing) },
 				yieldAndRecord,
@@ -128,9 +157,122 @@ func fairPreemptionStrategy(
 		}
 	}
 
-	return func(yieldStrategy func(PreemptionStrategy) bool) {
-		yieldStrategy(PreemptionStrategy{candidatesIter, allowBorrowing, preemptionCtx})
+	candidatesFor := func(wls []*workload.Info) iter.Seq[*Target] {
+		return func(yield func(*Target) bool) { iterateCandidates(wls, yield) }
 	}
+	return func(yieldStrategy func(PreemptionStrategy) bool) {
+		// The fallback below can still admit the preemptor, so remember the rejection.
+		var fairTargetsRejected bool
+		verify := withVerify(func(targets []*Target) (bool, string) {
+			valid, reason := verifyFairSharingTargets(preemptionCtx, targets, fsStrategies)
+			if !valid {
+				fairTargetsRejected = true
+			}
+			return valid, reason
+		})
+		if !yieldStrategy(newPreemptionStrategy(candidatesFor(candidateWls), allowBorrowing, preemptionCtx, verify)) {
+			return
+		}
+		if !features.Enabled(features.FairSharingPreemptWithinClusterQueueFallback) || !fairTargetsRejected {
+			return
+		}
+		ownCandidates := utilslices.Pick(candidateWls, func(wl **workload.Info) bool {
+			return (*wl).ClusterQueue == preemptionCtx.preemptorCQ.Name
+		})
+		if len(ownCandidates) == 0 {
+			if logV := log.V(4); logV.Enabled() {
+				logV.Info("Skipping within-ClusterQueue preemption fallback, no candidates in the ClusterQueue",
+					"preemptingWorkload", klog.KObj(preemptionCtx.preemptor.Obj))
+			}
+			return
+		}
+		// Evicting all of them frees the most quota, so if that is not enough, no subset is.
+		revert := preemptionCtx.snapshot.SimulateWorkloadUsageRemoval(ownCandidates)
+		fits := workloadQuotaFits(preemptionCtx, allowBorrowing)
+		revert()
+		if !fits {
+			return
+		}
+		if logV := log.V(4); logV.Enabled() {
+			logV.Info("Attempting within-ClusterQueue preemption fallback",
+				"preemptingWorkload", klog.KObj(preemptionCtx.preemptor.Obj),
+				"candidates", workload.References(ownCandidates))
+		}
+		// The fallback is the same search, with the same check, over the preemptor's own candidates.
+		yieldStrategy(newPreemptionStrategy(candidatesFor(ownCandidates), allowBorrowing, preemptionCtx, verify))
+	}
+}
+
+// verifyFairSharingTargets checks that every cross-ClusterQueue target in targets
+// still satisfies at least one configured FairSharing strategy when evaluated
+// against the final post-fill-back state (incoming workload admitted, all
+// surviving targets removed).
+//
+// During candidate selection, preempting an intra-CQ workload lowers the
+// preemptor's simulated DominantResourceShare, which can make a cross-CQ
+// target appear fair. If fillBackWorkloads later restores that intra-CQ workload
+// (or if it is immediately re-admitted in the next scheduling cycle), the
+// preemptor's actual post-preemption share is higher than the share used to
+// justify the cross-CQ preemption, causing a preemption loop between queues (#14543).
+func verifyFairSharingTargets(preemptionCtx *preemptionCtx, targets []*Target, fsStrategies []fairsharing.Strategy) (bool, string) {
+	if !features.Enabled(features.FairSharingVerifyFinalTargets) {
+		return true, ""
+	}
+
+	revertSimulation := preemptionCtx.preemptorCQ.SimulateUsageAddition(preemptionCtx.workloadUsage)
+	defer revertSimulation()
+
+	var requestedFrs sets.Set[resources.FlavorResource]
+	if features.Enabled(features.FairSharingPreemptWithinNominal) {
+		requestedFrs = requestedFlavorResources(preemptionCtx)
+	}
+
+	for _, t := range targets {
+		if passed, reason := verifyFairSharingTarget(preemptionCtx, t, fsStrategies, requestedFrs); !passed {
+			return false, reason
+		}
+	}
+	return true, ""
+}
+
+// verifyFairSharingTarget checks if evicting target t from its ClusterQueue is justified under
+// at least one of the configured fair sharing strategies in the final state.
+// It computes the preemptor's final share, the target queue's final share (TargetNew),
+// and temporarily simulates restoring t's usage to compute TargetOld.
+func verifyFairSharingTarget(
+	preemptionCtx *preemptionCtx,
+	t *Target,
+	strategies []fairsharing.Strategy,
+	requestedFrs sets.Set[resources.FlavorResource],
+) (bool, string) {
+	if t.Reason == kueue.InClusterQueueReason ||
+		t.Reason == kueue.ConfigurablePreemptionReason ||
+		(t.Reason == kueue.InCohortReclamationReason && requestedFrs != nil &&
+			fairsharing.PreemptorWithinNominal(preemptionCtx.preemptorCQ, t.WorkloadCq, requestedFrs)) {
+		return true, ""
+	}
+
+	preemptorNode, targetNode := fairsharing.AlmostLCAs(preemptionCtx.preemptorCQ, t.WorkloadCq)
+	preemptorShare := fairsharing.PreemptorNewShare(preemptorNode.DominantResourceShare())
+	newShare := fairsharing.TargetNewShare(targetNode.DominantResourceShare())
+
+	revert := t.WorkloadCq.SimulateUsageAddition(t.PreemptedUsage())
+	oldShare := fairsharing.TargetOldShare(targetNode.DominantResourceShare())
+	revert()
+
+	for _, strategy := range strategies {
+		if strategy(preemptorShare, oldShare, newShare) {
+			return true, ""
+		}
+	}
+
+	reason := fmt.Sprintf("target %s in %s violates fair sharing (preemptorShare=%s, targetOldShare=%s, targetNewShare=%s)",
+		klog.KObj(t.WorkloadInfo.Obj),
+		klog.KRef("", string(t.WorkloadCq.Name)),
+		schdcache.DRS(preemptorShare).PreciseWeightedShareSerialized(),
+		schdcache.DRS(oldShare).PreciseWeightedShareSerialized(),
+		schdcache.DRS(newShare).PreciseWeightedShareSerialized())
+	return false, reason
 }
 
 func noCandidates(preemptionCtx *preemptionCtx, candidates []*workload.Info) bool {
@@ -153,16 +295,12 @@ func iterateWithFirstFsStrategy(
 	fsStrategy fairsharing.Strategy,
 	yield func(*Target) bool,
 ) (retryCandidates []*workload.Info, cont bool) {
-	yield = common.YieldFromSnapshot(preemptionCtx.snapshot, yield)
-	ordering := fairsharing.MakeClusterQueueOrdering(preemptionCtx.preemptorCQ, candidates, log, preemptionCtx.clock)
-	// If the preemptor CQ stays within nominal quota for the contested
-	// resources (including the incoming workload, already simulated),
-	// preemption is allowed regardless of DRS (nominal entitlement).
-	// When true, all cross-CQ candidates are preempted unconditionally
-	// (bypassing the strategy check), so no retryCandidates are produced
-	// and iterateWithSecondFsStrategy has nothing to do.
-	preemptorWithinNominal := features.Enabled(features.FairSharingPreemptWithinNominal) &&
-		queueWithinNominalInResourcesNeedingPreemption(preemptionCtx)
+	yield = policy.YieldFromSnapshot(preemptionCtx.snapshot, yield)
+	ordering := fairsharing.MakeClusterQueueOrdering(preemptionCtx.preemptorCQ, candidates, preemptionCtx.frsNeedPreemption, log, preemptionCtx.clock)
+	var requestedFrs sets.Set[resources.FlavorResource]
+	if features.Enabled(features.FairSharingPreemptWithinNominal) {
+		requestedFrs = requestedFlavorResources(preemptionCtx)
+	}
 	for candCQ := range ordering.Iter() {
 		if candCQ.InClusterQueuePreemption() {
 			candWl := candCQ.PopWorkload()
@@ -172,7 +310,8 @@ func iterateWithFirstFsStrategy(
 			continue
 		}
 
-		if preemptorWithinNominal {
+		// A nominal claim at the preemptor's AlmostLCA with the target bypasses DRS.
+		if requestedFrs != nil && candCQ.PreemptorWithinNominal(requestedFrs) {
 			candWl := candCQ.PopWorkload()
 			if !yield(&Target{WorkloadInfo: candWl, Reason: kueue.InCohortReclamationReason, WorkloadCq: candCQ.GetTargetCq()}) {
 				return
@@ -200,7 +339,7 @@ func iterateWithFirstFsStrategy(
 		strategyLog := newFsStrategyLog(log, candCQ, preemptorNewShare, targetOldShare)
 		for candCQ.HasWorkload() {
 			candWl := candCQ.PopWorkload()
-			targetNewShare := candCQ.ComputeTargetShareAfterRemoval(candWl)
+			targetNewShare := candCQ.ComputeTargetShareAfterRemoval(candWl.Usage())
 			passed := fsStrategy(preemptorNewShare, targetOldShare, targetNewShare)
 			strategyLog.record(candWl, targetNewShare, passed)
 			if passed {
@@ -219,7 +358,7 @@ func iterateWithFirstFsStrategy(
 	return retryCandidates, true
 }
 
-// iterateWithSecondFsStrategy erturns preemption candidates in an order
+// iterateWithSecondFsStrategy returns preemption candidates in an order
 // based on the Fair Sharing Rule S2-b.
 func iterateWithSecondFsStrategy(
 	log logr.Logger,
@@ -227,12 +366,12 @@ func iterateWithSecondFsStrategy(
 	retryCandidates []*workload.Info,
 	yield func(*Target) bool,
 ) bool {
-	yield = common.YieldFromSnapshot(preemptionCtx.snapshot, yield)
-	ordering := fairsharing.MakeClusterQueueOrdering(preemptionCtx.preemptorCQ, retryCandidates, log, preemptionCtx.clock)
+	yield = policy.YieldFromSnapshot(preemptionCtx.snapshot, yield)
+	ordering := fairsharing.MakeClusterQueueOrdering(preemptionCtx.preemptorCQ, retryCandidates, preemptionCtx.frsNeedPreemption, log, preemptionCtx.clock)
 	for candCQ := range ordering.Iter() {
 		preemptorNewShare, targetOldShare := candCQ.ComputeShares()
 		passed := fairsharing.LessThanInitialShare(preemptorNewShare, targetOldShare, fairsharing.TargetNewShare{})
-		// The criteria doesn't depend on the preempted workload, so just preempt the first candidate.
+		// Rule S2-b uses the current shares of the two queues.
 		candWl := candCQ.PopWorkload()
 		if logV := log.V(4); logV.Enabled() {
 			logV.Info("Evaluating FairSharing strategy",
@@ -248,9 +387,17 @@ func iterateWithSecondFsStrategy(
 			if !yield(&Target{WorkloadInfo: candWl, Reason: kueue.InCohortFairSharingReason, WorkloadCq: candCQ.GetTargetCq()}) {
 				return false
 			}
+			// In the shrink pass the candidate is not evicted: it shrinks, or stays
+			// as it is if it cannot shrink. Its ClusterQueue may still be above the
+			// preemptor then, so choose the ClusterQueue again, with the shares as
+			// they are now. PopWorkload took the candidate off the list, so the
+			// loop makes progress.
+			if preemptionCtx.shrinkingPlan != nil {
+				continue
+			}
 		}
-		// There doesn't seem to be an scenario where
-		// it's possible to apply rule S2-b more than once in a CQ.
+		// The whole-eviction search offers at most one candidate of a
+		// ClusterQueue with this rule.
 		ordering.DropQueue(candCQ)
 	}
 	return true

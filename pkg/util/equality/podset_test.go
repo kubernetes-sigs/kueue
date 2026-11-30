@@ -19,11 +19,13 @@ package equality
 import (
 	"testing"
 
+	"github.com/google/go-cmp/cmp"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
-	"k8s.io/utils/ptr"
+	corev1defaults "k8s.io/kubernetes/pkg/apis/core/v1"
 
 	kueue "sigs.k8s.io/kueue/apis/kueue/v1beta2"
+	utiltesting "sigs.k8s.io/kueue/pkg/util/testing"
 	utiltestingapi "sigs.k8s.io/kueue/pkg/util/testing/v1beta2"
 )
 
@@ -45,11 +47,13 @@ func TestComparePodTemplate(t *testing.T) {
 		}},
 		NodeSelector: map[string]string{"f1l1": "v1"},
 	}
+	basePodSet := utiltestingapi.MakePodSet(kueue.NewPodSetReference("pod"), 1).PodSpec(base)
 
 	cases := map[string]struct {
-		a    corev1.PodSpec
-		b    corev1.PodSpec
-		want bool
+		a       corev1.PodSpec
+		b       corev1.PodSpec
+		options []ComparePodSetsOption
+		want    bool
 	}{
 		"identical": {
 			a:    *base.DeepCopy(),
@@ -65,7 +69,7 @@ func TestComparePodTemplate(t *testing.T) {
 				ps.RestartPolicy = corev1.RestartPolicyAlways
 				ps.DNSPolicy = corev1.DNSClusterFirst
 				ps.SchedulerName = "default-scheduler"
-				ps.TerminationGracePeriodSeconds = ptr.To[int64](30)
+				ps.TerminationGracePeriodSeconds = new(int64(30))
 				ps.SecurityContext = &corev1.PodSecurityContext{}
 				return ps
 			}(),
@@ -95,12 +99,126 @@ func TestComparePodTemplate(t *testing.T) {
 			b:    *base.DeepCopy(),
 			want: false,
 		},
+		"different runtime classes": {
+			a:    basePodSet.Clone().RuntimeClass("kata").Obj().Template.Spec,
+			b:    basePodSet.Clone().RuntimeClass("runc").Obj().Template.Spec,
+			want: false,
+		},
+		"runtime class on one side": {
+			a:    basePodSet.Clone().RuntimeClass("kata").Obj().Template.Spec,
+			b:    *base.DeepCopy(),
+			want: false,
+		},
+		"runtime class mismatch ignored for a running workload": {
+			a:       basePodSet.Clone().RuntimeClass("kata").Obj().Template.Spec,
+			b:       *base.DeepCopy(),
+			options: []ComparePodSetsOption{WithIgnoreRuntimeClassName()},
+			want:    true,
+		},
+		"same runtime class": {
+			a:    basePodSet.Clone().RuntimeClass("kata").Obj().Template.Spec,
+			b:    basePodSet.Clone().RuntimeClass("kata").Obj().Template.Spec,
+			want: true,
+		},
 	}
 
 	for name, tc := range cases {
 		t.Run(name, func(t *testing.T) {
-			if got := ComparePodTemplate(&tc.a, &tc.b); got != tc.want {
+			if got := ComparePodTemplate(&tc.a, &tc.b, tc.options...); got != tc.want {
 				t.Errorf("ComparePodTemplate() = %v, want %v", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestCompareProvisioningPodTemplates(t *testing.T) {
+	baseTemplate := func() *utiltesting.PodTemplateWrapper {
+		return utiltesting.MakePodTemplate("pt", "ns").
+			Containers(corev1.Container{
+				Name:  "c",
+				Image: "example.com/app",
+				Resources: corev1.ResourceRequirements{
+					Requests: corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("1")},
+				},
+			}).
+			NodeSelector("pool", "gpu").
+			RequiredDuringSchedulingIgnoredDuringExecution([]corev1.NodeSelectorTerm{{
+				MatchExpressions: []corev1.NodeSelectorRequirement{{
+					Key:      "zone",
+					Operator: corev1.NodeSelectorOpIn,
+					Values:   []string{"us-east-1a"},
+				}},
+			}})
+	}
+	defaulted := func(pt *corev1.PodTemplate) *corev1.PodTemplate {
+		out := pt.DeepCopy()
+		corev1defaults.SetObjectDefaults_PodTemplate(out)
+		return out
+	}
+
+	cases := map[string]struct {
+		existing *corev1.PodTemplate
+		desired  *corev1.PodTemplate
+		want     bool
+	}{
+		"identical": {
+			existing: baseTemplate().Obj(),
+			desired:  baseTemplate().Obj(),
+			want:     true,
+		},
+		"existing has API defaults": {
+			existing: defaulted(baseTemplate().Obj()),
+			desired:  baseTemplate().Obj(),
+			want:     true,
+		},
+		"explicit ImagePullPolicy differs from API default": {
+			existing: func() *corev1.PodTemplate {
+				pt := defaulted(baseTemplate().Obj())
+				pt.Template.Spec.Containers[0].ImagePullPolicy = corev1.PullNever
+				return pt
+			}(),
+			desired: baseTemplate().Obj(),
+			want:    false,
+		},
+		"different container requests": {
+			existing: defaulted(baseTemplate().Obj()),
+			desired: baseTemplate().Containers(corev1.Container{
+				Name:  "c",
+				Image: "example.com/app",
+				Resources: corev1.ResourceRequirements{
+					Requests: corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("2")},
+				},
+			}).Obj(),
+			want: false,
+		},
+		"different NodeSelector": {
+			existing: defaulted(baseTemplate().Obj()),
+			desired:  baseTemplate().NodeSelector("pool", "cpu").Obj(),
+			want:     false,
+		},
+		"different Affinity": {
+			existing: defaulted(baseTemplate().Obj()),
+			desired: func() *corev1.PodTemplate {
+				pt := baseTemplate().Obj()
+				pt.Template.Spec.Affinity = nil
+				return pt
+			}(),
+			want: false,
+		},
+	}
+
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			existingOrig := tc.existing.DeepCopy()
+			desiredOrig := tc.desired.DeepCopy()
+			if got := CompareProvisioningPodTemplates(tc.existing, tc.desired); got != tc.want {
+				t.Errorf("CompareProvisioningPodTemplates() = %v, want %v", got, tc.want)
+			}
+			if diff := cmp.Diff(existingOrig, tc.existing); diff != "" {
+				t.Errorf("CompareProvisioningPodTemplates() mutated existing (-want/+got):\n%s", diff)
+			}
+			if diff := cmp.Diff(desiredOrig, tc.desired); diff != "" {
+				t.Errorf("CompareProvisioningPodTemplates() mutated desired (-want/+got):\n%s", diff)
 			}
 		})
 	}
@@ -108,11 +226,13 @@ func TestComparePodTemplate(t *testing.T) {
 
 func TestComparePodSetSlices(t *testing.T) {
 	cases := map[string]struct {
-		a                     []kueue.PodSet
-		b                     []kueue.PodSet
-		ignoreTolerations     bool
-		ignoreTopologyRequest bool
-		wantEquivalent        bool
+		a                         []kueue.PodSet
+		b                         []kueue.PodSet
+		ignoreTolerations         bool
+		ignoreTopologyRequest     bool
+		ignoreTopologyIndexLabels bool
+		ignoreContainerImages     bool
+		wantEquivalent            bool
 	}{
 		"different name": {
 			a:              []kueue.PodSet{*utiltestingapi.MakePodSet("ps", 10).SetMinimumCount(5).Obj()},
@@ -309,6 +429,88 @@ func TestComparePodSetSlices(t *testing.T) {
 			},
 			wantEquivalent: true,
 		},
+		"ignore topology index labels: missing pod index label, subgroup index label, and subgroup count": {
+			a: []kueue.PodSet{*utiltestingapi.MakePodSet("ps", 10).
+				RequiredTopologyRequest(corev1.LabelHostname).
+				PodIndexLabel(new("index")).
+				SubGroupIndexLabel(new("subgroup")).
+				SubGroupCount(new(int32(2))).
+				Obj()},
+			b: []kueue.PodSet{*utiltestingapi.MakePodSet("ps", 10).
+				RequiredTopologyRequest(corev1.LabelHostname).
+				Obj()},
+			ignoreTopologyIndexLabels: true,
+			wantEquivalent:            true,
+		},
+		"ignore topology index labels disabled: different pod index label": {
+			a: []kueue.PodSet{*utiltestingapi.MakePodSet("ps", 10).
+				RequiredTopologyRequest(corev1.LabelHostname).
+				PodIndexLabel(new("index")).
+				SubGroupCount(new(int32(2))).
+				Obj()},
+			b: []kueue.PodSet{*utiltestingapi.MakePodSet("ps", 10).
+				RequiredTopologyRequest(corev1.LabelHostname).
+				Obj()},
+			ignoreTopologyIndexLabels: false,
+			wantEquivalent:            false,
+		},
+		"ignore topology index labels: different constraints should still mismatch": {
+			a: []kueue.PodSet{*utiltestingapi.MakePodSet("ps", 10).
+				RequiredTopologyRequest(corev1.LabelHostname).
+				PodIndexLabel(new("index")).
+				SubGroupCount(new(int32(2))).
+				Obj()},
+			b: []kueue.PodSet{*utiltestingapi.MakePodSet("ps", 10).
+				RequiredTopologyRequest(corev1.LabelTopologyZone).
+				Obj()},
+			ignoreTopologyIndexLabels: true,
+			wantEquivalent:            false,
+		},
+		"ignore topology index labels: symmetric comparison": {
+			a: []kueue.PodSet{*utiltestingapi.MakePodSet("ps", 10).
+				RequiredTopologyRequest(corev1.LabelHostname).
+				Obj()},
+			b: []kueue.PodSet{*utiltestingapi.MakePodSet("ps", 10).
+				RequiredTopologyRequest(corev1.LabelHostname).
+				PodIndexLabel(new("index")).
+				SubGroupIndexLabel(new("subgroup")).
+				SubGroupCount(new(int32(2))).
+				Obj()},
+			ignoreTopologyIndexLabels: true,
+			wantEquivalent:            true,
+		},
+		"different container images": {
+			a:              []kueue.PodSet{*utiltestingapi.MakePodSet("ps", 10).Image("img1").Obj()},
+			b:              []kueue.PodSet{*utiltestingapi.MakePodSet("ps", 10).Image("img2").Obj()},
+			wantEquivalent: false,
+		},
+		"different container images, ignore container images": {
+			a:                     []kueue.PodSet{*utiltestingapi.MakePodSet("ps", 10).Image("img1").Obj()},
+			b:                     []kueue.PodSet{*utiltestingapi.MakePodSet("ps", 10).Image("img2").Obj()},
+			ignoreContainerImages: true,
+			wantEquivalent:        true,
+		},
+		"different init container images, ignore container images": {
+			a:                     []kueue.PodSet{*utiltestingapi.MakePodSet("ps", 10).InitContainers(corev1.Container{Name: "init", Image: "img1"}).Obj()},
+			b:                     []kueue.PodSet{*utiltestingapi.MakePodSet("ps", 10).InitContainers(corev1.Container{Name: "init", Image: "img2"}).Obj()},
+			ignoreContainerImages: true,
+			wantEquivalent:        true,
+		},
+		"different requests, ignore container images": {
+			a:                     []kueue.PodSet{*utiltestingapi.MakePodSet("ps", 10).Image("img1").Request("res", "1").Obj()},
+			b:                     []kueue.PodSet{*utiltestingapi.MakePodSet("ps", 10).Image("img2").Request("res", "2").Obj()},
+			ignoreContainerImages: true,
+			wantEquivalent:        false,
+		},
+		"different container count, ignore container images": {
+			a: []kueue.PodSet{*utiltestingapi.MakePodSet("ps", 10).Obj()},
+			b: []kueue.PodSet{*utiltestingapi.MakePodSet("ps", 10).Containers(
+				corev1.Container{Name: "c1", Image: "img"},
+				corev1.Container{Name: "c2", Image: "img"},
+			).Obj()},
+			ignoreContainerImages: true,
+			wantEquivalent:        false,
+		},
 	}
 	for name, tc := range cases {
 		t.Run(name, func(t *testing.T) {
@@ -318,6 +520,12 @@ func TestComparePodSetSlices(t *testing.T) {
 			}
 			if tc.ignoreTopologyRequest {
 				options = append(options, WithIgnoreTopologyRequest())
+			}
+			if tc.ignoreTopologyIndexLabels {
+				options = append(options, WithIgnoreTopologyIndexLabels())
+			}
+			if tc.ignoreContainerImages {
+				options = append(options, WithIgnoreContainerImages())
 			}
 			got := ComparePodSetSlices(tc.a, tc.b, options...)
 			if got != tc.wantEquivalent {

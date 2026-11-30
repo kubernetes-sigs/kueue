@@ -80,6 +80,7 @@ type Configuration struct {
 
 	// ClientConnection provides additional configuration options for Kubernetes
 	// API server client.
+	// +optional
 	ClientConnection *ClientConnection `json:"clientConnection,omitempty"`
 
 	// Integrations provide configuration options for AI/ML/Batch frameworks
@@ -94,6 +95,10 @@ type Configuration struct {
 
 	// admissionFairSharing indicates configuration of FairSharing with the `AdmissionTime` mode on
 	AdmissionFairSharing *AdmissionFairSharing `json:"admissionFairSharing,omitempty"`
+
+	// InadmissibleWorkloadRequeuer configures how Kueue requeues inadmissible workloads.
+	// +optional
+	InadmissibleWorkloadRequeuer *InadmissibleWorkloadRequeuer `json:"inadmissibleWorkloadRequeuer,omitempty"`
 
 	// Resources provides additional configuration options for handling the resources.
 	Resources *Resources `json:"resources,omitempty"`
@@ -171,8 +176,32 @@ type ControllerWebhook struct {
 	CertDir string `json:"certDir,omitempty"`
 }
 
+// MetricsAccessControlMode specifies how access to the metrics listener is controlled.
+// +enum
+type MetricsAccessControlMode string
+
+const (
+	// MetricsAccessControlModeDelegated delegates authentication and authorization
+	// to Kubernetes through controller-runtime.
+	MetricsAccessControlModeDelegated MetricsAccessControlMode = "Delegated"
+
+	// MetricsAccessControlModeNone disables authentication and authorization
+	// for the metrics listener.
+	MetricsAccessControlModeNone MetricsAccessControlMode = "None"
+)
+
 // ControllerMetrics defines the metrics configs.
 type ControllerMetrics struct {
+	// AccessControlMode selects how the metrics listener authenticates and authorizes requests.
+	// Requires the MetricsAccessControl feature gate.
+	// Possible values are:
+	// - Delegated: each request needs a bearer token that passes TokenReview and SubjectAccessReview.
+	// - None: no authentication or authorization. For enabled metrics, requires the
+	//   loopback IP and port in bindAddress.
+	// Defaults to Delegated when the feature gate is enabled.
+	// +optional
+	AccessControlMode *MetricsAccessControlMode `json:"accessControlMode,omitempty"`
+
 	// BindAddress is the TCP address that the controller should bind to
 	// for serving prometheus metrics.
 	// It can be set to "0" to disable the metrics serving.
@@ -551,9 +580,13 @@ type ClientConnection struct {
 	// connection.
 	//
 	// Setting this to a negative value will disable client-side ratelimiting.
+	// Zero is not allowed. Defaults to 1000.
+	// +optional
 	QPS *float32 `json:"qps,omitempty"`
 
 	// Burst allows extra queries to accumulate when a client is exceeding its rate.
+	// Must be greater than 0 unless QPS is negative. Defaults to 1000.
+	// +optional
 	Burst *int32 `json:"burst,omitempty"`
 }
 
@@ -578,6 +611,7 @@ type Integrations struct {
 	//  - "deployment"
 	//  - "statefulset"
 	//  - "leaderworkerset.x-k8s.io/leaderworkerset"
+	//  - "disaggregatedset.x-k8s.io/disaggregatedset"
 	Frameworks []string `json:"frameworks,omitempty"`
 	// List of GroupVersionKinds that are managed for Kueue by external controllers;
 	// the expected format is `Kind.version.group.com`.
@@ -592,7 +626,25 @@ type Integrations struct {
 	// match or otherwise the workload creation would fail. The labels are copied only
 	// during the workload creation and are not updated even if the labels of the
 	// underlying job are changed.
+	// Kueue never copies its internal labels kueue.x-k8s.io/multikueue-origin,
+	// kueue.x-k8s.io/concurrent-admission-parent and kueue.x-k8s.io/job-uid from
+	// the job.
 	LabelKeysToCopy []string `json:"labelKeysToCopy,omitempty"`
+
+	// annotationKeysToCopy is a list of annotation keys that should be copied from the
+	// job into the workload object. It is not required for the job to have all the
+	// annotations from this list. If a job does not have some annotation with the given
+	// key from this list, the constructed workload object will be created without this
+	// annotation. In the case of creating a workload from a composable job (pod group),
+	// if multiple objects have annotations with some key from the list, the values of
+	// these annotations must match or otherwise the workload creation would fail. The
+	// annotations are copied only during the workload creation and are not updated even
+	// if the annotations of the underlying job are changed. Keys in the
+	// kueue.x-k8s.io domain and its subdomains are reserved and rejected at configuration validation.
+	// A key with uppercase letters in its prefix is rejected too, although Kubernetes accepts it on an object.
+	// When the AnnotationKeysToCopy feature gate is disabled, the keys are still validated but not copied.
+	// +optional
+	AnnotationKeysToCopy []string `json:"annotationKeysToCopy,omitempty"`
 }
 
 // QuotaCheckStrategy determines how Kueue checks resources against quota
@@ -626,6 +678,20 @@ type Resources struct {
 	// for Dynamic Resource Allocation support.
 	// +optional
 	DeviceClassMappings []DeviceClassMapping `json:"deviceClassMappings,omitempty"`
+
+	// ExcludeDeviceClassNames lists DeviceClasses that Kueue does not charge quota for,
+	// such as companion devices taken next to accelerators that are charged another way.
+	// Kueue does not reject a ResourceClaimTemplate request for a listed DeviceClass because
+	// of its allocation mode or a missing mapping, unless it is one alternative of a
+	// firstAvailable request that also names an unlisted DeviceClass. While the
+	// KueueDRAIntegrationExtendedResource feature gate is enabled, Kueue does not charge
+	// requests for an extended resource backed by a listed DeviceClass either.
+	// A DeviceClass listed here must not appear in DeviceClassMappings.
+	// Each name follows the rules of DeviceClassMapping.DeviceClassNames.
+	// At most 16 names are allowed.
+	// Requires the KueueDRAExcludeDeviceClasses feature gate.
+	// +optional
+	ExcludeDeviceClassNames []corev1.ResourceName `json:"excludeDeviceClassNames,omitempty"`
 }
 
 type ResourceTransformationStrategy string
@@ -831,6 +897,25 @@ type AdmissionFairSharing struct {
 	// resource usage and order Workloads.
 	// Defaults to 1.
 	ResourceWeights map[corev1.ResourceName]float64 `json:"resourceWeights,omitempty"`
+}
+
+// InadmissibleWorkloadRequeuer defines how Kueue requeues inadmissible workloads.
+type InadmissibleWorkloadRequeuer struct {
+	// BatchPeriod is how long Kueue waits after an event that may make
+	// inadmissible workloads admissible, such as a workload finishing or a
+	// ClusterQueue, Cohort, or ResourceFlavor changing, before it requeues the
+	// inadmissible workloads of the affected ClusterQueue.
+	// Events that arrive during the wait join the same requeue.
+	//
+	// A longer batch period lets the scheduler reach workloads deeper in large
+	// BestEffortFIFO ClusterQueues, where frequent events otherwise put the
+	// same inadmissible workloads back at the head in every scheduling cycle.
+	//
+	// Must be greater than 0s and must not exceed 10m.
+	// Defaults to 1s.
+	// Requires the ConfigurableInadmissibleWorkloadRequeuer feature gate.
+	// +optional
+	BatchPeriod *metav1.Duration `json:"batchPeriod,omitempty"`
 }
 
 // ObjectRetentionPolicies holds retention settings for different object types.

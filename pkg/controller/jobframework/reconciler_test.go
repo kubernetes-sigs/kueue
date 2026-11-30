@@ -17,18 +17,24 @@ limitations under the License.
 package jobframework_test
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"reflect"
+	"strings"
 	"testing"
 	"time"
 
+	"github.com/go-logr/logr/funcr"
 	"github.com/google/go-cmp/cmp"
 	"github.com/google/go-cmp/cmp/cmpopts"
 	kfmpi "github.com/kubeflow/mpi-operator/pkg/apis/kubeflow/v2beta1"
 	awv1beta2 "github.com/project-codeflare/appwrapper/api/v1beta2"
 	"go.uber.org/mock/gomock"
+	"go.uber.org/zap"
+	"go.uber.org/zap/zapcore"
 	appsv1 "k8s.io/api/apps/v1"
 	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
@@ -47,6 +53,7 @@ import (
 	controllerruntime "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
+	crzap "sigs.k8s.io/controller-runtime/pkg/log/zap"
 	"sigs.k8s.io/jobset/api/jobset/v1alpha2"
 
 	configapi "sigs.k8s.io/kueue/apis/config/v1beta2"
@@ -58,9 +65,14 @@ import (
 	"sigs.k8s.io/kueue/pkg/controller/core/indexer"
 	"sigs.k8s.io/kueue/pkg/controller/jobs"
 	"sigs.k8s.io/kueue/pkg/controller/jobs/job"
+	workloadjobset "sigs.k8s.io/kueue/pkg/controller/jobs/jobset"
+	podconstants "sigs.k8s.io/kueue/pkg/controller/jobs/pod/constants"
 	"sigs.k8s.io/kueue/pkg/features"
 	"sigs.k8s.io/kueue/pkg/podset"
+	"sigs.k8s.io/kueue/pkg/util/equality"
 	"sigs.k8s.io/kueue/pkg/util/kubeversion"
+	utillogging "sigs.k8s.io/kueue/pkg/util/logging"
+	utiltas "sigs.k8s.io/kueue/pkg/util/tas"
 	utiltesting "sigs.k8s.io/kueue/pkg/util/testing"
 	utiltestingapi "sigs.k8s.io/kueue/pkg/util/testing/v1beta2"
 	testingaw "sigs.k8s.io/kueue/pkg/util/testingjobs/appwrapper"
@@ -69,6 +81,7 @@ import (
 	"sigs.k8s.io/kueue/pkg/util/testingjobs/jobset"
 	testingmpijob "sigs.k8s.io/kueue/pkg/util/testingjobs/mpijob"
 	"sigs.k8s.io/kueue/pkg/workload"
+	workloadfinish "sigs.k8s.io/kueue/pkg/workload/finish"
 	"sigs.k8s.io/kueue/pkg/workloadslicing"
 
 	. "sigs.k8s.io/kueue/pkg/controller/jobframework"
@@ -114,6 +127,20 @@ func TestReconcileGenericJob(t *testing.T) {
 	wantRunningAdmittedElasticWorkload := runningAdmittedElasticWorkload.DeepCopy()
 	wantRunningAdmittedElasticWorkload.Status.Admission.PodSetAssignments[0].Flavors = nil
 	wantRunningAdmittedElasticWorkload.Status.Admission.PodSetAssignments[0].ResourceUsage = nil
+	runningPrebuiltJobWithRuntimeClass := baseJob.Clone().Suspend(false).Active(1).PrebuiltWorkloadLabel("job-test-job-1")
+	runningPrebuiltJobWithRuntimeClass.Spec.Template.Spec.RuntimeClassName = new("kata")
+	runningAdmittedPrebuiltWorkload := baseWl.Clone().Name("job-test-job-1").
+		ReserveQuotaAt(
+			utiltestingapi.MakeAdmission("default-cq").
+				PodSets(utiltestingapi.MakePodSetAssignment("main").Obj()).
+				Obj(),
+			reservedAt,
+		).
+		AdmittedAt(true, reservedAt).
+		Obj()
+	wantRunningAdmittedPrebuiltWorkload := runningAdmittedPrebuiltWorkload.DeepCopy()
+	wantRunningAdmittedPrebuiltWorkload.Status.Admission.PodSetAssignments[0].Flavors = nil
+	wantRunningAdmittedPrebuiltWorkload.Status.Admission.PodSetAssignments[0].ResourceUsage = nil
 
 	elasticJob := baseJob.Clone().
 		SetAnnotation(workloadslicing.EnabledAnnotationKey, workloadslicing.EnabledAnnotationValue).
@@ -128,6 +155,48 @@ func TestReconcileGenericJob(t *testing.T) {
 		AdmittedAt(true, reservedAt).
 		Obj()
 
+	concurrentAdmissionAdmission := &kueue.Admission{
+		ClusterQueue:      "default-cq",
+		PodSetAssignments: []kueue.PodSetAssignment{{Name: "main", Count: new(int32(1))}},
+	}
+	// The Concurrent Admission controller copies the admission checks of the
+	// admitted Variant to the Parent.
+	concurrentAdmissionParentWl := baseWl.Clone().Name("job-test-job-1").
+		ParentVariant().
+		ReserveQuotaAt(concurrentAdmissionAdmission, reservedAt).
+		AdmittedAt(true, reservedAt).
+		AdmissionCheck(kueue.AdmissionCheckState{
+			Name:               "dws-provisioning",
+			State:              kueue.CheckStateReady,
+			LastTransitionTime: metav1.NewTime(reservedAt),
+			PodSetUpdates: []kueue.PodSetUpdate{{
+				Name: "main",
+				Annotations: map[string]string{
+					"autoscaling.x-k8s.io/consume-provisioning-request": "job-test-job-1-dws-provisioning-1",
+					"autoscaling.x-k8s.io/provisioning-class-name":      "queued-provisioning.gke.io",
+				},
+			}},
+		}).
+		Obj()
+	forbiddenWorkloadCreateError := apierrors.NewForbidden(
+		kueue.Resource("workloads"),
+		"job-test-job-ce737",
+		errors.New("preferred topology is not supported"),
+	)
+	transientWorkloadCreateError := apierrors.NewServiceUnavailable("API server overloaded")
+
+	const (
+		maxEventMessageLength  = 1024
+		truncatedMessageSuffix = " ..."
+	)
+	oversizedForbiddenError := apierrors.NewForbidden(
+		kueue.Resource("workloads"),
+		"job-test-job-ce737",
+		errors.New(strings.Repeat("x", maxEventMessageLength)),
+	)
+	oversizedMessage := fmt.Sprintf("Failed to create Workload: %v", oversizedForbiddenError)
+	truncatedOversizedMessage := oversizedMessage[:maxEventMessageLength-len(truncatedMessageSuffix)] + truncatedMessageSuffix
+
 	testCases := map[string]struct {
 		featureGates      map[featuregate.Feature]bool
 		reconcilerOptions []Option
@@ -140,7 +209,78 @@ func TestReconcileGenericJob(t *testing.T) {
 		wantEvents        []utiltesting.EventRecord
 		wantWorkloadNames []string
 		wantPodSets       []podset.PodSetInfo
+		namespaceMissing  bool
+		workloadCreateErr error
+		wantErr           error
+		wantErrIs         error
 	}{
+		"job whose workload the cache has not seen yet is not an error": {
+			req:               baseReq,
+			job:               baseJob.DeepCopy(),
+			podSets:           basePodSets,
+			workloadCreateErr: apierrors.NewAlreadyExists(kueue.Resource("workloads"), "job-test-job-ce737"),
+			wantWorkloads:     []kueue.Workload{},
+			wantEvents:        []utiltesting.EventRecord{},
+		},
+		"elastic job whose workload slice the cache has not seen yet is not an error either": {
+			req: baseReq,
+			job: baseJob.Clone().
+				SetAnnotation(workloadslicing.EnabledAnnotationKey, workloadslicing.EnabledAnnotationValue).
+				Obj(),
+			podSets:           basePodSets,
+			workloadCreateErr: apierrors.NewAlreadyExists(kueue.Resource("workloads"), "job-test-job-3991b"),
+			wantWorkloads:     []kueue.Workload{},
+			wantEvents:        []utiltesting.EventRecord{},
+		},
+		"requeue job when its namespace is not in the cache yet": {
+			req:              baseReq,
+			job:              baseJob.DeepCopy(),
+			namespaceMissing: true,
+			wantWorkloads:    []kueue.Workload{},
+			wantErr:          apierrors.NewNotFound(corev1.Resource("namespaces"), metav1.NamespaceDefault),
+		},
+		"report Workload creation failure on the owning Job": {
+			req:               baseReq,
+			job:               baseJob.DeepCopy(),
+			podSets:           basePodSets,
+			workloadCreateErr: transientWorkloadCreateError,
+			wantErrIs:         transientWorkloadCreateError,
+			wantWorkloads:     []kueue.Workload{},
+			wantEvents: []utiltesting.EventRecord{{
+				Key:       baseReq,
+				EventType: corev1.EventTypeWarning,
+				Reason:    ReasonFailedCreateWorkload,
+				Message:   fmt.Sprintf("Failed to create Workload: %v", transientWorkloadCreateError),
+			}},
+		},
+		"report forbidden Workload creation on the owning Job": {
+			req:               baseReq,
+			job:               baseJob.DeepCopy(),
+			podSets:           basePodSets,
+			workloadCreateErr: forbiddenWorkloadCreateError,
+			wantErrIs:         forbiddenWorkloadCreateError,
+			wantWorkloads:     []kueue.Workload{},
+			wantEvents: []utiltesting.EventRecord{{
+				Key:       baseReq,
+				EventType: corev1.EventTypeWarning,
+				Reason:    ReasonFailedCreateWorkload,
+				Message:   fmt.Sprintf("Failed to create Workload: %v", forbiddenWorkloadCreateError),
+			}},
+		},
+		"truncate an oversized forbidden Workload creation event message": {
+			req:               baseReq,
+			job:               baseJob.DeepCopy(),
+			podSets:           basePodSets,
+			workloadCreateErr: oversizedForbiddenError,
+			wantErrIs:         oversizedForbiddenError,
+			wantWorkloads:     []kueue.Workload{},
+			wantEvents: []utiltesting.EventRecord{{
+				Key:       baseReq,
+				EventType: corev1.EventTypeWarning,
+				Reason:    ReasonFailedCreateWorkload,
+				Message:   truncatedOversizedMessage,
+			}},
+		},
 		"handle job with no workload (elasticJobsViaWorkloadSlicesEnabled = false)": {
 			featureGates: map[featuregate.Feature]bool{features.ElasticJobsViaWorkloadSlices: false},
 			req:          baseReq,
@@ -162,17 +302,15 @@ func TestReconcileGenericJob(t *testing.T) {
 			},
 		},
 		"handle job with no workload (elasticJobsViaWorkloadSlicesEnabled = true)": {
-			featureGates: map[featuregate.Feature]bool{features.ElasticJobsViaWorkloadSlices: true},
-			req:          baseReq,
-			job:          baseJob.DeepCopy(),
-			podSets:      basePodSets,
+			req:     baseReq,
+			job:     baseJob.DeepCopy(),
+			podSets: basePodSets,
 			wantWorkloads: []kueue.Workload{
 				*baseWl.Clone().Name("job-test-job-ce737").Obj(),
 			},
 		},
 		"handle job with no workload (elasticJobsViaWorkloadSlicesEnabled = true and elastic job annotation)": {
-			featureGates: map[featuregate.Feature]bool{features.ElasticJobsViaWorkloadSlices: true},
-			req:          baseReq,
+			req: baseReq,
 			job: baseJob.Clone().
 				SetAnnotation(workloadslicing.EnabledAnnotationKey, workloadslicing.EnabledAnnotationValue).
 				Obj(),
@@ -187,9 +325,6 @@ func TestReconcileGenericJob(t *testing.T) {
 			},
 		},
 		"elastic provider keeps non-probe name": {
-			featureGates: map[featuregate.Feature]bool{
-				features.ElasticJobsViaWorkloadSlices: true,
-			},
 			req:           baseReq,
 			job:           elasticJob.Clone().Generation(7).Obj(),
 			nameExtraPart: new("provider-gen-7"),
@@ -200,7 +335,6 @@ func TestReconcileGenericJob(t *testing.T) {
 		},
 		"elastic provider composes probe name": {
 			featureGates: map[featuregate.Feature]bool{
-				features.ElasticJobsViaWorkloadSlices:                          true,
 				features.ElasticJobsViaWorkloadSlicesWithPartialReplicaScaleUp: true,
 			},
 			req:           baseReq,
@@ -215,7 +349,6 @@ func TestReconcileGenericJob(t *testing.T) {
 		},
 		"elastic non-provider composes probe name": {
 			featureGates: map[featuregate.Feature]bool{
-				features.ElasticJobsViaWorkloadSlices:                          true,
 				features.ElasticJobsViaWorkloadSlicesWithPartialReplicaScaleUp: true,
 			},
 			req:     baseReq,
@@ -227,9 +360,23 @@ func TestReconcileGenericJob(t *testing.T) {
 				GenerateWorkloadNameWithExtra(testJobName, types.UID(testJobName), testGVK, "7-scale-up-probe-3"),
 			},
 		},
-		"update workload to match job (one existing workload)": {
-			featureGates: map[featuregate.Feature]bool{features.ElasticJobsViaWorkloadSlices: true},
+		"propagate partial preemption annotations to workload": {
+			featureGates: map[featuregate.Feature]bool{features.ElasticJobsViaWorkloadSlices: false},
 			req:          baseReq,
+			job: baseJob.Clone().
+				SetAnnotation(kueueconstants.PartialPreemptionAnnotation, "true").
+				Obj(),
+			podSets: basePodSets,
+			wantWorkloads: []kueue.Workload{
+				*baseWl.Clone().Name("job-test-job-ce737").
+					Annotations(map[string]string{
+						kueueconstants.PartialPreemptionAnnotation: "true",
+					}).
+					Obj(),
+			},
+		},
+		"update workload to match job (one existing workload)": {
+			req: baseReq,
 			job: baseJob.Clone().
 				SetAnnotation(workloadslicing.EnabledAnnotationKey, workloadslicing.EnabledAnnotationValue).
 				Obj(),
@@ -294,8 +441,7 @@ func TestReconcileGenericJob(t *testing.T) {
 			},
 		},
 		"job with AdmissionGatedBy annotation should create workload with annotation": {
-			featureGates: map[featuregate.Feature]bool{features.AdmissionGatedBy: true},
-			req:          baseReq,
+			req: baseReq,
 			job: baseJob.Clone().
 				SetAnnotation(kueueconstants.AdmissionGatedByAnnotation, "example.com/controller1").
 				Obj(),
@@ -308,10 +454,9 @@ func TestReconcileGenericJob(t *testing.T) {
 			},
 		},
 		"job with AdmissionGatedBy annotation removed should update workload": {
-			featureGates: map[featuregate.Feature]bool{features.AdmissionGatedBy: true},
-			req:          baseReq,
-			job:          baseJob.DeepCopy(),
-			podSets:      basePodSets,
+			req:     baseReq,
+			job:     baseJob.DeepCopy(),
+			podSets: basePodSets,
 			objs: []client.Object{
 				baseWl.Clone().Name("job-test-job-1").
 					Annotation(kueueconstants.AdmissionGatedByAnnotation, "example.com/controller1").
@@ -322,8 +467,7 @@ func TestReconcileGenericJob(t *testing.T) {
 			},
 		},
 		"job with multiple AdmissionGatedBy gates should create workload with annotation": {
-			featureGates: map[featuregate.Feature]bool{features.AdmissionGatedBy: true},
-			req:          baseReq,
+			req: baseReq,
 			job: baseJob.Clone().
 				SetAnnotation(kueueconstants.AdmissionGatedByAnnotation, "example.com/controller1,example.com/controller2").
 				Obj(),
@@ -349,8 +493,7 @@ func TestReconcileGenericJob(t *testing.T) {
 			},
 		},
 		"job with AdmissionGatedBy annotation unchanged should not emit event": {
-			featureGates: map[featuregate.Feature]bool{features.AdmissionGatedBy: true},
-			req:          baseReq,
+			req: baseReq,
 			job: baseJob.Clone().
 				SetAnnotation(kueueconstants.AdmissionGatedByAnnotation, "example.com/controller1").
 				Obj(),
@@ -368,8 +511,7 @@ func TestReconcileGenericJob(t *testing.T) {
 			wantEvents: nil,
 		},
 		"job with AdmissionGatedBy annotation changed should emit event": {
-			featureGates: map[featuregate.Feature]bool{features.AdmissionGatedBy: true},
-			req:          baseReq,
+			req: baseReq,
 			job: baseJob.Clone().
 				SetAnnotation(kueueconstants.AdmissionGatedByAnnotation, "example.com/controller1,example.com/controller2").
 				Obj(),
@@ -412,10 +554,70 @@ func TestReconcileGenericJob(t *testing.T) {
 			},
 			wantEvents: nil,
 		},
-		"running admitted elastic job does not refresh PodSets or emit another admission event": {
-			featureGates: map[featuregate.Feature]bool{
-				features.ElasticJobsViaWorkloadSlices: true,
+		"job with WaitForPodsReadyAnnotation annotation when feature gate disabled should not propagate annotation": {
+			featureGates: map[featuregate.Feature]bool{features.WorkloadLevelWaitForPodsReady: false},
+			req:          baseReq,
+			job: baseJob.Clone().
+				SetAnnotation(constants.WaitForPodsReadyAnnotation, `{"timeoutSeconds":100}`).
+				Obj(),
+			podSets: basePodSets,
+			wantWorkloads: []kueue.Workload{
+				*baseWl.Clone().
+					Name("job-test-job-ce737").
+					Obj(),
 			},
+		},
+		"elastic job with WaitForPodsReadyAnnotation annotation when feature gate disabled should not propagate annotation": {
+			featureGates: map[featuregate.Feature]bool{
+				features.WorkloadLevelWaitForPodsReady: false,
+			},
+			req: baseReq,
+			job: baseJob.Clone().
+				SetAnnotation(workloadslicing.EnabledAnnotationKey, workloadslicing.EnabledAnnotationValue).
+				SetAnnotation(constants.WaitForPodsReadyAnnotation, `{"timeoutSeconds":200}`).
+				Obj(),
+			podSets: basePodSets,
+			wantWorkloads: []kueue.Workload{
+				*baseWl.Clone().Name("job-test-job-3991b").
+					Annotations(map[string]string{
+						workloadslicing.EnabledAnnotationKey: workloadslicing.EnabledAnnotationValue,
+						kueue.WorkloadSliceNameAnnotation:    "job-test-job-3991b",
+					}).
+					Obj(),
+			},
+		},
+		"should not propagate WaitForPodsReadyAnnotation annotation to an existing workload nor emit an event when feature gate is disabled": {
+			featureGates: map[featuregate.Feature]bool{features.WorkloadLevelWaitForPodsReady: false},
+			req:          baseReq,
+			job: baseJob.Clone().
+				SetAnnotation(constants.WaitForPodsReadyAnnotation, `{"timeoutSeconds":200}`).
+				Obj(),
+			podSets: basePodSets,
+			objs: []client.Object{
+				baseWl.Clone().Name("job-test-job-1").Obj(),
+			},
+			wantWorkloads: []kueue.Workload{
+				*baseWl.Clone().Name("job-test-job-1").Obj(),
+			},
+		},
+		"elastic job should not propagate WaitForPodsReadyAnnotation annotation to an existing workload nor emit an event when feature gate is disabled": {
+			featureGates: map[featuregate.Feature]bool{
+				features.WorkloadLevelWaitForPodsReady: false,
+			},
+			req: baseReq,
+			job: baseJob.Clone().
+				SetAnnotation(workloadslicing.EnabledAnnotationKey, workloadslicing.EnabledAnnotationValue).
+				SetAnnotation(constants.WaitForPodsReadyAnnotation, `{"timeoutSeconds":200}`).
+				Obj(),
+			podSets: basePodSets,
+			objs: []client.Object{
+				baseWl.Clone().Name("job-test-job-1").Obj(),
+			},
+			wantWorkloads: []kueue.Workload{
+				*baseWl.Clone().Name("job-test-job-1").Obj(),
+			},
+		},
+		"running admitted elastic job does not refresh PodSets or emit another admission event": {
 			req: baseReq,
 			job: baseJob.Clone().
 				Suspend(false).
@@ -429,6 +631,17 @@ func TestReconcileGenericJob(t *testing.T) {
 				*wantRunningAdmittedElasticWorkload,
 			},
 			wantEvents: nil,
+		},
+		"running prebuilt job keeps its workload after a runtime class comparison upgrade": {
+			req:     baseReq,
+			job:     runningPrebuiltJobWithRuntimeClass.Obj(),
+			podSets: []kueue.PodSet{*utiltestingapi.MakePodSet("main", 1).RuntimeClass("kata").Obj()},
+			objs: []client.Object{
+				runningAdmittedPrebuiltWorkload.DeepCopy(),
+			},
+			wantWorkloads: []kueue.Workload{
+				*wantRunningAdmittedPrebuiltWorkload,
+			},
 		},
 		"MultiKueue worker pod label is propagated to PodTemplate if workload has Multikueue origin label": {
 			req: baseReq,
@@ -511,9 +724,6 @@ func TestReconcileGenericJob(t *testing.T) {
 			},
 		},
 		"handle job with annotations to copy": {
-			featureGates: map[featuregate.Feature]bool{
-				features.CustomMetricLabels: true,
-			},
 			reconcilerOptions: []Option{
 				WithLabelKeysToCopy(sets.New("toCopyKey")),
 				WithAnnotationsToCopy(sets.New("toCopyAnnotation")),
@@ -604,7 +814,7 @@ func TestReconcileGenericJob(t *testing.T) {
 				},
 			},
 		},
-		"waitForPodsReady disabled does not add the workload annotation": {
+		"waitForPodsReady without scheduling tracking adds the workload annotation": {
 			featureGates: map[featuregate.Feature]bool{
 				features.WaitForPodsReadyUnscheduledTimeout: true,
 				features.TopologyAwareScheduling:            false,
@@ -657,9 +867,11 @@ func TestReconcileGenericJob(t *testing.T) {
 			},
 			wantPodSets: []podset.PodSetInfo{
 				{
-					Name:        "main",
-					Count:       1,
-					Annotations: map[string]string{},
+					Name:  "main",
+					Count: 1,
+					Annotations: map[string]string{
+						kueue.WorkloadAnnotation: "job-test-job-1",
+					},
 					Labels: map[string]string{
 						kueueconstants.ClusterQueueLabel: "default-cq",
 						kueueconstants.LocalQueueLabel:   "test-lq",
@@ -669,7 +881,7 @@ func TestReconcileGenericJob(t *testing.T) {
 				},
 			},
 		},
-		"scheduling tracking disabled does not add the workload annotation": {
+		"workload annotation is added when all related feature gates are disabled": {
 			featureGates: map[featuregate.Feature]bool{
 				features.WaitForPodsReadyUnscheduledTimeout: false,
 				features.TopologyAwareScheduling:            false,
@@ -725,9 +937,11 @@ func TestReconcileGenericJob(t *testing.T) {
 			},
 			wantPodSets: []podset.PodSetInfo{
 				{
-					Name:        "main",
-					Count:       1,
-					Annotations: map[string]string{},
+					Name:  "main",
+					Count: 1,
+					Annotations: map[string]string{
+						kueue.WorkloadAnnotation: "job-test-job-1",
+					},
 					Labels: map[string]string{
 						kueueconstants.ClusterQueueLabel: "default-cq",
 						kueueconstants.LocalQueueLabel:   "test-lq",
@@ -740,7 +954,6 @@ func TestReconcileGenericJob(t *testing.T) {
 		"TopologyAwareScheduling adds the workload annotation": {
 			featureGates: map[featuregate.Feature]bool{
 				features.WaitForPodsReadyUnscheduledTimeout: false,
-				features.TopologyAwareScheduling:            true,
 				features.SchedulerLibraryIntegration:        false,
 			},
 			req:     baseReq,
@@ -963,6 +1176,39 @@ func TestReconcileGenericJob(t *testing.T) {
 					Obj(),
 			},
 		},
+		"start job with the pod set updates of the Concurrent Admission Parent admission checks": {
+			featureGates: map[featuregate.Feature]bool{
+				features.ConcurrentAdmission:         true,
+				features.TopologyAwareScheduling:     false,
+				features.SchedulerLibraryIntegration: false,
+			},
+			req:     baseReq,
+			job:     baseJob.Clone().Obj(),
+			podSets: basePodSets,
+			objs: []client.Object{
+				concurrentAdmissionParentWl.DeepCopy(),
+			},
+			wantWorkloads: []kueue.Workload{
+				*concurrentAdmissionParentWl.DeepCopy(),
+			},
+			wantPodSets: []podset.PodSetInfo{
+				{
+					Name:  "main",
+					Count: 1,
+					Annotations: map[string]string{
+						"autoscaling.x-k8s.io/consume-provisioning-request": "job-test-job-1-dws-provisioning-1",
+						"autoscaling.x-k8s.io/provisioning-class-name":      "queued-provisioning.gke.io",
+						kueue.WorkloadAnnotation:                            "job-test-job-1",
+					},
+					Labels: map[string]string{
+						kueueconstants.ClusterQueueLabel: "default-cq",
+						kueueconstants.LocalQueueLabel:   "test-lq",
+						kueueconstants.PodSetLabel:       "main",
+					},
+					NodeSelector: map[string]string{},
+				},
+			},
+		},
 		// Same group and kind, so the rename is legal while reserved.
 		"quota-reserved workload follows the owner to another workload priority class": {
 			req:     baseReq,
@@ -979,6 +1225,45 @@ func TestReconcileGenericJob(t *testing.T) {
 				*baseWl.Clone().Name("job-test-job-1").ResourceVersion("2").
 					WorkloadPriorityClassRef("low").Priority(10).
 					ReserveQuotaAt(reservedIn, reservedAt).
+					Obj(),
+			},
+		},
+		"partial preemption annotation changed should update workload": {
+			featureGates: map[featuregate.Feature]bool{features.PartialPreemption: true},
+			req:          baseReq,
+			job: baseJob.Clone().
+				SetAnnotation(kueueconstants.PartialPreemptionAnnotation, "true").
+				Obj(),
+			podSets: basePodSets,
+			objs: []client.Object{
+				baseWl.Clone().Name("job-test-job-1").Obj(),
+			},
+			wantWorkloads: []kueue.Workload{
+				*baseWl.Clone().Name("job-test-job-1").ResourceVersion("2").
+					Annotation(kueueconstants.PartialPreemptionAnnotation, "true").
+					Obj(),
+			},
+		},
+		"update workload to match job propagates partial preemption annotation": {
+			featureGates: map[featuregate.Feature]bool{features.PartialPreemption: true},
+			req:          baseReq,
+			job: baseJob.Clone().
+				Parallelism(5).
+				SetAnnotation(kueueconstants.PartialPreemptionAnnotation, "true").
+				Obj(),
+			podSets: []kueue.PodSet{
+				*utiltestingapi.MakePodSet("main", 5).Obj(),
+			},
+			objs: []client.Object{
+				baseWl.Clone().Name("job-test-job-1").
+					PodSets(*utiltestingapi.MakePodSet("main", 1).Obj()).
+					Obj(),
+			},
+			wantWorkloads: []kueue.Workload{
+				*baseWl.Clone().Name("job-test-job-1").
+					ResourceVersion("2").
+					PodSets(*utiltestingapi.MakePodSet("main", 5).Obj()).
+					Annotation(kueueconstants.PartialPreemptionAnnotation, "true").
 					Obj(),
 			},
 		},
@@ -1000,7 +1285,7 @@ func TestReconcileGenericJob(t *testing.T) {
 			} else {
 				mgj.EXPECT().RunWithPodSetsInfo(gomock.Any(), gomock.Any(), tc.wantPodSets).Return(nil).AnyTimes()
 			}
-			mgj.EXPECT().PodsReady(gomock.Any(), gomock.Any()).Return(false).AnyTimes()
+			mgj.EXPECT().PodsReady(gomock.Any(), gomock.Any(), gomock.Any()).Return(false).AnyTimes()
 			mgj.EXPECT().Finished(gomock.Any()).Return("", false, false).AnyTimes()
 			mgj.EXPECT().PodSets(gomock.Any(), gomock.Any()).Return(tc.podSets, nil).AnyTimes()
 
@@ -1013,8 +1298,21 @@ func TestReconcileGenericJob(t *testing.T) {
 					*mocks.MockElasticWorkloadNameProvider
 				}{mgj, provider}
 			}
-			cl := utiltesting.NewClientBuilder(batchv1.AddToScheme, kueue.AddToScheme).
-				WithObjects(utiltesting.MakeNamespace(tc.req.Namespace)).
+			clBuilder := utiltesting.NewClientBuilder(batchv1.AddToScheme, kueue.AddToScheme)
+			if !tc.namespaceMissing {
+				clBuilder = clBuilder.WithObjects(utiltesting.MakeNamespace(tc.req.Namespace))
+			}
+			if tc.workloadCreateErr != nil {
+				clBuilder = clBuilder.WithInterceptorFuncs(interceptor.Funcs{
+					Create: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.CreateOption) error {
+						if _, ok := obj.(*kueue.Workload); ok {
+							return tc.workloadCreateErr
+						}
+						return c.Create(ctx, obj, opts...)
+					},
+				})
+			}
+			cl := clBuilder.
 				WithObjects(tc.objs...).
 				WithObjects(tc.job).
 				WithIndex(&kueue.Workload{}, indexer.OwnerReferenceIndexKey(testGVK), indexer.WorkloadOwnerIndexFunc(testGVK)).
@@ -1022,9 +1320,21 @@ func TestReconcileGenericJob(t *testing.T) {
 
 			recorder := &utiltesting.EventRecorder{}
 			rec := NewReconciler(cl, recorder, tc.reconcilerOptions...)
-			_, err := rec.ReconcileGenericJob(ctx, controllerruntime.Request{NamespacedName: tc.req}, genericJob)
-			if err != nil {
-				t.Fatalf("Failed to Reconcile GenericJob: %v", err)
+			res, err := rec.ReconcileGenericJob(ctx, controllerruntime.Request{NamespacedName: tc.req}, genericJob)
+			if tc.wantErrIs != nil && !errors.Is(err, tc.wantErrIs) {
+				t.Fatalf("Unexpected error from ReconcileGenericJob: want error matching %v, got %v", tc.wantErrIs, err)
+			} else if tc.wantErrIs == nil {
+				if tc.wantErr == nil {
+					if err != nil {
+						t.Fatalf("Unexpected error from ReconcileGenericJob: %v", err)
+					}
+					// ReconcileGenericJob wraps the error it returns to attach the gvk to it.
+				} else if diff := cmp.Diff(tc.wantErr, errors.Unwrap(err)); diff != "" {
+					t.Fatalf("Unexpected error from ReconcileGenericJob (-want +got):\n%s", diff)
+				}
+			}
+			if res != (controllerruntime.Result{}) {
+				t.Errorf("Unexpected requeue %+v", res)
 			}
 
 			wls := kueue.WorkloadList{}
@@ -1047,11 +1357,86 @@ func TestReconcileGenericJob(t *testing.T) {
 
 			// Only check events if wantEvents is explicitly set in the test case
 			if tc.wantEvents != nil {
-				if diff := cmp.Diff(tc.wantEvents, recorder.RecordedEvents); diff != "" {
+				if diff := cmp.Diff(tc.wantEvents, recorder.RecordedEvents, cmpopts.EquateEmpty()); diff != "" {
 					t.Errorf("Unexpected events (-want +got):\n%s", diff)
 				}
 			}
 		})
+	}
+}
+
+func TestReconcileGenericJobAncestorWorkloadLookupError(t *testing.T) {
+	features.SetFeatureGateDuringTest(t, features.SkipChildJobSuspension, false)
+
+	errList := errors.New("listing workloads failed")
+	parentJob := testingjob.MakeJob("parent", metav1.NamespaceDefault).UID("parent").Queue("test-lq").Obj()
+	childJob := testingjob.MakeJob("child", metav1.NamespaceDefault).UID("child").
+		OwnerReference("parent", batchv1.SchemeGroupVersion.WithKind("Job")).
+		Suspend(false).
+		Obj()
+
+	integrationManager := jobs.NewIntegrationManager()
+	t.Cleanup(integrationManager.EnableIntegrationsForTest(t, job.FrameworkName))
+
+	cl := utiltesting.NewClientBuilder().
+		WithObjects(utiltesting.MakeNamespace(metav1.NamespaceDefault), parentJob, childJob).
+		WithInterceptorFuncs(interceptor.Funcs{
+			List: func(ctx context.Context, c client.WithWatch, list client.ObjectList, opts ...client.ListOption) error {
+				if _, ok := list.(*kueue.WorkloadList); ok {
+					return errList
+				}
+				return c.List(ctx, list, opts...)
+			},
+		}).
+		Build()
+
+	// Log like the Kueue manager does, where CustomLogProcessor adds the values
+	// carried by a returned error to the serialized JSON record that logs it.
+	var logBuf bytes.Buffer
+	log := crzap.New(
+		crzap.WriteTo(&logBuf),
+		crzap.UseDevMode(false),
+		crzap.Level(zapcore.ErrorLevel),
+		crzap.RawZapOpts(zap.WrapCore(utillogging.NewCustomLogProcessor)),
+	)
+	ctx := controllerruntime.LoggerInto(t.Context(), log)
+
+	rec := NewReconciler(cl, &utiltesting.EventRecorder{}, WithIntegrationManager(integrationManager))
+	req := controllerruntime.Request{NamespacedName: client.ObjectKeyFromObject(childJob)}
+	_, err := rec.ReconcileGenericJob(ctx, req, (*job.Job)(childJob.DeepCopy()))
+	if diff := cmp.Diff(errList, err, cmpopts.EquateErrors()); diff != "" {
+		t.Fatalf("Unexpected error from ReconcileGenericJob (-want +got):\n%s", diff)
+	}
+	// controller-runtime logs the error that Reconcile returns.
+	log.Error(err, "Reconciler error")
+
+	trimmed := strings.TrimSpace(logBuf.String())
+	if trimmed == "" {
+		t.Fatal("Got 0 error log records, want 1")
+	}
+	lines := strings.Split(trimmed, "\n")
+	if len(lines) != 1 {
+		t.Fatalf("Got %d error log records, want 1:\n%s", len(lines), logBuf.String())
+	}
+	var record map[string]any
+	if err := json.Unmarshal([]byte(lines[0]), &record); err != nil {
+		t.Fatalf("Failed to parse JSON log record %q: %v", lines[0], err)
+	}
+	delete(record, "ts")
+	delete(record, "stacktrace")
+
+	wantRecord := map[string]any{
+		"level": "error",
+		"msg":   "Reconciler error",
+		"error": fmt.Sprintf("getting unfinished Workload for ancestor job %s/%s: %v", parentJob.Namespace, parentJob.Name, errList),
+		"ancestorJob": map[string]any{
+			"name":      parentJob.Name,
+			"namespace": parentJob.Namespace,
+		},
+		"gvk": batchv1.SchemeGroupVersion.WithKind("Job").String(),
+	}
+	if diff := cmp.Diff(wantRecord, record); diff != "" {
+		t.Errorf("Unexpected error log record (-want +got):\n%s", diff)
 	}
 }
 
@@ -1214,7 +1599,6 @@ func TestFindMatchingWorkloads(t *testing.T) {
 			wantToDelete: []string{"owned-diff-pods"},
 		},
 		"workload controlled by the job with a stale UID is collected for deletion": {
-			featureGates: map[featuregate.Feature]bool{features.FinishOrphanedWorkloads: true},
 			workloads: []*kueue.Workload{
 				baseWl.Clone().Name("stale-uid").
 					ControllerReference(testGVK, testJobName, "old-uid").
@@ -1317,6 +1701,17 @@ func TestFindMatchingWorkloads(t *testing.T) {
 // whose Kind, APIVersion and Name all match the job (and whose UID matches
 // when FinishOrphanedWorkloads is enabled). Each test case provides a fully
 // constructed job and Workload.
+type jobWithCustomEquivalence struct {
+	*job.Job
+	options []equality.ComparePodSetsOption
+}
+
+var _ JobWithCustomEquivalenceOptions = (*jobWithCustomEquivalence)(nil)
+
+func (j *jobWithCustomEquivalence) CustomEquivalenceOptions(_ context.Context, _ client.Client, _ *kueue.Workload) []equality.ComparePodSetsOption {
+	return j.options
+}
+
 func TestEquivalentToWorkload(t *testing.T) {
 	const (
 		testJobName = "test-job"
@@ -1349,17 +1744,62 @@ func TestEquivalentToWorkload(t *testing.T) {
 		PodAnnotation(kueue.PodSetUnconstrainedTopologyAnnotation, "not-a-bool").
 		Obj())
 
+	tasJob := (*job.Job)(testingjob.MakeJob(testJobName, testNS).
+		UID(testJobUID).
+		PodAnnotation(kueue.PodSetRequiredTopologyAnnotation, corev1.LabelHostname).
+		Obj())
+
+	preferredTASJob := func(suspended bool) *job.Job {
+		return (*job.Job)(testingjob.MakeJob(testJobName, testNS).
+			UID(testJobUID).
+			PodAnnotation(kueue.PodSetPreferredTopologyAnnotation, "cloud.google.com/gce-topology-block").
+			Suspend(suspended).
+			Obj())
+	}
+
+	// A Workload created while the TopologyAwareScheduling feature gate was
+	// disabled has no topology request, even though its job requests one.
+	wlWithoutTopologyRequest := utiltestingapi.MakeWorkload("wl-without-topology-request", testNS).
+		PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 1).
+			PodSpec(preferredTASJob(false).Spec.Template.Spec).
+			Obj()).
+		ControllerReference(testGVK, testJobName, testJobUID)
+
+	wlAdmittedWithoutTAS := wlWithoutTopologyRequest.Clone().
+		ReserveQuotaAt(utiltestingapi.MakeAdmission("cq").PodSets(
+			kueue.PodSetAssignment{Name: kueue.DefaultPodSetName},
+		).Obj(), time.Now().Truncate(time.Hour)).
+		AdmittedAt(true, time.Now().Truncate(time.Hour))
+
 	baseWl := utiltestingapi.MakeWorkload("base", testNS).
 		PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 1).
 			PodSpec(baseJob().Spec.Template.Spec).
-			PodIndexLabel(ptr.To(batchv1.JobCompletionIndexAnnotation)).
+			PodIndexLabel(new(batchv1.JobCompletionIndexAnnotation)).
 			Obj())
+
+	tasWlWithoutIndex := utiltestingapi.MakeWorkload("tas-wl", testNS).
+		PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 1).
+			PodSpec(tasJob.Spec.Template.Spec).
+			RequiredTopologyRequest(corev1.LabelHostname).
+			Obj()).
+		ControllerReference(testGVK, testJobName, testJobUID).
+		Obj()
 
 	admittedWl := baseWl.Clone().
 		ReserveQuotaAt(utiltestingapi.MakeAdmission("cq").PodSets(
 			kueue.PodSetAssignment{Name: kueue.DefaultPodSetName},
 		).Obj(), time.Now().Truncate(time.Hour)).
 		AdmittedAt(true, time.Now().Truncate(time.Hour))
+	runtimeClassJob := baseJob()
+	runtimeClassJob.Spec.Template.Spec.RuntimeClassName = new("kata")
+	runtimeClassJob.Spec.Suspend = new(true)
+	runningRuntimeClassJob := baseJob()
+	runningRuntimeClassJob.Spec.Template.Spec.RuntimeClassName = new("kata")
+	runningRuntimeClassJob.Spec.Suspend = new(false)
+	stoppingRuntimeClassJob := baseJob()
+	stoppingRuntimeClassJob.Spec.Template.Spec.RuntimeClassName = new("kata")
+	stoppingRuntimeClassJob.Spec.Suspend = new(true)
+	stoppingRuntimeClassJob.Status.Active = 1
 
 	testCases := map[string]struct {
 		featureGates map[featuregate.Feature]bool
@@ -1381,8 +1821,7 @@ func TestEquivalentToWorkload(t *testing.T) {
 			want: false,
 		},
 		"matching UID when FinishOrphanedWorkloads is enabled": {
-			featureGates: map[featuregate.Feature]bool{features.FinishOrphanedWorkloads: true},
-			job:          baseJob(),
+			job: baseJob(),
 			wl: baseWl.Clone().Name("owned-matching-uid").
 				ControllerReference(testGVK, testJobName, testJobUID).
 				Obj(),
@@ -1401,11 +1840,11 @@ func TestEquivalentToWorkload(t *testing.T) {
 			wl: utiltestingapi.MakeWorkload("owned-admitted-partial", testNS).
 				PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 2).
 					PodSpec(partiallyAdmittedJob(true).Spec.Template.Spec).
-					PodIndexLabel(ptr.To(batchv1.JobCompletionIndexAnnotation)).
+					PodIndexLabel(new(batchv1.JobCompletionIndexAnnotation)).
 					SetMinimumCount(1).
 					Obj()).
 				ReserveQuotaAt(utiltestingapi.MakeAdmission("cq").PodSets(
-					kueue.PodSetAssignment{Name: kueue.DefaultPodSetName, Count: ptr.To[int32](1)},
+					kueue.PodSetAssignment{Name: kueue.DefaultPodSetName, Count: new(int32(1))},
 				).Obj(), time.Now().Truncate(time.Hour)).
 				AdmittedAt(true, time.Now().Truncate(time.Hour)).
 				ControllerReference(testGVK, testJobName, testJobUID).
@@ -1423,11 +1862,11 @@ func TestEquivalentToWorkload(t *testing.T) {
 			wl: utiltestingapi.MakeWorkload("owned-admitted-partial-running", testNS).
 				PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 2).
 					PodSpec(partiallyAdmittedJob(false).Spec.Template.Spec).
-					PodIndexLabel(ptr.To(batchv1.JobCompletionIndexAnnotation)).
+					PodIndexLabel(new(batchv1.JobCompletionIndexAnnotation)).
 					SetMinimumCount(1).
 					Obj()).
 				ReserveQuotaAt(utiltestingapi.MakeAdmission("cq").PodSets(
-					kueue.PodSetAssignment{Name: kueue.DefaultPodSetName, Count: ptr.To[int32](1)},
+					kueue.PodSetAssignment{Name: kueue.DefaultPodSetName, Count: new(int32(1))},
 				).Obj(), time.Now().Truncate(time.Hour)).
 				AdmittedAt(true, time.Now().Truncate(time.Hour)).
 				ControllerReference(testGVK, testJobName, testJobUID).
@@ -1457,8 +1896,7 @@ func TestEquivalentToWorkload(t *testing.T) {
 			want: false,
 		},
 		"matching controller with a stale UID (FinishOrphanedWorkloads)": {
-			featureGates: map[featuregate.Feature]bool{features.FinishOrphanedWorkloads: true},
-			job:          baseJob(),
+			job: baseJob(),
 			wl: baseWl.Clone().Name("stale-uid").
 				ControllerReference(testGVK, testJobName, "old-uid").
 				Obj(),
@@ -1476,7 +1914,7 @@ func TestEquivalentToWorkload(t *testing.T) {
 			wl: utiltestingapi.MakeWorkload("owned-diff-pods", testNS).
 				PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 2).
 					PodSpec(baseJob().Spec.Template.Spec).
-					PodIndexLabel(ptr.To(batchv1.JobCompletionIndexAnnotation)).
+					PodIndexLabel(new(batchv1.JobCompletionIndexAnnotation)).
 					Obj()).
 				ControllerReference(testGVK, testJobName, testJobUID).
 				Obj(),
@@ -1497,24 +1935,103 @@ func TestEquivalentToWorkload(t *testing.T) {
 				Obj(),
 			want: true,
 		},
+		"suspended job with a different runtime class is out of sync": {
+			job: runtimeClassJob,
+			wl: baseWl.Clone().Name("owned-runtime-class-suspended").
+				ControllerReference(testGVK, testJobName, testJobUID).
+				Obj(),
+			want: false,
+		},
+		"admitted but suspended job with no active pods is out of sync": {
+			job: runtimeClassJob,
+			wl: admittedWl.Clone().Name("owned-runtime-class-admitted-suspended").
+				ControllerReference(testGVK, testJobName, testJobUID).
+				Obj(),
+			want: false,
+		},
+		"running job without a reservation is out of sync": {
+			job: runningRuntimeClassJob,
+			wl: baseWl.Clone().Name("owned-runtime-class-running-unreserved").
+				ControllerReference(testGVK, testJobName, testJobUID).
+				Obj(),
+			want: false,
+		},
+		"running admitted job retains its older runtime class comparison": {
+			job: runningRuntimeClassJob,
+			wl: admittedWl.Clone().Name("owned-runtime-class-running-admitted").
+				ControllerReference(testGVK, testJobName, testJobUID).
+				Obj(),
+			want: true,
+		},
+		"suspended admitted job with active pods retains its reservation": {
+			job: stoppingRuntimeClassJob,
+			wl: admittedWl.Clone().Name("owned-runtime-class-stopping-admitted").
+				ControllerReference(testGVK, testJobName, testJobUID).
+				Obj(),
+			want: true,
+		},
 		"admitted workload with different pod sets and a suspended job": {
 			job: baseJob(),
 			wl: admittedWl.Clone().Name("owned-admitted-diff").
 				PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 2).
 					PodSpec(baseJob().Spec.Template.Spec).
-					PodIndexLabel(ptr.To(batchv1.JobCompletionIndexAnnotation)).
+					PodIndexLabel(new(batchv1.JobCompletionIndexAnnotation)).
 					Obj()).
 				ControllerReference(testGVK, testJobName, testJobUID).
 				Obj(),
 			want: false,
 		},
 		"error reading job pod sets is propagated": {
-			featureGates: map[featuregate.Feature]bool{features.TopologyAwareScheduling: true},
-			job:          invalidTASJob,
+			job: invalidTASJob,
 			wl: baseWl.Clone().Name("owned").
 				ControllerReference(testGVK, testJobName, testJobUID).
 				Obj(),
 			wantErr: true,
+		},
+		"custom equivalence options: WithIgnoreTopologyIndexLabels matches missing index on workload": {
+			job:  &jobWithCustomEquivalence{Job: tasJob, options: []equality.ComparePodSetsOption{equality.WithIgnoreTopologyIndexLabels()}},
+			wl:   tasWlWithoutIndex,
+			want: true,
+		},
+		"without custom equivalence options: missing index on workload does not match": {
+			job:  tasJob,
+			wl:   tasWlWithoutIndex,
+			want: false,
+		},
+		"workload admitted without TAS matches a running job that requests a topology": {
+			job:  preferredTASJob(false),
+			wl:   wlAdmittedWithoutTAS.DeepCopy(),
+			want: true,
+		},
+		"workload with quota reserved without TAS but not admitted does not match a job that requests a topology": {
+			job: preferredTASJob(true),
+			wl: wlWithoutTopologyRequest.Clone().
+				ReserveQuotaAt(utiltestingapi.MakeAdmission("cq").PodSets(
+					kueue.PodSetAssignment{Name: kueue.DefaultPodSetName},
+				).Obj(), time.Now().Truncate(time.Hour)).
+				Obj(),
+			want: false,
+		},
+		"workload admitted with TAS does not match a running job that requests a different topology": {
+			job: preferredTASJob(false),
+			wl: utiltestingapi.MakeWorkload("wl-admitted-with-tas", testNS).
+				PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 1).
+					PodSpec(preferredTASJob(false).Spec.Template.Spec).
+					RequiredTopologyRequest(corev1.LabelHostname).
+					PodIndexLabel(new(batchv1.JobCompletionIndexAnnotation)).
+					Obj()).
+				ReserveQuotaAt(utiltestingapi.MakeAdmission("cq").PodSets(
+					kueue.PodSetAssignment{
+						Name: kueue.DefaultPodSetName,
+						TopologyAssignment: utiltestingapi.MakeTopologyAssignment([]string{corev1.LabelHostname}).
+							Domain(utiltas.TopologyDomainAssignment{Values: []string{"node-1"}, Count: 1}).
+							Obj(),
+					},
+				).Obj(), time.Now().Truncate(time.Hour)).
+				AdmittedAt(true, time.Now().Truncate(time.Hour)).
+				ControllerReference(testGVK, testJobName, testJobUID).
+				Obj(),
+			want: false,
 		},
 	}
 	for name, tc := range testCases {
@@ -1949,6 +2466,29 @@ func TestProcessOptions(t *testing.T) {
 				Clock:                      fakeClock,
 			},
 		},
+		"Kueue's internal labels and annotations are dropped from the keys to copy": {
+			inputOpts: []Option{
+				WithLabelKeysToCopy(sets.New("toCopyKey",
+					kueue.MultiKueueOriginLabel,
+					constants.ConcurrentAdmissionParentLabelKey,
+					constants.JobUIDLabel,
+				)),
+				WithAnnotationsToCopy(sets.New("toCopyAnnotation",
+					constants.ComponentWorkloadIndexAnnotation,
+					constants.JobOwnerGVKAnnotation,
+					constants.JobOwnerNameAnnotation,
+					constants.WorkloadAllowedResourceFlavorAnnotation,
+					kueue.WorkloadSliceNameAnnotation,
+					workloadslicing.WorkloadSliceReplacementFor,
+					podconstants.IsGroupWorkloadAnnotationKey,
+				)),
+			},
+			wantOpts: Options{
+				LabelKeysToCopy:   sets.New("toCopyKey"),
+				AnnotationsToCopy: sets.New("toCopyAnnotation"),
+				Clock:             clock.RealClock{},
+			},
+		},
 		"a single option is passed": {
 			inputOpts: []Option{
 				WithManageJobsWithoutQueueName(true),
@@ -1979,6 +2519,203 @@ func TestProcessOptions(t *testing.T) {
 			if diff := cmp.Diff(tc.wantOpts, gotOpts,
 				cmpopts.IgnoreUnexported(kubeversion.ServerVersionFetcher{}, testingclock.FakePassiveClock{}, testingclock.FakeClock{})); len(diff) != 0 {
 				t.Errorf("Unexpected error from ProcessOptions (-want,+got):\n%s", diff)
+			}
+		})
+	}
+}
+
+func TestNonInheritableLabelsIn(t *testing.T) {
+	cases := map[string]struct {
+		keys []string
+		want []string
+	}{
+		"only user labels": {
+			keys: []string{"team", "project"},
+			want: []string{},
+		},
+		"internal labels among user labels": {
+			keys: []string{
+				"team",
+				kueue.MultiKueueOriginLabel,
+				constants.JobUIDLabel,
+				constants.ConcurrentAdmissionParentLabelKey,
+				kueue.MultiKueueOriginLabel,
+			},
+			want: []string{
+				constants.ConcurrentAdmissionParentLabelKey,
+				constants.JobUIDLabel,
+				kueue.MultiKueueOriginLabel,
+			},
+		},
+		"the key of an internal annotation": {
+			keys: []string{constants.JobOwnerNameAnnotation},
+			want: []string{},
+		},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			if diff := cmp.Diff(tc.want, NonInheritableLabelsIn(tc.keys)); diff != "" {
+				t.Errorf("NonInheritableLabelsIn() (-want,+got):\n%s", diff)
+			}
+		})
+	}
+}
+
+func TestIsReservedAnnotationKey(t *testing.T) {
+	cases := map[string]bool{
+		"team":                                 false,
+		"example.com/team":                     false,
+		"kueue.x-k8s.io.example.com/team":      false,
+		"notkueue.x-k8s.io/team":               false,
+		"example.com/kueue.x-k8s.io":           false,
+		"kueue.x-k8s.io/priority-boost":        true,
+		"provreq.kueue.x-k8s.io/max-run-time":  true,
+		"alpha.kueue.x-k8s.io/some-future-key": true,
+	}
+	for key, want := range cases {
+		t.Run(key, func(t *testing.T) {
+			if got := IsReservedAnnotationKey(key); got != want {
+				t.Errorf("IsReservedAnnotationKey(%q) = %t, want %t", key, got, want)
+			}
+		})
+	}
+}
+
+func TestKeysToCopy(t *testing.T) {
+	workloadKind := new(configapi.SourceKindWorkload)
+	metricLabels := []configapi.ControllerMetricsCustomLabel{
+		{Name: "team", SourceKind: workloadKind},
+		{Name: "project", SourceKind: workloadKind, SourceLabelKey: "example.com/project"},
+		{Name: "cost_center", SourceKind: workloadKind, SourceAnnotationKey: "example.com/cost-center"},
+		{Name: "flavor", SourceAnnotationKey: "example.com/flavor"},
+	}
+	cases := map[string]struct {
+		customMetricLabels bool
+		// annotationKeysToCopyOff disables the AnnotationKeysToCopy gate, which is on by default.
+		annotationKeysToCopyOff bool
+		cfg                     *configapi.Configuration
+		wantLabels              sets.Set[string]
+		wantAnnotations         sets.Set[string]
+	}{
+		"AnnotationKeysToCopy off, field set": {
+			annotationKeysToCopyOff: true,
+			cfg: &configapi.Configuration{
+				Integrations: &configapi.Integrations{
+					LabelKeysToCopy:      []string{"toCopyKey"},
+					AnnotationKeysToCopy: []string{"toCopyAnnotation", "example.com/owner"},
+				},
+				Metrics: configapi.ControllerMetrics{CustomLabels: metricLabels},
+			},
+			wantLabels:      sets.New("toCopyKey"),
+			wantAnnotations: sets.New[string](),
+		},
+		"AnnotationKeysToCopy off, metric sources keep reserved keys": {
+			customMetricLabels:      true,
+			annotationKeysToCopyOff: true,
+			cfg: &configapi.Configuration{
+				Integrations: &configapi.Integrations{
+					LabelKeysToCopy:      []string{"toCopyKey"},
+					AnnotationKeysToCopy: []string{"toCopyAnnotation"},
+				},
+				Metrics: configapi.ControllerMetrics{CustomLabels: []configapi.ControllerMetricsCustomLabel{
+					{Name: "cost_center", SourceKind: workloadKind, SourceAnnotationKey: "example.com/cost-center"},
+					{Name: "gated_by", SourceKind: workloadKind, SourceAnnotationKey: "kueue.x-k8s.io/admission-gated-by"},
+				}},
+			},
+			wantLabels:      sets.New("toCopyKey"),
+			wantAnnotations: sets.New("example.com/cost-center", "kueue.x-k8s.io/admission-gated-by"),
+		},
+		"CustomMetricLabels off, field set": {
+			cfg: &configapi.Configuration{
+				Integrations: &configapi.Integrations{
+					LabelKeysToCopy:      []string{"toCopyKey"},
+					AnnotationKeysToCopy: []string{"toCopyAnnotation", "example.com/owner"},
+				},
+				Metrics: configapi.ControllerMetrics{CustomLabels: metricLabels},
+			},
+			wantLabels:      sets.New("toCopyKey"),
+			wantAnnotations: sets.New("toCopyAnnotation", "example.com/owner"),
+		},
+		"CustomMetricLabels on, field set and metric sources": {
+			customMetricLabels: true,
+			cfg: &configapi.Configuration{
+				Integrations: &configapi.Integrations{
+					LabelKeysToCopy:      []string{"toCopyKey"},
+					AnnotationKeysToCopy: []string{"toCopyAnnotation", "example.com/cost-center"},
+				},
+				Metrics: configapi.ControllerMetrics{CustomLabels: metricLabels},
+			},
+			wantLabels:      sets.New("toCopyKey", "team", "example.com/project"),
+			wantAnnotations: sets.New("toCopyAnnotation", "example.com/cost-center"),
+		},
+		"CustomMetricLabels off, neither": {
+			cfg: &configapi.Configuration{
+				Integrations: &configapi.Integrations{},
+			},
+			wantLabels:      sets.New[string](),
+			wantAnnotations: sets.New[string](),
+		},
+		"CustomMetricLabels on, only metric sources": {
+			customMetricLabels: true,
+			cfg: &configapi.Configuration{
+				Integrations: &configapi.Integrations{},
+				Metrics:      configapi.ControllerMetrics{CustomLabels: metricLabels},
+			},
+			wantLabels:      sets.New("team", "example.com/project"),
+			wantAnnotations: sets.New("example.com/cost-center"),
+		},
+		"reserved sourceAnnotationKey is removed": {
+			customMetricLabels: true,
+			cfg: &configapi.Configuration{
+				Integrations: &configapi.Integrations{
+					AnnotationKeysToCopy: []string{"toCopyAnnotation"},
+				},
+				Metrics: configapi.ControllerMetrics{CustomLabels: []configapi.ControllerMetricsCustomLabel{
+					{Name: "cost_center", SourceKind: workloadKind, SourceAnnotationKey: "example.com/cost-center"},
+					{Name: "gated_by", SourceKind: workloadKind, SourceAnnotationKey: "kueue.x-k8s.io/admission-gated-by"},
+					{Name: "max_run_time", SourceKind: workloadKind, SourceAnnotationKey: "provreq.kueue.x-k8s.io/max-run-time"},
+					{Name: "job_uid", SourceKind: workloadKind, SourceLabelKey: constants.JobUIDLabel},
+				}},
+			},
+			wantLabels:      sets.New(constants.JobUIDLabel),
+			wantAnnotations: sets.New("toCopyAnnotation", "example.com/cost-center"),
+		},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			features.SetFeatureGatesDuringTest(t, map[featuregate.Feature]bool{
+				features.CustomMetricLabels:   tc.customMetricLabels,
+				features.AnnotationKeysToCopy: !tc.annotationKeysToCopyOff,
+			})
+			gotLabels, gotAnnotations := KeysToCopy(utiltesting.NewLogger(t), tc.cfg)
+			if diff := cmp.Diff(tc.wantLabels, gotLabels); diff != "" {
+				t.Errorf("Unexpected label keys (-want,+got):\n%s", diff)
+			}
+			if diff := cmp.Diff(tc.wantAnnotations, gotAnnotations); diff != "" {
+				t.Errorf("Unexpected annotation keys (-want,+got):\n%s", diff)
+			}
+		})
+	}
+}
+
+func TestKeysToCopyLogsIgnoredField(t *testing.T) {
+	cases := map[string]struct {
+		annotationKeysToCopy []string
+		wantLogs             int
+	}{
+		"field set":   {annotationKeysToCopy: []string{"toCopyAnnotation"}, wantLogs: 1},
+		"field unset": {wantLogs: 0},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			features.SetFeatureGateDuringTest(t, features.AnnotationKeysToCopy, false)
+			var logs []string
+			log := funcr.New(func(_, args string) { logs = append(logs, args) }, funcr.Options{Verbosity: 1})
+			KeysToCopy(log, &configapi.Configuration{
+				Integrations: &configapi.Integrations{AnnotationKeysToCopy: tc.annotationKeysToCopy},
+			})
+			if len(logs) != tc.wantLogs {
+				t.Errorf("Got %d log lines, want %d: %v", len(logs), tc.wantLogs, logs)
 			}
 		})
 	}
@@ -2035,14 +2772,59 @@ func TestReconcileGenericJobWithWaitForPodsReady(t *testing.T) {
 		LastTransitionTime: metav1.NewTime(admittedAt),
 	}
 
+	// The admitted slice runs 1 Pod while the scale-up slice for 2 Pods waits for quota.
+	elasticWorkload := utiltestingapi.MakeWorkload("job-"+jobName, metav1.NamespaceDefault).
+		Finalizers(kueue.ResourceInUseFinalizerName).
+		Annotation(kueueconstants.ElasticJobAnnotation, "true").
+		Label(constants.JobUIDLabel, jobName).
+		ControllerReference(testGVK, jobName, jobName).
+		Queue(testLocalQueueName)
+	admittedSlice := elasticWorkload.Clone().
+		Creation(admittedAt.Add(-time.Hour)).
+		PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 1).Obj()).
+		ReserveQuotaAt(
+			utiltestingapi.MakeAdmission("default-cq").
+				PodSets(utiltestingapi.MakePodSetAssignment(kueue.DefaultPodSetName).Count(1).Obj()).
+				Obj(),
+			admittedAt,
+		).
+		AdmittedAt(true, admittedAt)
+	pendingSlice := elasticWorkload.Clone().
+		Name("job-"+jobName+"-scale-up").
+		Annotation(kueue.WorkloadSliceNameAnnotation, "job-"+jobName).
+		Annotation(workloadslicing.WorkloadSliceReplacementFor, metav1.NamespaceDefault+"/job-"+jobName).
+		Creation(admittedAt).
+		PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 2).Obj())
+	elasticJob := testingjob.MakeJob(jobName, metav1.NamespaceDefault).
+		UID(jobName).
+		Label(constants.QueueLabel, string(testLocalQueueName)).
+		SetAnnotation(kueueconstants.ElasticJobAnnotation, "true").
+		Parallelism(2).
+		Completions(2).
+		Suspend(false).
+		Containers(corev1.Container{Name: "c", Resources: corev1.ResourceRequirements{Requests: make(corev1.ResourceList)}})
+
 	testCases := map[string]struct {
-		configuration    *configapi.WaitForPodsReady
-		features         map[featuregate.Feature]bool
-		workload         *kueue.Workload
+		configuration *configapi.WaitForPodsReady
+		features      map[featuregate.Feature]bool
+		workload      *kueue.Workload
+		// extraWorkloads must never get a PodsReady condition.
+		extraWorkloads   []client.Object
 		job              GenericJob
 		wantError        error
 		wantPodCondition *metav1.Condition
 	}{
+		"pending scale-up probe with the default atomic strategy: readiness uses the admitted count": {
+			workload:         admittedSlice.Clone().Obj(),
+			extraWorkloads:   []client.Object{pendingSlice.Clone().Obj()},
+			job:              (*job.Job)(elasticJob.Clone().Ready(1).Obj()),
+			wantPodCondition: &ready,
+		},
+		"pending slice without an admitted slice: PodsReady=False stays on the pending slice": {
+			workload:         elasticWorkload.Clone().PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 2).Obj()).Obj(),
+			job:              (*job.Job)(elasticJob.Clone().Ready(0).Obj()),
+			wantPodCondition: &notReady,
+		},
 		"non-admitted workload resets readiness without changing scheduling": {
 			features:         map[featuregate.Feature]bool{features.WaitForPodsReadyUnscheduledTimeout: true},
 			workload:         resetWorkload.Clone().Condition(ready).Condition(scheduled).Obj(),
@@ -2515,10 +3297,13 @@ func TestReconcileGenericJobWithWaitForPodsReady(t *testing.T) {
 			managedNamespace := utiltesting.MakeNamespaceWrapper(metav1.NamespaceDefault).
 				Label("managed-by-kueue", "true").
 				Obj()
+			objs := []client.Object{tc.workload, tc.job.Object(), managedNamespace}
+			objs = append(objs, tc.extraWorkloads...)
 			builder := utiltesting.NewClientBuilder(batchv1.AddToScheme, kueue.AddToScheme).
-				WithObjects(tc.workload, tc.job.Object(), managedNamespace).
-				WithStatusSubresource(tc.workload, tc.job.Object()).
+				WithObjects(objs...).
+				WithStatusSubresource(&kueue.Workload{}, tc.job.Object()).
 				WithIndex(&kueue.Workload{}, indexer.OwnerReferenceIndexKey(testGVK), indexer.WorkloadOwnerIndexFunc(testGVK)).
+				WithIndex(&kueue.Workload{}, indexer.WorkloadSliceNameKey, indexer.IndexWorkloadSliceName).
 				WithInterceptorFuncs(interceptor.Funcs{
 					SubResourceApply: func(ctx context.Context, client client.Client, subResourceName string, applyConf runtime.ApplyConfiguration, opts ...client.SubResourceApplyOption) error {
 						if subResourceName == "status" && tc.wantError != nil {
@@ -2551,9 +3336,18 @@ func TestReconcileGenericJobWithWaitForPodsReady(t *testing.T) {
 			if diff := cmp.Diff(wantScheduled, apimeta.FindStatusCondition(gotWl.Status.Conditions, kueue.WorkloadPodsScheduled)); diff != "" {
 				t.Errorf("unexpected PodsScheduled condition (-want,+got):\n%s", diff)
 			}
-			gotPodCondition := apimeta.FindStatusCondition(gotWl.Status.Conditions, tc.wantPodCondition.Type)
+			gotPodCondition := apimeta.FindStatusCondition(gotWl.Status.Conditions, kueue.WorkloadPodsReady)
 			if diff := cmp.Diff(tc.wantPodCondition, gotPodCondition, cmpopts.IgnoreFields(metav1.Condition{}, "LastTransitionTime", "ObservedGeneration")); diff != "" {
 				t.Errorf("unexpected PodsReady condition (-want,+got):\n%s", diff)
+			}
+			for _, extra := range tc.extraWorkloads {
+				var gotExtra kueue.Workload
+				if err := cl.Get(ctx, client.ObjectKeyFromObject(extra), &gotExtra); err != nil {
+					t.Fatalf("failed to get workload %q: %v", extra.GetName(), err)
+				}
+				if cond := apimeta.FindStatusCondition(gotExtra.Status.Conditions, kueue.WorkloadPodsReady); cond != nil {
+					t.Errorf("workload %q must not get a PodsReady condition, got %v", extra.GetName(), cond)
+				}
 			}
 		})
 	}
@@ -2638,8 +3432,89 @@ func TestReconcileGenericJob_EvictionClearsQuotaReservation(t *testing.T) {
 	}
 }
 
+// TestReconcileJobSetReclaimablePods covers how the reconciler updates a workload's
+// reclaimablePods depending on its eviction/quota state (kueue#14811). It uses a JobSet
+// because that is the job type that actually produces a reclaimable decrease: a Recreate
+// restart moves a succeeded child back to running, dropping its Succeeded count to zero.
+func TestReconcileJobSetReclaimablePods(t *testing.T) {
+	gvk := v1alpha2.GroupVersion.WithKind("JobSet")
+	reclaimableOne := []kueue.ReclaimablePod{{Name: "rj", Count: 1}}
+
+	testCases := map[string]struct {
+		evicted         bool
+		wantReclaimable []kueue.ReclaimablePod
+	}{
+		"evicted and holding quota: reclaimable pods are retained": {
+			evicted:         true,
+			wantReclaimable: reclaimableOne,
+		},
+		"not evicted: reclaimable pods are removed": {
+			evicted:         false,
+			wantReclaimable: nil,
+		},
+	}
+
+	for name, tc := range testCases {
+		t.Run(name, func(t *testing.T) {
+			ctx, _ := utiltesting.ContextWithLog(t)
+
+			// A suspended JobSet whose replicated job has one active pod and none succeeded:
+			// IsActive() is true (so the workload keeps holding quota), and ReclaimablePods() is
+			// empty.
+			jobSetObj := jobset.MakeJobSet("job-1", "ns").
+				ReplicatedJobs(jobset.ReplicatedJobRequirements{Name: "rj", Replicas: 2, Parallelism: 1, Completions: 1}).
+				Queue("cq").UID("job-1").Suspend(true).
+				JobsStatus(v1alpha2.ReplicatedJobStatus{Name: "rj", Active: 1}).
+				Obj()
+			genericJob := (*workloadjobset.JobSet)(jobSetObj)
+			basePodSets, err := genericJob.PodSets(ctx, nil)
+			if err != nil {
+				t.Fatalf("getting job pod sets: %v", err)
+			}
+
+			wlWrapper := utiltestingapi.MakeWorkload("job-1", "ns").
+				PodSets(basePodSets...).
+				ControllerReference(gvk, "job-1", "job-1")
+			if tc.evicted {
+				wlWrapper = wlWrapper.ReserveQuotaAt(utiltestingapi.MakeAdmission("cq").Obj(), time.Now())
+				wlWrapper = wlWrapper.Condition(metav1.Condition{
+					Type:   kueue.WorkloadEvicted,
+					Status: metav1.ConditionTrue,
+					Reason: kueue.WorkloadEvictedByPodsReadyTimeout,
+				})
+			}
+			wl := wlWrapper.Obj()
+
+			cl := utiltesting.NewClientBuilder(v1alpha2.AddToScheme).
+				WithObjects(jobSetObj, wl, utiltesting.MakeNamespace("ns")).
+				WithStatusSubresource(jobSetObj, wl).
+				WithIndex(&kueue.Workload{}, indexer.OwnerReferenceIndexKey(gvk), indexer.WorkloadOwnerIndexFunc(gvk)).
+				Build()
+
+			// Seed the reclaimable pods through the reconciler's own field manager so a later
+			// empty apply can actually remove them.
+			if err := workload.UpdateReclaimablePods(ctx, cl, wl, reclaimableOne); err != nil {
+				t.Fatalf("seeding reclaimable pods: %v", err)
+			}
+
+			r := NewReconciler(cl, &utiltesting.EventRecorder{})
+			req := controllerruntime.Request{Namespace: "ns", Name: "job-1"}
+			if _, err := r.ReconcileGenericJob(ctx, req, genericJob); err != nil {
+				t.Fatalf("ReconcileGenericJob() unexpected error: %v", err)
+			}
+
+			var gotWl kueue.Workload
+			if err := cl.Get(ctx, client.ObjectKeyFromObject(wl), &gotWl); err != nil {
+				t.Fatalf("failed to get workload: %v", err)
+			}
+			if diff := cmp.Diff(tc.wantReclaimable, gotWl.Status.ReclaimablePods, cmpopts.EquateEmpty()); diff != "" {
+				t.Errorf("unexpected reclaimablePods (-want,+got):\n%s", diff)
+			}
+		})
+	}
+}
+
 func TestConstructWorkloadForPartialScaleUp(t *testing.T) {
-	features.SetFeatureGateDuringTest(t, features.ElasticJobsViaWorkloadSlices, true)
 	features.SetFeatureGateDuringTest(t, features.ElasticJobsViaWorkloadSlicesWithPartialReplicaScaleUp, true)
 
 	ctx, _ := utiltesting.ContextWithLog(t)
@@ -2892,5 +3767,73 @@ func TestConstructWorkloadForPartialScaleUp(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestReconcilePrebuiltWorkloadFinishesReplacedSlice(t *testing.T) {
+	ctx, _ := utiltesting.ContextWithLog(t)
+	now := time.Now().Truncate(time.Second)
+	gvk := batchv1.SchemeGroupVersion.WithKind("Job")
+	obj := testingjob.MakeJob("job", "ns").UID("job-uid").Queue("q").Suspend(false).
+		PrebuiltWorkloadLabel("new").
+		SetAnnotation(workloadslicing.EnabledAnnotationKey, workloadslicing.EnabledAnnotationValue).Obj()
+	// The scheduler admitted the replacement but failed to finish the old slice.
+	old := utiltestingapi.MakeWorkload("old", "ns").
+		ControllerReference(gvk, obj.Name, string(obj.UID)).
+		PodSets(*utiltestingapi.MakePodSet("main", 1).Obj()).
+		ReserveQuotaAt(utiltestingapi.MakeAdmission("cq").Obj(), now).AdmittedAt(true, now).Obj()
+	// The successor starts without an owner reference and must be adopted by the job.
+	replacement := utiltestingapi.MakeWorkload("new", "ns").Queue("q").
+		Annotation(kueue.WorkloadSliceNameAnnotation, "old").
+		Annotation(workloadslicing.WorkloadSliceReplacementFor, "ns/old").
+		PodSets(*utiltestingapi.MakePodSet("main", 2).Obj()).
+		ReserveQuotaAt(utiltestingapi.MakeAdmission("cq").Obj(), now).AdmittedAt(true, now).Obj()
+	workloads := []*kueue.Workload{old, replacement}
+
+	cl := utiltesting.NewClientBuilder().WithObjects(utiltesting.MakeNamespace("ns"), obj, old, replacement).
+		WithStatusSubresource(&kueue.Workload{}).
+		WithIndex(&kueue.Workload{}, indexer.WorkloadSliceNameKey, indexer.IndexWorkloadSliceName).
+		WithInterceptorFuncs(interceptor.Funcs{SubResourceApply: utiltesting.TreatSSAAsStrategicMergeForApplyConfiguration}).
+		Build()
+	mgj := mocks.NewMockGenericJob(gomock.NewController(t))
+	mgj.EXPECT().Object().Return(obj).AnyTimes()
+	mgj.EXPECT().GVK().Return(gvk).AnyTimes()
+	mgj.EXPECT().IsSuspended().Return(false).AnyTimes()
+	mgj.EXPECT().IsActive().Return(true).AnyTimes()
+	mgj.EXPECT().Finished(gomock.Any()).Return("", false, false).AnyTimes()
+	mgj.EXPECT().PodsReady(gomock.Any(), gomock.Any(), gomock.Any()).Return(false).AnyTimes()
+	mgj.EXPECT().PodSets(gomock.Any(), gomock.Any()).Return(replacement.Spec.PodSets, nil).AnyTimes()
+	rec := NewReconciler(cl, &utiltesting.EventRecorder{})
+	req := controllerruntime.Request{NamespacedName: client.ObjectKeyFromObject(obj)}
+
+	if _, err := rec.ReconcileGenericJob(ctx, req, mgj); err != nil {
+		t.Fatal(err)
+	}
+
+	list := &kueue.WorkloadList{}
+	if err := cl.List(ctx, list); err != nil {
+		t.Fatal(err)
+	}
+	if len(list.Items) != len(workloads) {
+		t.Fatalf("workload count = %d, want %d", len(list.Items), len(workloads))
+	}
+	for _, before := range workloads {
+		got := &kueue.Workload{}
+		if err := cl.Get(ctx, client.ObjectKeyFromObject(before), got); err != nil {
+			t.Fatal(err)
+		}
+		if diff := cmp.Diff(before.Spec.PodSets, got.Spec.PodSets, cmpopts.EquateEmpty()); diff != "" {
+			t.Errorf("PodSets changed: %s", diff)
+		}
+		if before.Name == replacement.Name && !metav1.IsControlledBy(got, obj) {
+			t.Error("prebuilt workload was not adopted by the worker job")
+		}
+		if before.Name == old.Name && !metav1.IsControlledBy(got, obj) {
+			t.Error("predecessor workload lost its controller reference")
+		}
+		wantFinished := before.Name == old.Name
+		if workloadfinish.IsFinished(got) != wantFinished {
+			t.Errorf("%s Finished = %v, want %v", got.Name, workloadfinish.IsFinished(got), wantFinished)
+		}
 	}
 }

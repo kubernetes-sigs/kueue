@@ -32,12 +32,12 @@ import (
 	testingdra "sigs.k8s.io/kueue/pkg/util/testingjobs/dra"
 	"sigs.k8s.io/kueue/pkg/workload"
 	"sigs.k8s.io/kueue/test/integration/framework"
-	"sigs.k8s.io/kueue/test/util"
+	"sigs.k8s.io/kueue/test/util/behavioral"
 )
 
-var _ = ginkgo.Describe("DRA Consumable Capacity Integration", ginkgo.Ordered, ginkgo.ContinueOnFailure, func() {
-	ginkgo.BeforeAll(func() {
-		fwk.StartManager(ctx, cfg, managerSetup(func(c *config.Configuration) {
+var _ = ginkgo.Describe("DRA Consumable Capacity Integration", func() {
+	ginkgo.BeforeEach(func() {
+		fwk.StartManagerForSpec(ctx, cfg, managerSetup(func(c *config.Configuration) {
 			c.Resources.DeviceClassMappings = append(c.Resources.DeviceClassMappings,
 				config.DeviceClassMapping{
 					Name:             "gpu.memory",
@@ -56,10 +56,6 @@ var _ = ginkgo.Describe("DRA Consumable Capacity Integration", ginkgo.Ordered, g
 				},
 			)
 		}))
-	})
-
-	ginkgo.AfterAll(func() {
-		fwk.StopManager(ctx)
 	})
 
 	ginkgo.When("Consumable capacity is configured", func() {
@@ -92,7 +88,7 @@ var _ = ginkgo.Describe("DRA Consumable Capacity Integration", ginkgo.Ordered, g
 						Obj(),
 				).Obj()
 			gomega.Expect(k8sClient.Create(ctx, clusterQueue)).To(gomega.Succeed())
-			util.ExpectClusterQueuesToBeActive(ctx, k8sClient, clusterQueue)
+			behavioral.ExpectClusterQueuesToBeActive(ctx, k8sClient, clusterQueue)
 
 			localQueue = utiltestingapi.MakeLocalQueue("cc-lq", ns.Name).
 				ClusterQueue(clusterQueue.Name).Obj()
@@ -100,15 +96,15 @@ var _ = ginkgo.Describe("DRA Consumable Capacity Integration", ginkgo.Ordered, g
 		})
 
 		ginkgo.AfterEach(func() {
-			gomega.Expect(util.DeleteNamespace(ctx, k8sClient, ns)).To(gomega.Succeed())
-			util.ExpectObjectToBeDeleted(ctx, k8sClient, clusterQueue, true)
-			util.ExpectObjectToBeDeleted(ctx, k8sClient, resourceFlavor, true)
-			util.ExpectObjectToBeDeleted(ctx, k8sClient, vgpuClass, true)
+			gomega.Expect(behavioral.DeleteNamespace(ctx, k8sClient, ns)).To(gomega.Succeed())
+			behavioral.ExpectObjectToBeDeleted(ctx, k8sClient, clusterQueue, true)
+			behavioral.ExpectObjectToBeDeleted(ctx, k8sClient, resourceFlavor, true)
+			behavioral.ExpectObjectToBeDeleted(ctx, k8sClient, vgpuClass, true)
 		})
 
 		ginkgo.It("Should charge explicit capacity request", func() {
 			ginkgo.By("Creating ResourceSlice with capacity dimensions")
-			slice := utiltesting.MakeResourceSlice("cc-explicit-slice", "gpu.example.com").
+			slice := testingdra.MakeResourceSlice("cc-explicit-slice", "gpu.example.com").
 				Pool("node1-gpu0", 1, 1).
 				Device("gpu-0").
 				DeviceCapacity("memory", "80Gi", nil).
@@ -150,12 +146,12 @@ var _ = ginkgo.Describe("DRA Consumable Capacity Integration", ginkgo.Ordered, g
 				g.Expect(assignment.ResourceUsage).To(gomega.HaveKey(corev1.ResourceName("gpu.memory")))
 				memUsage := assignment.ResourceUsage["gpu.memory"]
 				g.Expect(memUsage.Cmp(resource.MustParse("20Gi"))).To(gomega.Equal(0))
-			}, util.Timeout, util.Interval).Should(gomega.Succeed())
+			}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
 		})
 
 		ginkgo.It("Should default to max capacity value when no request specified", func() {
 			ginkgo.By("Creating ResourceSlice with capacity dimensions")
-			slice := utiltesting.MakeResourceSlice("cc-default-slice", "gpu.example.com").
+			slice := testingdra.MakeResourceSlice("cc-default-slice", "gpu.example.com").
 				Pool("node1-gpu0", 1, 1).
 				Device("gpu-0").
 				DeviceCapacity("memory", "80Gi", nil).
@@ -193,17 +189,16 @@ var _ = ginkgo.Describe("DRA Consumable Capacity Integration", ginkgo.Ordered, g
 				assignment := updatedWl.Status.Admission.PodSetAssignments[0]
 				memUsage := assignment.ResourceUsage["gpu.memory"]
 				g.Expect(memUsage.Cmp(resource.MustParse("80Gi"))).To(gomega.Equal(0))
-			}, util.Timeout, util.Interval).Should(gomega.Succeed())
+			}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
 		})
 
 		ginkgo.It("Should default to RequestPolicy.Default when no request specified", func() {
 			ginkgo.By("Creating ResourceSlice with RequestPolicy.Default")
-			defaultQty := resource.MustParse("10Gi")
-			slice := utiltesting.MakeResourceSlice("cc-policy-default-slice", "gpu.example.com").
+			slice := testingdra.MakeResourceSlice("cc-policy-default-slice", "gpu.example.com").
 				Pool("node1-gpu0", 1, 1).
 				Device("gpu-0").
 				DeviceCapacity("memory", "80Gi", &resourcev1.CapacityRequestPolicy{
-					Default: &defaultQty,
+					Default: new(resource.MustParse("10Gi")),
 				}).
 				AllowMultipleAllocations(true).
 				Obj()
@@ -239,17 +234,16 @@ var _ = ginkgo.Describe("DRA Consumable Capacity Integration", ginkgo.Ordered, g
 				assignment := updatedWl.Status.Admission.PodSetAssignments[0]
 				memUsage := assignment.ResourceUsage["gpu.memory"]
 				g.Expect(memUsage.Cmp(resource.MustParse("10Gi"))).To(gomega.Equal(0))
-			}, util.Timeout, util.Interval).Should(gomega.Succeed())
+			}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
 		})
 
 		ginkgo.It("Should round up capacity request to ValidValues", func() {
 			ginkgo.By("Creating ResourceSlice with ValidValues policy")
-			defaultQty := resource.MustParse("10Gi")
-			slice := utiltesting.MakeResourceSlice("cc-validvalues-slice", "gpu.example.com").
+			slice := testingdra.MakeResourceSlice("cc-validvalues-slice", "gpu.example.com").
 				Pool("node1-gpu0", 1, 1).
 				Device("gpu-0").
 				DeviceCapacity("memory", "80Gi", &resourcev1.CapacityRequestPolicy{
-					Default: &defaultQty,
+					Default: new(resource.MustParse("10Gi")),
 					ValidValues: []resource.Quantity{
 						resource.MustParse("10Gi"),
 						resource.MustParse("20Gi"),
@@ -292,24 +286,20 @@ var _ = ginkgo.Describe("DRA Consumable Capacity Integration", ginkgo.Ordered, g
 				assignment := updatedWl.Status.Admission.PodSetAssignments[0]
 				memUsage := assignment.ResourceUsage["gpu.memory"]
 				g.Expect(memUsage.Cmp(resource.MustParse("20Gi"))).To(gomega.Equal(0))
-			}, util.Timeout, util.Interval).Should(gomega.Succeed())
+			}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
 		})
 
 		ginkgo.It("Should round up capacity request to ValidRange with step", func() {
 			ginkgo.By("Creating ResourceSlice with ValidRange policy")
-			defaultQty := resource.MustParse("5Gi")
-			minQty := resource.MustParse("5Gi")
-			maxQty := resource.MustParse("80Gi")
-			stepQty := resource.MustParse("5Gi")
-			slice := utiltesting.MakeResourceSlice("cc-validrange-slice", "gpu.example.com").
+			slice := testingdra.MakeResourceSlice("cc-validrange-slice", "gpu.example.com").
 				Pool("node1-gpu0", 1, 1).
 				Device("gpu-0").
 				DeviceCapacity("memory", "80Gi", &resourcev1.CapacityRequestPolicy{
-					Default: &defaultQty,
+					Default: new(resource.MustParse("5Gi")),
 					ValidRange: &resourcev1.CapacityRequestPolicyRange{
-						Min:  &minQty,
-						Max:  &maxQty,
-						Step: &stepQty,
+						Min:  new(resource.MustParse("5Gi")),
+						Max:  new(resource.MustParse("80Gi")),
+						Step: new(resource.MustParse("5Gi")),
 					},
 				}).
 				AllowMultipleAllocations(true).
@@ -347,12 +337,12 @@ var _ = ginkgo.Describe("DRA Consumable Capacity Integration", ginkgo.Ordered, g
 				assignment := updatedWl.Status.Admission.PodSetAssignments[0]
 				memUsage := assignment.ResourceUsage["gpu.memory"]
 				g.Expect(memUsage.Cmp(resource.MustParse("5Gi"))).To(gomega.Equal(0))
-			}, util.Timeout, util.Interval).Should(gomega.Succeed())
+			}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
 		})
 
 		ginkgo.It("Should multiply capacity charge by request count", func() {
 			ginkgo.By("Creating ResourceSlice with multiple allocatable devices")
-			slice := utiltesting.MakeResourceSlice("cc-count-slice", "gpu.example.com").
+			slice := testingdra.MakeResourceSlice("cc-count-slice", "gpu.example.com").
 				Pool("node1-gpu0", 1, 1).
 				Device("gpu-0").
 				DeviceCapacity("memory", "80Gi", nil).
@@ -394,17 +384,16 @@ var _ = ginkgo.Describe("DRA Consumable Capacity Integration", ginkgo.Ordered, g
 				assignment := updatedWl.Status.Admission.PodSetAssignments[0]
 				memUsage := assignment.ResourceUsage["gpu.memory"]
 				g.Expect(memUsage.Cmp(resource.MustParse("40Gi"))).To(gomega.Equal(0))
-			}, util.Timeout, util.Interval).Should(gomega.Succeed())
+			}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
 		})
 
 		ginkgo.It("Should mark workload inadmissible when request exceeds ValidValues", framework.SlowSpec, func() {
 			ginkgo.By("Creating ResourceSlice with ValidValues policy")
-			defaultQty := resource.MustParse("10Gi")
-			slice := utiltesting.MakeResourceSlice("cc-exceed-slice", "gpu.example.com").
+			slice := testingdra.MakeResourceSlice("cc-exceed-slice", "gpu.example.com").
 				Pool("node1-gpu0", 1, 1).
 				Device("gpu-0").
 				DeviceCapacity("memory", "80Gi", &resourcev1.CapacityRequestPolicy{
-					Default: &defaultQty,
+					Default: new(resource.MustParse("10Gi")),
 					ValidValues: []resource.Quantity{
 						resource.MustParse("10Gi"),
 						resource.MustParse("20Gi"),
@@ -447,12 +436,12 @@ var _ = ginkgo.Describe("DRA Consumable Capacity Integration", ginkgo.Ordered, g
 					gomega.HaveField("Status", metav1.ConditionFalse),
 					gomega.HaveField("Reason", kueue.WorkloadQuotaReservedReasonDRAResourcesUnresolved),
 				)))
-			}, util.MediumTimeout, util.Interval).Should(gomega.Succeed())
+			}, behavioral.MediumTimeout, behavioral.Interval).Should(gomega.Succeed())
 		})
 
 		ginkgo.It("Should mark workload inadmissible when no devices have capacity dimension", framework.SlowSpec, func() {
 			ginkgo.By("Creating ResourceSlice without capacity dimensions")
-			slice := utiltesting.MakeResourceSlice("cc-nodim-slice", "gpu.example.com").
+			slice := testingdra.MakeResourceSlice("cc-nodim-slice", "gpu.example.com").
 				Pool("node1-gpu0", 1, 1).
 				Device("gpu-0").
 				AllowMultipleAllocations(true).
@@ -491,12 +480,12 @@ var _ = ginkgo.Describe("DRA Consumable Capacity Integration", ginkgo.Ordered, g
 					gomega.HaveField("Status", metav1.ConditionFalse),
 					gomega.HaveField("Reason", kueue.WorkloadQuotaReservedReasonDRAResourcesUnresolved),
 				)))
-			}, util.MediumTimeout, util.Interval).Should(gomega.Succeed())
+			}, behavioral.MediumTimeout, behavioral.Interval).Should(gomega.Succeed())
 		})
 
 		ginkgo.It("Should skip device-count charge when capacity sources configured", func() {
 			ginkgo.By("Creating ResourceSlice with capacity")
-			slice := utiltesting.MakeResourceSlice("cc-skipcount-slice", "gpu.example.com").
+			slice := testingdra.MakeResourceSlice("cc-skipcount-slice", "gpu.example.com").
 				Pool("node1-gpu0", 1, 1).
 				Device("gpu-0").
 				DeviceCapacity("memory", "80Gi", nil).
@@ -536,7 +525,7 @@ var _ = ginkgo.Describe("DRA Consumable Capacity Integration", ginkgo.Ordered, g
 				memUsage := assignment.ResourceUsage["gpu.memory"]
 				g.Expect(memUsage.Cmp(resource.MustParse("20Gi"))).To(gomega.Equal(0),
 					"should be 20Gi (capacity), not 1 (device count)")
-			}, util.Timeout, util.Interval).Should(gomega.Succeed())
+			}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
 		})
 
 		ginkgo.It("Should requeue inadmissible workload when ResourceSlice appears", framework.SlowSpec, func() {
@@ -568,10 +557,10 @@ var _ = ginkgo.Describe("DRA Consumable Capacity Integration", ginkgo.Ordered, g
 					gomega.HaveField("Status", metav1.ConditionFalse),
 					gomega.HaveField("Reason", kueue.WorkloadQuotaReservedReasonDRAResourcesUnresolved),
 				)))
-			}, util.MediumTimeout, util.Interval).Should(gomega.Succeed())
+			}, behavioral.MediumTimeout, behavioral.Interval).Should(gomega.Succeed())
 
 			ginkgo.By("Creating ResourceSlice — should trigger requeue")
-			slice := utiltesting.MakeResourceSlice("cc-requeue-slice", "gpu.example.com").
+			slice := testingdra.MakeResourceSlice("cc-requeue-slice", "gpu.example.com").
 				Pool("node1-gpu0", 1, 1).
 				Device("gpu-0").
 				DeviceCapacity("memory", "80Gi", nil).
@@ -590,23 +579,21 @@ var _ = ginkgo.Describe("DRA Consumable Capacity Integration", ginkgo.Ordered, g
 
 				assignment := updatedWl.Status.Admission.PodSetAssignments[0]
 				g.Expect(assignment.ResourceUsage).To(gomega.HaveKey(corev1.ResourceName("gpu.memory")))
-			}, util.Timeout, util.Interval).Should(gomega.Succeed())
+			}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
 		})
 
 		ginkgo.It("Should use max Default across devices with heterogeneous Defaults", func() {
 			ginkgo.By("Creating ResourceSlice with two devices having different Defaults")
-			default40 := resource.MustParse("40Gi")
-			default10 := resource.MustParse("10Gi")
-			slice := utiltesting.MakeResourceSlice("cc-hetdefault-slice", "gpu.example.com").
+			slice := testingdra.MakeResourceSlice("cc-hetdefault-slice", "gpu.example.com").
 				Pool("node1-gpu0", 1, 1).
 				Device("gpu-0").
 				DeviceCapacity("memory", "80Gi", &resourcev1.CapacityRequestPolicy{
-					Default: &default40,
+					Default: new(resource.MustParse("40Gi")),
 				}).
 				AllowMultipleAllocations(true).
 				Device("gpu-1").
 				DeviceCapacity("memory", "100Gi", &resourcev1.CapacityRequestPolicy{
-					Default: &default10,
+					Default: new(resource.MustParse("10Gi")),
 				}).
 				AllowMultipleAllocations(true).
 				Obj()
@@ -643,13 +630,13 @@ var _ = ginkgo.Describe("DRA Consumable Capacity Integration", ginkgo.Ordered, g
 				memUsage := assignment.ResourceUsage["gpu.memory"]
 				g.Expect(memUsage.Cmp(resource.MustParse("40Gi"))).To(gomega.Equal(0),
 					"should be 40Gi (max Default across devices), not 10Gi (max-capacity device's Default)")
-			}, util.Timeout, util.Interval).Should(gomega.Succeed())
+			}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
 		})
 
 		ginkgo.It("Should mark inadmissible without retry when all policies reject request", framework.SlowSpec, func() {
 			ginkgo.By("Creating ResourceSlice where all devices have ValidValues that reject 50Gi")
 			defaultQty := resource.MustParse("10Gi")
-			slice := utiltesting.MakeResourceSlice("cc-allreject-slice", "gpu.example.com").
+			slice := testingdra.MakeResourceSlice("cc-allreject-slice", "gpu.example.com").
 				Pool("node1-gpu0", 1, 1).
 				Device("gpu-0").
 				DeviceCapacity("memory", "80Gi", &resourcev1.CapacityRequestPolicy{
@@ -698,19 +685,19 @@ var _ = ginkgo.Describe("DRA Consumable Capacity Integration", ginkgo.Ordered, g
 					gomega.HaveField("Status", metav1.ConditionFalse),
 					gomega.HaveField("Reason", kueue.WorkloadQuotaReservedReasonDRAResourcesUnresolved),
 				)))
-			}, util.MediumTimeout, util.Interval).Should(gomega.Succeed())
+			}, behavioral.MediumTimeout, behavioral.Interval).Should(gomega.Succeed())
 
 			ginkgo.By("Verifying workload stays inadmissible (deterministic, no requeue)")
 			gomega.Consistently(func(g gomega.Gomega) {
 				var updatedWl kueue.Workload
 				g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(wl), &updatedWl)).To(gomega.Succeed())
 				g.Expect(workload.HasQuotaReservation(&updatedWl)).To(gomega.BeFalse())
-			}, util.ConsistentDuration, util.Interval).Should(gomega.Succeed())
+			}, behavioral.ConsistentDuration, behavioral.Interval).Should(gomega.Succeed())
 		})
 
 		ginkgo.It("Should use max capacity across multiple devices", func() {
 			ginkgo.By("Creating ResourceSlice with two devices having different capacities")
-			slice := utiltesting.MakeResourceSlice("cc-maxcap-slice", "gpu.example.com").
+			slice := testingdra.MakeResourceSlice("cc-maxcap-slice", "gpu.example.com").
 				Pool("node1-gpu0", 1, 1).
 				Device("gpu-0").
 				DeviceCapacity("memory", "40Gi", nil).
@@ -751,7 +738,134 @@ var _ = ginkgo.Describe("DRA Consumable Capacity Integration", ginkgo.Ordered, g
 				assignment := updatedWl.Status.Admission.PodSetAssignments[0]
 				memUsage := assignment.ResourceUsage["gpu.memory"]
 				g.Expect(memUsage.Cmp(resource.MustParse("80Gi"))).To(gomega.Equal(0))
-			}, util.Timeout, util.Interval).Should(gomega.Succeed())
+			}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
+		})
+	})
+})
+
+var _ = ginkgo.Describe("DRA Consumable Capacity Multiple Dimensions Integration", func() {
+	ginkgo.BeforeEach(func() {
+		fwk.StartManagerForSpec(ctx, cfg, managerSetup(func(c *config.Configuration) {
+			c.Resources.DeviceClassMappings = append(c.Resources.DeviceClassMappings,
+				config.DeviceClassMapping{
+					Name:             "gpu.memory",
+					DeviceClassNames: []corev1.ResourceName{"vgpu.example.com"},
+					Sources: []config.DeviceClassSourceConfig{
+						{Capacity: &config.DeviceClassCapacitySource{
+							Name:   "memory",
+							Driver: "gpu.example.com",
+							DeviceSelector: resourcev1.DeviceSelector{
+								CEL: &resourcev1.CELDeviceSelector{
+									Expression: "device.driver == 'gpu.example.com'",
+								},
+							},
+						}},
+					},
+				},
+				config.DeviceClassMapping{
+					Name:             "gpu.cores",
+					DeviceClassNames: []corev1.ResourceName{"vgpu.example.com"},
+					Sources: []config.DeviceClassSourceConfig{
+						{Capacity: &config.DeviceClassCapacitySource{
+							Name:   "cores",
+							Driver: "gpu.example.com",
+							DeviceSelector: resourcev1.DeviceSelector{
+								CEL: &resourcev1.CELDeviceSelector{
+									Expression: "device.driver == 'gpu.example.com'",
+								},
+							},
+						}},
+					},
+				},
+			)
+		}))
+	})
+
+	ginkgo.When("One DeviceClass is mapped to two capacity dimensions", func() {
+		var (
+			ns             *corev1.Namespace
+			resourceFlavor *kueue.ResourceFlavor
+			clusterQueue   *kueue.ClusterQueue
+			localQueue     *kueue.LocalQueue
+			vgpuClass      *resourcev1.DeviceClass
+		)
+
+		ginkgo.BeforeEach(func() {
+			ns = utiltesting.MakeNamespaceWithGenerateName("dra-cc-dims-")
+			gomega.Expect(k8sClient.Create(ctx, ns)).To(gomega.Succeed())
+
+			vgpuClass = testingdra.MakeDeviceClass("vgpu.example.com").
+				CELSelector("device.driver == 'gpu.example.com'").
+				Obj()
+			gomega.Expect(k8sClient.Create(ctx, vgpuClass)).To(gomega.Succeed())
+
+			resourceFlavor = utiltestingapi.MakeResourceFlavor("").GeneratedName("rf-cc-dims-").Obj()
+			gomega.Expect(k8sClient.Create(ctx, resourceFlavor)).To(gomega.Succeed())
+
+			clusterQueue = utiltestingapi.MakeClusterQueue("").GeneratedName("cc-dims-cq-").
+				ResourceGroup(
+					*utiltestingapi.MakeFlavorQuotas(resourceFlavor.Name).
+						Resource("cpu", "8").
+						Resource("memory", "16Gi").
+						Resource("gpu.memory", "160Gi").
+						Resource("gpu.cores", "64").
+						Obj(),
+				).Obj()
+			gomega.Expect(k8sClient.Create(ctx, clusterQueue)).To(gomega.Succeed())
+			behavioral.ExpectClusterQueuesToBeActive(ctx, k8sClient, clusterQueue)
+
+			localQueue = utiltestingapi.MakeLocalQueue("cc-dims-lq", ns.Name).
+				ClusterQueue(clusterQueue.Name).Obj()
+			gomega.Expect(k8sClient.Create(ctx, localQueue)).To(gomega.Succeed())
+		})
+
+		ginkgo.AfterEach(func() {
+			gomega.Expect(behavioral.DeleteNamespace(ctx, k8sClient, ns)).To(gomega.Succeed())
+			behavioral.ExpectObjectToBeDeleted(ctx, k8sClient, clusterQueue, true)
+			behavioral.ExpectObjectToBeDeleted(ctx, k8sClient, resourceFlavor, true)
+			behavioral.ExpectObjectToBeDeleted(ctx, k8sClient, vgpuClass, true)
+		})
+
+		ginkgo.It("Should charge each capacity dimension to its own quota resource", func() {
+			ginkgo.By("Creating ResourceSlice with memory and cores dimensions")
+			slice := testingdra.MakeResourceSlice("cc-dims-slice", "gpu.example.com").
+				Pool("node1-gpu0", 1, 1).
+				Device("gpu-0").
+				DeviceCapacity("memory", "80Gi", nil).
+				DeviceCapacity("cores", "32", nil).
+				AllowMultipleAllocations(true).
+				Obj()
+			gomega.Expect(k8sClient.Create(ctx, slice)).To(gomega.Succeed())
+			ginkgo.DeferCleanup(func() {
+				gomega.Expect(k8sClient.Delete(ctx, slice)).To(gomega.Succeed())
+			})
+
+			ginkgo.By("Creating RCT requesting 20Gi of memory and 4 cores")
+			rct := utiltesting.MakeResourceClaimTemplate("cc-dims", ns.Name).
+				DeviceRequest("gpu", "vgpu.example.com", 1).
+				WithCapacityRequests(map[string]string{"memory": "20Gi", "cores": "4"}).
+				Obj()
+			gomega.Expect(k8sClient.Create(ctx, rct)).To(gomega.Succeed())
+
+			ginkgo.By("Creating workload")
+			wl := utiltestingapi.MakeWorkload("cc-dims-wl", ns.Name).
+				Queue("cc-dims-lq").
+				PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 1).ResourceClaimTemplate("gpu", "cc-dims").Obj()).
+				Obj()
+			gomega.Expect(k8sClient.Create(ctx, wl)).To(gomega.Succeed())
+
+			ginkgo.By("Verifying gpu.memory is charged 20Gi and gpu.cores is charged 4")
+			gomega.Eventually(func(g gomega.Gomega) {
+				var updatedWl kueue.Workload
+				g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(wl), &updatedWl)).To(gomega.Succeed())
+				g.Expect(workload.HasQuotaReservation(&updatedWl)).To(gomega.BeTrue())
+
+				assignment := updatedWl.Status.Admission.PodSetAssignments[0]
+				memUsage := assignment.ResourceUsage["gpu.memory"]
+				g.Expect(memUsage.Cmp(resource.MustParse("20Gi"))).To(gomega.Equal(0))
+				coresUsage := assignment.ResourceUsage["gpu.cores"]
+				g.Expect(coresUsage.Cmp(resource.MustParse("4"))).To(gomega.Equal(0))
+			}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
 		})
 	})
 })

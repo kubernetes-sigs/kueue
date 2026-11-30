@@ -18,13 +18,16 @@ package scheduler
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"maps"
 	"slices"
 
 	"github.com/go-logr/logr"
+	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/util/sets"
 	"k8s.io/klog/v2"
+	"k8s.io/utils/ptr"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/log"
@@ -38,6 +41,7 @@ import (
 	"sigs.k8s.io/kueue/pkg/resources"
 	afs "sigs.k8s.io/kueue/pkg/util/admissionfairsharing"
 	utilmaps "sigs.k8s.io/kueue/pkg/util/maps"
+	utilpodset "sigs.k8s.io/kueue/pkg/util/podset"
 	"sigs.k8s.io/kueue/pkg/util/resourcegroups"
 	utiltas "sigs.k8s.io/kueue/pkg/util/tas"
 	"sigs.k8s.io/kueue/pkg/workload"
@@ -56,10 +60,27 @@ type Snapshot struct {
 	ResourceFlavors          map[kueue.ResourceFlavorReference]*kueue.ResourceFlavor
 	InactiveClusterQueueSets sets.Set[kueue.ClusterQueueReference]
 	SchedulerSimulator       simulator.SchedulerSimulator
+	NativeNodeEvaluator      simulator.NodeFeasibilityEvaluator
+	DRAChecker               *schddra.Checker
 
 	// hostnameLeafTASFlavors holds the flavor snapshots sharing topology
 	// capacity, fixed once the snapshot is built.
 	hostnameLeafTASFlavors map[kueue.ResourceFlavorReference]*TASFlavorSnapshot
+
+	// candidateOrderCache memoizes per-CQ preemption candidate ordering per snapshot.
+	candidateOrderCache *CandidateOrderCache
+
+	// residualTASPods are bound Pods charged as physical usage because no active
+	// reservation covers them. Retained only for this scheduling cycle so the
+	// planner can distinguish eventual release from capacity to preempt.
+	residualTASPods []tasPodUsageValue
+}
+
+func (s *Snapshot) CandidateOrder() *CandidateOrderCache {
+	if s.candidateOrderCache == nil {
+		s.candidateOrderCache = newCandidateOrderCache()
+	}
+	return s.candidateOrderCache
 }
 
 // RemoveWorkload removes a workload from its corresponding ClusterQueue and
@@ -67,7 +88,13 @@ type Snapshot struct {
 func (s *Snapshot) RemoveWorkload(wl *workload.Info) {
 	cq := s.ClusterQueue(wl.ClusterQueue)
 	delete(cq.Workloads, workload.Key(wl.Obj))
-	s.removeUsage(cq, wl.Usage())
+	if !cq.released.Has(workload.Key(wl.Obj)) {
+		s.removeUsage(cq, wl.Usage())
+		if s.DRAChecker != nil && s.DRAChecker.RemoveWorkload(workload.Key(wl.Obj)) {
+			// Its devices are free now, so the cached feasibility no longer holds.
+			s.forgetSimulatedFeasibility()
+		}
+	}
 }
 
 // AddWorkload adds a workload to its corresponding ClusterQueue and
@@ -75,7 +102,28 @@ func (s *Snapshot) RemoveWorkload(wl *workload.Info) {
 func (s *Snapshot) AddWorkload(wl *workload.Info) {
 	cq := s.ClusterQueue(wl.ClusterQueue)
 	cq.Workloads[workload.Key(wl.Obj)] = wl
-	s.AddUsage(cq, wl.Usage())
+	if !cq.released.Has(workload.Key(wl.Obj)) {
+		s.AddUsage(cq, wl.Usage())
+		if s.DRAChecker != nil && s.DRAChecker.AddWorkload(workload.Key(wl.Obj)) {
+			s.forgetSimulatedFeasibility()
+		}
+	}
+}
+
+// ReleaseWorkloadUsage removes a workload's usage while keeping the workload in
+// its ClusterQueue, for a workload the rest of the cycle must still find, such
+// as a replaced workload slice.
+func (s *Snapshot) ReleaseWorkloadUsage(wl *workload.Info) {
+	key := workload.Key(wl.Obj)
+	cq := s.ClusterQueue(wl.ClusterQueue)
+	if cq.released.Has(key) {
+		return
+	}
+	if cq.released == nil {
+		cq.released = sets.New[workload.Reference]()
+	}
+	cq.released.Insert(key)
+	s.removeUsage(cq, wl.Usage())
 }
 
 // AddUsage adds usage to the ClusterQueue and updates overlapping TAS flavors.
@@ -92,7 +140,7 @@ func (s *Snapshot) removeUsage(cq *ClusterQueueSnapshot, usage workload.Usage) {
 // updateOverlappingTASUsage keeps hostname-leaf flavor snapshots consistent
 // with the cross-flavor usage aggregated when the snapshot is built.
 func (s *Snapshot) updateOverlappingTASUsage(sourceFlavors map[kueue.ResourceFlavorReference]*TASFlavorSnapshot, usage workload.TASUsage, op usageOp) {
-	if len(usage) == 0 || !features.Enabled(features.TASHandleOverlappingFlavors) {
+	if len(usage) == 0 {
 		return
 	}
 
@@ -109,6 +157,33 @@ func (s *Snapshot) updateOverlappingTASUsage(sourceFlavors map[kueue.ResourceFla
 	}
 }
 
+// UsesTASNodesOf reports whether the Workload holds TAS capacity on nodes
+// selected by any of the given flavors, whichever flavor it uses there.
+// Flavors with a hostname lowest level account for the usage of each other on
+// the nodes they share, so other flavors are ignored.
+func (s *Snapshot) UsesTASNodesOf(wl *workload.Info, flavors sets.Set[kueue.ResourceFlavorReference]) bool {
+	usage := wl.TASUsage()
+	for flavor := range flavors {
+		target := s.hostnameLeafTASFlavors[flavor]
+		if target == nil {
+			continue
+		}
+		for usageFlavor, flavorUsage := range usage {
+			// Only flavors with a hostname leaf level record their usage per
+			// node, while the domains of other levels can be named like nodes.
+			if s.hostnameLeafTASFlavors[usageFlavor] == nil {
+				continue
+			}
+			for _, tr := range flavorUsage {
+				if target.hasDomain(utiltas.DomainID(tr.Values)) {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
 // SimulateWorkloadUsageRemoval modifies the snapshot by removing the usage
 // corresponding to the list of workloads from workloads' respective
 // ClusterQueues. It returns a function which can be used to restore
@@ -120,6 +195,9 @@ func (s *Snapshot) SimulateWorkloadUsageRemoval(workloads []*workload.Info) func
 	}
 	cqUsages := make([]cqUsage, 0, len(workloads))
 	for _, w := range workloads {
+		if s.ClusterQueue(w.ClusterQueue).released.Has(workload.Key(w.Obj)) {
+			continue
+		}
 		cqUsages = append(cqUsages, cqUsage{cq: w.ClusterQueue, usage: w.Usage()})
 	}
 	for _, cqUsage := range cqUsages {
@@ -132,16 +210,29 @@ func (s *Snapshot) SimulateWorkloadUsageRemoval(workloads []*workload.Info) func
 	}
 }
 
-// SimulateWorkloadRemoval modifies the snapshot by removing the list
-// of workloads from workloads' respective ClusterQueues. It returns a
-// function which can be used to restore these workloads.
-func (s *Snapshot) SimulateWorkloadRemoval(workloads []*workload.Info) func() {
-	for _, w := range workloads {
-		s.RemoveWorkload(w)
+// WorkloadReplacement describes a workload removal. Reduced is the workload
+// retained after partial preemption; nil means full eviction.
+type WorkloadReplacement struct {
+	Full    *workload.Info
+	Reduced *workload.Info
+}
+
+// SimulateWorkloadRemoval temporarily removes each full workload from the
+// snapshot. For partial preemption, it replaces the full workload with Reduced.
+// It returns a function that restores the original workloads and usage.
+func (s *Snapshot) SimulateWorkloadRemoval(replacements []WorkloadReplacement) func() {
+	for _, replacement := range replacements {
+		s.RemoveWorkload(replacement.Full)
+		if replacement.Reduced != nil {
+			s.AddWorkload(replacement.Reduced)
+		}
 	}
 	return func() {
-		for _, w := range workloads {
-			s.AddWorkload(w)
+		for _, replacement := range slices.Backward(replacements) {
+			if replacement.Reduced != nil {
+				s.RemoveWorkload(replacement.Reduced)
+			}
+			s.AddWorkload(replacement.Full)
 		}
 	}
 }
@@ -158,14 +249,12 @@ func (s *Snapshot) forgetSimulatedFeasibility() {
 
 func (s *Snapshot) Log(log logr.Logger) {
 	for name, cq := range s.ClusterQueues() {
-		cohortName := "<none>"
+		cqLog := log.WithValues("clusterQueue", klog.KRef("", string(name)))
 		if cq.HasParent() {
-			cohortName = string(cq.Parent().Name)
+			cqLog = cqLog.WithValues("cohort", klog.KRef("", string(cq.Parent().Name)))
 		}
 
-		log.Info("Found ClusterQueue",
-			"clusterQueue", klog.KRef("", string(name)),
-			"cohort", cohortName,
+		cqLog.Info("Found ClusterQueue",
 			"resourceGroups", cq.ResourceGroups,
 			"usage", cq.ResourceNode.Usage,
 			"workloads", slices.Collect(maps.Keys(cq.Workloads)),
@@ -173,7 +262,7 @@ func (s *Snapshot) Log(log logr.Logger) {
 	}
 	for name, cohort := range s.Cohorts() {
 		log.Info("Found cohort",
-			"cohort", name,
+			"cohort", klog.KRef("", string(name)),
 			"resources", cohort.ResourceNode.SubtreeQuota,
 			"usage", cohort.ResourceNode.Usage,
 		)
@@ -186,15 +275,15 @@ func (s *Snapshot) Log(log logr.Logger) {
 				freeCapacityPerDomain, err := tasSnapshot.SerializeFreeCapacityPerDomain()
 				if err != nil {
 					log.Error(err, "Failed to serialize TAS snapshot free capacity",
-						"clusterQueue", cqName,
-						"resourceFlavor", tasFlavor,
+						"clusterQueue", klog.KRef("", string(cqName)),
+						"resourceFlavor", klog.KRef("", string(tasFlavor)),
 					)
 					continue
 				}
 
 				log.Info("TAS Snapshot Free Capacity",
-					"clusterQueue", cqName,
-					"resourceFlavor", tasFlavor,
+					"clusterQueue", klog.KRef("", string(cqName)),
+					"resourceFlavor", klog.KRef("", string(tasFlavor)),
 					"freeCapacityPerDomain", freeCapacityPerDomain,
 				)
 			}
@@ -234,19 +323,8 @@ func (c *Cache) Snapshot(ctx context.Context, options ...SnapshotOption) (*Snaps
 	}
 
 	if features.Enabled(features.TopologyAwareScheduling) {
-		var err error
-		snap.SchedulerSimulator, err = c.simulatorFactory.NewSimulator(
-			ctx,
-			c.tasCache.nodesCache.getAllNodes(),
-			simulator.WithAssumedWorkloads(c.assumedWorkloads()),
-		)
-		if err != nil {
+		if err := c.setupTAS(ctx, &snap); err != nil {
 			return nil, err
-		}
-		// Wrapping here rather than inside a simulator keeps the device check on
-		// whichever one is configured, so it does not depend on the scheduler library.
-		if features.Enabled(features.KueueDRADeviceFeasibility) {
-			snap.SchedulerSimulator = schddra.NewChecker(snap.SchedulerSimulator, c.client, &c.draSelectorsCache, c.deviceTaintRulesServed)
 		}
 	}
 
@@ -265,43 +343,64 @@ func (c *Cache) Snapshot(ctx context.Context, options ...SnapshotOption) (*Snaps
 	cqNames := c.hm.ClusterQueues()
 	for _, cq := range cqNames {
 		if reason := skipInactiveCQReason(cq); reason != "" {
-			log.V(3).Info("Skipping ClusterQueue", "clusterQueue", cq.Name, "reason", reason)
+			log.V(3).Info("Skipping ClusterQueue", "clusterQueue", klog.KRef("", string(cq.Name)), "reason", reason)
 			snap.InactiveClusterQueueSets.Insert(cq.Name)
 			continue
 		}
 	}
 	tasSnapshots := make(map[kueue.ResourceFlavorReference]*TASFlavorSnapshot)
 	if features.Enabled(features.TopologyAwareScheduling) {
-		var aggregatedDomainUsages map[utiltas.TopologyDomainID]resources.Requests
 		flvTASCache := c.tasCache.Clone()
-
-		if features.Enabled(features.TASHandleOverlappingFlavors) {
-			snap.hostnameLeafTASFlavors = make(map[kueue.ResourceFlavorReference]*TASFlavorSnapshot)
-			aggregatedDomainUsages = make(map[utiltas.TopologyDomainID]resources.Requests)
-			for _, cache := range flvTASCache {
-				c.snapshotTopologyDomainUsages(cache, aggregatedDomainUsages)
+		var reserved map[workload.Reference]*workload.Info
+		if features.Enabled(features.TASResidualPodAccounting) {
+			reserved = make(map[workload.Reference]*workload.Info)
+			for _, flavorCache := range flvTASCache {
+				flavorCache.RLock()
+				for ref := range flavorCache.wlUsage {
+					if cq := c.hm.ClusterQueue(c.workloadAssignedQueues[ref]); cq != nil {
+						if info := cq.Workloads[ref]; info != nil {
+							reserved[ref] = info
+						}
+					}
+				}
+				flavorCache.RUnlock()
 			}
-			log.V(4).Info("Aggregated TAS usage across flavors")
 		}
+
+		snap.hostnameLeafTASFlavors = make(map[kueue.ResourceFlavorReference]*TASFlavorSnapshot)
+		aggregatedDomainUsages := make(map[utiltas.TopologyDomainID]resources.Requests)
+		for _, cache := range flvTASCache {
+			c.snapshotTopologyDomainUsages(cache, aggregatedDomainUsages)
+		}
+		log.V(4).Info("Aggregated TAS usage across flavors")
+
 		for flavor, cache := range flvTASCache {
 			// Only when this flavor is aggregation targets,
 			// we should propagate aggregated domain usages to snapshot constructions.
 			var aggregatedDomainUsagesForFlavor map[utiltas.TopologyDomainID]resources.Requests
-			if features.Enabled(features.TASHandleOverlappingFlavors) && utiltas.IsLowestLevelHostname(cache.topology.Levels) {
+			if utiltas.IsLowestLevelHostname(cache.topology.Levels) {
 				aggregatedDomainUsagesForFlavor = aggregatedDomainUsages
 			}
 			var err error
 			tasSnapshots[flavor], err = cache.snapshot(
 				ctx,
 				log,
-				snap.SchedulerSimulator,
 				aggregatedDomainUsagesForFlavor,
 			)
 			if err != nil {
 				return nil, err
 			}
-			if features.Enabled(features.TASHandleOverlappingFlavors) && tasSnapshots[flavor].declaresHostnameLevel() {
+			if tasSnapshots[flavor].declaresHostnameLevel() {
 				snap.hostnameLeafTASFlavors[flavor] = tasSnapshots[flavor]
+			}
+		}
+		unreservedTASUsage, residualTASPods := c.tasCache.nonTasUsageCache.unreservedTASUsageAndPods(reserved)
+		snap.residualTASPods = residualTASPods
+		for _, snapshot := range tasSnapshots {
+			for nodeName, usage := range unreservedTASUsage {
+				if domainID, ok := snapshot.nodeToDomain[nodeName]; ok {
+					snapshot.addNonTASUsage(domainID, usage)
+				}
 			}
 		}
 	}
@@ -328,6 +427,53 @@ func (c *Cache) Snapshot(ctx context.Context, options ...SnapshotOption) (*Snaps
 	// Shallow copy is enough
 	maps.Copy(snap.ResourceFlavors, c.resourceFlavors)
 	return &snap, nil
+}
+
+func (c *Cache) setupTAS(ctx context.Context, snap *Snapshot) error {
+	nodes := c.tasCache.nodesCache.getAllNodes()
+	assumed := c.assumedWorkloads()
+
+	// Set up native NodeFeasibilityEvaluator
+	snap.NativeNodeEvaluator = newNativeNodeEvaluator()
+
+	// Set up SchedulerSimulator
+	if features.Enabled(features.SchedulerLibraryIntegration) {
+		if c.simulatorFactory == nil {
+			return errors.New("scheduler-library simulator not configured")
+		}
+		var err error
+		snap.SchedulerSimulator, err = c.simulatorFactory.NewSimulator(
+			ctx,
+			nodes,
+			c.podTracker,
+			simulator.WithAssumedWorkloads(assumed),
+		)
+		if err != nil {
+			return err
+		}
+	}
+
+	// If DRA supported, wrap eligible objects with the DRA Checker
+	if features.Enabled(features.KueueDRADeviceFeasibility) {
+		snap.DRAChecker = schddra.NewChecker(
+			c.client,
+			&c.draSelectorsCache,
+			c.deviceTaintRulesServed,
+			schddra.SnapshotState{
+				Nodes:              nodes,
+				Pods:               c.podTracker,
+				AssumedWorkloads:   assumed,
+				Ownership:          podOwnership,
+				DRABackedResources: c.draBackedResources,
+			},
+		)
+		snap.NativeNodeEvaluator = snap.DRAChecker.WrapNodeFeasibilityEvaluator(snap.NativeNodeEvaluator)
+		if snap.SchedulerSimulator != nil {
+			snap.SchedulerSimulator = snap.DRAChecker.WrapSchedulerSimulator(snap.SchedulerSimulator)
+		}
+	}
+
+	return nil
 }
 
 func (c *Cache) assumedWorkloads() []*kueue.Workload {
@@ -387,6 +533,7 @@ func (c *Cache) snapshotClusterQueue(
 	log := log.FromContext(ctx)
 	cc := &ClusterQueueSnapshot{
 		Name:                          cq.Name,
+		AssignmentPlanner:             cq.AssignmentPlanner,
 		ResourceGroups:                make([]resourcegroups.ResourceGroup, len(cq.ResourceGroups)),
 		FlavorFungibility:             cq.FlavorFungibility,
 		FairWeight:                    cq.FairWeight,
@@ -430,7 +577,7 @@ func (c *Cache) snapshotClusterQueue(
 			wlCopy := *wl
 			wlCopy.LocalQueueFSUsage = &usage
 			cc.Workloads[key] = &wlCopy
-			log.V(5).Info("Calculated LocalQueueFSUsage for workload", "workload", klog.KObj(wl.Obj), "queue", wl.Obj.Spec.QueueName, "usage", usage)
+			log.V(5).Info("Calculated LocalQueueFSUsage for workload", "workload", klog.KObj(wl.Obj), "localQueue", klog.KRef(wl.Obj.Namespace, string(wl.Obj.Spec.QueueName)), "usage", usage)
 		}
 	}
 	return cc, nil
@@ -453,11 +600,11 @@ func (s *Snapshot) SimulatePodRemoval(ctx context.Context, log logr.Logger, work
 	}
 	reverts := make([]func() error, 0, len(workloads))
 	for _, w := range workloads {
-		revert, err := s.SchedulerSimulator.PreemptWorkload(ctx, client.ObjectKeyFromObject(w.Obj))
+		revert, err := s.SchedulerSimulator.PreemptWorkload(ctx, workload.Key(w.Obj))
 		if err != nil {
 			// The simulation still holds this victim's Pods, so it can only be
 			// stricter than reality. Log it and keep scheduling.
-			log.V(2).Info("Could not remove a preempted Workload from the scheduling simulator",
+			log.V(3).Info("Could not remove a preempted Workload from the scheduling simulator",
 				"workload", klog.KObj(w.Obj), "error", err)
 			continue
 		}
@@ -472,9 +619,244 @@ func (s *Snapshot) SimulatePodRemoval(ctx context.Context, log logr.Logger, work
 	return func() {
 		for _, revert := range reverts {
 			if err := revert(); err != nil {
-				log.V(2).Info("Could not restore a preempted Workload in the scheduling simulator", "error", err)
+				log.V(3).Info("Could not restore a preempted Workload in the scheduling simulator", "error", err)
 			}
 		}
 		s.forgetSimulatedFeasibility()
+	}
+}
+
+// SimulateRemovals projects the workloads and their Pods out of the snapshot and
+// returns the single undo. Freeing their quota is not enough: until the simulator
+// is told, it still reports their Pods and the nodes they occupy.
+func (s *Snapshot) SimulateRemovals(ctx context.Context, log logr.Logger, workloads []*workload.Info) func() {
+	replacements := make([]WorkloadReplacement, 0, len(workloads))
+	for _, w := range workloads {
+		replacements = append(replacements, WorkloadReplacement{Full: w})
+	}
+	revertUsage := s.SimulateWorkloadRemoval(replacements)
+	revertPods := s.SimulatePodRemoval(ctx, log, workloads)
+	return func() {
+		revertPods()
+		revertUsage()
+	}
+}
+
+// SimulateResidualTASPodRelease temporarily removes selected residual Pods'
+// physical usage from topology capacity and, when enabled, the scheduler
+// library and the device check. Select only deleting Pods, Pods awaiting eviction/deactivation cleanup, or Pods
+// provably owned by wl. The device check also gives back the devices of claims
+// being deallocated, even when no Pod is selected. The result
+// may justify deferred admission, never admission while the Pods remain bound.
+// The caller must restore before using the snapshot again. onlyDevices
+// is whether it released only such devices and no Pod.
+func (s *Snapshot) SimulateResidualTASPodRelease(ctx context.Context, log logr.Logger, wl *workload.Info) (revert func(), found, onlyDevices bool) {
+	if !features.Enabled(features.TASResidualPodAccounting) || wl == nil || wl.Obj == nil {
+		return func() {}, false, false
+	}
+	owner := newTASReservationOwnerIndex(wl.Obj)
+	ref := workload.Key(wl.Obj)
+	sliceRef := workload.Reference("")
+	if name := wl.Obj.Annotations[kueue.WorkloadSliceNameAnnotation]; name != "" {
+		sliceRef = workload.NewReference(wl.Obj.Namespace, name)
+	}
+	selected := make(map[string]resources.Requests)
+	var podRefs []simulator.PodRef
+	for _, pod := range s.residualTASPods {
+		owned := (pod.workload == ref || (sliceRef != "" && pod.sliceWorkload == sliceRef)) && owner.owns(pod)
+		if !pod.deleting && !pod.releasing && !owned {
+			continue
+		}
+		if selected[pod.node] == nil {
+			selected[pod.node] = resources.NewRequests()
+		}
+		selected[pod.node].Add(pod.usage)
+		selected[pod.node].Add(resources.OnePodRequest)
+		podRefs = append(podRefs, simulator.PodRef{Key: pod.podKey, UID: pod.podUID})
+	}
+	revertDevices, freedDevices, err := s.releaseFreeingDevices(ctx, wl.Obj)
+	if err != nil {
+		log.V(3).Info("Could not simulate the release of devices whose claims are being deallocated", "error", err)
+		return func() {}, false, false
+	}
+	if len(selected) == 0 {
+		return revertDevices, freedDevices, freedDevices
+	}
+
+	var revertSimPods func() error
+	if s.SchedulerSimulator != nil {
+		revertSimPods, err = s.SchedulerSimulator.PreemptPods(ctx, podRefs)
+		if err != nil {
+			log.V(3).Info("Could not simulate residual TAS Pod release", "error", err)
+			revertDevices()
+			return func() {}, false, false
+		}
+	}
+
+	// The device check also holds the devices of these Pods, so it releases them too.
+	var revertDRAPods func()
+	if s.DRAChecker != nil {
+		revertDRAPods = s.DRAChecker.PreemptPods(podRefs)
+	}
+
+	needsFeasibilitySync := revertDRAPods != nil || revertSimPods != nil
+	if needsFeasibilitySync {
+		s.forgetSimulatedFeasibility()
+	}
+
+	seen := make(map[*TASFlavorSnapshot]struct{})
+	for _, cq := range s.ClusterQueues() {
+		for _, flavor := range cq.TASFlavors {
+			if _, found := seen[flavor]; found {
+				continue
+			}
+			seen[flavor] = struct{}{}
+		}
+	}
+	adjust := func(release bool) {
+		for flavor := range seen {
+			for node, usage := range selected {
+				if domainID, found := flavor.nodeToDomain[node]; found {
+					flavor.adjustNonTASUsage(domainID, usage, release)
+				}
+			}
+		}
+	}
+	adjust(true)
+
+	return func() {
+		adjust(false)
+		revertDevices()
+		if revertDRAPods != nil {
+			revertDRAPods()
+		}
+		if revertSimPods != nil {
+			if err := revertSimPods(); err != nil {
+				log.V(3).Info("Could not restore residual TAS Pods in the scheduling simulator", "error", err)
+			}
+		}
+		if needsFeasibilitySync {
+			s.forgetSimulatedFeasibility()
+		}
+	}, true, false
+}
+
+// releaseFreeingDevices gives back the devices whose claims are being deallocated, for
+// a preemptor deciding whether to wait for its victims. Without it the preemptor would
+// choose more victims for devices that are about to be free.
+func (s *Snapshot) releaseFreeingDevices(ctx context.Context, wl *kueue.Workload) (revert func(), released bool, err error) {
+	if s.DRAChecker == nil {
+		return func() {}, false, nil
+	}
+	takeBack, released, err := s.DRAChecker.ReleaseFreeingDevices(ctx, wl)
+	if err != nil || !released {
+		return func() {}, false, err
+	}
+	s.forgetSimulatedFeasibility()
+	return func() {
+		takeBack()
+		s.forgetSimulatedFeasibility()
+	}, true, nil
+}
+
+// TakeFreeDevices takes, for the rest of the cycle, the devices of the Pods in psas that
+// are free now. A Workload that preempts takes them, while its victims keep theirs.
+func (s *Snapshot) TakeFreeDevices(ctx context.Context, wl *kueue.Workload, psas []kueue.PodSetAssignment) {
+	if s.DRAChecker == nil || wl == nil {
+		return
+	}
+	took, err := s.DRAChecker.ReserveFreePods(ctx, workload.Key(wl), devicePlacements(s.DRAChecker, wl, psas))
+	if err != nil {
+		ctrl.LoggerFrom(ctx).Error(err, "Could not take the free devices of a preempting Workload", "workload", klog.KObj(wl))
+	}
+	if took {
+		// The devices left changed, so the cached feasibility no longer holds.
+		s.forgetSimulatedFeasibility()
+	}
+}
+
+// ReplaceDevices takes the devices of the Pods in psas for the rest of the cycle, in
+// place of what wl and the replaced Workloads hold, because wl may be placed again. It
+// returns false when the Pods do not fit, and then nothing changes.
+func (s *Snapshot) ReplaceDevices(ctx context.Context, wl *kueue.Workload, psas []kueue.PodSetAssignment, replaced ...workload.Reference) bool {
+	if s.DRAChecker == nil || wl == nil {
+		return true
+	}
+	revert, fits, err := s.DRAChecker.ReplacePods(ctx, workload.Key(wl), replaced, devicePlacements(s.DRAChecker, wl, psas))
+	if err != nil {
+		// Placement resolved the same claims on the same device state, so this is not expected.
+		ctrl.LoggerFrom(ctx).Error(err, "Could not take the devices of a Workload", "workload", klog.KObj(wl))
+		return true
+	}
+	if fits && revert != nil {
+		// The devices left changed, so the cached feasibility no longer holds.
+		s.forgetSimulatedFeasibility()
+	}
+	return fits
+}
+
+// DevicesFit reports whether ReplaceDevices would find the devices of the Pods in psas
+// free. It changes nothing, so the cached feasibility still holds. A check that fails
+// reports no fit, as placement does, so the Workload is not admitted without its devices.
+func (s *Snapshot) DevicesFit(ctx context.Context, wl *kueue.Workload, psas []kueue.PodSetAssignment, replaced ...workload.Reference) bool {
+	if s.DRAChecker == nil || wl == nil {
+		return true
+	}
+	fits, err := s.DRAChecker.PodsFit(ctx, workload.Key(wl), replaced, devicePlacements(s.DRAChecker, wl, psas))
+	if err != nil {
+		ctrl.LoggerFrom(ctx).Error(err, "Could not check the devices of a Workload", "workload", klog.KObj(wl))
+		return false
+	}
+	return fits
+}
+
+// UsesDevices reports whether a Pod of wl takes devices that the device check counts.
+func (s *Snapshot) UsesDevices(wl *kueue.Workload) bool {
+	if s.DRAChecker == nil {
+		return false
+	}
+	return slices.ContainsFunc(wl.Spec.PodSets, func(ps kueue.PodSet) bool { return s.DRAChecker.UsesDevices(&ps.Template.Spec) })
+}
+
+// devicePlacements places the Pods of each PodSet assignment on its nodes. The leader of
+// a PodSet group takes its devices first, as it does when TAS counts them.
+func devicePlacements(checker *schddra.Checker, wl *kueue.Workload, psas []kueue.PodSetAssignment) []schddra.DevicePlacement {
+	nodeCounts := make(map[kueue.PodSetReference]map[string]int32, len(psas))
+	groups := make(map[utiltas.PodSetGroupKey]FlavorTASRequests, len(psas))
+	var groupsOrder []utiltas.PodSetGroupKey
+	for _, psa := range psas {
+		ps := utilpodset.FindPodSetByName(wl.Spec.PodSets, psa.Name)
+		if ps == nil || !checker.UsesDevices(&ps.Template.Spec) {
+			continue
+		}
+		counts := utiltas.NodePodCounts(utiltas.InternalFrom(psa.TopologyAssignment))
+		if len(counts) == 0 {
+			continue
+		}
+		nodeCounts[ps.Name] = counts
+		key := utiltas.GroupKeyForPodSet(ps)
+		if _, found := groups[key]; !found {
+			groupsOrder = append(groupsOrder, key)
+		}
+		groups[key] = append(groups[key], TASPodSetRequests{PodSet: ps, Count: ptr.Deref(psa.Count, ps.Count)})
+	}
+	var placements []schddra.DevicePlacement
+	for _, key := range groupsOrder {
+		leader, workers := findLeaderAndWorkers(groups[key])
+		if leader != nil {
+			placements = append(placements, schddra.NewDevicePlacement(leader.PodSet, wl.Namespace, nodeCounts[leader.PodSet.Name]))
+		}
+		placements = append(placements, schddra.NewDevicePlacement(workers.PodSet, wl.Namespace, nodeCounts[workers.PodSet.Name]))
+	}
+	return placements
+}
+
+// podOwnership tells the device check whether a Pod belongs to an admitted Workload,
+// by the rule TAS uses for the Pods of released reservations.
+func podOwnership(wl *kueue.Workload) schddra.PodMatcher {
+	owner := newTASReservationOwnerIndex(wl)
+	return func(pod *corev1.Pod) (covers, owns bool) {
+		value := newTASPodUsageValue(pod)
+		return owner.covers(value), owner.owns(value)
 	}
 }

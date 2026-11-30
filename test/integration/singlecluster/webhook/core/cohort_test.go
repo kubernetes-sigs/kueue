@@ -19,33 +19,32 @@ package core
 import (
 	"fmt"
 	"slices"
+	"time"
 
 	"github.com/onsi/ginkgo/v2"
 	"github.com/onsi/gomega"
 	"github.com/onsi/gomega/types"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	kueue "sigs.k8s.io/kueue/apis/kueue/v1beta2"
 	utiltesting "sigs.k8s.io/kueue/pkg/util/testing"
 	utiltestingapi "sigs.k8s.io/kueue/pkg/util/testing/v1beta2"
-	"sigs.k8s.io/kueue/test/util"
+	"sigs.k8s.io/kueue/test/util/behavioral"
 )
 
 var _ = ginkgo.Describe("Cohort Webhook", func() {
 	ginkgo.BeforeEach(func() {
-		fwk.StartManager(ctx, cfg, managerSetup)
-	})
-	ginkgo.AfterEach(func() {
-		fwk.StopManager(ctx)
+		fwk.StartManagerForSpec(ctx, cfg, managerSetup)
 	})
 	ginkgo.When("Creating a Cohort", func() {
 		ginkgo.DescribeTable("Validate Cohort on creation", func(cohort *kueue.Cohort, matcher types.GomegaMatcher) {
 			err := k8sClient.Create(ctx, cohort)
 			if err == nil {
 				defer func() {
-					util.ExpectObjectToBeDeleted(ctx, k8sClient, cohort, true)
+					behavioral.ExpectObjectToBeDeleted(ctx, k8sClient, cohort, true)
 				}()
 			}
 			gomega.Expect(err).Should(matcher)
@@ -351,30 +350,30 @@ var _ = ginkgo.Describe("Cohort Webhook", func() {
 		)
 
 		ginkgo.AfterEach(func() {
-			util.ExpectObjectToBeDeleted(ctx, k8sClient, cohort, true)
+			behavioral.ExpectObjectToBeDeleted(ctx, k8sClient, cohort, true)
 		})
 
 		ginkgo.It("Should update parent", func() {
 			cohort = utiltestingapi.MakeCohort("cohort").Obj()
-			util.MustCreate(ctx, k8sClient, cohort)
+			behavioral.MustCreate(ctx, k8sClient, cohort)
 
 			gomega.Eventually(func(g gomega.Gomega) {
 				createCohort := &kueue.Cohort{}
 				g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(cohort), createCohort)).Should(gomega.Succeed())
 				createCohort.Spec.ParentName = "cohort2"
 				g.Expect(k8sClient.Update(ctx, createCohort)).Should(gomega.Succeed())
-			}, util.Timeout, util.Interval).Should(gomega.Succeed())
+			}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
 		})
 		ginkgo.It("Should reject invalid parent", func() {
 			cohort = utiltestingapi.MakeCohort("cohort").Obj()
-			util.MustCreate(ctx, k8sClient, cohort)
+			behavioral.MustCreate(ctx, k8sClient, cohort)
 
 			gomega.Eventually(func(g gomega.Gomega) {
 				createCohort := &kueue.Cohort{}
 				g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(cohort), createCohort)).Should(gomega.Succeed())
 				createCohort.Spec.ParentName = "@cohort2"
 				gomega.Expect(k8sClient.Update(ctx, createCohort)).ShouldNot(gomega.Succeed())
-			}, util.Timeout, util.Interval).Should(gomega.Succeed())
+			}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
 		})
 		ginkgo.It("Should reject negative borrowing limit", func() {
 			cohort = utiltestingapi.MakeCohort("cohort").
@@ -391,11 +390,11 @@ var _ = ginkgo.Describe("Cohort Webhook", func() {
 
 		ginkgo.BeforeEach(func() {
 			cohort = utiltestingapi.MakeCohort("cohort").Obj()
-			util.MustCreate(ctx, k8sClient, cohort)
+			behavioral.MustCreate(ctx, k8sClient, cohort)
 		})
 
 		ginkgo.AfterEach(func() {
-			util.ExpectObjectToBeDeleted(ctx, k8sClient, cohort, true)
+			behavioral.ExpectObjectToBeDeleted(ctx, k8sClient, cohort, true)
 		})
 
 		maxResourceGroups := make([]kueue.ResourceGroup, resourceGroupsMaxItems)
@@ -425,10 +424,15 @@ var _ = ginkgo.Describe("Cohort Webhook", func() {
 						g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(cohort), &gotCohort)).Should(gomega.Succeed())
 						g.Expect(gotCohort.Status.EffectiveQuotas).Should(gomega.BeComparableTo(eq))
 					}
-				}, util.Timeout, util.Interval).Should(gomega.Succeed())
+				}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
 			},
 			ginkgo.Entry("Should allow valid effectiveQuotas with empty resourceGroups",
 				utiltestingapi.MakeEffectiveQuotaStatus().Obj(),
+				gomega.Succeed()),
+			ginkgo.Entry("Should allow effectiveQuotas with expirationTime",
+				utiltestingapi.MakeEffectiveQuotaStatus().
+					ExpirationTime(time.Now().Add(time.Hour).Truncate(time.Second)).
+					Obj(),
 				gomega.Succeed()),
 			ginkgo.Entry("Should allow valid effectiveQuotas with resourceGroups",
 				utiltestingapi.MakeEffectiveQuotaStatus().
@@ -479,5 +483,34 @@ var _ = ginkgo.Describe("Cohort Webhook", func() {
 					Obj(),
 				utiltesting.BeInvalidError()),
 		)
+
+		ginkgo.DescribeTable("Validate status.conditions on update",
+			func(conditionTypes []string, matcher types.GomegaMatcher) {
+				gomega.Eventually(func(g gomega.Gomega) {
+					var updateCohort kueue.Cohort
+					g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(cohort), &updateCohort)).Should(gomega.Succeed())
+					for _, conditionType := range conditionTypes {
+						updateCohort.Status.Conditions = append(updateCohort.Status.Conditions, metav1.Condition{
+							Type:               conditionType,
+							Status:             metav1.ConditionFalse,
+							Reason:             "Test",
+							LastTransitionTime: metav1.Now(),
+						})
+					}
+					g.Expect(k8sClient.Status().Update(ctx, &updateCohort)).Should(matcher)
+				}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
+			},
+			ginkgo.Entry("Should allow 16 conditions", conditionTypes(16), gomega.Succeed()),
+			ginkgo.Entry("Should reject 17 conditions", conditionTypes(17), utiltesting.BeInvalidError()),
+			ginkgo.Entry("Should reject duplicate condition types", []string{"Same", "Same"}, utiltesting.BeInvalidError()),
+		)
 	})
 })
+
+func conditionTypes(n int) []string {
+	types := make([]string, 0, n)
+	for i := range n {
+		types = append(types, fmt.Sprintf("Type%d", i))
+	}
+	return types
+}

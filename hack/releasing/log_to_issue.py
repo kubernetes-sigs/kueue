@@ -19,8 +19,8 @@ import re
 import os
 from datetime import datetime, timezone
 
-LOG_MARKER_START = "<!-- release-log-start -->"
-LOG_MARKER_END = "<!-- release-log-end -->"
+from mark_step_done import LOG_MARKER_END, LOG_MARKER_START, mark_step_done
+
 LOG_HEADER = "## Release log"
 HISTORY_SECTION_MARKER = "<!-- history-section-start -->"
 
@@ -33,7 +33,7 @@ def main():
     message = os.environ.get("INPUT_MESSAGE", "").strip()
     cleanup = os.environ.get("INPUT_CLEANUP", "").strip().lower() == "true"
     keep_in_history = os.environ.get("INPUT_KEEP_HISTORY", "true").strip().lower() == "true"
-
+    mark_done = os.environ.get("INPUT_MARK_DONE", "false").strip().lower() == "true"
     actor = os.environ.get("GITHUB_ACTOR", "").strip()
     run_id = os.environ.get("GITHUB_RUN_ID", "").strip()
     repository = os.environ.get("GITHUB_REPOSITORY", "").strip()
@@ -42,8 +42,11 @@ def main():
     timestamp = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
     action_link = f"{server_url}/{repository}/actions/runs/{run_id}"
 
-    issue_body = os.environ.get("ISSUE_BODY", "").strip()
-
+    # The issue body is read from stdin because it can exceed the size limit
+    # of a single environment variable.
+    issue_body = sys.stdin.read().strip()
+    if mark_done:
+        issue_body = mark_step_done(issue_body, command)
     if alias:
         title = alias
     else:
@@ -100,13 +103,10 @@ def main():
 
     old_entry = ""
     if entry_index != -1:
-        old_entry = entries[entry_index].strip()
-        if cleanup:
-            entries.pop(entry_index)
-        else:
-            entries[entry_index] = new_entry
-    elif not cleanup:
-        entries.append(new_entry)
+        old_entry = entries.pop(entry_index).strip()
+    # The latest entry is always placed at the top of the release log.
+    if not cleanup:
+        entries.insert(0, new_entry)
 
     # Reconstruct details section with horizontal rule separators
     if entries:

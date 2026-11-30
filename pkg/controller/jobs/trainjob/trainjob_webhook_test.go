@@ -24,6 +24,7 @@ import (
 	kftrainerapi "github.com/kubeflow/trainer/v2/pkg/apis/trainer/v1alpha1"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/util/validation/field"
 	"k8s.io/component-base/featuregate"
 	"sigs.k8s.io/controller-runtime/pkg/webhook/admission"
@@ -38,7 +39,7 @@ import (
 	utiltestingapi "sigs.k8s.io/kueue/pkg/util/testing/v1beta2"
 	testingjobset "sigs.k8s.io/kueue/pkg/util/testingjobs/jobset"
 	testingtrainjob "sigs.k8s.io/kueue/pkg/util/testingjobs/trainjob"
-	testutil "sigs.k8s.io/kueue/test/util"
+	utiltrainjob "sigs.k8s.io/kueue/pkg/util/trainjob"
 )
 
 var (
@@ -74,7 +75,7 @@ func TestValidateCreate(t *testing.T) {
 		"invalid queue-name label": {
 			clusterTrainingRuntime: testCtr,
 			trainJob:               testTrainJob.Clone().Queue("queue_name").Obj(),
-			wantErr:                field.ErrorList{field.Invalid(queueNameLabelPath, "queue_name", testutil.InvalidRFC1123Message)}.ToAggregate(),
+			wantErr:                field.ErrorList{field.Invalid(queueNameLabelPath, "queue_name", utiltesting.InvalidRFC1123Message)}.ToAggregate(),
 		},
 		"with prebuilt workload": {
 			clusterTrainingRuntime: testCtr,
@@ -84,7 +85,7 @@ func TestValidateCreate(t *testing.T) {
 		"valid topology request in RuntimePatch": {
 			clusterTrainingRuntime: testCtr,
 			trainJob: testTrainJob.Clone().RuntimePatches([]kftrainerapi.RuntimePatch{
-				testingtrainjob.MakeRuntimePatch(runtimePatchManagerName).
+				testingtrainjob.MakeRuntimePatch(utiltrainjob.KueueRuntimePatchManager).
 					ReplicatedJobs(
 						testingtrainjob.MakeReplicatedJobPatch("node").
 							PodAnnotation(kueue.PodSetRequiredTopologyAnnotation, "cloud.com/block").
@@ -109,7 +110,7 @@ func TestValidateCreate(t *testing.T) {
 		"invalid topology request in TrainJob": {
 			clusterTrainingRuntime: testCtr,
 			trainJob: testTrainJob.Clone().RuntimePatches([]kftrainerapi.RuntimePatch{
-				testingtrainjob.MakeRuntimePatch(runtimePatchManagerName).
+				testingtrainjob.MakeRuntimePatch(utiltrainjob.KueueRuntimePatchManager).
 					ReplicatedJobs(
 						testingtrainjob.MakeReplicatedJobPatch("node").
 							PodAnnotation(kueue.PodSetPreferredTopologyAnnotation, "cloud.com/block").
@@ -146,7 +147,7 @@ func TestValidateCreate(t *testing.T) {
 		"invalid slice topology request - slice size larger than number of podsets": {
 			clusterTrainingRuntime: testCtr,
 			trainJob: testTrainJob.Clone().RuntimePatches([]kftrainerapi.RuntimePatch{
-				testingtrainjob.MakeRuntimePatch(runtimePatchManagerName).
+				testingtrainjob.MakeRuntimePatch(utiltrainjob.KueueRuntimePatchManager).
 					ReplicatedJobs(
 						testingtrainjob.MakeReplicatedJobPatch("node").
 							PodAnnotation(kueue.PodSetRequiredTopologyAnnotation, "cloud.com/block").
@@ -195,13 +196,13 @@ func TestDefault(t *testing.T) {
 	testLocalQueue := utiltestingapi.MakeLocalQueue("local-queue", testNamespace.Name).ClusterQueue(testClusterQueue.Name)
 	testTrainJob := testingtrainjob.MakeTrainJob("trainjob", testNamespace.Name).Suspend(false)
 	testExpectedTrainJob := testTrainJob.Clone().RuntimePatches([]kftrainerapi.RuntimePatch{
-		testingtrainjob.MakeRuntimePatch(runtimePatchManagerName).Obj(),
+		testingtrainjob.MakeRuntimePatch(utiltrainjob.KueueRuntimePatchManager).Obj(),
 	})
 	userRuntimePatch := testingtrainjob.MakeRuntimePatch("example.com/user-manager").Obj()
 	testTrainJobWithUserRuntimePatch := testTrainJob.Clone().RuntimePatches([]kftrainerapi.RuntimePatch{userRuntimePatch})
 	testTrainJobWithRuntimePatch := testTrainJob.Clone().RuntimePatches([]kftrainerapi.RuntimePatch{
 		userRuntimePatch,
-		testingtrainjob.MakeRuntimePatch(runtimePatchManagerName).
+		testingtrainjob.MakeRuntimePatch(utiltrainjob.KueueRuntimePatchManager).
 			Annotation("example.com/key", "value").
 			Obj(),
 	})
@@ -209,12 +210,25 @@ func TestDefault(t *testing.T) {
 		trainJob                     *kftrainerapi.TrainJob
 		defaultQueue                 *kueue.LocalQueue
 		manageJobsWithoutQueueName   bool
+		managedJobsNamespaceSelector labels.Selector
 		withMultiKueueAdmissionCheck bool
 		withDefaultLocalQueue        bool
 		featureGates                 map[featuregate.Feature]bool
 		wantTrainJob                 *kftrainerapi.TrainJob
 		wantErr                      error
 	}{
+		"should suspend a TrainJob with a queue label in a managed namespace": {
+			trainJob:                     testTrainJob.Clone().Queue(testLocalQueue.Name).Obj(),
+			managedJobsNamespaceSelector: labels.SelectorFromSet(map[string]string{corev1.LabelMetadataName: testNamespace.Name}),
+			wantTrainJob: testExpectedTrainJob.Clone().Queue(testLocalQueue.Name).
+				Suspend(true).
+				Obj(),
+		},
+		"shouldn't suspend a TrainJob with a queue label in an unmanaged namespace": {
+			trainJob:                     testTrainJob.Clone().Queue(testLocalQueue.Name).Obj(),
+			managedJobsNamespaceSelector: labels.SelectorFromSet(map[string]string{corev1.LabelMetadataName: "other"}),
+			wantTrainJob:                 testExpectedTrainJob.Clone().Queue(testLocalQueue.Name).Obj(),
+		},
 		"should suspend a TrainJob with a queue label": {
 			trainJob: testTrainJob.Clone().Queue(testLocalQueue.Name).Obj(),
 			wantTrainJob: testExpectedTrainJob.Clone().Queue(testLocalQueue.Name).
@@ -229,7 +243,7 @@ func TestDefault(t *testing.T) {
 			trainJob: testTrainJobWithUserRuntimePatch.DeepCopy(),
 			wantTrainJob: testTrainJobWithUserRuntimePatch.Clone().RuntimePatches([]kftrainerapi.RuntimePatch{
 				userRuntimePatch,
-				testingtrainjob.MakeRuntimePatch(runtimePatchManagerName).Obj(),
+				testingtrainjob.MakeRuntimePatch(utiltrainjob.KueueRuntimePatchManager).Obj(),
 			}).Obj(),
 		},
 		"should preserve an existing Kueue runtime patch without adding a duplicate": {
@@ -262,7 +276,6 @@ func TestDefault(t *testing.T) {
 				Suspend(true).
 				ManagedBy(kueue.MultiKueueControllerName).
 				Obj(),
-			featureGates:                 map[featuregate.Feature]bool{features.AdmissionGatedBy: true},
 			withMultiKueueAdmissionCheck: true,
 		},
 		"should not set managedBy to multiKueue if already specified by the user": {
@@ -271,7 +284,6 @@ func TestDefault(t *testing.T) {
 				Suspend(true).
 				ManagedBy("user").
 				Obj(),
-			featureGates:                 map[featuregate.Feature]bool{features.AdmissionGatedBy: true},
 			withMultiKueueAdmissionCheck: true,
 		},
 		"should not set managedBy to multiKueue if the selected clusterQueue doesn't have the corresponding admissionCheck": {
@@ -279,7 +291,6 @@ func TestDefault(t *testing.T) {
 			wantTrainJob: testExpectedTrainJob.Clone().Queue(testLocalQueue.Name).
 				Suspend(true).
 				Obj(),
-			featureGates:                 map[featuregate.Feature]bool{features.AdmissionGatedBy: true},
 			withMultiKueueAdmissionCheck: false,
 		},
 	}
@@ -320,10 +331,11 @@ func TestDefault(t *testing.T) {
 			}
 
 			webhook := &TrainJobWebhook{
-				client:                     kClient,
-				manageJobsWithoutQueueName: tc.manageJobsWithoutQueueName,
-				queues:                     queueManager,
-				cache:                      cqCache,
+				client:                       kClient,
+				manageJobsWithoutQueueName:   tc.manageJobsWithoutQueueName,
+				managedJobsNamespaceSelector: tc.managedJobsNamespaceSelector,
+				queues:                       queueManager,
+				cache:                        cqCache,
 			}
 
 			err := webhook.Default(ctx, tc.trainJob)
@@ -379,7 +391,7 @@ func TestValidateUpdate(t *testing.T) {
 			wantErr: field.ErrorList{
 				field.Invalid(
 					field.NewPath("metadata", "annotations").Key(controllerconstants.WaitForPodsReadyAnnotation),
-					float64(3600),
+					`{"timeoutSeconds":3600}`,
 					"timeoutSeconds must be less than or equal to 60 seconds",
 				),
 			}.ToAggregate(),

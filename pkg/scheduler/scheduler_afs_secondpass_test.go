@@ -34,7 +34,6 @@ import (
 	qcache "sigs.k8s.io/kueue/pkg/cache/queue"
 	schdcache "sigs.k8s.io/kueue/pkg/cache/scheduler"
 	tasindexer "sigs.k8s.io/kueue/pkg/controller/tas/indexer"
-	"sigs.k8s.io/kueue/pkg/features"
 	preemptexpectations "sigs.k8s.io/kueue/pkg/scheduler/preemption/expectations"
 	utilqueue "sigs.k8s.io/kueue/pkg/util/queue"
 	"sigs.k8s.io/kueue/pkg/util/routine"
@@ -56,9 +55,6 @@ import (
 // replace semantics would absorb the duplicate, but the guard keeps the push and
 // its rollback paired to one reservation.
 func TestSecondPassDoesNotRepushEntryPenalty(t *testing.T) {
-	features.SetFeatureGateDuringTest(t, features.TopologyAwareScheduling, true)
-	features.SetFeatureGateDuringTest(t, features.AdmissionFairSharing, true)
-
 	now := time.Now().Truncate(time.Second)
 	fakeClock := testingclock.NewFakeClock(now)
 	afsConfig := &config.AdmissionFairSharing{
@@ -152,7 +148,11 @@ func TestSecondPassDoesNotRepushEntryPenalty(t *testing.T) {
 		t.Fatalf("inserting localQueue in manager: %v", err)
 	}
 	// The reserved workload contributes its usage to the cache, mirroring production.
-	cqCache.AddOrUpdateWorkload(t.Context(), log, &wl)
+	storedWl := &kueue.Workload{}
+	if err := cl.Get(ctx, client.ObjectKeyFromObject(&wl), storedWl); err != nil {
+		t.Fatalf("getting workload: %v", err)
+	}
+	cqCache.AddOrUpdateWorkload(t.Context(), log, storedWl)
 	if !qManager.QueueSecondPassIfNeeded(ctx, &wl, 0) {
 		t.Fatal("expected the workload to be queued for a second pass")
 	}

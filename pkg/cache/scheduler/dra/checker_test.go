@@ -24,12 +24,13 @@ import (
 	"github.com/google/go-cmp/cmp"
 	corev1 "k8s.io/api/core/v1"
 	resourceapi "k8s.io/api/resource/v1"
+	schedulingv1alpha3 "k8s.io/api/scheduling/v1alpha3"
+	schedulingv1beta1 "k8s.io/api/scheduling/v1beta1"
 	"k8s.io/apimachinery/pkg/api/resource"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/component-base/featuregate"
 	kubefeatures "k8s.io/kubernetes/pkg/features"
-	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 
 	"sigs.k8s.io/kueue/pkg/cache/scheduler/simulator"
@@ -38,18 +39,22 @@ import (
 	utiltas "sigs.k8s.io/kueue/pkg/util/tas"
 	utiltesting "sigs.k8s.io/kueue/pkg/util/testing"
 	testingdra "sigs.k8s.io/kueue/pkg/util/testingjobs/dra"
+	testingnode "sigs.k8s.io/kueue/pkg/util/testingjobs/node"
+	"sigs.k8s.io/kueue/pkg/workload"
 )
 
 type testCandidate struct {
-	node          *corev1.Node
-	id            utiltas.TopologyDomainID
-	affinityScore int64
+	node           *corev1.Node
+	id             utiltas.TopologyDomainID
+	affinityScore  int64
+	devicePodLimit simulator.DevicePodLimit
 }
 
-func (c *testCandidate) GetNode() *corev1.Node           { return c.node }
-func (c *testCandidate) GetID() utiltas.TopologyDomainID { return c.id }
-func (c *testCandidate) GetAffinityScore() int64         { return c.affinityScore }
-func (c *testCandidate) SetAffinityScore(score int64)    { c.affinityScore = score }
+func (c *testCandidate) GetNode() *corev1.Node                            { return c.node }
+func (c *testCandidate) GetID() utiltas.TopologyDomainID                  { return c.id }
+func (c *testCandidate) GetAffinityScore() int64                          { return c.affinityScore }
+func (c *testCandidate) SetAffinityScore(score int64)                     { c.affinityScore = score }
+func (c *testCandidate) SetDevicePodLimit(limit simulator.DevicePodLimit) { c.devicePodLimit = limit }
 
 type passthroughChecker struct{}
 
@@ -58,7 +63,7 @@ func (p *passthroughChecker) Simulate(_ context.Context, fn func()) error {
 	return nil
 }
 
-func (p *passthroughChecker) PreemptWorkload(_ context.Context, _ client.ObjectKey) (func() error, error) {
+func (p *passthroughChecker) PreemptWorkload(_ context.Context, _ workload.Reference) (func() error, error) {
 	return func() error { return nil }, nil
 }
 
@@ -77,8 +82,27 @@ func (p *passthroughChecker) FindFeasibleNodes(
 	return result, nil
 }
 
+func (p *passthroughChecker) ScheduleWorkload(_ context.Context, _ []*corev1.Pod, _ ...simulator.ScheduleOption) simulator.SchedulingResult {
+	return simulator.SchedulingResult{}
+}
+
+func (p *passthroughChecker) AddPodGroup(_ context.Context, _ *schedulingv1beta1.PodGroup) error {
+	return nil
+}
+
+func (p *passthroughChecker) RemovePodGroup(_ context.Context, _ *schedulingv1beta1.PodGroup) error {
+	return nil
+}
+
+func (p *passthroughChecker) AddCompositePodGroup(_ context.Context, _ *schedulingv1alpha3.CompositePodGroup) error {
+	return nil
+}
+
+func (p *passthroughChecker) RemoveCompositePodGroup(_ context.Context, _ *schedulingv1alpha3.CompositePodGroup) error {
+	return nil
+}
+
 func TestCheckerFindFeasibleNodes(t *testing.T) {
-	features.SetFeatureGateDuringTest(t, features.KueueDRAIntegrationExtendedResource, true)
 	scheme := runtime.NewScheme()
 	_ = corev1.AddToScheme(scheme)
 	_ = resourceapi.AddToScheme(scheme)
@@ -106,6 +130,22 @@ func TestCheckerFindFeasibleNodes(t *testing.T) {
 		return corev1.ResourceList{"example.com/gpu": resource.MustParse(count)}
 	}
 
+	// A NIC that a device plugin publishes on some nodes and a DRA driver could publish
+	// on others. Selecting by driver keeps its requests off the GPUs.
+	nicExtendedClass := testingdra.MakeDeviceClass("nic-extended.example.com").
+		ExtendedResourceName("example.com/nic").
+		CELSelector(`device.driver == "nic.example.com"`).
+		Obj()
+	// Publishes its NIC through a device plugin and its GPU through DRA.
+	nicPluginNode := testingnode.MakeNode("nic-plugin-node").
+		StatusAllocatable(corev1.ResourceList{"example.com/nic": resource.MustParse("4")}).
+		Obj()
+	nicPluginSlice := testingdra.MakeResourceSlice("nic-plugin-node-slice", "gpu.example.com").
+		NodeName("nic-plugin-node").
+		Pool("nic-plugin-pool", 1, 1).
+		Device("gpu-0").
+		Obj()
+
 	gpuClaimTemplate := &resourceapi.ResourceClaimTemplate{
 		Name: "gpu-template", Namespace: "default",
 		Spec: resourceapi.ResourceClaimTemplateSpec{
@@ -125,44 +165,24 @@ func TestCheckerFindFeasibleNodes(t *testing.T) {
 			},
 		},
 	}
-	gpuSlice := &resourceapi.ResourceSlice{
-		Name: "gpu-node-slice",
-		Spec: resourceapi.ResourceSliceSpec{
-			Driver:   "gpu.example.com",
-			NodeName: new("gpu-node"),
-			Pool: resourceapi.ResourcePool{
-				Name:               "gpu-pool",
-				Generation:         1,
-				ResourceSliceCount: 1,
-			},
-			Devices: []resourceapi.Device{
-				{Name: "gpu-0"},
-				{Name: "gpu-1"},
-			},
-		},
-	}
+	gpuSlice := testingdra.MakeResourceSlice("gpu-node-slice", "gpu.example.com").
+		NodeName("gpu-node").
+		Pool("gpu-pool", 1, 1).
+		Device("gpu-0").
+		Device("gpu-1").
+		Obj()
 
 	// A device that only binds once a condition reports True. kube-scheduler can
 	// still select it, so the simulation has to as well.
 	bindingNode := &corev1.Node{
 		Name: "binding-node",
 	}
-	bindingSlice := &resourceapi.ResourceSlice{
-		Name: "binding-node-slice",
-		Spec: resourceapi.ResourceSliceSpec{
-			Driver:   "gpu.example.com",
-			NodeName: new("binding-node"),
-			Pool: resourceapi.ResourcePool{
-				Name:               "binding-pool",
-				Generation:         1,
-				ResourceSliceCount: 1,
-			},
-			Devices: []resourceapi.Device{{
-				Name:              "gpu-0",
-				BindingConditions: []string{"example.com/device-ready"},
-			}},
-		},
-	}
+	bindingSlice := testingdra.MakeResourceSlice("binding-node-slice", "gpu.example.com").
+		NodeName("binding-node").
+		Pool("binding-pool", 1, 1).
+		Device("gpu-0").
+		BindingConditions("example.com/device-ready").
+		Obj()
 
 	gpuClaim := &resourceapi.ResourceClaim{
 		Name: "existing-gpu-claim", Namespace: "default",
@@ -206,32 +226,16 @@ func TestCheckerFindFeasibleNodes(t *testing.T) {
 			Selectors: []resourceapi.DeviceSelector{{CEL: &resourceapi.CELDeviceSelector{Expression: `device.driver == "slice.example.com"`}}},
 		},
 	}
-	fullSlice := &resourceapi.ResourceSlice{
-		Name: "mixed-node-full",
-		Spec: resourceapi.ResourceSliceSpec{
-			Driver:   "full.example.com",
-			NodeName: new("mixed-node"),
-			Pool: resourceapi.ResourcePool{
-				Name:               "full-pool",
-				Generation:         1,
-				ResourceSliceCount: 1,
-			},
-			Devices: []resourceapi.Device{{Name: "full-0"}},
-		},
-	}
-	sliceSlice := &resourceapi.ResourceSlice{
-		Name: "mixed-node-slice",
-		Spec: resourceapi.ResourceSliceSpec{
-			Driver:   "slice.example.com",
-			NodeName: new("mixed-node"),
-			Pool: resourceapi.ResourcePool{
-				Name:               "slice-pool",
-				Generation:         1,
-				ResourceSliceCount: 1,
-			},
-			Devices: []resourceapi.Device{{Name: "slice-0"}},
-		},
-	}
+	fullSlice := testingdra.MakeResourceSlice("mixed-node-full", "full.example.com").
+		NodeName("mixed-node").
+		Pool("full-pool", 1, 1).
+		Device("full-0").
+		Obj()
+	sliceSlice := testingdra.MakeResourceSlice("mixed-node-slice", "slice.example.com").
+		NodeName("mixed-node").
+		Pool("slice-pool", 1, 1).
+		Device("slice-0").
+		Obj()
 	fallbackOneTemplate := utiltesting.MakeResourceClaimTemplate("fallback-template", "default").
 		DeviceRequests(testingdra.MakeFirstAvailableRequest("gpu",
 			testingdra.MakeDeviceSubRequest("full", "full.example.com", 1).Obj(),
@@ -422,6 +426,50 @@ func TestCheckerFindFeasibleNodes(t *testing.T) {
 				{node: cpuNode, id: "cpu-node"},
 			},
 			wantDRANoFit: 2,
+		},
+		"a node publishing one of two DRA-backed extended resources takes only the other from devices": {
+			objects: []runtime.Object{gpuSlice, nicPluginSlice, gpuExtendedClass, nicExtendedClass},
+			podTemplate: &corev1.PodTemplateSpec{
+				Namespace: "default",
+				Spec: corev1.PodSpec{
+					Containers: []corev1.Container{{
+						Name:  "c",
+						Image: "busybox",
+						Resources: corev1.ResourceRequirements{Requests: corev1.ResourceList{
+							"example.com/gpu": resource.MustParse("1"),
+							"example.com/nic": resource.MustParse("1"),
+						}},
+					}},
+				},
+			},
+			candidates: []*testCandidate{
+				{node: nicPluginNode, id: "nic-plugin-node"},
+				{node: gpuNode, id: "gpu-node"},
+			},
+			wantFeasible: []string{"nic-plugin-node"},
+			wantDRANoFit: 1,
+		},
+		"two DRA-backed extended resources are left to the node filters when the integration is off": {
+			objects: []runtime.Object{gpuSlice, nicPluginSlice, gpuExtendedClass, nicExtendedClass},
+			podTemplate: &corev1.PodTemplateSpec{
+				Namespace: "default",
+				Spec: corev1.PodSpec{
+					Containers: []corev1.Container{{
+						Name:  "c",
+						Image: "busybox",
+						Resources: corev1.ResourceRequirements{Requests: corev1.ResourceList{
+							"example.com/gpu": resource.MustParse("1"),
+							"example.com/nic": resource.MustParse("1"),
+						}},
+					}},
+				},
+			},
+			candidates: []*testCandidate{
+				{node: nicPluginNode, id: "nic-plugin-node"},
+				{node: gpuNode, id: "gpu-node"},
+			},
+			wantFeasible: []string{"nic-plugin-node", "gpu-node"},
+			featureGates: map[featuregate.Feature]bool{features.KueueDRAIntegrationExtendedResource: false},
 		},
 		"nil PodTemplate passes through": {
 			objects:     []runtime.Object{gpuSlice, gpuDeviceClass},
@@ -638,6 +686,94 @@ func TestCheckerFindFeasibleNodes(t *testing.T) {
 			},
 			wantFeasible: []string{"gpu-node"},
 		},
+		// Capacity other shares consumed is not available, so 40Gi does not fit next to 60Gi of 80Gi.
+		"a shared device without enough capacity left filters out its node": {
+			objects: []runtime.Object{
+				testingdra.MakeResourceSlice("gpu-node-slice", "gpu.example.com").
+					NodeName("gpu-node").
+					Pool("gpu-pool", 1, 1).
+					Device("gpu-0").
+					AllowMultipleAllocations(true).
+					DeviceCapacity("memory", "80Gi", nil).
+					Obj(),
+				gpuDeviceClass,
+				utiltesting.MakeResourceClaimTemplate("gpu-template", "default").
+					DeviceRequest("gpu", "gpu.example.com", 1).
+					WithCapacityRequests(map[string]string{"memory": "40Gi"}).
+					Obj(),
+				&resourceapi.ResourceClaim{
+					Name: "shared-claim", Namespace: "other",
+					Status: resourceapi.ResourceClaimStatus{
+						Allocation: &resourceapi.AllocationResult{
+							Devices: resourceapi.DeviceAllocationResult{
+								Results: []resourceapi.DeviceRequestAllocationResult{
+									{
+										Request: "gpu", Driver: "gpu.example.com", Pool: "gpu-pool", Device: "gpu-0",
+										ShareID:          new(types.UID("share-1")),
+										ConsumedCapacity: map[resourceapi.QualifiedName]resource.Quantity{"memory": resource.MustParse("60Gi")},
+									},
+								},
+							},
+						},
+					},
+				},
+			},
+			podTemplate: &corev1.PodTemplateSpec{
+				Namespace: "default",
+				Spec: corev1.PodSpec{
+					Containers:     []corev1.Container{{Name: "c", Image: "busybox"}},
+					ResourceClaims: []corev1.PodResourceClaim{{Name: "gpu", ResourceClaimTemplateName: new("gpu-template")}},
+				},
+			},
+			candidates: []*testCandidate{
+				{node: gpuNode, id: "gpu-node"},
+			},
+			wantDRANoFit: 1,
+		},
+		// 20Gi fits next to 60Gi of 80Gi, so the device is not treated as fully consumed.
+		"a shared device with enough capacity left keeps its node": {
+			objects: []runtime.Object{
+				testingdra.MakeResourceSlice("gpu-node-slice", "gpu.example.com").
+					NodeName("gpu-node").
+					Pool("gpu-pool", 1, 1).
+					Device("gpu-0").
+					AllowMultipleAllocations(true).
+					DeviceCapacity("memory", "80Gi", nil).
+					Obj(),
+				gpuDeviceClass,
+				utiltesting.MakeResourceClaimTemplate("gpu-template", "default").
+					DeviceRequest("gpu", "gpu.example.com", 1).
+					WithCapacityRequests(map[string]string{"memory": "20Gi"}).
+					Obj(),
+				&resourceapi.ResourceClaim{
+					Name: "shared-claim", Namespace: "other",
+					Status: resourceapi.ResourceClaimStatus{
+						Allocation: &resourceapi.AllocationResult{
+							Devices: resourceapi.DeviceAllocationResult{
+								Results: []resourceapi.DeviceRequestAllocationResult{
+									{
+										Request: "gpu", Driver: "gpu.example.com", Pool: "gpu-pool", Device: "gpu-0",
+										ShareID:          new(types.UID("share-1")),
+										ConsumedCapacity: map[resourceapi.QualifiedName]resource.Quantity{"memory": resource.MustParse("60Gi")},
+									},
+								},
+							},
+						},
+					},
+				},
+			},
+			podTemplate: &corev1.PodTemplateSpec{
+				Namespace: "default",
+				Spec: corev1.PodSpec{
+					Containers:     []corev1.Container{{Name: "c", Image: "busybox"}},
+					ResourceClaims: []corev1.PodResourceClaim{{Name: "gpu", ResourceClaimTemplateName: new("gpu-template")}},
+				},
+			},
+			candidates: []*testCandidate{
+				{node: gpuNode, id: "gpu-node"},
+			},
+			wantFeasible: []string{"gpu-node"},
+		},
 		// A pre-provisioned claim that is already allocated needs no second device:
 		// buildAllocatedState already counts the one it holds.
 		// The allocation says where it lives, so the Pod cannot go elsewhere.
@@ -818,7 +954,7 @@ func TestCheckerFindFeasibleNodes(t *testing.T) {
 		},
 		"a taint the driver publishes in the ResourceSlice makes the device unusable": {
 			objects: []runtime.Object{gpuDeviceClass, gpuClaimTemplate,
-				utiltesting.MakeResourceSlice("gpu-node-slice", "gpu.example.com").
+				testingdra.MakeResourceSlice("gpu-node-slice", "gpu.example.com").
 					NodeName("gpu-node").Pool("gpu-pool", 1, 1).
 					Device("gpu-0").DeviceTaint("example.com/maintenance", resourceapi.DeviceTaintEffectNoSchedule).
 					Obj()},
@@ -837,7 +973,7 @@ func TestCheckerFindFeasibleNodes(t *testing.T) {
 		},
 		"a request tolerating a ResourceSlice taint still fits": {
 			objects: []runtime.Object{gpuDeviceClass, tolerantTemplate,
-				utiltesting.MakeResourceSlice("gpu-node-slice", "gpu.example.com").
+				testingdra.MakeResourceSlice("gpu-node-slice", "gpu.example.com").
 					NodeName("gpu-node").Pool("gpu-pool", 1, 1).
 					Device("gpu-0").DeviceTaint("example.com/maintenance", resourceapi.DeviceTaintEffectNoSchedule).
 					Obj()},
@@ -856,7 +992,7 @@ func TestCheckerFindFeasibleNodes(t *testing.T) {
 		},
 		"a taint the driver publishes in the ResourceSlice is ignored when KueueDRAIntegrationDeviceTaints is off": {
 			objects: []runtime.Object{gpuDeviceClass, gpuClaimTemplate,
-				utiltesting.MakeResourceSlice("gpu-node-slice", "gpu.example.com").
+				testingdra.MakeResourceSlice("gpu-node-slice", "gpu.example.com").
 					NodeName("gpu-node").Pool("gpu-pool", 1, 1).
 					Device("gpu-0").DeviceTaint("example.com/maintenance", resourceapi.DeviceTaintEffectNoSchedule).
 					Obj()},
@@ -950,7 +1086,7 @@ func TestCheckerFindFeasibleNodes(t *testing.T) {
 					indexer.IndexDeviceClassExtendedResourceName).
 				Build()
 			inner := &passthroughChecker{}
-			checker := NewChecker(inner, cl, &CELCache{}, true)
+			checker := NewChecker(cl, &CELCache{}, true, SnapshotState{}).WrapNodeFeasibilityEvaluator(inner)
 
 			candidateSeq := func(yield func(simulator.Candidate) bool) {
 				for _, c := range tc.candidates {

@@ -38,14 +38,17 @@ import (
 	schdcache "sigs.k8s.io/kueue/pkg/cache/scheduler"
 	"sigs.k8s.io/kueue/pkg/constants"
 	"sigs.k8s.io/kueue/pkg/controller/core"
+	"sigs.k8s.io/kueue/pkg/controller/core/dqo"
 	"sigs.k8s.io/kueue/pkg/controller/core/indexer"
 	workloadjob "sigs.k8s.io/kueue/pkg/controller/jobs/job"
+	"sigs.k8s.io/kueue/pkg/features"
 	"sigs.k8s.io/kueue/pkg/scheduler"
 	preemptexpectations "sigs.k8s.io/kueue/pkg/scheduler/preemption/expectations"
 	utiltesting "sigs.k8s.io/kueue/pkg/util/testing"
 	"sigs.k8s.io/kueue/pkg/webhooks"
 	"sigs.k8s.io/kueue/test/integration/framework"
-	"sigs.k8s.io/kueue/test/util"
+	"sigs.k8s.io/kueue/test/util/behavioral"
+	"sigs.k8s.io/kueue/test/util/behavioral/integration"
 )
 
 type subResourcePatchFn func(ctx context.Context, client client.Client, subResourceName string, obj client.Object, patch client.Patch, opts ...client.SubResourcePatchOption) error
@@ -82,12 +85,12 @@ func setFakeSubResourcePatchResponseHookSpec(g fakeClientCallResponseHookSpec) {
 }
 
 func TestScheduler(t *testing.T) {
-	util.RunSuite(t, "Scheduler Suite")
+	behavioral.RunSuite(t, "Scheduler Suite")
 }
 
 var _ = ginkgo.BeforeSuite(func() {
 	fwk = &framework.Framework{
-		WebhookPath: util.WebhookPath,
+		WebhookPath: behavioral.WebhookPath,
 	}
 	cfg = fwk.Init()
 	ctx, k8sClient = setupInterceptedClient()
@@ -104,6 +107,7 @@ var _ = ginkgo.BeforeEach(func() {
 })
 
 func managerAndSchedulerSetup(ctx context.Context, mgr manager.Manager) {
+	ginkgo.GinkgoHelper()
 	err := indexer.Setup(ctx, mgr.GetFieldIndexer())
 	gomega.Expect(err).NotTo(gomega.HaveOccurred())
 
@@ -116,7 +120,7 @@ func managerAndSchedulerSetup(ctx context.Context, mgr manager.Manager) {
 	}
 	cCache := schdcache.New(mgr.GetClient())
 	preemptionExpectations := preemptexpectations.New()
-	queues := util.NewManagerForIntegrationTests(ctx, mgr.GetClient(), cCache,
+	queues := integration.NewManager(ctx, mgr.GetClient(), cCache,
 		qcache.WithResourceTransformations(transformations),
 		qcache.WithPreemptionExpectations(preemptionExpectations),
 		qcache.WithResourceMetrics(true),
@@ -134,6 +138,16 @@ func managerAndSchedulerSetup(ctx context.Context, mgr manager.Manager) {
 	)
 	gomega.Expect(err).ToNot(gomega.HaveOccurred(), "controller", failedCtrl)
 
+	// Tests turn DynamicQuotaOrchestration on per test, after indexer.Setup and
+	// core.SetupControllers skipped the DQO indexes and reconciler. Its Reconcile
+	// does nothing while the gate is off.
+	if !features.Enabled(features.DynamicQuotaOrchestration) {
+		err = indexer.SetupDynamicQuotaOrchestration(ctx, mgr.GetFieldIndexer())
+		gomega.Expect(err).NotTo(gomega.HaveOccurred())
+		err = dqo.NewReconciler(mgr.GetClient()).SetupWithManager(mgr)
+		gomega.Expect(err).NotTo(gomega.HaveOccurred())
+	}
+
 	failedWebhook, err := webhooks.Setup(mgr, nil)
 	gomega.Expect(err).ToNot(gomega.HaveOccurred(), "webhook", failedWebhook)
 
@@ -147,11 +161,12 @@ func managerAndSchedulerSetup(ctx context.Context, mgr manager.Manager) {
 		mgr.GetEventRecorder(constants.AdmissionName),
 		scheduler.WithPreemptionExpectations(preemptionExpectations),
 	)
-	err = sched.Start(ctx)
+	err = mgr.Add(sched)
 	gomega.Expect(err).NotTo(gomega.HaveOccurred())
 }
 
 func setupInterceptedClient() (context.Context, client.Client) {
+	ginkgo.GinkgoHelper()
 	ctx, baseClient := fwk.SetupClient(cfg)
 	funcs := interceptor.Funcs{
 		SubResourcePatch: fakeSubResourcePatchFrom(baseClient),

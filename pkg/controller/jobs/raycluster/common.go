@@ -21,6 +21,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"slices"
 	"strconv"
 	"strings"
@@ -35,6 +36,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/validation/field"
+	"k8s.io/klog/v2"
 	"k8s.io/utils/ptr"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -42,9 +44,11 @@ import (
 	kueue "sigs.k8s.io/kueue/apis/kueue/v1beta2"
 	"sigs.k8s.io/kueue/pkg/constants"
 	"sigs.k8s.io/kueue/pkg/controller/jobframework"
+	jobframeworktas "sigs.k8s.io/kueue/pkg/controller/jobframework/tas"
 	"sigs.k8s.io/kueue/pkg/controller/jobs/ray"
 	"sigs.k8s.io/kueue/pkg/features"
 	"sigs.k8s.io/kueue/pkg/podset"
+	"sigs.k8s.io/kueue/pkg/util/equality"
 	utilpodset "sigs.k8s.io/kueue/pkg/util/podset"
 	utilresource "sigs.k8s.io/kueue/pkg/util/resource"
 	"sigs.k8s.io/kueue/pkg/workloadslicing"
@@ -76,18 +80,23 @@ var (
 )
 
 // effectiveWorkerCount returns the effective worker pod count for a worker
-// group: Replicas scaled by NumOfHosts, with Replicas defaulting to 1 when
-// unset. BuildPodSets, UpdatePodSets, and the MultiKueue elastic replica sync
+// group, respecting KubeRay's min/max replica bounds and NumOfHosts.
+// BuildPodSets, UpdatePodSets, and the MultiKueue elastic replica sync
 // all call this so the per-group count derivation stays in one place.
 func effectiveWorkerCount(wgs *rayv1.WorkerGroupSpec) int32 {
-	count := int32(1)
-	if wgs.Replicas != nil {
-		count = *wgs.Replicas
+	var replicas int32
+	minReplicas := ptr.Deref(wgs.MinReplicas, int32(0))
+	maxReplicas := ptr.Deref(wgs.MaxReplicas, int32(math.MaxInt32))
+	// Replicas is defaulted by the CRD, but may be nil before admission.
+	switch {
+	case wgs.Replicas == nil || *wgs.Replicas < minReplicas:
+		replicas = minReplicas
+	case *wgs.Replicas > maxReplicas:
+		replicas = maxReplicas
+	default:
+		replicas = *wgs.Replicas
 	}
-	if wgs.NumOfHosts > 1 {
-		count *= wgs.NumOfHosts
-	}
-	return count
+	return replicas * max(wgs.NumOfHosts, 1)
 }
 
 // BuildPodSets builds PodSets from RayClusterSpec.
@@ -105,7 +114,7 @@ func BuildPodSets(rayClusterSpec *rayv1.RayClusterSpec, annotations map[string]s
 		Count:    1,
 	}
 	if features.Enabled(features.TopologyAwareScheduling) {
-		topologyRequest, err := jobframework.NewPodSetTopologyRequest(
+		topologyRequest, err := jobframeworktas.NewPodSetTopologyRequest(
 			&rayClusterSpec.HeadGroupSpec.Template.ObjectMeta).Build()
 		if err != nil {
 			return nil, err
@@ -143,7 +152,7 @@ func BuildPodSets(rayClusterSpec *rayv1.RayClusterSpec, annotations map[string]s
 			Count:    effectiveWorkerCount(wgs),
 		}
 		if features.Enabled(features.TopologyAwareScheduling) {
-			topologyRequest, err := jobframework.NewPodSetTopologyRequest(&wgs.Template.ObjectMeta).Build()
+			topologyRequest, err := buildWorkerTopologyRequest(wgs)
 			if err != nil {
 				return nil, err
 			}
@@ -152,6 +161,12 @@ func BuildPodSets(rayClusterSpec *rayv1.RayClusterSpec, annotations map[string]s
 		if features.Enabled(features.ElasticJobsViaWorkloadSlicesWithPartialReplicaScaleUp) &&
 			annotations[constants.ElasticJobScaleUpStrategyAnnotationKey] == constants.ElasticJobScaleUpStrategyPartial {
 			workerPodSet.MinCount = new(effectiveWorkerCount(wgs))
+		}
+		// Multi-host groups are not supported: KubeRay only reaches multiples of numOfHosts.
+		if features.Enabled(features.PartialPreemption) && wgs.NumOfHosts <= 1 {
+			if minRetainedCount, err := jobframework.ParsePartialPreemptionMinRetainedCount(wgs.Template.Annotations); err == nil && minRetainedCount != nil {
+				workerPodSet.PartialPreemption = &kueue.PodSetPartialPreemption{MinRetainedCount: minRetainedCount}
+			}
 		}
 		if collectorOptions != nil {
 			workerPodSet.Template.Spec.Containers = append(
@@ -163,6 +178,33 @@ func BuildPodSets(rayClusterSpec *rayv1.RayClusterSpec, annotations map[string]s
 	}
 
 	return podSets, nil
+}
+
+func buildWorkerTopologyRequest(wgs *rayv1.WorkerGroupSpec) (*kueue.PodSetTopologyRequest, error) {
+	podIndexLabel, subGroupIndexLabel := workerTopologyIndexLabels(wgs.Replicas, wgs.NumOfHosts)
+	return jobframeworktas.NewPodSetTopologyRequest(&wgs.Template.ObjectMeta).
+		SubGroupCount(wgs.Replicas).
+		PodIndexLabel(podIndexLabel).
+		SubGroupIndexLabel(subGroupIndexLabel).
+		Build()
+}
+
+func workerTopologyIndexLabels(replicas *int32, numOfHosts int32) (podIndexLabel, subGroupIndexLabel *string) {
+	if numOfHosts > 1 {
+		// For multi-host replicas, kuberay sets both a host index and
+		// replica index label, where the replica index denotes a
+		// subgroup that should schedule together (e.g. on a single TPU
+		// slice).
+		podIndexLabel = new(rayutils.RayHostIndexKey)
+		if ptr.Deref(replicas, 1) > 1 {
+			subGroupIndexLabel = new(rayutils.RayWorkerReplicaIndexKey)
+		}
+	} else if ptr.Deref(replicas, 1) > 1 {
+		// In the more common single-host case, kuberay only sets a
+		// replica index.
+		podIndexLabel = new(rayutils.RayWorkerReplicaIndexKey)
+	}
+	return podIndexLabel, subGroupIndexLabel
 }
 
 func accountForRedisCleanupInHeadPodSet(headPodSet *kueue.PodSet) error {
@@ -257,8 +299,8 @@ func UpdatePodSets(ctx context.Context, podSets []kueue.PodSet, c client.Client,
 			if err != nil {
 				// Check if the error is a NotFound error
 				if apierrors.IsNotFound(err) {
-					log.V(2).Info("RayCluster does not exist, do not update podsets",
-						"rayCluster", rayClusterName)
+					log.V(3).Info("RayCluster not found, skipping PodSet count update from RayCluster",
+						"rayCluster", klog.KRef(object.GetNamespace(), rayClusterName))
 					// On a MultiKueue manager the child RayCluster only exists on
 					// the worker cluster; its per-group counts are reflected here
 					// as an annotation by the MultiKueue workload controller.
@@ -295,13 +337,19 @@ func UpdatePodSets(ctx context.Context, podSets []kueue.PodSet, c client.Client,
 
 					// Update the count in the PodSet only if it's different
 					if podSet.Count != count {
-						log.V(2).Info("Updated PodSet worker count from RayCluster",
-							"rayObject", object.GetName(),
-							"rayCluster", rayClusterName,
+						log.V(4).Info("Updated PodSet worker count from RayCluster",
+							"rayCluster", klog.KRef(object.GetNamespace(), rayClusterName),
 							"workerGroup", wgs.GroupName,
-							"oldCount", podSet.Count,
-							"newCount", count)
+							"previousCount", podSet.Count,
+							"count", count)
 						podSet.Count = count
+						if features.Enabled(features.TopologyAwareScheduling) {
+							topologyRequest, err := buildWorkerTopologyRequest(wgs)
+							if err != nil {
+								return nil, err
+							}
+							podSet.TopologyRequest = topologyRequest
+						}
 					}
 				}
 			}
@@ -318,6 +366,7 @@ func UpdateRayClusterSpecToRunWithPodSetsInfo(log logr.Logger, rayClusterSpec *r
 	if err := podset.Merge(log, &headPod.ObjectMeta, &headPod.Spec, info); err != nil {
 		return err
 	}
+	jobframeworktas.DefaultPodIndexOffsetForPodSetGroup(&headPod.ObjectMeta)
 
 	// workers
 	for index := range rayClusterSpec.WorkerGroupSpecs {
@@ -326,6 +375,7 @@ func UpdateRayClusterSpecToRunWithPodSetsInfo(log logr.Logger, rayClusterSpec *r
 		if err := podset.Merge(log, &workerPod.ObjectMeta, &workerPod.Spec, info); err != nil {
 			return err
 		}
+		jobframeworktas.DefaultPodIndexOffsetForPodSetGroup(&workerPod.ObjectMeta)
 	}
 
 	return nil
@@ -333,7 +383,7 @@ func UpdateRayClusterSpecToRunWithPodSetsInfo(log logr.Logger, rayClusterSpec *r
 
 func RestorePodSetsInfo(ctx context.Context, rayClusterSpec *rayv1.RayClusterSpec, podSetsInfo []podset.PodSetInfo) bool {
 	if expected := ExpectedPodSetsCount(rayClusterSpec); len(podSetsInfo) != expected {
-		ctrl.LoggerFrom(ctx).V(2).Info(
+		ctrl.LoggerFrom(ctx).V(1).Info(
 			"Skipping pod set info restore because the pod set count does not match the admitted workload",
 			"expectedCount", expected,
 			"gotCount", len(podSetsInfo),
@@ -375,24 +425,15 @@ func ValidateCreate(object client.Object, rayClusterSpec *rayv1.RayClusterSpec, 
 			),
 		)
 	}
-	if ptr.Deref(rayClusterSpec.EnableInTreeAutoscaling, false) && workloadslicing.Enabled(object) && isRayObjectManagedByMultiKueue(object) {
-		if _, isRayService := object.(*rayv1.RayService); isRayService {
-			allErrors = append(
-				allErrors,
-				field.Forbidden(
-					rayClusterSpecPath.Child("enableInTreeAutoscaling"),
-					"in-tree autoscaling for a MultiKueue-managed RayService is not supported",
-				),
-			)
-		} else if !features.Enabled(features.MultiKueueRayInTreeAutoscaling) {
-			allErrors = append(
-				allErrors,
-				field.Forbidden(
-					rayClusterSpecPath.Child("enableInTreeAutoscaling"),
-					fmt.Sprintf("in-tree autoscaling for a MultiKueue-managed elastic job requires enabling the %s feature gate", features.MultiKueueRayInTreeAutoscaling),
-				),
-			)
-		}
+	if ptr.Deref(rayClusterSpec.EnableInTreeAutoscaling, false) && workloadslicing.Enabled(object) &&
+		isManagedByMultiKueue(object) && !features.Enabled(features.MultiKueueRayInTreeAutoscaling) {
+		allErrors = append(
+			allErrors,
+			field.Forbidden(
+				rayClusterSpecPath.Child("enableInTreeAutoscaling"),
+				fmt.Sprintf("in-tree autoscaling for a MultiKueue-managed elastic job requires enabling the %s feature gate", features.MultiKueueRayInTreeAutoscaling),
+			),
+		)
 	}
 
 	// Should limit the generated PodSet count to the maximum supported by Workloads.
@@ -410,20 +451,59 @@ func ValidateCreate(object client.Object, rayClusterSpec *rayv1.RayClusterSpec, 
 		}
 	}
 
+	allErrors = append(allErrors, validatePartialPreemption(object, rayClusterSpec, rayClusterSpecPath)...)
 	return allErrors
 }
 
-func isRayObjectManagedByMultiKueue(object client.Object) bool {
-	switch job := object.(type) {
-	case *rayv1.RayCluster:
-		return ptr.Deref(job.Spec.ManagedBy, "") == kueue.MultiKueueControllerName
-	case *rayv1.RayJob:
-		return ptr.Deref(job.Spec.ManagedBy, "") == kueue.MultiKueueControllerName
-	case *rayv1.RayService:
-		return ptr.Deref(job.Spec.ManagedBy, "") == kueue.MultiKueueControllerName
-	default:
-		return false
+// validatePartialPreemption validates the partial-preemption annotations. Only single-host worker
+// groups can be shrunk; the head never is.
+func validatePartialPreemption(object client.Object, rayClusterSpec *rayv1.RayClusterSpec, rayClusterSpecPath *field.Path) field.ErrorList {
+	if !features.Enabled(features.PartialPreemption) {
+		return nil
 	}
+	var allErrors field.ErrorList
+	if object.GetAnnotations()[constants.PartialPreemptionAnnotation] == "true" && !workloadslicing.Enabled(object) {
+		allErrors = append(allErrors, field.Invalid(field.NewPath("metadata", "annotations").Key(constants.PartialPreemptionAnnotation), "true",
+			fmt.Sprintf("partial preemption requires the elastic job annotation %s", constants.ElasticJobAnnotation)))
+	}
+	if _, found := rayClusterSpec.HeadGroupSpec.Template.Annotations[constants.PodSetPartialPreemptionMinRetainedCountAnnotation]; found {
+		allErrors = append(allErrors, field.Forbidden(
+			rayClusterSpecPath.Child("headGroupSpec", "template", "metadata", "annotations").Key(constants.PodSetPartialPreemptionMinRetainedCountAnnotation),
+			"partial preemption is not supported for the head group"))
+	}
+	for i := range rayClusterSpec.WorkerGroupSpecs {
+		wgs := &rayClusterSpec.WorkerGroupSpecs[i]
+		value, found := wgs.Template.Annotations[constants.PodSetPartialPreemptionMinRetainedCountAnnotation]
+		if !found {
+			continue
+		}
+		path := rayClusterSpecPath.Child("workerGroupSpecs").Index(i).Child("template", "metadata", "annotations").Key(constants.PodSetPartialPreemptionMinRetainedCountAnnotation)
+		if _, err := jobframework.ParsePartialPreemptionMinRetainedCount(wgs.Template.Annotations); err != nil {
+			allErrors = append(allErrors, field.Invalid(path, value, err.Error()))
+		}
+		if wgs.NumOfHosts > 1 {
+			allErrors = append(allErrors, field.Forbidden(path, "partial preemption is not supported for worker groups with numOfHosts > 1"))
+		}
+	}
+	return allErrors
+}
+
+// EquivalenceOptions returns the ComparePodSetsOption shared by all Ray job
+// types. Unless KubeRayEvictOnInconsistentTopologyRequest is enabled, it
+// ignores the TopologyRequest index and subgroup fields, so that workloads
+// created before rank-based ordering was added are not evicted as out of sync.
+func EquivalenceOptions() []equality.ComparePodSetsOption {
+	if !features.Enabled(features.KubeRayEvictOnInconsistentTopologyRequest) {
+		return []equality.ComparePodSetsOption{equality.WithIgnoreTopologyIndexLabels()}
+	}
+	return nil
+}
+
+// CanDefaultManagedBy reports whether the spec.managedBy of a Ray job can be
+// defaulted to MultiKueue: it must be unset or set to the KubeRay controller.
+func CanDefaultManagedBy(managedBy *string) bool {
+	return features.Enabled(features.MultiKueue) &&
+		(managedBy == nil || *managedBy == rayutils.KubeRayController)
 }
 
 func ValidateTopologyRequest(
@@ -440,24 +520,24 @@ func ValidateTopologyRequest(
 
 	podSets, podSetsErr := jobframework.JobPodSets(ctx, job, c)
 
-	allErrs = append(allErrs, jobframework.ValidateTASPodSetRequest(headGroupMetaPath, &rayClusterSpec.HeadGroupSpec.Template.ObjectMeta)...)
+	allErrs = append(allErrs, jobframeworktas.ValidateTASPodSetRequest(headGroupMetaPath, &rayClusterSpec.HeadGroupSpec.Template.ObjectMeta)...)
 
 	if podSetsErr == nil {
 		headGroupPodSetName := utilpodset.FindPodSetByName(podSets, headGroupPodSetName)
-		allErrs = append(allErrs, jobframework.ValidateSliceSizeAnnotationUpperBound(headGroupMetaPath, &rayClusterSpec.HeadGroupSpec.Template.ObjectMeta, headGroupPodSetName)...)
-		allErrs = append(allErrs, jobframework.ValidatePodSetGroupingTopology(podSets, BuildPodSetAnnotationsPathByNameMap(rayClusterSpec, headGroupMetaPath, workerGroupSpecsPath))...)
+		allErrs = append(allErrs, jobframeworktas.ValidateSliceSizeAnnotationUpperBound(headGroupMetaPath, &rayClusterSpec.HeadGroupSpec.Template.ObjectMeta, headGroupPodSetName)...)
+		allErrs = append(allErrs, jobframeworktas.ValidatePodSetGroupingTopology(podSets, buildPodSetAnnotationsPathByNameMap(rayClusterSpec, headGroupMetaPath, workerGroupSpecsPath))...)
 	}
 
 	for i, wgs := range rayClusterSpec.WorkerGroupSpecs {
 		workerGroupMetaPath := workerGroupSpecsPath.Index(i).Child("template", "metadata")
-		allErrs = append(allErrs, jobframework.ValidateTASPodSetRequest(workerGroupMetaPath, &rayClusterSpec.WorkerGroupSpecs[i].Template.ObjectMeta)...)
+		allErrs = append(allErrs, jobframeworktas.ValidateTASPodSetRequest(workerGroupMetaPath, &rayClusterSpec.WorkerGroupSpecs[i].Template.ObjectMeta)...)
 
 		if podSetsErr != nil {
 			continue
 		}
 
 		workerPodSetName := utilpodset.FindPodSetByName(podSets, kueue.NewPodSetReference(wgs.GroupName))
-		allErrs = append(allErrs, jobframework.ValidateSliceSizeAnnotationUpperBound(workerGroupMetaPath, &rayClusterSpec.WorkerGroupSpecs[i].Template.ObjectMeta, workerPodSetName)...)
+		allErrs = append(allErrs, jobframeworktas.ValidateSliceSizeAnnotationUpperBound(workerGroupMetaPath, &rayClusterSpec.WorkerGroupSpecs[i].Template.ObjectMeta, workerPodSetName)...)
 	}
 
 	if len(allErrs) > 0 {
@@ -467,7 +547,7 @@ func ValidateTopologyRequest(
 	return nil, podSetsErr
 }
 
-func BuildPodSetAnnotationsPathByNameMap(rayClusterSpec *rayv1.RayClusterSpec, headGroupMetaPath, workerGroupSpecsPath *field.Path) map[kueue.PodSetReference]*field.Path {
+func buildPodSetAnnotationsPathByNameMap(rayClusterSpec *rayv1.RayClusterSpec, headGroupMetaPath, workerGroupSpecsPath *field.Path) map[kueue.PodSetReference]*field.Path {
 	podSetAnnotationsPathByName := make(map[kueue.PodSetReference]*field.Path)
 	podSetAnnotationsPathByName[headGroupPodSetName] = headGroupMetaPath.Child("annotations")
 	for i, wgs := range rayClusterSpec.WorkerGroupSpecs {
@@ -485,24 +565,32 @@ func GetWorkloadNameExtraPart(objectMeta metav1.Object) string {
 	return extra
 }
 
-// ComparePodSetCounts returns true if any PodSet count differs from referenceCounts.
-func ComparePodSetCounts(podSets []kueue.PodSet, referenceCounts map[kueue.PodSetReference]int32) bool {
-	if len(podSets) != len(referenceCounts) {
-		return true
-	}
-	for _, ps := range podSets {
-		if refCount, ok := referenceCounts[ps.Name]; !ok || ps.Count != refCount {
-			return true
-		}
-	}
-	return false
-}
-
 // isManagedByMultiKueue reports whether the job is the manager cluster's copy
 // of a MultiKueue-dispatched job. Worker copies have spec.managedBy cleared.
 func isManagedByMultiKueue(object client.Object) bool {
-	rj, ok := object.(*rayv1.RayJob)
-	return ok && ptr.Deref(rj.Spec.ManagedBy, "") == kueue.MultiKueueControllerName
+	switch job := object.(type) {
+	case *rayv1.RayCluster:
+		return ptr.Deref(job.Spec.ManagedBy, "") == kueue.MultiKueueControllerName
+	case *rayv1.RayJob:
+		return ptr.Deref(job.Spec.ManagedBy, "") == kueue.MultiKueueControllerName
+	case *rayv1.RayService:
+		return ptr.Deref(job.Spec.ManagedBy, "") == kueue.MultiKueueControllerName
+	default:
+		return false
+	}
+}
+
+func getRayClusterSpec(object client.Object) *rayv1.RayClusterSpec {
+	switch job := object.(type) {
+	case *rayv1.RayCluster:
+		return &job.Spec
+	case *rayv1.RayJob:
+		return job.Spec.RayClusterSpec
+	case *rayv1.RayService:
+		return &job.Spec.RayClusterSpec
+	default:
+		return nil
+	}
 }
 
 // applyRuntimeCountsAnnotation overrides worker-group PodSet counts from the
@@ -517,26 +605,46 @@ func applyRuntimeCountsAnnotation(log logr.Logger, podSets []kueue.PodSet, objec
 	if annotation == "" {
 		return podSets
 	}
-	counts, err := ParsePodSetReplicaSizes(annotation)
+	counts, err := parsePodSetReplicaSizes(annotation)
 	if err != nil {
-		log.V(2).Info("Ignoring malformed runtime replica-sizes annotation",
-			"rayObject", object.GetName(), "error", err.Error())
+		log.V(1).Info("Ignoring malformed runtime replica-sizes annotation", "error", err)
 		return podSets
+	}
+	var numOfHostsByGroup map[kueue.PodSetReference]int32
+	if spec := getRayClusterSpec(object); spec != nil {
+		numOfHostsByGroup = make(map[kueue.PodSetReference]int32, len(spec.WorkerGroupSpecs))
+		for i := range spec.WorkerGroupSpecs {
+			wgs := &spec.WorkerGroupSpecs[i]
+			numOfHostsByGroup[kueue.NewPodSetReference(wgs.GroupName)] = wgs.NumOfHosts
+		}
 	}
 	for i := range podSets {
 		if count, ok := counts[podSets[i].Name]; ok && count >= 0 && podSets[i].Count != count {
-			log.V(2).Info("Updated PodSet worker count from MultiKueue runtime annotation",
-				"rayObject", object.GetName(), "podSet", podSets[i].Name,
-				"oldCount", podSets[i].Count, "newCount", count)
+			log.V(4).Info("Updated PodSet worker count from MultiKueue runtime annotation",
+				"podSet", podSets[i].Name, "previousCount", podSets[i].Count, "count", count)
 			podSets[i].Count = count
+			if features.Enabled(features.TopologyAwareScheduling) && podSets[i].Name != headGroupPodSetName {
+				numOfHosts := numOfHostsByGroup[podSets[i].Name]
+				replicas := count
+				if numOfHosts > 1 {
+					replicas = count / numOfHosts
+				}
+				if podSets[i].TopologyRequest == nil {
+					podSets[i].TopologyRequest = &kueue.PodSetTopologyRequest{}
+				}
+				podIndexLabel, subGroupIndexLabel := workerTopologyIndexLabels(new(replicas), numOfHosts)
+				podSets[i].TopologyRequest.PodIndexLabel = podIndexLabel
+				podSets[i].TopologyRequest.SubGroupIndexLabel = subGroupIndexLabel
+				podSets[i].TopologyRequest.SubGroupCount = new(replicas)
+			}
 		}
 	}
 	return podSets
 }
 
-// ParsePodSetReplicaSizes parses the PodsetReplicaSizesAnnotation value into a map.
+// parsePodSetReplicaSizes parses the RayClusterPodsetReplicaSizesAnnotation value into a map.
 // Returns an empty map if the annotation is absent or empty.
-func ParsePodSetReplicaSizes(annotation string) (map[kueue.PodSetReference]int32, error) {
+func parsePodSetReplicaSizes(annotation string) (map[kueue.PodSetReference]int32, error) {
 	counts := make(map[kueue.PodSetReference]int32)
 	if annotation == "" {
 		return counts, nil
@@ -552,8 +660,7 @@ func ParsePodSetReplicaSizes(annotation string) (map[kueue.PodSetReference]int32
 }
 
 // WorkerGroupPodCounts returns the effective per-worker-group pod count of the
-// given RayClusterSpec, keyed by PodSet reference (replicas scaled by
-// NumOfHosts, matching BuildPodSets).
+// given RayClusterSpec, keyed by PodSet reference, matching BuildPodSets.
 func WorkerGroupPodCounts(spec *rayv1.RayClusterSpec) map[kueue.PodSetReference]int32 {
 	counts := make(map[kueue.PodSetReference]int32, len(spec.WorkerGroupSpecs))
 	for i := range spec.WorkerGroupSpecs {
@@ -638,7 +745,7 @@ func GetWorkloadslicingRayClusterCustomAnnotations(ctx context.Context, c client
 		}, &rayClusterObj)
 		if err != nil {
 			if apierrors.IsNotFound(err) {
-				log.V(3).Info("RayCluster not found, preserving any existing generation annotation", "rayCluster", rayClusterName)
+				log.V(3).Info("RayCluster not found, preserving any existing generation annotation", "rayCluster", klog.KRef(jobObject.GetNamespace(), rayClusterName))
 				// On a MultiKueue manager the child RayCluster only exists on the
 				// worker cluster and the generation annotation is maintained by
 				// the MultiKueue workload controller from the worker's child.
@@ -665,4 +772,19 @@ func GetWorkloadslicingRayClusterCustomAnnotations(ctx context.Context, c client
 func isStandaloneRayCluster(jobObject client.Object, rayClusterName string) bool {
 	_, isRayCluster := jobObject.(*rayv1.RayCluster)
 	return isRayCluster && rayClusterName != "" && jobObject.GetName() == rayClusterName
+}
+
+// ValidateElasticJobTopologyRequest rejects required or preferred topology on the
+// head and worker groups of an elastic Ray job, see
+// jobframeworktas.ValidateElasticJobTopologyRequest.
+func ValidateElasticJobTopologyRequest(object metav1.Object, rayClusterSpec *rayv1.RayClusterSpec, headGroupMetaPath, workerGroupSpecsPath *field.Path) field.ErrorList {
+	if rayClusterSpec == nil {
+		return nil
+	}
+	allErrs := jobframeworktas.ValidateElasticJobTopologyRequest(object, headGroupMetaPath, &rayClusterSpec.HeadGroupSpec.Template.ObjectMeta)
+	for i := range rayClusterSpec.WorkerGroupSpecs {
+		workerGroupMetaPath := workerGroupSpecsPath.Index(i).Child("template", "metadata")
+		allErrs = append(allErrs, jobframeworktas.ValidateElasticJobTopologyRequest(object, workerGroupMetaPath, &rayClusterSpec.WorkerGroupSpecs[i].Template.ObjectMeta)...)
+	}
+	return allErrs
 }

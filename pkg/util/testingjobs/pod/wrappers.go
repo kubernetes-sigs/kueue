@@ -260,6 +260,12 @@ func (p *PodWrapper) NodeSelector(k, v string) *PodWrapper {
 	return p
 }
 
+// SchedulingGroup makes the Pod belong to the given PodGroup.
+func (p *PodWrapper) SchedulingGroup(podGroupName string) *PodWrapper {
+	p.Spec.SchedulingGroup = &corev1.PodSchedulingGroup{PodGroupName: &podGroupName}
+	return p
+}
+
 func (p *PodWrapper) RequiredDuringSchedulingIgnoredDuringExecution(nodeSelectorTerms []corev1.NodeSelectorTerm) *PodWrapper {
 	if p.Spec.Affinity == nil {
 		p.Spec.Affinity = &corev1.Affinity{}
@@ -337,6 +343,12 @@ func (p *PodWrapper) Port(container, host int32, protocol corev1.Protocol) *PodW
 	return p
 }
 
+// ContainerName sets the name of the default container.
+func (p *PodWrapper) ContainerName(name string) *PodWrapper {
+	p.Spec.Containers[0].Name = name
+	return p
+}
+
 // Request adds a resource request to the default container.
 func (p *PodWrapper) Request(r corev1.ResourceName, v string) *PodWrapper {
 	p.Spec.Containers[0].Resources.Requests[r] = resource.MustParse(v)
@@ -362,6 +374,12 @@ func (p *PodWrapper) Image(image string, args []string) *PodWrapper {
 // Limit adds a resource limit to the default container.
 func (p *PodWrapper) Limit(r corev1.ResourceName, v string) *PodWrapper {
 	p.Spec.Containers[0].Resources.Limits[r] = resource.MustParse(v)
+	return p
+}
+
+// RuntimeClass sets the RuntimeClassName of the Pod.
+func (p *PodWrapper) RuntimeClass(name string) *PodWrapper {
+	p.Spec.RuntimeClassName = &name
 	return p
 }
 
@@ -401,6 +419,18 @@ func (p *PodWrapper) StatusMessage(msg string) *PodWrapper {
 	return p
 }
 
+// StatusPodIP updates status pod IP of the Pod.
+func (p *PodWrapper) StatusPodIP(ip string) *PodWrapper {
+	p.Status.PodIP = ip
+	return p
+}
+
+// StatusContainerStatuses updates status container statuses of the Pod.
+func (p *PodWrapper) StatusContainerStatuses(statuses ...corev1.ContainerStatus) *PodWrapper {
+	p.Status.ContainerStatuses = statuses
+	return p
+}
+
 // CreationTimestamp sets a creation timestamp for the pod object
 func (p *PodWrapper) CreationTimestamp(t time.Time) *PodWrapper {
 	timestamp := metav1.NewTime(t).Rfc3339Copy()
@@ -410,15 +440,44 @@ func (p *PodWrapper) CreationTimestamp(t time.Time) *PodWrapper {
 
 // DeletionTimestamp sets a creation timestamp for the pod object
 func (p *PodWrapper) DeletionTimestamp(t time.Time) *PodWrapper {
-	timestamp := metav1.NewTime(t).Rfc3339Copy()
-	p.Pod.DeletionTimestamp = &timestamp
+	p.Pod.DeletionTimestamp = new(metav1.NewTime(t).Rfc3339Copy())
+	return p
+}
+
+// DeletionGracePeriod sets the deletion grace period recorded by the API server.
+func (p *PodWrapper) DeletionGracePeriod(seconds int64) *PodWrapper {
+	p.DeletionGracePeriodSeconds = &seconds
 	return p
 }
 
 // Delete sets a deletion timestamp for the pod object
 func (p *PodWrapper) Delete() *PodWrapper {
-	t := metav1.NewTime(time.Now())
-	p.Pod.DeletionTimestamp = &t
+	p.Pod.DeletionTimestamp = new(metav1.NewTime(time.Now()))
+	return p
+}
+
+// ResourceClaimTemplate adds a resource claim using a ResourceClaimTemplate to the pod spec
+// and references it from the first container.
+func (p *PodWrapper) ResourceClaimTemplate(claimName, templateName string) *PodWrapper {
+	p.Spec.ResourceClaims = append(p.Spec.ResourceClaims,
+		corev1.PodResourceClaim{
+			Name:                      claimName,
+			ResourceClaimTemplateName: new(templateName),
+		})
+	if len(p.Spec.Containers) > 0 {
+		p.Spec.Containers[0].Resources.Claims = append(
+			p.Spec.Containers[0].Resources.Claims,
+			corev1.ResourceClaim{Name: claimName})
+	}
+	return p
+}
+
+// ResourceClaimStatus records the name of the ResourceClaim generated for the Pod's claim.
+func (p *PodWrapper) ResourceClaimStatus(claimName, resourceClaimName string) *PodWrapper {
+	p.Status.ResourceClaimStatuses = append(p.Status.ResourceClaimStatuses, corev1.PodResourceClaimStatus{
+		Name:              claimName,
+		ResourceClaimName: new(resourceClaimName),
+	})
 	return p
 }
 

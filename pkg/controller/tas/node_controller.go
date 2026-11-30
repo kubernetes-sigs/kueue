@@ -52,12 +52,15 @@ import (
 	"sigs.k8s.io/kueue/pkg/controller/core"
 	"sigs.k8s.io/kueue/pkg/controller/tas/indexer"
 	"sigs.k8s.io/kueue/pkg/features"
+	"sigs.k8s.io/kueue/pkg/metrics"
 	podsetinfo "sigs.k8s.io/kueue/pkg/podset"
 	utilclient "sigs.k8s.io/kueue/pkg/util/client"
+	utillogging "sigs.k8s.io/kueue/pkg/util/logging"
 	utilpod "sigs.k8s.io/kueue/pkg/util/pod"
 	utilpodset "sigs.k8s.io/kueue/pkg/util/podset"
 	"sigs.k8s.io/kueue/pkg/util/roletracker"
 	utilslices "sigs.k8s.io/kueue/pkg/util/slices"
+	utiltaints "sigs.k8s.io/kueue/pkg/util/taints"
 	utiltas "sigs.k8s.io/kueue/pkg/util/tas"
 	"sigs.k8s.io/kueue/pkg/workload"
 	workloadevict "sigs.k8s.io/kueue/pkg/workload/evict"
@@ -108,7 +111,8 @@ type NodeUpdateWatcher interface {
 }
 
 type nodeReconcilerOptions struct {
-	watchers []NodeUpdateWatcher
+	watchers     []NodeUpdateWatcher
+	customLabels *metrics.CustomLabels
 }
 
 // NodeReconcilerOption configures the reconciler.
@@ -120,6 +124,12 @@ func WithWatchers(watchers ...NodeUpdateWatcher) NodeReconcilerOption {
 	}
 }
 
+func withCustomLabels(cl *metrics.CustomLabels) NodeReconcilerOption {
+	return func(o *nodeReconcilerOptions) {
+		o.customLabels = cl
+	}
+}
+
 // workloadHealthCheck holds the health status of a workload on a specific node and any pods that need termination.
 type workloadHealthCheck struct {
 	status          workloadStatus
@@ -128,18 +138,19 @@ type workloadHealthCheck struct {
 
 // nodeReconciler reconciles Nodes to detect failures and update affected Workloads
 type nodeReconciler struct {
-	client      client.Client
-	cache       *schdcache.Cache
-	clock       clock.Clock
-	logName     string
-	recorder    events.EventRecorder
-	roleTracker *roletracker.RoleTracker
-	watchers    []NodeUpdateWatcher
+	client       client.Client
+	cache        *schdcache.Cache
+	clock        clock.Clock
+	logName      string
+	recorder     events.EventRecorder
+	roleTracker  *roletracker.RoleTracker
+	watchers     []NodeUpdateWatcher
+	customLabels *metrics.CustomLabels
 }
 
 func (r *nodeReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
 	log := ctrl.LoggerFrom(ctx)
-	log.V(2).Info("Reconcile Node")
+	log.V(3).Info("Reconcile Node")
 
 	// req.Name is the node's kubernetes.io/hostname label value, which is what
 	// hostname-level TopologyAssignments and Pod nodeSelectors refer to. It can
@@ -166,16 +177,6 @@ func (r *nodeReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.
 		readyCondition = utiltas.GetNodeCondition(node, corev1.NodeReady)
 	}
 
-	var timerExpired bool
-	if readyCondition != nil && readyCondition.Status != corev1.ConditionTrue {
-		timeSinceNotReady := r.clock.Now().Sub(readyCondition.LastTransitionTime.Time)
-		remainingTime := NodeFailureDelay - timeSinceNotReady
-		timerExpired = remainingTime <= 0
-		if !timerExpired && !features.Enabled(features.TASReplaceNodeOnPodTermination) {
-			return ctrl.Result{RequeueAfter: remainingTime}, nil
-		}
-	}
-
 	affectedWorkloads, err := r.getWorkloadsOnNodeFromTASAssignment(ctx, req.Name)
 	if err != nil {
 		return ctrl.Result{}, err
@@ -191,16 +192,6 @@ func (r *nodeReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.
 		log.V(3).Info("NodeReady condition is missing. Marking as failed immediately")
 		_, err := r.handleUnhealthyNode(ctx, req.Name, affectedWorkloads)
 		return ctrl.Result{}, err
-	}
-
-	if features.Enabled(features.TASReplaceNodeDueToNotReadyOverFixedTime) && timerExpired {
-		log.V(3).Info("Node is not ready and NodeFailureDelay timer expired, marking as failed")
-		evictedWorkloads, err := r.handleUnhealthyNode(ctx, req.Name, affectedWorkloads)
-		if err != nil {
-			return ctrl.Result{}, err
-		}
-		// Only reconcile workloads that were not evicted.
-		affectedWorkloads = affectedWorkloads.Difference(evictedWorkloads)
 	}
 
 	nodeSelectorPodsByWorkload, err := r.listPodsAssignedByNodeSelector(ctx, req.Name)
@@ -239,7 +230,7 @@ func (r *nodeReconciler) Update(e event.TypedUpdateEvent[*corev1.Node]) bool {
 	newReady := utiltas.IsNodeStatusConditionTrue(e.ObjectNew.Status.Conditions, corev1.NodeReady)
 	oldReady := utiltas.IsNodeStatusConditionTrue(e.ObjectOld.Status.Conditions, corev1.NodeReady)
 	if oldReady != newReady {
-		r.logger().V(4).Info("Node Ready status changed, triggering reconcile", "node", klog.KObj(e.ObjectNew), "oldReady", oldReady, "newReady", newReady)
+		r.logger().V(4).Info("Node Ready status changed, triggering reconcile", "node", klog.KObj(e.ObjectNew), "previousReady", oldReady, "ready", newReady)
 		return true
 	}
 	if features.Enabled(features.TASReplaceNodeOnNodeTaints) && !equality.Semantic.DeepEqual(e.ObjectOld.Spec.Taints, e.ObjectNew.Spec.Taints) {
@@ -273,13 +264,14 @@ func newNodeReconciler(
 		opt(&options)
 	}
 	return &nodeReconciler{
-		client:      client,
-		cache:       cache,
-		logName:     "tas-node-reconciler",
-		clock:       clock.RealClock{},
-		recorder:    recorder,
-		roleTracker: roleTracker,
-		watchers:    options.watchers,
+		client:       client,
+		cache:        cache,
+		logName:      "tas-node-reconciler",
+		clock:        clock.RealClock{},
+		recorder:     recorder,
+		roleTracker:  roleTracker,
+		watchers:     options.watchers,
+		customLabels: options.customLabels,
 	}
 }
 
@@ -345,14 +337,14 @@ func (r *nodeReconciler) getWorkloadsFromPodsOnNode(
 	nodeSelectorPodsByWorkload map[types.NamespacedName][]*corev1.Pod,
 ) (sets.Set[types.NamespacedName], error) {
 	latePodWorkloads := sets.New[types.NamespacedName]()
-	logger := r.logger().V(4).WithValues("node", nodeName)
+	log := ctrl.LoggerFrom(ctx)
 	for wlKey := range nodeSelectorPodsByWorkload {
 		if existingWorkloads.Has(wlKey) {
 			continue
 		}
 		var wl kueue.Workload
 		if err := r.client.Get(ctx, wlKey, &wl); err != nil {
-			logger.V(4).Info("Failed to get workload", "workload", wlKey, "error", err)
+			log.V(4).Info("Failed to get workload", "nodeHostname", nodeName, "workload", klog.KRef(wlKey.Namespace, wlKey.Name), "error", err)
 			continue
 		}
 		if !workloadfinish.IsFinished(&wl) && !workloadevict.IsEvicted(&wl) {
@@ -432,7 +424,7 @@ func (r *nodeReconciler) getWorkloadStatus(
 
 func hasSchedulingTaints(taints []corev1.Taint) bool {
 	return slices.ContainsFunc(taints, func(taint corev1.Taint) bool {
-		return taint.Effect == corev1.TaintEffectNoExecute || taint.Effect == corev1.TaintEffectNoSchedule
+		return utiltaints.IsSchedulingTaint(&taint)
 	})
 }
 
@@ -504,32 +496,34 @@ func (r *nodeReconciler) checkPodsOnNode(
 }
 
 // evictWorkloadIfNeeded idempotently evicts the workload when the node has failed.
-// It returns whether the node was evicted, and whether an error was encountered.
+// It returns whether the workload was evicted, and whether an error was encountered.
 //
 // TASReplaceMultipleFailedNodes allows up to eight unhealthy nodes to wait for replacement.
 func (r *nodeReconciler) evictWorkloadIfNeeded(ctx context.Context, log logr.Logger, wl *kueue.Workload, nodeName string) (bool, error) {
 	if workload.HasUnhealthyNodes(wl) && !workload.HasUnhealthyNode(wl, nodeName) && !workloadevict.IsEvicted(wl) {
 		if features.Enabled(features.TASReplaceMultipleFailedNodes) && len(wl.Status.UnhealthyNodes) < maxUnhealthyNodes {
-			log.V(3).Info("Skipping eviction; replacing failed nodes in place (within eviction threshold)",
-				"unhealthyNodes", workload.UnhealthyNodeNames(wl), "newUnhealthyNode", nodeName, "evictionThreshold", maxUnhealthyNodes)
+			if logV := log.V(3); logV.Enabled() {
+				logV.Info("Skipping eviction; replacing failed nodes in place (within eviction threshold)",
+					"unhealthyNodes", workload.UnhealthyNodeNames(wl), "nodeHostname", nodeName, "evictionThreshold", maxUnhealthyNodes)
+			}
 			return false, nil
 		}
 		unhealthyNodeNames := workload.UnhealthyNodeNames(wl)
-		log = log.WithValues("unhealthyNodes", unhealthyNodeNames)
-		log.V(3).Info("Evicting workload due to multiple node failures")
 		allUnhealthyNodeNames := append(unhealthyNodeNames, nodeName)
-		evictionMsg := fmt.Sprintf(nodeMultipleFailuresEvictionMessageFormat, strings.Join(allUnhealthyNodeNames, ", "))
-		exposeLqMetrics := r.cache.ShouldExposeLocalQueueMetricsForWorkload(log, wl)
+		unhealthyNodesList := strings.Join(allUnhealthyNodeNames, ", ")
+		evictionMsg := fmt.Sprintf(nodeMultipleFailuresEvictionMessageFormat, unhealthyNodesList)
 		if evictionErr := workloadevict.Evict(
 			ctx, r.client, r.recorder, wl,
 			kueue.WorkloadEvictedDueToNodeFailures, evictionMsg, "",
-			r.clock, exposeLqMetrics, r.roleTracker, nil,
+			r.clock, r.cache.RecordLocalQueueMetricsForWorkload, r.roleTracker, r.customLabels,
 		); evictionErr != nil {
-			log.Error(evictionErr, "Failed to complete eviction process")
-			return false, evictionErr
-		} else {
-			return true, nil
+			evictionErr = fmt.Errorf("evicting workload %s due to failures of nodes %s: %w", klog.KObj(wl), unhealthyNodesList, evictionErr)
+			return false, utillogging.ErrorWithValues(evictionErr,
+				"workload", klog.KObj(wl),
+				"unhealthyNodes", allUnhealthyNodeNames)
 		}
+		log.V(3).Info("Evicted workload due to multiple node failures", "unhealthyNodes", allUnhealthyNodeNames)
+		return true, nil
 	}
 	return false, nil
 }
@@ -543,14 +537,15 @@ func (r *nodeReconciler) handleUnhealthyNode(ctx context.Context, nodeName strin
 	var workloadProcessingErrors []error
 	evictedWorkloads := sets.New[types.NamespacedName]()
 	for wlKey := range affectedWorkloads {
-		wlLog := log.WithValues("workload", klog.KRef(wlKey.Namespace, wlKey.Name))
+		wlRef := klog.KRef(wlKey.Namespace, wlKey.Name)
+		wlLog := log.WithValues("workload", wlRef)
 		var wl kueue.Workload
 		if err := r.client.Get(ctx, wlKey, &wl); err != nil {
 			if apierrors.IsNotFound(err) {
 				wlLog.V(4).Info("Workload not found, skipping")
 			} else {
-				wlLog.Error(err, "Failed to get workload")
-				workloadProcessingErrors = append(workloadProcessingErrors, err)
+				err = fmt.Errorf("getting workload %s: %w", wlRef, err)
+				workloadProcessingErrors = append(workloadProcessingErrors, utillogging.ErrorWithValues(err, "workload", wlRef))
 			}
 			continue
 		}
@@ -565,8 +560,8 @@ func (r *nodeReconciler) handleUnhealthyNode(ctx context.Context, nodeName strin
 			continue
 		}
 		if err := r.addUnhealthyNode(ctx, &wl, nodeName); err != nil {
-			wlLog.Error(err, "Failed to add node to unhealthyNodes")
-			workloadProcessingErrors = append(workloadProcessingErrors, err)
+			err = fmt.Errorf("adding node to unhealthyNodes for workload %s: %w", wlRef, err)
+			workloadProcessingErrors = append(workloadProcessingErrors, utillogging.ErrorWithValues(err, "workload", wlRef))
 			continue
 		}
 	}
@@ -666,14 +661,14 @@ func (r *nodeReconciler) handleHealthyNode(ctx context.Context, nodeName string,
 	log := ctrl.LoggerFrom(ctx)
 	var workloadProcessingErrors []error
 	for wlKey := range affectedWorkloads {
-		log = log.WithValues("workload", klog.KRef(wlKey.Namespace, wlKey.Name))
+		wlRef := klog.KRef(wlKey.Namespace, wlKey.Name)
 		var wl kueue.Workload
 		if err := r.client.Get(ctx, wlKey, &wl); err != nil {
 			if apierrors.IsNotFound(err) {
-				log.V(4).Info("Workload not found, skipping")
+				log.V(4).Info("Workload not found, skipping", "workload", wlRef)
 			} else {
-				log.Error(err, "Failed to get workload")
-				workloadProcessingErrors = append(workloadProcessingErrors, err)
+				err = fmt.Errorf("getting workload %s: %w", wlRef, err)
+				workloadProcessingErrors = append(workloadProcessingErrors, utillogging.ErrorWithValues(err, "workload", wlRef))
 			}
 			continue
 		}
@@ -682,13 +677,13 @@ func (r *nodeReconciler) handleHealthyNode(ctx context.Context, nodeName string,
 			continue
 		}
 
-		log.V(4).Info("Remove node from unhealthyNodes")
+		log.V(4).Info("Removing node from unhealthyNodes", "workload", wlRef)
 		if err := r.removeUnhealthyNodes(ctx, &wl, nodeName); err != nil {
-			log.Error(err, "Failed to patch workload status")
-			workloadProcessingErrors = append(workloadProcessingErrors, err)
+			err = fmt.Errorf("removing node from unhealthyNodes for workload %s: %w", wlRef, err)
+			workloadProcessingErrors = append(workloadProcessingErrors, utillogging.ErrorWithValues(err, "workload", wlRef))
 			continue
 		}
-		log.V(3).Info("Successfully removed node from the unhealthyNodes field")
+		log.V(3).Info("Successfully removed node from the unhealthyNodes field", "workload", wlRef)
 	}
 	if len(workloadProcessingErrors) > 0 {
 		return errors.Join(workloadProcessingErrors...)
@@ -785,7 +780,7 @@ func checkTaintTolerations(logger logr.Logger, taint *corev1.Taint, podSets []ku
 func classifyTaints(ctx context.Context, taints []corev1.Taint, podSets []kueue.PodSet) (untolerated, temporarilyTolerated []corev1.Taint) {
 	logger := ctrl.LoggerFrom(ctx)
 	for _, taint := range taints {
-		if taint.Effect != corev1.TaintEffectNoExecute && taint.Effect != corev1.TaintEffectNoSchedule {
+		if !utiltaints.IsSchedulingTaint(&taint) {
 			continue
 		}
 
@@ -799,7 +794,7 @@ func classifyTaints(ctx context.Context, taints []corev1.Taint, podSets []kueue.
 		}
 	}
 	if len(untolerated) > 0 || len(temporarilyTolerated) > 0 {
-		logger.V(3).Info("Classified taints", "untolerated", untolerated, "temporarilyTolerated", temporarilyTolerated)
+		logger.V(4).Info("Classified taints", "untolerated", untolerated, "temporarilyTolerated", temporarilyTolerated)
 	}
 	return untolerated, temporarilyTolerated
 }

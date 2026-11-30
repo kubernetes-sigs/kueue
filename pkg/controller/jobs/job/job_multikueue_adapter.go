@@ -39,6 +39,7 @@ import (
 	"sigs.k8s.io/kueue/pkg/features"
 	"sigs.k8s.io/kueue/pkg/util/api"
 	clientutil "sigs.k8s.io/kueue/pkg/util/client"
+	utillogging "sigs.k8s.io/kueue/pkg/util/logging"
 	"sigs.k8s.io/kueue/pkg/workloadslicing"
 )
 
@@ -52,8 +53,8 @@ func (b *multiKueueAdapter) SyncJob(ctx context.Context, localClient client.Clie
 	localJob := batchv1.Job{}
 	err := localClient.Get(ctx, key, &localJob)
 	if err != nil {
-		log.Error(err, "Failed to get local job", "job", key)
-		return false, err
+		err = fmt.Errorf("getting local Job %s: %w", key, err)
+		return false, utillogging.ErrorWithValues(err, "job", klog.KRef(key.Namespace, key.Name))
 	}
 
 	remoteJob := batchv1.Job{}
@@ -121,27 +122,27 @@ func (b *multiKueueAdapter) SyncJob(ctx context.Context, localClient client.Clie
 func determineStatusUpdate(ctx context.Context, log logr.Logger, localJob, remoteJob *batchv1.Job) (status *batchv1.JobStatus, deferred bool) {
 	localJobInfo := fromObject(localJob)
 
-	log.V(3).Info("Determining status update for a MultiKueue Job", "localJob", localJob, "remoteJob", remoteJob)
+	log.V(5).Info("Determining status update for a MultiKueue Job", "localJob", klog.KObj(localJob), "remoteJob", klog.KObj(remoteJob))
 	if !localJobInfo.IsSuspended() {
 		// Sync status if the local Job is unsuspended.
 		// This is safe as the local Job has already reached its final spec.
 		// We expect no validation errors from further spec changes.
 		log.V(3).Info("Performing the sync as the local Job is unsuspended")
-		return &remoteJob.Status, false
+		return mergeJobStatus(&localJob.Status, &remoteJob.Status), false
 	}
 	remoteJobInfo := fromObject(remoteJob)
 	if remoteJobInfo.IsSuspended() {
 		// Sync status if both local and remote Job are suspended.
 		// This is needed to await for updating the status.active field
 		// when the remote Job is evicted; see: https://github.com/kubernetes-sigs/kueue/pull/8151
-		log.V(3).Info("Peforming the sync as the local and the remote Job are both suspended")
-		return &remoteJob.Status, false
+		log.V(3).Info("Performing the sync as the local and the remote Job are both suspended")
+		return mergeJobStatus(&localJob.Status, &remoteJob.Status), false
 	}
 	if _, _, finished := remoteJobInfo.Finished(ctx); finished {
 		// Sync status if the remote Job is finished.
 		// Without this, the local Job could get stuck in the suspended state.
-		log.V(2).Info("Performing the sync as the remote Job is finished")
-		return &remoteJob.Status, false
+		log.V(3).Info("Performing the sync as the remote Job is finished")
+		return mergeJobStatus(&localJob.Status, &remoteJob.Status), false
 	}
 
 	// Remaining case: local Job is suspended, remote Job is unsuspended but not finished.
@@ -153,21 +154,24 @@ func determineStatusUpdate(ctx context.Context, log logr.Logger, localJob, remot
 	// 3. However, to avoid clashing with K8s 1.36 validation rules
 	//    (since https://github.com/kubernetes/kubernetes/pull/135104 until https://github.com/kubernetes/kubernetes/pull/139287)
 	//    we manually patch a "JobSuspended=True" condition to unblock further spec updates.
-	// Once we're on a K8s version unaffected by #3, the "if" block below can be removed.
+	// Clusters on K8s 1.36.2+ can skip it with the MultiKueueJobSuspendedWorkaroundDisabled
+	// feature gate. Once K8s 1.36 is no longer supported, the "if" block below can be removed.
 
-	if !isJobStatusConditionTrue(localJob.Status.Conditions, batchv1.JobSuspended) {
-		newLocalStatus := localJob.Status.DeepCopy()
-		newLocalStatus.Conditions = setJobStatusCondition(newLocalStatus.Conditions,
-			batchv1.JobCondition{
-				Type:               batchv1.JobSuspended,
-				Status:             corev1.ConditionTrue,
-				Reason:             "MultiKueueAdapter",
-				Message:            "Set by MultiKueue adapter",
-				LastTransitionTime: metav1.Now(),
-				LastProbeTime:      metav1.Now(),
-			})
-		log.V(2).Info("Updating the suspended local Job to comply with Kubernetes validation rules", "oldStatus", localJob.Status, "newStatus", newLocalStatus)
-		return newLocalStatus, true
+	if !features.Enabled(features.MultiKueueJobSuspendedWorkaroundDisabled) {
+		if !isJobStatusConditionTrue(localJob.Status.Conditions, batchv1.JobSuspended) {
+			newLocalStatus := localJob.Status.DeepCopy()
+			newLocalStatus.Conditions = setJobStatusCondition(newLocalStatus.Conditions,
+				batchv1.JobCondition{
+					Type:               batchv1.JobSuspended,
+					Status:             corev1.ConditionTrue,
+					Reason:             "MultiKueueAdapter",
+					Message:            "Set by MultiKueue adapter",
+					LastTransitionTime: metav1.Now(),
+					LastProbeTime:      metav1.Now(),
+				})
+			log.V(4).Info("Updating the suspended local Job to comply with Kubernetes validation rules", "previousStatus", localJob.Status, "status", *newLocalStatus)
+			return newLocalStatus, true
+		}
 	}
 
 	return &localJob.Status, true
@@ -191,6 +195,26 @@ func isJobStatusConditionTrue(conditions []batchv1.JobCondition, condType batchv
 		}
 	}
 	return false
+}
+
+// mergeJobStatus returns a copy of the remote JobStatus suitable for writing
+// to the local (manager) Job when syncing from a re-dispatched worker Job.
+//
+// Kubernetes 1.35+ rejects any status patch that would decrease status.failed
+// on a managedBy Job (RejectDecreasingFailedCounter).
+// After a re-dispatch the new worker Job starts fresh (failed=0),
+// so a wholesale copy of the remote status would be rejected by the API server.
+//
+// Fix: copy remote status but clamp failed to max(local, remote) so the
+// counter is monotonically non-decreasing from the API server's perspective,
+// while all other status fields (active, ready, startTime, conditions, …)
+// are still synced from the worker.
+func mergeJobStatus(local, remote *batchv1.JobStatus) *batchv1.JobStatus {
+	merged := remote.DeepCopy()
+	if local.Failed > merged.Failed {
+		merged.Failed = local.Failed
+	}
+	return merged
 }
 
 func (b *multiKueueAdapter) DeleteRemoteObject(ctx context.Context, _ client.Client, remoteClient client.Client, key types.NamespacedName) error {
@@ -260,11 +284,11 @@ func needElasticJobSync(log logr.Logger, workloadName string, localJob, remoteJo
 	// parallelism has already increased, the slice is considered stale. In this case,
 	// we return as if the sync is not needed to avoid propagating outdated state to the remote clusters.
 	if oldParallelism < newParallelism && workloadName != newWorkloadName {
-		log.V(2).Info("Skipping stale ElasticWorkload sync",
-			"old.parallelism", oldParallelism,
-			"new.parallelism", newParallelism,
-			"workloadName", workloadName,
-			"newWorkloadName", newWorkloadName)
+		log.V(3).Info("Skipping stale ElasticWorkload sync",
+			"previousParallelism", oldParallelism,
+			"parallelism", newParallelism,
+			"previousWorkload", klog.KRef(localJob.Namespace, workloadName),
+			"workload", klog.KRef(localJob.Namespace, newWorkloadName))
 		return false
 	}
 

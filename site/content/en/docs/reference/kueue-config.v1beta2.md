@@ -93,7 +93,7 @@ and passing the readiness probe) within the specified time. If the timeout
 is exceeded, then the workload is evicted.</p>
 </td>
 </tr>
-<tr><td><code>clientConnection</code> <B>[Required]</B><br/>
+<tr><td><code>clientConnection</code><br/>
 <a href="#config-kueue-x-k8s-io-v1beta2-ClientConnection"><code>ClientConnection</code></a>
 </td>
 <td>
@@ -128,6 +128,13 @@ integrations (including K8S job).</p>
 </td>
 <td>
    <p>admissionFairSharing indicates configuration of FairSharing with the <code>AdmissionTime</code> mode on</p>
+</td>
+</tr>
+<tr><td><code>inadmissibleWorkloadRequeuer</code><br/>
+<a href="#config-kueue-x-k8s-io-v1beta2-InadmissibleWorkloadRequeuer"><code>InadmissibleWorkloadRequeuer</code></a>
+</td>
+<td>
+   <p>InadmissibleWorkloadRequeuer configures how Kueue requeues inadmissible workloads.</p>
 </td>
 </tr>
 <tr><td><code>resources</code> <B>[Required]</B><br/>
@@ -221,20 +228,22 @@ Defaults to 1.</p>
 <tbody>
     
   
-<tr><td><code>qps</code> <B>[Required]</B><br/>
+<tr><td><code>qps</code><br/>
 <code>float32</code>
 </td>
 <td>
    <p>QPS controls the number of queries per second allowed for K8S api server
 connection.</p>
-<p>Setting this to a negative value will disable client-side ratelimiting.</p>
+<p>Setting this to a negative value will disable client-side ratelimiting.
+Zero is not allowed. Defaults to 1000.</p>
 </td>
 </tr>
-<tr><td><code>burst</code> <B>[Required]</B><br/>
+<tr><td><code>burst</code><br/>
 <code>int32</code>
 </td>
 <td>
-   <p>Burst allows extra queries to accumulate when a client is exceeding its rate.</p>
+   <p>Burst allows extra queries to accumulate when a client is exceeding its rate.
+Must be greater than 0 unless QPS is negative. Defaults to 1000.</p>
 </td>
 </tr>
 </tbody>
@@ -496,6 +505,21 @@ registered within this manager.</p>
 <tbody>
     
   
+<tr><td><code>accessControlMode</code><br/>
+<a href="#config-kueue-x-k8s-io-v1beta2-MetricsAccessControlMode"><code>MetricsAccessControlMode</code></a>
+</td>
+<td>
+   <p>AccessControlMode selects how the metrics listener authenticates and authorizes requests.
+Requires the MetricsAccessControl feature gate.
+Possible values are:</p>
+<ul>
+<li>Delegated: each request needs a bearer token that passes TokenReview and SubjectAccessReview.</li>
+<li>None: no authentication or authorization. For enabled metrics, requires the
+loopback IP and port in bindAddress.
+Defaults to Delegated when the feature gate is enabled.</li>
+</ul>
+</td>
+</tr>
 <tr><td><code>bindAddress</code><br/>
 <code>string</code>
 </td>
@@ -912,6 +936,42 @@ newest start time first.</li>
 </tbody>
 </table>
 
+## `InadmissibleWorkloadRequeuer`     {#config-kueue-x-k8s-io-v1beta2-InadmissibleWorkloadRequeuer}
+    
+
+**Appears in:**
+
+- [Configuration](#config-kueue-x-k8s-io-v1beta2-Configuration)
+
+
+<p>InadmissibleWorkloadRequeuer defines how Kueue requeues inadmissible workloads.</p>
+
+
+<table class="table">
+<thead><tr><th width="30%">Field</th><th>Description</th></tr></thead>
+<tbody>
+    
+  
+<tr><td><code>batchPeriod</code><br/>
+<a href="https://kubernetes.io/docs/reference/generated/kubernetes-api/v1.28/#duration-v1-meta"><code>k8s.io/apimachinery/pkg/apis/meta/v1.Duration</code></a>
+</td>
+<td>
+   <p>BatchPeriod is how long Kueue waits after an event that may make
+inadmissible workloads admissible, such as a workload finishing or a
+ClusterQueue, Cohort, or ResourceFlavor changing, before it requeues the
+inadmissible workloads of the affected ClusterQueue.
+Events that arrive during the wait join the same requeue.</p>
+<p>A longer batch period lets the scheduler reach workloads deeper in large
+BestEffortFIFO ClusterQueues, where frequent events otherwise put the
+same inadmissible workloads back at the head in every scheduling cycle.</p>
+<p>Must be greater than 0s and must not exceed 10m.
+Defaults to 1s.
+Requires the ConfigurableInadmissibleWorkloadRequeuer feature gate.</p>
+</td>
+</tr>
+</tbody>
+</table>
+
 ## `IncrementalDispatcherConfig`     {#config-kueue-x-k8s-io-v1beta2-IncrementalDispatcherConfig}
     
 
@@ -979,6 +1039,7 @@ Possible options:</p>
 <li>&quot;deployment&quot;</li>
 <li>&quot;statefulset&quot;</li>
 <li>&quot;leaderworkerset.x-k8s.io/leaderworkerset&quot;</li>
+<li>&quot;disaggregatedset.x-k8s.io/disaggregatedset&quot;</li>
 </ul>
 </td>
 </tr>
@@ -1002,7 +1063,28 @@ of creating a workload from a composable job (pod group), if multiple objects
 have labels with some key from the list, the values of these labels must
 match or otherwise the workload creation would fail. The labels are copied only
 during the workload creation and are not updated even if the labels of the
-underlying job are changed.</p>
+underlying job are changed.
+Kueue never copies its internal labels kueue.x-k8s.io/multikueue-origin,
+kueue.x-k8s.io/concurrent-admission-parent and kueue.x-k8s.io/job-uid from
+the job.</p>
+</td>
+</tr>
+<tr><td><code>annotationKeysToCopy</code><br/>
+<code>[]string</code>
+</td>
+<td>
+   <p>annotationKeysToCopy is a list of annotation keys that should be copied from the
+job into the workload object. It is not required for the job to have all the
+annotations from this list. If a job does not have some annotation with the given
+key from this list, the constructed workload object will be created without this
+annotation. In the case of creating a workload from a composable job (pod group),
+if multiple objects have annotations with some key from the list, the values of
+these annotations must match or otherwise the workload creation would fail. The
+annotations are copied only during the workload creation and are not updated even
+if the annotations of the underlying job are changed. Keys in the
+kueue.x-k8s.io domain and its subdomains are reserved and rejected at configuration validation.
+A key with uppercase letters in its prefix is rejected too, although Kubernetes accepts it on an object.
+When the AnnotationKeysToCopy feature gate is disabled, the keys are still validated but not copied.</p>
 </td>
 </tr>
 </tbody>
@@ -1091,6 +1173,20 @@ If left empty, then metrics will expose for all local queues across namespaces.<
 </tr>
 </tbody>
 </table>
+
+## `MetricsAccessControlMode`     {#config-kueue-x-k8s-io-v1beta2-MetricsAccessControlMode}
+    
+(Alias of `string`)
+
+**Appears in:**
+
+- [ControllerMetrics](#config-kueue-x-k8s-io-v1beta2-ControllerMetrics)
+
+
+<p>MetricsAccessControlMode specifies how access to the metrics listener is controlled.</p>
+
+
+
 
 ## `MultiKueue`     {#config-kueue-x-k8s-io-v1beta2-MultiKueue}
     
@@ -1454,6 +1550,23 @@ This is intended to be a map with Input as the key (enforced by validation code)
 <td>
    <p>DeviceClassMappings defines mappings from device classes to logical resources
 for Dynamic Resource Allocation support.</p>
+</td>
+</tr>
+<tr><td><code>excludeDeviceClassNames</code><br/>
+<a href="https://kubernetes.io/docs/reference/generated/kubernetes-api/v1.28/#resourcename-v1-core"><code>[]k8s.io/api/core/v1.ResourceName</code></a>
+</td>
+<td>
+   <p>ExcludeDeviceClassNames lists DeviceClasses that Kueue does not charge quota for,
+such as companion devices taken next to accelerators that are charged another way.
+Kueue does not reject a ResourceClaimTemplate request for a listed DeviceClass because
+of its allocation mode or a missing mapping, unless it is one alternative of a
+firstAvailable request that also names an unlisted DeviceClass. While the
+KueueDRAIntegrationExtendedResource feature gate is enabled, Kueue does not charge
+requests for an extended resource backed by a listed DeviceClass either.
+A DeviceClass listed here must not appear in DeviceClassMappings.
+Each name follows the rules of DeviceClassMapping.DeviceClassNames.
+At most 16 names are allowed.
+Requires the KueueDRAExcludeDeviceClasses feature gate.</p>
 </td>
 </tr>
 </tbody>

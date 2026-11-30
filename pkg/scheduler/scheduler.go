@@ -35,9 +35,9 @@ import (
 	"k8s.io/client-go/tools/events"
 	"k8s.io/klog/v2"
 	"k8s.io/utils/clock"
+	"k8s.io/utils/ptr"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
-	"sigs.k8s.io/controller-runtime/pkg/log"
 
 	config "sigs.k8s.io/kueue/apis/config/v1beta2"
 	kueue "sigs.k8s.io/kueue/apis/kueue/v1beta2"
@@ -49,18 +49,22 @@ import (
 	"sigs.k8s.io/kueue/pkg/metrics"
 	"sigs.k8s.io/kueue/pkg/resources"
 	"sigs.k8s.io/kueue/pkg/scheduler/assignment"
-	nativeplanner "sigs.k8s.io/kueue/pkg/scheduler/assignment/native"
+	"sigs.k8s.io/kueue/pkg/scheduler/assignment/plannerfactory"
 	"sigs.k8s.io/kueue/pkg/scheduler/flavorassigner"
 	"sigs.k8s.io/kueue/pkg/scheduler/preemption"
 	"sigs.k8s.io/kueue/pkg/scheduler/preemption/fairsharing"
+	"sigs.k8s.io/kueue/pkg/scheduler/preemption/limits"
+	"sigs.k8s.io/kueue/pkg/scheduler/preemption/policy"
 	afs "sigs.k8s.io/kueue/pkg/util/admissionfairsharing"
 	"sigs.k8s.io/kueue/pkg/util/api"
+	cmputil "sigs.k8s.io/kueue/pkg/util/cmp"
 	"sigs.k8s.io/kueue/pkg/util/expectations"
 	"sigs.k8s.io/kueue/pkg/util/priority"
 	utilqueue "sigs.k8s.io/kueue/pkg/util/queue"
 	"sigs.k8s.io/kueue/pkg/util/resourcegroups"
 	"sigs.k8s.io/kueue/pkg/util/roletracker"
 	"sigs.k8s.io/kueue/pkg/util/routine"
+	utiltas "sigs.k8s.io/kueue/pkg/util/tas"
 	"sigs.k8s.io/kueue/pkg/util/wait"
 	"sigs.k8s.io/kueue/pkg/workload"
 	"sigs.k8s.io/kueue/pkg/workload/concurrentadmission"
@@ -79,21 +83,22 @@ var (
 )
 
 type Scheduler struct {
-	queues                  *qcache.Manager
-	cache                   *schdcache.Cache
-	client                  client.Client
-	recorder                events.EventRecorder
-	admissionRoutineWrapper routine.Wrapper
-	preemptor               *preemption.Preemptor
-	workloadOrdering        workload.Ordering
-	fairSharing             *config.FairSharing
-	admissionFairSharing    *config.AdmissionFairSharing
-	quotaCheckStrategy      config.QuotaCheckStrategy
-	clock                   clock.Clock
-	roleTracker             *roletracker.RoleTracker
-	customLabels            *metrics.CustomLabels
-	resourceFormatter       *resources.ResourceFormatter
-	refillBudget            int
+	queues                              *qcache.Manager
+	cache                               *schdcache.Cache
+	client                              client.Client
+	recorder                            events.EventRecorder
+	admissionRoutineWrapper             routine.Wrapper
+	preemptor                           *preemption.Preemptor
+	workloadOrdering                    workload.Ordering
+	fairSharing                         *config.FairSharing
+	admissionFairSharing                *config.AdmissionFairSharing
+	quotaCheckStrategy                  config.QuotaCheckStrategy
+	clock                               clock.Clock
+	roleTracker                         *roletracker.RoleTracker
+	customLabels                        *metrics.CustomLabels
+	resourceFormatter                   *resources.ResourceFormatter
+	refillBudget                        int
+	failedTASReplacementRecoveryTimeout time.Duration
 
 	// schedulingCycle identifies the number of scheduling
 	// attempts since the last restart.
@@ -101,16 +106,18 @@ type Scheduler struct {
 }
 
 type options struct {
-	podsReadyRequeuingTimestamp config.RequeuingTimestamp
-	fairSharing                 *config.FairSharing
-	admissionFairSharing        *config.AdmissionFairSharing
-	quotaCheckStrategy          config.QuotaCheckStrategy
-	clock                       clock.Clock
-	roleTracker                 *roletracker.RoleTracker
-	preemptionExpectations      *expectations.Store
-	customLabels                *metrics.CustomLabels
-	resourceFormatter           *resources.ResourceFormatter
-	refillBudget                int
+	podsReadyRequeuingTimestamp         config.RequeuingTimestamp
+	fairSharing                         *config.FairSharing
+	admissionFairSharing                *config.AdmissionFairSharing
+	quotaCheckStrategy                  config.QuotaCheckStrategy
+	clock                               clock.Clock
+	roleTracker                         *roletracker.RoleTracker
+	preemptionExpectations              *expectations.Store
+	preemptionLimitTracker              *limits.PreemptionLimitTracker
+	customLabels                        *metrics.CustomLabels
+	resourceFormatter                   *resources.ResourceFormatter
+	refillBudget                        int
+	failedTASReplacementRecoveryTimeout time.Duration
 }
 
 // Option configures the reconciler.
@@ -164,6 +171,14 @@ func WithPreemptionExpectations(store *expectations.Store) Option {
 	}
 }
 
+// WithPreemptionLimitTracker sets the tracker for recording confirmed configurable preemptions.
+// It is required when the ConfigurablePreemptionLimits feature gate is enabled, and nil otherwise.
+func WithPreemptionLimitTracker(tracker *limits.PreemptionLimitTracker) Option {
+	return func(o *options) {
+		o.preemptionLimitTracker = tracker
+	}
+}
+
 // WithCustomLabels sets the custom labels for metrics.
 func WithCustomLabels(cl *metrics.CustomLabels) Option {
 	return func(o *options) {
@@ -188,6 +203,17 @@ func WithResourceFormatter(formatter *resources.ResourceFormatter) Option {
 func WithRefillBudget(budget int) Option {
 	return func(o *options) {
 		o.refillBudget = budget
+	}
+}
+
+// WithFailedTASReplacementRecoveryTimeout sets the recovery timeout that
+// bounds deferral of a failed TAS replacement. A nil or non-positive timeout
+// disables deferral so the scheduler falls back to fail-fast eviction.
+func WithFailedTASReplacementRecoveryTimeout(timeout *time.Duration) Option {
+	return func(o *options) {
+		if timeout != nil {
+			o.failedTASReplacementRecoveryTimeout = *timeout
+		}
 	}
 }
 
@@ -218,24 +244,37 @@ func New(queues *qcache.Manager, cache *schdcache.Cache, cl client.Client, recor
 			options.roleTracker,
 			options.preemptionExpectations,
 			options.customLabels,
+			options.preemptionLimitTracker,
 		),
-		admissionRoutineWrapper: routine.DefaultWrapper,
-		workloadOrdering:        wo,
-		clock:                   options.clock,
-		admissionFairSharing:    options.admissionFairSharing,
-		quotaCheckStrategy:      options.quotaCheckStrategy,
-		roleTracker:             options.roleTracker,
-		customLabels:            options.customLabels,
-		resourceFormatter:       options.resourceFormatter,
-		refillBudget:            options.refillBudget,
+		admissionRoutineWrapper:             routine.DefaultWrapper,
+		workloadOrdering:                    wo,
+		clock:                               options.clock,
+		admissionFairSharing:                options.admissionFairSharing,
+		quotaCheckStrategy:                  options.quotaCheckStrategy,
+		roleTracker:                         options.roleTracker,
+		customLabels:                        options.customLabels,
+		resourceFormatter:                   options.resourceFormatter,
+		refillBudget:                        options.refillBudget,
+		failedTASReplacementRecoveryTimeout: options.failedTASReplacementRecoveryTimeout,
 	}
 	return s
 }
 
 // Start implements the Runnable interface to run scheduler as a controller.
+// The scheduling loop does not start until the event handlers that fill the
+// cache have processed their informers' initial lists, so the first cycle
+// sees every ClusterQueue, Cohort, ResourceFlavor, Topology, and admitted
+// Workload that existed at startup. On a replica that was already running as
+// a follower those handlers synced long before it took the lease, so there
+// is no wait.
 func (s *Scheduler) Start(ctx context.Context) error {
 	log := ctrl.LoggerFrom(ctx).WithName("scheduler")
 	ctx = ctrl.LoggerInto(ctx, log)
+	start := time.Now()
+	if err := s.cache.WaitForInitialSync(ctx); err != nil {
+		return err
+	}
+	log.V(1).Info("Cache event handlers synced, starting the scheduling loop", "waited", time.Since(start))
 	go wait.UntilWithBackoff(ctx, s.schedule)
 	return nil
 }
@@ -289,14 +328,27 @@ func (e *entry) markAssumed() {
 	e.status = assumed
 }
 
-// recordAssignment stores a flavor assignment and its preemption
-// targets from nominate. FlavorScanState aliases the stored
-// assignment's FlavorScanState so it tracks any later mutation.
-func (e *entry) recordAssignment(a flavorassigner.Assignment, targets []*preemption.Target) {
-	e.assignment = a
-	e.preemptionTargets = targets
-	e.inadmissibleMsg = e.assignment.Message()
+// recordAssignment stores a flavor assignment, its preemption targets, and
+// retains the earliest retry timestamp across in-cycle recomputations,
+// appending any blocking PreemptionLimit to inadmissibleMsg.
+// FlavorScanState aliases the stored assignment's FlavorScanState so it
+// tracks any later mutation.
+func (e *entry) recordAssignment(r assignmentResult) {
+	e.assignment = r.assignment
+	e.preemptionTargets = r.targets
+	e.retryAt = cmputil.EarliestTime(e.retryAt, r.retryAt)
+	e.inadmissibleMsg = appendBlockingLimitMessage(e.assignment.Message(), r.blockingLimit)
 	e.FlavorScanState = &e.assignment.FlavorScanState
+}
+
+func appendBlockingLimitMessage(msg string, blockingLimit *policy.BlockingPreemptionLimit) string {
+	if blockingLimit == nil {
+		return msg
+	}
+	if msg != "" {
+		return msg + "; " + blockingLimit.Message()
+	}
+	return blockingLimit.Message()
 }
 
 // markPreemptionOutcome records the outcome of IssuePreemptions and
@@ -313,6 +365,14 @@ func (e *entry) markPreemptionOutcome(preempted, errors int) {
 	}
 }
 
+// mayNeedDelayedInadmissibleNotify reports whether a requeued entry could be
+// parked in inadmissibleWorkloads and require a delayed retry notification.
+func (e *entry) mayNeedDelayedInadmissibleNotify() bool {
+	return e.requeueReason == qcache.RequeueReasonPreemptionNoCandidates ||
+		e.requeueReason == qcache.RequeueReasonNoFit ||
+		e.requeueReason == qcache.RequeueReasonGeneric
+}
+
 func (s *Scheduler) reportSkippedPreemptions(p map[kueue.ClusterQueueReference]int) {
 	for cqName, count := range p {
 		metrics.ReportAdmissionCyclePreemptionSkips(cqName, count, s.customLabels.CQGet(cqName), s.roleTracker)
@@ -324,9 +384,9 @@ func (s *Scheduler) schedule(ctx context.Context) wait.SpeedSignal {
 	log := roletracker.WithReplicaRole(ctrl.LoggerFrom(ctx), s.roleTracker).WithValues("schedulingCycle", s.schedulingCycle)
 	ctx = ctrl.LoggerInto(ctx, log)
 	cycleStartTime := s.clock.Now()
-	log.V(2).Info("Scheduling cycle starts")
+	log.V(3).Info("Scheduling cycle starts")
 	defer func() {
-		log.V(2).Info("Scheduling cycle complete", "duration", s.clock.Since(cycleStartTime))
+		log.V(3).Info("Scheduling cycle complete", "duration", s.clock.Since(cycleStartTime))
 	}()
 
 	// 1. Get the heads from the queues, including their desired clusterQueue.
@@ -337,9 +397,9 @@ func (s *Scheduler) schedule(ctx context.Context) wait.SpeedSignal {
 		return wait.KeepGoing
 	}
 	startTime := s.clock.Now()
-	log.V(2).Info("Obtained heads", "headCount", len(heads), "waitDuration", startTime.Sub(cycleStartTime))
+	log.V(3).Info("Obtained heads", "headCount", len(heads), "waitDuration", startTime.Sub(cycleStartTime))
 
-	// 2. Take a snapshot of the cache.
+	// 2. Take a snapshot of the cache and the PreemptionLimits.
 	var snapshotOpts []schdcache.SnapshotOption
 	if afs.Enabled(s.admissionFairSharing) {
 		snapshotOpts = append(snapshotOpts, schdcache.WithAfsUsageLedger(s.queues.AfsUsageLedger))
@@ -352,12 +412,13 @@ func (s *Scheduler) schedule(ctx context.Context) wait.SpeedSignal {
 		return wait.SlowDown
 	}
 	logSnapshotIfVerbose(log, snapshot)
-	log.V(2).Info("Snapshot taken", "duration", s.clock.Since(phaseStartTime))
+	s.preemptor.SnapshotPreemptionLimits()
+	log.V(3).Info("Snapshot taken", "duration", s.clock.Since(phaseStartTime))
 
 	// 3. Calculate requirements (resource flavors, borrowing) for admitting workloads.
 	phaseStartTime = s.clock.Now()
 	entries, inadmissibleEntries := s.nominate(ctx, heads, snapshot)
-	log.V(2).Info("Nomination done", "entries", len(entries), "inadmissibleEntries", len(inadmissibleEntries), "duration", s.clock.Since(phaseStartTime))
+	log.V(3).Info("Nomination done", "entries", len(entries), "inadmissibleEntries", len(inadmissibleEntries), "duration", s.clock.Since(phaseStartTime))
 
 	// 4. Create iterator which returns ordered entries.
 	iterator := makeIterator(ctx, entries, s.workloadOrdering, fairsharing.Enabled(s.fairSharing))
@@ -396,7 +457,7 @@ func (s *Scheduler) schedule(ctx context.Context) wait.SpeedSignal {
 		s.finishEntry(ctx, log, e)
 	}
 
-	log.V(2).Info("Workload processing done", "duration", s.clock.Since(phaseStartTime))
+	log.V(3).Info("Workload processing done", "duration", s.clock.Since(phaseStartTime))
 	s.reportSkippedPreemptions(skippedPreemptions)
 	metrics.AdmissionAttempt(result, s.clock.Since(startTime), s.roleTracker)
 	if result != metrics.AdmissionResultSuccess {
@@ -417,7 +478,7 @@ func (s *Scheduler) requeueHeadsAfterSnapshotError(ctx context.Context, heads []
 			continue
 		}
 		if !s.queues.RequeueWorkload(ctx, wl, qcache.RequeueReasonSnapshotFailed, "") {
-			log.V(2).Info("Popped head was not requeued after a failed snapshot",
+			log.V(3).Info("Popped head was not requeued after a failed snapshot",
 				"workload", klog.KObj(wl.Obj), "clusterQueue", klog.KRef("", string(wl.ClusterQueue)))
 		}
 	}
@@ -456,13 +517,17 @@ func (s *Scheduler) processEntry(
 		log = log.WithValues("parentCohort", klog.KRef("", string(cq.Parent().GetName())), "rootCohort", klog.KRef("", string(cq.Parent().Root().GetName())))
 	}
 	ctx = ctrl.LoggerInto(ctx, log)
-	log.V(2).Info("Attempting to schedule workload")
+	log.V(3).Info("Attempting to schedule workload")
 
 	if features.Enabled(features.ConcurrentAdmission) && concurrentadmission.IsVariant(e.Obj) {
 		if moreFavorableSibling := s.findAdmittedMoreFavorableSibling(&e.Info, snapshot); moreFavorableSibling != nil {
 			log.V(3).Info("Skipping workload as a more favorable variant is already admitted", "moreFavorableVariant", klog.KObj(moreFavorableSibling.Obj))
 			e.quotaReservedReason = kueue.WorkloadQuotaReservedReasonPendingEvaluation
 			e.markSkipped("A more favorable variant is already admitted")
+			return
+		}
+		if lessFavorableSibling := s.findAdmittedLessFavorableSibling(&e.Info, snapshot); lessFavorableSibling != nil && !s.isMigrationAllowed(cq, e, log) {
+			e.quotaReservedReason = kueue.WorkloadQuotaReservedReasonPendingEvaluation
 			return
 		}
 	}
@@ -473,7 +538,13 @@ func (s *Scheduler) processEntry(
 	// We may also recompute in case of overlapping preemption targets with another workload.
 	// Recompute when needed so CQs considered later in the cycle don't repeatedly
 	// lose to earlier CQs and starve for prolonged periods.
-	usage, fits := s.updateAssignmentIfNeeded(ctx, log, e, snapshot, cq, preemptedWorkloads)
+	fits, err := s.updateAssignmentIfNeeded(ctx, log, e, snapshot, cq, preemptedWorkloads)
+	if err != nil {
+		log.Error(err, "Failed to re-compute the assignment")
+		e.markSkipped(err.Error())
+		e.quotaReservedReason = kueue.WorkloadQuotaReservedReasonAssignmentError
+		return
+	}
 	mode := e.assignment.RepresentativeMode()
 
 	// A refilled entry acts only on Fit: capacity reserved mid-cycle for
@@ -491,13 +562,16 @@ func (s *Scheduler) processEntry(
 		e.requeueReason = qcache.RequeueReasonFailedAfterNomination
 		e.quotaReservedReason = kueue.WorkloadQuotaReservedReasonWaitingForQuota
 		// The scan progress was shaped by the transient reservations, so the
-		// next cycle re-evaluates every flavor, as in the DeferredFit branch.
+		// next cycle re-evaluates every flavor, as for overlapping preemptions.
 		e.FlavorScanState = nil
 		log.V(3).Info("Refilled workload cannot act on its assignment; deferring to the next cycle", "mode", mode)
 		return
 	}
 
 	if shouldFailFastTASReplacement(e.Obj, mode) {
+		if s.tryDeferFailedTASReplacement(ctx, log, e, snapshot) {
+			return
+		}
 		s.handleFailedTASReplacement(ctx, log, e)
 		return
 	}
@@ -518,8 +592,8 @@ func (s *Scheduler) processEntry(
 		}
 		if (features.Enabled(features.ConcurrentAdmission) || features.Enabled(features.MultiKueueOrchestratedPreemption)) && workload.HasClosedPreemptionGate(e.Obj) {
 			gatedMsg := "Workload requires preemption, but it's gated"
-			log.V(3).Info("Workload requires preemption, but it is gated", "workload", klog.KObj(e.Obj))
-			e.quotaReservedReason = kueue.WorkloadAdmissionGated
+			log.V(3).Info("Workload requires preemption, but it is gated")
+			e.quotaReservedReason = kueue.PreemptionGated
 			e.markPreemptionGated(gatedMsg)
 			return
 		}
@@ -528,16 +602,28 @@ func (s *Scheduler) processEntry(
 	// If the workload only fits because of other preemptions in this cycle,
 	// we must wait for those preemptions to complete.
 	if mode == flavorassigner.DeferredFit {
-		e.inadmissibleMsg = "Workload has overlapping preemption targets with another workload, but will fit after these preemptions complete"
+		switch {
+		case e.assignment.WaitingForDeallocatingDevices:
+			e.inadmissibleMsg = "Workload will fit after the ResourceClaim controller deallocates the devices of Pods that are gone"
+		case e.assignment.WaitingForResidualTASPods:
+			e.inadmissibleMsg = "Workload will fit after bound Pods from released TAS reservations terminate or are deleted"
+		case e.waitingForOverlappingPreemptions:
+			e.inadmissibleMsg = "Workload has overlapping preemption targets with another workload, but will fit after these preemptions complete"
+			// Retry every flavor after overlapping preemptions change the cluster
+			// state. Residual waits retain progress to explore alternate flavors.
+			e.FlavorScanState = nil
+		case e.waitingForOtherPreemptionsBlockedByPreemptionLimits:
+			e.inadmissibleMsg = "Workload's preemption targets exceed remaining preemption limits, but it will fit after earlier preemptions complete"
+			e.FlavorScanState = nil
+		default:
+			if e.inadmissibleMsg == "" {
+				e.inadmissibleMsg = "Workload will fit after earlier preemptions complete"
+			}
+			e.FlavorScanState = nil
+		}
 		e.quotaReservedReason = kueue.WorkloadQuotaReservedReasonWaitingForPreemptedWorkloads
 		e.requeueReason = qcache.RequeueReasonPendingPreemption
-		// Clear FlavorScanState to force a full re-evaluation of all flavors in the next cycle.
-		// Since we are deferring admission until in-flight preemptions complete, the cluster
-		// state will change. Retaining the current assignment could lock the workload into a
-		// suboptimal flavor, preventing it from claiming a more preferred flavor that might
-		// become available.
-		e.FlavorScanState = nil
-		snapshot.AddUsage(cq, usage)
+		bookUsage(ctx, log, snapshot, cq, e)
 		return
 	}
 
@@ -558,7 +644,7 @@ func (s *Scheduler) processEntry(
 		return
 	}
 	preemptedWorkloads.Insert(e.preemptionTargets)
-	snapshot.AddUsage(cq, usage)
+	bookUsage(ctx, log, snapshot, cq, e)
 
 	// Filter out the old workload slice from the preemption targets.
 	// The old workload slice is initially included in the preemption targets because it is treated
@@ -582,10 +668,6 @@ func (s *Scheduler) processEntry(
 
 	if features.Enabled(features.ConcurrentAdmission) && concurrentadmission.IsVariant(e.Obj) {
 		if lessFavorableSibling := s.findAdmittedLessFavorableSibling(&e.Info, snapshot); lessFavorableSibling != nil {
-			if !s.isMigrationAllowed(cq, e, log) {
-				e.quotaReservedReason = kueue.WorkloadQuotaReservedReasonPendingEvaluation
-				return
-			}
 			e.quotaReservedReason = kueue.WorkloadQuotaReservedReasonWaitingForPreemptedWorkloads
 			s.issueMigration(ctx, log, e, lessFavorableSibling)
 			return
@@ -604,9 +686,82 @@ func shouldFailFastTASReplacement(wl *kueue.Workload, mode flavorassigner.Flavor
 		mode != flavorassigner.Fit
 }
 
+// tryDeferFailedTASReplacement reports whether a failed TAS replacement should
+// be deferred instead of fail-fast evicted. If in-flight evictions (workloads
+// already marked Evicted, but still holding usage in the snapshot) may free a
+// suitable placement shortly, we simulate their removal, recompute the
+// assignment, and defer with PendingPreemption semantics when the replacement
+// then fits. Otherwise fail-fast eviction is preserved.
+func (s *Scheduler) tryDeferFailedTASReplacement(ctx context.Context, log logr.Logger, e *entry, snapshot *schdcache.Snapshot) bool {
+	if !features.Enabled(features.TASNodeReplacementDeferFailFastWhenUsefulInflightEvictions) {
+		return false
+	}
+	if s.failedTASReplacementRecoveryTimeout <= 0 {
+		return false
+	}
+	victims := inFlightEvictionVictims(snapshot)
+	if len(victims) == 0 {
+		return false
+	}
+	log.V(3).Info("Checking whether in-flight evictions free a suitable placement for the failed TAS replacement", "victims", len(victims))
+	// To get the projected cluster state after the in-flight evictions complete,
+	// simulate the removal of their workloads and their Pods. The simulation is
+	// reverted below as the snapshot is shared across the scheduling cycle.
+	revertRemoval := snapshot.SimulateRemovals(ctx, log, victims)
+	// Clear the flavor scan state so that the recomputation starts from the
+	// first flavor again, mirroring updateAssignmentIfNeeded.
+	e.FlavorScanState = nil
+	e.NominationMapping = e.readResourceToFlavorMapping()
+	result, err := s.getAssignments(ctx, log, &e.Info, snapshot)
+	e.NominationMapping = nil
+	revertRemoval()
+	if err != nil {
+		log.Error(err, "Failed to recompute the assignment for the deferred replacement check")
+		return false
+	}
+	if result.assignment.RepresentativeMode() != flavorassigner.Fit {
+		return false
+	}
+	e.recordAssignment(result)
+	e.assignment.SetRepresentativeMode(flavorassigner.DeferredFit)
+	e.inadmissibleMsg = "Workload has an unhealthy node, but will fit after in-flight evictions complete"
+	e.quotaReservedReason = kueue.WorkloadQuotaReservedReasonWaitingForPreemptedWorkloads
+	e.requeueReason = qcache.RequeueReasonPendingPreemption
+	// Clear the flavor scan state to force a full re-evaluation of all flavors
+	// in the next cycle, mirroring the DeferredFit branch.
+	e.FlavorScanState = nil
+	// Unlike the DeferredFit branch, we deliberately do not book the recomputed
+	// usage in the shared snapshot. The capacity freed by the in-flight
+	// evictions may already be claimed by a pending preemptor (the workload the
+	// victims were preempted for); booking it would invalidate that preemptor's
+	// current plan and make it pick additional preemption targets later in the
+	// same cycle. Nothing is lost by not booking: until the evictions complete,
+	// the victims still hold their usage, and a workload that can only fit by
+	// taking them as its own preemption targets is left waiting for those
+	// evictions instead of being admitted in the same cycle.
+	log.V(3).Info("Deferring failed TAS replacement; waiting for in-flight evictions to free capacity")
+	return true
+}
+
+// inFlightEvictionVictims returns the workloads that are marked Evicted but
+// still hold usage in the snapshot, i.e. the victims of in-flight evictions
+// that are expected to free capacity once they complete.
+func inFlightEvictionVictims(snapshot *schdcache.Snapshot) []*workload.Info {
+	var victims []*workload.Info
+	for _, cq := range snapshot.ClusterQueues() {
+		for _, w := range cq.Workloads {
+			usage := w.Usage()
+			if workloadevict.IsEvicted(w.Obj) && (len(usage.Quota.Assigned) > 0 || len(usage.TAS) > 0) {
+				victims = append(victims, w)
+			}
+		}
+	}
+	return victims
+}
+
 func (s *Scheduler) handleFailedTASReplacement(ctx context.Context, log logr.Logger, e *entry) {
 	if err := s.evictWorkloadAfterFailedTASReplacement(ctx, log, e.Obj.DeepCopy()); client.IgnoreNotFound(err) != nil {
-		log.V(2).Error(err, "Failed to evict workload")
+		log.Error(err, "Failed to evict workload")
 		return
 	}
 	e.markEvicted()
@@ -618,7 +773,7 @@ func (s *Scheduler) handleFailedTASReplacement(ctx context.Context, log logr.Log
 // to complete, we reserve up to the borrowing limit so that lower-priority
 // workloads in another Cohort cannot admit before us.
 func (s *Scheduler) reserveCapacityForUnreclaimablePreempt(log logr.Logger, e *entry, snapshot *schdcache.Snapshot, cq *schdcache.ClusterQueueSnapshot) {
-	log.V(2).Info("Workload requires preemption, but there are no candidate workloads allowed for preemption", "preemption", cq.Preemption)
+	log.V(3).Info("Workload requires preemption, but there are no candidate workloads allowed for preemption", "preemption", cq.Preemption)
 	if !preemption.CanAlwaysReclaim(cq) || (features.Enabled(features.PrioritizePreemptorWorkloads) && e.IsPreemptor) {
 		snapshot.AddUsage(cq, resourcesToReserve(log, e, cq))
 	}
@@ -626,20 +781,23 @@ func (s *Scheduler) reserveCapacityForUnreclaimablePreempt(log logr.Logger, e *e
 
 // issueMigration evicts victim of migration to a more favorable ResourceFlavor.
 func (s *Scheduler) issueMigration(ctx context.Context, log logr.Logger, e *entry, migrationVictim *workload.Info) {
-	log.V(3).Info("Migrating to more favorable resource flavor", "targetWorkload", klog.KObj(migrationVictim.Obj), "evictorWorkload", klog.KObj(e.Obj))
+	e.FlavorScanState = nil
+	e.requeueReason = qcache.RequeueReasonPendingMigration
+	e.inadmissibleMsg += ". Pending the migration of 1 workload(s)"
+	if workloadevict.IsEvicted(migrationVictim.Obj) {
+		log.V(4).Info("Migration ongoing", "targetWorkload", klog.KObj(migrationVictim.Obj), "evictorWorkload", klog.KObj(e.Obj))
+		return
+	}
+	log.V(4).Info("Migrating to more favorable resource flavor", "targetWorkload", klog.KObj(migrationVictim.Obj), "evictorWorkload", klog.KObj(e.Obj))
 	wlCopy := migrationVictim.Obj.DeepCopy()
-	exposeLqMetrics := s.cache.ShouldExposeLocalQueueMetricsForWorkload(log, wlCopy)
 	message := fmt.Sprintf("Evicted to accommodate a workload (UID: %s) due to migration to more favorable resource flavor", e.Obj.UID)
 	err := workloadevict.Evict(
-		ctx, s.client, s.recorder, wlCopy, kueue.WorkloadEvictedByFlavorMigration, message, "", s.clock, exposeLqMetrics, s.roleTracker, s.customLabels,
+		ctx, s.client, s.recorder, wlCopy, kueue.WorkloadEvictedByFlavorMigration, message, "", s.clock, s.cache.RecordLocalQueueMetricsForWorkload, s.roleTracker, s.customLabels,
 		workloadevict.WithLooseOnApply(), workloadevict.WithRetryOnConflict(),
 	)
 	if err != nil {
 		log.Error(err, "Failed to evict workload for migration")
 	}
-	e.FlavorScanState = nil
-	e.requeueReason = qcache.RequeueReasonPendingMigration
-	e.inadmissibleMsg += ". Pending the migration of 1 workload(s)"
 }
 
 func (s *Scheduler) issuePreemptions(ctx context.Context, log logr.Logger, e *entry, preemptionTargets []*preemption.Target) {
@@ -678,20 +836,14 @@ func (s *Scheduler) waitForPodsReadyIfNeeded(ctx context.Context, log logr.Logge
 		)
 		return workload.UnsetQuotaReservationWithCondition(wl, reason, "waiting for all admitted workloads to be in PodsReady condition", s.clock.Now()), nil
 	}, workloadpatching.WithLooseOnApply(), workloadpatching.WithRetryOnConflict()); err != nil {
-		log.Error(err, "Could not update Workload status")
+		if apierrors.IsNotFound(err) {
+			log.V(3).Info("Workload status not updated because it was deleted")
+		} else {
+			log.Error(err, "Could not update Workload status")
+		}
 	}
 	s.cache.WaitForPodsReady(ctx)
 	log.V(5).Info("Finished waiting for all admitted workloads to be in the PodsReady condition")
-}
-
-// replaceOldWorkloadSlice finishes the old slice after the new slice has been
-// admitted. Called inside the admit success path so the old slice is only
-// finished when the new one is confirmed. If this fails, the job reconciler's
-// EnsureWorkloadSlices detects both slices admitted and finishes the old one.
-func (s *Scheduler) replaceOldWorkloadSlice(ctx context.Context, log logr.Logger, e *entry, oldWorkloadSlice *preemption.Target) {
-	if err := s.replaceWorkloadSlice(ctx, oldWorkloadSlice.WorkloadInfo.ClusterQueue, e.Obj, oldWorkloadSlice.WorkloadInfo.Obj.DeepCopy()); err != nil {
-		log.Error(err, "Failed to finish old workload slice after admitting replacement; job reconciler will handle recovery")
-	}
 }
 
 type entryStatus string
@@ -721,16 +873,87 @@ type entry struct {
 	inadmissibleMsg      string
 	requeueReason        qcache.RequeueReason
 	preemptionTargets    []*preemption.Target
+	retryAt              *time.Time
 	clusterQueueSnapshot *schdcache.ClusterQueueSnapshot
 	quotaReservedReason  string
 	skipStatusUpdate     bool
+	// waitingForOverlappingPreemptions marks an entry deferred because its
+	// recomputed assignment relies on earlier overlapping preemptions completing.
+	waitingForOverlappingPreemptions bool
+	// waitingForOtherPreemptionsBlockedByPreemptionLimits marks an entry deferred
+	// because its planned preemption targets exceeded remaining PreemptionLimits
+	// and its recomputed assignment relies on earlier in-cycle preemptions completing.
+	waitingForOtherPreemptionsBlockedByPreemptionLimits bool
 	// refilled marks an entry popped mid-cycle rather than nominated as a
 	// ClusterQueue head; such entries are admitted only on Fit.
 	refilled bool
 }
 
+// assignmentUsage is what admitting the entry adds to the snapshot while any
+// slice it replaces is still counted, which is what fair sharing ranks it by.
 func (e *entry) assignmentUsage(log logr.Logger) workload.Usage {
 	return netUsage(log, e, e.assignment.Usage.Quota.Assigned)
+}
+
+// bookedUsage is the usage the entry takes in the cycle's snapshot. A workload
+// slice replacement counts in full instead, as it already does for TAS, and the
+// slice it replaces is returned so that it is taken out along with it.
+func (e *entry) bookedUsage(log logr.Logger) (workload.Usage, *workload.Info) {
+	usage := e.assignmentUsage(log)
+	target := workloadslicing.ReplacedSliceTarget(e.Obj, e.preemptionTargets)
+	if target == nil || usage.Quota.Assigned == nil {
+		return usage, nil
+	}
+	full := usage.Quota.Assigned.Clone()
+	for fr, q := range target.WorkloadInfo.ResourceUsage().Assigned {
+		full[fr] = full[fr].Add(q)
+	}
+	usage.Quota.Assigned = full
+	return usage, target.WorkloadInfo
+}
+
+func (e *entry) checkFits(log logr.Logger, snapshot *schdcache.Snapshot, cq *schdcache.ClusterQueueSnapshot, preemptedWorkloads preemption.PreemptedWorkloads) schdcache.FitsCheck {
+	usage, _ := e.bookedUsage(log)
+	return fits(snapshot, cq, &usage, preemptedWorkloads, e.preemptionTargets)
+}
+
+// checkFitsWithDevices is checkFits that, with KueueDRADeviceFeasibility on, also treats
+// devices taken earlier in this cycle as a placement that no longer fits.
+func (e *entry) checkFitsWithDevices(
+	ctx context.Context,
+	log logr.Logger,
+	snapshot *schdcache.Snapshot,
+	cq *schdcache.ClusterQueueSnapshot,
+	preemptedWorkloads preemption.PreemptedWorkloads,
+) schdcache.FitsCheck {
+	fitsCheck := e.checkFits(log, snapshot, cq, preemptedWorkloads)
+	if fitsCheck == schdcache.FitsCheckOk && features.Enabled(features.KueueDRADeviceFeasibility) && !e.devicesFit(ctx, log, snapshot, cq, preemptedWorkloads) {
+		return schdcache.FitsCheckNoTAS
+	}
+	return fitsCheck
+}
+
+// bookUsage commits the entry's usage to the cycle's snapshot. For a workload
+// slice replacement this completes the move from the replaced slice, which
+// stays in its ClusterQueue so that another replacement of the same slice
+// still conflicts with this one.
+func bookUsage(ctx context.Context, log logr.Logger, snapshot *schdcache.Snapshot, cq *schdcache.ClusterQueueSnapshot, e *entry) {
+	usage, replaced := e.bookedUsage(log)
+	if replaced != nil {
+		snapshot.ReleaseWorkloadUsage(replaced)
+		// Without slice-aware placement the replacement's topology assignment
+		// ignores the Pods the replaced slice keeps running, so they still
+		// occupy their domains.
+		if !features.Enabled(features.ElasticJobsViaWorkloadSlicesWithTAS) {
+			snapshot.AddUsage(cq, workload.Usage{TAS: replaced.TASUsage()})
+		}
+	}
+	snapshot.AddUsage(cq, usage)
+	// TAS usage does not carry devices, so they are taken on their own.
+	if features.Enabled(features.KueueDRADeviceFeasibility) && !e.takeDevices(ctx, log, snapshot, cq) {
+		// devicesFit checked the assignment, so this is not expected.
+		log.Info("Booked a Workload whose devices do not fit what is left in the cycle")
+	}
 }
 
 func (e *entry) readResourceToFlavorMapping() workload.PodSetResourcesToFlavors {
@@ -773,7 +996,7 @@ func (s *Scheduler) dropIfAlreadyAccounted(log logr.Logger, h qcache.Head) bool 
 	if workload.NeedsSecondPass(h.Obj) || !s.cache.IsAdded(h.Info) {
 		return false
 	}
-	log.Info("Workload skipped from admission because it's already accounted in cache, and it does not need second pass", "workload", klog.KObj(h.Obj))
+	log.V(3).Info("Workload skipped from admission because it's already accounted in cache, and it does not need second pass")
 	s.queues.ForgetInflight(h.ClusterQueue, workload.Key(h.Obj))
 	return true
 }
@@ -805,9 +1028,13 @@ func (s *Scheduler) nominateWorkload(ctx context.Context, log logr.Logger, h qca
 				e.requeueReason = qcache.RequeueReasonNamespaceMismatch
 			}
 		}
+	} else if result, err := s.getAssignments(ctx, log, &e.Info, snap); err != nil {
+		log.Error(err, "Failed to compute the initial assignment")
+		e.inadmissibleMsg = err.Error()
+		e.quotaReservedReason = kueue.WorkloadQuotaReservedReasonAssignmentError
+		e.retryAt = cmputil.EarliestTime(e.retryAt, result.retryAt)
 	} else {
-		assignment, targets := s.getAssignments(ctx, &e.Info, snap)
-		e.recordAssignment(assignment, targets)
+		e.recordAssignment(result)
 		return e, true
 	}
 	return e, false
@@ -819,12 +1046,18 @@ func (s *Scheduler) updateAssignmentIfNeeded(
 	e *entry,
 	snapshot *schdcache.Snapshot,
 	cq *schdcache.ClusterQueueSnapshot,
-	preemptedWorkloads preemption.PreemptedWorkloads) (workload.Usage, bool) {
-	usage := e.assignmentUsage(log)
-	fitsCheck := fits(snapshot, cq, &usage, preemptedWorkloads, e.preemptionTargets)
+	preemptedWorkloads preemption.PreemptedWorkloads) (bool, error) {
+	fitsCheck := e.checkFitsWithDevices(ctx, log, snapshot, cq, preemptedWorkloads)
+	if e.assignment.WaitingForResidualTASPods && fitsCheck == schdcache.FitsCheckNoTAS {
+		return false, nil
+	}
 
+	targetsOverlap := preemptedWorkloads.HasAny(e.preemptionTargets)
 	needsTASRecompute := fitsCheck == schdcache.FitsCheckNoTAS && features.Enabled(features.TASRecomputeAssignmentWithinSchedulingCycle)
-	needsOverlapRecompute := preemptedWorkloads.HasAny(e.preemptionTargets) && features.Enabled(features.RecomputeAssignmentUponPreemptionTargetsOverlap)
+	needsOverlapRecompute := targetsOverlap && features.Enabled(features.RecomputeAssignmentUponPreemptionTargetsOverlap)
+	// Overlapping targets stay on the overlap path to preserve flavor stickiness.
+	needsLimitsRecompute := features.Enabled(features.ConfigurablePreemptionLimits) &&
+		!targetsOverlap && !s.preemptor.WithinPreemptionLimits(e.preemptionTargets)
 
 	var revertRemoval func()
 	switch {
@@ -834,35 +1067,65 @@ func (s *Scheduler) updateAssignmentIfNeeded(
 		// fitting has nothing to gain from it. One that is fitting still needs
 		// it: the rewrite is how refill defers it.
 		if e.refilled && e.assignment.RepresentativeMode() != flavorassigner.Fit {
-			return usage, schdcache.FitsCheckOk == fitsCheck
+			return schdcache.FitsCheckOk == fitsCheck, nil
 		}
-		log.V(2).Info("Re-computing the assignment as preemption targets overlap")
+		log.V(3).Info("Re-computing the assignment as preemption targets overlap")
+		revertRemoval = simulateOtherPreemptions(ctx, log, snapshot, preemptedWorkloads)
+	case needsLimitsRecompute:
+		// A refilled entry acts only on Fit, so defer non-Fit entries to the
+		// next cycle instead of recomputing preemptions mid-cycle.
+		if e.refilled && e.assignment.RepresentativeMode() != flavorassigner.Fit {
+			return schdcache.FitsCheckOk == fitsCheck, nil
+		}
+		log.V(3).Info("Re-computing the assignment as preemption targets exceed remaining preemption limits")
 		revertRemoval = simulateOtherPreemptions(ctx, log, snapshot, preemptedWorkloads)
 	case needsTASRecompute:
-		log.V(2).Info("Re-computing the assignment as it doesn't fit for TAS")
+		log.V(3).Info("Re-computing the assignment as it doesn't fit for TAS")
 	default:
 		// Short-circuit, nothing to recompute.
-		return usage, schdcache.FitsCheckOk == fitsCheck
+		return schdcache.FitsCheckOk == fitsCheck, nil
 	}
 	// Clear the flavor scan state so that we can start from the first flavor again and
-	// reach all flavors from the nomination.
+	// reach all flavors from the nomination. Preserve the nomination's scan state across
+	// this in-cycle recompute when quota still accepts the nominated flavor, so that a
+	// workload whose TAS placement is invalidated mid-cycle resumes the next cycle with
+	// its nomination scan state intact.
+	nominationScanState := e.assignment.FlavorScanState
 	e.FlavorScanState = nil
-	e.NominationMapping = e.readResourceToFlavorMapping()
-	newAssignment, newTargets := s.getAssignments(ctx, &e.Info, snapshot)
-	e.recordAssignment(newAssignment, newTargets)
-	if needsOverlapRecompute {
-		if revertRemoval != nil {
-			revertRemoval()
-		}
-		if e.assignment.RepresentativeMode() == flavorassigner.Fit {
-			e.assignment.SetRepresentativeMode(flavorassigner.DeferredFit)
-		}
+	// NominationMapping skips flavors that were not picked during nomination, so leave
+	// it unset on limits recompute to allow falling back to another flavor.
+	if !needsLimitsRecompute {
+		e.NominationMapping = e.readResourceToFlavorMapping()
 	}
-	usage = e.assignmentUsage(log)
-	fitsCheck = fits(snapshot, cq, &usage, preemptedWorkloads, newTargets)
-	log.V(3).Info("Re-computed assignment", "newMode", newAssignment.RepresentativeMode(), "fitsCheck", fitsCheck)
+	result, err := s.getAssignments(ctx, log, &e.Info, snapshot)
+	if revertRemoval != nil {
+		revertRemoval()
+	}
 	// clear the assignment flavors as they are only used within a single scheduling cycle
 	e.NominationMapping = nil
+
+	if err != nil {
+		return false, err
+	}
+
+	e.recordAssignment(result)
+	if !needsLimitsRecompute {
+		e.assignment.FlavorScanState.RestoreAfterRecompute(nominationScanState)
+	}
+	if needsOverlapRecompute && e.assignment.RepresentativeMode() == flavorassigner.Fit {
+		e.assignment.SetRepresentativeMode(flavorassigner.DeferredFit)
+		e.waitingForOverlappingPreemptions = true
+	}
+	// The recomputed Fit assumed earlier preemptions completed. Defer it unless the
+	// assignment already fits (quota and TAS capacity) while those victims still run.
+	if needsLimitsRecompute &&
+		e.assignment.RepresentativeMode() == flavorassigner.Fit &&
+		e.checkFitsWithDevices(ctx, log, snapshot, cq, nil) != schdcache.FitsCheckOk {
+		e.assignment.SetRepresentativeMode(flavorassigner.DeferredFit)
+		e.waitingForOtherPreemptionsBlockedByPreemptionLimits = true
+	}
+	fitsCheck = e.checkFitsWithDevices(ctx, log, snapshot, cq, preemptedWorkloads)
+	log.V(3).Info("Re-computed assignment", "newMode", e.assignment.RepresentativeMode(), "fitsCheck", fitsCheck)
 
 	// Determine the overlap recomputation result for metrics reporting.
 	if needsOverlapRecompute {
@@ -870,7 +1133,7 @@ func (s *Scheduler) updateAssignmentIfNeeded(
 		switch {
 		case e.assignment.RepresentativeMode() == flavorassigner.DeferredFit:
 			overlapRecomputeResult = metrics.PreemptionTargetRecomputationResultDeferredFit
-		case len(newTargets) > 0 && fitsCheck == schdcache.FitsCheckOk && !preemptedWorkloads.HasAny(newTargets):
+		case len(e.preemptionTargets) > 0 && fitsCheck == schdcache.FitsCheckOk && !preemptedWorkloads.HasAny(e.preemptionTargets):
 			overlapRecomputeResult = metrics.PreemptionTargetRecomputationResultNewTargets
 		default:
 			overlapRecomputeResult = metrics.PreemptionTargetRecomputationResultSkipped
@@ -878,15 +1141,20 @@ func (s *Scheduler) updateAssignmentIfNeeded(
 		metrics.ReportPreemptionTargetRecomputation(e.ClusterQueue, overlapRecomputeResult, s.customLabels.CQGet(e.ClusterQueue), s.roleTracker)
 	}
 
-	return usage, schdcache.FitsCheckOk == fitsCheck
+	return schdcache.FitsCheckOk == fitsCheck, nil
 }
 
 func fits(snapshot *schdcache.Snapshot, cq *schdcache.ClusterQueueSnapshot, usage *workload.Usage, preemptedWorkloads preemption.PreemptedWorkloads,
 	newTargets []*preemption.Target) schdcache.FitsCheck {
-	merged := preemptedWorkloads.MergeWithTargets(newTargets)
-	revertUsage := snapshot.SimulateWorkloadUsageRemoval(merged.Workloads())
-	defer revertUsage()
+	defer simulatePreemptions(snapshot, preemptedWorkloads, newTargets)()
 	return cq.Fits(*usage)
+}
+
+// simulatePreemptions removes the Workloads preempted earlier in the cycle and the new
+// targets from the snapshot, and returns the function that puts them back.
+func simulatePreemptions(snapshot *schdcache.Snapshot, preemptedWorkloads preemption.PreemptedWorkloads, newTargets []*preemption.Target) (revert func()) {
+	merged := preemptedWorkloads.MergeWithTargets(newTargets)
+	return snapshot.SimulateWorkloadRemoval(preemption.WorkloadReplacements(merged.Workloads()))
 }
 
 // resourcesToReserve calculates how much of the available resources in cq/cohort assignment should be reserved.
@@ -917,7 +1185,7 @@ func quotaResourcesToReserve(e *entry, cq *schdcache.ClusterQueueSnapshot) resou
 			if cqQuota.BorrowingLimit == nil {
 				reservedUsage[fr] = usage
 			} else {
-				reservedUsage[fr] = resources.MinAmount(usage, cqQuota.Nominal.Add(*cqQuota.BorrowingLimit).Sub(cq.ResourceNode.Usage[fr]))
+				reservedUsage[fr] = resources.MaxAmount(resources.NewAmount(0), resources.MinAmount(usage, cqQuota.Nominal.Add(*cqQuota.BorrowingLimit).Sub(cq.ResourceNode.Usage[fr])))
 			}
 		} else {
 			reservedUsage[fr] = resources.MaxAmount(resources.NewAmount(0), resources.MinAmount(usage, cqQuota.Nominal.Sub(cq.ResourceNode.Usage[fr])))
@@ -926,34 +1194,13 @@ func quotaResourcesToReserve(e *entry, cq *schdcache.ClusterQueueSnapshot) resou
 	return reservedUsage
 }
 
-// flavorScanStateOutdated reports whether the recorded flavor assignment no longer describes
-// the current state, in which case the flavor scan has to start over.
-func flavorScanStateOutdated(last *workload.FlavorScanState, currentCQGeneration, currentSchedulingCycle int64, currentSchedulingHash workload.EquivalenceHash) bool {
-	if features.Enabled(features.FlavorFungibilityPreserveScanProgress) {
-		// Checked before the cycle age, so that a Workload whose shape changed starts over
-		// even when it was assigned in the preceding cycle.
-		if !last.MatchesSchedulingShape(currentSchedulingHash) {
-			return true
-		}
-		// An assignment computed in the current or the immediately preceding cycle is not
-		// treated as outdated. The ClusterQueue generation advances on every admission or
-		// eviction in the Cohort, which on a busy cluster discards the flavor progress
-		// recorded one cycle earlier before it can be used.
-		if currentSchedulingCycle-last.SchedulingCycle <= 1 {
-			return false
-		}
-	}
-	return currentCQGeneration > last.AllocatableResourceGeneration
-}
-
 func (s *Scheduler) evictWorkloadAfterFailedTASReplacement(ctx context.Context, log logr.Logger, wl *kueue.Workload) error {
 	unhealthyNodes := workload.UnhealthyNodeNames(wl)
 	unhealthyNodesCsv := strings.Join(unhealthyNodes, ",")
-	log.V(3).Info("Evicting workload after failed try to find a node replacement; TASFailedNodeReplacementFailFast enabled", "unhealthyNodes", unhealthyNodes)
+	log.V(4).Info("Evicting workload after failed try to find a node replacement; TASFailedNodeReplacementFailFast enabled", "unhealthyNodes", unhealthyNodes)
 	msg := fmt.Sprintf("Workload was evicted as there was no replacement for unhealthy node(s): %s", unhealthyNodesCsv)
-	exposeLqMetrics := s.cache.ShouldExposeLocalQueueMetricsForWorkload(log, wl)
 	if err := workloadevict.Evict(
-		ctx, s.client, s.recorder, wl, kueue.WorkloadEvictedDueToNodeFailures, msg, "", s.clock, exposeLqMetrics, s.roleTracker, s.customLabels,
+		ctx, s.client, s.recorder, wl, kueue.WorkloadEvictedDueToNodeFailures, msg, "", s.clock, s.cache.RecordLocalQueueMetricsForWorkload, s.roleTracker, s.customLabels,
 		workloadevict.WithLooseOnApply(), workloadevict.WithRetryOnConflict(),
 	); err != nil {
 		return fmt.Errorf("failed to evict workload after failed try to find a replacement for unhealthy nodes: %s, %w", unhealthyNodesCsv, err)
@@ -962,16 +1209,14 @@ func (s *Scheduler) evictWorkloadAfterFailedTASReplacement(ctx context.Context, 
 }
 
 // simulateOtherPreemptions projects the victims of preemptions already decided this cycle
-// out of the snapshot and returns the single undo. Freeing their quota is not enough:
-// until the simulator is told, it still reports their Pods and their host ports.
+// out of the snapshot and returns the single undo.
 func simulateOtherPreemptions(ctx context.Context, log logr.Logger, snapshot *schdcache.Snapshot, preemptedWorkloads preemption.PreemptedWorkloads) func() {
-	victims := slices.Collect(maps.Values(preemptedWorkloads))
-	revertUsage := snapshot.SimulateWorkloadRemoval(victims)
-	revertPods := snapshot.SimulatePodRemoval(ctx, log, victims)
-	return func() {
-		revertPods()
-		revertUsage()
+	targets := slices.Collect(maps.Values(preemptedWorkloads))
+	targetWorkloads := make([]*workload.Info, 0, len(targets))
+	for _, t := range targets {
+		targetWorkloads = append(targetWorkloads, t.WorkloadInfo)
 	}
+	return snapshot.SimulateRemovals(ctx, log, targetWorkloads)
 }
 
 // admit sets the admitting clusterQueue and flavors into the workload of
@@ -982,7 +1227,7 @@ func (s *Scheduler) admit(ctx context.Context, e *entry, cq *schdcache.ClusterQu
 	log := ctrl.LoggerFrom(ctx)
 	admission := &kueue.Admission{
 		ClusterQueue:      e.ClusterQueue,
-		PodSetAssignments: e.assignment.ToAPI(log),
+		PodSetAssignments: e.assignment.ToAPI(log, e.Obj),
 	}
 
 	consideredStr := flavorassigner.FormatFlavorAssignmentAttemptsForEvents(e.assignment)
@@ -1005,25 +1250,42 @@ func (s *Scheduler) admit(ctx context.Context, e *entry, cq *schdcache.ClusterQu
 				s.recorder.Eventf(newWorkload, nil, corev1.EventTypeWarning, "ZeroCountFlavorFallback", "ZeroCountFlavorFallback", api.TruncateEventMessage(e.assignment.ZeroCountFlavorFallback))
 			}
 
-			log.V(2).Info("Workload successfully admitted and assigned flavors", "assignments", admission.PodSetAssignments)
+			log.V(3).Info("Saved Workload admission status", "admitted", workload.IsAdmitted(newWorkload), "assignments", admission.PodSetAssignments)
 			if features.Enabled(features.ElasticJobsViaWorkloadSlices) && oldWorkloadSlice != nil {
-				s.replaceOldWorkloadSlice(ctx, log, e, oldWorkloadSlice)
+				// Finish the old slice only after the replacement admission succeeds.
+				// The job reconciler handles recovery if finishing the old slice fails.
+				if err := s.replaceWorkloadSlice(ctx, oldWorkloadSlice.WorkloadInfo.ClusterQueue, e.Obj, oldWorkloadSlice.WorkloadInfo.Obj.DeepCopy()); err != nil {
+					log.Error(err, "Failed to finish old workload slice after admitting replacement; job reconciler will handle recovery")
+				}
 			}
 			return
 		}
-		// Ignore errors because the workload or clusterQueue could have been deleted
-		// by an event.
-		_ = s.cache.DeleteWorkload(log, workload.Key(cacheWl))
-		s.queues.NotifyWorkloadUpdateWatchers(cacheWl, nil)
+		if !workload.NeedsSecondPass(e.Obj) || apierrors.IsNotFound(err) {
+			// The write may have been committed even though the client observed an error.
+			// If so, its event may already have replaced the assumed entry with the
+			// admitted Workload, which must stay in the cache.
+			if s.cache.DeleteWorkloadIfUnchanged(log, cacheWl) {
+				s.queues.NotifyWorkloadUpdateWatchers(cacheWl, nil)
+			}
+		} else {
+			// The workload still holds its reservation, so put back the version this pass read; this is skipped if an event already replaced or removed the entry.
+			s.cache.UpdateWorkloadIfUnchanged(ctx, log, e.Obj.DeepCopy(), workload.WithEffectivePodSpecs(e.EffectivePodSpecs))
+		}
 		if s.shouldApplyEntryPenalty(e) {
 			s.updateEntryPenalty(log, e, subtract)
 		}
 		if apierrors.IsNotFound(err) {
-			log.V(2).Info("Workload not admitted because it was deleted")
+			log.V(3).Info("Workload not admitted because it was deleted")
 			return
 		}
 
-		log.Error(err, errCouldNotAdmitWL)
+		if apierrors.IsConflict(err) && workload.NeedsSecondPass(e.Obj) {
+			log.V(3).Info("Skipped admission write for a workload whose state changed during scheduling")
+			s.recorder.Eventf(e.Obj, nil, corev1.EventTypeWarning, "OutdatedScheduleCycle", "OutdatedScheduleCycle",
+				api.TruncateEventMessage("Skipped admission write because the workload changed while it was being scheduled"))
+		} else {
+			log.Error(err, errCouldNotAdmitWL)
+		}
 		s.requeueAndUpdate(ctx, *e)
 	})
 
@@ -1042,6 +1304,13 @@ func (s *Scheduler) patchWorkloadAdmission(
 		workloadpatching.WithRetryOnConflict(),
 		workloadpatching.WithLooseOnApply(),
 	}
+	if workload.NeedsSecondPass(wl) {
+		// Send the workload's resourceVersion, without retry, so a write based on an outdated copy fails with Conflict instead of overwriting newer state.
+		patchOptions = []workloadpatching.PatchStatusOption{
+			workloadpatching.WithStrictPatch(),
+			workloadpatching.WithStrictApply(),
+		}
+	}
 	return workloadpatching.PatchAdmissionStatus(ctx, s.client, wl, s.clock, func(wl *kueue.Workload) (bool, error) {
 		s.prepareWorkload(log, wl, cq, admission)
 		updateUnhealthyNodesAfterTASReplacement(log, wl, replacedNodeName)
@@ -1054,12 +1323,14 @@ func updateUnhealthyNodesAfterTASReplacement(log logr.Logger, wl *kueue.Workload
 		return
 	}
 	if features.Enabled(features.TASReplaceMultipleFailedNodes) && replacedNodeName != "" {
-		// Remove only the node replaced by this admission. A retry on conflict may
-		// observe additional failures appended after the entry was queued.
+		// A PodSet group is re-placed as a whole, so one admission can move away
+		// from several unhealthy nodes at once. Drop every node the new
+		// assignment no longer uses; a node that is still assigned is kept for a
+		// later pass.
 		wl.Status.UnhealthyNodes = slices.DeleteFunc(wl.Status.UnhealthyNodes, func(n kueue.UnhealthyNode) bool {
-			return n.Name == replacedNodeName
+			return n.Name == replacedNodeName || !utiltas.HasTASAssignmentOnNode(wl.Status.Admission, n.Name)
 		})
-		log.V(5).Info("Dropping the replaced head node from the workload recovery field, keeping the remaining unhealthy nodes",
+		log.V(5).Info("Dropping the unhealthy nodes the new topology assignment no longer uses",
 			"replacedNode", replacedNodeName,
 			"remainingUnhealthyNodes", len(wl.Status.UnhealthyNodes))
 		return
@@ -1079,12 +1350,17 @@ func (s *Scheduler) prepareWorkload(log logr.Logger, wl *kueue.Workload, cq *sch
 func (s *Scheduler) assumeWorkload(ctx context.Context, log logr.Logger, e *entry, cq *schdcache.ClusterQueueSnapshot, admission *kueue.Admission) (*kueue.Workload, error) {
 	cacheWl := e.Obj.DeepCopy()
 	s.prepareWorkload(log, cacheWl, cq, admission)
-	if added := s.cache.AddOrUpdateWorkload(ctx, log, cacheWl, workload.WithEffectivePodSpecs(e.EffectivePodSpecs)); !added {
+	if workload.NeedsSecondPass(e.Obj) {
+		// A missing cache entry or another resourceVersion means the cache and this pass saw different versions, so retry the pass instead of overwriting the entry.
+		if !s.cache.UpdateWorkloadIfUnchanged(ctx, log, cacheWl, workload.WithEffectivePodSpecs(e.EffectivePodSpecs)) {
+			return nil, errors.New("the workload changed while it was being scheduled")
+		}
+	} else if added := s.cache.AddOrUpdateWorkload(ctx, log, cacheWl, workload.WithEffectivePodSpecs(e.EffectivePodSpecs)); !added {
 		return nil, fmt.Errorf("workload %s/%s could not be added to the cache", cacheWl.Namespace, cacheWl.Name)
 	}
 
 	e.markAssumed()
-	log.V(2).Info("Workload assumed in the cache")
+	log.V(3).Info("Workload assumed in the cache")
 
 	if s.shouldApplyEntryPenalty(e) {
 		s.updateEntryPenalty(log, e, add)
@@ -1131,55 +1407,61 @@ func (co *classicalIterator) pop() *entry {
 	return head
 }
 
-func makeClassicalIterator(log logr.Logger, entries []entry, workloadOrdering workload.Ordering) *classicalIterator {
-	slices.SortFunc(entries, func(a, b entry) int {
-		// First process workloads which already have quota reserved. Such workload
-		// may be considered if this is their second pass.
-		aHasQuota := workload.HasQuotaReservation(a.Obj)
-		bHasQuota := workload.HasQuotaReservation(b.Obj)
-		if aHasQuota != bHasQuota {
-			if aHasQuota {
+// compareEntries defines the classical admission order. Fair sharing also
+// uses it to order the entries within each ClusterQueue.
+func compareEntries(log logr.Logger, workloadOrdering workload.Ordering, a, b *entry) int {
+	// First process workloads which already have quota reserved. Such workload
+	// may be considered if this is their second pass.
+	aHasQuota := workload.HasQuotaReservation(a.Obj)
+	bHasQuota := workload.HasQuotaReservation(b.Obj)
+	if aHasQuota != bHasQuota {
+		if aHasQuota {
+			return -1
+		}
+		return 1
+	}
+
+	// 1. Process workloads pending preemption if the feature is enabled.
+	if features.Enabled(features.PrioritizePreemptorWorkloads) {
+		if a.IsPreemptor != b.IsPreemptor {
+			if a.IsPreemptor {
 				return -1
 			}
 			return 1
 		}
+	}
 
-		// 1. Process workloads pending preemption if the feature is enabled.
-		if features.Enabled(features.PrioritizePreemptorWorkloads) {
-			if a.IsPreemptor != b.IsPreemptor {
-				if a.IsPreemptor {
-					return -1
-				}
-				return 1
-			}
-		}
+	// 2. Request under nominal quota.
+	aBorrows := a.assignment.Borrows()
+	bBorrows := b.assignment.Borrows()
+	if aBorrows != bBorrows {
+		return cmp.Compare(aBorrows, bBorrows)
+	}
 
-		// 2. Request under nominal quota.
-		aBorrows := a.assignment.Borrows()
-		bBorrows := b.assignment.Borrows()
-		if aBorrows != bBorrows {
-			return cmp.Compare(aBorrows, bBorrows)
+	// 3. Higher priority first if not disabled.
+	if features.Enabled(features.PrioritySortingWithinCohort) {
+		p1 := priority.EffectivePriority(log, a.Obj)
+		p2 := priority.EffectivePriority(log, b.Obj)
+		if p1 != p2 {
+			return cmp.Compare(p2, p1)
 		}
+	}
 
-		// 3. Higher priority first if not disabled.
-		if features.Enabled(features.PrioritySortingWithinCohort) {
-			p1 := priority.EffectivePriority(log, a.Obj)
-			p2 := priority.EffectivePriority(log, b.Obj)
-			if p1 != p2 {
-				return cmp.Compare(p2, p1)
-			}
-		}
+	// 4. FIFO.
+	aComparisonTimestamp := workloadOrdering.GetQueueOrderTimestamp(a.Obj)
+	bComparisonTimestamp := workloadOrdering.GetQueueOrderTimestamp(b.Obj)
+	if aComparisonTimestamp.Before(bComparisonTimestamp) {
+		return -1
+	}
+	if bComparisonTimestamp.Before(aComparisonTimestamp) {
+		return 1
+	}
+	return 0
+}
 
-		// 4. FIFO.
-		aComparisonTimestamp := workloadOrdering.GetQueueOrderTimestamp(a.Obj)
-		bComparisonTimestamp := workloadOrdering.GetQueueOrderTimestamp(b.Obj)
-		if aComparisonTimestamp.Before(bComparisonTimestamp) {
-			return -1
-		}
-		if bComparisonTimestamp.Before(aComparisonTimestamp) {
-			return 1
-		}
-		return 0
+func makeClassicalIterator(log logr.Logger, entries []entry, workloadOrdering workload.Ordering) *classicalIterator {
+	slices.SortFunc(entries, func(a, b entry) int {
+		return compareEntries(log, workloadOrdering, &a, &b)
 	})
 	return &classicalIterator{
 		entries: entries,
@@ -1196,15 +1478,20 @@ func (s *Scheduler) requeueAndUpdate(ctx context.Context, e entry) {
 	// A workload only needs a second pass once it holds a quota reservation, which
 	// a checked-out workload never does, so returning here leaves no checkout open.
 	if s.queues.QueueSecondPassIfNeeded(ctx, e.Obj, e.SecondPassIteration) {
-		log.V(2).
-			Info("Workload re-queued for second pass", "workload", klog.KObj(e.Obj), "clusterQueue", klog.KRef("", string(e.ClusterQueue)), "queue", klog.KRef(e.Obj.Namespace, string(e.Obj.Spec.QueueName)), "requeueReason", e.requeueReason, "status", e.status)
+		log.V(3).
+			Info("Workload re-queued for second pass", "workload", klog.KObj(e.Obj), "clusterQueue", klog.KRef("", string(e.ClusterQueue)), "localQueue", klog.KRef(e.Obj.Namespace, string(e.Obj.Spec.QueueName)), "requeueReason", e.requeueReason, "status", e.status)
 		s.recorder.Eventf(e.Obj, nil, corev1.EventTypeWarning, "SecondPassFailed", "SecondPassFailed", api.TruncateEventMessage(e.inadmissibleMsg))
 		return
 	}
 
+	// RequeueWorkload resets e.ClusterQueue for non-admitted workloads.
+	cqName := e.ClusterQueue
 	added := s.queues.RequeueWorkload(ctx, &e.Info, e.requeueReason, qcache.QuotaReservedReason(e.quotaReservedReason))
-	log.V(2).
-		Info("Workload re-queued", "workload", klog.KObj(e.Obj), "clusterQueue", klog.KRef("", string(e.ClusterQueue)), "queue", klog.KRef(e.Obj.Namespace, string(e.Obj.Spec.QueueName)), "requeueReason", e.requeueReason, "added", added, "status", e.status)
+	if added && e.mayNeedDelayedInadmissibleNotify() && e.retryAt != nil {
+		qcache.NotifyRetryInadmissibleAfter(s.queues, sets.New(cqName), e.retryAt.Sub(s.clock.Now()))
+	}
+	log.V(3).
+		Info("Workload re-queued", "workload", klog.KObj(e.Obj), "clusterQueue", klog.KRef("", string(e.ClusterQueue)), "localQueue", klog.KRef(e.Obj.Namespace, string(e.Obj.Spec.QueueName)), "requeueReason", e.requeueReason, "added", added, "status", e.status)
 	if e.status == notNominated || e.status == skipped || e.status == preemptionGated {
 		if e.skipStatusUpdate {
 			log.V(3).Info("Skipping Workload status update", "workload", klog.KObj(e.Obj), "reason", e.inadmissibleMsg)
@@ -1217,11 +1504,15 @@ func (s *Scheduler) requeueAndUpdate(ctx context.Context, e entry) {
 			if workload.PropagateResourceRequests(wl, &e.Info, s.resourceFormatter) {
 				updated = true
 			}
-			if e.status == preemptionGated {
-				updated = workload.SetBlockedOnPreemptionGatesCondition(wl, s.clock.Now(), kueue.PreemptionGated, e.inadmissibleMsg)
+			if e.status == preemptionGated && workload.SetBlockedOnPreemptionGatesCondition(wl, s.clock.Now(), kueue.PreemptionGated, e.inadmissibleMsg) {
+				updated = true
 			}
 			return updated, nil
 		}, workloadpatching.WithLooseOnApply(), workloadpatching.WithRetryOnConflict()); err != nil {
+			if apierrors.IsNotFound(err) {
+				log.V(3).Info("Workload status not updated because it was deleted")
+				return
+			}
 			log.Error(err, "Could not update Workload status")
 		}
 		s.recorder.Eventf(e.Obj, nil, corev1.EventTypeWarning, condReason, condReason, api.TruncateEventMessage(e.inadmissibleMsg))
@@ -1252,9 +1543,9 @@ func (s *Scheduler) recordQuotaReservationMetrics(log logr.Logger, newWorkload, 
 	priorityClassName := workloadpatching.PriorityClassName(newWorkload)
 	metrics.QuotaReservedWorkload(admission.ClusterQueue, priorityClassName, waitTime, s.customLabels.CQGet(admission.ClusterQueue), s.roleTracker)
 	lqRef := metrics.LQRefFromWorkload(newWorkload)
-	if s.cache.ShouldExposeLocalQueueMetricsForWorkload(log, newWorkload) {
+	s.cache.RecordLocalQueueMetricsForWorkload(log, newWorkload, func() {
 		metrics.LocalQueueQuotaReservedWorkload(lqRef, priorityClassName, waitTime, s.customLabels.LQGet(utilqueue.KeyFromWorkload(newWorkload)), s.roleTracker)
-	}
+	})
 }
 
 // recordWorkloadAdmissionEvents records metrics and events for workload admission
@@ -1270,29 +1561,34 @@ func (s *Scheduler) recordWorkloadAdmissionEvents(log logr.Logger, newWorkload, 
 		admission.ClusterQueue, quotaReservedWaitTime.Seconds())
 
 	priorityClassName := workloadpatching.PriorityClassName(newWorkload)
-	cqCustomLabels := s.customLabels.CQGet(admission.ClusterQueue)
+	// The workload label values are derived on the fly instead of being stored in
+	// the custom labels storage, since these metrics are not gauges and nothing
+	// would clear the stored entry afterwards.
+	wlLabelVals := s.customLabels.MakeValsSet(config.SourceKindWorkload, newWorkload.Labels, newWorkload.Annotations)
+	cqWlCustomLabels := s.customLabels.CombineLabelValues(map[config.SourceKind][]string{
+		config.SourceKindClusterQueue: s.customLabels.CQGet(admission.ClusterQueue),
+		config.SourceKindWorkload:     wlLabelVals.OrderedList(),
+	})
 	s.cache.ReportCohortSubtreeAdmittedWorkload(log, newWorkload)
-	metrics.AdmittedWorkload(admission.ClusterQueue, priorityClassName, waitTime, cqCustomLabels, s.roleTracker)
-	shouldExposeLqMetrics := s.cache.ShouldExposeLocalQueueMetricsForWorkload(log, newWorkload)
-	if shouldExposeLqMetrics {
+	metrics.AdmittedWorkload(admission.ClusterQueue, priorityClassName, waitTime, cqWlCustomLabels, s.roleTracker)
+	if len(newWorkload.Status.AdmissionChecks) > 0 {
+		metrics.ReportAdmissionChecksWaitTime(admission.ClusterQueue, priorityClassName, 0, s.customLabels.CQGet(admission.ClusterQueue), s.roleTracker)
+	}
+	s.cache.RecordLocalQueueMetricsForWorkload(log, newWorkload, func() {
 		lqRef := metrics.LQRefFromWorkload(newWorkload)
-		if features.Enabled(features.CustomMetricLabels) {
-			s.customLabels.Store(config.SourceKindWorkload, string(workload.Key(newWorkload)), newWorkload.Labels, newWorkload.Annotations)
-		}
-		lqCustomLabelsValues := s.customLabels.GetFor(map[config.SourceKind]string{
-			config.SourceKindLocalQueue: string(utilqueue.KeyFromWorkload(newWorkload)),
-			config.SourceKindWorkload:   string(workload.Key(newWorkload)),
+		lqCustomLabels := s.customLabels.LQGet(utilqueue.KeyFromWorkload(newWorkload))
+		// Derive the Workload values from the admitted Workload: the stored ones
+		// belong to the cache, and a later event may have changed or removed them.
+		wlLabelVals := s.customLabels.MakeValsSet(config.SourceKindWorkload, newWorkload.Labels, newWorkload.Annotations)
+		lqCustomLabelsValues := s.customLabels.CombineLabelValues(map[config.SourceKind][]string{
+			config.SourceKindLocalQueue: lqCustomLabels,
+			config.SourceKindWorkload:   wlLabelVals.OrderedList(),
 		})
 		metrics.LocalQueueAdmittedWorkload(lqRef, priorityClassName, waitTime, lqCustomLabelsValues, s.roleTracker)
-	}
-
-	if len(newWorkload.Status.AdmissionChecks) > 0 {
-		metrics.ReportAdmissionChecksWaitTime(admission.ClusterQueue, priorityClassName, 0, cqCustomLabels, s.roleTracker)
-		if shouldExposeLqMetrics {
-			lqRef := metrics.LQRefFromWorkload(newWorkload)
-			metrics.ReportLocalQueueAdmissionChecksWaitTime(lqRef, priorityClassName, 0, s.customLabels.LQGet(utilqueue.KeyFromWorkload(newWorkload)), s.roleTracker)
+		if len(newWorkload.Status.AdmissionChecks) > 0 {
+			metrics.ReportLocalQueueAdmissionChecksWaitTime(lqRef, priorityClassName, 0, lqCustomLabels, s.roleTracker)
 		}
-	}
+	})
 }
 
 // replaceWorkloadSlice handles the replacement of a workload slice by deactivating the old slice and
@@ -1309,7 +1605,7 @@ func (s *Scheduler) recordWorkloadAdmissionEvents(log logr.Logger, newWorkload, 
 func (s *Scheduler) replaceWorkloadSlice(ctx context.Context, oldQueue kueue.ClusterQueueReference, newSlice, oldSlice *kueue.Workload) error {
 	log := ctrl.LoggerFrom(ctx)
 	if workloadfinish.IsFinished(oldSlice) {
-		log.V(3).Info("Workload slice already finished", "old-slice", klog.KObj(oldSlice), "new-slice", klog.KObj(newSlice))
+		log.V(3).Info("Workload slice already finished", "previousWorkloadSlice", klog.KObj(oldSlice), "workloadSlice", klog.KObj(newSlice))
 		return nil
 	}
 	reason := kueue.WorkloadSliceReplaced
@@ -1318,7 +1614,8 @@ func (s *Scheduler) replaceWorkloadSlice(ctx context.Context, oldQueue kueue.Clu
 		return fmt.Errorf("failed to replace workload slice: %w", err)
 	}
 
-	log.V(3).Info("Replaced", "old slice", klog.KObj(oldSlice), "new slice", klog.KObj(newSlice), "reason", reason, "message", message, "old-queue", klog.KRef("", string(oldQueue)))
+	log.V(3).Info("Replaced", "previousWorkloadSlice", klog.KObj(oldSlice), "workloadSlice", klog.KObj(newSlice),
+		"reason", reason, "message", message, "previousClusterQueue", klog.KRef("", string(oldQueue)))
 	s.recorder.Eventf(oldSlice, nil, corev1.EventTypeNormal, reason, "Replaced", message)
 	metrics.ReportReplacedWorkloadSlices(oldQueue, s.customLabels.CQGet(oldQueue), s.roleTracker)
 	return nil
@@ -1377,10 +1674,10 @@ func (s *Scheduler) updateEntryPenalty(log logr.Logger, e *entry, op usageOp) {
 		}
 		penalty := afs.CalculateEntryPenalty(totalRequests, s.admissionFairSharing)
 		s.queues.AfsUsageLedger.PushPenalty(lqKey, wlKey, penalty, s.clock.Now())
-		log.V(3).Info("Entry penalty added to localQueue", "localQueue", lqObjRef, "workload", wlKey, "penalty", penalty)
+		log.V(5).Info("Entry penalty added to localQueue", "localQueue", lqObjRef, "penalty", penalty)
 	case subtract:
 		removed := s.queues.AfsUsageLedger.SubPenalty(lqKey, wlKey)
-		log.V(3).Info("Entry penalty subtracted from localQueue", "localQueue", lqObjRef, "workload", wlKey, "penalty", removed)
+		log.V(5).Info("Entry penalty subtracted from localQueue", "localQueue", lqObjRef, "penalty", removed)
 	}
 }
 
@@ -1450,10 +1747,19 @@ func (s *Scheduler) findAdmittedSiblingMatching(wl *workload.Info, cq *schdcache
 	return nil
 }
 
-// isMigrationAllowed checks if a Variant uses flavor equal or higher than the minimum preferred flavor defined in the migration constraints of the Concurrent Admission policy.
-// Workloads cannot migrate to a flavor that is considered less preferred than the minimum preferred flavor. If the constraint is not defined, migration is allowed by default.
+// isMigrationAllowed checks whether the ClusterQueue's ConcurrentAdmissionPolicy
+// permits migrating to the Variant's flavor. Migration is disallowed in
+// RetainFirstAdmission mode and for flavors less preferred than LastAcceptableFlavorName.
 func (s *Scheduler) isMigrationAllowed(cq *schdcache.ClusterQueueSnapshot, e *entry, log klog.Logger) bool {
-	if cq.ConcurrentAdmissionPolicy == nil || cq.ConcurrentAdmissionPolicy.Migration.Constraints == nil || cq.ConcurrentAdmissionPolicy.Migration.Constraints.LastAcceptableFlavorName == nil {
+	if cq.ConcurrentAdmissionPolicy == nil {
+		return true
+	}
+	if ptr.Deref(cq.ConcurrentAdmissionPolicy.Migration.Mode, "") == kueue.ConcurrentAdmissionRetainFirstAdmission {
+		log.V(3).Info("Skipping migration as ConcurrentAdmissionPolicy uses RetainFirstAdmission mode")
+		e.inadmissibleMsg = "Migration is disabled by RetainFirstAdmission mode"
+		return false
+	}
+	if cq.ConcurrentAdmissionPolicy.Migration.Constraints == nil || cq.ConcurrentAdmissionPolicy.Migration.Constraints.LastAcceptableFlavorName == nil {
 		return true
 	}
 	lastAcceptableFlavor := *cq.ConcurrentAdmissionPolicy.Migration.Constraints.LastAcceptableFlavorName
@@ -1486,20 +1792,56 @@ func resolveFlavorIndex(wl *workload.Info, flavors []kueue.ResourceFlavorReferen
 	return idx, nil
 }
 
-func (s *Scheduler) getAssignments(ctx context.Context, wl *workload.Info, snap *schdcache.Snapshot) (
-	fullAssignment flavorassigner.Assignment,
-	targets []*preemption.Target,
-) {
-	log := log.FromContext(ctx)
+// assignmentResult is the outcome of computing the assignment of a workload.
+type assignmentResult struct {
+	assignment flavorassigner.Assignment
+	// targets are the workloads to preempt for the assignment to fit.
+	targets []*preemption.Target
+	// retryAt is the earliest time at which a preemption candidate skipped
+	// during the computation may become eligible. It is set even when the
+	// workload can fit.
+	retryAt *time.Time
+	// blockingLimit is the PreemptionLimit which blocked preemption candidates
+	// during the computation. It is set only when the workload cannot fit.
+	blockingLimit *policy.BlockingPreemptionLimit
+}
+
+// getAssignments computes the assignment of the workload, and adds what the
+// Preemptor recorded about the preemption candidates it skipped on the way.
+func (s *Scheduler) getAssignments(ctx context.Context, log logr.Logger, wl *workload.Info, snap *schdcache.Snapshot) (assignmentResult, error) {
+	plan, err := s.computeAssignmentPlan(ctx, log, wl, snap)
+	// Always drain the Preemptor so what it recorded for a skipped flavor doesn't
+	// leak across calls. Keep retryAt even when the workload fits (plan.CanFit())
+	// or fails with an assignment error so the earliest re-evaluation time across
+	// all tried flavors is preserved: a CanFit workload can still be rejected
+	// during TAS overlap re-evaluation.
+	result := assignmentResult{retryAt: s.preemptor.TakeRetryAt()}
+	blockingLimit := s.preemptor.TakeBlockingLimit()
+	if err != nil {
+		return result, err
+	}
+	result.assignment, result.targets = *plan.Assignment, plan.PreemptionTargets
+	// A limit which blocked a flavor that the workload does not end up needing
+	// explains nothing, so report it only when the workload cannot fit.
+	if !plan.CanFit() {
+		result.blockingLimit = blockingLimit
+	}
+	return result, nil
+}
+
+// computeAssignmentPlan runs the flavor assigner and the assignment planner of
+// the ClusterQueue for the workload, falling back to partial admission when the
+// workload cannot fit in full.
+func (s *Scheduler) computeAssignmentPlan(ctx context.Context, log logr.Logger, wl *workload.Info, snap *schdcache.Snapshot) (assignment.Plan, error) {
 	cq := snap.ClusterQueue(wl.ClusterQueue)
 	// The flavor scan resumes from the progress recorded in FlavorScanState, so it has to be
 	// dropped once it no longer describes the current state. Deciding that here rather than
 	// inside the assigner keeps it to one place per Workload per cycle: the assigner runs
 	// again for each reduced pod count when partial admission is in play.
-	if wl.FlavorScanState != nil && flavorScanStateOutdated(wl.FlavorScanState, cq.AllocatableResourceGeneration, s.schedulingCycle, wl.SchedulingHash) {
-		log.V(6).Info("Clearing Workload's flavor scan state because it was outdated",
-			"cq.AllocatableResourceGeneration", cq.AllocatableResourceGeneration,
-			"wl.FlavorScanState.AllocatableResourceGeneration", wl.FlavorScanState.AllocatableResourceGeneration)
+	if wl.FlavorScanState != nil && wl.FlavorScanState.IsOutdated(cq.AllocatableResourceGeneration, s.schedulingCycle, wl.SchedulingHash) {
+		log.V(5).Info("Clearing Workload's flavor scan state because it was outdated",
+			"clusterQueueResourceGeneration", cq.AllocatableResourceGeneration,
+			"flavorScanStateResourceGeneration", wl.FlavorScanState.AllocatableResourceGeneration)
 		wl.FlavorScanState = nil
 	}
 
@@ -1509,17 +1851,27 @@ func (s *Scheduler) getAssignments(ctx context.Context, wl *workload.Info, snap 
 		replaceableWorkloadSlice, s.quotaCheckStrategy, s.resourceFormatter, s.schedulingCycle,
 	)
 
+	planner, err := plannerfactory.NewPlanner(log, wl, cq, snap, s.preemptor, flvAssigner)
+	if err != nil {
+		return assignment.Plan{}, fmt.Errorf("failed to resolve assignment planner for workload %s: %w", client.ObjectKeyFromObject(wl.Obj), err)
+	}
+
 	initialAssignment := flvAssigner.AssignFlavors(ctx, log, nil)
-	planner := nativeplanner.NewPlanner(wl, snap, s.preemptor, flvAssigner)
 	assignmentPlan := planner.Plan(ctx, &initialAssignment)
 
-	if !assignmentPlan.CanFit() && workload.MinCountsUsable(wl.Obj) && wl.CanBePartiallyAdmitted() {
+	if !assignmentPlan.CanFit() && assignmentPlan.Error == nil && workload.MinCountsUsable(wl.Obj) {
 		// bestPA is tracked here, not returned by fitsFn(), so it can't drift from
 		// the counts Reduce returns.
 		var bestPartialPlan *assignment.Plan
-		fitsFn := func(nextCounts []int32) bool {
+		fitsFn := func(nextCounts workload.PodSetsCounts) bool {
 			initialAssignment := flvAssigner.AssignFlavors(ctx, log, nextCounts)
 			if partialPlan := planner.Plan(ctx, &initialAssignment); partialPlan.CanFit() {
+				// A reduced count may fit only by evicting another victim. Keep
+				// waiting for residual Pods unless it fits without preemption.
+				if assignmentPlan.Assignment.WaitingForResidualTASPods &&
+					partialPlan.Assignment.RepresentativeMode() == flavorassigner.Preempt {
+					return false
+				}
 				bestPartialPlan = &partialPlan
 				return true
 			}
@@ -1534,15 +1886,17 @@ func (s *Scheduler) getAssignments(ctx context.Context, wl *workload.Info, snap 
 		}
 	}
 
-	fullAssignment, targets = *assignmentPlan.Assignment, assignmentPlan.PreemptionTargets
 	if assignmentPlan.CanFit() {
-		targets = append(slicePreemptTargets, targets...)
+		assignmentPlan.PreemptionTargets = append(slicePreemptTargets, assignmentPlan.PreemptionTargets...)
 	}
-	return
+	if features.Enabled(features.UnadmittedWorkloadsObservability) {
+		assignmentPlan.Assignment.ResolveNoFitReason(cq)
+	}
+	return assignmentPlan, assignmentPlan.Error
 }
 
 // effectiveReducerPodSets swaps in the live predecessor's granted count (by PodSet name) as the
-// baseline, in place of the workload's own frozen MinCount, while that predecessor is around.
+// baseline, capped at the new count, while that predecessor is around.
 func effectiveReducerPodSets(podSets []kueue.PodSet, replaceableWorkloadSlice *workload.Info, mustGrow bool) []kueue.PodSet {
 	if !mustGrow {
 		return podSets
@@ -1557,8 +1911,62 @@ func effectiveReducerPodSets(podSets []kueue.PodSet, replaceableWorkloadSlice *w
 			continue
 		}
 		if grant, ok := liveGrants[effective[i].Name]; ok {
+			grant = min(grant, effective[i].Count)
 			effective[i].MinCount = &grant
 		}
 	}
 	return effective
+}
+
+// devicesFit reports whether the devices of the entry's assignment are still free after
+// the Workloads booked earlier in this cycle, which Fits cannot tell. An entry that
+// preempts is checked with its victims, and those of the entries before it, removed, so
+// that it does not preempt Workloads whose devices it then cannot get.
+func (e *entry) devicesFit(ctx context.Context, log logr.Logger, snapshot *schdcache.Snapshot, cq *schdcache.ClusterQueueSnapshot, preemptedWorkloads preemption.PreemptedWorkloads) bool {
+	switch e.assignment.RepresentativeMode() {
+	case flavorassigner.Fit:
+	case flavorassigner.Preempt:
+		defer simulatePreemptions(snapshot, preemptedWorkloads, e.preemptionTargets)()
+	default:
+		return true
+	}
+	psas := e.deviceAssignments(log, snapshot, cq)
+	return psas == nil || snapshot.DevicesFit(ctx, e.Obj, psas, e.replacedSlices()...)
+}
+
+// takeDevices takes the devices of the entry's assignment for the rest of the cycle. An
+// entry that preempts, or waits for devices to be freed, takes only the devices that are
+// free now, because the others are still held.
+func (e *entry) takeDevices(ctx context.Context, log logr.Logger, snapshot *schdcache.Snapshot, cq *schdcache.ClusterQueueSnapshot) bool {
+	switch e.assignment.RepresentativeMode() {
+	case flavorassigner.Fit:
+		psas := e.deviceAssignments(log, snapshot, cq)
+		return psas == nil || snapshot.ReplaceDevices(ctx, e.Obj, psas, e.replacedSlices()...)
+	case flavorassigner.Preempt, flavorassigner.DeferredFit:
+		if psas := e.deviceAssignments(log, snapshot, cq); psas != nil {
+			snapshot.TakeFreeDevices(ctx, e.Obj, psas)
+		}
+	}
+	return true
+}
+
+// deviceAssignments returns the entry's assignment for the device check, or nil when the
+// check does not apply because another assignment planner places without it.
+func (e *entry) deviceAssignments(log logr.Logger, snapshot *schdcache.Snapshot, cq *schdcache.ClusterQueueSnapshot) []kueue.PodSetAssignment {
+	if cq.AssignmentPlanner != kueue.KueueNative || !snapshot.UsesDevices(e.Obj) {
+		return nil
+	}
+	return e.assignment.ToAPI(log, e.Obj)
+}
+
+// replacedSlices returns the slice that the entry replaces. The replacement takes over
+// its devices, as its assignment covers them.
+func (e *entry) replacedSlices() []workload.Reference {
+	if !features.Enabled(features.ElasticJobsViaWorkloadSlicesWithTAS) {
+		return nil
+	}
+	if target := workloadslicing.ReplacedSliceTarget(e.Obj, e.preemptionTargets); target != nil {
+		return []workload.Reference{workload.Key(target.WorkloadInfo.Obj)}
+	}
+	return nil
 }

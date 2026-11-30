@@ -18,6 +18,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"math/rand"
 	"sync"
 	"sync/atomic"
@@ -27,6 +28,7 @@ import (
 	utilruntime "k8s.io/apimachinery/pkg/util/runtime"
 	"k8s.io/apimachinery/pkg/util/sets"
 	utilfeature "k8s.io/apiserver/pkg/util/feature"
+	restclient "k8s.io/client-go/rest"
 	"k8s.io/klog/v2"
 	extenderv1 "k8s.io/kube-scheduler/extender/v1"
 	fwk "k8s.io/kube-scheduler/framework"
@@ -40,6 +42,7 @@ import (
 	frameworkruntime "k8s.io/kubernetes/pkg/scheduler/framework/runtime"
 	"k8s.io/kubernetes/pkg/scheduler/metrics"
 	utiltrace "k8s.io/utils/trace"
+	"sigs.k8s.io/scheduler-library/pkg/upstreamsync/preemption"
 )
 
 /*
@@ -82,6 +85,7 @@ type schedulerOptions struct {
 	profiles                   []schedulerapi.KubeSchedulerProfile
 	extenders                  []schedulerapi.Extender
 	frameworkOutOfTreeRegistry frameworkruntime.Registry
+	kubeConfig                 *restclient.Config
 	parallelism                int32
 	applyDefaultProfile        bool
 }
@@ -112,9 +116,58 @@ func WithParallelism(threads int32) Option {
 }
 
 // WithFrameworkOutOfTreeRegistry registers out-of-tree plugins with the in-tree registry.
+//
+// UPSTREAM-DIFF: clones registry with maps.Clone so that mutating the caller's map after
+// passing it to this option cannot alter the stored registry across subsequent NewFrameworkMap calls.
+// Tracked upstream in https://github.com/kubernetes/kubernetes/pull/142968.
 func WithFrameworkOutOfTreeRegistry(registry frameworkruntime.Registry) Option {
+	cloned := maps.Clone(registry)
 	return func(o *schedulerOptions) {
-		o.frameworkOutOfTreeRegistry = registry
+		o.frameworkOutOfTreeRegistry = cloned
+	}
+}
+
+// WithKubeConfig sets the client config exposed to plugins via fwk.Handle.KubeConfig().
+func WithKubeConfig(cfg *restclient.Config) Option {
+	return func(o *schedulerOptions) {
+		o.kubeConfig = cfg
+	}
+}
+
+type frameworkMapOptions struct {
+	sharedDRAManager         fwk.SharedDRAManager
+	preemptionManagerFactory preemption.PreemptionManagerFactory
+}
+
+// FrameworkMapOption configures a single ProfileMap built by NewFrameworkMap. Unlike Option,
+// which configures the FrameworkComponents shared by every map, it applies to that map only.
+//
+// UPSTREAM-DIFF: library-only. Upstream builds a single profile map per scheduler, so its options
+// all live on scheduler.New. The library builds one ProfileMap per snapshot from shared
+// FrameworkComponents, and the DRA manager is per ProfileMap, so it is configured here.
+type FrameworkMapOption func(*frameworkMapOptions)
+
+// WithSharedDRAManager makes the plugins of the map read DRA objects through the given manager
+// rather than through the one built from FrameworkComponents. A nil manager keeps the default.
+//
+// UPSTREAM-DIFF: library-only. Upstream has one cluster to schedule against and builds the
+// manager from its own informers. The interface is documented as the place to plug a simulated
+// state in, so a caller holding claims the cluster has never seen can have them judged by the
+// same plugin kube-scheduler runs.
+func WithSharedDRAManager(m fwk.SharedDRAManager) FrameworkMapOption {
+	return func(o *frameworkMapOptions) {
+		o.sharedDRAManager = m
+	}
+}
+
+// WithPreemptionManager sets the factory that creates the PreemptionManager of each profile in the
+// map. Without it the profiles have no PreemptionManager.
+//
+// UPSTREAM-DIFF: upstream WithPreemptionManager uses a frameworkruntime.PreemptionManagerFactory.
+// Migration Plan (1.38): Delete this function and use frameworkruntime.WithPreemptionManager.
+func WithPreemptionManager(f preemption.PreemptionManagerFactory) FrameworkMapOption {
+	return func(o *frameworkMapOptions) {
+		o.preemptionManagerFactory = f
 	}
 }
 
@@ -198,10 +251,10 @@ func (ar *AlgorithmResult) GetStatus() *fwk.Status {
 	return ar.status
 }
 
-// SchedulePod runs a scheduling algorithm for individual pod from a pod group.
-// It returns the algorithm result and, if successful or the preemption is required, the permit status together with the revert function.
+// SchedulePod runs a scheduling algorithm for individual pod.
+// It returns the algorithm result with the revert function.
 //
-// UPSTREAM-DIFF: adapted from Scheduler.podGroupPodSchedulingAlgorithm. Differences:
+// UPSTREAM-DIFF: extracted from Scheduler.podGroupPodSchedulingAlgorithm to be usable both for workload and pod-by-pod scheduling. Differences:
 //   - no pod group: the caller supplies the CycleState in the PendingPod instead of it being
 //     derived from the pod group cycle state, and there is no podSchedulingContext.
 //   - schedulePod is called directly rather than through schedulingAlgorithm, so no PostFilter

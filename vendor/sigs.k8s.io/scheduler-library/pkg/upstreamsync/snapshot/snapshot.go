@@ -20,22 +20,30 @@ import (
 	"fmt"
 	"iter"
 	"math"
+	"reflect"
 	"slices"
 
 	v1 "k8s.io/api/core/v1"
+	schedulingv1alpha3 "k8s.io/api/scheduling/v1alpha3"
+	schedulingv1beta1 "k8s.io/api/scheduling/v1beta1"
+	"k8s.io/apimachinery/pkg/util/sets"
+	utilfeature "k8s.io/apiserver/pkg/util/feature"
 	"k8s.io/klog/v2"
-	"sigs.k8s.io/scheduler-library/pkg/upstreamsync"
 
 	fwk "k8s.io/kube-scheduler/framework"
+	"k8s.io/kubernetes/pkg/features"
 	"k8s.io/kubernetes/pkg/scheduler/backend/cache"
 	"k8s.io/kubernetes/pkg/scheduler/framework"
+	"sigs.k8s.io/scheduler-library/pkg/preemption"
+	"sigs.k8s.io/scheduler-library/pkg/upstreamsync"
+	upstreampreemption "sigs.k8s.io/scheduler-library/pkg/upstreamsync/preemption"
 )
 
 // ClusterSnapshot wraps a scheduler snapshot and its associated frameworks.
-// All ClusterSnapshot instances created from the same ClusterState share the
-// same underlying cache.Snapshot. Creating a new snapshot via ClusterState.Snapshot
-// updates that shared snapshot in-place, which invalidates any previously returned
-// ClusterSnapshot instance — callers must not use a prior snapshot after requesting a new one.
+// The ClusterSnapshot of a ClusterState (state.ClusterState.GetAssociatedSnapshot) shares its
+// underlying cache.Snapshot with that ClusterState. ClusterState.SyncSnapshot updates that shared
+// snapshot in-place and reverts the mutations made through the ClusterSnapshot since the previous
+// sync.
 // A ClusterSnapshot is not safe for concurrent use.
 type ClusterSnapshot struct {
 	// profiles holds the scheduling framework per scheduler name. All of them share
@@ -98,7 +106,7 @@ func (ul *undoLog) undo() {
 // New creates a new ClusterSnapshot stub wrapping the provided scheduler snapshot and frameworks.
 //
 // Consumers should obtain a ClusterSnapshot from simulator.SchedulingSimulator instead, either via
-// NewClusterSnapshot or via NewClusterState followed by state.ClusterState.Snapshot: those build
+// NewClusterSnapshot or via NewClusterState followed by state.ClusterState.GetAssociatedSnapshot: those build
 // the full plugin chain out of the KubeSchedulerConfiguration and initialize the scheduler metrics,
 // which this constructor expects to have been done already.
 func New(s *cache.Snapshot, profiles *upstreamsync.ProfileMap) *ClusterSnapshot {
@@ -414,18 +422,70 @@ func (s *ClusterSnapshot) Unpreempt(u *Unpreemption) ([]*v1.Pod, error) {
 }
 
 // ScheduleWorkload schedules the given pods belonging to the same hierarchy using the workload-aware scheduling algorithm.
-// If the pods do not belong to the same hierarchy, it returns an error.
-// The order of the returned SchedulingResult slice is non-deterministic with respect to the input pods order.
-func (s *ClusterSnapshot) ScheduleWorkload(ctx context.Context, pods []*v1.Pod, opts ScheduleWorkloadOptions) (_ []SchedulingResult, err error) {
+// If the pods do not belong to the same hierarchy, it returns an error status.
+// The order of WorkloadSchedulingResult.PodResults is not guaranteed to match the order of input pods.
+//
+// ScheduleWorkload evaluates up to three passes depending on opts.CommittedVictims and opts.PotentialVictims:
+//  1. Fit without preemption: attempts scheduling with nodes occupied by opts.CommittedVictims filtered out
+//     and opts.CommittedVictims temporarily excluded from opts.PreemptionFilter (if set). On success, returns
+//     Status: Success, WaitingForPreemption: false, and empty PreemptionVictims.
+//  2. Fit waiting for CommittedVictims: if pass 1 returns Unschedulable and opts.CommittedVictims is non-empty,
+//     retries scheduling across all nodes with opts.CommittedVictims active in opts.PreemptionFilter. On success,
+//     returns Status: Unschedulable, WaitingForPreemption: true, empty PreemptionVictims, and the proposed PodResults.
+//  3. Fit via new preemption: if still Unschedulable and opts.PotentialVictims is non-nil, evaluates preemption over
+//     opts.PotentialVictims. On success, returns Status: Unschedulable, WaitingForPreemption: true, the newly required
+//     victims in PreemptionVictims (excluding opts.CommittedVictims), and the proposed PodResults.
+//
+// Snapshot rollback asymmetry:
+//   - Pass 1 (Status: Success) keeps the scheduled pods assumed in the snapshot and updates each scheduled pod's
+//     Spec.NodeName unless opts.DryRun is true.
+//   - Pass 2, Pass 3, and all failure outcomes return a non-Success Status and roll back every snapshot mutation made
+//     during the call (leaving input pods' Spec.NodeName untouched).
+//
+// Incremental multi-workload simulation:
+// When simulating workload w1 followed by workload w2 and committing w1's preemption (WaitingForPreemption: true),
+// the caller must:
+//   - remove w1's PreemptionVictims from the snapshot via PreemptPods and append them to the
+//     CommittedVictims slice passed to w2;
+//   - explicitly place w1's scheduled pods onto their selected nodes in the snapshot before
+//     scheduling w2 (for example by calling SchedulePods with MakePlacement([]string{pRes.SelectedNodeName})
+//     for each entry in w1's PodResults), because ScheduleWorkload does not update the snapshot when
+//     preemption is needed even if DryRun is false;
+//   - ensure opts.PreemptionFilter (if specified) considers CommittedVictims as initially preempted
+//     and allows them to be temporarily unpreempted ([preemption.PreemptionFilter.UnpreemptVictim])
+//     and re-preempted ([preemption.PreemptionFilter.PreemptVictim]).
+//
+// All PodGroup and CompositePodGroup objects in the hierarchy must exist in the snapshot before calling this method.
+// Callers can register virtual groups (groups not present in the cluster) with AddPodGroup and AddCompositePodGroup.
+//
+// Callers must enable the GenericWorkload feature gate (plus TopologyAwareWorkloadScheduling and
+// CompositePodGroup when using topology-aware scheduling or composite hierarchies). Custom scheduler
+// profiles should keep the GangScheduling plugin enabled (via MultiPoint or Permit, which registers its
+// PlacementFeasible extension point) for gang and basic quorum enforcement.
+//
+// Note: Virtual pods (input pods not present in the snapshot beforehand) are assumed on nodes,
+// but not added to internal pod group sets (allPods/assumedPods). Consequently,
+// PodGroupState.ScheduledPods() does not include virtual pods from previous ScheduleWorkload calls.
+// This is safe when evaluating an entire virtual workload in a single call (such as Kueue admission).
+// However, when scheduling a hierarchy incrementally across multiple ScheduleWorkload calls, plugins
+// that query ScheduledPods() (such as TAS or gang scheduling) do not observe virtual pods from earlier calls.
+func (s *ClusterSnapshot) ScheduleWorkload(ctx context.Context, pods []*v1.Pod, opts ScheduleWorkloadOptions) (result WorkloadSchedulingResult) {
 	if len(pods) == 0 {
-		return nil, nil
+		return WorkloadSchedulingResult{Status: fwk.NewStatus(fwk.Success)}
 	}
 
 	initialStateVersion := s.undoLog.stateVersion
 
 	defer func() {
-		if err != nil || opts.DryRun {
+		if !result.Status.IsSuccess() || opts.DryRun {
 			s.undoLog.restoreState(initialStateVersion)
+		}
+		if result.Status.IsSuccess() && !opts.DryRun {
+			for _, r := range result.PodResults {
+				if r.SelectedNodeName != "" && r.Pod != nil {
+					r.Pod.Spec.NodeName = r.SelectedNodeName
+				}
+			}
 		}
 		if initialStateVersion != s.undoLog.stateVersion {
 			s.stateVersionForPreemption++
@@ -434,47 +494,446 @@ func (s *ClusterSnapshot) ScheduleWorkload(ctx context.Context, pods []*v1.Pod, 
 
 	podGroupInfo, err := buildPodGroupHierarchy(s.schedulerSnapshot, pods)
 	if err != nil {
-		return nil, fmt.Errorf("failed to build pod group hierarchy: %w", err)
+		return WorkloadSchedulingResult{Status: fwk.AsStatus(fmt.Errorf("failed to build pod group hierarchy: %w", err))}
 	}
 
 	schedFramework, err := s.profiles.FrameworkForPodGroup(podGroupInfo)
 	if err != nil {
-		return nil, fmt.Errorf("failed to get framework for pod group: %w", err)
+		return WorkloadSchedulingResult{Status: fwk.AsStatus(fmt.Errorf("failed to get framework for pod group: %w", err))}
 	}
 
+	// First, try scheduling without preemption with the nodes occupied by committed victims filtered out.
+	// Fit here means the workload doesn't need to wait for preemption.
 	sched := upstreamsync.NewScheduler(s.schedulerSnapshot, 0, 0, 1, nil)
-	podGroupCycleState := framework.NewCycleState()
+	rootCycleState := framework.NewCycleState()
+	err = preemption.SetCommittedVictimsInCycleState(rootCycleState, opts.CommittedVictims)
+	if err != nil {
+		return WorkloadSchedulingResult{Status: fwk.AsStatus(fmt.Errorf("failed to set committed victims: %w", err))}
+	}
+
+	// To correctly check `PreemptionFilter.MayFit` in the first pass, we need to pretend the committed victims are present in the cluster.
+	if opts.PreemptionFilter != nil {
+		for _, v := range slices.Backward(opts.CommittedVictims) {
+			opts.PreemptionFilter.UnpreemptVictim(v)
+		}
+	}
+	initialResult := s.scheduleWorkloadWithoutPreemption(ctx, sched, schedFramework, rootCycleState, podGroupInfo, opts)
+	if opts.PreemptionFilter != nil {
+		for _, v := range opts.CommittedVictims {
+			opts.PreemptionFilter.PreemptVictim(v)
+		}
+	}
+	if initialResult.Status.Code() != fwk.Unschedulable {
+		return initialResult
+	}
+
+	// Second, try scheduling without preemption with all nodes available.
+	// Fit here means the workload needs to wait for preemption of CommittedVictims.
+	if len(opts.CommittedVictims) > 0 {
+		rootCycleState = framework.NewCycleState()
+		initialResult = s.scheduleWorkloadWithoutPreemption(ctx, sched, schedFramework, rootCycleState, podGroupInfo, opts)
+		if initialResult.Status.IsSuccess() {
+			initialResult.Status = fwk.NewStatus(fwk.Unschedulable, "waiting for preemption of committed victims")
+			initialResult.WaitingForPreemption = true
+			return initialResult
+		}
+		if initialResult.Status.Code() != fwk.Unschedulable {
+			return initialResult
+		}
+	}
+
+	if opts.PotentialVictims == nil {
+		return initialResult
+	}
+
+	// Third, try scheduling with preemption of the provided potential victims.
+	// Fit here means the workload needs to wait for new victims to be preempted.
+	return s.workloadPreemption(ctx, sched, schedFramework, rootCycleState, podGroupInfo, initialResult, opts)
+}
+
+func (s *ClusterSnapshot) scheduleWorkloadWithoutPreemption(
+	ctx context.Context,
+	sched *upstreamsync.Scheduler,
+	schedFramework *upstreampreemption.PreemptionFramework,
+	podGroupCycleState *framework.CycleState,
+	podGroupInfo *framework.PodGroupInfo,
+	opts ScheduleWorkloadOptions,
+) WorkloadSchedulingResult {
+	if opts.PreemptionFilter != nil && !opts.PreemptionFilter.MayFit() {
+		return WorkloadSchedulingResult{
+			Status: fwk.NewStatus(fwk.Unschedulable, "preemption filter reported that workload cannot fit without preemption"),
+		}
+	}
+
 	algResultsMap, revertFn := sched.RunRootSchedulingAlgorithm(ctx, schedFramework, podGroupCycleState, podGroupInfo)
+	rootResult := algResultsMap[upstreamsync.GetEntityKey(podGroupInfo)]
+	if rootResult.Status.IsError() {
+		return WorkloadSchedulingResult{Status: rootResult.Status}
+	}
+	if !rootResult.Status.IsSuccess() {
+		return WorkloadSchedulingResult{
+			Status:     rootResult.Status,
+			PodResults: buildFailedWorkloadPodResults(podGroupInfo, podGroupCycleState, algResultsMap),
+		}
+	}
 
 	if revertFn != nil {
 		s.undoLog.registerOperation(revertFn)
 	}
-
-	rootKey := getEntityKey(podGroupInfo)
-	rootResult := algResultsMap[rootKey]
-	isRootSuccess := rootResult.Status.IsSuccess()
-
-	var results []SchedulingResult
-	for _, groupResult := range algResultsMap {
-		for _, pRes := range groupResult.PodResults {
-			status := pRes.GetStatus()
-			nodeName := pRes.GetNodeName()
-			pod := pRes.GetPod()
-			if isRootSuccess && status.IsSuccess() {
-				pod.Spec.NodeName = nodeName
-			} else {
-				nodeName = ""
-				if !isRootSuccess && status.IsSuccess() {
-					status = rootResult.Status
-				}
+	var podResults []SchedulingResult
+	for res := range upstreamsync.SuccessfulLeafResults(podGroupInfo, algResultsMap) {
+		for _, pRes := range res.PodResults {
+			if pRes.GetStatus().IsSuccess() {
+				podResults = append(podResults, SchedulingResult{
+					Pod:              pRes.GetPod(),
+					Status:           pRes.GetStatus(),
+					SelectedNodeName: pRes.GetNodeName(),
+					CycleState:       pRes.GetCycleState(),
+				})
 			}
+		}
+	}
+	return WorkloadSchedulingResult{
+		Status:     rootResult.Status,
+		PodResults: podResults,
+	}
+}
+
+func (s *ClusterSnapshot) workloadPreemption(
+	ctx context.Context,
+	sched *upstreamsync.Scheduler,
+	schedFramework *upstreampreemption.PreemptionFramework,
+	podGroupCycleState *framework.CycleState,
+	podGroupInfo *framework.PodGroupInfo,
+	initialResult WorkloadSchedulingResult,
+	opts ScheduleWorkloadOptions,
+) WorkloadSchedulingResult {
+	baseSchedulingFunc := sched.BuildPodGroupSchedulingFunc(schedFramework, podGroupInfo)
+
+	// Pull PotentialVictims and run PodGroup preemption with reprieval.
+	assignments, preemptedVictims, status := preemption.EvaluateWorkloadPreemption(
+		ctx,
+		schedFramework,
+		podGroupCycleState,
+		podGroupInfo,
+		baseSchedulingFunc,
+		opts.WorkloadPreemptionOptions,
+	)
+	if status.IsError() {
+		return WorkloadSchedulingResult{Status: status}
+	}
+	if !status.IsSuccess() {
+		return initialResult
+	}
+
+	return WorkloadSchedulingResult{
+		Status:               initialResult.Status,
+		PodResults:           buildWorkloadPodResults(assignments),
+		WaitingForPreemption: true,
+		PreemptionVictims:    preemptedVictims,
+	}
+}
+
+// buildFailedWorkloadPodResults completes pod group results across the hierarchy and traverses
+// the hierarchy in DFS order to collect results for all pods with SelectedNodeName cleared.
+func buildFailedWorkloadPodResults(
+	root *framework.PodGroupInfo,
+	podGroupCycleState *framework.CycleState,
+	algResultsMap map[fwk.EntityKey]*upstreamsync.PodGroupAlgorithmResult,
+) []SchedulingResult {
+	if utilfeature.DefaultFeatureGate.Enabled(features.CompositePodGroup) && root.GetType() == fwk.CompositePodGroupKeyType {
+		upstreamsync.CompleteCompositePodGroupAlgorithmResult(root, podGroupCycleState, algResultsMap)
+	} else {
+		upstreamsync.CompletePodGroupAlgorithmResult(podGroupCycleState, algResultsMap[upstreamsync.GetEntityKey(root)])
+	}
+	var results []SchedulingResult
+	var walk func(pgi *framework.PodGroupInfo)
+	walk = func(pgi *framework.PodGroupInfo) {
+		if pgi == nil {
+			return
+		}
+		for _, child := range pgi.Children {
+			walk(child)
+		}
+		groupResult, ok := algResultsMap[upstreamsync.GetEntityKey(pgi)]
+		if !ok || groupResult == nil {
+			return
+		}
+		for _, pRes := range groupResult.PodResults {
 			results = append(results, SchedulingResult{
-				Pod:              pod,
-				Status:           status,
-				SelectedNodeName: nodeName,
+				Pod:              pRes.GetPod(),
+				Status:           pRes.GetStatus(),
+				SelectedNodeName: "",
+				CycleState:       pRes.GetCycleState(),
 			})
 		}
 	}
+	walk(root)
+	return results
+}
 
-	return results, nil
+func buildWorkloadPodResults(
+	assignments *fwk.PodGroupAssignments,
+) []SchedulingResult {
+	var results []SchedulingResult
+	if assignments != nil {
+		results = make([]SchedulingResult, 0, len(assignments.ProposedAssignments))
+		for _, pa := range assignments.ProposedAssignments {
+			results = append(results, SchedulingResult{
+				Pod:              pa.GetPod(),
+				Status:           nil,
+				SelectedNodeName: pa.GetNodeName(),
+				CycleState:       pa.GetCycleState(),
+			})
+		}
+	}
+	return results
+}
+
+// AddPodGroup adds a pod group object to the snapshot, linking it to its parent
+// composite pod group if CompositePodGroup is enabled.
+func (s *ClusterSnapshot) AddPodGroup(ctx context.Context, pg *schedulingv1beta1.PodGroup) error {
+	if pg == nil {
+		return fmt.Errorf("pod group is nil")
+	}
+	pgCopy := pg.DeepCopy()
+	if err := s.addPodGroup(pgCopy); err != nil {
+		return err
+	}
+	logger := klog.FromContext(ctx)
+	s.undoLog.registerOperation(func() {
+		if _, err := s.removePodGroup(pgCopy); err != nil {
+			logger.Error(err, "failed to remove pod group during state revert", "podGroup", klog.KObj(pgCopy))
+		}
+	})
+	s.stateVersionForPreemption++
+	return nil
+}
+
+// RemovePodGroup removes a pod group object from the snapshot, unlinking it from its
+// parent composite pod group if CompositePodGroup is enabled.
+func (s *ClusterSnapshot) RemovePodGroup(ctx context.Context, pg *schedulingv1beta1.PodGroup) error {
+	if pg == nil {
+		return fmt.Errorf("pod group is nil")
+	}
+	removedPG, err := s.removePodGroup(pg)
+	if err != nil {
+		return err
+	}
+	logger := klog.FromContext(ctx)
+	s.undoLog.registerOperation(func() {
+		if err := s.addPodGroup(removedPG); err != nil {
+			logger.Error(err, "failed to restore pod group during state revert", "podGroup", klog.KObj(removedPG))
+		}
+	})
+	s.stateVersionForPreemption++
+	return nil
+}
+
+// AddCompositePodGroup adds a composite pod group object to the snapshot, linking it
+// to its parent composite pod group if present.
+func (s *ClusterSnapshot) AddCompositePodGroup(ctx context.Context, cpg *schedulingv1alpha3.CompositePodGroup) error {
+	if cpg == nil {
+		return fmt.Errorf("composite pod group is nil")
+	}
+	cpgCopy := cpg.DeepCopy()
+	if err := s.addCompositePodGroup(cpgCopy); err != nil {
+		return err
+	}
+	logger := klog.FromContext(ctx)
+	s.undoLog.registerOperation(func() {
+		if _, err := s.removeCompositePodGroup(cpgCopy); err != nil {
+			logger.Error(err, "failed to remove composite pod group during state revert", "compositePodGroup", klog.KObj(cpgCopy))
+		}
+	})
+	s.stateVersionForPreemption++
+	return nil
+}
+
+// RemoveCompositePodGroup removes a composite pod group object from the snapshot,
+// unlinking it from its parent composite pod group if present.
+func (s *ClusterSnapshot) RemoveCompositePodGroup(ctx context.Context, cpg *schedulingv1alpha3.CompositePodGroup) error {
+	if cpg == nil {
+		return fmt.Errorf("composite pod group is nil")
+	}
+	removedCPG, err := s.removeCompositePodGroup(cpg)
+	if err != nil {
+		return err
+	}
+	logger := klog.FromContext(ctx)
+	s.undoLog.registerOperation(func() {
+		if err := s.addCompositePodGroup(removedCPG); err != nil {
+			logger.Error(err, "failed to restore composite pod group during state revert", "compositePodGroup", klog.KObj(removedCPG))
+		}
+	})
+	s.stateVersionForPreemption++
+	return nil
+}
+
+// UPSTREAM-DIFF: Upstream kubernetes PR #142177 (https://github.com/kubernetes/kubernetes/pull/142177)
+// adds AddGenericPodGroup and RemoveGenericPodGroup directly to cache.Snapshot.
+//
+// Migration Plan:
+// When go.mod updates k8s.io/kubernetes to a version that includes PR #142177:
+// 1. Delete all reflection helper functions below:
+//    - writableField
+//    - addPodGroup
+//    - removePodGroup
+//    - addCompositePodGroup
+//    - removeCompositePodGroup
+//    - addChildToParent
+//    - removeChildFromParent
+//    - getOrCreatePodGroupState
+//    - getOrCreateCompositePodGroupState
+//    - podGroupEmpty
+//    - compositePodGroupEmpty
+// 2. Change AddPodGroup and AddCompositePodGroup to call s.schedulerSnapshot.AddGenericPodGroup.
+//    Preserve DeepCopy() on input objects because AddGenericPodGroup does not copy the passed object.
+// 3. Change RemovePodGroup and RemoveCompositePodGroup to look up the existing object in the
+//    snapshot first, pass that existing object to s.schedulerSnapshot.RemoveGenericPodGroup,
+//    and store existing.DeepCopy() in the undo log.
+// 4. Keep the public ClusterSnapshot methods unchanged so callers do not break.
+
+func writableField(v reflect.Value, name string) reflect.Value {
+	f := v.FieldByName(name)
+	return reflect.NewAt(f.Type(), f.Addr().UnsafePointer()).Elem()
+}
+
+func (s *ClusterSnapshot) addPodGroup(pg *schedulingv1beta1.PodGroup) error {
+	key := fwk.PodGroupKey(pg.Namespace, pg.Name)
+	rv := reflect.ValueOf(s.schedulerSnapshot).Elem()
+
+	pgs := s.getOrCreatePodGroupState(rv, key)
+	pgField := writableField(pgs.Elem(), "podGroup")
+	if !pgField.IsNil() {
+		return fmt.Errorf("pod group %s already exists in snapshot", key)
+	}
+	pgField.Set(reflect.ValueOf(pg))
+
+	s.addChildToParent(rv, key, pg.Namespace, pg.Spec.ParentCompositePodGroupName)
+	return nil
+}
+
+func (s *ClusterSnapshot) removePodGroup(pg *schedulingv1beta1.PodGroup) (*schedulingv1beta1.PodGroup, error) {
+	key := fwk.PodGroupKey(pg.Namespace, pg.Name)
+	rv := reflect.ValueOf(s.schedulerSnapshot).Elem()
+	pgsMap := writableField(rv, "podGroupStates")
+	keyVal := reflect.ValueOf(key)
+
+	pgs := pgsMap.MapIndex(keyVal)
+	if !pgs.IsValid() || pgs.Elem().FieldByName("podGroup").IsNil() {
+		return nil, fmt.Errorf("pod group %s not found in snapshot", key)
+	}
+	existingPG := writableField(pgs.Elem(), "podGroup").Interface().(*schedulingv1beta1.PodGroup)
+	writableField(pgs.Elem(), "podGroup").SetZero()
+	if podGroupEmpty(pgs) {
+		pgsMap.SetMapIndex(keyVal, reflect.Value{})
+	}
+
+	s.removeChildFromParent(rv, key, existingPG.Namespace, existingPG.Spec.ParentCompositePodGroupName)
+	return existingPG.DeepCopy(), nil
+}
+
+func (s *ClusterSnapshot) addCompositePodGroup(cpg *schedulingv1alpha3.CompositePodGroup) error {
+	key := fwk.CompositePodGroupKey(cpg.Namespace, cpg.Name)
+	rv := reflect.ValueOf(s.schedulerSnapshot).Elem()
+
+	cpgs := s.getOrCreateCompositePodGroupState(rv, key)
+	cpgField := writableField(cpgs.Elem(), "compositePodGroup")
+	if !cpgField.IsNil() {
+		return fmt.Errorf("composite pod group %s already exists in snapshot", key)
+	}
+	cpgField.Set(reflect.ValueOf(cpg))
+
+	s.addChildToParent(rv, key, cpg.Namespace, cpg.Spec.ParentCompositePodGroupName)
+	return nil
+}
+
+func (s *ClusterSnapshot) removeCompositePodGroup(cpg *schedulingv1alpha3.CompositePodGroup) (*schedulingv1alpha3.CompositePodGroup, error) {
+	key := fwk.CompositePodGroupKey(cpg.Namespace, cpg.Name)
+	rv := reflect.ValueOf(s.schedulerSnapshot).Elem()
+	cpgsMap := writableField(rv, "compositePodGroupStates")
+	keyVal := reflect.ValueOf(key)
+
+	cpgs := cpgsMap.MapIndex(keyVal)
+	if !cpgs.IsValid() || cpgs.Elem().FieldByName("compositePodGroup").IsNil() {
+		return nil, fmt.Errorf("composite pod group %s not found in snapshot", key)
+	}
+	existingCPG := writableField(cpgs.Elem(), "compositePodGroup").Interface().(*schedulingv1alpha3.CompositePodGroup)
+	writableField(cpgs.Elem(), "compositePodGroup").SetZero()
+	if compositePodGroupEmpty(cpgs) {
+		cpgsMap.SetMapIndex(keyVal, reflect.Value{})
+	}
+
+	s.removeChildFromParent(rv, key, existingCPG.Namespace, existingCPG.Spec.ParentCompositePodGroupName)
+	return existingCPG.DeepCopy(), nil
+}
+
+func (s *ClusterSnapshot) addChildToParent(rv reflect.Value, childKey fwk.EntityKey, namespace string, parentName *string) {
+	if !rv.FieldByName("compositePodGroupEnabled").Bool() || parentName == nil || *parentName == "" {
+		return
+	}
+	parentKey := fwk.CompositePodGroupKey(namespace, *parentName)
+	parent := s.getOrCreateCompositePodGroupState(rv, parentKey)
+	children := writableField(parent.Elem(), "children").Interface().(sets.Set[fwk.EntityKey])
+	children.Insert(childKey)
+}
+
+func (s *ClusterSnapshot) removeChildFromParent(rv reflect.Value, childKey fwk.EntityKey, namespace string, parentName *string) {
+	if !rv.FieldByName("compositePodGroupEnabled").Bool() || parentName == nil || *parentName == "" {
+		return
+	}
+	parentKey := fwk.CompositePodGroupKey(namespace, *parentName)
+	cpgsMap := writableField(rv, "compositePodGroupStates")
+	parentKeyVal := reflect.ValueOf(parentKey)
+	if parent := cpgsMap.MapIndex(parentKeyVal); parent.IsValid() {
+		children := writableField(parent.Elem(), "children").Interface().(sets.Set[fwk.EntityKey])
+		children.Delete(childKey)
+		if compositePodGroupEmpty(parent) {
+			cpgsMap.SetMapIndex(parentKeyVal, reflect.Value{})
+		}
+	}
+}
+
+func (s *ClusterSnapshot) getOrCreatePodGroupState(rv reflect.Value, key fwk.EntityKey) reflect.Value {
+	pgsMap := writableField(rv, "podGroupStates")
+	if pgsMap.IsNil() {
+		pgsMap.Set(reflect.MakeMap(pgsMap.Type()))
+	}
+	keyVal := reflect.ValueOf(key)
+	pgs := pgsMap.MapIndex(keyVal)
+	if !pgs.IsValid() {
+		pgs = reflect.New(pgsMap.Type().Elem().Elem())
+		for _, field := range []string{"allPods", "unscheduledPods", "assumedPods", "assignedPods"} {
+			f := writableField(pgs.Elem(), field)
+			f.Set(reflect.MakeMap(f.Type()))
+		}
+		pgsMap.SetMapIndex(keyVal, pgs)
+	}
+	return pgs
+}
+
+func (s *ClusterSnapshot) getOrCreateCompositePodGroupState(rv reflect.Value, key fwk.EntityKey) reflect.Value {
+	cpgsMap := writableField(rv, "compositePodGroupStates")
+	if cpgsMap.IsNil() {
+		cpgsMap.Set(reflect.MakeMap(cpgsMap.Type()))
+	}
+	keyVal := reflect.ValueOf(key)
+	cpgs := cpgsMap.MapIndex(keyVal)
+	if !cpgs.IsValid() {
+		cpgs = reflect.New(cpgsMap.Type().Elem().Elem())
+		writableField(cpgs.Elem(), "children").Set(reflect.ValueOf(sets.New[fwk.EntityKey]()))
+		cpgsMap.SetMapIndex(keyVal, cpgs)
+	}
+	return cpgs
+}
+
+func podGroupEmpty(pgs reflect.Value) bool {
+	return pgs.Elem().FieldByName("podGroup").IsNil() &&
+		pgs.Elem().FieldByName("allPods").Len() == 0
+}
+
+func compositePodGroupEmpty(cpgs reflect.Value) bool {
+	return cpgs.Elem().FieldByName("compositePodGroup").IsNil() &&
+		cpgs.Elem().FieldByName("children").Len() == 0
 }

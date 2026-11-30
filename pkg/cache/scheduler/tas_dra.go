@@ -43,14 +43,38 @@ type podRequests struct {
 	delegation *DRADelegation
 }
 
-// forLeaf is the request to count against leaf. A leaf publishing the delegated resources
-// supplies them itself, so they are counted rather than left to the device check. Domains
-// above the leaf have no node to ask and keep the delegated request.
+// forLeaf is the request to count against leaf. A leaf publishing a delegated resource
+// supplies it itself, so it is counted rather than left to the device check. Domains above
+// the leaf have no node to ask and keep the delegated request.
 func (p podRequests) forLeaf(leaf *leafDomain) resources.Requests {
-	if p.delegation == nil || !leaf.advertisesAll(p.delegation.Resources) {
-		return p.requests
+	return requestsForLeaf(leaf, p.requests, p.delegation)
+}
+
+// requestsForLeaf is the choice forLeaf describes, shared with RequestsForDomain so that
+// what TAS records on a leaf is what it counted there. leaf is nil above the leaf level.
+// It is made per resource, as kube-scheduler does: a leaf can publish one delegated
+// resource through a device plugin and leave another to DRA devices.
+func requestsForLeaf(leaf *leafDomain, requests resources.Requests, delegation *DRADelegation) resources.Requests {
+	if delegation == nil || leaf == nil {
+		return requests
 	}
-	return p.delegation.Undelegated
+	var published []corev1.ResourceName
+	for _, name := range delegation.Resources {
+		if leaf.advertises(name) {
+			published = append(published, name)
+		}
+	}
+	switch len(published) {
+	case 0:
+		return requests
+	case len(delegation.Resources):
+		return delegation.Undelegated
+	}
+	forLeaf := requests.Clone()
+	for _, name := range published {
+		forLeaf.Set(name, delegation.Undelegated.ResourceValue(name))
+	}
+	return forLeaf
 }
 
 // newPodRequests is what a single Pod of the PodSet asks for, its own Pod count included.
@@ -69,9 +93,11 @@ func newPodRequests(podSetRequests TASPodSetRequests) podRequests {
 	return p
 }
 
-// DomainAdvertises reports whether the domain's nodes publish every one of the resources.
-// A domain above the leaf level answers false, leaving them to the device check.
-func (s *TASFlavorSnapshot) DomainAdvertises(domainID utiltas.TopologyDomainID, names []corev1.ResourceName) bool {
-	leaf := s.leaves[domainID]
-	return leaf != nil && leaf.advertisesAll(names)
+// RequestsForDomain is the single-Pod request to record against domainID, chosen the way
+// forLeaf counts it, so a leaf that supplied the delegated resources is charged for them.
+func (s *TASFlavorSnapshot) RequestsForDomain(domainID utiltas.TopologyDomainID, requests resources.Requests, delegation *DRADelegation) resources.Requests {
+	if !features.Enabled(features.KueueDRADeviceFeasibility) {
+		return requests
+	}
+	return requestsForLeaf(s.leaves[domainID], requests, delegation)
 }

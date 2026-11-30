@@ -17,7 +17,6 @@ limitations under the License.
 package integration
 
 import (
-	"strconv"
 	"time"
 
 	"github.com/onsi/ginkgo/v2"
@@ -28,9 +27,8 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	kueue "sigs.k8s.io/kueue/apis/kueue/v1beta2"
-	"sigs.k8s.io/kueue/cmd/experimental/kueue-priority-booster/pkg/constants"
 	utiltestingapi "sigs.k8s.io/kueue/pkg/util/testing/v1beta2"
-	"sigs.k8s.io/kueue/test/util"
+	"sigs.k8s.io/kueue/test/util/behavioral"
 )
 
 var _ = ginkgo.Describe("PriorityBoostReconciler envtest", ginkgo.Serial, ginkgo.Ordered, func() {
@@ -53,7 +51,7 @@ var _ = ginkgo.Describe("PriorityBoostReconciler envtest", ginkgo.Serial, ginkgo
 
 	ginkgo.AfterEach(func() {
 		if ns != nil {
-			gomega.Expect(util.DeleteNamespace(ctx, k8sClient, ns)).To(gomega.Succeed())
+			gomega.Expect(behavioral.DeleteNamespace(ctx, k8sClient, ns)).To(gomega.Succeed())
 			ns = nil
 		}
 	})
@@ -72,7 +70,7 @@ var _ = ginkgo.Describe("PriorityBoostReconciler envtest", ginkgo.Serial, ginkgo
 		apimeta.SetStatusCondition(&wl.Status.Conditions, admitted)
 	}
 
-	ginkgo.It("does not set boost annotation during time-sharing window", func() {
+	ginkgo.It("does not set the boost during time-sharing window", func() {
 		wl := utiltestingapi.MakeWorkload("wl-in-window", ns.Name).
 			Request(corev1.ResourceCPU, "1").
 			Obj()
@@ -82,17 +80,16 @@ var _ = ginkgo.Describe("PriorityBoostReconciler envtest", ginkgo.Serial, ginkgo
 			g.Expect(k8sClient.Get(ctx, admittedWorkloadKey(wl.Name), wl)).To(gomega.Succeed())
 			setAdmittedCondition(wl, metav1.NewTime(time.Now().Add(-5*time.Second)))
 			g.Expect(k8sClient.Status().Update(ctx, wl)).To(gomega.Succeed())
-		}, util.Timeout, util.Interval).Should(gomega.Succeed())
+		}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
 
 		gomega.Consistently(func(g gomega.Gomega) {
 			var got kueue.Workload
 			g.Expect(k8sClient.Get(ctx, admittedWorkloadKey("wl-in-window"), &got)).To(gomega.Succeed())
-			_, has := got.Annotations[constants.PriorityBoostAnnotationKey]
-			g.Expect(has).To(gomega.BeFalse())
-		}, util.ConsistentDuration, util.ShortInterval).Should(gomega.Succeed())
+			g.Expect(got.Spec.PriorityBoost).To(gomega.BeNil())
+		}, behavioral.ConsistentDuration, behavioral.ShortInterval).Should(gomega.Succeed())
 	})
 
-	ginkgo.It("sets negative boost annotation after time-sharing window", func() {
+	ginkgo.It("sets a negative boost after time-sharing window", func() {
 		wl := utiltestingapi.MakeWorkload("wl-post-window", ns.Name).
 			Request(corev1.ResourceCPU, "1").
 			Obj()
@@ -102,15 +99,12 @@ var _ = ginkgo.Describe("PriorityBoostReconciler envtest", ginkgo.Serial, ginkgo
 			g.Expect(k8sClient.Get(ctx, admittedWorkloadKey(wl.Name), wl)).To(gomega.Succeed())
 			setAdmittedCondition(wl, metav1.NewTime(time.Now().Add(-integrationTimeSharingWindow-10*time.Second)))
 			g.Expect(k8sClient.Status().Update(ctx, wl)).To(gomega.Succeed())
-		}, util.Timeout, util.Interval).Should(gomega.Succeed())
+		}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
 
 		gomega.Eventually(func(g gomega.Gomega) {
 			var got kueue.Workload
 			g.Expect(k8sClient.Get(ctx, admittedWorkloadKey("wl-post-window"), &got)).To(gomega.Succeed())
-			val, ok := got.Annotations[constants.PriorityBoostAnnotationKey]
-			g.Expect(ok).To(gomega.BeTrue())
-			want := strconv.FormatInt(-int64(integrationNegativeBoost), 10)
-			g.Expect(val).To(gomega.Equal(want))
-		}, util.Timeout, util.Interval).Should(gomega.Succeed())
+			g.Expect(got.Spec.PriorityBoost).To(gomega.HaveValue(gomega.Equal(-integrationNegativeBoost)))
+		}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
 	})
 })

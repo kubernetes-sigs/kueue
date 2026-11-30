@@ -23,24 +23,31 @@ import (
 
 	"github.com/google/go-cmp/cmp"
 	"github.com/google/go-cmp/cmp/cmpopts"
+	"github.com/prometheus/client_golang/prometheus"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	apimeta "k8s.io/apimachinery/pkg/api/meta"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
+	testingclock "k8s.io/utils/clock/testing"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
+	"sigs.k8s.io/controller-runtime/pkg/event"
 
+	configapi "sigs.k8s.io/kueue/apis/config/v1beta2"
 	kueue "sigs.k8s.io/kueue/apis/kueue/v1beta2"
 	qcache "sigs.k8s.io/kueue/pkg/cache/queue"
 	schdcache "sigs.k8s.io/kueue/pkg/cache/scheduler"
+	"sigs.k8s.io/kueue/pkg/controller/core/indexer"
+	"sigs.k8s.io/kueue/pkg/features"
 	"sigs.k8s.io/kueue/pkg/metrics"
 	preemptexpectations "sigs.k8s.io/kueue/pkg/scheduler/preemption/expectations"
 	"sigs.k8s.io/kueue/pkg/util/roletracker"
 	utiltesting "sigs.k8s.io/kueue/pkg/util/testing"
 	testingmetrics "sigs.k8s.io/kueue/pkg/util/testing/metrics"
 	utiltestingapi "sigs.k8s.io/kueue/pkg/util/testing/v1beta2"
+	"sigs.k8s.io/kueue/pkg/workload"
 )
 
 // TestUpdateCqStatusIfChanged verifies the recomputed ClusterQueue status and that the status is
@@ -270,13 +277,14 @@ func TestUpdateCqStatusIfChanged(t *testing.T) {
 				logName:  "clusterqueue-reconciler",
 				cache:    cqCache,
 				qManager: qManager,
+				clock:    testingclock.NewFakeClock(time.Now()),
 			}
 			if tc.newWl != nil {
 				if err := r.qManager.AddOrUpdateWorkload(ctx, log, tc.newWl); err != nil {
 					t.Fatalf("Failed to add or update workload : %v", err)
 				}
 			}
-			gotError := r.updateCqStatusIfChanged(ctx, cq, tc.newConditionStatus, tc.newReason, tc.newMessage)
+			_, gotError := r.updateCqStatusIfChanged(ctx, cq, tc.newConditionStatus, tc.newReason, tc.newMessage)
 			if diff := cmp.Diff(tc.wantError, gotError, cmpopts.EquateErrors()); len(diff) != 0 {
 				t.Errorf("Unexpected error (-want/+got):\n%s", diff)
 			}
@@ -351,6 +359,7 @@ func TestClusterQueueReconcile(t *testing.T) {
 				logName:  "clusterqueue-reconciler",
 				cache:    cqCache,
 				qManager: qManager,
+				clock:    testingclock.NewFakeClock(time.Now()),
 			}
 
 			if err := cl.Delete(ctx, cq); err != nil {
@@ -396,19 +405,137 @@ func TestClusterQueueReconcile(t *testing.T) {
 	}
 }
 
+// The ClusterQueue controller owns the EffectiveQuotaActive condition and
+// requeues the ClusterQueue for expirationTime while the effective quota is active.
+func TestClusterQueueReconcileEffectiveQuotaActive(t *testing.T) {
+	// The fake client stores timestamps with second precision.
+	now := time.Now().Truncate(time.Second)
+
+	cq := utiltestingapi.MakeClusterQueue("cq").
+		Generation(1).
+		ResourceGroup(*utiltestingapi.MakeFlavorQuotas("default").Resource(corev1.ResourceCPU, "5").Obj())
+	effectiveQuotas := utiltestingapi.MakeEffectiveQuotaStatus().
+		ResourceGroups(utiltestingapi.ResourceGroup(
+			*utiltestingapi.MakeFlavorQuotas("default").Resource(corev1.ResourceCPU, "10").Obj(),
+		))
+
+	cases := map[string]struct {
+		disableFeatureGate bool
+		clusterQueue       *kueue.ClusterQueue
+		wantCondition      *metav1.Condition
+		wantRequeueAfter   time.Duration
+	}{
+		"expirationTime in the future: Issued and requeued for expirationTime": {
+			clusterQueue: cq.Clone().EffectiveQuotaStatus(effectiveQuotas.Clone().ExpirationTime(now.Add(4 * time.Minute)).Obj()).Obj(),
+			wantCondition: &metav1.Condition{
+				Type:               kueue.EffectiveQuotaActive,
+				Status:             metav1.ConditionTrue,
+				Reason:             kueue.EffectiveQuotaActiveReasonIssued,
+				Message:            "status.effectiveQuotas.expirationTime has not passed",
+				ObservedGeneration: 1,
+			},
+			wantRequeueAfter: 4 * time.Minute,
+		},
+		"expirationTime passed: Expired": {
+			clusterQueue: cq.Clone().EffectiveQuotaStatus(effectiveQuotas.Clone().ExpirationTime(now.Add(-time.Second)).Obj()).Obj(),
+			wantCondition: &metav1.Condition{
+				Type:               kueue.EffectiveQuotaActive,
+				Status:             metav1.ConditionFalse,
+				Reason:             kueue.EffectiveQuotaActiveReasonExpired,
+				Message:            "status.effectiveQuotas.expirationTime has passed",
+				ObservedGeneration: 1,
+			},
+		},
+		"Issued when expirationTime is cleared": {
+			clusterQueue: cq.Clone().
+				EffectiveQuotaStatus(effectiveQuotas.Clone().Obj()).
+				Condition(kueue.EffectiveQuotaActive, metav1.ConditionFalse, kueue.EffectiveQuotaActiveReasonExpired, "").
+				Obj(),
+			wantCondition: &metav1.Condition{
+				Type:               kueue.EffectiveQuotaActive,
+				Status:             metav1.ConditionTrue,
+				Reason:             kueue.EffectiveQuotaActiveReasonIssued,
+				Message:            "status.effectiveQuotas.expirationTime is not set",
+				ObservedGeneration: 1,
+			},
+		},
+		"condition removed when effectiveQuotas is cleared": {
+			clusterQueue: cq.Clone().
+				Condition(kueue.EffectiveQuotaActive, metav1.ConditionFalse, kueue.EffectiveQuotaActiveReasonExpired, "").
+				Obj(),
+		},
+		"condition removed when the feature gate is disabled": {
+			disableFeatureGate: true,
+			clusterQueue: cq.Clone().
+				EffectiveQuotaStatus(effectiveQuotas.Clone().ExpirationTime(now.Add(-time.Second)).Obj()).
+				Condition(kueue.EffectiveQuotaActive, metav1.ConditionFalse, kueue.EffectiveQuotaActiveReasonExpired, "").
+				Obj(),
+		},
+	}
+
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			features.SetFeatureGateDuringTest(t, features.DynamicQuotaOrchestration, !tc.disableFeatureGate)
+			ctx, _ := utiltesting.ContextWithLog(t)
+
+			cl := utiltesting.NewClientBuilder().WithObjects(tc.clusterQueue).WithStatusSubresource(tc.clusterQueue).Build()
+			cqCache := schdcache.New(cl)
+			qManager := qcache.NewManagerForUnitTests(cl, cqCache)
+			if err := cqCache.AddClusterQueue(ctx, tc.clusterQueue); err != nil {
+				t.Fatalf("Inserting clusterQueue in cache: %v", err)
+			}
+			if err := qManager.AddClusterQueue(ctx, tc.clusterQueue); err != nil {
+				t.Fatalf("Inserting clusterQueue in manager: %v", err)
+			}
+			r := NewClusterQueueReconciler(cl, qManager, cqCache)
+			r.clock = testingclock.NewFakeClock(now)
+
+			result, err := r.Reconcile(ctx, ctrl.Request{Name: tc.clusterQueue.Name})
+			if err != nil {
+				t.Fatalf("Reconcile failed: %v", err)
+			}
+			if result.RequeueAfter != tc.wantRequeueAfter {
+				t.Errorf("RequeueAfter = %v, want %v", result.RequeueAfter, tc.wantRequeueAfter)
+			}
+
+			got := &kueue.ClusterQueue{}
+			if err := cl.Get(ctx, types.NamespacedName{Name: tc.clusterQueue.Name}, got); err != nil {
+				t.Fatalf("Failed to get ClusterQueue: %v", err)
+			}
+			gotCondition := apimeta.FindStatusCondition(got.Status.Conditions, kueue.EffectiveQuotaActive)
+			if diff := cmp.Diff(tc.wantCondition, gotCondition, cmpopts.IgnoreFields(metav1.Condition{}, "LastTransitionTime")); diff != "" {
+				t.Errorf("Unexpected EffectiveQuotaActive condition (-want,+got):\n%s", diff)
+			}
+		})
+	}
+}
+
 type cqMetrics struct {
-	NominalDPs   []testingmetrics.MetricDataPoint
-	BorrowingDPs []testingmetrics.MetricDataPoint
-	LendingDPs   []testingmetrics.MetricDataPoint
-	UsageDPs     []testingmetrics.MetricDataPoint
+	NominalDPs       []testingmetrics.MetricDataPoint
+	BorrowingDPs     []testingmetrics.MetricDataPoint
+	LendingDPs       []testingmetrics.MetricDataPoint
+	UsageDPs         []testingmetrics.MetricDataPoint
+	WeightedShareDPs []testingmetrics.MetricDataPoint
 }
 
 func allMetricsForQueue(name string) cqMetrics {
 	return cqMetrics{
-		NominalDPs:   testingmetrics.CollectFilteredGaugeVec(metrics.ClusterQueueResourceNominalQuota, map[string]string{"cluster_queue": name}),
-		BorrowingDPs: testingmetrics.CollectFilteredGaugeVec(metrics.ClusterQueueResourceBorrowingLimit, map[string]string{"cluster_queue": name}),
-		LendingDPs:   testingmetrics.CollectFilteredGaugeVec(metrics.ClusterQueueResourceLendingLimit, map[string]string{"cluster_queue": name}),
-		UsageDPs:     testingmetrics.CollectFilteredGaugeVec(metrics.ClusterQueueResourceReservations, map[string]string{"cluster_queue": name}),
+		NominalDPs:       testingmetrics.CollectFilteredGaugeVec(metrics.ClusterQueueResourceNominalQuota, map[string]string{"cluster_queue": name}),
+		BorrowingDPs:     testingmetrics.CollectFilteredGaugeVec(metrics.ClusterQueueResourceBorrowingLimit, map[string]string{"cluster_queue": name}),
+		LendingDPs:       testingmetrics.CollectFilteredGaugeVec(metrics.ClusterQueueResourceLendingLimit, map[string]string{"cluster_queue": name}),
+		UsageDPs:         testingmetrics.CollectFilteredGaugeVec(metrics.ClusterQueueResourceReservations, map[string]string{"cluster_queue": name}),
+		WeightedShareDPs: testingmetrics.CollectFilteredGaugeVec(metrics.ClusterQueueWeightedShare, map[string]string{"cluster_queue": name}),
+	}
+}
+
+func weightedShareDataPoint(cohort, name string, v float64) testingmetrics.MetricDataPoint {
+	return testingmetrics.MetricDataPoint{
+		Labels: map[string]string{
+			"cohort":        cohort,
+			"cluster_queue": name,
+			"replica_role":  roletracker.RoleStandalone,
+		},
+		Value: v,
 	}
 }
 
@@ -484,6 +611,7 @@ func TestRecordResourceMetrics(t *testing.T) {
 
 	testCases := map[string]struct {
 		queue              *kueue.ClusterQueue
+		fairSharing        bool
 		wantMetrics        cqMetrics
 		updatedQueue       *kueue.ClusterQueue
 		wantUpdatedMetrics cqMetrics
@@ -545,7 +673,8 @@ func TestRecordResourceMetrics(t *testing.T) {
 			},
 		},
 		"change-cohort": {
-			queue: baseQueue.DeepCopy(),
+			queue:       baseQueue.DeepCopy(),
+			fairSharing: true,
 			wantMetrics: cqMetrics{
 				NominalDPs: []testingmetrics.MetricDataPoint{
 					resourceDataPoint("cohort", "name", "flavor", string(corev1.ResourceCPU), 1),
@@ -558,6 +687,9 @@ func TestRecordResourceMetrics(t *testing.T) {
 				},
 				UsageDPs: []testingmetrics.MetricDataPoint{
 					resourceDataPoint("cohort", "name", "flavor", string(corev1.ResourceCPU), 2),
+				},
+				WeightedShareDPs: []testingmetrics.MetricDataPoint{
+					weightedShareDataPoint("cohort", "name", 1000),
 				},
 			},
 			updatedQueue: func() *kueue.ClusterQueue {
@@ -577,6 +709,9 @@ func TestRecordResourceMetrics(t *testing.T) {
 				},
 				UsageDPs: []testingmetrics.MetricDataPoint{
 					resourceDataPoint("cohort2", "name", "flavor", string(corev1.ResourceCPU), 2),
+				},
+				WeightedShareDPs: []testingmetrics.MetricDataPoint{
+					weightedShareDataPoint("cohort2", "name", 1000),
 				},
 			},
 		},
@@ -702,7 +837,7 @@ func TestRecordResourceMetrics(t *testing.T) {
 			ctx, log := utiltesting.ContextWithLog(t)
 
 			cl := utiltesting.NewClientBuilder().Build()
-			cqCache := schdcache.New(cl)
+			cqCache := schdcache.New(cl, schdcache.WithFairSharing(tc.fairSharing))
 			r := &ClusterQueueReconciler{cache: cqCache}
 			err := cqCache.AddClusterQueue(ctx, tc.queue)
 			if err != nil {
@@ -733,8 +868,405 @@ func TestRecordResourceMetrics(t *testing.T) {
 
 			metrics.ClearClusterQueueResourceMetrics(tc.queue.Name)
 			endMetrics := allMetricsForQueue(tc.queue.Name)
-			if len(endMetrics.NominalDPs) != 0 || len(endMetrics.BorrowingDPs) != 0 || len(endMetrics.UsageDPs) != 0 {
+			if len(endMetrics.NominalDPs) != 0 || len(endMetrics.BorrowingDPs) != 0 || len(endMetrics.UsageDPs) != 0 || len(endMetrics.WeightedShareDPs) != 0 {
 				t.Errorf("Unexpected metrics after cleanup:\n%v", endMetrics)
+			}
+		})
+	}
+}
+
+func TestClusterQueueDeleteCohortSubtreeMetrics(t *testing.T) {
+	testCases := map[string]struct {
+		cohorts            []*kueue.Cohort
+		clusterQueues      []*kueue.ClusterQueue
+		workload           *kueue.Workload
+		deleteClusterQueue string
+		wantQuota          map[string]float64
+		wantReservations   map[string]float64
+	}{
+		"last ClusterQueue in the cohort": {
+			clusterQueues: []*kueue.ClusterQueue{
+				utiltestingapi.MakeClusterQueue("cq-a").
+					Cohort("team").
+					ResourceGroup(*utiltestingapi.MakeFlavorQuotas("default").Resource(corev1.ResourceCPU, "10").Obj()).
+					Obj(),
+			},
+			workload: workloadForReservation("cq-a", []kueue.FlavorUsage{{
+				Name:      "default",
+				Resources: []kueue.ResourceUsage{{Name: corev1.ResourceCPU, Total: resource.MustParse("2")}},
+			}}),
+			deleteClusterQueue: "cq-a",
+		},
+		"another ClusterQueue remains in the cohort": {
+			clusterQueues: []*kueue.ClusterQueue{
+				utiltestingapi.MakeClusterQueue("cq-a").
+					Cohort("team").
+					ResourceGroup(*utiltestingapi.MakeFlavorQuotas("default").Resource(corev1.ResourceCPU, "10").Obj()).
+					Obj(),
+				utiltestingapi.MakeClusterQueue("cq-b").
+					Cohort("team").
+					ResourceGroup(*utiltestingapi.MakeFlavorQuotas("default").Resource(corev1.ResourceCPU, "6").Obj()).
+					Obj(),
+			},
+			workload: workloadForReservation("cq-b", []kueue.FlavorUsage{{
+				Name:      "default",
+				Resources: []kueue.ResourceUsage{{Name: corev1.ResourceCPU, Total: resource.MustParse("2")}},
+			}}),
+			deleteClusterQueue: "cq-a",
+			wantQuota:          map[string]float64{"team": 6},
+			wantReservations:   map[string]float64{"team": 2},
+		},
+		"a child cohort remains under the cohort": {
+			cohorts: []*kueue.Cohort{
+				utiltestingapi.MakeCohort("team").Parent("org").Obj(),
+			},
+			clusterQueues: []*kueue.ClusterQueue{
+				utiltestingapi.MakeClusterQueue("cq-a").
+					Cohort("org").
+					ResourceGroup(*utiltestingapi.MakeFlavorQuotas("default").Resource(corev1.ResourceCPU, "10").Obj()).
+					Obj(),
+				utiltestingapi.MakeClusterQueue("cq-b").
+					Cohort("team").
+					ResourceGroup(*utiltestingapi.MakeFlavorQuotas("default").Resource(corev1.ResourceCPU, "6").Obj()).
+					Obj(),
+			},
+			workload: workloadForReservation("cq-b", []kueue.FlavorUsage{{
+				Name:      "default",
+				Resources: []kueue.ResourceUsage{{Name: corev1.ResourceCPU, Total: resource.MustParse("2")}},
+			}}),
+			deleteClusterQueue: "cq-a",
+			wantQuota:          map[string]float64{"org": 6, "team": 6},
+			wantReservations:   map[string]float64{"org": 2, "team": 2},
+		},
+	}
+
+	for name, tc := range testCases {
+		t.Run(name, func(t *testing.T) {
+			ctx, log := utiltesting.ContextWithLog(t)
+			t.Cleanup(func() {
+				metrics.ClearCohortMetrics("org")
+				metrics.ClearCohortMetrics("team")
+			})
+
+			cl := utiltesting.NewClientBuilder().Build()
+			cqCache := schdcache.New(cl)
+			qManager := qcache.NewManagerForUnitTests(cl, cqCache)
+			r := NewClusterQueueReconciler(cl, qManager, cqCache)
+
+			for _, cohort := range tc.cohorts {
+				if err := cqCache.AddOrUpdateCohort(cohort); err != nil {
+					t.Fatalf("Adding cohort to cache: %v", err)
+				}
+				qManager.AddOrUpdateCohort(ctx, cohort)
+			}
+			var deleted *kueue.ClusterQueue
+			for _, cq := range tc.clusterQueues {
+				r.Create(event.TypedCreateEvent[*kueue.ClusterQueue]{Object: cq})
+				if cq.Name == tc.deleteClusterQueue {
+					deleted = cq
+				}
+			}
+			cqCache.AddOrUpdateWorkload(ctx, log, tc.workload)
+			// Mirror the per-ClusterQueue Reconcile, which records the metrics of its cohort.
+			for _, cq := range tc.clusterQueues {
+				cqCache.RecordCohortMetrics(log, cq.Spec.CohortName)
+			}
+
+			r.Delete(event.TypedDeleteEvent[*kueue.ClusterQueue]{Object: deleted})
+
+			gotQuota := make(map[string]float64)
+			for _, dp := range testingmetrics.CollectFilteredGaugeVec(metrics.CohortSubtreeQuota, map[string]string{"flavor": "default"}) {
+				gotQuota[dp.Labels["cohort"]] = dp.Value
+			}
+			if diff := cmp.Diff(tc.wantQuota, gotQuota, cmpopts.EquateEmpty()); diff != "" {
+				t.Errorf("Unexpected cohort subtree quota (-want,+got):\n%s", diff)
+			}
+			gotReservations := make(map[string]float64)
+			for _, dp := range testingmetrics.CollectFilteredGaugeVec(metrics.CohortSubtreeResourceReservations, map[string]string{"flavor": "default"}) {
+				gotReservations[dp.Labels["cohort"]] = dp.Value
+			}
+			if diff := cmp.Diff(tc.wantReservations, gotReservations, cmpopts.EquateEmpty()); diff != "" {
+				t.Errorf("Unexpected cohort subtree resource reservations (-want,+got):\n%s", diff)
+			}
+		})
+	}
+}
+
+func TestClusterQueueCustomLabelUpdateMetricRefresh(t *testing.T) {
+	unbounded := []configapi.ControllerMetricsCustomLabel{
+		utiltestingapi.MakeCustomLabel("team_cq").SourceLabelKey("team").SourceKind(configapi.SourceKindClusterQueue).Obj(),
+	}
+	bounded := []configapi.ControllerMetricsCustomLabel{
+		utiltestingapi.MakeCustomLabel("team_cq").SourceLabelKey("team").SourceKind(configapi.SourceKindClusterQueue).TrackedValues("alpha", "beta").Obj(),
+	}
+	mixed := []configapi.ControllerMetricsCustomLabel{
+		utiltestingapi.MakeCustomLabel("team_cq").SourceLabelKey("team").SourceKind(configapi.SourceKindClusterQueue).TrackedValues("alpha", "beta").Obj(),
+		utiltestingapi.MakeCustomLabel("cost_cq").SourceLabelKey("cost").SourceKind(configapi.SourceKindClusterQueue).Obj(),
+	}
+
+	testCases := map[string]struct {
+		clConfig              []configapi.ControllerMetricsCustomLabel
+		reconcileBeforeUpdate bool
+		wantOldCountersKept   bool
+	}{
+		"unbounded labels, reconcile before update": {
+			clConfig:              unbounded,
+			reconcileBeforeUpdate: true,
+		},
+		"unbounded labels, update before reconcile": {
+			clConfig: unbounded,
+		},
+		"bounded labels, reconcile before update": {
+			clConfig:              bounded,
+			reconcileBeforeUpdate: true,
+			wantOldCountersKept:   true,
+		},
+		"bounded labels, update before reconcile": {
+			clConfig:            bounded,
+			wantOldCountersKept: true,
+		},
+		"mixed labels": {
+			clConfig: mixed,
+		},
+	}
+
+	for name, tc := range testCases {
+		t.Run(name, func(t *testing.T) {
+			ctx, log := utiltesting.ContextWithLog(t)
+			cLabels := metrics.NewCustomLabels(tc.clConfig)
+			t.Cleanup(func() {
+				metrics.InitMetricVectors(nil)
+			})
+
+			cq := utiltestingapi.MakeClusterQueue("cq").
+				Label("team", "alpha").
+				Obj()
+			updatedCQ := cq.DeepCopy()
+			updatedCQ.Labels["team"] = "beta"
+
+			cl := utiltesting.NewClientBuilder().
+				WithIndex(&corev1.LimitRange{}, indexer.LimitRangeHasContainerOrPodType, indexer.IndexLimitRangeHasContainerOrPodType).
+				WithObjects(updatedCQ).WithStatusSubresource(updatedCQ).Build()
+			cqCache := schdcache.New(cl, schdcache.WithCustomLabels(cLabels))
+			qManager := qcache.NewManagerForUnitTests(cl, cqCache,
+				qcache.WithCustomLabels(cLabels),
+				qcache.WithPreemptionExpectations(preemptexpectations.New()),
+			)
+			r := NewClusterQueueReconciler(cl, qManager, cqCache, WithClusterQueueCustomLabels(cLabels))
+
+			r.Create(event.TypedCreateEvent[*kueue.ClusterQueue]{Object: cq})
+			lq := utiltestingapi.MakeLocalQueue("lq", "default").ClusterQueue(cq.Name).Obj()
+			if err := qManager.AddLocalQueue(ctx, lq); err != nil {
+				t.Fatalf("Adding localQueue to manager: %v", err)
+			}
+			wl := utiltestingapi.MakeWorkload("wl", "default").Queue(kueue.LocalQueueName(lq.Name)).Obj()
+			if err := qManager.AddOrUpdateWorkload(ctx, log, wl); err != nil {
+				t.Fatalf("Adding workload to manager: %v", err)
+			}
+
+			// Verify initial metric with custom_team_cq=alpha
+			initialAlpha := testingmetrics.CollectFilteredGaugeVec(metrics.PendingWorkloads, map[string]string{
+				"cluster_queue":  cq.Name,
+				"custom_team_cq": "alpha",
+			})
+			if len(initialAlpha) == 0 {
+				t.Fatal("Expected pending workload metric with custom_team_cq=alpha")
+			}
+			cqRef := kueue.ClusterQueueReference(cq.Name)
+			metrics.AdmittedWorkload(cqRef, "", time.Second, cLabels.CQGet(cqRef), nil)
+			metrics.ReportMultiKueueWorkloadDispatched(cqRef, "worker1", nil)
+			metrics.ReportMultiKueueWorkloadAdmitted(cqRef, "worker1", nil)
+			metrics.ReportMultiKueueWorkloadEvicted(cqRef, "worker1", kueue.WorkloadEvictedByPreemption, nil)
+
+			req := ctrl.Request{Name: cq.Name}
+			updateEvt := event.TypedUpdateEvent[*kueue.ClusterQueue]{ObjectOld: cq, ObjectNew: updatedCQ}
+
+			if tc.reconcileBeforeUpdate {
+				if _, err := r.Reconcile(ctx, req); err != nil {
+					t.Fatalf("Reconcile error: %v", err)
+				}
+				if !r.Update(updateEvt) {
+					t.Fatal("Update returned false")
+				}
+			} else {
+				if !r.Update(updateEvt) {
+					t.Fatal("Update returned false")
+				}
+				if _, err := r.Reconcile(ctx, req); err != nil {
+					t.Fatalf("Reconcile error: %v", err)
+				}
+			}
+
+			// Stale alpha series must be cleaned up
+			gotAlpha := testingmetrics.CollectFilteredGaugeVec(metrics.PendingWorkloads, map[string]string{
+				"cluster_queue":  cq.Name,
+				"custom_team_cq": "alpha",
+			})
+			if len(gotAlpha) != 0 {
+				t.Errorf("Expected stale custom_team_cq=alpha series to be cleaned up, got %v", gotAlpha)
+			}
+
+			// New beta series must be present
+			gotBeta := testingmetrics.CollectFilteredGaugeVec(metrics.PendingWorkloads, map[string]string{
+				"cluster_queue":  cq.Name,
+				"custom_team_cq": "beta",
+			})
+			if len(gotBeta) == 0 {
+				t.Errorf("Expected custom_team_cq=beta series to be reported")
+			}
+
+			// Counters and histograms keep their old series only for bounded labels
+			alphaLabels := map[string]string{"cluster_queue": cq.Name, "custom_team_cq": "alpha"}
+			wantSeries := 0
+			if tc.wantOldCountersKept {
+				wantSeries = 1
+			}
+			if got := testingmetrics.CollectFilteredGaugeVec(metrics.AdmittedWorkloadsTotal, alphaLabels); len(got) != wantSeries {
+				t.Errorf("Unexpected admitted workloads counter with custom_team_cq=alpha: want %d series, got %v", wantSeries, got)
+			} else if len(got) == 1 && got[0].Value != 1 {
+				t.Errorf("Expected the kept admitted workloads counter with custom_team_cq=alpha to keep value 1, got %v", got)
+			}
+			if got := testingmetrics.CollectFilteredGaugeVec(metrics.AdmissionWaitTime, alphaLabels); len(got) != wantSeries {
+				t.Errorf("Unexpected admission wait time histogram with custom_team_cq=alpha: want %d series, got %v", wantSeries, got)
+			}
+
+			// MultiKueue counters carry no custom labels, so the label update must keep them.
+			multiKueueCounters := map[string]prometheus.Collector{
+				"workloads_dispatched_total": metrics.MultiKueueWorkloadsDispatchedTotal,
+				"workloads_admitted_total":   metrics.MultiKueueWorkloadsAdmittedTotal,
+				"workloads_evicted_total":    metrics.MultiKueueWorkloadsEvictedTotal,
+			}
+			for name, counter := range multiKueueCounters {
+				got := testingmetrics.CollectFilteredGaugeVec(counter, map[string]string{"cluster_queue": cq.Name})
+				if len(got) != 1 || got[0].Value != 1 {
+					t.Errorf("Expected %s to keep value 1 after the label update, got %v", name, got)
+				}
+			}
+		})
+	}
+}
+
+func TestClusterQueueUpdateAssignmentPlannerRequeue(t *testing.T) {
+	const (
+		cqName = kueue.ClusterQueueReference("cq")
+		lqName = kueue.LocalQueueName("lq")
+	)
+
+	makeCQ := func(annotations map[string]string) *kueue.ClusterQueue {
+		cq := utiltestingapi.MakeClusterQueue(string(cqName)).Obj()
+		cq.Annotations = annotations
+		return cq
+	}
+
+	testCases := map[string]struct {
+		deepIntegration bool
+		oldAnnotations  map[string]string
+		newAnnotations  map[string]string
+		wantRequeued    bool
+	}{
+		"deep integration enabled: adding annotation requeues inadmissible workload": {
+			deepIntegration: true,
+			newAnnotations: map[string]string{
+				kueue.PreferredAssignmentPlannerAnnotation: string(kueue.KubeSchedulerDeepIntegration),
+			},
+			wantRequeued: true,
+		},
+		"deep integration enabled: switching annotation requeues inadmissible workload": {
+			deepIntegration: true,
+			oldAnnotations: map[string]string{
+				kueue.PreferredAssignmentPlannerAnnotation: string(kueue.KubeSchedulerDeepIntegration),
+			},
+			newAnnotations: map[string]string{
+				kueue.PreferredAssignmentPlannerAnnotation: string(kueue.KueueNative),
+			},
+			wantRequeued: true,
+		},
+		"deep integration enabled: removing annotation requeues inadmissible workload": {
+			deepIntegration: true,
+			oldAnnotations: map[string]string{
+				kueue.PreferredAssignmentPlannerAnnotation: string(kueue.KubeSchedulerDeepIntegration),
+			},
+			wantRequeued: true,
+		},
+		"deep integration enabled: unchanged annotation does not requeue inadmissible workload": {
+			deepIntegration: true,
+			oldAnnotations: map[string]string{
+				kueue.PreferredAssignmentPlannerAnnotation: string(kueue.KubeSchedulerDeepIntegration),
+			},
+			newAnnotations: map[string]string{
+				kueue.PreferredAssignmentPlannerAnnotation: string(kueue.KubeSchedulerDeepIntegration),
+				"unrelated-annotation":                     "value",
+			},
+			wantRequeued: false,
+		},
+		"deep integration disabled: changing annotation does not requeue inadmissible workload": {
+			deepIntegration: false,
+			newAnnotations: map[string]string{
+				kueue.PreferredAssignmentPlannerAnnotation: string(kueue.KubeSchedulerDeepIntegration),
+			},
+			wantRequeued: false,
+		},
+	}
+
+	for name, tc := range testCases {
+		t.Run(name, func(t *testing.T) {
+			features.SetFeatureGateDuringTest(t, features.SchedulerLibraryDeepIntegration, tc.deepIntegration)
+			ctx, log := utiltesting.ContextWithLog(t)
+
+			oldCQ := makeCQ(tc.oldAnnotations)
+			newCQ := makeCQ(tc.newAnnotations)
+			wl := utiltestingapi.MakeWorkload("wl", "default").Queue(lqName).Obj()
+			wlKey := workload.Key(wl)
+
+			cl := utiltesting.NewClientBuilder().
+				WithIndex(&corev1.LimitRange{}, indexer.LimitRangeHasContainerOrPodType, indexer.IndexLimitRangeHasContainerOrPodType).
+				WithObjects(utiltesting.MakeNamespace("default"), wl).
+				Build()
+			cqCache := schdcache.New(cl)
+			qManager, requeuer := qcache.NewManagerForUnitTestsWithRequeuer(cl, cqCache,
+				qcache.WithPreemptionExpectations(preemptexpectations.New()),
+			)
+			r := NewClusterQueueReconciler(cl, qManager, cqCache)
+
+			r.Create(event.TypedCreateEvent[*kueue.ClusterQueue]{Object: oldCQ})
+			// Drain any requeue notifications generated during initial setup.
+			requeuer.ProcessRequeues(ctx)
+			lq := utiltestingapi.MakeLocalQueue(string(lqName), "default").ClusterQueue(string(cqName)).Obj()
+			if err := qManager.AddLocalQueue(ctx, lq); err != nil {
+				t.Fatalf("Adding localQueue to manager: %v", err)
+			}
+			if err := qManager.AddOrUpdateWorkload(ctx, log, wl); err != nil {
+				t.Fatalf("Adding workload to manager: %v", err)
+			}
+			heads := qManager.Heads(ctx)
+			if len(heads) != 1 {
+				t.Fatalf("Expected 1 head workload, got %d", len(heads))
+			}
+			if !qManager.RequeueWorkload(ctx, &heads[0].Info, qcache.RequeueReasonGeneric, "") {
+				t.Fatal("Expected RequeueWorkload to move workload to inadmissible queue")
+			}
+
+			wantInCQ := map[kueue.ClusterQueueReference][]workload.Reference{
+				cqName: {wlKey},
+			}
+			if diff := cmp.Diff(wantInCQ, qManager.DumpInadmissible()); diff != "" {
+				t.Fatalf("Precondition: expected workload in inadmissible queue (-want,+got):\n%s", diff)
+			}
+
+			r.Update(event.TypedUpdateEvent[*kueue.ClusterQueue]{ObjectOld: oldCQ, ObjectNew: newCQ})
+			requeuer.ProcessRequeues(ctx)
+
+			var wantActive, wantInadmissible map[kueue.ClusterQueueReference][]workload.Reference
+			if tc.wantRequeued {
+				wantActive = wantInCQ
+			} else {
+				wantInadmissible = wantInCQ
+			}
+			if diff := cmp.Diff(wantActive, qManager.Dump(), cmpopts.EquateEmpty()); diff != "" {
+				t.Errorf("Unexpected active queue contents after Update (-want,+got):\n%s", diff)
+			}
+			if diff := cmp.Diff(wantInadmissible, qManager.DumpInadmissible(), cmpopts.EquateEmpty()); diff != "" {
+				t.Errorf("Unexpected inadmissible queue contents after Update (-want,+got):\n%s", diff)
 			}
 		})
 	}

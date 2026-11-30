@@ -19,6 +19,7 @@ package equality
 import (
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/equality"
+	corev1defaults "k8s.io/kubernetes/pkg/apis/core/v1"
 	"k8s.io/utils/ptr"
 
 	kueue "sigs.k8s.io/kueue/apis/kueue/v1beta2"
@@ -27,8 +28,11 @@ import (
 )
 
 type ComparePodSetsOptions struct {
-	ignoreTolerations     bool
-	ignoreTopologyRequest bool
+	ignoreTolerations         bool
+	ignoreTopologyRequest     bool
+	ignoreTopologyIndexLabels bool
+	ignoreContainerImages     bool
+	ignoreRuntimeClassName    bool
 }
 
 type ComparePodSetsOption func(*ComparePodSetsOptions)
@@ -45,6 +49,47 @@ func WithIgnoreTopologyRequest() ComparePodSetsOption {
 	}
 }
 
+func WithIgnoreTopologyIndexLabels() ComparePodSetsOption {
+	return func(options *ComparePodSetsOptions) {
+		options.ignoreTopologyIndexLabels = true
+	}
+}
+
+func WithIgnoreContainerImages() ComparePodSetsOption {
+	return func(options *ComparePodSetsOptions) {
+		options.ignoreContainerImages = true
+	}
+}
+
+func WithIgnoreRuntimeClassName() ComparePodSetsOption {
+	return func(options *ComparePodSetsOptions) {
+		options.ignoreRuntimeClassName = true
+	}
+}
+
+// CompareProvisioningPodTemplates compares an existing PodTemplate
+// with the desired one, accounting for API defaulting.
+func CompareProvisioningPodTemplates(existing, desired *corev1.PodTemplate) bool {
+	if existing == nil || desired == nil {
+		return existing == desired
+	}
+	a, b := &existing.Template.Spec, &desired.Template.Spec
+
+	if !equality.Semantic.DeepEqual(a.NodeSelector, b.NodeSelector) ||
+		!equality.Semantic.DeepEqual(a.Affinity, b.Affinity) {
+		return false
+	}
+
+	if ComparePodTemplate(a, b) {
+		return true
+	}
+
+	defaulted := desired.DeepCopy()
+	corev1defaults.SetObjectDefaults_PodTemplate(defaulted)
+
+	return ComparePodTemplate(a, &defaulted.Template.Spec)
+}
+
 // TODO: Revisit this, maybe we should extend the check to everything that could potentially impact
 // the workload scheduling (priority, nodeSelectors(when suspended), tolerations and maybe more)
 func ComparePodTemplate(a, b *corev1.PodSpec, options ...ComparePodSetsOption) bool {
@@ -52,19 +97,41 @@ func ComparePodTemplate(a, b *corev1.PodSpec, options ...ComparePodSetsOption) b
 	for _, opt := range options {
 		opt(opts)
 	}
+	// The class decides the overhead the Pods will carry.
+	if !opts.ignoreRuntimeClassName && ptr.Deref(a.RuntimeClassName, "") != ptr.Deref(b.RuntimeClassName, "") {
+		return false
+	}
 	if !opts.ignoreTolerations && !equality.Semantic.DeepEqual(a.Tolerations, b.Tolerations) {
 		return false
 	}
-	if !equality.Semantic.DeepEqual(a.InitContainers, b.InitContainers) {
+	if !compareContainers(a.InitContainers, b.InitContainers, opts) {
 		return false
 	}
-	if !equality.Semantic.DeepEqual(a.Containers, b.Containers) {
+	if !compareContainers(a.Containers, b.Containers, opts) {
 		return false
 	}
 	if !equality.Semantic.DeepEqual(a.Resources, b.Resources) {
 		return false
 	}
 	return compareResourceClaims(a.ResourceClaims, b.ResourceClaims)
+}
+
+func compareContainers(a, b []corev1.Container, opts *ComparePodSetsOptions) bool {
+	if !opts.ignoreContainerImages {
+		return equality.Semantic.DeepEqual(a, b)
+	}
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		// Shallow copies are enough, since only the Image field is changed.
+		aContainer, bContainer := a[i], b[i]
+		aContainer.Image, bContainer.Image = "", ""
+		if !equality.Semantic.DeepEqual(aContainer, bContainer) {
+			return false
+		}
+	}
+	return true
 }
 
 // compareResourceClaims compares PodSpec.ResourceClaims order-independently, keyed
@@ -99,6 +166,26 @@ func normalizedTopologyRequest(r *kueue.PodSetTopologyRequest) *kueue.PodSetTopo
 	return result
 }
 
+func compareTopologyRequest(a, b *kueue.PodSetTopologyRequest, opts *ComparePodSetsOptions) bool {
+	normA := normalizedTopologyRequest(a)
+	normB := normalizedTopologyRequest(b)
+	if equality.Semantic.DeepEqual(normA, normB) {
+		return true
+	}
+	if opts.ignoreTopologyIndexLabels && normA != nil && normB != nil {
+		normACopy := normA.DeepCopy()
+		normBCopy := normB.DeepCopy()
+		normACopy.PodIndexLabel = nil
+		normBCopy.PodIndexLabel = nil
+		normACopy.SubGroupIndexLabel = nil
+		normBCopy.SubGroupIndexLabel = nil
+		normACopy.SubGroupCount = nil
+		normBCopy.SubGroupCount = nil
+		return equality.Semantic.DeepEqual(normACopy, normBCopy)
+	}
+	return false
+}
+
 func ComparePodSets(a, b *kueue.PodSet, options ...ComparePodSetsOption) bool {
 	opts := &ComparePodSetsOptions{}
 	for _, opt := range options {
@@ -112,7 +199,7 @@ func ComparePodSets(a, b *kueue.PodSet, options ...ComparePodSetsOption) bool {
 	}
 	if !opts.ignoreTopologyRequest &&
 		(utiltas.HasTopologyConstraint(a.TopologyRequest) || utiltas.HasTopologyConstraint(b.TopologyRequest)) &&
-		!equality.Semantic.DeepEqual(normalizedTopologyRequest(a.TopologyRequest), normalizedTopologyRequest(b.TopologyRequest)) {
+		!compareTopologyRequest(a.TopologyRequest, b.TopologyRequest, opts) {
 		return false
 	}
 

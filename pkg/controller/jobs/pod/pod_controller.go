@@ -21,6 +21,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"slices"
 	"strconv"
 	"strings"
@@ -46,15 +47,18 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/controller"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 
+	kueuealpha "sigs.k8s.io/kueue/apis/kueue/v1alpha1"
 	kueue "sigs.k8s.io/kueue/apis/kueue/v1beta2"
 	"sigs.k8s.io/kueue/pkg/constants"
 	ctrlconstants "sigs.k8s.io/kueue/pkg/controller/constants"
 	"sigs.k8s.io/kueue/pkg/controller/jobframework"
+	jobframeworktas "sigs.k8s.io/kueue/pkg/controller/jobframework/tas"
 	deploymentconstants "sigs.k8s.io/kueue/pkg/controller/jobs/deployment/constants"
 	podconstants "sigs.k8s.io/kueue/pkg/controller/jobs/pod/constants"
 	"sigs.k8s.io/kueue/pkg/features"
 	"sigs.k8s.io/kueue/pkg/metrics"
 	"sigs.k8s.io/kueue/pkg/podset"
+	"sigs.k8s.io/kueue/pkg/resources"
 	"sigs.k8s.io/kueue/pkg/util/api"
 	clientutil "sigs.k8s.io/kueue/pkg/util/client"
 	cmputil "sigs.k8s.io/kueue/pkg/util/cmp"
@@ -64,6 +68,7 @@ import (
 	utilpod "sigs.k8s.io/kueue/pkg/util/pod"
 	"sigs.k8s.io/kueue/pkg/util/roletracker"
 	utilslices "sigs.k8s.io/kueue/pkg/util/slices"
+	"sigs.k8s.io/kueue/pkg/workload"
 	workloadfinish "sigs.k8s.io/kueue/pkg/workload/finish"
 )
 
@@ -78,9 +83,10 @@ var errMsgIncorrectGroupRoleCount = fmt.Sprintf("pod group can't include more th
 
 // Event reasons used by the pod controller
 const (
-	ReasonExcessPodDeleted     = "ExcessPodDeleted"
-	ReasonOwnerReferencesAdded = "OwnerReferencesAdded"
-	ReasonWorkloadNameConflict = "WorkloadNameConflict"
+	ReasonExcessPodDeleted       = "ExcessPodDeleted"
+	ReasonOwnerReferencesAdded   = "OwnerReferencesAdded"
+	ReasonWorkloadNameConflict   = "WorkloadNameConflict"
+	ReasonPodExceedsRoleRequests = "PodExceedsRoleRequests"
 )
 
 const (
@@ -90,7 +96,7 @@ const (
 
 var (
 	gvk                            = corev1.SchemeGroupVersion.WithKind("Pod")
-	errIncorrectReconcileRequest   = errors.New("event handler error: got a single pod reconcile request for a pod group")
+	errStaleSinglePodRequest       = jobframework.UnretryableError("got a single pod reconcile request for a pod that has joined a pod group")
 	errPendingOps                  = jobframework.UnretryableError("waiting to observe previous operations on pods")
 	errNotPodGroupWorkload         = jobframework.UnretryableError("a workload with the pod group name already exists but was not created by the pod group framework")
 	errPodGroupLabelsMismatch      = errors.New("constructing workload: pods have different label values")
@@ -105,7 +111,7 @@ func RegisterIntegration(m *jobframework.IntegrationManager) error {
 		NewReconciler:     NewReconciler,
 		SetupWebhook:      SetupWebhook,
 		JobType:           &corev1.Pod{},
-		MultiKueueAdapter: &multiKueueAdapter{},
+		MultiKueueAdapter: &multiKueueAdapter{clock: realClock},
 	})
 }
 
@@ -142,7 +148,7 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 
 func (r *Reconciler) SetupWithManager(mgr ctrl.Manager) error {
 	concurrency := mgr.GetControllerOptions().GroupKindConcurrency[gvk.GroupKind().String()]
-	ctrl.Log.V(3).Info("Setting up Pod reconciler", "concurrency", max(1, concurrency))
+	mgr.GetLogger().WithName(controllerName).V(1).Info("Setting up Pod reconciler", "concurrency", max(1, concurrency))
 	return ctrl.NewControllerManagedBy(mgr).
 		Named(controllerName).
 		Watches(&corev1.Pod{}, &podEventHandler{cleanedUpPodsExpectations: r.expectationsStore}).
@@ -187,13 +193,14 @@ type Pod struct {
 }
 
 var (
-	_ jobframework.GenericJob                      = (*Pod)(nil)
-	_ jobframework.JobWithFinalize                 = (*Pod)(nil)
-	_ jobframework.JobWithSkip                     = (*Pod)(nil)
-	_ jobframework.ComposableJob                   = (*Pod)(nil)
-	_ jobframework.JobWithCustomWorkloadConditions = (*Pod)(nil)
-	_ jobframework.TopLevelJob                     = (*Pod)(nil)
-	_ jobframework.JobWithCustomQueueNameChange    = (*Pod)(nil)
+	_ jobframework.GenericJob                              = (*Pod)(nil)
+	_ jobframework.JobWithFinalize                         = (*Pod)(nil)
+	_ jobframework.JobWithSkip                             = (*Pod)(nil)
+	_ jobframework.ComposableJob                           = (*Pod)(nil)
+	_ jobframework.JobWithCustomWorkloadConditions         = (*Pod)(nil)
+	_ jobframework.TopLevelJob                             = (*Pod)(nil)
+	_ jobframework.JobWithCustomQueueNameChange            = (*Pod)(nil)
+	_ jobframework.JobWithCustomQueueNameChangePreparation = (*Pod)(nil)
 )
 
 // PodOption is a function type that modifies a Pod. It allows customization of a Pod's
@@ -317,6 +324,7 @@ func (p *Pod) Suspend() {
 func (p *Pod) Run(ctx context.Context, c client.Client, wl *kueue.Workload, podSetsInfo []podset.PodSetInfo, recorder events.EventRecorder, msg string) error {
 	log := ctrl.LoggerFrom(ctx)
 
+	var keepGated sets.Set[string]
 	if !p.isGroup {
 		if len(podSetsInfo) != 1 {
 			return fmt.Errorf("%w: expecting 1 pod set got %d", podset.ErrInvalidPodsetInfo, len(podSetsInfo))
@@ -337,12 +345,18 @@ func (p *Pod) Run(ctx context.Context, c client.Client, wl *kueue.Workload, podS
 		}
 
 		utilpod.RecordPodSchedulingGateRemovalSeconds(p.clock, podconstants.SchedulingGateName, wl, p.isGroup, p.customLabels, p.roleTracker)
+	} else {
+		var err error
+		keepGated, err = validatePodsBeforeUngating(ctx, c, p.list.Items, wl, recorder)
+		if err != nil {
+			return err
+		}
 	}
 
 	return parallelize.Until(ctx, len(p.list.Items), func(i int) error {
 		pod := &p.list.Items[i]
 
-		if !isGated(pod) {
+		if !isGated(pod) || keepGated.Has(pod.Name) {
 			return nil
 		}
 
@@ -364,12 +378,12 @@ func (p *Pod) Run(ctx context.Context, c client.Client, wl *kueue.Workload, podS
 				return false, err
 			}
 
-			log.V(3).Info("Starting pod in group", "podInGroup", klog.KObj(pod))
-
 			return true, nil
 		}); err != nil {
 			return err
 		}
+
+		log.V(3).Info("Ungated pod in group", "pod", klog.KObj(pod))
 
 		if recorder != nil {
 			recorder.Eventf(pod, nil, corev1.EventTypeNormal, jobframework.ReasonStarted, "Started", msg)
@@ -391,6 +405,17 @@ func (p *Pod) CustomQueueNameChange(ctx context.Context, c client.Client, wl *ku
 		return nil
 	}
 	return jobframework.QueueNameChange(ctx, c, p, wl)
+}
+
+// PrepareQueueNameChange stages a queue change without writing to the API server.
+// Serving Pod groups retain their queue, matching CustomQueueNameChange.
+// The return value reports whether the workload was changed.
+func (p *Pod) PrepareQueueNameChange(wl *kueue.Workload) bool {
+	if p.isServing() || wl.Spec.QueueName == jobframework.QueueName(p) {
+		return false
+	}
+	wl.Spec.QueueName = jobframework.QueueName(p)
+	return true
 }
 
 // RunWithPodSetsInfo will inject the node affinity and podSet counts extracting from workload to job and unsuspend it.
@@ -427,7 +452,7 @@ func (p *Pod) Finished(ctx context.Context) (message string, success, finished b
 
 	groupTotalCount, err := p.groupTotalCount()
 	if err != nil {
-		log.V(2).Error(err, "failed to check if pod group is finished")
+		log.Error(err, "Failed to check if pod group is finished")
 		message = "failed to check if pod group is finished"
 		return message, success, false
 	}
@@ -445,6 +470,9 @@ func (p *Pod) Finished(ctx context.Context) (message string, success, finished b
 
 	if succeededCount == groupTotalCount || (!isActive && unretriableGroup) {
 		message = fmt.Sprintf("Pods succeeded: %d/%d.", succeededCount, groupTotalCount)
+		if features.Enabled(features.DeclareWorkloadFailureOnUnretriablePodGroups) {
+			success = succeededCount == groupTotalCount
+		}
 	} else {
 		return message, success, false
 	}
@@ -479,31 +507,32 @@ func (p *Pod) PodSets(ctx context.Context, _ client.Client) ([]kueue.PodSet, err
 // preempted pods begin terminating.
 func (p *Pod) IsActive() bool {
 	for i := range p.list.Items {
-		pod := p.list.Items[i]
-
-		// Pods that are not in the Running phase are never considered Active.
-		if pod.Status.Phase != corev1.PodRunning {
-			continue
+		if active, _ := PodActivity(&p.list.Items[i], p.clock.Now()); active {
+			return true
 		}
-
-		if features.Enabled(features.FastQuotaReleaseInPodIntegration) && pod.DeletionTimestamp != nil {
-			continue
-		}
-
-		// If a pod is stuck terminating (e.g., due to a lost node), we should avoid
-		// counting as Active, as doing so could block the workload to release acquired quota.
-		if pod.DeletionTimestamp != nil && pod.DeletionGracePeriodSeconds != nil {
-			now := p.clock.Now()
-			gracePeriod := time.Duration(*pod.DeletionGracePeriodSeconds) * time.Second
-			if now.After(pod.DeletionTimestamp.Add(gracePeriod)) {
-				continue
-			}
-		}
-
-		// At this point, the pod is Running and not stuck terminating — count as active.
-		return true
 	}
 	return false
+}
+
+// PodActivity reports whether a Pod still consumes a reservation.
+// For an active Pod, recheckAfter is the delay until its known activity deadline.
+// A zero delay means that activity must be rechecked on a Pod event.
+func PodActivity(pod *corev1.Pod, now time.Time) (active bool, recheckAfter time.Duration) {
+	if pod.Status.Phase != corev1.PodRunning {
+		return false, 0
+	}
+	if features.Enabled(features.FastQuotaReleaseInPodIntegration) && pod.DeletionTimestamp != nil {
+		return false, 0
+	}
+	if pod.DeletionTimestamp == nil || pod.DeletionGracePeriodSeconds == nil {
+		return true, 0
+	}
+	// DeletionTimestamp already marks the end of the grace period.
+	deadline := pod.DeletionTimestamp.Time
+	if now.After(deadline) {
+		return false, 0
+	}
+	return true, deadline.Sub(now) + time.Nanosecond
 }
 
 func hasPodReadyTrue(conds []corev1.PodCondition) bool {
@@ -533,14 +562,14 @@ func (p *Pod) isPodReadyOrSucceeded(pod *corev1.Pod) bool {
 // of ready (or succeeded) pods. For pod groups (plain Pod groups, StatefulSet,
 // LeaderWorkerSet), the not-ready count is evaluated across all pods in the
 // group without distinguishing between PodSet roles (e.g., leader vs. worker).
-func (p *Pod) PodsReady(ctx context.Context, _ client.Client) bool {
+func (p *Pod) PodsReady(ctx context.Context, _ client.Client, _ ...jobframework.PodsReadyOption) bool {
 	if !p.isGroup {
 		return p.isPodReadyOrSucceeded(&p.pod)
 	}
 
 	tc, err := p.groupTotalCount()
 	if err != nil {
-		ctrl.LoggerFrom(ctx).V(2).Error(err, "Failed to get group total count for PodsReady check")
+		ctrl.LoggerFrom(ctx).Error(err, "Failed to get group total count for PodsReady check")
 		return false
 	}
 	allowedNotReady := p.groupMaxNotReadyCount(tc)
@@ -680,7 +709,7 @@ func (p *Pod) Skip(ctx context.Context) bool {
 	log := ctrl.LoggerFrom(ctx)
 	// Skip pod reconciliation, if pod is found, and it's managed label is not set or incorrect.
 	if v, ok := p.pod.GetLabels()[constants.ManagedByKueueLabelKey]; p.isFound && (!ok || v != constants.ManagedByKueueLabelValue) {
-		log.V(3).Info("Skipping pod, not managed by Kueue", constants.ManagedByKueueLabelKey, v, "labelSet", ok)
+		log.V(3).Info("Skipping pod, not managed by Kueue", "managedLabel", v, "labelSet", ok)
 		return true
 	}
 	if p.integrationManager != nil && p.integrationManager.HasImplicitlyEnabledFramework(p.pod.GroupVersionKind()) &&
@@ -732,6 +761,13 @@ func (p *Pod) groupTotalCount() (int, error) {
 	if gtc < 1 {
 		return 0, fmt.Errorf("incorrect annotation value '%s=%s': group total count should be greater than zero",
 			podconstants.GroupTotalCountAnnotation, gtcAnnotation)
+	}
+
+	// The count becomes the int32 PodSet count, so a larger value would wrap
+	// around (for example, 4294967297 becomes 1).
+	if features.Enabled(features.PodGroupValidateTotalCountAnnotation) && gtc > math.MaxInt32 {
+		return 0, fmt.Errorf("incorrect annotation value '%s=%s': group total count should be less than or equal to %d",
+			podconstants.GroupTotalCountAnnotation, gtcAnnotation, math.MaxInt32)
 	}
 
 	return gtc, nil
@@ -791,10 +827,12 @@ func (p *Pod) Load(ctx context.Context, c client.Client, key *types.NamespacedNa
 		}
 		p.isFound = true
 
-		// If the key.Namespace doesn't contain a "group/" prefix, even though
-		// the pod has a group name, there's something wrong with the event handler.
+		// A single-pod request for a pod that now has a group name is stale. The
+		// group name can be set after the pod is created, as the StatefulSet and
+		// LeaderWorkerSet reconcilers do, and that update event queues the group
+		// request. Retrying this one would fail until the pod is deleted.
 		if groupName := utilpod.GetPodGroupName(&p.pod); groupName != "" {
-			return nil, errIncorrectReconcileRequest
+			return nil, errStaleSinglePodRequest
 		}
 
 		return jobframework.NewLoadResult(!p.pod.DeletionTimestamp.IsZero(), true), nil
@@ -830,6 +868,8 @@ func (p *Pod) Load(ctx context.Context, c client.Client, key *types.NamespacedNa
 		// All group pods are terminating: once no Workload remains, finalize directly - re-creating one would re-adopt the group from admission-mutated specs and wedge finalizer removal (issue #15148).
 		for i := range p.list.Items {
 			if p.list.Items[i].DeletionTimestamp.IsZero() {
+				// A live pod represents the group: the list order is not stable across reconciles, and a terminating pod can carry another queue-name or priority.
+				p.pod = p.list.Items[i]
 				return jobframework.NewLoadResult(false, p.isFound), nil
 			}
 		}
@@ -840,7 +880,7 @@ func (p *Pod) Load(ctx context.Context, c client.Client, key *types.NamespacedNa
 		} else if !apierrors.IsNotFound(err) {
 			return nil, err
 		}
-		ctrl.LoggerFrom(ctx).V(2).Info("All pod group members are terminating and no Workload remains; treating the pod group as terminating")
+		ctrl.LoggerFrom(ctx).V(3).Info("All pod group members are terminating and no Workload remains; treating the pod group as terminating")
 		return jobframework.NewLoadResult(true, p.isFound), nil
 	}
 
@@ -923,7 +963,7 @@ func constructPodSet(p *corev1.Pod) (kueue.PodSet, error) {
 		},
 	}
 	if features.Enabled(features.TopologyAwareScheduling) {
-		topologyRequest, err := jobframework.NewPodSetTopologyRequest(
+		topologyRequest, err := jobframeworktas.NewPodSetTopologyRequest(
 			&p.ObjectMeta).PodIndexLabel(
 			new(kueue.PodGroupPodIndexLabel)).Build()
 		if err != nil {
@@ -941,7 +981,7 @@ func constructPodSet(p *corev1.Pod) (kueue.PodSet, error) {
 
 func constructGroupPodSetsFast(pods []corev1.Pod, groupTotalCount int) ([]kueue.PodSet, error) {
 	for _, podInGroup := range pods {
-		if !isPodRunnableOrSucceeded(&podInGroup) {
+		if !IsPodRunnableOrSucceeded(&podInGroup) {
 			continue
 		}
 		roleHash, err := getRoleHash(podInGroup)
@@ -960,6 +1000,91 @@ func constructGroupPodSetsFast(pods []corev1.Pod, groupTotalCount int) ([]kueue.
 	return nil, errors.New("failed to find a runnable pod in the group")
 }
 
+// firstExceededResource returns the first resource the pod requests above the reservation.
+// A resource absent from the reservation is treated as zero.
+func firstExceededResource(pod *corev1.Pod, reserved resources.Requests) (corev1.ResourceName, bool) {
+	actual := resources.NewRequestsFromPodSpec(&pod.Spec)
+	if reserved == nil {
+		reserved = resources.NewRequests()
+	}
+	for name, val := range actual.Iter() {
+		if val.Cmp(reserved.ResourceValue(name)) > 0 {
+			return name, true
+		}
+	}
+	return "", false
+}
+
+// validatePodsBeforeUngating verifies that every gated pod fits the PodSet its
+// role-hash annotation names, and returns the names of the pods that do not. The
+// annotation is user-supplied and is treated as an untrusted PodSet name: it selects
+// the reservation to check against, it does not assert anything about the pod.
+// Verifying here rather than at admission means the pod is in its final shape
+// (admission-check nodeSelectors already applied) and no pod annotation has to be
+// rewritten to make the check sound. A pod exceeding its reservation gets a Warning
+// event and is left gated instead of failing the group, so that such a pod cannot
+// disrupt an already admitted group.
+// The role bound comes from the effective PodSet spec, but an overhead recorded
+// in the template takes precedence over the current RuntimeClass overhead. A
+// RuntimeClass update may therefore keep a valid pod gated when the template
+// did not record the overhead used at admission; this errs on the safe side.
+// ResourceUsage can contain transformed resources, so it cannot be compared with
+// Pod requests.
+func validatePodsBeforeUngating(ctx context.Context, c client.Client, pods []corev1.Pod, wl *kueue.Workload, recorder events.EventRecorder) (sets.Set[string], error) {
+	if !features.Enabled(features.PodIntegrationVerifyRoleRequests) {
+		return nil, nil
+	}
+	if !slices.ContainsFunc(pods, func(pod corev1.Pod) bool { return isGated(&pod) }) {
+		return nil, nil
+	}
+	in, errs := workload.ResolveAdjustmentInputs(ctx, c, wl)
+	for _, err := range errs {
+		ctrl.LoggerFrom(ctx).Error(err, "Could not resolve workload resource defaults", "workload", klog.KObj(wl))
+	}
+	effectiveSpecs := workload.EffectivePodSpecs(wl, in)
+	podSpecs := make(map[kueue.PodSetReference]*corev1.PodSpec, len(wl.Spec.PodSets))
+	for i := range wl.Spec.PodSets {
+		// A RuntimeClass update must not increase the overhead allowed for an
+		// existing role: its Pods and quota reservation may still use the old value.
+		if overhead := wl.Spec.PodSets[i].Template.Spec.Overhead; len(overhead) > 0 {
+			effectiveSpecs[i].Overhead = overhead.DeepCopy()
+		}
+		podSpecs[wl.Spec.PodSets[i].Name] = &effectiveSpecs[i]
+	}
+	oversized := sets.New[string]()
+	for i := range pods {
+		pod := &pods[i]
+		if !isGated(pod) {
+			continue
+		}
+		role, err := getRoleHash(*pod)
+		if err != nil {
+			return nil, errRoleHashCalculationForPod(pod.Name, err)
+		}
+		podSpec, found := podSpecs[kueue.NewPodSetReference(role)]
+		if !found {
+			return nil, fmt.Errorf("%w: no podset named %q for pod %q", podset.ErrInvalidPodsetInfo, role, pod.Name)
+		}
+		reserved := resources.NewRequestsFromPodSpec(podSpec)
+		resourceName, exceeds := firstExceededResource(pod, reserved)
+		if !exceeds {
+			continue
+		}
+		msg := fmt.Sprintf("Pod %q requests more %s than podset %q reserves", pod.Name, resourceName, role)
+		recorder.Eventf(pod, nil, corev1.EventTypeWarning, ReasonPodExceedsRoleRequests, "Admission", api.TruncateEventMessage(msg))
+		oversized.Insert(pod.Name)
+	}
+	return oversized, nil
+}
+
+func errRoleHashCalculationForPod(podName string, err error) error {
+	return fmt.Errorf("failed to calculate pod role hash for pod %q: %w", podName, err)
+}
+
+func errRoleHashCalculation(errs []error) error {
+	return fmt.Errorf("failed to calculate pod role hash: %w", errors.Join(errs...))
+}
+
 type podSetWithShapeHash struct {
 	podSet    kueue.PodSet
 	shapeHash string
@@ -969,7 +1094,7 @@ func constructGroupPodSets(pods []corev1.Pod, referenceOrder []kueue.PodSetRefer
 	var resultPodSets []podSetWithShapeHash
 
 	for _, podInGroup := range pods {
-		if !isPodRunnableOrSucceeded(&podInGroup) {
+		if !IsPodRunnableOrSucceeded(&podInGroup) {
 			continue
 		}
 
@@ -1093,7 +1218,7 @@ func (p *Pod) validatePodGroupMetadata(r events.EventRecorder, activePods []core
 // partitionPods splits pods in the group into active and inactive pods
 func (p *Pod) partitionPods() (active, inactive []corev1.Pod) {
 	for i := range p.list.Items {
-		if isPodRunnableOrSucceeded(&p.list.Items[i]) {
+		if IsPodRunnableOrSucceeded(&p.list.Items[i]) {
 			active = append(active, p.list.Items[i])
 		} else {
 			inactive = append(inactive, p.list.Items[i])
@@ -1114,11 +1239,11 @@ func (p *Pod) shouldFinalizeNow(pod *corev1.Pod, stopReason jobframework.StopRea
 	return p.isGroup && (isDeletion || (isServingEviction && utilpod.IsTerminated(pod)))
 }
 
-// isPodRunnableOrSucceeded returns whether the Pod can eventually run, is Running or Succeeded.
+// IsPodRunnableOrSucceeded returns whether the Pod can eventually run, is Running or Succeeded.
 // A Pod cannot run if it's gated or has no node assignment while having a deletionTimestamp.
 // For serving groups, a terminated pod that's being deleted also can't run, even if it kept
 // its NodeName - see shouldFinalizeNow for why this is scoped to serving groups.
-func isPodRunnableOrSucceeded(p *corev1.Pod) bool {
+func IsPodRunnableOrSucceeded(p *corev1.Pod) bool {
 	if !p.DeletionTimestamp.IsZero() {
 		serving := p.Annotations[podconstants.GroupServingAnnotationKey] == podconstants.GroupServingAnnotationValue
 		if len(p.Spec.NodeName) == 0 || (serving && utilpod.IsTerminated(p)) {
@@ -1201,20 +1326,17 @@ func sortActivePods(activePods []corev1.Pod) {
 	})
 }
 
+// removePodFinalizers removes the Kueue finalizer from the Pod. It returns true if the Pod had this finalizer.
+//
+// The patch includes the resourceVersion of the Pod, so it cannot delete finalizers that another client
+// added after Kueue read the Pod. If the API server rejects the patch with a conflict, the function gets
+// the latest Pod and tries again, up to a limited number of times.
 func removePodFinalizers(ctx context.Context, c client.Client, pod *corev1.Pod) (bool, error) {
 	var removed bool
-	patchOptions := make([]clientutil.PatchOption, 0, 1)
-
-	if features.Enabled(features.RemoveFinalizersWithStrictPatch) {
-		patchOptions = append(patchOptions, clientutil.WithRetryOnConflict())
-	} else {
-		patchOptions = append(patchOptions, clientutil.WithLoose())
-	}
-
 	err := clientutil.Patch(ctx, c, pod, func() (bool, error) {
 		removed = controllerutil.RemoveFinalizer(pod, podconstants.PodFinalizer)
 		return removed, nil
-	}, patchOptions...)
+	}, clientutil.WithRetryOnConflict())
 
 	return removed, err
 }
@@ -1240,17 +1362,21 @@ func (p *Pod) removeExcessPods(ctx context.Context, c client.Client, r events.Ev
 			p.excessPodExpectations.ObservedUID(log, p.key, pod.UID)
 			return err
 		}
+		if !removed && !pod.DeletionTimestamp.IsZero() {
+			// Nothing was patched or deleted, so don't wait for an event that may come only when the pod is gone.
+			p.excessPodExpectations.ObservedUID(log, p.key, pod.UID)
+		}
 		if removed {
-			log.V(3).Info("Finalized excess pod in group", "excessPod", klog.KObj(pod))
+			log.V(3).Info("Finalized excess pod in group", "pod", klog.KObj(pod))
 		}
 
 		if pod.DeletionTimestamp.IsZero() {
-			log.V(3).Info("Deleting excess pod in group", "excessPod", klog.KObj(pod))
 			if err := c.Delete(ctx, pod); err != nil {
 				// We won't observe this cleanup in the event handler.
 				p.excessPodExpectations.ObservedUID(log, p.key, pod.UID)
 				return err
 			}
+			log.V(3).Info("Requested deletion of excess pod in group", "pod", klog.KObj(pod))
 			r.Eventf(pod, nil, corev1.EventTypeNormal, ReasonExcessPodDeleted, "ExcessPodDeleted", "Excess pod deleted")
 		}
 		return nil
@@ -1303,8 +1429,9 @@ func (p *Pod) EnsureWorkloadOwnedByAllMembers(ctx context.Context, c client.Clie
 	}
 	newOwnersCnt := len(workload.GetOwnerReferences())
 	if addedOwnersCnt := newOwnersCnt - oldOwnersCnt; addedOwnersCnt > 0 {
-		log := ctrl.LoggerFrom(ctx).WithValues("workload", klog.KObj(workload))
-		log.V(4).Info("Adding owner references for workload", "count", addedOwnersCnt)
+		if logV := ctrl.LoggerFrom(ctx).V(4); logV.Enabled() {
+			logV.Info("Adding owner references for workload", "workload", klog.KObj(workload), "count", addedOwnersCnt)
+		}
 		err := c.Update(ctx, workload)
 		if err == nil {
 			r.Eventf(workload, nil, corev1.EventTypeNormal, ReasonOwnerReferencesAdded, "OwnerReferencesAdded", "Added %d owner reference(s)", addedOwnersCnt)
@@ -1331,7 +1458,7 @@ func (p *Pod) getByKey(
 			valuePod, foundInPod := extractValueMap(&pod)[key]
 			valueWorkload, foundInWorkload := workloadMap[key]
 			if foundInPod && foundInWorkload && (valuePod != valueWorkload) {
-				return nil, mismatchErr
+				return nil, fmt.Errorf("%w: %q", mismatchErr, key)
 			}
 			if foundInPod {
 				workloadMap[key] = valuePod
@@ -1355,9 +1482,14 @@ func (p *Pod) ConstructComposableWorkload(ctx context.Context, c client.Client, 
 		return wl, nil
 	}
 
+	var terminatingPods []corev1.Pod
+	if features.Enabled(features.FinalizeTerminatingPodGroups) {
+		terminatingPods = p.dropTerminatingPods()
+	}
+
 	activePods, inactivePods := p.partitionPods()
 
-	if err := p.finalizePods(ctx, c, inactivePods); err != nil {
+	if err := p.finalizePods(ctx, c, append(inactivePods, terminatingPods...)); err != nil {
 		return nil, err
 	}
 
@@ -1401,7 +1533,7 @@ func (p *Pod) ConstructComposableWorkload(ctx context.Context, c client.Client, 
 	}
 
 	labelsToCopy, err := p.getByKey(
-		labelKeysToCopy.UnsortedList(),
+		sets.List(labelKeysToCopy),
 		func(pod *corev1.Pod) map[string]string { return pod.Labels },
 		errPodGroupLabelsMismatch,
 	)
@@ -1410,18 +1542,31 @@ func (p *Pod) ConstructComposableWorkload(ctx context.Context, c client.Client, 
 	}
 	utilmaps.Copy(&wl.Labels, labelsToCopy)
 
-	if features.Enabled(features.CustomMetricLabels) {
-		annotationsToCopyList, err := p.getByKey(
-			annotationsToCopy.UnsortedList(),
-			func(pod *corev1.Pod) map[string]string { return pod.Annotations },
-			errPodGroupAnnotationsMismatch,
-		)
-		if err != nil {
-			return nil, err
-		}
-		utilmaps.Copy(&wl.Annotations, annotationsToCopyList)
+	annotationsToCopyList, err := p.getByKey(
+		sets.List(annotationsToCopy),
+		func(pod *corev1.Pod) map[string]string { return pod.Annotations },
+		errPodGroupAnnotationsMismatch,
+	)
+	if err != nil {
+		return nil, err
 	}
+	utilmaps.Copy(&wl.Annotations, annotationsToCopyList)
 	return wl, nil
+}
+
+// dropTerminatingPods removes from the group the pods that are being deleted but still count as
+// runnable, and returns them. Such a pod never runs again, but its spec carries the placement of
+// its earlier admission, so it must not shape a new Workload.
+func (p *Pod) dropTerminatingPods() []corev1.Pod {
+	var terminatingPods []corev1.Pod
+	p.list.Items = slices.DeleteFunc(p.list.Items, func(pod corev1.Pod) bool {
+		terminating := !pod.DeletionTimestamp.IsZero() && IsPodRunnableOrSucceeded(&pod)
+		if terminating {
+			terminatingPods = append(terminatingPods, pod)
+		}
+		return terminating
+	})
+	return terminatingPods
 }
 
 // applyDeploymentJobUID replaces the Pod UID that ConstructWorkload put in the job-uid
@@ -1477,8 +1622,7 @@ func (p *Pod) ListChildWorkloads(ctx context.Context, c client.Client, key types
 			if apierrors.IsNotFound(err) {
 				return workloads, nil
 			}
-			log.Error(err, "Unable to get related workload for the pod group")
-			return nil, err
+			return nil, fmt.Errorf("getting related workload for the pod group: %w", err)
 		}
 
 		// A Workload that merely shares the pod group name may belong to another job.
@@ -1489,7 +1633,7 @@ func (p *Pod) ListChildWorkloads(ctx context.Context, c client.Client, key types
 		if features.Enabled(features.PodIntegrationValidateGroupOwner) &&
 			workload.Annotations[podconstants.IsGroupWorkloadAnnotationKey] != podconstants.IsGroupWorkloadAnnotationValue &&
 			metav1.GetControllerOfNoCopy(workload) != nil {
-			log.V(2).Info("Existing workload with the pod group name is owned by another controller; not finalizing",
+			log.V(3).Info("Existing workload with the pod group name is owned by another controller; not finalizing",
 				"workload", klog.KObj(workload))
 			return workloads, nil
 		}
@@ -1501,8 +1645,7 @@ func (p *Pod) ListChildWorkloads(ctx context.Context, c client.Client, key types
 	// List related workloads for the single pod
 	if err := c.List(ctx, workloads, client.InNamespace(key.Namespace),
 		client.MatchingFields{jobframework.OwnerReferenceIndexKey(gvk): key.Name}); err != nil {
-		log.Error(err, "Unable to get related workload for the single pod")
-		return nil, err
+		return nil, fmt.Errorf("listing related workloads for the single pod: %w", err)
 	}
 
 	return workloads, nil
@@ -1522,8 +1665,7 @@ func (p *Pod) FindMatchingWorkloads(ctx context.Context, c client.Client, r even
 		if apierrors.IsNotFound(err) {
 			return nil, nil, nil
 		}
-		log.Error(err, "Unable to get related workload")
-		return nil, nil, err
+		return nil, nil, fmt.Errorf("getting related workload: %w", err)
 	}
 
 	// Only adopt Workloads created by the pod-group framework. Refuse without putting the
@@ -1571,7 +1713,7 @@ func (p *Pod) FindMatchingWorkloads(ctx context.Context, c client.Client, r even
 		roleActivePods := utilslices.Pick(activePods, hasRoleFunc)
 		roleInactivePods := utilslices.Pick(inactivePods, hasRoleFunc)
 		if len(roleHashErrors) > 0 {
-			return nil, nil, fmt.Errorf("failed to calculate pod role hash: %w", errors.Join(roleHashErrors...))
+			return nil, nil, errRoleHashCalculation(roleHashErrors)
 		}
 
 		absentPods += p.countAbsentPods(ps, len(roleActivePods))
@@ -1811,6 +1953,10 @@ func isGated(pod *corev1.Pod) bool {
 }
 
 func prepare(log logr.Logger, pod *corev1.Pod, info podset.PodSetInfo) error {
+	// A scheduling gate cannot be added to an existing Pod.
+	info.SchedulingGates = slices.DeleteFunc(slices.Clone(info.SchedulingGates), func(g corev1.PodSchedulingGate) bool {
+		return g.Name == kueuealpha.CapacityBufferSchedulingGate
+	})
 	if err := podset.Merge(log, &pod.ObjectMeta, &pod.Spec, info); err != nil {
 		return err
 	}

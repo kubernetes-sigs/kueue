@@ -35,7 +35,8 @@ import (
 	utiltesting "sigs.k8s.io/kueue/pkg/util/testing"
 	utiltestingapi "sigs.k8s.io/kueue/pkg/util/testing/v1beta2"
 	testingnode "sigs.k8s.io/kueue/pkg/util/testingjobs/node"
-	"sigs.k8s.io/kueue/test/util"
+	"sigs.k8s.io/kueue/test/util/behavioral"
+	"sigs.k8s.io/kueue/test/util/behavioral/integration"
 )
 
 // nodeBlocks maps each fixture node's name to the block it belongs to, for
@@ -50,6 +51,7 @@ var nodeBlocks = map[string]string{"b1-r1": "b1", "b1-r2": "b1", "b1-r3": "b1", 
 // the node hostname when the whole PodSet group fit on a single node - in
 // that case the block is recovered via nodeBlocks.
 func blockFromAssignment(g gomega.Gomega, ta *utiltas.TopologyAssignment) string {
+	ginkgo.GinkgoHelper()
 	g.Expect(ta.Domains).To(gomega.HaveLen(1))
 	if idx := slices.Index(ta.Levels, utiltesting.DefaultBlockTopologyLevel); idx >= 0 {
 		return ta.Domains[0].Values[idx]
@@ -98,19 +100,12 @@ func blockAndRackSpreadingAnnotation(blockMaxShare, rackMaxShare string, enforce
 	)
 }
 
-var _ = ginkgo.Describe("TAS topology spreading", ginkgo.Ordered, func() {
+var _ = ginkgo.Describe("TAS topology spreading", func() {
 	var ns *corev1.Namespace
 
-	ginkgo.BeforeAll(func() {
-		fwk.StartManager(ctx, cfg, managerSetup())
-	})
-
-	ginkgo.AfterAll(func() {
-		fwk.StopManager(ctx)
-	})
-
 	ginkgo.BeforeEach(func() {
-		ns = util.CreateNamespaceFromPrefixWithLog(ctx, k8sClient, "tas-topology-spreading-")
+		fwk.StartManagerForSpec(ctx, cfg, managerSetup())
+		ns = behavioral.CreateNamespaceFromPrefixWithLog(ctx, k8sClient, "tas-topology-spreading-")
 	})
 
 	ginkgo.AfterEach(func() {
@@ -158,15 +153,15 @@ var _ = ginkgo.Describe("TAS topology spreading", ginkgo.Ordered, func() {
 					Ready().
 					Obj())
 			}
-			util.CreateNodesWithStatus(ctx, k8sClient, nodes)
+			integration.CreateNodesWithStatus(ctx, k8sClient, nodes)
 
 			topology = utiltestingapi.MakeDefaultThreeLevelTopology("default")
-			util.MustCreate(ctx, k8sClient, topology)
+			behavioral.MustCreate(ctx, k8sClient, topology)
 
 			tasFlavor = utiltestingapi.MakeResourceFlavor("tas-flavor").
 				NodeLabel("node-group", "tas").
 				TopologyName(topology.Name).Obj()
-			util.MustCreate(ctx, k8sClient, tasFlavor)
+			behavioral.MustCreate(ctx, k8sClient, tasFlavor)
 
 			clusterQueue = utiltestingapi.MakeClusterQueue("cluster-queue").
 				ResourceGroup(*utiltestingapi.MakeFlavorQuotas(tasFlavor.Name).Resource(corev1.ResourceCPU, "10").Obj()).
@@ -174,20 +169,20 @@ var _ = ginkgo.Describe("TAS topology spreading", ginkgo.Ordered, func() {
 					WithinClusterQueue: kueue.PreemptionPolicyLowerPriority,
 				}).
 				Obj()
-			util.CreateClusterQueuesAndWaitForActive(ctx, k8sClient, clusterQueue)
+			behavioral.CreateClusterQueuesAndWaitForActive(ctx, k8sClient, clusterQueue)
 
 			localQueue = utiltestingapi.MakeLocalQueue("local-queue", ns.Name).ClusterQueue(clusterQueue.Name).Obj()
-			util.CreateLocalQueuesAndWaitForActive(ctx, k8sClient, localQueue)
+			behavioral.CreateLocalQueuesAndWaitForActive(ctx, k8sClient, localQueue)
 		})
 
 		ginkgo.AfterEach(func() {
-			gomega.Expect(util.DeleteWorkloadsInNamespace(ctx, k8sClient, ns)).Should(gomega.Succeed())
-			gomega.Expect(util.DeleteObject(ctx, k8sClient, localQueue)).Should(gomega.Succeed())
-			util.ExpectObjectToBeDeleted(ctx, k8sClient, clusterQueue, true)
-			util.ExpectObjectToBeDeleted(ctx, k8sClient, tasFlavor, true)
-			util.ExpectObjectToBeDeleted(ctx, k8sClient, topology, true)
+			gomega.Expect(behavioral.DeleteWorkloadsInNamespace(ctx, k8sClient, ns)).Should(gomega.Succeed())
+			gomega.Expect(behavioral.DeleteObject(ctx, k8sClient, localQueue)).Should(gomega.Succeed())
+			behavioral.ExpectObjectToBeDeleted(ctx, k8sClient, clusterQueue, true)
+			behavioral.ExpectObjectToBeDeleted(ctx, k8sClient, tasFlavor, true)
+			behavioral.ExpectObjectToBeDeleted(ctx, k8sClient, topology, true)
 			for i := range nodes {
-				util.ExpectObjectToBeDeleted(ctx, k8sClient, &nodes[i], true)
+				behavioral.ExpectObjectToBeDeleted(ctx, k8sClient, &nodes[i], true)
 			}
 		})
 
@@ -211,28 +206,31 @@ var _ = ginkgo.Describe("TAS topology spreading", ginkgo.Ordered, func() {
 		}
 
 		createGroupWorkload := func(name, maxShare string, enforcementMode utiltas.TopologySpreadingEnforcementMode, pinToBlock string) *kueue.Workload {
+			ginkgo.GinkgoHelper()
 			wl := utiltestingapi.MakeWorkload(name, ns.Name).
 				Queue(kueue.LocalQueueName(localQueue.Name)).
 				Label(groupSelectorLabel, groupSelectorValue).
 				PodSets(pinnedGroupPodSet(maxShare, enforcementMode, pinToBlock)).
 				Obj()
-			util.MustCreate(ctx, k8sClient, wl)
+			behavioral.MustCreate(ctx, k8sClient, wl)
 			return wl
 		}
 
 		admitGroupWorkload := func(name, maxShare string, enforcementMode utiltas.TopologySpreadingEnforcementMode, pinToBlock string) *kueue.Workload {
+			ginkgo.GinkgoHelper()
 			wl := createGroupWorkload(name, maxShare, enforcementMode, pinToBlock)
-			util.ExpectWorkloadsToBeAdmitted(ctx, k8sClient, wl)
+			behavioral.ExpectWorkloadsToBeAdmitted(ctx, k8sClient, wl)
 			return wl
 		}
 
 		blockOf := func(wl *kueue.Workload) string {
+			ginkgo.GinkgoHelper()
 			var block string
 			gomega.Eventually(func(g gomega.Gomega) {
 				g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(wl), wl)).To(gomega.Succeed())
 				ta := topologyAssignmentByName(g, wl, "main")
 				block = blockFromAssignment(g, ta)
-			}, util.Timeout, util.Interval).Should(gomega.Succeed())
+			}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
 			return block
 		}
 
@@ -242,13 +240,14 @@ var _ = ginkgo.Describe("TAS topology spreading", ginkgo.Ordered, func() {
 		// rack or the hostname below it, each fixture rack holds exactly one
 		// node, so two Workloads share a value only if they share a rack.
 		assignedDomainOf := func(wl *kueue.Workload) utiltas.TopologyDomainID {
+			ginkgo.GinkgoHelper()
 			var id utiltas.TopologyDomainID
 			gomega.Eventually(func(g gomega.Gomega) {
 				g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(wl), wl)).To(gomega.Succeed())
 				ta := topologyAssignmentByName(g, wl, "main")
 				g.Expect(ta.Domains).To(gomega.HaveLen(1))
 				id = utiltas.DomainID(ta.Domains[0].Values)
-			}, util.Timeout, util.Interval).Should(gomega.Succeed())
+			}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
 			return id
 		}
 
@@ -316,17 +315,19 @@ var _ = ginkgo.Describe("TAS topology spreading", ginkgo.Ordered, func() {
 			}
 
 			admitGroup := func(name, pinToBlock string) *kueue.Workload {
+				ginkgo.GinkgoHelper()
 				wl := utiltestingapi.MakeWorkload(name, ns.Name).
 					Queue(kueue.LocalQueueName(localQueue.Name)).
 					Label(groupSelectorLabel, groupSelectorValue).
 					PodSets(leaderWorkerPodSets(pinToBlock)...).
 					Obj()
-				util.MustCreate(ctx, k8sClient, wl)
-				util.ExpectWorkloadsToBeAdmitted(ctx, k8sClient, wl)
+				behavioral.MustCreate(ctx, k8sClient, wl)
+				behavioral.ExpectWorkloadsToBeAdmitted(ctx, k8sClient, wl)
 				return wl
 			}
 
 			groupBlock := func(wl *kueue.Workload) string {
+				ginkgo.GinkgoHelper()
 				var leaderBlock, workerBlock string
 				gomega.Eventually(func(g gomega.Gomega) {
 					g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(wl), wl)).To(gomega.Succeed())
@@ -334,7 +335,7 @@ var _ = ginkgo.Describe("TAS topology spreading", ginkgo.Ordered, func() {
 					workerTA := topologyAssignmentByName(g, wl, "worker")
 					leaderBlock = blockFromAssignment(g, leaderTA)
 					workerBlock = blockFromAssignment(g, workerTA)
-				}, util.Timeout, util.Interval).Should(gomega.Succeed())
+				}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
 				// Required topology at the block level pins the whole group -
 				// leader and worker alike - to the same block.
 				gomega.Expect(workerBlock).To(gomega.Equal(leaderBlock))
@@ -374,15 +375,15 @@ var _ = ginkgo.Describe("TAS topology spreading", ginkgo.Ordered, func() {
 			ginkgo.By("verifying it stays pending while every block is over its allowance", func() {
 				// Quota is not the constraint here - the ClusterQueue has room
 				// for ten such Workloads - so only spreading can hold it back.
-				util.ExpectWorkloadsToBePending(ctx, k8sClient, wl3)
+				behavioral.ExpectWorkloadsToBePending(ctx, k8sClient, wl3)
 			})
 
 			ginkgo.By("deleting the Workload occupying the first block", func() {
-				util.ExpectObjectToBeDeleted(ctx, k8sClient, wl1, true)
+				behavioral.ExpectObjectToBeDeleted(ctx, k8sClient, wl1, true)
 			})
 
 			ginkgo.By("verifying the pending Workload is then admitted into the freed block", func() {
-				util.ExpectWorkloadsToBeAdmitted(ctx, k8sClient, wl3)
+				behavioral.ExpectWorkloadsToBeAdmitted(ctx, k8sClient, wl3)
 				gomega.Expect(blockOf(wl3)).To(gomega.Equal("b1"))
 			})
 		})
@@ -400,7 +401,7 @@ var _ = ginkgo.Describe("TAS topology spreading", ginkgo.Ordered, func() {
 					Label(groupSelectorLabel, groupSelectorValue).
 					PodSets(pinnedGroupPodSet("0.4", utiltas.TopologySpreadingEnforcementModeRequired, "b1")).
 					Obj()
-				util.MustCreate(ctx, k8sClient, wl1)
+				behavioral.MustCreate(ctx, k8sClient, wl1)
 
 				wl2 = utiltestingapi.MakeWorkload("low-wl-2", ns.Name).
 					Queue(kueue.LocalQueueName(localQueue.Name)).
@@ -408,9 +409,9 @@ var _ = ginkgo.Describe("TAS topology spreading", ginkgo.Ordered, func() {
 					Label(groupSelectorLabel, groupSelectorValue).
 					PodSets(pinnedGroupPodSet("0.4", utiltas.TopologySpreadingEnforcementModeRequired, "b2")).
 					Obj()
-				util.MustCreate(ctx, k8sClient, wl2)
+				behavioral.MustCreate(ctx, k8sClient, wl2)
 
-				util.ExpectWorkloadsToBeAdmitted(ctx, k8sClient, wl1, wl2)
+				behavioral.ExpectWorkloadsToBeAdmitted(ctx, k8sClient, wl1, wl2)
 			})
 			gomega.Expect(blockOf(wl1)).To(gomega.Equal("b1"))
 			gomega.Expect(blockOf(wl2)).To(gomega.Equal("b2"))
@@ -422,7 +423,7 @@ var _ = ginkgo.Describe("TAS topology spreading", ginkgo.Ordered, func() {
 					Label(groupSelectorLabel, groupSelectorValue).
 					PodSets(pinnedGroupPodSet("0.4", utiltas.TopologySpreadingEnforcementModeRequired, "")).
 					Obj()
-				util.MustCreate(ctx, k8sClient, highWl)
+				behavioral.MustCreate(ctx, k8sClient, highWl)
 			})
 
 			var victim, survivor *kueue.Workload
@@ -444,26 +445,26 @@ var _ = ginkgo.Describe("TAS topology spreading", ginkgo.Ordered, func() {
 						survivor = &w1
 						vacatedBlock = "b2"
 					}
-				}, util.Timeout, util.Interval).Should(gomega.Succeed())
+				}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
 			})
 
 			ginkgo.By("finishing eviction of the preempted workload", func() {
-				util.FinishEvictionForWorkloads(ctx, k8sClient, victim)
+				behavioral.FinishEvictionForWorkloads(ctx, k8sClient, victim)
 			})
 
 			ginkgo.By("verifying the high-priority workload is admitted into the vacated block", func() {
-				util.ExpectWorkloadsToBeAdmitted(ctx, k8sClient, highWl)
+				behavioral.ExpectWorkloadsToBeAdmitted(ctx, k8sClient, highWl)
 				gomega.Expect(blockOf(highWl)).To(gomega.Equal(vacatedBlock))
 				gomega.Expect(blockOf(survivor)).NotTo(gomega.Equal(blockOf(highWl)))
 			})
 
 			ginkgo.By("verifying the surviving low-priority workload is not preempted", func() {
-				util.ExpectWorkloadsToBeAdmitted(ctx, k8sClient, survivor)
+				behavioral.ExpectWorkloadsToBeAdmitted(ctx, k8sClient, survivor)
 				gomega.Consistently(func(g gomega.Gomega) {
 					var w kueue.Workload
 					g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(survivor), &w)).To(gomega.Succeed())
 					g.Expect(apimeta.IsStatusConditionTrue(w.Status.Conditions, kueue.WorkloadEvicted)).To(gomega.BeFalse())
-				}, util.ConsistentDuration, util.ShortInterval).Should(gomega.Succeed())
+				}, behavioral.ConsistentDuration, behavioral.ShortInterval).Should(gomega.Succeed())
 			})
 		})
 
@@ -492,7 +493,7 @@ var _ = ginkgo.Describe("TAS topology spreading", ginkgo.Ordered, func() {
 						g.Expect(cond.Reason).NotTo(gomega.ContainSubstring("Spread"), "condition %s", cond.Type)
 						g.Expect(cond.Message).NotTo(gomega.ContainSubstring("spreading"), "condition %s", cond.Type)
 					}
-				}, util.Timeout, util.Interval).Should(gomega.Succeed())
+				}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
 			})
 		})
 
@@ -528,8 +529,8 @@ var _ = ginkgo.Describe("TAS topology spreading", ginkgo.Ordered, func() {
 						Request(corev1.ResourceCPU, "1").
 						Obj()).
 					Obj()
-				util.MustCreate(ctx, k8sClient, wl1)
-				util.ExpectWorkloadsToBeAdmitted(ctx, k8sClient, wl1)
+				behavioral.MustCreate(ctx, k8sClient, wl1)
+				behavioral.ExpectWorkloadsToBeAdmitted(ctx, k8sClient, wl1)
 			})
 			gomega.Expect(blockOf(wl1)).To(gomega.Equal("b1"))
 
@@ -544,6 +545,7 @@ var _ = ginkgo.Describe("TAS topology spreading", ginkgo.Ordered, func() {
 
 		ginkgo.It("should apply two rules at two topology levels simultaneously", func() {
 			admitTwoLevelWorkload := func(name, pinToBlock, pinToRack string) *kueue.Workload {
+				ginkgo.GinkgoHelper()
 				// The topology request has to be at the rack level, the
 				// finest level any rule names: a rule below the requested
 				// level would make the flavor unusable, since a group placed
@@ -570,8 +572,8 @@ var _ = ginkgo.Describe("TAS topology spreading", ginkgo.Ordered, func() {
 					Label(groupSelectorLabel, groupSelectorValue).
 					PodSets(*ps.Obj()).
 					Obj()
-				util.MustCreate(ctx, k8sClient, wl)
-				util.ExpectWorkloadsToBeAdmitted(ctx, k8sClient, wl)
+				behavioral.MustCreate(ctx, k8sClient, wl)
+				behavioral.ExpectWorkloadsToBeAdmitted(ctx, k8sClient, wl)
 				return wl
 			}
 
@@ -615,6 +617,7 @@ var _ = ginkgo.Describe("TAS topology spreading", ginkgo.Ordered, func() {
 			// Labelled with the job UID the way the job controllers label the
 			// Workloads they build, and carrying no selector of its own.
 			admitDefaultedWorkload := func(name, pinToBlock string) *kueue.Workload {
+				ginkgo.GinkgoHelper()
 				ps := utiltestingapi.MakePodSet("main", 1).
 					RequiredTopologyRequest(utiltesting.DefaultBlockTopologyLevel).
 					Annotations(map[string]string{
@@ -629,8 +632,8 @@ var _ = ginkgo.Describe("TAS topology spreading", ginkgo.Ordered, func() {
 					Label(controllerconstants.JobUIDLabel, jobUID).
 					PodSets(*ps.Obj()).
 					Obj()
-				util.MustCreate(ctx, k8sClient, wl)
-				util.ExpectWorkloadsToBeAdmitted(ctx, k8sClient, wl)
+				behavioral.MustCreate(ctx, k8sClient, wl)
+				behavioral.ExpectWorkloadsToBeAdmitted(ctx, k8sClient, wl)
 				return wl
 			}
 
@@ -677,6 +680,7 @@ var _ = ginkgo.Describe("TAS topology spreading", ginkgo.Ordered, func() {
 			// points it at the real queue. Otherwise it could be admitted
 			// before the label lands, and where it went would say nothing.
 			unadoptedWorkload := func(name, pinToBlock string) *kueue.Workload {
+				ginkgo.GinkgoHelper()
 				ps := utiltestingapi.MakePodSet("main", 1).
 					RequiredTopologyRequest(utiltesting.DefaultBlockTopologyLevel).
 					Annotations(map[string]string{
@@ -690,10 +694,11 @@ var _ = ginkgo.Describe("TAS topology spreading", ginkgo.Ordered, func() {
 					Queue("not-yet-adopted").
 					PodSets(*ps.Obj()).
 					Obj()
-				util.MustCreate(ctx, k8sClient, wl)
+				behavioral.MustCreate(ctx, k8sClient, wl)
 				return wl
 			}
 			adoptWorkload := func(wl *kueue.Workload) {
+				ginkgo.GinkgoHelper()
 				gomega.Eventually(func(g gomega.Gomega) {
 					g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(wl), wl)).To(gomega.Succeed())
 					if wl.Labels == nil {
@@ -702,8 +707,8 @@ var _ = ginkgo.Describe("TAS topology spreading", ginkgo.Ordered, func() {
 					wl.Labels[controllerconstants.JobUIDLabel] = jobUID
 					wl.Spec.QueueName = kueue.LocalQueueName(localQueue.Name)
 					g.Expect(k8sClient.Update(ctx, wl)).To(gomega.Succeed())
-				}, util.Timeout, util.Interval).Should(gomega.Succeed())
-				util.ExpectWorkloadsToBeAdmitted(ctx, k8sClient, wl)
+				}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
+				behavioral.ExpectWorkloadsToBeAdmitted(ctx, k8sClient, wl)
 			}
 
 			var wl1, wl2 *kueue.Workload

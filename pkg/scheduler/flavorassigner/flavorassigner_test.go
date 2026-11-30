@@ -20,6 +20,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -40,7 +41,7 @@ import (
 	"sigs.k8s.io/kueue/pkg/constants"
 	"sigs.k8s.io/kueue/pkg/features"
 	"sigs.k8s.io/kueue/pkg/resources"
-	preemptioncommon "sigs.k8s.io/kueue/pkg/scheduler/preemption/common"
+	"sigs.k8s.io/kueue/pkg/scheduler/preemption/policy"
 	"sigs.k8s.io/kueue/pkg/util/resourcegroups"
 	"sigs.k8s.io/kueue/pkg/util/tas"
 	utiltesting "sigs.k8s.io/kueue/pkg/util/testing"
@@ -154,7 +155,7 @@ func isDoesNotProvideOnly(at FlavorAssignmentAttempt) bool {
 }
 
 type simulationResultForFlavor struct {
-	preemptionPossiblity     preemptioncommon.PreemptionPossibility
+	preemptionPossiblity     policy.PreemptionPossibility
 	borrowingAfterSimulation int
 }
 
@@ -168,13 +169,13 @@ func (f *testOracle) SimulatePreemption(
 	wl workload.Info,
 	fr resources.FlavorResource,
 	quantity resources.Amount,
-) (preemptioncommon.PreemptionPossibility, int) {
+) (policy.PreemptionPossibility, int) {
 	if f.simulationResult != nil {
 		if result, ok := f.simulationResult[fr]; ok {
 			return result.preemptionPossiblity, result.borrowingAfterSimulation
 		}
 	}
-	return preemptioncommon.Preempt, 0
+	return policy.Preempt, 0
 }
 
 func TestAssignFlavors(t *testing.T) {
@@ -213,12 +214,13 @@ func TestAssignFlavors(t *testing.T) {
 	cases := map[string]struct {
 		wlPods                     []kueue.PodSet
 		wlReclaimablePods          []kueue.ReclaimablePod
-		counts                     []int32
+		counts                     workload.PodSetsCounts
 		clusterQueue               kueue.ClusterQueue
 		clusterQueueUsage          resources.FlavorResourceQuantities
 		secondaryClusterQueue      *kueue.ClusterQueue
 		secondaryClusterQueueUsage resources.FlavorResourceQuantities
 		wantRepMode                FlavorAssignmentMode
+		wantPendingFlavors         *bool
 		wantAssignment             Assignment
 		enableFairSharing          bool
 		simulationResult           map[resources.FlavorResource]simulationResultForFlavor
@@ -248,8 +250,8 @@ func TestAssignFlavors(t *testing.T) {
 					{
 						Name: kueue.DefaultPodSetName,
 						Flavors: ResourceAssignment{
-							corev1.ResourceCPU:    {Name: "default", Mode: Fit, TriedFlavorIdx: -1},
-							corev1.ResourceMemory: {Name: "default", Mode: Fit, TriedFlavorIdx: -1},
+							corev1.ResourceCPU:    {Name: "default", Mode: Fit},
+							corev1.ResourceMemory: {Name: "default", Mode: Fit},
 						},
 						Requests: corev1.ResourceList{
 							corev1.ResourceCPU:    resource.MustParse("1"),
@@ -289,7 +291,7 @@ func TestAssignFlavors(t *testing.T) {
 				PodSets: []PodSetAssignment{{
 					Name: kueue.DefaultPodSetName,
 					Flavors: ResourceAssignment{
-						corev1.ResourceCPU: {Name: "tainted", Mode: Fit, TriedFlavorIdx: -1},
+						corev1.ResourceCPU: {Name: "tainted", Mode: Fit},
 					},
 					Requests: corev1.ResourceList{
 						corev1.ResourceCPU: resource.MustParse("1"),
@@ -320,7 +322,7 @@ func TestAssignFlavors(t *testing.T) {
 				PodSets: []PodSetAssignment{{
 					Name: kueue.DefaultPodSetName,
 					Flavors: ResourceAssignment{
-						corev1.ResourceCPU: {Name: "taint_and_toleration", Mode: Fit, TriedFlavorIdx: -1},
+						corev1.ResourceCPU: {Name: "taint_and_toleration", Mode: Fit},
 					},
 					Requests: corev1.ResourceList{
 						corev1.ResourceCPU: resource.MustParse("1"),
@@ -332,6 +334,246 @@ func TestAssignFlavors(t *testing.T) {
 				}},
 				Usage: workload.Usage{Quota: workload.ResourceUsage{Assigned: resources.FlavorResourceQuantities{
 					{Flavor: "taint_and_toleration", Resource: corev1.ResourceCPU}: resources.NewAmount(1_000),
+				}}},
+			},
+		},
+		"single flavor, fits tainted flavor with toleration, PodSet tolerations have spare capacity": {
+			wlPods: []kueue.PodSet{
+				withSpareTolerationCapacity(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 1).
+					Request(corev1.ResourceCPU, "1").
+					Toleration(corev1.Toleration{Key: "other", Operator: corev1.TolerationOpExists}).
+					Obj()),
+			},
+			clusterQueue: *utiltestingapi.MakeClusterQueue("test-clusterqueue").
+				ResourceGroup(
+					*utiltestingapi.MakeFlavorQuotas("taint_and_toleration").
+						Resource(corev1.ResourceCPU, "4").
+						Obj(),
+				).Obj(),
+
+			wantRepMode: Fit,
+			wantAssignment: Assignment{
+				PodSets: []PodSetAssignment{{
+					Name: kueue.DefaultPodSetName,
+					Flavors: ResourceAssignment{
+						corev1.ResourceCPU: {Name: "taint_and_toleration", Mode: Fit},
+					},
+					Requests: corev1.ResourceList{
+						corev1.ResourceCPU: resource.MustParse("1"),
+					},
+					Count: 1,
+					FlavorAssignmentAttempts: []FlavorAssignmentAttempt{
+						{Flavor: "taint_and_toleration", Mode: Fit},
+					},
+				}},
+				Usage: workload.Usage{Quota: workload.ResourceUsage{Assigned: resources.FlavorResourceQuantities{
+					{Flavor: "taint_and_toleration", Resource: corev1.ResourceCPU}: resources.NewAmount(1_000),
+				}}},
+			},
+		},
+		"single flavor, cpu borrows and memory needs preemption, PreemptionOverBorrowing": {
+			wlPods: []kueue.PodSet{
+				*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 1).
+					Request(corev1.ResourceCPU, "6").
+					Request(corev1.ResourceMemory, "2Gi").
+					Obj(),
+			},
+			clusterQueue: *utiltestingapi.MakeClusterQueue("test-clusterqueue").
+				ResourceGroup(
+					*utiltestingapi.MakeFlavorQuotas("default").
+						Resource(corev1.ResourceCPU, "4").
+						Resource(corev1.ResourceMemory, "4Gi").
+						Obj(),
+				).
+				FlavorFungibility(kueue.FlavorFungibility{
+					WhenCanBorrow:  kueue.TryNextFlavor,
+					WhenCanPreempt: kueue.TryNextFlavor,
+					Preference:     new(kueue.PreemptionOverBorrowing),
+				}).
+				Cohort("test-cohort").
+				Obj(),
+			clusterQueueUsage: resources.FlavorResourceQuantities{
+				{Flavor: "default", Resource: corev1.ResourceCPU}:    resources.NewAmount(1_000),
+				{Flavor: "default", Resource: corev1.ResourceMemory}: resources.NewAmount(4 * utiltesting.Gi),
+			},
+			// Lends cpu to the cohort, but no memory.
+			secondaryClusterQueue: utiltestingapi.MakeClusterQueue("test-secondary-clusterqueue").
+				ResourceGroup(
+					*utiltestingapi.MakeFlavorQuotas("default").
+						Resource(corev1.ResourceCPU, "4").
+						Resource(corev1.ResourceMemory, "0").
+						Obj(),
+				).
+				Cohort("test-cohort").
+				Obj(),
+			wantRepMode: Preempt,
+			wantAssignment: Assignment{
+				PodSets: []PodSetAssignment{{
+					Name: kueue.DefaultPodSetName,
+					Flavors: ResourceAssignment{
+						corev1.ResourceCPU:    {Name: "default", Mode: Fit},
+						corev1.ResourceMemory: {Name: "default", Mode: Preempt},
+					},
+					Requests: corev1.ResourceList{
+						corev1.ResourceCPU:    resource.MustParse("6"),
+						corev1.ResourceMemory: resource.MustParse("2Gi"),
+					},
+					Status: *NewStatus("insufficient unused quota for memory in flavor default, 2Gi more needed"),
+					FlavorAssignmentAttempts: []FlavorAssignmentAttempt{
+						{
+							Flavor:                "default",
+							Mode:                  Preempt,
+							Borrow:                1,
+							PreemptionPossibility: new(policy.Preempt),
+							Reasons:               []string{"insufficient unused quota for memory in flavor default, 2Gi more needed"},
+						},
+					},
+					Count: 1,
+				}},
+				Borrowing: 1,
+				Usage: workload.Usage{Quota: workload.ResourceUsage{Assigned: resources.FlavorResourceQuantities{
+					{Flavor: "default", Resource: corev1.ResourceCPU}:    resources.NewAmount(6_000),
+					{Flavor: "default", Resource: corev1.ResourceMemory}: resources.NewAmount(2 * utiltesting.Gi),
+				}}},
+			},
+		},
+		"single flavor, cpu borrows and memory needs preemption, BorrowingOverPreemption": {
+			wlPods: []kueue.PodSet{
+				*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 1).
+					Request(corev1.ResourceCPU, "6").
+					Request(corev1.ResourceMemory, "2Gi").
+					Obj(),
+			},
+			clusterQueue: *utiltestingapi.MakeClusterQueue("test-clusterqueue").
+				ResourceGroup(
+					*utiltestingapi.MakeFlavorQuotas("default").
+						Resource(corev1.ResourceCPU, "4").
+						Resource(corev1.ResourceMemory, "4Gi").
+						Obj(),
+				).
+				FlavorFungibility(kueue.FlavorFungibility{
+					WhenCanBorrow:  kueue.TryNextFlavor,
+					WhenCanPreempt: kueue.TryNextFlavor,
+					Preference:     new(kueue.BorrowingOverPreemption),
+				}).
+				Cohort("test-cohort").
+				Obj(),
+			clusterQueueUsage: resources.FlavorResourceQuantities{
+				{Flavor: "default", Resource: corev1.ResourceCPU}:    resources.NewAmount(1_000),
+				{Flavor: "default", Resource: corev1.ResourceMemory}: resources.NewAmount(4 * utiltesting.Gi),
+			},
+			// Lends cpu to the cohort, but no memory.
+			secondaryClusterQueue: utiltestingapi.MakeClusterQueue("test-secondary-clusterqueue").
+				ResourceGroup(
+					*utiltestingapi.MakeFlavorQuotas("default").
+						Resource(corev1.ResourceCPU, "4").
+						Resource(corev1.ResourceMemory, "0").
+						Obj(),
+				).
+				Cohort("test-cohort").
+				Obj(),
+			wantRepMode: Preempt,
+			wantAssignment: Assignment{
+				PodSets: []PodSetAssignment{{
+					Name: kueue.DefaultPodSetName,
+					Flavors: ResourceAssignment{
+						corev1.ResourceCPU:    {Name: "default", Mode: Fit},
+						corev1.ResourceMemory: {Name: "default", Mode: Preempt},
+					},
+					Requests: corev1.ResourceList{
+						corev1.ResourceCPU:    resource.MustParse("6"),
+						corev1.ResourceMemory: resource.MustParse("2Gi"),
+					},
+					Status: *NewStatus("insufficient unused quota for memory in flavor default, 2Gi more needed"),
+					FlavorAssignmentAttempts: []FlavorAssignmentAttempt{
+						{
+							Flavor:                "default",
+							Mode:                  Preempt,
+							Borrow:                1,
+							PreemptionPossibility: new(policy.Preempt),
+							Reasons:               []string{"insufficient unused quota for memory in flavor default, 2Gi more needed"},
+						},
+					},
+					Count: 1,
+				}},
+				Borrowing: 1,
+				Usage: workload.Usage{Quota: workload.ResourceUsage{Assigned: resources.FlavorResourceQuantities{
+					{Flavor: "default", Resource: corev1.ResourceCPU}:    resources.NewAmount(6_000),
+					{Flavor: "default", Resource: corev1.ResourceMemory}: resources.NewAmount(2 * utiltesting.Gi),
+				}}},
+			},
+		},
+		"two flavors, first needs preemption for cpu and borrowing for memory, WhenCanBorrow TryNextFlavor moves on to second": {
+			wlPods: []kueue.PodSet{
+				*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 1).
+					Request(corev1.ResourceCPU, "2").
+					Request(corev1.ResourceMemory, "2Gi").
+					Obj(),
+			},
+			clusterQueue: *utiltestingapi.MakeClusterQueue("test-clusterqueue").
+				ResourceGroup(
+					*utiltestingapi.MakeFlavorQuotas("one").
+						Resource(corev1.ResourceCPU, "4").
+						Resource(corev1.ResourceMemory, "1Gi").
+						Obj(),
+					*utiltestingapi.MakeFlavorQuotas("two").
+						Resource(corev1.ResourceCPU, "4").
+						Resource(corev1.ResourceMemory, "4Gi").
+						Obj(),
+				).
+				FlavorFungibility(kueue.FlavorFungibility{
+					WhenCanBorrow:  kueue.TryNextFlavor,
+					WhenCanPreempt: kueue.MayStopSearch,
+				}).
+				Cohort("test-cohort").
+				Obj(),
+			clusterQueueUsage: resources.FlavorResourceQuantities{
+				{Flavor: "one", Resource: corev1.ResourceCPU}: resources.NewAmount(3_000),
+			},
+			// Lends memory in flavor one.
+			secondaryClusterQueue: utiltestingapi.MakeClusterQueue("test-secondary-clusterqueue").
+				ResourceGroup(
+					*utiltestingapi.MakeFlavorQuotas("one").
+						Resource(corev1.ResourceCPU, "0").
+						Resource(corev1.ResourceMemory, "4Gi").
+						Obj(),
+					*utiltestingapi.MakeFlavorQuotas("two").
+						Resource(corev1.ResourceCPU, "0").
+						Resource(corev1.ResourceMemory, "0").
+						Obj(),
+				).
+				Cohort("test-cohort").
+				Obj(),
+			wantRepMode: Fit,
+			wantAssignment: Assignment{
+				PodSets: []PodSetAssignment{{
+					Name: kueue.DefaultPodSetName,
+					Flavors: ResourceAssignment{
+						corev1.ResourceCPU:    {Name: "two", Mode: Fit, TriedFlavors: sets.New[kueue.ResourceFlavorReference]("two")},
+						corev1.ResourceMemory: {Name: "two", Mode: Fit, TriedFlavors: sets.New[kueue.ResourceFlavorReference]("two")},
+					},
+					Requests: corev1.ResourceList{
+						corev1.ResourceCPU:    resource.MustParse("2"),
+						corev1.ResourceMemory: resource.MustParse("2Gi"),
+					},
+					FlavorAssignmentAttempts: []FlavorAssignmentAttempt{
+						{
+							Flavor:                "one",
+							Mode:                  Preempt,
+							Borrow:                1,
+							PreemptionPossibility: new(policy.Preempt),
+							Reasons:               []string{"insufficient unused quota for cpu in flavor one, 1 more needed"},
+						},
+						{
+							Flavor: "two",
+							Mode:   Fit,
+						},
+					},
+					Count: 1,
+				}},
+				Usage: workload.Usage{Quota: workload.ResourceUsage{Assigned: resources.FlavorResourceQuantities{
+					{Flavor: "two", Resource: corev1.ResourceCPU}:    resources.NewAmount(2_000),
+					{Flavor: "two", Resource: corev1.ResourceMemory}: resources.NewAmount(2 * utiltesting.Gi),
 				}}},
 			},
 		},
@@ -355,7 +597,7 @@ func TestAssignFlavors(t *testing.T) {
 				PodSets: []PodSetAssignment{{
 					Name: kueue.DefaultPodSetName,
 					Flavors: ResourceAssignment{
-						corev1.ResourceCPU: {Name: "default", Mode: Preempt, TriedFlavorIdx: -1},
+						corev1.ResourceCPU: {Name: "default", Mode: Preempt},
 					},
 					Requests: corev1.ResourceList{
 						corev1.ResourceCPU: resource.MustParse("2"),
@@ -365,7 +607,7 @@ func TestAssignFlavors(t *testing.T) {
 						{
 							Flavor:                "default",
 							Mode:                  Preempt,
-							PreemptionPossibility: new(preemptioncommon.Preempt),
+							PreemptionPossibility: new(policy.Preempt),
 							Reasons:               []string{"insufficient unused quota for cpu in flavor default, 1 more needed"},
 						},
 					},
@@ -406,8 +648,8 @@ func TestAssignFlavors(t *testing.T) {
 				PodSets: []PodSetAssignment{{
 					Name: kueue.DefaultPodSetName,
 					Flavors: ResourceAssignment{
-						corev1.ResourceCPU:    {Name: "two", Mode: Fit, TriedFlavorIdx: -1},
-						corev1.ResourceMemory: {Name: "b_one", Mode: Fit, TriedFlavorIdx: 0},
+						corev1.ResourceCPU:    {Name: "two", Mode: Fit},
+						corev1.ResourceMemory: {Name: "b_one", Mode: Fit, TriedFlavors: sets.New[kueue.ResourceFlavorReference]("b_one")},
 					},
 					Requests: corev1.ResourceList{
 						corev1.ResourceCPU:    resource.MustParse("3"),
@@ -464,7 +706,7 @@ func TestAssignFlavors(t *testing.T) {
 					{
 						Name: "worker",
 						Flavors: ResourceAssignment{
-							corev1.ResourceCPU: {Name: "two", Mode: Fit, TriedFlavorIdx: -1},
+							corev1.ResourceCPU: {Name: "two", Mode: Fit},
 						},
 						Requests: corev1.ResourceList{
 							corev1.ResourceCPU: resource.MustParse("8"),
@@ -483,7 +725,7 @@ func TestAssignFlavors(t *testing.T) {
 					{
 						Name: "leader",
 						Flavors: ResourceAssignment{
-							corev1.ResourceCPU: {Name: "two", Mode: Fit, TriedFlavorIdx: -1},
+							corev1.ResourceCPU: {Name: "two", Mode: Fit},
 						},
 						Requests: corev1.ResourceList{
 							corev1.ResourceCPU: resource.MustParse("1"),
@@ -539,9 +781,9 @@ func TestAssignFlavors(t *testing.T) {
 					{
 						Name: "worker",
 						Flavors: ResourceAssignment{
-							corev1.ResourceCPU:    {Name: "two", Mode: Fit, TriedFlavorIdx: -1},
-							corev1.ResourceMemory: {Name: "two", Mode: Fit, TriedFlavorIdx: -1},
-							"example.com/gpu":     {Name: "two", Mode: Fit, TriedFlavorIdx: -1},
+							corev1.ResourceCPU:    {Name: "two", Mode: Fit},
+							corev1.ResourceMemory: {Name: "two", Mode: Fit},
+							"example.com/gpu":     {Name: "two", Mode: Fit},
 						},
 						Requests: corev1.ResourceList{
 							corev1.ResourceCPU:    resource.MustParse("4"),
@@ -561,8 +803,8 @@ func TestAssignFlavors(t *testing.T) {
 					{
 						Name: "leader",
 						Flavors: ResourceAssignment{
-							corev1.ResourceCPU:    {Name: "two", Mode: Fit, TriedFlavorIdx: -1},
-							corev1.ResourceMemory: {Name: "two", Mode: Fit, TriedFlavorIdx: -1},
+							corev1.ResourceCPU:    {Name: "two", Mode: Fit},
+							corev1.ResourceMemory: {Name: "two", Mode: Fit},
 						},
 						Requests: corev1.ResourceList{
 							corev1.ResourceCPU:    resource.MustParse("1"),
@@ -749,9 +991,9 @@ func TestAssignFlavors(t *testing.T) {
 				PodSets: []PodSetAssignment{{
 					Name: kueue.DefaultPodSetName,
 					Flavors: ResourceAssignment{
-						corev1.ResourceCPU:    {Name: "two", Mode: Fit, TriedFlavorIdx: -1},
-						corev1.ResourceMemory: {Name: "two", Mode: Fit, TriedFlavorIdx: -1},
-						"example.com/gpu":     {Name: "b_one", Mode: Fit, TriedFlavorIdx: 0},
+						corev1.ResourceCPU:    {Name: "two", Mode: Fit},
+						corev1.ResourceMemory: {Name: "two", Mode: Fit},
+						"example.com/gpu":     {Name: "b_one", Mode: Fit, TriedFlavors: sets.New[kueue.ResourceFlavorReference]("b_one")},
 					},
 					Requests: corev1.ResourceList{
 						corev1.ResourceCPU:    resource.MustParse("3"),
@@ -816,16 +1058,16 @@ func TestAssignFlavors(t *testing.T) {
 				{Flavor: "b_one", Resource: "example.com/gpu"}: resources.NewAmount(2),
 			},
 			simulationResult: map[resources.FlavorResource]simulationResultForFlavor{
-				{Flavor: "two", Resource: corev1.ResourceMemory}: {preemptioncommon.Preempt, 1},
+				{Flavor: "two", Resource: corev1.ResourceMemory}: {policy.Preempt, 1},
 			},
 			wantRepMode: Preempt,
 			wantAssignment: Assignment{
 				PodSets: []PodSetAssignment{{
 					Name: kueue.DefaultPodSetName,
 					Flavors: ResourceAssignment{
-						corev1.ResourceCPU:    {Name: "two", Mode: Fit, TriedFlavorIdx: -1},
-						corev1.ResourceMemory: {Name: "two", Mode: Preempt, TriedFlavorIdx: -1},
-						"example.com/gpu":     {Name: "b_one", Mode: Preempt, TriedFlavorIdx: -1},
+						corev1.ResourceCPU:    {Name: "two", Mode: Fit},
+						corev1.ResourceMemory: {Name: "two", Mode: Preempt},
+						"example.com/gpu":     {Name: "b_one", Mode: Preempt},
 					},
 					Requests: corev1.ResourceList{
 						corev1.ResourceCPU:    resource.MustParse("3"),
@@ -841,7 +1083,7 @@ func TestAssignFlavors(t *testing.T) {
 						{
 							Flavor:                "b_one",
 							Mode:                  Preempt,
-							PreemptionPossibility: new(preemptioncommon.Preempt),
+							PreemptionPossibility: new(policy.Preempt),
 							Reasons:               []string{"insufficient unused quota for example.com/gpu in flavor b_one, 1 more needed"},
 						},
 						{
@@ -853,7 +1095,7 @@ func TestAssignFlavors(t *testing.T) {
 						{
 							Flavor:                "two",
 							Mode:                  Preempt,
-							PreemptionPossibility: new(preemptioncommon.Preempt),
+							PreemptionPossibility: new(policy.Preempt),
 							Borrow:                1,
 							Reasons:               []string{"insufficient unused quota for memory in flavor two, 5Mi more needed"},
 						},
@@ -937,7 +1179,7 @@ func TestAssignFlavors(t *testing.T) {
 				PodSets: []PodSetAssignment{{
 					Name: kueue.DefaultPodSetName,
 					Flavors: ResourceAssignment{
-						corev1.ResourceCPU: {Name: "two", Mode: Fit, TriedFlavorIdx: -1},
+						corev1.ResourceCPU: {Name: "two", Mode: Fit},
 					},
 					Requests: corev1.ResourceList{
 						corev1.ResourceCPU: resource.MustParse("3"),
@@ -996,7 +1238,7 @@ func TestAssignFlavors(t *testing.T) {
 				PodSets: []PodSetAssignment{{
 					Name: kueue.DefaultPodSetName,
 					Flavors: ResourceAssignment{
-						corev1.ResourceCPU: {Name: "two", Mode: Fit, TriedFlavorIdx: -1},
+						corev1.ResourceCPU: {Name: "two", Mode: Fit},
 					},
 					Requests: corev1.ResourceList{
 						corev1.ResourceCPU: resource.MustParse("1"),
@@ -1057,8 +1299,8 @@ func TestAssignFlavors(t *testing.T) {
 				PodSets: []PodSetAssignment{{
 					Name: kueue.DefaultPodSetName,
 					Flavors: ResourceAssignment{
-						corev1.ResourceCPU:    {Name: "two", Mode: Fit, TriedFlavorIdx: -1},
-						corev1.ResourceMemory: {Name: "two", Mode: Fit, TriedFlavorIdx: -1},
+						corev1.ResourceCPU:    {Name: "two", Mode: Fit},
+						corev1.ResourceMemory: {Name: "two", Mode: Fit},
 					},
 					Requests: corev1.ResourceList{
 						corev1.ResourceCPU:    resource.MustParse("1"),
@@ -1130,7 +1372,7 @@ func TestAssignFlavors(t *testing.T) {
 				PodSets: []PodSetAssignment{{
 					Name: kueue.DefaultPodSetName,
 					Flavors: ResourceAssignment{
-						corev1.ResourceCPU: {Name: "one", Mode: Fit, TriedFlavorIdx: 0},
+						corev1.ResourceCPU: {Name: "one", Mode: Fit, TriedFlavors: sets.New[kueue.ResourceFlavorReference]("one")},
 					},
 					Requests: corev1.ResourceList{
 						corev1.ResourceCPU: resource.MustParse("1"),
@@ -1170,7 +1412,7 @@ func TestAssignFlavors(t *testing.T) {
 				PodSets: []PodSetAssignment{{
 					Name: kueue.DefaultPodSetName,
 					Flavors: ResourceAssignment{
-						corev1.ResourceCPU: {Name: "label-x-a", Mode: Fit, TriedFlavorIdx: 0},
+						corev1.ResourceCPU: {Name: "label-x-a", Mode: Fit, TriedFlavors: sets.New[kueue.ResourceFlavorReference]("label-x-a")},
 					},
 					Requests: corev1.ResourceList{
 						corev1.ResourceCPU: resource.MustParse("1"),
@@ -1207,7 +1449,7 @@ func TestAssignFlavors(t *testing.T) {
 				PodSets: []PodSetAssignment{{
 					Name: kueue.DefaultPodSetName,
 					Flavors: ResourceAssignment{
-						corev1.ResourceCPU: {Name: "default", Mode: Fit, TriedFlavorIdx: 0},
+						corev1.ResourceCPU: {Name: "default", Mode: Fit, TriedFlavors: sets.New[kueue.ResourceFlavorReference]("default")},
 					},
 					Requests: corev1.ResourceList{
 						corev1.ResourceCPU: resource.MustParse("1"),
@@ -1305,7 +1547,7 @@ func TestAssignFlavors(t *testing.T) {
 					{
 						Name: "driver",
 						Flavors: ResourceAssignment{
-							corev1.ResourceCPU: {Name: "two", Mode: Fit, TriedFlavorIdx: -1},
+							corev1.ResourceCPU: {Name: "two", Mode: Fit},
 						},
 						Requests: corev1.ResourceList{
 							corev1.ResourceCPU: resource.MustParse("5"),
@@ -1324,7 +1566,7 @@ func TestAssignFlavors(t *testing.T) {
 					{
 						Name: "worker",
 						Flavors: ResourceAssignment{
-							corev1.ResourceCPU: {Name: "one", Mode: Fit, TriedFlavorIdx: 0},
+							corev1.ResourceCPU: {Name: "one", Mode: Fit, TriedFlavors: sets.New[kueue.ResourceFlavorReference]("one")},
 						},
 						Requests: corev1.ResourceList{
 							corev1.ResourceCPU: resource.MustParse("3"),
@@ -1375,8 +1617,8 @@ func TestAssignFlavors(t *testing.T) {
 					{
 						Name: "driver",
 						Flavors: ResourceAssignment{
-							corev1.ResourceCPU:    {Name: "default", Mode: Fit, TriedFlavorIdx: -1},
-							corev1.ResourceMemory: {Name: "default", Mode: Fit, TriedFlavorIdx: -1},
+							corev1.ResourceCPU:    {Name: "default", Mode: Fit},
+							corev1.ResourceMemory: {Name: "default", Mode: Fit},
 						},
 						Requests: corev1.ResourceList{
 							corev1.ResourceCPU:    resource.MustParse("4"),
@@ -1390,8 +1632,8 @@ func TestAssignFlavors(t *testing.T) {
 					{
 						Name: "worker",
 						Flavors: ResourceAssignment{
-							corev1.ResourceCPU:    {Name: "default", Mode: Fit, TriedFlavorIdx: -1},
-							corev1.ResourceMemory: {Name: "default", Mode: Fit, TriedFlavorIdx: -1},
+							corev1.ResourceCPU:    {Name: "default", Mode: Fit},
+							corev1.ResourceMemory: {Name: "default", Mode: Fit},
 						},
 						Requests: corev1.ResourceList{
 							corev1.ResourceCPU:    resource.MustParse("6"),
@@ -1482,14 +1724,14 @@ func TestAssignFlavors(t *testing.T) {
 				{Flavor: "one", Resource: corev1.ResourceCPU}: resources.NewAmount(9_000),
 			},
 			simulationResult: map[resources.FlavorResource]simulationResultForFlavor{
-				{Flavor: "one", Resource: corev1.ResourceCPU}: {preemptioncommon.Preempt, 1},
+				{Flavor: "one", Resource: corev1.ResourceCPU}: {policy.Preempt, 1},
 			},
 			wantRepMode: Preempt,
 			wantAssignment: Assignment{
 				PodSets: []PodSetAssignment{{
 					Name: kueue.DefaultPodSetName,
 					Flavors: ResourceAssignment{
-						corev1.ResourceCPU: {Name: "one", Mode: Preempt, TriedFlavorIdx: -1},
+						corev1.ResourceCPU: {Name: "one", Mode: Preempt},
 					},
 					Requests: corev1.ResourceList{
 						corev1.ResourceCPU: resource.MustParse("2"),
@@ -1499,7 +1741,7 @@ func TestAssignFlavors(t *testing.T) {
 						{
 							Flavor:                "one",
 							Mode:                  Preempt,
-							PreemptionPossibility: new(preemptioncommon.Preempt),
+							PreemptionPossibility: new(policy.Preempt),
 							Borrow:                1,
 							Reasons:               []string{"insufficient unused quota for cpu in flavor one, 1 more needed"},
 						},
@@ -1510,6 +1752,301 @@ func TestAssignFlavors(t *testing.T) {
 				Usage: workload.Usage{Quota: workload.ResourceUsage{Assigned: resources.FlavorResourceQuantities{
 					{Flavor: "one", Resource: corev1.ResourceCPU}: resources.NewAmount(2_000),
 				}}},
+			},
+		},
+		"same-queue preemption while borrowing does not require BorrowWithinCohort": {
+			wlPods: []kueue.PodSet{
+				*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 1).
+					Request(corev1.ResourceCPU, "4").
+					Obj(),
+			},
+			clusterQueue: *utiltestingapi.MakeClusterQueue("test-clusterqueue").
+				Preemption(kueue.ClusterQueuePreemption{
+					WithinClusterQueue: kueue.PreemptionPolicyLowerPriority,
+				}).
+				ResourceGroup(
+					*utiltestingapi.MakeFlavorQuotas("one").
+						Resource(corev1.ResourceCPU, "2").
+						Obj(),
+				).
+				Cohort("test-cohort").
+				Obj(),
+			clusterQueueUsage: resources.FlavorResourceQuantities{
+				{Flavor: "one", Resource: corev1.ResourceCPU}: resources.NewAmount(3_000),
+			},
+			secondaryClusterQueue: utiltestingapi.MakeClusterQueue("test-secondary-clusterqueue").
+				ResourceGroup(
+					*utiltestingapi.MakeFlavorQuotas("one").
+						Resource(corev1.ResourceCPU, "4").
+						Obj(),
+				).
+				Cohort("test-cohort").
+				Obj(),
+			secondaryClusterQueueUsage: resources.FlavorResourceQuantities{
+				{Flavor: "one", Resource: corev1.ResourceCPU}: resources.NewAmount(3_000),
+			},
+			wantRepMode: Preempt,
+			wantAssignment: Assignment{
+				PodSets: []PodSetAssignment{{
+					Name: kueue.DefaultPodSetName,
+					Flavors: ResourceAssignment{
+						corev1.ResourceCPU: {Name: "one", Mode: Preempt},
+					},
+					Status: *NewStatus("insufficient unused quota for cpu in flavor one, 4 more needed"),
+					Requests: corev1.ResourceList{
+						corev1.ResourceCPU: resource.MustParse("4"),
+					},
+					Count: 1,
+				}},
+				Usage: workload.Usage{Quota: workload.ResourceUsage{Assigned: resources.FlavorResourceQuantities{
+					{Flavor: "one", Resource: corev1.ResourceCPU}: resources.NewAmount(4_000),
+				}}},
+			},
+		},
+		"same-queue preemption with no oracle candidates is no fit": {
+			wlPods: []kueue.PodSet{
+				*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 1).
+					Request(corev1.ResourceCPU, "4").
+					Obj(),
+			},
+			clusterQueue: *utiltestingapi.MakeClusterQueue("test-clusterqueue").
+				Preemption(kueue.ClusterQueuePreemption{
+					WithinClusterQueue: kueue.PreemptionPolicyLowerPriority,
+				}).
+				ResourceGroup(
+					*utiltestingapi.MakeFlavorQuotas("one").
+						Resource(corev1.ResourceCPU, "2").
+						Obj(),
+				).
+				Cohort("test-cohort").
+				Obj(),
+			clusterQueueUsage: resources.FlavorResourceQuantities{
+				{Flavor: "one", Resource: corev1.ResourceCPU}: resources.NewAmount(3_000),
+			},
+			secondaryClusterQueue: utiltestingapi.MakeClusterQueue("test-secondary-clusterqueue").
+				ResourceGroup(
+					*utiltestingapi.MakeFlavorQuotas("one").
+						Resource(corev1.ResourceCPU, "4").
+						Obj(),
+				).
+				Cohort("test-cohort").
+				Obj(),
+			secondaryClusterQueueUsage: resources.FlavorResourceQuantities{
+				{Flavor: "one", Resource: corev1.ResourceCPU}: resources.NewAmount(3_000),
+			},
+			simulationResult: map[resources.FlavorResource]simulationResultForFlavor{
+				{Flavor: "one", Resource: corev1.ResourceCPU}: {policy.NoCandidates, 1},
+			},
+			wantRepMode: NoFit,
+			wantAssignment: Assignment{
+				NoFitReason: kueue.WorkloadQuotaReservedReasonWaitingForQuota,
+				PodSets: []PodSetAssignment{{
+					Name: kueue.DefaultPodSetName,
+					FlavorAssignmentAttempts: []FlavorAssignmentAttempt{
+						{
+							Flavor:      "one",
+							Mode:        NoFit,
+							Borrow:      1,
+							NoFitReason: kueue.WorkloadQuotaReservedReasonWaitingForQuota,
+							Reasons: []string{
+								"insufficient unused quota for cpu in flavor one, 4 more needed",
+							},
+						},
+					},
+					Requests: corev1.ResourceList{
+						corev1.ResourceCPU: resource.MustParse("4"),
+					},
+					Status: *NewStatus("insufficient unused quota for cpu in flavor one, 4 more needed"),
+					Count:  1,
+				}},
+				Usage: workload.Usage{Quota: workload.ResourceUsage{Assigned: resources.FlavorResourceQuantities{}}},
+			},
+		},
+		"same-queue preemption with no oracle candidates within nominal is preempt": {
+			wlPods: []kueue.PodSet{
+				*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 1).
+					Request(corev1.ResourceCPU, "4").
+					Obj(),
+			},
+			clusterQueue: *utiltestingapi.MakeClusterQueue("test-clusterqueue").
+				Preemption(kueue.ClusterQueuePreemption{
+					WithinClusterQueue: kueue.PreemptionPolicyLowerPriority,
+				}).
+				ResourceGroup(
+					*utiltestingapi.MakeFlavorQuotas("one").
+						Resource(corev1.ResourceCPU, "4").
+						Obj(),
+				).
+				Cohort("test-cohort").
+				Obj(),
+			clusterQueueUsage: resources.FlavorResourceQuantities{
+				{Flavor: "one", Resource: corev1.ResourceCPU}: resources.NewAmount(3_000),
+			},
+			secondaryClusterQueue: utiltestingapi.MakeClusterQueue("test-secondary-clusterqueue").
+				ResourceGroup(
+					*utiltestingapi.MakeFlavorQuotas("one").
+						Resource(corev1.ResourceCPU, "4").
+						Obj(),
+				).
+				Cohort("test-cohort").
+				Obj(),
+			secondaryClusterQueueUsage: resources.FlavorResourceQuantities{
+				{Flavor: "one", Resource: corev1.ResourceCPU}: resources.NewAmount(3_000),
+			},
+			simulationResult: map[resources.FlavorResource]simulationResultForFlavor{
+				{Flavor: "one", Resource: corev1.ResourceCPU}: {policy.NoCandidates, 1},
+			},
+			wantRepMode: Preempt,
+			wantAssignment: Assignment{
+				PodSets: []PodSetAssignment{{
+					Name: kueue.DefaultPodSetName,
+					Flavors: ResourceAssignment{
+						corev1.ResourceCPU: {Name: "one", Mode: Preempt},
+					},
+					Status: *NewStatus("insufficient unused quota for cpu in flavor one, 2 more needed"),
+					FlavorAssignmentAttempts: []FlavorAssignmentAttempt{
+						{
+							Flavor:                "one",
+							Mode:                  Preempt,
+							PreemptionPossibility: new(policy.NoCandidates),
+							Borrow:                1,
+							Reasons:               []string{"insufficient unused quota for cpu in flavor one, 2 more needed"},
+						},
+					},
+					Requests: corev1.ResourceList{
+						corev1.ResourceCPU: resource.MustParse("4"),
+					},
+					Count: 1,
+				}},
+				Borrowing: 1,
+				Usage: workload.Usage{Quota: workload.ResourceUsage{Assigned: resources.FlavorResourceQuantities{
+					{Flavor: "one", Resource: corev1.ResourceCPU}: resources.NewAmount(4_000),
+				}}},
+			},
+		},
+		"fair sharing with cohort reclaim keeps no oracle candidates as preempt": {
+			enableFairSharing: true,
+			wlPods: []kueue.PodSet{
+				*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 1).
+					Request(corev1.ResourceCPU, "4").
+					Obj(),
+			},
+			clusterQueue: *utiltestingapi.MakeClusterQueue("test-clusterqueue").
+				Preemption(kueue.ClusterQueuePreemption{
+					WithinClusterQueue:  kueue.PreemptionPolicyLowerPriority,
+					ReclaimWithinCohort: kueue.PreemptionPolicyAny,
+				}).
+				ResourceGroup(
+					*utiltestingapi.MakeFlavorQuotas("one").
+						Resource(corev1.ResourceCPU, "2").
+						Obj(),
+				).
+				Cohort("test-cohort").
+				Obj(),
+			clusterQueueUsage: resources.FlavorResourceQuantities{
+				{Flavor: "one", Resource: corev1.ResourceCPU}: resources.NewAmount(3_000),
+			},
+			secondaryClusterQueue: utiltestingapi.MakeClusterQueue("test-secondary-clusterqueue").
+				ResourceGroup(
+					*utiltestingapi.MakeFlavorQuotas("one").
+						Resource(corev1.ResourceCPU, "4").
+						Obj(),
+				).
+				Cohort("test-cohort").
+				Obj(),
+			secondaryClusterQueueUsage: resources.FlavorResourceQuantities{
+				{Flavor: "one", Resource: corev1.ResourceCPU}: resources.NewAmount(3_000),
+			},
+			simulationResult: map[resources.FlavorResource]simulationResultForFlavor{
+				{Flavor: "one", Resource: corev1.ResourceCPU}: {policy.NoCandidates, 1},
+			},
+			wantRepMode: Preempt,
+			wantAssignment: Assignment{
+				PodSets: []PodSetAssignment{{
+					Name: kueue.DefaultPodSetName,
+					Flavors: ResourceAssignment{
+						corev1.ResourceCPU: {Name: "one", Mode: Preempt},
+					},
+					Status: *NewStatus("insufficient unused quota for cpu in flavor one, 4 more needed"),
+					FlavorAssignmentAttempts: []FlavorAssignmentAttempt{
+						{
+							Flavor:                "one",
+							Mode:                  Preempt,
+							PreemptionPossibility: new(policy.NoCandidates),
+							Borrow:                1,
+							Reasons:               []string{"insufficient unused quota for cpu in flavor one, 4 more needed"},
+						},
+					},
+					Requests: corev1.ResourceList{
+						corev1.ResourceCPU: resource.MustParse("4"),
+					},
+					Count: 1,
+				}},
+				Borrowing: 1,
+				Usage: workload.Usage{Quota: workload.ResourceUsage{Assigned: resources.FlavorResourceQuantities{
+					{Flavor: "one", Resource: corev1.ResourceCPU}: resources.NewAmount(4_000),
+				}}},
+			},
+		},
+		"fair sharing with only same-queue preemption treats no oracle candidates as no fit": {
+			enableFairSharing: true,
+			wlPods: []kueue.PodSet{
+				*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 1).
+					Request(corev1.ResourceCPU, "4").
+					Obj(),
+			},
+			clusterQueue: *utiltestingapi.MakeClusterQueue("test-clusterqueue").
+				Preemption(kueue.ClusterQueuePreemption{
+					WithinClusterQueue:  kueue.PreemptionPolicyLowerPriority,
+					ReclaimWithinCohort: kueue.PreemptionPolicyNever,
+				}).
+				ResourceGroup(
+					*utiltestingapi.MakeFlavorQuotas("one").
+						Resource(corev1.ResourceCPU, "2").
+						Obj(),
+				).
+				Cohort("test-cohort").
+				Obj(),
+			clusterQueueUsage: resources.FlavorResourceQuantities{
+				{Flavor: "one", Resource: corev1.ResourceCPU}: resources.NewAmount(3_000),
+			},
+			secondaryClusterQueue: utiltestingapi.MakeClusterQueue("test-secondary-clusterqueue").
+				ResourceGroup(
+					*utiltestingapi.MakeFlavorQuotas("one").
+						Resource(corev1.ResourceCPU, "4").
+						Obj(),
+				).
+				Cohort("test-cohort").
+				Obj(),
+			secondaryClusterQueueUsage: resources.FlavorResourceQuantities{
+				{Flavor: "one", Resource: corev1.ResourceCPU}: resources.NewAmount(3_000),
+			},
+			simulationResult: map[resources.FlavorResource]simulationResultForFlavor{
+				{Flavor: "one", Resource: corev1.ResourceCPU}: {policy.NoCandidates, 1},
+			},
+			wantRepMode: NoFit,
+			wantAssignment: Assignment{
+				NoFitReason: kueue.WorkloadQuotaReservedReasonWaitingForQuota,
+				PodSets: []PodSetAssignment{{
+					Name: kueue.DefaultPodSetName,
+					FlavorAssignmentAttempts: []FlavorAssignmentAttempt{
+						{
+							Flavor:      "one",
+							Mode:        NoFit,
+							Borrow:      1,
+							NoFitReason: kueue.WorkloadQuotaReservedReasonWaitingForQuota,
+							Reasons: []string{
+								"insufficient unused quota for cpu in flavor one, 4 more needed",
+							},
+						},
+					},
+					Requests: corev1.ResourceList{
+						corev1.ResourceCPU: resource.MustParse("4"),
+					},
+					Status: *NewStatus("insufficient unused quota for cpu in flavor one, 4 more needed"),
+					Count:  1,
+				}},
+				Usage: workload.Usage{Quota: workload.ResourceUsage{Assigned: resources.FlavorResourceQuantities{}}},
 			},
 		},
 		"past min, but can preempt in ClusterQueue": {
@@ -1532,7 +2069,7 @@ func TestAssignFlavors(t *testing.T) {
 				PodSets: []PodSetAssignment{{
 					Name: kueue.DefaultPodSetName,
 					Flavors: ResourceAssignment{
-						corev1.ResourceCPU: {Name: "one", Mode: Preempt, TriedFlavorIdx: -1},
+						corev1.ResourceCPU: {Name: "one", Mode: Preempt},
 					},
 					Requests: corev1.ResourceList{
 						corev1.ResourceCPU: resource.MustParse("2"),
@@ -1542,7 +2079,7 @@ func TestAssignFlavors(t *testing.T) {
 						{
 							Flavor:                "one",
 							Mode:                  Preempt,
-							PreemptionPossibility: new(preemptioncommon.Preempt),
+							PreemptionPossibility: new(policy.Preempt),
 							Reasons:               []string{"insufficient unused quota for cpu in flavor one, 1 more needed"},
 						},
 					},
@@ -1580,14 +2117,14 @@ func TestAssignFlavors(t *testing.T) {
 				{Flavor: "one", Resource: corev1.ResourceCPU}: resources.NewAmount(8_000),
 			},
 			simulationResult: map[resources.FlavorResource]simulationResultForFlavor{
-				{Flavor: "one", Resource: corev1.ResourceCPU}: {preemptioncommon.Preempt, 1},
+				{Flavor: "one", Resource: corev1.ResourceCPU}: {policy.Preempt, 1},
 			},
 			wantRepMode: Preempt,
 			wantAssignment: Assignment{
 				PodSets: []PodSetAssignment{{
 					Name: kueue.DefaultPodSetName,
 					Flavors: ResourceAssignment{
-						corev1.ResourceCPU: {Name: "one", Mode: Preempt, TriedFlavorIdx: -1},
+						corev1.ResourceCPU: {Name: "one", Mode: Preempt},
 					},
 					Requests: corev1.ResourceList{
 						corev1.ResourceCPU: resource.MustParse("2"),
@@ -1597,7 +2134,7 @@ func TestAssignFlavors(t *testing.T) {
 						{
 							Flavor:                "one",
 							Mode:                  Preempt,
-							PreemptionPossibility: new(preemptioncommon.Preempt),
+							PreemptionPossibility: new(policy.Preempt),
 							Borrow:                1,
 							Reasons:               []string{"insufficient unused quota for cpu in flavor one, 2 more needed"},
 						},
@@ -1636,7 +2173,7 @@ func TestAssignFlavors(t *testing.T) {
 				PodSets: []PodSetAssignment{{
 					Name: kueue.DefaultPodSetName,
 					Flavors: ResourceAssignment{
-						corev1.ResourceCPU: {Name: "two", Mode: Preempt, TriedFlavorIdx: -1},
+						corev1.ResourceCPU: {Name: "two", Mode: Preempt},
 					},
 					Requests: corev1.ResourceList{
 						corev1.ResourceCPU: resource.MustParse("2"),
@@ -1655,7 +2192,7 @@ func TestAssignFlavors(t *testing.T) {
 						{
 							Flavor:                "two",
 							Mode:                  Preempt,
-							PreemptionPossibility: new(preemptioncommon.Preempt),
+							PreemptionPossibility: new(policy.Preempt),
 							Reasons:               []string{"insufficient unused quota for cpu in flavor two, 1 more needed"},
 						},
 					},
@@ -1700,7 +2237,7 @@ func TestAssignFlavors(t *testing.T) {
 					{
 						Name: "launcher",
 						Flavors: ResourceAssignment{
-							corev1.ResourceCPU: {Name: "one", Mode: Preempt, TriedFlavorIdx: -1},
+							corev1.ResourceCPU: {Name: "one", Mode: Preempt},
 						},
 						Requests: corev1.ResourceList{
 							corev1.ResourceCPU: resource.MustParse("2"),
@@ -1713,7 +2250,7 @@ func TestAssignFlavors(t *testing.T) {
 							{
 								Flavor:                "one",
 								Mode:                  Preempt,
-								PreemptionPossibility: new(preemptioncommon.Preempt),
+								PreemptionPossibility: new(policy.Preempt),
 								Reasons:               []string{"insufficient unused quota for cpu in flavor one, 1 more needed"},
 							},
 							{
@@ -1728,7 +2265,7 @@ func TestAssignFlavors(t *testing.T) {
 					{
 						Name: "workers",
 						Flavors: ResourceAssignment{
-							corev1.ResourceCPU: {Name: "tainted", Mode: Preempt, TriedFlavorIdx: -1},
+							corev1.ResourceCPU: {Name: "tainted", Mode: Preempt},
 						},
 						Requests: corev1.ResourceList{
 							corev1.ResourceCPU: resource.MustParse("10"),
@@ -1747,7 +2284,7 @@ func TestAssignFlavors(t *testing.T) {
 							{
 								Flavor:                "tainted",
 								Mode:                  Preempt,
-								PreemptionPossibility: new(preemptioncommon.Preempt),
+								PreemptionPossibility: new(policy.Preempt),
 								Reasons:               []string{"insufficient unused quota for cpu in flavor tainted, 3 more needed"},
 							},
 						},
@@ -1802,7 +2339,7 @@ func TestAssignFlavors(t *testing.T) {
 				PodSets: []PodSetAssignment{{
 					Name: kueue.DefaultPodSetName,
 					Flavors: ResourceAssignment{
-						corev1.ResourceCPU: &FlavorAssignment{Name: "default", Mode: Fit, TriedFlavorIdx: -1},
+						corev1.ResourceCPU: &FlavorAssignment{Name: "default", Mode: Fit},
 					},
 					Requests: corev1.ResourceList{
 						corev1.ResourceCPU: resource.MustParse("1"),
@@ -1837,8 +2374,8 @@ func TestAssignFlavors(t *testing.T) {
 				PodSets: []PodSetAssignment{{
 					Name: kueue.DefaultPodSetName,
 					Flavors: ResourceAssignment{
-						corev1.ResourceCPU: &FlavorAssignment{Name: "default", Mode: Fit, TriedFlavorIdx: -1},
-						"example.com/gpu":  &FlavorAssignment{Name: "default", Mode: Fit, TriedFlavorIdx: -1},
+						corev1.ResourceCPU: &FlavorAssignment{Name: "default", Mode: Fit},
+						"example.com/gpu":  &FlavorAssignment{Name: "default", Mode: Fit},
 					},
 					Requests: corev1.ResourceList{
 						corev1.ResourceCPU: resource.MustParse("1"),
@@ -1871,7 +2408,7 @@ func TestAssignFlavors(t *testing.T) {
 				PodSets: []PodSetAssignment{{
 					Name: kueue.DefaultPodSetName,
 					Flavors: ResourceAssignment{
-						"example.com/gpu": {Name: "two", Mode: Fit, TriedFlavorIdx: -1},
+						"example.com/gpu": {Name: "two", Mode: Fit},
 					},
 					Requests: corev1.ResourceList{"example.com/gpu": resource.MustParse("0")},
 				}},
@@ -1897,7 +2434,7 @@ func TestAssignFlavors(t *testing.T) {
 					{
 						Name: "head",
 						Flavors: ResourceAssignment{
-							corev1.ResourceCPU: {Name: "one", Mode: Fit, TriedFlavorIdx: 0},
+							corev1.ResourceCPU: {Name: "one", Mode: Fit, TriedFlavors: sets.New[kueue.ResourceFlavorReference]("one")},
 						},
 						Requests: corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("2")},
 						Count:    1,
@@ -1905,8 +2442,8 @@ func TestAssignFlavors(t *testing.T) {
 					{
 						Name: "workers",
 						Flavors: ResourceAssignment{
-							corev1.ResourceCPU: {Name: "two", Mode: Fit, TriedFlavorIdx: -1},
-							"example.com/gpu":  {Name: "two", Mode: Fit, TriedFlavorIdx: -1},
+							corev1.ResourceCPU: {Name: "two", Mode: Fit},
+							"example.com/gpu":  {Name: "two", Mode: Fit},
 						},
 						Requests: corev1.ResourceList{
 							corev1.ResourceCPU: resource.MustParse("0"),
@@ -1922,7 +2459,6 @@ func TestAssignFlavors(t *testing.T) {
 			},
 		},
 		"zero-count replacement probe includes earlier PodSet requests instead of quota deltas": {
-			featureGates: map[featuregate.Feature]bool{features.ElasticJobsViaWorkloadSlices: true},
 			wlPods: []kueue.PodSet{
 				*utiltestingapi.MakePodSet("head", 1).Request(corev1.ResourceCPU, "2").Obj(),
 				*utiltestingapi.MakePodSet("workers", 0).Request(corev1.ResourceCPU, "4").Obj(),
@@ -1957,7 +2493,7 @@ func TestAssignFlavors(t *testing.T) {
 					{
 						Name: "head",
 						Flavors: ResourceAssignment{
-							corev1.ResourceCPU: {Name: "one", Mode: Fit, TriedFlavorIdx: -1},
+							corev1.ResourceCPU: {Name: "one", Mode: Fit},
 						},
 						Requests: corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("2")},
 						Count:    1,
@@ -1965,7 +2501,7 @@ func TestAssignFlavors(t *testing.T) {
 					{
 						Name: "workers",
 						Flavors: ResourceAssignment{
-							corev1.ResourceCPU: {Name: "one", Mode: Fit, TriedFlavorIdx: -1},
+							corev1.ResourceCPU: {Name: "one", Mode: Fit},
 						},
 						Requests: corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("0")},
 					},
@@ -1991,16 +2527,16 @@ func TestAssignFlavors(t *testing.T) {
 					{
 						Name: "leader",
 						Flavors: ResourceAssignment{
-							corev1.ResourceCPU:  {Name: "three", Mode: Fit, TriedFlavorIdx: -1},
-							corev1.ResourcePods: {Name: "three", Mode: Fit, TriedFlavorIdx: -1},
+							corev1.ResourceCPU:  {Name: "three", Mode: Fit},
+							corev1.ResourcePods: {Name: "three", Mode: Fit},
 						},
 						Requests: corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("0"), corev1.ResourcePods: resource.MustParse("0")},
 					},
 					{
 						Name: "workers",
 						Flavors: ResourceAssignment{
-							corev1.ResourceCPU:  {Name: "three", Mode: Fit, TriedFlavorIdx: -1},
-							corev1.ResourcePods: {Name: "three", Mode: Fit, TriedFlavorIdx: -1},
+							corev1.ResourceCPU:  {Name: "three", Mode: Fit},
+							corev1.ResourcePods: {Name: "three", Mode: Fit},
 						},
 						Requests: corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("0"), corev1.ResourcePods: resource.MustParse("0")},
 					},
@@ -2033,7 +2569,7 @@ func TestAssignFlavors(t *testing.T) {
 					{
 						Name: "leader",
 						Flavors: ResourceAssignment{
-							corev1.ResourceCPU: {Name: "one", Mode: Fit, TriedFlavorIdx: 0},
+							corev1.ResourceCPU: {Name: "one", Mode: Fit, TriedFlavors: sets.New[kueue.ResourceFlavorReference]("one")},
 						},
 						Requests: corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("4")},
 						Count:    1,
@@ -2041,7 +2577,7 @@ func TestAssignFlavors(t *testing.T) {
 					{
 						Name: "workers",
 						Flavors: ResourceAssignment{
-							"example.com/gpu": {Name: "one", Mode: Fit, TriedFlavorIdx: 0},
+							"example.com/gpu": {Name: "one", Mode: Fit, TriedFlavors: sets.New[kueue.ResourceFlavorReference]("one")},
 						},
 						Requests: corev1.ResourceList{"example.com/gpu": resource.MustParse("0")},
 					},
@@ -2070,7 +2606,7 @@ func TestAssignFlavors(t *testing.T) {
 					{
 						Name: "leader",
 						Flavors: ResourceAssignment{
-							corev1.ResourceCPU: {Name: "one", Mode: Fit, TriedFlavorIdx: 0},
+							corev1.ResourceCPU: {Name: "one", Mode: Fit, TriedFlavors: sets.New[kueue.ResourceFlavorReference]("one")},
 						},
 						Requests: corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("4")},
 						Count:    1,
@@ -2078,7 +2614,7 @@ func TestAssignFlavors(t *testing.T) {
 					{
 						Name: "workers",
 						Flavors: ResourceAssignment{
-							"example.com/gpu": {Name: "one", Mode: Fit, TriedFlavorIdx: 0},
+							"example.com/gpu": {Name: "one", Mode: Fit, TriedFlavors: sets.New[kueue.ResourceFlavorReference]("one")},
 						},
 						Requests: corev1.ResourceList{"example.com/gpu": resource.MustParse("0")},
 					},
@@ -2107,7 +2643,7 @@ func TestAssignFlavors(t *testing.T) {
 					{
 						Name: "leader",
 						Flavors: ResourceAssignment{
-							corev1.ResourceCPU: {Name: "two", Mode: Fit, TriedFlavorIdx: -1},
+							corev1.ResourceCPU: {Name: "two", Mode: Fit},
 						},
 						Requests: corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("4")},
 						Count:    1,
@@ -2115,7 +2651,7 @@ func TestAssignFlavors(t *testing.T) {
 					{
 						Name: "workers",
 						Flavors: ResourceAssignment{
-							"example.com/gpu": {Name: "two", Mode: Fit, TriedFlavorIdx: -1},
+							"example.com/gpu": {Name: "two", Mode: Fit},
 						},
 						Requests: corev1.ResourceList{"example.com/gpu": resource.MustParse("1")},
 						Count:    1,
@@ -2145,7 +2681,7 @@ func TestAssignFlavors(t *testing.T) {
 					{
 						Name: "leader",
 						Flavors: ResourceAssignment{
-							corev1.ResourceCPU: {Name: "one", Mode: Fit, TriedFlavorIdx: 0},
+							corev1.ResourceCPU: {Name: "one", Mode: Fit, TriedFlavors: sets.New[kueue.ResourceFlavorReference]("one")},
 						},
 						Requests: corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("8")},
 						Count:    2,
@@ -2153,8 +2689,8 @@ func TestAssignFlavors(t *testing.T) {
 					{
 						Name: "workers",
 						Flavors: ResourceAssignment{
-							corev1.ResourceCPU: {Name: "one", Mode: Fit, TriedFlavorIdx: 0},
-							"example.com/gpu":  {Name: "one", Mode: Fit, TriedFlavorIdx: 0},
+							corev1.ResourceCPU: {Name: "one", Mode: Fit, TriedFlavors: sets.New[kueue.ResourceFlavorReference]("one")},
+							"example.com/gpu":  {Name: "one", Mode: Fit, TriedFlavors: sets.New[kueue.ResourceFlavorReference]("one")},
 						},
 						Requests: corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("0"), "example.com/gpu": resource.MustParse("0")},
 					},
@@ -2183,8 +2719,8 @@ func TestAssignFlavors(t *testing.T) {
 					{
 						Name: "leader",
 						Flavors: ResourceAssignment{
-							corev1.ResourcePods: {Name: "one", Mode: Fit, TriedFlavorIdx: 0},
-							corev1.ResourceCPU:  {Name: "one", Mode: Fit, TriedFlavorIdx: 0},
+							corev1.ResourcePods: {Name: "one", Mode: Fit, TriedFlavors: sets.New[kueue.ResourceFlavorReference]("one")},
+							corev1.ResourceCPU:  {Name: "one", Mode: Fit, TriedFlavors: sets.New[kueue.ResourceFlavorReference]("one")},
 						},
 						Requests: corev1.ResourceList{corev1.ResourcePods: resource.MustParse("2"), corev1.ResourceCPU: resource.MustParse("8")},
 						Count:    2,
@@ -2192,8 +2728,8 @@ func TestAssignFlavors(t *testing.T) {
 					{
 						Name: "workers",
 						Flavors: ResourceAssignment{
-							corev1.ResourcePods: {Name: "one", Mode: Fit, TriedFlavorIdx: 0},
-							"example.com/gpu":   {Name: "one", Mode: Fit, TriedFlavorIdx: 0},
+							corev1.ResourcePods: {Name: "one", Mode: Fit, TriedFlavors: sets.New[kueue.ResourceFlavorReference]("one")},
+							"example.com/gpu":   {Name: "one", Mode: Fit, TriedFlavors: sets.New[kueue.ResourceFlavorReference]("one")},
 						},
 						Requests: corev1.ResourceList{corev1.ResourcePods: resource.MustParse("0"), "example.com/gpu": resource.MustParse("0")},
 					},
@@ -2223,7 +2759,7 @@ func TestAssignFlavors(t *testing.T) {
 					{
 						Name: "leader",
 						Flavors: ResourceAssignment{
-							corev1.ResourceCPU: {Name: "one", Mode: Fit, TriedFlavorIdx: 0},
+							corev1.ResourceCPU: {Name: "one", Mode: Fit, TriedFlavors: sets.New[kueue.ResourceFlavorReference]("one")},
 						},
 						Requests: corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("4")},
 						Count:    1,
@@ -2231,7 +2767,7 @@ func TestAssignFlavors(t *testing.T) {
 					{
 						Name: "workers",
 						Flavors: ResourceAssignment{
-							"example.com/gpu": {Name: "one", Mode: Fit, TriedFlavorIdx: 0},
+							"example.com/gpu": {Name: "one", Mode: Fit, TriedFlavors: sets.New[kueue.ResourceFlavorReference]("one")},
 						},
 						Requests: corev1.ResourceList{"example.com/gpu": resource.MustParse("0")},
 					},
@@ -2260,7 +2796,7 @@ func TestAssignFlavors(t *testing.T) {
 					{
 						Name: "leader",
 						Flavors: ResourceAssignment{
-							corev1.ResourceCPU: {Name: "two", Mode: Fit, TriedFlavorIdx: -1},
+							corev1.ResourceCPU: {Name: "two", Mode: Fit},
 						},
 						Requests: corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("4")},
 						Count:    1,
@@ -2268,7 +2804,7 @@ func TestAssignFlavors(t *testing.T) {
 					{
 						Name: "workers",
 						Flavors: ResourceAssignment{
-							"example.com/gpu": {Name: "two", Mode: Fit, TriedFlavorIdx: -1},
+							"example.com/gpu": {Name: "two", Mode: Fit},
 						},
 						Requests: corev1.ResourceList{"example.com/gpu": resource.MustParse("0")},
 					},
@@ -2299,7 +2835,7 @@ func TestAssignFlavors(t *testing.T) {
 				PodSets: []PodSetAssignment{{
 					Name: kueue.DefaultPodSetName,
 					Flavors: ResourceAssignment{
-						"quota.example.com/gpu": {Name: "two", Mode: Fit, TriedFlavorIdx: -1},
+						"quota.example.com/gpu": {Name: "two", Mode: Fit},
 					},
 					Requests: corev1.ResourceList{"quota.example.com/gpu": resource.MustParse("0")},
 				}},
@@ -2308,9 +2844,105 @@ func TestAssignFlavors(t *testing.T) {
 				}}},
 			},
 		},
-		// A third flavor keeps the recorded index off the end of the list, so the
-		// assertion distinguishes the index of the flavor the probe settled on from
-		// the index of the last flavor the scan looked at.
+		// 3 Pods x 4e18 overflow to the MaxInt64 saturation value. Dividing that
+		// total by 3 would let 1 Pod fit at MaxInt64/3 and 2 Pods at 2*MaxInt64/3,
+		// so the reduced count has to be charged by the per-Pod request instead.
+		"partial admission charges the reduced count by its per-Pod request when the total saturated": {
+			wlPods: []kueue.PodSet{
+				*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 3).
+					Request("example.com/gpu", "4000000000000000000").Obj(),
+			},
+			clusterQueue: *utiltestingapi.MakeClusterQueue("test-clusterqueue").
+				ResourceGroup(
+					*utiltestingapi.MakeFlavorQuotas("default").Resource("example.com/gpu", "7000000000000000000").Obj(),
+				).Obj(),
+			counts:      workload.PodSetsCounts{kueue.DefaultPodSetName: 1},
+			wantRepMode: Fit,
+			wantAssignment: Assignment{
+				PodSets: []PodSetAssignment{{
+					Name: kueue.DefaultPodSetName,
+					Flavors: ResourceAssignment{
+						"example.com/gpu": {Name: "default", Mode: Fit},
+					},
+					Requests: corev1.ResourceList{"example.com/gpu": resource.MustParse("4000000000000000000")},
+					Count:    1,
+				}},
+				Usage: workload.Usage{Quota: workload.ResourceUsage{Assigned: resources.FlavorResourceQuantities{
+					{Flavor: "default", Resource: "example.com/gpu"}: resources.NewAmount(4_000_000_000_000_000_000),
+				}}},
+			},
+		},
+		"partial admission refuses the reduced count whose per-Pod requests exceed the quota": {
+			wlPods: []kueue.PodSet{
+				*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 3).
+					Request("example.com/gpu", "4000000000000000000").Obj(),
+			},
+			clusterQueue: *utiltestingapi.MakeClusterQueue("test-clusterqueue").
+				ResourceGroup(
+					*utiltestingapi.MakeFlavorQuotas("default").Resource("example.com/gpu", "7000000000000000000").Obj(),
+				).Obj(),
+			counts:      workload.PodSetsCounts{kueue.DefaultPodSetName: 2},
+			wantRepMode: NoFit,
+			wantAssignment: Assignment{
+				PodSets: []PodSetAssignment{{
+					Name:     kueue.DefaultPodSetName,
+					Requests: corev1.ResourceList{"example.com/gpu": resource.MustParse("8000000000000000000")},
+					Status: *NewStatus(
+						"insufficient quota for example.com/gpu in flavor default, previously considered podsets requests (0) + current podset request (8E) > maximum capacity (7E)",
+					),
+					FlavorAssignmentAttempts: []FlavorAssignmentAttempt{
+						{
+							Flavor: "default",
+							Mode:   NoFit,
+							Reasons: []string{
+								"insufficient quota for example.com/gpu in flavor default, previously considered podsets requests (0) + current podset request (8E) > maximum capacity (7E)",
+							},
+							NoFitReason: "ExceedsMaxQuota",
+						},
+					},
+					Count: 2,
+				}},
+				Usage:       workload.Usage{Quota: workload.ResourceUsage{Assigned: resources.FlavorResourceQuantities{}}},
+				NoFitReason: "ExceedsMaxQuota",
+			},
+		},
+		"partial admission scales only the PodSets present in counts": {
+			wlPods: []kueue.PodSet{
+				*utiltestingapi.MakePodSet("a", 3).Request(corev1.ResourceCPU, "1").Obj(),
+				*utiltestingapi.MakePodSet("b", 2).Request(corev1.ResourceCPU, "1").Obj(),
+			},
+			clusterQueue: *utiltestingapi.MakeClusterQueue("test-clusterqueue").
+				ResourceGroup(
+					*utiltestingapi.MakeFlavorQuotas("default").Resource(corev1.ResourceCPU, "10").Obj(),
+				).Obj(),
+			counts:      workload.PodSetsCounts{"a": 0},
+			wantRepMode: Fit,
+			wantAssignment: Assignment{
+				PodSets: []PodSetAssignment{
+					{
+						Name: "a",
+						Flavors: ResourceAssignment{
+							corev1.ResourceCPU: {Name: "default", Mode: Fit},
+						},
+						Requests: corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("0")},
+						Count:    0,
+					},
+					{
+						Name: "b",
+						Flavors: ResourceAssignment{
+							corev1.ResourceCPU: {Name: "default", Mode: Fit},
+						},
+						Requests: corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("2")},
+						Count:    2,
+					},
+				},
+				Usage: workload.Usage{Quota: workload.ResourceUsage{Assigned: resources.FlavorResourceQuantities{
+					{Flavor: "default", Resource: corev1.ResourceCPU}: resources.NewAmount(2_000),
+				}}},
+			},
+		},
+		// A successful zero-count probe does not retain retry progress, even when
+		// it selects a flavor before the end of the list.
 		"zero-count PodSet retains its probe with explicit counts": {
 			wlPods: []kueue.PodSet{
 				*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 0).
@@ -2322,13 +2954,13 @@ func TestAssignFlavors(t *testing.T) {
 					*utiltestingapi.MakeFlavorQuotas("two").Resource("example.com/gpu", "4").Obj(),
 					*utiltestingapi.MakeFlavorQuotas("three").Resource("example.com/gpu", "4").Obj(),
 				).Obj(),
-			counts:      []int32{0},
+			counts:      workload.PodSetsCounts{kueue.DefaultPodSetName: 0},
 			wantRepMode: Fit,
 			wantAssignment: Assignment{
 				PodSets: []PodSetAssignment{{
 					Name: kueue.DefaultPodSetName,
 					Flavors: ResourceAssignment{
-						"example.com/gpu": {Name: "two", Mode: Fit, TriedFlavorIdx: 1},
+						"example.com/gpu": {Name: "two", Mode: Fit},
 					},
 					Requests: corev1.ResourceList{"example.com/gpu": resource.MustParse("0")},
 				}},
@@ -2337,10 +2969,7 @@ func TestAssignFlavors(t *testing.T) {
 				}}},
 			},
 		},
-		// The second pass of the case above: resuming after the flavor the probe
-		// settled on must land on "three" and then wrap to -1, so the flavor the probe
-		// skipped is reachable again rather than excluded for good.
-		"zero-count PodSet resumes the flavor scan after a probe skip": {
+		"zero-count PodSet rechecks earlier suitable flavors on retry": {
 			wlPods: []kueue.PodSet{
 				*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 0).
 					Request("example.com/gpu", "1").Obj(),
@@ -2351,21 +2980,61 @@ func TestAssignFlavors(t *testing.T) {
 					*utiltestingapi.MakeFlavorQuotas("two").Resource("example.com/gpu", "4").Obj(),
 					*utiltestingapi.MakeFlavorQuotas("three").Resource("example.com/gpu", "4").Obj(),
 				).Obj(),
-			counts: []int32{0},
+			counts: workload.PodSetsCounts{kueue.DefaultPodSetName: 0},
 			flavorScanState: &workload.FlavorScanState{
-				LastTriedFlavorIndexes: []map[corev1.ResourceName]int{{"example.com/gpu": 1}},
+				TriedFlavors: []map[corev1.ResourceName]sets.Set[kueue.ResourceFlavorReference]{
+					{"example.com/gpu": sets.New[kueue.ResourceFlavorReference]("one", "two")},
+				},
 			},
 			wantRepMode: Fit,
 			wantAssignment: Assignment{
 				PodSets: []PodSetAssignment{{
 					Name: kueue.DefaultPodSetName,
 					Flavors: ResourceAssignment{
-						"example.com/gpu": {Name: "three", Mode: Fit, TriedFlavorIdx: -1},
+						"example.com/gpu": {Name: "two", Mode: Fit},
 					},
 					Requests: corev1.ResourceList{"example.com/gpu": resource.MustParse("0")},
 				}},
 				Usage: workload.Usage{Quota: workload.ResourceUsage{Assigned: resources.FlavorResourceQuantities{
-					{Flavor: "three", Resource: "example.com/gpu"}: resources.NewAmount(0),
+					{Flavor: "two", Resource: "example.com/gpu"}: resources.NewAmount(0),
+				}}},
+			},
+		},
+		"PodSet group resumes the flavor scan when leader does not request the resource": {
+			wlPods: []kueue.PodSet{
+				*utiltestingapi.MakePodSet("leader", 1).PodSetGroup("g").Obj(),
+				*utiltestingapi.MakePodSet("worker", 1).Request("example.com/gpu", "1").PodSetGroup("g").Obj(),
+			},
+			clusterQueue: *utiltestingapi.MakeClusterQueue("test-clusterqueue").
+				ResourceGroup(
+					*utiltestingapi.MakeFlavorQuotas("one").Resource("example.com/gpu", "1").Obj(),
+					*utiltestingapi.MakeFlavorQuotas("two").Resource("example.com/gpu", "1").Obj(),
+				).Obj(),
+			flavorScanState: &workload.FlavorScanState{
+				TriedFlavors: []map[corev1.ResourceName]sets.Set[kueue.ResourceFlavorReference]{
+					nil,
+					{"example.com/gpu": sets.New[kueue.ResourceFlavorReference]("one")},
+				},
+			},
+			wantRepMode: Fit,
+			wantAssignment: Assignment{
+				PodSets: []PodSetAssignment{
+					{
+						Name:     "leader",
+						Requests: corev1.ResourceList{},
+						Count:    1,
+					},
+					{
+						Name: "worker",
+						Flavors: ResourceAssignment{
+							"example.com/gpu": {Name: "two", Mode: Fit},
+						},
+						Requests: corev1.ResourceList{"example.com/gpu": resource.MustParse("1")},
+						Count:    1,
+					},
+				},
+				Usage: workload.Usage{Quota: workload.ResourceUsage{Assigned: resources.FlavorResourceQuantities{
+					{Flavor: "two", Resource: "example.com/gpu"}: resources.NewAmount(1),
 				}}},
 			},
 		},
@@ -2383,7 +3052,7 @@ func TestAssignFlavors(t *testing.T) {
 				PodSets: []PodSetAssignment{{
 					Name: kueue.DefaultPodSetName,
 					Flavors: ResourceAssignment{
-						corev1.ResourcePods: {Name: "two", Mode: Fit, TriedFlavorIdx: -1},
+						corev1.ResourcePods: {Name: "two", Mode: Fit},
 					},
 					Requests: corev1.ResourceList{corev1.ResourcePods: resource.MustParse("0")},
 				}},
@@ -2410,7 +3079,7 @@ func TestAssignFlavors(t *testing.T) {
 				PodSets: []PodSetAssignment{{
 					Name: kueue.DefaultPodSetName,
 					Flavors: ResourceAssignment{
-						"example.com/gpu": {Name: "two", Mode: Fit, TriedFlavorIdx: -1},
+						"example.com/gpu": {Name: "two", Mode: Fit},
 					},
 					Requests: corev1.ResourceList{"example.com/gpu": resource.MustParse("0")},
 				}},
@@ -2435,7 +3104,7 @@ func TestAssignFlavors(t *testing.T) {
 				PodSets: []PodSetAssignment{{
 					Name: kueue.DefaultPodSetName,
 					Flavors: ResourceAssignment{
-						"example.com/gpu": {Name: "two", Mode: Fit, TriedFlavorIdx: -1},
+						"example.com/gpu": {Name: "two", Mode: Fit},
 					},
 					Requests: corev1.ResourceList{"example.com/gpu": resource.MustParse("0")},
 				}},
@@ -2454,7 +3123,8 @@ func TestAssignFlavors(t *testing.T) {
 					*utiltestingapi.MakeFlavorQuotas("one").Resource("example.com/gpu", "0").Obj(),
 					*utiltestingapi.MakeFlavorQuotas("two").Resource("example.com/gpu", "0").Obj(),
 				).Obj(),
-			wantRepMode: Fit,
+			wantPendingFlavors: new(false),
+			wantRepMode:        Fit,
 			wantAssignment: Assignment{
 				ZeroCountFlavorFallback: "Assigned flavor one to zero-count PodSets [main] for resources [example.com/gpu] in ClusterQueue test-clusterqueue. " +
 					"No considered flavor could satisfy one pod per PodSet: " +
@@ -2464,13 +3134,213 @@ func TestAssignFlavors(t *testing.T) {
 				PodSets: []PodSetAssignment{{
 					Name: kueue.DefaultPodSetName,
 					Flavors: ResourceAssignment{
-						"example.com/gpu": {Name: "one", Mode: Fit, TriedFlavorIdx: 0},
+						"example.com/gpu": {Name: "one", Mode: Fit},
 					},
 					Requests: corev1.ResourceList{"example.com/gpu": resource.MustParse("0")},
 				}},
 				Usage: workload.Usage{Quota: workload.ResourceUsage{Assigned: resources.FlavorResourceQuantities{
 					{Flavor: "one", Resource: "example.com/gpu"}: resources.NewAmount(0),
 				}}},
+			},
+		},
+		"zero-count probe revisits a suitable flavor before falling back": {
+			wlPods: []kueue.PodSet{
+				*utiltestingapi.MakePodSet("worker", 0).Request("example.com/gpu", "1").Obj(),
+			},
+			clusterQueue: *utiltestingapi.MakeClusterQueue("test-clusterqueue").ResourceGroup(
+				*utiltestingapi.MakeFlavorQuotas("one").Resource("example.com/gpu", "2").Obj(),
+				*utiltestingapi.MakeFlavorQuotas("two").Resource("example.com/gpu", "0").Obj(),
+			).Obj(),
+			flavorScanState: &workload.FlavorScanState{
+				TriedFlavors: []map[corev1.ResourceName]sets.Set[kueue.ResourceFlavorReference]{
+					{"example.com/gpu": sets.New[kueue.ResourceFlavorReference]("one")},
+				},
+			},
+			wantRepMode: Fit,
+			wantAssignment: Assignment{
+				PodSets: []PodSetAssignment{{
+					Name:     "worker",
+					Flavors:  ResourceAssignment{"example.com/gpu": {Name: "one", Mode: Fit}},
+					Requests: corev1.ResourceList{"example.com/gpu": resource.MustParse("0")},
+				}},
+				Usage: workload.Usage{Quota: workload.ResourceUsage{Assigned: resources.FlavorResourceQuantities{
+					{Flavor: "one", Resource: "example.com/gpu"}: resources.NewAmount(0),
+				}}},
+			},
+		},
+		"zero-count probe does not request another retry while another PodSet waits": {
+			wlPods: []kueue.PodSet{
+				*utiltestingapi.MakePodSet("worker", 0).Request("example.com/gpu", "1").Obj(),
+				*utiltestingapi.MakePodSet("active", 1).Request("example.com/gpu", "1").Obj(),
+			},
+			clusterQueue: *utiltestingapi.MakeClusterQueue("test-clusterqueue").ResourceGroup(
+				*utiltestingapi.MakeFlavorQuotas("one").Resource("example.com/gpu", "2").Obj(),
+				*utiltestingapi.MakeFlavorQuotas("two").Resource("example.com/gpu", "0").Obj(),
+			).Obj(),
+			flavorScanState: &workload.FlavorScanState{
+				TriedFlavors: []map[corev1.ResourceName]sets.Set[kueue.ResourceFlavorReference]{
+					{"example.com/gpu": sets.New[kueue.ResourceFlavorReference]("one")},
+					{"example.com/gpu": nil},
+				},
+			},
+			clusterQueueUsage: resources.FlavorResourceQuantities{
+				{Flavor: "one", Resource: "example.com/gpu"}: resources.NewAmount(2),
+			},
+			simulationResult: map[resources.FlavorResource]simulationResultForFlavor{
+				{Flavor: "one", Resource: "example.com/gpu"}: {preemptionPossiblity: policy.NoCandidates},
+			},
+			wantPendingFlavors: new(false),
+			wantRepMode:        Preempt,
+			wantAssignment: Assignment{
+				PodSets: []PodSetAssignment{{
+					Name:     "worker",
+					Flavors:  ResourceAssignment{"example.com/gpu": {Name: "one", Mode: Fit}},
+					Requests: corev1.ResourceList{"example.com/gpu": resource.MustParse("0")},
+				}, {
+					Name:  "active",
+					Count: 1,
+					Status: *NewStatus(
+						"insufficient unused quota for example.com/gpu in flavor one, 1 more needed",
+						"insufficient quota for example.com/gpu in flavor two, previously considered podsets requests (0) + current podset request (1) > maximum capacity (0)",
+					),
+					Flavors:  ResourceAssignment{"example.com/gpu": {Name: "one", Mode: Preempt}},
+					Requests: corev1.ResourceList{"example.com/gpu": resource.MustParse("1")},
+				}},
+				Usage: workload.Usage{Quota: workload.ResourceUsage{Assigned: resources.FlavorResourceQuantities{
+					{Flavor: "one", Resource: "example.com/gpu"}: resources.NewAmount(1),
+				}}},
+			},
+		},
+		"zero-count fallback retries from the first compatible flavor": {
+			wlPods: []kueue.PodSet{
+				*utiltestingapi.MakePodSet("worker", 0).Request("example.com/gpu", "1").Obj(),
+			},
+			clusterQueue: *utiltestingapi.MakeClusterQueue("test-clusterqueue").ResourceGroup(
+				*utiltestingapi.MakeFlavorQuotas("one").Resource("example.com/gpu", "0").Obj(),
+				*utiltestingapi.MakeFlavorQuotas("two").Resource("example.com/gpu", "0").Obj(),
+				*utiltestingapi.MakeFlavorQuotas("three").Resource("example.com/gpu", "0").Obj(),
+			).Obj(),
+			flavorScanState: &workload.FlavorScanState{
+				TriedFlavors: []map[corev1.ResourceName]sets.Set[kueue.ResourceFlavorReference]{
+					{"example.com/gpu": sets.New[kueue.ResourceFlavorReference]("one", "two")},
+				},
+			},
+			wantPendingFlavors: new(false),
+			wantRepMode:        Fit,
+			wantAssignment: Assignment{
+				ZeroCountFlavorFallback: "Assigned flavor one to zero-count PodSets [worker] for resources [example.com/gpu] in ClusterQueue test-clusterqueue. " +
+					"No considered flavor could satisfy one pod per PodSet: " +
+					"insufficient quota for example.com/gpu in flavor one, previously considered podsets requests (0) + current podset request (1) > maximum capacity (0), " +
+					"insufficient quota for example.com/gpu in flavor three, previously considered podsets requests (0) + current podset request (1) > maximum capacity (0), " +
+					"insufficient quota for example.com/gpu in flavor two, previously considered podsets requests (0) + current podset request (1) > maximum capacity (0). " +
+					"Review capacity and flavor constraints before scaling up.",
+				PodSets: []PodSetAssignment{{
+					Name:     "worker",
+					Flavors:  ResourceAssignment{"example.com/gpu": {Name: "one", Mode: Fit}},
+					Requests: corev1.ResourceList{"example.com/gpu": resource.MustParse("0")},
+				}},
+				Usage: workload.Usage{Quota: workload.ResourceUsage{Assigned: resources.FlavorResourceQuantities{
+					{Flavor: "one", Resource: "example.com/gpu"}: resources.NewAmount(0),
+				}}},
+			},
+		},
+		"zero-count fallback does not request another retry while another PodSet waits": {
+			wlPods: []kueue.PodSet{
+				*utiltestingapi.MakePodSet("worker", 0).Request("example.com/gpu", "1").Obj(),
+				*utiltestingapi.MakePodSet("active", 1).Request("example.com/gpu", "1").Obj(),
+			},
+			clusterQueue: *utiltestingapi.MakeClusterQueue("test-clusterqueue").ResourceGroup(
+				*utiltestingapi.MakeFlavorQuotas("one").Resource("example.com/gpu", "0").Obj(),
+				*utiltestingapi.MakeFlavorQuotas("two").Resource("example.com/gpu", "0").Obj(),
+				*utiltestingapi.MakeFlavorQuotas("three").Resource("example.com/gpu", "0").Obj(),
+			).Obj(),
+			flavorScanState: &workload.FlavorScanState{
+				TriedFlavors: []map[corev1.ResourceName]sets.Set[kueue.ResourceFlavorReference]{
+					{"example.com/gpu": sets.New[kueue.ResourceFlavorReference]("one")},
+					{"example.com/gpu": nil},
+				},
+			},
+			wantPendingFlavors: new(false),
+			wantRepMode:        NoFit,
+			wantAssignment: Assignment{
+				ZeroCountFlavorFallback: "Assigned flavor one to zero-count PodSets [worker] for resources [example.com/gpu] in ClusterQueue test-clusterqueue. " +
+					"No considered flavor could satisfy one pod per PodSet: " +
+					"insufficient quota for example.com/gpu in flavor one, previously considered podsets requests (0) + current podset request (1) > maximum capacity (0), " +
+					"insufficient quota for example.com/gpu in flavor three, previously considered podsets requests (0) + current podset request (1) > maximum capacity (0), " +
+					"insufficient quota for example.com/gpu in flavor two, previously considered podsets requests (0) + current podset request (1) > maximum capacity (0). " +
+					"Review capacity and flavor constraints before scaling up.",
+				PodSets: []PodSetAssignment{{
+					Name:     "worker",
+					Flavors:  ResourceAssignment{"example.com/gpu": {Name: "one", Mode: Fit}},
+					Requests: corev1.ResourceList{"example.com/gpu": resource.MustParse("0")},
+				}, {
+					Name:     "active",
+					Count:    1,
+					Requests: corev1.ResourceList{"example.com/gpu": resource.MustParse("1")},
+					Status: *NewStatus(
+						"insufficient quota for example.com/gpu in flavor one, previously considered podsets requests (0) + current podset request (1) > maximum capacity (0)",
+						"insufficient quota for example.com/gpu in flavor two, previously considered podsets requests (0) + current podset request (1) > maximum capacity (0)",
+						"insufficient quota for example.com/gpu in flavor three, previously considered podsets requests (0) + current podset request (1) > maximum capacity (0)",
+					),
+				}},
+				NoFitReason: "ExceedsMaxQuota",
+				Usage: workload.Usage{Quota: workload.ResourceUsage{Assigned: resources.FlavorResourceQuantities{
+					{Flavor: "one", Resource: "example.com/gpu"}: resources.NewAmount(0),
+				}}},
+			},
+		},
+		"zero-count fallback respects node affinity on retry": {
+			wlPods: []kueue.PodSet{
+				*utiltestingapi.MakePodSet("worker", 0).Request("example.com/gpu", "1").NodeSelector(map[string]string{"type": "two"}).Obj(),
+			},
+			clusterQueue: *utiltestingapi.MakeClusterQueue("test-clusterqueue").ResourceGroup(
+				*utiltestingapi.MakeFlavorQuotas("one").Resource("example.com/gpu", "2").Obj(),
+				*utiltestingapi.MakeFlavorQuotas("two").Resource("example.com/gpu", "0").Obj(),
+			).Obj(),
+			flavorScanState: &workload.FlavorScanState{
+				TriedFlavors: []map[corev1.ResourceName]sets.Set[kueue.ResourceFlavorReference]{
+					{"example.com/gpu": sets.New[kueue.ResourceFlavorReference]("one")},
+				},
+			},
+			wantRepMode: Fit,
+			wantAssignment: Assignment{
+				ZeroCountFlavorFallback: "Assigned flavor two to zero-count PodSets [worker] for resources [example.com/gpu] in ClusterQueue test-clusterqueue. " +
+					"No considered flavor could satisfy one pod per PodSet: flavor one doesn't match node affinity, " +
+					"insufficient quota for example.com/gpu in flavor two, previously considered podsets requests (0) + current podset request (1) > maximum capacity (0). " +
+					"Review capacity and flavor constraints before scaling up.",
+				PodSets: []PodSetAssignment{{
+					Name:     "worker",
+					Flavors:  ResourceAssignment{"example.com/gpu": {Name: "two", Mode: Fit}},
+					Requests: corev1.ResourceList{"example.com/gpu": resource.MustParse("0")},
+				}},
+				Usage: workload.Usage{Quota: workload.ResourceUsage{Assigned: resources.FlavorResourceQuantities{
+					{Flavor: "two", Resource: "example.com/gpu"}: resources.NewAmount(0),
+				}}},
+			},
+		},
+		"positive count continues without revisiting earlier flavors": {
+			wlPods: []kueue.PodSet{
+				*utiltestingapi.MakePodSet("worker", 1).Request("example.com/gpu", "1").Obj(),
+			},
+			clusterQueue: *utiltestingapi.MakeClusterQueue("test-clusterqueue").ResourceGroup(
+				*utiltestingapi.MakeFlavorQuotas("one").Resource("example.com/gpu", "2").Obj(),
+				*utiltestingapi.MakeFlavorQuotas("two").Resource("example.com/gpu", "0").Obj(),
+			).Obj(),
+			flavorScanState: &workload.FlavorScanState{
+				TriedFlavors: []map[corev1.ResourceName]sets.Set[kueue.ResourceFlavorReference]{
+					{"example.com/gpu": sets.New[kueue.ResourceFlavorReference]("one")},
+				},
+			},
+			wantRepMode: NoFit,
+			wantAssignment: Assignment{
+				PodSets: []PodSetAssignment{{
+					Name:     "worker",
+					Requests: corev1.ResourceList{"example.com/gpu": resource.MustParse("1")},
+					Count:    1,
+					Status:   *NewStatus("insufficient quota for example.com/gpu in flavor two, previously considered podsets requests (0) + current podset request (1) > maximum capacity (0)"),
+				}},
+				Usage:       workload.Usage{Quota: workload.ResourceUsage{Assigned: resources.FlavorResourceQuantities{}}},
+				NoFitReason: "ExceedsMaxQuota",
 			},
 		},
 		"num pods fit": {
@@ -2492,8 +3362,8 @@ func TestAssignFlavors(t *testing.T) {
 					Name: kueue.DefaultPodSetName,
 					Flavors: ResourceAssignment{
 
-						corev1.ResourceCPU:  &FlavorAssignment{Name: "default", Mode: Fit, TriedFlavorIdx: -1},
-						corev1.ResourcePods: &FlavorAssignment{Name: "default", Mode: Fit, TriedFlavorIdx: -1},
+						corev1.ResourceCPU:  &FlavorAssignment{Name: "default", Mode: Fit},
+						corev1.ResourcePods: &FlavorAssignment{Name: "default", Mode: Fit},
 					},
 					Requests: corev1.ResourceList{
 						corev1.ResourceCPU:  resource.MustParse("3"),
@@ -2571,8 +3441,8 @@ func TestAssignFlavors(t *testing.T) {
 					Name: kueue.DefaultPodSetName,
 					Flavors: ResourceAssignment{
 
-						corev1.ResourceCPU:  &FlavorAssignment{Name: "default", Mode: Fit, TriedFlavorIdx: -1},
-						corev1.ResourcePods: &FlavorAssignment{Name: "default", Mode: Fit, TriedFlavorIdx: -1},
+						corev1.ResourceCPU:  &FlavorAssignment{Name: "default", Mode: Fit},
+						corev1.ResourcePods: &FlavorAssignment{Name: "default", Mode: Fit},
 					},
 					Requests: corev1.ResourceList{
 						corev1.ResourceCPU:  resource.MustParse("3"),
@@ -2614,8 +3484,8 @@ func TestAssignFlavors(t *testing.T) {
 					Name: kueue.DefaultPodSetName,
 					Flavors: ResourceAssignment{
 
-						corev1.ResourceCPU:  &FlavorAssignment{Name: "default", Mode: Fit, TriedFlavorIdx: -1},
-						corev1.ResourcePods: &FlavorAssignment{Name: "default", Mode: Fit, TriedFlavorIdx: -1},
+						corev1.ResourceCPU:  &FlavorAssignment{Name: "default", Mode: Fit},
+						corev1.ResourcePods: &FlavorAssignment{Name: "default", Mode: Fit},
 					},
 					Requests: corev1.ResourceList{
 						corev1.ResourceCPU:  resource.MustParse("5"),
@@ -2658,8 +3528,8 @@ func TestAssignFlavors(t *testing.T) {
 				PodSets: []PodSetAssignment{{
 					Name: kueue.DefaultPodSetName,
 					Flavors: ResourceAssignment{
-						corev1.ResourceCPU:  {Name: "one", Mode: Preempt, TriedFlavorIdx: 0},
-						corev1.ResourcePods: {Name: "one", Mode: Fit, TriedFlavorIdx: 0},
+						corev1.ResourceCPU:  {Name: "one", Mode: Preempt, TriedFlavors: sets.New[kueue.ResourceFlavorReference]("one")},
+						corev1.ResourcePods: {Name: "one", Mode: Fit, TriedFlavors: sets.New[kueue.ResourceFlavorReference]("one")},
 					},
 					Requests: corev1.ResourceList{
 						corev1.ResourceCPU:  resource.MustParse("9"),
@@ -2670,7 +3540,7 @@ func TestAssignFlavors(t *testing.T) {
 						{
 							Flavor:                "one",
 							Mode:                  Preempt,
-							PreemptionPossibility: new(preemptioncommon.Preempt),
+							PreemptionPossibility: new(policy.Preempt),
 							Reasons:               []string{"insufficient unused quota for cpu in flavor one, 1 more needed"},
 						},
 					},
@@ -2708,8 +3578,8 @@ func TestAssignFlavors(t *testing.T) {
 				PodSets: []PodSetAssignment{{
 					Name: kueue.DefaultPodSetName,
 					Flavors: ResourceAssignment{
-						corev1.ResourceCPU:  {Name: "one", Mode: Preempt, TriedFlavorIdx: 0},
-						corev1.ResourcePods: {Name: "one", Mode: Fit, TriedFlavorIdx: 0},
+						corev1.ResourceCPU:  {Name: "one", Mode: Preempt, TriedFlavors: sets.New[kueue.ResourceFlavorReference]("one")},
+						corev1.ResourcePods: {Name: "one", Mode: Fit, TriedFlavors: sets.New[kueue.ResourceFlavorReference]("one")},
 					},
 					Requests: corev1.ResourceList{
 						corev1.ResourceCPU:  resource.MustParse("9"),
@@ -2720,7 +3590,7 @@ func TestAssignFlavors(t *testing.T) {
 						{
 							Flavor:                "one",
 							Mode:                  Preempt,
-							PreemptionPossibility: new(preemptioncommon.Preempt),
+							PreemptionPossibility: new(policy.Preempt),
 							Reasons:               []string{"insufficient unused quota for cpu in flavor one, 1 more needed"},
 						},
 					},
@@ -2757,8 +3627,8 @@ func TestAssignFlavors(t *testing.T) {
 				PodSets: []PodSetAssignment{{
 					Name: kueue.DefaultPodSetName,
 					Flavors: ResourceAssignment{
-						corev1.ResourceCPU:  {Name: "two", Mode: Fit, TriedFlavorIdx: -1},
-						corev1.ResourcePods: {Name: "two", Mode: Fit, TriedFlavorIdx: -1},
+						corev1.ResourceCPU:  {Name: "two", Mode: Fit, TriedFlavors: sets.New[kueue.ResourceFlavorReference]("two")},
+						corev1.ResourcePods: {Name: "two", Mode: Fit, TriedFlavors: sets.New[kueue.ResourceFlavorReference]("two")},
 					},
 					Requests: corev1.ResourceList{
 						corev1.ResourceCPU:  resource.MustParse("9"),
@@ -2768,7 +3638,7 @@ func TestAssignFlavors(t *testing.T) {
 						{
 							Flavor:                "one",
 							Mode:                  Preempt,
-							PreemptionPossibility: new(preemptioncommon.Preempt),
+							PreemptionPossibility: new(policy.Preempt),
 							Reasons:               []string{"insufficient unused quota for cpu in flavor one, 1 more needed"},
 						},
 						{Flavor: "two", Mode: Fit},
@@ -2817,8 +3687,8 @@ func TestAssignFlavors(t *testing.T) {
 				PodSets: []PodSetAssignment{{
 					Name: kueue.DefaultPodSetName,
 					Flavors: ResourceAssignment{
-						corev1.ResourceCPU:  {Name: "one", Mode: Fit, TriedFlavorIdx: -1},
-						corev1.ResourcePods: {Name: "one", Mode: Fit, TriedFlavorIdx: -1},
+						corev1.ResourceCPU:  {Name: "one", Mode: Fit},
+						corev1.ResourcePods: {Name: "one", Mode: Fit},
 					},
 					Requests: corev1.ResourceList{
 						corev1.ResourceCPU:  resource.MustParse("9"),
@@ -2877,8 +3747,8 @@ func TestAssignFlavors(t *testing.T) {
 				PodSets: []PodSetAssignment{{
 					Name: kueue.DefaultPodSetName,
 					Flavors: ResourceAssignment{
-						corev1.ResourceCPU:  {Name: "two", Mode: Fit, TriedFlavorIdx: -1},
-						corev1.ResourcePods: {Name: "two", Mode: Fit, TriedFlavorIdx: -1},
+						corev1.ResourceCPU:  {Name: "two", Mode: Fit, TriedFlavors: sets.New[kueue.ResourceFlavorReference]("two")},
+						corev1.ResourcePods: {Name: "two", Mode: Fit, TriedFlavors: sets.New[kueue.ResourceFlavorReference]("two")},
 					},
 					Requests: corev1.ResourceList{
 						corev1.ResourceCPU:  resource.MustParse("9"),
@@ -2931,8 +3801,8 @@ func TestAssignFlavors(t *testing.T) {
 				PodSets: []PodSetAssignment{{
 					Name: kueue.DefaultPodSetName,
 					Flavors: ResourceAssignment{
-						corev1.ResourceCPU:  {Name: "one", Mode: Fit, TriedFlavorIdx: 0},
-						corev1.ResourcePods: {Name: "one", Mode: Fit, TriedFlavorIdx: 0},
+						corev1.ResourceCPU:  {Name: "one", Mode: Fit, TriedFlavors: sets.New[kueue.ResourceFlavorReference]("one")},
+						corev1.ResourcePods: {Name: "one", Mode: Fit, TriedFlavors: sets.New[kueue.ResourceFlavorReference]("one")},
 					},
 					Requests: corev1.ResourceList{
 						corev1.ResourceCPU:  resource.MustParse("9"),
@@ -2986,7 +3856,7 @@ func TestAssignFlavors(t *testing.T) {
 				{Flavor: "one", Resource: corev1.ResourceCPU}: resources.NewAmount(10_000),
 			},
 			simulationResult: map[resources.FlavorResource]simulationResultForFlavor{
-				{Flavor: "one", Resource: corev1.ResourceCPU}: {preemptioncommon.Preempt, 1},
+				{Flavor: "one", Resource: corev1.ResourceCPU}: {policy.Preempt, 1},
 			},
 			wantRepMode: Preempt,
 			wantAssignment: Assignment{
@@ -2994,7 +3864,7 @@ func TestAssignFlavors(t *testing.T) {
 				PodSets: []PodSetAssignment{{
 					Name: kueue.DefaultPodSetName,
 					Flavors: ResourceAssignment{
-						corev1.ResourceCPU: {Name: "one", Mode: Preempt, TriedFlavorIdx: 0},
+						corev1.ResourceCPU: {Name: "one", Mode: Preempt, TriedFlavors: sets.New[kueue.ResourceFlavorReference]("one")},
 					},
 					Status: *NewStatus("insufficient unused quota for cpu in flavor one, 10 more needed"),
 					Requests: corev1.ResourceList{
@@ -3004,7 +3874,7 @@ func TestAssignFlavors(t *testing.T) {
 						{
 							Flavor:                "one",
 							Mode:                  Preempt,
-							PreemptionPossibility: new(preemptioncommon.Preempt),
+							PreemptionPossibility: new(policy.Preempt),
 							Borrow:                1,
 							Reasons:               []string{"insufficient unused quota for cpu in flavor one, 10 more needed"},
 						},
@@ -3053,7 +3923,7 @@ func TestAssignFlavors(t *testing.T) {
 				{Flavor: "one", Resource: corev1.ResourceCPU}: resources.NewAmount(10_000),
 			},
 			simulationResult: map[resources.FlavorResource]simulationResultForFlavor{
-				{Flavor: "one", Resource: corev1.ResourceCPU}: {preemptioncommon.Preempt, 1},
+				{Flavor: "one", Resource: corev1.ResourceCPU}: {policy.Preempt, 1},
 			},
 			wantRepMode: Preempt,
 			wantAssignment: Assignment{
@@ -3061,7 +3931,7 @@ func TestAssignFlavors(t *testing.T) {
 				PodSets: []PodSetAssignment{{
 					Name: kueue.DefaultPodSetName,
 					Flavors: ResourceAssignment{
-						corev1.ResourceCPU: {Name: "one", Mode: Preempt, TriedFlavorIdx: 0},
+						corev1.ResourceCPU: {Name: "one", Mode: Preempt, TriedFlavors: sets.New[kueue.ResourceFlavorReference]("one")},
 					},
 					Status: *NewStatus("insufficient unused quota for cpu in flavor one, 10 more needed"),
 					Requests: corev1.ResourceList{
@@ -3071,7 +3941,7 @@ func TestAssignFlavors(t *testing.T) {
 						{
 							Flavor:                "one",
 							Mode:                  Preempt,
-							PreemptionPossibility: new(preemptioncommon.Preempt),
+							PreemptionPossibility: new(policy.Preempt),
 							Borrow:                1,
 							Reasons:               []string{"insufficient unused quota for cpu in flavor one, 10 more needed"},
 						},
@@ -3120,7 +3990,7 @@ func TestAssignFlavors(t *testing.T) {
 				{Flavor: "one", Resource: corev1.ResourceCPU}: resources.NewAmount(10_000),
 			},
 			simulationResult: map[resources.FlavorResource]simulationResultForFlavor{
-				{Flavor: "one", Resource: corev1.ResourceCPU}: {preemptioncommon.Preempt, 1},
+				{Flavor: "one", Resource: corev1.ResourceCPU}: {policy.Preempt, 1},
 			},
 			wantRepMode: Preempt,
 			wantAssignment: Assignment{
@@ -3128,7 +3998,7 @@ func TestAssignFlavors(t *testing.T) {
 				PodSets: []PodSetAssignment{{
 					Name: kueue.DefaultPodSetName,
 					Flavors: ResourceAssignment{
-						corev1.ResourceCPU: {Name: "one", Mode: Preempt, TriedFlavorIdx: 0},
+						corev1.ResourceCPU: {Name: "one", Mode: Preempt, TriedFlavors: sets.New[kueue.ResourceFlavorReference]("one")},
 					},
 					Status: *NewStatus("insufficient unused quota for cpu in flavor one, 10 more needed"),
 					Requests: corev1.ResourceList{
@@ -3138,7 +4008,7 @@ func TestAssignFlavors(t *testing.T) {
 						{
 							Flavor:                "one",
 							Mode:                  Preempt,
-							PreemptionPossibility: new(preemptioncommon.Preempt),
+							PreemptionPossibility: new(policy.Preempt),
 							Borrow:                1,
 							Reasons:               []string{"insufficient unused quota for cpu in flavor one, 10 more needed"},
 						},
@@ -3187,7 +4057,7 @@ func TestAssignFlavors(t *testing.T) {
 				{Flavor: "one", Resource: corev1.ResourceCPU}: resources.NewAmount(10_000),
 			},
 			simulationResult: map[resources.FlavorResource]simulationResultForFlavor{
-				{Flavor: "one", Resource: corev1.ResourceCPU}: {preemptioncommon.Preempt, 1},
+				{Flavor: "one", Resource: corev1.ResourceCPU}: {policy.Preempt, 1},
 			},
 			wantRepMode: Preempt,
 			wantAssignment: Assignment{
@@ -3195,7 +4065,7 @@ func TestAssignFlavors(t *testing.T) {
 				PodSets: []PodSetAssignment{{
 					Name: kueue.DefaultPodSetName,
 					Flavors: ResourceAssignment{
-						corev1.ResourceCPU: {Name: "one", Mode: Preempt, TriedFlavorIdx: 0},
+						corev1.ResourceCPU: {Name: "one", Mode: Preempt, TriedFlavors: sets.New[kueue.ResourceFlavorReference]("one")},
 					},
 					Status: *NewStatus("insufficient unused quota for cpu in flavor one, 10 more needed"),
 					Requests: corev1.ResourceList{
@@ -3205,7 +4075,7 @@ func TestAssignFlavors(t *testing.T) {
 						{
 							Flavor:                "one",
 							Mode:                  Preempt,
-							PreemptionPossibility: new(preemptioncommon.Preempt),
+							PreemptionPossibility: new(policy.Preempt),
 							Borrow:                1,
 							Reasons:               []string{"insufficient unused quota for cpu in flavor one, 10 more needed"},
 						},
@@ -3256,7 +4126,7 @@ func TestAssignFlavors(t *testing.T) {
 				PodSets: []PodSetAssignment{{
 					Name: kueue.DefaultPodSetName,
 					Flavors: ResourceAssignment{
-						corev1.ResourceCPU: {Name: "two", Mode: Fit, TriedFlavorIdx: -1},
+						corev1.ResourceCPU: {Name: "two", Mode: Fit, TriedFlavors: sets.New[kueue.ResourceFlavorReference]("two")},
 					},
 					Requests: corev1.ResourceList{
 						corev1.ResourceCPU: resource.MustParse("12"),
@@ -3311,7 +4181,7 @@ func TestAssignFlavors(t *testing.T) {
 				PodSets: []PodSetAssignment{{
 					Name: kueue.DefaultPodSetName,
 					Flavors: ResourceAssignment{
-						corev1.ResourceCPU: {Name: "two", Mode: Fit, TriedFlavorIdx: -1},
+						corev1.ResourceCPU: {Name: "two", Mode: Fit, TriedFlavors: sets.New[kueue.ResourceFlavorReference]("two")},
 					},
 					Requests: corev1.ResourceList{
 						corev1.ResourceCPU: resource.MustParse("12"),
@@ -3418,8 +4288,8 @@ func TestAssignFlavors(t *testing.T) {
 				PodSets: []PodSetAssignment{{
 					Name: kueue.DefaultPodSetName,
 					Flavors: ResourceAssignment{
-						corev1.ResourceCPU:  {Name: "two", Mode: Fit, TriedFlavorIdx: -1},
-						corev1.ResourcePods: {Name: "two", Mode: Fit, TriedFlavorIdx: -1},
+						corev1.ResourceCPU:  {Name: "two", Mode: Fit, TriedFlavors: sets.New[kueue.ResourceFlavorReference]("two")},
+						corev1.ResourcePods: {Name: "two", Mode: Fit, TriedFlavors: sets.New[kueue.ResourceFlavorReference]("two")},
 					},
 					Requests: corev1.ResourceList{
 						corev1.ResourceCPU:  resource.MustParse("9"),
@@ -3472,8 +4342,8 @@ func TestAssignFlavors(t *testing.T) {
 				PodSets: []PodSetAssignment{{
 					Name: kueue.DefaultPodSetName,
 					Flavors: ResourceAssignment{
-						corev1.ResourceCPU:  {Name: "one", Mode: Fit, TriedFlavorIdx: -1},
-						corev1.ResourcePods: {Name: "one", Mode: Fit, TriedFlavorIdx: -1},
+						corev1.ResourceCPU:  {Name: "one", Mode: Fit},
+						corev1.ResourcePods: {Name: "one", Mode: Fit},
 					},
 					Requests: corev1.ResourceList{
 						corev1.ResourceCPU:  resource.MustParse("9"),
@@ -3536,14 +4406,14 @@ func TestAssignFlavors(t *testing.T) {
 				{Flavor: "one", Resource: corev1.ResourceCPU}: resources.NewAmount(2_000),
 			},
 			simulationResult: map[resources.FlavorResource]simulationResultForFlavor{
-				{Flavor: "one", Resource: corev1.ResourceCPU}: {preemptioncommon.NoCandidates, 0},
+				{Flavor: "one", Resource: corev1.ResourceCPU}: {policy.NoCandidates, 0},
 			},
 			wantRepMode: Fit,
 			wantAssignment: Assignment{
 				PodSets: []PodSetAssignment{{
 					Name: kueue.DefaultPodSetName,
 					Flavors: ResourceAssignment{
-						corev1.ResourceCPU: {Name: "two", Mode: Fit, TriedFlavorIdx: -1},
+						corev1.ResourceCPU: {Name: "two", Mode: Fit},
 					},
 					Requests: corev1.ResourceList{
 						corev1.ResourceCPU: resource.MustParse("2"),
@@ -3552,7 +4422,7 @@ func TestAssignFlavors(t *testing.T) {
 						{
 							Flavor:                "one",
 							Mode:                  Preempt,
-							PreemptionPossibility: new(preemptioncommon.NoCandidates),
+							PreemptionPossibility: new(policy.NoCandidates),
 							Reasons:               []string{"insufficient unused quota for cpu in flavor one, 2 more needed"},
 						},
 						{Flavor: "two", Mode: Fit, Borrow: 1},
@@ -3603,14 +4473,14 @@ func TestAssignFlavors(t *testing.T) {
 				{Flavor: "one", Resource: corev1.ResourceCPU}: resources.NewAmount(2_000),
 			},
 			simulationResult: map[resources.FlavorResource]simulationResultForFlavor{
-				{Flavor: "one", Resource: corev1.ResourceCPU}: {preemptioncommon.NoCandidates, 0},
+				{Flavor: "one", Resource: corev1.ResourceCPU}: {policy.NoCandidates, 0},
 			},
 			wantRepMode: Fit,
 			wantAssignment: Assignment{
 				PodSets: []PodSetAssignment{{
 					Name: kueue.DefaultPodSetName,
 					Flavors: ResourceAssignment{
-						corev1.ResourceCPU: {Name: "two", Mode: Fit, TriedFlavorIdx: -1},
+						corev1.ResourceCPU: {Name: "two", Mode: Fit},
 					},
 					Requests: corev1.ResourceList{
 						corev1.ResourceCPU: resource.MustParse("2"),
@@ -3619,7 +4489,7 @@ func TestAssignFlavors(t *testing.T) {
 						{
 							Flavor:                "one",
 							Mode:                  Preempt,
-							PreemptionPossibility: new(preemptioncommon.NoCandidates),
+							PreemptionPossibility: new(policy.NoCandidates),
 							Reasons:               []string{"insufficient unused quota for cpu in flavor one, 2 more needed"},
 						},
 						{Flavor: "two", Mode: Fit, Borrow: 1},
@@ -3713,14 +4583,14 @@ func TestAssignFlavors(t *testing.T) {
 			// come from test-cohort. That is what makes this case exercise the
 			// borrowing relaxation granted by the PreemptionConfig.
 			simulationResult: map[resources.FlavorResource]simulationResultForFlavor{
-				{Flavor: "one", Resource: corev1.ResourceCPU}: {preemptioncommon.Reclaim, 1},
+				{Flavor: "one", Resource: corev1.ResourceCPU}: {policy.Reclaim, 1},
 			},
 			wantRepMode: Preempt,
 			wantAssignment: Assignment{
 				PodSets: []PodSetAssignment{{
 					Name: kueue.DefaultPodSetName,
 					Flavors: ResourceAssignment{
-						corev1.ResourceCPU: {Name: "one", Mode: Preempt, TriedFlavorIdx: -1},
+						corev1.ResourceCPU: {Name: "one", Mode: Preempt},
 					},
 					Requests: corev1.ResourceList{
 						corev1.ResourceCPU: resource.MustParse("2"),
@@ -3809,15 +4679,15 @@ func TestAssignFlavors(t *testing.T) {
 				Cohort("test-cohort").
 				Obj(),
 			simulationResult: map[resources.FlavorResource]simulationResultForFlavor{
-				{Flavor: "one", Resource: corev1.ResourceCPU}: {preemptioncommon.Preempt, 1},
+				{Flavor: "one", Resource: corev1.ResourceCPU}: {policy.Preempt, 1},
 			},
 			wantRepMode: Preempt,
 			wantAssignment: Assignment{
 				PodSets: []PodSetAssignment{{
 					Name: kueue.DefaultPodSetName,
 					Flavors: ResourceAssignment{
-						corev1.ResourceCPU:  {Name: "one", Mode: Preempt, TriedFlavorIdx: -1},
-						corev1.ResourcePods: {Name: "one", Mode: Fit, TriedFlavorIdx: -1},
+						corev1.ResourceCPU:  {Name: "one", Mode: Preempt},
+						corev1.ResourcePods: {Name: "one", Mode: Fit},
 					},
 					Requests: corev1.ResourceList{
 						corev1.ResourceCPU:  resource.MustParse("9"),
@@ -3828,7 +4698,7 @@ func TestAssignFlavors(t *testing.T) {
 						{
 							Flavor:                "one",
 							Mode:                  Preempt,
-							PreemptionPossibility: new(preemptioncommon.Preempt),
+							PreemptionPossibility: new(policy.Preempt),
 							Borrow:                1,
 							Reasons:               []string{"insufficient unused quota for cpu in flavor one, 1 more needed"},
 						},
@@ -3872,7 +4742,7 @@ func TestAssignFlavors(t *testing.T) {
 				{Flavor: "one", Resource: corev1.ResourceCPU}: resources.NewAmount(10_000),
 			},
 			simulationResult: map[resources.FlavorResource]simulationResultForFlavor{
-				{Flavor: "one", Resource: corev1.ResourceCPU}: {preemptioncommon.Preempt, 1},
+				{Flavor: "one", Resource: corev1.ResourceCPU}: {policy.Preempt, 1},
 			},
 			wantRepMode: Preempt,
 			wantAssignment: Assignment{
@@ -3880,7 +4750,7 @@ func TestAssignFlavors(t *testing.T) {
 				PodSets: []PodSetAssignment{{
 					Name: kueue.DefaultPodSetName,
 					Flavors: ResourceAssignment{
-						corev1.ResourceCPU: {Name: "one", Mode: Preempt, TriedFlavorIdx: 0},
+						corev1.ResourceCPU: {Name: "one", Mode: Preempt, TriedFlavors: sets.New[kueue.ResourceFlavorReference]("one")},
 					},
 					Status: *NewStatus("insufficient unused quota for cpu in flavor one, 10 more needed"),
 					Requests: corev1.ResourceList{
@@ -3890,7 +4760,7 @@ func TestAssignFlavors(t *testing.T) {
 						{
 							Flavor:                "one",
 							Mode:                  Preempt,
-							PreemptionPossibility: new(preemptioncommon.Preempt),
+							PreemptionPossibility: new(policy.Preempt),
 							Borrow:                1,
 							Reasons:               []string{"insufficient unused quota for cpu in flavor one, 10 more needed"},
 						},
@@ -3932,7 +4802,7 @@ func TestAssignFlavors(t *testing.T) {
 				{Flavor: "one", Resource: corev1.ResourceCPU}: resources.NewAmount(10_000),
 			},
 			simulationResult: map[resources.FlavorResource]simulationResultForFlavor{
-				{Flavor: "one", Resource: corev1.ResourceCPU}: {preemptioncommon.Preempt, 1},
+				{Flavor: "one", Resource: corev1.ResourceCPU}: {policy.Preempt, 1},
 			},
 			wantRepMode: Preempt,
 			wantAssignment: Assignment{
@@ -3940,7 +4810,7 @@ func TestAssignFlavors(t *testing.T) {
 				PodSets: []PodSetAssignment{{
 					Name: kueue.DefaultPodSetName,
 					Flavors: ResourceAssignment{
-						corev1.ResourceCPU: {Name: "one", Mode: Preempt, TriedFlavorIdx: 0},
+						corev1.ResourceCPU: {Name: "one", Mode: Preempt, TriedFlavors: sets.New[kueue.ResourceFlavorReference]("one")},
 					},
 					Status: *NewStatus("insufficient unused quota for cpu in flavor one, 10 more needed"),
 					Requests: corev1.ResourceList{
@@ -3950,7 +4820,7 @@ func TestAssignFlavors(t *testing.T) {
 						{
 							Flavor:                "one",
 							Mode:                  Preempt,
-							PreemptionPossibility: new(preemptioncommon.Preempt),
+							PreemptionPossibility: new(policy.Preempt),
 							Borrow:                1,
 							Reasons:               []string{"insufficient unused quota for cpu in flavor one, 10 more needed"},
 						},
@@ -3992,14 +4862,14 @@ func TestAssignFlavors(t *testing.T) {
 				{Flavor: "one", Resource: corev1.ResourceCPU}: resources.NewAmount(10_000),
 			},
 			simulationResult: map[resources.FlavorResource]simulationResultForFlavor{
-				{Flavor: "one", Resource: corev1.ResourceCPU}: {preemptioncommon.NoCandidates, 0},
+				{Flavor: "one", Resource: corev1.ResourceCPU}: {policy.NoCandidates, 0},
 			},
 			wantRepMode: Fit,
 			wantAssignment: Assignment{
 				PodSets: []PodSetAssignment{{
 					Name: kueue.DefaultPodSetName,
 					Flavors: ResourceAssignment{
-						corev1.ResourceCPU: {Name: "two", Mode: Fit, TriedFlavorIdx: -1},
+						corev1.ResourceCPU: {Name: "two", Mode: Fit},
 					},
 					Requests: corev1.ResourceList{
 						corev1.ResourceCPU: resource.MustParse("12"),
@@ -4051,14 +4921,14 @@ func TestAssignFlavors(t *testing.T) {
 				{Flavor: "one", Resource: corev1.ResourceCPU}: resources.NewAmount(10_000),
 			},
 			simulationResult: map[resources.FlavorResource]simulationResultForFlavor{
-				{Flavor: "one", Resource: corev1.ResourceCPU}: {preemptioncommon.NoCandidates, 0},
+				{Flavor: "one", Resource: corev1.ResourceCPU}: {policy.NoCandidates, 0},
 			},
 			wantRepMode: Fit,
 			wantAssignment: Assignment{
 				PodSets: []PodSetAssignment{{
 					Name: kueue.DefaultPodSetName,
 					Flavors: ResourceAssignment{
-						corev1.ResourceCPU: {Name: "two", Mode: Fit, TriedFlavorIdx: -1},
+						corev1.ResourceCPU: {Name: "two", Mode: Fit},
 					},
 					Requests: corev1.ResourceList{
 						corev1.ResourceCPU: resource.MustParse("12"),
@@ -4081,7 +4951,6 @@ func TestAssignFlavors(t *testing.T) {
 			},
 		},
 		"workload slice preemption fits in the original workload resource flavor": {
-			featureGates: map[featuregate.Feature]bool{features.ElasticJobsViaWorkloadSlices: true},
 			wlPods: []kueue.PodSet{
 				*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 1).
 					Request(corev1.ResourceCPU, "3").
@@ -4121,8 +4990,8 @@ func TestAssignFlavors(t *testing.T) {
 				PodSets: []PodSetAssignment{{
 					Name: kueue.DefaultPodSetName,
 					Flavors: ResourceAssignment{
-						corev1.ResourceCPU:    {Name: "two", Mode: Fit, TriedFlavorIdx: -1},
-						corev1.ResourceMemory: {Name: "two", Mode: Fit, TriedFlavorIdx: -1},
+						corev1.ResourceCPU:    {Name: "two", Mode: Fit},
+						corev1.ResourceMemory: {Name: "two", Mode: Fit},
 					},
 					Requests: corev1.ResourceList{
 						corev1.ResourceCPU:    resource.MustParse("3"),
@@ -4149,7 +5018,6 @@ func TestAssignFlavors(t *testing.T) {
 		},
 		"workload slice replacement with a non-adjacent PodSet group": {
 			// The replaced slice's requests come from its admission, which lists grouped PodSets together.
-			featureGates: map[featuregate.Feature]bool{features.ElasticJobsViaWorkloadSlices: true},
 			wlPods: []kueue.PodSet{
 				*utiltestingapi.MakePodSet("leader", 1).Request(corev1.ResourceCPU, "1").PodSetGroup("g").Obj(),
 				*utiltestingapi.MakePodSet("other", 1).Request(corev1.ResourceMemory, "1Gi").Obj(),
@@ -4188,21 +5056,21 @@ func TestAssignFlavors(t *testing.T) {
 				PodSets: []PodSetAssignment{
 					{
 						Name:                     "leader",
-						Flavors:                  ResourceAssignment{corev1.ResourceCPU: {Name: "one", Mode: Fit, TriedFlavorIdx: -1}},
+						Flavors:                  ResourceAssignment{corev1.ResourceCPU: {Name: "one", Mode: Fit}},
 						Requests:                 corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("1")},
 						FlavorAssignmentAttempts: []FlavorAssignmentAttempt{{Flavor: "one", Mode: Fit}},
 						Count:                    1,
 					},
 					{
 						Name:                     "worker",
-						Flavors:                  ResourceAssignment{corev1.ResourceCPU: {Name: "one", Mode: Fit, TriedFlavorIdx: -1}},
+						Flavors:                  ResourceAssignment{corev1.ResourceCPU: {Name: "one", Mode: Fit}},
 						Requests:                 corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("5")},
 						FlavorAssignmentAttempts: []FlavorAssignmentAttempt{{Flavor: "one", Mode: Fit}},
 						Count:                    5,
 					},
 					{
 						Name:                     "other",
-						Flavors:                  ResourceAssignment{corev1.ResourceMemory: {Name: "one", Mode: Fit, TriedFlavorIdx: -1}},
+						Flavors:                  ResourceAssignment{corev1.ResourceMemory: {Name: "one", Mode: Fit}},
 						Requests:                 corev1.ResourceList{corev1.ResourceMemory: resource.MustParse("1Gi")},
 						FlavorAssignmentAttempts: []FlavorAssignmentAttempt{{Flavor: "one", Mode: Fit}},
 						Count:                    1,
@@ -4214,8 +5082,73 @@ func TestAssignFlavors(t *testing.T) {
 				}}},
 			},
 		},
+		"workload slice replacement fits when growing PodSet precedes shrinking PodSet": {
+			wlPods: []kueue.PodSet{
+				*utiltestingapi.MakePodSet("head", 1).Obj(),
+				*utiltestingapi.MakePodSet("workers-b", 5).Obj(),
+				*utiltestingapi.MakePodSet("workers-a", 1).Obj(),
+			},
+			clusterQueue: *utiltestingapi.MakeClusterQueue("test-clusterqueue").
+				ResourceGroup(*utiltestingapi.MakeFlavorQuotas("one").
+					Resource(corev1.ResourcePods, "7").
+					Obj()).
+				Obj(),
+			clusterQueueUsage: resources.FlavorResourceQuantities{
+				{Flavor: "one", Resource: corev1.ResourcePods}: resources.NewAmount(7),
+			},
+			preemptWorkloadSlice: &workload.Info{
+				TotalRequests: []workload.PodSetResources{
+					{
+						Name:     "head",
+						Count:    1,
+						Requests: resources.NewRequestsFromMap(map[corev1.ResourceName]int64{corev1.ResourcePods: 1}),
+						Flavors:  map[corev1.ResourceName]kueue.ResourceFlavorReference{corev1.ResourcePods: "one"},
+					},
+					{
+						Name:     "workers-b",
+						Count:    2,
+						Requests: resources.NewRequestsFromMap(map[corev1.ResourceName]int64{corev1.ResourcePods: 2}),
+						Flavors:  map[corev1.ResourceName]kueue.ResourceFlavorReference{corev1.ResourcePods: "one"},
+					},
+					{
+						Name:     "workers-a",
+						Count:    4,
+						Requests: resources.NewRequestsFromMap(map[corev1.ResourceName]int64{corev1.ResourcePods: 4}),
+						Flavors:  map[corev1.ResourceName]kueue.ResourceFlavorReference{corev1.ResourcePods: "one"},
+					},
+				},
+			},
+			wantRepMode: Fit,
+			wantAssignment: Assignment{
+				PodSets: []PodSetAssignment{
+					{
+						Name:                     "head",
+						Flavors:                  ResourceAssignment{corev1.ResourcePods: {Name: "one", Mode: Fit}},
+						Requests:                 corev1.ResourceList{corev1.ResourcePods: resource.MustParse("1")},
+						FlavorAssignmentAttempts: []FlavorAssignmentAttempt{{Flavor: "one", Mode: Fit}},
+						Count:                    1,
+					},
+					{
+						Name:                     "workers-b",
+						Flavors:                  ResourceAssignment{corev1.ResourcePods: {Name: "one", Mode: Fit}},
+						Requests:                 corev1.ResourceList{corev1.ResourcePods: resource.MustParse("5")},
+						FlavorAssignmentAttempts: []FlavorAssignmentAttempt{{Flavor: "one", Mode: Fit}},
+						Count:                    5,
+					},
+					{
+						Name:                     "workers-a",
+						Flavors:                  ResourceAssignment{corev1.ResourcePods: {Name: "one", Mode: Fit}},
+						Requests:                 corev1.ResourceList{corev1.ResourcePods: resource.MustParse("1")},
+						FlavorAssignmentAttempts: []FlavorAssignmentAttempt{{Flavor: "one", Mode: Fit}},
+						Count:                    1,
+					},
+				},
+				Usage: workload.Usage{Quota: workload.ResourceUsage{Assigned: resources.FlavorResourceQuantities{
+					{Flavor: "one", Resource: corev1.ResourcePods}: resources.NewAmount(0),
+				}}},
+			},
+		},
 		"workload slice preemption does not fit in the original workload resource flavor": {
-			featureGates: map[featuregate.Feature]bool{features.ElasticJobsViaWorkloadSlices: true},
 			wlPods: []kueue.PodSet{
 				*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 1).
 					Request(corev1.ResourceCPU, "3").
@@ -4287,7 +5220,6 @@ func TestAssignFlavors(t *testing.T) {
 			// The replaced slice was scaled to zero on flavor "one"; nothing runs there,
 			// so the scale-up is free to fall through to flavor "two" when "one" is full.
 			featureGates: map[featuregate.Feature]bool{
-				features.ElasticJobsViaWorkloadSlices:                     true,
 				features.ElasticJobsViaWorkloadSlicesFlavorChangeFromZero: true,
 			},
 			wlPods: []kueue.PodSet{
@@ -4320,7 +5252,7 @@ func TestAssignFlavors(t *testing.T) {
 				PodSets: []PodSetAssignment{{
 					Name: kueue.DefaultPodSetName,
 					Flavors: ResourceAssignment{
-						corev1.ResourceCPU: {Name: "two", Mode: Fit, TriedFlavorIdx: -1},
+						corev1.ResourceCPU: {Name: "two", Mode: Fit},
 					},
 					Requests: corev1.ResourceList{
 						corev1.ResourceCPU: resource.MustParse("3"),
@@ -4345,7 +5277,6 @@ func TestAssignFlavors(t *testing.T) {
 			// Same scenario, but without ElasticJobsViaWorkloadSlicesFlavorChangeFromZero
 			// the replacement slice stays pinned to flavor "one" and does not fit.
 			featureGates: map[featuregate.Feature]bool{
-				features.ElasticJobsViaWorkloadSlices:                     true,
 				features.ElasticJobsViaWorkloadSlicesFlavorChangeFromZero: false,
 			},
 			wlPods: []kueue.PodSet{
@@ -4430,7 +5361,7 @@ func TestAssignFlavors(t *testing.T) {
 					{
 						Name: "fitting-podset",
 						Flavors: ResourceAssignment{
-							corev1.ResourceCPU: {Name: "one", Mode: Fit, TriedFlavorIdx: 0},
+							corev1.ResourceCPU: {Name: "one", Mode: Fit, TriedFlavors: sets.New[kueue.ResourceFlavorReference]("one")},
 						},
 						Requests: corev1.ResourceList{
 							corev1.ResourceCPU: resource.MustParse("1"),
@@ -4508,6 +5439,13 @@ func TestAssignFlavors(t *testing.T) {
 				}, tc.infoOptions...)
 				wlInfo.FlavorScanState = tc.flavorScanState
 
+				// cmp only compares up to len, so a write into spare capacity is invisible to a Workload diff.
+				tolerationsBefore := make([][]corev1.Toleration, len(tc.wlPods))
+				for i := range tc.wlPods {
+					ts := tc.wlPods[i].Template.Spec.Tolerations
+					tolerationsBefore[i] = slices.Clone(ts[:cap(ts)])
+				}
+
 				cache := schdcache.New(utiltesting.NewFakeClient())
 				if err := cache.AddClusterQueue(ctx, &tc.clusterQueue); err != nil {
 					t.Fatalf("Failed to add CQ to cache")
@@ -4567,6 +5505,12 @@ func TestAssignFlavors(t *testing.T) {
 					t.Errorf("e.assignFlavors(_).RepresentativeMode()=%s, want %s", repMode, tc.wantRepMode)
 				}
 
+				if tc.wantPendingFlavors != nil {
+					if got := assignment.FlavorScanState.PendingFlavors(); got != *tc.wantPendingFlavors {
+						t.Errorf("PendingFlavors() = %t, want %t", got, *tc.wantPendingFlavors)
+					}
+				}
+
 				var cmpOpts []cmp.Option
 				if !unadmittedWorkloadsObservabilityEnabled {
 					cmpOpts = append(cmpOpts, cmpopts.IgnoreFields(Assignment{}, "NoFitReason"))
@@ -4585,9 +5529,23 @@ func TestAssignFlavors(t *testing.T) {
 				}
 
 				flexAssertConsidered(t, tc.wantAssignment, assignment, cmpOpts...)
+
+				for i := range tc.wlPods {
+					ts := tc.wlPods[i].Template.Spec.Tolerations
+					if diff := cmp.Diff(tolerationsBefore[i], ts[:cap(ts)]); diff != "" {
+						t.Errorf("AssignFlavors wrote into the tolerations of PodSet %d (-before,+after):\n%s", i, diff)
+					}
+				}
 			})
 		}
 	}
+}
+
+// withSpareTolerationCapacity leaves room past len in the PodSet's tolerations,
+// where an append to them would write without reallocating.
+func withSpareTolerationCapacity(ps kueue.PodSet) kueue.PodSet {
+	ps.Template.Spec.Tolerations = slices.Grow(ps.Template.Spec.Tolerations, 1)
+	return ps
 }
 
 // We have 3 flavors: uno, due, tre. Each has 10 compute and 10 gpu.
@@ -4625,8 +5583,8 @@ func TestAssignFlavors_ReclaimBeforePriorityPreemption(t *testing.T) {
 				{Flavor: "tre", Resource: "gpu"}: resources.NewAmount(1),
 			},
 			simulationResult: map[resources.FlavorResource]simulationResultForFlavor{
-				{Flavor: "uno", Resource: "gpu"}: {preemptioncommon.Preempt, 0},
-				{Flavor: "due", Resource: "gpu"}: {preemptioncommon.Reclaim, 0},
+				{Flavor: "uno", Resource: "gpu"}: {policy.Preempt, 0},
+				{Flavor: "due", Resource: "gpu"}: {policy.Reclaim, 0},
 			},
 			wantMode:      Preempt,
 			wantAssigment: rfMap{"gpu": "due"},
@@ -4683,9 +5641,9 @@ func TestAssignFlavors_ReclaimBeforePriorityPreemption(t *testing.T) {
 				{Flavor: "tre", Resource: "gpu"}: resources.NewAmount(1),
 			},
 			simulationResult: map[resources.FlavorResource]simulationResultForFlavor{
-				{Flavor: "uno", Resource: "gpu"}: {preemptioncommon.Preempt, 0},
-				{Flavor: "due", Resource: "gpu"}: {preemptioncommon.Reclaim, 0},
-				{Flavor: "tre", Resource: "gpu"}: {preemptioncommon.Reclaim, 0},
+				{Flavor: "uno", Resource: "gpu"}: {policy.Preempt, 0},
+				{Flavor: "due", Resource: "gpu"}: {policy.Reclaim, 0},
+				{Flavor: "tre", Resource: "gpu"}: {policy.Reclaim, 0},
 			},
 			wantMode:      Preempt,
 			wantAssigment: rfMap{"gpu": "tre", "compute": "tre"},
@@ -4802,7 +5760,7 @@ func TestAssignFlavors_DeletedFlavors(t *testing.T) {
 				PodSets: []PodSetAssignment{{
 					Name: kueue.DefaultPodSetName,
 					Flavors: ResourceAssignment{
-						corev1.ResourceCPU: {Name: "flavor", Mode: Fit, TriedFlavorIdx: -1},
+						corev1.ResourceCPU: {Name: "flavor", Mode: Fit},
 					},
 					Requests: corev1.ResourceList{
 						corev1.ResourceCPU: resource.MustParse("3"),
@@ -4991,7 +5949,7 @@ func TestAssignFlavors_Hierarchical(t *testing.T) {
 				Preference:     new(kueue.PreemptionOverBorrowing),
 			},
 			simulationResult: map[resources.FlavorResource]simulationResultForFlavor{
-				{Flavor: "one", Resource: corev1.ResourceCPU}: {preemptioncommon.NoCandidates, 1},
+				{Flavor: "one", Resource: corev1.ResourceCPU}: {policy.NoCandidates, 1},
 			},
 			wantMode:      Fit,
 			wantAssigment: rfMap{corev1.ResourceCPU: "two"},
@@ -5216,7 +6174,7 @@ func TestWorkloadsTopologyRequests_ErrorBranches(t *testing.T) {
 				PodSets: []PodSetAssignment{{
 					Name: kueue.DefaultPodSetName,
 					Flavors: ResourceAssignment{
-						corev1.ResourceCPU: {Name: "default", Mode: Fit, TriedFlavorIdx: -1},
+						corev1.ResourceCPU: {Name: "default", Mode: Fit},
 					},
 					Count:  1,
 					Status: *NewStatus(),
@@ -5242,7 +6200,7 @@ func TestWorkloadsTopologyRequests_ErrorBranches(t *testing.T) {
 				PodSets: []PodSetAssignment{{
 					Name: kueue.DefaultPodSetName,
 					Flavors: ResourceAssignment{
-						corev1.ResourceCPU: {Name: "tas", Mode: Fit, TriedFlavorIdx: -1},
+						corev1.ResourceCPU: {Name: "tas", Mode: Fit},
 					},
 					Count:  1,
 					Status: *NewStatus(),
@@ -5271,8 +6229,8 @@ func TestWorkloadsTopologyRequests_ErrorBranches(t *testing.T) {
 				PodSets: []PodSetAssignment{{
 					Name: kueue.DefaultPodSetName,
 					Flavors: ResourceAssignment{
-						corev1.ResourceCPU:    {Name: "flavor-a", Mode: Fit, TriedFlavorIdx: 0},
-						corev1.ResourceMemory: {Name: "flavor-b", Mode: Fit, TriedFlavorIdx: 0},
+						corev1.ResourceCPU:    {Name: "flavor-a", Mode: Fit, TriedFlavors: sets.New[kueue.ResourceFlavorReference]("flavor-a")},
+						corev1.ResourceMemory: {Name: "flavor-b", Mode: Fit, TriedFlavors: sets.New[kueue.ResourceFlavorReference]("flavor-b")},
 					},
 					Count:  1,
 					Status: *NewStatus(),
@@ -5312,7 +6270,6 @@ func TestWorkloadsTopologyRequests_ErrorBranches(t *testing.T) {
 
 func TestWorkloadsTopologyRequests_ElasticJobsValidation(t *testing.T) {
 	_, log := utiltesting.ContextWithLog(t)
-	features.SetFeatureGateDuringTest(t, features.ElasticJobsViaWorkloadSlices, true)
 	features.SetFeatureGateDuringTest(t, features.ElasticJobsViaWorkloadSlicesWithTAS, true)
 
 	// Create a mock TAS flavor snapshot
@@ -5332,7 +6289,7 @@ func TestWorkloadsTopologyRequests_ElasticJobsValidation(t *testing.T) {
 				PodSets: []PodSetAssignment{{
 					Name: kueue.DefaultPodSetName,
 					Flavors: ResourceAssignment{
-						corev1.ResourceCPU: {Name: "tas", Mode: Fit, TriedFlavorIdx: -1},
+						corev1.ResourceCPU: {Name: "tas", Mode: Fit},
 					},
 					Count:  2,
 					Status: *NewStatus(),
@@ -5372,7 +6329,7 @@ func TestWorkloadsTopologyRequests_ElasticJobsValidation(t *testing.T) {
 				PodSets: []PodSetAssignment{{
 					Name: kueue.DefaultPodSetName,
 					Flavors: ResourceAssignment{
-						corev1.ResourceCPU: {Name: "tas", Mode: Fit, TriedFlavorIdx: -1},
+						corev1.ResourceCPU: {Name: "tas", Mode: Fit},
 					},
 					Count:  2,
 					Status: *NewStatus(),
@@ -5412,7 +6369,7 @@ func TestWorkloadsTopologyRequests_ElasticJobsValidation(t *testing.T) {
 				PodSets: []PodSetAssignment{{
 					Name: kueue.DefaultPodSetName,
 					Flavors: ResourceAssignment{
-						corev1.ResourceCPU: {Name: "tas", Mode: Fit, TriedFlavorIdx: -1},
+						corev1.ResourceCPU: {Name: "tas", Mode: Fit},
 					},
 					Count:  2,
 					Status: *NewStatus(),
@@ -5441,7 +6398,7 @@ func TestWorkloadsTopologyRequests_ElasticJobsValidation(t *testing.T) {
 				PodSets: []PodSetAssignment{{
 					Name: kueue.DefaultPodSetName,
 					Flavors: ResourceAssignment{
-						corev1.ResourceCPU: {Name: "tas", Mode: Fit, TriedFlavorIdx: -1},
+						corev1.ResourceCPU: {Name: "tas", Mode: Fit},
 					},
 					Count:  2,
 					Status: *NewStatus(),
@@ -5479,7 +6436,7 @@ func TestWorkloadsTopologyRequests_ElasticJobsValidation(t *testing.T) {
 				PodSets: []PodSetAssignment{{
 					Name: kueue.DefaultPodSetName,
 					Flavors: ResourceAssignment{
-						corev1.ResourceCPU: {Name: "tas", Mode: Fit, TriedFlavorIdx: -1},
+						corev1.ResourceCPU: {Name: "tas", Mode: Fit},
 					},
 					Count:  2,
 					Status: *NewStatus(),
@@ -5504,7 +6461,7 @@ func TestWorkloadsTopologyRequests_ElasticJobsValidation(t *testing.T) {
 				PodSets: []PodSetAssignment{{
 					Name: kueue.DefaultPodSetName,
 					Flavors: ResourceAssignment{
-						corev1.ResourceCPU: {Name: "tas", Mode: Fit, TriedFlavorIdx: -1},
+						corev1.ResourceCPU: {Name: "tas", Mode: Fit},
 					},
 					Count:  2,
 					Status: *NewStatus(),
@@ -5569,8 +6526,8 @@ func TestAssignment_TotalRequestsFor(t *testing.T) {
 					{
 						Name: kueue.DefaultPodSetName,
 						Flavors: ResourceAssignment{
-							corev1.ResourceCPU:    {Name: "default", Mode: Fit, TriedFlavorIdx: -1},
-							corev1.ResourceMemory: {Name: "default", Mode: Fit, TriedFlavorIdx: -1},
+							corev1.ResourceCPU:    {Name: "default", Mode: Fit},
+							corev1.ResourceMemory: {Name: "default", Mode: Fit},
 						},
 						Requests: corev1.ResourceList{
 							corev1.ResourceCPU:    resource.MustParse("1"),
@@ -5598,17 +6555,17 @@ func TestAssignment_TotalRequestsFor(t *testing.T) {
 				PodSets: []PodSetAssignment{
 					{
 						Name:    "leader",
-						Flavors: ResourceAssignment{corev1.ResourceCPU: {Name: "default", Mode: Fit, TriedFlavorIdx: -1}},
+						Flavors: ResourceAssignment{corev1.ResourceCPU: {Name: "default", Mode: Fit}},
 						Count:   1,
 					},
 					{
 						Name:    "worker",
-						Flavors: ResourceAssignment{corev1.ResourceCPU: {Name: "default", Mode: Fit, TriedFlavorIdx: -1}},
+						Flavors: ResourceAssignment{corev1.ResourceCPU: {Name: "default", Mode: Fit}},
 						Count:   3,
 					},
 					{
 						Name:    "other",
-						Flavors: ResourceAssignment{corev1.ResourceMemory: {Name: "default", Mode: Fit, TriedFlavorIdx: -1}},
+						Flavors: ResourceAssignment{corev1.ResourceMemory: {Name: "default", Mode: Fit}},
 						Count:   1,
 					},
 				},
@@ -5633,17 +6590,17 @@ func TestAssignment_TotalRequestsFor(t *testing.T) {
 				PodSets: []PodSetAssignment{
 					{
 						Name:    "leader",
-						Flavors: ResourceAssignment{corev1.ResourceCPU: {Name: "default", Mode: Fit, TriedFlavorIdx: -1}},
+						Flavors: ResourceAssignment{corev1.ResourceCPU: {Name: "default", Mode: Fit}},
 						Count:   1,
 					},
 					{
 						Name:    "worker",
-						Flavors: ResourceAssignment{corev1.ResourceCPU: {Name: "default", Mode: Fit, TriedFlavorIdx: -1}},
+						Flavors: ResourceAssignment{corev1.ResourceCPU: {Name: "default", Mode: Fit}},
 						Count:   4,
 					},
 					{
 						Name:    "other",
-						Flavors: ResourceAssignment{corev1.ResourceCPU: {Name: "default", Mode: Fit, TriedFlavorIdx: -1}},
+						Flavors: ResourceAssignment{corev1.ResourceCPU: {Name: "default", Mode: Fit}},
 						Count:   1,
 					},
 				},
@@ -5667,17 +6624,17 @@ func TestAssignment_TotalRequestsFor(t *testing.T) {
 				PodSets: []PodSetAssignment{
 					{
 						Name:    "leader",
-						Flavors: ResourceAssignment{corev1.ResourceCPU: {Name: "default", Mode: Fit, TriedFlavorIdx: -1}},
+						Flavors: ResourceAssignment{corev1.ResourceCPU: {Name: "default", Mode: Fit}},
 						Count:   1,
 					},
 					{
 						Name:    "worker",
-						Flavors: ResourceAssignment{corev1.ResourceCPU: {Name: "default", Mode: Fit, TriedFlavorIdx: -1}},
+						Flavors: ResourceAssignment{corev1.ResourceCPU: {Name: "default", Mode: Fit}},
 						Count:   5,
 					},
 					{
 						Name:    "other",
-						Flavors: ResourceAssignment{corev1.ResourceMemory: {Name: "default", Mode: Fit, TriedFlavorIdx: -1}},
+						Flavors: ResourceAssignment{corev1.ResourceMemory: {Name: "default", Mode: Fit}},
 						Count:   1,
 					},
 				},
@@ -5708,8 +6665,8 @@ func TestAssignment_TotalRequestsFor(t *testing.T) {
 					{
 						Name: kueue.DefaultPodSetName,
 						Flavors: ResourceAssignment{
-							corev1.ResourceCPU:    {Name: "default", Mode: Fit, TriedFlavorIdx: -1},
-							corev1.ResourceMemory: {Name: "default", Mode: Fit, TriedFlavorIdx: -1},
+							corev1.ResourceCPU:    {Name: "default", Mode: Fit},
+							corev1.ResourceMemory: {Name: "default", Mode: Fit},
 						},
 						Requests: corev1.ResourceList{
 							corev1.ResourceCPU:    resource.MustParse("1"),
@@ -5737,8 +6694,8 @@ func TestAssignment_TotalRequestsFor(t *testing.T) {
 					{
 						Name: kueue.DefaultPodSetName,
 						Flavors: ResourceAssignment{
-							corev1.ResourceCPU:    {Name: "default", Mode: Fit, TriedFlavorIdx: -1},
-							corev1.ResourceMemory: {Name: "default", Mode: Fit, TriedFlavorIdx: -1},
+							corev1.ResourceCPU:    {Name: "default", Mode: Fit},
+							corev1.ResourceMemory: {Name: "default", Mode: Fit},
 						},
 						Requests: corev1.ResourceList{
 							corev1.ResourceCPU:    resource.MustParse("1"),
@@ -5771,7 +6728,7 @@ func TestAssignment_TotalRequestsFor(t *testing.T) {
 					{
 						Name: kueue.DefaultPodSetName,
 						Flavors: ResourceAssignment{
-							corev1.ResourceCPU: {Name: "default", Mode: Preempt, TriedFlavorIdx: -1},
+							corev1.ResourceCPU: {Name: "default", Mode: Preempt},
 						},
 						Requests: corev1.ResourceList{
 							corev1.ResourceCPU: resource.MustParse("6"),
@@ -5800,8 +6757,8 @@ func TestAssignment_TotalRequestsFor(t *testing.T) {
 					{
 						Name: kueue.DefaultPodSetName,
 						Flavors: ResourceAssignment{
-							corev1.ResourceCPU:  {Name: "default", Mode: Fit, TriedFlavorIdx: -1},
-							corev1.ResourcePods: {Name: "default", Mode: Fit, TriedFlavorIdx: -1},
+							corev1.ResourceCPU:  {Name: "default", Mode: Fit},
+							corev1.ResourcePods: {Name: "default", Mode: Fit},
 						},
 						Requests: corev1.ResourceList{
 							corev1.ResourceCPU:  resource.MustParse("2"),
@@ -5830,8 +6787,8 @@ func TestAssignment_TotalRequestsFor(t *testing.T) {
 					{
 						Name: kueue.DefaultPodSetName,
 						Flavors: ResourceAssignment{
-							corev1.ResourceCPU:  {Name: "default", Mode: Preempt, TriedFlavorIdx: -1},
-							corev1.ResourcePods: {Name: "default", Mode: Preempt, TriedFlavorIdx: -1},
+							corev1.ResourceCPU:  {Name: "default", Mode: Preempt},
+							corev1.ResourcePods: {Name: "default", Mode: Preempt},
 						},
 						Count: 3,
 					},
@@ -5861,8 +6818,8 @@ func TestAssignment_TotalRequestsFor(t *testing.T) {
 					{
 						Name: kueue.DefaultPodSetName,
 						Flavors: ResourceAssignment{
-							corev1.ResourceCPU:    {Name: "default", Mode: Fit, TriedFlavorIdx: -1},
-							corev1.ResourceMemory: {Name: "default", Mode: Fit, TriedFlavorIdx: -1},
+							corev1.ResourceCPU:    {Name: "default", Mode: Fit},
+							corev1.ResourceMemory: {Name: "default", Mode: Fit},
 						},
 						Requests: corev1.ResourceList{
 							corev1.ResourceCPU:    resource.MustParse("1"),
@@ -5891,8 +6848,8 @@ func TestAssignment_TotalRequestsFor(t *testing.T) {
 					{
 						Name: "worker",
 						Flavors: ResourceAssignment{
-							corev1.ResourceCPU:    {Name: "default", Mode: Fit, TriedFlavorIdx: -1},
-							corev1.ResourceMemory: {Name: "default", Mode: Fit, TriedFlavorIdx: -1},
+							corev1.ResourceCPU:    {Name: "default", Mode: Fit},
+							corev1.ResourceMemory: {Name: "default", Mode: Fit},
 						},
 						Requests: corev1.ResourceList{
 							corev1.ResourceCPU:    resource.MustParse("1"),
@@ -5903,8 +6860,8 @@ func TestAssignment_TotalRequestsFor(t *testing.T) {
 					{
 						Name: "coordinator",
 						Flavors: ResourceAssignment{
-							corev1.ResourceCPU:    {Name: "default", Mode: Fit, TriedFlavorIdx: -1},
-							corev1.ResourceMemory: {Name: "default", Mode: Fit, TriedFlavorIdx: -1},
+							corev1.ResourceCPU:    {Name: "default", Mode: Fit},
+							corev1.ResourceMemory: {Name: "default", Mode: Fit},
 						},
 						Requests: corev1.ResourceList{
 							corev1.ResourceCPU:    resource.MustParse("2"),
@@ -6287,8 +7244,8 @@ func TestWorkloadsTopologyRequests_ZeroCountPodSetSkipped(t *testing.T) {
 	}{
 		"mixed: 1 completed (count=0) + 1 running (count=1)": {
 			podSets: []PodSetAssignment{
-				{Name: "completed-job", Flavors: ResourceAssignment{corev1.ResourceCPU: {Name: "tas", Mode: Fit, TriedFlavorIdx: -1}}, Count: 0, Status: *NewStatus()},
-				{Name: "running-job", Flavors: ResourceAssignment{corev1.ResourceCPU: {Name: "tas", Mode: Fit, TriedFlavorIdx: -1}}, Count: 1, Status: *NewStatus()},
+				{Name: "completed-job", Flavors: ResourceAssignment{corev1.ResourceCPU: {Name: "tas", Mode: Fit}}, Count: 0, Status: *NewStatus()},
+				{Name: "running-job", Flavors: ResourceAssignment{corev1.ResourceCPU: {Name: "tas", Mode: Fit}}, Count: 1, Status: *NewStatus()},
 			},
 			wlPodSets: []kueue.PodSet{
 				*utiltestingapi.MakePodSet("completed-job", 1).Request(corev1.ResourceCPU, "1").RequiredTopologyRequest(corev1.LabelHostname).Obj(),
@@ -6298,8 +7255,8 @@ func TestWorkloadsTopologyRequests_ZeroCountPodSetSkipped(t *testing.T) {
 		},
 		"all completed (count=0): no TAS requests": {
 			podSets: []PodSetAssignment{
-				{Name: "sampler-0", Flavors: ResourceAssignment{corev1.ResourceCPU: {Name: "tas", Mode: Fit, TriedFlavorIdx: -1}}, Count: 0, Status: *NewStatus()},
-				{Name: "controller", Flavors: ResourceAssignment{corev1.ResourceCPU: {Name: "tas", Mode: Fit, TriedFlavorIdx: -1}}, Count: 0, Status: *NewStatus()},
+				{Name: "sampler-0", Flavors: ResourceAssignment{corev1.ResourceCPU: {Name: "tas", Mode: Fit}}, Count: 0, Status: *NewStatus()},
+				{Name: "controller", Flavors: ResourceAssignment{corev1.ResourceCPU: {Name: "tas", Mode: Fit}}, Count: 0, Status: *NewStatus()},
 			},
 			wlPodSets: []kueue.PodSet{
 				*utiltestingapi.MakePodSet("sampler-0", 1).Request(corev1.ResourceCPU, "1").RequiredTopologyRequest(corev1.LabelHostname).Obj(),
@@ -6309,9 +7266,9 @@ func TestWorkloadsTopologyRequests_ZeroCountPodSetSkipped(t *testing.T) {
 		},
 		"3 podSets: 2 completed + 1 running": {
 			podSets: []PodSetAssignment{
-				{Name: "sampler-0", Flavors: ResourceAssignment{corev1.ResourceCPU: {Name: "tas", Mode: Fit, TriedFlavorIdx: -1}}, Count: 0, Status: *NewStatus()},
-				{Name: "sampler-1", Flavors: ResourceAssignment{corev1.ResourceCPU: {Name: "tas", Mode: Fit, TriedFlavorIdx: -1}}, Count: 1, Status: *NewStatus()},
-				{Name: "controller", Flavors: ResourceAssignment{corev1.ResourceCPU: {Name: "tas", Mode: Fit, TriedFlavorIdx: -1}}, Count: 0, Status: *NewStatus()},
+				{Name: "sampler-0", Flavors: ResourceAssignment{corev1.ResourceCPU: {Name: "tas", Mode: Fit}}, Count: 0, Status: *NewStatus()},
+				{Name: "sampler-1", Flavors: ResourceAssignment{corev1.ResourceCPU: {Name: "tas", Mode: Fit}}, Count: 1, Status: *NewStatus()},
+				{Name: "controller", Flavors: ResourceAssignment{corev1.ResourceCPU: {Name: "tas", Mode: Fit}}, Count: 0, Status: *NewStatus()},
 			},
 			wlPodSets: []kueue.PodSet{
 				*utiltestingapi.MakePodSet("sampler-0", 1).Request(corev1.ResourceCPU, "1").RequiredTopologyRequest(corev1.LabelHostname).Obj(),
@@ -6322,8 +7279,8 @@ func TestWorkloadsTopologyRequests_ZeroCountPodSetSkipped(t *testing.T) {
 		},
 		"all running: all get TAS requests": {
 			podSets: []PodSetAssignment{
-				{Name: "worker-0", Flavors: ResourceAssignment{corev1.ResourceCPU: {Name: "tas", Mode: Fit, TriedFlavorIdx: -1}}, Count: 2, Status: *NewStatus()},
-				{Name: "worker-1", Flavors: ResourceAssignment{corev1.ResourceCPU: {Name: "tas", Mode: Fit, TriedFlavorIdx: -1}}, Count: 3, Status: *NewStatus()},
+				{Name: "worker-0", Flavors: ResourceAssignment{corev1.ResourceCPU: {Name: "tas", Mode: Fit}}, Count: 2, Status: *NewStatus()},
+				{Name: "worker-1", Flavors: ResourceAssignment{corev1.ResourceCPU: {Name: "tas", Mode: Fit}}, Count: 3, Status: *NewStatus()},
 			},
 			wlPodSets: []kueue.PodSet{
 				*utiltestingapi.MakePodSet("worker-0", 2).Request(corev1.ResourceCPU, "1").RequiredTopologyRequest(corev1.LabelHostname).Obj(),
@@ -6620,9 +7577,6 @@ func TestAssignFlavors_NoFitDueToCapacityAndLimits(t *testing.T) {
 						}).Obj()).
 					Obj(),
 			),
-			featureGates: map[featuregate.Feature]bool{
-				features.ElasticJobsViaWorkloadSlices: true,
-			},
 			wantNoFitReason: "NoMatchingFlavor",
 			wantFlavorAttempts: map[kueue.ResourceFlavorReference]string{
 				"flavor-a": "NoMatchingFlavor",
@@ -6645,9 +7599,6 @@ func TestAssignFlavors_NoFitDueToCapacityAndLimits(t *testing.T) {
 				Request(corev1.ResourceCPU, "1").
 				RequiredTopologyRequest("rack").
 				Obj(),
-			featureGates: map[featuregate.Feature]bool{
-				features.TopologyAwareScheduling: true,
-			},
 			wantNoFitReason: "NoMatchingFlavor",
 			wantFlavorAttempts: map[kueue.ResourceFlavorReference]string{
 				"flavor-a": "NoMatchingFlavor",
@@ -6662,9 +7613,6 @@ func TestAssignFlavors_NoFitDueToCapacityAndLimits(t *testing.T) {
 			resourceFlavors: tasFlavors,
 			topologies: []*kueue.Topology{
 				utiltestingapi.MakeTopology("topology-tas").Levels("rack").Obj(),
-			},
-			featureGates: map[featuregate.Feature]bool{
-				features.TopologyAwareScheduling: true,
 			},
 			wantNoFitReason: "NoMatchingFlavor",
 			wantFlavorAttempts: map[kueue.ResourceFlavorReference]string{
@@ -6683,9 +7631,6 @@ func TestAssignFlavors_NoFitDueToCapacityAndLimits(t *testing.T) {
 			topologies: []*kueue.Topology{
 				utiltestingapi.MakeTopology("topology-tas").Levels("rack").Obj(),
 			},
-			featureGates: map[featuregate.Feature]bool{
-				features.TopologyAwareScheduling: true,
-			},
 			wantNoFitReason: "NoMatchingFlavor",
 			wantFlavorAttempts: map[kueue.ResourceFlavorReference]string{
 				"flavor-a":   "NoMatchingFlavor",
@@ -6694,9 +7639,6 @@ func TestAssignFlavors_NoFitDueToCapacityAndLimits(t *testing.T) {
 			},
 		},
 		"tas placement fails, cohort has no capacity": {
-			featureGates: map[featuregate.Feature]bool{
-				features.TopologyAwareScheduling: true,
-			},
 			resourceFlavors: tasFlavors,
 			cq:              tasCQ,
 			topologies: []*kueue.Topology{
@@ -6816,13 +7758,13 @@ func TestAssignFlavors_NoFitDueToCapacityAndLimits(t *testing.T) {
 			},
 			simulationResult: map[resources.FlavorResource]simulationResultForFlavor{
 				{Flavor: "flavor-shared", Resource: corev1.ResourceCPU}: {
-					preemptionPossiblity: preemptioncommon.NoCandidates,
+					preemptionPossiblity: policy.NoCandidates,
 				},
 				{Flavor: "flavor-shared", Resource: corev1.ResourceMemory}: {
-					preemptionPossiblity: preemptioncommon.NoCandidates,
+					preemptionPossiblity: policy.NoCandidates,
 				},
 				{Flavor: "flavor-a", Resource: corev1.ResourceCPU}: {
-					preemptionPossiblity: preemptioncommon.NoCandidates,
+					preemptionPossiblity: policy.NoCandidates,
 				},
 			},
 			resourceFlavors: sharedFlavors,
@@ -6837,7 +7779,6 @@ func TestAssignFlavors_NoFitDueToCapacityAndLimits(t *testing.T) {
 	for name, tc := range tests {
 		t.Run(name, func(t *testing.T) {
 			ctx, log := utiltesting.ContextWithLog(t)
-			features.SetFeatureGateDuringTest(t, features.UnadmittedWorkloadsObservability, true)
 			for fg, val := range tc.featureGates {
 				features.SetFeatureGateDuringTest(t, fg, val)
 			}
@@ -6921,11 +7862,13 @@ func TestAssignFlavors_NoFitDueToCapacityAndLimits(t *testing.T) {
 // managed resources. Such a PodSet has nothing of its own to match against, so it has to
 // inherit the flavor its group resolved to, or it cannot be placed later.
 //
+// The second-pass cases start from an admission, which keeps each group's PodSets together
+// even when they are not adjacent in the Workload. Each PodSet must keep its own flavor and
+// count, and the admission's order must not change, as the Workload webhook rejects that.
+//
 // Only the resolved flavors are in scope. Whether a resolution is usable for topology is
 // AssignTopology's judgement, and the rejections it raises are asserted in TestAssignTopology.
 func TestAssignFlavors_LeaderWorkerSetTASFlavor(t *testing.T) {
-	features.SetFeatureGateDuringTest(t, features.TopologyAwareScheduling, true)
-
 	resourceFlavors := map[kueue.ResourceFlavorReference]*kueue.ResourceFlavor{
 		"tas-a":   utiltestingapi.MakeResourceFlavor("tas-a").TopologyName("tas-topo-a").Obj(),
 		"tas-b":   utiltestingapi.MakeResourceFlavor("tas-b").TopologyName("tas-topo-b").Obj(),
@@ -6938,8 +7881,12 @@ func TestAssignFlavors_LeaderWorkerSetTASFlavor(t *testing.T) {
 
 	cases := map[string]struct {
 		wlPods            []kueue.PodSet
+		admission         *kueue.Admission
+		counts            workload.PodSetsCounts
 		clusterQueue      kueue.ClusterQueue
 		wantPodSetFlavors map[kueue.PodSetReference]ResourceAssignment
+		wantPodSets       []kueue.PodSetReference
+		wantCounts        map[kueue.PodSetReference]int32
 	}{
 		"leader without a managed request infers the group's TAS flavor": {
 			wlPods: []kueue.PodSet{
@@ -6965,8 +7912,8 @@ func TestAssignFlavors_LeaderWorkerSetTASFlavor(t *testing.T) {
 						Obj(),
 				).Obj(),
 			wantPodSetFlavors: map[kueue.PodSetReference]ResourceAssignment{
-				"leader": {"example.com/gpu-a": {Name: "tas-a", Mode: Fit, TriedFlavorIdx: -1}},
-				"worker": {"example.com/gpu-a": {Name: "tas-a", Mode: Fit, TriedFlavorIdx: -1}},
+				"leader": {"example.com/gpu-a": {Name: "tas-a", Mode: Fit}},
+				"worker": {"example.com/gpu-a": {Name: "tas-a", Mode: Fit}},
 			},
 		},
 		"leader without a group is rejected (ClusterQueue-wide fallback is not supported)": {
@@ -6990,7 +7937,7 @@ func TestAssignFlavors_LeaderWorkerSetTASFlavor(t *testing.T) {
 				).Obj(),
 			wantPodSetFlavors: map[kueue.PodSetReference]ResourceAssignment{
 				"leader": {},
-				"worker": {"example.com/gpu-a": {Name: "tas-a", Mode: Fit, TriedFlavorIdx: -1}},
+				"worker": {"example.com/gpu-a": {Name: "tas-a", Mode: Fit}},
 			},
 		},
 		"peers in the same group resolving to different TAS flavors are rejected": {
@@ -7022,9 +7969,9 @@ func TestAssignFlavors_LeaderWorkerSetTASFlavor(t *testing.T) {
 						Obj(),
 				).Obj(),
 			wantPodSetFlavors: map[kueue.PodSetReference]ResourceAssignment{
-				"leader":   {"example.com/gpu-a": {Name: "tas-a", Mode: Fit, TriedFlavorIdx: -1}, "example.com/gpu-b": {Name: "tas-b", Mode: Fit, TriedFlavorIdx: -1}},
-				"worker-a": {"example.com/gpu-a": {Name: "tas-a", Mode: Fit, TriedFlavorIdx: -1}},
-				"worker-b": {"example.com/gpu-b": {Name: "tas-b", Mode: Fit, TriedFlavorIdx: -1}},
+				"leader":   {"example.com/gpu-a": {Name: "tas-a", Mode: Fit}, "example.com/gpu-b": {Name: "tas-b", Mode: Fit}},
+				"worker-a": {"example.com/gpu-a": {Name: "tas-a", Mode: Fit}},
+				"worker-b": {"example.com/gpu-b": {Name: "tas-b", Mode: Fit}},
 			},
 		},
 		"multiple groups: leaders infer flavors from their own groups": {
@@ -7061,10 +8008,10 @@ func TestAssignFlavors_LeaderWorkerSetTASFlavor(t *testing.T) {
 				).Obj(),
 			wantPodSetFlavors: map[kueue.PodSetReference]ResourceAssignment{
 				// Verify both leaders inferred their flavors from their groups
-				"leader1": {"example.com/gpu-a": {Name: "tas-a", Mode: Fit, TriedFlavorIdx: -1}},
-				"worker1": {"example.com/gpu-a": {Name: "tas-a", Mode: Fit, TriedFlavorIdx: -1}},
-				"leader2": {"example.com/gpu-b": {Name: "tas-b", Mode: Fit, TriedFlavorIdx: -1}},
-				"worker2": {"example.com/gpu-b": {Name: "tas-b", Mode: Fit, TriedFlavorIdx: -1}},
+				"leader1": {"example.com/gpu-a": {Name: "tas-a", Mode: Fit}},
+				"worker1": {"example.com/gpu-a": {Name: "tas-a", Mode: Fit}},
+				"leader2": {"example.com/gpu-b": {Name: "tas-b", Mode: Fit}},
+				"worker2": {"example.com/gpu-b": {Name: "tas-b", Mode: Fit}},
 			},
 		},
 		"leader in group where peer resolves to non-TAS flavor is rejected": {
@@ -7091,8 +8038,185 @@ func TestAssignFlavors_LeaderWorkerSetTASFlavor(t *testing.T) {
 				).Obj(),
 			wantPodSetFlavors: map[kueue.PodSetReference]ResourceAssignment{
 				"leader": {},
-				"worker": {"example.com/gpu-a": {Name: "non-tas", Mode: Fit, TriedFlavorIdx: -1}},
+				"worker": {"example.com/gpu-a": {Name: "non-tas", Mode: Fit}},
 			},
+		},
+		"second pass: a non-adjacent group keeps its own flavor": {
+			wlPods: []kueue.PodSet{
+				*utiltestingapi.MakePodSet("leader", 1).Request(corev1.ResourceCPU, "1").
+					RequiredTopologyRequest(corev1.LabelHostname).PodSetGroup("g").Obj(),
+				*utiltestingapi.MakePodSet("other", 1).Request(corev1.ResourceCPU, "1").
+					RequiredTopologyRequest(corev1.LabelHostname).Obj(),
+				*utiltestingapi.MakePodSet("worker", 2).Request(corev1.ResourceCPU, "1").
+					RequiredTopologyRequest(corev1.LabelHostname).PodSetGroup("g").Obj(),
+			},
+			admission: utiltestingapi.MakeAdmission("test-clusterqueue").PodSets(
+				utiltestingapi.MakePodSetAssignment("leader").Count(1).Assignment(corev1.ResourceCPU, "tas-a", "1").
+					DelayedTopologyRequest(kueue.DelayedTopologyRequestStatePending).Obj(),
+				utiltestingapi.MakePodSetAssignment("worker").Count(2).Assignment(corev1.ResourceCPU, "tas-a", "2").
+					DelayedTopologyRequest(kueue.DelayedTopologyRequestStatePending).Obj(),
+				utiltestingapi.MakePodSetAssignment("other").Count(1).Assignment(corev1.ResourceCPU, "tas-b", "1").
+					DelayedTopologyRequest(kueue.DelayedTopologyRequestStatePending).Obj(),
+			).Obj(),
+			clusterQueue: *utiltestingapi.MakeClusterQueue("test-clusterqueue").
+				ResourceGroup(
+					*utiltestingapi.MakeFlavorQuotas("tas-a").Resource(corev1.ResourceCPU, "10").Obj(),
+					*utiltestingapi.MakeFlavorQuotas("tas-b").Resource(corev1.ResourceCPU, "10").Obj(),
+				).Obj(),
+			wantPodSetFlavors: map[kueue.PodSetReference]ResourceAssignment{
+				"leader": {corev1.ResourceCPU: {Name: "tas-a", Mode: Fit}},
+				"worker": {corev1.ResourceCPU: {Name: "tas-a", Mode: Fit}},
+				"other":  {corev1.ResourceCPU: {Name: "tas-b", Mode: Fit}},
+			},
+			wantPodSets: []kueue.PodSetReference{"leader", "worker", "other"},
+		},
+		"second pass: a non-adjacent leader without requests keeps the group's TAS flavor": {
+			wlPods: []kueue.PodSet{
+				*utiltestingapi.MakePodSet("worker", 2).Request(corev1.ResourceCPU, "1").
+					RequiredTopologyRequest(corev1.LabelHostname).PodSetGroup("g").Obj(),
+				*utiltestingapi.MakePodSet("other", 1).Request(corev1.ResourceCPU, "1").
+					RequiredTopologyRequest(corev1.LabelHostname).Obj(),
+				*utiltestingapi.MakePodSet("leader", 1).
+					RequiredTopologyRequest(corev1.LabelHostname).PodSetGroup("g").Obj(),
+			},
+			admission: utiltestingapi.MakeAdmission("test-clusterqueue").PodSets(
+				utiltestingapi.MakePodSetAssignment("worker").Count(2).Assignment(corev1.ResourceCPU, "tas-a", "2").
+					DelayedTopologyRequest(kueue.DelayedTopologyRequestStatePending).Obj(),
+				utiltestingapi.MakePodSetAssignment("leader").Count(1).Flavor(corev1.ResourceCPU, "tas-a").
+					DelayedTopologyRequest(kueue.DelayedTopologyRequestStatePending).Obj(),
+				utiltestingapi.MakePodSetAssignment("other").Count(1).Assignment(corev1.ResourceCPU, "tas-b", "1").
+					DelayedTopologyRequest(kueue.DelayedTopologyRequestStatePending).Obj(),
+			).Obj(),
+			clusterQueue: *utiltestingapi.MakeClusterQueue("test-clusterqueue").
+				ResourceGroup(
+					*utiltestingapi.MakeFlavorQuotas("tas-a").Resource(corev1.ResourceCPU, "10").Obj(),
+					*utiltestingapi.MakeFlavorQuotas("tas-b").Resource(corev1.ResourceCPU, "10").Obj(),
+				).Obj(),
+			wantPodSetFlavors: map[kueue.PodSetReference]ResourceAssignment{
+				"worker": {corev1.ResourceCPU: {Name: "tas-a", Mode: Fit}},
+				"leader": {corev1.ResourceCPU: {Name: "tas-a", Mode: Fit}},
+				"other":  {corev1.ResourceCPU: {Name: "tas-b", Mode: Fit}},
+			},
+			wantPodSets: []kueue.PodSetReference{"worker", "leader", "other"},
+		},
+		"second pass: a numeric group name does not match an ungrouped PodSet's admission position": {
+			wlPods: []kueue.PodSet{
+				*utiltestingapi.MakePodSet("x", 1).Request(corev1.ResourceCPU, "1").
+					RequiredTopologyRequest(corev1.LabelHostname).PodSetGroup("3").Obj(),
+				*utiltestingapi.MakePodSet("p", 1).Request(corev1.ResourceCPU, "1").
+					RequiredTopologyRequest(corev1.LabelHostname).Obj(),
+				*utiltestingapi.MakePodSet("q", 1).Request(corev1.ResourceCPU, "1").
+					RequiredTopologyRequest(corev1.LabelHostname).Obj(),
+				*utiltestingapi.MakePodSet("z", 1).Request(corev1.ResourceCPU, "1").
+					RequiredTopologyRequest(corev1.LabelHostname).PodSetGroup("3").Obj(),
+			},
+			admission: utiltestingapi.MakeAdmission("test-clusterqueue").PodSets(
+				utiltestingapi.MakePodSetAssignment("x").Count(1).Assignment(corev1.ResourceCPU, "tas-a", "1").
+					DelayedTopologyRequest(kueue.DelayedTopologyRequestStatePending).Obj(),
+				utiltestingapi.MakePodSetAssignment("z").Count(1).Assignment(corev1.ResourceCPU, "tas-a", "1").
+					DelayedTopologyRequest(kueue.DelayedTopologyRequestStatePending).Obj(),
+				utiltestingapi.MakePodSetAssignment("p").Count(1).Assignment(corev1.ResourceCPU, "tas-b", "1").
+					DelayedTopologyRequest(kueue.DelayedTopologyRequestStatePending).Obj(),
+				utiltestingapi.MakePodSetAssignment("q").Count(1).Assignment(corev1.ResourceCPU, "tas-b", "1").
+					DelayedTopologyRequest(kueue.DelayedTopologyRequestStatePending).Obj(),
+			).Obj(),
+			clusterQueue: *utiltestingapi.MakeClusterQueue("test-clusterqueue").
+				ResourceGroup(
+					*utiltestingapi.MakeFlavorQuotas("tas-a").Resource(corev1.ResourceCPU, "10").Obj(),
+					*utiltestingapi.MakeFlavorQuotas("tas-b").Resource(corev1.ResourceCPU, "10").Obj(),
+				).Obj(),
+			wantPodSetFlavors: map[kueue.PodSetReference]ResourceAssignment{
+				"x": {corev1.ResourceCPU: {Name: "tas-a", Mode: Fit}},
+				"z": {corev1.ResourceCPU: {Name: "tas-a", Mode: Fit}},
+				"p": {corev1.ResourceCPU: {Name: "tas-b", Mode: Fit}},
+				"q": {corev1.ResourceCPU: {Name: "tas-b", Mode: Fit}},
+			},
+			wantPodSets: []kueue.PodSetReference{"x", "z", "p", "q"},
+		},
+		"second pass: a numeric group name does not match an ungrouped PodSet's spec position": {
+			wlPods: []kueue.PodSet{
+				*utiltestingapi.MakePodSet("x", 1).Request(corev1.ResourceCPU, "1").
+					RequiredTopologyRequest(corev1.LabelHostname).PodSetGroup("1").Obj(),
+				*utiltestingapi.MakePodSet("p", 1).Request(corev1.ResourceCPU, "1").
+					RequiredTopologyRequest(corev1.LabelHostname).Obj(),
+				*utiltestingapi.MakePodSet("q", 1).Request(corev1.ResourceCPU, "1").
+					RequiredTopologyRequest(corev1.LabelHostname).Obj(),
+				*utiltestingapi.MakePodSet("z", 1).Request(corev1.ResourceCPU, "1").
+					RequiredTopologyRequest(corev1.LabelHostname).PodSetGroup("1").Obj(),
+			},
+			admission: utiltestingapi.MakeAdmission("test-clusterqueue").PodSets(
+				utiltestingapi.MakePodSetAssignment("x").Count(1).Assignment(corev1.ResourceCPU, "tas-a", "1").
+					DelayedTopologyRequest(kueue.DelayedTopologyRequestStatePending).Obj(),
+				utiltestingapi.MakePodSetAssignment("z").Count(1).Assignment(corev1.ResourceCPU, "tas-a", "1").
+					DelayedTopologyRequest(kueue.DelayedTopologyRequestStatePending).Obj(),
+				utiltestingapi.MakePodSetAssignment("p").Count(1).Assignment(corev1.ResourceCPU, "tas-b", "1").
+					DelayedTopologyRequest(kueue.DelayedTopologyRequestStatePending).Obj(),
+				utiltestingapi.MakePodSetAssignment("q").Count(1).Assignment(corev1.ResourceCPU, "tas-b", "1").
+					DelayedTopologyRequest(kueue.DelayedTopologyRequestStatePending).Obj(),
+			).Obj(),
+			clusterQueue: *utiltestingapi.MakeClusterQueue("test-clusterqueue").
+				ResourceGroup(
+					*utiltestingapi.MakeFlavorQuotas("tas-a").Resource(corev1.ResourceCPU, "10").Obj(),
+					*utiltestingapi.MakeFlavorQuotas("tas-b").Resource(corev1.ResourceCPU, "10").Obj(),
+				).Obj(),
+			wantPodSetFlavors: map[kueue.PodSetReference]ResourceAssignment{
+				"x": {corev1.ResourceCPU: {Name: "tas-a", Mode: Fit}},
+				"z": {corev1.ResourceCPU: {Name: "tas-a", Mode: Fit}},
+				"p": {corev1.ResourceCPU: {Name: "tas-b", Mode: Fit}},
+				"q": {corev1.ResourceCPU: {Name: "tas-b", Mode: Fit}},
+			},
+			wantPodSets: []kueue.PodSetReference{"x", "z", "p", "q"},
+		},
+		"a numeric group name does not match an ungrouped PodSet's spec position": {
+			wlPods: []kueue.PodSet{
+				*utiltestingapi.MakePodSet("x", 1).Request(corev1.ResourceCPU, "1").
+					RequiredTopologyRequest(corev1.LabelHostname).PodSetGroup("1").Obj(),
+				*utiltestingapi.MakePodSet("p", 1).Request(corev1.ResourceCPU, "1").
+					RequiredTopologyRequest(corev1.LabelHostname).Obj(),
+				*utiltestingapi.MakePodSet("z", 1).Request(corev1.ResourceCPU, "1").
+					RequiredTopologyRequest(corev1.LabelHostname).PodSetGroup("1").Obj(),
+			},
+			clusterQueue: *utiltestingapi.MakeClusterQueue("test-clusterqueue").
+				ResourceGroup(
+					*utiltestingapi.MakeFlavorQuotas("tas-a").Resource(corev1.ResourceCPU, "10").Obj(),
+				).Obj(),
+			wantPodSetFlavors: map[kueue.PodSetReference]ResourceAssignment{
+				"x": {corev1.ResourceCPU: {Name: "tas-a", Mode: Fit}},
+				"z": {corev1.ResourceCPU: {Name: "tas-a", Mode: Fit}},
+				"p": {corev1.ResourceCPU: {Name: "tas-a", Mode: Fit}},
+			},
+			wantPodSets: []kueue.PodSetReference{"x", "z", "p"},
+		},
+		"second pass: reduced counts apply to their own non-adjacent PodSets": {
+			wlPods: []kueue.PodSet{
+				*utiltestingapi.MakePodSet("leader", 1).Request(corev1.ResourceCPU, "1").
+					RequiredTopologyRequest(corev1.LabelHostname).PodSetGroup("g").Obj(),
+				*utiltestingapi.MakePodSet("other", 3).Request(corev1.ResourceCPU, "1").
+					RequiredTopologyRequest(corev1.LabelHostname).Obj(),
+				*utiltestingapi.MakePodSet("worker", 4).Request(corev1.ResourceCPU, "1").
+					RequiredTopologyRequest(corev1.LabelHostname).PodSetGroup("g").Obj(),
+			},
+			admission: utiltestingapi.MakeAdmission("test-clusterqueue").PodSets(
+				utiltestingapi.MakePodSetAssignment("leader").Count(1).Assignment(corev1.ResourceCPU, "tas-a", "1").
+					DelayedTopologyRequest(kueue.DelayedTopologyRequestStatePending).Obj(),
+				utiltestingapi.MakePodSetAssignment("worker").Count(4).Assignment(corev1.ResourceCPU, "tas-a", "4").
+					DelayedTopologyRequest(kueue.DelayedTopologyRequestStatePending).Obj(),
+				utiltestingapi.MakePodSetAssignment("other").Count(3).Assignment(corev1.ResourceCPU, "tas-b", "3").
+					DelayedTopologyRequest(kueue.DelayedTopologyRequestStatePending).Obj(),
+			).Obj(),
+			counts: workload.PodSetsCounts{"leader": 1, "other": 2, "worker": 3},
+			clusterQueue: *utiltestingapi.MakeClusterQueue("test-clusterqueue").
+				ResourceGroup(
+					*utiltestingapi.MakeFlavorQuotas("tas-a").Resource(corev1.ResourceCPU, "10").Obj(),
+					*utiltestingapi.MakeFlavorQuotas("tas-b").Resource(corev1.ResourceCPU, "10").Obj(),
+				).Obj(),
+			wantPodSetFlavors: map[kueue.PodSetReference]ResourceAssignment{
+				"leader": {corev1.ResourceCPU: {Name: "tas-a", Mode: Fit}},
+				"worker": {corev1.ResourceCPU: {Name: "tas-a", Mode: Fit}},
+				"other":  {corev1.ResourceCPU: {Name: "tas-b", Mode: Fit}},
+			},
+			wantPodSets: []kueue.PodSetReference{"leader", "worker", "other"},
+			wantCounts:  map[kueue.PodSetReference]int32{"leader": 1, "worker": 3, "other": 2},
 		},
 	}
 
@@ -7100,7 +8224,11 @@ func TestAssignFlavors_LeaderWorkerSetTASFlavor(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			ctx, log := utiltesting.ContextWithLog(t)
 
-			wlInfo := workload.NewInfo(log, &kueue.Workload{Spec: kueue.WorkloadSpec{PodSets: tc.wlPods}})
+			wl := &kueue.Workload{Spec: kueue.WorkloadSpec{PodSets: tc.wlPods}}
+			if tc.admission != nil {
+				wl = utiltestingapi.MakeWorkload("wl", "default").PodSets(tc.wlPods...).ReserveQuotaAt(tc.admission, time.Now()).Obj()
+			}
+			wlInfo := workload.NewInfo(log, wl)
 
 			cache := schdcache.New(utiltesting.NewFakeClient())
 			if err := cache.AddClusterQueue(ctx, &tc.clusterQueue); err != nil {
@@ -7149,14 +8277,28 @@ func TestAssignFlavors_LeaderWorkerSetTASFlavor(t *testing.T) {
 			}
 
 			assigner := New(wlInfo, cq, resourceFlavors, false, &testOracle{}, nil, configapi.QuotaCheckBlockUndeclared, resources.NewResourceFormatter(), 0)
-			assignment := assigner.AssignFlavors(ctx, log, nil)
+			assignment := assigner.AssignFlavors(ctx, log, tc.counts)
 
 			gotFlavors := map[kueue.PodSetReference]ResourceAssignment{}
+			gotPodSets := make([]kueue.PodSetReference, 0, len(assignment.PodSets))
+			gotCounts := make(map[kueue.PodSetReference]int32, len(assignment.PodSets))
 			for _, ps := range assignment.PodSets {
 				gotFlavors[ps.Name] = ps.Flavors
+				gotPodSets = append(gotPodSets, ps.Name)
+				gotCounts[ps.Name] = ps.Count
 			}
 			if diff := cmp.Diff(tc.wantPodSetFlavors, gotFlavors, cmpopts.IgnoreUnexported(FlavorAssignment{}), cmpopts.EquateEmpty()); diff != "" {
 				t.Errorf("podSet flavors mismatch (-want,+got):\n%s", diff)
+			}
+			if tc.wantPodSets != nil {
+				if diff := cmp.Diff(tc.wantPodSets, gotPodSets); diff != "" {
+					t.Errorf("podSet order mismatch (-want,+got):\n%s", diff)
+				}
+			}
+			if tc.wantCounts != nil {
+				if diff := cmp.Diff(tc.wantCounts, gotCounts); diff != "" {
+					t.Errorf("podSet counts mismatch (-want,+got):\n%s", diff)
+				}
 			}
 		})
 	}
@@ -7167,7 +8309,6 @@ func TestAssignFlavors_LeaderWorkerSetTASFlavor(t *testing.T) {
 // rejected during flavor assignment, rather than silently admitted with
 // spreading left unenforced.
 func TestAssignFlavors_TopologySpreadingRequiresLevel(t *testing.T) {
-	features.SetFeatureGateDuringTest(t, features.TopologyAwareScheduling, true)
 	features.SetFeatureGateDuringTest(t, features.TASTopologySpreading, true)
 
 	const spreadingAnnotation = `{"workloadLabelSelectors":[{"key":"app","operator":"In","values":["main"]}],"rules":[{"topologyKey":"rack","maxShareAllowingPlacement":"0.5","enforcementMode":"Required"}]}`
@@ -7280,13 +8421,12 @@ func TestAssignFlavors_TopologySpreadingRequiresLevel(t *testing.T) {
 
 func TestWorkloadsTopologyRequests_RequiredTopologyRejectedForElasticWorkloadSlices(t *testing.T) {
 	_, log := utiltesting.ContextWithLog(t)
-	features.SetFeatureGateDuringTest(t, features.ElasticJobsViaWorkloadSlices, true)
 	features.SetFeatureGateDuringTest(t, features.ElasticJobsViaWorkloadSlicesWithTAS, true)
 
 	assignment := Assignment{
 		PodSets: []PodSetAssignment{
 			{Name: "leader", Flavors: ResourceAssignment{}, Count: 1, Status: *NewStatus()},
-			{Name: "worker", Flavors: ResourceAssignment{"example.com/gpu": {Name: "tas", Mode: Fit, TriedFlavorIdx: -1}}, Count: 1, Status: *NewStatus()},
+			{Name: "worker", Flavors: ResourceAssignment{"example.com/gpu": {Name: "tas", Mode: Fit}}, Count: 1, Status: *NewStatus()},
 		},
 	}
 	wl := workload.NewInfo(log, &kueue.Workload{
@@ -7329,11 +8469,11 @@ func TestWorkloadsTopologyRequests_RequiredTopologyRejectedForElasticWorkloadSli
 func TestTasFlavorsOnly(t *testing.T) {
 	tasFlavors := map[kueue.ResourceFlavorReference]*schdcache.TASFlavorSnapshot{"tas": {}}
 	in := ResourceAssignment{
-		"example.com/gpu":  {Name: "tas", Mode: Fit, TriedFlavorIdx: -1},
-		corev1.ResourceCPU: {Name: "quota", Mode: Fit, TriedFlavorIdx: -1},
+		"example.com/gpu":  {Name: "tas", Mode: Fit},
+		corev1.ResourceCPU: {Name: "quota", Mode: Fit},
 	}
 	want := ResourceAssignment{
-		"example.com/gpu": {Name: "tas", Mode: Fit, TriedFlavorIdx: -1},
+		"example.com/gpu": {Name: "tas", Mode: Fit},
 	}
 	got := tasFlavorsOnly(in, tasFlavors)
 	if diff := cmp.Diff(want, got, cmpopts.IgnoreUnexported(FlavorAssignment{})); diff != "" {
@@ -7384,7 +8524,7 @@ func newBookmarkSnapshot(
 	log logr.Logger,
 	nominalPerFlavor, cohortSpare string,
 	fungibility kueue.FlavorFungibility,
-) *schdcache.ClusterQueueSnapshot {
+) (*schdcache.ClusterQueueSnapshot, *schdcache.Snapshot) {
 	t.Helper()
 
 	clusterQueue := utiltestingapi.MakeClusterQueue("cq").
@@ -7432,7 +8572,7 @@ func newBookmarkSnapshot(
 	if cqSnapshot == nil {
 		t.Fatalf("ClusterQueue missing from snapshot")
 	}
-	return cqSnapshot
+	return cqSnapshot, snapshot
 }
 
 // bookmarkTestWorkload is a single pod requesting cpu on a required hostname topology.
@@ -7463,29 +8603,29 @@ func nodeUsageOnFlavorOne(cpu string) workload.TASUsage {
 // in-cycle recomputation share it, matching the scheduler.
 const bookmarkTestCycle int64 = 7
 
-// lastTriedFlavorIdx reads the bookmark the assignment recorded for the first PodSet.
-func lastTriedFlavorIdx(a Assignment, res corev1.ResourceName) (int, bool) {
-	if len(a.FlavorScanState.LastTriedFlavorIndexes) == 0 {
-		return 0, false
+// triedFlavors reads the bookmark the assignment recorded for the first PodSet.
+func triedFlavors(a Assignment, res corev1.ResourceName) (sets.Set[kueue.ResourceFlavorReference], bool) {
+	if len(a.FlavorScanState.TriedFlavors) == 0 {
+		return nil, false
 	}
-	idx, ok := a.FlavorScanState.LastTriedFlavorIndexes[0][res]
-	return idx, ok
+	tried, ok := a.FlavorScanState.TriedFlavors[0][res]
+	return tried, ok
 }
 
-// TestAssignFlavors_RecordsLastTriedFlavorIdx pins down what the cross-cycle flavor
+// TestAssignFlavors_RecordsTriedFlavors pins down what the cross-cycle flavor
 // bookmark holds for each shape the flavor scan can take.
 //
-// LastTriedFlavorIdx is consumed as the starting index of the next scan
-// (NextFlavorToTryForPodSetResource returns idx+1), so it only carries progress when it
-// names a specific flavor. When the scan reaches the last flavor it is set to -1, which
-// means "start over from the first flavor".
+// TriedFlavors records the set of flavors attempted for a PodSet resource across cycles,
+// so it carries progress whenever at least one flavor remains untried in the ResourceGroup.
+// When all flavors in the ResourceGroup have been tried it is reset to nil, which means
+// "start over from the first flavor".
 //
 // The bookmark is written inside findFlavorForPodSets, so it is settled by the time
 // AssignFlavors returns and nothing the topology pass does afterwards can change it. That
 // is the point of the two "quota fits but ..." cases: quota accepts flavor-1 and records
 // it, and the assignment is still requeued later carrying that usable bookmark because TAS
 // went on to reject the flavor. What TAS then decides is asserted in TestAssignTopology.
-func TestAssignFlavors_RecordsLastTriedFlavorIdx(t *testing.T) {
+func TestAssignFlavors_RecordsTriedFlavors(t *testing.T) {
 	cases := map[string]struct {
 		// nominalPerFlavor is the ClusterQueue's nominal quota on each flavor.
 		nominalPerFlavor string
@@ -7501,11 +8641,14 @@ func TestAssignFlavors_RecordsLastTriedFlavorIdx(t *testing.T) {
 		// simulationResult lets a flavor report whether preemption could help.
 		simulationResult map[resources.FlavorResource]simulationResultForFlavor
 		fungibility      kueue.FlavorFungibility
+		// initialTriedFlavors simulates resuming a scan with flavors already tried in previous cycles.
+		initialTriedFlavors sets.Set[kueue.ResourceFlavorReference]
 
 		// wantMode is the mode as the quota scan leaves it, which is not always the mode
 		// the workload ends the cycle in.
 		wantMode           FlavorAssignmentMode
-		wantTriedFlavorIdx int
+		wantAssignedFlavor kueue.ResourceFlavorReference
+		wantTriedFlavors   sets.Set[kueue.ResourceFlavorReference]
 	}{
 		"quota and topology both fit on the first flavor: bookmark names it": {
 			nominalPerFlavor: "10",
@@ -7516,8 +8659,8 @@ func TestAssignFlavors_RecordsLastTriedFlavorIdx(t *testing.T) {
 				WhenCanPreempt: kueue.TryNextFlavor,
 				Preference:     new(kueue.PreemptionOverBorrowing),
 			},
-			wantMode:           Fit,
-			wantTriedFlavorIdx: 0,
+			wantMode:         Fit,
+			wantTriedFlavors: sets.New[kueue.ResourceFlavorReference]("flavor-1"),
 		},
 		"quota fits but the pod is larger than any node: bookmark still names the first flavor": {
 			nominalPerFlavor: "10",
@@ -7532,8 +8675,8 @@ func TestAssignFlavors_RecordsLastTriedFlavorIdx(t *testing.T) {
 			// on flavor-1 at Fit and records it. No node has 6 CPU, so TAS will later
 			// demote this all the way to NoFit - see TestAssignTopology - but by then the
 			// bookmark has been written and still points at flavor-1.
-			wantMode:           Fit,
-			wantTriedFlavorIdx: 0,
+			wantMode:         Fit,
+			wantTriedFlavors: sets.New[kueue.ResourceFlavorReference]("flavor-1"),
 		},
 		"quota fits but the topology is fragmented: bookmark still names the first flavor": {
 			nominalPerFlavor: "10",
@@ -7552,10 +8695,10 @@ func TestAssignFlavors_RecordsLastTriedFlavorIdx(t *testing.T) {
 			// is unaware of the fragmentation and stops on flavor-1 at Fit. TAS later
 			// demotes it to Preempt, the shape reported in #13658, and the bookmark
 			// written here still points at flavor-1.
-			wantMode:           Fit,
-			wantTriedFlavorIdx: 0,
+			wantMode:         Fit,
+			wantTriedFlavors: sets.New[kueue.ResourceFlavorReference]("flavor-1"),
 		},
-		"fits only by borrowing: bookmark says start over": {
+		"fits only by borrowing: bookmark records only the selected flavor": {
 			nominalPerFlavor: "1",
 			cohortSpare:      "20",
 			request:          "2",
@@ -7564,10 +8707,10 @@ func TestAssignFlavors_RecordsLastTriedFlavorIdx(t *testing.T) {
 				WhenCanPreempt: kueue.TryNextFlavor,
 				Preference:     new(kueue.PreemptionOverBorrowing),
 			},
-			// Borrowing is not optimal and WhenCanBorrow is TryNextFlavor, so the scan
-			// runs past flavor-1 and reaches the last flavor.
-			wantMode:           Fit,
-			wantTriedFlavorIdx: -1,
+			// Both flavors are viable borrowing candidates; only the selected bestAssignment
+			// (flavor-1) is marked as tried so flavor-2 remains untried for the next cycle.
+			wantMode:         Fit,
+			wantTriedFlavors: sets.New[kueue.ResourceFlavorReference]("flavor-1"),
 		},
 		"fits only by borrowing, but WhenCanBorrow is MayStopSearch: bookmark names the first flavor": {
 			nominalPerFlavor: "1",
@@ -7578,8 +8721,8 @@ func TestAssignFlavors_RecordsLastTriedFlavorIdx(t *testing.T) {
 				WhenCanPreempt: kueue.TryNextFlavor,
 				Preference:     new(kueue.PreemptionOverBorrowing),
 			},
-			wantMode:           Fit,
-			wantTriedFlavorIdx: 0,
+			wantMode:         Fit,
+			wantTriedFlavors: sets.New[kueue.ResourceFlavorReference]("flavor-1"),
 		},
 		"needs preemption and candidates exist: bookmark names the first flavor": {
 			nominalPerFlavor: "2",
@@ -7590,16 +8733,16 @@ func TestAssignFlavors_RecordsLastTriedFlavorIdx(t *testing.T) {
 				{Flavor: "flavor-2", Resource: corev1.ResourceCPU}: resources.NewAmount(2_000),
 			},
 			simulationResult: map[resources.FlavorResource]simulationResultForFlavor{
-				{Flavor: "flavor-1", Resource: corev1.ResourceCPU}: {preemptioncommon.Preempt, 0},
-				{Flavor: "flavor-2", Resource: corev1.ResourceCPU}: {preemptioncommon.Preempt, 0},
+				{Flavor: "flavor-1", Resource: corev1.ResourceCPU}: {policy.Preempt, 0},
+				{Flavor: "flavor-2", Resource: corev1.ResourceCPU}: {policy.Preempt, 0},
 			},
 			fungibility: kueue.FlavorFungibility{
 				WhenCanBorrow:  kueue.MayStopSearch,
 				WhenCanPreempt: kueue.MayStopSearch,
 				Preference:     new(kueue.PreemptionOverBorrowing),
 			},
-			wantMode:           Preempt,
-			wantTriedFlavorIdx: 0,
+			wantMode:         Preempt,
+			wantTriedFlavors: sets.New[kueue.ResourceFlavorReference]("flavor-1"),
 		},
 		"needs preemption but no candidates: bookmark says start over whatever the policy": {
 			nominalPerFlavor: "2",
@@ -7610,8 +8753,8 @@ func TestAssignFlavors_RecordsLastTriedFlavorIdx(t *testing.T) {
 				{Flavor: "flavor-2", Resource: corev1.ResourceCPU}: resources.NewAmount(2_000),
 			},
 			simulationResult: map[resources.FlavorResource]simulationResultForFlavor{
-				{Flavor: "flavor-1", Resource: corev1.ResourceCPU}: {preemptioncommon.NoCandidates, 0},
-				{Flavor: "flavor-2", Resource: corev1.ResourceCPU}: {preemptioncommon.NoCandidates, 0},
+				{Flavor: "flavor-1", Resource: corev1.ResourceCPU}: {policy.NoCandidates, 0},
+				{Flavor: "flavor-2", Resource: corev1.ResourceCPU}: {policy.NoCandidates, 0},
 			},
 			// Both knobs are the conservative setting, yet shouldTryNextFlavor returns
 			// true for noPreemptionCandidates before either policy is consulted, so no
@@ -7621,18 +8764,115 @@ func TestAssignFlavors_RecordsLastTriedFlavorIdx(t *testing.T) {
 				WhenCanPreempt: kueue.MayStopSearch,
 				Preference:     new(kueue.PreemptionOverBorrowing),
 			},
+			wantMode:         Preempt,
+			wantTriedFlavors: nil,
+		},
+		"needs preemption and candidates exist on multiple flavors; WhenCanPreempt=TryNextFlavor: bookmark records only the selected candidate": {
+			nominalPerFlavor: "2",
+			cohortSpare:      "0",
+			request:          "2",
+			clusterQueueUsage: resources.FlavorResourceQuantities{
+				{Flavor: "flavor-1", Resource: corev1.ResourceCPU}: resources.NewAmount(2_000),
+				{Flavor: "flavor-2", Resource: corev1.ResourceCPU}: resources.NewAmount(2_000),
+			},
+			simulationResult: map[resources.FlavorResource]simulationResultForFlavor{
+				{Flavor: "flavor-1", Resource: corev1.ResourceCPU}: {policy.Preempt, 0},
+				{Flavor: "flavor-2", Resource: corev1.ResourceCPU}: {policy.Preempt, 0},
+			},
+			fungibility: kueue.FlavorFungibility{
+				WhenCanBorrow:  kueue.TryNextFlavor,
+				WhenCanPreempt: kueue.TryNextFlavor,
+				Preference:     new(kueue.PreemptionOverBorrowing),
+			},
 			wantMode:           Preempt,
-			wantTriedFlavorIdx: -1,
+			wantAssignedFlavor: "flavor-1",
+			wantTriedFlavors:   sets.New[kueue.ResourceFlavorReference]("flavor-1"),
+		},
+		"needs preemption and previous flavor was already tried; WhenCanPreempt=TryNextFlavor: advances to next flavor and resets bookmark": {
+			nominalPerFlavor: "2",
+			cohortSpare:      "0",
+			request:          "2",
+			clusterQueueUsage: resources.FlavorResourceQuantities{
+				{Flavor: "flavor-1", Resource: corev1.ResourceCPU}: resources.NewAmount(2_000),
+				{Flavor: "flavor-2", Resource: corev1.ResourceCPU}: resources.NewAmount(2_000),
+			},
+			simulationResult: map[resources.FlavorResource]simulationResultForFlavor{
+				{Flavor: "flavor-1", Resource: corev1.ResourceCPU}: {policy.Preempt, 0},
+				{Flavor: "flavor-2", Resource: corev1.ResourceCPU}: {policy.Preempt, 0},
+			},
+			fungibility: kueue.FlavorFungibility{
+				WhenCanBorrow:  kueue.TryNextFlavor,
+				WhenCanPreempt: kueue.TryNextFlavor,
+				Preference:     new(kueue.PreemptionOverBorrowing),
+			},
+			initialTriedFlavors: sets.New[kueue.ResourceFlavorReference]("flavor-1"),
+			wantMode:            Preempt,
+			wantAssignedFlavor:  "flavor-2",
+			wantTriedFlavors:    nil,
+		},
+		"first flavor requires preemption and second flavor fits quota with WhenCanPreempt=TryNextFlavor: selects second flavor and records it as tried": {
+			nominalPerFlavor: "2",
+			cohortSpare:      "0",
+			request:          "2",
+			clusterQueueUsage: resources.FlavorResourceQuantities{
+				{Flavor: "flavor-1", Resource: corev1.ResourceCPU}: resources.NewAmount(2_000),
+			},
+			simulationResult: map[resources.FlavorResource]simulationResultForFlavor{
+				{Flavor: "flavor-1", Resource: corev1.ResourceCPU}: {policy.Preempt, 0},
+			},
+			fungibility: kueue.FlavorFungibility{
+				WhenCanBorrow:  kueue.TryNextFlavor,
+				WhenCanPreempt: kueue.TryNextFlavor,
+				Preference:     new(kueue.PreemptionOverBorrowing),
+			},
+			wantMode:           Fit,
+			wantAssignedFlavor: "flavor-2",
+			wantTriedFlavors:   sets.New[kueue.ResourceFlavorReference]("flavor-2"),
+		},
+		"first flavor requires preemption and second flavor with ghost quota was already tried with WhenCanPreempt=TryNextFlavor: falls back to first flavor with preemption": {
+			nominalPerFlavor: "2",
+			cohortSpare:      "0",
+			request:          "2",
+			clusterQueueUsage: resources.FlavorResourceQuantities{
+				{Flavor: "flavor-1", Resource: corev1.ResourceCPU}: resources.NewAmount(2_000),
+			},
+			simulationResult: map[resources.FlavorResource]simulationResultForFlavor{
+				{Flavor: "flavor-1", Resource: corev1.ResourceCPU}: {policy.Preempt, 0},
+			},
+			fungibility: kueue.FlavorFungibility{
+				WhenCanBorrow:  kueue.TryNextFlavor,
+				WhenCanPreempt: kueue.TryNextFlavor,
+				Preference:     new(kueue.PreemptionOverBorrowing),
+			},
+			initialTriedFlavors: sets.New[kueue.ResourceFlavorReference]("flavor-2"),
+			wantMode:            Preempt,
+			wantAssignedFlavor:  "flavor-1",
+			wantTriedFlavors:    nil,
+		},
+		"remaining untried flavor was removed from ClusterQueue: scan starts over from the first flavor": {
+			nominalPerFlavor: "10",
+			cohortSpare:      "0",
+			request:          "2",
+			fungibility: kueue.FlavorFungibility{
+				WhenCanBorrow:  kueue.TryNextFlavor,
+				WhenCanPreempt: kueue.TryNextFlavor,
+				Preference:     new(kueue.PreemptionOverBorrowing),
+			},
+			// In previous cycles the ClusterQueue had [flavor-1, flavor-2, flavor-3] and
+			// flavor-1 and flavor-2 were tried. Before this cycle, the untried flavor-3
+			// was removed from the ClusterQueue, leaving only [flavor-1, flavor-2].
+			initialTriedFlavors: sets.New[kueue.ResourceFlavorReference]("flavor-1", "flavor-2"),
+			wantMode:            Fit,
+			wantAssignedFlavor:  "flavor-1",
+			wantTriedFlavors:    sets.New[kueue.ResourceFlavorReference]("flavor-1"),
 		},
 	}
 
 	for name, tc := range cases {
 		t.Run(name, func(t *testing.T) {
-			features.SetFeatureGateDuringTest(t, features.TopologyAwareScheduling, true)
-			features.SetFeatureGateDuringTest(t, features.FlavorFungibility, true)
 			ctx, log := utiltesting.ContextWithLog(t)
 
-			cqSnapshot := newBookmarkSnapshot(ctx, t, log, tc.nominalPerFlavor, tc.cohortSpare, tc.fungibility)
+			cqSnapshot, _ := newBookmarkSnapshot(ctx, t, log, tc.nominalPerFlavor, tc.cohortSpare, tc.fungibility)
 			if tc.clusterQueueUsage != nil {
 				cqSnapshot.AddUsage(workload.Usage{Quota: workload.ResourceUsage{Assigned: tc.clusterQueueUsage}})
 			}
@@ -7641,6 +8881,13 @@ func TestAssignFlavors_RecordsLastTriedFlavorIdx(t *testing.T) {
 			}
 
 			wlInfo := bookmarkTestWorkload(log, tc.request)
+			if len(tc.initialTriedFlavors) > 0 {
+				wlInfo.FlavorScanState = &workload.FlavorScanState{
+					TriedFlavors: []map[corev1.ResourceName]sets.Set[kueue.ResourceFlavorReference]{
+						{corev1.ResourceCPU: tc.initialTriedFlavors},
+					},
+				}
+			}
 			assigner := New(wlInfo, cqSnapshot, bookmarkTestFlavors(), false,
 				&testOracle{simulationResult: tc.simulationResult}, nil,
 				configapi.QuotaCheckBlockUndeclared, resources.NewResourceFormatter(), bookmarkTestCycle)
@@ -7649,34 +8896,42 @@ func TestAssignFlavors_RecordsLastTriedFlavorIdx(t *testing.T) {
 			if gotMode := assignment.RepresentativeMode(); gotMode != tc.wantMode {
 				t.Errorf("RepresentativeMode() = %s, want %s", gotMode, tc.wantMode)
 			}
-			got, ok := lastTriedFlavorIdx(assignment, corev1.ResourceCPU)
+			if tc.wantAssignedFlavor != "" {
+				if gotFlavor := assignment.PodSets[0].Flavors[corev1.ResourceCPU].Name; gotFlavor != tc.wantAssignedFlavor {
+					t.Errorf("Assigned flavor for cpu = %s, want %s", gotFlavor, tc.wantAssignedFlavor)
+				}
+			}
+			got, ok := triedFlavors(assignment, corev1.ResourceCPU)
 			if !ok {
 				t.Fatalf("no bookmark recorded for cpu; mode was %s", assignment.RepresentativeMode())
 			}
-			if got != tc.wantTriedFlavorIdx {
-				t.Errorf("LastTriedFlavorIdx for cpu = %d, want %d", got, tc.wantTriedFlavorIdx)
+			if !got.Equal(tc.wantTriedFlavors) {
+				t.Errorf("TriedFlavors for cpu = %v, want %v", got, tc.wantTriedFlavors)
 			}
 		})
 	}
 }
 
-// TestRecomputeRecordsLastTriedFlavorIdx covers the case where quota and topology both fit
+// TestRecomputeRecordsTriedFlavors covers the case where quota and topology both fit
 // at nomination and the placement is invalidated later in the same cycle, which is what
 // triggers the in-cycle recomputation.
 //
 // This suite deliberately chains both flavor and topology assignment stages
 // instead of performing them in isolation.
 //
-// The recomputation replays flavor assignment with NominationMapping populated so that the
-// nominated flavor is kept, and it is the recomputed assignment that the scheduler stores.
-// Whatever bookmark that second pass records is therefore the one the next cycle inherits.
+// The recomputation replays flavor assignment with e.FlavorScanState cleared and
+// NominationMapping populated so that the nominated flavor is re-evaluated in isolation.
+// Whether that second pass still records a non-empty TriedFlavors set for a resource
+// tells updateAssignmentIfNeeded whether to retain the nomination's scan state for the
+// next cycle or reset it.
 //
-// Which bookmark that is depends on where the replayed scan stops. If quota still accepts
-// the nominated flavor the scan breaks on it and the bookmark names it. If quota has since
-// tightened, the scan carries on to the remaining flavors, which the nomination mapping
-// skips one by one, and reaches the last flavor - recording "start over" instead. Both
-// report the same newMode: Preempt, so a log line alone cannot tell them apart.
-func TestRecomputeRecordsLastTriedFlavorIdx(t *testing.T) {
+// Which bookmark that is depends on whether quota still accepts the nominated flavor. If
+// quota still accepts it, the bookmark continues to name the nominated flavor while skipping
+// non-nominated flavors via NominationMapping without marking them as tried. If quota has
+// since tightened so that the nominated flavor has no preemption candidates, the bookmark
+// resets to nil ("start over"). Both report the same newMode: Preempt, so a log line alone
+// cannot tell them apart.
+func TestRecomputeRecordsTriedFlavors(t *testing.T) {
 	fungibility := kueue.FlavorFungibility{
 		WhenCanBorrow:  kueue.TryNextFlavor,
 		WhenCanPreempt: kueue.TryNextFlavor,
@@ -7689,10 +8944,10 @@ func TestRecomputeRecordsLastTriedFlavorIdx(t *testing.T) {
 		// simulationResult applies to the replayed assignment.
 		simulationResult map[resources.FlavorResource]simulationResultForFlavor
 
-		wantRecomputedIdx int
+		wantRecomputedTriedFlavors sets.Set[kueue.ResourceFlavorReference]
 	}{
 		"quota still accepts the nominated flavor: bookmark keeps naming it": {
-			wantRecomputedIdx: 0,
+			wantRecomputedTriedFlavors: sets.New[kueue.ResourceFlavorReference]("flavor-1"),
 		},
 		"quota tightened as well: bookmark says start over": {
 			quotaUsageAtRecompute: resources.FlavorResourceQuantities{
@@ -7700,26 +8955,24 @@ func TestRecomputeRecordsLastTriedFlavorIdx(t *testing.T) {
 				{Flavor: "flavor-2", Resource: corev1.ResourceCPU}: resources.NewAmount(10_000),
 			},
 			simulationResult: map[resources.FlavorResource]simulationResultForFlavor{
-				{Flavor: "flavor-1", Resource: corev1.ResourceCPU}: {preemptioncommon.NoCandidates, 0},
-				{Flavor: "flavor-2", Resource: corev1.ResourceCPU}: {preemptioncommon.NoCandidates, 0},
+				{Flavor: "flavor-1", Resource: corev1.ResourceCPU}: {policy.NoCandidates, 0},
+				{Flavor: "flavor-2", Resource: corev1.ResourceCPU}: {policy.NoCandidates, 0},
 			},
-			// The replayed scan no longer breaks on flavor-1, so it walks on to flavor-2,
-			// which the nomination mapping skips, and ends on the last flavor.
-			wantRecomputedIdx: -1,
+			// The nominated flavor no longer fits or has preemption candidates on quota,
+			// so the bookmark resets to start over.
+			wantRecomputedTriedFlavors: nil,
 		},
 	}
 
 	for name, tc := range cases {
 		t.Run(name, func(t *testing.T) {
-			features.SetFeatureGateDuringTest(t, features.TopologyAwareScheduling, true)
 			features.SetFeatureGateDuringTest(t, features.TASRecomputeAssignmentWithinSchedulingCycle, true)
 			features.SetFeatureGateDuringTest(t, features.RecomputeAssignmentUponPreemptionTargetsOverlap, false)
-			features.SetFeatureGateDuringTest(t, features.FlavorFungibility, true)
 			ctx, log := utiltesting.ContextWithLog(t)
 
 			// Quota is generous at nomination, so both flavors are accepted on quota
 			// grounds and the pod fits an empty node.
-			cqSnapshot := newBookmarkSnapshot(ctx, t, log, "10", "0", fungibility)
+			cqSnapshot, snapshot := newBookmarkSnapshot(ctx, t, log, "10", "0", fungibility)
 			wlInfo := bookmarkTestWorkload(log, "3")
 			flavors := bookmarkTestFlavors()
 
@@ -7730,19 +8983,20 @@ func TestRecomputeRecordsLastTriedFlavorIdx(t *testing.T) {
 			// be one a real nomination produced, because the whole point is what the
 			// second, replayed pass records after the first pass's result goes stale.
 			nominated := assigner.AssignFlavors(ctx, log, nil)
-			assigner.AssignTopology(ctx, log, &nominated)
+			assigner.AssignTopology(ctx, log, &nominated, schdcache.WithNodeFeasibilityEvaluator(snapshot.NativeNodeEvaluator))
 			if got := nominated.RepresentativeMode(); got != Fit {
 				t.Fatalf("nomination RepresentativeMode() = %s, want %s", got, Fit)
 			}
 			if nominated.PodSets[0].TopologyAssignment == nil {
 				t.Fatal("nomination produced no TopologyAssignment, so there is no placement to invalidate")
 			}
-			nominatedIdx, ok := lastTriedFlavorIdx(nominated, corev1.ResourceCPU)
+			nominatedTried, ok := triedFlavors(nominated, corev1.ResourceCPU)
 			if !ok {
 				t.Fatal("nomination recorded no bookmark for cpu")
 			}
-			if nominatedIdx != 0 {
-				t.Errorf("nomination LastTriedFlavorIdx = %d, want 0", nominatedIdx)
+			wantNominated := sets.New[kueue.ResourceFlavorReference]("flavor-1")
+			if !nominatedTried.Equal(wantNominated) {
+				t.Errorf("nomination TriedFlavors = %v, want %v", nominatedTried, wantNominated)
 			}
 
 			// Another Workload admitted later in the same cycle takes most of node-1, so
@@ -7771,15 +9025,15 @@ func TestRecomputeRecordsLastTriedFlavorIdx(t *testing.T) {
 				configapi.QuotaCheckBlockUndeclared, resources.NewResourceFormatter(), bookmarkTestCycle)
 			recomputed := assigner.AssignFlavors(ctx, log, nil)
 			if recomputed.RepresentativeMode() != NoFit {
-				assigner.AssignTopology(ctx, log, &recomputed)
+				assigner.AssignTopology(ctx, log, &recomputed, schdcache.WithNodeFeasibilityEvaluator(snapshot.NativeNodeEvaluator))
 			}
 
-			recomputedIdx, ok := lastTriedFlavorIdx(recomputed, corev1.ResourceCPU)
+			recomputedTried, ok := triedFlavors(recomputed, corev1.ResourceCPU)
 			if !ok {
 				t.Fatalf("recomputation recorded no bookmark for cpu; mode was %s", recomputed.RepresentativeMode())
 			}
-			if recomputedIdx != tc.wantRecomputedIdx {
-				t.Errorf("recomputation LastTriedFlavorIdx = %d, want %d", recomputedIdx, tc.wantRecomputedIdx)
+			if !recomputedTried.Equal(tc.wantRecomputedTriedFlavors) {
+				t.Errorf("recomputation TriedFlavors = %v, want %v", recomputedTried, tc.wantRecomputedTriedFlavors)
 			}
 			// Both shapes report the same mode, which is why a mode log line alone cannot
 			// distinguish them.
@@ -7787,6 +9041,70 @@ func TestRecomputeRecordsLastTriedFlavorIdx(t *testing.T) {
 				t.Errorf("recomputation RepresentativeMode() = %s, want %s", got, Preempt)
 			}
 		})
+	}
+}
+
+// TestAssignFlavors_ResumesScanForNonAdjacentPodSetGroup covers that each PodSet resumes
+// its own flavor scan when its group's members are not adjacent in the Workload.
+func TestAssignFlavors_ResumesScanForNonAdjacentPodSetGroup(t *testing.T) {
+	ctx, log := utiltesting.ContextWithLog(t)
+	resourceFlavors := map[kueue.ResourceFlavorReference]*kueue.ResourceFlavor{
+		"one":   utiltestingapi.MakeResourceFlavor("one").Obj(),
+		"two":   utiltestingapi.MakeResourceFlavor("two").Obj(),
+		"three": utiltestingapi.MakeResourceFlavor("three").Obj(),
+	}
+	clusterQueue := utiltestingapi.MakeClusterQueue("cq").
+		ResourceGroup(
+			*utiltestingapi.MakeFlavorQuotas("one").Resource(corev1.ResourceCPU, "5").Obj(),
+			*utiltestingapi.MakeFlavorQuotas("two").Resource(corev1.ResourceCPU, "3").Obj(),
+			*utiltestingapi.MakeFlavorQuotas("three").Resource(corev1.ResourceCPU, "3").Obj(),
+		).
+		Obj()
+	cache := schdcache.New(utiltesting.NewFakeClient())
+	if err := cache.AddClusterQueue(ctx, clusterQueue); err != nil {
+		t.Fatalf("Failed to add CQ to cache: %v", err)
+	}
+	for _, rf := range resourceFlavors {
+		cache.AddOrUpdateResourceFlavor(log, rf)
+	}
+	snapshot, err := cache.Snapshot(ctx)
+	if err != nil {
+		t.Fatalf("unexpected error while building snapshot: %v", err)
+	}
+	cqSnapshot := snapshot.ClusterQueue(kueue.ClusterQueueReference(clusterQueue.Name))
+
+	wlInfo := workload.NewInfo(log, utiltestingapi.MakeWorkload("wl", "default").
+		PodSets(
+			*utiltestingapi.MakePodSet("leader", 1).Request(corev1.ResourceCPU, "1").PodSetGroup("g").Obj(),
+			*utiltestingapi.MakePodSet("other", 1).Request(corev1.ResourceCPU, "4").Obj(),
+			*utiltestingapi.MakePodSet("worker", 1).Request(corev1.ResourceCPU, "1").PodSetGroup("g").Obj(),
+		).
+		Obj())
+	assignFlavors := func() Assignment {
+		return New(wlInfo, cqSnapshot, resourceFlavors, false, &testOracle{}, nil,
+			configapi.QuotaCheckBlockUndeclared, resources.NewResourceFormatter(), 0).AssignFlavors(ctx, log, nil)
+	}
+
+	// The group stops at flavor one, which leaves too little for other there, and other
+	// does not fit on two or three.
+	first := assignFlavors()
+	if mode := first.RepresentativeMode(); mode != NoFit {
+		t.Fatalf("Unexpected representative mode of the first scan: got %s, want %s", mode, NoFit)
+	}
+
+	// The group resumes at flavor two, and other starts its scan over and fits on one.
+	wlInfo.FlavorScanState = &first.FlavorScanState
+	second := assignFlavors()
+	if mode := second.RepresentativeMode(); mode != Fit {
+		t.Fatalf("Unexpected representative mode of the resumed scan: got %s, want %s", mode, Fit)
+	}
+	got := make(map[kueue.PodSetReference]kueue.ResourceFlavorReference, len(second.PodSets))
+	for _, psa := range second.PodSets {
+		got[psa.Name] = psa.Flavors[corev1.ResourceCPU].Name
+	}
+	want := map[kueue.PodSetReference]kueue.ResourceFlavorReference{"leader": "two", "other": "one", "worker": "two"}
+	if diff := cmp.Diff(want, got); diff != "" {
+		t.Errorf("Unexpected flavors of the resumed scan (-want,+got):\n%s", diff)
 	}
 }
 
@@ -7807,6 +9125,7 @@ func TestAssignTopology(t *testing.T) {
 		assigner   *FlavorAssigner
 		assignment *Assignment
 		cq         *schdcache.ClusterQueueSnapshot
+		snapshot   *schdcache.Snapshot
 	}
 
 	// newFixture builds the entry state for a single bookmarkTestWorkload pod placed on
@@ -7815,7 +9134,7 @@ func TestAssignTopology(t *testing.T) {
 	// this one" reachable.
 	newFixture := func(ctx context.Context, t *testing.T, log logr.Logger, mode FlavorAssignmentMode, request, otherUsage string) fixture {
 		t.Helper()
-		cq := newBookmarkSnapshot(ctx, t, log, "10", "0", kueue.FlavorFungibility{})
+		cq, snapshot := newBookmarkSnapshot(ctx, t, log, "10", "0", kueue.FlavorFungibility{})
 		if otherUsage != "" {
 			cq.AddUsage(workload.Usage{TAS: nodeUsageOnFlavorOne(otherUsage)})
 		}
@@ -7841,6 +9160,7 @@ func TestAssignTopology(t *testing.T) {
 				configapi.QuotaCheckBlockUndeclared, resources.NewResourceFormatter(), bookmarkTestCycle),
 			assignment: &Assignment{PodSets: []PodSetAssignment{ps}},
 			cq:         cq,
+			snapshot:   snapshot,
 		}
 	}
 
@@ -7851,10 +9171,9 @@ func TestAssignTopology(t *testing.T) {
 	// simulated away and therefore decides whether the replacement still fits.
 	newElasticFixture := func(ctx context.Context, t *testing.T, log logr.Logger, otherUsage string) fixture {
 		t.Helper()
-		features.SetFeatureGateDuringTest(t, features.ElasticJobsViaWorkloadSlices, true)
 		features.SetFeatureGateDuringTest(t, features.ElasticJobsViaWorkloadSlicesWithTAS, true)
 
-		cq := newBookmarkSnapshot(ctx, t, log, "10", "0", kueue.FlavorFungibility{})
+		cq, snapshot := newBookmarkSnapshot(ctx, t, log, "10", "0", kueue.FlavorFungibility{})
 		topologyAssignment := utiltestingapi.MakeTopologyAssignment([]string{corev1.LabelHostname}).
 			Domains(utiltestingapi.MakeTopologyDomainAssignment([]string{"node-1"}, 2).Obj()).
 			Obj()
@@ -7865,6 +9184,7 @@ func TestAssignTopology(t *testing.T) {
 			Obj()
 		admission := utiltestingapi.MakeAdmission("cq").PodSets(psAssignment).Obj()
 		old := utiltestingapi.MakeWorkload("old", "default").
+			UID("old-uid").
 			Annotation(constants.ElasticJobAnnotation, "true").
 			PodSets(
 				*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 2).
@@ -7875,6 +9195,7 @@ func TestAssignTopology(t *testing.T) {
 			AdmittedAt(true, time.Now()).
 			Obj()
 		oldInfo := workload.NewInfo(log, old)
+		cq.Workloads[workload.Key(old)] = oldInfo
 		cq.AddUsage(oldInfo.Usage())
 		cq.AddUsage(workload.Usage{TAS: nodeUsageOnFlavorOne(otherUsage)})
 
@@ -7897,8 +9218,9 @@ func TestAssignTopology(t *testing.T) {
 		return fixture{
 			assigner: New(next, cq, bookmarkTestFlavors(), false, &testOracle{}, oldInfo,
 				configapi.QuotaCheckBlockUndeclared, resources.NewResourceFormatter(), bookmarkTestCycle),
-			assignment: &Assignment{PodSets: []PodSetAssignment{ps}},
+			assignment: &Assignment{PodSets: []PodSetAssignment{ps}, replaceWorkloadSlice: oldInfo},
 			cq:         cq,
+			snapshot:   snapshot,
 		}
 	}
 
@@ -7971,7 +9293,7 @@ func TestAssignTopology(t *testing.T) {
 		//   a missing !HasUnhealthyNodes check.
 		"a replacement for an unhealthy node is not demoted": {
 			setup: func(ctx context.Context, t *testing.T, log logr.Logger) fixture {
-				cq := newBookmarkSnapshot(ctx, t, log, "10", "0", kueue.FlavorFungibility{})
+				cq, snapshot := newBookmarkSnapshot(ctx, t, log, "10", "0", kueue.FlavorFungibility{})
 				plan := utiltestingapi.MakeTopologyAssignment([]string{corev1.LabelHostname}).
 					Domains(utiltestingapi.MakeTopologyDomainAssignment([]string{"node-1"}, 1).Obj()).
 					Obj()
@@ -8007,6 +9329,7 @@ func TestAssignTopology(t *testing.T) {
 					assigner: New(wlInfo, cq, bookmarkTestFlavors(), false, &testOracle{}, nil,
 						configapi.QuotaCheckBlockUndeclared, resources.NewResourceFormatter(), bookmarkTestCycle),
 					assignment: &Assignment{PodSets: []PodSetAssignment{ps}},
+					snapshot:   snapshot,
 				}
 			},
 			wantMode: Preempt,
@@ -8091,7 +9414,6 @@ func TestAssignTopology(t *testing.T) {
 
 	for name, tc := range cases {
 		t.Run(name, func(t *testing.T) {
-			features.SetFeatureGateDuringTest(t, features.TopologyAwareScheduling, true)
 			ctx, log := utiltesting.ContextWithLog(t)
 			f := tc.setup(ctx, t, log)
 
@@ -8105,7 +9427,11 @@ func TestAssignTopology(t *testing.T) {
 				}
 			}
 
-			f.assigner.AssignTopology(ctx, log, f.assignment)
+			var opts []schdcache.FindTopologyAssignmentsOption
+			if f.snapshot != nil {
+				opts = append(opts, schdcache.WithNodeFeasibilityEvaluator(f.snapshot.NativeNodeEvaluator))
+			}
+			f.assigner.AssignTopology(ctx, log, f.assignment, opts...)
 
 			if before != "" {
 				after, err := f.cq.TASFlavors["flavor-1"].SerializeFreeCapacityPerDomain()
@@ -8318,6 +9644,130 @@ func TestResolveNoFitReason(t *testing.T) {
 			assignment.ResolveNoFitReason(tc.cq)
 			if diff := cmp.Diff(tc.want, assignment.NoFitReason); diff != "" {
 				t.Errorf("unexpected NoFitReason (-want,+got):\n%s", diff)
+			}
+		})
+	}
+}
+
+func TestAssignment_DemoteTo(t *testing.T) {
+	nonFitStatus := *NewStatus("insufficient quota")
+	cases := map[string]struct {
+		assignment             Assignment
+		targetMode             FlavorAssignmentMode
+		wantPodSets            []PodSetAssignment
+		wantRepresentativeMode FlavorAssignmentMode
+	}{
+		"lowers Fit and DeferredFit flavors to Preempt": {
+			assignment: Assignment{
+				PodSets: []PodSetAssignment{
+					{
+						Name: "leader",
+						Flavors: ResourceAssignment{
+							corev1.ResourceCPU: {Name: "flavor-a", Mode: Fit},
+						},
+					},
+					{
+						Name:   "worker",
+						Status: nonFitStatus,
+						Flavors: ResourceAssignment{
+							corev1.ResourceCPU:    {Name: "flavor-a", Mode: DeferredFit},
+							corev1.ResourceMemory: {Name: "flavor-a", Mode: Preempt},
+						},
+					},
+				},
+			},
+			targetMode: Preempt,
+			wantPodSets: []PodSetAssignment{
+				{
+					Name: "leader",
+					Flavors: ResourceAssignment{
+						corev1.ResourceCPU: {Name: "flavor-a", Mode: Preempt},
+					},
+				},
+				{
+					Name:   "worker",
+					Status: nonFitStatus,
+					Flavors: ResourceAssignment{
+						corev1.ResourceCPU:    {Name: "flavor-a", Mode: Preempt},
+						corev1.ResourceMemory: {Name: "flavor-a", Mode: Preempt},
+					},
+				},
+			},
+			wantRepresentativeMode: Preempt,
+		},
+		"does not promote NoFit flavors or NoFit representative mode": {
+			assignment: Assignment{
+				PodSets: []PodSetAssignment{
+					{
+						Name: "ps-fit",
+						Flavors: ResourceAssignment{
+							corev1.ResourceCPU: {Name: "flavor-a", Mode: Fit},
+						},
+					},
+					{
+						Name:   "ps-nofit",
+						Status: nonFitStatus,
+						Flavors: ResourceAssignment{
+							corev1.ResourceCPU:    {Name: "flavor-a", Mode: NoFit},
+							corev1.ResourceMemory: {Name: "flavor-a", Mode: Fit},
+						},
+					},
+				},
+			},
+			targetMode: Preempt,
+			wantPodSets: []PodSetAssignment{
+				{
+					Name: "ps-fit",
+					Flavors: ResourceAssignment{
+						corev1.ResourceCPU: {Name: "flavor-a", Mode: Preempt},
+					},
+				},
+				{
+					Name:   "ps-nofit",
+					Status: nonFitStatus,
+					Flavors: ResourceAssignment{
+						corev1.ResourceCPU:    {Name: "flavor-a", Mode: NoFit},
+						corev1.ResourceMemory: {Name: "flavor-a", Mode: Preempt},
+					},
+				},
+			},
+			wantRepresentativeMode: NoFit,
+		},
+		"no-op when all modes are already below target": {
+			assignment: Assignment{
+				PodSets: []PodSetAssignment{
+					{
+						Name:   "main",
+						Status: nonFitStatus,
+						Flavors: ResourceAssignment{
+							corev1.ResourceCPU: {Name: "flavor-a", Mode: Preempt},
+						},
+					},
+				},
+			},
+			targetMode: Fit,
+			wantPodSets: []PodSetAssignment{
+				{
+					Name:   "main",
+					Status: nonFitStatus,
+					Flavors: ResourceAssignment{
+						corev1.ResourceCPU: {Name: "flavor-a", Mode: Preempt},
+					},
+				},
+			},
+			wantRepresentativeMode: Preempt,
+		},
+	}
+
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			assignment := tc.assignment
+			assignment.DemoteTo(tc.targetMode)
+			if gotMode := assignment.RepresentativeMode(); gotMode != tc.wantRepresentativeMode {
+				t.Errorf("RepresentativeMode() = %v, want %v", gotMode, tc.wantRepresentativeMode)
+			}
+			if diff := cmp.Diff(tc.wantPodSets, assignment.PodSets, cmp.AllowUnexported(Status{}, FlavorAssignment{})); diff != "" {
+				t.Errorf("PodSets mismatch (-want +got):\n%s", diff)
 			}
 		})
 	}

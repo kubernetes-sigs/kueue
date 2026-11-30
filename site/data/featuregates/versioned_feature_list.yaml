@@ -27,12 +27,46 @@
     lockToDefault: false
     preRelease: Beta
     version: "0.19"
+- name: AllowAddingPodTemplateTolerations
+  versionedSpecs:
+  - default: true
+    lockToDefault: false
+    preRelease: Beta
+    version: "0.21"
+- name: AllowMutatingContainersWhenEffectiveRequestsDontChange
+  versionedSpecs:
+  - default: true
+    lockToDefault: false
+    preRelease: Beta
+    version: "0.21"
+- name: AnnotationKeysToCopy
+  versionedSpecs:
+  - default: true
+    lockToDefault: false
+    preRelease: Beta
+    version: "0.21"
 - name: AssignQueueLabelsForPods
   versionedSpecs:
   - default: true
     lockToDefault: false
     preRelease: Beta
     version: "0.17"
+  - default: true
+    lockToDefault: true
+    preRelease: GA
+    version: "0.21"
+- name: CapacityBufferACC
+  versionedSpecs:
+  - default: false
+    lockToDefault: false
+    preRelease: Alpha
+    version: "0.21"
+- name: ClassicalPreemptionCandidateOrderCache
+  versionedSpecs:
+  - default: true
+    lockToDefault: false
+    preRelease: Beta
+    version: "0.21"
 - name: CleanupProvisioningRequestsOnEviction
   versionedSpecs:
   - default: true
@@ -45,6 +79,18 @@
     lockToDefault: false
     preRelease: Alpha
     version: "0.18"
+- name: ConfigurableInadmissibleWorkloadRequeuer
+  versionedSpecs:
+  - default: true
+    lockToDefault: false
+    preRelease: Beta
+    version: "0.21"
+- name: ConfigurablePreemptionLimits
+  versionedSpecs:
+  - default: false
+    lockToDefault: false
+    preRelease: Alpha
+    version: "0.21"
 - name: ConfigurablePreemptions
   versionedSpecs:
   - default: false
@@ -57,6 +103,16 @@
     lockToDefault: false
     preRelease: Alpha
     version: "0.17"
+  - default: true
+    lockToDefault: false
+    preRelease: Beta
+    version: "0.21"
+- name: DeclareWorkloadFailureOnUnretriablePodGroups
+  versionedSpecs:
+  - default: true
+    lockToDefault: false
+    preRelease: Beta
+    version: "0.21"
 - name: DeferRayServiceFinalizationForRedisCleanup
   versionedSpecs:
   - default: true
@@ -73,12 +129,40 @@
     lockToDefault: false
     preRelease: Beta
     version: "0.20"
+- name: DisableStatefulSetWorkloadNameFallback
+  versionedSpecs:
+  - default: true
+    lockToDefault: false
+    preRelease: Beta
+    version: "0.21"
 - name: DisableWaitForPodsReady
   versionedSpecs:
   - default: false
     lockToDefault: false
     preRelease: Alpha
     version: "0.19"
+  - default: false
+    lockToDefault: false
+    preRelease: Deprecated
+    version: "0.21"
+- name: DisaggregatedSetIntegration
+  versionedSpecs:
+  - default: false
+    lockToDefault: false
+    preRelease: Alpha
+    version: "0.21"
+- name: DQOLocalCapacityProvider
+  versionedSpecs:
+  - default: false
+    lockToDefault: false
+    preRelease: Alpha
+    version: "0.21"
+- name: DQOMultiKueueCapacityProvider
+  versionedSpecs:
+  - default: false
+    lockToDefault: false
+    preRelease: Alpha
+    version: "0.21"
 - name: DynamicQuotaOrchestration
   versionedSpecs:
   - default: false
@@ -107,6 +191,12 @@
     lockToDefault: false
     preRelease: Alpha
     version: "0.20"
+- name: ElasticJobsViaWorkloadSlicesForSparkApplication
+  versionedSpecs:
+  - default: false
+    lockToDefault: false
+    preRelease: Alpha
+    version: "0.21"
 - name: ElasticJobsViaWorkloadSlicesWithPartialReplicaScaleUp
   versionedSpecs:
   - default: false
@@ -131,6 +221,12 @@
     lockToDefault: false
     preRelease: Alpha
     version: "0.15"
+- name: FairSharingPreemptWithinClusterQueueFallback
+  versionedSpecs:
+  - default: true
+    lockToDefault: false
+    preRelease: Beta
+    version: "0.21"
 - name: FairSharingPreemptWithinNominal
   versionedSpecs:
   - default: true
@@ -149,12 +245,22 @@
     lockToDefault: false
     preRelease: Alpha
     version: "0.20"
+  - default: true
+    lockToDefault: false
+    preRelease: Beta
+    version: "0.21"
 - name: FairSharingRefill
   versionedSpecs:
   - default: false
     lockToDefault: false
     preRelease: Alpha
     version: "0.20"
+- name: FairSharingVerifyFinalTargets
+  versionedSpecs:
+  - default: true
+    lockToDefault: false
+    preRelease: Beta
+    version: "0.21"
 - name: FastQuotaReleaseInPodIntegration
   versionedSpecs:
   - default: false
@@ -191,12 +297,30 @@
     lockToDefault: false
     preRelease: Beta
     version: "0.20"
+- name: KubeRayEvictOnInconsistentTopologyRequest
+  versionedSpecs:
+  - default: false
+    lockToDefault: false
+    preRelease: Alpha
+    version: "0.21"
+- name: KubeRayServiceUsingTopLevelSuspend
+  versionedSpecs:
+  - default: true
+    lockToDefault: false
+    preRelease: Beta
+    version: "0.21"
 - name: KueueDRADeviceFeasibility
   versionedSpecs:
   - default: false
     lockToDefault: false
     preRelease: Alpha
     version: "0.20"
+- name: KueueDRAExcludeDeviceClasses
+  versionedSpecs:
+  - default: false
+    lockToDefault: false
+    preRelease: Alpha
+    version: "0.21"
 - name: KueueDRAIntegration
   versionedSpecs:
   - default: true
@@ -209,6 +333,10 @@
     lockToDefault: false
     preRelease: Alpha
     version: "0.19"
+  - default: true
+    lockToDefault: false
+    preRelease: Beta
+    version: "0.21"
 - name: KueueDRAIntegrationDeviceTaints
   versionedSpecs:
   - default: false
@@ -241,12 +369,22 @@
     lockToDefault: false
     preRelease: Alpha
     version: "0.20"
+  - default: true
+    lockToDefault: false
+    preRelease: Beta
+    version: "0.21"
 - name: KueueDRARejectWorkloadsWhenDRADisabled
   versionedSpecs:
   - default: true
     lockToDefault: false
     preRelease: Beta
     version: "0.18"
+- name: LeaderWorkerSetRejectGroupIdentityHash
+  versionedSpecs:
+  - default: true
+    lockToDefault: false
+    preRelease: Beta
+    version: "0.21"
 - name: LocalQueueMetrics
   versionedSpecs:
   - default: false
@@ -263,26 +401,22 @@
     lockToDefault: false
     preRelease: Beta
     version: "0.20"
-- name: ManagedJobsNamespaceSelectorAlwaysRespected
-  versionedSpecs:
-  - default: false
-    lockToDefault: false
-    preRelease: Alpha
-    version: "0.13"
-  - default: true
-    lockToDefault: false
-    preRelease: Beta
-    version: "0.15"
-  - default: true
-    lockToDefault: true
-    preRelease: GA
-    version: "0.19"
 - name: MetricForWorkloadCreationLatency
   versionedSpecs:
   - default: true
     lockToDefault: false
     preRelease: Beta
     version: "0.18"
+  - default: true
+    lockToDefault: true
+    preRelease: GA
+    version: "0.21"
+- name: MetricsAccessControl
+  versionedSpecs:
+  - default: false
+    lockToDefault: false
+    preRelease: Alpha
+    version: "0.21"
 - name: MetricsForCohorts
   versionedSpecs:
   - default: true
@@ -321,6 +455,10 @@
     lockToDefault: false
     preRelease: Alpha
     version: "0.15"
+  - default: true
+    lockToDefault: false
+    preRelease: Beta
+    version: "0.21"
 - name: MultiKueueIncrementalDispatcherConfig
   versionedSpecs:
   - default: true
@@ -333,6 +471,12 @@
     lockToDefault: false
     preRelease: Beta
     version: "0.19"
+- name: MultiKueueJobSuspendedWorkaroundDisabled
+  versionedSpecs:
+  - default: false
+    lockToDefault: false
+    preRelease: Alpha
+    version: "0.21"
 - name: MultiKueueKubeConfigPathValidation
   versionedSpecs:
   - default: false
@@ -343,12 +487,6 @@
     lockToDefault: false
     preRelease: Beta
     version: "0.20"
-- name: MultiKueueManagerQuotaAutomation
-  versionedSpecs:
-  - default: false
-    lockToDefault: false
-    preRelease: Alpha
-    version: "0.18"
 - name: MultiKueueOrchestratedPreemption
   versionedSpecs:
   - default: false
@@ -387,12 +525,24 @@
     lockToDefault: false
     preRelease: Beta
     version: "0.5"
+- name: PartialPreemption
+  versionedSpecs:
+  - default: false
+    lockToDefault: false
+    preRelease: Alpha
+    version: "0.21"
 - name: PodGroupSchedulingShapeOrdering
   versionedSpecs:
   - default: true
     lockToDefault: false
     preRelease: Beta
     version: "0.20"
+- name: PodGroupValidateTotalCountAnnotation
+  versionedSpecs:
+  - default: true
+    lockToDefault: false
+    preRelease: Beta
+    version: "0.21"
 - name: PodIntegrationCountSucceededPodsAsReady
   versionedSpecs:
   - default: true
@@ -405,6 +555,12 @@
     lockToDefault: false
     preRelease: Beta
     version: "0.18"
+- name: PodIntegrationVerifyRoleRequests
+  versionedSpecs:
+  - default: true
+    lockToDefault: false
+    preRelease: Beta
+    version: "0.21"
 - name: PrioritizePreemptorWorkloads
   versionedSpecs:
   - default: false
@@ -433,6 +589,12 @@
     lockToDefault: false
     preRelease: Beta
     version: "0.19"
+- name: RayClusterHeadPodReady
+  versionedSpecs:
+  - default: true
+    lockToDefault: false
+    preRelease: Beta
+    version: "0.21"
 - name: RayServiceValidateUpgradeStrategy
   versionedSpecs:
   - default: true
@@ -467,12 +629,22 @@
     lockToDefault: false
     preRelease: Beta
     version: "0.17"
+  - default: true
+    lockToDefault: true
+    preRelease: GA
+    version: "0.21"
 - name: ReservedResourceNameValidation
   versionedSpecs:
   - default: true
     lockToDefault: false
     preRelease: Beta
     version: "0.20"
+- name: SchedulerLibraryDeepIntegration
+  versionedSpecs:
+  - default: false
+    lockToDefault: false
+    preRelease: Alpha
+    version: "0.21"
 - name: SchedulerLibraryIntegration
   versionedSpecs:
   - default: false
@@ -525,6 +697,12 @@
     lockToDefault: false
     preRelease: Alpha
     version: "0.17"
+- name: TASAncestorCapacityTieBreak
+  versionedSpecs:
+  - default: true
+    lockToDefault: false
+    preRelease: Beta
+    version: "0.21"
 - name: TASAssignmentsEncodingByHostnamePrefix
   versionedSpecs:
   - default: true
@@ -587,6 +765,10 @@
     lockToDefault: false
     preRelease: Beta
     version: "0.18"
+  - default: true
+    lockToDefault: true
+    preRelease: GA
+    version: "0.21"
 - name: TASLeaderPodSetFeasibility
   versionedSpecs:
   - default: true
@@ -609,6 +791,12 @@
     lockToDefault: false
     preRelease: Beta
     version: "0.20"
+- name: TASNodeReplacementDeferFailFastWhenUsefulInflightEvictions
+  versionedSpecs:
+  - default: true
+    lockToDefault: false
+    preRelease: Beta
+    version: "0.21"
 - name: TASPartialSlices
   versionedSpecs:
   - default: true
@@ -625,6 +813,10 @@
     lockToDefault: false
     preRelease: Beta
     version: "0.15"
+  - default: true
+    lockToDefault: true
+    preRelease: GA
+    version: "0.21"
 - name: TASRecomputeAssignmentWithinSchedulingCycle
   versionedSpecs:
   - default: true
@@ -637,22 +829,18 @@
     lockToDefault: false
     preRelease: Alpha
     version: "0.20"
+- name: TASRejectInvalidPodIndexLabel
+  versionedSpecs:
+  - default: true
+    lockToDefault: false
+    preRelease: Beta
+    version: "0.21"
 - name: TASReplaceMultipleFailedNodes
   versionedSpecs:
   - default: false
     lockToDefault: false
     preRelease: Alpha
     version: "0.20"
-- name: TASReplaceNodeDueToNotReadyOverFixedTime
-  versionedSpecs:
-  - default: true
-    lockToDefault: false
-    preRelease: Beta
-    version: "0.17"
-  - default: false
-    lockToDefault: false
-    preRelease: Deprecated
-    version: "0.19"
 - name: TASReplaceNodeOnNodeTaints
   versionedSpecs:
   - default: true
@@ -669,6 +857,12 @@
     lockToDefault: false
     preRelease: Beta
     version: "0.14"
+- name: TASResidualPodAccounting
+  versionedSpecs:
+  - default: true
+    lockToDefault: false
+    preRelease: Beta
+    version: "0.21"
 - name: TASRespectNodeAffinityPreferred
   versionedSpecs:
   - default: false
@@ -687,6 +881,10 @@
     lockToDefault: false
     preRelease: Beta
     version: "0.20"
+  - default: true
+    lockToDefault: true
+    preRelease: GA
+    version: "0.21"
 - name: TLSOptions
   versionedSpecs:
   - default: true
@@ -729,6 +927,10 @@
     lockToDefault: false
     preRelease: Beta
     version: "0.18"
+  - default: true
+    lockToDefault: true
+    preRelease: GA
+    version: "0.21"
 - name: VectorizedResourceRequests
   versionedSpecs:
   - default: true
@@ -779,6 +981,12 @@
     lockToDefault: false
     preRelease: Beta
     version: "0.20"
+- name: WorkloadPriorityClassWatchesWorkloads
+  versionedSpecs:
+  - default: true
+    lockToDefault: false
+    preRelease: Beta
+    version: "0.21"
 - name: WorkloadRequestUseMergePatch
   versionedSpecs:
   - default: false
@@ -791,6 +999,12 @@
     lockToDefault: false
     preRelease: Beta
     version: "0.20"
+- name: WorkloadValidateUniquePodSetUpdates
+  versionedSpecs:
+  - default: true
+    lockToDefault: false
+    preRelease: Beta
+    version: "0.21"
 - name: WorkloadValidationForPodSetMetadata
   versionedSpecs:
   - default: true

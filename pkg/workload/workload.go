@@ -112,29 +112,6 @@ func FromQuotaReservedOrAdmittedToPending(prevStatus, newStatus string) bool {
 	return (prevStatus == StatusQuotaReserved || prevStatus == StatusAdmitted) && newStatus == StatusPending
 }
 
-type FlavorScanState struct {
-	// LastTriedFlavorIndexes records the last examined flavor index for each PodSet
-	// and resource, within the corresponding resource group's flavor list.
-	// A value of -1 means that pair's scan reached the end; its next attempt starts
-	// at index zero. Missing entries also start at zero.
-	LastTriedFlavorIndexes []map[corev1.ResourceName]int
-
-	// AllocatableResourceGeneration records the ClusterQueue's allocatable resource
-	// generation at the time of the scan, used to check whether the scan progress is stale.
-	AllocatableResourceGeneration int64
-
-	// SchedulingCycle is the scheduling cycle that computed this assignment. It lets the
-	// assignment from the immediately preceding cycle be treated as current even when the
-	// ClusterQueue generation has moved on.
-	SchedulingCycle int64
-
-	// SchedulingHash is the scheduling equivalence hash of the Workload this assignment was
-	// computed for. LastTriedFlavorIdx is indexed by PodSet and holds flavor indices chosen
-	// for a particular set of requests, so it only carries meaning while the Workload keeps
-	// the shape it had then.
-	SchedulingHash EquivalenceHash
-}
-
 type dra struct {
 	preprocessedDRAResources  map[kueue.PodSetReference]corev1.ResourceList
 	replacedExtendedResources map[kueue.PodSetReference]sets.Set[corev1.ResourceName]
@@ -146,6 +123,7 @@ type InfoOptions struct {
 	excludedResourcePrefixes []string
 	resourceTransformations  map[corev1.ResourceName]*config.ResourceTransformation
 	preserveTotalRequests    bool
+	skipSchedulingHash       bool
 	dra
 }
 
@@ -176,6 +154,16 @@ func WithPreserveTotalRequests() InfoOption {
 	}
 }
 
+// WithSkipSchedulingHash skips computing the scheduling hash.
+// Use it only for Infos kept in the scheduler cache or for checks that do not
+// need the hash. Before adding an Info to the queue manager, create or update
+// it without this option.
+func WithSkipSchedulingHash() InfoOption {
+	return func(o *InfoOptions) {
+		o.skipSchedulingHash = true
+	}
+}
+
 // WithPreprocessedDRAResources provides DRA resources to add and extended resources whose container contribution the charge replaces.
 func WithPreprocessedDRAResources(
 	draResources map[kueue.PodSetReference]corev1.ResourceList,
@@ -187,65 +175,6 @@ func WithPreprocessedDRAResources(
 			replacedExtendedResources: replacedExtendedResources,
 		}
 	}
-}
-
-func (s *FlavorScanState) Clone() *FlavorScanState {
-	c := FlavorScanState{
-		LastTriedFlavorIndexes:        make([]map[corev1.ResourceName]int, len(s.LastTriedFlavorIndexes)),
-		AllocatableResourceGeneration: s.AllocatableResourceGeneration,
-		SchedulingCycle:               s.SchedulingCycle,
-		SchedulingHash:                s.SchedulingHash,
-	}
-	for ps, flavorIdx := range s.LastTriedFlavorIndexes {
-		c.LastTriedFlavorIndexes[ps] = maps.Clone(flavorIdx)
-	}
-	return &c
-}
-
-// MatchesSchedulingShape reports whether this assignment was computed for the scheduling
-// shape the Workload has now. A change to the PodSets or their requests makes the recorded
-// flavor indices describe a search that no longer applies: resuming from them could skip a
-// flavor the changed Workload would now fit.
-//
-// An unknown hash on either side means SchedulingEquivalenceHashing is disabled and there is
-// nothing to compare, so the shape is taken to be unchanged. That keeps the two features
-// independent, and NextFlavorToTryForPodSetResource still bounds-checks the PodSet index.
-func (s *FlavorScanState) MatchesSchedulingShape(current EquivalenceHash) bool {
-	if s.SchedulingHash == SchedulingHashUnknown || current == SchedulingHashUnknown {
-		return true
-	}
-	return s.SchedulingHash == current
-}
-
-// PendingFlavors returns whether there are pending flavors to try
-// after the last attempt.
-func (s *FlavorScanState) PendingFlavors() bool {
-	if s == nil {
-		// This is only reached in unit tests.
-		return false
-	}
-	for _, podSetIdxs := range s.LastTriedFlavorIndexes {
-		for _, idx := range podSetIdxs {
-			if idx != -1 {
-				return true
-			}
-		}
-	}
-	return false
-}
-
-func (s *FlavorScanState) NextFlavorToTryForPodSetResource(ps int, res corev1.ResourceName) int {
-	if !features.Enabled(features.FlavorFungibility) {
-		return 0
-	}
-	if s == nil || ps >= len(s.LastTriedFlavorIndexes) {
-		return 0
-	}
-	idx, ok := s.LastTriedFlavorIndexes[ps][res]
-	if !ok {
-		return 0
-	}
-	return idx + 1
 }
 
 type ResourceToFlavor map[corev1.ResourceName]kueue.ResourceFlavorReference
@@ -305,6 +234,7 @@ type PodSetResources struct {
 	// Requests incorporates the requests from all pods in the podset.
 	Requests resources.Requests
 	// PerPodRequests preserves the processed, unscaled requests derived from the PodSet.
+	// It is nil when the requests come from status.admission.
 	PerPodRequests resources.Requests
 	// Count indicates how many pods are in the podset.
 	Count int32
@@ -361,7 +291,12 @@ func (p *PodSetResources) ScaledTo(newCount int32) *PodSetResources {
 	}
 
 	if p.Count != 0 && p.Count != newCount {
-		if ret.Requests != nil {
+		switch {
+		case p.PerPodRequests != nil:
+			// The total over all Pods may have saturated, so a pending PodSet
+			// is rebuilt from its per-Pod request rather than divided down.
+			ret.Requests = p.PerPodRequests.ScaledUp(int64(newCount))
+		case ret.Requests != nil:
 			ret.Requests.Divide(int64(ret.Count))
 			ret.Requests.Mul(int64(newCount))
 		}
@@ -377,11 +312,16 @@ func NewInfo(log logr.Logger, w *kueue.Workload, opts ...InfoOption) *Info {
 	return info
 }
 
-// updateDerivedFields recomputes the scheduling hash and the parsed
-// topology-spreading annotation from i.Obj and i.TotalRequests, using the
-// provided contextual logger. Called internally by Update.
-func (i *Info) updateDerivedFields(log logr.Logger) {
-	i.SchedulingHash = computeSchedulingHash(log, i.Obj, i.TotalRequests, i.EffectivePodSpecs)
+// updateDerivedFields recomputes the scheduling hash, unless
+// skipSchedulingHash is set, and the parsed topology-spreading annotation from
+// i.Obj and i.TotalRequests, using the provided contextual logger. Called
+// internally by Update.
+func (i *Info) updateDerivedFields(log logr.Logger, skipSchedulingHash bool) {
+	if skipSchedulingHash {
+		i.SchedulingHash = ""
+	} else {
+		i.SchedulingHash = computeSchedulingHash(log, i.Obj, i.TotalRequests, i.EffectivePodSpecs)
+	}
 	i.TopologySpreading = computeTopologySpreading(log, i.Obj)
 }
 
@@ -389,11 +329,15 @@ func (i *Info) updateDerivedFields(log logr.Logger) {
 // recomputes the derived fields. Pass WithPreserveTotalRequests to skip
 // the TotalRequests rebuild (e.g., to retain DRA preprocessing on requeue).
 func (i *Info) Update(log logr.Logger, wl *kueue.Workload, opts ...InfoOption) {
+	options := defaultOptions
+	for _, opt := range opts {
+		opt(&options)
+	}
 	prev := i.snapshotHashInputs()
 	i.Obj = wl
-	i.rebuildTotalRequests(opts...)
+	i.rebuildTotalRequests(&options)
 	if i.shouldUpdateDerivedFields(prev) {
-		i.updateDerivedFields(log)
+		i.updateDerivedFields(log, options.skipSchedulingHash)
 	}
 }
 
@@ -439,7 +383,9 @@ func sameHashedRequests(prev, current []PodSetResources) bool {
 		return false
 	}
 	for i := range prev {
-		if prev[i].Count != current[i].Count || !resources.Equal(prev[i].Requests, current[i].Requests) {
+		if prev[i].Count != current[i].Count ||
+			!resources.Equal(prev[i].Requests, current[i].Requests) ||
+			!resources.Equal(prev[i].PerPodRequests, current[i].PerPodRequests) {
 			return false
 		}
 	}
@@ -449,11 +395,7 @@ func sameHashedRequests(prev, current []PodSetResources) bool {
 // rebuildTotalRequests refreshes ClusterQueue and recomputes TotalRequests
 // from the current workload state. When WithPreserveTotalRequests is set,
 // only TotalRequests recomputation is skipped.
-func (i *Info) rebuildTotalRequests(opts ...InfoOption) {
-	options := defaultOptions
-	for _, opt := range opts {
-		opt(&options)
-	}
+func (i *Info) rebuildTotalRequests(options *InfoOptions) {
 	if options.effectivePodSpecs != nil {
 		i.EffectivePodSpecs = *options.effectivePodSpecs
 	} else {
@@ -469,15 +411,15 @@ func (i *Info) rebuildTotalRequests(opts ...InfoOption) {
 		if admitted {
 			i.TotalRequests = totalRequestsFromAdmission(i)
 		} else {
-			i.TotalRequests = totalRequestsFromPodSets(i, &options)
+			i.TotalRequests = totalRequestsFromPodSets(i, options)
 		}
 	}
 }
 
 // computeSchedulingHash returns a deterministic hash of the workload's
 // scheduling-relevant shape: effective workload priority, pod spec (via
-// SpecShape), effective count, minCount, topologyRequest, and the raw
-// topology-spreading annotation per PodSet.
+// SpecShape), effective count, total and per-Pod requests, minCount,
+// topologyRequest, and the raw topology-spreading annotation per PodSet.
 func computeSchedulingHash(log logr.Logger, wl *kueue.Workload, totalRequests []PodSetResources, specs []corev1.PodSpec) EquivalenceHash {
 	if !features.Enabled(features.SchedulingEquivalenceHashing) {
 		return SchedulingHashUnknown
@@ -486,10 +428,11 @@ func computeSchedulingHash(log logr.Logger, wl *kueue.Workload, totalRequests []
 	podSetShapes := make([]map[string]any, 0, len(wl.Spec.PodSets))
 	for i, ps := range wl.Spec.PodSets {
 		effectiveCount := ps.Count
-		var effectiveRequests resources.Requests
+		var effectiveRequests, perPodRequests resources.Requests
 		if i < len(totalRequests) {
 			effectiveCount = totalRequests[i].Count
 			effectiveRequests = totalRequests[i].Requests
+			perPodRequests = totalRequests[i].PerPodRequests
 		}
 		spec := &ps.Template.Spec
 		if i < len(specs) {
@@ -499,6 +442,7 @@ func computeSchedulingHash(log logr.Logger, wl *kueue.Workload, totalRequests []
 			"spec":              utilpod.SpecShape(spec),
 			"count":             effectiveCount,
 			"requests":          resources.ToMap(effectiveRequests),
+			"perPodRequests":    resources.ToMap(perPodRequests),
 			"minCount":          ps.MinCount,
 			"topologyRequest":   ps.TopologyRequest,
 			"topologySpreading": ps.Template.Annotations[kueue.PodSetTopologySpreadingAnnotation],
@@ -518,6 +462,12 @@ func computeSchedulingHash(log logr.Logger, wl *kueue.Workload, totalRequests []
 	if features.Enabled(features.ConcurrentAdmission) {
 		if val, ok := wl.GetAnnotations()[controllerconstants.WorkloadAllowedResourceFlavorAnnotation]; ok {
 			shape["allowedFlavors"] = val
+		}
+	}
+	// The replaced slice key is unique per job, so each replacement gets its own class.
+	if features.Enabled(features.ElasticJobsViaWorkloadSlices) {
+		if val, ok := wl.GetAnnotations()[constants.WorkloadSliceReplacementForAnnotation]; ok {
+			shape["replacementFor"] = val
 		}
 	}
 	shapeJSON, err := json.Marshal(shape)
@@ -582,10 +532,6 @@ func computeTopologySpreading(log logr.Logger, wl *kueue.Workload) map[tas.PodSe
 	return result
 }
 
-func (i *Info) CanBePartiallyAdmitted() bool {
-	return CanBePartiallyAdmitted(i.Obj)
-}
-
 // Usage returns the total resource usage for the workload, including regular
 // quota and TAS usage.
 func (i *Info) Usage() Usage {
@@ -607,13 +553,13 @@ func (i *Info) ResourceUsage() ResourceUsage {
 	}
 	for _, psReqs := range i.TotalRequests {
 		if psReqs.Requests != nil {
-			psReqs.Requests.ForEach(func(res corev1.ResourceName, q int64) {
+			psReqs.Requests.ForEach(func(res corev1.ResourceName, q resources.Amount) {
 				flv := psReqs.Flavors[res]
 				if flv == "" {
-					ru.Unassigned[res] += q
+					ru.Unassigned[res] = ru.Unassigned[res].Add(q)
 				} else {
 					fr := resources.FlavorResource{Flavor: flv, Resource: res}
-					ru.Assigned[fr] = ru.Assigned[fr].AddInt64(q)
+					ru.Assigned[fr] = ru.Assigned[fr].Add(q)
 				}
 			})
 		}
@@ -794,20 +740,14 @@ func Key(w *kueue.Workload) Reference {
 }
 
 // ReclaimableCounts returns the reported reclaimable count for each PodSet.
-func ReclaimableCounts(wl *kueue.Workload) map[kueue.PodSetReference]int32 {
+func ReclaimableCounts(wl *kueue.Workload) PodSetsCounts {
 	return utilslices.ToMap(wl.Status.ReclaimablePods, func(i int) (kueue.PodSetReference, int32) {
 		return wl.Status.ReclaimablePods[i].Name, wl.Status.ReclaimablePods[i].Count
 	})
 }
 
-func podSetsCounts(wl *kueue.Workload) map[kueue.PodSetReference]int32 {
-	return utilslices.ToMap(wl.Spec.PodSets, func(i int) (kueue.PodSetReference, int32) {
-		return wl.Spec.PodSets[i].Name, wl.Spec.PodSets[i].Count
-	})
-}
-
-func podSetsCountsAfterReclaim(wl *kueue.Workload) map[kueue.PodSetReference]int32 {
-	totalCounts := podSetsCounts(wl)
+func podSetsCountsAfterReclaim(wl *kueue.Workload) PodSetsCounts {
+	totalCounts := ExtractPodSetCountsFromWorkload(wl)
 	if !features.Enabled(features.ReclaimablePods) {
 		return totalCounts
 	}
@@ -897,7 +837,7 @@ func totalRequestsFromAdmission(wi *Info) []PodSetResources {
 	}
 	res := make([]PodSetResources, 0, len(wl.Spec.PodSets))
 	currentCounts := podSetsCountsAfterReclaim(wl)
-	totalCounts := podSetsCounts(wl)
+	totalCounts := ExtractPodSetCountsFromWorkload(wl)
 	for _, psa := range wl.Status.Admission.PodSetAssignments {
 		setRes := PodSetResources{
 			Name:     psa.Name,
@@ -1003,6 +943,28 @@ func UnsetQuotaReservationWithCondition(wl *kueue.Workload, reason, message stri
 		changed = true
 	}
 	return changed
+}
+
+// IsRequeuedOnEviction reports whether a Workload evicted for the given reason
+// can be requeued immediately. Other eviction reasons wait for a backoff or for
+// the underlying condition (such as queue stop or deactivation) to clear.
+func IsRequeuedOnEviction(evictionReason string) bool {
+	return evictionReason == kueue.WorkloadEvictedByPreemption || evictionReason == kueue.WorkloadEvictedDueToNodeFailures
+}
+
+// ReleaseQuotaAfterEviction completes eviction by recording the WorkloadRequeued
+// condition from evCond and unsetting the quota reservation.
+// Returns whether any change was done.
+func ReleaseQuotaAfterEviction(wl *kueue.Workload, evCond *metav1.Condition, requeued bool, now time.Time) bool {
+	updated := SetRequeuedCondition(wl, evCond.Reason, evCond.Message, requeued)
+	reason := UnadmittedWorkloadReasonWithFallback(
+		kueue.WorkloadQuotaReservedReasonPendingEvaluation,
+		kueue.WorkloadPending, //nolint:staticcheck // SA1019: fallback
+	)
+	if UnsetQuotaReservationWithCondition(wl, reason, evCond.Message, now) {
+		updated = true
+	}
+	return updated
 }
 
 // UpdateRequeueState calculate requeueAt time and update requeuingCount
@@ -1453,6 +1415,11 @@ func IsAdmitted(w *kueue.Workload) bool {
 	return apimeta.IsStatusConditionTrue(w.Status.Conditions, kueue.WorkloadAdmitted)
 }
 
+// IsPodsReady returns true if the workload has the PodsReady condition set to True.
+func IsPodsReady(w *kueue.Workload) bool {
+	return w != nil && apimeta.IsStatusConditionTrue(w.Status.Conditions, kueue.WorkloadPodsReady)
+}
+
 // IsActive returns true if the workload is active.
 func IsActive(w *kueue.Workload) bool {
 	return ptr.Deref(w.Spec.Active, true)
@@ -1659,26 +1626,47 @@ func CurrentPodsScheduledCondition(wl *kueue.Workload, admittedAt time.Time) *me
 	return nil
 }
 
+// IsOrphanedPendingFinalization reports whether the workload lost the owner reference to its
+// job and the workload controller is going to finalize it with FinalizeOrphanedWorkload.
+//
+// This is the case when the workload has no OwnerReferences and either:
+//   - its DeletionTimestamp is set (it's in the process of being deleted), OR
+//   - the FinishOrphanedWorkloads feature is enabled and it has a JobUIDLabel, meaning it was
+//     previously owned by a job whose OwnerReference was later removed, e.g. when the job was
+//     deleted with the orphan propagation policy.
+func IsOrphanedPendingFinalization(wl *kueue.Workload) bool {
+	// If it has an owner, it cannot be orphaned.
+	if len(wl.OwnerReferences) > 0 {
+		return false
+	}
+
+	// Check if the workload is actively being deleted.
+	if !wl.DeletionTimestamp.IsZero() {
+		return true
+	}
+
+	// Check if the workload is associated with a specific Job UID.
+	return features.Enabled(features.FinishOrphanedWorkloads) && wl.Labels[controllerconstants.JobUIDLabel] != ""
+}
+
 func FinalizeOrphanedWorkload(ctx context.Context, c client.Client, clk clock.Clock, wl *kueue.Workload, canFinish bool) error {
 	log := ctrl.LoggerFrom(ctx)
 
 	// Only Finish workloads that are not currently being deleted.
 	if features.Enabled(features.FinishOrphanedWorkloads) && wl.DeletionTimestamp.IsZero() && canFinish {
-		log.V(2).Info("Workload is orphaned; finishing to release quota")
 		if err := workloadfinish.Finish(ctx, c, wl, kueue.WorkloadFinishedReasonOwnerNotFound,
 			"The workload's owner no longer exists", clk); err != nil {
 			if client.IgnoreNotFound(err) != nil {
-				log.Error(err, "Failed to finish Workload")
-				return err
+				return fmt.Errorf("finishing orphaned workload %s: %w", klog.KObj(wl), err)
 			}
 			return nil
 		}
+		log.V(3).Info("Finished orphaned workload to release quota", "workload", klog.KObj(wl))
 	}
 
 	if err := RemoveFinalizer(ctx, c, wl); err != nil {
 		if client.IgnoreNotFound(err) != nil {
-			log.Error(err, "Failed to remove finalizer")
-			return err
+			return fmt.Errorf("removing finalizer from orphaned workload %s: %w", klog.KObj(wl), err)
 		}
 	}
 
@@ -1736,7 +1724,7 @@ func AdmissionChecksForWorkload(log logr.Logger, wl *kueue.Workload, cq *kueue.C
 	})
 	log.V(3).Info(
 		"Workload has no Admission: assigning only checks that apply to all workloads in the Cluster Queue regardless of flavor",
-		"Assigned AdmissionChecks",
+		"admissionChecks",
 		checksForAllFlavors,
 	)
 	return checksForAllFlavors
@@ -1804,13 +1792,19 @@ func ClusterName(wl *kueue.Workload) string {
 }
 
 // ShouldSkipClusterNomination returns true if cluster nomination should be
-// skipped. This covers the case when eviction is ongoing (ClusterName is still
-// assigned while the admission check transitions through Retry), as well as
-// any other state where the admission check is not Pending.
+// skipped. This covers the case when eviction is ongoing, both while ClusterName
+// is still assigned and the admission check transitions through Retry, and after
+// the eviction has cleared ClusterName and reset the admission check to Pending
+// while the Workload still holds its quota. It also covers any other state where
+// the admission check is not Pending.
 // Elastic workloads are exempt from the stale-ClusterName check because they
 // intentionally set ClusterName on new slices to target the same worker cluster.
 func ShouldSkipClusterNomination(acs *kueue.AdmissionCheckState, wl *kueue.Workload, isElastic bool) bool {
 	if acs == nil || acs.State != kueue.CheckStatePending {
+		return true
+	}
+	// The Evicted condition stays True until quota is reserved again.
+	if workloadevict.IsEvicted(wl) {
 		return true
 	}
 	if isElastic {
@@ -1821,16 +1815,28 @@ func ShouldSkipClusterNomination(acs *kueue.AdmissionCheckState, wl *kueue.Workl
 
 func PriorityChanged(log logr.Logger, old, new *kueue.Workload) bool {
 	// Updates to Pod Priority are not supported.
-	if IsPodPriorityClass(old) || !IsWorkloadPriorityClass(new) {
+	if IsPodPriorityClass(old) || IsPodPriorityClass(new) {
 		return false
 	}
+
+	if !IsWorkloadPriorityClass(new) && !features.Enabled(features.PriorityBoost) {
+		return false
+	}
+
 	// Check if priority class reference changed.
 	if workloadpatching.PriorityClassName(new) != "" &&
 		workloadpatching.PriorityClassName(old) != workloadpatching.PriorityClassName(new) {
 		return true
 	}
-	// Check if effective priority changed (for WorkloadPriorityClass value updates or priority-boost annotation).
+	// Check if effective priority changed (for WorkloadPriorityClass value updates or a priority boost change).
 	return priority.EffectivePriority(log, old) != priority.EffectivePriority(log, new)
+}
+
+// PodTemplates returns the pod templates of the Workload PodSets by PodSet name.
+func PodTemplates(wl *kueue.Workload) map[kueue.PodSetReference]*corev1.PodTemplateSpec {
+	return utilslices.ToMap(wl.Spec.PodSets, func(i int) (kueue.PodSetReference, *corev1.PodTemplateSpec) {
+		return wl.Spec.PodSets[i].Name, &wl.Spec.PodSets[i].Template
+	})
 }
 
 // TASAssignedNodeNames extracts the unique set of node names that a Workload is assigned to.
