@@ -143,7 +143,9 @@ def main():
                 suffix_hist = details_match.group(3)
                 archived = [old_entry_clean]
                 if content_hist:
-                    archived += [run.strip() for run in re.split(r"\n\s*\n---\n\s*\n", content_hist)]
+                    # Every archived run starts with "Triggered by:", so a horizontal rule
+                    # inside a run's message does not split that run.
+                    archived += [run.strip() for run in re.split(r"\n\s*\n---\n\s*\n(?=Triggered by: )", content_hist)]
                 # Use horizontal rules to separate multiple archived runs of the same command
                 new_content_hist = HISTORY_SEPARATOR.join(archived[:HISTORY_LIMIT])
                 history = history[:details_match.start()] + f"{prefix_hist}\n{new_content_hist}\n{suffix_hist}" + history[details_match.end():]

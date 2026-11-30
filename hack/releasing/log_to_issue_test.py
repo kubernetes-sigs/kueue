@@ -229,6 +229,15 @@ class MainTest(unittest.TestCase):
         for run_id in (1, 2):
             self.assertNotIn(f"/actions/runs/{run_id}\n", body)
 
+    def test_history_keeps_messages_with_horizontal_rules(self) -> None:
+        message = "before\n\n---\n\nafter"
+        body = self.run_main({"INPUT_COMMAND": "sync-release-notes", "INPUT_MESSAGE": message})
+        for _ in range(3):
+            body = self.run_main({"INPUT_COMMAND": "sync-release-notes"}, body)
+        history = body.split("### History")[1]
+        self.assertEqual(3, history.count("Triggered by:"))
+        self.assertIn(message, history)
+
 
 if __name__ == "__main__":
     unittest.main()
