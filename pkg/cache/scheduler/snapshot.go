@@ -430,11 +430,11 @@ func (c *Cache) Snapshot(ctx context.Context, options ...SnapshotOption) (*Snaps
 }
 
 func (c *Cache) setupTAS(ctx context.Context, snap *Snapshot) error {
-	nodes := c.tasCache.nodesCache.getAllNodes()
+	allNodes, readyNodes := c.tasCache.nodesCache.getAllNodes()
 	assumed := c.assumedWorkloads()
 
 	// Set up native NodeFeasibilityEvaluator
-	snap.NativeNodeEvaluator = newNativeNodeEvaluator()
+	snap.NativeNodeEvaluator = newNativeNodeEvaluator(readyNodes)
 
 	// Set up SchedulerSimulator
 	if features.Enabled(features.SchedulerLibraryIntegration) {
@@ -444,7 +444,7 @@ func (c *Cache) setupTAS(ctx context.Context, snap *Snapshot) error {
 		var err error
 		snap.SchedulerSimulator, err = c.simulatorFactory.NewSimulator(
 			ctx,
-			nodes,
+			allNodes,
 			c.podTracker,
 			simulator.WithAssumedWorkloads(assumed),
 		)
@@ -460,7 +460,7 @@ func (c *Cache) setupTAS(ctx context.Context, snap *Snapshot) error {
 			&c.draSelectorsCache,
 			c.deviceTaintRulesServed,
 			schddra.SnapshotState{
-				Nodes:              nodes,
+				Nodes:              allNodes,
 				Pods:               c.podTracker,
 				AssumedWorkloads:   assumed,
 				Ownership:          podOwnership,

@@ -231,7 +231,8 @@ func runBenchmarkTASFlavorAssignment(b *testing.B, tc assignmentBenchCase) {
 		}
 
 		requests := balancedPlacementBenchRequests(topo, tc.withLeader)
-		evaluator := newNativeNodeEvaluator()
+		_, readyNodes := tasCache.nodesCache.getAllNodes()
+		evaluator := newNativeNodeEvaluator(readyNodes)
 		result := snapshot.FindTopologyAssignmentsForFlavor(b.Context(), requests, WithNodeFeasibilityEvaluator(evaluator))
 		if failure := result.Failure(); failure != nil {
 			b.Fatalf("balanced placement preflight failed: %s", failure.Reason)
@@ -408,7 +409,8 @@ func BenchmarkTASLeaderFeasibility(b *testing.B) {
 			// its UID, so omitting it would measure an uncached cluster.
 			wl := workload.NewInfo(log, &kueue.Workload{
 				Namespace: "default", Name: "bench", UID: "bench-uid"})
-			evaluator := newNativeNodeEvaluator()
+			_, readyNodes := tasCache.nodesCache.getAllNodes()
+			evaluator := newNativeNodeEvaluator(readyNodes)
 			result := snapshot.FindTopologyAssignmentsForFlavor(b.Context(), requests, WithWorkloadInfo(wl), WithNodeFeasibilityEvaluator(evaluator))
 			if failure := result.Failure(); failure != nil {
 				b.Fatalf("leader feasibility preflight failed: %s", failure.Reason)
