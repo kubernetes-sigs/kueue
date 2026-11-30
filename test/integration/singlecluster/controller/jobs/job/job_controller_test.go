@@ -3182,7 +3182,7 @@ var _ = ginkgo.Describe("Interacting with scheduler", func() {
 			})
 		})
 
-		ginkgo.By("High priority job preemtps low priority job", func() {
+		ginkgo.By("High priority job preempts low priority job", func() {
 			job := testingjob.MakeJob("high", ns.Name).
 				Queue(kueue.LocalQueueName(devLocalQ.Name)).
 				PriorityClass("high").
@@ -3226,7 +3226,7 @@ var _ = ginkgo.Describe("Interacting with scheduler", func() {
 			})
 		})
 
-		ginkgo.By("High priority job preemtps low priority job", func() {
+		ginkgo.By("High priority job preempts low priority job", func() {
 			job := testingjob.MakeJob("high", ns.Name).
 				Queue(kueue.LocalQueueName(devLocalQ.Name)).
 				WorkloadPriorityClass("high-workload").

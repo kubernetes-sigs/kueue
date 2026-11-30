@@ -492,7 +492,7 @@ func ExpectPreemptedCondition(
 	reason string,
 	status metav1.ConditionStatus,
 	preemptedWl, preempteeWl *kueue.Workload,
-	preemteeWorkloadUID, preempteeJobUID, preemptorPath, preempteePath string,
+	preempteeWorkloadUID, preempteeJobUID, preemptorPath, preempteePath string,
 ) {
 	ginkgo.GinkgoHelper()
 	conditionCmpOpts := cmpopts.IgnoreFields(metav1.Condition{}, "LastTransitionTime", "ObservedGeneration")
@@ -505,7 +505,7 @@ func ExpectPreemptedCondition(
 			Reason: reason,
 			Message: fmt.Sprintf(
 				"Preempted to accommodate a workload (UID: %s, JobUID: %s) due to %s; preemptor path: %s; preemptee path: %s",
-				preemteeWorkloadUID,
+				preempteeWorkloadUID,
 				preempteeJobUID,
 				preemption.HumanReadablePreemptionReasons[reason],
 				preemptorPath,
