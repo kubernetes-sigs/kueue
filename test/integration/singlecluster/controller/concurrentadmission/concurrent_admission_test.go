@@ -25,6 +25,7 @@ import (
 	"github.com/onsi/ginkgo/v2"
 	"github.com/onsi/gomega"
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	apimeta "k8s.io/apimachinery/pkg/api/meta"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -1445,18 +1446,22 @@ var _ = ginkgo.Describe("Concurrent Admission", func() {
 
 func deleteClusterQueueAndWorkloads(ctx context.Context, c client.Client, cq *kueue.ClusterQueue, ns *corev1.Namespace) {
 	ginkgo.GinkgoHelper()
-	gomega.Expect(behavioral.DeleteWorkloadsInNamespace(ctx, c, ns)).To(gomega.Succeed())
-	if cq == nil {
-		return
+	if ns != nil {
+		// Terminate the namespace first so the API server rejects late variant
+		// creations from an in-flight ConcurrentAdmission reconcile.
+		gomega.Expect(behavioral.DeleteObject(ctx, c, ns)).To(gomega.Succeed())
+		gomega.Eventually(func(g gomega.Gomega) {
+			fresh := &corev1.Namespace{}
+			err := c.Get(ctx, client.ObjectKeyFromObject(ns), fresh)
+			if apierrors.IsNotFound(err) {
+				return
+			}
+			g.Expect(err).To(gomega.Succeed())
+			g.Expect(fresh.Status.Phase).To(gomega.Equal(corev1.NamespaceTerminating))
+		}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
+		gomega.Expect(behavioral.DeleteWorkloadsInNamespace(ctx, c, ns)).To(gomega.Succeed())
 	}
-	gomega.Expect(behavioral.DeleteObject(ctx, c, cq)).To(gomega.Succeed())
-
-	remaining := &kueue.ClusterQueue{}
-	gomega.Eventually(func(g gomega.Gomega) {
-		// An in-flight reconcile can create a variant after the first cleanup pass.
-		g.Expect(behavioral.DeleteWorkloadsInNamespace(ctx, c, ns)).To(gomega.Succeed())
-		g.Expect(c.Get(ctx, client.ObjectKeyFromObject(cq), remaining)).To(utiltesting.BeNotFoundError())
-	}, behavioral.MediumTimeout, behavioral.Interval).Should(gomega.Succeed(), behavioral.AssertMsg("ClusterQueue still exists", remaining))
+	behavioral.ExpectObjectToBeDeleted(ctx, c, cq, true)
 }
 
 func getVariantByFlavor(list *kueue.WorkloadList, parentName string, flavor string) *kueue.Workload {
