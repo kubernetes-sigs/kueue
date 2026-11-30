@@ -2701,7 +2701,7 @@ func TestReconcile(t *testing.T) {
 				},
 			},
 		},
-		"workloads doesnt set AdmissionCheck status to Rejected when it is finished and receives the provisioning request's CapacityRevoked condition": {
+		"workload does not set AdmissionCheck status to Rejected when it is finished and receives the provisioning request's CapacityRevoked condition": {
 			workload: (&utiltestingapi.WorkloadWrapper{Workload: *baseWorkload.DeepCopy()}).
 				Condition(metav1.Condition{
 					Type:    kueue.WorkloadFinished,
