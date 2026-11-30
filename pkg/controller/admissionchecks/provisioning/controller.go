@@ -346,9 +346,7 @@ func (c *Controller) syncOwnedProvisionRequest(
 			}
 			activeOrLastPRForChecks[checkName] = req
 			// The cache may not have the new PodTemplates yet, so transfer ownership
-			// using the created objects directly. Relying solely on the PodTemplate
-			// watch can miss the transfer if the admission check leaves Pending before
-			// the template reaches the cache, since non-Pending checks are skipped above.
+			// using the created objects directly.
 			for _, ps := range podSets {
 				if err := c.transferPodTemplateOwnership(ctx, wl, req, ps.template); err != nil {
 					return err
@@ -388,7 +386,7 @@ func nextProvisioningRequestAttempt(
 	return 0, false
 }
 
-type podSetTemplate struct {
+type provReqPodSet struct {
 	template *corev1.PodTemplate
 	count    int32
 }
@@ -399,21 +397,21 @@ func (c *Controller) ensurePodTemplates(
 	ac *kueue.AdmissionCheckState,
 	prc *kueue.ProvisioningRequestConfig,
 	requestName string,
-) ([]podSetTemplate, error) {
+) ([]provReqPodSet, error) {
 	mergedPodSets, err := c.mergePodSets(ctx, wl, &prc.Spec)
 	if err != nil {
 		msg := fmt.Sprintf("Error merging PodSets: %v", err)
 		return nil, c.handleError(ctx, wl, ac, nil, msg, err)
 	}
 
-	podSets := make([]podSetTemplate, 0, len(mergedPodSets))
+	podSets := make([]provReqPodSet, 0, len(mergedPodSets))
 	for _, mergedPodSet := range mergedPodSets {
 		ptName := getProvisioningRequestPodTemplateName(requestName, mergedPodSet.Name)
 		pt, err := c.ensurePodTemplate(ctx, wl, ac, ptName, mergedPodSet)
 		if err != nil {
 			return nil, err
 		}
-		podSets = append(podSets, podSetTemplate{
+		podSets = append(podSets, provReqPodSet{
 			template: pt,
 			count:    mergedPodSet.Count,
 		})
@@ -427,7 +425,7 @@ func (c *Controller) createProvisioningRequest(
 	ac *kueue.AdmissionCheckState,
 	prc *kueue.ProvisioningRequestConfig,
 	requestName string,
-	podSets []podSetTemplate,
+	podSets []provReqPodSet,
 ) (*autoscaling.ProvisioningRequest, error) {
 	req := &autoscaling.ProvisioningRequest{
 		Name:      requestName,
@@ -1180,7 +1178,6 @@ func (c *Controller) SetupWithManager(mgr ctrl.Manager) error {
 		Named("provisioning_workload").
 		For(&kueue.Workload{}).
 		Owns(&autoscaling.ProvisioningRequest{}).
-		Owns(&corev1.PodTemplate{}).
 		Watches(&kueue.AdmissionCheck{}, ach).
 		Watches(&kueue.ProvisioningRequestConfig{}, prch).
 		WithOptions(controller.Options{
