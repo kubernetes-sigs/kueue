@@ -135,7 +135,6 @@ func TestShouldFailFastTASReplacement(t *testing.T) {
 
 func newTryDeferFailedTASReplacementFixture(t *testing.T) (context.Context, logr.Logger, *Scheduler, *schdcache.Snapshot, *entry, *kueue.Workload) {
 	t.Helper()
-	features.SetFeatureGateDuringTest(t, features.TASFailedNodeReplacementFailFast, true)
 
 	ctx, log := utiltesting.ContextWithLog(t)
 	now := time.Now().Truncate(time.Second)
@@ -3167,10 +3166,7 @@ func TestScheduleForTAS(t *testing.T) {
 		// PendingPreemption semantics instead of being fail-fast evicted,
 		// keeping its reservation until the eviction completes.
 		"workload with unhealthyNode annotation; second pass; preferred; no fit; in-flight preemption frees capacity; deferred": {
-			featureGates: map[featuregate.Feature]bool{
-				features.TASFailedNodeReplacementFailFast:                           true,
-				features.TASNodeReplacementDeferFailFastWhenUsefulInflightEvictions: true,
-			},
+			featureGates:    map[featuregate.Feature]bool{features.TASNodeReplacementDeferFailFastWhenUsefulInflightEvictions: true},
 			nodes:           defaultNodes,
 			admissionChecks: []kueue.AdmissionCheck{defaultProvCheck},
 			topologies:      []kueue.Topology{defaultThreeLevelTopology},
