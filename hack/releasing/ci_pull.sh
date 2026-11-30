@@ -224,13 +224,14 @@ function prepare_local_branch() {
   for periodics_file in "$periodics_file_name" "$multi_arch_periodics_file_name"; do
     yq eval "(.periodics[].extra_refs[].base_ref) = \"$release_branch\"" -i "$periodics_file"
     yq eval "(.periodics[].name) |= sub(\"-main\", \"-$release_suffix\")" -i "$periodics_file"
-    yq eval "(.periodics[].annotations[\"testgrid-tab-name\"]) |= sub(\"-main\", \"-$release_suffix\")" -i "$periodics_file"
+    # Some jobs omit testgrid-tab-name, so rename it only where it is set.
+    yq eval "(.periodics[].annotations | select(has(\"testgrid-tab-name\")) | .[\"testgrid-tab-name\"]) |= sub(\"-main\", \"-$release_suffix\")" -i "$periodics_file"
   done
 
   # Update presubmits file: branches, name, and testgrid-tab-name
   yq eval "(.presubmits.kubernetes-sigs/kueue.[].branches[]) |= sub(\"\^main\", \"^$release_branch\")" -i "$presubmits_file_name"
   yq eval "(.presubmits.kubernetes-sigs/kueue.[].name) |= sub(\"-main\", \"-$release_suffix\")" -i "$presubmits_file_name"
-  yq eval "(.presubmits.kubernetes-sigs/kueue.[].annotations[\"testgrid-tab-name\"]) |= sub(\"-main\", \"-$release_suffix\")" -i "$presubmits_file_name"
+  yq eval "(.presubmits.kubernetes-sigs/kueue.[].annotations | select(has(\"testgrid-tab-name\")) | .[\"testgrid-tab-name\"]) |= sub(\"-main\", \"-$release_suffix\")" -i "$presubmits_file_name"
 
   git add .
   git commit -m "$3"
