@@ -8591,7 +8591,6 @@ func TestFindTopologyAssignments(t *testing.T) {
 			//  x1(1)  x2(4)  x3(3)  x4(4)
 			//
 			// 8 pods total: 4 per rack, 2 per host
-			featureGates: map[featuregate.Feature]bool{features.TASMultiLayerTopology: true},
 			nodes: []corev1.Node{
 				*testingnode.MakeNode("b1-r1-x1").
 					Label(tasBlockLabel, "b1").
@@ -8740,7 +8739,6 @@ func TestFindTopologyAssignments(t *testing.T) {
 			// 18 nodes per rack (18 × 2 GPU = 36 GPUs → 18 pods at 2 GPUs each).
 			// 96 pods with constraints: 48 per aizone, 16 per rack.
 			// Expected: 6 racks used, 16 pods each (3 per aizone).
-			featureGates: map[featuregate.Feature]bool{features.TASMultiLayerTopology: true},
 			nodes: func() []corev1.Node {
 				type rackDef struct {
 					dc, az, block, rack string
@@ -8817,7 +8815,6 @@ func TestFindTopologyAssignments(t *testing.T) {
 			//         r1
 			//      /   |   \
 			//   x1(3) x2(3) x3(0)
-			featureGates: map[featuregate.Feature]bool{features.TASMultiLayerTopology: true},
 			nodes: []corev1.Node{
 				*testingnode.MakeNode("b1-r1-x1").
 					Label(tasBlockLabel, "b1").
@@ -8875,7 +8872,6 @@ func TestFindTopologyAssignments(t *testing.T) {
 			//      r1             r2
 			//   /      \        /    \
 			//  x1(7)  x2(4)  x3(7)  x4(3)
-			featureGates: map[featuregate.Feature]bool{features.TASMultiLayerTopology: true},
 			nodes: []corev1.Node{
 				*testingnode.MakeNode("b1-r1-x1").
 					Label(tasBlockLabel, "b1").
@@ -8941,7 +8937,6 @@ func TestFindTopologyAssignments(t *testing.T) {
 			//      r1    r2    r3
 			//      |     |      |
 			//    x1(4) x2(4)  x3(4)
-			featureGates: map[featuregate.Feature]bool{features.TASMultiLayerTopology: true},
 			nodes: []corev1.Node{
 				*testingnode.MakeNode("b1-r1-x1").
 					Label(tasBlockLabel, "b1").
@@ -9003,7 +8998,6 @@ func TestFindTopologyAssignments(t *testing.T) {
 			// Each rack has 2 nodes; x7,x8 are weaker (1 CPU each).
 			// The incoming workload requests 24 pods: hostname slice=3, rack slice=6, block slice=12.
 			// x7,x8 too small for hostname slices → r4 loses slices → b2 can't fit.
-			featureGates: map[featuregate.Feature]bool{features.TASMultiLayerTopology: true},
 			nodes: []corev1.Node{
 				// b1 / r1
 				*testingnode.MakeNode("dc1-b1-r1-x1").
@@ -10341,7 +10335,6 @@ func TestFindTopologyAssignments(t *testing.T) {
 			// rack-a and rack-ab are siblings. Once x1 becomes unhealthy, x2
 			// keeps the replacement constrained to rack-a. Since x2 has no
 			// spare capacity, x3 in rack-ab must not be used as the replacement.
-			featureGates: map[featuregate.Feature]bool{features.TASMultiLayerTopology: true},
 			nodes: []corev1.Node{
 				*testingnode.MakeNode("b1-rack-a-x1").
 					Label(tasBlockLabel, "b1").Label(tasRackLabel, "rack-a").Label(corev1.LabelHostname, "x1").
@@ -11272,7 +11265,6 @@ func TestFindTopologyAssignments(t *testing.T) {
 			//  /  \    /  |  \
 			// x1  x2  x3  x4 x5
 			//          ^(NotReady)
-			featureGates: map[featuregate.Feature]bool{features.TASMultiLayerTopology: true},
 			nodes: []corev1.Node{
 				*testingnode.MakeNode("b1-r1-x1").
 					Label(tasBlockLabel, "b1").Label(tasRackLabel, "r1").Label(corev1.LabelHostname, "x1").
@@ -11452,11 +11444,8 @@ func TestFindTopologyAssignments(t *testing.T) {
 		"multi-node replacement: reusing a node already in the assignment is allowed": {
 			// https://github.com/kubernetes-sigs/kueue/pull/12344#discussion_r3457906799
 			// The only replacement capacity spans an already assigned node and a new node.
-			featureGates: map[featuregate.Feature]bool{
-				features.TASMultiLayerTopology:         true,
-				features.TASReplaceMultipleFailedNodes: true,
-			},
-			levels: []string{tasBlockLabel, corev1.LabelHostname},
+			featureGates: map[featuregate.Feature]bool{features.TASReplaceMultipleFailedNodes: true},
+			levels:       []string{tasBlockLabel, corev1.LabelHostname},
 			nodes: []corev1.Node{
 				*testingnode.MakeNode("node-1").
 					Label(tasBlockLabel, "block-1").Label(corev1.LabelHostname, "node-1").
@@ -11508,11 +11497,8 @@ func TestFindTopologyAssignments(t *testing.T) {
 		"multi-node replacement: rejects an unknown required rack before unhealthy status catches up": {
 			// node-2 is absent from the snapshot before the node controller
 			// appends it to UnhealthyNodes, so the required rack cannot be determined.
-			featureGates: map[featuregate.Feature]bool{
-				features.TASMultiLayerTopology:         true,
-				features.TASReplaceMultipleFailedNodes: true,
-			},
-			levels: []string{tasRackLabel, corev1.LabelHostname},
+			featureGates: map[featuregate.Feature]bool{features.TASReplaceMultipleFailedNodes: true},
+			levels:       []string{tasRackLabel, corev1.LabelHostname},
 			nodes: []corev1.Node{
 				*testingnode.MakeNode("node-1").
 					Label(tasRackLabel, "r1").Label(corev1.LabelHostname, "node-1").
@@ -11716,7 +11702,6 @@ func TestFindTopologyAssignments(t *testing.T) {
 			//  /  \    /    \
 			// x1  x2  x3    x4
 			//          ^(NotReady)
-			featureGates: map[featuregate.Feature]bool{features.TASMultiLayerTopology: true},
 			nodes: []corev1.Node{
 				*testingnode.MakeNode("b1-r1-x1").
 					Label(tasBlockLabel, "b1").Label(tasRackLabel, "r1").Label(corev1.LabelHostname, "x1").
@@ -11792,8 +11777,7 @@ func TestFindTopologyAssignments(t *testing.T) {
 			//
 			// With fix: uses innermost broken constraint (switch) → domain = switch s2
 			// ("b1,r1,s2"). Only x4 is eligible. Result: x4(4). ✓
-			featureGates: map[featuregate.Feature]bool{features.TASMultiLayerTopology: true},
-			levels:       []string{tasBlockLabel, tasRackLabel, tasSwitchLabel, corev1.LabelHostname},
+			levels: []string{tasBlockLabel, tasRackLabel, tasSwitchLabel, corev1.LabelHostname},
 			nodes: []corev1.Node{
 				*testingnode.MakeNode("b1-r1-s1-x1").
 					Label(tasBlockLabel, "b1").Label(tasRackLabel, "r1").Label(tasSwitchLabel, "s1").Label(corev1.LabelHostname, "x1").
@@ -11899,7 +11883,6 @@ func TestFindTopologyAssignments(t *testing.T) {
 			// With fix: effectiveSliceSize = 2. sliceSize=2 needs one host
 			// that can fit 2 pods. Neither x4 nor x5 can. Replacement correctly
 			// fails rather than silently violating the topology constraint.
-			featureGates: map[featuregate.Feature]bool{features.TASMultiLayerTopology: true},
 			nodes: []corev1.Node{
 				*testingnode.MakeNode("b1-r1-x1").
 					Label(tasBlockLabel, "b1").Label(tasRackLabel, "r1").Label(corev1.LabelHostname, "x1").
@@ -11969,7 +11952,6 @@ func TestFindTopologyAssignments(t *testing.T) {
 			// map into tc.aggregatedDomainUsages. x4 is the only candidate in r2 for
 			// replacing x3, and its effective capacity is 0 CPU, so
 			// replacement must fail with the no-capacity reason.
-			featureGates: map[featuregate.Feature]bool{features.TASMultiLayerTopology: true},
 			nodes: []corev1.Node{
 				*testingnode.MakeNode("b1-r1-x1").
 					Label(tasBlockLabel, "b1").Label(tasRackLabel, "r1").Label(corev1.LabelHostname, "x1").
