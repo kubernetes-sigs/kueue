@@ -1975,18 +1975,6 @@ func reachedAfsAnchor(e event.TypedUpdateEvent[*kueue.Workload], status, prevSta
 		status == workload.StatusAdmitted && prevStatus != workload.StatusAdmitted
 }
 
-// afsAccountedUsage keeps the live usage AFS decays towards aligned with the
-// entry-penalty anchor: both move to quota reservation only for ClusterQueues
-// that admit on usage. Sampling behind the anchor would let a Workload's cost
-// decay away while it still holds quota.
-func afsAccountedUsage(cache *schdcache.Cache, cqName kueue.ClusterQueueReference, lq *schdcache.LocalQueue) queueafs.Usage {
-	if features.Enabled(features.AdmissionFairSharingAnchorAtQuotaReservation) &&
-		cache.ClusterQueueUsesAdmissionFairSharing(cqName) {
-		return lq.ReservedUsage()
-	}
-	return lq.AdmittedUsage()
-}
-
 func (r *WorkloadReconciler) updateAfsConsumedUsage(log logr.Logger, wl *kueue.Workload) {
 	lqKey := qutil.KeyFromWorkload(wl)
 	wlKey := queueafs.WorkloadReference(workload.Key(wl))
@@ -1999,7 +1987,7 @@ func (r *WorkloadReconciler) updateAfsConsumedUsage(log logr.Logger, wl *kueue.W
 	}
 	// Preserve the cache -> ledger lock ordering: scheduler snapshots read the
 	// ledger while holding the cache lock, so do not read the cache inside Update.
-	newUsage := afsAccountedUsage(r.cache, wl.Status.Admission.ClusterQueue, cacheLq)
+	newUsage := r.cache.AfsAccountedUsage(wl.Status.Admission.ClusterQueue, cacheLq)
 
 	var settled queueafs.Usage
 	updated := r.queues.AfsUsageLedger.Update(lqKey, func(old queueafs.UsageLedgerEntry, found bool) queueafs.UsageLedgerEntry {
