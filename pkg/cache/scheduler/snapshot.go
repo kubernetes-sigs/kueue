@@ -59,9 +59,9 @@ type Snapshot struct {
 	hierarchy.Manager[*ClusterQueueSnapshot, *CohortSnapshot]
 	ResourceFlavors          map[kueue.ResourceFlavorReference]*kueue.ResourceFlavor
 	InactiveClusterQueueSets sets.Set[kueue.ClusterQueueReference]
-	// SchedulerSimulator serves KubeSchedulerShallowIntegration.
+	// ShallowSimulator serves KubeSchedulerShallowIntegration.
 	// It is set only if there is a ClusterQueue using it.
-	SchedulerSimulator simulator.SchedulerSimulator
+	ShallowSimulator simulator.SchedulerSimulator
 	// DeepSimulator serves the WAS planner, with KubeSchedulerDeepIntegration.
 	// It is set only if there is a ClusterQueue using it.
 	DeepSimulator       simulator.SchedulerSimulator
@@ -522,7 +522,7 @@ func (c *Cache) setupTAS(ctx context.Context, snap *Snapshot) error {
 	}
 	var err error
 	if needsShallow {
-		if snap.SchedulerSimulator, err = newSimulator(); err != nil {
+		if snap.ShallowSimulator, err = newSimulator(); err != nil {
 			return err
 		}
 	}
@@ -548,8 +548,8 @@ func (c *Cache) setupTAS(ctx context.Context, snap *Snapshot) error {
 			},
 		)
 		snap.NativeNodeEvaluator = snap.DRAChecker.WrapNodeFeasibilityEvaluator(snap.NativeNodeEvaluator)
-		if snap.SchedulerSimulator != nil {
-			snap.SchedulerSimulator = snap.DRAChecker.WrapSchedulerSimulator(snap.SchedulerSimulator)
+		if snap.ShallowSimulator != nil {
+			snap.ShallowSimulator = snap.DRAChecker.WrapSchedulerSimulator(snap.ShallowSimulator)
 		}
 		if snap.DeepSimulator != nil {
 			snap.DeepSimulator = snap.DRAChecker.WrapSchedulerSimulator(snap.DeepSimulator)
@@ -689,7 +689,7 @@ func newCohortSnapshot(name kueue.CohortReference) *CohortSnapshot {
 func (s *Snapshot) SimulatorFor(cq *ClusterQueueSnapshot) simulator.SchedulerSimulator {
 	switch cq.AssignmentPlanner {
 	case kueue.KubeSchedulerShallowIntegration:
-		return s.SchedulerSimulator
+		return s.ShallowSimulator
 	case kueue.KubeSchedulerDeepIntegration:
 		return s.DeepSimulator
 	}
@@ -791,8 +791,8 @@ func (s *Snapshot) SimulateResidualTASPodRelease(ctx context.Context, log logr.L
 	}
 
 	var revertSimPods func() error
-	if s.SchedulerSimulator != nil {
-		revertSimPods, err = s.SchedulerSimulator.PreemptPods(ctx, podRefs)
+	if s.ShallowSimulator != nil {
+		revertSimPods, err = s.ShallowSimulator.PreemptPods(ctx, podRefs)
 		if err != nil {
 			log.V(3).Info("Could not simulate residual TAS Pod release", "error", err)
 			revertDevices()

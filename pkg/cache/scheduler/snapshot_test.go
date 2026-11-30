@@ -66,7 +66,7 @@ var snapCmpOpts = cmp.Options{
 	cmpopts.IgnoreUnexported(hierarchy.ClusterQueue[*CohortSnapshot]{}),
 	cmpopts.IgnoreUnexported(hierarchy.Manager[*ClusterQueueSnapshot, *CohortSnapshot]{}),
 	cmpopts.IgnoreFields(metav1.Condition{}, "LastTransitionTime"),
-	cmpopts.IgnoreFields(Snapshot{}, "SchedulerSimulator", "DeepSimulator", "NativeNodeEvaluator", "DRAChecker", "hostnameLeafTASFlavors", "nodesSnapshot", "candidateOrderCache", "residualTASPods"),
+	cmpopts.IgnoreFields(Snapshot{}, "ShallowSimulator", "DeepSimulator", "NativeNodeEvaluator", "DRAChecker", "hostnameLeafTASFlavors", "nodesSnapshot", "candidateOrderCache", "residualTASPods"),
 	cmpopts.IgnoreFields(ClusterQueueSnapshot{}, "released"),
 }
 
@@ -1991,7 +1991,7 @@ func TestSnapshotAddRemoveWorkload(t *testing.T) {
 	cmpOpts := append(snapCmpOpts,
 		cmpopts.IgnoreFields(ClusterQueueSnapshot{}, "NamespaceSelector", "Preemption", "Status", "AllocatableResourceGeneration"),
 		cmpopts.IgnoreFields(resourceNode{}, "Quotas"),
-		cmpopts.IgnoreFields(Snapshot{}, "ResourceFlavors", "SchedulerSimulator", "DeepSimulator", "NativeNodeEvaluator", "DRAChecker"),
+		cmpopts.IgnoreFields(Snapshot{}, "ResourceFlavors", "ShallowSimulator", "DeepSimulator", "NativeNodeEvaluator", "DRAChecker"),
 		cmpopts.IgnoreTypes(&workload.Info{}))
 	for name, tc := range cases {
 		t.Run(name, func(t *testing.T) {
@@ -2575,7 +2575,7 @@ func TestSnapshotAddRemoveWorkloadWithLendingLimit(t *testing.T) {
 	cmpOpts := append(snapCmpOpts,
 		cmpopts.IgnoreFields(ClusterQueueSnapshot{}, "NamespaceSelector", "Preemption", "Status", "AllocatableResourceGeneration"),
 		cmpopts.IgnoreFields(resourceNode{}, "Quotas"),
-		cmpopts.IgnoreFields(Snapshot{}, "ResourceFlavors", "SchedulerSimulator", "DeepSimulator", "NativeNodeEvaluator", "DRAChecker"),
+		cmpopts.IgnoreFields(Snapshot{}, "ResourceFlavors", "ShallowSimulator", "DeepSimulator", "NativeNodeEvaluator", "DRAChecker"),
 		cmpopts.IgnoreTypes(&workload.Info{}))
 	for name, tc := range cases {
 		t.Run(name, func(t *testing.T) {
@@ -2667,7 +2667,7 @@ func TestSnapshotWrapsTheDeviceCheckOnEitherSimulator(t *testing.T) {
 			if snap.NativeNodeEvaluator == nil {
 				t.Errorf("snapshot NativeNodeEvaluator is nil, want non-nil")
 			}
-			sim := snap.SchedulerSimulator
+			sim := snap.ShallowSimulator
 			if deep {
 				sim = snap.DeepSimulator
 			}
@@ -2782,8 +2782,8 @@ func TestSnapshotSetsUpOnlyTheNeededSimulators(t *testing.T) {
 			if err != nil {
 				t.Fatalf("Snapshot() returned error: %v", err)
 			}
-			if got := snap.SchedulerSimulator != nil; got != tc.wantShallow {
-				t.Errorf("snapshot SchedulerSimulator set = %v, want %v", got, tc.wantShallow)
+			if got := snap.ShallowSimulator != nil; got != tc.wantShallow {
+				t.Errorf("snapshot ShallowSimulator set = %v, want %v", got, tc.wantShallow)
 			}
 			if got := snap.DeepSimulator != nil; got != tc.wantDeep {
 				t.Errorf("snapshot DeepSimulator set = %v, want %v", got, tc.wantDeep)
@@ -3121,9 +3121,9 @@ func TestSimulatePodRemovalUsesTheSimulatorOfThePlanner(t *testing.T) {
 			victim := workload.NewInfo(log, utiltestingapi.MakeWorkload("victim", "default").Obj())
 			shallow, deep := &removalRecordingSimulator{}, &removalRecordingSimulator{}
 			snap := &Snapshot{
-				Manager:            hierarchy.NewManager(newCohortSnapshot),
-				SchedulerSimulator: shallow,
-				DeepSimulator:      deep,
+				Manager:          hierarchy.NewManager(newCohortSnapshot),
+				ShallowSimulator: shallow,
+				DeepSimulator:    deep,
 			}
 			cq := &ClusterQueueSnapshot{AssignmentPlanner: tc.planner}
 			snap.SimulatePodRemoval(ctx, log, cq, []*workload.Info{victim})()

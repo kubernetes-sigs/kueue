@@ -73,20 +73,20 @@ func TestNewPlanner(t *testing.T) {
 			wantType:      nativeType,
 			wantEvaluator: nativeEval,
 		},
-		"KueueNative returns native planner with NativeNodeEvaluator even when SchedulerSimulator is set": {
+		"KueueNative returns native planner with NativeNodeEvaluator even when ShallowSimulator is set": {
 			cqPlanner: kueue.KueueNative,
 			snapshot: &schedcache.Snapshot{
 				NativeNodeEvaluator: nativeEval,
-				SchedulerSimulator:  schedulerSim,
+				ShallowSimulator:    schedulerSim,
 			},
 			wantType:      nativeType,
 			wantEvaluator: nativeEval,
 		},
-		"KubeSchedulerShallowIntegration returns native planner with SchedulerSimulator": {
+		"KubeSchedulerShallowIntegration returns native planner with ShallowSimulator": {
 			cqPlanner: kueue.KubeSchedulerShallowIntegration,
 			snapshot: &schedcache.Snapshot{
 				NativeNodeEvaluator: nativeEval,
-				SchedulerSimulator:  schedulerSim,
+				ShallowSimulator:    schedulerSim,
 			},
 			wantType:      nativeType,
 			wantEvaluator: schedulerSim,
@@ -95,7 +95,7 @@ func TestNewPlanner(t *testing.T) {
 			cqPlanner: kueue.KubeSchedulerDeepIntegration,
 			snapshot: &schedcache.Snapshot{
 				NativeNodeEvaluator: nativeEval,
-				SchedulerSimulator:  schedulerSim,
+				ShallowSimulator:    schedulerSim,
 			},
 			wantType: wasType,
 		},
@@ -104,7 +104,7 @@ func TestNewPlanner(t *testing.T) {
 			wl:        draWL,
 			snapshot: &schedcache.Snapshot{
 				NativeNodeEvaluator: nativeEval,
-				SchedulerSimulator:  schedulerSim,
+				ShallowSimulator:    schedulerSim,
 				DRAChecker:          draChecker,
 			},
 			wantErrSubstr: "workload using DRA devices cannot be admitted by ClusterQueue with " + kueue.PreferredAssignmentPlannerAnnotation + "=" + string(kueue.KubeSchedulerDeepIntegration),
@@ -114,7 +114,7 @@ func TestNewPlanner(t *testing.T) {
 			wl:        nonDRAWL,
 			snapshot: &schedcache.Snapshot{
 				NativeNodeEvaluator: nativeEval,
-				SchedulerSimulator:  schedulerSim,
+				ShallowSimulator:    schedulerSim,
 				DRAChecker:          draChecker,
 			},
 			wantType: wasType,
@@ -124,7 +124,7 @@ func TestNewPlanner(t *testing.T) {
 			wl:        draWL,
 			snapshot: &schedcache.Snapshot{
 				NativeNodeEvaluator: nativeEval,
-				SchedulerSimulator:  schedulerSim,
+				ShallowSimulator:    schedulerSim,
 				DRAChecker:          draChecker,
 			},
 			wantType:      nativeType,
@@ -135,7 +135,7 @@ func TestNewPlanner(t *testing.T) {
 			wl:        draWL,
 			snapshot: &schedcache.Snapshot{
 				NativeNodeEvaluator: nativeEval,
-				SchedulerSimulator:  schedulerSim,
+				ShallowSimulator:    schedulerSim,
 				DRAChecker:          draChecker,
 			},
 			wantType:      nativeType,
