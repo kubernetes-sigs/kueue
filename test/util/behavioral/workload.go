@@ -423,9 +423,9 @@ func ExpectWorkloadsNotEvictedConsistently(ctx context.Context, k8sClient client
 			g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(wl), got)).To(gomega.Succeed())
 			wlObjects[i] = got
 			g.Expect(got.Status.Admission).NotTo(gomega.BeNil())
-			g.Expect(apimeta.IsStatusConditionTrue(got.Status.Conditions, kueue.WorkloadEvicted)).To(gomega.BeFalse())
+			g.Expect(workloadevict.IsEvicted(got)).To(gomega.BeFalse())
 		}
-	}, ConsistentDuration, ShortInterval).Should(gomega.Succeed(), AssertMsg("Workload was unexpectedly evicted", wlObjects...))
+	}, ConsistentDuration, ShortInterval).Should(gomega.Succeed(), AssertMsg("Workload was unexpectedly evicted or not admitted", wlObjects...))
 }
 
 func FinishEvictionForWorkloads(ctx context.Context, k8sClient client.Client, wls ...*kueue.Workload) {
