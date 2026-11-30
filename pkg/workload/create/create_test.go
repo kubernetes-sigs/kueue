@@ -41,10 +41,8 @@ import (
 
 func TestCreate(t *testing.T) {
 	owner := &corev1.Pod{
-		ObjectMeta: metav1.ObjectMeta{
-			Name:      "test-owner",
-			Namespace: metav1.NamespaceDefault,
-		},
+		Name:      "test-owner",
+		Namespace: metav1.NamespaceDefault,
 	}
 	ownerKey := types.NamespacedName{Name: owner.Name, Namespace: owner.Namespace}
 	wlName := "test-wl"
