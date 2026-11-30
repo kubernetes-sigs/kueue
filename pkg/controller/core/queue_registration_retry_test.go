@@ -155,12 +155,10 @@ func TestLocalQueueReconcileRecoversFailedInitialBackfill(t *testing.T) {
 }
 
 func TestLocalQueueReconcileDoesNotRestoreStoppedOrDeletedQueue(t *testing.T) {
-	for _, tc := range []struct {
-		name   string
+	cases := map[string]struct {
 		remove func(t *testing.T, ctx context.Context, cl client.Client, r *LocalQueueReconciler, lq *kueue.LocalQueue)
 	}{
-		{
-			name: "stopped LocalQueue",
+		"stopped LocalQueue": {
 			remove: func(t *testing.T, ctx context.Context, cl client.Client, r *LocalQueueReconciler, lq *kueue.LocalQueue) {
 				current := &kueue.LocalQueue{}
 				if err := cl.Get(ctx, client.ObjectKeyFromObject(lq), current); err != nil {
@@ -176,8 +174,7 @@ func TestLocalQueueReconcileDoesNotRestoreStoppedOrDeletedQueue(t *testing.T) {
 				r.Update(event.TypedUpdateEvent[*kueue.LocalQueue]{ObjectOld: lq, ObjectNew: current})
 			},
 		},
-		{
-			name: "deleted LocalQueue",
+		"deleted LocalQueue": {
 			remove: func(t *testing.T, ctx context.Context, cl client.Client, r *LocalQueueReconciler, lq *kueue.LocalQueue) {
 				if err := cl.Delete(ctx, lq); err != nil {
 					t.Fatalf("deleting LocalQueue: %v", err)
@@ -185,8 +182,9 @@ func TestLocalQueueReconcileDoesNotRestoreStoppedOrDeletedQueue(t *testing.T) {
 				r.Delete(event.TypedDeleteEvent[*kueue.LocalQueue]{Object: lq})
 			},
 		},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
 			ctx, _ := utiltesting.ContextWithLog(t)
 			cq := utiltestingapi.MakeClusterQueue("cq").Active(metav1.ConditionTrue).Obj()
 			lq := utiltestingapi.MakeLocalQueue("lq", "ns").ClusterQueue("cq").Obj()
