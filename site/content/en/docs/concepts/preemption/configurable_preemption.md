@@ -17,7 +17,7 @@ Configurable Preemptions is an advanced capability intended for power users and 
 Configurable Preemptions introduces a declarative mechanism to define when preemption should occur and which workloads are eligible for eviction. It complements Kueue's existing [Classic Preemption](/docs/concepts/preemption/#classic-preemption) and [Fair Sharing](/docs/concepts/preemption/#fair-sharing) algorithms by enabling policies for complex operational scenarios, such as:
 
 - **Topology defragmentation**: Allowing distributed workloads requiring specific physical topology domains (such as multi-node GPU or TPU training jobs under [Topology-Aware Scheduling](/docs/concepts/topology_aware_scheduling)) to preempt smaller workloads that fragment the cluster, even when all workloads are within their nominal quotas.
-- **Mission-critical "hero" workloads**: Allowing dedicated, access-restricted queues with elevated preemption privileges to evict workloads across queues even when those workloads are within nominal quota (quota borrowing applies within the same cohort tree and remains subject to configured borrowing and lending limits; evicting workloads outside the cohort tree frees physical node capacity under TAS rather than quota). When combined with the `PrioritizePreemptorWorkloads` feature gate, hero jobs can lock quota and gain admission without extra cluster-wide modifications.
+- **Mission-critical "hero" workloads**: Allowing dedicated, access-restricted queues with elevated preemption privileges to evict workloads across queues even when those workloads are within nominal quota (quota borrowing applies within the same cohort tree and remains subject to configured borrowing and lending limits; evicting workloads outside the cohort tree frees physical node capacity under TAS rather than quota). When combined with the `PrioritizePreemptorWorkloads` feature gate, hero jobs keep priority over other `ClusterQueue`s while evictions complete and gain admission without extra cluster-wide modifications.
 - **Granular priority, label, and time-based rules**: Evaluating candidates by priority, priority class, custom labels, cumulative execution duration, or workload age.
 - **Preemption rate limiting**: Bounding the rate of configurable preemptions with `PreemptionLimit` across global, queue, or individual workload scopes.
 
@@ -70,7 +70,7 @@ The `activationPolicy.trigger` field determines when a preemption rule becomes a
 | `QuotaFeasibleAndInsufficientTopology` | Matching candidates are contributed only if quota is already feasible for the preemptor under at least one eligible flavor assignment (after classical or Fair Sharing preemption, `Always` rules, and applicable `InsufficientQuota` rules), but the workload cannot be admitted because no placement satisfies its physical topology requirements (see [Topology-Aware Scheduling](/docs/concepts/topology_aware_scheduling)). |
 
 {{% alert title="Overlapping Topology-Aware Scheduling Flavors" color="info" %}}
-Normally, a candidate must consume at least one flavor resource that needs preemption. When both the preemptor's needed flavor and a candidate's Topology-Aware Scheduling flavor use `kubernetes.io/hostname` as their lowest topology level and share physical nodes, candidate matching widens to include workloads holding TAS capacity on those shared nodes, regardless of which flavor or resource they consume (while still applying the rule's `candidateSelectors`). Preempting those workloads frees physical node capacity in the preemptor's topology, and this applies across all triggers.
+Normally, a candidate must consume at least one flavor resource that needs preemption. When both the preemptor's needed flavor and a candidate's Topology-Aware Scheduling flavor use `kubernetes.io/hostname` as their lowest topology level and share physical nodes, candidate matching widens to include workloads holding TAS capacity on those shared nodes, regardless of which flavor or resource they consume (while still applying the rule's `candidateSelectors`). Preempting those workloads frees physical node capacity in the preemptor's topology. Overlapping topology domains are considered across all triggers, not only `QuotaFeasibleAndInsufficientTopology`.
 {{% /alert %}}
 
 ## Candidate selectors
@@ -129,9 +129,11 @@ When `WorkloadPriorityClassDefaulting` is enabled and a `"default"` `WorkloadPri
 
 Each constraint (`execution` or `sinceCreation`) accepts the following fields (at least one must be set; multiple fields are ANDed, and `minSeconds` must be less than or equal to `maxSeconds` when both are specified):
 
-- **`minSeconds`** (Optional, integer >= 1): Minimum elapsed duration in seconds (inclusive) a candidate must have accumulated. Useful for protecting newly admitted workloads from immediate preemption.
+- **`minSeconds`** (Optional, integer >= 1): Minimum elapsed duration in seconds (inclusive) a candidate must have accumulated. For `execution`, this protects a workload during its initial cumulative runtime, though execution time accumulates across admission cycles and does not reset on readmission.
 - **`maxSeconds`** (Optional, integer >= 1): Maximum elapsed duration in seconds (inclusive) a candidate may have accumulated. Useful for protecting older or long-running workloads nearing completion or SLA deadlines.
 - **`comparison`** (Optional): Compares the candidate's duration against the preemptor's duration for the same metric (`LessThan`, `LessThanOrEqual`, `GreaterThan`, `GreaterThanOrEqual`). For example, setting `sinceCreation.comparison: LessThan` selects only candidates created more recently than the preemptor.
+
+When a pending workload cannot be admitted only because candidates have not yet reached a lower time threshold (such as `minSeconds`), Kueue automatically re-evaluates the workload once a candidate becomes eligible.
 
 ### Custom numeric labels (`numericLabels`)
 
@@ -182,15 +184,13 @@ spec:
 In Alpha, `PreemptionConfig` works alongside `ClusterQueue.spec.preemption`. Candidates selected by `PreemptionConfig` rules are appended after candidates selected by classical or Fair Sharing preemption.
 {{% /alert %}}
 
-When `ConfigurablePreemptions` is enabled, Kueue watches `PreemptionConfig` resources. Creating, deleting, or updating the spec of a `PreemptionConfig` automatically retries inadmissible workloads in the `ClusterQueue`s that reference it so they are re-evaluated against the new rules.
-
 ## Candidate evaluation order and classical preemption interaction
 
 During preemption evaluation in the scheduler, candidates from `ClusterQueue.spec.preemption` and the referenced `PreemptionConfig` are evaluated in the following order:
 
 1. **Classical or Fair Sharing candidates first**: The globally configured classical or Fair Sharing preemption algorithm evaluates `ClusterQueue.spec.preemption` and yields its candidates in its usual order, unchanged.
-2. **Configurable candidates appended tier by tier**: If classical or Fair Sharing candidates do not make the preemptor fit, Kueue appends candidates from `PreemptionConfig` rules in trigger order: `Always`, then `InsufficientQuota` (if quota still does not fit), then `QuotaFeasibleAndInsufficientTopology` (if quota fits, but topology placement fails). Within each trigger tier, candidates are deduplicated by UID and sorted using the default preemption ordering heuristics (prioritizing workloads already marked for eviction, workloads from other `ClusterQueue`s before the preemptor's own `ClusterQueue`, higher `LocalQueue` usage when Admission Fair Sharing applies, lower effective priority, more recent `QuotaReserved` transition time, and UID tie-breaking).
-3. **No duplicate selection**: Each yielded candidate is removed from the scheduling snapshot, so a workload already selected by classical or Fair Sharing preemption is not selected again by `PreemptionConfig` rules. A configurable candidate is never preferred ahead of a classical or Fair Sharing candidate.
+2. **Configurable candidates appended tier by tier**: If classical or Fair Sharing candidates do not make the preemptor fit, Kueue appends candidates from `PreemptionConfig` rules in trigger order: `Always`, then `InsufficientQuota` (if quota still does not fit), then `QuotaFeasibleAndInsufficientTopology` (if quota fits, but topology placement fails). Within each trigger tier, candidates are deduplicated and sorted using the [default preemption candidate ordering](/docs/concepts/preemption/#candidates).
+3. **No duplicate selection**: Each workload is considered at most once during a preemption attempt, so a workload already selected by classical or Fair Sharing preemption is not selected again by `PreemptionConfig` rules. Classical and Fair Sharing candidates are always evaluated before configurable candidates, though reverse-order backfilling can still restore an earlier classical or Fair Sharing candidate if a later configurable candidate alone makes the incoming workload fit.
 4. **Per-attempt behavior and minimal victim set**: For classical preemption (which may run separate attempts with and without borrowing), configurable candidates are appended at the end of each attempt. For Fair Sharing, they are appended after all configured Fair Sharing strategies are tried. Once the preemptor fits, reverse-order backfilling runs across the selected candidates to keep the evicted set minimal.
 5. **Selective control**:
    - To use **only** `PreemptionConfig` rules and disable classical or Fair Sharing preemption candidates, set `spec.preemption.reclaimWithinCohort: Never`, `spec.preemption.withinClusterQueue: Never`, and (if configured) `spec.preemption.borrowWithinCohort.policy: Never` on the `ClusterQueue`.
@@ -200,20 +200,11 @@ During preemption evaluation in the scheduler, candidates from `ClusterQueue.spe
 In Beta+, `PreemptionConfig` will achieve full feature parity with classical and Fair Sharing preemption. The strategies will become mutually exclusive via a formal API field on `ClusterQueueSpec`, and the Alpha annotation will be retired.
 {{% /alert %}}
 
-## Timed workload requeuing
-
-When a workload cannot be admitted because time-based constraints (such as `timeConstraints.execution.minSeconds`) or exhausted `PreemptionLimit` windows currently block preemption candidates, the scheduler computes the earliest timestamp across all evaluated flavors and skipped candidates at which at least one time constraint or limit window can allow further evaluation.
-
-When Kueue requeues that workload as inadmissible, it schedules a delayed retry for that timestamp and moves the workload back to the active queue once that time elapses.
-
-- This delayed retry is an earliest-progress heuristic so scheduling can reconsider additional candidates as soon as a constraint or limit expires; it does not guarantee that the workload will fit on that exact retry.
-- Waiting cannot unblock a `PreemptionLimit` configured with `limit: 0`, or a limit exhausted solely by candidates selected within the current search pass (with no prior recorded events to expire). When such a limit blocks all remaining candidates (and no other candidate is waiting on a time constraint), no timed retry is scheduled; if it only blocks a subset of candidates, retry times from other limits or time constraints on other candidates are still used.
-
 ## Preemption limits
 
 {{< feature-state state="alpha" for_version="v0.21" >}}
 
-**Preemption Limits** introduce sliding-window rate-limiting guardrails for Configurable Preemptions via the cluster-scoped **`PreemptionLimit`** custom resource (`kueue.x-k8s.io/v1alpha1`, short name `preemplim`; see the [v1alpha1 API Reference](/docs/reference/kueue.v1alpha1/#kueue-x-k8s-io-v1alpha1-PreemptionLimit)). Administrators can use `PreemptionLimit` to roll out new `PreemptionConfig` rules incrementally, bound cluster-wide disruption rates, protect sensitive `ClusterQueue`s, and prevent individual workloads from repeated evictions.
+**Preemption Limits** introduce sliding-window rate-limiting guardrails for Configurable Preemptions via the cluster-scoped **`PreemptionLimit`** custom resource (`kueue.x-k8s.io/v1alpha1`, short name `preemplim`; see the [v1alpha1 API Reference](/docs/reference/kueue.v1alpha1/#kueue-x-k8s-io-v1alpha1-PreemptionLimit)). Administrators can use `PreemptionLimit` to roll out new `PreemptionConfig` rules incrementally, bound cluster-wide and per-`ClusterQueue` disruption rates, and prevent individual workloads from repeated evictions.
 
 To enforce `PreemptionLimit` resources, install the Alpha CRDs and enable both the `ConfigurablePreemptions` and `ConfigurablePreemptionLimits` feature gates. When `ConfigurablePreemptionLimits` is disabled, `PreemptionLimit` resources are not enforced and Configurable Preemptions are not rate-limited.
 
@@ -237,13 +228,13 @@ spec:
 
 ### Aggregation levels (`aggregation`)
 
-**Required.** The `aggregation` field sets the grouping key used to count confirmed `(preemptor, preemptee)` preemption events within the sliding window:
+**Required.** The `aggregation` field sets the grouping key used to count issued `(preemptor, preemptee)` preemption events within the sliding window:
 
 | Aggregation | Description | Status count key |
 | :--- | :--- | :--- |
 | `Global` | Restricts the total number of matching configurable preemption events across the entire cluster. | `"Global"` |
 | `ByPreemptorClusterQueue` | Restricts the number of matching preemption events initiated by workloads from each preemptor `ClusterQueue`. | `<ClusterQueue name>` |
-| `ByPreempteeClusterQueue` | Restricts the number of matching preemption events targeting workloads running in each preemptee `ClusterQueue`. Setting `limit: 0` blocks all matching configurable preemptions against those queues. | `<ClusterQueue name>` |
+| `ByPreempteeClusterQueue` | Restricts the number of matching preemption events targeting workloads running in each preemptee `ClusterQueue`. | `<ClusterQueue name>` |
 | `ByPreempteeWorkload` | Restricts how many times an individual `Workload` can be preempted within the window. | `<namespace>/<workload-name>` |
 
 ### Selectors and sliding window
@@ -253,7 +244,7 @@ Each `PreemptionLimit` scopes which configurable preemptions it counts and const
 - **`configSelector`** (Required): Standard Kubernetes `LabelSelector` selecting `PreemptionConfig` objects by label. An empty selector (`{}`) matches all `PreemptionConfig` objects.
 - **`preemptorClusterQueueSelector`** (Optional): Standard Kubernetes `LabelSelector` selecting the preempting workload's `ClusterQueue`. If omitted, applies to preemptors from all `ClusterQueue`s.
 - **`preempteeClusterQueueSelector`** (Optional): Standard Kubernetes `LabelSelector` selecting the target workload's `ClusterQueue`. If omitted, applies to preemptees in all `ClusterQueue`s.
-- **`limit`** (Required, integer >= 0): Maximum number of confirmed `(preemptor, preemptee)` preemption events permitted per aggregation key within the sliding window. Setting `limit: 0` blocks all matching configurable preemptions.
+- **`limit`** (Required, integer >= 0): Maximum number of issued `(preemptor, preemptee)` preemption events permitted per aggregation key within the sliding window. Setting `limit: 0` disables matching configurable preemptions while the limit is active.
 - **`windowSeconds`** (Required, integer `1` to `604800`): Duration of the sliding time window in seconds (from 1 second up to 7 days).
 
 Kueue does not automatically add labels to `ClusterQueue` or `PreemptionConfig` resources. Administrators must label them manually to match `PreemptionLimit` selectors.
@@ -263,11 +254,11 @@ Kueue does not automatically add labels to `ClusterQueue` or `PreemptionConfig` 
 - **Multiple matching limits**: If a candidate preemption matches multiple `PreemptionLimit` resources, budget must be available in all of them for the candidate to be selected.
 - **Already-evicted candidates**: Candidates already marked as evicted (or with an eviction already in progress) do not consume limit budget and remain selectable even when an applicable limit is exhausted or set to `0`.
 - **Greedy candidate evaluation**: Limits are checked greedily as candidates are scanned in order before reverse-order backfilling runs. Earlier candidates can consume remaining budget and cause later, larger candidates to be skipped even if backfilling would have kept only the larger candidate.
-- **In-cycle overlap recomputation**: If multiple workloads evaluated in the same scheduling cycle contend for the same limit budget, Kueue detects the overconsumption when issuing preemptions and recomputes the conflicting workload's targets against the remaining budget, or defers and requeues the workload if no valid targets remain.
-- **In-memory state resets on restart**: Preemption event timestamps are tracked in memory only (not persisted in etcd). Controller restarts, upgrades, or leader failovers reset the counters, temporarily allowing up to the configured `limit` again.
+- **Automatic re-evaluation when a window expires**: When a workload is blocked by an exhausted `PreemptionLimit`, Kueue automatically re-evaluates it once the oldest blocking event exits the sliding window (waiting does not unblock non-expiring blocks such as `limit: 0` or a workload that alone requires more evictions than `spec.limit`).
+- **In-memory state across restarts and leader failovers**: Preemption event timestamps are tracked in memory only (not persisted in etcd). Controller restarts, upgrades, or leader failovers reset active counters and can briefly leave limits unenforced until existing `PreemptionLimit` resources are loaded. For strict protection of mission-critical workloads or queues, exclude them directly using `labelSelector` or `clusterQueueSelector` in your `PreemptionConfig` rules rather than relying solely on a `PreemptionLimit` with `limit: 0`.
 - **Increasing `windowSeconds`**: Expired timestamps are periodically pruned based on the active window. Increasing `windowSeconds` does not restore events that were already pruned under the shorter window.
 - **Entity tracking by name**: Events are keyed by `ClusterQueue` name or `<namespace>/<workload-name>` rather than UID. Deleting and recreating an object with the same name within the active window retains its recorded events.
-- **Spec changes and workload retries**: Modifying a `PreemptionLimit`'s `aggregation` or any selector (`configSelector`, `preemptorClusterQueueSelector`, or `preempteeClusterQueueSelector`) resets its recorded in-memory timestamps. Deleting a `PreemptionLimit`, or updating its spec in a way that resets or relaxes the limit (such as increasing `limit` or shortening `windowSeconds`), retries inadmissible workloads so workloads previously blocked by limits are re-evaluated promptly.
+- **Selector or aggregation changes reset counters**: Modifying a `PreemptionLimit`'s `aggregation` or any selector (`configSelector`, `preemptorClusterQueueSelector`, or `preempteeClusterQueueSelector`) resets its recorded in-memory counts. Changing only `limit` or `windowSeconds` preserves previously recorded events.
 
 ## Observability
 
@@ -322,7 +313,8 @@ You can reduce flapping and bound disruption by:
 
 - Requiring `priority.comparison: LessThan`.
 - Enforcing `numericLabels` with `comparison: LessThan` on job sizes.
-- Protecting newly admitted workloads with `timeConstraints.execution.minSeconds`.
+- Enabling the `PrioritizePreemptorWorkloads` feature gate when rules allow same-priority preemption across `ClusterQueue`s (such as topology defragmentation), so evicted workloads from other queues are not readmitted ahead of the waiting preemptor (within the same `ClusterQueue`, keep the default `BestEffortFIFO` queueing strategy so the waiting preemptor stays at the head of the queue; `StrictFIFO` does not keep preemptors sticky).
+- Protecting workloads during their initial cumulative execution time with `timeConstraints.execution.minSeconds` (note that execution time accumulates across admission cycles and does not reset on readmission).
 - Restricting preemption rights to dedicated high-priority queues.
 - Adding `PreemptionLimit` guardrails (such as `Global`, `ByPreempteeWorkload`, or conservative rollout limits on new `PreemptionConfig` resources).
 

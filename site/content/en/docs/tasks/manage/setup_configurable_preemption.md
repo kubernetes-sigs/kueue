@@ -13,8 +13,8 @@ This guide demonstrates how to configure and verify [Configurable Preemptions](/
 1. Install the Alpha CRDs and enable the `ConfigurablePreemptions` and `ConfigurablePreemptionLimits` feature gates.
 2. Configure a dedicated **Hero Workload Preemption** policy for an access-restricted `ClusterQueue`.
 3. Configure a **Topology Defragmentation** policy for general-purpose workloads.
-4. Configure **Priority Class** and **Time-Based** candidate filters to protect intermediate tiers, newly admitted jobs, or aging workloads.
-5. Configure **Preemption Limits** (`PreemptionLimit`) to safely roll out new configurations, limit per-workload churn, and protect critical queues.
+4. Configure **Priority Class** and **Time-Based** candidate filters to protect intermediate tiers, short-running jobs during their initial execution window, or aging workloads.
+5. Configure **Preemption Limits** (`PreemptionLimit`) to safely roll out new configurations, limit per-workload churn, and bound per-queue preemption rates.
 6. Verify preemption outcomes and limit status via workload conditions, eviction stats, `PreemptionLimit` status, and metrics.
 
 ## Before you begin
@@ -47,7 +47,7 @@ helm upgrade kueue https://github.com/kubernetes-sigs/kueue/releases/download/{{
 
 ## Enable the feature gates
 
-Enable `ConfigurablePreemptions` in your `kueue-manager-config` (see [Change the feature gates configuration](/docs/getting-started/installation/#change-the-feature-gates-configuration)). Enable `ConfigurablePreemptionLimits` as well if you plan to use `PreemptionLimit` resources (it requires `ConfigurablePreemptions`). For hero workload scenarios, enabling `PrioritizePreemptorWorkloads` is also recommended:
+Enable `ConfigurablePreemptions` in your `kueue-manager-config` (see [Change the feature gates configuration](/docs/getting-started/installation/#change-the-feature-gates-configuration)). Enable `ConfigurablePreemptionLimits` as well if you plan to use `PreemptionLimit` resources (it requires `ConfigurablePreemptions`). Enabling `PrioritizePreemptorWorkloads` is also recommended for hero workload scenarios and for cross-queue topology defragmentation (or any `PreemptionConfig` that permits same-priority preemption across `ClusterQueue`s): without it, evicted smaller workloads in other queues can be readmitted ahead of the waiting preemptor (for example, based on creation timestamp ordering), leading to repeated preemption loops (within a single `ClusterQueue`, keep the default `BestEffortFIFO` queueing strategy rather than `StrictFIFO` so the waiting preemptor remains at the head of its queue):
 
 ```yaml
 apiVersion: config.kueue.x-k8s.io/v1beta2
@@ -63,6 +63,13 @@ Restart `kueue-controller-manager` after updating `kueue-manager-config` so the 
 ## Configuration scenarios
 
 Rather than combining multiple concerns into a single configuration, define distinct `PreemptionConfig` resources tailored to specific queue purposes and operational privileges, and pair them with `PreemptionLimit` guardrails to control disruption rates.
+
+### Protecting workloads across classical preemption and peer queues
+
+Before configuring scenarios that exclude or protect specific workloads (using `clusterQueueSelector`, `labelSelector`, `priorityClassSelector`, `timeConstraints`, or `PreemptionLimit`), keep two interactions in mind:
+
+- **Disable classical and Fair Sharing preemption when relying on custom guardrails**: In Alpha, candidates from `ClusterQueue.spec.preemption` are evaluated before `PreemptionConfig` rules without checking your `PreemptionConfig` selectors or `PreemptionLimit` resources. To prevent classical or Fair Sharing preemption from bypassing those guardrails, set `spec.preemption.reclaimWithinCohort: Never`, `spec.preemption.withinClusterQueue: Never`, and (if configured) `spec.preemption.borrowWithinCohort.policy: Never` on the preempting `ClusterQueue`, as well as on any cohort peer `ClusterQueue`s that should not evict protected workloads via classical or Fair Sharing preemption.
+- **Align peer `PreemptionConfig` rules**: Candidate rules are evaluated from the *preempting* `ClusterQueue`'s referenced `PreemptionConfig`, not the victim's. Setting `spec.preemption` policies to `Never` does not block a peer `ClusterQueue`'s `PreemptionConfig` (for example, a rule with `scope: AnyClusterQueue` or `WithinCohortTree`) from selecting workloads in your queue. To enforce a protection rule across queues, apply the matching exclusion selectors or `timeConstraints` in every peer `PreemptionConfig` that can select workloads from the protected queue.
 
 ### Scenario: Hero workload preemption (restricted queue)
 
@@ -119,9 +126,7 @@ spec:
   # ... resource groups, flavors, and quotas ...
 ```
 
-{{% alert title="Important: Disabling Classical Preemption on the Preempting Queue" color="warning" %}}
-In Alpha, candidates selected by `PreemptionConfig` are appended after candidates selected by `spec.preemption`. If you leave `spec.preemption.reclaimWithinCohort: LowerPriority` enabled on `hero-jobs-cq`, classical preemption evaluates cohort candidates first **without** checking the `clusterQueueSelector` in your `PreemptionConfig`. To ensure protection labels are strictly honored, set `reclaimWithinCohort: Never`, `withinClusterQueue: Never`, and (if configured) `borrowWithinCohort.policy: Never` on the preempting `ClusterQueue`.
-{{% /alert %}}
+See [Protecting workloads across classical preemption and peer queues](#protecting-workloads-across-classical-preemption-and-peer-queues) for why `spec.preemption` is set to `Never` on `hero-jobs-cq` so `clusterQueueSelector` is strictly honored.
 
 ### Scenario: Topology defragmentation (general queue)
 
@@ -200,9 +205,7 @@ spec:
   # ... resource groups, flavors, and quotas ...
 ```
 
-{{% alert title="Disabling Classical Preemption for Label Protection" color="info" %}}
-Because `PreemptionConfig` manages both quota acquisition and topology defragmentation while enforcing protection for `example.com/workload-tier: mission-critical`, set `spec.preemption.reclaimWithinCohort: Never`, `spec.preemption.withinClusterQueue: Never`, and (if configured) `spec.preemption.borrowWithinCohort.policy: Never`. Leaving classical preemption enabled as `LowerPriority` would evaluate cohort candidates first without checking `labelSelector`, potentially evicting lower-priority mission-critical workloads.
-{{% /alert %}}
+See [Protecting workloads across classical preemption and peer queues](#protecting-workloads-across-classical-preemption-and-peer-queues) for why `spec.preemption` is set to `Never` so `labelSelector` protections are not bypassed. Because `evict-smaller-jobs-for-topology` permits same-priority preemption (`comparison: LessThanOrEqual`) across queues, also enable `PrioritizePreemptorWorkloads` (and keep `BestEffortFIFO` on the `ClusterQueue` for same-queue victims) so evicted smaller workloads are not readmitted ahead of the waiting preemptor.
 
 ### Scenario: Priority threshold for within-ClusterQueue preemption
 
@@ -239,13 +242,13 @@ spec:
 **How it works:**
 
 - **Priority class allowlist (`priorityClassSelector`)**: Combined with `priority` (`mode: Base` and `comparison: LessThan`), only candidates in the same `ClusterQueue` (`WithinClusterQueue`) that have strictly lower base priority **and** reference a `WorkloadPriorityClass` (`sourceRef`) named `batch-low` or `dev-preemptible` (`nameExpressions` with `operator: In`) are eligible for preemption. Running `production-standard` workloads are protected even when a `production-high` workload arrives.
-- **ClusterQueue setup**: Attach this config via `kueue.x-k8s.io/preemption-config-name: "preempt-same-cq-low-priority"` and set `spec.preemption.withinClusterQueue: Never` on the `ClusterQueue` so classical preemption does not bypass `priorityClassSelector`.
+- **ClusterQueue setup**: Attach this config via `kueue.x-k8s.io/preemption-config-name: "preempt-same-cq-low-priority"`, and follow [Protecting workloads across classical preemption and peer queues](#protecting-workloads-across-classical-preemption-and-peer-queues) so classical preemption or peer rules do not bypass `priorityClassSelector`.
 
 ### Scenario: Time-based workload protection
 
 {{< feature-state state="alpha" for_version="v0.21" >}}
 
-You can use `timeConstraints` to protect older workloads (for example, workloads older than 15 minutes that are further along or nearing completion) from eviction, while still giving newly admitted workloads a brief grace period (for example, 2 minutes) before they can be preempted:
+You can use `timeConstraints` to protect older workloads (for example, workloads older than 15 minutes that are further along or nearing completion) from eviction, while requiring a minimum cumulative execution duration (for example, 2 minutes) before a workload becomes eligible for preemption:
 
 ```yaml
 apiVersion: kueue.x-k8s.io/v1alpha1
@@ -272,9 +275,9 @@ spec:
 **How it works:**
 
 - **Protect older workloads (`sinceCreation.maxSeconds: 900`)**: Workloads created more than 15 minutes (900 seconds) ago are excluded from preemption candidates, protecting long-running or aging jobs against eviction. (You can also set `maxSeconds` under `execution` to protect workloads based on accumulated runtime instead of creation age.)
-- **Short startup grace period (`execution.minSeconds: 120`)**: A candidate must have accumulated at least 2 minutes (120 seconds) of execution time in the `Admitted` state before it becomes eligible for preemption. If the workload cannot fit because candidates have not yet met this threshold, Kueue automatically schedules a timed requeue once the earliest skipped candidate can reach 120 seconds.
+- **Minimum cumulative execution time (`execution.minSeconds: 120`)**: A candidate must have accumulated at least 2 minutes (120 seconds) of total execution time in the `Admitted` state across admission cycles before it becomes eligible for preemption. Because this duration is cumulative across earlier admissions rather than reset on readmission, it protects a workload during its initial runtime, whereas a workload that already accumulated 2 minutes before an earlier eviction can be preempted immediately after readmission. If no candidates have met this threshold yet, Kueue automatically re-evaluates the pending workload once a candidate becomes eligible.
 - **Relative age comparison**: To preempt only workloads created more recently than the incoming preemptor, replace `maxSeconds` with `comparison: "LessThan"` under `sinceCreation`.
-- **ClusterQueue setup**: Attach this config via `kueue.x-k8s.io/preemption-config-name: "time-protected-preemption-config"` and set `spec.preemption.withinClusterQueue: Never` on the `ClusterQueue` so classical preemption does not bypass `timeConstraints` (if the queue belongs to a cohort and peer queues should not evict protected workloads via classical or Fair Sharing preemption, set `reclaimWithinCohort: Never` and, if configured, `borrowWithinCohort.policy: Never` on those peer `ClusterQueue`s as well).
+- **ClusterQueue setup**: Attach this config via `kueue.x-k8s.io/preemption-config-name: "time-protected-preemption-config"`. Protection from `timeConstraints` applies only to candidates evaluated under a `PreemptionConfig` that sets matching `timeConstraints`; see [Protecting workloads across classical preemption and peer queues](#protecting-workloads-across-classical-preemption-and-peer-queues) to ensure neither classical preemption nor peer `PreemptionConfig` rules bypass it.
 
 ### Scenario: Rate-limiting configurable preemptions with PreemptionLimit
 
@@ -300,7 +303,7 @@ spec:
   windowSeconds: 3600
 ```
 
-As confidence grows, increase `spec.limit`, shorten `spec.windowSeconds`, or remove the rollout label from the `PreemptionConfig`. Kueue automatically retries inadmissible workloads when a `PreemptionLimit` is deleted or when its spec is updated in a way that resets or relaxes the limit (such as increasing `spec.limit` or shortening `spec.windowSeconds`). Updating only metadata labels on a `PreemptionConfig` does not trigger an immediate retry; affected workloads observe the updated labels on their next scheduling cycle.
+As confidence grows, increase `spec.limit`, shorten `spec.windowSeconds`, or remove the rollout label from the `PreemptionConfig`.
 
 #### Prevent repeated preemptions of the same workload
 
@@ -323,35 +326,39 @@ spec:
   windowSeconds: 86400
 ```
 
-#### Block configurable preemptions targeting a mission-critical ClusterQueue
+#### Bound per-queue preemption rates
 
-To prevent any `PreemptionConfig` from evicting workloads running in `hero-jobs-cq`, label the `ClusterQueue` (for example, `example.com/hero-queue: "true"`) and create a `PreemptionLimit` with `limit: 0`:
+Give each tenant `ClusterQueue` an independent preemption budget (for example, at most 10 configurable preemptions per hour initiated by each queue labeled `example.com/tenant-tier: "standard"`):
 
 ```yaml
 apiVersion: kueue.x-k8s.io/v1alpha1
 kind: PreemptionLimit
 metadata:
-  name: "protect-hero-queue"
+  name: "tenant-preemption-rate-limit"
 spec:
-  aggregation: "ByPreempteeClusterQueue"
+  aggregation: "ByPreemptorClusterQueue"
   configSelector: {}
-  preempteeClusterQueueSelector:
+  preemptorClusterQueueSelector:
     matchLabels:
-      example.com/hero-queue: "true"
-  limit: 0
+      example.com/tenant-tier: "standard"
+  limit: 10
   windowSeconds: 3600
 ```
 
-To give each tenant queue an independent preemption budget in a shared cohort (for example, at most 10 preemptions per hour per preempting queue), use `aggregation: "ByPreemptorClusterQueue"` with `preemptorClusterQueueSelector`.
+To bound the rate of configurable preemptions targeting workloads in each `ClusterQueue` instead, use `aggregation: "ByPreempteeClusterQueue"` with `preempteeClusterQueueSelector`.
+
+{{% alert title="Strict protection of critical ClusterQueues" color="warning" %}}
+Because `PreemptionLimit` state is maintained in memory and can be briefly unpopulated right after a controller restart, upgrade, or leader failover until existing limits are loaded, do not rely solely on a `PreemptionLimit` with `limit: 0` to strictly protect mission-critical queues (such as `hero-jobs-cq`). Exclude protected queues directly using `clusterQueueSelector` in your `PreemptionConfig` rules (as shown in [Scenario: Hero workload preemption](#scenario-hero-workload-preemption-restricted-queue)).
+{{% /alert %}}
 
 ## Common pitfalls
 
-- **Classical preemption bypassing custom guardrails**: In Alpha, `spec.preemption` candidates are evaluated before `PreemptionConfig` rules (whose candidates are appended afterward). If your custom rules protect specific workloads using `priorityClassSelector`, `timeConstraints`, `labelSelector`, `clusterQueueSelector`, or `PreemptionLimit`, classical or Fair Sharing preemption in `spec.preemption` will still evaluate and evict those workloads unless you set `spec.preemption.reclaimWithinCohort: Never`, `spec.preemption.withinClusterQueue: Never`, and (if configured) `spec.preemption.borrowWithinCohort.policy: Never`.
-- **Preemption flapping from symmetric rules**: When defining rules across queues (with `WithinCohortTree` or `AnyClusterQueue`), ensure rules are strictly asymmetric (for example, using `priority.comparison: LessThan` or `numericLabels.comparison: LessThan`) to avoid cascading preemptions where workloads repeatedly evict each other.
+- **Classical preemption or peer configs bypassing custom guardrails**: Classical/Fair Sharing rules in `ClusterQueue.spec.preemption` and rules in peer `ClusterQueue`s' `PreemptionConfig` resources can evict workloads you intended to protect unless configured consistently. See [Protecting workloads across classical preemption and peer queues](#protecting-workloads-across-classical-preemption-and-peer-queues).
+- **Preemption flapping from symmetric rules or victim readmission**: When defining rules across queues (with `WithinCohortTree` or `AnyClusterQueue`), ensure rules are strictly asymmetric (for example, using `priority.comparison: LessThan` or `numericLabels.comparison: LessThan`) to avoid cascading preemptions where workloads repeatedly evict each other. In addition, when a `PreemptionConfig` allows same-priority preemptions across queues (such as topology defragmentation) and `PrioritizePreemptorWorkloads` is not enabled, preempted workloads from other queues can be readmitted ahead of the waiting preemptor (for example, by creation timestamp), causing repeated preemption loops; enable `PrioritizePreemptorWorkloads` for cross-queue protection, and keep the default `BestEffortFIFO` queueing strategy (rather than `StrictFIFO`) so same-queue victims do not jump ahead of the waiting preemptor.
 - **Label propagation**: Custom numeric labels or tier labels on Jobs are not copied to Kueue `Workload` resources unless added to `integrations.labelKeysToCopy` in your [Kueue Configuration](/docs/reference/kueue-config.v1beta2).
 - **Manual labeling for `PreemptionLimit` selectors**: Kueue does not automatically inject name or metadata labels onto `ClusterQueue` or `PreemptionConfig` objects. Label those resources manually so `configSelector`, `preemptorClusterQueueSelector`, and `preempteeClusterQueueSelector` match as intended.
 - **Topology defragmentation requires quota feasibility**: A workload blocked by both quota exhaustion and topology fragmentation cannot activate `QuotaFeasibleAndInsufficientTopology` until its quota requirement is satisfied by classical or Fair Sharing preemption, `Always` rules, or an `InsufficientQuota` rule.
-- **Controller restarts reset `PreemptionLimit` counters**: In Alpha, `PreemptionLimit` event timestamps are kept strictly in memory. Restarting or failing over the Kueue controller resets active counts until new events occur.
+- **Controller restarts and leader failovers reset `PreemptionLimit` state**: In Alpha, `PreemptionLimit` event timestamps are kept strictly in memory. Restarting, upgrading, or failing over the Kueue controller resets active counts and can briefly leave limits unenforced until existing `PreemptionLimit` resources are loaded.
 
 ## Verification and observability
 
