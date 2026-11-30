@@ -29,7 +29,6 @@ import (
 	corev1 "k8s.io/api/core/v1"
 
 	kueue "sigs.k8s.io/kueue/apis/kueue/v1beta2"
-	"sigs.k8s.io/kueue/pkg/features"
 )
 
 // maxTopologyAssignmentJSONBytes is the test budget used to verify assignment
@@ -278,7 +277,6 @@ var performanceTestCases = map[string]performanceTestCase{
 }
 
 func TestByteSizeLimit(t *testing.T) {
-	features.SetFeatureGateDuringTest(t, features.TASAssignmentsEncodingByHostnamePrefix, true)
 	for name, tc := range performanceTestCases {
 		t.Run(name, func(t *testing.T) {
 			ta := V1Beta2From(internalSinglePodsOn(tc.generateNodeNames(tc.targetNodeCount)))
@@ -316,7 +314,6 @@ func assertTopologyAssignmentSize(t *testing.T, ta *kueue.TopologyAssignment, wa
 }
 
 func BenchmarkV1Beta2From(b *testing.B) {
-	features.SetFeatureGateDuringTest(b, features.TASAssignmentsEncodingByHostnamePrefix, true)
 	for name, tc := range performanceTestCases {
 		nodeNames := tc.naming.generate(tc.targetNodeCount)
 

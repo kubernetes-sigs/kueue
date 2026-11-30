@@ -5204,9 +5204,6 @@ func TestScheduleForTAS(t *testing.T) {
 			//    r1       r2
 			//   /  \     /  \
 			// x1(1) x2(4) x3(3) x4(4)
-			featureGates: map[featuregate.Feature]bool{
-				features.TASMultiLayerTopology: true,
-			},
 			nodes: []corev1.Node{
 				*testingnode.MakeNode("b1-r1-x1").
 					Label("tas-node", "true").
@@ -5294,9 +5291,6 @@ func TestScheduleForTAS(t *testing.T) {
 			//       r1
 			//      /    \
 			//   x1(3)  x2(3)
-			featureGates: map[featuregate.Feature]bool{
-				features.TASMultiLayerTopology: true,
-			},
 			nodes: []corev1.Node{
 				*testingnode.MakeNode("b1-r1-x1").
 					Label("tas-node", "true").

@@ -2760,10 +2760,7 @@ func TestReconcileGenericJobWithWaitForPodsReady(t *testing.T) {
 			},
 		},
 		"MultiKueue manager waits for worker job readiness without local scheduling observations": {
-			features: map[featuregate.Feature]bool{
-				features.WaitForPodsReadyUnscheduledTimeout: true,
-				features.MultiKueue:                         true,
-			},
+			features: map[featuregate.Feature]bool{features.WaitForPodsReadyUnscheduledTimeout: true},
 			workload: utiltestingapi.MakeWorkload("job-"+jobName, metav1.NamespaceDefault).
 				Finalizers(kueue.ResourceInUseFinalizerName).
 				Label(constants.JobUIDLabel, jobName).
@@ -2792,10 +2789,7 @@ func TestReconcileGenericJobWithWaitForPodsReady(t *testing.T) {
 			},
 		},
 		"MultiKueue manager reports readiness from the synced worker job status": {
-			features: map[featuregate.Feature]bool{
-				features.WaitForPodsReadyUnscheduledTimeout: true,
-				features.MultiKueue:                         true,
-			},
+			features: map[featuregate.Feature]bool{features.WaitForPodsReadyUnscheduledTimeout: true},
 			workload: utiltestingapi.MakeWorkload("job-"+jobName, metav1.NamespaceDefault).
 				Finalizers(kueue.ResourceInUseFinalizerName).
 				Label(constants.JobUIDLabel, jobName).
