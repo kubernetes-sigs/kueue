@@ -104,15 +104,16 @@ This can lead to:
 - **Booking expiring during boot**: the capacity booking starts at `Provisioned=true`. If the nodes
   take longer than the booking period to become Ready, the booking can expire before the Pods are
   scheduled. Kueue ignores `BookingExpired` once the Workload is admitted.
-- **Capacity that never arrives**: if the scale-up is accepted but never fulfilled (for example, spot
-  capacity), the Workload stays admitted with Pending Pods. Pods that consume a ProvisioningRequest
-  are excluded from regular scale-up, so Cluster Autoscaler does not retry for them.
+- **Capacity that never arrives**: if the scale-up is accepted but never fulfilled (for example,
+  with spot instances), the Workload stays admitted with Pending Pods. Pods that consume a
+  ProvisioningRequest are excluded from regular scale-up, so Cluster Autoscaler does not retry for
+  them.
 
 Mitigations:
 
 - Configure [`WaitForPodsReady`](https://github.com/kubernetes-sigs/kueue/tree/main/keps/349-all-or-nothing)
-  with a timeout longer than the expected node boot time, so Workloads whose Pods never start are
-  evicted and requeued.
+  with a timeout that covers the expected node boot time and the time for the Pods to become ready,
+  so Workloads whose Pods never start are evicted and requeued.
 - Use [Topology Aware Scheduling](https://github.com/kubernetes-sigs/kueue/tree/main/keps/2724-topology-aware-scheduling#support-for-provisioningrequests)
   (TAS). With TAS, Kueue reserves quota but does not admit the Workload until the topology
   assignment succeeds, which needs the new nodes to be available. If the nodes do not arrive, the
