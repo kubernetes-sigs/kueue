@@ -414,6 +414,20 @@ func ExpectWorkloadsToBeEvictedByKeys(ctx context.Context, k8sClient client.Clie
 	}, Timeout, Interval).Should(gomega.Succeed(), AssertMsg("Unexpected workloads were marked for eviction", wlObjects...))
 }
 
+func ExpectWorkloadsNotEvictedConsistently(ctx context.Context, k8sClient client.Client, wls ...*kueue.Workload) {
+	ginkgo.GinkgoHelper()
+	wlObjects := make([]*kueue.Workload, len(wls))
+	gomega.Consistently(func(g gomega.Gomega) {
+		for i, wl := range wls {
+			got := &kueue.Workload{}
+			g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(wl), got)).To(gomega.Succeed())
+			wlObjects[i] = got
+			g.Expect(got.Status.Admission).NotTo(gomega.BeNil())
+			g.Expect(apimeta.IsStatusConditionTrue(got.Status.Conditions, kueue.WorkloadEvicted)).To(gomega.BeFalse())
+		}
+	}, ConsistentDuration, ShortInterval).Should(gomega.Succeed(), AssertMsg("Workload was unexpectedly evicted", wlObjects...))
+}
+
 func FinishEvictionForWorkloads(ctx context.Context, k8sClient client.Client, wls ...*kueue.Workload) {
 	ginkgo.GinkgoHelper()
 	wlKeys := uniqueKeys(workloadKeys(wls))
