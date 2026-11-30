@@ -470,8 +470,6 @@ var _ = ginkgo.Describe("Pod controller", ginkgo.Label("job:pod", "area:jobs"), 
 				})
 
 				ginkgo.It("Should not requeue the pod-owned workload evicted by preemption when SkipReassignmentForPodOwnedWorkloads is enabled", func() {
-					features.SetFeatureGateDuringTest(ginkgo.GinkgoTB(), features.SkipReassignmentForPodOwnedWorkloads, true)
-
 					createdWorkload := admitWorkloadForPod()
 
 					ginkgo.By("evicting the workload by preemption")
@@ -513,8 +511,6 @@ var _ = ginkgo.Describe("Pod controller", ginkgo.Label("job:pod", "area:jobs"), 
 				})
 
 				ginkgo.It("Should not requeue the pod-owned workload evicted due to node failures when SkipReassignmentForPodOwnedWorkloads is enabled", func() {
-					features.SetFeatureGateDuringTest(ginkgo.GinkgoTB(), features.SkipReassignmentForPodOwnedWorkloads, true)
-
 					createdWorkload := admitWorkloadForPod()
 
 					ginkgo.By("evicting the workload due to node failures")
@@ -728,8 +724,6 @@ var _ = ginkgo.Describe("Pod controller", ginkgo.Label("job:pod", "area:jobs"), 
 				})
 
 				ginkgo.It("Should requeue the pod-owned workload evicted by preemption while its pod is still gated when SkipReassignmentForPodOwnedWorkloads is enabled", func() {
-					features.SetFeatureGateDuringTest(ginkgo.GinkgoTB(), features.SkipReassignmentForPodOwnedWorkloads, true)
-
 					createdPod := &corev1.Pod{}
 					createdWorkload := &kueue.Workload{}
 					pod := testingpod.MakePod(podName, ns.Name).
@@ -798,8 +792,6 @@ var _ = ginkgo.Describe("Pod controller", ginkgo.Label("job:pod", "area:jobs"), 
 				})
 
 				ginkgo.It("Should requeue a pod-owned workload that an earlier version parked while its pod was still gated", func() {
-					features.SetFeatureGateDuringTest(ginkgo.GinkgoTB(), features.SkipReassignmentForPodOwnedWorkloads, true)
-
 					createdPod := &corev1.Pod{}
 					createdWorkload := &kueue.Workload{}
 					pod := testingpod.MakePod(podName, ns.Name).
@@ -4304,8 +4296,6 @@ var _ = ginkgo.Describe("Pod controller interacting with scheduler", ginkgo.Labe
 		})
 
 		ginkgo.It("should requeue the workload and admit it again once the preemptor finishes when SkipReassignmentForPodOwnedWorkloads is enabled", func() {
-			features.SetFeatureGateDuringTest(ginkgo.GinkgoTB(), features.SkipReassignmentForPodOwnedWorkloads, true)
-
 			borrowerPod := testingpod.MakePod("borrower-pod", ns.Name).Queue(borrowerLQ.Name).Request(corev1.ResourceCPU, "1").Obj()
 			borrowerPodKey := client.ObjectKeyFromObject(borrowerPod)
 			var borrowerWlKey types.NamespacedName

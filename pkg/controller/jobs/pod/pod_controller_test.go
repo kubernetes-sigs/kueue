@@ -2380,7 +2380,6 @@ func TestReconciler(t *testing.T) {
 			},
 		},
 		"workload of a still gated pod is requeued when evicted by preemption before admission": {
-			featureGates: map[featuregate.Feature]bool{features.SkipReassignmentForPodOwnedWorkloads: true},
 			pods: []corev1.Pod{*basePodWrapper.
 				Clone().
 				ManagedByKueueLabel().
@@ -2449,7 +2448,6 @@ func TestReconciler(t *testing.T) {
 			workloadCmpOpts: defaultWorkloadCmpOpts,
 		},
 		"workload of an ungated pod is parked when evicted by preemption": {
-			featureGates: map[featuregate.Feature]bool{features.SkipReassignmentForPodOwnedWorkloads: true},
 			pods: []corev1.Pod{*basePodWrapper.
 				Clone().
 				ManagedByKueueLabel().
@@ -2530,7 +2528,6 @@ func TestReconciler(t *testing.T) {
 			},
 		},
 		"workload of a still gated pod is requeued when evicted due to node failures": {
-			featureGates: map[featuregate.Feature]bool{features.SkipReassignmentForPodOwnedWorkloads: true},
 			pods: []corev1.Pod{*basePodWrapper.
 				Clone().
 				ManagedByKueueLabel().
@@ -2599,7 +2596,6 @@ func TestReconciler(t *testing.T) {
 			workloadCmpOpts: defaultWorkloadCmpOpts,
 		},
 		"parked workload of a still gated pod is requeued": {
-			featureGates: map[featuregate.Feature]bool{features.SkipReassignmentForPodOwnedWorkloads: true},
 			pods: []corev1.Pod{*basePodWrapper.
 				Clone().
 				ManagedByKueueLabel().
@@ -2671,7 +2667,6 @@ func TestReconciler(t *testing.T) {
 			workloadCmpOpts: defaultWorkloadCmpOpts,
 		},
 		"parked workload of an ungated pod stays parked": {
-			featureGates: map[featuregate.Feature]bool{features.SkipReassignmentForPodOwnedWorkloads: true},
 			pods: []corev1.Pod{*basePodWrapper.
 				Clone().
 				ManagedByKueueLabel().
@@ -3355,9 +3350,6 @@ func TestReconciler(t *testing.T) {
 			workloadCmpOpts: defaultWorkloadCmpOpts,
 		},
 		"pod group does not adopt a workload that is not a pod group workload": {
-			featureGates: map[featuregate.Feature]bool{
-				features.PodIntegrationValidateGroupOwner: true,
-			},
 			pods: []corev1.Pod{
 				*basePodWrapper.
 					Clone().
@@ -3411,9 +3403,6 @@ func TestReconciler(t *testing.T) {
 			},
 		},
 		"deleted pods of a group refused adoption of a foreign workload are finalized": {
-			featureGates: map[featuregate.Feature]bool{
-				features.PodIntegrationValidateGroupOwner: true,
-			},
 			pods: []corev1.Pod{
 				*basePodWrapper.
 					Clone().
@@ -5724,10 +5713,7 @@ func TestReconciler(t *testing.T) {
 			// With PodIntegrationValidateGroupOwner, ListChildWorkloads masks a same-named
 			// foreign-owned Workload as "no workload remains". The all-terminating gate must
 			// see through that: a Workload that remains blocks finalization of this group.
-			featureGates: map[featuregate.Feature]bool{
-				features.PodIntegrationValidateGroupOwner: true,
-				features.FinalizeTerminatingPodGroups:     true,
-			},
+			featureGates: map[featuregate.Feature]bool{features.FinalizeTerminatingPodGroups: true},
 			pods: []corev1.Pod{
 				*basePodWrapper.
 					Clone().
@@ -7127,7 +7113,6 @@ func TestReconciler(t *testing.T) {
 			workloadCmpOpts: defaultWorkloadCmpOpts,
 		},
 		"foreign workload sharing the pod group name is not finalized": {
-			featureGates: map[featuregate.Feature]bool{features.PodIntegrationValidateGroupOwner: true},
 			reconcileKey: &types.NamespacedName{Namespace: "group/ns", Name: "test-group"},
 			workloads: []kueue.Workload{
 				*utiltestingapi.MakeWorkload("test-group", "ns").
@@ -7167,7 +7152,6 @@ func TestReconciler(t *testing.T) {
 			workloadCmpOpts: defaultWorkloadCmpOpts,
 		},
 		"pod group workload is finalized when all pods are gone": {
-			featureGates: map[featuregate.Feature]bool{features.PodIntegrationValidateGroupOwner: true},
 			reconcileKey: &types.NamespacedName{Namespace: "group/ns", Name: "test-group"},
 			workloads: []kueue.Workload{
 				*utiltestingapi.MakeWorkload("test-group", "ns").Group().
@@ -7183,7 +7167,6 @@ func TestReconciler(t *testing.T) {
 			workloadCmpOpts: defaultWorkloadCmpOpts,
 		},
 		"prebuilt pod group workload without the group marker is still finalized": {
-			featureGates: map[featuregate.Feature]bool{features.PodIntegrationValidateGroupOwner: true},
 			reconcileKey: &types.NamespacedName{Namespace: "group/ns", Name: "test-group"},
 			workloads: []kueue.Workload{
 				*utiltestingapi.MakeWorkload("test-group", "ns").

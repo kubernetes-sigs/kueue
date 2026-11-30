@@ -95,7 +95,6 @@ func wantsTheSamePort() FlavorTASRequests {
 // The matching-leaves cache must not answer an empty-cluster question with the result
 // of a normal one. TAS asks both in the same cycle for the same PodSet.
 func TestMatchingLeavesCacheSeparatesSimulateEmpty(t *testing.T) {
-	features.SetFeatureGateDuringTest(t, features.TASCacheNodeMatchResults, true)
 	features.SetFeatureGateDuringTest(t, features.SchedulerLibraryIntegration, true)
 	ctx, log := utiltesting.ContextWithLog(t)
 	snapshot, _ := wasSnapshotWithVictim(t, "default", "victim")
@@ -113,7 +112,6 @@ func TestMatchingLeavesCacheSeparatesSimulateEmpty(t *testing.T) {
 // Releasing a Workload changes what the simulator reports, and so does putting it
 // back, so the cached leaf sets cannot outlive either.
 func TestMatchingLeavesCacheFollowsPreemption(t *testing.T) {
-	features.SetFeatureGateDuringTest(t, features.TASCacheNodeMatchResults, true)
 	features.SetFeatureGateDuringTest(t, features.SchedulerLibraryIntegration, true)
 	ctx, log := utiltesting.ContextWithLog(t)
 	const (

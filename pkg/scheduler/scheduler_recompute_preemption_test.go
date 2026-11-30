@@ -1413,7 +1413,6 @@ func TestScheduleRecomputePreemptionTargets(t *testing.T) {
 				features.TASHandleOverlappingFlavors:                     true,
 				features.TASRecomputeAssignmentWithinSchedulingCycle:     true,
 				features.RecomputeAssignmentUponPreemptionTargetsOverlap: true,
-				features.TASCachingRemainingResources:                    true,
 			},
 			cohorts: []kueue.Cohort{
 				*utiltestingapi.MakeCohort("tas-cohort").Obj(),
