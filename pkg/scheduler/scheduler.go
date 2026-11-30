@@ -1079,6 +1079,7 @@ func (s *Scheduler) updateAssignmentIfNeeded(
 		if e.refilled && e.assignment.RepresentativeMode() != flavorassigner.Fit {
 			return schdcache.FitsCheckOk == fitsCheck, nil
 		}
+		recomputationReason = metrics.AssignmentRecomputationReasonPreemptionLimitsExceeded
 		log.V(3).Info("Re-computing the assignment as preemption targets exceed remaining preemption limits")
 		revertRemoval = simulateOtherPreemptions(ctx, log, snapshot, preemptedWorkloads)
 	case needsTASRecompute:

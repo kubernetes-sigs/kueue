@@ -55,6 +55,7 @@ const (
 
 	AssignmentRecomputationReasonNoTAS                        AssignmentRecomputationReason = "NoTAS"
 	AssignmentRecomputationReasonOverlappingPreemptionTargets AssignmentRecomputationReason = "OverlappingPreemptionTargets"
+	AssignmentRecomputationReasonPreemptionLimitsExceeded     AssignmentRecomputationReason = "PreemptionLimitsExceeded"
 
 	// PreemptionTargetRecomputationResultNewTargets is recorded when the
 	// recomputation selects non-overlapping preemption targets.
@@ -137,7 +138,7 @@ The label 'stage' reports the maturity of the gate at the running version and ca
 	PreemptionTargetRecomputationsTotal *prometheus.CounterVec
 
 	// +metricsdoc:group=clusterqueue
-	// +metricsdoc:labels=cluster_queue="the name of the ClusterQueue",before_mode="assignment mode before recomputation: `NoFit`, `Preempt`, `DeferredFit`, or `Fit`",after_mode="final assignment mode after recomputation: `NoFit`, `Preempt`, `DeferredFit`, or `Fit`",reason="one of `NoTAS` or `OverlappingPreemptionTargets`",replica_role="one of `leader`, `follower`, or `standalone`"
+	// +metricsdoc:labels=cluster_queue="the name of the ClusterQueue",before_mode="assignment mode before recomputation: `NoFit`, `Preempt`, `DeferredFit`, or `Fit`",after_mode="final assignment mode after recomputation: `NoFit`, `Preempt`, `DeferredFit`, or `Fit`",reason="one of `NoTAS`, `OverlappingPreemptionTargets`, or `PreemptionLimitsExceeded`",replica_role="one of `leader`, `follower`, or `standalone`"
 	SchedulingAssignmentRecomputationsTotal *prometheus.CounterVec
 
 	// Metrics tied to the queue system.
@@ -510,9 +511,9 @@ Globally configured custom ClusterQueue labels are also appended to the base lab
 			Subsystem: constants.KueueName,
 			Name:      "scheduling_assignment_recomputations_total",
 			Help: `The total number of completed assignment recomputations within a scheduling cycle, by assignment mode before and after recomputation and triggering reason.
-The reason 'NoTAS' indicates that the nominated topology assignment no longer fits; 'OverlappingPreemptionTargets' indicates that preemption targets overlap with those selected earlier in the cycle.
+The reason 'NoTAS' indicates that the nominated topology assignment no longer fits; 'OverlappingPreemptionTargets' indicates that preemption targets overlap with those selected earlier in the cycle; 'PreemptionLimitsExceeded' indicates that the planned preemption targets exceed remaining preemption limits.
 Each completed recomputation is counted once, including when the mode is unchanged. Attempts that return a planner error are excluded because they have no final assignment mode.
-If both reasons apply, 'OverlappingPreemptionTargets' takes precedence, matching the scheduler.
+When multiple reasons apply, precedence follows the scheduler: 'OverlappingPreemptionTargets', then 'PreemptionLimitsExceeded', then 'NoTAS'.
 The after_mode includes any DeferredFit adjustment and does not imply that the workload was admitted.
 Globally configured custom ClusterQueue labels are also appended to the base labels.`,
 		}, append([]string{"cluster_queue", "before_mode", "after_mode", "reason", "replica_role"}, clusterQueueMetricsLabels...),
