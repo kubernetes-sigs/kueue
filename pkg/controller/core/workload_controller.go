@@ -60,6 +60,7 @@ import (
 	schdcache "sigs.k8s.io/kueue/pkg/cache/scheduler"
 	"sigs.k8s.io/kueue/pkg/constants"
 	"sigs.k8s.io/kueue/pkg/controller/core/indexer"
+	"sigs.k8s.io/kueue/pkg/controller/leaderaware"
 	"sigs.k8s.io/kueue/pkg/dra"
 	"sigs.k8s.io/kueue/pkg/features"
 	"sigs.k8s.io/kueue/pkg/metrics"
@@ -2183,7 +2184,7 @@ func (r *WorkloadReconciler) SetupWithManager(mgr ctrl.Manager, cfg *config.Conf
 			bld = bld.Watches(&resourcev1.DeviceClass{}, dch)
 		}
 	}
-	return bld.Complete(WithLeadingManager(mgr, r, &kueue.Workload{}, cfg))
+	return bld.Complete(leaderaware.WithLeadingManager(mgr, r, &kueue.Workload{}, cfg))
 }
 
 // parseWorkloadTimeouts defines the workload timeouts either from workload

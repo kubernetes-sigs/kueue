@@ -49,6 +49,7 @@ import (
 	qcache "sigs.k8s.io/kueue/pkg/cache/queue"
 	schdcache "sigs.k8s.io/kueue/pkg/cache/scheduler"
 	"sigs.k8s.io/kueue/pkg/constants"
+	"sigs.k8s.io/kueue/pkg/controller/leaderaware"
 	"sigs.k8s.io/kueue/pkg/features"
 	"sigs.k8s.io/kueue/pkg/metrics"
 	utildqo "sigs.k8s.io/kueue/pkg/util/dqo"
@@ -541,7 +542,7 @@ func (r *ClusterQueueReconciler) SetupWithManager(mgr ctrl.Manager, cfg *config.
 		}).
 		Watches(&corev1.Namespace{}, &nsHandler).
 		WatchesRawSource(source.Channel(r.nonCQObjectUpdateCh, &nonCQObjectHandler{})).
-		Complete(WithLeadingManager(mgr, r, &kueue.ClusterQueue{}, cfg))
+		Complete(leaderaware.WithLeadingManager(mgr, r, &kueue.ClusterQueue{}, cfg))
 }
 
 // updateCqStatusIfChanged recomputes the ClusterQueue status from the queue manager and the cache,
