@@ -632,7 +632,6 @@ func TestFindTopologyAssignments(t *testing.T) {
 			}},
 		},
 		"node replacement skipped for single-Pod-owned workload; gate on": {
-			featureGates: map[featuregate.Feature]bool{features.SkipReassignmentForPodOwnedWorkloads: true},
 			nodes: []corev1.Node{
 				*testingnode.MakeNode("x1").
 					Label(corev1.LabelHostname, "x1").
@@ -670,7 +669,6 @@ func TestFindTopologyAssignments(t *testing.T) {
 			}},
 		},
 		"node replaced for Job-owned workload; gate on": {
-			featureGates: map[featuregate.Feature]bool{features.SkipReassignmentForPodOwnedWorkloads: true},
 			nodes: []corev1.Node{
 				*testingnode.MakeNode("x1").
 					Label(corev1.LabelHostname, "x1").
@@ -763,7 +761,6 @@ func TestFindTopologyAssignments(t *testing.T) {
 			}},
 		},
 		"node replaced for pod-group workload with two Pod owners; gate on": {
-			featureGates: map[featuregate.Feature]bool{features.SkipReassignmentForPodOwnedWorkloads: true},
 			nodes: []corev1.Node{
 				*testingnode.MakeNode("x1").
 					Label(corev1.LabelHostname, "x1").
@@ -802,7 +799,6 @@ func TestFindTopologyAssignments(t *testing.T) {
 			}},
 		},
 		"node replaced for size-1 pod-group workload (is-group-workload annotation); gate on": {
-			featureGates: map[featuregate.Feature]bool{features.SkipReassignmentForPodOwnedWorkloads: true},
 			nodes: []corev1.Node{
 				*testingnode.MakeNode("x1").
 					Label(corev1.LabelHostname, "x1").
