@@ -952,8 +952,11 @@ func TestPartialPreemption(t *testing.T) {
 			incoming:    utiltestingapi.MakeWorkload("in", "").Priority(1).Request(corev1.ResourceCPU, "4").Obj(),
 			wantTargets: []planTarget{evict("victim")},
 		},
-		"TAS victim is wholly evicted": {
-			featureGates: map[featuregate.Feature]bool{features.PartialPreemption: true},
+		"TAS victim is wholly evicted without ElasticJobsViaWorkloadSlicesWithTAS": {
+			featureGates: map[featuregate.Feature]bool{
+				features.PartialPreemption:                   true,
+				features.ElasticJobsViaWorkloadSlicesWithTAS: false,
+			},
 			clusterQueues: []*kueue.ClusterQueue{
 				utiltestingapi.MakeClusterQueue("standalone").
 					ResourceGroup(*utiltestingapi.MakeFlavorQuotas("default").Resource(corev1.ResourceCPU, "6").Obj()).
