@@ -116,3 +116,14 @@ tests:
       - exists:
           path: webhooks[?(@.name == "vpod.kb.io")].namespaceSelector
         documentIndex: 1
+
+  - it: should render without an objectSelector when integrationWebhooks is null
+    set:
+      integrationWebhooks: null
+    asserts:
+      - notExists:
+          path: webhooks[?(@.name == "mjob.kb.io")].objectSelector
+        documentIndex: 0
+      - notExists:
+          path: webhooks[?(@.name == "vjob.kb.io")].objectSelector
+        documentIndex: 1

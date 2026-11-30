@@ -50,7 +50,7 @@ webhooks:
             - kube-system
             - '{{ .Release.Namespace }}'
       {{- end }}
-    {{- with .Values.integrationWebhooks.objectSelector }}
+    {{- with (dig "objectSelector" nil (.Values.integrationWebhooks | default dict)) }}
     objectSelector:
       {{- toYaml . | nindent 6 }}
     {{- end }}
@@ -109,7 +109,7 @@ webhooks:
             - kube-system
             - '{{ .Release.Namespace }}'
       {{- end }}
-    {{- with .Values.integrationWebhooks.objectSelector }}
+    {{- with (dig "objectSelector" nil (.Values.integrationWebhooks | default dict)) }}
     objectSelector:
       {{- toYaml . | nindent 6 }}
     {{- end }}
@@ -145,7 +145,7 @@ webhooks:
             - kube-system
             - '{{ .Release.Namespace }}'
       {{- end }}
-    {{- with .Values.integrationWebhooks.objectSelector }}
+    {{- with (dig "objectSelector" nil (.Values.integrationWebhooks | default dict)) }}
     objectSelector:
       {{- toYaml . | nindent 6 }}
     {{- end }}
@@ -181,7 +181,7 @@ webhooks:
             - kube-system
             - '{{ .Release.Namespace }}'
       {{- end }}
-    {{- with .Values.integrationWebhooks.objectSelector }}
+    {{- with (dig "objectSelector" nil (.Values.integrationWebhooks | default dict)) }}
     objectSelector:
       {{- toYaml . | nindent 6 }}
     {{- end }}
@@ -216,7 +216,7 @@ webhooks:
             - kube-system
             - '{{ .Release.Namespace }}'
       {{- end }}
-    {{- with .Values.integrationWebhooks.objectSelector }}
+    {{- with (dig "objectSelector" nil (.Values.integrationWebhooks | default dict)) }}
     objectSelector:
       {{- toYaml . | nindent 6 }}
     {{- end }}
@@ -251,7 +251,7 @@ webhooks:
             - kube-system
             - '{{ .Release.Namespace }}'
       {{- end }}
-    {{- with .Values.integrationWebhooks.objectSelector }}
+    {{- with (dig "objectSelector" nil (.Values.integrationWebhooks | default dict)) }}
     objectSelector:
       {{- toYaml . | nindent 6 }}
     {{- end }}
@@ -286,7 +286,7 @@ webhooks:
             - kube-system
             - '{{ .Release.Namespace }}'
       {{- end }}
-    {{- with .Values.integrationWebhooks.objectSelector }}
+    {{- with (dig "objectSelector" nil (.Values.integrationWebhooks | default dict)) }}
     objectSelector:
       {{- toYaml . | nindent 6 }}
     {{- end }}
@@ -322,7 +322,7 @@ webhooks:
             - kube-system
             - '{{ .Release.Namespace }}'
       {{- end }}
-    {{- with .Values.integrationWebhooks.objectSelector }}
+    {{- with (dig "objectSelector" nil (.Values.integrationWebhooks | default dict)) }}
     objectSelector:
       {{- toYaml . | nindent 6 }}
     {{- end }}
@@ -357,7 +357,7 @@ webhooks:
             - kube-system
             - '{{ .Release.Namespace }}'
       {{- end }}
-    {{- with .Values.integrationWebhooks.objectSelector }}
+    {{- with (dig "objectSelector" nil (.Values.integrationWebhooks | default dict)) }}
     objectSelector:
       {{- toYaml . | nindent 6 }}
     {{- end }}
@@ -427,7 +427,7 @@ webhooks:
             - kube-system
             - '{{ .Release.Namespace }}'
       {{- end }}
-    {{- with .Values.integrationWebhooks.objectSelector }}
+    {{- with (dig "objectSelector" nil (.Values.integrationWebhooks | default dict)) }}
     objectSelector:
       {{- toYaml . | nindent 6 }}
     {{- end }}
@@ -462,7 +462,7 @@ webhooks:
             - kube-system
             - '{{ .Release.Namespace }}'
       {{- end }}
-    {{- with .Values.integrationWebhooks.objectSelector }}
+    {{- with (dig "objectSelector" nil (.Values.integrationWebhooks | default dict)) }}
     objectSelector:
       {{- toYaml . | nindent 6 }}
     {{- end }}
@@ -497,7 +497,7 @@ webhooks:
             - kube-system
             - '{{ .Release.Namespace }}'
       {{- end }}
-    {{- with .Values.integrationWebhooks.objectSelector }}
+    {{- with (dig "objectSelector" nil (.Values.integrationWebhooks | default dict)) }}
     objectSelector:
       {{- toYaml . | nindent 6 }}
     {{- end }}
@@ -532,7 +532,7 @@ webhooks:
             - kube-system
             - '{{ .Release.Namespace }}'
       {{- end }}
-    {{- with .Values.integrationWebhooks.objectSelector }}
+    {{- with (dig "objectSelector" nil (.Values.integrationWebhooks | default dict)) }}
     objectSelector:
       {{- toYaml . | nindent 6 }}
     {{- end }}
@@ -587,7 +587,7 @@ webhooks:
             - kube-system
             - '{{ .Release.Namespace }}'
       {{- end }}
-    {{- with .Values.integrationWebhooks.objectSelector }}
+    {{- with (dig "objectSelector" nil (.Values.integrationWebhooks | default dict)) }}
     objectSelector:
       {{- toYaml . | nindent 6 }}
     {{- end }}
@@ -626,7 +626,7 @@ webhooks:
             - kube-system
             - '{{ .Release.Namespace }}'
       {{- end }}
-    {{- with .Values.integrationWebhooks.objectSelector }}
+    {{- with (dig "objectSelector" nil (.Values.integrationWebhooks | default dict)) }}
     objectSelector:
       {{- toYaml . | nindent 6 }}
     {{- end }}
@@ -662,7 +662,7 @@ webhooks:
             - kube-system
             - '{{ .Release.Namespace }}'
       {{- end }}
-    {{- with .Values.integrationWebhooks.objectSelector }}
+    {{- with (dig "objectSelector" nil (.Values.integrationWebhooks | default dict)) }}
     objectSelector:
       {{- toYaml . | nindent 6 }}
     {{- end }}
@@ -697,7 +697,7 @@ webhooks:
             - kube-system
             - '{{ .Release.Namespace }}'
       {{- end }}
-    {{- with .Values.integrationWebhooks.objectSelector }}
+    {{- with (dig "objectSelector" nil (.Values.integrationWebhooks | default dict)) }}
     objectSelector:
       {{- toYaml . | nindent 6 }}
     {{- end }}
@@ -752,7 +752,7 @@ webhooks:
             - kube-system
             - '{{ .Release.Namespace }}'
       {{- end }}
-    {{- with .Values.integrationWebhooks.objectSelector }}
+    {{- with (dig "objectSelector" nil (.Values.integrationWebhooks | default dict)) }}
     objectSelector:
       {{- toYaml . | nindent 6 }}
     {{- end }}
@@ -800,7 +800,7 @@ webhooks:
             - kube-system
             - '{{ .Release.Namespace }}'
       {{- end }}
-    {{- with .Values.integrationWebhooks.objectSelector }}
+    {{- with (dig "objectSelector" nil (.Values.integrationWebhooks | default dict)) }}
     objectSelector:
       {{- toYaml . | nindent 6 }}
     {{- end }}
@@ -879,7 +879,7 @@ webhooks:
             - kube-system
             - '{{ .Release.Namespace }}'
       {{- end }}
-    {{- with .Values.integrationWebhooks.objectSelector }}
+    {{- with (dig "objectSelector" nil (.Values.integrationWebhooks | default dict)) }}
     objectSelector:
       {{- toYaml . | nindent 6 }}
     {{- end }}
@@ -914,7 +914,7 @@ webhooks:
             - kube-system
             - '{{ .Release.Namespace }}'
       {{- end }}
-    {{- with .Values.integrationWebhooks.objectSelector }}
+    {{- with (dig "objectSelector" nil (.Values.integrationWebhooks | default dict)) }}
     objectSelector:
       {{- toYaml . | nindent 6 }}
     {{- end }}
@@ -949,7 +949,7 @@ webhooks:
             - kube-system
             - '{{ .Release.Namespace }}'
       {{- end }}
-    {{- with .Values.integrationWebhooks.objectSelector }}
+    {{- with (dig "objectSelector" nil (.Values.integrationWebhooks | default dict)) }}
     objectSelector:
       {{- toYaml . | nindent 6 }}
     {{- end }}
@@ -984,7 +984,7 @@ webhooks:
             - kube-system
             - '{{ .Release.Namespace }}'
       {{- end }}
-    {{- with .Values.integrationWebhooks.objectSelector }}
+    {{- with (dig "objectSelector" nil (.Values.integrationWebhooks | default dict)) }}
     objectSelector:
       {{- toYaml . | nindent 6 }}
     {{- end }}
@@ -1019,7 +1019,7 @@ webhooks:
             - kube-system
             - '{{ .Release.Namespace }}'
       {{- end }}
-    {{- with .Values.integrationWebhooks.objectSelector }}
+    {{- with (dig "objectSelector" nil (.Values.integrationWebhooks | default dict)) }}
     objectSelector:
       {{- toYaml . | nindent 6 }}
     {{- end }}
@@ -1054,7 +1054,7 @@ webhooks:
             - kube-system
             - '{{ .Release.Namespace }}'
       {{- end }}
-    {{- with .Values.integrationWebhooks.objectSelector }}
+    {{- with (dig "objectSelector" nil (.Values.integrationWebhooks | default dict)) }}
     objectSelector:
       {{- toYaml . | nindent 6 }}
     {{- end }}
@@ -1089,7 +1089,7 @@ webhooks:
             - kube-system
             - '{{ .Release.Namespace }}'
       {{- end }}
-    {{- with .Values.integrationWebhooks.objectSelector }}
+    {{- with (dig "objectSelector" nil (.Values.integrationWebhooks | default dict)) }}
     objectSelector:
       {{- toYaml . | nindent 6 }}
     {{- end }}
@@ -1124,7 +1124,7 @@ webhooks:
             - kube-system
             - '{{ .Release.Namespace }}'
       {{- end }}
-    {{- with .Values.integrationWebhooks.objectSelector }}
+    {{- with (dig "objectSelector" nil (.Values.integrationWebhooks | default dict)) }}
     objectSelector:
       {{- toYaml . | nindent 6 }}
     {{- end }}
@@ -1194,7 +1194,7 @@ webhooks:
             - kube-system
             - '{{ .Release.Namespace }}'
       {{- end }}
-    {{- with .Values.integrationWebhooks.objectSelector }}
+    {{- with (dig "objectSelector" nil (.Values.integrationWebhooks | default dict)) }}
     objectSelector:
       {{- toYaml . | nindent 6 }}
     {{- end }}
@@ -1229,7 +1229,7 @@ webhooks:
             - kube-system
             - '{{ .Release.Namespace }}'
       {{- end }}
-    {{- with .Values.integrationWebhooks.objectSelector }}
+    {{- with (dig "objectSelector" nil (.Values.integrationWebhooks | default dict)) }}
     objectSelector:
       {{- toYaml . | nindent 6 }}
     {{- end }}
@@ -1264,7 +1264,7 @@ webhooks:
             - kube-system
             - '{{ .Release.Namespace }}'
       {{- end }}
-    {{- with .Values.integrationWebhooks.objectSelector }}
+    {{- with (dig "objectSelector" nil (.Values.integrationWebhooks | default dict)) }}
     objectSelector:
       {{- toYaml . | nindent 6 }}
     {{- end }}
@@ -1299,7 +1299,7 @@ webhooks:
             - kube-system
             - '{{ .Release.Namespace }}'
       {{- end }}
-    {{- with .Values.integrationWebhooks.objectSelector }}
+    {{- with (dig "objectSelector" nil (.Values.integrationWebhooks | default dict)) }}
     objectSelector:
       {{- toYaml . | nindent 6 }}
     {{- end }}
@@ -1354,7 +1354,7 @@ webhooks:
             - kube-system
             - '{{ .Release.Namespace }}'
       {{- end }}
-    {{- with .Values.integrationWebhooks.objectSelector }}
+    {{- with (dig "objectSelector" nil (.Values.integrationWebhooks | default dict)) }}
     objectSelector:
       {{- toYaml . | nindent 6 }}
     {{- end }}
@@ -1393,7 +1393,7 @@ webhooks:
             - kube-system
             - '{{ .Release.Namespace }}'
       {{- end }}
-    {{- with .Values.integrationWebhooks.objectSelector }}
+    {{- with (dig "objectSelector" nil (.Values.integrationWebhooks | default dict)) }}
     objectSelector:
       {{- toYaml . | nindent 6 }}
     {{- end }}
@@ -1428,7 +1428,7 @@ webhooks:
             - kube-system
             - '{{ .Release.Namespace }}'
       {{- end }}
-    {{- with .Values.integrationWebhooks.objectSelector }}
+    {{- with (dig "objectSelector" nil (.Values.integrationWebhooks | default dict)) }}
     objectSelector:
       {{- toYaml . | nindent 6 }}
     {{- end }}
@@ -1463,7 +1463,7 @@ webhooks:
             - kube-system
             - '{{ .Release.Namespace }}'
       {{- end }}
-    {{- with .Values.integrationWebhooks.objectSelector }}
+    {{- with (dig "objectSelector" nil (.Values.integrationWebhooks | default dict)) }}
     objectSelector:
       {{- toYaml . | nindent 6 }}
     {{- end }}
@@ -1519,7 +1519,7 @@ webhooks:
             - kube-system
             - '{{ .Release.Namespace }}'
       {{- end }}
-    {{- with .Values.integrationWebhooks.objectSelector }}
+    {{- with (dig "objectSelector" nil (.Values.integrationWebhooks | default dict)) }}
     objectSelector:
       {{- toYaml . | nindent 6 }}
     {{- end }}
