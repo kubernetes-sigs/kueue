@@ -427,6 +427,40 @@ func TestValidateJobOnUpdate(t *testing.T) {
 			oldJob: utiltestingjob.MakeJob("test-job", "ns1").Label(constants.MaxExecTimeSecondsLabel, "10").Suspend(true).Obj(),
 			newJob: utiltestingjob.MakeJob("test-job", "ns1").Suspend(true).Obj(),
 		},
+		"max exec time cannot be added with an empty value on a suspended job": {
+			oldJob: utiltestingjob.MakeJob("test-job", "ns1").Suspend(true).Obj(),
+			newJob: utiltestingjob.MakeJob("test-job", "ns1").Label(constants.MaxExecTimeSecondsLabel, "").Suspend(true).Obj(),
+			wantErr: field.ErrorList{
+				&field.Error{
+					Type:  field.ErrorTypeInvalid,
+					Field: maxExecTimeField,
+				},
+			},
+		},
+		"max exec time can be added with a valid value on a suspended job": {
+			oldJob: utiltestingjob.MakeJob("test-job", "ns1").Suspend(true).Obj(),
+			newJob: utiltestingjob.MakeJob("test-job", "ns1").Label(constants.MaxExecTimeSecondsLabel, "10").Suspend(true).Obj(),
+		},
+		"max exec time cannot be changed on a non-suspended job": {
+			oldJob: utiltestingjob.MakeJob("test-job", "ns1").Label(constants.MaxExecTimeSecondsLabel, "10").Suspend(false).Obj(),
+			newJob: utiltestingjob.MakeJob("test-job", "ns1").Label(constants.MaxExecTimeSecondsLabel, "20").Suspend(false).Obj(),
+			wantErr: field.ErrorList{
+				&field.Error{
+					Type:  field.ErrorTypeInvalid,
+					Field: maxExecTimeField,
+				},
+			},
+		},
+		"max exec time cannot be added with an empty value on a non-suspended job": {
+			oldJob: utiltestingjob.MakeJob("test-job", "ns1").Suspend(false).Obj(),
+			newJob: utiltestingjob.MakeJob("test-job", "ns1").Label(constants.MaxExecTimeSecondsLabel, "").Suspend(false).Obj(),
+			wantErr: field.ErrorList{
+				&field.Error{
+					Type:  field.ErrorTypeInvalid,
+					Field: maxExecTimeField,
+				},
+			},
+		},
 		"local queue label can be deleted if default queue does not exist": {
 			oldJob: utiltestingjob.MakeJob("test-job", "ns1").Queue("lq1").Suspend(true).Obj(),
 			newJob: utiltestingjob.MakeJob("test-job", "ns1").Suspend(true).Obj(),
