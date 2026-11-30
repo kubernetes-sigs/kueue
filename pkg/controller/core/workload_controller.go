@@ -556,6 +556,10 @@ func (r *WorkloadReconciler) Reconcile(ctx context.Context, req ctrl.Request) (r
 		return result, err
 	}
 
+	if done, err := r.reconcileEvictedWithoutOwner(ctx, &wl); done {
+		return ctrl.Result{}, client.IgnoreNotFound(err)
+	}
+
 	lq := kueue.LocalQueue{}
 	err := r.client.Get(ctx, types.NamespacedName{Namespace: wl.Namespace, Name: string(wl.Spec.QueueName)}, &lq)
 	if client.IgnoreNotFound(err) != nil {
@@ -608,7 +612,7 @@ func (r *WorkloadReconciler) Reconcile(ctx context.Context, req ctrl.Request) (r
 					return ctrl.Result{}, client.IgnoreNotFound(err)
 				}
 			}
-		} else {
+		} else if !workloadevict.IsEvicted(&wl) {
 			if err := workloadpatching.PatchAdmissionStatus(ctx, r.client, &wl, r.clock, func(wl *kueue.Workload) (bool, error) {
 				return workload.SyncAdmittedCondition(wl, r.clock.Now()), nil
 			}); err != nil {
@@ -700,6 +704,33 @@ func (r *WorkloadReconciler) reconcileRequeueAtUpdate(ctx context.Context, wl *k
 	return true, reconcile.Result{}, nil
 }
 
+// reconcileEvictedWithoutOwner releases the quota reservation of an evicted
+// Workload that has no OwnerReferences and is not admitted.
+//
+// For owned Workloads, the job reconciler completes eviction after stopping the job.
+//
+// Returns done=true when the Workload status was updated (or patching failed)
+// and reconciliation should stop.
+func (r *WorkloadReconciler) reconcileEvictedWithoutOwner(ctx context.Context, wl *kueue.Workload) (done bool, err error) {
+	if len(wl.OwnerReferences) > 0 || workload.IsAdmitted(wl) || !workload.HasQuotaReservation(wl) {
+		return false, nil
+	}
+	evCond := apimeta.FindStatusCondition(wl.Status.Conditions, kueue.WorkloadEvicted)
+	if evCond == nil || evCond.Status != metav1.ConditionTrue {
+		return false, nil
+	}
+	ctrl.LoggerFrom(ctx).V(3).Info("Releasing quota reservation for evicted workload without owner")
+	var updated bool
+	err = workloadpatching.PatchAdmissionStatus(ctx, r.client, wl, r.clock, func(wl *kueue.Workload) (bool, error) {
+		updated = workload.ReleaseQuotaAfterEviction(wl, evCond, workload.IsRequeuedOnEviction(evCond.Reason), r.clock.Now())
+		return updated, nil
+	})
+	if err != nil {
+		return true, err
+	}
+	return updated, nil
+}
+
 // rejectDRAWhenDisabled marks a pending workload that uses DRA resources as
 // inadmissible because the KueueDRAIntegration feature gate is not enabled.
 func (r *WorkloadReconciler) rejectDRAWhenDisabled(ctx context.Context, wl *kueue.Workload) (ctrl.Result, error) {
@@ -742,6 +773,10 @@ func (r *WorkloadReconciler) reconcileActive(ctx context.Context, wl *kueue.Work
 		return true, result, err
 	}
 
+	if done, err := r.reconcileScaleDown(ctx, wl); done {
+		return true, ctrl.Result{}, client.IgnoreNotFound(err)
+	}
+
 	var updated bool
 	var requeueAfter time.Duration
 	err = workloadpatching.PatchAdmissionStatus(ctx, r.client, wl, r.clock, func(wl *kueue.Workload) (bool, error) {
@@ -776,6 +811,24 @@ func (r *WorkloadReconciler) reconcileActive(ctx context.Context, wl *kueue.Work
 		return true, ctrl.Result{}, client.IgnoreNotFound(err)
 	}
 	return false, ctrl.Result{}, nil
+}
+
+// reconcileScaleDown completes a partial-preemption request once the PodSet's effective count -
+// the smaller of its spec-derived count and its admitted count psa.Count - has fallen to the target,
+// and flips the PartiallyPreempted condition to False with reason QuotaReleased.
+func (r *WorkloadReconciler) reconcileScaleDown(ctx context.Context, wl *kueue.Workload) (done bool, err error) {
+	if !workload.IsPartialPreemptionJob(wl) || wl.Status.Admission == nil || !apimeta.IsStatusConditionTrue(wl.Status.Conditions, kueue.WorkloadPartiallyPreempted) {
+		return false, nil
+	}
+	updated := false
+	err = workloadpatching.PatchAdmissionStatus(ctx, r.client, wl, r.clock, func(wl *kueue.Workload) (bool, error) {
+		updated = workload.MarkPartialPreemptionSatisfied(wl, r.clock.Now())
+		return updated, nil
+	}, workloadpatching.WithLooseOnApply())
+	if err != nil {
+		return true, err
+	}
+	return updated, nil
 }
 
 // reconcileBackoff handles a workload whose requeue backoff was set. It waits for
@@ -1605,7 +1658,7 @@ func (r *WorkloadReconciler) handleUpdate(ctx context.Context, e event.TypedUpda
 			workload.IsAdmittedByTAS(e.ObjectOld) && workload.IsAdmitted(e.ObjectNew) && e.ObjectNew.Status.Admission != nil &&
 			topologyAssignmentShrank(e.ObjectOld, e.ObjectNew),
 		workload.PriorityChanged(log, e.ObjectOld, e.ObjectNew),
-		features.Enabled(features.PriorityBoost) && podPriorityBoostChanged(log, e.ObjectOld, e.ObjectNew):
+		features.Enabled(features.PriorityBoost) && podPriorityBoostChanged(e.ObjectOld, e.ObjectNew):
 		// trigger the move of associated inadmissibleWorkloads, if there are any.
 		r.queues.QueueAssociatedInadmissibleWorkloadsAfter(ctx, wlKey, func() {
 			// Update the workload from cache while holding the queues lock
@@ -1624,13 +1677,11 @@ func (r *WorkloadReconciler) handleUpdate(ctx context.Context, e event.TypedUpda
 	return true
 }
 
-func podPriorityBoostChanged(log logr.Logger, oldWl, newWl *kueue.Workload) bool {
+func podPriorityBoostChanged(oldWl, newWl *kueue.Workload) bool {
 	if !workload.IsPodPriorityClass(oldWl) && !workload.IsPodPriorityClass(newWl) {
 		return false
 	}
-	oldBoost := priority.EffectivePriority(log, oldWl) - int64(priority.Priority(oldWl))
-	newBoost := priority.EffectivePriority(log, newWl) - int64(priority.Priority(newWl))
-	return oldBoost != newBoost
+	return priority.PriorityBoost(oldWl) != priority.PriorityBoost(newWl)
 }
 
 func topologyAssignmentShrank(oldWl, newWl *kueue.Workload) bool {
@@ -2073,7 +2124,7 @@ func (h *resourceUpdatesHandler) notifyForLimitRangeSchedulingChange(ctx context
 	}
 	ctrl.LoggerFrom(ctx).V(3).Info("LimitRange scheduling fields changed",
 		"limitRange", klog.KObj(lr),
-		"oldLimits", oldLimits, "newLimits", newLimits)
+		"previousLimits", oldLimits, "limits", newLimits)
 	h.retryInadmissibleForNamespace(ctx, lr.Namespace)
 }
 
