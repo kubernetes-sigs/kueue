@@ -113,7 +113,17 @@ When the gate is disabled, clusters are nominated in alphabetical order instead.
 for instructions on configuring feature gates.
 {{% /alert %}}
 
-The default maximum batch size is 3. This can be configured by enabling the `MultiKueueIncrementalDispatcherConfig` feature gate and setting `.multiKueue.incrementalDispatcherConfig.stepSize` in the Kueue configuration.
+To use this mode, set `.multiKueue.dispatcherName` to `kueue.x-k8s.io/multikueue-dispatcher-incremental` in the Kueue configuration.
+
+The default maximum batch size is 3. To change it, set `.multiKueue.incrementalDispatcherConfig.stepSize`. If `incrementalDispatcherConfig` is set but `dispatcherName` is not the incremental dispatcher, Kueue does not start.
+
+{{% alert title="Note" color="primary" %}}
+`MultiKueueIncrementalDispatcherConfig` is currently a beta feature and is enabled by default.
+
+When this feature gate is disabled, the incremental dispatcher uses a batch size of 3 regardless of `stepSize`. Refer to the
+[Installation guide](/docs/installation/#change-the-feature-gates-configuration)
+for instructions on configuring feature gates.
+{{% /alert %}}
 
 #### Example: prioritizing clusters for cost-optimized spillover
 
@@ -137,6 +147,7 @@ To try one cluster at a time, set the step size to 1 in the Kueue configuration:
 
 ```yaml
 multiKueue:
+  dispatcherName: kueue.x-k8s.io/multikueue-dispatcher-incremental
   incrementalDispatcherConfig:
     stepSize: 1
 ```
