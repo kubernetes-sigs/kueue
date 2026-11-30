@@ -5710,9 +5710,10 @@ func TestReconciler(t *testing.T) {
 			// notably: the pod lingers (foreign finalizer), the foreign Workload keeps its own finalizer, no CreatedWorkload event
 		},
 		"all-terminating group is not finalized when the same-named Workload is controller-owned by someone else": {
-			// With PodIntegrationValidateGroupOwner, ListChildWorkloads masks a same-named
-			// foreign-owned Workload as "no workload remains". The all-terminating gate must
-			// see through that: a Workload that remains blocks finalization of this group.
+			// With PodIntegrationValidateGroupOwner, ListChildWorkloads leaves out a same-named
+			// Workload owned by another object, which doesn't mean that no Workload remains. The
+			// all-terminating gate must see it: a Workload that remains blocks finalization of
+			// this group.
 			featureGates: map[featuregate.Feature]bool{features.FinalizeTerminatingPodGroups: true},
 			pods: []corev1.Pod{
 				*basePodWrapper.
@@ -7122,6 +7123,22 @@ func TestReconciler(t *testing.T) {
 			},
 			wantWorkloads: []kueue.Workload{
 				*utiltestingapi.MakeWorkload("test-group", "ns").
+					ControllerReference(batchv1.SchemeGroupVersion.WithKind("Job"), "victim-job", "victim-job-uid").
+					Finalizers(kueue.ResourceInUseFinalizerName).
+					Obj(),
+			},
+			workloadCmpOpts: defaultWorkloadCmpOpts,
+		},
+		"foreign workload with the group annotation sharing the pod group name is not finalized": {
+			reconcileKey: &types.NamespacedName{Namespace: "group/ns", Name: "test-group"},
+			workloads: []kueue.Workload{
+				*utiltestingapi.MakeWorkload("test-group", "ns").Group().
+					ControllerReference(batchv1.SchemeGroupVersion.WithKind("Job"), "victim-job", "victim-job-uid").
+					Finalizers(kueue.ResourceInUseFinalizerName).
+					Obj(),
+			},
+			wantWorkloads: []kueue.Workload{
+				*utiltestingapi.MakeWorkload("test-group", "ns").Group().
 					ControllerReference(batchv1.SchemeGroupVersion.WithKind("Job"), "victim-job", "victim-job-uid").
 					Finalizers(kueue.ResourceInUseFinalizerName).
 					Obj(),
