@@ -151,13 +151,18 @@ func TestPreemptionLimiterConsumedLimits(t *testing.T) {
 			preemptionLimits: []kueuealpha.PreemptionLimit{
 				*globalLimit,
 				*preempteeWorkloadLimit,
-				*preemptorCQLimit,
-				*preempteeCQLimit,
+				*utiltestingalpha.MakePreemptionLimit("other-cqs", kueuealpha.ByPreempteeCQLimitAggregation).WindowSeconds(60).
+					PreempteeClusterQueueSelector(&metav1.LabelSelector{MatchLabels: map[string]string{"side": "other"}}).Obj(),
 				*utiltestingalpha.MakePreemptionLimit("other-preemptor-cqs", kueuealpha.ByPreemptorCQLimitAggregation).WindowSeconds(60).
 					PreemptorClusterQueueSelector(&metav1.LabelSelector{MatchLabels: map[string]string{"side": "other"}}).Obj(),
-				*utiltestingalpha.MakePreemptionLimit("other-preemptee-cqs", kueuealpha.ByPreempteeCQLimitAggregation).WindowSeconds(60).
-					PreempteeClusterQueueSelector(&metav1.LabelSelector{MatchLabels: map[string]string{"side": "other"}}).Obj(),
 			},
+			want: policy.ConsumedLimits{
+				"global":             policy.NewConsumedLimit(globalLimit, policy.GlobalAggregationKey),
+				"preemptee-workload": policy.NewConsumedLimit(preempteeWorkloadLimit, "ns/target"),
+			},
+		},
+		"aggregation keys are selected by the aggregation of each limit": {
+			preemptionLimits: []kueuealpha.PreemptionLimit{*globalLimit, *preempteeWorkloadLimit, *preemptorCQLimit, *preempteeCQLimit},
 			want: policy.ConsumedLimits{
 				"global":             policy.NewConsumedLimit(globalLimit, policy.GlobalAggregationKey),
 				"preemptee-workload": policy.NewConsumedLimit(preempteeWorkloadLimit, "ns/target"),
