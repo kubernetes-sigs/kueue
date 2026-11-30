@@ -2872,8 +2872,7 @@ func TestExecutorCountReadsPodsOnce(t *testing.T) {
 	}
 	pods := []corev1.Pod{mk(1, corev1.PodRunning, true), mk(2, corev1.PodRunning, true), mk(3, corev1.PodRunning, true), mk(4, corev1.PodFailed, false)}
 	lists := 0
-	var cl client.Client
-	cl = utiltesting.NewClientBuilder().WithLists(&corev1.PodList{Items: pods}).WithInterceptorFuncs(interceptor.Funcs{
+	cl := utiltesting.NewClientBuilder().WithLists(&corev1.PodList{Items: pods}).WithInterceptorFuncs(interceptor.Funcs{
 		List: func(ctx context.Context, c client.WithWatch, list client.ObjectList, opts ...client.ListOption) error {
 			if _, ok := list.(*corev1.PodList); ok {
 				lists++
