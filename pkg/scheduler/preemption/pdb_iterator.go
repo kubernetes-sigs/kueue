@@ -30,12 +30,14 @@ import (
 
 // pdbAwareIterator reorders the candidates of a classical candidate iterator
 // so that, within a run of candidates that tie on the preemption reason, on
-// being evicted already, on being in the preemptor's ClusterQueue, on
-// LocalQueue usage and on priority, those whose PodDisruptionBudgets still
-// allow the disruption come first (KEP-5273). The others are set aside and
-// returned, in their original order, when the run ends. A candidate never
-// moves to another run, so a lower priority is always used up before a higher
-// one, as without this iterator.
+// being in the preemptor's ClusterQueue, on LocalQueue usage and on priority,
+// those whose PodDisruptionBudgets still allow the disruption come first
+// (KEP-5273). The others are set aside and returned, in their original order,
+// when the run ends. A candidate never moves to another run, so a lower
+// priority is always used up before a higher one, as without this iterator.
+//
+// Candidates that are already evicted are never set aside. The inner iterators
+// return them before all others, so they do not need their own run key.
 type pdbAwareIterator struct {
 	ctx         context.Context
 	log         logr.Logger
@@ -43,15 +45,15 @@ type pdbAwareIterator struct {
 	budgets     *pdbBudgets
 	preemptorCQ kueue.ClusterQueueReference
 
-	// run is the key of the current run; inRun is false before the first candidate.
-	run   candidateRunKey
-	inRun bool
+	// run is the key of the candidate returned or set aside last.
+	run candidateRunKey
 	// setAside are the over-budget candidates of the current run.
 	setAside []pdbCandidate
-	// releasing is true while setAside is being returned, at the end of a run.
-	releasing bool
-	// next is the first candidate of the next run, read from inner before the
-	// current run's set-aside candidates were returned.
+	// release are the set-aside candidates of a run that ended, returned
+	// before any further candidate.
+	release []pdbCandidate
+	// next is the first candidate of the next run, read from inner when the
+	// current run ended.
 	next *pdbCandidate
 }
 
@@ -61,12 +63,11 @@ type pdbCandidate struct {
 }
 
 type candidateRunKey struct {
-	reason         string
-	evicted        bool
-	samePreemptor  bool
-	hasLQUsage     bool
-	lqUsage        float64
-	effectivePrior int64
+	reason            string
+	samePreemptor     bool
+	hasLQUsage        bool
+	lqUsage           float64
+	effectivePriority int64
 }
 
 var _ candidateIterator = (*pdbAwareIterator)(nil)
@@ -78,25 +79,19 @@ func newPDBAwareIterator(ctx context.Context, log logr.Logger, inner classical.C
 func (it *pdbAwareIterator) Reset() {
 	it.inner.Reset()
 	it.budgets.reset()
-	it.inRun = false
-	it.setAside = it.setAside[:0]
-	it.releasing = false
-	it.next = nil
+	it.setAside, it.release, it.next = nil, nil, nil
 }
 
 func (it *pdbAwareIterator) Next(borrow bool) (*workload.Info, string) {
 	for {
-		if it.releasing {
-			if len(it.setAside) > 0 {
-				candidate := it.setAside[0]
-				it.setAside = it.setAside[1:]
-				if !it.inner.StillEligible(candidate.wl) {
-					continue
-				}
+		if len(it.release) > 0 {
+			candidate := it.release[0]
+			it.release = it.release[1:]
+			if it.inner.StillEligible(candidate.wl) {
 				it.budgets.consume(it.ctx, candidate.wl)
 				return candidate.wl, candidate.reason
 			}
-			it.releasing = false
+			continue
 		}
 
 		candidate := it.next
@@ -104,22 +99,22 @@ func (it *pdbAwareIterator) Next(borrow bool) (*workload.Info, string) {
 		if candidate == nil {
 			wl, reason := it.inner.Next(borrow)
 			if wl == nil {
-				if len(it.setAside) > 0 {
-					it.releasing = true
-					continue
+				if len(it.setAside) == 0 {
+					return nil, ""
 				}
-				return nil, ""
+				it.release, it.setAside = it.setAside, nil
+				continue
 			}
 			candidate = &pdbCandidate{wl: wl, reason: reason}
 		}
 
 		key := it.runKey(candidate)
-		if it.inRun && key != it.run && len(it.setAside) > 0 {
-			it.next = candidate
-			it.releasing = true
+		if len(it.setAside) > 0 && key != it.run {
+			// The run ended: return its set-aside candidates first.
+			it.release, it.setAside, it.next = it.setAside, nil, candidate
 			continue
 		}
-		it.run, it.inRun = key, true
+		it.run = key
 
 		if workloadevict.IsEvicted(candidate.wl.Obj) || it.budgets.withinBudget(it.ctx, candidate.wl) {
 			it.budgets.consume(it.ctx, candidate.wl)
@@ -131,10 +126,9 @@ func (it *pdbAwareIterator) Next(borrow bool) (*workload.Info, string) {
 
 func (it *pdbAwareIterator) runKey(candidate *pdbCandidate) candidateRunKey {
 	key := candidateRunKey{
-		reason:         candidate.reason,
-		evicted:        workloadevict.IsEvicted(candidate.wl.Obj),
-		samePreemptor:  candidate.wl.ClusterQueue == it.preemptorCQ,
-		effectivePrior: priority.EffectivePriority(it.log, candidate.wl.Obj),
+		reason:            candidate.reason,
+		samePreemptor:     candidate.wl.ClusterQueue == it.preemptorCQ,
+		effectivePriority: priority.EffectivePriority(it.log, candidate.wl.Obj),
 	}
 	if usage := candidate.wl.LocalQueueFSUsage; usage != nil {
 		key.hasLQUsage, key.lqUsage = true, *usage
