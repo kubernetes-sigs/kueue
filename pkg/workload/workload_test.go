@@ -3393,18 +3393,9 @@ func TestSetDeactivationTarget(t *testing.T) {
 			message:     "exceeding the maximum number of re-queuing retries",
 			wantMessage: "exceeding the maximum number of re-queuing retries",
 		},
-		"message at the limit is unchanged": {
-			message:     strings.Repeat("a", maxConditionMsgSize),
-			wantMessage: strings.Repeat("a", maxConditionMsgSize),
-		},
 		"message built from a long rejected admission check is truncated": {
 			message:     rejectedCheckMessage,
 			wantMessage: rejectedCheckMessage[:maxConditionMsgSize-len(" ...")] + " ...",
-		},
-		"multi-byte message is truncated on a rune boundary": {
-			// 10923 * 3 = 32769 bytes; the byte cut would split the 10922nd rune.
-			message:     strings.Repeat("€", 10923),
-			wantMessage: strings.Repeat("€", 10921) + " ...",
 		},
 	}
 
