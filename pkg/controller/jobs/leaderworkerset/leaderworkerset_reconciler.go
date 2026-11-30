@@ -29,7 +29,6 @@ import (
 	"golang.org/x/sync/errgroup"
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
-	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/util/intstr"
@@ -60,7 +59,6 @@ import (
 	podconstants "sigs.k8s.io/kueue/pkg/controller/jobs/pod/constants"
 	"sigs.k8s.io/kueue/pkg/features"
 	"sigs.k8s.io/kueue/pkg/metrics"
-	"sigs.k8s.io/kueue/pkg/util/api"
 	clientutil "sigs.k8s.io/kueue/pkg/util/client"
 	"sigs.k8s.io/kueue/pkg/util/parallelize"
 	utilpod "sigs.k8s.io/kueue/pkg/util/pod"
@@ -70,6 +68,7 @@ import (
 	utiltolerations "sigs.k8s.io/kueue/pkg/util/tolerations"
 	"sigs.k8s.io/kueue/pkg/util/waitforpodsready"
 	"sigs.k8s.io/kueue/pkg/workload"
+	workloadcreate "sigs.k8s.io/kueue/pkg/workload/create"
 )
 
 const (
@@ -342,26 +341,14 @@ func (r *Reconciler) createWorkload(ctx context.Context, lws *leaderworkersetv1.
 		return fmt.Errorf("preparing priority of Workload %s: %w", klog.KRef(lws.Namespace, workloadName), err)
 	}
 
-	err = r.client.Create(ctx, createdWorkload)
-	if apierrors.IsAlreadyExists(err) {
-		log.V(5).Info("Workload already exists but is not in the cache yet")
-		return nil
-	}
+	created, err := workloadcreate.Create(ctx, r.client, r.record, lws, createdWorkload)
 	if err != nil {
 		log.Error(err, "Failed to create Workload")
-		message := api.TruncateEventMessage(fmt.Sprintf("Failed to create Workload: %v", err))
-		r.record.Eventf(
-			lws, nil, corev1.EventTypeWarning, jobframework.ReasonFailedCreateWorkload,
-			jobframework.ReasonFailedCreateWorkload,
-			"%s", message,
-		)
 		return fmt.Errorf("creating Workload %s: %w", klog.KRef(lws.Namespace, workloadName), err)
 	}
-	r.record.Eventf(
-		lws, nil, corev1.EventTypeNormal, jobframework.ReasonCreatedWorkload,
-		"CreatedWorkload",
-		"Created Workload: %v", workload.Key(createdWorkload),
-	)
+	if !created {
+		return nil
+	}
 
 	jobframework.RecordWorkloadCreationLatency(ctx, lws, lws.GroupVersionKind().Kind, createdWorkload, r.queues, r.customLabels, r.roleTracker)
 
