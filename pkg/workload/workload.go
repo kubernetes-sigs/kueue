@@ -82,7 +82,6 @@ var Semantic = conversion.EqualitiesOrDie(resources.Equal)
 // Reference is the full reference to Workload formed as <namespace>/< kueue.WorkloadName >.
 type Reference string
 
-// EquivalenceHash represents a scheduling equivalence class key used to track
 // EquivalenceHash is a hash of a workload's scheduling-relevant shape.
 // Workloads with the same hash have identical scheduling properties
 // and will receive the same FlavorAssigner result given the same cluster state.
