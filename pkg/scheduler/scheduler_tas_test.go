@@ -135,7 +135,6 @@ func TestShouldFailFastTASReplacement(t *testing.T) {
 
 func newTryDeferFailedTASReplacementFixture(t *testing.T) (context.Context, logr.Logger, *Scheduler, *schdcache.Snapshot, *entry, *kueue.Workload) {
 	t.Helper()
-	features.SetFeatureGateDuringTest(t, features.TASFailedNodeReplacementFailFast, true)
 
 	ctx, log := utiltesting.ContextWithLog(t)
 	now := time.Now().Truncate(time.Second)
@@ -3167,10 +3166,7 @@ func TestScheduleForTAS(t *testing.T) {
 		// PendingPreemption semantics instead of being fail-fast evicted,
 		// keeping its reservation until the eviction completes.
 		"workload with unhealthyNode annotation; second pass; preferred; no fit; in-flight preemption frees capacity; deferred": {
-			featureGates: map[featuregate.Feature]bool{
-				features.TASFailedNodeReplacementFailFast:                           true,
-				features.TASNodeReplacementDeferFailFastWhenUsefulInflightEvictions: true,
-			},
+			featureGates:    map[featuregate.Feature]bool{features.TASNodeReplacementDeferFailFastWhenUsefulInflightEvictions: true},
 			nodes:           defaultNodes,
 			admissionChecks: []kueue.AdmissionCheck{defaultProvCheck},
 			topologies:      []kueue.Topology{defaultThreeLevelTopology},
@@ -6106,9 +6102,6 @@ func TestScheduleForTAS(t *testing.T) {
 			//    r1       r2
 			//   /  \     /  \
 			// x1(1) x2(4) x3(3) x4(4)
-			featureGates: map[featuregate.Feature]bool{
-				features.TASMultiLayerTopology: true,
-			},
 			nodes: []corev1.Node{
 				*testingnode.MakeNode("b1-r1-x1").
 					Label("tas-node", "true").
@@ -6196,9 +6189,6 @@ func TestScheduleForTAS(t *testing.T) {
 			//       r1
 			//      /    \
 			//   x1(3)  x2(3)
-			featureGates: map[featuregate.Feature]bool{
-				features.TASMultiLayerTopology: true,
-			},
 			nodes: []corev1.Node{
 				*testingnode.MakeNode("b1-r1-x1").
 					Label("tas-node", "true").

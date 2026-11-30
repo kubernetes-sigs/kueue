@@ -1071,7 +1071,6 @@ func TestScheduleForTASPreemptionSchedulerLibrary(t *testing.T) {
 			// wantSimulatorPreemptions no longer turns SchedulerLibraryIntegration
 			// on, so enable it here explicitly.
 			featureGates: map[featuregate.Feature]bool{
-				features.TASFailedNodeReplacementFailFast:                           true,
 				features.SchedulerLibraryIntegration:                                true,
 				features.TASNodeReplacementDeferFailFastWhenUsefulInflightEvictions: true,
 			},

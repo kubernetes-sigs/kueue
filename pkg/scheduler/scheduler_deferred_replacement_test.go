@@ -95,10 +95,7 @@ func TestDeferredTASReplacementDoesNotTriggerExtraPreemption(t *testing.T) {
 
 	cases := map[string]tasScheduleForTASCase{
 		"deferred replacement keeps a waiting preemptor on its in-flight victim": {
-			featureGates: map[featuregate.Feature]bool{
-				features.TASFailedNodeReplacementFailFast:                           true,
-				features.TASNodeReplacementDeferFailFastWhenUsefulInflightEvictions: true,
-			},
+			featureGates:    map[featuregate.Feature]bool{features.TASNodeReplacementDeferFailFastWhenUsefulInflightEvictions: true},
 			nodes:           nodes,
 			topologies:      []kueue.Topology{singleLevelTopology},
 			resourceFlavors: []kueue.ResourceFlavor{flavor},

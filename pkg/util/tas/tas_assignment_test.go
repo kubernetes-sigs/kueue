@@ -883,7 +883,6 @@ func TestCompactTopologyAssignmentEncodingWithHostnamePrefixRuns_preservesDomain
 }
 
 func TestV1Beta2FromInternal_largeHostnameAssignmentWithManyPools(t *testing.T) {
-	features.SetFeatureGateDuringTest(t, features.TASAssignmentsEncodingByHostnamePrefix, true)
 	const (
 		poolCount    = 2_000
 		nodesPerPool = 100
