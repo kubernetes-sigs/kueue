@@ -84,8 +84,6 @@ import (
 )
 
 var (
-	realClock = clock.RealClock{}
-
 	// schedulerSetReasons contains the reasons for the QuotaReserved=False condition
 	// that are set by the scheduler and must be preserved by the controller during
 	// reconciliation until the next scheduler cycle.
@@ -442,7 +440,7 @@ func NewWorkloadReconciler(client client.Client, queues *qcache.Manager, cache *
 		queues:              queues,
 		cache:               cache,
 		recorder:            recorder,
-		clock:               realClock,
+		clock:               clock.RealClock{},
 		draReconcileChannel: make(chan event.TypedGenericEvent[*kueue.Workload], updateChBuffer),
 		resourceFormatter:   resources.NewResourceFormatter(),
 	}
