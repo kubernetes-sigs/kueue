@@ -64,7 +64,7 @@ func reportCQPendingWorkloads(m *Manager, cq *ClusterQueue) {
 	cqCustomLabels := m.customLabels.CQGet(cq.name)
 
 	if features.Enabled(features.CustomMetricLabels) && m.customLabels.KindConfigured(config.SourceKindWorkload) {
-		active, inadmissible := cq.PendingBreakdown(m.parentLabels)
+		active, inadmissible := cq.PendingBreakdown()
 		// The trackers keep label sets whose count dropped to zero, so the label sets of
 		// both trackers cover every series reported for this ClusterQueue, including
 		// series of a status the workloads moved out of when the ClusterQueue was
@@ -129,7 +129,7 @@ func reportLQPendingWorkloads(m *Manager, lq *LocalQueue) {
 	if features.Enabled(features.CustomMetricLabels) && m.customLabels.KindConfigured(config.SourceKindWorkload) {
 		var active, inadmissible *metrics.LabelValsTracker
 		if cq := m.getClusterQueueLockless(lq.ClusterQueue); cq != nil {
-			active, inadmissible = cq.PendingBreakdownInLocalQueue(lq.Key, m.parentLabels)
+			active, inadmissible = cq.PendingBreakdownInLocalQueue(lq.Key)
 		} else {
 			active, inadmissible = metrics.NewLabelValsTracker(), metrics.NewLabelValsTracker()
 			variants := make(variantLabelCounts)
@@ -137,7 +137,7 @@ func reportLQPendingWorkloads(m *Manager, lq *LocalQueue) {
 				metrics.TrackWorkload(m.customLabels, inadmissible, wInfo.Obj)
 				variants.add(m.customLabels, wInfo)
 			}
-			subtractVariantExcess(active, inadmissible, nil, variants, nil, m.parentLabels, nil)
+			subtractVariantExcess(active, inadmissible, nil, variants, nil, m.parentLabels)
 		}
 		if !cqActive {
 			inadmissible = metrics.MergedTracker(inadmissible, active)

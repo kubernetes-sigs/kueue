@@ -341,7 +341,7 @@ func (m *Manager) AddClusterQueue(ctx context.Context, cq *kueue.ClusterQueue) e
 	if afs.Enabled(m.admissionFairSharingConfig) {
 		afsUsageLedger = m.AfsUsageLedger
 	}
-	cqImpl, err := newClusterQueue(ctx, cq, m.customLabels, m.workloadOrdering, m.admissionFairSharingConfig, afsUsageLedger)
+	cqImpl, err := newClusterQueue(ctx, cq, m.customLabels, m.workloadOrdering, m.admissionFairSharingConfig, afsUsageLedger, withParentLabels(m.parentLabels))
 	if err != nil {
 		return err
 	}
@@ -813,11 +813,13 @@ func (m *Manager) UpdateConcurrentAdmissionParentLabels(wl *kueue.Workload) {
 	}
 }
 
-// reportParentQueues reports the pending workloads of every queue that counts a pending Variant of the Parent key.
+// reportParentQueues recounts the Parent key in every ClusterQueue after its label values changed.
+// It then reports the pending workloads of every queue that counts a pending Variant of the Parent key.
 // The ClusterQueues are selected by their own Variant counts, because a checked out Variant leaves its LocalQueue while it still counts as pending.
 // Must be called with the lock held.
 func (m *Manager) reportParentQueues(key workload.Reference) {
 	for cqRef, cq := range m.hm.ClusterQueues() {
+		cq.refreshParent(key)
 		if cq.hasPendingVariantsOf(key) {
 			reportPendingWorkloads(m, cqRef)
 		}
