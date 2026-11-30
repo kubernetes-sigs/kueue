@@ -1668,7 +1668,7 @@ Kueue will not terminate a `Pending` Pod if there is more than one node requirin
 Nodes with `.spec.unschedulable` set to true are treated as having the `NoSchedule` taint.
 
 A `NoExecute` device taint evicts only the pods that use the tainted device, so the node stays `Ready` and untainted.
-With the `TASReplaceNodeOnDeviceTaintEviction` feature gate (Alpha, disabled by default, from v0.21), when the device
+With the `TASReplaceNodeOnDeviceTaintEviction` feature gate (Alpha, disabled by default, from v0.22), when the device
 taint eviction controller has deleted a pod of the workload (the pod has the `DisruptionTarget` condition with the
 `DeletionByDeviceTaintManager` reason), and the workload tolerates the node's taints, the node is considered unhealthy
 once all pods of the workload on it are terminating or terminated. Kueue records the evicted pods in memory when it

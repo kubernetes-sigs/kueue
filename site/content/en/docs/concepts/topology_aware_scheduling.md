@@ -356,7 +356,7 @@ In all cases, Kueue replaces the failed node when `TASFailedNodeReplacement` is 
 evicts the workload if no replacement is possible.
 
 #### Replace Node on Device Taint Eviction
-{{< feature-state state="alpha" for_version="v0.21" >}}
+{{< feature-state state="alpha" for_version="v0.22" >}}
 {{% alert title="Note" color="primary" %}}
 `TASReplaceNodeOnDeviceTaintEviction` is currently an alpha feature and is disabled by default.
 

@@ -1709,7 +1709,7 @@ var defaultVersionedFeatureGates = map[featuregate.Feature]featuregate.Versioned
 	},
 
 	TASReplaceNodeOnDeviceTaintEviction: {
-		{Version: version.MustParse("0.21"), Default: false, PreRelease: featuregate.Alpha},
+		{Version: version.MustParse("0.22"), Default: false, PreRelease: featuregate.Alpha},
 	},
 }
 
