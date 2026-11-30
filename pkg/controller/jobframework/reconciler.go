@@ -1712,7 +1712,7 @@ const (
 func SyncWaitForPodsReady(ctx context.Context, obj client.Object, wl *kueue.Workload) (persist bool, event WaitForPodsReadyEvent) {
 	desiredCfg, err := parseValidWaitForPodsReady(obj)
 	if err != nil {
-		ctrl.LoggerFrom(ctx).V(3).Info("Invalid WaitForPodsReady annotation; falling back to cluster-level configuration", "error", err)
+		ctrl.LoggerFrom(ctx).V(3).Info("Invalid WaitForPodsReady annotation; leaving workload WaitForPodsReady unchanged", "error", err)
 		return false, WaitForPodsReadyEventNone
 	}
 

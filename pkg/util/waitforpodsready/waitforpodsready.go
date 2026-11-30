@@ -104,10 +104,18 @@ func ParseWaitForPodsReady(obj client.Object) (*kueue.WaitForPodsReady, error) {
 	cfg, err := ParseAnnotation(
 		obj.GetAnnotations()[controllerconstants.WaitForPodsReadyAnnotation],
 	)
-	if err != nil || cfg == nil {
+	if err != nil {
 		return nil, err
 	}
+	return ToWaitForPodsReady(cfg), nil
+}
 
+// ToWaitForPodsReady converts a parsed WorkloadLevelConfig into the Workload's
+// WaitForPodsReady spec. It returns nil for a nil config.
+func ToWaitForPodsReady(cfg *WorkloadLevelConfig) *kueue.WaitForPodsReady {
+	if cfg == nil {
+		return nil
+	}
 	result := &kueue.WaitForPodsReady{}
 	if cfg.Timeout != nil {
 		result.TimeoutSeconds = new(int64(*cfg.Timeout / time.Second))
@@ -116,5 +124,5 @@ func ParseWaitForPodsReady(obj client.Object) (*kueue.WaitForPodsReady, error) {
 		result.RecoveryTimeoutSeconds =
 			new(int64(*cfg.RecoveryTimeout / time.Second))
 	}
-	return result, nil
+	return result
 }
