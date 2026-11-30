@@ -1,3 +1,31 @@
+## v0.20.9
+
+Changes since `v0.20.8`:
+
+## Actions Required Before Upgrading
+
+### (No, really, you MUST read this before you upgrade)
+
+- **Minor releases:** Review the `.0` release notes for each new minor version you cross; see: [`v0.19.0`](https://github.com/kubernetes-sigs/kueue/releases/tag/v0.19.0), [`v0.20.0`](https://github.com/kubernetes-sigs/kueue/releases/tag/v0.20.0).
+- **Patch releases:** Review the patch release notes leading up to this version, but *only* within this minor release line; see: [`v0.20.1`](https://github.com/kubernetes-sigs/kueue/releases/tag/v0.20.1), [`v0.20.2`](https://github.com/kubernetes-sigs/kueue/releases/tag/v0.20.2), [`v0.20.3`](https://github.com/kubernetes-sigs/kueue/releases/tag/v0.20.3), [`v0.20.4`](https://github.com/kubernetes-sigs/kueue/releases/tag/v0.20.4), [`v0.20.5`](https://github.com/kubernetes-sigs/kueue/releases/tag/v0.20.5), [`v0.20.6`](https://github.com/kubernetes-sigs/kueue/releases/tag/v0.20.6), [`v0.20.7`](https://github.com/kubernetes-sigs/kueue/releases/tag/v0.20.7), [`v0.20.8`](https://github.com/kubernetes-sigs/kueue/releases/tag/v0.20.8).
+
+## Changes by Kind
+
+### Bug or Regression
+
+- CLI: Fixed a bug where `kueuectl delete workload` listed multiple Workloads with associated Jobs in random order, with blank lines between them, in the confirmation prompt. Workloads are now listed and deleted in the order given on the command line, or in list order with `--all`. (#19915, @Dasmat13)
+- CLI: Fixed a bug where `kueuectl list workload` and `kueuectl list pods` printed "No resources found" when `--for` had an empty type or name, such as `job/`. Both commands now return the same invalid `--for` format error. (#19966, @mbobrovskyi)
+- ConcurrentAdmission: Fixed a bug where a pending Workload moved to a LocalQueue whose ClusterQueue has `concurrentAdmissionPolicy` stayed queued in its previous LocalQueue and ClusterQueue. The previous ClusterQueue could admit it and briefly start the Job before Kueue evicted it. (#19787, @Narwhal-fish)
+- ConcurrentAdmission: Fixed a bug where an admitted Workload variant could be evicted due to flavor migration when the RetainFirstAdmission mode was set. Kueue now skips flavor migration for admitted variants in this mode. (#19878, @ekam-walia)
+- DRA: Fixed a bug where, with the `KueueDRADeviceFeasibility` feature gate enabled, a Pod requesting multiple DRA-backed extended resources was rejected on a node that published some of them through a device plugin. Kueue now evaluates each extended resource independently per node (using either node allocatable capacity or DRA devices), matching `kube-scheduler`. (#19729, @YevheniiOrlovEngineering)
+- FairSharing: Fixed a bug where preemption in a Cohort hierarchy chose its target at random among sibling Cohorts with the same share value, which could preempt a higher-priority Workload or preempt an additional Workload in the next scheduling cycle while the first was still being evicted. Kueue now breaks ties by selecting the Cohort whose next preemption candidate ranks first (already being evicted, then lowest priority, then most recently admitted). (#19892, @YevheniiOrlovEngineering)
+- MultiKueue: Fixed a bug where a Workload admitted on a worker cluster could stay admitted and hold quota indefinitely when Kueue restarted while the kubeconfig of that worker could not be loaded, for example because its Secret was missing. Kueue now retries the Workload after `workerLostTimeout`. (#19539, @henry3260)
+- MultiKueue: Fixed a bug where worker clusters were nominated, and remote Workloads created, for a Workload that was being evicted on the manager cluster. With the incremental dispatcher, those nominations also carried over to the next admission of the Workload. (#19852, @YevheniiOrlovEngineering)
+- Observability: Fixed a bug where `kueue_admitted_active_workloads` for a ClusterQueue could be off by one, or go negative, when a Workload was admitted or removed while Kueue rebuilt the metric after a ClusterQueue custom label change. (#19859, @ivnovakov)
+- Observability: Fixed a bug where, with the `CustomMetricLabels` feature gate enabled, changing a custom label on a terminating ClusterQueue left ClusterQueue gauges with the old label value, and `kueue_admitted_active_workloads` could go negative under the new value. (#19820, @ivnovakov)
+- Scheduling: Fixed a bug where a preemption target deleted while Kueue was evicting it was reported as a failed preemption and cancelled the evictions of the other targets. Kueue now counts the deleted target as preempted. (#19268, @YevheniiOrlovEngineering)
+- Scheduling: Fixed a bug where pending Workloads in a Cohort were not retried when a ClusterQueue or child Cohort that had borrowed quota from it left or moved to another Cohort, causing them to remain pending even after the quota was freed. (#19824, @YevheniiOrlovEngineering)
+
 ## v0.20.8
 
 Changes since `v0.20.7`:
