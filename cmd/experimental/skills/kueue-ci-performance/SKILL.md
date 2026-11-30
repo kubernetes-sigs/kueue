@@ -123,4 +123,4 @@ If progress instead requires exceeding the budget, expanding scope, or obtaining
 
 Update the draft PR with the cause, final implementation, per-round measurements, quality comparisons, build links, limitations, and rollback. Provide the branch, final revision, suggested commit message and labels, and last validation date. Verify the published body, head, draft state, and worktree before finishing.
 
-Keep durable evidence in the authorized PR. Delete this task's logs, profiles, backups, and notes without touching other tasks' files. Ask before retaining local artifacts. Report cleanup and unrun checks.
+Keep durable evidence in the authorized PR. Automatically delete only disposable files created by this task under `.cache/<task-id>/`. Preserve developer-supplied and pre-existing material unless the developer explicitly requests its deletion, even when it is stored in that directory. Ask before retaining task-created disposable files. Report cleanup and unrun checks.
