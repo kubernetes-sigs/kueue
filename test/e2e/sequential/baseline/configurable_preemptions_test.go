@@ -168,14 +168,7 @@ var _ = ginkgo.Describe("Configurable Preemption", ginkgo.Label("feature:configu
 				Limit(1).
 				WindowSeconds(300).
 				Obj()
-			behavioral.MustCreate(ctx, k8sClient, preemptionLimit)
-
-			gomega.Eventually(func(g gomega.Gomega) {
-				var got kueuealpha.PreemptionLimit
-				g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(preemptionLimit), &got)).To(gomega.Succeed())
-				g.Expect(got.Status.Window).NotTo(gomega.BeNil())
-				g.Expect(got.Status.Window.LastUpdateTime.IsZero()).To(gomega.BeFalse())
-			}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
+			behavioral.CreatePreemptionLimitAndWaitForSync(ctx, k8sClient, preemptionLimit)
 		})
 
 		ginkgo.AfterEach(func() {
