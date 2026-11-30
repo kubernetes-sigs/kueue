@@ -60,6 +60,7 @@ import (
 	utilstatefulset "sigs.k8s.io/kueue/pkg/util/statefulset"
 	"sigs.k8s.io/kueue/pkg/util/waitforpodsready"
 	"sigs.k8s.io/kueue/pkg/workload"
+	workloadcreate "sigs.k8s.io/kueue/pkg/workload/create"
 )
 
 const (
@@ -479,14 +480,10 @@ func (r *Reconciler) createPrebuiltWorkload(ctx context.Context, sts *appsv1.Sta
 		return err
 	}
 
-	if err := r.client.Create(ctx, createdWorkload); err != nil {
-		return client.IgnoreAlreadyExists(err)
+	created, err := workloadcreate.Create(ctx, r.client, r.record, sts, createdWorkload)
+	if err != nil || !created {
+		return err
 	}
-	r.record.Eventf(
-		sts, nil, corev1.EventTypeNormal, jobframework.ReasonCreatedWorkload,
-		"CreatedWorkload",
-		"Created Workload: %v", workload.Key(createdWorkload),
-	)
 
 	jobframework.RecordWorkloadCreationLatency(ctx, sts, sts.GroupVersionKind().Kind, createdWorkload, r.queues, r.customLabels, r.roleTracker)
 
