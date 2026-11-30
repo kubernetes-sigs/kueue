@@ -113,9 +113,16 @@ Mitigations:
 - Configure [`WaitForPodsReady`](https://github.com/kubernetes-sigs/kueue/tree/main/keps/349-all-or-nothing)
   with a timeout longer than the expected node boot time, so Workloads whose Pods never start are
   evicted and requeued.
-- An opt-in Cluster Autoscaler parameter that keeps `Provisioned=false` until the new nodes are Ready
-  is proposed in [kubernetes/autoscaler#10430](https://github.com/kubernetes/autoscaler/issues/10430).
-  Kueue passes `ProvisioningRequestConfig` parameters through, so no Kueue change is needed to use it.
+- Use [Topology Aware Scheduling](https://github.com/kubernetes-sigs/kueue/tree/main/keps/2724-topology-aware-scheduling#support-for-provisioningrequests)
+  (TAS). With TAS, Kueue reserves quota but does not admit the Workload until the topology
+  assignment succeeds, which needs the new nodes to be available. If the nodes do not arrive, the
+  Workload is still not admitted when `BookingExpired` is set, so Kueue retries with a new
+  ProvisioningRequest. This applies only to Workloads that use TAS.
+
+Changing when Cluster Autoscaler sets `Provisioned=true` is discussed upstream in
+[kubernetes/autoscaler#10430](https://github.com/kubernetes/autoscaler/issues/10430), which proposes
+an opt-in parameter that keeps `Provisioned=false` until the new nodes are Ready. Kueue passes
+`ProvisioningRequestConfig` parameters through, so no Kueue change would be needed to use it.
 
 ## Design Details
 
