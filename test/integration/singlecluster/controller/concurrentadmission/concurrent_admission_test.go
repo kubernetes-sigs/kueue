@@ -17,6 +17,7 @@ limitations under the License.
 package concurrentadmission
 
 import (
+	"context"
 	"fmt"
 	"time"
 
@@ -89,8 +90,7 @@ var _ = ginkgo.Describe("Concurrent Admission", func() {
 		})
 
 		ginkgo.AfterEach(func() {
-			gomega.Expect(behavioral.DeleteWorkloadsInNamespace(ctx, k8sClient, ns)).To(gomega.Succeed())
-			behavioral.ExpectObjectToBeDeleted(ctx, k8sClient, cq, true)
+			deleteClusterQueueAndWorkloads(ctx, k8sClient, cq, ns)
 			behavioral.ExpectObjectToBeDeleted(ctx, k8sClient, lq, true)
 			if additionalFlavor != nil {
 				behavioral.ExpectObjectToBeDeleted(ctx, k8sClient, additionalFlavor, true)
@@ -1442,6 +1442,22 @@ var _ = ginkgo.Describe("Concurrent Admission", func() {
 		})
 	})
 })
+
+func deleteClusterQueueAndWorkloads(ctx context.Context, c client.Client, cq *kueue.ClusterQueue, ns *corev1.Namespace) {
+	ginkgo.GinkgoHelper()
+	gomega.Expect(behavioral.DeleteWorkloadsInNamespace(ctx, c, ns)).To(gomega.Succeed())
+	if cq == nil {
+		return
+	}
+	gomega.Expect(behavioral.DeleteObject(ctx, c, cq)).To(gomega.Succeed())
+
+	remaining := &kueue.ClusterQueue{}
+	gomega.Eventually(func(g gomega.Gomega) {
+		// An in-flight reconcile can create a variant after the first cleanup pass.
+		g.Expect(behavioral.DeleteWorkloadsInNamespace(ctx, c, ns)).To(gomega.Succeed())
+		g.Expect(c.Get(ctx, client.ObjectKeyFromObject(cq), remaining)).To(utiltesting.BeNotFoundError())
+	}, behavioral.MediumTimeout, behavioral.Interval).Should(gomega.Succeed(), behavioral.AssertMsg("ClusterQueue still exists", remaining))
+}
 
 func getVariantByFlavor(list *kueue.WorkloadList, parentName string, flavor string) *kueue.Workload {
 	for i := range list.Items {
