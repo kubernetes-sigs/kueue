@@ -262,8 +262,9 @@ waits for the sync at startup.
 ### Victim selection
 
 In `getTargets`, for the classical strategy and with the gate enabled, each
-attempt keeps a budget per PDB, initialized from `status.disruptionsAllowed`.
-Candidates are still visited in `CandidatesOrdering` order, grouped into runs
+attempt keeps a budget per PDB, starting from the PDB's initial budget:
+`status.disruptionsAllowed`, or zero for a PDB whose status is stale (see
+[Missing data and lookup errors](#missing-data-and-lookup-errors)). Candidates are still visited in `CandidatesOrdering` order, grouped into runs
 that tie on every key up to and including priority:
 
 1. Within a run, a candidate within budget is chosen as today, and the budget
@@ -284,7 +285,7 @@ priority level is always used up before a higher one, as today.
 ones, so that a victim exceeding a PDB is kept only if it is needed.
 
 After fill-back, the scheduler recomputes PDB usage from the final set of
-victims only: starting again from each PDB's `disruptionsAllowed`, it counts
+victims only: starting again from each PDB's initial budget, it counts
 the final victims' Pods per PDB. A victim is reported as exceeding a PDB (see
 [Observability](#observability)) only if that PDB is exceeded by the final set.
 A victim classified over budget during selection may turn out within budget
