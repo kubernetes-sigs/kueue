@@ -550,14 +550,18 @@ func TestPlanImplicitTASUnhealthyNodeWithResidualPodInMixedCQ(t *testing.T) {
 	cache.AddOrUpdateResourceFlavor(log, utiltestingapi.MakeResourceFlavor("non-tas-flavor").
 		NodeLabel("non-tas", "true").Obj())
 	cache.AddOrUpdateTopology(log, utiltestingapi.MakeTopology("topology").Levels(corev1.LabelHostname).Obj())
-	for _, nodeName := range []string{"node-1", "node-2"} {
-		cache.TASCache().SyncNode(testingnode.MakeNode(nodeName).
-			Label("tas", "true").Label(corev1.LabelHostname, nodeName).
-			StatusAllocatable(corev1.ResourceList{
-				corev1.ResourceCPU:  resource.MustParse("4"),
-				corev1.ResourcePods: resource.MustParse("32"),
-			}).Ready().Obj())
-	}
+	cache.TASCache().SyncNode(testingnode.MakeNode("node-1").
+		Label("tas", "true").Label(corev1.LabelHostname, "node-1").
+		StatusAllocatable(corev1.ResourceList{
+			corev1.ResourceCPU:  resource.MustParse("4"),
+			corev1.ResourcePods: resource.MustParse("32"),
+		}).NotReady().Obj())
+	cache.TASCache().SyncNode(testingnode.MakeNode("node-2").
+		Label("tas", "true").Label(corev1.LabelHostname, "node-2").
+		StatusAllocatable(corev1.ResourceList{
+			corev1.ResourceCPU:  resource.MustParse("4"),
+			corev1.ResourcePods: resource.MustParse("32"),
+		}).Ready().Obj())
 	if err := cache.AddClusterQueue(ctx, utiltestingapi.MakeClusterQueue(tasTestCQ).
 		ResourceGroup(
 			*utiltestingapi.MakeFlavorQuotas(tasTestFlavor).Resource(corev1.ResourceCPU, "10").Obj(),

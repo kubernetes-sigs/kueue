@@ -378,10 +378,8 @@ func (c *Cache) AddOrUpdateResourceFlavor(log logr.Logger, rf *kueue.ResourceFla
 	rfName := kueue.ResourceFlavorReference(rf.Name)
 	c.resourceFlavors[rfName] = rf
 	var rebuilt bool
-	if handleTASFlavor(rf) {
+	if features.Enabled(features.TopologyAwareScheduling) {
 		rebuilt = c.tasCache.AddOrUpdateFlavor(rf)
-	} else {
-		c.tasCache.DeleteFlavor(rfName)
 	}
 	activeCQs := c.updateClusterQueues(log)
 	if rebuilt {
@@ -393,8 +391,11 @@ func (c *Cache) AddOrUpdateResourceFlavor(log logr.Logger, rf *kueue.ResourceFla
 func (c *Cache) DeleteResourceFlavor(log logr.Logger, rf *kueue.ResourceFlavor) sets.Set[kueue.ClusterQueueReference] {
 	c.Lock()
 	defer c.Unlock()
-	delete(c.resourceFlavors, kueue.ResourceFlavorReference(rf.Name))
-	c.tasCache.DeleteFlavor(kueue.ResourceFlavorReference(rf.Name))
+	rfName := kueue.ResourceFlavorReference(rf.Name)
+	delete(c.resourceFlavors, rfName)
+	if features.Enabled(features.TopologyAwareScheduling) {
+		c.tasCache.DeleteFlavor(rfName)
+	}
 	return c.updateClusterQueues(log)
 }
 
@@ -1315,10 +1316,6 @@ func (c *Cache) LocalQueueUsage(qObj *kueue.LocalQueue) (*LocalQueueUsageStats, 
 		AdmittedResources:  c.filterLocalQueueUsage(qImpl.admittedUsage, cqImpl.ResourceGroups),
 		AdmittedWorkloads:  qImpl.admittedWorkloads,
 	}, nil
-}
-
-func handleTASFlavor(rf *kueue.ResourceFlavor) bool {
-	return features.Enabled(features.TopologyAwareScheduling) && rf.Spec.TopologyName != nil
 }
 
 func (c *Cache) filterLocalQueueUsage(orig resources.FlavorResourceQuantities, resourceGroups []resourcegroups.ResourceGroup) []kueue.LocalQueueFlavorUsage {

@@ -38,13 +38,11 @@ func (a *Assignment) WorkloadsTopologyRequests(log logr.Logger, wl *workload.Inf
 	tasRequests := make(schdcache.WorkloadTASRequests)
 	for i, podSet := range wl.Obj.Spec.PodSets {
 		psAssignment := a.PodSetAssignmentByName(podSet.Name)
-		if psAssignment == nil {
+		if psAssignment == nil || psAssignment.Status.IsError() {
+			// There is no resource quota assignment for the PodSet - no need to check TAS.
 			continue
 		}
 		if !isTASRequested(&podSet, cq) {
-			if psAssignment.Status.IsError() {
-				continue
-			}
 			// Second pass for an implicit-TAS workload whose ClusterQueue is no
 			// longer TAS-only (for example, after unsetting topologyName on one
 			// or more flavors):
@@ -67,10 +65,6 @@ func (a *Assignment) WorkloadsTopologyRequests(log logr.Logger, wl *workload.Inf
 			default:
 				continue
 			}
-		}
-		if psAssignment.Status.IsError() {
-			// There is no resource quota assignment for the PodSet - no need to check TAS.
-			continue
 		}
 		if psAssignment.Count == 0 {
 			log.V(5).Info("Skipping TAS for count=0 podSet", "podSet", podSet.Name)
