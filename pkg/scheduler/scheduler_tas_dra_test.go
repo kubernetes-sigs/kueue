@@ -1615,7 +1615,6 @@ func TestScheduleForTASDRA(t *testing.T) {
 				features.KueueDRAIntegration:            true,
 				features.KueueDRADeviceFeasibility:      true,
 				features.TASNodeFeasibilityForAllLevels: true,
-				features.TASFailedNodeReplacement:       true,
 			},
 		},
 		"two PodSets in two flavors over the one GPU of a node: stays pending after the recompute": {
