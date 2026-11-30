@@ -566,6 +566,9 @@ var _ = ginkgo.Describe("Topology Aware Scheduling", func() {
 						g.Expect(cond).NotTo(gomega.BeNil())
 						g.Expect(cond.Status).To(gomega.Equal(metav1.ConditionTrue))
 						g.Expect(cond.ObservedGeneration).To(gomega.Equal(updatedGen))
+						g.Expect(slices.ContainsFunc(gotCQ.Status.FlavorsUsage, func(fu kueue.FlavorUsage) bool {
+							return fu.Name == kueue.ResourceFlavorReference(nonTasFlavor.Name)
+						})).To(gomega.BeTrue())
 					}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
 				})
 

@@ -103,6 +103,12 @@ func TestTopologyResourceFlavorHandlerIgnoresNonResourceFlavor(t *testing.T) {
 	}
 }
 
+type resourceFlavorUpdateWatcherFunc func(oldRF, newRF *kueue.ResourceFlavor)
+
+func (f resourceFlavorUpdateWatcherFunc) NotifyResourceFlavorUpdate(oldRF, newRF *kueue.ResourceFlavor) {
+	f(oldRF, newRF)
+}
+
 func TestTopologyReconcilerNotifiedAfterResourceFlavorCacheUpdate(t *testing.T) {
 	now := metav1.NewTime(time.Now().Truncate(time.Second))
 
@@ -138,6 +144,13 @@ func TestTopologyReconcilerNotifiedAfterResourceFlavorCacheUpdate(t *testing.T) 
 
 			topoRec := newTopologyReconciler(cl, qManager, cqCache, tracker)
 			qManager.AddResourceFlavorUpdateWatcher(topoRec)
+			var notified bool
+			qManager.AddResourceFlavorUpdateWatcher(resourceFlavorUpdateWatcherFunc(func(_, _ *kueue.ResourceFlavor) {
+				notified = true
+				if got := cqCache.TASCache().Get(kueue.ResourceFlavorReference(rf.Name)); got != nil {
+					t.Errorf("expected TAS flavor cache entry to be cleared before watcher notification, got %+v", got)
+				}
+			}))
 			rfRec := core.NewResourceFlavorReconciler(cl, qManager, cqCache, tracker)
 
 			if tc.deleteFlavor {
@@ -149,6 +162,10 @@ func TestTopologyReconcilerNotifiedAfterResourceFlavorCacheUpdate(t *testing.T) 
 					ObjectOld: rf.DeepCopy(),
 					ObjectNew: unsetRF,
 				})
+			}
+
+			if !notified {
+				t.Fatal("expected ResourceFlavorUpdateWatcher to be notified")
 			}
 
 			h := &resourceFlavorHandler{}
