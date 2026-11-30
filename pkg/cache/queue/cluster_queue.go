@@ -237,6 +237,7 @@ type clusterQueueOptions struct {
 	fsResWeights      map[corev1.ResourceName]float64
 	enableAdmissionFs bool
 	afsUsageLedger    *queueafs.AfsUsageLedger
+	parentLabels      *parentLabels
 }
 
 func withFSResWeights(weights map[corev1.ResourceName]float64) clusterQueueOption {
@@ -257,6 +258,13 @@ func withAfsUsageLedger(ledger *queueafs.AfsUsageLedger) clusterQueueOption {
 	}
 }
 
+// withParentLabels sets the label values of the ConcurrentAdmission Parents, under which the pending breakdown counts them.
+func withParentLabels(parents *parentLabels) clusterQueueOption {
+	return func(o *clusterQueueOptions) {
+		o.parentLabels = parents
+	}
+}
+
 func newClusterQueue(
 	ctx context.Context,
 	cq *kueue.ClusterQueue,
@@ -264,17 +272,15 @@ func newClusterQueue(
 	wo workload.Ordering,
 	afsConfig *configapi.AdmissionFairSharing,
 	afsUsageLedger *queueafs.AfsUsageLedger,
+	opts ...clusterQueueOption,
 ) (*ClusterQueue, error) {
 	enableAdmissionFs, fsResWeights := afs.ResourceWeights(cq.Spec.AdmissionScope, afsConfig)
-	cqImpl := newClusterQueueImpl(
-		ctx,
-		cl,
-		wo,
-		realClock,
+	opts = append([]clusterQueueOption{
 		withFSResWeights(fsResWeights),
 		withEnableAdmissionFs(enableAdmissionFs),
 		withAfsUsageLedger(afsUsageLedger),
-	)
+	}, opts...)
+	cqImpl := newClusterQueueImpl(ctx, cl, wo, realClock, opts...)
 	err := cqImpl.Update(cq)
 	if err != nil {
 		return nil, err
@@ -306,6 +312,10 @@ func newClusterQueueImpl(ctx context.Context, cl *metrics.CustomLabels, wo workl
 		options.enableAdmissionFs, options.fsResWeights,
 		options.afsUsageLedger,
 	)
+	variantParents := newVariantParentCounts(cl)
+	variantParents.parents = options.parentLabels
+	lqCounts := newLocalQueueCounts(cl)
+	lqCounts.parents = options.parentLabels
 	return &ClusterQueue{
 		workloads: &PendingWorkloads{
 			customLabels:          cl,
@@ -316,9 +326,9 @@ func newClusterQueueImpl(ctx context.Context, cl *metrics.CustomLabels, wo workl
 			pendingResourcesTotal: make(map[corev1.ResourceName]resources.Amount),
 			variantResources:      newVariantPendingResources(),
 			schedulingHashes:      newSchedulingHashCounts(),
-			variantParents:        newVariantParentCounts(cl),
+			variantParents:        variantParents,
 			inflight:              make(map[workload.Reference]*workload.Info),
-			localQueueCounts:      newLocalQueueCounts(cl),
+			localQueueCounts:      lqCounts,
 		},
 		hashToBulkMoveReason:   make(map[workload.EquivalenceHash]QuotaReservedReason),
 		finishedWorkloads:      sets.New[workload.Reference](),
@@ -678,11 +688,16 @@ func (c *ClusterQueue) Pending() (int, int) {
 
 // PendingBreakdown returns LabelValsTrackers for active and inadmissible
 // pending workloads, keyed by workload custom label values.
-// A Parent counts under its labels in parents, which may be nil.
-func (c *ClusterQueue) PendingBreakdown(parents *parentLabels) (*metrics.LabelValsTracker, *metrics.LabelValsTracker) {
+func (c *ClusterQueue) PendingBreakdown() (*metrics.LabelValsTracker, *metrics.LabelValsTracker) {
 	c.rwm.RLock()
 	defer c.rwm.RUnlock()
-	return c.workloads.PendingBreakdown(parents)
+	return c.workloads.PendingBreakdown()
+}
+
+// refreshParent recounts the Parent key in the pending breakdown after its label values changed.
+func (c *ClusterQueue) refreshParent(key workload.Reference) {
+	c.workloads.variantParents.refreshParent(key)
+	c.workloads.localQueueCounts.refreshParent(key)
 }
 
 // hasPendingVariantsOf returns whether the ClusterQueue counts a pending Variant of the Parent key, inflight Variants included.
@@ -701,8 +716,8 @@ func (c *ClusterQueue) PendingInLocalQueue(lqRef utilqueue.LocalQueueReference) 
 // pending workloads in the given LocalQueue, keyed by workload custom label values.
 // It only takes the localQueueCounts lock, so metric reports don't contend on the
 // ClusterQueue-wide lock.
-func (c *ClusterQueue) PendingBreakdownInLocalQueue(lqRef utilqueue.LocalQueueReference, parents *parentLabels) (*metrics.LabelValsTracker, *metrics.LabelValsTracker) {
-	return c.workloads.localQueueCounts.pendingBreakdownInLocalQueue(lqRef, parents)
+func (c *ClusterQueue) PendingBreakdownInLocalQueue(lqRef utilqueue.LocalQueueReference) (*metrics.LabelValsTracker, *metrics.LabelValsTracker) {
+	return c.workloads.localQueueCounts.pendingBreakdownInLocalQueue(lqRef)
 }
 
 // Pop removes the head of the queue and returns it. It returns nil if the

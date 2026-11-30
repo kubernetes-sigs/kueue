@@ -19,6 +19,8 @@ package queue
 import (
 	"context"
 	"fmt"
+	"math/rand/v2"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -562,6 +564,31 @@ func TestPendingWorkloadsMetricsCountParentUnderItsLabels(t *testing.T) {
 	checkMetrics("all Variants deleted", map[string]float64{})
 }
 
+// Without the Parent Workload, the Parent moves to the smallest label set that its pending Variants still carry.
+func TestPendingWorkloadsMetricsUnknownParentAfterDeletingSmallestLabel(t *testing.T) {
+	for _, status := range []string{metrics.PendingStatusActive, metrics.PendingStatusInadmissible} {
+		t.Run(status, func(t *testing.T) {
+			f := newParentLabelsMetricsTest(t)
+			now := time.Now()
+			f.addOrUpdate(f.makeVariant("parent-0", "a", now))
+			f.addOrUpdate(f.makeVariant("parent-1", "b", now.Add(time.Second)))
+			if status == metrics.PendingStatusInadmissible {
+				// The fake client holds no Workloads, so requeue on the ClusterQueue directly and report as the Manager does.
+				cqRef := kueue.ClusterQueueReference(f.cq.Name)
+				cqImpl := f.m.getClusterQueueLockless(cqRef)
+				for range 2 {
+					cqImpl.requeueIfNotPresent(f.log, cqImpl.Pop(), false, RequeueReasonGeneric, "")
+				}
+				reportPendingWorkloads(f.m, cqRef)
+			}
+			f.checkMetrics("two labels", map[string]float64{status + "/a": 1})
+
+			f.m.DeleteWorkload(f.log, workload.NewReference("ns", "parent-0"))
+			f.checkMetrics("after deleting the Variant with the smallest label", map[string]float64{status + "/b": 1})
+		})
+	}
+}
+
 // The queues that count a Parent also refresh its series when all its Variants are inflight.
 func TestPendingWorkloadsMetricsParentWithOnlyInflightVariants(t *testing.T) {
 	f := newParentLabelsMetricsTest(t)
@@ -581,6 +608,166 @@ func TestPendingWorkloadsMetricsParentWithOnlyInflightVariants(t *testing.T) {
 	// Without the Parent Workload, the Parent counts under the label set of its inflight Variant.
 	f.m.DeleteAndForgetWorkload(f.log, workload.NewReference("ns", "parent"))
 	f.checkMetrics("Parent deleted", map[string]float64{"active/a": 1})
+}
+
+// The running count of Parents gives the same pending breakdown as a walk over the Parents, after every step of random sequences of Variant, Parent and queue changes.
+// The reported series also match, so no series of a label set that no Parent counts under any more is left behind.
+func TestPendingBreakdownMatchesWalkOverParents(t *testing.T) {
+	features.SetFeatureGateDuringTest(t, features.ConcurrentAdmission, true)
+	features.SetFeatureGateDuringTest(t, features.CustomMetricLabels, true)
+	features.SetFeatureGateDuringTest(t, features.LocalQueueMetrics, true)
+	teams := []string{"a", "b", "c"}
+	parentNames := []string{"p0", "p1", "p2"}
+	lqNames := []string{"lq0", "lq1"}
+	for seed := range uint64(20) {
+		t.Run(fmt.Sprintf("seed=%d", seed), func(t *testing.T) {
+			t.Cleanup(func() { metrics.InitMetricVectors(nil) })
+			ctx, log := utiltesting.ContextWithLog(t)
+			customLabels := metrics.NewCustomLabels([]config.ControllerMetricsCustomLabel{
+				utiltestingapi.MakeCustomLabel("team").SourceLabelKey("team").SourceKind(config.SourceKindWorkload).TrackedValues(teams...).Obj(),
+			})
+			cqAPI := utiltestingapi.MakeClusterQueue("cq").Obj()
+			builder := utiltesting.NewClientBuilder().WithObjects(utiltesting.MakeNamespace("ns")).
+				WithIndex(&corev1.LimitRange{}, indexer.LimitRangeHasContainerOrPodType, indexer.IndexLimitRangeHasContainerOrPodType)
+			var lqs []*kueue.LocalQueue
+			for _, name := range lqNames {
+				lq := utiltestingapi.MakeLocalQueue(name, "ns").ClusterQueue(cqAPI.Name).Obj()
+				lqs = append(lqs, lq)
+				builder = builder.WithObjects(lq)
+			}
+			m := NewManagerForUnitTests(builder.Build(), nil, WithCustomLabels(customLabels), WithPreemptionExpectations(preemptexpectations.New()))
+			if err := m.AddClusterQueue(ctx, cqAPI); err != nil {
+				t.Fatal(err)
+			}
+			for _, lq := range lqs {
+				if err := m.AddLocalQueue(ctx, lq); err != nil {
+					t.Fatal(err)
+				}
+			}
+			cq := m.getClusterQueueLockless(kueue.ClusterQueueReference(cqAPI.Name))
+			rng := rand.New(rand.NewPCG(seed, 0))
+			pick := func(values []string) string { return values[rng.IntN(len(values))] }
+			now := time.Now()
+
+			for step := range 300 {
+				parent := pick(parentNames)
+				variant := fmt.Sprintf("%s-%d", parent, rng.IntN(3))
+				var op string
+				switch rng.IntN(10) {
+				case 0, 1:
+					// A new request also moves an inadmissible Variant back to the heap.
+					op = "add or update " + variant
+					wl := utiltestingapi.MakeWorkload(variant, "ns").
+						Queue(kueue.LocalQueueName(pick(lqNames))).
+						Label("team", pick(teams)).
+						Creation(now.Add(time.Duration(step)*time.Millisecond)).
+						ControllerReference(kueue.SchemeGroupVersion.WithKind("Workload"), parent, parent+"-uid").
+						Request(corev1.ResourceCPU, strconv.Itoa(1+rng.IntN(2))).
+						Obj()
+					if err := m.AddOrUpdateWorkload(ctx, log, wl); err != nil {
+						t.Fatal(err)
+					}
+				case 2:
+					op = "delete " + variant
+					m.DeleteWorkload(log, workload.NewReference("ns", variant))
+				case 3:
+					op = "pop"
+					if wInfo := cq.Pop(); wInfo != nil {
+						op += " " + wInfo.Obj.Name
+						switch rng.IntN(3) {
+						case 0:
+							op += " and requeue it as inadmissible"
+							cq.requeueIfNotPresent(log, wInfo, false, RequeueReasonGeneric, "")
+						case 1:
+							op += " and requeue it as active"
+							cq.requeueIfNotPresent(log, wInfo, true, RequeueReasonGeneric, "")
+						}
+					}
+				case 4:
+					op = "forget inflight " + variant
+					cq.forgetInflight(workload.NewReference("ns", variant))
+				case 5, 6:
+					team := pick(teams)
+					op = "label Parent " + parent + " with team " + team
+					m.UpdateConcurrentAdmissionParentLabels(utiltestingapi.MakeWorkload(parent, "ns").
+						Queue(kueue.LocalQueueName(pick(lqNames))).
+						Label("team", team).
+						Label(constants.ConcurrentAdmissionParentLabelKey, "true").
+						Obj())
+				case 7:
+					op = "delete Parent " + parent
+					m.DeleteAndForgetWorkload(log, workload.NewReference("ns", parent))
+				case 8:
+					op = "move the inadmissible workloads to the heap"
+					queueInadmissibleWorkloads(ctx, cq, m.client)
+				case 9:
+					// The scheduler moves the active workloads of an equivalence class to inadmissible.
+					op = "move the workloads with the hash of an active workload to inadmissible"
+					cq.rwm.Lock()
+					if active := cq.workloads.active.List(); len(active) > 0 {
+						cq.handleInadmissibleHash(active[0].SchedulingHash, "")
+					}
+					cq.rwm.Unlock()
+				}
+				phase := fmt.Sprintf("step %d, %s", step, op)
+
+				wantActive, wantInadmissible := walkPendingBreakdown(cq, m.parentLabels)
+				gotActive, gotInadmissible := cq.PendingBreakdown()
+				checkBreakdown(t, phase+", ClusterQueue", wantActive, wantInadmissible, gotActive, gotInadmissible)
+				m.Lock()
+				reportPendingWorkloads(m, cq.name)
+				m.Unlock()
+				want := make(map[string]float64)
+				for team, n := range nonZeroCounts(wantActive) {
+					want[metrics.PendingStatusActive+"/"+team] = float64(n)
+				}
+				for team, n := range nonZeroCounts(wantInadmissible) {
+					want[metrics.PendingStatusInadmissible+"/"+team] = float64(n)
+				}
+				got := make(map[string]float64)
+				for _, point := range testingmetrics.CollectFilteredGaugeVec(metrics.PendingWorkloads, map[string]string{"cluster_queue": cqAPI.Name}) {
+					got[point.Labels["status"]+"/"+point.Labels["custom_team"]] = point.Value
+				}
+				if diff := cmp.Diff(want, got); diff != "" {
+					t.Fatalf("[%s] ClusterQueue pending workload series (-want,+got):\n%s", phase, diff)
+				}
+				for _, lq := range lqs {
+					lqRef := utilqueue.Key(lq)
+					wantActive, wantInadmissible := walkPendingBreakdownInLocalQueue(cq, lqRef, m.parentLabels)
+					gotActive, gotInadmissible := cq.PendingBreakdownInLocalQueue(lqRef)
+					checkBreakdown(t, phase+", LocalQueue "+lq.Name, wantActive, wantInadmissible, gotActive, gotInadmissible)
+				}
+			}
+		})
+	}
+}
+
+// walkPendingBreakdown computes the pending breakdown of cq by walking every Parent with pending Variants.
+func walkPendingBreakdown(cq *ClusterQueue, parents *parentLabels) (*metrics.LabelValsTracker, *metrics.LabelValsTracker) {
+	cq.rwm.RLock()
+	defer cq.rwm.RUnlock()
+	p, vp := cq.workloads, cq.workloads.variantParents
+	active, inadmissible := p.pendingActive(), p.pendingInadmissible()
+	subtractVariantExcess(active, inadmissible, vp.activeLabels, vp.inadmissibleLabels, vp.inflightLabels, parents)
+	return active, inadmissible
+}
+
+// walkPendingBreakdownInLocalQueue computes the pending breakdown of the LocalQueue lqRef by walking every Parent with pending Variants.
+func walkPendingBreakdownInLocalQueue(cq *ClusterQueue, lqRef utilqueue.LocalQueueReference, parents *parentLabels) (*metrics.LabelValsTracker, *metrics.LabelValsTracker) {
+	c := cq.workloads.localQueueCounts
+	active, inadmissible := metrics.Copy(c.active[lqRef]), metrics.Copy(c.inadmissible[lqRef])
+	subtractVariantExcess(active, inadmissible, c.activeVariantLabels[lqRef], c.inadmissibleVariantLabels[lqRef], nil, parents)
+	return active, inadmissible
+}
+
+func checkBreakdown(t *testing.T, phase string, wantActive, wantInadmissible, gotActive, gotInadmissible *metrics.LabelValsTracker) {
+	t.Helper()
+	if diff := cmp.Diff(nonZeroCounts(wantActive), nonZeroCounts(gotActive)); diff != "" {
+		t.Fatalf("[%s] active breakdown (-walk,+running):\n%s", phase, diff)
+	}
+	if diff := cmp.Diff(nonZeroCounts(wantInadmissible), nonZeroCounts(gotInadmissible)); diff != "" {
+		t.Fatalf("[%s] inadmissible breakdown (-walk,+running):\n%s", phase, diff)
+	}
 }
 
 // BenchmarkPendingBreakdown measures one read of the labelled pending counts of a ClusterQueue and of its LocalQueue.
@@ -643,23 +830,23 @@ func BenchmarkPendingBreakdown(b *testing.B) {
 				if variants {
 					wantActive = parents
 				}
-				if active, _ := cqImpl.PendingBreakdown(m.parentLabels); active.Total() != wantActive {
+				if active, _ := cqImpl.PendingBreakdown(); active.Total() != wantActive {
 					b.Fatalf("ClusterQueue counts %d active pending workloads, want %d", active.Total(), wantActive)
 				}
-				if active, _ := cqImpl.PendingBreakdownInLocalQueue(lqRef, m.parentLabels); active.Total() != wantActive {
+				if active, _ := cqImpl.PendingBreakdownInLocalQueue(lqRef); active.Total() != wantActive {
 					b.Fatalf("LocalQueue counts %d active pending workloads, want %d", active.Total(), wantActive)
 				}
 
 				b.Run("ClusterQueue", func(b *testing.B) {
 					b.ReportAllocs()
 					for b.Loop() {
-						cqImpl.PendingBreakdown(m.parentLabels)
+						cqImpl.PendingBreakdown()
 					}
 				})
 				b.Run("LocalQueue", func(b *testing.B) {
 					b.ReportAllocs()
 					for b.Loop() {
-						cqImpl.PendingBreakdownInLocalQueue(lqRef, m.parentLabels)
+						cqImpl.PendingBreakdownInLocalQueue(lqRef)
 					}
 				})
 			})
