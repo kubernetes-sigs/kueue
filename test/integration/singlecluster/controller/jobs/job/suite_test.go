@@ -63,7 +63,11 @@ func TestAPIs(t *testing.T) {
 }
 
 var _ = ginkgo.BeforeSuite(func() {
-	fwk = &framework.Framework{}
+	fwk = &framework.Framework{
+		// Lets the ElasticJobUngater watch ProvisioningRequests when
+		// ElasticJobsViaWorkloadSlicesForProvisioningRequests is enabled.
+		DepCRDPaths: []string{behavioral.AutoscalerCrds},
+	}
 	cfg = fwk.Init()
 	ctx, k8sClient = fwk.SetupClient(cfg)
 })
@@ -173,6 +177,8 @@ func managerAndControllersSetup(
 		if features.Enabled(features.ElasticJobsViaWorkloadSlices) {
 			failedCtrl, err = elasticjobs.SetupWithManager(mgr, configuration, nil, customLabels)
 			gomega.Expect(err).ToNot(gomega.HaveOccurred(), "ElasticJobUngater controller", failedCtrl)
+			failedCtrl, err = elasticjobs.SetupProvisioningRequestDetacher(mgr, configuration, nil)
+			gomega.Expect(err).ToNot(gomega.HaveOccurred(), "ElasticJobProvisioningRequestDetacher controller", failedCtrl)
 		}
 
 		if enableScheduler {

@@ -56,6 +56,7 @@ import (
 	"sigs.k8s.io/kueue/pkg/util/api"
 	equalityutil "sigs.k8s.io/kueue/pkg/util/equality"
 	utillogging "sigs.k8s.io/kueue/pkg/util/logging"
+	"sigs.k8s.io/kueue/pkg/util/provreq"
 	"sigs.k8s.io/kueue/pkg/util/roletracker"
 	"sigs.k8s.io/kueue/pkg/util/slices"
 	utilstrings "sigs.k8s.io/kueue/pkg/util/strings"
@@ -366,7 +367,7 @@ func nextProvisioningRequestAttempt(
 		}
 		return attempt, true
 	}
-	if (isFailed(req) || (isBookingExpired(req) && !workload.IsAdmitted(wl))) &&
+	if (provreq.IsFailed(req) || (provreq.IsBookingExpired(req) && !workload.IsAdmitted(wl))) &&
 		// if the workload is Admitted we don't want to retry on BookingExpired
 		ac != nil && ac.State == kueue.CheckStatePending {
 		// if the workload is in Retry/Rejected state we don't create another ProvReq
@@ -805,14 +806,17 @@ func (c *Controller) syncCheckStates(
 				log.V(4).Info("Synchronizing admission check state based on provisioning request",
 					"admissionCheck", klog.KRef("", string(check)),
 					"provisioningRequest", klog.KObj(pr),
-					"failed", isFailed(pr),
-					"provisioned", isProvisioned(pr),
-					"accepted", isAccepted(pr),
-					"bookingExpired", isBookingExpired(pr),
-					"capacityRevoked", isCapacityRevoked(pr))
+					"failed", provreq.IsFailed(pr),
+					"provisioned", provreq.IsProvisioned(pr),
+					"accepted", provreq.IsAccepted(pr),
+					"bookingExpired", provreq.IsBookingExpired(pr),
+					"capacityRevoked", provreq.IsCapacityRevoked(pr))
 				backoffLimitCount := *prc.Spec.RetryStrategy.BackoffLimitCount
+				// Which terminal cases act here is mirrored by provreq.HandlesTerminalRequest,
+				// which the elastic job ProvisioningRequest detacher relies on to detach pods
+				// from the requests this switch leaves alone. Keep the two in step.
 				switch {
-				case isFailed(pr):
+				case provreq.IsFailed(pr):
 					if attempt := getAttempt(log, pr, wl.Name, check); attempt <= backoffLimitCount {
 						// it is going to be retried
 						message := fmt.Sprintf("Retrying after failure: %s", apimeta.FindStatusCondition(pr.Status.Conditions, autoscaling.Failed).Message)
@@ -827,7 +831,7 @@ func (c *Controller) syncCheckStates(
 						checkState.State = kueue.CheckStateRejected
 						checkState.Message = apimeta.FindStatusCondition(pr.Status.Conditions, autoscaling.Failed).Message
 					}
-				case isCapacityRevoked(pr):
+				case provreq.IsCapacityRevoked(pr):
 					if workload.IsActive(wl) && !workloadfinish.IsFinished(wl) {
 						// We mark the admission check as rejected to trigger workload deactivation.
 						// This is needed to prevent replacement pods being stuck in the pending phase indefinitely
@@ -835,7 +839,7 @@ func (c *Controller) syncCheckStates(
 						updated = updateCheckState(&checkState, kueue.CheckStateRejected) || updated
 						updated = updateCheckMessage(&checkState, apimeta.FindStatusCondition(pr.Status.Conditions, autoscaling.CapacityRevoked).Message) || updated
 					}
-				case isBookingExpired(pr):
+				case provreq.IsBookingExpired(pr):
 					if !workload.IsAdmitted(wl) {
 						if attempt := getAttempt(log, pr, wl.Name, check); attempt <= backoffLimitCount {
 							// it is going to be retried
@@ -851,7 +855,7 @@ func (c *Controller) syncCheckStates(
 							checkState.Message = apimeta.FindStatusCondition(pr.Status.Conditions, autoscaling.BookingExpired).Message
 						}
 					}
-				case isProvisioned(pr):
+				case provreq.IsProvisioned(pr):
 					if updateCheckState(&checkState, kueue.CheckStateReady) {
 						updated = true
 						// add the pod podSetUpdates
@@ -860,7 +864,7 @@ func (c *Controller) syncCheckStates(
 						// to change to the "successfully provisioned" message after provisioning
 						updateCheckMessage(&checkState, apimeta.FindStatusCondition(pr.Status.Conditions, autoscaling.Provisioned).Message)
 					}
-				case isAccepted(pr):
+				case provreq.IsAccepted(pr):
 					if provisionedCond := apimeta.FindStatusCondition(pr.Status.Conditions, autoscaling.Provisioned); provisionedCond != nil {
 						// propagate the ETA update from the provisioning request into the workload
 						updated = updateCheckMessage(&checkState, provisionedCond.Message) || updated

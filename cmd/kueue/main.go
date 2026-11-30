@@ -82,6 +82,7 @@ import (
 	"sigs.k8s.io/kueue/pkg/util/expectations"
 	"sigs.k8s.io/kueue/pkg/util/kubeversion"
 	utillogging "sigs.k8s.io/kueue/pkg/util/logging"
+	"sigs.k8s.io/kueue/pkg/util/provreq"
 	"sigs.k8s.io/kueue/pkg/util/roletracker"
 	"sigs.k8s.io/kueue/pkg/util/tlsconfig"
 	"sigs.k8s.io/kueue/pkg/util/useragent"
@@ -510,7 +511,7 @@ func setupIndexes(
 	}
 
 	// setup provision admission check controller indexes
-	if err := provisioning.ServerSupportsProvisioningRequest(mgr); err != nil {
+	if err := provreq.ServerSupportsProvisioningRequest(mgr); err != nil {
 		setupLog.Error(
 			err,
 			"Skipping admission check controller setup: Provisioning Requests not supported (Possible cause: missing or unsupported cluster-autoscaler)",
@@ -572,7 +573,7 @@ func setupControllers(
 	}
 
 	// setup provision admission check controller
-	if err := provisioning.ServerSupportsProvisioningRequest(mgr); err != nil {
+	if err := provreq.ServerSupportsProvisioningRequest(mgr); err != nil {
 		setupLog.Info(
 			"Skipping provisioning controller setup: Provisioning Requests not supported (Possible cause: missing or unsupported cluster-autoscaler)",
 		)
@@ -641,6 +642,9 @@ func setupControllers(
 
 	if features.Enabled(features.ElasticJobsViaWorkloadSlices) {
 		if failedCtrl, err := elasticjobs.SetupWithManager(mgr, cfg, opts.RoleTracker, opts.CustomLabels); err != nil {
+			return fmt.Errorf("could not setup %s controller: %w", failedCtrl, err)
+		}
+		if failedCtrl, err := elasticjobs.SetupProvisioningRequestDetacher(mgr, cfg, opts.RoleTracker); err != nil {
 			return fmt.Errorf("could not setup %s controller: %w", failedCtrl, err)
 		}
 	}
