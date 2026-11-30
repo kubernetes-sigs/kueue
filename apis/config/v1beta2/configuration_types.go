@@ -76,6 +76,8 @@ type Configuration struct {
 	// scheduling semantics for Jobs, by ensuring all pods are ready (running
 	// and passing the readiness probe) within the specified time. If the timeout
 	// is exceeded, then the workload is evicted.
+	// Defaults to empty, which enables it with the defaults of each field.
+	// Enabling the DisableWaitForPodsReady feature gate disables it.
 	WaitForPodsReady *WaitForPodsReady `json:"waitForPodsReady,omitempty"`
 
 	// ClientConnection provides additional configuration options for Kubernetes
@@ -304,7 +306,8 @@ type ControllerConfigurationSpec struct {
 type WaitForPodsReady struct {
 	// Timeout defines the time for an admitted workload to reach the
 	// PodsReady=true condition. When the timeout is exceeded, the workload
-	// evicted and requeued in the same cluster queue.
+	// is evicted and requeued in the same cluster queue.
+	// Defaults to 30 minutes.
 	Timeout metav1.Duration `json:"timeout"`
 
 	// BlockAdmission when true, Kueue blocks admission of all workloads across
