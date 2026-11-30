@@ -1,0 +1,32 @@
+title: Staged WaitForPodsReady for JobSet DependsOn
+kep-number: 6796
+authors:
+  - "@zxqlxy"
+status: provisional
+creation-date: 2026-11-24
+reviewers:
+  - "@mimowo"
+  - "@tenzen-y"
+  - "@kannon92"
+approvers:
+  - "@mimowo"
+  - "@tenzen-y"
+
+see-also:
+  - "/keps/349-all-or-nothing"
+  - "/keps/1282-pods-ready-requeue-strategy"
+  - "/keps/4803-workload-level-wait-for-pods-ready"
+  - "/keps/13502-unscheduled-pods-timeout"
+
+stage: alpha
+
+latest-milestone: "v0.21"
+
+milestone:
+  alpha: "v0.21"
+
+feature-gates:
+  - name: WaitForPodsReadyStagedStartup
+disable-supported: true
+
+metrics: []
