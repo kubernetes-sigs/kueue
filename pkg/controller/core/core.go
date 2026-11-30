@@ -46,6 +46,8 @@ const (
 	updateChBuffer = 10
 )
 
+var realClock = clock.RealClock{}
+
 // SetupControllersOpts holds optional dependencies for SetupControllers.
 type SetupControllersOpts struct {
 	RoleTracker            *roletracker.RoleTracker
