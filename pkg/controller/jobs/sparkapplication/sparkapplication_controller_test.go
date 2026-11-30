@@ -17,6 +17,7 @@ limitations under the License.
 package sparkapplication
 
 import (
+	"context"
 	"fmt"
 	"maps"
 	"slices"
@@ -564,6 +565,20 @@ func TestPodSetsExecutorCount(t *testing.T) {
 			pods: slices.Concat(
 				executorPods(corev1.PodRunning, 1, 2),
 				executorPods(corev1.PodPending, 4),
+			),
+			wantCount: 4,
+		},
+		"elastic, two failed executors, two ready and one pending replacement: initial executors": {
+			sparkApp: dynamicSparkApp.Clone().
+				DynamicAllocation(&sparkappv1beta2.DynamicAllocation{Enabled: true, InitialExecutors: new(int32(4)), MaxExecutors: new(int32(10))}).
+				AppState(sparkappv1beta2.ApplicationStateRunning).
+				Annotation(maxExecutorIDAnnotation, "5").
+				Annotation(maxExecutorIDSubmissionAnnotation, "sub-1").
+				Annotation(failedExecutorIDsAnnotation, "1,2").
+				Obj(),
+			pods: slices.Concat(
+				readyExecutorPods(3, 4),
+				executorPods(corev1.PodPending, 5),
 			),
 			wantCount: 4,
 		},
@@ -2830,5 +2845,60 @@ func TestFailedExecutorIDsAcrossResubmission(t *testing.T) {
 	}
 	if count != 3 {
 		t.Errorf("numExecutors() = %d, want 3", count)
+	}
+}
+
+func TestExecutorCountReadsPodsOnce(t *testing.T) {
+	features.SetFeatureGateDuringTest(t, features.ElasticJobsViaWorkloadSlicesForSparkApplication, true)
+	ctx, _ := utiltesting.ContextWithLog(t)
+	app := sparkapplicationtesting.MakeSparkApplication("sparkapp", "ns").
+		Annotation(workloadslicing.EnabledAnnotationKey, workloadslicing.EnabledAnnotationValue).
+		ExecutorInstances(2).
+		SubmissionID("sub-1").
+		DynamicAllocation(&sparkappv1beta2.DynamicAllocation{Enabled: true, InitialExecutors: new(int32(4)), MaxExecutors: new(int32(10))}).
+		AppState(sparkappv1beta2.ApplicationStateRunning).
+		Obj()
+	base := testingpod.MakePod("", "ns").
+		Label(sparkcommon.LabelSparkAppName, "sparkapp").
+		Label(sparkcommon.LabelSparkRole, sparkcommon.SparkRoleExecutor).
+		Label(sparkcommon.LabelSubmissionID, "sub-1")
+	mk := func(id int, phase corev1.PodPhase, ready bool) corev1.Pod {
+		p := *base.Clone().Name(fmt.Sprintf("exec-%d", id)).
+			Label(sparkcommon.LabelSparkExecutorID, strconv.Itoa(id)).StatusPhase(phase).Obj()
+		if ready {
+			p.Status.Conditions = []corev1.PodCondition{{Type: corev1.PodReady, Status: corev1.ConditionTrue}}
+		}
+		return p
+	}
+	pods := []corev1.Pod{mk(1, corev1.PodRunning, true), mk(2, corev1.PodRunning, true), mk(3, corev1.PodRunning, true), mk(4, corev1.PodFailed, false)}
+	lists := 0
+	var cl client.Client
+	cl = utiltesting.NewClientBuilder().WithLists(&corev1.PodList{Items: pods}).WithInterceptorFuncs(interceptor.Funcs{
+		List: func(ctx context.Context, c client.WithWatch, list client.ObjectList, opts ...client.ListOption) error {
+			if _, ok := list.(*corev1.PodList); ok {
+				lists++
+				if lists > 1 {
+					p := mk(5, corev1.PodPending, false)
+					if err := c.Create(ctx, &p); err != nil {
+						return err
+					}
+				}
+			}
+			return c.List(ctx, list, opts...)
+		},
+	}).Build()
+	got, err := (*SparkApplication)(app).PodSets(ctx, cl)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The release decision uses one pod snapshot. A pod that appears after it is
+	// not part of the decision, and a second list would see it and could mix
+	// snapshots. Without a pending executor in the snapshot, the count follows
+	// the three ready executors.
+	if lists != 1 {
+		t.Errorf("executor pods listed %d times, want 1", lists)
+	}
+	if got[1].Count != 3 {
+		t.Errorf("executor PodSet Count = %d, want 3", got[1].Count)
 	}
 }

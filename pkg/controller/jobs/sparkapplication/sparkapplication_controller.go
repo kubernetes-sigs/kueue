@@ -521,7 +521,7 @@ func (j *SparkApplication) numExecutors(ctx context.Context, c client.Client) (i
 	if c == nil || !j.driverStarted() {
 		return initialTarget, nil
 	}
-	count, maxID, failedIDs, err := j.countExecutorPods(ctx, c)
+	count, ready, maxID, failedIDs, err := j.countExecutorPods(ctx, c)
 	if err != nil {
 		return 0, err
 	}
@@ -548,11 +548,7 @@ func (j *SparkApplication) numExecutors(ctx context.Context, c client.Client) (i
 		// quota for good: the driver can lower its target after the failure, and
 		// then creates no replacement. Once every remaining executor is ready and
 		// none is pending, nothing is starting, so the count follows the executors.
-		unreplaced, err := j.unreplacedFailure(ctx, c, da, count, failedIDs)
-		if err != nil {
-			return 0, err
-		}
-		if !unreplaced {
+		if !j.unreplacedFailure(da, count, ready, failedIDs) {
 			return initialTarget, nil
 		}
 	}
@@ -586,17 +582,20 @@ func (j *SparkApplication) numExecutors(ctx context.Context, c client.Client) (i
 // pending, so a replacement the driver has requested but not yet created can
 // briefly lose the hold. The count then follows the executors, and the
 // replacement scales it back up as a new executor.
-func (j *SparkApplication) countExecutorPods(ctx context.Context, c client.Client) (int32, int, sets.Set[int], error) {
+func (j *SparkApplication) countExecutorPods(ctx context.Context, c client.Client) (int32, int, int, sets.Set[int], error) {
 	pods, err := j.listExecutorPods(ctx, c)
 	if err != nil {
-		return 0, 0, nil, err
+		return 0, 0, 0, nil, err
 	}
 	var active int32
-	var maxID int
+	var ready, maxID int
 	failedIDs := j.recordedFailedExecutorIDs()
 	for _, pod := range pods.Items {
 		if pod.Status.Phase == corev1.PodPending || pod.Status.Phase == corev1.PodRunning {
 			active++
+		}
+		if pod.Status.Phase == corev1.PodRunning && pod.DeletionTimestamp == nil && podReady(&pod) {
+			ready++
 		}
 		if id, err := strconv.Atoi(pod.Labels[sparkcommon.LabelSparkExecutorID]); err == nil {
 			maxID = max(maxID, id)
@@ -605,22 +604,19 @@ func (j *SparkApplication) countExecutorPods(ctx context.Context, c client.Clien
 			}
 		}
 	}
-	return active, maxID, failedIDs, nil
+	return active, ready, maxID, failedIDs, nil
 }
 
 // unreplacedFailure reports whether a ramp-up failure has no replacement coming:
 // some executor failed, every executor the driver keeps is ready (none pending)
 // and at least one is ready, and the ready and failed executors together make up
-// the starting executors. count is the number of pending and running executors.
-func (j *SparkApplication) unreplacedFailure(ctx context.Context, c client.Client, da sparkv1beta2.DynamicAllocation, count int32, failedIDs sets.Set[int]) (bool, error) {
+// the starting executors. count is the number of pending and running executors
+// and ready the number of ready ones, both from the same pod list as failedIDs.
+func (j *SparkApplication) unreplacedFailure(da sparkv1beta2.DynamicAllocation, count int32, ready int, failedIDs sets.Set[int]) bool {
 	if failedIDs.Len() == 0 || count == 0 {
-		return false, nil
+		return false
 	}
-	ready, err := j.readyExecutors(ctx, c)
-	if err != nil {
-		return false, err
-	}
-	return ready == int(count) && ready+failedIDs.Len() >= int(j.startingExecutors(da)), nil
+	return ready == int(count) && ready+failedIDs.Len() >= int(j.startingExecutors(da))
 }
 
 // recordedMaxExecutorID returns the highest executor ID recorded in
@@ -757,7 +753,7 @@ func (j *SparkApplication) GetCustomAnnotations(ctx context.Context, c client.Cl
 	if !isAnElasticJob(j) || j.Status.SubmissionID == "" {
 		return nil, nil
 	}
-	_, maxID, failedIDs, err := j.countExecutorPods(ctx, c)
+	_, _, maxID, failedIDs, err := j.countExecutorPods(ctx, c)
 	if err != nil {
 		return nil, err
 	}
