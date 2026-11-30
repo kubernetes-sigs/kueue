@@ -101,7 +101,7 @@ When a ResourceFlavor references a Topology:
 - **At least one nodeLabel is required**: The ResourceFlavor must have at least
   one entry in `.spec.nodeLabels`.
 - **Restricted mutability**:
-  - **Kueue v0.21 and later**: `.spec.topologyName` can be unset in place (and
+  - **Kueue v0.22 and later**: `.spec.topologyName` can be unset in place (and
     set again later), while changing it directly from one `Topology` to another
     remains disallowed. To switch a `ResourceFlavor` to a different `Topology`,
     unset `.spec.topologyName` first and then set the new name; if the new
@@ -110,7 +110,7 @@ When a ResourceFlavor references a Topology:
     remain compatible.
   - **Kueue v0.20 and later**: `.spec.nodeLabels` (as long as at least one
     label remains), `.spec.nodeTaints`, and `.spec.tolerations` can be updated
-    in place. In Kueue v0.20 specifically, `.spec.topologyName` remains
+    in place. In Kueue v0.20 and v0.21 specifically, `.spec.topologyName` remains
     immutable once set (clearing or changing it is rejected by the `v1beta2`
     CRD).
   - **Kueue v0.18 and v0.19**: `.spec.nodeLabels`, `.spec.tolerations`, and
@@ -128,7 +128,7 @@ so create the `Topology` before referencing it from a `ResourceFlavor`.
 
 ### Disabling TAS on an existing ResourceFlavor
 
-Starting in Kueue v0.21, you can disable TAS on an existing `ResourceFlavor` in
+Starting in Kueue v0.22, you can disable TAS on an existing `ResourceFlavor` in
 place by unsetting `.spec.topologyName` (as an alternative to blue/green
 `ResourceFlavor` replacement):
 
