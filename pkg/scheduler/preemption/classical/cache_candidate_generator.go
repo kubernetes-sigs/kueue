@@ -42,6 +42,9 @@ type cacheCandidateIterator struct {
 	segments     [numSegments][]*bucket
 	segmentIndex int
 	cmp          schdcache.CandidateOrderComparator
+	// returnedFrom records the bucket of each candidate returned by Next in
+	// the current run, for StillEligible.
+	returnedFrom map[workload.Reference]*bucket
 
 	frsNeedPreemption                 sets.Set[resources.FlavorResource]
 	noCandidateFromOtherQueues        bool
@@ -217,6 +220,10 @@ func (c *cacheCandidateIterator) nextFromSegment(buckets []*bucket, borrow bool)
 	}
 	wl := bestBucket.top()
 	bestBucket.advance()
+	if c.returnedFrom == nil {
+		c.returnedFrom = make(map[workload.Reference]*bucket)
+	}
+	c.returnedFrom[workload.Key(wl.Obj)] = bestBucket
 	return wl, bestVariant, true
 }
 
@@ -249,8 +256,17 @@ func (c *cacheCandidateIterator) advanceToEligible(b *bucket, borrow bool) (pree
 	return Never, false
 }
 
+func (c *cacheCandidateIterator) StillEligible(wl *workload.Info) bool {
+	b, ok := c.returnedFrom[workload.Key(wl.Obj)]
+	if !ok || b.isSameQueue {
+		return true
+	}
+	return !isAnyNodeBelowAncestorWithinNominal(b.cq, b.lca, c.frsNeedPreemption)
+}
+
 func (c *cacheCandidateIterator) Reset() {
 	c.segmentIndex = 0
+	clear(c.returnedFrom)
 	for _, seg := range c.segments {
 		for _, b := range seg {
 			b.reset()

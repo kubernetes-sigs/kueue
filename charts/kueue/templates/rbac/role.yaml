@@ -403,6 +403,14 @@ rules:
       - list
       - watch
   - apiGroups:
+      - policy
+    resources:
+      - poddisruptionbudgets
+    verbs:
+      - get
+      - list
+      - watch
+  - apiGroups:
       - ray.io
     resources:
       - rayclusters

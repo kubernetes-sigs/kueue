@@ -29,6 +29,7 @@ import (
 
 	zaplog "go.uber.org/zap"
 	"go.uber.org/zap/zapcore"
+	policyv1 "k8s.io/api/policy/v1"
 	resourceapi "k8s.io/api/resource/v1"
 	schedulingv1 "k8s.io/api/scheduling/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -368,6 +369,13 @@ func runWithOptions(ctx context.Context, args []string, out io.Writer, metricsCe
 		}()
 	}
 
+	if features.Enabled(features.PreemptionRespectsPodDisruptionBudgets) {
+		// Register the PodDisruptionBudget informer before the manager starts, so
+		// that the scheduler never reads it before it is synced (KEP-5273).
+		if _, err := mgr.GetCache().GetInformer(ctx, &policyv1.PodDisruptionBudget{}); err != nil {
+			return fmt.Errorf("unable to set up the PodDisruptionBudget informer: %w", err)
+		}
+	}
 	if err := setupScheduler(mgr, cCache, queues, &cfg, roleTracker, preemptionExpectations, preemptionLimitTracker, customLabels, resourceFormatter); err != nil {
 		return fmt.Errorf("could not setup scheduler: %w", err)
 	}

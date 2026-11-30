@@ -41,10 +41,16 @@ type CandidateIterator interface {
 	NoCandidateForHierarchicalReclaim() bool
 	Reset()
 	Next(borrow bool) (*workload.Info, string)
+	// StillEligible reports whether a candidate that Next returned earlier in
+	// the current run could still be preempted, given the workloads removed
+	// from the snapshot since. Its ClusterQueue, or a cohort between it and the
+	// lowest common ancestor, may have come back within nominal quota.
+	StillEligible(wl *workload.Info) bool
 }
 
 type candidateIterator struct {
 	candidates                        []*candidateElem
+	candidatesByKey                   map[workload.Reference]*candidateElem
 	runIndex                          int
 	frsNeedPreemption                 sets.Set[resources.FlavorResource]
 	snapshot                          *schdcache.Snapshot
@@ -138,11 +144,16 @@ func newCandidateIterator(
 	allCandidates = append(allCandidates, nonEvictedHierarchicalReclaimCandidates...)
 	allCandidates = append(allCandidates, nonEvictedSTCandidates...)
 	allCandidates = append(allCandidates, nonEvictedSameQueueCandidates...)
+	candidatesByKey := make(map[workload.Reference]*candidateElem, len(allCandidates))
+	for _, candidate := range allCandidates {
+		candidatesByKey[workload.Key(candidate.wl.Obj)] = candidate
+	}
 	return &candidateIterator{
 		runIndex:                          0,
 		frsNeedPreemption:                 frsNeedPreemption,
 		snapshot:                          snapshot,
 		candidates:                        allCandidates,
+		candidatesByKey:                   candidatesByKey,
 		noCandidateFromOtherQueues:        len(hierarchyCandidates) == 0 && len(priorityCandidates) == 0,
 		noCandidateForHierarchicalReclaim: len(hierarchyCandidates) == 0,
 		hierarchicalReclaimCtx:            hierarchicalReclaimCtx,
@@ -176,6 +187,15 @@ func (c *candidateIterator) candidateIsValid(candidate *candidateElem, borrow bo
 	cq := c.snapshot.ClusterQueue(candidate.wl.ClusterQueue)
 	// The candidate cannot be preempted once its ClusterQueue, or a cohort
 	// between it and the lca, is back within its nominal quota.
+	return !isAnyNodeBelowAncestorWithinNominal(cq, candidate.lca, c.frsNeedPreemption)
+}
+
+func (c *candidateIterator) StillEligible(wl *workload.Info) bool {
+	candidate, ok := c.candidatesByKey[workload.Key(wl.Obj)]
+	if !ok || c.hierarchicalReclaimCtx.Cq.Name == candidate.wl.ClusterQueue {
+		return true
+	}
+	cq := c.snapshot.ClusterQueue(candidate.wl.ClusterQueue)
 	return !isAnyNodeBelowAncestorWithinNominal(cq, candidate.lca, c.frsNeedPreemption)
 }
 
