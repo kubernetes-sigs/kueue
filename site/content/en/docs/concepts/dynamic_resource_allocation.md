@@ -90,13 +90,24 @@ The extended resource path additionally requires the Kubernetes
 
 ## Path separation
 
-The two paths are independent:
+The two paths find the quota key differently:
 - **ResourceClaimTemplate path**: uses `deviceClassMappings` configuration.
 - **Extended resource path**: uses auto-discovery from `DeviceClass` objects.
 
-Do not configure the same `DeviceClass` in both paths for the same workload.
-If overlap occurs, Kueue merges the resources using the `deviceClassMappings`
-logical name as the quota key, which may result in incorrect quota accounting.
+A `DeviceClass` can be used by both paths. When a `deviceClassMappings` entry
+covers the class, Kueue charges the containers' extended resource requests to
+the mapping's logical name, as it does for `ResourceClaimTemplate` requests.
+For example, suppose a mapping named `example.com/accelerator` covers the
+`gpu.example.com` class, whose `extendedResourceName` is `example.com/gpu`.
+A container that requests `example.com/gpu: 1` and a `ResourceClaimTemplate`
+that requests one `gpu.example.com` device each count as 1
+`example.com/accelerator` per Pod.
+
+If that mapping has `counter` or `capacity` sources, Kueue does not admit a
+workload that requests the extended resource. The message of its
+`QuotaReserved` condition contains `with counters configured` or
+`with capacity sources configured`.
+Request such a class through `ResourceClaimTemplate`s.
 
 ## Excluded DeviceClasses
 
