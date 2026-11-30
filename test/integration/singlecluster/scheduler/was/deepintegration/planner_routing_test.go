@@ -62,6 +62,13 @@ const (
 	mutable       = "mutable"
 )
 
+func effectivePlanner(planner kueue.AssignmentPlannerName) kueue.AssignmentPlannerName {
+	if planner == "" {
+		return kueue.KueueNative
+	}
+	return planner
+}
+
 func matchesWorkloadField(val any, nsName, wlName string) bool {
 	if s, ok := val.(string); ok {
 		return s == nsName+"/"+wlName
@@ -82,7 +89,7 @@ func matchesWorkloadField(val any, nsName, wlName string) bool {
 
 func expectPlannerLog(nsName, wlName string, wantPlanner kueue.AssignmentPlannerName) {
 	ginkgo.GinkgoHelper()
-	want := string(wantPlanner)
+	want := string(effectivePlanner(wantPlanner))
 	gomega.Eventually(func(g gomega.Gomega) {
 		found := false
 		for _, entry := range fwk.ObservedLogs.FilterMessage(usingPlannerLog).All() {
@@ -794,6 +801,8 @@ var _ = ginkgo.Describe("Dynamic per-ClusterQueue Assignment Planner Routing", f
 		var (
 			node   *corev1.Node
 			flavor *kueue.ResourceFlavor
+			cq     *kueue.ClusterQueue
+			lq     *kueue.LocalQueue
 		)
 
 		ginkgo.BeforeEach(func() {
@@ -805,61 +814,20 @@ var _ = ginkgo.Describe("Dynamic per-ClusterQueue Assignment Planner Routing", f
 			_ = fwk.ObservedLogs.TakeAll()
 		})
 
-		ginkgo.It("Should admit a new workload after switching from KueueNative to KubeSchedulerDeepIntegration", func() {
-			cq := createCQ(mutable, kueue.KueueNative, flavor.Name, "2")
-			lq := utiltestingapi.MakeLocalQueue(mutable, ns.Name).ClusterQueue(cq.Name).Obj()
+		setupCQ := func(initialPlanner kueue.AssignmentPlannerName) {
+			cq = createCQ(mutable, initialPlanner, flavor.Name, "2")
+			lq = utiltestingapi.MakeLocalQueue(mutable, ns.Name).ClusterQueue(cq.Name).Obj()
 			behavioral.MustCreate(ctx, k8sClient, lq)
+		}
 
-			wl1 := utiltestingapi.MakeWorkload("wl-before-switch", ns.Name).
-				Queue(kueue.LocalQueueName(lq.Name)).
-				PodSets(*utiltestingapi.MakePodSet("main", 1).
-					RequiredTopologyRequest(corev1.LabelHostname).
-					Request(corev1.ResourceCPU, "1").
-					Obj()).
-				Obj()
-			behavioral.MustCreate(ctx, k8sClient, wl1)
-			expectWorkloadAdmittedOnNode(wl1, kueue.ClusterQueueReference(cq.Name), kueue.ResourceFlavorReference(flavor.Name), node.Name)
-			expectPlannerLog(ns.Name, wl1.Name, kueue.KueueNative)
-
-			_ = fwk.ObservedLogs.TakeAll()
+		switchCQPlanner := func(targetPlanner kueue.AssignmentPlannerName) {
 			gomega.Eventually(func(g gomega.Gomega) {
 				g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(cq), cq)).To(gomega.Succeed())
-				metav1.SetMetaDataAnnotation(&cq.ObjectMeta, kueue.PreferredAssignmentPlannerAnnotation, string(kueue.KubeSchedulerDeepIntegration))
-				g.Expect(k8sClient.Update(ctx, cq)).To(gomega.Succeed())
-			}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
-
-			wl2 := utiltestingapi.MakeWorkload("wl-after-switch", ns.Name).
-				Queue(kueue.LocalQueueName(lq.Name)).
-				PodSets(*utiltestingapi.MakePodSet("main", 1).
-					RequiredTopologyRequest(corev1.LabelHostname).
-					Request(corev1.ResourceCPU, "1").
-					Obj()).
-				Obj()
-			behavioral.MustCreate(ctx, k8sClient, wl2)
-			expectWorkloadAdmittedOnNode(wl2, kueue.ClusterQueueReference(cq.Name), kueue.ResourceFlavorReference(flavor.Name), node.Name)
-			expectPlannerLog(ns.Name, wl2.Name, kueue.KubeSchedulerDeepIntegration)
-		})
-
-		ginkgo.It("Should admit a new workload after switching from KubeSchedulerDeepIntegration to KueueNative", func() {
-			cq := createCQ(mutable, kueue.KubeSchedulerDeepIntegration, flavor.Name, "2")
-			lq := utiltestingapi.MakeLocalQueue(mutable, ns.Name).ClusterQueue(cq.Name).Obj()
-			behavioral.MustCreate(ctx, k8sClient, lq)
-
-			wl1 := utiltestingapi.MakeWorkload("wl-before-switch", ns.Name).
-				Queue(kueue.LocalQueueName(lq.Name)).
-				PodSets(*utiltestingapi.MakePodSet("main", 1).
-					RequiredTopologyRequest(corev1.LabelHostname).
-					Request(corev1.ResourceCPU, "1").
-					Obj()).
-				Obj()
-			behavioral.MustCreate(ctx, k8sClient, wl1)
-			expectWorkloadAdmittedOnNode(wl1, kueue.ClusterQueueReference(cq.Name), kueue.ResourceFlavorReference(flavor.Name), node.Name)
-			expectPlannerLog(ns.Name, wl1.Name, kueue.KubeSchedulerDeepIntegration)
-
-			_ = fwk.ObservedLogs.TakeAll()
-			gomega.Eventually(func(g gomega.Gomega) {
-				g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(cq), cq)).To(gomega.Succeed())
-				metav1.SetMetaDataAnnotation(&cq.ObjectMeta, kueue.PreferredAssignmentPlannerAnnotation, string(kueue.KueueNative))
+				if targetPlanner == "" {
+					delete(cq.Annotations, kueue.PreferredAssignmentPlannerAnnotation)
+				} else {
+					metav1.SetMetaDataAnnotation(&cq.ObjectMeta, kueue.PreferredAssignmentPlannerAnnotation, string(targetPlanner))
+				}
 				g.Expect(k8sClient.Update(ctx, cq)).To(gomega.Succeed())
 			}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
 
@@ -874,92 +842,48 @@ var _ = ginkgo.Describe("Dynamic per-ClusterQueue Assignment Planner Routing", f
 				}
 				g.Expect(found).To(gomega.BeTrue(), "expected log %q with planner=%q", plannerUpdatedLog, want)
 			}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
+		}
 
-			wl2 := utiltestingapi.MakeWorkload("wl-after-switch", ns.Name).
-				Queue(kueue.LocalQueueName(lq.Name)).
-				PodSets(*utiltestingapi.MakePodSet("main", 1).
-					RequiredTopologyRequest(corev1.LabelHostname).
-					Request(corev1.ResourceCPU, "1").
-					Obj()).
-				Obj()
-			behavioral.MustCreate(ctx, k8sClient, wl2)
-			expectWorkloadAdmittedOnNode(wl2, kueue.ClusterQueueReference(cq.Name), kueue.ResourceFlavorReference(flavor.Name), node.Name)
-			expectPlannerLog(ns.Name, wl2.Name, kueue.KueueNative)
-		})
+		ginkgo.DescribeTable("Should admit subsequent workloads on the new planner after switching",
+			func(p1, p2 kueue.AssignmentPlannerName) {
+				setupCQ(p1)
+				_ = fwk.ObservedLogs.TakeAll()
 
-		ginkgo.It("Should admit a new workload after switching from unannotated to KubeSchedulerDeepIntegration", func() {
-			cq := createCQ(mutable, "", flavor.Name, "2")
-			lq := utiltestingapi.MakeLocalQueue(mutable, ns.Name).ClusterQueue(cq.Name).Obj()
-			behavioral.MustCreate(ctx, k8sClient, lq)
+				wl1 := utiltestingapi.MakeWorkload("wl-before-switch", ns.Name).
+					Queue(kueue.LocalQueueName(lq.Name)).
+					PodSets(*utiltestingapi.MakePodSet("main", 1).
+						RequiredTopologyRequest(corev1.LabelHostname).
+						Request(corev1.ResourceCPU, "1").
+						Obj()).
+					Obj()
+				behavioral.MustCreate(ctx, k8sClient, wl1)
+				expectWorkloadAdmittedOnNode(wl1, kueue.ClusterQueueReference(cq.Name), kueue.ResourceFlavorReference(flavor.Name), node.Name)
+				expectPlannerLog(ns.Name, wl1.Name, p1)
 
-			wl1 := utiltestingapi.MakeWorkload("wl-before-switch", ns.Name).
-				Queue(kueue.LocalQueueName(lq.Name)).
-				PodSets(*utiltestingapi.MakePodSet("main", 1).
-					RequiredTopologyRequest(corev1.LabelHostname).
-					Request(corev1.ResourceCPU, "1").
-					Obj()).
-				Obj()
-			behavioral.MustCreate(ctx, k8sClient, wl1)
-			expectWorkloadAdmittedOnNode(wl1, kueue.ClusterQueueReference(cq.Name), kueue.ResourceFlavorReference(flavor.Name), node.Name)
-			expectPlannerLog(ns.Name, wl1.Name, kueue.KueueNative)
+				_ = fwk.ObservedLogs.TakeAll()
+				switchCQPlanner(p2)
 
-			_ = fwk.ObservedLogs.TakeAll()
-			gomega.Eventually(func(g gomega.Gomega) {
-				g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(cq), cq)).To(gomega.Succeed())
-				metav1.SetMetaDataAnnotation(&cq.ObjectMeta, kueue.PreferredAssignmentPlannerAnnotation, string(kueue.KubeSchedulerDeepIntegration))
-				g.Expect(k8sClient.Update(ctx, cq)).To(gomega.Succeed())
-			}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
-
-			wl2 := utiltestingapi.MakeWorkload("wl-after-switch", ns.Name).
-				Queue(kueue.LocalQueueName(lq.Name)).
-				PodSets(*utiltestingapi.MakePodSet("main", 1).
-					RequiredTopologyRequest(corev1.LabelHostname).
-					Request(corev1.ResourceCPU, "1").
-					Obj()).
-				Obj()
-			behavioral.MustCreate(ctx, k8sClient, wl2)
-			expectWorkloadAdmittedOnNode(wl2, kueue.ClusterQueueReference(cq.Name), kueue.ResourceFlavorReference(flavor.Name), node.Name)
-			expectPlannerLog(ns.Name, wl2.Name, kueue.KubeSchedulerDeepIntegration)
-		})
-
-		ginkgo.It("Should admit a new workload after switching from KubeSchedulerDeepIntegration to unannotated", func() {
-			cq := createCQ(mutable, kueue.KubeSchedulerDeepIntegration, flavor.Name, "2")
-			lq := utiltestingapi.MakeLocalQueue(mutable, ns.Name).ClusterQueue(cq.Name).Obj()
-			behavioral.MustCreate(ctx, k8sClient, lq)
-
-			wl1 := utiltestingapi.MakeWorkload("wl-before-switch", ns.Name).
-				Queue(kueue.LocalQueueName(lq.Name)).
-				PodSets(*utiltestingapi.MakePodSet("main", 1).
-					RequiredTopologyRequest(corev1.LabelHostname).
-					Request(corev1.ResourceCPU, "1").
-					Obj()).
-				Obj()
-			behavioral.MustCreate(ctx, k8sClient, wl1)
-			expectWorkloadAdmittedOnNode(wl1, kueue.ClusterQueueReference(cq.Name), kueue.ResourceFlavorReference(flavor.Name), node.Name)
-			expectPlannerLog(ns.Name, wl1.Name, kueue.KubeSchedulerDeepIntegration)
-
-			_ = fwk.ObservedLogs.TakeAll()
-			gomega.Eventually(func(g gomega.Gomega) {
-				g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(cq), cq)).To(gomega.Succeed())
-				delete(cq.Annotations, kueue.PreferredAssignmentPlannerAnnotation)
-				g.Expect(k8sClient.Update(ctx, cq)).To(gomega.Succeed())
-			}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
-
-			wl2 := utiltestingapi.MakeWorkload("wl-after-switch", ns.Name).
-				Queue(kueue.LocalQueueName(lq.Name)).
-				PodSets(*utiltestingapi.MakePodSet("main", 1).
-					RequiredTopologyRequest(corev1.LabelHostname).
-					Request(corev1.ResourceCPU, "1").
-					Obj()).
-				Obj()
-			behavioral.MustCreate(ctx, k8sClient, wl2)
-			expectWorkloadAdmittedOnNode(wl2, kueue.ClusterQueueReference(cq.Name), kueue.ResourceFlavorReference(flavor.Name), node.Name)
-			expectPlannerLog(ns.Name, wl2.Name, p2)
-		},
+				wl2 := utiltestingapi.MakeWorkload("wl-after-switch", ns.Name).
+					Queue(kueue.LocalQueueName(lq.Name)).
+					PodSets(*utiltestingapi.MakePodSet("main", 1).
+						RequiredTopologyRequest(corev1.LabelHostname).
+						Request(corev1.ResourceCPU, "1").
+						Obj()).
+					Obj()
+				behavioral.MustCreate(ctx, k8sClient, wl2)
+				expectWorkloadAdmittedOnNode(wl2, kueue.ClusterQueueReference(cq.Name), kueue.ResourceFlavorReference(flavor.Name), node.Name)
+				expectPlannerLog(ns.Name, wl2.Name, p2)
+			},
 			ginkgo.Entry("KueueNative -> KubeSchedulerDeepIntegration", kueue.KueueNative, kueue.KubeSchedulerDeepIntegration),
 			ginkgo.Entry("KubeSchedulerDeepIntegration -> KueueNative", kueue.KubeSchedulerDeepIntegration, kueue.KueueNative),
 			ginkgo.Entry("unannotated (default KueueNative) -> KubeSchedulerDeepIntegration", kueue.AssignmentPlannerName(""), kueue.KubeSchedulerDeepIntegration),
 			ginkgo.Entry("KubeSchedulerDeepIntegration -> unannotated (default KueueNative)", kueue.KubeSchedulerDeepIntegration, kueue.AssignmentPlannerName("")),
+			ginkgo.Entry("KueueNative -> KubeSchedulerShallowIntegration", kueue.KueueNative, kueue.KubeSchedulerShallowIntegration),
+			ginkgo.Entry("KubeSchedulerShallowIntegration -> KueueNative", kueue.KubeSchedulerShallowIntegration, kueue.KueueNative),
+			ginkgo.Entry("unannotated (default KueueNative) -> KubeSchedulerShallowIntegration", kueue.AssignmentPlannerName(""), kueue.KubeSchedulerShallowIntegration),
+			ginkgo.Entry("KubeSchedulerShallowIntegration -> unannotated (default KueueNative)", kueue.KubeSchedulerShallowIntegration, kueue.AssignmentPlannerName("")),
+			ginkgo.Entry("KubeSchedulerShallowIntegration -> KubeSchedulerDeepIntegration", kueue.KubeSchedulerShallowIntegration, kueue.KubeSchedulerDeepIntegration),
+			ginkgo.Entry("KubeSchedulerDeepIntegration -> KubeSchedulerShallowIntegration", kueue.KubeSchedulerDeepIntegration, kueue.KubeSchedulerShallowIntegration),
 		)
 
 		ginkgo.DescribeTable("Should automatically requeue inadmissible workloads onto the new planner after switching",
@@ -984,16 +908,12 @@ var _ = ginkgo.Describe("Dynamic per-ClusterQueue Assignment Planner Routing", f
 					g.Expect(cond).NotTo(gomega.BeNil())
 					g.Expect(cond.Status).To(gomega.Equal(metav1.ConditionFalse))
 				}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
-				expectPlannerLog(ns.Name, wl.Name, kueue.KubeSchedulerDeepIntegration)
+				expectPlannerLog(ns.Name, wl.Name, p1)
 
 				_ = fwk.ObservedLogs.TakeAll()
-				gomega.Eventually(func(g gomega.Gomega) {
-					g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(cq), cq)).To(gomega.Succeed())
-					delete(cq.Annotations, kueue.PreferredAssignmentPlannerAnnotation)
-					g.Expect(k8sClient.Update(ctx, cq)).To(gomega.Succeed())
-				}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
+				switchCQPlanner(p2)
 
-				expectPlannerLog(ns.Name, wl.Name, kueue.KueueNative)
+				expectPlannerLog(ns.Name, wl.Name, p2)
 			},
 			ginkgo.Entry("KueueNative -> KubeSchedulerDeepIntegration", kueue.KueueNative, kueue.KubeSchedulerDeepIntegration),
 			ginkgo.Entry("KubeSchedulerDeepIntegration -> KueueNative", kueue.KubeSchedulerDeepIntegration, kueue.KueueNative),
