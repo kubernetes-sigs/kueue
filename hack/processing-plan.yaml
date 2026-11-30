@@ -308,7 +308,7 @@ files:
       - type: INSERT_TEXT
         key: .webhooks.[].name
         value: |
-          {{- with .Values.integrationWebhooks.objectSelector }}
+          {{- with (dig "objectSelector" nil (.Values.integrationWebhooks | default dict)) }}
           objectSelector:
             {{- toYaml . | nindent 6 }}
           {{- end }}
@@ -317,7 +317,7 @@ files:
       - type: INSERT_TEXT
         key: .webhooks.[].name
         value: |
-          {{- with .Values.integrationWebhooks.objectSelector }}
+          {{- with (dig "objectSelector" nil (.Values.integrationWebhooks | default dict)) }}
           objectSelector:
             {{- toYaml . | nindent 6 }}
           {{- end }}
