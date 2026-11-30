@@ -127,17 +127,15 @@ func TestResourceSliceDriverMappedClusterQueues(t *testing.T) {
 			t.Fatalf("add %s: %v", cq.Name, err)
 		}
 	}
-	for _, tc := range []struct {
-		driver string
-		want   sets.Set[kueue.ClusterQueueReference]
-	}{
-		{"driver-a.example.com", sets.New[kueue.ClusterQueueReference]("cq-a", "cq-shared", "cq-both")},
-		{"driver-b.example.com", sets.New[kueue.ClusterQueueReference]("cq-b", "cq-shared", "cq-both")},
-	} {
-		t.Run(tc.driver, func(t *testing.T) {
-			got := cache.ClusterQueuesForResources(r.quotaResourcesByDriver[tc.driver])
-			if !got.Equal(tc.want) {
-				t.Errorf("affected ClusterQueues: got %v, want %v", sets.List(got), sets.List(tc.want))
+	cases := map[string]sets.Set[kueue.ClusterQueueReference]{
+		"driver-a.example.com": sets.New[kueue.ClusterQueueReference]("cq-a", "cq-shared", "cq-both"),
+		"driver-b.example.com": sets.New[kueue.ClusterQueueReference]("cq-b", "cq-shared", "cq-both"),
+	}
+	for driver, want := range cases {
+		t.Run(driver, func(t *testing.T) {
+			got := cache.ClusterQueuesForResources(r.quotaResourcesByDriver[driver])
+			if !got.Equal(want) {
+				t.Errorf("affected ClusterQueues: got %v, want %v", sets.List(got), sets.List(want))
 			}
 		})
 	}
@@ -152,41 +150,64 @@ func TestResourceSliceDriverMappedClusterQueues(t *testing.T) {
 }
 
 func TestResourceSliceReconcileRetriesOnlyAffectedDriver(t *testing.T) {
-	for _, tc := range []struct {
-		name             string
+	cases := map[string]struct {
 		driver           string
+		sharedCohort     bool
+		unionBaseline    bool
+		wantMoved        int
 		wantInadmissible map[kueue.ClusterQueueReference][]workload.Reference
 	}{
-		{
-			name:   "driver A does not retry driver B",
-			driver: "driver-a.example.com",
+		"driver A does not retry driver B": {
+			driver:    "driver-a.example.com",
+			wantMoved: 1,
 			wantInadmissible: map[kueue.ClusterQueueReference][]workload.Reference{
 				"cq-b": {workload.NewReference("ns", "b-wl")},
 			},
 		},
-		{
-			name:   "driver B does not retry driver A",
-			driver: "driver-b.example.com",
+		"driver B does not retry driver A": {
+			driver:    "driver-b.example.com",
+			wantMoved: 1,
 			wantInadmissible: map[kueue.ClusterQueueReference][]workload.Reference{
 				"cq-a": {workload.NewReference("ns", "a-wl")},
 			},
 		},
-		{
-			name:   "unknown driver does not retry any queue",
-			driver: "unknown.example.com",
+		"unknown driver does not retry any queue": {
+			driver:    "unknown.example.com",
+			wantMoved: 0,
 			wantInadmissible: map[kueue.ClusterQueueReference][]workload.Reference{
 				"cq-a": {workload.NewReference("ns", "a-wl")},
 				"cq-b": {workload.NewReference("ns", "b-wl")},
 			},
 		},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
+		"union baseline retries independent queues": {
+			driver:        "driver-a.example.com",
+			unionBaseline: true,
+			wantMoved:     2,
+		},
+		"scoped retry still includes the shared cohort": {
+			driver:       "driver-a.example.com",
+			sharedCohort: true,
+			wantMoved:    2,
+		},
+		"union baseline retries the shared cohort": {
+			driver:        "driver-a.example.com",
+			sharedCohort:  true,
+			unionBaseline: true,
+			wantMoved:     2,
+		},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
 			ctx, log := utiltesting.ContextWithLog(t)
 			flavor := utiltestingapi.MakeResourceFlavor("default").Obj()
 			cqA := utiltestingapi.MakeClusterQueue("cq-a").
 				ResourceGroup(*utiltestingapi.MakeFlavorQuotas("default").Resource("example.com/a-capacity", "10").Obj()).Obj()
 			cqB := utiltestingapi.MakeClusterQueue("cq-b").
 				ResourceGroup(*utiltestingapi.MakeFlavorQuotas("default").Resource("example.com/b-capacity", "10").Obj()).Obj()
+			if tc.sharedCohort {
+				cqA.Spec.CohortName = "shared"
+				cqB.Spec.CohortName = "shared"
+			}
 			lqA := utiltestingapi.MakeLocalQueue("lq-a", "ns").ClusterQueue("cq-a").Obj()
 			lqB := utiltestingapi.MakeLocalQueue("lq-b", "ns").ClusterQueue("cq-b").Obj()
 			cl := utiltesting.NewClientBuilder().
@@ -226,10 +247,20 @@ func TestResourceSliceReconcileRetriesOnlyAffectedDriver(t *testing.T) {
 			}
 
 			r := NewResourceSliceReconciler(queues, cache, testResourceSliceConfig(), nil)
-			if _, err := r.Reconcile(ctx, reconcile.Request{Name: tc.driver}); err != nil {
-				t.Fatal(err)
+			// Simulate repeated notifications within one requeue batch. The union
+			// baseline uses the pre-change resource set; both paths use the same
+			// queue manager, including its cohort expansion and deduplication.
+			for range 3 {
+				if tc.unionBaseline {
+					resources := sets.New[corev1.ResourceName]("example.com/a-capacity", "example.com/b-capacity", "example.com/shared")
+					qcache.NotifyRetryInadmissible(queues, cache.ClusterQueuesForResources(resources))
+				} else if _, err := r.Reconcile(ctx, reconcile.Request{Name: tc.driver}); err != nil {
+					t.Fatal(err)
+				}
 			}
-			requeuer.ProcessRequeues(ctx)
+			if got := requeuer.ProcessRequeues(ctx); got != tc.wantMoved {
+				t.Errorf("moved workloads per batch = %d, want %d", got, tc.wantMoved)
+			}
 			if diff := cmp.Diff(tc.wantInadmissible, queues.DumpInadmissible()); diff != "" {
 				t.Errorf("unexpected inadmissible Workloads (-want,+got):\n%s", diff)
 			}
