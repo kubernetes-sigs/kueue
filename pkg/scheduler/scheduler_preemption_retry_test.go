@@ -18,6 +18,7 @@ package scheduler
 
 import (
 	"context"
+	"slices"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -27,6 +28,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
 	"k8s.io/component-base/featuregate"
+	"k8s.io/klog/v2/ktesting"
 	testingclock "k8s.io/utils/clock/testing"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
@@ -195,7 +197,7 @@ func TestRequeueAfterRetryAtTiming(t *testing.T) {
 		const minExecutionSeconds = 60
 		retryAt := now.Add(minExecutionSeconds * time.Second)
 
-		ctx, log := utiltesting.ContextWithLog(t)
+		ctx, log := contextWithLogger(t, true)
 		ctx, cancel := context.WithCancel(ctx)
 		defer cancel()
 
@@ -286,6 +288,20 @@ func TestRequeueAfterRetryAtTiming(t *testing.T) {
 		// Flavor A lacks quota and its blocker is too young to preempt.
 		// Flavor B has spare quota but no space on its only node.
 		scheduler.schedule(ctx)
+
+		var requeueReasons []any
+		for _, entry := range log.GetSink().(ktesting.Underlier).GetBuffer().Data() {
+			if entry.Message == "Workload re-queued" {
+				for pair := range slices.Chunk(entry.ParameterKVList, 2) {
+					if pair[0] == "requeueReason" {
+						requeueReasons = append(requeueReasons, pair[1])
+					}
+				}
+			}
+		}
+		if diff := cmp.Diff([]any{qcache.RequeueReasonPreemptionNoCandidates}, requeueReasons); diff != "" {
+			t.Fatalf("requeue reasons (-want,+got):\n%s", diff)
+		}
 
 		if got := qManager.Dump(); len(got) != 0 {
 			t.Fatalf("expected active queue empty immediately after requeue, got %v", got)
