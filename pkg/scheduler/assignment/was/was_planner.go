@@ -168,7 +168,7 @@ func (p *wasPlanner) schedule(
 	pods []*corev1.Pod,
 	opts ...simulator.ScheduleOption,
 ) (podSetPlacementSummary, podSetFailureSummary, []workload.Reference, error) {
-	schedulingResult := p.snapshot.SchedulerSimulator.ScheduleWorkload(ctx, pods, opts...)
+	schedulingResult := p.snapshot.DeepSimulator.ScheduleWorkload(ctx, pods, opts...)
 	if schedulingResult.Error != nil {
 		return nil, nil, nil, fmt.Errorf("failed to schedule workload: %w", schedulingResult.Error)
 	}
@@ -181,7 +181,7 @@ func (p *wasPlanner) scheduleWithPreemption(
 	pods []*corev1.Pod,
 	assignment flavorassigner.Assignment,
 ) (podSetPlacementSummary, podSetFailureSummary, []*preemption.Target, error) {
-	for strategy := range p.preemptor.GetPreemptionStrategyIterator(ctx, *p.wl, p.snapshot, assignment, preemption.WithNodeFeasibilityEvaluator(p.snapshot.SchedulerSimulator)) {
+	for strategy := range p.preemptor.GetPreemptionStrategyIterator(ctx, *p.wl, p.snapshot, assignment, preemption.WithNodeFeasibilityEvaluator(p.snapshot.DeepSimulator)) {
 		placementSummary, failures, preemptedWorkloads, err := p.schedule(
 			ctx,
 			pods,
@@ -291,12 +291,12 @@ func (p *wasPlanner) addPodGroups(ctx context.Context, vPgs *wassim.WorkloadVirt
 	revert := func() error {
 		var errs []error
 		for _, pg := range addedPGs {
-			if err := p.snapshot.SchedulerSimulator.RemovePodGroup(ctx, pg); err != nil {
+			if err := p.snapshot.DeepSimulator.RemovePodGroup(ctx, pg); err != nil {
 				errs = append(errs, fmt.Errorf("unable to remove pod group %q from simulator: %w", pg.Name, err))
 			}
 		}
 		for _, cpg := range addedCPGs {
-			if err := p.snapshot.SchedulerSimulator.RemoveCompositePodGroup(ctx, cpg); err != nil {
+			if err := p.snapshot.DeepSimulator.RemoveCompositePodGroup(ctx, cpg); err != nil {
 				errs = append(errs, fmt.Errorf("unable to remove composite pod group %q from simulator: %w", cpg.Name, err))
 			}
 		}
@@ -304,14 +304,14 @@ func (p *wasPlanner) addPodGroups(ctx context.Context, vPgs *wassim.WorkloadVirt
 	}
 
 	for _, cpg := range vPgs.CompositePodGroups {
-		if err := p.snapshot.SchedulerSimulator.AddCompositePodGroup(ctx, cpg); err != nil {
+		if err := p.snapshot.DeepSimulator.AddCompositePodGroup(ctx, cpg); err != nil {
 			revertErr := revert()
 			return nil, errors.Join(fmt.Errorf("unable to add composite pod group %q to simulator: %w", cpg.Name, err), revertErr)
 		}
 		addedCPGs = append(addedCPGs, cpg)
 	}
 	for _, pg := range vPgs.PodGroups {
-		if err := p.snapshot.SchedulerSimulator.AddPodGroup(ctx, pg); err != nil {
+		if err := p.snapshot.DeepSimulator.AddPodGroup(ctx, pg); err != nil {
 			revertErr := revert()
 			return nil, errors.Join(fmt.Errorf("unable to add pod group %q to simulator: %w", pg.Name, err), revertErr)
 		}

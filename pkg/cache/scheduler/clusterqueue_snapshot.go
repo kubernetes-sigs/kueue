@@ -284,6 +284,12 @@ func (c *ClusterQueueSnapshot) IsTASOnly() bool {
 	return c.tasOnly
 }
 
+// UsesWASPlanner reports whether the WAS planner, of KubeSchedulerDeepIntegration,
+// assigns the Workloads of the ClusterQueue.
+func (c *ClusterQueueSnapshot) UsesWASPlanner() bool {
+	return c.AssignmentPlanner == kueue.KubeSchedulerDeepIntegration
+}
+
 func (c *ClusterQueueSnapshot) HasProvRequestAdmissionCheck(rf kueue.ResourceFlavorReference) bool {
 	return c.flavorsForProvReqACs.Has(rf)
 }

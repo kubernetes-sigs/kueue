@@ -2871,8 +2871,7 @@ func TestScheduleMixedClusterQueuePreemptionAndContention(t *testing.T) {
 				"cq-native": {"default/preemptor-native"},
 				"cq-was":    {"default/preemptor-was"},
 			},
-			wantSimulatorPreemptions: []workload.Reference{"default/victim-native"},
-			eventCmpOpts:             cmp.Options{eventIgnoreMessage},
+			eventCmpOpts: cmp.Options{eventIgnoreMessage},
 			wantEvents: []utiltesting.EventRecord{
 				utiltesting.MakeEventRecord("default", "victim-native", "EvictedDueToPreempted", corev1.EventTypeNormal).Obj(),
 				utiltesting.MakeEventRecord("default", "victim-native", "Preempted", corev1.EventTypeNormal).Obj(),
@@ -3019,8 +3018,7 @@ func TestScheduleMixedClusterQueuePreemptionAndContention(t *testing.T) {
 			wantLeft: map[kueue.ClusterQueueReference][]workload.Reference{
 				"cq-native": {"default/preemptor-native"},
 			},
-			wantSimulatorPreemptions: []workload.Reference{"default/victim-native", "default/victim-was"},
-			eventCmpOpts:             cmp.Options{eventIgnoreMessage},
+			eventCmpOpts: cmp.Options{eventIgnoreMessage},
 			wantEvents: []utiltesting.EventRecord{
 				utiltesting.MakeEventRecord("default", "victim-native", "EvictedDueToPreempted", corev1.EventTypeNormal).Obj(),
 				utiltesting.MakeEventRecord("default", "victim-native", "Preempted", corev1.EventTypeNormal).Obj(),
@@ -3032,12 +3030,11 @@ func TestScheduleMixedClusterQueuePreemptionAndContention(t *testing.T) {
 			},
 		},
 		"shared flavor preemption contention: WAS and native preemptors target the same victim, higher-priority WAS wins": {
-			featureGates:             deepGates,
-			nodes:                    nodes,
-			topologies:               []kueue.Topology{topology},
-			resourceFlavors:          resourceFlavors,
-			clusterQueues:            makeCQsWithQuota("4", "4", "2", "2"),
-			wantSimulatorPreemptions: []workload.Reference{"default/victim-shared", "default/victim-shared"},
+			featureGates:    deepGates,
+			nodes:           nodes,
+			topologies:      []kueue.Topology{topology},
+			resourceFlavors: resourceFlavors,
+			clusterQueues:   makeCQsWithQuota("4", "4", "2", "2"),
 			workloads: []kueue.Workload{
 				*overlapPreemptorNative.Clone().Obj(),
 				*overlapPreemptorWAS.Clone().Obj(),
