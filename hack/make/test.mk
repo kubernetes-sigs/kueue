@@ -275,19 +275,19 @@ test-multikueue-e2e-sequential-shard-1: test-multikueue-e2e-sequential
 
 .PHONY: test-multikueue-e2e-baseline-helm
 test-multikueue-e2e-baseline-helm: E2E_USE_HELM=true
-test-multikueue-e2e-baseline-helm: test-multikueue-e2e-baseline ## Run the baseline MultiKueue e2e test suite using Helm.
+test-multikueue-e2e-baseline-helm: helm test-multikueue-e2e-baseline ## Run the baseline MultiKueue e2e test suite using Helm.
 
 .PHONY: test-multikueue-e2e-extended-helm
 test-multikueue-e2e-extended-helm: E2E_USE_HELM=true
-test-multikueue-e2e-extended-helm: test-multikueue-e2e-extended ## Run the extended MultiKueue e2e test suite using Helm.
+test-multikueue-e2e-extended-helm: helm test-multikueue-e2e-extended ## Run the extended MultiKueue e2e test suite using Helm.
 
 .PHONY: test-multikueue-e2e-sequential-helm
 test-multikueue-e2e-sequential-helm: E2E_USE_HELM=true
-test-multikueue-e2e-sequential-helm: test-multikueue-e2e-sequential ## Run the sequential MultiKueue e2e test suite using Helm.
+test-multikueue-e2e-sequential-helm: helm test-multikueue-e2e-sequential ## Run the sequential MultiKueue e2e test suite using Helm.
 
 .PHONY: test-multikueue-e2e-extended-ray-autoscaling-helm
 test-multikueue-e2e-extended-ray-autoscaling-helm: E2E_USE_HELM=true
-test-multikueue-e2e-extended-ray-autoscaling-helm: test-multikueue-e2e-extended-ray-autoscaling ## Run the extended MultiKueue Ray autoscaling e2e test suite using Helm.
+test-multikueue-e2e-extended-ray-autoscaling-helm: helm test-multikueue-e2e-extended-ray-autoscaling ## Run the extended MultiKueue Ray autoscaling e2e test suite using Helm.
 
 # Assign Shard 0 variables to all parent suites AND all shard-0 targets
 TEST_E2E_SHARD_0_TARGETS := test-e2e-extended test-e2e-extended-shard-0 test-tas-e2e-extended test-tas-e2e-extended-shard-0
@@ -768,9 +768,11 @@ run-test-e2e-dra-tas-%:
 		E2E_SKIP_REINSTALL=$(E2E_SKIP_REINSTALL) \
 		E2E_ENFORCE_OPERATOR_UPDATE=$(E2E_ENFORCE_OPERATOR_UPDATE) \
 		KIND_CLUSTER_FILE="kind-cluster.yaml" E2E_TARGET_FOLDER="dra/tas" \
+		E2E_CONFIG_FOLDER="dra/tas" \
 		DRA_EXAMPLE_DRIVER_VERSION=$(DRA_EXAMPLE_DRIVER_VERSION) \
 		DRA_GPU_NUM_DEVICES=2 \
 		TEST_LOG_LEVEL=$(TEST_LOG_LEVEL) \
+		E2E_USE_HELM=$(E2E_USE_HELM) \
 		./hack/testing/e2e-test.sh
 
 run-test-e2e-multikueue-sequential-%: K8S_VERSION = $(@:run-test-e2e-multikueue-sequential-%=%)
