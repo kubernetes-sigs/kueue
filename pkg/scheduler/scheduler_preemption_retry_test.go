@@ -18,6 +18,7 @@ package scheduler
 
 import (
 	"context"
+	"errors"
 	"slices"
 	"testing"
 	"testing/synctest"
@@ -26,7 +27,9 @@ import (
 	"github.com/google/go-cmp/cmp"
 	"github.com/google/go-cmp/cmp/cmpopts"
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/meta"
 	"k8s.io/apimachinery/pkg/api/resource"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/component-base/featuregate"
 	"k8s.io/klog/v2/ktesting"
 	testingclock "k8s.io/utils/clock/testing"
@@ -201,6 +204,13 @@ func TestRequeueAfterRetryAtTiming(t *testing.T) {
 
 	for name, tc := range cases {
 		t.Run(name, func(t *testing.T) {
+			if tc.assignmentError {
+				features.SetFeatureGatesDuringTest(t, map[featuregate.Feature]bool{
+					features.SchedulerLibraryIntegration:      true,
+					features.SchedulerLibraryDeepIntegration:  true,
+					features.UnadmittedWorkloadsObservability: true,
+				})
+			}
 			synctest.Test(t, func(t *testing.T) {
 				now := time.Now()
 				const minExecutionSeconds = 60
@@ -249,6 +259,17 @@ func TestRequeueAfterRetryAtTiming(t *testing.T) {
 						*utiltestingapi.MakeFlavorQuotas("flavor-a").Resource(corev1.ResourceCPU, "1").Obj(),
 						*utiltestingapi.MakeFlavorQuotas("flavor-b").Resource(corev1.ResourceCPU, "2").Obj(),
 					).Obj()
+				var cacheOptions []schdcache.Option
+				if tc.assignmentError {
+					cq.Annotations[kueue.PreferredAssignmentPlannerAnnotation] = string(kueue.KubeSchedulerDeepIntegration)
+					cacheOptions = append(cacheOptions, schdcache.WithSimulatorFactory(&simulatorFactoryOverride{
+						simulatorOverride: &mockWorkloadScheduler{
+							swFailAt:    1,
+							injectError: errors.New("injected WAS scheduling error"),
+						},
+					}))
+				}
+
 				lq := utiltestingapi.MakeLocalQueue("lq", "ns").ClusterQueue(cq.Name).Obj()
 				blockerA, blockerB := makeAdmitted("blocker-a", "flavor-a", "node-a"), makeAdmitted("blocker-b", "flavor-b", "node-b")
 				incoming := utiltestingapi.MakeWorkload("incoming", "ns").Queue("lq").
@@ -260,7 +281,7 @@ func TestRequeueAfterRetryAtTiming(t *testing.T) {
 					WithStatusSubresource(&kueue.Workload{}).
 					Build()
 
-				cqCache := schdcache.New(cl)
+				cqCache := schdcache.New(cl, cacheOptions...)
 				cqCache.AddOrUpdateTopology(log, topology)
 				cqCache.AddOrUpdateResourceFlavor(log, rfA)
 				cqCache.AddOrUpdateResourceFlavor(log, rfB)
@@ -294,21 +315,26 @@ func TestRequeueAfterRetryAtTiming(t *testing.T) {
 				scheduler := New(qManager, cqCache, cl, &utiltesting.EventRecorder{},
 					WithPreemptionExpectations(preemptionExpectations),
 				)
-				if tc.assignmentError {
-					heads := qManager.Heads(ctx)
-					if len(heads) != 1 {
-						t.Fatalf("Heads() returned %d workloads, want 1", len(heads))
-					}
-					scheduler.requeueAndUpdate(ctx, entry{
-						Head:                heads[0],
-						quotaReservedReason: kueue.WorkloadQuotaReservedReasonAssignmentError,
-						retryAt:             &retryAt,
-					})
-				} else {
-					// Flavor A lacks quota and its blocker is too young to preempt.
-					// Flavor B has spare quota but no space on its only node.
-					scheduler.schedule(ctx)
+				// Flavor A needs preemption but its blocker is too young.
+				// Flavor B has quota but hits either a TAS placement failure or the WAS stub error.
+				scheduler.schedule(ctx)
 
+				if tc.assignmentError {
+					var updated kueue.Workload
+					if err := cl.Get(ctx, client.ObjectKeyFromObject(incoming), &updated); err != nil {
+						t.Fatalf("getting workload after scheduling: %v", err)
+					}
+					want := &metav1.Condition{
+						Type:    kueue.WorkloadQuotaReserved,
+						Status:  metav1.ConditionFalse,
+						Reason:  kueue.WorkloadQuotaReservedReasonAssignmentError,
+						Message: "failed to schedule workload: injected WAS scheduling error",
+					}
+					got := meta.FindStatusCondition(updated.Status.Conditions, kueue.WorkloadQuotaReserved)
+					if diff := cmp.Diff(want, got, cmpopts.IgnoreFields(metav1.Condition{}, "LastTransitionTime", "ObservedGeneration")); diff != "" {
+						t.Fatalf("quota reservation condition (-want,+got):\n%s", diff)
+					}
+				} else {
 					var requeueReasons []any
 					for _, entry := range log.GetSink().(ktesting.Underlier).GetBuffer().Data() {
 						if entry.Message == "Workload re-queued" {
