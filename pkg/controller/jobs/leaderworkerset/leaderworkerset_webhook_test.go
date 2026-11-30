@@ -1191,7 +1191,6 @@ func TestValidateUpdate(t *testing.T) {
 			}.ToAggregate(),
 		},
 		"change size when managed": {
-			featureGates: map[featuregate.Feature]bool{features.LWSImmutableGroupSize: true},
 			oldObj: testingleaderworkerset.MakeLeaderWorkerSet("test-lws", "").
 				LeaderTemplate(corev1.PodTemplateSpec{}).
 				Queue("test-queue").
@@ -1223,7 +1222,6 @@ func TestValidateUpdate(t *testing.T) {
 				Obj(),
 		},
 		"same size when managed": {
-			featureGates: map[featuregate.Feature]bool{features.LWSImmutableGroupSize: true},
 			oldObj: testingleaderworkerset.MakeLeaderWorkerSet("test-lws", "").
 				LeaderTemplate(corev1.PodTemplateSpec{}).
 				Queue("test-queue").
