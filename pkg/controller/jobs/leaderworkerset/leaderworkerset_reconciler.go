@@ -60,6 +60,7 @@ import (
 	podconstants "sigs.k8s.io/kueue/pkg/controller/jobs/pod/constants"
 	"sigs.k8s.io/kueue/pkg/features"
 	"sigs.k8s.io/kueue/pkg/metrics"
+	"sigs.k8s.io/kueue/pkg/util/api"
 	clientutil "sigs.k8s.io/kueue/pkg/util/client"
 	"sigs.k8s.io/kueue/pkg/util/parallelize"
 	utilpod "sigs.k8s.io/kueue/pkg/util/pod"
@@ -348,6 +349,12 @@ func (r *Reconciler) createWorkload(ctx context.Context, lws *leaderworkersetv1.
 	}
 	if err != nil {
 		log.Error(err, "Failed to create Workload")
+		message := api.TruncateEventMessage(fmt.Sprintf("Failed to create Workload: %v", err))
+		r.record.Eventf(
+			lws, nil, corev1.EventTypeWarning, jobframework.ReasonFailedCreateWorkload,
+			jobframework.ReasonFailedCreateWorkload,
+			"%s", message,
+		)
 		return fmt.Errorf("creating Workload %s: %w", klog.KRef(lws.Namespace, workloadName), err)
 	}
 	r.record.Eventf(
