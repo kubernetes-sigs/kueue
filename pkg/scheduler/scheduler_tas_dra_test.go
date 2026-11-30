@@ -2875,6 +2875,42 @@ func TestScheduleForTASDRACrossPlanner(t *testing.T) {
 			},
 			featureGates: crossPlannerGates,
 		},
+		"Deep planner rejects DRA workload as AssignmentError while Native and Shallow admit on the same DRA nodes": {
+			nodes:           nodes,
+			topologies:      []kueue.Topology{topology},
+			resourceFlavors: []kueue.ResourceFlavor{tasFlavor},
+			clusterQueues:   makeCQs("2", "2", "2"),
+			objects:         devices,
+			draResources: map[workload.Reference]map[kueue.PodSetReference]corev1.ResourceList{
+				"default/wl-deep":    {"main": oneGPU},
+				"default/wl-native":  {"main": oneGPU},
+				"default/wl-shallow": {"main": oneGPU},
+			},
+			workloads: []kueue.Workload{
+				*makeGPUWorkload("wl-deep", "lq-deep", 10).Obj(),
+				*makeGPUWorkload("wl-native", "lq-native", 5).Obj(),
+				*makeGPUWorkload("wl-shallow", "lq-shallow", 1).Obj(),
+			},
+			wantNewAssignments: map[workload.Reference]kueue.Admission{
+				"default/wl-native":  makeAdmission("cq-native", "x1"),
+				"default/wl-shallow": makeAdmission("cq-shallow", "x2"),
+			},
+			wantInadmissibleLeft: map[kueue.ClusterQueueReference][]workload.Reference{
+				"cq-deep": {"default/wl-deep"},
+			},
+			eventCmpOpts: cmp.Options{
+				eventIgnoreMessage,
+				cmpopts.SortSlices(utiltesting.SortEvents),
+			},
+			wantEvents: []utiltesting.EventRecord{
+				utiltesting.MakeEventRecord("default", "wl-deep", kueue.WorkloadQuotaReservedReasonAssignmentError, corev1.EventTypeWarning).Obj(),
+				utiltesting.MakeEventRecord("default", "wl-native", "QuotaReserved", corev1.EventTypeNormal).Obj(),
+				utiltesting.MakeEventRecord("default", "wl-native", "Admitted", corev1.EventTypeNormal).Obj(),
+				utiltesting.MakeEventRecord("default", "wl-shallow", "QuotaReserved", corev1.EventTypeNormal).Obj(),
+				utiltesting.MakeEventRecord("default", "wl-shallow", "Admitted", corev1.EventTypeNormal).Obj(),
+			},
+			featureGates: crossPlannerGates,
+		},
 	}
 
 	runScheduleForTASCases(t, queues, now, cases)
