@@ -349,6 +349,14 @@ func TestPodSetsExecutorCount(t *testing.T) {
 		}
 		return pods
 	}
+	// readyExecutorPods returns running and ready executor pods with the given IDs.
+	readyExecutorPods := func(ids ...int) []corev1.Pod {
+		pods := executorPods(corev1.PodRunning, ids...)
+		for i := range pods {
+			pods[i].Status.Conditions = []corev1.PodCondition{{Type: corev1.PodReady, Status: corev1.ConditionTrue}}
+		}
+		return pods
+	}
 	// withoutInstances unsets spec.executor.instances.
 	withoutInstances := func(app *sparkappv1beta2.SparkApplication) *sparkappv1beta2.SparkApplication {
 		app.Spec.Executor.Instances = nil
@@ -545,7 +553,7 @@ func TestPodSetsExecutorCount(t *testing.T) {
 			pods:      executorPods(corev1.PodRunning, 1, 2),
 			wantCount: 4,
 		},
-		"elastic, running with replacement executor after failure: initial executors": {
+		"elastic, running with a pending replacement after failure: initial executors": {
 			sparkApp: dynamicSparkApp.Clone().
 				DynamicAllocation(&sparkappv1beta2.DynamicAllocation{Enabled: true, InitialExecutors: new(int32(4)), MaxExecutors: new(int32(10))}).
 				AppState(sparkappv1beta2.ApplicationStateRunning).
@@ -553,8 +561,22 @@ func TestPodSetsExecutorCount(t *testing.T) {
 				Annotation(maxExecutorIDSubmissionAnnotation, "sub-1").
 				Annotation(failedExecutorIDsAnnotation, "3").
 				Obj(),
-			pods:      executorPods(corev1.PodRunning, 1, 2, 4),
+			pods: slices.Concat(
+				executorPods(corev1.PodRunning, 1, 2),
+				executorPods(corev1.PodPending, 4),
+			),
 			wantCount: 4,
+		},
+		"elastic, running with a failed executor that has no replacement: count follows the ready executors": {
+			sparkApp: dynamicSparkApp.Clone().
+				DynamicAllocation(&sparkappv1beta2.DynamicAllocation{Enabled: true, InitialExecutors: new(int32(4)), MaxExecutors: new(int32(10))}).
+				AppState(sparkappv1beta2.ApplicationStateRunning).
+				Obj(),
+			pods: slices.Concat(
+				readyExecutorPods(1, 2, 3),
+				executorPods(corev1.PodFailed, 4),
+			),
+			wantCount: 3,
 		},
 		"elastic, failed executor IDs recorded for a previous submission are ignored": {
 			sparkApp: dynamicSparkApp.Clone().

@@ -544,7 +544,17 @@ func (j *SparkApplication) numExecutors(ctx context.Context, c client.Client) (i
 	}
 	createdAll := created >= int(j.startingExecutors(da))
 	if !createdAll && created <= int(count) {
-		return initialTarget, nil
+		// A failed executor that gets no replacement must not hold the initial
+		// quota for good: the driver can lower its target after the failure, and
+		// then creates no replacement. Once every remaining executor is ready and
+		// none is pending, nothing is starting, so the count follows the executors.
+		unreplaced, err := j.unreplacedFailure(ctx, c, da, count, failedIDs)
+		if err != nil {
+			return 0, err
+		}
+		if !unreplaced {
+			return initialTarget, nil
+		}
 	}
 	// Clamp the count to [minExecutors, maxExecutors]. minExecutors goes last, so
 	// the count never drops below the executor PodSet's minCount.
@@ -562,6 +572,20 @@ func (j *SparkApplication) numExecutors(ctx context.Context, c client.Client) (i
 // executor ID among all of them. It reads pods rather than
 // status.executorState, because the Spark Operator stops adding executors
 // there once their ID exceeds its tracking limit.
+//
+// Known limit: a failed executor is recorded only if a reconcile lists its Pod
+// in the Failed phase. Spark deletes executor Pods on termination by default
+// (spark.kubernetes.executor.deleteOnTermination is true), so a Pod deleted
+// before any reconcile sees it is not recorded. Setting it to false stops
+// Spark's own deletion only, not other removals. During ramp-up the count can
+// then drop below the initial executors. Once the starting executors have
+// started, failures are no longer recorded and a scale-down that shows as
+// Failed does not hold quota.
+//
+// Known limit: the hold ends on an unreplaced failure only once no executor is
+// pending, so a replacement the driver has requested but not yet created can
+// briefly lose the hold. The count then follows the executors, and the
+// replacement scales it back up as a new executor.
 func (j *SparkApplication) countExecutorPods(ctx context.Context, c client.Client) (int32, int, sets.Set[int], error) {
 	pods, err := j.listExecutorPods(ctx, c)
 	if err != nil {
@@ -584,14 +608,21 @@ func (j *SparkApplication) countExecutorPods(ctx context.Context, c client.Clien
 	return active, maxID, failedIDs, nil
 }
 
-// Known limit: a failed executor is recorded only if a reconcile lists its Pod
-// in the Failed phase. Spark deletes executor Pods on termination by default
-// (spark.kubernetes.executor.deleteOnTermination is true), so a Pod deleted
-// before any reconcile sees it is not recorded. Setting it to false stops
-// Spark's own deletion only, not other removals. During ramp-up the count can
-// then drop below the initial executors. Once the starting executors have
-// started, failures are no longer recorded and a scale-down that shows as
-// Failed does not hold quota.
+// unreplacedFailure reports whether a ramp-up failure has no replacement coming:
+// some executor failed, every executor the driver keeps is ready (none pending)
+// and at least one is ready, and the ready and failed executors together make up
+// the starting executors. count is the number of pending and running executors.
+func (j *SparkApplication) unreplacedFailure(ctx context.Context, c client.Client, da sparkv1beta2.DynamicAllocation, count int32, failedIDs sets.Set[int]) (bool, error) {
+	if failedIDs.Len() == 0 || count == 0 {
+		return false, nil
+	}
+	ready, err := j.readyExecutors(ctx, c)
+	if err != nil {
+		return false, err
+	}
+	return ready == int(count) && ready+failedIDs.Len() >= int(j.startingExecutors(da)), nil
+}
+
 // recordedMaxExecutorID returns the highest executor ID recorded in
 // maxExecutorIDAnnotation for the current submission, or 0 if the record
 // belongs to a previous one.
