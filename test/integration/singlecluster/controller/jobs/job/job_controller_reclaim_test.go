@@ -163,6 +163,16 @@ var _ = ginkgo.Describe("Job controller reclaim with partial admission", ginkgo.
 		}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
 		behavioral.ExpectPendingWorkloadsMetric(clusterQueue, 0, 1)
 		behavioral.ExpectCQResourceReservations(clusterQueue, resourceFlavor.Name, string(corev1.ResourceCPU), 9)
+		// ClusterQueue status is batched independently of reservation metrics.
+		gomega.Eventually(func(g gomega.Gomega) {
+			g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(clusterQueue), clusterQueue)).To(gomega.Succeed())
+			g.Expect(clusterQueue.Status.FlavorsUsage).To(gomega.BeComparableTo([]kueue.FlavorUsage{{
+				Name: kueue.ResourceFlavorReference(resourceFlavor.Name),
+				Resources: []kueue.ResourceUsage{{
+					Name: corev1.ResourceCPU, Total: resource.MustParse("9"), Borrowed: resource.MustParse("0"),
+				}},
+			}}))
+		}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
 		gomega.Consistently(func(g gomega.Gomega) {
 			g.Expect(k8sClient.Get(ctx, thirdJobKey, thirdJob)).To(gomega.Succeed())
 			g.Expect(thirdJob.Spec.Suspend).To(gomega.Equal(new(true)))
