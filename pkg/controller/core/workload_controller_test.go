@@ -1948,7 +1948,7 @@ func TestAfsAccountedUsageReadRace(t *testing.T) {
 	wg.Go(func() {
 		<-start
 		for range 10000 {
-			afsAccountedUsage(reconciler.cache, "cq", cacheLq)
+			reconciler.cache.AfsAccountedUsage("cq", cacheLq)
 		}
 	})
 	close(start)
