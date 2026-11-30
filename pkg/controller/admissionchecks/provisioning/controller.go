@@ -343,6 +343,11 @@ func (c *Controller) syncOwnedProvisionRequest(
 			}
 			activeOrLastPRForChecks[checkName] = req
 		}
+		// Pass the templates returned by createProvisioningRequest so ownership is
+		// transferred immediately without waiting for the informer cache. Relying
+		// solely on the PodTemplate watch can miss the transfer if the admission
+		// check leaves Pending before the template reaches the cache, since
+		// non-Pending checks are skipped above.
 		if err := c.syncProvisionRequestsPodTemplates(ctx, wl, req, templates); err != nil {
 			return err
 		}
