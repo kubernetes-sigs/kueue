@@ -189,6 +189,16 @@ func TestIndexesForPod(t *testing.T) {
 			},
 			wantErr: ErrInvalidSubGroupCount,
 		},
+		"SubGroupCount is zero": {
+			pod: basePod.Clone().Label(batchv1.JobCompletionIndexAnnotation, "3").
+				Label(subGroupLabel, "0").Obj(),
+			psReq: &kueue.PodSetTopologyRequest{
+				PodIndexLabel:      new(batchv1.JobCompletionIndexAnnotation),
+				SubGroupIndexLabel: new(subGroupLabel),
+				SubGroupCount:      new(int32(0)),
+			},
+			wantErr: ErrInvalidSubGroupCount,
+		},
 	}
 	for name, tc := range cases {
 		t.Run(name, func(t *testing.T) {
