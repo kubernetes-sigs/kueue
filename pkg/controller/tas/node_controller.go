@@ -390,14 +390,12 @@ func (r *nodeReconciler) getWorkloadStatus(
 	switch {
 	case !hasTASAssignment:
 		// If a pod arrives late (via nodeSelector) and its node is no longer part
-		// of the topology assignment, we must always check pods
-		// to catch and fail the stray pod.
+		// of the topology assignment, catch and fail the stray pod.
 		return workloadHealthCheck{status: workloadHealthy, podsToTerminate: getPodsToTerminate(nodeSelectorAssignedPods)}, nil
 	case !ready:
 		if !features.Enabled(features.TASReplaceNodeOnPodTermination) {
 			return workloadHealthCheck{status: workloadUnhealthy}, nil
 		}
-		return r.checkPodsOnNode(ctx, node.Name, wl, nodeSelectorAssignedPods)
 	case !features.Enabled(features.TASReplaceNodeOnNodeTaints):
 		return workloadHealthCheck{status: workloadHealthy}, nil
 	case !hasSchedulingTaints(node.Spec.Taints):
@@ -408,18 +406,16 @@ func (r *nodeReconciler) getWorkloadStatus(
 			return workloadHealthCheck{status: workloadHealthUnknown}, err
 		}
 		untolerated, temporarilyTolerated := classifyTaints(ctx, node.Spec.Taints, podSets)
-
-		if len(untolerated) > 0 {
-			if !features.Enabled(features.TASReplaceNodeOnPodTermination) {
-				return workloadHealthCheck{status: workloadUnhealthy}, nil
-			}
-			return r.checkPodsOnNode(ctx, node.Name, wl, nodeSelectorAssignedPods)
+		if len(untolerated) > 0 && !features.Enabled(features.TASReplaceNodeOnPodTermination) {
+			return workloadHealthCheck{status: workloadUnhealthy}, nil
 		}
-		if len(temporarilyTolerated) > 0 {
-			return r.checkPodsOnNode(ctx, node.Name, wl, nodeSelectorAssignedPods)
+		if len(untolerated) == 0 && len(temporarilyTolerated) == 0 {
+			return workloadHealthCheck{status: workloadHealthy}, nil
 		}
-		return workloadHealthCheck{status: workloadHealthy}, nil
 	}
+	// The node is NotReady or has taints the workload does not tolerate permanently,
+	// so its health depends on whether its pods on the node are still progressing.
+	return r.checkPodsOnNode(ctx, node.Name, wl, nodeSelectorAssignedPods)
 }
 
 func hasSchedulingTaints(taints []corev1.Taint) bool {
@@ -481,11 +477,11 @@ func (r *nodeReconciler) checkPodsOnNode(
 	if err != nil {
 		return workloadHealthCheck{status: workloadHealthUnknown}, fmt.Errorf("failed to list scheduled pods on node %s: %w", nodeName, err)
 	}
-	podsToTerminate := getPodsToTerminate(nodeSelectorAssignedPods)
+	status := workloadUnhealthy
 	if hasProgressingPods {
-		return workloadHealthCheck{status: workloadHealthy, podsToTerminate: podsToTerminate}, nil
+		status = workloadHealthy
 	}
-	return workloadHealthCheck{status: workloadUnhealthy, podsToTerminate: podsToTerminate}, nil
+	return workloadHealthCheck{status: status, podsToTerminate: getPodsToTerminate(nodeSelectorAssignedPods)}, nil
 }
 
 // evictWorkloadIfNeeded idempotently evicts the workload when the node has failed.
