@@ -213,7 +213,7 @@ var _ = ginkgo.Describe("ConfigurablePreemptions with TimeConstraints", ginkgo.L
 				// Align the fakeClock with response from apiserver before advancing.
 				fakeClock.SetTime(longRunningWorkload.CreationTimestamp.Time)
 
-				fakeClock.Step(minimumAcceptanceDuration / 2)
+				fakeClock.Step(time.Second)
 				behavioral.WaitForNextSecondAfterCreation(longRunningWorkload)
 			})
 
@@ -241,7 +241,7 @@ var _ = ginkgo.Describe("ConfigurablePreemptions with TimeConstraints", ginkgo.L
 			})
 
 			ginkgo.By("'preemptor' evicts long-running-workload after some time once matching preemption configuration", func() {
-				fakeClock.Step(minimumAcceptanceDuration / 2)
+				fakeClock.Step(minimumAcceptanceDuration - time.Second)
 
 				behavioral.FinishEvictionForWorkloads(ctx, k8sClient, longRunningWorkload)
 				behavioral.ExpectWorkloadsToHaveQuotaReservation(ctx, k8sClient, cq.Name, preemptor)
