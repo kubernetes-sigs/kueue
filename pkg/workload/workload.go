@@ -1165,7 +1165,7 @@ func SetDeactivationTarget(w *kueue.Workload, reason string, message string) boo
 		Type:               kueue.WorkloadDeactivationTarget,
 		Status:             metav1.ConditionTrue,
 		Reason:             reason,
-		Message:            message,
+		Message:            api.TruncateConditionMessage(message),
 		ObservedGeneration: w.Generation,
 	}
 	return apimeta.SetStatusCondition(&w.Status.Conditions, condition)

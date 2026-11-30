@@ -949,7 +949,7 @@ func (w *wlReconciler) reconcileAdmittingRemote(
 			return workload.SetDeactivationTarget(
 				remoteWl,
 				kueue.WorkloadEvictedOnManagerCluster,
-				api.TruncateConditionMessage(fmt.Sprintf("Evicted on manager: %s", evictedCond.Message)),
+				fmt.Sprintf("Evicted on manager: %s", evictedCond.Message),
 			), nil
 		})
 		if err != nil {
