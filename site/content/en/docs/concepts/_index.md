@@ -64,6 +64,11 @@ network throughput between the Pods.
 Quota management for workloads using Kubernetes
 [Dynamic Resource Allocation (DRA)](https://kubernetes.io/docs/concepts/scheduling-eviction/dynamic-resource-allocation/).
 
+### [Workload-Aware Scheduling](/docs/concepts/workload_aware_scheduling)
+
+How Kueue works with Kubernetes Workload-Aware Scheduling for Jobs, and the
+combinations to avoid.
+
 ## Glossary
 
 ### Quota Reservation
