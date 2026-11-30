@@ -18,6 +18,10 @@ limitations under the License.
 
 package v1alpha1
 
+// CapacityBufferConfigListerExpansion allows custom methods to be added to
+// CapacityBufferConfigLister.
+type CapacityBufferConfigListerExpansion interface{}
+
 // CapacityProviderListerExpansion allows custom methods to be added to
 // CapacityProviderLister.
 type CapacityProviderListerExpansion interface{}
@@ -26,6 +30,14 @@ type CapacityProviderListerExpansion interface{}
 // DynamicQuotaOrchestratorLister.
 type DynamicQuotaOrchestratorListerExpansion interface{}
 
+// MultiKueueCapacityProviderConfigListerExpansion allows custom methods to be added to
+// MultiKueueCapacityProviderConfigLister.
+type MultiKueueCapacityProviderConfigListerExpansion interface{}
+
 // PreemptionConfigListerExpansion allows custom methods to be added to
 // PreemptionConfigLister.
 type PreemptionConfigListerExpansion interface{}
+
+// PreemptionLimitListerExpansion allows custom methods to be added to
+// PreemptionLimitLister.
+type PreemptionLimitListerExpansion interface{}

@@ -25,9 +25,10 @@ import (
 	"golang.org/x/sync/errgroup"
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
-	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	apiequality "k8s.io/apimachinery/pkg/api/equality"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/labels"
+	"k8s.io/apimachinery/pkg/util/sets"
 	"k8s.io/client-go/tools/events"
 	"k8s.io/client-go/util/workqueue"
 	"k8s.io/klog/v2"
@@ -42,10 +43,12 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
 	kueue "sigs.k8s.io/kueue/apis/kueue/v1beta2"
+	qcache "sigs.k8s.io/kueue/pkg/cache/queue"
 	"sigs.k8s.io/kueue/pkg/constants"
 	controllerconstants "sigs.k8s.io/kueue/pkg/controller/constants"
 	coreindexer "sigs.k8s.io/kueue/pkg/controller/core/indexer"
 	"sigs.k8s.io/kueue/pkg/controller/jobframework"
+	jobframeworktas "sigs.k8s.io/kueue/pkg/controller/jobframework/tas"
 	podcontroller "sigs.k8s.io/kueue/pkg/controller/jobs/pod"
 	podconstants "sigs.k8s.io/kueue/pkg/controller/jobs/pod/constants"
 	"sigs.k8s.io/kueue/pkg/features"
@@ -72,18 +75,21 @@ var (
 
 type Reconciler struct {
 	integrationManager           *jobframework.IntegrationManager
+	queues                       *qcache.Manager
 	client                       client.Client
 	record                       events.EventRecorder
 	logName                      string
 	manageJobsWithoutQueueName   bool
 	managedJobsNamespaceSelector labels.Selector
+	labelKeysToCopy              sets.Set[string]
+	annotationsToCopy            sets.Set[string]
 	roleTracker                  *roletracker.RoleTracker
 	customLabels                 *metrics.CustomLabels
 }
 
 func (r *Reconciler) Reconcile(ctx context.Context, req reconcile.Request) (reconcile.Result, error) {
 	log := ctrl.LoggerFrom(ctx)
-	log.V(2).Info("Reconcile StatefulSet")
+	log.V(3).Info("Reconcile StatefulSet")
 
 	sts := &appsv1.StatefulSet{}
 	if err := r.client.Get(ctx, req.NamespacedName, sts); err != nil {
@@ -96,10 +102,23 @@ func (r *Reconciler) Reconcile(ctx context.Context, req reconcile.Request) (reco
 	var wlName string
 	var wl *kueue.Workload
 	if sts != nil {
+		if _, managed := managedByAnotherFramework(sts); managed {
+			return ctrl.Result{}, nil
+		}
 		var err error
 		wlName, wl, err = findWorkload(ctx, r.client, sts)
 		if err != nil {
 			return ctrl.Result{}, err
+		}
+		if wl == nil {
+			shouldManage, err := r.integrationManager.WorkloadShouldBeSuspended(ctx, sts, r.client,
+				r.manageJobsWithoutQueueName, r.managedJobsNamespaceSelector)
+			if err != nil {
+				return ctrl.Result{}, err
+			}
+			if !shouldManage {
+				return ctrl.Result{}, nil
+			}
 		}
 	}
 
@@ -114,13 +133,22 @@ func (r *Reconciler) Reconcile(ctx context.Context, req reconcile.Request) (reco
 		return r.ungatePods(ctx, req, sts, wlName)
 	})
 
+	var recheckAfter time.Duration
 	if sts != nil {
 		eg.Go(func() error {
-			return r.reconcileWorkload(ctx, sts, wl)
+			var err error
+			recheckAfter, err = r.reconcileWorkload(ctx, sts, wl)
+			return err
 		})
 	}
 
-	return ctrl.Result{}, eg.Wait()
+	if err := eg.Wait(); err != nil {
+		return ctrl.Result{}, err
+	}
+	if recheckAfter > 0 {
+		return ctrl.Result{RequeueAfter: recheckAfter}, nil
+	}
+	return ctrl.Result{}, nil
 }
 
 func (r *Reconciler) ungatePods(ctx context.Context, req reconcile.Request, sts *appsv1.StatefulSet, wlName string) error {
@@ -137,25 +165,31 @@ func (r *Reconciler) ungatePods(ctx context.Context, req reconcile.Request, sts 
 }
 
 func (r *Reconciler) ungatePod(ctx context.Context, sts *appsv1.StatefulSet, wlName string, pod *corev1.Pod) error {
-	log := ctrl.LoggerFrom(ctx).WithValues("pod", klog.KObj(pod), "group", utilpod.GetPodGroupName(pod))
-	return client.IgnoreNotFound(clientutil.Patch(ctx, r.client, pod, func() (bool, error) {
-		var updated bool
-		log = log.WithValues("pod", klog.KObj(pod), "group", utilpod.GetPodGroupName(pod))
-		if r.setDefault(sts, wlName, pod) {
-			log.V(3).Info("Updating pod in group")
-			updated = true
-		}
+	var defaulted, ungated, queueSynced bool
+	if err := clientutil.Patch(ctx, r.client, pod, func() (bool, error) {
+		defaulted = r.setDefault(sts, wlName, pod)
 		// Kueue stops managing the Pods of a deleted StatefulSet, so it releases them.
-		if sts == nil && utilstatefulset.UngatePod(pod) {
-			log.V(3).Info("Ungating pod in group")
-			updated = true
+		ungated = sts == nil && utilstatefulset.UngatePod(pod)
+		queueSynced = r.syncQueueLabel(sts, pod)
+		return defaulted || ungated || queueSynced, nil
+	}); err != nil {
+		return client.IgnoreNotFound(err)
+	}
+	if defaulted || ungated || queueSynced {
+		if logV := ctrl.LoggerFrom(ctx).V(3); logV.Enabled() {
+			logV = logV.WithValues("pod", klog.KObj(pod), "group", utilpod.GetPodGroupName(pod))
+			if defaulted {
+				logV.Info("Updated pod in group")
+			}
+			if ungated {
+				logV.Info("Ungated pod in group")
+			}
+			if queueSynced {
+				logV.Info("Synced queue label")
+			}
 		}
-		if r.syncQueueLabel(sts, pod) {
-			log.V(3).Info("Syncing queue label")
-			updated = true
-		}
-		return updated, nil
-	}))
+	}
+	return nil
 }
 
 func (r *Reconciler) syncQueueLabel(sts *appsv1.StatefulSet, pod *corev1.Pod) bool {
@@ -222,10 +256,11 @@ func (r *Reconciler) setDefault(sts *appsv1.StatefulSet, wlName string, pod *cor
 	return true
 }
 
-// findWorkload returns the workload name and object for the given StatefulSet,
-// falling back to the legacy name (without UID) if no workload exists under the new name.
+// findWorkload returns the workload name and object for the given StatefulSet.
+// When DisableStatefulSetWorkloadNameFallback is disabled, it falls back to the legacy name (without UID)
+// if no workload exists under the new name.
 // If no workload exists under either name, it returns the default workload name and a nil workload.
-// TODO(#9497, v0.20): Remove legacy fallback.
+// TODO(#17936): Remove legacy fallback when DisableStatefulSetWorkloadNameFallback is GAed.
 func findWorkload(ctx context.Context, c client.Client, sts *appsv1.StatefulSet) (string, *kueue.Workload, error) {
 	wlName := GetWorkloadName(GetOwnerUID(sts), sts.Name)
 	wl := &kueue.Workload{}
@@ -236,38 +271,43 @@ func findWorkload(ctx context.Context, c client.Client, sts *appsv1.StatefulSet)
 	if err == nil {
 		return wlName, wl, nil
 	}
-	legacyName := GetWorkloadName("", sts.Name)
-	if err := c.Get(ctx, client.ObjectKey{Namespace: sts.Namespace, Name: legacyName}, wl); err == nil {
-		ctrl.LoggerFrom(ctx).V(3).Info("Using legacy workload name", "legacyName", legacyName, "newName", wlName)
-		return legacyName, wl, nil
-	} else if !apierrors.IsNotFound(err) {
-		return wlName, nil, err
+	if !features.Enabled(features.DisableStatefulSetWorkloadNameFallback) {
+		legacyName := GetWorkloadName("", sts.Name)
+		if err := c.Get(ctx, client.ObjectKey{Namespace: sts.Namespace, Name: legacyName}, wl); err == nil {
+			ctrl.LoggerFrom(ctx).V(3).Info("Using legacy workload name",
+				"legacyWorkload", klog.KRef(sts.Namespace, legacyName),
+				"defaultWorkload", klog.KRef(sts.Namespace, wlName))
+			return legacyName, wl, nil
+		} else if client.IgnoreNotFound(err) != nil {
+			return wlName, nil, err
+		}
 	}
 	return wlName, nil, nil
 }
 
-func (r *Reconciler) reconcileWorkload(ctx context.Context, sts *appsv1.StatefulSet, wl *kueue.Workload) error {
+func (r *Reconciler) reconcileWorkload(ctx context.Context, sts *appsv1.StatefulSet, wl *kueue.Workload) (time.Duration, error) {
 	replicas := ptr.Deref(sts.Spec.Replicas, 1)
 	queueName := jobframework.QueueNameForObject(sts)
 
 	if wl == nil {
 		_, isMultiKueueRemote := sts.Labels[kueue.MultiKueueOriginLabel]
 		if replicas > 0 && (queueName != "" || r.manageJobsWithoutQueueName) && !isMultiKueueRemote {
-			return r.createPrebuiltWorkload(ctx, sts)
+			return 0, r.createPrebuiltWorkload(ctx, sts)
 		}
-		return nil
+		return 0, nil
 	}
 
 	hasOwnerReference, err := controllerutil.HasOwnerReference(wl.OwnerReferences, sts, r.client.Scheme())
 	if err != nil {
-		return err
+		return 0, err
 	}
 
 	var shouldUpdate bool
 	// Initialize retry-idempotent flags early so that a partial failure in a
 	// previous reconcile (e.g. owner-ref update succeeded but status patch
 	// failed) does not leave the workload stuck.
-	shouldReleaseReservation := replicas == 0 && workload.HasActiveQuotaReservation(wl) && !workloadfinish.IsFinished(wl) && workload.IsActive(wl)
+	isActiveUnfinished := !workloadfinish.IsFinished(wl) && workload.IsActive(wl)
+	shouldPutOnHold := replicas == 0 && isActiveUnfinished && !workload.IsOnHold(wl)
 	shouldClearOnHold := replicas > 0 && workload.IsOnHold(wl)
 
 	switch {
@@ -275,11 +315,9 @@ func (r *Reconciler) reconcileWorkload(ctx context.Context, sts *appsv1.Stateful
 		// Keep the owner reference when scaling to zero so that the workload
 		// is not considered orphaned by the workload controller. The workload
 		// will be put on hold instead.
-	case !hasOwnerReference && replicas == 0:
-		// Owner reference was already removed in a previous reconcile (before
-		// OnHold was introduced), but quota reservation release may have
-		// failed. Retry the release if still active.
-	case !hasOwnerReference && replicas > 0:
+	case !hasOwnerReference && (replicas > 0 || isActiveUnfinished):
+		// Restore ownership for active legacy Workloads, including at zero replicas,
+		// so Workload status transitions requeue this StatefulSet.
 		shouldUpdate = true
 		err = controllerutil.SetOwnerReference(sts, wl, r.client.Scheme())
 		if wl.Annotations == nil {
@@ -289,7 +327,7 @@ func (r *Reconciler) reconcileWorkload(ctx context.Context, sts *appsv1.Stateful
 		wl.Annotations[controllerconstants.JobOwnerNameAnnotation] = sts.Name
 	}
 	if err != nil {
-		return err
+		return 0, err
 	}
 
 	if replicas > 0 && wl.Spec.QueueName != queueName {
@@ -308,6 +346,18 @@ func (r *Reconciler) reconcileWorkload(ctx context.Context, sts *appsv1.Stateful
 		}
 	}
 
+	// Use the current topology request while the Workload is waiting for quota.
+	if replicas > 0 && !workload.HasQuotaReservation(wl) && features.Enabled(features.TopologyAwareScheduling) {
+		topologyRequest, err := podSetTopologyRequest(sts)
+		if err != nil {
+			return 0, err
+		}
+		if !apiequality.Semantic.DeepEqual(wl.Spec.PodSets[0].TopologyRequest, topologyRequest) {
+			wl.Spec.PodSets[0].TopologyRequest = topologyRequest
+			shouldUpdate = true
+		}
+	}
+
 	var admissionGatedByUpdated bool
 	if features.Enabled(features.AdmissionGatedBy) {
 		admissionGatedByUpdated = jobframework.PropagateAdmissionGatedByAnnotation(sts, wl)
@@ -315,35 +365,69 @@ func (r *Reconciler) reconcileWorkload(ctx context.Context, sts *appsv1.Stateful
 	}
 
 	var waitForPodsReadyUpdated bool
+	var waitForPodsReadyEvent jobframework.WaitForPodsReadyEvent
 	if waitforpodsready.WorkloadLevelWaitForPodsReadyEnabled() {
-		waitForPodsReadyUpdated, err = jobframework.PropagateWaitForPodsReadyAnnotation(sts, wl)
-		if err != nil {
-			return err
-		}
+		waitForPodsReadyUpdated, waitForPodsReadyEvent = jobframework.SyncWaitForPodsReady(ctx, sts, wl)
 		shouldUpdate = waitForPodsReadyUpdated || shouldUpdate
 	}
 
 	if shouldUpdate {
 		if err := r.client.Update(ctx, wl); err != nil {
-			return err
+			return 0, err
 		}
 	}
 	if admissionGatedByUpdated {
 		jobframework.RecordAdmissionGatedByUpdateEvent(r.record, sts)
 	}
 
-	if waitForPodsReadyUpdated {
-		jobframework.RecordWaitForPodsReadyUpdateEvent(r.record, sts)
+	if waitForPodsReadyEvent != jobframework.WaitForPodsReadyEventNone {
+		jobframework.RecordWaitForPodsReadyUpdateEvent(r.record, sts, wl, waitForPodsReadyEvent)
 	}
-	if shouldReleaseReservation {
-		return r.releaseScaleDownReservation(ctx, wl)
+	if shouldPutOnHold {
+		hasActivePods, recheckAfter, err := r.hasActiveOwnedPods(ctx, sts, time.Now())
+		if err != nil {
+			return 0, err
+		}
+		if hasActivePods {
+			ctrl.LoggerFrom(ctx).V(4).Info("Waiting for active StatefulSet Pods before putting Workload on hold",
+				"statefulSet", klog.KObj(sts), "workload", klog.KObj(wl))
+			return recheckAfter, nil
+		}
+		return 0, r.putWorkloadOnHold(ctx, wl)
 	}
 
 	if shouldClearOnHold {
-		return r.clearOnHold(ctx, wl)
+		return 0, r.clearOnHold(ctx, wl)
 	}
 
-	return nil
+	return 0, nil
+}
+
+func (r *Reconciler) hasActiveOwnedPods(ctx context.Context, sts *appsv1.StatefulSet, now time.Time) (bool, time.Duration, error) {
+	pods := &corev1.PodList{}
+	if err := r.client.List(ctx, pods, client.InNamespace(sts.Namespace), client.MatchingFields{
+		coreindexer.OwnerReferenceIndexKey(gvk): sts.Name,
+	}); err != nil {
+		return false, 0, err
+	}
+	var recheckAfter time.Duration
+	for i := range pods.Items {
+		pod := &pods.Items[i]
+		owner := metav1.GetControllerOf(pod)
+		if owner == nil || owner.UID != sts.UID || owner.Kind != gvk.Kind ||
+			owner.APIVersion != gvk.GroupVersion().String() {
+			continue
+		}
+		active, after := podcontroller.PodActivity(pod, now)
+		if !active {
+			continue
+		}
+		if after == 0 {
+			return true, 0, nil
+		}
+		recheckAfter = max(recheckAfter, after)
+	}
+	return recheckAfter > 0, recheckAfter, nil
 }
 
 func (r *Reconciler) clearOnHold(ctx context.Context, wl *kueue.Workload) error {
@@ -355,7 +439,8 @@ func (r *Reconciler) clearOnHold(ctx context.Context, wl *kueue.Workload) error 
 		// so the workload becomes admissible again and can be requeued.
 		reason := workload.UnadmittedWorkloadReasonWithFallback(
 			kueue.WorkloadQuotaReservedReasonPendingEvaluation,
-			kueue.WorkloadPending, //nolint:staticcheck // SA1019: fallback
+			//nolint:staticcheck // SA1019: fallback for the disabled feature gate.
+			kueue.WorkloadPending,
 		)
 		changed := workload.UnsetQuotaReservationWithCondition(
 			wl,
@@ -367,8 +452,8 @@ func (r *Reconciler) clearOnHold(ctx context.Context, wl *kueue.Workload) error 
 	}, clientutil.WithRetryOnConflict())
 }
 
-func (r *Reconciler) releaseScaleDownReservation(ctx context.Context, wl *kueue.Workload) error {
-	if wl == nil || workloadfinish.IsFinished(wl) || !workload.HasActiveQuotaReservation(wl) {
+func (r *Reconciler) putWorkloadOnHold(ctx context.Context, wl *kueue.Workload) error {
+	if wl == nil || workloadfinish.IsFinished(wl) || !workload.IsActive(wl) || workload.IsOnHold(wl) {
 		return nil
 	}
 
@@ -404,7 +489,7 @@ func (r *Reconciler) createPrebuiltWorkload(ctx context.Context, sts *appsv1.Sta
 		"Created Workload: %v", workload.Key(createdWorkload),
 	)
 
-	jobframework.RecordWorkloadCreationLatency(ctx, sts, sts.GroupVersionKind().Kind, createdWorkload, r.customLabels, r.roleTracker)
+	jobframework.RecordWorkloadCreationLatency(ctx, sts, sts.GroupVersionKind().Kind, createdWorkload, r.queues, r.customLabels, r.roleTracker)
 
 	return nil
 }
@@ -421,16 +506,14 @@ func (r *Reconciler) constructWorkload(sts *appsv1.StatefulSet) (*kueue.Workload
 	jobframework.SanitizePodSet(&podSet)
 
 	if features.Enabled(features.TopologyAwareScheduling) {
-		topologyRequest, err := jobframework.NewPodSetTopologyRequest(sts.Spec.Template.ObjectMeta.DeepCopy()).
-			PodIndexLabel(new(appsv1.PodIndexLabel)).
-			Build()
+		topologyRequest, err := podSetTopologyRequest(sts)
 		if err != nil {
 			return nil, err
 		}
 		podSet.TopologyRequest = topologyRequest
 	}
 
-	wl := podcontroller.NewGroupWorkload(GetWorkloadName(GetOwnerUID(sts), sts.Name), sts, []kueue.PodSet{podSet}, nil, nil)
+	wl := podcontroller.NewGroupWorkload(GetWorkloadName(GetOwnerUID(sts), sts.Name), sts, []kueue.PodSet{podSet}, r.labelKeysToCopy, r.annotationsToCopy)
 
 	if wl.Labels == nil {
 		wl.Labels = make(map[string]string, 1)
@@ -453,12 +536,21 @@ func (r *Reconciler) constructWorkload(sts *appsv1.StatefulSet) (*kueue.Workload
 	return wl, nil
 }
 
+func podSetTopologyRequest(sts *appsv1.StatefulSet) (*kueue.PodSetTopologyRequest, error) {
+	return jobframeworktas.NewPodSetTopologyRequest(sts.Spec.Template.ObjectMeta.DeepCopy()).
+		PodIndexLabel(new(appsv1.PodIndexLabel)).
+		Build()
+}
+
 func (r *Reconciler) SetupWithManager(mgr ctrl.Manager) error {
-	ctrl.Log.V(3).Info("Setting up StatefulSet reconciler")
+	mgr.GetLogger().WithName(r.logName).V(1).Info("Setting up StatefulSet reconciler")
 	return ctrl.NewControllerManagedBy(mgr).
 		For(&appsv1.StatefulSet{}).
 		WithEventFilter(r).
 		Watches(&corev1.Pod{}, &podHandler{}).
+		Watches(&kueue.Workload{}, handler.EnqueueRequestForOwner(
+			mgr.GetScheme(), mgr.GetRESTMapper(), &appsv1.StatefulSet{},
+		)).
 		WithOptions(controller.Options{
 			LogConstructor: roletracker.NewLogConstructor(r.roleTracker, "statefulset-reconciler"),
 		}).
@@ -467,14 +559,20 @@ func (r *Reconciler) SetupWithManager(mgr ctrl.Manager) error {
 
 func NewReconciler(_ context.Context, client client.Client, _ client.FieldIndexer, eventRecorder events.EventRecorder, opts ...jobframework.Option) (jobframework.JobReconcilerInterface, error) {
 	options := jobframework.ProcessOptions(opts...)
+	if options.IntegrationManager == nil {
+		options.IntegrationManager = jobframework.NewIntegrationManager()
+	}
 
 	return &Reconciler{
 		integrationManager:           options.IntegrationManager,
+		queues:                       options.Queues,
 		client:                       client,
 		record:                       eventRecorder,
 		logName:                      "statefulset-reconciler",
 		manageJobsWithoutQueueName:   options.ManageJobsWithoutQueueName,
 		managedJobsNamespaceSelector: options.ManagedJobsNamespaceSelector,
+		labelKeysToCopy:              options.LabelKeysToCopy,
+		annotationsToCopy:            options.AnnotationsToCopy,
 		roleTracker:                  options.RoleTracker,
 		customLabels:                 options.CustomLabels,
 	}, nil
@@ -508,7 +606,7 @@ func (r *Reconciler) handle(obj client.Object) bool {
 		return true
 	}
 
-	log := r.logger().WithValues("statefulset", klog.KObj(sts))
+	log := r.logger().WithValues("statefulSet", klog.KObj(sts))
 	ctx := ctrl.LoggerInto(context.Background(), log)
 
 	if frameworkName, managed := managedByAnotherFramework(sts); managed {
@@ -539,14 +637,16 @@ func (h *podHandler) Create(_ context.Context, e event.CreateEvent, q workqueue.
 
 func (h *podHandler) Update(_ context.Context, e event.UpdateEvent, q workqueue.TypedRateLimitingInterface[reconcile.Request]) {
 	h.handle(e.ObjectNew, q)
+	h.handle(e.ObjectOld, q)
 }
 
-func (h *podHandler) Delete(context.Context, event.DeleteEvent, workqueue.TypedRateLimitingInterface[reconcile.Request]) {
+func (h *podHandler) Delete(_ context.Context, e event.DeleteEvent, q workqueue.TypedRateLimitingInterface[reconcile.Request]) {
+	h.handle(e.Object, q)
 }
 
 func (h *podHandler) handle(obj client.Object, q workqueue.TypedRateLimitingInterface[reconcile.Request]) {
 	pod, isPod := obj.(*corev1.Pod)
-	if !isPod || pod.Annotations[podconstants.SuspendedByParentAnnotation] != FrameworkName {
+	if !isPod {
 		return
 	}
 	if controllerRef := metav1.GetControllerOf(pod); controllerRef != nil {

@@ -39,7 +39,6 @@ import (
 	configapi "sigs.k8s.io/kueue/apis/config/v1beta2"
 	kueue "sigs.k8s.io/kueue/apis/kueue/v1beta2"
 	"sigs.k8s.io/kueue/pkg/cache/hierarchy"
-	"sigs.k8s.io/kueue/pkg/features"
 	"sigs.k8s.io/kueue/pkg/metrics"
 	"sigs.k8s.io/kueue/pkg/resources"
 	"sigs.k8s.io/kueue/pkg/util/queue"
@@ -50,7 +49,6 @@ import (
 
 func TestCacheClusterQueueOperations(t *testing.T) {
 	now := time.Now().Truncate(time.Second)
-	ctx, _ := utiltesting.ContextWithLog(t)
 	initialClusterQueues := []kueue.ClusterQueue{
 		*utiltestingapi.MakeClusterQueue("a").
 			ResourceGroup(
@@ -88,7 +86,8 @@ func TestCacheClusterQueueOperations(t *testing.T) {
 			}).
 			Obj(),
 	}
-	setup := func(log logr.Logger, cache *Cache) error {
+	setup := func(ctx context.Context, cache *Cache) error {
+		log := ctrl.LoggerFrom(ctx)
 		cache.AddOrUpdateResourceFlavor(log,
 			utiltestingapi.MakeResourceFlavor("default").
 				NodeLabel("cpuType", "default").
@@ -100,17 +99,15 @@ func TestCacheClusterQueueOperations(t *testing.T) {
 		}
 		return nil
 	}
-	cases := []struct {
-		name              string
-		operation         func(log logr.Logger, cache *Cache) error
+	cases := map[string]struct {
+		operation         func(ctx context.Context, cache *Cache) error
 		clientObjects     []client.Object
 		wantClusterQueues map[kueue.ClusterQueueReference]*clusterQueue
 		wantCohorts       map[kueue.CohortReference]sets.Set[kueue.ClusterQueueReference]
 	}{
-		{
-			name: "add",
-			operation: func(log logr.Logger, cache *Cache) error {
-				return setup(log, cache)
+		"add": {
+			operation: func(ctx context.Context, cache *Cache) error {
+				return setup(ctx, cache)
 			},
 			wantClusterQueues: map[kueue.ClusterQueueReference]*clusterQueue{
 				"a": {
@@ -176,9 +173,8 @@ func TestCacheClusterQueueOperations(t *testing.T) {
 				"two": sets.New[kueue.ClusterQueueReference]("c", "e", "f"),
 			},
 		},
-		{
-			name: "add ClusterQueue with preemption policies",
-			operation: func(log logr.Logger, cache *Cache) error {
+		"add ClusterQueue with preemption policies": {
+			operation: func(ctx context.Context, cache *Cache) error {
 				cq := utiltestingapi.MakeClusterQueue("foo").Preemption(kueue.ClusterQueuePreemption{
 					ReclaimWithinCohort: kueue.PreemptionPolicyLowerPriority,
 					WithinClusterQueue:  kueue.PreemptionPolicyLowerPriority,
@@ -203,9 +199,8 @@ func TestCacheClusterQueueOperations(t *testing.T) {
 				},
 			},
 		},
-		{
-			name: "add ClusterQueue with fair sharing weight",
-			operation: func(log logr.Logger, cache *Cache) error {
+		"add ClusterQueue with fair sharing weight": {
+			operation: func(ctx context.Context, cache *Cache) error {
 				cq := utiltestingapi.MakeClusterQueue("foo").FairWeight(resource.MustParse("2")).Obj()
 				if err := cache.AddClusterQueue(ctx, cq); err != nil {
 					return fmt.Errorf("failed to add ClusterQueue: %w", err)
@@ -224,9 +219,9 @@ func TestCacheClusterQueueOperations(t *testing.T) {
 				},
 			},
 		},
-		{
-			name: "add flavors after queue capacities",
-			operation: func(log logr.Logger, cache *Cache) error {
+		"add flavors after queue capacities": {
+			operation: func(ctx context.Context, cache *Cache) error {
+				log := ctrl.LoggerFrom(ctx)
 				for _, c := range initialClusterQueues {
 					if err := cache.AddClusterQueue(ctx, &c); err != nil {
 						return fmt.Errorf("failed adding ClusterQueue: %w", err)
@@ -302,10 +297,10 @@ func TestCacheClusterQueueOperations(t *testing.T) {
 				"two": sets.New[kueue.ClusterQueueReference]("c", "e", "f"),
 			},
 		},
-		{
-			name: "update",
-			operation: func(log logr.Logger, cache *Cache) error {
-				err := setup(log, cache)
+		"update": {
+			operation: func(ctx context.Context, cache *Cache) error {
+				log := ctrl.LoggerFrom(ctx)
+				err := setup(ctx, cache)
 				if err != nil {
 					return err
 				}
@@ -403,9 +398,9 @@ func TestCacheClusterQueueOperations(t *testing.T) {
 				"two": sets.New[kueue.ClusterQueueReference]("a", "c", "e", "f"),
 			},
 		},
-		{
-			name: "shouldn't delete usage resources on update ClusterQueue",
-			operation: func(log logr.Logger, cache *Cache) error {
+		"shouldn't delete usage resources on update ClusterQueue": {
+			operation: func(ctx context.Context, cache *Cache) error {
+				log := ctrl.LoggerFrom(ctx)
 				cache.AddOrUpdateResourceFlavor(log,
 					utiltestingapi.MakeResourceFlavor("default").
 						NodeLabel("cpuType", "default").
@@ -432,7 +427,7 @@ func TestCacheClusterQueueOperations(t *testing.T) {
 					Condition(metav1.Condition{Type: kueue.WorkloadAdmitted, Status: metav1.ConditionTrue}).
 					Obj()
 
-				cache.AddOrUpdateWorkload(t.Context(), log, wl)
+				cache.AddOrUpdateWorkload(ctx, log, wl)
 
 				cq = utiltestingapi.MakeClusterQueue("a").
 					ResourceGroup(*utiltestingapi.MakeFlavorQuotas("default").Obj()).
@@ -490,13 +485,13 @@ func TestCacheClusterQueueOperations(t *testing.T) {
 				"one": sets.New[kueue.ClusterQueueReference]("a"),
 			},
 		},
-		{
-			// Cohort one is deleted, as its members move
-			// to another Cohort (or no Cohort). Cohort two
-			// is deleted as all of its members are deleted.
-			name: "implicit Cohorts created and deleted",
-			operation: func(log logr.Logger, cache *Cache) error {
-				_ = setup(log, cache)
+		// Cohort one is deleted, as its members move
+		// to another Cohort (or no Cohort). Cohort two
+		// is deleted as all of its members are deleted.
+		"implicit Cohorts created and deleted": {
+			operation: func(ctx context.Context, cache *Cache) error {
+				log := ctrl.LoggerFrom(ctx)
+				_ = setup(ctx, cache)
 				updateCqs := []kueue.ClusterQueue{
 					*utiltestingapi.MakeClusterQueue("a").NamespaceSelector(nil).Cohort("three").Obj(),
 					*utiltestingapi.MakeClusterQueue("b").NamespaceSelector(nil).Obj(),
@@ -548,10 +543,9 @@ func TestCacheClusterQueueOperations(t *testing.T) {
 				"three": sets.New[kueue.ClusterQueueReference]("a", "c"),
 			},
 		},
-		{
-			name: "delete",
-			operation: func(log logr.Logger, cache *Cache) error {
-				err := setup(log, cache)
+		"delete": {
+			operation: func(ctx context.Context, cache *Cache) error {
+				err := setup(ctx, cache)
 				if err != nil {
 					return err
 				}
@@ -613,10 +607,10 @@ func TestCacheClusterQueueOperations(t *testing.T) {
 				"two": sets.New[kueue.ClusterQueueReference]("c", "e", "f"),
 			},
 		},
-		{
-			name: "add resource flavors",
-			operation: func(log logr.Logger, cache *Cache) error {
-				err := setup(log, cache)
+		"add resource flavors": {
+			operation: func(ctx context.Context, cache *Cache) error {
+				log := ctrl.LoggerFrom(ctx)
+				err := setup(ctx, cache)
 				if err != nil {
 					return err
 				}
@@ -687,9 +681,8 @@ func TestCacheClusterQueueOperations(t *testing.T) {
 				"two": sets.New[kueue.ClusterQueueReference]("c", "e", "f"),
 			},
 		},
-		{
-			name: "Add ClusterQueue with multiple resource groups",
-			operation: func(log logr.Logger, cache *Cache) error {
+		"Add ClusterQueue with multiple resource groups": {
+			operation: func(ctx context.Context, cache *Cache) error {
 				err := cache.AddClusterQueue(ctx,
 					utiltestingapi.MakeClusterQueue("foo").
 						ResourceGroup(
@@ -724,9 +717,8 @@ func TestCacheClusterQueueOperations(t *testing.T) {
 				},
 			},
 		},
-		{
-			name: "add cluster queue with missing check",
-			operation: func(log logr.Logger, cache *Cache) error {
+		"add cluster queue with missing check": {
+			operation: func(ctx context.Context, cache *Cache) error {
 				err := cache.AddClusterQueue(ctx,
 					utiltestingapi.MakeClusterQueue("foo").
 						AdmissionChecks("check1", "check2").
@@ -753,9 +745,9 @@ func TestCacheClusterQueueOperations(t *testing.T) {
 			},
 			wantCohorts: map[kueue.CohortReference]sets.Set[kueue.ClusterQueueReference]{},
 		},
-		{
-			name: "add check after queue creation",
-			operation: func(log logr.Logger, cache *Cache) error {
+		"add check after queue creation": {
+			operation: func(ctx context.Context, cache *Cache) error {
+				log := ctrl.LoggerFrom(ctx)
 				err := cache.AddClusterQueue(ctx,
 					utiltestingapi.MakeClusterQueue("foo").
 						AdmissionChecks("check1", "check2").
@@ -785,9 +777,9 @@ func TestCacheClusterQueueOperations(t *testing.T) {
 			},
 			wantCohorts: map[kueue.CohortReference]sets.Set[kueue.ClusterQueueReference]{},
 		},
-		{
-			name: "remove check after queue creation",
-			operation: func(log logr.Logger, cache *Cache) error {
+		"remove check after queue creation": {
+			operation: func(ctx context.Context, cache *Cache) error {
+				log := ctrl.LoggerFrom(ctx)
 				cache.AddOrUpdateAdmissionCheck(log, utiltestingapi.MakeAdmissionCheck("check1").Active(metav1.ConditionTrue).Obj())
 				cache.AddOrUpdateAdmissionCheck(log, utiltestingapi.MakeAdmissionCheck("check2").Active(metav1.ConditionTrue).Obj())
 				err := cache.AddClusterQueue(ctx,
@@ -818,9 +810,9 @@ func TestCacheClusterQueueOperations(t *testing.T) {
 			},
 			wantCohorts: map[kueue.CohortReference]sets.Set[kueue.ClusterQueueReference]{},
 		},
-		{
-			name: "inactivate check after queue creation",
-			operation: func(log logr.Logger, cache *Cache) error {
+		"inactivate check after queue creation": {
+			operation: func(ctx context.Context, cache *Cache) error {
+				log := ctrl.LoggerFrom(ctx)
 				cache.AddOrUpdateAdmissionCheck(log, utiltestingapi.MakeAdmissionCheck("check1").Active(metav1.ConditionTrue).Obj())
 				cache.AddOrUpdateAdmissionCheck(log, utiltestingapi.MakeAdmissionCheck("check2").Active(metav1.ConditionTrue).Obj())
 				err := cache.AddClusterQueue(ctx,
@@ -851,8 +843,7 @@ func TestCacheClusterQueueOperations(t *testing.T) {
 			},
 			wantCohorts: map[kueue.CohortReference]sets.Set[kueue.ClusterQueueReference]{},
 		},
-		{
-			name: "add cluster queue after finished workloads",
+		"add cluster queue after finished workloads": {
 			clientObjects: []client.Object{
 				utiltestingapi.MakeLocalQueue("lq1", "ns").ClusterQueue("cq1").Obj(),
 				utiltestingapi.MakeWorkload("pending", "ns").Obj(),
@@ -878,7 +869,8 @@ func TestCacheClusterQueueOperations(t *testing.T) {
 						Obj(), now,
 				).AdmittedAt(true, now).Finished().Obj(),
 			},
-			operation: func(log logr.Logger, cache *Cache) error {
+			operation: func(ctx context.Context, cache *Cache) error {
+				log := ctrl.LoggerFrom(ctx)
 				cache.AddOrUpdateResourceFlavor(log, utiltestingapi.MakeResourceFlavor("f1").Obj())
 				err := cache.AddClusterQueue(ctx,
 					utiltestingapi.MakeClusterQueue("cq1").
@@ -946,9 +938,8 @@ func TestCacheClusterQueueOperations(t *testing.T) {
 			},
 			wantCohorts: map[kueue.CohortReference]sets.Set[kueue.ClusterQueueReference]{},
 		},
-		{
-			name: "add CQ with multiple resource groups and flavors",
-			operation: func(log logr.Logger, cache *Cache) error {
+		"add CQ with multiple resource groups and flavors": {
+			operation: func(ctx context.Context, cache *Cache) error {
 				cq := utiltestingapi.MakeClusterQueue("foo").
 					ResourceGroup(
 						kueue.FlavorQuotas{
@@ -1009,9 +1000,8 @@ func TestCacheClusterQueueOperations(t *testing.T) {
 				},
 			},
 		},
-		{
-			name: "create cohort",
-			operation: func(log logr.Logger, cache *Cache) error {
+		"create cohort": {
+			operation: func(ctx context.Context, cache *Cache) error {
 				cohort := utiltestingapi.MakeCohort("cohort").Obj()
 				return cache.AddOrUpdateCohort(cohort)
 			},
@@ -1019,9 +1009,8 @@ func TestCacheClusterQueueOperations(t *testing.T) {
 				"cohort": nil,
 			},
 		},
-		{
-			name: "create and delete cohort",
-			operation: func(log logr.Logger, cache *Cache) error {
+		"create and delete cohort": {
+			operation: func(ctx context.Context, cache *Cache) error {
 				cohort := utiltestingapi.MakeCohort("cohort").Obj()
 				_ = cache.AddOrUpdateCohort(cohort)
 				cache.DeleteCohort(kueue.CohortReference(cohort.Name))
@@ -1029,9 +1018,8 @@ func TestCacheClusterQueueOperations(t *testing.T) {
 			},
 			wantCohorts: nil,
 		},
-		{
-			name: "cohort remains after deletion when child exists",
-			operation: func(log logr.Logger, cache *Cache) error {
+		"cohort remains after deletion when child exists": {
+			operation: func(ctx context.Context, cache *Cache) error {
 				cohort := utiltestingapi.MakeCohort("cohort").Obj()
 				_ = cache.AddOrUpdateCohort(cohort)
 
@@ -1057,12 +1045,17 @@ func TestCacheClusterQueueOperations(t *testing.T) {
 		},
 	}
 
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			_, log := utiltesting.ContextWithLog(t)
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			ctx, _ := utiltesting.ContextWithLog(t)
 			cache := New(utiltesting.NewFakeClient(tc.clientObjects...))
-			if err := tc.operation(log, cache); err != nil {
+			if err := tc.operation(ctx, cache); err != nil {
 				t.Errorf("Unexpected error during test operation: %s", err)
+			}
+			for _, cq := range tc.wantClusterQueues {
+				if cq.AssignmentPlanner == "" {
+					cq.AssignmentPlanner = kueue.KueueNative
+				}
 			}
 			if diff := cmp.Diff(tc.wantClusterQueues, cache.hm.ClusterQueues(),
 				cmpopts.IgnoreFields(clusterQueue{}, "ResourceGroups"),
@@ -1153,16 +1146,14 @@ func TestCacheWorkloadOperations(t *testing.T) {
 		UsedResources resources.FlavorResourceQuantities
 	}
 
-	steps := []struct {
-		name               string
+	steps := map[string]struct {
 		operation          func(log logr.Logger, cache *Cache) error
 		wantResults        map[kueue.ClusterQueueReference]result
 		wantError          string
 		wantLocalQueue     queue.LocalQueueReference
 		wantQueuesAssigned map[workload.Reference]kueue.ClusterQueueReference
 	}{
-		{
-			name: "add",
+		"add": {
 			operation: func(log logr.Logger, cache *Cache) error {
 				workloads := []*kueue.Workload{
 					utiltestingapi.MakeWorkload("a", "").PodSets(podSets...).ReserveQuotaAt(&kueue.Admission{
@@ -1192,8 +1183,7 @@ func TestCacheWorkloadOperations(t *testing.T) {
 				},
 			},
 		},
-		{
-			name: "add error clusterQueue doesn't exist",
+		"add error clusterQueue doesn't exist": {
 			operation: func(log logr.Logger, cache *Cache) error {
 				w := utiltestingapi.MakeWorkload("d", "").ReserveQuotaAt(&kueue.Admission{
 					ClusterQueue: "three",
@@ -1217,8 +1207,7 @@ func TestCacheWorkloadOperations(t *testing.T) {
 				},
 			},
 		},
-		{
-			name: "add already exists",
+		"add already exists": {
 			operation: func(log logr.Logger, cache *Cache) error {
 				w := utiltestingapi.MakeWorkload("b", "").ReserveQuotaAt(&kueue.Admission{
 					ClusterQueue: "one",
@@ -1241,8 +1230,7 @@ func TestCacheWorkloadOperations(t *testing.T) {
 				},
 			},
 		},
-		{
-			name: "AddOrUpdateWorkload; finished workload removed",
+		"AddOrUpdateWorkload; finished workload removed": {
 			operation: func(log logr.Logger, cache *Cache) error {
 				w := utiltestingapi.MakeWorkload("b", "").ReserveQuotaAt(&kueue.Admission{
 					ClusterQueue: "one",
@@ -1265,8 +1253,7 @@ func TestCacheWorkloadOperations(t *testing.T) {
 				},
 			},
 		},
-		{
-			name: "AddOrUpdateWorkload; quota assigned -> quota unassigned",
+		"AddOrUpdateWorkload; quota assigned -> quota unassigned": {
 			operation: func(log logr.Logger, cache *Cache) error {
 				w := utiltestingapi.MakeWorkload("b", "").Obj()
 				if cache.AddOrUpdateWorkload(t.Context(), log, w) {
@@ -1287,8 +1274,7 @@ func TestCacheWorkloadOperations(t *testing.T) {
 				},
 			},
 		},
-		{
-			name: "AddOrUpdateWorkload; quota not assigned -> quota still not assigned",
+		"AddOrUpdateWorkload; quota not assigned -> quota still not assigned": {
 			operation: func(log logr.Logger, cache *Cache) error {
 				w := utiltestingapi.MakeWorkload("d", "").Obj()
 				if cache.AddOrUpdateWorkload(t.Context(), log, w) {
@@ -1309,8 +1295,7 @@ func TestCacheWorkloadOperations(t *testing.T) {
 				},
 			},
 		},
-		{
-			name: "update cluster queue for a workload",
+		"update cluster queue for a workload": {
 			operation: func(log logr.Logger, cache *Cache) error {
 				latest := utiltestingapi.MakeWorkload("a", "").PodSets(podSets...).ReserveQuotaAt(&kueue.Admission{
 					ClusterQueue:      "two",
@@ -1335,8 +1320,7 @@ func TestCacheWorkloadOperations(t *testing.T) {
 				},
 			},
 		},
-		{
-			name: "update error new ClusterQueue not found",
+		"update error new ClusterQueue not found": {
 			operation: func(log logr.Logger, cache *Cache) error {
 				latest := utiltestingapi.MakeWorkload("d", "").ReserveQuotaAt(&kueue.Admission{
 					ClusterQueue: "three",
@@ -1360,8 +1344,7 @@ func TestCacheWorkloadOperations(t *testing.T) {
 				},
 			},
 		},
-		{
-			name: "update workload which doesn't exist.",
+		"update workload which doesn't exist.": {
 			operation: func(log logr.Logger, cache *Cache) error {
 				latest := utiltestingapi.MakeWorkload("d", "").ReserveQuotaAt(&kueue.Admission{
 					ClusterQueue: "two",
@@ -1384,8 +1367,7 @@ func TestCacheWorkloadOperations(t *testing.T) {
 				},
 			},
 		},
-		{
-			name: "delete",
+		"delete": {
 			operation: func(log logr.Logger, cache *Cache) error {
 				w := utiltestingapi.MakeWorkload("a", "").ReserveQuotaAt(&kueue.Admission{
 					ClusterQueue: "one",
@@ -1402,8 +1384,7 @@ func TestCacheWorkloadOperations(t *testing.T) {
 				},
 			},
 		},
-		{
-			name: "delete workload with cancelled admission",
+		"delete workload with cancelled admission": {
 			operation: func(log logr.Logger, cache *Cache) error {
 				w := utiltestingapi.MakeWorkload("a", "").Obj()
 				return cache.DeleteWorkload(log, workload.Key(w))
@@ -1418,8 +1399,7 @@ func TestCacheWorkloadOperations(t *testing.T) {
 				},
 			},
 		},
-		{
-			name: "delete non-existing workload with cancelled admission",
+		"delete non-existing workload with cancelled admission": {
 			operation: func(log logr.Logger, cache *Cache) error {
 				w := utiltestingapi.MakeWorkload("d", "").Obj()
 				return cache.DeleteWorkload(log, workload.Key(w))
@@ -1437,8 +1417,7 @@ func TestCacheWorkloadOperations(t *testing.T) {
 				},
 			},
 		},
-		{
-			name: "delete error clusterQueue doesn't exist",
+		"delete workload after its clusterQueue is deleted": {
 			operation: func(log logr.Logger, cache *Cache) error {
 				cq := utiltestingapi.MakeClusterQueue("three").
 					ResourceGroup(
@@ -1461,7 +1440,6 @@ func TestCacheWorkloadOperations(t *testing.T) {
 
 				return cache.DeleteWorkload(log, workload.Key(w))
 			},
-			wantError: "cluster queue not found",
 			wantResults: map[kueue.ClusterQueueReference]result{
 				"one": {
 					Workloads: sets.New[workload.Reference]("/a", "/b"),
@@ -1478,11 +1456,9 @@ func TestCacheWorkloadOperations(t *testing.T) {
 				"/a": "one",
 				"/b": "one",
 				"/c": "two",
-				"/d": "three",
 			},
 		},
-		{
-			name: "delete workload which doesn't exist",
+		"delete workload which doesn't exist": {
 			operation: func(log logr.Logger, cache *Cache) error {
 				w := utiltestingapi.MakeWorkload("d", "").ReserveQuotaAt(&kueue.Admission{
 					ClusterQueue: "one",
@@ -1503,8 +1479,8 @@ func TestCacheWorkloadOperations(t *testing.T) {
 			},
 		},
 	}
-	for _, step := range steps {
-		t.Run(step.name, func(t *testing.T) {
+	for name, step := range steps {
+		t.Run(name, func(t *testing.T) {
 			cache := New(cl)
 			ctx, log := utiltesting.ContextWithLog(t)
 
@@ -1533,6 +1509,12 @@ func TestCacheWorkloadOperations(t *testing.T) {
 				gotResult[name] = result{
 					Workloads:     sets.KeySet(cq.Workloads),
 					UsedResources: cq.resourceNode.Usage,
+				}
+				// The cache builds its Infos without the scheduling hash.
+				for wlKey, wi := range cq.Workloads {
+					if wi.SchedulingHash != "" {
+						t.Errorf("Workload %s in ClusterQueue %s has scheduling hash %q, want none", wlKey, name, wi.SchedulingHash)
+					}
 				}
 			}
 			cmpOpts := []cmp.Option{
@@ -2307,7 +2289,7 @@ func TestCacheQueueOperations(t *testing.T) {
 			if err := cl.Create(ctx, wl); err != nil {
 				return err
 			}
-			cache.AddOrUpdateWorkload(t.Context(), log, wl)
+			cache.AddOrUpdateWorkload(ctx, log, wl)
 		}
 		return nil
 	}
@@ -2327,12 +2309,12 @@ func TestCacheQueueOperations(t *testing.T) {
 					reservingWorkloads: 1,
 					admittedWorkloads:  1,
 					reservedUsage: resources.FlavorResourceQuantities{
-						{Flavor: "spot", Resource: corev1.ResourceCPU}:    resources.NewAmount(resources.ResourceValue(corev1.ResourceCPU, resource.MustParse("2"))),
-						{Flavor: "spot", Resource: corev1.ResourceMemory}: resources.NewAmount(resources.ResourceValue(corev1.ResourceMemory, resource.MustParse("8Gi"))),
+						{Flavor: "spot", Resource: corev1.ResourceCPU}:    resources.AmountFromQuantity(corev1.ResourceCPU, resource.MustParse("2")),
+						{Flavor: "spot", Resource: corev1.ResourceMemory}: resources.AmountFromQuantity(corev1.ResourceMemory, resource.MustParse("8Gi")),
 					},
 					admittedUsage: resources.FlavorResourceQuantities{
-						{Flavor: "spot", Resource: corev1.ResourceCPU}:    resources.NewAmount(resources.ResourceValue(corev1.ResourceCPU, resource.MustParse("2"))),
-						{Flavor: "spot", Resource: corev1.ResourceMemory}: resources.NewAmount(resources.ResourceValue(corev1.ResourceMemory, resource.MustParse("8Gi"))),
+						{Flavor: "spot", Resource: corev1.ResourceCPU}:    resources.AmountFromQuantity(corev1.ResourceCPU, resource.MustParse("2")),
+						{Flavor: "spot", Resource: corev1.ResourceMemory}: resources.AmountFromQuantity(corev1.ResourceMemory, resource.MustParse("8Gi")),
 					},
 				},
 				"ns2/beta": {
@@ -2340,10 +2322,10 @@ func TestCacheQueueOperations(t *testing.T) {
 					reservingWorkloads: 2,
 					admittedWorkloads:  1,
 					reservedUsage: resources.FlavorResourceQuantities{
-						{Flavor: "model-a", Resource: "example.com/gpu"}: resources.NewAmount(resources.ResourceValue("example.com/gpu", resource.MustParse("7"))),
+						{Flavor: "model-a", Resource: "example.com/gpu"}: resources.AmountFromQuantity("example.com/gpu", resource.MustParse("7")),
 					},
 					admittedUsage: resources.FlavorResourceQuantities{
-						{Flavor: "model-a", Resource: "example.com/gpu"}: resources.NewAmount(resources.ResourceValue("example.com/gpu", resource.MustParse("2"))),
+						{Flavor: "model-a", Resource: "example.com/gpu"}: resources.AmountFromQuantity("example.com/gpu", resource.MustParse("2")),
 					},
 				},
 				"ns1/gamma": {
@@ -2351,8 +2333,8 @@ func TestCacheQueueOperations(t *testing.T) {
 					reservingWorkloads: 1,
 					admittedWorkloads:  0,
 					reservedUsage: resources.FlavorResourceQuantities{
-						{Flavor: "ondemand", Resource: corev1.ResourceCPU}:    resources.NewAmount(resources.ResourceValue(corev1.ResourceCPU, resource.MustParse("5"))),
-						{Flavor: "ondemand", Resource: corev1.ResourceMemory}: resources.NewAmount(resources.ResourceValue(corev1.ResourceMemory, resource.MustParse("16Gi"))),
+						{Flavor: "ondemand", Resource: corev1.ResourceCPU}:    resources.AmountFromQuantity(corev1.ResourceCPU, resource.MustParse("5")),
+						{Flavor: "ondemand", Resource: corev1.ResourceMemory}: resources.AmountFromQuantity(corev1.ResourceMemory, resource.MustParse("16Gi")),
 					},
 				},
 			},
@@ -2383,14 +2365,14 @@ func TestCacheQueueOperations(t *testing.T) {
 					reservingWorkloads: 1,
 					admittedWorkloads:  1,
 					reservedUsage: resources.FlavorResourceQuantities{
-						{Flavor: "spot", Resource: corev1.ResourceCPU}:    resources.NewAmount(resources.ResourceValue(corev1.ResourceCPU, resource.MustParse("2"))),
-						{Flavor: "spot", Resource: corev1.ResourceMemory}: resources.NewAmount(resources.ResourceValue(corev1.ResourceMemory, resource.MustParse("8Gi"))),
-						{Flavor: "model-a", Resource: "example.com/gpu"}:  resources.NewAmount(resources.ResourceValue("example.com/gpu", resource.MustParse("0"))),
+						{Flavor: "spot", Resource: corev1.ResourceCPU}:    resources.AmountFromQuantity(corev1.ResourceCPU, resource.MustParse("2")),
+						{Flavor: "spot", Resource: corev1.ResourceMemory}: resources.AmountFromQuantity(corev1.ResourceMemory, resource.MustParse("8Gi")),
+						{Flavor: "model-a", Resource: "example.com/gpu"}:  resources.AmountFromQuantity("example.com/gpu", resource.MustParse("0")),
 					},
 					admittedUsage: resources.FlavorResourceQuantities{
-						{Flavor: "spot", Resource: corev1.ResourceCPU}:    resources.NewAmount(resources.ResourceValue(corev1.ResourceCPU, resource.MustParse("2"))),
-						{Flavor: "spot", Resource: corev1.ResourceMemory}: resources.NewAmount(resources.ResourceValue(corev1.ResourceMemory, resource.MustParse("8Gi"))),
-						{Flavor: "model-a", Resource: "example.com/gpu"}:  resources.NewAmount(resources.ResourceValue("example.com/gpu", resource.MustParse("0"))),
+						{Flavor: "spot", Resource: corev1.ResourceCPU}:    resources.AmountFromQuantity(corev1.ResourceCPU, resource.MustParse("2")),
+						{Flavor: "spot", Resource: corev1.ResourceMemory}: resources.AmountFromQuantity(corev1.ResourceMemory, resource.MustParse("8Gi")),
+						{Flavor: "model-a", Resource: "example.com/gpu"}:  resources.AmountFromQuantity("example.com/gpu", resource.MustParse("0")),
 					},
 				},
 				"ns2/beta": {
@@ -2398,14 +2380,14 @@ func TestCacheQueueOperations(t *testing.T) {
 					reservingWorkloads: 2,
 					admittedWorkloads:  1,
 					reservedUsage: resources.FlavorResourceQuantities{
-						{Flavor: "spot", Resource: corev1.ResourceCPU}:    resources.NewAmount(resources.ResourceValue(corev1.ResourceCPU, resource.MustParse("0"))),
-						{Flavor: "spot", Resource: corev1.ResourceMemory}: resources.NewAmount(resources.ResourceValue(corev1.ResourceMemory, resource.MustParse("0"))),
-						{Flavor: "model-a", Resource: "example.com/gpu"}:  resources.NewAmount(resources.ResourceValue("example.com/gpu", resource.MustParse("7"))),
+						{Flavor: "spot", Resource: corev1.ResourceCPU}:    resources.AmountFromQuantity(corev1.ResourceCPU, resource.MustParse("0")),
+						{Flavor: "spot", Resource: corev1.ResourceMemory}: resources.AmountFromQuantity(corev1.ResourceMemory, resource.MustParse("0")),
+						{Flavor: "model-a", Resource: "example.com/gpu"}:  resources.AmountFromQuantity("example.com/gpu", resource.MustParse("7")),
 					},
 					admittedUsage: resources.FlavorResourceQuantities{
-						{Flavor: "spot", Resource: corev1.ResourceCPU}:    resources.NewAmount(resources.ResourceValue(corev1.ResourceCPU, resource.MustParse("0"))),
-						{Flavor: "spot", Resource: corev1.ResourceMemory}: resources.NewAmount(resources.ResourceValue(corev1.ResourceMemory, resource.MustParse("0"))),
-						{Flavor: "model-a", Resource: "example.com/gpu"}:  resources.NewAmount(resources.ResourceValue("example.com/gpu", resource.MustParse("2"))),
+						{Flavor: "spot", Resource: corev1.ResourceCPU}:    resources.AmountFromQuantity(corev1.ResourceCPU, resource.MustParse("0")),
+						{Flavor: "spot", Resource: corev1.ResourceMemory}: resources.AmountFromQuantity(corev1.ResourceMemory, resource.MustParse("0")),
+						{Flavor: "model-a", Resource: "example.com/gpu"}:  resources.AmountFromQuantity("example.com/gpu", resource.MustParse("2")),
 					},
 				},
 				"ns1/gamma": {
@@ -2413,8 +2395,8 @@ func TestCacheQueueOperations(t *testing.T) {
 					reservingWorkloads: 1,
 					admittedWorkloads:  0,
 					reservedUsage: resources.FlavorResourceQuantities{
-						{Flavor: "ondemand", Resource: corev1.ResourceCPU}:    resources.NewAmount(resources.ResourceValue(corev1.ResourceCPU, resource.MustParse("5"))),
-						{Flavor: "ondemand", Resource: corev1.ResourceMemory}: resources.NewAmount(resources.ResourceValue(corev1.ResourceMemory, resource.MustParse("16Gi"))),
+						{Flavor: "ondemand", Resource: corev1.ResourceCPU}:    resources.AmountFromQuantity(corev1.ResourceCPU, resource.MustParse("5")),
+						{Flavor: "ondemand", Resource: corev1.ResourceMemory}: resources.AmountFromQuantity(corev1.ResourceMemory, resource.MustParse("16Gi")),
 					},
 				},
 			},
@@ -2431,12 +2413,12 @@ func TestCacheQueueOperations(t *testing.T) {
 					reservingWorkloads: 1,
 					admittedWorkloads:  1,
 					reservedUsage: resources.FlavorResourceQuantities{
-						{Flavor: "spot", Resource: corev1.ResourceCPU}:    resources.NewAmount(resources.ResourceValue(corev1.ResourceCPU, resource.MustParse("2"))),
-						{Flavor: "spot", Resource: corev1.ResourceMemory}: resources.NewAmount(resources.ResourceValue(corev1.ResourceMemory, resource.MustParse("8Gi"))),
+						{Flavor: "spot", Resource: corev1.ResourceCPU}:    resources.AmountFromQuantity(corev1.ResourceCPU, resource.MustParse("2")),
+						{Flavor: "spot", Resource: corev1.ResourceMemory}: resources.AmountFromQuantity(corev1.ResourceMemory, resource.MustParse("8Gi")),
 					},
 					admittedUsage: resources.FlavorResourceQuantities{
-						{Flavor: "spot", Resource: corev1.ResourceCPU}:    resources.NewAmount(resources.ResourceValue(corev1.ResourceCPU, resource.MustParse("2"))),
-						{Flavor: "spot", Resource: corev1.ResourceMemory}: resources.NewAmount(resources.ResourceValue(corev1.ResourceMemory, resource.MustParse("8Gi"))),
+						{Flavor: "spot", Resource: corev1.ResourceCPU}:    resources.AmountFromQuantity(corev1.ResourceCPU, resource.MustParse("2")),
+						{Flavor: "spot", Resource: corev1.ResourceMemory}: resources.AmountFromQuantity(corev1.ResourceMemory, resource.MustParse("8Gi")),
 					},
 				},
 				"ns2/beta": {
@@ -2444,10 +2426,10 @@ func TestCacheQueueOperations(t *testing.T) {
 					reservingWorkloads: 2,
 					admittedWorkloads:  1,
 					reservedUsage: resources.FlavorResourceQuantities{
-						{Flavor: "model-a", Resource: "example.com/gpu"}: resources.NewAmount(resources.ResourceValue("example.com/gpu", resource.MustParse("7"))),
+						{Flavor: "model-a", Resource: "example.com/gpu"}: resources.AmountFromQuantity("example.com/gpu", resource.MustParse("7")),
 					},
 					admittedUsage: resources.FlavorResourceQuantities{
-						{Flavor: "model-a", Resource: "example.com/gpu"}: resources.NewAmount(resources.ResourceValue("example.com/gpu", resource.MustParse("2"))),
+						{Flavor: "model-a", Resource: "example.com/gpu"}: resources.AmountFromQuantity("example.com/gpu", resource.MustParse("2")),
 					},
 				},
 				"ns1/gamma": {
@@ -2455,8 +2437,8 @@ func TestCacheQueueOperations(t *testing.T) {
 					reservingWorkloads: 1,
 					admittedWorkloads:  0,
 					reservedUsage: resources.FlavorResourceQuantities{
-						{Flavor: "ondemand", Resource: corev1.ResourceCPU}:    resources.NewAmount(resources.ResourceValue(corev1.ResourceCPU, resource.MustParse("5"))),
-						{Flavor: "ondemand", Resource: corev1.ResourceMemory}: resources.NewAmount(resources.ResourceValue(corev1.ResourceMemory, resource.MustParse("16Gi"))),
+						{Flavor: "ondemand", Resource: corev1.ResourceCPU}:    resources.AmountFromQuantity(corev1.ResourceCPU, resource.MustParse("5")),
+						{Flavor: "ondemand", Resource: corev1.ResourceMemory}: resources.AmountFromQuantity(corev1.ResourceMemory, resource.MustParse("16Gi")),
 					},
 				},
 			},
@@ -2471,7 +2453,7 @@ func TestCacheQueueOperations(t *testing.T) {
 					if err := cl.Create(ctx, wl); err != nil {
 						return err
 					}
-					if added := cache.AddOrUpdateWorkload(t.Context(), log, wl); !added {
+					if added := cache.AddOrUpdateWorkload(ctx, log, wl); !added {
 						return fmt.Errorf("workload %s/%s could not be added to the cache", wl.Namespace, wl.Name)
 					}
 					return nil
@@ -2483,12 +2465,12 @@ func TestCacheQueueOperations(t *testing.T) {
 					reservingWorkloads: 1,
 					admittedWorkloads:  1,
 					reservedUsage: resources.FlavorResourceQuantities{
-						{Flavor: "spot", Resource: corev1.ResourceCPU}:    resources.NewAmount(resources.ResourceValue(corev1.ResourceCPU, resource.MustParse("2"))),
-						{Flavor: "spot", Resource: corev1.ResourceMemory}: resources.NewAmount(resources.ResourceValue(corev1.ResourceMemory, resource.MustParse("8Gi"))),
+						{Flavor: "spot", Resource: corev1.ResourceCPU}:    resources.AmountFromQuantity(corev1.ResourceCPU, resource.MustParse("2")),
+						{Flavor: "spot", Resource: corev1.ResourceMemory}: resources.AmountFromQuantity(corev1.ResourceMemory, resource.MustParse("8Gi")),
 					},
 					admittedUsage: resources.FlavorResourceQuantities{
-						{Flavor: "spot", Resource: corev1.ResourceCPU}:    resources.NewAmount(resources.ResourceValue(corev1.ResourceCPU, resource.MustParse("2"))),
-						{Flavor: "spot", Resource: corev1.ResourceMemory}: resources.NewAmount(resources.ResourceValue(corev1.ResourceMemory, resource.MustParse("8Gi"))),
+						{Flavor: "spot", Resource: corev1.ResourceCPU}:    resources.AmountFromQuantity(corev1.ResourceCPU, resource.MustParse("2")),
+						{Flavor: "spot", Resource: corev1.ResourceMemory}: resources.AmountFromQuantity(corev1.ResourceMemory, resource.MustParse("8Gi")),
 					},
 				},
 				"ns2/beta": {
@@ -2519,12 +2501,12 @@ func TestCacheQueueOperations(t *testing.T) {
 					reservingWorkloads: 0,
 					admittedWorkloads:  0,
 					reservedUsage: resources.FlavorResourceQuantities{
-						{Flavor: "spot", Resource: corev1.ResourceCPU}:    resources.NewAmount(resources.ResourceValue(corev1.ResourceCPU, resource.MustParse("0"))),
-						{Flavor: "spot", Resource: corev1.ResourceMemory}: resources.NewAmount(resources.ResourceValue(corev1.ResourceMemory, resource.MustParse("0"))),
+						{Flavor: "spot", Resource: corev1.ResourceCPU}:    resources.AmountFromQuantity(corev1.ResourceCPU, resource.MustParse("0")),
+						{Flavor: "spot", Resource: corev1.ResourceMemory}: resources.AmountFromQuantity(corev1.ResourceMemory, resource.MustParse("0")),
 					},
 					admittedUsage: resources.FlavorResourceQuantities{
-						{Flavor: "spot", Resource: corev1.ResourceCPU}:    resources.NewAmount(resources.ResourceValue(corev1.ResourceCPU, resource.MustParse("0"))),
-						{Flavor: "spot", Resource: corev1.ResourceMemory}: resources.NewAmount(resources.ResourceValue(corev1.ResourceMemory, resource.MustParse("0"))),
+						{Flavor: "spot", Resource: corev1.ResourceCPU}:    resources.AmountFromQuantity(corev1.ResourceCPU, resource.MustParse("0")),
+						{Flavor: "spot", Resource: corev1.ResourceMemory}: resources.AmountFromQuantity(corev1.ResourceMemory, resource.MustParse("0")),
 					},
 				},
 				"ns2/beta": {
@@ -2532,10 +2514,10 @@ func TestCacheQueueOperations(t *testing.T) {
 					reservingWorkloads: 2,
 					admittedWorkloads:  1,
 					reservedUsage: resources.FlavorResourceQuantities{
-						{Flavor: "model-a", Resource: "example.com/gpu"}: resources.NewAmount(resources.ResourceValue("example.com/gpu", resource.MustParse("7"))),
+						{Flavor: "model-a", Resource: "example.com/gpu"}: resources.AmountFromQuantity("example.com/gpu", resource.MustParse("7")),
 					},
 					admittedUsage: resources.FlavorResourceQuantities{
-						{Flavor: "model-a", Resource: "example.com/gpu"}: resources.NewAmount(resources.ResourceValue("example.com/gpu", resource.MustParse("2"))),
+						{Flavor: "model-a", Resource: "example.com/gpu"}: resources.AmountFromQuantity("example.com/gpu", resource.MustParse("2")),
 					},
 				},
 				"ns1/gamma": {
@@ -2543,8 +2525,8 @@ func TestCacheQueueOperations(t *testing.T) {
 					reservingWorkloads: 1,
 					admittedWorkloads:  0,
 					reservedUsage: resources.FlavorResourceQuantities{
-						{Flavor: "ondemand", Resource: corev1.ResourceCPU}:    resources.NewAmount(resources.ResourceValue(corev1.ResourceCPU, resource.MustParse("5"))),
-						{Flavor: "ondemand", Resource: corev1.ResourceMemory}: resources.NewAmount(resources.ResourceValue(corev1.ResourceMemory, resource.MustParse("16Gi"))),
+						{Flavor: "ondemand", Resource: corev1.ResourceCPU}:    resources.AmountFromQuantity(corev1.ResourceCPU, resource.MustParse("5")),
+						{Flavor: "ondemand", Resource: corev1.ResourceMemory}: resources.AmountFromQuantity(corev1.ResourceMemory, resource.MustParse("16Gi")),
 					},
 				},
 			},
@@ -2565,8 +2547,8 @@ func TestCacheQueueOperations(t *testing.T) {
 					reservingWorkloads: 1,
 					admittedWorkloads:  0,
 					reservedUsage: resources.FlavorResourceQuantities{
-						{Flavor: "ondemand", Resource: corev1.ResourceCPU}:    resources.NewAmount(resources.ResourceValue(corev1.ResourceCPU, resource.MustParse("5"))),
-						{Flavor: "ondemand", Resource: corev1.ResourceMemory}: resources.NewAmount(resources.ResourceValue(corev1.ResourceMemory, resource.MustParse("16Gi"))),
+						{Flavor: "ondemand", Resource: corev1.ResourceCPU}:    resources.AmountFromQuantity(corev1.ResourceCPU, resource.MustParse("5")),
+						{Flavor: "ondemand", Resource: corev1.ResourceMemory}: resources.AmountFromQuantity(corev1.ResourceMemory, resource.MustParse("16Gi")),
 					},
 				},
 			},
@@ -2587,10 +2569,10 @@ func TestCacheQueueOperations(t *testing.T) {
 					reservingWorkloads: 2,
 					admittedWorkloads:  1,
 					reservedUsage: resources.FlavorResourceQuantities{
-						{Flavor: "model-a", Resource: "example.com/gpu"}: resources.NewAmount(resources.ResourceValue("example.com/gpu", resource.MustParse("7"))),
+						{Flavor: "model-a", Resource: "example.com/gpu"}: resources.AmountFromQuantity("example.com/gpu", resource.MustParse("7")),
 					},
 					admittedUsage: resources.FlavorResourceQuantities{
-						{Flavor: "model-a", Resource: "example.com/gpu"}: resources.NewAmount(resources.ResourceValue("example.com/gpu", resource.MustParse("2"))),
+						{Flavor: "model-a", Resource: "example.com/gpu"}: resources.AmountFromQuantity("example.com/gpu", resource.MustParse("2")),
 					},
 				},
 				"ns1/gamma": {
@@ -2598,8 +2580,8 @@ func TestCacheQueueOperations(t *testing.T) {
 					reservingWorkloads: 1,
 					admittedWorkloads:  0,
 					reservedUsage: resources.FlavorResourceQuantities{
-						{Flavor: "ondemand", Resource: corev1.ResourceCPU}:    resources.NewAmount(resources.ResourceValue(corev1.ResourceCPU, resource.MustParse("5"))),
-						{Flavor: "ondemand", Resource: corev1.ResourceMemory}: resources.NewAmount(resources.ResourceValue(corev1.ResourceMemory, resource.MustParse("16Gi"))),
+						{Flavor: "ondemand", Resource: corev1.ResourceCPU}:    resources.AmountFromQuantity(corev1.ResourceCPU, resource.MustParse("5")),
+						{Flavor: "ondemand", Resource: corev1.ResourceMemory}: resources.AmountFromQuantity(corev1.ResourceMemory, resource.MustParse("16Gi")),
 					},
 				},
 			},
@@ -2659,26 +2641,22 @@ func TestClusterQueuesUsingFlavor(t *testing.T) {
 		).
 		Obj()
 
-	tests := []struct {
-		name                       string
+	tests := map[string]struct {
 		clusterQueues              []*kueue.ClusterQueue
 		wantInUseClusterQueueNames []kueue.ClusterQueueReference
 	}{
-		{
-			name: "single clusterQueue with flavor in use",
+		"single clusterQueue with flavor in use": {
 			clusterQueues: []*kueue.ClusterQueue{
 				fooCq,
 			},
 			wantInUseClusterQueueNames: []kueue.ClusterQueueReference{kueue.ClusterQueueReference(fooCq.Name)},
 		},
-		{
-			name: "single clusterQueue with no flavor",
+		"single clusterQueue with no flavor": {
 			clusterQueues: []*kueue.ClusterQueue{
 				barCq,
 			},
 		},
-		{
-			name: "multiple clusterQueues with flavor in use",
+		"multiple clusterQueues with flavor in use": {
 			clusterQueues: []*kueue.ClusterQueue{
 				fooCq,
 				barCq,
@@ -2690,8 +2668,8 @@ func TestClusterQueuesUsingFlavor(t *testing.T) {
 			},
 		},
 	}
-	for _, tc := range tests {
-		t.Run(tc.name, func(t *testing.T) {
+	for name, tc := range tests {
+		t.Run(name, func(t *testing.T) {
 			ctx, log := utiltesting.ContextWithLog(t)
 			cache := New(utiltesting.NewFakeClient())
 			cache.AddOrUpdateResourceFlavor(log, x86Rf)
@@ -2729,48 +2707,41 @@ func TestClusterQueuesForResources(t *testing.T) {
 		Obj()
 	emptyCq := utiltestingapi.MakeClusterQueue("empty-cq").Obj()
 
-	tests := []struct {
-		name          string
+	tests := map[string]struct {
 		clusterQueues []*kueue.ClusterQueue
 		resourceNames []corev1.ResourceName
 		wantCQNames   []kueue.ClusterQueueReference
 	}{
-		{
-			name:          "matches CQ covering the resource",
+		"matches CQ covering the resource": {
 			clusterQueues: []*kueue.ClusterQueue{gpuCq, cpuCq},
 			resourceNames: []corev1.ResourceName{"gpu.nvidia.com/mig-1g.10gb"},
 			wantCQNames:   []kueue.ClusterQueueReference{"gpu-cq"},
 		},
-		{
-			name:          "no match returns empty",
+		"no match returns empty": {
 			clusterQueues: []*kueue.ClusterQueue{cpuCq},
 			resourceNames: []corev1.ResourceName{"gpu.nvidia.com/mig-1g.10gb"},
 		},
-		{
-			name:          "matches multiple CQs covering the resource",
+		"matches multiple CQs covering the resource": {
 			clusterQueues: []*kueue.ClusterQueue{gpuCq, cpuCq, multiCq},
 			resourceNames: []corev1.ResourceName{"gpu.nvidia.com/mig-1g.10gb"},
 			wantCQNames:   []kueue.ClusterQueueReference{"gpu-cq", "multi-cq"},
 		},
-		{
-			name:          "matches on any of the requested resources",
+		"matches on any of the requested resources": {
 			clusterQueues: []*kueue.ClusterQueue{gpuCq, cpuCq},
 			resourceNames: []corev1.ResourceName{"gpu.nvidia.com/mig-1g.10gb", "cpu"},
 			wantCQNames:   []kueue.ClusterQueueReference{"gpu-cq", "cpu-cq"},
 		},
-		{
-			name:          "empty resource names returns empty",
+		"empty resource names returns empty": {
 			clusterQueues: []*kueue.ClusterQueue{gpuCq},
 			resourceNames: []corev1.ResourceName{},
 		},
-		{
-			name:          "CQ with no resource groups is not matched",
+		"CQ with no resource groups is not matched": {
 			clusterQueues: []*kueue.ClusterQueue{emptyCq},
 			resourceNames: []corev1.ResourceName{"cpu"},
 		},
 	}
-	for _, tc := range tests {
-		t.Run(tc.name, func(t *testing.T) {
+	for name, tc := range tests {
+		t.Run(name, func(t *testing.T) {
 			ctx, log := utiltesting.ContextWithLog(t)
 			cache := New(utiltesting.NewFakeClient())
 			cache.AddOrUpdateResourceFlavor(log, defaultRf)
@@ -2963,19 +2934,16 @@ func TestCachePodsReadyForAllAdmittedWorkloads(t *testing.T) {
 
 	cl := utiltesting.NewFakeClient()
 
-	tests := []struct {
-		name      string
+	tests := map[string]struct {
 		setup     func(log logr.Logger, cache *Cache) error
 		operation func(log logr.Logger, cache *Cache) error
 		wantReady bool
 	}{
-		{
-			name:      "empty cache",
+		"empty cache": {
 			operation: func(log logr.Logger, cache *Cache) error { return nil },
 			wantReady: true,
 		},
-		{
-			name: "add Workload without PodsReady condition",
+		"add Workload without PodsReady condition": {
 			operation: func(log logr.Logger, cache *Cache) error {
 				wl := utiltestingapi.MakeWorkload("a", "").ReserveQuotaAt(&kueue.Admission{
 					ClusterQueue: "one",
@@ -2985,8 +2953,7 @@ func TestCachePodsReadyForAllAdmittedWorkloads(t *testing.T) {
 			},
 			wantReady: false,
 		},
-		{
-			name: "add Workload with PodsReady=False",
+		"add Workload with PodsReady=False": {
 			operation: func(log logr.Logger, cache *Cache) error {
 				wl := utiltestingapi.MakeWorkload("a", "").ReserveQuotaAt(&kueue.Admission{
 					ClusterQueue: "one",
@@ -2999,8 +2966,7 @@ func TestCachePodsReadyForAllAdmittedWorkloads(t *testing.T) {
 			},
 			wantReady: false,
 		},
-		{
-			name: "add Workload with PodsReady=True",
+		"add Workload with PodsReady=True": {
 			operation: func(log logr.Logger, cache *Cache) error {
 				wl := utiltestingapi.MakeWorkload("a", "").ReserveQuotaAt(&kueue.Admission{
 					ClusterQueue: "one",
@@ -3013,8 +2979,7 @@ func TestCachePodsReadyForAllAdmittedWorkloads(t *testing.T) {
 			},
 			wantReady: true,
 		},
-		{
-			name: "update workload to have PodsReady=True",
+		"update workload to have PodsReady=True": {
 			setup: func(log logr.Logger, cache *Cache) error {
 				wl := utiltestingapi.MakeWorkload("a", "").ReserveQuotaAt(&kueue.Admission{
 					ClusterQueue: "one",
@@ -3036,8 +3001,7 @@ func TestCachePodsReadyForAllAdmittedWorkloads(t *testing.T) {
 			},
 			wantReady: true,
 		},
-		{
-			name: "update workload to have PodsReady=False",
+		"update workload to have PodsReady=False": {
 			setup: func(log logr.Logger, cache *Cache) error {
 				wl := utiltestingapi.MakeWorkload("a", "").ReserveQuotaAt(&kueue.Admission{
 					ClusterQueue: "one",
@@ -3062,8 +3026,7 @@ func TestCachePodsReadyForAllAdmittedWorkloads(t *testing.T) {
 			},
 			wantReady: false,
 		},
-		{
-			name: "update second workload to have PodsReady=True",
+		"update second workload to have PodsReady=True": {
 			setup: func(log logr.Logger, cache *Cache) error {
 				wl1 := utiltestingapi.MakeWorkload("a", "").ReserveQuotaAt(&kueue.Admission{
 					ClusterQueue: "one",
@@ -3092,8 +3055,7 @@ func TestCachePodsReadyForAllAdmittedWorkloads(t *testing.T) {
 			},
 			wantReady: true,
 		},
-		{
-			name: "delete workload with PodsReady=False",
+		"delete workload with PodsReady=False": {
 			setup: func(log logr.Logger, cache *Cache) error {
 				wl := utiltestingapi.MakeWorkload("a", "").ReserveQuotaAt(&kueue.Admission{
 					ClusterQueue: "one",
@@ -3111,8 +3073,8 @@ func TestCachePodsReadyForAllAdmittedWorkloads(t *testing.T) {
 			wantReady: true,
 		},
 	}
-	for _, tc := range tests {
-		t.Run(tc.name, func(t *testing.T) {
+	for name, tc := range tests {
+		t.Run(name, func(t *testing.T) {
 			cache := New(cl, WithPodsReadyTracking(true))
 			ctx, log := utiltesting.ContextWithLog(t)
 
@@ -3143,14 +3105,12 @@ func TestCachePodsReadyForAllAdmittedWorkloads(t *testing.T) {
 
 // TestIsAddedCheckWorkload verifies if workload is correctly returned from cache
 func TestIsAddedCheckWorkload(t *testing.T) {
-	tests := []struct {
-		name          string
+	tests := map[string]struct {
 		clusterQueues map[string]*clusterQueue
 		workload      workload.Info
 		expected      bool
 	}{
-		{
-			name: "Workload is Admitted",
+		"Workload is Admitted": {
 			clusterQueues: map[string]*clusterQueue{
 				"ClusterQueue1": {
 					Name: "ClusterQueue1",
@@ -3170,8 +3130,7 @@ func TestIsAddedCheckWorkload(t *testing.T) {
 			},
 			expected: true,
 		},
-		{
-			name: "Workload is not Admitted",
+		"Workload is not Admitted": {
 			clusterQueues: map[string]*clusterQueue{
 				"ClusterQueue1": {
 					Name: "ClusterQueue1",
@@ -3193,14 +3152,259 @@ func TestIsAddedCheckWorkload(t *testing.T) {
 			expected: false,
 		},
 	}
-	for _, tc := range tests {
-		t.Run(tc.name, func(t *testing.T) {
+	for name, tc := range tests {
+		t.Run(name, func(t *testing.T) {
 			cache := New(utiltesting.NewFakeClient())
 			for _, cq := range tc.clusterQueues {
 				cache.hm.AddClusterQueue(cq)
 			}
 			if cache.IsAdded(tc.workload) != tc.expected {
 				t.Error("Unexpected response")
+			}
+		})
+	}
+}
+
+func TestUpdateWorkloadIfUnchanged(t *testing.T) {
+	now := time.Now().Truncate(time.Second)
+	cq := utiltestingapi.MakeClusterQueue("cq").
+		ResourceGroup(
+			*utiltestingapi.MakeFlavorQuotas("on-demand").Resource(corev1.ResourceCPU, "10").Obj(),
+			*utiltestingapi.MakeFlavorQuotas("spot").Resource(corev1.ResourceCPU, "10").Obj(),
+		).
+		Obj()
+	makeWorkload := func(rv string, flavor kueue.ResourceFlavorReference) *kueue.Workload {
+		return utiltestingapi.MakeWorkload("wl", "ns").
+			ResourceVersion(rv).
+			PodSets(*utiltestingapi.MakePodSet("main", 1).Request(corev1.ResourceCPU, "1").Obj()).
+			ReserveQuotaAt(utiltestingapi.MakeAdmission("cq").
+				PodSets(utiltestingapi.MakePodSetAssignment("main").
+					Assignment(corev1.ResourceCPU, flavor, "1").
+					Obj()).
+				Obj(), now).
+			Obj()
+	}
+
+	cases := map[string]struct {
+		cached *kueue.Workload
+		// deleteClusterQueue removes the ClusterQueue and its workload assignment after seeding.
+		deleteClusterQueue bool
+		// recreateClusterQueue adds the removed ClusterQueue back, which lists no workloads from the empty client.
+		recreateClusterQueue bool
+		// staleAssignment seeds an inconsistent mapping to exercise defensive update guards.
+		staleAssignment bool
+		update          *kueue.Workload
+		wantUpdated     bool
+		wantRemoved     bool
+		wantRV          string
+		wantUsage       resources.FlavorResourceQuantities
+	}{
+		"same resourceVersion replaces the cached workload": {
+			cached:      makeWorkload("1", "on-demand"),
+			update:      makeWorkload("1", "spot"),
+			wantUpdated: true,
+			wantRV:      "1",
+			wantUsage: resources.FlavorResourceQuantities{
+				{Flavor: "spot", Resource: corev1.ResourceCPU}: resources.NewAmount(1000),
+			},
+		},
+		"different resourceVersion leaves the cached workload unchanged": {
+			cached:      makeWorkload("2", "on-demand"),
+			update:      makeWorkload("1", "spot"),
+			wantUpdated: false,
+			wantRV:      "2",
+			wantUsage: resources.FlavorResourceQuantities{
+				{Flavor: "on-demand", Resource: corev1.ResourceCPU}: resources.NewAmount(1000),
+			},
+		},
+		"workload not in the cache is not added": {
+			update:      makeWorkload("1", "spot"),
+			wantUpdated: false,
+		},
+		"workload from a removed ClusterQueue is not re-added": {
+			cached:             makeWorkload("1", "on-demand"),
+			deleteClusterQueue: true,
+			update:             makeWorkload("1", "spot"),
+			wantUpdated:        false,
+		},
+		"workload from a re-created ClusterQueue that misses it is not added": {
+			cached:               makeWorkload("1", "on-demand"),
+			deleteClusterQueue:   true,
+			recreateClusterQueue: true,
+			update:               makeWorkload("1", "spot"),
+			wantUpdated:          false,
+		},
+		"stale assignment to a removed ClusterQueue is left unchanged": {
+			cached:             makeWorkload("1", "on-demand"),
+			deleteClusterQueue: true,
+			staleAssignment:    true,
+			update:             makeWorkload("1", "spot"),
+			wantUpdated:        false,
+		},
+		"stale assignment to a re-created ClusterQueue that misses it is left unchanged": {
+			cached:               makeWorkload("1", "on-demand"),
+			deleteClusterQueue:   true,
+			recreateClusterQueue: true,
+			staleAssignment:      true,
+			update:               makeWorkload("1", "spot"),
+			wantUpdated:          false,
+		},
+		"admission naming a ClusterQueue that is not in the cache leaves the cached workload unchanged": {
+			cached: makeWorkload("1", "on-demand"),
+			update: func() *kueue.Workload {
+				w := makeWorkload("1", "spot")
+				w.Status.Admission.ClusterQueue = "missing"
+				return w
+			}(),
+			wantUpdated: false,
+			wantRV:      "1",
+			wantUsage: resources.FlavorResourceQuantities{
+				{Flavor: "on-demand", Resource: corev1.ResourceCPU}: resources.NewAmount(1000),
+			},
+		},
+		"same resourceVersion without a quota reservation removes the workload": {
+			cached: makeWorkload("1", "on-demand"),
+			update: utiltestingapi.MakeWorkload("wl", "ns").
+				ResourceVersion("1").
+				PodSets(*utiltestingapi.MakePodSet("main", 1).Request(corev1.ResourceCPU, "1").Obj()).
+				Obj(),
+			wantUpdated: false,
+			wantRemoved: true,
+		},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			ctx, log := utiltesting.ContextWithLog(t)
+			cache := New(utiltesting.NewFakeClient())
+			if err := cache.AddClusterQueue(ctx, cq.DeepCopy()); err != nil {
+				t.Fatalf("Inserting clusterQueue %s in cache: %v", cq.Name, err)
+			}
+			if tc.cached != nil && !cache.AddOrUpdateWorkload(ctx, log, tc.cached) {
+				t.Fatal("Failed to seed the workload in the cache")
+			}
+			if tc.deleteClusterQueue {
+				cache.DeleteClusterQueue(cq)
+			}
+			if tc.recreateClusterQueue {
+				if err := cache.AddClusterQueue(ctx, cq.DeepCopy()); err != nil {
+					t.Fatalf("Re-inserting clusterQueue %s in cache: %v", cq.Name, err)
+				}
+			}
+			if tc.staleAssignment {
+				cache.workloadAssignedQueues[workload.Key(tc.update)] = kueue.ClusterQueueReference(cq.Name)
+			}
+
+			if got := cache.UpdateWorkloadIfUnchanged(ctx, log, tc.update); got != tc.wantUpdated {
+				t.Errorf("UpdateWorkloadIfUnchanged() = %t, want %t", got, tc.wantUpdated)
+			}
+
+			if tc.recreateClusterQueue {
+				if _, found := cache.hm.ClusterQueue(kueue.ClusterQueueReference(cq.Name)).Workloads[workload.Key(tc.update)]; found {
+					t.Error("The workload is in the ClusterQueue cache, want it absent")
+				}
+				if got, assigned := cache.workloadAssignedQueues[workload.Key(tc.update)]; assigned != tc.staleAssignment || assigned && got != kueue.ClusterQueueReference(cq.Name) {
+					t.Errorf("The workload assignment is %q (present=%t), want present=%t", got, assigned, tc.staleAssignment)
+				}
+				return
+			}
+			if tc.deleteClusterQueue {
+				if got, assigned := cache.workloadAssignedQueues[workload.Key(tc.update)]; assigned != tc.staleAssignment || assigned && got != kueue.ClusterQueueReference(cq.Name) {
+					t.Errorf("The workload assignment is %q (present=%t), want present=%t", got, assigned, tc.staleAssignment)
+				}
+				if cache.hm.ClusterQueue(kueue.ClusterQueueReference(cq.Name)) != nil {
+					t.Error("UpdateWorkloadIfUnchanged added back the removed ClusterQueue")
+				}
+				return
+			}
+			cachedCQ := cache.hm.ClusterQueue(kueue.ClusterQueueReference(cq.Name))
+			cachedWl, found := cachedCQ.Workloads[workload.Key(tc.update)]
+			if tc.cached == nil || tc.wantRemoved {
+				if found {
+					t.Error("The workload is in the ClusterQueue cache, want it absent")
+				}
+				if _, assigned := cache.workloadAssignedQueues[workload.Key(tc.update)]; assigned {
+					t.Error("The workload is assigned to a ClusterQueue, want it unassigned")
+				}
+				return
+			}
+			if !found {
+				t.Fatal("The workload is missing from the cache")
+			}
+			if cachedWl.Obj.ResourceVersion != tc.wantRV {
+				t.Errorf("Cached workload has resourceVersion %q, want %q", cachedWl.Obj.ResourceVersion, tc.wantRV)
+			}
+			if diff := cmp.Diff(tc.wantUsage, cachedCQ.resourceNode.Usage, cmp.Comparer(equalFlavorResourceQuantitiesIgnoringZero)); diff != "" {
+				t.Errorf("Unexpected ClusterQueue usage (-want,+got):\n%s", diff)
+			}
+		})
+	}
+}
+
+func TestDeleteWorkloadIfUnchanged(t *testing.T) {
+	now := time.Now().Truncate(time.Second)
+	cq := utiltestingapi.MakeClusterQueue("cq").
+		ResourceGroup(*utiltestingapi.MakeFlavorQuotas("on-demand").Resource(corev1.ResourceCPU, "10").Obj()).
+		Obj()
+	baseWl := utiltestingapi.MakeWorkload("wl", "ns").
+		Request(corev1.ResourceCPU, "1").
+		SimpleReserveQuota("cq", "on-demand", now)
+
+	cases := map[string]struct {
+		cached *kueue.Workload
+		// deleteClusterQueue removes the ClusterQueue, then seeds a stale workload assignment.
+		deleteClusterQueue bool
+		delete             *kueue.Workload
+		wantDeleted        bool
+	}{
+		"same resourceVersion removes the cached workload": {
+			cached:      baseWl.Clone().ResourceVersion("1").Obj(),
+			delete:      baseWl.Clone().ResourceVersion("1").Obj(),
+			wantDeleted: true,
+		},
+		"different resourceVersion leaves the cached workload": {
+			cached: baseWl.Clone().ResourceVersion("2").Obj(),
+			delete: baseWl.Clone().ResourceVersion("1").Obj(),
+		},
+		"workload not in the cache is ignored": {
+			delete: baseWl.Clone().ResourceVersion("1").Obj(),
+		},
+		"stale assignment to a removed ClusterQueue is ignored": {
+			cached:             baseWl.Clone().ResourceVersion("1").Obj(),
+			deleteClusterQueue: true,
+			delete:             baseWl.Clone().ResourceVersion("1").Obj(),
+		},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			ctx, log := utiltesting.ContextWithLog(t)
+			cache := New(utiltesting.NewFakeClient())
+			if err := cache.AddClusterQueue(ctx, cq.DeepCopy()); err != nil {
+				t.Fatalf("Inserting clusterQueue %s in cache: %v", cq.Name, err)
+			}
+			if tc.cached != nil && !cache.AddOrUpdateWorkload(ctx, log, tc.cached) {
+				t.Fatal("Failed to seed the workload in the cache")
+			}
+			if tc.deleteClusterQueue {
+				cache.DeleteClusterQueue(cq)
+				// Deletion clears assignments; recreate the stale mapping to exercise the guard.
+				cache.workloadAssignedQueues[workload.Key(tc.delete)] = kueue.ClusterQueueReference(cq.Name)
+			}
+
+			if got := cache.DeleteWorkloadIfUnchanged(log, tc.delete); got != tc.wantDeleted {
+				t.Errorf("DeleteWorkloadIfUnchanged() = %t, want %t", got, tc.wantDeleted)
+			}
+
+			wlKey := workload.Key(tc.delete)
+			_, assigned := cache.workloadAssignedQueues[wlKey]
+			if wantAssigned := tc.cached != nil && !tc.wantDeleted; assigned != wantAssigned {
+				t.Errorf("The workload is assigned to a ClusterQueue = %t, want %t", assigned, wantAssigned)
+			}
+			if tc.deleteClusterQueue {
+				return
+			}
+			_, found := cache.hm.ClusterQueue(kueue.ClusterQueueReference(cq.Name)).Workloads[wlKey]
+			if wantFound := tc.cached != nil && !tc.wantDeleted; found != wantFound {
+				t.Errorf("The workload is in the ClusterQueue cache = %t, want %t", found, wantFound)
 			}
 		})
 	}
@@ -3956,6 +4160,49 @@ func TestDeleteCohortUpdatesAncestorSubtreeQuota(t *testing.T) {
 	}
 }
 
+func TestClusterQueuesInCohortTree(t *testing.T) {
+	cohorts := []*kueue.Cohort{
+		utiltestingapi.MakeCohort("root").Obj(),
+		utiltestingapi.MakeCohort("left").Parent("root").Obj(),
+		utiltestingapi.MakeCohort("right").Parent("root").Obj(),
+		utiltestingapi.MakeCohort("other").Obj(),
+		utiltestingapi.MakeCohort("cycle-a").Parent("cycle-b").Obj(),
+		utiltestingapi.MakeCohort("cycle-b").Parent("cycle-a").Obj(),
+	}
+	cqs := []*kueue.ClusterQueue{
+		utiltestingapi.MakeClusterQueue("cq-left").Cohort("left").Obj(),
+		utiltestingapi.MakeClusterQueue("cq-right").Cohort("right").Obj(),
+		utiltestingapi.MakeClusterQueue("cq-root").Cohort("root").Obj(),
+		utiltestingapi.MakeClusterQueue("cq-other").Cohort("other").Obj(),
+		utiltestingapi.MakeClusterQueue("cq-cycle").Cohort("cycle-a").Obj(),
+	}
+	ctx, _ := utiltesting.ContextWithLog(t)
+	cache := New(utiltesting.NewClientBuilder().Build())
+	for _, cohort := range cohorts {
+		_ = cache.AddOrUpdateCohort(cohort)
+	}
+	for _, cq := range cqs {
+		if err := cache.AddClusterQueue(ctx, cq); err != nil {
+			t.Fatalf("adding ClusterQueue %s: %v", cq.Name, err)
+		}
+	}
+	testCases := map[kueue.CohortReference][]kueue.ClusterQueueReference{
+		"left":    {"cq-left", "cq-right", "cq-root"},
+		"root":    {"cq-left", "cq-right", "cq-root"},
+		"other":   {"cq-other"},
+		"cycle-a": {"cq-cycle"},
+		"missing": nil,
+	}
+	for cohort, want := range testCases {
+		t.Run(string(cohort), func(t *testing.T) {
+			got := cache.ClusterQueuesInCohortTree(cohort)
+			if diff := cmp.Diff(want, got, cmpopts.SortSlices(func(a, b kueue.ClusterQueueReference) bool { return a < b })); diff != "" {
+				t.Fatalf("Unexpected ClusterQueues (-want/+got)\n%s", diff)
+			}
+		})
+	}
+}
+
 func TestClusterQueueAncestors(t *testing.T) {
 	testCases := map[string]struct {
 		cohorts       []*kueue.Cohort
@@ -4250,8 +4497,6 @@ func TestAncestors(t *testing.T) {
 func TestLocalQueueCustomMetricLabelsRace(t *testing.T) {
 	ctx, _ := utiltesting.ContextWithLog(t)
 	defer metrics.InitMetricVectors(nil)
-	features.SetFeatureGateDuringTest(t, features.CustomMetricLabels, true)
-	features.SetFeatureGateDuringTest(t, features.LocalQueueMetrics, true)
 
 	customLabels := metrics.NewCustomLabels([]configapi.ControllerMetricsCustomLabel{{Name: "team"}})
 	cache := New(

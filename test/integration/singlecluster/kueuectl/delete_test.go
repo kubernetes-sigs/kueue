@@ -21,24 +21,24 @@ import (
 	"github.com/onsi/gomega"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/runtime/schema"
-	"k8s.io/cli-runtime/pkg/genericiooptions"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	kueue "sigs.k8s.io/kueue/apis/kueue/v1beta2"
-	"sigs.k8s.io/kueue/cmd/kueuectl/app"
+	"sigs.k8s.io/kueue/cmd/kueuectl/app/listlimit"
 	utiltestingapi "sigs.k8s.io/kueue/pkg/util/testing/v1beta2"
-	"sigs.k8s.io/kueue/test/util"
+	testingjob "sigs.k8s.io/kueue/pkg/util/testingjobs/job"
+	"sigs.k8s.io/kueue/test/util/behavioral"
 )
 
 var _ = ginkgo.Describe("Kueuectl Delete", func() {
 	var ns *corev1.Namespace
 
 	ginkgo.BeforeEach(func() {
-		ns = util.CreateNamespaceFromPrefixWithLog(ctx, k8sClient, "ns-")
+		ns = behavioral.CreateNamespaceFromPrefixWithLog(ctx, k8sClient, "ns-")
 	})
 
 	ginkgo.AfterEach(func() {
-		gomega.Expect(util.DeleteNamespace(ctx, k8sClient, ns)).To(gomega.Succeed())
+		gomega.Expect(behavioral.DeleteNamespace(ctx, k8sClient, ns)).To(gomega.Succeed())
 	})
 
 	ginkgo.When("Deleting a Workload", func() {
@@ -47,23 +47,74 @@ var _ = ginkgo.Describe("Kueuectl Delete", func() {
 			wl := utiltestingapi.MakeWorkload(wlName, ns.Name).Obj()
 
 			ginkgo.By("Create a standalone workload (no owner references)", func() {
-				util.MustCreate(ctx, k8sClient, wl)
+				behavioral.MustCreate(ctx, k8sClient, wl)
 			})
 
 			ginkgo.By("Run kueuectl delete workload with --yes", func() {
-				streams, _, output, _ := genericiooptions.NewTestIOStreams()
-				configFlags := CreateConfigFlagsWithRestConfig(cfg, streams)
-				kueuectl := app.NewKueuectlCmd(app.KueuectlOptions{ConfigFlags: configFlags, IOStreams: streams})
-				kueuectl.SetOut(output)
-				kueuectl.SetErr(output)
-
-				kueuectl.SetArgs([]string{"delete", "workload", wlName, "--namespace", ns.Name, "--yes"})
-				err := kueuectl.Execute()
-				gomega.Expect(err).NotTo(gomega.HaveOccurred(), "%s: %s", err, output)
+				executeKueuectl(cfg, []string{"delete", "workload", wlName, "--namespace", ns.Name, "--yes"})
 			})
 
 			ginkgo.By("Verify the workload is removed from the cluster", func() {
-				util.ExpectObjectToBeDeleted(ctx, k8sClient, wl, true)
+				behavioral.ExpectObjectToBeDeleted(ctx, k8sClient, wl, false)
+			})
+		})
+
+		ginkgo.It("Should delete a standalone workload using the kueueworkload alias", func() {
+			wlName := "wl-delete-kueueworkload"
+			wl := utiltestingapi.MakeWorkload(wlName, ns.Name).Obj()
+
+			ginkgo.By("Create a standalone workload (no owner references)", func() {
+				behavioral.MustCreate(ctx, k8sClient, wl)
+			})
+
+			ginkgo.By("Run kueuectl delete kueueworkload with --yes", func() {
+				executeKueuectl(cfg, []string{"delete", "kueueworkload", wlName, "--namespace", ns.Name, "--yes"})
+			})
+
+			ginkgo.By("Verify the workload is removed from the cluster by the command", func() {
+				behavioral.ExpectObjectToBeDeleted(ctx, k8sClient, wl, false)
+			})
+		})
+
+		ginkgo.It("Should delete a standalone workload using the kueueworkloads alias", func() {
+			wlName := "wl-delete-kueueworkloads"
+			wl := utiltestingapi.MakeWorkload(wlName, ns.Name).Obj()
+
+			ginkgo.By("Create a standalone workload (no owner references)", func() {
+				behavioral.MustCreate(ctx, k8sClient, wl)
+			})
+
+			ginkgo.By("Run kueuectl delete kueueworkloads with --yes", func() {
+				executeKueuectl(cfg, []string{"delete", "kueueworkloads", wlName, "--namespace", ns.Name, "--yes"})
+			})
+
+			ginkgo.By("Verify the workload is removed from the cluster by the command", func() {
+				behavioral.ExpectObjectToBeDeleted(ctx, k8sClient, wl, false)
+			})
+		})
+
+		ginkgo.It("Should delete the owner Job without orphaning its dependents", func() {
+			jobGVK := schema.GroupVersionKind{Group: "batch", Version: "v1", Kind: "Job"}
+			job := testingjob.MakeJob("job-owner", ns.Name).Obj()
+
+			ginkgo.By("Create a Job", func() {
+				behavioral.MustCreate(ctx, k8sClient, job)
+			})
+
+			wl := utiltestingapi.MakeWorkload("wl-owned", ns.Name).OwnerReference(jobGVK, job.Name, string(job.UID)).Obj()
+
+			ginkgo.By("Create a workload owned by the Job", func() {
+				behavioral.MustCreate(ctx, k8sClient, wl)
+			})
+
+			ginkgo.By("Run kueuectl delete workload with --yes", func() {
+				executeKueuectl(cfg, []string{"delete", "workload", wl.Name, "--namespace", ns.Name, "--yes"})
+			})
+
+			ginkgo.By("Verify the Job is removed from the cluster", func() {
+				// envtest runs no garbage collector, so an orphaning delete would leave
+				// the Job stuck with the orphan finalizer instead of removing it.
+				behavioral.ExpectObjectToBeDeleted(ctx, k8sClient, job, false)
 			})
 		})
 
@@ -76,21 +127,13 @@ var _ = ginkgo.Describe("Kueuectl Delete", func() {
 			wl := utiltestingapi.MakeWorkload(wlName, ns.Name).OwnerReference(jobGVK, "j-protected", "j-protected-uid").Obj()
 
 			ginkgo.By("Create a workload with an owner reference to a Job", func() {
-				util.MustCreate(ctx, k8sClient, wl)
+				behavioral.MustCreate(ctx, k8sClient, wl)
 			})
 
 			ginkgo.By("Run kueuectl delete workload without --yes (declined confirmation)", func() {
-				streams, _, output, _ := genericiooptions.NewTestIOStreams()
-				configFlags := CreateConfigFlagsWithRestConfig(cfg, streams)
-				kueuectl := app.NewKueuectlCmd(app.KueuectlOptions{ConfigFlags: configFlags, IOStreams: streams})
-				kueuectl.SetOut(output)
-				kueuectl.SetErr(output)
-
 				// Stdin is empty; confirmation prompt receives no input, which the
 				// command treats as decline and prints "Deletion is canceled".
-				kueuectl.SetArgs([]string{"delete", "workload", wlName, "--namespace", ns.Name})
-				err := kueuectl.Execute()
-				gomega.Expect(err).NotTo(gomega.HaveOccurred(), "%s: %s", err, output)
+				output, _ := executeKueuectl(cfg, []string{"delete", "workload", wlName, "--namespace", ns.Name})
 				gomega.Expect(output.String()).To(gomega.ContainSubstring("Deletion is canceled"))
 			})
 
@@ -98,6 +141,26 @@ var _ = ginkgo.Describe("Kueuectl Delete", func() {
 				var fetched kueue.Workload
 				err := k8sClient.Get(ctx, client.ObjectKey{Namespace: ns.Name, Name: wlName}, &fetched)
 				gomega.Expect(err).NotTo(gomega.HaveOccurred())
+			})
+		})
+
+		ginkgo.It("Should delete all workloads with paging", func() {
+			wl1 := utiltestingapi.MakeWorkload("wl-page-1", ns.Name).Obj()
+			wl2 := utiltestingapi.MakeWorkload("wl-page-2", ns.Name).Obj()
+
+			ginkgo.By("Create two standalone workloads", func() {
+				behavioral.MustCreate(ctx, k8sClient, wl1)
+				behavioral.MustCreate(ctx, k8sClient, wl2)
+			})
+
+			ginkgo.By("Run kueuectl delete workload --all with KUEUECTL_LIST_REQUEST_LIMIT=1", func() {
+				ginkgo.GinkgoT().Setenv(listlimit.KueuectlListRequestLimitEnvName, "1")
+				executeKueuectl(cfg, []string{"delete", "workload", "--all", "--namespace", ns.Name, "--yes"})
+			})
+
+			ginkgo.By("Verify both workloads are removed", func() {
+				behavioral.ExpectObjectToBeDeleted(ctx, k8sClient, wl1, false)
+				behavioral.ExpectObjectToBeDeleted(ctx, k8sClient, wl2, false)
 			})
 		})
 	})

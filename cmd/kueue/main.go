@@ -19,10 +19,8 @@ package main
 import (
 	"context"
 	"crypto/tls"
-	"errors"
 	"flag"
 	"fmt"
-	"net/http"
 	"os"
 	"path/filepath"
 
@@ -34,19 +32,18 @@ import (
 	"k8s.io/apimachinery/pkg/runtime"
 	utilruntime "k8s.io/apimachinery/pkg/util/runtime"
 	"k8s.io/apimachinery/pkg/util/sets"
+	capacitybufferv1beta1 "k8s.io/autoscaler/cluster-autoscaler/apis/capacitybuffer/autoscaling.x-k8s.io/v1beta1"
 	autoscaling "k8s.io/autoscaler/cluster-autoscaler/apis/provisioningrequest/autoscaling.x-k8s.io/v1"
 	"k8s.io/client-go/discovery"
 	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
 	"k8s.io/client-go/rest"
 	"k8s.io/client-go/util/flowcontrol"
 	"k8s.io/utils/ptr"
-	inventoryv1alpha1 "sigs.k8s.io/cluster-inventory-api/apis/v1alpha1"
+	inventoryv1alpha2 "sigs.k8s.io/cluster-inventory-api/apis/v1alpha2"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/certwatcher"
 	"sigs.k8s.io/controller-runtime/pkg/healthz"
 	"sigs.k8s.io/controller-runtime/pkg/log/zap"
-	"sigs.k8s.io/controller-runtime/pkg/metrics/filters"
-	metricsserver "sigs.k8s.io/controller-runtime/pkg/metrics/server"
 
 	configapi "sigs.k8s.io/kueue/apis/config/v1beta2"
 	kueuealpha "sigs.k8s.io/kueue/apis/kueue/v1alpha1"
@@ -56,6 +53,7 @@ import (
 	"sigs.k8s.io/kueue/pkg/cache/scheduler/was"
 	"sigs.k8s.io/kueue/pkg/config"
 	"sigs.k8s.io/kueue/pkg/constants"
+	"sigs.k8s.io/kueue/pkg/controller/admissionchecks/capacitybuffer"
 	"sigs.k8s.io/kueue/pkg/controller/admissionchecks/multikueue"
 	"sigs.k8s.io/kueue/pkg/controller/admissionchecks/multikueue/externalframeworks"
 	"sigs.k8s.io/kueue/pkg/controller/admissionchecks/provisioning"
@@ -78,6 +76,7 @@ import (
 	"sigs.k8s.io/kueue/pkg/scheduler"
 	preemptexpectations "sigs.k8s.io/kueue/pkg/scheduler/preemption/expectations"
 	"sigs.k8s.io/kueue/pkg/scheduler/preemption/fairsharing"
+	"sigs.k8s.io/kueue/pkg/scheduler/preemption/limits"
 	"sigs.k8s.io/kueue/pkg/util/cert"
 	utildra "sigs.k8s.io/kueue/pkg/util/dra"
 	"sigs.k8s.io/kueue/pkg/util/expectations"
@@ -111,7 +110,8 @@ func init() {
 	utilruntime.Must(kueuealpha.AddToScheme(scheme))
 	utilruntime.Must(configapi.AddToScheme(scheme))
 	utilruntime.Must(autoscaling.AddToScheme(scheme))
-	utilruntime.Must(inventoryv1alpha1.AddToScheme(scheme))
+	utilruntime.Must(capacitybufferv1beta1.AddToScheme(scheme))
+	utilruntime.Must(inventoryv1alpha2.AddToScheme(scheme))
 	// Add any additional framework integration types.
 	utilruntime.Must(
 		integrationManager.ForEachIntegration(func(_ string, cb jobframework.IntegrationCallbacks) error {
@@ -160,13 +160,16 @@ func main() {
 		os.Exit(1)
 	}
 
+	// Apply feature-gated defaults after the configured gates have been loaded.
+	scheme.Default(&cfg)
+
 	// Validates the configuration after it has been loaded and feature gates have been set.
 	if err := config.Validate(&cfg, scheme, integrationManager).ToAggregate(); err != nil {
 		setupLog.Error(err, "Unable to validate the configuration")
 		os.Exit(1)
 	}
 
-	setupLog.Info(
+	setupLog.V(1).Info(
 		"Initializing",
 		"gitVersion",
 		version.GitVersion,
@@ -178,15 +181,15 @@ func main() {
 
 	features.LogFeatureGates(setupLog)
 
+	if labels := jobframework.NonInheritableLabelsIn(cfg.Integrations.LabelKeysToCopy); len(labels) > 0 {
+		setupLog.V(1).Info("integrations.labelKeysToCopy names Kueue's internal labels, which are never copied to a Workload", "labels", labels)
+	}
+
 	// Metrics endpoint is enabled in 'config/default/kustomization.yaml'. The Metrics options configure the server.
 	// More info:
 	// - https://pkg.go.dev/sigs.k8s.io/controller-runtime@v0.19.1/pkg/metrics/server
 	// - https://book.kubebuilder.io/reference/metrics.html
-	metricsServerOptions := metricsserver.Options{
-		BindAddress:    cfg.Metrics.BindAddress,
-		SecureServing:  true,
-		FilterProvider: filters.WithAuthenticationAndAuthorization,
-	}
+	metricsServerOptions := config.MetricsServerOptions(setupLog, cfg.Metrics)
 
 	parsedTLSConfig := &tlsconfig.TLS{}
 	if features.Enabled(features.TLSOptions) {
@@ -212,8 +215,8 @@ func main() {
 	var metricsCertWatcher *certwatcher.CertWatcher
 	if cfg.InternalCertManagement == nil || !*cfg.InternalCertManagement.Enable {
 		metricsCertPath := "/etc/kueue/metrics/certs"
-		setupLog.Info("Initializing metrics certificate watcher using provided certificates",
-			"metrics-cert-path", metricsCertPath)
+		setupLog.V(1).Info("Initializing metrics certificate watcher using provided certificates",
+			"metricsCertPath", metricsCertPath)
 
 		var err error
 		metricsCertWatcher, err = certwatcher.New(
@@ -241,7 +244,7 @@ func main() {
 	if features.Enabled(features.CustomMetricLabels) {
 		customLabels = metrics.NewCustomLabels(cfg.Metrics.CustomLabels)
 	} else if len(cfg.Metrics.CustomLabels) > 0 {
-		setupLog.Info("metrics.customLabels is configured but CustomMetricLabels feature gate is disabled; custom labels will have no effect")
+		setupLog.V(1).Info("metrics.customLabels is configured but CustomMetricLabels feature gate is disabled; custom labels will have no effect")
 	}
 	metrics.Register()
 
@@ -253,14 +256,14 @@ func main() {
 	// Set the RateLimiter here, otherwise the controller-runtime's typedClient will use a different RateLimiter
 	// for each API type.
 	// When the controller-runtime > 0.21, the client-side ratelimiting will be disabled by default.
-	// The following QPS negative value chack allows us to disable the client-side ratelimiting.
+	// The following QPS negative value check allows us to disable the client-side ratelimiting.
 	if *cfg.ClientConnection.QPS >= 0.0 {
 		kubeConfig.RateLimiter = flowcontrol.NewTokenBucketRateLimiter(
 			*cfg.ClientConnection.QPS,
 			int(*cfg.ClientConnection.Burst),
 		)
 	}
-	setupLog.V(2).Info("K8S Client", "qps", *cfg.ClientConnection.QPS, "burst", *cfg.ClientConnection.Burst)
+	setupLog.V(1).Info("K8S Client", "qps", *cfg.ClientConnection.QPS, "burst", *cfg.ClientConnection.Burst)
 
 	if leaderElectionEnabled(&cfg) {
 		// Keep the leader election lease client off the shared RateLimiter, so that a
@@ -269,6 +272,8 @@ func main() {
 	}
 
 	ctx := ctrl.SetupSignalHandler()
+	// Use setupCtx for startup-only calls so setupLog does not leak into long-lived runtime components using ctx.
+	setupCtx := ctrl.LoggerInto(ctx, setupLog)
 	// Bootstrap certificates before creating the main manager
 	// This ensures certs are ready and CA bundles are injected into conversion CRDs
 	if cfg.InternalCertManagement != nil && *cfg.InternalCertManagement.Enable {
@@ -278,10 +283,17 @@ func main() {
 		}
 	}
 
+	var clusterProfileCRDPresent bool
 	if features.Enabled(features.MultiKueueClusterProfile) {
-		if err := config.ConfigureClusterProfileCache(ctx, setupLog, &options, kubeConfig, cfg); err != nil {
-			setupLog.Error(err, "Unable to configure cluster profile")
+		var err error
+		if clusterProfileCRDPresent, err = config.ClusterProfileCRDPresent(setupCtx, kubeConfig); err != nil {
+			setupLog.Error(err, "Unable to check ClusterProfile CRD")
 			os.Exit(1)
+		}
+		if clusterProfileCRDPresent {
+			config.ConfigureClusterProfileCache(&options, cfg)
+		} else {
+			setupLog.V(1).Info("Skipping MultiKueue ClusterProfile setup as the ClusterProfile CRD is not installed")
 		}
 	}
 
@@ -293,15 +305,15 @@ func main() {
 
 	roleTracker := setupRoleTracker(ctx, mgr, &cfg)
 
-	certsReady := make(chan struct{})
-
 	if cfg.InternalCertManagement != nil && *cfg.InternalCertManagement.Enable {
-		if err = cert.ManageCerts(mgr, cfg, certsReady); err != nil {
+		if err = cert.ManageCerts(mgr, cfg); err != nil {
 			setupLog.Error(err, "Unable to set up cert rotation")
 			os.Exit(1)
 		}
-	} else {
-		close(certsReady)
+		if err = cert.ManageVisibilityCerts(mgr, cfg); err != nil {
+			setupLog.Error(err, "Unable to set up visibility cert rotation")
+			os.Exit(1)
+		}
 	}
 	resourceFormatter := resources.NewResourceFormatter()
 	cacheOptions := []schdcache.Option{
@@ -341,13 +353,16 @@ func main() {
 				setupLog.Error(err, "Failed to initialize DRA mapper from configuration")
 				os.Exit(1)
 			}
-			setupLog.Info("DRA mapper initialized from configuration")
+			setupLog.V(1).Info("DRA mapper initialized from configuration")
 			for _, resourceName := range draMapper.CounterBasedResourceNames() {
 				resourceFormatter.RegisterBinaryFormattedResource(resourceName)
 			}
 			for _, resourceName := range draMapper.CapacityBasedResourceNames() {
 				resourceFormatter.RegisterBinaryFormattedResource(resourceName)
 			}
+		}
+		if features.Enabled(features.KueueDRAExcludeDeviceClasses) && cfg.Resources != nil {
+			draMapper.SetExcludedDeviceClasses(cfg.Resources.ExcludeDeviceClassNames)
 		}
 	}
 	if cfg.FairSharing != nil {
@@ -371,7 +386,7 @@ func main() {
 	if features.Enabled(features.KueueDRAIntegrationDeviceTaints) {
 		// Only a discovery failure errors. Carrying on unregistered would let a scheduling
 		// cycle block on the informer once discovery recovered.
-		served, err := utildra.RegisterDeviceTaintRuleInformer(ctx, mgr)
+		served, err := utildra.RegisterDeviceTaintRuleInformer(setupCtx, mgr)
 		if err != nil {
 			setupLog.Error(err, "Unable to watch DeviceTaintRules")
 			os.Exit(1)
@@ -381,7 +396,7 @@ func main() {
 	cCache := schdcache.New(mgr.GetClient(), cacheOptions...)
 
 	// setup inadmissible workload requeuer
-	requeuer := qcache.NewRequeuer()
+	requeuer := qcache.NewRequeuer(qcache.WithInadmissibleWorkloadRequeuerConfig(cfg.InadmissibleWorkloadRequeuer))
 	if err := mgr.Add(requeuer); err != nil {
 		setupLog.Error(err, "Unable to add workloadRequeuer to manager")
 		os.Exit(1)
@@ -394,9 +409,14 @@ func main() {
 	}
 	queues := qcache.NewManager(mgr.GetClient(), cCache, requeuer, queueOptions...)
 
+	var preemptionLimitTracker *limits.PreemptionLimitTracker
+	if features.Enabled(features.ConfigurablePreemptionLimits) {
+		preemptionLimitTracker = limits.NewPreemptionLimitTracker()
+	}
+
 	resourceSliceAPIAvailable := utildra.CheckResourceSliceAPIAvailable(mgr)
 
-	if err := setupIndexes(ctx, mgr, &cfg, integrationManager, resourceSliceAPIAvailable); err != nil {
+	if err := setupIndexes(setupCtx, mgr, &cfg, integrationManager, resourceSliceAPIAvailable); err != nil {
 		setupLog.Error(err, "Unable to setup indexes")
 		os.Exit(1)
 	}
@@ -415,7 +435,7 @@ func main() {
 		}
 	}
 
-	if err := setupProbeEndpoints(mgr, certsReady); err != nil {
+	if err := setupProbeEndpoints(mgr); err != nil {
 		setupLog.Error(err, "Unable to setup probe endpoints")
 		os.Exit(1)
 	}
@@ -431,11 +451,13 @@ func main() {
 	controllerOpts := core.SetupControllersOpts{
 		RoleTracker:               roleTracker,
 		PreemptionExpectations:    preemptionExpectations,
+		PreemptionLimitTracker:    preemptionLimitTracker,
 		CustomLabels:              customLabels,
 		DRAMapper:                 draMapper,
 		DRABackedResources:        draBackedResources,
 		ResourceFormatter:         resourceFormatter,
 		ResourceSliceAPIAvailable: resourceSliceAPIAvailable,
+		ClusterProfileCRDPresent:  clusterProfileCRDPresent,
 	}
 	if err := setupControllers(ctx, mgr, cCache, queues, &cfg, serverVersionFetcher, integrationManager, controllerOpts); err != nil {
 		setupLog.Error(err, "Unable to setup controllers")
@@ -459,12 +481,12 @@ func main() {
 		}()
 	}
 
-	if err := setupScheduler(mgr, cCache, queues, &cfg, roleTracker, preemptionExpectations, customLabels, resourceFormatter); err != nil {
+	if err := setupScheduler(mgr, cCache, queues, &cfg, roleTracker, preemptionExpectations, preemptionLimitTracker, customLabels, resourceFormatter); err != nil {
 		setupLog.Error(err, "Could not setup scheduler")
 		os.Exit(1)
 	}
 
-	setupLog.Info("Starting manager")
+	setupLog.V(1).Info("Starting manager")
 	if err := mgr.Start(ctx); err != nil {
 		setupLog.Error(err, "Could not run manager")
 		os.Exit(1)
@@ -495,6 +517,14 @@ func setupIndexes(
 		)
 	} else if err := provisioning.SetupIndexer(ctx, mgr.GetFieldIndexer()); err != nil {
 		return fmt.Errorf("could not setup provisioning indexer: %w", err)
+	}
+
+	if features.Enabled(features.CapacityBufferACC) {
+		if err := capacitybuffer.ServerSupportsCapacityBuffer(mgr); err == nil {
+			if err := capacitybuffer.SetupIndexer(ctx, mgr.GetFieldIndexer()); err != nil {
+				return fmt.Errorf("could not setup capacity buffer indexer: %w", err)
+			}
+		}
 	}
 
 	if features.Enabled(features.TopologyAwareScheduling) {
@@ -557,6 +587,12 @@ func setupControllers(
 		}
 	}
 
+	if features.Enabled(features.CapacityBufferACC) {
+		if err := setupCapacityBuffers(mgr, opts); err != nil {
+			return err
+		}
+	}
+
 	if features.Enabled(features.MultiKueue) {
 		adapters, err := integrationManager.GetMultiKueueAdapters(sets.New(cfg.Integrations.Frameworks...))
 		if err != nil {
@@ -573,7 +609,7 @@ func setupControllers(
 			// Add external framework adapters to the adapters map
 			for _, adapter := range externalAdapters {
 				gvk := adapter.GVK().String()
-				setupLog.Info("Creating external framework MultiKueue adapter", "gvk", gvk)
+				setupLog.V(1).Info("Creating external framework MultiKueue adapter", "gvk", gvk)
 				adapters[gvk] = adapter
 			}
 		}
@@ -585,6 +621,7 @@ func setupControllers(
 			multikueue.WithAdapters(adapters),
 			multikueue.WithDispatcherName(ptr.Deref(cfg.MultiKueue.DispatcherName, configapi.MultiKueueDispatcherModeAllAtOnce)),
 			multikueue.WithClusterProfiles(cfg.MultiKueue.ClusterProfile),
+			multikueue.WithClusterProfileCRDPresent(opts.ClusterProfileCRDPresent),
 			multikueue.WithRoleTracker(opts.RoleTracker),
 			multikueue.WithClientConnection(cfg.ClientConnection),
 		); err != nil {
@@ -621,7 +658,7 @@ func setupControllers(
 		}
 	}
 
-	labelKeysToCopy, annotationsToCopy := getLabelsAndAnnotationsToCopy(cfg)
+	labelKeysToCopy, annotationsToCopy := jobframework.KeysToCopy(setupLog, cfg)
 	jfOpts := []jobframework.Option{
 		jobframework.WithIntegrationManager(integrationManager),
 		jobframework.WithManageJobsWithoutQueueName(cfg.ManageJobsWithoutQueueName),
@@ -656,19 +693,28 @@ func setupControllers(
 	return nil
 }
 
-func getLabelsAndAnnotationsToCopy(cfg *configapi.Configuration) (labelKeysToCopy sets.Set[string], annotationsToCopy sets.Set[string]) {
-	if !features.Enabled(features.CustomMetricLabels) {
-		return sets.New(cfg.Integrations.LabelKeysToCopy...), sets.New[string]()
+func setupCapacityBuffers(mgr ctrl.Manager, opts core.SetupControllersOpts) error {
+	if err := capacitybuffer.ServerSupportsCapacityBuffer(mgr); err != nil {
+		setupLog.Info("Skipping capacity buffer controller setup: CapacityBuffers not supported "+
+			"(Possible cause: missing or unsupported autoscaler, or Kueue alpha APIs not installed)", "error", err)
+		// Pods gated while the API was served would otherwise stay gated.
+		if err := capacitybuffer.NewUngater(mgr.GetClient(), opts.RoleTracker).SetupWithManager(mgr); err != nil {
+			return fmt.Errorf("could not setup capacity buffer ungater: %w", err)
+		}
+		return nil
 	}
-	labelKeysToCopy, annotationsToCopy = metrics.WorkloadCustomLabelSources(cfg.Metrics.CustomLabels)
-	labelKeysToCopy.Insert(cfg.Integrations.LabelKeysToCopy...)
-	return
+	ctrl, err := capacitybuffer.NewController(mgr.GetClient(), mgr.GetEventRecorder("kueue-capacity-buffer-controller"), opts.RoleTracker)
+	if err != nil {
+		return fmt.Errorf("could not create the capacity buffer controller: %w", err)
+	}
+	if err := ctrl.SetupWithManager(mgr); err != nil {
+		return fmt.Errorf("could not setup capacity buffer controller: %w", err)
+	}
+	return nil
 }
 
 // setupProbeEndpoints registers the health endpoints
-func setupProbeEndpoints(mgr ctrl.Manager, certsReady <-chan struct{}) error {
-	defer setupLog.Info("Probe endpoints are configured on healthz and readyz")
-
+func setupProbeEndpoints(mgr ctrl.Manager) error {
 	if err := mgr.AddHealthzCheck("healthz", healthz.Ping); err != nil {
 		return fmt.Errorf("unable to set up health check: %w", err)
 	}
@@ -677,20 +723,11 @@ func setupProbeEndpoints(mgr ctrl.Manager, certsReady <-chan struct{}) error {
 	// Kueue replica as ready. This allows users to wait with sending the first
 	// requests, requiring webhooks, until the Kueue deployment is available, so
 	// that the early requests are not rejected during the Kueue's startup.
-	// We wrap the call to GetWebhookServer in a closure to delay calling
-	// the function, otherwise a not fully-initialized webhook server (without
-	// ready certs) fails the start of the manager.
-	if err := mgr.AddReadyzCheck("readyz", func(req *http.Request) error {
-		select {
-		case <-certsReady:
-			return mgr.GetWebhookServer().StartedChecker()(req)
-		default:
-			return errors.New("certificates are not ready")
-		}
-	}); err != nil {
+	if err := mgr.AddReadyzCheck("readyz", mgr.GetWebhookServer().StartedChecker()); err != nil {
 		return fmt.Errorf("unable to set up ready check: %w", err)
 	}
 
+	setupLog.V(1).Info("Probe endpoints are configured on healthz and readyz")
 	return nil
 }
 
@@ -701,6 +738,7 @@ func setupScheduler(
 	cfg *configapi.Configuration,
 	roleTracker *roletracker.RoleTracker,
 	preemptionExpectations *expectations.Store,
+	preemptionLimitTracker *limits.PreemptionLimitTracker,
 	customLabels *metrics.CustomLabels,
 	resourceFormatter *resources.ResourceFormatter,
 ) error {
@@ -715,8 +753,10 @@ func setupScheduler(
 		scheduler.WithQuotaCheckStrategy(quotaCheckStrategy(cfg)),
 		scheduler.WithRoleTracker(roleTracker),
 		scheduler.WithPreemptionExpectations(preemptionExpectations),
+		scheduler.WithPreemptionLimitTracker(preemptionLimitTracker),
 		scheduler.WithCustomLabels(customLabels),
 		scheduler.WithResourceFormatter(resourceFormatter),
+		scheduler.WithFailedTASReplacementRecoveryTimeout(waitforpodsready.RecoveryTimeout(cfg.WaitForPodsReady)),
 	)
 	if err := mgr.Add(sched); err != nil {
 		return fmt.Errorf("unable to add scheduler to manager: %w", err)
@@ -751,10 +791,10 @@ func setupRoleTracker(ctx context.Context, mgr ctrl.Manager, cfg *configapi.Conf
 	if leaderElectionEnabled(cfg) {
 		tracker := roletracker.NewRoleTracker(mgr.Elected())
 		go tracker.Start(ctx, setupLog)
-		setupLog.Info("RoleTracker: leader election enabled")
+		setupLog.V(1).Info("RoleTracker: leader election enabled")
 		return tracker
 	}
-	setupLog.Info("RoleTracker: running in standalone mode")
+	setupLog.V(1).Info("RoleTracker: running in standalone mode")
 	return nil
 }
 
@@ -789,6 +829,6 @@ func apply(configFile string) (ctrl.Options, configapi.Configuration, error) {
 	if err != nil {
 		return options, cfg, err
 	}
-	setupLog.Info("Configuration loaded", "config", cfgStr)
+	setupLog.V(1).Info("Configuration loaded", "config", cfgStr)
 	return options, cfg, nil
 }

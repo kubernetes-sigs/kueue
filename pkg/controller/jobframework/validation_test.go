@@ -17,16 +17,19 @@ limitations under the License.
 package jobframework_test
 
 import (
+	"errors"
 	"fmt"
 	"testing"
 	"time"
 
 	"github.com/google/go-cmp/cmp"
 	"github.com/google/go-cmp/cmp/cmpopts"
+	kftraining "github.com/kubeflow/training-operator/pkg/apis/kubeflow.org/v1"
 	"go.uber.org/mock/gomock"
 	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
+	apivalidation "k8s.io/apimachinery/pkg/api/validation"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/util/validation/field"
@@ -34,6 +37,7 @@ import (
 	"k8s.io/utils/ptr"
 
 	configapi "sigs.k8s.io/kueue/apis/config/v1beta2"
+	kueue "sigs.k8s.io/kueue/apis/kueue/v1beta2"
 	mocks "sigs.k8s.io/kueue/internal/mocks/controller/jobframework"
 	kueueconstants "sigs.k8s.io/kueue/pkg/constants"
 	"sigs.k8s.io/kueue/pkg/controller/constants"
@@ -46,6 +50,78 @@ import (
 var (
 	testPath = field.NewPath("spec")
 )
+
+func TestValidateQueueNameUpdate(t *testing.T) {
+	lookupErr := errors.New("quota lookup failed")
+	queuePath := field.NewPath("metadata", "labels").Key(constants.QueueLabel)
+	testCases := map[string]struct {
+		oldQueueName    kueue.LocalQueueName
+		newQueueName    kueue.LocalQueueName
+		isSuspended     bool
+		reserved        bool
+		lookupErr       error
+		wantLookupCalls int
+		wantErrs        field.ErrorList
+	}{
+		"unchanged queue while suspended": {
+			oldQueueName: "old", newQueueName: "old", isSuspended: true, reserved: true, lookupErr: lookupErr,
+		},
+		"unchanged queue while running": {
+			oldQueueName: "old", newQueueName: "old", reserved: true, lookupErr: lookupErr,
+		},
+		"unchanged empty queue": {
+			isSuspended: true, lookupErr: lookupErr,
+		},
+		"ready replicas prevent change": {
+			oldQueueName: "old", newQueueName: "new", lookupErr: lookupErr,
+			wantErrs: field.ErrorList{field.Invalid(queuePath, kueue.LocalQueueName("new"), apivalidation.FieldImmutableErrorMsg)},
+		},
+		"removing queue is forbidden": {
+			oldQueueName: "old", isSuspended: true, lookupErr: lookupErr,
+			wantErrs: field.ErrorList{field.Invalid(queuePath, kueue.LocalQueueName(""), apivalidation.FieldImmutableErrorMsg)},
+		},
+		"unreserved workload permits change": {
+			oldQueueName: "old", newQueueName: "new", isSuspended: true, wantLookupCalls: 1,
+		},
+		"reserved workload prevents change": {
+			oldQueueName: "old", newQueueName: "new", isSuspended: true, reserved: true, wantLookupCalls: 1,
+			wantErrs: field.ErrorList{field.Invalid(queuePath, kueue.LocalQueueName("new"), apivalidation.FieldImmutableErrorMsg)},
+		},
+		"setting queue without quota reservation": {
+			newQueueName: "new", isSuspended: true, wantLookupCalls: 1,
+		},
+		"setting queue with quota reservation": {
+			newQueueName: "new", isSuspended: true, reserved: true, wantLookupCalls: 1,
+			wantErrs: field.ErrorList{field.Invalid(queuePath, kueue.LocalQueueName("new"), apivalidation.FieldImmutableErrorMsg)},
+		},
+		"lookup error is returned": {
+			oldQueueName: "old", newQueueName: "new", isSuspended: true, lookupErr: lookupErr, wantLookupCalls: 1,
+		},
+	}
+
+	for name, tc := range testCases {
+		t.Run(name, func(t *testing.T) {
+			lookupCalls := 0
+			gotErrs, err := jobframework.ValidateQueueNameUpdate(tc.oldQueueName, tc.newQueueName, tc.isSuspended, func() (bool, error) {
+				lookupCalls++
+				return tc.reserved, tc.lookupErr
+			})
+			var wantErr error
+			if tc.wantLookupCalls > 0 {
+				wantErr = tc.lookupErr
+			}
+			if !errors.Is(err, wantErr) {
+				t.Errorf("Unexpected lookup error: got %v, want %v", err, wantErr)
+			}
+			if lookupCalls != tc.wantLookupCalls {
+				t.Errorf("Unexpected lookup calls: got %d, want %d", lookupCalls, tc.wantLookupCalls)
+			}
+			if diff := cmp.Diff(tc.wantErrs, gotErrs); diff != "" {
+				t.Errorf("Unexpected validation errors (-want,+got):\n%s", diff)
+			}
+		})
+	}
+}
 
 func TestValidateImmutablePodSpec(t *testing.T) {
 	testCases := map[string]struct {
@@ -284,6 +360,34 @@ func TestValidateJobOnUpdate(t *testing.T) {
 			newJob:            utiltestingjob.MakeJob("test-job", "ns1").Queue("lq2").Suspend(true).Obj(),
 			nsHasDefaultQueue: true,
 		},
+		"local queue cannot be changed to an invalid name": {
+			oldJob: utiltestingjob.MakeJob("test-job", "ns1").Queue("lq1").Suspend(true).Obj(),
+			newJob: utiltestingjob.MakeJob("test-job", "ns1").Queue("Bad_Queue").Suspend(true).Obj(),
+			wantErr: field.ErrorList{
+				&field.Error{
+					Type:  field.ErrorTypeInvalid,
+					Field: fieldString,
+				},
+			},
+		},
+		"local queue cannot be added with an invalid name": {
+			oldJob: utiltestingjob.MakeJob("test-job", "ns1").Suspend(true).Obj(),
+			newJob: utiltestingjob.MakeJob("test-job", "ns1").Queue("Bad_Queue").Suspend(true).Obj(),
+			wantErr: field.ErrorList{
+				&field.Error{
+					Type:  field.ErrorTypeInvalid,
+					Field: fieldString,
+				},
+			},
+		},
+		"unchanged invalid local queue name is allowed": {
+			oldJob: utiltestingjob.MakeJob("test-job", "ns1").Queue("Bad_Queue").Suspend(true).Obj(),
+			newJob: utiltestingjob.MakeJob("test-job", "ns1").Queue("Bad_Queue").Suspend(true).Obj(),
+		},
+		"local queue label can be deleted if default queue does not exist": {
+			oldJob: utiltestingjob.MakeJob("test-job", "ns1").Queue("lq1").Suspend(true).Obj(),
+			newJob: utiltestingjob.MakeJob("test-job", "ns1").Suspend(true).Obj(),
+		},
 		"local queue can be changed from default": {
 			featureGates:      map[featuregate.Feature]bool{features.WorkloadIdentifierAnnotations: false},
 			oldJob:            utiltestingjob.MakeJob("test-job", "ns1").Queue("default").Suspend(true).Obj(),
@@ -311,9 +415,6 @@ func TestValidateJobOnUpdate(t *testing.T) {
 		"elastic job enabled annotation cannot be removed on update": {
 			oldJob: utiltestingjob.MakeJob("test-job", "ns1").SetAnnotation(workloadslicing.EnabledAnnotationKey, workloadslicing.EnabledAnnotationValue).Obj(),
 			newJob: utiltestingjob.MakeJob("test-job", "ns1").Obj(),
-			featureGates: map[featuregate.Feature]bool{
-				features.ElasticJobsViaWorkloadSlices: true,
-			},
 			wantErr: field.ErrorList{
 				field.Invalid(field.NewPath("metadata.annotations["+workloadslicing.EnabledAnnotationKey+"]"), "false", "field is immutable"),
 			},
@@ -321,11 +422,52 @@ func TestValidateJobOnUpdate(t *testing.T) {
 		"elastic job enabled annotation cannot be added on update": {
 			oldJob: utiltestingjob.MakeJob("test-job", "ns1").Obj(),
 			newJob: utiltestingjob.MakeJob("test-job", "ns1").SetAnnotation(workloadslicing.EnabledAnnotationKey, workloadslicing.EnabledAnnotationValue).Obj(),
-			featureGates: map[featuregate.Feature]bool{
-				features.ElasticJobsViaWorkloadSlices: true,
-			},
 			wantErr: field.ErrorList{
 				field.Invalid(field.NewPath("metadata.annotations["+workloadslicing.EnabledAnnotationKey+"]"), "false", "field is immutable"),
+			},
+		},
+		"partial preemption annotation cannot be removed on update": {
+			oldJob: utiltestingjob.MakeJob("test-job", "ns1").SetAnnotation(kueueconstants.PartialPreemptionAnnotation, "true").Obj(),
+			newJob: utiltestingjob.MakeJob("test-job", "ns1").Obj(),
+			featureGates: map[featuregate.Feature]bool{
+				features.PartialPreemption: true,
+			},
+			wantErr: field.ErrorList{
+				field.Invalid(field.NewPath("metadata.annotations["+kueueconstants.PartialPreemptionAnnotation+"]"), "false", "field is immutable"),
+			},
+		},
+		"partial preemption annotation cannot be added on update": {
+			oldJob: utiltestingjob.MakeJob("test-job", "ns1").Obj(),
+			newJob: utiltestingjob.MakeJob("test-job", "ns1").SetAnnotation(kueueconstants.PartialPreemptionAnnotation, "true").Obj(),
+			featureGates: map[featuregate.Feature]bool{
+				features.PartialPreemption: true,
+			},
+			wantErr: field.ErrorList{
+				field.Invalid(field.NewPath("metadata.annotations["+kueueconstants.PartialPreemptionAnnotation+"]"), "false", "field is immutable"),
+			},
+		},
+		"partial preemption annotation cannot be disabled on update": {
+			oldJob: utiltestingjob.MakeJob("test-job", "ns1").SetAnnotation(kueueconstants.PartialPreemptionAnnotation, "true").Obj(),
+			newJob: utiltestingjob.MakeJob("test-job", "ns1").SetAnnotation(kueueconstants.PartialPreemptionAnnotation, "false").Obj(),
+			featureGates: map[featuregate.Feature]bool{
+				features.PartialPreemption: true,
+			},
+			wantErr: field.ErrorList{
+				field.Invalid(field.NewPath("metadata.annotations["+kueueconstants.PartialPreemptionAnnotation+"]"), "false", "field is immutable"),
+			},
+		},
+		"partial preemption annotation unchanged on update": {
+			oldJob: utiltestingjob.MakeJob("test-job", "ns1").SetAnnotation(kueueconstants.PartialPreemptionAnnotation, "true").Obj(),
+			newJob: utiltestingjob.MakeJob("test-job", "ns1").SetAnnotation(kueueconstants.PartialPreemptionAnnotation, "true").Obj(),
+			featureGates: map[featuregate.Feature]bool{
+				features.PartialPreemption: true,
+			},
+		},
+		"partial preemption annotation can change while the feature gate is off": {
+			oldJob: utiltestingjob.MakeJob("test-job", "ns1").SetAnnotation(kueueconstants.PartialPreemptionAnnotation, "true").Obj(),
+			newJob: utiltestingjob.MakeJob("test-job", "ns1").Obj(),
+			featureGates: map[featuregate.Feature]bool{
+				features.PartialPreemption: false,
 			},
 		},
 		"prebuilt workload label valid on update": {
@@ -485,23 +627,23 @@ func TestValidateJobOnCreate(t *testing.T) {
 		featureGates map[featuregate.Feature]bool
 		wantErr      field.ErrorList
 	}{
+		"prebuilt workload label on JAXJob is allowed": {
+			job: utiltestingjob.MakeJob("test-job", "ns1").
+				PrebuiltWorkloadLabel("workload-name").
+				Obj(),
+			gvk: kftraining.SchemeGroupVersion.WithKind(kftraining.JAXJobKind),
+		},
 		"elastic annotation on batch/v1.Job is allowed": {
 			job: utiltestingjob.MakeJob("test-job", "ns1").
 				SetAnnotation(workloadslicing.EnabledAnnotationKey, workloadslicing.EnabledAnnotationValue).
 				Obj(),
 			gvk: batchv1.SchemeGroupVersion.WithKind("Job"),
-			featureGates: map[featuregate.Feature]bool{
-				features.ElasticJobsViaWorkloadSlices: true,
-			},
 		},
 		"elastic annotation on unsupported framework is rejected": {
 			job: utiltestingjob.MakeJob("test-job", "ns1").
 				SetAnnotation(workloadslicing.EnabledAnnotationKey, workloadslicing.EnabledAnnotationValue).
 				Obj(),
 			gvk: schema.GroupVersionKind{Group: "jobset.x-k8s.io", Version: "v1alpha2", Kind: "JobSet"},
-			featureGates: map[featuregate.Feature]bool{
-				features.ElasticJobsViaWorkloadSlices: true,
-			},
 			wantErr: field.ErrorList{
 				&field.Error{
 					Type:  field.ErrorTypeForbidden,
@@ -522,9 +664,6 @@ func TestValidateJobOnCreate(t *testing.T) {
 				SetAnnotation(kueueconstants.ElasticJobScaleUpStrategyAnnotationKey, kueueconstants.ElasticJobScaleUpStrategyAtomic).
 				Obj(),
 			gvk: batchv1.SchemeGroupVersion.WithKind("Job"),
-			featureGates: map[featuregate.Feature]bool{
-				features.ElasticJobsViaWorkloadSlices: true,
-			},
 		},
 		"scale-up strategy partial is allowed with elastic job and feature gate": {
 			job: utiltestingjob.MakeJob("test-job", "ns1").
@@ -533,7 +672,6 @@ func TestValidateJobOnCreate(t *testing.T) {
 				Obj(),
 			gvk: batchv1.SchemeGroupVersion.WithKind("Job"),
 			featureGates: map[featuregate.Feature]bool{
-				features.ElasticJobsViaWorkloadSlices:                          true,
 				features.ElasticJobsViaWorkloadSlicesWithPartialReplicaScaleUp: true,
 			},
 		},
@@ -544,7 +682,6 @@ func TestValidateJobOnCreate(t *testing.T) {
 				Obj(),
 			gvk: batchv1.SchemeGroupVersion.WithKind("Job"),
 			featureGates: map[featuregate.Feature]bool{
-				features.ElasticJobsViaWorkloadSlices:                          true,
 				features.ElasticJobsViaWorkloadSlicesWithPartialReplicaScaleUp: false,
 			},
 		},
@@ -554,7 +691,6 @@ func TestValidateJobOnCreate(t *testing.T) {
 				Obj(),
 			gvk: batchv1.SchemeGroupVersion.WithKind("Job"),
 			featureGates: map[featuregate.Feature]bool{
-				features.ElasticJobsViaWorkloadSlices:                          true,
 				features.ElasticJobsViaWorkloadSlicesWithPartialReplicaScaleUp: true,
 			},
 			wantErr: field.ErrorList{
@@ -577,7 +713,6 @@ func TestValidateJobOnCreate(t *testing.T) {
 				Obj(),
 			gvk: batchv1.SchemeGroupVersion.WithKind("Job"),
 			featureGates: map[featuregate.Feature]bool{
-				features.ElasticJobsViaWorkloadSlices:                          true,
 				features.ElasticJobsViaWorkloadSlicesWithPartialReplicaScaleUp: true,
 			},
 			wantErr: field.ErrorList{
@@ -591,7 +726,6 @@ func TestValidateJobOnCreate(t *testing.T) {
 				Obj(),
 			gvk: batchv1.SchemeGroupVersion.WithKind("Job"),
 			featureGates: map[featuregate.Feature]bool{
-				features.ElasticJobsViaWorkloadSlices:                          true,
 				features.ElasticJobsViaWorkloadSlicesWithPartialReplicaScaleUp: true,
 			},
 			wantErr: field.ErrorList{
@@ -605,7 +739,6 @@ func TestValidateJobOnCreate(t *testing.T) {
 				Obj(),
 			gvk: batchv1.SchemeGroupVersion.WithKind("Job"),
 			featureGates: map[featuregate.Feature]bool{
-				features.ElasticJobsViaWorkloadSlices:                          true,
 				features.ElasticJobsViaWorkloadSlicesWithPartialReplicaScaleUp: false,
 			},
 		},
@@ -642,13 +775,17 @@ func TestValidateJobOnCreateWaitForPodsReadyAnnotation(t *testing.T) {
 		"valid timeout and recoveryTimeout": {
 			annotation: `{"timeoutSeconds": 10, "recoveryTimeoutSeconds": 20}`,
 		},
-		"only recoveryTimeout without timeout is rejected": {
+		"only recoveryTimeout without timeout is accepted": {
 			annotation: `{"recoveryTimeoutSeconds": 20}`,
+		},
+		"no timeouts is rejected": {
+			annotation: `{}`,
 			wantErr: field.ErrorList{
 				&field.Error{
-					Type:   field.ErrorTypeInvalid,
-					Field:  annotationPath.String(),
-					Detail: "timeoutSeconds must be greater than 0",
+					Type:     field.ErrorTypeInvalid,
+					Field:    annotationPath.String(),
+					BadValue: `{}`,
+					Detail:   "at least one of timeoutSeconds or recoveryTimeoutSeconds must be set",
 				},
 			},
 		},
@@ -656,9 +793,10 @@ func TestValidateJobOnCreateWaitForPodsReadyAnnotation(t *testing.T) {
 			annotation: `{"timeoutSeconds": 0}`,
 			wantErr: field.ErrorList{
 				&field.Error{
-					Type:   field.ErrorTypeInvalid,
-					Field:  annotationPath.String(),
-					Detail: "timeoutSeconds must be greater than 0",
+					Type:     field.ErrorTypeInvalid,
+					Field:    annotationPath.String(),
+					BadValue: `{"timeoutSeconds": 0}`,
+					Detail:   "timeoutSeconds must be greater than 0",
 				},
 			},
 		},
@@ -666,9 +804,10 @@ func TestValidateJobOnCreateWaitForPodsReadyAnnotation(t *testing.T) {
 			annotation: `{"timeoutSeconds": 10, "recoveryTimeoutSeconds": 0}`,
 			wantErr: field.ErrorList{
 				&field.Error{
-					Type:   field.ErrorTypeInvalid,
-					Field:  annotationPath.String(),
-					Detail: "recoveryTimeoutSeconds must be greater than 0 seconds",
+					Type:     field.ErrorTypeInvalid,
+					Field:    annotationPath.String(),
+					BadValue: `{"timeoutSeconds": 10, "recoveryTimeoutSeconds": 0}`,
+					Detail:   "recoveryTimeoutSeconds must be greater than 0 seconds",
 				},
 			},
 		},
@@ -676,9 +815,10 @@ func TestValidateJobOnCreateWaitForPodsReadyAnnotation(t *testing.T) {
 			annotation: `{"timeoutSeconds": 7201}`,
 			wantErr: field.ErrorList{
 				&field.Error{
-					Type:   field.ErrorTypeInvalid,
-					Field:  annotationPath.String(),
-					Detail: "timeoutSeconds must be less than or equal to 7200 seconds",
+					Type:     field.ErrorTypeInvalid,
+					Field:    annotationPath.String(),
+					BadValue: `{"timeoutSeconds": 7201}`,
+					Detail:   "timeoutSeconds must be less than or equal to 7200 seconds",
 				},
 			},
 		},
@@ -686,9 +826,55 @@ func TestValidateJobOnCreateWaitForPodsReadyAnnotation(t *testing.T) {
 			annotation: `{"timeoutSeconds": 10, "recoveryTimeoutSeconds": 7201}`,
 			wantErr: field.ErrorList{
 				&field.Error{
-					Type:   field.ErrorTypeInvalid,
-					Field:  annotationPath.String(),
-					Detail: "recoveryTimeoutSeconds must be less than or equal to 7200 seconds",
+					Type:     field.ErrorTypeInvalid,
+					Field:    annotationPath.String(),
+					BadValue: `{"timeoutSeconds": 10, "recoveryTimeoutSeconds": 7201}`,
+					Detail:   "recoveryTimeoutSeconds must be less than or equal to 7200 seconds",
+				},
+			},
+		},
+		"recoveryTimeout alone exceeding MaxTimeoutOnWorkload is rejected": {
+			annotation: `{"recoveryTimeoutSeconds": 7201}`,
+			wantErr: field.ErrorList{
+				&field.Error{
+					Type:     field.ErrorTypeInvalid,
+					Field:    annotationPath.String(),
+					BadValue: `{"recoveryTimeoutSeconds": 7201}`,
+					Detail:   "recoveryTimeoutSeconds must be less than or equal to 7200 seconds",
+				},
+			},
+		},
+		// 36028797018963969 is 2^55+1: it used to wrap around to 1s and pass validation.
+		"timeout that would wrap around to a small duration is rejected": {
+			annotation: `{"timeoutSeconds": 36028797018963969}`,
+			wantErr: field.ErrorList{
+				&field.Error{
+					Type:     field.ErrorTypeInvalid,
+					Field:    annotationPath.String(),
+					BadValue: `{"timeoutSeconds": 36028797018963969}`,
+					Detail:   "timeoutSeconds must be less than or equal to 7200 seconds",
+				},
+			},
+		},
+		"max int64 timeout is rejected as exceeding MaxTimeoutOnWorkload": {
+			annotation: `{"timeoutSeconds": 9223372036854775807}`,
+			wantErr: field.ErrorList{
+				&field.Error{
+					Type:     field.ErrorTypeInvalid,
+					Field:    annotationPath.String(),
+					BadValue: `{"timeoutSeconds": 9223372036854775807}`,
+					Detail:   "timeoutSeconds must be less than or equal to 7200 seconds",
+				},
+			},
+		},
+		"recoveryTimeout that would wrap around to a small duration is rejected": {
+			annotation: `{"timeoutSeconds": 10, "recoveryTimeoutSeconds": 36028797018963969}`,
+			wantErr: field.ErrorList{
+				&field.Error{
+					Type:     field.ErrorTypeInvalid,
+					Field:    annotationPath.String(),
+					BadValue: `{"timeoutSeconds": 10, "recoveryTimeoutSeconds": 36028797018963969}`,
+					Detail:   "recoveryTimeoutSeconds must be less than or equal to 7200 seconds",
 				},
 			},
 		},
@@ -696,9 +882,10 @@ func TestValidateJobOnCreateWaitForPodsReadyAnnotation(t *testing.T) {
 			annotation: `{"timeoutSeconds": "foo"}`,
 			wantErr: field.ErrorList{
 				&field.Error{
-					Type:   field.ErrorTypeInvalid,
-					Field:  annotationPath.String(),
-					Detail: "must be a valid JSON object: json: cannot unmarshal string into Go struct field .timeoutSeconds of type int64",
+					Type:     field.ErrorTypeInvalid,
+					Field:    annotationPath.String(),
+					BadValue: `{"timeoutSeconds": "foo"}`,
+					Detail:   "must be a valid JSON object: json: cannot unmarshal string into Go struct field .timeoutSeconds of type int64",
 				},
 			},
 		},
@@ -719,7 +906,53 @@ func TestValidateJobOnCreateWaitForPodsReadyAnnotation(t *testing.T) {
 			mj.EXPECT().GVK().Return(batchv1.SchemeGroupVersion.WithKind("Job")).AnyTimes()
 
 			gotErr := jobframework.ValidateJobOnCreate(mj, maxTimeout)
-			if diff := cmp.Diff(tc.wantErr, gotErr, cmpopts.IgnoreFields(field.Error{}, "BadValue")); diff != "" {
+			if diff := cmp.Diff(tc.wantErr, gotErr); diff != "" {
+				t.Errorf("Unexpected error (-want,+got):\n%s", diff)
+			}
+		})
+	}
+}
+
+func TestValidateWorkloadPriorityClassNameNotRemoved(t *testing.T) {
+	priorityClassPath := field.NewPath("metadata", "labels").Key(constants.WorkloadPriorityClassLabel)
+	withPriorityClass := func(name string) *batchv1.Job {
+		return utiltestingjob.MakeJob("job", "ns").WorkloadPriorityClass(name).Obj()
+	}
+	withoutPriorityClass := utiltestingjob.MakeJob("job", "ns").Obj()
+
+	testCases := map[string]struct {
+		oldObj  *batchv1.Job
+		newObj  *batchv1.Job
+		wantErr field.ErrorList
+	}{
+		"adding the priority class is allowed": {
+			oldObj: withoutPriorityClass,
+			newObj: withPriorityClass("high"),
+		},
+		"changing the priority class is allowed": {
+			oldObj: withPriorityClass("high"),
+			newObj: withPriorityClass("low"),
+		},
+		"keeping the priority class is allowed": {
+			oldObj: withPriorityClass("high"),
+			newObj: withPriorityClass("high"),
+		},
+		"having no priority class is allowed": {
+			oldObj: withoutPriorityClass,
+			newObj: withoutPriorityClass,
+		},
+		"removing the priority class is rejected": {
+			oldObj: withPriorityClass("high"),
+			newObj: withoutPriorityClass,
+			wantErr: field.ErrorList{
+				field.Invalid(priorityClassPath, "", "WorkloadPriorityClass cannot be removed from a workload"),
+			},
+		},
+	}
+	for name, tc := range testCases {
+		t.Run(name, func(t *testing.T) {
+			gotErr := jobframework.ValidateWorkloadPriorityClassNameNotRemoved(tc.oldObj, tc.newObj)
+			if diff := cmp.Diff(tc.wantErr, gotErr, cmpopts.IgnoreFields(field.Error{}, "Detail")); diff != "" {
 				t.Errorf("Unexpected error (-want,+got):\n%s", diff)
 			}
 		})

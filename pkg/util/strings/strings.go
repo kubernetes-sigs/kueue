@@ -25,6 +25,17 @@ import (
 	sliceutils "sigs.k8s.io/kueue/pkg/util/slices"
 )
 
+// TruncateNamePrefix cuts s to at most n bytes for use as the prefix of a
+// generated object name, then drops any trailing '.', since a '.' followed by
+// the '-' separator is not a valid DNS subdomain. A trailing '-' is kept: it
+// produces a valid name, and trimming it would rename existing objects.
+func TruncateNamePrefix(s string, n int) string {
+	if n <= 0 {
+		return ""
+	}
+	return strings.TrimRight(s[:min(len(s), n)], ".")
+}
+
 func StringContainsSubstrings(s string, substrings ...string) bool {
 	for _, substring := range substrings {
 		if !strings.Contains(s, substring) {
@@ -53,7 +64,7 @@ func Join[T ~string](a []T, sep string) string {
 // valueSep = ","
 // entrySep = "; "
 // result = "a:1,2; b:3"
-func JoinMap(m map[string][]int, keyValueSep string, valueSep string, entrySep string) string {
+func JoinMap[T ~string](m map[T][]int, keyValueSep string, valueSep string, entrySep string) string {
 	itoa := func(value *int) string { return strconv.Itoa(*value) }
 
 	keys := slices.Collect(maps.Keys(m))
@@ -64,7 +75,7 @@ func JoinMap(m map[string][]int, keyValueSep string, valueSep string, entrySep s
 		if i > 0 {
 			builder.WriteString(entrySep)
 		}
-		builder.WriteString(key)
+		builder.WriteString(string(key))
 		if len(m[key]) > 0 {
 			builder.WriteString(keyValueSep)
 

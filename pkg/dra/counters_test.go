@@ -59,37 +59,20 @@ func makeDeviceWithMultipleCounters(name string, profile string, memory string, 
 	return dev
 }
 
-func makeResourceSlice(name, driver, poolName string, gen int64, sliceCount int64, devices []resourcev1.Device) resourcev1.ResourceSlice {
-	return resourcev1.ResourceSlice{
-		Name: name,
-		Spec: resourcev1.ResourceSliceSpec{
-			Driver: driver,
-			Pool: resourcev1.ResourcePool{
-				Name:               poolName,
-				Generation:         gen,
-				ResourceSliceCount: sliceCount,
-			},
-			Devices: devices,
-		},
-	}
-}
-
 func TestComputeCounterCharges(t *testing.T) {
 	defaultCC := &deviceClassCounterConfig{
 		driver:      "gpu.nvidia.com",
 		counterName: "memory",
 	}
 
-	tests := []struct {
-		name          string
+	tests := map[string]struct {
 		cc            *deviceClassCounterConfig
 		quotaResource corev1.ResourceName
 		matched       []resourcev1.Device
 		count         int64
 		want          corev1.ResourceList
 	}{
-		{
-			name:          "single device, count=1",
+		"single device, count=1": {
 			cc:            defaultCC,
 			quotaResource: "gpu.memory",
 			matched: []resourcev1.Device{
@@ -100,8 +83,7 @@ func TestComputeCounterCharges(t *testing.T) {
 				"gpu.memory": resource.MustParse("9856Mi"),
 			},
 		},
-		{
-			name:          "single device, count=3",
+		"single device, count=3": {
 			cc:            defaultCC,
 			quotaResource: "gpu.memory",
 			matched: []resourcev1.Device{
@@ -112,8 +94,7 @@ func TestComputeCounterCharges(t *testing.T) {
 				"gpu.memory": *resource.NewQuantity(9856*1024*1024*3, resource.BinarySI),
 			},
 		},
-		{
-			name:          "multiple devices same value, MAX is same",
+		"multiple devices same value, MAX is same": {
 			cc:            defaultCC,
 			quotaResource: "gpu.memory",
 			matched: []resourcev1.Device{
@@ -126,8 +107,7 @@ func TestComputeCounterCharges(t *testing.T) {
 				"gpu.memory": resource.MustParse("9856Mi"),
 			},
 		},
-		{
-			name:          "multiple devices different values, MAX wins",
+		"multiple devices different values, MAX wins": {
 			cc:            defaultCC,
 			quotaResource: "gpu.memory",
 			matched: []resourcev1.Device{
@@ -139,8 +119,7 @@ func TestComputeCounterCharges(t *testing.T) {
 				"gpu.memory": resource.MustParse("40Gi"),
 			},
 		},
-		{
-			name:          "counter not in config, skipped",
+		"counter not in config, skipped": {
 			cc:            defaultCC,
 			quotaResource: "gpu.memory",
 			matched: []resourcev1.Device{
@@ -151,8 +130,7 @@ func TestComputeCounterCharges(t *testing.T) {
 				"gpu.memory": resource.MustParse("9856Mi"),
 			},
 		},
-		{
-			name:          "multiple ConsumesCounters entries, MAX across counter sets",
+		"multiple ConsumesCounters entries, MAX across counter sets": {
 			cc:            defaultCC,
 			quotaResource: "gpu.memory",
 			matched: []resourcev1.Device{
@@ -179,8 +157,7 @@ func TestComputeCounterCharges(t *testing.T) {
 				"gpu.memory": resource.MustParse("30Gi"),
 			},
 		},
-		{
-			name:          "no consumesCounters, no deviceSelector",
+		"no consumesCounters, no deviceSelector": {
 			cc:            defaultCC,
 			quotaResource: "gpu.memory",
 			matched: []resourcev1.Device{
@@ -189,8 +166,7 @@ func TestComputeCounterCharges(t *testing.T) {
 			count: 1,
 			want:  nil,
 		},
-		{
-			name:          "count multiplication saturates instead of overflowing int64",
+		"count multiplication saturates instead of overflowing int64": {
 			cc:            defaultCC,
 			quotaResource: "gpu.memory",
 			matched: []resourcev1.Device{
@@ -201,10 +177,9 @@ func TestComputeCounterCharges(t *testing.T) {
 				"gpu.memory": *resource.NewQuantity(math.MaxInt64, resource.DecimalSI),
 			},
 		},
-		{
-			// 1e19 > MaxInt64; Value() truncates it to 0, so without SafeValue
-			// this device would silently charge nothing.
-			name:          "counter that Value() would truncate is clamped before multiply",
+		// 1e19 > MaxInt64; Value() truncates it to 0, so without SafeValue
+		// this device would silently charge nothing.
+		"counter that Value() would truncate is clamped before multiply": {
 			cc:            defaultCC,
 			quotaResource: "gpu.memory",
 			matched: []resourcev1.Device{
@@ -215,8 +190,7 @@ func TestComputeCounterCharges(t *testing.T) {
 				"gpu.memory": *resource.NewQuantity(math.MaxInt64, resource.DecimalSI),
 			},
 		},
-		{
-			name:          "counter above int64 is clamped at count=1",
+		"counter above int64 is clamped at count=1": {
 			cc:            defaultCC,
 			quotaResource: "gpu.memory",
 			matched: []resourcev1.Device{
@@ -227,8 +201,7 @@ func TestComputeCounterCharges(t *testing.T) {
 				"gpu.memory": *resource.NewQuantity(math.MaxInt64, resource.DecimalSI),
 			},
 		},
-		{
-			name:          "negative counter is clamped to zero",
+		"negative counter is clamped to zero": {
 			cc:            defaultCC,
 			quotaResource: "gpu.memory",
 			matched: []resourcev1.Device{
@@ -239,11 +212,10 @@ func TestComputeCounterCharges(t *testing.T) {
 				"gpu.memory": *resource.NewQuantity(0, resource.DecimalSI),
 			},
 		},
-		{
-			// count == 1 charges the counter value through Value(), which rounds a
-			// fractional quantity up away from zero. This is conservative and
-			// consistent with the count > 1 path; pin it so it cannot silently change.
-			name:          "fractional counter rounds up at count=1",
+		// count == 1 charges the counter value through Value(), which rounds a
+		// fractional quantity up away from zero. This is conservative and
+		// consistent with the count > 1 path; pin it so it cannot silently change.
+		"fractional counter rounds up at count=1": {
 			cc:            defaultCC,
 			quotaResource: "gpu.memory",
 			matched: []resourcev1.Device{
@@ -254,8 +226,7 @@ func TestComputeCounterCharges(t *testing.T) {
 				"gpu.memory": *resource.NewQuantity(1, resource.DecimalSI),
 			},
 		},
-		{
-			name:          "negative counter is clamped to zero at count=1",
+		"negative counter is clamped to zero at count=1": {
 			cc:            defaultCC,
 			quotaResource: "gpu.memory",
 			matched: []resourcev1.Device{
@@ -266,10 +237,9 @@ func TestComputeCounterCharges(t *testing.T) {
 				"gpu.memory": *resource.NewQuantity(0, resource.DecimalSI),
 			},
 		},
-		{
-			// A fractional negative like -500m (Value() -1, Sign() -1) is clamped to
-			// 0 like any other negative; pin that it charges 0.
-			name:          "sub-integer negative counter is clamped to zero",
+		// A fractional negative like -500m (Value() -1, Sign() -1) is clamped to
+		// 0 like any other negative; pin that it charges 0.
+		"sub-integer negative counter is clamped to zero": {
 			cc:            defaultCC,
 			quotaResource: "gpu.memory",
 			matched: []resourcev1.Device{
@@ -282,8 +252,8 @@ func TestComputeCounterCharges(t *testing.T) {
 		},
 	}
 
-	for _, tc := range tests {
-		t.Run(tc.name, func(t *testing.T) {
+	for name, tc := range tests {
+		t.Run(name, func(t *testing.T) {
 			_, log := utiltesting.ContextWithLog(t)
 			got := computeCounterCharges(log, tc.cc, tc.quotaResource, tc.matched, tc.count)
 			if diff := cmp.Diff(tc.want, got); diff != "" {
@@ -303,13 +273,13 @@ func TestComputeCounterChargesLogsNegativeCounter(t *testing.T) {
 		counterName: "memory",
 	}
 
-	// Verbosity 0 pins that the clamp is logged at V(0), i.e. visible even at the
-	// most restrictive log level -- a driver publishing a negative counter is an
-	// anomaly an operator must be able to see.
+	// Verbosity 1 together with the "level"=1 check below pins that the clamp is
+	// logged at V(1) as a controller-local anomaly with a safe fallback, visible
+	// when anomaly/lifecycle logs are enabled.
 	var logged []string
 	logger := funcr.New(
 		func(_, args string) { logged = append(logged, args) },
-		funcr.Options{Verbosity: 0},
+		funcr.Options{Verbosity: 1},
 	)
 
 	got := computeCounterCharges(logger, cc, "gpu.memory", []resourcev1.Device{
@@ -324,129 +294,13 @@ func TestComputeCounterChargesLogsNegativeCounter(t *testing.T) {
 	}
 
 	if len(logged) == 0 {
-		t.Fatalf("expected a V(0) log line for the negative counter, got none")
+		t.Fatalf("expected a V(1) log line for the negative counter, got none")
 	}
 	joined := strings.Join(logged, "\n")
-	for _, substr := range []string{"Unexpected negative device value from driver, clamping to 0", "gpu.nvidia.com", "memory", "-5"} {
+	for _, substr := range []string{`"level"=1`, "Unexpected negative device value from driver, clamping to 0", "gpu.nvidia.com", "memory", "-5"} {
 		if !strings.Contains(joined, substr) {
 			t.Errorf("expected log output to contain %q, got:\n%s", substr, joined)
 		}
-	}
-}
-
-func TestGroupSlicesByPool(t *testing.T) {
-	tests := []struct {
-		name           string
-		slices         []resourcev1.ResourceSlice
-		driver         string
-		wantPools      int
-		wantComplete   map[string]bool
-		wantGeneration map[string]int64
-	}{
-		{
-			name: "single pool, complete",
-			slices: []resourcev1.ResourceSlice{
-				makeResourceSlice("slice1", "gpu.nvidia.com", "node1-gpu0", 1, 2, nil),
-				makeResourceSlice("slice2", "gpu.nvidia.com", "node1-gpu0", 1, 2, nil),
-			},
-			driver:         "gpu.nvidia.com",
-			wantPools:      1,
-			wantComplete:   map[string]bool{"node1-gpu0": true},
-			wantGeneration: map[string]int64{"node1-gpu0": 1},
-		},
-		{
-			name: "single pool, incomplete",
-			slices: []resourcev1.ResourceSlice{
-				makeResourceSlice("slice1", "gpu.nvidia.com", "node1-gpu0", 1, 2, nil),
-			},
-			driver:         "gpu.nvidia.com",
-			wantPools:      1,
-			wantComplete:   map[string]bool{"node1-gpu0": false},
-			wantGeneration: map[string]int64{"node1-gpu0": 1},
-		},
-		{
-			name: "two pools",
-			slices: []resourcev1.ResourceSlice{
-				makeResourceSlice("slice1", "gpu.nvidia.com", "node1-gpu0", 1, 2, nil),
-				makeResourceSlice("slice2", "gpu.nvidia.com", "node1-gpu0", 1, 2, nil),
-				makeResourceSlice("slice3", "gpu.nvidia.com", "node1-gpu1", 1, 2, nil),
-				makeResourceSlice("slice4", "gpu.nvidia.com", "node1-gpu1", 1, 2, nil),
-			},
-			driver:    "gpu.nvidia.com",
-			wantPools: 2,
-			wantComplete: map[string]bool{
-				"node1-gpu0": true,
-				"node1-gpu1": true,
-			},
-			wantGeneration: map[string]int64{
-				"node1-gpu0": 1,
-				"node1-gpu1": 1,
-			},
-		},
-		{
-			name: "filter by driver",
-			slices: []resourcev1.ResourceSlice{
-				makeResourceSlice("slice1", "gpu.nvidia.com", "node1-gpu0", 1, 1, nil),
-				makeResourceSlice("slice2", "net.example.com", "node1-net0", 1, 1, nil),
-			},
-			driver:         "gpu.nvidia.com",
-			wantPools:      1,
-			wantComplete:   map[string]bool{"node1-gpu0": true},
-			wantGeneration: map[string]int64{"node1-gpu0": 1},
-		},
-		{
-			name: "higher generation replaces older",
-			slices: []resourcev1.ResourceSlice{
-				makeResourceSlice("slice1-old", "gpu.nvidia.com", "node1-gpu0", 1, 2, nil),
-				makeResourceSlice("slice2-old", "gpu.nvidia.com", "node1-gpu0", 1, 2, nil),
-				makeResourceSlice("slice1-new", "gpu.nvidia.com", "node1-gpu0", 2, 2, nil),
-				makeResourceSlice("slice2-new", "gpu.nvidia.com", "node1-gpu0", 2, 2, nil),
-			},
-			driver:         "gpu.nvidia.com",
-			wantPools:      1,
-			wantComplete:   map[string]bool{"node1-gpu0": true},
-			wantGeneration: map[string]int64{"node1-gpu0": 2},
-		},
-		{
-			name: "mixed generation, incomplete new",
-			slices: []resourcev1.ResourceSlice{
-				makeResourceSlice("slice1-old", "gpu.nvidia.com", "node1-gpu0", 1, 2, nil),
-				makeResourceSlice("slice2-old", "gpu.nvidia.com", "node1-gpu0", 1, 2, nil),
-				makeResourceSlice("slice1-new", "gpu.nvidia.com", "node1-gpu0", 2, 2, nil),
-			},
-			driver:         "gpu.nvidia.com",
-			wantPools:      1,
-			wantComplete:   map[string]bool{"node1-gpu0": false},
-			wantGeneration: map[string]int64{"node1-gpu0": 2},
-		},
-	}
-
-	for _, tc := range tests {
-		t.Run(tc.name, func(t *testing.T) {
-			pools := groupSlicesByPool(tc.slices, tc.driver)
-			if len(pools) != tc.wantPools {
-				t.Errorf("got %d pools, want %d", len(pools), tc.wantPools)
-			}
-			for name, wantComplete := range tc.wantComplete {
-				pool, ok := pools[name]
-				if !ok {
-					t.Errorf("pool %s not found", name)
-					continue
-				}
-				if pool.isComplete() != wantComplete {
-					t.Errorf("pool %s: isComplete()=%v, want %v", name, pool.isComplete(), wantComplete)
-				}
-			}
-			for name, wantGen := range tc.wantGeneration {
-				pool, ok := pools[name]
-				if !ok {
-					continue
-				}
-				if pool.generation != wantGen {
-					t.Errorf("pool %s: generation=%d, want %d", name, pool.generation, wantGen)
-				}
-			}
-		})
 	}
 }
 
@@ -462,44 +316,28 @@ func TestSelectorErrorPaths(t *testing.T) {
 		t.Fatalf("CEL compilation failed: %v", validSelector.Error)
 	}
 
-	newPools := func() map[string]*poolInfo {
-		return map[string]*poolInfo{
-			"pool1": {
-				name:               "pool1",
-				generation:         1,
-				resourceSliceCount: 1,
-				slices: []resourcev1.ResourceSlice{{
-					Spec: resourcev1.ResourceSliceSpec{
-						Driver: "gpu.example.com",
-						Pool:   resourcev1.ResourcePool{Name: "pool1", Generation: 1, ResourceSliceCount: 1},
-						Devices: []resourcev1.Device{{
-							Name: "gpu-0",
-							Attributes: map[resourcev1.QualifiedName]resourcev1.DeviceAttribute{
-								"gpu.example.com/type": {},
-							},
-						}},
-					},
-				}},
-			},
-		}
+	slices := []*resourcev1.ResourceSlice{
+		testingdra.MakeResourceSlice("slice-1", "gpu.example.com").
+			Pool("pool1", 1, 1).
+			Device("gpu-0").
+			Obj(),
 	}
+	// An attribute without a value makes the CEL evaluation fail.
+	slices[0].Spec.Devices[0].Attributes["gpu.example.com/type"] = resourcev1.DeviceAttribute{}
 
-	tests := []struct {
-		name       string
+	tests := map[string]struct {
 		run        func() field.ErrorList
 		wantField  string
 		wantDetail string
 	}{
-		{
-			name: "DeviceClass lookup error",
+		"DeviceClass lookup error": {
 			run: func() field.ErrorList {
 				_, _, errs := prepareDeviceSelectors(ctx, cl, "missing-device-class", nil, make(map[string]*resourcev1.DeviceClass), claimPath, 1)
 				return errs
 			},
 			wantField: reqPath.String(),
 		},
-		{
-			name: "request selector compilation error",
+		"request selector compilation error": {
 			run: func() field.ErrorList {
 				_, _, errs := prepareDeviceSelectors(
 					ctx,
@@ -514,10 +352,9 @@ func TestSelectorErrorPaths(t *testing.T) {
 			},
 			wantField: reqPath.Child("exactly", "selectors").Index(0).Child("cel", "expression").String(),
 		},
-		{
-			name: "request selector evaluation error",
+		"request selector evaluation error": {
 			run: func() field.ErrorList {
-				_, errs := matchDevicesWithSelectors(ctx, newPools(), "gpu.example.com", []dracel.CompilationResult{validSelector}, nil, nil, reqPath)
+				_, errs := matchDevicesWithSelectors(ctx, slices, []dracel.CompilationResult{validSelector}, nil, nil, reqPath)
 				return errs
 			},
 			wantField:  reqPath.String(),
@@ -525,8 +362,8 @@ func TestSelectorErrorPaths(t *testing.T) {
 		},
 	}
 
-	for _, tc := range tests {
-		t.Run(tc.name, func(t *testing.T) {
+	for name, tc := range tests {
+		t.Run(name, func(t *testing.T) {
 			errs := tc.run()
 			if len(errs) != 1 {
 				t.Fatalf("expected one error, got %d: %v", len(errs), errs)

@@ -22,7 +22,6 @@ import (
 
 	"github.com/google/go-cmp/cmp"
 	"github.com/google/go-cmp/cmp/cmpopts"
-	"github.com/spf13/cobra"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/cli-runtime/pkg/genericiooptions"
@@ -30,6 +29,7 @@ import (
 
 	kueue "sigs.k8s.io/kueue/apis/kueue/v1beta2"
 	"sigs.k8s.io/kueue/client-go/clientset/versioned/fake"
+	"sigs.k8s.io/kueue/cmd/kueuectl/app/listlimit"
 	cmdtesting "sigs.k8s.io/kueue/cmd/kueuectl/app/testing"
 	utiltestingapi "sigs.k8s.io/kueue/pkg/util/testing/v1beta2"
 )
@@ -208,10 +208,10 @@ func TestClusterQueueOptionsComplete(t *testing.T) {
 	testCases := map[string]struct {
 		envValue  string
 		wantLimit int64
-		wantErr   error
+		wantErr   string
 	}{
 		"should use the default limit": {
-			wantLimit: defaultListRequestLimit,
+			wantLimit: listlimit.DefaultListRequestLimit,
 		},
 		"should use the limit from the env var": {
 			envValue:  "5",
@@ -219,25 +219,37 @@ func TestClusterQueueOptionsComplete(t *testing.T) {
 		},
 		"should return an error for an invalid limit env var": {
 			envValue: "invalid",
-			wantErr:  errInvalidListRequestLimit,
+			wantErr:  `invalid list request limit: KUEUECTL_LIST_REQUEST_LIMIT="invalid" must be a non-negative integer`,
+		},
+		"should allow zero limit env var to disable pagination": {
+			envValue:  "0",
+			wantLimit: 0,
+		},
+		"should return an error for a negative limit env var": {
+			envValue: "-1",
+			wantErr:  `invalid list request limit: KUEUECTL_LIST_REQUEST_LIMIT="-1" must be a non-negative integer`,
 		},
 	}
 	for name, tc := range testCases {
 		t.Run(name, func(t *testing.T) {
 			if tc.envValue != "" {
-				t.Setenv(KueuectlListRequestLimitEnvName, tc.envValue)
+				t.Setenv(listlimit.KueuectlListRequestLimitEnvName, tc.envValue)
 			}
 
 			streams, _, _, _ := genericiooptions.NewTestIOStreams()
 			tcg := cmdtesting.NewTestClientGetter().WithKueueClientset(fake.NewSimpleClientset())
 			o := NewClusterQueueOptions(streams, testingclock.NewFakeClock(time.Now()))
 
-			gotErr := o.Complete(tcg, &cobra.Command{}, nil)
-			if diff := cmp.Diff(tc.wantErr, gotErr, cmpopts.EquateErrors()); diff != "" {
+			gotErr := o.Complete(tcg)
+			var gotErrStr string
+			if gotErr != nil {
+				gotErrStr = gotErr.Error()
+			}
+			if diff := cmp.Diff(tc.wantErr, gotErrStr); diff != "" {
 				t.Errorf("Unexpected error (-want/+got)\n%s", diff)
 			}
 
-			if tc.wantErr == nil && o.Limit != tc.wantLimit {
+			if tc.wantErr == "" && o.Limit != tc.wantLimit {
 				t.Errorf("Unexpected limit: got %d, want %d", o.Limit, tc.wantLimit)
 			}
 		})

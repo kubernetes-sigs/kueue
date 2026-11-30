@@ -42,6 +42,7 @@ var (
 		kueue.WorkloadEvicted,
 		kueue.WorkloadAdmitted,
 		kueue.WorkloadPreempted,
+		kueue.WorkloadPartiallyPreempted,
 		kueue.WorkloadRequeued,
 		kueue.WorkloadDeactivationTarget,
 		kueue.WorkloadFinished,
@@ -209,6 +210,22 @@ func defaultPatchStatusOptions() *patchStatusOptions {
 func WithLooseOnApply() PatchStatusOption {
 	return func(o *patchStatusOptions) {
 		o.StrictApply = false
+	}
+}
+
+// WithStrictApply sets StrictApply, so Patch Apply sends the workload's resourceVersion and fails with Conflict on a newer object.
+// It is the default, but lets callers state that intent explicitly.
+func WithStrictApply() PatchStatusOption {
+	return func(o *patchStatusOptions) {
+		o.StrictApply = true
+	}
+}
+
+// WithStrictPatch sets StrictPatch, so a merge patch sends the workload's resourceVersion and fails with Conflict on a newer object.
+// It is the default, but lets callers state that intent explicitly.
+func WithStrictPatch() PatchStatusOption {
+	return func(o *patchStatusOptions) {
+		o.StrictPatch = true
 	}
 }
 

@@ -54,13 +54,20 @@ const (
 type ClusterQueueSnapshot struct {
 	Name kueue.ClusterQueueReference
 	// Labels are only populated when the ConfigurablePreemptions feature gate is enabled.
-	Labels             map[string]string
+	Labels map[string]string
+	// AssignmentPlanner configures which assignment planner
+	// the ClusterQueue's Workloads prefer to use.
+	// Defaults to KueueNative when the annotation is not set.
+	AssignmentPlanner  kueue.AssignmentPlannerName
 	draBackedResources *dra.ExtendedResourceCache
 	ResourceGroups     []resourcegroups.ResourceGroup
 	Workloads          map[workload.Reference]*workload.Info
-	WorkloadsNotReady  sets.Set[workload.Reference]
-	NamespaceSelector  labels.Selector
-	Preemption         kueue.ClusterQueuePreemption
+	// released holds workloads retained for conflict checks after their usage
+	// has left this snapshot. Simulations must not subtract that usage again.
+	released          sets.Set[workload.Reference]
+	WorkloadsNotReady sets.Set[workload.Reference]
+	NamespaceSelector labels.Selector
+	Preemption        kueue.ClusterQueuePreemption
 	// PreemptionConfigName is the name of the PreemptionConfig referenced by the ClusterQueue.
 	// Only present when the ConfigurablePreemptions feature gate is enabled.
 	PreemptionConfigName      *string
@@ -91,6 +98,17 @@ type ClusterQueueSnapshot struct {
 // for the resource, or nil if the CQ doesn't provide this resource.
 func (c *ClusterQueueSnapshot) RGByResource(resource corev1.ResourceName) *resourcegroups.ResourceGroup {
 	return resourcegroups.RGByResource(c.ResourceGroups, resource)
+}
+
+// WorkloadUsageIsAccounted reports whether this exact workload is present and
+// its usage has not already been released in this scheduling cycle.
+func (c *ClusterQueueSnapshot) WorkloadUsageIsAccounted(wl *workload.Info) bool {
+	if wl == nil || wl.Obj == nil {
+		return false
+	}
+	key := workload.Key(wl.Obj)
+	current := c.Workloads[key]
+	return current != nil && current.Obj.UID == wl.Obj.UID && !c.released.Has(key)
 }
 
 // SimulateUsageAddition modifies the snapshot by adding usage, and
@@ -205,7 +223,7 @@ func (c *ClusterQueueSnapshot) parentHRN() hierarchicalResourceNode {
 }
 
 func (c *ClusterQueueSnapshot) DominantResourceShare() DRS {
-	return dominantResourceShare(c, nil)
+	return dominantResourceShare(c)
 }
 
 type WorkloadTASRequests map[kueue.ResourceFlavorReference]FlavorTASRequests
@@ -220,16 +238,14 @@ func (c *ClusterQueueSnapshot) FindTopologyAssignmentsForWorkload(
 		option(opts)
 	}
 
-	var aggregatedDomainUsages map[utiltas.TopologyDomainID]resources.Requests
-	if features.Enabled(features.TASHandleOverlappingFlavors) {
-		aggregatedDomainUsages = make(map[utiltas.TopologyDomainID]resources.Requests)
-	}
+	aggregatedDomainUsages := make(map[utiltas.TopologyDomainID]resources.Requests)
 
 	result := make(TASAssignmentsResult)
 	var spreadCountsOpts []TopologySpreadCountsOption
 	if opts.simulateEmpty {
 		spreadCountsOpts = []TopologySpreadCountsOption{WithSpreadCountsSimulateEmpty(true)}
 	}
+
 	for _, tasFlavor := range slices.Sorted(maps.Keys(tasRequestsByFlavor)) {
 		flavorTASRequests := tasRequestsByFlavor[tasFlavor]
 		// We assume the `tasFlavor` is already in the snapshot as this was
@@ -246,7 +262,7 @@ func (c *ClusterQueueSnapshot) FindTopologyAssignmentsForWorkload(
 		// level, as only node names identify the same capacity across
 		// flavors. Aggregating at node granularity for virtual hostname
 		// topologies is left to a follow-up.
-		if features.Enabled(features.TASHandleOverlappingFlavors) && tasFlavorCache.declaresHostnameLevel() {
+		if tasFlavorCache.declaresHostnameLevel() {
 			flvOpts = append(slices.Clone(flvOpts), WithAggregatedDomainUsages(aggregatedDomainUsages))
 		}
 		flvResult := tasFlavorCache.FindTopologyAssignmentsForFlavor(ctx, flavorTASRequests, flvOpts...)

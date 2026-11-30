@@ -54,6 +54,15 @@ type MultiKueueAdapter interface {
 	GVK() schema.GroupVersionKind
 }
 
+// MultiKueueTerminalJobStatusSyncer is an optional adapter interface for
+// recovering terminal job status when a worker still references a replaced
+// elastic workload slice. Unlike SyncJob, it must not create or modify remote
+// objects, repoint slices, or copy nonterminal status. The slice identifies
+// the manager job by its owner UID. The result reports whether status changed.
+type MultiKueueTerminalJobStatusSyncer interface {
+	SyncTerminalJobStatus(ctx context.Context, localClient, remoteClient client.Client, slice *kueue.Workload, origin string) (bool, error)
+}
+
 // MultiKueueWatcher optional interface that can be implemented by a MultiKueueAdapter
 // to receive job related watch events from the worker cluster.
 // If not implemented, MultiKueue will only receive events related to the job's workload.
@@ -76,6 +85,19 @@ type MultiKueueLocalJobWatcher interface {
 	// NewEmptyLocalJob returns an empty job object of the adapter's type to watch,
 	// or nil when this adapter does not currently need a local watch.
 	NewEmptyLocalJob() client.Object
+}
+
+// MultiKueueLocalStatusResetter is an optional interface for MultiKueue adapters
+// that copy the remote status onto a local object which stays in place while its
+// workload is requeued (e.g., a gated Pod). Without a reset, the local object keeps
+// reporting the status of a remote object that no longer exists.
+type MultiKueueLocalStatusResetter interface {
+	// ResetLocalStatus resets the status copied from the remote object.
+	// It may be called when the local workload is not finished and either has no
+	// quota reservation, or no remote workload is admitted and its admission check
+	// is not Ready. It may be called on every reconcile, so it should not write
+	// when there is nothing to reset. A missing local object is not an error.
+	ResetLocalStatus(ctx context.Context, localClient client.Client, key types.NamespacedName) error
 }
 
 // MultiKueueMultiWorkloadAdapter is an optional interface for MultiKueue adapters

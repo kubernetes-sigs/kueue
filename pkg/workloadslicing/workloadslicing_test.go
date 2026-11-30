@@ -26,6 +26,7 @@ import (
 	"github.com/google/go-cmp/cmp/cmpopts"
 	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	apimeta "k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/fields"
@@ -33,10 +34,10 @@ import (
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/apimachinery/pkg/util/sets"
 	"k8s.io/apimachinery/pkg/util/uuid"
 	"k8s.io/component-base/featuregate"
 	testingclock "k8s.io/utils/clock/testing"
-	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
@@ -44,6 +45,7 @@ import (
 	kueue "sigs.k8s.io/kueue/apis/kueue/v1beta2"
 	"sigs.k8s.io/kueue/pkg/cache/hierarchy"
 	schdcache "sigs.k8s.io/kueue/pkg/cache/scheduler"
+	"sigs.k8s.io/kueue/pkg/constants"
 	"sigs.k8s.io/kueue/pkg/controller/core/indexer"
 	tasindexer "sigs.k8s.io/kueue/pkg/controller/tas/indexer"
 	"sigs.k8s.io/kueue/pkg/features"
@@ -298,7 +300,6 @@ func TestFindActiveWorkload(t *testing.T) {
 				Obj(),
 		},
 		"ordinary workload is not redirected with elastic jobs enabled": {
-			featureGates: map[featuregate.Feature]bool{features.ElasticJobsViaWorkloadSlices: true},
 			workloads: []*kueue.Workload{
 				utiltestingapi.MakeWorkload("origin", "ns").
 					Request(corev1.ResourceCPU, "1").
@@ -317,70 +318,55 @@ func TestFindActiveWorkload(t *testing.T) {
 		"missing workload without elastic jobs does not require the slice index": {
 			featureGates: map[featuregate.Feature]bool{features.ElasticJobsViaWorkloadSlices: false},
 		},
-		"missing workload without a replacement": {
-			featureGates: map[featuregate.Feature]bool{features.ElasticJobsViaWorkloadSlices: true},
-		},
+		"missing workload without a replacement": {},
 		"get error is returned": {
-			featureGates: map[featuregate.Feature]bool{features.ElasticJobsViaWorkloadSlices: true},
-			wantError:    errGetWorkload,
+			wantError: errGetWorkload,
 		},
 		"list error after a missing origin is returned": {
-			featureGates: map[featuregate.Feature]bool{features.ElasticJobsViaWorkloadSlices: true},
-			wantError:    errListWorkload,
+			wantError: errListWorkload,
 		},
 		"list error after an existing origin is returned": {
-			featureGates: map[featuregate.Feature]bool{features.ElasticJobsViaWorkloadSlices: true},
-			workloads:    []*kueue.Workload{origin.Obj()},
-			wantError:    errListWorkload,
+			workloads: []*kueue.Workload{origin.Obj()},
+			wantError: errListWorkload,
 		},
 		"latest admitted slice replaces an admitted origin": {
-			featureGates: map[featuregate.Feature]bool{features.ElasticJobsViaWorkloadSlices: true},
 			workloads:    []*kueue.Workload{origin.Obj(), replacement.Obj()},
 			wantWorkload: replacement.Obj(),
 		},
 		"finished origin resolves to the replacement": {
-			featureGates: map[featuregate.Feature]bool{features.ElasticJobsViaWorkloadSlices: true},
 			workloads:    []*kueue.Workload{origin.Clone().FinishedAt(now).Obj(), replacement.Obj()},
 			wantWorkload: replacement.Obj(),
 		},
 		"deleted origin resolves to the replacement": {
-			featureGates: map[featuregate.Feature]bool{features.ElasticJobsViaWorkloadSlices: true},
 			workloads:    []*kueue.Workload{replacement.Obj()},
 			wantWorkload: replacement.Obj(),
 		},
 		"request for a replacement uses the chain annotation": {
-			featureGates: map[featuregate.Feature]bool{features.ElasticJobsViaWorkloadSlices: true},
 			requestName:  "replacement",
 			workloads:    []*kueue.Workload{origin.Obj(), replacement.Obj()},
 			wantWorkload: replacement.Obj(),
 		},
 		"non-admitted workload is retained for condition reset": {
-			featureGates: map[featuregate.Feature]bool{features.ElasticJobsViaWorkloadSlices: true},
 			workloads:    []*kueue.Workload{origin.Clone().AdmittedAt(false, now).Obj()},
 			wantWorkload: origin.Clone().AdmittedAt(false, now).Obj(),
 		},
 		"finished workload is retained when there is no active slice": {
-			featureGates: map[featuregate.Feature]bool{features.ElasticJobsViaWorkloadSlices: true},
 			workloads:    []*kueue.Workload{origin.Clone().FinishedAt(now).Obj()},
 			wantWorkload: origin.Clone().FinishedAt(now).Obj(),
 		},
 		"evicted replacement is ignored even before quota release": {
-			featureGates: map[featuregate.Feature]bool{features.ElasticJobsViaWorkloadSlices: true},
 			workloads:    []*kueue.Workload{origin.Obj(), replacement.Clone().EvictedAt(now).Obj()},
 			wantWorkload: origin.Obj(),
 		},
 		"finished replacement is ignored": {
-			featureGates: map[featuregate.Feature]bool{features.ElasticJobsViaWorkloadSlices: true},
 			workloads:    []*kueue.Workload{origin.Obj(), replacement.Clone().FinishedAt(now).Obj()},
 			wantWorkload: origin.Obj(),
 		},
 		"quota reserved but not admitted replacement is ignored": {
-			featureGates: map[featuregate.Feature]bool{features.ElasticJobsViaWorkloadSlices: true},
 			workloads:    []*kueue.Workload{origin.Obj(), replacement.Clone().AdmittedAt(false, now).Obj()},
 			wantWorkload: origin.Obj(),
 		},
 		"replacement in another namespace is ignored": {
-			featureGates: map[featuregate.Feature]bool{features.ElasticJobsViaWorkloadSlices: true},
 			workloads: []*kueue.Workload{
 				origin.Obj(),
 				utiltestingapi.MakeWorkload("replacement", "other").
@@ -394,8 +380,7 @@ func TestFindActiveWorkload(t *testing.T) {
 		},
 		"tracker excludes variants": {
 			featureGates: map[featuregate.Feature]bool{
-				features.ElasticJobsViaWorkloadSlices: true,
-				features.ConcurrentAdmission:          true,
+				features.ConcurrentAdmission: true,
 			},
 			workloads:       []*kueue.Workload{origin.Obj(), replacement.Obj(), variant.Obj()},
 			excludeVariants: true,
@@ -403,23 +388,20 @@ func TestFindActiveWorkload(t *testing.T) {
 		},
 		"ungaters retain variant selection": {
 			featureGates: map[featuregate.Feature]bool{
-				features.ElasticJobsViaWorkloadSlices: true,
-				features.ConcurrentAdmission:          true,
+				features.ConcurrentAdmission: true,
 			},
 			workloads:    []*kueue.Workload{origin.Obj(), replacement.Obj(), variant.Obj()},
 			wantWorkload: variant.Obj(),
 		},
 		"concurrent admission disabled retains variant selection": {
 			featureGates: map[featuregate.Feature]bool{
-				features.ElasticJobsViaWorkloadSlices: true,
-				features.ConcurrentAdmission:          false,
+				features.ConcurrentAdmission: false,
 			},
 			workloads:       []*kueue.Workload{origin.Obj(), replacement.Obj(), variant.Obj()},
 			excludeVariants: true,
 			wantWorkload:    variant.Obj(),
 		},
 		"same creation timestamp is ordered by UID": {
-			featureGates: map[featuregate.Feature]bool{features.ElasticJobsViaWorkloadSlices: true},
 			workloads:    []*kueue.Workload{origin.Clone().Creation(now).UID("z").Obj(), replacement.Clone().UID("a").Obj()},
 			wantWorkload: origin.Clone().Creation(now).UID("z").Obj(),
 		},
@@ -442,7 +424,7 @@ func TestFindActiveWorkload(t *testing.T) {
 					return c.List(ctx, objs, opts...)
 				},
 			})
-			if tc.featureGates[features.ElasticJobsViaWorkloadSlices] {
+			if features.Enabled(features.ElasticJobsViaWorkloadSlices) {
 				builder.WithIndex(&kueue.Workload{}, indexer.WorkloadSliceNameKey, indexer.IndexWorkloadSliceName)
 			}
 			for _, wl := range tc.workloads {
@@ -494,14 +476,11 @@ func TestFindLatestAdmittedWorkload(t *testing.T) {
 		wantName        string
 		wantErr         error
 	}{
-		"nil workload": {
-			featureGates: map[featuregate.Feature]bool{features.ElasticJobsViaWorkloadSlices: true},
-		},
+		"nil workload": {},
 		"origin without the elastic annotation retains the slice lookup": {
-			featureGates: map[featuregate.Feature]bool{features.ElasticJobsViaWorkloadSlices: true},
-			workload:     utiltestingapi.MakeWorkload("origin", "ns").Obj(),
-			workloads:    []*kueue.Workload{origin.Obj(), replacement.Obj()},
-			wantName:     "replacement",
+			workload:  utiltestingapi.MakeWorkload("origin", "ns").Obj(),
+			workloads: []*kueue.Workload{origin.Obj(), replacement.Obj()},
+			wantName:  "replacement",
 		},
 		"elastic feature gate disabled retains the slice lookup": {
 			featureGates: map[featuregate.Feature]bool{features.ElasticJobsViaWorkloadSlices: false},
@@ -510,16 +489,13 @@ func TestFindLatestAdmittedWorkload(t *testing.T) {
 			wantName:     "replacement",
 		},
 		"no admitted slice": {
-			featureGates: map[featuregate.Feature]bool{features.ElasticJobsViaWorkloadSlices: true},
-			workload:     origin.Obj(),
+			workload: origin.Obj(),
 		},
 		"list failure is returned": {
-			featureGates: map[featuregate.Feature]bool{features.ElasticJobsViaWorkloadSlices: true},
-			workload:     origin.Obj(),
-			wantErr:      errListWorkloads,
+			workload: origin.Obj(),
+			wantErr:  errListWorkloads,
 		},
 		"finished origin resolves to the replacement": {
-			featureGates: map[featuregate.Feature]bool{features.ElasticJobsViaWorkloadSlices: true},
 			workload: origin.Clone().
 				FinishedAt(fakeClock.Now()).
 				Obj(),
@@ -529,15 +505,13 @@ func TestFindLatestAdmittedWorkload(t *testing.T) {
 			wantName: "replacement",
 		},
 		"latest admitted replacement is selected": {
-			featureGates: map[featuregate.Feature]bool{features.ElasticJobsViaWorkloadSlices: true},
-			workload:     origin.Obj(),
-			workloads:    []*kueue.Workload{origin.Obj(), replacement.Obj()},
-			wantName:     "replacement",
+			workload:  origin.Obj(),
+			workloads: []*kueue.Workload{origin.Obj(), replacement.Obj()},
+			wantName:  "replacement",
 		},
 		"newer admitted variant does not hide the replacement slice": {
 			excludeVariants: true,
 			featureGates: map[featuregate.Feature]bool{
-				features.ElasticJobsViaWorkloadSlices:       true,
 				features.WaitForPodsReadyUnscheduledTimeout: true,
 				features.ConcurrentAdmission:                true,
 			},
@@ -553,7 +527,6 @@ func TestFindLatestAdmittedWorkload(t *testing.T) {
 		},
 		"scheduling feature gate disabled preserves variant selection": {
 			featureGates: map[featuregate.Feature]bool{
-				features.ElasticJobsViaWorkloadSlices:       true,
 				features.WaitForPodsReadyUnscheduledTimeout: false,
 				features.ConcurrentAdmission:                true,
 			},
@@ -563,7 +536,6 @@ func TestFindLatestAdmittedWorkload(t *testing.T) {
 		},
 		"ungater lookup preserves variant selection with the scheduling gate enabled": {
 			featureGates: map[featuregate.Feature]bool{
-				features.ElasticJobsViaWorkloadSlices:       true,
 				features.WaitForPodsReadyUnscheduledTimeout: true,
 				features.ConcurrentAdmission:                true,
 			},
@@ -574,7 +546,6 @@ func TestFindLatestAdmittedWorkload(t *testing.T) {
 		"concurrent admission disabled preserves variant selection": {
 			excludeVariants: true,
 			featureGates: map[featuregate.Feature]bool{
-				features.ElasticJobsViaWorkloadSlices:       true,
 				features.WaitForPodsReadyUnscheduledTimeout: true,
 				features.ConcurrentAdmission:                false,
 			},
@@ -593,24 +564,21 @@ func TestFindLatestAdmittedWorkload(t *testing.T) {
 			wantName:        "replacement",
 		},
 		"evicted replacement is ignored": {
-			featureGates: map[featuregate.Feature]bool{features.ElasticJobsViaWorkloadSlices: true},
-			workload:     replacement.Obj(),
+			workload: replacement.Obj(),
 			workloads: []*kueue.Workload{origin.Obj(), replacement.Clone().
 				EvictedAt(fakeClock.Now()).
 				Obj()},
 			wantName: "origin",
 		},
 		"finished replacement is ignored": {
-			featureGates: map[featuregate.Feature]bool{features.ElasticJobsViaWorkloadSlices: true},
-			workload:     replacement.Obj(),
+			workload: replacement.Obj(),
 			workloads: []*kueue.Workload{origin.Obj(), replacement.Clone().
 				FinishedAt(fakeClock.Now()).
 				Obj()},
 			wantName: "origin",
 		},
 		"replacement in another namespace is ignored": {
-			featureGates: map[featuregate.Feature]bool{features.ElasticJobsViaWorkloadSlices: true},
-			workload:     origin.Obj(),
+			workload: origin.Obj(),
 			workloads: []*kueue.Workload{origin.Obj(),
 				utiltestingapi.MakeWorkload("replacement", "other").
 					Annotation(kueue.WorkloadSliceNameAnnotation, "origin").
@@ -661,7 +629,7 @@ func TestPreviousAdmittedPodSetCounts(t *testing.T) {
 	admitted := wl.Clone().Name("admitted").
 		PodSets(*utiltestingapi.MakePodSet("workers", 4).Obj()).
 		ReserveQuotaAt(utiltestingapi.MakeAdmission("cq").PodSets(
-			kueue.PodSetAssignment{Name: "workers", Count: ptr.To[int32](2)},
+			kueue.PodSetAssignment{Name: "workers", Count: new(int32(2))},
 		).Obj(), now).
 		AdmittedAt(true, now).
 		FinishedAt(now).
@@ -669,7 +637,7 @@ func TestPreviousAdmittedPodSetCounts(t *testing.T) {
 	reclaimed := wl.Clone().Name("reclaimed").
 		PodSets(*utiltestingapi.MakePodSet("workers", 3).Obj()).
 		ReserveQuotaAt(utiltestingapi.MakeAdmission("cq").PodSets(
-			kueue.PodSetAssignment{Name: "workers", Count: ptr.To[int32](3)},
+			kueue.PodSetAssignment{Name: "workers", Count: new(int32(3))},
 		).Obj(), now).
 		AdmittedAt(true, now).
 		ReclaimablePods(kueue.ReclaimablePod{Name: "workers", Count: 1}).
@@ -680,14 +648,14 @@ func TestPreviousAdmittedPodSetCounts(t *testing.T) {
 		// says 4 but the effective count is the current spec.
 		PodSets(*utiltestingapi.MakePodSet("workers", 2).Obj()).
 		ReserveQuotaAt(utiltestingapi.MakeAdmission("cq").PodSets(
-			kueue.PodSetAssignment{Name: "workers", Count: ptr.To[int32](4)},
+			kueue.PodSetAssignment{Name: "workers", Count: new(int32(4))},
 		).Obj(), now).
 		AdmittedAt(true, now).
 		Obj()
 	pending := wl.Clone().Name("pending").
 		PodSets(*utiltestingapi.MakePodSet("workers", 3).Obj()).
 		ReserveQuotaAt(utiltestingapi.MakeAdmission("cq").PodSets(
-			kueue.PodSetAssignment{Name: "workers", Count: ptr.To[int32](3)},
+			kueue.PodSetAssignment{Name: "workers", Count: new(int32(3))},
 		).Obj(), now).
 		Obj()
 	current := wl.Clone().Name("current").
@@ -697,23 +665,23 @@ func TestPreviousAdmittedPodSetCounts(t *testing.T) {
 	cases := map[string]struct {
 		existing   []client.Object
 		current    *kueue.Workload
-		wantCounts map[kueue.PodSetReference]int32
+		wantCounts workload.PodSetsCounts
 		wantError  error
 	}{
 		"latest admitted finished slice is the baseline; pending intermediate is ignored": {
 			existing:   []client.Object{admitted, pending},
 			current:    current,
-			wantCounts: map[kueue.PodSetReference]int32{"workers": 2},
+			wantCounts: workload.PodSetsCounts{"workers": 2},
 		},
 		"reclaimed pods reduce the baseline": {
 			existing:   []client.Object{reclaimed},
 			current:    current,
-			wantCounts: map[kueue.PodSetReference]int32{"workers": 2},
+			wantCounts: workload.PodSetsCounts{"workers": 2},
 		},
 		"in-place scale-down uses the current spec, not the stale assignment": {
 			existing:   []client.Object{shrunk},
 			current:    current,
-			wantCounts: map[kueue.PodSetReference]int32{"workers": 2},
+			wantCounts: workload.PodSetsCounts{"workers": 2},
 		},
 		"the workload itself is not its own baseline": {
 			existing: []client.Object{admitted},
@@ -1736,7 +1704,8 @@ func TestEnsureWorkloadSlices(t *testing.T) {
 	for name, tt := range tests {
 		t.Run(name, func(t *testing.T) {
 			ctx, _ := utiltesting.ContextWithLog(t)
-			gotWorkload, gotCompatible, gotError := EnsureWorkloadSlices(ctx, tt.args.clnt, fakeClock, tt.args.jobPodSets, tt.args.jobObject, tt.args.jobObjectGVK)
+			manager := Manager{Client: tt.args.clnt, Clock: fakeClock}
+			gotWorkload, gotCompatible, gotError := manager.EnsureWorkloadSlices(ctx, tt.args.jobPodSets, tt.args.jobObject, tt.args.jobObjectGVK)
 			if diff := cmp.Diff(tt.want.error, gotError, cmpopts.EquateErrors()); diff != "" {
 				t.Errorf("EnsureWorkloadSlices() error (-want,+got):\n%s", diff)
 				return
@@ -1777,13 +1746,15 @@ func TestNormalizeActiveSlices(t *testing.T) {
 	type want struct {
 		survivor     string
 		keptAdmitted string
+		deleted      string
 		error        error
 	}
 
 	tests := map[string]struct {
-		partialScaleUp bool
-		workloads      []kueue.Workload
-		want           want
+		partialScaleUp    bool
+		partialPreemption bool
+		workloads         []kueue.Workload
+		want              want
 	}{
 		"two admitted, keep newest": {
 			workloads: []kueue.Workload{
@@ -1932,6 +1903,26 @@ func TestNormalizeActiveSlices(t *testing.T) {
 		// Neither holds a reservation, so the survivor is the latest one. The
 		// caller passes these already sorted with a UID tie-break, so the last
 		// is the latest even when both were created in the same second.
+		"admitted with pending reclaim target + pending replacement, cancel replacement and keep admitted": {
+			partialPreemption: true,
+			workloads: []kueue.Workload{
+				func() kueue.Workload {
+					wl := admitted(utiltestingapi.MakeWorkload("wl-a", "ns").ResourceVersion("1").
+						Creation(now.Add(-time.Minute)).
+						Annotation(constants.PartialPreemptionAnnotation, "true").
+						PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 3).Request(corev1.ResourceCPU, "1").Obj())).Obj()
+					admittedCount := int32(3)
+					wl.Status.Admission.PodSetAssignments[0].Count = &admittedCount
+					targetCount := int32(1)
+					wl.Status.Admission.PodSetAssignments[0].PartialPreemption = &kueue.PodSetPartialPreemptionStatus{RetainedCount: &targetCount}
+					return *wl
+				}(),
+				*utiltestingapi.MakeWorkload("wl-b", "ns").ResourceVersion("1").Creation(now).
+					Annotation(WorkloadSliceReplacementFor, "ns/wl-a").
+					PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 4).Request(corev1.ResourceCPU, "1").Obj()).Obj(),
+			},
+			want: want{survivor: "wl-a", deleted: "wl-b"},
+		},
 		"two pending slices created in the same second": {
 			workloads: []kueue.Workload{
 				*utiltestingapi.MakeWorkload("wl-a", "ns").ResourceVersion("1").Creation(now).
@@ -1946,6 +1937,7 @@ func TestNormalizeActiveSlices(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			features.SetFeatureGatesDuringTest(t, map[featuregate.Feature]bool{
 				features.ElasticJobsViaWorkloadSlicesWithPartialReplicaScaleUp: tc.partialScaleUp,
+				features.PartialPreemption:                                     tc.partialPreemption,
 			})
 			ctx, _ := utiltesting.ContextWithLog(t)
 			testSchema := runtime.NewScheme()
@@ -1974,12 +1966,105 @@ func TestNormalizeActiveSlices(t *testing.T) {
 
 			for i := range tc.workloads {
 				wl := &kueue.Workload{}
-				if err := clnt.Get(ctx, client.ObjectKeyFromObject(&tc.workloads[i]), wl); err != nil {
+				err := clnt.Get(ctx, client.ObjectKeyFromObject(&tc.workloads[i]), wl)
+				if tc.workloads[i].Name == tc.want.deleted {
+					if !apierrors.IsNotFound(err) {
+						t.Errorf("cancelled workload %q should be deleted, get error = %v", tc.workloads[i].Name, err)
+					}
+					continue
+				}
+				if err != nil {
 					t.Fatalf("failed to get workload %s: %v", tc.workloads[i].Name, err)
 				}
 				kept := wl.Name == tc.want.survivor || wl.Name == tc.want.keptAdmitted
 				if !kept && !workloadfinish.IsFinished(wl) {
 					t.Errorf("workload %q should be finished but is not", wl.Name)
+				}
+			}
+		})
+	}
+}
+
+func TestFinishReplacedWorkloadSlices(t *testing.T) {
+	now := time.Now().Truncate(time.Second)
+	admission := utiltestingapi.MakeAdmission("cq").Obj()
+	old := utiltestingapi.MakeWorkload("old", "ns").
+		ReserveQuotaAt(admission, now).AdmittedAt(true, now)
+	pending := utiltestingapi.MakeWorkload("new", "ns").
+		Annotation(kueue.WorkloadSliceNameAnnotation, "old").
+		Annotation(WorkloadSliceReplacementFor, "ns/old")
+	admitted := pending.Clone().ReserveQuotaAt(admission, now).AdmittedAt(true, now)
+	finished := func(reason string) metav1.Condition {
+		return metav1.Condition{Type: kueue.WorkloadFinished, Status: metav1.ConditionTrue, Reason: reason, LastTransitionTime: metav1.NewTime(now)}
+	}
+
+	tests := map[string]struct {
+		workloads    []*kueue.Workload
+		wantFinished []string
+	}{
+		"single slice": {workloads: []*kueue.Workload{old.Obj()}},
+		"admitted replacement finishes the predecessor": {
+			workloads:    []*kueue.Workload{old.Obj(), admitted.Obj()},
+			wantFinished: []string{"old"},
+		},
+		"quota reservation is sufficient before full admission": {
+			workloads:    []*kueue.Workload{old.Obj(), pending.Clone().ReserveQuotaAt(admission, now).Obj()},
+			wantFinished: []string{"old"},
+		},
+		"every replaced slice in a chain is finished": {
+			workloads: []*kueue.Workload{
+				old.Obj(),
+				admitted.Clone().Name("mid").Obj(),
+				admitted.Clone().Name("last").
+					Annotation(WorkloadSliceReplacementFor, "ns/mid").Obj(),
+			},
+			wantFinished: []string{"old", "mid"},
+		},
+		"pending replacement retains the predecessor": {
+			workloads: []*kueue.Workload{old.Obj(), pending.Obj()},
+		},
+		"evicted replacement is not evidence": {
+			workloads: []*kueue.Workload{old.Obj(), admitted.Clone().EvictedAt(now).Obj()},
+		},
+		"finished replacement is not evidence": {
+			workloads: []*kueue.Workload{old.Obj(), admitted.Clone().Condition(finished(kueue.WorkloadFinishedReasonFailed)).Obj()},
+		},
+		"already finished predecessor is left untouched": {
+			workloads: []*kueue.Workload{old.Clone().Condition(finished(kueue.WorkloadSliceReplaced)).Obj(), admitted.Obj()},
+		},
+	}
+	for name, tc := range tests {
+		t.Run(name, func(t *testing.T) {
+			ctx, _ := utiltesting.ContextWithLog(t)
+			var objects []client.Object
+			for _, wl := range tc.workloads {
+				objects = append(objects, wl.DeepCopy())
+			}
+			cl := utiltesting.NewClientBuilder().WithObjects(objects...).WithStatusSubresource(&kueue.Workload{}).
+				WithIndex(&kueue.Workload{}, indexer.WorkloadSliceNameKey, indexer.IndexWorkloadSliceName).
+				WithInterceptorFuncs(interceptor.Funcs{SubResourceApply: utiltesting.TreatSSAAsStrategicMergeForApplyConfiguration}).
+				Build()
+			clk := testingclock.NewFakeClock(now)
+
+			if err := FinishReplacedWorkloadSlices(ctx, cl, clk, pending.Obj()); err != nil {
+				t.Fatal(err)
+			}
+
+			wantFinished := sets.New(tc.wantFinished...)
+			for _, o := range objects {
+				want := o.(*kueue.Workload)
+				got := &kueue.Workload{}
+				if err := cl.Get(ctx, client.ObjectKeyFromObject(want), got); err != nil {
+					t.Fatal(err)
+				}
+				if wantFinished.Has(got.Name) {
+					if !IsReplaced(got.Status) {
+						t.Errorf("%s was not finished with WorkloadSliceReplaced: %v", got.Name, got.Status.Conditions)
+					}
+					continue
+				}
+				if diff := cmp.Diff(want.Status, got.Status, cmpopts.EquateEmpty()); diff != "" {
+					t.Errorf("%s status changed unexpectedly (-want,+got): %s", got.Name, diff)
 				}
 			}
 		})
@@ -2005,24 +2090,19 @@ func TestReplacedWorkloadSlice(t *testing.T) {
 		"FeatureNotEnabled": {
 			featureGates: map[featuregate.Feature]bool{features.ElasticJobsViaWorkloadSlices: false},
 		},
-		"EdgeCase_WorkloadIsNil": {
-			featureGates: map[featuregate.Feature]bool{features.ElasticJobsViaWorkloadSlices: true},
-		},
+		"EdgeCase_WorkloadIsNil": {},
 		"EdgeCase_SnapshotIsNil": {
-			featureGates: map[featuregate.Feature]bool{features.ElasticJobsViaWorkloadSlices: true},
 			args: args{
 				wl: workload.NewInfo(log, utiltestingapi.MakeWorkload("test", "default").Obj()),
 			},
 		},
 		"WorkloadWithoutReplacementAnnotation": {
-			featureGates: map[featuregate.Feature]bool{features.ElasticJobsViaWorkloadSlices: true},
 			args: args{
 				wl:   workload.NewInfo(log, utiltestingapi.MakeWorkload("test", "default").Obj()),
 				snap: &schdcache.Snapshot{},
 			},
 		},
 		"ReplacedWorkloadIsNotFound_MissingClusterQueue": {
-			featureGates: map[featuregate.Feature]bool{features.ElasticJobsViaWorkloadSlices: true},
 			args: args{
 				wl: workload.NewInfo(log, utiltestingapi.MakeWorkload("test-new", "default").
 					Annotation(WorkloadSliceReplacementFor, "test-old").
@@ -2035,7 +2115,6 @@ func TestReplacedWorkloadSlice(t *testing.T) {
 			},
 		},
 		"EdgeCase_ReplacedWorkloadIsNotFound_NotInClusterQueue": {
-			featureGates: map[featuregate.Feature]bool{features.ElasticJobsViaWorkloadSlices: true},
 			args: args{
 				wl: workload.NewInfo(log, utiltestingapi.MakeWorkload("test-new", "default").
 					Annotation(WorkloadSliceReplacementFor, "test-old").
@@ -2051,7 +2130,6 @@ func TestReplacedWorkloadSlice(t *testing.T) {
 			},
 		},
 		"ReplacedWorkloadIsFound": {
-			featureGates: map[featuregate.Feature]bool{features.ElasticJobsViaWorkloadSlices: true},
 			args: args{
 				wl: workload.NewInfo(log, utiltestingapi.MakeWorkload("test-new", "default").
 					Annotation(WorkloadSliceReplacementFor, "test-old").
@@ -2077,7 +2155,6 @@ func TestReplacedWorkloadSlice(t *testing.T) {
 			},
 		},
 		"CrossNamespaceReplacementIsRejected": {
-			featureGates: map[featuregate.Feature]bool{features.ElasticJobsViaWorkloadSlices: true},
 			args: args{
 				wl: workload.NewInfo(log, utiltestingapi.MakeWorkload("test-new", "other-ns").
 					Annotation(WorkloadSliceReplacementFor, "default/test-old").
@@ -2102,7 +2179,7 @@ func TestReplacedWorkloadSlice(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			features.SetFeatureGatesDuringTest(t, tt.featureGates)
 			targets, wl := ReplacedWorkloadSlice(tt.args.wl, tt.args.snap)
-			if diff := cmp.Diff(tt.want.targets, targets); diff != "" {
+			if diff := cmp.Diff(tt.want.targets, targets, cmpopts.IgnoreUnexported(preemption.Target{})); diff != "" {
 				t.Errorf("ReplacedWorkloadSlice() targets (+want,-got):\n%s", diff)
 			}
 			if diff := cmp.Diff(tt.want.wl, wl); diff != "" {

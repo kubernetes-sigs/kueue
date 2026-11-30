@@ -17,6 +17,7 @@ package snapshot
 import (
 	v1 "k8s.io/api/core/v1"
 	fwk "k8s.io/kube-scheduler/framework"
+	"sigs.k8s.io/scheduler-library/pkg/preemption"
 )
 
 // CommonSchedulingOptions contains options shared across different scheduling simulation methods.
@@ -106,6 +107,7 @@ type Unpreemption struct {
 // ScheduleWorkloadOptions contains options for scheduling a workload.
 type ScheduleWorkloadOptions struct {
 	CommonSchedulingOptions
+	WorkloadPreemptionOptions
 }
 
 // NewScheduleWorkloadOptions builds the ScheduleWorkloadOptions used by ScheduleWorkload.
@@ -113,4 +115,68 @@ func NewScheduleWorkloadOptions(dryRun bool) ScheduleWorkloadOptions {
 	return ScheduleWorkloadOptions{
 		CommonSchedulingOptions: CommonSchedulingOptions{DryRun: dryRun},
 	}
+}
+
+// TODO(https://github.com/kubernetes-sigs/scheduler-library/issues/54): Remove these type aliases
+// once ClusterSnapshot and its public API types move out of pkg/upstreamsync/snapshot.
+
+// PreemptionVictim is an atomic unit of preemption, which can contain 0 or more pods.
+type PreemptionVictim = preemption.PreemptionVictim
+
+// PreemptionFilter provides a fast pre-check to skip expensive scheduling evaluations
+// when the current set of preempted victims is known to be insufficient.
+type PreemptionFilter = preemption.PreemptionFilter
+
+// WorkloadPreemptionOptions configures victim selection and filtering for workload preemption.
+type WorkloadPreemptionOptions = preemption.WorkloadPreemptionOptions
+
+// WorkloadSchedulingResult is the result of the ScheduleWorkload operation.
+type WorkloadSchedulingResult struct {
+	// Status reports the outcome of scheduling without waiting for preemption, or an error.
+	// If status is not [fwk.Success] or dry-run flag is set, the results won't be saved to snapshot.
+	//
+	// Possible status codes:
+	//   - [fwk.Success]: the workload fits on Pass 1 without waiting for any preemption (with nodes occupied by
+	//     [WorkloadPreemptionOptions.CommittedVictims] filtered out and CommittedVictims temporarily excluded from
+	//     [PreemptionFilter]), or the input pod slice is empty.
+	//   - [fwk.Unschedulable]: the workload does not fit without waiting for preemption (either on Pass 1's
+	//     scheduling evaluation, such as pod filtering or PlacementFeasible/PlacementGenerate checks,
+	//     or according to [PreemptionFilter.MayFit]).
+	//     If the workload fits either by waiting for [WorkloadPreemptionOptions.CommittedVictims] alone
+	//     (Pass 2, with [WorkloadSchedulingResult.PreemptionVictims] empty) or by preempting additional victims
+	//     from [WorkloadPreemptionOptions.PotentialVictims] (Pass 3, with [WorkloadSchedulingResult.PreemptionVictims]
+	//     non-empty), Status has code [fwk.Unschedulable], [WorkloadSchedulingResult.WaitingForPreemption] is true,
+	//     and [WorkloadSchedulingResult.PodResults] contains the proposed pod assignments.
+	//     Otherwise (neither CommittedVictims nor PotentialVictims sufficed, or neither was provided),
+	//     [WorkloadSchedulingResult.WaitingForPreemption] is false and [WorkloadSchedulingResult.PodResults] contains
+	//     per-pod failure statuses from the last without-preemption attempt that ran: Pass 2 across all nodes when
+	//     [WorkloadPreemptionOptions.CommittedVictims] is non-empty, or Pass 1 otherwise (or is empty if that attempt
+	//     was skipped by [PreemptionFilter.MayFit]).
+	//   - [fwk.UnschedulableAndUnresolvable]: a PlacementGenerate plugin rejected the root group
+	//     as unresolvable during Pass 1 or Pass 2 (remaining passes are skipped).
+	//   - [fwk.Error]: hierarchy validation, framework resolution, plugin execution, or preemption failed with an error.
+	Status *fwk.Status
+
+	// PodResults stores per-pod scheduling outcomes.
+	// When the workload fits immediately (Status is [fwk.Success]) or via preemption
+	// ([WorkloadSchedulingResult.WaitingForPreemption] is true), each entry carries the assigned SelectedNodeName
+	// and a nil (Success) Status. In these cases, it can be a subset of pods specified in the input when the
+	// hierarchy satisfies the gang quorum without needing to schedule every pod.
+	// When the workload cannot be scheduled even with preemption, it contains the pods from the last
+	// without-preemption attempt that ran (Pass 2 across all nodes when [WorkloadPreemptionOptions.CommittedVictims]
+	// is non-empty and Pass 1 returned [fwk.Unschedulable], or Pass 1 otherwise), with empty SelectedNodeName and
+	// Status explaining why each pod or its pod group could not be scheduled (or is empty when that attempt was
+	// skipped by [PreemptionFilter.MayFit] or when Status has code [fwk.Error]).
+	PodResults []SchedulingResult
+
+	// WaitingForPreemption specifies whether the workload fits only after ongoing or newly required preemptions finish.
+	// When true, Status has code [fwk.Unschedulable] and either [WorkloadSchedulingResult.PreemptionVictims] is empty
+	// (Pass 2: the workload fits by waiting on [WorkloadPreemptionOptions.CommittedVictims] alone) or non-empty
+	// (Pass 3: the workload additionally requires preempting those new victims from [WorkloadPreemptionOptions.PotentialVictims]).
+	WaitingForPreemption bool
+
+	// PreemptionVictims is the final set of new victims determined by the scheduling algorithm to be required for the workload to fit.
+	// It is a subset of victims specified in [WorkloadPreemptionOptions.PotentialVictims] (excluding [WorkloadPreemptionOptions.CommittedVictims]),
+	// and is empty when the workload fits without preemption (Pass 1) or by waiting only on CommittedVictims (Pass 2).
+	PreemptionVictims []PreemptionVictim
 }

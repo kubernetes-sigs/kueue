@@ -35,13 +35,13 @@ import (
 	"sigs.k8s.io/kueue/pkg/controller/core/indexer"
 	workloadjob "sigs.k8s.io/kueue/pkg/controller/jobs/job"
 	"sigs.k8s.io/kueue/pkg/dra"
-	"sigs.k8s.io/kueue/pkg/features"
 	"sigs.k8s.io/kueue/pkg/scheduler"
 	preemptexpectations "sigs.k8s.io/kueue/pkg/scheduler/preemption/expectations"
 	"sigs.k8s.io/kueue/pkg/scheduler/preemption/fairsharing"
 	"sigs.k8s.io/kueue/pkg/webhooks"
 	"sigs.k8s.io/kueue/test/integration/framework"
-	"sigs.k8s.io/kueue/test/util"
+	"sigs.k8s.io/kueue/test/util/behavioral"
+	"sigs.k8s.io/kueue/test/util/behavioral/integration"
 )
 
 var (
@@ -53,14 +53,12 @@ var (
 )
 
 func TestScheduler(t *testing.T) {
-	util.RunSuite(t, "Scheduler Fair Sharing Suite")
+	behavioral.RunSuite(t, "Scheduler Fair Sharing Suite")
 }
 
 var _ = ginkgo.BeforeSuite(func() {
-	features.SetFeatureGateDuringTest(ginkgo.GinkgoTB(), features.KueueDRAIntegration, true)
-
 	fwk = &framework.Framework{
-		WebhookPath: util.WebhookPath,
+		WebhookPath: behavioral.WebhookPath,
 		APIServerFeatureGates: []string{
 			"DynamicResourceAllocation=true",
 		},
@@ -80,9 +78,17 @@ func managerAndSchedulerSetup(
 	admissionFairSharing *config.AdmissionFairSharing,
 	mappings ...[]config.DeviceClassMapping,
 ) framework.ManagerSetup {
-	return func(ctx context.Context, mgr manager.Manager) {
-		fairSharing := &config.FairSharing{}
+	ginkgo.GinkgoHelper()
+	return managerAndSchedulerSetupWithFairSharing(&config.FairSharing{}, admissionFairSharing, mappings...)
+}
 
+func managerAndSchedulerSetupWithFairSharing(
+	fairSharing *config.FairSharing,
+	admissionFairSharing *config.AdmissionFairSharing,
+	mappings ...[]config.DeviceClassMapping,
+) framework.ManagerSetup {
+	ginkgo.GinkgoHelper()
+	return func(ctx context.Context, mgr manager.Manager) {
 		err := indexer.Setup(ctx, mgr.GetFieldIndexer())
 		gomega.Expect(err).NotTo(gomega.HaveOccurred())
 
@@ -95,16 +101,21 @@ func managerAndSchedulerSetup(
 			gomega.Expect(err).NotTo(gomega.HaveOccurred())
 		}
 
+		// KueueDRAIntegration is enabled by default, and then cmd/kueue always
+		// gets a DRA-backed resource cache.
+		draBackedResources := dra.NewExtendedResourceCache()
 		cCache := schdcache.New(
 			mgr.GetClient(),
 			schdcache.WithFairSharing(fairsharing.Enabled(fairSharing)),
 			schdcache.WithAdmissionFairSharing(admissionFairSharing),
+			schdcache.WithDRABackedResources(draBackedResources),
 		)
 		preemptionExpectations := preemptexpectations.New()
 		queueOptions := []qcache.Option{}
 		queueOptions = append(queueOptions, qcache.WithAdmissionFairSharing(admissionFairSharing))
 		queueOptions = append(queueOptions, qcache.WithPreemptionExpectations(preemptionExpectations))
-		queues := util.NewManagerForIntegrationTests(ctx, mgr.GetClient(), cCache, queueOptions...)
+		queueOptions = append(queueOptions, qcache.WithDRABackedResources(draBackedResources))
+		queues := integration.NewManager(ctx, mgr.GetClient(), cCache, queueOptions...)
 		qManager = queues
 
 		configuration := &config.Configuration{
@@ -125,7 +136,11 @@ func managerAndSchedulerSetup(
 			queues,
 			cCache,
 			configuration,
-			core.SetupControllersOpts{PreemptionExpectations: preemptionExpectations, DRAMapper: draMapper},
+			core.SetupControllersOpts{
+				PreemptionExpectations: preemptionExpectations,
+				DRAMapper:              draMapper,
+				DRABackedResources:     draBackedResources,
+			},
 		)
 		gomega.Expect(err).ToNot(gomega.HaveOccurred(), "controller", failedCtrl)
 
@@ -146,7 +161,7 @@ func managerAndSchedulerSetup(
 			scheduler.WithAdmissionFairSharing(admissionFairSharing),
 			scheduler.WithPreemptionExpectations(preemptionExpectations),
 		)
-		err = sched.Start(ctx)
+		err = mgr.Add(sched)
 		gomega.Expect(err).NotTo(gomega.HaveOccurred())
 	}
 }

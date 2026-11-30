@@ -18,8 +18,8 @@ package list
 
 import (
 	"context"
-	"errors"
 	"fmt"
+	"io"
 	"strings"
 
 	"github.com/spf13/cobra"
@@ -36,18 +36,18 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	kueue "sigs.k8s.io/kueue/apis/kueue/v1beta2"
-	visibility "sigs.k8s.io/kueue/apis/visibility/v1beta2"
 	clientset "sigs.k8s.io/kueue/client-go/clientset/versioned"
 	"sigs.k8s.io/kueue/client-go/clientset/versioned/scheme"
 	"sigs.k8s.io/kueue/cmd/kueuectl/app/clientgetter"
 	"sigs.k8s.io/kueue/cmd/kueuectl/app/completion"
 	"sigs.k8s.io/kueue/cmd/kueuectl/app/flags"
+	"sigs.k8s.io/kueue/cmd/kueuectl/app/listlimit"
 	"sigs.k8s.io/kueue/pkg/controller/constants"
 	"sigs.k8s.io/kueue/pkg/workload"
 )
 
 var (
-	wlLong    = templates.LongDesc(`Lists Workloads that match the provided criteria.`)
+	wlLong    = listLongDesc(`Lists Workloads that match the provided criteria.`)
 	wlExample = templates.Examples(`
 		# List Workload 
   		kueuectl list kueueworkload
@@ -104,7 +104,8 @@ func NewWorkloadCmd(clientGetter clientgetter.ClientGetter, streams genericioopt
 		Short:                 "List Workload",
 		Long:                  wlLong,
 		Example:               wlExample,
-		RunE: func(cmd *cobra.Command, args []string) error {
+		Args:                  cobra.NoArgs,
+		RunE: func(cmd *cobra.Command, _ []string) error {
 			cmd.SilenceUsage = true
 			err := o.Complete(clientGetter, cmd)
 			if err != nil {
@@ -130,6 +131,7 @@ func NewWorkloadCmd(clientGetter clientgetter.ClientGetter, streams genericioopt
 	cobra.CheckErr(cmd.RegisterFlagCompletionFunc("localqueue", completion.LocalQueueNameFunc(clientGetter, nil)))
 
 	cmd.Flags().StringArray("status", nil, `Filter workloads by status. Must be "all", "pending", "quotareserved", "admitted" or "finished"`)
+	cobra.CheckErr(cmd.RegisterFlagCompletionFunc("status", cobra.FixedCompletions([]string{"all", "pending", "quotareserved", "admitted", "finished"}, cobra.ShellCompDirectiveNoFileComp)))
 
 	return cmd
 }
@@ -166,7 +168,7 @@ func getWorkloadStatuses(cmd *cobra.Command) (sets.Set[int], error) {
 func (o *WorkloadOptions) Complete(clientGetter clientgetter.ClientGetter, cmd *cobra.Command) error {
 	var err error
 
-	o.Limit, err = listRequestLimit()
+	o.Limit, err = listlimit.ListRequestLimit()
 	if err != nil {
 		return err
 	}
@@ -197,7 +199,7 @@ func (o *WorkloadOptions) Complete(clientGetter clientgetter.ClientGetter, cmd *
 			return err
 		}
 		if !found {
-			return errors.New("--for must be in resource/name form")
+			return fmt.Errorf("invalid value '%s' used in --for flag; value must be in the format TYPE[.API-GROUP]/NAME", o.UserSpecifiedForObject)
 		}
 
 		r := clientGetter.NewResourceBuilder().
@@ -257,117 +259,140 @@ func (o *WorkloadOptions) ToPrinter(r *listWorkloadResources, headers bool) (pri
 
 // Run performs the list operation.
 func (o *WorkloadOptions) Run(ctx context.Context) error {
-	var totalCount int
-
 	namespace := o.Namespace
 	if o.AllNamespaces {
 		namespace = ""
 	}
 
-	var jobUID types.UID
-	var jobUIDLabelSelector string
-	if o.forObject != nil {
-		jobUID = o.forObject.GetUID()
-
-		if len(o.LabelSelector) != 0 {
-			jobUIDLabelSelector += ","
-		}
-		jobUIDLabelSelector += fmt.Sprintf("%s=%s", constants.JobUIDLabel, jobUID)
+	if o.forObject == nil {
+		return o.listAndPrint(ctx, namespace, o.LabelSelector, nil, nil)
 	}
 
-	// initialLabelSelector is the job-uid query. The owner-reference fallback
-	// must run only while this selector is still in use. A substring check
-	// loops when the user's selector already contains that job-uid requirement.
-	initialLabelSelector := o.LabelSelector + jobUIDLabelSelector
-	opts := metav1.ListOptions{
-		LabelSelector: initialLabelSelector,
-		FieldSelector: o.FieldSelector,
-		Limit:         o.Limit,
-	}
+	// With --for, Workloads are first searched by the job-uid label. Only when
+	// that search finds nothing at all are they listed again with the user's
+	// selector alone and matched by owner reference, because Workloads that
+	// lack the label can only be found that way. Each search is a single call
+	// below, so the fallback runs at most once.
+	jobUID := o.forObject.GetUID()
+	jobUIDLabelSelector := joinSelectors(o.LabelSelector, fmt.Sprintf("%s=%s", constants.JobUIDLabel, jobUID))
 
+	firstPage, err := o.listWorkloadPage(ctx, namespace, jobUIDLabelSelector, "")
+	if err != nil {
+		return err
+	}
+	if len(firstPage.Items) == 0 && firstPage.Continue == "" {
+		return o.listAndPrint(ctx, namespace, o.LabelSelector, &jobUID, nil)
+	}
+	return o.listAndPrint(ctx, namespace, jobUIDLabelSelector, nil, firstPage)
+}
+
+// listAndPrint lists the Workloads that match labelSelector and prints them.
+// When ownerUID is set, only Workloads owned by that UID are kept. When
+// firstPage is set, it is used as the first page instead of listing it again.
+func (o *WorkloadOptions) listAndPrint(ctx context.Context, namespace, labelSelector string, ownerUID *types.UID, firstPage *kueue.WorkloadList) error {
 	tabWriter := printers.GetNewTabWriter(o.Out)
 	pager := newPagedListPrinter(o.PrintFlags.OutputFlagSpecified())
+	resources := newListWorkloadResources()
 
-	var enableOwnerReferenceFilter bool
-	for {
-		headers := totalCount == 0
-
-		list, err := o.ClientSet.KueueV1beta2().Workloads(namespace).List(ctx, opts)
-		if err != nil {
-			return err
-		}
-
-		if o.forObject != nil && !enableOwnerReferenceFilter &&
-			len(list.Items) == 0 && list.Continue == "" && opts.Continue == "" {
-			opts.LabelSelector = o.LabelSelector
-			enableOwnerReferenceFilter = true
-			continue
-		}
-
+	var totalCount int
+	err := o.forEachWorkloadPage(ctx, namespace, labelSelector, firstPage, func(list *kueue.WorkloadList) error {
 		// Apply the filters that do not need LocalQueues first, so LocalQueues
 		// are only fetched for Workloads that can still be listed.
-		o.filterList(list, enableOwnerReferenceFilter, jobUID)
+		o.filterList(list, ownerUID)
+		printed, err := o.printWorkloadPage(ctx, list, totalCount == 0, pager, tabWriter, resources)
+		totalCount += printed
+		return err
+	})
+	if err != nil {
+		return err
+	}
 
-		r := newListWorkloadResources()
+	if totalCount == 0 {
+		if !o.AllNamespaces {
+			fmt.Fprintf(o.ErrOut, "No resources found in %s namespace.\n", o.Namespace)
+		} else {
+			fmt.Fprintln(o.ErrOut, "No resources found")
+		}
+		return nil
+	}
 
-		r.localQueues, err = o.localQueues(ctx, list)
-		if err != nil {
+	return tabWriter.Flush()
+}
+
+// forEachWorkloadPage lists the Workloads that match labelSelector page by
+// page and calls handle with each page, in order. When firstPage is set, it is
+// used as the first page instead of listing it again.
+func (o *WorkloadOptions) forEachWorkloadPage(ctx context.Context, namespace, labelSelector string, firstPage *kueue.WorkloadList, handle func(*kueue.WorkloadList) error) error {
+	page := firstPage
+	if page == nil {
+		var err error
+		if page, err = o.listWorkloadPage(ctx, namespace, labelSelector, ""); err != nil {
 			return err
 		}
-
-		o.filterListByClusterQueue(list, r.localQueues)
-
-		totalCount += len(list.Items)
-
-		r.pendingWorkloads, err = o.pendingWorkloads(ctx, list, r.localQueues)
-		if err != nil {
+	}
+	for {
+		// Read the token before handle, which may change the page.
+		continueToken := page.Continue
+		if err := handle(page); err != nil {
 			return err
 		}
-
-		r.apiResourceLists, err = o.apiResources(list)
-		if err != nil {
-			return err
-		}
-
-		printer, err := o.ToPrinter(r, headers)
-		if err != nil {
-			return err
-		}
-
-		if err := pager.printPage(list, list.Continue == "", printer, tabWriter); err != nil {
-			return err
-		}
-
-		if list.Continue != "" {
-			opts.Continue = list.Continue
-			continue
-		}
-
-		if totalCount == 0 {
-			if !o.AllNamespaces {
-				fmt.Fprintf(o.ErrOut, "No resources found in %s namespace.\n", o.Namespace)
-			} else {
-				fmt.Fprintln(o.ErrOut, "No resources found")
-			}
+		if continueToken == "" {
 			return nil
 		}
-
-		if err := tabWriter.Flush(); err != nil {
+		var err error
+		if page, err = o.listWorkloadPage(ctx, namespace, labelSelector, continueToken); err != nil {
 			return err
 		}
-
-		return nil
 	}
 }
 
-func (o *WorkloadOptions) filterList(list *kueue.WorkloadList, enableOwnerReferenceFilter bool, uid types.UID) {
+// listWorkloadPage lists one page of Workloads.
+func (o *WorkloadOptions) listWorkloadPage(ctx context.Context, namespace, labelSelector, continueToken string) (*kueue.WorkloadList, error) {
+	return o.ClientSet.KueueV1beta2().Workloads(namespace).List(ctx, metav1.ListOptions{
+		LabelSelector: labelSelector,
+		FieldSelector: o.FieldSelector,
+		Limit:         o.Limit,
+		Continue:      continueToken,
+	})
+}
+
+// printWorkloadPage prints one page of Workloads and returns how many it
+// printed. It first drops the Workloads outside the ClusterQueue filter and fetches
+// what the table needs. resources is shared across pages to avoid repeated API reads.
+func (o *WorkloadOptions) printWorkloadPage(ctx context.Context, list *kueue.WorkloadList, headers bool, pager *pagedListPrinter, w io.Writer, resources *listWorkloadResources) (int, error) {
+	if err := o.localQueues(ctx, list, resources); err != nil {
+		return 0, err
+	}
+
+	o.filterListByClusterQueue(list, resources.localQueues)
+
+	if err := o.pendingWorkloads(ctx, list, resources); err != nil {
+		return 0, err
+	}
+
+	if err := o.apiResources(list, resources); err != nil {
+		return 0, err
+	}
+
+	printer, err := o.ToPrinter(resources, headers)
+	if err != nil {
+		return 0, err
+	}
+
+	if err := pager.printPage(list, list.Continue == "", printer, w); err != nil {
+		return 0, err
+	}
+	return len(list.Items), nil
+}
+
+func (o *WorkloadOptions) filterList(list *kueue.WorkloadList, ownerUID *types.UID) {
 	if len(list.Items) == 0 {
 		return
 	}
 	filteredItems := make([]kueue.Workload, 0, len(o.LocalQueueFilter))
 	for _, wl := range list.Items {
 		if o.filterByLocalQueue(&wl) && o.filterByStatuses(&wl) &&
-			o.filterByOwnerReference(&wl, enableOwnerReferenceFilter, uid) {
+			o.filterByOwnerReference(&wl, ownerUID) {
 			filteredItems = append(filteredItems, wl)
 		}
 	}
@@ -422,13 +447,13 @@ func (o *WorkloadOptions) filterByStatuses(wl *kueue.Workload) bool {
 	return false
 }
 
-func (o *WorkloadOptions) filterByOwnerReference(wl *kueue.Workload, isEnabled bool, uid types.UID) bool {
-	if !isEnabled {
+func (o *WorkloadOptions) filterByOwnerReference(wl *kueue.Workload, ownerUID *types.UID) bool {
+	if ownerUID == nil {
 		return true
 	}
 
 	for _, ow := range wl.OwnerReferences {
-		if ow.UID == uid {
+		if ow.UID == *ownerUID {
 			return true
 		}
 	}
@@ -436,83 +461,82 @@ func (o *WorkloadOptions) filterByOwnerReference(wl *kueue.Workload, isEnabled b
 	return false
 }
 
-func (o *WorkloadOptions) localQueues(ctx context.Context, list *kueue.WorkloadList) (map[string]*kueue.LocalQueue, error) {
-	localQueues := make(map[string]*kueue.LocalQueue)
+func (o *WorkloadOptions) localQueues(ctx context.Context, list *kueue.WorkloadList, resources *listWorkloadResources) error {
 	for _, wl := range list.Items {
-		// It's not necessary to get localqueue if we have clusterqueue name on Admission status.
+		// It is not necessary to get a LocalQueue when admission has the ClusterQueue name.
 		if wl.Status.Admission != nil && len(wl.Status.Admission.ClusterQueue) > 0 {
 			continue
 		}
-		if _, ok := localQueues[localQueueKeyForWorkload(&wl)]; !ok {
+		// A Workload without a queue name has no LocalQueue, and Get rejects an empty name.
+		if len(wl.Spec.QueueName) == 0 {
+			continue
+		}
+		if _, ok := resources.localQueues[localQueueKeyForWorkload(&wl)]; !ok {
 			lq, err := o.ClientSet.KueueV1beta2().LocalQueues(wl.Namespace).Get(ctx, string(wl.Spec.QueueName), metav1.GetOptions{})
 			if client.IgnoreNotFound(err) != nil {
-				return nil, err
+				return err
 			}
 			if err != nil {
 				lq = nil
 			}
-			localQueues[localQueueKeyForWorkload(&wl)] = lq
+			resources.localQueues[localQueueKeyForWorkload(&wl)] = lq
 		}
 	}
-	return localQueues, nil
+	return nil
 }
 
-func (o *WorkloadOptions) pendingWorkloads(ctx context.Context, list *kueue.WorkloadList, localQueues map[string]*kueue.LocalQueue) (map[workload.Reference]*visibility.PendingWorkload, error) {
-	var err error
-
-	pendingWorkloads := make(map[workload.Reference]*visibility.PendingWorkload)
-	pendingWorkloadsSummaries := make(map[kueue.ClusterQueueReference]*visibility.PendingWorkloadsSummary)
-
+func (o *WorkloadOptions) pendingWorkloads(ctx context.Context, list *kueue.WorkloadList, resources *listWorkloadResources) error {
 	for _, wl := range list.Items {
 		if !workloadPending(&wl) {
 			continue
 		}
-		clusterQueueName := clusterQueueNameForWorkload(&wl, localQueues)
+		clusterQueueName := clusterQueueNameForWorkload(&wl, resources.localQueues)
 		if len(clusterQueueName) == 0 {
 			continue
 		}
-		pendingWorkloadsSummary, ok := pendingWorkloadsSummaries[clusterQueueName]
+		pendingWorkloadsSummary, ok := resources.pendingWorkloadsSummaries[clusterQueueName]
 		if !ok {
+			var err error
 			pendingWorkloadsSummary, err = o.ClientSet.VisibilityV1beta2().ClusterQueues().
 				GetPendingWorkloadsSummary(ctx, string(clusterQueueName), metav1.GetOptions{})
 			if client.IgnoreNotFound(err) != nil {
-				return nil, err
+				return err
 			}
 			if err != nil {
 				pendingWorkloadsSummary = nil
 			}
-			pendingWorkloadsSummaries[clusterQueueName] = pendingWorkloadsSummary
+			resources.pendingWorkloadsSummaries[clusterQueueName] = pendingWorkloadsSummary
 		}
 		if pendingWorkloadsSummary == nil {
 			continue
 		}
-		for _, pendingWorkload := range pendingWorkloadsSummary.Items {
+		for i := range pendingWorkloadsSummary.Items {
+			pendingWorkload := &pendingWorkloadsSummary.Items[i]
 			if pendingWorkload.Name == wl.Name && pendingWorkload.Namespace == wl.Namespace {
-				pendingWorkloads[workload.Key(&wl)] = &pendingWorkload
+				resources.pendingWorkloads[workload.Key(&wl)] = pendingWorkload
 			}
 		}
 	}
 
-	return pendingWorkloads, nil
+	return nil
 }
 
-func (o *WorkloadOptions) apiResources(list *kueue.WorkloadList) (map[string]*metav1.APIResourceList, error) {
-	apiResourceLists := make(map[string]*metav1.APIResourceList)
+func (o *WorkloadOptions) apiResources(list *kueue.WorkloadList, resources *listWorkloadResources) error {
 	for _, wl := range list.Items {
 		for _, ref := range wl.OwnerReferences {
-			if _, ok := apiResourceLists[ref.APIVersion]; !ok {
+			if _, ok := resources.apiResourceLists[ref.APIVersion]; !ok {
 				rl, err := o.ClientSet.Discovery().ServerResourcesForGroupVersion(ref.APIVersion)
 				if client.IgnoreNotFound(err) != nil {
-					return nil, err
+					return err
 				}
 				if err != nil {
 					rl = nil
 				}
-				apiResourceLists[ref.APIVersion] = rl
+				resources.apiResourceLists[ref.APIVersion] = rl
 			}
 		}
 	}
-	return apiResourceLists, nil
+	return nil
 }
 
 func workloadPending(wl *kueue.Workload) bool {

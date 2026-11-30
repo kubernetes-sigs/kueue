@@ -23,14 +23,16 @@ import (
 	"testing"
 	"time"
 
+	"github.com/go-logr/logr"
 	"github.com/google/go-cmp/cmp"
 	"github.com/google/go-cmp/cmp/cmpopts"
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/sets"
-	"k8s.io/utils/clock"
-	"k8s.io/utils/ptr"
+	"k8s.io/component-base/featuregate"
+	testingclock "k8s.io/utils/clock/testing"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	kueuealpha "sigs.k8s.io/kueue/apis/kueue/v1alpha1"
@@ -38,12 +40,13 @@ import (
 	schdcache "sigs.k8s.io/kueue/pkg/cache/scheduler"
 	"sigs.k8s.io/kueue/pkg/features"
 	"sigs.k8s.io/kueue/pkg/resources"
-	"sigs.k8s.io/kueue/pkg/scheduler/preemption/common"
 	"sigs.k8s.io/kueue/pkg/scheduler/preemption/config/filters"
+	"sigs.k8s.io/kueue/pkg/scheduler/preemption/policy"
 	utilslices "sigs.k8s.io/kueue/pkg/util/slices"
 	utiltesting "sigs.k8s.io/kueue/pkg/util/testing"
 	utiltestingalpha "sigs.k8s.io/kueue/pkg/util/testing/v1alpha1"
 	utiltestingapi "sigs.k8s.io/kueue/pkg/util/testing/v1beta2"
+	testingnode "sigs.k8s.io/kueue/pkg/util/testingjobs/node"
 	"sigs.k8s.io/kueue/pkg/workload"
 )
 
@@ -104,17 +107,16 @@ func TestPreemptionEvaluatorCandidates(t *testing.T) {
 		"returns error for selector with invalid label's operator while matching preemptor's workload": {
 			clusterQueues: baseCqs,
 			config: *utiltestingalpha.MakePreemptionConfig("test").
-				RuleWithPreemptorSelector(
-					"test",
-					kueuealpha.Always,
-					&metav1.LabelSelector{
-						MatchExpressions: []metav1.LabelSelectorRequirement{
-							{
-								Key:      "test",
-								Operator: "invalid",
+				Rules(
+					utiltestingalpha.MakePreemptionRule("test", kueuealpha.Always).
+						PreemptorSelector(&metav1.LabelSelector{
+							MatchExpressions: []metav1.LabelSelectorRequirement{
+								{
+									Key:      "test",
+									Operator: "invalid",
+								},
 							},
-						},
-					},
+						}).Obj(),
 				).Obj(),
 			admitted: []kueue.Workload{
 				*unitWl.Clone().Name("a1").SimpleReserveQuota("a", "default", now).Obj(),
@@ -126,6 +128,35 @@ func TestPreemptionEvaluatorCandidates(t *testing.T) {
 				{
 					Filter: filters.FilterPreemptorSelector,
 					Reason: filters.ReasonInvalidSelector,
+				},
+			},
+		},
+		"returns error for preemptor priority class selector with unsupported operator": {
+			clusterQueues: baseCqs,
+			config: *utiltestingalpha.MakePreemptionConfig("test").
+				Rules(
+					kueuealpha.PreemptionConfigPreemptionRule{
+						Name:             "test",
+						ActivationPolicy: kueuealpha.PreemptionConfigActivationPolicy{Trigger: kueuealpha.Always},
+						PreemptorPriorityClassSelector: &kueuealpha.PreemptionConfigPriorityClassSelector{
+							NameExpressions: []kueuealpha.PriorityClassSelectorRequirement{
+								{
+									Operator: kueuealpha.PriorityClassSelectorOperator("invalid"),
+									Values:   []string{"high-priority"},
+								},
+							},
+						},
+					},
+				).Obj(),
+			admitted: []kueue.Workload{
+				*unitWl.Clone().Name("a1").SimpleReserveQuota("a", "default", now).Obj(),
+			},
+			preemptorWl: unitWl.Clone().Name("a-incoming").Obj(),
+			preemptorCq: "a",
+			wantErrs: []*filters.FilterBuildError{
+				{
+					Filter: filters.FilterPreemptorPriorityClassSelector,
+					Reason: filters.ReasonUnsupportedOperator,
 				},
 			},
 		},
@@ -284,13 +315,14 @@ func TestPreemptionEvaluatorCandidates(t *testing.T) {
 		"rule with matching preemptor labels selector is triggered for matching workload": {
 			clusterQueues: baseCqs,
 			config: *utiltestingalpha.MakePreemptionConfig("test").
-				RuleWithPreemptorSelector(
-					"test",
-					kueuealpha.Always,
-					&metav1.LabelSelector{
+				Rules(
+					utiltestingalpha.MakePreemptionRule(
+						"test",
+						kueuealpha.Always,
+						utiltestingalpha.MakeCandidateSelector(kueuealpha.WithinCohortTree).Obj(),
+					).PreemptorSelector(&metav1.LabelSelector{
 						MatchLabels: map[string]string{"active": "true"},
-					},
-					utiltestingalpha.MakeCandidateSelector(kueuealpha.WithinCohortTree).Obj(),
+					}).Obj(),
 				).Obj(),
 			admitted: []kueue.Workload{
 				*unitWl.Clone().Name("a1").SimpleReserveQuota("a", "default", now).Obj(),
@@ -303,13 +335,14 @@ func TestPreemptionEvaluatorCandidates(t *testing.T) {
 		"rule does not apply because of not matching preemptor labels selector": {
 			clusterQueues: baseCqs,
 			config: *utiltestingalpha.MakePreemptionConfig("test").
-				RuleWithPreemptorSelector(
-					"test",
-					kueuealpha.Always,
-					&metav1.LabelSelector{
+				Rules(
+					utiltestingalpha.MakePreemptionRule(
+						"test",
+						kueuealpha.Always,
+						utiltestingalpha.MakeCandidateSelector(kueuealpha.WithinCohortTree).Obj(),
+					).PreemptorSelector(&metav1.LabelSelector{
 						MatchLabels: map[string]string{"active": "true"},
-					},
-					utiltestingalpha.MakeCandidateSelector(kueuealpha.WithinCohortTree).Obj(),
+					}).Obj(),
 				).Obj(),
 			admitted: []kueue.Workload{
 				*unitWl.Clone().Name("a1").SimpleReserveQuota("a", "default", now).Obj(),
@@ -488,6 +521,65 @@ func TestPreemptionEvaluatorCandidates(t *testing.T) {
 			preemptorCq:    "a",
 			wantCandidates: []string{"a1"},
 		},
+		"rule with matching preemptor priority class selector and candidate priorityClassSelector": {
+			clusterQueues: baseCqs,
+			config: *utiltestingalpha.MakePreemptionConfig("test").
+				Rules(
+					utiltestingalpha.MakePreemptionRule(
+						"priority-class-rule",
+						kueuealpha.Always,
+						utiltestingalpha.MakeCandidateSelector(kueuealpha.WithinClusterQueue).
+							PriorityClassSourceRef(kueuealpha.WorkloadPriorityClassGroup, kueuealpha.WorkloadPriorityClassKind).
+							PriorityClassIn("low-priority").
+							Obj(),
+					).
+						PreemptorPriorityClassSourceRef(kueuealpha.WorkloadPriorityClassGroup, kueuealpha.WorkloadPriorityClassKind).
+						PreemptorPriorityClassIn("high-priority").
+						Obj(),
+				).Obj(),
+			admitted: []kueue.Workload{
+				*unitWl.Clone().Name("a1").WorkloadPriorityClassRef("low-priority").SimpleReserveQuota("a", "default", now).Obj(),
+				*unitWl.Clone().Name("a2").WorkloadPriorityClassRef("protected-priority").SimpleReserveQuota("a", "default", now).Obj(),
+				*unitWl.Clone().Name("a3").PodPriorityClassRef("low-priority").SimpleReserveQuota("a", "default", now).Obj(),
+			},
+			preemptorWl:    unitWl.Clone().Name("a-incoming").Request(corev1.ResourceCPU, "3").WorkloadPriorityClassRef("high-priority").Obj(),
+			preemptorCq:    "a",
+			wantCandidates: []string{"a1"},
+		},
+		"rule does not apply because of excluded preemptor priority class selector": {
+			clusterQueues: baseCqs,
+			config: *utiltestingalpha.MakePreemptionConfig("test").
+				Rules(
+					utiltestingalpha.MakePreemptionRule(
+						"priority-class-rule",
+						kueuealpha.Always,
+						utiltestingalpha.MakeCandidateSelector(kueuealpha.WithinClusterQueue).Obj(),
+					).PreemptorPriorityClassNotIn("low-priority").Obj(),
+				).Obj(),
+			admitted: []kueue.Workload{
+				*unitWl.Clone().Name("a1").SimpleReserveQuota("a", "default", now).Obj(),
+			},
+			preemptorWl:    unitWl.Clone().Name("a-incoming").WorkloadPriorityClassRef("low-priority").Obj(),
+			preemptorCq:    "a",
+			wantCandidates: []string{},
+		},
+		"rule does not apply because preemptor priority class sourceRef does not match": {
+			clusterQueues: baseCqs,
+			config: *utiltestingalpha.MakePreemptionConfig("test").
+				Rules(
+					utiltestingalpha.MakePreemptionRule(
+						"priority-class-rule",
+						kueuealpha.Always,
+						utiltestingalpha.MakeCandidateSelector(kueuealpha.WithinClusterQueue).Obj(),
+					).PreemptorPriorityClassSourceRef(kueuealpha.WorkloadPriorityClassGroup, kueuealpha.WorkloadPriorityClassKind).Obj(),
+				).Obj(),
+			admitted: []kueue.Workload{
+				*unitWl.Clone().Name("a1").SimpleReserveQuota("a", "default", now).Obj(),
+			},
+			preemptorWl:    unitWl.Clone().Name("a-incoming").PodPriorityClassRef("high-priority").Obj(),
+			preemptorCq:    "a",
+			wantCandidates: []string{},
+		},
 		"NumericLabels filters candidates with numeric label constraint": {
 			clusterQueues: baseCqs,
 			config: *utiltestingalpha.MakePreemptionConfig("test").
@@ -495,7 +587,7 @@ func TestPreemptionEvaluatorCandidates(t *testing.T) {
 					utiltestingalpha.MakeCandidateSelector(kueuealpha.WithinClusterQueue).
 						NumericLabels(kueuealpha.PreemptionConfigNumericLabelConstraint{
 							Key:        "tpus",
-							Comparison: ptr.To(kueuealpha.LessThanOrEqual),
+							Comparison: new(kueuealpha.LessThanOrEqual),
 						}).Obj(),
 				).Obj(),
 			admitted: []kueue.Workload{
@@ -505,6 +597,91 @@ func TestPreemptionEvaluatorCandidates(t *testing.T) {
 			preemptorWl:    unitWl.Clone().Name("a-incoming").Label("tpus", "8").Obj(),
 			preemptorCq:    "a",
 			wantCandidates: []string{"a1"},
+		},
+		"Returns candidates which pass Execution filter": {
+			clusterQueues: baseCqs,
+			config: *utiltestingalpha.MakePreemptionConfig("test").
+				Rule("execution-constraint", kueuealpha.Always,
+					utiltestingalpha.MakeCandidateSelector(kueuealpha.WithinClusterQueue).
+						Execution(utiltestingalpha.MakeDurationConstraint().
+							MinSeconds(10).
+							Obj()).
+						Obj()).
+				Obj(),
+			admitted: []kueue.Workload{
+				*unitWl.Clone().
+					Name("a1").
+					SimpleReserveQuota("a", "default", now).
+					Condition(metav1.Condition{
+						Type:               kueue.WorkloadAdmitted,
+						Status:             metav1.ConditionTrue,
+						LastTransitionTime: metav1.NewTime(now.Add(-5 * time.Second)),
+					}).Obj(),
+				*unitWl.Clone().
+					Name("a2").
+					SimpleReserveQuota("a", "default", now).
+					Condition(metav1.Condition{
+						Type:               kueue.WorkloadAdmitted,
+						Status:             metav1.ConditionTrue,
+						LastTransitionTime: metav1.NewTime(now.Add(-15 * time.Second)),
+					}).Obj(),
+			},
+			preemptorWl:    unitWl.Clone().Obj(),
+			preemptorCq:    "a",
+			wantCandidates: []string{"a2"},
+		},
+		"Returns candidates which pass SinceCreation filter": {
+			clusterQueues: baseCqs,
+			config: *utiltestingalpha.MakePreemptionConfig("test").
+				Rule("since-creation-constraint", kueuealpha.Always,
+					utiltestingalpha.MakeCandidateSelector(kueuealpha.WithinClusterQueue).
+						SinceCreation(utiltestingalpha.MakeDurationConstraint().MinSeconds(10).Obj()).
+						Obj()).
+				Obj(),
+			admitted: []kueue.Workload{
+				*unitWl.Clone().Name("a1").
+					SimpleReserveQuota("a", "default", now).
+					Creation(now.Add(-5 * time.Second)).
+					Obj(),
+				*unitWl.Clone().
+					Name("a2").
+					SimpleReserveQuota("a", "default", now).
+					Creation(now.Add(-15 * time.Second)).
+					Obj(),
+			},
+			preemptorWl:    unitWl.Clone().Obj(),
+			preemptorCq:    "a",
+			wantCandidates: []string{"a2"},
+		},
+		"Returns candidates which pass TimeConstraints": {
+			clusterQueues: baseCqs,
+			config: *utiltestingalpha.MakePreemptionConfig("test").
+				Rule("since-creation-constraint", kueuealpha.Always,
+					utiltestingalpha.MakeCandidateSelector(kueuealpha.WithinClusterQueue).
+						Execution(utiltestingalpha.MakeDurationConstraint().MinSeconds(10).Obj()).
+						SinceCreation(utiltestingalpha.MakeDurationConstraint().MinSeconds(10).Obj()).
+						Obj()).
+				Obj(),
+			admitted: []kueue.Workload{
+				*unitWl.Clone().Name("passed-both-checks").
+					SimpleReserveQuota("a", "default", now).
+					AdmittedAt(true, now.Add(-15*time.Second)).
+					Creation(now.Add(-15 * time.Second)).
+					Obj(),
+				*unitWl.Clone().Name("failed-execution-check").
+					SimpleReserveQuota("a", "default", now).
+					AdmittedAt(true, now.Add(-5*time.Second)).
+					Creation(now.Add(-15 * time.Second)).
+					Obj(),
+				*unitWl.Clone().Name("failed-since-creation-check").
+					SimpleReserveQuota("a", "default", now).
+					AdmittedAt(true, now.Add(-15*time.Second)).
+					Creation(now.Add(-5 * time.Second)).
+					Obj(),
+			},
+			preemptorWl:    unitWl.Clone().Obj(),
+			preemptorCq:    "a",
+			wantCandidates: []string{"passed-both-checks"},
 		},
 	}
 
@@ -540,17 +717,16 @@ func TestPreemptionEvaluatorCandidates(t *testing.T) {
 				t.Fatalf("unexpected error while building snapshot: %v", err)
 			}
 
-			evaluator := NewPreemptionEvaluator(ctx, log, clock.RealClock{}, tc.config, candidatesByName)
-
 			wlInfo := workload.NewInfo(log, tc.preemptorWl)
 			wlInfo.ClusterQueue = tc.preemptorCq
+			evaluator := NewPreemptionEvaluator(ctx, log, testingclock.NewFakeClock(now), tc.config, nil, wlInfo, candidatesByName)
 
 			trigger := tc.trigger
 			if trigger == "" {
 				trigger = kueuealpha.Always
 			}
 			frsNeedPreemption := sets.New(resources.FlavorResource{Flavor: "default", Resource: corev1.ResourceCPU})
-			candidates, err := evaluator.candidatesFor(snapshot, wlInfo, frsNeedPreemption, trigger)
+			candidates, err := evaluator.candidatesFor(snapshot, frsNeedPreemption, trigger)
 			if len(tc.wantErrs) > 0 {
 				if err == nil {
 					t.Fatalf("candidatesFor() expected error, got nil")
@@ -578,6 +754,151 @@ func TestPreemptionEvaluatorCandidates(t *testing.T) {
 	}
 }
 
+func TestPreemptionEvaluatorOverlappingTASCandidates(t *testing.T) {
+	now := time.Now()
+
+	// tas-default and tas-overlap select the same nodes x1 and x2, while
+	// tas-disjoint selects the node y1.
+	topology := utiltestingapi.MakeDefaultOneLevelTopology("hostname")
+	flavors := []*kueue.ResourceFlavor{
+		utiltestingapi.MakeResourceFlavor("tas-default").TopologyName("hostname").NodeLabel("tas-node", "true").Obj(),
+		utiltestingapi.MakeResourceFlavor("tas-overlap").TopologyName("hostname").NodeLabel("tas-node", "true").Obj(),
+		utiltestingapi.MakeResourceFlavor("tas-disjoint").TopologyName("hostname").NodeLabel("tas-other", "true").Obj(),
+	}
+	makeNode := func(name, label string) *corev1.Node {
+		return testingnode.MakeNode(name).
+			Label(corev1.LabelHostname, name).
+			Label(label, "true").
+			StatusAllocatable(corev1.ResourceList{
+				corev1.ResourceCPU:    resource.MustParse("4"),
+				corev1.ResourceMemory: resource.MustParse("4Gi"),
+				corev1.ResourcePods:   resource.MustParse("10"),
+			}).
+			Ready().
+			Obj()
+	}
+	nodes := []*corev1.Node{
+		makeNode("x1", "tas-node"),
+		makeNode("x2", "tas-node"),
+		makeNode("y1", "tas-other"),
+	}
+	makeClusterQueue := func(name, flavor string) *kueue.ClusterQueue {
+		return utiltestingapi.MakeClusterQueue(name).
+			Cohort("all").
+			ResourceGroup(*utiltestingapi.MakeFlavorQuotas(flavor).
+				Resource(corev1.ResourceCPU, "10").
+				Resource(corev1.ResourceMemory, "10Gi").
+				Obj()).
+			Obj()
+	}
+	clusterQueues := []*kueue.ClusterQueue{
+		makeClusterQueue("a", "tas-default"),
+		makeClusterQueue("b", "tas-overlap"),
+		makeClusterQueue("c", "tas-disjoint"),
+	}
+	admittedWl := func(name string, cq kueue.ClusterQueueReference, flavor kueue.ResourceFlavorReference, res corev1.ResourceName, qty, node string) *kueue.Workload {
+		return utiltestingapi.MakeWorkload(name, "").
+			UID(types.UID(name)).
+			PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 1).
+				RequiredTopologyRequest(corev1.LabelHostname).
+				Request(res, qty).
+				Obj()).
+			ReserveQuotaAt(utiltestingapi.MakeAdmission(cq).
+				PodSets(utiltestingapi.MakePodSetAssignment(kueue.DefaultPodSetName).
+					Assignment(res, flavor, qty).
+					TopologyAssignment(utiltestingapi.MakeTopologyAssignment([]string{corev1.LabelHostname}).
+						Domain(utiltestingapi.MakeTopologyDomainAssignment([]string{node}, 1).Obj()).
+						Obj()).
+					Obj()).
+				Obj(), now).
+			AdmittedAt(true, now).
+			Obj()
+	}
+	// The workload using memory only doesn't use the flavor resource needing
+	// preemption, but still holds capacity on the nodes of its flavor.
+	admitted := []*kueue.Workload{
+		admittedWl("a1", "a", "tas-default", corev1.ResourceCPU, "1", "x2"),
+		admittedWl("a-mem", "a", "tas-default", corev1.ResourceMemory, "1Gi", "x1"),
+		admittedWl("b1", "b", "tas-overlap", corev1.ResourceCPU, "1", "x1"),
+		admittedWl("c1", "c", "tas-disjoint", corev1.ResourceCPU, "1", "y1"),
+	}
+
+	tests := map[string]struct {
+		wantCandidates []string
+	}{
+		"workloads on the nodes of the flavor are selected, whatever flavor and resource they use": {
+			wantCandidates: []string{"a-mem", "a1", "b1"},
+		},
+	}
+
+	for name, tc := range tests {
+		t.Run(name, func(t *testing.T) {
+			features.SetFeatureGatesDuringTest(t, map[featuregate.Feature]bool{
+				features.ConfigurablePreemptions: true,
+			})
+			ctx, log := utiltesting.ContextWithLog(t)
+			cqCache := schdcache.New(utiltesting.NewFakeClient())
+			for _, cq := range clusterQueues {
+				if err := cqCache.AddClusterQueue(ctx, cq.DeepCopy()); err != nil {
+					t.Fatalf("Couldn't add ClusterQueue to cache: %v", err)
+				}
+			}
+			for _, rf := range flavors {
+				cqCache.AddOrUpdateResourceFlavor(log, rf.DeepCopy())
+			}
+			cqCache.AddOrUpdateTopology(log, topology.DeepCopy())
+			for _, wl := range admitted {
+				cqCache.AddOrUpdateWorkload(ctx, log, wl.DeepCopy())
+			}
+			for _, n := range nodes {
+				cqCache.TASCache().SyncNode(n.DeepCopy())
+			}
+			snapshot, err := cqCache.Snapshot(ctx)
+			if err != nil {
+				t.Fatalf("unexpected error while building snapshot: %v", err)
+			}
+
+			preemptor := workload.NewInfo(log, utiltestingapi.MakeWorkload("a-incoming", "").
+				PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 1).
+					RequiredTopologyRequest(corev1.LabelHostname).
+					Request(corev1.ResourceCPU, "1").
+					Obj()).
+				Obj())
+			preemptor.ClusterQueue = "a"
+
+			frsNeedPreemption := sets.New(resources.FlavorResource{Flavor: "tas-default", Resource: corev1.ResourceCPU})
+
+			// The trigger only defines when the rule applies, so any trigger
+			// selects the same candidates.
+			triggers := []kueuealpha.PreemptionConfigActivationTrigger{
+				kueuealpha.Always,
+				kueuealpha.InsufficientQuota,
+				kueuealpha.QuotaFeasibleAndInsufficientTopology,
+			}
+			for _, trigger := range triggers {
+				config := *utiltestingalpha.MakePreemptionConfig("test").
+					Rule("test", trigger,
+						utiltestingalpha.MakeCandidateSelector(kueuealpha.AnyClusterQueue).Obj(),
+					).Obj()
+				evaluator := NewPreemptionEvaluator(ctx, log, testingclock.NewFakeClock(now), config, nil, preemptor, candidatesByName)
+
+				candidates, err := evaluator.candidatesFor(snapshot, frsNeedPreemption, trigger)
+				if err != nil {
+					t.Fatalf("candidatesFor() unexpected error: %v", err)
+				}
+
+				// Candidates are not ordered, so compare them as sorted lists.
+				gotCandidates := slices.Sorted(slices.Values(utilslices.Map(candidates, func(candidate **configurableCandidate) string {
+					return (*candidate).WlInfo.Obj.Name
+				})))
+				if diff := cmp.Diff(tc.wantCandidates, gotCandidates, cmpopts.EquateEmpty()); diff != "" {
+					t.Errorf("Selected candidates (-want,+got) for trigger %s:\n%s", trigger, diff)
+				}
+			}
+		})
+	}
+}
+
 func TestPreemptionEvaluatorSelectorIndexes(t *testing.T) {
 	const configName = "test-config"
 
@@ -597,7 +918,7 @@ func TestPreemptionEvaluatorSelectorIndexes(t *testing.T) {
 	}
 
 	unitWl := *utiltestingapi.MakeWorkload("unit", "").Request(corev1.ResourceCPU, "1")
-	candidate := func(name string, indexes map[string][]int) *configurableCandidate {
+	candidate := func(name string, indexes map[policy.PreemptionConfigRuleReference][]int) *configurableCandidate {
 		return &configurableCandidate{
 			WlInfo:                    wlInfoWithName(name),
 			ConfigName:                configName,
@@ -628,8 +949,8 @@ func TestPreemptionEvaluatorSelectorIndexes(t *testing.T) {
 			preemptorWl: unitWl.Clone().Name("a-incoming").Obj(),
 			preemptorCq: "a",
 			wantCandidates: []*configurableCandidate{
-				candidate("a1", map[string][]int{"test": {0}}),
-				candidate("a2", map[string][]int{"test": {0}}),
+				candidate("a1", map[policy.PreemptionConfigRuleReference][]int{"test": {0}}),
+				candidate("a2", map[policy.PreemptionConfigRuleReference][]int{"test": {0}}),
 			},
 		},
 		"Candidate match multiple rules": {
@@ -648,8 +969,8 @@ func TestPreemptionEvaluatorSelectorIndexes(t *testing.T) {
 			preemptorWl: unitWl.Clone().Name("a-incoming").Obj(),
 			preemptorCq: "a",
 			wantCandidates: []*configurableCandidate{
-				candidate("a1", map[string][]int{"test1": {0}, "test2": {0}}),
-				candidate("a2", map[string][]int{"test1": {0}, "test2": {0}}),
+				candidate("a1", map[policy.PreemptionConfigRuleReference][]int{"test1": {0}, "test2": {0}}),
+				candidate("a2", map[policy.PreemptionConfigRuleReference][]int{"test1": {0}, "test2": {0}}),
 			},
 		},
 		"Candidate match multiple rules related to the trigger": {
@@ -672,8 +993,8 @@ func TestPreemptionEvaluatorSelectorIndexes(t *testing.T) {
 			preemptorCq: "a",
 			trigger:     kueuealpha.InsufficientQuota,
 			wantCandidates: []*configurableCandidate{
-				candidate("a1", map[string][]int{"test2": {0}, "test3": {0}}),
-				candidate("a2", map[string][]int{"test2": {0}, "test3": {0}}),
+				candidate("a1", map[policy.PreemptionConfigRuleReference][]int{"test2": {0}, "test3": {0}}),
+				candidate("a2", map[policy.PreemptionConfigRuleReference][]int{"test2": {0}, "test3": {0}}),
 			},
 		},
 		"Candidates match multiple selectors": {
@@ -690,8 +1011,8 @@ func TestPreemptionEvaluatorSelectorIndexes(t *testing.T) {
 			preemptorWl: unitWl.Clone().Name("a-incoming").Obj(),
 			preemptorCq: "a",
 			wantCandidates: []*configurableCandidate{
-				candidate("a1", map[string][]int{"test": {0, 1}}),
-				candidate("a2", map[string][]int{"test": {0, 1}}),
+				candidate("a1", map[policy.PreemptionConfigRuleReference][]int{"test": {0, 1}}),
+				candidate("a2", map[policy.PreemptionConfigRuleReference][]int{"test": {0, 1}}),
 			},
 		},
 		"Candidate matches only the second selector": {
@@ -711,7 +1032,7 @@ func TestPreemptionEvaluatorSelectorIndexes(t *testing.T) {
 			preemptorWl: unitWl.Clone().Name("a-incoming").Obj(),
 			preemptorCq: "a",
 			wantCandidates: []*configurableCandidate{
-				candidate("a1", map[string][]int{"test": {1}}),
+				candidate("a1", map[policy.PreemptionConfigRuleReference][]int{"test": {1}}),
 			},
 		},
 	}
@@ -742,10 +1063,9 @@ func TestPreemptionEvaluatorSelectorIndexes(t *testing.T) {
 				t.Fatalf("unexpected error while building snapshot: %v", err)
 			}
 
-			evaluator := NewPreemptionEvaluator(ctx, log, clock.RealClock{}, tc.config, candidatesByName)
-
 			wlInfo := workload.NewInfo(log, tc.preemptorWl)
 			wlInfo.ClusterQueue = tc.preemptorCq
+			evaluator := NewPreemptionEvaluator(ctx, log, testingclock.NewFakeClock(now), tc.config, nil, wlInfo, candidatesByName)
 
 			trigger := tc.trigger
 			if trigger == "" {
@@ -753,7 +1073,7 @@ func TestPreemptionEvaluatorSelectorIndexes(t *testing.T) {
 			}
 
 			frsNeedPreemption := sets.New(resources.FlavorResource{Flavor: "default", Resource: corev1.ResourceCPU})
-			candidates, err := evaluator.candidatesFor(snapshot, wlInfo, frsNeedPreemption, trigger)
+			candidates, err := evaluator.candidatesFor(snapshot, frsNeedPreemption, trigger)
 			if err != nil {
 				t.Errorf("candidatesFor() error: %v", err)
 				return
@@ -791,7 +1111,7 @@ func TestPreemptionEvaluatorFindCandidates(t *testing.T) {
 	lowerTierSelector := utiltestingalpha.MakeCandidateSelector(kueuealpha.WithinClusterQueue).
 		NumericLabels(kueuealpha.PreemptionConfigNumericLabelConstraint{
 			Key:        "preemption-tier",
-			Comparison: ptr.To(kueuealpha.LessThan),
+			Comparison: new(kueuealpha.LessThan),
 		}).Obj()
 	// multiTriggerConfig allows preempting the workloads of a lower tier unconditionally,
 	// and the remaining workloads of the ClusterQueue only while the quota is insufficient.
@@ -949,21 +1269,21 @@ func TestPreemptionEvaluatorFindCandidates(t *testing.T) {
 				t.Fatalf("unexpected error while building snapshot: %v", err)
 			}
 
-			var evaluator *PreemptionEvaluator
-			if tc.config != nil {
-				evaluator = NewPreemptionEvaluator(ctx, log, clock.RealClock{}, *tc.config, candidatesByName)
-			}
 			preemptor := workload.NewInfo(log, tc.preemptor)
 			preemptor.ClusterQueue = "a"
+			var evaluator *PreemptionEvaluator
+			if tc.config != nil {
+				evaluator = NewPreemptionEvaluator(ctx, log, testingclock.NewFakeClock(now), *tc.config, nil, preemptor, candidatesByName)
+			}
 			requestedCPU := preemptor.TotalRequests[0].Requests.ResourceValue(corev1.ResourceCPU)
 			quotaFits := func() bool {
-				return snapshot.ClusterQueue("a").Available(fr).CmpInt64(requestedCPU) >= 0
+				return snapshot.ClusterQueue("a").Available(fr).Cmp(requestedCPU) >= 0
 			}
 
 			// When
 			// The yield interrupts FindCandidates once the preemptor fits.
 			var gotTargets []string
-			gotInterrupted := evaluator.FindCandidates(snapshot, preemptor, sets.New(fr), quotaFits, func(target *common.Target) bool {
+			gotInterrupted := evaluator.FindCandidates(snapshot, sets.New(fr), quotaFits, func(target *policy.Target) bool {
 				gotTargets = append(gotTargets, string(workload.Key(target.WorkloadInfo.Obj)))
 				return tc.neverFits || !quotaFits()
 			})
@@ -974,6 +1294,290 @@ func TestPreemptionEvaluatorFindCandidates(t *testing.T) {
 			}
 			if diff := cmp.Diff(tc.wantTargets, gotTargets, cmpopts.EquateEmpty()); diff != "" {
 				t.Errorf("FindCandidates() targets (-want,+got):\n%s", diff)
+			}
+		})
+	}
+}
+
+// fakeTimeFilter blocks the listed workloads until the given time, or forever when nil.
+type fakeTimeFilter struct {
+	blockedUntil map[string]*time.Time
+}
+
+func (f fakeTimeFilter) Matches(wl *workload.Info) (*time.Time, bool) {
+	retryAt, blocked := f.blockedUntil[wl.Obj.Name]
+	return retryAt, !blocked
+}
+
+func TestPreemptionEvaluatorRetryAt(t *testing.T) {
+	now := time.Date(2026, time.January, 1, 0, 0, 0, 0, time.UTC)
+	tVeryEarly := now.Add(5 * time.Second)
+	tEarly := now.Add(15 * time.Second)
+	tLate := now.Add(40 * time.Second)
+
+	frCPU := resources.FlavorResource{Flavor: "default", Resource: corev1.ResourceCPU}
+	frTASCPU := resources.FlavorResource{Flavor: "tas-default", Resource: corev1.ResourceCPU}
+	anyCQ := utiltestingalpha.MakeCandidateSelector(kueuealpha.AnyClusterQueue).Obj()
+	preemptibleOnly := utiltestingalpha.MakeCandidateSelector(kueuealpha.AnyClusterQueue).
+		LabelSelector(&metav1.LabelSelector{MatchLabels: map[string]string{"preemptible": "true"}}).
+		Obj()
+	unitWl := *utiltestingapi.MakeWorkload("unit", "").Request(corev1.ResourceCPU, "1")
+	tasMemWl := utiltestingapi.MakeWorkload("tas-mem", "").
+		PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 1).
+			RequiredTopologyRequest(corev1.LabelHostname).
+			Request(corev1.ResourceMemory, "1Gi").
+			Obj()).
+		ReserveQuotaAt(utiltestingapi.MakeAdmission("a").
+			PodSets(utiltestingapi.MakePodSetAssignment(kueue.DefaultPodSetName).
+				Assignment(corev1.ResourceMemory, "tas-default", "1Gi").
+				TopologyAssignment(utiltestingapi.MakeTopologyAssignment([]string{corev1.LabelHostname}).
+					Domain(utiltestingapi.MakeTopologyDomainAssignment([]string{"x1"}, 1).Obj()).
+					Obj()).
+				Obj()).
+			Obj(), now).
+		AdmittedAt(true, now).
+		Obj()
+	blockedUntil := func(untilByName map[string]*time.Time) []filters.WorkloadTimeFilter {
+		return []filters.WorkloadTimeFilter{fakeTimeFilter{blockedUntil: untilByName}}
+	}
+
+	cases := map[string]struct {
+		config *kueuealpha.PreemptionConfig // Nil leaves the evaluator nil.
+		// timeFilters are added to the selectors of the config, in rule and selector order.
+		timeFilters           [][]filters.WorkloadTimeFilter
+		admitted              []kueue.Workload
+		flavorsNeedPreemption sets.Set[resources.FlavorResource] // Defaults to frCPU.
+		wantCandidates        []string
+		wantRetryAt           *time.Time
+	}{
+		"nil evaluator does not record retryAt": {},
+		"evaluator without rules does not record retryAt": {
+			config: utiltestingalpha.MakePreemptionConfig("test").Obj(),
+			admitted: []kueue.Workload{
+				*unitWl.Clone().Name("a1").SimpleReserveQuota("a", "default", now).Obj(),
+			},
+		},
+		"workload in ClusterQueue out of scope does not record retryAt": {
+			config: utiltestingalpha.MakePreemptionConfig("test").
+				Rule("rule", kueuealpha.Always, utiltestingalpha.MakeCandidateSelector(kueuealpha.WithinClusterQueue).Obj()).
+				Obj(),
+			timeFilters: [][]filters.WorkloadTimeFilter{blockedUntil(map[string]*time.Time{"b1": &tEarly})},
+			admitted: []kueue.Workload{
+				*unitWl.Clone().Name("b1").SimpleReserveQuota("b", "default", now).Obj(),
+			},
+		},
+		"workload not matching labels does not record retryAt": {
+			config:      utiltestingalpha.MakePreemptionConfig("test").Rule("rule", kueuealpha.Always, preemptibleOnly).Obj(),
+			timeFilters: [][]filters.WorkloadTimeFilter{blockedUntil(map[string]*time.Time{"a1": &tEarly})},
+			admitted: []kueue.Workload{
+				*unitWl.Clone().Name("a1").SimpleReserveQuota("a", "default", now).Obj(),
+			},
+		},
+		"workload not using needed flavor quota or TAS nodes does not record retryAt": {
+			config:      utiltestingalpha.MakePreemptionConfig("test").Rule("rule", kueuealpha.Always, anyCQ).Obj(),
+			timeFilters: [][]filters.WorkloadTimeFilter{blockedUntil(map[string]*time.Time{"other-flavor": &tEarly, "mem-only": &tEarly})},
+			admitted: []kueue.Workload{
+				*unitWl.Clone().Name("other-flavor").SimpleReserveQuota("a", "other", now).Obj(),
+				*utiltestingapi.MakeWorkload("mem-only", "").Request(corev1.ResourceMemory, "1Gi").SimpleReserveQuota("a", "default", now).Obj(),
+			},
+		},
+		"workload holding TAS node of needed flavor records retryAt without using its quota": {
+			config:                utiltestingalpha.MakePreemptionConfig("test").Rule("rule", kueuealpha.Always, anyCQ).Obj(),
+			timeFilters:           [][]filters.WorkloadTimeFilter{blockedUntil(map[string]*time.Time{"tas-mem": &tEarly})},
+			admitted:              []kueue.Workload{*tasMemWl},
+			flavorsNeedPreemption: sets.New(frTASCPU),
+			wantRetryAt:           &tEarly,
+		},
+		"workload never matching one time filter does not record retryAt": {
+			config: utiltestingalpha.MakePreemptionConfig("test").Rule("rule", kueuealpha.Always, anyCQ).Obj(),
+			timeFilters: [][]filters.WorkloadTimeFilter{{
+				fakeTimeFilter{blockedUntil: map[string]*time.Time{"a1": &tEarly}},
+				fakeTimeFilter{blockedUntil: map[string]*time.Time{"a1": nil}},
+			}},
+			admitted: []kueue.Workload{
+				*unitWl.Clone().Name("a1").SimpleReserveQuota("a", "default", now).Obj(),
+			},
+		},
+		"workload failing several time filters records the latest retryAt": {
+			config: utiltestingalpha.MakePreemptionConfig("test").Rule("rule", kueuealpha.Always, anyCQ).Obj(),
+			timeFilters: [][]filters.WorkloadTimeFilter{{
+				fakeTimeFilter{},
+				fakeTimeFilter{blockedUntil: map[string]*time.Time{"a1": &tEarly}},
+				fakeTimeFilter{blockedUntil: map[string]*time.Time{"a1": &tLate}},
+				fakeTimeFilter{blockedUntil: map[string]*time.Time{"a1": &tVeryEarly}},
+			}},
+			admitted: []kueue.Workload{
+				*unitWl.Clone().Name("a1").SimpleReserveQuota("a", "default", now).Obj(),
+			},
+			wantRetryAt: &tLate,
+		},
+		"workloads not selected by any selector record the earliest retryAt": {
+			config: utiltestingalpha.MakePreemptionConfig("test").Rule("rule", kueuealpha.Always, anyCQ, anyCQ, anyCQ).Obj(),
+			timeFilters: [][]filters.WorkloadTimeFilter{
+				blockedUntil(map[string]*time.Time{"a1": &tLate, "a2": nil}),
+				blockedUntil(map[string]*time.Time{"a1": &tEarly, "a2": &tLate}),
+				blockedUntil(map[string]*time.Time{"a1": nil, "a2": nil}),
+			},
+			admitted: []kueue.Workload{
+				*unitWl.Clone().Name("a1").SimpleReserveQuota("a", "default", now).Obj(),
+				*unitWl.Clone().Name("a2").SimpleReserveQuota("a", "default", now).Obj(),
+			},
+			wantRetryAt: &tEarly,
+		},
+		"workload selected by one selector of a rule does not record retryAt of another selector of the rule, even when a later rule skips it": {
+			config: utiltestingalpha.MakePreemptionConfig("test").
+				Rule("rule", kueuealpha.Always,
+					anyCQ,
+					utiltestingalpha.MakeCandidateSelector(kueuealpha.WithinLocalQueue).Obj(),
+				).
+				Rule("skipping-rule", kueuealpha.Always, preemptibleOnly).
+				Obj(),
+			timeFilters: [][]filters.WorkloadTimeFilter{
+				blockedUntil(map[string]*time.Time{"a1": &tEarly, "a2": &tLate}),
+			},
+			admitted: []kueue.Workload{
+				*unitWl.Clone().Name("a1").Queue("lq").SimpleReserveQuota("a", "default", now).Obj(),
+				*unitWl.Clone().Name("a2").Queue("other-lq").SimpleReserveQuota("a", "default", now).Obj(),
+			},
+			wantCandidates: []string{"a1"},
+			wantRetryAt:    &tLate,
+		},
+		"workload selected by one rule records retryAt of another rule": {
+			config: utiltestingalpha.MakePreemptionConfig("test").
+				Rule("selecting-rule", kueuealpha.Always, anyCQ).
+				Rule("blocking-rule", kueuealpha.Always, anyCQ).
+				Obj(),
+			timeFilters: [][]filters.WorkloadTimeFilter{
+				nil,
+				blockedUntil(map[string]*time.Time{"a1": &tEarly}),
+			},
+			admitted: []kueue.Workload{
+				*unitWl.Clone().Name("a1").SimpleReserveQuota("a", "default", now).Obj(),
+			},
+			wantCandidates: []string{"a1"},
+			wantRetryAt:    &tEarly,
+		},
+		"blocked workloads do not prevent selecting the other workloads of their ClusterQueue": {
+			config: utiltestingalpha.MakePreemptionConfig("test").Rule("rule", kueuealpha.Always, anyCQ).Obj(),
+			timeFilters: [][]filters.WorkloadTimeFilter{blockedUntil(map[string]*time.Time{
+				"a-blocked-late":  &tLate,
+				"b-blocked-early": &tEarly,
+			})},
+			admitted: []kueue.Workload{
+				*unitWl.Clone().Name("a-blocked-late").SimpleReserveQuota("a", "default", now).Obj(),
+				*unitWl.Clone().Name("a-ready").SimpleReserveQuota("a", "default", now).Obj(),
+				*unitWl.Clone().Name("b-blocked-early").SimpleReserveQuota("b", "default", now).Obj(),
+				*unitWl.Clone().Name("b-ready").SimpleReserveQuota("b", "default", now).Obj(),
+			},
+			wantCandidates: []string{"a-ready", "b-ready"},
+			wantRetryAt:    &tEarly,
+		},
+		"workload blocked by rules of several triggers records the earliest retryAt": {
+			config: utiltestingalpha.MakePreemptionConfig("test").
+				Rule("always", kueuealpha.Always, anyCQ).
+				Rule("insufficient-quota", kueuealpha.InsufficientQuota, anyCQ).
+				Obj(),
+			timeFilters: [][]filters.WorkloadTimeFilter{
+				blockedUntil(map[string]*time.Time{"a1": &tEarly}),
+				blockedUntil(map[string]*time.Time{"a1": &tLate}),
+			},
+			admitted: []kueue.Workload{
+				*unitWl.Clone().Name("a1").SimpleReserveQuota("a", "default", now).Obj(),
+			},
+			wantRetryAt: &tEarly,
+		},
+		"invalid rule discards retryAt of the other rules of its trigger": {
+			config: utiltestingalpha.MakePreemptionConfig("test").
+				Rule("rule", kueuealpha.Always, anyCQ).
+				Rule("invalid", kueuealpha.Always, utiltestingalpha.MakeCandidateSelector(kueuealpha.AnyClusterQueue).
+					LabelSelector(&metav1.LabelSelector{MatchExpressions: []metav1.LabelSelectorRequirement{{Key: "test", Operator: "invalid"}}}).
+					Obj()).
+				Obj(),
+			timeFilters: [][]filters.WorkloadTimeFilter{blockedUntil(map[string]*time.Time{"a1": &tEarly})},
+			admitted: []kueue.Workload{
+				*unitWl.Clone().Name("a1").SimpleReserveQuota("a", "default", now).Obj(),
+			},
+		},
+	}
+
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			features.SetFeatureGateDuringTest(t, features.ConfigurablePreemptions, true)
+			ctx, log := utiltesting.ContextWithLog(t)
+
+			cqCache := schdcache.New(utiltesting.NewFakeClient())
+			for _, cqName := range []string{"a", "b"} {
+				cq := utiltestingapi.MakeClusterQueue(cqName).
+					ResourceGroup(
+						*utiltestingapi.MakeFlavorQuotas("default").
+							Resource(corev1.ResourceCPU, "3").
+							Resource(corev1.ResourceMemory, "3Gi").Obj(),
+						*utiltestingapi.MakeFlavorQuotas("other").
+							Resource(corev1.ResourceCPU, "3").
+							Resource(corev1.ResourceMemory, "3Gi").Obj(),
+						*utiltestingapi.MakeFlavorQuotas("tas-default").
+							Resource(corev1.ResourceCPU, "3").
+							Resource(corev1.ResourceMemory, "3Gi").Obj(),
+					).Obj()
+				if err := cqCache.AddClusterQueue(ctx, cq); err != nil {
+					t.Fatalf("Couldn't add ClusterQueue %s to cache: %v", cqName, err)
+				}
+			}
+			cqCache.AddOrUpdateResourceFlavor(log, utiltestingapi.MakeResourceFlavor("default").Obj())
+			cqCache.AddOrUpdateResourceFlavor(log, utiltestingapi.MakeResourceFlavor("other").Obj())
+			cqCache.AddOrUpdateResourceFlavor(log, utiltestingapi.MakeResourceFlavor("tas-default").TopologyName("hostname").NodeLabel("tas-node", "true").Obj())
+			cqCache.AddOrUpdateTopology(log, utiltestingapi.MakeDefaultOneLevelTopology("hostname"))
+			cqCache.TASCache().SyncNode(testingnode.MakeNode("x1").
+				Label(corev1.LabelHostname, "x1").
+				Label("tas-node", "true").
+				StatusAllocatable(corev1.ResourceList{
+					corev1.ResourceCPU:    resource.MustParse("4"),
+					corev1.ResourceMemory: resource.MustParse("4Gi"),
+					corev1.ResourcePods:   resource.MustParse("10"),
+				}).
+				Ready().
+				Obj())
+			for i := range tc.admitted {
+				tc.admitted[i].UID = types.UID(tc.admitted[i].Name)
+				cqCache.AddOrUpdateWorkload(ctx, log, &tc.admitted[i])
+			}
+
+			snapshot, err := cqCache.Snapshot(ctx)
+			if err != nil {
+				t.Fatalf("unexpected error while building snapshot: %v", err)
+			}
+
+			var evaluator *PreemptionEvaluator
+			if tc.config != nil {
+				preemptor := workload.NewInfo(log, unitWl.Clone().Name("a-incoming").Queue("lq").Obj())
+				preemptor.ClusterQueue = "a"
+				evaluator = NewPreemptionEvaluator(ctx, log, testingclock.NewFakeClock(now), *tc.config, nil, preemptor, candidatesByName)
+				// TODO(#17600): Set the time filters through the config once NewCandidateFilters builds them.
+				built := 0
+				evaluator.newCandidateFilters = func(log logr.Logger, now time.Time, selector *kueuealpha.PreemptionConfigPreemptionCandidateSelector, preemptor *workload.Info, snapshot *schdcache.Snapshot) (filters.CandidateFilters, []*filters.FilterBuildError) {
+					filter, errs := filters.NewCandidateFilters(log, now, selector, preemptor, snapshot)
+					if built < len(tc.timeFilters) {
+						filter.WLTimeFilters = tc.timeFilters[built]
+					}
+					built++
+					return filter, errs
+				}
+			}
+
+			flavorsNeedPreemption := tc.flavorsNeedPreemption
+			if flavorsNeedPreemption == nil {
+				flavorsNeedPreemption = sets.New(frCPU)
+			}
+			var gotCandidates []string
+			evaluator.FindCandidates(snapshot, flavorsNeedPreemption, func() bool { return false }, func(target *policy.Target) bool {
+				gotCandidates = append(gotCandidates, target.WorkloadInfo.Obj.Name)
+				return true
+			})
+			if diff := cmp.Diff(tc.wantCandidates, gotCandidates, cmpopts.EquateEmpty()); diff != "" {
+				t.Errorf("FindCandidates() candidates (-want,+got):\n%s", diff)
+			}
+			if diff := cmp.Diff(tc.wantRetryAt, evaluator.RetryAt()); diff != "" {
+				t.Errorf("RetryAt() (-want,+got):\n%s", diff)
 			}
 		})
 	}

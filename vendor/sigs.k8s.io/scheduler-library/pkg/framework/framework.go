@@ -44,8 +44,8 @@ func DiscardRecorderFactory(string) events.EventRecorderLogger {
 }
 
 // ApplySimulationNeutralizers sets no-op implementations of APICacher, PodNominator,
-// and PodActivator on each framework in the profile map so that simulations run purely
-// in-memory without contacting the API server.
+// and PodActivator on each framework in the profile map so that
+// simulations run purely in-memory without contacting the API server.
 func ApplySimulationNeutralizers(profiles *upstreamsync.ProfileMap) {
 	if profiles == nil {
 		return

@@ -50,12 +50,14 @@ When a Pod references a `ResourceClaimTemplate`, Kueue reads the
 `deviceClassName` from the template's `exactly` field and looks it up in
 `deviceClassMappings`. With `KueueDRAIntegrationPrioritizedList` enabled it
 reads a request's `firstAvailable` alternatives as well; see the limitations
-below for what that charges. This mapping tells Kueue which logical resource
+below for what that charges. A request for an
+[excluded DeviceClass](#excluded-deviceclasses) is skipped instead. This mapping tells Kueue which logical resource
 name to charge quota against. The number of units charged is determined by the
 `count` field in the device request (default 1).
 
 Only the `ExactCount` allocation mode is supported. The
-`All` allocation mode is not supported.
+`All` allocation mode is not supported, except for an
+[excluded DeviceClass](#excluded-deviceclasses).
 
 For setup instructions, see
 [Set Up Dynamic Resource Allocation](/docs/tasks/manage/setup_dra).
@@ -95,6 +97,65 @@ The two paths are independent:
 Do not configure the same `DeviceClass` in both paths for the same workload.
 If overlap occurs, Kueue merges the resources using the `deviceClassMappings`
 logical name as the quota key, which may result in incorrect quota accounting.
+
+## Excluded DeviceClasses
+
+{{< feature-state state="alpha" for_version="v0.21" >}}
+
+Some Pods take companion devices next to their accelerators, such as every RDMA
+NIC on a node with `allocationMode: All`, while the accelerators are charged
+another way, for example as `nvidia.com/gpu`. List the companion `DeviceClass`
+names in `excludeDeviceClassNames` and Kueue skips them:
+
+- Kueue charges no quota for a request on a listed class, whatever its
+  allocation mode.
+- Kueue does not reject the request for `allocationMode: All` or for a missing
+  mapping.
+- A listed class must still exist. While it is missing, Kueue does not admit
+  the Workload, as for any other class.
+- Kueue skips the `ResourceSlice` CEL check for the request, but still compiles
+  its CEL selectors.
+- Kueue skips a `firstAvailable` request when every alternative names a listed
+  class. A request that mixes listed and other classes is rejected.
+- Kueue charges no quota for an extended resource backed by a listed class
+  either, while `KueueDRAIntegrationExtendedResource` is enabled. Only the
+  containers' requests drop out. A Pod overhead under that name, or the output
+  of a resource transformation that reads it, is still charged, as for a mapped
+  class. Kueue decides this per resource name, so it also applies on nodes where
+  a device plugin advertises that name.
+
+List only devices that need no quota. A GPU class listed by mistake escapes
+quota. Check a class's `extendedResourceName` before you list it. If the class
+backs an extended resource, containers' requests for that name go uncharged on
+every node. A listed class must not appear in `deviceClassMappings`.
+
+This requires the `KueueDRAExcludeDeviceClasses` feature gate, which is alpha
+and off by default. Do not use it in production yet.
+
+With [Topology-Aware Scheduling with DRA](#topology-aware-scheduling-with-dra),
+the per-node check still simulates the claims on listed classes. So TAS picks
+nodes with those devices free. A request with `allocationMode: All` takes every
+matching device on the node, so TAS places no more such Pods on a node than its
+devices can take. This does not hold in two cases:
+
+- The topology does not have `kubernetes.io/hostname` as its lowest level. Kueue
+  then does not know the node of an admitted workload's Pods, so another workload
+  can be placed on that node until those Pods are bound.
+- The ClusterQueue uses the scheduler library's assignment planner, which the
+  `SchedulerLibraryDeepIntegration` feature gate allows. The check does not run.
+
+In those cases, make a Pod with such a request fill its node, for example with a
+CPU or memory request.
+
+With [MultiKueue](#multikueue), the manager and the workers need the same
+list, because the manager charges quota too. If the manager lists a class that
+a worker does not, that worker can reject its copy. The manager's admission
+check then stays Pending without a reason, unless another worker admits the
+Workload. For extended resources, the listed DeviceClass must also exist on the
+manager.
+
+For setup instructions, see
+[Exclude DeviceClasses from quota](/docs/tasks/manage/setup_dra/#exclude-deviceclasses-from-quota).
 
 ## Quota accounting
 
@@ -164,11 +225,13 @@ its devices:
    `DeviceClass` for an extended resource. For every node that the flavor and the Pod's
    other scheduling constraints allow, Kueue tries to allocate these claims, using the
    same allocator as the kube-scheduler.
-3. Nodes where the allocation fails are dropped, and TAS places the Pods on the
-   remaining nodes. For an extended resource, the check replaces TAS's lookup in node
+3. Nodes where the allocation fails are dropped. On the remaining nodes, Kueue counts
+   how many of the PodSet's Pods the devices can take, and TAS places no more Pods on a
+   node than that count. For an extended resource, the check replaces TAS's lookup in node
    allocatable, except on nodes that advertise the resource through a device plugin.
-   This works for any topology, including one whose lowest level is not
-   `kubernetes.io/hostname`.
+   TAS applies this count with any topology, including one whose lowest level is not
+   `kubernetes.io/hostname`. The cases above, where it does not hold for an admitted
+   workload, still apply.
 4. When no node is left, the workload stays pending, and its `QuotaReserved`
    condition message counts the nodes rejected for devices as `draNoFit`:
 
@@ -178,6 +241,22 @@ its devices:
 
 5. Kueue checks the workload again when a `ResourceSlice` or `DeviceClass` changes,
    or when a `ResourceClaim` releases its devices.
+
+Kueue treats a device as taken when an allocated `ResourceClaim` holds it, when an
+earlier PodSet group of the same workload takes it, when an admitted workload's Pod will
+get it but the kube-scheduler has not bound the Pod yet, and when a workload admitted
+earlier in the same scheduling cycle takes it. The last two need a topology whose lowest
+level is `kubernetes.io/hostname`, because otherwise Kueue does not know the node of each
+Pod. When Kueue evaluates preemption, the devices of the workloads it would preempt count
+as free. This does not hold for every job type, see
+[Limitations of the check](#limitations-of-the-check). A workload that preemption only
+shrinks keeps all its devices. When the
+preempted Pods hold allocated `ResourceClaims`, the preempting workload is admitted after
+the `ResourceClaim` controller deallocates them. When they hold none yet, it can be
+admitted once the preempted workloads are evicted. Keep the `TASResidualPodAccounting`
+feature gate enabled, as it is by default. With it disabled, Kueue does not wait for the
+`ResourceClaim` controller to deallocate them, and it can preempt more workloads than it
+needs.
 
 ### When the check runs
 
@@ -239,11 +318,10 @@ does for node taints. To requeue such workloads, enable
 
 ### Limitations of the check
 
-- **One Pod per node**: the check asks whether a node can serve one Pod of the
-  PodSet, not how many. Kueue can place more Pods on a node than it has devices
-  for, and the Pods that do not get a device stay `Pending`.
-- **No release on preemption**: devices held by workloads that Kueue would preempt
-  are not freed in the check, so preemption cannot make a workload fit on devices.
+- **Preempting a workload whose Pods have another owner frees no devices**: Kueue frees the
+  devices of a preempted workload only when its Pods and the workload have the same owner.
+  For example, a child Job or a RayCluster owns the Pods of a JobSet, a TrainJob or a
+  RayJob. So a preemptor that needs their devices stays pending.
 - **Kubernetes DRA feature gates are read from the Kueue process**: the check follows
   the gates of the Kubernetes version Kueue is built with, Kubernetes 1.37 for Kueue
   v0.20, not the cluster's. This matters only when objects carry the fields of a DRA
@@ -251,9 +329,16 @@ does for node taints. To requeue such workloads, enable
   disabled on the kube-scheduler but not on the kube-apiserver, or disabled after
   objects already used it. Otherwise the kube-apiserver drops the fields of a disabled
   feature, so Kueue and the kube-scheduler see the same devices.
-- **Allocation time is not bounded**: each check tries an allocation on every
-  node. A slow `DeviceClass` CEL selector makes every scheduling cycle slower,
-  rather than timing out.
+- **Allocation time is not bounded**: each check tries allocations on every node, up to
+  the PodSet's Pod count. A slow `DeviceClass` CEL selector makes every scheduling cycle
+  slower, rather than timing out.
+- **The kube-scheduler picks its own devices**: Kueue takes devices for an admitted
+  workload's Pods before they are bound, but the kube-scheduler can pick other devices on
+  that node. A later Pod that needs a device Kueue counted free then stays `Pending` until
+  that device is freed, or until `waitForPodsReady` evicts its workload.
+- **Not run by the scheduler library's planner**: with the `SchedulerLibraryDeepIntegration`
+  alpha feature gate enabled, a ClusterQueue that uses that planner places workloads
+  without the device check.
 - **Not every Kubernetes DRA feature is modeled**: some, such as
   `DRADeviceBindingConditions`, change what the kube-scheduler does but not what the
   check predicts ([full list](https://github.com/kubernetes-sigs/kueue/tree/main/keps/2941-DRA#what-the-check-does-not-decide)).
@@ -263,8 +348,7 @@ For setup instructions, see
 
 ## MultiKueue
 
-DRA workloads are supported with [MultiKueue](/docs/concepts/multikueue),
-except for `firstAvailable` requests; see the limitations below.
+DRA workloads are supported with [MultiKueue](/docs/concepts/multikueue).
 MultiKueue syncs the workload and its owning job to worker clusters, but
 `ResourceClaimTemplate` and `DeviceClass` objects are not automatically
 synced. These must be created on each worker cluster separately by the
@@ -342,7 +426,7 @@ mapping.
 
 ## Capacity-based quota for shared devices (consumable capacity)
 
-{{< feature-state state="alpha" for_version="v0.19" >}}
+{{< feature-state state="beta" for_version="v0.21" >}}
 
 Some devices allow multiple workloads to share them simultaneously using
 software-level sharing mechanisms such as GPU time-slicing or MPS. These
@@ -356,7 +440,7 @@ consumed capacity across all sharing workloads does not exceed the device's
 published capacity.
 
 This behavior is controlled by the `KueueDRAIntegrationConsumableCapacity`
-feature gate (Alpha, disabled by default in v0.19).
+feature gate, which is enabled by default since v0.21.
 
 A `DeviceClass` uses either device-count quota (no `sources`), counter-based
 quota (with `counter` sources), or capacity-based quota (with `capacity`
@@ -375,7 +459,9 @@ sources). Counter and capacity sources cannot be mixed in the same mapping.
 
 3. Kueue rounds the request per the device's `RequestPolicy` (`ValidValues`
    or `ValidRange` with `Step`) to prevent quota gaming where a small request
-   consumes more actual capacity after rounding by the kube-scheduler.
+   consumes more actual capacity after rounding by the kube-scheduler. The
+   rounded charge appears in the Workload's `status.resourceRequests` after a
+   failed admission attempt, and in `status.admission` once admitted.
 
 4. For each matched device, Kueue computes the charge independently using
    the device's own Default and policy, then takes the **maximum** across
@@ -385,14 +471,19 @@ sources). Counter and capacity sources cannot be mixed in the same mapping.
 5. The `ClusterQueue` quota is set in capacity units (e.g., `800Gi` for GPU
    memory) instead of device count.
 
+Quota is a sum across all devices, so it does not show whether a request fits
+on one device. Free capacity split across several GPUs can admit a workload
+that no single GPU can hold, and its Pods then stay Pending. To check this
+before admission, use a topology-aware flavor with the alpha
+`KueueDRADeviceFeasibility` feature gate. See
+[Topology-Aware Scheduling with DRA](#topology-aware-scheduling-with-dra).
+
 ### Prerequisites
 
 - Kubernetes 1.36 or later with the `DRAConsumableCapacity` feature gate
   enabled (beta, enabled by default in Kubernetes 1.36).
 - A DRA driver that publishes `Capacity` and `AllowMultipleAllocations` on
   devices in `ResourceSlice` objects.
-- The `KueueDRAIntegrationConsumableCapacity` feature gate enabled in Kueue
-  Configuration.
 
 For setup instructions, see
 [Set Up Dynamic Resource Allocation](/docs/tasks/manage/setup_dra/#set-up-capacity-based-quota-consumable-capacity).
@@ -406,9 +497,11 @@ The following limitations apply:
   supported and will result in inadmissible workloads.
 - **ExactCount allocation mode only**: the `All` allocation mode is not
   supported, in an `exactly` request or in an alternative of a `firstAvailable`
-  one. Kueue reads a `firstAvailable` request only when the
-  `KueueDRAIntegrationPrioritizedList` feature gate is enabled. That gate is
-  alpha and off by default; see the note below for what it covers.
+  one, except for an [excluded DeviceClass](#excluded-deviceclasses). Kueue
+  reads a `firstAvailable` request only when the
+  `KueueDRAIntegrationPrioritizedList` feature gate is enabled, or skips it
+  when every alternative names an excluded DeviceClass. That gate is beta and
+  on by default since v0.21; see the note below for what it covers.
 - **No device constraints or config**: Device `constraints` (MatchAttribute)
   and per-request `config` are not supported.
 - **No AdminAccess**: Device requests with `adminAccess: true` are not
@@ -421,8 +514,14 @@ The following limitations apply:
 - **Device taints do not change quota**: A tainted device is charged like any
   other. The per-node check can honor taints; see
   [Device taints](#device-taints).
-- **`firstAvailable` requests are charged, within limits**: This support is
-  experimental; do not enable it in production. With
+- **Preemption sees the logical resource, not the DeviceClass**: when several
+  DeviceClasses map to one logical resource, Kueue can preempt a workload whose
+  devices are of a class the preemptor cannot use. The preemptor then holds the
+  quota while its Pods wait for devices. `firstAvailable` requests whose
+  alternatives name different DeviceClasses need such a mapping, so map to one
+  logical resource only classes your users can swap, such as a full A100 and its
+  whole-card MIG slice.
+- **`firstAvailable` requests are charged, within limits**: With
   `KueueDRAIntegrationPrioritizedList` enabled, a `firstAvailable` request is
   charged once, the count every alternative asks for, which is what the
   scheduler allocates whichever alternative it picks. Every alternative of a
@@ -430,15 +529,25 @@ The following limitations apply:
   a request whose alternatives differ in count is refused, and so is an
   alternative on a mapping with a `counter` or `capacity` source. An
   alternative that sets `capacity` on the subrequest is charged its declared
-  count like any other. Without `KueueDRADeviceFeasibility`, Kueue does not
-  check that any alternative can be satisfied by the cluster, so a request
-  whose alternatives are all infeasible holds its quota until the Workload is
+  count like any other, so Pods that share one device that allows multiple
+  allocations are each charged a whole device. Capacity sources, which charge
+  the shared amount, are not supported for `firstAvailable`. When every
+  alternative has a CEL selector, Kueue keeps the Workload pending until one
+  alternative's selectors match enough devices in the cluster, as for an
+  `exactly` request, and retries the check with backoff. Beyond that, without
+  `KueueDRADeviceFeasibility`, Kueue does not check that any alternative can be
+  satisfied by the cluster, so a request whose alternatives are all infeasible
+  holds its quota until the Workload is
   evicted, for example by
   [WaitForPodsReady](/docs/tasks/manage/setup_wait_for_pods_ready/) where it is
   configured; with it, such a Workload stays pending instead. The charge lands
   on the one ResourceFlavor the PodSet is assigned, and the Pods carry that
   flavor's node labels, so keep every alternative's devices behind the same
   flavors; with a flavor per device model, only the alternative with devices on
-  the assigned flavor can run. MultiKueue does not support `firstAvailable`
-  requests: a manager and a worker may resolve different templates, and nothing
-  refuses such a Workload before dispatch yet.
+  the assigned flavor can run. With MultiKueue, a `firstAvailable` request
+  works as an `exactly` request does: every worker needs the feature gate, the
+  mapping, the ResourceClaimTemplate and every DeviceClass that an alternative
+  names, even one with no devices on that worker. A worker missing one keeps
+  its copy of the Workload inadmissible. Turn the gate on in every worker
+  before the manager: a manager that charges a `firstAvailable` Workload that
+  no worker admits holds its quota without running it.

@@ -28,6 +28,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	resourcev1 "k8s.io/api/resource/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
+	apimachineryvalidation "k8s.io/apimachinery/pkg/api/validation"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/util/validation/field"
@@ -67,6 +68,367 @@ func TestValidate(t *testing.T) {
 		featureGates map[featuregate.Feature]bool
 		wantErr      field.ErrorList
 	}{
+		"unset metrics mode without gate": {
+			cfg:          &configapi.Configuration{Integrations: defaultIntegrations, Metrics: configapi.ControllerMetrics{BindAddress: "not-an-address"}},
+			featureGates: map[featuregate.Feature]bool{features.MetricsAccessControl: false},
+		},
+		"unsafe metrics opt out without gate": {
+			cfg: &configapi.Configuration{
+				Integrations: defaultIntegrations,
+				Metrics: configapi.ControllerMetrics{
+					AccessControlMode: new(configapi.MetricsAccessControlModeNone),
+					BindAddress:       ":8443",
+				},
+			},
+			featureGates: map[featuregate.Feature]bool{features.MetricsAccessControl: false},
+			wantErr:      field.ErrorList{&field.Error{Type: field.ErrorTypeForbidden, Field: "metrics.accessControlMode"}},
+		},
+		"delegated metrics without gate": {
+			cfg: &configapi.Configuration{
+				Integrations: defaultIntegrations,
+				Metrics: configapi.ControllerMetrics{
+					AccessControlMode: new(configapi.MetricsAccessControlModeDelegated),
+					BindAddress:       ":8443",
+				},
+			},
+			featureGates: map[featuregate.Feature]bool{features.MetricsAccessControl: false},
+			wantErr: field.ErrorList{
+				&field.Error{Type: field.ErrorTypeForbidden, Field: "metrics.accessControlMode"},
+			},
+		},
+		"delegated metrics with gate": {
+			cfg: &configapi.Configuration{
+				Integrations: defaultIntegrations,
+				Metrics: configapi.ControllerMetrics{
+					AccessControlMode: new(configapi.MetricsAccessControlModeDelegated),
+					BindAddress:       ":8443",
+				},
+			},
+			featureGates: map[featuregate.Feature]bool{features.MetricsAccessControl: true},
+		},
+		"metrics opt out without gate": {
+			cfg: &configapi.Configuration{
+				Integrations: defaultIntegrations,
+				Metrics: configapi.ControllerMetrics{
+					AccessControlMode: new(configapi.MetricsAccessControlModeNone),
+					BindAddress:       "127.0.0.1:8443",
+				},
+			},
+			featureGates: map[featuregate.Feature]bool{features.MetricsAccessControl: false},
+			wantErr: field.ErrorList{
+				&field.Error{Type: field.ErrorTypeForbidden, Field: "metrics.accessControlMode"},
+			},
+		},
+		"disabled metrics opt out without gate": {
+			cfg: &configapi.Configuration{
+				Integrations: defaultIntegrations,
+				Metrics: configapi.ControllerMetrics{
+					AccessControlMode: new(configapi.MetricsAccessControlModeNone),
+					BindAddress:       "0",
+				},
+			},
+			featureGates: map[featuregate.Feature]bool{features.MetricsAccessControl: false},
+			wantErr: field.ErrorList{
+				&field.Error{Type: field.ErrorTypeForbidden, Field: "metrics.accessControlMode"},
+			},
+		},
+		"disabled delegated metrics": {
+			cfg: &configapi.Configuration{
+				Integrations: defaultIntegrations,
+				Metrics: configapi.ControllerMetrics{
+					AccessControlMode: new(configapi.MetricsAccessControlModeDelegated),
+					BindAddress:       "0",
+				},
+			},
+			featureGates: map[featuregate.Feature]bool{features.MetricsAccessControl: false},
+			wantErr: field.ErrorList{
+				&field.Error{Type: field.ErrorTypeForbidden, Field: "metrics.accessControlMode"},
+			},
+		},
+		"disabled metrics with unknown mode": {
+			cfg: &configapi.Configuration{
+				Integrations: defaultIntegrations,
+				Metrics: configapi.ControllerMetrics{
+					AccessControlMode: new(configapi.MetricsAccessControlMode("Unknown")),
+					BindAddress:       "0",
+				},
+			},
+			featureGates: map[featuregate.Feature]bool{features.MetricsAccessControl: false},
+			wantErr: field.ErrorList{
+				&field.Error{Type: field.ErrorTypeForbidden, Field: "metrics.accessControlMode"},
+			},
+		},
+		"empty metrics access control mode": {
+			cfg: &configapi.Configuration{
+				Integrations: defaultIntegrations,
+				Metrics: configapi.ControllerMetrics{
+					AccessControlMode: new(configapi.MetricsAccessControlMode("")),
+					BindAddress:       ":8443",
+				},
+			},
+			featureGates: map[featuregate.Feature]bool{features.MetricsAccessControl: true},
+			wantErr: field.ErrorList{
+				&field.Error{Type: field.ErrorTypeNotSupported, Field: "metrics.accessControlMode"},
+			},
+		},
+		"unknown metrics access control mode": {
+			cfg: &configapi.Configuration{
+				Integrations: defaultIntegrations,
+				Metrics: configapi.ControllerMetrics{
+					AccessControlMode: new(configapi.MetricsAccessControlMode("Unknown")),
+					BindAddress:       ":8443",
+				},
+			},
+			featureGates: map[featuregate.Feature]bool{features.MetricsAccessControl: true},
+			wantErr: field.ErrorList{
+				&field.Error{Type: field.ErrorTypeNotSupported, Field: "metrics.accessControlMode"},
+			},
+		},
+		"IPv4 loopback metrics": {
+			cfg: &configapi.Configuration{
+				Integrations: defaultIntegrations,
+				Metrics: configapi.ControllerMetrics{
+					AccessControlMode: new(configapi.MetricsAccessControlModeNone),
+					BindAddress:       "127.0.0.1:8443",
+				},
+			},
+			featureGates: map[featuregate.Feature]bool{features.MetricsAccessControl: true},
+		},
+		"IPv4 loopback range": {
+			cfg: &configapi.Configuration{
+				Integrations: defaultIntegrations,
+				Metrics: configapi.ControllerMetrics{
+					AccessControlMode: new(configapi.MetricsAccessControlModeNone),
+					BindAddress:       "127.12.3.4:1",
+				},
+			},
+			featureGates: map[featuregate.Feature]bool{features.MetricsAccessControl: true},
+		},
+		"IPv6 loopback metrics": {
+			cfg: &configapi.Configuration{
+				Integrations: defaultIntegrations,
+				Metrics: configapi.ControllerMetrics{
+					AccessControlMode: new(configapi.MetricsAccessControlModeNone),
+					BindAddress:       "[::1]:65535",
+				},
+			},
+			featureGates: map[featuregate.Feature]bool{features.MetricsAccessControl: true},
+		},
+		"mapped loopback metrics": {
+			cfg: &configapi.Configuration{
+				Integrations: defaultIntegrations,
+				Metrics: configapi.ControllerMetrics{
+					AccessControlMode: new(configapi.MetricsAccessControlModeNone),
+					BindAddress:       "[::ffff:127.0.0.1]:8443",
+				},
+			},
+			featureGates: map[featuregate.Feature]bool{features.MetricsAccessControl: true},
+		},
+		"disabled metrics opt out with gate": {
+			cfg: &configapi.Configuration{
+				Integrations: defaultIntegrations,
+				Metrics: configapi.ControllerMetrics{
+					AccessControlMode: new(configapi.MetricsAccessControlModeNone),
+					BindAddress:       "0",
+				},
+			},
+			featureGates: map[featuregate.Feature]bool{features.MetricsAccessControl: true},
+		},
+		"wildcard metrics": {
+			cfg: &configapi.Configuration{
+				Integrations: defaultIntegrations,
+				Metrics: configapi.ControllerMetrics{
+					AccessControlMode: new(configapi.MetricsAccessControlModeNone),
+					BindAddress:       ":8443",
+				},
+			},
+			featureGates: map[featuregate.Feature]bool{features.MetricsAccessControl: true},
+			wantErr: field.ErrorList{
+				&field.Error{Type: field.ErrorTypeInvalid, Field: "metrics.bindAddress"},
+			},
+		},
+		"unspecified IPv4 metrics": {
+			cfg: &configapi.Configuration{
+				Integrations: defaultIntegrations,
+				Metrics: configapi.ControllerMetrics{
+					AccessControlMode: new(configapi.MetricsAccessControlModeNone),
+					BindAddress:       "0.0.0.0:8443",
+				},
+			},
+			featureGates: map[featuregate.Feature]bool{features.MetricsAccessControl: true},
+			wantErr: field.ErrorList{
+				&field.Error{Type: field.ErrorTypeInvalid, Field: "metrics.bindAddress"},
+			},
+		},
+		"unspecified IPv6 metrics": {
+			cfg: &configapi.Configuration{
+				Integrations: defaultIntegrations,
+				Metrics: configapi.ControllerMetrics{
+					AccessControlMode: new(configapi.MetricsAccessControlModeNone),
+					BindAddress:       "[::]:8443",
+				},
+			},
+			featureGates: map[featuregate.Feature]bool{features.MetricsAccessControl: true},
+			wantErr: field.ErrorList{
+				&field.Error{Type: field.ErrorTypeInvalid, Field: "metrics.bindAddress"},
+			},
+		},
+		"non loopback IPv4 metrics": {
+			cfg: &configapi.Configuration{
+				Integrations: defaultIntegrations,
+				Metrics: configapi.ControllerMetrics{
+					AccessControlMode: new(configapi.MetricsAccessControlModeNone),
+					BindAddress:       "10.0.0.1:8443",
+				},
+			},
+			featureGates: map[featuregate.Feature]bool{features.MetricsAccessControl: true},
+			wantErr: field.ErrorList{
+				&field.Error{Type: field.ErrorTypeInvalid, Field: "metrics.bindAddress"},
+			},
+		},
+		"non loopback IPv6 metrics": {
+			cfg: &configapi.Configuration{
+				Integrations: defaultIntegrations,
+				Metrics: configapi.ControllerMetrics{
+					AccessControlMode: new(configapi.MetricsAccessControlModeNone),
+					BindAddress:       "[2001:db8::1]:8443",
+				},
+			},
+			featureGates: map[featuregate.Feature]bool{features.MetricsAccessControl: true},
+			wantErr: field.ErrorList{
+				&field.Error{Type: field.ErrorTypeInvalid, Field: "metrics.bindAddress"},
+			},
+		},
+		"mapped non loopback metrics": {
+			cfg: &configapi.Configuration{
+				Integrations: defaultIntegrations,
+				Metrics: configapi.ControllerMetrics{
+					AccessControlMode: new(configapi.MetricsAccessControlModeNone),
+					BindAddress:       "[::ffff:10.0.0.1]:8443",
+				},
+			},
+			featureGates: map[featuregate.Feature]bool{features.MetricsAccessControl: true},
+			wantErr: field.ErrorList{
+				&field.Error{Type: field.ErrorTypeInvalid, Field: "metrics.bindAddress"},
+			},
+		},
+		"hostname metrics": {
+			cfg: &configapi.Configuration{
+				Integrations: defaultIntegrations,
+				Metrics: configapi.ControllerMetrics{
+					AccessControlMode: new(configapi.MetricsAccessControlModeNone),
+					BindAddress:       "localhost:8443",
+				},
+			},
+			featureGates: map[featuregate.Feature]bool{features.MetricsAccessControl: true},
+			wantErr: field.ErrorList{
+				&field.Error{Type: field.ErrorTypeInvalid, Field: "metrics.bindAddress"},
+			},
+		},
+		"missing metrics port": {
+			cfg: &configapi.Configuration{
+				Integrations: defaultIntegrations,
+				Metrics: configapi.ControllerMetrics{
+					AccessControlMode: new(configapi.MetricsAccessControlModeNone),
+					BindAddress:       "127.0.0.1",
+				},
+			},
+			featureGates: map[featuregate.Feature]bool{features.MetricsAccessControl: true},
+			wantErr: field.ErrorList{
+				&field.Error{Type: field.ErrorTypeInvalid, Field: "metrics.bindAddress"},
+			},
+		},
+		"named metrics port": {
+			cfg: &configapi.Configuration{
+				Integrations: defaultIntegrations,
+				Metrics: configapi.ControllerMetrics{
+					AccessControlMode: new(configapi.MetricsAccessControlModeNone),
+					BindAddress:       "127.0.0.1:https",
+				},
+			},
+			featureGates: map[featuregate.Feature]bool{features.MetricsAccessControl: true},
+			wantErr: field.ErrorList{
+				&field.Error{Type: field.ErrorTypeInvalid, Field: "metrics.bindAddress"},
+			},
+		},
+		"zero metrics port": {
+			cfg: &configapi.Configuration{
+				Integrations: defaultIntegrations,
+				Metrics: configapi.ControllerMetrics{
+					AccessControlMode: new(configapi.MetricsAccessControlModeNone),
+					BindAddress:       "127.0.0.1:0",
+				},
+			},
+			featureGates: map[featuregate.Feature]bool{features.MetricsAccessControl: true},
+			wantErr: field.ErrorList{
+				&field.Error{Type: field.ErrorTypeInvalid, Field: "metrics.bindAddress"},
+			},
+		},
+		"overflow metrics port": {
+			cfg: &configapi.Configuration{
+				Integrations: defaultIntegrations,
+				Metrics: configapi.ControllerMetrics{
+					AccessControlMode: new(configapi.MetricsAccessControlModeNone),
+					BindAddress:       "127.0.0.1:65536",
+				},
+			},
+			featureGates: map[featuregate.Feature]bool{features.MetricsAccessControl: true},
+			wantErr: field.ErrorList{
+				&field.Error{Type: field.ErrorTypeInvalid, Field: "metrics.bindAddress"},
+			},
+		},
+		"negative metrics port": {
+			cfg: &configapi.Configuration{
+				Integrations: defaultIntegrations,
+				Metrics: configapi.ControllerMetrics{
+					AccessControlMode: new(configapi.MetricsAccessControlModeNone),
+					BindAddress:       "127.0.0.1:-1",
+				},
+			},
+			featureGates: map[featuregate.Feature]bool{features.MetricsAccessControl: true},
+			wantErr: field.ErrorList{
+				&field.Error{Type: field.ErrorTypeInvalid, Field: "metrics.bindAddress"},
+			},
+		},
+		"URL metrics address": {
+			cfg: &configapi.Configuration{
+				Integrations: defaultIntegrations,
+				Metrics: configapi.ControllerMetrics{
+					AccessControlMode: new(configapi.MetricsAccessControlModeNone),
+					BindAddress:       "https://127.0.0.1:8443",
+				},
+			},
+			featureGates: map[featuregate.Feature]bool{features.MetricsAccessControl: true},
+			wantErr: field.ErrorList{
+				&field.Error{Type: field.ErrorTypeInvalid, Field: "metrics.bindAddress"},
+			},
+		},
+		"malformed metrics address": {
+			cfg: &configapi.Configuration{
+				Integrations: defaultIntegrations,
+				Metrics: configapi.ControllerMetrics{
+					AccessControlMode: new(configapi.MetricsAccessControlModeNone),
+					BindAddress:       "[::1:8443",
+				},
+			},
+			featureGates: map[featuregate.Feature]bool{features.MetricsAccessControl: true},
+			wantErr: field.ErrorList{
+				&field.Error{Type: field.ErrorTypeInvalid, Field: "metrics.bindAddress"},
+			},
+		},
+		"empty metrics address": {
+			cfg: &configapi.Configuration{
+				Integrations: defaultIntegrations,
+				Metrics: configapi.ControllerMetrics{
+					AccessControlMode: new(configapi.MetricsAccessControlModeNone),
+					BindAddress:       "",
+				},
+			},
+			featureGates: map[featuregate.Feature]bool{features.MetricsAccessControl: true},
+			wantErr: field.ErrorList{
+				&field.Error{Type: field.ErrorTypeInvalid, Field: "metrics.bindAddress"},
+			},
+		},
 		"empty": {
 			cfg: &configapi.Configuration{},
 			wantErr: field.ErrorList{
@@ -158,6 +520,105 @@ func TestValidate(t *testing.T) {
 				&field.Error{
 					Type:  field.ErrorTypeDuplicate,
 					Field: "integrations.externalFrameworks[1]",
+				},
+			},
+		},
+		"integrations.annotationKeysToCopy without gate": {
+			cfg: &configapi.Configuration{
+				Integrations: &configapi.Integrations{
+					Frameworks:           []string{"batch/job"},
+					AnnotationKeysToCopy: []string{"team", "example.com/cost-center"},
+				},
+			},
+			featureGates: map[featuregate.Feature]bool{features.AnnotationKeysToCopy: false},
+		},
+		"reserved domain in integrations.annotationKeysToCopy without gate": {
+			cfg: &configapi.Configuration{
+				Integrations: &configapi.Integrations{
+					Frameworks:           []string{"batch/job"},
+					AnnotationKeysToCopy: []string{"example.com/cost-center", "kueue.x-k8s.io/admission-gated-by"},
+				},
+			},
+			featureGates: map[featuregate.Feature]bool{features.AnnotationKeysToCopy: false},
+			wantErr: field.ErrorList{
+				&field.Error{
+					Type:   field.ErrorTypeInvalid,
+					Field:  "integrations.annotationKeysToCopy[1]",
+					Detail: "keys in the kueue.x-k8s.io domain and its subdomains are reserved",
+				},
+			},
+		},
+		"empty integrations.annotationKeysToCopy without gate": {
+			cfg: &configapi.Configuration{
+				Integrations: &configapi.Integrations{
+					Frameworks: []string{"batch/job"},
+				},
+			},
+			featureGates: map[featuregate.Feature]bool{features.AnnotationKeysToCopy: false},
+		},
+		"valid integrations.annotationKeysToCopy": {
+			cfg: &configapi.Configuration{
+				Integrations: &configapi.Integrations{
+					Frameworks:           []string{"batch/job"},
+					AnnotationKeysToCopy: []string{"team", "example.com/cost-center", "kueue.x-k8s.io.example.com/owner"},
+				},
+			},
+		},
+		"invalid syntax in integrations.annotationKeysToCopy": {
+			cfg: &configapi.Configuration{
+				Integrations: &configapi.Integrations{
+					Frameworks:           []string{"batch/job"},
+					AnnotationKeysToCopy: []string{"example.com/cost-center", "example.com/cost center"},
+				},
+			},
+			wantErr: field.ErrorList{
+				&field.Error{
+					Type:  field.ErrorTypeInvalid,
+					Field: "integrations.annotationKeysToCopy[1]",
+				},
+			},
+		},
+		"reserved domain in integrations.annotationKeysToCopy": {
+			cfg: &configapi.Configuration{
+				Integrations: &configapi.Integrations{
+					Frameworks:           []string{"batch/job"},
+					AnnotationKeysToCopy: []string{"kueue.x-k8s.io/admission-gated-by", "example.com/cost-center"},
+				},
+			},
+			wantErr: field.ErrorList{
+				&field.Error{
+					Type:   field.ErrorTypeInvalid,
+					Field:  "integrations.annotationKeysToCopy[0]",
+					Detail: "keys in the kueue.x-k8s.io domain and its subdomains are reserved",
+				},
+			},
+		},
+		"reserved subdomain in integrations.annotationKeysToCopy": {
+			cfg: &configapi.Configuration{
+				Integrations: &configapi.Integrations{
+					Frameworks:           []string{"batch/job"},
+					AnnotationKeysToCopy: []string{"example.com/cost-center", "team", "provreq.kueue.x-k8s.io/max-run-time"},
+				},
+			},
+			wantErr: field.ErrorList{
+				&field.Error{
+					Type:   field.ErrorTypeInvalid,
+					Field:  "integrations.annotationKeysToCopy[2]",
+					Detail: "keys in the kueue.x-k8s.io domain and its subdomains are reserved",
+				},
+			},
+		},
+		"uppercase prefix in integrations.annotationKeysToCopy": {
+			cfg: &configapi.Configuration{
+				Integrations: &configapi.Integrations{
+					Frameworks:           []string{"batch/job"},
+					AnnotationKeysToCopy: []string{"Example.com/cost-center"},
+				},
+			},
+			wantErr: field.ErrorList{
+				&field.Error{
+					Type:  field.ErrorTypeInvalid,
+					Field: "integrations.annotationKeysToCopy[0]",
 				},
 			},
 		},
@@ -1094,6 +1555,48 @@ func TestValidate(t *testing.T) {
 				},
 			},
 		},
+		"zero clientConnection.qps": {
+			cfg: &configapi.Configuration{
+				Integrations:     defaultIntegrations,
+				ClientConnection: &configapi.ClientConnection{QPS: new(float32(0)), Burst: new(int32(100))},
+			},
+			wantErr: field.ErrorList{
+				&field.Error{
+					Type:  field.ErrorTypeInvalid,
+					Field: "clientConnection.qps",
+				},
+			},
+		},
+		"zero clientConnection.burst": {
+			cfg: &configapi.Configuration{
+				Integrations:     defaultIntegrations,
+				ClientConnection: &configapi.ClientConnection{QPS: new(float32(100)), Burst: new(int32(0))},
+			},
+			wantErr: field.ErrorList{
+				&field.Error{
+					Type:  field.ErrorTypeInvalid,
+					Field: "clientConnection.burst",
+				},
+			},
+		},
+		"negative clientConnection.burst": {
+			cfg: &configapi.Configuration{
+				Integrations:     defaultIntegrations,
+				ClientConnection: &configapi.ClientConnection{QPS: new(float32(100)), Burst: new(int32(-1))},
+			},
+			wantErr: field.ErrorList{
+				&field.Error{
+					Type:  field.ErrorTypeInvalid,
+					Field: "clientConnection.burst",
+				},
+			},
+		},
+		"negative clientConnection.qps turns the burst check off": {
+			cfg: &configapi.Configuration{
+				Integrations:     defaultIntegrations,
+				ClientConnection: &configapi.ClientConnection{QPS: new(float32(-1)), Burst: new(int32(0))},
+			},
+		},
 		"invalid .internalCertManagement.webhookSecretName": {
 			cfg: &configapi.Configuration{
 				Integrations: defaultIntegrations,
@@ -1477,7 +1980,6 @@ func TestValidate(t *testing.T) {
 			},
 		},
 		"valid counter source on deviceClassMapping": {
-			featureGates: map[featuregate.Feature]bool{features.KueueDRAIntegrationPartitionableDevices: true},
 			cfg: &configapi.Configuration{
 				Integrations: defaultIntegrations,
 				Resources: &configapi.Resources{
@@ -1500,7 +2002,6 @@ func TestValidate(t *testing.T) {
 			},
 		},
 		"multi-counter: same DeviceClass with different counter names allowed": {
-			featureGates: map[featuregate.Feature]bool{features.KueueDRAIntegrationPartitionableDevices: true},
 			cfg: &configapi.Configuration{
 				Integrations: defaultIntegrations,
 				Resources: &configapi.Resources{
@@ -1536,7 +2037,6 @@ func TestValidate(t *testing.T) {
 			},
 		},
 		"multi-counter: same DeviceClass with same counter name rejected": {
-			featureGates: map[featuregate.Feature]bool{features.KueueDRAIntegrationPartitionableDevices: true},
 			cfg: &configapi.Configuration{
 				Integrations: defaultIntegrations,
 				Resources: &configapi.Resources{
@@ -1563,6 +2063,126 @@ func TestValidate(t *testing.T) {
 									Driver: "gpu.nvidia.com",
 									DeviceSelector: resourcev1.DeviceSelector{
 										CEL: &resourcev1.CELDeviceSelector{Expression: "device.driver == 'gpu.nvidia.com'"},
+									},
+								}},
+							},
+						},
+					},
+				},
+			},
+			wantErr: field.ErrorList{
+				&field.Error{
+					Type:  field.ErrorTypeInvalid,
+					Field: "resources.deviceClassMappings[1].deviceClassNames[0]",
+				},
+			},
+		},
+		"multi-capacity: same DeviceClass with different capacity names allowed": {
+			featureGates: map[featuregate.Feature]bool{features.KueueDRAIntegrationConsumableCapacity: true},
+			cfg: &configapi.Configuration{
+				Integrations: defaultIntegrations,
+				Resources: &configapi.Resources{
+					DeviceClassMappings: []configapi.DeviceClassMapping{
+						{
+							Name:             "gpu.memory",
+							DeviceClassNames: []corev1.ResourceName{"vgpu.example.com"},
+							Sources: []configapi.DeviceClassSourceConfig{
+								{Capacity: &configapi.DeviceClassCapacitySource{
+									Name:   "memory",
+									Driver: "gpu.example.com",
+									DeviceSelector: resourcev1.DeviceSelector{
+										CEL: &resourcev1.CELDeviceSelector{Expression: "device.driver == 'gpu.example.com'"},
+									},
+								}},
+							},
+						},
+						{
+							Name:             "gpu.cores",
+							DeviceClassNames: []corev1.ResourceName{"vgpu.example.com"},
+							Sources: []configapi.DeviceClassSourceConfig{
+								{Capacity: &configapi.DeviceClassCapacitySource{
+									Name:   "cores",
+									Driver: "gpu.example.com",
+									DeviceSelector: resourcev1.DeviceSelector{
+										CEL: &resourcev1.CELDeviceSelector{Expression: "device.driver == 'gpu.example.com'"},
+									},
+								}},
+							},
+						},
+					},
+				},
+			},
+		},
+		"multi-capacity: same DeviceClass with same capacity name rejected": {
+			featureGates: map[featuregate.Feature]bool{features.KueueDRAIntegrationConsumableCapacity: true},
+			cfg: &configapi.Configuration{
+				Integrations: defaultIntegrations,
+				Resources: &configapi.Resources{
+					DeviceClassMappings: []configapi.DeviceClassMapping{
+						{
+							Name:             "gpu.memory",
+							DeviceClassNames: []corev1.ResourceName{"vgpu.example.com"},
+							Sources: []configapi.DeviceClassSourceConfig{
+								{Capacity: &configapi.DeviceClassCapacitySource{
+									Name:   "memory",
+									Driver: "gpu.example.com",
+									DeviceSelector: resourcev1.DeviceSelector{
+										CEL: &resourcev1.CELDeviceSelector{Expression: "device.driver == 'gpu.example.com'"},
+									},
+								}},
+							},
+						},
+						{
+							Name:             "gpu.memory2",
+							DeviceClassNames: []corev1.ResourceName{"vgpu.example.com"},
+							Sources: []configapi.DeviceClassSourceConfig{
+								{Capacity: &configapi.DeviceClassCapacitySource{
+									Name:   "memory",
+									Driver: "gpu.example.com",
+									DeviceSelector: resourcev1.DeviceSelector{
+										CEL: &resourcev1.CELDeviceSelector{Expression: "device.driver == 'gpu.example.com'"},
+									},
+								}},
+							},
+						},
+					},
+				},
+			},
+			wantErr: field.ErrorList{
+				&field.Error{
+					Type:  field.ErrorTypeInvalid,
+					Field: "resources.deviceClassMappings[1].deviceClassNames[0]",
+				},
+			},
+		},
+		"same DeviceClass in a counter and a capacity mapping rejected": {
+			featureGates: map[featuregate.Feature]bool{features.KueueDRAIntegrationConsumableCapacity: true},
+			cfg: &configapi.Configuration{
+				Integrations: defaultIntegrations,
+				Resources: &configapi.Resources{
+					DeviceClassMappings: []configapi.DeviceClassMapping{
+						{
+							Name:             "gpu.memory",
+							DeviceClassNames: []corev1.ResourceName{"vgpu.example.com"},
+							Sources: []configapi.DeviceClassSourceConfig{
+								{Counter: &configapi.DeviceClassCounterSource{
+									Name:   "memory",
+									Driver: "gpu.example.com",
+									DeviceSelector: resourcev1.DeviceSelector{
+										CEL: &resourcev1.CELDeviceSelector{Expression: "device.driver == 'gpu.example.com'"},
+									},
+								}},
+							},
+						},
+						{
+							Name:             "gpu.cores",
+							DeviceClassNames: []corev1.ResourceName{"vgpu.example.com"},
+							Sources: []configapi.DeviceClassSourceConfig{
+								{Capacity: &configapi.DeviceClassCapacitySource{
+									Name:   "cores",
+									Driver: "gpu.example.com",
+									DeviceSelector: resourcev1.DeviceSelector{
+										CEL: &resourcev1.CELDeviceSelector{Expression: "device.driver == 'gpu.example.com'"},
 									},
 								}},
 							},
@@ -1630,7 +2250,6 @@ func TestValidate(t *testing.T) {
 			},
 		},
 		"device class mapping named pods rejected when DRA is enabled": {
-			featureGates: map[featuregate.Feature]bool{features.KueueDRAIntegration: true},
 			cfg: &configapi.Configuration{
 				Integrations: defaultIntegrations,
 				Resources: &configapi.Resources{
@@ -1644,8 +2263,9 @@ func TestValidate(t *testing.T) {
 			},
 			wantErr: field.ErrorList{
 				&field.Error{
-					Type:  field.ErrorTypeInvalid,
-					Field: "resources.deviceClassMappings[0].name",
+					Type:   field.ErrorTypeInvalid,
+					Field:  "resources.deviceClassMappings[0].name",
+					Detail: "the key is reserved for internal kueue use",
 				},
 			},
 		},
@@ -1684,8 +2304,9 @@ func TestValidate(t *testing.T) {
 			},
 			wantErr: field.ErrorList{
 				&field.Error{
-					Type:  field.ErrorTypeInvalid,
-					Field: "resources.transformations[0].outputs[pods]",
+					Type:   field.ErrorTypeInvalid,
+					Field:  "resources.transformations[0].outputs[pods]",
+					Detail: "the key is reserved for internal kueue use",
 				},
 			},
 		},
@@ -1704,8 +2325,9 @@ func TestValidate(t *testing.T) {
 			},
 			wantErr: field.ErrorList{
 				&field.Error{
-					Type:  field.ErrorTypeInvalid,
-					Field: "resources.transformations[0].outputs[pods]",
+					Type:   field.ErrorTypeInvalid,
+					Field:  "resources.transformations[0].outputs[pods]",
+					Detail: "the key is reserved for internal kueue use",
 				},
 			},
 		},
@@ -1724,8 +2346,9 @@ func TestValidate(t *testing.T) {
 			},
 			wantErr: field.ErrorList{
 				&field.Error{
-					Type:  field.ErrorTypeInvalid,
-					Field: "resources.transformations[0].input",
+					Type:   field.ErrorTypeInvalid,
+					Field:  "resources.transformations[0].input",
+					Detail: "the key is reserved for internal kueue use",
 				},
 			},
 		},
@@ -1745,18 +2368,16 @@ func TestValidate(t *testing.T) {
 			},
 			wantErr: field.ErrorList{
 				&field.Error{
-					Type:  field.ErrorTypeInvalid,
-					Field: "resources.transformations[0].multiplyBy",
+					Type:   field.ErrorTypeInvalid,
+					Field:  "resources.transformations[0].multiplyBy",
+					Detail: "the key is reserved for internal kueue use",
 				},
 			},
 		},
 		// The escape hatch: a configuration every released version accepted, loaded
 		// by a manager told not to refuse it.
 		"every position naming pods is accepted while the gate is off": {
-			featureGates: map[featuregate.Feature]bool{
-				features.ReservedResourceNameValidation: false,
-				features.KueueDRAIntegration:            true,
-			},
+			featureGates: map[featuregate.Feature]bool{features.ReservedResourceNameValidation: false},
 			cfg: &configapi.Configuration{
 				Integrations: defaultIntegrations,
 				Resources: &configapi.Resources{
@@ -1793,12 +2414,14 @@ func TestValidate(t *testing.T) {
 			},
 			wantErr: field.ErrorList{
 				&field.Error{
-					Type:  field.ErrorTypeInvalid,
-					Field: "resources.transformations[0].outputs[pods]",
+					Type:   field.ErrorTypeInvalid,
+					Field:  "resources.transformations[0].outputs[pods]",
+					Detail: "the key is reserved for internal kueue use",
 				},
 				&field.Error{
-					Type:  field.ErrorTypeInvalid,
-					Field: "resources.transformations[0].multiplyBy",
+					Type:   field.ErrorTypeInvalid,
+					Field:  "resources.transformations[0].multiplyBy",
+					Detail: "the key is reserved for internal kueue use",
 				},
 			},
 		},
@@ -1824,17 +2447,18 @@ func TestValidate(t *testing.T) {
 			},
 			wantErr: field.ErrorList{
 				&field.Error{
-					Type:  field.ErrorTypeInvalid,
-					Field: "resources.transformations[0].outputs[pods]",
+					Type:   field.ErrorTypeInvalid,
+					Field:  "resources.transformations[0].outputs[pods]",
+					Detail: "the key is reserved for internal kueue use",
 				},
 				&field.Error{
-					Type:  field.ErrorTypeInvalid,
-					Field: "resources.transformations[1].outputs[pods]",
+					Type:   field.ErrorTypeInvalid,
+					Field:  "resources.transformations[1].outputs[pods]",
+					Detail: "the key is reserved for internal kueue use",
 				},
 			},
 		},
 		"multi-counter: whole-device and counter for same DeviceClass rejected": {
-			featureGates: map[featuregate.Feature]bool{features.KueueDRAIntegrationPartitionableDevices: true},
 			cfg: &configapi.Configuration{
 				Integrations: defaultIntegrations,
 				Resources: &configapi.Resources{
@@ -1867,7 +2491,6 @@ func TestValidate(t *testing.T) {
 			},
 		},
 		"multi-counter: counter then whole-device for same DeviceClass rejected": {
-			featureGates: map[featuregate.Feature]bool{features.KueueDRAIntegrationPartitionableDevices: true},
 			cfg: &configapi.Configuration{
 				Integrations: defaultIntegrations,
 				Resources: &configapi.Resources{
@@ -1929,7 +2552,6 @@ func TestValidate(t *testing.T) {
 			},
 		},
 		"sources: missing driver": {
-			featureGates: map[featuregate.Feature]bool{features.KueueDRAIntegrationPartitionableDevices: true},
 			cfg: &configapi.Configuration{
 				Integrations: defaultIntegrations,
 				Resources: &configapi.Resources{
@@ -1958,7 +2580,6 @@ func TestValidate(t *testing.T) {
 			},
 		},
 		"sources: missing name": {
-			featureGates: map[featuregate.Feature]bool{features.KueueDRAIntegrationPartitionableDevices: true},
 			cfg: &configapi.Configuration{
 				Integrations: defaultIntegrations,
 				Resources: &configapi.Resources{
@@ -1987,7 +2608,6 @@ func TestValidate(t *testing.T) {
 			},
 		},
 		"sources: invalid counter name format": {
-			featureGates: map[featuregate.Feature]bool{features.KueueDRAIntegrationPartitionableDevices: true},
 			cfg: &configapi.Configuration{
 				Integrations: defaultIntegrations,
 				Resources: &configapi.Resources{
@@ -2016,7 +2636,6 @@ func TestValidate(t *testing.T) {
 			},
 		},
 		"sources: invalid driver name format": {
-			featureGates: map[featuregate.Feature]bool{features.KueueDRAIntegrationPartitionableDevices: true},
 			cfg: &configapi.Configuration{
 				Integrations: defaultIntegrations,
 				Resources: &configapi.Resources{
@@ -2045,7 +2664,6 @@ func TestValidate(t *testing.T) {
 			},
 		},
 		"sources: driver name exceeds max length": {
-			featureGates: map[featuregate.Feature]bool{features.KueueDRAIntegrationPartitionableDevices: true},
 			cfg: &configapi.Configuration{
 				Integrations: defaultIntegrations,
 				Resources: &configapi.Resources{
@@ -2074,7 +2692,6 @@ func TestValidate(t *testing.T) {
 			},
 		},
 		"sources: missing deviceSelector": {
-			featureGates: map[featuregate.Feature]bool{features.KueueDRAIntegrationPartitionableDevices: true},
 			cfg: &configapi.Configuration{
 				Integrations: defaultIntegrations,
 				Resources: &configapi.Resources{
@@ -2100,7 +2717,6 @@ func TestValidate(t *testing.T) {
 			},
 		},
 		"sources: multiple counter entries valid": {
-			featureGates: map[featuregate.Feature]bool{features.KueueDRAIntegrationPartitionableDevices: true},
 			cfg: &configapi.Configuration{
 				Integrations: defaultIntegrations,
 				Resources: &configapi.Resources{
@@ -2126,6 +2742,145 @@ func TestValidate(t *testing.T) {
 							},
 						},
 					},
+				},
+			},
+		},
+		"sources: duplicate counter driver and name rejected": {
+			cfg: &configapi.Configuration{
+				Integrations: defaultIntegrations,
+				Resources: &configapi.Resources{
+					DeviceClassMappings: []configapi.DeviceClassMapping{
+						{
+							Name:             "gpu.memory",
+							DeviceClassNames: []corev1.ResourceName{"mig.nvidia.com"},
+							Sources: []configapi.DeviceClassSourceConfig{
+								{Counter: &configapi.DeviceClassCounterSource{
+									Name:   "memory",
+									Driver: "gpu.nvidia.com",
+									DeviceSelector: resourcev1.DeviceSelector{
+										CEL: &resourcev1.CELDeviceSelector{Expression: "device.driver == 'gpu.nvidia.com'"},
+									},
+								}},
+								{Counter: &configapi.DeviceClassCounterSource{
+									Name:   "memory",
+									Driver: "gpu.nvidia.com",
+									DeviceSelector: resourcev1.DeviceSelector{
+										CEL: &resourcev1.CELDeviceSelector{Expression: "device.driver == 'gpu.nvidia.com'"},
+									},
+								}},
+							},
+						},
+					},
+				},
+			},
+			wantErr: field.ErrorList{
+				&field.Error{
+					Type:  field.ErrorTypeDuplicate,
+					Field: "resources.deviceClassMappings[0].sources[1].counter",
+				},
+			},
+		},
+		"multi-counter: same DeviceClass with same counter name in a later source rejected": {
+			cfg: &configapi.Configuration{
+				Integrations: defaultIntegrations,
+				Resources: &configapi.Resources{
+					DeviceClassMappings: []configapi.DeviceClassMapping{
+						{
+							Name:             "gpu.memory",
+							DeviceClassNames: []corev1.ResourceName{"mig.nvidia.com"},
+							Sources: []configapi.DeviceClassSourceConfig{
+								{Counter: &configapi.DeviceClassCounterSource{
+									Name:   "memory",
+									Driver: "gpu.nvidia.com",
+									DeviceSelector: resourcev1.DeviceSelector{
+										CEL: &resourcev1.CELDeviceSelector{Expression: "device.driver == 'gpu.nvidia.com'"},
+									},
+								}},
+							},
+						},
+						{
+							Name:             "gpu.compute",
+							DeviceClassNames: []corev1.ResourceName{"mig.nvidia.com"},
+							Sources: []configapi.DeviceClassSourceConfig{
+								{Counter: &configapi.DeviceClassCounterSource{
+									Name:   "multiprocessors",
+									Driver: "gpu.nvidia.com",
+									DeviceSelector: resourcev1.DeviceSelector{
+										CEL: &resourcev1.CELDeviceSelector{Expression: "device.driver == 'gpu.nvidia.com'"},
+									},
+								}},
+								{Counter: &configapi.DeviceClassCounterSource{
+									Name:   "memory",
+									Driver: "gpu.nvidia.com",
+									DeviceSelector: resourcev1.DeviceSelector{
+										CEL: &resourcev1.CELDeviceSelector{Expression: "device.driver == 'gpu.nvidia.com'"},
+									},
+								}},
+							},
+						},
+					},
+				},
+			},
+			wantErr: field.ErrorList{
+				&field.Error{
+					Type:   field.ErrorTypeInvalid,
+					Field:  "resources.deviceClassMappings[1].deviceClassNames[0]",
+					Detail: `device class already has a counter source for counter "memory"`,
+				},
+			},
+		},
+		"multi-counter: same DeviceClass rejects a counter name that an earlier accepted mapping added": {
+			cfg: &configapi.Configuration{
+				Integrations: defaultIntegrations,
+				Resources: &configapi.Resources{
+					DeviceClassMappings: []configapi.DeviceClassMapping{
+						{
+							Name:             "gpu.memory",
+							DeviceClassNames: []corev1.ResourceName{"mig.nvidia.com"},
+							Sources: []configapi.DeviceClassSourceConfig{
+								{Counter: &configapi.DeviceClassCounterSource{
+									Name:   "memory",
+									Driver: "gpu.nvidia.com",
+									DeviceSelector: resourcev1.DeviceSelector{
+										CEL: &resourcev1.CELDeviceSelector{Expression: "device.driver == 'gpu.nvidia.com'"},
+									},
+								}},
+							},
+						},
+						{
+							Name:             "gpu.compute",
+							DeviceClassNames: []corev1.ResourceName{"mig.nvidia.com"},
+							Sources: []configapi.DeviceClassSourceConfig{
+								{Counter: &configapi.DeviceClassCounterSource{
+									Name:   "multiprocessors",
+									Driver: "gpu.nvidia.com",
+									DeviceSelector: resourcev1.DeviceSelector{
+										CEL: &resourcev1.CELDeviceSelector{Expression: "device.driver == 'gpu.nvidia.com'"},
+									},
+								}},
+							},
+						},
+						{
+							Name:             "gpu.compute2",
+							DeviceClassNames: []corev1.ResourceName{"mig.nvidia.com"},
+							Sources: []configapi.DeviceClassSourceConfig{
+								{Counter: &configapi.DeviceClassCounterSource{
+									Name:   "multiprocessors",
+									Driver: "gpu.nvidia.com",
+									DeviceSelector: resourcev1.DeviceSelector{
+										CEL: &resourcev1.CELDeviceSelector{Expression: "device.driver == 'gpu.nvidia.com'"},
+									},
+								}},
+							},
+						},
+					},
+				},
+			},
+			wantErr: field.ErrorList{
+				&field.Error{
+					Type:   field.ErrorTypeInvalid,
+					Field:  "resources.deviceClassMappings[2].deviceClassNames[0]",
+					Detail: `device class already has a counter source for counter "multiprocessors"`,
 				},
 			},
 		},
@@ -2205,6 +2960,7 @@ func TestValidate(t *testing.T) {
 			},
 		},
 		"capacity source with CC gate disabled": {
+			featureGates: map[featuregate.Feature]bool{features.KueueDRAIntegrationConsumableCapacity: false},
 			cfg: &configapi.Configuration{
 				Integrations: defaultIntegrations,
 				Resources: &configapi.Resources{
@@ -2262,11 +3018,44 @@ func TestValidate(t *testing.T) {
 				},
 			},
 		},
-		"counter and capacity mixing rejected": {
-			featureGates: map[featuregate.Feature]bool{
-				features.KueueDRAIntegrationPartitionableDevices: true,
-				features.KueueDRAIntegrationConsumableCapacity:   true,
+		"duplicate capacity driver and name rejected": {
+			featureGates: map[featuregate.Feature]bool{features.KueueDRAIntegrationConsumableCapacity: true},
+			cfg: &configapi.Configuration{
+				Integrations: defaultIntegrations,
+				Resources: &configapi.Resources{
+					DeviceClassMappings: []configapi.DeviceClassMapping{
+						{
+							Name:             "gpu.memory",
+							DeviceClassNames: []corev1.ResourceName{"vgpu.example.com"},
+							Sources: []configapi.DeviceClassSourceConfig{
+								{Capacity: &configapi.DeviceClassCapacitySource{
+									Name:   "memory",
+									Driver: "gpu.example.com",
+									DeviceSelector: resourcev1.DeviceSelector{
+										CEL: &resourcev1.CELDeviceSelector{Expression: "device.driver == 'gpu.example.com'"},
+									},
+								}},
+								{Capacity: &configapi.DeviceClassCapacitySource{
+									Name:   "memory",
+									Driver: "gpu.example.com",
+									DeviceSelector: resourcev1.DeviceSelector{
+										CEL: &resourcev1.CELDeviceSelector{Expression: "device.driver == 'gpu.example.com'"},
+									},
+								}},
+							},
+						},
+					},
+				},
 			},
+			wantErr: field.ErrorList{
+				&field.Error{
+					Type:  field.ErrorTypeDuplicate,
+					Field: "resources.deviceClassMappings[0].sources[1].capacity",
+				},
+			},
+		},
+		"counter and capacity mixing rejected": {
+			featureGates: map[featuregate.Feature]bool{features.KueueDRAIntegrationConsumableCapacity: true},
 			cfg: &configapi.Configuration{
 				Integrations: defaultIntegrations,
 				Resources: &configapi.Resources{
@@ -2330,12 +3119,127 @@ func TestValidate(t *testing.T) {
 				},
 			},
 		},
+		"excludeDeviceClassNames without gate": {
+			cfg: &configapi.Configuration{
+				Integrations: defaultIntegrations,
+				Resources: &configapi.Resources{
+					ExcludeDeviceClassNames: []corev1.ResourceName{"mrdma.google.com"},
+				},
+			},
+			featureGates: map[featuregate.Feature]bool{features.KueueDRAExcludeDeviceClasses: false},
+			wantErr: field.ErrorList{
+				&field.Error{Type: field.ErrorTypeForbidden, Field: "resources.excludeDeviceClassNames"},
+			},
+		},
+		"inadmissibleWorkloadRequeuer without gate and without section": {
+			featureGates: map[featuregate.Feature]bool{features.ConfigurableInadmissibleWorkloadRequeuer: false},
+			cfg: &configapi.Configuration{
+				Integrations: defaultIntegrations,
+			},
+		},
+		"inadmissibleWorkloadRequeuer without gate and with empty section": {
+			featureGates: map[featuregate.Feature]bool{features.ConfigurableInadmissibleWorkloadRequeuer: false},
+			cfg: &configapi.Configuration{
+				Integrations:                 defaultIntegrations,
+				InadmissibleWorkloadRequeuer: &configapi.InadmissibleWorkloadRequeuer{},
+			},
+		},
+		"inadmissibleWorkloadRequeuer.batchPeriod without gate": {
+			featureGates: map[featuregate.Feature]bool{features.ConfigurableInadmissibleWorkloadRequeuer: false},
+			cfg: &configapi.Configuration{
+				Integrations: defaultIntegrations,
+				InadmissibleWorkloadRequeuer: &configapi.InadmissibleWorkloadRequeuer{
+					BatchPeriod: &metav1.Duration{Duration: 30 * time.Second},
+				},
+			},
+		},
+		"inadmissibleWorkloadRequeuer.batchPeriod of 0s without gate": {
+			featureGates: map[featuregate.Feature]bool{features.ConfigurableInadmissibleWorkloadRequeuer: false},
+			cfg: &configapi.Configuration{
+				Integrations: defaultIntegrations,
+				InadmissibleWorkloadRequeuer: &configapi.InadmissibleWorkloadRequeuer{
+					BatchPeriod: &metav1.Duration{},
+				},
+			},
+		},
+		"inadmissibleWorkloadRequeuer with gate and with empty section": {
+			cfg: &configapi.Configuration{
+				Integrations:                 defaultIntegrations,
+				InadmissibleWorkloadRequeuer: &configapi.InadmissibleWorkloadRequeuer{},
+			},
+		},
+		"inadmissibleWorkloadRequeuer.batchPeriod greater than 0s with gate": {
+			cfg: &configapi.Configuration{
+				Integrations: defaultIntegrations,
+				InadmissibleWorkloadRequeuer: &configapi.InadmissibleWorkloadRequeuer{
+					BatchPeriod: &metav1.Duration{Duration: 30 * time.Second},
+				},
+			},
+		},
+		"inadmissibleWorkloadRequeuer.batchPeriod of 0s with gate": {
+			cfg: &configapi.Configuration{
+				Integrations: defaultIntegrations,
+				InadmissibleWorkloadRequeuer: &configapi.InadmissibleWorkloadRequeuer{
+					BatchPeriod: &metav1.Duration{},
+				},
+			},
+			wantErr: field.ErrorList{
+				&field.Error{
+					Type:   field.ErrorTypeInvalid,
+					Field:  "inadmissibleWorkloadRequeuer.batchPeriod",
+					Detail: "must be greater than 0",
+				},
+			},
+		},
+		"inadmissibleWorkloadRequeuer.batchPeriod of 10m with gate": {
+			cfg: &configapi.Configuration{
+				Integrations: defaultIntegrations,
+				InadmissibleWorkloadRequeuer: &configapi.InadmissibleWorkloadRequeuer{
+					BatchPeriod: &metav1.Duration{Duration: 10 * time.Minute},
+				},
+			},
+		},
+		"inadmissibleWorkloadRequeuer.batchPeriod greater than 10m with gate": {
+			cfg: &configapi.Configuration{
+				Integrations: defaultIntegrations,
+				InadmissibleWorkloadRequeuer: &configapi.InadmissibleWorkloadRequeuer{
+					BatchPeriod: &metav1.Duration{Duration: 10*time.Minute + time.Second},
+				},
+			},
+			wantErr: field.ErrorList{
+				&field.Error{
+					Type:   field.ErrorTypeInvalid,
+					Field:  "inadmissibleWorkloadRequeuer.batchPeriod",
+					Detail: "must not exceed 10m",
+				},
+			},
+		},
+		"inadmissibleWorkloadRequeuer.batchPeriod negative with gate": {
+			cfg: &configapi.Configuration{
+				Integrations: defaultIntegrations,
+				InadmissibleWorkloadRequeuer: &configapi.InadmissibleWorkloadRequeuer{
+					BatchPeriod: &metav1.Duration{Duration: -time.Second},
+				},
+			},
+			wantErr: field.ErrorList{
+				&field.Error{
+					Type:   field.ErrorTypeInvalid,
+					Field:  "inadmissibleWorkloadRequeuer.batchPeriod",
+					Detail: "must be greater than 0",
+				},
+			},
+		},
 	}
 
 	for name, tc := range testCases {
 		t.Run(name, func(t *testing.T) {
 			features.SetFeatureGatesDuringTest(t, tc.featureGates)
-			if diff := cmp.Diff(tc.wantErr, Validate(tc.cfg, testScheme, jobs.NewIntegrationManager()), cmpopts.IgnoreFields(field.Error{}, "BadValue", "Detail")); diff != "" {
+			// Most cases leave Detail empty; compare it only when the first error sets one.
+			ignoreFields := []string{"BadValue"}
+			if len(tc.wantErr) > 0 && tc.wantErr[0].Detail == "" {
+				ignoreFields = append(ignoreFields, "Detail")
+			}
+			if diff := cmp.Diff(tc.wantErr, Validate(tc.cfg, testScheme, jobs.NewIntegrationManager()), cmpopts.IgnoreFields(field.Error{}, ignoreFields...)); diff != "" {
 				t.Errorf("Unexpected returned error (-want,+got):\n%s", diff)
 			}
 		})
@@ -2349,6 +3253,64 @@ func TestLoadAndValidateFeatureGates(t *testing.T) {
 		ignoreDetail    bool
 		wantErr         field.ErrorList
 	}{
+		"CLI rejects MultiKueue Ray autoscaling when child suspension bypass is disabled": {
+			featureGatesCLI: "MultiKueue=true,ElasticJobsViaWorkloadSlices=true,MultiKueueRayInTreeAutoscaling=true,SkipChildJobSuspension=false",
+			wantErr: field.ErrorList{
+				&field.Error{
+					Type:   field.ErrorTypeInvalid,
+					Field:  "featureGates",
+					Detail: "MultiKueueRayInTreeAutoscaling is enabled, but depends on features that are disabled: [SkipChildJobSuspension]",
+				},
+			},
+		},
+		"CLI accepts MultiKueue Ray autoscaling when child suspension bypass is enabled": {
+			featureGatesCLI: "MultiKueue=true,ElasticJobsViaWorkloadSlices=true,MultiKueueRayInTreeAutoscaling=true,SkipChildJobSuspension=true",
+		},
+		"configuration rejects MultiKueue Ray autoscaling when child suspension bypass is unset": {
+			featureGateMap: map[string]bool{
+				string(features.MultiKueue):                     true,
+				string(features.ElasticJobsViaWorkloadSlices):   true,
+				string(features.MultiKueueRayInTreeAutoscaling): true,
+			},
+			wantErr: field.ErrorList{
+				&field.Error{
+					Type:   field.ErrorTypeInvalid,
+					Field:  "featureGates",
+					Detail: "MultiKueueRayInTreeAutoscaling is enabled, but depends on features that are disabled: [SkipChildJobSuspension]",
+				},
+			},
+		},
+		"configuration rejects MultiKueue Ray autoscaling when child suspension bypass is disabled": {
+			featureGateMap: map[string]bool{
+				string(features.MultiKueue):                     true,
+				string(features.ElasticJobsViaWorkloadSlices):   true,
+				string(features.MultiKueueRayInTreeAutoscaling): true,
+				string(features.SkipChildJobSuspension):         false,
+			},
+			wantErr: field.ErrorList{
+				&field.Error{
+					Type:   field.ErrorTypeInvalid,
+					Field:  "featureGates",
+					Detail: "MultiKueueRayInTreeAutoscaling is enabled, but depends on features that are disabled: [SkipChildJobSuspension]",
+				},
+			},
+		},
+		"configuration accepts MultiKueue Ray autoscaling when child suspension bypass is enabled": {
+			featureGateMap: map[string]bool{
+				string(features.MultiKueue):                     true,
+				string(features.ElasticJobsViaWorkloadSlices):   true,
+				string(features.MultiKueueRayInTreeAutoscaling): true,
+				string(features.SkipChildJobSuspension):         true,
+			},
+		},
+		"child suspension bypass is not required when MultiKueue Ray autoscaling is disabled": {
+			featureGateMap: map[string]bool{
+				string(features.MultiKueue):                     true,
+				string(features.ElasticJobsViaWorkloadSlices):   true,
+				string(features.MultiKueueRayInTreeAutoscaling): false,
+				string(features.SkipChildJobSuspension):         false,
+			},
+		},
 		"no feature gates is null": {
 			featureGatesCLI: "",
 		},
@@ -2359,6 +3321,10 @@ func TestLoadAndValidateFeatureGates(t *testing.T) {
 				features.KueueDRAIntegrationExtendedResource,
 			) + "=false," + string(
 				features.KueueDRAIntegrationPartitionableDevices,
+			) + "=false," + string(
+				features.KueueDRAIntegrationConsumableCapacity,
+			) + "=false," + string(
+				features.KueueDRAIntegrationPrioritizedList,
 			) + "=false",
 		},
 		"cannot specify both feature gates": {
@@ -2377,13 +3343,14 @@ func TestLoadAndValidateFeatureGates(t *testing.T) {
 				},
 			},
 		},
-		"cannot set TAS profile with TAS disabled": {
+		"TopologyAwareScheduling can be disabled while graduated TAS gates remain enabled": {
 			featureGateMap: map[string]bool{
 				string(features.TASProfileMixed):                             true,
+				string(features.TASHandleOverlappingFlavors):                 true,
 				string(features.TopologyAwareScheduling):                     false,
+				string(features.TASResidualPodAccounting):                    false,
 				string(features.TASRejectFalseUnconstrainedTopology):         false,
 				string(features.TASNodeFeasibilityForAllLevels):              false,
-				string(features.TASHandleOverlappingFlavors):                 false,
 				string(features.TASFailedNodeReplacement):                    false,
 				string(features.TASFailedNodeReplacementFailFast):            false,
 				string(features.TASReplaceNodeOnPodTermination):              false,
@@ -2394,28 +3361,27 @@ func TestLoadAndValidateFeatureGates(t *testing.T) {
 				string(features.TASLeaderPodSetFeasibility):                  false,
 				string(features.TASPartialSlices):                            false,
 			},
-			wantErr: field.ErrorList{
-				&field.Error{
-					Type:   field.ErrorTypeInvalid,
-					Field:  "featureGates",
-					Detail: "TASProfileMixed is enabled, but depends on features that are disabled: [TopologyAwareScheduling]",
-				},
-			},
 		},
-		"TASReplaceNodeDueToNotReadyOverFixedTime requires TASFailedNodeReplacement": {
+		"TopologyAwareScheduling cannot be disabled when dependent TAS gates are enabled": {
 			featureGateMap: map[string]bool{
-				string(features.TASReplaceNodeDueToNotReadyOverFixedTime): true,
-				string(features.TopologyAwareScheduling):                  true,
-				string(features.TASFailedNodeReplacement):                 false,
-				string(features.TASFailedNodeReplacementFailFast):         false,
-				string(features.TASReplaceNodeOnPodTermination):           false,
-				string(features.TASProfileMixed):                          false,
+				string(features.TopologyAwareScheduling):                     false,
+				string(features.TASResidualPodAccounting):                    true,
+				string(features.TASRejectFalseUnconstrainedTopology):         true,
+				string(features.TASNodeFeasibilityForAllLevels):              true,
+				string(features.TASFailedNodeReplacement):                    true,
+				string(features.TASFailedNodeReplacementFailFast):            true,
+				string(features.TASReplaceNodeOnPodTermination):              true,
+				string(features.TASReplaceNodeOnNodeTaints):                  true,
+				string(features.TASMultiLayerTopology):                       true,
+				string(features.TASRecomputeAssignmentWithinSchedulingCycle): true,
+				string(features.TASGroupedPodSetSlicing):                     true,
+				string(features.TASLeaderPodSetFeasibility):                  true,
+				string(features.TASPartialSlices):                            true,
 			},
 			wantErr: field.ErrorList{
 				&field.Error{
-					Type:   field.ErrorTypeInvalid,
-					Field:  "featureGates",
-					Detail: "TASReplaceNodeDueToNotReadyOverFixedTime is enabled, but depends on features that are disabled: [TASFailedNodeReplacement]",
+					Type:  field.ErrorTypeInvalid,
+					Field: "featureGates",
 				},
 			},
 		},
@@ -2424,7 +3390,6 @@ func TestLoadAndValidateFeatureGates(t *testing.T) {
 				string(features.ElasticJobsViaWorkloadSlicesWithTAS): true,
 				string(features.TopologyAwareScheduling):             true,
 				string(features.ElasticJobsViaWorkloadSlices):        false,
-				string(features.TASProfileMixed):                     false,
 			},
 			wantErr: field.ErrorList{
 				&field.Error{
@@ -2439,10 +3404,9 @@ func TestLoadAndValidateFeatureGates(t *testing.T) {
 				string(features.ElasticJobsViaWorkloadSlicesWithTAS):         true,
 				string(features.ElasticJobsViaWorkloadSlices):                true,
 				string(features.TopologyAwareScheduling):                     false,
+				string(features.TASResidualPodAccounting):                    false,
 				string(features.TASRejectFalseUnconstrainedTopology):         false,
 				string(features.TASNodeFeasibilityForAllLevels):              false,
-				string(features.TASHandleOverlappingFlavors):                 false,
-				string(features.TASProfileMixed):                             false,
 				string(features.TASFailedNodeReplacement):                    false,
 				string(features.TASFailedNodeReplacementFailFast):            false,
 				string(features.TASReplaceNodeOnPodTermination):              false,
@@ -2466,23 +3430,21 @@ func TestLoadAndValidateFeatureGates(t *testing.T) {
 				string(features.ElasticJobsViaWorkloadSlicesWithTAS): true,
 				string(features.ElasticJobsViaWorkloadSlices):        true,
 				string(features.TopologyAwareScheduling):             true,
-				string(features.TASProfileMixed):                     false,
 			},
 		},
 		"multiple FG validation errors at once": {
 			featureGateMap: map[string]bool{
-				string(features.TASProfileMixed):                             true,
 				string(features.TopologyAwareScheduling):                     false,
+				string(features.TASResidualPodAccounting):                    false,
 				string(features.TASRejectFalseUnconstrainedTopology):         false,
 				string(features.TASNodeFeasibilityForAllLevels):              false,
-				string(features.TASHandleOverlappingFlavors):                 true,
 				string(features.ElasticJobsViaWorkloadSlicesWithTAS):         true,
 				string(features.ElasticJobsViaWorkloadSlices):                false,
 				string(features.TASFailedNodeReplacement):                    false,
 				string(features.TASFailedNodeReplacementFailFast):            false,
 				string(features.TASReplaceNodeOnPodTermination):              false,
 				string(features.TASReplaceNodeOnNodeTaints):                  false,
-				string(features.TASMultiLayerTopology):                       false,
+				string(features.TASMultiLayerTopology):                       true,
 				string(features.TASRecomputeAssignmentWithinSchedulingCycle): false,
 				string(features.TASGroupedPodSetSlicing):                     false,
 				string(features.TASLeaderPodSetFeasibility):                  false,
@@ -2492,31 +3454,6 @@ func TestLoadAndValidateFeatureGates(t *testing.T) {
 				&field.Error{
 					Type:  field.ErrorTypeInvalid,
 					Field: "featureGates",
-				},
-			},
-		},
-		"TASHandleOverlappingFlavors requires TopologyAwareScheduling": {
-			featureGateMap: map[string]bool{
-				string(features.TopologyAwareScheduling):                     false,
-				string(features.TASRejectFalseUnconstrainedTopology):         false,
-				string(features.TASNodeFeasibilityForAllLevels):              false,
-				string(features.TASProfileMixed):                             false,
-				string(features.TASHandleOverlappingFlavors):                 true,
-				string(features.TASFailedNodeReplacement):                    false,
-				string(features.TASFailedNodeReplacementFailFast):            false,
-				string(features.TASReplaceNodeOnPodTermination):              false,
-				string(features.TASReplaceNodeOnNodeTaints):                  false,
-				string(features.TASMultiLayerTopology):                       false,
-				string(features.TASRecomputeAssignmentWithinSchedulingCycle): false,
-				string(features.TASGroupedPodSetSlicing):                     false,
-				string(features.TASLeaderPodSetFeasibility):                  false,
-				string(features.TASPartialSlices):                            false,
-			},
-			wantErr: field.ErrorList{
-				&field.Error{
-					Type:   field.ErrorTypeInvalid,
-					Field:  "featureGates",
-					Detail: "TASHandleOverlappingFlavors is enabled, but depends on features that are disabled: [TopologyAwareScheduling]",
 				},
 			},
 		},
@@ -2530,12 +3467,13 @@ func TestLoadAndValidateFeatureGates(t *testing.T) {
 				// them report their own unmet dependency and bury the one under test.
 				string(features.KueueDRAIntegrationExtendedResource):         false,
 				string(features.KueueDRAIntegrationPartitionableDevices):     false,
+				string(features.KueueDRAIntegrationConsumableCapacity):       false,
+				string(features.KueueDRAIntegrationPrioritizedList):          false,
 				string(features.TopologyAwareScheduling):                     false,
+				string(features.TASResidualPodAccounting):                    false,
 				string(features.TASNodeFeasibilityForAllLevels):              false,
 				string(features.TASGroupedPodSetSlicing):                     false,
 				string(features.TASLeaderPodSetFeasibility):                  false,
-				string(features.TASProfileMixed):                             false,
-				string(features.TASHandleOverlappingFlavors):                 false,
 				string(features.TASFailedNodeReplacement):                    false,
 				string(features.TASFailedNodeReplacementFailFast):            false,
 				string(features.TASReplaceNodeOnPodTermination):              false,
@@ -2568,12 +3506,11 @@ func TestLoadAndValidateFeatureGates(t *testing.T) {
 		"TASNodeFeasibilityForAllLevels requires TopologyAwareScheduling": {
 			featureGateMap: map[string]bool{
 				string(features.TopologyAwareScheduling):                     false,
+				string(features.TASResidualPodAccounting):                    false,
 				string(features.TASRejectFalseUnconstrainedTopology):         false,
 				string(features.TASNodeFeasibilityForAllLevels):              true,
 				string(features.TASGroupedPodSetSlicing):                     false,
 				string(features.TASLeaderPodSetFeasibility):                  false,
-				string(features.TASProfileMixed):                             false,
-				string(features.TASHandleOverlappingFlavors):                 false,
 				string(features.TASFailedNodeReplacement):                    false,
 				string(features.TASFailedNodeReplacementFailFast):            false,
 				string(features.TASReplaceNodeOnPodTermination):              false,
@@ -2590,20 +3527,13 @@ func TestLoadAndValidateFeatureGates(t *testing.T) {
 				},
 			},
 		},
-		"TASHandleOverlappingFlavors valid when all dependencies enabled": {
-			featureGateMap: map[string]bool{
-				string(features.TopologyAwareScheduling):     true,
-				string(features.TASHandleOverlappingFlavors): true,
-			},
-		},
 		"TASRecomputeAssignmentWithinSchedulingCycle requires TopologyAwareScheduling": {
 			featureGateMap: map[string]bool{
 				string(features.TASRecomputeAssignmentWithinSchedulingCycle): true,
 				string(features.TopologyAwareScheduling):                     false,
+				string(features.TASResidualPodAccounting):                    false,
 				string(features.TASRejectFalseUnconstrainedTopology):         false,
 				string(features.TASNodeFeasibilityForAllLevels):              false,
-				string(features.TASProfileMixed):                             false,
-				string(features.TASHandleOverlappingFlavors):                 false,
 				string(features.TASFailedNodeReplacement):                    false,
 				string(features.TASFailedNodeReplacementFailFast):            false,
 				string(features.TASReplaceNodeOnPodTermination):              false,
@@ -2624,10 +3554,9 @@ func TestLoadAndValidateFeatureGates(t *testing.T) {
 		"TASFailedNodeReplacement requires TopologyAwareScheduling": {
 			featureGateMap: map[string]bool{
 				string(features.TopologyAwareScheduling):                     false,
+				string(features.TASResidualPodAccounting):                    false,
 				string(features.TASRejectFalseUnconstrainedTopology):         false,
 				string(features.TASNodeFeasibilityForAllLevels):              false,
-				string(features.TASProfileMixed):                             false,
-				string(features.TASHandleOverlappingFlavors):                 false,
 				string(features.TASFailedNodeReplacement):                    true,
 				string(features.TASFailedNodeReplacementFailFast):            false,
 				string(features.TASReplaceNodeOnPodTermination):              false,
@@ -2649,10 +3578,9 @@ func TestLoadAndValidateFeatureGates(t *testing.T) {
 		"TASLeaderPodSetFeasibility requires TopologyAwareScheduling": {
 			featureGateMap: map[string]bool{
 				string(features.TopologyAwareScheduling):                     false,
+				string(features.TASResidualPodAccounting):                    false,
 				string(features.TASRejectFalseUnconstrainedTopology):         false,
 				string(features.TASNodeFeasibilityForAllLevels):              false,
-				string(features.TASProfileMixed):                             false,
-				string(features.TASHandleOverlappingFlavors):                 false,
 				string(features.TASFailedNodeReplacement):                    false,
 				string(features.TASFailedNodeReplacementFailFast):            false,
 				string(features.TASReplaceNodeOnPodTermination):              false,
@@ -2672,13 +3600,85 @@ func TestLoadAndValidateFeatureGates(t *testing.T) {
 				},
 			},
 		},
-		"TASBalancedPlacement requires TopologyAwareScheduling": {
+		"TASResidualPodAccounting requires TopologyAwareScheduling": {
+			featureGateMap: map[string]bool{
+				string(features.TopologyAwareScheduling):                     false,
+				string(features.TASResidualPodAccounting):                    true,
+				string(features.TASRejectFalseUnconstrainedTopology):         false,
+				string(features.TASNodeFeasibilityForAllLevels):              false,
+				string(features.TASFailedNodeReplacement):                    false,
+				string(features.TASFailedNodeReplacementFailFast):            false,
+				string(features.TASReplaceNodeOnPodTermination):              false,
+				string(features.TASReplaceNodeOnNodeTaints):                  false,
+				string(features.TASBalancedPlacement):                        false,
+				string(features.TASMultiLayerTopology):                       false,
+				string(features.TASRecomputeAssignmentWithinSchedulingCycle): false,
+				string(features.TASGroupedPodSetSlicing):                     false,
+				string(features.TASLeaderPodSetFeasibility):                  false,
+				string(features.TASPartialSlices):                            false,
+			},
+			wantErr: field.ErrorList{
+				&field.Error{
+					Type:   field.ErrorTypeInvalid,
+					Field:  "featureGates",
+					Detail: "TASResidualPodAccounting is enabled, but depends on features that are disabled: [TopologyAwareScheduling]",
+				},
+			},
+		},
+		"default TASResidualPodAccounting requires TopologyAwareScheduling": {
 			featureGateMap: map[string]bool{
 				string(features.TopologyAwareScheduling):                     false,
 				string(features.TASRejectFalseUnconstrainedTopology):         false,
 				string(features.TASNodeFeasibilityForAllLevels):              false,
-				string(features.TASProfileMixed):                             false,
-				string(features.TASHandleOverlappingFlavors):                 false,
+				string(features.TASFailedNodeReplacement):                    false,
+				string(features.TASFailedNodeReplacementFailFast):            false,
+				string(features.TASReplaceNodeOnPodTermination):              false,
+				string(features.TASReplaceNodeOnNodeTaints):                  false,
+				string(features.TASBalancedPlacement):                        false,
+				string(features.TASMultiLayerTopology):                       false,
+				string(features.TASRecomputeAssignmentWithinSchedulingCycle): false,
+				string(features.TASGroupedPodSetSlicing):                     false,
+				string(features.TASLeaderPodSetFeasibility):                  false,
+				string(features.TASPartialSlices):                            false,
+			},
+			wantErr: field.ErrorList{
+				&field.Error{
+					Type:   field.ErrorTypeInvalid,
+					Field:  "featureGates",
+					Detail: "TASResidualPodAccounting is enabled, but depends on features that are disabled: [TopologyAwareScheduling]",
+				},
+			},
+		},
+		"TASResidualPodAccounting and TopologyAwareScheduling can both be disabled": {
+			featureGateMap: map[string]bool{
+				string(features.TopologyAwareScheduling):                     false,
+				string(features.TASResidualPodAccounting):                    false,
+				string(features.TASRejectFalseUnconstrainedTopology):         false,
+				string(features.TASNodeFeasibilityForAllLevels):              false,
+				string(features.TASFailedNodeReplacement):                    false,
+				string(features.TASFailedNodeReplacementFailFast):            false,
+				string(features.TASReplaceNodeOnPodTermination):              false,
+				string(features.TASReplaceNodeOnNodeTaints):                  false,
+				string(features.TASBalancedPlacement):                        false,
+				string(features.TASMultiLayerTopology):                       false,
+				string(features.TASRecomputeAssignmentWithinSchedulingCycle): false,
+				string(features.TASGroupedPodSetSlicing):                     false,
+				string(features.TASLeaderPodSetFeasibility):                  false,
+				string(features.TASPartialSlices):                            false,
+			},
+		},
+		"TASResidualPodAccounting valid when TopologyAwareScheduling is enabled": {
+			featureGateMap: map[string]bool{
+				string(features.TopologyAwareScheduling):  true,
+				string(features.TASResidualPodAccounting): true,
+			},
+		},
+		"TASBalancedPlacement requires TopologyAwareScheduling": {
+			featureGateMap: map[string]bool{
+				string(features.TopologyAwareScheduling):                     false,
+				string(features.TASResidualPodAccounting):                    false,
+				string(features.TASRejectFalseUnconstrainedTopology):         false,
+				string(features.TASNodeFeasibilityForAllLevels):              false,
 				string(features.TASFailedNodeReplacement):                    false,
 				string(features.TASFailedNodeReplacementFailFast):            false,
 				string(features.TASReplaceNodeOnPodTermination):              false,
@@ -2701,10 +3701,9 @@ func TestLoadAndValidateFeatureGates(t *testing.T) {
 		"TASReplaceNodeOnNodeTaints requires TopologyAwareScheduling": {
 			featureGateMap: map[string]bool{
 				string(features.TopologyAwareScheduling):                     false,
+				string(features.TASResidualPodAccounting):                    false,
 				string(features.TASRejectFalseUnconstrainedTopology):         false,
 				string(features.TASNodeFeasibilityForAllLevels):              false,
-				string(features.TASProfileMixed):                             false,
-				string(features.TASHandleOverlappingFlavors):                 false,
 				string(features.TASFailedNodeReplacement):                    false,
 				string(features.TASFailedNodeReplacementFailFast):            false,
 				string(features.TASReplaceNodeOnPodTermination):              false,
@@ -2726,10 +3725,9 @@ func TestLoadAndValidateFeatureGates(t *testing.T) {
 		"TASMultiLayerTopology requires TopologyAwareScheduling": {
 			featureGateMap: map[string]bool{
 				string(features.TopologyAwareScheduling):                     false,
+				string(features.TASResidualPodAccounting):                    false,
 				string(features.TASRejectFalseUnconstrainedTopology):         false,
 				string(features.TASNodeFeasibilityForAllLevels):              false,
-				string(features.TASProfileMixed):                             false,
-				string(features.TASHandleOverlappingFlavors):                 false,
 				string(features.TASFailedNodeReplacement):                    false,
 				string(features.TASFailedNodeReplacementFailFast):            false,
 				string(features.TASReplaceNodeOnPodTermination):              false,
@@ -2751,9 +3749,8 @@ func TestLoadAndValidateFeatureGates(t *testing.T) {
 		"TASTopologySpreading requires TopologyAwareScheduling": {
 			featureGateMap: map[string]bool{
 				string(features.TopologyAwareScheduling):                     false,
+				string(features.TASResidualPodAccounting):                    false,
 				string(features.TASRejectFalseUnconstrainedTopology):         false,
-				string(features.TASProfileMixed):                             false,
-				string(features.TASHandleOverlappingFlavors):                 false,
 				string(features.TASFailedNodeReplacement):                    false,
 				string(features.TASFailedNodeReplacementFailFast):            false,
 				string(features.TASReplaceNodeOnPodTermination):              false,
@@ -2777,10 +3774,9 @@ func TestLoadAndValidateFeatureGates(t *testing.T) {
 		"TASRejectFalseUnconstrainedTopology requires TopologyAwareScheduling": {
 			featureGateMap: map[string]bool{
 				string(features.TopologyAwareScheduling):                     false,
+				string(features.TASResidualPodAccounting):                    false,
 				string(features.TASRejectFalseUnconstrainedTopology):         true,
 				string(features.TASNodeFeasibilityForAllLevels):              false,
-				string(features.TASProfileMixed):                             false,
-				string(features.TASHandleOverlappingFlavors):                 false,
 				string(features.TASFailedNodeReplacement):                    false,
 				string(features.TASFailedNodeReplacementFailFast):            false,
 				string(features.TASReplaceNodeOnPodTermination):              false,
@@ -2802,10 +3798,9 @@ func TestLoadAndValidateFeatureGates(t *testing.T) {
 		"TASRespectNodeAffinityPreferred requires TopologyAwareScheduling": {
 			featureGateMap: map[string]bool{
 				string(features.TopologyAwareScheduling):                     false,
+				string(features.TASResidualPodAccounting):                    false,
 				string(features.TASRejectFalseUnconstrainedTopology):         false,
 				string(features.TASNodeFeasibilityForAllLevels):              false,
-				string(features.TASProfileMixed):                             false,
-				string(features.TASHandleOverlappingFlavors):                 false,
 				string(features.TASFailedNodeReplacement):                    false,
 				string(features.TASFailedNodeReplacementFailFast):            false,
 				string(features.TASReplaceNodeOnPodTermination):              false,
@@ -2830,10 +3825,9 @@ func TestLoadAndValidateFeatureGates(t *testing.T) {
 				string(features.TASGroupedPodSetSlicing):                     true,
 				string(features.TASLeaderPodSetFeasibility):                  false,
 				string(features.TopologyAwareScheduling):                     false,
+				string(features.TASResidualPodAccounting):                    false,
 				string(features.TASRejectFalseUnconstrainedTopology):         false,
 				string(features.TASNodeFeasibilityForAllLevels):              false,
-				string(features.TASProfileMixed):                             false,
-				string(features.TASHandleOverlappingFlavors):                 false,
 				string(features.TASFailedNodeReplacement):                    false,
 				string(features.TASFailedNodeReplacementFailFast):            false,
 				string(features.TASReplaceNodeOnPodTermination):              false,
@@ -2856,10 +3850,9 @@ func TestLoadAndValidateFeatureGates(t *testing.T) {
 				string(features.TASGroupedPodSetSlicing):                     false,
 				string(features.TASLeaderPodSetFeasibility):                  false,
 				string(features.TopologyAwareScheduling):                     false,
+				string(features.TASResidualPodAccounting):                    false,
 				string(features.TASRejectFalseUnconstrainedTopology):         false,
 				string(features.TASNodeFeasibilityForAllLevels):              false,
-				string(features.TASProfileMixed):                             false,
-				string(features.TASHandleOverlappingFlavors):                 false,
 				string(features.TASFailedNodeReplacement):                    false,
 				string(features.TASFailedNodeReplacementFailFast):            false,
 				string(features.TASReplaceNodeOnPodTermination):              false,
@@ -2906,13 +3899,21 @@ func TestLoadAndValidateFeatureGates(t *testing.T) {
 				},
 			},
 		},
+		"disabling TAS failed-node replacement does not require the deferral gate": {
+			featureGateMap: map[string]bool{
+				string(features.TopologyAwareScheduling):          true,
+				string(features.TASFailedNodeReplacement):         false,
+				string(features.TASFailedNodeReplacementFailFast): false,
+				string(features.TASReplaceNodeOnPodTermination):   false,
+				string(features.TASMultiLayerTopology):            false,
+			},
+		},
 		"TASFailedNodeReplacementFailFast requires both TopologyAwareScheduling and TASFailedNodeReplacement": {
 			featureGateMap: map[string]bool{
 				string(features.TopologyAwareScheduling):                     false,
+				string(features.TASResidualPodAccounting):                    false,
 				string(features.TASRejectFalseUnconstrainedTopology):         false,
 				string(features.TASNodeFeasibilityForAllLevels):              false,
-				string(features.TASProfileMixed):                             false,
-				string(features.TASHandleOverlappingFlavors):                 false,
 				string(features.TASFailedNodeReplacement):                    false,
 				string(features.TASFailedNodeReplacementFailFast):            true,
 				string(features.TASReplaceNodeOnPodTermination):              false,
@@ -2933,10 +3934,9 @@ func TestLoadAndValidateFeatureGates(t *testing.T) {
 		"TASReplaceNodeOnPodTermination requires both TopologyAwareScheduling and TASFailedNodeReplacement": {
 			featureGateMap: map[string]bool{
 				string(features.TopologyAwareScheduling):                     false,
+				string(features.TASResidualPodAccounting):                    false,
 				string(features.TASRejectFalseUnconstrainedTopology):         false,
 				string(features.TASNodeFeasibilityForAllLevels):              false,
-				string(features.TASProfileMixed):                             false,
-				string(features.TASHandleOverlappingFlavors):                 false,
 				string(features.TASFailedNodeReplacement):                    false,
 				string(features.TASFailedNodeReplacementFailFast):            false,
 				string(features.TASReplaceNodeOnPodTermination):              true,
@@ -2956,18 +3956,18 @@ func TestLoadAndValidateFeatureGates(t *testing.T) {
 		},
 		"all TAS sub-features valid when TopologyAwareScheduling and TASFailedNodeReplacement enabled": {
 			featureGateMap: map[string]bool{
-				string(features.TopologyAwareScheduling):          true,
-				string(features.TASFailedNodeReplacement):         true,
-				string(features.TASFailedNodeReplacementFailFast): true,
-				string(features.TASReplaceNodeOnPodTermination):   true,
-				string(features.TASBalancedPlacement):             true,
-				string(features.TASReplaceNodeOnNodeTaints):       true,
-				string(features.TASMultiLayerTopology):            true,
-				string(features.TASRespectNodeAffinityPreferred):  true,
-				string(features.TASHandleOverlappingFlavors):      true,
-				string(features.TASGroupedPodSetSlicing):          true,
-				string(features.TASPartialSlices):                 true,
-				string(features.TASLeaderPodSetFeasibility):       false,
+				string(features.TopologyAwareScheduling):                                    true,
+				string(features.TASFailedNodeReplacement):                                   true,
+				string(features.TASFailedNodeReplacementFailFast):                           true,
+				string(features.TASNodeReplacementDeferFailFastWhenUsefulInflightEvictions): true,
+				string(features.TASReplaceNodeOnPodTermination):                             true,
+				string(features.TASBalancedPlacement):                                       true,
+				string(features.TASReplaceNodeOnNodeTaints):                                 true,
+				string(features.TASMultiLayerTopology):                                      true,
+				string(features.TASRespectNodeAffinityPreferred):                            true,
+				string(features.TASGroupedPodSetSlicing):                                    true,
+				string(features.TASPartialSlices):                                           true,
+				string(features.TASLeaderPodSetFeasibility):                                 false,
 			},
 		},
 		"KueueDRAIntegrationExtendedResource requires KueueDRAIntegration": {
@@ -3009,7 +4009,9 @@ func TestLoadAndValidateFeatureGates(t *testing.T) {
 	}
 	for name, tc := range cases {
 		t.Run(name, func(t *testing.T) {
-			// Ensure clean up is registered for the feature gates to their default values
+			// LoadAndValidateFeatureGates mutates the process-wide gate state.
+			// Capture it here so each case starts from the real defaults, then
+			// restore it after the subtest.
 			features.SetFeatureGatesDuringTest(t, nil)
 			got := LoadAndValidateFeatureGates(tc.featureGatesCLI, tc.featureGateMap)
 			// Ignore "Detail" field when multiple feature gate dependency errors occur (or when ignoreDetail is set/Detail is empty),
@@ -3023,6 +4025,14 @@ func TestLoadAndValidateFeatureGates(t *testing.T) {
 				t.Errorf("Unexpected result from LoadAndValidateFeatureGates (-want,+got):\n%s", diff)
 			}
 		})
+	}
+}
+
+func TestAllAlphaFeatureGates(t *testing.T) {
+	features.SetFeatureGatesDuringTest(t, nil)
+	errs := LoadAndValidateFeatureGates("AllAlpha=true,AllBeta=true,DisableWaitForPodsReady=false", nil)
+	if len(errs) != 0 {
+		t.Errorf("Expected success for AllAlpha=true,AllBeta=true,DisableWaitForPodsReady=false, got %v", errs)
 	}
 }
 
@@ -3656,6 +4666,105 @@ func TestValidateDeviceClassMappings(t *testing.T) {
 	}
 }
 
+func TestValidateExcludeDeviceClassNames(t *testing.T) {
+	testCases := map[string]struct {
+		cfg         *configapi.Configuration
+		gateEnabled bool
+		wantErr     field.ErrorList
+	}{
+		"nil resources": {
+			cfg: &configapi.Configuration{},
+		},
+		"empty list with the gate off": {
+			cfg: &configapi.Configuration{Resources: &configapi.Resources{ExcludeDeviceClassNames: []corev1.ResourceName{}}},
+		},
+		"non-empty list with the gate off": {
+			cfg: &configapi.Configuration{Resources: &configapi.Resources{
+				ExcludeDeviceClassNames: []corev1.ResourceName{"mrdma.google.com"},
+			}},
+			wantErr: field.ErrorList{
+				&field.Error{Type: field.ErrorTypeForbidden, Field: "resources.excludeDeviceClassNames"},
+			},
+		},
+		"valid list next to a mapping": {
+			gateEnabled: true,
+			cfg: &configapi.Configuration{Resources: &configapi.Resources{
+				DeviceClassMappings: []configapi.DeviceClassMapping{
+					{Name: "example.com/gpu", DeviceClassNames: []corev1.ResourceName{"gpu.example.com"}},
+				},
+				ExcludeDeviceClassNames: []corev1.ResourceName{"mrdma.google.com", "netdev.google.com", "compute-domain-default-channel.nvidia.com"},
+			}},
+		},
+		"exactly max names": {
+			gateEnabled: true,
+			cfg: &configapi.Configuration{Resources: &configapi.Resources{
+				ExcludeDeviceClassNames: []corev1.ResourceName{
+					"nic-0.example.com", "nic-1.example.com", "nic-2.example.com", "nic-3.example.com",
+					"nic-4.example.com", "nic-5.example.com", "nic-6.example.com", "nic-7.example.com",
+					"nic-8.example.com", "nic-9.example.com", "nic-10.example.com", "nic-11.example.com",
+					"nic-12.example.com", "nic-13.example.com", "nic-14.example.com", "nic-15.example.com",
+				},
+			}},
+		},
+		"too many names": {
+			gateEnabled: true,
+			cfg: &configapi.Configuration{Resources: &configapi.Resources{
+				ExcludeDeviceClassNames: []corev1.ResourceName{
+					"nic-0.example.com", "nic-1.example.com", "nic-2.example.com", "nic-3.example.com",
+					"nic-4.example.com", "nic-5.example.com", "nic-6.example.com", "nic-7.example.com",
+					"nic-8.example.com", "nic-9.example.com", "nic-10.example.com", "nic-11.example.com",
+					"nic-12.example.com", "nic-13.example.com", "nic-14.example.com", "nic-15.example.com",
+					"nic-16.example.com",
+				},
+			}},
+			wantErr: field.ErrorList{
+				&field.Error{Type: field.ErrorTypeTooMany, Field: "resources.excludeDeviceClassNames"},
+			},
+		},
+		"invalid and duplicate names": {
+			gateEnabled: true,
+			cfg: &configapi.Configuration{Resources: &configapi.Resources{
+				ExcludeDeviceClassNames: []corev1.ResourceName{"mrdma.google.com", "@invalid", "mrdma.google.com"},
+			}},
+			wantErr: field.ErrorList{
+				&field.Error{Type: field.ErrorTypeInvalid, Field: "resources.excludeDeviceClassNames[1]"},
+				&field.Error{Type: field.ErrorTypeDuplicate, Field: "resources.excludeDeviceClassNames[2]"},
+			},
+		},
+		"name longer than 253 characters": {
+			gateEnabled: true,
+			cfg: &configapi.Configuration{Resources: &configapi.Resources{
+				ExcludeDeviceClassNames: []corev1.ResourceName{corev1.ResourceName(strings.Repeat("a", 250) + ".com/nic")},
+			}},
+			wantErr: field.ErrorList{
+				&field.Error{Type: field.ErrorTypeInvalid, Field: "resources.excludeDeviceClassNames[0]"},
+				&field.Error{Type: field.ErrorTypeInvalid, Field: "resources.excludeDeviceClassNames[0]"},
+			},
+		},
+		"class that is also mapped": {
+			gateEnabled: true,
+			cfg: &configapi.Configuration{Resources: &configapi.Resources{
+				DeviceClassMappings: []configapi.DeviceClassMapping{
+					{Name: "example.com/gpu", DeviceClassNames: []corev1.ResourceName{"gpu.example.com"}},
+				},
+				ExcludeDeviceClassNames: []corev1.ResourceName{"mrdma.google.com", "gpu.example.com"},
+			}},
+			wantErr: field.ErrorList{
+				&field.Error{Type: field.ErrorTypeInvalid, Field: "resources.excludeDeviceClassNames[1]"},
+			},
+		},
+	}
+	for name, tc := range testCases {
+		t.Run(name, func(t *testing.T) {
+			features.SetFeatureGateDuringTest(t, features.KueueDRAExcludeDeviceClasses, tc.gateEnabled)
+			got := validateExcludeDeviceClassNames(tc.cfg)
+			if diff := cmp.Diff(tc.wantErr, got, cmpopts.IgnoreFields(field.Error{}, "BadValue", "Detail")); diff != "" {
+				t.Errorf("validateExcludeDeviceClassNames() returned unexpected error (-want,+got):\n%s", diff)
+			}
+		})
+	}
+}
+
 func TestValidateCustomLabels(t *testing.T) {
 	testCases := map[string]struct {
 		cfg     *configapi.Configuration
@@ -4107,4 +5216,52 @@ func TestValidateCustomLabels(t *testing.T) {
 			t.Errorf("unexpected error details (-want,+got):\n%s", diff)
 		}
 	})
+}
+
+// TestValidateAdmissionFairSharingErrorValues checks that each error reports the
+// value its field path names.
+func TestValidateAdmissionFairSharingErrorValues(t *testing.T) {
+	cases := map[string]struct {
+		afs     *configapi.AdmissionFairSharing
+		wantErr field.ErrorList
+	}{
+		"half-life": {
+			afs: &configapi.AdmissionFairSharing{
+				UsageHalfLifeTime:     metav1.Duration{Duration: -time.Second},
+				UsageSamplingInterval: metav1.Duration{Duration: time.Second},
+			},
+			wantErr: field.ErrorList{
+				field.Invalid(afsPath.Child("usageHalfLifeTime"), metav1.Duration{Duration: -time.Second}, apimachineryvalidation.IsNegativeErrorMsg),
+			},
+		},
+		"sampling interval": {
+			afs: &configapi.AdmissionFairSharing{
+				UsageHalfLifeTime:     metav1.Duration{Duration: 5 * time.Minute},
+				UsageSamplingInterval: metav1.Duration{Duration: -time.Second},
+			},
+			wantErr: field.ErrorList{
+				field.Invalid(afsPath.Child("usageSamplingInterval"), metav1.Duration{Duration: -time.Second}, "must be greater than 0"),
+			},
+		},
+		"one resource weight of several": {
+			afs: &configapi.AdmissionFairSharing{
+				UsageSamplingInterval: metav1.Duration{Duration: time.Second},
+				ResourceWeights: map[corev1.ResourceName]float64{
+					corev1.ResourceCPU:    -0.5,
+					corev1.ResourceMemory: 1,
+				},
+			},
+			wantErr: field.ErrorList{
+				field.Invalid(afsResourceWeightsPath.Key(string(corev1.ResourceCPU)), float64(-0.5), apimachineryvalidation.IsNegativeErrorMsg),
+			},
+		},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			errs := validateAdmissionFairSharing(&configapi.Configuration{AdmissionFairSharing: tc.afs})
+			if diff := cmp.Diff(tc.wantErr, errs); diff != "" {
+				t.Errorf("unexpected errors (-want +got):\n%s", diff)
+			}
+		})
+	}
 }

@@ -23,7 +23,11 @@ import (
 	"github.com/google/go-cmp/cmp"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/client-go/tools/leaderelection/resourcelock"
 	componentconfigv1alpha1 "k8s.io/component-base/config/v1alpha1"
+	"k8s.io/component-base/featuregate"
+
+	"sigs.k8s.io/kueue/pkg/features"
 )
 
 const (
@@ -44,7 +48,7 @@ func TestSetDefaults_Configuration(t *testing.T) {
 			LeaseDuration: metav1.Duration{Duration: DefaultLeaderElectionLeaseDuration},
 			RenewDeadline: metav1.Duration{Duration: DefaultLeaderElectionRenewDeadline},
 			RetryPeriod:   metav1.Duration{Duration: DefaultLeaderElectionRetryPeriod},
-			ResourceLock:  "leases",
+			ResourceLock:  resourcelock.LeasesResourceLock,
 			ResourceName:  "c1f6bfd2.kueue.x-k8s.io",
 		},
 		Webhook: ControllerWebhook{
@@ -120,12 +124,17 @@ func TestSetDefaults_Configuration(t *testing.T) {
 		},
 	}
 
+	defaultInadmissibleWorkloadRequeuer := &InadmissibleWorkloadRequeuer{
+		BatchPeriod: &metav1.Duration{Duration: DefaultInadmissibleWorkloadRequeuerBatchPeriod},
+	}
+
 	podsReadyTimeoutOverwrite := metav1.Duration{Duration: time.Minute}
 	customTimeout := metav1.Duration{Duration: 5 * time.Minute}
 
 	testCases := map[string]struct {
-		original *Configuration
-		want     *Configuration
+		featureGates map[featuregate.Feature]bool
+		original     *Configuration
+		want         *Configuration
 	}{
 		"defaulting namespace": {
 			original: &Configuration{
@@ -144,6 +153,7 @@ func TestSetDefaults_Configuration(t *testing.T) {
 				MultiKueue:                   defaultMultiKueue,
 				ManagedJobsNamespaceSelector: defaultManagedJobsNamespaceSelector,
 				VisibilityServer:             defaultVisibilityServer,
+				InadmissibleWorkloadRequeuer: defaultInadmissibleWorkloadRequeuer,
 				WaitForPodsReady:             defaultWaitForPodsReady,
 			},
 		},
@@ -187,6 +197,7 @@ func TestSetDefaults_Configuration(t *testing.T) {
 				MultiKueue:                   defaultMultiKueue,
 				ManagedJobsNamespaceSelector: defaultManagedJobsNamespaceSelector,
 				VisibilityServer:             defaultVisibilityServer,
+				InadmissibleWorkloadRequeuer: defaultInadmissibleWorkloadRequeuer,
 				WaitForPodsReady:             defaultWaitForPodsReady,
 			},
 		},
@@ -197,7 +208,8 @@ func TestSetDefaults_Configuration(t *testing.T) {
 					CertDir: overwriteWebhookCertDir,
 				},
 				Metrics: ControllerMetrics{
-					BindAddress: overwriteMetricBindAddress,
+					AccessControlMode: new(MetricsAccessControlModeNone),
+					BindAddress:       overwriteMetricBindAddress,
 					LocalQueueMetrics: &LocalQueueMetrics{
 						Enable: false,
 					},
@@ -226,7 +238,8 @@ func TestSetDefaults_Configuration(t *testing.T) {
 					CertDir: overwriteWebhookCertDir,
 				},
 				Metrics: ControllerMetrics{
-					BindAddress: overwriteMetricBindAddress,
+					AccessControlMode: new(MetricsAccessControlModeNone),
+					BindAddress:       overwriteMetricBindAddress,
 					LocalQueueMetrics: &LocalQueueMetrics{
 						Enable: false,
 					},
@@ -250,6 +263,7 @@ func TestSetDefaults_Configuration(t *testing.T) {
 				MultiKueue:                   defaultMultiKueue,
 				ManagedJobsNamespaceSelector: defaultManagedJobsNamespaceSelector,
 				VisibilityServer:             defaultVisibilityServer,
+				InadmissibleWorkloadRequeuer: defaultInadmissibleWorkloadRequeuer,
 				WaitForPodsReady:             defaultWaitForPodsReady,
 			},
 		},
@@ -293,6 +307,7 @@ func TestSetDefaults_Configuration(t *testing.T) {
 				MultiKueue:                   defaultMultiKueue,
 				ManagedJobsNamespaceSelector: defaultManagedJobsNamespaceSelector,
 				VisibilityServer:             defaultVisibilityServer,
+				InadmissibleWorkloadRequeuer: defaultInadmissibleWorkloadRequeuer,
 				WaitForPodsReady:             defaultWaitForPodsReady,
 			},
 		},
@@ -313,6 +328,7 @@ func TestSetDefaults_Configuration(t *testing.T) {
 				MultiKueue:                   defaultMultiKueue,
 				ManagedJobsNamespaceSelector: overwriteNamespaceSelector,
 				VisibilityServer:             defaultVisibilityServer,
+				InadmissibleWorkloadRequeuer: defaultInadmissibleWorkloadRequeuer,
 				WaitForPodsReady:             defaultWaitForPodsReady,
 			},
 		},
@@ -334,6 +350,7 @@ func TestSetDefaults_Configuration(t *testing.T) {
 				MultiKueue:                   defaultMultiKueue,
 				ManagedJobsNamespaceSelector: overwriteNamespaceSelector,
 				VisibilityServer:             defaultVisibilityServer,
+				InadmissibleWorkloadRequeuer: defaultInadmissibleWorkloadRequeuer,
 				WaitForPodsReady:             defaultWaitForPodsReady,
 			},
 		},
@@ -362,6 +379,35 @@ func TestSetDefaults_Configuration(t *testing.T) {
 				MultiKueue:                   defaultMultiKueue,
 				ManagedJobsNamespaceSelector: overwriteNamespaceSelector,
 				VisibilityServer:             defaultVisibilityServer,
+				InadmissibleWorkloadRequeuer: defaultInadmissibleWorkloadRequeuer,
+				WaitForPodsReady:             defaultWaitForPodsReady,
+			},
+		},
+		"should not default zero values in custom ClientConnection": {
+			original: &Configuration{
+				ClientConnection: &ClientConnection{
+					QPS:   new(float32(0)),
+					Burst: new(int32(0)),
+				},
+				InternalCertManagement: &InternalCertManagement{
+					Enable: new(false),
+				},
+			},
+			want: &Configuration{
+				Namespace:         new(DefaultNamespace),
+				ControllerManager: defaultCtrlManagerConfigurationSpec,
+				InternalCertManagement: &InternalCertManagement{
+					Enable: new(false),
+				},
+				ClientConnection: &ClientConnection{
+					QPS:   new(float32(0)),
+					Burst: new(int32(0)),
+				},
+				Integrations:                 defaultIntegrations,
+				MultiKueue:                   defaultMultiKueue,
+				ManagedJobsNamespaceSelector: defaultManagedJobsNamespaceSelector,
+				VisibilityServer:             defaultVisibilityServer,
+				InadmissibleWorkloadRequeuer: defaultInadmissibleWorkloadRequeuer,
 				WaitForPodsReady:             defaultWaitForPodsReady,
 			},
 		},
@@ -384,6 +430,7 @@ func TestSetDefaults_Configuration(t *testing.T) {
 				MultiKueue:                   defaultMultiKueue,
 				ManagedJobsNamespaceSelector: overwriteNamespaceSelector,
 				VisibilityServer:             defaultVisibilityServer,
+				InadmissibleWorkloadRequeuer: defaultInadmissibleWorkloadRequeuer,
 				WaitForPodsReady:             defaultWaitForPodsReady,
 			},
 		},
@@ -422,6 +469,7 @@ func TestSetDefaults_Configuration(t *testing.T) {
 				MultiKueue:                   defaultMultiKueue,
 				ManagedJobsNamespaceSelector: defaultManagedJobsNamespaceSelector,
 				VisibilityServer:             defaultVisibilityServer,
+				InadmissibleWorkloadRequeuer: defaultInadmissibleWorkloadRequeuer,
 			},
 		},
 		"defaulting waitForPodsReady recoveryTimeout to timeout": {
@@ -457,6 +505,7 @@ func TestSetDefaults_Configuration(t *testing.T) {
 				MultiKueue:                   defaultMultiKueue,
 				ManagedJobsNamespaceSelector: defaultManagedJobsNamespaceSelector,
 				VisibilityServer:             defaultVisibilityServer,
+				InadmissibleWorkloadRequeuer: defaultInadmissibleWorkloadRequeuer,
 			},
 		},
 		"respecting provided waitForPodsReady values": {
@@ -503,6 +552,7 @@ func TestSetDefaults_Configuration(t *testing.T) {
 				MultiKueue:                   defaultMultiKueue,
 				ManagedJobsNamespaceSelector: defaultManagedJobsNamespaceSelector,
 				VisibilityServer:             defaultVisibilityServer,
+				InadmissibleWorkloadRequeuer: defaultInadmissibleWorkloadRequeuer,
 			},
 		},
 		"disabling waitForPodsReady recoveryTimeout with zero value": {
@@ -539,6 +589,7 @@ func TestSetDefaults_Configuration(t *testing.T) {
 				MultiKueue:                   defaultMultiKueue,
 				ManagedJobsNamespaceSelector: defaultManagedJobsNamespaceSelector,
 				VisibilityServer:             defaultVisibilityServer,
+				InadmissibleWorkloadRequeuer: defaultInadmissibleWorkloadRequeuer,
 			},
 		},
 		"integrations": {
@@ -563,6 +614,7 @@ func TestSetDefaults_Configuration(t *testing.T) {
 				MultiKueue:                   defaultMultiKueue,
 				ManagedJobsNamespaceSelector: defaultManagedJobsNamespaceSelector,
 				VisibilityServer:             defaultVisibilityServer,
+				InadmissibleWorkloadRequeuer: defaultInadmissibleWorkloadRequeuer,
 				WaitForPodsReady:             defaultWaitForPodsReady,
 			},
 		},
@@ -597,6 +649,7 @@ func TestSetDefaults_Configuration(t *testing.T) {
 				},
 				ManagedJobsNamespaceSelector: defaultManagedJobsNamespaceSelector,
 				VisibilityServer:             defaultVisibilityServer,
+				InadmissibleWorkloadRequeuer: defaultInadmissibleWorkloadRequeuer,
 				WaitForPodsReady:             defaultWaitForPodsReady,
 			},
 		},
@@ -628,6 +681,7 @@ func TestSetDefaults_Configuration(t *testing.T) {
 				},
 				ManagedJobsNamespaceSelector: defaultManagedJobsNamespaceSelector,
 				VisibilityServer:             defaultVisibilityServer,
+				InadmissibleWorkloadRequeuer: defaultInadmissibleWorkloadRequeuer,
 				WaitForPodsReady:             defaultWaitForPodsReady,
 			},
 		},
@@ -657,6 +711,7 @@ func TestSetDefaults_Configuration(t *testing.T) {
 				},
 				ManagedJobsNamespaceSelector: defaultManagedJobsNamespaceSelector,
 				VisibilityServer:             defaultVisibilityServer,
+				InadmissibleWorkloadRequeuer: defaultInadmissibleWorkloadRequeuer,
 				WaitForPodsReady:             defaultWaitForPodsReady,
 			},
 		},
@@ -688,8 +743,9 @@ func TestSetDefaults_Configuration(t *testing.T) {
 						AfterDeactivatedByKueue: &metav1.Duration{Duration: 30 * time.Minute},
 					},
 				},
-				VisibilityServer: defaultVisibilityServer,
-				WaitForPodsReady: defaultWaitForPodsReady,
+				VisibilityServer:             defaultVisibilityServer,
+				InadmissibleWorkloadRequeuer: defaultInadmissibleWorkloadRequeuer,
+				WaitForPodsReady:             defaultWaitForPodsReady,
 			},
 		},
 		"resources.transformations strategy": {
@@ -722,17 +778,155 @@ func TestSetDefaults_Configuration(t *testing.T) {
 						{Input: corev1.ResourceEphemeralStorage, Strategy: new(DefaultResourceTransformationStrategy)},
 					},
 				},
-				VisibilityServer: defaultVisibilityServer,
-				WaitForPodsReady: defaultWaitForPodsReady,
+				VisibilityServer:             defaultVisibilityServer,
+				InadmissibleWorkloadRequeuer: defaultInadmissibleWorkloadRequeuer,
+				WaitForPodsReady:             defaultWaitForPodsReady,
+			},
+		},
+		"not defaulting inadmissibleWorkloadRequeuer without the feature gate": {
+			featureGates: map[featuregate.Feature]bool{features.ConfigurableInadmissibleWorkloadRequeuer: false},
+			original: &Configuration{
+				InternalCertManagement: &InternalCertManagement{
+					Enable: new(false),
+				},
+			},
+			want: &Configuration{
+				Namespace:         new(DefaultNamespace),
+				ControllerManager: defaultCtrlManagerConfigurationSpec,
+				InternalCertManagement: &InternalCertManagement{
+					Enable: new(false),
+				},
+				ClientConnection:             defaultClientConnection,
+				Integrations:                 defaultIntegrations,
+				MultiKueue:                   defaultMultiKueue,
+				ManagedJobsNamespaceSelector: defaultManagedJobsNamespaceSelector,
+				VisibilityServer:             defaultVisibilityServer,
+				WaitForPodsReady:             defaultWaitForPodsReady,
+			},
+		},
+		"not defaulting an empty inadmissibleWorkloadRequeuer without the feature gate": {
+			featureGates: map[featuregate.Feature]bool{features.ConfigurableInadmissibleWorkloadRequeuer: false},
+			original: &Configuration{
+				InternalCertManagement: &InternalCertManagement{
+					Enable: new(false),
+				},
+				InadmissibleWorkloadRequeuer: &InadmissibleWorkloadRequeuer{},
+			},
+			want: &Configuration{
+				Namespace:         new(DefaultNamespace),
+				ControllerManager: defaultCtrlManagerConfigurationSpec,
+				InternalCertManagement: &InternalCertManagement{
+					Enable: new(false),
+				},
+				ClientConnection:             defaultClientConnection,
+				Integrations:                 defaultIntegrations,
+				MultiKueue:                   defaultMultiKueue,
+				ManagedJobsNamespaceSelector: defaultManagedJobsNamespaceSelector,
+				VisibilityServer:             defaultVisibilityServer,
+				InadmissibleWorkloadRequeuer: &InadmissibleWorkloadRequeuer{},
+				WaitForPodsReady:             defaultWaitForPodsReady,
+			},
+		},
+		"respecting provided inadmissibleWorkloadRequeuer.batchPeriod without the feature gate": {
+			featureGates: map[featuregate.Feature]bool{features.ConfigurableInadmissibleWorkloadRequeuer: false},
+			original: &Configuration{
+				InternalCertManagement: &InternalCertManagement{
+					Enable: new(false),
+				},
+				InadmissibleWorkloadRequeuer: &InadmissibleWorkloadRequeuer{BatchPeriod: &metav1.Duration{Duration: 30 * time.Second}},
+			},
+			want: &Configuration{
+				Namespace:         new(DefaultNamespace),
+				ControllerManager: defaultCtrlManagerConfigurationSpec,
+				InternalCertManagement: &InternalCertManagement{
+					Enable: new(false),
+				},
+				ClientConnection:             defaultClientConnection,
+				Integrations:                 defaultIntegrations,
+				MultiKueue:                   defaultMultiKueue,
+				ManagedJobsNamespaceSelector: defaultManagedJobsNamespaceSelector,
+				VisibilityServer:             defaultVisibilityServer,
+				InadmissibleWorkloadRequeuer: &InadmissibleWorkloadRequeuer{BatchPeriod: &metav1.Duration{Duration: 30 * time.Second}},
+				WaitForPodsReady:             defaultWaitForPodsReady,
+			},
+		},
+		"defaulting an empty inadmissibleWorkloadRequeuer": {
+			original: &Configuration{
+				InternalCertManagement: &InternalCertManagement{
+					Enable: new(false),
+				},
+				InadmissibleWorkloadRequeuer: &InadmissibleWorkloadRequeuer{},
+			},
+			want: &Configuration{
+				Namespace:         new(DefaultNamespace),
+				ControllerManager: defaultCtrlManagerConfigurationSpec,
+				InternalCertManagement: &InternalCertManagement{
+					Enable: new(false),
+				},
+				ClientConnection:             defaultClientConnection,
+				Integrations:                 defaultIntegrations,
+				MultiKueue:                   defaultMultiKueue,
+				ManagedJobsNamespaceSelector: defaultManagedJobsNamespaceSelector,
+				VisibilityServer:             defaultVisibilityServer,
+				InadmissibleWorkloadRequeuer: defaultInadmissibleWorkloadRequeuer,
+				WaitForPodsReady:             defaultWaitForPodsReady,
+			},
+		},
+		"respecting provided inadmissibleWorkloadRequeuer.batchPeriod": {
+			original: &Configuration{
+				InternalCertManagement: &InternalCertManagement{
+					Enable: new(false),
+				},
+				InadmissibleWorkloadRequeuer: &InadmissibleWorkloadRequeuer{BatchPeriod: &metav1.Duration{Duration: 30 * time.Second}},
+			},
+			want: &Configuration{
+				Namespace:         new(DefaultNamespace),
+				ControllerManager: defaultCtrlManagerConfigurationSpec,
+				InternalCertManagement: &InternalCertManagement{
+					Enable: new(false),
+				},
+				ClientConnection:             defaultClientConnection,
+				Integrations:                 defaultIntegrations,
+				MultiKueue:                   defaultMultiKueue,
+				ManagedJobsNamespaceSelector: defaultManagedJobsNamespaceSelector,
+				VisibilityServer:             defaultVisibilityServer,
+				InadmissibleWorkloadRequeuer: &InadmissibleWorkloadRequeuer{BatchPeriod: &metav1.Duration{Duration: 30 * time.Second}},
+				WaitForPodsReady:             defaultWaitForPodsReady,
 			},
 		},
 	}
 
 	for name, tc := range testCases {
 		t.Run(name, func(t *testing.T) {
+			features.SetFeatureGatesDuringTest(t, tc.featureGates)
 			SetDefaults_Configuration(tc.original)
 			if diff := cmp.Diff(tc.want, tc.original); diff != "" {
 				t.Errorf("unexpected error (-want,+got):\n%s", diff)
+			}
+		})
+	}
+}
+
+func TestSetDefaults_ConfigurationMetricsAccessControl(t *testing.T) {
+	cases := map[string]struct {
+		gate bool
+		mode *MetricsAccessControlMode
+		want *MetricsAccessControlMode
+	}{
+		"unset without gate":              {},
+		"unset with gate":                 {gate: true, want: new(MetricsAccessControlModeDelegated)},
+		"explicit delegated without gate": {mode: new(MetricsAccessControlModeDelegated), want: new(MetricsAccessControlModeDelegated)},
+		"explicit none without gate":      {mode: new(MetricsAccessControlModeNone), want: new(MetricsAccessControlModeNone)},
+		"explicit none with gate":         {gate: true, mode: new(MetricsAccessControlModeNone), want: new(MetricsAccessControlModeNone)},
+		"explicit empty with gate":        {gate: true, mode: new(MetricsAccessControlMode("")), want: new(MetricsAccessControlMode(""))},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			features.SetFeatureGateDuringTest(t, features.MetricsAccessControl, tc.gate)
+			cfg := &Configuration{Metrics: ControllerMetrics{AccessControlMode: tc.mode}}
+			SetDefaults_Configuration(cfg)
+			if diff := cmp.Diff(tc.want, cfg.Metrics.AccessControlMode); diff != "" {
+				t.Errorf("unexpected metrics access control mode (-want,+got):\n%s", diff)
 			}
 		})
 	}

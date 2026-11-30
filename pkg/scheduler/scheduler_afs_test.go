@@ -28,8 +28,10 @@ import (
 	"github.com/google/go-cmp/cmp"
 	"github.com/google/go-cmp/cmp/cmpopts"
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/component-base/featuregate"
 	testingclock "k8s.io/utils/clock/testing"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -100,7 +102,6 @@ func TestScheduleForAFS(t *testing.T) {
 		wantErr error
 	}{
 		"admits workload from less active localqueue": {
-			featureGates: map[featuregate.Feature]bool{features.AdmissionFairSharing: true},
 			initialUsage: map[string]corev1.ResourceList{
 				"lq-a": {corev1.ResourceCPU: resource.MustParse("8")},
 				"lq-b": {corev1.ResourceCPU: resource.MustParse("2")},
@@ -188,7 +189,6 @@ func TestScheduleForAFS(t *testing.T) {
 		// 0 weight yields NaN, which sorts ahead of every real value; any
 		// non-zero usage already yields +Inf and sorts last.
 		"does not prioritize a zero-weight localqueue": {
-			featureGates: map[featuregate.Feature]bool{features.AdmissionFairSharing: true},
 			initialUsage: map[string]corev1.ResourceList{
 				"lq-a":    {corev1.ResourceCPU: resource.MustParse("0")},
 				"lq-zero": {corev1.ResourceCPU: resource.MustParse("0")},
@@ -273,7 +273,6 @@ func TestScheduleForAFS(t *testing.T) {
 		// This test shows the expected behavior - deleting another LQ
 		// does not impact scheduling to the existing LQ.
 		"admits workload when another LQ is deleted": {
-			featureGates: map[featuregate.Feature]bool{features.AdmissionFairSharing: true},
 			initialUsage: map[string]corev1.ResourceList{
 				"lq-a": {corev1.ResourceCPU: resource.MustParse("0")},
 				"lq-b": {corev1.ResourceCPU: resource.MustParse("0")},
@@ -364,7 +363,6 @@ func TestScheduleForAFS(t *testing.T) {
 		// Rejecting the admission when the LocalQueue is deleted might be desired
 		// in the long term, but it should be handled independently of AFS.
 		"admits workload even if its localqueue was deleted": {
-			featureGates: map[featuregate.Feature]bool{features.AdmissionFairSharing: true},
 			initialUsage: map[string]corev1.ResourceList{
 				"lq-a": {corev1.ResourceCPU: resource.MustParse("0")},
 			},
@@ -496,7 +494,6 @@ func TestScheduleForAFS(t *testing.T) {
 			},
 		},
 		"admits one workload from each localqueue when quota is limited": {
-			featureGates: map[featuregate.Feature]bool{features.AdmissionFairSharing: true},
 			initialUsage: map[string]corev1.ResourceList{
 				"lq-a": {corev1.ResourceCPU: resource.MustParse("4")},
 				"lq-b": {corev1.ResourceCPU: resource.MustParse("4")},
@@ -633,7 +630,6 @@ func TestScheduleForAFS(t *testing.T) {
 			},
 		},
 		"schedules normally when queues have equal usage": {
-			featureGates: map[featuregate.Feature]bool{features.AdmissionFairSharing: true},
 			initialUsage: map[string]corev1.ResourceList{
 				"lq-a": {corev1.ResourceCPU: resource.MustParse("2")},
 				"lq-b": {corev1.ResourceCPU: resource.MustParse("2")},
@@ -753,7 +749,6 @@ func TestScheduleForAFS(t *testing.T) {
 			},
 		},
 		"admits workload from lq-b with uninitialized cache": {
-			featureGates: map[featuregate.Feature]bool{features.AdmissionFairSharing: true},
 			initialUsage: map[string]corev1.ResourceList{
 				"lq-a": {corev1.ResourceCPU: resource.MustParse("8")},
 			},
@@ -837,8 +832,7 @@ func TestScheduleForAFS(t *testing.T) {
 		// Nothing but the scheduler puts a popped head back, so wl-a2 is only
 		// still queued at the end if every failed cycle requeued it.
 		"snapshot fails; the popped head is requeued": {
-			featureGates: map[featuregate.Feature]bool{features.AdmissionFairSharing: true},
-			wantErr:      snapshotErr,
+			wantErr: snapshotErr,
 			workloads: []kueue.Workload{
 				// Admitted so that the snapshot resolves a LocalQueue
 				// weight, and a second entry so the harness runs two cycles.
@@ -916,7 +910,10 @@ func TestScheduleForAFS(t *testing.T) {
 				fmt.Sprintf("%s WorkloadRequestUseMergePatch:%t observability:%t", name, scenario[features.WorkloadRequestUseMergePatch], scenario[features.UnadmittedWorkloadsObservability]),
 				func(t *testing.T) {
 					features.SetFeatureGatesDuringTest(t, scenario)
-					features.SetFeatureGatesDuringTest(t, tc.featureGates)
+					if len(tc.featureGates) > 0 {
+						features.SetFeatureGatesDuringTest(t, tc.featureGates)
+					}
+					afsEnabled := features.Enabled(features.AdmissionFairSharing)
 
 					wantWorkloads := make([]kueue.Workload, len(tc.wantWorkloads))
 					for i := range tc.wantWorkloads {
@@ -926,7 +923,7 @@ func TestScheduleForAFS(t *testing.T) {
 						utiltesting.AdjustWorkloadsForDisabledObservabilityInScheduler(wantWorkloads)
 					}
 
-					clientBuilder := utiltesting.NewClientBuilder().
+					clientBuilder := newSchedulerClientBuilder().
 						WithLists(
 							&kueue.WorkloadList{Items: tc.workloads},
 							&kueue.ClusterQueueList{Items: clusterQueues},
@@ -946,7 +943,7 @@ func TestScheduleForAFS(t *testing.T) {
 						})
 					cl := clientBuilder.Build()
 
-					cqCache := schdcache.New(cl, schdcache.WithFairSharing(tc.featureGates[features.AdmissionFairSharing]), schdcache.WithAdmissionFairSharing(afsConfig))
+					cqCache := schdcache.New(cl, schdcache.WithFairSharing(afsEnabled), schdcache.WithAdmissionFairSharing(afsConfig))
 					qManager := qcache.NewManagerForUnitTests(cl, cqCache, qcache.WithAdmissionFairSharing(afsConfig))
 
 					ctx, log := utiltesting.ContextWithLog(t)
@@ -980,7 +977,7 @@ func TestScheduleForAFS(t *testing.T) {
 
 					recorder := &utiltesting.EventRecorder{}
 					var preemptionFairSharing *config.FairSharing
-					if tc.featureGates[features.AdmissionFairSharing] {
+					if afsEnabled {
 						preemptionFairSharing = &config.FairSharing{}
 					}
 					scheduler := New(qManager, cqCache, cl, recorder,
@@ -1029,10 +1026,6 @@ func TestScheduleForAFS(t *testing.T) {
 }
 
 func TestShouldApplyEntryPenalty(t *testing.T) {
-	// shouldApplyEntryPenalty reads the AdmissionFairSharing gate through
-	// afs.Enabled; pin it so the cases below turn on the config and the
-	// ClusterQueue mode rather than on the process-global default.
-	features.SetFeatureGateDuringTest(t, features.AdmissionFairSharing, true)
 	now := time.Now().Truncate(time.Second)
 	afsConfig := &config.AdmissionFairSharing{
 		UsageHalfLifeTime:     metav1.Duration{Duration: 10 * time.Second},
@@ -1096,6 +1089,99 @@ func TestShouldApplyEntryPenalty(t *testing.T) {
 	}
 }
 
+// TestFailedAdmissionWriteRemovesEntryPenalty checks that a failed admission write takes back the entry penalty pushed by the assume.
+func TestFailedAdmissionWriteRemovesEntryPenalty(t *testing.T) {
+	features.SetFeatureGateDuringTest(t, features.WorkloadRequestUseMergePatch, false)
+	afsConfig := &config.AdmissionFairSharing{
+		UsageHalfLifeTime:     metav1.Duration{Duration: 10 * time.Second},
+		UsageSamplingInterval: metav1.Duration{Duration: 1 * time.Second},
+	}
+	now := time.Now().Truncate(time.Second)
+	ctx, log := utiltesting.ContextWithLog(t)
+
+	ns := utiltesting.MakeNamespaceWrapper(metav1.NamespaceDefault).Obj()
+	rf := utiltestingapi.MakeResourceFlavor("default").Obj()
+	cq := utiltestingapi.MakeClusterQueue("cq").
+		ResourceGroup(*utiltestingapi.MakeFlavorQuotas(rf.Name).
+			Resource(corev1.ResourceCPU, "1").Obj()).
+		AdmissionMode(kueue.UsageBasedAdmissionFairSharing).
+		Obj()
+	lq := utiltestingapi.MakeLocalQueue("lq", metav1.NamespaceDefault).ClusterQueue(cq.Name).Obj()
+	wl := utiltestingapi.MakeWorkload("wl", metav1.NamespaceDefault).
+		Queue(kueue.LocalQueueName(lq.Name)).
+		PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 1).
+			Request(corev1.ResourceCPU, "1").
+			Obj()).
+		Creation(now).
+		Obj()
+
+	lqKey := utilqueue.NewLocalQueueReference(lq.Namespace, kueue.LocalQueueName(lq.Name))
+	var qManager *qcache.Manager
+	var statusWrites int
+	var penaltyDuringWrite bool
+	cl := utiltesting.NewClientBuilder().
+		WithObjects(ns, rf, cq, lq, wl).
+		WithStatusSubresource(&kueue.Workload{}).
+		WithInterceptorFuncs(interceptor.Funcs{
+			SubResourceApply: func(ctx context.Context, c client.Client, subResourceName string, applyConf runtime.ApplyConfiguration, opts ...client.SubResourceApplyOption) error {
+				if subResourceName == "status" {
+					statusWrites++
+					// The assume must have pushed the penalty before the write, or there is nothing to take back.
+					penaltyDuringWrite = qManager.AfsUsageLedger.HasPendingPenalty(lqKey)
+					return apierrors.NewInternalError(errors.New("injected admission write failure"))
+				}
+				return utiltesting.TreatSSAAsStrategicMergeForApplyConfiguration(ctx, c, subResourceName, applyConf, opts...)
+			},
+		}).
+		Build()
+
+	fakeClock := testingclock.NewFakeClock(now)
+	cqCache := schdcache.New(cl, schdcache.WithFairSharing(true), schdcache.WithAdmissionFairSharing(afsConfig))
+	qManager = qcache.NewManagerForUnitTests(cl, cqCache,
+		qcache.WithClock(fakeClock), qcache.WithAdmissionFairSharing(afsConfig))
+
+	cqCache.AddOrUpdateResourceFlavor(log, rf)
+	if err := cqCache.AddClusterQueue(ctx, cq); err != nil {
+		t.Fatalf("Inserting clusterQueue %s in cache: %v", cq.Name, err)
+	}
+	if err := qManager.AddClusterQueue(ctx, cq); err != nil {
+		t.Fatalf("Inserting clusterQueue %s in manager: %v", cq.Name, err)
+	}
+	if err := qManager.AddLocalQueue(ctx, lq); err != nil {
+		t.Fatalf("Inserting queue %s/%s in manager: %v", lq.Namespace, lq.Name, err)
+	}
+
+	scheduler := New(qManager, cqCache, cl, &utiltesting.EventRecorder{},
+		WithAdmissionFairSharing(afsConfig),
+		WithClock(t, fakeClock),
+		WithPreemptionExpectations(preemptexpectations.New()))
+	wg := sync.WaitGroup{}
+	scheduler.setAdmissionRoutineWrapper(routine.NewWrapper(
+		func() { wg.Add(1) },
+		func() { wg.Done() },
+	))
+
+	ctx, cancel := context.WithTimeout(ctx, queueingTimeout)
+	defer cancel()
+	go qManager.CleanUpOnContext(ctx)
+
+	scheduler.schedule(ctx)
+	wg.Wait()
+
+	if statusWrites != 1 {
+		t.Errorf("got %d workload status writes, want 1", statusWrites)
+	}
+	if !penaltyDuringWrite {
+		t.Error("no entry penalty was pending while the admission write ran")
+	}
+	if qManager.AfsUsageLedger.HasPendingPenalty(lqKey) {
+		t.Errorf("entry penalty left after the failed admission write: %v", qManager.AfsUsageLedger.PeekPenalty(lqKey))
+	}
+	if !cqCache.ClusterQueueEmpty(kueue.ClusterQueueReference(cq.Name)) {
+		t.Error("the workload is still in the ClusterQueue cache")
+	}
+}
+
 // TestRequeueHeadsAfterSnapshotError covers the heads popped by a cycle whose
 // snapshot failed: nothing else puts them back, so they are lost unless the
 // scheduler requeues them. Regular heads return to the ClusterQueue right away,
@@ -1103,7 +1189,6 @@ func TestShouldApplyEntryPenalty(t *testing.T) {
 func TestRequeueHeadsAfterSnapshotError(t *testing.T) {
 	// The LocalQueue weight lookup is the only client call a snapshot makes, so
 	// admission fair sharing is what a test has to enable to fail one.
-	features.SetFeatureGateDuringTest(t, features.AdmissionFairSharing, true)
 	afsConfig := &config.AdmissionFairSharing{
 		UsageHalfLifeTime:     metav1.Duration{Duration: 10 * time.Second},
 		UsageSamplingInterval: metav1.Duration{Duration: 1 * time.Second},

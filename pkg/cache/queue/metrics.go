@@ -26,6 +26,20 @@ import (
 	"sigs.k8s.io/kueue/pkg/util/roletracker"
 )
 
+// RecordLocalQueueMetrics calls record if the manager holds the LocalQueue and
+// the LocalQueue metrics configuration selects it. It holds the read lock while
+// recording, so no record runs after DeleteLocalQueue returns.
+func (m *Manager) RecordLocalQueueMetrics(localQueueKey queue.LocalQueueReference, record func()) {
+	if !m.lqMetrics.IsEnabled() {
+		return
+	}
+	m.RLock()
+	defer m.RUnlock()
+	if lq, ok := m.localQueues[localQueueKey]; ok && m.lqMetrics.ShouldExposeLocalQueueMetrics(lq.labels) {
+		record()
+	}
+}
+
 // reportPendingWorkloads reports metrics for both ClusterQueue,
 // and all of its matching LocalQueues.
 func reportPendingWorkloads(m *Manager, cqRef kueue.ClusterQueueReference) {
@@ -46,24 +60,33 @@ func reportPendingWorkloads(m *Manager, cqRef kueue.ClusterQueueReference) {
 }
 
 func reportCQPendingWorkloads(m *Manager, cq *ClusterQueue) {
-	active, inadmissible := cq.PendingBreakdown()
 	cqActive := m.statusChecker == nil || m.statusChecker.ClusterQueueActive(cq.name)
-	if !cqActive {
-		inadmissible = metrics.MergedTracker(inadmissible, active)
-		active = metrics.NewLabelValsTracker()
-	}
 	cqCustomLabels := m.customLabels.CQGet(cq.name)
 
 	if features.Enabled(features.CustomMetricLabels) && m.customLabels.KindConfigured(config.SourceKindWorkload) {
-		// Clear zero count label sets.
-		clearZeroWorkloadCounts(m, cq.name, active, metrics.PendingStatusActive)
-		clearZeroWorkloadCounts(m, cq.name, inadmissible, metrics.PendingStatusInadmissible)
-		// Populate metrics for non-zero counts.
-		reportPendingWorkloadCounts(m, cq.name, active, metrics.PendingStatusActive)
-		reportPendingWorkloadCounts(m, cq.name, inadmissible, metrics.PendingStatusInadmissible)
+		active, inadmissible := cq.PendingBreakdown()
+		// The trackers keep label sets whose count dropped to zero, so the label sets of
+		// both trackers cover every series reported for this ClusterQueue, including
+		// series of a status the workloads moved out of when the ClusterQueue was
+		// stopped or resumed.
+		allLabelVals := metrics.MergedTracker(inadmissible, active)
+		if !cqActive {
+			inadmissible = metrics.Copy(allLabelVals)
+			active = metrics.NewLabelValsTracker()
+		}
+		for wlLabelVals := range allLabelVals.Iter() {
+			customLabels := m.customLabels.WithWorkloadValues(config.SourceKindClusterQueue, cqCustomLabels, wlLabelVals)
+			reportOrClearPendingWorkloads(m, cq.name, metrics.PendingStatusActive, active.Count(wlLabelVals), customLabels)
+			reportOrClearPendingWorkloads(m, cq.name, metrics.PendingStatusInadmissible, inadmissible.Count(wlLabelVals), customLabels)
+		}
 	} else {
-		metrics.ReportPendingWorkloads(cq.name, metrics.PendingStatusActive, active.Total(), cqCustomLabels, m.roleTracker)
-		metrics.ReportPendingWorkloads(cq.name, metrics.PendingStatusInadmissible, inadmissible.Total(), cqCustomLabels, m.roleTracker)
+		active, inadmissible := cq.Pending()
+		if !cqActive {
+			inadmissible += active
+			active = 0
+		}
+		metrics.ReportPendingWorkloads(cq.name, metrics.PendingStatusActive, active, cqCustomLabels, m.roleTracker)
+		metrics.ReportPendingWorkloads(cq.name, metrics.PendingStatusInadmissible, inadmissible, cqCustomLabels, m.roleTracker)
 	}
 
 	if features.Enabled(features.SchedulingEquivalenceHashing) {
@@ -81,32 +104,18 @@ func reportCQPendingWorkloads(m *Manager, cq *ClusterQueue) {
 		// Update), so iterating it once covers both the zero-series and actual pending.
 		pendingResources := cq.pendingResources()
 		for resourceName, v := range pendingResources {
-			q := m.resourceFormatter.ResourceQuantity(resourceName, v)
+			q := m.resourceFormatter.AmountQuantity(resourceName, v)
 			metrics.ReportClusterQueueResourcePending(string(cq.name), string(resourceName), utilresource.QuantityToFloat(&q), cqCustomLabels, m.roleTracker)
 		}
 	}
 }
 
-func clearZeroWorkloadCounts(m *Manager, cq kueue.ClusterQueueReference, tracker *metrics.LabelValsTracker, pendingStatus string) {
-	cqCustomLabels := m.customLabels.CQGet(cq)
-	for wlLabelVals := range tracker.PopZeroCounts() {
-		customLabels := m.customLabels.CombineLabelValues(map[config.SourceKind][]string{
-			config.SourceKindClusterQueue: cqCustomLabels,
-			config.SourceKindWorkload:     wlLabelVals.OrderedList(),
-		})
+func reportOrClearPendingWorkloads(m *Manager, cq kueue.ClusterQueueReference, pendingStatus string, count int, customLabels []string) {
+	if count == 0 {
 		metrics.ClearPendingWorkloads(cq, pendingStatus, customLabels, m.roleTracker)
+		return
 	}
-}
-
-func reportPendingWorkloadCounts(m *Manager, cq kueue.ClusterQueueReference, tracker *metrics.LabelValsTracker, pendingStatus string) {
-	cqCustomLabels := m.customLabels.CQGet(cq)
-	for wlLabelVals, count := range tracker.Iter() {
-		customLabels := m.customLabels.CombineLabelValues(map[config.SourceKind][]string{
-			config.SourceKindClusterQueue: cqCustomLabels,
-			config.SourceKindWorkload:     wlLabelVals.OrderedList(),
-		})
-		metrics.ReportPendingWorkloads(cq, pendingStatus, count, customLabels, m.roleTracker)
-	}
+	metrics.ReportPendingWorkloads(cq, pendingStatus, count, customLabels, m.roleTracker)
 }
 
 func reportLQPendingWorkloads(m *Manager, lq *LocalQueue) {
@@ -123,6 +132,9 @@ func reportLQPendingWorkloads(m *Manager, lq *LocalQueue) {
 			active, inadmissible = cq.PendingBreakdownInLocalQueue(lq.Key)
 		} else {
 			active, inadmissible = metrics.NewLabelValsTracker(), metrics.NewLabelValsTracker()
+			for _, wInfo := range lq.items {
+				metrics.TrackWorkload(m.customLabels, inadmissible, wInfo.Obj)
+			}
 		}
 		if !cqActive {
 			inadmissible = metrics.MergedTracker(inadmissible, active)
@@ -137,6 +149,8 @@ func reportLQPendingWorkloads(m *Manager, lq *LocalQueue) {
 		var active, inadmissible int
 		if cq := m.getClusterQueueLockless(lq.ClusterQueue); cq != nil {
 			active, inadmissible = cq.PendingInLocalQueue(lq.Key)
+		} else {
+			inadmissible = len(lq.items)
 		}
 		if !cqActive {
 			inadmissible += active
@@ -148,10 +162,7 @@ func reportLQPendingWorkloads(m *Manager, lq *LocalQueue) {
 
 func reportLQPendingWorkloadCounts(m *Manager, lqRef metrics.LocalQueueReference, lqCustomLabels []string, tracker *metrics.LabelValsTracker, status string) {
 	for wlLabelVals, count := range tracker.Iter() {
-		customLabels := m.customLabels.CombineLabelValues(map[config.SourceKind][]string{
-			config.SourceKindLocalQueue: lqCustomLabels,
-			config.SourceKindWorkload:   wlLabelVals.OrderedList(),
-		})
+		customLabels := m.customLabels.WithWorkloadValues(config.SourceKindLocalQueue, lqCustomLabels, wlLabelVals)
 		metrics.ReportLocalQueuePendingWorkloadsByWorkload(lqRef, status, count, customLabels, m.roleTracker)
 	}
 }
@@ -172,12 +183,12 @@ func reportCQFinishedWorkloads(cq *ClusterQueue, roleTracker *roletracker.RoleTr
 }
 
 func clearCQMetrics(cqRef kueue.ClusterQueueReference) {
-	metrics.ClearClusterQueueMetrics(cqRef)
+	metrics.ClearDeletedClusterQueueMetrics(cqRef)
 }
 
 func clearLQMetrics(lqRef queue.LocalQueueReference) {
 	namespace, lqName := queue.MustParseLocalQueueReference(lqRef)
-	metrics.ClearLocalQueueMetrics(metrics.LocalQueueReference{
+	metrics.ClearLocalQueueGaugeMetrics(metrics.LocalQueueReference{
 		Name:      lqName,
 		Namespace: namespace,
 	})

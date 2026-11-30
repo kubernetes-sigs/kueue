@@ -28,15 +28,12 @@ import (
 	kueuealpha "sigs.k8s.io/kueue/apis/kueue/v1alpha1"
 	utiltesting "sigs.k8s.io/kueue/pkg/util/testing"
 	utiltestingalpha "sigs.k8s.io/kueue/pkg/util/testing/v1alpha1"
-	"sigs.k8s.io/kueue/test/util"
+	"sigs.k8s.io/kueue/test/util/behavioral"
 )
 
 var _ = ginkgo.Describe("CapacityProvider Validation", func() {
 	ginkgo.BeforeEach(func() {
-		fwk.StartManager(ctx, cfg, managerSetup)
-	})
-	ginkgo.AfterEach(func() {
-		fwk.StopManager(ctx)
+		fwk.StartManagerForSpec(ctx, cfg, managerSetup)
 	})
 
 	ginkgo.When("Creating CapacityProvider", func() {
@@ -47,9 +44,9 @@ var _ = ginkgo.Describe("CapacityProvider Validation", func() {
 				Parameters("example.com", "Config", "my-config").
 				Obj()
 
-			util.MustCreate(ctx, k8sClient, cp)
+			behavioral.MustCreate(ctx, k8sClient, cp)
 			defer func() {
-				util.ExpectObjectToBeDeleted(ctx, k8sClient, cp, true)
+				behavioral.ExpectObjectToBeDeleted(ctx, k8sClient, cp, true)
 			}()
 		})
 
@@ -80,7 +77,7 @@ var _ = ginkgo.Describe("CapacityProvider Validation", func() {
 				err := k8sClient.Create(ctx, cp)
 				if isValid {
 					gomega.Expect(err).To(gomega.Succeed())
-					util.ExpectObjectToBeDeleted(ctx, k8sClient, cp, true)
+					behavioral.ExpectObjectToBeDeleted(ctx, k8sClient, cp, true)
 				} else {
 					gomega.Expect(err).To(gomega.HaveOccurred())
 					gomega.Expect(err).To(utiltesting.BeInvalidError())
@@ -104,9 +101,9 @@ var _ = ginkgo.Describe("CapacityProvider Validation", func() {
 				OrchestratedFlavors("flavor-1").
 				Obj()
 
-			util.MustCreate(ctx, k8sClient, cp)
+			behavioral.MustCreate(ctx, k8sClient, cp)
 			defer func() {
-				util.ExpectObjectToBeDeleted(ctx, k8sClient, cp, true)
+				behavioral.ExpectObjectToBeDeleted(ctx, k8sClient, cp, true)
 			}()
 
 			var fetched kueuealpha.CapacityProvider
@@ -136,9 +133,9 @@ var _ = ginkgo.Describe("CapacityProvider Validation", func() {
 					OrchestratedFlavors("flavor-1").
 					Obj()
 
-				util.MustCreate(ctx, k8sClient, cp)
+				behavioral.MustCreate(ctx, k8sClient, cp)
 				defer func() {
-					util.ExpectObjectToBeDeleted(ctx, k8sClient, cp, true)
+					behavioral.ExpectObjectToBeDeleted(ctx, k8sClient, cp, true)
 				}()
 
 				resources := corev1.ResourceList{}

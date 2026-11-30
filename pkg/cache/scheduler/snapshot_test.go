@@ -17,9 +17,12 @@ limitations under the License.
 package scheduler
 
 import (
+	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"maps"
+	"reflect"
 	"slices"
 	"testing"
 	"time"
@@ -32,14 +35,18 @@ import (
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/labels"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/util/sets"
 	"k8s.io/component-base/featuregate"
 	testingclock "k8s.io/utils/clock/testing"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 
 	kueue "sigs.k8s.io/kueue/apis/kueue/v1beta2"
 	"sigs.k8s.io/kueue/pkg/cache/hierarchy"
-	schddra "sigs.k8s.io/kueue/pkg/cache/scheduler/dra"
+	"sigs.k8s.io/kueue/pkg/cache/scheduler/podtracker"
 	"sigs.k8s.io/kueue/pkg/cache/scheduler/simulator"
+	"sigs.k8s.io/kueue/pkg/constants"
 	tasindexer "sigs.k8s.io/kueue/pkg/controller/tas/indexer"
 	"sigs.k8s.io/kueue/pkg/features"
 	"sigs.k8s.io/kueue/pkg/resources"
@@ -47,7 +54,9 @@ import (
 	utiltas "sigs.k8s.io/kueue/pkg/util/tas"
 	utiltesting "sigs.k8s.io/kueue/pkg/util/testing"
 	utiltestingapi "sigs.k8s.io/kueue/pkg/util/testing/v1beta2"
+	testingdra "sigs.k8s.io/kueue/pkg/util/testingjobs/dra"
 	"sigs.k8s.io/kueue/pkg/util/testingjobs/node"
+	testingpod "sigs.k8s.io/kueue/pkg/util/testingjobs/pod"
 	"sigs.k8s.io/kueue/pkg/workload"
 )
 
@@ -57,7 +66,8 @@ var snapCmpOpts = cmp.Options{
 	cmpopts.IgnoreUnexported(hierarchy.ClusterQueue[*CohortSnapshot]{}),
 	cmpopts.IgnoreUnexported(hierarchy.Manager[*ClusterQueueSnapshot, *CohortSnapshot]{}),
 	cmpopts.IgnoreFields(metav1.Condition{}, "LastTransitionTime"),
-	cmpopts.IgnoreFields(Snapshot{}, "SchedulerSimulator", "hostnameLeafTASFlavors"),
+	cmpopts.IgnoreFields(Snapshot{}, "SchedulerSimulator", "NativeNodeEvaluator", "DRAChecker", "hostnameLeafTASFlavors", "candidateOrderCache", "residualTASPods"),
+	cmpopts.IgnoreFields(ClusterQueueSnapshot{}, "released"),
 }
 
 func TestSnapshot(t *testing.T) {
@@ -930,10 +940,9 @@ func TestSnapshot(t *testing.T) {
 			},
 		},
 		// The next three cases exercise how Cache.Snapshot feeds
-		// TASHandleOverlappingFlavors usage into each flavor's snapshot (#10659).
+		// cross-flavor usage into each flavor's snapshot (#10659).
 		"overlapping flavors selecting disjoint nodes take only their own usage": {
-			featureGates: map[featuregate.Feature]bool{features.TopologyAwareScheduling: true, features.TASHandleOverlappingFlavors: true},
-			topologies:   []*kueue.Topology{utiltestingapi.MakeDefaultOneLevelTopology("topology")},
+			topologies: []*kueue.Topology{utiltestingapi.MakeDefaultOneLevelTopology("topology")},
 			rfs: []*kueue.ResourceFlavor{
 				utiltestingapi.MakeResourceFlavor("tas-zone-a").TopologyName("topology").NodeLabel("zone", "a").Obj(),
 				utiltestingapi.MakeResourceFlavor("tas-zone-b").TopologyName("topology").NodeLabel("zone", "b").Obj(),
@@ -974,7 +983,6 @@ func TestSnapshot(t *testing.T) {
 			},
 		},
 		"overlapping flavors differing only in taints share the usage of their node (#10659)": {
-			featureGates: map[featuregate.Feature]bool{features.TopologyAwareScheduling: true, features.TASHandleOverlappingFlavors: true},
 			// Both flavors select x1; counting per-flavor would double-count it.
 			topologies: []*kueue.Topology{utiltestingapi.MakeDefaultOneLevelTopology("topology")},
 			rfs: []*kueue.ResourceFlavor{
@@ -1013,7 +1021,6 @@ func TestSnapshot(t *testing.T) {
 			},
 		},
 		"overlapping flavor that moved to other nodes still counts on the node holding its usage": {
-			featureGates: map[featuregate.Feature]bool{features.TopologyAwareScheduling: true, features.TASHandleOverlappingFlavors: true},
 			// tas-moved is relabelled to zone=b after its usage was recorded on
 			// x1; tas-stay still selects x1 and must still count that usage.
 			topologies: []*kueue.Topology{utiltestingapi.MakeDefaultOneLevelTopology("topology")},
@@ -1109,8 +1116,8 @@ func TestSnapshot(t *testing.T) {
 						t.Errorf("Failed to parse log entry %q: %v", obj, err)
 						return
 					}
-					if entry["msg"] == "skip accounting for TAS usage in domain" {
-						skippedDomains = append(skippedDomains, utiltas.TopologyDomainID(fmt.Sprint(entry["domain"])))
+					if entry["msg"] == "Skip accounting for TAS usage in domain" {
+						skippedDomains = append(skippedDomains, utiltas.TopologyDomainID(fmt.Sprint(entry["domainID"])))
 					}
 				}, funcr.Options{Verbosity: 3})
 				snapshotCtx = logr.NewContext(ctx, capturingLog)
@@ -1180,13 +1187,8 @@ func TestSnapshotWithOverlappingTASUsage(t *testing.T) {
 		usageRemovalSimulationWorkload workload.Reference
 		wantSimulatedTASUsage          map[kueue.ResourceFlavorReference]map[utiltas.TopologyDomainID]resources.Requests
 		wantSimulatedWorkloads         []workload.Reference
-		featureGates                   map[featuregate.Feature]bool
 	}{
 		"overlapping flavors: simulated removal of a Workload frees its node on the sibling flavor": {
-			featureGates: map[featuregate.Feature]bool{
-				features.TopologyAwareScheduling:     true,
-				features.TASHandleOverlappingFlavors: true,
-			},
 			topologies: []*kueue.Topology{utiltestingapi.MakeDefaultOneLevelTopology("topology")},
 			rfs: []*kueue.ResourceFlavor{
 				utiltestingapi.MakeResourceFlavor("tas-victim").
@@ -1254,10 +1256,6 @@ func TestSnapshotWithOverlappingTASUsage(t *testing.T) {
 			wantSimulatedWorkloads: nil,
 		},
 		"overlapping flavors: simulated removal of a Workload's usage keeps it on the ClusterQueue": {
-			featureGates: map[featuregate.Feature]bool{
-				features.TopologyAwareScheduling:     true,
-				features.TASHandleOverlappingFlavors: true,
-			},
 			topologies: []*kueue.Topology{utiltestingapi.MakeDefaultOneLevelTopology("topology")},
 			rfs: []*kueue.ResourceFlavor{
 				utiltestingapi.MakeResourceFlavor("tas-victim").
@@ -1328,7 +1326,6 @@ func TestSnapshotWithOverlappingTASUsage(t *testing.T) {
 
 	for name, tc := range testCases {
 		t.Run(name, func(t *testing.T) {
-			features.SetFeatureGatesDuringTest(t, tc.featureGates)
 			ctx, log := utiltesting.ContextWithLog(t)
 			cache := New(utiltesting.NewFakeClient())
 			for _, cq := range tc.cqs {
@@ -1361,7 +1358,7 @@ func TestSnapshotWithOverlappingTASUsage(t *testing.T) {
 			workloadsAsBuilt := slices.Sorted(maps.Keys(cqSnapshot.Workloads))
 			var revert func()
 			if tc.removalSimulationWorkload != "" {
-				revert = snapshot.SimulateWorkloadRemoval([]*workload.Info{cqSnapshot.Workloads[tc.removalSimulationWorkload]})
+				revert = snapshot.SimulateWorkloadRemoval([]WorkloadReplacement{{Full: cqSnapshot.Workloads[tc.removalSimulationWorkload]}})
 			} else {
 				revert = snapshot.SimulateWorkloadUsageRemoval([]*workload.Info{cqSnapshot.Workloads[tc.usageRemovalSimulationWorkload]})
 			}
@@ -1406,6 +1403,128 @@ func TestSnapshotWithOverlappingTASUsage(t *testing.T) {
 			}
 			if diff := cmp.Diff(tc.wantTASUsage, gotTASUsage, cmp.Comparer(resources.Equal)); diff != "" {
 				t.Errorf("unexpected TAS usage in the flavor snapshots (-want,+got):\n%s", diff)
+			}
+		})
+	}
+}
+
+func TestSnapshotUsesTASNodesOf(t *testing.T) {
+	now := time.Now().Truncate(time.Second)
+	// Flavors are named after the leaf level of their topology, if any, and the
+	// node label they select, and nodes after their zone and pool labels.
+	topologies := []*kueue.Topology{
+		utiltestingapi.MakeDefaultOneLevelTopology("hostname"),
+		utiltestingapi.MakeTopology("rack").Levels("rack").Obj(),
+	}
+	rfs := []*kueue.ResourceFlavor{
+		utiltestingapi.MakeResourceFlavor("tas-hostname-zone-a").TopologyName("hostname").NodeLabel("zone", "a").Obj(),
+		utiltestingapi.MakeResourceFlavor("tas-hostname-pool-p").TopologyName("hostname").NodeLabel("pool", "p").Obj(),
+		utiltestingapi.MakeResourceFlavor("tas-rack-zone-a").TopologyName("rack").NodeLabel("zone", "a").Obj(),
+		utiltestingapi.MakeResourceFlavor("non-tas-zone-a").NodeLabel("zone", "a").Obj(),
+	}
+	makeNode := func(name string, labels map[string]string) *corev1.Node {
+		n := node.MakeNode(name).
+			Label(corev1.LabelHostname, name).
+			StatusAllocatable(corev1.ResourceList{
+				corev1.ResourceCPU:  resource.MustParse("2"),
+				corev1.ResourcePods: resource.MustParse("10"),
+			}).
+			Ready()
+		for k, v := range labels {
+			n = n.Label(k, v)
+		}
+		return n.Obj()
+	}
+	nodes := []*corev1.Node{
+		makeNode("node-zone-a-pool-p", map[string]string{"zone": "a", "pool": "p", "rack": "r1"}),
+		makeNode("node-zone-a", map[string]string{"zone": "a", "rack": "r1"}),
+	}
+	// admittedWorkload returns a Workload admitted with the flavor and, unless
+	// the level is empty, assigned to the domain of that topology level.
+	admittedWorkload := func(flavor kueue.ResourceFlavorReference, level, domain string) *kueue.Workload {
+		ps := utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 1).
+			Request(corev1.ResourceCPU, "1")
+		psa := utiltestingapi.MakePodSetAssignment(kueue.DefaultPodSetName).
+			Assignment(corev1.ResourceCPU, flavor, "1")
+		if level != "" {
+			ps = ps.RequiredTopologyRequest(level)
+			psa = psa.TopologyAssignment(utiltestingapi.MakeTopologyAssignment([]string{level}).
+				Domain(utiltestingapi.MakeTopologyDomainAssignment([]string{domain}, 1).Obj()).
+				Obj())
+		}
+		return utiltestingapi.MakeWorkload("wl", "").
+			PodSets(*ps.Obj()).
+			ReserveQuotaAt(utiltestingapi.MakeAdmission("cq").PodSets(psa.Obj()).Obj(), now).
+			Obj()
+	}
+
+	testCases := map[string]struct {
+		workload *kueue.Workload
+		flavors  []kueue.ResourceFlavorReference
+		want     bool
+	}{
+		"workload on the same flavor as the checked flavor": {
+			workload: admittedWorkload("tas-hostname-zone-a", corev1.LabelHostname, "node-zone-a"),
+			flavors:  []kueue.ResourceFlavorReference{"tas-hostname-zone-a"},
+			want:     true,
+		},
+		"workload on another flavor, on a node shared with the checked flavor": {
+			workload: admittedWorkload("tas-hostname-pool-p", corev1.LabelHostname, "node-zone-a-pool-p"),
+			flavors:  []kueue.ResourceFlavorReference{"tas-hostname-zone-a"},
+			want:     true,
+		},
+		"workload on another flavor, on a node not shared with the checked flavor": {
+			workload: admittedWorkload("tas-hostname-zone-a", corev1.LabelHostname, "node-zone-a"),
+			flavors:  []kueue.ResourceFlavorReference{"tas-hostname-pool-p"},
+			want:     false,
+		},
+		"workload on a node of only one of the checked flavors": {
+			workload: admittedWorkload("tas-hostname-zone-a", corev1.LabelHostname, "node-zone-a"),
+			flavors:  []kueue.ResourceFlavorReference{"tas-hostname-pool-p", "tas-hostname-zone-a"},
+			want:     true,
+		},
+		// Only flavors with a hostname leaf level account for the usage of each
+		// other on the nodes they share.
+		"workload on a node shared with a checked flavor without a hostname leaf level": {
+			workload: admittedWorkload("tas-hostname-zone-a", corev1.LabelHostname, "node-zone-a"),
+			flavors:  []kueue.ResourceFlavorReference{"tas-rack-zone-a"},
+			want:     false,
+		},
+		"workload on a flavor without a hostname leaf level, on a rack named like a node of the checked flavor": {
+			workload: admittedWorkload("tas-rack-zone-a", "rack", "node-zone-a"),
+			flavors:  []kueue.ResourceFlavorReference{"tas-hostname-zone-a"},
+			want:     false,
+		},
+		// Workloads without TAS run pods on nodes too, but Kueue tracks those pods
+		// only as non-TAS usage of the nodes, not as TAS usage of the workload, so
+		// such workloads never count as using the nodes of the checked flavor.
+		"workload on a flavor without TAS, on nodes shared with the checked flavor": {
+			workload: admittedWorkload("non-tas-zone-a", "", ""),
+			flavors:  []kueue.ResourceFlavorReference{"tas-hostname-zone-a"},
+			want:     false,
+		},
+	}
+	for name, tc := range testCases {
+		t.Run(name, func(t *testing.T) {
+			ctx, log := utiltesting.ContextWithLog(t)
+			cache := New(utiltesting.NewFakeClient())
+			for _, rf := range rfs {
+				cache.AddOrUpdateResourceFlavor(log, rf)
+			}
+			for _, topology := range topologies {
+				cache.AddOrUpdateTopology(log, topology)
+			}
+			for _, n := range nodes {
+				cache.TASCache().SyncNode(n)
+			}
+			snapshot, err := cache.Snapshot(ctx)
+			if err != nil {
+				t.Fatalf("unexpected error while building snapshot: %v", err)
+			}
+
+			got := snapshot.UsesTASNodesOf(workload.NewInfo(log, tc.workload), sets.New(tc.flavors...))
+			if got != tc.want {
+				t.Errorf("UsesTASNodesOf() = %v, want %v", got, tc.want)
 			}
 		})
 	}
@@ -1502,6 +1621,77 @@ func TestSnapshotLog(t *testing.T) {
 				t.Errorf("Unexpected logged TAS free capacity (-want,+got):\n%s", diff)
 			}
 		})
+	}
+}
+
+func TestSnapshotLogCohortRef(t *testing.T) {
+	ctx, _ := utiltesting.ContextWithLog(t)
+	cache := New(utiltesting.NewFakeClient())
+
+	if err := cache.AddOrUpdateCohort(utiltestingapi.MakeCohort("cohort-a").Obj()); err != nil {
+		t.Fatalf("Failed adding Cohort: %v", err)
+	}
+	if err := cache.AddClusterQueue(ctx, utiltestingapi.MakeClusterQueue("cq-with-cohort").Cohort("cohort-a").Obj()); err != nil {
+		t.Fatalf("Failed adding ClusterQueue with cohort: %v", err)
+	}
+	if err := cache.AddClusterQueue(ctx, utiltestingapi.MakeClusterQueue("cq-without-cohort").Obj()); err != nil {
+		t.Fatalf("Failed adding ClusterQueue without cohort: %v", err)
+	}
+
+	snapshot, err := cache.Snapshot(ctx)
+	if err != nil {
+		t.Fatalf("Failed building snapshot: %v", err)
+	}
+
+	var entries []map[string]any
+	capturingLog := funcr.NewJSON(func(obj string) {
+		entry := make(map[string]any)
+		if err := json.Unmarshal([]byte(obj), &entry); err != nil {
+			t.Errorf("Failed to parse log entry %q: %v", obj, err)
+			return
+		}
+		entries = append(entries, entry)
+	}, funcr.Options{})
+
+	snapshot.Log(capturingLog)
+
+	wantCohortRef := map[string]any{"name": "cohort-a"}
+	var foundCQWithCohort, foundCQWithoutCohort, foundCohort bool
+	for _, entry := range entries {
+		switch entry["msg"] {
+		case "Found ClusterQueue":
+			cqRef, ok := entry["clusterQueue"].(map[string]any)
+			if !ok {
+				t.Fatalf("Expected clusterQueue to be ObjectRef map, got %T (%v)", entry["clusterQueue"], entry["clusterQueue"])
+			}
+			switch cqRef["name"] {
+			case "cq-with-cohort":
+				foundCQWithCohort = true
+				if diff := cmp.Diff(wantCohortRef, entry["cohort"]); diff != "" {
+					t.Errorf("Unexpected cohort field for cq-with-cohort (-want,+got):\n%s", diff)
+				}
+			case "cq-without-cohort":
+				foundCQWithoutCohort = true
+				if cohortVal, exists := entry["cohort"]; exists {
+					t.Errorf("Expected cohort field to be omitted for cq-without-cohort, got %#v", cohortVal)
+				}
+			}
+		case "Found cohort":
+			foundCohort = true
+			if diff := cmp.Diff(wantCohortRef, entry["cohort"]); diff != "" {
+				t.Errorf("Unexpected cohort field for Found cohort (-want,+got):\n%s", diff)
+			}
+		}
+	}
+
+	if !foundCQWithCohort {
+		t.Errorf("Did not find log entry for cq-with-cohort")
+	}
+	if !foundCQWithoutCohort {
+		t.Errorf("Did not find log entry for cq-without-cohort")
+	}
+	if !foundCohort {
+		t.Errorf("Did not find log entry for cohort-a")
 	}
 }
 
@@ -1801,7 +1991,7 @@ func TestSnapshotAddRemoveWorkload(t *testing.T) {
 	cmpOpts := append(snapCmpOpts,
 		cmpopts.IgnoreFields(ClusterQueueSnapshot{}, "NamespaceSelector", "Preemption", "Status", "AllocatableResourceGeneration"),
 		cmpopts.IgnoreFields(resourceNode{}, "Quotas"),
-		cmpopts.IgnoreFields(Snapshot{}, "ResourceFlavors", "SchedulerSimulator"),
+		cmpopts.IgnoreFields(Snapshot{}, "ResourceFlavors", "SchedulerSimulator", "NativeNodeEvaluator", "DRAChecker"),
 		cmpopts.IgnoreTypes(&workload.Info{}))
 	for name, tc := range cases {
 		t.Run(name, func(t *testing.T) {
@@ -1817,6 +2007,91 @@ func TestSnapshotAddRemoveWorkload(t *testing.T) {
 			}
 			if diff := cmp.Diff(tc.want, *snap, cmpOpts...); diff != "" {
 				t.Errorf("Unexpected snapshot state after operations (-want,+got):\n%s", diff)
+			}
+		})
+	}
+}
+
+func TestSimulateWorkloadRemovalWithPartialPreemption(t *testing.T) {
+	fr := resources.FlavorResource{Flavor: "default", Resource: corev1.ResourceCPU}
+	cases := map[string]struct {
+		reducedCount     int32
+		wantUsageAfter   int64
+		wantWorkloadKept bool
+	}{
+		"whole eviction removes the workload and all of its usage": {
+			reducedCount:     0,
+			wantUsageAfter:   0,
+			wantWorkloadKept: false,
+		},
+		"partial preemption keeps the reduced workload and releases only the shrunk usage": {
+			reducedCount:     2,
+			wantUsageAfter:   2_000,
+			wantWorkloadKept: true,
+		},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			_, log := utiltesting.ContextWithLog(t)
+			now := time.Now()
+			full := workload.NewInfo(log, utiltestingapi.MakeWorkload("victim", "").
+				PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 6).Request(corev1.ResourceCPU, "1").Obj()).
+				ReserveQuotaAt(utiltestingapi.MakeAdmission("cq").
+					PodSets(utiltestingapi.MakePodSetAssignment(kueue.DefaultPodSetName).
+						Assignment(corev1.ResourceCPU, "default", "6").
+						Count(6).Obj()).Obj(), now).Obj())
+			full.ClusterQueue = "cq"
+
+			replacement := WorkloadReplacement{Full: full}
+			if tc.reducedCount > 0 {
+				reduced := workload.NewInfo(log, full.Obj.DeepCopy())
+				reduced.ClusterQueue = "cq"
+				reduced.TotalRequests[0] = *full.TotalRequests[0].ScaledTo(tc.reducedCount)
+				replacement.Reduced = reduced
+			}
+
+			cohort := &CohortSnapshot{
+				Name:         "cohort",
+				ResourceNode: resourceNode{Usage: resources.FlavorResourceQuantities{fr: resources.NewAmount(6_000)}},
+				Cohort:       hierarchy.NewCohort[*ClusterQueueSnapshot, *CohortSnapshot](),
+			}
+			cq := &ClusterQueueSnapshot{
+				Name:         "cq",
+				Workloads:    map[workload.Reference]*workload.Info{workload.Key(full.Obj): full},
+				ResourceNode: resourceNode{Usage: resources.FlavorResourceQuantities{fr: resources.NewAmount(6_000)}},
+			}
+			manager := hierarchy.NewManagerForTest(
+				map[kueue.CohortReference]*CohortSnapshot{"cohort": cohort},
+				map[kueue.ClusterQueueReference]*ClusterQueueSnapshot{"cq": cq},
+			)
+			manager.UpdateClusterQueueEdge("cq", "cohort")
+			snapshot := &Snapshot{Manager: manager}
+
+			revert := snapshot.SimulateWorkloadRemoval([]WorkloadReplacement{replacement})
+
+			if got := cq.ResourceNode.Usage[fr].CmpInt64(tc.wantUsageAfter); got != 0 {
+				t.Errorf("ClusterQueue usage after removal = %v, want %d", cq.ResourceNode.Usage[fr], tc.wantUsageAfter)
+			}
+			if got := cohort.ResourceNode.Usage[fr].CmpInt64(tc.wantUsageAfter); got != 0 {
+				t.Errorf("Cohort usage after removal = %v, want %d", cohort.ResourceNode.Usage[fr], tc.wantUsageAfter)
+			}
+			gotWl, kept := cq.Workloads[workload.Key(full.Obj)]
+			if kept != tc.wantWorkloadKept {
+				t.Errorf("workload kept in ClusterQueue = %v, want %v", kept, tc.wantWorkloadKept)
+			}
+			if tc.wantWorkloadKept && gotWl != replacement.Reduced {
+				t.Error("kept workload was not replaced with reduced info")
+			}
+
+			revert()
+			if got := cq.ResourceNode.Usage[fr].CmpInt64(6_000); got != 0 {
+				t.Errorf("ClusterQueue usage after revert = %v, want 6000", cq.ResourceNode.Usage[fr])
+			}
+			if got := cohort.ResourceNode.Usage[fr].CmpInt64(6_000); got != 0 {
+				t.Errorf("Cohort usage after revert = %v, want 6000", cohort.ResourceNode.Usage[fr])
+			}
+			if got := cq.Workloads[workload.Key(full.Obj)]; got != full {
+				t.Error("snapshot workload was not restored to full info")
 			}
 		})
 	}
@@ -2300,7 +2575,7 @@ func TestSnapshotAddRemoveWorkloadWithLendingLimit(t *testing.T) {
 	cmpOpts := append(snapCmpOpts,
 		cmpopts.IgnoreFields(ClusterQueueSnapshot{}, "NamespaceSelector", "Preemption", "Status", "AllocatableResourceGeneration"),
 		cmpopts.IgnoreFields(resourceNode{}, "Quotas"),
-		cmpopts.IgnoreFields(Snapshot{}, "ResourceFlavors", "SchedulerSimulator"),
+		cmpopts.IgnoreFields(Snapshot{}, "ResourceFlavors", "SchedulerSimulator", "NativeNodeEvaluator", "DRAChecker"),
 		cmpopts.IgnoreTypes(&workload.Info{}))
 	for name, tc := range cases {
 		t.Run(name, func(t *testing.T) {
@@ -2321,35 +2596,363 @@ func TestSnapshotAddRemoveWorkloadWithLendingLimit(t *testing.T) {
 	}
 }
 
+type stubSimulatorFactory struct{}
+
+type stubSchedulerSimulator struct {
+	simulator.SchedulerSimulator
+}
+
+func (s *stubSimulatorFactory) NewSimulator(_ context.Context, _ []*corev1.Node, _ *podtracker.Tracker, _ ...simulator.Option) (simulator.SchedulerSimulator, error) {
+	return &stubSchedulerSimulator{}, nil
+}
+
 // The device check wraps whichever simulator the cache holds, so it is available to a
 // cluster that does not run the scheduler library. Its gate no longer names that one.
 func TestSnapshotWrapsTheDeviceCheckOnEitherSimulator(t *testing.T) {
 	cases := map[string]struct {
-		simulator      simulator.Factory
-		featureEnabled bool
-		wantChecker    bool
+		simulatorFactory     simulator.Factory
+		draEnabled           bool
+		wantNativeChecker    bool
+		wantSimulatorChecker bool
 	}{
-		"default simulator, gate on":  {featureEnabled: true, wantChecker: true},
-		"default simulator, gate off": {},
-		"another simulator, gate on":  {simulator: newDefaultSimulatorFactory(), featureEnabled: true, wantChecker: true},
+		"native evaluator only, gate on": {
+			draEnabled:        true,
+			wantNativeChecker: true,
+		},
+		"native evaluator only, gate off": {},
+		"with simulator factory, gate on": {
+			simulatorFactory:     &stubSimulatorFactory{},
+			draEnabled:           true,
+			wantNativeChecker:    true,
+			wantSimulatorChecker: true,
+		},
+		"with simulator factory, gate off": {
+			simulatorFactory: &stubSimulatorFactory{},
+		},
 	}
 	for name, tc := range cases {
 		t.Run(name, func(t *testing.T) {
-			features.SetFeatureGateDuringTest(t, features.TopologyAwareScheduling, true)
-			features.SetFeatureGateDuringTest(t, features.KueueDRADeviceFeasibility, tc.featureEnabled)
+			sliEnabled := tc.simulatorFactory != nil
+			features.SetFeatureGateDuringTest(t, features.KueueDRADeviceFeasibility, tc.draEnabled)
+			features.SetFeatureGateDuringTest(t, features.SchedulerLibraryIntegration, sliEnabled)
 			ctx, _ := utiltesting.ContextWithLog(t)
 
 			opts := []Option{}
-			if tc.simulator != nil {
-				opts = append(opts, WithSimulatorFactory(tc.simulator))
+			if tc.simulatorFactory != nil {
+				opts = append(opts, WithSimulatorFactory(tc.simulatorFactory))
 			}
 			cache := New(utiltesting.NewFakeClient(), opts...)
 			snap, err := cache.Snapshot(ctx)
 			if err != nil {
 				t.Fatalf("Snapshot() returned error: %v", err)
 			}
-			if _, got := snap.SchedulerSimulator.(*schddra.Checker); got != tc.wantChecker {
-				t.Errorf("snapshot holds a *schddra.Checker = %v, want %v", got, tc.wantChecker)
+			if (snap.DRAChecker != nil) != tc.draEnabled {
+				t.Errorf("snapshot DRAChecker set = %v, want %v", snap.DRAChecker != nil, tc.draEnabled)
+			}
+			if snap.NativeNodeEvaluator == nil {
+				t.Errorf("snapshot NativeNodeEvaluator is nil, want non-nil")
+			}
+			if got := snap.SchedulerSimulator != nil; got != sliEnabled {
+				t.Errorf("snapshot SchedulerSimulator set = %v, want %v", got, sliEnabled)
+			}
+			isDRAWrapped := func(v any) bool {
+				return v != nil && reflect.TypeOf(v).Elem().PkgPath() == "sigs.k8s.io/kueue/pkg/cache/scheduler/dra"
+			}
+			if got := isDRAWrapped(snap.NativeNodeEvaluator); got != tc.wantNativeChecker {
+				t.Errorf("snapshot NativeNodeEvaluator wrapped by DRA checker = %v, want %v", got, tc.wantNativeChecker)
+			}
+			if got := isDRAWrapped(snap.SchedulerSimulator); got != tc.wantSimulatorChecker {
+				t.Errorf("snapshot SchedulerSimulator wrapped by DRA checker = %v, want %v", got, tc.wantSimulatorChecker)
+			}
+		})
+	}
+}
+
+func TestSnapshotErrorsWhenSimulatorNotConfigured(t *testing.T) {
+	features.SetFeatureGateDuringTest(t, features.SchedulerLibraryIntegration, true)
+	ctx, _ := utiltesting.ContextWithLog(t)
+
+	cache := New(utiltesting.NewFakeClient())
+	snap, err := cache.Snapshot(ctx)
+	if err == nil {
+		t.Fatalf("Snapshot() returned nil error, want error; snap = %v", snap)
+	}
+	if want := "scheduler-library simulator not configured"; err.Error() != want {
+		t.Errorf("Snapshot() error = %q, want %q", err.Error(), want)
+	}
+}
+
+// DevicesFit checks a Workload's devices against those the admitted Workloads hold.
+func TestSnapshotDevicesFit(t *testing.T) {
+	jobGVK := schema.GroupVersionKind{Group: "batch", Version: "v1", Kind: "Job"}
+	gpuSpec := corev1.PodSpec{
+		Containers:     []corev1.Container{{Name: "c", Image: "busybox"}},
+		ResourceClaims: []corev1.PodResourceClaim{{Name: "gpu", ResourceClaimTemplateName: new("gpu-template")}},
+	}
+	gpuNode := node.MakeNode("gpu-node").Label(corev1.LabelHostname, "gpu-node").Ready().Obj()
+	cases := map[string]struct {
+		listFails bool
+		objects   []client.Object
+		nodes     []*corev1.Node
+		pods      []*corev1.Pod
+		admitted  []*kueue.Workload
+		podSpec   corev1.PodSpec
+		wantFits  bool
+	}{
+		"a Workload without devices is not checked": {
+			listFails: true,
+			podSpec:   corev1.PodSpec{Containers: []corev1.Container{{Name: "c", Image: "busybox"}}},
+			wantFits:  true,
+		},
+		// A check that fails reports no fit, so the Workload is not admitted without its devices.
+		"a check that cannot list the devices reports no fit": {
+			listFails: true,
+			podSpec:   gpuSpec,
+		},
+		// The Pod carries the admitted Workload's name, but an earlier Job owns it, so it is
+		// not one of the Workload's Pods and the Workload still holds the other GPU.
+		"a Pod of an earlier Job with the same Workload name does not count as bound": {
+			objects: []client.Object{
+				testingdra.MakeDeviceClass("gpu.example.com").Obj(),
+				utiltesting.MakeResourceClaimTemplate("gpu-template", "default").
+					DeviceRequest("gpu", "gpu.example.com", 1).
+					Obj(),
+				testingdra.MakeResourceSlice("gpu-node-slice", "gpu.example.com").
+					NodeName("gpu-node").
+					Pool("gpu-pool", 1, 1).
+					Device("gpu-0").
+					Device("gpu-1").
+					Obj(),
+				utiltesting.MakeResourceClaim("earlier-0-gpu", "default").
+					DeviceRequest("gpu", "gpu.example.com", 1).
+					Allocated("gpu", "gpu.example.com", "gpu-pool", "gpu-0").
+					Obj(),
+			},
+			nodes: []*corev1.Node{gpuNode},
+			pods: []*corev1.Pod{
+				testingpod.MakePod("earlier-0", "default").
+					Annotation(kueue.WorkloadAnnotation, "wl").
+					Label(constants.PodSetLabel, "main").
+					OwnerReferenceWithUID("wl", jobGVK, "earlier-uid").
+					ResourceClaimTemplate("gpu", "gpu-template").
+					NodeName("gpu-node").
+					Obj(),
+			},
+			admitted: []*kueue.Workload{
+				utiltestingapi.MakeWorkload("wl", "default").
+					ControllerReference(jobGVK, "wl", "job-uid").
+					PodSets(*utiltestingapi.MakePodSet("main", 1).PodSpec(gpuSpec).Obj()).
+					ReserveQuotaAt(utiltestingapi.MakeAdmission("cq").PodSets(
+						utiltestingapi.MakePodSetAssignment("main").Count(1).
+							TopologyAssignment(utiltestingapi.MakeTopologyAssignment([]string{corev1.LabelHostname}).
+								Domain(utiltestingapi.MakeTopologyDomainAssignment([]string{"gpu-node"}, 1).Obj()).
+								Obj()).
+							Obj(),
+					).Obj(), time.Now()).
+					Obj(),
+			},
+			podSpec: gpuSpec,
+		},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			features.SetFeatureGateDuringTest(t, features.KueueDRADeviceFeasibility, true)
+			ctx, log := utiltesting.ContextWithLog(t)
+			builder := utiltesting.NewClientBuilder().WithObjects(tc.objects...)
+			if tc.listFails {
+				builder = builder.WithInterceptorFuncs(interceptor.Funcs{
+					List: func(context.Context, client.WithWatch, client.ObjectList, ...client.ListOption) error {
+						return errors.New("list failed")
+					},
+				})
+			}
+			cache := New(builder.Build())
+			for _, n := range tc.nodes {
+				cache.TASCache().SyncNode(n)
+			}
+			for _, pod := range tc.pods {
+				cache.TrackPod(ctx, pod)
+			}
+			if len(tc.admitted) > 0 {
+				if err := cache.AddClusterQueue(ctx, utiltestingapi.MakeClusterQueue("cq").Obj()); err != nil {
+					t.Fatalf("AddClusterQueue() returned error: %v", err)
+				}
+			}
+			for _, wl := range tc.admitted {
+				cache.AddOrUpdateWorkload(ctx, log, wl)
+			}
+			snap, err := cache.Snapshot(ctx)
+			if err != nil {
+				t.Fatalf("Snapshot() returned error: %v", err)
+			}
+			wl := utiltestingapi.MakeWorkload("other", "default").
+				PodSets(*utiltestingapi.MakePodSet("main", 1).PodSpec(tc.podSpec).Obj()).
+				Obj()
+			psas := []kueue.PodSetAssignment{
+				utiltestingapi.MakePodSetAssignment("main").Count(1).
+					TopologyAssignment(utiltestingapi.MakeTopologyAssignment([]string{corev1.LabelHostname}).
+						Domain(utiltestingapi.MakeTopologyDomainAssignment([]string{"gpu-node"}, 1).Obj()).
+						Obj()).
+					Obj(),
+			}
+			if got := snap.DevicesFit(ctx, wl, psas); got != tc.wantFits {
+				t.Errorf("DevicesFit() = %v, want %v", got, tc.wantFits)
+			}
+		})
+	}
+}
+
+func TestPodOwnership(t *testing.T) {
+	jobGVK := schema.GroupVersionKind{Group: "batch", Version: "v1", Kind: "Job"}
+	jobSetGVK := schema.GroupVersionKind{Group: "jobset.x-k8s.io", Version: "v1alpha2", Kind: "JobSet"}
+	cases := map[string]struct {
+		wl         *kueue.Workload
+		pod        *corev1.Pod
+		wantCovers bool
+		wantOwns   bool
+	}{
+		"a Job's Pod, whose controller owns the Workload": {
+			wl:         utiltestingapi.MakeWorkload("job", "default").ControllerReference(jobGVK, "job", "job-uid").Obj(),
+			pod:        testingpod.MakePod("job-0", "default").OwnerReferenceWithUID("job", jobGVK, "job-uid").Obj(),
+			wantCovers: true,
+			wantOwns:   true,
+		},
+		"a JobSet's Pod, whose controller is a child Job": {
+			wl:         utiltestingapi.MakeWorkload("jobset", "default").ControllerReference(jobSetGVK, "jobset", "jobset-uid").Obj(),
+			pod:        testingpod.MakePod("jobset-0", "default").OwnerReferenceWithUID("jobset-job", jobGVK, "jobset-job-uid").Obj(),
+			wantCovers: true,
+		},
+		"a Pod of another Job": {
+			wl:  utiltestingapi.MakeWorkload("job", "default").ControllerReference(jobGVK, "job", "job-uid").Obj(),
+			pod: testingpod.MakePod("other-0", "default").OwnerReferenceWithUID("other", jobGVK, "other-uid").Obj(),
+		},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			covers, owns := podOwnership(tc.wl)(tc.pod)
+			if covers != tc.wantCovers || owns != tc.wantOwns {
+				t.Errorf("podOwnership = (covers %v, owns %v), want (covers %v, owns %v)", covers, owns, tc.wantCovers, tc.wantOwns)
+			}
+		})
+	}
+}
+
+func TestSnapshotReleaseWorkloadUsage(t *testing.T) {
+	now := time.Now().Truncate(time.Second)
+	workloads := []kueue.Workload{
+		*utiltestingapi.MakeWorkload("kept", "").
+			Request(corev1.ResourceCPU, "1").
+			ReserveQuotaAt(utiltestingapi.MakeAdmission("c1").
+				PodSets(utiltestingapi.MakePodSetAssignment(kueue.DefaultPodSetName).
+					Assignment(corev1.ResourceCPU, "default", "1").
+					Obj()).
+				Obj(), now).
+			Obj(),
+		*utiltestingapi.MakeWorkload("released", "").
+			Request(corev1.ResourceCPU, "2").
+			ReserveQuotaAt(utiltestingapi.MakeAdmission("c1").
+				PodSets(utiltestingapi.MakePodSetAssignment(kueue.DefaultPodSetName).
+					Assignment(corev1.ResourceCPU, "default", "2").
+					Obj()).
+				Obj(), now).
+			Obj(),
+	}
+
+	ctx, log := utiltesting.ContextWithLog(t)
+	cl := utiltesting.NewClientBuilder().WithLists(&kueue.WorkloadList{Items: workloads}).Build()
+	cqCache := New(cl)
+	cqCache.AddOrUpdateResourceFlavor(log, utiltestingapi.MakeResourceFlavor("default").Obj())
+	if err := cqCache.AddClusterQueue(ctx, utiltestingapi.MakeClusterQueue("c1").
+		ResourceGroup(*utiltestingapi.MakeFlavorQuotas("default").Resource(corev1.ResourceCPU, "6").Obj()).
+		Obj()); err != nil {
+		t.Fatalf("Couldn't add ClusterQueue to cache: %v", err)
+	}
+	cpu := resources.FlavorResource{Flavor: "default", Resource: corev1.ResourceCPU}
+
+	// Each case starts from a snapshot where "released" was released and
+	// only "kept" (1 CPU) is left in the ClusterQueue's usage.
+	cases := map[string]struct {
+		operate          func(s *Snapshot, kept, released *workload.Info) func()
+		wantUsage        int64
+		wantReleasedHeld bool
+	}{
+		"released workload stays in its ClusterQueue": {
+			operate:          func(*Snapshot, *workload.Info, *workload.Info) func() { return nil },
+			wantUsage:        1_000,
+			wantReleasedHeld: true,
+		},
+		"releasing again is a no-op": {
+			operate: func(s *Snapshot, _, released *workload.Info) func() {
+				s.ReleaseWorkloadUsage(released)
+				return nil
+			},
+			wantUsage:        1_000,
+			wantReleasedHeld: true,
+		},
+		"usage removal simulation skips the released workload": {
+			operate: func(s *Snapshot, kept, released *workload.Info) func() {
+				return s.SimulateWorkloadUsageRemoval([]*workload.Info{kept, released})
+			},
+			wantUsage:        0,
+			wantReleasedHeld: true,
+		},
+		"removal simulation leaves the released workload's usage": {
+			operate: func(s *Snapshot, _, released *workload.Info) func() {
+				return s.SimulateWorkloadRemoval([]WorkloadReplacement{{Full: released}})
+			},
+			wantUsage:        1_000,
+			wantReleasedHeld: false,
+		},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			snap, err := cqCache.Snapshot(ctx)
+			if err != nil {
+				t.Fatalf("unexpected error while building snapshot: %v", err)
+			}
+			cq := snap.ClusterQueue("c1")
+			kept, released := cq.Workloads["/kept"], cq.Workloads["/released"]
+			if !cq.WorkloadUsageIsAccounted(kept) || !cq.WorkloadUsageIsAccounted(released) {
+				t.Fatal("new snapshot should account for both workloads")
+			}
+			if cq.WorkloadUsageIsAccounted(nil) || cq.WorkloadUsageIsAccounted(&workload.Info{}) {
+				t.Fatal("nil workloads should not have accounted usage")
+			}
+			recreated := kept.Obj.DeepCopy()
+			recreated.UID = "recreated-uid"
+			if cq.WorkloadUsageIsAccounted(workload.NewInfo(log, recreated)) {
+				t.Fatal("same-name workload with a different UID should not have accounted usage")
+			}
+			snap.ReleaseWorkloadUsage(released)
+			if cq.WorkloadUsageIsAccounted(released) {
+				t.Fatal("released workload should no longer have accounted usage")
+			}
+
+			revert := tc.operate(snap, kept, released)
+			if got := cq.ResourceNode.Usage[cpu]; got.CmpInt64(tc.wantUsage) != 0 {
+				t.Errorf("Unexpected usage after the operation: got %v, want %v", got, tc.wantUsage)
+			}
+			if _, got := cq.Workloads["/released"]; got != tc.wantReleasedHeld {
+				t.Errorf("Unexpected presence of the released workload after the operation: got %t, want %t", got, tc.wantReleasedHeld)
+			}
+			if cq.WorkloadUsageIsAccounted(released) {
+				t.Error("operation made released workload usage accounted again")
+			}
+			if revert == nil {
+				return
+			}
+			revert()
+			if got := cq.ResourceNode.Usage[cpu]; got.CmpInt64(1_000) != 0 {
+				t.Errorf("Unexpected usage after the revert: got %v, want 1000", got)
+			}
+			if _, found := cq.Workloads["/released"]; !found {
+				t.Error("The released workload is missing from its ClusterQueue after the revert")
+			}
+			if cq.WorkloadUsageIsAccounted(released) {
+				t.Error("revert made released workload usage accounted again")
+			}
+			if !cq.WorkloadUsageIsAccounted(kept) {
+				t.Error("revert lost the kept workload's accounted usage")
 			}
 		})
 	}

@@ -46,7 +46,6 @@ const (
 // are neither unique nor immutable, and two nodes sharing one label must
 // not merge into a single leaf with pooled capacity.
 func TestTreeVirtualLevelKeyedByNodeName(t *testing.T) {
-	features.SetFeatureGateDuringTest(t, features.TASNodeFeasibilityForAllLevels, true)
 	labeledNode := testingnode.MakeNode("").
 		Label(treeTestBlockLabel, "b1").
 		Label(treeTestRackLabel, "r1").
@@ -101,15 +100,14 @@ func makeTreeTestNode(name, block, rack string) *corev1.Node {
 }
 
 func treeTestBalancedRequests(name kueue.PodSetReference) FlavorTASRequests {
-	preferredLevel := treeTestRackLabel
 	return FlavorTASRequests{{
 		PodSet: &kueue.PodSet{
 			Name: name,
 			TopologyRequest: &kueue.PodSetTopologyRequest{
-				Preferred: &preferredLevel,
+				Preferred: new(treeTestRackLabel),
 			},
 		},
-		SinglePodRequests: resources.NewRequestsFromMap(resources.MapRequests{corev1.ResourceCPU: 1000}),
+		SinglePodRequests: resources.NewRequestsFromMap(map[corev1.ResourceName]int64{corev1.ResourceCPU: 1000}),
 		Count:             6,
 	}}
 }
@@ -220,7 +218,7 @@ func TestSnapshotWithReusedTreeMatchesColdBuild(t *testing.T) {
 	for name, tc := range testCases {
 		t.Run(name, func(t *testing.T) {
 			ctx, log := utiltesting.ContextWithLog(t)
-			tasCache := NewTASCache(nil, newDefaultSimulatorFactory(), resources.NewResourceFormatter())
+			tasCache := NewTASCache(nil, resources.NewResourceFormatter())
 			for _, n := range []*corev1.Node{
 				makeTreeTestNode("n1", "b1", "r1"),
 				makeTreeTestNode("n2", "b1", "r1"),
@@ -240,11 +238,11 @@ func TestSnapshotWithReusedTreeMatchesColdBuild(t *testing.T) {
 			)
 			fc.addUsage(log, "wl", []workload.TopologyDomainRequests{{
 				Values:            tc.tasUsageValues,
-				SinglePodRequests: resources.NewRequestsFromMap(resources.MapRequests{corev1.ResourceCPU: 1000}),
+				SinglePodRequests: resources.NewRequestsFromMap(map[corev1.ResourceName]int64{corev1.ResourceCPU: 1000}),
 				Count:             2,
 			}})
 
-			cold, err := fc.snapshot(ctx, log, newDefaultSimulator(), nil)
+			cold, err := fc.snapshot(ctx, log, nil)
 			if err != nil {
 				t.Fatalf("cold snapshot failed: %v", err)
 			}
@@ -252,7 +250,7 @@ func TestSnapshotWithReusedTreeMatchesColdBuild(t *testing.T) {
 			if tree == nil {
 				t.Fatal("expected the cold build to store the topology tree")
 			}
-			reused, err := fc.snapshot(ctx, log, newDefaultSimulator(), nil)
+			reused, err := fc.snapshot(ctx, log, nil)
 			if err != nil {
 				t.Fatalf("second snapshot failed: %v", err)
 			}
@@ -271,7 +269,7 @@ func TestSnapshotWithReusedTreeMatchesColdBuild(t *testing.T) {
 
 func TestSnapshotsSharingTreeAreIsolated(t *testing.T) {
 	ctx, log := utiltesting.ContextWithLog(t)
-	tasCache := NewTASCache(nil, newDefaultSimulatorFactory(), resources.NewResourceFormatter())
+	tasCache := NewTASCache(nil, resources.NewResourceFormatter())
 	tasCache.SyncNode(makeTreeTestNode("n1", "b1", "r1"))
 	tasCache.SyncNode(makeTreeTestNode("n2", "b1", "r2"))
 	fc := tasCache.NewTASFlavorCache(
@@ -279,11 +277,11 @@ func TestSnapshotsSharingTreeAreIsolated(t *testing.T) {
 		flavorInformation{TopologyName: "default"},
 	)
 
-	first, err := fc.snapshot(ctx, log, newDefaultSimulator(), nil)
+	first, err := fc.snapshot(ctx, log, nil)
 	if err != nil {
 		t.Fatalf("snapshot failed: %v", err)
 	}
-	second, err := fc.snapshot(ctx, log, newDefaultSimulator(), nil)
+	second, err := fc.snapshot(ctx, log, nil)
 	if err != nil {
 		t.Fatalf("snapshot failed: %v", err)
 	}
@@ -295,9 +293,9 @@ func TestSnapshotsSharingTreeAreIsolated(t *testing.T) {
 
 	// Mutating one snapshot, as the scheduler does during a cycle, must not
 	// leak into snapshots of other cycles.
-	second.addTASUsage(leafID, resources.NewRequestsFromMap(resources.MapRequests{corev1.ResourceCPU: 1000}))
-	second.addNonTASUsage(leafID, resources.NewRequestsFromMap(resources.MapRequests{corev1.ResourceCPU: 500}))
-	third, err := fc.snapshot(ctx, log, newDefaultSimulator(), nil)
+	second.addTASUsage(leafID, resources.NewRequestsFromMap(map[corev1.ResourceName]int64{corev1.ResourceCPU: 1000}))
+	second.addNonTASUsage(leafID, resources.NewRequestsFromMap(map[corev1.ResourceName]int64{corev1.ResourceCPU: 500}))
+	third, err := fc.snapshot(ctx, log, nil)
 	if err != nil {
 		t.Fatalf("snapshot failed: %v", err)
 	}
@@ -309,7 +307,7 @@ func TestSnapshotsSharingTreeAreIsolated(t *testing.T) {
 func TestSnapshotsDoNotShareTreeWhenCachingDisabled(t *testing.T) {
 	features.SetFeatureGateDuringTest(t, features.TASCacheTopologyTree, false)
 	ctx, log := utiltesting.ContextWithLog(t)
-	tasCache := NewTASCache(nil, newDefaultSimulatorFactory(), resources.NewResourceFormatter())
+	tasCache := NewTASCache(nil, resources.NewResourceFormatter())
 	tasCache.SyncNode(makeTreeTestNode("n1", "b1", "r1"))
 	tasCache.SyncNode(makeTreeTestNode("n2", "b1", "r2"))
 	fc := tasCache.NewTASFlavorCache(
@@ -317,11 +315,11 @@ func TestSnapshotsDoNotShareTreeWhenCachingDisabled(t *testing.T) {
 		flavorInformation{TopologyName: "default"},
 	)
 
-	first, err := fc.snapshot(ctx, log, newDefaultSimulator(), nil)
+	first, err := fc.snapshot(ctx, log, nil)
 	if err != nil {
 		t.Fatalf("first snapshot failed: %v", err)
 	}
-	second, err := fc.snapshot(ctx, log, newDefaultSimulator(), nil)
+	second, err := fc.snapshot(ctx, log, nil)
 	if err != nil {
 		t.Fatalf("second snapshot failed: %v", err)
 	}
@@ -336,20 +334,21 @@ func TestSnapshotsDoNotShareTreeWhenCachingDisabled(t *testing.T) {
 func TestSnapshotReuseAfterBalancedPlacement(t *testing.T) {
 	features.SetFeatureGateDuringTest(t, features.TASBalancedPlacement, true)
 	ctx, log := utiltesting.ContextWithLog(t)
-	tasCache := NewTASCache(nil, newDefaultSimulatorFactory(), resources.NewResourceFormatter())
+	tasCache := NewTASCache(nil, resources.NewResourceFormatter())
 	tasCache.SyncNode(makeTreeTestNode("n1", "b1", "r1"))
 	tasCache.SyncNode(makeTreeTestNode("n2", "b1", "r2"))
 	fc := tasCache.NewTASFlavorCache(
 		topologyInformation{Levels: []string{treeTestBlockLabel, treeTestRackLabel, corev1.LabelHostname}},
 		flavorInformation{TopologyName: "default"},
 	)
-	snapshot, err := fc.snapshot(ctx, log, newDefaultSimulator(), nil)
+	snapshot, err := fc.snapshot(ctx, log, nil)
 	if err != nil {
 		t.Fatalf("snapshot failed: %v", err)
 	}
 
 	requests := treeTestBalancedRequests("workers")
-	first := snapshot.FindTopologyAssignmentsForFlavor(ctx, requests)
+	evaluator := newNativeNodeEvaluator()
+	first := snapshot.FindTopologyAssignmentsForFlavor(ctx, requests, WithNodeFeasibilityEvaluator(evaluator))
 	if failure := first.Failure(); failure != nil {
 		t.Fatalf("first assignment failed: %s", failure.Reason)
 	}
@@ -357,7 +356,7 @@ func TestSnapshotReuseAfterBalancedPlacement(t *testing.T) {
 		t.Fatalf("balanced placement created %d state slots for %d base domains, want clone state", len(snapshot.domainStates), snapshot.domainCount)
 	}
 
-	second := snapshot.FindTopologyAssignmentsForFlavor(ctx, requests)
+	second := snapshot.FindTopologyAssignmentsForFlavor(ctx, requests, WithNodeFeasibilityEvaluator(evaluator))
 	if failure := second.Failure(); failure != nil {
 		t.Fatalf("second assignment failed: %s", failure.Reason)
 	}
@@ -369,7 +368,7 @@ func TestSnapshotReuseAfterBalancedPlacement(t *testing.T) {
 func TestSnapshotsSharingTreeCanAssignConcurrently(t *testing.T) {
 	features.SetFeatureGateDuringTest(t, features.TASBalancedPlacement, true)
 	ctx, log := utiltesting.ContextWithLog(t)
-	tasCache := NewTASCache(nil, newDefaultSimulatorFactory(), resources.NewResourceFormatter())
+	tasCache := NewTASCache(nil, resources.NewResourceFormatter())
 	tasCache.SyncNode(makeTreeTestNode("n1", "b1", "r1"))
 	tasCache.SyncNode(makeTreeTestNode("n2", "b1", "r2"))
 	fc := tasCache.NewTASFlavorCache(
@@ -380,7 +379,7 @@ func TestSnapshotsSharingTreeCanAssignConcurrently(t *testing.T) {
 	snapshots := make([]*TASFlavorSnapshot, 2)
 	for i := range snapshots {
 		var err error
-		snapshots[i], err = fc.snapshot(ctx, log, newDefaultSimulator(), nil)
+		snapshots[i], err = fc.snapshot(ctx, log, nil)
 		if err != nil {
 			t.Fatalf("snapshot %d failed: %v", i, err)
 		}
@@ -396,7 +395,7 @@ func TestSnapshotsSharingTreeCanAssignConcurrently(t *testing.T) {
 			<-start
 			var result TASAssignmentsResult
 			for range 20 {
-				result = snapshot.FindTopologyAssignmentsForFlavor(ctx, treeTestBalancedRequests("workers"))
+				result = snapshot.FindTopologyAssignmentsForFlavor(ctx, treeTestBalancedRequests("workers"), WithNodeFeasibilityEvaluator(newNativeNodeEvaluator()))
 				if result.Failure() != nil {
 					break
 				}
@@ -443,8 +442,8 @@ func TestTopologyTreeInvalidation(t *testing.T) {
 			},
 			validate: func(t *testing.T, snapshot *TASFlavorSnapshot) {
 				n1Capacity := snapshot.leafCapacityOf(snapshot.leaves[utiltas.TopologyDomainID("n1")])
-				if gotCapacity := n1Capacity.freeCapacity.ResourceValue(corev1.ResourceCPU); gotCapacity != 8000 {
-					t.Errorf("snapshot has cpu capacity %d, want 8000", gotCapacity)
+				if gotCapacity := n1Capacity.freeCapacity.ResourceValue(corev1.ResourceCPU); gotCapacity.CmpInt64(8000) != 0 {
+					t.Errorf("snapshot has cpu capacity %s, want 8000", gotCapacity)
 				}
 			},
 		},
@@ -487,7 +486,7 @@ func TestTopologyTreeInvalidation(t *testing.T) {
 	for name, tc := range tests {
 		t.Run(name, func(t *testing.T) {
 			ctx, log := utiltesting.ContextWithLog(t)
-			tasCache := NewTASCache(nil, newDefaultSimulatorFactory(), resources.NewResourceFormatter())
+			tasCache := NewTASCache(nil, resources.NewResourceFormatter())
 			tasCache.SyncNode(makeTreeTestNode("n1", "b1", "r1"))
 			tasCache.SyncNode(makeTreeTestNode("n2", "b2", "r2"))
 			fc := tasCache.NewTASFlavorCache(
@@ -495,7 +494,7 @@ func TestTopologyTreeInvalidation(t *testing.T) {
 				flavorInformation{TopologyName: "default", NodeLabels: tc.initialNodeLabels},
 			)
 
-			if _, err := fc.snapshot(ctx, log, newDefaultSimulator(), nil); err != nil {
+			if _, err := fc.snapshot(ctx, log, nil); err != nil {
 				t.Fatalf("initial snapshot failed: %v", err)
 			}
 			tree := fc.cachedTree()
@@ -504,7 +503,7 @@ func TestTopologyTreeInvalidation(t *testing.T) {
 			}
 
 			tc.mutate(&tasCache, fc)
-			snapshot, err := fc.snapshot(ctx, log, newDefaultSimulator(), nil)
+			snapshot, err := fc.snapshot(ctx, log, nil)
 			if err != nil {
 				t.Fatalf("snapshot after cache mutation failed: %v", err)
 			}
@@ -545,7 +544,7 @@ func dumpTopologyTree(tree *topologyTree) map[domainKey]topologyTreeDomainDump {
 			slices.SortFunc(d.Children, domainKey.compare)
 			if leaf, found := tree.leaves[id]; found && &leaf.domain == dom {
 				d.Leaf = true
-				d.CPUCapacity = leaf.capacity.ResourceValue(corev1.ResourceCPU)
+				d.CPUCapacity, _ = leaf.capacity.ResourceValue(corev1.ResourceCPU).Int64()
 				if leaf.node != nil {
 					d.NodeName = leaf.node.Name
 				}
@@ -561,7 +560,7 @@ func validateTopologyTreeStateIndexes(t *testing.T, tree *topologyTree) {
 	_, log := utiltesting.ContextWithLog(t)
 	// Validate each domain's index against the per-snapshot domain state addressed
 	// by domain.idx.
-	snapshot := newTASFlavorSnapshot(log, flavorInformation{TopologyName: "default"}, tree, newDefaultSimulator())
+	snapshot := newTASFlavorSnapshot(log, flavorInformation{TopologyName: "default"}, tree)
 	seen := make(map[int]*domain, tree.domainCount)
 	for _, levelDomains := range tree.domainsPerLevel {
 		for _, dom := range levelDomains {
