@@ -128,7 +128,7 @@ def main():
             # Strip markers, header, and command from old_entry to avoid redundancy in history
             old_entry_clean = re.sub(r'<!-- entry-start title=".*?"(?:\s+keep[-_]in[-_]history=".*?")? -->\s*', '', old_entry)
             old_entry_clean = re.sub(r'\s*<!-- entry-end -->', '', old_entry_clean)
-            old_entry_clean = re.sub(r'^###? ' + re.escape(title) + r'\b\s*', '', old_entry_clean, flags=re.MULTILINE)
+            old_entry_clean = re.sub(r'^###? ' + re.escape(title) + r'[ \t]*$\s*', '', old_entry_clean, flags=re.MULTILINE)
             old_entry_clean = re.sub(r'^Command:.*?\n\s*', '', old_entry_clean, flags=re.MULTILINE).strip()
 
             details_pattern = (
