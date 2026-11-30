@@ -14,7 +14,7 @@ Kueue's enhanced admission requires two sequential checks:
 2. **Capacity Guarantee:** This step uses ProvisioningRequest and [Cluster Autoscaler](https://github.com/kubernetes/autoscaler/tree/master/cluster-autoscaler) (CA) to verify physical resource availability. 
     - The Kueue controller creates a ProvisioningRequest object by attaching the Workload's PodTemplates(optionally merged via [PodSetMergePolicy](/docs/concepts/admission_check/provisioning_request/#podset-merge-policy)) , applying [ProvisioningRequestConfig](/docs/concepts/admission_check/provisioning_request/#provisioningrequestconfig) settings, and setting owner reference to Workload.
     - Cluster Autoscaler receives ProvisioningRequest, checks actual cluster capacity, triggers scaling if needed and updates ProvisioningRequest status with this possible states: 
-      - `Provisioned=true`: CA provisioned the capacity. With `best-effort-atomic-scale-up`, this is set when the scale-up call returns, which can be before the new nodes are Ready, so Pods can stay Pending until they are.
+      - `Provisioned=true`: CA provisioned the capacity. With `best-effort-atomic-scale-up`, this is set when the scale-up call returns, which can be before the new nodes are Ready, so Pods can stay Pending until they are. See [Mitigations when nodes are not Ready](/docs/concepts/admission_check/provisioning_request/#mitigations-when-nodes-are-not-ready).
       - `Provisioned=false`: Provisioning in progress
       - `Failed=true`:  CA couldn't provision the capacity
       - `BookingExpired=true`: CA stopped booking the capacity, it will scale down if there are no Pods running on it  
@@ -162,6 +162,13 @@ Check the [API definition](https://github.com/kubernetes-sigs/kueue/blob/main/ap
 Another way to pass ProvisioningRequest's [parameters](https://github.com/kubernetes/autoscaler/blob/0130d33747bb329b790ccb6e8962eedb6ffdd0a8/cluster-autoscaler/apis/provisioningrequest/autoscaling.x-k8s.io/v1/types.go#L115) is by using Job annotations. Every annotation with the ***provreq.kueue.x-k8s.io/*** prefix will be directly passed to created ProvisioningRequest. E.g. `provreq.kueue.x-k8s.io/ValidUntilSeconds: "60"` will pass `ValidUntilSeconds` parameter with the value of `60`. See more examples below.
 
 Once Kueue creates a ProvisioningRequest for the job you submitted, modifying the value of annotations in the job will have no effect in the ProvisioningRequest.
+
+## Mitigations when nodes are not Ready
+
+With `best-effort-atomic-scale-up`, `Provisioned=true` can be set before the new nodes are Ready. The nodes can be slow to start, or never arrive, which leaves the admitted Workload with Pending Pods. To handle this, you can:
+
+- **WaitForPodsReady**: set `waitForPodsReady` in the Kueue configuration, with a `timeout` longer than the expected node startup time. If the Pods are not all ready when the timeout expires, Kueue cancels the admission, suspends the Job and requeues the Workload. See [Setup All-or-nothing with ready Pods](/docs/tasks/manage/setup_wait_for_pods_ready/).
+- **Topology-Aware Scheduling**: assign the Workload to a ResourceFlavor that references a Topology through `topologyName`. Kueue then admits the Workload only after its topology assignment succeeds on the provisioned nodes. If the nodes do not arrive before the booking expires, Kueue retries with a new ProvisioningRequest. See [ClusterAutoscaler support](/docs/concepts/topology_aware_scheduling/#clusterautoscaler-support) and [Setup Topology-Aware Scheduling](/docs/tasks/manage/setup_topology_aware_scheduling/).
 
 ## Example
 
