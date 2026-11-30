@@ -1777,15 +1777,8 @@ func (s *TASFlavorSnapshot) findTopologyAssignment(
 		return nil, nil, reason
 	}
 
-	requirements := &topologyAssignmentPodRequirements{
-		podRequests:               newPodRequests(workersTasPodSetRequests),
-		assumedUsage:              assumedUsage,
-		requiredReplacementDomain: requiredReplacementDomain,
-	}
-	if leaderTasPodSetRequests != nil {
-		requirements.leader = &leaderRequirements{podRequests: newPodRequests(*leaderTasPodSetRequests)}
-	}
-	if reason := s.resolvePodRequirements(requirements, info, workersTasPodSetRequests, leaderTasPodSetRequests, simulateEmpty, wl, state.count, draChecker); reason != "" {
+	requirements, reason := s.newTopologyAssignmentPodRequirements(info, workersTasPodSetRequests, leaderTasPodSetRequests, assumedUsage, simulateEmpty, requiredReplacementDomain, wl, draChecker)
+	if reason != "" {
 		return nil, nil, reason
 	}
 
@@ -1891,21 +1884,30 @@ func (s *TASFlavorSnapshot) resolveRequestedLevels(workersTasPodSetRequests TASP
 	return ""
 }
 
-// resolvePodRequirements fills the node requirements of the workers and, when
-// TASLeaderPodSetFeasibility is on, of the leader into requirements.
-func (s *TASFlavorSnapshot) resolvePodRequirements(
-	requirements *topologyAssignmentPodRequirements,
+// newTopologyAssignmentPodRequirements builds the pod requirements of the
+// workers and, when TASLeaderPodSetFeasibility is on, of the leader.
+func (s *TASFlavorSnapshot) newTopologyAssignmentPodRequirements(
 	info podset.PodSetInfo,
 	workersTasPodSetRequests TASPodSetRequests,
 	leaderTasPodSetRequests *TASPodSetRequests,
+	assumedUsage *assumedUsage,
 	simulateEmpty bool,
+	requiredReplacementDomain utiltas.TopologyDomainID,
 	wl *workload.Info,
-	count int32,
 	draChecker *schddra.Checker,
-) string {
+) (*topologyAssignmentPodRequirements, string) {
+	requirements := &topologyAssignmentPodRequirements{
+		podRequests:               newPodRequests(workersTasPodSetRequests),
+		assumedUsage:              assumedUsage,
+		requiredReplacementDomain: requiredReplacementDomain,
+	}
+	if leaderTasPodSetRequests != nil {
+		requirements.leader = &leaderRequirements{podRequests: newPodRequests(*leaderTasPodSetRequests)}
+	}
+
 	podRequirements, err := s.buildPodRequirements(info, workersTasPodSetRequests.PodSet, workloadNamespace(wl))
 	if err != nil {
-		return err.Error()
+		return nil, err.Error()
 	}
 	// buildPodRequirements only knows the PodSet, so the caller's question is carried
 	// over rather than overwritten.
@@ -1913,7 +1915,7 @@ func (s *TASFlavorSnapshot) resolvePodRequirements(
 	if draChecker != nil {
 		// The PodSet's full count, not the count asked now: partial admission asks again
 		// with smaller counts, and the cached limits must not be lower than those.
-		podRequirements.PodCount = max(count, workersTasPodSetRequests.PodSet.Count)
+		podRequirements.PodCount = max(workersTasPodSetRequests.Count, workersTasPodSetRequests.PodSet.Count)
 	}
 	requirements.podRequirements = podRequirements
 	requirements.matchKey = s.podSetMatchKeyFor(workersTasPodSetRequests, leaderTasPodSetRequests, requirements.assumedUsage, simulateEmpty, wl, draChecker)
@@ -1921,11 +1923,11 @@ func (s *TASFlavorSnapshot) resolvePodRequirements(
 	if leaderTasPodSetRequests != nil && features.Enabled(features.TASLeaderPodSetFeasibility) {
 		leaderInfo, reason := podSetInfo(*leaderTasPodSetRequests)
 		if reason != "" {
-			return reason
+			return nil, reason
 		}
 		leaderPodRequirements, err := s.buildPodRequirements(leaderInfo, leaderTasPodSetRequests.PodSet, workloadNamespace(wl))
 		if err != nil {
-			return err.Error()
+			return nil, err.Error()
 		}
 		leaderPodRequirements.SimulateEmpty = simulateEmpty
 		if draChecker != nil {
@@ -1935,7 +1937,7 @@ func (s *TASFlavorSnapshot) resolvePodRequirements(
 		}
 		requirements.leader.podRequirements = &leaderPodRequirements
 	}
-	return ""
+	return requirements, ""
 }
 
 // podSetMatchKeyFor returns the key for caching node match results, or nil
