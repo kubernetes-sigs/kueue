@@ -90,6 +90,41 @@ cq1    cohort1   1                   2                    true     60m
 cq2    cohort2   3                   4                    false    120m
 `,
 		},
+		"should print cluster queue list filtered by cohort": {
+			args: []string{"--cohort", "cohort1"},
+			objs: []runtime.Object{
+				utiltestingapi.MakeClusterQueue("cq1").
+					Creation(testStartTime.Add(-1*time.Hour).Truncate(time.Second)).
+					Cohort("cohort1").
+					PendingWorkloads(1).
+					AdmittedWorkloads(2).
+					Condition(kueue.ClusterQueueActive, metav1.ConditionTrue, "", "").
+					Obj(),
+				utiltestingapi.MakeClusterQueue("cq2").
+					Creation(testStartTime.Add(-2*time.Hour).Truncate(time.Second)).
+					Cohort("cohort2").
+					PendingWorkloads(3).
+					AdmittedWorkloads(4).
+					Condition(kueue.ClusterQueueActive, metav1.ConditionFalse, "", "").
+					Obj(),
+			},
+			wantOut: `NAME   COHORT    PENDING WORKLOADS   ADMITTED WORKLOADS   ACTIVE   AGE
+cq1    cohort1   1                   2                    true     60m
+`,
+		},
+		"should print no resources found with non-matching cohort": {
+			args: []string{"--cohort", "non-existent-cohort"},
+			objs: []runtime.Object{
+				utiltestingapi.MakeClusterQueue("cq1").
+					Creation(testStartTime.Add(-1*time.Hour).Truncate(time.Second)).
+					Cohort("cohort1").
+					PendingWorkloads(1).
+					AdmittedWorkloads(2).
+					Condition(kueue.ClusterQueueActive, metav1.ConditionTrue, "", "").
+					Obj(),
+			},
+			wantOutErr: "No resources found\n",
+		},
 		"should print cluster queue list with label selector": {
 			args: []string{"--selector", "key=value1"},
 			objs: []runtime.Object{

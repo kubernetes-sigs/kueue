@@ -58,6 +58,11 @@ func addLabelSelectorFlagVar(cmd *cobra.Command, p *string) {
 		"Selector (label query) to filter on, supports '=', '==', and '!='.(e.g. -l key1=value1,key2=value2). Matching objects must satisfy all of the specified label constraints.")
 }
 
+func addCohortFilterFlagVar(cmd *cobra.Command, p *string) {
+	cmd.Flags().StringVar(p, "cohort", "",
+		"Filter by cohort name which is associated with the cluster queue.")
+}
+
 func addClusterQueueFilterFlagVar(cmd *cobra.Command, p *string) {
 	cmd.Flags().StringVarP(p, "clusterqueue", "c", "",
 		"Filter by cluster queue name which is associated with the resource.")
