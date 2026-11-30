@@ -354,7 +354,6 @@ const benchPoolLabel = "bench.kueue.x-k8s.io/pool"
 // leader's.
 func BenchmarkTASLeaderFeasibility(b *testing.B) {
 	features.SetFeatureGateDuringTest(b, features.TASLeaderPodSetFeasibility, true)
-	features.SetFeatureGateDuringTest(b, features.TASCacheNodeMatchResults, true)
 
 	for _, nodeCount := range []int{500, 2500} {
 		b.Run(fmt.Sprintf("nodes=%d", nodeCount), func(b *testing.B) {

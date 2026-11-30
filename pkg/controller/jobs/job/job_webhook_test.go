@@ -1545,7 +1545,6 @@ func TestDefault(t *testing.T) {
 				Queue("local-queue").
 				ManagedBy(kueue.MultiKueueControllerName).
 				Obj(),
-			featureGates: map[featuregate.Feature]bool{features.MultiKueue: true},
 		},
 		"managed by is defaulted in a managed namespace": {
 			job: testingutil.MakeJob("job", "managed").
@@ -1572,7 +1571,6 @@ func TestDefault(t *testing.T) {
 				Queue("local-queue").
 				ManagedBy(kueue.MultiKueueControllerName).
 				Obj(),
-			featureGates: map[featuregate.Feature]bool{features.MultiKueue: true},
 		},
 		"managed by isn't defaulted in an unmanaged namespace": {
 			job: testingutil.MakeJob("job", "unmanaged").
@@ -1599,7 +1597,6 @@ func TestDefault(t *testing.T) {
 				Queue("local-queue").
 				Suspend(false).
 				Obj(),
-			featureGates: map[featuregate.Feature]bool{features.MultiKueue: true},
 		},
 		"no change in managed by: user specified managed by": {
 			job: testingutil.MakeJob("job", "default").
@@ -1625,7 +1622,6 @@ func TestDefault(t *testing.T) {
 				Queue("local-queue").
 				ManagedBy("example.com/foo").
 				Obj(),
-			featureGates: map[featuregate.Feature]bool{features.MultiKueue: true},
 		},
 		"invalid queue name": {
 			job: testingutil.MakeJob("job", "default").
@@ -1635,7 +1631,6 @@ func TestDefault(t *testing.T) {
 			want: testingutil.MakeJob("job", "default").
 				Queue("invalid-local-queue").
 				Obj(),
-			featureGates: map[featuregate.Feature]bool{features.MultiKueue: true},
 		},
 		"default lq is created, job doesn't have queue label": {
 			defaultLqExist: true,

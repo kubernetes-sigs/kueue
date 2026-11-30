@@ -1566,7 +1566,6 @@ func TestScheduleRecomputePreemptionTargets(t *testing.T) {
 			featureGates: map[featuregate.Feature]bool{
 				features.TASRecomputeAssignmentWithinSchedulingCycle:     true,
 				features.RecomputeAssignmentUponPreemptionTargetsOverlap: true,
-				features.TASCachingRemainingResources:                    true,
 			},
 			cohorts: []kueue.Cohort{
 				*utiltestingapi.MakeCohort("tas-cohort").Obj(),
