@@ -67,16 +67,13 @@ var _ = ginkgo.Describe("Configurable Preemption", ginkgo.Label("feature:configu
 
 		preemptionConfig = utiltestingalpha.MakePreemptionConfig("preemption-config-"+ns.Name).
 			Rule("preempt-within-cq-lower-priority", kueuealpha.Always,
-				kueuealpha.PreemptionConfigPreemptionCandidateSelector{
-					Scope: kueuealpha.WithinClusterQueue,
-					NumericLabels: []kueuealpha.PreemptionConfigNumericLabelConstraint{
-						{
-							Key:           priorityLabel,
-							FallbackValue: new(int32(0)),
-							Comparison:    new(kueuealpha.LessThan),
-						},
-					},
-				},
+				utiltestingalpha.MakeCandidateSelector(kueuealpha.WithinClusterQueue).
+					NumericLabels(
+						utiltestingalpha.MakeNumericLabelConstraint(priorityLabel).
+							FallbackValue(0).
+							Comparison(kueuealpha.LessThan).
+							Obj(),
+					).Obj(),
 			).Obj()
 		behavioral.MustCreate(ctx, k8sClient, preemptionConfig)
 
