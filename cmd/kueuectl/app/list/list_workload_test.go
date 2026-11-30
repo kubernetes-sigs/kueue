@@ -1425,6 +1425,21 @@ wl1                          lq1          cq1            PENDING                
 			args:    []string{"--status", "unknown"},
 			wantErr: `invalid status value (unknown). Must be "all", "pending", "quotareserved", "admitted" or "finished"`,
 		},
+		"should fail with invalid --for format without slash": {
+			args:        []string{"--for", "job"},
+			mapperKinds: []schema.GroupVersionKind{batchv1.SchemeGroupVersion.WithKind("Job")},
+			wantErr:     "invalid value 'job' used in --for flag; value must be in the format TYPE[.API-GROUP]/NAME",
+		},
+		"should fail with invalid --for format with trailing slash": {
+			args:        []string{"--for", "job/"},
+			mapperKinds: []schema.GroupVersionKind{batchv1.SchemeGroupVersion.WithKind("Job")},
+			wantErr:     "invalid value 'job/' used in --for flag; value must be in the format TYPE[.API-GROUP]/NAME",
+		},
+		"should fail with invalid --for format with multiple slashes": {
+			args:        []string{"--for", "job/test/extra"},
+			mapperKinds: []schema.GroupVersionKind{batchv1.SchemeGroupVersion.WithKind("Job")},
+			wantErr:     "arguments in resource/name form may not have more than one slash",
+		},
 		"should print not found error and no workloads with missing resource filter target": {
 			args: []string{"--for", "job.batch/missing-job"},
 			apiResourceLists: []*metav1.APIResourceList{

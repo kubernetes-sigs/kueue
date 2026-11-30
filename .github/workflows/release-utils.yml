@@ -110,7 +110,6 @@ jobs:
           BODY: ${{ github.event.comment.body }}
           COMMENT: ${{ github.event.comment.html_url }}
           TITLE: ${{ github.event.issue.title }}
-          ISSUE_BODY: ${{ github.event.issue.body }}
         run: |
           if [[ ! "$TITLE" =~ ^(📦\ )?Release\ (v[0-9]+\.[0-9]+\.[0-9]+)$ ]]; then
             echo "error_message=❌ Invalid issue title: \`$TITLE\`. Expected format: \`Release vX.Y.Z\`." >> "$GITHUB_OUTPUT"
@@ -158,7 +157,9 @@ jobs:
           fi
           echo "command=$COMMAND" >> "$GITHUB_OUTPUT"
 
-          CHANGELOG="$(echo "$ISSUE_BODY" | sed -n '/<!-- release-changelog-start -->/,/<!-- release-changelog-end -->/p' | sed -n '/^```markdown$/,/^```$/p' | sed '/^```markdown$/d;/^```$/d')"
+          # Read the issue body from the event payload: it can exceed the 128 KiB
+          # limit for a single environment variable.
+          CHANGELOG="$(jq -r '.issue.body // ""' "$GITHUB_EVENT_PATH" | sed -n '/<!-- release-changelog-start -->/,/<!-- release-changelog-end -->/p' | sed -n '/^```markdown$/,/^```$/p' | sed '/^```markdown$/d;/^```$/d')"
           EOF_DELIM="$(openssl rand -hex 16)"
           {
             echo "changelog<<${EOF_DELIM}"
