@@ -2,14 +2,14 @@
 type: docs
 params:
   docs_minor: v0.20
-  version: v0.20.7
-  chart_version: 0.20.7
+  version: v0.20.9
+  chart_version: 0.20.9
 cascade:
   type: docs
   params:
     docs_minor: v0.20
-    version: v0.20.7
-    chart_version: 0.20.7
+    version: v0.20.9
+    chart_version: 0.20.9
 title: "Documentation"
 linkTitle: "Documentation"
 weight: 20

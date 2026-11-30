@@ -48,6 +48,9 @@ var ns *corev1.Namespace
 const (
 	workloadName    = "workload-test"
 	podSetsMaxItems = jobframework.MaxPodSets
+	// The AllAtOnce dispatcher nominates all clusters of a MultiKueueConfig,
+	// so the two limits need to match.
+	nominatedClusterNamesMaxItems = multiKueueConfigClustersMaxItems
 )
 
 var _ = ginkgo.Describe("Workload defaulting webhook", func() {
@@ -572,6 +575,16 @@ var _ = ginkgo.Describe("Workload validating webhook", func() {
 					Name:          "check",
 					State:         kueue.CheckStateReady,
 					PodSetUpdates: []kueue.PodSetUpdate{{Name: kueue.DefaultPodSetName, Labels: map[string]string{"foo": "@abc"}}}},
+			),
+			ginkgo.Entry("two podSetUpdates for the same PodSet",
+				func() *kueue.Workload {
+					return utiltestingapi.MakeWorkload(workloadName, ns.Name).
+						Obj()
+				},
+				kueue.AdmissionCheckState{
+					Name:          "check",
+					State:         kueue.CheckStateReady,
+					PodSetUpdates: []kueue.PodSetUpdate{{Name: kueue.DefaultPodSetName}, {Name: kueue.DefaultPodSetName}}},
 			),
 		)
 
@@ -1301,6 +1314,53 @@ var _ = ginkgo.Describe("Workload validating webhook", func() {
 			}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
 		})
 
+		ginkgo.It("should allow two podSetUpdates for the same PodSet when WorkloadValidateUniquePodSetUpdates is disabled", func() {
+			features.SetFeatureGateDuringTest(ginkgo.GinkgoTB(), features.WorkloadValidateUniquePodSetUpdates, false)
+
+			ginkgo.By("Creating a new Workload")
+			wl := utiltestingapi.MakeWorkload(workloadName, ns.Name).Obj()
+			behavioral.MustCreate(ctx, k8sClient, wl)
+
+			ginkgo.By("Setting admission check state with two podSetUpdates for the same PodSet")
+			gomega.Eventually(func(g gomega.Gomega) {
+				g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(wl), wl)).To(gomega.Succeed())
+				workloadpatching.SetAdmissionCheckState(&wl.Status.AdmissionChecks, kueue.AdmissionCheckState{
+					Name:          "check",
+					State:         kueue.CheckStateReady,
+					PodSetUpdates: []kueue.PodSetUpdate{{Name: kueue.DefaultPodSetName}, {Name: kueue.DefaultPodSetName}},
+				}, behavioral.RealClock)
+				g.Expect(k8sClient.Status().Update(ctx, wl)).Should(gomega.Succeed())
+			}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
+		})
+
+		ginkgo.It("should allow removing the finalizer from a Workload with unchanged repeated podSetUpdates", func() {
+			ginkgo.By("Creating a new Workload with a finalizer")
+			wl := utiltestingapi.MakeWorkload(workloadName, ns.Name).
+				Finalizers(kueue.ResourceInUseFinalizerName).
+				Obj()
+			behavioral.MustCreate(ctx, k8sClient, wl)
+
+			ginkgo.By("Storing two podSetUpdates for the same PodSet while WorkloadValidateUniquePodSetUpdates is disabled")
+			features.SetFeatureGateDuringTest(ginkgo.GinkgoTB(), features.WorkloadValidateUniquePodSetUpdates, false)
+			gomega.Eventually(func(g gomega.Gomega) {
+				g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(wl), wl)).To(gomega.Succeed())
+				workloadpatching.SetAdmissionCheckState(&wl.Status.AdmissionChecks, kueue.AdmissionCheckState{
+					Name:          "check",
+					State:         kueue.CheckStateReady,
+					PodSetUpdates: []kueue.PodSetUpdate{{Name: kueue.DefaultPodSetName}, {Name: kueue.DefaultPodSetName}},
+				}, behavioral.RealClock)
+				g.Expect(k8sClient.Status().Update(ctx, wl)).Should(gomega.Succeed())
+			}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
+
+			ginkgo.By("Removing the finalizer while WorkloadValidateUniquePodSetUpdates is enabled")
+			features.SetFeatureGateDuringTest(ginkgo.GinkgoTB(), features.WorkloadValidateUniquePodSetUpdates, true)
+			gomega.Eventually(func(g gomega.Gomega) {
+				g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(wl), wl)).To(gomega.Succeed())
+				wl.Finalizers = nil
+				g.Expect(k8sClient.Update(ctx, wl)).Should(gomega.Succeed())
+			}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
+		})
+
 		ginkgo.It("Should not allow workload podSets count increase even when ElasticJobsViaWorkloadSlices feature gate is enabled", func() {
 			ginkgo.By("Creating a new Workload")
 			wl := utiltestingapi.MakeWorkload(workloadName, ns.Name).
@@ -1521,6 +1581,22 @@ var _ = ginkgo.Describe("Workload validating webhook ClusterName - Dispatcher Al
 				},
 				gomega.Succeed(),
 				gomega.Succeed(),
+			),
+			ginkgo.Entry("Valid: NominatedClusters has the maximum number of clusters",
+				func(wl *kueue.Workload) {},
+				func(wl *kueue.Workload) {
+					wl.Status.NominatedClusterNames = makeClusterNames(nominatedClusterNamesMaxItems)
+				},
+				gomega.Succeed(),
+				gomega.Succeed(),
+			),
+			ginkgo.Entry("Invalid: NominatedClusters has too many clusters",
+				func(wl *kueue.Workload) {},
+				func(wl *kueue.Workload) {
+					wl.Status.NominatedClusterNames = makeClusterNames(nominatedClusterNamesMaxItems + 1)
+				},
+				gomega.Succeed(),
+				utiltesting.BeInvalidError(),
 			),
 		)
 	})

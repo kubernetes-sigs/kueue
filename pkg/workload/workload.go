@@ -532,10 +532,6 @@ func computeTopologySpreading(log logr.Logger, wl *kueue.Workload) map[tas.PodSe
 	return result
 }
 
-func (i *Info) CanBePartiallyAdmitted() bool {
-	return CanBePartiallyAdmitted(i.Obj)
-}
-
 // Usage returns the total resource usage for the workload, including regular
 // quota and TAS usage.
 func (i *Info) Usage() Usage {
@@ -949,6 +945,28 @@ func UnsetQuotaReservationWithCondition(wl *kueue.Workload, reason, message stri
 	return changed
 }
 
+// IsRequeuedOnEviction reports whether a Workload evicted for the given reason
+// can be requeued immediately. Other eviction reasons wait for a backoff or for
+// the underlying condition (such as queue stop or deactivation) to clear.
+func IsRequeuedOnEviction(evictionReason string) bool {
+	return evictionReason == kueue.WorkloadEvictedByPreemption || evictionReason == kueue.WorkloadEvictedDueToNodeFailures
+}
+
+// ReleaseQuotaAfterEviction completes eviction by recording the WorkloadRequeued
+// condition from evCond and unsetting the quota reservation.
+// Returns whether any change was done.
+func ReleaseQuotaAfterEviction(wl *kueue.Workload, evCond *metav1.Condition, requeued bool, now time.Time) bool {
+	updated := SetRequeuedCondition(wl, evCond.Reason, evCond.Message, requeued)
+	reason := UnadmittedWorkloadReasonWithFallback(
+		kueue.WorkloadQuotaReservedReasonPendingEvaluation,
+		kueue.WorkloadPending, //nolint:staticcheck // SA1019: fallback
+	)
+	if UnsetQuotaReservationWithCondition(wl, reason, evCond.Message, now) {
+		updated = true
+	}
+	return updated
+}
+
 // UpdateRequeueState calculate requeueAt time and update requeuingCount
 func UpdateRequeueState(wl *kueue.Workload, backoffBaseSeconds int32, backoffMaxSeconds int32, clock clock.Clock) {
 	if wl.Status.RequeueState == nil {
@@ -1143,7 +1161,7 @@ func SetDeactivationTarget(w *kueue.Workload, reason string, message string) boo
 		Type:               kueue.WorkloadDeactivationTarget,
 		Status:             metav1.ConditionTrue,
 		Reason:             reason,
-		Message:            message,
+		Message:            api.TruncateConditionMessage(message),
 		ObservedGeneration: w.Generation,
 	}
 	return apimeta.SetStatusCondition(&w.Status.Conditions, condition)
@@ -1395,6 +1413,11 @@ func ReclaimablePodsAreEqual(a, b []kueue.ReclaimablePod) bool {
 // IsAdmitted returns true if the workload is admitted.
 func IsAdmitted(w *kueue.Workload) bool {
 	return apimeta.IsStatusConditionTrue(w.Status.Conditions, kueue.WorkloadAdmitted)
+}
+
+// IsPodsReady returns true if the workload has the PodsReady condition set to True.
+func IsPodsReady(w *kueue.Workload) bool {
+	return w != nil && apimeta.IsStatusConditionTrue(w.Status.Conditions, kueue.WorkloadPodsReady)
 }
 
 // IsActive returns true if the workload is active.
@@ -1769,13 +1792,19 @@ func ClusterName(wl *kueue.Workload) string {
 }
 
 // ShouldSkipClusterNomination returns true if cluster nomination should be
-// skipped. This covers the case when eviction is ongoing (ClusterName is still
-// assigned while the admission check transitions through Retry), as well as
-// any other state where the admission check is not Pending.
+// skipped. This covers the case when eviction is ongoing, both while ClusterName
+// is still assigned and the admission check transitions through Retry, and after
+// the eviction has cleared ClusterName and reset the admission check to Pending
+// while the Workload still holds its quota. It also covers any other state where
+// the admission check is not Pending.
 // Elastic workloads are exempt from the stale-ClusterName check because they
 // intentionally set ClusterName on new slices to target the same worker cluster.
 func ShouldSkipClusterNomination(acs *kueue.AdmissionCheckState, wl *kueue.Workload, isElastic bool) bool {
 	if acs == nil || acs.State != kueue.CheckStatePending {
+		return true
+	}
+	// The Evicted condition stays True until quota is reserved again.
+	if workloadevict.IsEvicted(wl) {
 		return true
 	}
 	if isElastic {
