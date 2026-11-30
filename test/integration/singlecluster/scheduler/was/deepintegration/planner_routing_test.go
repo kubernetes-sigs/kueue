@@ -21,10 +21,12 @@ package deepintegration
 import (
 	"encoding/json"
 	"fmt"
+	"strings"
 
 	"github.com/onsi/ginkgo/v2"
 	"github.com/onsi/gomega"
 	corev1 "k8s.io/api/core/v1"
+	eventsv1 "k8s.io/api/events/v1"
 	apimeta "k8s.io/apimachinery/pkg/api/meta"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -40,7 +42,9 @@ import (
 )
 
 const (
-	usingPlannerLog = "Using Planner"
+	usingPlannerLog   = "Using Planner"
+	plannerUpdatedLog = "Assignment Planner set/updated"
+	trackPodLog       = "Missing annotation on Pod object; quality of WAS simulation may be degraded"
 
 	topologyName = "tas-single-level"
 	poolLabelKey = "pool"
@@ -293,8 +297,9 @@ var _ = ginkgo.Describe("Dynamic per-ClusterQueue Assignment Planner Routing", f
 			createNodeInPool(n1Name, hostPortPool, "4")
 
 			// A Pod outside Kueue holds hostPort 8080 on n1. Create it before the queues
-			// and wait until the manager cache observes it so the simulator sees it before
-			// evaluating any workloads.
+			// and wait until PodUsageReconciler invokes TrackPod so the simulator sees it
+			// before evaluating any workloads.
+			_ = fwk.ObservedLogs.TakeAll()
 			holder := testingpod.MakePod("port-holder", ns.Name).
 				NodeName(n1Name).
 				Port(hostPort, hostPort, corev1.ProtocolTCP).
@@ -302,8 +307,14 @@ var _ = ginkgo.Describe("Dynamic per-ClusterQueue Assignment Planner Routing", f
 				Obj()
 			behavioral.MustCreate(ctx, k8sClient, holder)
 			gomega.Eventually(func(g gomega.Gomega) {
-				var cached corev1.Pod
-				g.Expect(managerClient.Get(ctx, client.ObjectKeyFromObject(holder), &cached)).To(gomega.Succeed())
+				found := false
+				for _, entry := range fwk.ObservedLogs.FilterMessage(trackPodLog).All() {
+					if matchesWorkloadField(entry.ContextMap()["pod"], ns.Name, holder.Name) {
+						found = true
+						break
+					}
+				}
+				g.Expect(found).To(gomega.BeTrue(), "expected TrackPod log %q for pod %s/%s", trackPodLog, ns.Name, holder.Name)
 			}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
 
 			createFlavor(hostPortPool)
@@ -337,11 +348,7 @@ var _ = ginkgo.Describe("Dynamic per-ClusterQueue Assignment Planner Routing", f
 			wlShallow := makeHostPortWL("wl-hostport-shallow", shallow)
 			wlWAS := makeHostPortWL("wl-hostport-was", was)
 
-			ginkgo.By("verifying Native admits on n1 while Shallow and Deep reject n1 when n1 is the only node", func() {
-				behavioral.MustCreate(ctx, k8sClient, wlNative)
-				expectWorkloadAdmittedOnNode(wlNative, native, hostPortPool, n1Name)
-				expectPlannerLog(ns.Name, wlNative.Name, kueue.KueueNative)
-
+			ginkgo.By("verifying Shallow and Deep reject n1 due to the unmanaged port holder before Native admits on n1", func() {
 				behavioral.MustCreate(ctx, k8sClient, wlShallow)
 				expectPlannerLog(ns.Name, wlShallow.Name, kueue.KubeSchedulerShallowIntegration)
 				behavioral.ExpectWorkloadsToBePending(ctx, k8sClient, wlShallow)
@@ -349,6 +356,10 @@ var _ = ginkgo.Describe("Dynamic per-ClusterQueue Assignment Planner Routing", f
 				behavioral.MustCreate(ctx, k8sClient, wlWAS)
 				expectPlannerLog(ns.Name, wlWAS.Name, kueue.KubeSchedulerDeepIntegration)
 				behavioral.ExpectWorkloadsToBePending(ctx, k8sClient, wlWAS)
+
+				behavioral.MustCreate(ctx, k8sClient, wlNative)
+				expectWorkloadAdmittedOnNode(wlNative, native, hostPortPool, n1Name)
+				expectPlannerLog(ns.Name, wlNative.Name, kueue.KueueNative)
 			})
 
 			ginkgo.By("verifying Shallow and Deep avoid n1 and place on n2 once a conflict-free node is available", func() {
@@ -656,7 +667,15 @@ var _ = ginkgo.Describe("Dynamic per-ClusterQueue Assignment Planner Routing", f
 			}
 
 			_ = fwk.ObservedLogs.TakeAll()
-			victimShared := makeSharedWL("victim-shared", was, 1, "4")
+			// Admit a high-priority non-borrowing blocker (2 CPU, nominal quota of was) alongside
+			// the low-priority borrowing victim (2 CPU) so all 3 preemptors (each requesting 4 CPU)
+			// are queued and marked inadmissible before the blocker finishes and releases them
+			// into the same scheduling cycle.
+			blocker := makeSharedWL("blocker-shared", was, 100, "2")
+			behavioral.MustCreate(ctx, k8sClient, blocker)
+			expectWorkloadAdmittedOnNode(blocker, was, shared, shared)
+
+			victimShared := makeSharedWL("victim-shared", was, 1, "2")
 			behavioral.MustCreate(ctx, k8sClient, victimShared)
 			expectWorkloadAdmittedOnNode(victimShared, was, shared, shared)
 			expectPlannerLog(ns.Name, victimShared.Name, kueue.KubeSchedulerDeepIntegration)
@@ -667,6 +686,33 @@ var _ = ginkgo.Describe("Dynamic per-ClusterQueue Assignment Planner Routing", f
 			behavioral.MustCreate(ctx, k8sClient, preemptorWAS)
 			behavioral.MustCreate(ctx, k8sClient, preemptorShallow)
 			behavioral.MustCreate(ctx, k8sClient, preemptorNative)
+
+			for _, wl := range []*kueue.Workload{preemptorWAS, preemptorShallow, preemptorNative} {
+				gomega.Eventually(func(g gomega.Gomega) {
+					var created kueue.Workload
+					g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(wl), &created)).To(gomega.Succeed())
+					cond := apimeta.FindStatusCondition(created.Status.Conditions, kueue.WorkloadQuotaReserved)
+					g.Expect(cond).NotTo(gomega.BeNil())
+					g.Expect(cond.Status).To(gomega.Equal(metav1.ConditionFalse))
+				}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
+			}
+
+			// Finishing blocker requeues all three pending preemptors together to contend for victimShared.
+			_ = fwk.ObservedLogs.TakeAll()
+			integration.FinishWorkloads(ctx, k8sClient, blocker)
+
+			gomega.Eventually(func(g gomega.Gomega) {
+				events, err := utiltesting.HasMatchingEvents(ctx, k8sClient, func(e *eventsv1.Event) bool {
+					return e.Reason == "PreemptedWorkload" &&
+						e.Type == corev1.EventTypeNormal &&
+						e.Regarding.Kind == "Workload" &&
+						e.Regarding.Namespace == ns.Name &&
+						e.Regarding.Name == preemptorWAS.Name &&
+						strings.Contains(e.Note, victimShared.Name)
+				})
+				g.Expect(err).NotTo(gomega.HaveOccurred())
+				g.Expect(events).NotTo(gomega.BeEmpty())
+			}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
 
 			behavioral.FinishEvictionForWorkloads(ctx, k8sClient, victimShared)
 			expectWorkloadAdmittedOnNode(preemptorWAS, was, shared, shared)
@@ -782,6 +828,18 @@ var _ = ginkgo.Describe("Dynamic per-ClusterQueue Assignment Planner Routing", f
 					cq.Annotations[kueue.PreferredAssignmentPlannerAnnotation] = string(targetPlanner)
 				}
 				g.Expect(k8sClient.Update(ctx, cq)).To(gomega.Succeed())
+			}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
+
+			want := string(effectivePlanner(targetPlanner))
+			gomega.Eventually(func(g gomega.Gomega) {
+				found := false
+				for _, entry := range fwk.ObservedLogs.FilterMessage(plannerUpdatedLog).All() {
+					if fmt.Sprint(entry.ContextMap()["planner"]) == want {
+						found = true
+						break
+					}
+				}
+				g.Expect(found).To(gomega.BeTrue(), "expected log %q with planner=%q", plannerUpdatedLog, want)
 			}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
 		}
 
