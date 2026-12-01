@@ -326,24 +326,31 @@ func (c *Controller) syncOwnedProvisionRequest(
 			continue
 		}
 		ac := admissioncheck.FindAdmissionCheck(wlInfo.checkStates, checkName)
-		if ac != nil && ac.State != kueue.CheckStatePending {
-			// Skip non-Pending checks (Ready done; Retry/Rejected wait for eviction).
-			log.V(3).Info("Skip syncing of the ProvReq for admission check which is not Pending", "admissionCheck", klog.KRef("", string(checkName)), "state", ac.State)
-			continue
-		}
-
 		req := activeOrLastPRForChecks[checkName]
 		if attempt, create := nextProvisioningRequestAttempt(log, wl, checkName, ac, req); create {
 			requestName := ProvisioningRequestName(wl.Name, checkName, attempt)
 			log.V(4).Info("Creating ProvisioningRequest", "provisioningRequest", klog.KRef(wl.Namespace, requestName), "attempt", attempt)
-			req, err = c.createProvisioningRequest(ctx, wl, ac, prc, requestName)
+			podSets, err := c.ensurePodTemplates(ctx, wl, ac, prc, requestName)
 			if err != nil {
 				return err
 			}
-			activeOrLastPRForChecks[checkName] = req
+			req, err = c.createProvisioningRequest(ctx, wl, ac, prc, requestName, podSets)
+			if err != nil {
+				return err
+			}
+			// The cache may not have the new PodTemplates yet, so transfer ownership
+			// using the created objects directly.
+			for _, ps := range podSets {
+				if err := c.transferPodTemplateOwnership(ctx, wl, req, ps.template); err != nil {
+					return err
+				}
+			}
+			continue
 		}
-		if err := c.syncProvisionRequestsPodTemplates(ctx, wl, req); err != nil {
-			return err
+		if req != nil {
+			if err := c.syncProvisionRequestsPodTemplates(ctx, wl, req); err != nil {
+				return err
+			}
 		}
 	}
 	return nil
@@ -356,6 +363,11 @@ func nextProvisioningRequestAttempt(
 	ac *kueue.AdmissionCheckState,
 	req *autoscaling.ProvisioningRequest,
 ) (int32, bool) {
+	if ac != nil && ac.State != kueue.CheckStatePending {
+		// Skip creating new ProvReqs for non-Pending checks (Ready done; Retry/Rejected wait for eviction).
+		log.V(3).Info("Skip creating ProvReq for admission check which is not Pending", "admissionCheck", klog.KRef("", string(checkName)), "state", ac.State)
+		return 0, false
+	}
 	if req == nil {
 		attempt := int32(1)
 		if ac != nil {
@@ -365,13 +377,45 @@ func nextProvisioningRequestAttempt(
 		}
 		return attempt, true
 	}
+	// if the workload is Admitted we don't want to retry on BookingExpired
 	if (isFailed(req) || (isBookingExpired(req) && !workload.IsAdmitted(wl))) &&
-		// if the workload is Admitted we don't want to retry on BookingExpired
-		ac != nil && ac.State == kueue.CheckStatePending {
-		// if the workload is in Retry/Rejected state we don't create another ProvReq
+		ac != nil {
 		return getAttempt(log, req, wl.Name, checkName) + 1, true
 	}
 	return 0, false
+}
+
+type provReqPodSet struct {
+	template *corev1.PodTemplate
+	count    int32
+}
+
+func (c *Controller) ensurePodTemplates(
+	ctx context.Context,
+	wl *kueue.Workload,
+	ac *kueue.AdmissionCheckState,
+	prc *kueue.ProvisioningRequestConfig,
+	requestName string,
+) ([]provReqPodSet, error) {
+	mergedPodSets, err := c.mergePodSets(ctx, wl, &prc.Spec)
+	if err != nil {
+		msg := fmt.Sprintf("Error merging PodSets: %v", err)
+		return nil, c.handleError(ctx, wl, ac, nil, msg, err)
+	}
+
+	podSets := make([]provReqPodSet, 0, len(mergedPodSets))
+	for _, mergedPodSet := range mergedPodSets {
+		ptName := getProvisioningRequestPodTemplateName(requestName, mergedPodSet.Name)
+		pt, err := c.ensurePodTemplate(ctx, wl, ac, ptName, mergedPodSet)
+		if err != nil {
+			return nil, err
+		}
+		podSets = append(podSets, provReqPodSet{
+			template: pt,
+			count:    mergedPodSet.Count,
+		})
+	}
+	return podSets, nil
 }
 
 func (c *Controller) createProvisioningRequest(
@@ -380,6 +424,7 @@ func (c *Controller) createProvisioningRequest(
 	ac *kueue.AdmissionCheckState,
 	prc *kueue.ProvisioningRequestConfig,
 	requestName string,
+	podSets []provReqPodSet,
 ) (*autoscaling.ProvisioningRequest, error) {
 	req := &autoscaling.ProvisioningRequest{
 		Name:      requestName,
@@ -390,26 +435,17 @@ func (c *Controller) createProvisioningRequest(
 		Spec: autoscaling.ProvisioningRequestSpec{
 			ProvisioningClassName: prc.Spec.ProvisioningClassName,
 			Parameters:            parametersKueueToProvisioning(prc.Spec.Parameters),
+			PodSets:               make([]autoscaling.PodSet, 0, len(podSets)),
 		},
 	}
 	passProvReqParams(wl, req)
 
-	mergedPodSets, err := c.mergePodSets(ctx, wl, &prc.Spec)
-	if err != nil {
-		msg := fmt.Sprintf("Error merging PodSets: %v", err)
-		return nil, c.handleError(ctx, wl, ac, nil, msg, err)
-	}
-
-	for _, mergedPodSet := range mergedPodSets {
-		ptName := getProvisioningRequestPodTemplateName(requestName, mergedPodSet.Name)
-		if err := c.ensurePodTemplate(ctx, wl, ac, ptName, mergedPodSet); err != nil {
-			return nil, err
-		}
+	for _, ps := range podSets {
 		req.Spec.PodSets = append(req.Spec.PodSets, autoscaling.PodSet{
 			PodTemplateRef: autoscaling.Reference{
-				Name: ptName,
+				Name: ps.template.Name,
 			},
-			Count: mergedPodSet.Count,
+			Count: ps.count,
 		})
 	}
 
@@ -431,30 +467,32 @@ func (c *Controller) ensurePodTemplate(
 	ac *kueue.AdmissionCheckState,
 	ptName string,
 	mergedPodSet MergedPodSet,
-) error {
+) (*corev1.PodTemplate, error) {
 	log := ctrl.LoggerFrom(ctx)
 	desired, err := c.buildPodTemplate(ctx, wl, ptName, mergedPodSet.PodSet, mergedPodSet.PodSetAssignment)
 	if err != nil {
 		msg := fmt.Sprintf("Error building PodTemplate %q: %v", ptName, err)
-		return c.handleError(ctx, wl, ac, nil, msg, err)
+		return nil, c.handleError(ctx, wl, ac, nil, msg, err)
 	}
 
 	existing := &corev1.PodTemplate{}
 	err = c.client.Get(ctx, client.ObjectKeyFromObject(desired), existing)
 	if client.IgnoreNotFound(err) != nil {
 		msg := fmt.Sprintf("Error getting PodTemplate %q: %v", ptName, err)
-		return c.handleError(ctx, wl, ac, nil, msg, err)
+		return nil, c.handleError(ctx, wl, ac, nil, msg, err)
 	}
 	switch {
 	case apierrors.IsNotFound(err):
 		if err := c.client.Create(ctx, desired); err != nil {
 			msg := fmt.Sprintf("Error creating PodTemplate %q: %v", ptName, err)
-			return c.handleError(ctx, wl, ac, desired, msg, err)
+			return nil, c.handleError(ctx, wl, ac, desired, msg, err)
 		}
 		log.V(3).Info("Created PodTemplate", "podTemplate", klog.KObj(desired))
+		return desired, nil
 	case podTemplateMatches(existing, desired, wl):
 		// Spec matches (including scheduling fields) and no foreign controller owns it.
 		log.V(5).Info("PodTemplate already up to date, skipping update", "podTemplate", klog.KObj(desired))
+		return existing, nil
 	default:
 		// Divergent PodTemplate at the deterministic name. Replace it with
 		// Kueue-derived contents so the ProvisioningRequest never adopts
@@ -466,18 +504,18 @@ func (c *Controller) ensurePodTemplate(
 		if features.Enabled(features.EnforceProvisioningPodTemplateContents) {
 			if err := c.client.Delete(ctx, existing); client.IgnoreNotFound(err) != nil {
 				msg := fmt.Sprintf("Error deleting divergent PodTemplate %q: %v", ptName, err)
-				return c.handleError(ctx, wl, ac, existing, msg, err)
+				return nil, c.handleError(ctx, wl, ac, existing, msg, err)
 			}
 			if err := c.client.Create(ctx, desired); err != nil {
 				msg := fmt.Sprintf("Error recreating PodTemplate %q: %v", ptName, err)
-				return c.handleError(ctx, wl, ac, desired, msg, err)
+				return nil, c.handleError(ctx, wl, ac, desired, msg, err)
 			}
 			log.V(3).Info("Replaced divergent PodTemplate", "podTemplate", klog.KObj(desired))
-		} else {
-			log.V(3).Info("PodTemplate differs but EnforceProvisioningPodTemplateContents is disabled; reusing existing", "podTemplate", klog.KObj(existing))
+			return desired, nil
 		}
+		log.V(3).Info("PodTemplate differs but EnforceProvisioningPodTemplateContents is disabled; reusing existing", "podTemplate", klog.KObj(existing))
+		return existing, nil
 	}
-	return nil
 }
 
 func podTemplateMatches(existing, desired *corev1.PodTemplate, wl *kueue.Workload) bool {
@@ -648,35 +686,41 @@ func (c *Controller) syncProvisionRequestsPodTemplates(ctx context.Context, wl *
 			Namespace: request.Namespace,
 			Name:      reqPS.PodTemplateRef.Name,
 		}
-
 		err := c.client.Get(ctx, ptKey, pt)
 		if client.IgnoreNotFound(err) != nil {
 			return err
 		}
 
 		if err == nil {
-			var shouldUpdate bool
-
-			// transfer the ownership of the template to the ProvisioningRequest
-			if metav1.IsControlledBy(pt, wl) {
-				if err := controllerutil.RemoveControllerReference(wl, pt, c.client.Scheme()); err != nil {
-					return err
-				}
-				shouldUpdate = true
+			if err := c.transferPodTemplateOwnership(ctx, wl, request, pt); err != nil {
+				return err
 			}
+		}
+	}
+	return nil
+}
 
-			if !metav1.IsControlledBy(pt, request) {
-				if err := controllerutil.SetControllerReference(request, pt, c.client.Scheme()); err != nil {
-					return err
-				}
-				shouldUpdate = true
-			}
+func (c *Controller) transferPodTemplateOwnership(ctx context.Context, wl *kueue.Workload, request *autoscaling.ProvisioningRequest, pt *corev1.PodTemplate) error {
+	var shouldUpdate bool
 
-			if shouldUpdate {
-				if err := c.client.Update(ctx, pt); err != nil {
-					return err
-				}
-			}
+	// transfer the ownership of the template to the ProvisioningRequest
+	if metav1.IsControlledBy(pt, wl) {
+		if err := controllerutil.RemoveControllerReference(wl, pt, c.client.Scheme()); err != nil {
+			return err
+		}
+		shouldUpdate = true
+	}
+
+	if !metav1.IsControlledBy(pt, request) {
+		if err := controllerutil.SetControllerReference(request, pt, c.client.Scheme()); err != nil {
+			return err
+		}
+		shouldUpdate = true
+	}
+
+	if shouldUpdate {
+		if err := c.client.Update(ctx, pt); err != nil {
+			return err
 		}
 	}
 	return nil
