@@ -58,7 +58,7 @@ func releaseChart(base chartBuilder, appVersion, imageTag string, tagPaths ...[]
 }
 
 func TestImageTagsAcrossUpgrades(t *testing.T) {
-	runCases(t, map[string]upgradeCase{
+	cases := map[string]upgradeCase{
 		"Kueue default tags follow the new appVersion with --reuse-values": {
 			steps: []step{
 				install(packagedKueueChart("v0.20.5", ""), `enableKueueViz: true`),
@@ -113,5 +113,26 @@ kueueViz:
 				"kueue-kueue-priority-booster.manager": "us-central1-docker.pkg.dev/k8s-staging-images/kueue/kueue-priority-booster:custom",
 			},
 		},
-	})
+		"Populator preserves a zero image tag": {
+			steps: []step{
+				install(packagedPopulatorChart("v0.20.6", ""), `kueuePopulator: {image: {tag: 0}}`),
+			},
+			images: map[string]string{
+				"kueue-kueue-populator.manager": "us-central1-docker.pkg.dev/k8s-staging-images/kueue/kueue-populator:0",
+			},
+		},
+		"Priority Booster preserves a zero image tag": {
+			steps: []step{
+				install(packagedPriorityBoosterChart("v0.20.6", ""), `kueuePriorityBooster: {image: {tag: 0}}`),
+			},
+			images: map[string]string{
+				"kueue-kueue-priority-booster.manager": "us-central1-docker.pkg.dev/k8s-staging-images/kueue/kueue-priority-booster:0",
+			},
+		},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			runCase(t, tc)
+		})
+	}
 }

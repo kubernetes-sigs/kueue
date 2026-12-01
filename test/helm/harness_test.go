@@ -265,35 +265,40 @@ func runCases(t *testing.T, cases map[string]upgradeCase) {
 	t.Helper()
 	for name, tc := range cases {
 		t.Run(name, func(t *testing.T) {
-			cfg := action.NewConfiguration(action.ConfigurationSetLogger(slog.DiscardHandler))
-			cfg.Releases = storage.Init(driver.NewMemory())
-			cfg.KubeClient = &kubefake.FailingKubeClient{Out: io.Discard}
-			cfg.Capabilities = common.DefaultCapabilities
-
-			var rel *release.Release
-			for i, s := range tc.steps {
-				var err error
-				rel, err = run(t, cfg, s)
-				if i == len(tc.steps)-1 && tc.wantErr != "" {
-					if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
-						t.Fatalf("Running %v: got error %v, want one containing %q", s.command, err, tc.wantErr)
-					}
-					return
-				}
-				if err != nil {
-					t.Fatalf("Running %v with values %q: %v", s.command, s.values, err)
-				}
-			}
-			configMaps := managerConfigs(t, rel.Manifest)
-			if _, rendered := configMaps[kueueConfigMap]; tc.noKueueConfig && rendered {
-				t.Errorf("Kueue manager ConfigMap %s rendered, want none", kueueConfigMap)
-			}
-			check(t, "Kueue manager configuration", tc.config, configMaps[kueueConfigMap])
-			check(t, "Populator configuration", tc.populator, configMaps[populatorConfigMap])
-			check(t, "container images", tc.images, containerImages(t, rel.Manifest))
-			check(t, "saved values", tc.saved, rel.Config)
+			runCase(t, tc)
 		})
 	}
+}
+
+func runCase(t *testing.T, tc upgradeCase) {
+	t.Helper()
+	cfg := action.NewConfiguration(action.ConfigurationSetLogger(slog.DiscardHandler))
+	cfg.Releases = storage.Init(driver.NewMemory())
+	cfg.KubeClient = &kubefake.FailingKubeClient{Out: io.Discard}
+	cfg.Capabilities = common.DefaultCapabilities
+
+	var rel *release.Release
+	for i, s := range tc.steps {
+		var err error
+		rel, err = run(t, cfg, s)
+		if i == len(tc.steps)-1 && tc.wantErr != "" {
+			if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+				t.Fatalf("Running %v: got error %v, want one containing %q", s.command, err, tc.wantErr)
+			}
+			return
+		}
+		if err != nil {
+			t.Fatalf("Running %v with values %q: %v", s.command, s.values, err)
+		}
+	}
+	configMaps := managerConfigs(t, rel.Manifest)
+	if _, rendered := configMaps[kueueConfigMap]; tc.noKueueConfig && rendered {
+		t.Errorf("Kueue manager ConfigMap %s rendered, want none", kueueConfigMap)
+	}
+	check(t, "Kueue manager configuration", tc.config, configMaps[kueueConfigMap])
+	check(t, "Populator configuration", tc.populator, configMaps[populatorConfigMap])
+	check(t, "container images", tc.images, containerImages(t, rel.Manifest))
+	check(t, "saved values", tc.saved, rel.Config)
 }
 
 func run(t *testing.T, cfg *action.Configuration, s step) (*release.Release, error) {
