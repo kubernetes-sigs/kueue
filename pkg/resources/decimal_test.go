@@ -17,6 +17,7 @@ limitations under the License.
 package resources
 
 import (
+	"encoding/json"
 	"maps"
 	"math"
 	"testing"
@@ -231,6 +232,38 @@ func TestDecimalString(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			if diff := cmp.Diff(tc.want, tc.in.String()); diff != "" {
 				t.Errorf("String() (-want,+got):\n%s", diff)
+			}
+		})
+	}
+}
+
+// Restart recovery relies on lossless status serialization.
+func TestResourcesJSONRoundTrip(t *testing.T) {
+	cases := map[string]struct {
+		in       Decimal
+		wantJSON string
+	}{
+		"100E":           {in: bigDecimal(t, "100000000000000000000000000000"), wantJSON: `"100E"`},
+		"10^21":          {in: bigDecimal(t, "1000000000000000000000000000000"), wantJSON: `"1e21"`},
+		"10^24":          {in: bigDecimal(t, "1000000000000000000000000000000000"), wantJSON: `"1e24"`},
+		"negative 10^21": {in: bigDecimal(t, "-1000000000000000000000000000000"), wantJSON: `"-1e21"`},
+		"10^21 + 1n":     {in: bigDecimal(t, "1000000000000000000000000000001"), wantJSON: `"1000000000000000000000000000001n"`},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			raw, err := json.Marshal(Resources{corev1.ResourceMemory: tc.in}.AsResourceList())
+			if err != nil {
+				t.Fatalf("Marshal: %v", err)
+			}
+			if diff := cmp.Diff(`{"memory":`+tc.wantJSON+`}`, string(raw)); diff != "" {
+				t.Errorf("JSON (-want,+got):\n%s", diff)
+			}
+			var rl corev1.ResourceList
+			if err := json.Unmarshal(raw, &rl); err != nil {
+				t.Fatalf("Unmarshal: %v", err)
+			}
+			if diff := cmp.Diff(Resources{corev1.ResourceMemory: tc.in}, FromResourceList(rl)); diff != "" {
+				t.Errorf("read back (-want,+got):\n%s", diff)
 			}
 		})
 	}
