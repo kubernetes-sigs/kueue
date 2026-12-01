@@ -453,51 +453,69 @@ func (r *Reconciler) updateWorkload(ctx context.Context, lws *leaderworkersetv1.
 	log := ctrl.LoggerFrom(ctx).WithValues("workload", klog.KObj(wl))
 	log.V(5).Info("Update LeaderWorkerSet Workload")
 
-	var shouldUpdate bool
 	previousQueueName := wl.Spec.QueueName
-	var queueNameUpdated bool
-	if queueName := jobframework.QueueNameForObject(lws); wl.Spec.QueueName != queueName {
-		wl.Spec.QueueName = queueName
-		queueNameUpdated = true
-		shouldUpdate = true
+	res, err := syncWorkload(lws, wl)
+	if err != nil {
+		return err
 	}
-
-	var admissionGatedByUpdated bool
-	if features.Enabled(features.AdmissionGatedBy) {
-		admissionGatedByUpdated = jobframework.PropagateAdmissionGatedByAnnotation(lws, wl)
-		shouldUpdate = admissionGatedByUpdated || shouldUpdate
-	}
-
-	var waitForPodsReadyUpdated bool
-	var err error
-	if waitforpodsready.WorkloadLevelWaitForPodsReadyEnabled() {
-		waitForPodsReadyUpdated, err = jobframework.PropagateWaitForPodsReadyAnnotation(lws, wl)
-		if err != nil {
-			return err
-		}
-		shouldUpdate = waitForPodsReadyUpdated || shouldUpdate
-	}
-
-	if !shouldUpdate {
+	if !res.updated {
 		return nil
 	}
 	if err := r.client.Update(ctx, wl); err != nil {
 		log.Error(err, "Failed to update Workload")
 		return fmt.Errorf("updating Workload %s: %w", klog.KObj(wl), err)
 	}
-	if queueNameUpdated {
+	if res.queueNameUpdated {
 		log.V(3).Info("Updated Workload queue name",
 			"previousLocalQueue", klog.KRef(wl.Namespace, string(previousQueueName)),
 			"localQueue", klog.KRef(wl.Namespace, string(wl.Spec.QueueName)))
 	}
-	if admissionGatedByUpdated {
+	if res.admissionGatedByUpdated {
 		jobframework.RecordAdmissionGatedByUpdateEvent(r.record, lws)
 	}
-	if waitForPodsReadyUpdated {
+	if res.waitForPodsReadyUpdated {
 		jobframework.RecordWaitForPodsReadyUpdateEvent(r.record, lws)
 	}
 
 	return nil
+}
+
+type workloadSyncResult struct {
+	updated                 bool
+	queueNameUpdated        bool
+	admissionGatedByUpdated bool
+	waitForPodsReadyUpdated bool
+}
+
+func syncWorkload(
+	lws *leaderworkersetv1.LeaderWorkerSet,
+	wl *kueue.Workload,
+) (workloadSyncResult, error) {
+	var res workloadSyncResult
+
+	if queueName := jobframework.QueueNameForObject(lws); wl.Spec.QueueName != queueName {
+		wl.Spec.QueueName = queueName
+		res.queueNameUpdated = true
+		res.updated = true
+	}
+
+	if jobframework.PropagateAdmissionGatedByAnnotation(lws, wl) {
+		res.admissionGatedByUpdated = true
+		res.updated = true
+	}
+
+	if waitforpodsready.WorkloadLevelWaitForPodsReadyEnabled() {
+		waitForPodsReadyUpdated, err := jobframework.PropagateWaitForPodsReadyAnnotation(lws, wl)
+		if err != nil {
+			return workloadSyncResult{}, err
+		}
+		if waitForPodsReadyUpdated {
+			res.waitForPodsReadyUpdated = true
+			res.updated = true
+		}
+	}
+
+	return res, nil
 }
 
 func (r *Reconciler) deleteWorkload(ctx context.Context, wl *kueue.Workload) error {

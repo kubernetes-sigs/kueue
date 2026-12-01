@@ -3280,3 +3280,92 @@ func TestIsRollingUpdateWithSurge(t *testing.T) {
 		})
 	}
 }
+
+func TestSyncWorkload(t *testing.T) {
+	baseWl := utiltestingapi.MakeWorkload("wl", testNS).
+		Queue("queue").
+		PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 1).Obj())
+
+	cases := map[string]struct {
+		featureGates map[featuregate.Feature]bool
+		lws          *leaderworkersetv1.LeaderWorkerSet
+		wl           *kueue.Workload
+		wantResult   workloadSyncResult
+		wantErr      bool
+		wantWl       *kueue.Workload
+	}{
+		"no changes": {
+			lws:    leaderworkerset.MakeLeaderWorkerSet(testLWS, testNS).Queue("queue").Obj(),
+			wl:     baseWl.Clone().Obj(),
+			wantWl: baseWl.Clone().Obj(),
+		},
+		"queue name changed": {
+			lws:        leaderworkerset.MakeLeaderWorkerSet(testLWS, testNS).Queue("new-queue").Obj(),
+			wl:         baseWl.Clone().Obj(),
+			wantResult: workloadSyncResult{updated: true, queueNameUpdated: true},
+			wantWl:     baseWl.Clone().Queue("new-queue").Obj(),
+		},
+		"AdmissionGatedBy annotation changed when feature gate is enabled": {
+			featureGates: map[featuregate.Feature]bool{
+				features.AdmissionGatedBy: true,
+			},
+			lws:        leaderworkerset.MakeLeaderWorkerSet(testLWS, testNS).Queue("queue").Annotation(kueueconstants.AdmissionGatedByAnnotation, "example.com/gate").Obj(),
+			wl:         baseWl.Clone().Obj(),
+			wantResult: workloadSyncResult{updated: true, admissionGatedByUpdated: true},
+			wantWl:     baseWl.Clone().Annotation(kueueconstants.AdmissionGatedByAnnotation, "example.com/gate").Obj(),
+		},
+		"AdmissionGatedBy annotation not propagated when feature gate is disabled": {
+			featureGates: map[featuregate.Feature]bool{
+				features.AdmissionGatedBy: false,
+			},
+			lws:    leaderworkerset.MakeLeaderWorkerSet(testLWS, testNS).Queue("queue").Annotation(kueueconstants.AdmissionGatedByAnnotation, "example.com/gate").Obj(),
+			wl:     baseWl.Clone().Obj(),
+			wantWl: baseWl.Clone().Obj(),
+		},
+		"WaitForPodsReady annotation synced when feature gate is enabled": {
+			featureGates: map[featuregate.Feature]bool{
+				features.WorkloadLevelWaitForPodsReady: true,
+			},
+			lws:        leaderworkerset.MakeLeaderWorkerSet(testLWS, testNS).Queue("queue").Annotation(constants.WaitForPodsReadyAnnotation, `{"timeoutSeconds":30}`).Obj(),
+			wl:         baseWl.Clone().Obj(),
+			wantResult: workloadSyncResult{updated: true, waitForPodsReadyUpdated: true},
+			wantWl:     baseWl.Clone().Annotation(constants.WaitForPodsReadyAnnotation, `{"timeoutSeconds":30}`).Obj(),
+		},
+		"WaitForPodsReady annotation not synced when feature gate is disabled": {
+			featureGates: map[featuregate.Feature]bool{
+				features.WorkloadLevelWaitForPodsReady: false,
+			},
+			lws:    leaderworkerset.MakeLeaderWorkerSet(testLWS, testNS).Queue("queue").Annotation(constants.WaitForPodsReadyAnnotation, `{"timeoutSeconds":30}`).Obj(),
+			wl:     baseWl.Clone().Obj(),
+			wantWl: baseWl.Clone().Obj(),
+		},
+		"invalid WaitForPodsReady annotation": {
+			featureGates: map[featuregate.Feature]bool{
+				features.WorkloadLevelWaitForPodsReady: true,
+			},
+			lws:     leaderworkerset.MakeLeaderWorkerSet(testLWS, testNS).Queue("queue").Annotation(constants.WaitForPodsReadyAnnotation, "invalid").Obj(),
+			wl:      baseWl.Clone().Obj(),
+			wantErr: true,
+			wantWl:  baseWl.Clone().Obj(),
+		},
+	}
+
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			features.SetFeatureGatesDuringTest(t, tc.featureGates)
+
+			lws := tc.lws.DeepCopy()
+			wl := tc.wl.DeepCopy()
+			got, err := syncWorkload(lws, wl)
+			if diff := cmp.Diff(tc.wantErr, err != nil); diff != "" {
+				t.Errorf("syncWorkload() error (-want,+got):\n%s", diff)
+			}
+			if diff := cmp.Diff(tc.wantResult, got, cmp.AllowUnexported(workloadSyncResult{})); diff != "" {
+				t.Errorf("syncWorkload() result (-want,+got):\n%s", diff)
+			}
+			if diff := cmp.Diff(tc.wantWl, wl, baseCmpOpts...); diff != "" {
+				t.Errorf("workload after syncWorkload() (-want,+got):\n%s", diff)
+			}
+		})
+	}
+}
