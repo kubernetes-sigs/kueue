@@ -323,6 +323,81 @@ func hasTrackedDomain(tasSnap *TASFlavorSnapshot, domReqs []workload.TopologyDom
 	return false
 }
 
+// buildTASReservedWorkload computes which PodSets and domains of info are still
+// backed by a surviving TASFlavorSnapshot. When every PodSet is covered, the
+// returned entry keeps partial=false (the fast path). When one or more PodSets
+// lost their TAS reservation (for example, because their flavor had topologyName
+// unset or switched to an incompatible Topology while another flavor still
+// reserves another PodSet of the same Workload), partial=true restricts coverage
+// to the surviving PodSets and domains so uncovered Pods remain accounted as
+// physical usage without double-counting covered ones.
+func buildTASReservedWorkload(
+	info *workload.Info,
+	reservedFlavors sets.Set[kueue.ResourceFlavorReference],
+	tasSnapshots map[kueue.ResourceFlavorReference]*TASFlavorSnapshot,
+) (tasReservedWorkload, bool) {
+	res := tasReservedWorkload{info: info}
+	var coveredPodSets sets.Set[kueue.PodSetReference]
+	var coveredByFlavor map[kueue.ResourceFlavorReference]sets.Set[utiltas.TopologyDomainID]
+	reclaimable := features.Enabled(features.ReclaimablePods)
+
+	for _, ps := range info.TotalRequests {
+		if ps.TopologyRequest == nil {
+			res.partial = true
+			continue
+		}
+		covered := false
+		if !reclaimable || ps.Count > 0 {
+			for _, flv := range ps.Flavors {
+				if !reservedFlavors.Has(flv) {
+					continue
+				}
+				tasSnap := tasSnapshots[flv]
+				if tasSnap == nil {
+					continue
+				}
+				for _, req := range ps.TopologyRequest.DomainRequests {
+					domID := utiltas.DomainID(req.Values)
+					if !tasSnap.hasDomain(domID) {
+						continue
+					}
+					covered = true
+					if coveredByFlavor == nil {
+						coveredByFlavor = make(map[kueue.ResourceFlavorReference]sets.Set[utiltas.TopologyDomainID])
+					}
+					if coveredByFlavor[flv] == nil {
+						coveredByFlavor[flv] = sets.New[utiltas.TopologyDomainID]()
+					}
+					coveredByFlavor[flv].Insert(domID)
+				}
+			}
+		}
+		if covered {
+			if coveredPodSets == nil {
+				coveredPodSets = sets.New[kueue.PodSetReference]()
+			}
+			coveredPodSets.Insert(ps.Name)
+		} else {
+			res.partial = true
+		}
+	}
+	if !res.partial {
+		return res, true
+	}
+	if len(coveredPodSets) == 0 {
+		return tasReservedWorkload{}, false
+	}
+	res.coveredPodSets = coveredPodSets
+	res.coveredDomains = make([]coveredFlavorDomains, 0, len(coveredByFlavor))
+	for flv, domains := range coveredByFlavor {
+		res.coveredDomains = append(res.coveredDomains, coveredFlavorDomains{
+			tasSnap: tasSnapshots[flv],
+			domains: domains,
+		})
+	}
+	return res, true
+}
+
 // Snapshot returns a point-in-time copy of the ClusterQueue and Cohort trees for
 // one scheduling cycle. Quota is fixed for the snapshot's lifetime while Usage is
 // cloned, so callers can simulate admission and preemption against it without
@@ -437,21 +512,36 @@ func (c *Cache) snapshotTASFlavors(
 func (c *Cache) reservedTASWorkloads(
 	flvTASCache map[kueue.ResourceFlavorReference]*TASFlavorCache,
 	tasSnapshots map[kueue.ResourceFlavorReference]*TASFlavorSnapshot,
-) map[workload.Reference]*workload.Info {
+) map[workload.Reference]tasReservedWorkload {
 	if !features.Enabled(features.TASResidualPodAccounting) {
 		return nil
 	}
-	reserved := make(map[workload.Reference]*workload.Info)
+	reservedFlavors := make(map[workload.Reference]sets.Set[kueue.ResourceFlavorReference])
 	for flavor, flavorCache := range flvTASCache {
-		c.collectFlavorReservedWorkloads(flavorCache, tasSnapshots[flavor], reserved)
+		collectFlavorReservedWorkloads(flavor, flavorCache, tasSnapshots[flavor], reservedFlavors)
+	}
+	reserved := make(map[workload.Reference]tasReservedWorkload, len(reservedFlavors))
+	for ref, flvs := range reservedFlavors {
+		cq := c.hm.ClusterQueue(c.workloadAssignedQueues[ref])
+		if cq == nil {
+			continue
+		}
+		info := cq.Workloads[ref]
+		if info == nil {
+			continue
+		}
+		if entry, ok := buildTASReservedWorkload(info, flvs, tasSnapshots); ok {
+			reserved[ref] = entry
+		}
 	}
 	return reserved
 }
 
-func (c *Cache) collectFlavorReservedWorkloads(
+func collectFlavorReservedWorkloads(
+	flavor kueue.ResourceFlavorReference,
 	flavorCache *TASFlavorCache,
 	tasSnap *TASFlavorSnapshot,
-	reserved map[workload.Reference]*workload.Info,
+	reservedFlavors map[workload.Reference]sets.Set[kueue.ResourceFlavorReference],
 ) {
 	flavorCache.RLock()
 	defer flavorCache.RUnlock()
@@ -460,20 +550,17 @@ func (c *Cache) collectFlavorReservedWorkloads(
 		if !hasTrackedDomain(tasSnap, domReqs) {
 			continue
 		}
-		cq := c.hm.ClusterQueue(c.workloadAssignedQueues[ref])
-		if cq == nil {
-			continue
+		if reservedFlavors[ref] == nil {
+			reservedFlavors[ref] = sets.New[kueue.ResourceFlavorReference]()
 		}
-		if info := cq.Workloads[ref]; info != nil {
-			reserved[ref] = info
-		}
+		reservedFlavors[ref].Insert(flavor)
 	}
 }
 
 func (c *Cache) applyResidualTASUsage(
 	snap *Snapshot,
 	tasSnapshots map[kueue.ResourceFlavorReference]*TASFlavorSnapshot,
-	reserved map[workload.Reference]*workload.Info,
+	reserved map[workload.Reference]tasReservedWorkload,
 ) {
 	unreservedTASUsage, residualTASPods := c.tasCache.nonTasUsageCache.unreservedTASUsageAndPods(reserved)
 	snap.residualTASPods = residualTASPods

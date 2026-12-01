@@ -382,7 +382,7 @@ func TestUnreservedTASUsageWithoutPrimaryReference(t *testing.T) {
 				pod.Namespace = tc.namespace
 			}
 			cache.updateTAS(pod, logr.Discard())
-			reserved := map[workload.Reference]*workload.Info{workload.Key(wl): {Obj: wl}}
+			reserved := map[workload.Reference]tasReservedWorkload{workload.Key(wl): {info: &workload.Info{Obj: wl}}}
 			usage, residual := cache.unreservedTASUsageAndPods(reserved)
 			if tc.wantCovered {
 				if len(usage) != 0 || len(residual) != 0 {

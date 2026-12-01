@@ -27,6 +27,7 @@ import (
 	"k8s.io/component-base/featuregate"
 
 	kueue "sigs.k8s.io/kueue/apis/kueue/v1beta2"
+	"sigs.k8s.io/kueue/pkg/constants"
 	coreindexer "sigs.k8s.io/kueue/pkg/controller/core/indexer"
 	tasindexer "sigs.k8s.io/kueue/pkg/controller/tas/indexer"
 	"sigs.k8s.io/kueue/pkg/features"
@@ -869,6 +870,216 @@ func TestCacheIncompatibleTopologySwitchFallsBackToResidualPodAccounting(t *test
 			}
 			if diff := cmp.Diff(tc.wantSerializedCapacity, gotCapacity); diff != "" {
 				t.Errorf("Unexpected capacity per domain (-want +got):\n%s", diff)
+			}
+		})
+	}
+}
+
+func TestCacheMultiPodSetUnsetFlavorPreservesPhysicalUsage(t *testing.T) {
+	const (
+		flavorF = kueue.ResourceFlavorReference("flavor-f")
+		flavorG = kueue.ResourceFlavorReference("flavor-g")
+		cqName  = kueue.ClusterQueueReference("cq")
+	)
+
+	cases := map[string]struct {
+		psFCPU                string
+		psGNode               string
+		setPodSetLabels       bool
+		wantAfterUnset        string
+		wantAfterReset        string
+		probeNodeAOverflowCPU int64
+		probeNodeAFitCPU      int64
+	}{
+		"distinct nodes with PodSet labels": {
+			psFCPU:                "3",
+			psGNode:               "node-b",
+			setPodSetLabels:       true,
+			wantAfterUnset:        `{"node-a":{"freeCapacity":{"cpu":"1","pods":"9"},"tasUsage":{}},"node-b":{"freeCapacity":{"cpu":"4","pods":"10"},"tasUsage":{"cpu":"1","pods":"1"}}}`,
+			wantAfterReset:        `{"node-a":{"freeCapacity":{"cpu":"4","pods":"10"},"tasUsage":{"cpu":"3","pods":"1"}},"node-b":{"freeCapacity":{"cpu":"4","pods":"10"},"tasUsage":{"cpu":"1","pods":"1"}}}`,
+			probeNodeAOverflowCPU: 2000,
+			probeNodeAFitCPU:      1000,
+		},
+		"distinct nodes without PodSet labels falls back to domain coverage": {
+			psFCPU:                "3",
+			psGNode:               "node-b",
+			setPodSetLabels:       false,
+			wantAfterUnset:        `{"node-a":{"freeCapacity":{"cpu":"1","pods":"9"},"tasUsage":{}},"node-b":{"freeCapacity":{"cpu":"4","pods":"10"},"tasUsage":{"cpu":"1","pods":"1"}}}`,
+			wantAfterReset:        `{"node-a":{"freeCapacity":{"cpu":"4","pods":"10"},"tasUsage":{"cpu":"3","pods":"1"}},"node-b":{"freeCapacity":{"cpu":"4","pods":"10"},"tasUsage":{"cpu":"1","pods":"1"}}}`,
+			probeNodeAOverflowCPU: 2000,
+			probeNodeAFitCPU:      1000,
+		},
+		"same node with PodSet labels accounts unset PodSet without double-counting surviving PodSet": {
+			psFCPU:                "2",
+			psGNode:               "node-a",
+			setPodSetLabels:       true,
+			wantAfterUnset:        `{"node-a":{"freeCapacity":{"cpu":"2","pods":"9"},"tasUsage":{"cpu":"1","pods":"1"}},"node-b":{"freeCapacity":{"cpu":"4","pods":"10"},"tasUsage":{}}}`,
+			wantAfterReset:        `{"node-a":{"freeCapacity":{"cpu":"4","pods":"10"},"tasUsage":{"cpu":"3","pods":"2"}},"node-b":{"freeCapacity":{"cpu":"4","pods":"10"},"tasUsage":{}}}`,
+			probeNodeAOverflowCPU: 2000,
+			probeNodeAFitCPU:      1000,
+		},
+	}
+
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			features.SetFeatureGateDuringTest(t, features.TASResidualPodAccounting, true)
+			ctx, log := utiltesting.ContextWithLog(t)
+
+			clientBuilder := utiltesting.NewClientBuilder()
+			if err := utiltesting.AsIndexer(clientBuilder).IndexField(ctx, &corev1.LimitRange{},
+				coreindexer.LimitRangeHasContainerOrPodType, coreindexer.IndexLimitRangeHasContainerOrPodType); err != nil {
+				t.Fatalf("setting up LimitRange index: %v", err)
+			}
+			if err := tasindexer.SetupIndexes(ctx, utiltesting.AsIndexer(clientBuilder)); err != nil {
+				t.Fatalf("setting up TAS indexes: %v", err)
+			}
+
+			c := New(clientBuilder.Build())
+			topo := utiltestingapi.MakeDefaultOneLevelTopology("topo-a")
+			c.AddOrUpdateTopology(log, topo.DeepCopy())
+			c.AddOrUpdateResourceFlavor(log, utiltestingapi.MakeResourceFlavor(string(flavorF)).
+				NodeLabel("pool-f", "true").
+				TopologyName(topo.Name).
+				Obj())
+			c.AddOrUpdateResourceFlavor(log, utiltestingapi.MakeResourceFlavor(string(flavorG)).
+				NodeLabel("pool-g", "true").
+				TopologyName(topo.Name).
+				Obj())
+
+			c.TASCache().SyncNode(testingnode.MakeNode("node-a").
+				Label("pool-f", "true").
+				Label("pool-g", "true").
+				Label(corev1.LabelHostname, "node-a").
+				StatusAllocatable(corev1.ResourceList{
+					corev1.ResourceCPU:  resource.MustParse("4"),
+					corev1.ResourcePods: resource.MustParse("10"),
+				}).
+				Ready().
+				Obj())
+			c.TASCache().SyncNode(testingnode.MakeNode("node-b").
+				Label("pool-g", "true").
+				Label(corev1.LabelHostname, "node-b").
+				StatusAllocatable(corev1.ResourceList{
+					corev1.ResourceCPU:  resource.MustParse("4"),
+					corev1.ResourcePods: resource.MustParse("10"),
+				}).
+				Ready().
+				Obj())
+
+			cq := utiltestingapi.MakeClusterQueue(string(cqName)).
+				ResourceGroup(
+					*utiltestingapi.MakeFlavorQuotas(string(flavorF)).Resource(corev1.ResourceCPU, "10").Obj(),
+					*utiltestingapi.MakeFlavorQuotas(string(flavorG)).Resource(corev1.ResourceCPU, "10").Obj(),
+				).
+				Obj()
+			if err := c.AddClusterQueue(ctx, cq); err != nil {
+				t.Fatalf("adding ClusterQueue: %v", err)
+			}
+
+			wl := utiltestingapi.MakeWorkload("multi-ps-wl", "ns").
+				PodSets(
+					*utiltestingapi.MakePodSet("ps-f", 1).
+						Request(corev1.ResourceCPU, tc.psFCPU).
+						RequiredTopologyRequest(corev1.LabelHostname).
+						Obj(),
+					*utiltestingapi.MakePodSet("ps-g", 1).
+						Request(corev1.ResourceCPU, "1").
+						RequiredTopologyRequest(corev1.LabelHostname).
+						Obj(),
+				).
+				ReserveQuotaAt(utiltestingapi.MakeAdmission(cqName).PodSets(
+					utiltestingapi.MakePodSetAssignment("ps-f").
+						Assignment(corev1.ResourceCPU, flavorF, tc.psFCPU).
+						TopologyAssignment(utiltestingapi.MakeTopologyAssignment([]string{corev1.LabelHostname}).
+							Domain(utiltas.TopologyDomainAssignment{Count: 1, Values: []string{"node-a"}}).
+							Obj()).
+						Obj(),
+					utiltestingapi.MakePodSetAssignment("ps-g").
+						Assignment(corev1.ResourceCPU, flavorG, "1").
+						TopologyAssignment(utiltestingapi.MakeTopologyAssignment([]string{corev1.LabelHostname}).
+							Domain(utiltas.TopologyDomainAssignment{Count: 1, Values: []string{tc.psGNode}}).
+							Obj()).
+						Obj(),
+				).Obj(), time.Now()).
+				Obj()
+			if !c.AddOrUpdateWorkload(ctx, log, wl) {
+				t.Fatal("expected multi-ps-wl to be added to cache")
+			}
+
+			podF := testingpod.MakePod("pod-f", "ns").
+				NodeName("node-a").
+				Request(corev1.ResourceCPU, tc.psFCPU).
+				Annotation(kueue.WorkloadAnnotation, wl.Name).
+				Annotation(kueue.PodSetRequiredTopologyAnnotation, corev1.LabelHostname)
+			podG := testingpod.MakePod("pod-g", "ns").
+				NodeName(tc.psGNode).
+				Request(corev1.ResourceCPU, "1").
+				Annotation(kueue.WorkloadAnnotation, wl.Name).
+				Annotation(kueue.PodSetRequiredTopologyAnnotation, corev1.LabelHostname)
+			if tc.setPodSetLabels {
+				podF = podF.Label(constants.PodSetLabel, "ps-f")
+				podG = podG.Label(constants.PodSetLabel, "ps-g")
+			}
+			c.TASCache().UpdateTASPodUsage(podF.Obj(), log)
+			c.TASCache().UpdateTASPodUsage(podG.Obj(), log)
+
+			// Unset topologyName on flavor-f while flavor-g still reserves ps-g.
+			c.AddOrUpdateResourceFlavor(log, utiltestingapi.MakeResourceFlavor(string(flavorF)).
+				NodeLabel("pool-f", "true").
+				Obj())
+
+			snap, err := c.Snapshot(ctx)
+			if err != nil {
+				t.Fatalf("building snapshot after unset: %v", err)
+			}
+			tasSnap := snap.ClusterQueue(cqName).TASFlavors[flavorG]
+			if tasSnap == nil {
+				t.Fatalf("expected %q TASFlavorSnapshot in %q", flavorG, cqName)
+			}
+			gotAfterUnset, err := tasSnap.SerializeFreeCapacityPerDomain()
+			if err != nil {
+				t.Fatalf("serializing free capacity after unset: %v", err)
+			}
+			if diff := cmp.Diff(tc.wantAfterUnset, gotAfterUnset); diff != "" {
+				t.Errorf("Unexpected capacity after unsetting flavor-f (-want +got):\n%s", diff)
+			}
+
+			makeNodeAProbe := func(cpuMilli int64) FlavorTASRequests {
+				ps := utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 1).
+					RequiredTopologyRequest(corev1.LabelHostname).
+					NodeSelector(map[string]string{corev1.LabelHostname: "node-a"}).
+					Obj()
+				return FlavorTASRequests{{
+					PodSet: ps,
+					Count:  1,
+					Flavor: flavorG,
+					SinglePodRequests: resources.NewRequestsFromMap(map[corev1.ResourceName]int64{
+						corev1.ResourceCPU: cpuMilli,
+					}),
+				}}
+			}
+			if res := tasSnap.FindTopologyAssignmentsForFlavor(ctx, makeNodeAProbe(tc.probeNodeAOverflowCPU), WithNodeFeasibilityEvaluator(snap.NativeNodeEvaluator)); res.Failure() == nil {
+				t.Fatalf("expected %dm CPU explicit-TAS probe on node-a to fail after unsetting flavor-f, got assignment %+v", tc.probeNodeAOverflowCPU, res)
+			}
+			if res := tasSnap.FindTopologyAssignmentsForFlavor(ctx, makeNodeAProbe(tc.probeNodeAFitCPU), WithNodeFeasibilityEvaluator(snap.NativeNodeEvaluator)); res.Failure() != nil {
+				t.Fatalf("expected %dm CPU explicit-TAS probe on node-a to fit after unsetting flavor-f, got failure %v", tc.probeNodeAFitCPU, res.Failure())
+			}
+
+			// Re-set topologyName on flavor-f and verify TAS usage is restored without double-counting.
+			c.AddOrUpdateResourceFlavor(log, utiltestingapi.MakeResourceFlavor(string(flavorF)).
+				NodeLabel("pool-f", "true").
+				TopologyName(topo.Name).
+				Obj())
+			snapAfterReset, err := c.Snapshot(ctx)
+			if err != nil {
+				t.Fatalf("building snapshot after re-set: %v", err)
+			}
+			gotAfterReset, err := snapAfterReset.ClusterQueue(cqName).TASFlavors[flavorG].SerializeFreeCapacityPerDomain()
+			if err != nil {
+				t.Fatalf("serializing free capacity after re-set: %v", err)
+			}
+			if diff := cmp.Diff(tc.wantAfterReset, gotAfterReset); diff != "" {
+				t.Errorf("Unexpected capacity after re-setting flavor-f (-want +got):\n%s", diff)
 			}
 		})
 	}
