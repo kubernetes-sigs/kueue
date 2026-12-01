@@ -48,7 +48,7 @@ import (
 	"sigs.k8s.io/kueue/pkg/workload"
 )
 
-func TestGetAssignmentsPreemptionDiagnostics(t *testing.T) {
+func TestGetAssignmentsPreemption(t *testing.T) {
 	now := time.Date(2026, time.January, 1, 0, 0, 0, 0, time.UTC)
 	rfOnDemand := utiltestingapi.MakeResourceFlavor("on-demand").Obj()
 	rfSpot := utiltestingapi.MakeResourceFlavor("spot").Obj()
