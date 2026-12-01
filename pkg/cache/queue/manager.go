@@ -145,7 +145,7 @@ func WithDRABackedResources(cache *dra.ExtendedResourceCache) Option {
 func (m *Manager) SetDRAReconcileChannel(ch chan<- event.TypedGenericEvent[*kueue.Workload]) {
 	m.draReconcileChannel = ch
 	if ch != nil {
-		ctrl.Log.WithName("queue-manager").Info("DRA reconcile channel connected")
+		ctrl.Log.WithName("queue-manager").V(1).Info("DRA reconcile channel connected")
 	}
 }
 
@@ -300,16 +300,23 @@ func (m *Manager) deleteFinishedWorkloadWithoutLock(wlKey workload.Reference) {
 	reportCQFinishedWorkloads(cq, m.roleTracker, m.customLabels)
 }
 
+// AddOrUpdateCohort adds the Cohort or updates its parent, and requeues the
+// inadmissible workloads of its tree. When the Cohort moves to another tree,
+// the tree it leaves is requeued too, since its quota is freed there.
 func (m *Manager) AddOrUpdateCohort(ctx context.Context, cohort *kueue.Cohort) {
 	m.Lock()
 	defer m.Unlock()
 	cohortName := kueue.CohortReference(cohort.Name)
 
+	oldRoot, hadRoot := hierarchy.RootCohortName(m.hm.Cohort(cohortName))
 	m.hm.AddCohort(cohortName)
 	m.hm.UpdateCohortEdge(cohortName, cohort.Spec.ParentName)
-	c := m.hm.Cohort(cohortName)
-	if !hierarchy.HasCycle(c) {
-		m.requeuer.notifyCohort(c.getRootUnsafe().GetName())
+	newRoot, hasRoot := hierarchy.RootCohortName(m.hm.Cohort(cohortName))
+	if hasRoot {
+		m.requeuer.notifyCohort(newRoot)
+	}
+	if hadRoot && oldRoot != newRoot {
+		m.requeuer.notifyCohort(oldRoot)
 	}
 }
 
@@ -417,6 +424,9 @@ func (m *Manager) IsConcurrentAdmissionParentWithoutLock(wl *kueue.Workload) boo
 	return m.ConcurrentAdmissionEnabledWithoutLock(cqName) && !concurrentadmission.IsVariant(wl)
 }
 
+// UpdateClusterQueue updates the ClusterQueue and its place in the Cohort
+// tree. With requeueInadmissibleWorkloads, it requeues the inadmissible
+// workloads of its tree, and of the tree it left if it moved.
 func (m *Manager) UpdateClusterQueue(cq *kueue.ClusterQueue, requeueInadmissibleWorkloads bool) error {
 	m.Lock()
 	defer m.Unlock()
@@ -431,6 +441,7 @@ func (m *Manager) UpdateClusterQueue(cq *kueue.ClusterQueue, requeueInadmissible
 	if err := cqImpl.Update(cq); err != nil {
 		return err
 	}
+	oldRoot, hadRoot := hierarchy.RootCohortName(cqImpl.Parent())
 	m.hm.UpdateClusterQueueEdge(cqName, cq.Spec.CohortName)
 
 	if requeueInadmissibleWorkloads {
@@ -438,6 +449,11 @@ func (m *Manager) UpdateClusterQueue(cq *kueue.ClusterQueue, requeueInadmissible
 		// Immediate broadcast is no-op, as there are no workloads
 		// to process.
 		notifyRetryInadmissibleWithoutLock(m, sets.New(cqName))
+		// A ClusterQueue that moved to another tree frees the quota it used
+		// in the tree it left.
+		if newRoot, _ := hierarchy.RootCohortName(cqImpl.Parent()); hadRoot && oldRoot != newRoot {
+			m.requeuer.notifyCohort(oldRoot)
+		}
 	}
 	becameActive := !oldActive && cqImpl.Active()
 	// CQ readiness changes the metric classification even if no workload moves.
@@ -726,18 +742,24 @@ func (m *Manager) AddOrUpdateWorkload(ctx context.Context, log logr.Logger, w *k
 }
 
 func (m *Manager) AddOrUpdateWorkloadWithoutLock(ctx context.Context, log logr.Logger, w *kueue.Workload, opts ...workload.InfoOption) error {
+	wlKey := workload.Key(w)
+	qKey := queue.KeyFromWorkload(w)
+	assignedQueue, ok := m.workloadAssignedQueues[wlKey]
+	queueChanged := ok && assignedQueue != qKey
+
 	if m.IsConcurrentAdmissionParentWithoutLock(w) {
+		// Only the Variants of a Parent are queued. A Workload that moved from
+		// a LocalQueue without ConcurrentAdmission is still queued there.
+		if queueChanged {
+			m.deleteAndForgetWorkloadWithoutLock(log, wlKey)
+		}
 		return nil
 	}
 	if !workload.IsAdmissible(w) {
 		return errWorkloadIsInadmissible
 	}
 
-	wlKey := workload.Key(w)
-	qKey := queue.KeyFromWorkload(w)
-
-	assignedQueue, ok := m.workloadAssignedQueues[wlKey]
-	if ok && assignedQueue != qKey {
+	if queueChanged {
 		m.deleteAndForgetWorkloadWithoutLock(log, wlKey)
 	}
 
@@ -831,6 +853,11 @@ func (m *Manager) requeueWorkloadLocked(ctx context.Context, info *workload.Info
 		if features.Enabled(features.UnadmittedWorkloadsObservability) {
 			m.updateUnadmittedWorkloadWithoutLock(log, &w)
 		}
+	}
+	// The workload became a Parent while it was checked out, for example by
+	// moving to a LocalQueue with ConcurrentAdmission. Only its Variants are queued.
+	if m.IsConcurrentAdmissionParentWithoutLock(&w) {
+		return false, nil
 	}
 
 	q := m.localQueues[qKey]
@@ -1172,7 +1199,7 @@ func (m *Manager) QueueSecondPassIfNeeded(ctx context.Context, w *kueue.Workload
 		}
 		iteration++
 		delay := m.secondPassQueue.nextDelay(iteration)
-		log.V(3).Info("Workload pre-queued for second pass (with backoff)", "workload", wlKey, "delay", delay)
+		log.V(3).Info("Workload pre-queued for second pass (with backoff)", "workload", klog.KObj(w), "delay", delay)
 		nsName := client.ObjectKeyFromObject(w)
 		// Callers pass the controller or scheduler lifetime, which also owns delayed reads.
 		m.clock.AfterFunc(delay, func() {
@@ -1183,7 +1210,7 @@ func (m *Manager) QueueSecondPassIfNeeded(ctx context.Context, w *kueue.Workload
 		// Remove the workload from the second-pass queue only after at least one
 		// retry iteration, to avoid canceling the initial backoff window.
 		// See https://github.com/kubernetes-sigs/kueue/issues/8357.
-		log.V(3).Info("Workload removed from second pass queue", "workload", wlKey)
+		log.V(3).Info("Workload removed from second pass queue", "workload", klog.KObj(w))
 		m.secondPassQueue.deleteByKey(wlKey)
 	}
 	return false
@@ -1205,7 +1232,7 @@ func (m *Manager) queueSecondPass(ctx context.Context, nsName client.ObjectKey, 
 	// Re-read the live object; the request-time snapshot may be healed or deleted.
 	if err := m.client.Get(ctx, nsName, &w); err != nil {
 		if apierrors.IsNotFound(err) {
-			log.V(3).Info("Workload not found when queuing for second pass; dropping the request", "workload", wlKey)
+			log.V(3).Info("Workload not found when queuing for second pass; dropping the request", "workload", klog.KRef(nsName.Namespace, nsName.Name))
 			m.secondPassQueue.deleteByKeyLocked(wlKey)
 			return
 		}
@@ -1214,14 +1241,14 @@ func (m *Manager) queueSecondPass(ctx context.Context, nsName client.ObjectKey, 
 			return
 		}
 		// Keep ownership of the pass: a transient read error retries after backoff.
-		log.Error(err, "Failed to re-read workload for second pass; will retry", "workload", wlKey)
+		log.Error(err, "Failed to re-read workload for second pass; will retry", "workload", klog.KRef(nsName.Namespace, nsName.Name))
 		m.retrySecondPassRead(ctx, nsName, iteration+1)
 		return
 	}
 	wInfo := workload.NewInfoFromClient(ctx, m.client, &w, m.workloadInfoOptions...)
 	wInfo.SecondPassIteration = iteration
 	if m.secondPassQueue.queueLocked(wInfo) {
-		log.V(3).Info("Workload queued for second pass of scheduling", "workload", wlKey)
+		log.V(3).Info("Workload queued for second pass of scheduling", "workload", klog.KObj(&w))
 		m.Broadcast()
 	}
 }

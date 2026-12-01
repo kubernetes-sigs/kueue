@@ -73,14 +73,14 @@ func Check(ctx context.Context, c client.Client, importCache *cache.ImportCache,
 		}
 
 		// flavors reflects the per-resource assignments validated against the workload's requests.
-		log.V(2).Info("Successfully checked", "clusterQueue", klog.KObj(cq), "priority", checked.priority, "flavors", checked.flavors)
+		log.V(3).Info("Successfully checked", "clusterQueue", klog.KObj(cq), "priority", checked.priority, "flavors", checked.flavors)
 		return false, nil
 	})
 
 	log := ctrl.LoggerFrom(ctx)
-	log.Info("Check done", "checked", summary.TotalPods, "skipped", summary.SkippedPods, "failed", summary.FailedPods)
+	log.V(1).Info("Check done", "checked", summary.TotalPods, "skipped", summary.SkippedPods, "failed", summary.FailedPods)
 	for e, pods := range summary.ErrorsForPods {
-		log.Info("Validation failed for Pods", "err", e, "occurrences", len(pods), "observedFirstIn", pods[0])
+		log.V(1).Info("Validation failed for Pods", "error", e, "occurrences", len(pods), "observedFirstIn", pods[0])
 	}
 	return errors.Join(append(summary.Errors, <-listErrCh)...)
 }
@@ -103,8 +103,8 @@ func resolveQueues(importCache *cache.ImportCache, p *corev1.Pod) (*kueue.LocalQ
 // Workload that would be created, its resource-flavor assignments, and the
 // resolved priority.
 func checkPodWorkload(ctx context.Context, c client.Client, importCache *cache.ImportCache, p *corev1.Pod, lqName string, cq *kueue.ClusterQueue) (*checkedWorkload, error) {
-	if oldLq, found := p.Labels[controllerconstants.QueueLabel]; found && oldLq != lqName {
-		return nil, &queueLabelConflictError{CurrentQueue: oldLq, ExpectedQueue: lqName}
+	if err := validatePodQueueLabel(p, lqName); err != nil {
+		return nil, err
 	}
 	if len(cq.Spec.ResourceGroups) == 0 {
 		return nil, fmt.Errorf("%q has no resource groups: %w", cq.Name, cache.ErrCQInvalid)
@@ -158,6 +158,13 @@ func checkPodWorkload(ctx context.Context, c client.Client, importCache *cache.I
 	}
 
 	return &checkedWorkload{workload: wl, flavors: flavors, priority: pv}, nil
+}
+
+func validatePodQueueLabel(p *corev1.Pod, queue string) error {
+	if current, found := p.Labels[controllerconstants.QueueLabel]; found && current != queue {
+		return &queueLabelConflictError{CurrentQueue: current, ExpectedQueue: queue}
+	}
+	return nil
 }
 
 // flavorAssignmentsForRequests assigns to each non-zero requested resource the

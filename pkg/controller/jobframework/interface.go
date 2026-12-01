@@ -19,6 +19,7 @@ package jobframework
 import (
 	"context"
 
+	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
@@ -118,6 +119,16 @@ type JobWithReclaimablePods interface {
 	ReclaimablePods(ctx context.Context, c client.Client) ([]kueue.ReclaimablePod, error)
 }
 
+// JobWithPartialPreemption is an optional interface implemented by elastic integrations that choose
+// which Pods to evict when a partial-preemption request is set on their Workload. Without it,
+// Kueue evicts no Pods for the integration.
+type JobWithPartialPreemption interface {
+	// PodsToReclaim returns the running Pods to evict so each PodSet shrinks to its target. wl is the
+	// admitted Workload; integrations use it to find the job's Pods. The integration picks which Pods
+	// leave. Terminating or gated Pods must not be returned.
+	PodsToReclaim(ctx context.Context, c client.Client, wl *kueue.Workload, targets map[kueue.PodSetReference]int32) ([]*corev1.Pod, error)
+}
+
 // JobWithCustomStop is an optional interface that should be implemented by generic jobs
 // when a custom stop procedure is needed.
 type JobWithCustomStop interface {
@@ -189,7 +200,9 @@ type ComposableJob interface {
 	// ConstructComposableWorkload builds a new Workload from all members of the ComposableJob.
 	ConstructComposableWorkload(ctx context.Context, c client.Client, r events.EventRecorder, labelKeysToCopy, annotationsToCopy sets.Set[string]) (*kueue.Workload, error)
 
-	// ListChildWorkloads returns all workloads related to the composable job.
+	// ListChildWorkloads returns the workloads owned by the composable job. A workload
+	// that matches the job, for example by name, but is owned by another object is left
+	// out, so an empty result doesn't mean that no such workload exists.
 	ListChildWorkloads(ctx context.Context, c client.Client, parent types.NamespacedName) (*kueue.WorkloadList, error)
 
 	// FindMatchingWorkloads returns related workloads: the matching ComposableJob workload

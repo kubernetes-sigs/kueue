@@ -85,7 +85,7 @@ If the label explicitly references a nonexistent `WorkloadPriorityClass`, Kueue 
 
 Whenever Kueue resolves the label, either to create a `Workload` or to update one whose priority already comes from a `WorkloadPriorityClass`, it reports a missing class as a `Warning` event with the reason `WorkloadPriorityClassNotFound` on the object carrying the label, so `kubectl describe` on that object names the class. Creation or the update succeeds on a later reconciliation once the class exists.
 
-This differs from omitting the `kueue.x-k8s.io/priority-class` label. When the label is omitted, Kueue determines the workload priority from the applicable Pod `PriorityClass`, the global default `PriorityClass`, or the default priority value. When the alpha `WorkloadPriorityClassDefaulting` feature is enabled and a `WorkloadPriorityClass` named `default` exists, an omitted label is first defaulted to that class; see [Setup default WorkloadPriorityClass](/docs/tasks/manage/enforce_job_management/setup_default_workload_priority_class).
+This differs from omitting the `kueue.x-k8s.io/priority-class` label. When the label is omitted, Kueue determines the workload priority from the applicable Pod `PriorityClass`, the global default `PriorityClass`, or the default priority value. When the `WorkloadPriorityClassDefaulting` feature gate is enabled (the default since v0.20) and a `WorkloadPriorityClass` named `default` exists, an omitted label is first defaulted to that class; see [Setup default WorkloadPriorityClass](/docs/tasks/manage/enforce_job_management/setup_default_workload_priority_class).
 
 ## The relationship between pod's priority and workload's priority
 

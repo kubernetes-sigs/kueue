@@ -18,19 +18,28 @@ import (
 	"context"
 	"time"
 
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
+	configapi "sigs.k8s.io/kueue/apis/config/v1beta2"
 	qcache "sigs.k8s.io/kueue/pkg/cache/queue"
 )
 
 // NewManager is a factory for cache.queue.Manager for Integration Tests,
 // which configures the Requeuer with a shorter timeout and starts it up.
 func NewManager(ctx context.Context, client client.Client, checker qcache.StatusChecker, options ...qcache.Option) *qcache.Manager {
-	return NewManagerWithBatchPeriod(ctx, client, checker, 100*time.Millisecond, options...)
+	requeuerOptions := []qcache.RequeuerOption{
+		qcache.WithInadmissibleWorkloadRequeuerConfig(&configapi.InadmissibleWorkloadRequeuer{
+			BatchPeriod: &metav1.Duration{Duration: 100 * time.Millisecond},
+		}),
+	}
+	return NewManagerWithRequeuerOptions(ctx, client, checker, requeuerOptions, options...)
 }
 
-func NewManagerWithBatchPeriod(ctx context.Context, client client.Client, checker qcache.StatusChecker, batchPeriod time.Duration, options ...qcache.Option) *qcache.Manager {
-	requeuer := qcache.NewRequeuer(qcache.WithBatchPeriod(batchPeriod))
+// NewManagerWithRequeuerOptions is like NewManager, but the caller chooses how
+// the Requeuer is configured.
+func NewManagerWithRequeuerOptions(ctx context.Context, client client.Client, checker qcache.StatusChecker, requeuerOptions []qcache.RequeuerOption, options ...qcache.Option) *qcache.Manager {
+	requeuer := qcache.NewRequeuer(requeuerOptions...)
 	go func() {
 		// ignore error to make linter happy.
 		_ = requeuer.Start(ctx)

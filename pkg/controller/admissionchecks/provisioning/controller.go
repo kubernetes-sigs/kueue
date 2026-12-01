@@ -55,6 +55,8 @@ import (
 	"sigs.k8s.io/kueue/pkg/util/admissioncheck"
 	"sigs.k8s.io/kueue/pkg/util/api"
 	equalityutil "sigs.k8s.io/kueue/pkg/util/equality"
+	utillogging "sigs.k8s.io/kueue/pkg/util/logging"
+	utilresource "sigs.k8s.io/kueue/pkg/util/resource"
 	"sigs.k8s.io/kueue/pkg/util/roletracker"
 	"sigs.k8s.io/kueue/pkg/util/slices"
 	utilstrings "sigs.k8s.io/kueue/pkg/util/strings"
@@ -107,6 +109,7 @@ var _ reconcile.Reconciler = (*Controller)(nil)
 // +kubebuilder:rbac:groups="",resources=podtemplates,verbs=get;list;watch;create;delete;update
 // +kubebuilder:rbac:groups=autoscaling.x-k8s.io,resources=provisioningrequests,verbs=get;list;watch;create;update;patch;delete
 // +kubebuilder:rbac:groups=autoscaling.x-k8s.io,resources=provisioningrequests/status,verbs=get
+// +kubebuilder:rbac:groups=autoscaling.x-k8s.io,resources=provisioningrequests/finalizers,verbs=get;update
 // +kubebuilder:rbac:groups=kueue.x-k8s.io,resources=workloads,verbs=get;list;watch;update;patch;delete
 // +kubebuilder:rbac:groups=kueue.x-k8s.io,resources=workloads/status,verbs=get;update;patch
 // +kubebuilder:rbac:groups=kueue.x-k8s.io,resources=admissionchecks,verbs=get;list;watch
@@ -138,7 +141,7 @@ func (c *Controller) Reconcile(ctx context.Context, req reconcile.Request) (reco
 	}
 
 	log := ctrl.LoggerFrom(ctx)
-	log.V(2).Info("Reconcile Workload")
+	log.V(3).Info("Reconcile Workload")
 
 	isFinished := workloadfinish.IsFinished(wl)
 	isEvicted := workloadevict.IsEvicted(wl)
@@ -154,7 +157,6 @@ func (c *Controller) Reconcile(ctx context.Context, req reconcile.Request) (reco
 	if isFinished || (isEvicted && features.Enabled(features.CleanupProvisioningRequestsOnEviction)) {
 		err = c.deleteUnusedProvisioningRequests(ctx, provReqs.Items, determineProvisioningRequestsToKeep(wl, provReqs.Items))
 		if err != nil {
-			log.V(2).Error(err, "failed to delete stale provisioning requests")
 			return reconcile.Result{}, err
 		}
 		return reconcile.Result{}, nil
@@ -199,15 +201,13 @@ func (c *Controller) Reconcile(ctx context.Context, req reconcile.Request) (reco
 
 	err = c.deleteUnusedProvisioningRequests(ctx, provReqs.Items, requestNames(activeOrLastPRForChecks))
 	if err != nil {
-		log.V(2).Error(err, "syncOwnedProvisionRequest failed to delete unused provisioning requests")
 		return reconcile.Result{}, err
 	}
 
 	err = c.syncOwnedProvisionRequest(ctx, wl, &wlInfo, checkConfig, activeOrLastPRForChecks)
 	if err != nil {
 		// this can also delete unneeded checks
-		log.V(2).Error(err, "syncOwnedProvisionRequest failed")
-		return reconcile.Result{}, err
+		return reconcile.Result{}, fmt.Errorf("syncing owned ProvisioningRequests: %w", err)
 	}
 
 	return reconcile.Result{}, nil
@@ -232,7 +232,9 @@ func (c *Controller) activeOrLastPRForChecks(
 		for i := range ownedPRs {
 			req := &ownedPRs[i]
 			// PRs relevant for the admission check
-			if matchesWorkloadAndCheck(req, wl.Name, checkName) {
+			if arrayslices.ContainsFunc(req.OwnerReferences, func(owner metav1.OwnerReference) bool {
+				return owner.UID == wl.UID
+			}) && matchesWorkloadAndCheck(req, wl.Name, checkName) {
 				if reqNeeded && provReqSyncedWithConfig(req, prc) {
 					currPr, exists := activeOrLastPRForChecks[checkName]
 					if !exists || getAttempt(log, currPr, wl.Name, checkName) < getAttempt(log, req, wl.Name, checkName) {
@@ -251,15 +253,14 @@ func (c *Controller) deleteUnusedProvisioningRequests(
 	ownedPRs []autoscaling.ProvisioningRequest,
 	keep sets.Set[string],
 ) error {
-	log := ctrl.LoggerFrom(ctx)
 	for i := range ownedPRs {
 		req := &ownedPRs[i]
 		if keep.Has(req.Name) {
 			continue
 		}
-		if err := c.client.Delete(ctx, req); client.IgnoreNotFound(err) != nil {
-			log.V(5).Error(err, "deleting the request", "req", klog.KObj(req))
-			return err
+		if err := c.client.Delete(ctx, req, client.Preconditions{UID: &req.UID}); client.IgnoreNotFound(err) != nil {
+			err = fmt.Errorf("deleting ProvisioningRequest %s: %w", klog.KObj(req), err)
+			return utillogging.ErrorWithValues(err, "provisioningRequest", klog.KObj(req))
 		}
 	}
 	return nil
@@ -329,121 +330,18 @@ func (c *Controller) syncOwnedProvisionRequest(
 		ac := admissioncheck.FindAdmissionCheck(wlInfo.checkStates, checkName)
 		if ac != nil && ac.State != kueue.CheckStatePending {
 			// Skip non-Pending checks (Ready done; Retry/Rejected wait for eviction).
-			log.V(2).Info("Skip syncing of the ProvReq for admission check which is not Pending", "workload", klog.KObj(wl), "admissionCheck", checkName, "state", ac.State)
+			log.V(3).Info("Skip syncing of the ProvReq for admission check which is not Pending", "admissionCheck", klog.KRef("", string(checkName)), "state", ac.State)
 			continue
 		}
 
-		req, exists := activeOrLastPRForChecks[checkName]
-		attempt := int32(1)
-		if ac != nil {
-			// When cleanup deleted the previous ProvisioningRequest, the Workload
-			// admission check keeps the retry count needed to name the next attempt.
-			attempt = ptr.Deref(ac.RetryCount, 0) + 1
-		}
-		shouldCreatePr := false
-		if exists {
-			if (isFailed(req) || (isBookingExpired(req) && !workload.IsAdmitted(wl))) &&
-				// if the workload is Admitted we don't want to retry on BookingExpired
-				ac != nil && ac.State == kueue.CheckStatePending {
-				// if the workload is in Retry/Rejected state we don't create another ProvReq
-				attempt = getAttempt(log, req, wl.Name, checkName)
-				shouldCreatePr = true
-				attempt++
-			}
-		} else {
-			shouldCreatePr = true
-		}
-		requestName := ProvisioningRequestName(wl.Name, checkName, attempt)
-		if shouldCreatePr {
-			log.V(3).Info("Creating ProvisioningRequest", "requestName", requestName, "attempt", attempt)
-			req = &autoscaling.ProvisioningRequest{
-				Name:      requestName,
-				Namespace: wl.Namespace,
-				Labels: map[string]string{
-					constants.ManagedByKueueLabelKey: constants.ManagedByKueueLabelValue,
-				},
-				Spec: autoscaling.ProvisioningRequestSpec{
-					ProvisioningClassName: prc.Spec.ProvisioningClassName,
-					Parameters:            parametersKueueToProvisioning(prc.Spec.Parameters),
-				},
-			}
-			passProvReqParams(wl, req)
-
-			mergedPodSets, err := c.mergePodSets(ctx, wl, &prc.Spec)
+		req := activeOrLastPRForChecks[checkName]
+		if attempt, create := nextProvisioningRequestAttempt(log, wl, checkName, ac, req); create {
+			requestName := ProvisioningRequestName(wl.Name, checkName, attempt)
+			log.V(4).Info("Creating ProvisioningRequest", "provisioningRequest", klog.KRef(wl.Namespace, requestName), "attempt", attempt)
+			req, err = c.createProvisioningRequest(ctx, wl, ac, prc, requestName)
 			if err != nil {
-				msg := fmt.Sprintf("Error merging PodSets: %v", err)
-				return c.handleError(ctx, wl, ac, nil, msg, err)
-			}
-
-			for _, mergedPodSet := range mergedPodSets {
-				ptName := getProvisioningRequestPodTemplateName(requestName, mergedPodSet.Name)
-
-				desired, err := c.buildPodTemplate(ctx, wl, ptName, mergedPodSet.PodSet, mergedPodSet.PodSetAssignment)
-				if err != nil {
-					msg := fmt.Sprintf("Error building PodTemplate %q: %v", ptName, err)
-					return c.handleError(ctx, wl, ac, nil, msg, err)
-				}
-
-				existing := &corev1.PodTemplate{}
-				err = c.client.Get(ctx, client.ObjectKeyFromObject(desired), existing)
-				if client.IgnoreNotFound(err) != nil {
-					msg := fmt.Sprintf("Error getting PodTemplate %q: %v", ptName, err)
-					return c.handleError(ctx, wl, ac, nil, msg, err)
-				}
-				switch {
-				case err != nil:
-					// it's a not found, so create it
-					if err := c.client.Create(ctx, desired); err != nil {
-						msg := fmt.Sprintf("Error creating PodTemplate %q: %v", ptName, err)
-						return c.handleError(ctx, wl, ac, desired, msg, err)
-					}
-					log.V(3).Info("Created PodTemplate", "podTemplate", klog.KObj(desired))
-				case equalityutil.ComparePodTemplate(&existing.Template.Spec, &desired.Template.Spec) &&
-					equality.Semantic.DeepEqual(existing.Template.Spec.NodeSelector, desired.Template.Spec.NodeSelector) &&
-					equality.Semantic.DeepEqual(existing.Template.Spec.Affinity, desired.Template.Spec.Affinity) &&
-					(metav1.GetControllerOf(existing) == nil || metav1.IsControlledBy(existing, wl)):
-					// Spec matches (including scheduling fields) and no foreign controller owns it.
-					log.V(3).Info("PodTemplate already up to date, skipping update", "podTemplate", klog.KObj(desired))
-				default:
-					// Divergent PodTemplate at the deterministic name. Replace it with
-					// Kueue-derived contents so the ProvisioningRequest never adopts
-					// foreign/stale specs. Do not Retry the admission check: leftover
-					// templates from a prior admission (e.g. after preemption onto another
-					// flavor) share this name, and Retry would block re-admission. A
-					// recreate that races the still-finalizing Delete returns the error;
-					// controller-runtime reconciles again with backoff.
-					if features.Enabled(features.EnforceProvisioningPodTemplateContents) {
-						if err := c.client.Delete(ctx, existing); client.IgnoreNotFound(err) != nil {
-							msg := fmt.Sprintf("Error deleting divergent PodTemplate %q: %v", ptName, err)
-							return c.handleError(ctx, wl, ac, existing, msg, err)
-						}
-						if err := c.client.Create(ctx, desired); err != nil {
-							msg := fmt.Sprintf("Error recreating PodTemplate %q: %v", ptName, err)
-							return c.handleError(ctx, wl, ac, desired, msg, err)
-						}
-						log.V(3).Info("Replaced divergent PodTemplate", "podTemplate", klog.KObj(desired))
-					} else {
-						log.V(3).Info("PodTemplate differs but EnforceProvisioningPodTemplateContents is disabled; reusing existing", "podTemplate", klog.KObj(existing))
-					}
-				}
-
-				req.Spec.PodSets = append(req.Spec.PodSets, autoscaling.PodSet{
-					PodTemplateRef: autoscaling.Reference{
-						Name: ptName,
-					},
-					Count: mergedPodSet.Count,
-				})
-			}
-
-			if err := ctrl.SetControllerReference(wl, req, c.client.Scheme()); err != nil {
 				return err
 			}
-
-			if err := c.client.Create(ctx, req); err != nil {
-				msg := fmt.Sprintf("Error creating ProvisioningRequest %q: %v", requestName, err)
-				return c.handleError(ctx, wl, ac, req, msg, err)
-			}
-			c.record.Eventf(wl, nil, corev1.EventTypeNormal, "ProvisioningRequestCreated", "Created", "Created ProvisioningRequest: %q", req.Name)
 			activeOrLastPRForChecks[checkName] = req
 		}
 		if err := c.syncProvisionRequestsPodTemplates(ctx, wl, req); err != nil {
@@ -453,6 +351,142 @@ func (c *Controller) syncOwnedProvisionRequest(
 	return nil
 }
 
+func nextProvisioningRequestAttempt(
+	log logr.Logger,
+	wl *kueue.Workload,
+	checkName kueue.AdmissionCheckReference,
+	ac *kueue.AdmissionCheckState,
+	req *autoscaling.ProvisioningRequest,
+) (int32, bool) {
+	if req == nil {
+		attempt := int32(1)
+		if ac != nil {
+			// When cleanup deleted the previous ProvisioningRequest, the Workload
+			// admission check keeps the retry count needed to name the next attempt.
+			attempt = ptr.Deref(ac.RetryCount, 0) + 1
+		}
+		return attempt, true
+	}
+	if (isFailed(req) || (isBookingExpired(req) && !workload.IsAdmitted(wl))) &&
+		// if the workload is Admitted we don't want to retry on BookingExpired
+		ac != nil && ac.State == kueue.CheckStatePending {
+		// if the workload is in Retry/Rejected state we don't create another ProvReq
+		return getAttempt(log, req, wl.Name, checkName) + 1, true
+	}
+	return 0, false
+}
+
+func (c *Controller) createProvisioningRequest(
+	ctx context.Context,
+	wl *kueue.Workload,
+	ac *kueue.AdmissionCheckState,
+	prc *kueue.ProvisioningRequestConfig,
+	requestName string,
+) (*autoscaling.ProvisioningRequest, error) {
+	req := &autoscaling.ProvisioningRequest{
+		Name:      requestName,
+		Namespace: wl.Namespace,
+		Labels: map[string]string{
+			constants.ManagedByKueueLabelKey: constants.ManagedByKueueLabelValue,
+		},
+		Spec: autoscaling.ProvisioningRequestSpec{
+			ProvisioningClassName: prc.Spec.ProvisioningClassName,
+			Parameters:            parametersKueueToProvisioning(prc.Spec.Parameters),
+		},
+	}
+	passProvReqParams(wl, req)
+
+	mergedPodSets, err := c.mergePodSets(ctx, wl, &prc.Spec)
+	if err != nil {
+		msg := fmt.Sprintf("Error merging PodSets: %v", err)
+		return nil, c.handleError(ctx, wl, ac, nil, msg, err)
+	}
+
+	for _, mergedPodSet := range mergedPodSets {
+		ptName := getProvisioningRequestPodTemplateName(requestName, mergedPodSet.Name)
+		if err := c.ensurePodTemplate(ctx, wl, ac, ptName, mergedPodSet); err != nil {
+			return nil, err
+		}
+		req.Spec.PodSets = append(req.Spec.PodSets, autoscaling.PodSet{
+			PodTemplateRef: autoscaling.Reference{
+				Name: ptName,
+			},
+			Count: mergedPodSet.Count,
+		})
+	}
+
+	if err := ctrl.SetControllerReference(wl, req, c.client.Scheme()); err != nil {
+		return nil, err
+	}
+
+	if err := c.client.Create(ctx, req); err != nil {
+		msg := fmt.Sprintf("Error creating ProvisioningRequest %q: %v", requestName, err)
+		return nil, c.handleError(ctx, wl, ac, req, msg, err)
+	}
+	c.record.Eventf(wl, nil, corev1.EventTypeNormal, "ProvisioningRequestCreated", "Created", "Created ProvisioningRequest: %q", req.Name)
+	return req, nil
+}
+
+func (c *Controller) ensurePodTemplate(
+	ctx context.Context,
+	wl *kueue.Workload,
+	ac *kueue.AdmissionCheckState,
+	ptName string,
+	mergedPodSet MergedPodSet,
+) error {
+	log := ctrl.LoggerFrom(ctx)
+	desired, err := c.buildPodTemplate(ctx, wl, ptName, mergedPodSet.PodSet, mergedPodSet.PodSetAssignment)
+	if err != nil {
+		msg := fmt.Sprintf("Error building PodTemplate %q: %v", ptName, err)
+		return c.handleError(ctx, wl, ac, nil, msg, err)
+	}
+
+	existing := &corev1.PodTemplate{}
+	err = c.client.Get(ctx, client.ObjectKeyFromObject(desired), existing)
+	if client.IgnoreNotFound(err) != nil {
+		msg := fmt.Sprintf("Error getting PodTemplate %q: %v", ptName, err)
+		return c.handleError(ctx, wl, ac, nil, msg, err)
+	}
+	switch {
+	case apierrors.IsNotFound(err):
+		if err := c.client.Create(ctx, desired); err != nil {
+			msg := fmt.Sprintf("Error creating PodTemplate %q: %v", ptName, err)
+			return c.handleError(ctx, wl, ac, desired, msg, err)
+		}
+		log.V(3).Info("Created PodTemplate", "podTemplate", klog.KObj(desired))
+	case podTemplateMatches(existing, desired, wl):
+		// Spec matches (including scheduling fields) and no foreign controller owns it.
+		log.V(5).Info("PodTemplate already up to date, skipping update", "podTemplate", klog.KObj(desired))
+	default:
+		// Divergent PodTemplate at the deterministic name. Replace it with
+		// Kueue-derived contents so the ProvisioningRequest never adopts
+		// foreign/stale specs. Do not Retry the admission check: leftover
+		// templates from a prior admission (e.g. after preemption onto another
+		// flavor) share this name, and Retry would block re-admission. A
+		// recreate that races the still-finalizing Delete returns the error;
+		// controller-runtime reconciles again with backoff.
+		if features.Enabled(features.EnforceProvisioningPodTemplateContents) {
+			if err := c.client.Delete(ctx, existing); client.IgnoreNotFound(err) != nil {
+				msg := fmt.Sprintf("Error deleting divergent PodTemplate %q: %v", ptName, err)
+				return c.handleError(ctx, wl, ac, existing, msg, err)
+			}
+			if err := c.client.Create(ctx, desired); err != nil {
+				msg := fmt.Sprintf("Error recreating PodTemplate %q: %v", ptName, err)
+				return c.handleError(ctx, wl, ac, desired, msg, err)
+			}
+			log.V(3).Info("Replaced divergent PodTemplate", "podTemplate", klog.KObj(desired))
+		} else {
+			log.V(3).Info("PodTemplate differs but EnforceProvisioningPodTemplateContents is disabled; reusing existing", "podTemplate", klog.KObj(existing))
+		}
+	}
+	return nil
+}
+
+func podTemplateMatches(existing, desired *corev1.PodTemplate, wl *kueue.Workload) bool {
+	return equalityutil.CompareProvisioningPodTemplates(existing, desired) &&
+		(metav1.GetControllerOf(existing) == nil || metav1.IsControlledBy(existing, wl))
+}
+
 func (c *Controller) handleError(ctx context.Context, wl *kueue.Workload, ac *kueue.AdmissionCheckState, obj client.Object, msg string, err error) error {
 	if apierrors.IsAlreadyExists(err) && c.isMissingInCache(ctx, obj) {
 		// The object exists on the API server but not yet in the cache, so an earlier reconcile
@@ -460,7 +494,7 @@ func (c *Controller) handleError(ctx context.Context, wl *kueue.Workload, ac *ku
 		// describes: it stays on the admission check until another update replaces it, and every
 		// event built from that check appends it, up to the one reporting why a Workload was
 		// deactivated. Report nothing and leave the error to the caller.
-		ctrl.LoggerFrom(ctx).V(2).Info("Object already exists but is not in the cache yet, not recording the error", "reason", msg)
+		ctrl.LoggerFrom(ctx).V(3).Info("Object already exists but is not in the cache yet, not recording the error", "reason", msg)
 		return err
 	}
 	c.record.Eventf(wl, nil, corev1.EventTypeWarning, "FailedCreate", "FailedCreate", api.TruncateEventMessage(msg))
@@ -674,7 +708,7 @@ func hasManagedResources(wl *kueue.Workload, prc *kueue.ProvisioningRequestConfi
 	managedResources := sets.New(prc.Spec.ManagedResources...)
 	for i := range wl.Spec.PodSets {
 		ps := &wl.Spec.PodSets[i]
-		if ps.Count <= 0 || (managedResources.Len() > 0 && !podUses(&ps.Template.Spec, managedResources)) {
+		if ps.Count <= 0 || (managedResources.Len() > 0 && !admissioncheck.PodUsesResources(&ps.Template.Spec, managedResources)) {
 			continue
 		}
 		psa, found := assignments[ps.Name]
@@ -693,39 +727,11 @@ func requiredPodSets(podSets []kueue.PodSet, resources []corev1.ResourceName) []
 	users := make([]kueue.PodSetReference, 0, len(podSets))
 	for i := range podSets {
 		ps := &podSets[i]
-		if ps.Count > 0 && (len(resources) == 0 || podUses(&ps.Template.Spec, resourcesSet)) {
+		if ps.Count > 0 && (len(resources) == 0 || admissioncheck.PodUsesResources(&ps.Template.Spec, resourcesSet)) {
 			users = append(users, ps.Name)
 		}
 	}
 	return users
-}
-
-func podUses(pod *corev1.PodSpec, resourceSet sets.Set[corev1.ResourceName]) bool {
-	for i := range pod.InitContainers {
-		if containerUses(&pod.InitContainers[i], resourceSet) {
-			return true
-		}
-	}
-	for i := range pod.Containers {
-		if containerUses(&pod.Containers[i], resourceSet) {
-			return true
-		}
-	}
-	return false
-}
-
-func containerUses(cont *corev1.Container, resourceSet sets.Set[corev1.ResourceName]) bool {
-	for r := range cont.Resources.Requests {
-		if resourceSet.Has(r) {
-			return true
-		}
-	}
-	for r := range cont.Resources.Limits {
-		if resourceSet.Has(r) {
-			return true
-		}
-	}
-	return false
 }
 
 // updateCheckMessage sets the message of the check, reporting whether it changed. An empty message
@@ -794,12 +800,12 @@ func (c *Controller) syncCheckStates(
 				pr := activeOrLastPRForChecks[check]
 				if pr == nil {
 					// Returning would drop what the other checks stage in this patch.
-					log.V(4).Info("Skipping admission check without a ProvisioningRequest", "wl", klog.KObj(wl), "check", check)
+					log.V(4).Info("Skipping admission check without a ProvisioningRequest", "admissionCheck", klog.KRef("", string(check)))
 					continue
 				}
-				log.V(3).Info("Synchronizing admission check state based on provisioning request", "wl", klog.KObj(wl),
-					"check", check,
-					"prName", pr.Name,
+				log.V(4).Info("Synchronizing admission check state based on provisioning request",
+					"admissionCheck", klog.KRef("", string(check)),
+					"provisioningRequest", klog.KObj(pr),
 					"failed", isFailed(pr),
 					"provisioned", isProvisioned(pr),
 					"accepted", isAccepted(pr),
@@ -911,7 +917,8 @@ func podSetUpdates(log logr.Logger, wl *kueue.Workload, pr *autoscaling.Provisio
 			for _, nodeSelector := range psUpdate.NodeSelector {
 				value, ok := pr.Status.ProvisioningClassDetails[nodeSelector.ValueFromProvisioningClassDetail]
 				if !ok {
-					log.Info("skipping detail not found in the ProvisioningClassDetails", "detail", nodeSelector.ValueFromProvisioningClassDetail)
+					log.V(1).Info("Skipping node selector because its detail is missing from the ProvisioningClassDetails",
+						"provisioningRequest", klog.KObj(pr), "detail", nodeSelector.ValueFromProvisioningClassDetail)
 					continue
 				}
 				podSetUpdate.NodeSelector[nodeSelector.Key] = string(value)
@@ -936,7 +943,7 @@ func (a *acHandler) Create(ctx context.Context, event event.CreateEvent, q workq
 	if ac.Spec.ControllerName == kueue.ProvisioningRequestControllerName {
 		err := a.reconcileWorkloadsUsing(ctx, ac.Name, q)
 		if err != nil {
-			ctrl.LoggerFrom(ctx).V(5).Error(err, "Failure on create event", "admissionCheck", klog.KObj(ac))
+			ctrl.LoggerFrom(ctx).Error(err, "Failed to queue Workloads for AdmissionCheck create event", "admissionCheck", klog.KObj(ac))
 		}
 	}
 }
@@ -951,7 +958,7 @@ func (a *acHandler) Update(ctx context.Context, event event.UpdateEvent, q workq
 	if oldAc.Spec.ControllerName == kueue.ProvisioningRequestControllerName || newAc.Spec.ControllerName == kueue.ProvisioningRequestControllerName {
 		err := a.reconcileWorkloadsUsing(ctx, oldAc.Name, q)
 		if err != nil {
-			ctrl.LoggerFrom(ctx).V(5).Error(err, "Failure on update event", "admissionCheck", klog.KObj(oldAc))
+			ctrl.LoggerFrom(ctx).Error(err, "Failed to queue Workloads for AdmissionCheck update event", "admissionCheck", klog.KObj(oldAc))
 		}
 	}
 }
@@ -965,7 +972,7 @@ func (a *acHandler) Delete(ctx context.Context, event event.DeleteEvent, q workq
 	if ac.Spec.ControllerName == kueue.ProvisioningRequestControllerName {
 		err := a.reconcileWorkloadsUsing(ctx, ac.Name, q)
 		if err != nil {
-			ctrl.LoggerFrom(ctx).V(5).Error(err, "Failure on delete event", "admissionCheck", klog.KObj(ac))
+			ctrl.LoggerFrom(ctx).Error(err, "Failed to queue Workloads for AdmissionCheck delete event", "admissionCheck", klog.KObj(ac))
 		}
 	}
 }
@@ -1006,7 +1013,7 @@ func (p *prcHandler) Create(ctx context.Context, event event.CreateEvent, q work
 	}
 	err := p.reconcileWorkloadsUsing(ctx, prc.Name, q)
 	if err != nil {
-		ctrl.LoggerFrom(ctx).V(5).Error(err, "Failure on create event", "provisioningRequestConfig", klog.KObj(prc))
+		ctrl.LoggerFrom(ctx).Error(err, "Failed to queue Workloads for ProvisioningRequestConfig create event", "provisioningRequestConfig", klog.KObj(prc))
 	}
 }
 
@@ -1021,7 +1028,7 @@ func (p *prcHandler) Update(ctx context.Context, event event.UpdateEvent, q work
 		!slices.CmpNoOrder(oldPRC.Spec.ManagedResources, newPRC.Spec.ManagedResources) {
 		err := p.reconcileWorkloadsUsing(ctx, oldPRC.Name, q)
 		if err != nil {
-			ctrl.LoggerFrom(ctx).V(5).Error(err, "Failure on update event", "provisioningRequestConfig", klog.KObj(oldPRC))
+			ctrl.LoggerFrom(ctx).Error(err, "Failed to queue Workloads for ProvisioningRequestConfig update event", "provisioningRequestConfig", klog.KObj(oldPRC))
 		}
 	}
 }
@@ -1033,7 +1040,7 @@ func (p *prcHandler) Delete(ctx context.Context, event event.DeleteEvent, q work
 	}
 	err := p.reconcileWorkloadsUsing(ctx, prc.Name, q)
 	if err != nil {
-		ctrl.LoggerFrom(ctx).V(5).Error(err, "Failure on delete event", "provisioningRequestConfig", klog.KObj(prc))
+		ctrl.LoggerFrom(ctx).Error(err, "Failed to queue Workloads for ProvisioningRequestConfig delete event", "provisioningRequestConfig", klog.KObj(prc))
 	}
 }
 
@@ -1213,7 +1220,7 @@ func requestedPodSets(
 
 		count := ptr.Deref(psa.Count, ps.Count)
 		if count <= 0 {
-			log.V(4).Info("Skipping non-positive PodSet", "workload", klog.KObj(wl), "podSet", psName, "count", count)
+			log.V(4).Info("Skipping non-positive PodSet", "podSet", psName, "count", count)
 			continue
 		}
 		// Elastic scale-up: only request the increment beyond the latest
@@ -1290,13 +1297,16 @@ func arePodTemplatesSimilar(template1, template2 *corev1.PodTemplateSpec) bool {
 		equality.Semantic.DeepEqual(template1.Spec.ResourceClaims, template2.Spec.ResourceClaims)
 }
 
-// areContainersEqual compares the resource requests of containers between two lists of PodSet containers.
+// areContainersEqual reports whether the containers at each position have the same requests,
+// both as written and with missing requests taken from the limits, as the Pods get them.
 func areContainersEqual(ps1Containers []corev1.Container, ps2Containers []corev1.Container) bool {
 	if len(ps1Containers) != len(ps2Containers) {
 		return false
 	}
 	for i := range ps1Containers {
-		if !equality.Semantic.DeepEqual(ps1Containers[i].Resources.Requests, ps2Containers[i].Resources.Requests) {
+		res1, res2 := &ps1Containers[i].Resources, &ps2Containers[i].Resources
+		if !equality.Semantic.DeepEqual(res1.Requests, res2.Requests) ||
+			!equality.Semantic.DeepEqual(utilresource.MergeResourceListKeepFirst(res1.Requests, res1.Limits), utilresource.MergeResourceListKeepFirst(res2.Requests, res2.Limits)) {
 			return false
 		}
 	}
