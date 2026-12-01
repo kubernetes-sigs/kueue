@@ -44,7 +44,6 @@ import (
 	"sigs.k8s.io/kueue/pkg/controller/core/indexer"
 	"sigs.k8s.io/kueue/pkg/features"
 	kueuemetrics "sigs.k8s.io/kueue/pkg/metrics"
-	"sigs.k8s.io/kueue/pkg/resources"
 	preemptexpectations "sigs.k8s.io/kueue/pkg/scheduler/preemption/expectations"
 	utilqueue "sigs.k8s.io/kueue/pkg/util/queue"
 	utiltesting "sigs.k8s.io/kueue/pkg/util/testing"
@@ -160,7 +159,7 @@ func TestLocalQueueReconcile(t *testing.T) {
 				}).
 				Obj(),
 			initialConsumedResources: queueafs.UsageLedgerEntry{
-				Resources: resources.FromResourceList(corev1.ResourceList{
+				Resources: queueafs.UsageFromResourceList(corev1.ResourceList{
 					corev1.ResourceCPU: resource.MustParse("8"),
 				}),
 				LastUpdate:      clock.Now().Add(-5 * time.Minute),
@@ -199,7 +198,7 @@ func TestLocalQueueReconcile(t *testing.T) {
 					}).
 				Obj(),
 			wantConsumedResources: &queueafs.UsageLedgerEntry{
-				Resources: resources.FromResourceList(corev1.ResourceList{
+				Resources: queueafs.UsageFromResourceList(corev1.ResourceList{
 					corev1.ResourceCPU: resource.MustParse("6"),
 				}),
 				LastUpdate:      clock.Now(),
@@ -305,7 +304,7 @@ func TestLocalQueueReconcile(t *testing.T) {
 				}).
 				Obj(),
 			initialConsumedResources: queueafs.UsageLedgerEntry{
-				Resources: resources.FromResourceList(corev1.ResourceList{
+				Resources: queueafs.UsageFromResourceList(corev1.ResourceList{
 					corev1.ResourceCPU: resource.MustParse("8"),
 				}),
 				LastUpdate:      now.Add(-5 * time.Minute),
@@ -343,7 +342,7 @@ func TestLocalQueueReconcile(t *testing.T) {
 				}).
 				Obj(),
 			initialConsumedResources: queueafs.UsageLedgerEntry{
-				Resources: resources.FromResourceList(corev1.ResourceList{
+				Resources: queueafs.UsageFromResourceList(corev1.ResourceList{
 					corev1.ResourceCPU: resource.MustParse("8"),
 				}),
 				// A concurrent settlement stamped a LastUpdate later than now.
@@ -372,7 +371,7 @@ func TestLocalQueueReconcile(t *testing.T) {
 					}).
 				Obj(),
 			wantConsumedResources: &queueafs.UsageLedgerEntry{
-				Resources: resources.FromResourceList(corev1.ResourceList{
+				Resources: queueafs.UsageFromResourceList(corev1.ResourceList{
 					corev1.ResourceCPU: resource.MustParse("8"),
 				}),
 				// Monotonic: the stored timestamp keeps the later value.
@@ -400,7 +399,7 @@ func TestLocalQueueReconcile(t *testing.T) {
 				}).
 				Obj(),
 			initialConsumedResources: queueafs.UsageLedgerEntry{
-				Resources: resources.FromResourceList(corev1.ResourceList{
+				Resources: queueafs.UsageFromResourceList(corev1.ResourceList{
 					corev1.ResourceCPU: resource.MustParse("8"),
 				}),
 				LastUpdate:      clock.Now().Add(-5 * time.Minute),
@@ -448,7 +447,7 @@ func TestLocalQueueReconcile(t *testing.T) {
 				}).
 				Obj(),
 			initialConsumedResources: queueafs.UsageLedgerEntry{
-				Resources: resources.FromResourceList(corev1.ResourceList{
+				Resources: queueafs.UsageFromResourceList(corev1.ResourceList{
 					corev1.ResourceCPU: resource.MustParse("8"),
 					resourceGPU:        resource.MustParse("16"),
 				}),
@@ -510,7 +509,7 @@ func TestLocalQueueReconcile(t *testing.T) {
 				}).
 				Obj(),
 			initialConsumedResources: queueafs.UsageLedgerEntry{
-				Resources: resources.FromResourceList(corev1.ResourceList{
+				Resources: queueafs.UsageFromResourceList(corev1.ResourceList{
 					corev1.ResourceCPU: resource.MustParse("8"),
 				}),
 				LastUpdate:      clock.Now().Add(-5 * time.Minute),
@@ -558,7 +557,7 @@ func TestLocalQueueReconcile(t *testing.T) {
 				}).
 				Obj(),
 			initialConsumedResources: queueafs.UsageLedgerEntry{
-				Resources: resources.FromResourceList(corev1.ResourceList{
+				Resources: queueafs.UsageFromResourceList(corev1.ResourceList{
 					corev1.ResourceCPU: resource.MustParse("8"),
 				}),
 				LastUpdate:      clock.Now().Add(-5 * time.Minute),
@@ -596,7 +595,7 @@ func TestLocalQueueReconcile(t *testing.T) {
 				}).
 				Obj(),
 			initialConsumedResources: queueafs.UsageLedgerEntry{
-				Resources: resources.FromResourceList(corev1.ResourceList{
+				Resources: queueafs.UsageFromResourceList(corev1.ResourceList{
 					resourceGPU: resource.MustParse("8"),
 				}),
 				LastUpdate:      clock.Now().Add(-5 * time.Minute),
@@ -644,7 +643,7 @@ func TestLocalQueueReconcile(t *testing.T) {
 				}).
 				Obj(),
 			initialConsumedResources: queueafs.UsageLedgerEntry{
-				Resources: resources.FromResourceList(corev1.ResourceList{
+				Resources: queueafs.UsageFromResourceList(corev1.ResourceList{
 					resourceGPU: resource.MustParse("8"),
 				}),
 				LastUpdate:      clock.Now().Add(-5 * time.Minute),
@@ -696,7 +695,7 @@ func TestLocalQueueReconcile(t *testing.T) {
 					}).
 				Obj(),
 			initialConsumedResources: queueafs.UsageLedgerEntry{
-				Resources: resources.FromResourceList(corev1.ResourceList{
+				Resources: queueafs.UsageFromResourceList(corev1.ResourceList{
 					corev1.ResourceCPU: resource.MustParse("8"),
 				}),
 				LastUpdate:      clock.Now().Add(-4 * time.Minute),
@@ -878,7 +877,7 @@ func TestLocalQueueReconcile(t *testing.T) {
 					}).
 				Obj(),
 			initialConsumedResources: queueafs.UsageLedgerEntry{
-				Resources: resources.FromResourceList(corev1.ResourceList{
+				Resources: queueafs.UsageFromResourceList(corev1.ResourceList{
 					corev1.ResourceCPU: resource.MustParse("2"),
 				}),
 				LastUpdate:      clock.Now().Add(-5 * time.Minute),
@@ -911,7 +910,7 @@ func TestLocalQueueReconcile(t *testing.T) {
 					}).
 				Obj(),
 			wantConsumedResources: &queueafs.UsageLedgerEntry{
-				Resources: resources.FromResourceList(corev1.ResourceList{
+				Resources: queueafs.UsageFromResourceList(corev1.ResourceList{
 					corev1.ResourceCPU: resource.MustParse("7"),
 				}),
 				LastUpdate:      clock.Now(),
@@ -946,7 +945,7 @@ func TestLocalQueueReconcile(t *testing.T) {
 					}).
 				Obj(),
 			initialConsumedResources: queueafs.UsageLedgerEntry{
-				Resources: resources.FromResourceList(corev1.ResourceList{
+				Resources: queueafs.UsageFromResourceList(corev1.ResourceList{
 					corev1.ResourceCPU: resource.MustParse("2"),
 				}),
 				LastUpdate:      clock.Now().Add(-5 * time.Minute),
@@ -979,7 +978,7 @@ func TestLocalQueueReconcile(t *testing.T) {
 					}).
 				Obj(),
 			wantConsumedResources: &queueafs.UsageLedgerEntry{
-				Resources: resources.FromResourceList(corev1.ResourceList{
+				Resources: queueafs.UsageFromResourceList(corev1.ResourceList{
 					corev1.ResourceCPU: resource.MustParse("3"),
 				}),
 				LastUpdate:      clock.Now(),
@@ -1002,7 +1001,7 @@ func TestLocalQueueReconcile(t *testing.T) {
 				}).
 				Obj(),
 			initialConsumedResources: queueafs.UsageLedgerEntry{
-				Resources: resources.FromResourceList(corev1.ResourceList{
+				Resources: queueafs.UsageFromResourceList(corev1.ResourceList{
 					corev1.ResourceCPU: resource.MustParse("500m"),
 				}),
 				// 1s ago: within the 5s sampling interval, so reconcile should skip.
@@ -1069,7 +1068,7 @@ func TestLocalQueueReconcile(t *testing.T) {
 			if tc.pendingEntryPenalty != nil {
 				// A pending entry penalty bypasses the sampling-interval guard so
 				// the tick runs even when the cached LastUpdate is not yet stale.
-				qManager.AfsUsageLedger.PushPenalty(utilqueue.Key(tc.localQueue), pendingWlKey, resources.FromResourceList(tc.pendingEntryPenalty), clock.Now())
+				qManager.AfsUsageLedger.PushPenalty(utilqueue.Key(tc.localQueue), pendingWlKey, queueafs.UsageFromResourceList(tc.pendingEntryPenalty), clock.Now())
 			}
 			reconciler := NewLocalQueueReconciler(cl, qManager, cqCache,
 				WithClock(clock),
@@ -1191,7 +1190,7 @@ func TestLocalQueueReconcileReportsAdmissionFairSharingUsageMetric(t *testing.T)
 		corev1.ResourceCPU: resource.MustParse("8"),
 		resourceGPU:        resource.MustParse("4"),
 	}, now.Add(-5*time.Minute))
-	qManager.AfsUsageLedger.PushPenalty(lqKey, pendingWlKey, resources.FromResourceList(corev1.ResourceList{
+	qManager.AfsUsageLedger.PushPenalty(lqKey, pendingWlKey, queueafs.UsageFromResourceList(corev1.ResourceList{
 		corev1.ResourceCPU: resource.MustParse("1"),
 		resourceGPU:        resource.MustParse("1"),
 	}), now)

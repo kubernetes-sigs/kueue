@@ -24,7 +24,6 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
 
-	"sigs.k8s.io/kueue/pkg/resources"
 	utilqueue "sigs.k8s.io/kueue/pkg/util/queue"
 )
 
@@ -33,8 +32,8 @@ func TestUpdate(t *testing.T) {
 	settleTime := time.Now()
 	seedTime := settleTime.Add(time.Millisecond)
 
-	seeded := resources.FromResourceList(corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("8")})
-	settled := resources.FromResourceList(corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("2")})
+	seeded := UsageFromResourceList(corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("8")})
+	settled := UsageFromResourceList(corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("2")})
 
 	seedFn := func(entry UsageLedgerEntry, found bool) UsageLedgerEntry {
 		if !found {
@@ -93,15 +92,15 @@ func TestUpdate(t *testing.T) {
 // readers would count penalties no record backs.
 func TestEntryPenaltyAggregateMatchesRecords(t *testing.T) {
 	entry := UsageLedgerEntry{}
-	entry = entry.withPenalty("ns/wl1", resources.FromResourceList(corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("2")}))
-	entry = entry.withPenalty("ns/wl2", resources.FromResourceList(corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("3")}))
-	entry = entry.withPenalty("ns/wl1", resources.FromResourceList(corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("4")}))
+	entry = entry.withPenalty("ns/wl1", UsageFromResourceList(corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("2")}))
+	entry = entry.withPenalty("ns/wl2", UsageFromResourceList(corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("3")}))
+	entry = entry.withPenalty("ns/wl1", UsageFromResourceList(corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("4")}))
 	entry, removed := entry.WithoutPenalty("ns/wl2")
 
 	if got := removed.AsResourceList()[corev1.ResourceCPU]; got.MilliValue() != 3_000 {
 		t.Errorf("WithoutPenalty() removed %dm CPU, want 3000m", got.MilliValue())
 	}
-	var sum resources.Resources
+	var sum Usage
 	for _, p := range entry.penaltyRecords {
 		sum = sum.Add(p)
 	}
@@ -120,14 +119,14 @@ func TestEntryPenaltyAggregateMatchesRecords(t *testing.T) {
 func TestEntryPenaltyHelpersDoNotMutateSharedMaps(t *testing.T) {
 	lqKey := utilqueue.NewLocalQueueReference("default", "lq")
 	ledger := NewAfsUsageLedger()
-	ledger.PushPenalty(lqKey, "ns/wl1", resources.FromResourceList(corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("2")}), time.Now())
+	ledger.PushPenalty(lqKey, "ns/wl1", UsageFromResourceList(corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("2")}), time.Now())
 
 	snapshot, found := ledger.Get(lqKey)
 	if !found {
 		t.Fatal("expected the push to create an entry")
 	}
 
-	ledger.PushPenalty(lqKey, "ns/wl2", resources.FromResourceList(corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("3")}), time.Now())
+	ledger.PushPenalty(lqKey, "ns/wl2", UsageFromResourceList(corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("3")}), time.Now())
 	ledger.SubPenalty(lqKey, "ns/wl1")
 
 	if got := snapshot.PendingPenalty().AsResourceList()[corev1.ResourceCPU]; got.MilliValue() != 2_000 {

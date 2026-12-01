@@ -800,7 +800,7 @@ func buildSnapshotSort(
 			if _, exists := usageCache[lqKey]; exists {
 				continue
 			}
-			var consumed, penalty resources.Resources
+			var consumed, penalty queueafs.Usage
 			if afsUsageLedger != nil {
 				if entry, found := afsUsageLedger.Get(lqKey); found {
 					consumed = entry.Resources

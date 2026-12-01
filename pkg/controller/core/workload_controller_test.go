@@ -4042,7 +4042,7 @@ func TestUpdateAfsConsumedUsage(t *testing.T) {
 		},
 		"folds into an existing entry and preserves StatusAccounted": {
 			initialEntry: &queueafs.UsageLedgerEntry{
-				Resources:       resources.FromResourceList(corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("8")}),
+				Resources:       queueafs.UsageFromResourceList(corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("8")}),
 				LastUpdate:      now,
 				StatusAccounted: true,
 			},
@@ -4056,7 +4056,7 @@ func TestUpdateAfsConsumedUsage(t *testing.T) {
 			// instead of the negative-elapsed path inflating it. The stored
 			// timestamp stays monotonic at the later value rather than rewinding.
 			initialEntry: &queueafs.UsageLedgerEntry{
-				Resources:       resources.FromResourceList(corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("8")}),
+				Resources:       queueafs.UsageFromResourceList(corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("8")}),
 				LastUpdate:      now.Add(5 * time.Minute),
 				StatusAccounted: true,
 			},
@@ -4100,7 +4100,7 @@ func TestUpdateAfsConsumedUsage(t *testing.T) {
 			// push the scheduler would have done at assume time: half of the 4 CPU
 			// request under halfLifeTime == samplingInterval.
 			qManager.AfsUsageLedger.PushPenalty(lqKey, queueafs.WorkloadReference(workload.Key(wl)),
-				resources.FromResourceList(corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("2")}), now)
+				queueafs.UsageFromResourceList(corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("2")}), now)
 
 			reconciler.updateAfsConsumedUsage(log, wl)
 
@@ -4244,7 +4244,7 @@ func TestDeleteSubtractsPendingAfsEntryPenalty(t *testing.T) {
 		Obj()
 	lqKey := utilqueue.KeyFromWorkload(wl)
 	qManager.AfsUsageLedger.PushPenalty(lqKey, queueafs.WorkloadReference(workload.Key(wl)),
-		resources.FromResourceList(corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("2")}), now)
+		queueafs.UsageFromResourceList(corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("2")}), now)
 
 	reconciler.handleDelete(t.Context(), event.TypedDeleteEvent[*kueue.Workload]{Object: wl})
 
@@ -4310,7 +4310,7 @@ func TestUpdateDropsUnsettleableAfsEntryPenalty(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			qManager, reconciler, _, _ := setupAfsPenaltyTest(t, now)
 			qManager.AfsUsageLedger.PushPenalty("ns/lq", queueafs.WorkloadReference(workload.Key(tc.oldWl)),
-				resources.FromResourceList(corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("2")}), now)
+				queueafs.UsageFromResourceList(corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("2")}), now)
 
 			reconciler.handleUpdate(t.Context(), event.TypedUpdateEvent[*kueue.Workload]{
 				ObjectOld: tc.oldWl.DeepCopy(),
@@ -4345,7 +4345,7 @@ func TestRepeatedAfsSettlementFoldsPenaltyOnce(t *testing.T) {
 		Obj()
 	lqKey := utilqueue.KeyFromWorkload(wl)
 	qManager.AfsUsageLedger.PushPenalty(lqKey, queueafs.WorkloadReference(workload.Key(wl)),
-		resources.FromResourceList(corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("2")}), now)
+		queueafs.UsageFromResourceList(corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("2")}), now)
 
 	reconciler.updateAfsConsumedUsage(log, wl)
 	reconciler.updateAfsConsumedUsage(log, wl)
