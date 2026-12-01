@@ -68,8 +68,6 @@ import (
 	"sigs.k8s.io/kueue/pkg/util/wait"
 	"sigs.k8s.io/kueue/pkg/workload"
 	"sigs.k8s.io/kueue/pkg/workload/concurrentadmission"
-	workloadevict "sigs.k8s.io/kueue/pkg/workload/evict"
-	workloadfinish "sigs.k8s.io/kueue/pkg/workload/finish"
 	workloadpatching "sigs.k8s.io/kueue/pkg/workload/patching"
 	"sigs.k8s.io/kueue/pkg/workloadslicing"
 )
@@ -79,7 +77,8 @@ const (
 )
 
 var (
-	realClock = clock.RealClock{}
+	realClock                  = clock.RealClock{}
+	plannersWithDevicesSupport = sets.New(kueue.KueueNative, kueue.KubeSchedulerShallowIntegration)
 )
 
 type Scheduler struct {
@@ -751,7 +750,7 @@ func inFlightEvictionVictims(snapshot *schdcache.Snapshot) []*workload.Info {
 	for _, cq := range snapshot.ClusterQueues() {
 		for _, w := range cq.Workloads {
 			usage := w.Usage()
-			if workloadevict.IsEvicted(w.Obj) && (len(usage.Quota.Assigned) > 0 || len(usage.TAS) > 0) {
+			if workload.IsEvicted(w.Obj) && (len(usage.Quota.Assigned) > 0 || len(usage.TAS) > 0) {
 				victims = append(victims, w)
 			}
 		}
@@ -784,16 +783,16 @@ func (s *Scheduler) issueMigration(ctx context.Context, log logr.Logger, e *entr
 	e.FlavorScanState = nil
 	e.requeueReason = qcache.RequeueReasonPendingMigration
 	e.inadmissibleMsg += ". Pending the migration of 1 workload(s)"
-	if workloadevict.IsEvicted(migrationVictim.Obj) {
+	if workload.IsEvicted(migrationVictim.Obj) {
 		log.V(4).Info("Migration ongoing", "targetWorkload", klog.KObj(migrationVictim.Obj), "evictorWorkload", klog.KObj(e.Obj))
 		return
 	}
 	log.V(4).Info("Migrating to more favorable resource flavor", "targetWorkload", klog.KObj(migrationVictim.Obj), "evictorWorkload", klog.KObj(e.Obj))
 	wlCopy := migrationVictim.Obj.DeepCopy()
 	message := fmt.Sprintf("Evicted to accommodate a workload (UID: %s) due to migration to more favorable resource flavor", e.Obj.UID)
-	err := workloadevict.Evict(
+	err := workload.Evict(
 		ctx, s.client, s.recorder, wlCopy, kueue.WorkloadEvictedByFlavorMigration, message, "", s.clock, s.cache.RecordLocalQueueMetricsForWorkload, s.roleTracker, s.customLabels,
-		workloadevict.WithLooseOnApply(), workloadevict.WithRetryOnConflict(),
+		workload.WithEvictLooseOnApply(), workload.WithEvictRetryOnConflict(),
 	)
 	if err != nil {
 		log.Error(err, "Failed to evict workload for migration")
@@ -1199,9 +1198,9 @@ func (s *Scheduler) evictWorkloadAfterFailedTASReplacement(ctx context.Context, 
 	unhealthyNodesCsv := strings.Join(unhealthyNodes, ",")
 	log.V(4).Info("Evicting workload after failed try to find a node replacement; TASFailedNodeReplacementFailFast enabled", "unhealthyNodes", unhealthyNodes)
 	msg := fmt.Sprintf("Workload was evicted as there was no replacement for unhealthy node(s): %s", unhealthyNodesCsv)
-	if err := workloadevict.Evict(
+	if err := workload.Evict(
 		ctx, s.client, s.recorder, wl, kueue.WorkloadEvictedDueToNodeFailures, msg, "", s.clock, s.cache.RecordLocalQueueMetricsForWorkload, s.roleTracker, s.customLabels,
-		workloadevict.WithLooseOnApply(), workloadevict.WithRetryOnConflict(),
+		workload.WithEvictLooseOnApply(), workload.WithEvictRetryOnConflict(),
 	); err != nil {
 		return fmt.Errorf("failed to evict workload after failed try to find a replacement for unhealthy nodes: %s, %w", unhealthyNodesCsv, err)
 	}
@@ -1604,13 +1603,13 @@ func (s *Scheduler) recordWorkloadAdmissionEvents(log logr.Logger, newWorkload, 
 //  5. The function reports metrics for the aggregation of workload slices for the old queue.
 func (s *Scheduler) replaceWorkloadSlice(ctx context.Context, oldQueue kueue.ClusterQueueReference, newSlice, oldSlice *kueue.Workload) error {
 	log := ctrl.LoggerFrom(ctx)
-	if workloadfinish.IsFinished(oldSlice) {
+	if workload.IsFinished(oldSlice) {
 		log.V(3).Info("Workload slice already finished", "previousWorkloadSlice", klog.KObj(oldSlice), "workloadSlice", klog.KObj(newSlice))
 		return nil
 	}
 	reason := kueue.WorkloadSliceReplaced
 	message := fmt.Sprintf("Replaced to accommodate a workload (UID: %s, JobUID: %s) due to workload slice aggregation", newSlice.UID, newSlice.Labels[controllerconstants.JobUIDLabel])
-	if err := workloadfinish.Finish(ctx, s.client, oldSlice, reason, message, s.clock); err != nil {
+	if err := workload.Finish(ctx, s.client, oldSlice, reason, message, s.clock); err != nil {
 		return fmt.Errorf("failed to replace workload slice: %w", err)
 	}
 
@@ -1953,7 +1952,7 @@ func (e *entry) takeDevices(ctx context.Context, log logr.Logger, snapshot *schd
 // deviceAssignments returns the entry's assignment for the device check, or nil when the
 // check does not apply because another assignment planner places without it.
 func (e *entry) deviceAssignments(log logr.Logger, snapshot *schdcache.Snapshot, cq *schdcache.ClusterQueueSnapshot) []kueue.PodSetAssignment {
-	if cq.AssignmentPlanner != kueue.KueueNative || !snapshot.UsesDevices(e.Obj) {
+	if !plannersWithDevicesSupport.Has(cq.AssignmentPlanner) || !snapshot.UsesDevices(e.Obj) {
 		return nil
 	}
 	return e.assignment.ToAPI(log, e.Obj)

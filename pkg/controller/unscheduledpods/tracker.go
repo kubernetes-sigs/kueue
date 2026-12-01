@@ -49,8 +49,6 @@ import (
 	"sigs.k8s.io/kueue/pkg/util/waitforpodsready"
 	"sigs.k8s.io/kueue/pkg/workload"
 	"sigs.k8s.io/kueue/pkg/workload/concurrentadmission"
-	workloadevict "sigs.k8s.io/kueue/pkg/workload/evict"
-	workloadfinish "sigs.k8s.io/kueue/pkg/workload/finish"
 	workloadpatching "sigs.k8s.io/kueue/pkg/workload/patching"
 	"sigs.k8s.io/kueue/pkg/workloadslicing"
 )
@@ -114,7 +112,7 @@ func (t *Tracker) Reconcile(ctx context.Context, req reconcile.Request) (reconci
 	if err != nil || wl == nil {
 		return reconcile.Result{}, err
 	}
-	if workloadfinish.IsFinished(wl) || (features.Enabled(features.ConcurrentAdmission) && concurrentadmission.IsVariant(wl)) {
+	if workload.IsFinished(wl) || (features.Enabled(features.ConcurrentAdmission) && concurrentadmission.IsVariant(wl)) {
 		return reconcile.Result{}, nil
 	}
 	if !workload.IsAdmitted(wl) && apimeta.IsStatusConditionTrue(wl.Status.Conditions, kueue.WorkloadPodsScheduled) {
@@ -229,7 +227,7 @@ func shouldTrack(wl *kueue.Workload) bool {
 	if features.Enabled(features.ConcurrentAdmission) && concurrentadmission.IsVariant(wl) {
 		return false
 	}
-	return wl.Status.Admission != nil && workload.IsAdmitted(wl) && !workloadfinish.IsFinished(wl) && !workloadevict.IsEvicted(wl)
+	return wl.Status.Admission != nil && workload.IsAdmitted(wl) && !workload.IsFinished(wl) && !workload.IsEvicted(wl)
 }
 
 func (t *Tracker) Create(e event.TypedCreateEvent[*kueue.Workload]) bool {

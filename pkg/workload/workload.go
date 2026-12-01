@@ -64,8 +64,6 @@ import (
 	utilslices "sigs.k8s.io/kueue/pkg/util/slices"
 	"sigs.k8s.io/kueue/pkg/util/tas"
 	"sigs.k8s.io/kueue/pkg/util/wait"
-	workloadevict "sigs.k8s.io/kueue/pkg/workload/evict"
-	workloadfinish "sigs.k8s.io/kueue/pkg/workload/finish"
 	workloadpatching "sigs.k8s.io/kueue/pkg/workload/patching"
 )
 
@@ -84,7 +82,6 @@ var Semantic = conversion.EqualitiesOrDie(resources.Equal)
 // Reference is the full reference to Workload formed as <namespace>/< kueue.WorkloadName >.
 type Reference string
 
-// EquivalenceHash represents a scheduling equivalence class key used to track
 // EquivalenceHash is a hash of a workload's scheduling-relevant shape.
 // Workloads with the same hash have identical scheduling properties
 // and will receive the same FlavorAssigner result given the same cluster state.
@@ -95,7 +92,7 @@ func NewReference(namespace, name string) Reference {
 }
 
 func Status(w *kueue.Workload) string {
-	if workloadfinish.IsFinished(w) {
+	if IsFinished(w) {
 		return StatusFinished
 	}
 	if IsAdmitted(w) {
@@ -317,12 +314,12 @@ func NewInfo(log logr.Logger, w *kueue.Workload, opts ...InfoOption) *Info {
 // i.Obj and i.TotalRequests, using the provided contextual logger. Called
 // internally by Update.
 func (i *Info) updateDerivedFields(log logr.Logger, skipSchedulingHash bool) {
+	i.TopologySpreading = computeTopologySpreading(log, i.Obj)
 	if skipSchedulingHash {
 		i.SchedulingHash = ""
 	} else {
-		i.SchedulingHash = computeSchedulingHash(log, i.Obj, i.TotalRequests, i.EffectivePodSpecs)
+		i.SchedulingHash = computeSchedulingHash(log, i.Obj, i.TotalRequests, i.EffectivePodSpecs, i.TopologySpreading)
 	}
-	i.TopologySpreading = computeTopologySpreading(log, i.Obj)
 }
 
 // Update refreshes the object reference, rebuilds TotalRequests, and
@@ -419,8 +416,8 @@ func (i *Info) rebuildTotalRequests(options *InfoOptions) {
 // computeSchedulingHash returns a deterministic hash of the workload's
 // scheduling-relevant shape: effective workload priority, pod spec (via
 // SpecShape), effective count, total and per-Pod requests, minCount,
-// topologyRequest, and the raw topology-spreading annotation per PodSet.
-func computeSchedulingHash(log logr.Logger, wl *kueue.Workload, totalRequests []PodSetResources, specs []corev1.PodSpec) EquivalenceHash {
+// topologyRequest, and the topology-spreading rules and their effective scope.
+func computeSchedulingHash(log logr.Logger, wl *kueue.Workload, totalRequests []PodSetResources, specs []corev1.PodSpec, spreading map[tas.PodSetGroupKey]*tas.SpreadingSpec) EquivalenceHash {
 	if !features.Enabled(features.SchedulingEquivalenceHashing) {
 		return SchedulingHashUnknown
 	}
@@ -447,7 +444,14 @@ func computeSchedulingHash(log logr.Logger, wl *kueue.Workload, totalRequests []
 			"topologyRequest":   ps.TopologyRequest,
 			"topologySpreading": ps.Template.Annotations[kueue.PodSetTopologySpreadingAnnotation],
 		}
-		// The name identifies a PodSet but does not affect how it is assigned.
+		if len(spreading) > 0 {
+			group := tas.GroupKeyForPodSet(&ps)
+			if spec := spreading[group]; spec != nil {
+				podSetShape["topologySpreadingGroup"] = group
+				podSetShape["topologySpreadingSelector"] = spec.Selector().String()
+			}
+		}
+		// Outside topology spreading, the name does not affect how a PodSet is assigned.
 		// Two readers depend on this shape: the queue's equivalence classes, and
 		// FlavorScanState reuse through MatchesSchedulingShape.
 		if !features.Enabled(features.SchedulingEquivalenceHashingIgnorePodSetName) {
@@ -458,6 +462,9 @@ func computeSchedulingHash(log logr.Logger, wl *kueue.Workload, totalRequests []
 	shape := map[string]any{
 		"podSets":  podSetShapes,
 		"priority": effectivePriority,
+	}
+	if len(spreading) > 0 {
+		shape["topologySpreadingNamespace"] = wl.Namespace
 	}
 	if features.Enabled(features.ConcurrentAdmission) {
 		if val, ok := wl.GetAnnotations()[controllerconstants.WorkloadAllowedResourceFlavorAnnotation]; ok {
@@ -1113,7 +1120,7 @@ func resetActiveCondition(conds *[]metav1.Condition, gen int64, condType, reason
 // NeedsSecondPass checks if the second pass of scheduling is needed for the
 // workload.
 func NeedsSecondPass(w *kueue.Workload) bool {
-	if workloadfinish.IsFinished(w) || workloadevict.IsEvicted(w) || !HasQuotaReservation(w) || IsOnHold(w) {
+	if IsFinished(w) || IsEvicted(w) || !HasQuotaReservation(w) || IsOnHold(w) {
 		return false
 	}
 	return needsSecondPassForDelayedAssignment(w) || needsSecondPassAfterNodeFailure(w)
@@ -1161,7 +1168,7 @@ func SetDeactivationTarget(w *kueue.Workload, reason string, message string) boo
 		Type:               kueue.WorkloadDeactivationTarget,
 		Status:             metav1.ConditionTrue,
 		Reason:             reason,
-		Message:            message,
+		Message:            api.TruncateConditionMessage(message),
 		ObservedGeneration: w.Generation,
 	}
 	return apimeta.SetStatusCondition(&w.Status.Conditions, condition)
@@ -1322,11 +1329,11 @@ type Ordering struct {
 // be the workload creation time or the last time a PodsReady timeout has occurred.
 func (o Ordering) GetQueueOrderTimestamp(w *kueue.Workload) *metav1.Time {
 	if o.PodsReadyRequeuingTimestamp == config.EvictionTimestamp {
-		if evictedCond, evictedByTimeout := workloadevict.IsEvictedByPodsReadyTimeout(w); evictedByTimeout {
+		if evictedCond, evictedByTimeout := IsEvictedByPodsReadyTimeout(w); evictedByTimeout {
 			return &evictedCond.LastTransitionTime
 		}
 	}
-	if evictedCond, evictedByCheck := workloadevict.IsEvictedByAdmissionCheck(w); evictedByCheck {
+	if evictedCond, evictedByCheck := IsEvictedByAdmissionCheck(w); evictedByCheck {
 		return &evictedCond.LastTransitionTime
 	}
 	if !features.Enabled(features.PrioritySortingWithinCohort) {
@@ -1427,7 +1434,7 @@ func IsActive(w *kueue.Workload) bool {
 
 // IsAdmissible returns true if the workload can be added to the queue.
 func IsAdmissible(w *kueue.Workload) bool {
-	return !HasAdmissionGate(w) && !workloadfinish.IsFinished(w) && IsActive(w) && !HasQuotaReservation(w) && !IsOnHold(w) &&
+	return !HasAdmissionGate(w) && !IsFinished(w) && IsActive(w) && !HasQuotaReservation(w) && !IsOnHold(w) &&
 		!apimeta.IsStatusConditionTrue(w.Status.Conditions, kueue.WorkloadWaitingForReplacementPods)
 }
 
@@ -1448,7 +1455,7 @@ func HasAdmissionGate(w *kueue.Workload) bool {
 // reservation that should be tracked for ClusterQueue usage. This requires the
 // workload to be active, not finished, and holding a quota reservation.
 func HasActiveQuotaReservation(w *kueue.Workload) bool {
-	return HasQuotaReservation(w) && !workloadfinish.IsFinished(w) && IsActive(w)
+	return HasQuotaReservation(w) && !IsFinished(w) && IsActive(w)
 }
 
 // IsOnHold returns true when the workload's quota reservation is intentionally
@@ -1654,7 +1661,7 @@ func FinalizeOrphanedWorkload(ctx context.Context, c client.Client, clk clock.Cl
 
 	// Only Finish workloads that are not currently being deleted.
 	if features.Enabled(features.FinishOrphanedWorkloads) && wl.DeletionTimestamp.IsZero() && canFinish {
-		if err := workloadfinish.Finish(ctx, c, wl, kueue.WorkloadFinishedReasonOwnerNotFound,
+		if err := Finish(ctx, c, wl, kueue.WorkloadFinishedReasonOwnerNotFound,
 			"The workload's owner no longer exists", clk); err != nil {
 			if client.IgnoreNotFound(err) != nil {
 				return fmt.Errorf("finishing orphaned workload %s: %w", klog.KObj(wl), err)
@@ -1804,7 +1811,7 @@ func ShouldSkipClusterNomination(acs *kueue.AdmissionCheckState, wl *kueue.Workl
 		return true
 	}
 	// The Evicted condition stays True until quota is reserved again.
-	if workloadevict.IsEvicted(wl) {
+	if IsEvicted(wl) {
 		return true
 	}
 	if isElastic {

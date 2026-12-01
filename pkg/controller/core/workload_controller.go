@@ -79,7 +79,6 @@ import (
 	"sigs.k8s.io/kueue/pkg/util/waitforpodsready"
 	"sigs.k8s.io/kueue/pkg/workload"
 	"sigs.k8s.io/kueue/pkg/workload/concurrentadmission"
-	workloadevict "sigs.k8s.io/kueue/pkg/workload/evict"
 	workloadpatching "sigs.k8s.io/kueue/pkg/workload/patching"
 	"sigs.k8s.io/kueue/pkg/workloadslicing"
 )
@@ -612,7 +611,7 @@ func (r *WorkloadReconciler) Reconcile(ctx context.Context, req ctrl.Request) (r
 					return ctrl.Result{}, client.IgnoreNotFound(err)
 				}
 			}
-		} else if !workloadevict.IsEvicted(&wl) {
+		} else if !workload.IsEvicted(&wl) {
 			if err := workloadpatching.PatchAdmissionStatus(ctx, r.client, &wl, r.clock, func(wl *kueue.Workload) (bool, error) {
 				return workload.SyncAdmittedCondition(wl, r.clock.Now()), nil
 			}); err != nil {
@@ -842,7 +841,7 @@ func (r *WorkloadReconciler) reconcileBackoff(ctx context.Context, wl *kueue.Wor
 
 	log := ctrl.LoggerFrom(ctx)
 
-	if workloadevict.IsEvicted(wl) && workload.HasRejectedChecks(wl) {
+	if workload.IsEvicted(wl) && workload.HasRejectedChecks(wl) {
 		// Quota release clears the selected flavors. Only discard checks removed
 		// from the ClusterQueue before handling rejection.
 		if cqName, cqOk := r.queues.ClusterQueueForWorkload(wl); cqOk {
@@ -870,10 +869,10 @@ func (r *WorkloadReconciler) reconcileBackoff(ctx context.Context, wl *kueue.Wor
 			return true, reconcile.Result{RequeueAfter: requeueAfter}, nil
 		}
 	}
-	if workloadevict.IsEvicted(wl) && workload.HasRetryChecks(wl) {
+	if workload.IsEvicted(wl) && workload.HasRetryChecks(wl) {
 		// A check can request Retry after eviction has already reset the checks.
 		if err := workloadpatching.PatchAdmissionStatus(ctx, r.client, wl, r.clock, func(wl *kueue.Workload) (bool, error) {
-			workloadevict.ResetChecksOnEviction(wl, r.clock.Now())
+			workload.ResetChecksOnEviction(wl, r.clock.Now())
 			return true, nil
 		}); err != nil {
 			return true, ctrl.Result{}, client.IgnoreNotFound(err)
@@ -930,7 +929,7 @@ func (r *WorkloadReconciler) reconcileInactive(ctx context.Context, wl *kueue.Wo
 		underlyingCause = kueue.EvictionUnderlyingCause(dtCond.Reason)
 		message = fmt.Sprintf("%s due to %s", message, dtCond.Message)
 	}
-	if !workloadevict.IsEvicted(wl) {
+	if !workload.IsEvicted(wl) {
 		updated = true
 		evicted = true
 	}
@@ -950,9 +949,9 @@ func (r *WorkloadReconciler) reconcileInactive(ctx context.Context, wl *kueue.Wo
 			// eviction, and a Rejected check would re-deactivate the Workload as soon as it
 			// is reactivated.
 			if !evicted {
-				workloadevict.SetEvictedCondition(wl, r.clock.Now(),
+				workload.SetEvictedCondition(wl, r.clock.Now(),
 					workloadpatching.ReasonWithCause(reason, string(underlyingCause)), message)
-				workloadevict.ResetChecksOnEviction(wl, r.clock.Now())
+				workload.ResetChecksOnEviction(wl, r.clock.Now())
 			}
 		}
 		if wl.Status.RequeueState != nil {
@@ -964,7 +963,7 @@ func (r *WorkloadReconciler) reconcileInactive(ctx context.Context, wl *kueue.Wo
 	}
 	if updated {
 		if evicted {
-			if err := workloadevict.Evict(
+			if err := workload.Evict(
 				ctx,
 				r.client,
 				r.recorder,
@@ -976,7 +975,7 @@ func (r *WorkloadReconciler) reconcileInactive(ctx context.Context, wl *kueue.Wo
 				r.cache.RecordLocalQueueMetricsForWorkload,
 				r.roleTracker,
 				r.customLabels,
-				workloadevict.WithCustomPrepare(prepare),
+				workload.WithEvictCustomPrepare(prepare),
 			); err != nil {
 				if !apierrors.IsNotFound(err) {
 					return true, ctrl.Result{}, fmt.Errorf("setting eviction: %w", err)
@@ -1150,12 +1149,12 @@ func (r *WorkloadReconciler) reconcileCheckBasedEviction(ctx context.Context, wl
 	}
 	// at this point we know a Workload has at least one Retry AdmissionCheck
 	// Retry evicts, so skip it while an eviction is already in flight.
-	if workloadevict.IsEvicted(wl) {
+	if workload.IsEvicted(wl) {
 		return false, nil
 	}
 	retryChecks := workload.RetryChecks(wl)
 	message := fmt.Sprintf("Evicted due to %s", buildAdmissionChecksMessage(retryChecks, kueue.CheckStateRetry))
-	if err := workloadevict.Evict(
+	if err := workload.Evict(
 		ctx, r.client, r.recorder, wl, kueue.WorkloadEvictedByAdmissionCheck, message, "", r.clock,
 		r.cache.RecordLocalQueueMetricsForWorkload, r.roleTracker, r.customLabels,
 	); err != nil {
@@ -1214,11 +1213,11 @@ func (r *WorkloadReconciler) reconcileOnLocalQueueActiveState(ctx context.Contex
 		if queueStopPolicy != kueue.HoldAndDrain {
 			return false, nil
 		}
-		if workloadevict.IsEvicted(wl) {
+		if workload.IsEvicted(wl) {
 			log.V(3).Info("Workload is already evicted.")
 			return false, nil
 		}
-		err := workloadevict.Evict(
+		err := workload.Evict(
 			ctx, r.client, r.recorder, wl, kueue.WorkloadEvictedByLocalQueueStopped, "The LocalQueue is stopped", "", r.clock,
 			r.cache.RecordLocalQueueMetricsForWorkload, r.roleTracker, r.customLabels,
 		)
@@ -1253,12 +1252,12 @@ func (r *WorkloadReconciler) reconcileOnClusterQueueActiveState(ctx context.Cont
 		if queueStopPolicy != kueue.HoldAndDrain {
 			return false, nil
 		}
-		if workloadevict.IsEvicted(wl) {
+		if workload.IsEvicted(wl) {
 			log.V(3).Info("Workload is already evicted.")
 			return false, nil
 		}
 		message := "The ClusterQueue is stopped"
-		err := workloadevict.Evict(
+		err := workload.Evict(
 			ctx, r.client, r.recorder, wl, kueue.WorkloadEvictedByClusterQueueStopped, message, "", r.clock,
 			r.cache.RecordLocalQueueMetricsForWorkload, r.roleTracker, r.customLabels,
 		)
@@ -1397,7 +1396,7 @@ func (r *WorkloadReconciler) reconcileNotReadyTimeout(ctx context.Context, req c
 	}
 	log := ctrl.LoggerFrom(ctx)
 
-	if !workload.IsActive(wl) || workloadevict.IsEvicted(wl) {
+	if !workload.IsActive(wl) || workload.IsEvicted(wl) {
 		// the workload has already been evicted by the PodsReadyTimeout or been deactivated.
 		return 0, nil
 	}
@@ -1418,7 +1417,7 @@ func (r *WorkloadReconciler) reconcileNotReadyTimeout(ctx context.Context, req c
 
 	// Increments a re-queueing count and update a time to be re-queued.
 	message := fmt.Sprintf("Exceeded the PodsReady timeout %s", req.String())
-	err = workloadevict.Evict(
+	err = workload.Evict(
 		ctx,
 		r.client,
 		r.recorder,
@@ -1430,7 +1429,7 @@ func (r *WorkloadReconciler) reconcileNotReadyTimeout(ctx context.Context, req c
 		r.cache.RecordLocalQueueMetricsForWorkload,
 		r.roleTracker,
 		r.customLabels,
-		workloadevict.WithCustomPrepare(func(wl *kueue.Workload) {
+		workload.WithEvictCustomPrepare(func(wl *kueue.Workload) {
 			workload.UpdateRequeueState(wl, r.waitForPodsReady.requeuingBackoffBaseSeconds, int32(r.waitForPodsReady.requeuingBackoffMaxDuration.Seconds()), r.clock)
 		}),
 	)

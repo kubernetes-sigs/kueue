@@ -18,6 +18,7 @@ package behavioral
 
 import (
 	"context"
+	"fmt"
 
 	"github.com/onsi/ginkgo/v2"
 	"github.com/onsi/gomega"
@@ -26,6 +27,7 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/labels"
+	"k8s.io/apimachinery/pkg/util/wait"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	kueue "sigs.k8s.io/kueue/apis/kueue/v1beta2"
@@ -49,11 +51,26 @@ func CreateNamespaceFromObjectWithLog(ctx context.Context, k8sClient client.Clie
 	return ns
 }
 
-// DeleteNamespace deletes all objects the tests typically create in the namespace.
+// DeleteNamespace terminates the namespace and deletes the objects that tests typically create there.
 func DeleteNamespace(ctx context.Context, c client.Client, ns *corev1.Namespace) error {
 	ginkgo.GinkgoHelper()
 	if ns == nil {
 		return nil
+	}
+	// Start termination before cleanup so in-flight controllers cannot create
+	// new objects after their resource type has already been cleaned up.
+	if err := DeleteObject(ctx, c, ns); err != nil {
+		return err
+	}
+	if err := wait.PollUntilContextTimeout(ctx, Interval, Timeout, true, func(ctx context.Context) (bool, error) {
+		var fresh corev1.Namespace
+		err := c.Get(ctx, client.ObjectKeyFromObject(ns), &fresh)
+		if apierrors.IsNotFound(err) {
+			return true, nil
+		}
+		return fresh.Status.Phase == corev1.NamespaceTerminating, err
+	}); err != nil {
+		return fmt.Errorf("waiting for namespace %q to terminate: %w", ns.Name, err)
 	}
 	if err := DeleteAllJobsOfAnyTypeInNamespace(ctx, c, ns); err != nil {
 		return err
@@ -78,9 +95,6 @@ func DeleteNamespace(ctx context.Context, c client.Client, ns *corev1.Namespace)
 	}
 	err := c.DeleteAllOf(ctx, &corev1.LimitRange{}, client.InNamespace(ns.Name), client.PropagationPolicy(metav1.DeletePropagationBackground))
 	if err != nil && !apierrors.IsNotFound(err) {
-		return err
-	}
-	if err := c.Delete(ctx, ns); err != nil && !apierrors.IsNotFound(err) {
 		return err
 	}
 	return nil

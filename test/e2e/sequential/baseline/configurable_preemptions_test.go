@@ -67,16 +67,13 @@ var _ = ginkgo.Describe("Configurable Preemption", ginkgo.Label("feature:configu
 
 		preemptionConfig = utiltestingalpha.MakePreemptionConfig("preemption-config-"+ns.Name).
 			Rule("preempt-within-cq-lower-priority", kueuealpha.Always,
-				kueuealpha.PreemptionConfigPreemptionCandidateSelector{
-					Scope: kueuealpha.WithinClusterQueue,
-					NumericLabels: []kueuealpha.PreemptionConfigNumericLabelConstraint{
-						{
-							Key:           priorityLabel,
-							FallbackValue: new(int32(0)),
-							Comparison:    new(kueuealpha.LessThan),
-						},
-					},
-				},
+				utiltestingalpha.MakeCandidateSelector(kueuealpha.WithinClusterQueue).
+					NumericLabels(
+						utiltestingalpha.MakeNumericLabelConstraint(priorityLabel).
+							FallbackValue(0).
+							Comparison(kueuealpha.LessThan).
+							Obj(),
+					).Obj(),
 			).Obj()
 		behavioral.MustCreate(ctx, k8sClient, preemptionConfig)
 
@@ -168,14 +165,7 @@ var _ = ginkgo.Describe("Configurable Preemption", ginkgo.Label("feature:configu
 				Limit(1).
 				WindowSeconds(300).
 				Obj()
-			behavioral.MustCreate(ctx, k8sClient, preemptionLimit)
-
-			gomega.Eventually(func(g gomega.Gomega) {
-				var got kueuealpha.PreemptionLimit
-				g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(preemptionLimit), &got)).To(gomega.Succeed())
-				g.Expect(got.Status.Window).NotTo(gomega.BeNil())
-				g.Expect(got.Status.Window.LastUpdateTime.IsZero()).To(gomega.BeFalse())
-			}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
+			behavioral.CreatePreemptionLimitAndWaitForSync(ctx, k8sClient, preemptionLimit)
 		})
 
 		ginkgo.AfterEach(func() {
