@@ -252,17 +252,20 @@ distinct unhealthy node causes eviction. The independent
 `TASFailedNodeReplacementFailFast` setting still controls eviction when replacement
 capacity is unavailable.
 
-For indexed PodSets, such as an Indexed Job, the order and counts of domains in the
-assignment determine each Pod's rank-to-domain mapping. Node replacement fills the
+For PodSets whose topology request specifies `podIndexLabel`, the order and counts
+of domains in the assignment determine each Pod's rank-to-domain mapping.
+This includes both Indexed and NonIndexed batch Jobs; Pods without index labels
+use greedy placement within the admitted domain counts. Node replacement fills the
 failed node's positions without reordering unaffected ranks. For example, an
 assignment of ranks `0, 1, 2` to nodes `A, B, C` becomes `A, Z, C` when `Z` replaces
-`B`, not `A, C, Z`. Nonindexed PodSets retain the sorted domain merge.
-For indexed PodSets with slice constraints, replacement must preserve slice
+`B`, not `A, C, Z`. PodSets without `podIndexLabel` retain the sorted domain merge.
+For PodSets with `podIndexLabel` and slice constraints, replacement must preserve slice
 boundaries at every requested topology level. A repair that would split a required
 slice is rejected rather than changing healthy ranks to make it fit.
-Other failed nodes awaiting replacement retain their rank positions. If such a
-node is absent from the topology snapshot, a repair is allowed only when its runs
-do not require inferring a shared rack or zone with another node.
+Other failed nodes awaiting replacement retain their rank positions. If topology
+information for such a node is unavailable, for example because the node was
+deleted, a repair is allowed only when its runs do not require inferring a shared
+rack or zone with another node.
 
 #### Replace Node on Pod termination 
 
