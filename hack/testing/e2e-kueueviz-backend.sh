@@ -166,9 +166,19 @@ e2e_timed "kueueviz/deploy" kueue_deploy
 kubectl create -f "${ROOT_DIR}/cmd/kueueviz/examples/"
 
 # Seed stable, ownerless Workloads for dashboard pagination against the real API.
-# Missing LocalQueues keep these fixtures pending without creating job pods.
+# LocalQueues make the namespaces discoverable by the dashboard. A missing
+# ClusterQueue keeps these fixtures pending without creating job pods.
 for namespace in kueueviz-pagination-a kueueviz-pagination-b; do
   kubectl create namespace "${namespace}"
+  kubectl create -f - <<EOF
+apiVersion: kueue.x-k8s.io/v1beta2
+kind: LocalQueue
+metadata:
+  name: pagination-queue
+  namespace: ${namespace}
+spec:
+  clusterQueue: pagination-missing-cluster-queue
+EOF
   count=31
   if [[ "${namespace}" == kueueviz-pagination-b ]]; then
     count=30

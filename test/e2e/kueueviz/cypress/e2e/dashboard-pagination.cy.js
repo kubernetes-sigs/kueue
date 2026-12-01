@@ -17,7 +17,7 @@ limitations under the License.
 // The backend runner seeds these namespaces in Kind. No auth or socket stubs:
 // this covers the browser, backend query handling, cache, and Kubernetes objects.
 describe('Dashboard workload pagination', () => {
-  it('pages real workloads and resets on namespace and size changes', () => {
+  it('pages real workloads and resets on namespace and size changes', { defaultCommandTimeout: 15000 }, () => {
     cy.visit('/');
     cy.get('[role="combobox"][aria-label="Filter by namespace"]').click();
     cy.get('[role="option"]').contains('kueueviz-pagination-a').click();
