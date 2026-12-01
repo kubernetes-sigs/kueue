@@ -326,12 +326,6 @@ func (c *Controller) syncOwnedProvisionRequest(
 			continue
 		}
 		ac := admissioncheck.FindAdmissionCheck(wlInfo.checkStates, checkName)
-		if ac != nil && ac.State != kueue.CheckStatePending {
-			// Skip non-Pending checks (Ready done; Retry/Rejected wait for eviction).
-			log.V(3).Info("Skip syncing of the ProvReq for admission check which is not Pending", "admissionCheck", klog.KRef("", string(checkName)), "state", ac.State)
-			continue
-		}
-
 		req := activeOrLastPRForChecks[checkName]
 		if attempt, create := nextProvisioningRequestAttempt(log, wl, checkName, ac, req); create {
 			requestName := ProvisioningRequestName(wl.Name, checkName, attempt)
@@ -344,7 +338,6 @@ func (c *Controller) syncOwnedProvisionRequest(
 			if err != nil {
 				return err
 			}
-			activeOrLastPRForChecks[checkName] = req
 			// The cache may not have the new PodTemplates yet, so transfer ownership
 			// using the created objects directly.
 			for _, ps := range podSets {
@@ -354,8 +347,10 @@ func (c *Controller) syncOwnedProvisionRequest(
 			}
 			continue
 		}
-		if err := c.syncProvisionRequestsPodTemplates(ctx, wl, req); err != nil {
-			return err
+		if req != nil {
+			if err := c.syncProvisionRequestsPodTemplates(ctx, wl, req); err != nil {
+				return err
+			}
 		}
 	}
 	return nil
@@ -368,6 +363,11 @@ func nextProvisioningRequestAttempt(
 	ac *kueue.AdmissionCheckState,
 	req *autoscaling.ProvisioningRequest,
 ) (int32, bool) {
+	if ac != nil && ac.State != kueue.CheckStatePending {
+		// Skip creating new ProvReqs for non-Pending checks (Ready done; Retry/Rejected wait for eviction).
+		log.V(3).Info("Skip creating ProvReq for admission check which is not Pending", "admissionCheck", klog.KRef("", string(checkName)), "state", ac.State)
+		return 0, false
+	}
 	if req == nil {
 		attempt := int32(1)
 		if ac != nil {
@@ -377,10 +377,9 @@ func nextProvisioningRequestAttempt(
 		}
 		return attempt, true
 	}
+	// if the workload is Admitted we don't want to retry on BookingExpired
 	if (isFailed(req) || (isBookingExpired(req) && !workload.IsAdmitted(wl))) &&
-		// if the workload is Admitted we don't want to retry on BookingExpired
-		ac != nil && ac.State == kueue.CheckStatePending {
-		// if the workload is in Retry/Rejected state we don't create another ProvReq
+		ac != nil {
 		return getAttempt(log, req, wl.Name, checkName) + 1, true
 	}
 	return 0, false
