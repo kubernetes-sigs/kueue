@@ -19,6 +19,7 @@ package resources
 import (
 	"fmt"
 	"maps"
+	"math"
 	"math/big"
 	"strconv"
 	"strings"
@@ -107,13 +108,16 @@ func decimalParts(f float64) (*big.Int, int) {
 	return m, exp
 }
 
-// AsApproximateFloat64 returns what Quantity.AsApproximateFloat64 returns for
-// d in the form AsQuantity gives. That result depends on how a Quantity is
-// stored, and decayed and penalized values have always been scored in this
-// scale-9 form, so their fair-sharing scores do not change.
+var invScale = math.Pow10(-scale)
+
+// AsApproximateFloat64 matches Quantity.AsApproximateFloat64 at scale 9 to
+// preserve fair-sharing score compatibility.
 func (d Decimal) AsApproximateFloat64() float64 {
-	q := d.AsQuantity()
-	return q.AsApproximateFloat64()
+	if v, ok := d.nano.asInt64(); ok {
+		return float64(v) * invScale
+	}
+	base, _ := new(big.Float).SetInt(d.nano.large).Float64()
+	return base * invScale
 }
 
 // decimalFromQuantity converts q, the form the status carries, into base
@@ -141,7 +145,23 @@ func decimalFromQuantity(q resource.Quantity) Decimal {
 // exact at any magnitude. inf.Dec copies the unscaled value it is given, so the
 // Quantity cannot alias the big.Int behind d.
 func (d Decimal) AsQuantity() resource.Quantity {
-	return *resource.NewDecimalQuantity(*inf.NewDecBig(d.big(), scale), resource.DecimalSI)
+	format := resource.DecimalSI
+	if d.needsDecimalExponent() {
+		format = resource.DecimalExponent
+	}
+	return *resource.NewDecimalQuantity(*inf.NewDecBig(d.big(), scale), format)
+}
+
+var noSISuffixNano = pow10(21 + scale)
+
+// needsDecimalExponent reports whether d is a multiple of 10^21 units, which
+// DecimalSI writes without its exponent before Kubernetes 1.38
+// (kubernetes/kubernetes#140459).
+func (d Decimal) needsDecimalExponent() bool {
+	if d.nano.large == nil {
+		return false
+	}
+	return new(big.Int).Rem(d.nano.large, noSISuffixNano).Sign() == 0
 }
 
 func (d Decimal) String() string {
