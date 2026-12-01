@@ -66,7 +66,7 @@ func (e *ErrUnsupportableWorkload) Error() string {
 }
 
 // WorkloadVirtualPodGroups holds the generated PodGroups, CompositePodGroups,
-// and a function mapping each pod to its leaf PodGroup
+// and functions mapping each pod to its leaf PodGroup and index.
 type WorkloadVirtualPodGroups struct {
 	PodGroups          []*schedulingv1beta1.PodGroup
 	CompositePodGroups []*schedulingv1alpha3.CompositePodGroup
