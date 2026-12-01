@@ -318,6 +318,31 @@ func (c *Cache) Snapshot(ctx context.Context, options ...SnapshotOption) (*Snaps
 		}
 	}
 
+	c.snapshotCohorts(&snap)
+
+	log := ctrl.LoggerFrom(ctx)
+	clusterQueues := c.hm.ClusterQueues()
+	recordInactiveClusterQueues(log, &snap, clusterQueues)
+
+	var tasSnapshots map[kueue.ResourceFlavorReference]*TASFlavorSnapshot
+	if features.Enabled(features.TopologyAwareScheduling) {
+		var err error
+		tasSnapshots, err = c.snapshotTASFlavors(ctx, log, &snap)
+		if err != nil {
+			return nil, err
+		}
+	}
+
+	if err := c.snapshotActiveClusterQueues(ctx, &snap, clusterQueues, opts.afsUsageLedger, tasSnapshots); err != nil {
+		return nil, err
+	}
+
+	// Shallow copy is enough
+	maps.Copy(snap.ResourceFlavors, c.resourceFlavors)
+	return &snap, nil
+}
+
+func (c *Cache) snapshotCohorts(snap *Snapshot) {
 	for _, cohort := range c.hm.Cohorts() {
 		if hierarchy.HasCycle(cohort) {
 			continue
@@ -329,96 +354,133 @@ func (c *Cache) Snapshot(ctx context.Context, options ...SnapshotOption) (*Snaps
 			snap.UpdateCohortEdge(cohort.Name, cohort.Parent().Name)
 		}
 	}
-	log := ctrl.LoggerFrom(ctx)
-	cqNames := c.hm.ClusterQueues()
-	for _, cq := range cqNames {
+}
+
+func recordInactiveClusterQueues(log logr.Logger, snap *Snapshot, clusterQueues map[kueue.ClusterQueueReference]*clusterQueue) {
+	for _, cq := range clusterQueues {
 		if reason := skipInactiveCQReason(cq); reason != "" {
 			log.V(3).Info("Skipping ClusterQueue", "clusterQueue", klog.KRef("", string(cq.Name)), "reason", reason)
 			snap.InactiveClusterQueueSets.Insert(cq.Name)
+		}
+	}
+}
+
+func (c *Cache) snapshotTASFlavors(
+	ctx context.Context,
+	log logr.Logger,
+	snap *Snapshot,
+) (map[kueue.ResourceFlavorReference]*TASFlavorSnapshot, error) {
+	flvTASCache := c.tasCache.Clone()
+	reserved := c.reservedTASWorkloads(flvTASCache)
+
+	var aggregatedDomainUsages map[utiltas.TopologyDomainID]resources.Requests
+	if features.Enabled(features.TASHandleOverlappingFlavors) {
+		snap.hostnameLeafTASFlavors = make(map[kueue.ResourceFlavorReference]*TASFlavorSnapshot)
+		aggregatedDomainUsages = make(map[utiltas.TopologyDomainID]resources.Requests)
+		for _, cache := range flvTASCache {
+			c.snapshotTopologyDomainUsages(cache, aggregatedDomainUsages)
+		}
+		log.V(4).Info("Aggregated TAS usage across flavors")
+	}
+
+	tasSnapshots := make(map[kueue.ResourceFlavorReference]*TASFlavorSnapshot, len(flvTASCache))
+	for flavor, cache := range flvTASCache {
+		// Only when this flavor is aggregation targets,
+		// we should propagate aggregated domain usages to snapshot constructions.
+		var aggregatedDomainUsagesForFlavor map[utiltas.TopologyDomainID]resources.Requests
+		if features.Enabled(features.TASHandleOverlappingFlavors) && utiltas.IsLowestLevelHostname(cache.topology.Levels) {
+			aggregatedDomainUsagesForFlavor = aggregatedDomainUsages
+		}
+		tasSnap, err := cache.snapshot(
+			ctx,
+			log,
+			snap.SchedulerSimulator,
+			aggregatedDomainUsagesForFlavor,
+		)
+		if err != nil {
+			return nil, err
+		}
+		tasSnapshots[flavor] = tasSnap
+		if features.Enabled(features.TASHandleOverlappingFlavors) && tasSnap.declaresHostnameLevel() {
+			snap.hostnameLeafTASFlavors[flavor] = tasSnap
+		}
+	}
+
+	c.applyResidualTASUsage(snap, tasSnapshots, reserved)
+	return tasSnapshots, nil
+}
+
+func (c *Cache) reservedTASWorkloads(flvTASCache map[kueue.ResourceFlavorReference]*TASFlavorCache) map[workload.Reference]*workload.Info {
+	if !features.Enabled(features.TASResidualPodAccounting) {
+		return nil
+	}
+	reserved := make(map[workload.Reference]*workload.Info)
+	for _, flavorCache := range flvTASCache {
+		c.collectFlavorReservedWorkloads(flavorCache, reserved)
+	}
+	return reserved
+}
+
+func (c *Cache) collectFlavorReservedWorkloads(flavorCache *TASFlavorCache, reserved map[workload.Reference]*workload.Info) {
+	flavorCache.RLock()
+	defer flavorCache.RUnlock()
+
+	for ref := range flavorCache.wlUsage {
+		cq := c.hm.ClusterQueue(c.workloadAssignedQueues[ref])
+		if cq == nil {
 			continue
 		}
+		if info := cq.Workloads[ref]; info != nil {
+			reserved[ref] = info
+		}
 	}
-	tasSnapshots := make(map[kueue.ResourceFlavorReference]*TASFlavorSnapshot)
-	if features.Enabled(features.TopologyAwareScheduling) {
-		var aggregatedDomainUsages map[utiltas.TopologyDomainID]resources.Requests
-		flvTASCache := c.tasCache.Clone()
-		var reserved map[workload.Reference]*workload.Info
-		if features.Enabled(features.TASResidualPodAccounting) {
-			reserved = make(map[workload.Reference]*workload.Info)
-			for _, flavorCache := range flvTASCache {
-				flavorCache.RLock()
-				for ref := range flavorCache.wlUsage {
-					if cq := c.hm.ClusterQueue(c.workloadAssignedQueues[ref]); cq != nil {
-						if info := cq.Workloads[ref]; info != nil {
-							reserved[ref] = info
-						}
-					}
-				}
-				flavorCache.RUnlock()
-			}
-		}
-		if features.Enabled(features.TASHandleOverlappingFlavors) {
-			snap.hostnameLeafTASFlavors = make(map[kueue.ResourceFlavorReference]*TASFlavorSnapshot)
-			aggregatedDomainUsages = make(map[utiltas.TopologyDomainID]resources.Requests)
-			for _, cache := range flvTASCache {
-				c.snapshotTopologyDomainUsages(cache, aggregatedDomainUsages)
-			}
-			log.V(4).Info("Aggregated TAS usage across flavors")
-		}
-		for flavor, cache := range flvTASCache {
-			// Only when this flavor is aggregation targets,
-			// we should propagate aggregated domain usages to snapshot constructions.
-			var aggregatedDomainUsagesForFlavor map[utiltas.TopologyDomainID]resources.Requests
-			if features.Enabled(features.TASHandleOverlappingFlavors) && utiltas.IsLowestLevelHostname(cache.topology.Levels) {
-				aggregatedDomainUsagesForFlavor = aggregatedDomainUsages
-			}
-			var err error
-			tasSnapshots[flavor], err = cache.snapshot(
-				ctx,
-				log,
-				snap.SchedulerSimulator,
-				aggregatedDomainUsagesForFlavor,
-			)
-			if err != nil {
-				return nil, err
-			}
-			if features.Enabled(features.TASHandleOverlappingFlavors) && tasSnapshots[flavor].declaresHostnameLevel() {
-				snap.hostnameLeafTASFlavors[flavor] = tasSnapshots[flavor]
-			}
-		}
-		unreservedTASUsage, residualTASPods := c.tasCache.nonTasUsageCache.unreservedTASUsageAndPods(reserved)
-		snap.residualTASPods = residualTASPods
-		for _, snapshot := range tasSnapshots {
-			for nodeName, usage := range unreservedTASUsage {
-				if domainID, ok := snapshot.nodeToDomain[nodeName]; ok {
-					snapshot.addNonTASUsage(domainID, usage)
-				}
+}
+
+func (c *Cache) applyResidualTASUsage(
+	snap *Snapshot,
+	tasSnapshots map[kueue.ResourceFlavorReference]*TASFlavorSnapshot,
+	reserved map[workload.Reference]*workload.Info,
+) {
+	unreservedTASUsage, residualTASPods := c.tasCache.nonTasUsageCache.unreservedTASUsageAndPods(reserved)
+	snap.residualTASPods = residualTASPods
+	for _, snapshot := range tasSnapshots {
+		for nodeName, usage := range unreservedTASUsage {
+			if domainID, ok := snapshot.nodeToDomain[nodeName]; ok {
+				snapshot.addNonTASUsage(domainID, usage)
 			}
 		}
 	}
-	for _, cq := range cqNames {
+}
+
+func (c *Cache) snapshotActiveClusterQueues(
+	ctx context.Context,
+	snap *Snapshot,
+	clusterQueues map[kueue.ClusterQueueReference]*clusterQueue,
+	afsUsageLedger *queueafs.AfsUsageLedger,
+	tasSnapshots map[kueue.ResourceFlavorReference]*TASFlavorSnapshot,
+) error {
+	for _, cq := range clusterQueues {
 		if snap.InactiveClusterQueueSets.Has(cq.Name) {
 			continue
 		}
-		cqSnapshot, err := c.snapshotClusterQueue(ctx, cq, opts.afsUsageLedger)
+		cqSnapshot, err := c.snapshotClusterQueue(ctx, cq, afsUsageLedger)
 		if err != nil {
-			return nil, err
+			return err
 		}
 		snap.AddClusterQueue(cqSnapshot)
 		if cq.HasParent() {
 			snap.UpdateClusterQueueEdge(cq.Name, cq.Parent().Name)
 		}
-		if features.Enabled(features.TopologyAwareScheduling) {
-			for tasFlv, s := range tasSnapshots {
-				if cq.flavorInUse(tasFlv) {
-					cqSnapshot.TASFlavors[tasFlv] = s
-				}
+		if !features.Enabled(features.TopologyAwareScheduling) {
+			continue
+		}
+		for tasFlv, s := range tasSnapshots {
+			if cq.flavorInUse(tasFlv) {
+				cqSnapshot.TASFlavors[tasFlv] = s
 			}
 		}
 	}
-	// Shallow copy is enough
-	maps.Copy(snap.ResourceFlavors, c.resourceFlavors)
-	return &snap, nil
+	return nil
 }
 
 func (c *Cache) assumedWorkloads() []*kueue.Workload {
