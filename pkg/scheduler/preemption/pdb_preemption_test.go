@@ -19,6 +19,7 @@ package preemption
 import (
 	"fmt"
 	"slices"
+	"strconv"
 	"testing"
 	"time"
 
@@ -47,9 +48,9 @@ func TestPreemptionRespectsPodDisruptionBudgets(t *testing.T) {
 	// In today's order the most recently admitted come first: web, then api,
 	// then db.
 	victims := []pdbVictim{
-		{"web-3", "web", 0}, {"web-2", "web", -time.Second}, {"web-1", "web", -2 * time.Second},
-		{"api-3", "api", -time.Minute}, {"api-2", "api", -time.Minute - time.Second},
-		{"db-3", "db", -2 * time.Minute},
+		{"web-3", "web", 0, 1}, {"web-2", "web", -time.Second, 1}, {"web-1", "web", -2 * time.Second, 1},
+		{"api-3", "api", -time.Minute, 1}, {"api-2", "api", -time.Minute - time.Second, 1},
+		{"db-3", "db", -2 * time.Minute, 1},
 	}
 
 	cases := map[string]struct {
@@ -85,25 +86,75 @@ func TestPreemptionRespectsPodDisruptionBudgets(t *testing.T) {
 	}
 }
 
+// TestPreemptionFillBackPutsBackOverBudgetVictimsFirst checks that fill-back,
+// which tries to put victims back in the reverse of the order they were chosen
+// in, tries over-budget victims before within-budget ones of the same priority:
+// the PDB-aware order chooses within-budget victims first.
+func TestPreemptionFillBackPutsBackOverBudgetVictimsFirst(t *testing.T) {
+	now := time.Now().Truncate(time.Second)
+	// over-1 and over-2 are under a PDB with no budget left, within under one
+	// that allows a disruption. In today's order over-1 comes first.
+	victims := []pdbVictim{
+		{"over-1", "over", 0, 1}, {"over-2", "over", -time.Second, 2}, {"within", "within", -2 * time.Second, 1},
+	}
+	pdbs := []client.Object{makePDB("over", 0), makePDB("within", 1)}
+
+	cases := map[string]struct {
+		enabled bool
+		want    []string
+	}{
+		// over-1 and over-2 free 3 CPUs; putting over-1 back leaves 2.
+		"feature disabled: two victims exceed their PDB": {
+			want: []string{"over-1", "over-2"},
+		},
+		// The victims are chosen as within, over-1, over-2. Fill-back tries
+		// over-1 first and can put it back, then keeps within.
+		"feature enabled: only one victim exceeds its PDB": {
+			enabled: true,
+			want:    []string{"over-2", "within"},
+		},
+	}
+	for name, tc := range cases {
+		for _, orderCache := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s, candidate order cache %t", name, orderCache), func(t *testing.T) {
+				features.SetFeatureGatesDuringTest(t, map[featuregate.Feature]bool{
+					features.PreemptionRespectsPodDisruptionBudgets: tc.enabled,
+					features.ClassicalPreemptionCandidateOrderCache: orderCache,
+				})
+				runPDBPreemptionCase(t, now, victims, pdbs, tc.want)
+			})
+		}
+	}
+}
+
+// pdbVictim is an admitted single-Pod Workload of priority 0, with its Pod
+// labeled app=<app>, admitted at now+admitted and using cpu CPUs.
 type pdbVictim struct {
 	name, app string
 	admitted  time.Duration
+	cpu       int
 }
 
+// runPDBPreemptionCase admits the victims in a ClusterQueue whose CPU quota
+// they use up, and checks the targets chosen for a preemptor of priority 10
+// that needs 3 CPUs.
 func runPDBPreemptionCase(t *testing.T, now time.Time, victims []pdbVictim, pdbs []client.Object, want []string) {
 	t.Helper()
 	ctx, log := utiltesting.ContextWithLog(t)
 
 	objs := slices.Clone(pdbs)
 	var admitted []kueue.Workload
+	quota := 0
 	for _, v := range victims {
+		quota += v.cpu
+		cpu := strconv.Itoa(v.cpu)
 		objs = append(objs, makeAppPod(v.name, v.app))
 		admitted = append(admitted, *utiltestingapi.MakeWorkload(v.name, pdbTestNamespace).
 			OwnerReference(podGVK, v.name, v.name).
-			PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 1).Request(corev1.ResourceCPU, "1").Obj()).
+			PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 1).Request(corev1.ResourceCPU, cpu).Obj()).
 			ReserveQuotaAt(utiltestingapi.MakeAdmission("cq").
 				PodSets(utiltestingapi.MakePodSetAssignment(kueue.DefaultPodSetName).
-					Assignment(corev1.ResourceCPU, "default", "1").Obj()).
+					Assignment(corev1.ResourceCPU, "default", cpu).Obj()).
 				Obj(), now.Add(v.admitted)).
 			Obj())
 	}
@@ -115,7 +166,7 @@ func runPDBPreemptionCase(t *testing.T, now time.Time, victims []pdbVictim, pdbs
 	cqCache := schdcache.New(cl)
 	cqCache.AddOrUpdateResourceFlavor(log, utiltestingapi.MakeResourceFlavor("default").Obj())
 	cq := utiltestingapi.MakeClusterQueue("cq").
-		ResourceGroup(*utiltestingapi.MakeFlavorQuotas("default").Resource(corev1.ResourceCPU, "6").Obj()).
+		ResourceGroup(*utiltestingapi.MakeFlavorQuotas("default").Resource(corev1.ResourceCPU, strconv.Itoa(quota)).Obj()).
 		Preemption(kueue.ClusterQueuePreemption{WithinClusterQueue: kueue.PreemptionPolicyLowerPriority}).
 		Obj()
 	if err := cqCache.AddClusterQueue(ctx, cq); err != nil {
