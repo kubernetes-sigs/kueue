@@ -29,16 +29,13 @@ import (
 	"k8s.io/apimachinery/pkg/api/resource"
 )
 
-// scale is how many decimal places a Decimal keeps: the precision #13621 gave
-// AdmissionFairSharing so that sub-milli contributions are kept, and the finest
-// a Quantity carries.
+// scale is the precision #13621 gave AdmissionFairSharing, and the finest a
+// Quantity carries.
 const scale = 9
 
-// nanoPerUnit is 10^scale: the base units in one unit the API reports.
 const nanoPerUnit = 1_000_000_000
 
-// baseUnitsPerAmountUnit is how many base units one unit of an Amount is: CPU
-// is accounted in milli, everything else in the whole units the API reports.
+// An Amount counts CPU in milli and other resources in the units the API reports.
 func baseUnitsPerAmountUnit(name corev1.ResourceName) int64 {
 	if name == corev1.ResourceCPU {
 		return nanoPerUnit / 1000
@@ -46,24 +43,17 @@ func baseUnitsPerAmountUnit(name corev1.ResourceName) int64 {
 	return nanoPerUnit
 }
 
-// Decimal is an exact fractional resource amount, counted in 10^-9 of the unit
-// the API reports the resource in. It is what AdmissionFairSharing keeps its
-// decayed history and pending penalties in; quota accounting stays on Amount,
-// which is integral. The scale is fixed, so repeated decay cannot grow it.
-//
-// The count is held in an Amount, which supplies the exact int64/big.Int
-// arithmetic and keeps Decimal uncomparable with ==. It is a named field rather
-// than embedded, so that Amount's unit-dependent methods, such as
-// AsApproximateFloat64 and MarshalJSON, do not apply to a Decimal.
+// Decimal is an exact resource amount in billionths of the unit the API
+// reports. Unlike Amount, it holds fractional amounts.
 type Decimal struct {
+	// Reuses Amount's arithmetic without exposing its unit-dependent methods.
 	nano Amount
 }
 
 // decimalFromBig takes ownership of v, which the caller must not modify.
 func decimalFromBig(v *big.Int) Decimal { return Decimal{nano: fromBig(v)} }
 
-// decimalFromAmount converts an Amount of name, held in the unit the resource
-// is accounted in, without going through a Quantity, so nothing is capped.
+// decimalFromAmount converts a exactly, without capping it at the int64 range.
 func decimalFromAmount(name corev1.ResourceName, a Amount) Decimal {
 	return Decimal{nano: a.MulInt64(baseUnitsPerAmountUnit(name))}
 }
@@ -74,11 +64,9 @@ func (d Decimal) Sub(o Decimal) Decimal { return Decimal{nano: d.nano.Sub(o.nano
 func (d Decimal) IsZero() bool          { return d.nano.Sign() == 0 }
 func (d Decimal) Equal(o Decimal) bool  { return d.nano.Equal(o.nano) }
 
-// MulFloatRoundDown returns d * f, rounded towards zero at the scale: f is taken
-// as the shortest decimal reading back as the same float64, the product is
-// formed exactly, and only then are the digits past the scale dropped. Rounding
-// towards zero is what keeps a decayed value from settling above the usage it
-// decays towards (#13621). It panics on a non-finite factor.
+// MulFloatRoundDown multiplies d exactly by f's shortest decimal form and
+// truncates towards zero at the scale, so a decayed value never settles above
+// the usage it decays towards (#13621). It panics on a non-finite factor.
 func (d Decimal) MulFloatRoundDown(f float64) Decimal {
 	mantissa, exp := decimalParts(f)
 	product := new(big.Int).Mul(d.big(), mantissa)
@@ -88,7 +76,6 @@ func (d Decimal) MulFloatRoundDown(f float64) Decimal {
 	return decimalFromBig(product.Quo(product, pow10(-exp)))
 }
 
-// pow10 returns 10^n.
 func pow10(n int) *big.Int {
 	return new(big.Int).Exp(ten, big.NewInt(int64(n)), nil)
 }
@@ -108,7 +95,7 @@ func decimalParts(f float64) (*big.Int, int) {
 	return m, exp
 }
 
-var invScale = math.Pow10(-scale)
+var invScale = math.Pow10(-scale) // bit-for-bit equal to 1e-9
 
 // AsApproximateFloat64 matches Quantity.AsApproximateFloat64 at scale 9 to
 // preserve fair-sharing score compatibility.
@@ -120,12 +107,10 @@ func (d Decimal) AsApproximateFloat64() float64 {
 	return base * invScale
 }
 
-// decimalFromQuantity converts q, the form the status carries, into base
-// units. Digits past the scale are dropped towards zero; a status written by
-// Kueue has none. AsDec can hand back the Quantity's own inf.Dec, so the
-// unscaled value is copied rather than stored.
+// decimalFromQuantity truncates digits past the scale towards zero and does not
+// alias q's storage.
 func decimalFromQuantity(q resource.Quantity) Decimal {
-	// A zero can keep any exponent, and aligning 0e10000000 would build 10^10000009.
+	// A zero can carry any exponent; aligning it would build a huge power of ten.
 	if q.IsZero() {
 		return Decimal{}
 	}
@@ -141,9 +126,7 @@ func decimalFromQuantity(q resource.Quantity) Decimal {
 	}
 }
 
-// AsQuantity returns d in the form the status carries, an inf.Dec at the scale,
-// exact at any magnitude. inf.Dec copies the unscaled value it is given, so the
-// Quantity cannot alias the big.Int behind d.
+// AsQuantity returns an exact scale-9 Quantity that does not alias d.
 func (d Decimal) AsQuantity() resource.Quantity {
 	format := resource.DecimalSI
 	if d.needsDecimalExponent() {
@@ -169,10 +152,10 @@ func (d Decimal) String() string {
 	return q.String()
 }
 
-// Resources is a ledger's worth of Decimals, one per resource.
+// Resources holds fractional amounts keyed by resource name.
 type Resources map[corev1.ResourceName]Decimal
 
-// ResourcesFromRequests converts requests into base units, resource by resource.
+// ResourcesFromRequests converts requests without narrowing them.
 func ResourcesFromRequests(requests Requests) Resources {
 	if requests == nil || requests.IsEmpty() {
 		return nil
@@ -184,8 +167,7 @@ func ResourcesFromRequests(requests Requests) Resources {
 	return r
 }
 
-// ToResources sums the flavors of each resource and converts each total into
-// base units, so nothing is narrowed before the sum.
+// ToResources sums each resource across flavors without narrowing.
 func (frq FlavorResourceQuantities) ToResources() Resources {
 	if len(frq) == 0 {
 		return nil
@@ -201,8 +183,8 @@ func (frq FlavorResourceQuantities) ToResources() Resources {
 	return r
 }
 
-// FromResourceList converts each Quantity in rl with decimalFromQuantity. A
-// nil list stays nil.
+// FromResourceList truncates digits past the scale towards zero. A nil list
+// stays nil.
 func FromResourceList(rl corev1.ResourceList) Resources {
 	if rl == nil {
 		return nil
@@ -214,8 +196,7 @@ func FromResourceList(rl corev1.ResourceList) Resources {
 	return r
 }
 
-// AsResourceList converts each Decimal in r with AsQuantity. A nil map stays
-// nil.
+// AsResourceList converts r to exact Quantities. A nil map stays nil.
 func (r Resources) AsResourceList() corev1.ResourceList {
 	if r == nil {
 		return nil
@@ -227,8 +208,8 @@ func (r Resources) AsResourceList() corev1.ResourceList {
 	return rl
 }
 
-// Add returns a new map holding r + o for every resource in either. As with
-// MergeResourceListKeepSum, a nil r gives a copy of o.
+// Add returns r + o per resource without modifying either. A nil r gives a copy
+// of o.
 func (r Resources) Add(o Resources) Resources {
 	if r == nil {
 		return maps.Clone(o)
@@ -240,7 +221,7 @@ func (r Resources) Add(o Resources) Resources {
 	return sum
 }
 
-// Sub returns a new map holding r - o for every resource in either.
+// Sub returns r - o per resource without modifying either.
 func (r Resources) Sub(o Resources) Resources {
 	diff := maps.Clone(r)
 	if diff == nil {
@@ -252,8 +233,7 @@ func (r Resources) Sub(o Resources) Resources {
 	return diff
 }
 
-// MulFloatRoundDown returns a new map with every Decimal multiplied by f. A nil
-// map stays nil.
+// MulFloatRoundDown returns a scaled copy of r. A nil map stays nil.
 func (r Resources) MulFloatRoundDown(f float64) Resources {
 	if r == nil {
 		return nil
@@ -265,8 +245,7 @@ func (r Resources) MulFloatRoundDown(f float64) Resources {
 	return out
 }
 
-// MarshalLog logs r as the ResourceList it stands for, since a Decimal has no
-// JSON form of its own.
+// MarshalLog logs r as a ResourceList.
 func (r Resources) MarshalLog() any {
 	return r.AsResourceList()
 }
