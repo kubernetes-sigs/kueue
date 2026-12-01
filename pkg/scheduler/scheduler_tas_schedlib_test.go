@@ -3156,15 +3156,15 @@ func TestScheduleForTASNodeHealthMixedPlanners(t *testing.T) {
 						Obj()).
 					Obj(),
 			},
+			eventCmpOpts: cmp.Options{eventIgnoreMessage},
+			featureGates: mixedGates,
 			wantNewAssignments: map[workload.Reference]kueue.Admission{
 				"default/wl-native": makeAdmission("cq-native", "x2"),
 			},
-			eventCmpOpts: cmp.Options{eventIgnoreMessage},
 			wantEvents: []utiltesting.EventRecord{
 				utiltesting.MakeEventRecord("default", "wl-native", "QuotaReserved", corev1.EventTypeNormal).Obj(),
 				utiltesting.MakeEventRecord("default", "wl-native", "Admitted", corev1.EventTypeNormal).Obj(),
 			},
-			featureGates: mixedGates,
 		},
 		"KueueNative skips NotReady node without taint when SchedulerLibraryIntegration is enabled": {
 			nodes: []corev1.Node{
@@ -3183,15 +3183,15 @@ func TestScheduleForTASNodeHealthMixedPlanners(t *testing.T) {
 						Obj()).
 					Obj(),
 			},
+			eventCmpOpts: cmp.Options{eventIgnoreMessage},
+			featureGates: mixedGates,
 			wantNewAssignments: map[workload.Reference]kueue.Admission{
 				"default/wl-native": makeAdmission("cq-native", "x2"),
 			},
-			eventCmpOpts: cmp.Options{eventIgnoreMessage},
 			wantEvents: []utiltesting.EventRecord{
 				utiltesting.MakeEventRecord("default", "wl-native", "QuotaReserved", corev1.EventTypeNormal).Obj(),
 				utiltesting.MakeEventRecord("default", "wl-native", "Admitted", corev1.EventTypeNormal).Obj(),
 			},
-			featureGates: mixedGates,
 		},
 		"mixed Native vs Shallow on shared flavor with unschedulable node and toleration": {
 			nodes: []corev1.Node{
@@ -3233,22 +3233,22 @@ func TestScheduleForTASNodeHealthMixedPlanners(t *testing.T) {
 						Obj()).
 					Obj(),
 			},
+			eventCmpOpts: cmp.Options{
+				eventIgnoreMessage,
+				cmpopts.SortSlices(utiltesting.SortEvents),
+			},
+			featureGates: mixedGates,
 			wantNewAssignments: map[workload.Reference]kueue.Admission{
 				"default/wl-shallow": makeAdmission("cq-shallow", "x1"),
 			},
 			wantInadmissibleLeft: map[kueue.ClusterQueueReference][]workload.Reference{
 				"cq-native": {"default/wl-native"},
 			},
-			eventCmpOpts: cmp.Options{
-				eventIgnoreMessage,
-				cmpopts.SortSlices(utiltesting.SortEvents),
-			},
 			wantEvents: []utiltesting.EventRecord{
 				utiltesting.MakeEventRecord("default", "wl-native", kueue.WorkloadQuotaReservedReasonTopologyPlacementFailed, corev1.EventTypeWarning).Obj(),
 				utiltesting.MakeEventRecord("default", "wl-shallow", "QuotaReserved", corev1.EventTypeNormal).Obj(),
 				utiltesting.MakeEventRecord("default", "wl-shallow", "Admitted", corev1.EventTypeNormal).Obj(),
 			},
-			featureGates: mixedGates,
 		},
 	}
 

@@ -1284,18 +1284,29 @@ func TestCheckerSharedAcrossEvaluatorAndSimulator(t *testing.T) {
 	}
 
 	t.Run("FindFeasibleNodes applies DRA filtering and limits identically on evaluator and simulator", func(t *testing.T) {
-		_, eval, sim := newShared(t, nil, nil, nil)
+		cases := map[string]struct {
+			req          *simulator.PodRequirements
+			wantLimits   map[string]simulator.DevicePodLimit
+			wantDRANoFit int
+		}{
+			"workers only": {
+				req:          &simulator.PodRequirements{PodTemplate: podTemplate, PodCount: 6},
+				wantLimits:   map[string]simulator.DevicePodLimit{"gpu-node": {Pods: 4, PodsWithLeader: 4}},
+				wantDRANoFit: 1,
+			},
+			"workers with leader": {
+				req:          &simulator.PodRequirements{PodTemplate: podTemplate, LeaderPodTemplate: podTemplate, PodCount: 6},
+				wantLimits:   map[string]simulator.DevicePodLimit{"gpu-node": {Pods: 4, PodsWithLeader: 3}},
+				wantDRANoFit: 1,
+			},
+		}
 
-		assertBoth(t, "workers only", eval, sim,
-			&simulator.PodRequirements{PodTemplate: podTemplate, PodCount: 6},
-			map[string]simulator.DevicePodLimit{"gpu-node": {Pods: 4, PodsWithLeader: 4}},
-			1,
-		)
-		assertBoth(t, "workers with leader", eval, sim,
-			&simulator.PodRequirements{PodTemplate: podTemplate, LeaderPodTemplate: podTemplate, PodCount: 6},
-			map[string]simulator.DevicePodLimit{"gpu-node": {Pods: 4, PodsWithLeader: 3}},
-			1,
-		)
+		for name, tc := range cases {
+			t.Run(name, func(t *testing.T) {
+				_, eval, sim := newShared(t, nil, nil, nil)
+				assertBoth(t, name, eval, sim, tc.req, tc.wantLimits, tc.wantDRANoFit)
+			})
+		}
 	})
 
 	t.Run("ReservePods and revert reflected on both evaluator and simulator", func(t *testing.T) {

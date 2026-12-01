@@ -58,7 +58,7 @@ type ClusterQueueSnapshot struct {
 	// AssignmentPlanner configures which assignment planner
 	// the ClusterQueue's Workloads prefer to use.
 	// Set to:
-	//  - KueueNatvie when SchedulerLibraryIntegration disabled.
+	//  - KueueNative when SchedulerLibraryIntegration disabled.
 	//  - KubeSchedulerShallowIntegration when SchedulerLibraryIntegration enabled
 	//    but SchedulerLibraryDeepIntegration disabled,
 	//  - the value of the ClusterQueue's PreferredAssignmentPlannerAnnotation

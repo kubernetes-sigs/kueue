@@ -1182,13 +1182,12 @@ func TestClusterQueueAssignmentPlanner(t *testing.T) {
 		cases := map[string]struct {
 			schedulerLibraryIntegration     bool
 			schedulerLibraryDeepIntegration bool
-			wantInitial                     kueue.AssignmentPlannerName
 			steps                           []switchStep
+			wantInitial                     kueue.AssignmentPlannerName
 		}{
 			"SLI=true, SLDI=true updates cache and snapshot across all planners": {
 				schedulerLibraryIntegration:     true,
 				schedulerLibraryDeepIntegration: true,
-				wantInitial:                     kueue.KueueNative,
 				steps: []switchStep{
 					{
 						desc:        "unannotated to KubeSchedulerShallowIntegration",
@@ -1226,11 +1225,11 @@ func TestClusterQueueAssignmentPlanner(t *testing.T) {
 						wantPlanner: kueue.KueueNative,
 					},
 				},
+				wantInitial: kueue.KueueNative,
 			},
 			"SLI=true, SLDI=false keeps KubeSchedulerShallowIntegration in cache and snapshot": {
 				schedulerLibraryIntegration:     true,
 				schedulerLibraryDeepIntegration: false,
-				wantInitial:                     kueue.KubeSchedulerShallowIntegration,
 				steps: []switchStep{
 					{
 						desc:        "unannotated to KueueNative",
@@ -1253,11 +1252,11 @@ func TestClusterQueueAssignmentPlanner(t *testing.T) {
 						wantPlanner: kueue.KubeSchedulerShallowIntegration,
 					},
 				},
+				wantInitial: kueue.KubeSchedulerShallowIntegration,
 			},
 			"SLI=false, SLDI=false keeps KueueNative in cache and snapshot": {
 				schedulerLibraryIntegration:     false,
 				schedulerLibraryDeepIntegration: false,
-				wantInitial:                     kueue.KueueNative,
 				steps: []switchStep{
 					{
 						desc:        "unannotated to KueueNative",
@@ -1280,6 +1279,7 @@ func TestClusterQueueAssignmentPlanner(t *testing.T) {
 						wantPlanner: kueue.KueueNative,
 					},
 				},
+				wantInitial: kueue.KueueNative,
 			},
 		}
 

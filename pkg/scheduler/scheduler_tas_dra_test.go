@@ -638,13 +638,7 @@ func TestScheduleForTASDRA(t *testing.T) {
 						Obj()).
 					Obj(),
 			},
-			wantInadmissibleLeft: map[kueue.ClusterQueueReference][]workload.Reference{
-				"tas-main": {"default/wl"},
-			},
 			eventCmpOpts: cmp.Options{eventIgnoreMessage},
-			wantEvents: []utiltesting.EventRecord{
-				utiltesting.MakeEventRecord("default", "wl", kueue.WorkloadQuotaReservedReasonTopologyPlacementFailed, corev1.EventTypeWarning).Obj(),
-			},
 			featureGates: map[featuregate.Feature]bool{
 				features.KueueDRAIntegration:             true,
 				features.KueueDRADeviceFeasibility:       true,
@@ -652,6 +646,12 @@ func TestScheduleForTASDRA(t *testing.T) {
 				kubefeatures.GenericWorkload:             true,
 				features.SchedulerLibraryIntegration:     true,
 				features.SchedulerLibraryDeepIntegration: true,
+			},
+			wantInadmissibleLeft: map[kueue.ClusterQueueReference][]workload.Reference{
+				"tas-main": {"default/wl"},
+			},
+			wantEvents: []utiltesting.EventRecord{
+				utiltesting.MakeEventRecord("default", "wl", kueue.WorkloadQuotaReservedReasonTopologyPlacementFailed, corev1.EventTypeWarning).Obj(),
 			},
 		},
 		"SchedulerLibraryDeepIntegration on with KubeSchedulerShallowIntegration: a ClusterQueue that TAS places for still checks the devices": {
@@ -683,13 +683,7 @@ func TestScheduleForTASDRA(t *testing.T) {
 						Obj()).
 					Obj(),
 			},
-			wantInadmissibleLeft: map[kueue.ClusterQueueReference][]workload.Reference{
-				"tas-main": {"default/wl"},
-			},
 			eventCmpOpts: cmp.Options{eventIgnoreMessage},
-			wantEvents: []utiltesting.EventRecord{
-				utiltesting.MakeEventRecord("default", "wl", kueue.WorkloadQuotaReservedReasonTopologyPlacementFailed, corev1.EventTypeWarning).Obj(),
-			},
 			featureGates: map[featuregate.Feature]bool{
 				features.KueueDRAIntegration:             true,
 				features.KueueDRADeviceFeasibility:       true,
@@ -697,6 +691,12 @@ func TestScheduleForTASDRA(t *testing.T) {
 				kubefeatures.GenericWorkload:             true,
 				features.SchedulerLibraryIntegration:     true,
 				features.SchedulerLibraryDeepIntegration: true,
+			},
+			wantInadmissibleLeft: map[kueue.ClusterQueueReference][]workload.Reference{
+				"tas-main": {"default/wl"},
+			},
+			wantEvents: []utiltesting.EventRecord{
+				utiltesting.MakeEventRecord("default", "wl", kueue.WorkloadQuotaReservedReasonTopologyPlacementFailed, corev1.EventTypeWarning).Obj(),
 			},
 		},
 		"a claim tolerating the taint: admitted onto the first node": {
@@ -2699,13 +2699,6 @@ func TestScheduleForTASDRACrossPlanner(t *testing.T) {
 				*makeGPUWorkload("wl-shallow", "lq-shallow", 5).Obj(),
 				*makeGPUWorkload("wl-third", "lq-shallow", 1).Obj(),
 			},
-			wantNewAssignments: map[workload.Reference]kueue.Admission{
-				"default/wl-native":  makeAdmission("cq-native", "x1"),
-				"default/wl-shallow": makeAdmission("cq-shallow", "x2"),
-			},
-			wantInadmissibleLeft: map[kueue.ClusterQueueReference][]workload.Reference{
-				"cq-shallow": {"default/wl-third"},
-			},
 			scheduleCycles: 2,
 			eventCmpOpts: cmp.Options{
 				eventIgnoreMessage,
@@ -2714,13 +2707,20 @@ func TestScheduleForTASDRACrossPlanner(t *testing.T) {
 					return e.Key.Name == "wl-third" && e.EventType == corev1.EventTypeWarning
 				}),
 			},
+			featureGates: crossPlannerGates,
+			wantNewAssignments: map[workload.Reference]kueue.Admission{
+				"default/wl-native":  makeAdmission("cq-native", "x1"),
+				"default/wl-shallow": makeAdmission("cq-shallow", "x2"),
+			},
+			wantInadmissibleLeft: map[kueue.ClusterQueueReference][]workload.Reference{
+				"cq-shallow": {"default/wl-third"},
+			},
 			wantEvents: []utiltesting.EventRecord{
 				utiltesting.MakeEventRecord("default", "wl-native", "QuotaReserved", corev1.EventTypeNormal).Obj(),
 				utiltesting.MakeEventRecord("default", "wl-native", "Admitted", corev1.EventTypeNormal).Obj(),
 				utiltesting.MakeEventRecord("default", "wl-shallow", "QuotaReserved", corev1.EventTypeNormal).Obj(),
 				utiltesting.MakeEventRecord("default", "wl-shallow", "Admitted", corev1.EventTypeNormal).Obj(),
 			},
-			featureGates: crossPlannerGates,
 		},
 		"same-cycle GPU contention: shallow takes x1, native lands on x2, third stays pending": {
 			nodes:           nodes,
@@ -2738,13 +2738,6 @@ func TestScheduleForTASDRACrossPlanner(t *testing.T) {
 				*makeGPUWorkload("wl-native", "lq-native", 5).Obj(),
 				*makeGPUWorkload("wl-third", "lq-native", 1).Obj(),
 			},
-			wantNewAssignments: map[workload.Reference]kueue.Admission{
-				"default/wl-shallow": makeAdmission("cq-shallow", "x1"),
-				"default/wl-native":  makeAdmission("cq-native", "x2"),
-			},
-			wantInadmissibleLeft: map[kueue.ClusterQueueReference][]workload.Reference{
-				"cq-native": {"default/wl-third"},
-			},
 			scheduleCycles: 2,
 			eventCmpOpts: cmp.Options{
 				eventIgnoreMessage,
@@ -2753,13 +2746,20 @@ func TestScheduleForTASDRACrossPlanner(t *testing.T) {
 					return e.Key.Name == "wl-third" && e.EventType == corev1.EventTypeWarning
 				}),
 			},
+			featureGates: crossPlannerGates,
+			wantNewAssignments: map[workload.Reference]kueue.Admission{
+				"default/wl-shallow": makeAdmission("cq-shallow", "x1"),
+				"default/wl-native":  makeAdmission("cq-native", "x2"),
+			},
+			wantInadmissibleLeft: map[kueue.ClusterQueueReference][]workload.Reference{
+				"cq-native": {"default/wl-third"},
+			},
 			wantEvents: []utiltesting.EventRecord{
 				utiltesting.MakeEventRecord("default", "wl-shallow", "QuotaReserved", corev1.EventTypeNormal).Obj(),
 				utiltesting.MakeEventRecord("default", "wl-shallow", "Admitted", corev1.EventTypeNormal).Obj(),
 				utiltesting.MakeEventRecord("default", "wl-native", "QuotaReserved", corev1.EventTypeNormal).Obj(),
 				utiltesting.MakeEventRecord("default", "wl-native", "Admitted", corev1.EventTypeNormal).Obj(),
 			},
-			featureGates: crossPlannerGates,
 		},
 		"cross-planner DRA preemption: shallow preempts lower-priority native workload": {
 			nodes:           nodes,
@@ -2784,21 +2784,21 @@ func TestScheduleForTASDRACrossPlanner(t *testing.T) {
 					Obj(),
 				*makeGPUWorkload("high-shallow", "lq-shallow", 10).Obj(),
 			},
-			wantLeft: map[kueue.ClusterQueueReference][]workload.Reference{
-				"cq-shallow": {"default/high-shallow"},
-			},
 			eventCmpOpts: cmp.Options{
 				eventIgnoreMessage,
 				cmpopts.IgnoreSliceElements(func(e utiltesting.EventRecord) bool {
 					return e.Key.Name == "high-shallow" && e.EventType == corev1.EventTypeWarning
 				}),
 			},
+			featureGates: crossPlannerGates,
+			wantLeft: map[kueue.ClusterQueueReference][]workload.Reference{
+				"cq-shallow": {"default/high-shallow"},
+			},
 			wantEvents: []utiltesting.EventRecord{
 				utiltesting.MakeEventRecord("default", "low-x1", "EvictedDueToPreempted", corev1.EventTypeNormal).Obj(),
 				utiltesting.MakeEventRecord("default", "low-x1", "Preempted", corev1.EventTypeNormal).Obj(),
 				utiltesting.MakeEventRecord("default", "high-shallow", "PreemptedWorkload", corev1.EventTypeNormal).Obj(),
 			},
-			featureGates: crossPlannerGates,
 		},
 		"cross-planner DRA preemption: native preempts lower-priority shallow workload": {
 			nodes:           nodes,
@@ -2823,21 +2823,21 @@ func TestScheduleForTASDRACrossPlanner(t *testing.T) {
 					Obj(),
 				*makeGPUWorkload("high-native", "lq-native", 10).Obj(),
 			},
-			wantLeft: map[kueue.ClusterQueueReference][]workload.Reference{
-				"cq-native": {"default/high-native"},
-			},
 			eventCmpOpts: cmp.Options{
 				eventIgnoreMessage,
 				cmpopts.IgnoreSliceElements(func(e utiltesting.EventRecord) bool {
 					return e.Key.Name == "high-native" && e.EventType == corev1.EventTypeWarning
 				}),
 			},
+			featureGates: crossPlannerGates,
+			wantLeft: map[kueue.ClusterQueueReference][]workload.Reference{
+				"cq-native": {"default/high-native"},
+			},
 			wantEvents: []utiltesting.EventRecord{
 				utiltesting.MakeEventRecord("default", "low-x1", "EvictedDueToPreempted", corev1.EventTypeNormal).Obj(),
 				utiltesting.MakeEventRecord("default", "low-x1", "Preempted", corev1.EventTypeNormal).Obj(),
 				utiltesting.MakeEventRecord("default", "high-native", "PreemptedWorkload", corev1.EventTypeNormal).Obj(),
 			},
-			featureGates: crossPlannerGates,
 		},
 		"residual TAS pod DRA release: deleting pod on x1 defers admission across shallow and native without preempting": {
 			nodes:           nodes,
@@ -2860,20 +2860,20 @@ func TestScheduleForTASDRACrossPlanner(t *testing.T) {
 				*makeGPUWorkload("wl-shallow", "lq-shallow", 10).Obj(),
 				*makeGPUWorkload("wl-native", "lq-native", 5).Obj(),
 			},
-			wantLeft: map[kueue.ClusterQueueReference][]workload.Reference{
-				"cq-shallow": {"default/wl-shallow"},
-				"cq-native":  {"default/wl-native"},
-			},
 			eventCmpOpts: cmp.Options{
 				eventIgnoreMessage,
 				cmpopts.IgnoreFields(utiltesting.EventRecord{}, "Reason"),
 				cmpopts.SortSlices(utiltesting.SortEvents),
 			},
+			featureGates: crossPlannerGates,
+			wantLeft: map[kueue.ClusterQueueReference][]workload.Reference{
+				"cq-shallow": {"default/wl-shallow"},
+				"cq-native":  {"default/wl-native"},
+			},
 			wantEvents: []utiltesting.EventRecord{
 				utiltesting.MakeEventRecord("default", "wl-native", "", corev1.EventTypeWarning).Obj(),
 				utiltesting.MakeEventRecord("default", "wl-shallow", "", corev1.EventTypeWarning).Obj(),
 			},
-			featureGates: crossPlannerGates,
 		},
 		"Deep planner rejects DRA workload as AssignmentError while Native and Shallow admit on the same DRA nodes": {
 			nodes:           nodes,
@@ -2891,16 +2891,17 @@ func TestScheduleForTASDRACrossPlanner(t *testing.T) {
 				*makeGPUWorkload("wl-native", "lq-native", 5).Obj(),
 				*makeGPUWorkload("wl-shallow", "lq-shallow", 1).Obj(),
 			},
+			eventCmpOpts: cmp.Options{
+				eventIgnoreMessage,
+				cmpopts.SortSlices(utiltesting.SortEvents),
+			},
+			featureGates: crossPlannerGates,
 			wantNewAssignments: map[workload.Reference]kueue.Admission{
 				"default/wl-native":  makeAdmission("cq-native", "x1"),
 				"default/wl-shallow": makeAdmission("cq-shallow", "x2"),
 			},
 			wantInadmissibleLeft: map[kueue.ClusterQueueReference][]workload.Reference{
 				"cq-deep": {"default/wl-deep"},
-			},
-			eventCmpOpts: cmp.Options{
-				eventIgnoreMessage,
-				cmpopts.SortSlices(utiltesting.SortEvents),
 			},
 			wantEvents: []utiltesting.EventRecord{
 				utiltesting.MakeEventRecord("default", "wl-deep", kueue.WorkloadQuotaReservedReasonAssignmentError, corev1.EventTypeWarning).Obj(),
@@ -2909,7 +2910,6 @@ func TestScheduleForTASDRACrossPlanner(t *testing.T) {
 				utiltesting.MakeEventRecord("default", "wl-shallow", "QuotaReserved", corev1.EventTypeNormal).Obj(),
 				utiltesting.MakeEventRecord("default", "wl-shallow", "Admitted", corev1.EventTypeNormal).Obj(),
 			},
-			featureGates: crossPlannerGates,
 		},
 	}
 
