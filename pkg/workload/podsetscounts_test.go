@@ -318,6 +318,26 @@ func TestApplyPodSetCounts(t *testing.T) {
 		Reason:             kueue.WorkloadEvictedByPreemption,
 		LastTransitionTime: metav1.NewTime(now),
 	}
+	deactivatedCondition := metav1.Condition{
+		Type:               kueue.WorkloadEvicted,
+		Status:             metav1.ConditionTrue,
+		Reason:             kueue.WorkloadDeactivated,
+		LastTransitionTime: metav1.NewTime(now),
+	}
+	deactivationEviction := kueue.WorkloadSchedulingStatsEviction{Reason: kueue.WorkloadDeactivated, Count: 1}
+	preemptionEviction := kueue.WorkloadSchedulingStatsEviction{Reason: kueue.WorkloadEvictedByPreemption, Count: 1}
+	requeuedAfterDeactivation := metav1.Condition{
+		Type:               kueue.WorkloadRequeued,
+		Status:             metav1.ConditionFalse,
+		Reason:             kueue.WorkloadDeactivated,
+		LastTransitionTime: metav1.NewTime(now),
+	}
+	requeuedOnReactivation := metav1.Condition{
+		Type:               kueue.WorkloadRequeued,
+		Status:             metav1.ConditionTrue,
+		Reason:             kueue.WorkloadReactivated,
+		LastTransitionTime: metav1.NewTime(now),
+	}
 
 	type args struct {
 		wl     *kueue.Workload
@@ -517,6 +537,88 @@ func TestApplyPodSetCounts(t *testing.T) {
 			want: pendingElasticWorkload.Clone().
 				Conditions(evictedCondition).
 				PodSets(kueue.PodSet{Name: "workers", Count: 3, MinCount: new(int32(1))}).
+				Obj(),
+		},
+		"raise minimum of a reactivated initial workload that never held quota": {
+			args: args{
+				wl: pendingElasticWorkload.Clone().
+					Conditions(deactivatedCondition).
+					SchedulingStatsEviction(deactivationEviction).
+					PodSets(kueue.PodSet{Name: "workers", Count: 3, MinCount: new(int32(3))}).
+					Obj(),
+				counts: PodSetsCounts{"workers": 5},
+			},
+			partialScaleUp: true,
+			want: pendingElasticWorkload.Clone().
+				Conditions(deactivatedCondition).
+				SchedulingStatsEviction(deactivationEviction).
+				PodSets(kueue.PodSet{Name: "workers", Count: 5, MinCount: new(int32(5))}).
+				Obj(),
+		},
+		"lower minimum of a reactivated initial workload that never held quota": {
+			args: args{
+				wl: pendingElasticWorkload.Clone().
+					Conditions(deactivatedCondition).
+					SchedulingStatsEviction(deactivationEviction).
+					PodSets(kueue.PodSet{Name: "workers", Count: 3, MinCount: new(int32(3))}).
+					Obj(),
+				counts: PodSetsCounts{"workers": 1},
+			},
+			partialScaleUp: true,
+			want: pendingElasticWorkload.Clone().
+				Conditions(deactivatedCondition).
+				SchedulingStatsEviction(deactivationEviction).
+				PodSets(kueue.PodSet{Name: "workers", Count: 1, MinCount: new(int32(1))}).
+				Obj(),
+		},
+		"keep minimum of a deactivated initial workload that released quota": {
+			args: args{
+				wl: pendingElasticWorkload.Clone().
+					Conditions(deactivatedCondition, requeuedAfterDeactivation).
+					SchedulingStatsEviction(deactivationEviction).
+					PodSets(kueue.PodSet{Name: "workers", Count: 3, MinCount: new(int32(3))}).
+					Obj(),
+				counts: PodSetsCounts{"workers": 5},
+			},
+			partialScaleUp: true,
+			want: pendingElasticWorkload.Clone().
+				Conditions(deactivatedCondition, requeuedAfterDeactivation).
+				SchedulingStatsEviction(deactivationEviction).
+				PodSets(kueue.PodSet{Name: "workers", Count: 5, MinCount: new(int32(3))}).
+				Obj(),
+		},
+		"keep minimum of a reactivated initial workload that released quota": {
+			args: args{
+				wl: pendingElasticWorkload.Clone().
+					Conditions(deactivatedCondition, requeuedOnReactivation).
+					SchedulingStatsEviction(deactivationEviction).
+					PodSets(kueue.PodSet{Name: "workers", Count: 3, MinCount: new(int32(3))}).
+					Obj(),
+				counts: PodSetsCounts{"workers": 5},
+			},
+			partialScaleUp: true,
+			want: pendingElasticWorkload.Clone().
+				Conditions(deactivatedCondition, requeuedOnReactivation).
+				SchedulingStatsEviction(deactivationEviction).
+				PodSets(kueue.PodSet{Name: "workers", Count: 5, MinCount: new(int32(3))}).
+				Obj(),
+		},
+		"keep minimum of a deactivated initial workload preempted earlier": {
+			args: args{
+				wl: pendingElasticWorkload.Clone().
+					Conditions(deactivatedCondition).
+					SchedulingStatsEviction(preemptionEviction).
+					SchedulingStatsEviction(deactivationEviction).
+					PodSets(kueue.PodSet{Name: "workers", Count: 3, MinCount: new(int32(3))}).
+					Obj(),
+				counts: PodSetsCounts{"workers": 5},
+			},
+			partialScaleUp: true,
+			want: pendingElasticWorkload.Clone().
+				Conditions(deactivatedCondition).
+				SchedulingStatsEviction(preemptionEviction).
+				SchedulingStatsEviction(deactivationEviction).
+				PodSets(kueue.PodSet{Name: "workers", Count: 5, MinCount: new(int32(3))}).
 				Obj(),
 		},
 		"keep minimum of a pending scale-up slice on scale-up": {
