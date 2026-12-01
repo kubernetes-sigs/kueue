@@ -149,6 +149,12 @@ cq1    cohort1   1                   2                    true     60m
 					AdmittedWorkloads(6).
 					Condition(kueue.ClusterQueueActive, metav1.ConditionTrue, "", "").
 					Obj(),
+				utiltestingapi.MakeClusterQueue("cq4").
+					Creation(testStartTime.Add(-4*time.Hour).Truncate(time.Second)).
+					PendingWorkloads(7).
+					AdmittedWorkloads(8).
+					Condition(kueue.ClusterQueueActive, metav1.ConditionTrue, "", "").
+					Obj(),
 			},
 			wantOut: `NAME   COHORT    PENDING WORKLOADS   ADMITTED WORKLOADS   ACTIVE   AGE
 cq1    cohort1   1                   2                    true     60m
@@ -176,6 +182,12 @@ cq1    cohort1   1                   2                    true     60m
 					Cohort("cohort2").
 					PendingWorkloads(5).
 					AdmittedWorkloads(6).
+					Condition(kueue.ClusterQueueActive, metav1.ConditionFalse, "", "").
+					Obj(),
+				utiltestingapi.MakeClusterQueue("cq4").
+					Creation(testStartTime.Add(-4*time.Hour).Truncate(time.Second)).
+					PendingWorkloads(7).
+					AdmittedWorkloads(8).
 					Condition(kueue.ClusterQueueActive, metav1.ConditionFalse, "", "").
 					Obj(),
 			},
