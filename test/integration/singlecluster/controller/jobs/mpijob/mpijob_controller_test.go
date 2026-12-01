@@ -664,15 +664,11 @@ var _ = ginkgo.Describe("Job controller when waitForPodsReady enabled", func() {
 			g.Expect(createdJob.Spec.RunPolicy.Suspend).Should(gomega.Equal(new(false)))
 		}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
 
+		ginkgo.By("Set PodsScheduled=False")
 		integration.SetPodsScheduledCondition(ctx, k8sClient, wlLookupKey, metav1.Condition{
 			Status: metav1.ConditionFalse,
 			Reason: kueue.WorkloadWaitForScheduling,
 		})
-
-		ginkgo.By("Update the job status to simulate its progress towards completion")
-		createdJob.Status = kfmpi.JobStatus{}
-		gomega.Expect(k8sClient.Status().Update(ctx, createdJob)).Should(gomega.Succeed())
-		gomega.Expect(k8sClient.Get(ctx, lookupKey, createdJob)).Should(gomega.Succeed())
 
 		ginkgo.By("Verify the PodsReady condition is added")
 		gomega.Eventually(func(g gomega.Gomega) {
@@ -739,15 +735,11 @@ var _ = ginkgo.Describe("Job controller when waitForPodsReady enabled", func() {
 			g.Expect(createdJob.Spec.RunPolicy.Suspend).Should(gomega.Equal(new(false)))
 		}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
 
+		ginkgo.By("Set PodsScheduled=False")
 		integration.SetPodsScheduledCondition(ctx, k8sClient, wlLookupKey, metav1.Condition{
 			Status: metav1.ConditionFalse,
 			Reason: kueue.WorkloadWaitForScheduling,
 		})
-
-		ginkgo.By("Update the job status to simulate its progress towards completion")
-		createdJob.Status = kfmpi.JobStatus{}
-		gomega.Expect(k8sClient.Status().Update(ctx, createdJob)).Should(gomega.Succeed())
-		gomega.Expect(k8sClient.Get(ctx, lookupKey, createdJob)).Should(gomega.Succeed())
 
 		ginkgo.By("Verify the PodsReady condition is added")
 		gomega.Eventually(func(g gomega.Gomega) {
@@ -810,11 +802,6 @@ var _ = ginkgo.Describe("Job controller when waitForPodsReady enabled", func() {
 			g.Expect(k8sClient.Get(ctx, lookupKey, createdJob)).Should(gomega.Succeed())
 			g.Expect(createdJob.Spec.RunPolicy.Suspend).Should(gomega.Equal(new(false)))
 		}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
-
-		ginkgo.By("Update the job status to simulate its progress towards completion")
-		createdJob.Status = kfmpi.JobStatus{}
-		gomega.Expect(k8sClient.Status().Update(ctx, createdJob)).Should(gomega.Succeed())
-		gomega.Expect(k8sClient.Get(ctx, lookupKey, createdJob)).Should(gomega.Succeed())
 
 		ginkgo.By("Verify the PodsReady condition is added")
 		gomega.Eventually(func(g gomega.Gomega) {
@@ -953,7 +940,7 @@ var _ = ginkgo.Describe("Job controller when waitForPodsReady enabled", func() {
 			g.Expect(createdJob.Spec.RunPolicy.Suspend).Should(gomega.Equal(new(false)))
 		}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
 
-		ginkgo.By("Update the workload status")
+		ginkgo.By("Wait for PodsReady=False")
 		gomega.Eventually(func(g gomega.Gomega) {
 			g.Expect(k8sClient.Get(ctx, wlLookupKey, createdWorkload)).Should(gomega.Succeed())
 			g.Expect(apimeta.FindStatusCondition(createdWorkload.Status.Conditions, kueue.WorkloadPodsReady)).Should(
@@ -979,7 +966,7 @@ var _ = ginkgo.Describe("Job controller when waitForPodsReady enabled", func() {
 		gomega.Expect(k8sClient.Status().Update(ctx, createdJob)).Should(gomega.Succeed())
 		gomega.Expect(k8sClient.Get(ctx, lookupKey, createdJob)).Should(gomega.Succeed())
 
-		ginkgo.By("Verify the PodsReady condition is added")
+		ginkgo.By("Verify PodsReady is updated")
 		gomega.Eventually(func(g gomega.Gomega) {
 			g.Expect(k8sClient.Get(ctx, wlLookupKey, createdWorkload)).Should(gomega.Succeed())
 			g.Expect(apimeta.FindStatusCondition(createdWorkload.Status.Conditions, kueue.WorkloadPodsReady)).Should(
@@ -1054,7 +1041,7 @@ var _ = ginkgo.Describe("Job controller when waitForPodsReady enabled", func() {
 		gomega.Expect(k8sClient.Status().Update(ctx, createdJob)).Should(gomega.Succeed())
 		gomega.Expect(k8sClient.Get(ctx, lookupKey, createdJob)).Should(gomega.Succeed())
 
-		ginkgo.By("Update the workload status")
+		ginkgo.By("Wait for PodsReady=True")
 		gomega.Eventually(func(g gomega.Gomega) {
 			g.Expect(k8sClient.Get(ctx, wlLookupKey, createdWorkload)).Should(gomega.Succeed())
 			g.Expect(apimeta.FindStatusCondition(createdWorkload.Status.Conditions, kueue.WorkloadPodsReady)).Should(
@@ -1067,7 +1054,7 @@ var _ = ginkgo.Describe("Job controller when waitForPodsReady enabled", func() {
 			)
 		}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
 
-		ginkgo.By("Update the job status to simulate its progress towards completion")
+		ginkgo.By("Update the job status to suspended")
 		createdJob.Status = kfmpi.JobStatus{
 			Conditions: []kfmpi.JobCondition{
 				{
@@ -1084,7 +1071,7 @@ var _ = ginkgo.Describe("Job controller when waitForPodsReady enabled", func() {
 		integration.SetQuotaReservation(ctx, k8sClient, wlLookupKey, nil)
 		integration.SyncAdmittedConditionForWorkloads(ctx, k8sClient, createdWorkload)
 
-		ginkgo.By("Verify the PodsReady condition is added")
+		ginkgo.By("Verify PodsReady is updated")
 		gomega.Eventually(func(g gomega.Gomega) {
 			g.Expect(k8sClient.Get(ctx, wlLookupKey, createdWorkload)).Should(gomega.Succeed())
 			g.Expect(apimeta.FindStatusCondition(createdWorkload.Status.Conditions, kueue.WorkloadPodsReady)).Should(
