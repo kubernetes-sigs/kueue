@@ -857,8 +857,10 @@ func TestPreemptionDiagnosticEvents(t *testing.T) {
 			cqCache := schdcache.New(cl)
 			recorder := &utiltesting.EventRecorder{}
 			sched := New(qcache.NewManagerForUnitTests(cl, cqCache), cqCache, cl, recorder)
-			e := entry{quotaReservedReason: kueue.WorkloadQuotaReservedReasonWaitingForQuota}
-			e.Info = *workload.NewInfo(log, wl)
+			e := entry{
+				Info:                *workload.NewInfo(log, wl),
+				quotaReservedReason: kueue.WorkloadQuotaReservedReasonWaitingForQuota,
+			}
 			e.recordAssignment(assignmentResult{
 				assignment: flavorassigner.Assignment{PodSets: []flavorassigner.PodSetAssignment{{
 					Name:   kueue.DefaultPodSetName,
