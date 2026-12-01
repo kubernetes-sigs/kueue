@@ -50,7 +50,6 @@ import (
 	"sigs.k8s.io/kueue/pkg/controller/core/indexer"
 	"sigs.k8s.io/kueue/pkg/features"
 	"sigs.k8s.io/kueue/pkg/metrics"
-	"sigs.k8s.io/kueue/pkg/resources"
 	afs "sigs.k8s.io/kueue/pkg/util/admissionfairsharing"
 	utilqueue "sigs.k8s.io/kueue/pkg/util/queue"
 	"sigs.k8s.io/kueue/pkg/util/roletracker"
@@ -380,9 +379,9 @@ func (r *LocalQueueReconciler) initializeAfsIfNeeded(lq *kueue.LocalQueue) (hadC
 	// The merge can slightly over-count: a second settlement before this reconcile
 	// folds alpha(elapsed) of live usage, which after a restart overlaps the persisted
 	// status; bounded by the short pre-reconcile window and decaying within a half-life.
-	seeded := resources.Resources{}
+	seeded := queueafs.Usage{}
 	if hasStatus {
-		seeded = resources.FromResourceList(lq.Status.FairSharing.AdmissionFairSharingStatus.ConsumedResources)
+		seeded = queueafs.UsageFromResourceList(lq.Status.FairSharing.AdmissionFairSharingStatus.ConsumedResources)
 	}
 	entry = r.queues.AfsUsageLedger.Update(lqKey, func(old queueafs.UsageLedgerEntry, found bool) queueafs.UsageLedgerEntry {
 		hadCache = found
@@ -409,11 +408,11 @@ func (r *LocalQueueReconciler) reconcileConsumedUsage(ctx context.Context, lq *k
 
 	if halfLifeTime == 0 {
 		entry, _ := r.queues.AfsUsageLedger.Get(lqKey)
-		if err := r.updateAdmissionFsStatus(ctx, lq, resources.Resources{}, entry.PendingPenalty(), now); err != nil {
+		if err := r.updateAdmissionFsStatus(ctx, lq, queueafs.Usage{}, entry.PendingPenalty(), now); err != nil {
 			return fmt.Errorf("resetting LocalQueue status: %w", err)
 		}
 		r.queues.AfsUsageLedger.Update(lqKey, func(old queueafs.UsageLedgerEntry, found bool) queueafs.UsageLedgerEntry {
-			old.Resources = resources.Resources{}
+			old.Resources = queueafs.Usage{}
 			old.LastUpdate = now
 			old.StatusAccounted = old.StatusAccounted || !found
 			return old
@@ -469,7 +468,7 @@ func (r *LocalQueueReconciler) reconcileConsumedUsage(ctx context.Context, lq *k
 
 // reportAfsUsage takes both halves from the caller's single ledger read so the
 // reported pair is consistent.
-func (r *LocalQueueReconciler) reportAfsUsage(lq *kueue.LocalQueue, consumedResources, penalty resources.Resources) {
+func (r *LocalQueueReconciler) reportAfsUsage(lq *kueue.LocalQueue, consumedResources, penalty queueafs.Usage) {
 	if !afs.Enabled(r.admissionFSConfig) {
 		return
 	}
@@ -486,7 +485,7 @@ func (r *LocalQueueReconciler) reportAfsUsage(lq *kueue.LocalQueue, consumedReso
 	)
 }
 
-func (r *LocalQueueReconciler) updateAdmissionFsStatus(ctx context.Context, lq *kueue.LocalQueue, consumedResources, penalty resources.Resources, lastUpdate time.Time) error {
+func (r *LocalQueueReconciler) updateAdmissionFsStatus(ctx context.Context, lq *kueue.LocalQueue, consumedResources, penalty queueafs.Usage, lastUpdate time.Time) error {
 	lq.Status.FairSharing.AdmissionFairSharingStatus.ConsumedResources = consumedResources.AsResourceList()
 	lq.Status.FairSharing.AdmissionFairSharingStatus.LastUpdate = metav1.NewTime(lastUpdate)
 	if err := r.client.Status().Update(ctx, lq); err != nil {

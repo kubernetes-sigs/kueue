@@ -30,8 +30,8 @@ import (
 
 	config "sigs.k8s.io/kueue/apis/config/v1beta2"
 	kueue "sigs.k8s.io/kueue/apis/kueue/v1beta2"
+	queueafs "sigs.k8s.io/kueue/pkg/cache/queue/afs"
 	"sigs.k8s.io/kueue/pkg/features"
-	"sigs.k8s.io/kueue/pkg/resources"
 )
 
 func ResourceWeights(cqAdmissionScope *kueue.AdmissionScope, afsConfig *config.AdmissionFairSharing) (bool, map[corev1.ResourceName]float64) {
@@ -51,7 +51,7 @@ func calculateAlphaRate(sampling, halfLifeTime float64) float64 {
 	return 1.0 - math.Pow(0.5, sampling/halfLifeTime)
 }
 
-func CalculateEntryPenalty(totalRequests resources.Resources, afs *config.AdmissionFairSharing) resources.Resources {
+func CalculateEntryPenalty(totalRequests queueafs.Usage, afs *config.AdmissionFairSharing) queueafs.Usage {
 	alpha := calculateAlphaRate(
 		afs.UsageSamplingInterval.Seconds(),
 		afs.UsageHalfLifeTime.Seconds(),
@@ -84,7 +84,7 @@ func ResolveLQWeight(ctx context.Context, c client.Client, lqObjKey client.Objec
 
 // CalculateUsage computes fair-sharing usage from consumed resources and penalties.
 // Keys are iterated in sorted order for deterministic results.
-func CalculateUsage(consumed, penalty resources.Resources, lqWeight float64, resWeights map[corev1.ResourceName]float64) float64 {
+func CalculateUsage(consumed, penalty queueafs.Usage, lqWeight float64, resWeights map[corev1.ResourceName]float64) float64 {
 	allResources := consumed.Add(penalty)
 	var usage float64
 	for _, resName := range slices.Sorted(maps.Keys(allResources)) {
@@ -106,7 +106,7 @@ func Enabled(afsConfig *config.AdmissionFairSharing) bool {
 	return afsConfig != nil && features.Enabled(features.AdmissionFairSharing)
 }
 
-func CalculateDecayedConsumed(oldUsage, newUsage resources.Resources, elapsed, halfLifeTime float64) resources.Resources {
+func CalculateDecayedConsumed(oldUsage, newUsage queueafs.Usage, elapsed, halfLifeTime float64) queueafs.Usage {
 	alpha := calculateAlphaRate(elapsed, halfLifeTime)
 	return oldUsage.MulFloatRoundDown(1 - alpha).Add(newUsage.MulFloatRoundDown(alpha))
 }

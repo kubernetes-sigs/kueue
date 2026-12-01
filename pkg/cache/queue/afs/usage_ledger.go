@@ -22,7 +22,6 @@ import (
 
 	corev1 "k8s.io/api/core/v1"
 
-	"sigs.k8s.io/kueue/pkg/resources"
 	utilmaps "sigs.k8s.io/kueue/pkg/util/maps"
 	utilqueue "sigs.k8s.io/kueue/pkg/util/queue"
 )
@@ -39,16 +38,16 @@ type WorkloadReference string
 // literal, so fields they do not touch are carried forward by construction.
 type UsageLedgerEntry struct {
 	// Resources is the decayed consumed history.
-	Resources resources.Resources
+	Resources Usage
 	// pendingPenalty is the aggregate of the entry penalties not yet settled
 	// into Resources, kept equal to the sum of penaltyRecords by withPenalty
 	// and WithoutPenalty — the only operations that touch the pair.
-	pendingPenalty resources.Resources
+	pendingPenalty Usage
 	// penaltyRecords is the pending penalty per Workload. Recording per
 	// Workload makes the operations idempotent: re-pushing replaces the
 	// Workload's record, and rollback or deletion subtracts exactly what was
 	// recorded.
-	penaltyRecords map[WorkloadReference]resources.Resources
+	penaltyRecords map[WorkloadReference]Usage
 	// LastUpdate anchors the decay clock: when Resources was last decayed,
 	// or when the entry was created.
 	LastUpdate time.Time
@@ -60,7 +59,7 @@ type UsageLedgerEntry struct {
 
 // PendingPenalty returns the aggregate penalty awaiting settlement. The returned
 // map is shared with the entry and must be treated as read-only.
-func (e UsageLedgerEntry) PendingPenalty() resources.Resources {
+func (e UsageLedgerEntry) PendingPenalty() Usage {
 	return e.pendingPenalty
 }
 
@@ -73,11 +72,11 @@ func (e UsageLedgerEntry) HasPenaltyRecord(wlKey WorkloadReference) bool {
 // withPenalty sets the Workload's pending penalty, replacing any previous record,
 // and keeps the aggregate in sync. It copies rather than mutates the maps, which
 // are shared with readers that fetched the entry via Get.
-func (e UsageLedgerEntry) withPenalty(wlKey WorkloadReference, penalty resources.Resources) UsageLedgerEntry {
+func (e UsageLedgerEntry) withPenalty(wlKey WorkloadReference, penalty Usage) UsageLedgerEntry {
 	e, _ = e.WithoutPenalty(wlKey)
 	records := maps.Clone(e.penaltyRecords)
 	if records == nil {
-		records = make(map[WorkloadReference]resources.Resources, 1)
+		records = make(map[WorkloadReference]Usage, 1)
 	}
 	records[wlKey] = maps.Clone(penalty)
 	e.penaltyRecords = records
@@ -89,7 +88,7 @@ func (e UsageLedgerEntry) withPenalty(wlKey WorkloadReference, penalty resources
 // aggregate, returning the removed amount (nil if none was recorded). The
 // aggregate only ever accumulates recorded amounts, so the subtraction is exact
 // and needs no clamping. Like withPenalty, it copies the shared maps.
-func (e UsageLedgerEntry) WithoutPenalty(wlKey WorkloadReference) (UsageLedgerEntry, resources.Resources) {
+func (e UsageLedgerEntry) WithoutPenalty(wlKey WorkloadReference) (UsageLedgerEntry, Usage) {
 	recorded, found := e.penaltyRecords[wlKey]
 	if !found {
 		return e, nil
@@ -131,7 +130,7 @@ func NewAfsUsageLedger() *AfsUsageLedger {
 // consumed history in tests; production writers must use Update.
 func (a *AfsUsageLedger) SetForTest(lqKey utilqueue.LocalQueueReference, consumed corev1.ResourceList, lastUpdate time.Time) {
 	a.entries.Add(lqKey, UsageLedgerEntry{
-		Resources:  resources.FromResourceList(consumed),
+		Resources:  UsageFromResourceList(consumed),
 		LastUpdate: lastUpdate,
 	})
 }

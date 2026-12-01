@@ -1690,8 +1690,8 @@ const (
 
 // filterByNames returns a new Resources containing only resources whose names
 // are in the allowed set.
-func filterByNames(requests resources.Resources, allowed sets.Set[corev1.ResourceName]) resources.Resources {
-	filtered := make(resources.Resources, len(requests))
+func filterByNames(requests queueafs.Usage, allowed sets.Set[corev1.ResourceName]) queueafs.Usage {
+	filtered := make(queueafs.Usage, len(requests))
 	for name, qty := range requests {
 		if allowed.Has(name) {
 			filtered[name] = qty
