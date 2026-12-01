@@ -23,7 +23,6 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
-	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	configapi "sigs.k8s.io/kueue/apis/config/v1beta2"
@@ -50,16 +49,13 @@ var _ = ginkgo.Describe("Configurable Preemption", ginkgo.Label("feature:configu
 	priorityLabel := "test-priority-label"
 	preemptionConfig := utiltestingalpha.MakePreemptionConfig(preemptionConfigName).
 		Rule("preempt-within-cq-lower-priority", kueuealpha.Always,
-			kueuealpha.PreemptionConfigPreemptionCandidateSelector{
-				Scope: kueuealpha.WithinClusterQueue,
-				NumericLabels: []kueuealpha.PreemptionConfigNumericLabelConstraint{
-					{
-						Key:           priorityLabel,
-						FallbackValue: ptr.To[int32](0),
-						Comparison:    ptr.To(kueuealpha.LessThan),
-					},
-				},
-			},
+			utiltestingalpha.MakeCandidateSelector(kueuealpha.WithinClusterQueue).
+				NumericLabels(
+					utiltestingalpha.MakeNumericLabelConstraint(priorityLabel).
+						FallbackValue(0).
+						Comparison(kueuealpha.LessThan).
+						Obj(),
+				).Obj(),
 		).Obj()
 
 	ginkgo.BeforeAll(func() {
