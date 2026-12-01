@@ -1277,7 +1277,8 @@ func onlyFloorEncodingDiffers(local, remote *kueue.Workload) bool {
 		if (ps.PartialScaleUp == nil) == (localPS.PartialScaleUp == nil) || ps.Count != localPS.Count {
 			continue
 		}
-		if floorValue(localPS) == nil || !ptr.Equal(floorValue(ps), floorValue(localPS)) {
+		localFloor, remoteFloor := floorValue(localPS), floorValue(ps)
+		if localFloor == nil || remoteFloor == nil || min(*localFloor, localPS.Count) != min(*remoteFloor, ps.Count) {
 			continue
 		}
 		if ps.PartialScaleUp != nil && ps.MinCount != nil || localPS.PartialScaleUp != nil && localPS.MinCount != nil {

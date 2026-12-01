@@ -7182,7 +7182,12 @@ func TestOnlyFloorEncodingDiffers(t *testing.T) {
 	}{
 		"local typed, remote legacy": {local: elastic.Clone().PodSets(typed).Obj(), remote: remote.Clone().PodSets(legacy).Obj(), want: true},
 		"local legacy, remote typed": {local: elastic.Clone().PodSets(legacy).Obj(), remote: remote.Clone().PodSets(typed).Obj(), want: true},
-		"same encoding":              {local: elastic.Clone().PodSets(typed).Obj(), remote: remote.Clone().PodSets(typed).Obj()},
+		"typed floor above count equals a legacy floor at count": {
+			local:  elastic.Clone().PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 4).PartialScaleUpMinCount(6).Obj()).Obj(),
+			remote: remote.Clone().PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 4).SetMinimumCount(4).Obj()).Obj(),
+			want:   true,
+		},
+		"same encoding": {local: elastic.Clone().PodSets(typed).Obj(), remote: remote.Clone().PodSets(typed).Obj()},
 		"different floor": {
 			local:  elastic.Clone().PodSets(legacy).Obj(),
 			remote: remote.Clone().PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 4).PartialScaleUpMinCount(1).Obj()).Obj(),
