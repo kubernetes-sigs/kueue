@@ -2151,12 +2151,12 @@ func TestGetCacheLQ(t *testing.T) {
 				key:               "ns/lq-a",
 				resourceFormatter: resources.NewResourceFormatter(),
 			}},
-		"LQ doesnt exist": {
+		"LQ does not exist": {
 			getLq:          utiltestingapi.MakeLocalQueue("non-existing-lq", "ns").ClusterQueue("cq").Obj(),
 			getCQReference: "cq",
 			wantErr:        errQNotFound,
 		},
-		"CQ doesnt exist": {
+		"CQ does not exist": {
 			getLq:          lq,
 			getCQReference: "non-existing-cq",
 			wantErr:        ErrCqNotFound,
