@@ -206,6 +206,8 @@ func ForKind(kind schema.GroupVersionKind) interface{} {
 		return &kueuev1beta2.PodSetPartialPreemptionApplyConfiguration{}
 	case v1beta2.SchemeGroupVersion.WithKind("PodSetPartialPreemptionStatus"):
 		return &kueuev1beta2.PodSetPartialPreemptionStatusApplyConfiguration{}
+	case v1beta2.SchemeGroupVersion.WithKind("PodSetPartialScaleUp"):
+		return &kueuev1beta2.PodSetPartialScaleUpApplyConfiguration{}
 	case v1beta2.SchemeGroupVersion.WithKind("PodSetRequest"):
 		return &kueuev1beta2.PodSetRequestApplyConfiguration{}
 	case v1beta2.SchemeGroupVersion.WithKind("PodsetSliceRequiredTopologyConstraint"):

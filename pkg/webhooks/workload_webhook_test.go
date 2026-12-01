@@ -17,6 +17,7 @@ limitations under the License.
 package webhooks
 
 import (
+	"fmt"
 	"slices"
 	"testing"
 	"time"
@@ -756,7 +757,7 @@ func TestValidateWorkload(t *testing.T) {
 				field.Invalid(specPath.Child("podSets"), 1, ""),
 			}.ToAggregate(),
 		},
-		"elastic partial scale-up first-create shape (one minCount podSet) is accepted": {
+		"elastic minCount podSet is accepted with the partial scale-up gate on": {
 			featureGates: map[featuregate.Feature]bool{
 				features.ElasticJobsViaWorkloadSlicesWithPartialReplicaScaleUp: true,
 			},
@@ -766,15 +767,15 @@ func TestValidateWorkload(t *testing.T) {
 				Obj(),
 			wantErr: nil,
 		},
-		"elastic partial scale-up probe shape (multiple minCount podSets) is accepted": {
+		"elastic partial scale-up floors on several podSets are accepted": {
 			featureGates: map[featuregate.Feature]bool{
 				features.ElasticJobsViaWorkloadSlicesWithPartialReplicaScaleUp: true,
 			},
 			workload: utiltestingapi.MakeWorkload(testWorkloadName, testWorkloadNamespace).
 				Annotation(workloadslicing.EnabledAnnotationKey, workloadslicing.EnabledAnnotationValue).
 				PodSets(
-					*utiltestingapi.MakePodSet("group-a", 10).SetMinimumCount(5).Obj(),
-					*utiltestingapi.MakePodSet("group-b", 10).SetMinimumCount(5).Obj(),
+					*utiltestingapi.MakePodSet("group-a", 10).PartialScaleUpMinCount(5).Obj(),
+					*utiltestingapi.MakePodSet("group-b", 10).PartialScaleUpMinCount(5).Obj(),
 				).
 				Obj(),
 			wantErr: nil,
@@ -2067,10 +2068,12 @@ func TestValidateWorkloadUpdate(t *testing.T) {
 	}
 }
 
-func TestValidateWorkloadUpdateScaleDownMinCount(t *testing.T) {
+func TestValidateWorkloadUpdateScaleDownPartialScaleUp(t *testing.T) {
 	testCases := map[string]struct {
-		oldMinCount           *int32
+		oldFloor              *int32
 		newCount              int32
+		newFloor              *int32
+		oldMinCount           *int32
 		newMinCount           *int32
 		disablePartialScaleUp bool
 		nonElastic            bool
@@ -2078,66 +2081,68 @@ func TestValidateWorkloadUpdateScaleDownMinCount(t *testing.T) {
 		changeTemplate        bool
 		wantImmutable         bool
 	}{
-		"cap minimum at the new count": {
+		"lower the floor with the count": {
+			oldFloor: new(int32(4)),
+			newCount: 1,
+			newFloor: new(int32(1)),
+		},
+		"lower the floor to zero": {
+			oldFloor: new(int32(4)),
+			newCount: 0,
+			newFloor: new(int32(0)),
+		},
+		"stage one writes a legacy floor when an admitted floorless slice shrinks": {
+			newCount:    1,
+			newMinCount: new(int32(1)),
+		},
+		"set a floor on scale-down": {
+			newCount: 1,
+			newFloor: new(int32(1)),
+		},
+		"reject changing the floor without scaling down": {
+			wantImmutable: true,
+			oldFloor:      new(int32(4)),
+			newCount:      4,
+			newFloor:      new(int32(1)),
+		},
+		"allow an older controller to cap its legacy minCount on scale-down": {
 			oldMinCount: new(int32(4)),
 			newCount:    1,
 			newMinCount: new(int32(1)),
 		},
-		"cap minimum at zero": {
-			oldMinCount: new(int32(4)),
-			newCount:    0,
-			newMinCount: new(int32(0)),
+		"reject lowering the legacy minimum below the new target": {
+			oldMinCount: new(int32(4)), newCount: 2, newMinCount: new(int32(1)), wantImmutable: true,
 		},
-		"reject changing the minimum without scaling down": {
-			oldMinCount:   new(int32(4)),
-			newCount:      4,
-			newMinCount:   new(int32(1)),
-			wantImmutable: true,
+		"reject raising the legacy minimum above its previous floor": {
+			oldMinCount: new(int32(2)), newCount: 3, newMinCount: new(int32(3)), wantImmutable: true,
 		},
-		"reject lowering the minimum below the new count": {
-			oldMinCount:   new(int32(4)),
-			newCount:      2,
-			newMinCount:   new(int32(1)),
-			wantImmutable: true,
+		"gate rollback allows capping a stored legacy minimum": {
+			oldMinCount: new(int32(4)), newCount: 1, newMinCount: new(int32(1)), disablePartialScaleUp: true,
 		},
-		"reject increasing the minimum to the new count": {
-			oldMinCount:   new(int32(2)),
-			newCount:      3,
-			newMinCount:   new(int32(3)),
-			wantImmutable: true,
-		},
-		"reject removing the minimum": {
-			oldMinCount:   new(int32(4)),
-			newCount:      1,
-			wantImmutable: true,
-		},
-		"reject changing the template during scale-down": {
-			oldMinCount:    new(int32(4)),
-			newCount:       1,
-			newMinCount:    new(int32(1)),
-			changeTemplate: true,
-			wantImmutable:  true,
-		},
-		"reject capping a stored minimum with partial scale-up disabled": {
-			oldMinCount:           new(int32(4)),
-			newCount:              1,
-			newMinCount:           new(int32(1)),
-			disablePartialScaleUp: true,
-			wantImmutable:         true,
+		"gate rollback allows capping a stored typed minimum": {
+			oldFloor: new(int32(4)), newCount: 1, newFloor: new(int32(1)), disablePartialScaleUp: true,
 		},
 		"reject capping a non-elastic workload minimum": {
-			oldMinCount:   new(int32(4)),
-			newCount:      1,
-			newMinCount:   new(int32(1)),
-			nonElastic:    true,
-			wantImmutable: true,
+			oldMinCount: new(int32(4)), newCount: 1, newMinCount: new(int32(1)), nonElastic: true, wantImmutable: true,
 		},
-		"reject capping the minimum before admission checks pass": {
-			oldMinCount:       new(int32(4)),
-			newCount:          1,
-			newMinCount:       new(int32(1)),
-			quotaReservedOnly: true,
-			wantImmutable:     true,
+		"the legacy minimum tracks a smaller target before admission checks pass": {
+			oldMinCount: new(int32(4)), newCount: 1, newMinCount: new(int32(1)), quotaReservedOnly: true,
+		},
+		"reject dropping an admitted legacy floor": {
+			oldMinCount: new(int32(2)), newCount: 4, wantImmutable: true,
+		},
+		"migrate the admitted legacy floor at unchanged target": {
+			oldMinCount: new(int32(2)), newCount: 4, newFloor: new(int32(2)),
+		},
+		"reject a different floor during migration": {
+			oldMinCount: new(int32(2)), newCount: 4, newFloor: new(int32(1)), wantImmutable: true,
+		},
+		"reject changing the template during scale-down": {
+			oldFloor:       new(int32(4)),
+			newCount:       1,
+			newFloor:       new(int32(1)),
+			changeTemplate: true,
+			wantImmutable:  true,
 		},
 	}
 	for name, tc := range testCases {
@@ -2147,21 +2152,28 @@ func TestValidateWorkloadUpdateScaleDownMinCount(t *testing.T) {
 				features.ElasticJobsViaWorkloadSlicesWithPartialReplicaScaleUp: !tc.disablePartialScaleUp,
 			})
 			now := time.Now()
-			workloadBuilder := utiltestingapi.MakeWorkload(testWorkloadName, testWorkloadNamespace).
+			builder := utiltestingapi.MakeWorkload(testWorkloadName, testWorkloadNamespace).
 				PodSets(*utiltestingapi.MakePodSet("workers", 4).Obj()).
 				ReserveQuotaAt(utiltestingapi.MakeAdmission("cluster-queue").
 					PodSets(kueue.PodSetAssignment{Name: "workers", Count: new(int32(4))}).Obj(), now)
 			if !tc.nonElastic {
-				workloadBuilder.Annotation(workloadslicing.EnabledAnnotationKey, workloadslicing.EnabledAnnotationValue)
+				builder.Annotation(workloadslicing.EnabledAnnotationKey, workloadslicing.EnabledAnnotationValue)
 			}
 			if !tc.quotaReservedOnly {
-				workloadBuilder.AdmittedAt(true, now)
+				builder.AdmittedAt(true, now)
 			}
-			before := workloadBuilder.Obj()
+			before := builder.Obj()
 			before.Spec.PodSets[0].MinCount = tc.oldMinCount
+			if tc.oldFloor != nil {
+				before.Spec.PodSets[0].PartialScaleUp = &kueue.PodSetPartialScaleUp{MinCount: *tc.oldFloor}
+			}
 			after := before.DeepCopy()
 			after.Spec.PodSets[0].Count = tc.newCount
 			after.Spec.PodSets[0].MinCount = tc.newMinCount
+			after.Spec.PodSets[0].PartialScaleUp = nil
+			if tc.newFloor != nil {
+				after.Spec.PodSets[0].PartialScaleUp = &kueue.PodSetPartialScaleUp{MinCount: *tc.newFloor}
+			}
 			if tc.changeTemplate {
 				after.Spec.PodSets[0].Template.Annotations = map[string]string{"example.com/changed": "true"}
 			}
@@ -2210,7 +2222,7 @@ func TestWorkloadWebhookDefault(t *testing.T) {
 			workload:    plainWorkload(),
 			wantCleared: false,
 		},
-		"PartialAdmission off, partial scale-up on, elastic workload: minCount kept": {
+		"PartialAdmission off, partial scale-up on, elastic workload: legacy minCount kept": {
 			featureGates: map[featuregate.Feature]bool{
 				features.PartialAdmission:                                      false,
 				features.ElasticJobsViaWorkloadSlicesWithPartialReplicaScaleUp: true,
@@ -2525,6 +2537,49 @@ func TestValidateWorkloadUpdatePartialPreemptionFloor(t *testing.T) {
 			errList := ValidateWorkloadUpdate(after, before)
 			if gotErr := len(errList) > 0; gotErr != tc.wantErr {
 				t.Errorf("ValidateWorkloadUpdate() error = %v (wantErr %v): %v", gotErr, tc.wantErr, errList)
+			}
+		})
+	}
+}
+
+func TestLegacyElasticWriterDuringUpgrade(t *testing.T) {
+	legacy := utiltestingapi.MakeWorkload("initial", "ns").
+		Annotation(workloadslicing.EnabledAnnotationKey, workloadslicing.EnabledAnnotationValue).
+		PodSets(*utiltestingapi.MakePodSet("a", 4).SetMinimumCount(4).Obj(),
+			*utiltestingapi.MakePodSet("b", 2).SetMinimumCount(2).Obj()).Obj()
+	wh := WorkloadWebhook{}
+	for _, gate := range []bool{true, false} {
+		t.Run(fmt.Sprintf("partialScaleUp=%v", gate), func(t *testing.T) {
+			features.SetFeatureGatesDuringTest(t, map[featuregate.Feature]bool{
+				features.ElasticJobsViaWorkloadSlices:                          true,
+				features.ElasticJobsViaWorkloadSlicesWithPartialReplicaScaleUp: gate,
+				features.PartialAdmission:                                      false,
+			})
+			before := legacy.DeepCopy()
+			if err := wh.Default(t.Context(), before); err != nil {
+				t.Fatal(err)
+			}
+			if (before.Spec.PodSets[0].MinCount != nil) != gate {
+				t.Fatal("unexpected defaulting of legacy writer")
+			}
+			if _, err := wh.ValidateCreate(t.Context(), before); err != nil {
+				t.Fatal(err)
+			}
+			status := legacy.DeepCopy()
+			status.Status.AccumulatedPastExecutionTimeSeconds = new(int32(0))
+			if _, err := wh.ValidateUpdate(t.Context(), legacy, status); err != nil {
+				t.Fatal(err)
+			}
+			shrink := status.DeepCopy()
+			shrink.Spec.PodSets[0].Count = 1
+			shrink.Spec.PodSets[0].MinCount = new(int32(1))
+			if _, err := wh.ValidateUpdate(t.Context(), status, shrink); err != nil {
+				t.Fatal(err)
+			}
+			if !gate {
+				if _, err := wh.ValidateCreate(t.Context(), legacy); err == nil {
+					t.Error("disabled feature accepted new legacy values")
+				}
 			}
 		})
 	}

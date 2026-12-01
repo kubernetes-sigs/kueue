@@ -66,6 +66,14 @@ type PodSetApplyConfiguration struct {
 	// PartialPreemption feature gate is disabled.
 	//
 	PartialPreemption *PodSetPartialPreemptionApplyConfiguration `json:"partialPreemption,omitempty"`
+	// partialScaleUp holds the elastic partial scale-up state of this PodSet.
+	// Kueue manages this field. When it is absent, Kueue reads the
+	// elastic admission floor from the PodSet minCount, if present.
+	//
+	// This field is alpha-level, and is ignored by Kueue when the
+	// ElasticJobsViaWorkloadSlicesWithPartialReplicaScaleUp feature gate is disabled.
+	//
+	PartialScaleUp *PodSetPartialScaleUpApplyConfiguration `json:"partialScaleUp,omitempty"`
 }
 
 // PodSetApplyConfiguration constructs a declarative configuration of the PodSet type for use with
@@ -119,5 +127,13 @@ func (b *PodSetApplyConfiguration) WithTopologyRequest(value *PodSetTopologyRequ
 // If called multiple times, the PartialPreemption field is set to the value of the last call.
 func (b *PodSetApplyConfiguration) WithPartialPreemption(value *PodSetPartialPreemptionApplyConfiguration) *PodSetApplyConfiguration {
 	b.PartialPreemption = value
+	return b
+}
+
+// WithPartialScaleUp sets the PartialScaleUp field in the declarative configuration to the given value
+// and returns the receiver, so that objects can be built by chaining "With" function invocations.
+// If called multiple times, the PartialScaleUp field is set to the value of the last call.
+func (b *PodSetApplyConfiguration) WithPartialScaleUp(value *PodSetPartialScaleUpApplyConfiguration) *PodSetApplyConfiguration {
+	b.PartialScaleUp = value
 	return b
 }

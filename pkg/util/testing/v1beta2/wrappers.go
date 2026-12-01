@@ -657,6 +657,11 @@ func (p *PodSetWrapper) SetMinimumCount(mc int32) *PodSetWrapper {
 	return p
 }
 
+func (p *PodSetWrapper) PartialScaleUpMinCount(mc int32) *PodSetWrapper {
+	p.PartialScaleUp = &kueue.PodSetPartialScaleUp{MinCount: mc}
+	return p
+}
+
 func (p *PodSetWrapper) PartialPreemptionMinRetainedCount(mc int32) *PodSetWrapper {
 	p.PartialPreemption = &kueue.PodSetPartialPreemption{MinRetainedCount: &mc}
 	return p

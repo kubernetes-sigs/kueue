@@ -6524,7 +6524,7 @@ func TestSchedule(t *testing.T) {
 					ResourceVersion("1").
 					Queue("main").
 					PodSets(*utiltestingapi.MakePodSet("one", 60).
-						SetMinimumCount(40).
+						PartialScaleUpMinCount(40).
 						Request(corev1.ResourceCPU, "1").
 						Obj()).
 					Generation(1).
@@ -6582,7 +6582,7 @@ func TestSchedule(t *testing.T) {
 					ResourceVersion("2").
 					Queue("main").
 					PodSets(*utiltestingapi.MakePodSet("one", 60).
-						SetMinimumCount(40).
+						PartialScaleUpMinCount(40).
 						Request(corev1.ResourceCPU, "1").
 						Obj()).
 					Admission(
@@ -6657,8 +6657,8 @@ func TestSchedule(t *testing.T) {
 					Queue("partial-lq").
 					PodSets(
 						*utiltestingapi.MakePodSet("head", 1).Request(corev1.ResourceCPU, "1").Obj(),
-						*utiltestingapi.MakePodSet("workers-a", 1).SetMinimumCount(1).Request(corev1.ResourceCPU, "1").Obj(),
-						*utiltestingapi.MakePodSet("workers-b", 6).SetMinimumCount(2).Request(corev1.ResourceCPU, "1").Obj(),
+						*utiltestingapi.MakePodSet("workers-a", 1).PartialScaleUpMinCount(1).Request(corev1.ResourceCPU, "1").Obj(),
+						*utiltestingapi.MakePodSet("workers-b", 6).PartialScaleUpMinCount(2).Request(corev1.ResourceCPU, "1").Obj(),
 					).
 					Obj(),
 			},
@@ -6709,8 +6709,8 @@ func TestSchedule(t *testing.T) {
 					Queue("partial-lq").
 					PodSets(
 						*utiltestingapi.MakePodSet("head", 1).Request(corev1.ResourceCPU, "1").Obj(),
-						*utiltestingapi.MakePodSet("workers-a", 1).SetMinimumCount(1).Request(corev1.ResourceCPU, "1").Obj(),
-						*utiltestingapi.MakePodSet("workers-b", 6).SetMinimumCount(2).Request(corev1.ResourceCPU, "1").Obj(),
+						*utiltestingapi.MakePodSet("workers-a", 1).PartialScaleUpMinCount(1).Request(corev1.ResourceCPU, "1").Obj(),
+						*utiltestingapi.MakePodSet("workers-b", 6).PartialScaleUpMinCount(2).Request(corev1.ResourceCPU, "1").Obj(),
 					).
 					Admission(utiltestingapi.MakeAdmission("partial-cq").
 						PodSets(
@@ -6761,7 +6761,7 @@ func TestSchedule(t *testing.T) {
 				*utiltestingapi.MakeWorkload("foo-1", "sales").
 					Annotation(workloadslicing.EnabledAnnotationKey, workloadslicing.EnabledAnnotationValue).
 					Queue("partial-lq").
-					PodSets(*utiltestingapi.MakePodSet("one", 5).SetMinimumCount(5).Request(corev1.ResourceCPU, "1").Obj()).
+					PodSets(*utiltestingapi.MakePodSet("one", 5).PartialScaleUpMinCount(5).Request(corev1.ResourceCPU, "1").Obj()).
 					ReserveQuotaAt(utiltestingapi.MakeAdmission("partial-cq").
 						PodSets(utiltestingapi.MakePodSetAssignment("one").Assignment(corev1.ResourceCPU, "default", "1").Count(1).Obj()).
 						Obj(), now).
@@ -6771,7 +6771,7 @@ func TestSchedule(t *testing.T) {
 					Annotation(workloadslicing.EnabledAnnotationKey, workloadslicing.EnabledAnnotationValue).
 					Annotation(workloadslicing.WorkloadSliceReplacementFor, "sales/foo-1").
 					Queue("partial-lq").
-					PodSets(*utiltestingapi.MakePodSet("one", 5).SetMinimumCount(5).Request(corev1.ResourceCPU, "1").Obj()).
+					PodSets(*utiltestingapi.MakePodSet("one", 5).PartialScaleUpMinCount(5).Request(corev1.ResourceCPU, "1").Obj()).
 					Obj(),
 			},
 			wantAssignments: map[workload.Reference]kueue.Admission{
@@ -6786,7 +6786,7 @@ func TestSchedule(t *testing.T) {
 				*utiltestingapi.MakeWorkload("foo-1", "sales").
 					Annotation(workloadslicing.EnabledAnnotationKey, workloadslicing.EnabledAnnotationValue).
 					Queue("partial-lq").
-					PodSets(*utiltestingapi.MakePodSet("one", 5).SetMinimumCount(5).Request(corev1.ResourceCPU, "1").Obj()).
+					PodSets(*utiltestingapi.MakePodSet("one", 5).PartialScaleUpMinCount(5).Request(corev1.ResourceCPU, "1").Obj()).
 					ReserveQuotaAt(utiltestingapi.MakeAdmission("partial-cq").
 						PodSets(utiltestingapi.MakePodSetAssignment("one").Assignment(corev1.ResourceCPU, "default", "1").Count(1).Obj()).
 						Obj(), now).
@@ -6803,7 +6803,7 @@ func TestSchedule(t *testing.T) {
 					Annotation(workloadslicing.EnabledAnnotationKey, workloadslicing.EnabledAnnotationValue).
 					Annotation(workloadslicing.WorkloadSliceReplacementFor, "sales/foo-1").
 					Queue("partial-lq").
-					PodSets(*utiltestingapi.MakePodSet("one", 5).SetMinimumCount(5).Request(corev1.ResourceCPU, "1").Obj()).
+					PodSets(*utiltestingapi.MakePodSet("one", 5).PartialScaleUpMinCount(5).Request(corev1.ResourceCPU, "1").Obj()).
 					Admission(utiltestingapi.MakeAdmission("partial-cq").
 						PodSets(utiltestingapi.MakePodSetAssignment("one").Assignment(corev1.ResourceCPU, "default", "4").Count(4).Obj()).
 						Obj()).
@@ -6862,7 +6862,7 @@ func TestSchedule(t *testing.T) {
 					ResourceVersion("1").
 					Queue("main").
 					PodSets(*utiltestingapi.MakePodSet("one", 60).
-						SetMinimumCount(40).
+						PartialScaleUpMinCount(40).
 						Request(corev1.ResourceCPU, "1").
 						Obj()).
 					Generation(1).
@@ -6911,7 +6911,7 @@ func TestSchedule(t *testing.T) {
 					ResourceVersion("1").
 					Queue("main").
 					PodSets(*utiltestingapi.MakePodSet("one", 60).
-						SetMinimumCount(40).
+						PartialScaleUpMinCount(40).
 						Request(corev1.ResourceCPU, "1").
 						Obj()).
 					Generation(1).
@@ -6985,7 +6985,7 @@ func TestSchedule(t *testing.T) {
 					ResourceVersion("1").
 					Queue("main").
 					PodSets(*utiltestingapi.MakePodSet("one", 60).
-						SetMinimumCount(40).
+						PartialScaleUpMinCount(40).
 						Request(corev1.ResourceCPU, "1").
 						Obj()).
 					Generation(1).
@@ -7032,7 +7032,7 @@ func TestSchedule(t *testing.T) {
 					ResourceVersion("1").
 					Queue("main").
 					PodSets(*utiltestingapi.MakePodSet("one", 60).
-						SetMinimumCount(40).
+						PartialScaleUpMinCount(40).
 						Request(corev1.ResourceCPU, "1").
 						Obj()).
 					Generation(1).
@@ -7110,7 +7110,7 @@ func TestSchedule(t *testing.T) {
 					ResourceVersion("1").
 					Queue("main").
 					PodSets(*utiltestingapi.MakePodSet("one", 60).
-						SetMinimumCount(50).
+						PartialScaleUpMinCount(50).
 						Request(corev1.ResourceCPU, "1").
 						Obj()).
 					Generation(1).
@@ -7159,7 +7159,7 @@ func TestSchedule(t *testing.T) {
 					ResourceVersion("1").
 					Queue("main").
 					PodSets(*utiltestingapi.MakePodSet("one", 60).
-						SetMinimumCount(50).
+						PartialScaleUpMinCount(50).
 						Request(corev1.ResourceCPU, "1").
 						Obj()).
 					Generation(1).
@@ -7224,7 +7224,7 @@ func TestSchedule(t *testing.T) {
 					ResourceVersion("1").
 					Queue("main").
 					PodSets(*utiltestingapi.MakePodSet("one", 60).
-						SetMinimumCount(50).
+						PartialScaleUpMinCount(50).
 						Request(corev1.ResourceCPU, "1").
 						Obj()).
 					Generation(1).
@@ -7283,7 +7283,7 @@ func TestSchedule(t *testing.T) {
 					ResourceVersion("2").
 					Queue("main").
 					PodSets(*utiltestingapi.MakePodSet("one", 60).
-						SetMinimumCount(50).
+						PartialScaleUpMinCount(50).
 						Request(corev1.ResourceCPU, "1").
 						Obj()).
 					Admission(
@@ -7329,7 +7329,7 @@ func TestSchedule(t *testing.T) {
 					ResourceVersion("1").
 					Queue("main").
 					PodSets(*utiltestingapi.MakePodSet("one", 60).
-						SetMinimumCount(50).
+						PartialScaleUpMinCount(50).
 						Request(corev1.ResourceCPU, "1").
 						Obj()).
 					Generation(1).
@@ -7345,7 +7345,7 @@ func TestSchedule(t *testing.T) {
 					ResourceVersion("2").
 					Queue("main").
 					PodSets(*utiltestingapi.MakePodSet("one", 60).
-						SetMinimumCount(50).
+						PartialScaleUpMinCount(50).
 						Request(corev1.ResourceCPU, "1").
 						Obj()).
 					Admission(
@@ -7438,7 +7438,7 @@ func TestSchedule(t *testing.T) {
 					Annotation(workloadslicing.WorkloadSliceReplacementFor, "sales/foo-1").
 					Queue("partial-lq").
 					PodSets(*utiltestingapi.MakePodSet("one", 11).
-						SetMinimumCount(3).
+						PartialScaleUpMinCount(3).
 						Request(corev1.ResourceCPU, "1").
 						Obj()).
 					Obj(),
@@ -7465,7 +7465,7 @@ func TestSchedule(t *testing.T) {
 					Annotation(workloadslicing.WorkloadSliceReplacementFor, "sales/foo-1").
 					Queue("partial-lq").
 					PodSets(*utiltestingapi.MakePodSet("one", 11).
-						SetMinimumCount(3).
+						PartialScaleUpMinCount(3).
 						Request(corev1.ResourceCPU, "1").
 						Obj()).
 					Condition(metav1.Condition{

@@ -61,6 +61,7 @@ import (
 	utiltestingapi "sigs.k8s.io/kueue/pkg/util/testing/v1beta2"
 	testingjob "sigs.k8s.io/kueue/pkg/util/testingjobs/job"
 	testingleaderworkerset "sigs.k8s.io/kueue/pkg/util/testingjobs/leaderworkerset"
+	"sigs.k8s.io/kueue/pkg/workload"
 	"sigs.k8s.io/kueue/pkg/workloadslicing"
 )
 
@@ -6365,5 +6366,56 @@ func TestReconcileGroup_SyncDeferred_ShortRequeue(t *testing.T) {
 	if gotResult.RequeueAfter != syncDeferredRequeueAfter {
 		t.Fatalf("reconcileGroup result has RequeueAfter=%v; want %v (sync was deferred)",
 			gotResult.RequeueAfter, syncDeferredRequeueAfter)
+	}
+}
+
+func TestRemoteElasticFloor(t *testing.T) {
+	features.SetFeatureGatesDuringTest(t, map[featuregate.Feature]bool{
+		features.ElasticJobsViaWorkloadSlices:                          true,
+		features.ElasticJobsViaWorkloadSlicesWithPartialReplicaScaleUp: true,
+	})
+	ctx, _ := utiltesting.ContextWithLog(t)
+	// A redispatched initial slice has no admission history on the new worker.
+	initial := utiltestingapi.MakeWorkload("initial", "ns").
+		Annotation(workloadslicing.EnabledAnnotationKey, workloadslicing.EnabledAnnotationValue).
+		PodSets(*utiltestingapi.MakePodSet("workers", 4).SetMinimumCount(1).Obj()).PastAdmittedTime(0).Obj()
+	workerInitial := cloneForCreate(initial, "manager", false)
+	if got := workload.PartialScaleUpFloor(workerInitial, &workerInitial.Spec.PodSets[0]); !ptr.Equal(got, new(int32(1))) {
+		t.Fatalf("redispatched worker initial lost its floor: %v", got)
+	}
+	initial.Status.AccumulatedPastExecutionTimeSeconds = nil
+	initial.Spec.PodSets[0].MinCount = nil
+	if !onlyElasticFloorMigration(initial, workerInitial) {
+		t.Error("never-admitted manager cannot clear the worker's stale initial seed")
+	}
+	local := utiltestingapi.MakeWorkload("slice", "ns").
+		Annotation(workloadslicing.EnabledAnnotationKey, workloadslicing.EnabledAnnotationValue).
+		Annotation(workloadslicing.WorkloadSliceReplacementFor, "ns/predecessor").
+		PodSets(*utiltestingapi.MakePodSet("workers", 4).PartialScaleUpMinCount(2).Obj()).Obj()
+	remote := cloneForCreate(local, "manager", false)
+	if diff := cmp.Diff(local.Spec, remote.Spec); diff != "" {
+		t.Fatalf("unexpected worker spec on create (-want,+got):\n%s", diff)
+	}
+	remote.Spec.PodSets[0].MinCount = new(int32(2))
+	remote.Spec.PodSets[0].PartialScaleUp = nil
+	// The worker still has the legacy format, with the same count and floor.
+	rc := utiltesting.NewClientBuilder().WithObjects(remote).Build()
+	if err := rc.Get(ctx, client.ObjectKeyFromObject(local), remote); err != nil {
+		t.Fatal(err)
+	}
+	before := remote.DeepCopy()
+	updated, err := updateRemoteWorkload(ctx, rc, local, remote)
+	if err != nil || !updated {
+		t.Fatalf("migrating remote floor: updated=%v err=%v", updated, err)
+	}
+	if diff := cmp.Diff(local.Spec, remote.Spec); diff != "" {
+		t.Errorf("unexpected worker spec after migration (-want,+got):\n%s", diff)
+	}
+	if !onlyElasticFloorMigration(local, before) || onlyElasticFloorMigration(local, remote) {
+		t.Error("expected one in-place migration")
+	}
+	local.Spec.PodSets[0].Template.Spec.Containers[0].Image = "example.com/changed"
+	if onlyElasticFloorMigration(local, before) {
+		t.Fatal("unrelated changes should use the existing worker replacement path")
 	}
 }
