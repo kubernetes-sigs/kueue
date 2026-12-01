@@ -780,15 +780,15 @@ func (c *Controller) syncCheckStates(
 
 		for check, prc := range checkConfig {
 			checkState := *checksMap[check]
-			checkUpdated, skip, err := c.syncCheckState(ctx, wl, check, &checkState, prc, activeOrLastPRForChecks[check])
+			checkUpdated, err := c.syncCheckState(ctx, wl, &checkState, prc, activeOrLastPRForChecks[check])
 			if err != nil {
 				return false, err
 			}
-			if skip {
+			if !checkUpdated {
 				// Returning would drop what the other checks stage in this patch.
 				continue
 			}
-			updated = checkUpdated || updated
+			updated = true
 
 			existingCondition := admissioncheck.FindAdmissionCheck(wlPatch.Status.AdmissionChecks, checkState.Name)
 			if message, changed := stateChangeMessage(existingCondition, &checkState); changed {
@@ -819,48 +819,46 @@ func copyAdmissionChecks(checks []kueue.AdmissionCheckState) []kueue.AdmissionCh
 }
 
 // syncCheckState updates checkState for one admission check, reporting whether it changed.
-// skip reports that the check needs a ProvisioningRequest that does not exist yet, so its state
-// must not be written.
+// A check that needs a ProvisioningRequest which does not exist yet is left unchanged.
 func (c *Controller) syncCheckState(
-	ctx context.Context, wl *kueue.Workload, check kueue.AdmissionCheckReference,
+	ctx context.Context, wl *kueue.Workload,
 	checkState *kueue.AdmissionCheckState, prc *kueue.ProvisioningRequestConfig, pr *autoscaling.ProvisioningRequest,
-) (updated, skip bool, err error) {
+) (bool, error) {
 	if prc == nil {
 		// the check is not active
-		updated = updateCheckState(checkState, kueue.CheckStatePending)
-		updated = updateCheckMessage(checkState, CheckInactiveMessage) || updated
-		return updated, false, nil
+		updated := updateCheckState(checkState, kueue.CheckStatePending)
+		return updateCheckMessage(checkState, CheckInactiveMessage) || updated, nil
 	}
 
 	reqNeeded, err := c.reqIsNeeded(ctx, wl, prc)
 	if err != nil {
-		return false, false, err
+		return false, err
 	}
 	if !reqNeeded {
 		if !updateCheckState(checkState, kueue.CheckStateReady) {
-			return false, false, nil
+			return false, nil
 		}
 		checkState.Message = NoRequestNeeded
 		checkState.PodSetUpdates = nil
-		return true, false, nil
+		return true, nil
 	}
 
 	log := ctrl.LoggerFrom(ctx)
 	if pr == nil {
-		log.V(4).Info("Skipping admission check without a ProvisioningRequest", "admissionCheck", klog.KRef("", string(check)))
-		return false, true, nil
+		log.V(4).Info("Skipping admission check without a ProvisioningRequest", "admissionCheck", klog.KRef("", string(checkState.Name)))
+		return false, nil
 	}
-	return c.syncCheckStateFromPR(log, wl, check, checkState, prc, pr), false, nil
+	return c.syncCheckStateFromPR(log, wl, checkState, prc, pr), nil
 }
 
 // syncCheckStateFromPR maps the conditions of the ProvisioningRequest to checkState,
 // reporting whether it changed.
 func (c *Controller) syncCheckStateFromPR(
-	log logr.Logger, wl *kueue.Workload, check kueue.AdmissionCheckReference,
+	log logr.Logger, wl *kueue.Workload,
 	checkState *kueue.AdmissionCheckState, prc *kueue.ProvisioningRequestConfig, pr *autoscaling.ProvisioningRequest,
 ) bool {
 	log.V(4).Info("Synchronizing admission check state based on provisioning request",
-		"admissionCheck", klog.KRef("", string(check)),
+		"admissionCheck", klog.KRef("", string(checkState.Name)),
 		"provisioningRequest", klog.KObj(pr),
 		"failed", isFailed(pr),
 		"provisioned", isProvisioned(pr),
@@ -869,7 +867,7 @@ func (c *Controller) syncCheckStateFromPR(
 		"capacityRevoked", isCapacityRevoked(pr))
 	switch {
 	case isFailed(pr):
-		return c.retryOrReject(log, wl, check, checkState, prc, pr, autoscaling.Failed, "Retrying after failure")
+		return c.retryOrReject(log, wl, checkState, prc, pr, autoscaling.Failed, "Retrying after failure")
 	case isCapacityRevoked(pr):
 		if !workload.IsActive(wl) || workloadfinish.IsFinished(wl) {
 			return false
@@ -883,7 +881,7 @@ func (c *Controller) syncCheckStateFromPR(
 		if workload.IsAdmitted(wl) {
 			return false
 		}
-		return c.retryOrReject(log, wl, check, checkState, prc, pr, autoscaling.BookingExpired, "Retrying after booking expired")
+		return c.retryOrReject(log, wl, checkState, prc, pr, autoscaling.BookingExpired, "Retrying after booking expired")
 	case isProvisioned(pr):
 		if !updateCheckState(checkState, kueue.CheckStateReady) {
 			return false
@@ -913,12 +911,12 @@ func (c *Controller) syncCheckStateFromPR(
 // retryOrReject handles a ProvisioningRequest that ended with condType: the check is retried
 // while the attempt is within the backoff limit, and rejected after that.
 func (c *Controller) retryOrReject(
-	log logr.Logger, wl *kueue.Workload, check kueue.AdmissionCheckReference,
+	log logr.Logger, wl *kueue.Workload,
 	checkState *kueue.AdmissionCheckState, prc *kueue.ProvisioningRequestConfig, pr *autoscaling.ProvisioningRequest,
 	condType, retryMessagePrefix string,
 ) bool {
 	message := conditionMessage(pr, condType)
-	attempt := getAttempt(log, pr, wl.Name, check)
+	attempt := getAttempt(log, pr, wl.Name, checkState.Name)
 	if attempt > *prc.Spec.RetryStrategy.BackoffLimitCount {
 		checkState.State = kueue.CheckStateRejected
 		checkState.Message = message
@@ -947,8 +945,12 @@ func stateChangeMessage(existing, checkState *kueue.AdmissionCheckState) (string
 	return message, true
 }
 
+// conditionMessage returns the message of condType, or an empty string when that condition is absent.
 func conditionMessage(pr *autoscaling.ProvisioningRequest, condType string) string {
-	return apimeta.FindStatusCondition(pr.Status.Conditions, condType).Message
+	if cond := apimeta.FindStatusCondition(pr.Status.Conditions, condType); cond != nil {
+		return cond.Message
+	}
+	return ""
 }
 
 func podSetUpdates(log logr.Logger, wl *kueue.Workload, pr *autoscaling.ProvisioningRequest, prc *kueue.ProvisioningRequestConfig) []kueue.PodSetUpdate {
