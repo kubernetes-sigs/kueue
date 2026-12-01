@@ -480,12 +480,10 @@ func (r *Reconciler) createPrebuiltWorkload(ctx context.Context, sts *appsv1.Sta
 		return err
 	}
 
-	created, err := workloadcreate.Create(ctx, r.client, r.record, sts, createdWorkload)
+	created, err := workloadcreate.Create(ctx, r.client, r.record, sts, sts.GroupVersionKind().Kind, createdWorkload, r.queues, r.customLabels, r.roleTracker)
 	if err != nil || !created {
 		return err
 	}
-
-	jobframework.RecordWorkloadCreationLatency(ctx, sts, sts.GroupVersionKind().Kind, createdWorkload, r.queues, r.customLabels, r.roleTracker)
 
 	return nil
 }
