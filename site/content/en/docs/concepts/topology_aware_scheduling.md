@@ -245,8 +245,12 @@ of the entire TAS workload we introduce the node hot swap feature.
 
 With this feature, TAS tries to find a replacement of the failed or deleted node for
 all the affected workloads, without changing the rest of the topology assignment.
-Currently this works only for a single node failure at the time and in case of multiple failures,
-the workload gets evicted.
+By default, this works only for a single node failure at a time; multiple failures
+cause the workload to be evicted. With `TASReplaceMultipleFailedNodes` enabled,
+TAS replaces up to eight unhealthy nodes per Workload incrementally. A ninth
+distinct unhealthy node causes eviction. The independent
+`TASFailedNodeReplacementFailFast` setting still controls eviction when replacement
+capacity is unavailable.
 
 For indexed PodSets, such as an Indexed Job, the order and counts of domains in the
 assignment determine each Pod's rank-to-domain mapping. Node replacement fills the
