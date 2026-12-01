@@ -81,6 +81,9 @@ type tasScheduleForTASCase struct {
 
 	featureGates map[featuregate.Feature]bool
 
+	// fairSharing enables Fair Sharing with this configuration when set.
+	fairSharing *config.FairSharing
+
 	// scheduleCycles sets how many consecutive schedule cycles to execute (defaults to 1).
 	scheduleCycles int
 }
@@ -180,6 +183,7 @@ func runScheduleForTASCases(t *testing.T, queues []kueue.LocalQueue, now time.Ti
 						schdcache.WithResourceTransformations(tc.resourceTransformations),
 						// The fake client serves every kind, DeviceTaintRules included.
 						schdcache.WithDeviceTaintRules(true),
+						schdcache.WithFairSharing(tc.fairSharing != nil),
 					}
 					if features.Enabled(features.SchedulerLibraryIntegration) {
 						simulatorFactory, err := was.NewWASSimulatorFactory(klog.NewContext(ctx, logr.Discard()), nil)
@@ -255,7 +259,7 @@ func runScheduleForTASCases(t *testing.T, queues []kueue.LocalQueue, now time.Ti
 							fakeClock.Step(time.Second)
 						}
 					}
-					scheduler := New(qManager, cqCache, cl, recorder, WithClock(t, fakeClock), WithPreemptionExpectations(preemptexpectations.New()))
+					scheduler := New(qManager, cqCache, cl, recorder, WithClock(t, fakeClock), WithPreemptionExpectations(preemptexpectations.New()), WithFairSharing(tc.fairSharing))
 					wg := sync.WaitGroup{}
 					scheduler.setAdmissionRoutineWrapper(routine.NewWrapper(
 						func() { wg.Add(1) },
