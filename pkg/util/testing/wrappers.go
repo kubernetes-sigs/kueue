@@ -263,6 +263,11 @@ func (p *PodTemplateWrapper) Obj() *corev1.PodTemplate {
 	return &p.PodTemplate
 }
 
+// TemplateSpec returns the inner pod template spec.
+func (p *PodTemplateWrapper) TemplateSpec() *corev1.PodTemplateSpec {
+	return &p.Template
+}
+
 func (p *PodTemplateWrapper) Clone() *PodTemplateWrapper {
 	return &PodTemplateWrapper{PodTemplate: *p.DeepCopy()}
 }

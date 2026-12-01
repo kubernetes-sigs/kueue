@@ -652,6 +652,11 @@ func (p *PodSetWrapper) Image(image string) *PodSetWrapper {
 	return p
 }
 
+func (p *PodSetWrapper) Count(count int32) *PodSetWrapper {
+	p.PodSet.Count = count
+	return p
+}
+
 func (p *PodSetWrapper) SetMinimumCount(mc int32) *PodSetWrapper {
 	p.MinCount = &mc
 	return p
