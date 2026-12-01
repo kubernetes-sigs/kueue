@@ -17,6 +17,7 @@ limitations under the License.
 package config
 
 import (
+	"errors"
 	"testing"
 	"time"
 
@@ -196,7 +197,7 @@ func TestPreemptionEvaluatorPreemptionLimits(t *testing.T) {
 			want: map[string]policy.ConsumedLimits{},
 		},
 		"no candidates are yielded when a PreemptionLimit has an invalid selector": {
-			wantError: cmpopts.AnyError,
+			wantError: &limits.SelectorError{PreemptionLimit: "invalid", Selector: "preemptorClusterQueueSelector"},
 			preemptionLimits: []kueuealpha.PreemptionLimit{
 				*utiltestingalpha.MakePreemptionLimit("invalid", kueuealpha.GlobalLimitAggregation).UID("invalid-uid").Limit(10).WindowSeconds(windowSeconds).
 					PreemptorClusterQueueSelector(&metav1.LabelSelector{
@@ -251,8 +252,19 @@ func TestPreemptionEvaluatorPreemptionLimits(t *testing.T) {
 				ctx, log, testingclock.NewFakeClock(now), cl, preemptionLimits, preemptionExpectations,
 				preemptionConfig.Name, preemptor, candidatesByName,
 			)
-			if diff := cmp.Diff(tc.wantError, err, cmpopts.EquateErrors()); diff != "" {
-				t.Fatalf("constructor error (-want,+got):\n%s", diff)
+			if err != nil {
+				configErr, ok := errors.AsType[*preemptionConfigError](err)
+				if !ok || configErr.operation != "initialize" || configErr.name != preemptionConfig.Name {
+					t.Fatalf("expected initialization error for %q, got %v", preemptionConfig.Name, err)
+				}
+			}
+			if want, ok := tc.wantError.(*limits.SelectorError); ok {
+				got, _ := errors.AsType[*limits.SelectorError](err)
+				if diff := cmp.Diff(want, got, cmpopts.IgnoreFields(limits.SelectorError{}, "Err")); diff != "" {
+					t.Fatalf("selector error (-want,+got):\n%s", diff)
+				}
+			} else if !errors.Is(err, tc.wantError) {
+				t.Fatalf("constructor error = %v, want %v", err, tc.wantError)
 			}
 
 			// When

@@ -47,6 +47,20 @@ import (
 
 var errLimitsSnapshotUnavailable = errors.New("PreemptionLimits snapshot is unavailable")
 
+type preemptionConfigError struct {
+	operation string
+	name      string
+	err       error
+}
+
+func (e *preemptionConfigError) Error() string {
+	return fmt.Sprintf("cannot %s PreemptionConfig %q: %v", e.operation, e.name, e.err)
+}
+
+func (e *preemptionConfigError) Unwrap() error {
+	return e.err
+}
+
 // PreemptionEvaluator selects the preemption candidates according to the configuration.
 //
 // FindCandidates is its entry point, yielding the candidates selected by the rules
@@ -116,18 +130,18 @@ func NewEvaluatorForPreemptionConfig(
 ) (*PreemptionEvaluator, error) {
 	preemptionConfig := &kueuealpha.PreemptionConfig{}
 	if err := cl.Get(ctx, client.ObjectKey{Name: preemptionConfigName}, preemptionConfig); err != nil {
-		return nil, fmt.Errorf("cannot read PreemptionConfig %q: %w", preemptionConfigName, err)
+		return nil, &preemptionConfigError{operation: "read", name: preemptionConfigName, err: err}
 	}
 	var preemptionLimiter *limits.PreemptionLimiter
 	if features.Enabled(features.ConfigurablePreemptionLimits) {
 		// Fail closed so preemptions cannot exceed unreadable or invalid limits.
 		if limitsSnapshot == nil {
-			return nil, fmt.Errorf("cannot initialize PreemptionConfig %q: %w", preemptionConfigName, errLimitsSnapshotUnavailable)
+			return nil, &preemptionConfigError{operation: "initialize", name: preemptionConfigName, err: errLimitsSnapshotUnavailable}
 		}
 		var err error
 		preemptionLimiter, err = limits.NewPreemptionLimiter(log, limitsSnapshot, preemptionConfig, preemptionExpectations)
 		if err != nil {
-			return nil, fmt.Errorf("cannot initialize PreemptionConfig %q: %w", preemptionConfigName, err)
+			return nil, &preemptionConfigError{operation: "initialize", name: preemptionConfigName, err: err}
 		}
 	}
 	return NewPreemptionEvaluator(ctx, log, clock, *preemptionConfig, preemptionLimiter, preemptor, candidatesOrdering), nil

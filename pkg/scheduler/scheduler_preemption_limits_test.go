@@ -25,6 +25,7 @@ import (
 	"github.com/google/go-cmp/cmp"
 	"github.com/google/go-cmp/cmp/cmpopts"
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/component-base/featuregate"
@@ -72,17 +73,17 @@ func TestGetAssignmentsPreemptionDiagnostics(t *testing.T) {
 
 	cases := map[string]struct {
 		omitConfig   bool
-		wantError    error
+		wantNotFound bool
 		wantMessage  string
 		spotQuota    string
 		wantRetryAt  *time.Time
 		wantBlocking *policy.BlockingPreemptionLimit
 	}{
 		"missing config is reported when no flavor fits": {
-			omitConfig:  true,
-			spotQuota:   "0",
-			wantError:   cmpopts.AnyError,
-			wantMessage: "configurable preemption initialization failed: cannot read PreemptionConfig \"limits-cfg\": preemptionconfigs.kueue.x-k8s.io \"limits-cfg\" not found. Contact your cluster administrator; couldn't assign flavors to pod set main: insufficient quota for cpu in flavor spot, previously considered podsets requests (0) + current podset request (1) > maximum capacity (0), insufficient unused quota for cpu in flavor on-demand, 1 more needed",
+			omitConfig:   true,
+			spotQuota:    "0",
+			wantNotFound: true,
+			wantMessage:  "configurable preemption initialization failed: cannot read PreemptionConfig \"limits-cfg\": preemptionconfigs.kueue.x-k8s.io \"limits-cfg\" not found. Contact your cluster administrator; couldn't assign flavors to pod set main: insufficient quota for cpu in flavor spot, previously considered podsets requests (0) + current podset request (1) > maximum capacity (0), insufficient unused quota for cpu in flavor on-demand, 1 more needed",
 		},
 		"missing config is not reported when fallback flavor fits": {
 			omitConfig: true,
@@ -161,8 +162,12 @@ func TestGetAssignmentsPreemptionDiagnostics(t *testing.T) {
 			if err != nil {
 				t.Fatalf("getAssignments() unexpected error: %v", err)
 			}
-			if diff := cmp.Diff(tc.wantError, result.preemptionError, cmpopts.EquateErrors()); diff != "" {
-				t.Errorf("preemption error (-want,+got):\n%s", diff)
+			if tc.wantNotFound {
+				if !apierrors.IsNotFound(result.preemptionError) {
+					t.Errorf("expected a NotFound preemption error, got %v", result.preemptionError)
+				}
+			} else if result.preemptionError != nil {
+				t.Errorf("unexpected preemption error: %v", result.preemptionError)
 			}
 			if leaked := sched.preemptor.TakeInitializationError(); leaked != nil {
 				t.Errorf("initialization error leaked across assignments: %v", leaked)

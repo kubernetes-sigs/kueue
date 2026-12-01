@@ -50,18 +50,18 @@ type applicableLimit struct {
 	preempteeClusterQueueSelector labels.Selector
 }
 
-// selectorError reports an invalid selector on a PreemptionLimit.
-type selectorError struct {
+// SelectorError reports an invalid selector on a PreemptionLimit.
+type SelectorError struct {
 	PreemptionLimit string
 	Selector        string
 	Err             error
 }
 
-func (e *selectorError) Error() string {
+func (e *SelectorError) Error() string {
 	return fmt.Sprintf("preemptionLimit %q %s: %v", e.PreemptionLimit, e.Selector, e.Err)
 }
 
-func (e *selectorError) Unwrap() error {
+func (e *SelectorError) Unwrap() error {
 	return e.Err
 }
 
@@ -82,18 +82,18 @@ func NewPreemptionLimiter(
 		}
 		configSelector, err := metav1.LabelSelectorAsSelector(&limit.Spec.ConfigSelector)
 		if err != nil {
-			return nil, &selectorError{PreemptionLimit: limit.Name, Selector: "configSelector", Err: err}
+			return nil, &SelectorError{PreemptionLimit: limit.Name, Selector: "configSelector", Err: err}
 		}
 		if !configSelector.Matches(labels.Set(config.Labels)) {
 			continue
 		}
 		preemptorClusterQueueSelector, err := selectorOrEverything(limit.Spec.PreemptorClusterQueueSelector)
 		if err != nil {
-			return nil, &selectorError{PreemptionLimit: limit.Name, Selector: "preemptorClusterQueueSelector", Err: err}
+			return nil, &SelectorError{PreemptionLimit: limit.Name, Selector: "preemptorClusterQueueSelector", Err: err}
 		}
 		preempteeClusterQueueSelector, err := selectorOrEverything(limit.Spec.PreempteeClusterQueueSelector)
 		if err != nil {
-			return nil, &selectorError{PreemptionLimit: limit.Name, Selector: "preempteeClusterQueueSelector", Err: err}
+			return nil, &SelectorError{PreemptionLimit: limit.Name, Selector: "preempteeClusterQueueSelector", Err: err}
 		}
 		limits[ref] = applicableLimit{
 			limit:                         limit,

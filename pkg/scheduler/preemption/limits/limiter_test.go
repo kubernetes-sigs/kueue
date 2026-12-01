@@ -51,7 +51,7 @@ func TestNewPreemptionLimiter(t *testing.T) {
 		preemptionLimits []kueuealpha.PreemptionLimit
 		recordUnknown    bool
 		want             []policy.PreemptionLimitReference
-		wantErr          *selectorError
+		wantErr          *SelectorError
 	}{
 		"limits applying to the config are kept by name, the others are dropped": {
 			preemptionLimits: []kueuealpha.PreemptionLimit{
@@ -69,21 +69,21 @@ func TestNewPreemptionLimiter(t *testing.T) {
 				*utiltestingalpha.MakePreemptionLimit("invalid", kueuealpha.GlobalLimitAggregation).WindowSeconds(60).
 					ConfigSelector(*invalidSelector).Obj(),
 			},
-			wantErr: &selectorError{PreemptionLimit: "invalid", Selector: "configSelector"},
+			wantErr: &SelectorError{PreemptionLimit: "invalid", Selector: "configSelector"},
 		},
 		"invalid preemptorClusterQueueSelector of a limit applying to the config is an error": {
 			preemptionLimits: []kueuealpha.PreemptionLimit{
 				*utiltestingalpha.MakePreemptionLimit("invalid", kueuealpha.GlobalLimitAggregation).WindowSeconds(60).
 					PreemptorClusterQueueSelector(invalidSelector).Obj(),
 			},
-			wantErr: &selectorError{PreemptionLimit: "invalid", Selector: "preemptorClusterQueueSelector"},
+			wantErr: &SelectorError{PreemptionLimit: "invalid", Selector: "preemptorClusterQueueSelector"},
 		},
 		"invalid preempteeClusterQueueSelector of a limit applying to the config is an error": {
 			preemptionLimits: []kueuealpha.PreemptionLimit{
 				*utiltestingalpha.MakePreemptionLimit("invalid", kueuealpha.GlobalLimitAggregation).WindowSeconds(60).
 					PreempteeClusterQueueSelector(invalidSelector).Obj(),
 			},
-			wantErr: &selectorError{PreemptionLimit: "invalid", Selector: "preempteeClusterQueueSelector"},
+			wantErr: &SelectorError{PreemptionLimit: "invalid", Selector: "preempteeClusterQueueSelector"},
 		},
 		"invalid ClusterQueue selectors of a limit not applying to the config are ignored": {
 			preemptionLimits: []kueuealpha.PreemptionLimit{
@@ -112,10 +112,10 @@ func TestNewPreemptionLimiter(t *testing.T) {
 			}
 			_, logger := utiltesting.ContextWithLog(t)
 			limiter, err := NewPreemptionLimiter(logger, snapshot, config, preemptexpectations.New())
-			var gotErr *selectorError
+			var gotErr *SelectorError
 			if err != nil && !errors.As(err, &gotErr) {
 				t.Errorf("unexpected error type: %v", err)
-			} else if diff := gocmp.Diff(tc.wantErr, gotErr, cmpopts.IgnoreFields(selectorError{}, "Err")); diff != "" {
+			} else if diff := gocmp.Diff(tc.wantErr, gotErr, cmpopts.IgnoreFields(SelectorError{}, "Err")); diff != "" {
 				t.Errorf("NewPreemptionLimiter() unexpected error (-want,+got):\n%s", diff)
 			}
 			var got []policy.PreemptionLimitReference
