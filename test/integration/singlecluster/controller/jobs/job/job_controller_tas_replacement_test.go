@@ -146,7 +146,7 @@ var _ = ginkgo.Describe("Job controller with multiple failed TAS nodes", func() 
 		features.SetFeatureGateDuringTest(ginkgo.GinkgoTB(), features.TASFailedNodeReplacementFailFast, false)
 		integration.CreateNodesWithStatus(ctx, k8sClient, nodes[2:3])
 		before := cq.DeepCopy()
-		cq.Spec.ResourceGroups[0].Flavors[0].Resources[0].NominalQuota = resource.MustParse("3")
+		behavioral.SetResourceNominalQuota(cq, corev1.ResourceCPU, "3")
 		gomega.Expect(k8sClient.Patch(ctx, cq, client.MergeFrom(before))).To(gomega.Succeed())
 		job := testingjob.MakeJob("indexed-job", ns.Name).
 			Queue(kueue.LocalQueueName(lq.Name)).
