@@ -55,19 +55,6 @@ func (r TASAssignmentsResult) Failure() *FailureInfo {
 	return nil
 }
 
-func (r TASAssignmentsResult) Failures() (failures []*FailureInfo) {
-	for psName, psAssignment := range r {
-		if psAssignment.FailureReason != "" {
-			failures = append(failures, &FailureInfo{
-				PodSetName: psName,
-				Reason:     psAssignment.FailureReason,
-				Flavor:     psAssignment.Flavor,
-			})
-		}
-	}
-	return
-}
-
 type tasPodSetAssignmentResult struct {
 	TopologyAssignment *utiltas.TopologyAssignment
 	FailureReason      string
