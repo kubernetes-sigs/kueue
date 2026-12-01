@@ -51,6 +51,7 @@ func TestRequiredReplacementDomainIndexedSlices(t *testing.T) {
 		nonIndexed            bool
 		multiLayer            bool
 		grouped               bool
+		sliceSize             int32
 		wantDomain            tas.TopologyDomainID
 		wantUnpinnedPreferred bool
 		wantError             string
@@ -107,6 +108,44 @@ func TestRequiredReplacementDomainIndexedSlices(t *testing.T) {
 			},
 			wantDomain:            "b1",
 			wantUnpinnedPreferred: true,
+		},
+		"whole trailing partial slice can relocate": {
+			failedNode: "a-failed",
+			domains: []tas.TopologyDomainAssignment{
+				{Values: []string{"b-peer"}, Count: 2},
+				{Values: []string{"a-failed"}, Count: 1},
+			},
+			wantDomain:            "b1",
+			wantUnpinnedPreferred: true,
+		},
+		"whole slices and the complete trailing partial slice can relocate": {
+			failedNode: "a-failed",
+			domains: []tas.TopologyDomainAssignment{
+				{Values: []string{"b-peer"}, Count: 2},
+				{Values: []string{"a-failed"}, Count: 3},
+			},
+			wantDomain:            "b1",
+			wantUnpinnedPreferred: true,
+		},
+		"part of a trailing partial slice retains its surviving domain": {
+			failedNode: "a-failed",
+			sliceSize:  3,
+			domains: []tas.TopologyDomainAssignment{
+				{Values: []string{"b-peer"}, Count: 3},
+				{Values: []string{"a-failed"}, Count: 1},
+				{Values: []string{"a-peer"}, Count: 1},
+			},
+			wantDomain: "b1,r1",
+		},
+		"part of a trailing partial slice with no known domain fails closed": {
+			failedNode: "a-failed",
+			sliceSize:  3,
+			domains: []tas.TopologyDomainAssignment{
+				{Values: []string{"b-peer"}, Count: 3},
+				{Values: []string{"a-failed"}, Count: 1},
+				{Values: []string{"also-missing"}, Count: 1},
+			},
+			wantError: `cannot determine original slice topology domain for unhealthy node "a-failed"`,
 		},
 		"straddling missing cohorts fail closed": {
 			failedNode: "a-failed",
@@ -203,8 +242,12 @@ func TestRequiredReplacementDomainIndexedSlices(t *testing.T) {
 					original.Domains = slices.Clone(tc.domains)
 				}
 				remaining := original
+				sliceSize := tc.sliceSize
+				if sliceSize == 0 {
+					sliceSize = 2
+				}
 				ps := utiltestingapi.MakePodSet("workers", int(tas.CountPodsInAssignment(&original))).
-					SliceRequiredTopologyRequest(rackLabel).SliceSizeTopologyRequest(2).
+					SliceRequiredTopologyRequest(rackLabel).SliceSizeTopologyRequest(sliceSize).
 					PodIndexLabel(new("batch.kubernetes.io/job-completion-index"))
 				if required {
 					ps.RequiredTopologyRequest(blockLabel)

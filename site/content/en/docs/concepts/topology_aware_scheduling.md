@@ -286,7 +286,8 @@ the slice size.
 If the domain cannot be determined, Kueue rejects the replacement attempt rather
 than choosing another incomplete slice's domain.
 Whole-slice replacements remain subject to the overall topology request without
-being pinned to the original slice domain.
+being pinned to the original slice domain. This includes replacing all Pods of a
+shorter trailing slice.
 If a workload is big enough to cover the whole topology domain (e.g. block or rack) it's inevitable that there will be no replacement within the same domain.
 Hence, we recommend using FailFast mode described below or [WaitForPodsReady](/docs/tasks/manage/setup_wait_for_pods_ready/)
 and configuring `waitForPodsReady.recoveryTimeout`, to prevent the workloads from

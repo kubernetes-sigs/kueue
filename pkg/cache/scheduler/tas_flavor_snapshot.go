@@ -1397,12 +1397,13 @@ func (s *TASFlavorSnapshot) indexedSliceReplacementDomain(
 		}
 		rank = end
 	}
+	total := rank
 	var cohorts []rankInterval
 	for _, interval := range failedIntervals {
-		if interval.start%size == 0 && interval.end%size == 0 {
+		if interval.start%size == 0 && (interval.end%size == 0 || interval.end == total) {
 			continue
 		}
-		cohorts = append(cohorts, rankInterval{start: interval.start / size * size, end: (interval.end + size - 1) / size * size})
+		cohorts = append(cohorts, rankInterval{start: interval.start / size * size, end: min((interval.end+size-1)/size*size, total)})
 	}
 	if len(cohorts) == 0 {
 		return "", nil

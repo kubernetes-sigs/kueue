@@ -11352,8 +11352,8 @@ func TestFindTopologyAssignments(t *testing.T) {
 				},
 			}},
 		},
-		"indexed slice replacement: required topology rejects an unknown tail cohort": {
-			nodes:  indexedSliceNodes[:1],
+		"indexed slice replacement: required topology can relocate an entire trailing partial slice": {
+			nodes:  indexedSliceNodes[:2],
 			levels: defaultThreeLevels,
 			workload: utiltestingapi.MakeWorkload("test-wl", "test-ns").
 				Admission(utiltestingapi.MakeAdmission("test-cq", "main").
@@ -11363,6 +11363,9 @@ func TestFindTopologyAssignments(t *testing.T) {
 							Domain(tas.TopologyDomainAssignment{Count: 1, Values: []string{"missing-tail"}}).Obj()).
 						Obj()).Obj()).
 				UnhealthyNodes("missing-tail").Obj(),
+			pods: []corev1.Pod{
+				*testingpod.MakePod("survivors", "test-ns").NodeName("x5").Request(corev1.ResourceCPU, "2").Obj(),
+			},
 			podSets: []PodSetTestCase{{
 				podSetName: "main",
 				topologyRequest: &kueue.PodSetTopologyRequest{
@@ -11371,13 +11374,19 @@ func TestFindTopologyAssignments(t *testing.T) {
 					PodSetSliceRequiredTopology: new(tasRackLabel),
 					PodSetSliceSize:             new(int32(2)),
 				},
-				requests:   map[corev1.ResourceName]int64{corev1.ResourceCPU: 1000},
-				count:      3,
-				wantReason: `cannot determine original slice topology domain for unhealthy node "missing-tail"`,
+				requests: map[corev1.ResourceName]int64{corev1.ResourceCPU: 1000},
+				count:    3,
+				wantAssignment: &tas.TopologyAssignment{
+					Levels: defaultOneLevel,
+					Domains: []tas.TopologyDomainAssignment{
+						{Count: 2, Values: []string{"x5"}},
+						{Count: 1, Values: []string{"x4"}},
+					},
+				},
 			}},
 		},
-		"indexed slice replacement: preferred topology rejects an unknown tail cohort": {
-			nodes:  indexedSliceNodes[:1],
+		"indexed slice replacement: preferred topology can relocate an entire trailing partial slice": {
+			nodes:  indexedSliceNodes[:2],
 			levels: defaultThreeLevels,
 			workload: utiltestingapi.MakeWorkload("test-wl", "test-ns").
 				Admission(utiltestingapi.MakeAdmission("test-cq", "main").
@@ -11387,6 +11396,9 @@ func TestFindTopologyAssignments(t *testing.T) {
 							Domain(tas.TopologyDomainAssignment{Count: 1, Values: []string{"missing-tail"}}).Obj()).
 						Obj()).Obj()).
 				UnhealthyNodes("missing-tail").Obj(),
+			pods: []corev1.Pod{
+				*testingpod.MakePod("survivors", "test-ns").NodeName("x5").Request(corev1.ResourceCPU, "2").Obj(),
+			},
 			podSets: []PodSetTestCase{{
 				podSetName: "main",
 				topologyRequest: &kueue.PodSetTopologyRequest{
@@ -11395,9 +11407,15 @@ func TestFindTopologyAssignments(t *testing.T) {
 					PodSetSliceRequiredTopology: new(tasRackLabel),
 					PodSetSliceSize:             new(int32(2)),
 				},
-				requests:   map[corev1.ResourceName]int64{corev1.ResourceCPU: 1000},
-				count:      3,
-				wantReason: `cannot determine original slice topology domain for unhealthy node "missing-tail"`,
+				requests: map[corev1.ResourceName]int64{corev1.ResourceCPU: 1000},
+				count:    3,
+				wantAssignment: &tas.TopologyAssignment{
+					Levels: defaultOneLevel,
+					Domains: []tas.TopologyDomainAssignment{
+						{Count: 2, Values: []string{"x5"}},
+						{Count: 1, Values: []string{"x4"}},
+					},
+				},
 			}},
 		},
 		"multi-node replacement: rejects an unknown required rack before unhealthy status catches up": {
