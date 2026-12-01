@@ -599,12 +599,12 @@ else:
             self.assertEqual((root / "download-calls").read_text(), "2")
             self.assertTrue((root / "downloaded").exists())
 
-    def test_custom_linter_rebuilds_on_configuration_and_toolchain_changes(self):
+    def test_custom_linter_rebuilds_on_configuration_toolchain_and_version_changes(self):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
             config = root / "hack/testing/kal-linter/.custom-gcl.yaml"
             config.parent.mkdir(parents=True)
-            config.write_text("version: v1\n")
+            config.write_text("name: kal-v1\n")
             (root / "bin").mkdir()
             fake_go = root / "go"
             fake_go.write_text('#!/bin/sh\nprintf "%s\\n" "${KAL_TEST_VERSION:-go1.27.0}"\nif [ "$#" -gt 2 ]; then printf "%s\\n" linux amd64; fi\n')
@@ -616,20 +616,22 @@ if [ "$1" = version ]; then echo test-linter; exit 0; fi
 mkdir -p bin
 printf '#!/bin/sh\\nexit 0\\n' > bin/golangci-lint-kube-api-linter
 chmod +x bin/golangci-lint-kube-api-linter
-echo built >> "$KAL_TEST_LOG"
+echo "built $*" >> "$KAL_TEST_LOG"
 ''')
             linter.chmod(0o755)
             makefile = root / "Makefile"
-            makefile.write_text(f"GO_CMD := {fake_go}\nBIN_DIR := {root / 'bin'}\nNETWORK_INSTALL_RETRY := env\ninclude {Path(__file__).resolve().parents[1] / 'make/deps.mk'}\n")
+            makefile.write_text(f"GO_CMD := {fake_go}\nGOLANGCI_LINT_VERSION := v9.9.9\nBIN_DIR := {root / 'bin'}\nNETWORK_INSTALL_RETRY := env\ninclude {Path(__file__).resolve().parents[1] / 'make/deps.mk'}\n")
             env = nested_make_env(KAL_TEST_LOG=str(root / "builds"))
             command = ["make", "-s", "-o", "golangci-lint", "NETWORK_INSTALL_RETRY=env", "golangci-lint-kal"]
             for _ in range(2):
                 subprocess.run(command, cwd=root, env=env, check=True)
-            self.assertEqual((root / "builds").read_text().splitlines(), ["built"])
-            config.write_text("version: v2\n")
+            self.assertEqual((root / "builds").read_text().splitlines(), ["built custom --version v9.9.9"])
+            config.write_text("name: kal-v2\n")
             subprocess.run(command, cwd=root, env=env, check=True)
             subprocess.run(command, cwd=root, env={**env, "KAL_TEST_VERSION": "go1.27.1"}, check=True)
-            self.assertEqual((root / "builds").read_text().splitlines(), ["built"] * 3)
+            self.assertEqual((root / "builds").read_text().splitlines(), ["built custom --version v9.9.9"] * 3)
+            subprocess.run([*command, "GOLANGCI_LINT_VERSION=v9.9.10"], cwd=root, env={**env, "KAL_TEST_VERSION": "go1.27.1"}, check=True)
+            self.assertEqual((root / "builds").read_text().splitlines(), ["built custom --version v9.9.9"] * 3 + ["built custom --version v9.9.10"])
 
     def test_empty_version_is_rejected_before_download(self):
         with patch.object(installer.subprocess, "check_output") as go_env, patch.object(installer, "release_binary") as download, patch.object(installer, "install_source") as source:
