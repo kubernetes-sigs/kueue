@@ -213,6 +213,10 @@ func TestReconcileGenericJob(t *testing.T) {
 		workloadCreateErr error
 		wantErr           error
 		wantErrIs         error
+		expectStop        bool
+		// restoreFrom is the Workload whose pod sets stopJob writes back.
+		// Nil with expectStop means the job is stopped and nothing is restored.
+		restoreFrom *kueue.Workload
 	}{
 		"job whose workload the cache has not seen yet is not an error": {
 			req:               baseReq,
@@ -280,6 +284,72 @@ func TestReconcileGenericJob(t *testing.T) {
 				Reason:    ReasonFailedCreateWorkload,
 				Message:   truncatedOversizedMessage,
 			}},
+		},
+		"running job does not restore pod templates from an earlier job UID": {
+			featureGates: map[featuregate.Feature]bool{features.FinishOrphanedWorkloads: true},
+			req:          baseReq,
+			job:          baseJob.Clone().Suspend(false).Obj(),
+			podSets: []kueue.PodSet{
+				*utiltestingapi.MakePodSet("main", 1).Request(corev1.ResourceCPU, "2").Obj(),
+			},
+			objs: []client.Object{
+				func() *kueue.Workload {
+					wl := baseWl.Clone().Name("job-test-job-1").
+						PodSets(*utiltestingapi.MakePodSet("main", 1).Request(corev1.ResourceCPU, "1").Obj()).
+						Obj()
+					wl.OwnerReferences[0].UID = "old-uid"
+					return wl
+				}(),
+			},
+			expectStop:    true,
+			wantErrIs:     ErrNoMatchingWorkloads,
+			wantWorkloads: []kueue.Workload{},
+		},
+		"running job restores pod templates from the current job when FinishOrphanedWorkloads is enabled": {
+			featureGates: map[featuregate.Feature]bool{features.FinishOrphanedWorkloads: true},
+			req:          baseReq,
+			job:          baseJob.Clone().Suspend(false).Obj(),
+			podSets: []kueue.PodSet{
+				*utiltestingapi.MakePodSet("main", 1).Request(corev1.ResourceCPU, "2").Obj(),
+			},
+			objs: []client.Object{
+				baseWl.Clone().Name("job-test-job-1").
+					PodSets(*utiltestingapi.MakePodSet("main", 1).Request(corev1.ResourceCPU, "1").Obj()).
+					Obj(),
+			},
+			expectStop: true,
+			restoreFrom: baseWl.Clone().Name("job-test-job-1").
+				PodSets(*utiltestingapi.MakePodSet("main", 1).Request(corev1.ResourceCPU, "1").Obj()).
+				Obj(),
+			wantErrIs:     ErrNoMatchingWorkloads,
+			wantWorkloads: []kueue.Workload{},
+		},
+		"running job restores pod templates from an earlier job UID when FinishOrphanedWorkloads is disabled": {
+			featureGates: map[featuregate.Feature]bool{features.FinishOrphanedWorkloads: false},
+			req:          baseReq,
+			job:          baseJob.Clone().Suspend(false).Obj(),
+			podSets: []kueue.PodSet{
+				*utiltestingapi.MakePodSet("main", 1).Request(corev1.ResourceCPU, "2").Obj(),
+			},
+			objs: []client.Object{
+				func() *kueue.Workload {
+					wl := baseWl.Clone().Name("job-test-job-1").
+						PodSets(*utiltestingapi.MakePodSet("main", 1).Request(corev1.ResourceCPU, "1").Obj()).
+						Obj()
+					wl.OwnerReferences[0].UID = "old-uid"
+					return wl
+				}(),
+			},
+			expectStop: true,
+			restoreFrom: func() *kueue.Workload {
+				wl := baseWl.Clone().Name("job-test-job-1").
+					PodSets(*utiltestingapi.MakePodSet("main", 1).Request(corev1.ResourceCPU, "1").Obj()).
+					Obj()
+				wl.OwnerReferences[0].UID = "old-uid"
+				return wl
+			}(),
+			wantErrIs:     ErrNoMatchingWorkloads,
+			wantWorkloads: []kueue.Workload{},
 		},
 		"handle job with no workload (elasticJobsViaWorkloadSlicesEnabled = false)": {
 			featureGates: map[featuregate.Feature]bool{features.ElasticJobsViaWorkloadSlices: false},
@@ -1288,6 +1358,12 @@ func TestReconcileGenericJob(t *testing.T) {
 			mgj.EXPECT().PodsReady(gomock.Any(), gomock.Any(), gomock.Any()).Return(false).AnyTimes()
 			mgj.EXPECT().Finished(gomock.Any()).Return("", false, false).AnyTimes()
 			mgj.EXPECT().PodSets(gomock.Any(), gomock.Any()).Return(tc.podSets, nil).AnyTimes()
+			if tc.expectStop {
+				mgj.EXPECT().Suspend()
+				if tc.restoreFrom != nil {
+					mgj.EXPECT().RestorePodSetsInfo(gomock.Any(), GetPodSetsInfoFromWorkload(tc.restoreFrom)).Return(false)
+				}
+			}
 
 			var genericJob GenericJob = mgj
 			if tc.nameExtraPart != nil {
