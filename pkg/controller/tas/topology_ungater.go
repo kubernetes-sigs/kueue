@@ -341,7 +341,8 @@ func (r *topologyUngater) ungatePods(ctx context.Context, wl *kueue.Workload, sl
 }
 
 // reconcileElasticShrink releases domains only after the remaining Pods account
-// for the requested size after reclaim.
+// for the requested size after reclaim. Repeated domain runs share capacity and
+// retain their original assignment order.
 func (r *topologyUngater) reconcileElasticShrink(ctx context.Context, wl *kueue.Workload) (bool, error) {
 	// Node recovery needs the assignment to find and clear unhealthyNodes entries.
 	if workload.HasUnhealthyNodes(wl) {
@@ -438,11 +439,11 @@ func (r *topologyUngater) trimPodSetTopologyAssignment(ctx context.Context, wl *
 // accounted to the assignment: it is unbound, or its Node lacks a topology label, is outside the assignment or
 // is in a domain that is already full.
 func (r *topologyUngater) podCountsPerDomain(ctx context.Context, assignment *utiltas.TopologyAssignment, pods []*corev1.Pod) ([]int32, bool, error) {
-	domainIndexes := make(map[utiltas.TopologyDomainID]int, len(assignment.Domains))
-	for i, domain := range assignment.Domains {
-		domainIndexes[utiltas.DomainID(domain.Values)] = i
+	survivorCounts := make(map[utiltas.TopologyDomainID]int32, len(assignment.Domains))
+	reservedCounts := make(map[utiltas.TopologyDomainID]int32, len(assignment.Domains))
+	for _, domain := range assignment.Domains {
+		reservedCounts[utiltas.DomainID(domain.Values)] += domain.Count
 	}
-	podCounts := make([]int32, len(assignment.Domains))
 	for _, pod := range pods {
 		if pod.Spec.NodeName == "" {
 			return nil, false, nil
@@ -459,11 +460,18 @@ func (r *topologyUngater) podCountsPerDomain(ctx context.Context, assignment *ut
 				return nil, false, nil
 			}
 		}
-		i, found := domainIndexes[utiltas.DomainID(utiltas.LevelValues(assignment.Levels, node.Labels))]
-		if !found || podCounts[i] == assignment.Domains[i].Count {
+		domainID := utiltas.DomainID(utiltas.LevelValues(assignment.Levels, node.Labels))
+		reserved, found := reservedCounts[domainID]
+		if !found || survivorCounts[domainID] == reserved {
 			return nil, false, nil
 		}
-		podCounts[i]++
+		survivorCounts[domainID]++
+	}
+	podCounts := make([]int32, len(assignment.Domains))
+	for i, domain := range assignment.Domains {
+		domainID := utiltas.DomainID(domain.Values)
+		podCounts[i] = min(domain.Count, survivorCounts[domainID])
+		survivorCounts[domainID] -= podCounts[i]
 	}
 	return podCounts, true, nil
 }
