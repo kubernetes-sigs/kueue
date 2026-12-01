@@ -41,6 +41,25 @@ def checked_lines(body: str) -> list[str]:
     return [line for line in body.splitlines() if "- [x]" in line]
 
 
+def write_fake_gh_for_parse(directory: Path) -> None:
+    cli = directory / "gh"
+    cli.write_text(
+        '#!/bin/sh\n'
+        'if [ "$1" = "api" ]; then\n'
+        '  case "$*" in\n'
+        '    */comments*) cat "$GH_DIR/comments.json" ;;\n'
+        '    *) cat "$GH_DIR/issue.json" ;;\n'
+        '  esac\n'
+        'elif [ "$1 $2" = "issue edit" ]; then\n'
+        '  [ "$GH_FAIL_EDIT" = "1" ] && exit 1\n'
+        '  cp "$7" "$GH_DIR/updated.md"\n'
+        'else\n'
+        '  exit 1\n'
+        'fi\n'
+    )
+    cli.chmod(0o755)
+
+
 class WorkflowTest(unittest.TestCase):
     def test_release_pin_command_parsing(self) -> None:
         workflow = yaml.safe_load(WORKFLOW_PATH.read_text())
@@ -56,16 +75,31 @@ class WorkflowTest(unittest.TestCase):
             "/unpin-release-issue; echo extra": None,
         }
         with tempfile.TemporaryDirectory() as directory:
-            output = Path(directory) / "output"
-            event = Path(directory) / "event.json"
-            event.write_text(json.dumps({"issue": {"body": ""}}))
+            root = Path(directory)
+            write_fake_gh_for_parse(root)
+            output = root / "output"
+            event = root / "event.json"
             for body, command in cases.items():
                 with self.subTest(body=body):
                     output.write_text("")
+                    (root / "updated.md").unlink(missing_ok=True)
+                    comment = {
+                        "id": 101,
+                        "body": body,
+                        "html_url": "https://example.com/comment",
+                        "created_at": "2026-12-01T10:00:00Z",
+                        "updated_at": "2026-12-01T10:00:00Z",
+                        "user": {"login": "release-manager", "type": "User"},
+                    }
+                    (root / "issue.json").write_text(json.dumps({"title": "Release v0.21.0", "body": ""}))
+                    (root / "comments.json").write_text(json.dumps([comment]))
+                    event.write_text(json.dumps({"comment": comment}))
                     result = subprocess.run(
                         ["bash", "-e", "-c", parse["run"]],
-                        env={**os.environ, "BODY": body, "TITLE": "Release v0.21.0",
-                             "COMMENT": "https://example.com/comment",
+                        cwd=REPO_ROOT,
+                        env={**os.environ, "PATH": directory + os.pathsep + os.environ["PATH"],
+                             "GH_DIR": directory, "ISSUE_NUMBER": "42",
+                             "TARGET_REPO": "kubernetes-sigs/kueue",
                              "GITHUB_EVENT_PATH": str(event), "GITHUB_OUTPUT": str(output)},
                         text=True, capture_output=True,
                     )
@@ -76,31 +110,107 @@ class WorkflowTest(unittest.TestCase):
                     else:
                         self.assertEqual(0, result.returncode, result.stderr)
                         self.assertIn(f"command={command}", lines)
+                        self.assertIn("<!-- processed:101 -->", (root / "updated.md").read_text())
 
-    def test_parse_reads_large_issue_body_from_event(self) -> None:
+    def test_parse_reads_large_issue_body_from_api(self) -> None:
         workflow = yaml.safe_load(WORKFLOW_PATH.read_text())
         parse = next(step for step in workflow["jobs"]["authorize"]["steps"] if step.get("id") == "parse")
         self.assertNotIn("ISSUE_BODY", parse["env"])
-        issue_body = (
+        current_body = (
             "<!-- release-changelog-start -->\n```markdown\n- New release note\n```\n"
             "<!-- release-changelog-end -->\n" + LARGE_ISSUE_PADDING
         )
+        stale_event_body = (
+            "<!-- release-changelog-start -->\n```markdown\n- Stale note\n```\n"
+            "<!-- release-changelog-end -->\n"
+        )
         with tempfile.TemporaryDirectory() as directory:
-            output = Path(directory) / "output"
-            event = Path(directory) / "event.json"
-            event.write_text(json.dumps({"issue": {"body": issue_body}}))
+            root = Path(directory)
+            write_fake_gh_for_parse(root)
+            output = root / "output"
+            event = root / "event.json"
+            comment = {
+                "id": 202,
+                "body": "/publish-release",
+                "html_url": "https://example.com/comment",
+                "created_at": "2026-12-01T10:00:00Z",
+                "updated_at": "2026-12-01T10:00:00Z",
+                "user": {"login": "release-manager", "type": "User"},
+            }
+            (root / "issue.json").write_text(json.dumps({"title": "Release v0.21.0", "body": current_body}))
+            (root / "comments.json").write_text(json.dumps([comment]))
+            event.write_text(json.dumps({"issue": {"body": stale_event_body}, "comment": comment}))
             result = subprocess.run(
                 ["bash", "-e", "-o", "pipefail", "-c", parse["run"]],
-                env={**os.environ, "BODY": "/publish-release", "TITLE": "Release v0.21.0",
-                     "COMMENT": "https://example.com/comment",
+                cwd=REPO_ROOT,
+                env={**os.environ, "PATH": directory + os.pathsep + os.environ["PATH"],
+                     "GH_DIR": directory, "ISSUE_NUMBER": "42",
+                     "TARGET_REPO": "kubernetes-sigs/kueue",
                      "GITHUB_EVENT_PATH": str(event), "GITHUB_OUTPUT": str(output)},
                 text=True, capture_output=True,
             )
             self.assertEqual(0, result.returncode, result.stderr)
             lines = output.read_text().splitlines()
             self.assertIn("command=publish-release", lines)
-            start = next(index for index, line in enumerate(lines) if line.startswith("changelog<<"))
-            self.assertEqual("- New release note", lines[start + 1])
+            self.assertIn("actor=release-manager", lines)
+            changelog_starts = [index for index, line in enumerate(lines) if line.startswith("changelog<<")]
+            self.assertEqual(1, len(changelog_starts))
+            self.assertEqual("- New release note", lines[changelog_starts[-1] + 1])
+
+    def test_parse_retains_actor_when_issue_edit_fails(self) -> None:
+        workflow = yaml.safe_load(WORKFLOW_PATH.read_text())
+        parse = next(step for step in workflow["jobs"]["authorize"]["steps"] if step.get("id") == "parse")
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            write_fake_gh_for_parse(root)
+            output = root / "output"
+            event = root / "event.json"
+            alice_comment = {
+                "id": 301,
+                "body": "/publish-release",
+                "html_url": "https://example.com/comment/301",
+                "created_at": "2026-12-01T10:00:00Z",
+                "updated_at": "2026-12-01T10:00:00Z",
+                "user": {"login": "alice", "type": "User"},
+            }
+            bob_comment = {
+                "id": 302,
+                "body": "/update-krew-index",
+                "html_url": "https://example.com/comment/302",
+                "created_at": "2026-12-01T10:00:01Z",
+                "updated_at": "2026-12-01T10:00:01Z",
+                "user": {"login": "bob", "type": "User"},
+            }
+            (root / "issue.json").write_text(json.dumps({"title": "Release v0.21.0", "body": ""}))
+            (root / "comments.json").write_text(json.dumps([alice_comment, bob_comment]))
+            event.write_text(json.dumps({"comment": bob_comment}))
+            result = subprocess.run(
+                ["bash", "-e", "-o", "pipefail", "-c", parse["run"]],
+                cwd=REPO_ROOT,
+                env={**os.environ, "PATH": directory + os.pathsep + os.environ["PATH"],
+                     "GH_DIR": directory, "GH_FAIL_EDIT": "1", "ISSUE_NUMBER": "42",
+                     "TARGET_REPO": "kubernetes-sigs/kueue",
+                     "GITHUB_EVENT_PATH": str(event), "GITHUB_OUTPUT": str(output)},
+                text=True, capture_output=True,
+            )
+            self.assertEqual(1, result.returncode, result.stderr)
+            lines = output.read_text().splitlines()
+            self.assertIn("actor=alice", lines)
+            self.assertFalse(any(line.startswith("command=") for line in lines))
+            self.assertTrue(any(line.startswith("error_message=") for line in lines))
+
+    def test_authorize_uses_selected_comment_actor(self) -> None:
+        workflow = yaml.safe_load(WORKFLOW_PATH.read_text())
+        authorize = workflow["jobs"]["authorize"]
+        auth_step = next(step for step in authorize["steps"] if step.get("id") == "auth")
+        self.assertEqual("${{ steps.parse.outputs.actor }}", auth_step["with"]["actor"])
+        self.assertEqual("${{ steps.parse.outputs.actor }}", authorize["outputs"]["actor"])
+        for job_name, job in workflow["jobs"].items():
+            for step in job.get("steps", []):
+                if not str(step.get("uses", "")).endswith("report-result"):
+                    continue
+                with self.subTest(job=job_name, step=step["name"]):
+                    self.assertIn("actor", step.get("with", {}))
 
     def test_report_result_updates_large_issue_body(self) -> None:
         action = yaml.safe_load(REPORT_RESULT_PATH.read_text())
@@ -127,7 +237,8 @@ class WorkflowTest(unittest.TestCase):
                 env={**os.environ, "PATH": directory + os.pathsep + os.environ["PATH"],
                      "PYTHONPATH": str(REPO_ROOT / "hack" / "releasing"),
                      "GH_DIR": directory, "ISSUE_NUMBER": "42",
-                     "GITHUB_REPOSITORY": "kubernetes-sigs/kueue", "GITHUB_ACTOR": "release-manager",
+                     "GITHUB_REPOSITORY": "kubernetes-sigs/kueue", "GITHUB_ACTOR": "other-user",
+                     "INPUT_ACTOR": "release-manager",
                      "GITHUB_RUN_ID": "1", "INPUT_COMMAND": "publish-release", "INPUT_ALIAS": "",
                      "INPUT_MESSAGE": "✅ Release published.", "INPUT_CLEANUP": "false",
                      "INPUT_KEEP_HISTORY": "true", "INPUT_MARK_DONE": "true"},
@@ -137,6 +248,7 @@ class WorkflowTest(unittest.TestCase):
             updated = (root / "updated.md").read_text()
             self.assertIn(LARGE_ISSUE_PADDING, updated)
             self.assertIn("Command: /publish-release", updated)
+            self.assertIn("Triggered by: @release-manager", updated)
             self.assertEqual(1, len(checked_lines(updated)))
 
     def test_release_pin_cli_arguments_and_failures(self) -> None:
@@ -204,6 +316,11 @@ class MainTest(unittest.TestCase):
                 out = self.run_main(env)
                 self.assertEqual(len(checked_lines(out)), want_checked)
                 self.assertIn("Command: /tag-release", out)
+
+    def test_input_actor_overrides_github_actor(self) -> None:
+        out = self.run_main({"GITHUB_ACTOR": "trigger-user", "INPUT_ACTOR": "comment-author"})
+        self.assertIn("Triggered by: @comment-author", out)
+        self.assertNotIn("Triggered by: @trigger-user", out)
 
     def test_latest_entry_is_on_top(self) -> None:
         body = self.run_main({"INPUT_COMMAND": "tag-release"})

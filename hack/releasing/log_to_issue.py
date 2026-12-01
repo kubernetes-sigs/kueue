@@ -34,7 +34,7 @@ def main():
     cleanup = os.environ.get("INPUT_CLEANUP", "").strip().lower() == "true"
     keep_in_history = os.environ.get("INPUT_KEEP_HISTORY", "true").strip().lower() == "true"
     mark_done = os.environ.get("INPUT_MARK_DONE", "false").strip().lower() == "true"
-    actor = os.environ.get("GITHUB_ACTOR", "").strip()
+    actor = os.environ.get("INPUT_ACTOR", "").strip() or os.environ.get("GITHUB_ACTOR", "").strip()
     run_id = os.environ.get("GITHUB_RUN_ID", "").strip()
     repository = os.environ.get("GITHUB_REPOSITORY", "").strip()
     server_url = os.environ.get("GITHUB_SERVER_URL", "https://github.com").strip()
