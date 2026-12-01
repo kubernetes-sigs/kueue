@@ -598,7 +598,7 @@ else:
             self.assertEqual((root / "download-calls").read_text(), "2")
             self.assertTrue((root / "downloaded").exists())
 
-    def test_custom_linter_rebuilds_on_configuration_and_toolchain_changes(self):
+    def test_custom_linter_rebuilds_on_configuration_toolchain_and_version_changes(self):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
             config = root / "hack/testing/kal-linter/.custom-gcl.yaml"
@@ -630,7 +630,7 @@ echo "built $*" >> "$KAL_TEST_LOG"
             subprocess.run(command, cwd=root, env={**env, "KAL_TEST_VERSION": "go1.27.1"}, check=True)
             self.assertEqual((root / "builds").read_text().splitlines(), ["built custom --version v9.9.9"] * 3)
             subprocess.run([*command, "GOLANGCI_LINT_VERSION=v9.9.10"], cwd=root, env={**env, "KAL_TEST_VERSION": "go1.27.1"}, check=True)
-            self.assertEqual((root / "builds").read_text().splitlines()[-1], "built custom --version v9.9.10")
+            self.assertEqual((root / "builds").read_text().splitlines(), ["built custom --version v9.9.9"] * 3 + ["built custom --version v9.9.10"])
 
     def test_empty_version_is_rejected_before_download(self):
         with patch.object(installer.subprocess, "check_output") as go_env, patch.object(installer, "release_binary") as download, patch.object(installer, "install_source") as source:
