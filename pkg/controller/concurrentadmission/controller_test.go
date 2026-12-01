@@ -25,6 +25,7 @@ import (
 
 	"github.com/google/go-cmp/cmp"
 	"github.com/google/go-cmp/cmp/cmpopts"
+	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	apimeta "k8s.io/apimachinery/pkg/api/meta"
@@ -47,6 +48,7 @@ import (
 	"sigs.k8s.io/kueue/pkg/util/roletracker"
 	utiltesting "sigs.k8s.io/kueue/pkg/util/testing"
 	utiltestingapi "sigs.k8s.io/kueue/pkg/util/testing/v1beta2"
+	testingjob "sigs.k8s.io/kueue/pkg/util/testingjobs/job"
 	"sigs.k8s.io/kueue/pkg/workload"
 	"sigs.k8s.io/kueue/pkg/workload/concurrentadmission"
 )
@@ -3234,6 +3236,7 @@ func TestReconcile(t *testing.T) {
 				r := &variantReconciler{
 					logName:     ConcurrentAdmissionController,
 					client:      cl,
+					apiReader:   cl,
 					queues:      qManager,
 					roleTracker: roleTracker,
 					clock:       testingclock.NewFakeClock(fakeNow),
@@ -3516,16 +3519,102 @@ func TestCreateVariantsAlreadyExists(t *testing.T) {
 		Obj()
 	existing := generateVariant(parent, "spot")
 	cl := utiltesting.NewClientBuilder().WithObjects(parent, existing).Build()
-	r := &variantReconciler{client: cl, recorder: &utiltesting.EventRecorder{}}
+	r := &variantReconciler{client: cl, apiReader: cl, recorder: &utiltesting.EventRecorder{}}
 
 	// Empty variants slice so hasVariantWithFlavor is false and Create is attempted.
-	err := r.createVariants(t.Context(), parent, nil, []kueue.FlavorQuotas{*utiltestingapi.MakeFlavorQuotas("spot").Obj()})
-	if err != nil {
-		t.Fatalf("createVariants() with a pre-existing variant should be a no-op, got error: %v", err)
+	if proceed, err := r.createVariants(t.Context(), parent, nil, []kueue.FlavorQuotas{*utiltestingapi.MakeFlavorQuotas("spot").Obj()}); err != nil || !proceed {
+		t.Fatalf("createVariants() with a pre-existing variant = (%t, %v), want (true, nil)", proceed, err)
 	}
 
 	if err := cl.Get(t.Context(), client.ObjectKeyFromObject(existing), &kueue.Workload{}); err != nil {
 		t.Fatalf("pre-existing variant should still exist: %v", err)
+	}
+}
+
+func TestCreateVariantsForCurrentParent(t *testing.T) {
+	parent := utiltestingapi.MakeWorkload("parent", "default").
+		UID("parent-uid").Queue("lq").Request(corev1.ResourceCPU, "1").ParentVariant().Obj()
+	job := testingjob.MakeJob("job", parent.Namespace).UID("job-uid").Obj()
+	jobParent := parent.DeepCopy()
+	jobParent.OwnerReferences = []metav1.OwnerReference{
+		*metav1.NewControllerRef(job, batchv1.SchemeGroupVersion.WithKind("Job")),
+	}
+	replacementParent := parent.DeepCopy()
+	replacementParent.UID = "replacement-parent"
+	replacementJob := job.DeepCopy()
+	replacementJob.UID = "replacement-job"
+	deletingJob := job.DeepCopy()
+	deletingJob.DeletionTimestamp = new(metav1.Now())
+	deletingJob.Finalizers = []string{"example.com/finalizer"}
+	orphan := parent.DeepCopy()
+	orphan.Labels[constants.JobUIDLabel] = string(job.UID)
+
+	cases := map[string]struct {
+		parentSnapshot            *kueue.Workload
+		objects                   []client.Object
+		wantVariant               bool
+		disableOrphanFinalization bool
+	}{
+		"standalone parent": {
+			parentSnapshot: parent,
+			objects:        []client.Object{parent},
+			wantVariant:    true,
+		},
+		"parent removed after it was read": {
+			parentSnapshot: parent,
+		},
+		"parent replaced under the same name": {
+			parentSnapshot: parent,
+			objects:        []client.Object{replacementParent},
+		},
+		"owning Job exists": {
+			parentSnapshot: jobParent,
+			objects:        []client.Object{jobParent, job},
+			wantVariant:    true,
+		},
+		"owning Job removed before the parent": {
+			parentSnapshot: jobParent,
+			objects:        []client.Object{jobParent},
+		},
+		"owning Job is being deleted": {
+			parentSnapshot: jobParent,
+			objects:        []client.Object{jobParent, deletingJob},
+		},
+		"parent lost its Job owner reference": {
+			parentSnapshot: jobParent,
+			objects:        []client.Object{orphan},
+		},
+		"parent lost its Job owner reference with orphan finalization disabled": {
+			parentSnapshot:            jobParent,
+			objects:                   []client.Object{orphan},
+			wantVariant:               true,
+			disableOrphanFinalization: true,
+		},
+		"owning Job replaced under the same name": {
+			parentSnapshot: jobParent,
+			objects:        []client.Object{jobParent, replacementJob},
+		},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			features.SetFeatureGateDuringTest(t, features.FinishOrphanedWorkloads, !tc.disableOrphanFinalization)
+			c := utiltesting.NewFakeClient(tc.objects...)
+			r := &variantReconciler{client: c, apiReader: c, recorder: &utiltesting.EventRecorder{}}
+			flavor := utiltestingapi.MakeFlavorQuotas("spot").Obj()
+			proceed, err := r.createVariants(t.Context(), tc.parentSnapshot, nil, []kueue.FlavorQuotas{*flavor})
+			if err != nil || proceed != tc.wantVariant {
+				t.Errorf("createVariants() = (%t, %v), want (%t, nil)", proceed, err, tc.wantVariant)
+			}
+
+			key := client.ObjectKeyFromObject(generateVariant(tc.parentSnapshot, flavor.Name))
+			err = c.Get(t.Context(), key, &kueue.Workload{})
+			if tc.wantVariant && err != nil {
+				t.Errorf("getting expected Variant: %v", err)
+			}
+			if !tc.wantVariant && !apierrors.IsNotFound(err) {
+				t.Errorf("expected no Variant, got error: %v", err)
+			}
+		})
 	}
 }
 
