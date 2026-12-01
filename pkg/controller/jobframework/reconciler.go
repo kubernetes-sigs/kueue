@@ -2597,15 +2597,8 @@ func (r *JobReconciler) handleJobWithNoWorkload(ctx context.Context, job Generic
 	if err != nil {
 		return err
 	}
-	created, err := workloadcreate.Create(ctx, r.client, r.record, object, job.GVK().Kind, wl, r.queues, r.customLabels, r.RoleTracker())
-	if err != nil {
-		return err
-	}
-	if !created {
-		return nil
-	}
-
-	return nil
+	_, err = workloadcreate.Create(ctx, r.client, r.record, object, job.GVK().Kind, wl, r.queues, r.customLabels, r.RoleTracker())
+	return err
 }
 
 // admittedReplacementOfPrebuiltSlice returns the admitted, unfinished slice

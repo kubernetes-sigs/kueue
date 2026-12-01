@@ -480,12 +480,8 @@ func (r *Reconciler) createPrebuiltWorkload(ctx context.Context, sts *appsv1.Sta
 		return err
 	}
 
-	created, err := workloadcreate.Create(ctx, r.client, r.record, sts, sts.GroupVersionKind().Kind, createdWorkload, r.queues, r.customLabels, r.roleTracker)
-	if err != nil || !created {
-		return err
-	}
-
-	return nil
+	_, err = workloadcreate.Create(ctx, r.client, r.record, sts, sts.GroupVersionKind().Kind, createdWorkload, r.queues, r.customLabels, r.roleTracker)
+	return err
 }
 
 func (r *Reconciler) constructWorkload(sts *appsv1.StatefulSet) (*kueue.Workload, error) {
