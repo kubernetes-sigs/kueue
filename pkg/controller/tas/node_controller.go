@@ -62,7 +62,6 @@ import (
 	utiltaints "sigs.k8s.io/kueue/pkg/util/taints"
 	utiltas "sigs.k8s.io/kueue/pkg/util/tas"
 	"sigs.k8s.io/kueue/pkg/workload"
-	workloadevict "sigs.k8s.io/kueue/pkg/workload/evict"
 	workloadpatching "sigs.k8s.io/kueue/pkg/workload/patching"
 	"sigs.k8s.io/kueue/pkg/workloadslicing"
 )
@@ -365,7 +364,7 @@ func (r *nodeReconciler) getWorkloadsFromPodsOnNode(
 			log.V(4).Info("Failed to get workload", "nodeHostname", nodeName, "workload", klog.KRef(wlKey.Namespace, wlKey.Name), "error", err)
 			continue
 		}
-		if !workload.IsFinished(&wl) && !workloadevict.IsEvicted(&wl) {
+		if !workload.IsFinished(&wl) && !workload.IsEvicted(&wl) {
 			latePodWorkloads.Insert(wlKey)
 		}
 	}
@@ -518,7 +517,7 @@ func (r *nodeReconciler) checkPodsOnNode(
 //
 // TASReplaceMultipleFailedNodes allows up to eight unhealthy nodes to wait for replacement.
 func (r *nodeReconciler) evictWorkloadIfNeeded(ctx context.Context, log logr.Logger, wl *kueue.Workload, nodeName string) (bool, error) {
-	if workload.HasUnhealthyNodes(wl) && !workload.HasUnhealthyNode(wl, nodeName) && !workloadevict.IsEvicted(wl) {
+	if workload.HasUnhealthyNodes(wl) && !workload.HasUnhealthyNode(wl, nodeName) && !workload.IsEvicted(wl) {
 		if features.Enabled(features.TASReplaceMultipleFailedNodes) && len(wl.Status.UnhealthyNodes) < maxUnhealthyNodes {
 			if logV := log.V(3); logV.Enabled() {
 				logV.Info("Skipping eviction; replacing failed nodes in place (within eviction threshold)",
@@ -529,7 +528,7 @@ func (r *nodeReconciler) evictWorkloadIfNeeded(ctx context.Context, log logr.Log
 		unhealthyNodeNames := workload.UnhealthyNodeNames(wl)
 		allUnhealthyNodeNames := append(unhealthyNodeNames, nodeName)
 		evictionMsg := fmt.Sprintf(nodeMultipleFailuresEvictionMessageFormat, strings.Join(allUnhealthyNodeNames, ", "))
-		if evictionErr := workloadevict.Evict(
+		if evictionErr := workload.Evict(
 			ctx, r.client, r.recorder, wl,
 			kueue.WorkloadEvictedDueToNodeFailures, evictionMsg, "",
 			r.clock, r.cache.RecordLocalQueueMetricsForWorkload, r.roleTracker, r.customLabels,
@@ -568,7 +567,7 @@ func (r *nodeReconciler) handleUnhealthyNode(ctx context.Context, nodeName strin
 			workloadProcessingErrors = append(workloadProcessingErrors, err)
 			continue
 		}
-		if evictedNow || workloadevict.IsEvicted(&wl) {
+		if evictedNow || workload.IsEvicted(&wl) {
 			evictedWorkloads.Insert(wlKey)
 			continue
 		}

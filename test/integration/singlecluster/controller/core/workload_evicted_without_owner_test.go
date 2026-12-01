@@ -30,7 +30,6 @@ import (
 	"sigs.k8s.io/kueue/pkg/util/admissioncheck"
 	utiltestingapi "sigs.k8s.io/kueue/pkg/util/testing/v1beta2"
 	"sigs.k8s.io/kueue/pkg/workload"
-	workloadevict "sigs.k8s.io/kueue/pkg/workload/evict"
 	workloadpatching "sigs.k8s.io/kueue/pkg/workload/patching"
 	"sigs.k8s.io/kueue/test/util/behavioral"
 )
@@ -106,7 +105,7 @@ var _ = ginkgo.Describe("Evicted Workload without owner", ginkgo.Label("controll
 			gomega.Eventually(func(g gomega.Gomega) {
 				g.Expect(k8sClient.Get(ctx, wlKey, wl)).To(gomega.Succeed())
 				g.Expect(workload.HasQuotaReservation(wl)).To(gomega.BeFalse())
-				g.Expect(workloadevict.IsEvicted(wl)).To(gomega.BeTrue())
+				g.Expect(workload.IsEvicted(wl)).To(gomega.BeTrue())
 				g.Expect(apimeta.IsStatusConditionFalse(wl.Status.Conditions, kueue.WorkloadRequeued)).To(gomega.BeTrue())
 				g.Expect(wl.Status.RequeueState).NotTo(gomega.BeNil())
 				g.Expect(wl.Status.RequeueState.RequeueAt).NotTo(gomega.BeNil())
@@ -189,7 +188,7 @@ var _ = ginkgo.Describe("Evicted Workload without owner", ginkgo.Label("controll
 			gomega.Eventually(func(g gomega.Gomega) {
 				g.Expect(k8sClient.Get(ctx, wlKey, wl)).To(gomega.Succeed())
 				g.Expect(workloadpatching.PatchAdmissionStatus(ctx, k8sClient, wl, behavioral.RealClock, func(wl *kueue.Workload) (bool, error) {
-					return workloadevict.SetEvictedCondition(wl, behavioral.RealClock.Now(), kueue.WorkloadEvictedByPreemption, "preempted"), nil
+					return workload.SetEvictedCondition(wl, behavioral.RealClock.Now(), kueue.WorkloadEvictedByPreemption, "preempted"), nil
 				})).To(gomega.Succeed())
 			}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
 

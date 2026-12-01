@@ -61,7 +61,6 @@ import (
 	utilmaps "sigs.k8s.io/kueue/pkg/util/maps"
 	"sigs.k8s.io/kueue/pkg/util/roletracker"
 	"sigs.k8s.io/kueue/pkg/workload"
-	workloadevict "sigs.k8s.io/kueue/pkg/workload/evict"
 	workloadpatching "sigs.k8s.io/kueue/pkg/workload/patching"
 	"sigs.k8s.io/kueue/pkg/workloadslicing"
 )
@@ -156,7 +155,7 @@ func (g *wlGroup) isElasticReplacedOrScalingUp() bool {
 	scaleUpInProgress := !g.IsFinished() &&
 		!workload.HasQuotaReservation(g.local) &&
 		workloadslicing.ScaledUp(g.local) &&
-		!workloadevict.IsEvicted(g.local)
+		!workload.IsEvicted(g.local)
 	return g.IsElasticWorkload() &&
 		((g.IsFinished() && workloadslicing.IsReplaced(g.local.Status)) ||
 			scaleUpInProgress)
@@ -843,7 +842,7 @@ func (w *wlReconciler) reconcileRemoteEviction(
 	remoteCl := group.remoteClients[evictedRemote].getClient()
 
 	// workload evicted on manager cluster
-	if workloadevict.IsEvicted(group.local) {
+	if workload.IsEvicted(group.local) {
 		if _, err := jobframework.ValidateRemoteObjectOwnership(ctx, remoteCl, group.controllerKey, group.jobAdapter.GVK(), w.origin); err != nil {
 			log.Error(err, "Failed to validate remote controller object")
 			return true, reconcile.Result{}, fmt.Errorf("validating remote controller object on worker cluster %q: %w", evictedRemote, err)

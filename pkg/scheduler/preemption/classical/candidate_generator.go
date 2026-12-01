@@ -30,7 +30,6 @@ import (
 	"sigs.k8s.io/kueue/pkg/features"
 	"sigs.k8s.io/kueue/pkg/resources"
 	"sigs.k8s.io/kueue/pkg/workload"
-	workloadevict "sigs.k8s.io/kueue/pkg/workload/evict"
 )
 
 // CandidateIterator is the common interface for iterating over preemption
@@ -84,7 +83,7 @@ func WorkloadUsesResources(wl *workload.Info, frsNeedPreemption sets.Set[resourc
 // assume a prefix of the elements has condition WorkloadEvicted = true
 func splitEvicted(workloads []*candidateElem) ([]*candidateElem, []*candidateElem) {
 	firstFalse := sort.Search(len(workloads), func(i int) bool {
-		return !workloadevict.IsEvicted(workloads[i].wl.Obj)
+		return !workload.IsEvicted(workloads[i].wl.Obj)
 	})
 	return workloads[:firstFalse], workloads[firstFalse:]
 }
