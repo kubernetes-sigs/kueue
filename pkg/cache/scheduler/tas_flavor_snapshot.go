@@ -1368,7 +1368,7 @@ func (s *TASFlavorSnapshot) requiredReplacementDomain(
 
 // indexedSliceReplacementDomain uses the original rank intervals rather than
 // aggregate counts: more than one slice may have lost a node. Missing nodes
-// retain their ranks, so a surviving member of the same cohort can pin the domain.
+// retain their ranks, so a surviving member of the same slice can pin the domain.
 // Losing only whole slices leaves their replacement domain unconstrained.
 func (s *TASFlavorSnapshot) indexedSliceReplacementDomain(
 	ta *utiltas.TopologyAssignment,
@@ -1398,26 +1398,26 @@ func (s *TASFlavorSnapshot) indexedSliceReplacementDomain(
 		rank = end
 	}
 	total := rank
-	var cohorts []rankInterval
+	var affectedSlices []rankInterval
 	for _, interval := range failedIntervals {
 		if interval.start%size == 0 && (interval.end%size == 0 || interval.end == total) {
 			continue
 		}
-		cohorts = append(cohorts, rankInterval{start: interval.start / size * size, end: min((interval.end+size-1)/size*size, total)})
+		affectedSlices = append(affectedSlices, rankInterval{start: interval.start / size * size, end: min((interval.end+size-1)/size*size, total)})
 	}
-	if len(cohorts) == 0 {
+	if len(affectedSlices) == 0 {
 		return "", nil
 	}
 
 	var requiredDomain utiltas.TopologyDomainID
 	rank = 0
-	cohortIdx := 0
+	sliceIdx := 0
 	for _, assignment := range ta.Domains {
 		end := rank + int64(assignment.Count)
-		for cohortIdx < len(cohorts) && cohorts[cohortIdx].end <= rank {
-			cohortIdx++
+		for sliceIdx < len(affectedSlices) && affectedSlices[sliceIdx].end <= rank {
+			sliceIdx++
 		}
-		if cohortIdx < len(cohorts) && cohorts[cohortIdx].start < end {
+		if sliceIdx < len(affectedSlices) && affectedSlices[sliceIdx].start < end {
 			domain := s.sliceLevelDomain(ta.Levels, assignment.Values, sliceLevelIdx)
 			if domain != nil {
 				if requiredDomain != "" && requiredDomain != domain.id {

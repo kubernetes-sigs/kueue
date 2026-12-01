@@ -56,11 +56,11 @@ func TestRequiredReplacementDomainIndexedSlices(t *testing.T) {
 		wantUnpinnedPreferred bool
 		wantError             string
 	}{
-		"first of two missing nodes follows its own cohort": {
+		"first of two missing nodes follows its own slice": {
 			failedNode: "a-failed",
 			wantDomain: "b1,r1",
 		},
-		"two failed ranks straddle two partially surviving cohorts": {
+		"two failed ranks straddle two partially surviving slices": {
 			failedNode: "a-failed",
 			domains: []tas.TopologyDomainAssignment{
 				{Values: []string{"a-peer"}, Count: 1},
@@ -69,7 +69,7 @@ func TestRequiredReplacementDomainIndexedSlices(t *testing.T) {
 			},
 			wantDomain: "b1,r1",
 		},
-		"multi-layer straddling ranks pin the innermost partial cohort": {
+		"multi-layer straddling ranks pin the innermost partial slice": {
 			failedNode: "a-failed",
 			multiLayer: true,
 			domains: []tas.TopologyDomainAssignment{
@@ -79,7 +79,7 @@ func TestRequiredReplacementDomainIndexedSlices(t *testing.T) {
 			},
 			wantDomain: "b1,r1",
 		},
-		"repeated failed node intervals each straddle cohorts": {
+		"repeated failed node intervals each straddle slices": {
 			failedNode: "a-failed",
 			domains: []tas.TopologyDomainAssignment{
 				{Values: []string{"a-peer"}, Count: 1},
@@ -147,7 +147,7 @@ func TestRequiredReplacementDomainIndexedSlices(t *testing.T) {
 			},
 			wantError: `cannot determine original slice topology domain for unhealthy node "a-failed"`,
 		},
-		"straddling missing cohorts fail closed": {
+		"straddling missing slices fail closed": {
 			failedNode: "a-failed",
 			domains: []tas.TopologyDomainAssignment{
 				{Values: []string{"also-missing"}, Count: 1},
@@ -157,7 +157,7 @@ func TestRequiredReplacementDomainIndexedSlices(t *testing.T) {
 			},
 			wantError: `cannot determine original slice topology domain for unhealthy node "a-failed"`,
 		},
-		"second of two missing nodes follows its own cohort": {
+		"second of two missing nodes follows its own slice": {
 			failedNode: "b-failed",
 			wantDomain: "b1,r2",
 		},
@@ -166,12 +166,12 @@ func TestRequiredReplacementDomainIndexedSlices(t *testing.T) {
 			includeFailed: true,
 			wantDomain:    "b1,r2",
 		},
-		"multi-layer constraints use the innermost broken cohort": {
+		"multi-layer constraints use the innermost broken slice": {
 			failedNode: "b-failed",
 			multiLayer: true,
 			wantDomain: "b1,r2",
 		},
-		"whole inner slice still respects its outer cohort": {
+		"whole inner slice still respects its outer slice": {
 			failedNode: "b-failed",
 			multiLayer: true,
 			domains: []tas.TopologyDomainAssignment{
@@ -185,7 +185,7 @@ func TestRequiredReplacementDomainIndexedSlices(t *testing.T) {
 			grouped:    true,
 			wantDomain: "b1,r2",
 		},
-		"missing cohort fails closed": {
+		"missing slice fails closed": {
 			failedNode: "a-failed",
 			domains: []tas.TopologyDomainAssignment{
 				{Values: []string{"a-failed"}, Count: 1},
@@ -194,7 +194,7 @@ func TestRequiredReplacementDomainIndexedSlices(t *testing.T) {
 			},
 			wantError: `cannot determine original slice topology domain for unhealthy node "a-failed"`,
 		},
-		"surviving cohort identifies the domain of a node spanning cohorts": {
+		"surviving slice identifies the domain of a node spanning slices": {
 			failedNode: "a-failed",
 			domains: []tas.TopologyDomainAssignment{
 				{Values: []string{"a-failed"}, Count: 3},
@@ -203,7 +203,7 @@ func TestRequiredReplacementDomainIndexedSlices(t *testing.T) {
 			},
 			wantDomain: "b1,r1",
 		},
-		"conflicting cohort domains fail closed": {
+		"conflicting slice domains fail closed": {
 			failedNode: "a-failed",
 			domains: []tas.TopologyDomainAssignment{
 				{Values: []string{"a-failed"}, Count: 1},

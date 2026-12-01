@@ -11241,7 +11241,7 @@ func TestFindTopologyAssignments(t *testing.T) {
 				},
 			}},
 		},
-		"indexed slice replacement: missing node is repaired within its surviving cohort": {
+		"indexed slice replacement: missing node is repaired within its surviving slice": {
 			nodes:  indexedSliceNodes,
 			levels: defaultThreeLevels,
 			workload: utiltestingapi.MakeWorkload("test-wl", "test-ns").
