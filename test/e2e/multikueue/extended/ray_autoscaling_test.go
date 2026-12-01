@@ -1014,13 +1014,7 @@ func runRayJobSliceReplacedBeforeAdoptionTest(
 		Image(rayv1.HeadNode, e2e.GetKuberayTestImage()).
 		Image(rayv1.WorkerNode, e2e.GetKuberayTestImage()).
 		Obj()
-	rayJob.Spec.RayClusterSpec.AutoscalerOptions = &rayv1.AutoscalerOptions{
-		IdleTimeoutSeconds: ptr.To[int32](1),
-		Env: []corev1.EnvVar{{
-			Name:  "AUTOSCALER_UPDATE_INTERVAL_S",
-			Value: "1",
-		}},
-	}
+	rayJob.Spec.RayClusterSpec.AutoscalerOptions = fastAutoscalerOptions()
 	rayJob.Spec.RayClusterSpec.WorkerGroupSpecs[0].Replicas = ptr.To[int32](0)
 	rayJob.Spec.RayClusterSpec.WorkerGroupSpecs[0].MinReplicas = ptr.To[int32](0)
 	rayJob.Spec.RayClusterSpec.WorkerGroupSpecs[0].MaxReplicas = ptr.To[int32](2)
