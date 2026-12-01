@@ -476,6 +476,20 @@ func TestReportAndCleanupPreemptionTargetRecomputations(t *testing.T) {
 	expectFilteredMetricsCount(t, PreemptionTargetRecomputationsTotal, 0, "cluster_queue", "cluster_queue1")
 }
 
+func TestReportAndCleanupTASNodeReplacements(t *testing.T) {
+	ReportTASNodeReplacement("cluster_queue1", TASNodeReplacementResultReplaced, nil, nil)
+	ReportTASNodeReplacement("cluster_queue1", TASNodeReplacementResultNoReplacement, nil, nil)
+	ReportTASNodeReplacement("cluster_queue1", TASNodeReplacementResultMultipleNodeFailures, nil, nil)
+
+	expectFilteredMetricsCount(t, TASNodeReplacementsTotal, 3, "cluster_queue", "cluster_queue1")
+	expectFilteredMetricsCount(t, TASNodeReplacementsTotal, 1, "cluster_queue", "cluster_queue1", "result", string(TASNodeReplacementResultReplaced))
+	expectFilteredMetricsCount(t, TASNodeReplacementsTotal, 1, "cluster_queue", "cluster_queue1", "result", string(TASNodeReplacementResultNoReplacement))
+	expectFilteredMetricsCount(t, TASNodeReplacementsTotal, 1, "cluster_queue", "cluster_queue1", "result", string(TASNodeReplacementResultMultipleNodeFailures))
+
+	ClearClusterQueueMetrics("cluster_queue1")
+	expectFilteredMetricsCount(t, TASNodeReplacementsTotal, 0, "cluster_queue", "cluster_queue1")
+}
+
 func TestReportAndCleanupReplacedWorkloadSlices(t *testing.T) {
 	ReportReplacedWorkloadSlices("cluster_queue1", nil, nil)
 
