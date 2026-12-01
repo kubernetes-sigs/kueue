@@ -64,6 +64,9 @@ func HasPartialScaleUpFloor(wl *kueue.Workload) bool {
 // first admission. After that, its previous target is the floor if the slice
 // has no stored floor yet. A smaller target always lowers the floor.
 func PartialScaleUpFloorAfterResize(wl *kueue.Workload, ps *kueue.PodSet, count int32) *int32 {
+	if !ElasticPartialScaleUpEnabled(wl) {
+		return nil
+	}
 	if floor := PartialScaleUpFloor(wl, ps); floor != nil {
 		return new(min(*floor, count))
 	}

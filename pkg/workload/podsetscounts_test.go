@@ -646,6 +646,9 @@ func TestPartialScaleUpFloorAcrossGateToggle(t *testing.T) {
 				if floor := PartialScaleUpFloor(wl, &wl.Spec.PodSets[0]); floor != nil {
 					t.Errorf("disabled floor = %v, want nil", *floor)
 				}
+				if floor := PartialScaleUpFloorAfterResize(wl, &wl.Spec.PodSets[0], 2); floor != nil {
+					t.Errorf("disabled floor after resize = %v, want nil", *floor)
+				}
 			})
 			features.SetFeatureGateDuringTest(t, features.ElasticJobsViaWorkloadSlicesWithPartialReplicaScaleUp, true)
 			if diff := cmp.Diff(new(int32(1)), PartialScaleUpFloor(wl, &wl.Spec.PodSets[0])); diff != "" {

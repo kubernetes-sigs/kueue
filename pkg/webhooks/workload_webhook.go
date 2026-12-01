@@ -674,7 +674,7 @@ func validateImmutablePodSet(new, old kueue.PodSet, oldWL *kueue.Workload, path 
 			if new.PartialScaleUp != nil {
 				next = new.PartialScaleUp.MinCount
 			}
-			if ptr.Equal(next, expected) {
+			if expected != nil && ptr.Equal(next, expected) {
 				new.PartialScaleUp = old.PartialScaleUp
 				if old.PartialScaleUp == nil && new.MinCount == nil {
 					new.MinCount = old.MinCount

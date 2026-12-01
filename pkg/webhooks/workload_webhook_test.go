@@ -2176,6 +2176,12 @@ func TestValidateWorkloadUpdateScaleDownPartialScaleUp(t *testing.T) {
 		"keep a lower legacy minimum on shrink before admission checks pass": {
 			oldMinCount: new(int32(1)), newCount: 3, newMinCount: new(int32(1)), quotaReservedOnly: true,
 		},
+		"reject dropping the legacy minimum before admission checks pass": {
+			oldMinCount: new(int32(4)), newCount: 4, quotaReservedOnly: true, wantImmutable: true,
+		},
+		"reject dropping the legacy minimum on shrink before admission checks pass": {
+			oldMinCount: new(int32(4)), newCount: 2, quotaReservedOnly: true, wantImmutable: true,
+		},
 		"reject dropping an admitted legacy floor": {
 			oldMinCount: new(int32(2)), newCount: 4, wantImmutable: true,
 		},

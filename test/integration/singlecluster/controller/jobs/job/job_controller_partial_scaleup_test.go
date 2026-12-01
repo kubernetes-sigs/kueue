@@ -29,6 +29,7 @@ import (
 	"sigs.k8s.io/kueue/pkg/constants"
 	"sigs.k8s.io/kueue/pkg/controller/jobframework"
 	"sigs.k8s.io/kueue/pkg/features"
+	"sigs.k8s.io/kueue/pkg/metrics"
 	utiltesting "sigs.k8s.io/kueue/pkg/util/testing"
 	utiltestingapi "sigs.k8s.io/kueue/pkg/util/testing/v1beta2"
 	testingjob "sigs.k8s.io/kueue/pkg/util/testingjobs/job"
@@ -389,6 +390,7 @@ var _ = ginkgo.Describe("Job with partial replica scale-up for elastic jobs", gi
 				g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(initialSlice), initialSlice)).Should(gomega.Succeed())
 				g.Expect(initialSlice.UID).Should(gomega.Equal(uid))
 				g.Expect(initialSlice.Spec.PodSets[0].Count).Should(gomega.Equal(int32(4)))
+				g.Expect(initialSlice.Spec.PodSets[0].MinCount).Should(gomega.Equal(new(int32(1))))
 			}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
 
 			ginkgo.By("resuming the ClusterQueue, which has quota for 2 of the 4 replicas")
@@ -398,7 +400,9 @@ var _ = ginkgo.Describe("Job with partial replica scale-up for elastic jobs", gi
 
 		ginkgo.It("Should keep a never admitted initial slice pending until its full target fits", func() {
 			ginkgo.By("creating the job at 1 replica while the ClusterQueue is held")
+			behavioral.ExpectClusterQueueStatusMetric(clusterQueue, metrics.CQStatusActive)
 			behavioral.SetClusterQueueStopPolicy(ctx, k8sClient, clusterQueue, kueue.HoldAndDrain)
+			behavioral.ExpectClusterQueueStatusMetric(clusterQueue, metrics.CQStatusPending)
 			behavioral.MustCreate(ctx, k8sClient, testJob)
 			initialSlice := &behavioral.ExpectWorkloadsInNamespace(ctx, k8sClient, ns.Name, 1)[0]
 			gomega.Expect(initialSlice.Status.Admission).Should(gomega.BeNil())
