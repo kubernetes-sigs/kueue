@@ -11,11 +11,15 @@ suites.
 - `harness_test.go`: the Helm setup, chart builders and helpers.
 - `kueue_test.go`: upgrade flags, migration from YAML, and `null` removal.
 - `populator_test.go`: the Populator and wrapper chart defaults.
-- `image_test.go`: default and explicit image tags across upgrades.
+- `image_test.go`: default and explicit image tags across upgrades, including
+  upgrades from releases published before the image tag fix.
+- `packaging_test.go`: the real packaging script, embedded chart versions and
+  verification that packaging leaves the source charts unchanged.
 
 The tests are a separate Go module, so the Helm SDK's dependencies stay apart
 from the repository's other modules. Keep `helm.sh/helm/v4` at the version in
-`hack/tools/go.mod`.
+`hack/tools/go.mod`. The packaging test requires Bash and the repository's
+`bin/helm` and `bin/yq` binaries; `make helm-unit-test` installs them.
 
 Run them with the chart unit tests:
 
