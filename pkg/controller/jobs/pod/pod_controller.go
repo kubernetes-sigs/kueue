@@ -49,6 +49,7 @@ import (
 
 	kueuealpha "sigs.k8s.io/kueue/apis/kueue/v1alpha1"
 	kueue "sigs.k8s.io/kueue/apis/kueue/v1beta2"
+	schdcache "sigs.k8s.io/kueue/pkg/cache/scheduler"
 	"sigs.k8s.io/kueue/pkg/constants"
 	ctrlconstants "sigs.k8s.io/kueue/pkg/controller/constants"
 	"sigs.k8s.io/kueue/pkg/controller/jobframework"
@@ -66,6 +67,7 @@ import (
 	utilmaps "sigs.k8s.io/kueue/pkg/util/maps"
 	"sigs.k8s.io/kueue/pkg/util/parallelize"
 	utilpod "sigs.k8s.io/kueue/pkg/util/pod"
+	utilqueue "sigs.k8s.io/kueue/pkg/util/queue"
 	"sigs.k8s.io/kueue/pkg/util/roletracker"
 	utilslices "sigs.k8s.io/kueue/pkg/util/slices"
 	"sigs.k8s.io/kueue/pkg/workload"
@@ -143,6 +145,7 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 		WithManageJobsWithoutQueueName(r.manageJobsWithoutQueueName),
 		WithRoleTracker(r.RoleTracker()),
 		WithCustomLabels(r.CustomLabels()),
+		WithSchedulerCache(r.Cache()),
 	))
 }
 
@@ -190,6 +193,7 @@ type Pod struct {
 	clock                      clock.Clock
 	roleTracker                *roletracker.RoleTracker
 	customLabels               *metrics.CustomLabels
+	schedulerCache             *schdcache.Cache
 }
 
 var (
@@ -249,6 +253,13 @@ func WithRoleTracker(tracker *roletracker.RoleTracker) PodOption {
 func WithCustomLabels(cl *metrics.CustomLabels) PodOption {
 	return func(pod *Pod) {
 		pod.customLabels = cl
+	}
+}
+
+// WithSchedulerCache sets the cache the Pod looks up its LocalQueue's ClusterQueue in.
+func WithSchedulerCache(c *schdcache.Cache) PodOption {
+	return func(pod *Pod) {
+		pod.schedulerCache = c
 	}
 }
 
@@ -1347,11 +1358,9 @@ func (p *Pod) removeExcessPods(ctx context.Context, c client.Client, r events.Ev
 	}
 
 	log := ctrl.LoggerFrom(ctx)
-	// The ClusterQueue is only needed for the metric, so a failed lookup does not block the deletion.
-	cqName, lookupErr := p.localQueueClusterQueue(ctx, c)
-	if lookupErr != nil {
-		log.Error(lookupErr, "Failed to resolve the ClusterQueue of the pod group's LocalQueue, excess pod deletions are not counted", "localQueue", jobframework.QueueName(p))
-	}
+	// The cache holds only LocalQueues of existing ClusterQueues, so deleted
+	// ClusterQueues are not reported and their cleared series stay cleared.
+	cqName, _ := p.schedulerCache.ClusterQueueForLocalQueue(utilqueue.NewLocalQueueReference(p.pod.Namespace, jobframework.QueueName(p)))
 	customLabelValues := p.customLabels.CQGet(cqName)
 
 	// Extract all the latest created extra pods
@@ -1384,9 +1393,7 @@ func (p *Pod) removeExcessPods(ctx context.Context, c client.Client, r events.Ev
 			}
 			log.V(3).Info("Requested deletion of excess pod in group", "pod", klog.KObj(pod))
 			r.Eventf(pod, nil, corev1.EventTypeNormal, ReasonExcessPodDeleted, "ExcessPodDeleted", "Excess pod deleted")
-			if lookupErr == nil {
-				metrics.ReportExcessPodDeleted(cqName, customLabelValues, p.roleTracker)
-			}
+			metrics.ReportExcessPodDeleted(cqName, customLabelValues, p.roleTracker)
 		}
 		return nil
 	})
@@ -1394,26 +1401,6 @@ func (p *Pod) removeExcessPods(ctx context.Context, c client.Client, r events.Ev
 		return err
 	}
 	return nil
-}
-
-// localQueueClusterQueue returns the ClusterQueue of the pod group's LocalQueue.
-// It returns an empty name when the LocalQueue or its ClusterQueue is not
-// found, for example before they are created. Returning only existing
-// ClusterQueues bounds the label values, because deleting a ClusterQueue
-// clears its series.
-func (p *Pod) localQueueClusterQueue(ctx context.Context, c client.Client) (kueue.ClusterQueueReference, error) {
-	queueName := jobframework.QueueName(p)
-	if queueName == "" {
-		return "", nil
-	}
-	lq := &kueue.LocalQueue{}
-	if err := c.Get(ctx, client.ObjectKey{Namespace: p.pod.Namespace, Name: string(queueName)}, lq); err != nil {
-		return "", client.IgnoreNotFound(err)
-	}
-	if err := c.Get(ctx, client.ObjectKey{Name: string(lq.Spec.ClusterQueue)}, &kueue.ClusterQueue{}); err != nil {
-		return "", client.IgnoreNotFound(err)
-	}
-	return lq.Spec.ClusterQueue, nil
 }
 
 func (p *Pod) finalizePods(ctx context.Context, c client.Client, extraPods []corev1.Pod) error {

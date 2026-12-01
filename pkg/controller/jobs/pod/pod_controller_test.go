@@ -1934,7 +1934,8 @@ func TestReconciler(t *testing.T) {
 	testCases := map[string]struct {
 		reconcileKey           *types.NamespacedName
 		initObjects            []client.Object
-		interceptors           interceptor.Funcs
+		clusterQueues          []kueue.ClusterQueue
+		localQueues            []kueue.LocalQueue
 		pods                   []corev1.Pod
 		wantPods               []corev1.Pod
 		workloads              []kueue.Workload
@@ -6622,8 +6623,8 @@ func TestReconciler(t *testing.T) {
 			workloadCmpOpts: defaultWorkloadCmpOpts,
 		},
 		"excess pods before wl creation, youngest pods are deleted": {
-			initObjects: []client.Object{
-				utiltestingapi.MakeLocalQueue(localUserQueueName, "ns").ClusterQueue("nonexistent-cq").Obj(),
+			localQueues: []kueue.LocalQueue{
+				*utiltestingapi.MakeLocalQueue(localUserQueueName, "ns").ClusterQueue("nonexistent-cq").Obj(),
 			},
 			pods: []corev1.Pod{
 				*basePodWrapper.
@@ -6763,14 +6764,12 @@ func TestReconciler(t *testing.T) {
 				Value:  1,
 			}},
 		},
-		"excess pods are deleted but not counted when the LocalQueue lookup fails": {
-			interceptors: interceptor.Funcs{
-				Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
-					if _, ok := obj.(*kueue.LocalQueue); ok {
-						return errors.New("injected LocalQueue lookup error")
-					}
-					return c.Get(ctx, key, obj, opts...)
-				},
+		"excess pods of a held LocalQueue are counted with its ClusterQueue": {
+			clusterQueues: []kueue.ClusterQueue{
+				*utiltestingapi.MakeClusterQueue(clusterQueueName).Obj(),
+			},
+			localQueues: []kueue.LocalQueue{
+				*utiltestingapi.MakeLocalQueue(localUserQueueName, "ns").ClusterQueue(clusterQueueName).StopPolicy(kueue.Hold).Obj(),
 			},
 			pods: []corev1.Pod{
 				*basePodWrapper.
@@ -6834,6 +6833,10 @@ func TestReconciler(t *testing.T) {
 					Message:   "Excess pod deleted",
 				},
 			},
+			wantExcessPodsDeleted: []testingmetrics.MetricDataPoint{{
+				Labels: map[string]string{"cluster_queue": clusterQueueName, "replica_role": roletracker.RoleStandalone},
+				Value:  1,
+			}},
 		},
 		"excess pods before admission, youngest pods are deleted": {
 			pods: []corev1.Pod{
@@ -6931,9 +6934,11 @@ func TestReconciler(t *testing.T) {
 		// In this case, group-total-count is equal to the number of pods in the cluster.
 		// But one of the roles is missing, and another role has an excess pod.
 		"excess pods in pod set after admission, youngest pods are deleted": {
-			initObjects: []client.Object{
-				utiltestingapi.MakeLocalQueue(localUserQueueName, "ns").ClusterQueue(clusterQueueName).Obj(),
-				utiltestingapi.MakeClusterQueue(clusterQueueName).Obj(),
+			clusterQueues: []kueue.ClusterQueue{
+				*utiltestingapi.MakeClusterQueue(clusterQueueName).Obj(),
+			},
+			localQueues: []kueue.LocalQueue{
+				*utiltestingapi.MakeLocalQueue(localUserQueueName, "ns").ClusterQueue(clusterQueueName).Obj(),
 			},
 			pods: []corev1.Pod{
 				*basePodWrapper.
@@ -10201,9 +10206,9 @@ func TestReconciler(t *testing.T) {
 
 				ctx, log := utiltesting.ContextWithLog(t)
 
-				interceptors := tc.interceptors
-				interceptors.SubResourceApply = utiltesting.TreatSSAAsStrategicMergeForApplyConfiguration
-				clientBuilder := utiltesting.NewClientBuilder().WithInterceptorFuncs(interceptors)
+				clientBuilder := utiltesting.NewClientBuilder().WithInterceptorFuncs(interceptor.Funcs{
+					SubResourceApply: utiltesting.TreatSSAAsStrategicMergeForApplyConfiguration,
+				})
 				indexer := utiltesting.AsIndexer(clientBuilder)
 				if err := SetupIndexes(ctx, indexer); err != nil {
 					t.Fatalf("Could not setup indexes: %v", err)
@@ -10232,11 +10237,22 @@ func TestReconciler(t *testing.T) {
 						}
 					}
 				}
+				cqCache := schdcache.New(kClient)
+				for i := range tc.clusterQueues {
+					if err := cqCache.AddClusterQueue(ctx, &tc.clusterQueues[i]); err != nil {
+						t.Fatalf("Inserting clusterQueue %s in cache: %v", tc.clusterQueues[i].Name, err)
+					}
+				}
+				for i := range tc.localQueues {
+					if err := cqCache.AddLocalQueue(&tc.localQueues[i]); err != nil {
+						t.Fatalf("Inserting queue %s/%s in cache: %v", tc.localQueues[i].Namespace, tc.localQueues[i].Name, err)
+					}
+				}
 				recorder := &utiltesting.EventRecorder{}
 				reconciler, err := NewReconciler(ctx, kClient, indexer, recorder,
 					append(tc.reconcilerOptions,
 						jobframework.WithClock(testingclock.NewFakeClock(now)),
-						jobframework.WithCache(schdcache.New(kClient)),
+						jobframework.WithCache(cqCache),
 					)...)
 				if err != nil {
 					t.Errorf("Error creating the reconciler: %v", err)
@@ -10566,7 +10582,7 @@ func TestRecordPodSchedulingGateRemovalSeconds(t *testing.T) {
 			kClient := clientBuilder.Build()
 			clock := testingclock.NewFakeClock(now)
 
-			reconciler, err := NewReconciler(ctx, kClient, indexer, &utiltesting.EventRecorder{}, jobframework.WithClock(clock))
+			reconciler, err := NewReconciler(ctx, kClient, indexer, &utiltesting.EventRecorder{}, jobframework.WithClock(clock), jobframework.WithCache(schdcache.New(kClient)))
 			if err != nil {
 				t.Errorf("Error creating the reconciler: %v", err)
 			}
@@ -10695,7 +10711,7 @@ func TestReconciler_ErrorFinalizingPod(t *testing.T) {
 			}
 			recorder := &utiltesting.EventRecorder{}
 
-			reconciler, err := NewReconciler(ctx, kClient, nil, recorder, jobframework.WithClock(testingclock.NewFakeClock(now)))
+			reconciler, err := NewReconciler(ctx, kClient, nil, recorder, jobframework.WithClock(testingclock.NewFakeClock(now)), jobframework.WithCache(schdcache.New(kClient)))
 			if err != nil {
 				t.Errorf("Error creating the reconciler: %v", err)
 			}
@@ -10962,7 +10978,10 @@ func TestReconciler_DeletePodAfterTransientErrorsOnUpdateOrDeleteOps(t *testing.
 	}
 
 	recorder := &utiltesting.EventRecorder{}
-	reconciler, err := NewReconciler(ctx, kClient, indexer, recorder, jobframework.WithClock(testingclock.NewFakeClock(now)))
+	reconciler, err := NewReconciler(ctx, kClient, indexer, recorder,
+		jobframework.WithClock(testingclock.NewFakeClock(now)),
+		jobframework.WithCache(schdcache.New(kClient)),
+	)
 	if err != nil {
 		t.Errorf("Error creating the reconciler: %v", err)
 	}
@@ -11055,7 +11074,7 @@ func TestReconciler_UngateGroupWithTerminatingExcessPodWithoutKueueFinalizer(t *
 		t.Fatalf("Could not create workload: %v", err)
 	}
 
-	reconciler, err := NewReconciler(ctx, kClient, indexer, &utiltesting.EventRecorder{}, jobframework.WithClock(testingclock.NewFakeClock(now)))
+	reconciler, err := NewReconciler(ctx, kClient, indexer, &utiltesting.EventRecorder{}, jobframework.WithClock(testingclock.NewFakeClock(now)), jobframework.WithCache(schdcache.New(kClient)))
 	if err != nil {
 		t.Fatalf("Error creating the reconciler: %v", err)
 	}
