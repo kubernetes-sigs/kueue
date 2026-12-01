@@ -1015,9 +1015,9 @@ func runRayJobSliceReplacedBeforeAdoptionTest(
 		Image(rayv1.WorkerNode, e2e.GetKuberayTestImage()).
 		Obj()
 	rayJob.Spec.RayClusterSpec.AutoscalerOptions = fastAutoscalerOptions()
-	rayJob.Spec.RayClusterSpec.WorkerGroupSpecs[0].Replicas = ptr.To[int32](0)
-	rayJob.Spec.RayClusterSpec.WorkerGroupSpecs[0].MinReplicas = ptr.To[int32](0)
-	rayJob.Spec.RayClusterSpec.WorkerGroupSpecs[0].MaxReplicas = ptr.To[int32](2)
+	rayJob.Spec.RayClusterSpec.WorkerGroupSpecs[0].Replicas = new(int32(0))
+	rayJob.Spec.RayClusterSpec.WorkerGroupSpecs[0].MinReplicas = new(int32(0))
+	rayJob.Spec.RayClusterSpec.WorkerGroupSpecs[0].MaxReplicas = new(int32(2))
 
 	ginkgo.By("Creating the elastic autoscaling RayJob", func() {
 		behavioral.MustCreate(ctx, k8sManagerClient, rayJob)
