@@ -25,12 +25,12 @@ import (
 	"time"
 
 	"github.com/go-logr/logr"
-	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/equality"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	apimeta "k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/client-go/tools/events"
 	"k8s.io/client-go/util/workqueue"
 	"k8s.io/klog/v2"
@@ -380,20 +380,24 @@ func (r *variantReconciler) getClusterQueue(ctx context.Context, wl *kueue.Workl
 // createVariants reports whether reconciliation can continue for the parent.
 func (r *variantReconciler) createVariants(ctx context.Context, parent *kueue.Workload, variants []kueue.Workload, resourceFlavors []kueue.FlavorQuotas) (bool, error) {
 	log := ctrl.LoggerFrom(ctx)
+	parentChecked := false
 	for _, flavorQuota := range resourceFlavors {
 		if r.hasVariantWithFlavor(ctx, variants, flavorQuota.Name) {
 			continue
 		}
 
-		// A reconcile can outlive the parent or its Job, even if the initial
-		// cached read found it. Check only when about to create a Variant.
-		available, err := r.parentAvailableForVariant(ctx, parent)
-		if err != nil {
-			return false, fmt.Errorf("checking parent for variant creation: %w", err)
-		}
-		if !available {
-			log.V(3).Info("Skipping variant creation because the parent or its Job is unavailable")
-			return false, nil
+		if !parentChecked {
+			// A reconcile can outlive the parent or its owner. Check before
+			// the first missing variant to bound API reads per reconcile.
+			available, err := r.parentAvailableForVariant(ctx, parent)
+			if err != nil {
+				return false, fmt.Errorf("checking parent for variant creation: %w", err)
+			}
+			if !available {
+				log.V(3).Info("Skipping variant creation because the parent or its owner is unavailable")
+				return false, nil
+			}
+			parentChecked = true
 		}
 
 		variant := generateVariant(parent, flavorQuota.Name)
@@ -429,14 +433,24 @@ func (r *variantReconciler) parentAvailableForVariant(ctx context.Context, paren
 	}
 
 	owner := metav1.GetControllerOf(&liveParent)
-	if owner == nil || owner.APIVersion != batchv1.SchemeGroupVersion.String() || owner.Kind != "Job" {
+	if owner == nil {
 		return true, nil
 	}
-	var job batchv1.Job
-	if err := r.apiReader.Get(ctx, client.ObjectKey{Namespace: liveParent.Namespace, Name: owner.Name}, &job); err != nil {
+	gvk := schema.FromAPIVersionAndKind(owner.APIVersion, owner.Kind)
+	ownerMetadata := &metav1.PartialObjectMetadata{}
+	ownerMetadata.SetGroupVersionKind(gvk)
+	ownerKey := client.ObjectKey{Namespace: liveParent.Namespace, Name: owner.Name}
+	if err := r.apiReader.Get(ctx, ownerKey, ownerMetadata); err != nil {
+		// External or disabled integrations can refer to owners the
+		// controller cannot read. The live Workload check still applies.
+		if apierrors.IsForbidden(err) || apimeta.IsNoMatchError(err) {
+			ctrl.LoggerFrom(ctx).V(4).Info("Skipping owner check for an unreadable resource",
+				"owner", klog.KRef(ownerKey.Namespace, ownerKey.Name), "ownerGVK", gvk, "error", err)
+			return true, nil
+		}
 		return false, client.IgnoreNotFound(err)
 	}
-	return job.UID == owner.UID && job.DeletionTimestamp.IsZero(), nil
+	return ownerMetadata.UID == owner.UID && ownerMetadata.DeletionTimestamp.IsZero(), nil
 }
 
 func (r *variantReconciler) deleteStaleVariants(ctx context.Context, parent *kueue.Workload, variants []kueue.Workload, flavorOrder map[kueue.ResourceFlavorReference]int) ([]kueue.Workload, error) {
