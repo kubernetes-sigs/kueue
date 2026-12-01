@@ -493,8 +493,9 @@ func assignGatedPodsToDomainsGreedy(
 	toUngate := make([]podWithDomain, 0)
 	for psaDomain := range utiltas.InternalSeqFrom(psa.TopologyAssignment) {
 		domainID := utiltas.DomainID(psaDomain.Values)
-		ungatedInDomainCnt := domainIDToUngatedCnt[domainID]
-		remainingUngatedInDomain := max(psaDomain.Count-ungatedInDomainCnt, 0)
+		consumed := min(psaDomain.Count, domainIDToUngatedCnt[domainID])
+		domainIDToUngatedCnt[domainID] -= consumed
+		remainingUngatedInDomain := psaDomain.Count - consumed
 		if remainingUngatedInDomain > 0 {
 			remainingGatedCnt := int32(max(len(gatedPods)-len(toUngate), 0))
 			toUngateCnt := min(remainingUngatedInDomain, remainingGatedCnt)

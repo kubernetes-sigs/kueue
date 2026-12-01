@@ -933,6 +933,78 @@ func TestReconcile(t *testing.T) {
 				},
 			},
 		},
+		"missing ranks: consumes running pods once across repeated domains": {
+			nodeSelectorAssertMode: nodeSelectorAssertExact,
+			workloads: []kueue.Workload{
+				*rankedWorkload.Clone().
+					PodSets(*utiltestingapi.MakePodSet("worker", 4).
+						Request(corev1.ResourceCPU, "1").
+						PodIndexLabel(new(batchv1.JobCompletionIndexAnnotation)).Obj()).
+					ReserveQuotaAt(utiltestingapi.MakeAdmission("cq").PodSets(
+						utiltestingapi.MakePodSetAssignment("worker").
+							Assignment(corev1.ResourceCPU, "unit-test-flavor", "4").Count(4).
+							TopologyAssignment(utiltestingapi.MakeTopologyAssignment(defaultTestLevels).
+								Domains(domainR1, domainR2, domainR3, domainR2).Obj()).Obj(),
+					).Obj(), now).AdmittedAt(true, now).Obj(),
+			},
+			pods: []corev1.Pod{
+				*rankedPod.Clone().Name("pod1").UID("1").
+					NodeSelector(tasBlockLabel, "b1").NodeSelector(tasRackLabel, "r1").Obj(),
+				*rankedPod.Clone().Name("pod2").UID("2").
+					NodeSelector(tasBlockLabel, "b1").NodeSelector(tasRackLabel, "r2").Obj(),
+				*rankedPod.Clone().Name("pod3").UID("3").TopologySchedulingGate().Obj(),
+				*rankedPod.Clone().Name("pod4").UID("4").TopologySchedulingGate().Obj(),
+				*rankedPod.Clone().Name("pod5").UID("5").TopologySchedulingGate().Obj(),
+			},
+			wantPods: []corev1.Pod{
+				*rankedPod.Clone().Name("pod1").UID("1").
+					NodeSelector(tasBlockLabel, "b1").NodeSelector(tasRackLabel, "r1").Obj(),
+				*rankedPod.Clone().Name("pod2").UID("2").
+					NodeSelector(tasBlockLabel, "b1").NodeSelector(tasRackLabel, "r2").Obj(),
+				*rankedPod.Clone().Name("pod3").UID("3").
+					NodeSelector(tasBlockLabel, "b1").NodeSelector(tasRackLabel, "r3").Obj(),
+				*rankedPod.Clone().Name("pod4").UID("4").
+					NodeSelector(tasBlockLabel, "b1").NodeSelector(tasRackLabel, "r2").Obj(),
+				*rankedPod.Clone().Name("pod5").UID("5").TopologySchedulingGate().Obj(),
+			},
+			wantCounts: []counts{countsR1, {NodeSelector: countsR2.NodeSelector, Count: 2}, countsR3},
+		},
+		"missing ranks: consumes running counts spanning repeated domain runs": {
+			nodeSelectorAssertMode: nodeSelectorAssertExact,
+			workloads: []kueue.Workload{
+				*rankedWorkload.Clone().
+					PodSets(*utiltestingapi.MakePodSet("worker", 4).
+						Request(corev1.ResourceCPU, "1").
+						PodIndexLabel(new(batchv1.JobCompletionIndexAnnotation)).Obj()).
+					ReserveQuotaAt(utiltestingapi.MakeAdmission("cq").PodSets(
+						utiltestingapi.MakePodSetAssignment("worker").
+							Assignment(corev1.ResourceCPU, "unit-test-flavor", "4").Count(4).
+							TopologyAssignment(utiltestingapi.MakeTopologyAssignment(defaultTestLevels).
+								Domains(domainR1, domainR2,
+									utiltestingapi.MakeTopologyDomainAssignment([]string{"b1", "r1"}, 2).Obj(),
+								).Obj()).Obj(),
+					).Obj(), now).AdmittedAt(true, now).Obj(),
+			},
+			pods: []corev1.Pod{
+				*rankedPod.Clone().Name("pod1").UID("1").
+					NodeSelector(tasBlockLabel, "b1").NodeSelector(tasRackLabel, "r1").Obj(),
+				*rankedPod.Clone().Name("pod2").UID("2").
+					NodeSelector(tasBlockLabel, "b1").NodeSelector(tasRackLabel, "r1").Obj(),
+				*rankedPod.Clone().Name("pod3").UID("3").TopologySchedulingGate().Obj(),
+				*rankedPod.Clone().Name("pod4").UID("4").TopologySchedulingGate().Obj(),
+			},
+			wantPods: []corev1.Pod{
+				*rankedPod.Clone().Name("pod1").UID("1").
+					NodeSelector(tasBlockLabel, "b1").NodeSelector(tasRackLabel, "r1").Obj(),
+				*rankedPod.Clone().Name("pod2").UID("2").
+					NodeSelector(tasBlockLabel, "b1").NodeSelector(tasRackLabel, "r1").Obj(),
+				*rankedPod.Clone().Name("pod3").UID("3").
+					NodeSelector(tasBlockLabel, "b1").NodeSelector(tasRackLabel, "r2").Obj(),
+				*rankedPod.Clone().Name("pod4").UID("4").
+					NodeSelector(tasBlockLabel, "b1").NodeSelector(tasRackLabel, "r1").Obj(),
+			},
+			wantCounts: []counts{{NodeSelector: countsR1.NodeSelector, Count: 3}, countsR2},
+		},
 		"two pods, one already ungated, second to ungate": {
 			workloads: []kueue.Workload{
 				*utiltestingapi.MakeWorkload("unit-test", "ns").Finalizers(kueue.ResourceInUseFinalizerName).
