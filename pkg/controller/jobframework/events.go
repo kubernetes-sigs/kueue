@@ -24,6 +24,7 @@ const (
 	ReasonDeleted               = "Deleted"
 	ReasonCreatedWorkload       = "CreatedWorkload"
 	ReasonDeletedWorkload       = "DeletedWorkload"
+	ReasonFailedCreateWorkload  = "FailedCreateWorkload"
 	ReasonUpdatedWorkload       = "UpdatedWorkload"
 	ReasonFinishedWorkload      = "FinishedWorkload"
 	ReasonErrWorkloadCompose    = "ErrWorkloadCompose"
@@ -31,4 +32,5 @@ const (
 	ReasonJobNestingTooDeep     = "JobNestingTooDeep"
 
 	ReasonWorkloadPriorityClassNotFound = "WorkloadPriorityClassNotFound"
+	ReasonPriorityClassNotFound         = "PriorityClassNotFound"
 )

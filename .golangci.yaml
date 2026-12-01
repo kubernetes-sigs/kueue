@@ -6,6 +6,7 @@ run:
   allow-parallel-runners: true
 linters:
   enable:
+    - contextcheck
     - copyloopvar
     - dupword
     - durationcheck
@@ -31,15 +32,24 @@ linters:
     gocritic:
       enabled-checks:
         - dupImport
+        - ruleguard
         - stringsCompare
       disabled-checks:
         - appendAssign
         - exitAfterDefer
+      settings:
+        ruleguard:
+          rules: ${config-path}/hack/tools/ruleguard/rules.go
+          failOn: all
     goheader:
       template-path: ${config-path}/hack/boilerplate.txt
     govet:
       enable:
         - nilness
+    loggercheck:
+      rules:
+        # Check the key-value pairs of ErrorWithValues like those of a log call.
+        - sigs.k8s.io/kueue/pkg/util/logging.ErrorWithValues
     nolintlint:
       # Require an explanation after each nolint directive.
       require-explanation: true
@@ -70,6 +80,8 @@ linters:
       forbid:
         - pattern: ^sort\.(Slice|Sort|Stable|String).*$
           msg: Please use slices package instead of sort for better performance and consistency
+        - pattern: ^ptr\.To.*$
+          msg: Please use `new` instead of `ptr.To` for consistency
     usetesting:
       os-temp-dir: true
       context-background: true

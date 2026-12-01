@@ -20,6 +20,7 @@ import (
 	"cmp"
 	"context"
 	"errors"
+	"fmt"
 	"runtime"
 	"strings"
 	"sync"
@@ -39,9 +40,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/util/sets"
-	"k8s.io/component-base/featuregate"
 	testingclock "k8s.io/utils/clock/testing"
-	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 	"sigs.k8s.io/controller-runtime/pkg/event"
@@ -106,9 +105,280 @@ func TestAddLocalQueueOrphans(t *testing.T) {
 	}
 }
 
-func TestAddLocalQueue_DRAReconcileChannelGuaranteedDelivery(t *testing.T) {
-	features.SetFeatureGateDuringTest(t, features.KueueDRAIntegration, true)
+// TestLocalQueuePendingWorkloadsCountsEachParentOnce covers the LocalQueue
+// pending count with ConcurrentAdmission through each path that adds or
+// removes LocalQueue items.
+func TestLocalQueuePendingWorkloadsCountsEachParentOnce(t *testing.T) {
+	now := time.Now().Truncate(time.Second)
+	parent := utiltestingapi.MakeWorkload("parent", defaultNamespace).UID("parent").Queue("lq").
+		ParentVariant().Creation(now.Add(5 * time.Second)).Obj()
+	variant := func(i int) *kueue.Workload {
+		return utiltestingapi.MakeWorkload(fmt.Sprintf("variant-%d", i), defaultNamespace).Queue("lq").
+			ControllerReference(kueue.SchemeGroupVersion.WithKind("Workload"), "parent", "parent").
+			Creation(now.Add(time.Duration(i) * time.Second)).Obj()
+	}
+	regular := utiltestingapi.MakeWorkload("regular", defaultNamespace).Queue("lq").
+		Creation(now.Add(10 * time.Second)).Obj()
+	lq := utiltestingapi.MakeLocalQueue("lq", defaultNamespace).ClusterQueue("cq").Obj()
 
+	type step struct {
+		name string
+		do   func(context.Context, logr.Logger, *Manager)
+		// wantPending and wantPendingGateOff are the LocalQueue pending
+		// counts after the step with the ConcurrentAdmission gate enabled
+		// and disabled.
+		wantPending        int32
+		wantPendingGateOff int32
+	}
+	var popped *workload.Info
+	steps := []step{
+		{
+			// After a restart, the LocalQueue is added after its Workloads.
+			name:               "LocalQueue added with existing Workloads",
+			do:                 func(context.Context, logr.Logger, *Manager) {},
+			wantPending:        2,
+			wantPendingGateOff: 5,
+		},
+		{
+			// After a restart, a Parent event can arrive before its ClusterQueue
+			// is added.
+			name: "Parent event before its ClusterQueue is added",
+			do: func(ctx context.Context, log logr.Logger, m *Manager) {
+				if err := m.AddOrUpdateWorkload(ctx, log, parent); err != nil && !errors.Is(err, ErrClusterQueueDoesNotExist) {
+					t.Fatalf("AddOrUpdateWorkload() = %v", err)
+				}
+			},
+			wantPending:        2,
+			wantPendingGateOff: 5,
+		},
+		{
+			// The workload controller requeues an evicted Workload with
+			// AddOrUpdateWorkloadWithoutLock.
+			name: "Parent requeued after eviction",
+			do: func(ctx context.Context, log logr.Logger, m *Manager) {
+				m.Lock()
+				defer m.Unlock()
+				if err := m.AddOrUpdateWorkloadWithoutLock(ctx, log, parent); err != nil && !errors.Is(err, ErrClusterQueueDoesNotExist) {
+					t.Fatalf("AddOrUpdateWorkloadWithoutLock() = %v", err)
+				}
+			},
+			wantPending:        2,
+			wantPendingGateOff: 5,
+		},
+		{
+			name: "Variant updated",
+			do: func(ctx context.Context, log logr.Logger, m *Manager) {
+				updated := variant(0)
+				updated.Labels = map[string]string{"updated": "true"}
+				if err := m.AddOrUpdateWorkload(ctx, log, updated); err != nil && !errors.Is(err, ErrClusterQueueDoesNotExist) {
+					t.Fatalf("AddOrUpdateWorkload() = %v", err)
+				}
+			},
+			wantPending:        2,
+			wantPendingGateOff: 5,
+		},
+		{
+			// The oldest Variant is popped and leaves the LocalQueue items.
+			name: "ClusterQueue added and a Variant popped",
+			do: func(ctx context.Context, _ logr.Logger, m *Manager) {
+				cq := utiltestingapi.MakeClusterQueue("cq").ConcurrentAdmissionPolicy(kueue.ConcurrentAdmissionTryPreferredFlavors).Obj()
+				if err := m.AddClusterQueue(ctx, cq); err != nil {
+					t.Fatalf("AddClusterQueue() = %v", err)
+				}
+				ctx, cancel := context.WithTimeout(ctx, headsTimeout)
+				defer cancel()
+				go m.CleanUpOnContext(ctx)
+				heads := m.Heads(ctx)
+				if len(heads) != 1 || heads[0].Obj.Name != "variant-0" {
+					t.Fatalf("Heads() = %v, want variant-0", heads)
+				}
+				popped = &heads[0].Info
+			},
+			wantPending:        2,
+			wantPendingGateOff: 4,
+		},
+		{
+			name: "popped Variant requeued",
+			do: func(ctx context.Context, _ logr.Logger, m *Manager) {
+				if !m.RequeueWorkload(ctx, popped, RequeueReasonGeneric, "") {
+					t.Fatal("RequeueWorkload() = false, want true")
+				}
+			},
+			wantPending:        2,
+			wantPendingGateOff: 5,
+		},
+		{
+			name: "two Variants deleted",
+			do: func(_ context.Context, log logr.Logger, m *Manager) {
+				m.DeleteWorkload(log, workload.Key(variant(0)))
+				m.DeleteWorkload(log, workload.Key(variant(1)))
+			},
+			wantPending:        2,
+			wantPendingGateOff: 3,
+		},
+	}
+
+	for _, gateOn := range []bool{true, false} {
+		t.Run(fmt.Sprintf("ConcurrentAdmission=%t", gateOn), func(t *testing.T) {
+			features.SetFeatureGateDuringTest(t, features.ConcurrentAdmission, gateOn)
+			ctx, log := utiltesting.ContextWithLog(t)
+			kClient := utiltesting.NewFakeClient(lq.DeepCopy(), parent.DeepCopy(), variant(0), variant(1), variant(2), regular.DeepCopy())
+			manager := NewManagerForUnitTests(kClient, nil)
+			if err := manager.AddLocalQueue(ctx, lq); err != nil {
+				t.Fatalf("Failed adding LocalQueue: %v", err)
+			}
+			for _, s := range steps {
+				s.do(ctx, log, manager)
+				want := s.wantPending
+				if !gateOn {
+					want = s.wantPendingGateOff
+				}
+				if got, err := manager.PendingWorkloads(lq); err != nil || got != want {
+					t.Errorf("After %q: PendingWorkloads() = (%d, %v), want (%d, nil)", s.name, got, err, want)
+				}
+			}
+		})
+	}
+}
+
+// TestAddLocalQueueSkipsUnlabeledParent covers a Parent that is not labeled
+// yet when its LocalQueue is added after its ClusterQueue.
+func TestAddLocalQueueSkipsUnlabeledParent(t *testing.T) {
+	cases := map[string]struct {
+		disableConcurrentAdmission bool
+		wantItems                  sets.Set[workload.Reference]
+	}{
+		"gate enabled": {
+			wantItems: sets.New[workload.Reference]("default/variant"),
+		},
+		"gate disabled": {
+			disableConcurrentAdmission: true,
+			wantItems:                  sets.New[workload.Reference]("default/parent", "default/variant"),
+		},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			features.SetFeatureGateDuringTest(t, features.ConcurrentAdmission, !tc.disableConcurrentAdmission)
+			ctx, _ := utiltesting.ContextWithLog(t)
+			lq := utiltestingapi.MakeLocalQueue("lq", defaultNamespace).ClusterQueue("cq").Obj()
+			kClient := utiltesting.NewFakeClient(
+				lq.DeepCopy(),
+				utiltestingapi.MakeWorkload("parent", defaultNamespace).UID("parent").Queue("lq").Obj(),
+				utiltestingapi.MakeWorkload("variant", defaultNamespace).Queue("lq").
+					ControllerReference(kueue.SchemeGroupVersion.WithKind("Workload"), "parent", "parent").Obj(),
+			)
+			manager := NewManagerForUnitTests(kClient, nil)
+			cq := utiltestingapi.MakeClusterQueue("cq").ConcurrentAdmissionPolicy(kueue.ConcurrentAdmissionTryPreferredFlavors).Obj()
+			if err := manager.AddClusterQueue(ctx, cq); err != nil {
+				t.Fatalf("Failed adding ClusterQueue: %v", err)
+			}
+			if err := manager.AddLocalQueue(ctx, lq); err != nil {
+				t.Fatalf("Failed adding LocalQueue: %v", err)
+			}
+			if diff := gocmp.Diff(tc.wantItems, workloadNamesFromLQ(manager.localQueues[queue.Key(lq)])); diff != "" {
+				t.Errorf("Unexpected items in LocalQueue (-want,+got):\n%s", diff)
+			}
+		})
+	}
+}
+
+// TestWorkloadMovedToConcurrentAdmissionQueue covers a pending Workload whose
+// queue name changes to a LocalQueue with ConcurrentAdmission, which makes it a
+// Parent.
+func TestWorkloadMovedToConcurrentAdmissionQueue(t *testing.T) {
+	cases := map[string]struct {
+		disableConcurrentAdmission bool
+		// checkedOut pops the Workload before its queue name changes, so it
+		// returns through RequeueWorkload instead of AddOrUpdateWorkload.
+		checkedOut       bool
+		wantNewLQ        sets.Set[workload.Reference]
+		wantNewCQPending int
+	}{
+		"updated": {
+			wantNewLQ: sets.New[workload.Reference](),
+		},
+		"requeued after checkout": {
+			checkedOut: true,
+			wantNewLQ:  sets.New[workload.Reference](),
+		},
+		"updated, gate disabled": {
+			disableConcurrentAdmission: true,
+			wantNewLQ:                  sets.New[workload.Reference]("default/wl"),
+			wantNewCQPending:           1,
+		},
+		"requeued after checkout, gate disabled": {
+			disableConcurrentAdmission: true,
+			checkedOut:                 true,
+			wantNewLQ:                  sets.New[workload.Reference]("default/wl"),
+			wantNewCQPending:           1,
+		},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			features.SetFeatureGateDuringTest(t, features.ConcurrentAdmission, !tc.disableConcurrentAdmission)
+			ctx, log := utiltesting.ContextWithLog(t)
+			oldLQ := utiltestingapi.MakeLocalQueue("lq-plain", defaultNamespace).ClusterQueue("cq-plain").Obj()
+			newLQ := utiltestingapi.MakeLocalQueue("lq-ca", defaultNamespace).ClusterQueue("cq-ca").Obj()
+			wl := utiltestingapi.MakeWorkload("wl", defaultNamespace).Queue("lq-plain").Obj()
+			kClient := utiltesting.NewFakeClient(oldLQ.DeepCopy(), newLQ.DeepCopy(), wl.DeepCopy())
+			manager := NewManagerForUnitTests(kClient, nil, WithPreemptionExpectations(preemptexpectations.New()))
+			for _, cq := range []*kueue.ClusterQueue{
+				utiltestingapi.MakeClusterQueue("cq-plain").Obj(),
+				utiltestingapi.MakeClusterQueue("cq-ca").ConcurrentAdmissionPolicy(kueue.ConcurrentAdmissionTryPreferredFlavors).Obj(),
+			} {
+				if err := manager.AddClusterQueue(ctx, cq); err != nil {
+					t.Fatalf("AddClusterQueue(%q) = %v", cq.Name, err)
+				}
+			}
+			for _, lq := range []*kueue.LocalQueue{oldLQ, newLQ} {
+				if err := manager.AddLocalQueue(ctx, lq); err != nil {
+					t.Fatalf("AddLocalQueue(%q) = %v", lq.Name, err)
+				}
+			}
+
+			var popped *workload.Info
+			if tc.checkedOut {
+				headsCtx, cancel := context.WithTimeout(ctx, headsTimeout)
+				defer cancel()
+				go manager.CleanUpOnContext(headsCtx)
+				heads := manager.Heads(headsCtx)
+				if len(heads) != 1 || heads[0].Obj.Name != "wl" {
+					t.Fatalf("Heads() = %v, want wl", heads)
+				}
+				popped = &heads[0].Info
+			}
+
+			moved := &kueue.Workload{}
+			if err := kClient.Get(ctx, client.ObjectKeyFromObject(wl), moved); err != nil {
+				t.Fatalf("Getting the Workload: %v", err)
+			}
+			moved.Spec.QueueName = "lq-ca"
+			if err := kClient.Update(ctx, moved); err != nil {
+				t.Fatalf("Updating the Workload: %v", err)
+			}
+			if tc.checkedOut {
+				manager.RequeueWorkload(ctx, popped, RequeueReasonGeneric, "")
+			} else if err := manager.AddOrUpdateWorkload(ctx, log, moved); err != nil {
+				t.Fatalf("AddOrUpdateWorkload() = %v", err)
+			}
+
+			if diff := gocmp.Diff(sets.New[workload.Reference](), workloadNamesFromLQ(manager.localQueues[queue.Key(oldLQ)])); diff != "" {
+				t.Errorf("Unexpected items in the old LocalQueue (-want,+got):\n%s", diff)
+			}
+			if got, err := manager.Pending(utiltestingapi.MakeClusterQueue("cq-plain").Obj()); err != nil || got != 0 {
+				t.Errorf("Pending(cq-plain) = (%d, %v), want (0, nil)", got, err)
+			}
+			if diff := gocmp.Diff(tc.wantNewLQ, workloadNamesFromLQ(manager.localQueues[queue.Key(newLQ)])); diff != "" {
+				t.Errorf("Unexpected items in the new LocalQueue (-want,+got):\n%s", diff)
+			}
+			if got, err := manager.Pending(utiltestingapi.MakeClusterQueue("cq-ca").Obj()); err != nil || got != tc.wantNewCQPending {
+				t.Errorf("Pending(cq-ca) = (%d, %v), want (%d, nil)", got, err, tc.wantNewCQPending)
+			}
+		})
+	}
+}
+
+func TestAddLocalQueue_DRAReconcileChannelGuaranteedDelivery(t *testing.T) {
 	// Create an admissible workload that triggers dra.NeedsDRAReconcile via HasDRA().
 	wl := utiltestingapi.MakeWorkload("wl", "earth").Queue("foo").PodSets(
 		*utiltestingapi.MakePodSet("ps", 1).PodSpec(corev1.PodSpec{
@@ -162,6 +432,7 @@ func TestAddLocalQueue_DRAReconcileChannelGuaranteedDelivery(t *testing.T) {
 // generation. DRA charges live only in the Info, they cannot be rebuilt from
 // the spec, so requeue hands such a workload back to the workload controller.
 func TestRequeueWorkloadDRAStaleCharges(t *testing.T) {
+	const probe = workload.EquivalenceHash("probe-hash")
 	claimTmpl := "claim-tmpl"
 	gpuCharge := []workload.PodSetResources{{
 		Name:           kueue.DefaultPodSetName,
@@ -169,11 +440,20 @@ func TestRequeueWorkloadDRAStaleCharges(t *testing.T) {
 		PerPodRequests: resources.NewRequestsFromMap(map[corev1.ResourceName]int64{"gpu": 1}),
 		Count:          1,
 	}}
+	refreshedGPUCharge := []workload.PodSetResources{{
+		Name:           kueue.DefaultPodSetName,
+		Requests:       resources.NewRequestsFromMap(map[corev1.ResourceName]int64{"gpu": 2}),
+		PerPodRequests: resources.NewRequestsFromMap(map[corev1.ResourceName]int64{"gpu": 2}),
+		Count:          1,
+	}}
 
 	cases := map[string]struct {
 		draIntegration bool
 		// clientGeneration is the newest object, the one requeue fetches.
 		clientGeneration  int64
+		refreshCharges    bool
+		requeueReason     RequeueReason
+		wantInadmissible  bool
 		wantRequeued      bool
 		wantTotalRequests []workload.PodSetResources
 		// wantSentGeneration is the generation handed back on the reconcile
@@ -183,16 +463,36 @@ func TestRequeueWorkloadDRAStaleCharges(t *testing.T) {
 		"requeues with the charges it holds while the object has not changed": {
 			draIntegration:    true,
 			clientGeneration:  1,
+			requeueReason:     RequeueReasonGeneric,
 			wantRequeued:      true,
 			wantTotalRequests: gpuCharge,
+		},
+		"keeps charges refreshed while the workload is inflight": {
+			draIntegration:    true,
+			clientGeneration:  1,
+			refreshCharges:    true,
+			requeueReason:     RequeueReasonNoFit,
+			wantRequeued:      true,
+			wantTotalRequests: refreshedGPUCharge,
+		},
+		"namespace mismatch remains inadmissible after charges refresh": {
+			draIntegration:    true,
+			clientGeneration:  1,
+			refreshCharges:    true,
+			requeueReason:     RequeueReasonNamespaceMismatch,
+			wantInadmissible:  true,
+			wantRequeued:      true,
+			wantTotalRequests: refreshedGPUCharge,
 		},
 		"hands the workload to the controller once the object has moved on": {
 			draIntegration:     true,
 			clientGeneration:   2,
+			requeueReason:      RequeueReasonGeneric,
 			wantSentGeneration: 2,
 		},
 		"requeues without a hand-back when KueueDRAIntegration is off": {
 			clientGeneration: 2,
+			requeueReason:    RequeueReasonGeneric,
 			wantRequeued:     true,
 			// Preprocessed DRA charges are ignored while the integration is off.
 			wantTotalRequests: []workload.PodSetResources{{
@@ -207,7 +507,6 @@ func TestRequeueWorkloadDRAStaleCharges(t *testing.T) {
 	for name, tc := range cases {
 		t.Run(name, func(t *testing.T) {
 			features.SetFeatureGateDuringTest(t, features.KueueDRAIntegration, tc.draIntegration)
-			features.SetFeatureGateDuringTest(t, features.KueueDRARejectWorkloadsWhenDRADisabled, true)
 			ctx, log := utiltesting.ContextWithLog(t)
 
 			// The pod spec carries a resourceClaim, so the workload is DRA-backed; the
@@ -217,18 +516,29 @@ func TestRequeueWorkloadDRAStaleCharges(t *testing.T) {
 					ResourceClaims: []corev1.PodResourceClaim{{Name: "rc", ResourceClaimTemplateName: &claimTmpl}},
 				}).Obj(),
 			).Obj()
+			peer := wl.DeepCopy()
+			peer.Name = "peer"
 			clientWl := wl.DeepCopy()
 			clientWl.Generation = tc.clientGeneration
+			clientWl.ResourceVersion = "1"
 
 			lq := utiltestingapi.MakeLocalQueue("lq", defaultNamespace).ClusterQueue("cq").Obj()
 			kClient := utiltesting.NewClientBuilder().
 				WithObjects(clientWl, lq).
 				WithIndex(&corev1.LimitRange{}, indexer.LimitRangeHasContainerOrPodType, indexer.IndexLimitRangeHasContainerOrPodType).
 				Build()
+			// Keep the queued object at the version the client actually stored.
+			// In the refreshed-charge case, this makes the changed TotalRequests
+			// the only reason Update should recompute SchedulingHash.
+			storedWl := &kueue.Workload{}
+			if err := kClient.Get(ctx, client.ObjectKeyFromObject(wl), storedWl); err != nil {
+				t.Fatalf("Failed reading workload from client: %v", err)
+			}
+			wl.ResourceVersion = storedWl.ResourceVersion
 			manager := NewManagerForUnitTests(kClient, nil, WithPreemptionExpectations(preemptexpectations.New()))
 			draCh := make(chan event.TypedGenericEvent[*kueue.Workload], 1)
 			manager.SetDRAReconcileChannel(draCh)
-			if err := manager.AddClusterQueue(ctx, utiltestingapi.MakeClusterQueue("cq").Obj()); err != nil {
+			if err := manager.AddClusterQueue(ctx, utiltestingapi.MakeClusterQueue("cq").QueueingStrategy(kueue.BestEffortFIFO).Obj()); err != nil {
 				t.Fatalf("Failed adding ClusterQueue: %v", err)
 			}
 			if err := manager.AddLocalQueue(ctx, lq); err != nil {
@@ -258,9 +568,55 @@ func TestRequeueWorkloadDRAStaleCharges(t *testing.T) {
 				t.Fatal("expected to pop workload")
 			}
 			inflight := &head.Info
+			if tc.refreshCharges {
+				if tc.requeueReason == RequeueReasonNoFit {
+					peerCharges := workload.WithPreprocessedDRAResources(
+						map[kueue.PodSetReference]corev1.ResourceList{
+							kueue.DefaultPodSetName: {"gpu": *resource.NewQuantity(2, resource.DecimalSI)},
+						},
+						nil,
+					)
+					if err := manager.AddOrUpdateWorkload(ctx, log, peer, peerCharges); err != nil {
+						t.Fatalf("Failed adding peer workload with refreshed charges: %v", err)
+					}
+				}
+				refreshedCharges := workload.WithPreprocessedDRAResources(
+					map[kueue.PodSetReference]corev1.ResourceList{
+						kueue.DefaultPodSetName: {"gpu": *resource.NewQuantity(2, resource.DecimalSI)},
+					},
+					nil,
+				)
+				if err := manager.AddOrUpdateWorkload(ctx, log, wl, refreshedCharges); err != nil {
+					t.Fatalf("Failed refreshing workload charges while inflight: %v", err)
+				}
+				// Requeue carries these newer requests onto the checked-out Info. The
+				// hash must be invalidated because it still describes the old charges.
+				inflight.SchedulingHash = probe
+			}
 
-			if got := manager.RequeueWorkload(ctx, inflight, RequeueReasonGeneric, ""); got != tc.wantRequeued {
+			if got := manager.RequeueWorkload(ctx, inflight, tc.requeueReason, ""); got != tc.wantRequeued {
 				t.Errorf("RequeueWorkload() = %t, want %t", got, tc.wantRequeued)
+			}
+			gotInadmissible := manager.hm.ClusterQueue("cq").workloads.GetInadmissible(workload.Key(inflight.Obj)) != nil
+			if tc.refreshCharges && gotInadmissible != tc.wantInadmissible {
+				t.Errorf("workload inadmissible = %t, want %t", gotInadmissible, tc.wantInadmissible)
+			}
+			if tc.requeueReason == RequeueReasonNoFit {
+				peerInfo := manager.hm.ClusterQueue("cq").trackedInfo(workload.Key(peer))
+				if peerInfo == nil {
+					t.Fatal("peer workload was not retained in the ClusterQueue")
+				}
+				if manager.hm.ClusterQueue("cq").workloads.GetActive(workload.Key(peer)) == nil {
+					t.Error("peer with refreshed DRA charges was not kept active")
+				}
+				if diff := gocmp.Diff(refreshedGPUCharge, peerInfo.TotalRequests,
+					cmpopts.IgnoreFields(workload.PodSetResources{}, "Flavors"),
+					gocmp.Comparer(resources.Equal)); diff != "" {
+					t.Errorf("peer TotalRequests (-want,+got):\n%s", diff)
+				}
+			}
+			if tc.refreshCharges && inflight.SchedulingHash == probe {
+				t.Errorf("SchedulingHash retained stale probe %q after refreshed DRA charges were copied", probe)
 			}
 
 			var gotTotalRequests []workload.PodSetResources
@@ -433,7 +789,6 @@ func TestUpdateClusterQueue(t *testing.T) {
 }
 
 func TestResyncClusterQueueGaugeMetrics(t *testing.T) {
-	features.SetFeatureGateDuringTest(t, features.CustomMetricLabels, true)
 	ctx, log := utiltesting.ContextWithLog(t)
 	defer metrics.InitMetricVectors(nil)
 
@@ -498,9 +853,6 @@ func TestResyncClusterQueueGaugeMetrics(t *testing.T) {
 func TestResyncLocalQueueGaugeMetrics(t *testing.T) {
 	ctx, log := utiltesting.ContextWithLog(t)
 	defer metrics.InitMetricVectors(nil)
-
-	features.SetFeatureGateDuringTest(t, features.LocalQueueMetrics, true)
-	features.SetFeatureGateDuringTest(t, features.CustomMetricLabels, true)
 
 	customLabels := metrics.NewCustomLabels([]configapi.ControllerMetricsCustomLabel{{Name: "team", SourceKind: new(configapi.SourceKindLocalQueue)}})
 	fakeClient := utiltesting.NewFakeClient(
@@ -721,16 +1073,150 @@ func TestRequeueWorkloadsCohortCycle(t *testing.T) {
 func TestQueueInadmissibleWorkloads(t *testing.T) {
 	now := time.Now()
 	cases := map[string]struct {
-		cohorts                   []*kueue.Cohort
-		clusterQueues             []*kueue.ClusterQueue
-		localQueues               []*kueue.LocalQueue
-		workloads                 []*kueue.Workload
-		cqNames                   sets.Set[kueue.ClusterQueueReference]
+		cohorts       []*kueue.Cohort
+		clusterQueues []*kueue.ClusterQueue
+		localQueues   []*kueue.LocalQueue
+		workloads     []*kueue.Workload
+		cqNames       sets.Set[kueue.ClusterQueueReference]
+		// updatedClusterQueues and updatedCohorts are applied after the
+		// workloads become inadmissible and the setup requeues are processed.
+		updatedClusterQueues      []*kueue.ClusterQueue
+		updatedCohorts            []*kueue.Cohort
 		wantInadmissible          map[kueue.ClusterQueueReference][]workload.Reference
 		wantActive                map[kueue.ClusterQueueReference][]workload.Reference
 		wantMoveWorkloadsLogCount int
 		wantMovedCount            int
 	}{
+		"moving a ClusterQueue to another cohort requeues the cohort it left": {
+			// cq2 moves from alpha to beta, so the quota it borrowed in alpha
+			// is free again for cq1.
+			cohorts: []*kueue.Cohort{
+				utiltestingapi.MakeCohort("alpha").Obj(),
+				utiltestingapi.MakeCohort("beta").Obj(),
+			},
+			clusterQueues: []*kueue.ClusterQueue{
+				utiltestingapi.MakeClusterQueue("cq1").Cohort("alpha").Obj(),
+				utiltestingapi.MakeClusterQueue("cq2").Cohort("alpha").Obj(),
+			},
+			localQueues: []*kueue.LocalQueue{
+				utiltestingapi.MakeLocalQueue("foo", defaultNamespace).ClusterQueue("cq1").Obj(),
+			},
+			workloads: []*kueue.Workload{
+				utiltestingapi.MakeWorkload("a", defaultNamespace).Queue("foo").Creation(now).Obj(),
+			},
+			updatedClusterQueues: []*kueue.ClusterQueue{
+				utiltestingapi.MakeClusterQueue("cq2").Cohort("beta").Obj(),
+			},
+			wantActive: map[kueue.ClusterQueueReference][]workload.Reference{
+				"cq1": {"default/a"},
+			},
+			wantMovedCount:            1,
+			wantMoveWorkloadsLogCount: 2,
+		},
+		"a ClusterQueue leaving its cohort requeues the cohort it left": {
+			// alpha is implicit: it exists only through its ClusterQueues.
+			clusterQueues: []*kueue.ClusterQueue{
+				utiltestingapi.MakeClusterQueue("cq1").Cohort("alpha").Obj(),
+				utiltestingapi.MakeClusterQueue("cq2").Cohort("alpha").Obj(),
+			},
+			localQueues: []*kueue.LocalQueue{
+				utiltestingapi.MakeLocalQueue("foo", defaultNamespace).ClusterQueue("cq1").Obj(),
+			},
+			workloads: []*kueue.Workload{
+				utiltestingapi.MakeWorkload("a", defaultNamespace).Queue("foo").Creation(now).Obj(),
+			},
+			updatedClusterQueues: []*kueue.ClusterQueue{
+				utiltestingapi.MakeClusterQueue("cq2").Obj(),
+			},
+			wantActive: map[kueue.ClusterQueueReference][]workload.Reference{
+				"cq1": {"default/a"},
+			},
+			wantMovedCount:            1,
+			wantMoveWorkloadsLogCount: 1,
+		},
+		"moving a Cohort to another parent requeues the tree it left": {
+			// Tree structure before the move:
+			//   root1
+			//   ├── cq1
+			//   └── child
+			//       └── cq2
+			cohorts: []*kueue.Cohort{
+				utiltestingapi.MakeCohort("root1").Obj(),
+				utiltestingapi.MakeCohort("root2").Obj(),
+				utiltestingapi.MakeCohort("child").Parent("root1").Obj(),
+			},
+			clusterQueues: []*kueue.ClusterQueue{
+				utiltestingapi.MakeClusterQueue("cq1").Cohort("root1").Obj(),
+				utiltestingapi.MakeClusterQueue("cq2").Cohort("child").Obj(),
+			},
+			localQueues: []*kueue.LocalQueue{
+				utiltestingapi.MakeLocalQueue("foo", defaultNamespace).ClusterQueue("cq1").Obj(),
+			},
+			workloads: []*kueue.Workload{
+				utiltestingapi.MakeWorkload("a", defaultNamespace).Queue("foo").Creation(now).Obj(),
+			},
+			updatedCohorts: []*kueue.Cohort{
+				utiltestingapi.MakeCohort("child").Parent("root2").Obj(),
+			},
+			wantActive: map[kueue.ClusterQueueReference][]workload.Reference{
+				"cq1": {"default/a"},
+			},
+			wantMovedCount:            1,
+			wantMoveWorkloadsLogCount: 2,
+		},
+		"moving a ClusterQueue into a cohort cycle requeues the cohort it left": {
+			// cq2 moves from alpha into the cycle x <-> y.
+			cohorts: []*kueue.Cohort{
+				utiltestingapi.MakeCohort("alpha").Obj(),
+				utiltestingapi.MakeCohort("x").Parent("y").Obj(),
+				utiltestingapi.MakeCohort("y").Parent("x").Obj(),
+			},
+			clusterQueues: []*kueue.ClusterQueue{
+				utiltestingapi.MakeClusterQueue("cq1").Cohort("alpha").Obj(),
+				utiltestingapi.MakeClusterQueue("cq2").Cohort("alpha").Obj(),
+			},
+			localQueues: []*kueue.LocalQueue{
+				utiltestingapi.MakeLocalQueue("foo", defaultNamespace).ClusterQueue("cq1").Obj(),
+			},
+			workloads: []*kueue.Workload{
+				utiltestingapi.MakeWorkload("a", defaultNamespace).Queue("foo").Creation(now).Obj(),
+			},
+			updatedClusterQueues: []*kueue.ClusterQueue{
+				utiltestingapi.MakeClusterQueue("cq2").Cohort("x").Obj(),
+			},
+			wantActive: map[kueue.ClusterQueueReference][]workload.Reference{
+				"cq1": {"default/a"},
+			},
+			wantMovedCount:            1,
+			wantMoveWorkloadsLogCount: 1,
+		},
+		"moving a Cohort into a cycle requeues the tree it left": {
+			// child, with cq2, moves under its own child loop, which makes a
+			// cycle and leaves cq1 alone in root1.
+			cohorts: []*kueue.Cohort{
+				utiltestingapi.MakeCohort("root1").Obj(),
+				utiltestingapi.MakeCohort("child").Parent("root1").Obj(),
+				utiltestingapi.MakeCohort("loop").Parent("child").Obj(),
+			},
+			clusterQueues: []*kueue.ClusterQueue{
+				utiltestingapi.MakeClusterQueue("cq1").Cohort("root1").Obj(),
+				utiltestingapi.MakeClusterQueue("cq2").Cohort("child").Obj(),
+			},
+			localQueues: []*kueue.LocalQueue{
+				utiltestingapi.MakeLocalQueue("foo", defaultNamespace).ClusterQueue("cq1").Obj(),
+			},
+			workloads: []*kueue.Workload{
+				utiltestingapi.MakeWorkload("a", defaultNamespace).Queue("foo").Creation(now).Obj(),
+			},
+			updatedCohorts: []*kueue.Cohort{
+				utiltestingapi.MakeCohort("child").Parent("loop").Obj(),
+			},
+			wantActive: map[kueue.ClusterQueueReference][]workload.Reference{
+				"cq1": {"default/a"},
+			},
+			wantMovedCount:            1,
+			wantMoveWorkloadsLogCount: 1,
+		},
 		"deduplication with shared root": {
 			// Tree structure:
 			//   root
@@ -836,7 +1322,7 @@ func TestQueueInadmissibleWorkloads(t *testing.T) {
 				if strings.Contains(args, "Attempting to move workloads") {
 					moveWorkloadsLogCount++
 				}
-			}, funcr.Options{Verbosity: 2})
+			}, funcr.Options{Verbosity: 4})
 			ctx := logr.NewContext(t.Context(), logger)
 
 			cl := utiltesting.NewFakeClient(utiltesting.MakeNamespace(defaultNamespace))
@@ -856,11 +1342,48 @@ func TestQueueInadmissibleWorkloads(t *testing.T) {
 					t.Fatalf("Failed adding queue %s: %v", lq.Name, err)
 				}
 			}
+			if len(tc.updatedClusterQueues) > 0 || len(tc.updatedCohorts) > 0 {
+				// Process the setup requeues first, so that only the updates
+				// below can move the workloads, then start a new scheduling
+				// cycle so that the workloads become inadmissible.
+				watcher.ProcessRequeues(ctx)
+				for _, cq := range tc.clusterQueues {
+					manager.getClusterQueue(kueue.ClusterQueueReference(cq.Name)).popCycle++
+				}
+			}
 			for _, wl := range tc.workloads {
 				if err := cl.Create(ctx, wl); err != nil {
 					t.Fatalf("Failed adding workload to client: %v", err)
 				}
 				manager.RequeueWorkload(ctx, workload.NewInfo(log, wl), RequeueReasonGeneric, "")
+			}
+			for _, cq := range tc.updatedClusterQueues {
+				if err := manager.UpdateClusterQueue(cq, true); err != nil {
+					t.Fatalf("Failed updating clusterQueue %s: %v", cq.Name, err)
+				}
+			}
+			for _, cohort := range tc.updatedCohorts {
+				manager.AddOrUpdateCohort(ctx, cohort)
+			}
+			// The moves must take effect, otherwise the requeue of the node's
+			// current tree could pass for the requeue of the tree it left.
+			for _, cq := range tc.updatedClusterQueues {
+				var gotParent kueue.CohortReference
+				if parent := manager.hm.ClusterQueue(kueue.ClusterQueueReference(cq.Name)).Parent(); parent != nil {
+					gotParent = parent.GetName()
+				}
+				if gotParent != cq.Spec.CohortName {
+					t.Fatalf("ClusterQueue %s has parent %q after the update, want %q", cq.Name, gotParent, cq.Spec.CohortName)
+				}
+			}
+			for _, cohort := range tc.updatedCohorts {
+				var gotParent kueue.CohortReference
+				if parent := manager.hm.Cohort(kueue.CohortReference(cohort.Name)).Parent(); parent != nil {
+					gotParent = parent.GetName()
+				}
+				if gotParent != cohort.Spec.ParentName {
+					t.Fatalf("Cohort %s has parent %q after the update, want %q", cohort.Name, gotParent, cohort.Spec.ParentName)
+				}
 			}
 
 			// Reset the counter before testing. Setup operations also trigger the log.
@@ -1096,12 +1619,12 @@ func TestAddWorkload(t *testing.T) {
 			t.Fatalf("Failed adding queue %s: %v", q.Name, err)
 		}
 	}
-	cases := []struct {
+	cases := map[string]struct {
 		workload     *kueue.Workload
 		wantErr      error
 		wantAssigned map[workload.Reference]queue.LocalQueueReference
 	}{
-		{
+		"finished workload is inadmissible": {
 			workload: utiltestingapi.MakeWorkload("finished", "earth").
 				Queue("foo").
 				Finished().
@@ -1109,7 +1632,7 @@ func TestAddWorkload(t *testing.T) {
 			wantErr:      errWorkloadIsInadmissible,
 			wantAssigned: map[workload.Reference]queue.LocalQueueReference{},
 		},
-		{
+		"inactive workload is inadmissible": {
 			workload: utiltestingapi.MakeWorkload("inactive", "earth").
 				Queue("foo").
 				Active(false).
@@ -1117,7 +1640,7 @@ func TestAddWorkload(t *testing.T) {
 			wantErr:      errWorkloadIsInadmissible,
 			wantAssigned: map[workload.Reference]queue.LocalQueueReference{},
 		},
-		{
+		"workload with reserved quota is inadmissible": {
 			workload: utiltestingapi.MakeWorkload("quota_already_reserved", "earth").
 				Queue("foo").
 				ReserveQuotaAt(&kueue.Admission{
@@ -1128,42 +1651,35 @@ func TestAddWorkload(t *testing.T) {
 			wantErr:      errWorkloadIsInadmissible,
 			wantAssigned: map[workload.Reference]queue.LocalQueueReference{},
 		},
-		{
+		"workload in an existing LocalQueue is assigned": {
 			workload: utiltestingapi.MakeWorkload("existing_queue", "earth").
 				Queue("foo").Obj(),
 			wantAssigned: map[workload.Reference]queue.LocalQueueReference{"earth/existing_queue": "earth/foo"},
 		},
-		{
+		"workload in a missing LocalQueue is rejected": {
 			workload: utiltestingapi.MakeWorkload("non_existing_queue", "earth").
 				Queue("baz").
 				Obj(),
 			wantErr:      ErrLocalQueueDoesNotExistOrInactive,
 			wantAssigned: map[workload.Reference]queue.LocalQueueReference{},
 		},
-		{
+		"workload whose LocalQueue points to a missing ClusterQueue is assigned but rejected": {
 			workload: utiltestingapi.MakeWorkload("non_existing_cluster_queue", "mars").
 				Queue("bar").
 				Obj(),
 			wantErr:      ErrClusterQueueDoesNotExist,
 			wantAssigned: map[workload.Reference]queue.LocalQueueReference{"mars/non_existing_cluster_queue": "mars/bar"},
 		},
-		{
+		"workload referencing a LocalQueue from another namespace is rejected": {
 			workload: utiltestingapi.MakeWorkload("wrong_namespace", "mars").
 				Queue("foo").
 				Obj(),
 			wantErr:      ErrLocalQueueDoesNotExistOrInactive,
 			wantAssigned: map[workload.Reference]queue.LocalQueueReference{},
 		},
-		{
-			workload: utiltestingapi.MakeWorkload("non_existing_local_queue", "earth").
-				Queue("baz").
-				Obj(),
-			wantErr:      ErrLocalQueueDoesNotExistOrInactive,
-			wantAssigned: map[workload.Reference]queue.LocalQueueReference{},
-		},
 	}
-	for _, tc := range cases {
-		t.Run(tc.workload.Name, func(t *testing.T) {
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
 			manager := NewManagerForUnitTests(utiltesting.NewFakeClient(), nil, queueOptions...)
 			cq := utiltestingapi.MakeClusterQueue("cq").Obj()
 			if err := manager.AddClusterQueue(ctx, cq); err != nil {
@@ -1448,7 +1964,7 @@ func TestRequeueWorkloadSchedulingHash(t *testing.T) {
 			wantReuse: true,
 		},
 		"a re-read at a new version recomputes the hash": {
-			mutate: func(wl *kueue.Workload) { wl.Spec.Priority = ptr.To[int32](1) },
+			mutate: func(wl *kueue.Workload) { wl.Spec.Priority = new(int32(1)) },
 		},
 		"a LimitRange default that moves the effective requests recomputes the hash": {
 			seed: utiltesting.MakeLimitRange("lr", "ns").WithType(corev1.LimitTypeContainer).
@@ -1457,9 +1973,6 @@ func TestRequeueWorkloadSchedulingHash(t *testing.T) {
 	}
 	for name, tc := range cases {
 		t.Run(name, func(t *testing.T) {
-			features.SetFeatureGatesDuringTest(t, map[featuregate.Feature]bool{
-				features.SchedulingEquivalenceHashing: true,
-			})
 			wl := utiltestingapi.MakeWorkload("wl", "ns").Queue("foo").
 				Request(corev1.ResourceCPU, "1").Obj()
 			cl := utiltesting.NewClientBuilder().
@@ -2087,20 +2600,17 @@ func TestHeads(t *testing.T) {
 		utiltestingapi.MakeLocalQueue("bar", "").ClusterQueue("active-barCq").Obj(),
 		utiltestingapi.MakeLocalQueue("baz", "").ClusterQueue("pending-bazCq").Obj(),
 	}
-	tests := []struct {
-		name          string
+	tests := map[string]struct {
 		workloads     []*kueue.Workload
 		wantAssigned  map[workload.Reference]queue.LocalQueueReference
 		wantWorkloads sets.Set[string]
 	}{
-		{
-			name:          "empty clusterQueues",
+		"empty clusterQueues": {
 			workloads:     []*kueue.Workload{},
 			wantAssigned:  map[workload.Reference]queue.LocalQueueReference{},
 			wantWorkloads: sets.Set[string]{},
 		},
-		{
-			name: "active clusterQueues",
+		"active clusterQueues": {
 			workloads: []*kueue.Workload{
 				utiltestingapi.MakeWorkload("a", "").Creation(now).Queue("foo").Obj(),
 				utiltestingapi.MakeWorkload("b", "").Creation(now).Queue("bar").Obj(),
@@ -2111,8 +2621,7 @@ func TestHeads(t *testing.T) {
 			},
 			wantWorkloads: sets.New("a", "b"),
 		},
-		{
-			name: "active clusterQueues with multiple workloads",
+		"active clusterQueues with multiple workloads": {
 			workloads: []*kueue.Workload{
 				utiltestingapi.MakeWorkload("a1", "").Creation(now).Queue("foo").Obj(),
 				utiltestingapi.MakeWorkload("a2", "").Creation(now.Add(time.Hour)).Queue("foo").Obj(),
@@ -2125,8 +2634,7 @@ func TestHeads(t *testing.T) {
 			},
 			wantWorkloads: sets.New("a1", "b"),
 		},
-		{
-			name: "inactive clusterQueues",
+		"inactive clusterQueues": {
 			workloads: []*kueue.Workload{
 				utiltestingapi.MakeWorkload("a", "").Creation(now).Queue("foo").Obj(),
 				utiltestingapi.MakeWorkload("b", "").Creation(now).Queue("bar").Obj(),
@@ -2140,8 +2648,8 @@ func TestHeads(t *testing.T) {
 			wantWorkloads: sets.New("a", "b"),
 		},
 	}
-	for _, tc := range tests {
-		t.Run(tc.name, func(t *testing.T) {
+	for name, tc := range tests {
+		t.Run(name, func(t *testing.T) {
 			ctx, log := utiltesting.ContextWithLog(t)
 			ctx, cancel := context.WithTimeout(ctx, headsTimeout)
 			defer cancel()
@@ -3233,7 +3741,6 @@ func TestUpdateUnadmittedWorkload_IgnoreVariantWorkload(t *testing.T) {
 }
 
 func TestUpdateUnadmittedWorkload_LQMetricsDisabled(t *testing.T) {
-	features.SetFeatureGateDuringTest(t, features.UnadmittedWorkloadsObservability, true)
 	features.SetFeatureGateDuringTest(t, features.LocalQueueMetrics, false)
 
 	ctx, log := utiltesting.ContextWithLog(t)
@@ -3263,8 +3770,6 @@ func TestUpdateUnadmittedWorkload_LQMetricsDisabled(t *testing.T) {
 }
 
 func TestDeleteLocalQueue_UnadmittedWorkloads(t *testing.T) {
-	features.SetFeatureGateDuringTest(t, features.UnadmittedWorkloadsObservability, true)
-
 	ctx, log := utiltesting.ContextWithLog(t)
 	cq := utiltestingapi.MakeClusterQueue("cq").Obj()
 	lq := utiltestingapi.MakeLocalQueue("lq", "ns").ClusterQueue("cq").Obj()
@@ -3476,7 +3981,6 @@ func TestAddOrUpdateWorkloadCarriesFlavorScanState(t *testing.T) {
 // after the workloads are pushed onto the heap, the zero-weight queue would default to
 // weight 1.0 and wrongly pop first.
 func TestHeadsRespectLocalQueueWeightForPreexistingWorkloads(t *testing.T) {
-	features.SetFeatureGateDuringTest(t, features.AdmissionFairSharing, true)
 	now := time.Now().Truncate(time.Second)
 
 	afsConfig := &configapi.AdmissionFairSharing{
@@ -3533,7 +4037,6 @@ func TestHeadsRespectLocalQueueWeightForPreexistingWorkloads(t *testing.T) {
 // penalties are left at zero so Pop's penalty-driven rebuildAll cannot mask a
 // missing reheapify in UpdateLocalQueueWeight.
 func TestUpdateLocalQueueWeightReheapifies(t *testing.T) {
-	features.SetFeatureGateDuringTest(t, features.AdmissionFairSharing, true)
 	now := time.Now().Truncate(time.Second)
 
 	afsConfig := &configapi.AdmissionFairSharing{
@@ -3606,7 +4109,6 @@ func TestUpdateLocalQueueWeightReheapifies(t *testing.T) {
 // Pop's penalty-driven rebuildAll cannot mask a missing reheapify in
 // UpdateLocalQueueWeight.
 func TestUpdateLocalQueueWeightReheapifiesMultipleWorkloads(t *testing.T) {
-	features.SetFeatureGateDuringTest(t, features.AdmissionFairSharing, true)
 	now := time.Now().Truncate(time.Second)
 
 	afsConfig := &configapi.AdmissionFairSharing{
@@ -3681,7 +4183,6 @@ func TestUpdateLocalQueueWeightReheapifiesMultipleWorkloads(t *testing.T) {
 // must override that. Entry penalties are left at zero so Pop's penalty-driven
 // rebuildAll cannot mask a missing reheapify in UpdateLocalQueueWeight.
 func TestUpdateLocalQueueWeightZeroReheapifies(t *testing.T) {
-	features.SetFeatureGateDuringTest(t, features.AdmissionFairSharing, true)
 	now := time.Now().Truncate(time.Second)
 
 	afsConfig := &configapi.AdmissionFairSharing{
@@ -3745,8 +4246,6 @@ func TestUpdateLocalQueueWeightZeroReheapifies(t *testing.T) {
 func TestLQPendingWorkloads_WorkloadCustomLabels(t *testing.T) {
 	// Verify that local_queue_pending_workloads breaks down by workload custom
 	// labels when SourceKindWorkload is configured alongside LocalQueueMetrics.
-	features.SetFeatureGateDuringTest(t, features.CustomMetricLabels, true)
-	features.SetFeatureGateDuringTest(t, features.LocalQueueMetrics, true)
 	ctx, log := utiltesting.ContextWithLog(t)
 	defer metrics.InitMetricVectors(nil)
 
@@ -3820,8 +4319,6 @@ func TestLQPendingWorkloads_WorkloadCustomLabels(t *testing.T) {
 // TestLQPendingWorkloads_InadmissibleAndDelete verifies that inadmissible workloads
 // are counted per workload-label value, and that deleting a workload removes its series.
 func TestLQPendingWorkloads_InadmissibleAndDelete(t *testing.T) {
-	features.SetFeatureGateDuringTest(t, features.CustomMetricLabels, true)
-	features.SetFeatureGateDuringTest(t, features.LocalQueueMetrics, true)
 	ctx, log := utiltesting.ContextWithLog(t)
 	defer metrics.InitMetricVectors(nil)
 
@@ -4195,7 +4692,6 @@ func TestPopFromDoesNotAdvancePopCycle(t *testing.T) {
 // FlavorScanState carry-over with several inflight workloads, as during a
 // refill cycle: the carry must come from the updated workload's own record.
 func TestAddOrUpdateWorkloadCarriesFlavorScanStateMultiInflight(t *testing.T) {
-	features.SetFeatureGateDuringTest(t, features.FlavorFungibilityPreserveScanProgress, true)
 	ctx, log := utiltesting.ContextWithLog(t)
 
 	manager := NewManagerForUnitTests(utiltesting.NewFakeClient(), nil,

@@ -28,6 +28,8 @@ import (
 	"github.com/spf13/cobra"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
+	"k8s.io/apimachinery/pkg/api/validate/content"
+	apimachineryvalidation "k8s.io/apimachinery/pkg/api/validation"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/util/sets"
 	"k8s.io/cli-runtime/pkg/genericclioptions"
@@ -39,6 +41,7 @@ import (
 	"sigs.k8s.io/kueue/client-go/clientset/versioned/scheme"
 	kueuev1beta2 "sigs.k8s.io/kueue/client-go/clientset/versioned/typed/kueue/v1beta2"
 	"sigs.k8s.io/kueue/cmd/kueuectl/app/clientgetter"
+	"sigs.k8s.io/kueue/cmd/kueuectl/app/completion"
 	"sigs.k8s.io/kueue/cmd/kueuectl/app/dryrun"
 )
 
@@ -79,7 +82,12 @@ var (
 	`)
 )
 
-var errMisconfiguredFlavor = errors.New("misconfigured flavor")
+var (
+	errMisconfiguredFlavor = errors.New("misconfigured flavor")
+
+	// Checks only the structure; names and quantities are validated later.
+	flavorQuotaSpecRegexp = regexp.MustCompile(`^[^\s:;=]+:([^\s:;=]+=[^\s:;=]+;)*[^\s:;=]+=[^\s:;=]+;?$`)
+)
 
 type ClusterQueueOptions struct {
 	PrintFlags *genericclioptions.PrintFlags
@@ -171,6 +179,28 @@ func NewClusterQueueCmd(clientGetter clientgetter.ClientGetter, streams generici
 		"The maximum amount of quota for the [flavor, resource] combination that this ClusterQueue is allowed to borrow from the unused quota of other ClusterQueues in the same cohort.")
 	cmd.Flags().StringSliceVar(&o.UserSpecifiedLendingLimit, lendingLimit, []string{},
 		"The maximum amount of unused quota for the [flavor, resource] combination that this ClusterQueue can lend to other ClusterQueues in the same cohort.")
+
+	cobra.CheckErr(cmd.RegisterFlagCompletionFunc(cohort, completion.CohortNameFunc(clientGetter)))
+	cobra.CheckErr(cmd.RegisterFlagCompletionFunc(queuingStrategy, cobra.FixedCompletions([]string{string(kueue.BestEffortFIFO), string(kueue.StrictFIFO)}, cobra.ShellCompDirectiveNoFileComp)))
+	cobra.CheckErr(
+		cmd.RegisterFlagCompletionFunc(
+			reclaimWithinCohort,
+			cobra.FixedCompletions([]string{string(kueue.PreemptionPolicyNever), string(kueue.PreemptionPolicyLowerPriority), string(kueue.PreemptionPolicyAny)}, cobra.ShellCompDirectiveNoFileComp),
+		),
+	)
+	cobra.CheckErr(
+		cmd.RegisterFlagCompletionFunc(
+			preemptionWithinClusterQueue,
+			cobra.FixedCompletions(
+				[]string{
+					string(kueue.PreemptionPolicyNever),
+					string(kueue.PreemptionPolicyLowerPriority),
+					string(kueue.PreemptionPolicyLowerOrNewerEqualPriority),
+				},
+				cobra.ShellCompDirectiveNoFileComp,
+			),
+		),
+	)
 
 	return cmd
 }
@@ -311,10 +341,9 @@ func (o *ClusterQueueOptions) parseResourceGroups() error {
 func parseUserSpecifiedResourceQuotas(resources []string, quotaType string) ([]kueue.ResourceGroup, error) {
 	var resourceGroups []kueue.ResourceGroup
 
-	regex := regexp.MustCompile(`^([a-z0-9][a-z0-9\-\.]{0,252}):((\w+[\.-]?)*\/?[\w\.-]+=[\w.]+;)*(\w+[\.-]?)*\/?[\w\.-]+=[\w.]+;?$`)
 	for _, r := range resources {
-		if !regex.MatchString(r) {
-			return resourceGroups, errors.New("invalid resources specification")
+		if !flavorQuotaSpecRegexp.MatchString(r) {
+			return resourceGroups, fmt.Errorf("invalid resources specification %q in --%s, expected FLAVOR:RESOURCE=QUANTITY[;RESOURCE=QUANTITY...]", r, quotaType)
 		}
 
 		rg, err := toResourceGroup(r, quotaType)
@@ -357,12 +386,16 @@ func getCoveredResources(resourceSpecs []string) []corev1.ResourceName {
 }
 
 func toFlavorQuotas(name string, resourceSpecs []string, quotaType string) (kueue.FlavorQuotas, error) {
+	// Same rules as the ResourceFlavorReference CRD.
+	if errs := content.IsDNS1123Subdomain(name); len(errs) > 0 {
+		return kueue.FlavorQuotas{}, fmt.Errorf("invalid flavor name %q in --%s: %s", name, quotaType, strings.Join(errs, "; "))
+	}
 	resourceQuotas := make([]kueue.ResourceQuota, 0, len(resourceSpecs))
 	seen := sets.New[corev1.ResourceName]()
 	for _, spec := range resourceSpecs {
 		rq, err := toResourceQuota(spec, quotaType)
 		if err != nil {
-			return kueue.FlavorQuotas{}, err
+			return kueue.FlavorQuotas{}, fmt.Errorf("%w %q: %w", errMisconfiguredFlavor, name, err)
 		}
 		if seen.Has(rq.Name) {
 			return kueue.FlavorQuotas{}, fmt.Errorf("%w %q: resource %q is specified more than once in --%s", errMisconfiguredFlavor, name, rq.Name, quotaType)
@@ -380,13 +413,20 @@ func toFlavorQuotas(name string, resourceSpecs []string, quotaType string) (kueu
 
 func toResourceQuota(spec, quotaType string) (kueue.ResourceQuota, error) {
 	name, quota := parseKeyValue(spec, "=")
+	// Same check as the ClusterQueue webhook.
+	if errs := content.IsLabelKey(name); len(errs) > 0 {
+		return kueue.ResourceQuota{}, fmt.Errorf("invalid resource name %q in --%s: %s", name, quotaType, strings.Join(errs, "; "))
+	}
 	rq := kueue.ResourceQuota{
 		Name: corev1.ResourceName(name),
 	}
 
 	quantity, err := resource.ParseQuantity(quota)
 	if err != nil {
-		return kueue.ResourceQuota{}, errors.New("invalid resource quota")
+		return kueue.ResourceQuota{}, fmt.Errorf("invalid resource quota %q for resource %q in --%s: %w", quota, name, quotaType, err)
+	}
+	if quantity.Sign() < 0 {
+		return kueue.ResourceQuota{}, fmt.Errorf("invalid resource quota %q for resource %q in --%s: %s", quota, name, quotaType, apimachineryvalidation.IsNegativeErrorMsg)
 	}
 
 	switch quotaType {
@@ -404,9 +444,9 @@ func toResourceQuota(spec, quotaType string) (kueue.ResourceQuota, error) {
 func parseKeyValue(str, sep string) (string, string) {
 	pair := strings.SplitN(str, sep, 2)
 	if len(pair) == 1 {
-		return strings.TrimSpace(pair[0]), ""
+		return pair[0], ""
 	}
-	return strings.TrimSpace(pair[0]), strings.TrimSpace(pair[1])
+	return pair[0], pair[1]
 }
 
 func mergeResourcesByFlavor(resourceGroups []kueue.ResourceGroup) ([]kueue.ResourceGroup, error) {

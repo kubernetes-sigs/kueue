@@ -117,6 +117,32 @@ Controllers follow the controller-runtime reconciler pattern:
   func IsUnretryableError(e error) bool          { var target *unretryableError; return errors.As(e, &target) }
   ```
 
+- Expose errors that callers or tests need to distinguish as structured values,
+  not as message text. Use a sentinel for a fixed condition, and a typed error
+  with an `Is` method when the error carries data:
+
+  ```go
+  // Sentinel, see ErrCqNotFound in pkg/cache/scheduler.
+  var ErrCqNotFound = errors.New("cluster queue not found")
+
+  // Typed error, simplified from FilterBuildError in pkg/scheduler/preemption/config/filters.
+  type FilterBuildError struct{ Name string }
+
+  func (e *FilterBuildError) Error() string { return fmt.Sprintf("cannot build filter %q", e.Name) }
+  func (e *FilterBuildError) Is(target error) bool {
+      t, ok := target.(*FilterBuildError)
+      if !ok || t == nil || e == nil {
+          return false
+      }
+      return t.Name == e.Name
+  }
+  ```
+
+- Do not match on `err.Error()` with `==`, `strings.Contains`, or
+  `strings.HasPrefix`. It turns a cosmetic wording change into a failure in
+  every caller and test that asserted on it. A one-off error that is only
+  wrapped with `%w` and logged does not need a sentinel.
+
 ### Client Usage
 
 - **Prefer patch-based updates** over full object updates, especially for status:
@@ -139,17 +165,27 @@ Controllers follow the controller-runtime reconciler pattern:
 
 ### Logging
 
+Follow the [Logging Policy](/community/contribution_guidelines/logging_policy/) for
+verbosity levels, error handling, API-write reporting, performance guards, and key naming.
+
 - Use the **logr** interface obtained from context: `log := ctrl.LoggerFrom(ctx)`.
 - Use **klog helpers** for Kubernetes objects: `klog.KObj(obj)`, `klog.KRef(ns, name)`.
-- Follow the verbosity convention:
-  - **V(1)**: Important state changes and key decisions.
-  - **V(2)**: Detailed reconciliation flow.
-  - **V(3)**: Debug details.
-  - **V(4)–V(5)**: Trace-level verbosity.
-- Always use structured key-value pairs, not formatted strings:
+- Avoid `V(n).Error(...)` and `Enabled()` guards around error logging; return operational
+  errors from lower-level code and log them once at a higher control layer.
+- Follow the [intended use table](/community/contribution_guidelines/logging_policy/#intended-use-table)
+  when choosing a verbosity level:
+  - **Error**: Operational failures that prevent or materially disrupt an operation.
+  - **V(0)**: Rare anomalies affecting Kueue as a whole (such as invariant violations).
+  - **V(1)**: Infrequent lifecycle and health transitions (startup, configuration, leadership, connection health) and rare controller/scheduler anomalies.
+  - **V(2)**: Concise summaries of component activity (material changes in overall state).
+  - **V(3)**: Scheduler cycle progress and main per-object diagnostics (`Reconcile` start/end/duration, key informer observations, main scheduling and controller decisions, and persisted API transitions).
+  - **V(4)**: Selected decision details (old and new values, aggregated context, grouped write/enqueue plans, and optional pre-write logs).
+  - **V(5)**: Implementation traces (individual calculations, heap/cache mechanics, individual API-write attempts/retries, and additional informer/webhook metadata).
+  - **V(6+)**: Deep tracing and broad internal-state dumps.
+- Always use structured `lowerCamelCase` key-value pairs, not formatted strings:
 
   ```go
-  log.V(2).Info("Reconcile Workload", "workload", klog.KObj(wl))
+  log.V(3).Info("Reconcile Workload", "workload", klog.KObj(wl))
   ```
 
 ### Status Conditions
@@ -241,6 +277,11 @@ coverage and test design. This section covers test syntax and conventions.
   (e.g. `singlecluster/`, `multikueue/`).
 - **E2E tests**: under `test/e2e/` organized by area.
 - **Shared test utilities**: `pkg/util/testing/` and `pkg/util/testingjobs/`.
+- **Integration and E2E helpers**: `test/util/behavioral/` for helpers that
+  work in both levels, `test/util/behavioral/integration/` for helpers that
+  simulate kubelet or controller behavior and are valid only against envtest,
+  and `test/util/behavioral/e2e/` for E2E-only helpers. Import them by their
+  package names, `behavioral`, `integration`, and `e2e`.
 - **Integration framework**: `test/integration/framework/`.
 
 ### Test Frameworks
@@ -286,7 +327,20 @@ Conventions:
 - Use `tc` as the variable name for the test case.
 - Prefix expected-value fields with `want` (e.g. `wantError`,
   `wantLocalQueue`).
+- Set feature gates through a `featureGates map[featuregate.Feature]bool`
+  field applied with `features.SetFeatureGatesDuringTest(t, tc.featureGates)`,
+  not through a boolean field per gate. Only list a gate in a case that needs
+  its non-default value. When you drop default-valued entries, keep at least
+  one case with the gate in its non-default state.
+- Remove table fields, runner branches, and helper parameters that no case
+  uses.
 - Use human-readable, narrative case names that describe the scenario.
+- Keep each case independent of the others, so that the table can be a map.
+  Do not write cases that depend on state left by earlier cases.
+- You do not need to convert an existing slice-based table when you add or
+  change its cases.
+- `make ci-lint` reports a loop over a slice that names subtests with a field
+  of the case.
 
 ### Test Function Naming
 
@@ -295,6 +349,10 @@ Conventions:
 - Integration/E2E: `ginkgo.Describe("Controller name", ...)` with `ginkgo.It`
   blocks describing behavior.
 - Use Ginkgo labels for filtering: `ginkgo.Label("controller:workload", "area:core")`.
+- Decorate an integration spec that takes a long time with
+  `framework.SlowSpec`. In single-cluster suites,
+  `make test-integration-baseline` skips it and
+  `make test-integration-extended` runs it.
 
 ### Object Builders (Wrappers)
 
@@ -320,6 +378,11 @@ Key conventions:
 
 When adding a new field or feature, extend existing wrappers rather than
 constructing objects by hand.
+
+In integration and E2E tests, create setup objects with
+`behavioral.MustCreate(ctx, k8sClient, obj)`. When the create is the step under
+test, assert on it explicitly, for example
+`gomega.Expect(k8sClient.Create(ctx, obj)).To(gomega.Succeed())`.
 
 ### Fake Client Setup
 
@@ -353,13 +416,37 @@ This ensures log output is captured by the test framework and visible on failure
 
 ### Unit Test Assertions
 
-Use `go-cmp/cmp` for comparing complex objects:
+Compare a result with the expected value with `cmp.Diff` from `go-cmp/cmp`,
+also for strings and numbers, instead of `==`, `!=` or `reflect.DeepEqual`:
 
 ```go
+if diff := cmp.Diff(tc.want, got); diff != "" {
+    t.Errorf("unexpected result (-want,+got):\n%s", diff)
+}
+```
+
+A boolean result can be compared directly, as in `if got != tc.want`. Keep a
+direct comparison when it checks something that `cmp.Diff` ignores, such as
+pointer identity or the location of a `time.Time`.
+
+Compare errors by identity, not by message. `cmpopts.EquateErrors()` uses
+`errors.Is`, so `wantError` is a sentinel or a typed error with an `Is` method:
+
+```go
+// Avoid: breaks on any rewording of the message.
+if err == nil || !strings.Contains(err.Error(), "cluster queue not found") {
+    t.Errorf("unexpected error: %v", err)
+}
+
+// Prefer.
+tc := testCase{wantError: ErrCqNotFound}
 if diff := cmp.Diff(tc.wantError, gotError, cmpopts.EquateErrors()); diff != "" {
     t.Errorf("unexpected error (-want,+got):\n%s", diff)
 }
 ```
+
+Do not write a custom `cmp.Comparer` that falls back to comparing messages.
+Make the errors comparable with a sentinel or an `Is` method instead.
 
 Use predefined comparison options from `test/util/behavioral/constants.go`:
 
@@ -395,6 +482,13 @@ Use custom matchers from `pkg/util/testing/`:
 - `HaveConditionStatusTrue(conditionType)` / `HaveConditionStatusFalse(conditionType)`.
 - `HaveConditionStatusAndReason(type, status, reason)`.
 - `ContainMetrics(...)` / `ExcludeMetrics(...)`.
+- `BeNotFoundError()`, `BeForbiddenError()`, and `BeInvalidError()`. Pick the
+  matcher by the component that rejects the request. A Kueue validating
+  webhook returns Forbidden, and the API server's schema and CEL validation
+  return Invalid.
+
+Start every helper that calls Ginkgo or Gomega with `ginkgo.GinkgoHelper()`,
+so that failures point at the caller. Don't use the `*WithOffset` variants.
 
 ### Integration Test Framework (envtest)
 
@@ -416,13 +510,28 @@ var _ = ginkgo.AfterSuite(func() {
 })
 ```
 
-- Use `fwk.StartManager(ctx, cfg, setupFn)` to start the controller manager.
-- Use `ginkgo.Ordered` when tests must run sequentially.
+- Start the controller manager with
+  `fwk.StartManagerForSpec(ctx, cfg, setupFn)` in `BeforeEach`, or in
+  `BeforeAll` for an `Ordered` container. It stops the manager through
+  `DeferCleanup`, so don't stop it yourself. See
+  `test/integration/framework/framework.go`.
+- Use `fwk.StartManager` and `fwk.StopManager` for a manager that the whole
+  suite shares, or to restart the manager in the middle of a spec.
+- Use `ginkgo.Ordered` only when specs share state set up in `BeforeAll`, as in
+  the MultiKueue integration suites and E2E tests.
 - Use `ginkgo.ContinueOnFailure` to collect all failures in a suite.
 
 ### Timeout Constants
 
 Use the predefined constants from `test/util/behavioral/constants.go` for timeouts and polling intervals.
+Don't define custom durations.
+
+- Use `behavioral.Timeout, behavioral.Interval` for `Eventually` and
+  `behavioral.ConsistentDuration, behavioral.ShortInterval` for `Consistently`.
+- Use a longer constant, such as `MediumTimeout` or `LongConsistentDuration`,
+  only when the operation needs it, as described in the constant's comment.
+- When the polled call has its own timeout, such as `curl --max-time`, make
+  the outer timeout longer than the inner one.
 
 ### Mocking and Error Injection
 
@@ -450,6 +559,12 @@ ginkgo.AfterEach(func() {
     behavioral.ExpectObjectToBeDeleted(ctx, k8sClient, obj, true)
 })
 ```
+
+In integration tests, set feature gates with
+`features.SetFeatureGateDuringTest(ginkgo.GinkgoTB(), gate, value)`, which
+restores the previous value through `DeferCleanup`. `DeferCleanup` callbacks
+run in reverse order, so set the gates before `fwk.StartManagerForSpec`. The
+manager then stops before the gates are reset.
 
 Use `ginkgo.By("description", func() { ... })` to document substeps within a test for readability
 in failure output.

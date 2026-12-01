@@ -32,9 +32,11 @@ import (
 
 	kueue "sigs.k8s.io/kueue/apis/kueue/v1beta2"
 	workloadjob "sigs.k8s.io/kueue/pkg/controller/jobs/job"
+	"sigs.k8s.io/kueue/pkg/controller/jobs/jobset"
 	utiltesting "sigs.k8s.io/kueue/pkg/util/testing"
 	utiltestingapi "sigs.k8s.io/kueue/pkg/util/testing/v1beta2"
 	testingjob "sigs.k8s.io/kueue/pkg/util/testingjobs/job"
+	testingjobset "sigs.k8s.io/kueue/pkg/util/testingjobs/jobset"
 	"sigs.k8s.io/kueue/pkg/workload"
 	workloadevict "sigs.k8s.io/kueue/pkg/workload/evict"
 	"sigs.k8s.io/kueue/test/util/behavioral"
@@ -79,6 +81,7 @@ var _ = ginkgo.Describe("TopologyAwareScheduling Preemption", ginkgo.Label(e2e.S
 		behavioral.MustCreate(ctx, k8sClient, highPriorityClass)
 
 		clusterQueue = utiltestingapi.MakeClusterQueue("cluster-queue").
+			Annotation(kueue.PreferredAssignmentPlannerAnnotation, string(kueue.KubeSchedulerDeepIntegration)).
 			ResourceGroup(
 				*utiltestingapi.MakeFlavorQuotas("tas-flavor").
 					Resource(extraResource, "8").
@@ -95,6 +98,7 @@ var _ = ginkgo.Describe("TopologyAwareScheduling Preemption", ginkgo.Label(e2e.S
 	})
 
 	ginkgo.AfterEach(func() {
+		gomega.Expect(behavioral.DeleteAllJobSetsInNamespace(ctx, k8sClient, ns)).Should(gomega.Succeed())
 		gomega.Expect(behavioral.DeleteAllJobsInNamespace(ctx, k8sClient, ns)).Should(gomega.Succeed())
 		gomega.Expect(behavioral.DeleteWorkloadsInNamespace(ctx, k8sClient, ns)).Should(gomega.Succeed())
 		behavioral.ExpectObjectToBeDeleted(ctx, k8sClient, localQueue, true)
@@ -385,6 +389,298 @@ var _ = ginkgo.Describe("TopologyAwareScheduling Preemption", ginkgo.Label(e2e.S
 		})
 	})
 
+	ginkgo.It("Should preempt a lower-priority Job to defragment a topology block when free slots are split across blocks", func() {
+		blockB1 := map[string]string{utiltesting.DefaultBlockTopologyLevel: "b1"}
+		blockB2 := map[string]string{utiltesting.DefaultBlockTopologyLevel: "b2"}
+
+		_, low1WlKey := admitJobAndExpectRunning("low-b1", localQueue.Name, lowPriorityClass.Name, 3, blockB1)
+		_, low2WlKey := admitJobAndExpectRunning("low-b2", localQueue.Name, lowPriorityClass.Name, 3, blockB2)
+
+		// Needs 2 GPUs on a single block, so one of the low-priority jobs must be preempted
+		highJob := testingjob.MakeJob("high-gang-job", ns.Name).
+			Queue(kueue.LocalQueueName(localQueue.Name)).
+			WorkloadPriorityClass(highPriorityClass.Name).
+			PodAnnotation(kueue.PodSetRequiredTopologyAnnotation, utiltesting.DefaultBlockTopologyLevel).
+			Parallelism(2).
+			Completions(2).
+			RequestAndLimit(extraResource, "1").
+			TerminationGracePeriod(1).
+			Image(e2e.GetAgnHostImage(), e2e.BehaviorWaitForDeletion).
+			Obj()
+		behavioral.MustCreate(ctx, k8sClient, highJob)
+
+		highWlKey := types.NamespacedName{
+			Name:      workloadjob.GetWorkloadNameForJob(highJob.Name, highJob.UID),
+			Namespace: ns.Name,
+		}
+
+		ginkgo.By("verify exactly one low-priority job is preempted and the high-priority job admits", func() {
+			var survivorKey types.NamespacedName
+			gomega.Eventually(func(g gomega.Gomega) {
+				wl1 := &kueue.Workload{}
+				wl2 := &kueue.Workload{}
+				g.Expect(k8sClient.Get(ctx, low1WlKey, wl1)).To(gomega.Succeed())
+				g.Expect(k8sClient.Get(ctx, low2WlKey, wl2)).To(gomega.Succeed())
+				evictedCount := 0
+				if workloadevict.IsEvicted(wl1) {
+					evictedCount++
+				} else {
+					survivorKey = low1WlKey
+				}
+				if workloadevict.IsEvicted(wl2) {
+					evictedCount++
+				} else {
+					survivorKey = low2WlKey
+				}
+				g.Expect(evictedCount).To(gomega.Equal(1))
+			}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
+
+			behavioral.ExpectWorkloadsToBeAdmittedByKeysWithTimeout(ctx, k8sClient, behavioral.MediumTimeout, highWlKey)
+			e2e.ExpectPodsRunningOrSucceeded(ctx, k8sClient, ns.Name, 2, client.MatchingLabels{"job-name": highJob.Name})
+
+			pods := &corev1.PodList{}
+			gomega.Expect(k8sClient.List(ctx, pods, client.InNamespace(ns.Name), client.MatchingLabels{"job-name": highJob.Name})).To(gomega.Succeed())
+			gomega.Expect(pods.Items).To(gomega.HaveLen(2))
+			e2e.ExpectSameTopologyDomain(ctx, k8sClient, utiltesting.DefaultBlockTopologyLevel, pods.Items[0].Spec.NodeName, pods.Items[1].Spec.NodeName)
+
+			gomega.Consistently(func(g gomega.Gomega) {
+				wl := &kueue.Workload{}
+				g.Expect(k8sClient.Get(ctx, survivorKey, wl)).To(gomega.Succeed())
+				g.Expect(workload.IsAdmitted(wl)).To(gomega.BeTrue())
+				g.Expect(workloadevict.IsEvicted(wl)).To(gomega.BeFalse())
+			}, behavioral.ConsistentDuration, behavioral.Interval).Should(gomega.Succeed())
+		})
+	})
+
+	ginkgo.Context("Multi-PodSet (JobSet) preemption", func() {
+		blockB1 := map[string]string{utiltesting.DefaultBlockTopologyLevel: "b1"}
+
+		ginkgo.It("Should preempt lower-priority Job when all PodSets of a JobSet fit", func() {
+			_, lowWlKey := admitJobAndExpectRunning("low-b1", localQueue.Name, lowPriorityClass.Name, 2, blockB1)
+
+			// JobSet needs 3 GPUs on b1 (1 leader + 2 workers)
+			highJobSet := testingjobset.MakeJobSet("high-jobset", ns.Name).
+				Queue(localQueue.Name).
+				WorkloadPriorityClass(highPriorityClass.Name).
+				ReplicatedJobs(
+					testingjobset.ReplicatedJobRequirements{
+						Name: "leader", Image: e2e.GetAgnHostImage(), Args: e2e.BehaviorExitFast,
+						Replicas: 1, Parallelism: 1, Completions: 1,
+						NodeSelector: blockB1,
+						PodAnnotations: map[string]string{
+							kueue.PodSetRequiredTopologyAnnotation: utiltesting.DefaultBlockTopologyLevel,
+							kueue.PodSetGroupName:                  "group-1",
+						},
+					},
+					testingjobset.ReplicatedJobRequirements{
+						Name: "workers", Image: e2e.GetAgnHostImage(), Args: e2e.BehaviorExitFast,
+						Replicas: 1, Parallelism: 2, Completions: 2,
+						NodeSelector: blockB1,
+						PodAnnotations: map[string]string{
+							kueue.PodSetRequiredTopologyAnnotation: utiltesting.DefaultBlockTopologyLevel,
+							kueue.PodSetGroupName:                  "group-1",
+						},
+					},
+				).
+				RequestAndLimit("leader", extraResource, "1").
+				RequestAndLimit("workers", extraResource, "1").
+				Obj()
+			behavioral.MustCreate(ctx, k8sClient, highJobSet)
+
+			highWlKey := types.NamespacedName{
+				Name:      jobset.GetWorkloadNameForJobSet(highJobSet.Name, highJobSet.UID),
+				Namespace: ns.Name,
+			}
+
+			ginkgo.By("verify low-priority Job is preempted and JobSet runs", func() {
+				behavioral.ExpectWorkloadsToBePreemptedByKeys(ctx, k8sClient, lowWlKey)
+				behavioral.ExpectWorkloadsToBeAdmittedByKeysWithTimeout(ctx, k8sClient, behavioral.MediumTimeout, highWlKey)
+				e2e.ExpectPodsRunningOrSucceeded(ctx, k8sClient, ns.Name, 3, client.MatchingLabels{"jobset.sigs.k8s.io/jobset-name": highJobSet.Name})
+			})
+		})
+
+		ginkgo.It("Should abort preemption (all-or-nothing) when one PodSet cannot fit", func() {
+			highJob, _ := admitJobAndExpectRunning("high-b1", localQueue.Name, highPriorityClass.Name, 2, blockB1)
+			lowJob, lowWlKey := admitJobAndExpectRunning("low-b1", localQueue.Name, lowPriorityClass.Name, 2, blockB1)
+
+			// Block b1 is full. The JobSet needs 3 GPUs (1 leader + 2 workers)
+			// Preempting low-b1 only frees 2 GPUs: enough for the leader, but not for
+			// the workers, so the preemption is aborted
+			impossibleJobSet := testingjobset.MakeJobSet("impossible-jobset", ns.Name).
+				Queue(localQueue.Name).
+				WorkloadPriorityClass(midPriorityClass.Name).
+				ReplicatedJobs(
+					testingjobset.ReplicatedJobRequirements{
+						Name: "leader", Image: e2e.GetAgnHostImage(), Args: e2e.BehaviorExitFast,
+						Replicas: 1, Parallelism: 1, Completions: 1,
+						NodeSelector: blockB1,
+						PodAnnotations: map[string]string{
+							kueue.PodSetRequiredTopologyAnnotation: utiltesting.DefaultBlockTopologyLevel,
+							kueue.PodSetGroupName:                  "group-1",
+						},
+					},
+					testingjobset.ReplicatedJobRequirements{
+						Name: "workers", Image: e2e.GetAgnHostImage(), Args: e2e.BehaviorExitFast,
+						Replicas: 1, Parallelism: 2, Completions: 2,
+						NodeSelector: blockB1,
+						PodAnnotations: map[string]string{
+							kueue.PodSetRequiredTopologyAnnotation: utiltesting.DefaultBlockTopologyLevel,
+							kueue.PodSetGroupName:                  "group-1",
+						},
+					},
+				).
+				RequestAndLimit("leader", extraResource, "1").
+				RequestAndLimit("workers", extraResource, "1").
+				Obj()
+			behavioral.MustCreate(ctx, k8sClient, impossibleJobSet)
+
+			impossibleWlKey := types.NamespacedName{
+				Name:      jobset.GetWorkloadNameForJobSet(impossibleJobSet.Name, impossibleJobSet.UID),
+				Namespace: ns.Name,
+			}
+
+			ginkgo.By("verify mid-priority JobSet remains unadmitted", func() {
+				wl := &kueue.Workload{}
+				gomega.Eventually(func(g gomega.Gomega) {
+					g.Expect(k8sClient.Get(ctx, impossibleWlKey, wl)).Should(gomega.Succeed())
+					g.Expect(workload.HasQuotaReservation(wl)).Should(gomega.BeFalse())
+				}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
+				gomega.Consistently(func(g gomega.Gomega) {
+					g.Expect(k8sClient.Get(ctx, impossibleWlKey, wl)).Should(gomega.Succeed())
+					g.Expect(workload.HasQuotaReservation(wl)).Should(gomega.BeFalse())
+				}, behavioral.ConsistentDuration, behavioral.Interval).Should(gomega.Succeed())
+			})
+
+			ginkgo.By("verify low-priority Job was NOT preempted and high-priority Job remains running", func() {
+				gomega.Consistently(func(g gomega.Gomega) {
+					wl := &kueue.Workload{}
+					g.Expect(k8sClient.Get(ctx, lowWlKey, wl)).To(gomega.Succeed())
+					g.Expect(workload.IsAdmitted(wl)).To(gomega.BeTrue())
+					g.Expect(workloadevict.IsEvicted(wl)).To(gomega.BeFalse())
+				}, behavioral.ConsistentDuration, behavioral.Interval).Should(gomega.Succeed())
+				e2e.ExpectPodsRunningOrSucceeded(ctx, k8sClient, ns.Name, 2, client.MatchingLabels{"job-name": lowJob.Name})
+				e2e.ExpectPodsRunningOrSucceeded(ctx, k8sClient, ns.Name, 2, client.MatchingLabels{"job-name": highJob.Name})
+			})
+		})
+
+		ginkgo.It("Should abort preemption (all-or-nothing) when one PodSet cannot fit across distinct ResourceFlavors", func() {
+			tasFlavorA := utiltestingapi.MakeResourceFlavor("tas-flavor-a-"+ns.Name).
+				TopologyName(topology.Name).
+				NodeLabel(tasNodeGroupLabel, instanceType).
+				NodeLabel(utiltesting.DefaultBlockTopologyLevel, "b1").
+				Obj()
+			behavioral.MustCreate(ctx, k8sClient, tasFlavorA)
+			defer func() {
+				behavioral.ExpectObjectToBeDeleted(ctx, k8sClient, tasFlavorA, true)
+			}()
+
+			tasFlavorB := utiltestingapi.MakeResourceFlavor("tas-flavor-b-"+ns.Name).
+				TopologyName(topology.Name).
+				NodeLabel(tasNodeGroupLabel, instanceType).
+				NodeLabel(utiltesting.DefaultBlockTopologyLevel, "b2").
+				Obj()
+			behavioral.MustCreate(ctx, k8sClient, tasFlavorB)
+			defer func() {
+				behavioral.ExpectObjectToBeDeleted(ctx, k8sClient, tasFlavorB, true)
+			}()
+
+			cqMultiFlavor := utiltestingapi.MakeClusterQueue("cq-multi-flavor-"+ns.Name).
+				ResourceGroup(
+					*utiltestingapi.MakeFlavorQuotas(tasFlavorA.Name).
+						Resource(extraResource, "4").
+						Obj(),
+					*utiltestingapi.MakeFlavorQuotas(tasFlavorB.Name).
+						Resource(extraResource, "4").
+						Obj(),
+				).
+				Preemption(kueue.ClusterQueuePreemption{
+					WithinClusterQueue: kueue.PreemptionPolicyLowerPriority,
+				}).
+				Obj()
+			behavioral.CreateClusterQueuesAndWaitForActive(ctx, k8sClient, cqMultiFlavor)
+			defer func() {
+				behavioral.ExpectObjectToBeDeleted(ctx, k8sClient, cqMultiFlavor, true)
+			}()
+
+			lqMultiFlavor := utiltestingapi.MakeLocalQueue("lq-multi-flavor-"+ns.Name, ns.Name).ClusterQueue(cqMultiFlavor.Name).Obj()
+			behavioral.CreateLocalQueuesAndWaitForActive(ctx, k8sClient, lqMultiFlavor)
+			defer func() {
+				behavioral.ExpectObjectToBeDeleted(ctx, k8sClient, lqMultiFlavor, true)
+			}()
+
+			defer func() {
+				gomega.Expect(behavioral.DeleteAllJobSetsInNamespace(ctx, k8sClient, ns)).Should(gomega.Succeed())
+				gomega.Expect(behavioral.DeleteAllJobsInNamespace(ctx, k8sClient, ns)).Should(gomega.Succeed())
+				gomega.Expect(behavioral.DeleteWorkloadsInNamespace(ctx, k8sClient, ns)).Should(gomega.Succeed())
+			}()
+
+			blockB2 := map[string]string{utiltesting.DefaultBlockTopologyLevel: "b2"}
+
+			// Low-priority job fills block b1 on Flavor A
+			lowJobB1, lowB1WlKey := admitJobAndExpectRunning("low-b1-flavor", lqMultiFlavor.Name, lowPriorityClass.Name, 4, blockB1)
+
+			// High-priority job fills block b2 on Flavor B
+			highJobB2, _ := admitJobAndExpectRunning("high-b2-flavor", lqMultiFlavor.Name, highPriorityClass.Name, 4, blockB2)
+
+			// JobSet has 2 PodSets on different flavors:
+			// - PodSet 1 (rj1 on b1): can fit after preempting low-b1-flavor on Flavor A
+			// - PodSet 2 (rj2 on b2): cannot fit because high-b2-flavor on Flavor B has higher priority
+			impossibleJobSet := testingjobset.MakeJobSet("impossible-distinct-flavors", ns.Name).
+				Queue(lqMultiFlavor.Name).
+				WorkloadPriorityClass(midPriorityClass.Name).
+				ReplicatedJobs(
+					testingjobset.ReplicatedJobRequirements{
+						Name: "rj1", Image: e2e.GetAgnHostImage(), Args: e2e.BehaviorExitFast,
+						Replicas: 1, Parallelism: 2, Completions: 2,
+						NodeSelector: blockB1,
+						PodAnnotations: map[string]string{
+							kueue.PodSetRequiredTopologyAnnotation: utiltesting.DefaultBlockTopologyLevel,
+						},
+					},
+					testingjobset.ReplicatedJobRequirements{
+						Name: "rj2", Image: e2e.GetAgnHostImage(), Args: e2e.BehaviorExitFast,
+						Replicas: 1, Parallelism: 2, Completions: 2,
+						NodeSelector: blockB2,
+						PodAnnotations: map[string]string{
+							kueue.PodSetRequiredTopologyAnnotation: utiltesting.DefaultBlockTopologyLevel,
+						},
+					},
+				).
+				RequestAndLimit("rj1", extraResource, "1").
+				RequestAndLimit("rj2", extraResource, "1").
+				Obj()
+			behavioral.MustCreate(ctx, k8sClient, impossibleJobSet)
+
+			impossibleWlKey := types.NamespacedName{
+				Name:      jobset.GetWorkloadNameForJobSet(impossibleJobSet.Name, impossibleJobSet.UID),
+				Namespace: ns.Name,
+			}
+
+			ginkgo.By("verify mid-priority JobSet remains unadmitted", func() {
+				wl := &kueue.Workload{}
+				gomega.Eventually(func(g gomega.Gomega) {
+					g.Expect(k8sClient.Get(ctx, impossibleWlKey, wl)).Should(gomega.Succeed())
+					g.Expect(wl.Status.Conditions).Should(utiltesting.HaveConditionStatusFalseAndReason(kueue.WorkloadQuotaReserved, kueue.WorkloadQuotaReservedReasonWaitingForQuota))
+				}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
+				gomega.Consistently(func(g gomega.Gomega) {
+					g.Expect(k8sClient.Get(ctx, impossibleWlKey, wl)).Should(gomega.Succeed())
+					g.Expect(workload.HasQuotaReservation(wl)).Should(gomega.BeFalse())
+				}, behavioral.ConsistentDuration, behavioral.Interval).Should(gomega.Succeed())
+			})
+
+			ginkgo.By("verify low-priority Job on Flavor A was NOT preempted and high-priority Job on Flavor B remains running", func() {
+				gomega.Consistently(func(g gomega.Gomega) {
+					wl := &kueue.Workload{}
+					g.Expect(k8sClient.Get(ctx, lowB1WlKey, wl)).To(gomega.Succeed())
+					g.Expect(workload.IsAdmitted(wl)).To(gomega.BeTrue())
+					g.Expect(workloadevict.IsEvicted(wl)).To(gomega.BeFalse())
+				}, behavioral.ConsistentDuration, behavioral.Interval).Should(gomega.Succeed())
+				e2e.ExpectPodsRunningOrSucceeded(ctx, k8sClient, ns.Name, 4, client.MatchingLabels{"job-name": lowJobB1.Name})
+				e2e.ExpectPodsRunningOrSucceeded(ctx, k8sClient, ns.Name, 4, client.MatchingLabels{"job-name": highJobB2.Name})
+			})
+		})
+	})
+
 	ginkgo.When("Fair sharing is configured in a cohort", func() {
 		var (
 			cqA, cqB *kueue.ClusterQueue
@@ -394,6 +690,7 @@ var _ = ginkgo.Describe("TopologyAwareScheduling Preemption", ginkgo.Label(e2e.S
 		ginkgo.BeforeEach(func() {
 			makeFairCQ := func(name, weight string) *kueue.ClusterQueue {
 				return utiltestingapi.MakeClusterQueue(name).
+					Annotation(kueue.PreferredAssignmentPlannerAnnotation, string(kueue.KubeSchedulerDeepIntegration)).
 					Cohort("fair-cohort").
 					FairWeight(resource.MustParse(weight)).
 					ResourceGroup(
@@ -488,6 +785,78 @@ var _ = ginkgo.Describe("TopologyAwareScheduling Preemption", ginkgo.Label(e2e.S
 				}, behavioral.ConsistentDuration, behavioral.Interval).Should(gomega.Succeed())
 				e2e.ExpectPodsRunningOrSucceeded(ctx, k8sClient, ns.Name, 2, client.MatchingLabels{"job-name": aSmallJob.Name})
 				e2e.ExpectPodsRunningOrSucceeded(ctx, k8sClient, ns.Name, 4, client.MatchingLabels{"job-name": bHeroJob.Name})
+			})
+		})
+	})
+	ginkgo.When("Cohort preemption reclaims nominal quota with default fair-sharing weights", func() {
+		var (
+			cqA, cqB *kueue.ClusterQueue
+			lqA, lqB *kueue.LocalQueue
+		)
+
+		ginkgo.BeforeEach(func() {
+			makeCQ := func(name, quota string) *kueue.ClusterQueue {
+				return utiltestingapi.MakeClusterQueue(name).
+					Annotation(kueue.PreferredAssignmentPlannerAnnotation, string(kueue.KubeSchedulerDeepIntegration)).
+					Cohort("reclaim-cohort").
+					ResourceGroup(
+						*utiltestingapi.MakeFlavorQuotas("tas-flavor").
+							Resource(extraResource, quota).
+							Obj(),
+					).
+					Preemption(kueue.ClusterQueuePreemption{
+						WithinClusterQueue:  kueue.PreemptionPolicyLowerPriority,
+						ReclaimWithinCohort: kueue.PreemptionPolicyAny,
+					}).
+					Obj()
+			}
+
+			// CQ-A and CQ-B each have 4 GPUs nominal quota (8 total in cluster)
+			cqA = makeCQ("cq-reclaim-a", "4")
+			cqB = makeCQ("cq-reclaim-b", "4")
+			lqA = utiltestingapi.MakeLocalQueue("lq-reclaim-a", ns.Name).ClusterQueue(cqA.Name).Obj()
+			lqB = utiltestingapi.MakeLocalQueue("lq-reclaim-b", ns.Name).ClusterQueue(cqB.Name).Obj()
+
+			behavioral.CreateClusterQueuesAndWaitForActive(ctx, k8sClient, cqA, cqB)
+			behavioral.CreateLocalQueuesAndWaitForActive(ctx, k8sClient, lqA, lqB)
+		})
+
+		ginkgo.AfterEach(func() {
+			gomega.Expect(behavioral.DeleteAllJobsInNamespace(ctx, k8sClient, ns)).Should(gomega.Succeed())
+			gomega.Expect(behavioral.DeleteWorkloadsInNamespace(ctx, k8sClient, ns)).Should(gomega.Succeed())
+			behavioral.ExpectObjectToBeDeleted(ctx, k8sClient, lqA, true)
+			behavioral.ExpectObjectToBeDeleted(ctx, k8sClient, lqB, true)
+			behavioral.ExpectObjectToBeDeleted(ctx, k8sClient, cqA, true)
+			behavioral.ExpectObjectToBeDeleted(ctx, k8sClient, cqB, true)
+		})
+
+		ginkgo.It("Should preempt borrowing Job in CQ-B when CQ-A reclaims its nominal quota", func() {
+			_, borrowWlKey := admitJobAndExpectRunning("borrow-job-b", lqB.Name, lowPriorityClass.Name, 6, nil)
+
+			// CQ-A reclaims its nominal quota from CQ-B
+			jobA := testingjob.MakeJob("reclaim-job-a", ns.Name).
+				Queue(kueue.LocalQueueName(lqA.Name)).
+				WorkloadPriorityClass(highPriorityClass.Name).
+				Parallelism(4).
+				Completions(4).
+				RequestAndLimit(extraResource, "1").
+				TerminationGracePeriod(1).
+				Image(e2e.GetAgnHostImage(), e2e.BehaviorWaitForDeletion).
+				Obj()
+			behavioral.MustCreate(ctx, k8sClient, jobA)
+
+			wlKeyA := types.NamespacedName{
+				Name:      workloadjob.GetWorkloadNameForJob(jobA.Name, jobA.UID),
+				Namespace: ns.Name,
+			}
+
+			ginkgo.By("verify borrowing workload in CQ-B is preempted", func() {
+				behavioral.ExpectWorkloadsToBePreemptedByKeys(ctx, k8sClient, borrowWlKey)
+			})
+
+			ginkgo.By("verify reclaiming workload in CQ-A admits and runs", func() {
+				behavioral.ExpectWorkloadsToBeAdmittedByKeysWithTimeout(ctx, k8sClient, behavioral.MediumTimeout, wlKeyA)
+				e2e.ExpectPodsRunningOrSucceeded(ctx, k8sClient, ns.Name, 4, client.MatchingLabels{"job-name": jobA.Name})
 			})
 		})
 	})

@@ -34,7 +34,6 @@ import (
 
 	config "sigs.k8s.io/kueue/apis/config/v1beta2"
 	kueue "sigs.k8s.io/kueue/apis/kueue/v1beta2"
-	"sigs.k8s.io/kueue/pkg/controller/tas"
 	"sigs.k8s.io/kueue/pkg/features"
 	utiltas "sigs.k8s.io/kueue/pkg/util/tas"
 	utiltestingapi "sigs.k8s.io/kueue/pkg/util/testing/v1beta2"
@@ -45,7 +44,7 @@ import (
 )
 
 // A second-pass admission write fails with Conflict if the workload changed after the pass read it.
-var _ = ginkgo.Describe("TopologyAwareScheduling: stale second-pass admission write", ginkgo.Ordered, func() {
+var _ = ginkgo.Describe("TopologyAwareScheduling: stale second-pass admission write", func() {
 	var (
 		ns           *corev1.Namespace
 		topology     *kueue.Topology
@@ -71,17 +70,11 @@ var _ = ginkgo.Describe("TopologyAwareScheduling: stale second-pass admission wr
 			Obj()
 	}
 
-	ginkgo.BeforeAll(func() {
-		fwk.StartManager(ctx, cfg, managerSetupWithClientTransform(&config.Configuration{}, func(c client.Client) client.Client {
+	ginkgo.BeforeEach(func() {
+		fwk.StartManagerForSpec(ctx, cfg, managerSetupWithClientTransform(&config.Configuration{}, func(c client.Client) client.Client {
 			return &secondPassBumpClient{Client: c, plain: k8sClient, wlKey: &wlKey, fired: &fired}
 		}))
-	})
 
-	ginkgo.AfterAll(func() {
-		fwk.StopManager(ctx)
-	})
-
-	ginkgo.BeforeEach(func() {
 		ns = behavioral.CreateNamespaceFromPrefixWithLog(ctx, k8sClient, "tas-fence-")
 		topology = utiltestingapi.MakeDefaultOneLevelTopology("tas-single-level")
 		behavioral.MustCreate(ctx, k8sClient, topology)
@@ -146,7 +139,7 @@ var _ = ginkgo.Describe("TopologyAwareScheduling: stale second-pass admission wr
 			behavioral.SetNodeCondition(ctx, k8sClient, nodeX1, &corev1.NodeCondition{
 				Type:               corev1.NodeReady,
 				Status:             corev1.ConditionFalse,
-				LastTransitionTime: metav1.NewTime(time.Now().Add(-tas.NodeFailureDelay)),
+				LastTransitionTime: metav1.Now(),
 			})
 		})
 

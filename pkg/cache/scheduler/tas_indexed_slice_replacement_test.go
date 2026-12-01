@@ -235,7 +235,7 @@ func TestRequiredReplacementDomainIndexedSlices(t *testing.T) {
 						node.MakeNode("b-failed").Label(blockLabel, "b1").Label(rackLabel, "r2").Label(corev1.LabelHostname, "b-failed").Obj())
 				}
 				tree := newTopologyTree([]string{blockLabel, rackLabel, corev1.LabelHostname}, nodes, 0)
-				snapshot := newTASFlavorSnapshot(log, flavorInformation{TopologyName: "default"}, tree, newDefaultSimulator())
+				snapshot := newTASFlavorSnapshot(log, flavorInformation{TopologyName: "default"}, tree)
 				original := *assignment
 				original.Domains = slices.Clone(assignment.Domains)
 				if tc.domains != nil {

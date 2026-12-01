@@ -35,6 +35,7 @@ import (
 	"sigs.k8s.io/kueue/pkg/controller/jobframework"
 	"sigs.k8s.io/kueue/pkg/util/api"
 	clientutil "sigs.k8s.io/kueue/pkg/util/client"
+	utillogging "sigs.k8s.io/kueue/pkg/util/logging"
 	utilpod "sigs.k8s.io/kueue/pkg/util/pod"
 )
 
@@ -193,7 +194,7 @@ func syncLocalPodWithRemote(
 	if err == nil {
 		// Skip syncing if the local pod is terminating
 		if !localPod.DeletionTimestamp.IsZero() {
-			log.V(2).Info("Skipping sync since the local pod is terminating", "podName", localPod.Name)
+			log.V(3).Info("Skipping sync since the local pod is terminating", "pod", klog.KObj(localPod))
 			return nil
 		}
 
@@ -236,13 +237,15 @@ func syncLocalPodWithRemote(
 		ObjectMeta: api.CloneObjectMetaForCreation(&localPod.ObjectMeta),
 		Spec:       *localPod.Spec.DeepCopy(),
 	}
+	// The API server forbids ephemeralContainers on create; they are added only via the subresource.
+	remotePod.Spec.EphemeralContainers = nil
 
 	// Add prebuilt workload name and multikueue origin
 	jobframework.SetMultiKueueMeta(&remotePod, workloadName, origin)
 
 	if err = remoteClient.Create(ctx, &remotePod); err != nil {
-		log.Error(err, "Failed to create remote pod", "podName", remotePod.Name)
-		return err
+		err = fmt.Errorf("creating remote pod %s: %w", klog.KObj(&remotePod), err)
+		return utillogging.ErrorWithValues(err, "pod", klog.KObj(&remotePod))
 	}
 
 	return nil

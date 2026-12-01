@@ -166,6 +166,38 @@ func TestGate(t *testing.T) {
 	}
 }
 
+func TestGateFromTemplate(t *testing.T) {
+	basePod := testingpod.MakePod("", "")
+
+	testCases := map[string]struct {
+		pod      *corev1.Pod
+		template *corev1.PodTemplateSpec
+		wantPod  *corev1.Pod
+	}{
+		"nil template": {
+			pod:     basePod.Clone().Gate("example.com/gate").Obj(),
+			wantPod: basePod.Clone().Gate("example.com/gate").Obj(),
+		},
+		"adds the template gates and keeps the pod gates": {
+			pod: basePod.Clone().Gate("example.com/gate").Obj(),
+			template: &corev1.PodTemplateSpec{Spec: corev1.PodSpec{SchedulingGates: []corev1.PodSchedulingGate{
+				{Name: "example.com/gate"},
+				{Name: "example.com/gate2"},
+			}}},
+			wantPod: basePod.Clone().Gate("example.com/gate", "example.com/gate2").Obj(),
+		},
+	}
+
+	for desc, tc := range testCases {
+		t.Run(desc, func(t *testing.T) {
+			GateFromTemplate(tc.pod, tc.template)
+			if diff := cmp.Diff(tc.wantPod.Spec.SchedulingGates, tc.pod.Spec.SchedulingGates); diff != "" {
+				t.Errorf("Unexpected scheduling gates\ndiff=%s", diff)
+			}
+		})
+	}
+}
+
 func TestReadUIntFromLabel(t *testing.T) {
 	basePod := testingpod.MakePod("pod", "ns")
 
@@ -522,6 +554,47 @@ func TestRecordPodSchedulingGateRemovalSecondsReplicaRole(t *testing.T) {
 	}
 }
 
+func TestPodGroupNameFromMeta(t *testing.T) {
+	features.SetFeatureGateDuringTest(t, features.WorkloadIdentifierAnnotations, false)
+	cases := map[string]struct {
+		pod  *corev1.Pod
+		want string
+	}{
+		"pod without group name": {
+			pod: testingpod.MakePod("pod", "ns").Obj(),
+		},
+		"label only": {
+			pod:  testingpod.MakePod("pod", "ns").GroupNameLabel("group-1").Obj(),
+			want: "group-1",
+		},
+		"annotation only": {
+			pod:  testingpod.MakePod("pod", "ns").GroupNameAnnotation("group-2").Obj(),
+			want: "group-2",
+		},
+		"annotation takes precedence over label": {
+			pod: testingpod.MakePod("pod", "ns").
+				GroupNameLabel("group-from-label").
+				GroupNameAnnotation("group-from-annotation").Obj(),
+			want: "group-from-annotation",
+		},
+		"empty annotation falls back to label": {
+			pod: testingpod.MakePod("pod", "ns").
+				GroupNameLabel("group-from-label").
+				GroupNameAnnotation("").Obj(),
+			want: "group-from-label",
+		},
+	}
+
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			got := PodGroupNameFromMeta(tc.pod.Annotations, tc.pod.Labels)
+			if diff := cmp.Diff(tc.want, got); diff != "" {
+				t.Errorf("Unexpected group name (-want,+got):\n%s", diff)
+			}
+		})
+	}
+}
+
 func TestGetPodGroupName(t *testing.T) {
 	cases := map[string]struct {
 		featureGates map[featuregate.Feature]bool
@@ -659,7 +732,6 @@ func TestRecordPodSchedulingGateRemovalSecondsCustomLabels(t *testing.T) {
 	}
 	for name, tc := range cases {
 		t.Run(name, func(t *testing.T) {
-			features.SetFeatureGateDuringTest(t, features.CustomMetricLabels, true)
 			cl := metrics.NewCustomLabels(tc.entries)
 			t.Cleanup(func() { metrics.InitMetricVectors(nil) })
 			if tc.stored != nil {
