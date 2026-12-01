@@ -20,6 +20,7 @@ import (
 	"maps"
 	"sync"
 
+	queueafs "sigs.k8s.io/kueue/pkg/cache/queue/afs"
 	"sigs.k8s.io/kueue/pkg/metrics"
 	"sigs.k8s.io/kueue/pkg/resources"
 	"sigs.k8s.io/kueue/pkg/util/queue"
@@ -45,18 +46,18 @@ func (q *LocalQueue) customMetricLabelValues() []string {
 	return q.customLabels.LQGet(q.key)
 }
 
-func (q *LocalQueue) AdmittedUsage() resources.Resources {
+func (q *LocalQueue) AdmittedUsage() queueafs.Usage {
 	q.RLock()
 	defer q.RUnlock()
-	return q.admittedUsage.ToResources()
+	return queueafs.UsageFromFlavorQuantities(q.admittedUsage)
 }
 
 // ReservedUsage returns the usage of every Workload actively holding a quota
 // reservation.
-func (q *LocalQueue) ReservedUsage() resources.Resources {
+func (q *LocalQueue) ReservedUsage() queueafs.Usage {
 	q.RLock()
 	defer q.RUnlock()
-	return q.reservedUsage.ToResources()
+	return queueafs.UsageFromFlavorQuantities(q.reservedUsage)
 }
 
 func (q *LocalQueue) GetLabels() map[string]string {

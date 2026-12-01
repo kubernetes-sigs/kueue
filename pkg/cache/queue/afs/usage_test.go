@@ -14,25 +14,32 @@ See the License for the specific language governing permissions and
 limitations under the License.
 */
 
-package resources
+package afs
 
 import (
 	"encoding/json"
 	"maps"
 	"math"
+	"math/big"
 	"testing"
 
 	"github.com/google/go-cmp/cmp"
 	"gopkg.in/inf.v0"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
+
+	"sigs.k8s.io/kueue/pkg/resources"
 )
 
-func decimalFromNano(v int64) Decimal { return Decimal{nano: NewAmount(v)} }
+func nanoAmountOf(v int64) nanoAmount { return nanoAmount{nano: resources.NewAmount(v)} }
 
-func bigDecimal(t *testing.T, s string) Decimal {
+func bigNanoAmount(t *testing.T, s string) nanoAmount {
 	t.Helper()
-	return Decimal{nano: bigAmount(t, s)}
+	v, ok := new(big.Int).SetString(s, 10)
+	if !ok {
+		t.Fatalf("SetString(%q) failed", s)
+	}
+	return nanoAmountFromBig(v)
 }
 
 // The decay factor for a 168h half-life sampled every 5m: small enough that a
@@ -118,7 +125,7 @@ func TestMulFloatRoundDown(t *testing.T) {
 	}
 	for name, tc := range cases {
 		t.Run(name, func(t *testing.T) {
-			got := FromResourceList(tc.rl).MulFloatRoundDown(tc.f)
+			got := UsageFromResourceList(tc.rl).MulFloatRoundDown(tc.f)
 			if diff := cmp.Diff(tc.want, got.AsResourceList()); diff != "" {
 				t.Errorf("MulFloatRoundDown() (-want,+got):\n%s", diff)
 			}
@@ -140,7 +147,7 @@ func TestMulFloatRoundDownPanicsOnNonFinite(t *testing.T) {
 					t.Errorf("MulFloatRoundDown(%v) panic (-want,+got):\n%s", tc, diff)
 				}
 			}()
-			decimalFromNano(1).MulFloatRoundDown(tc)
+			nanoAmountOf(1).MulFloatRoundDown(tc)
 		})
 	}
 }
@@ -153,7 +160,7 @@ func TestMulFloatRoundDownDecaysToZero(t *testing.T) {
 	}
 	for name, tc := range cases {
 		t.Run(name, func(t *testing.T) {
-			d := decimalFromNano(2 * nanoPerUnit)
+			d := nanoAmountOf(2 * nanoPerUnit)
 			for range 200000 {
 				d = d.MulFloatRoundDown(tc)
 				if d.IsZero() {
@@ -165,17 +172,17 @@ func TestMulFloatRoundDownDecaysToZero(t *testing.T) {
 	}
 }
 
-func TestDecimalEqualAndIsZero(t *testing.T) {
+func TestNanoAmountEqualAndIsZero(t *testing.T) {
 	cases := map[string]struct {
-		a, b       Decimal
+		a, b       nanoAmount
 		wantEqual  bool
 		wantIsZero bool
 	}{
-		"zero":                        {a: Decimal{}, b: decimalFromNano(0), wantEqual: true, wantIsZero: true},
-		"different small values":      {a: decimalFromNano(1), b: decimalFromNano(2), wantEqual: false, wantIsZero: false},
-		"past int64 against small":    {a: bigDecimal(t, "18446744073709551616"), b: decimalFromNano(math.MaxInt64), wantEqual: false, wantIsZero: false},
-		"equal values past int64":     {a: bigDecimal(t, "18446744073709551616"), b: bigDecimal(t, "18446744073709551616"), wantEqual: true, wantIsZero: false},
-		"different values past int64": {a: bigDecimal(t, "18446744073709551616"), b: bigDecimal(t, "36893488147419103232"), wantEqual: false, wantIsZero: false},
+		"zero":                        {a: nanoAmount{}, b: nanoAmountOf(0), wantEqual: true, wantIsZero: true},
+		"different small values":      {a: nanoAmountOf(1), b: nanoAmountOf(2), wantEqual: false, wantIsZero: false},
+		"past int64 against small":    {a: bigNanoAmount(t, "18446744073709551616"), b: nanoAmountOf(math.MaxInt64), wantEqual: false, wantIsZero: false},
+		"equal values past int64":     {a: bigNanoAmount(t, "18446744073709551616"), b: bigNanoAmount(t, "18446744073709551616"), wantEqual: true, wantIsZero: false},
+		"different values past int64": {a: bigNanoAmount(t, "18446744073709551616"), b: bigNanoAmount(t, "36893488147419103232"), wantEqual: false, wantIsZero: false},
 	}
 	for name, tc := range cases {
 		t.Run(name, func(t *testing.T) {
@@ -190,13 +197,13 @@ func TestDecimalEqualAndIsZero(t *testing.T) {
 }
 
 // Pins the existing fair-sharing score conversion.
-func TestDecimalAsApproximateFloat64(t *testing.T) {
+func TestNanoAmountAsApproximateFloat64(t *testing.T) {
 	cases := map[string]struct {
-		in   Decimal
+		in   nanoAmount
 		want float64
 	}{
-		"decayed CPU":    {in: decimalFromNano(687527), want: 0.0006875270000000001},
-		"decayed memory": {in: bigDecimal(t, "17173963365066905508"), want: 1.7173963365066906e+10},
+		"decayed CPU":    {in: nanoAmountOf(687527), want: 0.0006875270000000001},
+		"decayed memory": {in: bigNanoAmount(t, "17173963365066905508"), want: 1.7173963365066906e+10},
 	}
 	for name, tc := range cases {
 		t.Run(name, func(t *testing.T) {
@@ -207,16 +214,16 @@ func TestDecimalAsApproximateFloat64(t *testing.T) {
 	}
 }
 
-func TestDecimalString(t *testing.T) {
+func TestNanoAmountString(t *testing.T) {
 	cases := map[string]struct {
-		in   Decimal
+		in   nanoAmount
 		want string
 	}{
-		"zero":               {in: Decimal{}, want: "0"},
-		"one base unit":      {in: decimalFromNano(1), want: "1n"},
-		"milli":              {in: decimalFromNano(1_500_000_000), want: "1500m"},
-		"negative":           {in: decimalFromNano(-2_500_000_000), want: "-2500m"},
-		"a value past int64": {in: bigDecimal(t, "18446744073709551616"), want: "18446744073709551616n"},
+		"zero":               {in: nanoAmount{}, want: "0"},
+		"one base unit":      {in: nanoAmountOf(1), want: "1n"},
+		"milli":              {in: nanoAmountOf(1_500_000_000), want: "1500m"},
+		"negative":           {in: nanoAmountOf(-2_500_000_000), want: "-2500m"},
+		"a value past int64": {in: bigNanoAmount(t, "18446744073709551616"), want: "18446744073709551616n"},
 	}
 	for name, tc := range cases {
 		t.Run(name, func(t *testing.T) {
@@ -228,20 +235,20 @@ func TestDecimalString(t *testing.T) {
 }
 
 // Restart recovery relies on lossless status serialization.
-func TestResourcesJSONRoundTrip(t *testing.T) {
+func TestUsageJSONRoundTrip(t *testing.T) {
 	cases := map[string]struct {
-		in       Decimal
+		in       nanoAmount
 		wantJSON string
 	}{
-		"100E":           {in: bigDecimal(t, "100000000000000000000000000000"), wantJSON: `"100E"`},
-		"10^21":          {in: bigDecimal(t, "1000000000000000000000000000000"), wantJSON: `"1e21"`},
-		"10^24":          {in: bigDecimal(t, "1000000000000000000000000000000000"), wantJSON: `"1e24"`},
-		"negative 10^21": {in: bigDecimal(t, "-1000000000000000000000000000000"), wantJSON: `"-1e21"`},
-		"10^21 + 1n":     {in: bigDecimal(t, "1000000000000000000000000000001"), wantJSON: `"1000000000000000000000000000001n"`},
+		"100E":           {in: bigNanoAmount(t, "100000000000000000000000000000"), wantJSON: `"100E"`},
+		"10^21":          {in: bigNanoAmount(t, "1000000000000000000000000000000"), wantJSON: `"1e21"`},
+		"10^24":          {in: bigNanoAmount(t, "1000000000000000000000000000000000"), wantJSON: `"1e24"`},
+		"negative 10^21": {in: bigNanoAmount(t, "-1000000000000000000000000000000"), wantJSON: `"-1e21"`},
+		"10^21 + 1n":     {in: bigNanoAmount(t, "1000000000000000000000000000001"), wantJSON: `"1000000000000000000000000000001n"`},
 	}
 	for name, tc := range cases {
 		t.Run(name, func(t *testing.T) {
-			raw, err := json.Marshal(Resources{corev1.ResourceMemory: tc.in}.AsResourceList())
+			raw, err := json.Marshal(Usage{corev1.ResourceMemory: tc.in}.AsResourceList())
 			if err != nil {
 				t.Fatalf("Marshal: %v", err)
 			}
@@ -252,39 +259,39 @@ func TestResourcesJSONRoundTrip(t *testing.T) {
 			if err := json.Unmarshal(raw, &rl); err != nil {
 				t.Fatalf("Unmarshal: %v", err)
 			}
-			if diff := cmp.Diff(Resources{corev1.ResourceMemory: tc.in}, FromResourceList(rl)); diff != "" {
+			if diff := cmp.Diff(Usage{corev1.ResourceMemory: tc.in}, UsageFromResourceList(rl)); diff != "" {
 				t.Errorf("read back (-want,+got):\n%s", diff)
 			}
 		})
 	}
 }
 
-func TestFromResourceListDropsDigitsPastScale(t *testing.T) {
+func TestUsageFromResourceListDropsDigitsPastScale(t *testing.T) {
 	cases := map[string]struct {
 		unscaled int64
 		scale    int32
-		want     Decimal
+		want     nanoAmount
 	}{
-		"0.000001234567 to 1234n": {unscaled: 1234567, scale: 12, want: decimalFromNano(1234)},
-		"towards zero, not down":  {unscaled: -1234567, scale: 12, want: decimalFromNano(-1234)},
-		"0.0000000005 to 0n":      {unscaled: 5, scale: 10, want: decimalFromNano(0)},
-		"already at the scale":    {unscaled: 1031291, scale: 9, want: decimalFromNano(1031291)},
+		"0.000001234567 to 1234n": {unscaled: 1234567, scale: 12, want: nanoAmountOf(1234)},
+		"towards zero, not down":  {unscaled: -1234567, scale: 12, want: nanoAmountOf(-1234)},
+		"0.0000000005 to 0n":      {unscaled: 5, scale: 10, want: nanoAmountOf(0)},
+		"already at the scale":    {unscaled: 1031291, scale: 9, want: nanoAmountOf(1031291)},
 	}
 	for name, tc := range cases {
 		t.Run(name, func(t *testing.T) {
 			q := resource.NewDecimalQuantity(*inf.NewDec(tc.unscaled, inf.Scale(tc.scale)), resource.DecimalSI)
-			got := FromResourceList(corev1.ResourceList{corev1.ResourceMemory: *q})
-			if diff := cmp.Diff(Resources{corev1.ResourceMemory: tc.want}, got); diff != "" {
-				t.Errorf("FromResourceList(%s) (-want,+got):\n%s", q.AsDec(), diff)
+			got := UsageFromResourceList(corev1.ResourceList{corev1.ResourceMemory: *q})
+			if diff := cmp.Diff(Usage{corev1.ResourceMemory: tc.want}, got); diff != "" {
+				t.Errorf("UsageFromResourceList(%s) (-want,+got):\n%s", q.AsDec(), diff)
 			}
 		})
 	}
 }
 
 // Converting a zero must not allocate based on its exponent.
-func TestFromResourceListZeroWithLargeExponent(t *testing.T) {
+func TestUsageFromResourceListZeroWithLargeExponent(t *testing.T) {
 	plainZero := corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("0")}
-	wantAllocs := testing.AllocsPerRun(1, func() { FromResourceList(plainZero) })
+	wantAllocs := testing.AllocsPerRun(1, func() { UsageFromResourceList(plainZero) })
 	cases := map[string]string{
 		"positive exponent": "0e10000000",
 		"negative zero":     "-0e10000000",
@@ -293,12 +300,12 @@ func TestFromResourceListZeroWithLargeExponent(t *testing.T) {
 	for name, tc := range cases {
 		t.Run(name, func(t *testing.T) {
 			rl := corev1.ResourceList{corev1.ResourceCPU: resource.MustParse(tc)}
-			var got Resources
-			if allocs := testing.AllocsPerRun(1, func() { got = FromResourceList(rl) }); allocs != wantAllocs {
-				t.Errorf("FromResourceList(%s) allocated %v times, want %v as for 0", tc, allocs, wantAllocs)
+			var got Usage
+			if allocs := testing.AllocsPerRun(1, func() { got = UsageFromResourceList(rl) }); allocs != wantAllocs {
+				t.Errorf("UsageFromResourceList(%s) allocated %v times, want %v as for 0", tc, allocs, wantAllocs)
 			}
-			if diff := cmp.Diff(Resources{corev1.ResourceCPU: {}}, got); diff != "" {
-				t.Errorf("FromResourceList(%s) (-want,+got):\n%s", tc, diff)
+			if diff := cmp.Diff(Usage{corev1.ResourceCPU: {}}, got); diff != "" {
+				t.Errorf("UsageFromResourceList(%s) (-want,+got):\n%s", tc, diff)
 			}
 		})
 	}
@@ -306,26 +313,26 @@ func TestFromResourceListZeroWithLargeExponent(t *testing.T) {
 
 // Only a scale-9 value past int64 reaches the path where the big.Int could be
 // shared.
-func TestFromResourceListDoesNotAlias(t *testing.T) {
+func TestUsageFromResourceListDoesNotAlias(t *testing.T) {
 	rl := corev1.ResourceList{corev1.ResourceMemory: resource.MustParse("17179869184.000000001")}
-	got := FromResourceList(rl)
+	got := UsageFromResourceList(rl)
 	q := rl[corev1.ResourceMemory]
 	q.Add(resource.MustParse("1000"))
-	if diff := cmp.Diff(Resources{corev1.ResourceMemory: bigDecimal(t, "17179869184000000001")}, got); diff != "" {
-		t.Errorf("mutating the Quantity changed the Decimal (-want,+got):\n%s", diff)
+	if diff := cmp.Diff(Usage{corev1.ResourceMemory: bigNanoAmount(t, "17179869184000000001")}, got); diff != "" {
+		t.Errorf("mutating the Quantity changed the nanoAmount (-want,+got):\n%s", diff)
 	}
 }
 
 // nil and empty must stay distinct.
-func TestResourcesConversion(t *testing.T) {
+func TestUsageConversion(t *testing.T) {
 	cases := map[string]struct {
 		rl   corev1.ResourceList
-		want Resources
+		want Usage
 	}{
 		"nil": {rl: nil, want: nil},
 		"empty": {
 			rl:   corev1.ResourceList{},
-			want: Resources{},
+			want: Usage{},
 		},
 		"several resources": {
 			rl: corev1.ResourceList{
@@ -333,17 +340,17 @@ func TestResourcesConversion(t *testing.T) {
 				corev1.ResourceMemory: resource.MustParse("16Gi"),
 				"nvidia.com/gpu":      resource.MustParse("343763n"),
 			},
-			want: Resources{
-				corev1.ResourceCPU:    decimalFromNano(500_000_000),
-				corev1.ResourceMemory: bigDecimal(t, "17179869184000000000"),
-				"nvidia.com/gpu":      decimalFromNano(343763),
+			want: Usage{
+				corev1.ResourceCPU:    nanoAmountOf(500_000_000),
+				corev1.ResourceMemory: bigNanoAmount(t, "17179869184000000000"),
+				"nvidia.com/gpu":      nanoAmountOf(343763),
 			},
 		},
 	}
 	for name, tc := range cases {
 		t.Run(name, func(t *testing.T) {
-			if diff := cmp.Diff(tc.want, FromResourceList(tc.rl)); diff != "" {
-				t.Errorf("FromResourceList() (-want,+got):\n%s", diff)
+			if diff := cmp.Diff(tc.want, UsageFromResourceList(tc.rl)); diff != "" {
+				t.Errorf("UsageFromResourceList() (-want,+got):\n%s", diff)
 			}
 			if diff := cmp.Diff(tc.rl, tc.want.AsResourceList()); diff != "" {
 				t.Errorf("AsResourceList() (-want,+got):\n%s", diff)
@@ -355,96 +362,96 @@ func TestResourcesConversion(t *testing.T) {
 	}
 }
 
-func TestResourcesFromAccountedAmounts(t *testing.T) {
+func TestUsageFromAccountedAmounts(t *testing.T) {
 	cases := map[string]struct {
-		requests Requests
-		flavors  FlavorResourceQuantities
-		want     Resources
+		requests resources.Requests
+		flavors  resources.FlavorResourceQuantities
+		want     Usage
 	}{
 		"empty": {
-			requests: NewRequests(),
+			requests: resources.NewRequests(),
 			flavors:  nil,
 			want:     nil,
 		},
 		"CPU in milli, others in whole units": {
-			requests: NewRequestsFromMap(map[corev1.ResourceName]int64{
+			requests: resources.NewRequestsFromMap(map[corev1.ResourceName]int64{
 				corev1.ResourceCPU:    1500,
 				corev1.ResourceMemory: 17179869184,
 				"nvidia.com/gpu":      2,
 			}),
-			flavors: FlavorResourceQuantities{
-				{Flavor: "default", Resource: corev1.ResourceCPU}:    NewAmount(1500),
-				{Flavor: "default", Resource: corev1.ResourceMemory}: NewAmount(17179869184),
-				{Flavor: "default", Resource: "nvidia.com/gpu"}:      NewAmount(2),
+			flavors: resources.FlavorResourceQuantities{
+				{Flavor: "default", Resource: corev1.ResourceCPU}:    resources.NewAmount(1500),
+				{Flavor: "default", Resource: corev1.ResourceMemory}: resources.NewAmount(17179869184),
+				{Flavor: "default", Resource: "nvidia.com/gpu"}:      resources.NewAmount(2),
 			},
-			want: Resources{
-				corev1.ResourceCPU:    decimalFromNano(1_500_000_000),
-				corev1.ResourceMemory: bigDecimal(t, "17179869184000000000"),
-				"nvidia.com/gpu":      decimalFromNano(2_000_000_000),
+			want: Usage{
+				corev1.ResourceCPU:    nanoAmountOf(1_500_000_000),
+				corev1.ResourceMemory: bigNanoAmount(t, "17179869184000000000"),
+				"nvidia.com/gpu":      nanoAmountOf(2_000_000_000),
 			},
 		},
 		"flavors of one resource are summed": {
-			requests: NewRequestsFromMap(map[corev1.ResourceName]int64{corev1.ResourceCPU: 1500}),
-			flavors: FlavorResourceQuantities{
-				{Flavor: "on-demand", Resource: corev1.ResourceCPU}: NewAmount(1000),
-				{Flavor: "spot", Resource: corev1.ResourceCPU}:      NewAmount(500),
+			requests: resources.NewRequestsFromMap(map[corev1.ResourceName]int64{corev1.ResourceCPU: 1500}),
+			flavors: resources.FlavorResourceQuantities{
+				{Flavor: "on-demand", Resource: corev1.ResourceCPU}: resources.NewAmount(1000),
+				{Flavor: "spot", Resource: corev1.ResourceCPU}:      resources.NewAmount(500),
 			},
-			want: Resources{corev1.ResourceCPU: decimalFromNano(1_500_000_000)},
+			want: Usage{corev1.ResourceCPU: nanoAmountOf(1_500_000_000)},
 		},
 		"a total past int64 is not capped": {
-			requests: func() Requests {
-				r := NewRequestsFromMap(map[corev1.ResourceName]int64{"example.com/units": math.MaxInt64})
-				r.Add(NewRequestsFromMap(map[corev1.ResourceName]int64{"example.com/units": 1}))
+			requests: func() resources.Requests {
+				r := resources.NewRequestsFromMap(map[corev1.ResourceName]int64{"example.com/units": math.MaxInt64})
+				r.Add(resources.NewRequestsFromMap(map[corev1.ResourceName]int64{"example.com/units": 1}))
 				return r
 			}(),
-			flavors: FlavorResourceQuantities{
-				{Flavor: "on-demand", Resource: "example.com/units"}: NewAmount(math.MaxInt64),
-				{Flavor: "spot", Resource: "example.com/units"}:      NewAmount(1),
+			flavors: resources.FlavorResourceQuantities{
+				{Flavor: "on-demand", Resource: "example.com/units"}: resources.NewAmount(math.MaxInt64),
+				{Flavor: "spot", Resource: "example.com/units"}:      resources.NewAmount(1),
 			},
-			want: Resources{"example.com/units": bigDecimal(t, "9223372036854775808000000000")},
+			want: Usage{"example.com/units": bigNanoAmount(t, "9223372036854775808000000000")},
 		},
 	}
 	for name, tc := range cases {
 		t.Run(name, func(t *testing.T) {
-			if diff := cmp.Diff(tc.want, ResourcesFromRequests(tc.requests)); diff != "" {
-				t.Errorf("ResourcesFromRequests() (-want,+got):\n%s", diff)
+			if diff := cmp.Diff(tc.want, UsageFromRequests(tc.requests)); diff != "" {
+				t.Errorf("UsageFromRequests() (-want,+got):\n%s", diff)
 			}
-			if diff := cmp.Diff(tc.want, tc.flavors.ToResources()); diff != "" {
-				t.Errorf("ToResources() (-want,+got):\n%s", diff)
+			if diff := cmp.Diff(tc.want, UsageFromFlavorQuantities(tc.flavors)); diff != "" {
+				t.Errorf("UsageFromFlavorQuantities() (-want,+got):\n%s", diff)
 			}
 		})
 	}
 }
 
 // The ledger shares these maps with readers.
-func TestResourcesAddAndSub(t *testing.T) {
+func TestUsageAddAndSub(t *testing.T) {
 	cases := map[string]struct {
-		a, b    Resources
-		wantAdd Resources
-		wantSub Resources
+		a, b    Usage
+		wantAdd Usage
+		wantSub Usage
 	}{
 		"nil and nil": {
 			a: nil, b: nil,
 			wantAdd: nil,
-			wantSub: Resources{},
+			wantSub: Usage{},
 		},
 		"nil and some": {
-			a: nil, b: Resources{corev1.ResourceCPU: decimalFromNano(3)},
-			wantAdd: Resources{corev1.ResourceCPU: decimalFromNano(3)},
-			wantSub: Resources{corev1.ResourceCPU: decimalFromNano(-3)},
+			a: nil, b: Usage{corev1.ResourceCPU: nanoAmountOf(3)},
+			wantAdd: Usage{corev1.ResourceCPU: nanoAmountOf(3)},
+			wantSub: Usage{corev1.ResourceCPU: nanoAmountOf(-3)},
 		},
 		"overlapping and disjoint resources": {
-			a: Resources{corev1.ResourceCPU: decimalFromNano(5), corev1.ResourceMemory: decimalFromNano(7)},
-			b: Resources{corev1.ResourceCPU: decimalFromNano(5), "nvidia.com/gpu": decimalFromNano(1)},
-			wantAdd: Resources{
-				corev1.ResourceCPU:    decimalFromNano(10),
-				corev1.ResourceMemory: decimalFromNano(7),
-				"nvidia.com/gpu":      decimalFromNano(1),
+			a: Usage{corev1.ResourceCPU: nanoAmountOf(5), corev1.ResourceMemory: nanoAmountOf(7)},
+			b: Usage{corev1.ResourceCPU: nanoAmountOf(5), "nvidia.com/gpu": nanoAmountOf(1)},
+			wantAdd: Usage{
+				corev1.ResourceCPU:    nanoAmountOf(10),
+				corev1.ResourceMemory: nanoAmountOf(7),
+				"nvidia.com/gpu":      nanoAmountOf(1),
 			},
-			wantSub: Resources{
-				corev1.ResourceCPU:    decimalFromNano(0),
-				corev1.ResourceMemory: decimalFromNano(7),
-				"nvidia.com/gpu":      decimalFromNano(-1),
+			wantSub: Usage{
+				corev1.ResourceCPU:    nanoAmountOf(0),
+				corev1.ResourceMemory: nanoAmountOf(7),
+				"nvidia.com/gpu":      nanoAmountOf(-1),
 			},
 		},
 	}
