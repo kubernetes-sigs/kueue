@@ -281,8 +281,11 @@ that tie on every key up to and including priority:
 So within-budget candidates are preferred within a priority level, and a lower
 priority level is always used up before a higher one, as today.
 
-`fillBackWorkloads` tries to put back over-budget victims before within-budget
-ones, so that a victim exceeding a PDB is kept only if it is needed.
+`fillBackWorkloads` is unchanged. It tries to put victims back in the reverse
+of the order in which they were chosen, and within a run the over-budget
+victims are chosen after the within-budget ones. So it tries over-budget
+victims first within each priority level, and a victim exceeding a PDB is kept
+only if it is needed.
 
 After fill-back, the scheduler recomputes PDB usage from the final set of
 victims only: starting again from each PDB's initial budget, it counts
