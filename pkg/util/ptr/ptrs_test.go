@@ -34,6 +34,10 @@ func TestValEquals(t *testing.T) {
 			got:  ValEquals[int](nil, 7),
 			want: false,
 		},
+		"nil int pointer against zero": {
+			got:  ValEquals[int](nil, 0),
+			want: false,
+		},
 		"int equal": {
 			got:  ValEquals(&intVal, 7),
 			want: true,
@@ -46,12 +50,24 @@ func TestValEquals(t *testing.T) {
 			got:  ValEquals[string](nil, "kueue"),
 			want: false,
 		},
+		"nil string pointer against zero": {
+			got:  ValEquals[string](nil, ""),
+			want: false,
+		},
 		"string equal": {
 			got:  ValEquals(&strVal, "kueue"),
 			want: true,
 		},
 		"string not equal": {
 			got:  ValEquals(&strVal, otherStr),
+			want: false,
+		},
+		"nil bool pointer": {
+			got:  ValEquals[bool](nil, true),
+			want: false,
+		},
+		"nil bool pointer against zero": {
+			got:  ValEquals[bool](nil, false),
 			want: false,
 		},
 		"bool equal true": {
