@@ -135,6 +135,7 @@ class InstallTest(unittest.TestCase):
             "bad gateway": HTTPError("url", 502, "bad gateway", {}, None),
             "unavailable": HTTPError("url", 503, "unavailable", {}, None),
             "gateway timeout": HTTPError("url", 504, "gateway timeout", {}, None),
+            "expired signed link": HTTPError("url", 618, "jwt:expired", {}, None),
             "connection failure": URLError("connection failed"),
             "timeout": TimeoutError("timed out"),
             "incomplete response": installer.HTTPException("incomplete response"),
