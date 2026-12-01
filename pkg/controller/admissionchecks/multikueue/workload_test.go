@@ -2633,7 +2633,7 @@ func TestWlReconcile(t *testing.T) {
 					Obj(),
 			},
 			// Local workload is unchanged: still Retry, not finished. The re-reconcile
-			// must not fall through to workloadfinish.Finish.
+			// must not fall through to workload.Finish.
 			wantManagersWorkloads: []kueue.Workload{
 				*baseWorkloadBuilder.Clone().
 					AdmissionCheck(kueue.AdmissionCheckState{
