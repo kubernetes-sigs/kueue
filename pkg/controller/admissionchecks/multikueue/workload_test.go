@@ -7114,6 +7114,13 @@ func TestSyncToSingleClusterWithRejectedPartialScaleUp(t *testing.T) {
 			},
 			wantErr: cmpopts.AnyError,
 		},
+		"floor denial followed by a metadata denial is returned": {
+			createErr: func(*kueue.Workload) error {
+				annotationErr := field.Forbidden(field.NewPath("metadata", "annotations").Key("example"), "invalid annotation")
+				return webhookDenial(field.ErrorList{floorErr, annotationErr}.ToAggregate().Error())
+			},
+			wantErr: cmpopts.AnyError,
+		},
 		"forbidden create for another reason is returned": {
 			createErr: func(wl *kueue.Workload) error {
 				return apierrors.NewForbidden(kueue.Resource("workloads"), wl.Name, errors.New("exceeded quota"))

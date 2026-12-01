@@ -1310,8 +1310,7 @@ func remoteDroppedPartialScaleUp(local, remote *kueue.Workload) bool {
 }
 
 var (
-	webhookDenialPrefix  = regexp.MustCompile(`^admission webhook "[^"]*" denied the request: `)
-	partialScaleUpCause  = regexp.MustCompile(`^spec\.podSets\[\d+\]\.partialScaleUp: Forbidden: `)
+	partialScaleUpCause  = regexp.MustCompile(`^spec\.podSets\[\d+\]\.partialScaleUp: Forbidden: requires an elastic Workload and the partial replica scale-up feature gate$`)
 	immutablePodSetCause = regexp.MustCompile(`^spec\.podSets(\[\d+\]|\.\d+): Invalid value: .*: field is immutable$`)
 )
 
@@ -1324,12 +1323,11 @@ func partialScaleUpDenied(err error, allowImmutable bool) bool {
 	if !apierrors.IsForbidden(err) || !errors.As(err, &statusErr) {
 		return false
 	}
-	msg := statusErr.ErrStatus.Message
-	prefix := webhookDenialPrefix.FindString(msg)
-	if prefix == "" {
+	causes, ok := strings.CutPrefix(statusErr.ErrStatus.Message, `admission webhook "vworkload.kb.io" denied the request: `)
+	if !ok {
 		return false
 	}
-	causes := strings.TrimSuffix(strings.TrimPrefix(msg[len(prefix):], "["), "]")
+	causes = strings.TrimSuffix(strings.TrimPrefix(causes, "["), "]")
 	found := false
 	for i, cause := range strings.Split(causes, ", spec.") {
 		if i > 0 {
