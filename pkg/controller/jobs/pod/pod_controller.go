@@ -69,7 +69,6 @@ import (
 	"sigs.k8s.io/kueue/pkg/util/roletracker"
 	utilslices "sigs.k8s.io/kueue/pkg/util/slices"
 	"sigs.k8s.io/kueue/pkg/workload"
-	workloadfinish "sigs.k8s.io/kueue/pkg/workload/finish"
 )
 
 const (
@@ -1774,7 +1773,7 @@ func (p *Pod) countAbsentPods(ps kueue.PodSet, activePods int) int {
 }
 
 func (p *Pod) equivalentToWorkload(wl *kueue.Workload, jobPodSets []kueue.PodSet) bool {
-	workloadFinished := workloadfinish.IsFinished(wl)
+	workloadFinished := workload.IsFinished(wl)
 
 	if wl.GetName() != p.workloadName() {
 		return false

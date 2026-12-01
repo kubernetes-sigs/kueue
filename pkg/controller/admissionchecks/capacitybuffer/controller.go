@@ -56,7 +56,6 @@ import (
 	"sigs.k8s.io/kueue/pkg/util/slices"
 	"sigs.k8s.io/kueue/pkg/workload"
 	workloadevict "sigs.k8s.io/kueue/pkg/workload/evict"
-	workloadfinish "sigs.k8s.io/kueue/pkg/workload/finish"
 	workloadpatching "sigs.k8s.io/kueue/pkg/workload/patching"
 	"sigs.k8s.io/kueue/pkg/workloadslicing"
 )
@@ -147,7 +146,7 @@ func (c *Controller) Reconcile(ctx context.Context, req reconcile.Request) (reco
 
 	// The autoscaler keeps capacity for a CapacityBuffer until it is deleted, so
 	// drop the buffers once the workload stops waiting for admission.
-	if workloadfinish.IsFinished(wl) || workloadevict.IsEvicted(wl) || !workload.HasQuotaReservation(wl) {
+	if workload.IsFinished(wl) || workloadevict.IsEvicted(wl) || !workload.HasQuotaReservation(wl) {
 		return reconcile.Result{}, c.deleteCapacityBuffers(ctx, buffers)
 	}
 

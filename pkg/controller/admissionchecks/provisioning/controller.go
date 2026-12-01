@@ -63,7 +63,6 @@ import (
 	"sigs.k8s.io/kueue/pkg/workload"
 	"sigs.k8s.io/kueue/pkg/workload/concurrentadmission"
 	workloadevict "sigs.k8s.io/kueue/pkg/workload/evict"
-	workloadfinish "sigs.k8s.io/kueue/pkg/workload/finish"
 	workloadpatching "sigs.k8s.io/kueue/pkg/workload/patching"
 	"sigs.k8s.io/kueue/pkg/workloadslicing"
 )
@@ -143,7 +142,7 @@ func (c *Controller) Reconcile(ctx context.Context, req reconcile.Request) (reco
 	log := ctrl.LoggerFrom(ctx)
 	log.V(3).Info("Reconcile Workload")
 
-	isFinished := workloadfinish.IsFinished(wl)
+	isFinished := workload.IsFinished(wl)
 	isEvicted := workloadevict.IsEvicted(wl)
 	if !workload.HasQuotaReservation(wl) && !isFinished && !isEvicted {
 		return reconcile.Result{}, nil
@@ -869,7 +868,7 @@ func (c *Controller) syncCheckStateFromPR(
 	case isFailed(pr):
 		return c.retryOrReject(log, wl, checkState, prc, pr, autoscaling.Failed, "Retrying after failure")
 	case isCapacityRevoked(pr):
-		if !workload.IsActive(wl) || workloadfinish.IsFinished(wl) {
+		if !workload.IsActive(wl) || workload.IsFinished(wl) {
 			return false
 		}
 		// We mark the admission check as rejected to trigger workload deactivation.

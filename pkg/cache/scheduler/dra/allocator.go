@@ -48,7 +48,6 @@ import (
 	utiltas "sigs.k8s.io/kueue/pkg/util/tas"
 	"sigs.k8s.io/kueue/pkg/workload"
 	"sigs.k8s.io/kueue/pkg/workload/evict"
-	"sigs.k8s.io/kueue/pkg/workload/finish"
 )
 
 // CELCache holds the compiled device selectors, keyed by the expression, so one survives
@@ -436,7 +435,7 @@ func (c *Checker) podsGone(ctx context.Context, namespace string, pods []resourc
 // on their assigned nodes. Bound Pods hold theirs through allocated claims, and the
 // Pods of an evicted Workload are going away.
 func (c *Checker) addPromises(ctx context.Context, devices *snapshotDevices, wl *kueue.Workload) error {
-	if wl == nil || wl.Status.Admission == nil || finish.IsFinished(wl) || evict.IsEvicted(wl) {
+	if wl == nil || wl.Status.Admission == nil || workload.IsFinished(wl) || evict.IsEvicted(wl) {
 		return nil
 	}
 	wlKey := workload.Key(wl)
