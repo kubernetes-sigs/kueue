@@ -90,6 +90,7 @@ func TestPreemptionEvaluatorPreemptionLimits(t *testing.T) {
 		// findCandidatesTwice checks the candidates of a second FindCandidates call
 		// of the same evaluator, rather than those of the first one.
 		findCandidatesTwice bool
+		wantError           error
 		want                map[string]policy.ConsumedLimits
 	}{
 		"matching limits are consumed": {
@@ -187,6 +188,7 @@ func TestPreemptionEvaluatorPreemptionLimits(t *testing.T) {
 		},
 		"no candidates are yielded without a snapshot of the PreemptionLimits": {
 			noSnapshot:       true,
+			wantError:        errLimitsSnapshotUnavailable,
 			preemptionLimits: []kueuealpha.PreemptionLimit{*globalLimit.Clone().Limit(10).Obj()},
 			admitted: []kueue.Workload{
 				*unitWl.Clone().Name("a1").SimpleReserveQuota("a", "default", now).Obj(),
@@ -194,6 +196,7 @@ func TestPreemptionEvaluatorPreemptionLimits(t *testing.T) {
 			want: map[string]policy.ConsumedLimits{},
 		},
 		"no candidates are yielded when a PreemptionLimit has an invalid selector": {
+			wantError: cmpopts.AnyError,
 			preemptionLimits: []kueuealpha.PreemptionLimit{
 				*utiltestingalpha.MakePreemptionLimit("invalid", kueuealpha.GlobalLimitAggregation).UID("invalid-uid").Limit(10).WindowSeconds(windowSeconds).
 					PreemptorClusterQueueSelector(&metav1.LabelSelector{
@@ -244,7 +247,13 @@ func TestPreemptionEvaluatorPreemptionLimits(t *testing.T) {
 			}
 			preemptor := workload.NewInfo(log, unitWl.Clone().Name("a_incoming").Obj())
 			preemptor.ClusterQueue = "a"
-			evaluator := NewEvaluatorForPreemptionConfig(ctx, log, testingclock.NewFakeClock(now), cl, preemptionLimits, preemptionExpectations, preemptionConfig.Name, preemptor, candidatesByName)
+			evaluator, err := NewEvaluatorForPreemptionConfig(
+				ctx, log, testingclock.NewFakeClock(now), cl, preemptionLimits, preemptionExpectations,
+				preemptionConfig.Name, preemptor, candidatesByName,
+			)
+			if diff := cmp.Diff(tc.wantError, err, cmpopts.EquateErrors()); diff != "" {
+				t.Fatalf("constructor error (-want,+got):\n%s", diff)
+			}
 
 			// When
 			calls := 1
@@ -499,7 +508,11 @@ func TestPreemptionEvaluatorPreemptionLimitsRetryAt(t *testing.T) {
 			if tc.config != nil {
 				preemptor := workload.NewInfo(log, unitWl.Clone().Name("a_incoming").Obj())
 				preemptor.ClusterQueue = "a"
-				evaluator = NewEvaluatorForPreemptionConfig(ctx, log, testingclock.NewFakeClock(now), cl, limitsSnapshot, preemptexpectations.New(), tc.config.Name, preemptor, candidatesByName)
+				var err error
+				evaluator, err = NewEvaluatorForPreemptionConfig(ctx, log, testingclock.NewFakeClock(now), cl, limitsSnapshot, preemptexpectations.New(), tc.config.Name, preemptor, candidatesByName)
+				if err != nil {
+					t.Fatalf("initializing evaluator: %v", err)
+				}
 			}
 
 			frsPerCall := tc.frsPerCall

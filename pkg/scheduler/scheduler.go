@@ -329,7 +329,7 @@ func (e *entry) markAssumed() {
 
 // recordAssignment stores a flavor assignment, its preemption targets, and
 // retains the earliest retry timestamp across in-cycle recomputations,
-// appending any blocking PreemptionLimit to inadmissibleMsg.
+// appending preemption diagnostics to inadmissibleMsg.
 // FlavorScanState aliases the stored assignment's FlavorScanState so it
 // tracks any later mutation.
 func (e *entry) recordAssignment(r assignmentResult) {
@@ -337,6 +337,12 @@ func (e *entry) recordAssignment(r assignmentResult) {
 	e.preemptionTargets = r.targets
 	e.retryAt = cmputil.EarliestTime(e.retryAt, r.retryAt)
 	e.inadmissibleMsg = appendBlockingLimitMessage(e.assignment.Message(), r.blockingLimit)
+	if r.preemptionError != nil {
+		if e.inadmissibleMsg != "" {
+			e.inadmissibleMsg += "; "
+		}
+		e.inadmissibleMsg += fmt.Sprintf("configurable preemption initialization failed: %v. Contact your cluster administrator", r.preemptionError)
+	}
 	e.FlavorScanState = &e.assignment.FlavorScanState
 }
 
@@ -1879,6 +1885,8 @@ type assignmentResult struct {
 	// blockingLimit is the PreemptionLimit which blocked preemption candidates
 	// during the computation. It is set only when the workload cannot fit.
 	blockingLimit *policy.BlockingPreemptionLimit
+	// preemptionError is reported only when no assignment plan can fit.
+	preemptionError error
 }
 
 // getAssignments computes the assignment of the workload, and adds what the
@@ -1892,6 +1900,7 @@ func (s *Scheduler) getAssignments(ctx context.Context, log logr.Logger, wl *wor
 	// during TAS overlap re-evaluation.
 	result := assignmentResult{retryAt: s.preemptor.TakeRetryAt()}
 	blockingLimit := s.preemptor.TakeBlockingLimit()
+	preemptionError := s.preemptor.TakeInitializationError()
 	if err != nil {
 		return result, err
 	}
@@ -1900,6 +1909,7 @@ func (s *Scheduler) getAssignments(ctx context.Context, log logr.Logger, wl *wor
 	// explains nothing, so report it only when the workload cannot fit.
 	if !plan.CanFit() {
 		result.blockingLimit = blockingLimit
+		result.preemptionError = preemptionError
 	}
 	return result, nil
 }

@@ -43,7 +43,7 @@ import (
 	"sigs.k8s.io/kueue/pkg/workload"
 )
 
-func TestGetAssignmentsPreemptionLimits(t *testing.T) {
+func TestGetAssignmentsPreemptionDiagnostics(t *testing.T) {
 	now := time.Date(2026, time.January, 1, 0, 0, 0, 0, time.UTC)
 	rfOnDemand := utiltestingapi.MakeResourceFlavor("on-demand").Obj()
 	rfSpot := utiltestingapi.MakeResourceFlavor("spot").Obj()
@@ -67,10 +67,23 @@ func TestGetAssignmentsPreemptionLimits(t *testing.T) {
 		Obj()
 
 	cases := map[string]struct {
+		omitConfig   bool
+		wantError    error
+		wantMessage  string
 		spotQuota    string
 		wantRetryAt  *time.Time
 		wantBlocking *policy.BlockingPreemptionLimit
 	}{
+		"missing config is reported when no flavor fits": {
+			omitConfig:  true,
+			spotQuota:   "0",
+			wantError:   cmpopts.AnyError,
+			wantMessage: "couldn't assign flavors to pod set main: insufficient quota for cpu in flavor spot, previously considered podsets requests (0) + current podset request (1) > maximum capacity (0), insufficient unused quota for cpu in flavor on-demand, 1 more needed; configurable preemption initialization failed: cannot read PreemptionConfig \"limits-cfg\": preemptionconfigs.kueue.x-k8s.io \"limits-cfg\" not found. Contact your cluster administrator",
+		},
+		"missing config is not reported when fallback flavor fits": {
+			omitConfig: true,
+			spotQuota:  "1",
+		},
 		"returns retryAt and blockingLimit when all flavors are blocked by expiring limit": {
 			spotQuota:   "0",
 			wantRetryAt: new(now.Add(10 * time.Second)),
@@ -106,6 +119,12 @@ func TestGetAssignmentsPreemptionLimits(t *testing.T) {
 				rfOnDemand, rfSpot, cq, lq, preemptionCfg, preemptionLimit, limitExhaustedVictim, incoming,
 			).Build()
 
+			if tc.omitConfig {
+				if err := cl.Delete(ctx, preemptionCfg); err != nil {
+					t.Fatalf("deleting config: %v", err)
+				}
+			}
+
 			cqCache := schdcache.New(cl)
 			cqCache.AddOrUpdateResourceFlavor(log, rfOnDemand)
 			cqCache.AddOrUpdateResourceFlavor(log, rfSpot)
@@ -138,6 +157,36 @@ func TestGetAssignmentsPreemptionLimits(t *testing.T) {
 			if err != nil {
 				t.Fatalf("getAssignments() unexpected error: %v", err)
 			}
+			if diff := cmp.Diff(tc.wantError, result.preemptionError, cmpopts.EquateErrors()); diff != "" {
+				t.Errorf("preemption error (-want,+got):\n%s", diff)
+			}
+			if leaked := sched.preemptor.TakeInitializationError(); leaked != nil {
+				t.Errorf("initialization error leaked across assignments: %v", leaked)
+			}
+			if tc.omitConfig {
+				e := entry{}
+				e.recordAssignment(result)
+				if diff := cmp.Diff(tc.wantMessage, e.inadmissibleMsg); diff != "" {
+					t.Errorf("assignment message (-want,+got):\n%s", diff)
+				}
+				// Restore an empty config: the workload may still wait for quota,
+				// but the previous initialization error must disappear.
+				if err := cl.Create(ctx, utiltestingalpha.MakePreemptionConfig("limits-cfg").Obj()); err != nil {
+					t.Fatalf("restoring config: %v", err)
+				}
+				recovered, err := sched.getAssignments(ctx, log, wlInfo, snap)
+				if err != nil {
+					t.Fatalf("getAssignments after recovery: %v", err)
+				}
+				if recovered.preemptionError != nil {
+					t.Errorf("initialization error after recovery: %v", recovered.preemptionError)
+				}
+				e.recordAssignment(recovered)
+				if diff := cmp.Diff(recovered.assignment.Message(), e.inadmissibleMsg); diff != "" {
+					t.Errorf("message after recovery (-want,+got):\n%s", diff)
+				}
+			}
+
 			if diff := cmp.Diff(tc.wantRetryAt, result.retryAt); diff != "" {
 				t.Errorf("getAssignments retryAt (-want,+got):\n%s", diff)
 			}
@@ -179,7 +228,44 @@ func TestSchedulePreemptionLimits(t *testing.T) {
 	vODConsumed := policy.ConsumedLimits{"per-workload": policy.NewConsumedLimit(perWorkloadLimit, "default/v-od")}
 	vSpotConsumed := policy.ConsumedLimits{"per-workload": policy.NewConsumedLimit(perWorkloadLimit, "default/v-spot")}
 
+	missingConfigMessage := "couldn't assign flavors to pod set main: insufficient unused quota for cpu in flavor default, 1 more needed; configurable preemption initialization failed: cannot read PreemptionConfig \"missing\": preemptionconfigs.kueue.x-k8s.io \"missing\" not found. Contact your cluster administrator"
+	missingConfigIncoming := utiltestingapi.MakeWorkload("incoming", "default").Queue("missing-lq").Request(corev1.ResourceCPU, "1")
+	missingConfigVictim := utiltestingapi.MakeWorkload("victim", "default").Request(corev1.ResourceCPU, "1").SimpleReserveQuota("missing-cq", "default", now)
+
 	cases := map[string]scheduleTestCase{
+		"missing PreemptionConfig is reported in the condition and event": {
+			additionalClusterQueues: []kueue.ClusterQueue{
+				*utiltestingapi.MakeClusterQueue("missing-cq").
+					Annotation(kueuealpha.PreemptionConfigNameAnnotation, "missing").
+					ResourceGroup(*utiltestingapi.MakeFlavorQuotas("default").Resource(corev1.ResourceCPU, "1").Obj()).Obj(),
+			},
+			additionalLocalQueues: []kueue.LocalQueue{
+				*utiltestingapi.MakeLocalQueue("missing-lq", "default").ClusterQueue("missing-cq").Obj(),
+			},
+			workloads: []kueue.Workload{*missingConfigIncoming.Obj(), *missingConfigVictim.Obj()},
+			wantWorkloads: []kueue.Workload{
+				*missingConfigIncoming.Clone().
+					Condition(metav1.Condition{
+						Type: kueue.WorkloadQuotaReserved, Status: metav1.ConditionFalse,
+						Reason:  kueue.WorkloadQuotaReservedReasonWaitingForQuota,
+						Message: missingConfigMessage, LastTransitionTime: metav1.NewTime(now),
+					}).
+					Condition(metav1.Condition{
+						Type: kueue.WorkloadAdmitted, Status: metav1.ConditionFalse,
+						Reason:  kueue.WorkloadAdmittedReasonNoReservation,
+						Message: "The workload has no reservation", LastTransitionTime: metav1.NewTime(now),
+					}).
+					ResourceRequests(kueue.PodSetRequest{Name: kueue.DefaultPodSetName, Resources: corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("1")}}).Obj(),
+				*missingConfigVictim.Obj(),
+			},
+			wantAssignments:      map[workload.Reference]kueue.Admission{"default/victim": *missingConfigVictim.Obj().Status.Admission},
+			wantInadmissibleLeft: map[kueue.ClusterQueueReference][]workload.Reference{"missing-cq": {"default/incoming"}},
+			wantEvents: []utiltesting.EventRecord{{
+				Key:       client.ObjectKey{Namespace: "default", Name: "incoming"},
+				Reason:    kueue.WorkloadQuotaReservedReasonWaitingForQuota,
+				EventType: corev1.EventTypeWarning, Message: missingConfigMessage,
+			}},
+		},
 		"PreemptionLimits are ignored when ConfigurablePreemptionLimits feature gate is disabled": {
 			featureGates: map[featuregate.Feature]bool{
 				features.ConfigurablePreemptionLimits: false,
