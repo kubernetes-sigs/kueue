@@ -56,7 +56,7 @@ needing ClusterQueues, respecting borrowing and lending limits, multi-level
 hierarchy and preferences of cohorts to distribute unused resources 
 internally.
 
-Setting `fairSharing.preemptionStrategies` to `[ReclaimOnly]` keeps admission ordered by share and limits Fair Sharing preemption across ClusterQueues to reclaim of nominal quota.
+Setting `fairSharing.preemptionStrategies` to `[ReclaimOnly]`, an Alpha feature behind the `FairSharingReclaimOnly` feature gate, keeps admission ordered by share and limits Fair Sharing preemption across ClusterQueues to reclaim of nominal quota.
 Configurable Preemptions can still select additional targets.
 
 ## Motivation
@@ -455,7 +455,8 @@ lending/borrowing limits on the way.
 #### API
 
 `ReclaimOnly` is a value of the existing `fairSharing.preemptionStrategies` list in `config.kueue.x-k8s.io/v1beta2`.
-It is not a new field and it has no feature gate.
+It is not a new field. Accepting the value is an Alpha feature behind the `FairSharingReclaimOnly` feature gate, which is disabled by default.
+While the gate is disabled, configuration validation rejects `ReclaimOnly`.
 
 ```go
 type PreemptionStrategy string
@@ -528,10 +529,11 @@ Kueue reports the field as unsupported and does not start.
 Removing `fairSharing` from the configuration turns Fair Sharing off, including `ReclaimOnly`.
 Kueue reads the configuration at startup, so a change applies when kueue-controller-manager restarts.
 
-`ReclaimOnly` has no feature gate.
-A version that does not accept the value treats `["ReclaimOnly"]` as an unsupported `preemptionStrategies` list.
-`config.Validate` then fails and kueue-controller-manager exits without starting.
-Remove `ReclaimOnly` from the configuration, or replace the list with one of the share-based lists above, before rolling back to such a version.
+The `FairSharingReclaimOnly` feature gate (Alpha since v0.22, disabled by default) controls whether `["ReclaimOnly"]` is accepted.
+With the gate disabled, or in a version that does not accept the value, `["ReclaimOnly"]` is rejected: `config.Validate` fails and kueue-controller-manager exits without starting.
+Remove `ReclaimOnly` from the configuration, or replace the list with one of the share-based lists above, before disabling the gate or rolling back to such a version.
+The gate only affects configuration validation, so enabling or disabling it needs a restart of kueue-controller-manager, like any configuration change.
+The strategy is Alpha because it may be deprecated once Configurable Preemptions covers Fair Sharing.
 
 #### Handling
 
@@ -649,7 +651,7 @@ This is a very complex feature so there will be lots of unit, integration and e2
 
 ##### Unit tests
 
-* Configuration validation accepts `["ReclaimOnly"]`.
+* Configuration validation accepts `["ReclaimOnly"]` when the `FairSharingReclaimOnly` feature gate is enabled, and rejects it when the gate is disabled.
 * Configuration validation rejects an empty list, a reversed share-strategy list, and every list that mixes `ReclaimOnly` with a share strategy.
 * A preemptor that would borrow does not preempt another ClusterQueue, even when that ClusterQueue has a higher share.
 * A preemptor that stays within nominal quota reclaims one workload from a borrowing ClusterQueue, with reason `InCohortReclamation`.
@@ -704,14 +706,14 @@ metrics
 
 #### ReclaimOnly
 
-`ReclaimOnly` is targeted for v0.21 at Beta, the same stage as Fair Sharing (Beta since v0.8).
-It has no separate feature gate.
+`ReclaimOnly` is introduced as Alpha in v0.22 behind the `FairSharingReclaimOnly` feature gate, which is disabled by default.
+It is Alpha because it may be deprecated in the future, once Configurable Preemptions (KEP-13396) supports Fair Sharing and covers this use case.
 The value is an accepted `preemptionStrategies` list on the existing Fair Sharing configuration.
 
-A release that includes `ReclaimOnly` accepts `["ReclaimOnly"]` whenever `fairSharing` is set.
-Until a release accepts that list, validation rejects it and kueue-controller-manager does not start if the value is configured.
+A release that includes `ReclaimOnly` accepts `["ReclaimOnly"]` when `fairSharing` is set and the feature gate is enabled.
+Until then, validation rejects it and kueue-controller-manager does not start if the value is configured.
 
-It is ready for general use when:
+It is ready to use as Alpha when:
 
 * The validation, unit, and integration tests in the Test Plan pass.
 * The preemption concept page and the `v1beta2` configuration reference describe the value, the supported lists, and the farthest-first order.
@@ -727,6 +729,7 @@ Changing the farthest-first order, or which target is kept when one target is va
 * 2024.04.24 - Make dominant resource share flavor aware (#2037)
 * 2026.03.27 - Fix nominal-first to check per-flavor borrowing at every hierarchy level (#10149)
 * 2026.11.11 - Specify the `ReclaimOnly` preemption strategy (scenario S1 only); implementation in #17857
+* 2026.12.01 - Make `ReclaimOnly` Alpha behind the `FairSharingReclaimOnly` feature gate
 
 ## Drawbacks
 
