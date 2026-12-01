@@ -62,7 +62,6 @@ import (
 	"sigs.k8s.io/kueue/pkg/util/roletracker"
 	"sigs.k8s.io/kueue/pkg/workload"
 	workloadevict "sigs.k8s.io/kueue/pkg/workload/evict"
-	workloadfinish "sigs.k8s.io/kueue/pkg/workload/finish"
 	workloadpatching "sigs.k8s.io/kueue/pkg/workload/patching"
 	"sigs.k8s.io/kueue/pkg/workloadslicing"
 )
@@ -140,7 +139,7 @@ func WithClock(_ testing.TB, c clock.Clock) Option {
 
 // IsFinished returns true if the local workload is finished.
 func (g *wlGroup) IsFinished() bool {
-	return workloadfinish.IsFinished(g.local)
+	return workload.IsFinished(g.local)
 }
 
 // IsElasticWorkload returns true if the workload is considered elastic,
@@ -301,7 +300,7 @@ func (g *wlGroup) hasOtherWorkloadsOnCluster(ctx context.Context, cluster string
 	for i := range componentWorkloads.Items {
 		member := &componentWorkloads.Items[i]
 		if member.Name == g.local.Name || !member.DeletionTimestamp.IsZero() ||
-			workloadfinish.IsFinished(member) || !workload.HasQuotaReservation(member) {
+			workload.IsFinished(member) || !workload.HasQuotaReservation(member) {
 			continue
 		}
 		if workload.ClusterName(member) == cluster || slices.Contains(member.Status.NominatedClusterNames, cluster) {
@@ -354,7 +353,7 @@ func (w *wlReconciler) Reconcile(ctx context.Context, req reconcile.Request) (re
 
 	// A deleted or finished workload only needs its remote objects removed. Its owner might
 	// already be gone, e.g. when the job was deleted with the orphan propagation policy.
-	cleanupOnly := isDeleted || workloadfinish.IsFinished(wl)
+	cleanupOnly := isDeleted || workload.IsFinished(wl)
 
 	adapter, owner := w.adapter(wl)
 	if adapter == nil && !cleanupOnly {
@@ -825,7 +824,7 @@ func (w *wlReconciler) reconcileRemoteFinished(
 	}
 
 	// finish workload and copy the status to the local one
-	return reconcile.Result{}, workloadfinish.Finish(ctx, w.client, group.local, remoteFinishedCond.Reason, remoteFinishedCond.Message, w.clock)
+	return reconcile.Result{}, workload.Finish(ctx, w.client, group.local, remoteFinishedCond.Reason, remoteFinishedCond.Message, w.clock)
 }
 
 // reconcileRemoteEviction handles a workload whose remote workload is evicted.

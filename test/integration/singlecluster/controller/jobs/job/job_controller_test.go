@@ -70,7 +70,6 @@ import (
 	testingpod "sigs.k8s.io/kueue/pkg/util/testingjobs/pod"
 	"sigs.k8s.io/kueue/pkg/workload"
 	workloadevict "sigs.k8s.io/kueue/pkg/workload/evict"
-	workloadfinish "sigs.k8s.io/kueue/pkg/workload/finish"
 	workloadpatching "sigs.k8s.io/kueue/pkg/workload/patching"
 	"sigs.k8s.io/kueue/pkg/workloadslicing"
 	"sigs.k8s.io/kueue/test/integration/framework"
@@ -4792,7 +4791,7 @@ var _ = ginkgo.Describe("Job controller with TopologyAwareScheduling", func() {
 				g.Expect(active.Status.Admission.PodSetAssignments[0].Count).To(gomega.HaveValue(gomega.Equal(count)))
 				if count > 1 {
 					g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(&origin), &origin)).To(gomega.Succeed())
-					g.Expect(workloadfinish.IsFinished(&origin)).To(gomega.BeTrue())
+					g.Expect(workload.IsFinished(&origin)).To(gomega.BeTrue())
 				}
 			}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
 
@@ -6306,7 +6305,7 @@ func expectUnfinishedSliceCounts(nsName string, admitted bool, counts ...int32) 
 		var got []int32
 		for i := range workloads.Items {
 			wl := &workloads.Items[i]
-			if !workloadfinish.IsFinished(wl) && workload.IsAdmitted(wl) == admitted {
+			if !workload.IsFinished(wl) && workload.IsAdmitted(wl) == admitted {
 				got = append(got, wl.Spec.PodSets[0].Count)
 			}
 		}
@@ -6450,12 +6449,12 @@ var _ = ginkgo.DescribeTable("Elastic resize preemption retains occupied capacit
 			g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(&origin), &origin)).To(gomega.Succeed())
 			g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(urgentWL), urgentWL)).To(gomega.Succeed())
 			g.Expect(ptr.Deref(victim.Spec.Suspend, false)).To(gomega.BeTrue(),
-				"origin finished=%t, urgent admitted=%t, active Pods=%d", workloadfinish.IsFinished(&origin), workload.IsAdmitted(urgentWL), victim.Status.Active)
+				"origin finished=%t, urgent admitted=%t, active Pods=%d", workload.IsFinished(&origin), workload.IsAdmitted(urgentWL), victim.Status.Active)
 		}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
 		ginkgo.By("retaining the reservation while the suspended Job still has active Pods")
 		gomega.Consistently(func(g gomega.Gomega) {
 			g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(&origin), &origin)).To(gomega.Succeed())
-			g.Expect(workloadfinish.IsFinished(&origin)).To(gomega.BeFalse())
+			g.Expect(workload.IsFinished(&origin)).To(gomega.BeFalse())
 			g.Expect(workload.HasQuotaReservation(&origin)).To(gomega.BeTrue())
 			g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(urgentWL), urgentWL)).To(gomega.Succeed())
 			g.Expect(workload.IsAdmitted(urgentWL)).To(gomega.BeFalse())
@@ -6752,7 +6751,7 @@ var _ = ginkgo.Describe("Job with elastic jobs via workload-slices support", fun
 			g.Expect(workloads.Items).Should(gomega.HaveLen(2))
 			for i := range workloads.Items {
 				if workloads.Items[i].Name == testJobWorkload.Name {
-					g.Expect(workloadfinish.IsFinished(&workloads.Items[i])).Should(gomega.BeTrue())
+					g.Expect(workload.IsFinished(&workloads.Items[i])).Should(gomega.BeTrue())
 					continue
 				}
 				g.Expect(workload.IsAdmitted(&workloads.Items[i])).Should(gomega.BeTrue())
@@ -6803,7 +6802,7 @@ var _ = ginkgo.Describe("Job with elastic jobs via workload-slices support", fun
 			g.Expect(workloads.Items).Should(gomega.HaveLen(2))
 			activeSlice = nil
 			for i := range workloads.Items {
-				if !workloadfinish.IsFinished(&workloads.Items[i]) {
+				if !workload.IsFinished(&workloads.Items[i]) {
 					activeSlice = &workloads.Items[i]
 				}
 			}
@@ -7388,7 +7387,7 @@ var _ = ginkgo.Describe("Job with elastic jobs via workload-slices support", fun
 			var foundFinishedRoot bool
 			for i := range workloads.Items {
 				wl := &workloads.Items[i]
-				if workloadfinish.IsFinished(wl) {
+				if workload.IsFinished(wl) {
 					g.Expect(wl.Name).Should(gomega.Equal(rootWorkloadName))
 					foundFinishedRoot = true
 					continue
@@ -7927,7 +7926,7 @@ var _ = ginkgo.Describe("Job with elastic jobs via workload-slices support", fun
 		gomega.Consistently(func(g gomega.Gomega) {
 			wl := &kueue.Workload{}
 			g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(newChainSlice), wl)).Should(gomega.Succeed())
-			g.Expect(workloadfinish.IsFinished(wl)).Should(gomega.BeFalse())
+			g.Expect(workload.IsFinished(wl)).Should(gomega.BeFalse())
 		}, behavioral.ConsistentDuration, behavioral.Interval).Should(gomega.Succeed())
 	})
 
@@ -8003,7 +8002,7 @@ var _ = ginkgo.Describe("Job with elastic jobs via workload-slices support", fun
 			g.Expect(wlList.Items).Should(gomega.HaveLen(2))
 			wl := &kueue.Workload{}
 			g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(replacementSlice), wl)).Should(gomega.Succeed())
-			g.Expect(workloadfinish.IsFinished(wl)).Should(gomega.BeFalse())
+			g.Expect(workload.IsFinished(wl)).Should(gomega.BeFalse())
 		}, behavioral.ConsistentDuration, behavioral.Interval).Should(gomega.Succeed())
 	})
 
@@ -8048,7 +8047,7 @@ var _ = ginkgo.Describe("Job with elastic jobs via workload-slices support", fun
 			g.Expect(k8sClient.List(ctx, wlList, client.InNamespace(testJob.Namespace))).Should(gomega.Succeed())
 			var activeWorkloads []string
 			for i := range wlList.Items {
-				if workload.HasQuotaReservation(&wlList.Items[i]) && !workloadfinish.IsFinished(&wlList.Items[i]) {
+				if workload.HasQuotaReservation(&wlList.Items[i]) && !workload.IsFinished(&wlList.Items[i]) {
 					activeWorkloads = append(activeWorkloads, wlList.Items[i].Name)
 				}
 			}

@@ -54,7 +54,6 @@ import (
 	"sigs.k8s.io/kueue/pkg/workload"
 	"sigs.k8s.io/kueue/pkg/workload/concurrentadmission"
 	workloadevict "sigs.k8s.io/kueue/pkg/workload/evict"
-	workloadfinish "sigs.k8s.io/kueue/pkg/workload/finish"
 	workloadpatching "sigs.k8s.io/kueue/pkg/workload/patching"
 )
 
@@ -224,7 +223,7 @@ func (r *variantReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
 	if cq.Spec.ConcurrentAdmissionPolicy == nil {
 		return r.cleanupParentAndVariants(ctx, log, parent, variants, flavorOrder)
 	}
-	if workloadfinish.IsFinished(parent) {
+	if workload.IsFinished(parent) {
 		return ctrl.Result{}, r.syncFinished(ctx, parent, variants)
 	}
 	// The garbage collector deletes the variants of a deleting parent, so recreating them only races it.
@@ -686,7 +685,7 @@ func (r *variantReconciler) syncFinished(ctx context.Context, parent *kueue.Work
 	finishCond := apimeta.FindStatusCondition(parent.Status.Conditions, kueue.WorkloadFinished)
 	for i := range variants {
 		v := &variants[i]
-		if err := workloadfinish.Finish(ctx, r.client, v, finishCond.Reason, finishCond.Message, r.clock); err != nil && !apierrors.IsNotFound(err) {
+		if err := workload.Finish(ctx, r.client, v, finishCond.Reason, finishCond.Message, r.clock); err != nil && !apierrors.IsNotFound(err) {
 			return err
 		}
 	}
@@ -726,7 +725,7 @@ func (r *variantReconciler) syncAdmissionStatus(
 	evictReason, evictMessage string,
 ) error {
 	log := ctrl.LoggerFrom(ctx)
-	if workloadfinish.IsFinished(parent) {
+	if workload.IsFinished(parent) {
 		return r.syncFinished(ctx, parent, variants)
 	}
 
