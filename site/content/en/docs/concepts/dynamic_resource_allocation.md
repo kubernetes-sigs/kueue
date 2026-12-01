@@ -55,7 +55,7 @@ name to charge quota against. The number of units charged is determined by the
 `count` field in the device request (default 1).
 
 Only the `ExactCount` allocation mode is supported. The
-`All` allocation mode is not supported.
+`All` allocation mode is not supported, except for an `adminAccess` request.
 
 For setup instructions, see
 [Set Up Dynamic Resource Allocation](/docs/tasks/manage/setup_dra).
@@ -414,13 +414,21 @@ The following limitations apply:
   supported and will result in inadmissible workloads.
 - **ExactCount allocation mode only**: the `All` allocation mode is not
   supported, in an `exactly` request or in an alternative of a `firstAvailable`
-  one. Kueue reads a `firstAvailable` request only when the
-  `KueueDRAIntegrationPrioritizedList` feature gate is enabled. That gate is
-  alpha and off by default; see the note below for what it covers.
-- **No device constraints or config**: Device `constraints` (MatchAttribute)
-  and per-request `config` are not supported.
-- **No AdminAccess**: Device requests with `adminAccess: true` are not
-  supported.
+  one, except for an `adminAccess` request. Kueue reads a `firstAvailable`
+  request only when the `KueueDRAIntegrationPrioritizedList` feature gate is
+  enabled. That gate is alpha and off by default; see the note below for what
+  it covers.
+- **Device constraints and config do not change quota**: Kueue accepts claims
+  that set device `constraints`, such as `matchAttribute`, or `config`, and
+  charges them like any other claim. Without
+  [Topology-Aware Scheduling with DRA](#topology-aware-scheduling-with-dra),
+  Kueue does not check the constraints, so a workload whose constraints no set
+  of devices can meet holds its quota until it is evicted, for example by
+  [WaitForPodsReady](/docs/tasks/manage/setup_wait_for_pods_ready/).
+- **AdminAccess requests are not charged**: Kueue charges no quota for an
+  `exactly` request with `adminAccess: true`, whatever its allocation mode.
+  Kueue still checks the request's CEL selectors against the devices in the
+  cluster, so the Workload stays pending until they match enough devices.
 - **TAS does not see devices**: without
   [Topology-Aware Scheduling with DRA](#topology-aware-scheduling-with-dra), TAS may
   place a Pod on a node without the devices its `ResourceClaimTemplate` requests, and
