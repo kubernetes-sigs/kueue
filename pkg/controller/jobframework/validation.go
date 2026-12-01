@@ -390,6 +390,10 @@ func ValidateImmutablePodGroupPodSpecShape(newPodSpec, oldPodSpec *corev1.PodSpe
 	return validateImmutablePodGroupPodSpecPath(utilpod.SpecShape(newPodSpec), utilpod.SpecShape(oldPodSpec), fieldPath)
 }
 
+// ValidateUnchangedEffectiveRequests rejects an update of the PodSpec that
+// changes the effective requests of the pods, computed with the given inputs.
+// It is a no-op when the ValidateEffectiveRequestsOnPodTemplateUpdate feature
+// gate is disabled.
 func ValidateUnchangedEffectiveRequests(newPodSpec, oldPodSpec *corev1.PodSpec, in workload.AdjustmentInputs, fieldPath *field.Path) field.ErrorList {
 	if !features.Enabled(features.ValidateEffectiveRequestsOnPodTemplateUpdate) {
 		return nil

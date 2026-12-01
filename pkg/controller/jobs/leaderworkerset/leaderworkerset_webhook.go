@@ -508,11 +508,11 @@ func podSpecUpdates(newLWS, oldLWS *LeaderWorkerSet) []jobframework.PodSpecUpdat
 	oldTemplates := podTemplates((*leaderworkersetv1.LeaderWorkerSet)(oldLWS))
 	for name, newTemplate := range podTemplates((*leaderworkersetv1.LeaderWorkerSet)(newLWS)) {
 		if oldTemplate, found := oldTemplates[name]; found {
-			newTemplateCopy, oldTemplateCopy := newTemplate.DeepCopy(), oldTemplate.DeepCopy()
+			newSpec, oldSpec := newTemplate.Spec, oldTemplate.Spec
 			if onlyContainers {
-				newTemplateCopy.Spec.Resources, oldTemplateCopy.Spec.Resources = nil, nil
+				newSpec.Resources, oldSpec.Resources = nil, nil
 			}
-			updates = append(updates, jobframework.PodSpecUpdate{New: &newTemplateCopy.Spec, Old: &oldTemplateCopy.Spec})
+			updates = append(updates, jobframework.PodSpecUpdate{New: &newSpec, Old: &oldSpec})
 		}
 	}
 	return updates
