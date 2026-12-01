@@ -6902,6 +6902,80 @@ func TestAssignment_ComputeTASNetUsage(t *testing.T) {
 				}},
 			},
 		},
+		"counts additional pods across separated runs of an admitted domain": {
+			assignment: Assignment{
+				PodSets: []PodSetAssignment{{
+					Name:    kueue.DefaultPodSetName,
+					Flavors: ResourceAssignment{corev1.ResourceCPU: {Name: "tas"}},
+					Count:   3,
+					TopologyAssignment: &tas.TopologyAssignment{
+						Levels: []string{corev1.LabelHostname},
+						Domains: []tas.TopologyDomainAssignment{
+							{Values: []string{"node-c"}, Count: 1},
+							{Values: []string{"node-b"}, Count: 1},
+							{Values: []string{"node-c"}, Count: 1},
+						},
+					},
+				}},
+			},
+			wl: workload.NewInfo(log, utiltestingapi.MakeWorkload("wl", "ns").PodSets(
+				*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 3).
+					Request(corev1.ResourceCPU, "1").RequiredTopologyRequest(corev1.LabelHostname).Obj(),
+			).Obj()),
+			cq: &schdcache.ClusterQueueSnapshot{
+				TASFlavors: map[kueue.ResourceFlavorReference]*schdcache.TASFlavorSnapshot{"tas": {}},
+			},
+			prevAdmission: utiltestingapi.MakeAdmission("cq").PodSets(
+				utiltestingapi.MakePodSetAssignment(kueue.DefaultPodSetName).
+					TopologyAssignment(utiltestingapi.MakeTopologyAssignment([]string{corev1.LabelHostname}).Domains(
+						utiltestingapi.MakeTopologyDomainAssignment([]string{"node-a"}, 1).Obj(),
+						utiltestingapi.MakeTopologyDomainAssignment([]string{"node-b"}, 1).Obj(),
+						utiltestingapi.MakeTopologyDomainAssignment([]string{"node-c"}, 1).Obj(),
+					).Obj()).Obj(),
+			).Obj(),
+			want: workload.TASUsage{"tas": {{
+				Values:            []string{"node-c"},
+				SinglePodRequests: resources.NewRequestsFromResourceList(corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("1")}),
+				Count:             1,
+			}}},
+		},
+		"consumes admitted counts spanning multiple runs before recording extra usage": {
+			assignment: Assignment{
+				PodSets: []PodSetAssignment{{
+					Name:    kueue.DefaultPodSetName,
+					Flavors: ResourceAssignment{corev1.ResourceCPU: {Name: "tas"}},
+					Count:   5,
+					TopologyAssignment: &tas.TopologyAssignment{
+						Levels: []string{corev1.LabelHostname},
+						Domains: []tas.TopologyDomainAssignment{
+							{Values: []string{"node-c"}, Count: 1},
+							{Values: []string{"node-b"}, Count: 1},
+							{Values: []string{"node-c"}, Count: 3},
+						},
+					},
+				}},
+			},
+			wl: workload.NewInfo(log, utiltestingapi.MakeWorkload("wl", "ns").PodSets(
+				*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 5).
+					Request(corev1.ResourceCPU, "1").RequiredTopologyRequest(corev1.LabelHostname).Obj(),
+			).Obj()),
+			cq: &schdcache.ClusterQueueSnapshot{
+				TASFlavors: map[kueue.ResourceFlavorReference]*schdcache.TASFlavorSnapshot{"tas": {}},
+			},
+			prevAdmission: utiltestingapi.MakeAdmission("cq").PodSets(
+				utiltestingapi.MakePodSetAssignment(kueue.DefaultPodSetName).
+					TopologyAssignment(utiltestingapi.MakeTopologyAssignment([]string{corev1.LabelHostname}).Domains(
+						utiltestingapi.MakeTopologyDomainAssignment([]string{"node-c"}, 1).Obj(),
+						utiltestingapi.MakeTopologyDomainAssignment([]string{"node-b"}, 1).Obj(),
+						utiltestingapi.MakeTopologyDomainAssignment([]string{"node-c"}, 2).Obj(),
+					).Obj()).Obj(),
+			).Obj(),
+			want: workload.TASUsage{"tas": {{
+				Values:            []string{"node-c"},
+				SinglePodRequests: resources.NewRequestsFromResourceList(corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("1")}),
+				Count:             1,
+			}}},
+		},
 		"skips usage already present in previous admission": {
 			assignment: Assignment{
 				PodSets: []PodSetAssignment{{

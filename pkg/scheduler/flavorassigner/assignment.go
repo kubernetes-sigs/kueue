@@ -177,7 +177,12 @@ func (a *Assignment) ComputeTASNetUsage(log logr.Logger, cq *schdcache.ClusterQu
 		draDelegation := delegateDRABackedExtendedResources(wl.PodSpecByName(psa.Name), cq.DRABackedResources(), singlePodRequests)
 		tasFlavorSnapshot := cq.TASFlavors[*tasFlavor]
 		for _, domain := range psa.TopologyAssignment.Domains {
-			count := domain.Count - accounted[tas.DomainID(domain.Values)]
+			domainID := tas.DomainID(domain.Values)
+			count := domain.Count
+			if consumed := min(count, accounted[domainID]); consumed > 0 {
+				accounted[domainID] -= consumed
+				count -= consumed
+			}
 			if count <= 0 {
 				// Unchanged, or the domain now holds fewer pods than the
 				// admission already accounts for. Releasing the surplus is not
