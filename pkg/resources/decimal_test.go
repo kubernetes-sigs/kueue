@@ -28,23 +28,19 @@ import (
 	"k8s.io/apimachinery/pkg/api/resource"
 )
 
-// decimalFromNano returns the Decimal for v base units.
 func decimalFromNano(v int64) Decimal { return Decimal{nano: NewAmount(v)} }
 
-// bigDecimal returns the Decimal for s base units, for values past int64.
 func bigDecimal(t *testing.T, s string) Decimal {
 	t.Helper()
 	return Decimal{nano: bigAmount(t, s)}
 }
 
-// The decay factor AdmissionFairSharing derives from a 168h half-life sampled
-// every 5 minutes; small enough that a whole-milli result rounds to zero.
+// The decay factor for a 168h half-life sampled every 5m: small enough that a
+// whole-milli result rounds to zero.
 const longHalfLifeDecayFactor = 0.00034376390587387284
 
-// The first cases are the ones #13621 added for the ResourceList implementation
-// this replaced, so the digits the ledger has always produced stay pinned. The
-// rest cover how many decimal places the factor has, which decides the power of
-// ten the exact product is divided by, and values outside int64.
+// The first cases are #13621's, pinning the ledger's digits. The rest vary the
+// factor's decimal places, which set the power of ten the product is divided by.
 func TestMulFloatRoundDown(t *testing.T) {
 	cases := map[string]struct {
 		rl   corev1.ResourceList
@@ -104,7 +100,7 @@ func TestMulFloatRoundDown(t *testing.T) {
 			f:    3e-19,
 			want: corev1.ResourceList{corev1.ResourceMemory: resource.MustParse("2n")},
 		},
-		"factor with 32 decimal places, the most a float64 below one has": {
+		"factor 2^-53, 32 decimal places": {
 			rl:   corev1.ResourceList{corev1.ResourceMemory: resource.MustParse("340282366920938463463374607431768211456n")},
 			f:    math.Ldexp(1, -53),
 			want: corev1.ResourceList{corev1.ResourceMemory: resource.MustParse("37778931862957160334023n")},
@@ -130,8 +126,7 @@ func TestMulFloatRoundDown(t *testing.T) {
 	}
 }
 
-// The message is part of what is checked: a missed check would panic too, on a
-// nil mantissa, which a bare recover cannot tell apart.
+// Distinguishes the explicit rejection from a nil mantissa dereference.
 func TestMulFloatRoundDownPanicsOnNonFinite(t *testing.T) {
 	cases := map[string]float64{
 		"NaN":  math.NaN(),
@@ -150,9 +145,7 @@ func TestMulFloatRoundDownPanicsOnNonFinite(t *testing.T) {
 	}
 }
 
-// The value MulFloatRoundDown settles on when a LocalQueue goes idle, ported
-// from #13621: rounding up would settle on a non-zero fixed point and leave
-// usage that never expires.
+// Rounding must not leave usage that never expires (#13621).
 func TestMulFloatRoundDownDecaysToZero(t *testing.T) {
 	cases := map[string]float64{
 		"168h half-life": 1 - longHalfLifeDecayFactor,
@@ -196,10 +189,7 @@ func TestDecimalEqualAndIsZero(t *testing.T) {
 	}
 }
 
-// CalculateUsage turns each Decimal into a float64 for the fair-sharing score.
-// Quantity.AsApproximateFloat64 depends on how the Quantity is stored, and the
-// ledger has always held decayed and penalized values as an inf.Dec at scale 9,
-// so the score must be what that form gives.
+// Pins the existing fair-sharing score conversion.
 func TestDecimalAsApproximateFloat64(t *testing.T) {
 	cases := map[string]struct {
 		in   Decimal
@@ -269,8 +259,6 @@ func TestResourcesJSONRoundTrip(t *testing.T) {
 	}
 }
 
-// A Quantity built in code can still be finer than the ledger's scale. Those
-// digits are dropped towards zero, as inf.RoundDown would.
 func TestFromResourceListDropsDigitsPastScale(t *testing.T) {
 	cases := map[string]struct {
 		unscaled int64
@@ -293,10 +281,7 @@ func TestFromResourceListDropsDigitsPastScale(t *testing.T) {
 	}
 }
 
-// A zero keeps whatever exponent it was written with, which must not be aligned
-// to the scale: 10^10000009 takes seconds to build. The result would still be
-// zero, so what is checked is that nothing is allocated beyond what a plain 0
-// costs.
+// Converting a zero must not allocate based on its exponent.
 func TestFromResourceListZeroWithLargeExponent(t *testing.T) {
 	plainZero := corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("0")}
 	wantAllocs := testing.AllocsPerRun(1, func() { FromResourceList(plainZero) })
@@ -319,11 +304,8 @@ func TestFromResourceListZeroWithLargeExponent(t *testing.T) {
 	}
 }
 
-// A Decimal built from a Quantity must not alias that Quantity. Only this
-// shape can: the scale has to be exactly 9, so the conversion copies instead of
-// computing a fresh big.Int, and the value has to be past int64, so
-// decimalFromBig keeps it by pointer. Roughly 16Gi of memory with a nano tail,
-// which is the shape a ledger value takes.
+// Only a scale-9 value past int64 reaches the path where the big.Int could be
+// shared.
 func TestFromResourceListDoesNotAlias(t *testing.T) {
 	rl := corev1.ResourceList{corev1.ResourceMemory: resource.MustParse("17179869184.000000001")}
 	got := FromResourceList(rl)
@@ -334,8 +316,7 @@ func TestFromResourceListDoesNotAlias(t *testing.T) {
 	}
 }
 
-// nil and empty must survive the round trip, as they did on the ResourceList
-// the ledger held before.
+// nil and empty must stay distinct.
 func TestResourcesConversion(t *testing.T) {
 	cases := map[string]struct {
 		rl   corev1.ResourceList
@@ -374,8 +355,6 @@ func TestResourcesConversion(t *testing.T) {
 	}
 }
 
-// CPU is accounted in milli and everything else in whole units, so the two
-// convert by different factors.
 func TestResourcesFromAccountedAmounts(t *testing.T) {
 	cases := map[string]struct {
 		requests Requests
@@ -437,8 +416,7 @@ func TestResourcesFromAccountedAmounts(t *testing.T) {
 	}
 }
 
-// Add and Sub are called on maps the ledger shares with readers, so they must
-// not change either operand.
+// The ledger shares these maps with readers.
 func TestResourcesAddAndSub(t *testing.T) {
 	cases := map[string]struct {
 		a, b    Resources

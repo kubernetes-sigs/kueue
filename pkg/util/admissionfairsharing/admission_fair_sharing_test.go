@@ -208,10 +208,8 @@ func TestCalculateDecayedConsumedConvergesToUsage(t *testing.T) {
 	}
 }
 
-// The exact digits the #13621 semantics give: 9 decimal places, each term
-// rounded towards zero before the two are summed, so a sub-milli contribution
-// is kept and rounding never pushes consumed usage past what it decays towards.
-// Rounding the sum once would give 2062228n on the second sample.
+// Each term is rounded before the sum (#13621); rounding the sum once would
+// give 2062228n on the second sample.
 func TestCalculateDecayedConsumedExactDigits(t *testing.T) {
 	cases := map[string]struct {
 		consumed corev1.ResourceList
