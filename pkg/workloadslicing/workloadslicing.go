@@ -43,7 +43,6 @@ import (
 	slicesutil "sigs.k8s.io/kueue/pkg/util/slices"
 	"sigs.k8s.io/kueue/pkg/workload"
 	"sigs.k8s.io/kueue/pkg/workload/concurrentadmission"
-	workloadevict "sigs.k8s.io/kueue/pkg/workload/evict"
 )
 
 // Workload slicing refers to a specialized Kueue feature designed to support workload scaling up.
@@ -183,7 +182,7 @@ func FindLatestAdmittedWorkloadForSlice(ctx context.Context, c client.Client, na
 		option(&opts)
 	}
 	wls, err := listMatchingWorkloadSlices(ctx, c, namespace, sliceName, func(wl *kueue.Workload) bool {
-		return workload.IsAdmitted(wl) && (opts.includeFinished || !workload.IsFinished(wl)) && !workloadevict.IsEvicted(wl) &&
+		return workload.IsAdmitted(wl) && (opts.includeFinished || !workload.IsFinished(wl)) && !workload.IsEvicted(wl) &&
 			(!opts.excludeVariants || !features.Enabled(features.ConcurrentAdmission) || !concurrentadmission.IsVariant(wl))
 	})
 	if err != nil {
@@ -278,7 +277,7 @@ func FindLatestActiveWorkload(ctx context.Context, clnt client.Client, jobObject
 		return nil, err
 	}
 	for i := range slices.Backward(workloads) {
-		if workload.HasQuotaReservation(&workloads[i]) && !workloadevict.IsEvicted(&workloads[i]) {
+		if workload.HasQuotaReservation(&workloads[i]) && !workload.IsEvicted(&workloads[i]) {
 			return &workloads[i], nil
 		}
 	}
@@ -335,7 +334,7 @@ func FinishReplacedWorkloadSlices(ctx context.Context, clnt client.Client, clk c
 // not full admission.
 func replacementTarget(wl *kueue.Workload) *workload.Reference {
 	key := ReplacementForKey(wl)
-	if key == nil || !workload.HasQuotaReservation(wl) || workloadevict.IsEvicted(wl) || workload.IsFinished(wl) {
+	if key == nil || !workload.HasQuotaReservation(wl) || workload.IsEvicted(wl) || workload.IsFinished(wl) {
 		return nil
 	}
 	return key
@@ -360,7 +359,7 @@ func normalizeActiveSlices(
 	replacements := make(map[workload.Reference]*kueue.Workload)
 	for i := range workloads {
 		wl := &workloads[i]
-		if replKey := ReplacementForKey(wl); replKey != nil && !workloadevict.IsEvicted(wl) {
+		if replKey := ReplacementForKey(wl); replKey != nil && !workload.IsEvicted(wl) {
 			if existing, ok := replacements[*replKey]; !ok || (!workload.HasQuotaReservation(existing) && workload.HasQuotaReservation(wl)) {
 				replacements[*replKey] = wl
 			}
@@ -372,7 +371,7 @@ func normalizeActiveSlices(
 	var latestWithQuotaReservation, pendingReplacement, latestNonEvicted *kueue.Workload
 	for i := range workloads {
 		wl := &workloads[i]
-		if workloadevict.IsEvicted(wl) {
+		if workload.IsEvicted(wl) {
 			continue
 		}
 		// The input is already sorted oldest-first with a UID tie-break, so the
