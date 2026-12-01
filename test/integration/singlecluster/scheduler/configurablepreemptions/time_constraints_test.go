@@ -17,14 +17,10 @@ limitations under the License.
 package configurablepreemptions
 
 import (
-	"time"
-
 	"github.com/onsi/ginkgo/v2"
 	"github.com/onsi/gomega"
 	corev1 "k8s.io/api/core/v1"
-	apimeta "k8s.io/apimachinery/pkg/api/meta"
-	testingclock "k8s.io/utils/clock/testing"
-	"sigs.k8s.io/controller-runtime/pkg/client"
+	"k8s.io/utils/clock"
 
 	kueuealpha "sigs.k8s.io/kueue/apis/kueue/v1alpha1"
 	kueue "sigs.k8s.io/kueue/apis/kueue/v1beta2"
@@ -35,13 +31,11 @@ import (
 
 var _ = ginkgo.Describe("ConfigurablePreemptions with TimeConstraints", ginkgo.Label("feature:configurablepreemptions"), func() {
 	var (
-		ns        *corev1.Namespace
-		fakeClock *testingclock.FakeClock
+		ns *corev1.Namespace
 	)
 
 	ginkgo.BeforeEach(func() {
-		fakeClock = testingclock.NewFakeClock(time.Now().Truncate(time.Second))
-		fwk.StartManagerForSpec(ctx, cfg, managerAndSchedulerSetup(fakeClock))
+		fwk.StartManagerForSpec(ctx, cfg, managerAndSchedulerSetup(clock.RealClock{}))
 
 		ns = behavioral.CreateNamespaceFromPrefixWithLog(ctx, k8sClient, "configurablepreemptions-")
 	})
@@ -50,15 +44,13 @@ var _ = ginkgo.Describe("ConfigurablePreemptions with TimeConstraints", ginkgo.L
 		gomega.Expect(behavioral.DeleteNamespace(ctx, k8sClient, ns)).To(gomega.Succeed())
 	})
 
-	ginkgo.When("Execution constraint is configured to evict long-running workloads", func() {
+	ginkgo.When("Execution constraint is configured to allow preemptions after a small delay", func() {
 		var (
 			flavor *kueue.ResourceFlavor
 			cq     *kueue.ClusterQueue
 			lq     *kueue.LocalQueue
 			config *kueuealpha.PreemptionConfig
 		)
-
-		minimumAcceptanceDuration := time.Hour
 
 		ginkgo.BeforeEach(func() {
 			configName := "execution-config"
@@ -66,8 +58,8 @@ var _ = ginkgo.Describe("ConfigurablePreemptions with TimeConstraints", ginkgo.L
 				Rule("execution-constraint",
 					kueuealpha.Always,
 					kueuetestalpha1.MakeCandidateSelector(kueuealpha.WithinClusterQueue).
-						Execution(kueuetestalpha1.MakeDurationConstraint().
-							MinSeconds(int32(minimumAcceptanceDuration.Seconds())).Obj()).
+						Priority(kueuealpha.Base, kueuealpha.LessThan).
+						Execution(kueuetestalpha1.MakeDurationConstraint().MinSeconds(1).Obj()).
 						Obj()).
 				Obj()
 			behavioral.MustCreate(ctx, k8sClient, config)
@@ -77,7 +69,7 @@ var _ = ginkgo.Describe("ConfigurablePreemptions with TimeConstraints", ginkgo.L
 
 			cq = utiltestingapi.MakeClusterQueue("cluster-queue").
 				ResourceGroup(*utiltestingapi.MakeFlavorQuotas(flavor.Name).
-					Resource(corev1.ResourceCPU, "2").Obj()).
+					Resource(corev1.ResourceCPU, "1").Obj()).
 				Annotation(kueuealpha.PreemptionConfigNameAnnotation, configName).
 				Obj()
 			behavioral.CreateClusterQueuesAndWaitForActive(ctx, k8sClient, cq)
@@ -94,66 +86,40 @@ var _ = ginkgo.Describe("ConfigurablePreemptions with TimeConstraints", ginkgo.L
 			behavioral.ExpectObjectToBeDeleted(ctx, k8sClient, config, true)
 		})
 
-		ginkgo.It("Evicts long-running workloads", func() {
-			var longRunningWorkload, shortRunningWorkload, preemptor *kueue.Workload
+		ginkgo.It("should evict a workload after it reaches the minimum execution duration", func() {
+			var workload *kueue.Workload
 
-			ginkgo.By("Create and admit long-running workload", func() {
-				longRunningWorkload = utiltestingapi.MakeWorkload("long-running-workload", ns.Name).
+			ginkgo.By("Creating and admitting workload", func() {
+				workload = utiltestingapi.MakeWorkload("workload", ns.Name).
 					Queue(kueue.LocalQueueName(lq.Name)).
+					Priority(10).
 					Request(corev1.ResourceCPU, "1").
 					Obj()
 
-				behavioral.MustCreate(ctx, k8sClient, longRunningWorkload)
-				behavioral.ExpectWorkloadsToHaveQuotaReservation(ctx, k8sClient, cq.Name, longRunningWorkload)
-				behavioral.ExpectWorkloadsToBeAdmitted(ctx, k8sClient, longRunningWorkload)
-
-				// Align the fakeClock with required field.
-				gomega.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(longRunningWorkload), longRunningWorkload)).To(gomega.Succeed())
-				admittedCondition := apimeta.FindStatusCondition(longRunningWorkload.Status.Conditions, kueue.WorkloadAdmitted)
-				fakeClock.SetTime(admittedCondition.LastTransitionTime.Time)
-
-				fakeClock.Step(minimumAcceptanceDuration / 2)
+				behavioral.MustCreate(ctx, k8sClient, workload)
+				behavioral.ExpectWorkloadsToHaveQuotaReservation(ctx, k8sClient, cq.Name, workload)
+				behavioral.ExpectWorkloadsToBeAdmitted(ctx, k8sClient, workload)
 			})
 
-			ginkgo.By("Create and admit short-running", func() {
-				shortRunningWorkload = utiltestingapi.MakeWorkload("short-running-workload", ns.Name).
+			ginkgo.By("Preempting existing workload that satisfies Execution time constraint", func() {
+				preemptor := utiltestingapi.MakeWorkload("preemptor", ns.Name).
 					Queue(kueue.LocalQueueName(lq.Name)).
+					Priority(20).
 					Request(corev1.ResourceCPU, "1").
 					Obj()
 
-				behavioral.MustCreate(ctx, k8sClient, shortRunningWorkload)
-				behavioral.ExpectWorkloadsToHaveQuotaReservation(ctx, k8sClient, cq.Name, shortRunningWorkload)
-				behavioral.ExpectWorkloadsToBeAdmitted(ctx, k8sClient, shortRunningWorkload)
-			})
-
-			ginkgo.By("Create 'preemptor' workload which isn't satisfying preemption configuration right now", func() {
-				preemptor = utiltestingapi.MakeWorkload("preemptor", ns.Name).
-					Queue(kueue.LocalQueueName(lq.Name)).
-					Request(corev1.ResourceCPU, "1").
-					Obj()
 				behavioral.MustCreate(ctx, k8sClient, preemptor)
-				behavioral.ExpectWorkloadsToBePending(ctx, k8sClient, preemptor)
-				gomega.Consistently(func(g gomega.Gomega) {
-					g.Expect(behavioral.FilterEvictedWorkloads(ctx, k8sClient, longRunningWorkload, shortRunningWorkload)).To(gomega.BeEmpty())
-				}, behavioral.ConsistentDuration, behavioral.ShortInterval).Should(gomega.Succeed())
-			})
-
-			ginkgo.By("'preemptor' evicts long-running-workload after some time once matching preemption configuration", func() {
-				fakeClock.Step(minimumAcceptanceDuration / 2)
-
-				behavioral.FinishEvictionForWorkloads(ctx, k8sClient, longRunningWorkload)
+				behavioral.ExpectWorkloadsToBePreempted(ctx, k8sClient, workload)
+				behavioral.FinishEvictionForWorkloads(ctx, k8sClient, workload)
+				behavioral.ExpectWorkloadsToBePending(ctx, k8sClient, workload)
 				behavioral.ExpectWorkloadsToHaveQuotaReservation(ctx, k8sClient, cq.Name, preemptor)
 				behavioral.ExpectWorkloadsToBeAdmitted(ctx, k8sClient, preemptor)
-				behavioral.ExpectWorkloadsToBePending(ctx, k8sClient, longRunningWorkload)
-				behavioral.ExpectWorkloadsToBeAdmitted(ctx, k8sClient, shortRunningWorkload)
-				gomega.Consistently(func(g gomega.Gomega) {
-					g.Expect(behavioral.FilterEvictedWorkloads(ctx, k8sClient, shortRunningWorkload)).To(gomega.BeEmpty())
-				}, behavioral.ConsistentDuration, behavioral.ShortInterval).Should(gomega.Succeed())
+				behavioral.ExpectWorkloadsNotEvictedConsistently(ctx, k8sClient, preemptor)
 			})
 		})
 	})
 
-	ginkgo.When("SinceCreation constraint is configured to evict long-running workloads", func() {
+	ginkgo.When("Execution constraint is configured to allow preemptions after a 60-second delay", func() {
 		var (
 			flavor *kueue.ResourceFlavor
 			cq     *kueue.ClusterQueue
@@ -161,16 +127,14 @@ var _ = ginkgo.Describe("ConfigurablePreemptions with TimeConstraints", ginkgo.L
 			config *kueuealpha.PreemptionConfig
 		)
 
-		minimumAcceptanceDuration := time.Hour
-
 		ginkgo.BeforeEach(func() {
-			configName := "since-creation-config"
+			configName := "execution-config"
 			config = kueuetestalpha1.MakePreemptionConfig(configName).
-				Rule("since-creation-constraint",
+				Rule("execution-constraint",
 					kueuealpha.Always,
 					kueuetestalpha1.MakeCandidateSelector(kueuealpha.WithinClusterQueue).
-						SinceCreation(kueuetestalpha1.MakeDurationConstraint().
-							MinSeconds(int32(minimumAcceptanceDuration.Seconds())).Obj()).
+						Priority(kueuealpha.Base, kueuealpha.LessThan).
+						Execution(kueuetestalpha1.MakeDurationConstraint().MinSeconds(60).Obj()).
 						Obj()).
 				Obj()
 			behavioral.MustCreate(ctx, k8sClient, config)
@@ -180,7 +144,7 @@ var _ = ginkgo.Describe("ConfigurablePreemptions with TimeConstraints", ginkgo.L
 
 			cq = utiltestingapi.MakeClusterQueue("cluster-queue").
 				ResourceGroup(*utiltestingapi.MakeFlavorQuotas(flavor.Name).
-					Resource(corev1.ResourceCPU, "2").Obj()).
+					Resource(corev1.ResourceCPU, "1").Obj()).
 				Annotation(kueuealpha.PreemptionConfigNameAnnotation, configName).
 				Obj()
 			behavioral.CreateClusterQueuesAndWaitForActive(ctx, k8sClient, cq)
@@ -197,60 +161,33 @@ var _ = ginkgo.Describe("ConfigurablePreemptions with TimeConstraints", ginkgo.L
 			behavioral.ExpectObjectToBeDeleted(ctx, k8sClient, config, true)
 		})
 
-		ginkgo.It("Evicts long-running workloads", func() {
-			var longRunningWorkload, shortRunningWorkload, preemptor *kueue.Workload
+		ginkgo.It("should not evict a newly admitted workload before the minimum execution duration is reached", func() {
+			var workload *kueue.Workload
 
-			ginkgo.By("Create and admit long-running workload", func() {
-				longRunningWorkload = utiltestingapi.MakeWorkload("long-running-workload", ns.Name).
+			ginkgo.By("Creating and admitting workload", func() {
+				workload = utiltestingapi.MakeWorkload("workload", ns.Name).
 					Queue(kueue.LocalQueueName(lq.Name)).
+					Priority(10).
 					Request(corev1.ResourceCPU, "1").
 					Obj()
 
-				behavioral.MustCreate(ctx, k8sClient, longRunningWorkload)
-				behavioral.ExpectWorkloadsToHaveQuotaReservation(ctx, k8sClient, cq.Name, longRunningWorkload)
-				behavioral.ExpectWorkloadsToBeAdmitted(ctx, k8sClient, longRunningWorkload)
-
-				// Align the fakeClock with response from apiserver before advancing.
-				fakeClock.SetTime(longRunningWorkload.CreationTimestamp.Time)
-
-				fakeClock.Step(time.Second)
-				behavioral.WaitForNextSecondAfterCreation(longRunningWorkload)
+				behavioral.MustCreate(ctx, k8sClient, workload)
+				behavioral.ExpectWorkloadsToHaveQuotaReservation(ctx, k8sClient, cq.Name, workload)
+				behavioral.ExpectWorkloadsToBeAdmitted(ctx, k8sClient, workload)
 			})
 
-			ginkgo.By("Create and admit short-running", func() {
-				shortRunningWorkload = utiltestingapi.MakeWorkload("short-running-workload", ns.Name).
+			ginkgo.By("Checking that workload cannot be preempted because it doesn't satisfy Execution time constraint", func() {
+				preemptor := utiltestingapi.MakeWorkload("preemptor", ns.Name).
 					Queue(kueue.LocalQueueName(lq.Name)).
+					Priority(20).
 					Request(corev1.ResourceCPU, "1").
 					Obj()
 
-				behavioral.MustCreate(ctx, k8sClient, shortRunningWorkload)
-				behavioral.ExpectWorkloadsToHaveQuotaReservation(ctx, k8sClient, cq.Name, shortRunningWorkload)
-				behavioral.ExpectWorkloadsToBeAdmitted(ctx, k8sClient, shortRunningWorkload)
-				gomega.Consistently(func(g gomega.Gomega) {
-					g.Expect(behavioral.FilterEvictedWorkloads(ctx, k8sClient, longRunningWorkload, shortRunningWorkload)).To(gomega.BeEmpty())
-				}, behavioral.ConsistentDuration, behavioral.ShortInterval).Should(gomega.Succeed())
-			})
-
-			ginkgo.By("Create 'preemptor' workload which isn't satisfying preemption configuration right now", func() {
-				preemptor = utiltestingapi.MakeWorkload("preemptor", ns.Name).
-					Queue(kueue.LocalQueueName(lq.Name)).
-					Request(corev1.ResourceCPU, "1").
-					Obj()
 				behavioral.MustCreate(ctx, k8sClient, preemptor)
 				behavioral.ExpectWorkloadsToBePending(ctx, k8sClient, preemptor)
-			})
-
-			ginkgo.By("'preemptor' evicts long-running-workload after some time once matching preemption configuration", func() {
-				fakeClock.Step(minimumAcceptanceDuration - time.Second)
-
-				behavioral.FinishEvictionForWorkloads(ctx, k8sClient, longRunningWorkload)
-				behavioral.ExpectWorkloadsToHaveQuotaReservation(ctx, k8sClient, cq.Name, preemptor)
-				behavioral.ExpectWorkloadsToBeAdmitted(ctx, k8sClient, preemptor)
-				behavioral.ExpectWorkloadsToBePending(ctx, k8sClient, longRunningWorkload)
-				behavioral.ExpectWorkloadsToBeAdmitted(ctx, k8sClient, shortRunningWorkload)
-				gomega.Consistently(func(g gomega.Gomega) {
-					g.Expect(behavioral.FilterEvictedWorkloads(ctx, k8sClient, shortRunningWorkload)).To(gomega.BeEmpty())
-				}, behavioral.ConsistentDuration, behavioral.ShortInterval).Should(gomega.Succeed())
+				behavioral.ExpectWorkloadsToBeAdmitted(ctx, k8sClient, workload)
+				behavioral.ExpectPendingWorkloadsMetric(cq, 0, 1)
+				behavioral.ExpectWorkloadsNotEvictedConsistently(ctx, k8sClient, workload)
 			})
 		})
 	})
