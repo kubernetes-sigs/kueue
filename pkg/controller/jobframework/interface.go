@@ -273,6 +273,12 @@ type JobWithCustomAnnotations interface {
 	GetCustomAnnotations(ctx context.Context, c client.Client) (map[string]string, error)
 }
 
+// JobWithScaleUpBatching optionally supplies the minimum scale-up size that
+// should be published immediately.
+type JobWithScaleUpBatching interface {
+	ScaleUpBatchSize() (int32, bool)
+}
+
 // ElasticWorkloadNameProvider is an optional interface that provides additional
 // information for building workload names for elastic jobs.
 type ElasticWorkloadNameProvider interface {

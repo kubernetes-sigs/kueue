@@ -174,6 +174,12 @@ const (
 	// ElasticJobsViaWorkloadSlices enables workload-slices support.
 	ElasticJobsViaWorkloadSlices featuregate.Feature = "ElasticJobsViaWorkloadSlices"
 
+	// owner: @zhengchenyu
+	//
+	// Defers scale-ups below the job's batch size until one minute after the
+	// active workload slice reserved quota.
+	ElasticJobsViaWorkloadSlicesWithScaleUpBatching featuregate.Feature = "ElasticJobsViaWorkloadSlicesWithScaleUpBatching"
+
 	// owner: @neilb-dotcom
 	// kep: https://github.com/kubernetes-sigs/kueue/tree/main/keps/14615-elastic-jobs-provisioning-request-scope
 	//
@@ -1132,6 +1138,7 @@ var defaultFeatureGateDependencies = map[featuregate.Feature][]featuregate.Featu
 	TASLeaderPodSetFeasibility:                          {TopologyAwareScheduling},
 	TASRecomputeAssignmentWithinSchedulingCycle:         {TopologyAwareScheduling},
 	ElasticJobsViaWorkloadSlicesWithTAS:                 {ElasticJobsViaWorkloadSlices, TopologyAwareScheduling},
+	ElasticJobsViaWorkloadSlicesWithScaleUpBatching:     {ElasticJobsViaWorkloadSlices},
 	ElasticJobsViaWorkloadSlicesFlavorChangeFromZero:    {ElasticJobsViaWorkloadSlices},
 	MultiKueueRayInTreeAutoscaling:                      {MultiKueue, ElasticJobsViaWorkloadSlices, SkipChildJobSuspension},
 	KueueDRAIntegrationExtendedResource:                 {KueueDRAIntegration},
@@ -1232,6 +1239,9 @@ var defaultVersionedFeatureGates = map[featuregate.Feature]featuregate.Versioned
 	ElasticJobsViaWorkloadSlices: {
 		{Version: version.MustParse("0.13"), Default: false, PreRelease: featuregate.Alpha},
 		{Version: version.MustParse("0.18"), Default: true, PreRelease: featuregate.Beta},
+	},
+	ElasticJobsViaWorkloadSlicesWithScaleUpBatching: {
+		{Version: version.MustParse("0.22"), Default: false, PreRelease: featuregate.Alpha},
 	},
 	ElasticJobsViaWorkloadSlicesForProvisioningRequests: {
 		{Version: version.MustParse("0.20"), Default: false, PreRelease: featuregate.Alpha},
