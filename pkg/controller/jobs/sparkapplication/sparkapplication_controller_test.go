@@ -1217,6 +1217,19 @@ func TestRestorePodSetsInfo(t *testing.T) {
 		ExecutorTemplate(emptyExecutorPodTemplateSpec.DeepCopy()).
 		ExecutorInstances(2).
 		Obj()
+	tolerationWithSeconds := corev1.Toleration{
+		Key:               corev1.TaintNodeNotReady,
+		Operator:          corev1.TolerationOpExists,
+		Effect:            corev1.TaintEffectNoExecute,
+		TolerationSeconds: new(int64(300)),
+	}
+	sparkAppWithTolerationSeconds := testSparkApp.Clone().
+		DriverTolerations([]corev1.Toleration{*tolerationWithSeconds.DeepCopy()}).
+		DriverTemplate(emptyDriverPodTemplateSpec.DeepCopy()).
+		ExecutorTolerations([]corev1.Toleration{*tolerationWithSeconds.DeepCopy()}).
+		ExecutorTemplate(emptyExecutorPodTemplateSpec.DeepCopy()).
+		ExecutorInstances(3).
+		Obj()
 
 	cases := map[string]struct {
 		sparkApp     *sparkappv1beta2.SparkApplication
@@ -1224,6 +1237,25 @@ func TestRestorePodSetsInfo(t *testing.T) {
 		wantSparkApp *sparkappv1beta2.SparkApplication
 		wantChanged  bool
 	}{
+		"should not report a change for equal tolerations that set tolerationSeconds": {
+			// The PodSet info holds its own copies of the tolerations, so their
+			// tolerationSeconds pointers differ from the SparkApplication's while
+			// the values are the same.
+			sparkApp: sparkAppWithTolerationSeconds.DeepCopy(),
+			podsetsInfo: []podset.PodSetInfo{
+				{
+					Name:        driverPodSetName,
+					Tolerations: []corev1.Toleration{*tolerationWithSeconds.DeepCopy()},
+				},
+				{
+					Name:        executorPodSetName,
+					Tolerations: []corev1.Toleration{*tolerationWithSeconds.DeepCopy()},
+					Count:       3,
+				},
+			},
+			wantSparkApp: sparkAppWithTolerationSeconds.DeepCopy(),
+			wantChanged:  false,
+		},
 		"should restore PodSet info to the SparkApplication": {
 			sparkApp: testSparkApp.DeepCopy(),
 			podsetsInfo: []podset.PodSetInfo{

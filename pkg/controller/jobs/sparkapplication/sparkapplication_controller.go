@@ -26,6 +26,7 @@ import (
 	sparkv1beta2 "github.com/kubeflow/spark-operator/v2/api/v1beta2"
 	sparkcommon "github.com/kubeflow/spark-operator/v2/pkg/common"
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/equality"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
@@ -342,7 +343,8 @@ func (j *SparkApplication) RestorePodSetsInfo(ctx context.Context, podSetsInfo [
 			sparkPodSpec.NodeSelector = maps.Clone(podSetInfo.NodeSelector)
 			changed = true
 		}
-		if !slices.Equal(sparkPodSpec.Tolerations, podSetInfo.Tolerations) {
+		// Toleration.TolerationSeconds is a pointer, so compare values, not addresses.
+		if !equality.Semantic.DeepEqual(sparkPodSpec.Tolerations, podSetInfo.Tolerations) {
 			sparkPodSpec.Tolerations = slices.Clone(podSetInfo.Tolerations)
 			changed = true
 		}
