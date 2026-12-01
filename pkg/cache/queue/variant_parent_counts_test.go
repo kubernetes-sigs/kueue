@@ -126,14 +126,6 @@ func TestVariantParentCountsExcess(t *testing.T) {
 }
 
 func TestPendingResourcesCountEachParentOnce(t *testing.T) {
-	type step struct {
-		name string
-		do   func(logr.Logger, *ClusterQueue)
-		// wantCPU and wantCPUGateOff are the pending CPU after the step with
-		// the ConcurrentAdmission gate enabled and disabled.
-		wantCPU        string
-		wantCPUGateOff string
-	}
 	now := time.Now()
 	variant := func(log logr.Logger, i int, cpu string) *workload.Info {
 		return workload.NewInfo(log, utiltestingapi.MakeWorkload(fmt.Sprintf("variant-%d", i), defaultNamespace).
@@ -143,44 +135,50 @@ func TestPendingResourcesCountEachParentOnce(t *testing.T) {
 			Request(corev1.ResourceCPU, cpu).
 			Obj())
 	}
-	var popped *workload.Info
-	steps := []step{
-		{
-			name:           "three Variants of one Parent and one regular Workload pending",
+	// Each case starts with three Variants of one Parent requesting 1 CPU each
+	// and one regular Workload requesting 2 CPU, all pending.
+	tests := map[string]struct {
+		do func(logr.Logger, *ClusterQueue)
+		// wantCPU and wantCPUGateOff are the pending CPU with the
+		// ConcurrentAdmission gate enabled and disabled.
+		wantCPU        string
+		wantCPUGateOff string
+	}{
+		"three Variants of one Parent and one regular Workload pending": {
 			do:             func(logr.Logger, *ClusterQueue) {},
 			wantCPU:        "3",
 			wantCPUGateOff: "5",
 		},
-		{
-			name: "one Variant checked out",
+		"one Variant checked out": {
 			do: func(_ logr.Logger, cq *ClusterQueue) {
-				popped = cq.Pop()
+				cq.Pop()
 			},
 			wantCPU:        "3",
 			wantCPUGateOff: "5",
 		},
-		{
-			name: "the checked-out Variant requeued as inadmissible",
+		"the checked-out Variant requeued as inadmissible": {
 			do: func(log logr.Logger, cq *ClusterQueue) {
-				cq.requeueIfNotPresent(log, popped, false, RequeueReasonGeneric, "")
+				cq.requeueIfNotPresent(log, cq.Pop(), false, RequeueReasonGeneric, "")
 			},
 			wantCPU:        "3",
 			wantCPUGateOff: "5",
 		},
-		{
-			// The Parent's requests are taken from the Variant updated last.
-			name: "one Variant in the heap updated to request 2 CPU",
+		// The Parent's requests are taken from the Variant updated last.
+		"one Variant inadmissible and one Variant in the heap updated to request 2 CPU": {
 			do: func(log logr.Logger, cq *ClusterQueue) {
+				cq.requeueIfNotPresent(log, cq.Pop(), false, RequeueReasonGeneric, "")
 				cq.PushOrUpdate(variant(log, 2, "2"))
 			},
 			wantCPU:        "4",
 			wantCPUGateOff: "6",
 		},
-		{
-			// The inflight Variants are the only Variants of the Parent left, and
-			// request different CPU.
-			name: "the inadmissible Variant deleted and the other two checked out",
+		// The inflight Variants are the only Variants of the Parent left, and
+		// request different CPU.
+		"only two checked-out Variants requesting different CPU left": {
 			do: func(log logr.Logger, cq *ClusterQueue) {
+				popped := cq.Pop()
+				cq.requeueIfNotPresent(log, popped, false, RequeueReasonGeneric, "")
+				cq.PushOrUpdate(variant(log, 2, "2"))
 				cq.Delete(log, workload.Key(popped.Obj))
 				cq.Pop()
 				cq.Pop()
@@ -188,9 +186,14 @@ func TestPendingResourcesCountEachParentOnce(t *testing.T) {
 			wantCPU:        "4",
 			wantCPUGateOff: "5",
 		},
-		{
-			name: "the checked-out Variants deleted",
+		"all Variants deleted": {
 			do: func(log logr.Logger, cq *ClusterQueue) {
+				popped := cq.Pop()
+				cq.requeueIfNotPresent(log, popped, false, RequeueReasonGeneric, "")
+				cq.PushOrUpdate(variant(log, 2, "2"))
+				cq.Delete(log, workload.Key(popped.Obj))
+				cq.Pop()
+				cq.Pop()
 				cq.Delete(log, workload.NewReference(defaultNamespace, "variant-1"))
 				cq.Delete(log, workload.NewReference(defaultNamespace, "variant-2"))
 			},
@@ -198,29 +201,31 @@ func TestPendingResourcesCountEachParentOnce(t *testing.T) {
 			wantCPUGateOff: "2",
 		},
 	}
-	for _, gateOn := range []bool{true, false} {
-		t.Run(fmt.Sprintf("ConcurrentAdmission=%t", gateOn), func(t *testing.T) {
-			features.SetFeatureGateDuringTest(t, features.ConcurrentAdmission, gateOn)
-			ctx, log := utiltesting.ContextWithLog(t)
-			cq := newClusterQueueImpl(ctx, nil, defaultOrdering, testingclock.NewFakeClock(now))
-			for i := range 3 {
-				cq.PushOrUpdate(variant(log, i, "1"))
-			}
-			cq.PushOrUpdate(workload.NewInfo(log, utiltestingapi.MakeWorkload("regular", defaultNamespace).
-				Queue("lq").
-				Creation(now.Add(3*time.Second)).
-				Request(corev1.ResourceCPU, "2").
-				Obj()))
-			for _, s := range steps {
-				s.do(log, cq)
-				want := s.wantCPU
-				if !gateOn {
-					want = s.wantCPUGateOff
-				}
-				wantAmount := resources.AmountFromQuantity(corev1.ResourceCPU, resource.MustParse(want))
-				if got := cq.pendingResources()[corev1.ResourceCPU]; !got.Equal(wantAmount) {
-					t.Errorf("After %q: pending CPU = %sm, want %sm (%s CPU)", s.name, got, wantAmount, want)
-				}
+	for name, tc := range tests {
+		t.Run(name, func(t *testing.T) {
+			for _, gateOn := range []bool{true, false} {
+				t.Run(fmt.Sprintf("ConcurrentAdmission=%t", gateOn), func(t *testing.T) {
+					features.SetFeatureGateDuringTest(t, features.ConcurrentAdmission, gateOn)
+					ctx, log := utiltesting.ContextWithLog(t)
+					cq := newClusterQueueImpl(ctx, nil, defaultOrdering, testingclock.NewFakeClock(now))
+					for i := range 3 {
+						cq.PushOrUpdate(variant(log, i, "1"))
+					}
+					cq.PushOrUpdate(workload.NewInfo(log, utiltestingapi.MakeWorkload("regular", defaultNamespace).
+						Queue("lq").
+						Creation(now.Add(3*time.Second)).
+						Request(corev1.ResourceCPU, "2").
+						Obj()))
+					tc.do(log, cq)
+					want := tc.wantCPU
+					if !gateOn {
+						want = tc.wantCPUGateOff
+					}
+					wantAmount := resources.AmountFromQuantity(corev1.ResourceCPU, resource.MustParse(want))
+					if got := cq.pendingResources()[corev1.ResourceCPU]; !got.Equal(wantAmount) {
+						t.Errorf("pending CPU = %sm, want %sm (%s CPU)", got, wantAmount, want)
+					}
+				})
 			}
 		})
 	}
