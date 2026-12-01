@@ -119,16 +119,14 @@ func TestGetAssignmentsPreemption(t *testing.T) {
 				).
 				Obj()
 			lq := utiltestingapi.MakeLocalQueue("limits-lq", "default").ClusterQueue("limits-cq").Obj()
-			cl := utiltesting.NewClientBuilder().WithObjects(
+			builder := utiltesting.NewClientBuilder().WithObjects(
 				utiltesting.MakeNamespace("default"),
-				rfOnDemand, rfSpot, cq, lq, preemptionCfg, preemptionLimit, limitExhaustedVictim, incoming,
-			).Build()
-
-			if tc.omitConfig {
-				if err := cl.Delete(ctx, preemptionCfg); err != nil {
-					t.Fatalf("deleting config: %v", err)
-				}
+				rfOnDemand, rfSpot, cq, lq, preemptionLimit, limitExhaustedVictim, incoming,
+			)
+			if !tc.omitConfig {
+				builder.WithObjects(preemptionCfg)
 			}
+			cl := builder.Build()
 
 			cqCache := schdcache.New(cl)
 			cqCache.AddOrUpdateResourceFlavor(log, rfOnDemand)
