@@ -917,8 +917,15 @@ func (w *wlReconciler) reconcileRemoteEviction(
 
 	// workload evicted on manager cluster
 	if workloadevict.IsEvicted(group.local) {
-		if _, err := jobframework.ValidateRemoteObjectOwnership(ctx, remoteCl, group.controllerKey, group.jobAdapter.GVK(), w.origin); err != nil {
+		exists, err := jobframework.ValidateRemoteObjectOwnership(ctx, remoteCl, group.controllerKey, group.jobAdapter.GVK(), w.origin)
+		if err != nil {
 			return true, reconcile.Result{}, fmt.Errorf("validating remote controller object on worker cluster %q: %w", evictedRemote, err)
+		}
+		// A remote workload that the worker evicted before admitting it, for example after
+		// step 4b deactivated it, has no remote job. Do not create one for a workload that
+		// is evicted on the manager.
+		if !exists {
+			return true, reconcile.Result{}, nil
 		}
 
 		deferred, err := group.jobAdapter.SyncJob(ctx, w.client, remoteCl, group.controllerKey, group.local.Name, w.origin)
