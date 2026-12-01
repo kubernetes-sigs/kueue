@@ -355,7 +355,7 @@ func nextProvisioningRequestAttempt(
 	req *autoscaling.ProvisioningRequest,
 ) (int32, bool) {
 	if ac != nil && ac.State != kueue.CheckStatePending {
-		// Skip creating new ProvReqs for non-Pending checks (Ready done; Retry/Rejected wait for eviction)
+		// Skip creating new ProvReqs for non-Pending checks (Ready done; Retry/Rejected wait for eviction).
 		log.V(3).Info("Skip creating ProvReq for admission check which is not Pending", "admissionCheck", klog.KRef("", string(checkName)), "state", ac.State)
 		return 0, false
 	}
