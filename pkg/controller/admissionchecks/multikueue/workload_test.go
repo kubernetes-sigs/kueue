@@ -1870,7 +1870,7 @@ func TestWlReconcile(t *testing.T) {
 					Key:       client.ObjectKeyFromObject(baseWorkloadBuilder.DeepCopy()),
 					EventType: "Warning",
 					Reason:    "MultiKueue",
-					Message:   `Worker cluster "worker1" dropped spec.podSets[].partialScaleUp, so it admits the remote Workload only at its full count`,
+					Message:   `Worker cluster "worker1" dropped spec.podSets[].partialScaleUp, so it admits the affected PodSets only at their full count`,
 				},
 			},
 		},
@@ -7167,41 +7167,218 @@ func TestSyncToSingleClusterWithRejectedPartialScaleUp(t *testing.T) {
 }
 
 func TestOnlyFloorEncodingDiffers(t *testing.T) {
-	typed := utiltestingapi.MakeWorkload("wl1", TestNamespace).
-		PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 4).PartialScaleUpMinCount(2).Obj())
-	legacy := utiltestingapi.MakeWorkload("wl1", TestNamespace).
-		PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 4).SetMinimumCount(2).Obj())
+	features.SetFeatureGatesDuringTest(t, map[featuregate.Feature]bool{
+		features.ElasticJobsViaWorkloadSlices:                          true,
+		features.ElasticJobsViaWorkloadSlicesWithPartialReplicaScaleUp: true,
+	})
+	elastic := utiltestingapi.MakeWorkload("wl1", TestNamespace).
+		Annotation(workloadslicing.EnabledAnnotationKey, workloadslicing.EnabledAnnotationValue)
+	remote := elastic.Clone().Label(kueue.MultiKueueOriginLabel, defaultOrigin)
+	typed := *utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 4).PartialScaleUpMinCount(2).Obj()
+	legacy := *utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 4).SetMinimumCount(2).Obj()
 	cases := map[string]struct {
 		local, remote *kueue.Workload
 		want          bool
 	}{
-		"local typed, remote legacy": {local: typed.Clone().Obj(), remote: legacy.Clone().Obj(), want: true},
-		"local legacy, remote typed": {local: legacy.Clone().Obj(), remote: typed.Clone().Obj(), want: true},
-		"same encoding":              {local: typed.Clone().Obj(), remote: typed.Clone().Obj()},
+		"local typed, remote legacy": {local: elastic.Clone().PodSets(typed).Obj(), remote: remote.Clone().PodSets(legacy).Obj(), want: true},
+		"local legacy, remote typed": {local: elastic.Clone().PodSets(legacy).Obj(), remote: remote.Clone().PodSets(typed).Obj(), want: true},
+		"same encoding":              {local: elastic.Clone().PodSets(typed).Obj(), remote: remote.Clone().PodSets(typed).Obj()},
 		"different floor": {
-			local:  legacy.Clone().Obj(),
-			remote: utiltestingapi.MakeWorkload("wl1", TestNamespace).PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 4).PartialScaleUpMinCount(1).Obj()).Obj(),
+			local:  elastic.Clone().PodSets(legacy).Obj(),
+			remote: remote.Clone().PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 4).PartialScaleUpMinCount(1).Obj()).Obj(),
 		},
 		"different count": {
-			local:  legacy.Clone().Obj(),
-			remote: utiltestingapi.MakeWorkload("wl1", TestNamespace).PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 3).PartialScaleUpMinCount(2).Obj()).Obj(),
+			local:  elastic.Clone().PodSets(legacy).Obj(),
+			remote: remote.Clone().PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 3).PartialScaleUpMinCount(2).Obj()).Obj(),
 		},
 		"floorless remote": {
-			local:  typed.Clone().Obj(),
-			remote: utiltestingapi.MakeWorkload("wl1", TestNamespace).PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 4).Obj()).Obj(),
+			local:  elastic.Clone().PodSets(typed).Obj(),
+			remote: remote.Clone().PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 4).Obj()).Obj(),
 		},
 		"another spec change": {
-			local: legacy.Clone().Obj(),
-			remote: utiltestingapi.MakeWorkload("wl1", TestNamespace).
-				PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 4).PartialScaleUpMinCount(2).Image("example.com/changed").Obj()).
-				Obj(),
+			local:  elastic.Clone().PodSets(legacy).Obj(),
+			remote: remote.Clone().PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 4).PartialScaleUpMinCount(2).Image("example.com/changed").Obj()).Obj(),
+		},
+		// The minCount of a Workload that is not elastic is a partial admission minimum, not a floor.
+		"classic minCount on a Workload that is not elastic": {
+			local:  utiltestingapi.MakeWorkload("wl1", TestNamespace).PodSets(legacy).Obj(),
+			remote: utiltestingapi.MakeWorkload("wl1", TestNamespace).Label(kueue.MultiKueueOriginLabel, defaultOrigin).PodSets(typed).Obj(),
 		},
 	}
 	for name, tc := range cases {
 		t.Run(name, func(t *testing.T) {
-			if got := onlyFloorEncodingDiffers(tc.local.Spec, tc.remote.Spec); got != tc.want {
+			if got := onlyFloorEncodingDiffers(tc.local, tc.remote); got != tc.want {
 				t.Errorf("onlyFloorEncodingDiffers() = %v, want %v", got, tc.want)
 			}
 		})
+	}
+}
+
+func TestMigrateRemoteFloors(t *testing.T) {
+	features.SetFeatureGatesDuringTest(t, map[featuregate.Feature]bool{
+		features.ElasticJobsViaWorkloadSlices:                          true,
+		features.ElasticJobsViaWorkloadSlicesWithPartialReplicaScaleUp: true,
+	})
+	local := utiltestingapi.MakeWorkload("wl1", TestNamespace).
+		Annotation(workloadslicing.EnabledAnnotationKey, workloadslicing.EnabledAnnotationValue).
+		PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 4).PartialScaleUpMinCount(2).Obj()).
+		Obj()
+	legacyRemote := utiltestingapi.MakeWorkload("wl1", TestNamespace).
+		Annotation(workloadslicing.EnabledAnnotationKey, workloadslicing.EnabledAnnotationValue).
+		Label(kueue.MultiKueueOriginLabel, defaultOrigin).
+		PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 4).SetMinimumCount(2).Obj()).
+		Obj()
+	cases := map[string]struct {
+		updateErr    func(wl, old *kueue.Workload) error
+		wantErr      error
+		wantMigrated bool
+		wantRemote   *kueue.Workload
+	}{
+		"worker with partial scale-up enabled moves the floor": {
+			wantMigrated: true,
+			wantRemote: utiltestingapi.MakeWorkload("wl1", TestNamespace).
+				Annotation(workloadslicing.EnabledAnnotationKey, workloadslicing.EnabledAnnotationValue).
+				Label(kueue.MultiKueueOriginLabel, defaultOrigin).
+				PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 4).PartialScaleUpMinCount(2).Obj()).
+				Obj(),
+		},
+		"worker with partial scale-up disabled keeps the legacy floor": {
+			updateErr: func(wl, old *kueue.Workload) error {
+				return workerWebhookDenial(t, wl, old)
+			},
+			wantMigrated: true,
+			wantRemote:   legacyRemote,
+		},
+		"forbidden update for another reason is returned": {
+			updateErr: func(wl, _ *kueue.Workload) error {
+				return apierrors.NewForbidden(kueue.Resource("workloads"), wl.Name, errors.New(`User "manager" cannot update resource "workloads"`))
+			},
+			wantErr:    cmpopts.AnyError,
+			wantRemote: legacyRemote,
+		},
+		"webhook denial for another reason is returned": {
+			updateErr: func(wl, _ *kueue.Workload) error {
+				return &apierrors.StatusError{ErrStatus: metav1.Status{
+					Status:  metav1.StatusFailure,
+					Code:    http.StatusForbidden,
+					Reason:  metav1.StatusReasonForbidden,
+					Message: `admission webhook "vworkload.kb.io" denied the request: spec.priorityClassRef: Invalid value: "x": not found`,
+				}}
+			},
+			wantErr:    cmpopts.AnyError,
+			wantRemote: legacyRemote,
+		},
+		"webhook denial with another cause besides partialScaleUp is returned": {
+			updateErr: func(wl, _ *kueue.Workload) error {
+				return &apierrors.StatusError{ErrStatus: metav1.Status{
+					Status: metav1.StatusFailure,
+					Code:   http.StatusForbidden,
+					Reason: metav1.StatusReasonForbidden,
+					Message: `admission webhook "vworkload.kb.io" denied the request: [spec.priorityClassRef: Invalid value: "x": not found, ` +
+						`spec.podSets[0].partialScaleUp: Forbidden: requires an elastic Workload and the partial replica scale-up feature gate]`,
+				}}
+			},
+			wantErr:    cmpopts.AnyError,
+			wantRemote: legacyRemote,
+		},
+		"invalid update is returned": {
+			updateErr: func(wl, _ *kueue.Workload) error {
+				return apierrors.NewInvalid(kueue.SchemeGroupVersion.WithKind("Workload").GroupKind(), wl.Name, field.ErrorList{
+					field.Forbidden(field.NewPath("spec", "podSets").Index(0).Child("partialScaleUp"), "not allowed"),
+				})
+			},
+			wantErr:    cmpopts.AnyError,
+			wantRemote: legacyRemote,
+		},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			ctx, _ := utiltesting.ContextWithLog(t)
+			worker := utiltesting.NewClientBuilder().WithObjects(legacyRemote.DeepCopy()).WithInterceptorFuncs(interceptor.Funcs{
+				Update: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.UpdateOption) error {
+					if tc.updateErr != nil {
+						old := &kueue.Workload{}
+						if err := c.Get(ctx, client.ObjectKeyFromObject(obj), old); err != nil {
+							return err
+						}
+						if err := tc.updateErr(obj.(*kueue.Workload), old); err != nil {
+							return err
+						}
+					}
+					return c.Update(ctx, obj, opts...)
+				},
+			}).Build()
+			remote := &kueue.Workload{}
+			if err := worker.Get(ctx, client.ObjectKeyFromObject(legacyRemote), remote); err != nil {
+				t.Fatal(err)
+			}
+			migrated, err := migrateRemoteFloors(ctx, worker, local, remote)
+			if diff := cmp.Diff(tc.wantErr, err, cmpopts.EquateErrors()); diff != "" {
+				t.Errorf("migrateRemoteFloors() unexpected error (-want/+got):\n%s", diff)
+			}
+			if migrated != tc.wantMigrated {
+				t.Errorf("migrateRemoteFloors() = %v, want %v", migrated, tc.wantMigrated)
+			}
+			got := &kueue.Workload{}
+			if err := worker.Get(ctx, client.ObjectKeyFromObject(legacyRemote), got); err != nil {
+				t.Fatal(err)
+			}
+			if diff := cmp.Diff(tc.wantRemote, got, cmpopts.IgnoreFields(metav1.ObjectMeta{}, "ResourceVersion"), cmpopts.EquateEmpty()); diff != "" {
+				t.Errorf("unexpected worker Workload (-want/+got):\n%s", diff)
+			}
+		})
+	}
+}
+
+func TestApplyInPlaceSpecUpdatesKeepsPriorityBoostWithFloorMismatch(t *testing.T) {
+	features.SetFeatureGatesDuringTest(t, map[featuregate.Feature]bool{
+		features.ElasticJobsViaWorkloadSlices:                          true,
+		features.ElasticJobsViaWorkloadSlicesWithPartialReplicaScaleUp: true,
+		features.PriorityBoost:                                         true,
+	})
+	local := utiltestingapi.MakeWorkload("wl1", TestNamespace).
+		Annotation(workloadslicing.EnabledAnnotationKey, workloadslicing.EnabledAnnotationValue).
+		PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 4).PartialScaleUpMinCount(2).Obj()).
+		PriorityBoost(200).
+		Obj()
+	remote := utiltestingapi.MakeWorkload("wl1", TestNamespace).
+		Annotation(workloadslicing.EnabledAnnotationKey, workloadslicing.EnabledAnnotationValue).
+		Label(kueue.MultiKueueOriginLabel, defaultOrigin)
+	cases := map[string]kueue.PodSet{
+		"worker dropped partialScaleUp":      *utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 4).Obj(),
+		"worker holds the floor in minCount": *utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 4).SetMinimumCount(2).Obj(),
+	}
+	for name, remotePodSet := range cases {
+		t.Run(name, func(t *testing.T) {
+			_, log := utiltesting.ContextWithLog(t)
+			got := remote.Clone().PodSets(remotePodSet).Obj()
+			if !applyInPlaceSpecUpdates(log, local, got) {
+				t.Fatal("applyInPlaceSpecUpdates() = false, want true")
+			}
+			want := remote.Clone().PodSets(remotePodSet).PriorityBoost(200).Obj()
+			if diff := cmp.Diff(want.Spec, got.Spec); diff != "" {
+				t.Errorf("unexpected worker spec (-want/+got):\n%s", diff)
+			}
+		})
+	}
+}
+
+func TestRemoteDroppedPartialScaleUpOfSomePodSets(t *testing.T) {
+	features.SetFeatureGatesDuringTest(t, map[featuregate.Feature]bool{
+		features.ElasticJobsViaWorkloadSlices:                          true,
+		features.ElasticJobsViaWorkloadSlicesWithPartialReplicaScaleUp: true,
+	})
+	elastic := utiltestingapi.MakeWorkload("wl1", TestNamespace).
+		Annotation(workloadslicing.EnabledAnnotationKey, workloadslicing.EnabledAnnotationValue)
+	local := elastic.Clone().PodSets(
+		*utiltestingapi.MakePodSet("leader", 1).Obj(),
+		*utiltestingapi.MakePodSet("workers", 4).PartialScaleUpMinCount(2).Obj(),
+	).Obj()
+	remote := elastic.Clone().Label(kueue.MultiKueueOriginLabel, defaultOrigin).PodSets(
+		*utiltestingapi.MakePodSet("leader", 1).Obj(),
+		*utiltestingapi.MakePodSet("workers", 4).Obj(),
+	).Obj()
+	if !remoteDroppedPartialScaleUp(local, remote) {
+		t.Error("remoteDroppedPartialScaleUp() = false, want true when only one PodSet lost its floor")
 	}
 }
