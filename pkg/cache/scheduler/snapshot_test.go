@@ -1422,41 +1422,36 @@ func TestSnapshotUsesTASNodesOf(t *testing.T) {
 		utiltestingapi.MakeResourceFlavor("tas-rack-zone-a").TopologyName("rack").NodeLabel("zone", "a").Obj(),
 		utiltestingapi.MakeResourceFlavor("non-tas-zone-a").NodeLabel("zone", "a").Obj(),
 	}
-	makeNode := func(name string, labels map[string]string) *corev1.Node {
-		n := node.MakeNode(name).
-			Label(corev1.LabelHostname, name).
-			StatusAllocatable(corev1.ResourceList{
-				corev1.ResourceCPU:  resource.MustParse("2"),
-				corev1.ResourcePods: resource.MustParse("10"),
-			}).
-			Ready()
-		for k, v := range labels {
-			n = n.Label(k, v)
-		}
-		return n.Obj()
-	}
+	readyNode := node.MakeNode("").
+		StatusAllocatable(corev1.ResourceList{
+			corev1.ResourceCPU:  resource.MustParse("2"),
+			corev1.ResourcePods: resource.MustParse("10"),
+		}).
+		Ready()
 	nodes := []*corev1.Node{
-		makeNode("node-zone-a-pool-p", map[string]string{"zone": "a", "pool": "p", "rack": "r1"}),
-		makeNode("node-zone-a", map[string]string{"zone": "a", "rack": "r1"}),
+		readyNode.Clone().Name("node-zone-a-pool-p").
+			Label(corev1.LabelHostname, "node-zone-a-pool-p").
+			Label("zone", "a").Label("pool", "p").Label("rack", "r1").Obj(),
+		readyNode.Clone().Name("node-zone-a").
+			Label(corev1.LabelHostname, "node-zone-a").
+			Label("zone", "a").Label("rack", "r1").Obj(),
 	}
-	// admittedWorkload returns a Workload admitted with the flavor and, unless
-	// the level is empty, assigned to the domain of that topology level.
-	admittedWorkload := func(flavor kueue.ResourceFlavorReference, level, domain string) *kueue.Workload {
-		ps := utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 1).
-			Request(corev1.ResourceCPU, "1")
-		psa := utiltestingapi.MakePodSetAssignment(kueue.DefaultPodSetName).
-			Assignment(corev1.ResourceCPU, flavor, "1")
-		if level != "" {
-			ps = ps.RequiredTopologyRequest(level)
-			psa = psa.TopologyAssignment(utiltestingapi.MakeTopologyAssignment([]string{level}).
-				Domain(utiltestingapi.MakeTopologyDomainAssignment([]string{domain}, 1).Obj()).
-				Obj())
-		}
-		return utiltestingapi.MakeWorkload("wl", "").
-			PodSets(*ps.Obj()).
-			ReserveQuotaAt(utiltestingapi.MakeAdmission("cq").PodSets(psa.Obj()).Obj(), now).
-			Obj()
-	}
+	tasHostnameZoneA := utiltestingapi.MakeWorkload("wl", "").
+		PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 1).Request(corev1.ResourceCPU, "1").RequiredTopologyRequest(corev1.LabelHostname).Obj()).
+		ReserveQuotaAt(utiltestingapi.MakeAdmission("cq").PodSets(utiltestingapi.MakePodSetAssignment(kueue.DefaultPodSetName).Assignment(corev1.ResourceCPU, "tas-hostname-zone-a", "1").TopologyAssignment(utiltestingapi.MakeTopologyAssignment([]string{corev1.LabelHostname}).Domain(utiltestingapi.MakeTopologyDomainAssignment([]string{"node-zone-a"}, 1).Obj()).Obj()).Obj()).Obj(), now).
+		Obj()
+	tasHostnamePoolP := utiltestingapi.MakeWorkload("wl", "").
+		PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 1).Request(corev1.ResourceCPU, "1").RequiredTopologyRequest(corev1.LabelHostname).Obj()).
+		ReserveQuotaAt(utiltestingapi.MakeAdmission("cq").PodSets(utiltestingapi.MakePodSetAssignment(kueue.DefaultPodSetName).Assignment(corev1.ResourceCPU, "tas-hostname-pool-p", "1").TopologyAssignment(utiltestingapi.MakeTopologyAssignment([]string{corev1.LabelHostname}).Domain(utiltestingapi.MakeTopologyDomainAssignment([]string{"node-zone-a-pool-p"}, 1).Obj()).Obj()).Obj()).Obj(), now).
+		Obj()
+	tasRackZoneA := utiltestingapi.MakeWorkload("wl", "").
+		PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 1).Request(corev1.ResourceCPU, "1").RequiredTopologyRequest("rack").Obj()).
+		ReserveQuotaAt(utiltestingapi.MakeAdmission("cq").PodSets(utiltestingapi.MakePodSetAssignment(kueue.DefaultPodSetName).Assignment(corev1.ResourceCPU, "tas-rack-zone-a", "1").TopologyAssignment(utiltestingapi.MakeTopologyAssignment([]string{"rack"}).Domain(utiltestingapi.MakeTopologyDomainAssignment([]string{"node-zone-a"}, 1).Obj()).Obj()).Obj()).Obj(), now).
+		Obj()
+	nonTasZoneA := utiltestingapi.MakeWorkload("wl", "").
+		PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 1).Request(corev1.ResourceCPU, "1").Obj()).
+		ReserveQuotaAt(utiltestingapi.MakeAdmission("cq").PodSets(utiltestingapi.MakePodSetAssignment(kueue.DefaultPodSetName).Assignment(corev1.ResourceCPU, "non-tas-zone-a", "1").Obj()).Obj(), now).
+		Obj()
 
 	testCases := map[string]struct {
 		workload *kueue.Workload
@@ -1464,34 +1459,34 @@ func TestSnapshotUsesTASNodesOf(t *testing.T) {
 		want     bool
 	}{
 		"workload on the same flavor as the checked flavor": {
-			workload: admittedWorkload("tas-hostname-zone-a", corev1.LabelHostname, "node-zone-a"),
+			workload: tasHostnameZoneA,
 			flavors:  []kueue.ResourceFlavorReference{"tas-hostname-zone-a"},
 			want:     true,
 		},
 		"workload on another flavor, on a node shared with the checked flavor": {
-			workload: admittedWorkload("tas-hostname-pool-p", corev1.LabelHostname, "node-zone-a-pool-p"),
+			workload: tasHostnamePoolP,
 			flavors:  []kueue.ResourceFlavorReference{"tas-hostname-zone-a"},
 			want:     true,
 		},
 		"workload on another flavor, on a node not shared with the checked flavor": {
-			workload: admittedWorkload("tas-hostname-zone-a", corev1.LabelHostname, "node-zone-a"),
+			workload: tasHostnameZoneA,
 			flavors:  []kueue.ResourceFlavorReference{"tas-hostname-pool-p"},
 			want:     false,
 		},
 		"workload on a node of only one of the checked flavors": {
-			workload: admittedWorkload("tas-hostname-zone-a", corev1.LabelHostname, "node-zone-a"),
+			workload: tasHostnameZoneA,
 			flavors:  []kueue.ResourceFlavorReference{"tas-hostname-pool-p", "tas-hostname-zone-a"},
 			want:     true,
 		},
 		// Only flavors with a hostname leaf level account for the usage of each
 		// other on the nodes they share.
 		"workload on a node shared with a checked flavor without a hostname leaf level": {
-			workload: admittedWorkload("tas-hostname-zone-a", corev1.LabelHostname, "node-zone-a"),
+			workload: tasHostnameZoneA,
 			flavors:  []kueue.ResourceFlavorReference{"tas-rack-zone-a"},
 			want:     false,
 		},
 		"workload on a flavor without a hostname leaf level, on a rack named like a node of the checked flavor": {
-			workload: admittedWorkload("tas-rack-zone-a", "rack", "node-zone-a"),
+			workload: tasRackZoneA,
 			flavors:  []kueue.ResourceFlavorReference{"tas-hostname-zone-a"},
 			want:     false,
 		},
@@ -1499,7 +1494,7 @@ func TestSnapshotUsesTASNodesOf(t *testing.T) {
 		// only as non-TAS usage of the nodes, not as TAS usage of the workload, so
 		// such workloads never count as using the nodes of the checked flavor.
 		"workload on a flavor without TAS, on nodes shared with the checked flavor": {
-			workload: admittedWorkload("non-tas-zone-a", "", ""),
+			workload: nonTasZoneA,
 			flavors:  []kueue.ResourceFlavorReference{"tas-hostname-zone-a"},
 			want:     false,
 		},

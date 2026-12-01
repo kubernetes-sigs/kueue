@@ -79,9 +79,9 @@ func TestTopologySpreadCounts(t *testing.T) {
 	levels := []string{treeTestBlockLabel, treeTestRackLabel, corev1.LabelHostname}
 	log := testr.New(t)
 	tasFlavor := newTASFlavorSnapshot(log, flavorInformation{TopologyName: "topology"}, newTopologyTree(levels, []*corev1.Node{
-		makeTreeTestNode("n1", "b1", "r1"),
-		makeTreeTestNode("n2", "b1", "r1"),
-		makeTreeTestNode("n3", "b2", "r2"),
+		readyTreeNode.Clone().Name("n1").Label(treeTestBlockLabel, "b1").Label(treeTestRackLabel, "r1").Label(corev1.LabelHostname, "n1").Obj(),
+		readyTreeNode.Clone().Name("n2").Label(treeTestBlockLabel, "b1").Label(treeTestRackLabel, "r1").Label(corev1.LabelHostname, "n2").Obj(),
+		readyTreeNode.Clone().Name("n3").Label(treeTestBlockLabel, "b2").Label(treeTestRackLabel, "r2").Label(corev1.LabelHostname, "n3").Obj(),
 	}, 0))
 
 	incomingObj := utiltestingapi.MakeWorkload("incoming", "ns").
@@ -104,20 +104,80 @@ func TestTopologySpreadCounts(t *testing.T) {
 	}
 
 	existing := []*kueue.Workload{
-		makeSpreadCountsWorkload("wl-1", "ns", "main", []spreadCountsPodSetPlacement{
-			{name: "a-1", group: "group-a", node: "n1"},
-			{name: "a-2", group: "group-a", node: "n2"},
-			{name: "b", group: "group-b", node: "n3"},
-		}),
-		makeSpreadCountsWorkload("wl-2", "ns", "main", []spreadCountsPodSetPlacement{
-			{name: "a", group: "group-a", node: "n2"},
-		}),
-		makeSpreadCountsWorkload("other-label", "ns", "other", []spreadCountsPodSetPlacement{
-			{name: "a", group: "group-a", node: "n3"},
-		}),
-		makeSpreadCountsWorkload("other-ns", "other-ns", "main", []spreadCountsPodSetPlacement{
-			{name: "a", group: "group-a", node: "n3"},
-		}),
+		utiltestingapi.MakeWorkload("wl-1", "ns").
+			Label("app", "main").
+			PodSets(
+				*utiltestingapi.MakePodSet("a-1", 1).PodSetGroup("group-a").Obj(),
+				*utiltestingapi.MakePodSet("a-2", 1).PodSetGroup("group-a").Obj(),
+				*utiltestingapi.MakePodSet("b", 1).PodSetGroup("group-b").Obj(),
+			).
+			Admission(utiltestingapi.MakeAdmission("cq").
+				PodSets(
+					utiltestingapi.MakePodSetAssignment("a-1").
+						Flavor(corev1.ResourceCPU, spreadCountsTestFlavor).
+						TopologyAssignment(utiltestingapi.MakeTopologyAssignment([]string{corev1.LabelHostname}).
+							Domain(utiltestingapi.MakeTopologyDomainAssignment([]string{"n1"}, 1).Obj()).
+							Obj()).
+						Obj(),
+					utiltestingapi.MakePodSetAssignment("a-2").
+						Flavor(corev1.ResourceCPU, spreadCountsTestFlavor).
+						TopologyAssignment(utiltestingapi.MakeTopologyAssignment([]string{corev1.LabelHostname}).
+							Domain(utiltestingapi.MakeTopologyDomainAssignment([]string{"n2"}, 1).Obj()).
+							Obj()).
+						Obj(),
+					utiltestingapi.MakePodSetAssignment("b").
+						Flavor(corev1.ResourceCPU, spreadCountsTestFlavor).
+						TopologyAssignment(utiltestingapi.MakeTopologyAssignment([]string{corev1.LabelHostname}).
+							Domain(utiltestingapi.MakeTopologyDomainAssignment([]string{"n3"}, 1).Obj()).
+							Obj()).
+						Obj(),
+				).Obj()).
+			Obj(),
+		utiltestingapi.MakeWorkload("wl-2", "ns").
+			Label("app", "main").
+			PodSets(
+				*utiltestingapi.MakePodSet("a", 1).PodSetGroup("group-a").Obj(),
+			).
+			Admission(utiltestingapi.MakeAdmission("cq").
+				PodSets(
+					utiltestingapi.MakePodSetAssignment("a").
+						Flavor(corev1.ResourceCPU, spreadCountsTestFlavor).
+						TopologyAssignment(utiltestingapi.MakeTopologyAssignment([]string{corev1.LabelHostname}).
+							Domain(utiltestingapi.MakeTopologyDomainAssignment([]string{"n2"}, 1).Obj()).
+							Obj()).
+						Obj(),
+				).Obj()).
+			Obj(),
+		utiltestingapi.MakeWorkload("other-label", "ns").
+			Label("app", "other").
+			PodSets(
+				*utiltestingapi.MakePodSet("a", 1).PodSetGroup("group-a").Obj(),
+			).
+			Admission(utiltestingapi.MakeAdmission("cq").
+				PodSets(
+					utiltestingapi.MakePodSetAssignment("a").
+						Flavor(corev1.ResourceCPU, spreadCountsTestFlavor).
+						TopologyAssignment(utiltestingapi.MakeTopologyAssignment([]string{corev1.LabelHostname}).
+							Domain(utiltestingapi.MakeTopologyDomainAssignment([]string{"n3"}, 1).Obj()).
+							Obj()).
+						Obj(),
+				).Obj()).
+			Obj(),
+		utiltestingapi.MakeWorkload("other-ns", "other-ns").
+			Label("app", "main").
+			PodSets(
+				*utiltestingapi.MakePodSet("a", 1).PodSetGroup("group-a").Obj(),
+			).
+			Admission(utiltestingapi.MakeAdmission("cq").
+				PodSets(
+					utiltestingapi.MakePodSetAssignment("a").
+						Flavor(corev1.ResourceCPU, spreadCountsTestFlavor).
+						TopologyAssignment(utiltestingapi.MakeTopologyAssignment([]string{corev1.LabelHostname}).
+							Domain(utiltestingapi.MakeTopologyDomainAssignment([]string{"n3"}, 1).Obj()).
+							Obj()).
+						Obj(),
+				).Obj()).
+			Obj(),
 	}
 	cq := &ClusterQueueSnapshot{
 		Workloads:  make(map[workload.Reference]*workload.Info, len(existing)),
@@ -161,72 +221,53 @@ func TestTopologySpreadCounts(t *testing.T) {
 	}
 }
 
-type spreadCountsPodSetPlacement struct {
-	name  kueue.PodSetReference
-	group string
-	// node is the assignment's single value when the assignment names the
-	// hostname level; values overrides it for any other level set.
-	node   string
-	values []string
-}
-
-func makeSpreadCountsWorkload(name, namespace, app string, placements []spreadCountsPodSetPlacement) *kueue.Workload {
-	return makeSpreadCountsWorkloadAtLevels(name, namespace, app, []string{corev1.LabelHostname}, placements)
-}
-
-// makeSpreadCountsWorkloadAtLevels builds an admitted Workload whose
-// TopologyAssignment names assignmentLevels, with each placement's values
-// taken from spreadCountsPodSetPlacement.values. Which levels an assignment
-// names is decided by buildAssignment and differs per Topology - the hostname
-// level alone when the Topology declares it, the declared levels when a
-// hostname level was injected - so counting has to cope with either.
-func makeSpreadCountsWorkloadAtLevels(name, namespace, app string, assignmentLevels []string, placements []spreadCountsPodSetPlacement) *kueue.Workload {
-	podSets := make([]kueue.PodSet, 0, len(placements))
-	assignments := make([]kueue.PodSetAssignment, 0, len(placements))
-	for _, placement := range placements {
-		podSets = append(podSets, *utiltestingapi.MakePodSet(placement.name, 1).PodSetGroup(placement.group).Obj())
-		values := placement.values
-		if len(values) == 0 {
-			values = []string{placement.node}
-		}
-		topologyAssignment := utiltestingapi.MakeTopologyAssignment(assignmentLevels).
-			Domain(utiltestingapi.MakeTopologyDomainAssignment(values, 1).Obj()).
-			Obj()
-		assignments = append(assignments, utiltestingapi.MakePodSetAssignment(placement.name).
-			Flavor(corev1.ResourceCPU, spreadCountsTestFlavor).
-			TopologyAssignment(topologyAssignment).
-			Obj())
-	}
-	return utiltestingapi.MakeWorkload(name, namespace).
-		Label("app", app).
-		PodSets(podSets...).
-		Admission(utiltestingapi.MakeAdmission("cq").PodSets(assignments...).Obj()).
-		Obj()
-}
-
 func TestTopologySpreadCountsExcludesSelf(t *testing.T) {
 	features.SetFeatureGateDuringTest(t, features.TASTopologySpreading, true)
 
 	levels := []string{treeTestBlockLabel, treeTestRackLabel, corev1.LabelHostname}
 	log := testr.New(t)
 	tasFlavor := newTASFlavorSnapshot(log, flavorInformation{TopologyName: "topology"}, newTopologyTree(levels, []*corev1.Node{
-		makeTreeTestNode("n1", "b1", "r1"),
-		makeTreeTestNode("n3", "b2", "r2"),
+		readyTreeNode.Clone().Name("n1").Label(treeTestBlockLabel, "b1").Label(treeTestRackLabel, "r1").Label(corev1.LabelHostname, "n1").Obj(),
+		readyTreeNode.Clone().Name("n3").Label(treeTestBlockLabel, "b2").Label(treeTestRackLabel, "r2").Label(corev1.LabelHostname, "n3").Obj(),
 	}, 0))
 
 	// An admitted Workload being re-placed: it matches its own selector and is
 	// already in the snapshot with a topology assignment.
-	incomingObj := makeSpreadCountsWorkload("incoming", "ns", "main", []spreadCountsPodSetPlacement{
-		{name: "a", group: "group-a", node: "n1"},
-	})
+	incomingObj := utiltestingapi.MakeWorkload("incoming", "ns").
+		Label("app", "main").
+		PodSets(
+			*utiltestingapi.MakePodSet("a", 1).PodSetGroup("group-a").Obj(),
+		).
+		Admission(utiltestingapi.MakeAdmission("cq").
+			PodSets(
+				utiltestingapi.MakePodSetAssignment("a").
+					Flavor(corev1.ResourceCPU, spreadCountsTestFlavor).
+					TopologyAssignment(utiltestingapi.MakeTopologyAssignment([]string{corev1.LabelHostname}).
+						Domain(utiltestingapi.MakeTopologyDomainAssignment([]string{"n1"}, 1).Obj()).
+						Obj()).
+					Obj(),
+			).Obj()).
+		Obj()
 	incoming := workload.NewInfo(log, incomingObj)
 	incoming.TopologySpreading = map[utiltas.PodSetGroupKey]*utiltas.SpreadingSpec{
 		spreadKeyForGroupName("group-a"): appMainSpreading(t, treeTestBlockLabel, treeTestRackLabel),
 	}
 
-	other := makeSpreadCountsWorkload("wl-1", "ns", "main", []spreadCountsPodSetPlacement{
-		{name: "a", group: "group-a", node: "n3"},
-	})
+	other := utiltestingapi.MakeWorkload("wl-1", "ns").
+		Label("app", "main").
+		PodSets(
+			*utiltestingapi.MakePodSet("a", 1).PodSetGroup("group-a").Obj(),
+		).
+		Admission(utiltestingapi.MakeAdmission("cq").
+			PodSets(
+				utiltestingapi.MakePodSetAssignment("a").
+					Flavor(corev1.ResourceCPU, spreadCountsTestFlavor).
+					TopologyAssignment(utiltestingapi.MakeTopologyAssignment([]string{corev1.LabelHostname}).
+						Domain(utiltestingapi.MakeTopologyDomainAssignment([]string{"n3"}, 1).Obj()).
+						Obj()).
+					Obj(),
+			).Obj()).
+		Obj()
 	cq := &ClusterQueueSnapshot{
 		Workloads: map[workload.Reference]*workload.Info{
 			workload.Key(incomingObj): incoming,
@@ -268,9 +309,9 @@ func TestTopologySpreadCountsHostnameLessTopology(t *testing.T) {
 	declaredLevels := []string{treeTestBlockLabel, treeTestRackLabel}
 	log := testr.New(t)
 	tree := newTopologyTree(declaredLevels, []*corev1.Node{
-		makeTreeTestNode("n1", "b1", "r1"),
-		makeTreeTestNode("n2", "b1", "r1"),
-		makeTreeTestNode("n3", "b2", "r2"),
+		readyTreeNode.Clone().Name("n1").Label(treeTestBlockLabel, "b1").Label(treeTestRackLabel, "r1").Label(corev1.LabelHostname, "n1").Obj(),
+		readyTreeNode.Clone().Name("n2").Label(treeTestBlockLabel, "b1").Label(treeTestRackLabel, "r1").Label(corev1.LabelHostname, "n2").Obj(),
+		readyTreeNode.Clone().Name("n3").Label(treeTestBlockLabel, "b2").Label(treeTestRackLabel, "r2").Label(corev1.LabelHostname, "n3").Obj(),
 	}, 0)
 	if !tree.virtualHostname {
 		t.Fatalf("expected a virtual hostname level to be injected for levels %v", declaredLevels)
@@ -292,12 +333,36 @@ func TestTopologySpreadCountsHostnameLessTopology(t *testing.T) {
 	}
 
 	existing := []*kueue.Workload{
-		makeSpreadCountsWorkloadAtLevels("wl-1", "ns", "main", declaredLevels, []spreadCountsPodSetPlacement{
-			{name: "a", group: "group-a", values: []string{"b1", "r1"}},
-		}),
-		makeSpreadCountsWorkloadAtLevels("wl-2", "ns", "main", declaredLevels, []spreadCountsPodSetPlacement{
-			{name: "a", group: "group-a", values: []string{"b2", "r2"}},
-		}),
+		utiltestingapi.MakeWorkload("wl-1", "ns").
+			Label("app", "main").
+			PodSets(
+				*utiltestingapi.MakePodSet("a", 1).PodSetGroup("group-a").Obj(),
+			).
+			Admission(utiltestingapi.MakeAdmission("cq").
+				PodSets(
+					utiltestingapi.MakePodSetAssignment("a").
+						Flavor(corev1.ResourceCPU, spreadCountsTestFlavor).
+						TopologyAssignment(utiltestingapi.MakeTopologyAssignment(declaredLevels).
+							Domain(utiltestingapi.MakeTopologyDomainAssignment([]string{"b1", "r1"}, 1).Obj()).
+							Obj()).
+						Obj(),
+				).Obj()).
+			Obj(),
+		utiltestingapi.MakeWorkload("wl-2", "ns").
+			Label("app", "main").
+			PodSets(
+				*utiltestingapi.MakePodSet("a", 1).PodSetGroup("group-a").Obj(),
+			).
+			Admission(utiltestingapi.MakeAdmission("cq").
+				PodSets(
+					utiltestingapi.MakePodSetAssignment("a").
+						Flavor(corev1.ResourceCPU, spreadCountsTestFlavor).
+						TopologyAssignment(utiltestingapi.MakeTopologyAssignment(declaredLevels).
+							Domain(utiltestingapi.MakeTopologyDomainAssignment([]string{"b2", "r2"}, 1).Obj()).
+							Obj()).
+						Obj(),
+				).Obj()).
+			Obj(),
 	}
 	cq := &ClusterQueueSnapshot{
 		Workloads:  make(map[workload.Reference]*workload.Info, len(existing)),
@@ -334,8 +399,8 @@ func TestTopologySpreadCountsHostnameLevelRule(t *testing.T) {
 	levels := []string{treeTestBlockLabel, treeTestRackLabel, corev1.LabelHostname}
 	log := testr.New(t)
 	tasFlavor := newTASFlavorSnapshot(log, flavorInformation{TopologyName: "topology"}, newTopologyTree(levels, []*corev1.Node{
-		makeTreeTestNode("n1", "b1", "r1"),
-		makeTreeTestNode("n3", "b2", "r2"),
+		readyTreeNode.Clone().Name("n1").Label(treeTestBlockLabel, "b1").Label(treeTestRackLabel, "r1").Label(corev1.LabelHostname, "n1").Obj(),
+		readyTreeNode.Clone().Name("n3").Label(treeTestBlockLabel, "b2").Label(treeTestRackLabel, "r2").Label(corev1.LabelHostname, "n3").Obj(),
 	}, 0))
 
 	incomingObj := utiltestingapi.MakeWorkload("incoming", "ns").
@@ -352,9 +417,21 @@ func TestTopologySpreadCountsHostnameLevelRule(t *testing.T) {
 		},
 	}
 
-	existing := makeSpreadCountsWorkload("wl-1", "ns", "main", []spreadCountsPodSetPlacement{
-		{name: "a", group: "group-a", node: "n1"},
-	})
+	existing := utiltestingapi.MakeWorkload("wl-1", "ns").
+		Label("app", "main").
+		PodSets(
+			*utiltestingapi.MakePodSet("a", 1).PodSetGroup("group-a").Obj(),
+		).
+		Admission(utiltestingapi.MakeAdmission("cq").
+			PodSets(
+				utiltestingapi.MakePodSetAssignment("a").
+					Flavor(corev1.ResourceCPU, spreadCountsTestFlavor).
+					TopologyAssignment(utiltestingapi.MakeTopologyAssignment([]string{corev1.LabelHostname}).
+						Domain(utiltestingapi.MakeTopologyDomainAssignment([]string{"n1"}, 1).Obj()).
+						Obj()).
+					Obj(),
+			).Obj()).
+		Obj()
 	cq := &ClusterQueueSnapshot{
 		Workloads: map[workload.Reference]*workload.Info{
 			workload.Key(existing): workload.NewInfo(log, existing),
@@ -379,18 +456,6 @@ func TestTopologySpreadCountsHostnameLevelRule(t *testing.T) {
 	}
 }
 
-// makeSpreadCountsWorkloadInFlavor is makeSpreadCountsWorkload admitted to a
-// flavor other than the one being counted.
-func makeSpreadCountsWorkloadInFlavor(name, namespace, app string, flavor kueue.ResourceFlavorReference, placements []spreadCountsPodSetPlacement) *kueue.Workload {
-	wl := makeSpreadCountsWorkload(name, namespace, app, placements)
-	for i := range wl.Status.Admission.PodSetAssignments {
-		wl.Status.Admission.PodSetAssignments[i].Flavors = map[corev1.ResourceName]kueue.ResourceFlavorReference{
-			corev1.ResourceCPU: flavor,
-		}
-	}
-	return wl
-}
-
 // TestTopologySpreadCountsSkipped covers the inputs that make counting bail
 // out or skip a PodSet: either spreading does not apply at all, and the result
 // is nil, or it applies but nothing an existing Workload holds can be
@@ -398,8 +463,8 @@ func makeSpreadCountsWorkloadInFlavor(name, namespace, app string, flavor kueue.
 func TestTopologySpreadCountsSkipped(t *testing.T) {
 	levels := []string{treeTestBlockLabel, treeTestRackLabel, corev1.LabelHostname}
 	nodes := []*corev1.Node{
-		makeTreeTestNode("n1", "b1", "r1"),
-		makeTreeTestNode("n3", "b2", "r2"),
+		readyTreeNode.Clone().Name("n1").Label(treeTestBlockLabel, "b1").Label(treeTestRackLabel, "r1").Label(corev1.LabelHostname, "n1").Obj(),
+		readyTreeNode.Clone().Name("n3").Label(treeTestBlockLabel, "b2").Label(treeTestRackLabel, "r2").Label(corev1.LabelHostname, "n3").Obj(),
 	}
 	// A group whose counts exist but stay at zero, so a skipped PodSet is
 	// distinguishable from spreading not applying at all.
@@ -454,26 +519,62 @@ func TestTopologySpreadCountsSkipped(t *testing.T) {
 		},
 		"existing Workload is admitted to another flavor": {
 			existing: []*kueue.Workload{
-				makeSpreadCountsWorkloadInFlavor("wl-1", "ns", "main", "other-flavor", []spreadCountsPodSetPlacement{
-					{name: "a", group: "group-a", node: "n1"},
-				}),
+				utiltestingapi.MakeWorkload("wl-1", "ns").
+					Label("app", "main").
+					PodSets(
+						*utiltestingapi.MakePodSet("a", 1).PodSetGroup("group-a").Obj(),
+					).
+					Admission(utiltestingapi.MakeAdmission("cq").
+						PodSets(
+							utiltestingapi.MakePodSetAssignment("a").
+								Flavor(corev1.ResourceCPU, "other-flavor").
+								TopologyAssignment(utiltestingapi.MakeTopologyAssignment([]string{corev1.LabelHostname}).
+									Domain(utiltestingapi.MakeTopologyDomainAssignment([]string{"n1"}, 1).Obj()).
+									Obj()).
+								Obj(),
+						).Obj()).
+					Obj(),
 			},
 			want: emptyCounts,
 		},
 		"existing Workload holds a domain absent from the flavor topology": {
 			existing: []*kueue.Workload{
-				makeSpreadCountsWorkload("wl-1", "ns", "main", []spreadCountsPodSetPlacement{
-					{name: "a", group: "group-a", node: "deleted-node"},
-				}),
+				utiltestingapi.MakeWorkload("wl-1", "ns").
+					Label("app", "main").
+					PodSets(
+						*utiltestingapi.MakePodSet("a", 1).PodSetGroup("group-a").Obj(),
+					).
+					Admission(utiltestingapi.MakeAdmission("cq").
+						PodSets(
+							utiltestingapi.MakePodSetAssignment("a").
+								Flavor(corev1.ResourceCPU, spreadCountsTestFlavor).
+								TopologyAssignment(utiltestingapi.MakeTopologyAssignment([]string{corev1.LabelHostname}).
+									Domain(utiltestingapi.MakeTopologyDomainAssignment([]string{"deleted-node"}, 1).Obj()).
+									Obj()).
+								Obj(),
+						).Obj()).
+					Obj(),
 			},
 			want: emptyCounts,
 		},
 		"rule names a level absent from the flavor topology": {
 			ruleKeys: []string{"cloud.provider.com/topology-zone"},
 			existing: []*kueue.Workload{
-				makeSpreadCountsWorkload("wl-1", "ns", "main", []spreadCountsPodSetPlacement{
-					{name: "a", group: "group-a", node: "n1"},
-				}),
+				utiltestingapi.MakeWorkload("wl-1", "ns").
+					Label("app", "main").
+					PodSets(
+						*utiltestingapi.MakePodSet("a", 1).PodSetGroup("group-a").Obj(),
+					).
+					Admission(utiltestingapi.MakeAdmission("cq").
+						PodSets(
+							utiltestingapi.MakePodSetAssignment("a").
+								Flavor(corev1.ResourceCPU, spreadCountsTestFlavor).
+								TopologyAssignment(utiltestingapi.MakeTopologyAssignment([]string{corev1.LabelHostname}).
+									Domain(utiltestingapi.MakeTopologyDomainAssignment([]string{"n1"}, 1).Obj()).
+									Obj()).
+								Obj(),
+						).Obj()).
+					Obj(),
 			},
 			want: emptyCounts,
 		},
@@ -482,18 +583,42 @@ func TestTopologySpreadCountsSkipped(t *testing.T) {
 		"existing Workload is placed above the rule's level": {
 			ruleKeys: []string{treeTestRackLabel},
 			existing: []*kueue.Workload{
-				makeSpreadCountsWorkloadAtLevels("wl-1", "ns", "main", []string{treeTestBlockLabel}, []spreadCountsPodSetPlacement{
-					{name: "a", group: "group-a", values: []string{"b1"}},
-				}),
+				utiltestingapi.MakeWorkload("wl-1", "ns").
+					Label("app", "main").
+					PodSets(
+						*utiltestingapi.MakePodSet("a", 1).PodSetGroup("group-a").Obj(),
+					).
+					Admission(utiltestingapi.MakeAdmission("cq").
+						PodSets(
+							utiltestingapi.MakePodSetAssignment("a").
+								Flavor(corev1.ResourceCPU, spreadCountsTestFlavor).
+								TopologyAssignment(utiltestingapi.MakeTopologyAssignment([]string{treeTestBlockLabel}).
+									Domain(utiltestingapi.MakeTopologyDomainAssignment([]string{"b1"}, 1).Obj()).
+									Obj()).
+								Obj(),
+						).Obj()).
+					Obj(),
 			},
 			want: emptyCounts,
 		},
 		// A PodSet of a different group is not counted towards this one.
 		"existing Workload belongs to another PodSet group": {
 			existing: []*kueue.Workload{
-				makeSpreadCountsWorkload("wl-1", "ns", "main", []spreadCountsPodSetPlacement{
-					{name: "a", group: "group-b", node: "n1"},
-				}),
+				utiltestingapi.MakeWorkload("wl-1", "ns").
+					Label("app", "main").
+					PodSets(
+						*utiltestingapi.MakePodSet("a", 1).PodSetGroup("group-b").Obj(),
+					).
+					Admission(utiltestingapi.MakeAdmission("cq").
+						PodSets(
+							utiltestingapi.MakePodSetAssignment("a").
+								Flavor(corev1.ResourceCPU, spreadCountsTestFlavor).
+								TopologyAssignment(utiltestingapi.MakeTopologyAssignment([]string{corev1.LabelHostname}).
+									Domain(utiltestingapi.MakeTopologyDomainAssignment([]string{"n1"}, 1).Obj()).
+									Obj()).
+								Obj(),
+						).Obj()).
+					Obj(),
 			},
 			want: emptyCounts,
 		},

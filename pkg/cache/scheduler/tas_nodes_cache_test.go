@@ -163,15 +163,13 @@ func TestNodesCacheFind(t *testing.T) {
 }
 
 func TestNodesCacheGeneration(t *testing.T) {
-	baseNode := func() *node.NodeWrapper {
-		return node.MakeNode("gen-test").
-			Label("cloud.provider.com/zone", "us-east-1a").
-			StatusAllocatable(corev1.ResourceList{
-				corev1.ResourceCPU:    resource.MustParse("4"),
-				corev1.ResourceMemory: resource.MustParse("16Gi"),
-			}).
-			Ready()
-	}
+	baseNode := node.MakeNode("gen-test").
+		Label("cloud.provider.com/zone", "us-east-1a").
+		StatusAllocatable(corev1.ResourceList{
+			corev1.ResourceCPU:    resource.MustParse("4"),
+			corev1.ResourceMemory: resource.MustParse("16Gi"),
+		}).
+		Ready()
 
 	testCases := map[string]struct {
 		prime     []*corev1.Node
@@ -180,21 +178,21 @@ func TestNodesCacheGeneration(t *testing.T) {
 	}{
 		"sync of a new ready node bumps": {
 			op: func(nc *nodesCache) {
-				nc.sync(baseNode().Obj())
+				nc.sync(baseNode.Clone().Obj())
 			},
 			wantDelta: 1,
 		},
 		"re-sync of an identical node does not bump": {
-			prime: []*corev1.Node{baseNode().Obj()},
+			prime: []*corev1.Node{baseNode.Clone().Obj()},
 			op: func(nc *nodesCache) {
-				nc.sync(baseNode().Obj())
+				nc.sync(baseNode.Clone().Obj())
 			},
 			wantDelta: 0,
 		},
 		"heartbeat-only update does not bump": {
-			prime: []*corev1.Node{baseNode().Obj()},
+			prime: []*corev1.Node{baseNode.Clone().Obj()},
 			op: func(nc *nodesCache) {
-				nc.sync(baseNode().
+				nc.sync(baseNode.Clone().
 					ResourceVersion("2").
 					ConditionHeartbeat(corev1.NodeReady, metav1.Now()).
 					Obj())
@@ -202,9 +200,9 @@ func TestNodesCacheGeneration(t *testing.T) {
 			wantDelta: 0,
 		},
 		"equivalent allocatable expressed in different units does not bump": {
-			prime: []*corev1.Node{baseNode().Obj()},
+			prime: []*corev1.Node{baseNode.Clone().Obj()},
 			op: func(nc *nodesCache) {
-				nc.sync(baseNode().StatusAllocatable(corev1.ResourceList{
+				nc.sync(baseNode.Clone().StatusAllocatable(corev1.ResourceList{
 					corev1.ResourceCPU:    resource.MustParse("4000m"),
 					corev1.ResourceMemory: resource.MustParse("16Gi"),
 				}).Obj())
@@ -212,16 +210,16 @@ func TestNodesCacheGeneration(t *testing.T) {
 			wantDelta: 0,
 		},
 		"label change bumps": {
-			prime: []*corev1.Node{baseNode().Obj()},
+			prime: []*corev1.Node{baseNode.Clone().Obj()},
 			op: func(nc *nodesCache) {
-				nc.sync(baseNode().Label("cloud.provider.com/zone", "us-east-1b").Obj())
+				nc.sync(baseNode.Clone().Label("cloud.provider.com/zone", "us-east-1b").Obj())
 			},
 			wantDelta: 1,
 		},
 		"allocatable change bumps": {
-			prime: []*corev1.Node{baseNode().Obj()},
+			prime: []*corev1.Node{baseNode.Clone().Obj()},
 			op: func(nc *nodesCache) {
-				nc.sync(baseNode().StatusAllocatable(corev1.ResourceList{
+				nc.sync(baseNode.Clone().StatusAllocatable(corev1.ResourceList{
 					corev1.ResourceCPU:    resource.MustParse("8"),
 					corev1.ResourceMemory: resource.MustParse("16Gi"),
 				}).Obj())
@@ -229,9 +227,9 @@ func TestNodesCacheGeneration(t *testing.T) {
 			wantDelta: 1,
 		},
 		"taint change bumps": {
-			prime: []*corev1.Node{baseNode().Obj()},
+			prime: []*corev1.Node{baseNode.Clone().Obj()},
 			op: func(nc *nodesCache) {
-				nc.sync(baseNode().Taints(corev1.Taint{
+				nc.sync(baseNode.Clone().Taints(corev1.Taint{
 					Key:    "example.com/gpu",
 					Effect: corev1.TaintEffectNoSchedule,
 				}).Obj())
@@ -239,9 +237,9 @@ func TestNodesCacheGeneration(t *testing.T) {
 			wantDelta: 1,
 		},
 		"transition to unschedulable removes the node and bumps": {
-			prime: []*corev1.Node{baseNode().Obj()},
+			prime: []*corev1.Node{baseNode.Clone().Obj()},
 			op: func(nc *nodesCache) {
-				nc.sync(baseNode().Unschedulable().Obj())
+				nc.sync(baseNode.Clone().Unschedulable().Obj())
 			},
 			wantDelta: 1,
 		},
@@ -252,7 +250,7 @@ func TestNodesCacheGeneration(t *testing.T) {
 			wantDelta: 0,
 		},
 		"delete of an existing node bumps": {
-			prime: []*corev1.Node{baseNode().Obj()},
+			prime: []*corev1.Node{baseNode.Clone().Obj()},
 			op: func(nc *nodesCache) {
 				nc.delete("gen-test")
 			},

@@ -916,23 +916,32 @@ func TestPendingResources(t *testing.T) {
 	now := time.Now()
 	cq := newClusterQueueImpl(ctx, nil, defaultOrdering, testingclock.NewFakeClock(now))
 
-	makePodSetWl := func(name string, cpu, memory string) *workload.Info {
-		ps := utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 1).
-			Request(corev1.ResourceCPU, cpu).
-			Request(corev1.ResourceMemory, memory)
-		return workload.NewInfo(log, utiltestingapi.MakeWorkload(name, defaultNamespace).
-			PodSets(*ps.Obj()).
-			Creation(now).Obj())
-	}
-
 	// Empty queue returns empty map.
 	if got := cq.pendingResources(); len(got) != 0 {
 		t.Errorf("expected empty PendingResources on empty queue, got %v", got)
 	}
 
-	wl1 := makePodSetWl("wl1", "2", "1Gi")   // heap
-	wl2 := makePodSetWl("wl2", "1", "512Mi") // inadmissible
-	wl3 := makePodSetWl("wl3", "3", "2Gi")   // will be popped (inflight)
+	wl1 := workload.NewInfo(log, utiltestingapi.MakeWorkload("wl1", defaultNamespace).
+		PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 1).
+			Request(corev1.ResourceCPU, "2").
+			Request(corev1.ResourceMemory, "1Gi").
+			Obj()).
+		Creation(now).
+		Obj()) // heap
+	wl2 := workload.NewInfo(log, utiltestingapi.MakeWorkload("wl2", defaultNamespace).
+		PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 1).
+			Request(corev1.ResourceCPU, "1").
+			Request(corev1.ResourceMemory, "512Mi").
+			Obj()).
+		Creation(now).
+		Obj()) // inadmissible
+	wl3 := workload.NewInfo(log, utiltestingapi.MakeWorkload("wl3", defaultNamespace).
+		PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 1).
+			Request(corev1.ResourceCPU, "3").
+			Request(corev1.ResourceMemory, "2Gi").
+			Obj()).
+		Creation(now).
+		Obj()) // will be popped (inflight)
 
 	cq.PushOrUpdate(wl1)
 	cq.PushOrUpdate(wl3)
@@ -2626,7 +2635,6 @@ func TestPendingBreakdownInLocalQueue(t *testing.T) {
 }
 
 func TestClusterQueuePendingTrackers(t *testing.T) {
-	_, log := utiltesting.ContextWithLog(t)
 	cqLabel := config.ControllerMetricsCustomLabel{
 		Name:           "cq-team",
 		SourceLabelKey: "team",
@@ -2650,13 +2658,6 @@ func TestClusterQueuePendingTrackers(t *testing.T) {
 	labelVals2 := [6]string{"project-b", "type-b"}
 	labelValsUntracked := [6]string{config.UntrackedCustomLabelValue, config.UntrackedCustomLabelValue}
 
-	makeWorkload := func(name string, labels map[string]string) *workload.Info {
-		wl := utiltestingapi.MakeWorkload(name, defaultNamespace).
-			Labels(labels).
-			Obj()
-		return workload.NewInfo(log, wl)
-	}
-
 	cases := map[string]struct {
 		labels           *[]config.ControllerMetricsCustomLabel
 		ops              func(context.Context, logr.Logger, *ClusterQueue)
@@ -2666,8 +2667,12 @@ func TestClusterQueuePendingTrackers(t *testing.T) {
 		"no custom labels defined": {
 			labels: &[]config.ControllerMetricsCustomLabel{},
 			ops: func(ctx context.Context, log logr.Logger, cq *ClusterQueue) {
-				wl1 := makeWorkload("wl1", map[string]string{"project": "project-a"})
-				wl2 := makeWorkload("wl2", map[string]string{"project": "project-b"})
+				wl1 := workload.NewInfo(log, utiltestingapi.MakeWorkload("wl1", defaultNamespace).
+					Labels(map[string]string{"project": "project-a"}).
+					Obj())
+				wl2 := workload.NewInfo(log, utiltestingapi.MakeWorkload("wl2", defaultNamespace).
+					Labels(map[string]string{"project": "project-b"}).
+					Obj())
 				cq.PushOrUpdate(wl1)
 				cq.PushOrUpdate(wl2)
 				popped := cq.Pop()
@@ -2679,8 +2684,12 @@ func TestClusterQueuePendingTrackers(t *testing.T) {
 		"only ClusterQueue custom label defined": {
 			labels: &[]config.ControllerMetricsCustomLabel{cqLabel},
 			ops: func(ctx context.Context, log logr.Logger, cq *ClusterQueue) {
-				wl1 := makeWorkload("wl1", map[string]string{"project": "project-a"})
-				wl2 := makeWorkload("wl2", map[string]string{"project": "project-b"})
+				wl1 := workload.NewInfo(log, utiltestingapi.MakeWorkload("wl1", defaultNamespace).
+					Labels(map[string]string{"project": "project-a"}).
+					Obj())
+				wl2 := workload.NewInfo(log, utiltestingapi.MakeWorkload("wl2", defaultNamespace).
+					Labels(map[string]string{"project": "project-b"}).
+					Obj())
 				cq.PushOrUpdate(wl1)
 				cq.PushOrUpdate(wl2)
 				popped := cq.Pop()
@@ -2692,9 +2701,15 @@ func TestClusterQueuePendingTrackers(t *testing.T) {
 		"Workload custom label defined: Push operation": {
 			labels: &[]config.ControllerMetricsCustomLabel{wlLabel1, wlLabel2},
 			ops: func(ctx context.Context, log logr.Logger, cq *ClusterQueue) {
-				wl1 := makeWorkload("wl1", map[string]string{"project": "project-a", "type": "type-a"})
-				wl2 := makeWorkload("wl2", map[string]string{"project": "project-a", "type": "type-a"})
-				wl3 := makeWorkload("wl3", map[string]string{"project": "project-b", "type": "type-b"})
+				wl1 := workload.NewInfo(log, utiltestingapi.MakeWorkload("wl1", defaultNamespace).
+					Labels(map[string]string{"project": "project-a", "type": "type-a"}).
+					Obj())
+				wl2 := workload.NewInfo(log, utiltestingapi.MakeWorkload("wl2", defaultNamespace).
+					Labels(map[string]string{"project": "project-a", "type": "type-a"}).
+					Obj())
+				wl3 := workload.NewInfo(log, utiltestingapi.MakeWorkload("wl3", defaultNamespace).
+					Labels(map[string]string{"project": "project-b", "type": "type-b"}).
+					Obj())
 				cq.PushOrUpdate(wl1)
 				cq.PushOrUpdate(wl2)
 				cq.PushOrUpdate(wl3)
@@ -2705,9 +2720,15 @@ func TestClusterQueuePendingTrackers(t *testing.T) {
 		"Workload custom label defined: Pop operation": {
 			labels: &[]config.ControllerMetricsCustomLabel{wlLabel1, wlLabel2},
 			ops: func(ctx context.Context, log logr.Logger, cq *ClusterQueue) {
-				wl1 := makeWorkload("wl1", map[string]string{"project": "project-a", "type": "type-a"})
-				wl2 := makeWorkload("wl2", map[string]string{"project": "project-b", "type": "type-b"})
-				wl3 := makeWorkload("wl3", map[string]string{"project": "project-b", "type": "type-b"})
+				wl1 := workload.NewInfo(log, utiltestingapi.MakeWorkload("wl1", defaultNamespace).
+					Labels(map[string]string{"project": "project-a", "type": "type-a"}).
+					Obj())
+				wl2 := workload.NewInfo(log, utiltestingapi.MakeWorkload("wl2", defaultNamespace).
+					Labels(map[string]string{"project": "project-b", "type": "type-b"}).
+					Obj())
+				wl3 := workload.NewInfo(log, utiltestingapi.MakeWorkload("wl3", defaultNamespace).
+					Labels(map[string]string{"project": "project-b", "type": "type-b"}).
+					Obj())
 				cq.PushOrUpdate(wl1)
 				cq.PushOrUpdate(wl2)
 				cq.PushOrUpdate(wl3)
@@ -2724,8 +2745,12 @@ func TestClusterQueuePendingTrackers(t *testing.T) {
 		"Workload custom label defined: ClearInflight and Delete": {
 			labels: &[]config.ControllerMetricsCustomLabel{wlLabel1, wlLabel2},
 			ops: func(ctx context.Context, log logr.Logger, cq *ClusterQueue) {
-				wl1 := makeWorkload("wl1", map[string]string{"project": "project-a", "type": "type-a"})
-				wl2 := makeWorkload("wl2", map[string]string{"project": "project-b", "type": "type-b"})
+				wl1 := workload.NewInfo(log, utiltestingapi.MakeWorkload("wl1", defaultNamespace).
+					Labels(map[string]string{"project": "project-a", "type": "type-a"}).
+					Obj())
+				wl2 := workload.NewInfo(log, utiltestingapi.MakeWorkload("wl2", defaultNamespace).
+					Labels(map[string]string{"project": "project-b", "type": "type-b"}).
+					Obj())
 				cq.PushOrUpdate(wl1)
 				cq.PushOrUpdate(wl2)
 				popped := cq.Pop()
@@ -2738,8 +2763,12 @@ func TestClusterQueuePendingTrackers(t *testing.T) {
 		"Workload custom label defined: Requeue to inadmissible and QueueInadmissibleWorkloads": {
 			labels: &[]config.ControllerMetricsCustomLabel{wlLabel1, wlLabel2},
 			ops: func(ctx context.Context, log logr.Logger, cq *ClusterQueue) {
-				wl1 := makeWorkload("wl1", map[string]string{"project": "project-a", "type": "type-a"})
-				wl2 := makeWorkload("wl2", map[string]string{"project": "project-b", "type": "type-b"})
+				wl1 := workload.NewInfo(log, utiltestingapi.MakeWorkload("wl1", defaultNamespace).
+					Labels(map[string]string{"project": "project-a", "type": "type-a"}).
+					Obj())
+				wl2 := workload.NewInfo(log, utiltestingapi.MakeWorkload("wl2", defaultNamespace).
+					Labels(map[string]string{"project": "project-b", "type": "type-b"}).
+					Obj())
 				cq.PushOrUpdate(wl1)
 				cq.PushOrUpdate(wl2)
 				popped1 := cq.Pop()
@@ -2756,9 +2785,13 @@ func TestClusterQueuePendingTrackers(t *testing.T) {
 		"Workload custom label defined: Update workload in queue with modified label": {
 			labels: &[]config.ControllerMetricsCustomLabel{wlLabel1, wlLabel2},
 			ops: func(ctx context.Context, log logr.Logger, cq *ClusterQueue) {
-				wl1 := makeWorkload("wl1", map[string]string{"project": "project-a", "type": "type-a"})
+				wl1 := workload.NewInfo(log, utiltestingapi.MakeWorkload("wl1", defaultNamespace).
+					Labels(map[string]string{"project": "project-a", "type": "type-a"}).
+					Obj())
 				cq.PushOrUpdate(wl1)
-				wl1Updated := makeWorkload("wl1", map[string]string{"project": "project-b", "type": "type-b"})
+				wl1Updated := workload.NewInfo(log, utiltestingapi.MakeWorkload("wl1", defaultNamespace).
+					Labels(map[string]string{"project": "project-b", "type": "type-b"}).
+					Obj())
 				cq.PushOrUpdate(wl1Updated)
 			},
 			wantPending:      map[[6]string]int{labelVals1: 0, labelVals2: 1},
@@ -2767,8 +2800,12 @@ func TestClusterQueuePendingTrackers(t *testing.T) {
 		"Workload custom label defined: Delete workload from inadmissible": {
 			labels: &[]config.ControllerMetricsCustomLabel{wlLabel1, wlLabel2},
 			ops: func(ctx context.Context, log logr.Logger, cq *ClusterQueue) {
-				wl1 := makeWorkload("wl1", map[string]string{"project": "project-a", "type": "type-a"})
-				wl2 := makeWorkload("wl2", map[string]string{"project": "project-a", "type": "type-a"})
+				wl1 := workload.NewInfo(log, utiltestingapi.MakeWorkload("wl1", defaultNamespace).
+					Labels(map[string]string{"project": "project-a", "type": "type-a"}).
+					Obj())
+				wl2 := workload.NewInfo(log, utiltestingapi.MakeWorkload("wl2", defaultNamespace).
+					Labels(map[string]string{"project": "project-a", "type": "type-a"}).
+					Obj())
 				cq.PushOrUpdate(wl1)
 				cq.PushOrUpdate(wl2)
 				popped1 := cq.Pop()
@@ -2783,8 +2820,12 @@ func TestClusterQueuePendingTrackers(t *testing.T) {
 		"Both ClusterQueue and Workload custom labels defined": {
 			labels: &[]config.ControllerMetricsCustomLabel{cqLabel, wlLabel1, wlLabel2},
 			ops: func(ctx context.Context, log logr.Logger, cq *ClusterQueue) {
-				wl1 := makeWorkload("wl1", map[string]string{"project": "project-a", "type": "type-a"})
-				wl2 := makeWorkload("wl2", map[string]string{"project": "project-b", "type": "type-b"})
+				wl1 := workload.NewInfo(log, utiltestingapi.MakeWorkload("wl1", defaultNamespace).
+					Labels(map[string]string{"project": "project-a", "type": "type-a"}).
+					Obj())
+				wl2 := workload.NewInfo(log, utiltestingapi.MakeWorkload("wl2", defaultNamespace).
+					Labels(map[string]string{"project": "project-b", "type": "type-b"}).
+					Obj())
 				cq.PushOrUpdate(wl1)
 				cq.PushOrUpdate(wl2)
 				popped1 := cq.Pop()
@@ -2796,8 +2837,12 @@ func TestClusterQueuePendingTrackers(t *testing.T) {
 		"Workload custom label using undefined label values": {
 			labels: &[]config.ControllerMetricsCustomLabel{wlLabel1, wlLabel2},
 			ops: func(ctx context.Context, log logr.Logger, cq *ClusterQueue) {
-				wl1 := makeWorkload("wl1", map[string]string{"project": "project-a", "type": "type-a"})
-				wl2 := makeWorkload("wl2", map[string]string{"project": "untracked-value", "type": "untracked-value"})
+				wl1 := workload.NewInfo(log, utiltestingapi.MakeWorkload("wl1", defaultNamespace).
+					Labels(map[string]string{"project": "project-a", "type": "type-a"}).
+					Obj())
+				wl2 := workload.NewInfo(log, utiltestingapi.MakeWorkload("wl2", defaultNamespace).
+					Labels(map[string]string{"project": "untracked-value", "type": "untracked-value"}).
+					Obj())
 				cq.PushOrUpdate(wl1)
 				cq.PushOrUpdate(wl2)
 			},
