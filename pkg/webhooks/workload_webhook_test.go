@@ -2137,9 +2137,10 @@ func TestValidateWorkloadUpdateScaleDownPartialScaleUp(t *testing.T) {
 			newMinCount:   new(int32(1)),
 			wantImmutable: true,
 		},
-		"set a floor on scale-down": {
-			newCount: 1,
-			newFloor: new(int32(1)),
+		"reject adding a typed floor when an admitted floorless slice shrinks": {
+			newCount:      1,
+			newFloor:      new(int32(1)),
+			wantImmutable: true,
 		},
 		"reject changing the floor without scaling down": {
 			wantImmutable: true,
@@ -2187,6 +2188,9 @@ func TestValidateWorkloadUpdateScaleDownPartialScaleUp(t *testing.T) {
 		},
 		"migrate the admitted legacy floor at unchanged target": {
 			oldMinCount: new(int32(2)), newCount: 4, newFloor: new(int32(2)),
+		},
+		"reject moving an admitted typed floor to the legacy minCount": {
+			oldFloor: new(int32(2)), newCount: 4, newMinCount: new(int32(2)), wantImmutable: true,
 		},
 		"reject a different floor during migration": {
 			oldMinCount: new(int32(2)), newCount: 4, newFloor: new(int32(1)), wantImmutable: true,
