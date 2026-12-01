@@ -69,7 +69,6 @@ import (
 	testingnode "sigs.k8s.io/kueue/pkg/util/testingjobs/node"
 	testingpod "sigs.k8s.io/kueue/pkg/util/testingjobs/pod"
 	"sigs.k8s.io/kueue/pkg/workload"
-	workloadevict "sigs.k8s.io/kueue/pkg/workload/evict"
 	workloadpatching "sigs.k8s.io/kueue/pkg/workload/patching"
 	"sigs.k8s.io/kueue/pkg/workloadslicing"
 	"sigs.k8s.io/kueue/test/integration/framework"
@@ -3684,7 +3683,7 @@ var _ = ginkgo.Describe("Interacting with scheduler", func() {
 			gomega.Eventually(func(g gomega.Gomega) {
 				g.Expect(k8sClient.Get(ctx, wlKey, wl)).To(gomega.Succeed())
 				g.Expect(workload.IsActive(wl)).To(gomega.BeFalse())
-				g.Expect(workloadevict.IsEvicted(wl)).To(gomega.BeTrue())
+				g.Expect(workload.IsEvicted(wl)).To(gomega.BeTrue())
 				g.Expect(workload.IsAdmitted(wl)).To(gomega.BeFalse())
 			}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
 		})
@@ -3697,7 +3696,7 @@ var _ = ginkgo.Describe("Interacting with scheduler", func() {
 			gomega.Consistently(func(g gomega.Gomega) {
 				g.Expect(k8sClient.Get(ctx, wlKey, wl)).To(gomega.Succeed())
 				g.Expect(workload.IsAdmitted(wl)).To(gomega.BeFalse())
-				g.Expect(workloadevict.IsEvicted(wl)).To(gomega.BeTrue())
+				g.Expect(workload.IsEvicted(wl)).To(gomega.BeTrue())
 				// Using short intervals to make it likely to fail if the conditions flip
 			}, behavioral.ConsistentDuration, behavioral.ShortInterval).Should(gomega.Succeed())
 			// NOTE: controller restart in integration tests does not reset the metrics
@@ -4039,7 +4038,7 @@ var _ = ginkgo.Describe("Job controller interacting with Workload controller whe
 				g.Expect(admittedWorkload.Spec.PodSets[0].Count).Should(gomega.Equal(int32(5)))
 				g.Expect(workload.IsAdmitted(&admittedWorkload)).Should(gomega.BeTrue())
 				g.Expect(apimeta.IsStatusConditionTrue(admittedWorkload.Status.Conditions, kueue.WorkloadPodsReady)).Should(gomega.BeTrue())
-				g.Expect(workloadevict.IsEvicted(&admittedWorkload)).Should(gomega.BeFalse())
+				g.Expect(workload.IsEvicted(&admittedWorkload)).Should(gomega.BeFalse())
 
 				g.Expect(pendingWorkload.Spec.PodSets[0].Count).Should(gomega.Equal(int32(10)))
 				g.Expect(workload.IsAdmitted(pendingWorkload)).Should(gomega.BeFalse())
@@ -6562,7 +6561,7 @@ var _ = ginkgo.DescribeTable("Elastic resize preemption retains occupied capacit
 		urgentWL := behavioral.AwaitAndVerifyCreatedWorkload(ctx, k8sClient, types.NamespacedName{Namespace: ns.Name, Name: workloadjob.GetWorkloadNameForJob(urgent.Name, urgent.UID)}, urgent)
 		gomega.Eventually(func(g gomega.Gomega) {
 			g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(&origin), &origin)).To(gomega.Succeed())
-			g.Expect(workloadevict.IsEvicted(&origin)).To(gomega.BeTrue())
+			g.Expect(workload.IsEvicted(&origin)).To(gomega.BeTrue())
 		}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
 
 		ginkgo.By("suspending the victim before releasing capacity still occupied by its Pods")
@@ -9134,7 +9133,7 @@ var _ = ginkgo.Describe("Job controller with waitForPodsReady unscheduledTimeout
 			gomega.Consistently(func(g gomega.Gomega) {
 				wl := &kueue.Workload{}
 				g.Expect(k8sClient.Get(ctx, wlKey, wl)).To(gomega.Succeed())
-				g.Expect(workloadevict.IsEvicted(wl)).To(gomega.BeFalse())
+				g.Expect(workload.IsEvicted(wl)).To(gomega.BeFalse())
 				g.Expect(workload.IsAdmitted(wl)).To(gomega.BeTrue())
 			}, shortUnscheduledTimeout+behavioral.ShortTimeout, behavioral.Interval).Should(gomega.Succeed())
 
@@ -9231,7 +9230,7 @@ var _ = ginkgo.Describe("Job controller with waitForPodsReady unscheduledTimeout
 			gomega.Consistently(func(g gomega.Gomega) {
 				wl := &kueue.Workload{}
 				g.Expect(k8sClient.Get(ctx, wlKey, wl)).To(gomega.Succeed())
-				g.Expect(workloadevict.IsEvicted(wl)).To(gomega.BeFalse())
+				g.Expect(workload.IsEvicted(wl)).To(gomega.BeFalse())
 				g.Expect(workload.IsAdmitted(wl)).To(gomega.BeTrue())
 			}, shortUnscheduledTimeout+behavioral.ShortTimeout, behavioral.Interval).Should(gomega.Succeed())
 			wl = &kueue.Workload{}
@@ -9253,7 +9252,7 @@ var _ = ginkgo.Describe("Job controller with waitForPodsReady unscheduledTimeout
 			gomega.Consistently(func(g gomega.Gomega) {
 				wl := &kueue.Workload{}
 				g.Expect(k8sClient.Get(ctx, wlKey, wl)).To(gomega.Succeed())
-				g.Expect(workloadevict.IsEvicted(wl)).To(gomega.BeFalse())
+				g.Expect(workload.IsEvicted(wl)).To(gomega.BeFalse())
 				g.Expect(workload.IsAdmitted(wl)).To(gomega.BeTrue())
 			}, shortUnscheduledTimeout+behavioral.ShortTimeout, behavioral.Interval).Should(gomega.Succeed())
 			wl := &kueue.Workload{}

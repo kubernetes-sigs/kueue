@@ -49,7 +49,6 @@ import (
 	"sigs.k8s.io/kueue/pkg/util/waitforpodsready"
 	"sigs.k8s.io/kueue/pkg/workload"
 	"sigs.k8s.io/kueue/pkg/workload/concurrentadmission"
-	workloadevict "sigs.k8s.io/kueue/pkg/workload/evict"
 	workloadpatching "sigs.k8s.io/kueue/pkg/workload/patching"
 	"sigs.k8s.io/kueue/pkg/workloadslicing"
 )
@@ -228,7 +227,7 @@ func shouldTrack(wl *kueue.Workload) bool {
 	if features.Enabled(features.ConcurrentAdmission) && concurrentadmission.IsVariant(wl) {
 		return false
 	}
-	return wl.Status.Admission != nil && workload.IsAdmitted(wl) && !workload.IsFinished(wl) && !workloadevict.IsEvicted(wl)
+	return wl.Status.Admission != nil && workload.IsAdmitted(wl) && !workload.IsFinished(wl) && !workload.IsEvicted(wl)
 }
 
 func (t *Tracker) Create(e event.TypedCreateEvent[*kueue.Workload]) bool {
