@@ -1095,6 +1095,15 @@ const (
 	// controller does not build a Workload for it. Disable this gate to update
 	// existing Pods that carry such a count.
 	PodGroupValidateTotalCountAnnotation featuregate.Feature = "PodGroupValidateTotalCountAnnotation"
+
+	// owner: @7xuanlu
+	// kep: https://github.com/kubernetes-sigs/kueue/tree/main/keps/2724-topology-aware-scheduling
+	// issue: https://github.com/kubernetes-sigs/kueue/issues/17378
+	//
+	// Replace the node of a TAS workload when the device taint eviction controller
+	// evicts a Pod of the workload there. The node replacement then skips the
+	// nodes listed in unhealthyNodes.
+	TASReplaceNodeOnDeviceTaintEviction featuregate.Feature = "TASReplaceNodeOnDeviceTaintEviction"
 )
 
 func init() {
@@ -1120,6 +1129,7 @@ var defaultFeatureGateDependencies = map[featuregate.Feature][]featuregate.Featu
 	TASFailedNodeReplacement:                            {TopologyAwareScheduling},
 	TASFailedNodeReplacementFailFast:                    {TopologyAwareScheduling, TASFailedNodeReplacement},
 	TASReplaceNodeOnPodTermination:                      {TopologyAwareScheduling, TASFailedNodeReplacement},
+	TASReplaceNodeOnDeviceTaintEviction:                 {TopologyAwareScheduling, TASFailedNodeReplacement},
 	TASReplaceMultipleFailedNodes:                       {TopologyAwareScheduling, TASFailedNodeReplacement},
 	TASBalancedPlacement:                                {TopologyAwareScheduling},
 	TASReplaceNodeOnNodeTaints:                          {TopologyAwareScheduling},
@@ -1696,6 +1706,10 @@ var defaultVersionedFeatureGates = map[featuregate.Feature]featuregate.Versioned
 
 	PodGroupValidateTotalCountAnnotation: {
 		{Version: version.MustParse("0.21"), Default: true, PreRelease: featuregate.Beta},
+	},
+
+	TASReplaceNodeOnDeviceTaintEviction: {
+		{Version: version.MustParse("0.22"), Default: false, PreRelease: featuregate.Alpha},
 	},
 }
 
