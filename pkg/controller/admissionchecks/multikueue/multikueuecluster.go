@@ -79,7 +79,7 @@ import (
 	utillogging "sigs.k8s.io/kueue/pkg/util/logging"
 	"sigs.k8s.io/kueue/pkg/util/roletracker"
 	utilwait "sigs.k8s.io/kueue/pkg/util/wait"
-	workloadfinish "sigs.k8s.io/kueue/pkg/workload/finish"
+	"sigs.k8s.io/kueue/pkg/workload"
 	"sigs.k8s.io/kueue/pkg/workloadslicing"
 )
 
@@ -466,7 +466,7 @@ func (rc *remoteClient) requeueWorkloadsForCluster(ctx context.Context) *time.Du
 		// A finished workload only needs its remote objects removed. The re-established
 		// watch replays an ADDED event for every remote object that still exists, which
 		// queues the workload, so the resync would only read the worker again for nothing.
-		if wl.DeletionTimestamp.IsZero() && workloadfinish.IsFinished(wl) {
+		if wl.DeletionTimestamp.IsZero() && workload.IsFinished(wl) {
 			continue
 		}
 		// Low priority, so that requeueing every workload of the worker does not delay
