@@ -57,7 +57,6 @@ import (
 	"sigs.k8s.io/kueue/pkg/util/roletracker"
 	"sigs.k8s.io/kueue/pkg/workload"
 	"sigs.k8s.io/kueue/pkg/workload/concurrentadmission"
-	workloadevict "sigs.k8s.io/kueue/pkg/workload/evict"
 	workloadpatching "sigs.k8s.io/kueue/pkg/workload/patching"
 )
 
@@ -498,10 +497,10 @@ func (r *variantReconciler) syncVariantEvictionStatus(ctx context.Context, paren
 		evCond := apimeta.FindStatusCondition(v.Status.Conditions, kueue.WorkloadEvicted)
 		if evCond != nil && evCond.Status == metav1.ConditionTrue && workload.HasQuotaReservation(v) {
 			if workload.HasQuotaReservation(parent) {
-				if !workloadevict.IsEvicted(parent) {
+				if !workload.IsEvicted(parent) {
 					var evicted bool
 					err := workloadpatching.PatchAdmissionStatus(ctx, r.client, parent, r.clock, func(w *kueue.Workload) (bool, error) {
-						evicted = workloadevict.SetEvictedCondition(w, r.clock.Now(), "VariantEvicted", "Admitted variant was evicted")
+						evicted = workload.SetEvictedCondition(w, r.clock.Now(), "VariantEvicted", "Admitted variant was evicted")
 						return evicted, nil
 					})
 					if err != nil {
@@ -775,7 +774,7 @@ func (r *variantReconciler) syncAdmissionStatus(
 	case admittedVariant == nil && workload.IsAdmitted(parent):
 		var evicted bool
 		err := workloadpatching.PatchAdmissionStatus(ctx, r.client, parent, r.clock, func(wl *kueue.Workload) (bool, error) {
-			evicted = workloadevict.SetEvictedCondition(wl, r.clock.Now(), evictReason, evictMessage)
+			evicted = workload.SetEvictedCondition(wl, r.clock.Now(), evictReason, evictMessage)
 			return evicted, nil
 		})
 		if err != nil {
@@ -786,13 +785,13 @@ func (r *variantReconciler) syncAdmissionStatus(
 		}
 	case admittedVariant != nil && workload.IsAdmitted(parent) && hasRemovedAdmissionFlavor(parent, flavorOrder):
 		// Preserve an existing eviction while waiting for the parent to release quota.
-		if workloadevict.IsEvicted(parent) {
+		if workload.IsEvicted(parent) {
 			return nil
 		}
 
 		var evicted bool
 		if err := workloadpatching.PatchAdmissionStatus(ctx, r.client, parent, r.clock, func(wl *kueue.Workload) (bool, error) {
-			evicted = workloadevict.SetEvictedCondition(
+			evicted = workload.SetEvictedCondition(
 				wl,
 				r.clock.Now(),
 				"ConcurrentAdmission",
@@ -865,7 +864,7 @@ func (r *variantReconciler) resetParentChecks(ctx context.Context, parent *kueue
 		return nil
 	}
 	return workloadpatching.PatchAdmissionStatus(ctx, r.client, parent, r.clock, func(wl *kueue.Workload) (bool, error) {
-		workloadevict.ResetChecksOnEviction(wl, r.clock.Now())
+		workload.ResetChecksOnEviction(wl, r.clock.Now())
 		return true, nil
 	})
 }

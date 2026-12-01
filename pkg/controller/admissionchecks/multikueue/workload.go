@@ -65,7 +65,6 @@ import (
 	"sigs.k8s.io/kueue/pkg/util/roletracker"
 	utiltolerations "sigs.k8s.io/kueue/pkg/util/tolerations"
 	"sigs.k8s.io/kueue/pkg/workload"
-	workloadevict "sigs.k8s.io/kueue/pkg/workload/evict"
 	workloadpatching "sigs.k8s.io/kueue/pkg/workload/patching"
 	"sigs.k8s.io/kueue/pkg/workloadslicing"
 )
@@ -162,7 +161,7 @@ func (g *wlGroup) isElasticReplacedOrScalingUp() bool {
 	scaleUpInProgress := !g.IsFinished() &&
 		!workload.HasQuotaReservation(g.local) &&
 		workloadslicing.ScaledUp(g.local) &&
-		!workloadevict.IsEvicted(g.local)
+		!workload.IsEvicted(g.local)
 	return g.IsElasticWorkload() &&
 		((g.IsFinished() && workloadslicing.IsReplaced(g.local.Status)) ||
 			scaleUpInProgress)
@@ -887,7 +886,7 @@ func (w *wlReconciler) reconcileRemoteEviction(
 	}()
 
 	// workload evicted on manager cluster
-	if workloadevict.IsEvicted(group.local) {
+	if workload.IsEvicted(group.local) {
 		if _, err := jobframework.ValidateRemoteObjectOwnership(ctx, remoteCl, group.controllerKey, group.jobAdapter.GVK(), w.origin); err != nil {
 			return true, reconcile.Result{}, fmt.Errorf("validating remote controller object on worker cluster %q: %w", evictedRemote, err)
 		}
