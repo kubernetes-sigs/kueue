@@ -2186,6 +2186,58 @@ func TestGetCacheLQ(t *testing.T) {
 	}
 }
 
+func TestClusterQueueForLocalQueue(t *testing.T) {
+	cases := map[string]struct {
+		lqKey     queue.LocalQueueReference
+		wantCQ    kueue.ClusterQueueReference
+		wantFound bool
+	}{
+		"held LocalQueue": {
+			lqKey:     queue.NewLocalQueueReference("ns", "held-lq"),
+			wantCQ:    "cq-a",
+			wantFound: true,
+		},
+		"LocalQueue in another ClusterQueue": {
+			lqKey:     queue.NewLocalQueueReference("ns", "lq-b"),
+			wantCQ:    "cq-b",
+			wantFound: true,
+		},
+		"LocalQueue doesnt exist": {
+			lqKey: queue.NewLocalQueueReference("ns", "non-existing-lq"),
+		},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			ctx, _ := utiltesting.ContextWithLog(t)
+			cache := New(utiltesting.NewFakeClient())
+			for _, cq := range []*kueue.ClusterQueue{
+				utiltestingapi.MakeClusterQueue("cq-a").Obj(),
+				utiltestingapi.MakeClusterQueue("cq-b").Obj(),
+			} {
+				if err := cache.AddClusterQueue(ctx, cq); err != nil {
+					t.Fatalf("Adding ClusterQueue: %v", err)
+				}
+			}
+			for _, lq := range []*kueue.LocalQueue{
+				utiltestingapi.MakeLocalQueue("held-lq", "ns").ClusterQueue("cq-a").StopPolicy(kueue.Hold).Obj(),
+				utiltestingapi.MakeLocalQueue("lq-b", "ns").ClusterQueue("cq-b").Obj(),
+			} {
+				if err := cache.AddLocalQueue(lq); err != nil {
+					t.Fatalf("Adding LocalQueue: %v", err)
+				}
+			}
+
+			gotCQ, gotFound := cache.ClusterQueueForLocalQueue(tc.lqKey)
+			if diff := cmp.Diff(tc.wantCQ, gotCQ); diff != "" {
+				t.Errorf("Unexpected ClusterQueue (-want,+got):\n%s", diff)
+			}
+			if diff := cmp.Diff(tc.wantFound, gotFound); diff != "" {
+				t.Errorf("Unexpected found (-want,+got):\n%s", diff)
+			}
+		})
+	}
+}
+
 func TestCacheQueueOperations(t *testing.T) {
 	now := time.Now().Truncate(time.Second)
 	cqs := []*kueue.ClusterQueue{

@@ -176,8 +176,9 @@ func TestBaseWebhookDefault(t *testing.T) {
 				}
 			}
 			if tc.featureGates[features.MultiKueue] {
-				if err := queueManager.AddLocalQueue(ctx, utiltestingapi.MakeLocalQueue("multikueue", metav1.NamespaceDefault).
-					ClusterQueue("cluster-queue").Obj()); err != nil {
+				lq := utiltestingapi.MakeLocalQueue("multikueue", metav1.NamespaceDefault).
+					ClusterQueue("cluster-queue").Obj()
+				if err := queueManager.AddLocalQueue(ctx, lq); err != nil {
 					t.Fatalf("failed to create default local queue: %s", err)
 				}
 				cq := *utiltestingapi.MakeClusterQueue("cluster-queue").
@@ -185,6 +186,9 @@ func TestBaseWebhookDefault(t *testing.T) {
 					Obj()
 				if err := cqCache.AddClusterQueue(ctx, &cq); err != nil {
 					t.Fatalf("Inserting clusterQueue %s in cache: %v", cq.Name, err)
+				}
+				if err := cqCache.AddLocalQueue(lq); err != nil {
+					t.Fatalf("Inserting queue %s/%s in cache: %v", lq.Namespace, lq.Name, err)
 				}
 				ac := utiltestingapi.MakeAdmissionCheck("admission-check").
 					ControllerName(kueue.MultiKueueControllerName).
