@@ -27,7 +27,6 @@ import (
 	kueue "sigs.k8s.io/kueue/apis/kueue/v1beta2"
 	utiltas "sigs.k8s.io/kueue/pkg/util/tas"
 	"sigs.k8s.io/kueue/pkg/workload"
-	workloadevict "sigs.k8s.io/kueue/pkg/workload/evict"
 )
 
 const (
@@ -99,7 +98,7 @@ func indexResourceFlavorTopologyName(o client.Object) []string {
 
 func indexAdmittedWorkloadNodes(o client.Object) []string {
 	wl, ok := o.(*kueue.Workload)
-	if !ok || workload.IsFinished(wl) || workloadevict.IsEvicted(wl) {
+	if !ok || workload.IsFinished(wl) || workload.IsEvicted(wl) {
 		return nil
 	}
 
