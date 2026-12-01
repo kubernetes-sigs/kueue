@@ -799,7 +799,9 @@ var _ = ginkgo.Describe("MultiKueueDispatcherAllAtOnce", ginkgo.Label("area:mult
 
 		// worker1 is lost while its Pod runs. The manager cannot learn that the Pod
 		// stopped, so the evicted workload keeps its quota.
-		restoreConnectionToWorker1 := behavioral.BreakConnection(managerTestCluster.ctx, managerTestCluster.client, workerCluster1, managersConfigNamespace.Name)
+		// The BeforeEach recreates workerCluster1 and its kubeconfig Secret for every
+		// spec, so the connection is not restored.
+		behavioral.BreakConnection(managerTestCluster.ctx, managerTestCluster.client, workerCluster1, managersConfigNamespace.Name)
 
 		ginkgo.By("checking the workload is evicted, still holds quota and has no ClusterName", func() {
 			gomega.Eventually(func(g gomega.Gomega) {
@@ -817,8 +819,6 @@ var _ = ginkgo.Describe("MultiKueueDispatcherAllAtOnce", ginkgo.Label("area:mult
 				g.Expect(createdWorkload.Status.NominatedClusterNames).To(gomega.BeEmpty())
 			}, behavioral.LongConsistentDuration, behavioral.ShortInterval).Should(gomega.Succeed())
 		})
-
-		restoreConnectionToWorker1()
 	})
 })
 
