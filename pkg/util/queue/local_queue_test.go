@@ -19,8 +19,6 @@ package queue
 import (
 	"testing"
 
-	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-
 	kueue "sigs.k8s.io/kueue/apis/kueue/v1beta2"
 	"sigs.k8s.io/kueue/pkg/controller/constants"
 )
@@ -47,7 +45,7 @@ func TestNewAndParseLocalQueueReference(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			gotRef := NewLocalQueueReference(tc.namespace, tc.name)
 			if gotRef != tc.wantRef {
-				t.Errorf("NewLocalQueueReference()=%q, want %q", gotRef, tc.wantRef)
+				t.Errorf("NewLocalQueueReference(%q, %q) = %q, want %q", tc.namespace, tc.name, gotRef, tc.wantRef)
 			}
 
 			gotNS, gotName, err := ParseLocalQueueReference(gotRef)
@@ -55,25 +53,25 @@ func TestNewAndParseLocalQueueReference(t *testing.T) {
 				t.Fatalf("ParseLocalQueueReference(%q) unexpected error: %v", gotRef, err)
 			}
 			if gotNS != tc.namespace || gotName != tc.name {
-				t.Errorf("ParseLocalQueueReference()=(%q,%q), want (%q,%q)", gotNS, gotName, tc.namespace, tc.name)
+				t.Errorf("ParseLocalQueueReference(%q) = (%q, %q), want (%q, %q)", gotRef, gotNS, gotName, tc.namespace, tc.name)
 			}
 
 			mustNS, mustName := MustParseLocalQueueReference(gotRef)
 			if mustNS != tc.namespace || mustName != tc.name {
-				t.Errorf("MustParseLocalQueueReference()=(%q,%q), want (%q,%q)", mustNS, mustName, tc.namespace, tc.name)
+				t.Errorf("MustParseLocalQueueReference(%q) = (%q, %q), want (%q, %q)", gotRef, mustNS, mustName, tc.namespace, tc.name)
 			}
 		})
 	}
 }
 
 func TestParseLocalQueueReferenceInvalid(t *testing.T) {
-	cases := []LocalQueueReference{
-		"",
-		"only-namespace",
-		"too/many/parts",
+	cases := map[string]LocalQueueReference{
+		"empty":             "",
+		"missing separator": "only-namespace",
+		"too many parts":    "too/many/parts",
 	}
-	for _, ref := range cases {
-		t.Run(string(ref), func(t *testing.T) {
+	for name, ref := range cases {
+		t.Run(name, func(t *testing.T) {
 			_, _, err := ParseLocalQueueReference(ref)
 			if err == nil {
 				t.Fatalf("ParseLocalQueueReference(%q) want error, got nil", ref)
@@ -92,29 +90,24 @@ func TestMustParseLocalQueueReferencePanics(t *testing.T) {
 }
 
 func TestKeyHelpers(t *testing.T) {
-	lq := &kueue.LocalQueue{
-		ObjectMeta: metav1.ObjectMeta{
-			Name:      "user-lq",
-			Namespace: "ns1",
-		},
-	}
+	lq := &kueue.LocalQueue{}
+	lq.Name = "user-lq"
+	lq.Namespace = "ns1"
 	if got, want := Key(lq), LocalQueueReference("ns1/user-lq"); got != want {
 		t.Errorf("Key()=%q, want %q", got, want)
 	}
 
 	wl := &kueue.Workload{
-		ObjectMeta: metav1.ObjectMeta{
-			Namespace: "ns2",
-		},
 		Spec: kueue.WorkloadSpec{
 			QueueName: "wl-lq",
 		},
 	}
+	wl.Namespace = "ns2"
 	if got, want := KeyFromWorkload(wl), LocalQueueReference("ns2/wl-lq"); got != want {
 		t.Errorf("KeyFromWorkload()=%q, want %q", got, want)
 	}
 
-	if got, want := DefaultQueueKey("ns3"), NewLocalQueueReference("ns3", constants.DefaultLocalQueueName); got != want {
+	if got, want := DefaultQueueKey("ns3"), LocalQueueReference("ns3/default"); got != want {
 		t.Errorf("DefaultQueueKey()=%q, want %q", got, want)
 	}
 }
