@@ -1,4 +1,4 @@
-title: Staged WaitForPodsReady for JobSet DependsOn
+title: Staged WaitForPodsReady for sequential stage dependencies
 kep-number: 6796
 authors:
   - "@zxqlxy"
@@ -8,6 +8,7 @@ reviewers:
   - "@mimowo"
   - "@tenzen-y"
   - "@kannon92"
+  - "@mbobrovskyi"
 approvers:
   - "@mimowo"
   - "@tenzen-y"
@@ -20,10 +21,10 @@ see-also:
 
 stage: alpha
 
-latest-milestone: "v0.21"
+latest-milestone: "v0.22"
 
 milestone:
-  alpha: "v0.21"
+  alpha: "v0.22"
 
 feature-gates:
   - name: WaitForPodsReadyStagedStartup
