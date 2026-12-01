@@ -38,6 +38,16 @@ import (
 	podconstants "sigs.k8s.io/kueue/pkg/controller/jobs/pod/constants"
 )
 
+// dashboardPreemption keeps notifications independent of the visible page without
+// attaching off-page Workloads or pods to the response.
+type dashboardPreemption struct {
+	UID                types.UID   `json:"uid"`
+	Name               string      `json:"name"`
+	Namespace          string      `json:"namespace"`
+	Reason             string      `json:"reason"`
+	LastTransitionTime metav1.Time `json:"lastTransitionTime"`
+}
+
 // WorkloadsDashboardWebSocketHandler streams workloads along with attached pod details.
 // Pod, ClusterQueue, LocalQueue, and ResourceFlavor informers follow cluster-wide watch permission.
 func (h *Handlers) WorkloadsDashboardWebSocketHandler() gin.HandlerFunc {
@@ -155,9 +165,16 @@ func (h *Handlers) fetchWorkloadsDashboardData(ctx context.Context, namespace st
 
 	items := wql.Items
 	finishedCount := 0
+	preemptions := make([]dashboardPreemption, 0)
 	var pageInfo *dashboardPagination
 	if pagination != nil {
 		for i := range items {
+			if condition := meta.FindStatusCondition(items[i].Status.Conditions, kueueapi.WorkloadPreempted); condition != nil && condition.Status == metav1.ConditionTrue {
+				preemptions = append(preemptions, dashboardPreemption{
+					UID: items[i].UID, Name: items[i].Name, Namespace: items[i].Namespace,
+					Reason: condition.Reason, LastTransitionTime: condition.LastTransitionTime,
+				})
+			}
 			if meta.IsStatusConditionTrue(items[i].Status.Conditions, kueueapi.WorkloadFinished) {
 				finishedCount++
 			}
@@ -204,6 +221,7 @@ func (h *Handlers) fetchWorkloadsDashboardData(ctx context.Context, namespace st
 	if pageInfo != nil {
 		workloads["pagination"] = pageInfo
 		workloads["finishedCount"] = finishedCount
+		workloads["preemptions"] = preemptions
 	}
 	return workloads, podsOmitted, nil
 }

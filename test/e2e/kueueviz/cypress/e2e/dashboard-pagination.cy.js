@@ -14,65 +14,32 @@ See the License for the specific language governing permissions and
 limitations under the License.
 */
 
-// Backend pagination and informer updates are covered by handler tests.
-// This fixture exercises pagination controls in the rendered dashboard.
+// The backend runner seeds these namespaces in Kind. No auth or socket stubs:
+// this covers the browser, backend query handling, cache, and Kubernetes objects.
 describe('Dashboard workload pagination', () => {
-  it('pages workloads, preserves totals, and resets on namespace and size changes', () => {
-    cy.intercept('GET', '**/auth/status', { authMode: 'Disabled' });
-    cy.visit('/', {
-      onBeforeLoad(win) {
-        const NativeWebSocket = win.WebSocket;
-        const workloads = Array.from({ length: 61 }, (_, i) => ({
-          metadata: { namespace: i < 31 ? 'ns-a' : 'ns-b', name: `wl-${String(i).padStart(3, '0')}`, uid: `uid-${i}` },
-          spec: { queueName: 'lq', podSets: [{ count: 1 }] },
-          status: { conditions: i < 10 ? [{ type: 'Finished', status: 'True' }] : [] },
-          pods: [],
-        }));
-        class DashboardWebSocket {
-          static CONNECTING = NativeWebSocket.CONNECTING;
-          constructor(url, protocols) {
-            const parsed = new URL(url);
-            if (!['/ws/namespaces', '/ws/workloads/dashboard'].includes(parsed.pathname)) return new NativeWebSocket(url, protocols);
-            this.readyState = NativeWebSocket.CONNECTING;
-            this.timer = win.setTimeout(() => {
-              this.readyState = NativeWebSocket.OPEN;
-              this.onopen?.();
-              if (parsed.pathname === '/ws/namespaces') {
-                this.onmessage?.({ data: JSON.stringify({ namespaces: ['ns-a', 'ns-b'] }) });
-                return;
-              }
-              const filtered = workloads.filter(w => !parsed.searchParams.has('namespace') || w.metadata.namespace === parsed.searchParams.get('namespace'));
-              const pageSize = Number(parsed.searchParams.get('pageSize'));
-              const page = Number(parsed.searchParams.get('page'));
-              this.onmessage?.({ data: JSON.stringify({ queues: [], clusterQueues: [], workloads: {
-                items: filtered.slice(page * pageSize, (page + 1) * pageSize),
-                workloads_by_uid: {},
-                pagination: { page, pageSize, totalCount: filtered.length },
-                finishedCount: filtered.filter(w => w.status.conditions.length > 0).length,
-              } }) });
-            }, 0);
-          }
-          close() { win.clearTimeout(this.timer); this.readyState = NativeWebSocket.CLOSED; }
-        }
-        win.WebSocket = DashboardWebSocket;
-      },
-    });
-    cy.contains('Total Workloads').next().should('have.text', '61');
-    cy.contains('Completed Workloads').next().should('have.text', '10');
-    cy.get('a[href^="/workload/"]').should('have.length', 25);
-    cy.contains('1–25 of 61').should('be.visible');
-    cy.get('button[aria-label="Go to next page"]').click();
-    cy.contains('26–50 of 61').should('be.visible');
-    cy.get('a[href="/workload/ns-a/wl-025"]').should('be.visible');
-    cy.contains('Total Workloads').next().should('have.text', '61');
+  it('pages real workloads and resets on namespace and size changes', () => {
+    cy.visit('/');
     cy.get('[role="combobox"][aria-label="Filter by namespace"]').click();
-    cy.get('[role="option"]').contains('ns-a').click();
+    cy.get('[role="option"]').contains('kueueviz-pagination-a').click();
     cy.contains('1–25 of 31').should('be.visible');
+    cy.contains('Total Workloads').next().should('have.text', '31');
+    cy.contains('Completed Workloads').next().should('have.text', '0');
+    cy.get('a[href^="/workload/"]:visible').should('have.length', 25);
+    cy.get('button[aria-label="Go to next page"]').click();
+    cy.contains('26–31 of 31').should('be.visible');
+    cy.get('a[href="/workload/kueueviz-pagination-a/wl-025"]').should('be.visible');
+    cy.get('a[href^="/workload/"]:visible').should('have.length', 6);
     cy.contains('Total Workloads').next().should('have.text', '31');
     cy.get('[role="combobox"]').last().click();
     cy.get('[role="option"]').contains('50').click();
     cy.contains('1–31 of 31').should('be.visible');
-    cy.get('a[href^="/workload/"]').should('have.length', 31);
+    cy.get('a[href^="/workload/"]:visible').should('have.length', 31);
     cy.get('button[aria-label="Go to next page"]').should('be.disabled');
+    cy.get('[role="combobox"][aria-label="Filter by namespace"]').click();
+    cy.get('[role="option"]').contains('kueueviz-pagination-b').click();
+    cy.contains('1–30 of 30').should('be.visible');
+    cy.contains('Total Workloads').next().should('have.text', '30');
+    cy.get('a[href^="/workload/"]:visible').should('have.length', 30);
+    cy.get('a[href="/workload/kueueviz-pagination-a/wl-000"]').should('not.exist');
   });
 });

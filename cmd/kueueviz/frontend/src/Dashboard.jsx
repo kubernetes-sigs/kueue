@@ -14,13 +14,14 @@ See the License for the specific language governing permissions and
 limitations under the License.
 */
 
-import { Grid, Paper, Table, TableBody, TableCell, TableContainer, TableHead, TableRow, Tooltip, Typography, IconButton, Collapse, FormControl, MenuItem, Select, TablePagination } from '@mui/material';
-import React, { useEffect, useMemo, useState } from 'react';
+import { Grid, Paper, Table, TableBody, TableCell, TableContainer, TableHead, TableRow, Tooltip, Typography, IconButton, Collapse, FormControl, MenuItem, Select, TablePagination, LinearProgress } from '@mui/material';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Link } from 'react-router-dom';
 import { toast, ToastContainer } from 'react-toastify';
 import KeyboardArrowDownIcon from '@mui/icons-material/KeyboardArrowDown';
 import KeyboardArrowUpIcon from '@mui/icons-material/KeyboardArrowUp';
 import useWebSocket from './useWebSocket';
+import { useAuth } from './AuthContext';
 import './App.css';
 import { AccessTime, CheckCircle } from '@mui/icons-material';
 import ErrorMessage from './ErrorMessage';
@@ -48,27 +49,54 @@ export const splitPreemptionMessage = (message, workloadsByUid) =>
 // namespace, and the dashboard can list workloads from all namespaces.
 export const workloadKey = (workload) => `${workload.metadata?.namespace}/${workload.metadata?.name}`;
 
+// Only the subscription remounts when a page changes. The dashboard shell and
+// notifications keep their state while the next snapshot is loading.
+const DashboardSubscription = ({ url, onSnapshot }) => {
+  const { data, error } = useWebSocket(url);
+  useEffect(() => {
+    if (data || error) onSnapshot({ url, data, error });
+  }, [url, data, error, onSnapshot]);
+  return null;
+};
+
 const Dashboard = () => {
+  const { token } = useAuth();
+  // Retained snapshots and notification history must not cross identities.
+  return <DashboardView key={token || ''} />;
+};
+
+const DashboardView = () => {
   const [expandedRows, setExpandedRows] = useState({});
   const [expandAll, setExpandAll] = useState(false);
   const [selectedNamespace, setSelectedNamespace] = useState('');
   const [page, setPage] = useState(0);
   const [pageSize, setPageSize] = useState(25);
+  const [snapshot, setSnapshot] = useState(null);
+  const [kueueData, setKueueData] = useState(null);
+  const notifiedPreemptions = useRef(new Map());
+  const onSnapshot = useCallback(next => {
+    setSnapshot(next);
+    if (next.data) setKueueData(next.data);
+  }, []);
 
   const { data: namespacesData, error: namespacesError } = useWebSocket('/ws/namespaces');
   const namespaces = useMemo(() => [...(namespacesData?.namespaces || [])].sort(), [namespacesData]);
   const params = new URLSearchParams({ page: String(page), pageSize: String(pageSize) });
   if (selectedNamespace) params.set('namespace', selectedNamespace);
   const dashboardUrl = `/ws/workloads/dashboard?${params}`;
-  const { data: kueueData, error: kueueError } = useWebSocket(dashboardUrl);
+  const subscription = <DashboardSubscription key={dashboardUrl} url={dashboardUrl} onSnapshot={onSnapshot} />;
+  const loading = snapshot?.url !== dashboardUrl;
+  const kueueError = !loading && snapshot?.error;
   const queues = kueueData?.queues || [];
   const clusterQueues = kueueData?.clusterQueues || [];
   const workloads = kueueData?.workloads?.items || [];
   const workloadsByUid = kueueData?.workloads?.workloads_by_uid || {};
   const pagination = kueueData?.workloads?.pagination;
-  const error = kueueError || namespacesError || (kueueData && !pagination
-    ? 'Dashboard pagination requires an updated KueueViz backend. Upgrade the backend before the frontend.'
-    : null);
+  const error = kueueError || namespacesError;
+  const totalCount = pagination?.totalCount ?? workloads.length;
+  const finishedCount = kueueData?.workloads?.finishedCount ?? workloads.filter(workload =>
+    workload.status?.conditions?.some(condition => condition.type === 'Finished' && condition.status === 'True')
+  ).length;
 
   useEffect(() => {
     setExpandedRows({});
@@ -76,21 +104,26 @@ const Dashboard = () => {
   }, [dashboardUrl]);
 
   useEffect(() => {
-    if (pagination && pagination.page !== page) setPage(pagination.page);
-  }, [pagination, page]);
+    if (!loading && snapshot?.data && pagination && pagination.page !== page) setPage(pagination.page);
+  }, [pagination, page, loading, snapshot]);
 
   useEffect(() => {
-    if (!kueueData?.workloads?.pagination) return;
-    kueueData.workloads.items?.forEach(workload => {
-      if (workload.preemption?.preempted) {
-        toast.error(`Workload ${workload.metadata?.name} was preempted: ${workload.preemption.reason}`, {
-          toastId: workload.metadata?.uid || workloadKey(workload),
-        });
-      }
+    const preemptions = kueueData?.workloads?.preemptions ??
+      (kueueData?.workloads?.items || []).filter(workload => workload.preemption?.preempted).map(workload => ({
+        uid: workload.metadata?.uid || workloadKey(workload),
+        name: workload.metadata?.name,
+        reason: workload.preemption.reason,
+        lastTransitionTime: workload.status?.conditions?.find(condition => condition.type === 'Preempted')?.lastTransitionTime,
+      }));
+    preemptions.forEach(preemption => {
+      const transition = `${preemption.lastTransitionTime || ''}:${preemption.reason}`;
+      if (notifiedPreemptions.current.get(preemption.uid) === transition) return;
+      notifiedPreemptions.current.set(preemption.uid, transition);
+      toast.error(`Workload ${preemption.name} was preempted: ${preemption.reason}`, {
+        toastId: `${preemption.uid}:${transition}`,
+      });
     });
   }, [kueueData]);
-
-  if (error) return <ErrorMessage error={error} />;
 
   const toggleRow = (key) => {
     setExpandedRows((prevExpandedRows) => ({
@@ -131,10 +164,11 @@ const Dashboard = () => {
     );
   };
 
-  if (!kueueData) return <Typography variant="h6">Loading...</Typography>;
+  if (!kueueData) return <>{subscription}{error ? <ErrorMessage error={error} /> : <Typography variant="h6">Loading...</Typography>}</>;
 
   return (
     <>
+      {subscription}
       <ToastContainer />
       <Paper className="parentContainer">
         <Grid container spacing={4} className="parentContainer">
@@ -148,7 +182,7 @@ const Dashboard = () => {
           <Grid item xs={12} sm={6} md={4}>
             <Paper elevation={3} className="tableContainerWithBorder">
               <Typography variant="h6">Total Workloads</Typography>
-              <Typography variant="h3">{pagination.totalCount}</Typography>
+              <Typography variant="h3">{totalCount}</Typography>
             </Paper>
           </Grid>
 
@@ -156,7 +190,7 @@ const Dashboard = () => {
             <Paper elevation={3} className="tableContainerWithBorder">
               <Typography variant="h6">Completed Workloads</Typography>
               <Typography variant="h3">
-                {kueueData.workloads.finishedCount}
+                {finishedCount}
               </Typography>
             </Paper>
           </Grid>
@@ -233,7 +267,9 @@ const Dashboard = () => {
           Workloads
         </Typography>
 
-        <TableContainer component={Paper} className="tableContainerWithBorder">
+        <TableContainer component={Paper} className="tableContainerWithBorder" sx={{ position: 'relative' }} aria-busy={loading}>
+          {loading && <LinearProgress aria-label="Loading workloads" sx={{ position: 'absolute', top: 0, left: 0, right: 0 }} />}
+          {error && <ErrorMessage error={error} />}
           <Table>
             <TableHead>
               <TableRow>
@@ -290,7 +326,7 @@ const Dashboard = () => {
                 <TableCell className="priority-class-column">Priority Class Name</TableCell>
               </TableRow>
             </TableHead>
-            <TableBody>
+            <TableBody sx={{ visibility: loading || error ? 'hidden' : 'visible' }}>
               {workloads.map((workload) => {
                 const workloadPodCount = podCount(workload) || 0;
                 const isExpanded = expandedRows[workloadKey(workload)];
@@ -393,18 +429,19 @@ const Dashboard = () => {
             </TableBody>
           </Table>
         </TableContainer>
-        <TablePagination
+        {pagination && <TablePagination
+          disabled={loading || !!error}
           component="div"
-          count={pagination.totalCount}
+          count={totalCount}
           page={pagination.page}
-          rowsPerPage={pageSize}
+          rowsPerPage={pagination.pageSize}
           rowsPerPageOptions={[25, 50, 100]}
           onPageChange={(_, nextPage) => setPage(nextPage)}
           onRowsPerPageChange={(event) => {
             setPageSize(Number(event.target.value));
             setPage(0);
           }}
-        />
+        />}
       </Paper>
     </>
   );

@@ -21,6 +21,7 @@ import React from 'react';
 import { cleanup, fireEvent, screen, waitFor, within } from '@testing-library/react';
 import Dashboard, { PREEMPTOR_UID_PATTERN, splitPreemptionMessage } from './Dashboard';
 import useWebSocket from './useWebSocket';
+import { useAuth } from './AuthContext';
 import { toast } from 'react-toastify';
 import { mockWebSocket, renderWithRouter } from './testing/helpers';
 
@@ -28,7 +29,9 @@ vi.mock('./useWebSocket', () => ({
   default: vi.fn(),
 }));
 
-afterEach(() => { cleanup(); vi.restoreAllMocks(); });
+vi.mock('./AuthContext', () => ({ useAuth: vi.fn(() => ({ token: null })) }));
+
+afterEach(() => { cleanup(); vi.restoreAllMocks(); vi.mocked(useAuth).mockReturnValue({ token: null }); });
 
 const makeWorkload = (namespace, podName) => ({
   metadata: { namespace, name: 'wl', uid: `${namespace}-uid` },
@@ -429,10 +432,22 @@ describe('Dashboard pagination', () => {
     expect(screen.queryByText('pod-a')).not.toBeInTheDocument();
   });
 
-  it('shows loading while waiting for a different page', () => {
-    renderDashboard(payload({ totalCount: 51 }));
-    fireEvent.click(screen.getByRole('button', { name: 'Go to next page' }));
-    expect(screen.getByText('Loading...')).toBeInTheDocument();
+  it('keeps the dashboard shell mounted and hides old rows while another page loads', () => {
+    renderDashboard(payload({ workloads: [dashWorkload('ns-a', 'one')], totalCount: 51, clusterQueues: [cq('cq', 'cohort', '2', '1')] }));
+    const card = screen.getByText('Total Workloads');
+    const cohorts = screen.getByText('Resource Utilization by Cohort');
+    const namespace = screen.getByRole('combobox', { name: 'Filter by namespace' });
+    const table = screen.getByRole('link', { name: 'one' }).closest('table');
+    const next = screen.getByRole('button', { name: 'Go to next page' });
+    fireEvent.click(next);
+    expect(screen.getByRole('progressbar', { name: 'Loading workloads' })).toBeInTheDocument();
+    expect(screen.getByText('Total Workloads')).toBe(card);
+    expect(screen.getByText('Resource Utilization by Cohort')).toBe(cohorts);
+    expect(screen.getByRole('combobox', { name: 'Filter by namespace' })).toBe(namespace);
+    expect(table).toBeInTheDocument();
+    expect(screen.getByText('one')).not.toBeVisible();
+    expect(next).toBeDisabled();
+    expect(screen.queryByText('Loading...')).not.toBeInTheDocument();
   });
 
   it('resets the page when the namespace changes', () => {
@@ -471,10 +486,48 @@ describe('Dashboard pagination', () => {
     expect(screen.getByRole('button', { name: 'Go to previous page' })).toBeDisabled();
   });
 
-  it('explains that an older backend must be upgraded', () => {
+  it('renders a legacy backend response with totals, alerts, and no pagination controls', () => {
     const notification = vi.spyOn(toast, 'error');
-    renderDashboard({ data: { workloads: { items: [dashWorkload('ns-a', 'victim', { preemption: { preempted: true, reason: 'InClusterQueue' } })] } }, error: null });
-    expect(screen.getByText(/Upgrade the backend before the frontend/)).toBeInTheDocument();
-    expect(notification).not.toHaveBeenCalled();
+    const workload = dashWorkload('ns-a', 'victim', {
+      preemption: { preempted: true, reason: 'InClusterQueue' },
+      status: { conditions: [{ type: 'Finished', status: 'True' }] },
+    });
+    renderDashboard({ data: { workloads: { items: [workload] } }, error: null });
+    expect(screen.getByRole('link', { name: 'victim' })).toBeInTheDocument();
+    expect(screen.getByText('Total Workloads').nextElementSibling).toHaveTextContent('1');
+    expect(screen.getByText('Completed Workloads').nextElementSibling).toHaveTextContent('1');
+    expect(screen.queryByRole('button', { name: 'Go to next page' })).not.toBeInTheDocument();
+    expect(notification).toHaveBeenCalledTimes(1);
+  });
+
+  it('notifies off-page preemptions once across navigation and refreshes, and again for a new transition', () => {
+    const notification = vi.spyOn(toast, 'error');
+    const preemption = { uid: 'victim-uid', name: 'off-page-victim', namespace: 'ns-a', reason: 'InClusterQueue', lastTransitionTime: '2026-11-01T00:00:00Z' };
+    const first = payload({ totalCount: 51 });
+    first.data.workloads.preemptions = [preemption];
+    const next = payload({ page: 1, totalCount: 51 });
+    next.data.workloads.preemptions = [preemption];
+    const responses = { '/ws/namespaces': namespacesResponse, [DASHBOARD_URL]: first, '/ws/workloads/dashboard?page=1&pageSize=25': next };
+    mockWebSocket(responses);
+    const { rerender } = renderWithRouter(<Dashboard />);
+    const container = document.querySelector('.Toastify');
+    expect(notification).toHaveBeenCalledWith('Workload off-page-victim was preempted: InClusterQueue', expect.any(Object));
+    fireEvent.click(screen.getByRole('button', { name: 'Go to next page' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Go to previous page' }));
+    expect(document.querySelector('.Toastify')).toBe(container);
+    expect(notification).toHaveBeenCalledTimes(1);
+    responses[DASHBOARD_URL] = { data: { ...first.data, workloads: { ...first.data.workloads, preemptions: [{ ...preemption, lastTransitionTime: '2026-11-02T00:00:00Z' }] } }, error: null };
+    rerender(<Dashboard />);
+    expect(notification).toHaveBeenCalledTimes(2);
+  });
+
+  it('discards a retained dashboard snapshot when the identity changes', () => {
+    const { rerender } = renderDashboard(payload({ workloads: [dashWorkload('ns-a', 'private')] }));
+    expect(screen.getByText('private')).toBeInTheDocument();
+    vi.mocked(useAuth).mockReturnValue({ token: 'new-user' });
+    mockWebSocket({ '/ws/namespaces': namespacesResponse });
+    rerender(<Dashboard />);
+    expect(screen.queryByText('private')).not.toBeInTheDocument();
+    expect(screen.getByText('Loading...')).toBeInTheDocument();
   });
 });

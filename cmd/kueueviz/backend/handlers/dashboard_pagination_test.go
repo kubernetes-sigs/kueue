@@ -18,10 +18,10 @@ package handlers
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
-	"net/url"
 	"strings"
 	"testing"
 	"time"
@@ -38,40 +38,93 @@ import (
 	kueueapi "sigs.k8s.io/kueue/apis/kueue/v1beta2"
 )
 
-func TestParseDashboardPagination(t *testing.T) {
+func TestDashboardPaginationQuery(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	objects := make([]ctrlclient.Object, 0, 101)
+	for i := range 101 {
+		workload := makeDashboardWorkload(fmt.Sprintf("wl-%03d", i), "ns", fmt.Sprintf("uid-%d", i), fmt.Sprintf("job-%d", i))
+		objects = append(objects, &workload)
+	}
+	router := gin.New()
+	New(newFakeClient(t, nil, objects...), nil, nil).InitializeWebSocketRoutes(router)
+	server := httptest.NewServer(router)
+	defer server.Close()
+
 	cases := map[string]struct {
 		query     string
 		want      *dashboardPagination
-		wantError bool
+		wantError string
 	}{
 		"legacy":         {query: "namespace=ns"},
-		"default size":   {query: "page=2", want: &dashboardPagination{Page: 2, PageSize: 25}},
-		"default page":   {query: "pageSize=50", want: &dashboardPagination{PageSize: 50}},
-		"both":           {query: "page=1&pageSize=100", want: &dashboardPagination{Page: 1, PageSize: 100}},
-		"empty page":     {query: "page=", wantError: true},
-		"empty size":     {query: "pageSize=", wantError: true},
-		"negative page":  {query: "page=-1", wantError: true},
-		"negative size":  {query: "pageSize=-1", wantError: true},
-		"zero size":      {query: "pageSize=0", wantError: true},
-		"oversized":      {query: "pageSize=101", wantError: true},
-		"fractional":     {query: "page=1.5", wantError: true},
-		"not integer":    {query: "page=abc", wantError: true},
-		"overflow":       {query: "page=99999999999999999999", wantError: true},
-		"duplicate page": {query: "page=0&page=1", wantError: true},
-		"duplicate size": {query: "pageSize=25&pageSize=50", wantError: true},
+		"default size":   {query: "page=2", want: &dashboardPagination{Page: 2, PageSize: 25, TotalCount: 101}},
+		"default page":   {query: "pageSize=50", want: &dashboardPagination{PageSize: 50, TotalCount: 101}},
+		"both":           {query: "page=1&pageSize=100", want: &dashboardPagination{Page: 1, PageSize: 100, TotalCount: 101}},
+		"empty page":     {query: "page=", wantError: "page must be a non-negative integer"},
+		"empty size":     {query: "pageSize=", wantError: "pageSize must be a non-negative integer"},
+		"negative page":  {query: "page=-1", wantError: "page must be a non-negative integer"},
+		"negative size":  {query: "pageSize=-1", wantError: "pageSize must be a non-negative integer"},
+		"zero size":      {query: "pageSize=0", wantError: "pageSize must be between 1 and 100"},
+		"oversized":      {query: "pageSize=101", wantError: "pageSize must be between 1 and 100"},
+		"fractional":     {query: "page=1.5", wantError: "page must be a non-negative integer"},
+		"not integer":    {query: "page=abc", wantError: "page must be a non-negative integer"},
+		"overflow":       {query: "page=99999999999999999999", wantError: "page must be a non-negative integer"},
+		"duplicate page": {query: "page=0&page=1", wantError: "page must be supplied once"},
+		"duplicate size": {query: "pageSize=25&pageSize=50", wantError: "pageSize must be supplied once"},
 	}
 	for name, tc := range cases {
 		t.Run(name, func(t *testing.T) {
-			query, err := url.ParseQuery(tc.query)
+			endpoint := "/ws/workloads/dashboard?" + tc.query
+			if tc.wantError != "" {
+				response, err := http.Get(server.URL + endpoint)
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer response.Body.Close()
+				var body struct {
+					Error string `json:"error"`
+				}
+				if err := json.NewDecoder(response.Body).Decode(&body); err != nil {
+					t.Fatal(err)
+				}
+				if response.StatusCode != http.StatusBadRequest || body.Error != tc.wantError {
+					t.Fatalf("HTTP rejection = %d %+v, want 400 %q", response.StatusCode, body, tc.wantError)
+				}
+			}
+			conn, response, err := websocket.DefaultDialer.Dial("ws"+strings.TrimPrefix(server.URL, "http")+endpoint, nil)
+			if response != nil {
+				defer response.Body.Close()
+			}
 			if err != nil {
 				t.Fatal(err)
 			}
-			got, err := parseDashboardPagination(query)
-			if (err != nil) != tc.wantError {
-				t.Fatalf("error = %v, wantError %v", err, tc.wantError)
+			defer conn.Close()
+			_ = conn.SetReadDeadline(time.Now().Add(testTimeout))
+			if tc.wantError != "" {
+				_, _, err := conn.ReadMessage()
+				var closeError *websocket.CloseError
+				if !errors.As(err, &closeError) || closeError.Code != middleware.WSCloseBadRequest || closeError.Text != tc.wantError {
+					t.Fatalf("WebSocket rejection = %v, want code %d and %q", err, middleware.WSCloseBadRequest, tc.wantError)
+				}
+				return
 			}
-			if diff := cmp.Diff(tc.want, got); diff != "" {
+			var result struct {
+				Workloads struct {
+					Pagination *dashboardPagination `json:"pagination"`
+					Items      []json.RawMessage    `json:"items"`
+				} `json:"workloads"`
+			}
+			if err := conn.ReadJSON(&result); err != nil {
+				t.Fatal(err)
+			}
+			if diff := cmp.Diff(tc.want, result.Workloads.Pagination); diff != "" {
 				t.Errorf("unexpected pagination (-want,+got):\n%s", diff)
+			}
+			wantCount := 101
+			if tc.want != nil {
+				wantCount = min(tc.want.PageSize, 101-tc.want.Page*tc.want.PageSize)
+			}
+			if len(result.Workloads.Items) != wantCount {
+				t.Errorf("got %d rows, want %d", len(result.Workloads.Items), wantCount)
 			}
 		})
 	}
@@ -171,40 +224,6 @@ func TestPaginatedDashboardLinksOffPagePreemptor(t *testing.T) {
 	}
 }
 
-func TestDashboardRejectsInvalidPagination(t *testing.T) {
-	gin.SetMode(gin.TestMode)
-	router := gin.New()
-	(&Handlers{}).InitializeWebSocketRoutes(router)
-	server := httptest.NewServer(router)
-	defer server.Close()
-
-	t.Run("HTTP", func(t *testing.T) {
-		response, err := http.Get(server.URL + "/ws/workloads/dashboard?pageSize=0")
-		if err != nil {
-			t.Fatal(err)
-		}
-		defer response.Body.Close()
-		if response.StatusCode != http.StatusBadRequest {
-			t.Fatalf("status = %d", response.StatusCode)
-		}
-	})
-	t.Run("WebSocket", func(t *testing.T) {
-		conn, response, err := websocket.DefaultDialer.Dial("ws"+strings.TrimPrefix(server.URL, "http")+"/ws/workloads/dashboard?pageSize=0", nil)
-		if response != nil {
-			defer response.Body.Close()
-		}
-		if err != nil {
-			t.Fatal(err)
-		}
-		defer conn.Close()
-		_ = conn.SetReadDeadline(time.Now().Add(testTimeout))
-		_, _, err = conn.ReadMessage()
-		if !websocket.IsCloseError(err, middleware.WSCloseBadRequest) {
-			t.Fatalf("expected bad request close, got %v", err)
-		}
-	})
-}
-
 func BenchmarkDashboardPagination(b *testing.B) {
 	for _, count := range []int{1000, 10000} {
 		for _, paginated := range []bool{false, true} {
@@ -262,6 +281,7 @@ func TestDashboardPaginationLiveUpdates(t *testing.T) {
 	client := newFakeClient(t, nil, &first, &last).(fakeReaderClient)
 	writer := client.Reader.(ctrlclient.Client)
 	informer := client.informer.(*mockInformer)
+	informer.handlersRegistered = make(chan struct{}, 5)
 	router := gin.New()
 	New(client, nil, nil).InitializeWebSocketRoutes(router)
 	server := httptest.NewServer(router)
@@ -299,7 +319,13 @@ func TestDashboardPaginationLiveUpdates(t *testing.T) {
 		}
 	}
 	readPage("b", 1, 2, 0)
-	waitUntil(t, testTimeout, testPollInterval, func() bool { return informer.AddEventHandlerCallCount() == 5 }, "informer registrations were not installed")
+	for range 5 {
+		select {
+		case <-informer.handlersRegistered:
+		case <-time.After(testTimeout):
+			t.Fatal("informer registrations were not installed")
+		}
+	}
 	if err := writer.Delete(t.Context(), &last); err != nil {
 		t.Fatal(err)
 	}
@@ -313,4 +339,25 @@ func TestDashboardPaginationLiveUpdates(t *testing.T) {
 	informer.triggerAdd(&added)
 	// The request stays on page 1 even after its earlier response was clamped.
 	readPage("c", 1, 2, 1)
+}
+
+func TestDashboardPreemptionsIncludeOtherPages(t *testing.T) {
+	visible := makeDashboardWorkload("a", "ns-a", "uid-a", "job-a")
+	victim := makeDashboardWorkload("b", "ns-a", "uid-b", "job-b")
+	victim.Status.Conditions = []metav1.Condition{{Type: kueueapi.WorkloadPreempted, Status: metav1.ConditionTrue, Reason: "InClusterQueue", LastTransitionTime: metav1.Now()}}
+	otherNamespace := makeDashboardWorkload("c", "ns-b", "uid-c", "job-c")
+	otherNamespace.Status.Conditions = victim.Status.Conditions
+	client := &fakeDashboardClient{workloads: []kueueapi.Workload{visible, victim, otherNamespace}}
+	data, _, err := (&Handlers{client: client}).fetchWorkloadsDashboardData(t.Context(), "ns-a", middleware.Identity{}, &dashboardPagination{PageSize: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	items := dashboardWorkloadItems(t, data)
+	if len(items) != 1 || items[0].Name != "a" {
+		t.Fatalf("unexpected visible page: %+v", items)
+	}
+	want := []dashboardPreemption{{UID: victim.UID, Name: victim.Name, Namespace: victim.Namespace, Reason: "InClusterQueue", LastTransitionTime: victim.Status.Conditions[0].LastTransitionTime}}
+	if diff := cmp.Diff(want, data.(map[string]any)["preemptions"]); diff != "" {
+		t.Errorf("unexpected preemptions (-want,+got):\n%s", diff)
+	}
 }

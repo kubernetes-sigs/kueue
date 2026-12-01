@@ -165,6 +165,37 @@ e2e_timed "kueueviz/load_images" cluster_kind_load_kueue_image "${KIND_CLUSTER_N
 e2e_timed "kueueviz/deploy" kueue_deploy
 kubectl create -f "${ROOT_DIR}/cmd/kueueviz/examples/"
 
+# Seed stable, ownerless Workloads for dashboard pagination against the real API.
+# Missing LocalQueues keep these fixtures pending without creating job pods.
+for namespace in kueueviz-pagination-a kueueviz-pagination-b; do
+  kubectl create namespace "${namespace}"
+  count=31
+  if [[ "${namespace}" == kueueviz-pagination-b ]]; then
+    count=30
+  fi
+  for ((i=0; i<count; i++)); do
+    printf -v workload_name 'wl-%03d' "${i}"
+    cat <<EOF
+---
+apiVersion: kueue.x-k8s.io/v1beta2
+kind: Workload
+metadata:
+  name: ${workload_name}
+  namespace: ${namespace}
+spec:
+  queueName: pagination-queue
+  podSets:
+  - name: main
+    count: 1
+    template:
+      spec:
+        containers:
+        - name: main
+          image: registry.k8s.io/pause:3.10
+EOF
+  done | kubectl create -f -
+done
+
 if [[ -n "${BACKEND_TEST_PID:-}" ]]; then
   # Reuse the race-test compilation cache only after every test has passed.
   e2e_timed "kueueviz/backend_tests_wait" wait "${BACKEND_TEST_PID}"
