@@ -40,7 +40,6 @@ import (
 	utiltesting "sigs.k8s.io/kueue/pkg/util/testing"
 	utiltestingapi "sigs.k8s.io/kueue/pkg/util/testing/v1beta2"
 	"sigs.k8s.io/kueue/pkg/workload"
-	workloadevict "sigs.k8s.io/kueue/pkg/workload/evict"
 	workloadpatching "sigs.k8s.io/kueue/pkg/workload/patching"
 	"sigs.k8s.io/kueue/test/util/behavioral"
 	"sigs.k8s.io/kueue/test/util/behavioral/integration"
@@ -830,7 +829,7 @@ var _ = ginkgo.Describe("Concurrent Admission", func() {
 				gomega.Eventually(func(g gomega.Gomega) {
 					g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(variantProvReq), variantProvReq)).To(gomega.Succeed())
 					g.Expect(workload.HasQuotaReservation(variantProvReq)).To(gomega.BeTrue())
-					g.Expect(workloadevict.IsEvicted(variantProvReq)).To(gomega.BeFalse())
+					g.Expect(workload.IsEvicted(variantProvReq)).To(gomega.BeFalse())
 					g.Expect(variantProvReq.Status.AdmissionChecks).To(gomega.BeComparableTo([]kueue.AdmissionCheckState{{
 						Name:  acRef,
 						State: kueue.CheckStatePending,

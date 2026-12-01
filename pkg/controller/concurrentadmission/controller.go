@@ -818,7 +818,7 @@ func (r *variantReconciler) resetParentChecks(ctx context.Context, parent *kueue
 		return nil
 	}
 	return workloadpatching.PatchAdmissionStatus(ctx, r.client, parent, r.clock, func(wl *kueue.Workload) (bool, error) {
-		workloadevict.ResetChecksOnEviction(wl, r.clock.Now())
+		workload.ResetChecksOnEviction(wl, r.clock.Now())
 		return true, nil
 	})
 }

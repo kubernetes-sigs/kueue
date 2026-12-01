@@ -1110,7 +1110,6 @@ func TestReconcileGenericJob(t *testing.T) {
 					Annotations: map[string]string{
 						"autoscaling.x-k8s.io/consume-provisioning-request": "job-test-job-1-dws-provisioning-1",
 						"autoscaling.x-k8s.io/provisioning-class-name":      "queued-provisioning.gke.io",
-						kueue.WorkloadAnnotation:                            "job-test-job-1",
 					},
 					Labels: map[string]string{
 						kueueconstants.ClusterQueueLabel: "default-cq",
