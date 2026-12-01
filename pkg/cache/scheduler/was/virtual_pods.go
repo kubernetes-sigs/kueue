@@ -33,7 +33,7 @@ import (
 	"sigs.k8s.io/kueue/pkg/util/podset"
 	utilstrings "sigs.k8s.io/kueue/pkg/util/strings"
 	utiltas "sigs.k8s.io/kueue/pkg/util/tas"
-	"sigs.k8s.io/kueue/pkg/workload/finish"
+	"sigs.k8s.io/kueue/pkg/workload"
 )
 
 const (
@@ -67,7 +67,7 @@ func getVirtualPodHash(wlName, podSetName, indexStr string) string {
 // VirtualPodsForWorkload generates virtual pods for an admitted or quota-reserved
 // workload based on its PodSets and TopologyAssignments.
 func VirtualPodsForWorkload(wl *kueue.Workload) (virtualPods []*corev1.Pod) {
-	if wl == nil || wl.Status.Admission == nil || finish.IsFinished(wl) {
+	if wl == nil || wl.Status.Admission == nil || workload.IsFinished(wl) {
 		return nil
 	}
 
