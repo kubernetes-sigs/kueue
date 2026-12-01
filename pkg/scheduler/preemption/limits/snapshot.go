@@ -55,16 +55,21 @@ type PreemptionLimitsSnapshot struct {
 
 type limitSnapshot struct {
 	limit *kueuealpha.PreemptionLimit
-	// recorded holds, in ascending order for each aggregation key, the timestamps
-	// of the preemptions recorded within the window of the limit when the snapshot
-	// was taken, plus ones added with `Record` method.
-	recorded AggregationEvents
+	// recorded holds the preemptions recorded within the window of each limit when
+	// the snapshot was taken, plus ones added with `Record` method.
+	recorded policy.PreemptionLimitAggregationCounts
+	// slotEvent holds, for each aggregation key, the timestamp of the recorded
+	// preemption whose expiry lets the limit allow another preemption: the
+	// min(spec.limit, recorded)-th newest one. When fewer preemptions than
+	// spec.limit are recorded, this is the earliest one.
+	slotEvent map[policy.PreemptionLimitAggregationKey]time.Time
 }
 
 func newLimitSnapshot(limit *kueuealpha.PreemptionLimit) *limitSnapshot {
 	return &limitSnapshot{
-		limit:    limit,
-		recorded: make(AggregationEvents),
+		limit:     limit,
+		recorded:  make(policy.PreemptionLimitAggregationCounts),
+		slotEvent: make(map[policy.PreemptionLimitAggregationKey]time.Time),
 	}
 }
 
@@ -72,21 +77,27 @@ func newLimitSnapshot(limit *kueuealpha.PreemptionLimit) *limitSnapshot {
 // PreemptionLimit and aggregation key in consumedLimits.
 func (s *PreemptionLimitsSnapshot) Record(ts time.Time, consumedLimits policy.ConsumedLimits) {
 	for limit, consumed := range consumedLimits {
-		s.record(limit, consumed.AggregationKey, ts)
+		s.record(limit, consumed.AggregationKey, 1, ts)
 	}
 }
 
 func (s *PreemptionLimitsSnapshot) record(
 	limit policy.PreemptionLimitReference,
 	aggregationKey policy.PreemptionLimitAggregationKey,
-	ts time.Time,
+	count int32,
+	slotEvent time.Time,
 ) {
 	state, found := s.limits[limit]
 	if !found {
 		state = newLimitSnapshot(nil)
 		s.limits[limit] = state
 	}
-	state.recorded[aggregationKey] = state.recorded[aggregationKey].insert(ts)
+	state.recorded[aggregationKey] += count
+	// Preemptions added with Record fit within the allowance, so the recorded
+	// count stays at or below spec.limit and the slot event is the earliest one.
+	if existing, found := state.slotEvent[aggregationKey]; !found || slotEvent.Before(existing) {
+		state.slotEvent[aggregationKey] = slotEvent
+	}
 }
 
 // WithinLimits reports whether preemptions fit together within the remaining
@@ -123,25 +134,20 @@ func (s *PreemptionLimitsSnapshot) allowance(limit policy.PreemptionLimitReferen
 	if !found || state.limit == nil {
 		return 0
 	}
-	return max(0, state.limit.Spec.Limit-int32(len(state.recorded[aggregationKey])))
+	return max(0, state.limit.Spec.Limit-state.recorded[aggregationKey])
 }
 
 // nextTimeSlot returns the time when enough recorded preemptions for limit and
 // aggregationKey expire for the limit to allow another preemption, or nil if none
 // is recorded or limit allows no preemptions.
-//
-// More preemptions than spec.limit can be recorded within the window, for example
-// after spec.limit is lowered. Then expiring the earliest one is not enough: all
-// but the latest spec.limit-1 recorded preemptions have to expire first.
 func (s *PreemptionLimitsSnapshot) nextTimeSlot(limit policy.PreemptionLimitReference, aggregationKey policy.PreemptionLimitAggregationKey) *time.Time {
 	state, found := s.limits[limit]
 	if !found || state.limit == nil || state.limit.Spec.Limit <= 0 {
 		return nil
 	}
-	recorded := state.recorded[aggregationKey]
-	if len(recorded) == 0 {
+	slotEvent, found := state.slotEvent[aggregationKey]
+	if !found {
 		return nil
 	}
-	expiring := recorded[max(0, len(recorded)-int(state.limit.Spec.Limit))]
-	return new(expiring.Add(time.Duration(state.limit.Spec.WindowSeconds) * time.Second))
+	return new(slotEvent.Add(time.Duration(state.limit.Spec.WindowSeconds) * time.Second))
 }

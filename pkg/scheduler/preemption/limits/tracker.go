@@ -173,12 +173,23 @@ func (t *PreemptionLimitTracker) Snapshot(now time.Time) *PreemptionLimitsSnapsh
 		cutoff := windowStart(now, ls.limit)
 		for aggregationKey, e := range ls.eventsByAggregationKey {
 			if inWindow := e.eventsAfter(cutoff); len(inWindow) > 0 {
-				// Cloned, as inWindow shares its backing array with the tracker.
-				snapshot.limits[ref].recorded[aggregationKey] = slices.Clone(inWindow)
+				snapshot.record(ref, aggregationKey, int32(len(inWindow)), slotEvent(inWindow, ls.limit.Spec.Limit))
 			}
 		}
 	}
 	return snapshot
+}
+
+// slotEvent returns the event in inWindow whose expiry lets limit allow another
+// preemption. More events than limit can be in the window, for example after
+// spec.limit is lowered; then all but the latest limit-1 events have to expire,
+// so this is the limit-th newest event. With fewer events it is the earliest one.
+// A limit that allows no preemptions has no slot, so it keeps the earliest one too.
+func slotEvent(inWindow events, limit int32) time.Time {
+	if limit <= 0 || len(inWindow) <= int(limit) {
+		return inWindow[0]
+	}
+	return inWindow[len(inWindow)-int(limit)]
 }
 
 // Counts returns the number of preemptions recorded for limit within its
