@@ -322,6 +322,9 @@ func TestDefault(t *testing.T) {
 			if err := queueManager.AddLocalQueue(ctx, testLocalQueue.Obj()); err != nil {
 				t.Fatalf("Inserting queue %s/%s in manager: %v", testLocalQueue.Namespace, testLocalQueue.Name, err)
 			}
+			if err := cqCache.AddLocalQueue(testLocalQueue.Obj()); err != nil {
+				t.Fatalf("Inserting queue %s/%s in cache: %v", testLocalQueue.Namespace, testLocalQueue.Name, err)
+			}
 
 			if tc.withDefaultLocalQueue {
 				if err := queueManager.AddLocalQueue(ctx, utiltestingapi.MakeLocalQueue("default", testNamespace.Name).

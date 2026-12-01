@@ -811,6 +811,20 @@ func (c *Cache) DeleteLocalQueue(q *kueue.LocalQueue) {
 	}
 }
 
+// ClusterQueueForLocalQueue returns the name of the ClusterQueue that holds the
+// LocalQueue, and whether it was found. Unlike the queue manager, the cache keeps
+// LocalQueues whose stopPolicy is Hold or HoldAndDrain.
+func (c *Cache) ClusterQueueForLocalQueue(lqKey queue.LocalQueueReference) (kueue.ClusterQueueReference, bool) {
+	c.RLock()
+	defer c.RUnlock()
+	for name, cq := range c.hm.ClusterQueues() {
+		if _, ok := cq.localQueues[lqKey]; ok {
+			return name, true
+		}
+	}
+	return "", false
+}
+
 func (c *Cache) GetCacheLocalQueue(cqName kueue.ClusterQueueReference, lqKey queue.LocalQueueReference) (*LocalQueue, error) {
 	c.RLock()
 	defer c.RUnlock()
