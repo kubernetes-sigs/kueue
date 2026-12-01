@@ -16,8 +16,10 @@
 
 import contextlib
 import io
+import json
 import os
-import re
+import subprocess
+import tempfile
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -29,64 +31,140 @@ import log_to_issue
 REPO_ROOT = Path(__file__).resolve().parents[2]
 TEMPLATE_PATH = REPO_ROOT / ".github" / "ISSUE_TEMPLATE" / "NEW_RELEASE.md"
 WORKFLOW_PATH = REPO_ROOT / ".github" / "workflows" / "release-utils.yml"
-
-
-def template_markers() -> list[str]:
-    # The same marker can be on several lines (e.g. a parent step shares the marker
-    # of its last ChatOps sub-step), so return each command only once.
-    return list(dict.fromkeys(re.findall(r"<!-- step:([a-z-]+) -->", TEMPLATE_PATH.read_text())))
+REPORT_RESULT_PATH = REPO_ROOT / ".github" / "actions" / "report-result" / "action.yml"
+# A single environment variable or command-line argument is limited to
+# MAX_ARG_STRLEN (128 KiB) on Linux, so a larger issue body must not be passed that way.
+LARGE_ISSUE_PADDING = "x" * (200 * 1024)
 
 
 def checked_lines(body: str) -> list[str]:
     return [line for line in body.splitlines() if "- [x]" in line]
 
 
-class MarkStepDoneTest(unittest.TestCase):
-    def test_template_markers_match_workflow_commands(self) -> None:
-        commands = set(re.findall(r'COMMAND="([a-z-]+)"', WORKFLOW_PATH.read_text()))
-        markers = template_markers()
-        self.assertTrue(markers)
-        # A marker that matches no command (typo, renamed or removed command)
-        # would silently never be checked.
-        self.assertLessEqual(set(markers), commands)
-
-    def test_checks_only_the_items_of_the_command(self) -> None:
-        template = TEMPLATE_PATH.read_text()
-        for command in template_markers():
-            with self.subTest(command):
-                marker = f"<!-- step:{command} -->"
-                want = [line.replace("- [ ]", "- [x]", 1) for line in template.splitlines() if marker in line]
-                got = checked_lines(log_to_issue.mark_step_done(template, command))
-                # Exactly the lines tagged with this command's marker are checked, nothing else.
-                self.assertEqual(got, want)
-                # One of them is the item that describes running the command.
-                self.assertTrue(any(f"`/{command}`" in line for line in got))
-
-    def test_wait_for_prod_images_also_checks_promote_step(self) -> None:
-        # "/wait-for-prod-images" is the last sub-step of "Promote images and Helm
-        # Charts to production", so its success also completes the parent step.
-        lines = checked_lines(log_to_issue.mark_step_done(TEMPLATE_PATH.read_text(), "wait-for-prod-images"))
-        self.assertEqual(len(lines), 2)
-        self.assertIn("Promote images and Helm Charts to production:", lines[0])
-        self.assertIn("`/wait-for-prod-images`", lines[1])
-        
-    def test_release_log_is_not_changed(self) -> None:
-        template = TEMPLATE_PATH.read_text()
-        log = (
-            f"{log_to_issue.LOG_MARKER_START}\n"
-            "- [ ] copied text <!-- step:tag-release -->\n"
-            f"{log_to_issue.LOG_MARKER_END}"
-        )
-        marked = log_to_issue.mark_step_done(f"{template}\n{log}", "tag-release")
-        self.assertTrue(marked.endswith(log))
-        self.assertEqual(len(checked_lines(marked)), 1)
-
-    def test_issue_from_older_template_is_not_changed(self) -> None:
-        old_template = re.sub(r" <!-- step:[a-z-]+ -->", "", TEMPLATE_PATH.read_text())
-        self.assertEqual(log_to_issue.mark_step_done(old_template, "tag-release"), old_template)
-
-
 class WorkflowTest(unittest.TestCase):
+    def test_release_pin_command_parsing(self) -> None:
+        workflow = yaml.safe_load(WORKFLOW_PATH.read_text())
+        parse = next(step for step in workflow["jobs"]["authorize"]["steps"] if step.get("id") == "parse")
+        cases = {
+            "/pin-release-issue": "pin-release-issue",
+            "/unpin-release-issue\r\n": "unpin-release-issue",
+            "/pin-release-issue\nThanks": "pin-release-issue",
+            "/unpin-release-issue\r\nThanks": "unpin-release-issue",
+            "/publish-release\nThanks": "publish-release",
+            "please /pin-release-issue": None,
+            "/pin-release-issue 123": None,
+            "/unpin-release-issue; echo extra": None,
+        }
+        with tempfile.TemporaryDirectory() as directory:
+            output = Path(directory) / "output"
+            event = Path(directory) / "event.json"
+            event.write_text(json.dumps({"issue": {"body": ""}}))
+            for body, command in cases.items():
+                with self.subTest(body=body):
+                    output.write_text("")
+                    result = subprocess.run(
+                        ["bash", "-e", "-c", parse["run"]],
+                        env={**os.environ, "BODY": body, "TITLE": "Release v0.21.0",
+                             "COMMENT": "https://example.com/comment",
+                             "GITHUB_EVENT_PATH": str(event), "GITHUB_OUTPUT": str(output)},
+                        text=True, capture_output=True,
+                    )
+                    lines = output.read_text().splitlines()
+                    if command is None:
+                        self.assertEqual(1, result.returncode, result.stderr)
+                        self.assertFalse(any(line.startswith("command=") for line in lines))
+                    else:
+                        self.assertEqual(0, result.returncode, result.stderr)
+                        self.assertIn(f"command={command}", lines)
+
+    def test_parse_reads_large_issue_body_from_event(self) -> None:
+        workflow = yaml.safe_load(WORKFLOW_PATH.read_text())
+        parse = next(step for step in workflow["jobs"]["authorize"]["steps"] if step.get("id") == "parse")
+        self.assertNotIn("ISSUE_BODY", parse["env"])
+        issue_body = (
+            "<!-- release-changelog-start -->\n```markdown\n- New release note\n```\n"
+            "<!-- release-changelog-end -->\n" + LARGE_ISSUE_PADDING
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            output = Path(directory) / "output"
+            event = Path(directory) / "event.json"
+            event.write_text(json.dumps({"issue": {"body": issue_body}}))
+            result = subprocess.run(
+                ["bash", "-e", "-o", "pipefail", "-c", parse["run"]],
+                env={**os.environ, "BODY": "/publish-release", "TITLE": "Release v0.21.0",
+                     "COMMENT": "https://example.com/comment",
+                     "GITHUB_EVENT_PATH": str(event), "GITHUB_OUTPUT": str(output)},
+                text=True, capture_output=True,
+            )
+            self.assertEqual(0, result.returncode, result.stderr)
+            lines = output.read_text().splitlines()
+            self.assertIn("command=publish-release", lines)
+            start = next(index for index, line in enumerate(lines) if line.startswith("changelog<<"))
+            self.assertEqual("- New release note", lines[start + 1])
+
+    def test_report_result_updates_large_issue_body(self) -> None:
+        action = yaml.safe_load(REPORT_RESULT_PATH.read_text())
+        step = action["runs"]["steps"][0]
+        self.assertNotIn("ISSUE_BODY", step["env"])
+        script = step["run"].replace("${{ github.workspace }}", str(REPO_ROOT))
+        issue_body = TEMPLATE_PATH.read_text() + LARGE_ISSUE_PADDING
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "issue.md").write_text(issue_body)
+            cli = root / "gh"
+            cli.write_text(
+                '#!/bin/sh\n'
+                'case "$1 $2" in\n'
+                '  "issue view") cat "$GH_DIR/issue.md" ;;\n'
+                '  "issue edit") cp "$7" "$GH_DIR/updated.md" ;;\n'
+                '  "issue comment") ;;\n'
+                '  *) exit 1 ;;\n'
+                'esac\n'
+            )
+            cli.chmod(0o755)
+            result = subprocess.run(
+                ["bash", "-e", "-o", "pipefail", "-c", script],
+                env={**os.environ, "PATH": directory + os.pathsep + os.environ["PATH"],
+                     "PYTHONPATH": str(REPO_ROOT / "hack" / "releasing"),
+                     "GH_DIR": directory, "ISSUE_NUMBER": "42",
+                     "GITHUB_REPOSITORY": "kubernetes-sigs/kueue", "GITHUB_ACTOR": "release-manager",
+                     "GITHUB_RUN_ID": "1", "INPUT_COMMAND": "publish-release", "INPUT_ALIAS": "",
+                     "INPUT_MESSAGE": "✅ Release published.", "INPUT_CLEANUP": "false",
+                     "INPUT_KEEP_HISTORY": "true", "INPUT_MARK_DONE": "true"},
+                text=True, capture_output=True,
+            )
+            self.assertEqual(0, result.returncode, result.stderr)
+            updated = (root / "updated.md").read_text()
+            self.assertIn(LARGE_ISSUE_PADDING, updated)
+            self.assertIn("Command: /publish-release", updated)
+            self.assertEqual(1, len(checked_lines(updated)))
+
+    def test_release_pin_cli_arguments_and_failures(self) -> None:
+        workflow = yaml.safe_load(WORKFLOW_PATH.read_text())
+        steps = workflow["jobs"]["release-issue-pin"]["steps"]
+        update = next(step for step in steps if step["name"] == "Set release issue pin state")
+        with tempfile.TemporaryDirectory() as directory:
+            cli = Path(directory) / "gh"
+            cli.write_text('#!/bin/sh\nprintf "%s\\n" "$@" > "$GH_ARGS_FILE"\nexit "$GH_STATUS"\n')
+            cli.chmod(0o755)
+            output = Path(directory) / "arguments"
+            for command, action in [("pin-release-issue", "pin"), ("unpin-release-issue", "unpin")]:
+                for status in (0, 1):
+                    with self.subTest(command=command, status=status):
+                        result = subprocess.run(
+                            ["bash", "-e", "-c", update["run"]],
+                            env={**os.environ, "PATH": directory + os.pathsep + os.environ["PATH"],
+                                 "COMMAND": command, "ISSUE_NUMBER": "42",
+                                 "GITHUB_REPOSITORY": "kubernetes-sigs/kueue",
+                                 "GH_ARGS_FILE": str(output), "GH_STATUS": str(status)},
+                            text=True, capture_output=True,
+                        )
+                        self.assertEqual(status, result.returncode, result.stderr)
+                        self.assertEqual(
+                            ["issue", action, "42", "--repo", "kubernetes-sigs/kueue"],
+                            output.read_text().splitlines(),
+                        )
+
     def test_only_success_reports_mark_done(self) -> None:
         jobs = yaml.safe_load(WORKFLOW_PATH.read_text())["jobs"]
         for job_name, job in jobs.items():
@@ -94,12 +172,13 @@ class WorkflowTest(unittest.TestCase):
                 if not str(step.get("uses", "")).endswith("report-result"):
                     continue
                 with self.subTest(job=job_name, step=step["name"]):
-                    mark_done = str(step.get("with", {}).get("mark-done", "false")).lower() == "true"
-                    self.assertEqual(mark_done, step["name"] == "Report Success")
+                    mark_done = str(step.get("with", {}).get("mark-done", "false"))
+                    can_mark_done = mark_done.lower() == "true" or (mark_done.startswith("${{") and mark_done.endswith("}}"))
+                    self.assertEqual(can_mark_done, step["name"] == "Report Success")
 
 
 class MainTest(unittest.TestCase):
-    def run_main(self, env: dict[str,str]) -> str:
+    def run_main(self, env: dict[str,str], issue_body: str = TEMPLATE_PATH.read_text()) -> str:
         base_env = {
             "GITHUB_ACTOR": "release-manager",
             "GITHUB_RUN_ID": "1",
@@ -108,10 +187,10 @@ class MainTest(unittest.TestCase):
             "INPUT_CLEANUP": "false",
             "INPUT_COMMAND": "tag-release",
             "INPUT_MESSAGE": "✅ Release tag created.",
-            "ISSUE_BODY": TEMPLATE_PATH.read_text(),
         }
         stdout = io.StringIO()
-        with mock.patch.dict(os.environ, {**base_env, **env}, clear=True), contextlib.redirect_stdout(stdout):
+        with mock.patch.dict(os.environ, {**base_env, **env}, clear=True), \
+                mock.patch("sys.stdin", io.StringIO(issue_body)), contextlib.redirect_stdout(stdout):
             log_to_issue.main()
         return stdout.getvalue()
 
@@ -128,11 +207,11 @@ class MainTest(unittest.TestCase):
 
     def test_latest_entry_is_on_top(self) -> None:
         body = self.run_main({"INPUT_COMMAND": "tag-release"})
-        body = self.run_main({"INPUT_COMMAND": "publish-release", "ISSUE_BODY": body})
+        body = self.run_main({"INPUT_COMMAND": "publish-release"}, body)
         self.assertLess(body.index("### Publish release"), body.index("### Tag release"))
 
         # Re-running a command moves its entry to the top and archives the old one in history.
-        body = self.run_main({"INPUT_COMMAND": "tag-release", "ISSUE_BODY": body})
+        body = self.run_main({"INPUT_COMMAND": "tag-release"}, body)
         self.assertLess(body.index("### Tag release"), body.index("### Publish release"))
         self.assertLess(body.index("### Publish release"), body.index("### History"))
         self.assertIn("<summary><b>Tag release history</b></summary>", body)

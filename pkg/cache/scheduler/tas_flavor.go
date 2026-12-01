@@ -27,7 +27,6 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	kueue "sigs.k8s.io/kueue/apis/kueue/v1beta2"
-	"sigs.k8s.io/kueue/pkg/cache/scheduler/simulator"
 	"sigs.k8s.io/kueue/pkg/features"
 	"sigs.k8s.io/kueue/pkg/resources"
 	utiltas "sigs.k8s.io/kueue/pkg/util/tas"
@@ -180,7 +179,6 @@ func (c *TASFlavorCache) TopologyLevels() []string {
 func (c *TASFlavorCache) snapshot(
 	ctx context.Context,
 	log logr.Logger,
-	schedulerSimulator simulator.SchedulerSimulator,
 	aggregatedDomainUsages map[utiltas.TopologyDomainID]resources.Requests,
 ) (*TASFlavorSnapshot, error) {
 	c.RLock()
@@ -188,16 +186,17 @@ func (c *TASFlavorCache) snapshot(
 
 	tree, treeReused := c.cachedOrBuiltTree()
 
-	infoKV := []any{
-		"nodeLabels", c.flavor.NodeLabels,
-		"levels", c.topology.Levels,
-		"nodeCount", len(tree.nodes),
-		"treeReused", treeReused,
-		"crossFlavorAggregation", aggregatedDomainUsages != nil,
+	if logV := log.V(3); logV.Enabled() {
+		logV.Info("Constructing TAS snapshot",
+			"nodeLabels", c.flavor.NodeLabels,
+			"levels", c.topology.Levels,
+			"nodeCount", len(tree.nodes),
+			"treeReused", treeReused,
+			"crossFlavorAggregation", aggregatedDomainUsages != nil,
+		)
 	}
-	log.V(3).Info("Constructing TAS snapshot", infoKV...)
 
-	snapshot := newTASFlavorSnapshot(log, c.flavor, tree, schedulerSimulator, withResourceFormatter(c.resourceFormatter))
+	snapshot := newTASFlavorSnapshot(log, c.flavor, tree, withResourceFormatter(c.resourceFormatter))
 	tasDomainUsages := c.usage
 	if aggregatedDomainUsages != nil {
 		tasDomainUsages = aggregatedDomainUsages
@@ -256,7 +255,7 @@ func (c *TASFlavorCache) storeTree(tree *topologyTree) *topologyTree {
 
 func (c *TASFlavorCache) addUsage(log logr.Logger, key workload.Reference, topologyRequests []workload.TopologyDomainRequests) {
 	if _, found := c.wlUsage[key]; found {
-		log.V(2).Info("Workload usage already exists in TAS flavor cache, self-healing by replacing it", "workload", key)
+		log.V(3).Info("Workload usage already exists in TAS flavor cache, self-healing by replacing it")
 		c.removeUsage(log, key)
 	}
 	c.wlUsage[key] = slices.Clone(topologyRequests)
@@ -266,7 +265,7 @@ func (c *TASFlavorCache) addUsage(log logr.Logger, key workload.Reference, topol
 func (c *TASFlavorCache) removeUsage(log logr.Logger, key workload.Reference) {
 	value, found := c.wlUsage[key]
 	if !found {
-		log.V(2).Info("Workload usage not found during removal from TAS flavor cache", "workload", key)
+		log.V(3).Info("Workload usage not found during removal from TAS flavor cache")
 		return
 	}
 	c.updateUsage(value, subtract)

@@ -39,6 +39,7 @@ import (
 	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/component-base/featuregate"
 	"k8s.io/component-helpers/scheduling/corev1/nodeaffinity"
+	"k8s.io/klog/v2"
 	crzap "sigs.k8s.io/controller-runtime/pkg/log/zap"
 
 	kueue "sigs.k8s.io/kueue/apis/kueue/v1beta2"
@@ -56,15 +57,31 @@ import (
 type testDomainSpec struct {
 	domain domain
 	state  domainState
+	parent *testDomainSpec
 }
 
+// addDomainsWithState populates s.domainStates for specs and their ancestor
+// chain, returning the allocated domain pointers in the same order as specs.
 func addDomainsWithState(s *TASFlavorSnapshot, specs []testDomainSpec) []*domain {
-	result := make([]*domain, len(specs))
-	for i, spec := range specs {
+	added := make(map[*testDomainSpec]*domain)
+	var addSpec func(spec *testDomainSpec) *domain
+	addSpec = func(spec *testDomainSpec) *domain {
+		if existing, ok := added[spec]; ok {
+			return existing
+		}
 		d := spec.domain
+		if spec.parent != nil {
+			d.parent = addSpec(spec.parent)
+		}
 		d.idx = len(s.domainStates)
 		s.domainStates = append(s.domainStates, spec.state)
-		result[i] = &d
+		ptr := &d
+		added[spec] = ptr
+		return ptr
+	}
+	result := make([]*domain, len(specs))
+	for i := range specs {
+		result[i] = addSpec(&specs[i])
 	}
 	return result
 }
@@ -170,7 +187,6 @@ func TestFreeCapacityPerDomain(t *testing.T) {
 // than panicking. This happens when the backing node was deleted or stopped
 // being Ready between the Workload being admitted and the snapshot being taken.
 func TestApplyTASUsageSkipsDomainTheSnapshotDoesNotHold(t *testing.T) {
-	features.SetFeatureGateDuringTest(t, features.TASNodeFeasibilityForAllLevels, true)
 	const rackLabel = "cloud.provider.com/topology-rack"
 	_, log := utiltesting.ContextWithLog(t)
 
@@ -180,7 +196,7 @@ func TestApplyTASUsageSkipsDomainTheSnapshotDoesNotHold(t *testing.T) {
 		Ready().
 		Obj()
 	tree := newTopologyTree([]string{rackLabel}, []*corev1.Node{rackNode}, 0)
-	snapshot := newTASFlavorSnapshot(log, flavorInformation{TopologyName: "tas-topology"}, tree, newDefaultSimulator())
+	snapshot := newTASFlavorSnapshot(log, flavorInformation{TopologyName: "tas-topology"}, tree)
 
 	oneCPU := resources.NewRequestsFromMap(map[corev1.ResourceName]int64{corev1.ResourceCPU: 1000})
 	snapshot.updateTASUsage(tas.DomainID([]string{"gone"}), oneCPU, add, 1)
@@ -193,7 +209,6 @@ func TestApplyTASUsageSkipsDomainTheSnapshotDoesNotHold(t *testing.T) {
 // A virtual topology keeps usage on the domains rather than the leaves, so the
 // dump must report those domains or it reads as if nothing is used.
 func TestFreeCapacityPerDomainReportsUsageDomains(t *testing.T) {
-	features.SetFeatureGateDuringTest(t, features.TASNodeFeasibilityForAllLevels, true)
 	const rackLabel = "cloud.provider.com/topology-rack"
 	_, log := utiltesting.ContextWithLog(t)
 
@@ -205,7 +220,7 @@ func TestFreeCapacityPerDomainReportsUsageDomains(t *testing.T) {
 		rackNode.Clone().Name("n1").Obj(),
 		rackNode.Clone().Name("n2").Obj(),
 	}, 0)
-	snapshot := newTASFlavorSnapshot(log, flavorInformation{TopologyName: "tas-topology"}, tree, newDefaultSimulator(),
+	snapshot := newTASFlavorSnapshot(log, flavorInformation{TopologyName: "tas-topology"}, tree,
 		withResourceFormatter(resources.NewResourceFormatter()))
 	snapshot.updateTASUsage(tas.DomainID([]string{"r1"}),
 		resources.NewRequestsFromMap(map[corev1.ResourceName]int64{corev1.ResourceCPU: 1000}), add, 1)
@@ -584,7 +599,7 @@ func TestMergeTopologyAssignments(t *testing.T) {
 	for name, tc := range cases {
 		t.Run(name, func(t *testing.T) {
 			_, log := utiltesting.ContextWithLog(t)
-			s := newTASFlavorSnapshot(log, flavorInformation{TopologyName: "dummy"}, tree, newDefaultSimulator())
+			s := newTASFlavorSnapshot(log, flavorInformation{TopologyName: "dummy"}, tree)
 
 			got := s.mergeTopologyAssignments(tc.a, tc.b)
 			if diff := cmp.Diff(tc.want, *got); diff != "" {
@@ -717,7 +732,7 @@ func TestHasLevel(t *testing.T) {
 	for name, tc := range testCases {
 		t.Run(name, func(t *testing.T) {
 			_, log := utiltesting.ContextWithLog(t)
-			s := newTASFlavorSnapshot(log, flavorInformation{TopologyName: "dummy"}, newTopologyTree(levels, nil, 0), newDefaultSimulator())
+			s := newTASFlavorSnapshot(log, flavorInformation{TopologyName: "dummy"}, newTopologyTree(levels, nil, 0))
 			got := s.HasLevel(tc.podSetTopologyRequest)
 			if diff := cmp.Diff(tc.want, got); diff != "" {
 				t.Errorf("unexpected HasLevel result (-want,+got): %s", diff)
@@ -726,301 +741,113 @@ func TestHasLevel(t *testing.T) {
 	}
 }
 
-// TestSortedDomainsWithLeader verifies the sorting criteria (in order of priority):
-// 1. leaderCount - descending (always)
-// 2. sliceCount[obligationLeader] - descending (BestFit) or ascending (LeastFreeCapacity)
-// 3. podCountWithLeader - ascending (always, as tiebreaker)
-// 4. levelValues - ascending (always, as final tiebreaker)
-func TestSortedDomainsWithLeader(t *testing.T) {
-	levels := []string{"block"}
-
-	testCases := map[string]struct {
-		domains                              []testDomainSpec
-		unconstrained                        bool
-		enableTASPreferredSchedulingAffinity bool
-		wantOrder                            []string
-	}{
-		"affinityScore descending: higher affinity score comes first": {
-			enableTASPreferredSchedulingAffinity: true,
-			domains: []testDomainSpec{
-				{
-					domain: domain{id: "low-affinity", levelValues: []string{"a"}},
-					state: domainState{
-						affinityScore:      10,
-						leaderCount:        1,
-						sliceCount:         [4]int32{obligationLeader: 5},
-						podCountWithLeader: 10,
-					},
-				},
-				{
-					domain: domain{id: "high-affinity", levelValues: []string{"b"}},
-					state: domainState{
-						affinityScore:      100,
-						leaderCount:        1,
-						sliceCount:         [4]int32{obligationLeader: 5},
-						podCountWithLeader: 10,
-					},
-				},
-			},
-			unconstrained: false,
-			wantOrder:     []string{"high-affinity", "low-affinity"},
-		},
-		"affinityScore ignored when feature gate is disabled": {
-			enableTASPreferredSchedulingAffinity: false,
-			domains: []testDomainSpec{
-				{
-					domain: domain{id: "low-affinity", levelValues: []string{"a"}},
-					state: domainState{
-						affinityScore:      10,
-						leaderCount:        1,
-						sliceCount:         [4]int32{obligationLeader: 5},
-						podCountWithLeader: 10,
-					},
-				},
-				{
-					domain: domain{id: "high-affinity", levelValues: []string{"b"}},
-					state: domainState{
-						affinityScore:      100,
-						leaderCount:        1,
-						sliceCount:         [4]int32{obligationLeader: 5},
-						podCountWithLeader: 10,
-					},
-				},
-			},
-			unconstrained: false,
-			wantOrder:     []string{"low-affinity", "high-affinity"},
-		},
-		"leaderCount descending: domains that can host leader come first": {
-			domains: []testDomainSpec{
-				{
-					domain: domain{id: "no-leader", levelValues: []string{"a"}},
-					state: domainState{
-						leaderCount:        0,
-						sliceCount:         [4]int32{obligationLeader: 10},
-						podCountWithLeader: 10,
-					},
-				},
-				{
-					domain: domain{id: "has-leader", levelValues: []string{"b"}},
-					state: domainState{
-						leaderCount:        1,
-						sliceCount:         [4]int32{obligationLeader: 1},
-						podCountWithLeader: 1,
-					},
-				},
-			},
-			unconstrained: false,
-			wantOrder:     []string{"has-leader", "no-leader"},
-		},
-		"leader capability prioritized over preferred affinity": {
-			enableTASPreferredSchedulingAffinity: true,
-			domains: []testDomainSpec{
-				{
-					domain: domain{id: "preferred-no-leader", levelValues: []string{"a"}},
-					state: domainState{
-						affinityScore:      100,
-						leaderCount:        0,
-						sliceCount:         [4]int32{obligationLeader: 0},
-						podCountWithLeader: 0,
-					},
-				},
-				{
-					domain: domain{id: "non-preferred-has-leader", levelValues: []string{"b"}},
-					state: domainState{
-						affinityScore:      10,
-						leaderCount:        1,
-						sliceCount:         [4]int32{obligationLeader: 5},
-						podCountWithLeader: 10,
-					},
-				},
-			},
-			unconstrained: false,
-			wantOrder:     []string{"non-preferred-has-leader", "preferred-no-leader"},
-		},
-		"BestFit: leader slice capacity descending": {
-			domains: []testDomainSpec{
-				{
-					domain: domain{id: "a", levelValues: []string{"a"}},
-					state: domainState{
-						leaderCount:        1,
-						sliceCount:         [4]int32{obligationLeader: 3},
-						podCountWithLeader: 1,
-					},
-				},
-				{
-					domain: domain{id: "b", levelValues: []string{"b"}},
-					state: domainState{
-						leaderCount:        1,
-						sliceCount:         [4]int32{obligationLeader: 1},
-						podCountWithLeader: 1,
-					},
-				},
-				{
-					domain: domain{id: "c", levelValues: []string{"c"}},
-					state: domainState{
-						leaderCount:        1,
-						sliceCount:         [4]int32{obligationLeader: 2},
-						podCountWithLeader: 1,
-					},
-				},
-			},
-			unconstrained: false,
-			wantOrder:     []string{"a", "c", "b"},
-		},
-		"LeastFreeCapacity: leader slice capacity ascending": {
-			domains: []testDomainSpec{
-				{
-					domain: domain{id: "a", levelValues: []string{"a"}},
-					state: domainState{
-						leaderCount:        1,
-						sliceCount:         [4]int32{obligationLeader: 3},
-						podCountWithLeader: 1,
-					},
-				},
-				{
-					domain: domain{id: "b", levelValues: []string{"b"}},
-					state: domainState{
-						leaderCount:        1,
-						sliceCount:         [4]int32{obligationLeader: 1},
-						podCountWithLeader: 1,
-					},
-				},
-				{
-					domain: domain{id: "c", levelValues: []string{"c"}},
-					state: domainState{
-						leaderCount:        1,
-						sliceCount:         [4]int32{obligationLeader: 2},
-						podCountWithLeader: 1,
-					},
-				},
-			},
-			unconstrained: true,
-			wantOrder:     []string{"b", "c", "a"},
-		},
-		"BestFit: podCountWithLeader ascending as tiebreaker": {
-			domains: []testDomainSpec{
-				{
-					domain: domain{id: "large", levelValues: []string{"a"}},
-					state: domainState{
-						leaderCount:        1,
-						sliceCount:         [4]int32{obligationLeader: 5},
-						podCountWithLeader: 100,
-					},
-				},
-				{
-					domain: domain{id: "small", levelValues: []string{"b"}},
-					state: domainState{
-						leaderCount:        1,
-						sliceCount:         [4]int32{obligationLeader: 5},
-						podCountWithLeader: 10,
-					},
-				},
-				{
-					domain: domain{id: "medium", levelValues: []string{"c"}},
-					state: domainState{
-						leaderCount:        1,
-						sliceCount:         [4]int32{obligationLeader: 5},
-						podCountWithLeader: 50,
-					},
-				},
-			},
-			unconstrained: false,
-			wantOrder:     []string{"small", "medium", "large"},
-		},
-		"LeastFreeCapacity: podCountWithLeader ascending as tiebreaker": {
-			domains: []testDomainSpec{
-				{
-					domain: domain{id: "large", levelValues: []string{"a"}},
-					state: domainState{
-						leaderCount:        1,
-						sliceCount:         [4]int32{obligationLeader: 5},
-						podCountWithLeader: 100,
-					},
-				},
-				{
-					domain: domain{id: "small", levelValues: []string{"b"}},
-					state: domainState{
-						leaderCount:        1,
-						sliceCount:         [4]int32{obligationLeader: 5},
-						podCountWithLeader: 10,
-					},
-				},
-				{
-					domain: domain{id: "medium", levelValues: []string{"c"}},
-					state: domainState{
-						leaderCount:        1,
-						sliceCount:         [4]int32{obligationLeader: 5},
-						podCountWithLeader: 50,
-					},
-				},
-			},
-			unconstrained: true,
-			wantOrder:     []string{"small", "medium", "large"},
-		},
-		"levelValues ascending as final tiebreaker": {
-			domains: []testDomainSpec{
-				{
-					domain: domain{id: "c", levelValues: []string{"c"}},
-					state: domainState{
-						leaderCount:        1,
-						sliceCount:         [4]int32{obligationLeader: 5},
-						podCountWithLeader: 10,
-					},
-				},
-				{
-					domain: domain{id: "a", levelValues: []string{"a"}},
-					state: domainState{
-						leaderCount:        1,
-						sliceCount:         [4]int32{obligationLeader: 5},
-						podCountWithLeader: 10,
-					},
-				},
-				{
-					domain: domain{id: "b", levelValues: []string{"b"}},
-					state: domainState{
-						leaderCount:        1,
-						sliceCount:         [4]int32{obligationLeader: 5},
-						podCountWithLeader: 10,
-					},
-				},
-			},
-			unconstrained: false,
-			wantOrder:     []string{"a", "b", "c"},
-		},
-	}
-
-	for name, tc := range testCases {
-		t.Run(name, func(t *testing.T) {
-			features.SetFeatureGateDuringTest(t, features.TASRespectNodeAffinityPreferred, tc.enableTASPreferredSchedulingAffinity)
-			_, log := utiltesting.ContextWithLog(t)
-			s := newTASFlavorSnapshot(log, flavorInformation{TopologyName: "test"}, newTopologyTree(levels, nil, 0), newDefaultSimulator())
-
-			sorted := s.sortedDomainsWithLeader(addDomainsWithState(s, tc.domains), tc.unconstrained, nil)
-
-			gotOrder := make([]string, len(sorted))
-			for i, d := range sorted {
-				gotOrder[i] = string(d.id)
-			}
-
-			if diff := cmp.Diff(tc.wantOrder, gotOrder); diff != "" {
-				t.Errorf("unexpected domain order (-want,+got): %s", diff)
-			}
-		})
-	}
-}
-
 // TestSortedDomains verifies the sorting criteria (in order of priority):
-// 1. affinityScore - descending (when TASRespectNodeAffinityPreferred is enabled)
-// 2. sliceCount - descending (BestFit) or ascending (LeastFreeCapacity)
-// 3. podCount - ascending (always, as tiebreaker)
-// 4. levelValues - ascending (always, as final tiebreaker)
+// 1. leaderCount - descending (only when the obligation includes the leader)
+// 2. affinityScore - descending (when TASRespectNodeAffinityPreferred is enabled)
+// 3. sliceCount[obligation] - descending (BestFit) or ascending (LeastFreeCapacity)
+// 4. podCount[obligation.podIndex()] - ascending (always, as tiebreaker)
+// 5. ancestor free capacity (sliceCount, then podCount, for the obligation, without the leader obligation when neither domain can host the leader) - ascending bottom-up
+// 6. levelValues - ascending (always, as final tiebreaker)
+//
+// Cases without an explicit obligation sort for obligationNone.
 func TestSortedDomains(t *testing.T) {
 	levels := []string{"block"}
 
+	blockLarge := &testDomainSpec{
+		domain: domain{id: "b1", levelValues: []string{"b1"}},
+		state: domainState{
+			sliceCount: [4]int32{obligationNone: 2},
+			podCount:   [2]int32{obligationNone: 16},
+		},
+	}
+	blockSmall := &testDomainSpec{
+		domain: domain{id: "b2", levelValues: []string{"b2"}},
+		state: domainState{
+			sliceCount: [4]int32{obligationNone: 1},
+			podCount:   [2]int32{obligationNone: 8},
+		},
+	}
+	blockMediumOneSlice := &testDomainSpec{
+		domain: domain{id: "b3", levelValues: []string{"b3"}},
+		state: domainState{
+			sliceCount: [4]int32{obligationNone: 1},
+			podCount:   [2]int32{obligationNone: 12},
+		},
+	}
+	subblockPartial := &testDomainSpec{
+		domain: domain{id: "b1-sb1", levelValues: []string{"b1", "sb1"}},
+		state: domainState{
+			sliceCount: [4]int32{obligationNone: 2},
+			podCount:   [2]int32{obligationNone: 2},
+		},
+		parent: blockLarge,
+	}
+	subblockIntactInLarge := &testDomainSpec{
+		domain: domain{id: "b1-sb2", levelValues: []string{"b1", "sb2"}},
+		state: domainState{
+			sliceCount: [4]int32{obligationNone: 4},
+			podCount:   [2]int32{obligationNone: 4},
+		},
+		parent: blockLarge,
+	}
+	subblockIntactInSmall := &testDomainSpec{
+		domain: domain{id: "b2-sb1", levelValues: []string{"b2", "sb1"}},
+		state: domainState{
+			sliceCount: [4]int32{obligationNone: 4},
+			podCount:   [2]int32{obligationNone: 4},
+		},
+		parent: blockSmall,
+	}
+	blockLargeLeader := &testDomainSpec{
+		domain: domain{id: "b1", levelValues: []string{"b1"}},
+		state: domainState{
+			leaderCount: 1,
+			sliceCount:  [4]int32{obligationLeader: 2},
+			podCount:    [2]int32{obligationLeader: 14},
+		},
+	}
+	blockSmallLeader := &testDomainSpec{
+		domain: domain{id: "b2", levelValues: []string{"b2"}},
+		state: domainState{
+			leaderCount: 1,
+			sliceCount:  [4]int32{obligationLeader: 1},
+			podCount:    [2]int32{obligationLeader: 8},
+		},
+	}
+	subblockPartialLeader := &testDomainSpec{
+		domain: domain{id: "b1-sb1", levelValues: []string{"b1", "sb1"}},
+		state: domainState{
+			leaderCount: 1,
+			sliceCount:  [4]int32{obligationLeader: 2},
+			podCount:    [2]int32{obligationLeader: 2},
+		},
+		parent: blockLargeLeader,
+	}
+	subblockIntactInLargeLeader := &testDomainSpec{
+		domain: domain{id: "b1-sb2", levelValues: []string{"b1", "sb2"}},
+		state: domainState{
+			leaderCount: 1,
+			sliceCount:  [4]int32{obligationLeader: 4},
+			podCount:    [2]int32{obligationLeader: 4},
+		},
+		parent: blockLargeLeader,
+	}
+	subblockIntactInSmallLeader := &testDomainSpec{
+		domain: domain{id: "b2-sb1", levelValues: []string{"b2", "sb1"}},
+		state: domainState{
+			leaderCount: 1,
+			sliceCount:  [4]int32{obligationLeader: 4},
+			podCount:    [2]int32{obligationLeader: 4},
+		},
+		parent: blockSmallLeader,
+	}
+
 	testCases := map[string]struct {
 		domains                              []testDomainSpec
+		obligation                           obligationMask
 		unconstrained                        bool
 		enableTASPreferredSchedulingAffinity bool
+		disableTASAncestorCapacityTieBreak   bool
 		wantOrder                            []string
 	}{
 		"affinityScore descending: higher affinity score comes first": {
@@ -1031,7 +858,7 @@ func TestSortedDomains(t *testing.T) {
 					state: domainState{
 						affinityScore: 10,
 						sliceCount:    [4]int32{obligationNone: 5},
-						podCount:      10,
+						podCount:      [2]int32{obligationNone: 10},
 					},
 				},
 				{
@@ -1039,7 +866,7 @@ func TestSortedDomains(t *testing.T) {
 					state: domainState{
 						affinityScore: 100,
 						sliceCount:    [4]int32{obligationNone: 5},
-						podCount:      10,
+						podCount:      [2]int32{obligationNone: 10},
 					},
 				},
 			},
@@ -1054,7 +881,7 @@ func TestSortedDomains(t *testing.T) {
 					state: domainState{
 						affinityScore: 10,
 						sliceCount:    [4]int32{obligationNone: 5},
-						podCount:      10,
+						podCount:      [2]int32{obligationNone: 10},
 					},
 				},
 				{
@@ -1062,7 +889,7 @@ func TestSortedDomains(t *testing.T) {
 					state: domainState{
 						affinityScore: 100,
 						sliceCount:    [4]int32{obligationNone: 5},
-						podCount:      10,
+						podCount:      [2]int32{obligationNone: 10},
 					},
 				},
 			},
@@ -1075,21 +902,21 @@ func TestSortedDomains(t *testing.T) {
 					domain: domain{id: "a", levelValues: []string{"a"}},
 					state: domainState{
 						sliceCount: [4]int32{obligationNone: 3},
-						podCount:   1,
+						podCount:   [2]int32{obligationNone: 1},
 					},
 				},
 				{
 					domain: domain{id: "b", levelValues: []string{"b"}},
 					state: domainState{
 						sliceCount: [4]int32{obligationNone: 1},
-						podCount:   1,
+						podCount:   [2]int32{obligationNone: 1},
 					},
 				},
 				{
 					domain: domain{id: "c", levelValues: []string{"c"}},
 					state: domainState{
 						sliceCount: [4]int32{obligationNone: 2},
-						podCount:   1,
+						podCount:   [2]int32{obligationNone: 1},
 					},
 				},
 			},
@@ -1102,21 +929,21 @@ func TestSortedDomains(t *testing.T) {
 					domain: domain{id: "a", levelValues: []string{"a"}},
 					state: domainState{
 						sliceCount: [4]int32{obligationNone: 3},
-						podCount:   1,
+						podCount:   [2]int32{obligationNone: 1},
 					},
 				},
 				{
 					domain: domain{id: "b", levelValues: []string{"b"}},
 					state: domainState{
 						sliceCount: [4]int32{obligationNone: 1},
-						podCount:   1,
+						podCount:   [2]int32{obligationNone: 1},
 					},
 				},
 				{
 					domain: domain{id: "c", levelValues: []string{"c"}},
 					state: domainState{
 						sliceCount: [4]int32{obligationNone: 2},
-						podCount:   1,
+						podCount:   [2]int32{obligationNone: 1},
 					},
 				},
 			},
@@ -1129,21 +956,21 @@ func TestSortedDomains(t *testing.T) {
 					domain: domain{id: "large", levelValues: []string{"a"}},
 					state: domainState{
 						sliceCount: [4]int32{obligationNone: 5},
-						podCount:   100,
+						podCount:   [2]int32{obligationNone: 100},
 					},
 				},
 				{
 					domain: domain{id: "small", levelValues: []string{"b"}},
 					state: domainState{
 						sliceCount: [4]int32{obligationNone: 5},
-						podCount:   10,
+						podCount:   [2]int32{obligationNone: 10},
 					},
 				},
 				{
 					domain: domain{id: "medium", levelValues: []string{"c"}},
 					state: domainState{
 						sliceCount: [4]int32{obligationNone: 5},
-						podCount:   50,
+						podCount:   [2]int32{obligationNone: 50},
 					},
 				},
 			},
@@ -1156,26 +983,155 @@ func TestSortedDomains(t *testing.T) {
 					domain: domain{id: "large", levelValues: []string{"a"}},
 					state: domainState{
 						sliceCount: [4]int32{obligationNone: 5},
-						podCount:   100,
+						podCount:   [2]int32{obligationNone: 100},
 					},
 				},
 				{
 					domain: domain{id: "small", levelValues: []string{"b"}},
 					state: domainState{
 						sliceCount: [4]int32{obligationNone: 5},
-						podCount:   10,
+						podCount:   [2]int32{obligationNone: 10},
 					},
 				},
 				{
 					domain: domain{id: "medium", levelValues: []string{"c"}},
 					state: domainState{
 						sliceCount: [4]int32{obligationNone: 5},
-						podCount:   50,
+						podCount:   [2]int32{obligationNone: 50},
 					},
 				},
 			},
 			unconstrained: true,
 			wantOrder:     []string{"small", "medium", "large"},
+		},
+		"BestFit: ancestor sliceCount and podCount ascending as tiebreaker": {
+			domains: []testDomainSpec{
+				{
+					domain: domain{id: "b1-r1", levelValues: []string{"b1", "r1"}},
+					state: domainState{
+						sliceCount: [4]int32{obligationNone: 1},
+						podCount:   [2]int32{obligationNone: 8},
+					},
+					parent: blockLarge,
+				},
+				{
+					domain: domain{id: "b3-r1", levelValues: []string{"b3", "r1"}},
+					state: domainState{
+						sliceCount: [4]int32{obligationNone: 1},
+						podCount:   [2]int32{obligationNone: 8},
+					},
+					parent: blockMediumOneSlice,
+				},
+				{
+					domain: domain{id: "b2-r1", levelValues: []string{"b2", "r1"}},
+					state: domainState{
+						sliceCount: [4]int32{obligationNone: 1},
+						podCount:   [2]int32{obligationNone: 8},
+					},
+					parent: blockSmall,
+				},
+			},
+			unconstrained: false,
+			wantOrder:     []string{"b2-r1", "b3-r1", "b1-r1"},
+		},
+		"ancestor capacity ignored when feature gate is disabled": {
+			disableTASAncestorCapacityTieBreak: true,
+			domains: []testDomainSpec{
+				{
+					domain: domain{id: "b1-r1", levelValues: []string{"b1", "r1"}},
+					state: domainState{
+						sliceCount: [4]int32{obligationNone: 1},
+						podCount:   [2]int32{obligationNone: 8},
+					},
+					parent: blockLarge,
+				},
+				{
+					domain: domain{id: "b3-r1", levelValues: []string{"b3", "r1"}},
+					state: domainState{
+						sliceCount: [4]int32{obligationNone: 1},
+						podCount:   [2]int32{obligationNone: 8},
+					},
+					parent: blockMediumOneSlice,
+				},
+				{
+					domain: domain{id: "b2-r1", levelValues: []string{"b2", "r1"}},
+					state: domainState{
+						sliceCount: [4]int32{obligationNone: 1},
+						podCount:   [2]int32{obligationNone: 8},
+					},
+					parent: blockSmall,
+				},
+			},
+			unconstrained: false,
+			wantOrder:     []string{"b1-r1", "b2-r1", "b3-r1"},
+		},
+		"LeastFreeCapacity: ancestor sliceCount and podCount ascending as tiebreaker": {
+			domains: []testDomainSpec{
+				{
+					domain: domain{id: "b1-r1", levelValues: []string{"b1", "r1"}},
+					state: domainState{
+						sliceCount: [4]int32{obligationNone: 1},
+						podCount:   [2]int32{obligationNone: 8},
+					},
+					parent: blockLarge,
+				},
+				{
+					domain: domain{id: "b3-r1", levelValues: []string{"b3", "r1"}},
+					state: domainState{
+						sliceCount: [4]int32{obligationNone: 1},
+						podCount:   [2]int32{obligationNone: 8},
+					},
+					parent: blockMediumOneSlice,
+				},
+				{
+					domain: domain{id: "b2-r1", levelValues: []string{"b2", "r1"}},
+					state: domainState{
+						sliceCount: [4]int32{obligationNone: 1},
+						podCount:   [2]int32{obligationNone: 8},
+					},
+					parent: blockSmall,
+				},
+			},
+			unconstrained: true,
+			wantOrder:     []string{"b2-r1", "b3-r1", "b1-r1"},
+		},
+		"three-level hierarchy breaks ties bottom-up from parent to grandparent": {
+			domains: []testDomainSpec{
+				{
+					domain: domain{id: "b1-sb2-h2", levelValues: []string{"b1", "sb2", "h2"}},
+					state: domainState{
+						sliceCount: [4]int32{obligationNone: 1},
+						podCount:   [2]int32{obligationNone: 1},
+					},
+					parent: subblockIntactInLarge,
+				},
+				{
+					domain: domain{id: "b2-sb1-h1", levelValues: []string{"b2", "sb1", "h1"}},
+					state: domainState{
+						sliceCount: [4]int32{obligationNone: 1},
+						podCount:   [2]int32{obligationNone: 1},
+					},
+					parent: subblockIntactInSmall,
+				},
+				{
+					domain: domain{id: "b1-sb1-h1", levelValues: []string{"b1", "sb1", "h1"}},
+					state: domainState{
+						sliceCount: [4]int32{obligationNone: 1},
+						podCount:   [2]int32{obligationNone: 1},
+					},
+					parent: subblockPartial,
+				},
+				{
+					domain: domain{id: "b1-sb2-h1", levelValues: []string{"b1", "sb2", "h1"}},
+					state: domainState{
+						sliceCount: [4]int32{obligationNone: 1},
+						podCount:   [2]int32{obligationNone: 1},
+					},
+					parent: subblockIntactInLarge,
+				},
+			},
+			unconstrained: false,
+			wantOrder:     []string{"b1-sb1-h1", "b2-sb1-h1", "b1-sb2-h1", "b1-sb2-h2"},
 		},
 		"levelValues ascending as final tiebreaker": {
 			domains: []testDomainSpec{
@@ -1183,43 +1139,463 @@ func TestSortedDomains(t *testing.T) {
 					domain: domain{id: "c", levelValues: []string{"c"}},
 					state: domainState{
 						sliceCount: [4]int32{obligationNone: 5},
-						podCount:   10,
+						podCount:   [2]int32{obligationNone: 10},
 					},
 				},
 				{
 					domain: domain{id: "a", levelValues: []string{"a"}},
 					state: domainState{
 						sliceCount: [4]int32{obligationNone: 5},
-						podCount:   10,
+						podCount:   [2]int32{obligationNone: 10},
 					},
 				},
 				{
 					domain: domain{id: "b", levelValues: []string{"b"}},
 					state: domainState{
 						sliceCount: [4]int32{obligationNone: 5},
-						podCount:   10,
+						podCount:   [2]int32{obligationNone: 10},
 					},
 				},
 			},
 			unconstrained: false,
 			wantOrder:     []string{"a", "b", "c"},
 		},
+		"obligationLeader: affinityScore descending: higher affinity score comes first": {
+			obligation:                           obligationLeader,
+			enableTASPreferredSchedulingAffinity: true,
+			domains: []testDomainSpec{
+				{
+					domain: domain{id: "low-affinity", levelValues: []string{"a"}},
+					state: domainState{
+						affinityScore: 10,
+						leaderCount:   1,
+						sliceCount:    [4]int32{obligationLeader: 5},
+						podCount:      [2]int32{obligationLeader: 10},
+					},
+				},
+				{
+					domain: domain{id: "high-affinity", levelValues: []string{"b"}},
+					state: domainState{
+						affinityScore: 100,
+						leaderCount:   1,
+						sliceCount:    [4]int32{obligationLeader: 5},
+						podCount:      [2]int32{obligationLeader: 10},
+					},
+				},
+			},
+			unconstrained: false,
+			wantOrder:     []string{"high-affinity", "low-affinity"},
+		},
+		"obligationLeader: affinityScore ignored when feature gate is disabled": {
+			obligation:                           obligationLeader,
+			enableTASPreferredSchedulingAffinity: false,
+			domains: []testDomainSpec{
+				{
+					domain: domain{id: "low-affinity", levelValues: []string{"a"}},
+					state: domainState{
+						affinityScore: 10,
+						leaderCount:   1,
+						sliceCount:    [4]int32{obligationLeader: 5},
+						podCount:      [2]int32{obligationLeader: 10},
+					},
+				},
+				{
+					domain: domain{id: "high-affinity", levelValues: []string{"b"}},
+					state: domainState{
+						affinityScore: 100,
+						leaderCount:   1,
+						sliceCount:    [4]int32{obligationLeader: 5},
+						podCount:      [2]int32{obligationLeader: 10},
+					},
+				},
+			},
+			unconstrained: false,
+			wantOrder:     []string{"low-affinity", "high-affinity"},
+		},
+		"obligationLeader: leaderCount descending: domains that can host leader come first": {
+			obligation: obligationLeader,
+			domains: []testDomainSpec{
+				{
+					domain: domain{id: "no-leader", levelValues: []string{"a"}},
+					state: domainState{
+						leaderCount: 0,
+						sliceCount:  [4]int32{obligationLeader: 10},
+						podCount:    [2]int32{obligationLeader: 10},
+					},
+				},
+				{
+					domain: domain{id: "has-leader", levelValues: []string{"b"}},
+					state: domainState{
+						leaderCount: 1,
+						sliceCount:  [4]int32{obligationLeader: 1},
+						podCount:    [2]int32{obligationLeader: 1},
+					},
+				},
+			},
+			unconstrained: false,
+			wantOrder:     []string{"has-leader", "no-leader"},
+		},
+		"obligationLeader: leader capability prioritized over preferred affinity": {
+			obligation:                           obligationLeader,
+			enableTASPreferredSchedulingAffinity: true,
+			domains: []testDomainSpec{
+				{
+					domain: domain{id: "preferred-no-leader", levelValues: []string{"a"}},
+					state: domainState{
+						affinityScore: 100,
+						leaderCount:   0,
+						sliceCount:    [4]int32{obligationLeader: 0},
+						podCount:      [2]int32{obligationLeader: 0},
+					},
+				},
+				{
+					domain: domain{id: "non-preferred-has-leader", levelValues: []string{"b"}},
+					state: domainState{
+						affinityScore: 10,
+						leaderCount:   1,
+						sliceCount:    [4]int32{obligationLeader: 5},
+						podCount:      [2]int32{obligationLeader: 10},
+					},
+				},
+			},
+			unconstrained: false,
+			wantOrder:     []string{"non-preferred-has-leader", "preferred-no-leader"},
+		},
+		"obligationLeader: BestFit: leader slice capacity descending": {
+			obligation: obligationLeader,
+			domains: []testDomainSpec{
+				{
+					domain: domain{id: "a", levelValues: []string{"a"}},
+					state: domainState{
+						leaderCount: 1,
+						sliceCount:  [4]int32{obligationLeader: 3},
+						podCount:    [2]int32{obligationLeader: 1},
+					},
+				},
+				{
+					domain: domain{id: "b", levelValues: []string{"b"}},
+					state: domainState{
+						leaderCount: 1,
+						sliceCount:  [4]int32{obligationLeader: 1},
+						podCount:    [2]int32{obligationLeader: 1},
+					},
+				},
+				{
+					domain: domain{id: "c", levelValues: []string{"c"}},
+					state: domainState{
+						leaderCount: 1,
+						sliceCount:  [4]int32{obligationLeader: 2},
+						podCount:    [2]int32{obligationLeader: 1},
+					},
+				},
+			},
+			unconstrained: false,
+			wantOrder:     []string{"a", "c", "b"},
+		},
+		"obligationLeader: LeastFreeCapacity: leader slice capacity ascending": {
+			obligation: obligationLeader,
+			domains: []testDomainSpec{
+				{
+					domain: domain{id: "a", levelValues: []string{"a"}},
+					state: domainState{
+						leaderCount: 1,
+						sliceCount:  [4]int32{obligationLeader: 3},
+						podCount:    [2]int32{obligationLeader: 1},
+					},
+				},
+				{
+					domain: domain{id: "b", levelValues: []string{"b"}},
+					state: domainState{
+						leaderCount: 1,
+						sliceCount:  [4]int32{obligationLeader: 1},
+						podCount:    [2]int32{obligationLeader: 1},
+					},
+				},
+				{
+					domain: domain{id: "c", levelValues: []string{"c"}},
+					state: domainState{
+						leaderCount: 1,
+						sliceCount:  [4]int32{obligationLeader: 2},
+						podCount:    [2]int32{obligationLeader: 1},
+					},
+				},
+			},
+			unconstrained: true,
+			wantOrder:     []string{"b", "c", "a"},
+		},
+		"obligationLeader: BestFit: podCount[obligationLeader] ascending as tiebreaker": {
+			obligation: obligationLeader,
+			domains: []testDomainSpec{
+				{
+					domain: domain{id: "large", levelValues: []string{"a"}},
+					state: domainState{
+						leaderCount: 1,
+						sliceCount:  [4]int32{obligationLeader: 5},
+						podCount:    [2]int32{obligationLeader: 100},
+					},
+				},
+				{
+					domain: domain{id: "small", levelValues: []string{"b"}},
+					state: domainState{
+						leaderCount: 1,
+						sliceCount:  [4]int32{obligationLeader: 5},
+						podCount:    [2]int32{obligationLeader: 10},
+					},
+				},
+				{
+					domain: domain{id: "medium", levelValues: []string{"c"}},
+					state: domainState{
+						leaderCount: 1,
+						sliceCount:  [4]int32{obligationLeader: 5},
+						podCount:    [2]int32{obligationLeader: 50},
+					},
+				},
+			},
+			unconstrained: false,
+			wantOrder:     []string{"small", "medium", "large"},
+		},
+		"obligationLeader: LeastFreeCapacity: podCount[obligationLeader] ascending as tiebreaker": {
+			obligation: obligationLeader,
+			domains: []testDomainSpec{
+				{
+					domain: domain{id: "large", levelValues: []string{"a"}},
+					state: domainState{
+						leaderCount: 1,
+						sliceCount:  [4]int32{obligationLeader: 5},
+						podCount:    [2]int32{obligationLeader: 100},
+					},
+				},
+				{
+					domain: domain{id: "small", levelValues: []string{"b"}},
+					state: domainState{
+						leaderCount: 1,
+						sliceCount:  [4]int32{obligationLeader: 5},
+						podCount:    [2]int32{obligationLeader: 10},
+					},
+				},
+				{
+					domain: domain{id: "medium", levelValues: []string{"c"}},
+					state: domainState{
+						leaderCount: 1,
+						sliceCount:  [4]int32{obligationLeader: 5},
+						podCount:    [2]int32{obligationLeader: 50},
+					},
+				},
+			},
+			unconstrained: true,
+			wantOrder:     []string{"small", "medium", "large"},
+		},
+		"obligationLeader: ancestor leader capacity ascending breaks equal domain ties": {
+			obligation: obligationLeader,
+			domains: []testDomainSpec{
+				{
+					domain: domain{id: "b1-r1", levelValues: []string{"b1", "r1"}},
+					state: domainState{
+						leaderCount: 1,
+						sliceCount:  [4]int32{obligationLeader: 1},
+						podCount:    [2]int32{obligationLeader: 8},
+					},
+					parent: blockLargeLeader,
+				},
+				{
+					domain: domain{id: "b2-r1", levelValues: []string{"b2", "r1"}},
+					state: domainState{
+						leaderCount: 1,
+						sliceCount:  [4]int32{obligationLeader: 1},
+						podCount:    [2]int32{obligationLeader: 8},
+					},
+					parent: blockSmallLeader,
+				},
+			},
+			unconstrained: false,
+			wantOrder:     []string{"b2-r1", "b1-r1"},
+		},
+		"obligationLeader: ancestor leader capacity ignored when feature gate is disabled": {
+			obligation:                         obligationLeader,
+			disableTASAncestorCapacityTieBreak: true,
+			domains: []testDomainSpec{
+				{
+					domain: domain{id: "b1-r1", levelValues: []string{"b1", "r1"}},
+					state: domainState{
+						leaderCount: 1,
+						sliceCount:  [4]int32{obligationLeader: 1},
+						podCount:    [2]int32{obligationLeader: 8},
+					},
+					parent: blockLargeLeader,
+				},
+				{
+					domain: domain{id: "b2-r1", levelValues: []string{"b2", "r1"}},
+					state: domainState{
+						leaderCount: 1,
+						sliceCount:  [4]int32{obligationLeader: 1},
+						podCount:    [2]int32{obligationLeader: 8},
+					},
+					parent: blockSmallLeader,
+				},
+			},
+			unconstrained: false,
+			wantOrder:     []string{"b1-r1", "b2-r1"},
+		},
+		"obligationLeader: non-leader domains fall back to worker ancestor capacity": {
+			obligation: obligationLeader,
+			domains: []testDomainSpec{
+				{
+					domain: domain{id: "b1-r1", levelValues: []string{"b1", "r1"}},
+					state:  domainState{leaderCount: 0},
+					parent: &testDomainSpec{
+						domain: domain{id: "b1", levelValues: []string{"b1"}},
+						// No leader-capable nodes in b1 leaves podCount[obligationLeader] at 0 despite 16 worker slots.
+						state: domainState{
+							sliceCount: [4]int32{obligationNone: 2, obligationLeader: 0},
+							podCount:   [2]int32{obligationNone: 16},
+						},
+					},
+				},
+				{
+					domain: domain{id: "b2-r1", levelValues: []string{"b2", "r1"}},
+					state:  domainState{leaderCount: 0},
+					parent: &testDomainSpec{
+						domain: domain{id: "b2", levelValues: []string{"b2"}},
+						state: domainState{
+							leaderCount: 1,
+							sliceCount:  [4]int32{obligationNone: 1, obligationLeader: 1},
+							podCount:    [2]int32{obligationNone: 8, obligationLeader: 7},
+						},
+					},
+				},
+			},
+			unconstrained: false,
+			wantOrder:     []string{"b2-r1", "b1-r1"},
+		},
+		"obligationLeader: three-level hierarchy breaks leader ties bottom-up from parent to grandparent": {
+			obligation: obligationLeader,
+			domains: []testDomainSpec{
+				{
+					domain: domain{id: "b1-sb2-h2", levelValues: []string{"b1", "sb2", "h2"}},
+					state: domainState{
+						leaderCount: 1,
+						sliceCount:  [4]int32{obligationLeader: 1},
+						podCount:    [2]int32{obligationLeader: 1},
+					},
+					parent: subblockIntactInLargeLeader,
+				},
+				{
+					domain: domain{id: "b2-sb1-h1", levelValues: []string{"b2", "sb1", "h1"}},
+					state: domainState{
+						leaderCount: 1,
+						sliceCount:  [4]int32{obligationLeader: 1},
+						podCount:    [2]int32{obligationLeader: 1},
+					},
+					parent: subblockIntactInSmallLeader,
+				},
+				{
+					domain: domain{id: "b1-sb1-h1", levelValues: []string{"b1", "sb1", "h1"}},
+					state: domainState{
+						leaderCount: 1,
+						sliceCount:  [4]int32{obligationLeader: 1},
+						podCount:    [2]int32{obligationLeader: 1},
+					},
+					parent: subblockPartialLeader,
+				},
+				{
+					domain: domain{id: "b1-sb2-h1", levelValues: []string{"b1", "sb2", "h1"}},
+					state: domainState{
+						leaderCount: 1,
+						sliceCount:  [4]int32{obligationLeader: 1},
+						podCount:    [2]int32{obligationLeader: 1},
+					},
+					parent: subblockIntactInLargeLeader,
+				},
+			},
+			unconstrained: false,
+			wantOrder:     []string{"b1-sb1-h1", "b2-sb1-h1", "b1-sb2-h1", "b1-sb2-h2"},
+		},
+		"obligationLeader: levelValues ascending as final tiebreaker": {
+			obligation: obligationLeader,
+			domains: []testDomainSpec{
+				{
+					domain: domain{id: "c", levelValues: []string{"c"}},
+					state: domainState{
+						leaderCount: 1,
+						sliceCount:  [4]int32{obligationLeader: 5},
+						podCount:    [2]int32{obligationLeader: 10},
+					},
+				},
+				{
+					domain: domain{id: "a", levelValues: []string{"a"}},
+					state: domainState{
+						leaderCount: 1,
+						sliceCount:  [4]int32{obligationLeader: 5},
+						podCount:    [2]int32{obligationLeader: 10},
+					},
+				},
+				{
+					domain: domain{id: "b", levelValues: []string{"b"}},
+					state: domainState{
+						leaderCount: 1,
+						sliceCount:  [4]int32{obligationLeader: 5},
+						podCount:    [2]int32{obligationLeader: 10},
+					},
+				},
+			},
+			unconstrained: false,
+			wantOrder:     []string{"a", "b", "c"},
+		},
+		"obligationNone ignores leader capacity": {
+			obligation: obligationNone,
+			domains: []testDomainSpec{
+				{
+					domain: domain{id: "leader-capable", levelValues: []string{"a"}},
+					state: domainState{
+						leaderCount: 1,
+						sliceCount:  [4]int32{obligationNone: 1, obligationLeader: 1},
+						podCount:    [2]int32{obligationNone: 4, obligationLeader: 3},
+					},
+				},
+				{
+					domain: domain{id: "worker-only", levelValues: []string{"b"}},
+					state: domainState{
+						sliceCount: [4]int32{obligationNone: 2},
+						podCount:   [2]int32{obligationNone: 8},
+					},
+				},
+			},
+			wantOrder: []string{"worker-only", "leader-capable"},
+		},
+		"obligationLeader: ranks by leader capacity, not worker capacity": {
+			obligation: obligationLeader,
+			domains: []testDomainSpec{
+				{
+					domain: domain{id: "more-workers", levelValues: []string{"a"}},
+					state: domainState{
+						leaderCount: 1,
+						sliceCount:  [4]int32{obligationNone: 5, obligationLeader: 1},
+						podCount:    [2]int32{obligationNone: 5, obligationLeader: 1},
+					},
+				},
+				{
+					domain: domain{id: "more-with-leader", levelValues: []string{"b"}},
+					state: domainState{
+						leaderCount: 1,
+						sliceCount:  [4]int32{obligationNone: 2, obligationLeader: 2},
+						podCount:    [2]int32{obligationNone: 2, obligationLeader: 2},
+					},
+				},
+			},
+			wantOrder: []string{"more-with-leader", "more-workers"},
+		},
 	}
 
 	for name, tc := range testCases {
 		t.Run(name, func(t *testing.T) {
 			features.SetFeatureGateDuringTest(t, features.TASRespectNodeAffinityPreferred, tc.enableTASPreferredSchedulingAffinity)
+			features.SetFeatureGateDuringTest(t, features.TASAncestorCapacityTieBreak, !tc.disableTASAncestorCapacityTieBreak)
 			_, log := utiltesting.ContextWithLog(t)
-			s := newTASFlavorSnapshot(log, flavorInformation{TopologyName: "test"}, newTopologyTree(levels, nil, 0), newDefaultSimulator())
+			s := newTASFlavorSnapshot(log, flavorInformation{TopologyName: "test"}, newTopologyTree(levels, nil, 0))
 
-			sorted := s.sortedDomains(addDomainsWithState(s, tc.domains), tc.unconstrained, nil)
+			sorted := s.sortedDomains(addDomainsWithState(s, tc.domains), tc.obligation, tc.unconstrained, nil)
 
-			gotOrder := make([]string, len(sorted))
-			for i, d := range sorted {
-				gotOrder[i] = string(d.id)
-			}
-
-			if diff := cmp.Diff(tc.wantOrder, gotOrder); diff != "" {
+			if diff := cmp.Diff(tc.wantOrder, domainIDs(sorted)); diff != "" {
 				t.Errorf("unexpected domain order (-want,+got): %s", diff)
 			}
 		})
@@ -1274,7 +1650,7 @@ func TestCompareDomainLevelValues(t *testing.T) {
 
 	for name, tc := range testCases {
 		t.Run(name, func(t *testing.T) {
-			s := newTASFlavorSnapshot(log, flavorInformation{TopologyName: "test"}, newTopologyTree(tc.levels, nil, 0), newDefaultSimulator())
+			s := newTASFlavorSnapshot(log, flavorInformation{TopologyName: "test"}, newTopologyTree(tc.levels, nil, 0))
 			got := s.compareDomainLevelValues(tc.a, tc.b)
 			if (got < 0 && tc.want >= 0) || (got > 0 && tc.want <= 0) || (got == 0 && tc.want != 0) {
 				t.Errorf("compareDomainLevelValues() = %d, want sign matching %d", got, tc.want)
@@ -1601,7 +1977,7 @@ func TestTASCachingRemainingResourcesFeatureGate(t *testing.T) {
 				}).
 				Ready().
 				Obj()
-			snapshot := newTASFlavorSnapshot(log, flavorInformation{TopologyName: "tas-topology"}, newTopologyTree([]string{"hostname"}, []*corev1.Node{nodeObj}, 0), newDefaultSimulator())
+			snapshot := newTASFlavorSnapshot(log, flavorInformation{TopologyName: "tas-topology"}, newTopologyTree([]string{"hostname"}, []*corev1.Node{nodeObj}, 0))
 			domainID := snapshot.nodeToDomain[nodeObj.Name]
 
 			if snapshot.leaves[domainID] == nil {
@@ -1646,7 +2022,6 @@ func TestTASCachingRemainingResourcesFeatureGate(t *testing.T) {
 }
 
 func TestFitsNonHostnameLowestLevel(t *testing.T) {
-	features.SetFeatureGateDuringTest(t, features.TASNodeFeasibilityForAllLevels, true)
 	const blockLabel = "cloud.provider.com/topology-block"
 	const rackLabel = "cloud.provider.com/topology-rack"
 
@@ -1755,7 +2130,7 @@ func TestFitsNonHostnameLowestLevel(t *testing.T) {
 			_, log := utiltesting.ContextWithLog(t)
 			nodes := []*corev1.Node{rackNode.Clone().Name("n1").Obj(), rackNode.Clone().Name("n2").Obj()}
 			tree := newTopologyTree([]string{blockLabel, rackLabel}, nodes, 0)
-			snapshot := newTASFlavorSnapshot(log, flavorInformation{TopologyName: "tas-topology"}, tree, newDefaultSimulator())
+			snapshot := newTASFlavorSnapshot(log, flavorInformation{TopologyName: "tas-topology"}, tree)
 			snapshot.updateTASUsageForHeldDomains(tc.admitted, add)
 			if got := snapshot.Fits(tc.usage); got != tc.want {
 				t.Errorf("Fits() = %t, want %t", got, tc.want)
@@ -1770,7 +2145,6 @@ func TestFitsNonHostnameLowestLevel(t *testing.T) {
 // of it to every node instead makes the nodes look full and rejects Workloads
 // the domain has room for.
 func TestFindAssignmentsWithDomainRecordedUsage(t *testing.T) {
-	features.SetFeatureGateDuringTest(t, features.TASNodeFeasibilityForAllLevels, true)
 	const blockLabel = "cloud.provider.com/topology-block"
 	const rackLabel = "cloud.provider.com/topology-rack"
 	rack := rackLabel
@@ -1843,12 +2217,12 @@ func TestFindAssignmentsWithDomainRecordedUsage(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			ctx, log := utiltesting.ContextWithLog(t)
 			tree := newTopologyTree([]string{blockLabel, rackLabel}, nodes, 0)
-			snapshot := newTASFlavorSnapshot(log, flavorInformation{TopologyName: "tas-topology"}, tree, newDefaultSimulator())
+			snapshot := newTASFlavorSnapshot(log, flavorInformation{TopologyName: "tas-topology"}, tree)
 			if tc.priorRackUsage > 0 {
 				snapshot.updateTASUsage(tas.DomainID([]string{"b1", "r1"}),
 					oneCPU.ScaledUp(int64(tc.priorRackUsage)), add, tc.priorRackUsage)
 			}
-			gotFit := snapshot.FindTopologyAssignmentsForFlavor(ctx, tc.requests).Failure() == nil
+			gotFit := snapshot.FindTopologyAssignmentsForFlavor(ctx, tc.requests, WithNodeFeasibilityEvaluator(newNativeNodeEvaluator())).Failure() == nil
 			if gotFit != tc.wantFit {
 				t.Errorf("FindTopologyAssignmentsForFlavor() fit = %t, want %t", gotFit, tc.wantFit)
 			}
@@ -1860,7 +2234,6 @@ func TestFindAssignmentsWithDomainRecordedUsage(t *testing.T) {
 // virtual, so a node whose name equals a domain ID must not capture that
 // domain's usage.
 func TestUsageDomainIgnoresNodeNameCollision(t *testing.T) {
-	features.SetFeatureGateDuringTest(t, features.TASNodeFeasibilityForAllLevels, true)
 	const rackLabel = "cloud.provider.com/topology-rack"
 	_, log := utiltesting.ContextWithLog(t)
 
@@ -1873,7 +2246,7 @@ func TestUsageDomainIgnoresNodeNameCollision(t *testing.T) {
 	nodeNamedR1 := rackNode.Clone().Name("r1").Label(corev1.LabelHostname, "r1").Label(rackLabel, "r2").Obj()
 
 	tree := newTopologyTree([]string{rackLabel}, []*corev1.Node{nodeA, nodeB, nodeNamedR1}, 0)
-	snapshot := newTASFlavorSnapshot(log, flavorInformation{TopologyName: "tas-topology"}, tree, newDefaultSimulator())
+	snapshot := newTASFlavorSnapshot(log, flavorInformation{TopologyName: "tas-topology"}, tree)
 	leaves := slices.Collect(snapshot.leavesOf(snapshot.usageDomain("r1")))
 	if len(leaves) != 2 {
 		t.Fatalf("usageDomain(\"r1\") holds %d leaves, want rack r1's 2 leaves", len(leaves))
@@ -1887,7 +2260,7 @@ func TestUsageDomainIgnoresNodeNameCollision(t *testing.T) {
 	// Control: with hostname declared as the lowest level, usage domains are
 	// the leaves themselves and the leaf lookup must keep working.
 	declaredTree := newTopologyTree([]string{rackLabel, corev1.LabelHostname}, []*corev1.Node{nodeA, nodeB}, 0)
-	declaredSnapshot := newTASFlavorSnapshot(log, flavorInformation{TopologyName: "tas-topology"}, declaredTree, newDefaultSimulator())
+	declaredSnapshot := newTASFlavorSnapshot(log, flavorInformation{TopologyName: "tas-topology"}, declaredTree)
 	declaredLeaves := slices.Collect(declaredSnapshot.leavesOf(declaredSnapshot.usageDomain("node-a")))
 	if len(declaredLeaves) != 1 || declaredLeaves[0].node.Name != "node-a" {
 		t.Errorf("usageDomain(\"node-a\") holds %d leaves, want the node-a leaf", len(declaredLeaves))
@@ -1921,7 +2294,6 @@ func TestAssumedUsageRecordsIntoTheSharedDomainMap(t *testing.T) {
 // placements made earlier in this cycle belong to the Workload being assigned,
 // so no preemption can free them and they stay subtracted.
 func TestSimulateEmptyKeepsInCycleUsage(t *testing.T) {
-	features.SetFeatureGateDuringTest(t, features.TASNodeFeasibilityForAllLevels, true)
 	const blockLabel = "cloud.provider.com/topology-block"
 	const rackLabel = "cloud.provider.com/topology-rack"
 	rack := rackLabel
@@ -1940,7 +2312,7 @@ func TestSimulateEmptyKeepsInCycleUsage(t *testing.T) {
 	}
 
 	tree := newTopologyTree([]string{blockLabel, rackLabel}, nodes, 0)
-	snapshot := newTASFlavorSnapshot(log, flavorInformation{TopologyName: "tas-topology"}, tree, newDefaultSimulator())
+	snapshot := newTASFlavorSnapshot(log, flavorInformation{TopologyName: "tas-topology"}, tree)
 
 	oneCPU := resources.NewRequestsFromMap(map[corev1.ResourceName]int64{corev1.ResourceCPU: 1000})
 	// An elastic Workload already placed both of the rack's CPUs in this cycle.
@@ -1959,7 +2331,7 @@ func TestSimulateEmptyKeepsInCycleUsage(t *testing.T) {
 		Count:             1,
 	}
 
-	_, _, reason := snapshot.findTopologyAssignment(ctx, tasRequests, nil, assumedUsage, true, "", nil, nil)
+	_, _, reason := snapshot.findTopologyAssignment(ctx, tasRequests, nil, assumedUsage, true, "", nil, nil, newNativeNodeEvaluator(), nil)
 	if reason == "" {
 		t.Error("findTopologyAssignment() reported a fit while simulating an empty flavor, want none: the rack's two CPUs went to Pods of this same Workload")
 	}
@@ -1970,7 +2342,6 @@ func TestSimulateEmptyKeepsInCycleUsage(t *testing.T) {
 // all. The injected level makes every leaf a node, so the scores are computed
 // and roll up to the domain the assignment names.
 func TestPreferredNodeAffinityIsRespectedWithInjectedHostnameLevel(t *testing.T) {
-	features.SetFeatureGateDuringTest(t, features.TASNodeFeasibilityForAllLevels, true)
 	features.SetFeatureGateDuringTest(t, features.TASRespectNodeAffinityPreferred, true)
 	const blockLabel = "cloud.provider.com/topology-block"
 	const rackLabel = "cloud.provider.com/topology-rack"
@@ -1993,7 +2364,7 @@ func TestPreferredNodeAffinityIsRespectedWithInjectedHostnameLevel(t *testing.T)
 	}
 
 	tree := newTopologyTree([]string{blockLabel, rackLabel}, nodes, 0)
-	snapshot := newTASFlavorSnapshot(log, flavorInformation{TopologyName: "tas-topology"}, tree, newDefaultSimulator())
+	snapshot := newTASFlavorSnapshot(log, flavorInformation{TopologyName: "tas-topology"}, tree)
 
 	podSet := &kueue.PodSet{
 		Name:            "ps",
@@ -2020,7 +2391,7 @@ func TestPreferredNodeAffinityIsRespectedWithInjectedHostnameLevel(t *testing.T)
 		Count: 2,
 	}
 
-	assignments, _, reason := snapshot.findTopologyAssignment(ctx, tasRequests, nil, newAssumedUsage(nil), false, "", nil, nil)
+	assignments, _, reason := snapshot.findTopologyAssignment(ctx, tasRequests, nil, newAssumedUsage(nil), false, "", nil, nil, newNativeNodeEvaluator(), nil)
 	if reason != "" {
 		t.Fatalf("findTopologyAssignment() = %q, want the Pods to fit in the preferred rack", reason)
 	}
@@ -2038,7 +2409,6 @@ func TestPreferredNodeAffinityIsRespectedWithInjectedHostnameLevel(t *testing.T)
 // leaves carry no slice count. Balanced placement must not read that as a domain
 // worth pruning, or it clears every leaf and silently stops balancing.
 func TestBalancedPlacementWithInjectedHostnameLevel(t *testing.T) {
-	features.SetFeatureGateDuringTest(t, features.TASNodeFeasibilityForAllLevels, true)
 	features.SetFeatureGateDuringTest(t, features.TASBalancedPlacement, true)
 	const blockLabel = "cloud.provider.com/topology-block"
 	const rackLabel = "cloud.provider.com/topology-rack"
@@ -2060,7 +2430,7 @@ func TestBalancedPlacementWithInjectedHostnameLevel(t *testing.T) {
 	}
 
 	tree := newTopologyTree([]string{blockLabel, rackLabel}, nodes, 0)
-	snapshot := newTASFlavorSnapshot(log, flavorInformation{TopologyName: "tas-topology"}, tree, newDefaultSimulator())
+	snapshot := newTASFlavorSnapshot(log, flavorInformation{TopologyName: "tas-topology"}, tree)
 
 	oneCPU := resources.NewRequestsFromMap(map[corev1.ResourceName]int64{corev1.ResourceCPU: 1000})
 	tasRequests := TASPodSetRequests{
@@ -2072,7 +2442,7 @@ func TestBalancedPlacementWithInjectedHostnameLevel(t *testing.T) {
 		Count:             6,
 	}
 
-	assignments, _, reason := snapshot.findTopologyAssignment(ctx, tasRequests, nil, newAssumedUsage(nil), false, "", nil, nil)
+	assignments, _, reason := snapshot.findTopologyAssignment(ctx, tasRequests, nil, newAssumedUsage(nil), false, "", nil, nil, newNativeNodeEvaluator(), nil)
 	if reason != "" {
 		t.Fatalf("findTopologyAssignment() = %q, want the six Pods to fit across both racks", reason)
 	}
@@ -2091,7 +2461,6 @@ func TestBalancedPlacementWithInjectedHostnameLevel(t *testing.T) {
 // Only a Topology of a single level can collide: below that, domain IDs join
 // their level values with a separator no node name can hold.
 func TestAssumedDomainUsageIsNotChargedToNodeOfTheSameName(t *testing.T) {
-	features.SetFeatureGateDuringTest(t, features.TASNodeFeasibilityForAllLevels, true)
 	const rackLabel = "cloud.provider.com/topology-rack"
 	rack := rackLabel
 	ctx, log := utiltesting.ContextWithLog(t)
@@ -2108,7 +2477,7 @@ func TestAssumedDomainUsageIsNotChargedToNodeOfTheSameName(t *testing.T) {
 	}
 
 	tree := newTopologyTree([]string{rackLabel}, nodes, 0)
-	snapshot := newTASFlavorSnapshot(log, flavorInformation{TopologyName: "tas-topology"}, tree, newDefaultSimulator())
+	snapshot := newTASFlavorSnapshot(log, flavorInformation{TopologyName: "tas-topology"}, tree)
 
 	oneCPU := resources.NewRequestsFromMap(map[corev1.ResourceName]int64{corev1.ResourceCPU: 1000})
 	// What an elastic Workload's previous assignment on rack r1 records.
@@ -2127,7 +2496,7 @@ func TestAssumedDomainUsageIsNotChargedToNodeOfTheSameName(t *testing.T) {
 		Count:             1,
 	}
 
-	if _, _, reason := snapshot.findTopologyAssignment(ctx, tasRequests, nil, assumedUsage, false, "", nil, nil); reason != "" {
+	if _, _, reason := snapshot.findTopologyAssignment(ctx, tasRequests, nil, assumedUsage, false, "", nil, nil, newNativeNodeEvaluator(), nil); reason != "" {
 		t.Errorf("findTopologyAssignment() = %q, want the Pod to fit on the node named r1, which is in rack r2", reason)
 	}
 }
@@ -2137,7 +2506,6 @@ func TestAssumedDomainUsageIsNotChargedToNodeOfTheSameName(t *testing.T) {
 // it, and recording it against the domain alone loses which node went, so both
 // have to be kept: neither implies the other.
 func TestTwoPodSetsShareTheDomainBudget(t *testing.T) {
-	features.SetFeatureGateDuringTest(t, features.TASNodeFeasibilityForAllLevels, true)
 	const blockLabel = "cloud.provider.com/topology-block"
 	const rackLabel = "cloud.provider.com/topology-rack"
 	block := blockLabel
@@ -2156,7 +2524,7 @@ func TestTwoPodSetsShareTheDomainBudget(t *testing.T) {
 	}
 
 	tree := newTopologyTree([]string{blockLabel, rackLabel}, nodes, 0)
-	snapshot := newTASFlavorSnapshot(log, flavorInformation{TopologyName: "tas-topology"}, tree, newDefaultSimulator())
+	snapshot := newTASFlavorSnapshot(log, flavorInformation{TopologyName: "tas-topology"}, tree)
 
 	oneCPU := resources.NewRequestsFromMap(map[corev1.ResourceName]int64{corev1.ResourceCPU: 1000})
 	// An admitted Workload holds one of the rack's two CPUs, and no node carries
@@ -2180,7 +2548,7 @@ func TestTwoPodSetsShareTheDomainBudget(t *testing.T) {
 	}
 
 	// Two PodSets of one Pod each need two CPUs, one more than the rack keeps.
-	result := snapshot.FindTopologyAssignmentsForFlavor(ctx, FlavorTASRequests{podSet("ps-a"), podSet("ps-b")})
+	result := snapshot.FindTopologyAssignmentsForFlavor(ctx, FlavorTASRequests{podSet("ps-a"), podSet("ps-b")}, WithNodeFeasibilityEvaluator(newNativeNodeEvaluator()))
 	if result.Failure() == nil {
 		var total int32
 		for _, podSetResult := range result {
@@ -2196,7 +2564,6 @@ func TestTwoPodSetsShareTheDomainBudget(t *testing.T) {
 // workers, for the leader, and for the two together. Its nodes carry none of
 // the usage recorded on it, so they always look emptier than the domain is.
 func TestLeaderIsNotPlacedInUsedUpDomain(t *testing.T) {
-	features.SetFeatureGateDuringTest(t, features.TASNodeFeasibilityForAllLevels, true)
 	const rackLabel = "cloud.provider.com/topology-rack"
 	unconstrained := true
 	oneCPU := resources.NewRequestsFromMap(map[corev1.ResourceName]int64{corev1.ResourceCPU: 1000})
@@ -2241,7 +2608,7 @@ func TestLeaderIsNotPlacedInUsedUpDomain(t *testing.T) {
 				rackNode.Clone().Name("n2").Label(rackLabel, "r2").Obj(),
 			}
 			tree := newTopologyTree([]string{rackLabel}, nodes, 0)
-			snapshot := newTASFlavorSnapshot(log, flavorInformation{TopologyName: "tas-topology"}, tree, newDefaultSimulator())
+			snapshot := newTASFlavorSnapshot(log, flavorInformation{TopologyName: "tas-topology"}, tree)
 			snapshot.updateTASUsage("r1", oneCPU.ScaledUp(int64(tc.rackUsage)), add, tc.rackUsage)
 
 			podSet := func(name kueue.PodSetReference, singlePodRequests resources.Requests, count int32) TASPodSetRequests {
@@ -2257,7 +2624,7 @@ func TestLeaderIsNotPlacedInUsedUpDomain(t *testing.T) {
 			workers := podSet("workers", oneCPU, tc.workerCount)
 			leader := podSet("leader", tc.leaderRequests, 1)
 
-			assignments, _, reason := snapshot.findTopologyAssignment(ctx, workers, &leader, newAssumedUsage(nil), false, "", nil, nil)
+			assignments, _, reason := snapshot.findTopologyAssignment(ctx, workers, &leader, newAssumedUsage(nil), false, "", nil, nil, newNativeNodeEvaluator(), nil)
 			if reason != "" {
 				t.Fatalf("findTopologyAssignment() = %q, want the Pods to fit in rack r2", reason)
 			}
@@ -2282,7 +2649,6 @@ func TestLeaderIsNotPlacedInUsedUpDomain(t *testing.T) {
 // Simulated removal of one Workload's usage must not erase the usage of the
 // Workloads that remain admitted, or preemption would free capacity twice.
 func TestFitsAfterPerWorkloadRemoval(t *testing.T) {
-	features.SetFeatureGateDuringTest(t, features.TASNodeFeasibilityForAllLevels, true)
 	const blockLabel = "cloud.provider.com/topology-block"
 	const rackLabel = "cloud.provider.com/topology-rack"
 	dev := corev1.ResourceName("example.com/device")
@@ -2317,7 +2683,7 @@ func TestFitsAfterPerWorkloadRemoval(t *testing.T) {
 	}}
 
 	// Control: with no usage recorded, both devices are free.
-	empty, err := fc.snapshot(ctx, log, newDefaultSimulator(), nil)
+	empty, err := fc.snapshot(ctx, log, nil)
 	if err != nil {
 		t.Fatalf("snapshot() error = %v", err)
 	}
@@ -2327,7 +2693,7 @@ func TestFitsAfterPerWorkloadRemoval(t *testing.T) {
 
 	fc.addUsage(log, "wl1", singleDevice)
 	fc.addUsage(log, "wl2", singleDevice)
-	snapshot, err := fc.snapshot(ctx, log, newDefaultSimulator(), nil)
+	snapshot, err := fc.snapshot(ctx, log, nil)
 	if err != nil {
 		t.Fatalf("snapshot() error = %v", err)
 	}
@@ -2369,12 +2735,12 @@ func TestUpdateCountsToMinimumGenericLogsLeafSummary(t *testing.T) {
 				Ready().
 				Obj())
 		}
-		return newTASFlavorSnapshot(log, flavorInformation{TopologyName: "tas-topology"}, newTopologyTree([]string{corev1.LabelHostname}, nodes, 0), newDefaultSimulator())
+		return newTASFlavorSnapshot(log, flavorInformation{TopologyName: "tas-topology"}, newTopologyTree([]string{corev1.LabelHostname}, nodes, 0))
 	}
 	// One domain with capacity 1 cannot satisfy count 10.
 	callWithViolatedAssumptions := func(snapshot *TASFlavorSnapshot) []*domain {
 		dom := &domain{id: "rack-1", idx: 0}
-		snapshot.domainStateOf(dom).podCount = 1
+		snapshot.domainStateOf(dom).podCount[obligationNone] = 1
 		return snapshot.updateCountsToMinimumGeneric([]*domain{dom}, 10, 0, sliceShape{size: 1}, false, false)
 	}
 	wantErrorFields := map[string]any{
@@ -2385,7 +2751,7 @@ func TestUpdateCountsToMinimumGenericLogsLeafSummary(t *testing.T) {
 		"leaderCount":          int32(0),
 		"sliceSize":            int32(1),
 		"unconstrained":        false,
-		"topologyName":         kueue.TopologyReference("tas-topology"),
+		"topology":             klog.KRef("", "tas-topology").MarshalLog(),
 		"domainCount":          int64(1),
 		"leafCount":            int64(2),
 	}
@@ -2436,8 +2802,8 @@ func TestUpdateCountsToMinimumGenericLogsLeafSummary(t *testing.T) {
 			t.Errorf("Observed log level %v, want %v", logs[1].Level, zapcore.Level(-6))
 		}
 		wantLeafFields := map[string]any{
-			"topologyName": kueue.TopologyReference("tas-topology"),
-			"leafDomains":  []tas.TopologyDomainID{"node-a", "node-b"},
+			"topology":    klog.KRef("", "tas-topology").MarshalLog(),
+			"leafDomains": []tas.TopologyDomainID{"node-a", "node-b"},
 		}
 		if diff := cmp.Diff(wantLeafFields, logs[1].ContextMap()); diff != "" {
 			t.Errorf("Observed leaf domain fields mismatch (-want +got):\n%s", diff)
@@ -2445,17 +2811,16 @@ func TestUpdateCountsToMinimumGenericLogsLeafSummary(t *testing.T) {
 	})
 }
 
-// nodeDerefSchedulerSimulator reads the node off every candidate the way the WAS
+// nodeDerefFeasibilityEvaluator reads the node off every candidate the way the WAS
 // simulator does, so a leaf with no node of its own fails loudly here.
-type nodeDerefSchedulerSimulator struct {
-	simulator.SchedulerSimulator
+type nodeDerefFeasibilityEvaluator struct {
 	// scoreEach is multiplied by the call number, so a second pass that is not undone
 	// leaves a different score behind rather than rewriting the same one.
 	scoreEach int64
 	calls     int64
 }
 
-func (s *nodeDerefSchedulerSimulator) FindFeasibleNodes(
+func (s *nodeDerefFeasibilityEvaluator) FindFeasibleNodes(
 	_ context.Context,
 	candidates iter.Seq[simulator.Candidate],
 	_ *simulator.PodRequirements,
@@ -2496,8 +2861,7 @@ func TestLeaderPodSetFeasibilitySkipsSimulatorWithoutNodes(t *testing.T) {
 		rackNode.Clone().Name("n2").Label(rackLabel, "r2").Obj(),
 	}
 	tree := newTopologyTree([]string{rackLabel}, nodes, 0)
-	snapshot := newTASFlavorSnapshot(log, flavorInformation{TopologyName: "tas-topology"}, tree,
-		&nodeDerefSchedulerSimulator{SchedulerSimulator: newDefaultSimulator()})
+	snapshot := newTASFlavorSnapshot(log, flavorInformation{TopologyName: "tas-topology"}, tree)
 
 	oneCPU := resources.NewRequestsFromMap(map[corev1.ResourceName]int64{corev1.ResourceCPU: 1000})
 	podSet := func(name string, count int32, spec corev1.PodSpec) TASPodSetRequests {
@@ -2519,7 +2883,7 @@ func TestLeaderPodSetFeasibilitySkipsSimulatorWithoutNodes(t *testing.T) {
 	result := snapshot.FindTopologyAssignmentsForFlavor(ctx, FlavorTASRequests{
 		podSet("workers", 2, corev1.PodSpec{}),
 		podSet("leader", 1, corev1.PodSpec{NodeSelector: map[string]string{"accelerator": "true"}}),
-	})
+	}, WithNodeFeasibilityEvaluator(&nodeDerefFeasibilityEvaluator{}))
 	if failure := result.Failure(); failure != nil {
 		t.Errorf("FindTopologyAssignmentsForFlavor() = %q, want a fit; the leader check reached the simulator", failure.Reason)
 	}
@@ -2528,7 +2892,6 @@ func TestLeaderPodSetFeasibilitySkipsSimulatorWithoutNodes(t *testing.T) {
 // The leader check must leave the affinity scores the workers' pass produced alone,
 // or domains are ranked by the leader's preferences instead of the workers'.
 func TestLeaderPodSetFeasibilityKeepsWorkerAffinityScores(t *testing.T) {
-	features.SetFeatureGateDuringTest(t, features.TASNodeFeasibilityForAllLevels, true)
 	features.SetFeatureGateDuringTest(t, features.TASRespectNodeAffinityPreferred, true)
 	const rackLabel = "cloud.provider.com/topology-rack"
 	unconstrained := true
@@ -2563,26 +2926,23 @@ func TestLeaderPodSetFeasibilityKeepsWorkerAffinityScores(t *testing.T) {
 	// The fake scores a candidate differently on each pass, so a leader pass that is
 	// not undone leaves a score the workers' pass never produced.
 	tree := newTopologyTree([]string{rackLabel}, nodes, 0)
-	snapshot := newTASFlavorSnapshot(log, flavorInformation{TopologyName: "tas-topology"}, tree,
-		&nodeDerefSchedulerSimulator{SchedulerSimulator: newDefaultSimulator(), scoreEach: 7})
+	snapshot := newTASFlavorSnapshot(log, flavorInformation{TopologyName: "tas-topology"}, tree)
 	snapshot.FindTopologyAssignmentsForFlavor(ctx, FlavorTASRequests{
 		podSet("workers", 2), podSet("leader", 1),
-	})
+	}, WithNodeFeasibilityEvaluator(&nodeDerefFeasibilityEvaluator{scoreEach: 7}))
 
 	for _, leaf := range snapshot.leaves {
-		if got := snapshot.domainStateOf(&leaf.domain).affinityScore; got != 14 {
-			t.Errorf("leaf %s affinity score = %d, want 14 (the workers' score, scored once and added once)", leaf.id, got)
+		if got := snapshot.domainStateOf(&leaf.domain).affinityScore; got != 7 {
+			t.Errorf("leaf %s affinity score = %d, want 7 (the workers' score, counted once)", leaf.id, got)
 		}
 	}
 }
 
-// templateOnlySchedulerSimulator filters nodes using only the Pod template, the way
+// templateOnlyNodeFeasibilityEvaluator filters nodes using only the Pod template, the way
 // the scheduler-library does, ignoring the separately compiled selector.
-type templateOnlySchedulerSimulator struct {
-	simulator.SchedulerSimulator
-}
+type templateOnlyNodeFeasibilityEvaluator struct{}
 
-func (s *templateOnlySchedulerSimulator) FindFeasibleNodes(
+func (s *templateOnlyNodeFeasibilityEvaluator) FindFeasibleNodes(
 	_ context.Context,
 	candidates iter.Seq[simulator.Candidate],
 	requirements *simulator.PodRequirements,
@@ -2615,7 +2975,6 @@ func TestPodSetUpdatesReachTheTemplate(t *testing.T) {
 }
 
 func testPodSetUpdatesReachTheTemplate(t *testing.T, gateOn bool) {
-	features.SetFeatureGateDuringTest(t, features.TASNodeFeasibilityForAllLevels, true)
 	features.SetFeatureGateDuringTest(t, features.TASLeaderPodSetFeasibility, gateOn)
 	const rackLabel = "cloud.provider.com/topology-rack"
 	unconstrained := true
@@ -2631,8 +2990,7 @@ func testPodSetUpdatesReachTheTemplate(t *testing.T, gateOn bool) {
 		rackNode.Clone().Name("n2").Label(rackLabel, "r2").Label("pool", "a").Obj(),
 	}
 	tree := newTopologyTree([]string{rackLabel}, nodes, 0)
-	snapshot := newTASFlavorSnapshot(log, flavorInformation{TopologyName: "tas-topology"}, tree,
-		&templateOnlySchedulerSimulator{SchedulerSimulator: newDefaultSimulator()})
+	snapshot := newTASFlavorSnapshot(log, flavorInformation{TopologyName: "tas-topology"}, tree)
 
 	oneCPU := resources.NewRequestsFromMap(map[corev1.ResourceName]int64{corev1.ResourceCPU: 1000})
 	// Only the leader is steered to pool "a" by an AdmissionCheck, not by its own
@@ -2658,7 +3016,7 @@ func testPodSetUpdatesReachTheTemplate(t *testing.T, gateOn bool) {
 	leader.PodSetUpdates = []*kueue.PodSetUpdate{{Name: "leader", NodeSelector: map[string]string{"pool": "a"}}}
 	result := snapshot.FindTopologyAssignmentsForFlavor(ctx, FlavorTASRequests{
 		podSet("workers", 1), leader,
-	})
+	}, WithNodeFeasibilityEvaluator(&templateOnlyNodeFeasibilityEvaluator{}))
 	if failure := result.Failure(); failure != nil {
 		t.Fatalf("FindTopologyAssignmentsForFlavor() = %q, want a fit", failure.Reason)
 	}
@@ -2891,7 +3249,7 @@ func TestBuildPodRequirements(t *testing.T) {
 			features.SetFeatureGatesDuringTest(t, tc.featureGates)
 			_, log := utiltesting.ContextWithLog(t)
 			flavor := flavorInformation{TopologyName: "dummy", Tolerations: tc.flavorTolerations}
-			snapshot := newTASFlavorSnapshot(log, flavor, newTopologyTree(tc.levels, nil, 0), newDefaultSimulator())
+			snapshot := newTASFlavorSnapshot(log, flavor, newTopologyTree(tc.levels, nil, 0))
 			// The Pod template is a copy, so the merged constraints must not reach the PodSet.
 			wantPodSet := tc.podSet.DeepCopy()
 
@@ -3003,21 +3361,31 @@ func TestValidateSpreadingLevels(t *testing.T) {
 // PodSet name, so an entry serving the leader the workers' leaves shows up here as the
 // leader on a node its own nodeSelector forbids.
 func TestMatchingLeavesCacheIsInvisible(t *testing.T) {
-	features.SetFeatureGateDuringTest(t, features.TASNodeFeasibilityForAllLevels, true)
 	features.SetFeatureGateDuringTest(t, features.TASLeaderPodSetFeasibility, true)
+	features.SetFeatureGateDuringTest(t, features.TASRespectNodeAffinityPreferred, true)
 	const (
 		blockLabel = "cloud.provider.com/topology-block"
 		rackLabel  = "cloud.provider.com/topology-rack"
+		tierLabel  = "example.com/tier"
 	)
 
 	cases := map[string]struct {
-		required    string
-		workerPool  string
-		leaderPool  string
-		workers     int32
-		wantWorkers []string
-		wantLeader  []string
+		required           string
+		workerPool         string
+		leaderPool         string
+		workersPreferred   []corev1.PreferredSchedulingTerm
+		workers            int32
+		wantWorkers        []string
+		wantLeader         []string
+		wantAffinityScores map[string]int64
 	}{
+		// Only the preference separates n3 and n4, and n3 wins by name if it is lost.
+		"workers' preferred node affinity decides the node": {
+			required: blockLabel, workerPool: "preferred", leaderPool: "preferred", workers: 2,
+			workersPreferred: utiltesting.MakePreferredSchedulingTerms().Term(10, tierLabel, corev1.NodeSelectorOpIn, "fast").Obj(),
+			wantWorkers:      []string{"n4"}, wantLeader: []string{"n4"},
+			wantAffinityScores: map[string]int64{"n4": 10},
+		},
 		"leader and workers want different nodes": {
 			required: blockLabel, workerPool: "workers", leaderPool: "leader", workers: 2,
 			wantWorkers: []string{"n1"}, wantLeader: []string{"n2"},
@@ -3054,10 +3422,13 @@ func TestMatchingLeavesCacheIsInvisible(t *testing.T) {
 						Label(corev1.LabelHostname, "n1").Label("pool", "workers").Obj(),
 					rackNode.Clone().Name("n2").Label(blockLabel, "b1").Label(rackLabel, "r1").
 						Label(corev1.LabelHostname, "n2").Label("pool", "leader").Obj(),
+					rackNode.Clone().Name("n3").Label(blockLabel, "b1").Label(rackLabel, "r1").
+						Label(corev1.LabelHostname, "n3").Label("pool", "preferred").Obj(),
+					rackNode.Clone().Name("n4").Label(blockLabel, "b1").Label(rackLabel, "r1").
+						Label(corev1.LabelHostname, "n4").Label("pool", "preferred").Label(tierLabel, "fast").Obj(),
 				}
 				tree := newTopologyTree([]string{blockLabel, rackLabel, corev1.LabelHostname}, nodes, 0)
-				snapshot := newTASFlavorSnapshot(log, flavorInformation{TopologyName: "tas-topology"}, tree,
-					newDefaultSimulator())
+				snapshot := newTASFlavorSnapshot(log, flavorInformation{TopologyName: "tas-topology"}, tree)
 
 				const groupName = "group"
 				oneCPU := resources.NewRequestsFromMap(map[corev1.ResourceName]int64{corev1.ResourceCPU: 1000})
@@ -3066,7 +3437,8 @@ func TestMatchingLeavesCacheIsInvisible(t *testing.T) {
 						PodSet: utiltestingapi.MakePodSet("workers", int(tc.workers)).
 							RequiredTopologyRequest(tc.required).
 							PodSetGroup(groupName).
-							NodeSelector(map[string]string{"pool": tc.workerPool}).Obj(),
+							NodeSelector(map[string]string{"pool": tc.workerPool}).
+							PreferredDuringSchedulingIgnoredDuringExecution(tc.workersPreferred).Obj(),
 						SinglePodRequests: oneCPU,
 						Count:             tc.workers,
 						PodSetGroupName:   new(groupName),
@@ -3089,7 +3461,7 @@ func TestMatchingLeavesCacheIsInvisible(t *testing.T) {
 				// the other.
 				for cycle := range 2 {
 					for _, simulateEmpty := range []bool{false, true} {
-						opts := []FindTopologyAssignmentsOption{WithWorkloadInfo(wl)}
+						opts := []FindTopologyAssignmentsOption{WithWorkloadInfo(wl), WithNodeFeasibilityEvaluator(newNativeNodeEvaluator())}
 						if simulateEmpty {
 							opts = append(opts, WithSimulateEmpty(true))
 						}
@@ -3101,6 +3473,15 @@ func TestMatchingLeavesCacheIsInvisible(t *testing.T) {
 							got := result[podSet].TopologyAssignment.Domains[0].Values
 							if diff := cmp.Diff(wantNodes, got); diff != "" {
 								t.Errorf("cycle %d simulateEmpty=%t: PodSet %s placed wrong (-want,+got): %s", cycle, simulateEmpty, podSet, diff)
+							}
+						}
+						for nodeName, wantScore := range tc.wantAffinityScores {
+							leaf := snapshot.leaves[snapshot.nodeToDomain[nodeName]]
+							if leaf == nil {
+								t.Fatalf("no leaf for node %s", nodeName)
+							}
+							if got := snapshot.domainStateOf(&leaf.domain).affinityScore; got != wantScore {
+								t.Errorf("cycle %d simulateEmpty=%t: node %s affinity score = %d, want %d (counted once)", cycle, simulateEmpty, nodeName, got, wantScore)
 							}
 						}
 					}
@@ -3233,7 +3614,7 @@ func TestSliceLevelUsagesPreserveAssignmentOrder(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			_, log := utiltesting.ContextWithLog(t)
 			tree := newTopologyTree([]string{rackLabel, corev1.LabelHostname}, nodes, 0)
-			snapshot := newTASFlavorSnapshot(log, flavorInformation{TopologyName: "tas-topology"}, tree, newDefaultSimulator())
+			snapshot := newTASFlavorSnapshot(log, flavorInformation{TopologyName: "tas-topology"}, tree)
 
 			// Repeat, so that a map-order dependency cannot pass by chance.
 			for range 20 {
@@ -3464,7 +3845,7 @@ func TestAssignmentSliceAligned(t *testing.T) {
 				levels = []string{rackLabel}
 			}
 			tree := newTopologyTree(levels, nodes, 0)
-			snapshot := newTASFlavorSnapshot(log, flavorInformation{TopologyName: "tas-topology"}, tree, newDefaultSimulator())
+			snapshot := newTASFlavorSnapshot(log, flavorInformation{TopologyName: "tas-topology"}, tree)
 
 			if got := snapshot.assignmentSliceAligned(tc.assignment, tc.request, tc.sliceSize, nil); got != tc.want {
 				t.Errorf("assignmentSliceAligned() = %v, want %v", got, tc.want)
@@ -3531,11 +3912,11 @@ func TestFillTailCountsWithCapacityBound(t *testing.T) {
 	}{
 		"capped domain that still fits the tail is not rejected by child penalty": {
 			child: domainState{
-				podCount:   4,
+				podCount:   [2]int32{obligationNone: 4},
 				sliceCount: [4]int32{obligationNone: 1, obligationTail: 0},
 			},
 			parent: domainState{
-				podCount:   2,
+				podCount:   [2]int32{obligationNone: 2},
 				sliceCount: [4]int32{obligationNone: 0},
 			},
 			childrenSliceCapacity:     1,
@@ -3544,9 +3925,8 @@ func TestFillTailCountsWithCapacityBound(t *testing.T) {
 		},
 		"capped domain with zero capacity stays at noTailFit instead of going below -1": {
 			child: domainState{
-				podCount:           5,
-				podCountWithLeader: 4,
-				leaderCount:        1,
+				podCount:    [2]int32{obligationNone: 5, obligationLeader: 4},
+				leaderCount: 1,
 				sliceCount: [4]int32{
 					obligationNone:                    1,
 					obligationLeader:                  1,
@@ -3556,12 +3936,32 @@ func TestFillTailCountsWithCapacityBound(t *testing.T) {
 			},
 			hasLeaders: true,
 			parent: domainState{
-				podCount:           0,
-				podCountWithLeader: 0,
-				sliceCount:         [4]int32{obligationNone: 0},
+				podCount:   [2]int32{obligationNone: 0, obligationLeader: 0},
+				sliceCount: [4]int32{obligationNone: 0},
 			},
 			childrenSliceCapacity:     1,
 			wantTailCapacity:          noTailFit,
+			wantLeaderAndTailCapacity: noTailFit,
+		},
+		// The parent's podCount[obligationNone] fits the tail on its own, but its
+		// podCount[obligationLeader] is too low to fit the tail next to the leader.
+		"capped domain fits the tail alone but not next to the leader": {
+			child: domainState{
+				podCount:    [2]int32{obligationNone: 8, obligationLeader: 7},
+				leaderCount: 1,
+				sliceCount: [4]int32{
+					obligationNone:                    2,
+					obligationLeader:                  1,
+					obligationTail:                    1,
+					obligationLeader | obligationTail: 1,
+				},
+			},
+			hasLeaders: true,
+			parent: domainState{
+				podCount: [2]int32{obligationNone: 3, obligationLeader: 1},
+			},
+			childrenSliceCapacity:     2,
+			wantTailCapacity:          0,
 			wantLeaderAndTailCapacity: noTailFit,
 		},
 	}
@@ -3741,7 +4141,7 @@ func TestFits(t *testing.T) {
 					Ready().
 					Obj()
 				snapshot := newTASFlavorSnapshot(log, flavorInformation{TopologyName: "tas-topology"},
-					newTopologyTree([]string{corev1.LabelHostname}, []*corev1.Node{nodeObj}, 0), newDefaultSimulator())
+					newTopologyTree([]string{corev1.LabelHostname}, []*corev1.Node{nodeObj}, 0))
 				snapshot.updateTASUsageForHeldDomains(tc.admitted, add)
 				if got := snapshot.Fits(tc.usage); got != tc.want {
 					t.Errorf("Fits() = %t, want %t", got, tc.want)

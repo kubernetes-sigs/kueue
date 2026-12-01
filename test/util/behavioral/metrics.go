@@ -24,12 +24,14 @@ import (
 	"github.com/onsi/gomega"
 	gomegatypes "github.com/onsi/gomega/types"
 	"github.com/prometheus/client_golang/prometheus"
+	dto "github.com/prometheus/client_model/go"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/component-base/metrics/testutil"
 
 	kueue "sigs.k8s.io/kueue/apis/kueue/v1beta2"
 	"sigs.k8s.io/kueue/pkg/metrics"
 	"sigs.k8s.io/kueue/pkg/util/roletracker"
+	testingmetrics "sigs.k8s.io/kueue/pkg/util/testing/metrics"
 )
 
 func ExpectPendingAdmissionAttempts(want int, operation string) {
@@ -63,9 +65,9 @@ func ExpectLQPendingWorkloadsMetric(lq *kueue.LocalQueue, active, inadmissible i
 	}
 }
 
-func ExpectLQReservingActiveWorkloadsMetric(lq *kueue.LocalQueue, value int) {
+func ExpectLQReservingActiveWorkloadsMetric(lq *kueue.LocalQueue, value int, customLabels ...string) {
 	ginkgo.GinkgoHelper()
-	lvs := []string{lq.Name, lq.Namespace, roletracker.RoleStandalone}
+	lvs := append([]string{lq.Name, lq.Namespace, roletracker.RoleStandalone}, customLabels...)
 	expectGaugeMetric(metrics.LocalQueueReservingActiveWorkloads, lvs, gomega.Equal(float64(value)))
 }
 
@@ -152,25 +154,6 @@ func ExpectMultiKueueWorkloadsAdmittedTotalMetric(cq *kueue.ClusterQueue, cluste
 	ginkgo.GinkgoHelper()
 	expectCounterMetric(metrics.MultiKueueWorkloadsAdmittedTotal, v,
 		cq.Name, cluster, roletracker.RoleStandalone)
-}
-
-// ExpectMultiKueueClusterStatusMetric asserts that the worker cluster reports the
-// given Active condition status under the referencing ClusterQueue, and 0 for every
-// other status.
-func ExpectMultiKueueClusterStatusMetric(cqName, cluster string, status metav1.ConditionStatus) {
-	ginkgo.GinkgoHelper()
-	gomega.Eventually(func(g gomega.Gomega) {
-		for _, s := range metrics.ConditionStatusValues {
-			var wantV float64
-			if s == status {
-				wantV = 1
-			}
-			metric := metrics.MultiKueueClusterByStatus.WithLabelValues(cqName, cluster, string(s), roletracker.RoleStandalone)
-			v, err := testutil.GetGaugeMetricValue(metric)
-			g.Expect(err).ToNot(gomega.HaveOccurred())
-			g.Expect(v).Should(gomega.Equal(wantV), "multikueue_cluster_status with active=%s", s)
-		}
-	}, Timeout, Interval).Should(gomega.Succeed())
 }
 
 func ExpectAdmissionWaitTimeMetric(cq *kueue.ClusterQueue, priorityClass string, count int) {
@@ -325,6 +308,22 @@ func ExpectLQAdmissionWaitTimeMetric(lq *kueue.LocalQueue, priorityClass string,
 	expectHistogramMetric(metrics.LocalQueueAdmissionWaitTime, gomega.Equal(count), lvs...)
 }
 
+func ExpectLQWorkloadCreationLatencyMetric(lq *kueue.LocalQueue, jobKind string, count int, customLabels ...string) {
+	ginkgo.GinkgoHelper()
+	lvs := append([]string{lq.Name, lq.Namespace, jobKind, roletracker.RoleStandalone}, customLabels...)
+	expectHistogramMetric(metrics.LocalQueueWorkloadCreationLatency, gomega.Equal(count), lvs...)
+}
+
+// ExpectNoLQWorkloadCreationLatencyMetric collects the series instead of calling
+// WithLabelValues, which would create the series it checks for.
+func ExpectNoLQWorkloadCreationLatencyMetric(lq *kueue.LocalQueue) {
+	ginkgo.GinkgoHelper()
+	gomega.Eventually(func(g gomega.Gomega) {
+		g.Expect(testingmetrics.CollectFilteredGaugeVec(metrics.LocalQueueWorkloadCreationLatency,
+			map[string]string{"name": lq.Name, "namespace": lq.Namespace})).To(gomega.BeEmpty())
+	}, Timeout, Interval).Should(gomega.Succeed())
+}
+
 func ExpectClusterQueueStatusMetric(cq *kueue.ClusterQueue, status metrics.ClusterQueueStatus, customLabelValues ...string) {
 	ginkgo.GinkgoHelper()
 	for i, s := range metrics.CQStatuses {
@@ -435,6 +434,48 @@ func ExpectLQAdmittedActiveWorkloadsGaugeMetric(lq *kueue.LocalQueue, count floa
 	ginkgo.GinkgoHelper()
 	lvs := append([]string{lq.Name, lq.Namespace, roletracker.RoleStandalone}, customLabels...)
 	expectGaugeMetric(metrics.LocalQueueAdmittedActiveWorkloads, lvs, gomega.Equal(count))
+}
+
+// expectCollectedGaugeMetric asserts on an existing GaugeVec series via Collect
+// without calling WithLabelValues, which would materialize a missing series at 0.
+func expectCollectedGaugeMetric(metric *prometheus.GaugeVec, lvs []string, matcher gomegatypes.GomegaMatcher, msgAndArgs ...any) {
+	ginkgo.GinkgoHelper()
+	descCh := make(chan *prometheus.Desc, 1)
+	metric.Describe(descCh)
+	desc := <-descCh
+
+	expectedMetric, err := prometheus.NewConstMetric(desc, prometheus.GaugeValue, 0, lvs...)
+	gomega.Expect(err).ToNot(gomega.HaveOccurred())
+	var expectedDTO dto.Metric
+	gomega.Expect(expectedMetric.Write(&expectedDTO)).To(gomega.Succeed())
+	expectedLabels := make(map[string]string, len(expectedDTO.Label))
+	for _, lp := range expectedDTO.Label {
+		expectedLabels[lp.GetName()] = lp.GetValue()
+	}
+
+	gomega.Eventually(func(g gomega.Gomega) {
+		dps := testingmetrics.CollectFilteredGaugeVec(metric, expectedLabels)
+		var exact []testingmetrics.MetricDataPoint
+		for _, dp := range dps {
+			if len(dp.Labels) == len(expectedLabels) {
+				exact = append(exact, dp)
+			}
+		}
+		g.Expect(exact).To(gomega.HaveLen(1), "expected 1 series with labels %v", expectedLabels)
+		g.Expect(exact[0].Value).Should(matcher, msgAndArgs...)
+	}, Timeout, Interval).Should(gomega.Succeed())
+}
+
+func ExpectPodsReadyActiveWorkloadsGaugeMetric(clusterQueue kueue.ClusterQueueReference, count float64, customLabels ...string) {
+	ginkgo.GinkgoHelper()
+	lvs := append([]string{string(clusterQueue), roletracker.RoleStandalone}, customLabels...)
+	expectCollectedGaugeMetric(metrics.PodsReadyActiveWorkloads, lvs, gomega.Equal(count))
+}
+
+func ExpectLQPodsReadyActiveWorkloadsGaugeMetric(lq *kueue.LocalQueue, count float64, customLabels ...string) {
+	ginkgo.GinkgoHelper()
+	lvs := append([]string{lq.Name, lq.Namespace, roletracker.RoleStandalone}, customLabels...)
+	expectCollectedGaugeMetric(metrics.LocalQueuePodsReadyActiveWorkloads, lvs, gomega.Equal(count))
 }
 
 func ExpectCohortSubtreeAdmittedActiveWorkloadsGaugeMetric(cohortName kueue.CohortReference, count float64) {

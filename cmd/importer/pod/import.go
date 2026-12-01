@@ -83,14 +83,14 @@ func Import(ctx context.Context, c client.Client, importCache *cache.ImportCache
 		if err := admitWorkload(ctx, c, wl, cq, checked.flavors, importCache.WorkloadInfoOptions()); err != nil {
 			return false, err
 		}
-		log.V(2).Info("Successfully imported", "pod", klog.KObj(p), "workload", klog.KObj(wl))
+		log.V(3).Info("Successfully imported", "workload", klog.KObj(wl))
 		return false, nil
 	})
 
 	log := ctrl.LoggerFrom(ctx)
-	log.Info("Import done", "checked", summary.TotalPods, "skipped", summary.SkippedPods, "failed", summary.FailedPods)
+	log.V(1).Info("Import done", "checked", summary.TotalPods, "skipped", summary.SkippedPods, "failed", summary.FailedPods)
 	for e, pods := range summary.ErrorsForPods {
-		log.Info("Import failed for Pods", "err", e, "occurrences", len(pods), "observedFirstIn", pods[0])
+		log.V(1).Info("Import failed for Pods", "error", e, "occurrences", len(pods), "observedFirstIn", pods[0])
 	}
 	return errors.Join(append(summary.Errors, <-listErrCh)...)
 }
@@ -144,6 +144,7 @@ func podNeedsLabels(p *corev1.Pod, queue string, addLabels map[string]string) bo
 }
 
 func addLabels(ctx context.Context, c client.Client, p *corev1.Pod, queue string, addLabels map[string]string) error {
+	key, uid := client.ObjectKeyFromObject(p), p.UID
 	applyLabels := func() {
 		if p.Labels == nil {
 			p.Labels = make(map[string]string)
@@ -160,11 +161,21 @@ func addLabels(ctx context.Context, c client.Client, p *corev1.Pod, queue string
 			return err
 		}
 		if reload {
-			err = c.Get(ctx, client.ObjectKeyFromObject(p), p)
+			current := &corev1.Pod{}
+			err = c.Get(ctx, key, current)
 			if err != nil {
-				retry, reload, timeout = checkError(err)
+				retry, _, timeout = checkError(err)
 				continue
 			}
+			// The Workload was constructed for the original Pod and queue.
+			if current.UID != uid {
+				return apierrors.NewConflict(corev1.Resource("pods"), key.Name,
+					fmt.Errorf("pod UID changed from %q to %q during import", uid, current.UID))
+			}
+			if err := validatePodQueueLabel(current, queue); err != nil {
+				return err
+			}
+			*p = *current
 			applyLabels()
 		}
 		err = c.Update(ctx, p)

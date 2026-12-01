@@ -74,6 +74,17 @@ func GateTemplate(template *corev1.PodTemplateSpec, gateName string) bool {
 	return gateSpec(&template.Spec, gateName)
 }
 
+// GateFromTemplate adds the scheduling gates of the PodTemplate to the Pod,
+// skipping the gates the Pod already has. A nil template adds no gates.
+func GateFromTemplate(pod *corev1.Pod, template *corev1.PodTemplateSpec) {
+	if template == nil {
+		return
+	}
+	for _, gate := range template.Spec.SchedulingGates {
+		gateSpec(&pod.Spec, gate.Name)
+	}
+}
+
 // Gate adds scheduling gate to the PodSpec.
 // Returns true if the PodSpec has been updated and false otherwise.
 func gateSpec(podSpec *corev1.PodSpec, gateName string) bool {
@@ -206,11 +217,18 @@ func RecordPodSchedulingGateRemovalSeconds(cl clock.Clock, name string, wl *kueu
 // enabled it first reads the GroupNameAnnotation and then falls back to the label.
 func GetPodGroupName(p *corev1.Pod) string {
 	if features.Enabled(features.WorkloadIdentifierAnnotations) {
-		if name := p.Annotations[podconstants.GroupNameAnnotation]; name != "" {
-			return name
-		}
+		return PodGroupNameFromMeta(p.Annotations, p.Labels)
 	}
 	return p.Labels[podconstants.GroupNameLabel]
+}
+
+// PodGroupNameFromMeta reads the group-name annotation first, then falls back to
+// the label, independently of the WorkloadIdentifierAnnotations feature gate.
+func PodGroupNameFromMeta(annotations, labels map[string]string) string {
+	if name := annotations[podconstants.GroupNameAnnotation]; name != "" {
+		return name
+	}
+	return labels[podconstants.GroupNameLabel]
 }
 
 func IsPodGroup(p *corev1.Pod) bool {

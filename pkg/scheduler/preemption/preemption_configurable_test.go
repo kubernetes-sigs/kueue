@@ -29,13 +29,11 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/sets"
 	clocktesting "k8s.io/utils/clock/testing"
-	"k8s.io/utils/ptr"
 
 	config "sigs.k8s.io/kueue/apis/config/v1beta2"
 	kueuealpha "sigs.k8s.io/kueue/apis/kueue/v1alpha1"
 	kueue "sigs.k8s.io/kueue/apis/kueue/v1beta2"
 	schdcache "sigs.k8s.io/kueue/pkg/cache/scheduler"
-	controllerconstants "sigs.k8s.io/kueue/pkg/controller/constants"
 	"sigs.k8s.io/kueue/pkg/features"
 	"sigs.k8s.io/kueue/pkg/resources"
 	"sigs.k8s.io/kueue/pkg/scheduler/flavorassigner"
@@ -113,7 +111,7 @@ func TestConfigurablePreemptions(t *testing.T) {
 	lowerTierConstraint := []kueuealpha.PreemptionConfigNumericLabelConstraint{
 		{
 			Key:        "preemption-tier",
-			Comparison: ptr.To(kueuealpha.LessThan),
+			Comparison: new(kueuealpha.LessThan),
 		},
 	}
 	withinParentCohortConfig := configWithSelector(
@@ -591,7 +589,7 @@ func TestConfigurablePreemptions(t *testing.T) {
 			admitted: []kueue.Workload{
 				*unitWl.Clone().Name("a1").
 					Priority(100).
-					Annotation(controllerconstants.PriorityBoostAnnotationKey, "-60").
+					PriorityBoost(-60).
 					SimpleReserveQuota("a", "default", now).Obj(),
 				*unitWl.Clone().Name("a2").
 					Priority(60).
@@ -616,7 +614,7 @@ func TestConfigurablePreemptions(t *testing.T) {
 			admitted: []kueue.Workload{
 				*unitWl.Clone().Name("a1").
 					Priority(100).
-					Annotation(controllerconstants.PriorityBoostAnnotationKey, "-60").
+					PriorityBoost(-60).
 					SimpleReserveQuota("a", "default", now).Obj(),
 				*unitWl.Clone().Name("a2").
 					Priority(60).
@@ -1127,7 +1125,7 @@ func TestConfigurablePreemptions(t *testing.T) {
 			}
 
 			recorder := &utiltesting.EventRecorder{}
-			preemptor := New(cl, workload.Ordering{}, recorder, tc.fairSharing, false, clocktesting.NewFakeClock(now), nil, preemptexpectations.New(), nil)
+			preemptor := New(cl, workload.Ordering{}, recorder, tc.fairSharing, false, clocktesting.NewFakeClock(now), nil, preemptexpectations.New(), nil, nil)
 
 			beforeSnapshot, err := cqCache.Snapshot(ctx)
 			if err != nil {
@@ -1143,7 +1141,7 @@ func TestConfigurablePreemptions(t *testing.T) {
 			if len(assignment.PodSets) == 0 {
 				assignment = defaultAssignment
 			}
-			strategies := preemptor.GetPreemptionStrategyIterator(ctx, *wlInfo, snapshotWorkingCopy, assignment)
+			strategies := preemptor.GetPreemptionStrategyIterator(ctx, *wlInfo, snapshotWorkingCopy, assignment, WithNodeFeasibilityEvaluator(snapshotWorkingCopy.NativeNodeEvaluator))
 			targets := preemptor.GetTargetsWithStrategy(ctx, strategies)
 			// The targets are compared as a sorted list, rather than as a set, so that
 			// duplicated targets are reported as well.
@@ -1256,7 +1254,7 @@ func TestPreemptionOracleConfigurablePreemptions(t *testing.T) {
 				t.Fatalf("unexpected error while building snapshot: %v", err)
 			}
 
-			preemptor := New(cl, workload.Ordering{}, &utiltesting.EventRecorder{}, tc.fairSharing, false, clocktesting.NewFakeClock(now), nil, preemptexpectations.New(), nil)
+			preemptor := New(cl, workload.Ordering{}, &utiltesting.EventRecorder{}, tc.fairSharing, false, clocktesting.NewFakeClock(now), nil, preemptexpectations.New(), nil, nil)
 			wlInfo := workload.NewInfo(log, unitWl.Clone().Name("a_incoming").Obj())
 			wlInfo.ClusterQueue = "a"
 
@@ -1271,5 +1269,23 @@ func TestPreemptionOracleConfigurablePreemptions(t *testing.T) {
 				t.Errorf("Snapshot was modified (-initial,+end):\n%s", diff)
 			}
 		})
+	}
+}
+
+func TestTakeRetryAt(t *testing.T) {
+	now := time.Date(2026, time.January, 1, 0, 0, 0, 0, time.UTC)
+	retryAt := now.Add(15 * time.Second)
+
+	preemptor := New(utiltesting.NewFakeClient(), workload.Ordering{}, &utiltesting.EventRecorder{}, nil, false, clocktesting.NewFakeClock(now), nil, preemptexpectations.New(), nil, nil)
+	if got := preemptor.TakeRetryAt(); got != nil {
+		t.Fatalf("TakeRetryAt() when unset = %v, want nil", got)
+	}
+
+	preemptor.retryAt = &retryAt
+	if diff := cmp.Diff(&retryAt, preemptor.TakeRetryAt()); diff != "" {
+		t.Fatalf("first TakeRetryAt() (-want,+got):\n%s", diff)
+	}
+	if got := preemptor.TakeRetryAt(); got != nil {
+		t.Fatalf("second TakeRetryAt() = %v, want nil", got)
 	}
 }

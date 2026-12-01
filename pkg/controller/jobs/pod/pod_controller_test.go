@@ -41,7 +41,6 @@ import (
 	"k8s.io/component-base/featuregate"
 	"k8s.io/component-base/metrics/testutil"
 	testingclock "k8s.io/utils/clock/testing"
-	"k8s.io/utils/ptr"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
@@ -738,6 +737,62 @@ func TestRun(t *testing.T) {
 				{Key: types.NamespacedName{Name: "p1", Namespace: metav1.NamespaceDefault}, EventType: corev1.EventTypeNormal, Reason: jobframework.ReasonStarted},
 			},
 		},
+		"RuntimeClass overhead increase keeps an oversized replacement pod gated": {
+			featureGates: verifyRoleRequests,
+			initObjects:  []client.Object{kataRuntimeClass},
+			wl: utiltestingapi.MakeWorkload("wl", metav1.NamespaceDefault).
+				PodSets(*utiltestingapi.MakePodSet(kueue.NewPodSetReference(roleA), 2).
+					Request(corev1.ResourceCPU, "1").RuntimeClass("kata").
+					PodOverHead(corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("100m")}).Obj()).
+				Admission(utiltestingapi.MakeAdmission("cq").PodSets(utiltestingapi.MakePodSetAssignment(kueue.NewPodSetReference(roleA)).
+					Count(2).ResourceUsage(corev1.ResourceCPU, "2200m").Obj()).Obj()).Obj(),
+			pods:     []corev1.Pod{runtimeClassPod(true)},
+			runInfo:  runInfoRoleA,
+			isGroup:  true,
+			wantPods: []corev1.Pod{runtimeClassPod(true)},
+			wantEvents: []utiltesting.EventRecord{{
+				Key:       types.NamespacedName{Name: "p1", Namespace: metav1.NamespaceDefault},
+				EventType: corev1.EventTypeWarning,
+				Reason:    ReasonPodExceedsRoleRequests,
+				Message:   `Pod "p1" requests more cpu than podset "role-a" reserves`,
+			}},
+		},
+		"RuntimeClass overhead increase still allows a pod fitting the original role": {
+			featureGates: verifyRoleRequests,
+			initObjects: []client.Object{utiltesting.MakeRuntimeClass("kata", "kata").
+				PodOverhead(corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("1")}).Obj()},
+			wl: utiltestingapi.MakeWorkload("wl", metav1.NamespaceDefault).
+				PodSets(*utiltestingapi.MakePodSet(kueue.NewPodSetReference(roleA), 2).
+					Request(corev1.ResourceCPU, "1").RuntimeClass("kata").
+					PodOverHead(corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("500m")}).Obj()).
+				Admission(utiltestingapi.MakeAdmission("cq").PodSets(utiltestingapi.MakePodSetAssignment(kueue.NewPodSetReference(roleA)).
+					Count(2).ResourceUsage(corev1.ResourceCPU, "3").Obj()).Obj()).Obj(),
+			pods:     []corev1.Pod{runtimeClassPod(true)},
+			runInfo:  runInfoRoleA,
+			isGroup:  true,
+			wantPods: []corev1.Pod{runtimeClassPod(false)},
+			wantEvents: []utiltesting.EventRecord{{
+				Key: types.NamespacedName{Name: "p1", Namespace: metav1.NamespaceDefault}, EventType: corev1.EventTypeNormal, Reason: jobframework.ReasonStarted,
+			}},
+		},
+		"RuntimeClass overhead decrease preserves the original role overhead": {
+			featureGates: verifyRoleRequests,
+			initObjects: []client.Object{utiltesting.MakeRuntimeClass("kata", "kata").
+				PodOverhead(corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("100m")}).Obj()},
+			wl: utiltestingapi.MakeWorkload("wl", metav1.NamespaceDefault).
+				PodSets(*utiltestingapi.MakePodSet(kueue.NewPodSetReference(roleA), 2).
+					Request(corev1.ResourceCPU, "1").RuntimeClass("kata").
+					PodOverHead(corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("500m")}).Obj()).
+				Admission(utiltestingapi.MakeAdmission("cq").PodSets(utiltestingapi.MakePodSetAssignment(kueue.NewPodSetReference(roleA)).
+					Count(2).ResourceUsage(corev1.ResourceCPU, "3").Obj()).Obj()).Obj(),
+			pods:     []corev1.Pod{runtimeClassPod(true)},
+			runInfo:  runInfoRoleA,
+			isGroup:  true,
+			wantPods: []corev1.Pod{runtimeClassPod(false)},
+			wantEvents: []utiltesting.EventRecord{{
+				Key: types.NamespacedName{Name: "p1", Namespace: metav1.NamespaceDefault}, EventType: corev1.EventTypeNormal, Reason: jobframework.ReasonStarted,
+			}},
+		},
 		"PodIntegrationVerifyRoleRequests=false ungates a forged oversized pod": {
 			featureGates: map[featuregate.Feature]bool{features.PodIntegrationVerifyRoleRequests: false},
 			wl:           wlWithRoleA("1"),
@@ -1412,10 +1467,10 @@ func TestPodSets(t *testing.T) {
 				return []kueue.PodSet{
 					*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 1).
 						PodSpec(*pod.pod.Spec.DeepCopy()).
+						PodIndexLabel(new(kueue.PodGroupPodIndexLabel)).
 						Obj(),
 				}
 			},
-			featureGates: map[featuregate.Feature]bool{features.TopologyAwareScheduling: false},
 		},
 		"with required topology annotation": {
 			pod: FromObject(testingpod.MakePod("pod", "ns").
@@ -1431,7 +1486,6 @@ func TestPodSets(t *testing.T) {
 						Obj(),
 				}
 			},
-			featureGates: map[featuregate.Feature]bool{features.TopologyAwareScheduling: true},
 		},
 		"with required topology preferred": {
 			pod: FromObject(testingpod.MakePod("pod", "ns").
@@ -1447,7 +1501,6 @@ func TestPodSets(t *testing.T) {
 						Obj(),
 				}
 			},
-			featureGates: map[featuregate.Feature]bool{features.TopologyAwareScheduling: true},
 		},
 		"without required topology annotation if TAS is disabled": {
 			pod: FromObject(testingpod.MakePod("pod", "ns").
@@ -1488,7 +1541,7 @@ func TestPodSets(t *testing.T) {
 					*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 1).
 						PodSpec(*pod.pod.Spec.DeepCopy()).
 						PreferredTopologyRequest("cloud.com/block").
-						PodIndexLabel(ptr.To(kueue.PodGroupPodIndexLabel)).
+						PodIndexLabel(new(kueue.PodGroupPodIndexLabel)).
 						Annotations(map[string]string{
 							kueue.PodSetTopologySpreadingAnnotation: `{"workloadLabelSelectors":[{"key":"app","operator":"In","values":["main"]}]}`,
 						}).
@@ -1496,8 +1549,7 @@ func TestPodSets(t *testing.T) {
 				}
 			},
 			featureGates: map[featuregate.Feature]bool{
-				features.TopologyAwareScheduling: true,
-				features.TASTopologySpreading:    true,
+				features.TASTopologySpreading: true,
 			},
 		},
 		"topology spreading annotation dropped when feature gate is disabled": {
@@ -1511,13 +1563,12 @@ func TestPodSets(t *testing.T) {
 					*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 1).
 						PodSpec(*pod.pod.Spec.DeepCopy()).
 						PreferredTopologyRequest("cloud.com/block").
-						PodIndexLabel(ptr.To(kueue.PodGroupPodIndexLabel)).
+						PodIndexLabel(new(kueue.PodGroupPodIndexLabel)).
 						Obj(),
 				}
 			},
 			featureGates: map[featuregate.Feature]bool{
-				features.TopologyAwareScheduling: true,
-				features.TASTopologySpreading:    false,
+				features.TASTopologySpreading: false,
 			},
 		},
 	}
@@ -1611,7 +1662,7 @@ func TestConstructGroupPodSets(t *testing.T) {
 			wantPodSets: []kueue.PodSet{
 				*utiltestingapi.MakePodSet(podSetRole, 2).
 					PodSpec(*basePod.Spec.DeepCopy()).
-					PodIndexLabel(ptr.To(kueue.PodGroupPodIndexLabel)).
+					PodIndexLabel(new(kueue.PodGroupPodIndexLabel)).
 					Obj(),
 			},
 		},
@@ -1631,7 +1682,7 @@ func TestConstructGroupPodSets(t *testing.T) {
 						Request(corev1.ResourceCPU, "500m").
 						RoleHash(string(podSetRole)).
 						Obj().Spec).
-					PodIndexLabel(ptr.To(kueue.PodGroupPodIndexLabel)).
+					PodIndexLabel(new(kueue.PodGroupPodIndexLabel)).
 					Obj(),
 			},
 		},
@@ -1643,7 +1694,7 @@ func TestConstructGroupPodSets(t *testing.T) {
 			wantPodSets: []kueue.PodSet{
 				*utiltestingapi.MakePodSet(podSetRole, 2).
 					PodSpec(*basePod.Spec.DeepCopy()).
-					PodIndexLabel(ptr.To(kueue.PodGroupPodIndexLabel)).
+					PodIndexLabel(new(kueue.PodGroupPodIndexLabel)).
 					Obj(),
 			},
 		},
@@ -1688,7 +1739,7 @@ func TestConstructGroupPodSetsFast(t *testing.T) {
 			wantPodSets: []kueue.PodSet{
 				*utiltestingapi.MakePodSet(podSetRole, 2).
 					PodSpec(*basePod.Spec.DeepCopy()).
-					PodIndexLabel(ptr.To(kueue.PodGroupPodIndexLabel)).
+					PodIndexLabel(new(kueue.PodGroupPodIndexLabel)).
 					Obj(),
 			},
 		},
@@ -1709,7 +1760,7 @@ func TestConstructGroupPodSetsFast(t *testing.T) {
 						Request(corev1.ResourceCPU, "500m").
 						RoleHash(string(podSetRole)).
 						Obj().Spec).
-					PodIndexLabel(ptr.To(kueue.PodGroupPodIndexLabel)).
+					PodIndexLabel(new(kueue.PodGroupPodIndexLabel)).
 					Obj(),
 			},
 		},
@@ -1723,6 +1774,72 @@ func TestConstructGroupPodSetsFast(t *testing.T) {
 			}
 			if diff := cmp.Diff(tc.wantPodSets, gotPodSets, cmpopts.EquateEmpty()); diff != "" {
 				t.Errorf("pod sets mismatch (-want +got):\n%s", diff)
+			}
+		})
+	}
+}
+
+func TestConstructGroupPodSetsFastAdmissionGroupTotalCount(t *testing.T) {
+	testCases := map[string]struct {
+		groupTotalCount string
+		featureGates    map[featuregate.Feature]bool
+		wantCount       int32
+		wantErr         bool
+	}{
+		"group total count equal to the int32 maximum": {
+			groupTotalCount: "2147483647",
+			wantCount:       2147483647,
+		},
+		"group total count above the int32 maximum": {
+			groupTotalCount: "2147483648",
+			wantErr:         true,
+		},
+		"group total count that wraps around in int32": {
+			groupTotalCount: "4294967297",
+			wantErr:         true,
+		},
+		"group total count that wraps around in int32, PodGroupValidateTotalCountAnnotation disabled": {
+			groupTotalCount: "4294967297",
+			featureGates:    map[featuregate.Feature]bool{features.PodGroupValidateTotalCountAnnotation: false},
+			wantCount:       1,
+		},
+		"empty group total count": {
+			groupTotalCount: "",
+			wantErr:         true,
+		},
+		"malformed group total count": {
+			groupTotalCount: "abc",
+			wantErr:         true,
+		},
+	}
+
+	for name, tc := range testCases {
+		t.Run(name, func(t *testing.T) {
+			features.SetFeatureGatesDuringTest(t, tc.featureGates)
+			pod := testingpod.MakePod("pod", "ns").
+				Image("", nil).
+				GroupNameLabel("group").
+				GroupTotalCount(tc.groupTotalCount).
+				Annotation(podconstants.GroupFastAdmissionAnnotationKey, podconstants.GroupFastAdmissionAnnotationValue).
+				RoleHash("role-a").
+				Obj()
+			p := &Pod{pod: *pod, isGroup: true, list: corev1.PodList{Items: []corev1.Pod{*pod}}}
+
+			gotPodSets, gotErr := p.constructGroupPodSets(nil)
+			if gotErr != nil {
+				if !tc.wantErr {
+					t.Fatalf("unexpected error: %v", gotErr)
+				}
+				return
+			}
+			if tc.wantErr {
+				t.Fatal("expected an error, got none")
+			}
+			if len(gotPodSets) != 1 {
+				t.Fatalf("got %d PodSets, want 1", len(gotPodSets))
+			}
+			if gotPodSets[0].Count != tc.wantCount {
+				t.Errorf("got PodSet count %d, want %d", gotPodSets[0].Count, tc.wantCount)
 			}
 		})
 	}
@@ -1887,9 +2004,6 @@ func TestReconciler(t *testing.T) {
 			},
 		},
 		"single pod with admitted prebuilt workload and implicit TAS remains in sync": {
-			featureGates: map[featuregate.Feature]bool{
-				features.TopologyAwareScheduling: true,
-			},
 			pods: []corev1.Pod{*basePodWrapper.
 				Clone().
 				ManagedByKueueLabel().
@@ -1987,6 +2101,26 @@ func TestReconciler(t *testing.T) {
 					Message:   "Deleted not matching Workload: ns/unit-test",
 				},
 			},
+		},
+		"single pod request for a pod that has joined a group is dropped without retry": {
+			reconcileKey: &types.NamespacedName{Namespace: "ns", Name: "pod"},
+			pods: []corev1.Pod{*basePodWrapper.
+				Clone().
+				ManagedByKueueLabel().
+				KueueFinalizer().
+				KueueSchedulingGate().
+				GroupNameLabel("test-group").
+				GroupTotalCount("1").
+				Obj()},
+			wantPods: []corev1.Pod{*basePodWrapper.
+				Clone().
+				ManagedByKueueLabel().
+				KueueFinalizer().
+				KueueSchedulingGate().
+				GroupNameLabel("test-group").
+				GroupTotalCount("1").
+				Obj()},
+			workloadCmpOpts: defaultWorkloadCmpOpts,
 		},
 		"the workload is created when queue name is set": {
 			pods: []corev1.Pod{*basePodWrapper.
@@ -2311,7 +2445,6 @@ func TestReconciler(t *testing.T) {
 			},
 		},
 		"workload of a still gated pod is requeued when evicted by preemption before admission": {
-			featureGates: map[featuregate.Feature]bool{features.SkipReassignmentForPodOwnedWorkloads: true},
 			pods: []corev1.Pod{*basePodWrapper.
 				Clone().
 				ManagedByKueueLabel().
@@ -2380,7 +2513,6 @@ func TestReconciler(t *testing.T) {
 			workloadCmpOpts: defaultWorkloadCmpOpts,
 		},
 		"workload of an ungated pod is parked when evicted by preemption": {
-			featureGates: map[featuregate.Feature]bool{features.SkipReassignmentForPodOwnedWorkloads: true},
 			pods: []corev1.Pod{*basePodWrapper.
 				Clone().
 				ManagedByKueueLabel().
@@ -2461,7 +2593,6 @@ func TestReconciler(t *testing.T) {
 			},
 		},
 		"workload of a still gated pod is requeued when evicted due to node failures": {
-			featureGates: map[featuregate.Feature]bool{features.SkipReassignmentForPodOwnedWorkloads: true},
 			pods: []corev1.Pod{*basePodWrapper.
 				Clone().
 				ManagedByKueueLabel().
@@ -2530,7 +2661,6 @@ func TestReconciler(t *testing.T) {
 			workloadCmpOpts: defaultWorkloadCmpOpts,
 		},
 		"parked workload of a still gated pod is requeued": {
-			featureGates: map[featuregate.Feature]bool{features.SkipReassignmentForPodOwnedWorkloads: true},
 			pods: []corev1.Pod{*basePodWrapper.
 				Clone().
 				ManagedByKueueLabel().
@@ -2602,7 +2732,6 @@ func TestReconciler(t *testing.T) {
 			workloadCmpOpts: defaultWorkloadCmpOpts,
 		},
 		"parked workload of an ungated pod stays parked": {
-			featureGates: map[featuregate.Feature]bool{features.SkipReassignmentForPodOwnedWorkloads: true},
 			pods: []corev1.Pod{*basePodWrapper.
 				Clone().
 				ManagedByKueueLabel().
@@ -3286,9 +3415,6 @@ func TestReconciler(t *testing.T) {
 			workloadCmpOpts: defaultWorkloadCmpOpts,
 		},
 		"pod group does not adopt a workload that is not a pod group workload": {
-			featureGates: map[featuregate.Feature]bool{
-				features.PodIntegrationValidateGroupOwner: true,
-			},
 			pods: []corev1.Pod{
 				*basePodWrapper.
 					Clone().
@@ -3342,9 +3468,6 @@ func TestReconciler(t *testing.T) {
 			},
 		},
 		"deleted pods of a group refused adoption of a foreign workload are finalized": {
-			featureGates: map[featuregate.Feature]bool{
-				features.PodIntegrationValidateGroupOwner: true,
-			},
 			pods: []corev1.Pod{
 				*basePodWrapper.
 					Clone().
@@ -3431,7 +3554,7 @@ func TestReconciler(t *testing.T) {
 						*utiltestingapi.MakePodSet(kueue.NewPodSetReference(podUID), 1).
 							Request(corev1.ResourceCPU, "1").
 							SchedulingGates(corev1.PodSchedulingGate{Name: podconstants.SchedulingGateName}).
-							PodIndexLabel(ptr.To(kueue.PodGroupPodIndexLabel)).
+							PodIndexLabel(new(kueue.PodGroupPodIndexLabel)).
 							Obj(),
 					).
 					Queue(localUserQueueName).
@@ -5652,13 +5775,11 @@ func TestReconciler(t *testing.T) {
 			// notably: the pod lingers (foreign finalizer), the foreign Workload keeps its own finalizer, no CreatedWorkload event
 		},
 		"all-terminating group is not finalized when the same-named Workload is controller-owned by someone else": {
-			// With PodIntegrationValidateGroupOwner, ListChildWorkloads masks a same-named
-			// foreign-owned Workload as "no workload remains". The all-terminating gate must
-			// see through that: a Workload that remains blocks finalization of this group.
-			featureGates: map[featuregate.Feature]bool{
-				features.PodIntegrationValidateGroupOwner: true,
-				features.FinalizeTerminatingPodGroups:     true,
-			},
+			// With PodIntegrationValidateGroupOwner, ListChildWorkloads leaves out a same-named
+			// Workload owned by another object, which doesn't mean that no Workload remains. The
+			// all-terminating gate must see it: a Workload that remains blocks finalization of
+			// this group.
+			featureGates: map[featuregate.Feature]bool{features.FinalizeTerminatingPodGroups: true},
 			pods: []corev1.Pod{
 				*basePodWrapper.
 					Clone().
@@ -7036,7 +7157,6 @@ func TestReconciler(t *testing.T) {
 			workloadCmpOpts: defaultWorkloadCmpOpts,
 		},
 		"finalize workload for non existent pod with FinishOrphanedWorkloads enabled": {
-			featureGates: map[featuregate.Feature]bool{features.FinishOrphanedWorkloads: true},
 			reconcileKey: &types.NamespacedName{Namespace: "ns", Name: "deleted_pod"},
 			workloads: []kueue.Workload{
 				*utiltestingapi.MakeWorkload("test-group", "ns").Group().
@@ -7059,10 +7179,6 @@ func TestReconciler(t *testing.T) {
 			workloadCmpOpts: defaultWorkloadCmpOpts,
 		},
 		"foreign workload sharing the pod group name is not finalized": {
-			featureGates: map[featuregate.Feature]bool{
-				features.PodIntegrationValidateGroupOwner: true,
-				features.FinishOrphanedWorkloads:          true,
-			},
 			reconcileKey: &types.NamespacedName{Namespace: "group/ns", Name: "test-group"},
 			workloads: []kueue.Workload{
 				*utiltestingapi.MakeWorkload("test-group", "ns").
@@ -7078,11 +7194,24 @@ func TestReconciler(t *testing.T) {
 			},
 			workloadCmpOpts: defaultWorkloadCmpOpts,
 		},
-		"foreign workload sharing the pod group name is finalized when the gate is disabled": {
-			featureGates: map[featuregate.Feature]bool{
-				features.PodIntegrationValidateGroupOwner: false,
-				features.FinishOrphanedWorkloads:          true,
+		"foreign workload with the group annotation sharing the pod group name is not finalized": {
+			reconcileKey: &types.NamespacedName{Namespace: "group/ns", Name: "test-group"},
+			workloads: []kueue.Workload{
+				*utiltestingapi.MakeWorkload("test-group", "ns").Group().
+					ControllerReference(batchv1.SchemeGroupVersion.WithKind("Job"), "victim-job", "victim-job-uid").
+					Finalizers(kueue.ResourceInUseFinalizerName).
+					Obj(),
 			},
+			wantWorkloads: []kueue.Workload{
+				*utiltestingapi.MakeWorkload("test-group", "ns").Group().
+					ControllerReference(batchv1.SchemeGroupVersion.WithKind("Job"), "victim-job", "victim-job-uid").
+					Finalizers(kueue.ResourceInUseFinalizerName).
+					Obj(),
+			},
+			workloadCmpOpts: defaultWorkloadCmpOpts,
+		},
+		"foreign workload sharing the pod group name is finalized when the gate is disabled": {
+			featureGates: map[featuregate.Feature]bool{features.PodIntegrationValidateGroupOwner: false},
 			reconcileKey: &types.NamespacedName{Namespace: "group/ns", Name: "test-group"},
 			workloads: []kueue.Workload{
 				*utiltestingapi.MakeWorkload("test-group", "ns").
@@ -7105,10 +7234,6 @@ func TestReconciler(t *testing.T) {
 			workloadCmpOpts: defaultWorkloadCmpOpts,
 		},
 		"pod group workload is finalized when all pods are gone": {
-			featureGates: map[featuregate.Feature]bool{
-				features.PodIntegrationValidateGroupOwner: true,
-				features.FinishOrphanedWorkloads:          true,
-			},
 			reconcileKey: &types.NamespacedName{Namespace: "group/ns", Name: "test-group"},
 			workloads: []kueue.Workload{
 				*utiltestingapi.MakeWorkload("test-group", "ns").Group().
@@ -7124,10 +7249,6 @@ func TestReconciler(t *testing.T) {
 			workloadCmpOpts: defaultWorkloadCmpOpts,
 		},
 		"prebuilt pod group workload without the group marker is still finalized": {
-			featureGates: map[featuregate.Feature]bool{
-				features.PodIntegrationValidateGroupOwner: true,
-				features.FinishOrphanedWorkloads:          true,
-			},
 			reconcileKey: &types.NamespacedName{Namespace: "group/ns", Name: "test-group"},
 			workloads: []kueue.Workload{
 				*utiltestingapi.MakeWorkload("test-group", "ns").
@@ -7159,7 +7280,6 @@ func TestReconciler(t *testing.T) {
 			},
 		},
 		"empty pod group with a live StatefulSet owner completes eviction with FinishOrphanedWorkloads enabled": {
-			featureGates: map[featuregate.Feature]bool{features.FinishOrphanedWorkloads: true},
 			reconcileKey: &types.NamespacedName{Namespace: "group/ns", Name: "test-group"},
 			initObjects:  []client.Object{emptyGroupOwner.DeepCopy()},
 			reconcilerOptions: []jobframework.Option{
@@ -7175,7 +7295,6 @@ func TestReconciler(t *testing.T) {
 			},
 		},
 		"empty pod group with a UID-mismatched StatefulSet owner is finalized": {
-			featureGates: map[featuregate.Feature]bool{features.FinishOrphanedWorkloads: true},
 			reconcileKey: &types.NamespacedName{Namespace: "group/ns", Name: "test-group"},
 			initObjects: []client.Object{func() *appsv1.StatefulSet {
 				owner := emptyGroupOwner.DeepCopy()
@@ -7190,7 +7309,6 @@ func TestReconciler(t *testing.T) {
 			workloadCmpOpts: defaultWorkloadCmpOpts,
 		},
 		"empty pod group with a deleting StatefulSet owner is finalized": {
-			featureGates: map[featuregate.Feature]bool{features.FinishOrphanedWorkloads: true},
 			reconcileKey: &types.NamespacedName{Namespace: "group/ns", Name: "test-group"},
 			initObjects: []client.Object{func() *appsv1.StatefulSet {
 				owner := emptyGroupOwner.DeepCopy()
@@ -7206,7 +7324,6 @@ func TestReconciler(t *testing.T) {
 			workloadCmpOpts: defaultWorkloadCmpOpts,
 		},
 		"empty pod group with an unmanaged live owner is finalized": {
-			featureGates: map[featuregate.Feature]bool{features.FinishOrphanedWorkloads: true},
 			reconcileKey: &types.NamespacedName{Namespace: "group/ns", Name: "test-group"},
 			initObjects: []client.Object{&corev1.ConfigMap{
 				Name: "config", Namespace: "ns", UID: "config-uid",
@@ -8191,9 +8308,6 @@ func TestReconciler(t *testing.T) {
 			},
 		},
 		"workload is created with correct annotations for a single pod": {
-			featureGates: map[featuregate.Feature]bool{
-				features.CustomMetricLabels: true,
-			},
 			pods: []corev1.Pod{*basePodWrapper.
 				Clone().
 				ManagedByKueueLabel().
@@ -8236,8 +8350,69 @@ func TestReconciler(t *testing.T) {
 			},
 		},
 		"workload is created with correct annotations for pod group": {
+			pods: []corev1.Pod{
+				*basePodWrapper.
+					Clone().
+					ManagedByKueueLabel().
+					Annotation("toCopyAnn1", "toCopyValue1").
+					Annotation("dontCopyAnn", "dontCopyValue").
+					KueueFinalizer().
+					KueueSchedulingGate().
+					GroupNameLabel("test-group").
+					GroupIndex("0").
+					GroupTotalCount("2").
+					Obj(),
+				*basePodWrapper.
+					Clone().
+					Name("pod2").
+					ManagedByKueueLabel().
+					Annotation("toCopyAnn1", "toCopyValue1").
+					Annotation("toCopyAnn2", "toCopyValue2").
+					Annotation("dontCopyAnn", "dontCopyValue").
+					KueueFinalizer().
+					KueueSchedulingGate().
+					GroupNameLabel("test-group").
+					GroupIndex("1").
+					GroupTotalCount("2").
+					Obj(),
+			},
+			wantPods: nil,
+			reconcilerOptions: []jobframework.Option{
+				jobframework.WithAnnotationsToCopy(sets.New("toCopyAnn1", "toCopyAnn2")),
+			},
+			wantWorkloads: []kueue.Workload{
+				*utiltestingapi.MakeWorkload("test-group", "ns").Finalizers(kueue.ResourceInUseFinalizerName).
+					PodSets(
+						*utiltestingapi.MakePodSet(kueue.NewPodSetReference(podUID), 2).
+							Request(corev1.ResourceCPU, "1").
+							SchedulingGates(corev1.PodSchedulingGate{Name: podconstants.SchedulingGateName}).
+							PodIndexLabel(new(kueue.PodGroupPodIndexLabel)).
+							Obj(),
+					).
+					Queue(localUserQueueName).
+					Priority(0).
+					OwnerReference(corev1.SchemeGroupVersion.WithKind("Pod"), "pod", "test-uid").
+					OwnerReference(corev1.SchemeGroupVersion.WithKind("Pod"), "pod2", "test-uid").
+					Annotations(map[string]string{
+						podconstants.IsGroupWorkloadAnnotationKey: podconstants.IsGroupWorkloadAnnotationValue,
+						"toCopyAnn1": "toCopyValue1",
+						"toCopyAnn2": "toCopyValue2",
+					}).
+					Obj(),
+			},
+			workloadCmpOpts: defaultWorkloadCmpOpts,
+			wantEvents: []utiltesting.EventRecord{
+				{
+					Key:       types.NamespacedName{Name: "pod", Namespace: "ns"},
+					EventType: "Normal",
+					Reason:    "CreatedWorkload",
+					Message:   "Created Workload: ns/test-group",
+				},
+			},
+		},
+		"workload is created with correct annotations for pod group when CustomMetricLabels is disabled": {
 			featureGates: map[featuregate.Feature]bool{
-				features.CustomMetricLabels: true,
+				features.CustomMetricLabels: false,
 			},
 			pods: []corev1.Pod{
 				*basePodWrapper.
@@ -8299,72 +8474,7 @@ func TestReconciler(t *testing.T) {
 				},
 			},
 		},
-		"workload is created without annotations for pod group when CustomMetricLabels is disabled": {
-			featureGates: map[featuregate.Feature]bool{
-				features.CustomMetricLabels: false,
-			},
-			pods: []corev1.Pod{
-				*basePodWrapper.
-					Clone().
-					ManagedByKueueLabel().
-					Annotation("toCopyAnn1", "toCopyValue1").
-					Annotation("dontCopyAnn", "dontCopyValue").
-					KueueFinalizer().
-					KueueSchedulingGate().
-					GroupNameLabel("test-group").
-					GroupIndex("0").
-					GroupTotalCount("2").
-					Obj(),
-				*basePodWrapper.
-					Clone().
-					Name("pod2").
-					ManagedByKueueLabel().
-					Annotation("toCopyAnn1", "toCopyValue1").
-					Annotation("toCopyAnn2", "toCopyValue2").
-					Annotation("dontCopyAnn", "dontCopyValue").
-					KueueFinalizer().
-					KueueSchedulingGate().
-					GroupNameLabel("test-group").
-					GroupIndex("1").
-					GroupTotalCount("2").
-					Obj(),
-			},
-			wantPods: nil,
-			reconcilerOptions: []jobframework.Option{
-				jobframework.WithAnnotationsToCopy(sets.New("toCopyAnn1", "toCopyAnn2")),
-			},
-			wantWorkloads: []kueue.Workload{
-				*utiltestingapi.MakeWorkload("test-group", "ns").Finalizers(kueue.ResourceInUseFinalizerName).
-					PodSets(
-						*utiltestingapi.MakePodSet(kueue.NewPodSetReference(podUID), 2).
-							Request(corev1.ResourceCPU, "1").
-							SchedulingGates(corev1.PodSchedulingGate{Name: podconstants.SchedulingGateName}).
-							PodIndexLabel(new(kueue.PodGroupPodIndexLabel)).
-							Obj(),
-					).
-					Queue(localUserQueueName).
-					Priority(0).
-					OwnerReference(corev1.SchemeGroupVersion.WithKind("Pod"), "pod", "test-uid").
-					OwnerReference(corev1.SchemeGroupVersion.WithKind("Pod"), "pod2", "test-uid").
-					Annotations(map[string]string{
-						podconstants.IsGroupWorkloadAnnotationKey: podconstants.IsGroupWorkloadAnnotationValue,
-					}).
-					Obj(),
-			},
-			workloadCmpOpts: defaultWorkloadCmpOpts,
-			wantEvents: []utiltesting.EventRecord{
-				{
-					Key:       types.NamespacedName{Name: "pod", Namespace: "ns"},
-					EventType: "Normal",
-					Reason:    "CreatedWorkload",
-					Message:   "Created Workload: ns/test-group",
-				},
-			},
-		},
 		"reconciler returns error in case of annotation mismatch in pod group": {
-			featureGates: map[featuregate.Feature]bool{
-				features.CustomMetricLabels: true,
-			},
 			pods: []corev1.Pod{
 				*basePodWrapper.
 					Clone().
@@ -8397,7 +8507,7 @@ func TestReconciler(t *testing.T) {
 			workloadCmpOpts: defaultWorkloadCmpOpts,
 			wantErr:         errPodGroupAnnotationsMismatch,
 		},
-		"annotations mismatch is ignored for pod group when CustomMetricLabels is disabled": {
+		"reconciler returns error in case of annotation mismatch in pod group when CustomMetricLabels is disabled": {
 			featureGates: map[featuregate.Feature]bool{
 				features.CustomMetricLabels: false,
 			},
@@ -8429,33 +8539,9 @@ func TestReconciler(t *testing.T) {
 			reconcilerOptions: []jobframework.Option{
 				jobframework.WithAnnotationsToCopy(sets.New("toCopyAnn1", "toCopyAnn2")),
 			},
-			wantWorkloads: []kueue.Workload{
-				*utiltestingapi.MakeWorkload("test-group", "ns").Finalizers(kueue.ResourceInUseFinalizerName).
-					PodSets(
-						*utiltestingapi.MakePodSet(kueue.NewPodSetReference(podUID), 2).
-							Request(corev1.ResourceCPU, "1").
-							SchedulingGates(corev1.PodSchedulingGate{Name: podconstants.SchedulingGateName}).
-							PodIndexLabel(new(kueue.PodGroupPodIndexLabel)).
-							Obj(),
-					).
-					Queue(localUserQueueName).
-					Priority(0).
-					OwnerReference(corev1.SchemeGroupVersion.WithKind("Pod"), "pod", "test-uid").
-					OwnerReference(corev1.SchemeGroupVersion.WithKind("Pod"), "pod2", "test-uid").
-					Annotations(map[string]string{
-						podconstants.IsGroupWorkloadAnnotationKey: podconstants.IsGroupWorkloadAnnotationValue,
-					}).
-					Obj(),
-			},
+			wantWorkloads:   nil,
 			workloadCmpOpts: defaultWorkloadCmpOpts,
-			wantEvents: []utiltesting.EventRecord{
-				{
-					Key:       types.NamespacedName{Name: "pod", Namespace: "ns"},
-					EventType: "Normal",
-					Reason:    "CreatedWorkload",
-					Message:   "Created Workload: ns/test-group",
-				},
-			},
+			wantErr:         errPodGroupAnnotationsMismatch,
 		},
 		"admission check message is recorded as event for a single pod": {
 			pods: []corev1.Pod{*basePodWrapper.
@@ -11094,8 +11180,8 @@ func TestIsPodRunnableOrSucceeded(t *testing.T) {
 	}
 	for name, tc := range tests {
 		t.Run(name, func(t *testing.T) {
-			if got := isPodRunnableOrSucceeded(&tc.pod); got != tc.want {
-				t.Errorf("isPodRunnableOrSucceeded() = %v, want %v", got, tc.want)
+			if got := IsPodRunnableOrSucceeded(&tc.pod); got != tc.want {
+				t.Errorf("IsPodRunnableOrSucceeded() = %v, want %v", got, tc.want)
 			}
 		})
 	}

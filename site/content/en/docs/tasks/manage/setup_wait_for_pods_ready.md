@@ -39,6 +39,11 @@ Make sure the following conditions are met:
 
 ## Configuring waitForPodsReady
 
+Since Kueue v0.19, `waitForPodsReady` is enabled even when the Kueue
+configuration has no `waitForPodsReady` section. To turn it off, enable the
+`DisableWaitForPodsReady`
+[feature gate](/docs/installation/#change-the-feature-gates-configuration).
+That gate is deprecated and planned for removal in v0.23.
 
 Follow the instructions described
 [here](/docs/installation#install-a-custom-configured-released-version) to
@@ -163,12 +168,10 @@ waitForPodsReady:
 
 When the annotation is set, its `timeoutSeconds` and `recoveryTimeoutSeconds` values take
 priority over the cluster-wide `waitForPodsReady.timeout` and `waitForPodsReady.recoveryTimeout`
-for that workload. If the annotation is absent, the cluster-wide values apply. If the annotation
-is present without `recoveryTimeoutSeconds`, it defaults to the cluster-wide `waitForPodsReady.recoveryTimeout`.
+for that workload. Each omitted value falls back to its corresponding cluster-wide value.
 
-The `timeoutSeconds` field is required and must be a positive integer (greater than 0) less
-than or equal to `maxTimeoutOnWorkload`. The `recoveryTimeoutSeconds` field is optional; if
-set, it must also be a positive integer less than or equal to `maxTimeoutOnWorkload`.
+Both fields are optional, but at least one must be set. If set, each must be a positive
+integer (greater than 0) less than or equal to `maxTimeoutOnWorkload`.
 
 This feature cannot be used together with `DisableWaitForPodsReady`.
 

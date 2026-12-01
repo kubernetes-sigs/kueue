@@ -526,7 +526,7 @@ func TestFindTopologyAssignmentsIndexedReplacement(t *testing.T) {
 						levels = []string{zoneLabel, rackLabel, corev1.LabelHostname}
 					}
 					fc := cache.NewTASFlavorCache(topologyInformation{Levels: levels}, flavorInformation{TopologyName: "default"})
-					snapshot, err := fc.snapshot(ctx, log, newDefaultSimulator(), nil)
+					snapshot, err := fc.snapshot(ctx, log, nil)
 					if err != nil {
 						t.Fatal(err)
 					}

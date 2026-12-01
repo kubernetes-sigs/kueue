@@ -35,7 +35,7 @@ import (
 	"sigs.k8s.io/kueue/test/util/behavioral/integration"
 )
 
-var _ = ginkgo.Describe("Topology Aware Scheduling with zero-count grouped PodSets", ginkgo.Ordered, func() {
+var _ = ginkgo.Describe("Topology Aware Scheduling with zero-count grouped PodSets", func() {
 	var (
 		ns       *corev1.Namespace
 		topology *kueue.Topology
@@ -44,13 +44,9 @@ var _ = ginkgo.Describe("Topology Aware Scheduling with zero-count grouped PodSe
 		cq       *kueue.ClusterQueue
 	)
 
-	ginkgo.BeforeAll(func() {
-		fwk.StartManager(ctx, cfg, managerSetup())
-	})
-	ginkgo.AfterAll(func() {
-		fwk.StopManager(ctx)
-	})
 	ginkgo.BeforeEach(func() {
+		fwk.StartManagerForSpec(ctx, cfg, managerSetup())
+
 		ns = behavioral.CreateNamespaceFromPrefixWithLog(ctx, k8sClient, "tas-zero-count-group-")
 		topology = utiltestingapi.MakeDefaultOneLevelTopology("zero-count-group")
 		behavioral.MustCreate(ctx, k8sClient, topology)
@@ -88,26 +84,8 @@ var _ = ginkgo.Describe("Topology Aware Scheduling with zero-count grouped PodSe
 		}
 	})
 
-	ginkgo.DescribeTable("should use actual requests for first admission with zero-count grouped workers", func(elastic bool) {
-		ginkgo.By("leaving only the smaller node available before creating the workload")
-		behavioral.ExpectObjectToBeDeleted(ctx, k8sClient, &nodes[1], true)
-		wl := utiltestingapi.MakeWorkload("workload", ns.Name).Queue("queue").PodSets(
-			*utiltestingapi.MakePodSet("leader", 1).Request(corev1.ResourceCPU, "1").
-				PreferredTopologyRequest(corev1.LabelHostname).PodSetGroup("ranks").Obj(),
-			*utiltestingapi.MakePodSet("workers", 0).Request(corev1.ResourceCPU, "1").
-				PreferredTopologyRequest(corev1.LabelHostname).PodSetGroup("ranks").Obj(),
-		).Obj()
-		if elastic {
-			features.SetFeatureGateDuringTest(ginkgo.GinkgoTB(), features.ElasticJobsViaWorkloadSlices, true)
-			features.SetFeatureGateDuringTest(ginkgo.GinkgoTB(), features.ElasticJobsViaWorkloadSlicesWithTAS, true)
-			wl.Annotations = map[string]string{constants.ElasticJobAnnotation: "true"}
-			for i := range wl.Spec.PodSets {
-				wl.Spec.PodSets[i].TopologyRequest.Preferred = nil
-				wl.Spec.PodSets[i].TopologyRequest.Unconstrained = new(true)
-			}
-		}
-		behavioral.MustCreate(ctx, k8sClient, wl)
-
+	expectLeaderAdmittedOnSmallFlavor := func(wl *kueue.Workload) {
+		ginkgo.GinkgoHelper()
 		ginkgo.By("admitting the leader on the smaller flavor without reserving resources for workers")
 		behavioral.ExpectWorkloadsToBeAdmitted(ctx, k8sClient, wl)
 		gomega.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(wl), wl)).To(gomega.Succeed())
@@ -126,10 +104,40 @@ var _ = ginkgo.Describe("Topology Aware Scheduling with zero-count grouped PodSe
 		gomega.Expect(workers.ResourceUsage).To(gomega.Equal(corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("0")}))
 		gomega.Expect(leader.TopologyAssignment).NotTo(gomega.BeNil())
 		gomega.Expect(workers.TopologyAssignment).To(gomega.BeNil())
-	},
-		ginkgo.Entry("non-elastic workload with preferred topology", false),
-		ginkgo.Entry("elastic workload with unconstrained topology", true),
-	)
+	}
+
+	ginkgo.When("only the smaller node is available", func() {
+		ginkgo.BeforeEach(func() {
+			behavioral.ExpectObjectToBeDeleted(ctx, k8sClient, &nodes[1], true)
+		})
+
+		ginkgo.It("should use actual requests for first admission of a non-elastic workload", func() {
+			wl := utiltestingapi.MakeWorkload("workload", ns.Name).Queue("queue").PodSets(
+				*utiltestingapi.MakePodSet("leader", 1).Request(corev1.ResourceCPU, "1").
+					PreferredTopologyRequest(corev1.LabelHostname).PodSetGroup("ranks").Obj(),
+				*utiltestingapi.MakePodSet("workers", 0).Request(corev1.ResourceCPU, "1").
+					PreferredTopologyRequest(corev1.LabelHostname).PodSetGroup("ranks").Obj(),
+			).Obj()
+			behavioral.MustCreate(ctx, k8sClient, wl)
+
+			expectLeaderAdmittedOnSmallFlavor(wl)
+		})
+
+		ginkgo.It("should use actual requests for first admission of an elastic workload", func() {
+			features.SetFeatureGateDuringTest(ginkgo.GinkgoTB(), features.ElasticJobsViaWorkloadSlicesWithTAS, true)
+			wl := utiltestingapi.MakeWorkload("workload", ns.Name).Queue("queue").
+				Annotation(constants.ElasticJobAnnotation, "true").
+				PodSets(
+					*utiltestingapi.MakePodSet("leader", 1).Request(corev1.ResourceCPU, "1").
+						UnconstrainedTopologyRequest().PodSetGroup("ranks").Obj(),
+					*utiltestingapi.MakePodSet("workers", 0).Request(corev1.ResourceCPU, "1").
+						UnconstrainedTopologyRequest().PodSetGroup("ranks").Obj(),
+				).Obj()
+			behavioral.MustCreate(ctx, k8sClient, wl)
+
+			expectLeaderAdmittedOnSmallFlavor(wl)
+		})
+	})
 
 	ginkgo.It("should probe an all-zero group without requiring nodes for admission", func() {
 		ginkgo.By("removing all nodes while retaining flavor quotas")

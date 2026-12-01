@@ -132,6 +132,18 @@ func TestDefault(t *testing.T) {
 			deployment:     testingdeployment.MakeDeployment("test-pod", "default").ReadyReplicas(1).Obj(),
 			want:           testingdeployment.MakeDeployment("test-pod", "default").ReadyReplicas(1).Obj(),
 		},
+		"update of a ready deployment without the queue-name label and an annotation update does not set the default LocalQueue": {
+			defaultLqExist: true,
+			oldDeployment:  testingdeployment.MakeDeployment("test-pod", "default").ReadyReplicas(1).Obj(),
+			deployment: testingdeployment.MakeDeployment("test-pod", "default").
+				SetAnnotation("example.com/touched", "true").
+				ReadyReplicas(1).
+				Obj(),
+			want: testingdeployment.MakeDeployment("test-pod", "default").
+				SetAnnotation("example.com/touched", "true").
+				ReadyReplicas(1).
+				Obj(),
+		},
 		"update of a ready deployment that drops a non-default queue-name label does not set the default LocalQueue": {
 			defaultLqExist: true,
 			oldDeployment:  testingdeployment.MakeDeployment("test-pod", "default").Queue("foo").ReadyReplicas(1).Obj(),
@@ -339,48 +351,42 @@ func TestValidateCreate(t *testing.T) {
 				Queue("queue").
 				SetAnnotation(kueueconstants.AdmissionGatedByAnnotation, "example.com/controller").
 				Obj(),
-			wantErr:      nil,
-			featureGates: map[featuregate.Feature]bool{features.AdmissionGatedBy: true},
+			wantErr: nil,
 		},
 		"AdmissionGatedBy annotation - trailing space": {
 			deployment: testingdeployment.MakeDeployment("test-deployment", "default").
 				Queue("queue").
 				SetAnnotation(kueueconstants.AdmissionGatedByAnnotation, "example.com/gate ").
 				Obj(),
-			wantErr:      nil,
-			featureGates: map[featuregate.Feature]bool{features.AdmissionGatedBy: true},
+			wantErr: nil,
 		},
 		"AdmissionGatedBy annotation - space before comma": {
 			deployment: testingdeployment.MakeDeployment("test-deployment", "default").
 				Queue("queue").
 				SetAnnotation(kueueconstants.AdmissionGatedByAnnotation, "example.com/gate ,example.com/gate2").
 				Obj(),
-			wantErr:      nil,
-			featureGates: map[featuregate.Feature]bool{features.AdmissionGatedBy: true},
+			wantErr: nil,
 		},
 		"AdmissionGatedBy annotation - space after comma": {
 			deployment: testingdeployment.MakeDeployment("test-deployment", "default").
 				Queue("queue").
 				SetAnnotation(kueueconstants.AdmissionGatedByAnnotation, "example.com/gate, example.com/gate2").
 				Obj(),
-			wantErr:      nil,
-			featureGates: map[featuregate.Feature]bool{features.AdmissionGatedBy: true},
+			wantErr: nil,
 		},
 		"AdmissionGatedBy annotation - leading space": {
 			deployment: testingdeployment.MakeDeployment("test-deployment", "default").
 				Queue("queue").
 				SetAnnotation(kueueconstants.AdmissionGatedByAnnotation, " example.com/gate").
 				Obj(),
-			wantErr:      nil,
-			featureGates: map[featuregate.Feature]bool{features.AdmissionGatedBy: true},
+			wantErr: nil,
 		},
 		"AdmissionGatedBy annotation - multiple gates": {
 			deployment: testingdeployment.MakeDeployment("test-deployment", "default").
 				Queue("queue").
 				SetAnnotation(kueueconstants.AdmissionGatedByAnnotation, "example.com/a,not.example.com/b").
 				Obj(),
-			wantErr:      nil,
-			featureGates: map[featuregate.Feature]bool{features.AdmissionGatedBy: true},
+			wantErr: nil,
 		},
 		"invalid AdmissionGatedBy annotation - not in subdomain/path format": {
 			deployment: testingdeployment.MakeDeployment("test-deployment", "default").
@@ -390,7 +396,6 @@ func TestValidateCreate(t *testing.T) {
 			wantErr: field.ErrorList{
 				field.Invalid(admissionGatedByAnnotationsPath, "this is an invalid value", "must be a domain-prefixed path (such as \"acme.io/foo\")"),
 			}.ToAggregate(),
-			featureGates: map[featuregate.Feature]bool{features.AdmissionGatedBy: true},
 		},
 		"invalid AdmissionGatedBy annotation - duplicate gates": {
 			deployment: testingdeployment.MakeDeployment("test-deployment", "default").
@@ -400,7 +405,6 @@ func TestValidateCreate(t *testing.T) {
 			wantErr: field.ErrorList{
 				field.Invalid(admissionGatedByAnnotationsPath, "duplicates.are/invalid,duplicates.are/invalid", "duplicate gate name: duplicates.are/invalid"),
 			}.ToAggregate(),
-			featureGates: map[featuregate.Feature]bool{features.AdmissionGatedBy: true},
 		},
 		"invalid AdmissionGatedBy annotation - gate name too long": {
 			deployment: testingdeployment.MakeDeployment("test-deployment", "default").
@@ -410,7 +414,6 @@ func TestValidateCreate(t *testing.T) {
 			wantErr: field.ErrorList{
 				field.TooLong(admissionGatedByAnnotationsPath, "", webhook.MaxGateNameLengthForAdmissionGatedBy),
 			}.ToAggregate(),
-			featureGates: map[featuregate.Feature]bool{features.AdmissionGatedBy: true},
 		},
 		"invalid AdmissionGatedBy annotation - space in path component": {
 			deployment: testingdeployment.MakeDeployment("test-deployment", "default").
@@ -420,7 +423,6 @@ func TestValidateCreate(t *testing.T) {
 			wantErr: field.ErrorList{
 				field.Invalid(admissionGatedByAnnotationsPath, "gate name", utiltesting.InvalidPathMessage),
 			}.ToAggregate(),
-			featureGates: map[featuregate.Feature]bool{features.AdmissionGatedBy: true},
 		},
 		"invalid AdmissionGatedBy annotation - space in domain component": {
 			deployment: testingdeployment.MakeDeployment("test-deployment", "default").
@@ -430,7 +432,6 @@ func TestValidateCreate(t *testing.T) {
 			wantErr: field.ErrorList{
 				field.Invalid(admissionGatedByAnnotationsPath, "example .com", utiltesting.InvalidRFC1123Message),
 			}.ToAggregate(),
-			featureGates: map[featuregate.Feature]bool{features.AdmissionGatedBy: true},
 		},
 		"invalid AdmissionGatedBy annotation - multiple gates with one containing space": {
 			deployment: testingdeployment.MakeDeployment("test-deployment", "default").
@@ -440,7 +441,6 @@ func TestValidateCreate(t *testing.T) {
 			wantErr: field.ErrorList{
 				field.Invalid(admissionGatedByAnnotationsPath, "invalid gate.com", utiltesting.InvalidRFC1123Message),
 			}.ToAggregate(),
-			featureGates: map[featuregate.Feature]bool{features.AdmissionGatedBy: true},
 		},
 		"AdmissionGatedBy annotation with feature gate disabled - valid value": {
 			deployment: testingdeployment.MakeDeployment("test-deployment", "default").
@@ -463,8 +463,7 @@ func TestValidateCreate(t *testing.T) {
 				Queue("queue").
 				SetAnnotation(kueueconstants.AdmissionGatedByAnnotation, "").
 				Obj(),
-			wantErr:      nil,
-			featureGates: map[featuregate.Feature]bool{features.AdmissionGatedBy: true},
+			wantErr: nil,
 		},
 		"elastic job annotation is rejected on create": {
 			deployment: testingdeployment.MakeDeployment("test-deployment", "default").
@@ -477,7 +476,6 @@ func TestValidateCreate(t *testing.T) {
 					Field: "metadata.annotations[" + workloadslicing.EnabledAnnotationKey + "]",
 				},
 			}.ToAggregate(),
-			featureGates: map[featuregate.Feature]bool{features.ElasticJobsViaWorkloadSlices: true},
 		},
 	}
 
@@ -554,13 +552,31 @@ func TestValidateUpdate(t *testing.T) {
 				},
 			}.ToAggregate(),
 		},
-		"with queue (ready replicas)": {
+		"change queue (ready replicas)": {
 			oldDeployment: testingdeployment.MakeDeployment("test-pod", "").
 				Queue("test-queue").
 				ReadyReplicas(1).
 				Obj(),
 			newDeployment: testingdeployment.MakeDeployment("test-pod", "").
 				Queue("test-queue-new").
+				ReadyReplicas(1).
+				Obj(),
+		},
+		"add queue (ready replicas)": {
+			oldDeployment: testingdeployment.MakeDeployment("test-pod", "").
+				ReadyReplicas(1).
+				Obj(),
+			newDeployment: testingdeployment.MakeDeployment("test-pod", "").
+				Queue("test-queue").
+				ReadyReplicas(1).
+				Obj(),
+		},
+		"delete queue (ready replicas)": {
+			oldDeployment: testingdeployment.MakeDeployment("test-pod", "").
+				Queue("test-queue").
+				ReadyReplicas(1).
+				Obj(),
+			newDeployment: testingdeployment.MakeDeployment("test-pod", "").
 				ReadyReplicas(1).
 				Obj(),
 			wantErr: field.ErrorList{
@@ -590,12 +606,6 @@ func TestValidateUpdate(t *testing.T) {
 				Label(constants.WorkloadPriorityClassLabel, "test").
 				ReadyReplicas(int32(1)).
 				Obj(),
-			wantErr: field.ErrorList{
-				&field.Error{
-					Type:  field.ErrorTypeInvalid,
-					Field: "metadata.labels[kueue.x-k8s.io/priority-class]",
-				},
-			}.ToAggregate(),
 		},
 		"update priority-class when replicas ready": {
 			oldDeployment: testingdeployment.MakeDeployment("test-pod", "").
@@ -674,7 +684,6 @@ func TestValidateUpdate(t *testing.T) {
 			wantErr: field.ErrorList{
 				field.Forbidden(admissionGatedByAnnotationsPath, "cannot add admission gate after creation"),
 			}.ToAggregate(),
-			featureGates: map[featuregate.Feature]bool{features.AdmissionGatedBy: true},
 		},
 		"allow removing AdmissionGatedBy annotation with single gate": {
 			oldDeployment: testingdeployment.MakeDeployment("test-deployment", "default").
@@ -684,8 +693,7 @@ func TestValidateUpdate(t *testing.T) {
 			newDeployment: testingdeployment.MakeDeployment("test-deployment", "default").
 				Queue("queue").
 				Obj(),
-			wantErr:      nil,
-			featureGates: map[featuregate.Feature]bool{features.AdmissionGatedBy: true},
+			wantErr: nil,
 		},
 		"allow removing AdmissionGatedBy annotation with multiple gates": {
 			oldDeployment: testingdeployment.MakeDeployment("test-deployment", "default").
@@ -695,8 +703,7 @@ func TestValidateUpdate(t *testing.T) {
 			newDeployment: testingdeployment.MakeDeployment("test-deployment", "default").
 				Queue("queue").
 				Obj(),
-			wantErr:      nil,
-			featureGates: map[featuregate.Feature]bool{features.AdmissionGatedBy: true},
+			wantErr: nil,
 		},
 		"allow removing one gate from AdmissionGatedBy annotation": {
 			oldDeployment: testingdeployment.MakeDeployment("test-deployment", "default").
@@ -707,8 +714,7 @@ func TestValidateUpdate(t *testing.T) {
 				Queue("queue").
 				SetAnnotation(kueueconstants.AdmissionGatedByAnnotation, "example.com/controller2").
 				Obj(),
-			wantErr:      nil,
-			featureGates: map[featuregate.Feature]bool{features.AdmissionGatedBy: true},
+			wantErr: nil,
 		},
 		"reject injecting new gate in AdmissionGatedBy annotation": {
 			oldDeployment: testingdeployment.MakeDeployment("test-deployment", "default").
@@ -722,7 +728,6 @@ func TestValidateUpdate(t *testing.T) {
 			wantErr: field.ErrorList{
 				field.Forbidden(admissionGatedByAnnotationsPath, "can only remove gates, not add new ones"),
 			}.ToAggregate(),
-			featureGates: map[featuregate.Feature]bool{features.AdmissionGatedBy: true},
 		},
 		"allow reordering gates in AdmissionGatedBy annotation": {
 			oldDeployment: testingdeployment.MakeDeployment("test-deployment", "default").
@@ -733,8 +738,7 @@ func TestValidateUpdate(t *testing.T) {
 				Queue("queue").
 				SetAnnotation(kueueconstants.AdmissionGatedByAnnotation, "example.com/controller2,example.com/controller1").
 				Obj(),
-			wantErr:      nil,
-			featureGates: map[featuregate.Feature]bool{features.AdmissionGatedBy: true},
+			wantErr: nil,
 		},
 		"elastic job annotation is rejected on update": {
 			oldDeployment: testingdeployment.MakeDeployment("test-deployment", "default").
@@ -750,7 +754,6 @@ func TestValidateUpdate(t *testing.T) {
 					Field: "metadata.annotations[" + workloadslicing.EnabledAnnotationKey + "]",
 				},
 			}.ToAggregate(),
-			featureGates: map[featuregate.Feature]bool{features.ElasticJobsViaWorkloadSlices: true},
 		},
 	}
 

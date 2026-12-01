@@ -414,6 +414,20 @@ func ExpectWorkloadsToBeEvictedByKeys(ctx context.Context, k8sClient client.Clie
 	}, Timeout, Interval).Should(gomega.Succeed(), AssertMsg("Unexpected workloads were marked for eviction", wlObjects...))
 }
 
+func ExpectWorkloadsNotEvictedConsistently(ctx context.Context, k8sClient client.Client, wls ...*kueue.Workload) {
+	ginkgo.GinkgoHelper()
+	wlObjects := make([]*kueue.Workload, len(wls))
+	gomega.Consistently(func(g gomega.Gomega) {
+		for i, wl := range wls {
+			got := &kueue.Workload{}
+			g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(wl), got)).To(gomega.Succeed())
+			wlObjects[i] = got
+			g.Expect(got.Status.Admission).NotTo(gomega.BeNil())
+			g.Expect(workloadevict.IsEvicted(got)).To(gomega.BeFalse())
+		}
+	}, ConsistentDuration, ShortInterval).Should(gomega.Succeed(), AssertMsg("Workload was unexpectedly evicted or not admitted", wlObjects...))
+}
+
 func FinishEvictionForWorkloads(ctx context.Context, k8sClient client.Client, wls ...*kueue.Workload) {
 	ginkgo.GinkgoHelper()
 	wlKeys := uniqueKeys(workloadKeys(wls))
@@ -617,6 +631,17 @@ func ExpectSingleActiveWorkloadWithTimeout(ctx context.Context, k8sClient client
 	}, timeout, Interval).Should(gomega.Succeed(),
 		AssertMsgObjList("Expected exactly one non-finished workload", list))
 	return active
+}
+
+// ExpectAllWorkloadsInNamespaceToFinish waits until every Workload in the namespace is finished.
+func ExpectAllWorkloadsInNamespaceToFinish(ctx context.Context, k8sClient client.Client, namespace string) {
+	ginkgo.GinkgoHelper()
+	list := &kueue.WorkloadList{}
+	gomega.Eventually(func(g gomega.Gomega) {
+		g.Expect(k8sClient.List(ctx, list, client.InNamespace(namespace))).To(gomega.Succeed())
+		g.Expect(FindNonFinishedWorkloads(list.Items)).To(gomega.BeEmpty())
+	}, LongTimeout, Interval).Should(gomega.Succeed(),
+		AssertMsgObjList("Expected all workloads to be finished", list))
 }
 
 // ConsistentlyActiveWorkloadNames asserts that the namespace's non-finished Workloads stay exactly the named ones.
@@ -832,6 +857,19 @@ func ExpectWorkloadPodSetWithTimeout(
 func ExpectWorkloadPodSetCount(ctx context.Context, k8sClient client.Client, wlKey client.ObjectKey, podSetName kueue.PodSetReference, wantCount int32) *kueue.PodSet {
 	ginkgo.GinkgoHelper()
 	return ExpectWorkloadPodSet(ctx, k8sClient, wlKey, podSetName, wantCount, nil)
+}
+
+// ExpectWorkloadPodSetTolerations waits until the named PodSet of the Workload has exactly the given tolerations.
+func ExpectWorkloadPodSetTolerations(ctx context.Context, k8sClient client.Client, wlKey client.ObjectKey, podSetName kueue.PodSetReference, want ...corev1.Toleration) {
+	ginkgo.GinkgoHelper()
+	wl := &kueue.Workload{}
+	gomega.Eventually(func(g gomega.Gomega) {
+		g.Expect(k8sClient.Get(ctx, wlKey, wl)).To(gomega.Succeed())
+		found := utilpodset.FindPodSetByName(wl.Spec.PodSets, podSetName)
+		g.Expect(found).NotTo(gomega.BeNil(), "workload has no %q PodSet", podSetName)
+		g.Expect(found.Template.Spec.Tolerations).To(gomega.ConsistOf(want))
+	}, Timeout, Interval).Should(gomega.Succeed(),
+		AssertMsg(fmt.Sprintf("Workload did not get the expected tolerations for %q", podSetName), wl))
 }
 
 func ExpectPodsReadyCondition(ctx context.Context, k8sClient client.Client, wlKey client.ObjectKey) {

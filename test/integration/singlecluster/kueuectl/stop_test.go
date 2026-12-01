@@ -17,19 +17,14 @@ limitations under the License.
 package kueuectl
 
 import (
-	"time"
-
 	"github.com/onsi/ginkgo/v2"
 	"github.com/onsi/gomega"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/types"
-	"k8s.io/cli-runtime/pkg/genericiooptions"
-	testingclock "k8s.io/utils/clock/testing"
 	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	kueue "sigs.k8s.io/kueue/apis/kueue/v1beta2"
-	"sigs.k8s.io/kueue/cmd/kueuectl/app"
 	utiltestingapi "sigs.k8s.io/kueue/pkg/util/testing/v1beta2"
 	"sigs.k8s.io/kueue/pkg/workload"
 	"sigs.k8s.io/kueue/test/util/behavioral"
@@ -64,13 +59,7 @@ var _ = ginkgo.Describe("Kueuectl Stop", func() {
 			})
 
 			ginkgo.By("Stop the created Workload", func() {
-				streams, _, output, _ := genericiooptions.NewTestIOStreams()
-				configFlags := CreateConfigFlagsWithRestConfig(cfg, streams)
-				kueuectl := app.NewKueuectlCmd(app.KueuectlOptions{ConfigFlags: configFlags, IOStreams: streams, Clock: testingclock.NewFakeClock(time.Now())})
-
-				kueuectl.SetArgs([]string{"stop", "workload", wl.Name, "--namespace", ns.Name})
-				err := kueuectl.Execute()
-				gomega.Expect(err).NotTo(gomega.HaveOccurred(), "%s: %s", err, output)
+				executeKueuectl(cfg, []string{"stop", "workload", wl.Name, "--namespace", ns.Name})
 			})
 
 			ginkgo.By("Check that the Workload successfully stopped", func() {
@@ -83,180 +72,129 @@ var _ = ginkgo.Describe("Kueuectl Stop", func() {
 	})
 
 	ginkgo.When("Stopping a LocalQueue", func() {
-		ginkgo.DescribeTable("Should stop a LocalQueue",
-			func(name string, stopCmdArgs []string, wantStopPolicy kueue.StopPolicy) {
-				lq := utiltestingapi.MakeLocalQueue(name, ns.Name).Obj()
+		ginkgo.It("Should stop a LocalQueue", func() {
+			ginkgo.By("Stop a LocalQueue and drain workloads", func() {
+				lq := utiltestingapi.MakeLocalQueue("lq-1", ns.Name).Obj()
+				behavioral.MustCreate(ctx, k8sClient, lq)
+				gomega.Eventually(func(g gomega.Gomega) {
+					g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(lq), lq)).To(gomega.Succeed())
+					g.Expect(ptr.Deref(lq.Spec.StopPolicy, kueue.None)).Should(gomega.Equal(kueue.None))
+				}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
 
-				ginkgo.By("Create a LocalQueue", func() {
-					behavioral.MustCreate(ctx, k8sClient, lq)
-				})
+				executeKueuectl(cfg, []string{"stop", "localqueue", lq.Name, "--namespace", ns.Name})
+				gomega.Eventually(func(g gomega.Gomega) {
+					g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(lq), lq)).To(gomega.Succeed())
+					g.Expect(ptr.Deref(lq.Spec.StopPolicy, kueue.None)).Should(gomega.Equal(kueue.HoldAndDrain))
+				}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
+			})
 
-				createdLocalQueue := &kueue.LocalQueue{}
-				ginkgo.By("Get created LocalQueue", func() {
-					gomega.Eventually(func(g gomega.Gomega) {
-						g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(lq), createdLocalQueue)).To(gomega.Succeed())
-						g.Expect(ptr.Deref(createdLocalQueue.Spec.StopPolicy, kueue.None)).Should(gomega.Equal(kueue.None))
-					}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
-				})
+			ginkgo.By("Stop a LocalQueue and let the admitted workloads finish", func() {
+				lq := utiltestingapi.MakeLocalQueue("lq-2", ns.Name).Obj()
+				behavioral.MustCreate(ctx, k8sClient, lq)
+				gomega.Eventually(func(g gomega.Gomega) {
+					g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(lq), lq)).To(gomega.Succeed())
+					g.Expect(ptr.Deref(lq.Spec.StopPolicy, kueue.None)).Should(gomega.Equal(kueue.None))
+				}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
 
-				ginkgo.By("Stop created LocalQueue", func() {
-					streams, _, output, _ := genericiooptions.NewTestIOStreams()
-					configFlags := CreateConfigFlagsWithRestConfig(cfg, streams)
-					kueuectl := app.NewKueuectlCmd(app.KueuectlOptions{ConfigFlags: configFlags, IOStreams: streams})
+				executeKueuectl(cfg, []string{"stop", "localqueue", lq.Name, "--namespace", ns.Name, "--keep-already-running"})
+				gomega.Eventually(func(g gomega.Gomega) {
+					g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(lq), lq)).To(gomega.Succeed())
+					g.Expect(ptr.Deref(lq.Spec.StopPolicy, kueue.None)).Should(gomega.Equal(kueue.Hold))
+				}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
+			})
+		})
 
-					kueuectl.SetArgs(append([]string{"stop", "localqueue", createdLocalQueue.Name, "--namespace", ns.Name}, stopCmdArgs...))
-					err := kueuectl.Execute()
-					gomega.Expect(err).NotTo(gomega.HaveOccurred(), "%s: %s", err, output)
-				})
+		ginkgo.It("Should not stop a LocalQueue with --dry-run", func() {
+			lq := utiltestingapi.MakeLocalQueue("lq-dry-run", ns.Name).Obj()
+			behavioral.MustCreate(ctx, k8sClient, lq)
+			gomega.Eventually(func(g gomega.Gomega) {
+				g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(lq), lq)).To(gomega.Succeed())
+				g.Expect(ptr.Deref(lq.Spec.StopPolicy, kueue.None)).Should(gomega.Equal(kueue.None))
+			}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
 
-				ginkgo.By("Check that the LocalQueue is successfully stopped", func() {
-					gomega.Eventually(func(g gomega.Gomega) {
-						g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(createdLocalQueue), createdLocalQueue)).To(gomega.Succeed())
-						g.Expect(ptr.Deref(createdLocalQueue.Spec.StopPolicy, kueue.None)).Should(gomega.Equal(wantStopPolicy))
-					}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
-				})
-			},
-			ginkgo.Entry("Stop a LocalQueue and drain workloads",
-				"lq-1",
-				[]string{},
-				kueue.HoldAndDrain,
-			),
-			ginkgo.Entry("Stop a LocalQueue and let the admitted workloads finish",
-				"lq-2",
-				[]string{"--keep-already-running"},
-				kueue.Hold,
-			),
-		)
+			ginkgo.By("Stop with --dry-run=client", func() {
+				executeKueuectl(cfg, []string{"stop", "localqueue", lq.Name, "--namespace", ns.Name, "--dry-run", "client"})
+				gomega.Consistently(func(g gomega.Gomega) {
+					g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(lq), lq)).To(gomega.Succeed())
+					g.Expect(ptr.Deref(lq.Spec.StopPolicy, kueue.None)).Should(gomega.Equal(kueue.None))
+				}, behavioral.ConsistentDuration, behavioral.ShortInterval).Should(gomega.Succeed())
+			})
 
-		ginkgo.DescribeTable("Should not stop a LocalQueue with --dry-run",
-			func(name, dryRunStrategy string) {
-				lq := utiltestingapi.MakeLocalQueue(name, ns.Name).Obj()
-
-				ginkgo.By("Create a LocalQueue", func() {
-					behavioral.MustCreate(ctx, k8sClient, lq)
-				})
-
-				createdLocalQueue := &kueue.LocalQueue{}
-				ginkgo.By("Get created LocalQueue", func() {
-					gomega.Eventually(func(g gomega.Gomega) {
-						g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(lq), createdLocalQueue)).To(gomega.Succeed())
-						g.Expect(ptr.Deref(createdLocalQueue.Spec.StopPolicy, kueue.None)).Should(gomega.Equal(kueue.None))
-					}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
-				})
-
-				ginkgo.By("Stop with --dry-run="+dryRunStrategy, func() {
-					streams, _, output, _ := genericiooptions.NewTestIOStreams()
-					configFlags := CreateConfigFlagsWithRestConfig(cfg, streams)
-					kueuectl := app.NewKueuectlCmd(app.KueuectlOptions{ConfigFlags: configFlags, IOStreams: streams})
-
-					kueuectl.SetArgs([]string{"stop", "localqueue", createdLocalQueue.Name, "--namespace", ns.Name, "--dry-run", dryRunStrategy})
-					err := kueuectl.Execute()
-					gomega.Expect(err).NotTo(gomega.HaveOccurred(), "%s: %s", err, output)
-				})
-
-				ginkgo.By("Check that the LocalQueue is still active", func() {
-					gomega.Consistently(func(g gomega.Gomega) {
-						g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(createdLocalQueue), createdLocalQueue)).To(gomega.Succeed())
-						g.Expect(ptr.Deref(createdLocalQueue.Spec.StopPolicy, kueue.None)).Should(gomega.Equal(kueue.None))
-					}, behavioral.ConsistentDuration, behavioral.ShortInterval).Should(gomega.Succeed())
-				})
-			},
-			ginkgo.Entry("client", "lq-dry-run-client", "client"),
-			ginkgo.Entry("server", "lq-dry-run-server", "server"),
-		)
+			ginkgo.By("Stop with --dry-run=server", func() {
+				executeKueuectl(cfg, []string{"stop", "localqueue", lq.Name, "--namespace", ns.Name, "--dry-run", "server"})
+				gomega.Consistently(func(g gomega.Gomega) {
+					g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(lq), lq)).To(gomega.Succeed())
+					g.Expect(ptr.Deref(lq.Spec.StopPolicy, kueue.None)).Should(gomega.Equal(kueue.None))
+				}, behavioral.ConsistentDuration, behavioral.ShortInterval).Should(gomega.Succeed())
+			})
+		})
 	})
 
 	ginkgo.When("Stopping a ClusterQueue", func() {
-		ginkgo.DescribeTable("Should stop a ClusterQueue",
-			func(cq *kueue.ClusterQueue, stopCmdArgs []string, wantStopPolicy kueue.StopPolicy) {
-				ginkgo.By("Create a ClusterQueue", func() {
-					behavioral.MustCreate(ctx, k8sClient, cq)
-				})
-
+		ginkgo.It("Should stop a ClusterQueue", func() {
+			ginkgo.By("Stop a ClusterQueue and drain workloads", func() {
+				cq := utiltestingapi.MakeClusterQueue("cq-1").Obj()
+				behavioral.MustCreate(ctx, k8sClient, cq)
 				ginkgo.DeferCleanup(func() {
 					behavioral.ExpectObjectToBeDeleted(ctx, k8sClient, cq, true)
 				})
+				gomega.Eventually(func(g gomega.Gomega) {
+					g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(cq), cq)).To(gomega.Succeed())
+					g.Expect(ptr.Deref(cq.Spec.StopPolicy, kueue.None)).Should(gomega.Equal(kueue.None))
+				}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
 
-				createdClusterQueue := &kueue.ClusterQueue{}
-				ginkgo.By("Get created ClusterQueue", func() {
-					gomega.Eventually(func(g gomega.Gomega) {
-						g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(cq), createdClusterQueue)).To(gomega.Succeed())
-						g.Expect(ptr.Deref(createdClusterQueue.Spec.StopPolicy, kueue.None)).Should(gomega.Equal(kueue.None))
-					}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
-				})
+				executeKueuectl(cfg, []string{"stop", "clusterqueue", cq.Name})
+				gomega.Eventually(func(g gomega.Gomega) {
+					g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(cq), cq)).To(gomega.Succeed())
+					g.Expect(ptr.Deref(cq.Spec.StopPolicy, kueue.None)).Should(gomega.Equal(kueue.HoldAndDrain))
+				}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
+			})
 
-				ginkgo.By("Stop created ClusterQueue", func() {
-					streams, _, output, _ := genericiooptions.NewTestIOStreams()
-					configFlags := CreateConfigFlagsWithRestConfig(cfg, streams)
-					kueuectl := app.NewKueuectlCmd(app.KueuectlOptions{ConfigFlags: configFlags, IOStreams: streams, Clock: testingclock.NewFakeClock(time.Now())})
-
-					kueuectl.SetArgs(append([]string{"stop", "clusterqueue", createdClusterQueue.Name}, stopCmdArgs...))
-					err := kueuectl.Execute()
-					gomega.Expect(err).NotTo(gomega.HaveOccurred(), "%s: %s", err, output)
-				})
-
-				ginkgo.By("Check that the ClusterQueue is successfully stopped", func() {
-					gomega.Eventually(func(g gomega.Gomega) {
-						g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(createdClusterQueue), createdClusterQueue)).To(gomega.Succeed())
-						g.Expect(ptr.Deref(createdClusterQueue.Spec.StopPolicy, kueue.None)).Should(gomega.Equal(wantStopPolicy))
-					}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
-				})
-			},
-			ginkgo.Entry("Stop a ClusterQueue and drain workloads",
-				utiltestingapi.MakeClusterQueue("cq-1").Obj(),
-				[]string{},
-				kueue.HoldAndDrain,
-			),
-			ginkgo.Entry("Stop a ClusterQueue and let the admitted workloads finish",
-				utiltestingapi.MakeClusterQueue("cq-2").Obj(),
-				[]string{"--keep-already-running"},
-				kueue.Hold,
-			),
-		)
-
-		ginkgo.DescribeTable("Should not stop a ClusterQueue with --dry-run",
-			func(cq *kueue.ClusterQueue, dryRunStrategy string) {
-				ginkgo.By("Create a ClusterQueue", func() {
-					behavioral.MustCreate(ctx, k8sClient, cq)
-				})
-
+			ginkgo.By("Stop a ClusterQueue and let the admitted workloads finish", func() {
+				cq := utiltestingapi.MakeClusterQueue("cq-2").Obj()
+				behavioral.MustCreate(ctx, k8sClient, cq)
 				ginkgo.DeferCleanup(func() {
 					behavioral.ExpectObjectToBeDeleted(ctx, k8sClient, cq, true)
 				})
+				gomega.Eventually(func(g gomega.Gomega) {
+					g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(cq), cq)).To(gomega.Succeed())
+					g.Expect(ptr.Deref(cq.Spec.StopPolicy, kueue.None)).Should(gomega.Equal(kueue.None))
+				}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
 
-				createdClusterQueue := &kueue.ClusterQueue{}
-				ginkgo.By("Get created ClusterQueue", func() {
-					gomega.Eventually(func(g gomega.Gomega) {
-						g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(cq), createdClusterQueue)).To(gomega.Succeed())
-						g.Expect(ptr.Deref(createdClusterQueue.Spec.StopPolicy, kueue.None)).Should(gomega.Equal(kueue.None))
-					}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
-				})
+				executeKueuectl(cfg, []string{"stop", "clusterqueue", cq.Name, "--keep-already-running"})
+				gomega.Eventually(func(g gomega.Gomega) {
+					g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(cq), cq)).To(gomega.Succeed())
+					g.Expect(ptr.Deref(cq.Spec.StopPolicy, kueue.None)).Should(gomega.Equal(kueue.Hold))
+				}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
+			})
+		})
 
-				ginkgo.By("Stop with --dry-run="+dryRunStrategy, func() {
-					streams, _, output, _ := genericiooptions.NewTestIOStreams()
-					configFlags := CreateConfigFlagsWithRestConfig(cfg, streams)
-					kueuectl := app.NewKueuectlCmd(app.KueuectlOptions{ConfigFlags: configFlags, IOStreams: streams})
+		ginkgo.It("Should not stop a ClusterQueue with --dry-run", func() {
+			cq := utiltestingapi.MakeClusterQueue("cq-dry-run").Obj()
+			behavioral.MustCreate(ctx, k8sClient, cq)
+			ginkgo.DeferCleanup(func() {
+				behavioral.ExpectObjectToBeDeleted(ctx, k8sClient, cq, true)
+			})
+			gomega.Eventually(func(g gomega.Gomega) {
+				g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(cq), cq)).To(gomega.Succeed())
+				g.Expect(ptr.Deref(cq.Spec.StopPolicy, kueue.None)).Should(gomega.Equal(kueue.None))
+			}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
 
-					kueuectl.SetArgs([]string{"stop", "clusterqueue", createdClusterQueue.Name, "--dry-run", dryRunStrategy})
-					err := kueuectl.Execute()
-					gomega.Expect(err).NotTo(gomega.HaveOccurred(), "%s: %s", err, output)
-				})
+			ginkgo.By("Stop with --dry-run=client", func() {
+				executeKueuectl(cfg, []string{"stop", "clusterqueue", cq.Name, "--dry-run", "client"})
+				gomega.Consistently(func(g gomega.Gomega) {
+					g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(cq), cq)).To(gomega.Succeed())
+					g.Expect(ptr.Deref(cq.Spec.StopPolicy, kueue.None)).Should(gomega.Equal(kueue.None))
+				}, behavioral.ConsistentDuration, behavioral.ShortInterval).Should(gomega.Succeed())
+			})
 
-				ginkgo.By("Check that the ClusterQueue is still active", func() {
-					gomega.Consistently(func(g gomega.Gomega) {
-						g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(createdClusterQueue), createdClusterQueue)).To(gomega.Succeed())
-						g.Expect(ptr.Deref(createdClusterQueue.Spec.StopPolicy, kueue.None)).Should(gomega.Equal(kueue.None))
-					}, behavioral.ConsistentDuration, behavioral.ShortInterval).Should(gomega.Succeed())
-				})
-			},
-			ginkgo.Entry("client",
-				utiltestingapi.MakeClusterQueue("cq-dry-run-client").Obj(),
-				"client",
-			),
-			ginkgo.Entry("server",
-				utiltestingapi.MakeClusterQueue("cq-dry-run-server").Obj(),
-				"server",
-			),
-		)
+			ginkgo.By("Stop with --dry-run=server", func() {
+				executeKueuectl(cfg, []string{"stop", "clusterqueue", cq.Name, "--dry-run", "server"})
+				gomega.Consistently(func(g gomega.Gomega) {
+					g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(cq), cq)).To(gomega.Succeed())
+					g.Expect(ptr.Deref(cq.Spec.StopPolicy, kueue.None)).Should(gomega.Equal(kueue.None))
+				}, behavioral.ConsistentDuration, behavioral.ShortInterval).Should(gomega.Succeed())
+			})
+		})
 	})
 })

@@ -33,16 +33,16 @@ func evaluateGreedyAssignment(s *TASFlavorSnapshot, domains []*domain, sliceCoun
 	remainingLeaderCount := leaderCount
 	idx := 0
 	if leaderCount > 0 {
-		sortedWithLeader = s.sortedDomainsWithLeader(domains, false, nil)
+		sortedWithLeader = s.sortedDomains(domains, obligationLeader, false, nil)
 		for ; remainingLeaderCount > 0 && idx < len(sortedWithLeader) && s.domainStateOf(sortedWithLeader[idx]).leaderCount > 0; idx++ {
 			selectedDomainsCount++
 			lastDomainWithLeader = sortedWithLeader[idx]
 			remainingLeaderCount -= s.domainStateOf(sortedWithLeader[idx]).leaderCount
 			remainingSliceCount -= s.domainStateOf(sortedWithLeader[idx]).sliceCount[obligationLeader]
 		}
-		sortedWithoutLeader = s.sortedDomains(sortedWithLeader[idx:], false, nil)
+		sortedWithoutLeader = s.sortedDomains(sortedWithLeader[idx:], obligationNone, false, nil)
 	} else {
-		sortedWithoutLeader = s.sortedDomains(domains, false, nil)
+		sortedWithoutLeader = s.sortedDomains(domains, obligationNone, false, nil)
 	}
 
 	if remainingLeaderCount > 0 {
@@ -82,6 +82,18 @@ func selectOptimalDomainSetToFit(s *TASFlavorSnapshot, domains []*domain, sliceC
 		return nil
 	}
 
+	placements := newPlacementTable(optimalNumberOfDomains, leaderCount, sliceCount*sliceSize)
+	for _, d := range orderDomainsForPlacement(s, domains, leaderCount, prioritizeByEntropy) {
+		domainState := s.domainStateOf(d)
+		// Going from the most domains down adds d at most once to each placement.
+		for i := optimalNumberOfDomains; i > 0; i-- {
+			placements.extend(i, d, domainState)
+		}
+	}
+	return placements.best(optimalNumberOfDomains)
+}
+
+func orderDomainsForPlacement(s *TASFlavorSnapshot, domains []*domain, leaderCount int32, prioritizeByEntropy bool) []*domain {
 	orderedDomains := slices.Clone(domains)
 	if prioritizeByEntropy {
 		slices.SortFunc(orderedDomains, func(a, b *domain) int {
@@ -90,64 +102,67 @@ func selectOptimalDomainSetToFit(s *TASFlavorSnapshot, domains []*domain, sliceC
 	} else {
 		slices.SortFunc(orderedDomains, compareDomainLevelValues)
 	}
+	return orderedDomains
+}
 
-	// domain_placements[i][j][k] stores a list of domains that uses 'i' domains with
-	// ('j' leaders and 'k' workers) left to fit
-	domainPlacements := make([]map[int32]map[int32][]*domain, optimalNumberOfDomains+1)
-	for i := range domainPlacements {
-		domainPlacements[i] = make(map[int32]map[int32][]*domain)
+// placementTable[i][leaders][pods] is the first placement found that uses i domains
+// and leaves the given number of leaders and pods still to fit.
+type placementTable []map[int32]map[int32][]*domain
+
+func newPlacementTable(maxDomains, leaderCount, podCount int32) placementTable {
+	placements := make(placementTable, maxDomains+1)
+	for i := range placements {
+		placements[i] = make(map[int32]map[int32][]*domain)
 	}
-	domainPlacements[0][leaderCount] = map[int32][]*domain{sliceCount * sliceSize: {}}
+	placements[0][leaderCount] = map[int32][]*domain{podCount: {}}
+	return placements
+}
 
-	for _, d := range orderedDomains {
-		domainState := s.domainStateOf(d)
-		for i := optimalNumberOfDomains; i > 0; i-- {
-			for _, beforeLeader := range slices.Sorted(maps.Keys(domainPlacements[i-1])) {
-				for _, beforePods := range slices.Sorted(maps.Keys(domainPlacements[i-1][beforeLeader])) {
-					beforePlacement := domainPlacements[i-1][beforeLeader][beforePods]
-					if beforeLeader <= 0 && beforePods <= 0 {
-						continue
-					}
-					newPlacement := make([]*domain, len(beforePlacement), len(beforePlacement)+1)
-					copy(newPlacement, beforePlacement)
-					newPlacement = append(newPlacement, d)
-					// Case 1: Pick this domain with leader
-					if beforeLeader > 0 && domainState.leaderCount > 0 {
-						afterLeader := beforeLeader - domainState.leaderCount
-						afterPods := beforePods - domainState.podCountWithLeader
-						if domainPlacements[i][afterLeader] == nil {
-							domainPlacements[i][afterLeader] = make(map[int32][]*domain)
-						}
-						if _, alreadyThere := domainPlacements[i][afterLeader][afterPods]; !alreadyThere {
-							domainPlacements[i][afterLeader][afterPods] = newPlacement
-						}
-					}
-					// Case 2: Pick this domain without leader
-					if domainState.sliceCount[obligationNone] > 0 {
-						afterPods := beforePods - domainState.podCount
-						if domainPlacements[i][beforeLeader] == nil {
-							domainPlacements[i][beforeLeader] = make(map[int32][]*domain)
-						}
-						if _, alreadyThere := domainPlacements[i][beforeLeader][afterPods]; !alreadyThere {
-							domainPlacements[i][beforeLeader][afterPods] = newPlacement
-						}
-					}
-				}
+// extend adds d to every placement that uses i-1 domains and still has leaders or
+// pods to fit, both with and without a leader on d when d can take them.
+// Placements are visited in sorted order, so the first one recorded wins ties.
+func (placements placementTable) extend(i int32, d *domain, domainState *domainState) {
+	for _, leaders := range slices.Sorted(maps.Keys(placements[i-1])) {
+		for _, pods := range slices.Sorted(maps.Keys(placements[i-1][leaders])) {
+			if leaders <= 0 && pods <= 0 {
+				continue
+			}
+			before := placements[i-1][leaders][pods]
+			placement := make([]*domain, len(before), len(before)+1)
+			copy(placement, before)
+			placement = append(placement, d)
+			if leaders > 0 && domainState.leaderCount > 0 {
+				placements.addIfAbsent(i, leaders-domainState.leaderCount, pods-domainState.podCount[obligationLeader], placement)
+			}
+			if domainState.sliceCount[obligationNone] > 0 {
+				placements.addIfAbsent(i, leaders, pods-domainState.podCount[obligationNone], placement)
 			}
 		}
 	}
+}
 
-	bestLeaderPlacement := domainPlacements[optimalNumberOfDomains][0]
-	bestSlice := int32(-1 << 31) // minus infinity
-	var bestSlicePlacement []*domain
+func (placements placementTable) addIfAbsent(i, leaders, pods int32, placement []*domain) {
+	if placements[i][leaders] == nil {
+		placements[i][leaders] = make(map[int32][]*domain)
+	}
+	if _, found := placements[i][leaders][pods]; !found {
+		placements[i][leaders][pods] = placement
+	}
+}
 
-	for _, slicesLeft := range slices.Sorted(maps.Keys(bestLeaderPlacement)) {
-		if slicesLeft > bestSlice && slicesLeft <= 0 {
-			bestSlice = slicesLeft
-			bestSlicePlacement = bestLeaderPlacement[slicesLeft]
+// best returns the placement that uses i domains and fits all leaders and pods
+// with the least spare pod capacity.
+func (placements placementTable) best(i int32) []*domain {
+	byPods := placements[i][0]
+	bestPods := int32(math.MinInt32)
+	var bestPlacement []*domain
+	for _, pods := range slices.Sorted(maps.Keys(byPods)) {
+		if pods > bestPods && pods <= 0 {
+			bestPods = pods
+			bestPlacement = byPods[pods]
 		}
 	}
-	return bestSlicePlacement
+	return bestPlacement
 }
 
 func placeSlicesOnDomainsBalanced(s *TASFlavorSnapshot, domains []*domain, sliceCount int32, leaderCount int32, sliceSize int32, threshold int32) ([]*domain, string) {
@@ -158,11 +173,7 @@ func placeSlicesOnDomainsBalanced(s *TASFlavorSnapshot, domains []*domain, slice
 	if sliceCount < int32(len(resultDomains))*threshold {
 		return nil, "TAS Balanced Placement: Not enough slices to meet the threshold"
 	}
-	if leaderCount > 0 {
-		resultDomains = s.sortedDomainsWithLeader(resultDomains, false, nil)
-	} else {
-		resultDomains = s.sortedDomains(resultDomains, false, nil)
-	}
+	resultDomains = s.sortedDomains(resultDomains, leaderObligation(leaderCount > 0), false, nil)
 	extraSlicesLeft := sliceCount - int32(len(resultDomains))*threshold
 	leadersLeft := leaderCount
 	var extraSlicesToTake int32
@@ -180,11 +191,11 @@ func placeSlicesOnDomainsBalanced(s *TASFlavorSnapshot, domains []*domain, slice
 			domainState.leaderCount = 0
 			extraSlicesToTake = 0
 		}
-		domainState.podCount = (threshold + extraSlicesToTake) * sliceSize
+		domainState.podCount[obligationNone] = (threshold + extraSlicesToTake) * sliceSize
 		domainState.sliceCount[obligationNone] = (threshold + extraSlicesToTake)
 		if leaderCount > 0 {
 			domainState.sliceCount[obligationLeader] = domainState.sliceCount[obligationNone]
-			domainState.podCountWithLeader = domainState.podCount - domainState.leaderCount
+			domainState.podCount[obligationLeader] = domainState.podCount[obligationNone] - domainState.leaderCount
 		}
 		extraSlicesLeft -= extraSlicesToTake
 	}
@@ -201,7 +212,7 @@ func (s *TASFlavorSnapshot) calculateDomainsEntropy(domains []*domain) float64 {
 
 	var total int32
 	for _, d := range domains {
-		total += s.domainStateOf(d).podCount
+		total += s.domainStateOf(d).podCount[obligationNone]
 	}
 
 	if total == 0 {
@@ -211,7 +222,7 @@ func (s *TASFlavorSnapshot) calculateDomainsEntropy(domains []*domain) float64 {
 	var entropy float64
 	totalF := float64(total)
 	for _, d := range domains {
-		if podCount := s.domainStateOf(d).podCount; podCount > 0 {
+		if podCount := s.domainStateOf(d).podCount[obligationNone]; podCount > 0 {
 			pI := float64(podCount) / totalF
 			entropy += -pI * math.Log2(pI)
 		}
@@ -221,13 +232,13 @@ func (s *TASFlavorSnapshot) calculateDomainsEntropy(domains []*domain) float64 {
 
 func (s *TASFlavorSnapshot) compareDomainCapacityAndEntropy(a, b *domain, leaderRequired bool) int {
 	aState, bState := s.domainStateOf(a), s.domainStateOf(b)
-	aCapacity, bCapacity := aState.sliceCount[obligationNone], bState.sliceCount[obligationNone]
 	if leaderRequired {
 		if r := bState.leaderCount - aState.leaderCount; r != 0 {
 			return int(r)
 		}
-		aCapacity, bCapacity = aState.sliceCount[obligationLeader], bState.sliceCount[obligationLeader]
 	}
+	obligation := leaderObligation(leaderRequired)
+	aCapacity, bCapacity := aState.sliceCount[obligation], bState.sliceCount[obligation]
 	if r := bCapacity - aCapacity; r != 0 {
 		return int(r)
 	}
@@ -344,7 +355,7 @@ func (s *TASFlavorSnapshot) clearState(d *domain) {
 
 func (s *TASFlavorSnapshot) clearLeaderCapacity(d *domain) {
 	domainState := s.domainStateOf(d)
-	domainState.podCountWithLeader = 0
+	domainState.podCount[obligationLeader] = 0
 	domainState.sliceCount[obligationLeader] = 0
 	domainState.leaderCount = 0
 	for _, child := range d.children {
