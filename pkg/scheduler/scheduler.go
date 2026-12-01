@@ -338,10 +338,11 @@ func (e *entry) recordAssignment(r assignmentResult) {
 	e.retryAt = cmputil.EarliestTime(e.retryAt, r.retryAt)
 	e.inadmissibleMsg = appendBlockingLimitMessage(e.assignment.Message(), r.blockingLimit)
 	if r.preemptionError != nil {
+		diagnostic := fmt.Sprintf("configurable preemption initialization failed: %v. Contact your cluster administrator", r.preemptionError)
 		if e.inadmissibleMsg != "" {
-			e.inadmissibleMsg += "; "
+			diagnostic += "; " + e.inadmissibleMsg
 		}
-		e.inadmissibleMsg += fmt.Sprintf("configurable preemption initialization failed: %v. Contact your cluster administrator", r.preemptionError)
+		e.inadmissibleMsg = diagnostic
 	}
 	e.FlavorScanState = &e.assignment.FlavorScanState
 }
@@ -1561,7 +1562,7 @@ func (s *Scheduler) requeueAndUpdate(ctx context.Context, e entry) {
 	if s.queues.QueueSecondPassIfNeeded(ctx, e.Obj, e.SecondPassIteration) {
 		log.V(3).
 			Info("Workload re-queued for second pass", "workload", klog.KObj(e.Obj), "clusterQueue", klog.KRef("", string(e.ClusterQueue)), "localQueue", klog.KRef(e.Obj.Namespace, string(e.Obj.Spec.QueueName)), "requeueReason", e.requeueReason, "status", e.status)
-		s.recorder.Eventf(e.Obj, nil, corev1.EventTypeWarning, "SecondPassFailed", "SecondPassFailed", api.TruncateEventMessage(e.inadmissibleMsg))
+		s.recorder.Eventf(e.Obj, nil, corev1.EventTypeWarning, "SecondPassFailed", "SecondPassFailed", "%s", api.TruncateEventMessage(e.inadmissibleMsg))
 		return
 	}
 
@@ -1596,7 +1597,7 @@ func (s *Scheduler) requeueAndUpdate(ctx context.Context, e entry) {
 			}
 			log.Error(err, "Could not update Workload status")
 		}
-		s.recorder.Eventf(e.Obj, nil, corev1.EventTypeWarning, condReason, condReason, api.TruncateEventMessage(e.inadmissibleMsg))
+		s.recorder.Eventf(e.Obj, nil, corev1.EventTypeWarning, condReason, condReason, "%s", api.TruncateEventMessage(e.inadmissibleMsg))
 	}
 }
 
