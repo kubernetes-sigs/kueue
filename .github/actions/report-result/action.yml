@@ -81,20 +81,24 @@ runs:
           exit 1
         fi
 
-        # Fetch the issue body
-        ISSUE_BODY=$(gh issue view "$ISSUE_NUMBER" --repo "${GITHUB_REPOSITORY}" --json body --jq '.body')
+        # Keep the issue body in files: it can exceed the 128 KiB limit for a
+        # single environment variable or command-line argument.
+        ISSUE_BODY_FILE="$(mktemp)"
+        NEW_BODY_FILE="$(mktemp)"
+        trap 'rm -f "$ISSUE_BODY_FILE" "$NEW_BODY_FILE"' EXIT
 
-        export ISSUE_BODY
-        
+        # Fetch the issue body
+        gh issue view "$ISSUE_NUMBER" --repo "${GITHUB_REPOSITORY}" --json body --jq '.body' > "$ISSUE_BODY_FILE"
+
         # Run python script to build the new issue body
         SCRIPT_PATH="${{ github.workspace }}/.automation/hack/releasing/log_to_issue.py"
         if [ ! -f "$SCRIPT_PATH" ]; then
           SCRIPT_PATH="${{ github.workspace }}/hack/releasing/log_to_issue.py"
         fi
-        python3 "$SCRIPT_PATH" > new_body.md
+        python3 "$SCRIPT_PATH" < "$ISSUE_BODY_FILE" > "$NEW_BODY_FILE"
 
         # Update the issue body
-        gh issue edit "$ISSUE_NUMBER" --repo "${GITHUB_REPOSITORY}" --body-file new_body.md
+        gh issue edit "$ISSUE_NUMBER" --repo "${GITHUB_REPOSITORY}" --body-file "$NEW_BODY_FILE"
 
         if [ "$INPUT_CLEANUP" = "false" ] && [ "$INPUT_KEEP_HISTORY" = "true" ] && [ -n "$INPUT_MESSAGE" ]; then
           gh issue comment "$ISSUE_NUMBER" --body "$INPUT_MESSAGE"

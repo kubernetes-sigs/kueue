@@ -24,6 +24,7 @@ import (
 	kftrainerapi "github.com/kubeflow/trainer/v2/pkg/apis/trainer/v1alpha1"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/util/validation/field"
 	"k8s.io/component-base/featuregate"
 	"sigs.k8s.io/controller-runtime/pkg/webhook/admission"
@@ -209,12 +210,25 @@ func TestDefault(t *testing.T) {
 		trainJob                     *kftrainerapi.TrainJob
 		defaultQueue                 *kueue.LocalQueue
 		manageJobsWithoutQueueName   bool
+		managedJobsNamespaceSelector labels.Selector
 		withMultiKueueAdmissionCheck bool
 		withDefaultLocalQueue        bool
 		featureGates                 map[featuregate.Feature]bool
 		wantTrainJob                 *kftrainerapi.TrainJob
 		wantErr                      error
 	}{
+		"should suspend a TrainJob with a queue label in a managed namespace": {
+			trainJob:                     testTrainJob.Clone().Queue(testLocalQueue.Name).Obj(),
+			managedJobsNamespaceSelector: labels.SelectorFromSet(map[string]string{corev1.LabelMetadataName: testNamespace.Name}),
+			wantTrainJob: testExpectedTrainJob.Clone().Queue(testLocalQueue.Name).
+				Suspend(true).
+				Obj(),
+		},
+		"shouldn't suspend a TrainJob with a queue label in an unmanaged namespace": {
+			trainJob:                     testTrainJob.Clone().Queue(testLocalQueue.Name).Obj(),
+			managedJobsNamespaceSelector: labels.SelectorFromSet(map[string]string{corev1.LabelMetadataName: "other"}),
+			wantTrainJob:                 testExpectedTrainJob.Clone().Queue(testLocalQueue.Name).Obj(),
+		},
 		"should suspend a TrainJob with a queue label": {
 			trainJob: testTrainJob.Clone().Queue(testLocalQueue.Name).Obj(),
 			wantTrainJob: testExpectedTrainJob.Clone().Queue(testLocalQueue.Name).
@@ -262,7 +276,6 @@ func TestDefault(t *testing.T) {
 				Suspend(true).
 				ManagedBy(kueue.MultiKueueControllerName).
 				Obj(),
-			featureGates:                 map[featuregate.Feature]bool{features.AdmissionGatedBy: true},
 			withMultiKueueAdmissionCheck: true,
 		},
 		"should not set managedBy to multiKueue if already specified by the user": {
@@ -271,7 +284,6 @@ func TestDefault(t *testing.T) {
 				Suspend(true).
 				ManagedBy("user").
 				Obj(),
-			featureGates:                 map[featuregate.Feature]bool{features.AdmissionGatedBy: true},
 			withMultiKueueAdmissionCheck: true,
 		},
 		"should not set managedBy to multiKueue if the selected clusterQueue doesn't have the corresponding admissionCheck": {
@@ -279,7 +291,6 @@ func TestDefault(t *testing.T) {
 			wantTrainJob: testExpectedTrainJob.Clone().Queue(testLocalQueue.Name).
 				Suspend(true).
 				Obj(),
-			featureGates:                 map[featuregate.Feature]bool{features.AdmissionGatedBy: true},
 			withMultiKueueAdmissionCheck: false,
 		},
 	}
@@ -311,6 +322,9 @@ func TestDefault(t *testing.T) {
 			if err := queueManager.AddLocalQueue(ctx, testLocalQueue.Obj()); err != nil {
 				t.Fatalf("Inserting queue %s/%s in manager: %v", testLocalQueue.Namespace, testLocalQueue.Name, err)
 			}
+			if err := cqCache.AddLocalQueue(testLocalQueue.Obj()); err != nil {
+				t.Fatalf("Inserting queue %s/%s in cache: %v", testLocalQueue.Namespace, testLocalQueue.Name, err)
+			}
 
 			if tc.withDefaultLocalQueue {
 				if err := queueManager.AddLocalQueue(ctx, utiltestingapi.MakeLocalQueue("default", testNamespace.Name).
@@ -320,10 +334,11 @@ func TestDefault(t *testing.T) {
 			}
 
 			webhook := &TrainJobWebhook{
-				client:                     kClient,
-				manageJobsWithoutQueueName: tc.manageJobsWithoutQueueName,
-				queues:                     queueManager,
-				cache:                      cqCache,
+				client:                       kClient,
+				manageJobsWithoutQueueName:   tc.manageJobsWithoutQueueName,
+				managedJobsNamespaceSelector: tc.managedJobsNamespaceSelector,
+				queues:                       queueManager,
+				cache:                        cqCache,
 			}
 
 			err := webhook.Default(ctx, tc.trainJob)

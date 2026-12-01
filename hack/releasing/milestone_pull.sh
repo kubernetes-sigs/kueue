@@ -202,7 +202,7 @@ function update_release_issue() {
     return 0
   fi
 
-  gh issue edit "${RELEASE_ISSUE_NUMBER}" --body "${new_body}" --repo="$1" || {
+  printf '%s' "${new_body}" | gh issue edit "${RELEASE_ISSUE_NUMBER}" --body-file - --repo="$1" || {
     echo "!!! Failed to edit release issue \"${RELEASE_ISSUE_NAME}\": gh issue edit command failed."
   }
 }

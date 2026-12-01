@@ -52,6 +52,7 @@ import (
 	"sigs.k8s.io/kueue/pkg/resources"
 	utilclient "sigs.k8s.io/kueue/pkg/util/client"
 	"sigs.k8s.io/kueue/pkg/util/expectations"
+	utillogging "sigs.k8s.io/kueue/pkg/util/logging"
 	utilmaps "sigs.k8s.io/kueue/pkg/util/maps"
 	"sigs.k8s.io/kueue/pkg/util/parallelize"
 	utilpod "sigs.k8s.io/kueue/pkg/util/pod"
@@ -60,7 +61,6 @@ import (
 	utiltasranks "sigs.k8s.io/kueue/pkg/util/tas/ranks"
 	"sigs.k8s.io/kueue/pkg/workload"
 	workloadevict "sigs.k8s.io/kueue/pkg/workload/evict"
-	workloadfinish "sigs.k8s.io/kueue/pkg/workload/finish"
 	"sigs.k8s.io/kueue/pkg/workload/patching"
 	"sigs.k8s.io/kueue/pkg/workloadslicing"
 )
@@ -189,8 +189,8 @@ func (r *elasticJobUngater) Reconcile(ctx context.Context, req reconcile.Request
 		})
 		if e != nil {
 			r.expectationsStore.ObservedUID(log, sliceKey, pod.UID)
-			log.Error(e, "Failed to ungate elastic pod", "pod", klog.KObj(pod))
-			errs[i] = fmt.Errorf("ungating elastic pod %s: %w", klog.KObj(pod), e)
+			e = fmt.Errorf("ungating elastic pod %s: %w", klog.KObj(pod), e)
+			errs[i] = utillogging.ErrorWithValues(e, "pod", klog.KObj(pod))
 			return nil
 		}
 		if !ungated {
@@ -464,7 +464,7 @@ func (r *elasticJobUngater) Update(e event.TypedUpdateEvent[*kueue.Workload]) bo
 
 func shouldUngate(wl *kueue.Workload) bool {
 	return workloadslicing.IsElasticWorkload(wl) &&
-		!workloadfinish.IsFinished(wl) &&
+		!workload.IsFinished(wl) &&
 		workload.IsAdmitted(wl)
 }
 

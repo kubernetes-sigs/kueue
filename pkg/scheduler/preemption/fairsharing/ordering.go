@@ -151,16 +151,11 @@ func (t *TargetClusterQueueOrdering) iterCohorts(cohorts iter.Seq[*schdcache.Coh
 			return
 		}
 
-		done := t.prunedCohorts.Has
-		next := t.nextTarget
-		if atLCA {
-			done = t.exhaustedLCAs.Has
-			next = t.nextTargetAtLCA
-		}
 		for cohort := range cohorts {
-			// we stop once we have marked the cohort as pruned.
-			for !done(cohort) {
-				targetCq := next(cohort)
+			// we stop once we have marked the cohort as pruned, or as
+			// exhausted when iterating at a LeastCommonAncestor.
+			for (atLCA && !t.exhaustedLCAs.Has(cohort)) || (!atLCA && !t.prunedCohorts.Has(cohort)) {
+				targetCq := t.nextTarget(cohort, atLCA)
 
 				// an iteration which just pruned some node(s).
 				if targetCq == nil {
@@ -171,123 +166,6 @@ func (t *TargetClusterQueueOrdering) iterCohorts(cohorts iter.Seq[*schdcache.Coh
 				}
 			}
 		}
-	}
-}
-
-// nextTargetAtLCA is nextTarget restricted to the children of lca which
-// are not on the path to the preemptor ClusterQueue. Below lca it
-// delegates to nextTarget, as those subtrees can't contain the
-// preemptor. Once all of those children are pruned, lca is marked as
-// exhausted, but not pruned, as it may still hold targets for other
-// LeastCommonAncestors.
-func (t *TargetClusterQueueOrdering) nextTargetAtLCA(lca *schdcache.CohortSnapshot) *TargetClusterQueue {
-	highestCq, highestCqDrs := t.highestChildCq(lca, func(cq *schdcache.ClusterQueueSnapshot) bool {
-		return cq == t.preemptorCq
-	}, func(cq *schdcache.ClusterQueueSnapshot, drs schdcache.DRS) bool {
-		return !t.isBorrowing(drs) || !t.hasWorkload(cq)
-	})
-	highestCohort, highestCohortDrs := t.highestChildCohort(lca, func(cohort *schdcache.CohortSnapshot) bool {
-		return t.onPathFromRootToPreemptorCQ(cohort)
-	})
-	if highestCohort == nil && highestCq == nil {
-		t.exhaustedLCAs.Insert(lca)
-		return nil
-	}
-	return t.selectTarget(highestCohort, highestCohortDrs, highestCq, highestCqDrs)
-}
-
-// highestChildCq returns the child ClusterQueue of cohort with the
-// highest DominantResourceShare, breaking ties with the candidates
-// ordering. Children for which skip returns true are ignored, and the
-// ones for which prune returns true are pruned.
-func (t *TargetClusterQueueOrdering) highestChildCq(
-	cohort *schdcache.CohortSnapshot,
-	skip func(*schdcache.ClusterQueueSnapshot) bool,
-	prune func(*schdcache.ClusterQueueSnapshot, schdcache.DRS) bool,
-) (*schdcache.ClusterQueueSnapshot, schdcache.DRS) {
-	var highestCq *schdcache.ClusterQueueSnapshot
-	highestCqDrs := schdcache.NegativeDRS()
-	for _, cq := range cohort.ChildCQs() {
-		if t.prunedClusterQueues.Has(cq) || skip(cq) {
-			continue
-		}
-		drs := cq.DominantResourceShare()
-		switch {
-		case prune(cq, drs):
-			t.prunedClusterQueues.Insert(cq)
-			if logV := t.log.V(6); logV.Enabled() {
-				logV.Info("Pruning ClusterQueue during Target ordering", "clusterQueue", klog.KRef("", string(cq.GetName())), "drs", drs)
-			}
-		case schdcache.CompareDRS(drs, highestCqDrs) == 0:
-			newCandWl := t.clusterQueueToTarget[cq.GetName()][0]
-			currentCandWl := t.clusterQueueToTarget[highestCq.GetName()][0]
-			if policy.CandidatesOrdering(t.log, false, newCandWl, currentCandWl, t.preemptorCq.Name, t.clock.Now()) < 0 {
-				highestCq = cq
-			}
-		case schdcache.CompareDRS(drs, highestCqDrs) == 1:
-			highestCqDrs = drs
-			highestCq = cq
-		}
-	}
-	return highestCq, highestCqDrs
-}
-
-// highestChildCohort returns the child Cohort of cohort with the highest
-// DominantResourceShare. Children for which skip returns true are
-// ignored; a child which isn't borrowing is pruned, unless it is on the
-// path to the preemptor ClusterQueue.
-func (t *TargetClusterQueueOrdering) highestChildCohort(
-	cohort *schdcache.CohortSnapshot,
-	skip func(*schdcache.CohortSnapshot) bool,
-) (*schdcache.CohortSnapshot, schdcache.DRS) {
-	var highestCohort *schdcache.CohortSnapshot
-	highestCohortDrs := schdcache.NegativeDRS()
-	for _, child := range cohort.ChildCohorts() {
-		if t.prunedCohorts.Has(child) || skip(child) {
-			continue
-		}
-		drs := child.DominantResourceShare()
-		// we prune a Cohort when it is no longer borrowing.
-		// Even when not borrowing, we can't prune a
-		// Cohort on path from preemptor ClusterQueue to
-		// root, as there may be imbalance within some
-		// subtree, or a possible preemption within Preemptor
-		// CQ itself.  We will only prune such a Cohort if all
-		// of its children have been pruned.
-		if !t.isBorrowing(drs) && !t.onPathFromRootToPreemptorCQ(child) {
-			t.prunedCohorts.Insert(child)
-			if logV := t.log.V(6); logV.Enabled() {
-				logV.Info("Pruning Cohort during Target ordering", "cohort", klog.KRef("", string(child.GetName())), "drs", drs)
-			}
-		} else if schdcache.CompareDRS(drs, highestCohortDrs) >= 0 {
-			highestCohortDrs = drs
-			highestCohort = child
-		}
-	}
-	return highestCohort, highestCohortDrs
-}
-
-// selectTarget descends into highestCohort, or returns highestCq, whichever
-// has the higher DominantResourceShare. At least one of them is set.
-func (t *TargetClusterQueueOrdering) selectTarget(
-	highestCohort *schdcache.CohortSnapshot, highestCohortDrs schdcache.DRS,
-	highestCq *schdcache.ClusterQueueSnapshot, highestCqDrs schdcache.DRS,
-) *TargetClusterQueue {
-	// we use >= because, as a tiebreak, choosing the Cohort seems
-	// slightly more fair, as we can choose the most unfair node
-	// within that Cohort.
-	if schdcache.CompareDRS(highestCohortDrs, highestCqDrs) >= 0 {
-		if logV := t.log.V(6); logV.Enabled() {
-			logV.Info("Selected Cohort with highest DRS", "cohort", klog.KRef("", string(highestCohort.GetName())), "drs", highestCohortDrs)
-		}
-		return t.nextTarget(highestCohort)
-	}
-	if logV := t.log.V(6); logV.Enabled() {
-		logV.Info("Selected ClusterQueue with highest DRS", "clusterQueue", klog.KRef("", string(highestCq.GetName())), "drs", highestCqDrs)
-	}
-	return &TargetClusterQueue{
-		ordering: t,
-		targetCq: highestCq,
 	}
 }
 
@@ -358,27 +236,141 @@ func (t *TargetClusterQueueOrdering) isBorrowing(drs schdcache.DRS) bool {
 }
 
 // nextTarget is a recursive algorithm for finding the next
-// TargetClusterQueue.  It finds the child with the highest DRS,
-// returning it if it is a ClusterQueue, or entering the recursive
-// call if it is a Cohort.  The return of nil doesn't mean that there
-// are no more candidate ClusterQueues; an iteration may have only
-// pruned nodes from the tree.
-func (t *TargetClusterQueueOrdering) nextTarget(cohort *schdcache.CohortSnapshot) *TargetClusterQueue {
-	// we can't prune the preemptor ClusterQueue itself,
-	// until it runs out of candidates.
-	highestCq, highestCqDrs := t.highestChildCq(cohort, func(*schdcache.ClusterQueueSnapshot) bool { return false }, func(cq *schdcache.ClusterQueueSnapshot, drs schdcache.DRS) bool {
-		return (!t.isBorrowing(drs) && cq != t.preemptorCq) || !t.hasWorkload(cq)
-	})
-	highestCohort, highestCohortDrs := t.highestChildCohort(cohort, func(*schdcache.CohortSnapshot) bool { return false })
+// TargetClusterQueue.  It collects the children with the highest DRS
+// and returns the target whose next candidate workload comes first in
+// the candidates ordering, entering each such Cohort to find its
+// target, so that the choice doesn't depend on map iteration order and
+// respects priority.  The return of nil doesn't mean that there are no
+// more candidate ClusterQueues; an iteration may have only pruned nodes
+// from the tree.
+//
+// With atLCA set, parent is the LeastCommonAncestor of the preemptor and
+// the targets: its children on the path to the preemptor, and the
+// preemptor ClusterQueue itself, are skipped. Once the other children are
+// pruned, parent is marked as exhausted, but not pruned, as it may still
+// hold targets for other LeastCommonAncestors.
+func (t *TargetClusterQueueOrdering) nextTarget(parent *schdcache.CohortSnapshot, atLCA bool) *TargetClusterQueue {
+	var highestCqs []*schdcache.ClusterQueueSnapshot
+	var highestCohorts []*schdcache.CohortSnapshot
+	highestDrs := schdcache.NegativeDRS()
+	keepHighest := func(drs schdcache.DRS) bool {
+		cmp := schdcache.CompareDRS(drs, highestDrs)
+		if cmp > 0 {
+			highestDrs = drs
+			highestCqs = highestCqs[:0]
+			highestCohorts = highestCohorts[:0]
+		}
+		return cmp >= 0
+	}
+
+	for _, cq := range parent.ChildCQs() {
+		if t.prunedClusterQueues.Has(cq) || (atLCA && cq == t.preemptorCq) {
+			continue
+		}
+
+		drs := cq.DominantResourceShare()
+		// we can't prune the preemptor ClusterQueue itself,
+		// until it runs out of candidates.
+		if (!t.isBorrowing(drs) && cq != t.preemptorCq) || !t.hasWorkload(cq) {
+			t.prunedClusterQueues.Insert(cq)
+			if logV := t.log.V(6); logV.Enabled() {
+				logV.Info("Pruning ClusterQueue during Target ordering", "clusterQueue", klog.KRef("", string(cq.GetName())), "drs", drs)
+			}
+		} else if keepHighest(drs) {
+			highestCqs = append(highestCqs, cq)
+		}
+	}
+
+	for _, cohort := range parent.ChildCohorts() {
+		if t.prunedCohorts.Has(cohort) || (atLCA && t.onPathFromRootToPreemptorCQ(cohort)) {
+			continue
+		}
+
+		drs := cohort.DominantResourceShare()
+
+		// we prune a Cohort when it is no longer borrowing.
+		// Even when not borrowing, we can't prune a
+		// Cohort on path from preemptor ClusterQueue to
+		// root, as there may be imbalance within some
+		// subtree, or a possible preemption within Preemptor
+		// CQ itself.  We will only prune such a Cohort if all
+		// of its children have been pruned.
+		if !t.isBorrowing(drs) && !t.onPathFromRootToPreemptorCQ(cohort) {
+			t.prunedCohorts.Insert(cohort)
+			if logV := t.log.V(6); logV.Enabled() {
+				logV.Info("Pruning Cohort during Target ordering", "cohort", klog.KRef("", string(cohort.GetName())), "drs", drs)
+			}
+		} else if keepHighest(drs) {
+			highestCohorts = append(highestCohorts, cohort)
+		}
+	}
 
 	// None of the children are valid candidates (i.e. all
 	// children pruned), so this Cohort is pruned.
-	if highestCohort == nil && highestCq == nil {
-		t.prunedCohorts.Insert(cohort)
+	if len(highestCqs) == 0 && len(highestCohorts) == 0 {
+		if atLCA {
+			t.exhaustedLCAs.Insert(parent)
+			return nil
+		}
+		t.prunedCohorts.Insert(parent)
 		if logV := t.log.V(6); logV.Enabled() {
-			logV.Info("Pruning Cohort during Target ordering as all children are pruned", "cohort", klog.KRef("", string(cohort.GetName())))
+			logV.Info("Pruning Cohort during Target ordering as all children are pruned", "cohort", klog.KRef("", string(parent.GetName())))
 		}
 		return nil
 	}
-	return t.selectTarget(highestCohort, highestCohortDrs, highestCq, highestCqDrs)
+
+	highestCq := t.bestTargetOf(highestCqs, highestCohorts)
+	if highestCq == nil {
+		// The highest-DRS Cohorts got pruned. A lower-DRS child may
+		// still have a target.
+		return nil
+	}
+	if logV := t.log.V(6); logV.Enabled() {
+		logV.Info("Selected ClusterQueue during Target ordering",
+			"cohort", klog.KRef("", string(parent.GetName())),
+			"clusterQueue", klog.KRef("", string(highestCq.GetName())), "childDRS", highestDrs)
+	}
+	return &TargetClusterQueue{ordering: t, targetCq: highestCq}
+}
+
+// bestTargetOf finds the next target in each of the Cohorts and
+// returns, among these targets and the ClusterQueues, the one whose
+// next candidate workload comes first in the candidates ordering.  A
+// Cohort wins a tie with a ClusterQueue.  It returns nil when there
+// are no ClusterQueues and all of the Cohorts got pruned instead.
+func (t *TargetClusterQueueOrdering) bestTargetOf(
+	cqs []*schdcache.ClusterQueueSnapshot,
+	cohorts []*schdcache.CohortSnapshot,
+) *schdcache.ClusterQueueSnapshot {
+	var highestCq *schdcache.ClusterQueueSnapshot
+	var currentCandWl *workload.Info
+	now := t.clock.Now()
+	consider := func(cq *schdcache.ClusterQueueSnapshot) {
+		newCandWl := t.clusterQueueToTarget[cq.GetName()][0]
+		if currentCandWl == nil ||
+			policy.CandidatesOrdering(t.log, false, newCandWl, currentCandWl, t.preemptorCq.Name, now) < 0 {
+			highestCq, currentCandWl = cq, newCandWl
+		}
+	}
+
+	for _, cohort := range cohorts {
+		if target := t.nextTargetWithin(cohort); target != nil {
+			consider(target.targetCq)
+		}
+	}
+	for _, cq := range cqs {
+		consider(cq)
+	}
+	return highestCq
+}
+
+// nextTargetWithin returns the next target in the subtree of the
+// Cohort, or nil if the Cohort got pruned.
+func (t *TargetClusterQueueOrdering) nextTargetWithin(cohort *schdcache.CohortSnapshot) *TargetClusterQueue {
+	for !t.prunedCohorts.Has(cohort) {
+		if target := t.nextTarget(cohort, false); target != nil {
+			return target
+		}
+	}
+	return nil
 }

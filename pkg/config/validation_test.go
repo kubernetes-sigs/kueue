@@ -1503,8 +1503,25 @@ func TestValidate(t *testing.T) {
 					PreemptionStrategies: []configapi.PreemptionStrategy{configapi.ReclaimOnly},
 				},
 			},
+			featureGates: map[featuregate.Feature]bool{features.FairSharingReclaimOnly: true},
+		},
+		"ReclaimOnly preemption strategy with FairSharingReclaimOnly disabled": {
+			cfg: &configapi.Configuration{
+				Integrations: defaultIntegrations,
+				FairSharing: &configapi.FairSharing{
+					PreemptionStrategies: []configapi.PreemptionStrategy{configapi.ReclaimOnly},
+				},
+			},
+			featureGates: map[featuregate.Feature]bool{features.FairSharingReclaimOnly: false},
+			wantErr: field.ErrorList{
+				&field.Error{
+					Type:  field.ErrorTypeForbidden,
+					Field: "fairSharing.preemptionStrategies",
+				},
+			},
 		},
 		"ReclaimOnly combined with another preemption strategy": {
+			featureGates: map[featuregate.Feature]bool{features.FairSharingReclaimOnly: true},
 			cfg: &configapi.Configuration{
 				Integrations: defaultIntegrations,
 				FairSharing: &configapi.FairSharing{
@@ -2002,7 +2019,6 @@ func TestValidate(t *testing.T) {
 			},
 		},
 		"valid counter source on deviceClassMapping": {
-			featureGates: map[featuregate.Feature]bool{features.KueueDRAIntegrationPartitionableDevices: true},
 			cfg: &configapi.Configuration{
 				Integrations: defaultIntegrations,
 				Resources: &configapi.Resources{
@@ -2025,7 +2041,6 @@ func TestValidate(t *testing.T) {
 			},
 		},
 		"multi-counter: same DeviceClass with different counter names allowed": {
-			featureGates: map[featuregate.Feature]bool{features.KueueDRAIntegrationPartitionableDevices: true},
 			cfg: &configapi.Configuration{
 				Integrations: defaultIntegrations,
 				Resources: &configapi.Resources{
@@ -2061,7 +2076,6 @@ func TestValidate(t *testing.T) {
 			},
 		},
 		"multi-counter: same DeviceClass with same counter name rejected": {
-			featureGates: map[featuregate.Feature]bool{features.KueueDRAIntegrationPartitionableDevices: true},
 			cfg: &configapi.Configuration{
 				Integrations: defaultIntegrations,
 				Resources: &configapi.Resources{
@@ -2181,7 +2195,7 @@ func TestValidate(t *testing.T) {
 			},
 		},
 		"same DeviceClass in a counter and a capacity mapping rejected": {
-			featureGates: map[featuregate.Feature]bool{features.KueueDRAIntegrationPartitionableDevices: true, features.KueueDRAIntegrationConsumableCapacity: true},
+			featureGates: map[featuregate.Feature]bool{features.KueueDRAIntegrationConsumableCapacity: true},
 			cfg: &configapi.Configuration{
 				Integrations: defaultIntegrations,
 				Resources: &configapi.Resources{
@@ -2275,7 +2289,6 @@ func TestValidate(t *testing.T) {
 			},
 		},
 		"device class mapping named pods rejected when DRA is enabled": {
-			featureGates: map[featuregate.Feature]bool{features.KueueDRAIntegration: true},
 			cfg: &configapi.Configuration{
 				Integrations: defaultIntegrations,
 				Resources: &configapi.Resources{
@@ -2403,10 +2416,7 @@ func TestValidate(t *testing.T) {
 		// The escape hatch: a configuration every released version accepted, loaded
 		// by a manager told not to refuse it.
 		"every position naming pods is accepted while the gate is off": {
-			featureGates: map[featuregate.Feature]bool{
-				features.ReservedResourceNameValidation: false,
-				features.KueueDRAIntegration:            true,
-			},
+			featureGates: map[featuregate.Feature]bool{features.ReservedResourceNameValidation: false},
 			cfg: &configapi.Configuration{
 				Integrations: defaultIntegrations,
 				Resources: &configapi.Resources{
@@ -2488,7 +2498,6 @@ func TestValidate(t *testing.T) {
 			},
 		},
 		"multi-counter: whole-device and counter for same DeviceClass rejected": {
-			featureGates: map[featuregate.Feature]bool{features.KueueDRAIntegrationPartitionableDevices: true},
 			cfg: &configapi.Configuration{
 				Integrations: defaultIntegrations,
 				Resources: &configapi.Resources{
@@ -2521,7 +2530,6 @@ func TestValidate(t *testing.T) {
 			},
 		},
 		"multi-counter: counter then whole-device for same DeviceClass rejected": {
-			featureGates: map[featuregate.Feature]bool{features.KueueDRAIntegrationPartitionableDevices: true},
 			cfg: &configapi.Configuration{
 				Integrations: defaultIntegrations,
 				Resources: &configapi.Resources{
@@ -2583,7 +2591,6 @@ func TestValidate(t *testing.T) {
 			},
 		},
 		"sources: missing driver": {
-			featureGates: map[featuregate.Feature]bool{features.KueueDRAIntegrationPartitionableDevices: true},
 			cfg: &configapi.Configuration{
 				Integrations: defaultIntegrations,
 				Resources: &configapi.Resources{
@@ -2612,7 +2619,6 @@ func TestValidate(t *testing.T) {
 			},
 		},
 		"sources: missing name": {
-			featureGates: map[featuregate.Feature]bool{features.KueueDRAIntegrationPartitionableDevices: true},
 			cfg: &configapi.Configuration{
 				Integrations: defaultIntegrations,
 				Resources: &configapi.Resources{
@@ -2641,7 +2647,6 @@ func TestValidate(t *testing.T) {
 			},
 		},
 		"sources: invalid counter name format": {
-			featureGates: map[featuregate.Feature]bool{features.KueueDRAIntegrationPartitionableDevices: true},
 			cfg: &configapi.Configuration{
 				Integrations: defaultIntegrations,
 				Resources: &configapi.Resources{
@@ -2670,7 +2675,6 @@ func TestValidate(t *testing.T) {
 			},
 		},
 		"sources: invalid driver name format": {
-			featureGates: map[featuregate.Feature]bool{features.KueueDRAIntegrationPartitionableDevices: true},
 			cfg: &configapi.Configuration{
 				Integrations: defaultIntegrations,
 				Resources: &configapi.Resources{
@@ -2699,7 +2703,6 @@ func TestValidate(t *testing.T) {
 			},
 		},
 		"sources: driver name exceeds max length": {
-			featureGates: map[featuregate.Feature]bool{features.KueueDRAIntegrationPartitionableDevices: true},
 			cfg: &configapi.Configuration{
 				Integrations: defaultIntegrations,
 				Resources: &configapi.Resources{
@@ -2728,7 +2731,6 @@ func TestValidate(t *testing.T) {
 			},
 		},
 		"sources: missing deviceSelector": {
-			featureGates: map[featuregate.Feature]bool{features.KueueDRAIntegrationPartitionableDevices: true},
 			cfg: &configapi.Configuration{
 				Integrations: defaultIntegrations,
 				Resources: &configapi.Resources{
@@ -2754,7 +2756,6 @@ func TestValidate(t *testing.T) {
 			},
 		},
 		"sources: multiple counter entries valid": {
-			featureGates: map[featuregate.Feature]bool{features.KueueDRAIntegrationPartitionableDevices: true},
 			cfg: &configapi.Configuration{
 				Integrations: defaultIntegrations,
 				Resources: &configapi.Resources{
@@ -2784,7 +2785,6 @@ func TestValidate(t *testing.T) {
 			},
 		},
 		"sources: duplicate counter driver and name rejected": {
-			featureGates: map[featuregate.Feature]bool{features.KueueDRAIntegrationPartitionableDevices: true},
 			cfg: &configapi.Configuration{
 				Integrations: defaultIntegrations,
 				Resources: &configapi.Resources{
@@ -2820,7 +2820,6 @@ func TestValidate(t *testing.T) {
 			},
 		},
 		"multi-counter: same DeviceClass with same counter name in a later source rejected": {
-			featureGates: map[featuregate.Feature]bool{features.KueueDRAIntegrationPartitionableDevices: true},
 			cfg: &configapi.Configuration{
 				Integrations: defaultIntegrations,
 				Resources: &configapi.Resources{
@@ -2870,7 +2869,6 @@ func TestValidate(t *testing.T) {
 			},
 		},
 		"multi-counter: same DeviceClass rejects a counter name that an earlier accepted mapping added": {
-			featureGates: map[featuregate.Feature]bool{features.KueueDRAIntegrationPartitionableDevices: true},
 			cfg: &configapi.Configuration{
 				Integrations: defaultIntegrations,
 				Resources: &configapi.Resources{
@@ -3096,10 +3094,7 @@ func TestValidate(t *testing.T) {
 			},
 		},
 		"counter and capacity mixing rejected": {
-			featureGates: map[featuregate.Feature]bool{
-				features.KueueDRAIntegrationPartitionableDevices: true,
-				features.KueueDRAIntegrationConsumableCapacity:   true,
-			},
+			featureGates: map[featuregate.Feature]bool{features.KueueDRAIntegrationConsumableCapacity: true},
 			cfg: &configapi.Configuration{
 				Integrations: defaultIntegrations,
 				Resources: &configapi.Resources{
@@ -3173,6 +3168,104 @@ func TestValidate(t *testing.T) {
 			featureGates: map[featuregate.Feature]bool{features.KueueDRAExcludeDeviceClasses: false},
 			wantErr: field.ErrorList{
 				&field.Error{Type: field.ErrorTypeForbidden, Field: "resources.excludeDeviceClassNames"},
+			},
+		},
+		"inadmissibleWorkloadRequeuer without gate and without section": {
+			featureGates: map[featuregate.Feature]bool{features.ConfigurableInadmissibleWorkloadRequeuer: false},
+			cfg: &configapi.Configuration{
+				Integrations: defaultIntegrations,
+			},
+		},
+		"inadmissibleWorkloadRequeuer without gate and with empty section": {
+			featureGates: map[featuregate.Feature]bool{features.ConfigurableInadmissibleWorkloadRequeuer: false},
+			cfg: &configapi.Configuration{
+				Integrations:                 defaultIntegrations,
+				InadmissibleWorkloadRequeuer: &configapi.InadmissibleWorkloadRequeuer{},
+			},
+		},
+		"inadmissibleWorkloadRequeuer.batchPeriod without gate": {
+			featureGates: map[featuregate.Feature]bool{features.ConfigurableInadmissibleWorkloadRequeuer: false},
+			cfg: &configapi.Configuration{
+				Integrations: defaultIntegrations,
+				InadmissibleWorkloadRequeuer: &configapi.InadmissibleWorkloadRequeuer{
+					BatchPeriod: &metav1.Duration{Duration: 30 * time.Second},
+				},
+			},
+		},
+		"inadmissibleWorkloadRequeuer.batchPeriod of 0s without gate": {
+			featureGates: map[featuregate.Feature]bool{features.ConfigurableInadmissibleWorkloadRequeuer: false},
+			cfg: &configapi.Configuration{
+				Integrations: defaultIntegrations,
+				InadmissibleWorkloadRequeuer: &configapi.InadmissibleWorkloadRequeuer{
+					BatchPeriod: &metav1.Duration{},
+				},
+			},
+		},
+		"inadmissibleWorkloadRequeuer with gate and with empty section": {
+			cfg: &configapi.Configuration{
+				Integrations:                 defaultIntegrations,
+				InadmissibleWorkloadRequeuer: &configapi.InadmissibleWorkloadRequeuer{},
+			},
+		},
+		"inadmissibleWorkloadRequeuer.batchPeriod greater than 0s with gate": {
+			cfg: &configapi.Configuration{
+				Integrations: defaultIntegrations,
+				InadmissibleWorkloadRequeuer: &configapi.InadmissibleWorkloadRequeuer{
+					BatchPeriod: &metav1.Duration{Duration: 30 * time.Second},
+				},
+			},
+		},
+		"inadmissibleWorkloadRequeuer.batchPeriod of 0s with gate": {
+			cfg: &configapi.Configuration{
+				Integrations: defaultIntegrations,
+				InadmissibleWorkloadRequeuer: &configapi.InadmissibleWorkloadRequeuer{
+					BatchPeriod: &metav1.Duration{},
+				},
+			},
+			wantErr: field.ErrorList{
+				&field.Error{
+					Type:   field.ErrorTypeInvalid,
+					Field:  "inadmissibleWorkloadRequeuer.batchPeriod",
+					Detail: "must be greater than 0",
+				},
+			},
+		},
+		"inadmissibleWorkloadRequeuer.batchPeriod of 10m with gate": {
+			cfg: &configapi.Configuration{
+				Integrations: defaultIntegrations,
+				InadmissibleWorkloadRequeuer: &configapi.InadmissibleWorkloadRequeuer{
+					BatchPeriod: &metav1.Duration{Duration: 10 * time.Minute},
+				},
+			},
+		},
+		"inadmissibleWorkloadRequeuer.batchPeriod greater than 10m with gate": {
+			cfg: &configapi.Configuration{
+				Integrations: defaultIntegrations,
+				InadmissibleWorkloadRequeuer: &configapi.InadmissibleWorkloadRequeuer{
+					BatchPeriod: &metav1.Duration{Duration: 10*time.Minute + time.Second},
+				},
+			},
+			wantErr: field.ErrorList{
+				&field.Error{
+					Type:   field.ErrorTypeInvalid,
+					Field:  "inadmissibleWorkloadRequeuer.batchPeriod",
+					Detail: "must not exceed 10m",
+				},
+			},
+		},
+		"inadmissibleWorkloadRequeuer.batchPeriod negative with gate": {
+			cfg: &configapi.Configuration{
+				Integrations: defaultIntegrations,
+				InadmissibleWorkloadRequeuer: &configapi.InadmissibleWorkloadRequeuer{
+					BatchPeriod: &metav1.Duration{Duration: -time.Second},
+				},
+			},
+			wantErr: field.ErrorList{
+				&field.Error{
+					Type:   field.ErrorTypeInvalid,
+					Field:  "inadmissibleWorkloadRequeuer.batchPeriod",
+					Detail: "must be greater than 0",
+				},
 			},
 		},
 	}
@@ -3328,22 +3421,6 @@ func TestLoadAndValidateFeatureGates(t *testing.T) {
 				&field.Error{
 					Type:  field.ErrorTypeInvalid,
 					Field: "featureGates",
-				},
-			},
-		},
-		"TASReplaceNodeDueToNotReadyOverFixedTime requires TASFailedNodeReplacement": {
-			featureGateMap: map[string]bool{
-				string(features.TASReplaceNodeDueToNotReadyOverFixedTime): true,
-				string(features.TopologyAwareScheduling):                  true,
-				string(features.TASFailedNodeReplacement):                 false,
-				string(features.TASFailedNodeReplacementFailFast):         false,
-				string(features.TASReplaceNodeOnPodTermination):           false,
-			},
-			wantErr: field.ErrorList{
-				&field.Error{
-					Type:   field.ErrorTypeInvalid,
-					Field:  "featureGates",
-					Detail: "TASReplaceNodeDueToNotReadyOverFixedTime is enabled, but depends on features that are disabled: [TASFailedNodeReplacement]",
 				},
 			},
 		},

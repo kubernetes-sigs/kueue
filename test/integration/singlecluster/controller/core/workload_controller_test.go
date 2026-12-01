@@ -40,7 +40,6 @@ import (
 	utiltestingapi "sigs.k8s.io/kueue/pkg/util/testing/v1beta2"
 	"sigs.k8s.io/kueue/pkg/workload"
 	workloadevict "sigs.k8s.io/kueue/pkg/workload/evict"
-	workloadfinish "sigs.k8s.io/kueue/pkg/workload/finish"
 	workloadpatching "sigs.k8s.io/kueue/pkg/workload/patching"
 	"sigs.k8s.io/kueue/test/integration/framework"
 	"sigs.k8s.io/kueue/test/util/behavioral"
@@ -1085,7 +1084,6 @@ var _ = ginkgo.Describe("Workload controller", ginkgo.Label("controller:workload
 
 		ginkgo.BeforeEach(func() {
 			inactiveCq = nil
-			features.SetFeatureGateDuringTest(ginkgo.GinkgoTB(), features.UnadmittedWorkloadsObservability, true)
 			flavor = utiltestingapi.MakeResourceFlavor(flavorOnDemand).Obj()
 			gomega.Expect(k8sClient.Create(ctx, flavor)).Should(gomega.Succeed())
 			clusterQueue = utiltestingapi.MakeClusterQueue("cq").
@@ -1261,7 +1259,6 @@ var _ = ginkgo.Describe("Workload controller", ginkgo.Label("controller:workload
 		)
 
 		ginkgo.BeforeEach(func() {
-			features.SetFeatureGateDuringTest(ginkgo.GinkgoTB(), features.UnadmittedWorkloadsObservability, true)
 			features.SetFeatureGateDuringTest(ginkgo.GinkgoTB(), features.UnadmittedWorkloadsExplicitStatus, true)
 			flavor = utiltestingapi.MakeResourceFlavor(flavorOnDemand).Obj()
 			gomega.Expect(k8sClient.Create(ctx, flavor)).Should(gomega.Succeed())
@@ -1504,7 +1501,7 @@ var _ = ginkgo.Describe("Workload controller interaction with scheduler", func()
 			ginkgo.By("finishing the workload", func() {
 				gomega.Eventually(func(g gomega.Gomega) {
 					g.Expect(k8sClient.Get(ctx, wlKey, wl)).To(gomega.Succeed())
-					g.Expect(workloadfinish.Finish(ctx, k8sClient, wl, "ByTest", "By test", behavioral.RealClock)).To(gomega.Succeed())
+					g.Expect(workload.Finish(ctx, k8sClient, wl, "ByTest", "By test", behavioral.RealClock)).To(gomega.Succeed())
 				}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
 			})
 
@@ -1574,7 +1571,7 @@ var _ = ginkgo.Describe("Workload controller interaction with scheduler", func()
 			ginkgo.By("finishing the workload", func() {
 				gomega.Eventually(func(g gomega.Gomega) {
 					g.Expect(k8sClient.Get(ctx, wlKey, wl)).To(gomega.Succeed())
-					g.Expect(workloadfinish.Finish(ctx, k8sClient, wl, "ByTest", "By test", behavioral.RealClock)).To(gomega.Succeed(), nil)
+					g.Expect(workload.Finish(ctx, k8sClient, wl, "ByTest", "By test", behavioral.RealClock)).To(gomega.Succeed(), nil)
 				}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
 			})
 
@@ -1603,7 +1600,6 @@ var _ = ginkgo.Describe("Workload controller interaction with scheduler", func()
 		)
 
 		ginkgo.BeforeEach(func() {
-			features.SetFeatureGateDuringTest(ginkgo.GinkgoTB(), features.UnadmittedWorkloadsObservability, true)
 			ginkgo.DeferCleanup(stopManager)
 			startManager()
 			ns = behavioral.CreateNamespaceFromPrefixWithLog(ctx, k8sClient, "core-workload-")
@@ -1747,7 +1743,6 @@ var _ = ginkgo.Describe("Workload controller interaction with scheduler", func()
 			rf         *kueue.ResourceFlavor
 		)
 		ginkgo.BeforeEach(func() {
-			features.SetFeatureGateDuringTest(ginkgo.GinkgoTB(), features.UnadmittedWorkloadsObservability, true)
 			ginkgo.DeferCleanup(stopManager)
 			startManager()
 			ns = behavioral.CreateNamespaceFromPrefixWithLog(ctx, k8sClient, "core-workload-")
@@ -2209,7 +2204,6 @@ var _ = ginkgo.Describe("Workload controller with resource retention", func() {
 		}
 
 		ginkgo.BeforeEach(func() {
-			features.SetFeatureGateDuringTest(ginkgo.GinkgoTB(), features.UnadmittedWorkloadsObservability, true)
 			ginkgo.DeferCleanup(stopManager)
 			startManager()
 			ns = behavioral.CreateNamespaceFromPrefixWithLog(ctx, k8sClient, "core-workload-ns-selector-")
