@@ -173,7 +173,8 @@ func (t *PreemptionLimitTracker) Snapshot(now time.Time) *PreemptionLimitsSnapsh
 		cutoff := windowStart(now, ls.limit)
 		for aggregationKey, e := range ls.eventsByAggregationKey {
 			if inWindow := e.eventsAfter(cutoff); len(inWindow) > 0 {
-				snapshot.record(ref, aggregationKey, int32(len(inWindow)), inWindow[0])
+				// Cloned, as inWindow shares its backing array with the tracker.
+				snapshot.limits[ref].recorded[aggregationKey] = slices.Clone(inWindow)
 			}
 		}
 	}

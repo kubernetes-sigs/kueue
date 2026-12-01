@@ -108,7 +108,7 @@ func TestNewPreemptionLimiter(t *testing.T) {
 			if tc.recordUnknown {
 				// This exercises a defensive edge case; normally the limiter is
 				// initialized before additional preemptions are recorded in the snapshot.
-				snapshot.record("unknown", policy.GlobalAggregationKey, 1, time.Now())
+				snapshot.record("unknown", policy.GlobalAggregationKey, time.Now())
 			}
 			_, logger := utiltesting.ContextWithLog(t)
 			limiter, err := NewPreemptionLimiter(logger, snapshot, config, preemptexpectations.New())
