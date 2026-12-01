@@ -742,17 +742,28 @@ var _ = ginkgo.Describe("Job controller when waitForPodsReady enabled", func() {
 		})
 
 		ginkgo.By("Verify the PodsReady condition is added")
+		wantCondition := &metav1.Condition{
+			Type:    kueue.WorkloadPodsReady,
+			Status:  metav1.ConditionFalse,
+			Reason:  kueue.WorkloadWaitForStart,
+			Message: "Not all pods are ready or succeeded",
+		}
 		gomega.Eventually(func(g gomega.Gomega) {
 			g.Expect(k8sClient.Get(ctx, wlLookupKey, createdWorkload)).Should(gomega.Succeed())
 			g.Expect(apimeta.FindStatusCondition(createdWorkload.Status.Conditions, kueue.WorkloadPodsReady)).Should(
-				gomega.BeComparableTo(&metav1.Condition{
-					Type:    kueue.WorkloadPodsReady,
-					Status:  metav1.ConditionFalse,
-					Reason:  kueue.WorkloadWaitForStart,
-					Message: "Not all pods are ready or succeeded",
-				}, behavioral.IgnoreConditionTimestampsAndObservedGeneration),
+				gomega.BeComparableTo(wantCondition, behavioral.IgnoreConditionTimestampsAndObservedGeneration),
 			)
 		}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
+
+		// PodsReady was already WaitForStart before PodsScheduled=False was set,
+		// so the check above can pass before Kueue reacts to it.
+		ginkgo.By("Verify the PodsReady condition stays unchanged")
+		gomega.Consistently(func(g gomega.Gomega) {
+			g.Expect(k8sClient.Get(ctx, wlLookupKey, createdWorkload)).Should(gomega.Succeed())
+			g.Expect(apimeta.FindStatusCondition(createdWorkload.Status.Conditions, kueue.WorkloadPodsReady)).Should(
+				gomega.BeComparableTo(wantCondition, behavioral.IgnoreConditionTimestampsAndObservedGeneration),
+			)
+		}, behavioral.ConsistentDuration, behavioral.ShortInterval).Should(gomega.Succeed())
 	})
 
 	ginkgo.It("Should set PodsReady=False when the job makes no progress", func() {
