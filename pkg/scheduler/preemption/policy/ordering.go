@@ -30,7 +30,6 @@ import (
 	"sigs.k8s.io/kueue/pkg/util/priority"
 	utilqueue "sigs.k8s.io/kueue/pkg/util/queue"
 	"sigs.k8s.io/kueue/pkg/workload"
-	workloadevict "sigs.k8s.io/kueue/pkg/workload/evict"
 )
 
 // CandidatesOrdering criteria:
@@ -44,8 +43,8 @@ func CandidatesOrdering(log logr.Logger, afsEnabled bool, a, b *workload.Info, c
 	return cmputil.LazyOr(
 		func() int {
 			return cmputil.CompareBool(
-				workloadevict.IsEvicted(b.Obj),
-				workloadevict.IsEvicted(a.Obj),
+				workload.IsEvicted(b.Obj),
+				workload.IsEvicted(a.Obj),
 			)
 		},
 		func() int {

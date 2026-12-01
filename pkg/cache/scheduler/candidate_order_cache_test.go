@@ -28,7 +28,6 @@ import (
 	utiltesting "sigs.k8s.io/kueue/pkg/util/testing"
 	utiltestingapi "sigs.k8s.io/kueue/pkg/util/testing/v1beta2"
 	"sigs.k8s.io/kueue/pkg/workload"
-	workloadevict "sigs.k8s.io/kueue/pkg/workload/evict"
 )
 
 func evictedInfo(t *testing.T, name string, evicted bool) *workload.Info {
@@ -47,7 +46,7 @@ func evictedInfo(t *testing.T, name string, evicted bool) *workload.Info {
 }
 
 func orderCmp(a, b *workload.Info) int {
-	aEv, bEv := workloadevict.IsEvicted(a.Obj), workloadevict.IsEvicted(b.Obj)
+	aEv, bEv := workload.IsEvicted(a.Obj), workload.IsEvicted(b.Obj)
 	if aEv != bEv {
 		if aEv {
 			return -1

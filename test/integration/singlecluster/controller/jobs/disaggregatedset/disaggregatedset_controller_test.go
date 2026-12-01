@@ -46,7 +46,6 @@ import (
 	testingpod "sigs.k8s.io/kueue/pkg/util/testingjobs/pod"
 	testingsts "sigs.k8s.io/kueue/pkg/util/testingjobs/statefulset"
 	"sigs.k8s.io/kueue/pkg/workload"
-	workloadfinish "sigs.k8s.io/kueue/pkg/workload/finish"
 	"sigs.k8s.io/kueue/test/util/behavioral"
 	behavioralintegration "sigs.k8s.io/kueue/test/util/behavioral/integration"
 )
@@ -511,7 +510,7 @@ var _ = ginkgo.Describe("DisaggregatedSet controller", ginkgo.Label("job:disaggr
 					g.Expect(newPod.Labels).NotTo(gomega.HaveKey(constants.ManagedByKueueLabelKey))
 					wl := &kueue.Workload{}
 					g.Expect(k8sClient.Get(ctx, sliceKey(ds, 0), wl)).To(gomega.Succeed())
-					g.Expect(workloadfinish.IsFinished(wl)).To(gomega.BeFalse())
+					g.Expect(workload.IsFinished(wl)).To(gomega.BeFalse())
 				}, behavioral.LongConsistentDuration, behavioral.Interval).Should(gomega.Succeed())
 
 				ginkgo.By("removing the old Pod, as the kubelet does once it stopped", func() {
@@ -527,7 +526,7 @@ var _ = ginkgo.Describe("DisaggregatedSet controller", ginkgo.Label("job:disaggr
 				gomega.Expect(newPod.Labels).To(gomega.HaveKey(constants.ManagedByKueueLabelKey))
 				wl := &kueue.Workload{}
 				gomega.Expect(k8sClient.Get(ctx, sliceKey(ds, 0), wl)).To(gomega.Succeed())
-				gomega.Expect(workloadfinish.IsFinished(wl)).To(gomega.BeFalse())
+				gomega.Expect(workload.IsFinished(wl)).To(gomega.BeFalse())
 			})
 		})
 
@@ -545,7 +544,7 @@ var _ = ginkgo.Describe("DisaggregatedSet controller", ginkgo.Label("job:disaggr
 			ginkgo.By("finishing the slice Workload as out of sync, as the pod-group reconciler does", func() {
 				gomega.Eventually(func(g gomega.Gomega) {
 					g.Expect(k8sClient.Get(ctx, sliceKey(ds, 0), old)).To(gomega.Succeed())
-					g.Expect(workloadfinish.Finish(ctx, k8sClient, old, kueue.WorkloadFinishedReasonOutOfSync,
+					g.Expect(workload.Finish(ctx, k8sClient, old, kueue.WorkloadFinishedReasonOutOfSync,
 						"The prebuilt workload is out of sync with its user job", behavioral.RealClock)).To(gomega.Succeed())
 				}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
 			})
@@ -560,7 +559,7 @@ var _ = ginkgo.Describe("DisaggregatedSet controller", ginkgo.Label("job:disaggr
 					wl := &kueue.Workload{}
 					g.Expect(k8sClient.Get(ctx, sliceKey(ds, 0), wl)).To(gomega.Succeed())
 					g.Expect(wl.UID).NotTo(gomega.Equal(old.UID))
-					g.Expect(workloadfinish.IsFinished(wl)).To(gomega.BeFalse())
+					g.Expect(workload.IsFinished(wl)).To(gomega.BeFalse())
 				}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
 				behavioral.ExpectEventAppeared(ctx, k8sClient, eventsv1.Event{
 					Reason: disaggregatedset.ReasonWorkloadRecreated,

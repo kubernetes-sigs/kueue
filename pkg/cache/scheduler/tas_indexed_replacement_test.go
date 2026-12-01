@@ -561,7 +561,7 @@ func TestFindTopologyAssignmentsIndexedReplacement(t *testing.T) {
 					original := wl.Obj().DeepCopy()
 					got := snapshot.FindTopologyAssignmentsForFlavor(ctx, requests,
 						WithWorkloadInfo(workload.NewInfo(log, wl.Obj())),
-						WithNodeFeasibilityEvaluator(newNativeNodeEvaluator()))
+						WithNodeFeasibilityEvaluator(newNativeNodeEvaluator(readyNodeNames(nodes))))
 					if tc.wantFailure != "" {
 						if got["workers"].FailureReason != tc.wantFailure {
 							t.Fatalf("step %d: got failure %q, want %q", step, got["workers"].FailureReason, tc.wantFailure)

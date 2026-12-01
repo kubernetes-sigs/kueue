@@ -111,7 +111,7 @@ func (w *MpiJobWebhook) Default(ctx context.Context, obj *v2beta1.MPIJob) error 
 		return err
 	}
 
-	if err := jobframework.ApplyDefaultForManagedBy(ctx, mpiJob, w.queues, w.cache, w.client, w.managedJobsNamespaceSelector, log); err != nil {
+	if err := jobframework.ApplyDefaultForManagedBy(ctx, mpiJob, w.cache, w.client, w.managedJobsNamespaceSelector, log); err != nil {
 		return err
 	}
 

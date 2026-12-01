@@ -1297,6 +1297,11 @@ func TestDefault(t *testing.T) {
 					}
 				}
 			}
+			for _, q := range tc.queues {
+				if err := cqCache.AddLocalQueue(&q); err != nil {
+					t.Fatalf("Inserting queue %s/%s in cache: %v", q.Namespace, q.Name, err)
+				}
+			}
 			webhook := &MpiJobWebhook{
 				client:                     cl,
 				manageJobsWithoutQueueName: false,

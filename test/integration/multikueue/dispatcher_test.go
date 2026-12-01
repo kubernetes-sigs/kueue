@@ -38,7 +38,7 @@ import (
 	utiltesting "sigs.k8s.io/kueue/pkg/util/testing"
 	utiltestingapi "sigs.k8s.io/kueue/pkg/util/testing/v1beta2"
 	testingjob "sigs.k8s.io/kueue/pkg/util/testingjobs/job"
-	workloadevict "sigs.k8s.io/kueue/pkg/workload/evict"
+	"sigs.k8s.io/kueue/pkg/workload"
 	workloadpatching "sigs.k8s.io/kueue/pkg/workload/patching"
 	"sigs.k8s.io/kueue/test/util/behavioral"
 	"sigs.k8s.io/kueue/test/util/behavioral/integration"
@@ -518,14 +518,14 @@ var _ = ginkgo.Describe("MultiKueueDispatcherExternal", ginkgo.Label("area:multi
 		),
 		ginkgo.Entry("when Evicted condition is set to True",
 			func(wl *kueue.Workload) {
-				workloadevict.SetEvictedCondition(wl, behavioral.RealClock.Now(), kueue.WorkloadEvictedByAdmissionCheck, "check rejected")
+				workload.SetEvictedCondition(wl, behavioral.RealClock.Now(), kueue.WorkloadEvictedByAdmissionCheck, "check rejected")
 			},
 			true,
 		),
 		ginkgo.Entry("when clusterName and Evicted condition are both set",
 			func(wl *kueue.Workload) {
 				wl.Status.ClusterName = &workerCluster1.Name
-				workloadevict.SetEvictedCondition(wl, behavioral.RealClock.Now(), kueue.WorkloadEvictedByAdmissionCheck, "check rejected")
+				workload.SetEvictedCondition(wl, behavioral.RealClock.Now(), kueue.WorkloadEvictedByAdmissionCheck, "check rejected")
 			},
 			true,
 		),
@@ -797,7 +797,7 @@ var _ = ginkgo.Describe("MultiKueueDispatcherAllAtOnce", ginkgo.Label("area:mult
 		ginkgo.By("checking the workload is evicted, still holds quota and has no ClusterName", func() {
 			gomega.Eventually(func(g gomega.Gomega) {
 				g.Expect(managerTestCluster.client.Get(managerTestCluster.ctx, wlLookupKey, createdWorkload)).To(gomega.Succeed())
-				g.Expect(workloadevict.IsEvicted(createdWorkload)).To(gomega.BeTrue())
+				g.Expect(workload.IsEvicted(createdWorkload)).To(gomega.BeTrue())
 				g.Expect(createdWorkload.Status.ClusterName).To(gomega.BeNil())
 				g.Expect(apimeta.IsStatusConditionTrue(createdWorkload.Status.Conditions, kueue.WorkloadQuotaReserved)).To(gomega.BeTrue())
 			}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())

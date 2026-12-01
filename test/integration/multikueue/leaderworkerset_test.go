@@ -36,7 +36,7 @@ import (
 	utiltesting "sigs.k8s.io/kueue/pkg/util/testing"
 	utiltestingapi "sigs.k8s.io/kueue/pkg/util/testing/v1beta2"
 	testingleaderworkerset "sigs.k8s.io/kueue/pkg/util/testingjobs/leaderworkerset"
-	workloadevict "sigs.k8s.io/kueue/pkg/workload/evict"
+	"sigs.k8s.io/kueue/pkg/workload"
 	"sigs.k8s.io/kueue/test/util/behavioral"
 	"sigs.k8s.io/kueue/test/util/behavioral/integration"
 )
@@ -220,7 +220,7 @@ func evictWorkload(key types.NamespacedName) {
 	gomega.Eventually(func(g gomega.Gomega) {
 		wl := &kueue.Workload{}
 		g.Expect(managerTestCluster.client.Get(managerTestCluster.ctx, key, wl)).To(gomega.Succeed())
-		g.Expect(workloadevict.Evict(
+		g.Expect(workload.Evict(
 			managerTestCluster.ctx, managerTestCluster.client, &utiltesting.EventRecorder{}, wl,
 			kueue.WorkloadEvictedByPreemption, "Evicted by the test", "", behavioral.RealClock, nil, nil, nil,
 		)).To(gomega.Succeed())

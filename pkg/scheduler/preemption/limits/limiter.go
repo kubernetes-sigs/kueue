@@ -29,7 +29,6 @@ import (
 	"sigs.k8s.io/kueue/pkg/scheduler/preemption/policy"
 	"sigs.k8s.io/kueue/pkg/util/expectations"
 	"sigs.k8s.io/kueue/pkg/workload"
-	workloadevict "sigs.k8s.io/kueue/pkg/workload/evict"
 )
 
 // PreemptionLimiter enforces the PreemptionLimits of a snapshot that apply to
@@ -158,6 +157,6 @@ func aggregationKey(aggregation kueuealpha.PreemptionLimitAggregation, preemptor
 // A waiting preemptor re-selects such a target every cycle until the target's
 // quota is released, and IssuePreemptions does not evict or record it again.
 func (l *PreemptionLimiter) preemptionInProgress(target *workload.Info) bool {
-	return workloadevict.IsEvicted(target.Obj) ||
+	return workload.IsEvicted(target.Obj) ||
 		!l.expectations.Satisfied(l.log, client.ObjectKeyFromObject(target.Obj))
 }
