@@ -902,6 +902,8 @@ func TestValsSetFrom(t *testing.T) {
 }
 
 func TestCustomLabelsWithWorkloadValues(t *testing.T) {
+	features.SetFeatureGateDuringTest(t, features.CustomMetricLabels, true)
+
 	cases := map[string]struct {
 		kind   configapi.SourceKind
 		values []string
