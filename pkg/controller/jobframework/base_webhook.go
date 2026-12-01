@@ -86,7 +86,7 @@ func (w *BaseWebhook[T]) Default(ctx context.Context, obj T) error {
 			return err
 		}
 	}
-	if err := ApplyDefaultForManagedBy(ctx, job, w.Queues, w.Cache, w.Client, w.ManagedJobsNamespaceSelector, log); err != nil {
+	if err := ApplyDefaultForManagedBy(ctx, job, w.Cache, w.Client, w.ManagedJobsNamespaceSelector, log); err != nil {
 		return err
 	}
 	return nil
