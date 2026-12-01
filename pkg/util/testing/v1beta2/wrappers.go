@@ -658,7 +658,7 @@ func (p *PodSetWrapper) SetMinimumCount(mc int32) *PodSetWrapper {
 }
 
 func (p *PodSetWrapper) PartialScaleUpMinCount(mc int32) *PodSetWrapper {
-	p.PartialScaleUp = &kueue.PodSetPartialScaleUp{MinCount: mc}
+	p.PartialScaleUp = &kueue.PodSetPartialScaleUp{MinCount: &mc}
 	return p
 }
 

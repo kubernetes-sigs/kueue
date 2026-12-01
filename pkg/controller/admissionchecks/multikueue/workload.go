@@ -711,8 +711,9 @@ func (w *wlReconciler) reconcileGroup(ctx context.Context, group *wlGroup) (reco
 	}
 
 	// 5. Delete workloads that are out of sync or are not in the chosen worker,
-	// except for four cases (in which we'll update the remote workload accordingly):
+	// except for these cases (in which we'll update the remote workload accordingly):
 	// - elastic workloads which have been scaled down
+	// - elastic workloads whose floors have migrated to the typed field
 	// - workloads for which workload priority has changed
 	// - workloads for which the priority boost has changed
 	// - workloads with tolerations added to their PodSets
@@ -1083,8 +1084,8 @@ func (w *wlReconciler) resetLocalStatus(ctx context.Context, group *wlGroup) err
 }
 
 // updateRemoteWorkload updates the remote Workload in the cases that keep its
-// admission valid (elastic scale-down, priority change, priority boost change,
-// added tolerations), and reports whether the remote Workload was updated
+// admission valid (elastic scale-down or floor migration, priority change,
+// priority boost change, added tolerations), and reports whether the remote Workload was updated
 // instead of needing recreation.
 func updateRemoteWorkload(ctx context.Context, remoteClient client.Client, local, remote *kueue.Workload) (bool, error) {
 	updated := remote.DeepCopy()
@@ -1110,7 +1111,7 @@ func updateRemoteWorkload(ctx context.Context, remoteClient client.Client, local
 }
 
 // applyInPlaceSpecUpdates applies in-place spec changes from local to remote
-// (priority boost, elastic scale-down, and workload priority) and reports
+// (priority boost, elastic scale-down or floor migration, and workload priority) and reports
 // whether remote needs to be updated.
 func applyInPlaceSpecUpdates(log klog.Logger, local, remote *kueue.Workload) bool {
 	var remotePreemptionGates []kueue.PreemptionGate
@@ -1127,7 +1128,7 @@ func applyInPlaceSpecUpdates(log klog.Logger, local, remote *kueue.Workload) boo
 	remote.Spec.PriorityBoost = local.Spec.PriorityBoost
 	updated := boostOutOfSync && !specOutOfSync
 
-	// For elastic workloads detect a scale-down event and propagate changes to the remote.
+	// Propagate elastic scale-down and equivalent floor migrations to the remote.
 	if workloadslicing.IsElasticWorkload(local) &&
 		(workloadslicing.ScaledDown(workload.ExtractPodSetCountsFromWorkload(remote), workload.ExtractPodSetCountsFromWorkload(local)) ||
 			onlyElasticFloorMigration(local, remote)) {
@@ -1166,11 +1167,9 @@ func onlyElasticFloorMigration(local, remote *kueue.Workload) bool {
 		if from.Name != to.Name || from.Count != to.Count {
 			return false
 		}
-		// The manager supplies the history for an initial slice being migrated:
-		// a newly dispatched worker copy can still have an empty status.
-		expected := workload.PartialScaleUpFloor(local, from)
-		if expected != nil && (to.PartialScaleUp == nil || *expected != to.PartialScaleUp.MinCount) ||
-			expected == nil && to.PartialScaleUp != nil {
+		// The worker's webhook evaluates the existing floor using the remote Workload.
+		expected := workload.PartialScaleUpFloor(remote, from)
+		if expected == nil || to.PartialScaleUp == nil || !ptr.Equal(expected, to.PartialScaleUp.MinCount) {
 			return false
 		}
 		from.MinCount, from.PartialScaleUp = nil, to.PartialScaleUp

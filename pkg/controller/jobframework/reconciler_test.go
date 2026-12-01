@@ -3560,7 +3560,7 @@ func TestConstructWorkloadForPartialScaleUp(t *testing.T) {
 
 	typedPrev := prevWl.DeepCopy()
 	typedPrev.Spec.PodSets[1].MinCount = nil
-	typedPrev.Spec.PodSets[1].PartialScaleUp = &kueue.PodSetPartialScaleUp{MinCount: 2}
+	typedPrev.Spec.PodSets[1].PartialScaleUp = &kueue.PodSetPartialScaleUp{MinCount: new(int32(2))}
 
 	cases := map[string]struct {
 		job             client.Object
@@ -3583,7 +3583,7 @@ func TestConstructWorkloadForPartialScaleUp(t *testing.T) {
 			existingObjects: []client.Object{job, typedPrev},
 			wantCounts:      map[kueue.PodSetReference]int32{"workers-spot": 21, "workers-reservation": 5},
 			wantMinCounts:   map[kueue.PodSetReference]*int32{"workers-spot": new(int32(20))},
-			wantTypedFloors: map[kueue.PodSetReference]*kueue.PodSetPartialScaleUp{"workers-reservation": {MinCount: 2}},
+			wantTypedFloors: map[kueue.PodSetReference]*kueue.PodSetPartialScaleUp{"workers-reservation": {MinCount: new(int32(2))}},
 		},
 		"initial creation without previous admitted workload": {
 			job: job,

@@ -402,9 +402,9 @@ func TestApplyWorkloadSliceCounts(t *testing.T) {
 		"cap floors only when necessary": {
 			args: args{
 				wl: elasticWorkload.Clone().PodSets(
-					kueue.PodSet{Name: "shrink-below-floor", Count: 4, PartialScaleUp: &kueue.PodSetPartialScaleUp{MinCount: 4}},
-					kueue.PodSet{Name: "shrink-above-floor", Count: 4, PartialScaleUp: &kueue.PodSetPartialScaleUp{MinCount: 2}},
-					kueue.PodSet{Name: "shrink-to-zero", Count: 4, PartialScaleUp: &kueue.PodSetPartialScaleUp{MinCount: 4}},
+					kueue.PodSet{Name: "shrink-below-floor", Count: 4, PartialScaleUp: &kueue.PodSetPartialScaleUp{MinCount: new(int32(4))}},
+					kueue.PodSet{Name: "shrink-above-floor", Count: 4, PartialScaleUp: &kueue.PodSetPartialScaleUp{MinCount: new(int32(2))}},
+					kueue.PodSet{Name: "shrink-to-zero", Count: 4, PartialScaleUp: &kueue.PodSetPartialScaleUp{MinCount: new(int32(4))}},
 				).Obj(),
 				counts: PodSetsCounts{
 					"shrink-below-floor": 1,
@@ -415,9 +415,9 @@ func TestApplyWorkloadSliceCounts(t *testing.T) {
 			gateEnabled: true,
 			strategy:    constants.ElasticJobScaleUpStrategyPartial,
 			want: elasticWorkload.Clone().PodSets(
-				kueue.PodSet{Name: "shrink-below-floor", Count: 1, PartialScaleUp: &kueue.PodSetPartialScaleUp{MinCount: 1}},
-				kueue.PodSet{Name: "shrink-above-floor", Count: 3, PartialScaleUp: &kueue.PodSetPartialScaleUp{MinCount: 2}},
-				kueue.PodSet{Name: "shrink-to-zero", Count: 0, PartialScaleUp: &kueue.PodSetPartialScaleUp{MinCount: 0}},
+				kueue.PodSet{Name: "shrink-below-floor", Count: 1, PartialScaleUp: &kueue.PodSetPartialScaleUp{MinCount: new(int32(1))}},
+				kueue.PodSet{Name: "shrink-above-floor", Count: 3, PartialScaleUp: &kueue.PodSetPartialScaleUp{MinCount: new(int32(2))}},
+				kueue.PodSet{Name: "shrink-to-zero", Count: 0, PartialScaleUp: &kueue.PodSetPartialScaleUp{MinCount: new(int32(0))}},
 			).Obj(),
 		},
 		"set a floor at the new count when an admitted workload without one scales down": {
@@ -450,7 +450,7 @@ func TestApplyWorkloadSliceCounts(t *testing.T) {
 			args: args{
 				wl: pendingElasticWorkload.Clone().
 					Annotation(constants.WorkloadSliceReplacementForAnnotation, "test/old-slice").
-					PodSets(kueue.PodSet{Name: "workers", Count: 10, PartialScaleUp: &kueue.PodSetPartialScaleUp{MinCount: 5}}).
+					PodSets(kueue.PodSet{Name: "workers", Count: 10, PartialScaleUp: &kueue.PodSetPartialScaleUp{MinCount: new(int32(5))}}).
 					Obj(),
 				counts: PodSetsCounts{"workers": 2},
 			},
@@ -458,7 +458,7 @@ func TestApplyWorkloadSliceCounts(t *testing.T) {
 			strategy:    constants.ElasticJobScaleUpStrategyPartial,
 			want: pendingElasticWorkload.Clone().
 				Annotation(constants.WorkloadSliceReplacementForAnnotation, "test/old-slice").
-				PodSets(kueue.PodSet{Name: "workers", Count: 2, PartialScaleUp: &kueue.PodSetPartialScaleUp{MinCount: 2}}).
+				PodSets(kueue.PodSet{Name: "workers", Count: 2, PartialScaleUp: &kueue.PodSetPartialScaleUp{MinCount: new(int32(2))}}).
 				Obj(),
 		},
 		"cap the floor of a reserved scale-up slice waiting for admission checks": {
@@ -466,7 +466,7 @@ func TestApplyWorkloadSliceCounts(t *testing.T) {
 				wl: pendingElasticWorkload.Clone().
 					Annotation(constants.WorkloadSliceReplacementForAnnotation, "test/old-slice").
 					ReserveQuotaAt(utiltestingapi.MakeAdmission("cluster-queue").Obj(), now).
-					PodSets(kueue.PodSet{Name: "workers", Count: 8, PartialScaleUp: &kueue.PodSetPartialScaleUp{MinCount: 2}}).
+					PodSets(kueue.PodSet{Name: "workers", Count: 8, PartialScaleUp: &kueue.PodSetPartialScaleUp{MinCount: new(int32(2))}}).
 					Obj(),
 				counts: PodSetsCounts{"workers": 1},
 			},
@@ -475,7 +475,7 @@ func TestApplyWorkloadSliceCounts(t *testing.T) {
 			want: pendingElasticWorkload.Clone().
 				Annotation(constants.WorkloadSliceReplacementForAnnotation, "test/old-slice").
 				ReserveQuotaAt(utiltestingapi.MakeAdmission("cluster-queue").Obj(), now).
-				PodSets(kueue.PodSet{Name: "workers", Count: 1, PartialScaleUp: &kueue.PodSetPartialScaleUp{MinCount: 1}}).
+				PodSets(kueue.PodSet{Name: "workers", Count: 1, PartialScaleUp: &kueue.PodSetPartialScaleUp{MinCount: new(int32(1))}}).
 				Obj(),
 		},
 		"growth after a zero-second admission keeps the prior target": {
@@ -489,12 +489,15 @@ func TestApplyWorkloadSliceCounts(t *testing.T) {
 		},
 		"subsequent growth after eviction keeps the stored floor": {
 			args: args{
-				wl:     pendingElasticWorkload.Clone().PastAdmittedTime(0).PodSets(kueue.PodSet{Name: "workers", Count: 4, PartialScaleUp: &kueue.PodSetPartialScaleUp{MinCount: 1}}).Obj(),
+				wl:     pendingElasticWorkload.Clone().PastAdmittedTime(0).PodSets(kueue.PodSet{Name: "workers", Count: 4, PartialScaleUp: &kueue.PodSetPartialScaleUp{MinCount: new(int32(1))}}).Obj(),
 				counts: PodSetsCounts{"workers": 6},
 			},
 			gateEnabled: true,
 			strategy:    constants.ElasticJobScaleUpStrategyPartial,
-			want:        pendingElasticWorkload.Clone().PastAdmittedTime(0).PodSets(kueue.PodSet{Name: "workers", Count: 6, PartialScaleUp: &kueue.PodSetPartialScaleUp{MinCount: 1}}).Obj(),
+			want: pendingElasticWorkload.Clone().
+				PastAdmittedTime(0).
+				PodSets(kueue.PodSet{Name: "workers", Count: 6, PartialScaleUp: &kueue.PodSetPartialScaleUp{MinCount: new(int32(1))}}).
+				Obj(),
 		},
 		"shrink below past admission lowers the floor": {
 			args: args{
@@ -562,7 +565,7 @@ func TestApplyWorkloadSliceCounts(t *testing.T) {
 			args: args{
 				wl: elasticWorkload.Clone().PodSets(
 					kueue.PodSet{Name: "legacy", Count: 4, MinCount: new(int32(4))},
-					kueue.PodSet{Name: "typed", Count: 4, PartialScaleUp: &kueue.PodSetPartialScaleUp{MinCount: 4}},
+					kueue.PodSet{Name: "typed", Count: 4, PartialScaleUp: &kueue.PodSetPartialScaleUp{MinCount: new(int32(4))}},
 					kueue.PodSet{Name: "no-floor", Count: 4},
 				).Obj(),
 				counts: PodSetsCounts{"legacy": 2, "typed": 2, "no-floor": 2},
@@ -570,7 +573,7 @@ func TestApplyWorkloadSliceCounts(t *testing.T) {
 			gateEnabled: true,
 			want: elasticWorkload.Clone().PodSets(
 				kueue.PodSet{Name: "legacy", Count: 2, MinCount: new(int32(2))},
-				kueue.PodSet{Name: "typed", Count: 2, PartialScaleUp: &kueue.PodSetPartialScaleUp{MinCount: 2}},
+				kueue.PodSet{Name: "typed", Count: 2, PartialScaleUp: &kueue.PodSetPartialScaleUp{MinCount: new(int32(2))}},
 				kueue.PodSet{Name: "no-floor", Count: 2},
 			).Obj(),
 		},
@@ -599,7 +602,7 @@ func TestPartialScaleUpFloorAcrossGateToggle(t *testing.T) {
 	features.SetFeatureGateDuringTest(t, features.ElasticJobsViaWorkloadSlices, true)
 	cases := map[string]kueue.PodSet{
 		"legacy minimum": {Name: "workers", Count: 4, MinCount: new(int32(4))},
-		"typed floor":    {Name: "workers", Count: 4, PartialScaleUp: &kueue.PodSetPartialScaleUp{MinCount: 4}},
+		"typed floor":    {Name: "workers", Count: 4, PartialScaleUp: &kueue.PodSetPartialScaleUp{MinCount: new(int32(4))}},
 	}
 	for name, ps := range cases {
 		t.Run(name, func(t *testing.T) {

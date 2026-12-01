@@ -10064,6 +10064,92 @@ func TestSchedule(t *testing.T) {
 			},
 		},
 	}
+	// Each Workload has only one source of legacy floor eligibility.
+	legacyFloor := utiltestingapi.MakeWorkload("legacy-floor", "sales").
+		Annotation(workloadslicing.EnabledAnnotationKey, workloadslicing.EnabledAnnotationValue).
+		ResourceVersion("1").Generation(1).Queue("main").
+		PodSets(*utiltestingapi.MakePodSet("workers", 60).SetMinimumCount(50).Request(corev1.ResourceCPU, "1").Obj())
+	for name, wl := range map[string]*utiltestingapi.WorkloadWrapper{
+		"replacement slice":          legacyFloor.Clone().Annotation(workloadslicing.WorkloadSliceReplacementFor, "sales/predecessor"),
+		"dispatched worker Workload": legacyFloor.Clone().Label(kueue.MultiKueueOriginLabel, "manager"),
+		"previously admitted slice":  legacyFloor.Clone().PastAdmittedTime(0),
+	} {
+		admission := utiltestingapi.MakeAdmission("sales").
+			PodSets(utiltestingapi.MakePodSetAssignment("workers").Assignment(corev1.ResourceCPU, "default", "50").Count(50).Obj()).Obj()
+		admitted := wl.Clone().ResourceVersion("2").Admission(admission).
+			Condition(metav1.Condition{
+				Type:               kueue.WorkloadQuotaReserved,
+				Status:             metav1.ConditionTrue,
+				Reason:             kueue.WorkloadQuotaReserved,
+				Message:            "Quota reserved in ClusterQueue sales",
+				ObservedGeneration: 1,
+				LastTransitionTime: metav1.NewTime(now),
+			}).
+			Condition(metav1.Condition{
+				Type:               kueue.WorkloadAdmitted,
+				Status:             metav1.ConditionTrue,
+				Reason:             kueue.WorkloadAdmitted,
+				Message:            "The workload is admitted",
+				ObservedGeneration: 1,
+				LastTransitionTime: metav1.NewTime(now),
+			})
+		cases["elastic legacy floor for "+name] = scheduleTestCase{
+			featureGates: map[featuregate.Feature]bool{
+				features.PartialAdmission:                                      false,
+				features.ElasticJobsViaWorkloadSlicesWithPartialReplicaScaleUp: true,
+			},
+			workloads:       []kueue.Workload{*wl.Obj()},
+			wantAssignments: map[workload.Reference]kueue.Admission{"sales/legacy-floor": *admission},
+			wantWorkloads:   []kueue.Workload{*admitted.Obj()},
+			eventCmpOpts:    ignoreEventMessageCmpOpts,
+			wantEvents: []utiltesting.EventRecord{
+				utiltesting.MakeEventRecord("sales", "legacy-floor", "QuotaReserved", corev1.EventTypeNormal).Obj(),
+				utiltesting.MakeEventRecord("sales", "legacy-floor", "Admitted", corev1.EventTypeNormal).Obj(),
+			},
+		}
+	}
+	for name, tc := range map[string]struct {
+		workload         *utiltestingapi.WorkloadWrapper
+		partialScaleUp   bool
+		partialAdmission bool
+	}{
+		"initial slice with a legacy seed": {
+			workload:       legacyFloor.Clone(),
+			partialScaleUp: true,
+		},
+		"previously admitted slice with the elastic gate disabled": {
+			workload:         legacyFloor.Clone().PastAdmittedTime(0),
+			partialAdmission: true,
+		},
+	} {
+		waiting := tc.workload.Clone().Condition(metav1.Condition{
+			Type:               kueue.WorkloadQuotaReserved,
+			Status:             metav1.ConditionFalse,
+			Reason:             kueue.WorkloadQuotaReservedReasonExceedsMaxQuota,
+			Message:            "couldn't assign flavors to pod set workers: insufficient quota for cpu in flavor default, previously considered podsets requests (0) + current podset request (60) > maximum capacity (50)",
+			ObservedGeneration: 1,
+			LastTransitionTime: metav1.NewTime(now),
+		}).Condition(metav1.Condition{
+			Type:               kueue.WorkloadAdmitted,
+			Status:             metav1.ConditionFalse,
+			Reason:             kueue.WorkloadAdmittedReasonNoReservation,
+			Message:            "The workload has no reservation",
+			ObservedGeneration: 1,
+			LastTransitionTime: metav1.NewTime(now),
+		}).ResourceRequests(kueue.PodSetRequest{
+			Name:      "workers",
+			Resources: corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("60")},
+		})
+		cases["elastic workload waits for full quota for "+name] = scheduleTestCase{
+			featureGates: map[featuregate.Feature]bool{
+				features.PartialAdmission:                                      tc.partialAdmission,
+				features.ElasticJobsViaWorkloadSlicesWithPartialReplicaScaleUp: tc.partialScaleUp,
+			},
+			workloads:     []kueue.Workload{*tc.workload.Obj()},
+			wantWorkloads: []kueue.Workload{*waiting.Obj()},
+			wantLeft:      map[kueue.ClusterQueueReference][]workload.Reference{"sales": {"sales/legacy-floor"}},
+		}
+	}
 	// The merge-patch path currently only patches fields changed by its callback.
 	// Keep its existing ClusterName behavior while testing queued-object ownership.
 	sliceCase := cases["workload-slice fits in single clusterQueue"]

@@ -411,8 +411,9 @@ func keepsDisabledFloor(wl *kueue.Workload, ps, old *kueue.PodSet) bool {
 	if old == nil || old.PartialScaleUp == nil {
 		return false
 	}
-	return ps.PartialScaleUp.MinCount == old.PartialScaleUp.MinCount ||
-		(workload.IsElasticWorkload(wl) && ps.Count < old.Count && ps.PartialScaleUp.MinCount == min(old.PartialScaleUp.MinCount, ps.Count))
+	return ptr.Equal(ps.PartialScaleUp.MinCount, old.PartialScaleUp.MinCount) ||
+		(workload.IsElasticWorkload(wl) && ps.Count < old.Count &&
+			old.PartialScaleUp.MinCount != nil && ptr.Equal(ps.PartialScaleUp.MinCount, new(min(*old.PartialScaleUp.MinCount, ps.Count))))
 }
 
 // validLegacyElasticMinCount preserves the legacy API for enabled elastic jobs.
@@ -674,7 +675,7 @@ func validateImmutablePodSet(new, old kueue.PodSet, oldWL *kueue.Workload, path 
 			}
 			var next *int32
 			if new.PartialScaleUp != nil {
-				next = &new.PartialScaleUp.MinCount
+				next = new.PartialScaleUp.MinCount
 			}
 			if ptr.Equal(next, expected) {
 				new.PartialScaleUp = old.PartialScaleUp

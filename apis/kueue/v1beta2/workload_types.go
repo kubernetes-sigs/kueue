@@ -703,7 +703,7 @@ type PodSetPartialScaleUp struct {
 	//
 	// +required
 	// +kubebuilder:validation:Minimum=0
-	MinCount int32 `json:"minCount"`
+	MinCount *int32 `json:"minCount,omitempty"`
 }
 
 // PodSetPartialPreemption configures partial preemption of a PodSet.

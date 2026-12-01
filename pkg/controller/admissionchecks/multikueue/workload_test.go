@@ -6383,10 +6383,18 @@ func TestRemoteElasticFloor(t *testing.T) {
 	if got := workload.PartialScaleUpFloor(workerInitial, &workerInitial.Spec.PodSets[0]); !ptr.Equal(got, new(int32(1))) {
 		t.Fatalf("redispatched worker initial lost its floor: %v", got)
 	}
-	initial.Status.AccumulatedPastExecutionTimeSeconds = nil
-	initial.Spec.PodSets[0].MinCount = nil
-	if !onlyElasticFloorMigration(initial, workerInitial) {
-		t.Error("never-admitted manager cannot clear the worker's stale initial seed")
+	localWithoutFloor := utiltestingapi.MakeWorkload("initial", "ns").
+		Annotation(workloadslicing.EnabledAnnotationKey, workloadslicing.EnabledAnnotationValue).
+		PodSets(*utiltestingapi.MakePodSet("workers", 4).Obj()).Obj()
+	workerInitial.Status.Conditions = []metav1.Condition{{Type: kueue.WorkloadQuotaReserved, Status: metav1.ConditionTrue}}
+	workerClient := utiltesting.NewClientBuilder().WithObjects(workerInitial).Build()
+	beforeInitial := workerInitial.DeepCopy()
+	updated, err := updateRemoteWorkload(ctx, workerClient, localWithoutFloor, workerInitial)
+	if err != nil || updated {
+		t.Fatalf("discarding the worker floor should require replacing the Workload: updated=%v err=%v", updated, err)
+	}
+	if diff := cmp.Diff(beforeInitial, workerInitial); diff != "" {
+		t.Errorf("unexpected worker Workload change (-want,+got):\n%s", diff)
 	}
 	local := utiltestingapi.MakeWorkload("slice", "ns").
 		Annotation(workloadslicing.EnabledAnnotationKey, workloadslicing.EnabledAnnotationValue).
@@ -6404,7 +6412,7 @@ func TestRemoteElasticFloor(t *testing.T) {
 		t.Fatal(err)
 	}
 	before := remote.DeepCopy()
-	updated, err := updateRemoteWorkload(ctx, rc, local, remote)
+	updated, err = updateRemoteWorkload(ctx, rc, local, remote)
 	if err != nil || !updated {
 		t.Fatalf("migrating remote floor: updated=%v err=%v", updated, err)
 	}

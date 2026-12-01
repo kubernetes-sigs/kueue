@@ -35,7 +35,10 @@ func PartialScaleUpFloor(wl *kueue.Workload, ps *kueue.PodSet) *int32 {
 		return nil
 	}
 	if ps.PartialScaleUp != nil {
-		return new(min(ps.PartialScaleUp.MinCount, ps.Count))
+		if ps.PartialScaleUp.MinCount == nil {
+			return nil
+		}
+		return new(min(*ps.PartialScaleUp.MinCount, ps.Count))
 	}
 	// A MultiKueue worker receives the manager's spec without its admission history.
 	// Honor the dispatched legacy floor, including on a freshly redispatched initial slice.
@@ -85,7 +88,7 @@ func ApplyWorkloadSliceCounts(wl *kueue.Workload, counts PodSetsCounts, scaleUpS
 				floor := PartialScaleUpFloorAfterResize(wl, ps, count)
 				switch {
 				case ps.PartialScaleUp != nil:
-					ps.PartialScaleUp.MinCount = *floor
+					ps.PartialScaleUp.MinCount = floor
 				case floor != nil:
 					ps.MinCount = floor
 				case ps.MinCount != nil:
@@ -98,8 +101,8 @@ func ApplyWorkloadSliceCounts(wl *kueue.Workload, counts PodSetsCounts, scaleUpS
 				if ps.MinCount != nil {
 					ps.MinCount = new(min(*ps.MinCount, count))
 				}
-				if ps.PartialScaleUp != nil {
-					ps.PartialScaleUp.MinCount = min(ps.PartialScaleUp.MinCount, count)
+				if ps.PartialScaleUp != nil && ps.PartialScaleUp.MinCount != nil {
+					ps.PartialScaleUp.MinCount = new(min(*ps.PartialScaleUp.MinCount, count))
 				}
 			}
 		}

@@ -2298,9 +2298,9 @@ func prepareWorkloadSliceForScaleUp(ctx context.Context, c client.Client, job Ge
 			// enforces that a scale-up must grow at least one PodSet, using the
 			// predecessor's live grant while it's still around (see getInitialAssignments).
 			// Capped at the new Count in case this PodSet shrank while another grew.
-			if prevPodSet != nil && prevPodSet.PartialScaleUp != nil {
+			if prevPodSet != nil && prevPodSet.PartialScaleUp != nil && prevPodSet.PartialScaleUp.MinCount != nil {
 				podSets[i].MinCount = nil
-				podSets[i].PartialScaleUp = &kueue.PodSetPartialScaleUp{MinCount: min(prevPodSet.PartialScaleUp.MinCount, podSets[i].Count)}
+				podSets[i].PartialScaleUp = &kueue.PodSetPartialScaleUp{MinCount: new(min(*prevPodSet.PartialScaleUp.MinCount, podSets[i].Count))}
 			} else if prevPodSet != nil && prevPodSet.MinCount != nil {
 				podSets[i].MinCount = new(min(*prevPodSet.MinCount, podSets[i].Count))
 			} else if grant, ok := grantedCounts[podSets[i].Name]; ok && podSets[i].MinCount != nil {

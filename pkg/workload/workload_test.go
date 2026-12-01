@@ -5614,7 +5614,7 @@ func TestSchedulingHashElasticFloor(t *testing.T) {
 				features.ElasticJobsViaWorkloadSlices: true, features.ElasticJobsViaWorkloadSlicesWithPartialReplicaScaleUp: gate,
 			})
 			lower := base.DeepCopy()
-			lower.Spec.PodSets[0].PartialScaleUp.MinCount = 1
+			lower.Spec.PodSets[0].PartialScaleUp.MinCount = new(int32(1))
 			legacy := base.DeepCopy()
 			legacy.Spec.PodSets[0].MinCount = new(int32(2))
 			legacy.Spec.PodSets[0].PartialScaleUp = nil

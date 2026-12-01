@@ -191,7 +191,7 @@ spec:
                             minimum: 0
                             type: integer
                         required:
-                        - minCount
+                          - minCount
                         type: object
                       template:
                         description: |-

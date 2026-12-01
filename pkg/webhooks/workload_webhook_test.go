@@ -2165,14 +2165,14 @@ func TestValidateWorkloadUpdateScaleDownPartialScaleUp(t *testing.T) {
 			before := builder.Obj()
 			before.Spec.PodSets[0].MinCount = tc.oldMinCount
 			if tc.oldFloor != nil {
-				before.Spec.PodSets[0].PartialScaleUp = &kueue.PodSetPartialScaleUp{MinCount: *tc.oldFloor}
+				before.Spec.PodSets[0].PartialScaleUp = &kueue.PodSetPartialScaleUp{MinCount: tc.oldFloor}
 			}
 			after := before.DeepCopy()
 			after.Spec.PodSets[0].Count = tc.newCount
 			after.Spec.PodSets[0].MinCount = tc.newMinCount
 			after.Spec.PodSets[0].PartialScaleUp = nil
 			if tc.newFloor != nil {
-				after.Spec.PodSets[0].PartialScaleUp = &kueue.PodSetPartialScaleUp{MinCount: *tc.newFloor}
+				after.Spec.PodSets[0].PartialScaleUp = &kueue.PodSetPartialScaleUp{MinCount: tc.newFloor}
 			}
 			if tc.changeTemplate {
 				after.Spec.PodSets[0].Template.Annotations = map[string]string{"example.com/changed": "true"}
