@@ -31,6 +31,7 @@ import (
 	kueuealpha "sigs.k8s.io/kueue/apis/kueue/v1alpha1"
 	kueue "sigs.k8s.io/kueue/apis/kueue/v1beta2"
 	"sigs.k8s.io/kueue/pkg/features"
+	"sigs.k8s.io/kueue/pkg/metrics"
 	utiltestingalpha "sigs.k8s.io/kueue/pkg/util/testing/v1alpha1"
 	utiltestingapi "sigs.k8s.io/kueue/pkg/util/testing/v1beta2"
 	testingnode "sigs.k8s.io/kueue/pkg/util/testingjobs/node"
@@ -505,6 +506,8 @@ func TestScheduleRecomputePreemptionTargets(t *testing.T) {
 			wantPreemptionTargetRecomputations: map[string]map[string]int{
 				"cq-hero": {"new_targets": 0},
 			},
+			// Refill now skips overlap recomputation when the nominated mode is not Fit.
+			wantAssignmentRecomputations: map[assignmentRecomputationLabels]float64{},
 		},
 		"with fair sharing: two workloads reclaim nominal quota; RecomputePreemptionTargetsUponOverlap enabled": {
 			enableFairSharing: true,
@@ -667,8 +670,15 @@ func TestScheduleRecomputePreemptionTargets(t *testing.T) {
 			wantPreemptionTargetRecomputations: map[string]map[string]int{
 				"cq-hero": {"deferred_fit": 1},
 			},
+			wantAssignmentRecomputations: map[assignmentRecomputationLabels]float64{
+				{clusterQueue: "cq-hero", beforeMode: "Preempt", afterMode: "DeferredFit", reason: metrics.AssignmentRecomputationReasonOverlappingPreemptionTargets}: 1,
+				{clusterQueue: "cq-rest", beforeMode: "Preempt", afterMode: "Preempt", reason: metrics.AssignmentRecomputationReasonOverlappingPreemptionTargets}:     1,
+			},
 		},
 		"two workloads reclaim nominal quota; RecomputePreemptionTargetsUponOverlap enabled": {
+			wantAssignmentRecomputations: map[assignmentRecomputationLabels]float64{
+				{clusterQueue: "cq-hero", beforeMode: "Preempt", afterMode: "DeferredFit", reason: metrics.AssignmentRecomputationReasonOverlappingPreemptionTargets}: 1,
+			},
 			enableFairSharing: false,
 			cohorts:           defaultCohorts(),
 			workloads: []kueue.Workload{
@@ -990,6 +1000,9 @@ func TestScheduleRecomputePreemptionTargets(t *testing.T) {
 			// resolve the overlap — skipped.
 			wantPreemptionTargetRecomputations: map[string]map[string]int{
 				"cq-1": {"skipped": 1},
+			},
+			wantAssignmentRecomputations: map[assignmentRecomputationLabels]float64{
+				{clusterQueue: "cq-1", beforeMode: "Preempt", afterMode: "Preempt", reason: metrics.AssignmentRecomputationReasonOverlappingPreemptionTargets}: 1,
 			},
 		},
 
@@ -1378,6 +1391,7 @@ func TestScheduleRecomputePreemptionTargets(t *testing.T) {
 		},
 
 		"legacy overlap skip with RecomputePreemptionTargetsUponOverlap disabled": {
+			wantAssignmentRecomputations: map[assignmentRecomputationLabels]float64{},
 			featureGates: map[featuregate.Feature]bool{
 				features.RecomputeAssignmentUponPreemptionTargetsOverlap: false,
 				features.TASRecomputeAssignmentWithinSchedulingCycle:     false,
@@ -2431,6 +2445,9 @@ func TestScheduleRecomputePreemptionTargets(t *testing.T) {
 			wantPreemptionTargetRecomputations: map[string]map[string]int{
 				"cq-p2": {"new_targets": 0},
 			},
+			wantAssignmentRecomputations: map[assignmentRecomputationLabels]float64{
+				{clusterQueue: "cq-p2", beforeMode: "Preempt", afterMode: "Preempt", reason: metrics.AssignmentRecomputationReasonPreemptionLimitsExceeded}: 1,
+			},
 		},
 		// Like the case above, but a global limit also blocks w1 in cq-w.
 		"preemption limits: workload is requeued as inadmissible when an earlier preemption exhausts the limit for all candidates": {
@@ -2479,6 +2496,9 @@ func TestScheduleRecomputePreemptionTargets(t *testing.T) {
 			wantCohortRequeueDelays: map[kueue.CohortReference]time.Duration{
 				"limits-cohort": 60 * time.Second,
 			},
+			wantAssignmentRecomputations: map[assignmentRecomputationLabels]float64{
+				{clusterQueue: "cq-p2", beforeMode: "Preempt", afterMode: "Preempt", reason: metrics.AssignmentRecomputationReasonPreemptionLimitsExceeded}: 1,
+			},
 		},
 		// p2 first settles on default, planning to preempt v2. After p1 uses up cq-v's
 		// limit, p2's recompute considers every flavor again and fits on on-demand.
@@ -2506,6 +2526,9 @@ func TestScheduleRecomputePreemptionTargets(t *testing.T) {
 			},
 			wantLeft: map[kueue.ClusterQueueReference][]workload.Reference{
 				"cq-p1": {"default/p1"},
+			},
+			wantAssignmentRecomputations: map[assignmentRecomputationLabels]float64{
+				{clusterQueue: "cq-p2", beforeMode: "Preempt", afterMode: "Fit", reason: metrics.AssignmentRecomputationReasonPreemptionLimitsExceeded}: 1,
 			},
 		},
 		// v1 frees 2 CPUs while p1 needs 1. After p1 uses up cq-v's limit, p2 can't preempt v2,
@@ -2555,6 +2578,9 @@ func TestScheduleRecomputePreemptionTargets(t *testing.T) {
 				"cq-p1": {"default/p1"},
 				"cq-p2": {"default/p2"},
 			},
+			wantAssignmentRecomputations: map[assignmentRecomputationLabels]float64{
+				{clusterQueue: "cq-p2", beforeMode: "Preempt", afterMode: "DeferredFit", reason: metrics.AssignmentRecomputationReasonPreemptionLimitsExceeded}: 1,
+			},
 		},
 		// p1 and p2 share cfg-one, so both nominate v1. Target overlap takes precedence over
 		// limits recompute, keeping NominationMapping pinned to default (so on-demand is skipped)
@@ -2601,6 +2627,9 @@ func TestScheduleRecomputePreemptionTargets(t *testing.T) {
 			},
 			wantPreemptionTargetRecomputations: map[string]map[string]int{
 				"cq-p2": {"skipped": 1},
+			},
+			wantAssignmentRecomputations: map[assignmentRecomputationLabels]float64{
+				{clusterQueue: "cq-p2", beforeMode: "Preempt", afterMode: "Preempt", reason: metrics.AssignmentRecomputationReasonOverlappingPreemptionTargets}: 1,
 			},
 		},
 		// e0 fits on on-demand, so refill brings in refilled, which nominates v2 on default.
@@ -2662,6 +2691,7 @@ func TestScheduleRecomputePreemptionTargets(t *testing.T) {
 				"cq-p1": {"default/p1"},
 				"cq-p2": {"default/refilled"},
 			},
+			wantAssignmentRecomputations: map[assignmentRecomputationLabels]float64{},
 		},
 	}
 

@@ -1119,6 +1119,7 @@ func (s *Scheduler) updateAssignmentIfNeeded(
 		!targetsOverlap && !s.preemptor.WithinPreemptionLimits(e.preemptionTargets)
 
 	var revertRemoval func()
+	var recomputationReason metrics.AssignmentRecomputationReason
 	switch {
 	case needsOverlapRecompute:
 		// The recompute can only turn a Fit into a DeferredFit, and refill
@@ -1128,6 +1129,7 @@ func (s *Scheduler) updateAssignmentIfNeeded(
 		if e.refilled && e.assignment.RepresentativeMode() != flavorassigner.Fit {
 			return schdcache.FitsCheckOk == fitsCheck, nil
 		}
+		recomputationReason = metrics.AssignmentRecomputationReasonOverlappingPreemptionTargets
 		log.V(3).Info("Re-computing the assignment as preemption targets overlap")
 		revertRemoval = simulateOtherPreemptions(ctx, log, snapshot, preemptedWorkloads)
 	case needsLimitsRecompute:
@@ -1136,9 +1138,11 @@ func (s *Scheduler) updateAssignmentIfNeeded(
 		if e.refilled && e.assignment.RepresentativeMode() != flavorassigner.Fit {
 			return schdcache.FitsCheckOk == fitsCheck, nil
 		}
+		recomputationReason = metrics.AssignmentRecomputationReasonPreemptionLimitsExceeded
 		log.V(3).Info("Re-computing the assignment as preemption targets exceed remaining preemption limits")
 		revertRemoval = simulateOtherPreemptions(ctx, log, snapshot, preemptedWorkloads)
 	case needsTASRecompute:
+		recomputationReason = metrics.AssignmentRecomputationReasonNoTAS
 		log.V(3).Info("Re-computing the assignment as it doesn't fit for TAS")
 	default:
 		// Short-circuit, nothing to recompute.
@@ -1156,6 +1160,7 @@ func (s *Scheduler) updateAssignmentIfNeeded(
 	if !needsLimitsRecompute {
 		e.NominationMapping = e.readResourceToFlavorMapping()
 	}
+	beforeMode := e.assignment.RepresentativeMode()
 	result, err := s.getAssignments(ctx, log, &e.Info, snapshot)
 	if revertRemoval != nil {
 		revertRemoval()
@@ -1199,6 +1204,7 @@ func (s *Scheduler) updateAssignmentIfNeeded(
 		}
 		metrics.ReportPreemptionTargetRecomputation(e.ClusterQueue, overlapRecomputeResult, s.customLabels.CQGet(e.ClusterQueue), s.roleTracker)
 	}
+	metrics.ReportAssignmentRecomputation(e.ClusterQueue, beforeMode.String(), e.assignment.RepresentativeMode().String(), recomputationReason, s.customLabels.CQGet(e.ClusterQueue), s.roleTracker)
 
 	return schdcache.FitsCheckOk == fitsCheck, nil
 }

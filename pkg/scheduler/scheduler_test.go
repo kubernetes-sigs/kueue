@@ -167,6 +167,7 @@ type scheduleTestCase struct {
 	// wantPreemptionTargetRecomputations is a map of (cluster_queue, result) -> expected counter value
 	// for the preemption_target_recomputations_total metric.
 	wantPreemptionTargetRecomputations map[string]map[string]int
+	wantAssignmentRecomputations       map[assignmentRecomputationLabels]float64
 
 	// recordedPreemptions are recorded in the PreemptionLimitTracker before the cycle.
 	recordedPreemptions           []recordedPreemption
@@ -226,6 +227,8 @@ func runScheduleTestCases(t *testing.T, cfg scheduleTestConfig, cases map[string
 					features.SetFeatureGatesDuringTest(t, scenario)
 					metrics.AdmissionCyclePreemptionSkips.Reset()
 					metrics.PreemptionTargetRecomputationsTotal.Reset()
+					metrics.SchedulingAssignmentRecomputationsTotal.Reset()
+					t.Cleanup(metrics.SchedulingAssignmentRecomputationsTotal.Reset)
 					if len(tc.featureGates) > 0 {
 						features.SetFeatureGatesDuringTest(t, tc.featureGates)
 					}
@@ -482,6 +485,7 @@ func runScheduleTestCases(t *testing.T, cfg scheduleTestConfig, cases map[string
 						}
 					}
 
+					checkAssignmentRecomputations(t, tc.wantAssignmentRecomputations)
 					for cqName, resultWants := range tc.wantPreemptionTargetRecomputations {
 						for result, want := range resultWants {
 							lvs := []string{cqName, result, roletracker.RoleStandalone}
@@ -625,6 +629,7 @@ func TestSchedule(t *testing.T) {
 
 	cases := map[string]scheduleTestCase{
 		"use second flavor when the first has no preemption candidates; WhenCanPreempt: MayStopSearch": {
+			wantAssignmentRecomputations: map[assignmentRecomputationLabels]float64{},
 			additionalClusterQueues: []kueue.ClusterQueue{
 				*utiltestingapi.MakeClusterQueue("other-alpha").
 					Preemption(kueue.ClusterQueuePreemption{
