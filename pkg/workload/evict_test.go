@@ -14,7 +14,7 @@ See the License for the specific language governing permissions and
 limitations under the License.
 */
 
-package evict
+package workload
 
 import (
 	"context"
@@ -196,7 +196,7 @@ func TestEvict(t *testing.T) {
 				Build()
 
 			recorder := &utiltesting.EventRecorder{}
-			if err := Evict(ctx, cl, recorder, wl, kueue.WorkloadEvictedByPreemption, "Preempted", "", testingclock.NewFakeClock(now), nil, nil, nil, WithRetryOnConflict()); err != nil {
+			if err := Evict(ctx, cl, recorder, wl, kueue.WorkloadEvictedByPreemption, "Preempted", "", testingclock.NewFakeClock(now), nil, nil, nil, WithEvictRetryOnConflict()); err != nil {
 				t.Fatalf("Evict() error = %v", err)
 			}
 			var stored kueue.Workload
@@ -233,7 +233,7 @@ func TestEvictLocalQueueMetrics(t *testing.T) {
 		// storedQueue, when set, is where the stored Workload is pending, after it lost
 		// its quota and moved since the caller read it.
 		storedQueue   kueue.LocalQueueName
-		evictOptions  []Option
+		evictOptions  []EvictOption
 		wantLQSeries  int
 		wantLQBSeries int
 	}{
@@ -249,7 +249,7 @@ func TestEvictLocalQueueMetrics(t *testing.T) {
 		"Workload moved to another LocalQueue before a loose status write": {
 			recordLocalQueueMetrics: true,
 			storedQueue:             "lq-b",
-			evictOptions:            []Option{WithLooseOnApply()},
+			evictOptions:            []EvictOption{WithEvictLooseOnApply()},
 			wantLQBSeries:           1,
 		},
 	}

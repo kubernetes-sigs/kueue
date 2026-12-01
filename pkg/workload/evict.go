@@ -14,7 +14,7 @@ See the License for the specific language governing permissions and
 limitations under the License.
 */
 
-package evict
+package workload
 
 import (
 	"context"
@@ -106,37 +106,37 @@ func SetEvictedCondition(w *kueue.Workload, now time.Time, reason string, messag
 	return apimeta.SetStatusCondition(&w.Status.Conditions, condition)
 }
 
-type Option func(*Options)
+type EvictOption func(*EvictOptions)
 
-type Options struct {
+type EvictOptions struct {
 	CustomPrepare           func(wl *kueue.Workload)
 	StrictApply             bool
 	RetryOnConflictForPatch bool
 }
 
-func defaultOptions() *Options {
-	return &Options{
+func defaultEvictOptions() *EvictOptions {
+	return &EvictOptions{
 		CustomPrepare: nil,
 		StrictApply:   true,
 	}
 }
 
-func WithCustomPrepare(customPrepare func(wl *kueue.Workload)) Option {
-	return func(o *Options) {
+func WithEvictCustomPrepare(customPrepare func(wl *kueue.Workload)) EvictOption {
+	return func(o *EvictOptions) {
 		if customPrepare != nil {
 			o.CustomPrepare = customPrepare
 		}
 	}
 }
 
-func WithLooseOnApply() Option {
-	return func(o *Options) {
+func WithEvictLooseOnApply() EvictOption {
+	return func(o *EvictOptions) {
 		o.StrictApply = false
 	}
 }
 
-func WithRetryOnConflict() Option {
-	return func(o *Options) {
+func WithEvictRetryOnConflict() EvictOption {
+	return func(o *EvictOptions) {
 		o.RetryOnConflictForPatch = true
 	}
 }
@@ -155,9 +155,9 @@ func Evict(
 	recordLocalQueueMetrics func(logr.Logger, *kueue.Workload, func()),
 	tracker *roletracker.RoleTracker,
 	cl *metrics.CustomLabels,
-	options ...Option,
+	options ...EvictOption,
 ) error {
-	opts := defaultOptions()
+	opts := defaultEvictOptions()
 	for _, opt := range options {
 		opt(opts)
 	}

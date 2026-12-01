@@ -27,7 +27,6 @@ import (
 	"sigs.k8s.io/kueue/pkg/constants"
 	"sigs.k8s.io/kueue/pkg/features"
 	"sigs.k8s.io/kueue/pkg/util/api"
-	workloadevict "sigs.k8s.io/kueue/pkg/workload/evict"
 )
 
 // IsPartialPreemptionJob reports the cheap eligibility gate for partial preemption:
@@ -51,7 +50,7 @@ func IsPartialPreemptionJob(wl *kueue.Workload) bool {
 //     stays shrinkable. A Workload without the PodsReady condition, where
 //     readiness is not tracked, stays shrinkable too.
 func PartialPreemptionPodSet(wl *kueue.Workload, requests []PodSetResources) (kueue.PodSetReference, bool) {
-	if !IsPartialPreemptionJob(wl) || workloadevict.IsEvicted(wl) || isMultiKueueWorker(wl) || !hasReachedPodsReady(wl) {
+	if !IsPartialPreemptionJob(wl) || IsEvicted(wl) || isMultiKueueWorker(wl) || !hasReachedPodsReady(wl) {
 		return "", false
 	}
 
