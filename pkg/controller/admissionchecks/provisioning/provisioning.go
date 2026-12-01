@@ -96,6 +96,25 @@ func getAttempt(log logr.Logger, pr *autoscaling.ProvisioningRequest, workloadNa
 	return 1
 }
 
+// provisioningFailureAttemptAnnotation records the retry-budget ordinal when
+// policy-only layout replacement advances the request's numeric name suffix.
+const provisioningFailureAttemptAnnotation = "kueue.x-k8s.io/provisioning-request-failure-attempt"
+
+// provisioningFailureAttempt is independent of the name sequence used for
+// ordering requests. Existing requests without the annotation retain the
+// original name-based retry behavior.
+func provisioningFailureAttempt(log logr.Logger, pr *autoscaling.ProvisioningRequest, workloadName string, checkName kueue.AdmissionCheckReference) int32 {
+	nameAttempt := getAttempt(log, pr, workloadName, checkName)
+	if value, found := pr.Annotations[provisioningFailureAttemptAnnotation]; found {
+		attempt, err := strconv.ParseInt(value, 10, 32)
+		if err == nil && attempt > 0 && attempt <= int64(nameAttempt) {
+			return int32(attempt)
+		}
+		log.V(1).Info("Invalid ProvisioningRequest failure attempt annotation, using name attempt", "provisioningRequest", klog.KObj(pr), "value", value)
+	}
+	return nameAttempt
+}
+
 func getAttemptRegex(workloadName string, checkName kueue.AdmissionCheckReference) *regexp.Regexp {
 	prefix := getProvisioningRequestNamePrefix(workloadName, checkName)
 	escapedPrefix := regexp.QuoteMeta(prefix)
