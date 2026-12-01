@@ -50,13 +50,15 @@ type CandidateIterator interface {
 
 type candidateIterator struct {
 	candidates                        []*candidateElem
-	candidatesByKey                   map[workload.Reference]*candidateElem
 	runIndex                          int
 	frsNeedPreemption                 sets.Set[resources.FlavorResource]
 	snapshot                          *schdcache.Snapshot
 	noCandidateFromOtherQueues        bool
 	noCandidateForHierarchicalReclaim bool
 	hierarchicalReclaimCtx            *HierarchicalPreemptionCtx
+
+	// lcaByCQ is built on the first StillEligible call.
+	lcaByCQ map[kueue.ClusterQueueReference]*schdcache.CohortSnapshot
 }
 
 func (c *candidateIterator) NoCandidateFromOtherQueues() bool {
@@ -144,16 +146,11 @@ func newCandidateIterator(
 	allCandidates = append(allCandidates, nonEvictedHierarchicalReclaimCandidates...)
 	allCandidates = append(allCandidates, nonEvictedSTCandidates...)
 	allCandidates = append(allCandidates, nonEvictedSameQueueCandidates...)
-	candidatesByKey := make(map[workload.Reference]*candidateElem, len(allCandidates))
-	for _, candidate := range allCandidates {
-		candidatesByKey[workload.Key(candidate.wl.Obj)] = candidate
-	}
 	return &candidateIterator{
 		runIndex:                          0,
 		frsNeedPreemption:                 frsNeedPreemption,
 		snapshot:                          snapshot,
 		candidates:                        allCandidates,
-		candidatesByKey:                   candidatesByKey,
 		noCandidateFromOtherQueues:        len(hierarchyCandidates) == 0 && len(priorityCandidates) == 0,
 		noCandidateForHierarchicalReclaim: len(hierarchyCandidates) == 0,
 		hierarchicalReclaimCtx:            hierarchicalReclaimCtx,
@@ -190,13 +187,23 @@ func (c *candidateIterator) candidateIsValid(candidate *candidateElem, borrow bo
 	return !isAnyNodeBelowAncestorWithinNominal(cq, candidate.lca, c.frsNeedPreemption)
 }
 
+// StillEligible runs the snapshot-dependent part of candidateIsValid again.
+// The lowest common ancestor depends only on the candidate's ClusterQueue.
 func (c *candidateIterator) StillEligible(wl *workload.Info) bool {
-	candidate, ok := c.candidatesByKey[workload.Key(wl.Obj)]
-	if !ok || c.hierarchicalReclaimCtx.Cq.Name == candidate.wl.ClusterQueue {
+	if c.hierarchicalReclaimCtx.Cq.Name == wl.ClusterQueue {
 		return true
 	}
-	cq := c.snapshot.ClusterQueue(candidate.wl.ClusterQueue)
-	return !isAnyNodeBelowAncestorWithinNominal(cq, candidate.lca, c.frsNeedPreemption)
+	if c.lcaByCQ == nil {
+		c.lcaByCQ = make(map[kueue.ClusterQueueReference]*schdcache.CohortSnapshot)
+		for _, candidate := range c.candidates {
+			c.lcaByCQ[candidate.wl.ClusterQueue] = candidate.lca
+		}
+	}
+	lca, ok := c.lcaByCQ[wl.ClusterQueue]
+	if !ok {
+		return true
+	}
+	return !isAnyNodeBelowAncestorWithinNominal(c.snapshot.ClusterQueue(wl.ClusterQueue), lca, c.frsNeedPreemption)
 }
 
 // isAnyNodeBelowAncestorWithinNominal tells whether cq, or a cohort between cq

@@ -21,7 +21,6 @@ import (
 
 	"github.com/go-logr/logr"
 
-	kueue "sigs.k8s.io/kueue/apis/kueue/v1beta2"
 	"sigs.k8s.io/kueue/pkg/scheduler/preemption/classical"
 	"sigs.k8s.io/kueue/pkg/util/priority"
 	"sigs.k8s.io/kueue/pkg/workload"
@@ -30,20 +29,21 @@ import (
 
 // pdbAwareIterator reorders the candidates of a classical candidate iterator
 // so that, within a run of candidates that tie on the preemption reason, on
-// being in the preemptor's ClusterQueue, on LocalQueue usage and on priority,
+// LocalQueue usage and on priority,
 // those whose PodDisruptionBudgets still allow the disruption come first
 // (KEP-5273). The others are set aside and returned, in their original order,
 // when the run ends. A candidate never moves to another run, so a lower
 // priority is always used up before a higher one, as without this iterator.
 //
 // Candidates that are already evicted are never set aside. The inner iterators
-// return them before all others, so they do not need their own run key.
+// return them before all others, so they do not need their own run key, and
+// the reason already tells whether a candidate is in the preemptor's
+// ClusterQueue.
 type pdbAwareIterator struct {
-	ctx         context.Context
-	log         logr.Logger
-	inner       classical.CandidateIterator
-	budgets     *pdbBudgets
-	preemptorCQ kueue.ClusterQueueReference
+	ctx     context.Context
+	log     logr.Logger
+	inner   classical.CandidateIterator
+	budgets *pdbBudgets
 
 	// run is the key of the candidate returned or set aside last.
 	run candidateRunKey
@@ -64,7 +64,6 @@ type pdbCandidate struct {
 
 type candidateRunKey struct {
 	reason            string
-	samePreemptor     bool
 	hasLQUsage        bool
 	lqUsage           float64
 	effectivePriority int64
@@ -72,8 +71,8 @@ type candidateRunKey struct {
 
 var _ candidateIterator = (*pdbAwareIterator)(nil)
 
-func newPDBAwareIterator(ctx context.Context, log logr.Logger, inner classical.CandidateIterator, budgets *pdbBudgets, preemptorCQ kueue.ClusterQueueReference) *pdbAwareIterator {
-	return &pdbAwareIterator{ctx: ctx, log: log, inner: inner, budgets: budgets, preemptorCQ: preemptorCQ}
+func newPDBAwareIterator(ctx context.Context, log logr.Logger, inner classical.CandidateIterator, budgets *pdbBudgets) *pdbAwareIterator {
+	return &pdbAwareIterator{ctx: ctx, log: log, inner: inner, budgets: budgets}
 }
 
 func (it *pdbAwareIterator) Reset() {
@@ -127,7 +126,6 @@ func (it *pdbAwareIterator) Next(borrow bool) (*workload.Info, string) {
 func (it *pdbAwareIterator) runKey(candidate *pdbCandidate) candidateRunKey {
 	key := candidateRunKey{
 		reason:            candidate.reason,
-		samePreemptor:     candidate.wl.ClusterQueue == it.preemptorCQ,
 		effectivePriority: priority.EffectivePriority(it.log, candidate.wl.Obj),
 	}
 	if usage := candidate.wl.LocalQueueFSUsage; usage != nil {

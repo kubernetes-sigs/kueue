@@ -173,12 +173,9 @@ func initialBudget(pdb *policyv1.PodDisruptionBudget) int32 {
 	return pdb.Status.DisruptionsAllowed
 }
 
-// selectsPod reports whether pdb selects pod. A nil selector selects no Pods
-// and an empty one selects every Pod in the namespace, as in policy/v1.
+// selectsPod reports whether pdb selects pod. As in policy/v1, a nil selector
+// selects no Pods and an empty one selects every Pod in the namespace.
 func selectsPod(pdb *policyv1.PodDisruptionBudget, pod *corev1.Pod) bool {
-	if pdb.Spec.Selector == nil {
-		return false
-	}
 	selector, err := metav1.LabelSelectorAsSelector(pdb.Spec.Selector)
 	if err != nil {
 		return false

@@ -116,7 +116,7 @@ func TestPDBAwareIterator(t *testing.T) {
 			cl := utiltesting.NewClientBuilder().WithObjects(objs...).Build()
 			log := utiltesting.NewLogger(t)
 			inner := &fakeCandidateIterator{candidates: tc.candidates, ineligible: tc.ineligible}
-			it := newPDBAwareIterator(t.Context(), log, inner, newPDBBudgets(log, cl), "preemptor")
+			it := newPDBAwareIterator(t.Context(), log, inner, newPDBBudgets(log, cl))
 
 			it.Reset()
 			if diff := cmp.Diff(tc.want, drain(it)); diff != "" {

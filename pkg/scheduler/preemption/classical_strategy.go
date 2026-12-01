@@ -58,7 +58,7 @@ func classicalPreemptionStrategy(ctx context.Context, preemptor *Preemptor, pree
 	)
 	var candidates candidateIterator = candidatesGenerator
 	if features.Enabled(features.PreemptionRespectsPodDisruptionBudgets) {
-		candidates = newPDBAwareIterator(ctx, log, candidatesGenerator, newPDBBudgets(log, preemptor.client), preemptionCtx.preemptorCQ.Name)
+		candidates = newPDBAwareIterator(ctx, log, candidatesGenerator, newPDBBudgets(log, preemptor.client))
 	}
 	var attemptPossibleOpts []preemptionAttemptOpts
 	borrowWithinCohortForbidden, _ := classical.IsBorrowingWithinCohortForbidden(preemptionCtx.preemptorCQ)

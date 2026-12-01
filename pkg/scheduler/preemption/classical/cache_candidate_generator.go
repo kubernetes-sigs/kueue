@@ -42,9 +42,9 @@ type cacheCandidateIterator struct {
 	segments     [numSegments][]*bucket
 	segmentIndex int
 	cmp          schdcache.CandidateOrderComparator
-	// returnedFrom records the bucket of each candidate returned by Next in
-	// the current run, for StillEligible.
-	returnedFrom map[workload.Reference]*bucket
+	// bucketByCQ is built on the first StillEligible call. Every bucket of a
+	// ClusterQueue shares its classification.
+	bucketByCQ map[kueue.ClusterQueueReference]*bucket
 
 	frsNeedPreemption                 sets.Set[resources.FlavorResource]
 	noCandidateFromOtherQueues        bool
@@ -220,10 +220,6 @@ func (c *cacheCandidateIterator) nextFromSegment(buckets []*bucket, borrow bool)
 	}
 	wl := bestBucket.top()
 	bestBucket.advance()
-	if c.returnedFrom == nil {
-		c.returnedFrom = make(map[workload.Reference]*bucket)
-	}
-	c.returnedFrom[workload.Key(wl.Obj)] = bestBucket
 	return wl, bestVariant, true
 }
 
@@ -256,8 +252,17 @@ func (c *cacheCandidateIterator) advanceToEligible(b *bucket, borrow bool) (pree
 	return Never, false
 }
 
+// StillEligible runs the whole-bucket pruning check of advanceToEligible again.
 func (c *cacheCandidateIterator) StillEligible(wl *workload.Info) bool {
-	b, ok := c.returnedFrom[workload.Key(wl.Obj)]
+	if c.bucketByCQ == nil {
+		c.bucketByCQ = make(map[kueue.ClusterQueueReference]*bucket)
+		for _, segment := range c.segments {
+			for _, b := range segment {
+				c.bucketByCQ[b.cq.Name] = b
+			}
+		}
+	}
+	b, ok := c.bucketByCQ[wl.ClusterQueue]
 	if !ok || b.isSameQueue {
 		return true
 	}
@@ -266,7 +271,6 @@ func (c *cacheCandidateIterator) StillEligible(wl *workload.Info) bool {
 
 func (c *cacheCandidateIterator) Reset() {
 	c.segmentIndex = 0
-	clear(c.returnedFrom)
 	for _, seg := range c.segments {
 		for _, b := range seg {
 			b.reset()
