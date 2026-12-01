@@ -164,7 +164,7 @@ func TestCreate(t *testing.T) {
 			recorder := &utiltesting.EventRecorder{}
 			wl := utiltestingapi.MakeWorkload(wlName, metav1.NamespaceDefault).Obj()
 
-			gotCreated, gotErr := Create(ctx, cl, recorder, owner, wl)
+			gotCreated, gotErr := Create(ctx, cl, recorder, owner, "Pod", wl, nil, nil, nil)
 			if gotCreated != tc.wantCreated {
 				t.Errorf("Create() created = %v, want %v", gotCreated, tc.wantCreated)
 			}

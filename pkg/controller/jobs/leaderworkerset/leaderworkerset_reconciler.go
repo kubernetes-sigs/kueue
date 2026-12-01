@@ -341,7 +341,7 @@ func (r *Reconciler) createWorkload(ctx context.Context, lws *leaderworkersetv1.
 		return fmt.Errorf("preparing priority of Workload %s: %w", klog.KRef(lws.Namespace, workloadName), err)
 	}
 
-	created, err := workloadcreate.Create(ctx, r.client, r.record, lws, createdWorkload)
+	created, err := workloadcreate.Create(ctx, r.client, r.record, lws, lws.GroupVersionKind().Kind, createdWorkload, r.queues, r.customLabels, r.roleTracker)
 	if err != nil {
 		log.Error(err, "Failed to create Workload")
 		return fmt.Errorf("creating Workload %s: %w", klog.KRef(lws.Namespace, workloadName), err)
@@ -349,8 +349,6 @@ func (r *Reconciler) createWorkload(ctx context.Context, lws *leaderworkersetv1.
 	if !created {
 		return nil
 	}
-
-	jobframework.RecordWorkloadCreationLatency(ctx, lws, lws.GroupVersionKind().Kind, createdWorkload, r.queues, r.customLabels, r.roleTracker)
 
 	return nil
 }

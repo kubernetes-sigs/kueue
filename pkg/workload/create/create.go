@@ -28,7 +28,11 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	kueue "sigs.k8s.io/kueue/apis/kueue/v1beta2"
+	qcache "sigs.k8s.io/kueue/pkg/cache/queue"
+	"sigs.k8s.io/kueue/pkg/metrics"
 	"sigs.k8s.io/kueue/pkg/util/api"
+	utilqueue "sigs.k8s.io/kueue/pkg/util/queue"
+	"sigs.k8s.io/kueue/pkg/util/roletracker"
 )
 
 const (
@@ -36,17 +40,22 @@ const (
 	ReasonFailedCreateWorkload = "FailedCreateWorkload"
 )
 
-// Create creates wl and records a Normal CreatedWorkload event on owner.
-// If creation fails with AlreadyExists (for example, when the informer cache
-// has not yet seen the Workload), it returns (false, nil) without recording
-// an event. On any other error, it records a truncated Warning
-// FailedCreateWorkload event on owner and returns (false, err).
+// Create creates wl, records a Normal CreatedWorkload event on owner, and
+// records workload creation latency on success. If creation fails with
+// AlreadyExists (for example, when the informer cache has not yet seen the
+// Workload), it returns (false, nil) without recording an event or latency. On
+// any other error, it records a truncated Warning FailedCreateWorkload event on
+// owner and returns (false, err).
 func Create(
 	ctx context.Context,
 	c client.Client,
 	recorder events.EventRecorder,
 	owner client.Object,
+	ownerKind string,
 	wl *kueue.Workload,
+	queues *qcache.Manager,
+	customLabels *metrics.CustomLabels,
+	tracker *roletracker.RoleTracker,
 ) (bool, error) {
 	if err := c.Create(ctx, wl); err != nil {
 		if apierrors.IsAlreadyExists(err) {
@@ -66,5 +75,32 @@ func Create(
 		ReasonCreatedWorkload,
 		"Created Workload: %v", client.ObjectKeyFromObject(wl),
 	)
+	recordWorkloadCreationLatency(ctx, owner, ownerKind, wl, queues, customLabels, tracker)
 	return true, nil
+}
+
+func recordWorkloadCreationLatency(
+	ctx context.Context,
+	job client.Object,
+	jobKind string,
+	wl *kueue.Workload,
+	queues *qcache.Manager,
+	customLabels *metrics.CustomLabels,
+	tracker *roletracker.RoleTracker,
+) {
+	if job.GetGeneration() > 1 {
+		ctrl.LoggerFrom(ctx).V(4).Info("Skip recording the workload creation metrics as the owner generation is already greater than 1", "generation", job.GetGeneration())
+		return
+	}
+	jobCreationTime := job.GetCreationTimestamp().Time
+	wlCreationTime := wl.CreationTimestamp.Time
+	latency := wlCreationTime.Sub(jobCreationTime)
+	metrics.RecordWorkloadCreationLatency(jobKind, latency, tracker)
+	lqKey := utilqueue.KeyFromWorkload(wl)
+	// Unit tests and out-of-tree integrations can build reconcilers without WithQueues.
+	if queues != nil {
+		queues.RecordLocalQueueMetrics(lqKey, func() {
+			metrics.RecordLocalQueueWorkloadCreationLatency(metrics.LQRefFromWorkload(wl), jobKind, latency, customLabels.LQGet(lqKey), tracker)
+		})
+	}
 }
