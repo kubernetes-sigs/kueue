@@ -708,6 +708,7 @@ metrics
 
 `ReclaimOnly` is introduced as Alpha in v0.22 behind the `FairSharingReclaimOnly` feature gate, which is disabled by default.
 It is Alpha because it may be deprecated in the future, once Configurable Preemptions (KEP-13396) supports Fair Sharing and covers this use case.
+It stays Alpha until that decision is made and does not graduate to Beta on its own: once KEP-13396 supports Fair Sharing, `ReclaimOnly` is either deprecated in favor of it, or a KEP update moves it to Beta and names the Beta criteria, including any open problems found in Alpha.
 The value is an accepted `preemptionStrategies` list on the existing Fair Sharing configuration.
 
 A release that includes `ReclaimOnly` accepts `["ReclaimOnly"]` when `fairSharing` is set and the feature gate is enabled.
