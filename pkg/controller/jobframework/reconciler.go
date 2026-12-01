@@ -2281,31 +2281,39 @@ func prepareWorkloadSliceForScaleUp(ctx context.Context, c client.Client, job Ge
 		prevPodSets := slices.ToRefMap(prevWl.Spec.PodSets, func(ps *kueue.PodSet) kueue.PodSetReference {
 			return ps.Name
 		})
+		initialSlice := !workloadslicing.ScaledUp(prevWl)
 		admitted := int32(0)
 		for i := range podSets {
-			if prevAdmittedCount, ok := grantedCounts[podSets[i].Name]; ok {
-				admitted += prevAdmittedCount
-			}
+			podSet := &podSets[i]
+			grant, granted := grantedCounts[podSet.Name]
+			admitted += grant
 			// Matched by name, not position: predecessor PodSets can be reordered, added,
 			// or removed, so index-aligned comparison (including a same-length check) would misfire.
-			prevPodSet := prevPodSets[podSets[i].Name]
-			if prevPodSet != nil && prevPodSet.Count != podSets[i].Count {
+			prevPodSet := prevPodSets[podSet.Name]
+			if prevPodSet != nil && prevPodSet.Count != podSet.Count {
 				extra = ""
 			}
-			// The baseline is copied forward from the matching predecessor's own floor, not
-			// recomputed from its live grant, so it keeps tracing back to the chain's
-			// origin even once every live predecessor is gone. The scheduler still
-			// enforces that a scale-up must grow at least one PodSet, using the
-			// predecessor's live grant while it's still around (see getInitialAssignments).
-			// Capped at the new Count in case this PodSet shrank while another grew.
-			if prevPodSet != nil && prevPodSet.PartialScaleUp != nil && prevPodSet.PartialScaleUp.MinCount != nil {
-				podSets[i].MinCount = nil
-				podSets[i].PartialScaleUp = &kueue.PodSetPartialScaleUp{MinCount: new(min(*prevPodSet.PartialScaleUp.MinCount, podSets[i].Count))}
-			} else if prevPodSet != nil && prevPodSet.MinCount != nil {
-				podSets[i].MinCount = new(min(*prevPodSet.MinCount, podSets[i].Count))
-			} else if grant, ok := grantedCounts[podSets[i].Name]; ok && podSets[i].MinCount != nil {
+			// Carry the predecessor's effective floor forward for readmission, capped at the
+			// new Count. While the predecessor still holds quota, the scheduler uses its
+			// live grant to require that at least one PodSet grows.
+			switch {
+			case prevPodSet != nil && prevPodSet.PartialScaleUp != nil && prevPodSet.PartialScaleUp.MinCount != nil:
+				podSet.MinCount = nil
+				podSet.PartialScaleUp = &kueue.PodSetPartialScaleUp{MinCount: new(min(*prevPodSet.PartialScaleUp.MinCount, prevPodSet.Count, podSet.Count))}
+			case prevPodSet != nil && prevPodSet.MinCount != nil:
+				floor := *prevPodSet.MinCount
+				// An initial legacy slice seeds MinCount with the full target for first
+				// admission. Partial preemption can reduce its grant while leaving the
+				// target unchanged. Use that reduced grant for the successor's floor.
+				if initialSlice && floor == prevPodSet.Count && granted && grant < floor {
+					if _, partiallyPreempted := workload.PreemptionRetainedCount(prevWl, podSet.Name); partiallyPreempted {
+						floor = grant
+					}
+				}
+				podSet.MinCount = new(min(floor, podSet.Count))
+			case granted && podSet.MinCount != nil:
 				// A typed writer's initial slice can have no stored floor.
-				podSets[i].MinCount = new(min(grant, podSets[i].Count))
+				podSet.MinCount = new(min(grant, podSet.Count))
 			}
 		}
 		if extra != "" {

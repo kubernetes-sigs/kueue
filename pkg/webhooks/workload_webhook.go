@@ -670,9 +670,6 @@ func validateImmutablePodSet(new, old kueue.PodSet, oldWL *kueue.Workload, path 
 		}
 		if workload.ElasticPartialScaleUpEnabled(oldWL) {
 			expected := workload.PartialScaleUpFloorAfterResize(oldWL, &old, new.Count)
-			if old.MinCount == nil && old.PartialScaleUp == nil && new.PartialScaleUp == nil && ptr.Equal(new.MinCount, expected) {
-				new.MinCount = nil
-			}
 			var next *int32
 			if new.PartialScaleUp != nil {
 				next = new.PartialScaleUp.MinCount

@@ -767,6 +767,44 @@ func TestValidateWorkload(t *testing.T) {
 				Obj(),
 			wantErr: nil,
 		},
+		"typed floor requires the partial scale-up gate": {
+			featureGates: map[featuregate.Feature]bool{
+				features.ElasticJobsViaWorkloadSlices:                          true,
+				features.ElasticJobsViaWorkloadSlicesWithPartialReplicaScaleUp: false,
+			},
+			workload: utiltestingapi.MakeWorkload(testWorkloadName, testWorkloadNamespace).
+				Annotation(workloadslicing.EnabledAnnotationKey, workloadslicing.EnabledAnnotationValue).
+				PodSets(*utiltestingapi.MakePodSet("main", 10).PartialScaleUpMinCount(5).Obj()).
+				Obj(),
+			wantErr: field.ErrorList{
+				field.Forbidden(podSetsPath.Index(0).Child("partialScaleUp"), ""),
+			}.ToAggregate(),
+		},
+		"typed floor requires an elastic workload": {
+			featureGates: map[featuregate.Feature]bool{
+				features.ElasticJobsViaWorkloadSlices:                          true,
+				features.ElasticJobsViaWorkloadSlicesWithPartialReplicaScaleUp: true,
+			},
+			workload: utiltestingapi.MakeWorkload(testWorkloadName, testWorkloadNamespace).
+				PodSets(*utiltestingapi.MakePodSet("main", 10).PartialScaleUpMinCount(5).Obj()).
+				Obj(),
+			wantErr: field.ErrorList{
+				field.Forbidden(podSetsPath.Index(0).Child("partialScaleUp"), ""),
+			}.ToAggregate(),
+		},
+		"elastic podSet cannot combine a typed floor with legacy minCount": {
+			featureGates: map[featuregate.Feature]bool{
+				features.ElasticJobsViaWorkloadSlices:                          true,
+				features.ElasticJobsViaWorkloadSlicesWithPartialReplicaScaleUp: true,
+			},
+			workload: utiltestingapi.MakeWorkload(testWorkloadName, testWorkloadNamespace).
+				Annotation(workloadslicing.EnabledAnnotationKey, workloadslicing.EnabledAnnotationValue).
+				PodSets(*utiltestingapi.MakePodSet("main", 10).PartialScaleUpMinCount(5).SetMinimumCount(5).Obj()).
+				Obj(),
+			wantErr: field.ErrorList{
+				field.Invalid(podSetsPath, 1, ""),
+			}.ToAggregate(),
+		},
 		"elastic partial scale-up floors on several podSets are accepted": {
 			featureGates: map[featuregate.Feature]bool{
 				features.ElasticJobsViaWorkloadSlicesWithPartialReplicaScaleUp: true,
@@ -2091,9 +2129,13 @@ func TestValidateWorkloadUpdateScaleDownPartialScaleUp(t *testing.T) {
 			newCount: 0,
 			newFloor: new(int32(0)),
 		},
-		"stage one writes a legacy floor when an admitted floorless slice shrinks": {
-			newCount:    1,
-			newMinCount: new(int32(1)),
+		"allow a count-only update when an admitted floorless slice shrinks": {
+			newCount: 1,
+		},
+		"reject adding a legacy floor when an admitted floorless slice shrinks": {
+			newCount:      1,
+			newMinCount:   new(int32(1)),
+			wantImmutable: true,
 		},
 		"set a floor on scale-down": {
 			newCount: 1,
@@ -2119,6 +2161,9 @@ func TestValidateWorkloadUpdateScaleDownPartialScaleUp(t *testing.T) {
 		"gate rollback allows capping a stored legacy minimum": {
 			oldMinCount: new(int32(4)), newCount: 1, newMinCount: new(int32(1)), disablePartialScaleUp: true,
 		},
+		"gate rollback allows retaining an unchanged typed floor": {
+			oldFloor: new(int32(2)), newCount: 4, newFloor: new(int32(2)), disablePartialScaleUp: true,
+		},
 		"gate rollback allows capping a stored typed minimum": {
 			oldFloor: new(int32(4)), newCount: 1, newFloor: new(int32(1)), disablePartialScaleUp: true,
 		},
@@ -2127,6 +2172,9 @@ func TestValidateWorkloadUpdateScaleDownPartialScaleUp(t *testing.T) {
 		},
 		"the legacy minimum tracks a smaller target before admission checks pass": {
 			oldMinCount: new(int32(4)), newCount: 1, newMinCount: new(int32(1)), quotaReservedOnly: true,
+		},
+		"keep a lower legacy minimum on shrink before admission checks pass": {
+			oldMinCount: new(int32(1)), newCount: 3, newMinCount: new(int32(1)), quotaReservedOnly: true,
 		},
 		"reject dropping an admitted legacy floor": {
 			oldMinCount: new(int32(2)), newCount: 4, wantImmutable: true,

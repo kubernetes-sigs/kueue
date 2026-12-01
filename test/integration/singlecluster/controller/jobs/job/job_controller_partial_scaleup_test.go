@@ -21,6 +21,7 @@ import (
 	"github.com/onsi/gomega"
 	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
+	apimeta "k8s.io/apimachinery/pkg/api/meta"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	configapi "sigs.k8s.io/kueue/apis/config/v1beta2"
@@ -344,5 +345,85 @@ var _ = ginkgo.Describe("Job with partial replica scale-up for elastic jobs", gi
 
 		ginkgo.By("the job starts on the readmitted slice")
 		behavioral.ExpectJobUnsuspended(ctx, k8sClient, client.ObjectKeyFromObject(testJob))
+	})
+
+	ginkgo.When("the initial slice is resized while it holds no quota", func() {
+		var testJob *batchv1.Job
+
+		ginkgo.BeforeEach(func() {
+			gomega.Eventually(func(g gomega.Gomega) {
+				g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(clusterQueue), clusterQueue)).Should(gomega.Succeed())
+				behavioral.SetResourceNominalQuota(clusterQueue, corev1.ResourceCPU, "2")
+				g.Expect(k8sClient.Update(ctx, clusterQueue)).Should(gomega.Succeed())
+			}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
+
+			testJob = testingjob.MakeJob("history", ns.Name).
+				SetAnnotation(workloadslicing.EnabledAnnotationKey, workloadslicing.EnabledAnnotationValue).
+				SetAnnotation(constants.ElasticJobScaleUpStrategyAnnotationKey, constants.ElasticJobScaleUpStrategyPartial).
+				Indexed(true).
+				Queue(kueue.LocalQueueName(localQueue.Name)).
+				Request(corev1.ResourceCPU, "1").
+				Parallelism(1).
+				Completions(1).
+				Obj()
+		})
+
+		ginkgo.It("Should partially readmit a previously admitted initial slice down to its previous target", func() {
+			ginkgo.By("admitting the job at 1 replica")
+			behavioral.MustCreate(ctx, k8sClient, testJob)
+			initialSlice := &behavioral.ExpectWorkloadsInNamespace(ctx, k8sClient, ns.Name, 1)[0]
+			behavioral.ExpectPodSetAdmittedCount(ctx, k8sClient, initialSlice, kueue.DefaultPodSetName, 1)
+
+			ginkgo.By("evicting the slice by draining the ClusterQueue")
+			behavioral.SetClusterQueueStopPolicy(ctx, k8sClient, clusterQueue, kueue.HoldAndDrain)
+			gomega.Eventually(func(g gomega.Gomega) {
+				g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(initialSlice), initialSlice)).Should(gomega.Succeed())
+				g.Expect(apimeta.IsStatusConditionTrue(initialSlice.Status.Conditions, kueue.WorkloadEvicted)).Should(gomega.BeTrue())
+				g.Expect(initialSlice.Status.Admission).Should(gomega.BeNil())
+			}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
+
+			ginkgo.By("scaling the job to 4 replicas, which resizes the same slice")
+			scaleJob(testJob, 4)
+			uid := initialSlice.UID
+			gomega.Eventually(func(g gomega.Gomega) {
+				g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(initialSlice), initialSlice)).Should(gomega.Succeed())
+				g.Expect(initialSlice.UID).Should(gomega.Equal(uid))
+				g.Expect(initialSlice.Spec.PodSets[0].Count).Should(gomega.Equal(int32(4)))
+			}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
+
+			ginkgo.By("resuming the ClusterQueue, which has quota for 2 of the 4 replicas")
+			behavioral.SetClusterQueueStopPolicy(ctx, k8sClient, clusterQueue, kueue.None)
+			behavioral.ExpectPodSetAdmittedCount(ctx, k8sClient, initialSlice, kueue.DefaultPodSetName, 2)
+		})
+
+		ginkgo.It("Should keep a never admitted initial slice pending until its full target fits", func() {
+			ginkgo.By("creating the job at 1 replica while the ClusterQueue is held")
+			behavioral.SetClusterQueueStopPolicy(ctx, k8sClient, clusterQueue, kueue.HoldAndDrain)
+			behavioral.MustCreate(ctx, k8sClient, testJob)
+			initialSlice := &behavioral.ExpectWorkloadsInNamespace(ctx, k8sClient, ns.Name, 1)[0]
+			gomega.Expect(initialSlice.Status.Admission).Should(gomega.BeNil())
+
+			ginkgo.By("scaling the job to 4 replicas, which resizes the same slice")
+			scaleJob(testJob, 4)
+			uid := initialSlice.UID
+			gomega.Eventually(func(g gomega.Gomega) {
+				g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(initialSlice), initialSlice)).Should(gomega.Succeed())
+				g.Expect(initialSlice.UID).Should(gomega.Equal(uid))
+				g.Expect(initialSlice.Spec.PodSets[0].Count).Should(gomega.Equal(int32(4)))
+			}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
+
+			ginkgo.By("resuming the ClusterQueue, which has quota for 2 of the 4 replicas")
+			behavioral.SetClusterQueueStopPolicy(ctx, k8sClient, clusterQueue, kueue.None)
+
+			ginkgo.By("the scheduler rejects the slice for its full target of 4")
+			gomega.Eventually(func(g gomega.Gomega) {
+				g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(initialSlice), initialSlice)).Should(gomega.Succeed())
+				g.Expect(initialSlice.Status.Admission).Should(gomega.BeNil())
+				cond := apimeta.FindStatusCondition(initialSlice.Status.Conditions, kueue.WorkloadQuotaReserved)
+				g.Expect(cond).ShouldNot(gomega.BeNil())
+				g.Expect(cond.Message).Should(gomega.ContainSubstring("insufficient quota for cpu"))
+				g.Expect(cond.Message).Should(gomega.ContainSubstring("capacity (2)"))
+			}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
+		})
 	})
 })

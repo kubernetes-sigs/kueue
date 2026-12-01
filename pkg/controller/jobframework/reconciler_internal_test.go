@@ -159,10 +159,15 @@ func TestClearUnusableMinCounts(t *testing.T) {
 		wl                   *kueue.Workload
 		wantMinCountsCleared bool
 	}{
-		"PartialAdmission enabled: minCount is kept regardless of elastic status": {
+		"PartialAdmission enabled, non-elastic workload: minCount is kept": {
 			partialAdmission:     true,
 			wl:                   nonElastic,
 			wantMinCountsCleared: false,
+		},
+		"PartialAdmission enabled, elastic workload but partial scale-up disabled: minCount is cleared": {
+			partialAdmission:     true,
+			wl:                   elastic,
+			wantMinCountsCleared: true,
 		},
 		"both features disabled: minCount is cleared": {
 			wl:                   nonElastic,

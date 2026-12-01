@@ -388,6 +388,12 @@ func TestApplyWorkloadSliceCounts(t *testing.T) {
 		AdmittedAt(true, now)
 	pendingElasticWorkload := utiltestingapi.MakeWorkload("elastic", "test").
 		Annotation(constants.ElasticJobAnnotation, "true")
+	reservedElasticWorkload := pendingElasticWorkload.Clone().
+		ReserveQuotaAt(utiltestingapi.MakeAdmission("cluster-queue").PodSets(
+			utiltestingapi.MakePodSetAssignment("shrink-above-minimum").Count(4).Obj(),
+			utiltestingapi.MakePodSetAssignment("shrink-below-minimum").Count(4).Obj(),
+			utiltestingapi.MakePodSetAssignment("unchanged").Count(4).Obj(),
+		).Obj(), now)
 
 	type args struct {
 		wl     *kueue.Workload
@@ -420,7 +426,7 @@ func TestApplyWorkloadSliceCounts(t *testing.T) {
 				kueue.PodSet{Name: "shrink-to-zero", Count: 0, PartialScaleUp: &kueue.PodSetPartialScaleUp{MinCount: new(int32(0))}},
 			).Obj(),
 		},
-		"set a floor at the new count when an admitted workload without one scales down": {
+		"keep a reserved admitted workload floorless on scale-down": {
 			args: args{
 				wl: elasticWorkload.Clone().PodSets(
 					kueue.PodSet{Name: "workers", Count: 4},
@@ -431,9 +437,30 @@ func TestApplyWorkloadSliceCounts(t *testing.T) {
 			gateEnabled: true,
 			strategy:    constants.ElasticJobScaleUpStrategyPartial,
 			want: elasticWorkload.Clone().PodSets(
-				kueue.PodSet{Name: "workers", Count: 1, MinCount: new(int32(1))},
+				kueue.PodSet{Name: "workers", Count: 1},
 				kueue.PodSet{Name: "head", Count: 1},
 			).Obj(),
+		},
+		"cap reserved legacy minimums while waiting for admission checks": {
+			args: args{
+				wl: reservedElasticWorkload.Clone().
+					PodSets(
+						kueue.PodSet{Name: "shrink-above-minimum", Count: 4, MinCount: new(int32(1))},
+						kueue.PodSet{Name: "shrink-below-minimum", Count: 4, MinCount: new(int32(3))},
+						kueue.PodSet{Name: "unchanged", Count: 4, MinCount: new(int32(1))},
+					).
+					Obj(),
+				counts: PodSetsCounts{"shrink-above-minimum": 3, "shrink-below-minimum": 2, "unchanged": 4},
+			},
+			gateEnabled: true,
+			strategy:    constants.ElasticJobScaleUpStrategyPartial,
+			want: reservedElasticWorkload.Clone().
+				PodSets(
+					kueue.PodSet{Name: "shrink-above-minimum", Count: 3, MinCount: new(int32(1))},
+					kueue.PodSet{Name: "shrink-below-minimum", Count: 2, MinCount: new(int32(2))},
+					kueue.PodSet{Name: "unchanged", Count: 4, MinCount: new(int32(1))},
+				).
+				Obj(),
 		},
 		"no floor with partial scale-up disabled": {
 			args: args{

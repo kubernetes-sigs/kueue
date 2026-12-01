@@ -78,26 +78,27 @@ func PartialScaleUpFloorAfterResize(wl *kueue.Workload, ps *kueue.PodSet, count 
 func ApplyWorkloadSliceCounts(wl *kueue.Workload, counts PodSetsCounts, scaleUpStrategy string) {
 	partial := ElasticPartialScaleUpEnabled(wl) && scaleUpStrategy == constants.ElasticJobScaleUpStrategyPartial
 	if IsElasticWorkload(wl) {
+		reserved := HasQuotaReservation(wl)
 		for i := range wl.Spec.PodSets {
 			ps := &wl.Spec.PodSets[i]
 			count, found := counts[ps.Name]
 			if !found {
 				continue
 			}
-			if partial {
-				floor := PartialScaleUpFloorAfterResize(wl, ps, count)
-				switch {
-				case ps.PartialScaleUp != nil:
-					ps.PartialScaleUp.MinCount = floor
-				case floor != nil:
+			switch {
+			case partial && ps.PartialScaleUp != nil:
+				ps.PartialScaleUp.MinCount = PartialScaleUpFloorAfterResize(wl, ps, count)
+			case partial && !reserved:
+				if floor := PartialScaleUpFloorAfterResize(wl, ps, count); floor != nil {
 					ps.MinCount = floor
-				case ps.MinCount != nil:
+				} else if ps.MinCount != nil {
 					// The legacy scheduler needs the full current target until first admission.
 					ps.MinCount = new(count)
 				}
-			} else if count < ps.Count {
-				// Keep stored floors valid after a gate or strategy change.
-				// Legacy MinCount must also satisfy the CRD constraint MinCount <= Count.
+			case count < ps.Count:
+				// Older MultiKueue workers can reject changes to reserved legacy
+				// minimums. Cap stored floors only when the new count requires it,
+				// including after a gate or strategy change.
 				if ps.MinCount != nil {
 					ps.MinCount = new(min(*ps.MinCount, count))
 				}

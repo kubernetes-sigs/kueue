@@ -49,6 +49,7 @@ import (
 
 	config "sigs.k8s.io/kueue/apis/config/v1beta2"
 	kueue "sigs.k8s.io/kueue/apis/kueue/v1beta2"
+	kueueconstants "sigs.k8s.io/kueue/pkg/constants"
 	"sigs.k8s.io/kueue/pkg/controller/constants"
 	"sigs.k8s.io/kueue/pkg/controller/jobframework"
 	"sigs.k8s.io/kueue/pkg/controller/jobs"
@@ -61,6 +62,7 @@ import (
 	utiltestingapi "sigs.k8s.io/kueue/pkg/util/testing/v1beta2"
 	testingjob "sigs.k8s.io/kueue/pkg/util/testingjobs/job"
 	testingleaderworkerset "sigs.k8s.io/kueue/pkg/util/testingjobs/leaderworkerset"
+	"sigs.k8s.io/kueue/pkg/webhooks"
 	"sigs.k8s.io/kueue/pkg/workload"
 	"sigs.k8s.io/kueue/pkg/workloadslicing"
 )
@@ -6425,5 +6427,60 @@ func TestRemoteElasticFloor(t *testing.T) {
 	local.Spec.PodSets[0].Template.Spec.Containers[0].Image = "example.com/changed"
 	if onlyElasticFloorMigration(local, before) {
 		t.Fatal("unrelated changes should use the existing worker replacement path")
+	}
+}
+
+func TestRemoteScaleDownOfFloorlessSlice(t *testing.T) {
+	now := time.Now().Truncate(time.Second)
+	reserved := utiltestingapi.MakeWorkload("initial", "ns").
+		Annotation(workloadslicing.EnabledAnnotationKey, workloadslicing.EnabledAnnotationValue).
+		PodSets(*utiltestingapi.MakePodSet("workers", 4).Obj()).
+		ReserveQuotaAt(utiltestingapi.MakeAdmission("cq").PodSets(
+			kueue.PodSetAssignment{Name: "workers", Count: new(int32(4))}).Obj(), now)
+	workerBefore := reserved.Clone().Label(kueue.MultiKueueOriginLabel, "manager")
+	wantWorker := workerBefore.Clone().PodSets(*utiltestingapi.MakePodSet("workers", 2).Obj()).Obj()
+
+	cases := map[string]bool{
+		"worker with partial scale-up disabled":     false,
+		"redispatched worker waiting for admission": true,
+	}
+	for name, workerPartialScaleUp := range cases {
+		t.Run(name, func(t *testing.T) {
+			features.SetFeatureGatesDuringTest(t, map[featuregate.Feature]bool{
+				features.ElasticJobsViaWorkloadSlices:                          true,
+				features.ElasticJobsViaWorkloadSlicesWithPartialReplicaScaleUp: true,
+			})
+			manager := reserved.Clone().PastAdmittedTime(0).Obj()
+			workload.ApplyWorkloadSliceCounts(manager, workload.PodSetsCounts{"workers": 2}, kueueconstants.ElasticJobScaleUpStrategyPartial)
+
+			remote := workerBefore.Clone().Obj()
+			worker := utiltesting.NewClientBuilder().WithObjects(remote).
+				WithInterceptorFuncs(interceptor.Funcs{
+					Update: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.UpdateOption) error {
+						var validationErr error
+						t.Run("worker webhook", func(t *testing.T) {
+							features.SetFeatureGateDuringTest(t, features.ElasticJobsViaWorkloadSlicesWithPartialReplicaScaleUp, workerPartialScaleUp)
+							if errs := webhooks.ValidateWorkloadUpdate(obj.(*kueue.Workload), remote); len(errs) != 0 {
+								validationErr = apierrors.NewForbidden(kueue.Resource("workloads"), obj.GetName(), errs.ToAggregate())
+							}
+						})
+						if validationErr != nil {
+							return validationErr
+						}
+						return c.Update(ctx, obj, opts...)
+					},
+				}).Build()
+			updated, err := updateRemoteWorkload(t.Context(), worker, manager, remote)
+			if err != nil || !updated {
+				t.Fatalf("worker scale-down: updated=%v, error=%v", updated, err)
+			}
+			got := &kueue.Workload{}
+			if err := worker.Get(t.Context(), client.ObjectKeyFromObject(remote), got); err != nil {
+				t.Fatal(err)
+			}
+			if diff := cmp.Diff(wantWorker, got, cmpopts.IgnoreFields(metav1.ObjectMeta{}, "ResourceVersion"), cmpopts.EquateEmpty()); diff != "" {
+				t.Errorf("worker Workload after scale-down (-want,+got):\n%s", diff)
+			}
+		})
 	}
 }
