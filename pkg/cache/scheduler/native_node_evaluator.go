@@ -22,6 +22,7 @@ import (
 	"iter"
 
 	"k8s.io/apimachinery/pkg/labels"
+	"k8s.io/apimachinery/pkg/util/sets"
 	corev1helpers "k8s.io/component-helpers/scheduling/corev1"
 	"sigs.k8s.io/controller-runtime/pkg/log"
 
@@ -30,11 +31,13 @@ import (
 	utiltaints "sigs.k8s.io/kueue/pkg/util/taints"
 )
 
-func newNativeNodeEvaluator() simulator.NodeFeasibilityEvaluator {
-	return &nativeNodeEvaluator{}
+func newNativeNodeEvaluator(readyNodes sets.Set[string]) simulator.NodeFeasibilityEvaluator {
+	return &nativeNodeEvaluator{readyNodes: readyNodes}
 }
 
-type nativeNodeEvaluator struct{}
+type nativeNodeEvaluator struct {
+	readyNodes sets.Set[string]
+}
 
 func (s *nativeNodeEvaluator) FindFeasibleNodes(
 	ctx context.Context,
@@ -48,20 +51,24 @@ func (s *nativeNodeEvaluator) FindFeasibleNodes(
 	respectNodeAffinityPreferredEnabled := features.Enabled(features.TASRespectNodeAffinityPreferred)
 
 	for candidate := range candidates {
-		exclusionStats.TotalNodes++
 		nodeObj := candidate.GetNode()
 		domainID := candidate.GetID()
+
+		if nodeObj != nil && !s.readyNodes.Has(nodeObj.Name) {
+			continue
+		}
+		exclusionStats.TotalNodes++
 
 		// 0. Cast to matching candidate
 		matchedCandidate, ok := candidate.(simulator.MatchedCandidate)
 		if !ok {
 			return nil, fmt.Errorf("failed to cast candidate %T to simulator.MatchedCandidate", candidate)
 		}
-
 		if nodeObj == nil {
 			feasibleCandidates = append(feasibleCandidates, matchedCandidate)
 			continue
 		}
+
 		// 1. Check Tolerations against Node Taints
 		nodeTaints := nodeObj.Spec.Taints
 		taint, untolerated := corev1helpers.FindMatchingUntoleratedTaint(logger, nodeTaints, requirements.Tolerations, utiltaints.IsSchedulingTaint, true)

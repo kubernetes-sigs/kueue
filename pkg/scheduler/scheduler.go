@@ -78,7 +78,8 @@ const (
 )
 
 var (
-	realClock = clock.RealClock{}
+	realClock                  = clock.RealClock{}
+	plannersWithDevicesSupport = sets.New(kueue.KueueNative, kueue.KubeSchedulerShallowIntegration)
 )
 
 type Scheduler struct {
@@ -1952,7 +1953,7 @@ func (e *entry) takeDevices(ctx context.Context, log logr.Logger, snapshot *schd
 // deviceAssignments returns the entry's assignment for the device check, or nil when the
 // check does not apply because another assignment planner places without it.
 func (e *entry) deviceAssignments(log logr.Logger, snapshot *schdcache.Snapshot, cq *schdcache.ClusterQueueSnapshot) []kueue.PodSetAssignment {
-	if cq.AssignmentPlanner != kueue.KueueNative || !snapshot.UsesDevices(e.Obj) {
+	if !plannersWithDevicesSupport.Has(cq.AssignmentPlanner) || !snapshot.UsesDevices(e.Obj) {
 		return nil
 	}
 	return e.assignment.ToAPI(log, e.Obj)
