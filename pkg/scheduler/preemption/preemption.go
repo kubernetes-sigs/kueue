@@ -87,8 +87,8 @@ type Preemptor struct {
 	// selection across exhausted strategy iterations (keeping the limit expected to
 	// unlock candidates at the earliest possible time) until TakeBlockingLimit clears it.
 	blockingLimit *policy.BlockingPreemptionLimit
-	// initializationError retains the first constructor failure until drained by the scheduler.
-	initializationError error
+	// candidateSearchError is the first error encountered while searching for preemption candidates.
+	candidateSearchError error
 }
 
 // PreemptionStrategy represents a singular set of ordered potential preemption candidates.
@@ -423,11 +423,11 @@ func (p *Preemptor) TakeBlockingLimit() *policy.BlockingPreemptionLimit {
 	return blockingLimit
 }
 
-// TakeInitializationError returns and clears the first evaluator initialization error
-// since the last call, or nil if none.
-func (p *Preemptor) TakeInitializationError() error {
-	err := p.initializationError
-	p.initializationError = nil
+// TakeCandidateSearchError returns and clears the first error encountered while
+// searching for preemption candidates since the last call, or nil if none.
+func (p *Preemptor) TakeCandidateSearchError() error {
+	err := p.candidateSearchError
+	p.candidateSearchError = nil
 	return err
 }
 
@@ -460,8 +460,8 @@ func (p *Preemptor) newConfigurableEvaluator(ctx context.Context, log logr.Logge
 		*cq.PreemptionConfigName, preemptor, p.candidatesOrdering(log, cq.Name))
 	if err != nil {
 		log.Error(err, "Failed to initialize configurable preemption evaluator", "preemptionConfigName", *cq.PreemptionConfigName)
-		if p.initializationError == nil {
-			p.initializationError = err
+		if p.candidateSearchError == nil {
+			p.candidateSearchError = fmt.Errorf("configurable preemption initialization failed: %w", err)
 		}
 	}
 	return evaluator

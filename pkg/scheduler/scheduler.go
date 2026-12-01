@@ -338,7 +338,7 @@ func (e *entry) recordAssignment(r assignmentResult) {
 	e.retryAt = cmputil.EarliestTime(e.retryAt, r.retryAt)
 	e.inadmissibleMsg = appendBlockingLimitMessage(e.assignment.Message(), r.blockingLimit)
 	if r.preemptionError != nil {
-		diagnostic := fmt.Sprintf("configurable preemption initialization failed: %v. Contact your cluster administrator", r.preemptionError)
+		diagnostic := fmt.Sprintf("error finding preemption candidates: %v. Contact your cluster administrator", r.preemptionError)
 		if e.inadmissibleMsg != "" {
 			diagnostic += "; " + e.inadmissibleMsg
 		}
@@ -1901,7 +1901,7 @@ func (s *Scheduler) getAssignments(ctx context.Context, log logr.Logger, wl *wor
 	// during TAS overlap re-evaluation.
 	result := assignmentResult{retryAt: s.preemptor.TakeRetryAt()}
 	blockingLimit := s.preemptor.TakeBlockingLimit()
-	preemptionError := s.preemptor.TakeInitializationError()
+	preemptionError := s.preemptor.TakeCandidateSearchError()
 	if err != nil {
 		return result, err
 	}

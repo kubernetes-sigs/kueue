@@ -83,7 +83,7 @@ func TestGetAssignmentsPreemptionDiagnostics(t *testing.T) {
 			omitConfig:   true,
 			spotQuota:    "0",
 			wantNotFound: true,
-			wantMessage:  "configurable preemption initialization failed: cannot read PreemptionConfig \"limits-cfg\": preemptionconfigs.kueue.x-k8s.io \"limits-cfg\" not found. Contact your cluster administrator; couldn't assign flavors to pod set main: insufficient quota for cpu in flavor spot, previously considered podsets requests (0) + current podset request (1) > maximum capacity (0), insufficient unused quota for cpu in flavor on-demand, 1 more needed",
+			wantMessage:  "error finding preemption candidates: configurable preemption initialization failed: cannot read PreemptionConfig \"limits-cfg\": preemptionconfigs.kueue.x-k8s.io \"limits-cfg\" not found. Contact your cluster administrator; couldn't assign flavors to pod set main: insufficient quota for cpu in flavor spot, previously considered podsets requests (0) + current podset request (1) > maximum capacity (0), insufficient unused quota for cpu in flavor on-demand, 1 more needed",
 		},
 		"missing config is not reported when fallback flavor fits": {
 			omitConfig: true,
@@ -169,8 +169,8 @@ func TestGetAssignmentsPreemptionDiagnostics(t *testing.T) {
 			} else if result.preemptionError != nil {
 				t.Errorf("unexpected preemption error: %v", result.preemptionError)
 			}
-			if leaked := sched.preemptor.TakeInitializationError(); leaked != nil {
-				t.Errorf("initialization error leaked across assignments: %v", leaked)
+			if leaked := sched.preemptor.TakeCandidateSearchError(); leaked != nil {
+				t.Errorf("candidate search error leaked across assignments: %v", leaked)
 			}
 			if tc.omitConfig {
 				e := entry{}
@@ -237,7 +237,7 @@ func TestSchedulePreemptionLimits(t *testing.T) {
 	vODConsumed := policy.ConsumedLimits{"per-workload": policy.NewConsumedLimit(perWorkloadLimit, "default/v-od")}
 	vSpotConsumed := policy.ConsumedLimits{"per-workload": policy.NewConsumedLimit(perWorkloadLimit, "default/v-spot")}
 
-	missingConfigMessage := "configurable preemption initialization failed: cannot read PreemptionConfig \"missing\": preemptionconfigs.kueue.x-k8s.io \"missing\" not found. Contact your cluster administrator; couldn't assign flavors to pod set main: insufficient unused quota for cpu in flavor default, 1 more needed"
+	missingConfigMessage := "error finding preemption candidates: configurable preemption initialization failed: cannot read PreemptionConfig \"missing\": preemptionconfigs.kueue.x-k8s.io \"missing\" not found. Contact your cluster administrator; couldn't assign flavors to pod set main: insufficient unused quota for cpu in flavor default, 1 more needed"
 	missingConfigIncoming := utiltestingapi.MakeWorkload("incoming", "default").Queue("missing-lq").Request(corev1.ResourceCPU, "1")
 	missingConfigVictim := utiltestingapi.MakeWorkload("victim", "default").Request(corev1.ResourceCPU, "1").SimpleReserveQuota("missing-cq", "default", now)
 
@@ -839,7 +839,7 @@ func TestSchedulePreemptionLimits(t *testing.T) {
 }
 
 func TestPreemptionDiagnosticEvents(t *testing.T) {
-	const diagnostic = "configurable preemption initialization failed: cannot read PreemptionConfig \"config\": upstream returned %s. Contact your cluster administrator"
+	const diagnostic = "error finding preemption candidates: candidate lookup returned %s. Contact your cluster administrator"
 	cases := map[string]struct {
 		assignmentReason string
 		wantMessage      string
@@ -871,7 +871,7 @@ func TestPreemptionDiagnosticEvents(t *testing.T) {
 					Name:   kueue.DefaultPodSetName,
 					Status: *flavorassigner.NewStatus(tc.assignmentReason),
 				}}},
-				preemptionError: errors.New("cannot read PreemptionConfig \"config\": upstream returned %s"),
+				preemptionError: errors.New("candidate lookup returned %s"),
 			})
 			sched.requeueAndUpdate(ctx, e)
 			want := []utiltesting.EventRecord{{
