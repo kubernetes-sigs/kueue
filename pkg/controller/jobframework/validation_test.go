@@ -1110,7 +1110,7 @@ func TestValidateWorkloadPriorityClassNameNotRemoved(t *testing.T) {
 	}
 }
 
-func TestAdjustmentInputsForUpdate(t *testing.T) {
+func TestResolveLimitRangeForPodSpecUpdates(t *testing.T) {
 	const ns = "ns"
 	listErr := errors.New("list LimitRanges failed")
 	limitRange := utiltesting.MakeLimitRange("limits", ns).WithValue("DefaultRequest", corev1.ResourceCPU, "2").Obj()
@@ -1218,7 +1218,7 @@ func TestAdjustmentInputsForUpdate(t *testing.T) {
 				}).
 				Build()
 
-			got, err := jobframework.AdjustmentInputsForUpdate(ctx, cl, ns, tc.updates...)
+			got, err := jobframework.ResolveLimitRangeForPodSpecUpdates(ctx, cl, ns, tc.updates...)
 			if !errors.Is(err, tc.wantErr) {
 				t.Fatalf("Unexpected adjustment error: got %v, want %v", err, tc.wantErr)
 			}

@@ -236,7 +236,7 @@ func (wh *Webhook) ValidateUpdate(ctx context.Context, oldDS, newDS *disaggregat
 	}
 	var in workload.AdjustmentInputs
 	if features.Enabled(features.ValidateEffectiveRequestsOnPodTemplateUpdate) {
-		if in, err = jobframework.AdjustmentInputsForUpdate(ctx, wh.client, newDS.Namespace, podSpecUpdates(newDS, oldDS)...); err != nil {
+		if in, err = jobframework.ResolveLimitRangeForPodSpecUpdates(ctx, wh.client, newDS.Namespace, podSpecUpdates(newDS, oldDS)...); err != nil {
 			return nil, err
 		}
 	}
@@ -621,8 +621,8 @@ func validateImmutablePodTemplateSpec(newTemplate, oldTemplate *corev1.PodTempla
 	newSpec, oldSpec := &newTemplate.Spec, &oldTemplate.Spec
 	specPath := templatePath.Child("spec")
 	allErrs := jobframework.ValidateImmutablePodGroupPodSpecShape(withEffectiveRequests(newSpec), withEffectiveRequests(oldSpec), specPath)
-	if len(allErrs) == 0 {
-		allErrs = jobframework.ValidateUnchangedEffectiveRequests(newSpec, oldSpec, in, specPath)
+	if len(allErrs) == 0 && features.Enabled(features.ValidateEffectiveRequestsOnPodTemplateUpdate) {
+		allErrs = jobframework.ValidateImmutablePodEffectiveRequests(newSpec, oldSpec, in, specPath)
 	}
 	allErrs = append(allErrs, apivalidation.ValidateImmutableField(
 		tasAnnotationsOf(newTemplate), tasAnnotationsOf(oldTemplate), templatePath.Child("metadata", "annotations"))...)

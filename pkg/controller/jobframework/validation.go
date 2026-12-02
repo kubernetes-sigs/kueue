@@ -381,7 +381,10 @@ func ValidateImmutablePodGroupPodSpec(
 	if errs := ValidateImmutablePodGroupPodSpecShape(newPodSpec, oldPodSpec, fieldPath); len(errs) != 0 {
 		return errs
 	}
-	return ValidateUnchangedEffectiveRequests(newPodSpec, oldPodSpec, in, fieldPath)
+	if !features.Enabled(features.ValidateEffectiveRequestsOnPodTemplateUpdate) {
+		return nil
+	}
+	return ValidateImmutablePodEffectiveRequests(newPodSpec, oldPodSpec, in, fieldPath)
 }
 
 // ValidateImmutablePodGroupPodSpecShape rejects changes to the fields of the
@@ -390,41 +393,27 @@ func ValidateImmutablePodGroupPodSpecShape(newPodSpec, oldPodSpec *corev1.PodSpe
 	return validateImmutablePodGroupPodSpecPath(utilpod.SpecShape(newPodSpec), utilpod.SpecShape(oldPodSpec), fieldPath)
 }
 
-// ValidateUnchangedEffectiveRequests rejects an update of the PodSpec that
+// ValidateImmutablePodEffectiveRequests rejects an update of the PodSpec that
 // changes the effective requests of the pods, computed with the given inputs.
-// It is a no-op when the ValidateEffectiveRequestsOnPodTemplateUpdate feature
-// gate is disabled.
-func ValidateUnchangedEffectiveRequests(newPodSpec, oldPodSpec *corev1.PodSpec, in workload.AdjustmentInputs, fieldPath *field.Path) field.ErrorList {
-	if !features.Enabled(features.ValidateEffectiveRequestsOnPodTemplateUpdate) {
-		return nil
-	}
-	if err := EffectiveRequestsChangedError(newPodSpec, oldPodSpec, in, fieldPath); err != nil {
-		return field.ErrorList{err}
-	}
-	return nil
-}
-
-// EffectiveRequestsChangedError returns a Forbidden error that lists the changed
-// effective requests per pod, or nil when they are unchanged.
-func EffectiveRequestsChangedError(newPodSpec, oldPodSpec *corev1.PodSpec, in workload.AdjustmentInputs, fieldPath *field.Path) *field.Error {
+func ValidateImmutablePodEffectiveRequests(newPodSpec, oldPodSpec *corev1.PodSpec, in workload.AdjustmentInputs, fieldPath *field.Path) field.ErrorList {
 	changes := workload.EffectiveRequestsChanges(newPodSpec, oldPodSpec, in)
 	if len(changes) == 0 {
 		return nil
 	}
-	return field.Forbidden(fieldPath, fmt.Sprintf(
+	return field.ErrorList{field.Forbidden(fieldPath, fmt.Sprintf(
 		"%s (per pod: %s)", EffectiveRequestsChangedErrMessage, strings.Join(changes, ", "),
-	))
+	))}
 }
 
 type PodSpecUpdate struct {
 	New, Old *corev1.PodSpec
 }
 
-// AdjustmentInputsForUpdate returns the inputs to compute the effective requests
+// ResolveLimitRangeForPodSpecUpdates returns the inputs to compute the effective requests
 // of the pods of the updated PodSpecs with. It lists the LimitRanges of the
 // namespace only when an update changes the fields that the effective requests
 // depend on, because otherwise the effective requests cannot change.
-func AdjustmentInputsForUpdate(ctx context.Context, c client.Client, namespace string, updates ...PodSpecUpdate) (workload.AdjustmentInputs, error) {
+func ResolveLimitRangeForPodSpecUpdates(ctx context.Context, c client.Client, namespace string, updates ...PodSpecUpdate) (workload.AdjustmentInputs, error) {
 	var in workload.AdjustmentInputs
 	if !slices.ContainsFunc(updates, func(u PodSpecUpdate) bool { return !sameEffectiveRequestInputs(u.New, u.Old) }) {
 		return in, nil

@@ -270,7 +270,7 @@ func (wh *Webhook) ValidateUpdate(ctx context.Context, oldObj, newObj *leaderwor
 		partition := rollingUpdatePartition(newLeaderWorkerSet)
 		var in workload.AdjustmentInputs
 		if features.Enabled(features.AllowMutatingContainersWhenEffectiveRequestsDontChange) || features.Enabled(features.ValidateEffectiveRequestsOnPodTemplateUpdate) {
-			if in, err = jobframework.AdjustmentInputsForUpdate(
+			if in, err = jobframework.ResolveLimitRangeForPodSpecUpdates(
 				ctx, wh.client, newLeaderWorkerSet.Namespace, podSpecUpdates(newLeaderWorkerSet, oldLeaderWorkerSet)...,
 			); err != nil {
 				return nil, err
@@ -532,11 +532,11 @@ func validateContainersUpdate(newPodSpec, oldPodSpec *corev1.PodSpec, in workloa
 	oldRest.InitContainers, oldRest.Containers = nil, nil
 	restErrs := jobframework.ValidateImmutablePodGroupPodSpecShape(&newRest, &oldRest, fieldPath)
 
-	var effectiveRequestsErr *field.Error
+	var allErrs field.ErrorList
 	shapeChanged := !sameContainersShape(newPodSpec, oldPodSpec)
 	if features.Enabled(features.ValidateEffectiveRequestsOnPodTemplateUpdate) {
 		if len(restErrs) == 0 {
-			effectiveRequestsErr = jobframework.EffectiveRequestsChangedError(newPodSpec, oldPodSpec, in, fieldPath)
+			allErrs = jobframework.ValidateImmutablePodEffectiveRequests(newPodSpec, oldPodSpec, in, fieldPath)
 		}
 	} else if shapeChanged {
 		// Compare against the rest of the old pod spec, so that only the containers
@@ -546,21 +546,17 @@ func validateContainersUpdate(newPodSpec, oldPodSpec *corev1.PodSpec, in workloa
 		withNewContainers := *oldPodSpec
 		withNewContainers.InitContainers = newPodSpec.InitContainers
 		withNewContainers.Containers = newPodSpec.Containers
-		effectiveRequestsErr = jobframework.EffectiveRequestsChangedError(&withNewContainers, oldPodSpec, in, fieldPath)
+		allErrs = jobframework.ValidateImmutablePodEffectiveRequests(&withNewContainers, oldPodSpec, in, fieldPath)
 	}
 
-	var allErrors field.ErrorList
-	if effectiveRequestsErr != nil {
-		allErrors = append(allErrors, effectiveRequestsErr)
-	}
 	// The host ports are checked only when the requests or the ports of the
 	// containers change, as without ValidateEffectiveRequestsOnPodTemplateUpdate,
 	// so that the feature gate rejects only changes to the effective requests.
 	// For example, turning on hostNetwork keeps being accepted.
 	if shapeChanged {
-		allErrors = append(allErrors, validateNoAddedHostPorts(newPodSpec, oldPodSpec, fieldPath)...)
+		allErrs = append(allErrs, validateNoAddedHostPorts(newPodSpec, oldPodSpec, fieldPath)...)
 	}
-	return append(allErrors, restErrs...)
+	return append(allErrs, restErrs...)
 }
 
 // hostPort is a host port of a container. The scheduler reserves the host ports

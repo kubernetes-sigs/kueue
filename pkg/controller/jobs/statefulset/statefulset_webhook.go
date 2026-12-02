@@ -226,7 +226,7 @@ func (wh *Webhook) ValidateUpdate(ctx context.Context, oldSTSObj, newSTSObj *app
 		newPodSpec, oldPodSpec := &newStatefulSet.Spec.Template.Spec, &oldStatefulSet.Spec.Template.Spec
 		var in workload.AdjustmentInputs
 		if features.Enabled(features.ValidateEffectiveRequestsOnPodTemplateUpdate) {
-			if in, err = jobframework.AdjustmentInputsForUpdate(
+			if in, err = jobframework.ResolveLimitRangeForPodSpecUpdates(
 				ctx, wh.client, newStatefulSet.Namespace, jobframework.PodSpecUpdate{New: newPodSpec, Old: oldPodSpec},
 			); err != nil {
 				return nil, err
