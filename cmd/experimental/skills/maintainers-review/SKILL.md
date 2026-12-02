@@ -14,6 +14,8 @@ design. Each rule, with its reason and linked precedents, is in [rules.md](rules
 
 ## How to use
 
+- **Designing a feature or changing core logic** (scheduler, cache, controllers, KEPs).
+  Start with section K, the invariants behind most blocking design feedback.
 - **Writing code or preparing a PR.** Walk the checklist for your diff. Fix `[simple]`
   items directly. For the other rules, change the code or explain your choice in the PR
   description.
@@ -27,7 +29,8 @@ design. Each rule, with its reason and linked precedents, is in [rules.md](rules
 ## Where the rules come from
 
 They are distilled from the review history of the four current Kueue maintainers who
-review most (2022 to 2026). Each profile holds more rules and precedents.
+review most (2022 to 2026), each comment read with its diff and thread. Each profile
+holds more rules and precedents.
 
 | Reviewer | Standing | Profile |
 |---|---|---|
@@ -44,15 +47,16 @@ review most (2022 to 2026). Each profile holds more rules and precedents.
 - [ ] `MR-A2` Send side fixes and refactors as separate PRs; land prep PRs first.
 - [ ] `MR-A3` [simple] Add code with its first user; export only what other packages use.
 - [ ] `MR-A4` Take API changes and new mechanisms through a KEP first.
+- [ ] `MR-A5` Change only the case the issue names; keep every other case as on `main`.
 
 ### B. Simplicity and reuse
 
-- [ ] `MR-B1` [simple] Search for an existing helper, constant or pattern, and reuse it.
+- [ ] `MR-B1` [simple] Reuse existing helpers; two components that decide the same thing call one function.
 - [ ] `MR-B2` [simple] Delete guards, variables and parameters that change nothing; derive state.
 - [ ] `MR-B3` [simple] Use early returns and named functions, not anonymous functions, for logic.
 - [ ] `MR-B4` [simple] Apply each change to sibling integrations and every similar place.
 - [ ] `MR-B5` [simple] Use named constants, `workload.Reference`, `sets.Set` and typed keys.
-- [ ] `MR-B6` Put feature code in its own file or type; keep generic code generic.
+- [ ] `MR-B6` Put feature code in its own file or type; extend `jobframework` hooks before new interfaces.
 - [ ] `MR-B7` Write the simpler code first; back performance claims with numbers.
 
 ### C. Naming and Go style
@@ -70,6 +74,7 @@ review most (2022 to 2026). Each profile holds more rules and precedents.
 - [ ] `MR-D4` Document new fields, enums and exported symbols with user-facing semantics.
 - [ ] `MR-D5` [simple] Update the site docs in the same PR; extend existing pages.
 - [ ] `MR-D6` [simple] Mirror mechanical fixes into zh-CN; leave new prose to its owners.
+- [ ] `MR-D7` [simple] Change install manifests in `config/components/`; keep kustomize and Helm in step.
 
 ### E. Logging, errors, events
 
@@ -86,15 +91,21 @@ review most (2022 to 2026). Each profile holds more rules and precedents.
 - [ ] `MR-F3` Handle `Create` after restarts and know the leader-election behaviour.
 - [ ] `MR-F4` Keep event handlers to filtering; retry by returning errors from `Reconcile`.
 - [ ] `MR-F5` Keep webhooks free of API calls, and check UPDATE as well as CREATE.
+- [ ] `MR-F6` Handle pod groups (`ComposableJob`) in `jobframework` changes that reach them.
+- [ ] `MR-F7` Keep queue-manager and cache locks short; never drop the only trigger of a reconcile.
 
 ### G. Feature gates, API, upgrades
 
-- [ ] `MR-G1` Gate new and risky behaviour; check the gate first; keep gate-off unchanged.
+- [ ] `MR-G1` Gate new Alpha logic and changes to existing objects; check the gate first.
 - [ ] `MR-G2` [simple] Alpha off, Beta on; one versioned gate line named by scope.
-- [ ] `MR-G3` Add the smallest API a user story needs; reuse existing fields first.
-- [ ] `MR-G4` Follow Kubernetes API conventions: `Ref`, conditions, status, enum modes.
-- [ ] `MR-G5` Validate new fields strictly with markers or CEL, and test them.
-- [ ] `MR-G6` Keep old objects, configs and defaults working across upgrades.
+- [ ] `MR-G3` Add the smallest API a user story needs; one mechanism per user story.
+- [ ] `MR-G4` Follow Kubernetes API conventions; one representation per Workload state.
+- [ ] `MR-G5` Validate strictly; rejecting what worked before needs a restoring gate and ACTION REQUIRED.
+- [ ] `MR-G6` Keep users working across upgrades, downgrades and gate-off, by stage.
+- [ ] `MR-G7` Plan each feature gate's exit: GA, an API or config field, or removal.
+- [ ] `MR-G8` Per-workload overrides only tighten what the admin configured.
+- [ ] `MR-G9` Use only Kubernetes APIs every supported Kubernetes version has.
+- [ ] `MR-G10` [simple] Make kueuectl behave like kubectl.
 
 ### H. Tests
 
@@ -102,13 +113,14 @@ review most (2022 to 2026). Each profile holds more rules and precedents.
 - [ ] `MR-H2` Test at the cheapest level, through the entry point, in a realistic setup.
 - [ ] `MR-H3` [simple] Add rows to the existing table test; keep existing cases unchanged.
 - [ ] `MR-H4` [simple] Use `map[string]struct`, `want*` literals, `featureGates` and `cmp.Diff`.
-- [ ] `MR-H5` [simple] Compare errors with `cmpopts.EquateErrors()` against sentinel or typed errors.
+- [ ] `MR-H5` [simple] Compare errors by identity, Kubernetes API errors by value.
 - [ ] `MR-H6` [simple] Build minimal objects inline with the wrappers, using telling values.
 - [ ] `MR-H7` [simple] Write one `ginkgo.It` per scenario; `DescribeTable` only for validation tests.
 - [ ] `MR-H8` [simple] Use `ginkgo.By` steps, `behavioral` timeouts and cleanup that runs on failure.
 - [ ] `MR-H9` [simple] Assert with `g.Expect` and object matchers in place of booleans.
 - [ ] `MR-H10` Test both gate states; set gates per case; use a fake clock.
 - [ ] `MR-H11` Loop-run new integration and e2e tests; fix flakes at the root cause.
+- [ ] `MR-H12` Run new CI checks in `make verify`, test `hack/` scripts, and fail loudly.
 
 ### I. PR, release note, review loop
 
@@ -116,14 +128,31 @@ review most (2022 to 2026). Each profile holds more rules and precedents.
 - [ ] `MR-I2` [simple] State the problem, the chosen approach and how you verified it.
 - [ ] `MR-I3` [simple] Match the title to the diff; use `Fixes #N` only for full fixes.
 - [ ] `MR-I4` [simple] Keep issue refs and AI trailers out of commits; squash when asked.
-- [ ] `MR-I5` Plan cherry-picks for user-observable bug fixes.
+- [ ] `MR-I5` Plan cherry-picks; check each branch has the bug and its gate default.
 - [ ] `MR-I6` [simple] Link a flake issue when you `/retest`.
 - [ ] `MR-I7` [simple] Reply to every thread, resolve after pushing, and rebase on conflicts.
 - [ ] `MR-I8` Disclose AI use, write your replies yourself, say if a real workload hit the bug.
+- [ ] `MR-I9` Pin each dependency once; never raise the `go` minimum in a patch release.
 
 ### J. KEPs
 
 - [ ] `MR-J1` Describe the design, with the API as Go types in Design Details.
 - [ ] `MR-J2` Keep Alpha minimal; write yes-or-no graduation criteria.
-- [ ] `MR-J3` List feature interactions, limitations and what the user sees.
+- [ ] `MR-J3` Decide every feature combination: support, reject in validation, or document.
 - [ ] `MR-J4` [simple] Keep `kep.yaml` milestones, gates and reviewers current.
+- [ ] `MR-J5` Design for all Job integrations, not one.
+- [ ] `MR-J6` Check every claim about today's behaviour against `main`.
+
+### K. Kueue invariants and scope
+
+- [ ] `MR-K1` Charge quota exactly; refuse what Kueue can't charge.
+- [ ] `MR-K2` Write only what Kueue owns, one writer per field; patch strictly.
+- [ ] `MR-K3` Release every finalizer, gate and reservation; give every wait an exit.
+- [ ] `MR-K4` Assume no event order and no fresh cache; walk the interleavings.
+- [ ] `MR-K5` Persist the conditions and values later code relies on.
+- [ ] `MR-K6` Keep the scheduling-equivalence hash in step with its inputs.
+- [ ] `MR-K7` Show a new eviction or preemption trigger can't loop or storm.
+- [ ] `MR-K8` Prevent a bad state where it starts, not downstream.
+- [ ] `MR-K9` MultiKueue: design for both the manager and the worker copy.
+- [ ] `MR-K10` Agree with kube-scheduler, the DRA allocator and core Kubernetes semantics.
+- [ ] `MR-K11` Keep Kueue to queueing and quota; prefer extension points.
