@@ -78,13 +78,18 @@ apiVersion: config.kueue.x-k8s.io/v1beta2
 kind: Configuration
 featureGates:
   ElasticJobsViaWorkloadSlices: true
+  ElasticJobsSliceHistoryLimit: true
 objectRetentionPolicies:
   workloads:
     finishedSliceLimit: 1
 ```
 
-After sequential admissions of `w1`, `w2`, and `w3`, Kueue keeps active `w3`
-and finished `w2`, and deletes `w1`.
+With this limit of `1`, admit `w1`, then `w2`, then `w3`.
+While `w2` is pending, `w1` remains protected.
+After `w2` is admitted, `w1` becomes ordinary history and is retained.
+When `w3` replaces `w2`, `w2` becomes finished and remains protected until
+`w3` is admitted. Kueue then keeps active `w3` and finished `w2`, and deletes
+the older `w1`.
 The example assumes a supported job opted into WorkloadSlices through
 `kueue.x-k8s.io/elastic-job: "true"` and meets its integration's prerequisites.
 
@@ -92,6 +97,9 @@ The example assumes a supported job opted into WorkloadSlices through
 
 The field accepts non-negative `int32` values.
 Negative values are rejected; values that cannot decode as `int32` are invalid.
+A non-null `finishedSliceLimit` requires `ElasticJobsSliceHistoryLimit`.
+Enabling `ElasticJobsSliceHistoryLimit` requires `ElasticJobsViaWorkloadSlices`.
+Configurations violating either requirement are rejected at startup.
 
 ### Handling
 
@@ -103,6 +111,9 @@ Negative values are rejected; values that cannot decode as `int32` are invalid.
 
 An inactive history entry is an unprotected WorkloadSlice with `Finished=True`
 and reason `WorkloadSliceReplaced` or `OutOfSync`.
+Repeated replacements are the main source of excess history; obsolete
+`OutOfSync` slices are also eligible for cleanup.
+Other finished reasons are outside this policy's scope.
 History is collected from WorkloadSlices owned by the elastic job.
 Workloads belonging to another job are not counted or deleted.
 
@@ -117,14 +128,22 @@ Cleanup runs in common job reconciliation for supported elastic integrations:
 Job and owned-Workload events trigger cleanup, including slice completion and
 replacement admission.
 Deletion errors or external finalizers can delay reaching the configured limit.
-Failures are logged without stopping the running job.
+Lookup and deletion failures are logged without stopping the running job.
+If dependency lookup fails, deletion is skipped.
+The next job or owned-Workload event triggers reconciliation, which recalculates
+the history and retries cleanup. No separate retry timer is introduced.
+Logs provide diagnostics for this administrative cleanup; no new events,
+conditions, or metrics are added.
+If configured, `afterFinished` can independently delete expired slices.
 Deleted history is visible as removal of the corresponding Workload objects.
 
 ### Baseline Protection
 
 A pending replacement is a slice that is neither finished nor fully admitted;
 it may already have reserved quota.
-Protect its referenced predecessor and the admitted-capacity baseline selected
+Protect the predecessor named by its
+`kueue.x-k8s.io/workload-slice-replacement-for` annotation and the
+admitted-capacity baseline selected
 under [KEP-14615](../14615-elastic-jobs-provisioning-request-scope/README.md#delta-calculation-and-baseline-tracking).
 The baseline can be a finished slice and need not be the immediately preceding
 request when an intermediate slice was never admitted.
@@ -139,25 +158,34 @@ w2 becomes admitted: w1 is eligible for history cleanup
 
 Protection takes precedence over the count limit, including `0`.
 A predecessor becomes ordinary history when no pending replacement needs it.
-References on admitted or finished slices do not protect history.
-If dependency lookup fails, skip deletion.
+The `replacement-for` annotation on an admitted or finished successor does not
+by itself protect its predecessor.
 
 ### Existing Features and Configuration
 
-This KEP introduces no new feature gate.
-`ElasticJobsViaWorkloadSlices` is the existing prerequisite; when disabled,
-`finishedSliceLimit` is accepted but has no effect.
+`ElasticJobsSliceHistoryLimit` is an Alpha feature gate, disabled by default.
+Its prerequisite and configuration checks are defined in Validation.
 
-`afterFinished` remains independent: either policy can delete an inactive slice.
-Count-based protection does **not** prevent TTL deletion of a finished baseline.
-When relying on baseline retention for incremental ProvisioningRequests, leave
-`afterFinished` unset or `null`; a long finite TTL is not a guarantee.
+Incremental ProvisioningRequests require the Alpha
+`ElasticJobsViaWorkloadSlicesForProvisioningRequests` gate.
+Validated integrations and provisioning classes are listed in
+[KEP-14615](../14615-elastic-jobs-provisioning-request-scope/README.md#workload-integration-validation-status).
+For this combination, leave `afterFinished` unset or `null` to prevent TTL
+deletion of a needed baseline. A very long TTL reduces the risk, but cannot
+guarantee safety if admission takes longer than that TTL.
+`afterFinished` does not check whether a finished slice is still needed;
+count-based protection does not override it.
 The final success/failure Workload remains outside the count limit and can
 still be deleted by `afterFinished`.
 
-Changing the limit requires restarting kueue-controller-manager.
-Unset it or use `null` to disable cleanup, and remove the field before
-downgrading to a version that does not recognize it.
+Changing the limit or feature gates requires restarting
+kueue-controller-manager.
+Unset the limit or use `null` to disable cleanup.
+Clear the limit before disabling `ElasticJobsSliceHistoryLimit`; also disable
+this gate before turning off its prerequisite.
+Before downgrading to a version that does not recognize this feature, remove
+both `finishedSliceLimit` and the `ElasticJobsSliceHistoryLimit` gate setting.
+Otherwise, the unknown field or gate causes startup to fail.
 Deleted history cannot be restored.
 
 ### Risks and Mitigations
@@ -187,9 +215,11 @@ Deleted history cannot be restored.
 ### Graduation Criteria
 
 - **Alpha:** configuration, cleanup, and baseline protection have the planned
-  tests and documentation; cleanup remains opt-in.
-- **Beta:** reported Alpha bugs are fixed, supported elastic integrations are
-  validated, and backlog cleanup has acceptable reconciliation latency.
+  tests and documentation.
+  `ElasticJobsSliceHistoryLimit` is disabled by default.
+- **Beta:** the gate is enabled by default; reported Alpha bugs are fixed,
+  supported elastic integrations are validated, and backlog cleanup has
+  acceptable reconciliation latency.
 - **Stable:** reported Beta bugs are fixed and supported combinations have
   automated regression coverage.
 

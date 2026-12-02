@@ -2,11 +2,12 @@ title: Limit Finished WorkloadSlice History
 kep-number: 19830
 authors:
   - "@zhengchenyu"
-status: provisional
+status: implementable
 creation-date: 2026-12-01
 reviewers:
   - "@mimowo"
   - "@tenzen-y"
+  - "@mbobrovskyi"
 approvers:
   - "@mimowo"
   - "@tenzen-y"
@@ -18,8 +19,10 @@ stage: alpha
 latest-milestone: "v0.22"
 milestone:
   alpha: "v0.22"
-# Existing prerequisite; this KEP introduces no new feature gate.
 feature-gates:
+  - name: ElasticJobsSliceHistoryLimit
+    components:
+      - kueue-controller-manager
   - name: ElasticJobsViaWorkloadSlices
     components:
       - kueue-controller-manager
