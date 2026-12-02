@@ -19,95 +19,152 @@ package queue
 import (
 	"testing"
 
+	"github.com/google/go-cmp/cmp"
+
 	kueue "sigs.k8s.io/kueue/apis/kueue/v1beta2"
 	"sigs.k8s.io/kueue/pkg/controller/constants"
+	utiltestingapi "sigs.k8s.io/kueue/pkg/util/testing/v1beta2"
 )
 
-func TestNewAndParseLocalQueueReference(t *testing.T) {
+func TestNewLocalQueueReference(t *testing.T) {
 	cases := map[string]struct {
 		namespace string
 		name      kueue.LocalQueueName
-		wantRef   LocalQueueReference
+		want      LocalQueueReference
 	}{
 		"basic": {
 			namespace: "team-a",
 			name:      "lq",
-			wantRef:   "team-a/lq",
+			want:      "team-a/lq",
 		},
 		"default queue name": {
 			namespace: "ns",
 			name:      constants.DefaultLocalQueueName,
-			wantRef:   "ns/default",
+			want:      "ns/default",
 		},
 	}
 
 	for name, tc := range cases {
 		t.Run(name, func(t *testing.T) {
-			gotRef := NewLocalQueueReference(tc.namespace, tc.name)
-			if gotRef != tc.wantRef {
-				t.Errorf("NewLocalQueueReference(%q, %q) = %q, want %q", tc.namespace, tc.name, gotRef, tc.wantRef)
-			}
-
-			gotNS, gotName, err := ParseLocalQueueReference(gotRef)
-			if err != nil {
-				t.Fatalf("ParseLocalQueueReference(%q) unexpected error: %v", gotRef, err)
-			}
-			if gotNS != tc.namespace || gotName != tc.name {
-				t.Errorf("ParseLocalQueueReference(%q) = (%q, %q), want (%q, %q)", gotRef, gotNS, gotName, tc.namespace, tc.name)
-			}
-
-			mustNS, mustName := MustParseLocalQueueReference(gotRef)
-			if mustNS != tc.namespace || mustName != tc.name {
-				t.Errorf("MustParseLocalQueueReference(%q) = (%q, %q), want (%q, %q)", gotRef, mustNS, mustName, tc.namespace, tc.name)
+			got := NewLocalQueueReference(tc.namespace, tc.name)
+			if diff := cmp.Diff(tc.want, got); diff != "" {
+				t.Errorf("NewLocalQueueReference(%q, %q) mismatch (-want,+got):\n%s", tc.namespace, tc.name, diff)
 			}
 		})
 	}
 }
 
-func TestParseLocalQueueReferenceInvalid(t *testing.T) {
-	cases := map[string]LocalQueueReference{
-		"empty":             "",
-		"missing separator": "only-namespace",
-		"too many parts":    "too/many/parts",
-	}
-	for name, ref := range cases {
-		t.Run(name, func(t *testing.T) {
-			_, _, err := ParseLocalQueueReference(ref)
-			if err == nil {
-				t.Fatalf("ParseLocalQueueReference(%q) want error, got nil", ref)
-			}
-		})
-	}
-}
-
-func TestMustParseLocalQueueReferencePanics(t *testing.T) {
-	defer func() {
-		if recover() == nil {
-			t.Fatal("MustParseLocalQueueReference() did not panic on invalid ref")
-		}
-	}()
-	MustParseLocalQueueReference("invalid")
-}
-
-func TestKeyHelpers(t *testing.T) {
-	lq := &kueue.LocalQueue{}
-	lq.Name = "user-lq"
-	lq.Namespace = "ns1"
-	if got, want := Key(lq), LocalQueueReference("ns1/user-lq"); got != want {
-		t.Errorf("Key()=%q, want %q", got, want)
-	}
-
-	wl := &kueue.Workload{
-		Spec: kueue.WorkloadSpec{
-			QueueName: "wl-lq",
+func TestParseLocalQueueReference(t *testing.T) {
+	cases := map[string]struct {
+		ref           LocalQueueReference
+		wantNamespace string
+		wantName      kueue.LocalQueueName
+		wantErr       bool
+	}{
+		"valid": {
+			ref:           "team-a/lq",
+			wantNamespace: "team-a",
+			wantName:      "lq",
+		},
+		"empty": {
+			ref:     "",
+			wantErr: true,
+		},
+		"missing separator": {
+			ref:     "only-namespace",
+			wantErr: true,
+		},
+		"too many parts": {
+			ref:     "too/many/parts",
+			wantErr: true,
 		},
 	}
-	wl.Namespace = "ns2"
-	if got, want := KeyFromWorkload(wl), LocalQueueReference("ns2/wl-lq"); got != want {
-		t.Errorf("KeyFromWorkload()=%q, want %q", got, want)
+
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			gotNamespace, gotName, err := ParseLocalQueueReference(tc.ref)
+			if tc.wantErr {
+				if err == nil {
+					t.Fatalf("ParseLocalQueueReference(%q) want error, got nil", tc.ref)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("ParseLocalQueueReference(%q) unexpected error: %v", tc.ref, err)
+			}
+			if diff := cmp.Diff(tc.wantNamespace, gotNamespace); diff != "" {
+				t.Errorf("ParseLocalQueueReference(%q) namespace mismatch (-want,+got):\n%s", tc.ref, diff)
+			}
+			if diff := cmp.Diff(tc.wantName, gotName); diff != "" {
+				t.Errorf("ParseLocalQueueReference(%q) name mismatch (-want,+got):\n%s", tc.ref, diff)
+			}
+		})
+	}
+}
+
+func TestMustParseLocalQueueReference(t *testing.T) {
+	cases := map[string]struct {
+		ref           LocalQueueReference
+		wantNamespace string
+		wantName      kueue.LocalQueueName
+		wantPanic     bool
+	}{
+		"valid": {
+			ref:           "team-a/lq",
+			wantNamespace: "team-a",
+			wantName:      "lq",
+		},
+		"invalid": {
+			ref:       "invalid",
+			wantPanic: true,
+		},
 	}
 
-	if got, want := DefaultQueueKey("ns3"), LocalQueueReference("ns3/default"); got != want {
-		t.Errorf("DefaultQueueKey()=%q, want %q", got, want)
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			if tc.wantPanic {
+				defer func() {
+					if recover() == nil {
+						t.Fatalf("MustParseLocalQueueReference(%q) did not panic", tc.ref)
+					}
+				}()
+				MustParseLocalQueueReference(tc.ref)
+				return
+			}
+
+			gotNamespace, gotName := MustParseLocalQueueReference(tc.ref)
+			if diff := cmp.Diff(tc.wantNamespace, gotNamespace); diff != "" {
+				t.Errorf("MustParseLocalQueueReference(%q) namespace mismatch (-want,+got):\n%s", tc.ref, diff)
+			}
+			if diff := cmp.Diff(tc.wantName, gotName); diff != "" {
+				t.Errorf("MustParseLocalQueueReference(%q) name mismatch (-want,+got):\n%s", tc.ref, diff)
+			}
+		})
+	}
+}
+
+func TestKey(t *testing.T) {
+	lq := utiltestingapi.MakeLocalQueue("user-lq", "ns1").Obj()
+	want := LocalQueueReference("ns1/user-lq")
+	got := Key(lq)
+	if diff := cmp.Diff(want, got); diff != "" {
+		t.Errorf("Key() mismatch (-want,+got):\n%s", diff)
+	}
+}
+
+func TestKeyFromWorkload(t *testing.T) {
+	wl := utiltestingapi.MakeWorkload("wl", "ns2").Queue("wl-lq").Obj()
+	want := LocalQueueReference("ns2/wl-lq")
+	got := KeyFromWorkload(wl)
+	if diff := cmp.Diff(want, got); diff != "" {
+		t.Errorf("KeyFromWorkload() mismatch (-want,+got):\n%s", diff)
+	}
+}
+
+func TestDefaultQueueKey(t *testing.T) {
+	want := LocalQueueReference("ns3/default")
+	got := DefaultQueueKey("ns3")
+	if diff := cmp.Diff(want, got); diff != "" {
+		t.Errorf("DefaultQueueKey() mismatch (-want,+got):\n%s", diff)
 	}
 }
