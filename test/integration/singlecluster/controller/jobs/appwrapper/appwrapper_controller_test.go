@@ -578,16 +578,6 @@ var _ = ginkgo.Describe("AppWrapper controller for workloads when only jobs with
 })
 
 var _ = ginkgo.Describe("AppWrapper controller when waitForPodsReady enabled", func() {
-	type podsReadyTestSpec struct {
-		featureGates           map[featuregate.Feature]bool
-		podsScheduled          *metav1.Condition
-		beforeAppWrapperStatus *awv1beta2.AppWrapperStatus
-		beforeCondition        *metav1.Condition
-		appWrapperStatus       awv1beta2.AppWrapperStatus
-		suspended              bool
-		wantCondition          *metav1.Condition
-	}
-
 	var (
 		ns            *corev1.Namespace
 		defaultFlavor *kueue.ResourceFlavor
@@ -615,201 +605,474 @@ var _ = ginkgo.Describe("AppWrapper controller when waitForPodsReady enabled", f
 		behavioral.ExpectObjectToBeDeleted(ctx, k8sClient, defaultFlavor, true)
 	})
 
-	ginkgo.DescribeTable("Single job at different stages of progress towards completion",
-		func(podsReadyTestSpec podsReadyTestSpec) {
-			features.SetFeatureGatesDuringTest(ginkgo.GinkgoTB(), podsReadyTestSpec.featureGates)
-			ginkgo.By("Create a job")
-			awQueueName := "test-queue"
-			aw := testingaw.MakeAppWrapper(awName, ns.Name).
-				Component(testingaw.Component{
-					Template: utiltestingjob.MakeJob("job-0", ns.Name).SetTypeMeta().Obj(),
-				}).
-				Component(testingaw.Component{
-					Template: utiltestingjob.MakeJob("job-1", ns.Name).SetTypeMeta().Obj(),
-				}).
-				Queue(awQueueName).
-				Obj()
+	ginkgo.It("Should set PodsReady=False with WaitForScheduling for unscheduled pods", func() {
+		features.SetFeatureGatesDuringTest(ginkgo.GinkgoTB(), map[featuregate.Feature]bool{
+			features.WaitForPodsReadyUnscheduledTimeout: true,
+		})
+		ginkgo.By("Create an AppWrapper")
+		aw := testingaw.MakeAppWrapper(awName, ns.Name).
+			Component(testingaw.Component{
+				Template: utiltestingjob.MakeJob("job-0", ns.Name).SetTypeMeta().Obj(),
+			}).
+			Component(testingaw.Component{
+				Template: utiltestingjob.MakeJob("job-1", ns.Name).SetTypeMeta().Obj(),
+			}).
+			Queue("test-queue").
+			Obj()
 
-			behavioral.MustCreate(ctx, k8sClient, aw)
-			lookupKey := types.NamespacedName{Name: awName, Namespace: ns.Name}
-			createdAppWrapper := &awv1beta2.AppWrapper{}
-			gomega.Expect(k8sClient.Get(ctx, lookupKey, createdAppWrapper)).Should(gomega.Succeed())
+		behavioral.MustCreate(ctx, k8sClient, aw)
+		lookupKey := types.NamespacedName{Name: awName, Namespace: ns.Name}
+		createdAppWrapper := &awv1beta2.AppWrapper{}
+		gomega.Expect(k8sClient.Get(ctx, lookupKey, createdAppWrapper)).Should(gomega.Succeed())
 
-			ginkgo.By("Fetch the workload created for the AppWrapper")
-			createdWorkload := &kueue.Workload{}
-			wlLookupKey := types.NamespacedName{Name: workloadaw.GetWorkloadNameForAppWrapper(aw.Name, aw.UID), Namespace: ns.Name}
-			gomega.Eventually(func(g gomega.Gomega) {
-				g.Expect(k8sClient.Get(ctx, wlLookupKey, createdWorkload)).Should(gomega.Succeed())
-			}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
+		ginkgo.By("Fetch the workload created for the AppWrapper")
+		createdWorkload := &kueue.Workload{}
+		wlLookupKey := types.NamespacedName{Name: workloadaw.GetWorkloadNameForAppWrapper(aw.Name, aw.UID), Namespace: ns.Name}
+		gomega.Eventually(func(g gomega.Gomega) {
+			g.Expect(k8sClient.Get(ctx, wlLookupKey, createdWorkload)).Should(gomega.Succeed())
+		}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
 
-			ginkgo.By("Admit the workload created for the AppWrapper")
-			admission := utiltestingapi.MakeAdmission("foo").PodSets(
-				kueue.PodSetAssignment{
-					Name: createdWorkload.Spec.PodSets[0].Name,
-					Flavors: map[corev1.ResourceName]kueue.ResourceFlavorReference{
-						corev1.ResourceCPU: "default",
-					},
-				}, kueue.PodSetAssignment{
-					Name: createdWorkload.Spec.PodSets[1].Name,
-					Flavors: map[corev1.ResourceName]kueue.ResourceFlavorReference{
-						corev1.ResourceCPU: "default",
-					},
+		ginkgo.By("Admit the workload created for the AppWrapper")
+		admission := utiltestingapi.MakeAdmission("foo").PodSets(
+			kueue.PodSetAssignment{
+				Name: createdWorkload.Spec.PodSets[0].Name,
+				Flavors: map[corev1.ResourceName]kueue.ResourceFlavorReference{
+					corev1.ResourceCPU: "default",
 				},
-			).Obj()
-			integration.SetQuotaReservation(ctx, k8sClient, wlLookupKey, admission)
-			integration.SyncAdmittedConditionForWorkloads(ctx, k8sClient, createdWorkload)
-			gomega.Expect(k8sClient.Get(ctx, wlLookupKey, createdWorkload)).Should(gomega.Succeed())
-
-			ginkgo.By("Await for the AppWrapper to be unsuspended")
-			gomega.Eventually(func(g gomega.Gomega) {
-				g.Expect(k8sClient.Get(ctx, lookupKey, createdAppWrapper)).Should(gomega.Succeed())
-				g.Expect(createdAppWrapper.Spec.Suspend).Should(gomega.BeFalse())
-			}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
-
-			if podsReadyTestSpec.podsScheduled != nil {
-				integration.SetPodsScheduledCondition(ctx, k8sClient, wlLookupKey, *podsReadyTestSpec.podsScheduled)
-			}
-
-			if podsReadyTestSpec.beforeAppWrapperStatus != nil {
-				ginkgo.By("Update the AppWrapper status to simulate its initial progress towards completion")
-				createdAppWrapper.Status = *podsReadyTestSpec.beforeAppWrapperStatus
-				gomega.Expect(k8sClient.Status().Update(ctx, createdAppWrapper)).Should(gomega.Succeed())
-				gomega.Expect(k8sClient.Get(ctx, lookupKey, createdAppWrapper)).Should(gomega.Succeed())
-			}
-
-			if podsReadyTestSpec.beforeCondition != nil {
-				ginkgo.By("Update the workload status")
-				gomega.Eventually(func(g gomega.Gomega) {
-					g.Expect(k8sClient.Get(ctx, wlLookupKey, createdWorkload)).Should(gomega.Succeed())
-					cond := apimeta.FindStatusCondition(createdWorkload.Status.Conditions, kueue.WorkloadPodsReady)
-					g.Expect(cond).Should(gomega.BeComparableTo(podsReadyTestSpec.beforeCondition, behavioral.IgnoreConditionTimestampsAndObservedGeneration))
-				}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
-			}
-
-			ginkgo.By("Update the AppWrapper status to simulate its progress towards completion")
-			createdAppWrapper.Status = podsReadyTestSpec.appWrapperStatus
-			gomega.Expect(k8sClient.Status().Update(ctx, createdAppWrapper)).Should(gomega.Succeed())
-			gomega.Expect(k8sClient.Get(ctx, lookupKey, createdAppWrapper)).Should(gomega.Succeed())
-
-			if podsReadyTestSpec.suspended {
-				ginkgo.By("Unset admission of the workload to suspend the AppWrapper")
-				integration.SetQuotaReservation(ctx, k8sClient, wlLookupKey, nil)
-				integration.SyncAdmittedConditionForWorkloads(ctx, k8sClient, createdWorkload)
-			}
-
-			ginkgo.By("Verify the PodsReady condition is added")
-			gomega.Eventually(func(g gomega.Gomega) {
-				g.Expect(k8sClient.Get(ctx, wlLookupKey, createdWorkload)).Should(gomega.Succeed())
-				cond := apimeta.FindStatusCondition(createdWorkload.Status.Conditions, kueue.WorkloadPodsReady)
-				g.Expect(cond).Should(gomega.BeComparableTo(podsReadyTestSpec.wantCondition, behavioral.IgnoreConditionTimestampsAndObservedGeneration))
-			}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
-		},
-		ginkgo.Entry("Unscheduled Pods", podsReadyTestSpec{
-			featureGates: map[featuregate.Feature]bool{
-				features.WaitForPodsReadyUnscheduledTimeout: true,
+			}, kueue.PodSetAssignment{
+				Name: createdWorkload.Spec.PodSets[1].Name,
+				Flavors: map[corev1.ResourceName]kueue.ResourceFlavorReference{
+					corev1.ResourceCPU: "default",
+				},
 			},
-			podsScheduled: &metav1.Condition{
-				Status: metav1.ConditionFalse,
-				Reason: kueue.WorkloadWaitForScheduling,
-			},
-			wantCondition: &metav1.Condition{
+		).Obj()
+		integration.SetQuotaReservation(ctx, k8sClient, wlLookupKey, admission)
+		integration.SyncAdmittedConditionForWorkloads(ctx, k8sClient, createdWorkload)
+		gomega.Expect(k8sClient.Get(ctx, wlLookupKey, createdWorkload)).Should(gomega.Succeed())
+
+		ginkgo.By("Await for the AppWrapper to be unsuspended")
+		gomega.Eventually(func(g gomega.Gomega) {
+			g.Expect(k8sClient.Get(ctx, lookupKey, createdAppWrapper)).Should(gomega.Succeed())
+			g.Expect(createdAppWrapper.Spec.Suspend).Should(gomega.BeFalse())
+		}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
+
+		ginkgo.By("Set PodsScheduled=False")
+		integration.SetPodsScheduledCondition(ctx, k8sClient, wlLookupKey, metav1.Condition{
+			Status: metav1.ConditionFalse,
+			Reason: kueue.WorkloadWaitForScheduling,
+		})
+
+		ginkgo.By("Verify PodsReady is updated")
+		gomega.Eventually(func(g gomega.Gomega) {
+			g.Expect(k8sClient.Get(ctx, wlLookupKey, createdWorkload)).Should(gomega.Succeed())
+			cond := apimeta.FindStatusCondition(createdWorkload.Status.Conditions, kueue.WorkloadPodsReady)
+			g.Expect(cond).Should(gomega.BeComparableTo(&metav1.Condition{
 				Type:    kueue.WorkloadPodsReady,
 				Status:  metav1.ConditionFalse,
 				Reason:  kueue.WorkloadWaitForScheduling,
 				Message: "Not all pods are ready or succeeded",
-			},
-		}),
-		ginkgo.Entry("Scheduling observation ignored with feature disabled", podsReadyTestSpec{
-			featureGates: map[featuregate.Feature]bool{
-				features.WaitForPodsReadyUnscheduledTimeout: false,
-			},
-			podsScheduled: &metav1.Condition{
-				Status: metav1.ConditionFalse,
-				Reason: kueue.WorkloadWaitForScheduling,
-			},
-			wantCondition: &metav1.Condition{
-				Type:    kueue.WorkloadPodsReady,
-				Status:  metav1.ConditionFalse,
-				Reason:  kueue.WorkloadWaitForStart,
-				Message: "Not all pods are ready or succeeded",
-			},
-		}),
-		ginkgo.Entry("No progress", podsReadyTestSpec{
-			wantCondition: &metav1.Condition{
-				Type:    kueue.WorkloadPodsReady,
-				Status:  metav1.ConditionFalse,
-				Reason:  kueue.WorkloadWaitForStart,
-				Message: "Not all pods are ready or succeeded",
-			},
-		}),
-		ginkgo.Entry("Running AppWrapper", podsReadyTestSpec{
-			appWrapperStatus: awv1beta2.AppWrapperStatus{
-				Conditions: []metav1.Condition{
-					{
-						Type:               string(awv1beta2.PodsReady),
-						Status:             metav1.ConditionTrue,
-						Reason:             kueue.WorkloadStarted,
-						LastTransitionTime: metav1.NewTime(time.Now()),
-					},
+			}, behavioral.IgnoreConditionTimestampsAndObservedGeneration))
+		}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
+	})
+
+	ginkgo.It("Should ignore unscheduled pods when WaitForPodsReadyUnscheduledTimeout is disabled", func() {
+		features.SetFeatureGatesDuringTest(ginkgo.GinkgoTB(), map[featuregate.Feature]bool{
+			features.WaitForPodsReadyUnscheduledTimeout: false,
+		})
+		ginkgo.By("Create an AppWrapper")
+		aw := testingaw.MakeAppWrapper(awName, ns.Name).
+			Component(testingaw.Component{
+				Template: utiltestingjob.MakeJob("job-0", ns.Name).SetTypeMeta().Obj(),
+			}).
+			Component(testingaw.Component{
+				Template: utiltestingjob.MakeJob("job-1", ns.Name).SetTypeMeta().Obj(),
+			}).
+			Queue("test-queue").
+			Obj()
+
+		behavioral.MustCreate(ctx, k8sClient, aw)
+		lookupKey := types.NamespacedName{Name: awName, Namespace: ns.Name}
+		createdAppWrapper := &awv1beta2.AppWrapper{}
+		gomega.Expect(k8sClient.Get(ctx, lookupKey, createdAppWrapper)).Should(gomega.Succeed())
+
+		ginkgo.By("Fetch the workload created for the AppWrapper")
+		createdWorkload := &kueue.Workload{}
+		wlLookupKey := types.NamespacedName{Name: workloadaw.GetWorkloadNameForAppWrapper(aw.Name, aw.UID), Namespace: ns.Name}
+		gomega.Eventually(func(g gomega.Gomega) {
+			g.Expect(k8sClient.Get(ctx, wlLookupKey, createdWorkload)).Should(gomega.Succeed())
+		}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
+
+		ginkgo.By("Admit the workload created for the AppWrapper")
+		admission := utiltestingapi.MakeAdmission("foo").PodSets(
+			kueue.PodSetAssignment{
+				Name: createdWorkload.Spec.PodSets[0].Name,
+				Flavors: map[corev1.ResourceName]kueue.ResourceFlavorReference{
+					corev1.ResourceCPU: "default",
+				},
+			}, kueue.PodSetAssignment{
+				Name: createdWorkload.Spec.PodSets[1].Name,
+				Flavors: map[corev1.ResourceName]kueue.ResourceFlavorReference{
+					corev1.ResourceCPU: "default",
 				},
 			},
-			wantCondition: &metav1.Condition{
+		).Obj()
+		integration.SetQuotaReservation(ctx, k8sClient, wlLookupKey, admission)
+		integration.SyncAdmittedConditionForWorkloads(ctx, k8sClient, createdWorkload)
+		gomega.Expect(k8sClient.Get(ctx, wlLookupKey, createdWorkload)).Should(gomega.Succeed())
+
+		ginkgo.By("Await for the AppWrapper to be unsuspended")
+		gomega.Eventually(func(g gomega.Gomega) {
+			g.Expect(k8sClient.Get(ctx, lookupKey, createdAppWrapper)).Should(gomega.Succeed())
+			g.Expect(createdAppWrapper.Spec.Suspend).Should(gomega.BeFalse())
+		}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
+
+		ginkgo.By("Set PodsScheduled=False")
+		integration.SetPodsScheduledCondition(ctx, k8sClient, wlLookupKey, metav1.Condition{
+			Status: metav1.ConditionFalse,
+			Reason: kueue.WorkloadWaitForScheduling,
+		})
+
+		ginkgo.By("Verify PodsReady is WaitForStart")
+		wantCondition := &metav1.Condition{
+			Type:    kueue.WorkloadPodsReady,
+			Status:  metav1.ConditionFalse,
+			Reason:  kueue.WorkloadWaitForStart,
+			Message: "Not all pods are ready or succeeded",
+		}
+		gomega.Eventually(func(g gomega.Gomega) {
+			g.Expect(k8sClient.Get(ctx, wlLookupKey, createdWorkload)).Should(gomega.Succeed())
+			cond := apimeta.FindStatusCondition(createdWorkload.Status.Conditions, kueue.WorkloadPodsReady)
+			g.Expect(cond).Should(gomega.BeComparableTo(wantCondition, behavioral.IgnoreConditionTimestampsAndObservedGeneration))
+		}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
+
+		// PodsReady was already WaitForStart before PodsScheduled=False was set,
+		// so the check above can pass before Kueue reacts to it.
+		ginkgo.By("Verify PodsReady stays WaitForStart")
+		gomega.Consistently(func(g gomega.Gomega) {
+			g.Expect(k8sClient.Get(ctx, wlLookupKey, createdWorkload)).Should(gomega.Succeed())
+			cond := apimeta.FindStatusCondition(createdWorkload.Status.Conditions, kueue.WorkloadPodsReady)
+			g.Expect(cond).Should(gomega.BeComparableTo(wantCondition, behavioral.IgnoreConditionTimestampsAndObservedGeneration))
+		}, behavioral.ConsistentDuration, behavioral.ShortInterval).Should(gomega.Succeed())
+	})
+
+	ginkgo.It("Should set PodsReady=False when the AppWrapper makes no progress", func() {
+		ginkgo.By("Create an AppWrapper")
+		aw := testingaw.MakeAppWrapper(awName, ns.Name).
+			Component(testingaw.Component{
+				Template: utiltestingjob.MakeJob("job-0", ns.Name).SetTypeMeta().Obj(),
+			}).
+			Component(testingaw.Component{
+				Template: utiltestingjob.MakeJob("job-1", ns.Name).SetTypeMeta().Obj(),
+			}).
+			Queue("test-queue").
+			Obj()
+
+		behavioral.MustCreate(ctx, k8sClient, aw)
+		lookupKey := types.NamespacedName{Name: awName, Namespace: ns.Name}
+		createdAppWrapper := &awv1beta2.AppWrapper{}
+		gomega.Expect(k8sClient.Get(ctx, lookupKey, createdAppWrapper)).Should(gomega.Succeed())
+
+		ginkgo.By("Fetch the workload created for the AppWrapper")
+		createdWorkload := &kueue.Workload{}
+		wlLookupKey := types.NamespacedName{Name: workloadaw.GetWorkloadNameForAppWrapper(aw.Name, aw.UID), Namespace: ns.Name}
+		gomega.Eventually(func(g gomega.Gomega) {
+			g.Expect(k8sClient.Get(ctx, wlLookupKey, createdWorkload)).Should(gomega.Succeed())
+		}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
+
+		ginkgo.By("Admit the workload created for the AppWrapper")
+		admission := utiltestingapi.MakeAdmission("foo").PodSets(
+			kueue.PodSetAssignment{
+				Name: createdWorkload.Spec.PodSets[0].Name,
+				Flavors: map[corev1.ResourceName]kueue.ResourceFlavorReference{
+					corev1.ResourceCPU: "default",
+				},
+			}, kueue.PodSetAssignment{
+				Name: createdWorkload.Spec.PodSets[1].Name,
+				Flavors: map[corev1.ResourceName]kueue.ResourceFlavorReference{
+					corev1.ResourceCPU: "default",
+				},
+			},
+		).Obj()
+		integration.SetQuotaReservation(ctx, k8sClient, wlLookupKey, admission)
+		integration.SyncAdmittedConditionForWorkloads(ctx, k8sClient, createdWorkload)
+		gomega.Expect(k8sClient.Get(ctx, wlLookupKey, createdWorkload)).Should(gomega.Succeed())
+
+		ginkgo.By("Await for the AppWrapper to be unsuspended")
+		gomega.Eventually(func(g gomega.Gomega) {
+			g.Expect(k8sClient.Get(ctx, lookupKey, createdAppWrapper)).Should(gomega.Succeed())
+			g.Expect(createdAppWrapper.Spec.Suspend).Should(gomega.BeFalse())
+		}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
+
+		ginkgo.By("Verify the PodsReady condition is added")
+		gomega.Eventually(func(g gomega.Gomega) {
+			g.Expect(k8sClient.Get(ctx, wlLookupKey, createdWorkload)).Should(gomega.Succeed())
+			cond := apimeta.FindStatusCondition(createdWorkload.Status.Conditions, kueue.WorkloadPodsReady)
+			g.Expect(cond).Should(gomega.BeComparableTo(&metav1.Condition{
+				Type:    kueue.WorkloadPodsReady,
+				Status:  metav1.ConditionFalse,
+				Reason:  kueue.WorkloadWaitForStart,
+				Message: "Not all pods are ready or succeeded",
+			}, behavioral.IgnoreConditionTimestampsAndObservedGeneration))
+		}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
+	})
+
+	ginkgo.It("Should set PodsReady=True when the AppWrapper is running", func() {
+		ginkgo.By("Create an AppWrapper")
+		aw := testingaw.MakeAppWrapper(awName, ns.Name).
+			Component(testingaw.Component{
+				Template: utiltestingjob.MakeJob("job-0", ns.Name).SetTypeMeta().Obj(),
+			}).
+			Component(testingaw.Component{
+				Template: utiltestingjob.MakeJob("job-1", ns.Name).SetTypeMeta().Obj(),
+			}).
+			Queue("test-queue").
+			Obj()
+
+		behavioral.MustCreate(ctx, k8sClient, aw)
+		lookupKey := types.NamespacedName{Name: awName, Namespace: ns.Name}
+		createdAppWrapper := &awv1beta2.AppWrapper{}
+		gomega.Expect(k8sClient.Get(ctx, lookupKey, createdAppWrapper)).Should(gomega.Succeed())
+
+		ginkgo.By("Fetch the workload created for the AppWrapper")
+		createdWorkload := &kueue.Workload{}
+		wlLookupKey := types.NamespacedName{Name: workloadaw.GetWorkloadNameForAppWrapper(aw.Name, aw.UID), Namespace: ns.Name}
+		gomega.Eventually(func(g gomega.Gomega) {
+			g.Expect(k8sClient.Get(ctx, wlLookupKey, createdWorkload)).Should(gomega.Succeed())
+		}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
+
+		ginkgo.By("Admit the workload created for the AppWrapper")
+		admission := utiltestingapi.MakeAdmission("foo").PodSets(
+			kueue.PodSetAssignment{
+				Name: createdWorkload.Spec.PodSets[0].Name,
+				Flavors: map[corev1.ResourceName]kueue.ResourceFlavorReference{
+					corev1.ResourceCPU: "default",
+				},
+			}, kueue.PodSetAssignment{
+				Name: createdWorkload.Spec.PodSets[1].Name,
+				Flavors: map[corev1.ResourceName]kueue.ResourceFlavorReference{
+					corev1.ResourceCPU: "default",
+				},
+			},
+		).Obj()
+		integration.SetQuotaReservation(ctx, k8sClient, wlLookupKey, admission)
+		integration.SyncAdmittedConditionForWorkloads(ctx, k8sClient, createdWorkload)
+		gomega.Expect(k8sClient.Get(ctx, wlLookupKey, createdWorkload)).Should(gomega.Succeed())
+
+		ginkgo.By("Await for the AppWrapper to be unsuspended")
+		gomega.Eventually(func(g gomega.Gomega) {
+			g.Expect(k8sClient.Get(ctx, lookupKey, createdAppWrapper)).Should(gomega.Succeed())
+			g.Expect(createdAppWrapper.Spec.Suspend).Should(gomega.BeFalse())
+		}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
+
+		ginkgo.By("Update the AppWrapper status to simulate its progress towards completion")
+		createdAppWrapper.Status = awv1beta2.AppWrapperStatus{
+			Conditions: []metav1.Condition{
+				{
+					Type:               string(awv1beta2.PodsReady),
+					Status:             metav1.ConditionTrue,
+					Reason:             kueue.WorkloadStarted,
+					LastTransitionTime: metav1.NewTime(time.Now()),
+				},
+			},
+		}
+		gomega.Expect(k8sClient.Status().Update(ctx, createdAppWrapper)).Should(gomega.Succeed())
+		gomega.Expect(k8sClient.Get(ctx, lookupKey, createdAppWrapper)).Should(gomega.Succeed())
+
+		ginkgo.By("Verify PodsReady is updated")
+		gomega.Eventually(func(g gomega.Gomega) {
+			g.Expect(k8sClient.Get(ctx, wlLookupKey, createdWorkload)).Should(gomega.Succeed())
+			cond := apimeta.FindStatusCondition(createdWorkload.Status.Conditions, kueue.WorkloadPodsReady)
+			g.Expect(cond).Should(gomega.BeComparableTo(&metav1.Condition{
 				Type:    kueue.WorkloadPodsReady,
 				Status:  metav1.ConditionTrue,
 				Reason:  kueue.WorkloadStarted,
 				Message: "All pods reached readiness and the workload is running",
+			}, behavioral.IgnoreConditionTimestampsAndObservedGeneration))
+		}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
+	})
+
+	ginkgo.It("Should set PodsReady=True when the AppWrapper starts running after PodsReady=False", func() {
+		ginkgo.By("Create an AppWrapper")
+		aw := testingaw.MakeAppWrapper(awName, ns.Name).
+			Component(testingaw.Component{
+				Template: utiltestingjob.MakeJob("job-0", ns.Name).SetTypeMeta().Obj(),
+			}).
+			Component(testingaw.Component{
+				Template: utiltestingjob.MakeJob("job-1", ns.Name).SetTypeMeta().Obj(),
+			}).
+			Queue("test-queue").
+			Obj()
+
+		behavioral.MustCreate(ctx, k8sClient, aw)
+		lookupKey := types.NamespacedName{Name: awName, Namespace: ns.Name}
+		createdAppWrapper := &awv1beta2.AppWrapper{}
+		gomega.Expect(k8sClient.Get(ctx, lookupKey, createdAppWrapper)).Should(gomega.Succeed())
+
+		ginkgo.By("Fetch the workload created for the AppWrapper")
+		createdWorkload := &kueue.Workload{}
+		wlLookupKey := types.NamespacedName{Name: workloadaw.GetWorkloadNameForAppWrapper(aw.Name, aw.UID), Namespace: ns.Name}
+		gomega.Eventually(func(g gomega.Gomega) {
+			g.Expect(k8sClient.Get(ctx, wlLookupKey, createdWorkload)).Should(gomega.Succeed())
+		}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
+
+		ginkgo.By("Admit the workload created for the AppWrapper")
+		admission := utiltestingapi.MakeAdmission("foo").PodSets(
+			kueue.PodSetAssignment{
+				Name: createdWorkload.Spec.PodSets[0].Name,
+				Flavors: map[corev1.ResourceName]kueue.ResourceFlavorReference{
+					corev1.ResourceCPU: "default",
+				},
+			}, kueue.PodSetAssignment{
+				Name: createdWorkload.Spec.PodSets[1].Name,
+				Flavors: map[corev1.ResourceName]kueue.ResourceFlavorReference{
+					corev1.ResourceCPU: "default",
+				},
 			},
-		}),
-		ginkgo.Entry("Running AppWrapper; PodsReady=False before", podsReadyTestSpec{
-			beforeCondition: &metav1.Condition{
+		).Obj()
+		integration.SetQuotaReservation(ctx, k8sClient, wlLookupKey, admission)
+		integration.SyncAdmittedConditionForWorkloads(ctx, k8sClient, createdWorkload)
+		gomega.Expect(k8sClient.Get(ctx, wlLookupKey, createdWorkload)).Should(gomega.Succeed())
+
+		ginkgo.By("Await for the AppWrapper to be unsuspended")
+		gomega.Eventually(func(g gomega.Gomega) {
+			g.Expect(k8sClient.Get(ctx, lookupKey, createdAppWrapper)).Should(gomega.Succeed())
+			g.Expect(createdAppWrapper.Spec.Suspend).Should(gomega.BeFalse())
+		}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
+
+		ginkgo.By("Wait for PodsReady=False")
+		gomega.Eventually(func(g gomega.Gomega) {
+			g.Expect(k8sClient.Get(ctx, wlLookupKey, createdWorkload)).Should(gomega.Succeed())
+			cond := apimeta.FindStatusCondition(createdWorkload.Status.Conditions, kueue.WorkloadPodsReady)
+			g.Expect(cond).Should(gomega.BeComparableTo(&metav1.Condition{
 				Type:    kueue.WorkloadPodsReady,
 				Status:  metav1.ConditionFalse,
 				Reason:  kueue.WorkloadWaitForStart,
 				Message: "Not all pods are ready or succeeded",
-			},
-			appWrapperStatus: awv1beta2.AppWrapperStatus{
-				Conditions: []metav1.Condition{
-					{
-						Type:               string(awv1beta2.PodsReady),
-						Status:             metav1.ConditionTrue,
-						Reason:             kueue.WorkloadStarted,
-						LastTransitionTime: metav1.NewTime(time.Now()),
-					},
+			}, behavioral.IgnoreConditionTimestampsAndObservedGeneration))
+		}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
+
+		ginkgo.By("Update the AppWrapper status to simulate its progress towards completion")
+		createdAppWrapper.Status = awv1beta2.AppWrapperStatus{
+			Conditions: []metav1.Condition{
+				{
+					Type:               string(awv1beta2.PodsReady),
+					Status:             metav1.ConditionTrue,
+					Reason:             kueue.WorkloadStarted,
+					LastTransitionTime: metav1.NewTime(time.Now()),
 				},
 			},
-			wantCondition: &metav1.Condition{
+		}
+		gomega.Expect(k8sClient.Status().Update(ctx, createdAppWrapper)).Should(gomega.Succeed())
+		gomega.Expect(k8sClient.Get(ctx, lookupKey, createdAppWrapper)).Should(gomega.Succeed())
+
+		ginkgo.By("Verify PodsReady is updated")
+		gomega.Eventually(func(g gomega.Gomega) {
+			g.Expect(k8sClient.Get(ctx, wlLookupKey, createdWorkload)).Should(gomega.Succeed())
+			cond := apimeta.FindStatusCondition(createdWorkload.Status.Conditions, kueue.WorkloadPodsReady)
+			g.Expect(cond).Should(gomega.BeComparableTo(&metav1.Condition{
 				Type:    kueue.WorkloadPodsReady,
 				Status:  metav1.ConditionTrue,
 				Reason:  kueue.WorkloadStarted,
 				Message: "All pods reached readiness and the workload is running",
-			},
-		}),
-		ginkgo.Entry("AppWrapper suspended; PodsReady=True before", podsReadyTestSpec{
-			beforeAppWrapperStatus: &awv1beta2.AppWrapperStatus{
-				Conditions: []metav1.Condition{
-					{
-						Type:               string(awv1beta2.PodsReady),
-						Status:             metav1.ConditionTrue,
-						Reason:             kueue.WorkloadStarted,
-						LastTransitionTime: metav1.NewTime(time.Now()),
-					},
+			}, behavioral.IgnoreConditionTimestampsAndObservedGeneration))
+		}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
+	})
+
+	ginkgo.It("Should set PodsReady=False when the AppWrapper is suspended after PodsReady=True", func() {
+		ginkgo.By("Create an AppWrapper")
+		aw := testingaw.MakeAppWrapper(awName, ns.Name).
+			Component(testingaw.Component{
+				Template: utiltestingjob.MakeJob("job-0", ns.Name).SetTypeMeta().Obj(),
+			}).
+			Component(testingaw.Component{
+				Template: utiltestingjob.MakeJob("job-1", ns.Name).SetTypeMeta().Obj(),
+			}).
+			Queue("test-queue").
+			Obj()
+
+		behavioral.MustCreate(ctx, k8sClient, aw)
+		lookupKey := types.NamespacedName{Name: awName, Namespace: ns.Name}
+		createdAppWrapper := &awv1beta2.AppWrapper{}
+		gomega.Expect(k8sClient.Get(ctx, lookupKey, createdAppWrapper)).Should(gomega.Succeed())
+
+		ginkgo.By("Fetch the workload created for the AppWrapper")
+		createdWorkload := &kueue.Workload{}
+		wlLookupKey := types.NamespacedName{Name: workloadaw.GetWorkloadNameForAppWrapper(aw.Name, aw.UID), Namespace: ns.Name}
+		gomega.Eventually(func(g gomega.Gomega) {
+			g.Expect(k8sClient.Get(ctx, wlLookupKey, createdWorkload)).Should(gomega.Succeed())
+		}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
+
+		ginkgo.By("Admit the workload created for the AppWrapper")
+		admission := utiltestingapi.MakeAdmission("foo").PodSets(
+			kueue.PodSetAssignment{
+				Name: createdWorkload.Spec.PodSets[0].Name,
+				Flavors: map[corev1.ResourceName]kueue.ResourceFlavorReference{
+					corev1.ResourceCPU: "default",
+				},
+			}, kueue.PodSetAssignment{
+				Name: createdWorkload.Spec.PodSets[1].Name,
+				Flavors: map[corev1.ResourceName]kueue.ResourceFlavorReference{
+					corev1.ResourceCPU: "default",
 				},
 			},
-			beforeCondition: &metav1.Condition{
+		).Obj()
+		integration.SetQuotaReservation(ctx, k8sClient, wlLookupKey, admission)
+		integration.SyncAdmittedConditionForWorkloads(ctx, k8sClient, createdWorkload)
+		gomega.Expect(k8sClient.Get(ctx, wlLookupKey, createdWorkload)).Should(gomega.Succeed())
+
+		ginkgo.By("Await for the AppWrapper to be unsuspended")
+		gomega.Eventually(func(g gomega.Gomega) {
+			g.Expect(k8sClient.Get(ctx, lookupKey, createdAppWrapper)).Should(gomega.Succeed())
+			g.Expect(createdAppWrapper.Spec.Suspend).Should(gomega.BeFalse())
+		}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
+
+		ginkgo.By("Update the AppWrapper status to simulate its initial progress towards completion")
+		createdAppWrapper.Status = awv1beta2.AppWrapperStatus{
+			Conditions: []metav1.Condition{
+				{
+					Type:               string(awv1beta2.PodsReady),
+					Status:             metav1.ConditionTrue,
+					Reason:             kueue.WorkloadStarted,
+					LastTransitionTime: metav1.NewTime(time.Now()),
+				},
+			},
+		}
+		gomega.Expect(k8sClient.Status().Update(ctx, createdAppWrapper)).Should(gomega.Succeed())
+		gomega.Expect(k8sClient.Get(ctx, lookupKey, createdAppWrapper)).Should(gomega.Succeed())
+
+		ginkgo.By("Wait for PodsReady=True")
+		gomega.Eventually(func(g gomega.Gomega) {
+			g.Expect(k8sClient.Get(ctx, wlLookupKey, createdWorkload)).Should(gomega.Succeed())
+			cond := apimeta.FindStatusCondition(createdWorkload.Status.Conditions, kueue.WorkloadPodsReady)
+			g.Expect(cond).Should(gomega.BeComparableTo(&metav1.Condition{
 				Type:    kueue.WorkloadPodsReady,
 				Status:  metav1.ConditionTrue,
 				Reason:  kueue.WorkloadStarted,
 				Message: "All pods reached readiness and the workload is running",
-			},
-			suspended: true,
-			wantCondition: &metav1.Condition{
+			}, behavioral.IgnoreConditionTimestampsAndObservedGeneration))
+		}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
+
+		ginkgo.By("Clear the AppWrapper status")
+		createdAppWrapper.Status = awv1beta2.AppWrapperStatus{}
+		gomega.Expect(k8sClient.Status().Update(ctx, createdAppWrapper)).Should(gomega.Succeed())
+		gomega.Expect(k8sClient.Get(ctx, lookupKey, createdAppWrapper)).Should(gomega.Succeed())
+
+		ginkgo.By("Unset admission of the workload to suspend the AppWrapper")
+		integration.SetQuotaReservation(ctx, k8sClient, wlLookupKey, nil)
+		integration.SyncAdmittedConditionForWorkloads(ctx, k8sClient, createdWorkload)
+
+		ginkgo.By("Verify PodsReady is updated")
+		gomega.Eventually(func(g gomega.Gomega) {
+			g.Expect(k8sClient.Get(ctx, wlLookupKey, createdWorkload)).Should(gomega.Succeed())
+			cond := apimeta.FindStatusCondition(createdWorkload.Status.Conditions, kueue.WorkloadPodsReady)
+			g.Expect(cond).Should(gomega.BeComparableTo(&metav1.Condition{
 				Type:    kueue.WorkloadPodsReady,
 				Status:  metav1.ConditionFalse,
 				Reason:  kueue.WorkloadWaitForStart,
 				Message: "Not all pods are ready or succeeded",
-			},
-		}),
-	)
+			}, behavioral.IgnoreConditionTimestampsAndObservedGeneration))
+		}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
+	})
 })
 
 var _ = ginkgo.Describe("AppWrapper controller interacting with scheduler", func() {
