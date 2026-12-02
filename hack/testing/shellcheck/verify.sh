@@ -55,8 +55,10 @@ if [[ "$#" == 0 ]]; then
 fi
 
 # Download shellcheck-alpine from Docker Hub
-echo "Downloading ShellCheck Docker image..."
-"${DOCKER}" pull "${SHELLCHECK_IMAGE}"
+if ! "${DOCKER}" image inspect "${SHELLCHECK_IMAGE}" >/dev/null 2>&1; then
+  echo "Downloading ShellCheck Docker image..."
+  "${CURRENT_DIR}/../retry.sh" --stream -- "${DOCKER}" pull "${SHELLCHECK_IMAGE}"
+fi
 
 # Run ShellCheck on all shell script files, excluding those in the 'vendor' directory.
 # Configuration loaded from the .shelcheckrc file.
