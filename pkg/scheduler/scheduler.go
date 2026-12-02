@@ -1903,6 +1903,9 @@ func (s *Scheduler) getAssignments(ctx context.Context, log logr.Logger, wl *wor
 	blockingLimit := s.preemptor.TakeBlockingLimit()
 	preemptionError := s.preemptor.TakeCandidateSearchError()
 	if err != nil {
+		if preemptionError != nil {
+			err = fmt.Errorf("error finding preemption candidates: %w. Contact your cluster administrator; %w", preemptionError, err)
+		}
 		return result, err
 	}
 	result.assignment, result.targets = *plan.Assignment, plan.PreemptionTargets
