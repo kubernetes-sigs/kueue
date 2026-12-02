@@ -1389,7 +1389,9 @@ func TestScheduleWorkload(t *testing.T) {
 			podGroups:    []*schedulingv1beta1.PodGroup{testingpodgroup.MakePodGroup("pg", ns).GangMinCount(1).Obj()},
 			pods:         []*corev1.Pod{portPod.Clone().Name("p").UID("p-uid").SchedulingGroup("pg").NodeSelector(corev1.LabelHostname, "node1").Obj()},
 			wantPlacements: simulator.PodPlacements{
-				key("p"): &simulator.PodPlacement{Reasons: []string{"0/2 nodes are available: 1 node(s) didn't have free ports for the requested pod ports, 1 node(s) didn't match Pod's node affinity/selector."}},
+				key("p"): &simulator.PodPlacement{
+					Reasons: []string{"0/2 nodes are available: 1 node(s) didn't have free ports for the requested pod ports, 1 node(s) didn't match Pod's node affinity/selector."},
+				},
 			},
 		},
 		"pods of the workload are each placed on their feasible node": {
@@ -1414,7 +1416,9 @@ func TestScheduleWorkload(t *testing.T) {
 			},
 			wantPlacements: simulator.PodPlacements{
 				key("p1"): &simulator.PodPlacement{Reasons: []string{"minCount (2) cannot be satisfied: 1 scheduled, 0 remaining"}},
-				key("p2"): &simulator.PodPlacement{Reasons: []string{"0/2 nodes are available: 1 node(s) didn't have free ports for the requested pod ports, 1 node(s) didn't match Pod's node affinity/selector."}},
+				key("p2"): &simulator.PodPlacement{
+					Reasons: []string{"0/2 nodes are available: 1 node(s) didn't have free ports for the requested pod ports, 1 node(s) didn't match Pod's node affinity/selector."},
+				},
 			},
 		},
 		// The library tries the Pods in order and stops as soon as gang quorum
@@ -2016,7 +2020,9 @@ func TestScheduleWorkload(t *testing.T) {
 				simulator.WithSimulateEmpty(true),
 			},
 			wantPlacements: simulator.PodPlacements{
-				key("p"): &simulator.PodPlacement{Reasons: []string{"0/2 nodes are available: 1 node(s) didn't have free ports for the requested pod ports, 1 node(s) didn't match Pod's node affinity/selector."}},
+				key("p"): &simulator.PodPlacement{
+					Reasons: []string{"0/2 nodes are available: 1 node(s) didn't have free ports for the requested pod ports, 1 node(s) didn't match Pod's node affinity/selector."},
+				},
 			},
 		},
 	}

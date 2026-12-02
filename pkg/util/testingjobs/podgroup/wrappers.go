@@ -27,7 +27,7 @@ type PodGroupWrapper struct {
 
 // MakePodGroup creates a wrapper for a PodGroup.
 func MakePodGroup(name, namespace string) *PodGroupWrapper {
-	return &PodGroupWrapper{PodGroup: schedulingv1beta1.PodGroup{
+	return &PodGroupWrapper{schedulingv1beta1.PodGroup{
 		Name:      name,
 		Namespace: namespace,
 	}}
