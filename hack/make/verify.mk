@@ -139,6 +139,7 @@ verify-checks: \
 	verify-milestone-pull-test \
 	verify-cherry-pick-pull-test \
 	verify-unit-test-selection \
+	verify-integration-test-selection \
 	verify-make-failure-summary \
 	verify-generation-order \
 	verify-ci-tools \
@@ -389,6 +390,10 @@ verify-cherry-pick-pull-test: verify-tree-prereqs ## cherry_pick_pull shell test
 .PHONY: verify-unit-test-selection
 verify-unit-test-selection: ## Validate unit-test selection and sharding without compiling Go.
 	bash $(PROJECT_DIR)/hack/testing/unit-test-selection_test.sh
+
+.PHONY: verify-integration-test-selection
+verify-integration-test-selection: ## Validate weighted integration sharding without compiling Go.
+	python3 $(PROJECT_DIR)/hack/testing/integration-test-selection_test.py
 
 .PHONY: verify-make-failure-summary
 verify-make-failure-summary: ## Validate the verify failure summary.
