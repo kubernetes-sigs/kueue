@@ -791,28 +791,37 @@ var _ = ginkgo.Describe("MultiKueueDispatcherAllAtOnce", ginkgo.Label("area:mult
 			}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
 		})
 
-		ginkgo.By("marking the manager job active, so the manager keeps the quota after an eviction", func() {
+		ginkgo.By("reserving quota in worker1, so the workload is admitted there", func() {
+			integration.SetQuotaReservation(worker1TestCluster.ctx, worker1TestCluster.client, wlLookupKey, admission)
+			behavioral.ExpectAdmissionCheckState(managerTestCluster.ctx, managerTestCluster.client, wlLookupKey, multiKueueAC.Name, kueue.CheckStateReady)
+		})
+
+		// envtest has no Job controller, so the test reports the running Pods of the
+		// remote Job. MultiKueue copies this status to the manager Job, which keeps the
+		// manager quota after an eviction until the remote Pods terminate.
+		ginkgo.By("reporting an active Pod for the remote job in worker1", func() {
+			startTime := metav1.NewTime(time.Now().Truncate(time.Second))
+			gomega.Eventually(func(g gomega.Gomega) {
+				remoteJob := &batchv1.Job{}
+				g.Expect(worker1TestCluster.client.Get(worker1TestCluster.ctx, client.ObjectKeyFromObject(job), remoteJob)).To(gomega.Succeed())
+				remoteJob.Status.StartTime = &startTime
+				remoteJob.Status.Active = 1
+				remoteJob.Status.Ready = new(int32(1))
+				g.Expect(worker1TestCluster.client.Status().Update(worker1TestCluster.ctx, remoteJob)).To(gomega.Succeed())
+			}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
+
 			gomega.Eventually(func(g gomega.Gomega) {
 				managerJob := &batchv1.Job{}
 				g.Expect(managerTestCluster.client.Get(managerTestCluster.ctx, client.ObjectKeyFromObject(job), managerJob)).To(gomega.Succeed())
-				managerJob.Status.Active = 1
-				g.Expect(managerTestCluster.client.Status().Update(managerTestCluster.ctx, managerJob)).To(gomega.Succeed())
+				g.Expect(managerJob.Status.Active).To(gomega.Equal(int32(1)))
 			}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
 		})
 
-		ginkgo.By("setting the admission check to Retry in the manager", func() {
-			gomega.Eventually(func(g gomega.Gomega) {
-				g.Expect(managerTestCluster.client.Get(managerTestCluster.ctx, wlLookupKey, createdWorkload)).To(gomega.Succeed())
-				g.Expect(workloadpatching.PatchAdmissionStatus(managerTestCluster.ctx, managerTestCluster.client, createdWorkload, behavioral.RealClock, func(wl *kueue.Workload) (bool, error) {
-					acs := kueue.AdmissionCheckState{
-						Name:    kueue.AdmissionCheckReference(multiKueueAC.Name),
-						State:   kueue.CheckStateRetry,
-						Message: "check retry",
-					}
-					return workloadpatching.SetAdmissionCheckState(&wl.Status.AdmissionChecks, acs, behavioral.RealClock), nil
-				})).To(gomega.Succeed())
-			}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
-		})
+		// worker1 is lost while its Pod runs. The manager cannot learn that the Pod
+		// stopped, so the evicted workload keeps its quota.
+		// The BeforeEach recreates workerCluster1 and its kubeconfig Secret for every
+		// spec, so the connection is not restored.
+		behavioral.BreakConnection(managerTestCluster.ctx, managerTestCluster.client, workerCluster1, managersConfigNamespace.Name)
 
 		ginkgo.By("checking the workload is evicted, still holds quota and has no ClusterName", func() {
 			gomega.Eventually(func(g gomega.Gomega) {
