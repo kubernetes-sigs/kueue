@@ -662,7 +662,7 @@ var _ = ginkgo.Describe("AppWrapper controller when waitForPodsReady enabled", f
 			Reason: kueue.WorkloadWaitForScheduling,
 		})
 
-		ginkgo.By("Verify the PodsReady condition is added")
+		ginkgo.By("Verify PodsReady is updated")
 		gomega.Eventually(func(g gomega.Gomega) {
 			g.Expect(k8sClient.Get(ctx, wlLookupKey, createdWorkload)).Should(gomega.Succeed())
 			cond := apimeta.FindStatusCondition(createdWorkload.Status.Conditions, kueue.WorkloadPodsReady)
@@ -732,7 +732,7 @@ var _ = ginkgo.Describe("AppWrapper controller when waitForPodsReady enabled", f
 			Reason: kueue.WorkloadWaitForScheduling,
 		})
 
-		ginkgo.By("Verify the PodsReady condition is added")
+		ginkgo.By("Verify PodsReady is WaitForStart")
 		wantCondition := &metav1.Condition{
 			Type:    kueue.WorkloadPodsReady,
 			Status:  metav1.ConditionFalse,
@@ -747,7 +747,7 @@ var _ = ginkgo.Describe("AppWrapper controller when waitForPodsReady enabled", f
 
 		// PodsReady was already WaitForStart before PodsScheduled=False was set,
 		// so the check above can pass before Kueue reacts to it.
-		ginkgo.By("Verify the PodsReady condition stays unchanged")
+		ginkgo.By("Verify PodsReady stays WaitForStart")
 		gomega.Consistently(func(g gomega.Gomega) {
 			g.Expect(k8sClient.Get(ctx, wlLookupKey, createdWorkload)).Should(gomega.Succeed())
 			cond := apimeta.FindStatusCondition(createdWorkload.Status.Conditions, kueue.WorkloadPodsReady)
@@ -878,7 +878,7 @@ var _ = ginkgo.Describe("AppWrapper controller when waitForPodsReady enabled", f
 		gomega.Expect(k8sClient.Status().Update(ctx, createdAppWrapper)).Should(gomega.Succeed())
 		gomega.Expect(k8sClient.Get(ctx, lookupKey, createdAppWrapper)).Should(gomega.Succeed())
 
-		ginkgo.By("Verify the PodsReady condition is added")
+		ginkgo.By("Verify PodsReady is updated")
 		gomega.Eventually(func(g gomega.Gomega) {
 			g.Expect(k8sClient.Get(ctx, wlLookupKey, createdWorkload)).Should(gomega.Succeed())
 			cond := apimeta.FindStatusCondition(createdWorkload.Status.Conditions, kueue.WorkloadPodsReady)
