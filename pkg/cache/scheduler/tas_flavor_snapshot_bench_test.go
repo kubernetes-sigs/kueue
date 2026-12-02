@@ -93,86 +93,83 @@ func BenchmarkTASFlavorSnapshot(b *testing.B) {
 		"invalidate-every-2-cycles": {invalidationPeriod: 2},
 	}
 
-	for name, topo := range topologies {
+	for topoName, topo := range topologies {
 		for modeName, mode := range modes {
 			flavors := max(1, topo.flavors)
-			runBenchmarkTASFlavorSnapshot(b, topo, flavors, fmt.Sprintf("%s/mode=%s", name, modeName), mode)
+			name := fmt.Sprintf("%s/mode=%s", topoName, modeName)
+			b.Run(name, func(b *testing.B) {
+				b.ReportAllocs()
+				_, log := utiltesting.ContextWithLog(b)
+
+				nodes := buildBenchNodes(topo)
+				levels := []string{benchBlockLabel, benchRackLabel, benchHostLabel}
+
+				tasCache := NewTASCache(nil, resources.NewResourceFormatter())
+				for i := range nodes {
+					tasCache.SyncNode(&nodes[i])
+				}
+
+				if topo.withNonTASPods {
+					for i := range nodes {
+						pod := testingpod.MakePod(fmt.Sprintf("bg-%d", i), "default").
+							NodeName(nodes[i].Name).
+							Request(corev1.ResourceCPU, "1").
+							Request(corev1.ResourceMemory, "1Gi").
+							StatusPhase(corev1.PodRunning).
+							Obj()
+						tasCache.UpdateNonTASUsage(pod, log)
+					}
+				}
+
+				flavorCaches := make([]*TASFlavorCache, flavors)
+				for i := range flavorCaches {
+					flavorCaches[i] = tasCache.NewTASFlavorCache(
+						topologyInformation{Levels: levels},
+						flavorInformation{TopologyName: "default"},
+					)
+				}
+
+				// Build the initial tree outside the timed loop. This makes reuse a
+				// cache-hit-only benchmark and gives the update modes a tree to
+				// invalidate.
+				for _, flavorCache := range flavorCaches {
+					if _, err := flavorCache.snapshot(b.Context(), log, nil); err != nil {
+						b.Fatalf("initial TASFlavorSnapshot creation failed: %v", err)
+					}
+				}
+
+				// Only fields dropped by copyAndStripNode differ, so syncing this must not
+				// bump the nodesCache generation.
+				heartbeatNode := (&testingnode.NodeWrapper{Node: *nodes[0].DeepCopy()}).
+					ResourceVersion("heartbeat").
+					ConditionHeartbeat(corev1.NodeReady, metav1.NewTime(time.Unix(1, 0))).
+					Obj()
+				invalidatingNodes := []*corev1.Node{
+					(&testingnode.NodeWrapper{Node: *nodes[0].DeepCopy()}).
+						StatusAllocatable(corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("97")}).Obj(),
+					(&testingnode.NodeWrapper{Node: *nodes[0].DeepCopy()}).
+						StatusAllocatable(corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("96")}).Obj(),
+				}
+
+				cycle := 0
+				for b.Loop() {
+					switch {
+					case mode.heartbeatUpdate:
+						tasCache.SyncNode(heartbeatNode)
+					case mode.invalidationPeriod > 0 && cycle%mode.invalidationPeriod == 0:
+						update := cycle / mode.invalidationPeriod
+						tasCache.SyncNode(invalidatingNodes[update%len(invalidatingNodes)])
+					}
+					for _, flavorCache := range flavorCaches {
+						if _, err := flavorCache.snapshot(b.Context(), log, nil); err != nil {
+							b.Fatalf("TASFlavorSnapshot creation failed: %v", err)
+						}
+					}
+					cycle++
+				}
+			})
 		}
 	}
-}
-
-func runBenchmarkTASFlavorSnapshot(b *testing.B, topo benchTopology, flavors int, name string, mode benchSnapshotMode) {
-	b.Run(name, func(b *testing.B) {
-		b.ReportAllocs()
-		_, log := utiltesting.ContextWithLog(b)
-
-		nodes := buildBenchNodes(topo)
-		levels := []string{benchBlockLabel, benchRackLabel, benchHostLabel}
-
-		tasCache := NewTASCache(nil, resources.NewResourceFormatter())
-		for i := range nodes {
-			tasCache.SyncNode(&nodes[i])
-		}
-
-		if topo.withNonTASPods {
-			for i := range nodes {
-				pod := testingpod.MakePod(fmt.Sprintf("bg-%d", i), "default").
-					NodeName(nodes[i].Name).
-					Request(corev1.ResourceCPU, "1").
-					Request(corev1.ResourceMemory, "1Gi").
-					StatusPhase(corev1.PodRunning).
-					Obj()
-				tasCache.UpdateNonTASUsage(pod, log)
-			}
-		}
-
-		flavorCaches := make([]*TASFlavorCache, flavors)
-		for i := range flavorCaches {
-			flavorCaches[i] = tasCache.NewTASFlavorCache(
-				topologyInformation{Levels: levels},
-				flavorInformation{TopologyName: "default"},
-			)
-		}
-
-		// Build the initial tree outside the timed loop. This makes reuse a
-		// cache-hit-only benchmark and gives the update modes a tree to
-		// invalidate.
-		for _, flavorCache := range flavorCaches {
-			if _, err := flavorCache.snapshot(b.Context(), log, nil); err != nil {
-				b.Fatalf("initial TASFlavorSnapshot creation failed: %v", err)
-			}
-		}
-
-		// Only fields dropped by copyAndStripNode differ, so syncing this must not
-		// bump the nodesCache generation.
-		heartbeatNode := (&testingnode.NodeWrapper{Node: *nodes[0].DeepCopy()}).
-			ResourceVersion("heartbeat").
-			ConditionHeartbeat(corev1.NodeReady, metav1.NewTime(time.Unix(1, 0))).
-			Obj()
-		invalidatingNodes := []*corev1.Node{
-			(&testingnode.NodeWrapper{Node: *nodes[0].DeepCopy()}).
-				StatusAllocatable(corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("97")}).Obj(),
-			(&testingnode.NodeWrapper{Node: *nodes[0].DeepCopy()}).
-				StatusAllocatable(corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("96")}).Obj(),
-		}
-
-		cycle := 0
-		for b.Loop() {
-			switch {
-			case mode.heartbeatUpdate:
-				tasCache.SyncNode(heartbeatNode)
-			case mode.invalidationPeriod > 0 && cycle%mode.invalidationPeriod == 0:
-				update := cycle / mode.invalidationPeriod
-				tasCache.SyncNode(invalidatingNodes[update%len(invalidatingNodes)])
-			}
-			for _, flavorCache := range flavorCaches {
-				if _, err := flavorCache.snapshot(b.Context(), log, nil); err != nil {
-					b.Fatalf("TASFlavorSnapshot creation failed: %v", err)
-				}
-			}
-			cycle++
-		}
-	})
 }
 
 // assignmentBenchCase describes one BenchmarkTASFlavorAssignment run. levels
@@ -199,49 +196,45 @@ func BenchmarkTASFlavorAssignment(b *testing.B) {
 		"nodes=2500/workersOnly/rackLowest": {topology: topo, levels: rackLowest},
 		"nodes=2500/withLeader/rackLowest":  {topology: topo, levels: rackLowest, withLeader: true},
 	} {
-		runBenchmarkTASFlavorAssignment(b, name, tc)
+		b.Run(name, func(b *testing.B) {
+			b.ReportAllocs()
+			_, log := utiltesting.ContextWithLog(b)
+			topo := tc.topology
+			nodes := buildBenchNodes(topo)
+			levels := tc.levels
+
+			tasCache := NewTASCache(nil, resources.NewResourceFormatter())
+			for i := range nodes {
+				tasCache.SyncNode(&nodes[i])
+			}
+			flavorCache := tasCache.NewTASFlavorCache(
+				topologyInformation{Levels: levels},
+				flavorInformation{TopologyName: "default"},
+			)
+			snapshot, err := flavorCache.snapshot(b.Context(), log, nil)
+			if err != nil {
+				b.Fatalf("TASFlavorSnapshot creation failed: %v", err)
+			}
+
+			requests := balancedPlacementBenchRequests(topo, tc.withLeader)
+			_, readyNodes := tasCache.nodesCache.getAllNodes()
+			evaluator := newNativeNodeEvaluator(readyNodes)
+			result := snapshot.FindTopologyAssignmentsForFlavor(b.Context(), requests, WithNodeFeasibilityEvaluator(evaluator))
+			if failure := result.Failure(); failure != nil {
+				b.Fatalf("balanced placement preflight failed: %s", failure.Reason)
+			}
+			if len(snapshot.domainStates) == snapshot.domainCount {
+				b.Fatal("balanced placement preflight did not clone domain state")
+			}
+
+			for b.Loop() {
+				result = snapshot.FindTopologyAssignmentsForFlavor(b.Context(), requests, WithNodeFeasibilityEvaluator(evaluator))
+			}
+			if failure := result.Failure(); failure != nil {
+				b.Fatalf("repeated balanced placement failed: %s", failure.Reason)
+			}
+		})
 	}
-}
-
-func runBenchmarkTASFlavorAssignment(b *testing.B, name string, tc assignmentBenchCase) {
-	b.Run(name, func(b *testing.B) {
-		b.ReportAllocs()
-		_, log := utiltesting.ContextWithLog(b)
-		topo := tc.topology
-		nodes := buildBenchNodes(topo)
-		levels := tc.levels
-
-		tasCache := NewTASCache(nil, resources.NewResourceFormatter())
-		for i := range nodes {
-			tasCache.SyncNode(&nodes[i])
-		}
-		flavorCache := tasCache.NewTASFlavorCache(
-			topologyInformation{Levels: levels},
-			flavorInformation{TopologyName: "default"},
-		)
-		snapshot, err := flavorCache.snapshot(b.Context(), log, nil)
-		if err != nil {
-			b.Fatalf("TASFlavorSnapshot creation failed: %v", err)
-		}
-
-		requests := balancedPlacementBenchRequests(topo, tc.withLeader)
-		_, readyNodes := tasCache.nodesCache.getAllNodes()
-		evaluator := newNativeNodeEvaluator(readyNodes)
-		result := snapshot.FindTopologyAssignmentsForFlavor(b.Context(), requests, WithNodeFeasibilityEvaluator(evaluator))
-		if failure := result.Failure(); failure != nil {
-			b.Fatalf("balanced placement preflight failed: %s", failure.Reason)
-		}
-		if len(snapshot.domainStates) == snapshot.domainCount {
-			b.Fatal("balanced placement preflight did not clone domain state")
-		}
-
-		for b.Loop() {
-			result = snapshot.FindTopologyAssignmentsForFlavor(b.Context(), requests, WithNodeFeasibilityEvaluator(evaluator))
-		}
-		if failure := result.Failure(); failure != nil {
-			b.Fatalf("repeated balanced placement failed: %s", failure.Reason)
-		}
-	})
 }
 
 func balancedPlacementBenchRequests(topo benchTopology, withLeader bool) FlavorTASRequests {
