@@ -112,9 +112,9 @@ func TestLocalQueueReconcile(t *testing.T) {
 				}).
 				Obj(),
 			initialConsumedResources: queueafs.UsageLedgerEntry{
-				Resources: corev1.ResourceList{
+				Resources: queueafs.UsageFromResourceList(corev1.ResourceList{
 					corev1.ResourceCPU: resource.MustParse("8"),
-				},
+				}),
 				LastUpdate:      now.Add(-5 * time.Minute),
 				StatusAccounted: true,
 			},
@@ -152,9 +152,9 @@ func TestLocalQueueReconcile(t *testing.T) {
 					}).
 				Obj(),
 			wantConsumedResources: &queueafs.UsageLedgerEntry{
-				Resources: corev1.ResourceList{
+				Resources: queueafs.UsageFromResourceList(corev1.ResourceList{
 					corev1.ResourceCPU: resource.MustParse("6"),
-				},
+				}),
 				LastUpdate:      clock.Now(),
 				StatusAccounted: true,
 			},
@@ -173,9 +173,9 @@ func TestLocalQueueReconcile(t *testing.T) {
 				Generation(1).
 				Obj(),
 			initialConsumedResources: queueafs.UsageLedgerEntry{
-				Resources: corev1.ResourceList{
+				Resources: queueafs.UsageFromResourceList(corev1.ResourceList{
 					corev1.ResourceCPU: resource.MustParse("8"),
-				},
+				}),
 				LastUpdate:      clock.Now().Add(-1 * time.Minute),
 				StatusAccounted: true,
 			},
@@ -195,9 +195,9 @@ func TestLocalQueueReconcile(t *testing.T) {
 				).
 				Obj(),
 			wantConsumedResources: &queueafs.UsageLedgerEntry{
-				Resources: corev1.ResourceList{
+				Resources: queueafs.UsageFromResourceList(corev1.ResourceList{
 					corev1.ResourceCPU: resource.MustParse("8"),
-				},
+				}),
 				LastUpdate:      clock.Now().Add(-1 * time.Minute),
 				StatusAccounted: true,
 			},
@@ -217,9 +217,9 @@ func TestLocalQueueReconcile(t *testing.T) {
 				Generation(1).
 				Obj(),
 			initialConsumedResources: queueafs.UsageLedgerEntry{
-				Resources: corev1.ResourceList{
+				Resources: queueafs.UsageFromResourceList(corev1.ResourceList{
 					corev1.ResourceCPU: resource.MustParse("8"),
-				},
+				}),
 				LastUpdate:      now.Add(-5 * time.Minute),
 				StatusAccounted: true,
 			},
@@ -236,9 +236,9 @@ func TestLocalQueueReconcile(t *testing.T) {
 				).
 				Obj(),
 			wantConsumedResources: &queueafs.UsageLedgerEntry{
-				Resources: corev1.ResourceList{
+				Resources: queueafs.UsageFromResourceList(corev1.ResourceList{
 					corev1.ResourceCPU: resource.MustParse("8"),
-				},
+				}),
 				LastUpdate:      now.Add(-5 * time.Minute),
 				StatusAccounted: true,
 			},
