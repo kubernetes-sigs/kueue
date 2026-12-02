@@ -86,6 +86,8 @@ const (
 	ReasonOwnerReferencesAdded   = "OwnerReferencesAdded"
 	ReasonWorkloadNameConflict   = "WorkloadNameConflict"
 	ReasonPodExceedsRoleRequests = "PodExceedsRoleRequests"
+	ReasonPausedByKueue          = "PausedByKueue"
+	ReasonUnpausedByKueue        = "UnpausedByKueue"
 )
 
 const (
@@ -123,6 +125,8 @@ func RegisterIntegration(m *jobframework.IntegrationManager) error {
 // +kubebuilder:rbac:groups=kueue.x-k8s.io,resources=workloads/status,verbs=get;update;patch
 // +kubebuilder:rbac:groups=kueue.x-k8s.io,resources=workloads/finalizers,verbs=update
 // +kubebuilder:rbac:groups=kueue.x-k8s.io,resources=resourceflavors,verbs=get;list;watch
+// +kubebuilder:rbac:groups="apps",resources=deployments,verbs=get;patch
+// +kubebuilder:rbac:groups="apps",resources=replicasets,verbs=get;list;watch
 
 type Reconciler struct {
 	*jobframework.JobReconciler
@@ -200,6 +204,7 @@ var (
 	_ jobframework.TopLevelJob                             = (*Pod)(nil)
 	_ jobframework.JobWithCustomQueueNameChange            = (*Pod)(nil)
 	_ jobframework.JobWithCustomQueueNameChangePreparation = (*Pod)(nil)
+	_ jobframework.JobWithParentSuspension                 = (*Pod)(nil)
 )
 
 // PodOption is a function type that modifies a Pod. It allows customization of a Pod's
@@ -392,6 +397,139 @@ func (p *Pod) Run(ctx context.Context, c client.Client, wl *kueue.Workload, podS
 
 		return nil
 	})
+}
+
+// pauseParentDeployment pauses the Deployment and records the Kueue-managed
+// pause with the tracking annotation. An event reports the persisted change.
+func pauseParentDeployment(ctx context.Context, c client.Client, deploy *appsv1.Deployment, recorder events.EventRecorder) error {
+	if err := clientutil.Patch(ctx, c, deploy, func() (bool, error) {
+		if deploy.Annotations == nil {
+			deploy.Annotations = make(map[string]string, 1)
+		}
+		deploy.Annotations[ctrlconstants.PausedByKueueAnnotation] = "true"
+		deploy.Spec.Paused = true
+		return true, nil
+	}); err != nil {
+		return err
+	}
+	recorder.Eventf(deploy, nil, corev1.EventTypeNormal, ReasonPausedByKueue, ReasonPausedByKueue,
+		"Kueue paused the Deployment while its pods wait for quota admission")
+	return nil
+}
+
+// unpauseParentDeployment lifts a Kueue-managed pause from the Deployment.
+// The message explains to the operator why the pause ended.
+func unpauseParentDeployment(ctx context.Context, c client.Client, deploy *appsv1.Deployment, recorder events.EventRecorder, msg string) error {
+	if err := clientutil.Patch(ctx, c, deploy, func() (bool, error) {
+		delete(deploy.Annotations, ctrlconstants.PausedByKueueAnnotation)
+		deploy.Spec.Paused = false
+		return true, nil
+	}); err != nil {
+		return err
+	}
+	recorder.Eventf(deploy, nil, corev1.EventTypeNormal, ReasonUnpausedByKueue, ReasonUnpausedByKueue,
+		"Kueue unpaused the Deployment: %s", msg)
+	return nil
+}
+
+// SuspendParent pauses the parent Deployment to prevent its progress deadline
+// from firing while pods are scheduling-gated. A pod in a failure state is
+// never masked: the Deployment stays unpaused so progressDeadlineSeconds can
+// surface the error.
+func (p *Pod) SuspendParent(ctx context.Context, c client.Client, recorder events.EventRecorder) error {
+	pod := p.representativePod()
+	if pod == nil || pod.Annotations[podconstants.SuspendedByParentAnnotation] != deploymentconstants.FrameworkName {
+		return nil
+	}
+
+	deploy, err := findParentDeployment(ctx, c, pod)
+	if deploy == nil || err != nil {
+		return err
+	}
+
+	hasGated, hasFailing, err := deploymentPodsState(ctx, c, deploy)
+	if err != nil {
+		return err
+	}
+
+	// Surface the failure through the progress deadline: never pause, and
+	// lift an existing Kueue-managed pause so the deadline can fire.
+	if hasFailing {
+		if deploy.Annotations[ctrlconstants.PausedByKueueAnnotation] != "true" {
+			return nil
+		}
+		return unpauseParentDeployment(ctx, c, deploy, recorder, "a pod failure must surface through the progress deadline")
+	}
+
+	// Also covers user-paused Deployments and terminated pods with no gated
+	// siblings waiting for quota.
+	if deploy.Spec.Paused || !hasGated {
+		return nil
+	}
+
+	return pauseParentDeployment(ctx, c, deploy, recorder)
+}
+
+// ResumeParent lifts the Kueue-managed pause of the parent Deployment once
+// the quota wait is over. The call is level-triggered: while the gate is on,
+// gated pods with no failing sibling keep (or re-establish) the pause, so a
+// failure blip that lifted it does not leave the deadline running against a
+// quota wait once the failing pod recovers. A failing pod is never masked:
+// the Deployment unpauses even while siblings are gated. With the gate off,
+// any Kueue-managed pause is lifted: a disabled feature must not keep owning
+// Deployment state.
+func (p *Pod) ResumeParent(ctx context.Context, c client.Client, recorder events.EventRecorder) error {
+	pod := p.representativePod()
+	if pod == nil || pod.Annotations[podconstants.SuspendedByParentAnnotation] != deploymentconstants.FrameworkName {
+		return nil
+	}
+
+	deploy, err := findParentDeployment(ctx, c, pod)
+	if deploy == nil || err != nil {
+		return err
+	}
+
+	if !features.Enabled(features.DeploymentParentSuspension) {
+		// The feature is disabled: clean up any pause Kueue may own.
+		if deploy.Annotations[ctrlconstants.PausedByKueueAnnotation] != "true" {
+			return nil
+		}
+		return unpauseParentDeployment(ctx, c, deploy, recorder, "the DeploymentParentSuspension feature is disabled")
+	}
+
+	hasGated, hasFailing, err := deploymentPodsState(ctx, c, deploy)
+	if err != nil {
+		return err
+	}
+
+	if hasGated && !hasFailing {
+		// Quota wait continues. A user-managed pause is never overridden.
+		if deploy.Spec.Paused {
+			return nil
+		}
+		return pauseParentDeployment(ctx, c, deploy, recorder)
+	}
+
+	if deploy.Annotations[ctrlconstants.PausedByKueueAnnotation] != "true" {
+		return nil
+	}
+	msg := "no pod is waiting for quota admission"
+	if hasFailing {
+		msg = "a pod failure must surface through the progress deadline"
+	}
+	return unpauseParentDeployment(ctx, c, deploy, recorder, msg)
+}
+
+// representativePod returns a pod from this workload to inspect for owner references.
+func (p *Pod) representativePod() *corev1.Pod {
+	switch {
+	case !p.isGroup:
+		return &p.pod
+	case len(p.list.Items) > 0:
+		return &p.list.Items[0]
+	default:
+		return nil
+	}
 }
 
 func (p *Pod) IsTopLevel() bool {
@@ -676,6 +814,9 @@ func (p *Pod) ForEach(f func(obj runtime.Object)) {
 
 func SetupIndexes(ctx context.Context, indexer client.FieldIndexer) error {
 	if err := indexer.IndexField(ctx, &corev1.Pod{}, PodGroupNameCacheKey, IndexPodGroupName); err != nil {
+		return err
+	}
+	if err := indexer.IndexField(ctx, &appsv1.ReplicaSet{}, deploymentconstants.ReplicaSetControllerUIDIndexKey, IndexReplicaSetControllerUID); err != nil {
 		return err
 	}
 	if err := jobframework.SetupWorkloadOwnerIndex(ctx, indexer, gvk); err != nil {
