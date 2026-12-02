@@ -135,14 +135,30 @@ describe('Dashboard page', () => {
     expect(screen.getByText('Loading...')).toBeInTheDocument();
   });
 
-  it.each([
-    ['dashboard', { data: null, error: 'dashboard failed' }, undefined, 'dashboard failed'],
-    ['namespaces', { data: null, error: null }, { namespaces: { data: null, error: 'ns failed' } }, 'ns failed'],
-  ])('shows the %s error instead of the page', (_, response, options, message) => {
-    renderDashboard(response, options);
+  it('keeps the namespace selector usable when the first dashboard response is an error', () => {
+    renderDashboard({ data: null, error: 'dashboard failed' }, {
+      extra: { [`${DASHBOARD_URL}&namespace=ns-a`]: payload({ workloads: [dashWorkload('ns-a', 'recovered')] }) },
+    });
+    expect(screen.getByText('dashboard failed')).toBeVisible();
+    expect(screen.getByText('Total Workloads').nextElementSibling).toHaveTextContent('—');
+    fireEvent.mouseDown(screen.getByRole('combobox', { name: 'Filter by namespace' }));
+    fireEvent.click(screen.getByRole('option', { name: 'ns-a' }));
+    expect(screen.getByRole('link', { name: 'recovered' })).toBeVisible();
+    expect(screen.queryByText('dashboard failed')).not.toBeInTheDocument();
+  });
 
-    expect(screen.getByText(message)).toBeInTheDocument();
-    expect(screen.queryByText('Total Workloads')).not.toBeInTheDocument();
+  it('shows namespace discovery errors beside the filter without hiding workloads or disabling paging', () => {
+    renderDashboard(payload({ workloads: [dashWorkload('ns-a', 'one')], totalCount: 51 }), {
+      namespaces: { data: null, error: 'namespace discovery failed' },
+      extra: { '/ws/workloads/dashboard?page=1&pageSize=25': payload({ page: 1, totalCount: 51, workloads: [dashWorkload('ns-a', 'two')] }) },
+    });
+    const filter = screen.getByRole('combobox', { name: 'Filter by namespace' });
+    expect(within(filter.closest('td')).getByRole('alert')).toHaveTextContent('namespace discovery failed');
+    expect(screen.getByRole('link', { name: 'one' })).toBeVisible();
+    expect(screen.getByRole('button', { name: 'Go to next page' })).toBeEnabled();
+    fireEvent.click(screen.getByRole('button', { name: 'Go to next page' }));
+    expect(screen.getByRole('link', { name: 'two' })).toBeVisible();
+    expect(screen.getByText('26–50 of 51')).toBeVisible();
   });
 
   it('counts local queues, workloads and finished workloads', () => {
@@ -432,7 +448,7 @@ describe('Dashboard pagination', () => {
     expect(screen.queryByText('pod-a')).not.toBeInTheDocument();
   });
 
-  it('keeps the dashboard shell mounted and hides old rows while another page loads', () => {
+  it('keeps the dashboard shell mounted and dims old rows while another page loads', () => {
     renderDashboard(payload({ workloads: [dashWorkload('ns-a', 'one')], totalCount: 51, clusterQueues: [cq('cq', 'cohort', '2', '1')] }));
     const card = screen.getByText('Total Workloads');
     const cohorts = screen.getByText('Resource Utilization by Cohort');
@@ -445,9 +461,35 @@ describe('Dashboard pagination', () => {
     expect(screen.getByText('Resource Utilization by Cohort')).toBe(cohorts);
     expect(screen.getByRole('combobox', { name: 'Filter by namespace' })).toBe(namespace);
     expect(table).toBeInTheDocument();
-    expect(screen.getByText('one')).not.toBeVisible();
+    expect(screen.getByText('one')).toBeVisible();
+    expect(screen.getByText('one').closest('tbody')).toHaveStyle({ opacity: '0.45' });
+    expect(screen.getByText('one').closest('tbody')).toHaveAttribute('inert');
     expect(next).toBeDisabled();
     expect(screen.queryByText('Loading...')).not.toBeInTheDocument();
+  });
+
+  it('removes stale rows, summaries, cohorts and page labels on a dashboard error and can recover', () => {
+    renderDashboard(payload({
+      workloads: [dashWorkload('ns-b', 'old-row')], queues: [{ name: 'old-queue' }],
+      totalCount: 51, finishedCount: 7, clusterQueues: [cq('old-cq', 'old-cohort', '2', '1')],
+    }), { extra: { [`${DASHBOARD_URL}&namespace=ns-a`]: { data: null, error: 'forbidden: cannot list workloads' } } });
+    const filter = screen.getByRole('combobox', { name: 'Filter by namespace' });
+    fireEvent.mouseDown(filter);
+    fireEvent.click(screen.getByRole('option', { name: 'ns-a' }));
+    expect(screen.getByText('forbidden: cannot list workloads')).toBeVisible();
+    expect(screen.queryByText('old-row')).not.toBeInTheDocument();
+    expect(screen.queryByText('old-cohort')).not.toBeInTheDocument();
+    for (const title of ['Total Local Queues', 'Total Workloads', 'Completed Workloads']) {
+      expect(screen.getByText(title).nextElementSibling).toHaveTextContent('—');
+    }
+    expect(screen.queryByText('1–25 of 51')).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: 'Go to next page' })).not.toBeInTheDocument();
+    expect(screen.getByRole('combobox', { name: 'Filter by namespace' })).toBe(filter);
+    fireEvent.mouseDown(filter);
+    fireEvent.click(screen.getByRole('option', { name: 'All' }));
+    expect(screen.getByRole('link', { name: 'old-row' })).toBeVisible();
+    expect(screen.getByText('Total Workloads').nextElementSibling).toHaveTextContent('51');
+    expect(screen.queryByText('forbidden: cannot list workloads')).not.toBeInTheDocument();
   });
 
   it('resets the page when the namespace changes', () => {
@@ -498,6 +540,21 @@ describe('Dashboard pagination', () => {
     expect(screen.getByText('Completed Workloads').nextElementSibling).toHaveTextContent('1');
     expect(screen.queryByRole('button', { name: 'Go to next page' })).not.toBeInTheDocument();
     expect(notification).toHaveBeenCalledTimes(1);
+  });
+
+  it('sorts legacy workloads by namespace and name across live updates without mutating payloads', () => {
+    const items = [dashWorkload('ns-b', 'a'), dashWorkload('ns-a', 'z'), dashWorkload('ns-a', 'b'), dashWorkload('ns-a', 'a')];
+    const originalOrder = [...items];
+    const responses = { '/ws/namespaces': namespacesResponse, [DASHBOARD_URL]: { data: { workloads: { items } }, error: null } };
+    mockWebSocket(responses);
+    const { rerender } = renderWithRouter(<Dashboard />);
+    const paths = () => screen.getAllByRole('link', { name: /^(a|b|z)$/ }).map(link => link.getAttribute('href'));
+    const expected = ['/workload/ns-a/a', '/workload/ns-a/b', '/workload/ns-a/z', '/workload/ns-b/a'];
+    expect(paths()).toEqual(expected);
+    expect(items).toEqual(originalOrder);
+    responses[DASHBOARD_URL] = { data: { workloads: { items: [...items].reverse() } }, error: null };
+    rerender(<Dashboard />);
+    expect(paths()).toEqual(expected);
   });
 
   it('notifies off-page preemptions once across navigation and refreshes, and again for a new transition', () => {

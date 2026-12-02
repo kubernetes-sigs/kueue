@@ -14,7 +14,7 @@ See the License for the specific language governing permissions and
 limitations under the License.
 */
 
-import { Grid, Paper, Table, TableBody, TableCell, TableContainer, TableHead, TableRow, Tooltip, Typography, IconButton, Collapse, FormControl, MenuItem, Select, TablePagination, LinearProgress } from '@mui/material';
+import { Grid, Paper, Table, TableBody, TableCell, TableContainer, TableHead, TableRow, Tooltip, Typography, IconButton, Collapse, FormControl, MenuItem, Select, TablePagination, LinearProgress, FormHelperText } from '@mui/material';
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Link } from 'react-router-dom';
 import { toast, ToastContainer } from 'react-toastify';
@@ -24,7 +24,7 @@ import useWebSocket from './useWebSocket';
 import { useAuth } from './AuthContext';
 import './App.css';
 import { AccessTime, CheckCircle } from '@mui/icons-material';
-import ErrorMessage from './ErrorMessage';
+import ErrorMessage, { errorToString } from './ErrorMessage';
 import UsageBar, { aggregateResourceForQueue, discoverResourceNames, formatResourceValue } from './UsageBar';
 import { podCount } from './utils/workloadStatus';
 
@@ -87,12 +87,20 @@ const DashboardView = () => {
   const subscription = <DashboardSubscription key={dashboardUrl} url={dashboardUrl} onSnapshot={onSnapshot} />;
   const loading = snapshot?.url !== dashboardUrl;
   const kueueError = !loading && snapshot?.error;
-  const queues = kueueData?.queues || [];
-  const clusterQueues = kueueData?.clusterQueues || [];
-  const workloads = kueueData?.workloads?.items || [];
-  const workloadsByUid = kueueData?.workloads?.workloads_by_uid || {};
-  const pagination = kueueData?.workloads?.pagination;
-  const error = kueueError || namespacesError;
+  const hasData = !!kueueData && !kueueError;
+  const queues = hasData ? kueueData.queues || [] : [];
+  const clusterQueues = hasData ? kueueData.clusterQueues || [] : [];
+  const pagination = hasData ? kueueData.workloads?.pagination : undefined;
+  const workloads = useMemo(() => {
+    const items = hasData ? kueueData.workloads?.items || [] : [];
+    if (pagination) return items;
+    // Legacy backends return cache order, which can change on every update.
+    return [...items].sort((a, b) =>
+      (a.metadata?.namespace || '').localeCompare(b.metadata?.namespace || '') ||
+      (a.metadata?.name || '').localeCompare(b.metadata?.name || '')
+    );
+  }, [hasData, kueueData, pagination]);
+  const workloadsByUid = hasData ? kueueData.workloads?.workloads_by_uid || {} : {};
   const totalCount = pagination?.totalCount ?? workloads.length;
   const finishedCount = kueueData?.workloads?.finishedCount ?? workloads.filter(workload =>
     workload.status?.conditions?.some(condition => condition.type === 'Finished' && condition.status === 'True')
@@ -164,7 +172,7 @@ const DashboardView = () => {
     );
   };
 
-  if (!kueueData) return <>{subscription}{error ? <ErrorMessage error={error} /> : <Typography variant="h6">Loading...</Typography>}</>;
+  if (!snapshot) return <>{subscription}<Typography variant="h6">Loading...</Typography></>;
 
   return (
     <>
@@ -175,14 +183,14 @@ const DashboardView = () => {
           <Grid item xs={12} sm={6} md={4}>
             <Paper elevation={3} className="tableContainerWithBorder">
               <Typography variant="h6">Total Local Queues</Typography>
-              <Typography variant="h3">{queues.length}</Typography>
+              <Typography variant="h3">{hasData ? queues.length : '—'}</Typography>
             </Paper>
           </Grid>
 
           <Grid item xs={12} sm={6} md={4}>
             <Paper elevation={3} className="tableContainerWithBorder">
               <Typography variant="h6">Total Workloads</Typography>
-              <Typography variant="h3">{totalCount}</Typography>
+              <Typography variant="h3">{hasData ? totalCount : '—'}</Typography>
             </Paper>
           </Grid>
 
@@ -190,7 +198,7 @@ const DashboardView = () => {
             <Paper elevation={3} className="tableContainerWithBorder">
               <Typography variant="h6">Completed Workloads</Typography>
               <Typography variant="h3">
-                {finishedCount}
+                {hasData ? finishedCount : '—'}
               </Typography>
             </Paper>
           </Grid>
@@ -269,7 +277,6 @@ const DashboardView = () => {
 
         <TableContainer component={Paper} className="tableContainerWithBorder" sx={{ position: 'relative' }} aria-busy={loading}>
           {loading && <LinearProgress aria-label="Loading workloads" sx={{ position: 'absolute', top: 0, left: 0, right: 0 }} />}
-          {error && <ErrorMessage error={error} />}
           <Table>
             <TableHead>
               <TableRow>
@@ -312,6 +319,7 @@ const DashboardView = () => {
                           </MenuItem>
                         ))}
                       </Select>
+                      {namespacesError && <FormHelperText error role="alert">{errorToString(namespacesError)}</FormHelperText>}
                     </FormControl>
                   </div>
                 </TableCell>
@@ -326,7 +334,8 @@ const DashboardView = () => {
                 <TableCell className="priority-class-column">Priority Class Name</TableCell>
               </TableRow>
             </TableHead>
-            <TableBody sx={{ visibility: loading || error ? 'hidden' : 'visible' }}>
+            <TableBody sx={{ opacity: loading ? 0.45 : 1 }} inert={loading}>
+              {kueueError && <TableRow><TableCell colSpan={11}><ErrorMessage error={kueueError} /></TableCell></TableRow>}
               {workloads.map((workload) => {
                 const workloadPodCount = podCount(workload) || 0;
                 const isExpanded = expandedRows[workloadKey(workload)];
@@ -430,7 +439,7 @@ const DashboardView = () => {
           </Table>
         </TableContainer>
         {pagination && <TablePagination
-          disabled={loading || !!error}
+          disabled={loading || !!kueueError}
           component="div"
           count={totalCount}
           page={pagination.page}
