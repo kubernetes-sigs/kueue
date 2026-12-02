@@ -25,8 +25,9 @@ import (
 
 	sparkv1beta2 "github.com/kubeflow/spark-operator/v2/api/v1beta2"
 	sparkcommon "github.com/kubeflow/spark-operator/v2/pkg/common"
+	sparkutil "github.com/kubeflow/spark-operator/v2/pkg/util"
 	corev1 "k8s.io/api/core/v1"
-	"k8s.io/apimachinery/pkg/api/equality"
+	apiequality "k8s.io/apimachinery/pkg/api/equality"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
@@ -46,6 +47,7 @@ import (
 	jobframeworktas "sigs.k8s.io/kueue/pkg/controller/jobframework/tas"
 	"sigs.k8s.io/kueue/pkg/features"
 	"sigs.k8s.io/kueue/pkg/podset"
+	"sigs.k8s.io/kueue/pkg/util/equality"
 	utilpod "sigs.k8s.io/kueue/pkg/util/pod"
 	"sigs.k8s.io/kueue/pkg/workload"
 )
@@ -58,6 +60,9 @@ const (
 	FrameworkName      = "sparkoperator.k8s.io/sparkapplication"
 	driverPodSetName   = "driver"
 	executorPodSetName = "executor"
+
+	// minSparkVersionForPodTemplates is the first Spark version supporting pod templates.
+	minSparkVersionForPodTemplates = "3.0.0"
 
 	// maxExecutorIDAnnotation records the highest executor ID of the current
 	// submission, which feeds the elastic workload-slice name.
@@ -134,6 +139,43 @@ var _ jobframework.GenericJob = (*SparkApplication)(nil)
 var _ jobframework.ElasticWorkloadNameProvider = (*SparkApplication)(nil)
 var _ jobframework.JobWithCustomAnnotations = (*SparkApplication)(nil)
 var _ jobframework.JobWithPartialPreemption = (*SparkApplication)(nil)
+var _ jobframework.JobWithCustomEquivalenceOptions = (*SparkApplication)(nil)
+
+// CustomEquivalenceOptions preserves compatible running reservations across the
+// change from role-only to template-aware init-container accounting.
+// TODO(https://github.com/kubernetes-sigs/kueue/issues/20014): Revisit compatibility
+// after two minor releases containing the fix, accounting for supported upgrade paths.
+func (j *SparkApplication) CustomEquivalenceOptions(_ context.Context, _ client.Client, wl *kueue.Workload) []equality.ComparePodSetsOption {
+	if !workload.HasQuotaReservation(wl) {
+		return nil
+	}
+	// Stopped applications no longer need their previous reservation preserved.
+	if j.IsSuspended() && !j.IsActive() {
+		return nil
+	}
+	// The compatibility path expects one driver and one executor PodSet.
+	if len(wl.Spec.PodSets) != podSetsCount {
+		return nil
+	}
+	// Spark versions before 3.0 do not support pod templates.
+	if sparkutil.CompareSemanticVersion(j.Spec.SparkVersion, minSparkVersionForPodTemplates) < 0 {
+		return nil
+	}
+	roles := [...]*sparkv1beta2.SparkPodSpec{&j.Spec.Driver.SparkPodSpec, &j.Spec.Executor.SparkPodSpec}
+	// Both roles must match the same accounting mode used to build the Workload.
+	var hasTemplateInit bool
+	matchesLegacy, matchesCurrent := true, true
+	for i, role := range roles {
+		hasTemplateInit = hasTemplateInit || (role.Template != nil && len(role.Template.Spec.InitContainers) > 0)
+		stored := wl.Spec.PodSets[i].Template.Spec.InitContainers
+		matchesLegacy = matchesLegacy && apiequality.Semantic.DeepEqual(stored, appendInitContainers(nil, role.InitContainers))
+		matchesCurrent = matchesCurrent && apiequality.Semantic.DeepEqual(stored, appendInitContainers(nil, sparkInitContainers(role, true)))
+	}
+	if hasTemplateInit && (matchesLegacy || matchesCurrent) {
+		return []equality.ComparePodSetsOption{equality.WithIgnoreInitContainers()}
+	}
+	return nil
+}
 
 func (j *SparkApplication) Object() client.Object {
 	return (*sparkv1beta2.SparkApplication)(j)
@@ -344,7 +386,7 @@ func (j *SparkApplication) RestorePodSetsInfo(ctx context.Context, podSetsInfo [
 			changed = true
 		}
 		// Toleration.TolerationSeconds is a pointer, so compare values, not addresses.
-		if !equality.Semantic.DeepEqual(sparkPodSpec.Tolerations, podSetInfo.Tolerations) {
+		if !apiequality.Semantic.DeepEqual(sparkPodSpec.Tolerations, podSetInfo.Tolerations) {
 			sparkPodSpec.Tolerations = slices.Clone(podSetInfo.Tolerations)
 			changed = true
 		}
