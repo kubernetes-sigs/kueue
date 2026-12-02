@@ -58,6 +58,11 @@ func TestPatch(t *testing.T) {
 	}
 	// clientObject is used to initialize test Client in t.Run().
 	baseJob := testingjob.MakeJob("test", "default").Suspend(false)
+	// The fake client drops empty maps. The expected Job matches that stored object.
+	baseJob.Annotations = nil
+	baseJob.Spec.Template.Spec.NodeSelector = nil
+	baseJob.Spec.Template.Spec.Containers[0].Resources.Requests = nil
+	baseJob.Spec.Template.Spec.Containers[0].Resources.Limits = nil
 	clientObject := baseJob.Clone().ResourceVersion("2").Obj()
 
 	tests := map[string]struct {
@@ -230,7 +235,7 @@ func TestPatch(t *testing.T) {
 			if err := clnt.Get(ctx, client.ObjectKeyFromObject(tt.args.obj), tt.args.obj); err != nil {
 				t.Fatalf("Patch() unexpected error getting object: %v", err)
 			}
-			if diff := cmp.Diff(tt.want.obj, tt.args.obj, cmpopts.EquateEmpty()); diff != "" {
+			if diff := cmp.Diff(tt.want.obj, tt.args.obj); diff != "" {
 				t.Errorf("Patch() object (-want +got):\n%s", diff)
 			}
 		})
@@ -250,6 +255,11 @@ func TestPatchStatus(t *testing.T) {
 	}
 	// clientObject is used to initialize test Client in t.Run().
 	baseJob := testingjob.MakeJob("test", "default").Suspend(false)
+	// The fake client drops empty maps. The expected Job matches that stored object.
+	baseJob.Annotations = nil
+	baseJob.Spec.Template.Spec.NodeSelector = nil
+	baseJob.Spec.Template.Spec.Containers[0].Resources.Requests = nil
+	baseJob.Spec.Template.Spec.Containers[0].Resources.Limits = nil
 	clientObject := baseJob.Clone().ResourceVersion("2").Obj()
 
 	tests := map[string]struct {
@@ -423,7 +433,7 @@ func TestPatchStatus(t *testing.T) {
 			if err := clnt.Get(ctx, client.ObjectKeyFromObject(tt.args.obj), tt.args.obj); err != nil {
 				t.Fatalf("Patch() unexpected error getting object: %v", err)
 			}
-			if diff := cmp.Diff(tt.want.obj, tt.args.obj, cmpopts.EquateEmpty()); diff != "" {
+			if diff := cmp.Diff(tt.want.obj, tt.args.obj); diff != "" {
 				t.Errorf("Patch() object (-want +got):\n%s", diff)
 			}
 		})
