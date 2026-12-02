@@ -4012,7 +4012,7 @@ func TestReconcileSyncAdmissionChecks(t *testing.T) {
 			ctx, ctxCancel := context.WithCancel(ctxWithLogger)
 			defer ctxCancel()
 
-			if _, err := reconciler.reconcileSyncAdmissionChecks(ctx, &tc.wl, &tc.cq); err != nil {
+			if _, _, err := reconciler.reconcileSyncAdmissionChecks(ctx, &tc.wl, &tc.cq); err != nil {
 				t.Errorf("unexpected error: %v", err)
 			}
 

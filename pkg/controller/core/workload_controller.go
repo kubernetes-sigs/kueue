@@ -469,18 +469,11 @@ func (r *WorkloadReconciler) logger() logr.Logger {
 // +kubebuilder:rbac:groups=resource.k8s.io,resources=devicetaintrules,verbs=get;list;watch
 
 func (r *WorkloadReconciler) Reconcile(ctx context.Context, req ctrl.Request) (result ctrl.Result, retErr error) {
-	log := ctrl.LoggerFrom(ctx)
 	var wl kueue.Workload
 	var getErr error
 	wlKey := workload.NewReference(req.Namespace, req.Name)
 	defer func() {
-		if features.Enabled(features.UnadmittedWorkloadsObservability) {
-			if getErr == nil && retErr == nil {
-				r.queues.UpdateUnadmittedWorkload(log, &wl)
-			} else if apierrors.IsNotFound(getErr) {
-				r.queues.RemoveUnadmittedWorkload(log, wlKey)
-			}
-		}
+		r.syncUnadmittedWorkloadObservability(ctx, &wl, wlKey, getErr, retErr)
 	}()
 
 	getErr = r.client.Get(ctx, req.NamespacedName, &wl)
@@ -489,38 +482,18 @@ func (r *WorkloadReconciler) Reconcile(ctx context.Context, req ctrl.Request) (r
 		return ctrl.Result{}, client.IgnoreNotFound(getErr)
 	}
 
-	log.V(3).Info("Reconcile Workload")
+	ctrl.LoggerFrom(ctx).V(3).Info("Reconcile Workload")
 
-	if workload.IsOrphanedPendingFinalization(&wl) {
-		err := workload.FinalizeOrphanedWorkload(ctx, r.client, r.clock, &wl, true)
-		if err != nil {
-			return ctrl.Result{}, err
-		}
-		// If it was deleted, there is nothing to do.
-		// Otherwise, we still need to handle finished workload logic.
-		if !features.Enabled(features.FinishOrphanedWorkloads) || !wl.DeletionTimestamp.IsZero() {
-			return ctrl.Result{}, err
-		}
+	if done, result, err := r.finalizeOrphanedWorkload(ctx, &wl); done {
+		return result, err
 	}
 
-	if features.Enabled(features.MultiKueueOrchestratedPreemption) {
-		updateErr := workloadpatching.PatchAdmissionStatus(ctx, r.client, &wl, r.clock, func(wl *kueue.Workload) (bool, error) {
-			updated := r.removeOrphanedPreemptionGateStates(wl)
-			return updated, nil
-		})
-		if updateErr != nil {
-			return ctrl.Result{}, fmt.Errorf("failed to remove orphaned preemption gate states: %w", updateErr)
-		}
+	if done, result, err := r.pruneOrphanedPreemptionGateStates(ctx, &wl); done {
+		return result, err
 	}
 
-	if features.Enabled(features.ConcurrentAdmission) {
-		enabled := r.queues.ConcurrentAdmissionEnabledFor(&wl)
-		if enabled && !concurrentadmission.IsVariant(&wl) && !concurrentadmission.IsParent(&wl) {
-			// Workload is a Parent without set Parent annotation yet
-			concurrentadmission.SetParentVariantLabel(&wl)
-			err := r.client.Update(ctx, &wl)
-			return ctrl.Result{}, client.IgnoreNotFound(err)
-		}
+	if done, result, err := r.setConcurrentAdmissionParentLabel(ctx, &wl); done {
+		return result, err
 	}
 
 	if done, result, err := r.reconcileFinished(ctx, &wl); done {
@@ -530,25 +503,14 @@ func (r *WorkloadReconciler) Reconcile(ctx context.Context, req ctrl.Request) (r
 	if done, result, err := r.reconcileRequeueAtUpdate(ctx, &wl); done {
 		return result, err
 	}
-	if workload.Status(&wl) == workload.StatusPending &&
-		!features.Enabled(features.KueueDRAIntegration) &&
-		features.Enabled(features.KueueDRARejectWorkloadsWhenDRADisabled) &&
-		workload.HasDRA(&wl) {
-		return r.rejectDRAWhenDisabled(ctx, &wl)
-	}
-	var draQueueOptions []workload.InfoOption
-	var draPreprocessed bool
-	if workload.Status(&wl) == workload.StatusPending && r.needsDRAReconcile(ctx, &wl) {
-		done, result, opts, err := r.handleDRA(ctx, &wl)
-		if done {
-			return result, err
-		}
-		draQueueOptions = opts
-		draPreprocessed = true
+
+	draOut := r.reconcileDRA(ctx, &wl)
+	if draOut.done {
+		return draOut.result, draOut.err
 	}
 
 	if workload.IsActive(&wl) {
-		if done, result, err := r.reconcileActive(ctx, &wl, draPreprocessed, draQueueOptions); done {
+		if done, result, err := r.reconcileActive(ctx, &wl, draOut.preprocessed, draOut.queueOptions); done {
 			return result, err
 		}
 	} else if done, result, err := r.reconcileInactive(ctx, &wl); done {
@@ -559,81 +521,36 @@ func (r *WorkloadReconciler) Reconcile(ctx context.Context, req ctrl.Request) (r
 		return ctrl.Result{}, client.IgnoreNotFound(err)
 	}
 
-	lq := kueue.LocalQueue{}
-	err := r.client.Get(ctx, types.NamespacedName{Namespace: wl.Namespace, Name: string(wl.Spec.QueueName)}, &lq)
-	if client.IgnoreNotFound(err) != nil {
+	lq, lqExists, err := r.getLocalQueue(ctx, &wl)
+	if err != nil {
 		return ctrl.Result{}, err
 	}
-
-	lqExists := err == nil
 	lqActive := ptr.Deref(lq.Spec.StopPolicy, kueue.None) == kueue.None
-	if lqExists && lqActive && isDisabledRequeuedByLocalQueueStopped(&wl) {
-		return ctrl.Result{}, client.IgnoreNotFound(workloadpatching.PatchAdmissionStatus(ctx, r.client, &wl, r.clock, func(wl *kueue.Workload) (bool, error) {
-			return workload.SetRequeuedCondition(wl, kueue.WorkloadLocalQueueRestarted, "The LocalQueue was restarted after being stopped", true), nil
-		}))
+	if done, result, err := r.setRequeuedConditionForLocalQueue(ctx, &wl, lqExists, lqActive); done {
+		return result, err
 	}
 
-	if features.Enabled(features.AdmissionGatedBy) {
-		if conditionUpdated, err := r.mayUpdateConditionForAdmissionGatedBy(ctx, &wl); conditionUpdated || err != nil {
-			return ctrl.Result{}, err
-		}
+	if done, result, err := r.mayUpdateConditionForAdmissionGatedBy(ctx, &wl); done {
+		return result, err
 	}
 
-	cqName, cqOk := r.queues.ClusterQueueForWorkload(&wl)
-	var cq *kueue.ClusterQueue
-	if cqOk {
-		// because we need to react to API cluster cq events, the list of checks from a cache can lead to race conditions
-		cq = &kueue.ClusterQueue{}
-		if err := r.client.Get(ctx, types.NamespacedName{Name: string(cqName)}, cq); err != nil {
-			return ctrl.Result{}, client.IgnoreNotFound(err)
-		}
-		// If stopped cluster queue is started we need to set the WorkloadRequeued condition to true.
-		if isDisabledRequeuedByClusterQueueStopped(&wl) && ptr.Deref(cq.Spec.StopPolicy, kueue.None) == kueue.None {
-			return ctrl.Result{}, client.IgnoreNotFound(workloadpatching.PatchAdmissionStatus(ctx, r.client, &wl, r.clock, func(wl *kueue.Workload) (bool, error) {
-				return workload.SetRequeuedCondition(wl, kueue.WorkloadClusterQueueRestarted, "The ClusterQueue was restarted after being stopped", true), nil
-			}))
-		}
-		if updated, err := r.reconcileSyncAdmissionChecks(ctx, &wl, cq); updated || err != nil {
-			return ctrl.Result{}, err
-		}
+	cqName, cq, err := r.getClusterQueue(ctx, &wl)
+	if err != nil {
+		return ctrl.Result{}, client.IgnoreNotFound(err)
+	}
+	if done, result, err := r.setRequeuedConditionForClusterQueue(ctx, &wl, cq); done {
+		return result, err
+	}
+	if done, result, err := r.reconcileSyncAdmissionChecks(ctx, &wl, cq); done {
+		return result, err
 	}
 
-	// If the workload is admitted, updating the status here would set the Admitted condition to
-	// false before the workloads eviction.
-	if !workload.IsAdmitted(&wl) {
-		if !workload.HasQuotaReservation(&wl) {
-			reason, message, err := r.resolveUnadmittedQuotaReservedCondition(ctx, &wl, lqExists, lqActive, cq)
-			if err != nil {
-				return ctrl.Result{}, client.IgnoreNotFound(err)
-			}
-			if reason != "" {
-				if err := r.markUnadmitted(ctx, &wl, reason, message); err != nil {
-					return ctrl.Result{}, client.IgnoreNotFound(err)
-				}
-			}
-		} else if !workload.IsEvicted(&wl) {
-			if err := workloadpatching.PatchAdmissionStatus(ctx, r.client, &wl, r.clock, func(wl *kueue.Workload) (bool, error) {
-				return workload.SyncAdmittedCondition(wl, r.clock.Now()), nil
-			}); err != nil {
-				return ctrl.Result{}, client.IgnoreNotFound(err)
-			}
-			if workload.IsAdmitted(&wl) {
-				r.reportAdmittedWorkload(log, &wl, cqName)
-			}
-		}
+	if done, result, err := r.syncAdmittedCondition(ctx, &wl, lqExists, lqActive, cqName, cq); done {
+		return result, err
 	}
 
-	// Queue the DRA-preprocessed workload with the options from handleDRA.
-	// Workloads that entered the backoff path above have already been queued
-	// or returned early.
-	if draPreprocessed && !workload.IsAdmitted(&wl) {
-		if workload.IsAdmissible(&wl) {
-			if err := r.queues.AddOrUpdateWorkload(ctx, log, wl.DeepCopy(), draQueueOptions...); err != nil {
-				return ctrl.Result{}, fmt.Errorf("failed to add DRA-preprocessed workload to queue: %w", err)
-			}
-		} else if !r.cache.AddOrUpdateWorkload(ctx, log, wl.DeepCopy()) {
-			log.V(3).Info("Workload was not added to the scheduler cache")
-		}
+	if done, result, err := r.queueDRAPreprocessedWorkload(ctx, &wl, draOut.preprocessed, draOut.queueOptions); done {
+		return result, err
 	}
 
 	if workload.HasQuotaReservation(&wl) {
@@ -641,6 +558,92 @@ func (r *WorkloadReconciler) Reconcile(ctx context.Context, req ctrl.Request) (r
 	}
 
 	return ctrl.Result{}, nil
+}
+
+// syncUnadmittedWorkloadObservability updates the unadmitted Workload in the queue
+// manager after a successful reconcile, or removes it when the Workload was not found.
+// It is a no-op unless the UnadmittedWorkloadsObservability feature gate is enabled.
+func (r *WorkloadReconciler) syncUnadmittedWorkloadObservability(
+	ctx context.Context,
+	wl *kueue.Workload,
+	wlKey workload.Reference,
+	getErr, retErr error,
+) {
+	if !features.Enabled(features.UnadmittedWorkloadsObservability) {
+		return
+	}
+
+	log := ctrl.LoggerFrom(ctx)
+	if getErr == nil && retErr == nil {
+		r.queues.UpdateUnadmittedWorkload(log, wl)
+	} else if apierrors.IsNotFound(getErr) {
+		r.queues.RemoveUnadmittedWorkload(log, wlKey)
+	}
+}
+
+// finalizeOrphanedWorkload finalizes a Workload without OwnerReferences that is
+// pending finalization.
+// Returns done=true when finalization fails, when the Workload is being deleted,
+// or when the FinishOrphanedWorkloads feature gate is disabled. Otherwise,
+// reconciliation continues, so the finished Workload logic still runs.
+func (r *WorkloadReconciler) finalizeOrphanedWorkload(ctx context.Context, wl *kueue.Workload) (done bool, result ctrl.Result, err error) {
+	if !workload.IsOrphanedPendingFinalization(wl) {
+		return false, ctrl.Result{}, nil
+	}
+
+	err = workload.FinalizeOrphanedWorkload(ctx, r.client, r.clock, wl, true)
+	if err != nil {
+		return true, ctrl.Result{}, err
+	}
+	// If it was deleted, there is nothing to do.
+	// Otherwise, we still need to handle finished workload logic.
+	if !features.Enabled(features.FinishOrphanedWorkloads) || !wl.DeletionTimestamp.IsZero() {
+		return true, ctrl.Result{}, nil
+	}
+
+	return false, ctrl.Result{}, nil
+}
+
+// pruneOrphanedPreemptionGateStates removes preemption gate states whose gates are
+// no longer in the spec. It is a no-op unless the MultiKueueOrchestratedPreemption
+// feature gate is enabled.
+// Returns done=true only when patching fails; otherwise reconciliation continues.
+func (r *WorkloadReconciler) pruneOrphanedPreemptionGateStates(ctx context.Context, wl *kueue.Workload) (done bool, result ctrl.Result, err error) {
+	if !features.Enabled(features.MultiKueueOrchestratedPreemption) {
+		return false, ctrl.Result{}, nil
+	}
+
+	updateErr := workloadpatching.PatchAdmissionStatus(ctx, r.client, wl, r.clock, func(wl *kueue.Workload) (bool, error) {
+		updated := r.removeOrphanedPreemptionGateStates(wl)
+		return updated, nil
+	})
+	if updateErr != nil {
+		return true, ctrl.Result{}, fmt.Errorf("failed to remove orphaned preemption gate states: %w", updateErr)
+	}
+
+	return false, ctrl.Result{}, nil
+}
+
+// setConcurrentAdmissionParentLabel marks a Workload as a concurrent admission
+// Parent when concurrent admission is enabled for it and it is neither a Parent
+// nor a Variant yet. It is a no-op unless the ConcurrentAdmission feature gate
+// is enabled.
+// Returns done=true when it updated the Workload or the update failed; a
+// successful update triggers a new reconcile.
+func (r *WorkloadReconciler) setConcurrentAdmissionParentLabel(ctx context.Context, wl *kueue.Workload) (done bool, result ctrl.Result, err error) {
+	if !features.Enabled(features.ConcurrentAdmission) {
+		return false, ctrl.Result{}, nil
+	}
+
+	enabled := r.queues.ConcurrentAdmissionEnabledFor(wl)
+	if enabled && !concurrentadmission.IsVariant(wl) && !concurrentadmission.IsParent(wl) {
+		// Workload is a Parent without set Parent annotation yet
+		concurrentadmission.SetParentVariantLabel(wl)
+		err := r.client.Update(ctx, wl)
+		return true, ctrl.Result{}, client.IgnoreNotFound(err)
+	}
+
+	return false, ctrl.Result{}, nil
 }
 
 // reconcileFinished deletes a finished workload once its retention period has
@@ -703,6 +706,48 @@ func (r *WorkloadReconciler) reconcileRequeueAtUpdate(ctx context.Context, wl *k
 	return true, reconcile.Result{}, nil
 }
 
+// reconcileDRAResult is the outcome of reconcileDRA. done, result and err
+// tell Reconcile whether to stop and what to return. queueOptions and
+// preprocessed carry the DRA preprocessing output to the later queueing steps.
+type reconcileDRAResult struct {
+	done         bool
+	result       ctrl.Result
+	err          error
+	queueOptions []workload.InfoOption
+	preprocessed bool
+}
+
+// reconcileDRA handles the DRA resources of a pending Workload. It rejects the
+// Workload when it uses DRA while the KueueDRAIntegration feature gate is disabled
+// and KueueDRARejectWorkloadsWhenDRADisabled is enabled. Otherwise, it preprocesses
+// the DRA resources when needed and returns the queue options to use.
+// Returns done=true when the Workload was rejected or handleDRA stopped
+// reconciliation.
+func (r *WorkloadReconciler) reconcileDRA(ctx context.Context, wl *kueue.Workload) reconcileDRAResult {
+	if workload.Status(wl) != workload.StatusPending {
+		return reconcileDRAResult{}
+	}
+
+	rejectWhenDisabled := !features.Enabled(features.KueueDRAIntegration) && features.Enabled(features.KueueDRARejectWorkloadsWhenDRADisabled)
+	if rejectWhenDisabled && workload.HasDRA(wl) {
+		rejectRes, rejectErr := r.rejectDRAWhenDisabled(ctx, wl)
+		return reconcileDRAResult{done: true, result: rejectRes, err: rejectErr}
+	}
+
+	var queueOpts []workload.InfoOption
+	var preprocessed bool
+	if r.needsDRAReconcile(ctx, wl) {
+		done, handleRes, opts, handleErr := r.handleDRA(ctx, wl)
+		if done {
+			return reconcileDRAResult{done: true, result: handleRes, err: handleErr}
+		}
+		queueOpts = opts
+		preprocessed = true
+	}
+
+	return reconcileDRAResult{queueOptions: queueOpts, preprocessed: preprocessed}
+}
+
 // reconcileEvictedWithoutOwner releases the quota reservation of an evicted
 // Workload that has no OwnerReferences and is not admitted.
 //
@@ -728,6 +773,131 @@ func (r *WorkloadReconciler) reconcileEvictedWithoutOwner(ctx context.Context, w
 		return true, err
 	}
 	return updated, nil
+}
+
+// getLocalQueue returns the LocalQueue of the Workload and whether it exists.
+// When the LocalQueue is not found, it returns the zero value and exists=false
+// without an error; callers rely on the zero value having no StopPolicy.
+func (r *WorkloadReconciler) getLocalQueue(ctx context.Context, wl *kueue.Workload) (kueue.LocalQueue, bool, error) {
+	lq := kueue.LocalQueue{}
+	err := r.client.Get(ctx, types.NamespacedName{Namespace: wl.Namespace, Name: string(wl.Spec.QueueName)}, &lq)
+	if apierrors.IsNotFound(err) {
+		return lq, false, nil
+	}
+	return lq, err == nil, err
+}
+
+// setRequeuedConditionForLocalQueue sets the Requeued condition to true for a
+// Workload that was requeue-disabled by a stopped LocalQueue, once that LocalQueue
+// exists and is active again.
+// Returns done=true when the condition was set or patching failed.
+func (r *WorkloadReconciler) setRequeuedConditionForLocalQueue(ctx context.Context, wl *kueue.Workload, lqExists, lqActive bool) (done bool, result ctrl.Result, err error) {
+	if lqExists && lqActive && isDisabledRequeuedByLocalQueueStopped(wl) {
+		return true, ctrl.Result{}, client.IgnoreNotFound(workloadpatching.PatchAdmissionStatus(ctx, r.client, wl, r.clock, func(wl *kueue.Workload) (bool, error) {
+			return workload.SetRequeuedCondition(wl, kueue.WorkloadLocalQueueRestarted, "The LocalQueue was restarted after being stopped", true), nil
+		}))
+	}
+	return false, ctrl.Result{}, nil
+}
+
+// getClusterQueue returns the name of the Workload's ClusterQueue and the
+// ClusterQueue read from the API server. cq is nil when the queue manager knows
+// no ClusterQueue for the Workload. A NotFound error is returned to the caller.
+func (r *WorkloadReconciler) getClusterQueue(ctx context.Context, wl *kueue.Workload) (kueue.ClusterQueueReference, *kueue.ClusterQueue, error) {
+	cqName, ok := r.queues.ClusterQueueForWorkload(wl)
+	if !ok {
+		return cqName, nil, nil
+	}
+	cq := &kueue.ClusterQueue{}
+	if err := r.client.Get(ctx, types.NamespacedName{Name: string(cqName)}, cq); err != nil {
+		return cqName, nil, err
+	}
+	return cqName, cq, nil
+}
+
+// setRequeuedConditionForClusterQueue sets the Requeued condition to true for a
+// Workload that was requeue-disabled by a stopped ClusterQueue, once that
+// ClusterQueue is active again. It is a no-op when cq is nil.
+// Returns done=true when the condition was set or patching failed.
+func (r *WorkloadReconciler) setRequeuedConditionForClusterQueue(ctx context.Context, wl *kueue.Workload, cq *kueue.ClusterQueue) (done bool, result ctrl.Result, err error) {
+	if cq == nil {
+		return false, ctrl.Result{}, nil
+	}
+	if isDisabledRequeuedByClusterQueueStopped(wl) && ptr.Deref(cq.Spec.StopPolicy, kueue.None) == kueue.None {
+		return true, ctrl.Result{}, client.IgnoreNotFound(workloadpatching.PatchAdmissionStatus(ctx, r.client, wl, r.clock, func(wl *kueue.Workload) (bool, error) {
+			return workload.SetRequeuedCondition(wl, kueue.WorkloadClusterQueueRestarted, "The ClusterQueue was restarted after being stopped", true), nil
+		}))
+	}
+	return false, ctrl.Result{}, nil
+}
+
+// syncAdmittedCondition updates the conditions of a Workload that is not admitted:
+// it marks a Workload without quota reservation as unadmitted when its queues block it,
+// and syncs the Admitted condition of a Workload with quota reservation that is not evicted.
+// Returns done=true when patching fails and reconciliation should stop.
+func (r *WorkloadReconciler) syncAdmittedCondition(
+	ctx context.Context,
+	wl *kueue.Workload,
+	lqExists, lqActive bool,
+	cqName kueue.ClusterQueueReference,
+	cq *kueue.ClusterQueue,
+) (done bool, result ctrl.Result, err error) {
+	// If the workload is admitted, updating the status here would set the Admitted condition to
+	// false before the workload's eviction.
+	if workload.IsAdmitted(wl) {
+		return false, ctrl.Result{}, nil
+	}
+
+	if !workload.HasQuotaReservation(wl) {
+		reason, message, err := r.resolveUnadmittedQuotaReservedCondition(ctx, wl, lqExists, lqActive, cq)
+		if err != nil {
+			return true, ctrl.Result{}, client.IgnoreNotFound(err)
+		}
+		if reason != "" {
+			if err := r.markUnadmitted(ctx, wl, reason, message); err != nil {
+				return true, ctrl.Result{}, client.IgnoreNotFound(err)
+			}
+		}
+	} else if !workload.IsEvicted(wl) {
+		if err := workloadpatching.PatchAdmissionStatus(ctx, r.client, wl, r.clock, func(wl *kueue.Workload) (bool, error) {
+			return workload.SyncAdmittedCondition(wl, r.clock.Now()), nil
+		}); err != nil {
+			return true, ctrl.Result{}, client.IgnoreNotFound(err)
+		}
+		if workload.IsAdmitted(wl) {
+			log := ctrl.LoggerFrom(ctx)
+			r.reportAdmittedWorkload(log, wl, cqName)
+		}
+	}
+
+	return false, ctrl.Result{}, nil
+}
+
+// queueDRAPreprocessedWorkload queues a DRA-preprocessed Workload that is not admitted
+// with the options from handleDRA, or adds it to the scheduler cache when it is not admissible.
+// Workloads that entered reconcileBackoff have already been queued
+// or returned early.
+// Returns done=true when queueing fails and reconciliation should stop.
+func (r *WorkloadReconciler) queueDRAPreprocessedWorkload(
+	ctx context.Context,
+	wl *kueue.Workload,
+	draPreprocessed bool,
+	draQueueOptions []workload.InfoOption,
+) (done bool, result ctrl.Result, err error) {
+	if !draPreprocessed || workload.IsAdmitted(wl) {
+		return false, ctrl.Result{}, nil
+	}
+
+	log := ctrl.LoggerFrom(ctx)
+	if workload.IsAdmissible(wl) {
+		if err := r.queues.AddOrUpdateWorkload(ctx, log, wl.DeepCopy(), draQueueOptions...); err != nil {
+			return true, ctrl.Result{}, fmt.Errorf("failed to add DRA-preprocessed workload to queue: %w", err)
+		}
+	} else if !r.cache.AddOrUpdateWorkload(ctx, log, wl.DeepCopy()) {
+		log.V(3).Info("Workload was not added to the scheduler cache")
+	}
+
+	return false, ctrl.Result{}, nil
 }
 
 // rejectDRAWhenDisabled marks a pending workload that uses DRA resources as
@@ -1163,10 +1333,18 @@ func (r *WorkloadReconciler) reconcileCheckBasedEviction(ctx context.Context, wl
 	return true, nil
 }
 
-func (r *WorkloadReconciler) reconcileSyncAdmissionChecks(ctx context.Context, wl *kueue.Workload, cq *kueue.ClusterQueue) (bool, error) {
+// reconcileSyncAdmissionChecks syncs the admission check states of the Workload
+// with the admission checks of its ClusterQueue. It is a no-op when cq is nil or
+// when the Workload is a concurrent admission Parent, whose checks the Concurrent
+// Admission controller manages.
+// Returns done=true when it updated the admission check states or the update failed.
+func (r *WorkloadReconciler) reconcileSyncAdmissionChecks(ctx context.Context, wl *kueue.Workload, cq *kueue.ClusterQueue) (done bool, result ctrl.Result, err error) {
+	if cq == nil {
+		return false, ctrl.Result{}, nil
+	}
 	if features.Enabled(features.ConcurrentAdmission) && concurrentadmission.IsParent(wl) {
 		// Parent admission checks mirror the admitted Variant and are managed by the Concurrent Admission controller.
-		return false, nil
+		return false, ctrl.Result{}, nil
 	}
 	log := ctrl.LoggerFrom(ctx)
 	admissionChecks := workload.AdmissionChecksForWorkload(log, wl, cq)
@@ -1174,12 +1352,12 @@ func (r *WorkloadReconciler) reconcileSyncAdmissionChecks(ctx context.Context, w
 	if shouldUpdate {
 		wl.Status.AdmissionChecks = newChecks
 		if err := r.client.Status().Update(ctx, wl); err != nil {
-			return true, client.IgnoreNotFound(err)
+			return true, ctrl.Result{}, client.IgnoreNotFound(err)
 		}
 		log.V(3).Info("Updated admission check states", "clusterQueue", klog.KRef("", cq.Name), "admissionChecks", admissionChecks)
-		return true, nil
+		return true, ctrl.Result{}, nil
 	}
-	return false, nil
+	return false, ctrl.Result{}, nil
 }
 
 // removeOrphanedPreemptionGateStates removes states of gates that are no longer in the spec.
@@ -1293,17 +1471,16 @@ func (r *WorkloadReconciler) markUnadmitted(ctx context.Context, wl *kueue.Workl
 
 // mayUpdateConditionForAdmissionGatedBy updates the Condition of a Workload when it first detects that it is
 // gated by an AdmissionGate or it detects that its AdmissionGate just got removed.
-// Returns whether the function updated the condition or not.
-// Returns error if the condition update fails.
-// The function also emits Events after it successfully updates the Condition
-func (r *WorkloadReconciler) mayUpdateConditionForAdmissionGatedBy(ctx context.Context, wl *kueue.Workload) (bool, error) {
+// The function also emits Events after it successfully updates the Condition.
+// Returns done=true when it updated the condition or patching failed.
+func (r *WorkloadReconciler) mayUpdateConditionForAdmissionGatedBy(ctx context.Context, wl *kueue.Workload) (done bool, result ctrl.Result, err error) {
 	if !features.Enabled(features.AdmissionGatedBy) {
-		return false, nil
+		return false, ctrl.Result{}, nil
 	}
 	// The job integration owns the hold. Keep its reason stable; the annotation
 	// still prevents admission after the integration clears OnHold.
 	if workload.IsOnHold(wl) {
-		return false, nil
+		return false, ctrl.Result{}, nil
 	}
 
 	hasGatedAnnotation := workload.HasAdmissionGate(wl)
@@ -1320,11 +1497,11 @@ func (r *WorkloadReconciler) mayUpdateConditionForAdmissionGatedBy(ctx context.C
 			return workload.UnsetQuotaReservationWithCondition(wl, reason, "AdmissionGatedBy cleared, waiting for quota reservation", r.clock.Now()), nil
 		})
 		if err != nil {
-			return false, err
+			return true, ctrl.Result{}, err
 		}
 		r.recorder.Eventf(wl, nil, corev1.EventTypeNormal, "AdmissionGateCleared", "AdmissionGateCleared",
 			"Admission gate cleared, workload is now admissible")
-		return true, nil
+		return true, ctrl.Result{}, nil
 	} else if hasGatedAnnotation && !hasGatedCondition {
 		// This is the first detection we see a non-empty AdmissionGatedBy annotation
 		err := workloadpatching.PatchAdmissionStatus(ctx, r.client, wl, r.clock, func(wl *kueue.Workload) (bool, error) {
@@ -1336,15 +1513,15 @@ func (r *WorkloadReconciler) mayUpdateConditionForAdmissionGatedBy(ctx context.C
 			), nil
 		})
 		if err != nil {
-			return false, err
+			return true, ctrl.Result{}, err
 		}
 		r.recorder.Eventf(wl, nil, corev1.EventTypeNormal, "AdmissionGated", "AdmissionGated",
 			"Workload admission is gated by: %s", wl.Annotations[constants.AdmissionGatedByAnnotation])
 
-		return true, nil
+		return true, ctrl.Result{}, nil
 	}
 
-	return false, nil
+	return false, ctrl.Result{}, nil
 }
 
 // hasAdmissionGatedCondition returns true if the workload has a QuotaReserved
