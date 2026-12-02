@@ -24,6 +24,7 @@ It is designed to offer the Kueue scheduling capabilities without any additional
 ## Checker
 
 Checks the results of a performance-scheduler against a set of expected value defined as [rangespec.yaml](configs/baseline/rangespec.yaml).
+The check also fails when a class of the range spec has no results, or when the recorder dropped workload events.
 
 # Usage
 
