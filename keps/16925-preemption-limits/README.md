@@ -388,7 +388,7 @@ To make this possible:
 1. **Returning Consumed Preemption Limits**: Finding of preemption candidates will also return the consumed preemption limits (and consumed quantities) for the chosen configurable preemption targets alongside the targets themselves.
 2. **Checking for Overlap Overconsuming Limits**: Because Kueue updates the remaining preemption limits when issuing preemptions for previously evaluated workloads, the in-memory limits are already up to date at this moment. When evaluating a workload that requires preemption, the entries returned from candidate finding will be used first to check if there is an overlap overconsuming the remaining limits.
 3. **Recomputing Preemption Targets Assignment**: If an overlap overconsuming the limits is detected, the workload's preemption targets assignment will be recomputed, now taking into account the previous preemptions.
-4. **Resolution**: If the recomputation successfully identifies alternative preemption targets that fit within the remaining limit budget, Kueue proceeds to issue those preemptions (and the workload waits for the preemptee workloads to finish before being admitted in a subsequent cycle). If no valid preemption candidates remain without exceeding the limits, no preemptions are issued and the workload is deferred and requeued as described in [Workload Requeuing When No Candidates Are Available](#workload-requeuing-when-no-candidates-are-available).
+4. **Resolution**: If the recomputation successfully identifies alternative preemption targets that fit within the remaining limit budget, Kueue proceeds to issue those preemptions (and the workload waits for the preemptee workloads to finish before being admitted in a subsequent cycle). If no valid preemption candidates remain without exceeding the limits, no preemptions are issued and the workload is deferred and requeued as described in [Workload Requeuing When No Candidates Are Available](#workload-requeuing-when-no-candidates-are-available). Each limits-triggered recomputation records its outcome in `kueue_preemption_target_recomputations_total` with `reason="limits"` (see [Observability](#observability) for label semantics and overlap precedence).
 
 
 ### Workload Requeuing When No Candidates Are Available
@@ -417,6 +417,17 @@ status:
 
 Furthermore, when a blocked workload cannot be admitted because candidate selection is blocked by active preemption limits, the workload's `QuotaReserved` condition (`Status: False`) message is extended with information about which limit blocked preemptions and when it will elapse, such as: `"preemptions blocked by PreemptionLimit <name> (aggregation <aggregation>) until <timestamp>"`.
 
+To monitor in-cycle recomputations, the existing `kueue_preemption_target_recomputations_total` counter is extended with a `reason` label alongside `result` (existing overlap recomputation series carry `reason="overlap"`, while `reason="limits"` series are only emitted when the `ConfigurablePreemptionLimits` Alpha feature gate is enabled):
+- `reason="overlap"`: recomputation triggered because preemption targets overlapped with victims selected earlier in the scheduling cycle.
+- `reason="limits"`: recomputation triggered because preemption targets exceeded remaining `PreemptionLimit` budgets after earlier preemptions in the cycle.
+
+For `reason="limits"`, the existing `result` label values represent:
+- `new_targets`: recomputation selected alternative preemption targets within the remaining limits and fit checks succeeded.
+- `deferred_fit`: the recomputed assignment fits once earlier preemptions complete (`DeferredFit`) and is deferred to a subsequent cycle.
+- `skipped`: recomputation produced neither a deferred fit nor a fitting assignment with valid targets within limits.
+
+When both target overlap and limit exhaustion occur for the same workload evaluation, target overlap takes precedence to preserve flavor stickiness; when `RecomputeAssignmentUponPreemptionTargetsOverlap` is enabled, the counter is incremented once under `reason="overlap"` without double-counting.
+
 ### Test Plan
 
 [x] I/we understand the owners of the involved components may require updates to
@@ -437,6 +448,7 @@ Apart from the new subpackage, the following existing components will receive ad
    - Records each event exactly once upon successful preemption issuance.
 3. **Scheduling**:
    - Recomputes preemption candidates when concurrent workloads encounter conflicting limit constraints (analogous to overlapping preemption targets).
+   - Records `kueue_preemption_target_recomputations_total` outcomes with `reason="limits"` and verifies no double-counting when target overlap and limit exhaustion interact.
    - Requeues inadmissible workloads when one of the limits blocking them elapses.
    - When a workload cannot be admitted because candidate selection is blocked by an active `PreemptionLimit` (e.g. `Global` or `ByPreemptorClusterQueue` limit budget exhausted), verifies that the workload's `QuotaReserved` condition (`Status: False`) message includes the blocking limit name, `aggregation`, and the timestamp when the limit window will elapse.
 
