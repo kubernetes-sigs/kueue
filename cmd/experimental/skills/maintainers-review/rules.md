@@ -9,7 +9,8 @@ These rules add to the
 [Coding Guidelines](../../../../site/content/en/community/contribution_guidelines/coding_guidelines.md),
 the [Logging Policy](../../../../site/content/en/community/contribution_guidelines/logging_policy.md)
 and [Writing tests](../../../../site/content/en/community/contribution_guidelines/writing_tests.md).
-Where they disagree, the guidelines win.
+Where they disagree, the guidelines win. Where a rule builds on a section of the
+guidelines, it links that section and adds only what the section does not say.
 
 ## A. Diff and scope
 
@@ -303,9 +304,8 @@ Raised by: mbobrovskyi.
 
 ### MR-E1 [simple] Pick log verbosity from the Logging Policy table
 
-Rare anomalies at V(0)–V(1), main per-object decisions at V(3), decision details at
-V(4), traces at V(5). Default logs (V(2)) stay quiet on large clusters. When a branch
-"should never happen", log it in place of a comment.
+Take the level from the [intended use table][lp-table]. Default logs (V(2)) stay quiet on
+large clusters. When a branch "should never happen", log it in place of a comment.
 
 Raised by: mimowo, tenzen-y, sohankunkerkar, mbobrovskyi.
 
@@ -314,11 +314,10 @@ Raised by: mimowo, tenzen-y, sohankunkerkar, mbobrovskyi.
 
 ### MR-E2 [simple] Use the propagated logger and context
 
-Take the logger from `ctrl.LoggerFrom(ctx)`, the one the reconcile propagates, and log
-with structured key/values, `klog.KObj` and lowerCamelCase keys, without re-adding keys
-it already carries. Pass the caller's `ctx` down (`utiltesting.ContextWithLog(t)` or `t.Context()` in
-tests) in place of
-`context.Background()`.
+Log as the [Logging section][cg-logging] of the Coding Guidelines says, with the logger
+that the reconcile propagates, and don't re-add keys that it already carries. Pass the
+caller's `ctx` down in place of `context.Background()`; in tests, use
+`utiltesting.ContextWithLog(t)` or `t.Context()`.
 
 Raised by: mimowo, tenzen-y, mbobrovskyi.
 
@@ -613,10 +612,11 @@ Raised by: mimowo, sohankunkerkar, mbobrovskyi.
 
 ### MR-H2 Test at the cheapest level, through the entry point, in a realistic setup
 
-Prefer unit over integration and integration over e2e when no real cluster is needed.
-Test through `Reconcile`, predicates, `schedule()` or `Validate()`, not inner helpers. Let
-the controller under test set state, build inputs in their production shape, and use the
-fake client with interceptors in place of hand-written stubs.
+Pick the level and the entry point as [Writing tests][wt] says: the lowest level that
+proves the behaviour, through `Reconcile`, predicates, `schedule()` or `Validate()`, not
+inner helpers. In addition, let the controller under test set state, build inputs in
+their production shape, and inject errors with [interceptors][cg-mocking] in place of
+hand-written stubs.
 
 Raised by: mimowo, tenzen-y, sohankunkerkar, mbobrovskyi.
 
@@ -625,8 +625,8 @@ Raised by: mimowo, tenzen-y, sohankunkerkar, mbobrovskyi.
 
 ### MR-H3 [simple] Extend the existing table test
 
-Add a row to the existing table of the production function, and keep the existing cases
-unchanged next to the new one. Name test functions `Test<Func>`.
+Add a row to the existing table, as [Writing tests][wt-unit] asks, and keep the existing
+cases unchanged next to the new one.
 
 Raised by: mimowo, tenzen-y, sohankunkerkar, mbobrovskyi.
 
@@ -635,9 +635,9 @@ Raised by: mimowo, tenzen-y, sohankunkerkar, mbobrovskyi.
 
 ### MR-H4 [simple] Keep the table shape standard and lean
 
-Write tables as `map[string]struct{...}` named `cases` or `testCases`, setup fields first and
-`want*` literals last. Set gates with a per-case `featureGates` map. Compare whole objects
-with `cmp.Diff`, and drop fields that are the same in every row.
+Write tables as [Table-Driven Unit Tests][cg-table] shows. In addition, put setup fields
+first and `want*` literals last, set gates with a per-case `featureGates` map, compare
+whole objects with `cmp.Diff`, and drop fields that are the same in every row.
 
 Raised by: mimowo, tenzen-y, sohankunkerkar, mbobrovskyi.
 
@@ -646,9 +646,8 @@ Raised by: mimowo, tenzen-y, sohankunkerkar, mbobrovskyi.
 
 ### MR-H5 [simple] Compare errors by identity
 
-Assert `cmp.Diff(tc.wantErr, err, cmpopts.EquateErrors())` against sentinel or typed
-errors, as the Coding Guidelines say, in place of message substrings or a `wantErr bool`.
-`EquateErrors` matches a Kubernetes API error (`*StatusError`) only by pointer, so build
+Compare errors as [Unit Test Assertions][cg-unit-asserts] says. The section does not
+cover Kubernetes API errors: `EquateErrors` matches a Kubernetes API error (`*StatusError`) only by pointer, so build
 the expected error (`apierrors.NewNotFound(...)`) and compare it with plain `cmp.Diff`.
 Prefer a specific expected error; `cmpopts.AnyError` fits only where which error it is
 doesn't matter.
@@ -673,8 +672,8 @@ Raised by: mimowo, tenzen-y, sohankunkerkar, mbobrovskyi.
 
 ### MR-H7 [simple] One `ginkgo.It` per scenario
 
-In integration and e2e tests, write each scenario as its own `It`. Keep
-`DescribeTable` for webhook and CRD validation tests.
+Write integration and e2e tests as the [common guidelines][wt-common] say: each scenario
+in its own `It`, and `DescribeTable` only for webhook and CRD validation tests.
 
 Raised by: mimowo, tenzen-y.
 
@@ -683,8 +682,8 @@ Raised by: mimowo, tenzen-y.
 
 ### MR-H8 [simple] Ginkgo steps, timeouts and cleanup
 
-Write descriptive `ginkgo.By` steps, use the `behavioral` timeout constants (smallest
-that works), and make cleanup run even when a spec fails: `behavioral.DeleteNamespace`
+Follow [Integration/E2E Test Lifecycle][cg-lifecycle], and use the smallest
+`behavioral` timeout constant that works. Make cleanup run even when a spec fails: `behavioral.DeleteNamespace`
 in `AfterEach` removes namespaced objects, and each object outside the test namespace
 gets a `ginkgo.DeferCleanup` right after its create, or a delete in `AfterEach`. Never
 use Go `defer` or cleanup steps at the end of an `It`.
@@ -696,9 +695,9 @@ Raised by: mimowo, tenzen-y, sohankunkerkar, mbobrovskyi.
 
 ### MR-H9 [simple] Debuggable assertions
 
-Inside `Eventually`, take `g gomega.Gomega` and assert with `g.Expect`. Compare objects,
-sets or conditions with the `pkg/util/testing` matchers in place of booleans. Wrap
-mutating calls in `Eventually`, reuse the `behavioral` helpers, and start shared
+Assert as [Integration Test Assertions][cg-gomega] shows, with `g.Expect` and the
+`pkg/util/testing` matchers. In addition, never assert on booleans, wrap mutating calls
+in `Eventually`, reuse the `behavioral` helpers, and start shared
 assertion helpers with `ginkgo.GinkgoHelper()`.
 
 Raised by: mimowo, tenzen-y, mbobrovskyi.
@@ -1145,3 +1144,14 @@ These appear in the profiles but are not enforced today. Leave them out of revie
 - Starting a shared manager once in `BeforeAll` (mimowo, April 2026): new
   singlecluster integration suites start the manager per spec with
   `fwk.StartManagerForSpec`.
+
+[cg-logging]: ../../../../site/content/en/community/contribution_guidelines/coding_guidelines.md#logging
+[cg-mocking]: ../../../../site/content/en/community/contribution_guidelines/coding_guidelines.md#mocking-and-error-injection
+[cg-table]: ../../../../site/content/en/community/contribution_guidelines/coding_guidelines.md#table-driven-unit-tests
+[cg-unit-asserts]: ../../../../site/content/en/community/contribution_guidelines/coding_guidelines.md#unit-test-assertions
+[cg-gomega]: ../../../../site/content/en/community/contribution_guidelines/coding_guidelines.md#integration-test-assertions-gomega
+[cg-lifecycle]: ../../../../site/content/en/community/contribution_guidelines/coding_guidelines.md#integratione2e-test-lifecycle
+[lp-table]: ../../../../site/content/en/community/contribution_guidelines/logging_policy.md#intended-use-table
+[wt]: ../../../../site/content/en/community/contribution_guidelines/writing_tests.md
+[wt-common]: ../../../../site/content/en/community/contribution_guidelines/writing_tests.md#common-guidelines
+[wt-unit]: ../../../../site/content/en/community/contribution_guidelines/writing_tests.md#unit-tests
