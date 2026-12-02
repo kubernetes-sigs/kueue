@@ -252,8 +252,8 @@ func TestParseAnnotation(t *testing.T) {
 			if err != nil {
 				gotErrMsg = err.Error()
 			}
-			if gotErrMsg != tc.wantErrMsg {
-				t.Errorf("ParseAnnotation() error = %q, want %q", gotErrMsg, tc.wantErrMsg)
+			if diff := cmp.Diff(tc.wantErrMsg, gotErrMsg); diff != "" {
+				t.Errorf("ParseAnnotation() error mismatch (-want,+got):\n%s", diff)
 			}
 			if diff := cmp.Diff(tc.want, got); diff != "" {
 				t.Errorf("ParseAnnotation() mismatch (-want,+got):\n%s", diff)
@@ -310,8 +310,8 @@ func TestParseWaitForPodsReady(t *testing.T) {
 			if err != nil {
 				gotErrMsg = err.Error()
 			}
-			if gotErrMsg != tc.wantErrMsg {
-				t.Errorf("ParseWaitForPodsReady() error = %q, want %q", gotErrMsg, tc.wantErrMsg)
+			if diff := cmp.Diff(tc.wantErrMsg, gotErrMsg); diff != "" {
+				t.Errorf("ParseAnnotation() error mismatch (-want,+got):\n%s", diff)
 			}
 			if diff := cmp.Diff(tc.want, got); diff != "" {
 				t.Errorf("ParseWaitForPodsReady() mismatch (-want,+got):\n%s", diff)
