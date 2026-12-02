@@ -26,11 +26,24 @@ import sys
 from typing import Optional, Union
 import unicodedata
 
-_RELEASING_DIR = Path(__file__).resolve().parents[1]
-if str(_RELEASING_DIR) not in sys.path:
-    sys.path.insert(0, str(_RELEASING_DIR))
+_COORDINATOR_DIR = Path(__file__).resolve().parent
+_RELEASING_DIR = _COORDINATOR_DIR.parent
+for _p in (str(_COORDINATOR_DIR), str(_RELEASING_DIR)):
+    if _p not in sys.path:
+        sys.path.insert(0, _p)
 
 from mark_step_done import LOG_MARKER_START
+from step import (
+    STEP_CLASSES,
+    VALID_APPLIES_TO,
+    VALID_STEP_KINDS,
+    ChatOpsStep,
+    LocalScriptStep,
+    ManualStep,
+    PrereqStep,
+    Step,
+    WaitPrStep,
+)
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
 TEMPLATE_PATH = REPO_ROOT / ".github" / "ISSUE_TEMPLATE" / "NEW_RELEASE.md"
@@ -41,9 +54,6 @@ STEP_ID_RE = re.compile(r"^\*\*\[(\d+(?:\.\d+)*)\]\*\*[ \t]*")
 STEP_MARKER_RE = re.compile(r"<!--\s*step:([a-z0-9-]+)\s*-->")
 STEP_META_RE = re.compile(r"<!--\s*step-meta:(\{.*?\})\s*-->")
 EXAMPLE_HINT_RE = re.compile(r"<!--\s*(example\s+[^>]+?)\s*-->")
-
-VALID_STEP_KINDS = frozenset({"prereq", "chatops", "local_script", "wait_pr", "manual"})
-VALID_APPLIES_TO = frozenset({"all", "patch", "major_minor"})
 
 
 @dataclass(frozen=True)
@@ -74,37 +84,6 @@ def parse_version(raw: str) -> Version:
     if not match:
         raise ValueError(f"Invalid release version {raw!r}. Expected format: vX.Y.Z (e.g. v0.20.8).")
     return Version(int(match.group(1)), int(match.group(2)), int(match.group(3)))
-
-
-@dataclass(frozen=True)
-class Step:
-    """Declarative definition of a single release checklist step."""
-
-    kind: str  # "prereq" | "chatops" | "local_script" | "wait_pr" | "manual"
-    description: str
-    id: str = ""
-    marker: Optional[str] = None
-    command: Optional[Union[str, tuple[str, ...]]] = None
-    pr_example_hint: Optional[str] = None
-    pr_default_repo: Optional[str] = None
-    text_hints: tuple[str, ...] = ()
-    wait_for_user_confirm: bool = False
-    confirm_message: Optional[str] = None
-    applies_to: str = "all"  # "all" | "patch" | "major_minor"
-    optional: bool = False
-    only_if_latest: bool = False
-    required_steps: tuple[str, ...] = ()
-    close_issue_after: bool = False
-    success_markers: tuple[str, ...] = ("✅",)
-    failure_markers: tuple[str, ...] = ("❌",)
-    in_progress_markers: tuple[str, ...] = ("🔄",)
-
-    def is_applicable(self, version: Version) -> bool:
-        if self.applies_to == "patch":
-            return version.is_patch
-        if self.applies_to == "major_minor":
-            return version.is_major_or_minor
-        return True
 
 
 def checklist_section(issue_body: str) -> str:
@@ -168,8 +147,13 @@ def build_release_graph(
                 )
             group_prefixes.add(path[:length])
 
-        meta = json.loads(meta_match.group(1))
-        kind = meta["kind"]
+        try:
+            meta = json.loads(meta_match.group(1))
+        except json.JSONDecodeError as err:
+            raise ValueError(f"Step [{step_id}] has invalid step-meta JSON: {err}") from err
+        if not isinstance(meta, dict):
+            raise ValueError(f"Step [{step_id}] step-meta must be a JSON object.")
+        kind = meta.get("kind", "")
         raw_cmd = meta.get("command")
         command: Optional[Union[str, tuple[str, ...]]] = (
             tuple(raw_cmd) if isinstance(raw_cmd, list) else raw_cmd
@@ -179,7 +163,8 @@ def build_release_graph(
         example_match = EXAMPLE_HINT_RE.search(text)
         cleaned_text = re.sub(r"<!--.*?-->", "", STEP_ID_RE.sub("", text)).strip().rstrip(":")
 
-        raw_steps[step_id] = Step(
+        step_cls = STEP_CLASSES.get(kind, Step)
+        raw_steps[step_id] = step_cls(
             id=step_id,
             kind=kind,
             description=meta.get("description") or cleaned_text,
@@ -242,19 +227,7 @@ class ReleaseGraph(dict[str, Step]):
             if not step.description.strip():
                 errors.append(f"Step [{step_id}] has an empty description.")
 
-            if step.kind == "chatops":
-                if not isinstance(step.command, str) or not step.command.strip():
-                    errors.append(f"ChatOps step [{step_id}] must define a non-empty string command.")
-                if not step.marker:
-                    errors.append(f"ChatOps step [{step_id}] must have a <!-- step:... --> marker.")
-                if not step.success_markers or not step.failure_markers or not step.in_progress_markers:
-                    errors.append(f"ChatOps step [{step_id}] must define non-empty status markers.")
-            elif step.kind == "local_script":
-                if not isinstance(step.command, tuple) or not step.command:
-                    errors.append(f"Local script step [{step_id}] must define a non-empty command list.")
-            elif step.kind == "wait_pr":
-                if not step.pr_default_repo or not step.pr_default_repo.strip():
-                    errors.append(f"PR wait step [{step_id}] must define pr_default_repo.")
+            errors.extend(step.validate_kind(step_id))
 
             for req_id in step.required_steps:
                 req_step = self.get(req_id)
@@ -330,6 +303,131 @@ class ReleaseGraph(dict[str, Step]):
             prev_id = sid
         return resolved
 
+    def _node_label(self, sid: str) -> str:
+        step = self[sid]
+        desc = step.description.replace("{version}", self.version.raw) if self.version else step.description
+        suffix = " (optional)" if step.optional else ""
+        return f"[{sid}] {desc}{suffix}"
+
+    def _trace_branch(
+        self, start_id: str, children: dict[str, list[str]], placed: set[str]
+    ) -> list[str]:
+        chain: list[str] = []
+        cur: Optional[str] = start_id
+        while cur is not None and cur not in placed:
+            if chain and len(self[cur].required_steps) > 1:
+                break
+            chain.append(cur)
+            placed.add(cur)
+            nexts = [c for c in children[cur] if c not in placed]
+            if len(nexts) != 1 or len(self[nexts[0]].required_steps) > 1:
+                break
+            cur = nexts[0]
+        return chain
+
+    def _decompose_blocks(
+        self, children: dict[str, list[str]]
+    ) -> list[tuple[str, object]]:
+        """Decompose the DAG into sequential ('single', sid) and ('parallel', branches) blocks."""
+        blocks: list[tuple[str, object]] = []
+        placed: set[str] = set()
+        for sid in self:
+            if sid in placed:
+                continue
+            branches = self._try_fork_branches(sid, children, placed)
+            if branches:
+                blocks.append(("parallel", branches))
+                continue
+            placed.add(sid)
+            blocks.append(("single", sid))
+        return blocks
+
+    def _try_fork_branches(
+        self, sid: str, children: dict[str, list[str]], placed: set[str]
+    ) -> list[list[str]]:
+        reqs = self[sid].required_steps
+        if len(reqs) != 1 or reqs[0] not in placed:
+            return []
+        siblings = [c for c in children[reqs[0]] if c not in placed and len(self[c].required_steps) == 1]
+        if len(siblings) <= 1:
+            return []
+        return [b for b in (self._trace_branch(sib, children, placed) for sib in siblings) if b]
+
+    def _render_parallel_depth_connectors(
+        self,
+        branches: list[list[str]],
+        depth: int,
+        col_centers: list[int],
+        branch_has_downstream: list[bool],
+        canvas_width: int,
+    ) -> list[str]:
+        conn_row1 = [" "] * (canvas_width + 1)
+        conn_row2 = [" "] * (canvas_width + 1)
+        for col_idx, b in enumerate(branches):
+            cx = col_centers[col_idx]
+            if depth < len(b):
+                conn_row1[cx] = "│"
+                conn_row2[cx] = "▼"
+            elif branch_has_downstream[col_idx]:
+                conn_row1[cx] = "│"
+                conn_row2[cx] = "│"
+        return ["".join(conn_row1).rstrip(), "".join(conn_row2).rstrip()]
+
+    def _render_parallel_block(
+        self,
+        branches: list[list[str]],
+        children: dict[str, list[str]],
+        node_center_x: dict[str, int],
+        canvas_width: int,
+        col_box_width: int,
+        col_gap: int,
+    ) -> list[str]:
+        lines: list[str] = []
+        n_cols = len(branches)
+        total_w = n_cols * col_box_width + (n_cols - 1) * col_gap
+        base_pad = (canvas_width - total_w) // 2
+        col_centers = [base_pad + i * (col_box_width + col_gap) + col_box_width // 2 for i in range(n_cols)]
+
+        head_parents = list(
+            dict.fromkeys(
+                node_center_x[r]
+                for b in branches
+                for r in self[b[0]].required_steps
+                if r in node_center_x
+            )
+        )
+        if head_parents:
+            lines.extend(_render_connector(head_parents, col_centers))
+
+        branch_has_downstream = [any(c not in set(b) for c in children[b[-1]]) for b in branches]
+        mid = col_box_width // 2
+        pass_row = " " * mid + "│" + " " * (col_box_width - mid - 1)
+        empty_row = " " * col_box_width
+
+        for depth in range(max(len(b) for b in branches)):
+            if depth > 0:
+                lines.extend(
+                    self._render_parallel_depth_connectors(
+                        branches, depth, col_centers, branch_has_downstream, canvas_width
+                    )
+                )
+            col_rows: list[list[str]] = []
+            for col_idx, b in enumerate(branches):
+                if depth < len(b):
+                    sid = b[depth]
+                    col_rows.append(_make_box(self._node_label(sid), col_box_width))
+                    node_center_x[sid] = col_centers[col_idx]
+                elif branch_has_downstream[col_idx]:
+                    col_rows.append([pass_row, pass_row, pass_row])
+                else:
+                    col_rows.append([empty_row, empty_row, empty_row])
+
+            for r_idx in range(3):
+                row_str = (" " * base_pad) + (" " * col_gap).join(col_rows[c][r_idx] for c in range(n_cols))
+                lines.append(row_str.rstrip())
+
+        return lines
+
     def visualize(self) -> str:
         """Render the effective ReleaseGraph as a boxed Mermaid-style Unicode flowchart."""
         if not self:
@@ -341,48 +439,7 @@ class ReleaseGraph(dict[str, Step]):
                 if req_id in children:
                     children[req_id].append(sid)
 
-        def _node_label(sid: str) -> str:
-            step = self[sid]
-            desc = step.description.replace("{version}", self.version.raw) if self.version else step.description
-            suffix = " (optional)" if step.optional else ""
-            return f"[{sid}] {desc}{suffix}"
-
-        # Decompose the DAG into sequential Single(sid) and Parallel(branches) blocks.
-        blocks: list[tuple[str, object]] = []
-        placed: set[str] = set()
-
-        def _trace_branch(start_id: str) -> list[str]:
-            chain: list[str] = []
-            cur: Optional[str] = start_id
-            while cur is not None and cur not in placed:
-                if chain and len(self[cur].required_steps) > 1:
-                    break
-                chain.append(cur)
-                placed.add(cur)
-                nexts = [c for c in children[cur] if c not in placed]
-                if len(nexts) == 1 and len(self[nexts[0]].required_steps) <= 1:
-                    cur = nexts[0]
-                else:
-                    break
-            return chain
-
-        for sid in self:
-            if sid in placed:
-                continue
-            # Check if this node is the start of a fork from an already-placed parent.
-            reqs = self[sid].required_steps
-            if len(reqs) == 1 and reqs[0] in placed:
-                siblings = [c for c in children[reqs[0]] if c not in placed and len(self[c].required_steps) == 1]
-                if len(siblings) > 1:
-                    branches = [_trace_branch(sib) for sib in siblings]
-                    branches = [b for b in branches if b]
-                    if branches:
-                        blocks.append(("parallel", branches))
-                        continue
-            placed.add(sid)
-            blocks.append(("single", sid))
-
-        # Compute canvas width and box widths.
+        blocks = self._decompose_blocks(children)
         max_cols = max((len(data) for kind, data in blocks if kind == "parallel"), default=1)
         col_gap = 2
         if max_cols > 1:
@@ -390,12 +447,11 @@ class ReleaseGraph(dict[str, Step]):
             canvas_width = max_cols * col_box_width + (max_cols - 1) * col_gap
             single_box_width = min(canvas_width, 52)
         else:
-            single_box_width = min(max(_display_width(_node_label(sid)) + 4 for sid in self), 60)
+            single_box_width = min(max(_display_width(self._node_label(sid)) + 4 for sid in self), 60)
             col_box_width = single_box_width
             canvas_width = single_box_width
 
         lines: list[str] = []
-        # Map each rendered step_id -> its box center X coordinate.
         node_center_x: dict[str, int] = {}
 
         for kind, data in blocks:
@@ -403,78 +459,18 @@ class ReleaseGraph(dict[str, Step]):
                 sid = str(data)
                 left_pad = (canvas_width - single_box_width) // 2
                 center_x = left_pad + single_box_width // 2
-
                 from_xs = [node_center_x[r] for r in self[sid].required_steps if r in node_center_x]
                 if from_xs:
                     lines.extend(_render_connector(from_xs, [center_x]))
-
-                box = _make_box(_node_label(sid), single_box_width)
                 pad_str = " " * left_pad
-                for row in box:
-                    lines.append(f"{pad_str}{row}")
+                lines.extend(f"{pad_str}{row}" for row in _make_box(self._node_label(sid), single_box_width))
                 node_center_x[sid] = center_x
             else:
-                branches = data  # type: ignore[assignment]
-                n_cols = len(branches)
-                total_w = n_cols * col_box_width + (n_cols - 1) * col_gap
-                base_pad = (canvas_width - total_w) // 2
-                col_lefts = [base_pad + i * (col_box_width + col_gap) for i in range(n_cols)]
-                col_centers = [left + col_box_width // 2 for left in col_lefts]
-
-                # Draw fork connector from parent(s) of the branch heads to all branch heads.
-                head_parents = list(
-                    dict.fromkeys(
-                        node_center_x[r]
-                        for b in branches
-                        for r in self[b[0]].required_steps
-                        if r in node_center_x
+                lines.extend(
+                    self._render_parallel_block(
+                        data, children, node_center_x, canvas_width, col_box_width, col_gap  # type: ignore[arg-type]
                     )
                 )
-                if head_parents:
-                    lines.extend(_render_connector(head_parents, col_centers))
-
-                # Determine which branch tails continue into a downstream node (so we draw vertical pass-through lines).
-                branch_has_downstream = [
-                    any(c not in set(b) for c in children[b[-1]]) for b in branches
-                ]
-                max_len = max(len(b) for b in branches)
-
-                for depth in range(max_len):
-                    # Draw in-branch vertical connectors between depth-1 and depth.
-                    if depth > 0:
-                        conn_row1 = [" "] * (canvas_width + 1)
-                        conn_row2 = [" "] * (canvas_width + 1)
-                        for col_idx, b in enumerate(branches):
-                            cx = col_centers[col_idx]
-                            if depth < len(b):
-                                conn_row1[cx] = "│"
-                                conn_row2[cx] = "▼"
-                            elif branch_has_downstream[col_idx]:
-                                conn_row1[cx] = "│"
-                                conn_row2[cx] = "│"
-                        lines.append("".join(conn_row1).rstrip())
-                        lines.append("".join(conn_row2).rstrip())
-
-                    # Draw the 3 box rows for all columns at this depth.
-                    col_rows: list[list[str]] = []
-                    for col_idx, b in enumerate(branches):
-                        if depth < len(b):
-                            sid = b[depth]
-                            col_rows.append(_make_box(_node_label(sid), col_box_width))
-                            node_center_x[sid] = col_centers[col_idx]
-                        elif branch_has_downstream[col_idx]:
-                            mid = col_box_width // 2
-                            pass_row = " " * mid + "│" + " " * (col_box_width - mid - 1)
-                            col_rows.append([pass_row, pass_row, pass_row])
-                        else:
-                            empty_row = " " * col_box_width
-                            col_rows.append([empty_row, empty_row, empty_row])
-
-                    for r_idx in range(3):
-                        row_str = (" " * base_pad) + (" " * col_gap).join(
-                            col_rows[c][r_idx] for c in range(n_cols)
-                        )
-                        lines.append(row_str.rstrip())
 
         return "\n".join(lines)
 

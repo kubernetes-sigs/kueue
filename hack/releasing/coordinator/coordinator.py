@@ -40,6 +40,8 @@ Options:
                              before starting.
   --api-url <URL>            Base URL for the GitHub REST API
                              (default: https://api.github.com; override for mock servers).
+  --retry-attempts <N>       Number of retries for transient GitHub API GET errors
+                             (default: 3; 0 disables retries).
 
 Testing with a mock GitHub REST API server:
   Pass `--api-url <URL>` (e.g. `http://127.0.0.1:8787`) to point `GitHubClient`
@@ -66,12 +68,11 @@ Testing with a mock GitHub REST API server:
 from __future__ import annotations
 
 import argparse
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 import json
 import os
 from pathlib import Path
 import re
-import shlex
 import subprocess
 import sys
 import time
@@ -93,17 +94,40 @@ from release_graph import (
     STEP_ID_RE,
     STEP_MARKER_RE,
     ReleaseGraph,
-    Step,
     Version,
     build_release_graph,
     checklist_section,
     parse_version,
     step_key,
 )
+from step import (
+    PR_REF_RE,
+    PR_URL_RE,
+    AbortRelease,
+    ChatOpsHandle,
+    ChatOpsStep,
+    LocalScriptStep,
+    ManualStep,
+    ParsedStepState,
+    PendingStepHandle,
+    PrereqStep,
+    PrWaitHandle,
+    PullRequestRef,
+    ReleaseIssue,
+    ReleaseLogEntry,
+    Step,
+    WaitPrStep,
+    chatops_log_succeeded,
+    command_log_title,
+    entry_is_newer,
+    parse_pr_ref_text,
+)
 
 DEFAULT_REPO = "kubernetes-sigs/kueue"
 DEFAULT_API_URL = "https://api.github.com"
 DEFAULT_POLL_INTERVAL = 30
+DEFAULT_RETRY_ATTEMPTS = 3
+RETRY_ON_GET_RESPONSE = frozenset({429, 500, 502, 503, 504})
 
 ENTRY_RE = re.compile(
     r'<!--\s*entry-start\s+title="(?P<title>[^"]+)"(?:\s+keep[-_]in[-_]history="[^"]*")?\s*-->'
@@ -113,12 +137,6 @@ ENTRY_RE = re.compile(
 )
 ACTION_RUN_RE = re.compile(r"Action link:\s*\S+/actions/runs/(\d+)")
 TIMESTAMP_RE = re.compile(r"Timestamp:\s*(.+)")
-PR_URL_RE = re.compile(r"https://github\.com/([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)/pull/(\d+)")
-PR_REF_RE = re.compile(r"(?:([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+))?#(\d+)")
-
-
-class AbortRelease(Exception):
-    """Raised when the operator chooses to quit the coordinator."""
 
 
 @dataclass
@@ -127,65 +145,6 @@ class ChecklistItem:
     text: str
     step_id: Optional[str] = None
     step_marker: Optional[str] = None
-
-
-@dataclass
-class ReleaseLogEntry:
-    title: str
-    timestamp: Optional[str]
-    run_id: Optional[str]
-    action_link: Optional[str]
-    body: str
-
-
-@dataclass(frozen=True)
-class PullRequestRef:
-    repo: str
-    number: int
-
-    @property
-    def display(self) -> str:
-        return f"{self.repo}#{self.number}"
-
-
-@dataclass(frozen=True)
-class ParsedStepState:
-    """Parsed per-step state extracted once from the release issue body."""
-
-    checked: bool = False
-    pr_ref: Optional[PullRequestRef] = None
-
-
-@dataclass(frozen=True)
-class ReleaseIssue:
-    """Release issue metadata and parsed checklist / Release Log snapshot."""
-
-    number: int = 0
-    title: str = ""
-    url: str = ""
-    steps: dict[str, ParsedStepState] = field(default_factory=dict)
-    log_entries: dict[str, ReleaseLogEntry] = field(default_factory=dict)
-
-    def is_checked(self, step_id: str) -> bool:
-        state = self.steps.get(step_id)
-        return bool(state and state.checked)
-
-    def pr_ref(self, step_id: str) -> Optional[PullRequestRef]:
-        state = self.steps.get(step_id)
-        return state.pr_ref if state else None
-
-    def log_entry(self, title: str) -> Optional[ReleaseLogEntry]:
-        return self.log_entries.get(title)
-
-
-@dataclass
-class ChatOpsHandle:
-    step_id: str
-    step: Step
-    command: str
-    before_entry: Optional[ReleaseLogEntry]
-    before_auth_entry: Optional[ReleaseLogEntry]
-    attached: bool = False
 
 
 def parse_checklist(issue_body: str) -> list[ChecklistItem]:
@@ -230,14 +189,59 @@ def find_checklist_item(items: list[ChecklistItem], step: Step) -> Optional[Chec
     return None
 
 
+def local_script_completion_reason(
+    release_issue: ReleaseIssue,
+    graph: ReleaseGraph,
+    step_id: str,
+) -> Optional[str]:
+    """Return a completion reason if a local_script step's downstream wait_pr step already has a PR."""
+    for child_id, child in graph.items():
+        if child.kind != "wait_pr" or step_id not in child.required_steps:
+            continue
+        pr = release_issue.pr_ref(child_id)
+        if pr is not None:
+            return f"already completed (PR {pr.display} linked on step [{child_id}])"
+        if release_issue.is_checked(child_id):
+            return f"already completed (downstream step [{child_id}] is checked off)"
+    return None
+
+
+def step_completion_reason(
+    release_issue: ReleaseIssue,
+    graph: ReleaseGraph,
+    step_id: str,
+    pr_is_merged: Optional[Callable[[PullRequestRef], bool]] = None,
+) -> Optional[str]:
+    """Return a reason string if `step_id` is already complete (via checkbox or met requirements)."""
+    if release_issue.is_checked(step_id):
+        return "already checked off on the issue"
+
+    step = graph.get(step_id)
+    if step is None:
+        return None
+
+    if step.kind in ("chatops", "prereq") and chatops_log_succeeded(release_issue, step):
+        return "already succeeded in Release Log"
+
+    if step.kind == "local_script":
+        return local_script_completion_reason(release_issue, graph, step_id)
+
+    if step.kind == "wait_pr" and pr_is_merged is not None:
+        pr = release_issue.pr_ref(step_id)
+        if pr is not None and pr_is_merged(pr):
+            return f"already completed (PR {pr.display} is merged)"
+
+    return None
+
+
 def check_readiness(release_issue: ReleaseIssue, graph: ReleaseGraph) -> list[str]:
-    """Verify required prereq steps in `graph` are checked. Returns unmet requirement descriptions."""
+    """Verify required prereq steps in `graph` are completed. Returns unmet requirement descriptions."""
     missing: list[str] = []
 
     for step_id, step in graph.items():
         if step.kind != "prereq" or step.optional:
             continue
-        if not release_issue.is_checked(step_id):
+        if step_completion_reason(release_issue, graph, step_id) is None:
             missing.append(f"[{step_id}] {step.description}")
 
     return missing
@@ -250,7 +254,7 @@ def verify_issue(
 ) -> list[str]:
     """Verify that step requirements are fulfilled on the release issue:
 
-    1. Required pre-requisite steps in `graph` are checked.
+    1. Required pre-requisite steps in `graph` are completed.
     2. No checked `[x]` step has an unfulfilled required step
        (a step cannot be marked ok while its required parent step is not ok).
     """
@@ -261,23 +265,19 @@ def verify_issue(
 
     pr_cache: dict[PullRequestRef, bool] = {}
 
-    def _step_is_ok(sid: str) -> bool:
-        if release_issue.is_checked(sid):
-            return True
-        st = graph.get(sid)
-        if st is not None and st.kind == "wait_pr" and pr_is_merged is not None:
-            pr = release_issue.pr_ref(sid)
-            if pr is not None:
-                if pr not in pr_cache:
-                    pr_cache[pr] = pr_is_merged(pr)
-                return pr_cache[pr]
-        return False
+    def _cached_pr_is_merged(pr: PullRequestRef) -> bool:
+        assert pr_is_merged is not None
+        if pr not in pr_cache:
+            pr_cache[pr] = pr_is_merged(pr)
+        return pr_cache[pr]
+
+    pr_check = _cached_pr_is_merged if pr_is_merged is not None else None
 
     for step_id, step in graph.items():
         if not release_issue.is_checked(step_id):
             continue
         for req_id in step.required_steps:
-            if not _step_is_ok(req_id):
+            if step_completion_reason(release_issue, graph, req_id, pr_is_merged=pr_check) is None:
                 errors.append(
                     f"Invalid checkmark: step [{step_id}] is checked off, "
                     f"but required step [{req_id}] is not completed."
@@ -350,29 +350,11 @@ def parse_release_issue(
     )
 
 
-def command_log_title(command: str) -> str:
-    return command.replace("-", " ").capitalize()
-
-
 def extract_pr_ref(
     issue_body: str, step_id: str, kueue_repo: str, graph: ReleaseGraph
 ) -> Optional[PullRequestRef]:
     """Extract a PR reference from a 'Wait for PR to merge' checklist line."""
     return parse_release_issue(issue_body, graph, kueue_repo).pr_ref(step_id)
-
-
-def parse_pr_ref_text(text: str, default_repo: str) -> Optional[PullRequestRef]:
-    url_match = PR_URL_RE.search(text)
-    if url_match:
-        return PullRequestRef(repo=url_match.group(1), number=int(url_match.group(2)))
-    ref_match = PR_REF_RE.search(text)
-    if ref_match:
-        repo = ref_match.group(1) or default_repo
-        return PullRequestRef(repo=repo, number=int(ref_match.group(2)))
-    bare_num = re.fullmatch(r"\s*(\d+)\s*", text)
-    if bare_num:
-        return PullRequestRef(repo=default_repo, number=int(bare_num.group(1)))
-    return None
 
 
 def is_latest_semver(version: Version, published_tags: list[str]) -> bool:
@@ -396,10 +378,14 @@ class GitHubClient:
         api_url: str = DEFAULT_API_URL,
         token: Optional[str] = None,
         timeout: int = 30,
+        retry_attempts: int = DEFAULT_RETRY_ATTEMPTS,
+        sleep_fn: Callable[[float], None] = time.sleep,
     ) -> None:
         self.repo = repo
         self.api_url = api_url.rstrip("/")
         self.timeout = timeout
+        self.retry_attempts = retry_attempts
+        self.sleep_fn = sleep_fn
         self.token = token if token is not None else self._resolve_token()
 
     def _resolve_token(self) -> Optional[str]:
@@ -428,6 +414,17 @@ class GitHubClient:
             url = f"{url}?{urllib.parse.urlencode(query)}"
         return url
 
+    @staticmethod
+    def _retry_delay(attempt: int, headers: Any) -> float:
+        delay = float(2**attempt)
+        retry_after = headers.get("Retry-After") if headers else None
+        if not retry_after:
+            return delay
+        try:
+            return max(0.0, float(retry_after))
+        except ValueError:
+            return delay
+
     def _request(
         self,
         method: str,
@@ -453,15 +450,24 @@ class GitHubClient:
             if host in ("127.0.0.1", "localhost", "::1")
             else urllib.request.build_opener()
         )
-        try:
-            with opener.open(req, timeout=self.timeout) as resp:
-                raw = resp.read().decode("utf-8")
-                return json.loads(raw) if raw.strip() else None
-        except urllib.error.HTTPError as err:
-            detail = err.read().decode("utf-8", errors="replace").strip()
-            raise RuntimeError(f"GitHub API {method} {url} failed (HTTP {err.code}): {detail}") from err
-        except urllib.error.URLError as err:
-            raise RuntimeError(f"GitHub API {method} {url} connection error: {err.reason}") from err
+        max_retries = max(0, self.retry_attempts) if method == "GET" else 0
+        for attempt in range(max_retries + 1):
+            try:
+                with opener.open(req, timeout=self.timeout) as resp:
+                    raw = resp.read().decode("utf-8")
+                    return json.loads(raw) if raw.strip() else None
+            except urllib.error.HTTPError as err:
+                detail = err.read().decode("utf-8", errors="replace").strip()
+                if attempt < max_retries and err.code in RETRY_ON_GET_RESPONSE:
+                    self.sleep_fn(self._retry_delay(attempt, err.headers))
+                    continue
+                raise RuntimeError(f"GitHub API {method} {url} failed (HTTP {err.code}): {detail}") from err
+            except (urllib.error.URLError, TimeoutError) as err:
+                if attempt < max_retries:
+                    self.sleep_fn(float(2**attempt))
+                    continue
+                reason = err.reason if isinstance(err, urllib.error.URLError) else err
+                raise RuntimeError(f"GitHub API {method} {url} connection error: {reason}") from err
 
     def find_release_issue(self, version: Version) -> tuple[int, str, str]:
         url = self._url(
@@ -529,9 +535,18 @@ class GitHubClient:
             return env_user
         try:
             data = self._request("GET", self._url("/user"))
-            return str(data.get("login", "")).strip() or "<your-user>"
-        except RuntimeError:
-            return "<your-user>"
+        except RuntimeError as err:
+            raise RuntimeError(
+                f"Unable to identify GitHub user via GET /user ({err}). "
+                "Set the GITHUB_USER environment variable and re-run."
+            ) from err
+        login = str((data or {}).get("login", "")).strip()
+        if not login:
+            raise RuntimeError(
+                "Unable to identify GitHub user: GET /user returned no 'login'. "
+                "Set the GITHUB_USER environment variable and re-run."
+            )
+        return login
 
 
 class ReleaseCoordinator:
@@ -558,453 +573,7 @@ class ReleaseCoordinator:
         self.run_local_fn = run_local_fn or self._default_run_local
         self.github_user: str = ""
         self.release_issue: ReleaseIssue = ReleaseIssue()
-        self._pending_steps: dict[str, ChatOpsHandle] = {}
-
-    def _print_pending_wait(
-        self, still_waiting: list[ChatOpsHandle], before_step_id: Optional[str] = None
-    ) -> None:
-        if len(still_waiting) > 1:
-            context = f" before step [{before_step_id}]" if before_step_id else ""
-            print(f"⏳ Waiting on {len(still_waiting)} operations{context}:")
-            for h in still_waiting:
-                print(f"   - Step [{h.step_id}]: `/{h.command}` ({h.step.description})")
-        elif len(still_waiting) == 1:
-            h = still_waiting[0]
-            print(f"⏳ Step [{h.step_id}]: Waiting for `/{h.command}` to complete...")
-
-    def _check_chatops_handle(self, handle: ChatOpsHandle, state: ReleaseIssue) -> tuple[str, Optional[str]]:
-        """Evaluate a single ChatOpsHandle against the latest ReleaseIssue state.
-
-        Returns `(status, detail)` where status is one of:
-        - `"done"`: step succeeded (checkbox `[x]` or `✅` / `### Images Ready`).
-        - `"failed"`: step failed (`❌`, auth error, or failed workflow run).
-        - `"pending"`: still running.
-        """
-        if state.is_checked(handle.step_id):
-            return "done", None
-
-        auth_entry = state.log_entry("Authorization")
-        if auth_entry and self._entry_is_newer(auth_entry, handle.before_auth_entry):
-            if "❌" in auth_entry.body:
-                return "failed", f"{auth_entry.body}\nRun: {auth_entry.action_link or 'n/a'}"
-
-        title = command_log_title(handle.command)
-        entry = state.log_entry(title)
-        if not entry or (not handle.attached and not self._entry_is_newer(entry, handle.before_entry)):
-            return "pending", None
-
-        if any(m in entry.body for m in handle.step.in_progress_markers):
-            if entry.run_id:
-                status, conclusion = self.gh.get_run_status(entry.run_id)
-                if status == "completed" and conclusion != "success":
-                    return (
-                        "failed",
-                        f"Workflow run {entry.action_link or entry.run_id} ended with "
-                        f"conclusion={conclusion!r}.",
-                    )
-            return "pending", None
-
-        if any(m in entry.body for m in handle.step.failure_markers):
-            return (
-                "failed",
-                f"/{handle.command} reported failure.\nRun: {entry.action_link or 'n/a'}\n{entry.body}",
-            )
-
-        if any(m in entry.body for m in handle.step.success_markers):
-            return "done", None
-
-        return "pending", None
-
-    def _wait_for_pending_steps(
-        self,
-        step_ids: Optional[tuple[str, ...]] = None,
-        before_step_id: Optional[str] = None,
-    ) -> None:
-        if not self._pending_steps:
-            return
-        if step_ids is None:
-            pending = list(self._pending_steps.values())
-            self._pending_steps.clear()
-        else:
-            target = set(step_ids)
-            pending = [h for sid, h in self._pending_steps.items() if sid in target]
-            for h in pending:
-                self._pending_steps.pop(h.step_id, None)
-        if not pending:
-            return
-
-        still_waiting: list[ChatOpsHandle] = []
-        for h in pending:
-            if self.release_issue.is_checked(h.step_id):
-                print(f"✅ Step [{h.step_id}] (`/{h.command}`) completed.")
-            else:
-                still_waiting.append(h)
-
-        if not still_waiting:
-            return
-
-        self._print_pending_wait(still_waiting, before_step_id)
-
-        while still_waiting:
-            self.sleep_fn(self.poll_interval)
-            state = self._sync_release_issue()
-
-            remaining: list[ChatOpsHandle] = []
-            changed = False
-            for handle in still_waiting:
-                status, detail = self._check_chatops_handle(handle, state)
-                if status == "done":
-                    print(f"✅ Step [{handle.step_id}] (`/{handle.command}`) completed.")
-                    changed = True
-                elif status == "failed":
-                    action = self._prompt_on_failure(
-                        handle.step_id,
-                        detail or "Command failed.",
-                        allow_skip=handle.step.optional,
-                    )
-                    if action == "skip":
-                        changed = True
-                        continue
-                    new_handle = self._retry_chatops(handle)
-                    if new_handle is None:
-                        changed = True
-                        continue
-                    remaining.append(new_handle)
-                else:
-                    remaining.append(handle)
-
-            still_waiting = remaining
-            if changed and still_waiting:
-                self._print_pending_wait(still_waiting, before_step_id)
-
-    def _sync_release_issue(self) -> ReleaseIssue:
-        body = self.gh.get_issue_body(self.release_issue.number)
-        self.release_issue = parse_release_issue(
-            body,
-            self.graph,
-            self.gh.repo,
-            number=self.release_issue.number,
-            title=self.release_issue.title,
-            url=self.release_issue.url,
-        )
-        return self.release_issue
-
-    def _format(self, template: str) -> str:
-        return template.format(
-            version=self.version.raw,
-            kueue_repo=self.gh.repo,
-            issue_number=self.release_issue.number,
-            issue_url=self.release_issue.url,
-        )
-
-    def _default_run_local(self, cmd: list[str], env: dict[str, str]) -> int:
-        merged_env = os.environ.copy()
-        merged_env.update(env)
-        proc = subprocess.run(cmd, cwd=self.repo_root, env=merged_env, check=False)
-        return proc.returncode
-
-    def _notify(self, message: str) -> None:
-        print(f"\a{message}", flush=True)
-
-    def _prompt_on_failure(self, step_id: str, reason: str, allow_skip: bool = False) -> str:
-        """Inform the user of a failure and await a signal: 'retry', 'skip' (if optional), or 'quit'."""
-        self._notify(f"\n❌ Step [{step_id}] failed: {reason}")
-        prompt = (
-            "Action? [r]etry (default) / [s]kip / [q]uit: "
-            if allow_skip
-            else "Action? [r]etry (default) / [q]uit: "
-        )
-        while True:
-            ans = self.input_fn(prompt).strip().lower()
-            if ans in ("", "r", "retry"):
-                return "retry"
-            if allow_skip and ans in ("s", "skip"):
-                return "skip"
-            if ans in ("q", "quit"):
-                raise AbortRelease(f"Aborted at step [{step_id}].")
-            allowed = "'r' (retry), 's' (skip), or 'q' (quit)" if allow_skip else "'r' (retry) or 'q' (quit)"
-            print(f"Please enter {allowed}.")
-
-    def _should_skip_step(self, step_id: str, step: Step) -> bool:
-        if step.kind == "prereq":
-            return True
-        if self.release_issue.is_checked(step_id):
-            print(f"✅ Step [{step_id}] is already checked off on the issue — skipping.")
-            return True
-        if step.only_if_latest:
-            published_tags = self.gh.list_published_release_tags()
-            if not is_latest_semver(self.version, published_tags):
-                print(
-                    f"↪ Step [{step_id}]: {self.version.raw} is not the latest published release — "
-                    f"skipping {step.description}."
-                )
-                return True
-        return False
-
-    def _is_entry_in_progress(self, step: Step, entry: Optional[ReleaseLogEntry]) -> bool:
-        if not entry or not any(m in entry.body for m in step.in_progress_markers):
-            return False
-        if entry.run_id:
-            status, _conclusion = self.gh.get_run_status(entry.run_id)
-            if status == "completed":
-                return False
-        return True
-
-    def _start_chatops(self, step_id: str, step: Step) -> ChatOpsHandle:
-        assert isinstance(step.command, str)
-        command = step.command
-        title = command_log_title(command)
-        before_entry = self.release_issue.log_entry(title)
-        before_auth = self.release_issue.log_entry("Authorization")
-        if self._is_entry_in_progress(step, before_entry):
-            run_info = f" (run #{before_entry.run_id})" if before_entry and before_entry.run_id else ""
-            print(f"\nℹ️ Step [{step_id}]: `/{command}` is already in progress{run_info}.")
-            return ChatOpsHandle(
-                step_id=step_id,
-                step=step,
-                command=command,
-                before_entry=before_entry,
-                before_auth_entry=before_auth,
-                attached=True,
-            )
-        print(f"\n▶ Step [{step_id}]: Posting `/{command}` on #{self.release_issue.number}...")
-        self.gh.post_comment(self.release_issue.number, f"/{command}")
-        return ChatOpsHandle(
-            step_id=step_id,
-            step=step,
-            command=command,
-            before_entry=before_entry,
-            before_auth_entry=before_auth,
-        )
-
-    def _retry_chatops(self, handle: ChatOpsHandle) -> Optional[ChatOpsHandle]:
-        if self._sync_release_issue().is_checked(handle.step_id):
-            print(f"✅ Step [{handle.step_id}] is already checked off on the issue — skipping.")
-            return None
-        return self._start_chatops(handle.step_id, handle.step)
-
-    @staticmethod
-    def _entry_is_newer(
-        current: ReleaseLogEntry, previous: Optional[ReleaseLogEntry]
-    ) -> bool:
-        if previous is None:
-            return True
-        if current.run_id and previous.run_id and current.run_id != previous.run_id:
-            return True
-        if current.timestamp and previous.timestamp and current.timestamp != previous.timestamp:
-            return True
-        return current.body != previous.body
-
-    def _run_local_script_step(self, step_id: str, step: Step) -> None:
-        assert isinstance(step.command, tuple)
-        cmd = [self._format(part) for part in step.command]
-        env = {"GITHUB_USER": self.github_user}
-        env_prefix = " ".join(f"{k}={shlex.quote(v)}" for k, v in env.items())
-        display_cmd = f"{env_prefix} {' '.join(shlex.quote(c) for c in cmd)}"
-        message = self._format(step.confirm_message or step.description)
-
-        while True:
-            if step.wait_for_user_confirm:
-                self._notify(f"\n⏸ Step [{step_id}]: {message}\n  Command: {display_cmd}")
-                prompt = (
-                    "[Enter] Run command | [m] Already ran manually | [s] Skip | [q] Quit: "
-                    if step.optional
-                    else "[Enter] Run command | [m] Already ran manually | [q] Quit: "
-                )
-                ans = self.input_fn(prompt).strip().lower()
-                if ans in ("q", "quit"):
-                    raise AbortRelease(f"Aborted at step [{step_id}].")
-                if step.optional and ans in ("s", "skip"):
-                    print(f"↪ Skipping step [{step_id}].")
-                    return
-                if ans in ("m", "manual"):
-                    print(f"↪ Continuing past step [{step_id}].")
-                    self._sync_release_issue()
-                    return
-                if ans != "":
-                    allowed = "'m', 's', or 'q'" if step.optional else "'m' or 'q'"
-                    print(f"Please press Enter to run, or enter {allowed}.")
-                    continue
-
-            rc = self.run_local_fn(cmd, env)
-            if rc == 0:
-                print(f"✅ Step [{step_id}] command exited 0.")
-                # Local scripts inject the newly opened PR reference into the issue body.
-                self._sync_release_issue()
-                return
-            action = self._prompt_on_failure(
-                step_id,
-                f"Local command exited with status {rc}.",
-                allow_skip=step.optional,
-            )
-            if action == "skip":
-                return
-
-    def _prompt_for_pr(
-        self,
-        step_id: str,
-        description: str,
-        default_repo: str,
-        prompt_header: str,
-        allow_skip: bool = False,
-    ) -> Optional[PullRequestRef]:
-        """Prompt the operator for a PR reference (or reload the release issue / quit)."""
-        prompt = (
-            f"Enter PR number/URL (default repo {default_repo}), [r]eload issue, [s]kip, or [q]uit: "
-            if allow_skip
-            else f"Enter PR number/URL (default repo {default_repo}), [r]eload issue, or [q]uit: "
-        )
-        while True:
-            self._notify(prompt_header)
-            raw = self.input_fn(prompt).strip()
-            low = raw.lower()
-            if low in ("q", "quit"):
-                raise AbortRelease(f"Aborted at step [{step_id}].")
-            if allow_skip and low in ("s", "skip"):
-                return None
-            if low in ("", "r", "reload"):
-                state = self._sync_release_issue()
-                if state.is_checked(step_id):
-                    print(f"✅ Step [{step_id}] is now checked off — skipping.")
-                    return None
-                pr = state.pr_ref(step_id)
-                if pr is not None:
-                    return pr
-                print(f"Still no PR reference found in issue #{self.release_issue.number} for {description}.")
-                continue
-            pr = parse_pr_ref_text(raw, default_repo)
-            if pr is not None:
-                return pr
-            print(f"Could not parse PR reference from {raw!r}.")
-
-    def _wait_pr_merge_step(self, step_id: str, step: Step) -> None:
-        assert step.pr_default_repo is not None
-        default_repo = self._format(step.pr_default_repo)
-        description = self._format(step.description)
-        pr = self.release_issue.pr_ref(step_id)
-
-        if pr is None:
-            pr = self._prompt_for_pr(
-                step_id,
-                description,
-                default_repo,
-                f"\n⏸ Step [{step_id}]: Could not find PR reference in issue #{self.release_issue.number} "
-                f"for {description}.",
-                allow_skip=step.optional,
-            )
-            if pr is None:
-                return
-
-        announced_wait = False
-        while True:
-            pr_state, url = self.gh.get_pr_state(pr)
-            if pr_state == "MERGED":
-                print(f"✅ Step [{step_id}]: PR {url} is merged.")
-                return
-            if pr_state == "CLOSED":
-                action = self._prompt_on_failure(
-                    step_id,
-                    f"PR {url} was closed without being merged.",
-                    allow_skip=step.optional,
-                )
-                if action == "skip":
-                    return
-                # Refresh issue first; if a different PR is already linked, switch to it automatically.
-                refreshed_pr = self._sync_release_issue().pr_ref(step_id)
-                if refreshed_pr is not None and refreshed_pr != pr:
-                    pr = refreshed_pr
-                else:
-                    new_pr = self._prompt_for_pr(
-                        step_id,
-                        description,
-                        default_repo,
-                        f"\n⏸ Step [{step_id}]: Provide a replacement PR for {description} (previous: {pr.display}).",
-                        allow_skip=step.optional,
-                    )
-                    if new_pr is None:
-                        return
-                    pr = new_pr
-                announced_wait = False
-                continue
-
-            if not announced_wait:
-                print(f"⏳ Step [{step_id}]: Waiting for PR {pr.display} to merge...")
-                announced_wait = True
-            self.sleep_fn(self.poll_interval)
-
-    def _pause_manual_step(self, step_id: str, step: Step) -> None:
-        instructions = self._format(step.confirm_message or step.description)
-        self._notify(f"\n⏸ Step [{step_id}]: Manual action required:\n  {instructions}")
-        prompt = (
-            "[Enter] Done, continue | [s] Skip | [q] Quit: "
-            if step.optional
-            else "[Enter] Done, continue | [q] Quit: "
-        )
-        while True:
-            ans = self.input_fn(prompt).strip().lower()
-            if ans == "" or (step.optional and ans in ("s", "skip")):
-                return
-            if ans in ("q", "quit"):
-                raise AbortRelease(f"Aborted at step [{step_id}].")
-            allowed = "Enter, 's', or 'q'" if step.optional else "Enter or 'q'"
-            print(f"Please press {allowed}.")
-
-    def _finalize_issue(self, step_id: str, step: Step) -> None:
-      msg = self._format(step.confirm_message or "Close release issue #{issue_number}?")
-      self._notify(f"\n⏸ Step [{step_id}]: {msg}")
-      ans = self.input_fn(
-          "[Enter] Close issue | [s] Leave open & finish | [q] Quit: "
-      ).strip().lower()
-      if ans in ("q", "quit"):
-          raise AbortRelease(f"Aborted at step [{step_id}].")
-      if ans == "":
-          self.gh.close_issue(self.release_issue.number)
-          print(f"✅ Closed issue #{self.release_issue.number}.")
-
-    def _confirm_optional_step(self, step_id: str, step: Step) -> bool:
-        desc = self._format(step.description)
-        self._notify(f"\n⏸ Step [{step_id}] is optional: {desc}")
-        while True:
-            ans = self.input_fn("Run this optional step? [y]es / [n]o (default) / [q]uit: ").strip().lower()
-            if ans in ("y", "yes"):
-                return True
-            if ans in ("", "n", "no"):
-                print(f"↪ Skipping optional step [{step_id}].")
-                return False
-            if ans in ("q", "quit"):
-                raise AbortRelease(f"Aborted at step [{step_id}].")
-            print("Please enter 'y' (yes), 'n' (no), or 'q' (quit).")
-
-    def _verify_release_issue(self) -> list[str]:
-        def _pr_is_merged(pr: PullRequestRef) -> bool:
-            state, _url = self.gh.get_pr_state(pr)
-            return state == "MERGED"
-
-        return verify_issue(self.release_issue, self.graph, pr_is_merged=_pr_is_merged)
-
-    def _execute_step(self, step_id: str, step: Step) -> None:
-        if self._should_skip_step(step_id, step):
-            return
-
-        if step.optional and not self._confirm_optional_step(step_id, step):
-            return
-
-        if step.required_steps:
-            self._wait_for_pending_steps(step_ids=step.required_steps, before_step_id=step_id)
-
-        if step.kind == "chatops":
-            handle = self._start_chatops(step_id, step)
-            self._pending_steps[step_id] = handle
-        elif step.kind == "local_script":
-            self._run_local_script_step(step_id, step)
-        elif step.kind == "wait_pr":
-            self._wait_pr_merge_step(step_id, step)
-        elif step.kind == "manual":
-            self._pause_manual_step(step_id, step)
-
-        if step.close_issue_after:
-            self._wait_for_pending_steps()
-            self._finalize_issue(step_id, step)
+        self._pending_steps: dict[str, PendingStepHandle] = {}
 
     def run(self) -> None:
         number, title, url = self.gh.find_release_issue(self.version)
@@ -1045,6 +614,208 @@ class ReleaseCoordinator:
         self._wait_for_pending_steps()
         print(f"\n🎉 Release {self.version.raw} complete!")
 
+    def _verify_release_issue(self) -> list[str]:
+        def _pr_is_merged(pr: PullRequestRef) -> bool:
+            state, _url = self.gh.get_pr_state(pr)
+            return state == "MERGED"
+
+        return verify_issue(self.release_issue, self.graph, pr_is_merged=_pr_is_merged)
+
+    def _execute_step(self, step_id: str, step: Step) -> None:
+        if step.required_steps:
+            self._wait_for_pending_steps(step_ids=step.required_steps, before_step_id=step_id)
+
+        if self._should_skip_step(step_id, step):
+            return
+
+        if step.optional and not self._confirm_optional_step(step_id, step):
+            return
+
+        handle = step.execute(self, step_id)
+        if handle is not None:
+            self._pending_steps[step_id] = handle
+
+        if step.close_issue_after:
+            self._wait_for_pending_steps()
+            self._finalize_issue(step_id, step)
+
+    def _wait_for_pending_steps(
+        self,
+        step_ids: Optional[tuple[str, ...]] = None,
+        before_step_id: Optional[str] = None,
+    ) -> None:
+        if not self._pending_steps:
+            return
+        if step_ids is None:
+            pending = list(self._pending_steps.values())
+            self._pending_steps.clear()
+        else:
+            target = set(step_ids)
+            pending = [h for sid, h in self._pending_steps.items() if sid in target]
+            for h in pending:
+                self._pending_steps.pop(h.step_id, None)
+        if not pending:
+            return
+
+        still_waiting: list[PendingStepHandle] = []
+        for h in pending:
+            if self.release_issue.is_checked(h.step_id):
+                print(h.completed_message())
+            else:
+                still_waiting.append(h)
+
+        if not still_waiting:
+            return
+
+        self._print_pending_wait(still_waiting, before_step_id)
+
+        while still_waiting:
+            self.sleep_fn(self.poll_interval)
+            state = self.sync_release_issue()
+
+            remaining: list[PendingStepHandle] = []
+            changed = False
+            for handle in still_waiting:
+                next_handle, handle_changed = self._poll_pending_step(handle, state)
+                changed = changed or handle_changed
+                if next_handle is not None:
+                    remaining.append(next_handle)
+
+            still_waiting = remaining
+            if changed and still_waiting:
+                self._print_pending_wait(still_waiting, before_step_id)
+
+    def _poll_pending_step(
+        self, handle: PendingStepHandle, state: ReleaseIssue
+    ) -> tuple[Optional[PendingStepHandle], bool]:
+        """Poll a single pending handle, returning `(next_handle_or_None, wait_banner_changed)`."""
+        status, detail = handle.check(self.gh, state)
+        if status == "done":
+            print(handle.completed_message(detail))
+            return None, True
+        if status != "failed":
+            return handle, False
+
+        action = self.prompt_on_failure(
+            handle.step_id,
+            detail or "Command failed.",
+            allow_skip=handle.step.optional,
+        )
+        if action == "skip":
+            return None, True
+        new_handle = handle.retry(self)
+        if new_handle is None:
+            return None, True
+        return new_handle, new_handle.wait_message() != handle.wait_message()
+
+    def _print_pending_wait(
+        self, still_waiting: list[PendingStepHandle], before_step_id: Optional[str] = None
+    ) -> None:
+        if len(still_waiting) > 1:
+            context = f" before step [{before_step_id}]" if before_step_id else ""
+            print(f"⏳ Waiting on {len(still_waiting)} operations{context}:")
+            for h in still_waiting:
+                print(f"   - {h.wait_message()}")
+        elif len(still_waiting) == 1:
+            print(still_waiting[0].wait_message())
+
+    def _should_skip_step(self, step_id: str, step: Step) -> bool:
+        if step.kind == "prereq":
+            return True
+        reason = step_completion_reason(self.release_issue, self.graph, step_id)
+        if reason is not None:
+            print(f"✅ Step [{step_id}] is {reason} — skipping.")
+            return True
+        if step.only_if_latest:
+            published_tags = self.gh.list_published_release_tags()
+            if not is_latest_semver(self.version, published_tags):
+                print(
+                    f"↪ Step [{step_id}]: {self.version.raw} is not the latest published release — "
+                    f"skipping {step.description}."
+                )
+                return True
+        return False
+
+    def _confirm_optional_step(self, step_id: str, step: Step) -> bool:
+        desc = self.format(step.description)
+        self.notify(f"\n⏸ Step [{step_id}] is optional: {desc}")
+        while True:
+            ans = self.input_fn("Run this optional step? [y]es / [n]o (default) / [q]uit: ").strip().lower()
+            if ans in ("y", "yes"):
+                return True
+            if ans in ("", "n", "no"):
+                print(f"↪ Skipping optional step [{step_id}].")
+                return False
+            if ans in ("q", "quit"):
+                raise AbortRelease(f"Aborted at step [{step_id}].")
+            print("Please enter 'y' (yes), 'n' (no), or 'q' (quit).")
+
+    def _finalize_issue(self, step_id: str, step: Step) -> None:
+        msg = self.format(step.confirm_message or "Close release issue #{issue_number}?")
+        self.notify(f"\n⏸ Step [{step_id}]: {msg}")
+        while True:
+            ans = self.input_fn(
+                "[Enter] Close issue | [s]kip: Leave open & finish | [q] Quit: "
+            ).strip().lower()
+            if ans in ("q", "quit"):
+                raise AbortRelease(f"Aborted at step [{step_id}].")
+            if ans == "":
+                self.gh.close_issue(self.release_issue.number)
+                print(f"✅ Closed issue #{self.release_issue.number}.")
+                return
+            if ans in ("s", "skip"):
+                print(f"↪ Leaving issue #{self.release_issue.number} open.")
+                return
+            print("Please press Enter, 's', or 'q'.")
+
+    def sync_release_issue(self) -> ReleaseIssue:
+        body = self.gh.get_issue_body(self.release_issue.number)
+        self.release_issue = parse_release_issue(
+            body,
+            self.graph,
+            self.gh.repo,
+            number=self.release_issue.number,
+            title=self.release_issue.title,
+            url=self.release_issue.url,
+        )
+        return self.release_issue
+
+    def prompt_on_failure(self, step_id: str, reason: str, allow_skip: bool = False) -> str:
+        """Inform the user of a failure and await a signal: 'retry', 'skip' (if optional), or 'quit'."""
+        self.notify(f"\n❌ Step [{step_id}] failed: {reason}")
+        prompt = (
+            "Action? [r]etry (default) / [s]kip / [q]uit: "
+            if allow_skip
+            else "Action? [r]etry (default) / [q]uit: "
+        )
+        while True:
+            ans = self.input_fn(prompt).strip().lower()
+            if ans in ("", "r", "retry"):
+                return "retry"
+            if allow_skip and ans in ("s", "skip"):
+                return "skip"
+            if ans in ("q", "quit"):
+                raise AbortRelease(f"Aborted at step [{step_id}].")
+            allowed = "'r' (retry), 's' (skip), or 'q' (quit)" if allow_skip else "'r' (retry) or 'q' (quit)"
+            print(f"Please enter {allowed}.")
+
+    def format(self, template: str) -> str:
+        return template.format(
+            version=self.version.raw,
+            kueue_repo=self.gh.repo,
+            issue_number=self.release_issue.number,
+            issue_url=self.release_issue.url,
+        )
+
+    def notify(self, message: str) -> None:
+        print(f"\a{message}", flush=True)
+
+    def _default_run_local(self, cmd: list[str], env: dict[str, str]) -> int:
+        merged_env = os.environ.copy()
+        merged_env.update(env)
+        proc = subprocess.run(cmd, cwd=self.repo_root, env=merged_env, check=False)
+        return proc.returncode
+
 
 def build_arg_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
@@ -1076,18 +847,32 @@ def build_arg_parser() -> argparse.ArgumentParser:
         default=DEFAULT_API_URL,
         help=f"Base URL for the GitHub REST API (default: {DEFAULT_API_URL}).",
     )
+    parser.add_argument(
+        "--retry-attempts",
+        type=int,
+        default=DEFAULT_RETRY_ATTEMPTS,
+        help=f"Number of retries for transient GitHub API GET errors (default: {DEFAULT_RETRY_ATTEMPTS}; 0 disables retries).",
+    )
     return parser
 
 
 def main(argv: Optional[list[str]] = None) -> int:
     parser = build_arg_parser()
     args = parser.parse_args(argv)
+    if args.poll_interval < 0:
+        parser.error("--poll-interval must be >= 0.")
+    if args.retry_attempts < 0:
+        parser.error("--retry-attempts must be >= 0.")
     try:
         version = parse_version(args.version)
     except ValueError as err:
         parser.error(str(err))
 
-    gh = GitHubClient(repo=args.repo, api_url=args.api_url)
+    gh = GitHubClient(
+        repo=args.repo,
+        api_url=args.api_url,
+        retry_attempts=args.retry_attempts,
+    )
     coordinator = ReleaseCoordinator(
         version=version,
         gh=gh,
@@ -1100,7 +885,7 @@ def main(argv: Optional[list[str]] = None) -> int:
     except AbortRelease as err:
         print(f"\n🛑 {err}")
         return 130
-    except KeyboardInterrupt:
+    except (KeyboardInterrupt, EOFError):
         print("\n🛑 Interrupted by user.")
         return 130
     except (RuntimeError, ValueError) as err:

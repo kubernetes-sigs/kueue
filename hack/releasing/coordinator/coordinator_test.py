@@ -414,7 +414,7 @@ class ParsingTests(unittest.TestCase):
         bad_graph = rc.ReleaseGraph(
             {
                 "1": rc.Step(id="1", kind="bogus", description="   ", applies_to="invalid"),
-                "2": rc.Step(
+                "2": rc.ChatOpsStep(
                     id="2",
                     kind="chatops",
                     description="ChatOps",
@@ -422,9 +422,9 @@ class ParsingTests(unittest.TestCase):
                     command="cmd",
                     success_markers=(),
                 ),
-                "3": rc.Step(id="3", kind="local_script", description="Script", command=()),
-                "4": rc.Step(id="4", kind="wait_pr", description="PR wait", pr_default_repo=""),
-                "5": rc.Step(id="5", kind="prereq", description="Bad req", required_steps=("99",)),
+                "3": rc.LocalScriptStep(id="3", kind="local_script", description="Script", command=()),
+                "4": rc.WaitPrStep(id="4", kind="wait_pr", description="PR wait", pr_default_repo=""),
+                "5": rc.PrereqStep(id="5", kind="prereq", description="Bad req", required_steps=("99",)),
             }
         )
         errs = bad_graph._validate()
@@ -719,7 +719,8 @@ class CoordinatorFlowTests(unittest.TestCase):
         coord.release_issue = rc.parse_release_issue(body, coord.graph, number=gh.issue_number)
         step_8_2_2 = coord.graph["8.2.2"]
         assert step_8_2_2 is not None
-        coord._wait_pr_merge_step("8.2.2", step_8_2_2)
+        coord._execute_step("8.2.2", step_8_2_2)
+        coord._wait_for_pending_steps(step_ids=("8.2.2",))
         self.assertEqual(gh.pr_states[("kubernetes/k8s.io", 8002)], ["MERGED"])
 
     def test_github_client_rest_api(self) -> None:
@@ -837,8 +838,8 @@ class CoordinatorFlowTests(unittest.TestCase):
             coord._print_pending_wait(handles, before_step_id="9")
         out = buf.getvalue()
         self.assertIn("Waiting on 2 operations before step [9]:", out)
-        self.assertIn("Step [8.1]: `/create-draft-release`", out)
-        self.assertIn("Step [8.2.3]: `/wait-for-prod-images`", out)
+        self.assertIn("   - ⏳ Step [8.1]: Waiting for `/create-draft-release` to complete...", out)
+        self.assertIn("   - ⏳ Step [8.2.3]: Waiting for `/wait-for-prod-images` to complete...", out)
         self.assertLess(
             out.index("Step [8.1]"),
             out.index("Step [8.2.3]"),
@@ -878,13 +879,13 @@ class CoordinatorFlowTests(unittest.TestCase):
         out = buf.getvalue()
         self.assertIn("Waiting on 2 operations before step [9]:", out)
         self.assertIn("✅ Step [8.2.3] (`/wait-for-prod-images`) completed.", out)
-        self.assertIn("⏳ Step [8.1]: Waiting for `/create-draft-release` to complete...", out)
+        self.assertIn("\n⏳ Step [8.1]: Waiting for `/create-draft-release` to complete...", out)
         self.assertLess(
             out.index("✅ Step [8.2.3]"),
-            out.index("⏳ Step [8.1]: Waiting for `/create-draft-release` to complete..."),
+            out.rindex("⏳ Step [8.1]: Waiting for `/create-draft-release` to complete..."),
         )
         self.assertLess(
-            out.index("⏳ Step [8.1]: Waiting for `/create-draft-release` to complete..."),
+            out.rindex("⏳ Step [8.1]: Waiting for `/create-draft-release` to complete..."),
             out.index("✅ Step [8.1]"),
         )
 
@@ -933,7 +934,7 @@ class CoordinatorFlowTests(unittest.TestCase):
     def test_optional_step_prompts_user_before_running(self) -> None:
         body = make_ready_body(patch=True)
         gh = FakeGitHubClient(body=body)
-        opt_step = rc.Step(
+        opt_step = rc.ChatOpsStep(
             kind="chatops",
             description="Optional command",
             command="tag-release",
@@ -971,7 +972,7 @@ class CoordinatorFlowTests(unittest.TestCase):
             repo_root=REPO_ROOT,
             input_fn=lambda p: (prompts.append(p), next(answers))[1],
         )
-        action = coord._prompt_on_failure("6", "boom", allow_skip=False)
+        action = coord.prompt_on_failure("6", "boom", allow_skip=False)
         self.assertEqual(action, "retry")
         self.assertNotIn("[s]kip", prompts[0])
         self.assertEqual(len(prompts), 2)  # 's' was rejected, then 'r' accepted
@@ -995,45 +996,46 @@ class CoordinatorFlowTests(unittest.TestCase):
 
         # Authorization failure in Release Log
         auth_fail_body = append_log_entry(body, "Authorization", "❌ Not authorized.", run_id="10")
-        status, detail = coord._check_chatops_handle(handle, rc.parse_release_issue(auth_fail_body, coord.graph))
+        status, detail = handle.check(gh, rc.parse_release_issue(auth_fail_body, coord.graph))
         self.assertEqual(status, "failed")
         self.assertIn("Not authorized", detail or "")
 
         # In-progress log entry whose linked workflow run finished with failure
         in_prog_body = append_log_entry(body, "Wait for images", "🔄 Running...", run_id="20")
         gh.get_run_status = lambda _rid: ("completed", "failure")  # type: ignore[method-assign]
-        status, detail = coord._check_chatops_handle(handle, rc.parse_release_issue(in_prog_body, coord.graph))
+        status, detail = handle.check(gh, rc.parse_release_issue(in_prog_body, coord.graph))
         self.assertEqual(status, "failed")
         self.assertIn("conclusion='failure'", detail or "")
 
-        # _is_entry_in_progress returns False when linked run already completed
+        # is_entry_in_progress returns False when linked run already completed
         in_prog_entry = rc.parse_release_issue(in_prog_body, coord.graph).log_entry("Wait for images")
-        self.assertFalse(coord._is_entry_in_progress(step_7, in_prog_entry))
+        assert isinstance(step_7, rc.ChatOpsStep)
+        self.assertFalse(step_7.is_entry_in_progress(gh, in_prog_entry))
 
         # Custom success marker ("### Images Ready") without checkbox [x]
         ready_body = append_log_entry(body, "Wait for images", "### Images Ready\nAll set.", run_id="21")
-        status, detail = coord._check_chatops_handle(handle, rc.parse_release_issue(ready_body, coord.graph))
+        status, detail = handle.check(gh, rc.parse_release_issue(ready_body, coord.graph))
         self.assertEqual((status, detail), ("done", None))
 
-        # _entry_is_newer checks run_id, timestamp, and body
+        # entry_is_newer checks run_id, timestamp, and body
         e1 = rc.ReleaseLogEntry(title="T", timestamp="t1", run_id="1", action_link=None, body="b1")
-        self.assertTrue(coord._entry_is_newer(e1, None))
+        self.assertTrue(rc.entry_is_newer(e1, None))
         self.assertTrue(
-            coord._entry_is_newer(
+            rc.entry_is_newer(
                 rc.ReleaseLogEntry(title="T", timestamp="t1", run_id="2", action_link=None, body="b1"), e1
             )
         )
         self.assertTrue(
-            coord._entry_is_newer(
+            rc.entry_is_newer(
                 rc.ReleaseLogEntry(title="T", timestamp="t2", run_id="1", action_link=None, body="b1"), e1
             )
         )
         self.assertTrue(
-            coord._entry_is_newer(
+            rc.entry_is_newer(
                 rc.ReleaseLogEntry(title="T", timestamp="t1", run_id="1", action_link=None, body="b2"), e1
             )
         )
-        self.assertFalse(coord._entry_is_newer(e1, e1))
+        self.assertFalse(rc.entry_is_newer(e1, e1))
 
     def test_local_script_manual_skip_and_abort_paths(self) -> None:
         v = rc.parse_version("v0.20.8")
@@ -1053,7 +1055,7 @@ class CoordinatorFlowTests(unittest.TestCase):
         )
         step_5_1 = coord.graph["5.1"]
         coord.release_issue = rc.parse_release_issue(body, coord.graph, number=gh.issue_number)
-        coord._run_local_script_step("5.1", step_5_1)
+        step_5_1.execute(coord, "5.1")
         self.assertEqual(ran, [])
 
         # 'q' raises AbortRelease
@@ -1066,10 +1068,10 @@ class CoordinatorFlowTests(unittest.TestCase):
         )
         coord_abort.release_issue = rc.parse_release_issue(body, coord_abort.graph, number=gh.issue_number)
         with self.assertRaises(rc.AbortRelease):
-            coord_abort._run_local_script_step("5.1", step_5_1)
+            step_5_1.execute(coord_abort, "5.1")
 
         # Optional local script accepts 's'
-        opt_script = rc.Step(
+        opt_script = rc.LocalScriptStep(
             kind="local_script",
             description="Opt script",
             command=("./hack/releasing/prepare_pull.sh",),
@@ -1085,7 +1087,7 @@ class CoordinatorFlowTests(unittest.TestCase):
             run_local_fn=lambda cmd, _env: (ran.append(cmd), 0)[1],
         )
         coord_skip.release_issue = rc.parse_release_issue(body, coord_skip.graph, number=gh.issue_number)
-        coord_skip._run_local_script_step("5.1", opt_script)
+        opt_script.execute(coord_skip, "5.1")
         self.assertEqual(ran, [])
 
     def test_wait_pr_prompt_resync_and_abort_paths(self) -> None:
@@ -1116,7 +1118,8 @@ class CoordinatorFlowTests(unittest.TestCase):
         )
         step_5_2 = coord.graph["5.2"]
         coord.release_issue = rc.parse_release_issue(body, coord.graph, number=gh.issue_number)
-        coord._wait_pr_merge_step("5.2", step_5_2)
+        coord._execute_step("5.2", step_5_2)
+        coord._wait_for_pending_steps(step_ids=("5.2",))
         self.assertEqual(prompts_seen["n"], 2)
 
         # Abort on PR prompt
@@ -1130,7 +1133,7 @@ class CoordinatorFlowTests(unittest.TestCase):
         )
         coord_abort.release_issue = rc.parse_release_issue(body, coord_abort.graph, number=gh2.issue_number)
         with self.assertRaises(rc.AbortRelease):
-            coord_abort._wait_pr_merge_step("5.2", step_5_2)
+            step_5_2.execute(coord_abort, "5.2")
 
         # Closed PR automatically switches to a replacement PR already linked in the issue body on retry
         body_closed = body.replace("<!-- PREPARE_PULL_RELEASE -->", "#19301")
@@ -1152,7 +1155,8 @@ class CoordinatorFlowTests(unittest.TestCase):
             sleep_fn=lambda _: None,
         )
         coord_swap.release_issue = rc.parse_release_issue(body_closed, coord_swap.graph, number=gh3.issue_number)
-        coord_swap._wait_pr_merge_step("5.2", step_5_2)
+        coord_swap._execute_step("5.2", step_5_2)
+        coord_swap._wait_for_pending_steps(step_ids=("5.2",))
 
     def test_manual_optional_and_finalize_abort_paths(self) -> None:
         v = rc.parse_version("v0.20.8")
@@ -1167,7 +1171,7 @@ class CoordinatorFlowTests(unittest.TestCase):
         )
         step_13 = coord.graph["13"]
         with self.assertRaises(rc.AbortRelease):
-            coord._pause_manual_step("13", step_13)
+            step_13.execute(coord, "13")
 
         # Optional step confirmation invalid input then quit
         answers2 = iter(["maybe", "q"])
@@ -1201,13 +1205,17 @@ class CoordinatorFlowTests(unittest.TestCase):
         self.assertEqual(ctx.exception.code, 1)
         self.assertIn("Release issue verification failed", buf.getvalue())
 
-    def test_github_client_current_user_fallback(self) -> None:
+    def test_github_client_current_user_errors_when_unresolved(self) -> None:
         client = rc.GitHubClient(repo="kubernetes-sigs/kueue", token="tok", api_url="http://127.0.0.1:1")
         with mock.patch.dict(os.environ, {}, clear=True):
             with mock.patch.object(client, "_request", return_value={"login": "octocat"}):
                 self.assertEqual(client.current_user(), "octocat")
+            with mock.patch.object(client, "_request", return_value={"login": ""}):
+                with self.assertRaisesRegex(RuntimeError, "GITHUB_USER"):
+                    client.current_user()
             with mock.patch.object(client, "_request", side_effect=RuntimeError("boom")):
-                self.assertEqual(client.current_user(), "<your-user>")
+                with self.assertRaisesRegex(RuntimeError, "GITHUB_USER"):
+                    client.current_user()
 
     def test_main_exit_codes(self) -> None:
         with mock.patch.object(rc.ReleaseCoordinator, "run", return_value=None):
@@ -1216,10 +1224,313 @@ class CoordinatorFlowTests(unittest.TestCase):
             self.assertEqual(rc.main(["v0.20.8"]), 130)
         with mock.patch.object(rc.ReleaseCoordinator, "run", side_effect=KeyboardInterrupt()):
             self.assertEqual(rc.main(["v0.20.8"]), 130)
+        with mock.patch.object(rc.ReleaseCoordinator, "run", side_effect=EOFError()):
+            self.assertEqual(rc.main(["v0.20.8"]), 130)
         with mock.patch.object(rc.ReleaseCoordinator, "run", side_effect=RuntimeError("api down")):
             self.assertEqual(rc.main(["v0.20.8"]), 1)
         with mock.patch.object(rc.ReleaseCoordinator, "run", side_effect=ValueError("bad graph")):
             self.assertEqual(rc.main(["v0.20.8"]), 1)
+        with self.assertRaises(SystemExit) as ctx_poll:
+            rc.main(["v0.20.8", "--poll-interval", "-1"])
+        self.assertEqual(ctx_poll.exception.code, 2)
+        with self.assertRaises(SystemExit) as ctx_retry:
+            rc.main(["v0.20.8", "--retry-attempts", "-1"])
+        self.assertEqual(ctx_retry.exception.code, 2)
+
+    def test_finalize_issue_reprompts_on_invalid_input(self) -> None:
+        v = rc.parse_version("v0.20.8")
+        body = make_ready_body(patch=True)
+        gh = FakeGitHubClient(body=body)
+        graph = rc.build_release_graph(body, v)
+        step_15 = graph["15"]
+
+        # Invalid inputs re-prompt; 's' leaves issue open.
+        answers = iter(["y", "invalid", "s"])
+        coord = rc.ReleaseCoordinator(
+            version=v, gh=gh, repo_root=REPO_ROOT, graph=graph, input_fn=lambda _p: next(answers)
+        )
+        coord.release_issue = rc.parse_release_issue(body, coord.graph, number=gh.issue_number)
+        coord._finalize_issue("15", step_15)
+        self.assertFalse(gh.closed)
+
+        # Invalid input then Enter closes the issue.
+        answers2 = iter(["yes", ""])
+        coord2 = rc.ReleaseCoordinator(
+            version=v, gh=gh, repo_root=REPO_ROOT, graph=graph, input_fn=lambda _p: next(answers2)
+        )
+        coord2.release_issue = rc.parse_release_issue(body, coord2.graph, number=gh.issue_number)
+        coord2._finalize_issue("15", step_15)
+        self.assertTrue(gh.closed)
+
+    def test_wait_pr_merge_exits_when_checked_externally(self) -> None:
+        v = rc.parse_version("v0.20.8")
+        body = make_ready_body(patch=True).replace("<!-- PREPARE_PULL_RELEASE -->", "#19400")
+        gh = FakeGitHubClient(body=body)
+        gh.pr_states[("kubernetes-sigs/kueue", 19400)] = ["OPEN", "OPEN", "OPEN"]
+        graph = rc.build_release_graph(body, v)
+        step_5_2 = graph["5.2"]
+
+        polls = {"n": 0}
+
+        def sleep_and_check(_sec: float) -> None:
+            polls["n"] += 1
+            if polls["n"] == 2:
+                gh.body = gh.body.replace("- [ ] **[5.2]**", "- [x] **[5.2]**", 1)
+
+        coord = rc.ReleaseCoordinator(
+            version=v,
+            gh=gh,
+            repo_root=REPO_ROOT,
+            poll_interval=0,
+            graph=graph,
+            sleep_fn=sleep_and_check,
+        )
+        coord.release_issue = rc.parse_release_issue(body, coord.graph, number=gh.issue_number)
+        coord._execute_step("5.2", step_5_2)
+        coord._wait_for_pending_steps(step_ids=("5.2",))
+        self.assertEqual(polls["n"], 2)
+
+    def test_execute_step_waits_for_required_steps_before_skip_checks(self) -> None:
+        v = rc.parse_version("v0.20.8")
+        body = make_ready_body(patch=True)
+        gh = FakeGitHubClient(body=body, published_tags=["v0.20.7"])
+        graph = rc.build_release_graph(body, v)
+
+        # Simulate step 9 in progress; when step 9 finishes, a newer release v0.21.0 is published
+        # AND step 10 is checked off. Step 10 must wait for step 9 before checking skip conditions.
+        coord = rc.ReleaseCoordinator(
+            version=v,
+            gh=gh,
+            repo_root=REPO_ROOT,
+            poll_interval=0,
+            graph=graph,
+            sleep_fn=lambda _: None,
+        )
+        coord.release_issue = rc.parse_release_issue(body, coord.graph, number=gh.issue_number)
+        coord._pending_steps["9"] = rc.ChatOpsHandle(
+            step_id="9",
+            step=graph["9"],
+            command="publish-release",
+            before_entry=None,
+            before_auth_entry=None,
+        )
+
+        orig_get_body = gh.get_issue_body
+
+        def complete_step_9_and_publish_newer(issue_number: int) -> str:
+            gh.published_tags.append("v0.21.0")
+            gh.body = mark_step_done(gh.body, "publish-release")
+            return orig_get_body(issue_number)
+
+        gh.get_issue_body = complete_step_9_and_publish_newer  # type: ignore[method-assign]
+
+        coord._execute_step("10", graph["10"])
+        self.assertNotIn("/update-krew-index", gh.comments)
+        self.assertNotIn("9", coord._pending_steps)
+
+    def test_github_client_get_retry_and_no_post_retry(self) -> None:
+        state = {"get_calls": 0, "post_calls": 0}
+
+        class RetryHandler(BaseHTTPRequestHandler):
+            def do_GET(self) -> None:  # noqa: N802
+                state["get_calls"] += 1
+                if state["get_calls"] <= 2:
+                    self.send_response(502)
+                    self.end_headers()
+                    self.wfile.write(b'{"message": "Bad Gateway"}')
+                    return
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.end_headers()
+                self.wfile.write(b'{"body": "ok"}')
+
+            def do_POST(self) -> None:  # noqa: N802
+                state["post_calls"] += 1
+                length = int(self.headers.get("Content-Length", "0"))
+                if length:
+                    self.rfile.read(length)
+                self.send_response(502)
+                self.end_headers()
+                self.wfile.write(b'{"message": "Bad Gateway"}')
+
+            def log_message(self, _fmt: str, *_args: object) -> None:
+                return
+
+        server = ThreadingHTTPServer(("127.0.0.1", 0), RetryHandler)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            api_url = f"http://127.0.0.1:{server.server_address[1]}"
+            sleeps: list[float] = []
+            client = rc.GitHubClient(
+                repo="kubernetes-sigs/kueue",
+                api_url=api_url,
+                token="tok",
+                retry_attempts=2,
+                sleep_fn=sleeps.append,
+            )
+            self.assertEqual(client.get_issue_body(1), "ok")
+            self.assertEqual(state["get_calls"], 3)
+            self.assertEqual(sleeps, [1.0, 2.0])
+
+            # POST must never be retried even when retry_attempts > 0.
+            with self.assertRaisesRegex(RuntimeError, "HTTP 502"):
+                client.post_comment(1, "/tag-release")
+            self.assertEqual(state["post_calls"], 1)
+
+            # retry_attempts=1 fails when server returns 502 twice.
+            state["get_calls"] = 0
+            client_few = rc.GitHubClient(
+                repo="kubernetes-sigs/kueue",
+                api_url=api_url,
+                token="tok",
+                retry_attempts=1,
+                sleep_fn=lambda _: None,
+            )
+            with self.assertRaisesRegex(RuntimeError, "HTTP 502"):
+                client_few.get_issue_body(1)
+            self.assertEqual(state["get_calls"], 2)
+        finally:
+            server.shutdown()
+            server.server_close()
+
+    def test_step_completion_detection_without_checkbox(self) -> None:
+        v_patch = rc.parse_version("v0.20.8")
+        v_minor = rc.parse_version("v0.21.0")
+
+        # 1. Prereq ChatOps ([1] sync-release-notes, [4] create-release-branch) satisfied via Release Log.
+        body_prereq = TEMPLATE_PATH.read_text().replace("- [ ] **[3]** [OWNERS]", "- [x] **[3]** [OWNERS]", 1)
+        body_prereq = append_log_entry(body_prereq, "Sync release notes", "✅ Synced.")
+        body_prereq = append_log_entry(body_prereq, "Create release branch", "✅ Branch created.")
+        graph_minor = rc.build_release_graph(body_prereq, v_minor)
+        issue_prereq = rc.parse_release_issue(body_prereq, graph_minor)
+        self.assertEqual(rc.check_readiness(issue_prereq, graph_minor), [])
+        self.assertEqual(rc.verify_issue(issue_prereq, graph_minor), [])
+
+        # 2. ChatOps step [6] satisfied via active Release Log (both verify_issue and _should_skip_step).
+        body_chatops = make_ready_body(patch=True)
+        body_chatops = body_chatops.replace("- [ ] **[5.1]**", "- [x] **[5.1]**", 1)
+        body_chatops = body_chatops.replace("- [ ] **[5.2]**", "- [x] **[5.2]**", 1)
+        body_chatops = mark_step_done(body_chatops, "wait-for-images")  # check [7], leave [6] unchecked
+        body_chatops = append_log_entry(body_chatops, "Tag release", "✅ Tagged v0.20.8.")
+        graph_patch = rc.build_release_graph(body_chatops, v_patch)
+        issue_chatops = rc.parse_release_issue(body_chatops, graph_patch)
+        self.assertEqual(rc.verify_issue(issue_chatops, graph_patch), [])
+
+        gh = FakeGitHubClient(body=body_chatops)
+        coord = rc.ReleaseCoordinator(version=v_patch, gh=gh, repo_root=REPO_ROOT, graph=graph_patch)
+        coord.release_issue = issue_chatops
+        self.assertTrue(coord._should_skip_step("6", graph_patch["6"]))
+
+        # Failure or in-progress entry in Release Log must NOT count as completed.
+        body_failed = append_log_entry(make_ready_body(patch=True), "Tag release", "❌ Failed.")
+        issue_failed = rc.parse_release_issue(body_failed, graph_patch)
+        self.assertFalse(rc.chatops_log_succeeded(issue_failed, graph_patch["6"]))
+
+        # 3. local_script step [5.1] satisfied when downstream wait_pr [5.2] already has a linked PR.
+        body_local = make_ready_body(patch=True).replace("<!-- PREPARE_PULL_RELEASE -->", "#2001")
+        issue_local = rc.parse_release_issue(body_local, graph_patch)
+        coord_local = rc.ReleaseCoordinator(version=v_patch, gh=FakeGitHubClient(body=body_local), repo_root=REPO_ROOT, graph=graph_patch)
+        coord_local.release_issue = issue_local
+        self.assertTrue(coord_local._should_skip_step("5.1", graph_patch["5.1"]))
+
+        # And verify_issue accepts [5.2] checked when [5.1] is unchecked.
+        body_52_checked = make_ready_body(patch=True).replace("- [ ] **[5.2]**", "- [x] **[5.2]**", 1)
+        issue_52_checked = rc.parse_release_issue(body_52_checked, graph_patch)
+        self.assertEqual(rc.verify_issue(issue_52_checked, graph_patch), [])
+
+    def test_wait_pr_merge_switches_when_issue_body_pr_changes(self) -> None:
+        v = rc.parse_version("v0.20.8")
+        body = make_ready_body(patch=True).replace("<!-- PREPARE_PULL_RELEASE -->", "#19500")
+        gh = FakeGitHubClient(body=body)
+        gh.pr_states[("kubernetes-sigs/kueue", 19500)] = ["OPEN", "OPEN", "OPEN"]
+        gh.pr_states[("kubernetes-sigs/kueue", 19501)] = ["OPEN", "MERGED"]
+        graph = rc.build_release_graph(body, v)
+        step_5_2 = graph["5.2"]
+
+        polls = {"n": 0}
+        prompts: list[str] = []
+
+        def sleep_and_swap(_sec: float) -> None:
+            polls["n"] += 1
+            if polls["n"] == 1:
+                gh.body = gh.body.replace("#19500", "#19501", 1)
+
+        def answer_retry(prompt: str) -> str:
+            prompts.append(prompt)
+            return "r"
+
+        coord = rc.ReleaseCoordinator(
+            version=v,
+            gh=gh,
+            repo_root=REPO_ROOT,
+            poll_interval=0,
+            graph=graph,
+            input_fn=answer_retry,
+            sleep_fn=sleep_and_swap,
+        )
+        coord.release_issue = rc.parse_release_issue(body, coord.graph, number=gh.issue_number)
+        # Step starts OPEN -> delegated to _pending_steps as a PrWaitHandle.
+        coord._execute_step("5.2", step_5_2)
+        self.assertIsInstance(coord._pending_steps.get("5.2"), rc.PrWaitHandle)
+
+        # Waiting polls #19500, detects body PR change to #19501 -> fails & prompts active retry,
+        # re-delegates #19501 as pending (OPEN), then completes on next poll (MERGED).
+        coord._wait_for_pending_steps(step_ids=("5.2",))
+        self.assertEqual(len(prompts), 1)
+        self.assertEqual(polls["n"], 2)
+        self.assertNotIn("5.2", coord._pending_steps)
+
+    def test_wait_pr_and_chatops_pending_together(self) -> None:
+        v = rc.parse_version("v0.20.8")
+        body = make_ready_body(patch=True).replace("<!-- K8S_IO_PULL -->", "kubernetes/k8s.io#8500")
+        gh = FakeGitHubClient(body=body)
+        gh.pr_states[("kubernetes/k8s.io", 8500)] = ["OPEN", "MERGED"]
+        graph = rc.build_release_graph(body, v)
+
+        coord = rc.ReleaseCoordinator(
+            version=v,
+            gh=gh,
+            repo_root=REPO_ROOT,
+            poll_interval=0,
+            graph=graph,
+            sleep_fn=lambda _: None,
+        )
+        coord.release_issue = rc.parse_release_issue(body, coord.graph, number=gh.issue_number)
+        coord._pending_steps["8.1"] = rc.ChatOpsHandle(
+            step_id="8.1",
+            step=graph["8.1"],
+            command="create-draft-release",
+            before_entry=None,
+            before_auth_entry=None,
+        )
+        coord._execute_step("8.2.2", graph["8.2.2"])
+        self.assertIsInstance(coord._pending_steps.get("8.2.2"), rc.PrWaitHandle)
+
+        buf = io.StringIO()
+        orig_get_body = gh.get_issue_body
+
+        def complete_8_1(issue_number: int) -> str:
+            gh.body = mark_step_done(gh.body, "create-draft-release")
+            return orig_get_body(issue_number)
+
+        gh.get_issue_body = complete_8_1  # type: ignore[method-assign]
+        with redirect_stdout(buf):
+            coord._wait_for_pending_steps()
+        out = buf.getvalue()
+        self.assertIn("Waiting on 2 operations", out)
+        self.assertIn("PR kubernetes/k8s.io#8500", out)
+        self.assertIn("/create-draft-release", out)
+        self.assertEqual(coord._pending_steps, {})
+
+    def test_build_release_graph_missing_kind_and_malformed_json(self) -> None:
+        missing_kind = '- [x] **[1]** No kind <!-- step-meta:{"description":"No kind"} -->\n'
+        with self.assertRaisesRegex(ValueError, "invalid kind"):
+            rc.build_release_graph(missing_kind, rc.parse_version("v0.20.8"))
+
+        bad_json = "- [x] **[1]** Bad JSON <!-- step-meta:{not-json} -->\n"
+        with self.assertRaisesRegex(ValueError, r"Step \[1\] has invalid step-meta JSON"):
+            rc.build_release_graph(bad_json, rc.parse_version("v0.20.8"))
 
     def test_run_fails_when_issue_body_graph_is_invalid(self) -> None:
         broken_body = (
