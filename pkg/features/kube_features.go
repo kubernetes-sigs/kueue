@@ -971,6 +971,15 @@ const (
 	// - StatefulSet
 	// - LeaderWorkerSet
 	ValidateEffectiveRequestsOnPodTemplateUpdate featuregate.Feature = "ValidateEffectiveRequestsOnPodTemplateUpdate"
+
+	// owner: @thc1006
+	// issue: https://github.com/kubernetes-sigs/kueue/issues/13779
+	//
+	// Makes each job controller watch WorkloadPriorityClasses and, when a class is
+	// created, reconcile the objects whose kueue.x-k8s.io/priority-class label
+	// names it. Disable this gate to leave such objects to the reconcile retry,
+	// which can take up to about 17 minutes.
+	JobsWatchWorkloadPriorityClasses featuregate.Feature = "JobsWatchWorkloadPriorityClasses"
 )
 
 func init() {
@@ -1488,6 +1497,10 @@ var defaultVersionedFeatureGates = map[featuregate.Feature]featuregate.Versioned
 
 	ValidateEffectiveRequestsOnPodTemplateUpdate: {
 		{Version: version.MustParse("0.20"), Default: false, PreRelease: featuregate.Alpha}, // Beta in 0.22
+	},
+
+	JobsWatchWorkloadPriorityClasses: {
+		{Version: version.MustParse("0.22"), Default: true, PreRelease: featuregate.Beta},
 	},
 }
 
