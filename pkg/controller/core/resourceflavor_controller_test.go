@@ -596,9 +596,13 @@ func TestResourceFlavorUpdateBroadcastsOnCQActivation(t *testing.T) {
 
 		select {
 		case gotHeads := <-headsDone:
-			wantKey := workload.NewReference("default", "pending-wl")
-			if len(gotHeads) != 1 || workload.Key(gotHeads[0].Obj) != wantKey {
-				t.Fatalf("Heads after Broadcast returned %v, want %s", gotHeads, wantKey)
+			gotKeys := make([]workload.Reference, 0, len(gotHeads))
+			for _, h := range gotHeads {
+				gotKeys = append(gotKeys, workload.Key(h.Obj))
+			}
+			wantKeys := []workload.Reference{workload.NewReference("default", "pending-wl")}
+			if diff := cmp.Diff(wantKeys, gotKeys); diff != "" {
+				t.Fatalf("Unexpected Heads after Broadcast (-want,+got):\n%s", diff)
 			}
 		default:
 			t.Fatal("expected Broadcast on CQ activation to wake parked Heads")

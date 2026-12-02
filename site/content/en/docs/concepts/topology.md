@@ -157,7 +157,7 @@ place by unsetting `.spec.topologyName` (as an alternative to blue/green
   re-admit as non-TAS onto a healthy node), or retried in the second-pass queue
   otherwise.
 - If a `ClusterQueue` uses the alpha `KubeSchedulerDeepIntegration` assignment
-  planner (`kueue.x-k8s.io/preferred-assignment-planner: KubeSchedulerDeepIntegration`),
+  planner (`kueue.x-k8s.io/scheduling-assignment-planner: KubeSchedulerDeepIntegration`),
   remove that annotation before unsetting `.spec.topologyName`; `KubeSchedulerDeepIntegration`
   currently requires every assigned flavor to have a TAS cache entry and reports
   an assignment error otherwise.

@@ -553,16 +553,21 @@ func TestCacheResourceFlavorTopologyMutation(t *testing.T) {
 			if (gotFlavorCache != nil) != tc.wantTASCachePresent {
 				t.Fatalf("TASCache().Get(%q) != nil is %t, want %t", tasFlavorName, gotFlavorCache != nil, tc.wantTASCachePresent)
 			}
-			if tc.wantTASCachePresent && gotFlavorCache.Topology() != tc.wantTopology {
-				t.Errorf("TASCache().Get(%q).Topology() = %q, want %q", tasFlavorName, gotFlavorCache.Topology(), tc.wantTopology)
+			if tc.wantTASCachePresent {
+				if diff := cmp.Diff(tc.wantTopology, gotFlavorCache.Topology()); diff != "" {
+					t.Errorf("Unexpected TASCache().Get(%q).Topology() (-want,+got):\n%s", tasFlavorName, diff)
+				}
 			}
 			if c.TASCache().Get(otherTASFlavorName) != otherBefore {
 				t.Error("expected unrelated TASFlavorCache pointer to remain unchanged")
 			}
 
 			gotStatus, gotReason, _ := c.ClusterQueueReadiness(clusterQueueName)
-			if gotStatus != tc.wantReadinessStatus || gotReason != tc.wantReadinessReason {
-				t.Errorf("ClusterQueueReadiness() = (%v, %q), want (%v, %q)", gotStatus, gotReason, tc.wantReadinessStatus, tc.wantReadinessReason)
+			if diff := cmp.Diff(tc.wantReadinessStatus, gotStatus); diff != "" {
+				t.Errorf("Unexpected ClusterQueueReadiness status (-want,+got):\n%s", diff)
+			}
+			if diff := cmp.Diff(tc.wantReadinessReason, gotReason); diff != "" {
+				t.Errorf("Unexpected ClusterQueueReadiness reason (-want,+got):\n%s", diff)
 			}
 			cqObj := c.hm.ClusterQueue(clusterQueueName)
 			if cqObj.isTASOnly() != tc.wantIsTASOnly {
@@ -713,12 +718,18 @@ func TestCacheSharedTASFlavorRebuildRestoresInactiveCQUsage(t *testing.T) {
 			}
 
 			gotStatusA, gotReasonA, _ := c.ClusterQueueReadiness(cqAName)
-			if gotStatusA != metav1.ConditionFalse || gotReasonA != kueue.ClusterQueueActiveReasonTopologyNotFound {
-				t.Errorf("ClusterQueueReadiness(%q) = (%v, %q), want (False, %q)", cqAName, gotStatusA, gotReasonA, kueue.ClusterQueueActiveReasonTopologyNotFound)
+			if diff := cmp.Diff(metav1.ConditionFalse, gotStatusA); diff != "" {
+				t.Errorf("Unexpected ClusterQueueReadiness(%q) status (-want,+got):\n%s", cqAName, diff)
+			}
+			if diff := cmp.Diff(kueue.ClusterQueueActiveReasonTopologyNotFound, gotReasonA); diff != "" {
+				t.Errorf("Unexpected ClusterQueueReadiness(%q) reason (-want,+got):\n%s", cqAName, diff)
 			}
 			gotStatusB, gotReasonB, _ := c.ClusterQueueReadiness(cqBName)
-			if gotStatusB != metav1.ConditionTrue || gotReasonB != kueue.ClusterQueueActiveReasonReady {
-				t.Errorf("ClusterQueueReadiness(%q) = (%v, %q), want (True, %q)", cqBName, gotStatusB, gotReasonB, kueue.ClusterQueueActiveReasonReady)
+			if diff := cmp.Diff(metav1.ConditionTrue, gotStatusB); diff != "" {
+				t.Errorf("Unexpected ClusterQueueReadiness(%q) status (-want,+got):\n%s", cqBName, diff)
+			}
+			if diff := cmp.Diff(kueue.ClusterQueueActiveReasonReady, gotReasonB); diff != "" {
+				t.Errorf("Unexpected ClusterQueueReadiness(%q) reason (-want,+got):\n%s", cqBName, diff)
 			}
 
 			snap, err := c.Snapshot(ctx)
@@ -1044,24 +1055,32 @@ func TestCacheMultiPodSetUnsetFlavorPreservesPhysicalUsage(t *testing.T) {
 				t.Errorf("Unexpected capacity after unsetting flavor-f (-want +got):\n%s", diff)
 			}
 
-			makeNodeAProbe := func(cpuMilli int64) FlavorTASRequests {
-				ps := utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 1).
+			overflowProbe := FlavorTASRequests{{
+				PodSet: utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 1).
 					RequiredTopologyRequest(corev1.LabelHostname).
 					NodeSelector(map[string]string{corev1.LabelHostname: "node-a"}).
-					Obj()
-				return FlavorTASRequests{{
-					PodSet: ps,
-					Count:  1,
-					Flavor: flavorG,
-					SinglePodRequests: resources.NewRequestsFromMap(map[corev1.ResourceName]int64{
-						corev1.ResourceCPU: cpuMilli,
-					}),
-				}}
-			}
-			if res := tasSnap.FindTopologyAssignmentsForFlavor(ctx, makeNodeAProbe(tc.probeNodeAOverflowCPU), WithNodeFeasibilityEvaluator(snap.NativeNodeEvaluator)); res.Failure() == nil {
+					Obj(),
+				Count:  1,
+				Flavor: flavorG,
+				SinglePodRequests: resources.NewRequestsFromMap(map[corev1.ResourceName]int64{
+					corev1.ResourceCPU: tc.probeNodeAOverflowCPU,
+				}),
+			}}
+			if res := tasSnap.FindTopologyAssignmentsForFlavor(ctx, overflowProbe, WithNodeFeasibilityEvaluator(snap.NativeNodeEvaluator)); res.Failure() == nil {
 				t.Fatalf("expected %dm CPU explicit-TAS probe on node-a to fail after unsetting flavor-f, got assignment %+v", tc.probeNodeAOverflowCPU, res)
 			}
-			if res := tasSnap.FindTopologyAssignmentsForFlavor(ctx, makeNodeAProbe(tc.probeNodeAFitCPU), WithNodeFeasibilityEvaluator(snap.NativeNodeEvaluator)); res.Failure() != nil {
+			fitProbe := FlavorTASRequests{{
+				PodSet: utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 1).
+					RequiredTopologyRequest(corev1.LabelHostname).
+					NodeSelector(map[string]string{corev1.LabelHostname: "node-a"}).
+					Obj(),
+				Count:  1,
+				Flavor: flavorG,
+				SinglePodRequests: resources.NewRequestsFromMap(map[corev1.ResourceName]int64{
+					corev1.ResourceCPU: tc.probeNodeAFitCPU,
+				}),
+			}}
+			if res := tasSnap.FindTopologyAssignmentsForFlavor(ctx, fitProbe, WithNodeFeasibilityEvaluator(snap.NativeNodeEvaluator)); res.Failure() != nil {
 				t.Fatalf("expected %dm CPU explicit-TAS probe on node-a to fit after unsetting flavor-f, got failure %v", tc.probeNodeAFitCPU, res.Failure())
 			}
 

@@ -323,6 +323,26 @@ func hasTrackedDomain(tasSnap *TASFlavorSnapshot, domReqs []workload.TopologyDom
 	return false
 }
 
+func podSetHasTrackedDomain(
+	ps workload.PodSetResources,
+	reclaimable bool,
+	reservedFlavors sets.Set[kueue.ResourceFlavorReference],
+	tasSnapshots map[kueue.ResourceFlavorReference]*TASFlavorSnapshot,
+) bool {
+	if ps.TopologyRequest == nil || (reclaimable && ps.Count == 0) {
+		return false
+	}
+	for _, flv := range ps.Flavors {
+		if !reservedFlavors.Has(flv) {
+			continue
+		}
+		if tasSnap := tasSnapshots[flv]; tasSnap != nil && hasTrackedDomain(tasSnap, ps.TopologyRequest.DomainRequests) {
+			return true
+		}
+	}
+	return false
+}
+
 // buildTASReservedWorkload computes which PodSets and domains of info are still
 // backed by a surviving TASFlavorSnapshot. When every PodSet is covered, the
 // returned entry keeps partial=false (the fast path). When one or more PodSets
@@ -336,66 +356,67 @@ func buildTASReservedWorkload(
 	reservedFlavors sets.Set[kueue.ResourceFlavorReference],
 	tasSnapshots map[kueue.ResourceFlavorReference]*TASFlavorSnapshot,
 ) (tasReservedWorkload, bool) {
-	res := tasReservedWorkload{info: info}
-	var coveredPodSets sets.Set[kueue.PodSetReference]
-	var coveredByFlavor map[kueue.ResourceFlavorReference]sets.Set[utiltas.TopologyDomainID]
 	reclaimable := features.Enabled(features.ReclaimablePods)
-
+	partial := false
 	for _, ps := range info.TotalRequests {
-		if ps.TopologyRequest == nil {
-			res.partial = true
+		if !podSetHasTrackedDomain(ps, reclaimable, reservedFlavors, tasSnapshots) {
+			partial = true
+			break
+		}
+	}
+	if !partial {
+		return tasReservedWorkload{info: info}, true
+	}
+
+	coveredPodSets := sets.New[kueue.PodSetReference]()
+	coveredByFlavor := make(map[kueue.ResourceFlavorReference]sets.Set[utiltas.TopologyDomainID])
+	for _, ps := range info.TotalRequests {
+		if ps.TopologyRequest == nil || (reclaimable && ps.Count == 0) {
 			continue
 		}
 		covered := false
-		if !reclaimable || ps.Count > 0 {
-			for _, flv := range ps.Flavors {
-				if !reservedFlavors.Has(flv) {
+		seenFlavors := sets.New[kueue.ResourceFlavorReference]()
+		for _, flv := range ps.Flavors {
+			if seenFlavors.Has(flv) || !reservedFlavors.Has(flv) {
+				continue
+			}
+			seenFlavors.Insert(flv)
+			tasSnap := tasSnapshots[flv]
+			if tasSnap == nil {
+				continue
+			}
+			for _, req := range ps.TopologyRequest.DomainRequests {
+				domID := utiltas.DomainID(req.Values)
+				if !tasSnap.hasDomain(domID) {
 					continue
 				}
-				tasSnap := tasSnapshots[flv]
-				if tasSnap == nil {
-					continue
+				covered = true
+				if coveredByFlavor[flv] == nil {
+					coveredByFlavor[flv] = sets.New[utiltas.TopologyDomainID]()
 				}
-				for _, req := range ps.TopologyRequest.DomainRequests {
-					domID := utiltas.DomainID(req.Values)
-					if !tasSnap.hasDomain(domID) {
-						continue
-					}
-					covered = true
-					if coveredByFlavor == nil {
-						coveredByFlavor = make(map[kueue.ResourceFlavorReference]sets.Set[utiltas.TopologyDomainID])
-					}
-					if coveredByFlavor[flv] == nil {
-						coveredByFlavor[flv] = sets.New[utiltas.TopologyDomainID]()
-					}
-					coveredByFlavor[flv].Insert(domID)
-				}
+				coveredByFlavor[flv].Insert(domID)
 			}
 		}
 		if covered {
-			if coveredPodSets == nil {
-				coveredPodSets = sets.New[kueue.PodSetReference]()
-			}
 			coveredPodSets.Insert(ps.Name)
-		} else {
-			res.partial = true
 		}
-	}
-	if !res.partial {
-		return res, true
 	}
 	if len(coveredPodSets) == 0 {
 		return tasReservedWorkload{}, false
 	}
-	res.coveredPodSets = coveredPodSets
-	res.coveredDomains = make([]coveredFlavorDomains, 0, len(coveredByFlavor))
+	coveredDomains := make([]coveredFlavorDomains, 0, len(coveredByFlavor))
 	for flv, domains := range coveredByFlavor {
-		res.coveredDomains = append(res.coveredDomains, coveredFlavorDomains{
+		coveredDomains = append(coveredDomains, coveredFlavorDomains{
 			tasSnap: tasSnapshots[flv],
 			domains: domains,
 		})
 	}
-	return res, true
+	return tasReservedWorkload{
+		info:           info,
+		partial:        true,
+		coveredPodSets: coveredPodSets,
+		coveredDomains: coveredDomains,
+	}, true
 }
 
 // Snapshot returns a point-in-time copy of the ClusterQueue and Cohort trees for
