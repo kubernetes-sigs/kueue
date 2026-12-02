@@ -293,27 +293,27 @@ func TestCopyAddedByName(t *testing.T) {
 		wantUpdated bool
 	}{
 		"equal": {
-			dst:         map[string]*corev1.PodTemplateSpec{"a": firstOnly.Clone().TemplateSpec()},
-			src:         map[string]*corev1.PodTemplateSpec{"a": firstOnly.Clone().TemplateSpec()},
-			wantDst:     map[string]*corev1.PodTemplateSpec{"a": firstOnly.Clone().TemplateSpec()},
+			dst:         map[string]*corev1.PodTemplateSpec{"a": &firstOnly.Clone().Template},
+			src:         map[string]*corev1.PodTemplateSpec{"a": &firstOnly.Clone().Template},
+			wantDst:     map[string]*corev1.PodTemplateSpec{"a": &firstOnly.Clone().Template},
 			wantUpdated: false,
 		},
 		"added toleration to one template": {
-			dst:         map[string]*corev1.PodTemplateSpec{"a": firstOnly.Clone().TemplateSpec(), "b": firstOnly.Clone().TemplateSpec()},
-			src:         map[string]*corev1.PodTemplateSpec{"a": firstAndSecond.Clone().TemplateSpec(), "b": firstOnly.Clone().TemplateSpec()},
-			wantDst:     map[string]*corev1.PodTemplateSpec{"a": firstAndSecond.Clone().TemplateSpec(), "b": firstOnly.Clone().TemplateSpec()},
+			dst:         map[string]*corev1.PodTemplateSpec{"a": &firstOnly.Clone().Template, "b": &firstOnly.Clone().Template},
+			src:         map[string]*corev1.PodTemplateSpec{"a": &firstAndSecond.Clone().Template, "b": &firstOnly.Clone().Template},
+			wantDst:     map[string]*corev1.PodTemplateSpec{"a": &firstAndSecond.Clone().Template, "b": &firstOnly.Clone().Template},
 			wantUpdated: true,
 		},
 		"removed toleration": {
-			dst:         map[string]*corev1.PodTemplateSpec{"a": firstAndSecond.Clone().TemplateSpec()},
-			src:         map[string]*corev1.PodTemplateSpec{"a": firstOnly.Clone().TemplateSpec()},
-			wantDst:     map[string]*corev1.PodTemplateSpec{"a": firstAndSecond.Clone().TemplateSpec()},
+			dst:         map[string]*corev1.PodTemplateSpec{"a": &firstAndSecond.Clone().Template},
+			src:         map[string]*corev1.PodTemplateSpec{"a": &firstOnly.Clone().Template},
+			wantDst:     map[string]*corev1.PodTemplateSpec{"a": &firstAndSecond.Clone().Template},
 			wantUpdated: false,
 		},
 		"no template with the same name": {
-			dst:         map[string]*corev1.PodTemplateSpec{"a": firstOnly.Clone().TemplateSpec()},
-			src:         map[string]*corev1.PodTemplateSpec{"b": firstAndSecond.Clone().TemplateSpec()},
-			wantDst:     map[string]*corev1.PodTemplateSpec{"a": firstOnly.Clone().TemplateSpec()},
+			dst:         map[string]*corev1.PodTemplateSpec{"a": &firstOnly.Clone().Template},
+			src:         map[string]*corev1.PodTemplateSpec{"b": &firstAndSecond.Clone().Template},
+			wantDst:     map[string]*corev1.PodTemplateSpec{"a": &firstOnly.Clone().Template},
 			wantUpdated: false,
 		},
 	}
