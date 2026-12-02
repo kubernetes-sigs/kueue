@@ -32,6 +32,8 @@ type PreemptionLimitBudget struct {
 	// taken holds the preemptions taken from this budget.
 	taken preemptionCounts
 
+	// snapshot and log are copied from limiter in NewBudget.
+	// Both are unset when limiter is nil.
 	snapshot *PreemptionLimitsSnapshot
 	log      logr.Logger
 }
