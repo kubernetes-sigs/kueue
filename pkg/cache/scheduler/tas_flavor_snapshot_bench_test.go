@@ -196,7 +196,7 @@ func BenchmarkTASFlavorAssignment(b *testing.B) {
 	hostnameLowest := []string{benchBlockLabel, benchRackLabel, benchHostLabel}
 	rackLowest := []string{benchBlockLabel, benchRackLabel}
 
-	for name, benchmark := range map[string]assignmentBenchCase{
+	for name, tc := range map[string]assignmentBenchCase{
 		"nodes=100/workersOnly":             {topology: benchTopology{nodes: 100, nodesPerRack: 16, racksPerBlock: 16}, levels: hostnameLowest},
 		"nodes=500/workersOnly":             {topology: benchTopology{nodes: 500, nodesPerRack: 16, racksPerBlock: 16}, levels: hostnameLowest},
 		"nodes=2500/workersOnly":            {topology: topo, levels: hostnameLowest},
@@ -204,7 +204,7 @@ func BenchmarkTASFlavorAssignment(b *testing.B) {
 		"nodes=2500/workersOnly/rackLowest": {topology: topo, levels: rackLowest},
 		"nodes=2500/withLeader/rackLowest":  {topology: topo, levels: rackLowest, withLeader: true},
 	} {
-		runBenchmarkTASFlavorAssignment(b, name, benchmark)
+		runBenchmarkTASFlavorAssignment(b, name, tc)
 	}
 }
 
