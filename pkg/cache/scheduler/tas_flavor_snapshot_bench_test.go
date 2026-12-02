@@ -79,12 +79,12 @@ func buildBenchNodes(t benchTopology) []corev1.Node {
 }
 
 func BenchmarkTASFlavorSnapshot(b *testing.B) {
-	topologies := []benchTopology{
-		{nodes: 100, nodesPerRack: 16, racksPerBlock: 16, withNonTASPods: true},
-		{nodes: 500, nodesPerRack: 16, racksPerBlock: 16, withNonTASPods: true},
-		{nodes: 2500, nodesPerRack: 16, racksPerBlock: 16, withNonTASPods: true},
-		{nodes: 2500, nodesPerRack: 16, racksPerBlock: 16, flavors: 15, withNonTASPods: true},
-		{nodes: 2500, nodesPerRack: 16, racksPerBlock: 16},
+	topologies := map[string]benchTopology{
+		"nodes=100/flavors=1/withNonTASPods":   {nodes: 100, nodesPerRack: 16, racksPerBlock: 16, withNonTASPods: true},
+		"nodes=500/flavors=1/withNonTASPods":   {nodes: 500, nodesPerRack: 16, racksPerBlock: 16, withNonTASPods: true},
+		"nodes=2500/flavors=1/withNonTASPods":  {nodes: 2500, nodesPerRack: 16, racksPerBlock: 16, withNonTASPods: true},
+		"nodes=2500/flavors=15/withNonTASPods": {nodes: 2500, nodesPerRack: 16, racksPerBlock: 16, flavors: 15, withNonTASPods: true},
+		"nodes=2500/flavors=1":                 {nodes: 2500, nodesPerRack: 16, racksPerBlock: 16},
 	}
 	modes := map[string]benchSnapshotMode{
 		"reuse":                     {},
@@ -93,13 +93,9 @@ func BenchmarkTASFlavorSnapshot(b *testing.B) {
 		"invalidate-every-2-cycles": {invalidationPeriod: 2},
 	}
 
-	for _, topo := range topologies {
-		flavors := max(1, topo.flavors)
-		name := fmt.Sprintf("nodes=%d/flavors=%d", topo.nodes, flavors)
-		if topo.withNonTASPods {
-			name += "/withNonTASPods"
-		}
+	for name, topo := range topologies {
 		for modeName, mode := range modes {
+			flavors := max(1, topo.flavors)
 			runBenchmarkTASFlavorSnapshot(b, topo, flavors, fmt.Sprintf("%s/mode=%s", name, modeName), mode)
 		}
 	}
