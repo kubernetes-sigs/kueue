@@ -26,19 +26,15 @@ design. Each rule, with its reason and linked precedents, is in [rules.md](rules
 
 ## Where the rules come from
 
-They are distilled from the review history of eight current and emeritus Kueue
-approvers (2022 to 2026). Each profile holds more rules and precedents.
+They are distilled from the review history of the four current Kueue maintainers who
+review most (2022 to 2026). Each profile holds more rules and precedents.
 
 | Reviewer | Standing | Profile |
 |---|---|---|
 | mimowo | approver | [reviewers/mimowo.md](reviewers/mimowo.md) |
 | tenzen-y | approver | [reviewers/tenzen-y.md](reviewers/tenzen-y.md) |
 | sohankunkerkar | approver | [reviewers/sohankunkerkar.md](reviewers/sohankunkerkar.md) |
-| mbobrovskyi | approver for releases and kueuectl, reviewer | [reviewers/mbobrovskyi.md](reviewers/mbobrovskyi.md) |
-| alculquicondor | emeritus approver | [reviewers/alculquicondor.md](reviewers/alculquicondor.md) |
-| ahg-g | emeritus approver | [reviewers/ahg-g.md](reviewers/ahg-g.md) |
-| gabesaba | emeritus approver | [reviewers/gabesaba.md](reviewers/gabesaba.md) |
-| kerthcet | emeritus approver | [reviewers/kerthcet.md](reviewers/kerthcet.md) |
+| mbobrovskyi | reviewer; approver for tests, kueuectl, jobframework and the pod-based integrations | [reviewers/mbobrovskyi.md](reviewers/mbobrovskyi.md) |
 
 ## Checklist
 
@@ -79,14 +75,14 @@ approvers (2022 to 2026). Each profile holds more rules and precedents.
 
 - [ ] `MR-E1` [simple] Pick log verbosity from the Logging Policy table.
 - [ ] `MR-E2` [simple] Use the propagated logger and `ctx`, with structured key/values.
-- [ ] `MR-E3` Return or log every error once; drop error returns that cannot fail.
+- [ ] `MR-E3` Return or log every error once; wrap it with `%w` and context.
 - [ ] `MR-E4` Panic only on internal contract breaks; validate user input.
-- [ ] `MR-E5` [simple] Emit events, conditions and state metrics only on change; keep messages short.
+- [ ] `MR-E5` [simple] Emit events, conditions and state metrics only on change; name the cause, truncate user text.
 
 ### F. Controllers and API calls
 
 - [ ] `MR-F1` Patch only on change, once per object, and select with indexes.
-- [ ] `MR-F2` Clean up in-memory state on every delete path; deep-copy shared objects.
+- [ ] `MR-F2` Clean up in-memory state on every path; deep-copy shared objects only to change them.
 - [ ] `MR-F3` Handle `Create` after restarts and know the leader-election behaviour.
 - [ ] `MR-F4` Keep event handlers to filtering; retry by returning errors from `Reconcile`.
 - [ ] `MR-F5` Keep webhooks free of API calls, and check UPDATE as well as CREATE.
@@ -109,7 +105,7 @@ approvers (2022 to 2026). Each profile holds more rules and precedents.
 - [ ] `MR-H5` [simple] Compare errors with `cmpopts.EquateErrors()` against sentinel or typed errors.
 - [ ] `MR-H6` [simple] Build minimal objects inline with the wrappers, using telling values.
 - [ ] `MR-H7` [simple] Write one `ginkgo.It` per scenario; `DescribeTable` only for validation tests.
-- [ ] `MR-H8` [simple] Use `ginkgo.By` steps, `behavioral` timeouts and `DeferCleanup`.
+- [ ] `MR-H8` [simple] Use `ginkgo.By` steps, `behavioral` timeouts and cleanup that runs on failure.
 - [ ] `MR-H9` [simple] Assert with `g.Expect` and object matchers in place of booleans.
 - [ ] `MR-H10` Test both gate states; set gates per case; use a fake clock.
 - [ ] `MR-H11` Loop-run new integration and e2e tests; fix flakes at the root cause.
@@ -119,11 +115,11 @@ approvers (2022 to 2026). Each profile holds more rules and precedents.
 - [ ] `MR-I1` [simple] Write `<Area>: <effect>` or `NONE`, and set `/kind` by user impact.
 - [ ] `MR-I2` [simple] State the problem, the chosen approach and how you verified it.
 - [ ] `MR-I3` [simple] Match the title to the diff; use `Fixes #N` only for full fixes.
-- [ ] `MR-I4` [simple] Keep issue refs and AI trailers out of commits; add commits during review.
+- [ ] `MR-I4` [simple] Keep issue refs and AI trailers out of commits; squash when asked.
 - [ ] `MR-I5` Plan cherry-picks for user-observable bug fixes.
 - [ ] `MR-I6` [simple] Link a flake issue when you `/retest`.
 - [ ] `MR-I7` [simple] Reply to every thread, resolve after pushing, and rebase on conflicts.
-- [ ] `MR-I8` Disclose AI use and write your replies yourself.
+- [ ] `MR-I8` Disclose AI use, write your replies yourself, say if a real workload hit the bug.
 
 ### J. KEPs
 
