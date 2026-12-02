@@ -19,8 +19,6 @@ package ptr
 import "testing"
 
 func TestValEquals(t *testing.T) {
-	seven := 7
-	zero := 0
 	cases := map[string]struct {
 		ptr  *int
 		val  int
@@ -28,9 +26,9 @@ func TestValEquals(t *testing.T) {
 	}{
 		"nil":         {ptr: nil, val: 7, want: false},
 		"nil vs zero": {ptr: nil, val: 0, want: false},
-		"equal":       {ptr: &seven, val: 7, want: true},
-		"zero equal":  {ptr: &zero, val: 0, want: true},
-		"not equal":   {ptr: &seven, val: 8, want: false},
+		"equal":       {ptr: new(7), val: 7, want: true},
+		"zero equal":  {ptr: new(0), val: 0, want: true},
+		"not equal":   {ptr: new(7), val: 8, want: false},
 	}
 	for name, tc := range cases {
 		t.Run(name, func(t *testing.T) {
