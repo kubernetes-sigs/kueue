@@ -516,7 +516,8 @@ later is compatible, tightening is breaking. When you start rejecting objects or
 that were accepted and worked before, put the rejection behind a Beta gate
 whose off state restores the old check exactly, and add ACTION REQUIRED with the user's
 step and the gate to disable, so objects created before the upgrade can still be
-updated. On CRD
+updated. CRD markers and CEL cannot read a gate, so such a rejection goes in the
+webhook. Otherwise, on CRD
 APIs use validation markers and CEL, and run `make lint-api`; the Configuration API is
 not a CRD and takes no markers. Test markers and CEL in integration tests.
 
@@ -599,10 +600,11 @@ Raised by: mbobrovskyi.
 ### MR-H1 Prove that every new test and branch can fail
 
 Break the code each new test covers (revert the fix, or delete a line it exercises) and
-check that a test goes red. For a gate-off test that keeps the old behaviour, force the new
+check that the new test goes red, not only some older one. For a gate-off test that keeps the old behaviour, force the new
 gate check to its enabled value (for example `features.Enabled(features.X)` → `true`).
-Say in the PR which assert fails without the change. Cover every new non-error path, and
-check with the coverage report.
+Say in the PR which assert fails without the change. Cover every new non-error path: the
+coverage report shows that a branch runs, and breaking it shows that an assert checks its
+effect.
 
 Raised by: mimowo, sohankunkerkar, mbobrovskyi.
 
@@ -719,8 +721,9 @@ Raised by: mimowo, tenzen-y, sohankunkerkar, mbobrovskyi.
 ### MR-H11 Show new tests are stable, and fix flakes at the root
 
 Run new or changed integration and e2e tests about 100 times (20 to 50 for slow suites)
-and post the result. For a flake, find the root cause in the logs and fix the test; keep
-production code as it is, and change a timeout only when the logs show latency outside
+and post the result. For a flake, find the root cause in the logs and fix it there: in the
+test when the test is wrong, in production code when the logs show a real race. Change a
+timeout only when the logs show latency outside
 Kueue's control (say so). Make ordering deterministic with priorities or steps.
 
 Raised by: mimowo, tenzen-y, sohankunkerkar, mbobrovskyi.

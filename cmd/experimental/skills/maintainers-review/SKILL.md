@@ -47,7 +47,7 @@ holds more rules and precedents.
 - [ ] `MR-A2` Send side fixes and refactors as separate PRs; land prep PRs first.
 - [ ] `MR-A3` [simple] Add code with its first user; export only what other packages use.
 - [ ] `MR-A4` Take API changes and new mechanisms through a KEP first.
-- [ ] `MR-A5` Change only the case the issue names; keep every other case as on `main`.
+- [ ] `MR-A5` Change only the case the issue names; keep every other case as on `main`, unless the change is declared with a release note (and gated when `MR-G1` asks).
 
 ### B. Simplicity and reuse
 
@@ -74,7 +74,7 @@ holds more rules and precedents.
 - [ ] `MR-D4` Document new fields, enums and exported symbols with user-facing semantics.
 - [ ] `MR-D5` [simple] Update the site docs in the same PR; extend existing pages.
 - [ ] `MR-D6` [simple] Mirror mechanical fixes into zh-CN; leave new prose to its owners.
-- [ ] `MR-D7` [simple] Change install manifests in `config/components/`; keep kustomize and Helm in step.
+- [ ] `MR-D7` [simple] Change generated install manifests in `config/components/` (Helm-only options in `values.yaml`); keep kustomize and Helm in step.
 
 ### E. Logging, errors, events
 
@@ -87,7 +87,7 @@ holds more rules and precedents.
 ### F. Controllers and API calls
 
 - [ ] `MR-F1` Patch only on change, once per object, and select with indexes.
-- [ ] `MR-F2` Clean up in-memory state on every path; deep-copy shared objects only to change them.
+- [ ] `MR-F2` Clean up in-memory state on every delete or finish path; deep-copy shared objects only to change them.
 - [ ] `MR-F3` Handle `Create` after restarts and know the leader-election behaviour.
 - [ ] `MR-F4` Keep event handlers to filtering; retry by returning errors from `Reconcile`.
 - [ ] `MR-F5` Keep webhooks free of API calls, and check UPDATE as well as CREATE.
@@ -100,7 +100,7 @@ holds more rules and precedents.
 - [ ] `MR-G2` [simple] Alpha off, Beta on; one versioned gate line named by scope.
 - [ ] `MR-G3` Add the smallest API a user story needs; one mechanism per user story.
 - [ ] `MR-G4` Follow Kubernetes API conventions; one representation per Workload state.
-- [ ] `MR-G5` Validate strictly; rejecting what worked before needs a restoring gate and ACTION REQUIRED.
+- [ ] `MR-G5` Validate strictly; rejecting what worked before needs a restoring gate (in the webhook, not CRD markers) and ACTION REQUIRED.
 - [ ] `MR-G6` Keep users working across upgrades, downgrades and gate-off, by stage.
 - [ ] `MR-G7` Plan each feature gate's exit: GA, an API or config field, or removal.
 - [ ] `MR-G8` Per-workload overrides only tighten what the admin configured.
@@ -119,7 +119,7 @@ holds more rules and precedents.
 - [ ] `MR-H8` [simple] Use `ginkgo.By` steps, `behavioral` timeouts and cleanup that runs on failure.
 - [ ] `MR-H9` [simple] Assert with `g.Expect` and object matchers in place of booleans.
 - [ ] `MR-H10` Test both gate states; set gates per case; use a fake clock.
-- [ ] `MR-H11` Loop-run new integration and e2e tests; fix flakes at the root cause.
+- [ ] `MR-H11` Loop-run new integration and e2e tests; fix flakes at the root cause, in the test or in production code.
 - [ ] `MR-H12` Run new CI checks in `make verify`, test `hack/` scripts, and fail loudly.
 
 ### I. PR, release note, review loop
