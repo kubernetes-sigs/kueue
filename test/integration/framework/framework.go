@@ -39,7 +39,9 @@ import (
 	"go.uber.org/zap/zapcore"
 	"go.uber.org/zap/zaptest/observer"
 	resourcev1 "k8s.io/api/resource/v1"
+	apiextensionsv1 "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/v1"
 	"k8s.io/apimachinery/pkg/runtime"
+	capacitybuffer "k8s.io/autoscaler/cluster-autoscaler/apis/capacitybuffer/autoscaling.x-k8s.io/v1beta1"
 	autoscaling "k8s.io/autoscaler/cluster-autoscaler/apis/provisioningrequest/autoscaling.x-k8s.io/v1"
 	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
 	"k8s.io/client-go/rest"
@@ -53,12 +55,12 @@ import (
 	metricsserver "sigs.k8s.io/controller-runtime/pkg/metrics/server"
 	"sigs.k8s.io/controller-runtime/pkg/webhook"
 	jobsetapi "sigs.k8s.io/jobset/api/jobset/v1alpha2"
+	disaggregatedsetv1 "sigs.k8s.io/lws/api/disaggregatedset/v1"
 	leaderworkersetv1 "sigs.k8s.io/lws/api/leaderworkerset/v1"
 
 	config "sigs.k8s.io/kueue/apis/config/v1beta2"
 	kueuealpha "sigs.k8s.io/kueue/apis/kueue/v1alpha1"
 	kueue "sigs.k8s.io/kueue/apis/kueue/v1beta2"
-	"sigs.k8s.io/kueue/client-go/clientset/versioned/scheme"
 	"sigs.k8s.io/kueue/test/util/behavioral"
 )
 
@@ -79,6 +81,8 @@ func WithNewCache(c cache.NewCacheFunc) ManagerOption {
 }
 
 type Framework struct {
+	// DepCRDs supplements DepCRDPaths with definitions that envtest copies before installation.
+	DepCRDs                   []*apiextensionsv1.CustomResourceDefinition
 	DepCRDPaths               []string
 	WebhookPath               string
 	APIServerFeatureGates     []string
@@ -108,15 +112,16 @@ func (f *Framework) Init() *rest.Config {
 	ginkgo.By("bootstrapping test environment", func() {
 		baseCrdPath := filepath.Join(behavioral.ProjectBaseDir, "config", "components", "crd", "_output")
 		f.testEnv = &envtest.Environment{
+			Scheme:                  runtime.NewScheme(),
+			CRDs:                    f.DepCRDs,
 			CRDDirectoryPaths:       append(f.DepCRDPaths, baseCrdPath),
 			ErrorIfCRDPathMissing:   true,
 			ControlPlaneStopTimeout: 90 * time.Second,
 		}
-		var err error
-		f.testEnv.Scheme = scheme.Scheme
-		err = kueue.AddToScheme(f.testEnv.Scheme)
+		// Keep conversion webhook type registration local to this environment so
+		// independent control planes can start concurrently without mutating a shared scheme.
+		err := kueue.AddToScheme(f.testEnv.Scheme)
 		gomega.Expect(err).NotTo(gomega.HaveOccurred())
-
 		err = kueuealpha.AddToScheme(f.testEnv.Scheme)
 		gomega.Expect(err).NotTo(gomega.HaveOccurred())
 
@@ -180,6 +185,9 @@ func (f *Framework) SetupClient(cfg *rest.Config) (context.Context, client.WithW
 	err = autoscaling.AddToScheme(f.scheme)
 	gomega.Expect(err).NotTo(gomega.HaveOccurred())
 
+	err = capacitybuffer.AddToScheme(f.scheme)
+	gomega.Expect(err).NotTo(gomega.HaveOccurred())
+
 	err = kftrainer.AddToScheme(f.scheme)
 	gomega.Expect(err).NotTo(gomega.HaveOccurred())
 
@@ -190,6 +198,9 @@ func (f *Framework) SetupClient(cfg *rest.Config) (context.Context, client.WithW
 	gomega.Expect(err).NotTo(gomega.HaveOccurred())
 
 	err = leaderworkersetv1.AddToScheme(f.scheme)
+	gomega.Expect(err).NotTo(gomega.HaveOccurred())
+
+	err = disaggregatedsetv1.AddToScheme(f.scheme)
 	gomega.Expect(err).NotTo(gomega.HaveOccurred())
 
 	err = sparkv1beta2.AddToScheme(f.scheme)

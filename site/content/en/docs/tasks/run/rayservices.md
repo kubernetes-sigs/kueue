@@ -98,6 +98,8 @@ Autoscaling is only supported for [elastic](/docs/concepts/elastic_workload) Ray
        enableInTreeAutoscaling: true
    ```
 
+See [Recommended autoscaler settings](/docs/tasks/run/rayclusters/#e-recommended-autoscaler-settings) to avoid partly admitted scale-ups and gated workers that wait for quota after the demand is gone.
+
 ## Zero-downtime upgrades
 
 During a zero-downtime upgrade (`spec.upgradeStrategy.type: NewCluster`), KubeRay runs the active RayCluster and a replacement RayCluster at the same time.

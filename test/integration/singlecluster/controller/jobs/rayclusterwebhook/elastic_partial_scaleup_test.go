@@ -31,7 +31,6 @@ import (
 	utiltestingapi "sigs.k8s.io/kueue/pkg/util/testing/v1beta2"
 	testingraycluster "sigs.k8s.io/kueue/pkg/util/testingjobs/raycluster"
 	"sigs.k8s.io/kueue/pkg/workload"
-	workloadfinish "sigs.k8s.io/kueue/pkg/workload/finish"
 	"sigs.k8s.io/kueue/pkg/workloadslicing"
 	"sigs.k8s.io/kueue/test/util/behavioral"
 )
@@ -62,7 +61,6 @@ var _ = ginkgo.Describe("KEP-12100 partial scale-up RayCluster end to end (Parti
 
 	ginkgo.BeforeEach(func() {
 		gomega.Expect(utilfeature.DefaultMutableFeatureGate.SetFromMap(map[string]bool{
-			string(features.ElasticJobsViaWorkloadSlices):                          true,
 			string(features.ElasticJobsViaWorkloadSlicesWithPartialReplicaScaleUp): true,
 			string(features.PartialAdmission):                                      true,
 		})).Should(gomega.Succeed())
@@ -206,7 +204,7 @@ var _ = ginkgo.Describe("KEP-12100 partial scale-up RayCluster end to end (Parti
 		gomega.Eventually(func(g gomega.Gomega) {
 			var oldWl kueue.Workload
 			g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(&firstWl), &oldWl)).Should(gomega.Succeed())
-			g.Expect(workloadfinish.IsFinished(&oldWl)).Should(gomega.BeTrue())
+			g.Expect(workload.IsFinished(&oldWl)).Should(gomega.BeTrue())
 		}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
 
 		ginkgo.By("the probe slice is linked to the initial slice and carries the baseline as its minCount")
@@ -262,7 +260,6 @@ var _ = ginkgo.Describe("KEP-12100 partial scale-up RayCluster end to end (Parti
 
 	ginkgo.BeforeEach(func() {
 		gomega.Expect(utilfeature.DefaultMutableFeatureGate.SetFromMap(map[string]bool{
-			string(features.ElasticJobsViaWorkloadSlices):                          true,
 			string(features.ElasticJobsViaWorkloadSlicesWithPartialReplicaScaleUp): true,
 			string(features.PartialAdmission):                                      false,
 		})).Should(gomega.Succeed())

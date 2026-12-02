@@ -28,6 +28,8 @@ import (
 	"github.com/google/go-cmp/cmp"
 	"github.com/google/go-cmp/cmp/cmpopts"
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	apimeta "k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/component-base/featuregate"
@@ -41,23 +43,24 @@ import (
 	schdcache "sigs.k8s.io/kueue/pkg/cache/scheduler"
 	controllerconstants "sigs.k8s.io/kueue/pkg/controller/constants"
 	"sigs.k8s.io/kueue/pkg/features"
+	"sigs.k8s.io/kueue/pkg/metrics"
 	"sigs.k8s.io/kueue/pkg/resources"
 	"sigs.k8s.io/kueue/pkg/scheduler/flavorassigner"
 	preemptexpectations "sigs.k8s.io/kueue/pkg/scheduler/preemption/expectations"
 	"sigs.k8s.io/kueue/pkg/scheduler/preemption/policy"
 	utilslices "sigs.k8s.io/kueue/pkg/util/slices"
 	utiltesting "sigs.k8s.io/kueue/pkg/util/testing"
+	testingmetrics "sigs.k8s.io/kueue/pkg/util/testing/metrics"
 	utiltestingalpha "sigs.k8s.io/kueue/pkg/util/testing/v1alpha1"
 	utiltestingapi "sigs.k8s.io/kueue/pkg/util/testing/v1beta2"
 	"sigs.k8s.io/kueue/pkg/workload"
-	workloadevict "sigs.k8s.io/kueue/pkg/workload/evict"
 )
 
 var snapCmpOpts = cmp.Options{
 	// ignore zero values during comparison, as we consider
 	// zero FlavorResource usage to be same as no map entry.
 	cmpopts.IgnoreMapEntries(func(_ resources.FlavorResource, v resources.Amount) bool { return v.CmpInt64(0) == 0 }),
-	cmpopts.IgnoreFields(schdcache.Snapshot{}, "hostnameLeafTASFlavors", "candidateOrderCache", "residualTASPods"),
+	cmpopts.IgnoreFields(schdcache.Snapshot{}, "SchedulerSimulator", "NativeNodeEvaluator", "DRAChecker", "hostnameLeafTASFlavors", "candidateOrderCache", "residualTASPods"),
 	cmp.AllowUnexported(hierarchy.Manager[*schdcache.ClusterQueueSnapshot, *schdcache.CohortSnapshot]{}),
 	cmpopts.IgnoreFields(hierarchy.Manager[*schdcache.ClusterQueueSnapshot, *schdcache.CohortSnapshot]{}, "cohortFactory"),
 	cmpopts.IgnoreFields(schdcache.CohortSnapshot{}, "Cohort"),
@@ -295,6 +298,9 @@ func TestPreemption(t *testing.T) {
 		assignment    flavorassigner.Assignment
 		wantPreempted int
 		wantWorkloads []kueue.Workload
+		// deletedAfterSnapshot are names of admitted Workloads deleted from
+		// the API server after the snapshot, before preemptions are issued.
+		deletedAfterSnapshot []string
 	}{
 		"preempt lowest priority": {
 			clusterQueues: defaultClusterQueues,
@@ -492,6 +498,102 @@ func TestPreemption(t *testing.T) {
 					SchedulingStatsEviction(kueue.WorkloadSchedulingStatsEviction{Reason: "Preempted", Count: 1}).
 					Obj(),
 				*utiltestingapi.MakeWorkload("mid", "").
+					Request(corev1.ResourceCPU, "2").
+					ReserveQuotaAt(
+						utiltestingapi.MakeAdmission("standalone").
+							PodSets(utiltestingapi.MakePodSetAssignment(kueue.DefaultPodSetName).
+								Assignment(corev1.ResourceCPU, "default", "2000m").
+								Obj()).
+							Obj(),
+						now,
+					).
+					Condition(metav1.Condition{
+						Type:               kueue.WorkloadEvicted,
+						Status:             metav1.ConditionTrue,
+						Reason:             "Preempted",
+						Message:            "Preempted to accommodate a workload (UID: wl-in, JobUID: job-in) due to prioritization in the ClusterQueue; preemptor path: /standalone; preemptee path: /standalone",
+						LastTransitionTime: metav1.NewTime(now),
+					}).
+					Condition(metav1.Condition{
+						Type:               kueue.WorkloadPreempted,
+						Status:             metav1.ConditionTrue,
+						Reason:             "InClusterQueue",
+						Message:            "Preempted to accommodate a workload (UID: wl-in, JobUID: job-in) due to prioritization in the ClusterQueue; preemptor path: /standalone; preemptee path: /standalone",
+						LastTransitionTime: metav1.NewTime(now),
+					}).
+					SchedulingStatsEviction(kueue.WorkloadSchedulingStatsEviction{Reason: "Preempted", Count: 1}).
+					Obj(),
+			},
+		},
+		// mid is deleted from the API server after the snapshot, so its eviction
+		// returns NotFound. It counts as preempted, and low is still evicted.
+		"a target deleted after the snapshot counts as preempted": {
+			clusterQueues: defaultClusterQueues,
+			admitted: []kueue.Workload{
+				*utiltestingapi.MakeWorkload("low", "").
+					Priority(-1).
+					Request(corev1.ResourceCPU, "2").
+					ReserveQuotaAt(
+						utiltestingapi.MakeAdmission("standalone").
+							PodSets(utiltestingapi.MakePodSetAssignment(kueue.DefaultPodSetName).
+								Assignment(corev1.ResourceCPU, "default", "2000m").
+								Obj()).
+							Obj(),
+						now,
+					).
+					Obj(),
+				*utiltestingapi.MakeWorkload("mid", "").
+					Request(corev1.ResourceCPU, "2").
+					ReserveQuotaAt(
+						utiltestingapi.MakeAdmission("standalone").
+							PodSets(utiltestingapi.MakePodSetAssignment(kueue.DefaultPodSetName).
+								Assignment(corev1.ResourceCPU, "default", "2000m").
+								Obj()).
+							Obj(),
+						now,
+					).
+					Obj(),
+				*utiltestingapi.MakeWorkload("high", "").
+					Priority(1).
+					Request(corev1.ResourceCPU, "2").
+					ReserveQuotaAt(
+						utiltestingapi.MakeAdmission("standalone").
+							PodSets(utiltestingapi.MakePodSetAssignment(kueue.DefaultPodSetName).
+								Assignment(corev1.ResourceCPU, "default", "2000m").
+								Obj()).
+							Obj(),
+						now,
+					).
+					Obj(),
+			},
+			incoming: baseIncomingWl.Clone().
+				Priority(1).
+				Request(corev1.ResourceCPU, "3").
+				Obj(),
+			targetCQ: "standalone",
+			assignment: singlePodSetAssignment(flavorassigner.ResourceAssignment{
+				corev1.ResourceCPU: &flavorassigner.FlavorAssignment{
+					Name: "default",
+					Mode: flavorassigner.Preempt,
+				},
+			}),
+			deletedAfterSnapshot: []string{"mid"},
+			wantPreempted:        2,
+			wantWorkloads: []kueue.Workload{
+				*utiltestingapi.MakeWorkload("high", "").
+					Priority(1).
+					Request(corev1.ResourceCPU, "2").
+					ReserveQuotaAt(
+						utiltestingapi.MakeAdmission("standalone").
+							PodSets(utiltestingapi.MakePodSetAssignment(kueue.DefaultPodSetName).
+								Assignment(corev1.ResourceCPU, "default", "2000m").
+								Obj()).
+							Obj(),
+						now,
+					).
+					Obj(),
+				*utiltestingapi.MakeWorkload("low", "").
+					Priority(-1).
 					Request(corev1.ResourceCPU, "2").
 					ReserveQuotaAt(
 						utiltestingapi.MakeAdmission("standalone").
@@ -4291,7 +4393,7 @@ func TestPreemption(t *testing.T) {
 				}
 
 				recorder := &utiltesting.EventRecorder{}
-				preemptor := New(cl, workload.Ordering{}, recorder, nil, false, clocktesting.NewFakeClock(now), nil, preemptexpectations.New(), nil)
+				preemptor := New(cl, workload.Ordering{}, recorder, nil, false, clocktesting.NewFakeClock(now), nil, preemptexpectations.New(), nil, nil)
 
 				beforeSnapshot, err := cqCache.Snapshot(ctx)
 				if err != nil {
@@ -4304,11 +4406,16 @@ func TestPreemption(t *testing.T) {
 				}
 				wlInfo := workload.NewInfo(log, tc.incoming)
 				wlInfo.ClusterQueue = tc.targetCQ
-				strategies := preemptor.GetPreemptionStrategyIterator(ctx, *wlInfo, snapshotWorkingCopy, tc.assignment)
+				strategies := preemptor.GetPreemptionStrategyIterator(ctx, *wlInfo, snapshotWorkingCopy, tc.assignment, WithNodeFeasibilityEvaluator(snapshotWorkingCopy.NativeNodeEvaluator))
 				targets := preemptor.GetTargetsWithStrategy(ctx, strategies)
+				for _, name := range tc.deletedAfterSnapshot {
+					if err := cl.Delete(ctx, utiltestingapi.MakeWorkload(name, "").Obj()); err != nil {
+						t.Fatalf("Deleting Workload %s: %v", name, err)
+					}
+				}
 				preempted, failed, err := preemptor.IssuePreemptions(ctx, cqCache, wlInfo, targets, snapshotWorkingCopy.ClusterQueue(wlInfo.ClusterQueue))
 				if err != nil {
-					t.Fatalf("Failed doing preemption")
+					t.Fatalf("Failed doing preemption: %v", err)
 				}
 				if preempted != tc.wantPreempted {
 					t.Errorf("Reported %d preemptions, want %d", preempted, tc.wantPreempted)
@@ -4526,7 +4633,7 @@ func TestPreemptionWhenWorkloadModifiedConcurrently(t *testing.T) {
 				}
 
 				recorder := &utiltesting.EventRecorder{}
-				preemptor := New(cl, workload.Ordering{}, recorder, nil, false, clocktesting.NewFakeClock(now), nil, preemptexpectations.New(), nil)
+				preemptor := New(cl, workload.Ordering{}, recorder, nil, false, clocktesting.NewFakeClock(now), nil, preemptexpectations.New(), nil, nil)
 
 				beforeSnapshot, err := cqCache.Snapshot(ctx)
 				if err != nil {
@@ -4539,7 +4646,7 @@ func TestPreemptionWhenWorkloadModifiedConcurrently(t *testing.T) {
 				}
 				wlInfo := workload.NewInfo(log, tc.incoming)
 				wlInfo.ClusterQueue = kueue.ClusterQueueReference(cq.Name)
-				strategies := preemptor.GetPreemptionStrategyIterator(ctx, *wlInfo, snapshotWorkingCopy, tc.assignment)
+				strategies := preemptor.GetPreemptionStrategyIterator(ctx, *wlInfo, snapshotWorkingCopy, tc.assignment, WithNodeFeasibilityEvaluator(snapshotWorkingCopy.NativeNodeEvaluator))
 				targets := preemptor.GetTargetsWithStrategy(ctx, strategies)
 				_, _, err = preemptor.IssuePreemptions(ctx, cqCache, wlInfo, targets, snapshotWorkingCopy.ClusterQueue(wlInfo.ClusterQueue))
 				if err != nil {
@@ -4571,112 +4678,225 @@ func TestPreemptionWhenWorkloadModifiedConcurrently(t *testing.T) {
 	}
 }
 
-func TestIssuePreemptionsCountsFailures(t *testing.T) {
-	now := time.Now().Truncate(time.Second)
-	ctx, log := utiltesting.ContextWithLog(t)
-	cqName := kueue.ClusterQueueReference("standalone")
-	rf := utiltestingapi.MakeResourceFlavor("default").Obj()
-	cq := utiltestingapi.MakeClusterQueue(string(cqName)).
-		ResourceGroup(
-			*utiltestingapi.MakeFlavorQuotas("default").
-				Resource(corev1.ResourceCPU, "6").
-				Obj(),
-		).
-		Preemption(kueue.ClusterQueuePreemption{
-			WithinClusterQueue: kueue.PreemptionPolicyLowerPriority,
-		}).
-		Obj()
-	targetWl := utiltestingapi.MakeWorkload("low", "").
-		UID("low-uid").
-		ResourceVersion("1").
-		Priority(-1).
-		Request(corev1.ResourceCPU, "2").
-		ReserveQuotaAt(
-			utiltestingapi.MakeAdmission(cqName).
-				PodSets(utiltestingapi.MakePodSetAssignment(kueue.DefaultPodSetName).
-					Assignment(corev1.ResourceCPU, "default", "2000m").
-					Obj()).
-				Obj(),
-			now,
-		).
-		Obj()
-	incomingWl := utiltestingapi.MakeWorkload("in", "").
-		UID("wl-in").
-		ResourceVersion("1").
-		Label(controllerconstants.JobUIDLabel, "job-in").
-		Priority(1).
-		Request(corev1.ResourceCPU, "2").
-		Obj()
+func TestIssuePreemptionsStatusPatch(t *testing.T) {
+	errSimulated := errors.New("simulate API server error while preempting workload")
+	cases := map[string]struct {
+		mergePatch bool
+		// failPatch fails every status patch of the target.
+		failPatch bool
+		// releaseQuota releases the quota reservation of the target before its first
+		// status patch fails with a conflict.
+		releaseQuota bool
+		// staleRetryRead fails the first status patch with a conflict and gives the
+		// retry a copy of the target without its quota reservation, as a lagging
+		// informer cache can. The next cycle then has to preempt the target.
+		staleRetryRead bool
+		wantErr        error
+		wantPreempted  int
+		wantFailed     int
+	}{
+		"status patch fails": {
+			failPatch:  true,
+			wantErr:    errSimulated,
+			wantFailed: 1,
+		},
+		"target released its quota before the conflict retry": {
+			mergePatch:    true,
+			releaseQuota:  true,
+			wantPreempted: 1,
+		},
+		"target read without its quota reservation is preempted in the next cycle": {
+			mergePatch:     true,
+			staleRetryRead: true,
+			wantPreempted:  1,
+		},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			features.SetFeatureGateDuringTest(t, features.WorkloadRequestUseMergePatch, tc.mergePatch)
+			now := time.Now().Truncate(time.Second)
+			ctx, log := utiltesting.ContextWithLog(t)
+			cqName := kueue.ClusterQueueReference("standalone")
+			metrics.ClearClusterQueueMetrics(cqName)
+			rf := utiltestingapi.MakeResourceFlavor("default").Obj()
+			cq := utiltestingapi.MakeClusterQueue(string(cqName)).
+				ResourceGroup(
+					*utiltestingapi.MakeFlavorQuotas("default").
+						Resource(corev1.ResourceCPU, "6").
+						Obj(),
+				).
+				Preemption(kueue.ClusterQueuePreemption{
+					WithinClusterQueue: kueue.PreemptionPolicyLowerPriority,
+				}).
+				Obj()
+			targetWl := utiltestingapi.MakeWorkload("low", "").
+				UID("low-uid").
+				ResourceVersion("1").
+				Priority(-1).
+				Request(corev1.ResourceCPU, "2").
+				ReserveQuotaAt(
+					utiltestingapi.MakeAdmission(cqName).
+						PodSets(utiltestingapi.MakePodSetAssignment(kueue.DefaultPodSetName).
+							Assignment(corev1.ResourceCPU, "default", "2000m").
+							Obj()).
+						Obj(),
+					now,
+				).
+				Obj()
+			incomingWl := utiltestingapi.MakeWorkload("in", "").
+				UID("wl-in").
+				ResourceVersion("1").
+				Label(controllerconstants.JobUIDLabel, "job-in").
+				Priority(1).
+				Request(corev1.ResourceCPU, "2").
+				Obj()
 
-	var patchCount int
-	cl := utiltesting.NewClientBuilder().
-		WithObjects(targetWl).
-		WithStatusSubresource(&kueue.Workload{}).
-		WithInterceptorFuncs(interceptor.Funcs{
-			SubResourcePatch: func(ctx context.Context, c client.Client, subResourceName string, obj client.Object, patch client.Patch, opts ...client.SubResourcePatchOption) error {
-				patchCount++
-				if _, ok := obj.(*kueue.Workload); ok && subResourceName == "status" {
-					return errors.New("simulate API server error while preempting workload")
-				}
-				return c.SubResource(subResourceName).Patch(ctx, obj, patch, opts...)
-			},
-			SubResourceApply: func(ctx context.Context, c client.Client, subResourceName string, applyConf runtime.ApplyConfiguration, opts ...client.SubResourceApplyOption) error {
-				patchCount++
-				if subResourceName == "status" {
-					return errors.New("simulate API server error while preempting workload")
-				}
-				return utiltesting.TreatSSAAsStrategicMergeForApplyConfiguration(ctx, c, subResourceName, applyConf, opts...)
-			},
-		}).
-		Build()
+			var patchCount int
+			var staleServed bool
+			cl := utiltesting.NewClientBuilder().
+				WithObjects(targetWl).
+				WithStatusSubresource(&kueue.Workload{}).
+				WithInterceptorFuncs(interceptor.Funcs{
+					Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+						if err := c.Get(ctx, key, obj, opts...); err != nil {
+							return err
+						}
+						if wl, ok := obj.(*kueue.Workload); ok && tc.staleRetryRead && patchCount == 1 && !staleServed {
+							staleServed = true
+							wl.Status.Admission = nil
+							apimeta.RemoveStatusCondition(&wl.Status.Conditions, kueue.WorkloadQuotaReserved)
+						}
+						return nil
+					},
+					SubResourcePatch: func(ctx context.Context, c client.Client, subResourceName string, obj client.Object, patch client.Patch, opts ...client.SubResourcePatchOption) error {
+						patchCount++
+						if _, ok := obj.(*kueue.Workload); ok && subResourceName == "status" {
+							if tc.failPatch {
+								return errSimulated
+							}
+							if tc.staleRetryRead && patchCount == 1 {
+								return apierrors.NewConflict(kueue.Resource("workloads"), obj.GetName(), errors.New("the object has been modified"))
+							}
+							if tc.releaseQuota && patchCount == 1 {
+								var stored kueue.Workload
+								if err := c.Get(ctx, client.ObjectKeyFromObject(obj), &stored); err != nil {
+									return err
+								}
+								stored.Status.Admission = nil
+								apimeta.SetStatusCondition(&stored.Status.Conditions, metav1.Condition{Type: kueue.WorkloadQuotaReserved, Status: metav1.ConditionFalse, Reason: "Pending"})
+								if err := c.Status().Update(ctx, &stored); err != nil {
+									return err
+								}
+								return apierrors.NewConflict(kueue.Resource("workloads"), stored.Name, errors.New("the object has been modified"))
+							}
+						}
+						return c.SubResource(subResourceName).Patch(ctx, obj, patch, opts...)
+					},
+					SubResourceApply: func(ctx context.Context, c client.Client, subResourceName string, applyConf runtime.ApplyConfiguration, opts ...client.SubResourceApplyOption) error {
+						patchCount++
+						if subResourceName == "status" && tc.failPatch {
+							return errSimulated
+						}
+						return utiltesting.TreatSSAAsStrategicMergeForApplyConfiguration(ctx, c, subResourceName, applyConf, opts...)
+					},
+				}).
+				Build()
 
-	cqCache := schdcache.New(cl)
-	cqCache.AddOrUpdateResourceFlavor(log, rf)
-	if err := cqCache.AddClusterQueue(ctx, cq); err != nil {
-		t.Fatalf("Couldn't add ClusterQueue to cache: %v", err)
-	}
+			cqCache := schdcache.New(cl)
+			cqCache.AddOrUpdateResourceFlavor(log, rf)
+			if err := cqCache.AddClusterQueue(ctx, cq); err != nil {
+				t.Fatalf("Couldn't add ClusterQueue to cache: %v", err)
+			}
 
-	recorder := &utiltesting.EventRecorder{}
-	store := preemptexpectations.New()
-	preemptor := New(cl, workload.Ordering{}, recorder, nil, false, clocktesting.NewFakeClock(now), nil, store, nil)
+			recorder := &utiltesting.EventRecorder{}
+			store := preemptexpectations.New()
+			preemptor := New(cl, workload.Ordering{}, recorder, nil, false, clocktesting.NewFakeClock(now), nil, store, nil, nil)
 
-	snapshot, err := cqCache.Snapshot(ctx)
-	if err != nil {
-		t.Fatalf("unexpected error while building snapshot: %v", err)
-	}
-	wlInfo := workload.NewInfo(log, incomingWl)
-	wlInfo.ClusterQueue = cqName
-	targetInfo := workload.NewInfo(log, targetWl)
-	targetInfo.ClusterQueue = cqName
-	targets := []*Target{{
-		WorkloadInfo: targetInfo,
-		Reason:       kueue.InClusterQueueReason,
-		WorkloadCq:   snapshot.ClusterQueue(cqName),
-	}}
+			snapshot, err := cqCache.Snapshot(ctx)
+			if err != nil {
+				t.Fatalf("unexpected error while building snapshot: %v", err)
+			}
+			wlInfo := workload.NewInfo(log, incomingWl)
+			wlInfo.ClusterQueue = cqName
+			targetInfo := workload.NewInfo(log, targetWl)
+			targetInfo.ClusterQueue = cqName
+			targets := []*Target{{
+				WorkloadInfo: targetInfo,
+				Reason:       kueue.InClusterQueueReason,
+				WorkloadCq:   snapshot.ClusterQueue(cqName),
+			}}
 
-	preempted, failedPreemptions, err := preemptor.IssuePreemptions(ctx, cqCache, wlInfo, targets, snapshot.ClusterQueue(cqName))
-	if err == nil {
-		t.Fatal("Expected preemption error")
-	}
-	if preempted != 0 {
-		t.Errorf("Reported %d preemptions, want 0", preempted)
-	}
-	if failedPreemptions != 1 {
-		t.Errorf("Reported %d failed preemptions, want 1", failedPreemptions)
-	}
-	if patchCount != 1 {
-		t.Errorf("Observed %d status patches, want 1", patchCount)
-	}
+			preempted, failedPreemptions, err := preemptor.IssuePreemptions(ctx, cqCache, wlInfo, targets, snapshot.ClusterQueue(cqName))
+			if diff := cmp.Diff(tc.wantErr, err, cmpopts.EquateErrors()); diff != "" {
+				t.Fatalf("IssuePreemptions() error (-want,+got):\n%s", diff)
+			}
+			if preempted != tc.wantPreempted {
+				t.Errorf("Reported %d preemptions, want %d", preempted, tc.wantPreempted)
+			}
+			if failedPreemptions != tc.wantFailed {
+				t.Errorf("Reported %d failed preemptions, want %d", failedPreemptions, tc.wantFailed)
+			}
+			if patchCount != 1 {
+				t.Errorf("Observed %d status patches, want 1", patchCount)
+			}
+			if len(recorder.RecordedEvents) != 0 {
+				t.Errorf("Unexpected events: %v", recorder.RecordedEvents)
+			}
 
-	var gotTarget kueue.Workload
-	if err := cl.Get(ctx, client.ObjectKeyFromObject(targetWl), &gotTarget); err != nil {
-		t.Fatalf("Failed getting target workload: %v", err)
-	}
-	if workloadevict.IsEvicted(&gotTarget) {
-		t.Error("Target workload should not be marked evicted after failed preemption patch")
-	}
-	if !store.Satisfied(log, client.ObjectKeyFromObject(targetWl)) {
-		t.Error("Preemption expectation should be released after failed preemption patch")
+			var gotTarget kueue.Workload
+			if err := cl.Get(ctx, client.ObjectKeyFromObject(targetWl), &gotTarget); err != nil {
+				t.Fatalf("Failed getting target workload: %v", err)
+			}
+			if workload.IsEvicted(&gotTarget) {
+				t.Error("Target workload should not be marked evicted")
+			}
+			if !store.Satisfied(log, client.ObjectKeyFromObject(targetWl)) {
+				t.Error("Preemption expectation should be released")
+			}
+			preemptedLabels := map[string]string{"preempting_cluster_queue": string(cqName)}
+			evictedLabels := map[string]string{"cluster_queue": string(cqName)}
+			if got := testingmetrics.CollectFilteredGaugeVec(metrics.PreemptedWorkloadsTotal, preemptedLabels); len(got) != 0 {
+				t.Errorf("Preempted workloads series = %v, want none", got)
+			}
+			if got := testingmetrics.CollectFilteredGaugeVec(metrics.EvictedWorkloadsTotal, evictedLabels); len(got) != 0 {
+				t.Errorf("Evicted workloads series = %v, want none", got)
+			}
+			if !tc.staleRetryRead {
+				return
+			}
+
+			// The target still holds its quota, so the next cycle evicts it.
+			preempted, failedPreemptions, err = preemptor.IssuePreemptions(ctx, cqCache, wlInfo, targets, snapshot.ClusterQueue(cqName))
+			if err != nil {
+				t.Fatalf("IssuePreemptions() in the next cycle error = %v", err)
+			}
+			if preempted != 1 || failedPreemptions != 0 {
+				t.Errorf("IssuePreemptions() in the next cycle = (%d, %d), want (1, 0)", preempted, failedPreemptions)
+			}
+			if patchCount != 2 {
+				t.Errorf("Observed %d status patches after the next cycle, want 2", patchCount)
+			}
+			if err := cl.Get(ctx, client.ObjectKeyFromObject(targetWl), &gotTarget); err != nil {
+				t.Fatalf("Failed getting target workload: %v", err)
+			}
+			if !workload.IsEvicted(&gotTarget) {
+				t.Error("Target workload should be evicted in the next cycle")
+			}
+			wantEvents := []utiltesting.EventRecord{
+				utiltesting.MakeEventRecord("", "low", "EvictedDueToPreempted", corev1.EventTypeNormal).Obj(),
+				utiltesting.MakeEventRecord("", "low", "Preempted", corev1.EventTypeNormal).Obj(),
+				utiltesting.MakeEventRecord("", "in", "PreemptedWorkload", corev1.EventTypeNormal).Obj(),
+			}
+			if diff := cmp.Diff(wantEvents, recorder.RecordedEvents, cmpopts.SortSlices(utiltesting.SortEvents), cmpopts.IgnoreFields(utiltesting.EventRecord{}, "Message")); diff != "" {
+				t.Errorf("Events in the next cycle (-want,+got):\n%s", diff)
+			}
+			if got := testingmetrics.CollectFilteredGaugeVec(metrics.PreemptedWorkloadsTotal, preemptedLabels); len(got) != 1 || got[0].Value != 1 {
+				t.Errorf("Preempted workloads series in the next cycle = %v, want one with value 1", got)
+			}
+			if got := testingmetrics.CollectFilteredGaugeVec(metrics.EvictedWorkloadsTotal, evictedLabels); len(got) != 1 || got[0].Value != 1 {
+				t.Errorf("Evicted workloads series in the next cycle = %v, want one with value 1", got)
+			}
+		})
 	}
 }
 
@@ -4760,7 +4980,7 @@ func TestIssuePreemptionsSkipsDuplicate(t *testing.T) {
 				}
 
 				recorder := &utiltesting.EventRecorder{}
-				preemptor := New(cl, workload.Ordering{}, recorder, nil, false, clocktesting.NewFakeClock(now), nil, store, nil)
+				preemptor := New(cl, workload.Ordering{}, recorder, nil, false, clocktesting.NewFakeClock(now), nil, store, nil, nil)
 
 				snapshot, err := cqCache.Snapshot(ctx)
 				if err != nil {
@@ -4768,7 +4988,7 @@ func TestIssuePreemptionsSkipsDuplicate(t *testing.T) {
 				}
 				wlInfo := workload.NewInfo(log, tc.incoming)
 				wlInfo.ClusterQueue = kueue.ClusterQueueReference(cq.Name)
-				strategies := preemptor.GetPreemptionStrategyIterator(ctx, *wlInfo, snapshot, tc.assignment)
+				strategies := preemptor.GetPreemptionStrategyIterator(ctx, *wlInfo, snapshot, tc.assignment, WithNodeFeasibilityEvaluator(snapshot.NativeNodeEvaluator))
 				targets := preemptor.GetTargetsWithStrategy(ctx, strategies)
 
 				if len(targets) == 0 {
@@ -4868,12 +5088,12 @@ func TestCandidatesOrdering(t *testing.T) {
 				*workload.NewInfo(log, utiltestingapi.MakeWorkload("high-boost", "").
 					ReserveQuotaAt(utiltestingapi.MakeAdmission(kueue.ClusterQueueReference(preemptorCq)).Obj(), now).
 					Priority(10).
-					Annotation(controllerconstants.PriorityBoostAnnotationKey, "100").
+					PriorityBoost(100).
 					Obj()),
 				*workload.NewInfo(log, utiltestingapi.MakeWorkload("low-boost", "").
 					ReserveQuotaAt(utiltestingapi.MakeAdmission(kueue.ClusterQueueReference(preemptorCq)).Obj(), now).
 					Priority(10).
-					Annotation(controllerconstants.PriorityBoostAnnotationKey, "5").
+					PriorityBoost(5).
 					Obj()),
 			},
 			wantCandidates: []workload.Reference{"low-boost", "high-boost"},
@@ -4888,26 +5108,10 @@ func TestCandidatesOrdering(t *testing.T) {
 				*workload.NewInfo(log, utiltestingapi.MakeWorkload("has-boost", "").
 					ReserveQuotaAt(utiltestingapi.MakeAdmission(kueue.ClusterQueueReference(preemptorCq)).Obj(), now).
 					Priority(10).
-					Annotation(controllerconstants.PriorityBoostAnnotationKey, "5").
+					PriorityBoost(5).
 					Obj()),
 			},
 			wantCandidates: []workload.Reference{"missing-boost", "has-boost"},
-			featureGates:   map[featuregate.Feature]bool{features.PriorityBoost: true},
-		},
-		"invalid priority boost defaults to zero": {
-			candidates: []workload.Info{
-				*workload.NewInfo(log, utiltestingapi.MakeWorkload("invalid-boost", "").
-					ReserveQuotaAt(utiltestingapi.MakeAdmission(kueue.ClusterQueueReference(preemptorCq)).Obj(), now).
-					Priority(10).
-					Annotation(controllerconstants.PriorityBoostAnnotationKey, "invalid").
-					Obj()),
-				*workload.NewInfo(log, utiltestingapi.MakeWorkload("valid-boost", "").
-					ReserveQuotaAt(utiltestingapi.MakeAdmission(kueue.ClusterQueueReference(preemptorCq)).Obj(), now).
-					Priority(10).
-					Annotation(controllerconstants.PriorityBoostAnnotationKey, "5").
-					Obj()),
-			},
-			wantCandidates: []workload.Reference{"invalid-boost", "valid-boost"},
 			featureGates:   map[featuregate.Feature]bool{features.PriorityBoost: true},
 		},
 		"evicted workload first": {
@@ -4959,7 +5163,6 @@ func TestCandidatesOrdering(t *testing.T) {
 				*wlMidUsageLq,
 			},
 			wantCandidates: []workload.Reference{"mid_lq_usage", "low_lq_usage"},
-			featureGates:   map[featuregate.Feature]bool{features.AdmissionFairSharing: true},
 		},
 		"workloads from same-named LQs in different namespaces are sorted by LQ usage": {
 			candidates: []workload.Info{
@@ -4967,7 +5170,6 @@ func TestCandidatesOrdering(t *testing.T) {
 				*wlHighUsageSameNameLq,
 			},
 			wantCandidates: []workload.Reference{"high_same_name_lq_usage", "low_same_name_lq_usage"},
-			featureGates:   map[featuregate.Feature]bool{features.AdmissionFairSharing: true},
 		},
 		"workloads from different CQ are sorted based on priority and timestamp": {
 			candidates: []workload.Info{
@@ -4975,13 +5177,12 @@ func TestCandidatesOrdering(t *testing.T) {
 				*wlHighUsageLqDifCQ,
 			},
 			wantCandidates: []workload.Reference{"high_lq_usage_different_cq", "mid_lq_usage"},
-			featureGates:   map[featuregate.Feature]bool{features.AdmissionFairSharing: true},
 		}}
 
 	for _, tc := range cases {
 		features.SetFeatureGatesDuringTest(t, tc.featureGates)
 		slices.SortFunc(tc.candidates, func(a, b workload.Info) int {
-			return policy.CandidatesOrdering(log, tc.featureGates != nil && tc.featureGates[features.AdmissionFairSharing], &a, &b, kueue.ClusterQueueReference(preemptorCq), now)
+			return policy.CandidatesOrdering(log, features.Enabled(features.AdmissionFairSharing), &a, &b, kueue.ClusterQueueReference(preemptorCq), now)
 		})
 		got := utilslices.Map(tc.candidates, func(c *workload.Info) workload.Reference {
 			return workload.Reference(c.Obj.Name)
@@ -5003,26 +5204,26 @@ func singlePodSetAssignment(assignments flavorassigner.ResourceAssignment) flavo
 }
 
 func TestPreemptionMessage(t *testing.T) {
-	cases := []struct {
+	cases := map[string]struct {
 		preemptor     *kueue.Workload
 		reason        string
 		preemptorPath string
 		preempteePath string
 		want          string
 	}{
-		{
+		"unknown UIDs, reason and paths": {
 			preemptor: &kueue.Workload{},
 			want:      "Preempted to accommodate a workload (UID: UNKNOWN, JobUID: UNKNOWN) due to UNKNOWN; preemptor path: UNKNOWN; preemptee path: UNKNOWN",
 		},
-		{
+		"workload UID without a job UID": {
 			preemptor: &kueue.Workload{UID: "uid"},
 			want:      "Preempted to accommodate a workload (UID: uid, JobUID: UNKNOWN) due to UNKNOWN; preemptor path: UNKNOWN; preemptee path: UNKNOWN",
 		},
-		{
+		"workload UID and job UID": {
 			preemptor: &kueue.Workload{UID: "uid", Labels: map[string]string{controllerconstants.JobUIDLabel: "juid"}},
 			want:      "Preempted to accommodate a workload (UID: uid, JobUID: juid) due to UNKNOWN; preemptor path: UNKNOWN; preemptee path: UNKNOWN",
 		},
-		{
+		"UIDs, reason and paths": {
 			preemptor:     &kueue.Workload{UID: "uid", Labels: map[string]string{controllerconstants.JobUIDLabel: "juid"}},
 			reason:        kueue.InClusterQueueReason,
 			preemptorPath: "/a",
@@ -5030,88 +5231,68 @@ func TestPreemptionMessage(t *testing.T) {
 			want:          "Preempted to accommodate a workload (UID: uid, JobUID: juid) due to prioritization in the ClusterQueue; preemptor path: /a; preemptee path: /b",
 		},
 	}
-	for _, tc := range cases {
-		got := preemptionMessage(tc.preemptor, tc.reason, tc.preemptorPath, tc.preempteePath)
-		if got != tc.want {
-			t.Errorf("preemptionMessage(preemptor=kueue.Workload{UID:%v, Labels:%v}, reason=%q) returned %q, want %q", tc.preemptor.UID, tc.preemptor.Labels, tc.reason, got, tc.want)
-		}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			got := preemptionMessage(tc.preemptor, tc.reason, tc.preemptorPath, tc.preempteePath)
+			if diff := cmp.Diff(tc.want, got); diff != "" {
+				t.Errorf("Unexpected preemption message (-want,+got):\n%s", diff)
+			}
+		})
 	}
 }
 
 func TestPriorityInfo(t *testing.T) {
-	cases := []struct {
-		name          string
+	cases := map[string]struct {
 		wl            *kueue.Workload
 		wantEffective int64
 		wantBase      int32
 		wantBoost     int32
 		featureGates  map[featuregate.Feature]bool
 	}{
-		{
-			name:          "empty workload",
+		"empty workload": {
 			wl:            &kueue.Workload{},
 			wantEffective: 0,
 			wantBase:      0,
 			wantBoost:     0,
 			featureGates:  map[featuregate.Feature]bool{features.PriorityBoost: true},
 		},
-		{
-			name:          "workload with priority only",
+		"workload with priority only": {
 			wl:            &kueue.Workload{Spec: kueue.WorkloadSpec{Priority: new(int32(100))}},
 			wantEffective: 100,
 			wantBase:      100,
 			wantBoost:     0,
 			featureGates:  map[featuregate.Feature]bool{features.PriorityBoost: true},
 		},
-		{
-			name: "workload with priority and positive boost",
+		"workload with priority and positive boost": {
 			wl: &kueue.Workload{
-				Annotations: map[string]string{controllerconstants.PriorityBoostAnnotationKey: "50"},
-				Spec:        kueue.WorkloadSpec{Priority: new(int32(200))},
+				Spec: kueue.WorkloadSpec{Priority: new(int32(200)), PriorityBoost: new(int32(50))},
 			},
 			wantEffective: 250,
 			wantBase:      200,
 			wantBoost:     50,
 			featureGates:  map[featuregate.Feature]bool{features.PriorityBoost: true},
 		},
-		{
-			name: "workload with priority and negative boost",
+		"workload with priority and negative boost": {
 			wl: &kueue.Workload{
-				Annotations: map[string]string{controllerconstants.PriorityBoostAnnotationKey: "-30"},
-				Spec:        kueue.WorkloadSpec{Priority: new(int32(100))},
+				Spec: kueue.WorkloadSpec{Priority: new(int32(100)), PriorityBoost: new(int32(-30))},
 			},
 			wantEffective: 70,
 			wantBase:      100,
 			wantBoost:     -30,
 			featureGates:  map[featuregate.Feature]bool{features.PriorityBoost: true},
 		},
-		{
-			name: "workload with invalid boost annotation falls back to zero",
+		"workload with effective priority above int32 max": {
 			wl: &kueue.Workload{
-				Annotations: map[string]string{controllerconstants.PriorityBoostAnnotationKey: "not-a-number"},
-				Spec:        kueue.WorkloadSpec{Priority: new(int32(100))},
-			},
-			wantEffective: 100,
-			wantBase:      100,
-			wantBoost:     0,
-			featureGates:  map[featuregate.Feature]bool{features.PriorityBoost: true},
-		},
-		{
-			name: "workload with effective priority above int32 max",
-			wl: &kueue.Workload{
-				Annotations: map[string]string{controllerconstants.PriorityBoostAnnotationKey: "1"},
-				Spec:        kueue.WorkloadSpec{Priority: new(int32(math.MaxInt32))},
+				Spec: kueue.WorkloadSpec{Priority: new(int32(math.MaxInt32)), PriorityBoost: new(int32(1))},
 			},
 			wantEffective: int64(math.MaxInt32) + 1,
 			wantBase:      math.MaxInt32,
 			wantBoost:     1,
 			featureGates:  map[featuregate.Feature]bool{features.PriorityBoost: true},
 		},
-		{
-			name: "feature disabled: boost annotation ignored",
+		"feature disabled: boost ignored": {
 			wl: &kueue.Workload{
-				Annotations: map[string]string{controllerconstants.PriorityBoostAnnotationKey: "50"},
-				Spec:        kueue.WorkloadSpec{Priority: new(int32(100))},
+				Spec: kueue.WorkloadSpec{Priority: new(int32(100)), PriorityBoost: new(int32(50))},
 			},
 			wantEffective: 100,
 			wantBase:      100,
@@ -5119,8 +5300,8 @@ func TestPriorityInfo(t *testing.T) {
 			featureGates:  map[featuregate.Feature]bool{features.PriorityBoost: false},
 		},
 	}
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
 			features.SetFeatureGatesDuringTest(t, tc.featureGates)
 			_, log := utiltesting.ContextWithLog(t)
 			gotEff, gotBase, gotBoost := priorityInfo(log, tc.wl)
@@ -5212,8 +5393,8 @@ func TestPreemptionWithPodsQuota(t *testing.T) {
 				}},
 			}
 
-			preemptor := New(cl, workload.Ordering{}, &utiltesting.EventRecorder{}, nil, false, clocktesting.NewFakeClock(now), nil, preemptexpectations.New(), nil)
-			strategies := preemptor.GetPreemptionStrategyIterator(ctx, *wlInfo, snapshot, assignment)
+			preemptor := New(cl, workload.Ordering{}, &utiltesting.EventRecorder{}, nil, false, clocktesting.NewFakeClock(now), nil, preemptexpectations.New(), nil, nil)
+			strategies := preemptor.GetPreemptionStrategyIterator(ctx, *wlInfo, snapshot, assignment, WithNodeFeasibilityEvaluator(snapshot.NativeNodeEvaluator))
 			var got []string
 			for _, target := range preemptor.GetTargetsWithStrategy(ctx, strategies) {
 				got = append(got, target.WorkloadInfo.Obj.Name)
@@ -5277,8 +5458,8 @@ func setupPreemptionStrategy(t *testing.T, incomingCPU string) (PreemptionStrate
 		corev1.ResourceCPU: {Name: "default", Mode: flavorassigner.Preempt},
 	})
 
-	preemptor := New(cl, workload.Ordering{}, &utiltesting.EventRecorder{}, nil, false, clocktesting.NewFakeClock(now), nil, preemptexpectations.New(), nil)
-	for s := range preemptor.GetPreemptionStrategyIterator(ctx, *wlInfo, snapshot, assignment) {
+	preemptor := New(cl, workload.Ordering{}, &utiltesting.EventRecorder{}, nil, false, clocktesting.NewFakeClock(now), nil, preemptexpectations.New(), nil, nil)
+	for s := range preemptor.GetPreemptionStrategyIterator(ctx, *wlInfo, snapshot, assignment, WithNodeFeasibilityEvaluator(snapshot.NativeNodeEvaluator)) {
 		return s, snapshot
 	}
 	t.Fatal("expected at least one PreemptionStrategy")

@@ -46,6 +46,7 @@ import (
 	"sigs.k8s.io/kueue/pkg/features"
 	"sigs.k8s.io/kueue/pkg/metrics"
 	"sigs.k8s.io/kueue/pkg/resources"
+	utillogging "sigs.k8s.io/kueue/pkg/util/logging"
 	"sigs.k8s.io/kueue/pkg/util/queue"
 	"sigs.k8s.io/kueue/pkg/util/resourcegroups"
 	"sigs.k8s.io/kueue/pkg/util/roletracker"
@@ -209,7 +210,6 @@ func New(client client.Client, options ...Option) *Cache {
 		hm:                     hierarchy.NewManager(newCohort),
 		resourceFormatter:      resourceFormatter,
 		podTracker:             &podtracker.Tracker{},
-		simulatorFactory:       newDefaultSimulatorFactory(),
 	}
 	for _, option := range options {
 		option(cache)
@@ -277,10 +277,10 @@ func (c *Cache) WaitForPodsReady(ctx context.Context) {
 
 func (c *Cache) TrackPod(ctx context.Context, pod *corev1.Pod) {
 	if _, ok := pod.Annotations[kueue.WorkloadAnnotation]; !ok {
-		ctrl.LoggerFrom(ctx).V(1).Info(
-			"Missing annotation on Pod object; Quality of WAS simulation may be degraded.",
-			"pod", client.ObjectKeyFromObject(pod).String(),
-			"missing annotation", kueue.WorkloadAnnotation,
+		ctrl.LoggerFrom(ctx).V(3).Info(
+			"Missing annotation on Pod object; quality of WAS simulation may be degraded",
+			"pod", klog.KObj(pod),
+			"annotation", kueue.WorkloadAnnotation,
 		)
 	}
 	c.podTracker.Track(pod)
@@ -543,13 +543,13 @@ func (c *Cache) AddClusterQueue(ctx context.Context, cq *kueue.ClusterQueue) err
 		return fmt.Errorf("listing workloads that match the queue: %w", err)
 	}
 	for i, w := range workloads.Items {
-		log := log.WithValues("workload", workload.Key(&w))
+		log := log.WithValues("workload", klog.KObj(&w))
 		if !workload.HasActiveQuotaReservation(&w) {
 			continue
 		}
 		if _, err := c.addOrUpdateWorkloadWithoutLock(ctx, log, &workloads.Items[i]); err != nil {
-			log.Error(err, "Workload found to be matching the ClusterQueue but failed to be added to it")
-			return err
+			err = fmt.Errorf("adding matching workload %s to ClusterQueue: %w", klog.KObj(&w), err)
+			return utillogging.ErrorWithValues(err, "workload", klog.KObj(&w))
 		}
 	}
 
@@ -801,16 +801,37 @@ func (c *Cache) AddLocalQueue(q *kueue.LocalQueue) error {
 func (c *Cache) DeleteLocalQueue(q *kueue.LocalQueue) {
 	c.Lock()
 	defer c.Unlock()
-	cq := c.hm.ClusterQueue(q.Spec.ClusterQueue)
-	if cq == nil {
-		return
+	if cq := c.hm.ClusterQueue(q.Spec.ClusterQueue); cq != nil {
+		cq.deleteLocalQueue(q)
 	}
-	cq.deleteLocalQueue(q)
+	// Clear under the write lock: records that found the LocalQueue have returned, and
+	// a re-created one records only after the clear.
+	if c.lqMetrics.IsEnabled() {
+		metrics.ClearLocalQueueMetrics(metrics.LocalQueueReference{Name: kueue.LocalQueueName(q.Name), Namespace: q.Namespace})
+	}
+}
+
+// ClusterQueueForLocalQueue returns the name of the ClusterQueue that holds the
+// LocalQueue, and whether it was found. Unlike the queue manager, the cache keeps
+// LocalQueues whose stopPolicy is Hold or HoldAndDrain.
+func (c *Cache) ClusterQueueForLocalQueue(lqKey queue.LocalQueueReference) (kueue.ClusterQueueReference, bool) {
+	c.RLock()
+	defer c.RUnlock()
+	for name, cq := range c.hm.ClusterQueues() {
+		if _, ok := cq.localQueues[lqKey]; ok {
+			return name, true
+		}
+	}
+	return "", false
 }
 
 func (c *Cache) GetCacheLocalQueue(cqName kueue.ClusterQueueReference, lqKey queue.LocalQueueReference) (*LocalQueue, error) {
 	c.RLock()
 	defer c.RUnlock()
+	return c.getCacheLocalQueueWithoutLock(cqName, lqKey)
+}
+
+func (c *Cache) getCacheLocalQueueWithoutLock(cqName kueue.ClusterQueueReference, lqKey queue.LocalQueueReference) (*LocalQueue, error) {
 	cq := c.hm.ClusterQueue(cqName)
 	if cq == nil {
 		return nil, ErrCqNotFound
@@ -908,7 +929,7 @@ func (c *Cache) AddOrUpdateWorkload(ctx context.Context, log logr.Logger, w *kue
 	}
 	updated, err := c.addOrUpdateWorkloadWithoutLock(ctx, log, w, opts...)
 	if err != nil {
-		log.Error(err, "Updating workload in cache")
+		log.Error(err, "Failed to update workload in cache")
 	}
 	return updated
 }
@@ -923,7 +944,7 @@ func (c *Cache) UpdateWorkloadIfUnchanged(ctx context.Context, log logr.Logger, 
 	}
 	updated, err := c.addOrUpdateWorkloadWithoutLock(ctx, log, w, opts...)
 	if err != nil {
-		log.Error(err, "Updating workload in cache")
+		log.Error(err, "Failed to update workload in cache")
 	}
 	return updated
 }
@@ -1332,6 +1353,19 @@ func (c *Cache) ClusterQueuesUsingAdmissionCheck(ac kueue.AdmissionCheckReferenc
 	return cqs
 }
 
+func (c *Cache) ClusterQueuesUsingPreemptionConfig(name string) []kueue.ClusterQueueReference {
+	c.RLock()
+	defer c.RUnlock()
+	var cqs []kueue.ClusterQueueReference
+
+	for _, cq := range c.hm.ClusterQueues() {
+		if cq.PreemptionConfigName != nil && *cq.PreemptionConfigName == name {
+			cqs = append(cqs, cq.Name)
+		}
+	}
+	return cqs
+}
+
 func (c *Cache) ClusterQueuesUsingCohort(cohortName kueue.CohortReference) []kueue.ClusterQueueReference {
 	c.RLock()
 	defer c.RUnlock()
@@ -1414,19 +1448,25 @@ func queueKey(q *kueue.LocalQueue) queue.LocalQueueReference {
 	return queue.NewLocalQueueReference(q.Namespace, kueue.LocalQueueName(q.Name))
 }
 
-// ShouldExposeLocalQueueMetricsForWorkload determines if LocalQueue metric reporting should be made for the associated LocalQueue.
-func (c *Cache) ShouldExposeLocalQueueMetricsForWorkload(log logr.Logger, wl *kueue.Workload) bool {
+// RecordLocalQueueMetricsForWorkload calls record if LocalQueue metrics should be
+// reported for the Workload's LocalQueue. It holds the read lock while recording, so
+// no record runs after DeleteLocalQueue returns. record must not call the Cache.
+func (c *Cache) RecordLocalQueueMetricsForWorkload(log logr.Logger, wl *kueue.Workload, record func()) {
 	if !c.lqMetrics.IsEnabled() {
-		return false
+		return
 	}
 	if wl.Status.Admission == nil {
 		log.V(5).Info("Skip the update for local queue metrics for a workload without admission", "workload", klog.KObj(wl))
-		return false
+		return
 	}
-	lq, err := c.GetCacheLocalQueue(wl.Status.Admission.ClusterQueue, queue.KeyFromWorkload(wl))
+	c.RLock()
+	defer c.RUnlock()
+	lq, err := c.getCacheLocalQueueWithoutLock(wl.Status.Admission.ClusterQueue, queue.KeyFromWorkload(wl))
 	if err != nil {
 		log.Error(err, "Failed to get LocalQueue for metrics", "localQueue", klog.KRef(wl.Namespace, string(wl.Spec.QueueName)))
-		return false
+		return
 	}
-	return lq.shouldExposeMetrics(c.lqMetrics)
+	if lq.shouldExposeMetrics(c.lqMetrics) {
+		record()
+	}
 }

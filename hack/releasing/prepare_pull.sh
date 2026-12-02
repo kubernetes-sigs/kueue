@@ -369,7 +369,7 @@ if [[ "$TARGET" == "all" || "$TARGET" == "release" ]]; then
     if [ -n "$PREPARE_RELEASE_PR_NUMBER" ]; then
       RELEASE_ISSUE_BODY=${RELEASE_ISSUE_BODY//<!-- PREPARE_PULL_RELEASE -->/#${PREPARE_RELEASE_PR_NUMBER}}
       RELEASE_ISSUE_BODY=$(printf '%s' "${RELEASE_ISSUE_BODY}" | python3 -c "${MARK_STEP_DONE_PY}" prepare-pull-release)
-      gh issue edit "${RELEASE_ISSUE_NUMBER}" --body "${RELEASE_ISSUE_BODY}" --repo="${MAIN_REPO_ORG}/${MAIN_REPO_NAME}" || {
+      printf '%s' "${RELEASE_ISSUE_BODY}" | gh issue edit "${RELEASE_ISSUE_NUMBER}" --body-file - --repo="${MAIN_REPO_ORG}/${MAIN_REPO_NAME}" || {
         echo "!!! Failed to edit release issue \"${RELEASE_ISSUE_NAME}\": gh issue edit command failed."
       }
     fi
@@ -398,7 +398,7 @@ if [[ "$TARGET" == "all" || "$TARGET" == "main" ]]; then
   if [ -n "$PREPARE_MAIN_PR_NUMBER" ]; then
     RELEASE_ISSUE_BODY=${RELEASE_ISSUE_BODY//<!-- PREPARE_PULL_MAIN -->/#${PREPARE_MAIN_PR_NUMBER}}
     RELEASE_ISSUE_BODY=$(printf '%s' "${RELEASE_ISSUE_BODY}" | python3 -c "${MARK_STEP_DONE_PY}" prepare-pull-main)
-    gh issue edit "${RELEASE_ISSUE_NUMBER}" --body "${RELEASE_ISSUE_BODY}" --repo="${MAIN_REPO_ORG}/${MAIN_REPO_NAME}" || {
+    printf '%s' "${RELEASE_ISSUE_BODY}" | gh issue edit "${RELEASE_ISSUE_NUMBER}" --body-file - --repo="${MAIN_REPO_ORG}/${MAIN_REPO_NAME}" || {
       echo "!!! Failed to edit release issue \"${RELEASE_ISSUE_NAME}\": gh issue edit command failed."
     }
   fi

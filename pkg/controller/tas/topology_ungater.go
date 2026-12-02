@@ -19,9 +19,9 @@ package tas
 import (
 	"context"
 	"errors"
+	"fmt"
 	"maps"
 	"slices"
-	"strconv"
 
 	"github.com/go-logr/logr"
 	corev1 "k8s.io/api/core/v1"
@@ -49,6 +49,7 @@ import (
 	"sigs.k8s.io/kueue/pkg/metrics"
 	utilclient "sigs.k8s.io/kueue/pkg/util/client"
 	"sigs.k8s.io/kueue/pkg/util/expectations"
+	utillogging "sigs.k8s.io/kueue/pkg/util/logging"
 	"sigs.k8s.io/kueue/pkg/util/parallelize"
 	utilpod "sigs.k8s.io/kueue/pkg/util/pod"
 	"sigs.k8s.io/kueue/pkg/util/roletracker"
@@ -57,16 +58,13 @@ import (
 	utiltasranks "sigs.k8s.io/kueue/pkg/util/tas/ranks"
 	"sigs.k8s.io/kueue/pkg/workload"
 	"sigs.k8s.io/kueue/pkg/workload/concurrentadmission"
-	workloadevict "sigs.k8s.io/kueue/pkg/workload/evict"
-	workloadfinish "sigs.k8s.io/kueue/pkg/workload/finish"
 	workloadpatching "sigs.k8s.io/kueue/pkg/workload/patching"
 	"sigs.k8s.io/kueue/pkg/workloadslicing"
 )
 
 var (
-	errPendingUngateOps      = errors.New("pending ungate operations")
-	errParseOffsetAnnotation = errors.New("failed to parse offset annotation")
-	errShrinkNodeNotFound    = errors.New("survivor Node not found during elastic shrink")
+	errPendingUngateOps   = errors.New("pending ungate operations")
+	errShrinkNodeNotFound = errors.New("survivor Node not found during elastic shrink")
 )
 
 type topologyUngaterOptions struct {
@@ -185,15 +183,14 @@ func (h *podHandler) queueReconcileForPod(ctx context.Context, object client.Obj
 	}
 	// Observe and enqueue by the stable chain identity, even after slice rollover.
 	if !utilpod.HasGate(pod, kueue.TopologySchedulingGate) || deleted {
-		log := ctrl.LoggerFrom(ctx).WithValues("pod", klog.KObj(pod), "workload", key.String())
-		h.expectationsStore.ObservedUID(log, *key, pod.UID)
+		h.expectationsStore.ObservedUID(ctrl.LoggerFrom(ctx), *key, pod.UID)
 	}
 	q.AddAfter(reconcile.Request{NamespacedName: *key}, constants.UpdatesBatchPeriod)
 }
 
 func (r *topologyUngater) Reconcile(ctx context.Context, req reconcile.Request) (reconcile.Result, error) {
 	log := ctrl.LoggerFrom(ctx)
-	log.V(2).Info("Reconcile Topology Ungater")
+	log.V(3).Info("Reconcile Topology Ungater")
 
 	// Pods may still reference the initial slice after a replacement is admitted.
 	// Resolve on every reconcile so late Pod events and retries use current capacity.
@@ -201,7 +198,7 @@ func (r *topologyUngater) Reconcile(ctx context.Context, req reconcile.Request) 
 	if err != nil || wl == nil {
 		return reconcile.Result{}, err
 	}
-	if workloadfinish.IsFinished(wl) || workloadevict.IsEvicted(wl) || !shouldReconcileWorkload(wl) {
+	if workload.IsFinished(wl) || workload.IsEvicted(wl) || !shouldReconcileWorkload(wl) {
 		return reconcile.Result{}, nil
 	}
 	workloadSliceName := workloadslicing.SliceName(wl)
@@ -238,7 +235,7 @@ func (r *topologyUngater) Reconcile(ctx context.Context, req reconcile.Request) 
 		return reconcile.Result{}, shrinkErr
 	}
 
-	log.V(2).Info("identified pods to ungate", "count", len(allToUngate))
+	log.V(4).Info("Identified pods to ungate", "count", len(allToUngate))
 	return reconcile.Result{}, errors.Join(shrinkErr, r.ungatePods(ctx, wl, sliceKey, allToUngate))
 }
 
@@ -257,47 +254,20 @@ func (r *topologyUngater) podsToUngateForPodSet(
 
 	pods, err := r.podsForPodSet(ctx, wl.Namespace, workloadSliceName, psa)
 	if err != nil {
-		log.Error(err, "failed to list Pods for PodSet", "podset", psa.Name, "count", psa.Count)
+		err = fmt.Errorf("listing Pods for PodSet %s: %w", psa.Name, err)
+		return nil, utillogging.ErrorWithValues(err, "podSet", psa.Name)
+	}
+	gatedPodsToDomains, err := assignGatedPodsToDomains(log, psa, pods, psReq, rankOffset, lendFreeCapacity)
+	if err != nil {
 		return nil, err
 	}
-	if len(pods) > 0 {
-		offset, found, err := podIndexOffsetFromAnnotation(log, pods[0])
-		if err != nil {
-			return nil, err
-		}
-		if found {
-			rankOffset = offset
-		}
-	}
-	gatedPodsToDomains := assignGatedPodsToDomains(log, psa, pods, psReq, rankOffset, lendFreeCapacity)
 	gatedPodsToDomains = withoutPodsOnUnhealthyNodes(log, wl, psa, gatedPodsToDomains)
 	if len(gatedPodsToDomains) == 0 {
 		return nil, nil
 	}
 	toUngate := podsToUngateInfo(psa, gatedPodsToDomains)
-	log.V(2).Info("identified pods to ungate for podset", "podset", psa.Name, "count", len(toUngate))
+	log.V(4).Info("Identified pods to ungate for podSet", "podSet", psa.Name, "count", len(toUngate))
 	return toUngate, nil
-}
-
-// podIndexOffsetFromAnnotation reads the Pod index offset from the Pod's annotation.
-// Assume that same replica all Pods has the same offset value.
-// The annotation replaces the PodSet group offset, so integrations
-// whose Pod indexes start from 0 within a PodSet group, such as
-// JobSet, set it to 0.
-func podIndexOffsetFromAnnotation(log logr.Logger, pod *corev1.Pod) (offset int32, found bool, err error) {
-	offsetVal, found := pod.Annotations[kueue.PodIndexOffsetAnnotation]
-	if !found {
-		return 0, false, nil
-	}
-	parsed, err := strconv.Atoi(offsetVal)
-	if err != nil {
-		log.Error(err, errParseOffsetAnnotation.Error(),
-			kueue.PodIndexOffsetAnnotation, offsetVal,
-			"pod", klog.KObj(pod),
-		)
-		return 0, false, errors.Join(err, errParseOffsetAnnotation)
-	}
-	return int32(parsed), true, nil
 }
 
 // withoutPodsOnUnhealthyNodes drops the pods assigned to a node that is
@@ -323,8 +293,8 @@ func withoutPodsOnUnhealthyNodes(
 		if !ok || !workload.HasUnhealthyNode(wl, nodeName) {
 			return false
 		}
-		log.V(3).Info("skipping ungate; the assigned node is unhealthy and awaiting replacement",
-			"pod", klog.KObj(pd.pod), "domain", pd.domainID, "node", nodeName)
+		log.V(3).Info("Skipping ungate; the assigned node is unhealthy and awaiting replacement",
+			"pod", klog.KObj(pd.pod), "domainID", pd.domainID, "nodeHostname", nodeName)
 		return true
 	})
 }
@@ -334,13 +304,13 @@ func (r *topologyUngater) ungatePods(ctx context.Context, wl *kueue.Workload, sl
 	podsToUngateUIDs := utilslices.Map(allToUngate, func(p *podWithUngateInfo) types.UID { return p.pod.UID })
 	r.expectationsStore.ExpectUIDs(log, sliceKey, podsToUngateUIDs)
 
-	return parallelize.Until(ctx, len(allToUngate), func(i int) error {
+	errs := make([]error, len(allToUngate))
+	_ = parallelize.Until(ctx, len(allToUngate), func(i int) error {
 		podWithUngateInfo := &allToUngate[i]
 		var ungated bool
 		e := utilclient.Patch(ctx, r.client, podWithUngateInfo.pod, func() (bool, error) {
 			ungated = utilpod.Ungate(podWithUngateInfo.pod, kueue.TopologySchedulingGate)
 			if ungated {
-				log.V(3).Info("ungating pod", "pod", klog.KObj(podWithUngateInfo.pod), "nodeLabels", podWithUngateInfo.nodeLabels)
 				if podWithUngateInfo.pod.Spec.NodeSelector == nil {
 					podWithUngateInfo.pod.Spec.NodeSelector = make(map[string]string)
 				}
@@ -351,16 +321,20 @@ func (r *topologyUngater) ungatePods(ctx context.Context, wl *kueue.Workload, sl
 		if e != nil {
 			// We won't observe this cleanup in the event handler.
 			r.expectationsStore.ObservedUID(log, sliceKey, podWithUngateInfo.pod.UID)
-			log.Error(e, "failed ungating pod", "pod", klog.KObj(podWithUngateInfo.pod))
+			e = fmt.Errorf("ungating pod %s: %w", klog.KObj(podWithUngateInfo.pod), e)
+			errs[i] = utillogging.ErrorWithValues(e, "pod", klog.KObj(podWithUngateInfo.pod))
+			return nil
 		}
 		if !ungated {
 			// We don't expect an event in this case.
 			r.expectationsStore.ObservedUID(log, sliceKey, podWithUngateInfo.pod.UID)
 		} else {
+			log.V(3).Info("Ungated pod", "pod", klog.KObj(podWithUngateInfo.pod), "nodeLabels", podWithUngateInfo.nodeLabels)
 			utilpod.RecordPodSchedulingGateRemovalSeconds(r.clock, kueue.TopologySchedulingGate, wl, utilpod.IsPodGroup(podWithUngateInfo.pod), r.customLabels, r.roleTracker)
 		}
-		return e
+		return nil
 	})
+	return errors.Join(errs...)
 }
 
 // reconcileElasticShrink releases domains only after the remaining Pods account
@@ -500,8 +474,8 @@ func (r *topologyUngater) podsForPodSet(ctx context.Context, ns, workloadSliceNa
 				// ignore ungated pods assigned to domains outside the current
 				// TopologyAssignment (e.g. pods stuck terminating on a failed node
 				// after node replacement or workload re-admission).
-				log.V(3).Info("ignoring ungated pod assigned to a domain outside the current TopologyAssignment",
-					"pod", klog.KObj(pod), "domain", domainID)
+				log.V(3).Info("Ignoring ungated pod assigned to a domain outside the current TopologyAssignment",
+					"pod", klog.KObj(pod), "domainID", domainID)
 				continue
 			}
 		}
@@ -536,15 +510,19 @@ func assignGatedPodsToDomains(
 	pods []*corev1.Pod,
 	psReq *kueue.PodSetTopologyRequest,
 	offset int32,
-	lendFreeCapacity bool) []podWithDomain {
+	lendFreeCapacity bool) ([]podWithDomain, error) {
 	rankToDomainID := rankToDomainID(psa.TopologyAssignment)
-	if rankToPod, ok := readRanksIfAvailable(log, psa, pods, psReq, offset, rankToDomainID, lendFreeCapacity); ok {
-		if lendFreeCapacity {
-			return assignGatedPodsToDomainsByRanksLendingFreeCapacity(log, psa, pods, rankToPod, rankToDomainID)
-		}
-		return assignGatedPodsToDomainsByRanks(rankToPod, rankToDomainID)
+	rankToPod, ok, err := readRanksIfAvailable(log, psa, pods, psReq, offset, rankToDomainID, lendFreeCapacity)
+	if err != nil {
+		return nil, err
 	}
-	return assignGatedPodsToDomainsGreedy(log, psa, pods)
+	if ok {
+		if lendFreeCapacity {
+			return assignGatedPodsToDomainsByRanksLendingFreeCapacity(log, psa, pods, rankToPod, rankToDomainID), nil
+		}
+		return assignGatedPodsToDomainsByRanks(rankToPod, rankToDomainID), nil
+	}
+	return assignGatedPodsToDomainsGreedy(log, psa, pods), nil
 }
 
 func assignGatedPodsToDomainsByRanks(
@@ -639,8 +617,8 @@ func assignGatedPodsToDomainsGreedy(
 			domainIDToUngatedCnt[domainID]++
 		}
 	}
-	log.V(3).Info("searching pods to ungate",
-		"podSetName", psa.Name,
+	log.V(5).Info("Searching pods to ungate",
+		"podSet", psa.Name,
 		"podSetCount", psa.Count,
 		"domainIDToUngatedCount", domainIDToUngatedCnt,
 		"levelKeys", levelKeys)
@@ -676,13 +654,15 @@ func readRanksIfAvailable(log logr.Logger,
 	psReq *kueue.PodSetTopologyRequest,
 	offset int32,
 	rankToDomainID []utiltas.TopologyDomainID,
-	lendFreeCapacity bool) (map[int]*corev1.Pod, bool) {
+	lendFreeCapacity bool) (map[int]*corev1.Pod, bool, error) {
 	if psReq == nil || psReq.PodIndexLabel == nil {
-		return nil, false
+		return nil, false, nil
 	}
 	result, err := utiltasranks.ReadRanksForLabels(psa, pods, psReq, offset)
 	if err != nil {
 		switch {
+		case errors.Is(err, utiltasranks.ErrParseOffsetAnnotation):
+			return nil, false, err
 		case errors.Is(err, utilpod.ErrLabelNotFound):
 			log.V(5).Info("pods missing index label for rank ordering", "error", err)
 		case errors.Is(err, utiltasranks.ErrInvalidSubGroupCount):
@@ -690,7 +670,7 @@ func readRanksIfAvailable(log logr.Logger,
 		default:
 			log.Error(err, "failed to read rank information from pods")
 		}
-		return nil, false
+		return nil, false, nil
 	}
 
 	for rank, pod := range result {
@@ -703,7 +683,7 @@ func readRanksIfAvailable(log logr.Logger,
 			// parallelism creates pods at ranks above the count.
 			log.V(3).Info("pod rank is out of range for the assigned topology domains, falling back to greedy assignment",
 				"pod", klog.KObj(pod), "rank", rank, "podSetCount", *psa.Count, "assignedPodCount", len(rankToDomainID))
-			return nil, false
+			return nil, false, nil
 		}
 		// Lending ungates a pod into another rank's domain when its own domain is full,
 		// and it counts free capacity from where the ungated pods run, so it does not
@@ -719,11 +699,11 @@ func readRanksIfAvailable(log logr.Logger,
 		if expectedDomainID != podDomainID {
 			log.V(3).
 				Info("There is a mismatch for a running pod between the domain expected based on the rank-based ordering, and the actual node selectors", "pod", klog.KObj(pod), "rank", rank, "expectedDomainID", expectedDomainID, "actualDomainID", podDomainID)
-			return nil, false
+			return nil, false, nil
 		}
 	}
 
-	return result, true
+	return result, true, nil
 }
 
 func rankToDomainID(ta *kueue.TopologyAssignment) []utiltas.TopologyDomainID {

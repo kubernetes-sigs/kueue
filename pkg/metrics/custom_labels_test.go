@@ -30,7 +30,6 @@ import (
 )
 
 func TestCustomLabels(t *testing.T) {
-	features.SetFeatureGateDuringTest(t, features.CustomMetricLabels, true)
 	tests := map[string]struct {
 		entries     []configapi.ControllerMetricsCustomLabel
 		labels      map[string]string
@@ -172,7 +171,6 @@ func TestCustomLabels(t *testing.T) {
 }
 
 func TestStoreCustomLabels(t *testing.T) {
-	features.SetFeatureGateDuringTest(t, features.CustomMetricLabels, true)
 	tests := map[string]struct {
 		setup              func(*CustomLabels) (store func(map[string]string, map[string]string) bool, get func() []string, clear func())
 		entries            []configapi.ControllerMetricsCustomLabel
@@ -302,7 +300,6 @@ func TestStoreCustomLabels(t *testing.T) {
 }
 
 func TestUpdateRequired(t *testing.T) {
-	features.SetFeatureGateDuringTest(t, features.CustomMetricLabels, true)
 	tests := map[string]struct {
 		entries     []configapi.ControllerMetricsCustomLabel
 		kind        configapi.SourceKind
@@ -383,7 +380,6 @@ func TestUpdateRequired(t *testing.T) {
 }
 
 func TestValuesChanged(t *testing.T) {
-	features.SetFeatureGateDuringTest(t, features.CustomMetricLabels, true)
 	tests := map[string]struct {
 		entries     []configapi.ControllerMetricsCustomLabel
 		kind        configapi.SourceKind
@@ -494,7 +490,6 @@ func TestValuesChanged(t *testing.T) {
 }
 
 func TestAllLabelsHaveTrackedValues(t *testing.T) {
-	features.SetFeatureGateDuringTest(t, features.CustomMetricLabels, true)
 	tests := map[string]struct {
 		entries     []configapi.ControllerMetricsCustomLabel
 		kind        configapi.SourceKind
@@ -560,7 +555,6 @@ func TestAllLabelsHaveTrackedValues(t *testing.T) {
 }
 
 func TestSwap(t *testing.T) {
-	features.SetFeatureGateDuringTest(t, features.CustomMetricLabels, true)
 	entries := []configapi.ControllerMetricsCustomLabel{
 		utiltestingapi.MakeCustomLabel("team").SourceKind(configapi.SourceKindCohort).Obj(),
 		utiltestingapi.MakeCustomLabel("cost").SourceKind(configapi.SourceKindCohort).Obj(),
@@ -655,6 +649,9 @@ func TestCustomLabelsDisabled(t *testing.T) {
 	}
 	if got := nilCl.GetFor(map[configapi.SourceKind]string{configapi.SourceKindClusterQueue: "cq"}); got != nil {
 		t.Errorf("expected nil GetFor, got %v", got)
+	}
+	if got := nilCl.WithWorkloadValues(configapi.SourceKindClusterQueue, []string{"alpha"}, EmptyValsSet()); got != nil {
+		t.Errorf("expected nil WithWorkloadValues, got %v", got)
 	}
 	// Delete shouldn't panic
 	nilCl.Delete(configapi.SourceKindClusterQueue, "cq")
@@ -898,6 +895,46 @@ func TestValsSetFrom(t *testing.T) {
 	}
 }
 
+func TestCustomLabelsWithWorkloadValues(t *testing.T) {
+	cases := map[string]struct {
+		kind   configapi.SourceKind
+		values []string
+		wlVals []string
+		want   []string
+	}{
+		"ClusterQueue and Workload": {
+			kind:   configapi.SourceKindClusterQueue,
+			values: []string{"platform"},
+			wlVals: []string{"training"},
+			want:   []string{"platform", "training"},
+		},
+		"LocalQueue and Workload": {
+			kind:   configapi.SourceKindLocalQueue,
+			values: []string{"ml"},
+			wlVals: []string{"training"},
+			want:   []string{"ml", "training"},
+		},
+		"Cohort and Workload": {
+			kind:   configapi.SourceKindCohort,
+			values: []string{"org"},
+			wlVals: []string{"training"},
+			want:   []string{"org", "training"},
+		},
+	}
+
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			cl := NewCustomLabels(allSourceKindEntries())
+			t.Cleanup(func() { InitMetricVectors(nil) })
+
+			got := cl.WithWorkloadValues(tc.kind, tc.values, ValsSetFrom(tc.wlVals))
+			if diff := cmp.Diff(tc.want, got); diff != "" {
+				t.Errorf("Unexpected WithWorkloadValues (-want,+got):\n%s", diff)
+			}
+		})
+	}
+}
+
 var allSourceKinds = []configapi.SourceKind{
 	configapi.SourceKindClusterQueue,
 	configapi.SourceKindLocalQueue,
@@ -921,8 +958,6 @@ func allSourceKindEntries() []configapi.ControllerMetricsCustomLabel {
 // user-controlled objects (Workloads above all) would otherwise accumulate in
 // the store for the lifetime of the process.
 func TestDeleteClearsStoredLabelValues(t *testing.T) {
-	features.SetFeatureGateDuringTest(t, features.CustomMetricLabels, true)
-
 	const (
 		keptRef    = "kept"
 		deletedRef = "deleted"
@@ -1002,8 +1037,6 @@ func TestDeleteClearsStoredLabelValues(t *testing.T) {
 // which the controllers call on delete events, and asserts each one addresses
 // its own SourceKind store.
 func TestTypedDeleteClearsStoredLabelValues(t *testing.T) {
-	features.SetFeatureGateDuringTest(t, features.CustomMetricLabels, true)
-
 	const ref = "obj"
 	tests := map[string]struct {
 		kind   configapi.SourceKind
@@ -1068,8 +1101,6 @@ func TestTypedDeleteClearsStoredLabelValues(t *testing.T) {
 // delete is treated as new: the stale values must not survive the delete and
 // suppress the re-report of its metrics.
 func TestDeleteResetsUpdateRequired(t *testing.T) {
-	features.SetFeatureGateDuringTest(t, features.CustomMetricLabels, true)
-
 	labels := map[string]string{"team": "platform"}
 	cl := NewCustomLabels(allSourceKindEntries())
 	t.Cleanup(func() {

@@ -41,30 +41,30 @@ type cohortMetricPoint struct {
 }
 
 func (c *Cache) RecordCohortMetrics(log logr.Logger, cohortName kueue.CohortReference) {
-	if cohortName == "" {
-		log.V(4).Info("Cohort name is empty, skipping metrics recording")
-		return
-	}
-	log = c.withCohortLogger(log, cohortName)
-	log.V(4).Info("Recording metrics for cohort")
-
-	points := c.collectCohortMetricPoints(cohortName, false)
-	for _, p := range points {
-		c.applyCohortMetricPoint(p)
-	}
+	c.reportCohortMetrics(log, cohortName, false)
 }
 
 func (c *Cache) ClearCohortMetrics(log logr.Logger, cohortName kueue.CohortReference) {
+	c.reportCohortMetrics(log, cohortName, true)
+}
+
+func (c *Cache) reportCohortMetrics(log logr.Logger, cohortName kueue.CohortReference, simulateRemoval bool) {
 	if cohortName == "" {
-		log.V(4).Info("Cohort name is empty, skipping clearing metrics")
+		log.V(4).Info("Cohort name is empty, skipping metrics update")
 		return
 	}
 
 	log = c.withCohortLogger(log, cohortName)
-	log.V(4).Info("Clearing metrics for cohort")
 
-	points := c.collectCohortMetricPoints(cohortName, true)
-	for _, p := range points {
+	if simulateRemoval {
+		log.V(4).Info("Clearing metrics for cohort")
+	} else {
+		log.V(4).Info("Recording metrics for cohort")
+	}
+
+	c.RLock()
+	defer c.RUnlock()
+	for _, p := range c.collectCohortMetricPoints(cohortName, simulateRemoval) {
 		c.applyCohortMetricPoint(p)
 	}
 }
@@ -75,10 +75,8 @@ func (c *Cache) ClearCohortMetrics(log logr.Logger, cohortName kueue.CohortRefer
 // the target cohort's subtree contribution from each cohort's current subtree totals.
 // This is used when clearing metrics so ancestor subtree gauges are updated too,
 // rather than left with stale values after the target cohort is removed.
+// Caller must hold c.Lock() or c.RLock().
 func (c *Cache) collectCohortMetricPoints(cohortName kueue.CohortReference, simulateRemoval bool) []cohortMetricPoint {
-	c.RLock()
-	defer c.RUnlock()
-
 	ch := c.hm.Cohort(cohortName)
 	if ch == nil || hierarchy.HasCycle(ch) {
 		if simulateRemoval {
@@ -115,7 +113,7 @@ func (c *Cache) collectCohortMetricPoints(cohortName kueue.CohortReference, simu
 }
 
 func (c *Cache) withCohortLogger(log logr.Logger, cohortName kueue.CohortReference) logr.Logger {
-	return log.WithValues("cohort", cohortName)
+	return log.WithValues("cohort", klog.KRef("", string(cohortName)))
 }
 
 func flavorResourceKeys(quota, reservations resources.FlavorResourceQuantities) sets.Set[resources.FlavorResource] {
@@ -188,7 +186,7 @@ func (c *Cache) ReportCohortSubtreeAdmittedWorkload(log logr.Logger, wl *kueue.W
 
 	ancestors, err := c.workloadAncestors(wl)
 	if err != nil {
-		log.Error(err, "Failed getting ancestors for workload", "workload", klog.KObj(wl))
+		log.Error(err, "Failed to get ancestors for workload", "workload", klog.KObj(wl))
 		return
 	}
 

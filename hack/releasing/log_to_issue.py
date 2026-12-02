@@ -42,7 +42,9 @@ def main():
     timestamp = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
     action_link = f"{server_url}/{repository}/actions/runs/{run_id}"
 
-    issue_body = os.environ.get("ISSUE_BODY", "").strip()
+    # The issue body is read from stdin because it can exceed the size limit
+    # of a single environment variable.
+    issue_body = sys.stdin.read().strip()
     if mark_done:
         issue_body = mark_step_done(issue_body, command)
     if alias:

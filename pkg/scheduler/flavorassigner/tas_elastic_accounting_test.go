@@ -263,7 +263,6 @@ func TestFindTopologyAssignmentsReplacesSliceUsage(t *testing.T) {
 	for name, tc := range cases {
 		t.Run(name, func(t *testing.T) {
 			features.SetFeatureGatesDuringTest(t, map[featuregate.Feature]bool{
-				features.ElasticJobsViaWorkloadSlices:        true,
 				features.ElasticJobsViaWorkloadSlicesWithTAS: true,
 			})
 			ctx, log := utiltesting.ContextWithLog(t)
@@ -292,7 +291,7 @@ func TestFindTopologyAssignmentsReplacesSliceUsage(t *testing.T) {
 				if info == nil {
 					t.Fatalf("Workload %s missing before removal", ref)
 				}
-				restore := snapshot.SimulateWorkloadRemoval([]*workload.Info{info})
+				restore := snapshot.SimulateWorkloadRemoval([]schdcache.WorkloadReplacement{{Full: info}})
 				defer restore()
 			}
 			for _, ref := range tc.releasedWorkloads {
@@ -321,7 +320,7 @@ func TestFindTopologyAssignmentsReplacesSliceUsage(t *testing.T) {
 				t.Fatalf("reading TAS capacity: %v", err)
 			}
 			quotaBefore := cq.ResourceNode.Usage.Clone()
-			result := assignment.FindTopologyAssignments(ctx, cq, tasRequests, schdcache.WithWorkloadInfo(incoming))
+			result := assignment.FindTopologyAssignments(ctx, cq, tasRequests, schdcache.WithWorkloadInfo(incoming), schdcache.WithNodeFeasibilityEvaluator(snapshot.NativeNodeEvaluator))
 			if got := result.Failure() != nil; got != tc.wantFailure {
 				t.Errorf("topology failure=%v, want %v: %v", got, tc.wantFailure, result.Failure())
 			}

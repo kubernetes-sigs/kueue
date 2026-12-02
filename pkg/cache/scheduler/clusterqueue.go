@@ -27,10 +27,10 @@ import (
 
 	"github.com/go-logr/logr"
 	"k8s.io/apimachinery/pkg/api/equality"
-	apimeta "k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/util/sets"
+	"k8s.io/klog/v2"
 	"k8s.io/utils/ptr"
 
 	cfg "sigs.k8s.io/kueue/apis/config/v1beta2"
@@ -59,7 +59,11 @@ var (
 type clusterQueue struct {
 	Name kueue.ClusterQueueReference
 	// Labels are only populated when the ConfigurablePreemptions feature gate is enabled.
-	Labels            map[string]string
+	Labels map[string]string
+	// AssignmentPlanner configures which assignment planner
+	// the ClusterQueue's Workloads prefer to use.
+	// Defaults to KueueNative when the annotation is not set.
+	AssignmentPlanner kueue.AssignmentPlannerName
 	ResourceGroups    []resourcegroups.ResourceGroup
 	Workloads         map[workload.Reference]*workload.Info
 	WorkloadsNotReady sets.Set[workload.Reference]
@@ -90,6 +94,7 @@ type clusterQueue struct {
 	inactiveAdmissionChecks            []kueue.AdmissionCheckReference
 	multiKueueAdmissionChecks          []kueue.AdmissionCheckReference
 	provisioningAdmissionChecks        []kueue.AdmissionCheckReference
+	capacityBufferAdmissionChecks      []kueue.AdmissionCheckReference
 	perFlavorMultiKueueAdmissionChecks []kueue.AdmissionCheckReference
 	tasFlavors                         map[kueue.ResourceFlavorReference]kueue.TopologyReference
 	admittedWorkloadsCount             int
@@ -133,6 +138,9 @@ type clusterQueue struct {
 	// and count some workloads twice. A LocalQueue is always rebuilt through its
 	// ClusterQueue, so one mutex per ClusterQueue is enough.
 	lqAdmittedActiveResync sync.Mutex
+
+	// admittedActiveResync does the same for the ClusterQueue series.
+	admittedActiveResync sync.Mutex
 }
 
 func (c *clusterQueue) GetName() kueue.ClusterQueueReference {
@@ -212,6 +220,13 @@ func (c *clusterQueue) updateClusterQueue(
 		}
 	}
 
+	if targetPlanner := determinePlanner(in); targetPlanner != c.AssignmentPlanner {
+		c.AssignmentPlanner = targetPlanner
+		if log := log.V(3); log.Enabled() {
+			log.Info("Assignment Planner set/updated", "planner", targetPlanner)
+		}
+	}
+
 	if features.Enabled(features.ConfigurablePreemptions) {
 		c.Labels = maps.Clone(in.Labels)
 		c.PreemptionConfigName = getPreemptionConfigName(in)
@@ -245,8 +260,21 @@ func (c *clusterQueue) updateClusterQueue(
 	if features.Enabled(features.ConcurrentAdmission) {
 		c.ConcurrentAdmissionPolicy = in.Spec.ConcurrentAdmissionPolicy
 	}
-	c.DynamicQuotaOrchestrator = dqo.EffectiveOrchestrator(in.Status.EffectiveQuotas)
+	c.DynamicQuotaOrchestrator = dqo.EffectiveOrchestrator(in.Status.EffectiveQuotas, in.Status.Conditions)
 	return nil
+}
+
+func determinePlanner(in *kueue.ClusterQueue) kueue.AssignmentPlannerName {
+	if features.Enabled(features.SchedulerLibraryDeepIntegration) {
+		if preferredPlanner, hasPreference := in.Annotations[kueue.PreferredAssignmentPlannerAnnotation]; hasPreference {
+			return kueue.AssignmentPlannerName(preferredPlanner)
+		}
+		return kueue.KueueNative
+	}
+	if features.Enabled(features.SchedulerLibraryIntegration) {
+		return kueue.KubeSchedulerShallowIntegration
+	}
+	return kueue.KueueNative
 }
 
 func getPreemptionConfigName(in *kueue.ClusterQueue) *string {
@@ -317,7 +345,7 @@ func (c *clusterQueue) updateQueueStatus(log logr.Logger) {
 		status = terminating
 	}
 	if status != c.Status {
-		log.V(3).Info("Updating status in cache", "clusterQueue", c.Name, "newStatus", status, "oldStatus", c.Status)
+		log.V(3).Info("Updating status in cache", "clusterQueue", klog.KRef("", string(c.Name)), "status", status, "previousStatus", c.Status)
 		c.Status = status
 		metrics.ReportClusterQueueStatus(c.Name, c.Status, c.GetCustomLabelValues(), c.roleTracker)
 	}
@@ -340,7 +368,7 @@ func (c *clusterQueue) ensureTASIsSynced(log logr.Logger) {
 	if c.isTASSynced {
 		return
 	}
-	log.V(2).Info("Syncing TAS usage initilized TAS cache", "workloads", len(c.Workloads))
+	log.V(3).Info("Syncing TAS usage for initialized TAS cache", "clusterQueue", klog.KRef("", string(c.Name)), "workloads", len(c.Workloads))
 	for _, w := range c.Workloads {
 		wi := workload.NewInfo(log, w.Obj, append(slices.Clone(c.workloadInfoOptions), workload.WithEffectivePodSpecs(w.EffectivePodSpecs))...)
 		c.addOrUpdateWorkload(log, wi)
@@ -456,7 +484,7 @@ func (c *clusterQueue) updateFlavorMetadata(log logr.Logger, flavors map[kueue.R
 					// empty TAS flavor cache (e.g., the ResourceFlavor was deleted and re-created),
 					// so force a resync to account the usage of admitted workloads again.
 					if _, tracked := oldTASFlavors[fName]; !tracked {
-						log.V(3).Info("TAS flavor was not previously tracked, marking TAS cache as not synced", "flavor", fName)
+						log.V(3).Info("TAS flavor was not previously tracked, marking TAS cache as not synced", "resourceFlavor", klog.KRef("", string(fName)))
 						c.isTASSynced = false
 					}
 					if c.tasFlavors == nil {
@@ -475,6 +503,7 @@ func (c *clusterQueue) updateFlavorMetadata(log logr.Logger, flavors map[kueue.R
 func (c *clusterQueue) updateWithAdmissionChecks(log logr.Logger, checks map[kueue.AdmissionCheckReference]AdmissionCheck) {
 	multiKueueAdmissionChecks := sets.New[kueue.AdmissionCheckReference]()
 	provisioningAdmissionChecks := sets.New[kueue.AdmissionCheckReference]()
+	capacityBufferAdmissionChecks := sets.New[kueue.AdmissionCheckReference]()
 	var missing []kueue.AdmissionCheckReference
 	var inactive []kueue.AdmissionCheckReference
 	var perFlavorMultiKueueChecks []kueue.AdmissionCheckReference
@@ -487,6 +516,13 @@ func (c *clusterQueue) updateWithAdmissionChecks(log logr.Logger, checks map[kue
 			}
 			if ac.Controller == kueue.ProvisioningRequestControllerName {
 				provisioningAdmissionChecks.Insert(acName)
+			}
+			// CapacityBuffer checks delay the TAS assignment like ProvisioningRequest
+			// checks. They have a separate list because the rule that MultiKueue and
+			// ProvisioningRequest are not used together reads
+			// provisioningAdmissionChecks, and that rule does not apply to CapacityBuffer.
+			if features.Enabled(features.CapacityBufferACC) && ac.Controller == kueuealpha.CapacityBufferControllerName {
+				capacityBufferAdmissionChecks.Insert(acName)
 			}
 			if ac.Controller == kueue.MultiKueueControllerName {
 				// MultiKueue Admission Checks has extra constraints:
@@ -506,6 +542,7 @@ func (c *clusterQueue) updateWithAdmissionChecks(log logr.Logger, checks map[kue
 	slices.Sort(perFlavorMultiKueueChecks)
 	multiKueueChecks := sets.List(multiKueueAdmissionChecks)
 	provisioningChecks := sets.List(provisioningAdmissionChecks)
+	capacityBufferChecks := sets.List(capacityBufferAdmissionChecks)
 
 	update := false
 	if !slices.Equal(c.missingAdmissionChecks, missing) {
@@ -525,6 +562,11 @@ func (c *clusterQueue) updateWithAdmissionChecks(log logr.Logger, checks map[kue
 
 	if !slices.Equal(c.provisioningAdmissionChecks, provisioningChecks) {
 		c.provisioningAdmissionChecks = provisioningChecks
+		update = true
+	}
+
+	if !slices.Equal(c.capacityBufferAdmissionChecks, capacityBufferChecks) {
+		c.capacityBufferAdmissionChecks = capacityBufferChecks
 		update = true
 	}
 
@@ -561,7 +603,7 @@ func (c *clusterQueue) addOrUpdateWorkload(log logr.Logger, wi *workload.Info) {
 		c.customLabels.Store(cfg.SourceKindWorkload, string(k), w.Labels, w.Annotations)
 	}
 	c.updateWorkloadUsage(log, wi, add)
-	if c.podsReadyTracking && !apimeta.IsStatusConditionTrue(w.Status.Conditions, kueue.WorkloadPodsReady) {
+	if c.podsReadyTracking && !workload.IsPodsReady(w) {
 		c.WorkloadsNotReady.Insert(k)
 	}
 	c.reportActiveWorkloads()
@@ -649,8 +691,25 @@ func (c *clusterQueue) reportCohortSubtreeAdmittedActiveWorkloads() {
 	}
 }
 
+// podsReadyDelta returns the PodsReadyActiveWorkloads gauge delta for an
+// admitted workload transition. Additions of non-ready workloads report 0 so
+// the PodsReady series is materialized alongside AdmittedActiveWorkloads.
+func podsReadyDelta(wl *kueue.Workload, incr int) (int, bool) {
+	if workload.IsPodsReady(wl) {
+		return incr, true
+	}
+	if incr > 0 {
+		return 0, true
+	}
+	return 0, false
+}
+
 func (c *clusterQueue) reportAdmittedActiveWorkloads(wlRef workload.Reference, wl *kueue.Workload, incr int) {
-	metrics.ReportAdmittedActiveWorkloads(c.Name, incr, c.getLabelValuesFor(wlRef), c.roleTracker)
+	cqLabels := c.getLabelValuesFor(wlRef)
+	metrics.ReportAdmittedActiveWorkloads(c.Name, incr, cqLabels, c.roleTracker)
+	if podsReadyIncr, report := podsReadyDelta(wl, incr); report {
+		metrics.ReportPodsReadyActiveWorkloads(c.Name, podsReadyIncr, cqLabels, c.roleTracker)
+	}
 	c.reportLocalQueueAdmittedActiveWorkloads(wlRef, wl, incr)
 }
 
@@ -658,24 +717,39 @@ func (c *clusterQueue) reportLocalQueueAdmittedActiveWorkloads(wlRef workload.Re
 	qKey := queue.KeyFromWorkload(wl)
 	if lq, ok := c.localQueues[qKey]; ok && lq.shouldExposeMetrics(c.lqMetrics) {
 		lqRef := metrics.LocalQueueReference{Name: wl.Spec.QueueName, Namespace: wl.Namespace}
-		metrics.ReportLocalQueueAdmittedActiveWorkloads(lqRef, incr, c.getLQLabelValuesFor(wlRef, string(qKey)), c.roleTracker)
-	}
-}
-
-// resyncAdmittedActiveWorkloads re-reports only the ClusterQueue series; the
-// LocalQueue series are rebuilt by resyncLocalQueueAdmittedActiveWorkloads.
-func (c *clusterQueue) resyncAdmittedActiveWorkloads() {
-	for wlRef, wl := range c.Workloads {
-		if workload.IsActive(wl.Obj) && workload.IsAdmitted(wl.Obj) {
-			metrics.ReportAdmittedActiveWorkloads(c.Name, 1, c.getLabelValuesFor(wlRef), c.roleTracker)
+		lqLabels := c.getLQLabelValuesFor(wlRef, string(qKey))
+		metrics.ReportLocalQueueAdmittedActiveWorkloads(lqRef, incr, lqLabels, c.roleTracker)
+		if podsReadyIncr, report := podsReadyDelta(wl, incr); report {
+			metrics.ReportLocalQueuePodsReadyActiveWorkloads(lqRef, podsReadyIncr, lqLabels, c.roleTracker)
 		}
 	}
 }
 
-// resyncLocalQueueAdmittedActiveWorkloads rebuilds the series of the
-// LocalQueues in lqKeys in one pass over the workloads. The rebuild adds one per
-// workload, so it clears the series first: they can still hold values, for
-// example after a ClusterQueue custom label change.
+// resyncAdmittedActiveWorkloads rebuilds only the ClusterQueue admitted and
+// pods-ready active series; the LocalQueue series are rebuilt by
+// resyncLocalQueueAdmittedActiveWorkloads.
+// It clears the series under the cache read lock, so a workload removal cannot
+// land between the clear and the adds.
+func (c *clusterQueue) resyncAdmittedActiveWorkloads() {
+	c.admittedActiveResync.Lock()
+	defer c.admittedActiveResync.Unlock()
+	metrics.ClearClusterQueueAdmittedActiveWorkloadsSeries(c.Name)
+	metrics.ClearClusterQueuePodsReadyActiveWorkloadsSeries(c.Name)
+	for wlRef, wl := range c.Workloads {
+		if workload.IsActive(wl.Obj) && workload.IsAdmitted(wl.Obj) {
+			cqLabels := c.getLabelValuesFor(wlRef)
+			metrics.ReportAdmittedActiveWorkloads(c.Name, 1, cqLabels, c.roleTracker)
+			if podsReadyIncr, report := podsReadyDelta(wl.Obj, 1); report {
+				metrics.ReportPodsReadyActiveWorkloads(c.Name, podsReadyIncr, cqLabels, c.roleTracker)
+			}
+		}
+	}
+}
+
+// resyncLocalQueueAdmittedActiveWorkloads rebuilds the admitted and pods-ready
+// active series of the LocalQueues in lqKeys in one pass over the workloads.
+// The rebuild adds one per workload, so it clears the series first: they can
+// still hold values, for example after a ClusterQueue custom label change.
 func (c *clusterQueue) resyncLocalQueueAdmittedActiveWorkloads(lqKeys sets.Set[queue.LocalQueueReference]) {
 	if !c.lqMetrics.IsEnabled() {
 		return
@@ -684,7 +758,9 @@ func (c *clusterQueue) resyncLocalQueueAdmittedActiveWorkloads(lqKeys sets.Set[q
 	defer c.lqAdmittedActiveResync.Unlock()
 	for lqKey := range lqKeys {
 		namespace, lqName := queue.MustParseLocalQueueReference(lqKey)
-		metrics.ClearLocalQueueAdmittedActiveWorkloadsSeries(metrics.LocalQueueReference{Name: lqName, Namespace: namespace})
+		lqRef := metrics.LocalQueueReference{Name: lqName, Namespace: namespace}
+		metrics.ClearLocalQueueAdmittedActiveWorkloadsSeries(lqRef)
+		metrics.ClearLocalQueuePodsReadyActiveWorkloadsSeries(lqRef)
 	}
 	for wlRef, wl := range c.Workloads {
 		if lqKeys.Has(queue.KeyFromWorkload(wl.Obj)) && workload.IsActive(wl.Obj) && workload.IsAdmitted(wl.Obj) {
@@ -769,12 +845,7 @@ func (c *clusterQueue) updateWorkloadUsage(log logr.Logger, wi *workload.Info, o
 	}
 	qKey := queue.KeyFromWorkload(wi.Obj)
 	if lq, ok := c.localQueues[qKey]; ok {
-		lq.updateReservedUsage(frUsage, op)
-		lq.reservingWorkloads += op.asSignedOne()
-		if admitted {
-			lq.updateAdmittedUsage(frUsage, op)
-			lq.admittedWorkloads += op.asSignedOne()
-		}
+		lq.updateWorkloadUsage(admitted, frUsage, op)
 		if lq.shouldExposeMetrics(c.lqMetrics) {
 			lq.reportActiveWorkloads(c.roleTracker)
 		}
@@ -800,12 +871,12 @@ func (c *clusterQueue) updateWorkloadTASUsage(log logr.Logger, wi *workload.Info
 		return
 	}
 	key := workload.Key(wi.Obj)
-	log = log.WithValues("workload", key)
+	log = log.WithValues("workload", klog.KObj(wi.Obj))
 	for tasFlavor, tasUsage := range wi.TASUsage() {
 		tasFlvCache := c.tasCache.Get(tasFlavor)
 		switch {
 		case tasFlvCache == nil:
-			log.V(2).Info("TAS flavor used by workload not found in cache", "tasFlavor", tasFlavor)
+			log.V(3).Info("TAS flavor used by workload not found in cache", "resourceFlavor", klog.KRef("", string(tasFlavor)))
 		case op == add:
 			tasFlvCache.addUsage(log, key, tasUsage)
 		case op == subtract:
@@ -843,19 +914,18 @@ func (c *clusterQueue) addLocalQueue(q *kueue.LocalQueue) error {
 		c.customLabels.LQStore(qKey, q.Labels, q.Annotations)
 	}
 	qImpl.resetFlavorsAndResources(c.resourceNode.Usage, c.AdmittedUsage)
-	for _, wl := range c.Workloads {
+	c.localQueues[qKey] = qImpl
+	exposeLQMetrics := c.lqMetrics.ShouldExposeLocalQueueMetrics(q.GetLabels())
+	for wlRef, wl := range c.Workloads {
 		if workloadBelongsToLocalQueue(wl.Obj, q) {
-			frq := wl.ResourceUsage().Assigned
-			qImpl.updateReservedUsage(frq, add)
-			qImpl.reservingWorkloads++
-			if workload.IsAdmitted(wl.Obj) {
-				qImpl.updateAdmittedUsage(frq, add)
-				qImpl.admittedWorkloads++
+			admitted := workload.IsAdmitted(wl.Obj)
+			qImpl.updateWorkloadUsage(admitted, wl.ResourceUsage().Assigned, add)
+			if admitted && exposeLQMetrics {
+				c.reportLocalQueueAdmittedActiveWorkloads(wlRef, wl.Obj, 1)
 			}
 		}
 	}
-	c.localQueues[qKey] = qImpl
-	if c.lqMetrics.ShouldExposeLocalQueueMetrics(q.GetLabels()) {
+	if exposeLQMetrics {
 		qImpl.reportActiveWorkloads(c.roleTracker)
 	}
 	return nil
@@ -911,10 +981,22 @@ func (c *clusterQueue) isTASOnly() bool {
 	return true
 }
 
+// flavorsWithProvReqAdmissionCheck returns the flavors covered by an
+// AdmissionCheck that provisions capacity before admission. TAS delays the
+// topology assignment on these flavors until the checks are Ready, because the
+// provisioned nodes do not exist when the quota is reserved.
+// TODO(#19398): generalize which AdmissionChecks delay the topology assignment,
+// instead of listing their controllers here, so that external AdmissionChecks
+// can delay it too.
 func (c *clusterQueue) flavorsWithProvReqAdmissionCheck() sets.Set[kueue.ResourceFlavorReference] {
 	flvs := sets.New[kueue.ResourceFlavorReference]()
 	for _, ac := range c.provisioningAdmissionChecks {
 		flvs.Insert(c.AdmissionChecks[ac].UnsortedList()...)
+	}
+	if features.Enabled(features.CapacityBufferACC) && features.Enabled(features.TopologyAwareScheduling) {
+		for _, ac := range c.capacityBufferAdmissionChecks {
+			flvs.Insert(c.AdmissionChecks[ac].UnsortedList()...)
+		}
 	}
 	return flvs
 }

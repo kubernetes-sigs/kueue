@@ -30,7 +30,6 @@ import (
 	"sigs.k8s.io/kueue/pkg/util/priority"
 	utilqueue "sigs.k8s.io/kueue/pkg/util/queue"
 	"sigs.k8s.io/kueue/pkg/workload"
-	workloadevict "sigs.k8s.io/kueue/pkg/workload/evict"
 )
 
 // CandidatesOrdering criteria:
@@ -44,8 +43,8 @@ func CandidatesOrdering(log logr.Logger, afsEnabled bool, a, b *workload.Info, c
 	return cmputil.LazyOr(
 		func() int {
 			return cmputil.CompareBool(
-				workloadevict.IsEvicted(b.Obj),
-				workloadevict.IsEvicted(a.Obj),
+				workload.IsEvicted(b.Obj),
+				workload.IsEvicted(a.Obj),
 			)
 		},
 		func() int {
@@ -59,8 +58,8 @@ func CandidatesOrdering(log logr.Logger, afsEnabled bool, a, b *workload.Info, c
 				resourceUsagePreemptionEnabled(a, b) &&
 				a.LocalQueueFSUsage != b.LocalQueueFSUsage {
 				log.V(5).Info("Comparing workloads by LocalQueue fair sharing usage",
-					"workloadA", klog.KObj(a.Obj), "queueA", klog.KRef(a.Obj.Namespace, string(a.Obj.Spec.QueueName)), "usageA", a.LocalQueueFSUsage,
-					"workloadB", klog.KObj(b.Obj), "queueB", klog.KRef(b.Obj.Namespace, string(b.Obj.Spec.QueueName)), "usageB", b.LocalQueueFSUsage)
+					"workloadA", klog.KObj(a.Obj), "localQueueA", klog.KRef(a.Obj.Namespace, string(a.Obj.Spec.QueueName)), "usageA", a.LocalQueueFSUsage,
+					"workloadB", klog.KObj(b.Obj), "localQueueB", klog.KRef(b.Obj.Namespace, string(b.Obj.Spec.QueueName)), "usageB", b.LocalQueueFSUsage)
 				return cmp.Compare(*b.LocalQueueFSUsage, *a.LocalQueueFSUsage)
 			}
 			return 0

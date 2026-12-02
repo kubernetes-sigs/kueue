@@ -360,8 +360,7 @@ func TestPodSets(t *testing.T) {
 					Obj(),
 			},
 			featureGates: map[featuregate.Feature]bool{
-				features.TopologyAwareScheduling:      false,
-				features.ElasticJobsViaWorkloadSlices: true,
+				features.TopologyAwareScheduling: false,
 			},
 		},
 		"with workload slicing enabled but autoscaling disabled": {
@@ -408,8 +407,7 @@ func TestPodSets(t *testing.T) {
 					Obj(),
 			},
 			featureGates: map[featuregate.Feature]bool{
-				features.TopologyAwareScheduling:      false,
-				features.ElasticJobsViaWorkloadSlices: true,
+				features.TopologyAwareScheduling: false,
 			},
 		},
 		"zero-downtime upgrade: two children, counts are summed": {
@@ -451,8 +449,7 @@ func TestPodSets(t *testing.T) {
 					Obj(),
 			},
 			featureGates: map[featuregate.Feature]bool{
-				features.TopologyAwareScheduling:      false,
-				features.ElasticJobsViaWorkloadSlices: true,
+				features.TopologyAwareScheduling: false,
 			},
 		},
 		"with workload slicing and autoscaling enabled, no RayClusterName in status": {
@@ -497,8 +494,7 @@ func TestPodSets(t *testing.T) {
 					Obj(),
 			},
 			featureGates: map[featuregate.Feature]bool{
-				features.TopologyAwareScheduling:      false,
-				features.ElasticJobsViaWorkloadSlices: true,
+				features.TopologyAwareScheduling: false,
 			},
 		},
 	}
