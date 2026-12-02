@@ -24,6 +24,7 @@ import (
 	"fmt"
 	"io"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -40,22 +41,16 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/sets"
 	utilfeature "k8s.io/apiserver/pkg/util/feature"
-	"k8s.io/client-go/informers"
-	"k8s.io/client-go/kubernetes/fake"
 	featuregatetesting "k8s.io/component-base/featuregate/testing"
 	"k8s.io/klog/v2"
 	fwk "k8s.io/kube-scheduler/framework"
 	kubefeatures "k8s.io/kubernetes/pkg/features"
 	schedulerconfig "k8s.io/kubernetes/pkg/scheduler/apis/config"
-	"k8s.io/kubernetes/pkg/scheduler/backend/cache"
-	k8sframework "k8s.io/kubernetes/pkg/scheduler/framework"
 	frameworkruntime "k8s.io/kubernetes/pkg/scheduler/framework/runtime"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	crzap "sigs.k8s.io/controller-runtime/pkg/log/zap"
-	"sigs.k8s.io/scheduler-library/pkg/framework"
-	"sigs.k8s.io/scheduler-library/pkg/upstreamsync"
-	schedLibSnapshot "sigs.k8s.io/scheduler-library/pkg/upstreamsync/snapshot"
+	schedLibSimulator "sigs.k8s.io/scheduler-library/pkg/simulator"
 
 	kueue "sigs.k8s.io/kueue/apis/kueue/v1beta2"
 	"sigs.k8s.io/kueue/pkg/cache/scheduler/podtracker"
@@ -74,10 +69,11 @@ type testCandidate struct {
 	affinityScore int64
 }
 
-func (c *testCandidate) GetNode() *corev1.Node           { return c.node }
-func (c *testCandidate) GetID() utiltas.TopologyDomainID { return c.id }
-func (c *testCandidate) GetAffinityScore() int64         { return c.affinityScore }
-func (c *testCandidate) SetAffinityScore(score int64)    { c.affinityScore = score }
+func (c *testCandidate) GetNode() *corev1.Node                      { return c.node }
+func (c *testCandidate) GetID() utiltas.TopologyDomainID            { return c.id }
+func (c *testCandidate) GetAffinityScore() int64                    { return c.affinityScore }
+func (c *testCandidate) SetAffinityScore(score int64)               { c.affinityScore = score }
+func (c *testCandidate) SetDevicePodLimit(simulator.DevicePodLimit) {}
 
 func TestNodePortsFeasibility(t *testing.T) {
 	ctx := t.Context()
@@ -636,7 +632,6 @@ func TestPreemptPodsOnlyRemovesSelectedPod(t *testing.T) {
 	if err != nil {
 		t.Fatalf("creating WAS snapshot: %v", err)
 	}
-	podSimulator := sim.(simulator.PodPreemptingSimulator)
 	feasible := func(port int32) bool {
 		candidate := corev1.PodTemplateSpec{Spec: *first.Spec.DeepCopy()}
 		candidate.Spec.Containers[0].Ports[0].HostPort = port
@@ -656,7 +651,7 @@ func TestPreemptPodsOnlyRemovesSelectedPod(t *testing.T) {
 	replacement := first.DeepCopy()
 	replacement.UID = "replaced-uid"
 	podTracker.Track(replacement)
-	wrongRevert, err := podSimulator.PreemptPods(ctx, []simulator.PodRef{{Key: client.ObjectKeyFromObject(first), UID: "replaced-uid"}})
+	wrongRevert, err := sim.PreemptPods(ctx, []simulator.PodRef{{Key: client.ObjectKeyFromObject(first), UID: "replaced-uid"}})
 	if err != nil {
 		t.Fatalf("probing a replaced Pod: %v", err)
 	}
@@ -666,7 +661,7 @@ func TestPreemptPodsOnlyRemovesSelectedPod(t *testing.T) {
 	if err := wrongRevert(); err != nil {
 		t.Fatalf("restoring replaced-Pod probe: %v", err)
 	}
-	revert, err := podSimulator.PreemptPods(ctx, []simulator.PodRef{{Key: client.ObjectKeyFromObject(first), UID: first.UID}})
+	revert, err := sim.PreemptPods(ctx, []simulator.PodRef{{Key: client.ObjectKeyFromObject(first), UID: first.UID}})
 	if err != nil {
 		t.Fatalf("removing selected Pod: %v", err)
 	}
@@ -683,8 +678,7 @@ func TestPreemptPodsOnlyRemovesSelectedPod(t *testing.T) {
 	if err != nil {
 		t.Fatalf("creating replacement snapshot: %v", err)
 	}
-	podSimulator = sim.(simulator.PodPreemptingSimulator)
-	wrongRevert, err = podSimulator.PreemptPods(ctx, []simulator.PodRef{{Key: client.ObjectKeyFromObject(first), UID: first.UID}})
+	wrongRevert, err = sim.PreemptPods(ctx, []simulator.PodRef{{Key: client.ObjectKeyFromObject(first), UID: first.UID}})
 	if err != nil {
 		t.Fatalf("probing the old UID in the next snapshot: %v", err)
 	}
@@ -694,7 +688,7 @@ func TestPreemptPodsOnlyRemovesSelectedPod(t *testing.T) {
 	if err := wrongRevert(); err != nil {
 		t.Fatalf("restoring old-UID probe: %v", err)
 	}
-	revert, err = podSimulator.PreemptPods(ctx, []simulator.PodRef{{Key: client.ObjectKeyFromObject(replacement), UID: replacement.UID}})
+	revert, err = sim.PreemptPods(ctx, []simulator.PodRef{{Key: client.ObjectKeyFromObject(replacement), UID: replacement.UID}})
 	if err != nil {
 		t.Fatalf("probing the new UID in the next snapshot: %v", err)
 	}
@@ -1187,10 +1181,6 @@ func newTestSimulatorWithPodGroups(
 	opts ...testSimulatorOption,
 ) *wasSimulator {
 	t.Helper()
-	kubeClient := fake.NewSimpleClientset()
-	informerFactory := informers.NewSharedInformerFactory(kubeClient, 0)
-	_ = informerFactory.Core().V1().Nodes().Informer()
-	_ = informerFactory.Core().V1().Pods().Informer()
 	cfg := newWASSchedulerConfig()
 	registry := frameworkruntime.Registry{}
 	for _, opt := range opts {
@@ -1198,45 +1188,27 @@ func newTestSimulatorWithPodGroups(
 			opt(&cfg.Profiles[i], registry)
 		}
 	}
-	comps, err := upstreamsync.NewFrameworkComponents(ctx, kubeClient, informerFactory,
-		upstreamsync.WithProfiles(cfg.Profiles...),
-		upstreamsync.WithFrameworkOutOfTreeRegistry(registry))
+	factory, err := newWASSimulatorFactory(ctx, nil, cfg, schedLibSimulator.WithOutOfTreeRegistry(registry))
 	if err != nil {
-		t.Fatalf("NewFrameworkComponents failed: %v", err)
+		t.Fatalf("newWASSimulatorFactory failed: %v", err)
 	}
-	informerFactory.StartWithContext(ctx)
-	if err := informerFactory.WaitForCacheSyncWithContext(ctx).AsError(); err != nil {
-		t.Fatalf("WaitForCacheSync failed: %v", err)
-	}
-	if err := comps.WaitForHandlersSync(ctx); err != nil {
-		t.Fatalf("WaitForHandlersSync failed: %v", err)
-	}
-
-	snap := cache.NewTestSnapshotWithPodGroups(existingPods, nodes, podGroups)
-	profiles, err := upstreamsync.NewFrameworkMap(ctx, comps, framework.DiscardRecorderFactory, snap)
+	clusterSnap, err := factory.newSnapshot(ctx, existingPods, nodes, podGroups)
 	if err != nil {
-		t.Fatalf("NewFrameworkMap failed: %v", err)
+		t.Fatalf("newSnapshot failed: %v", err)
 	}
-	framework.ApplySimulationNeutralizers(profiles)
 
 	tracker := &podtracker.Tracker{}
 	for _, pod := range existingPods {
 		tracker.Track(pod)
 	}
 	sim := &wasSimulator{
-		wasSnapshot:        schedLibSnapshot.New(snap, profiles),
+		wasSnapshot:        clusterSnap,
 		pods:               tracker,
 		podGroups:          make(map[client.ObjectKey]*schedulingv1beta1.PodGroup),
 		compositePodGroups: make(map[client.ObjectKey]*schedulingv1alpha3.CompositePodGroup),
 	}
-	sim.emptyCluster.build = func(ctx context.Context) (*schedLibSnapshot.ClusterSnapshot, error) {
-		emptySnap := cache.NewTestSnapshotWithPodGroups(podsNotManagedByKueue(existingPods), nodes, podGroups)
-		emptyProfiles, err := upstreamsync.NewFrameworkMap(ctx, comps, framework.DiscardRecorderFactory, emptySnap)
-		if err != nil {
-			return nil, err
-		}
-		framework.ApplySimulationNeutralizers(emptyProfiles)
-		return schedLibSnapshot.New(emptySnap, emptyProfiles), nil
+	sim.emptyCluster.build = func(ctx context.Context) (schedLibSimulator.Simulator, error) {
+		return factory.newSnapshot(ctx, podsNotManagedByKueue(existingPods), nodes, podGroups)
 	}
 	return sim
 }
@@ -1251,22 +1223,34 @@ var cmpErrorMessage = cmp.Comparer(func(a, b error) bool {
 })
 
 type fakePreemptionFilter struct {
-	fitFunc   func(preempted sets.Set[workload.Reference]) bool
-	preempted sets.Set[workload.Reference]
+	fitFunc        func(preempted sets.Set[workload.Reference]) bool
+	preempted      sets.Set[workload.Reference]
+	preemptCalls   map[workload.Reference]int
+	unpreemptCalls map[workload.Reference]int
 }
 
 func newFakePreemptionFilter(fitFunc func(preempted sets.Set[workload.Reference]) bool) *fakePreemptionFilter {
 	return &fakePreemptionFilter{
-		fitFunc:   fitFunc,
-		preempted: sets.New[workload.Reference](),
+		fitFunc:        fitFunc,
+		preempted:      sets.New[workload.Reference](),
+		preemptCalls:   make(map[workload.Reference]int),
+		unpreemptCalls: make(map[workload.Reference]int),
 	}
 }
 
+func (f *fakePreemptionFilter) reset(committed []workload.Reference) {
+	f.preempted = sets.New(committed...)
+	clear(f.preemptCalls)
+	clear(f.unpreemptCalls)
+}
+
 func (f *fakePreemptionFilter) PreemptWorkload(wlKey workload.Reference) {
+	f.preemptCalls[wlKey]++
 	f.preempted.Insert(wlKey)
 }
 
 func (f *fakePreemptionFilter) UnpreemptWorkload(wlKey workload.Reference) {
+	f.unpreemptCalls[wlKey]++
 	f.preempted.Delete(wlKey)
 }
 
@@ -1323,7 +1307,7 @@ func TestScheduleWorkload(t *testing.T) {
 		return client.ObjectKey{Namespace: ns, Name: name}
 	}
 	failedPlacement := func(reason string) *simulator.PodPlacement {
-		return &simulator.PodPlacement{Error: errors.New(reason), Reasons: []string{reason}}
+		return &simulator.PodPlacement{Reasons: []string{reason}}
 	}
 	wlRef := func(name string) workload.Reference {
 		return workload.NewReference(ns, name)
@@ -1335,15 +1319,17 @@ func TestScheduleWorkload(t *testing.T) {
 
 	cases := map[string]struct {
 		// nodes overrides the default two 4-CPU nodes when set.
-		nodes          []*corev1.Node
-		existingPods   []*corev1.Pod
-		podGroups      []*schedulingv1beta1.PodGroup
-		pods           []*corev1.Pod
-		simulatorOpts  []testSimulatorOption
-		scheduleOpts   []simulator.ScheduleOption
-		wantPlacements simulator.PodPlacements
-		wantPreempted  []workload.Reference
-		wantError      error
+		nodes              []*corev1.Node
+		existingPods       []*corev1.Pod
+		podGroups          []*schedulingv1beta1.PodGroup
+		pods               []*corev1.Pod
+		simulatorOpts      []testSimulatorOption
+		scheduleOpts       []simulator.ScheduleOption
+		wantPlacements     simulator.PodPlacements
+		wantPreempted      []workload.Reference
+		wantPreemptCalls   map[workload.Reference]int
+		wantUnpreemptCalls map[workload.Reference]int
+		wantError          error
 	}{
 		"no pods: no placements": {
 			wantPlacements: simulator.PodPlacements{},
@@ -1407,16 +1393,32 @@ func TestScheduleWorkload(t *testing.T) {
 				workloadPod("p2", "pg").NodeSelector(corev1.LabelHostname, "node1").Obj(),
 			},
 			wantPlacements: simulator.PodPlacements{
-				key("p1"): failedPlacement("pod group is unschedulable"),
+				key("p1"): failedPlacement("minCount (2) cannot be satisfied: 1 scheduled, 0 remaining"),
 				key("p2"): failedPlacement("0/2 nodes are available: 1 node(s) didn't have free ports for the requested pod ports, 1 node(s) didn't match Pod's node affinity/selector."),
 			},
 		},
-		// The library tries the Pods in order and stops at the first one that
-		// does not fit:
+		// The library tries the Pods in order and stops as soon as gang quorum
+		// (minCount=4) can no longer be satisfied:
 		//   - "fits" fits tentatively, then gets the PodGroup's unschedulable status;
-		//   - "errors" fails with preFilterErrorPlugin's error;
+		//   - "rejected" fails with its own node-affinity status;
 		//   - "skipped1" and "skipped2" are not tried and also get the PodGroup's status.
-		"pods placed, errored and skipped by the library": {
+		"pods placed, rejected and skipped by the library": {
+			podGroups: []*schedulingv1beta1.PodGroup{gangPodGroup("pg", 4)},
+			pods: []*corev1.Pod{
+				workloadPod("fits", "pg").Obj(),
+				workloadPod("rejected", "pg").NodeSelector(corev1.LabelHostname, "missing").Obj(),
+				workloadPod("skipped1", "pg").Obj(),
+				workloadPod("skipped2", "pg").Obj(),
+			},
+			wantPlacements: simulator.PodPlacements{
+				key("fits"):     failedPlacement("minCount (4) cannot be satisfied: 1 scheduled, 2 remaining"),
+				key("rejected"): failedPlacement("0/2 nodes are available: 2 node(s) didn't match Pod's node affinity/selector."),
+				key("skipped1"): failedPlacement("minCount (4) cannot be satisfied: 1 scheduled, 2 remaining"),
+				key("skipped2"): failedPlacement("minCount (4) cannot be satisfied: 1 scheduled, 2 remaining"),
+			},
+		},
+		// A plugin error fails the whole call rather than a single Pod.
+		"PreFilter plugin error surfaces as SchedulingResult.Error": {
 			podGroups:     []*schedulingv1beta1.PodGroup{gangPodGroup("pg", 4)},
 			simulatorOpts: []testSimulatorOption{withPreFilterErrorPlugin},
 			pods: []*corev1.Pod{
@@ -1425,12 +1427,7 @@ func TestScheduleWorkload(t *testing.T) {
 				workloadPod("skipped1", "pg").Obj(),
 				workloadPod("skipped2", "pg").Obj(),
 			},
-			wantPlacements: simulator.PodPlacements{
-				key("fits"):     failedPlacement("pod group is unschedulable"),
-				key("errors"):   failedPlacement(`running PreFilter plugin "TestPreFilterError": injected PreFilter error for pod errors`),
-				key("skipped1"): failedPlacement("pod group is unschedulable"),
-				key("skipped2"): failedPlacement("pod group is unschedulable"),
-			},
+			wantError: errors.New(`failed to schedule other pod from a pod group: running PreFilter plugin "TestPreFilterError": injected PreFilter error for pod errors`),
 		},
 		"node resources: only one of two pods fits: the workload fails": {
 			nodes:     []*corev1.Node{makeNode("node1", "4"), makeNode("node2", "8")},
@@ -1448,7 +1445,7 @@ func TestScheduleWorkload(t *testing.T) {
 					Obj(),
 			},
 			wantPlacements: simulator.PodPlacements{
-				key("p1"): failedPlacement("pod group is unschedulable"),
+				key("p1"): failedPlacement("minCount (2) cannot be satisfied: 1 scheduled, 0 remaining"),
 				key("p2"): failedPlacement("0/2 nodes are available: 2 Insufficient cpu."),
 			},
 		},
@@ -1522,7 +1519,6 @@ func TestScheduleWorkload(t *testing.T) {
 				key("p1"): {Node: "node1"},
 				key("p2"): {Node: "node2"},
 			},
-			wantPreempted: []workload.Reference{wlRef("victim1"), wlRef("victim2")},
 		},
 		"duplicate names are de-duplicated": {
 			existingPods: []*corev1.Pod{
@@ -1548,12 +1544,22 @@ func TestScheduleWorkload(t *testing.T) {
 			},
 			scheduleOpts: []simulator.ScheduleOption{
 				simulator.WithCommittedPreemptionVictims([]workload.Reference{wlRef("victim1"), wlRef("victim2"), wlRef("victim2"), wlRef("victim1"), wlRef("no-pod-workload")}),
+				simulator.WithPreemptionFilter(newFakePreemptionFilter(func(sets.Set[workload.Reference]) bool { return true })),
 			},
 			wantPlacements: simulator.PodPlacements{
 				key("p1"): {Node: "node1"},
 				key("p2"): {Node: "node2"},
 			},
-			wantPreempted: []workload.Reference{wlRef("victim1"), wlRef("victim2")},
+			wantPreemptCalls: map[workload.Reference]int{
+				wlRef("victim1"):         1,
+				wlRef("victim2"):         1,
+				wlRef("no-pod-workload"): 1,
+			},
+			wantUnpreemptCalls: map[workload.Reference]int{
+				wlRef("victim1"):         1,
+				wlRef("victim2"):         1,
+				wlRef("no-pod-workload"): 1,
+			},
 		},
 		"committed victims are used before potential victims": {
 			existingPods: []*corev1.Pod{
@@ -1609,7 +1615,7 @@ func TestScheduleWorkload(t *testing.T) {
 			wantPlacements: simulator.PodPlacements{
 				key("p1"): {Node: "node1"},
 			},
-			wantPreempted: []workload.Reference{wlRef("victim1"), wlRef("victim2"), wlRef("candidate1")},
+			wantPreempted: []workload.Reference{wlRef("candidate1")},
 		},
 		"pods blocked by committed preemption targets: pods blocked by other workloads are not placed": {
 			existingPods: []*corev1.Pod{
@@ -1655,7 +1661,7 @@ func TestScheduleWorkload(t *testing.T) {
 			},
 			wantPlacements: simulator.PodPlacements{
 				key("p1"): failedPlacement("0/2 nodes are available: 1 Insufficient cpu, 1 node(s) didn't match Pod's node affinity/selector."),
-				key("p2"): failedPlacement("pod group is unschedulable"),
+				key("p2"): failedPlacement("minCount (2) cannot be satisfied: 0 scheduled, 1 remaining"),
 			},
 		},
 		"preemption: pod fits on node after preempting candidate workload": {
@@ -1678,7 +1684,7 @@ func TestScheduleWorkload(t *testing.T) {
 			},
 			wantPreempted: []workload.Reference{wlRef("victim-wl")},
 		},
-		"preemption: skips candidate workload without pods": {
+		"preemption: reprieves candidate workload without pods when there is no filter": {
 			existingPods: []*corev1.Pod{
 				testingpod.MakePod("victim-pod", ns).
 					UID("victim-uid").
@@ -1781,7 +1787,7 @@ func TestScheduleWorkload(t *testing.T) {
 			},
 			wantPlacements: simulator.PodPlacements{
 				key("p1"): failedPlacement("0/1 nodes are available: 1 Insufficient cpu."),
-				key("p2"): failedPlacement("pod group is unschedulable"),
+				key("p2"): failedPlacement("minCount (2) cannot be satisfied: 0 scheduled, 1 remaining"),
 			},
 		},
 		"preemption with filter: pod fits on free node, filter selects minimal initial segment of victims and reprieves unneeded ones": {
@@ -1865,6 +1871,39 @@ func TestScheduleWorkload(t *testing.T) {
 			},
 			wantPreempted: []workload.Reference{wlRef("victim-1"), wlRef("victim-2")},
 		},
+		"preemption with filter: preempts candidate workload without pods to free quota": {
+			nodes:     []*corev1.Node{makeNode("node1", "6")},
+			podGroups: []*schedulingv1beta1.PodGroup{gangPodGroup("pg", 1)},
+			pods:      []*corev1.Pod{workloadPod("p", "pg").Obj()},
+			scheduleOpts: []simulator.ScheduleOption{
+				simulator.WithPreemptionCandidates(slices.Values([]workload.Reference{wlRef("podless-victim")})),
+				simulator.WithPreemptionFilter(newFakePreemptionFilter(func(preempted sets.Set[workload.Reference]) bool {
+					return preempted.Has(wlRef("podless-victim"))
+				})),
+			},
+			wantPlacements: simulator.PodPlacements{
+				key("p"): {Node: "node1"},
+			},
+			wantPreempted: []workload.Reference{wlRef("podless-victim")},
+		},
+		"preemption with filter: fails when preempting candidate workload without pods does not satisfy filter": {
+			nodes:     []*corev1.Node{makeNode("node1", "6")},
+			podGroups: []*schedulingv1beta1.PodGroup{gangPodGroup("pg", 1)},
+			pods:      []*corev1.Pod{workloadPod("p", "pg").Obj()},
+			scheduleOpts: []simulator.ScheduleOption{
+				simulator.WithPreemptionCandidates(slices.Values([]workload.Reference{wlRef("podless-victim")})),
+				simulator.WithPreemptionFilter(newFakePreemptionFilter(func(sets.Set[workload.Reference]) bool {
+					return false
+				})),
+			},
+			wantPlacements: simulator.PodPlacements{
+				key("p"): failedPlacement(FailedReasonSkipped),
+			},
+			wantPreemptCalls: map[workload.Reference]int{
+				wlRef("podless-victim"): 1,
+			},
+			wantUnpreemptCalls: map[workload.Reference]int{},
+		},
 		"simulate empty: ignores pods managed by Kueue": {
 			existingPods: []*corev1.Pod{
 				testingpod.MakePod("managed-pod", ns).
@@ -1913,12 +1952,22 @@ func TestScheduleWorkload(t *testing.T) {
 			}
 			schedulerSimulator := newTestSimulatorWithPodGroups(ctx, t, caseNodes, tc.existingPods, tc.podGroups, tc.simulatorOpts...)
 
+			// The caller is responsible for keeping the Pods of committed victims
+			// out of the simulator's snapshot.
+			for wlKey := range sets.New(simulator.BuildScheduleOptions(tc.scheduleOpts...).CommittedPreemptionVictims...) {
+				if _, err := schedulerSimulator.PreemptWorkload(ctx, wlKey); err != nil {
+					t.Fatalf("PreemptWorkload(%s) failed: %v", wlKey, err)
+				}
+			}
+
 			// ScheduleWorkload runs dry, so asking twice must give the same answer:
-			// the first call must not leave its Pods on the nodes, nor keep the
-			// committed targets released.
+			// the first call must not leave its Pods on the nodes.
 			for attempt := range 2 {
+				var filter *fakePreemptionFilter
 				if opts := simulator.BuildScheduleOptions(tc.scheduleOpts...); opts != nil && opts.PreemptionFilter != nil {
-					opts.PreemptionFilter.(*fakePreemptionFilter).preempted.Clear()
+					// The filter starts with the committed victims preempted.
+					filter = opts.PreemptionFilter.(*fakePreemptionFilter)
+					filter.reset(opts.CommittedPreemptionVictims)
 				}
 				got := schedulerSimulator.ScheduleWorkload(ctx, tc.pods, tc.scheduleOpts...)
 				if diff := cmp.Diff(&tc.wantError, &got.Error, cmpErrorMessage); diff != "" {
@@ -1929,6 +1978,16 @@ func TestScheduleWorkload(t *testing.T) {
 				}
 				if diff := cmp.Diff(tc.wantPreempted, got.PreemptionVictims); diff != "" {
 					t.Errorf("attempt %d: unexpected preemption victims (-want,+got):\n%s", attempt, diff)
+				}
+				if tc.wantPreemptCalls != nil {
+					if diff := cmp.Diff(tc.wantPreemptCalls, filter.preemptCalls); diff != "" {
+						t.Errorf("attempt %d: unexpected PreemptWorkload call counts (-want,+got):\n%s", attempt, diff)
+					}
+				}
+				if tc.wantUnpreemptCalls != nil {
+					if diff := cmp.Diff(tc.wantUnpreemptCalls, filter.unpreemptCalls); diff != "" {
+						t.Errorf("attempt %d: unexpected UnpreemptWorkload call counts (-want,+got):\n%s", attempt, diff)
+					}
 				}
 			}
 		})
@@ -2196,49 +2255,147 @@ func TestRemoveCompositePodGroup(t *testing.T) {
 	}
 }
 
-func Test_newWASSchedulerConfig_GangSchedulingPluginEnabled(t *testing.T) {
+func TestScheduleWorkload_GangScheduling(t *testing.T) {
 	featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, kubefeatures.GenericWorkload, true)
-	ctx := klog.NewContext(t.Context(), logr.Discard())
+	features.SetFeatureGateDuringTest(t, features.SchedulerLibraryDeepIntegration, true)
 
-	kubeClient := fake.NewSimpleClientset()
-	informerFactory := informers.NewSharedInformerFactory(kubeClient, 0)
-	_ = informerFactory.Core().V1().Nodes().Informer()
-	_ = informerFactory.Core().V1().Pods().Informer()
-	cfg := newWASSchedulerConfig()
-	comps, err := upstreamsync.NewFrameworkComponents(ctx, kubeClient, informerFactory,
-		upstreamsync.WithProfiles(cfg.Profiles...))
-	if err != nil {
-		t.Fatalf("NewFrameworkComponents failed: %v", err)
+	testCases := map[string]struct {
+		pods           []*corev1.Pod
+		wantPlacements simulator.PodPlacements
+	}{
+		"fewer pods than minCount": {
+			pods: []*corev1.Pod{
+				testingpod.MakePod("p1", "default").UID("p1-uid").SchedulingGroup("pg").Obj(),
+			},
+			wantPlacements: simulator.PodPlacements{
+				{Namespace: "default", Name: "p1"}: {Reasons: []string{"minCount (2) cannot be satisfied: 0 scheduled, 1 remaining"}},
+			},
+		},
+		"pods satisfy minCount": {
+			pods: []*corev1.Pod{
+				testingpod.MakePod("p1", "default").UID("p1-uid").SchedulingGroup("pg").Obj(),
+				testingpod.MakePod("p2", "default").UID("p2-uid").SchedulingGroup("pg").Obj(),
+			},
+			wantPlacements: simulator.PodPlacements{
+				{Namespace: "default", Name: "p1"}: {Node: "node1"},
+				{Namespace: "default", Name: "p2"}: {Node: "node1"},
+			},
+		},
 	}
-	profiles, err := upstreamsync.NewFrameworkMap(ctx, comps, framework.DiscardRecorderFactory, cache.NewEmptySnapshot())
-	if err != nil {
-		t.Fatalf("NewFrameworkMap failed: %v", err)
-	}
-
-	pod := testingpod.MakePod("p1", "default").UID("p1-uid").Obj()
-	pod.Spec.SchedulerName = placementProfileScheduler
-	schedFwk, err := profiles.FrameworkForPod(pod)
-	if err != nil {
-		t.Fatalf("FrameworkForPod failed: %v", err)
-	}
-
-	pgInfo := &k8sframework.PodGroupInfo{
-		PodGroup: &schedulingv1beta1.PodGroup{
-			Spec: schedulingv1beta1.PodGroupSpec{
-				SchedulingPolicy: schedulingv1beta1.PodGroupSchedulingPolicy{
-					Gang: &schedulingv1beta1.GangSchedulingPolicy{MinCount: 2},
+	for name, tc := range testCases {
+		t.Run(name, func(t *testing.T) {
+			ctx := t.Context()
+			nodes := []*corev1.Node{
+				testingnode.MakeNode("node1").
+					Label(corev1.LabelHostname, "node1").
+					StatusAllocatable(corev1.ResourceList{
+						corev1.ResourceCPU:  resource.MustParse("4"),
+						corev1.ResourcePods: resource.MustParse("10"),
+					}).
+					Ready().
+					Obj(),
+			}
+			factory, err := NewWASSimulatorFactory(klog.NewContext(ctx, logr.Discard()), nil)
+			if err != nil {
+				t.Fatalf("NewWASSimulatorFactory failed: %v", err)
+			}
+			sim, err := factory.NewSimulator(ctx, nodes, &podtracker.Tracker{})
+			if err != nil {
+				t.Fatalf("NewSimulator failed: %v", err)
+			}
+			pg := &schedulingv1beta1.PodGroup{
+				Name:      "pg",
+				Namespace: "default",
+				Spec: schedulingv1beta1.PodGroupSpec{
+					SchedulingPolicy: schedulingv1beta1.PodGroupSchedulingPolicy{
+						Gang: &schedulingv1beta1.GangSchedulingPolicy{MinCount: 2},
+					},
 				},
+			}
+			if err := sim.AddPodGroup(ctx, pg); err != nil {
+				t.Fatalf("AddPodGroup failed: %v", err)
+			}
+
+			got := sim.ScheduleWorkload(ctx, tc.pods)
+			if diff := cmp.Diff(tc.wantPlacements, got.PodPlacements, cmpErrorMessage); diff != "" {
+				t.Errorf("ScheduleWorkload() unexpected placements (-want,+got):\n%s", diff)
+			}
+			var wantErr error
+			if diff := cmp.Diff(&wantErr, &got.Error, cmpErrorMessage); diff != "" {
+				t.Errorf("ScheduleWorkload() unexpected error (-want,+got):\n%s", diff)
+			}
+		})
+	}
+}
+
+func TestScheduleWorkload_PreemptionCandidateOrdering(t *testing.T) {
+	const ns = "default"
+
+	featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, kubefeatures.GenericWorkload, true)
+	features.SetFeatureGateDuringTest(t, features.SchedulerLibraryDeepIntegration, true)
+
+	ctx := klog.NewContext(t.Context(), logr.Discard())
+	node := testingnode.MakeNode("node1").
+		Label(corev1.LabelHostname, "node1").
+		StatusAllocatable(corev1.ResourceList{
+			corev1.ResourceCPU:  resource.MustParse("10"),
+			corev1.ResourcePods: resource.MustParse("20"),
+		}).
+		Ready().
+		Obj()
+
+	existingPods := make([]*corev1.Pod, 10)
+	for i := range 10 {
+		existingPods[i] = testingpod.MakePod(fmt.Sprintf("victim-%d-pod", i), ns).
+			UID(fmt.Sprintf("victim-%d-uid", i)).
+			Annotation(kueue.WorkloadAnnotation, fmt.Sprintf("victim-%d", i)).
+			NodeName("node1").
+			StatusPhase(corev1.PodRunning).
+			Request(corev1.ResourceCPU, "1").
+			Obj()
+	}
+
+	scrambledIndices := []int{5, 6, 7, 8, 9, 0, 1, 2, 3, 4}
+	candidates := make([]workload.Reference, len(scrambledIndices))
+	for i, idx := range scrambledIndices {
+		candidates[i] = workload.NewReference(ns, fmt.Sprintf("victim-%d", idx))
+	}
+
+	pg := &schedulingv1beta1.PodGroup{
+		Name: "pg", Namespace: ns,
+		Spec: schedulingv1beta1.PodGroupSpec{
+			SchedulingPolicy: schedulingv1beta1.PodGroupSchedulingPolicy{
+				Gang: &schedulingv1beta1.GangSchedulingPolicy{MinCount: 1},
 			},
 		},
 	}
 
-	// Fewer pods than MinCount (1 < 2) must be rejected
-	status := schedFwk.RunPlacementFeasiblePlugins(ctx, k8sframework.NewCycleState(), pgInfo, k8sframework.PlacementProgress{
-		Remaining: 1,
-		Scheduled: 0,
-	})
-	if status.Code() != fwk.Unschedulable {
-		t.Errorf("RunPlacementFeasiblePlugins status = %v, want %v", status.Code(), fwk.Unschedulable)
+	for k := 1; k <= 9; k++ {
+		t.Run(fmt.Sprintf("K=%d", k), func(t *testing.T) {
+			sim := newTestSimulatorWithPodGroups(ctx, t, []*corev1.Node{node}, existingPods, []*schedulingv1beta1.PodGroup{pg})
+
+			incomingPod := testingpod.MakePod("p", ns).
+				UID("p-uid").
+				SchedulingGroup("pg").
+				Request(corev1.ResourceCPU, strconv.Itoa(k)).
+				Obj()
+
+			got := sim.ScheduleWorkload(ctx, []*corev1.Pod{incomingPod},
+				simulator.WithPreemptionCandidates(slices.Values(candidates)),
+			)
+
+			wantPlacements := simulator.PodPlacements{
+				client.ObjectKey{Namespace: ns, Name: "p"}: {Node: "node1"},
+			}
+			wantPreempted := candidates[:k]
+
+			if diff := cmp.Diff(wantPlacements, got.PodPlacements, cmpErrorMessage); diff != "" {
+				t.Errorf("unexpected placements (-want,+got):\n%s", diff)
+			}
+			if diff := cmp.Diff(wantPreempted, got.PreemptionVictims); diff != "" {
+				t.Errorf("unexpected preemption victims (-want,+got):\n%s", diff)
+			}
+		})
 	}
 }
 

@@ -335,7 +335,6 @@ var _ = ginkgo.Describe("Scheduler", func() {
 		})
 
 		ginkgo.It("Should admit workloads as number of pods allows it", func() {
-			features.SetFeatureGateDuringTest(ginkgo.GinkgoTB(), features.LocalQueueMetrics, true)
 			wl1 := utiltestingapi.MakeWorkload("wl1", ns.Name).
 				Queue(kueue.LocalQueueName(podsCountQueue.Name)).
 				PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 3).
@@ -2866,6 +2865,7 @@ var _ = ginkgo.Describe("Scheduler", func() {
 			limitCPU         string
 			minCPU           string
 			maxCPU           string
+			maxRatioCPU      string
 			limitType        corev1.LimitType
 			wantedStatus     string
 			shouldBeAdmitted bool
@@ -2883,6 +2883,9 @@ var _ = ginkgo.Describe("Scheduler", func() {
 				}
 				if tp.minCPU != "" {
 					lrBuilder.WithValue("Min", corev1.ResourceCPU, tp.minCPU)
+				}
+				if tp.maxRatioCPU != "" {
+					lrBuilder.WithValue("MaxLimitRequestRatio", corev1.ResourceCPU, tp.maxRatioCPU)
 				}
 				lr := lrBuilder.Obj()
 				behavioral.MustCreate(ctx, k8sClient, lr)
@@ -2928,7 +2931,15 @@ var _ = ginkgo.Describe("Scheduler", func() {
 				"request under pod limits",
 				testParams{reqCPU: "2", limitCPU: "3", minCPU: "3", limitType: corev1.LimitTypePod, wantedStatus: "resources didn't satisfy LimitRange constraints:"},
 			),
-			ginkgo.Entry("valid", testParams{reqCPU: "2", limitCPU: "3", minCPU: "1", maxCPU: "4", shouldBeAdmitted: true}),
+			ginkgo.Entry(
+				"limit to request ratio over container max ratio",
+				testParams{reqCPU: "1", limitCPU: "3", maxRatioCPU: "2", wantedStatus: "resources didn't satisfy LimitRange constraints:"},
+			),
+			ginkgo.Entry(
+				"limit to request ratio over pod max ratio",
+				testParams{reqCPU: "1", limitCPU: "3", maxRatioCPU: "2", limitType: corev1.LimitTypePod, wantedStatus: "resources didn't satisfy LimitRange constraints:"},
+			),
+			ginkgo.Entry("valid", testParams{reqCPU: "2", limitCPU: "3", minCPU: "1", maxCPU: "4", maxRatioCPU: "2", shouldBeAdmitted: true}),
 		)
 	})
 
@@ -3855,6 +3866,38 @@ var _ = ginkgo.Describe("Scheduler", func() {
 			behavioral.ExpectPendingWorkloadsMetric(cq2, 0, 1)
 			behavioral.ExpectReservingActiveWorkloadsMetric(cq2, 0)
 			behavioral.ExpectAdmittedWorkloadsTotalMetric(cq2, "", 0)
+		})
+	})
+	ginkgo.When("A borrowing ClusterQueue moves to another cohort", func() {
+		ginkgo.It("Should admit a pending workload in the cohort it left", func() {
+			ginkgo.By("Creating two ClusterQueues in the same cohort")
+			cq1 := createQueue(utiltestingapi.MakeClusterQueue("move-cq-1").
+				Cohort("move-old").
+				ResourceGroup(*utiltestingapi.MakeFlavorQuotas("on-demand").Resource(corev1.ResourceCPU, "5").Obj()).
+				Obj())
+			cq2 := createQueue(utiltestingapi.MakeClusterQueue("move-cq-2").
+				Cohort("move-old").
+				ResourceGroup(*utiltestingapi.MakeFlavorQuotas("on-demand").Resource(corev1.ResourceCPU, "5").Obj()).
+				Obj())
+
+			ginkgo.By("Admitting a workload in cq2 that borrows from cq1")
+			wl2 := createWorkloadWithPriority(kueue.LocalQueueName(cq2.Name), "8", 0)
+			behavioral.ExpectWorkloadsToBeAdmitted(ctx, k8sClient, wl2)
+
+			ginkgo.By("Creating a workload in cq1 that doesn't fit while cq2 borrows")
+			wl1 := createWorkloadWithPriority(kueue.LocalQueueName(cq1.Name), "5", 0)
+			behavioral.ExpectWorkloadsToBePending(ctx, k8sClient, wl1)
+
+			ginkgo.By("Moving cq2 to another cohort")
+			gomega.Eventually(func(g gomega.Gomega) {
+				updatedCq := &kueue.ClusterQueue{}
+				g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(cq2), updatedCq)).Should(gomega.Succeed())
+				updatedCq.Spec.CohortName = "move-new"
+				g.Expect(k8sClient.Update(ctx, updatedCq)).Should(gomega.Succeed())
+			}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
+
+			ginkgo.By("Checking that the workload in cq1 is admitted with the freed quota")
+			behavioral.ExpectWorkloadsToBeAdmitted(ctx, k8sClient, wl1)
 		})
 	})
 	ginkgo.When("Deleting child Cohort should update borrowable resources for parent Cohort", func() {
@@ -5016,8 +5059,6 @@ var _ = ginkgo.Describe("Scheduler with AdmissionGatedBy", ginkgo.Label("admissi
 	})
 
 	ginkgo.It("Should gate workload admission with AdmissionGatedBy annotation and admit when removed", func() {
-		features.SetFeatureGateDuringTest(ginkgo.GinkgoTB(), features.AdmissionGatedBy, true)
-
 		gateValue := "example.com/controller1"
 
 		ginkgo.By("Creating a workload with admission gate annotation")

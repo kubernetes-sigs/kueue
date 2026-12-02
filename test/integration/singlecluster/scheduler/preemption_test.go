@@ -41,7 +41,6 @@ import (
 	utiltesting "sigs.k8s.io/kueue/pkg/util/testing"
 	utiltestingapi "sigs.k8s.io/kueue/pkg/util/testing/v1beta2"
 	"sigs.k8s.io/kueue/pkg/workload"
-	workloadevict "sigs.k8s.io/kueue/pkg/workload/evict"
 	"sigs.k8s.io/kueue/pkg/workloadslicing"
 	"sigs.k8s.io/kueue/test/integration/framework"
 	"sigs.k8s.io/kueue/test/util/behavioral"
@@ -144,7 +143,6 @@ var _ = ginkgo.Describe("Preemption", func() {
 		})
 
 		ginkgo.It("Should preempt Workloads with lower priority when there is not enough quota", func() {
-			features.SetFeatureGateDuringTest(ginkgo.GinkgoTB(), features.LocalQueueMetrics, true)
 			ginkgo.By("Creating initial Workloads with different priorities")
 			lowWl1 := utiltestingapi.MakeWorkload("low-wl-1", ns.Name).
 				Queue(kueue.LocalQueueName(q.Name)).
@@ -1580,7 +1578,6 @@ var _ = ginkgo.Describe("Preemption", func() {
 		})
 
 		ginkgo.It("Should prevent other workloads from stealing quota when a preemptor is waiting for multiple evictions", func() {
-			features.SetFeatureGateDuringTest(ginkgo.GinkgoTB(), features.UnadmittedWorkloadsObservability, true)
 			features.SetFeatureGateDuringTest(ginkgo.GinkgoTB(), features.PrioritizePreemptorWorkloads, true)
 
 			ginkgo.By("Creating initial workloads in cohort to consume all quota")
@@ -1831,7 +1828,7 @@ var _ = ginkgo.Describe("Preemption", func() {
 				Annotation(apiconstants.PartialPreemptionAnnotation, "true").
 				Priority(lowPriority).
 				Queue(kueue.LocalQueueName(bLQ.Name)).
-				PodSets(*utiltestingapi.MakePodSet("main", 5).SetPartialPreemptionMinRetainedCount(1).SetPartialPreemptionMinRetainedCount(1).Request(corev1.ResourceCPU, "1").Obj()).
+				PodSets(*utiltestingapi.MakePodSet("main", 5).PartialPreemptionMinRetainedCount(1).Request(corev1.ResourceCPU, "1").Obj()).
 				Obj()
 			behavioral.MustCreate(ctx, k8sClient, victim)
 			behavioral.ExpectWorkloadsToBeAdmitted(ctx, k8sClient, victim)
@@ -1850,7 +1847,7 @@ var _ = ginkgo.Describe("Preemption", func() {
 			gomega.Consistently(func(g gomega.Gomega) {
 				got := &kueue.Workload{}
 				g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(victim), got)).Should(gomega.Succeed())
-				g.Expect(workloadevict.IsEvicted(got)).Should(gomega.BeFalse())
+				g.Expect(workload.IsEvicted(got)).Should(gomega.BeFalse())
 				g.Expect(ptr.Deref(got.Status.Admission.PodSetAssignments[0].Count, -1)).Should(gomega.BeEquivalentTo(int32(5)))
 			}, behavioral.ConsistentDuration, behavioral.Interval).Should(gomega.Succeed())
 			behavioral.ExpectWorkloadsToBePending(ctx, k8sClient, preemptor)

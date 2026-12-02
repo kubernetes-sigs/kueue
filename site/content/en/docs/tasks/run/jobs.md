@@ -217,6 +217,10 @@ For example, a Job defined by the following manifest:
 
 When queued in a ClusterQueue with only 9 CPUs available, it will be admitted with `parallelism=9`. Note that the number of completions doesn't change.
 
+Do not combine partial admission with Kubernetes gang scheduling
+(`spec.scheduling.schedulingPolicy.gang`). See
+[Workload-Aware Scheduling](/docs/concepts/workload_aware_scheduling#gang-scheduling-and-partial-admission).
+
 ## ElasticJob
 
 {{< feature-state state="alpha" for_version="v0.13" >}}
@@ -310,3 +314,32 @@ workload.kueue.x-k8s.io/job-sample-elastic-job-992ea   user-queue  user-queue   
 * New Pods are created and running.
 * A **new Workload** is created with the updated Pod count.
 * The **old Workload** is marked as `Finished`.
+
+### Partial scale-up
+
+{{< feature-state state="alpha" for_version="v0.21" >}}
+
+By default, Kueue admits a scale-up only when all the added Pods fit in the quota.
+With partial scale-up, Kueue admits as many of the added Pods as the quota allows.
+
+To enable partial scale-up, set up the Job as an ElasticJob as described above, and also do the following:
+
+* Set the `ElasticJobsViaWorkloadSlicesWithPartialReplicaScaleUp` feature gate to `true`
+* Annotate the Job with `kueue.x-k8s.io/elastic-job-scale-up-strategy: "partial"`
+
+If only some of the added Pods fit in the quota, Kueue does the following:
+
+* Admits the new Workload for only the Pods that fit. The Job's `parallelism` stays the same.
+* Removes the `kueue.x-k8s.io/elastic-job` scheduling gate only from the added Pods that fit. The other added Pods stay `SchedulingGated`.
+* Keeps a separate Workload for the full `parallelism` pending, and admits more of the remaining Pods as quota is freed.
+
+For an `Indexed` Job, Kueue removes the scheduling gate in ascending completion index order.
+This order needs the `TopologyAwareScheduling` feature gate, which is enabled by default.
+Without that gate, Kueue uses Pod name order.
+
+Do not use partial scale-up for Jobs that get a
+[`PodGroup`](/docs/concepts/workload_aware_scheduling#how-kueue-and-was-work-together) on clusters where the
+Kubernetes `WorkloadWithJob` feature gate is enabled, including Jobs without gang
+scheduling: the added Pods that fit in the quota are not scheduled until the
+quota for all added Pods is available. See
+[Workload-Aware Scheduling](/docs/concepts/workload_aware_scheduling#elastic-jobs-and-scale-up).
