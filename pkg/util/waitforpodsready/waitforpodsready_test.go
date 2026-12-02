@@ -24,7 +24,6 @@ import (
 
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/component-base/featuregate"
-	"k8s.io/utils/ptr"
 
 	configapi "sigs.k8s.io/kueue/apis/config/v1beta2"
 	"sigs.k8s.io/kueue/pkg/features"
@@ -120,13 +119,13 @@ func TestParseAnnotation(t *testing.T) {
 			annotation: `{"timeoutSeconds":100,"recoveryTimeoutSeconds":50}`,
 			want: &WorkloadLevelConfig{
 				Timeout:         100 * time.Second,
-				RecoveryTimeout: ptr.To(50 * time.Second),
+				RecoveryTimeout: new(50 * time.Second),
 			},
 		},
 		"no timeoutSeconds": {
 			annotation: `{"recoveryTimeoutSeconds":100}`,
 			want: &WorkloadLevelConfig{
-				RecoveryTimeout: ptr.To(100 * time.Second),
+				RecoveryTimeout: new(100 * time.Second),
 			},
 		},
 		// ParseAnnotation does not validate values; negative timeouts are
@@ -154,7 +153,7 @@ func TestParseAnnotation(t *testing.T) {
 			annotation: `{"timeoutSeconds":100,"recoveryTimeoutSeconds":36028797018963969}`,
 			want: &WorkloadLevelConfig{
 				Timeout:         100 * time.Second,
-				RecoveryTimeout: ptr.To(time.Duration(math.MaxInt64)),
+				RecoveryTimeout: new(time.Duration(math.MaxInt64)),
 			},
 		},
 		"min int64 timeoutSeconds is clamped": {

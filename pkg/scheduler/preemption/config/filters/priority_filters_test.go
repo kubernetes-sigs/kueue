@@ -22,7 +22,6 @@ import (
 	"github.com/google/go-cmp/cmp"
 	"github.com/google/go-cmp/cmp/cmpopts"
 	"k8s.io/component-base/featuregate"
-	"k8s.io/utils/ptr"
 
 	kueuealpha "sigs.k8s.io/kueue/apis/kueue/v1alpha1"
 	controllerconstants "sigs.k8s.io/kueue/pkg/controller/constants"
@@ -45,8 +44,8 @@ func TestPriorityFilter_Matches(t *testing.T) {
 				Mode:       kueuealpha.Base,
 				Comparison: kueuealpha.LessThan,
 			},
-			preemptorPriority: ptr.To[int32](100),
-			candidatePriority: ptr.To[int32](50),
+			preemptorPriority: new(int32(100)),
+			candidatePriority: new(int32(50)),
 			wantMatch:         true,
 		},
 		"LessThan: candidate equal rejected": {
@@ -54,8 +53,8 @@ func TestPriorityFilter_Matches(t *testing.T) {
 				Mode:       kueuealpha.Base,
 				Comparison: kueuealpha.LessThan,
 			},
-			preemptorPriority: ptr.To[int32](100),
-			candidatePriority: ptr.To[int32](100),
+			preemptorPriority: new(int32(100)),
+			candidatePriority: new(int32(100)),
 			wantMatch:         false,
 		},
 		"LessThan: candidate strictly greater rejected": {
@@ -63,8 +62,8 @@ func TestPriorityFilter_Matches(t *testing.T) {
 				Mode:       kueuealpha.Base,
 				Comparison: kueuealpha.LessThan,
 			},
-			preemptorPriority: ptr.To[int32](100),
-			candidatePriority: ptr.To[int32](150),
+			preemptorPriority: new(int32(100)),
+			candidatePriority: new(int32(150)),
 			wantMatch:         false,
 		},
 		"LessThanOrEqual: candidate strictly lower matches": {
@@ -72,8 +71,8 @@ func TestPriorityFilter_Matches(t *testing.T) {
 				Mode:       kueuealpha.Base,
 				Comparison: kueuealpha.LessThanOrEqual,
 			},
-			preemptorPriority: ptr.To[int32](100),
-			candidatePriority: ptr.To[int32](50),
+			preemptorPriority: new(int32(100)),
+			candidatePriority: new(int32(50)),
 			wantMatch:         true,
 		},
 		"LessThanOrEqual: candidate equal matches": {
@@ -81,8 +80,8 @@ func TestPriorityFilter_Matches(t *testing.T) {
 				Mode:       kueuealpha.Base,
 				Comparison: kueuealpha.LessThanOrEqual,
 			},
-			preemptorPriority: ptr.To[int32](100),
-			candidatePriority: ptr.To[int32](100),
+			preemptorPriority: new(int32(100)),
+			candidatePriority: new(int32(100)),
 			wantMatch:         true,
 		},
 		"LessThanOrEqual: candidate strictly greater rejected": {
@@ -90,8 +89,8 @@ func TestPriorityFilter_Matches(t *testing.T) {
 				Mode:       kueuealpha.Base,
 				Comparison: kueuealpha.LessThanOrEqual,
 			},
-			preemptorPriority: ptr.To[int32](100),
-			candidatePriority: ptr.To[int32](150),
+			preemptorPriority: new(int32(100)),
+			candidatePriority: new(int32(150)),
 			wantMatch:         false,
 		},
 		"GreaterThan: candidate strictly greater matches": {
@@ -99,8 +98,8 @@ func TestPriorityFilter_Matches(t *testing.T) {
 				Mode:       kueuealpha.Base,
 				Comparison: kueuealpha.GreaterThan,
 			},
-			preemptorPriority: ptr.To[int32](100),
-			candidatePriority: ptr.To[int32](150),
+			preemptorPriority: new(int32(100)),
+			candidatePriority: new(int32(150)),
 			wantMatch:         true,
 		},
 		"GreaterThan: candidate equal rejected": {
@@ -108,8 +107,8 @@ func TestPriorityFilter_Matches(t *testing.T) {
 				Mode:       kueuealpha.Base,
 				Comparison: kueuealpha.GreaterThan,
 			},
-			preemptorPriority: ptr.To[int32](100),
-			candidatePriority: ptr.To[int32](100),
+			preemptorPriority: new(int32(100)),
+			candidatePriority: new(int32(100)),
 			wantMatch:         false,
 		},
 		"GreaterThan: candidate strictly lower rejected": {
@@ -117,8 +116,8 @@ func TestPriorityFilter_Matches(t *testing.T) {
 				Mode:       kueuealpha.Base,
 				Comparison: kueuealpha.GreaterThan,
 			},
-			preemptorPriority: ptr.To[int32](100),
-			candidatePriority: ptr.To[int32](50),
+			preemptorPriority: new(int32(100)),
+			candidatePriority: new(int32(50)),
 			wantMatch:         false,
 		},
 		"GreaterThanOrEqual: candidate strictly greater matches": {
@@ -126,8 +125,8 @@ func TestPriorityFilter_Matches(t *testing.T) {
 				Mode:       kueuealpha.Base,
 				Comparison: kueuealpha.GreaterThanOrEqual,
 			},
-			preemptorPriority: ptr.To[int32](100),
-			candidatePriority: ptr.To[int32](150),
+			preemptorPriority: new(int32(100)),
+			candidatePriority: new(int32(150)),
 			wantMatch:         true,
 		},
 		"GreaterThanOrEqual: candidate equal matches": {
@@ -135,8 +134,8 @@ func TestPriorityFilter_Matches(t *testing.T) {
 				Mode:       kueuealpha.Base,
 				Comparison: kueuealpha.GreaterThanOrEqual,
 			},
-			preemptorPriority: ptr.To[int32](100),
-			candidatePriority: ptr.To[int32](100),
+			preemptorPriority: new(int32(100)),
+			candidatePriority: new(int32(100)),
 			wantMatch:         true,
 		},
 		"GreaterThanOrEqual: candidate strictly lower rejected": {
@@ -144,8 +143,8 @@ func TestPriorityFilter_Matches(t *testing.T) {
 				Mode:       kueuealpha.Base,
 				Comparison: kueuealpha.GreaterThanOrEqual,
 			},
-			preemptorPriority: ptr.To[int32](100),
-			candidatePriority: ptr.To[int32](50),
+			preemptorPriority: new(int32(100)),
+			candidatePriority: new(int32(50)),
 			wantMatch:         false,
 		},
 		"Default priority handling: nil preemptor priority defaults to 0 and matches strictly lower candidate": {
@@ -154,7 +153,7 @@ func TestPriorityFilter_Matches(t *testing.T) {
 				Comparison: kueuealpha.LessThan,
 			},
 			preemptorPriority: nil,
-			candidatePriority: ptr.To[int32](-10),
+			candidatePriority: new(int32(-10)),
 			wantMatch:         true,
 		},
 		"Default priority handling: nil candidate priority defaults to 0 and matches when equal": {
@@ -162,7 +161,7 @@ func TestPriorityFilter_Matches(t *testing.T) {
 				Mode:       kueuealpha.Base,
 				Comparison: kueuealpha.LessThanOrEqual,
 			},
-			preemptorPriority: ptr.To[int32](0),
+			preemptorPriority: new(int32(0)),
 			candidatePriority: nil,
 			wantMatch:         true,
 		},
@@ -180,8 +179,8 @@ func TestPriorityFilter_Matches(t *testing.T) {
 				Mode:       kueuealpha.Base,
 				Comparison: kueuealpha.LessThan,
 			},
-			preemptorPriority: ptr.To[int32](-50),
-			candidatePriority: ptr.To[int32](-100),
+			preemptorPriority: new(int32(-50)),
+			candidatePriority: new(int32(-100)),
 			wantMatch:         true,
 		},
 		"Negative priorities: candidate -150 is not GreaterThan preemptor -100": {
@@ -189,8 +188,8 @@ func TestPriorityFilter_Matches(t *testing.T) {
 				Mode:       kueuealpha.Base,
 				Comparison: kueuealpha.GreaterThan,
 			},
-			preemptorPriority: ptr.To[int32](-100),
-			candidatePriority: ptr.To[int32](-150),
+			preemptorPriority: new(int32(-100)),
+			candidatePriority: new(int32(-150)),
 			wantMatch:         false,
 		},
 		"Unknown/unsupported mode returns build error": {
@@ -198,8 +197,8 @@ func TestPriorityFilter_Matches(t *testing.T) {
 				Mode:       kueuealpha.PreemptionConfigPriorityMode("InvalidMode"),
 				Comparison: kueuealpha.LessThan,
 			},
-			preemptorPriority: ptr.To[int32](100),
-			candidatePriority: ptr.To[int32](50),
+			preemptorPriority: new(int32(100)),
+			candidatePriority: new(int32(50)),
 			wantBuildErr: &FilterBuildError{
 				Filter: FilterPriority,
 				Reason: ReasonUnsupportedMode,
@@ -210,8 +209,8 @@ func TestPriorityFilter_Matches(t *testing.T) {
 				Mode:       kueuealpha.Base,
 				Comparison: kueuealpha.NumericComparison("InvalidComparison"),
 			},
-			preemptorPriority: ptr.To[int32](100),
-			candidatePriority: ptr.To[int32](50),
+			preemptorPriority: new(int32(100)),
+			candidatePriority: new(int32(50)),
 			wantBuildErr: &FilterBuildError{
 				Filter: FilterPriority,
 				Reason: ReasonUnsupportedComparison,
