@@ -139,7 +139,7 @@ Exceeded the PodsReady timeout ns/wl. kube-scheduler reported: 0/3 nodes are ava
 ```
 
 The text is read from the `PodScheduled=False` condition of the Pods when the
-Workload is evicted. It covers Pods that no node can fit and Pods that are gated.
+Workload is evicted. Gated Pods are not covered.
 When the Workload has more than one PodSet, each reason is prefixed with the PodSet
 name. It is omitted if the Pods report no such condition.
 Like any condition or event message, it is truncated if it is too long.

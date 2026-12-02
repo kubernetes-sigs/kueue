@@ -1619,8 +1619,7 @@ func (r *WorkloadReconciler) reconcileNotReadyTimeout(ctx context.Context, req c
 }
 
 // unschedulablePodReasons returns the reasons kube-scheduler reported for the
-// workload's Pods that are not scheduled, either because no node fits them
-// (for example "Insufficient cpu") or because they are gated. The reasons are
+// workload's unschedulable Pods (for example "Insufficient cpu"). The reasons are
 // deduplicated, sorted and joined with "; ". When the Workload has more than one
 // PodSet, each reason is prefixed with the name of the PodSet of the Pod.
 // It returns an empty string when none is available.
@@ -1638,8 +1637,7 @@ func (r *WorkloadReconciler) unschedulablePodReasons(ctx context.Context, wl *ku
 			continue
 		}
 		for _, c := range pod.Status.Conditions {
-			if c.Type != corev1.PodScheduled || c.Status != corev1.ConditionFalse || c.Message == "" ||
-				(c.Reason != corev1.PodReasonUnschedulable && c.Reason != corev1.PodReasonSchedulingGated) {
+			if c.Type != corev1.PodScheduled || c.Status != corev1.ConditionFalse || c.Reason != corev1.PodReasonUnschedulable || c.Message == "" {
 				continue
 			}
 			reason := c.Message
