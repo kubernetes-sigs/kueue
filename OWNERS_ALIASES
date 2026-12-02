@@ -24,6 +24,8 @@ aliases:
     - mykysha
   concurrent-admission-reviewers:
     - ivnovakov
+  configurable-preemptions-reviewers:
+    - dkaluza
   deployment-integration-approvers:
     - mbobrovskyi
   deployment-integration-reviewers:
@@ -53,6 +55,8 @@ aliases:
     - mbobrovskyi
     - olekzabl
   test-reviewers:
+    - ekam-walia
+    - henry3260
     - ivnovakov
     - mykysha
     - reruno

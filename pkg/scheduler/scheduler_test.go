@@ -20,8 +20,9 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"maps"
 	"reflect"
+	"slices"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -30,12 +31,17 @@ import (
 	"github.com/google/go-cmp/cmp"
 	"github.com/google/go-cmp/cmp/cmpopts"
 	corev1 "k8s.io/api/core/v1"
+	resourcev1 "k8s.io/api/resource/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/util/managedfields"
+	utilruntime "k8s.io/apimachinery/pkg/util/runtime"
 	"k8s.io/apimachinery/pkg/util/sets"
 	"k8s.io/apimachinery/pkg/util/validation/field"
+	clientgoapplyconfigurations "k8s.io/client-go/applyconfigurations"
+	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
 	"k8s.io/client-go/util/retry"
 	"k8s.io/component-base/featuregate"
 	"k8s.io/component-base/metrics/testutil"
@@ -43,9 +49,11 @@ import (
 	testingclock "k8s.io/utils/clock/testing"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 
 	config "sigs.k8s.io/kueue/apis/config/v1beta2"
+	kueuealpha "sigs.k8s.io/kueue/apis/kueue/v1alpha1"
 	kueue "sigs.k8s.io/kueue/apis/kueue/v1beta2"
 	qcache "sigs.k8s.io/kueue/pkg/cache/queue"
 	schdcache "sigs.k8s.io/kueue/pkg/cache/scheduler"
@@ -56,6 +64,8 @@ import (
 	"sigs.k8s.io/kueue/pkg/scheduler/flavorassigner"
 	"sigs.k8s.io/kueue/pkg/scheduler/preemption"
 	preemptexpectations "sigs.k8s.io/kueue/pkg/scheduler/preemption/expectations"
+	"sigs.k8s.io/kueue/pkg/scheduler/preemption/limits"
+	"sigs.k8s.io/kueue/pkg/scheduler/preemption/policy"
 	"sigs.k8s.io/kueue/pkg/util/limitrange"
 	"sigs.k8s.io/kueue/pkg/util/roletracker"
 	"sigs.k8s.io/kueue/pkg/util/routine"
@@ -76,6 +86,38 @@ var cmpDump = cmp.Options{
 	cmpopts.SortSlices(func(a, b workload.Reference) bool { return a < b }),
 }
 
+// EquateEmpty only applies to slices and maps. Check the type without a
+// reflected filter call for every scalar field in a Workload.
+var cmpEquateEmpty = cmp.FilterPath(func(p cmp.Path) bool {
+	t := p.Last().Type()
+	return t != nil && (t.Kind() == reflect.Slice || t.Kind() == reflect.Map)
+}, cmpopts.EquateEmpty())
+
+// sortWorkloadConditions sorts caller-owned copies before comparison, avoiding
+// a reflection-based SortSlices filter on every field of each Workload.
+func sortWorkloadConditions(workloads []kueue.Workload) {
+	for i := range workloads {
+		slices.SortStableFunc(workloads[i].Status.Conditions, func(a, b metav1.Condition) int {
+			return strings.Compare(a.Type, b.Type)
+		})
+	}
+}
+
+func newSchedulerClientBuilder() *fake.ClientBuilder {
+	// The managed-fields tracker rebuilds its RESTMapper from the entire scheme
+	// on writes. Register only the APIs these tests use, in a fresh scheme for
+	// each client, to keep both mapper construction and test state isolated.
+	scheme := runtime.NewScheme()
+	utilruntime.Must(corev1.AddToScheme(scheme))
+	utilruntime.Must(resourcev1.AddToScheme(scheme))
+	utilruntime.Must(kueue.AddToScheme(scheme))
+	utilruntime.Must(kueuealpha.AddToScheme(scheme))
+	return utiltesting.NewClientBuilderWithScheme(scheme).
+		// These are the fake client's default converters. Reuse the read-only
+		// client-go scheme instead of registering it again for each Build call.
+		WithTypeConverters(clientgoapplyconfigurations.NewTypeConverter(clientgoscheme.Scheme), managedfields.NewDeducedTypeConverter())
+}
+
 // scheduleTestCase is the shared case definition for the core scheduling tests
 // (TestSchedule, TestScheduleForFairSharing, TestScheduleConcurrentAdmission). Each
 // test sets only the fields it needs; unused fields keep their zero value.
@@ -84,6 +126,9 @@ type scheduleTestCase struct {
 	featureGates map[featuregate.Feature]bool
 
 	enableFairSharing bool
+	// fairSharingStrategies are the preemption strategies of Fair Sharing, the
+	// default ones if empty.
+	fairSharingStrategies []config.PreemptionStrategy
 	// refillBudget overrides the scheduler's refill budget when set; zero is
 	// a valid override (refill enabled but inert).
 	refillBudget *int
@@ -122,6 +167,16 @@ type scheduleTestCase struct {
 	// wantPreemptionTargetRecomputations is a map of (cluster_queue, result) -> expected counter value
 	// for the preemption_target_recomputations_total metric.
 	wantPreemptionTargetRecomputations map[string]map[string]int
+
+	// recordedPreemptions are recorded in the PreemptionLimitTracker before the cycle.
+	recordedPreemptions           []recordedPreemption
+	wantClusterQueueRequeueDelays map[kueue.ClusterQueueReference]time.Duration
+	wantCohortRequeueDelays       map[kueue.CohortReference]time.Duration
+}
+
+type recordedPreemption struct {
+	at       time.Time
+	consumed policy.ConsumedLimits
 }
 
 // scheduleTestConfig carries the per-suite fixtures and knobs shared by the core
@@ -171,9 +226,9 @@ func runScheduleTestCases(t *testing.T, cfg scheduleTestConfig, cases map[string
 					features.SetFeatureGatesDuringTest(t, scenario)
 					metrics.AdmissionCyclePreemptionSkips.Reset()
 					metrics.PreemptionTargetRecomputationsTotal.Reset()
-					fg := map[featuregate.Feature]bool{}
-					maps.Copy(fg, tc.featureGates)
-					features.SetFeatureGatesDuringTest(t, fg)
+					if len(tc.featureGates) > 0 {
+						features.SetFeatureGatesDuringTest(t, tc.featureGates)
+					}
 
 					ctx, log := utiltesting.ContextWithLog(t)
 
@@ -202,7 +257,7 @@ func runScheduleTestCases(t *testing.T, cfg scheduleTestConfig, cases map[string
 					allQueues := append(cfg.queues, tc.additionalLocalQueues...)
 					allClusterQueues := append(cfg.clusterQueues, tc.additionalClusterQueues...)
 
-					clientBuilder := utiltesting.NewClientBuilder().
+					clientBuilder := newSchedulerClientBuilder().
 						WithLists(&kueue.WorkloadList{Items: tc.workloads}, &kueue.LocalQueueList{Items: allQueues}).
 						WithObjects(append(
 							[]client.Object{
@@ -233,7 +288,7 @@ func runScheduleTestCases(t *testing.T, cfg scheduleTestConfig, cases map[string
 					cl := clientBuilder.Build()
 					recorder := &utiltesting.EventRecorder{}
 					cqCache := schdcache.New(cl)
-					qManager := qcache.NewManagerForUnitTests(cl, cqCache)
+					qManager, requeuer := qcache.NewManagerForUnitTestsWithRequeuer(cl, cqCache)
 					// Workloads are loaded into queues or clusterQueues as we add them.
 					for _, q := range allQueues {
 						if err := qManager.AddLocalQueue(ctx, &q); err != nil {
@@ -272,13 +327,31 @@ func runScheduleTestCases(t *testing.T, cfg scheduleTestConfig, cases map[string
 
 					var fairSharing *config.FairSharing
 					if tc.enableFairSharing {
-						fairSharing = &config.FairSharing{}
+						fairSharing = &config.FairSharing{PreemptionStrategies: tc.fairSharingStrategies}
 					}
 					schedulerOpts := []Option{
 						WithFairSharing(fairSharing), WithClock(t, cfg.fakeClock), WithPreemptionExpectations(preemptexpectations.New()),
 					}
 					if tc.refillBudget != nil {
 						schedulerOpts = append(schedulerOpts, WithRefillBudget(*tc.refillBudget))
+					}
+					var limitObjs []*kueuealpha.PreemptionLimit
+					for _, obj := range tc.objects {
+						if limit, ok := obj.(*kueuealpha.PreemptionLimit); ok {
+							limitObjs = append(limitObjs, limit)
+						}
+					}
+					if features.Enabled(features.ConfigurablePreemptionLimits) || len(limitObjs) > 0 || len(tc.recordedPreemptions) > 0 {
+						// Sync any PreemptionLimits configured in the test so FG-off cases also
+						// exercise the scheduler's feature-gate guards against a populated tracker.
+						tracker := limits.NewPreemptionLimitTracker()
+						for _, limit := range limitObjs {
+							tracker.Sync(limit)
+						}
+						for _, rec := range tc.recordedPreemptions {
+							tracker.Record(rec.at, rec.consumed)
+						}
+						schedulerOpts = append(schedulerOpts, WithPreemptionLimitTracker(tracker))
 					}
 					scheduler := New(qManager, cqCache, cl, recorder, schedulerOpts...)
 					wg := sync.WaitGroup{}
@@ -334,11 +407,13 @@ func runScheduleTestCases(t *testing.T, cfg scheduleTestConfig, cases map[string
 						t.Fatalf("Unexpected list workloads error: %v", err)
 					}
 
+					sortWorkloadConditions(wantWorkloads)
+					sortWorkloadConditions(wantWorkloadUseMergePatch)
+					sortWorkloadConditions(gotWorkloads.Items)
 					workloadCmpOpts := cmp.Options{
-						cmpopts.EquateEmpty(),
+						cmpEquateEmpty,
 						cmpopts.IgnoreFields(kueue.AdmissionCheckState{}, "LastTransitionTime"),
 						cmpopts.IgnoreFields(kueue.Workload{}, "ObjectMeta.ResourceVersion", "ObjectMeta.CreationTimestamp"),
-						cmpopts.SortSlices(func(a, b metav1.Condition) bool { return a.Type < b.Type }),
 					}
 					if cfg.unorderedWorkloads {
 						workloadCmpOpts = append(workloadCmpOpts, cmpopts.SortSlices(func(a, b kueue.Workload) bool { return a.Name < b.Name }))
@@ -368,6 +443,12 @@ func runScheduleTestCases(t *testing.T, cfg scheduleTestConfig, cases map[string
 					qDumpInadmissible := qManager.DumpInadmissible()
 					if diff := cmp.Diff(tc.wantInadmissibleLeft, qDumpInadmissible, cmpDump...); diff != "" {
 						t.Errorf("Unexpected elements left in inadmissible workloads (-want,+got):\n%s", diff)
+					}
+					if diff := cmp.Diff(tc.wantClusterQueueRequeueDelays, requeuer.ClusterQueueDelays(), cmpopts.EquateEmpty()); diff != "" {
+						t.Errorf("Unexpected ClusterQueue requeue delays (-want,+got):\n%s", diff)
+					}
+					if diff := cmp.Diff(tc.wantCohortRequeueDelays, requeuer.CohortDelays(), cmpopts.EquateEmpty()); diff != "" {
+						t.Errorf("Unexpected Cohort requeue delays (-want,+got):\n%s", diff)
 					}
 					// Every workload the cycle popped owes the queue an exit; only the
 					// admitted ones keep their claim, until the cache hands them over.
@@ -544,7 +625,6 @@ func TestSchedule(t *testing.T) {
 
 	cases := map[string]scheduleTestCase{
 		"use second flavor when the first has no preemption candidates; WhenCanPreempt: MayStopSearch": {
-			featureGates: map[featuregate.Feature]bool{features.PartialAdmission: true},
 			additionalClusterQueues: []kueue.ClusterQueue{
 				*utiltestingapi.MakeClusterQueue("other-alpha").
 					Preemption(kueue.ClusterQueuePreemption{
@@ -633,7 +713,6 @@ func TestSchedule(t *testing.T) {
 			},
 		},
 		"workload fits in single clusterQueue, with check state ready": {
-			featureGates: map[featuregate.Feature]bool{features.PartialAdmission: true},
 			workloads: []kueue.Workload{
 				*utiltestingapi.MakeWorkload("foo", "sales").
 					Queue("main").
@@ -702,7 +781,6 @@ func TestSchedule(t *testing.T) {
 			},
 		},
 		"skip workload with missing or deleted ClusterQueue (NoFit)": {
-			featureGates: map[featuregate.Feature]bool{features.PartialAdmission: true},
 			workloads: []kueue.Workload{
 				*utiltestingapi.MakeWorkload("missing-cq-workload", "sales").
 					Queue("non-existent-queue").
@@ -908,7 +986,6 @@ func TestSchedule(t *testing.T) {
 			},
 		},
 		"workload fits in single clusterQueue, with check state pending": {
-			featureGates: map[featuregate.Feature]bool{features.PartialAdmission: true},
 			workloads: []kueue.Workload{
 				*utiltestingapi.MakeWorkload("foo", "sales").
 					Queue("main").
@@ -971,7 +1048,6 @@ func TestSchedule(t *testing.T) {
 			},
 		},
 		"error during admission": {
-			featureGates: map[featuregate.Feature]bool{features.PartialAdmission: true},
 			workloads: []kueue.Workload{
 				*utiltestingapi.MakeWorkload("foo", "sales").
 					Queue("main").
@@ -994,7 +1070,6 @@ func TestSchedule(t *testing.T) {
 			},
 		},
 		"single clusterQueue full": {
-			featureGates: map[featuregate.Feature]bool{features.PartialAdmission: true},
 			workloads: []kueue.Workload{
 				*utiltestingapi.MakeWorkload("new", "sales").
 					Queue("main").
@@ -1073,7 +1148,6 @@ func TestSchedule(t *testing.T) {
 			},
 		},
 		"failed to match clusterQueue selector": {
-			featureGates: map[featuregate.Feature]bool{features.PartialAdmission: true},
 			workloads: []kueue.Workload{
 				*utiltestingapi.MakeWorkload("new", "sales").
 					Queue("blocked").
@@ -1115,7 +1189,6 @@ func TestSchedule(t *testing.T) {
 			},
 		},
 		"admit in different cohorts": {
-			featureGates: map[featuregate.Feature]bool{features.PartialAdmission: true},
 			workloads: []kueue.Workload{
 				*utiltestingapi.MakeWorkload("new", "sales").
 					Queue("main").
@@ -1209,7 +1282,6 @@ func TestSchedule(t *testing.T) {
 			},
 		},
 		"admit in same cohort with no borrowing": {
-			featureGates: map[featuregate.Feature]bool{features.PartialAdmission: true},
 			workloads: []kueue.Workload{
 				*utiltestingapi.MakeWorkload("new", "eng-alpha").
 					Queue("main").
@@ -1304,7 +1376,6 @@ func TestSchedule(t *testing.T) {
 			},
 		},
 		"assign multiple resources and flavors": {
-			featureGates: map[featuregate.Feature]bool{features.PartialAdmission: true},
 			workloads: []kueue.Workload{
 				*utiltestingapi.MakeWorkload("new", "eng-beta").
 					Queue("main").
@@ -6141,7 +6212,6 @@ func TestSchedule(t *testing.T) {
 		},
 		// Workload-slice scheduling test case.
 		"workload-slice fits in single clusterQueue": {
-			featureGates: map[featuregate.Feature]bool{features.ElasticJobsViaWorkloadSlices: true},
 			// workloads that will be returned by the fake.client.
 			workloads: []kueue.Workload{
 				*utiltestingapi.MakeWorkload("foo-1", "sales").
@@ -6273,7 +6343,6 @@ func TestSchedule(t *testing.T) {
 			},
 		},
 		"workload-slice fits when growing PodSet precedes shrinking PodSet": {
-			featureGates: map[featuregate.Feature]bool{features.ElasticJobsViaWorkloadSlices: true},
 			workloads: []kueue.Workload{
 				*utiltestingapi.MakeWorkload("foo-1", "sales").
 					ResourceVersion("1").
@@ -6422,7 +6491,6 @@ func TestSchedule(t *testing.T) {
 		"workload-slice with partial replica scale up partially fits in single clusterQueue": {
 			featureGates: map[featuregate.Feature]bool{
 				features.PartialAdmission:                                      false,
-				features.ElasticJobsViaWorkloadSlices:                          true,
 				features.ElasticJobsViaWorkloadSlicesWithPartialReplicaScaleUp: true,
 			},
 			workloads: []kueue.Workload{
@@ -6557,7 +6625,6 @@ func TestSchedule(t *testing.T) {
 		"workload-slice with partial replica scale up partially fits when a pod set shrinks below its live grant": {
 			featureGates: map[featuregate.Feature]bool{
 				features.PartialAdmission:                                      false,
-				features.ElasticJobsViaWorkloadSlices:                          true,
 				features.ElasticJobsViaWorkloadSlicesWithPartialReplicaScaleUp: true,
 			},
 			additionalClusterQueues: []kueue.ClusterQueue{
@@ -6679,10 +6746,92 @@ func TestSchedule(t *testing.T) {
 				utiltesting.MakeEventRecord("sales", "foo-1", kueue.WorkloadSliceReplaced, corev1.EventTypeNormal).Obj(),
 			},
 		},
+		"workload-slice with partial replica scale up partially fits when partial preemption shrank the live grant below the minimum": {
+			featureGates: map[featuregate.Feature]bool{
+				features.PartialAdmission:                                      false,
+				features.ElasticJobsViaWorkloadSlicesWithPartialReplicaScaleUp: true,
+			},
+			additionalClusterQueues: []kueue.ClusterQueue{
+				*utiltestingapi.MakeClusterQueue("partial-cq").
+					ResourceGroup(*utiltestingapi.MakeFlavorQuotas("default").
+						Resource(corev1.ResourceCPU, "4").Obj()).
+					Obj(),
+			},
+			additionalLocalQueues: []kueue.LocalQueue{
+				*utiltestingapi.MakeLocalQueue("partial-lq", "sales").ClusterQueue("partial-cq").Obj(),
+			},
+			workloads: []kueue.Workload{
+				// Partial preemption shrank foo-1 from 5 Pods to 1 and kept its minimum of 5.
+				*utiltestingapi.MakeWorkload("foo-1", "sales").
+					Annotation(workloadslicing.EnabledAnnotationKey, workloadslicing.EnabledAnnotationValue).
+					Queue("partial-lq").
+					PodSets(*utiltestingapi.MakePodSet("one", 5).SetMinimumCount(5).Request(corev1.ResourceCPU, "1").Obj()).
+					ReserveQuotaAt(utiltestingapi.MakeAdmission("partial-cq").
+						PodSets(utiltestingapi.MakePodSetAssignment("one").Assignment(corev1.ResourceCPU, "default", "1").Count(1).Obj()).
+						Obj(), now).
+					AdmittedAt(true, now).
+					Obj(),
+				*utiltestingapi.MakeWorkload("foo-2", "sales").
+					Annotation(workloadslicing.EnabledAnnotationKey, workloadslicing.EnabledAnnotationValue).
+					Annotation(workloadslicing.WorkloadSliceReplacementFor, "sales/foo-1").
+					Queue("partial-lq").
+					PodSets(*utiltestingapi.MakePodSet("one", 5).SetMinimumCount(5).Request(corev1.ResourceCPU, "1").Obj()).
+					Obj(),
+			},
+			wantAssignments: map[workload.Reference]kueue.Admission{
+				"sales/foo-1": *utiltestingapi.MakeAdmission("partial-cq").
+					PodSets(utiltestingapi.MakePodSetAssignment("one").Assignment(corev1.ResourceCPU, "default", "1").Count(1).Obj()).
+					Obj(),
+				"sales/foo-2": *utiltestingapi.MakeAdmission("partial-cq").
+					PodSets(utiltestingapi.MakePodSetAssignment("one").Assignment(corev1.ResourceCPU, "default", "4").Count(4).Obj()).
+					Obj(),
+			},
+			wantWorkloads: []kueue.Workload{
+				*utiltestingapi.MakeWorkload("foo-1", "sales").
+					Annotation(workloadslicing.EnabledAnnotationKey, workloadslicing.EnabledAnnotationValue).
+					Queue("partial-lq").
+					PodSets(*utiltestingapi.MakePodSet("one", 5).SetMinimumCount(5).Request(corev1.ResourceCPU, "1").Obj()).
+					ReserveQuotaAt(utiltestingapi.MakeAdmission("partial-cq").
+						PodSets(utiltestingapi.MakePodSetAssignment("one").Assignment(corev1.ResourceCPU, "default", "1").Count(1).Obj()).
+						Obj(), now).
+					AdmittedAt(true, now).
+					Condition(metav1.Condition{
+						Type:               kueue.WorkloadFinished,
+						Status:             metav1.ConditionTrue,
+						Reason:             kueue.WorkloadSliceReplaced,
+						Message:            "Replaced to accommodate a workload (UID: , JobUID: ) due to workload slice aggregation",
+						LastTransitionTime: metav1.NewTime(now),
+					}).
+					Obj(),
+				*utiltestingapi.MakeWorkload("foo-2", "sales").
+					Annotation(workloadslicing.EnabledAnnotationKey, workloadslicing.EnabledAnnotationValue).
+					Annotation(workloadslicing.WorkloadSliceReplacementFor, "sales/foo-1").
+					Queue("partial-lq").
+					PodSets(*utiltestingapi.MakePodSet("one", 5).SetMinimumCount(5).Request(corev1.ResourceCPU, "1").Obj()).
+					Replaces("foo-1").
+					Admission(utiltestingapi.MakeAdmission("partial-cq").
+						PodSets(utiltestingapi.MakePodSetAssignment("one").Assignment(corev1.ResourceCPU, "default", "4").Count(4).Obj()).
+						Obj()).
+					Condition(metav1.Condition{
+						Type:               kueue.WorkloadQuotaReserved,
+						Status:             metav1.ConditionTrue,
+						Reason:             kueue.WorkloadQuotaReserved,
+						Message:            "Quota reserved in ClusterQueue partial-cq",
+						LastTransitionTime: metav1.NewTime(now),
+					}).
+					Condition(metav1.Condition{
+						Type:               kueue.WorkloadAdmitted,
+						Status:             metav1.ConditionTrue,
+						Reason:             kueue.WorkloadAdmitted,
+						Message:            "The workload is admitted",
+						LastTransitionTime: metav1.NewTime(now),
+					}).
+					Obj(),
+			},
+		},
 		"workload-slice with partial replica scale up does not partially scale up when feature is disabled": {
 			featureGates: map[featuregate.Feature]bool{
 				features.PartialAdmission:                                      false,
-				features.ElasticJobsViaWorkloadSlices:                          true,
 				features.ElasticJobsViaWorkloadSlicesWithPartialReplicaScaleUp: false,
 			},
 			workloads: []kueue.Workload{
@@ -6808,7 +6957,6 @@ func TestSchedule(t *testing.T) {
 		"workload-slice with partial replica scale up does not partially scale up when annotation is not present": {
 			featureGates: map[featuregate.Feature]bool{
 				features.PartialAdmission:                                      false,
-				features.ElasticJobsViaWorkloadSlices:                          true,
 				features.ElasticJobsViaWorkloadSlicesWithPartialReplicaScaleUp: true,
 			},
 			workloads: []kueue.Workload{
@@ -6930,7 +7078,6 @@ func TestSchedule(t *testing.T) {
 		"workload-slice with partial replica scale up is not admitted when only the baseline fits": {
 			featureGates: map[featuregate.Feature]bool{
 				features.PartialAdmission:                                      false,
-				features.ElasticJobsViaWorkloadSlices:                          true,
 				features.ElasticJobsViaWorkloadSlicesWithPartialReplicaScaleUp: true,
 			},
 			workloads: []kueue.Workload{
@@ -7058,7 +7205,6 @@ func TestSchedule(t *testing.T) {
 		"workload-slice with partial replica scale up admits the baseline when the predecessor is not admitted": {
 			featureGates: map[featuregate.Feature]bool{
 				features.PartialAdmission:                                      false,
-				features.ElasticJobsViaWorkloadSlices:                          true,
 				features.ElasticJobsViaWorkloadSlicesWithPartialReplicaScaleUp: true,
 			},
 			workloads: []kueue.Workload{
@@ -7177,7 +7323,6 @@ func TestSchedule(t *testing.T) {
 		"workload-slice with partial replica scale up readmits the baseline once the replaced slice is gone": {
 			featureGates: map[featuregate.Feature]bool{
 				features.PartialAdmission:                                      false,
-				features.ElasticJobsViaWorkloadSlices:                          true,
 				features.ElasticJobsViaWorkloadSlicesWithPartialReplicaScaleUp: true,
 			},
 			// foo-1 was evicted, so nothing is running to grow on top of and the minimum counts
@@ -7247,7 +7392,6 @@ func TestSchedule(t *testing.T) {
 			// all 11 Pods never fit in 7 CPUs, but 7 do once victim is gone.
 			featureGates: map[featuregate.Feature]bool{
 				features.PartialAdmission:                                      false,
-				features.ElasticJobsViaWorkloadSlices:                          true,
 				features.ElasticJobsViaWorkloadSlicesWithPartialReplicaScaleUp: true,
 			},
 			additionalClusterQueues: []kueue.ClusterQueue{
@@ -7400,7 +7544,6 @@ func TestSchedule(t *testing.T) {
 		// cq-b only borrows, so the replacement is processed first and b1
 		// must see the 2 CPUs the cohort really has left.
 		"workload-slice replacement: a later entry does not reuse the replaced slice's quota": {
-			featureGates: map[featuregate.Feature]bool{features.ElasticJobsViaWorkloadSlices: true},
 			additionalClusterQueues: []kueue.ClusterQueue{
 				*utiltestingapi.MakeClusterQueue("cq-a").
 					Cohort("slice-cohort").
@@ -7531,7 +7674,6 @@ func TestSchedule(t *testing.T) {
 			},
 		},
 		"workload-slice replacement control: a later entry after an ordinary workload of the same net size": {
-			featureGates: map[featuregate.Feature]bool{features.ElasticJobsViaWorkloadSlices: true},
 			additionalClusterQueues: []kueue.ClusterQueue{
 				*utiltestingapi.MakeClusterQueue("cq-a").
 					Cohort("slice-cohort").
@@ -7652,7 +7794,6 @@ func TestSchedule(t *testing.T) {
 		// b1 fits within cq-b's nominal quota, so it is processed first and
 		// the replacement's own fit check sees a cohort with no room left.
 		"workload-slice replacement: the replacement's own fit does not reuse the replaced slice's quota": {
-			featureGates: map[featuregate.Feature]bool{features.ElasticJobsViaWorkloadSlices: true},
 			additionalClusterQueues: []kueue.ClusterQueue{
 				*utiltestingapi.MakeClusterQueue("cq-a").
 					Cohort("slice-cohort").
@@ -7778,7 +7919,6 @@ func TestSchedule(t *testing.T) {
 		// borrow 2 for grow's increase and cq-b 3 for b1, so grow goes first
 		// and b1 no longer fits.
 		"workload-slice replacement: fair sharing ranks the replacement by its increase": {
-			featureGates:      map[featuregate.Feature]bool{features.ElasticJobsViaWorkloadSlices: true},
 			enableFairSharing: true,
 			additionalClusterQueues: []kueue.ClusterQueue{
 				*utiltestingapi.MakeClusterQueue("cq-a").
@@ -8353,6 +8493,137 @@ func TestSchedule(t *testing.T) {
 				utiltesting.MakeEventRecord("default", "low-pob", "Preempted", corev1.EventTypeNormal).Obj(),
 				utiltesting.MakeEventRecord("default", "high-pob", "PreemptedWorkload", corev1.EventTypeNormal).Obj(),
 				utiltesting.MakeEventRecord("default", "high-pob", kueue.WorkloadQuotaReservedReasonWaitingForPreemptedWorkloads, corev1.EventTypeWarning).Obj(),
+			},
+		},
+		// pobmix-cq borrows cpu from pobmix-lender, which has no memory to lend,
+		// so the same flavor needs both borrowing (cpu) and preemption (memory).
+		"PreemptionOverBorrowing preference: preempt for one resource while borrowing another in the same flavor": {
+			additionalClusterQueues: []kueue.ClusterQueue{
+				*utiltestingapi.MakeClusterQueue("pobmix-cq").
+					Cohort("pobmix-cohort").
+					Preemption(kueue.ClusterQueuePreemption{
+						WithinClusterQueue: kueue.PreemptionPolicyLowerPriority,
+					}).
+					FlavorFungibility(kueue.FlavorFungibility{
+						WhenCanBorrow:  kueue.TryNextFlavor,
+						WhenCanPreempt: kueue.TryNextFlavor,
+						Preference:     new(kueue.PreemptionOverBorrowing),
+					}).
+					ResourceGroup(
+						*utiltestingapi.MakeFlavorQuotas("on-demand").
+							Resource(corev1.ResourceCPU, "4").
+							Resource(corev1.ResourceMemory, "4Gi").Obj(),
+					).Obj(),
+				*utiltestingapi.MakeClusterQueue("pobmix-lender").
+					Cohort("pobmix-cohort").
+					ResourceGroup(
+						*utiltestingapi.MakeFlavorQuotas("on-demand").
+							Resource(corev1.ResourceCPU, "4").
+							Resource(corev1.ResourceMemory, "0").Obj(),
+					).Obj(),
+			},
+			additionalLocalQueues: []kueue.LocalQueue{
+				*utiltestingapi.MakeLocalQueue("pobmix-queue", "default").ClusterQueue("pobmix-cq").Obj(),
+			},
+			workloads: []kueue.Workload{
+				*utiltestingapi.MakeWorkload("low-pobmix", "default").
+					Queue("pobmix-queue").
+					Priority(-1).
+					Request(corev1.ResourceCPU, "1").
+					Request(corev1.ResourceMemory, "4Gi").
+					ReserveQuotaAt(utiltestingapi.MakeAdmission("pobmix-cq").
+						PodSets(utiltestingapi.MakePodSetAssignment(kueue.DefaultPodSetName).
+							Assignment(corev1.ResourceCPU, "on-demand", "1").
+							Assignment(corev1.ResourceMemory, "on-demand", "4Gi").
+							Obj()).
+						Obj(), now).
+					AdmittedAt(true, now).
+					Obj(),
+				*utiltestingapi.MakeWorkload("high-pobmix", "default").
+					UID("wl-high-pobmix").
+					JobUID("job-high-pobmix").
+					Queue("pobmix-queue").
+					Priority(0).
+					Request(corev1.ResourceCPU, "6").
+					Request(corev1.ResourceMemory, "2Gi").
+					Obj(),
+			},
+			wantWorkloads: []kueue.Workload{
+				*utiltestingapi.MakeWorkload("high-pobmix", "default").
+					UID("wl-high-pobmix").
+					JobUID("job-high-pobmix").
+					Queue("pobmix-queue").
+					Priority(0).
+					Request(corev1.ResourceCPU, "6").
+					Request(corev1.ResourceMemory, "2Gi").
+					Condition(metav1.Condition{
+						Type:               kueue.WorkloadQuotaReserved,
+						Status:             metav1.ConditionFalse,
+						Reason:             kueue.WorkloadQuotaReservedReasonWaitingForPreemptedWorkloads,
+						Message:            "couldn't assign flavors to pod set main: insufficient unused quota for memory in flavor on-demand, 2Gi more needed. Pending the preemption of 1 workload(s)",
+						LastTransitionTime: metav1.NewTime(now),
+					}).
+					Condition(metav1.Condition{
+						Type:               kueue.WorkloadAdmitted,
+						Status:             metav1.ConditionFalse,
+						Reason:             kueue.WorkloadAdmittedReasonNoReservation,
+						Message:            "The workload has no reservation",
+						LastTransitionTime: metav1.NewTime(now),
+					}).
+					ResourceRequests(kueue.PodSetRequest{
+						Name: kueue.DefaultPodSetName,
+						Resources: corev1.ResourceList{
+							corev1.ResourceCPU:    resource.MustParse("6"),
+							corev1.ResourceMemory: resource.MustParse("2Gi"),
+						},
+					}).
+					Obj(),
+				*utiltestingapi.MakeWorkload("low-pobmix", "default").
+					Queue("pobmix-queue").
+					Priority(-1).
+					Request(corev1.ResourceCPU, "1").
+					Request(corev1.ResourceMemory, "4Gi").
+					ReserveQuotaAt(utiltestingapi.MakeAdmission("pobmix-cq").
+						PodSets(utiltestingapi.MakePodSetAssignment(kueue.DefaultPodSetName).
+							Assignment(corev1.ResourceCPU, "on-demand", "1").
+							Assignment(corev1.ResourceMemory, "on-demand", "4Gi").
+							Obj()).
+						Obj(), now).
+					AdmittedAt(true, now).
+					Condition(metav1.Condition{
+						Type:               kueue.WorkloadEvicted,
+						Status:             metav1.ConditionTrue,
+						Reason:             "Preempted",
+						Message:            "Preempted to accommodate a workload (UID: wl-high-pobmix, JobUID: job-high-pobmix) due to prioritization in the ClusterQueue; preemptor path: /pobmix-cohort/pobmix-cq; preemptee path: /pobmix-cohort/pobmix-cq",
+						LastTransitionTime: metav1.NewTime(now),
+					}).
+					Condition(metav1.Condition{
+						Type:               kueue.WorkloadPreempted,
+						Status:             metav1.ConditionTrue,
+						Reason:             "InClusterQueue",
+						Message:            "Preempted to accommodate a workload (UID: wl-high-pobmix, JobUID: job-high-pobmix) due to prioritization in the ClusterQueue; preemptor path: /pobmix-cohort/pobmix-cq; preemptee path: /pobmix-cohort/pobmix-cq",
+						LastTransitionTime: metav1.NewTime(now),
+					}).
+					SchedulingStatsEviction(kueue.WorkloadSchedulingStatsEviction{Reason: "Preempted", Count: 1}).
+					Obj(),
+			},
+			wantLeft: map[kueue.ClusterQueueReference][]workload.Reference{
+				"pobmix-cq": {"default/high-pobmix"},
+			},
+			wantAssignments: map[workload.Reference]kueue.Admission{
+				"default/low-pobmix": *utiltestingapi.MakeAdmission("pobmix-cq").
+					PodSets(utiltestingapi.MakePodSetAssignment(kueue.DefaultPodSetName).
+						Assignment(corev1.ResourceCPU, "on-demand", "1").
+						Assignment(corev1.ResourceMemory, "on-demand", "4Gi").
+						Obj()).
+					Obj(),
+			},
+			eventCmpOpts: ignoreEventMessageCmpOpts,
+			wantEvents: []utiltesting.EventRecord{
+				utiltesting.MakeEventRecord("default", "low-pobmix", "EvictedDueToPreempted", corev1.EventTypeNormal).Obj(),
+				utiltesting.MakeEventRecord("default", "low-pobmix", "Preempted", corev1.EventTypeNormal).Obj(),
+				utiltesting.MakeEventRecord("default", "high-pobmix", "PreemptedWorkload", corev1.EventTypeNormal).Obj(),
+				utiltesting.MakeEventRecord("default", "high-pobmix", kueue.WorkloadQuotaReservedReasonWaitingForPreemptedWorkloads, corev1.EventTypeWarning).Obj(),
 			},
 		},
 		//     nopc-root (spot: 5)
@@ -9211,11 +9482,6 @@ func TestSchedule(t *testing.T) {
 		// evaluated. It fails with NoFit, so the siblings sharing its hash are bulk-moved
 		// to inadmissible and carry no condition.
 		"equivalent workloads sharing PodSet names are bulk-moved to inadmissible": {
-			featureGates: map[featuregate.Feature]bool{
-				features.SchedulingEquivalenceHashing:          true,
-				features.FlavorFungibility:                     true,
-				features.FlavorFungibilityPreserveScanProgress: true,
-			},
 			additionalClusterQueues: []kueue.ClusterQueue{
 				*utiltestingapi.MakeClusterQueue("hash-cq").
 					ResourceGroup(
@@ -9314,12 +9580,7 @@ func TestSchedule(t *testing.T) {
 		// do via the kueue.x-k8s.io/role-hash annotation. With the name in the hash the
 		// bulk-move matches nothing and the siblings stay in the active heap.
 		"equivalent workloads with distinct PodSet names are not bulk-moved; SchedulingEquivalenceHashingIgnorePodSetName disabled": {
-			featureGates: map[featuregate.Feature]bool{
-				features.SchedulingEquivalenceHashing:                 true,
-				features.SchedulingEquivalenceHashingIgnorePodSetName: false,
-				features.FlavorFungibility:                            true,
-				features.FlavorFungibilityPreserveScanProgress:        true,
-			},
+			featureGates: map[featuregate.Feature]bool{features.SchedulingEquivalenceHashingIgnorePodSetName: false},
 			additionalClusterQueues: []kueue.ClusterQueue{
 				*utiltestingapi.MakeClusterQueue("hash-cq").
 					ResourceGroup(
@@ -9420,12 +9681,7 @@ func TestSchedule(t *testing.T) {
 		// The same distinct-name workloads once the name is out of the hash. They now
 		// share one class, so the siblings are bulk-moved after the head fails.
 		"equivalent workloads with distinct PodSet names are bulk-moved; SchedulingEquivalenceHashingIgnorePodSetName enabled": {
-			featureGates: map[featuregate.Feature]bool{
-				features.SchedulingEquivalenceHashing:                 true,
-				features.SchedulingEquivalenceHashingIgnorePodSetName: true,
-				features.FlavorFungibility:                            true,
-				features.FlavorFungibilityPreserveScanProgress:        true,
-			},
+			featureGates: map[featuregate.Feature]bool{features.SchedulingEquivalenceHashingIgnorePodSetName: true},
 			additionalClusterQueues: []kueue.ClusterQueue{
 				*utiltestingapi.MakeClusterQueue("hash-cq").
 					ResourceGroup(
@@ -9524,10 +9780,7 @@ func TestSchedule(t *testing.T) {
 		// independent of the PodSet name, so the siblings still get their own class.
 		"equivalent workloads with distinct PodSet names are not bulk-moved; ConcurrentAdmission enabled, SchedulingEquivalenceHashingIgnorePodSetName disabled": {
 			featureGates: map[featuregate.Feature]bool{
-				features.SchedulingEquivalenceHashing:                 true,
 				features.SchedulingEquivalenceHashingIgnorePodSetName: false,
-				features.FlavorFungibility:                            true,
-				features.FlavorFungibilityPreserveScanProgress:        true,
 				features.ConcurrentAdmission:                          true,
 			},
 			additionalClusterQueues: []kueue.ClusterQueue{
@@ -9615,10 +9868,6 @@ func TestSchedule(t *testing.T) {
 		// old-1, while new-2 needs 6 more on top of old-2. Only 2 CPUs are free, so new-1
 		// fits and new-2 does not. The NoFit of new-2 must not bulk-move new-1.
 		"replacement workload slices with the same requests are not bulk-moved when they replace different slices": {
-			featureGates: map[featuregate.Feature]bool{
-				features.SchedulingEquivalenceHashing: true,
-				features.ElasticJobsViaWorkloadSlices: true,
-			},
 			additionalClusterQueues: []kueue.ClusterQueue{
 				*utiltestingapi.MakeClusterQueue("hash-cq").
 					ResourceGroup(
@@ -10032,43 +10281,35 @@ func TestEntryOrdering(t *testing.T) {
 			},
 		},
 	}
-	for _, tc := range []struct {
-		name             string
+	for name, tc := range map[string]struct {
 		input            []entry
 		featureGates     map[featuregate.Feature]bool
 		workloadOrdering workload.Ordering
 		wantOrder        []string
 	}{
-		{
-			name:             "Priority sorting is enabled (default) using pods-ready Eviction timestamp (default)",
+		"Priority sorting is enabled (default) using pods-ready Eviction timestamp (default)": {
 			input:            input,
-			featureGates:     map[featuregate.Feature]bool{features.PrioritySortingWithinCohort: true},
 			workloadOrdering: workload.Ordering{PodsReadyRequeuingTimestamp: config.EvictionTimestamp},
 			wantOrder:        []string{"new_high_pri", "old", "recently_evicted", "new", "high_pri_borrowing", "old_borrowing", "evicted_borrowing", "new_borrowing", "high_pri_borrowing_more"},
 		},
-		{
-			name:             "Priority sorting is enabled (default) using pods-ready Creation timestamp",
+		"Priority sorting is enabled (default) using pods-ready Creation timestamp": {
 			input:            input,
-			featureGates:     map[featuregate.Feature]bool{features.PrioritySortingWithinCohort: true},
 			workloadOrdering: workload.Ordering{PodsReadyRequeuingTimestamp: config.CreationTimestamp},
 			wantOrder:        []string{"new_high_pri", "recently_evicted", "old", "new", "high_pri_borrowing", "old_borrowing", "evicted_borrowing", "new_borrowing", "high_pri_borrowing_more"},
 		},
-		{
-			name:             "Priority sorting is disabled using pods-ready Eviction timestamp",
+		"Priority sorting is disabled using pods-ready Eviction timestamp": {
 			input:            input,
 			featureGates:     map[featuregate.Feature]bool{features.PrioritySortingWithinCohort: false},
 			workloadOrdering: workload.Ordering{PodsReadyRequeuingTimestamp: config.EvictionTimestamp},
 			wantOrder:        []string{"old", "recently_evicted", "new", "new_high_pri", "old_borrowing", "evicted_borrowing", "high_pri_borrowing", "new_borrowing", "high_pri_borrowing_more"},
 		},
-		{
-			name:             "Priority sorting is disabled using pods-ready Creation timestamp",
+		"Priority sorting is disabled using pods-ready Creation timestamp": {
 			input:            input,
 			featureGates:     map[featuregate.Feature]bool{features.PrioritySortingWithinCohort: false},
 			workloadOrdering: workload.Ordering{PodsReadyRequeuingTimestamp: config.CreationTimestamp},
 			wantOrder:        []string{"recently_evicted", "old", "new", "new_high_pri", "old_borrowing", "evicted_borrowing", "high_pri_borrowing", "new_borrowing", "high_pri_borrowing_more"},
 		},
-		{
-			name:         "Some workloads are preempted; Priority sorting is disabled",
+		"Some workloads are preempted; Priority sorting is disabled": {
 			input:        inputForOrderingPreemptedWorkloads,
 			featureGates: map[featuregate.Feature]bool{features.PrioritySortingWithinCohort: false},
 			wantOrder: []string{
@@ -10079,10 +10320,8 @@ func TestEntryOrdering(t *testing.T) {
 				"old-mid-more-recently-reclaimed-while-borrowing",
 			},
 		},
-		{
-			name:         "Some workloads are preempted; Priority sorting is enabled",
-			input:        inputForOrderingPreemptedWorkloads,
-			featureGates: map[featuregate.Feature]bool{features.PrioritySortingWithinCohort: true},
+		"Some workloads are preempted; Priority sorting is enabled": {
+			input: inputForOrderingPreemptedWorkloads,
 			wantOrder: []string{
 				"preemptor",
 				"old-mid-recently-preempted-in-queue",
@@ -10091,26 +10330,18 @@ func TestEntryOrdering(t *testing.T) {
 				"old-mid-not-preempted-yet",
 			},
 		},
-		{
-			name:  "Some workloads are preemptors; PrioritizePreemptorWorkloads is disabled",
-			input: inputForOrderingPreemptorWorkloads,
-			featureGates: map[featuregate.Feature]bool{
-				features.PrioritySortingWithinCohort:  true,
-				features.PrioritizePreemptorWorkloads: false,
-			},
+		"Some workloads are preemptors; PrioritizePreemptorWorkloads is disabled": {
+			input:        inputForOrderingPreemptorWorkloads,
+			featureGates: map[featuregate.Feature]bool{features.PrioritizePreemptorWorkloads: false},
 			wantOrder: []string{
 				"not-preemptor-not-borrowing",
 				"preemptor-not-borrowing",
 				"preemptor-borrowing",
 			},
 		},
-		{
-			name:  "Some workloads are preemptors; PrioritizePreemptorWorkloads is enabled",
-			input: inputForOrderingPreemptorWorkloads,
-			featureGates: map[featuregate.Feature]bool{
-				features.PrioritySortingWithinCohort:  true,
-				features.PrioritizePreemptorWorkloads: true,
-			},
+		"Some workloads are preemptors; PrioritizePreemptorWorkloads is enabled": {
+			input:        inputForOrderingPreemptorWorkloads,
+			featureGates: map[featuregate.Feature]bool{features.PrioritizePreemptorWorkloads: true},
 			wantOrder: []string{
 				"preemptor-not-borrowing",
 				"preemptor-borrowing",
@@ -10118,7 +10349,7 @@ func TestEntryOrdering(t *testing.T) {
 			},
 		},
 	} {
-		t.Run(tc.name, func(t *testing.T) {
+		t.Run(name, func(t *testing.T) {
 			features.SetFeatureGatesDuringTest(t, tc.featureGates)
 			ctx, _ := utiltesting.ContextWithLog(t)
 			iter := makeIterator(ctx, tc.input, tc.workloadOrdering, false)
@@ -10130,7 +10361,7 @@ func TestEntryOrdering(t *testing.T) {
 				t.Error("Expected iterator to be exhausted")
 			}
 			if diff := cmp.Diff(tc.wantOrder, order); diff != "" {
-				t.Errorf("%s: Unexpected order (-want,+got):\n%s", tc.name, diff)
+				t.Errorf("%s: Unexpected order (-want,+got):\n%s", name, diff)
 			}
 		})
 	}
@@ -10204,16 +10435,14 @@ func TestLastSchedulingContext(t *testing.T) {
 		*utiltestingapi.MakeLocalQueue("main-beta", "default").ClusterQueue("eng-cohort-beta").Obj(),
 		*utiltestingapi.MakeLocalQueue("main-theta", "default").ClusterQueue("eng-cohort-theta").Obj(),
 	}
-	cases := []struct {
-		name                           string
+	cases := map[string]struct {
 		cqs                            []kueue.ClusterQueue
 		workloads                      []kueue.Workload
 		deleteWorkloads                []client.ObjectKey
 		wantWorkloads                  []kueue.Workload
 		wantAdmissionsOnSecondSchedule map[workload.Reference]kueue.Admission
 	}{
-		{
-			name: "scheduling on the first flavor is unblocked after some workloads were deleted",
+		"scheduling on the first flavor is unblocked after some workloads were deleted": {
 			// In this scenario we wait for the first flavor to be unblocked by
 			// removal of workloads. The second flavor cannot be used because
 			// it is noFit.
@@ -10297,9 +10526,8 @@ func TestLastSchedulingContext(t *testing.T) {
 					Obj(),
 			},
 		},
-		{
-			name: "borrow before next flavor",
-			cqs:  clusterQueueCohort,
+		"borrow before next flavor": {
+			cqs: clusterQueueCohort,
 			workloads: []kueue.Workload{
 				*utiltestingapi.MakeWorkload("placeholder", "default").
 					Request(corev1.ResourceCPU, "50").
@@ -10404,9 +10632,8 @@ func TestLastSchedulingContext(t *testing.T) {
 					Obj(),
 			},
 		},
-		{
-			name: "borrow after all flavors",
-			cqs:  clusterQueueCohort,
+		"borrow after all flavors": {
+			cqs: clusterQueueCohort,
 			workloads: []kueue.Workload{
 				*utiltestingapi.MakeWorkload("placeholder", "default").
 					Request(corev1.ResourceCPU, "50").
@@ -10497,9 +10724,8 @@ func TestLastSchedulingContext(t *testing.T) {
 					Obj(),
 			},
 		},
-		{
-			name: "when the next flavor is full, but can borrow on first",
-			cqs:  clusterQueueCohort,
+		"when the next flavor is full, but can borrow on first": {
+			cqs: clusterQueueCohort,
 			workloads: []kueue.Workload{
 				*utiltestingapi.MakeWorkload("placeholder", "default").
 					Request(corev1.ResourceCPU, "40").
@@ -10613,9 +10839,8 @@ func TestLastSchedulingContext(t *testing.T) {
 					Obj(),
 			},
 		},
-		{
-			name: "when the next flavor is full, but can preempt on first",
-			cqs:  clusterQueueCohort,
+		"when the next flavor is full, but can preempt on first": {
+			cqs: clusterQueueCohort,
 			workloads: []kueue.Workload{
 				*utiltestingapi.MakeWorkload("placeholder-alpha", "default").
 					Priority(-1).
@@ -10722,8 +10947,7 @@ func TestLastSchedulingContext(t *testing.T) {
 					Obj(),
 			},
 		},
-		{
-			name: "TryNextFlavor, but second flavor is full and can preempt on first",
+		"TryNextFlavor, but second flavor is full and can preempt on first": {
 			cqs: []kueue.ClusterQueue{
 				*utiltestingapi.MakeClusterQueue("eng-cohort-alpha").
 					Cohort("cohort").
@@ -10908,10 +11132,10 @@ func TestLastSchedulingContext(t *testing.T) {
 		},
 	}
 
-	for _, tc := range cases {
+	for name, tc := range cases {
 		for _, scenario := range scenarios {
 			t.Run(
-				fmt.Sprintf("%s WorkloadRequestUseMergePatch:%t observability:%t", tc.name, scenario[features.WorkloadRequestUseMergePatch], scenario[features.UnadmittedWorkloadsObservability]),
+				fmt.Sprintf("%s WorkloadRequestUseMergePatch:%t observability:%t", name, scenario[features.WorkloadRequestUseMergePatch], scenario[features.UnadmittedWorkloadsObservability]),
 				func(t *testing.T) {
 					features.SetFeatureGatesDuringTest(t, scenario)
 					ctx, log := utiltesting.ContextWithLog(t)
@@ -11049,8 +11273,7 @@ func TestRequeueAndUpdate(t *testing.T) {
 	q1 := utiltestingapi.MakeLocalQueue("q1", "ns1").ClusterQueue(cq.Name).Obj()
 	w1 := utiltestingapi.MakeWorkload("w1", "ns1").Queue(kueue.LocalQueueName(q1.Name)).Obj()
 
-	cases := []struct {
-		name              string
+	cases := map[string]struct {
 		wl                *kueue.Workload
 		e                 entry
 		wantWorkloads     map[kueue.ClusterQueueReference][]workload.Reference
@@ -11058,8 +11281,7 @@ func TestRequeueAndUpdate(t *testing.T) {
 		wantStatus        kueue.WorkloadStatus
 		wantStatusUpdates int
 	}{
-		{
-			name: "workload didn't fit",
+		"workload didn't fit": {
 			e: entry{
 				inadmissibleMsg:     "didn't fit",
 				quotaReservedReason: kueue.WorkloadQuotaReservedReasonWaitingForQuota,
@@ -11086,8 +11308,7 @@ func TestRequeueAndUpdate(t *testing.T) {
 			},
 			wantStatusUpdates: 1,
 		},
-		{
-			name: "assumed",
+		"assumed": {
 			e: entry{
 				status:          assumed,
 				inadmissibleMsg: "",
@@ -11096,8 +11317,7 @@ func TestRequeueAndUpdate(t *testing.T) {
 				"cq": {workload.Key(w1)},
 			},
 		},
-		{
-			name: "nominated",
+		"nominated": {
 			e: entry{
 				status:          nominated,
 				inadmissibleMsg: "failed to admit workload",
@@ -11106,8 +11326,7 @@ func TestRequeueAndUpdate(t *testing.T) {
 				"cq": {workload.Key(w1)},
 			},
 		},
-		{
-			name: "skipped with summary",
+		"skipped with summary": {
 			e: entry{
 				status:              skipped,
 				inadmissibleMsg:     "cohort used in this cycle",
@@ -11135,8 +11354,7 @@ func TestRequeueAndUpdate(t *testing.T) {
 			},
 			wantStatusUpdates: 1,
 		},
-		{
-			name: "preemption gated",
+		"preemption gated": {
 			e: entry{
 				status:              preemptionGated,
 				inadmissibleMsg:     "preemption gated",
@@ -11170,8 +11388,7 @@ func TestRequeueAndUpdate(t *testing.T) {
 			},
 			wantStatusUpdates: 1,
 		},
-		{
-			name: "preemption gated while BlockedOnPreemptionGates is already set",
+		"preemption gated while BlockedOnPreemptionGates is already set": {
 			wl: utiltestingapi.MakeWorkload("w1", "ns1").
 				Queue(kueue.LocalQueueName(q1.Name)).
 				Condition(metav1.Condition{
@@ -11222,9 +11439,9 @@ func TestRequeueAndUpdate(t *testing.T) {
 		},
 	}
 
-	for _, tc := range cases {
+	for name, tc := range cases {
 		for _, unadmittedWorkloadsObservabilityEnabled := range []bool{false, true} {
-			t.Run(fmt.Sprintf("%s/observability_%t", tc.name, unadmittedWorkloadsObservabilityEnabled), func(t *testing.T) {
+			t.Run(fmt.Sprintf("%s/observability_%t", name, unadmittedWorkloadsObservabilityEnabled), func(t *testing.T) {
 				features.SetFeatureGateDuringTest(t, features.UnadmittedWorkloadsObservability, unadmittedWorkloadsObservabilityEnabled)
 				ctx, _ := utiltesting.ContextWithLog(t)
 
@@ -11509,8 +11726,7 @@ func TestEntryComparerLess(t *testing.T) {
 
 	cpuDefault := resources.FlavorResource{Flavor: "default", Resource: corev1.ResourceCPU}
 
-	for _, tc := range []struct {
-		name         string
+	for name, tc := range map[string]struct {
 		a            *entry
 		b            *entry
 		drsValues    map[drsKey]schdcache.DRS
@@ -11518,8 +11734,7 @@ func TestEntryComparerLess(t *testing.T) {
 		featureGates map[featuregate.Feature]bool
 		wantLess     bool
 	}{
-		{
-			name: "non-borrowing subtree preferred over borrowing subtree",
+		"non-borrowing subtree preferred over borrowing subtree": {
 			a: &entry{
 				Obj: &kueue.Workload{
 					Name:              "nominal",
@@ -11542,8 +11757,7 @@ func TestEntryComparerLess(t *testing.T) {
 			},
 			wantLess: true,
 		},
-		{
-			name: "both borrowing on requested flavors falls through to FIFO",
+		"both borrowing on requested flavors falls through to FIFO": {
 			a: &entry{
 				Obj: &kueue.Workload{
 					Name:              "borrow-a",
@@ -11566,8 +11780,7 @@ func TestEntryComparerLess(t *testing.T) {
 			},
 			wantLess: false,
 		},
-		{
-			name: "lower DRS preferred over higher DRS",
+		"lower DRS preferred over higher DRS": {
 			a: &entry{
 				Obj: &kueue.Workload{
 					Name:              "lower-drs",
@@ -11586,8 +11799,7 @@ func TestEntryComparerLess(t *testing.T) {
 			},
 			wantLess: true,
 		},
-		{
-			name: "both non-borrowing falls through to FIFO",
+		"both non-borrowing falls through to FIFO": {
 			a: &entry{
 				Obj: &kueue.Workload{
 					Name:              "older",
@@ -11602,8 +11814,7 @@ func TestEntryComparerLess(t *testing.T) {
 			},
 			wantLess: true,
 		},
-		{
-			name: "a is preemptor, b not, feature enabled",
+		"a is preemptor, b not, feature enabled": {
 			a: &entry{
 				Obj: &kueue.Workload{
 					Name:      "preemptor-borrowing",
@@ -11630,8 +11841,7 @@ func TestEntryComparerLess(t *testing.T) {
 			},
 			wantLess: true,
 		},
-		{
-			name: "a is preemptor, b not, feature disabled",
+		"a is preemptor, b not, feature disabled": {
 			a: &entry{
 				Obj: &kueue.Workload{
 					Name:      "preemptor-borrowing",
@@ -11658,8 +11868,7 @@ func TestEntryComparerLess(t *testing.T) {
 			},
 			wantLess: false,
 		},
-		{
-			name: "both are preemptors, feature enabled",
+		"both are preemptors, feature enabled": {
 			a: &entry{
 				Obj: &kueue.Workload{
 					Name:      "preemptor-borrowing",
@@ -11688,7 +11897,7 @@ func TestEntryComparerLess(t *testing.T) {
 			wantLess: false,
 		},
 	} {
-		t.Run(tc.name, func(t *testing.T) {
+		t.Run(name, func(t *testing.T) {
 			if tc.featureGates != nil {
 				features.SetFeatureGatesDuringTest(t, tc.featureGates)
 			}
@@ -11733,16 +11942,14 @@ func TestResourcesToReserve(t *testing.T) {
 		QueueingStrategy(kueue.StrictFIFO).
 		Obj()
 
-	cases := []struct {
-		name            string
+	cases := map[string]struct {
 		assignmentMode  flavorassigner.FlavorAssignmentMode
 		borrowing       int
 		assignmentUsage resources.FlavorResourceQuantities
 		cqUsage         resources.FlavorResourceQuantities
 		wantReserved    resources.FlavorResourceQuantities
 	}{
-		{
-			name:           "Reserved memory and gpu less than assignment usage, assignment preempts",
+		"Reserved memory and gpu less than assignment usage, assignment preempts": {
 			assignmentMode: flavorassigner.Preempt,
 			assignmentUsage: resources.FlavorResourceQuantities{
 				{Flavor: kueue.ResourceFlavorReference("on-demand"), Resource: corev1.ResourceMemory}: resources.NewAmount(50),
@@ -11759,8 +11966,7 @@ func TestResourcesToReserve(t *testing.T) {
 				{Flavor: kueue.ResourceFlavorReference("model-a"), Resource: "gpu"}:                   resources.NewAmount(4),
 			},
 		},
-		{
-			name:           "Reserved memory equal assignment usage, assignment preempts",
+		"Reserved memory equal assignment usage, assignment preempts": {
 			assignmentMode: flavorassigner.Preempt,
 			assignmentUsage: resources.FlavorResourceQuantities{
 				{Flavor: kueue.ResourceFlavorReference("on-demand"), Resource: corev1.ResourceMemory}: resources.NewAmount(30),
@@ -11777,8 +11983,7 @@ func TestResourcesToReserve(t *testing.T) {
 				{Flavor: kueue.ResourceFlavorReference("model-a"), Resource: "gpu"}:                   resources.NewAmount(2),
 			},
 		},
-		{
-			name:           "Reserved memory equal assignment usage, assignment fits",
+		"Reserved memory equal assignment usage, assignment fits": {
 			assignmentMode: flavorassigner.Fit,
 			assignmentUsage: resources.FlavorResourceQuantities{
 				{Flavor: kueue.ResourceFlavorReference("on-demand"), Resource: corev1.ResourceMemory}: resources.NewAmount(50),
@@ -11795,8 +12000,7 @@ func TestResourcesToReserve(t *testing.T) {
 				{Flavor: kueue.ResourceFlavorReference("model-a"), Resource: "gpu"}:                   resources.NewAmount(2),
 			},
 		},
-		{
-			name:           "Reserved memory is 0, CQ is borrowing, assignment preempts without borrowing",
+		"Reserved memory is 0, CQ is borrowing, assignment preempts without borrowing": {
 			assignmentMode: flavorassigner.Preempt,
 			assignmentUsage: resources.FlavorResourceQuantities{
 				{Flavor: kueue.ResourceFlavorReference("spot"), Resource: corev1.ResourceMemory}: resources.NewAmount(50),
@@ -11813,8 +12017,7 @@ func TestResourcesToReserve(t *testing.T) {
 				{Flavor: kueue.ResourceFlavorReference("model-b"), Resource: "gpu"}:              resources.NewAmount(0),
 			},
 		},
-		{
-			name:           "Reserved memory cut by nominal+borrowing quota, assignment preempts and borrows",
+		"Reserved memory cut by nominal+borrowing quota, assignment preempts and borrows": {
 			assignmentMode: flavorassigner.Preempt,
 			borrowing:      1,
 			assignmentUsage: resources.FlavorResourceQuantities{
@@ -11832,8 +12035,7 @@ func TestResourcesToReserve(t *testing.T) {
 				{Flavor: kueue.ResourceFlavorReference("model-b"), Resource: "gpu"}:              resources.NewAmount(2),
 			},
 		},
-		{
-			name:           "Reserved memory equal assignment usage, CQ borrowing limit is nil",
+		"Reserved memory equal assignment usage, CQ borrowing limit is nil": {
 			assignmentMode: flavorassigner.Preempt,
 			borrowing:      1,
 			assignmentUsage: resources.FlavorResourceQuantities{
@@ -11851,8 +12053,7 @@ func TestResourcesToReserve(t *testing.T) {
 				{Flavor: kueue.ResourceFlavorReference("model-b"), Resource: "gpu"}:                   resources.NewAmount(2),
 			},
 		},
-		{
-			name:           "Reserved gpu is what is left under the borrowing limit, assignment preempts while borrowing",
+		"Reserved gpu is what is left under the borrowing limit, assignment preempts while borrowing": {
 			assignmentMode: flavorassigner.Preempt,
 			borrowing:      1,
 			assignmentUsage: resources.FlavorResourceQuantities{
@@ -11865,8 +12066,7 @@ func TestResourcesToReserve(t *testing.T) {
 				{Flavor: kueue.ResourceFlavorReference("model-b"), Resource: "gpu"}: resources.NewAmount(3),
 			},
 		},
-		{
-			name:           "Reserved gpu is zero when usage is already past the borrowing limit, assignment preempts while borrowing",
+		"Reserved gpu is zero when usage is already past the borrowing limit, assignment preempts while borrowing": {
 			assignmentMode: flavorassigner.Preempt,
 			borrowing:      1,
 			assignmentUsage: resources.FlavorResourceQuantities{
@@ -11880,8 +12080,8 @@ func TestResourcesToReserve(t *testing.T) {
 			},
 		},
 	}
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
 			ctx, log := utiltesting.ContextWithLog(t)
 			assignment := flavorassigner.Assignment{
 				PodSets: []flavorassigner.PodSetAssignment{{
@@ -11933,7 +12133,7 @@ func TestResourcesToReserve(t *testing.T) {
 
 			got := resourcesToReserve(log, e, cqSnapshot)
 			if !reflect.DeepEqual(tc.wantReserved, got.Quota.Assigned) {
-				t.Errorf("%s failed\n: Want reservedMem: %v, got: %v", tc.name, tc.wantReserved, got)
+				t.Errorf("%s failed\n: Want reservedMem: %v, got: %v", name, tc.wantReserved, got)
 			}
 		})
 	}
@@ -12577,7 +12777,7 @@ func TestFitsDedupsOverlappingVictims(t *testing.T) {
 		},
 	}
 	preempted := preemption.PreemptedWorkloads{
-		workload.Key(victimWL): victimInfo,
+		workload.Key(victimWL): {WorkloadInfo: victimInfo},
 	}
 	targets := []*preemption.Target{{WorkloadInfo: victimInfo}}
 
@@ -12613,23 +12813,19 @@ func TestRecordWorkloadAdmissionEvents(t *testing.T) {
 		return wl
 	}
 
-	cases := []struct {
-		name         string
+	cases := map[string]struct {
 		newWorkload  *kueue.Workload
 		wantEventMsg string
 	}{
-		{
-			name:         "quota-reserved and admitted in same cycle (zero wait)",
+		"quota-reserved and admitted in same cycle (zero wait)": {
 			newWorkload:  makeAdmittedWorkload(now),
 			wantEventMsg: "Admitted by ClusterQueue test-cq, wait time since reservation was 0s",
 		},
-		{
-			name:         "non-zero wait between reservation and admission",
+		"non-zero wait between reservation and admission": {
 			newWorkload:  makeAdmittedWorkload(now.Add(-30 * time.Second)),
 			wantEventMsg: "Admitted by ClusterQueue test-cq, wait time since reservation was 30s",
 		},
-		{
-			name: "missing QuotaReserved condition falls back to 0s safely",
+		"missing QuotaReserved condition falls back to 0s safely": {
 			newWorkload: utiltestingapi.MakeWorkload("wl", "ns").
 				Queue("test-lq").
 				Admission(admission).
@@ -12644,8 +12840,8 @@ func TestRecordWorkloadAdmissionEvents(t *testing.T) {
 		},
 	}
 
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
 			ctx, log := utiltesting.ContextWithLog(t)
 			objs := []client.Object{utiltesting.MakeNamespace("ns")}
 			cl := utiltesting.NewClientBuilder().WithObjects(objs...).Build()

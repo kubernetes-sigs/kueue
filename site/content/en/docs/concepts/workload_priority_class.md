@@ -85,7 +85,7 @@ If the label explicitly references a nonexistent `WorkloadPriorityClass`, Kueue 
 
 Whenever Kueue resolves the label, either to create a `Workload` or to update one whose priority already comes from a `WorkloadPriorityClass`, it reports a missing class as a `Warning` event with the reason `WorkloadPriorityClassNotFound` on the object carrying the label, so `kubectl describe` on that object names the class. Creation or the update succeeds on a later reconciliation once the class exists.
 
-This differs from omitting the `kueue.x-k8s.io/priority-class` label. When the label is omitted, Kueue determines the workload priority from the applicable Pod `PriorityClass`, the global default `PriorityClass`, or the default priority value. When the alpha `WorkloadPriorityClassDefaulting` feature is enabled and a `WorkloadPriorityClass` named `default` exists, an omitted label is first defaulted to that class; see [Setup default WorkloadPriorityClass](/docs/tasks/manage/enforce_job_management/setup_default_workload_priority_class).
+This differs from omitting the `kueue.x-k8s.io/priority-class` label. When the label is omitted, Kueue determines the workload priority from the applicable Pod `PriorityClass`, the global default `PriorityClass`, or the default priority value. When the `WorkloadPriorityClassDefaulting` feature gate is enabled (the default since v0.20) and a `WorkloadPriorityClass` named `default` exists, an omitted label is first defaulted to that class; see [Setup default WorkloadPriorityClass](/docs/tasks/manage/enforce_job_management/setup_default_workload_priority_class).
 
 ## The relationship between pod's priority and workload's priority
 
@@ -107,6 +107,23 @@ however the integration of the CRD with Kueue can implement
 [`JobWithPriorityClass interface`](https://github.com/kubernetes-sigs/kueue/blob/e162f8508b503d20feb9b31fd0b27d91e58f2c2f/pkg/controller/jobframework/interface.go#L81-L84)
 to change this behavior. You can read the code for each job integration
 to learn how the priority class is obtained.
+
+## Referencing a PriorityClass
+
+Wherever the workload's priority comes from a `PriorityClass`, that `PriorityClass` must
+exist in the cluster. Kueue cannot resolve a priority from a name that does not exist, so
+it does not create the `Workload`, and the job it would have queued stays suspended.
+
+Kueue reports this as a `Warning` event with the reason `PriorityClassNotFound` on the
+object that named the class, so `kubectl describe` on that object names it. The `Workload`
+is created on a later reconciliation once the `PriorityClass` exists.
+
+Kubernetes refuses a Pod that names a nonexistent `PriorityClass` and reports that on the
+Pod's owner, but a job Kueue has suspended creates no Pod, so that error never appears. A
+CRD that defines the overall pod priority in a dedicated field does not reach a Pod spec
+at all: `MPIJob`, for example, resolves `.spec.runPolicy.schedulingPolicy.priorityClass`
+ahead of its launcher and worker templates, so the name Kueue looks up there need not
+appear on any Pod.
 
 ## Where workload's priority is used
 

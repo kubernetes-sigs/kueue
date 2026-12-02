@@ -17,6 +17,8 @@ limitations under the License.
 package concurrentadmission
 
 import (
+	"context"
+	"errors"
 	"fmt"
 	"testing"
 	"time"
@@ -24,6 +26,7 @@ import (
 	"github.com/google/go-cmp/cmp"
 	"github.com/google/go-cmp/cmp/cmpopts"
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	apimeta "k8s.io/apimachinery/pkg/api/meta"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -32,6 +35,7 @@ import (
 	testingclock "k8s.io/utils/clock/testing"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 	"sigs.k8s.io/controller-runtime/pkg/event"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
@@ -201,7 +205,42 @@ func TestReconcile(t *testing.T) {
 	}
 	emptyModeLQ := utiltestingapi.MakeLocalQueue("lq-empty-mode", "default").ClusterQueue("cq-empty-mode").Obj()
 
+	// readyCheck returns a Ready admission check state carrying pod set updates
+	// which identify the flavor of the Variant it was set on.
+	readyCheck := func(name kueue.AdmissionCheckReference, flavor string) kueue.AdmissionCheckState {
+		return kueue.AdmissionCheckState{
+			Name:               name,
+			State:              kueue.CheckStateReady,
+			LastTransitionTime: metav1.NewTime(fakeNow),
+			Message:            "Ready on " + flavor,
+			PodSetUpdates: []kueue.PodSetUpdate{{
+				Name:         kueue.DefaultPodSetName,
+				Labels:       map[string]string{"flavor-label": flavor},
+				Annotations:  map[string]string{"flavor-annotation": flavor},
+				NodeSelector: map[string]string{"flavor-selector": flavor},
+				Tolerations: []corev1.Toleration{{
+					Key:      "flavor-taint",
+					Operator: corev1.TolerationOpEqual,
+					Value:    flavor,
+					Effect:   corev1.TaintEffectNoSchedule,
+				}},
+			}},
+		}
+	}
+
+	queuedParent := utiltestingapi.MakeWorkload("wl-12345", "default").
+		Queue("lq-spot-only").Label(constants.ConcurrentAdmissionParentLabelKey, "true").
+		PodSets(*utiltestingapi.MakePodSet("main", 3).Request(corev1.ResourceCPU, "100m").Obj())
+	reservedVariant := utiltestingapi.MakeWorkload("wl-variant-spot", "default").
+		Queue("lq-spot-only").AllowedFlavors("spot").PreemptionGates(caGate()).
+		ControllerReference(kueue.SchemeGroupVersion.WithKind("Workload"), "wl-12345", "").
+		PodSets(*utiltestingapi.MakePodSet("main", 1).Request(corev1.ResourceCPU, "100m").Obj()).
+		SimpleReserveQuota("cq-spot-only", "spot", fakeNow)
+
+	deleteConflict := apierrors.NewConflict(kueue.Resource("workloads"), "wl-variant-spot", errors.New("concurrent update"))
 	testCases := map[string]struct {
+		interceptors         interceptor.Funcs
+		wantError            error
 		parentWorkload       *kueue.Workload
 		variantWorkloads     []kueue.Workload
 		wantParentWorkload   *kueue.Workload
@@ -210,6 +249,70 @@ func TestReconcile(t *testing.T) {
 		wantResult           reconcile.Result
 		req                  reconcile.Request
 	}{
+		"stale reserved variant is deleted instead of promoting its admission": {
+			parentWorkload:     queuedParent.Clone().Obj(),
+			variantWorkloads:   []kueue.Workload{*reservedVariant.Clone().AdmittedAt(true, fakeNow).Obj()},
+			wantParentWorkload: queuedParent.Clone().Obj(),
+			wantEvents: []utiltesting.EventRecord{{
+				Key:       types.NamespacedName{Namespace: "default", Name: "wl-12345"},
+				EventType: corev1.EventTypeNormal, Reason: ReasonDeletedVariant,
+				Message: "Variant Workload \"default/wl-variant-spot\" deleted; reserved resource request no longer matches the parent",
+			}},
+		},
+		"stale reservation waiting on checks is deleted": {
+			parentWorkload:     queuedParent.Clone().Obj(),
+			variantWorkloads:   []kueue.Workload{*reservedVariant.Clone().Obj()},
+			wantParentWorkload: queuedParent.Clone().Obj(),
+			wantEvents: []utiltesting.EventRecord{{
+				Key:       types.NamespacedName{Namespace: "default", Name: "wl-12345"},
+				EventType: corev1.EventTypeNormal, Reason: ReasonDeletedVariant,
+				Message: "Variant Workload \"default/wl-variant-spot\" deleted; reserved resource request no longer matches the parent",
+			}},
+		},
+		"matching reservation is retained": {
+			parentWorkload:       queuedParent.Clone().PodSets(*utiltestingapi.MakePodSet("main", 1).Request(corev1.ResourceCPU, "100m").Obj()).Obj(),
+			variantWorkloads:     []kueue.Workload{*reservedVariant.Clone().Obj()},
+			wantParentWorkload:   queuedParent.Clone().PodSets(*utiltestingapi.MakePodSet("main", 1).Request(corev1.ResourceCPU, "100m").Obj()).Obj(),
+			wantVariantWorkloads: []kueue.Workload{*reservedVariant.Clone().Obj()},
+		},
+		"equivalent CPU quantity representations keep a matching reservation": {
+			parentWorkload:       queuedParent.Clone().PodSets(*utiltestingapi.MakePodSet("main", 1).Request(corev1.ResourceCPU, "100m").Obj()).Obj(),
+			variantWorkloads:     []kueue.Workload{*reservedVariant.Clone().PodSets(*utiltestingapi.MakePodSet("main", 1).Request(corev1.ResourceCPU, "0.1").Obj()).Obj()},
+			wantParentWorkload:   queuedParent.Clone().PodSets(*utiltestingapi.MakePodSet("main", 1).Request(corev1.ResourceCPU, "100m").Obj()).Obj(),
+			wantVariantWorkloads: []kueue.Workload{*reservedVariant.Clone().PodSets(*utiltestingapi.MakePodSet("main", 1).Request(corev1.ResourceCPU, "0.1").Obj()).Obj()},
+		},
+		"deleting candidate is not promoted while an external finalizer remains": {
+			parentWorkload: queuedParent.Clone().Obj(),
+			variantWorkloads: []kueue.Workload{*reservedVariant.Clone().AdmittedAt(true, fakeNow).
+				DeletionTimestamp(fakeNow).Finalizers("example.com/cleanup").Obj()},
+			wantParentWorkload: queuedParent.Clone().Obj(),
+			wantVariantWorkloads: []kueue.Workload{*reservedVariant.Clone().AdmittedAt(true, fakeNow).
+				DeletionTimestamp(fakeNow).Finalizers("example.com/cleanup").Obj()},
+		},
+		"parent holding quota keeps its reserved variant despite a spec difference": {
+			parentWorkload:       queuedParent.Clone().SimpleReserveQuota("cq-spot-only", "spot", fakeNow).AdmittedAt(true, fakeNow).Obj(),
+			variantWorkloads:     []kueue.Workload{*reservedVariant.Clone().AdmittedAt(true, fakeNow).Obj()},
+			wantParentWorkload:   queuedParent.Clone().SimpleReserveQuota("cq-spot-only", "spot", fakeNow).AdmittedAt(true, fakeNow).Obj(),
+			wantVariantWorkloads: []kueue.Workload{*reservedVariant.Clone().AdmittedAt(true, fakeNow).Obj()},
+		},
+		"delete conflict leaves stale candidate unpromoted for the next reconcile": {
+			parentWorkload:       queuedParent.Clone().Obj(),
+			variantWorkloads:     []kueue.Workload{*reservedVariant.Clone().UID("old-variant").AdmittedAt(true, fakeNow).Obj()},
+			wantParentWorkload:   queuedParent.Clone().Obj(),
+			wantVariantWorkloads: []kueue.Workload{*reservedVariant.Clone().UID("old-variant").AdmittedAt(true, fakeNow).Obj()},
+			interceptors: interceptor.Funcs{Delete: func(_ context.Context, _ client.WithWatch, obj client.Object, opts ...client.DeleteOption) error {
+				options := &client.DeleteOptions{}
+				for _, opt := range opts {
+					opt.ApplyToDelete(options)
+				}
+				if options.Preconditions == nil || options.Preconditions.UID == nil || *options.Preconditions.UID != obj.GetUID() ||
+					options.Preconditions.ResourceVersion == nil || *options.Preconditions.ResourceVersion != obj.GetResourceVersion() {
+					return errors.New("missing UID or resourceVersion delete precondition")
+				}
+				return deleteConflict
+			}},
+			wantError: deleteConflict,
+		},
 		"workload not found": {
 			req: reconcile.Request{
 				NamespacedName: types.NamespacedName{
@@ -1281,6 +1384,7 @@ func TestReconcile(t *testing.T) {
 			parentWorkload: utiltestingapi.MakeWorkload("wl-12345", "default").
 				Queue("lq").
 				Label(constants.ConcurrentAdmissionParentLabelKey, "true").
+				Request(corev1.ResourceCPU, "1").
 				Obj(),
 			variantWorkloads: []kueue.Workload{
 				*utiltestingapi.MakeWorkload("wl-variant-spot", "default").
@@ -1302,6 +1406,7 @@ func TestReconcile(t *testing.T) {
 			wantParentWorkload: utiltestingapi.MakeWorkload("wl-12345", "default").
 				Queue("lq").
 				Label(constants.ConcurrentAdmissionParentLabelKey, "true").
+				Request(corev1.ResourceCPU, "1").
 				Admission(utiltestingapi.MakeAdmission("cq", "main").
 					PodSets(kueue.PodSetAssignment{
 						Name: "main",
@@ -1333,6 +1438,123 @@ func TestReconcile(t *testing.T) {
 					Request(corev1.ResourceCPU, "1").
 					SimpleReserveQuota("cq", "spot", metav1.Now().Time).
 					AdmittedAt(true, metav1.Now().Time).
+					Obj(),
+				*utiltestingapi.MakeWorkload("wl-variant-on-demand", "default").
+					Queue("lq").
+					AllowedFlavors("on-demand").
+					PreemptionGates(caGate()).
+					ControllerReference(kueue.SchemeGroupVersion.WithKind("Workload"), "wl-12345", "").
+					Obj(),
+			},
+		},
+		"admitted variant replaces the leftover Ready admission checks of parent": {
+			parentWorkload: utiltestingapi.MakeWorkload("wl-12345", "default").
+				Request(corev1.ResourceCPU, "1").
+				Queue("lq").
+				Label(constants.ConcurrentAdmissionParentLabelKey, "true").
+				AdmissionCheck(readyCheck("ac", "on-demand")).
+				AdmissionCheck(readyCheck("ac-on-demand", "on-demand")).
+				Obj(),
+			variantWorkloads: []kueue.Workload{
+				*utiltestingapi.MakeWorkload("wl-variant-spot", "default").
+					Queue("lq").
+					AllowedFlavors("spot").
+					PreemptionGates(caGate()).
+					ControllerReference(kueue.SchemeGroupVersion.WithKind("Workload"), "wl-12345", "").
+					Request(corev1.ResourceCPU, "1").
+					SimpleReserveQuota("cq", "spot", metav1.Now().Time).
+					AdmittedAt(true, metav1.Now().Time).
+					AdmissionCheck(readyCheck("ac", "spot")).
+					Obj(),
+				*utiltestingapi.MakeWorkload("wl-variant-on-demand", "default").
+					Queue("lq").
+					AllowedFlavors("on-demand").
+					PreemptionGates(caGate()).
+					ControllerReference(kueue.SchemeGroupVersion.WithKind("Workload"), "wl-12345", "").
+					Obj(),
+			},
+			wantParentWorkload: utiltestingapi.MakeWorkload("wl-12345", "default").
+				Request(corev1.ResourceCPU, "1").
+				Queue("lq").
+				Label(constants.ConcurrentAdmissionParentLabelKey, "true").
+				Admission(utiltestingapi.MakeAdmission("cq", "main").
+					PodSets(kueue.PodSetAssignment{
+						Name: "main",
+						Flavors: map[corev1.ResourceName]kueue.ResourceFlavorReference{
+							corev1.ResourceCPU: "spot",
+						},
+						Count:         new(int32(1)),
+						ResourceUsage: corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("1")},
+					}).Obj()).
+				Condition(metav1.Condition{
+					Type:    kueue.WorkloadAdmitted,
+					Status:  metav1.ConditionTrue,
+					Reason:  "Admitted",
+					Message: "The variant wl-variant-spot is admitted",
+				}).
+				Condition(metav1.Condition{
+					Type:    kueue.WorkloadQuotaReserved,
+					Status:  metav1.ConditionTrue,
+					Reason:  "QuotaReserved",
+					Message: "Quota reserved in ClusterQueue cq",
+				}).
+				AdmissionCheck(readyCheck("ac", "spot")).
+				Obj(),
+			wantVariantWorkloads: []kueue.Workload{
+				*utiltestingapi.MakeWorkload("wl-variant-spot", "default").
+					Queue("lq").
+					AllowedFlavors("spot").
+					PreemptionGates(caGate()).
+					ControllerReference(kueue.SchemeGroupVersion.WithKind("Workload"), "wl-12345", "").
+					Request(corev1.ResourceCPU, "1").
+					SimpleReserveQuota("cq", "spot", metav1.Now().Time).
+					AdmittedAt(true, metav1.Now().Time).
+					AdmissionCheck(readyCheck("ac", "spot")).
+					Obj(),
+				*utiltestingapi.MakeWorkload("wl-variant-on-demand", "default").
+					Queue("lq").
+					AllowedFlavors("on-demand").
+					PreemptionGates(caGate()).
+					ControllerReference(kueue.SchemeGroupVersion.WithKind("Workload"), "wl-12345", "").
+					Obj(),
+			},
+		},
+		"no variant admitted; parent without quota reservation; reset leftover Ready admission checks of parent": {
+			parentWorkload: utiltestingapi.MakeWorkload("wl-12345", "default").
+				Queue("lq").
+				Label(constants.ConcurrentAdmissionParentLabelKey, "true").
+				AdmissionCheck(readyCheck("ac", "spot")).
+				Obj(),
+			variantWorkloads: []kueue.Workload{
+				*utiltestingapi.MakeWorkload("wl-variant-spot", "default").
+					Queue("lq").
+					AllowedFlavors("spot").
+					PreemptionGates(caGate()).
+					ControllerReference(kueue.SchemeGroupVersion.WithKind("Workload"), "wl-12345", "").
+					Obj(),
+				*utiltestingapi.MakeWorkload("wl-variant-on-demand", "default").
+					Queue("lq").
+					AllowedFlavors("on-demand").
+					PreemptionGates(caGate()).
+					ControllerReference(kueue.SchemeGroupVersion.WithKind("Workload"), "wl-12345", "").
+					Obj(),
+			},
+			wantParentWorkload: utiltestingapi.MakeWorkload("wl-12345", "default").
+				Queue("lq").
+				Label(constants.ConcurrentAdmissionParentLabelKey, "true").
+				AdmissionCheck(kueue.AdmissionCheckState{
+					Name:               "ac",
+					State:              kueue.CheckStatePending,
+					LastTransitionTime: metav1.NewTime(fakeNow),
+					Message:            "Reset to Pending after eviction. Previously: Ready",
+				}).
+				Obj(),
+			wantVariantWorkloads: []kueue.Workload{
+				*utiltestingapi.MakeWorkload("wl-variant-spot", "default").
+					Queue("lq").
+					AllowedFlavors("spot").
+					PreemptionGates(caGate()).
+					ControllerReference(kueue.SchemeGroupVersion.WithKind("Workload"), "wl-12345", "").
 					Obj(),
 				*utiltestingapi.MakeWorkload("wl-variant-on-demand", "default").
 					Queue("lq").
@@ -2879,6 +3101,59 @@ func TestReconcile(t *testing.T) {
 		},
 	}
 
+	deletingRemoved := testCases["flavor removed from ClusterQueue; variant is deleted"]
+	deletingRemoved.variantWorkloads = append([]kueue.Workload(nil), deletingRemoved.variantWorkloads...)
+	for i := range deletingRemoved.variantWorkloads {
+		v := deletingRemoved.variantWorkloads[i].DeepCopy()
+		if concurrentadmission.GetVariantFlavor(v) == "stale" {
+			v.DeletionTimestamp = new(metav1.NewTime(fakeNow))
+			v.Finalizers = []string{kueue.ResourceInUseFinalizerName}
+		}
+		deletingRemoved.variantWorkloads[i] = *v
+	}
+	testCases["removed flavor still finalizes a deleting variant"] = deletingRemoved
+
+	for _, state := range []string{"missing", "deleting", "evaluated"} {
+		tc := testCases["waits for a more-preferred variant that is still pending evaluation"]
+		preferred := tc.variantWorkloads[0].DeepCopy()
+		preferred.Status.Conditions = []metav1.Condition{evaluatedForAdmissionCondition(fakeNow)}
+		preferred.Status.Conditions[0].Reason = kueue.WorkloadQuotaReservedReasonWaitingForQuota
+		candidate := tc.variantWorkloads[1].DeepCopy()
+		tc.variantWorkloads = []kueue.Workload{*preferred, *candidate}
+		tc.wantVariantWorkloads = []kueue.Workload{*preferred.DeepCopy(), *candidate.DeepCopy()}
+
+		switch state {
+		case "missing":
+			tc.variantWorkloads = []kueue.Workload{*candidate}
+			tc.wantVariantWorkloads[0] = *utiltestingapi.MakeWorkload("wl-variant-on-demand-480a3", "default").
+				Queue("lq").AllowedFlavors("on-demand").PreemptionGates(caGate()).
+				ControllerReference(kueue.SchemeGroupVersion.WithKind("Workload"), "wl-12345", "").Obj()
+			tc.wantEvents = []utiltesting.EventRecord{{
+				Key:       client.ObjectKeyFromObject(tc.parentWorkload),
+				EventType: corev1.EventTypeNormal,
+				Reason:    ReasonCreatedVariant,
+				Message:   "Variant Workload \"default/wl-variant-on-demand-480a3\" created",
+			}}
+		case "deleting":
+			preferred.DeletionTimestamp = new(metav1.NewTime(fakeNow))
+			preferred.Finalizers = []string{"example.com/retain"}
+			tc.variantWorkloads[0] = *preferred
+			tc.wantVariantWorkloads[0] = *preferred.DeepCopy()
+		case "evaluated":
+			tc.wantVariantWorkloads[1].Status.PreemptionGates = []kueue.PreemptionGateState{
+				caGateState(kueue.PreemptionGatePositionOpen, fakeNow),
+			}
+			tc.wantEvents = []utiltesting.EventRecord{{
+				Key:       client.ObjectKeyFromObject(candidate),
+				EventType: corev1.EventTypeNormal,
+				Reason:    ReasonPreemptionUngatedVariant,
+				Message:   "Opened preemption gate for variant workload \"default/wl-variant-spot\"",
+			}}
+			tc.wantResult = reconcile.Result{RequeueAfter: preemptionTimeout}
+		}
+		testCases["preemption gate selection with a "+state+" preferred variant"] = tc
+	}
+
 	scenarios := []map[featuregate.Feature]bool{
 		{
 			features.UnadmittedWorkloadsObservability: false,
@@ -2903,6 +3178,7 @@ func TestReconcile(t *testing.T) {
 				cl := utiltesting.NewClientBuilder().
 					WithObjects(objects...).
 					WithStatusSubresource(objects...).
+					WithInterceptorFuncs(tc.interceptors).
 					Build()
 				preemptionExpectations := preemptexpectations.New()
 				qManager := qcache.NewManagerForUnitTests(cl, nil, qcache.WithPreemptionExpectations(preemptionExpectations))
@@ -2973,8 +3249,8 @@ func TestReconcile(t *testing.T) {
 				}
 
 				got, err := r.Reconcile(t.Context(), req)
-				if err != nil {
-					t.Fatalf("Reconcile() unexpected error: %v", err)
+				if diff := cmp.Diff(tc.wantError, err, cmpopts.EquateErrors()); diff != "" {
+					t.Fatalf("Reconcile() unexpected error (-want +got): %s", diff)
 				}
 				if diff := cmp.Diff(tc.wantResult, got); diff != "" {
 					t.Errorf("Reconcile() unexpected result (-want +got):\n%s", diff)

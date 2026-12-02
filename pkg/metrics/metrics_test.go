@@ -22,6 +22,7 @@ import (
 	"time"
 
 	"github.com/google/go-cmp/cmp"
+	"github.com/google/go-cmp/cmp/cmpopts"
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/testutil"
 	dto "github.com/prometheus/client_model/go"
@@ -149,8 +150,6 @@ func TestReportAndCleanupClusterQueuePendingResources(t *testing.T) {
 
 func TestReportAndCleanupPendingSchedulingHashes(t *testing.T) {
 	const cqName = "cq-pending-hashes"
-
-	features.SetFeatureGateDuringTest(t, features.SchedulingEquivalenceHashing, true)
 
 	ReportPendingSchedulingHashes(cqName, 3, 1, nil, nil)
 
@@ -477,6 +476,20 @@ func TestReportAndCleanupPreemptionTargetRecomputations(t *testing.T) {
 	expectFilteredMetricsCount(t, PreemptionTargetRecomputationsTotal, 0, "cluster_queue", "cluster_queue1")
 }
 
+func TestReportAndCleanupTASNodeReplacements(t *testing.T) {
+	ReportTASNodeReplacement("cluster_queue1", TASNodeReplacementResultReplaced, nil, nil)
+	ReportTASNodeReplacement("cluster_queue1", TASNodeReplacementResultNoReplacement, nil, nil)
+	ReportTASNodeReplacement("cluster_queue1", TASNodeReplacementResultMultipleNodeFailures, nil, nil)
+
+	expectFilteredMetricsCount(t, TASNodeReplacementsTotal, 3, "cluster_queue", "cluster_queue1")
+	expectFilteredMetricsCount(t, TASNodeReplacementsTotal, 1, "cluster_queue", "cluster_queue1", "result", string(TASNodeReplacementResultReplaced))
+	expectFilteredMetricsCount(t, TASNodeReplacementsTotal, 1, "cluster_queue", "cluster_queue1", "result", string(TASNodeReplacementResultNoReplacement))
+	expectFilteredMetricsCount(t, TASNodeReplacementsTotal, 1, "cluster_queue", "cluster_queue1", "result", string(TASNodeReplacementResultMultipleNodeFailures))
+
+	ClearClusterQueueMetrics("cluster_queue1")
+	expectFilteredMetricsCount(t, TASNodeReplacementsTotal, 0, "cluster_queue", "cluster_queue1")
+}
+
 func TestReportAndCleanupReplacedWorkloadSlices(t *testing.T) {
 	ReportReplacedWorkloadSlices("cluster_queue1", nil, nil)
 
@@ -744,6 +757,7 @@ func TestClearCacheMetricsOnlyClearsCacheScopedGauges(t *testing.T) {
 
 	ReportClusterQueueStatus(cqName, CQStatusActive, nil, nil)
 	ReportAdmittedActiveWorkloads(cqName, 3, nil, nil)
+	ReportPodsReadyActiveWorkloads(cqName, 2, nil, nil)
 	ReportReservingActiveWorkloads(cqName, 1, nil, nil)
 	ReportClusterQueueQuotas("cohort", cqName, "flavor", "cpu", 10, 5, 3, nil, nil)
 	ReportPendingWorkloads(cqName, PendingStatusActive, 4, nil, nil)
@@ -751,6 +765,7 @@ func TestClearCacheMetricsOnlyClearsCacheScopedGauges(t *testing.T) {
 
 	expectFilteredMetricsCount(t, ClusterQueueByStatus, 3, "cluster_queue", cqName)
 	expectFilteredMetricsCount(t, AdmittedActiveWorkloads, 1, "cluster_queue", cqName)
+	expectFilteredMetricsCount(t, PodsReadyActiveWorkloads, 1, "cluster_queue", cqName)
 	expectFilteredMetricsCount(t, ReservingActiveWorkloads, 1, "cluster_queue", cqName)
 	expectFilteredMetricsCount(t, ClusterQueueResourceNominalQuota, 1, "cluster_queue", cqName)
 	expectFilteredMetricsCount(t, PendingWorkloads, 2, "cluster_queue", cqName)
@@ -759,6 +774,7 @@ func TestClearCacheMetricsOnlyClearsCacheScopedGauges(t *testing.T) {
 
 	expectFilteredMetricsCount(t, ClusterQueueByStatus, 0, "cluster_queue", cqName)
 	expectFilteredMetricsCount(t, AdmittedActiveWorkloads, 0, "cluster_queue", cqName)
+	expectFilteredMetricsCount(t, PodsReadyActiveWorkloads, 0, "cluster_queue", cqName)
 	expectFilteredMetricsCount(t, ReservingActiveWorkloads, 0, "cluster_queue", cqName)
 	expectFilteredMetricsCount(t, ClusterQueueResourceNominalQuota, 1, "cluster_queue", cqName)
 	expectFilteredMetricsCount(t, PendingWorkloads, 2, "cluster_queue", cqName)
@@ -930,7 +946,6 @@ func TestClearCohortCounterMetricsOnlyClearsCohortCounters(t *testing.T) {
 }
 
 func TestClearCohortCounterMetricsMatchesCustomLabels(t *testing.T) {
-	features.SetFeatureGateDuringTest(t, features.CustomMetricLabels, true)
 	NewCustomLabels([]configapi.ControllerMetricsCustomLabel{
 		utiltestingapi.MakeCustomLabel("team").SourceKind(configapi.SourceKindCohort).Obj(),
 	})
@@ -972,8 +987,6 @@ func TestWorkloadRecoveryWaitTimeMetrics(t *testing.T) {
 }
 
 func TestAdmittedWorkloadsTotalWithWorkloadCustomLabel(t *testing.T) {
-	features.SetFeatureGateDuringTest(t, features.CustomMetricLabels, true)
-
 	wlType := new(configapi.SourceKindWorkload)
 	cl := NewCustomLabels([]configapi.ControllerMetricsCustomLabel{
 		{
@@ -1016,4 +1029,234 @@ func TestAdmittedWorkloadsTotalWithWorkloadCustomLabel(t *testing.T) {
 	expectFilteredMetricsCount(t, AdmittedWorkloadsTotal, 1, "cluster_queue", string(cqName), "custom_wl_type", "batch")
 	expectFilteredMetricsCount(t, AdmittedWorkloadsTotal, 1, "cluster_queue", string(cqName), "custom_wl_type", "inference")
 	expectFilteredMetricsCount(t, AdmittedWorkloadsTotal, 1, "cluster_queue", string(cqName), "custom_wl_type", configapi.UntrackedCustomLabelValue)
+}
+
+func TestReportFeatureGates(t *testing.T) {
+	// Gates are process-wide, so restore the snapshot the other tests may observe.
+	t.Cleanup(reportFeatureGates)
+
+	features.SetFeatureGateDuringTest(t, features.PartialAdmission, false)
+	reportFeatureGates()
+
+	gates := features.KueueFeatureGates()
+	wantPoints := make([]metrics.MetricDataPoint, 0, len(gates))
+	for f, spec := range gates {
+		value := 0.0
+		if features.Enabled(f) {
+			value = 1.0
+		}
+		wantPoints = append(wantPoints, metrics.MetricDataPoint{
+			Labels: map[string]string{"name": string(f), "stage": string(spec.PreRelease)},
+			Value:  value,
+		})
+	}
+
+	gotPoints := metrics.CollectFilteredGaugeVec(featureEnabled, nil)
+	sortDataPoints := cmpopts.SortSlices(func(a, b metrics.MetricDataPoint) bool { return a.Less(&b) })
+	if diff := cmp.Diff(wantPoints, gotPoints, sortDataPoints); diff != "" {
+		t.Errorf("Unexpected feature gate metrics (-want,+got):\n%s", diff)
+	}
+
+	// A disabled gate is reported as 0 rather than dropped, so that operators can
+	// tell "gate off" apart from "this Kueue is too old to know the gate".
+	disabled := metrics.CollectFilteredGaugeVec(featureEnabled, map[string]string{"name": string(features.PartialAdmission)})
+	if len(disabled) != 1 || disabled[0].Value != 0 {
+		t.Errorf("Disabled gate %q: got %v, want exactly one data point with value 0", features.PartialAdmission, disabled)
+	}
+
+	// The meta gates the apiserver libraries register are not Kueue's to report.
+	expectFilteredMetricsCount(t, featureEnabled, 0, "name", "AllAlpha")
+	expectFilteredMetricsCount(t, featureEnabled, 0, "name", "AllBeta")
+}
+
+func TestFeatureEnabledMetricName(t *testing.T) {
+	// `kueue_feature_enabled` deliberately mirrors upstream `kubernetes_feature_enabled`,
+	// the name operators already grep for; renaming it silently breaks their queries.
+	// Going through Register catches a removed reportFeatureGates call; the Reset is
+	// needed so that values left behind by other tests do not hide that failure.
+	registry := prometheus.NewRegistry()
+	originalRegistry := ctrlmetrics.Registry
+	ctrlmetrics.Registry = registry
+	t.Cleanup(func() { ctrlmetrics.Registry = originalRegistry })
+	featureEnabled.Reset()
+
+	Register()
+
+	want := len(features.KueueFeatureGates())
+	got, err := testutil.GatherAndCount(registry, "kueue_feature_enabled")
+	if err != nil {
+		t.Fatalf("Failed to gather metrics: %v", err)
+	}
+	if got != want {
+		t.Errorf("Series named kueue_feature_enabled: got %d, want %d", got, want)
+	}
+}
+
+func TestPodsReadyActiveWorkloadsMetrics(t *testing.T) {
+	cl := NewCustomLabels([]configapi.ControllerMetricsCustomLabel{
+		utiltestingapi.MakeCustomLabel("team").SourceKind(configapi.SourceKindClusterQueue).Obj(),
+		utiltestingapi.MakeCustomLabel("lq_team").SourceKind(configapi.SourceKindLocalQueue).Obj(),
+		utiltestingapi.MakeCustomLabel("wl_type").SourceLabelKey("company.com/wl-type").
+			SourceKind(configapi.SourceKindWorkload).TrackedValues("batch", "inference").Obj(),
+	})
+	t.Cleanup(func() { InitMetricVectors(nil) })
+
+	registry := prometheus.NewRegistry()
+	originalRegistry := ctrlmetrics.Registry
+	ctrlmetrics.Registry = registry
+	t.Cleanup(func() { ctrlmetrics.Registry = originalRegistry })
+
+	Register()
+
+	const cqName kueue.ClusterQueueReference = "cq-pods-ready"
+	lqRef := LocalQueueReference{Name: "lq-pods-ready", Namespace: "ns-pods-ready"}
+	followerTracker := roletracker.NewFakeRoleTracker(roletracker.RoleFollower)
+	leaderTracker := roletracker.NewFakeRoleTracker(roletracker.RoleLeader)
+
+	cl.CQStore(cqName, map[string]string{"team": "platform"}, nil)
+	cl.Store(configapi.SourceKindLocalQueue, "ns-pods-ready/lq-pods-ready", map[string]string{"lq_team": "ml"}, nil)
+	cl.Store(configapi.SourceKindWorkload, "ns-pods-ready/wl-batch", map[string]string{"company.com/wl-type": "batch"}, nil)
+
+	cqVals := cl.GetFor(map[configapi.SourceKind]string{
+		configapi.SourceKindClusterQueue: string(cqName),
+		configapi.SourceKindWorkload:     "ns-pods-ready/wl-batch",
+	})
+	lqVals := cl.GetFor(map[configapi.SourceKind]string{
+		configapi.SourceKindLocalQueue: "ns-pods-ready/lq-pods-ready",
+		configapi.SourceKindWorkload:   "ns-pods-ready/wl-batch",
+	})
+
+	// Reporting via .Add accumulates positive and negative deltas.
+	ReportPodsReadyActiveWorkloads(cqName, 1, cqVals, followerTracker)
+	ReportPodsReadyActiveWorkloads(cqName, 1, cqVals, followerTracker)
+	ReportPodsReadyActiveWorkloads(cqName, -1, cqVals, followerTracker)
+	ReportLocalQueuePodsReadyActiveWorkloads(lqRef, 1, lqVals, followerTracker)
+	ReportLocalQueuePodsReadyActiveWorkloads(lqRef, 1, lqVals, followerTracker)
+	ReportLocalQueuePodsReadyActiveWorkloads(lqRef, -1, lqVals, followerTracker)
+
+	for _, metricName := range []string{"kueue_pods_ready_active_workloads", "kueue_local_queue_pods_ready_active_workloads"} {
+		count, err := testutil.GatherAndCount(registry, metricName)
+		if err != nil {
+			t.Fatalf("Failed to gather %s: %v", metricName, err)
+		}
+		if diff := cmp.Diff(1, count); diff != "" {
+			t.Errorf("Unexpected %s series count (-want,+got):\n%s", metricName, diff)
+		}
+	}
+
+	wantCQFollower := []metrics.MetricDataPoint{{
+		Labels: map[string]string{
+			"cluster_queue":  string(cqName),
+			"replica_role":   roletracker.RoleFollower,
+			"custom_team":    "platform",
+			"custom_wl_type": "batch",
+		},
+		Value: 1,
+	}}
+	if diff := cmp.Diff(wantCQFollower, metrics.CollectFilteredGaugeVec(PodsReadyActiveWorkloads, map[string]string{"cluster_queue": string(cqName)})); diff != "" {
+		t.Errorf("Unexpected PodsReadyActiveWorkloads follower series (-want,+got):\n%s", diff)
+	}
+	wantLQFollower := []metrics.MetricDataPoint{{
+		Labels: map[string]string{
+			"name":           string(lqRef.Name),
+			"namespace":      lqRef.Namespace,
+			"replica_role":   roletracker.RoleFollower,
+			"custom_lq_team": "ml",
+			"custom_wl_type": "batch",
+		},
+		Value: 1,
+	}}
+	if diff := cmp.Diff(wantLQFollower, metrics.CollectFilteredGaugeVec(LocalQueuePodsReadyActiveWorkloads, map[string]string{"name": string(lqRef.Name), "namespace": lqRef.Namespace})); diff != "" {
+		t.Errorf("Unexpected LocalQueuePodsReadyActiveWorkloads follower series (-want,+got):\n%s", diff)
+	}
+
+	// HA role transition clears follower series cleanly.
+	ClearGaugeMetricsForRole(roletracker.RoleFollower)
+	if diff := cmp.Diff([]metrics.MetricDataPoint{}, metrics.CollectFilteredGaugeVec(PodsReadyActiveWorkloads, map[string]string{"cluster_queue": string(cqName)}), cmpopts.EquateEmpty()); diff != "" {
+		t.Errorf("Unexpected PodsReadyActiveWorkloads series after clearing follower role (-want,+got):\n%s", diff)
+	}
+	if diff := cmp.Diff(
+		[]metrics.MetricDataPoint{},
+		metrics.CollectFilteredGaugeVec(LocalQueuePodsReadyActiveWorkloads, map[string]string{"name": string(lqRef.Name), "namespace": lqRef.Namespace}),
+		cmpopts.EquateEmpty(),
+	); diff != "" {
+		t.Errorf("Unexpected LocalQueuePodsReadyActiveWorkloads series after clearing follower role (-want,+got):\n%s", diff)
+	}
+
+	ReportPodsReadyActiveWorkloads(cqName, 3, cqVals, leaderTracker)
+	ReportLocalQueuePodsReadyActiveWorkloads(lqRef, 3, lqVals, leaderTracker)
+	wantCQLeader := []metrics.MetricDataPoint{{
+		Labels: map[string]string{
+			"cluster_queue":  string(cqName),
+			"replica_role":   roletracker.RoleLeader,
+			"custom_team":    "platform",
+			"custom_wl_type": "batch",
+		},
+		Value: 3,
+	}}
+	wantLQLeader := []metrics.MetricDataPoint{{
+		Labels: map[string]string{
+			"name":           string(lqRef.Name),
+			"namespace":      lqRef.Namespace,
+			"replica_role":   roletracker.RoleLeader,
+			"custom_lq_team": "ml",
+			"custom_wl_type": "batch",
+		},
+		Value: 3,
+	}}
+	if diff := cmp.Diff(wantCQLeader, metrics.CollectFilteredGaugeVec(PodsReadyActiveWorkloads, map[string]string{"cluster_queue": string(cqName)})); diff != "" {
+		t.Errorf("Unexpected PodsReadyActiveWorkloads leader series (-want,+got):\n%s", diff)
+	}
+	if diff := cmp.Diff(wantLQLeader, metrics.CollectFilteredGaugeVec(LocalQueuePodsReadyActiveWorkloads, map[string]string{"name": string(lqRef.Name), "namespace": lqRef.Namespace})); diff != "" {
+		t.Errorf("Unexpected LocalQueuePodsReadyActiveWorkloads leader series (-want,+got):\n%s", diff)
+	}
+
+	// Clearing LocalQueue series must not affect the ClusterQueue series.
+	ClearLocalQueuePodsReadyActiveWorkloadsSeries(lqRef)
+	if diff := cmp.Diff(
+		[]metrics.MetricDataPoint{},
+		metrics.CollectFilteredGaugeVec(LocalQueuePodsReadyActiveWorkloads, map[string]string{"name": string(lqRef.Name), "namespace": lqRef.Namespace}),
+		cmpopts.EquateEmpty(),
+	); diff != "" {
+		t.Errorf("Unexpected LocalQueuePodsReadyActiveWorkloads series after ClearLocalQueuePodsReadyActiveWorkloadsSeries (-want,+got):\n%s", diff)
+	}
+	if diff := cmp.Diff(wantCQLeader, metrics.CollectFilteredGaugeVec(PodsReadyActiveWorkloads, map[string]string{"cluster_queue": string(cqName)})); diff != "" {
+		t.Errorf("ClearLocalQueuePodsReadyActiveWorkloadsSeries affected ClusterQueue series (-want,+got):\n%s", diff)
+	}
+
+	ReportLocalQueuePodsReadyActiveWorkloads(lqRef, 1, lqVals, leaderTracker)
+	ClearLocalQueueCacheMetrics(lqRef)
+	if diff := cmp.Diff(
+		[]metrics.MetricDataPoint{},
+		metrics.CollectFilteredGaugeVec(LocalQueuePodsReadyActiveWorkloads, map[string]string{"name": string(lqRef.Name), "namespace": lqRef.Namespace}),
+		cmpopts.EquateEmpty(),
+	); diff != "" {
+		t.Errorf("Unexpected LocalQueuePodsReadyActiveWorkloads series after ClearLocalQueueCacheMetrics (-want,+got):\n%s", diff)
+	}
+	if diff := cmp.Diff(wantCQLeader, metrics.CollectFilteredGaugeVec(PodsReadyActiveWorkloads, map[string]string{"cluster_queue": string(cqName)})); diff != "" {
+		t.Errorf("ClearLocalQueueCacheMetrics affected ClusterQueue series (-want,+got):\n%s", diff)
+	}
+
+	// Clearing ClusterQueue series must not affect the LocalQueue series.
+	ReportLocalQueuePodsReadyActiveWorkloads(lqRef, 1, lqVals, leaderTracker)
+	wantLQLeaderOne := []metrics.MetricDataPoint{{
+		Labels: wantLQLeader[0].Labels,
+		Value:  1,
+	}}
+	ClearClusterQueuePodsReadyActiveWorkloadsSeries(cqName)
+	if diff := cmp.Diff([]metrics.MetricDataPoint{}, metrics.CollectFilteredGaugeVec(PodsReadyActiveWorkloads, map[string]string{"cluster_queue": string(cqName)}), cmpopts.EquateEmpty()); diff != "" {
+		t.Errorf("Unexpected PodsReadyActiveWorkloads series after ClearClusterQueuePodsReadyActiveWorkloadsSeries (-want,+got):\n%s", diff)
+	}
+	if diff := cmp.Diff(wantLQLeaderOne, metrics.CollectFilteredGaugeVec(LocalQueuePodsReadyActiveWorkloads, map[string]string{"name": string(lqRef.Name), "namespace": lqRef.Namespace})); diff != "" {
+		t.Errorf("ClearClusterQueuePodsReadyActiveWorkloadsSeries affected LocalQueue series (-want,+got):\n%s", diff)
+	}
+
+	ReportPodsReadyActiveWorkloads(cqName, 1, cqVals, leaderTracker)
+	ClearCacheMetrics(string(cqName))
+	if diff := cmp.Diff([]metrics.MetricDataPoint{}, metrics.CollectFilteredGaugeVec(PodsReadyActiveWorkloads, map[string]string{"cluster_queue": string(cqName)}), cmpopts.EquateEmpty()); diff != "" {
+		t.Errorf("Unexpected PodsReadyActiveWorkloads series after ClearCacheMetrics (-want,+got):\n%s", diff)
+	}
+	if diff := cmp.Diff(wantLQLeaderOne, metrics.CollectFilteredGaugeVec(LocalQueuePodsReadyActiveWorkloads, map[string]string{"name": string(lqRef.Name), "namespace": lqRef.Namespace})); diff != "" {
+		t.Errorf("ClearCacheMetrics affected LocalQueue series (-want,+got):\n%s", diff)
+	}
 }

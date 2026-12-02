@@ -45,6 +45,8 @@ type LocalQueueReference struct {
 
 type PreemptionTargetRecomputationResult string
 
+type TASNodeReplacementResult string
+
 const (
 	AdmissionResultSuccess      AdmissionResult = "success"
 	AdmissionResultInadmissible AdmissionResult = "inadmissible"
@@ -61,6 +63,22 @@ const (
 	// PreemptionTargetRecomputationResultSkipped is recorded when the
 	// recomputation does not resolve the overlap and the workload is skipped.
 	PreemptionTargetRecomputationResultSkipped PreemptionTargetRecomputationResult = "skipped"
+
+	// TASNodeReplacementResultReplaced is recorded when a scheduling cycle
+	// re-admits a workload and the new topology assignment no longer uses the
+	// unhealthy node that was next in line. When TASReplaceMultipleFailedNodes
+	// is enabled and every Pod in a PodSet group is on an unhealthy node, that
+	// cycle places the whole group again at once instead of replacing one node
+	// at a time; the counter increments once for that cycle rather than once
+	// per node.
+	TASNodeReplacementResultReplaced TASNodeReplacementResult = "replaced"
+	// TASNodeReplacementResultNoReplacement is recorded when fail-fast eviction
+	// completes because no replacement fit. A skipped eviction is not recorded.
+	TASNodeReplacementResultNoReplacement TASNodeReplacementResult = "no_replacement"
+	// TASNodeReplacementResultMultipleNodeFailures is recorded when the node
+	// controller finishes evicting a workload because another node failed while
+	// replacement was already in progress. A skipped eviction is not recorded.
+	TASNodeReplacementResultMultipleNodeFailures TASNodeReplacementResult = "multiple_node_failures"
 
 	// CQStatusPending means the ClusterQueue is accepted but not yet active,
 	// this can be because of:
@@ -79,6 +97,28 @@ const (
 
 var (
 	CQStatuses = []ClusterQueueStatus{CQStatusPending, CQStatusActive, CQStatusTerminating}
+
+	// Metrics tied to the Kueue process
+
+	// Unlike the metrics below, this one is built here rather than in InitMetricVectors:
+	// init() calls InitMetricVectors before the feature gates are parsed, so seeding it
+	// there would record the compile-time defaults instead of the running configuration.
+	// It is likewise not passed through trackGaugeVec, because feature gates describe the
+	// process, not a queue, so the values must survive a leader-election role change.
+	//
+	// +metricsdoc:group=health
+	// +metricsdoc:labels=name="the name of the Kueue feature gate",stage="one of `ALPHA`, `BETA`, `DEPRECATED`, or empty for a generally available gate"
+	featureEnabled = prometheus.NewGaugeVec(
+		prometheus.GaugeOpts{
+			Subsystem: constants.KueueName,
+			Name:      "feature_enabled",
+			Help: `Reports the enablement of each Kueue feature gate: 1 if enabled, 0 if disabled.
+The label 'stage' reports the maturity of the gate at the running version and can have the following values:
+- "ALPHA" and "BETA" mean the gate is at that stage and may still be changed or removed.
+- "DEPRECATED" means the gate is scheduled for removal.
+- "" (empty) means the gate is generally available.`,
+		}, []string{"name", "stage"},
+	)
 
 	// Metrics tied to the scheduler
 
@@ -109,6 +149,10 @@ var (
 	// +metricsdoc:group=clusterqueue
 	// +metricsdoc:labels=cluster_queue="the name of the ClusterQueue",result="one of `new_targets`, `deferred_fit`, or `skipped`",replica_role="one of `leader`, `follower`, or `standalone`"
 	PreemptionTargetRecomputationsTotal *prometheus.CounterVec
+
+	// +metricsdoc:group=clusterqueue
+	// +metricsdoc:labels=cluster_queue="the name of the ClusterQueue",result="one of `replaced`, `no_replacement`, or `multiple_node_failures`",replica_role="one of `leader`, `follower`, or `standalone`"
+	TASNodeReplacementsTotal *prometheus.CounterVec
 
 	// Metrics tied to the queue system.
 
@@ -241,6 +285,10 @@ var (
 	PreemptedWorkloadsTotal *prometheus.CounterVec
 
 	// +metricsdoc:group=clusterqueue
+	// +metricsdoc:labels=preempting_cluster_queue="the ClusterQueue executing preemption",reason="eviction or preemption reason",replica_role="one of `leader`, `follower`, or `standalone`"
+	PartiallyPreemptedWorkloadsTotal *prometheus.CounterVec
+
+	// +metricsdoc:group=clusterqueue
 	// +metricsdoc:labels=cluster_queue="the evicted workload's ClusterQueue from status.admission on the workload before quota was released (only present when the metric records a sample)",reason="eviction or preemption reason (same values as evicted_workloads_total)",replica_role="one of `leader`, `follower`, or `standalone`"
 	WorkloadEvictionLatencySeconds *prometheus.HistogramVec
 
@@ -275,6 +323,14 @@ var (
 	// +metricsdoc:group=localqueue
 	// +metricsdoc:labels=name="the name of the LocalQueue",namespace="the namespace of the LocalQueue",replica_role="one of `leader`, `follower`, or `standalone`"
 	LocalQueueAdmittedActiveWorkloads *prometheus.GaugeVec
+
+	// +metricsdoc:group=clusterqueue
+	// +metricsdoc:labels=cluster_queue="the name of the ClusterQueue",replica_role="one of `leader`, `follower`, or `standalone`"
+	PodsReadyActiveWorkloads *prometheus.GaugeVec
+
+	// +metricsdoc:group=localqueue
+	// +metricsdoc:labels=name="the name of the LocalQueue",namespace="the namespace of the LocalQueue",replica_role="one of `leader`, `follower`, or `standalone`"
+	LocalQueuePodsReadyActiveWorkloads *prometheus.GaugeVec
 
 	// +metricsdoc:group=clusterqueue
 	// +metricsdoc:labels=cluster_queue="the name of the ClusterQueue",status="one of `pending`, `active`, or `terminated`",replica_role="one of `leader`, `follower`, or `standalone`"
@@ -355,11 +411,11 @@ var (
 	CohortSubtreeAdmittedActiveWorkloads *prometheus.GaugeVec
 
 	// +metricsdoc:group=cohort
-	// +metricsdoc:labels=cohort="the name of the Cohort",parent_cohort="the direct parent Cohort name, empty if this Cohort has no parent",root_cohort="the root Cohort name in the hierarchy",dynamic_quota_orchestrator="name of the dynamic quota orchestrator, empty if none",replica_role="one of `leader`, `follower`, or `standalone`"
+	// +metricsdoc:labels=cohort="the name of the Cohort",parent_cohort="the direct parent Cohort name, empty if this Cohort has no parent",root_cohort="the root Cohort name in the hierarchy",dynamic_quota_orchestrator="name of the dynamic quota orchestrator, empty if none or if its effective quota is not active",replica_role="one of `leader`, `follower`, or `standalone`"
 	CohortInfo *prometheus.GaugeVec
 
 	// +metricsdoc:group=clusterqueue
-	// +metricsdoc:labels=cluster_queue="the name of the ClusterQueue",parent_cohort="the direct parent Cohort name, empty if this ClusterQueue has no Cohort",root_cohort="the root Cohort name in the hierarchy, empty if this ClusterQueue has no Cohort",dynamic_quota_orchestrator="name of the dynamic quota orchestrator, empty if none",replica_role="one of `leader`, `follower`, or `standalone`"
+	// +metricsdoc:labels=cluster_queue="the name of the ClusterQueue",parent_cohort="the direct parent Cohort name, empty if this ClusterQueue has no Cohort",root_cohort="the root Cohort name in the hierarchy, empty if this ClusterQueue has no Cohort",dynamic_quota_orchestrator="name of the dynamic quota orchestrator, empty if none or if its effective quota is not active",replica_role="one of `leader`, `follower`, or `standalone`"
 	ClusterQueueInfo *prometheus.GaugeVec
 )
 
@@ -459,6 +515,19 @@ The label 'result' can have the following values:
 - 'new_targets' means the recomputation resolved the overlap by selecting non-overlapping targets.
 - 'deferred_fit' means the workload will fit only after earlier preemptions in the cycle complete.
 - 'skipped' means recomputation produced neither a deferred fit nor a fit with non-overlapping targets, including cases where overlap is removed but the workload still fails the fit check.
+Globally configured custom ClusterQueue labels are also appended to the base labels.`,
+		}, append([]string{"cluster_queue", "result", "replica_role"}, clusterQueueMetricsLabels...),
+	)
+
+	TASNodeReplacementsTotal = prometheus.NewCounterVec(
+		prometheus.CounterOpts{
+			Subsystem: constants.KueueName,
+			Name:      "tas_node_replacements_total",
+			Help: `The total number of TAS failed node replacement outcomes, per ClusterQueue.
+The label 'result' can have the following values:
+- 'replaced' means a scheduling cycle re-admitted the workload and the new topology assignment no longer uses the unhealthy node that was next in line. When TASReplaceMultipleFailedNodes is enabled and every Pod in a PodSet group is on an unhealthy node, that cycle places the whole group again at once instead of replacing one node at a time; the counter increments once for that cycle rather than once per node.
+- 'no_replacement' means fail-fast eviction completed because no replacement node fit. The counter is not incremented when that eviction writes nothing, or when TASFailedNodeReplacementFailFast is disabled.
+- 'multiple_node_failures' means the node controller evicted the workload because another node failed while replacement was already in progress. A skipped eviction is not counted.
 Globally configured custom ClusterQueue labels are also appended to the base labels.`,
 		}, append([]string{"cluster_queue", "result", "replica_role"}, clusterQueueMetricsLabels...),
 	)
@@ -843,6 +912,14 @@ The label 'reason' can have the following values:
 		}, append([]string{"preempting_cluster_queue", "reason", "replica_role"}, clusterQueueMetricsLabels...),
 	)
 
+	PartiallyPreemptedWorkloadsTotal = prometheus.NewCounterVec(
+		prometheus.CounterOpts{
+			Subsystem: constants.KueueName,
+			Name:      "partially_preempted_workloads_total",
+			Help:      "The number of partial preemption requests per preempting ClusterQueue and reason. Counted only when a target is newly set or lowered.",
+		}, append([]string{"preempting_cluster_queue", "reason", "replica_role"}, clusterQueueMetricsLabels...),
+	)
+
 	WorkloadEvictionLatencySeconds = prometheus.NewHistogramVec(
 		prometheus.HistogramOpts{
 			Subsystem: constants.KueueName,
@@ -898,6 +975,24 @@ The label 'reason' can have the following values:
 		}, append([]string{"name", "namespace", "replica_role"}, cl.LabelNames(configapi.SourceKindLocalQueue, configapi.SourceKindWorkload)...),
 	)
 	trackGaugeVec(LocalQueueAdmittedActiveWorkloads, gaugeCleanupScopeLocalQueueCache)
+
+	PodsReadyActiveWorkloads = prometheus.NewGaugeVec(
+		prometheus.GaugeOpts{
+			Subsystem: constants.KueueName,
+			Name:      "pods_ready_active_workloads",
+			Help:      "The number of admitted Workloads that are active and have the PodsReady condition set to True, per 'cluster_queue'. Kueue does not update the PodsReady condition when the DisableWaitForPodsReady feature gate is enabled.",
+		}, append([]string{"cluster_queue", "replica_role"}, cl.LabelNames(configapi.SourceKindClusterQueue, configapi.SourceKindWorkload)...),
+	)
+	trackGaugeVec(PodsReadyActiveWorkloads, gaugeCleanupScopeClusterQueueCache)
+
+	LocalQueuePodsReadyActiveWorkloads = prometheus.NewGaugeVec(
+		prometheus.GaugeOpts{
+			Subsystem: constants.KueueName,
+			Name:      "local_queue_pods_ready_active_workloads",
+			Help:      "The number of admitted Workloads that are active and have the PodsReady condition set to True, per 'localQueue'. Kueue does not update the PodsReady condition when the DisableWaitForPodsReady feature gate is enabled.",
+		}, append([]string{"name", "namespace", "replica_role"}, cl.LabelNames(configapi.SourceKindLocalQueue, configapi.SourceKindWorkload)...),
+	)
+	trackGaugeVec(LocalQueuePodsReadyActiveWorkloads, gaugeCleanupScopeLocalQueueCache)
 
 	ClusterQueueByStatus = prometheus.NewGaugeVec(
 		prometheus.GaugeOpts{
@@ -1323,6 +1418,11 @@ func ReportPreemption(preemptingCqName kueue.ClusterQueueReference, preemptingRe
 	PreemptedWorkloadsTotal.WithLabelValues(labels...).Inc()
 }
 
+func ReportPartialPreemption(preemptingCqName kueue.ClusterQueueReference, preemptingReason string, customLabelValues []string, tracker *roletracker.RoleTracker) {
+	labels := append([]string{string(preemptingCqName), preemptingReason, roletracker.GetRole(tracker)}, customLabelValues...)
+	PartiallyPreemptedWorkloadsTotal.WithLabelValues(labels...).Inc()
+}
+
 func LQRefFromWorkload(wl *kueue.Workload) LocalQueueReference {
 	return LocalQueueReference{
 		Name:      wl.Spec.QueueName,
@@ -1364,7 +1464,9 @@ func ClearClusterQueueMetrics(cq kueue.ClusterQueueReference) {
 	EvictedWorkloadsTotal.DeletePartialMatch(prometheus.Labels{"cluster_queue": cqName})
 	EvictedWorkloadsOnceTotal.DeletePartialMatch(prometheus.Labels{"cluster_queue": cqName})
 	PreemptedWorkloadsTotal.DeletePartialMatch(prometheus.Labels{"preempting_cluster_queue": cqName})
+	PartiallyPreemptedWorkloadsTotal.DeletePartialMatch(prometheus.Labels{"preempting_cluster_queue": cqName})
 	PreemptionTargetRecomputationsTotal.DeletePartialMatch(prometheus.Labels{"cluster_queue": cqName})
+	TASNodeReplacementsTotal.DeletePartialMatch(prometheus.Labels{"cluster_queue": cqName})
 	ReplacedWorkloadSlicesTotal.DeletePartialMatch(prometheus.Labels{"cluster_queue": cqName})
 	// Histogram vec, not cleared by gauge cleanup above.
 	WorkloadEvictionLatencySeconds.DeletePartialMatch(prometheus.Labels{"cluster_queue": cqName})
@@ -1605,6 +1707,13 @@ func ClearCohortSubtreeAdmittedActiveWorkloads(cohort kueue.CohortReference) {
 	CohortSubtreeAdmittedActiveWorkloads.DeletePartialMatch(prometheus.Labels{"cohort": string(cohort)})
 }
 
+// DeleteCohortSubtreeAdmittedActiveWorkloads removes the cohort subtree
+// admitted-active series for the given custom-label values.
+func DeleteCohortSubtreeAdmittedActiveWorkloads(cohort kueue.CohortReference, customLabelValues []string, tracker *roletracker.RoleTracker) {
+	labels := append([]string{string(cohort), roletracker.GetRole(tracker)}, customLabelValues...)
+	CohortSubtreeAdmittedActiveWorkloads.DeleteLabelValues(labels...)
+}
+
 func ReportAdmittedActiveWorkloads(cqName kueue.ClusterQueueReference, incr int, customLabelValues []string, tracker *roletracker.RoleTracker) {
 	labels := append([]string{string(cqName), roletracker.GetRole(tracker)}, customLabelValues...)
 	AdmittedActiveWorkloads.WithLabelValues(labels...).Add(float64(incr))
@@ -1620,6 +1729,11 @@ func ReportLocalQueueAdmittedActiveWorkloads(lq LocalQueueReference, incr int, c
 	LocalQueueAdmittedActiveWorkloads.WithLabelValues(labels...).Add(float64(incr))
 }
 
+// ClearClusterQueueAdmittedActiveWorkloadsSeries removes all admitted active workload series for cqName.
+func ClearClusterQueueAdmittedActiveWorkloadsSeries(cqName kueue.ClusterQueueReference) {
+	AdmittedActiveWorkloads.DeletePartialMatch(prometheus.Labels{"cluster_queue": string(cqName)})
+}
+
 // ClearLocalQueueAdmittedActiveWorkloadsSeries removes all admitted active workload series for lq.
 func ClearLocalQueueAdmittedActiveWorkloadsSeries(lq LocalQueueReference) {
 	LocalQueueAdmittedActiveWorkloads.DeletePartialMatch(prometheus.Labels{
@@ -1631,6 +1745,29 @@ func ClearLocalQueueAdmittedActiveWorkloadsSeries(lq LocalQueueReference) {
 func ReportLocalQueueReservingActiveWorkloads(lq LocalQueueReference, count int, customLabelValues []string, tracker *roletracker.RoleTracker) {
 	labels := append([]string{string(lq.Name), lq.Namespace, roletracker.GetRole(tracker)}, customLabelValues...)
 	LocalQueueReservingActiveWorkloads.WithLabelValues(labels...).Set(float64(count))
+}
+
+func ReportPodsReadyActiveWorkloads(cqName kueue.ClusterQueueReference, incr int, customLabelValues []string, tracker *roletracker.RoleTracker) {
+	labels := append([]string{string(cqName), roletracker.GetRole(tracker)}, customLabelValues...)
+	PodsReadyActiveWorkloads.WithLabelValues(labels...).Add(float64(incr))
+}
+
+func ReportLocalQueuePodsReadyActiveWorkloads(lq LocalQueueReference, incr int, customLabelValues []string, tracker *roletracker.RoleTracker) {
+	labels := append([]string{string(lq.Name), lq.Namespace, roletracker.GetRole(tracker)}, customLabelValues...)
+	LocalQueuePodsReadyActiveWorkloads.WithLabelValues(labels...).Add(float64(incr))
+}
+
+// ClearClusterQueuePodsReadyActiveWorkloadsSeries removes all pods-ready active workload series for cqName.
+func ClearClusterQueuePodsReadyActiveWorkloadsSeries(cqName kueue.ClusterQueueReference) {
+	PodsReadyActiveWorkloads.DeletePartialMatch(prometheus.Labels{"cluster_queue": string(cqName)})
+}
+
+// ClearLocalQueuePodsReadyActiveWorkloadsSeries removes all pods-ready active workload series for lq.
+func ClearLocalQueuePodsReadyActiveWorkloadsSeries(lq LocalQueueReference) {
+	LocalQueuePodsReadyActiveWorkloads.DeletePartialMatch(prometheus.Labels{
+		"name":      string(lq.Name),
+		"namespace": lq.Namespace,
+	})
 }
 
 func ReportPodsReadyToEvictedTimeSeconds(cqName kueue.ClusterQueueReference, reason, underlyingCause string, waitTime time.Duration, customLabelValues []string, tracker *roletracker.RoleTracker) {
@@ -1650,6 +1787,14 @@ func ReportAdmissionCyclePreemptionSkips(cqName kueue.ClusterQueueReference, cou
 func ReportPreemptionTargetRecomputation(cqName kueue.ClusterQueueReference, result PreemptionTargetRecomputationResult, customLabelValues []string, tracker *roletracker.RoleTracker) {
 	labels := append([]string{string(cqName), string(result), roletracker.GetRole(tracker)}, customLabelValues...)
 	PreemptionTargetRecomputationsTotal.WithLabelValues(labels...).Inc()
+}
+
+// ReportTASNodeReplacement increments the counter for a TAS failed node
+// replacement outcome. The result must be one of TASNodeReplacementResultReplaced,
+// TASNodeReplacementResultNoReplacement, or TASNodeReplacementResultMultipleNodeFailures.
+func ReportTASNodeReplacement(cqName kueue.ClusterQueueReference, result TASNodeReplacementResult, customLabelValues []string, tracker *roletracker.RoleTracker) {
+	labels := append([]string{string(cqName), string(result), roletracker.GetRole(tracker)}, customLabelValues...)
+	TASNodeReplacementsTotal.WithLabelValues(labels...).Inc()
 }
 
 func clearScopedGaugeMetrics(scope gaugeCleanupScope, lbls prometheus.Labels) {
@@ -1720,6 +1865,7 @@ func ClearClusterQueueResourceReservations(cqName, flavor, resource string) {
 func Register() {
 	metrics.Registry.MustRegister(
 		buildInfo,
+		featureEnabled,
 		AdmissionAttemptsTotal,
 		admissionAttemptDuration,
 		MultiKueueWorkloadsDispatchedTotal,
@@ -1727,6 +1873,7 @@ func Register() {
 		MultiKueueWorkloadsEvictedTotal,
 		AdmissionCyclePreemptionSkips,
 		PreemptionTargetRecomputationsTotal,
+		TASNodeReplacementsTotal,
 		PendingWorkloads,
 		PendingSchedulingHashes,
 		FinishedWorkloads,
@@ -1744,9 +1891,11 @@ func Register() {
 		ReplacedWorkloadSlicesTotal,
 		EvictedWorkloadsOnceTotal,
 		PreemptedWorkloadsTotal,
+		PartiallyPreemptedWorkloadsTotal,
 		WorkloadEvictionLatencySeconds,
 		ReservingActiveWorkloads,
 		AdmittedActiveWorkloads,
+		PodsReadyActiveWorkloads,
 		ClusterQueueByStatus,
 		ClusterQueueResourceReservations,
 		ClusterQueueResourcePending,
@@ -1770,6 +1919,24 @@ func Register() {
 	if features.Enabled(features.LocalQueueMetrics) {
 		RegisterLQMetrics()
 	}
+
+	// Feature gates are finalized only after the --feature-gates flag and the
+	// configuration file are merged, which happens long after this package is
+	// initialized, so the gauge is seeded here rather than at declaration.
+	reportFeatureGates()
+}
+
+// reportFeatureGates records a snapshot of Kueue's feature gates. Gates are immutable
+// once the process has started, so there is nothing to refresh afterwards.
+func reportFeatureGates() {
+	featureEnabled.Reset()
+	for f, spec := range features.KueueFeatureGates() {
+		value := 0.0
+		if features.Enabled(f) {
+			value = 1.0
+		}
+		featureEnabled.WithLabelValues(string(f), string(spec.PreRelease)).Set(value)
+	}
 }
 
 func RegisterLQMetrics() {
@@ -1788,6 +1955,7 @@ func RegisterLQMetrics() {
 		LocalQueueWorkloadRecoveryWaitTime,
 		LocalQueueReservingActiveWorkloads,
 		LocalQueueAdmittedActiveWorkloads,
+		LocalQueuePodsReadyActiveWorkloads,
 		LocalQueueByStatus,
 		LocalQueueResourceReservations,
 		LocalQueueResourceUsage,

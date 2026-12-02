@@ -28,7 +28,7 @@ import (
 	utiltesting "sigs.k8s.io/kueue/pkg/util/testing"
 )
 
-// countingSink is a logr.LogSink that counts only the "skip accounting for TAS
+// countingSink is a logr.LogSink that counts only the "Skip accounting for TAS
 // usage in domain" lines emitted at or below enabledV, so a benchmark can
 // measure skip-log volume without a logging backend. Other V(3) records (e.g.
 // "Constructing TAS snapshot") are ignored.
@@ -40,7 +40,7 @@ type countingSink struct {
 func (s *countingSink) Init(logr.RuntimeInfo)  {}
 func (s *countingSink) Enabled(level int) bool { return level <= s.enabledV }
 func (s *countingSink) Info(_ int, msg string, _ ...any) {
-	if msg == "skip accounting for TAS usage in domain" {
+	if msg == "Skip accounting for TAS usage in domain" {
 		s.lines++
 	}
 }
@@ -56,12 +56,13 @@ func BenchmarkTASFlavorSnapshotOverlappingUsage(b *testing.B) {
 	levels := []string{benchBlockLabel, benchRackLabel, benchHostLabel}
 	usage := resources.NewRequestsFromMap(map[corev1.ResourceName]int64{corev1.ResourceCPU: 1000})
 
-	for _, tc := range []struct{ held, flavors int }{
-		{held: 100, flavors: 10},
-		{held: 250, flavors: 10},
-	} {
+	cases := map[string]struct{ held, flavors int }{
+		"held=100/flavors=10": {held: 100, flavors: 10},
+		"held=250/flavors=10": {held: 250, flavors: 10},
+	}
+	for name, tc := range cases {
 		for _, v := range []int{2, 3} {
-			b.Run(fmt.Sprintf("held=%d/flavors=%d/v%d", tc.held, tc.flavors, v), func(b *testing.B) {
+			b.Run(fmt.Sprintf("%s/v%d", name, v), func(b *testing.B) {
 				nodes := buildBenchNodes(benchTopology{nodes: tc.held, nodesPerRack: 16, racksPerBlock: 16})
 				tasCache := NewTASCache(nil, resources.NewResourceFormatter())
 				for i := range nodes {
@@ -74,7 +75,7 @@ func BenchmarkTASFlavorSnapshotOverlappingUsage(b *testing.B) {
 
 				// Held domains come from the flavor's own leaves; the rest are foreign.
 				_, log := utiltesting.ContextWithLog(b)
-				held, err := flavorCache.snapshot(b.Context(), log, nil, nil)
+				held, err := flavorCache.snapshot(b.Context(), log, nil)
 				if err != nil {
 					b.Fatalf("initial TASFlavorSnapshot creation failed: %v", err)
 				}
@@ -91,7 +92,7 @@ func BenchmarkTASFlavorSnapshotOverlappingUsage(b *testing.B) {
 				b.ReportAllocs()
 				iters := 0
 				for b.Loop() {
-					if _, err := flavorCache.snapshot(b.Context(), log, nil, merged); err != nil {
+					if _, err := flavorCache.snapshot(b.Context(), log, merged); err != nil {
 						b.Fatalf("TASFlavorSnapshot creation failed: %v", err)
 					}
 					iters++

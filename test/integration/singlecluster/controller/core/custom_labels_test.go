@@ -23,6 +23,7 @@ import (
 	"github.com/onsi/gomega"
 	"github.com/prometheus/client_golang/prometheus"
 	corev1 "k8s.io/api/core/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/component-base/metrics/testutil"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
@@ -45,20 +46,24 @@ var _ = ginkgo.Describe("CustomMetricLabels", ginkgo.Label("controller:clusterqu
 		ns            *corev1.Namespace
 	)
 
+	startManager := func(controllersCfg *config.Configuration, opts ...managerSetupOption) {
+		ginkgo.GinkgoHelper()
+		ginkgo.DeferCleanup(func() { metrics.InitMetricVectors(nil) })
+		fwk.StartManagerForSpec(ctx, cfg, managerAndControllerSetup(controllersCfg, opts...))
+	}
+
 	ginkgo.When("CustomMetricLabels and LocalQueueMetrics are enabled", func() {
 		var (
 			cq *kueue.ClusterQueue
 		)
 
 		ginkgo.BeforeEach(func() {
-			features.SetFeatureGateDuringTest(ginkgo.GinkgoTB(), features.CustomMetricLabels, true)
-			features.SetFeatureGateDuringTest(ginkgo.GinkgoTB(), features.LocalQueueMetrics, true)
 			controllersCfg := &config.Configuration{}
 			controllersCfg.Metrics.CustomLabels = []config.ControllerMetricsCustomLabel{
 				utiltestingapi.MakeCustomLabel("team_cq").SourceLabelKey("team").SourceKind(config.SourceKindClusterQueue).Obj(),
 				utiltestingapi.MakeCustomLabel("team_lq").SourceLabelKey("team").SourceKind(config.SourceKindLocalQueue).Obj(),
 			}
-			fwk.StartManager(ctx, cfg, managerAndControllerSetup(controllersCfg))
+			startManager(controllersCfg)
 			defaultFlavor = utiltestingapi.MakeResourceFlavor("default").Obj()
 			behavioral.MustCreate(ctx, k8sClient, defaultFlavor)
 			ns = behavioral.CreateNamespaceFromPrefixWithLog(ctx, k8sClient, "custom-labels-")
@@ -69,8 +74,6 @@ var _ = ginkgo.Describe("CustomMetricLabels", ginkgo.Label("controller:clusterqu
 			behavioral.ExpectObjectToBeDeleted(ctx, k8sClient, cq, true)
 			gomega.Expect(behavioral.DeleteNamespace(ctx, k8sClient, ns)).To(gomega.Succeed())
 			behavioral.ExpectObjectToBeDeleted(ctx, k8sClient, defaultFlavor, true)
-			fwk.StopManager(ctx)
-			metrics.InitMetricVectors(nil)
 		})
 
 		ginkgo.It("should include custom label values from CQ and LQ labels in metrics", func() {
@@ -195,13 +198,11 @@ var _ = ginkgo.Describe("CustomMetricLabels", ginkgo.Label("controller:clusterqu
 		)
 
 		ginkgo.BeforeEach(func() {
-			features.SetFeatureGateDuringTest(ginkgo.GinkgoTB(), features.CustomMetricLabels, true)
-			features.SetFeatureGateDuringTest(ginkgo.GinkgoTB(), features.LocalQueueMetrics, true)
 			controllersCfg := &config.Configuration{}
 			controllersCfg.Metrics.CustomLabels = []config.ControllerMetricsCustomLabel{
 				utiltestingapi.MakeCustomLabel("cost_center").SourceLabelKey("billing/cost-center").SourceKind(config.SourceKindClusterQueue).Obj(),
 			}
-			fwk.StartManager(ctx, cfg, managerAndControllerSetup(controllersCfg))
+			startManager(controllersCfg)
 			defaultFlavor = utiltestingapi.MakeResourceFlavor("default").Obj()
 			behavioral.MustCreate(ctx, k8sClient, defaultFlavor)
 			ns = behavioral.CreateNamespaceFromPrefixWithLog(ctx, k8sClient, "custom-labels-srclabel-")
@@ -212,8 +213,6 @@ var _ = ginkgo.Describe("CustomMetricLabels", ginkgo.Label("controller:clusterqu
 			behavioral.ExpectObjectToBeDeleted(ctx, k8sClient, cq, true)
 			gomega.Expect(behavioral.DeleteNamespace(ctx, k8sClient, ns)).To(gomega.Succeed())
 			behavioral.ExpectObjectToBeDeleted(ctx, k8sClient, defaultFlavor, true)
-			fwk.StopManager(ctx)
-			metrics.InitMetricVectors(nil)
 		})
 
 		ginkgo.It("should read from sourceLabelKey", func() {
@@ -245,13 +244,11 @@ var _ = ginkgo.Describe("CustomMetricLabels", ginkgo.Label("controller:clusterqu
 		)
 
 		ginkgo.BeforeEach(func() {
-			features.SetFeatureGateDuringTest(ginkgo.GinkgoTB(), features.CustomMetricLabels, true)
-			features.SetFeatureGateDuringTest(ginkgo.GinkgoTB(), features.LocalQueueMetrics, true)
 			controllersCfg := &config.Configuration{}
 			controllersCfg.Metrics.CustomLabels = []config.ControllerMetricsCustomLabel{
 				utiltestingapi.MakeCustomLabel("budget").SourceAnnotationKey("billing.co/budget").SourceKind(config.SourceKindClusterQueue).Obj(),
 			}
-			fwk.StartManager(ctx, cfg, managerAndControllerSetup(controllersCfg))
+			startManager(controllersCfg)
 			defaultFlavor = utiltestingapi.MakeResourceFlavor("default").Obj()
 			behavioral.MustCreate(ctx, k8sClient, defaultFlavor)
 			ns = behavioral.CreateNamespaceFromPrefixWithLog(ctx, k8sClient, "custom-labels-srcannot-")
@@ -262,8 +259,6 @@ var _ = ginkgo.Describe("CustomMetricLabels", ginkgo.Label("controller:clusterqu
 			behavioral.ExpectObjectToBeDeleted(ctx, k8sClient, cq, true)
 			gomega.Expect(behavioral.DeleteNamespace(ctx, k8sClient, ns)).To(gomega.Succeed())
 			behavioral.ExpectObjectToBeDeleted(ctx, k8sClient, defaultFlavor, true)
-			fwk.StopManager(ctx)
-			metrics.InitMetricVectors(nil)
 		})
 
 		ginkgo.It("should read from sourceAnnotationKey", func() {
@@ -295,14 +290,13 @@ var _ = ginkgo.Describe("CustomMetricLabels", ginkgo.Label("controller:clusterqu
 		)
 
 		ginkgo.BeforeEach(func() {
-			features.SetFeatureGateDuringTest(ginkgo.GinkgoTB(), features.CustomMetricLabels, true)
 			features.SetFeatureGateDuringTest(ginkgo.GinkgoTB(), features.LocalQueueMetrics, false)
 			controllersCfg := &config.Configuration{}
 			controllersCfg.Metrics.CustomLabels = []config.ControllerMetricsCustomLabel{
 				utiltestingapi.MakeCustomLabel("team_cq").SourceLabelKey("team").SourceKind(config.SourceKindClusterQueue).Obj(),
 				utiltestingapi.MakeCustomLabel("team_lq").SourceLabelKey("team").SourceKind(config.SourceKindLocalQueue).Obj(),
 			}
-			fwk.StartManager(ctx, cfg, managerAndControllerSetup(controllersCfg))
+			startManager(controllersCfg)
 			defaultFlavor = utiltestingapi.MakeResourceFlavor("default").Obj()
 			behavioral.MustCreate(ctx, k8sClient, defaultFlavor)
 			ns = behavioral.CreateNamespaceFromPrefixWithLog(ctx, k8sClient, "custom-labels-nolq-")
@@ -313,8 +307,6 @@ var _ = ginkgo.Describe("CustomMetricLabels", ginkgo.Label("controller:clusterqu
 			behavioral.ExpectObjectToBeDeleted(ctx, k8sClient, cq, true)
 			gomega.Expect(behavioral.DeleteNamespace(ctx, k8sClient, ns)).To(gomega.Succeed())
 			behavioral.ExpectObjectToBeDeleted(ctx, k8sClient, defaultFlavor, true)
-			fwk.StopManager(ctx)
-			metrics.InitMetricVectors(nil)
 		})
 
 		ginkgo.It("should not add custom labels to LQ metrics when LocalQueueMetrics is disabled", func() {
@@ -347,6 +339,49 @@ var _ = ginkgo.Describe("CustomMetricLabels", ginkgo.Label("controller:clusterqu
 				g.Expect(v).To(gomega.Equal(float64(0)))
 			}, behavioral.ConsistentDuration, behavioral.ShortInterval).Should(gomega.Succeed())
 		})
+
+		ginkgo.It("should report CQ PodsReadyActiveWorkloads with custom labels without emitting LQ series when LocalQueueMetrics is disabled", func() {
+			cq = utiltestingapi.MakeClusterQueue("cq-nolq-pods-ready").
+				Label("team", "platform").
+				ResourceGroup(
+					*utiltestingapi.MakeFlavorQuotas(defaultFlavor.Name).
+						Resource(corev1.ResourceCPU, "5").
+						Obj(),
+				).Obj()
+			behavioral.CreateClusterQueuesAndWaitForActive(ctx, k8sClient, cq)
+
+			lq := utiltestingapi.MakeLocalQueue("lq-nolq-pods-ready", ns.Name).
+				Label("team", "lq-team").
+				ClusterQueue(cq.Name).Obj()
+			behavioral.CreateLocalQueuesAndWaitForActive(ctx, k8sClient, lq)
+
+			wl := utiltestingapi.MakeWorkload("wl-nolq-pods-ready", ns.Name).
+				Queue(kueue.LocalQueueName(lq.Name)).
+				Request(corev1.ResourceCPU, "1").Obj()
+			behavioral.MustCreate(ctx, k8sClient, wl)
+
+			cqRef := kueue.ClusterQueueReference(cq.Name)
+			admission := utiltestingapi.MakeAdmission(cqRef).
+				PodSets(utiltestingapi.MakePodSetAssignment(kueue.DefaultPodSetName).
+					Assignment(corev1.ResourceCPU, kueue.ResourceFlavorReference(defaultFlavor.Name), "1").
+					Obj()).
+				Obj()
+			wlKey := client.ObjectKeyFromObject(wl)
+			integration.SetQuotaReservation(ctx, k8sClient, wlKey, admission)
+			behavioral.ExpectWorkloadsToBeAdmitted(ctx, k8sClient, wl)
+			integration.SetPodsReadyCondition(ctx, k8sClient, wlKey, metav1.ConditionTrue)
+
+			ginkgo.By("verifying CQ PodsReadyActiveWorkloads metric has custom labels")
+			behavioral.ExpectPodsReadyActiveWorkloadsGaugeMetric(cqRef, 1, "platform")
+
+			ginkgo.By("verifying LQ PodsReadyActiveWorkloads metric is not emitted")
+			gomega.Consistently(func(g gomega.Gomega) {
+				g.Expect(testingmetrics.CollectFilteredGaugeVec(metrics.LocalQueuePodsReadyActiveWorkloads, map[string]string{
+					"name":      lq.Name,
+					"namespace": ns.Name,
+				})).To(gomega.BeEmpty())
+			}, behavioral.ConsistentDuration, behavioral.ShortInterval).Should(gomega.Succeed())
+		})
 	})
 
 	ginkgo.When("CustomMetricLabels disabled", func() {
@@ -356,7 +391,7 @@ var _ = ginkgo.Describe("CustomMetricLabels", ginkgo.Label("controller:clusterqu
 
 		ginkgo.BeforeEach(func() {
 			features.SetFeatureGateDuringTest(ginkgo.GinkgoTB(), features.CustomMetricLabels, false)
-			fwk.StartManager(ctx, cfg, managerAndControllerSetup(nil))
+			fwk.StartManagerForSpec(ctx, cfg, managerAndControllerSetup(nil))
 			defaultFlavor = utiltestingapi.MakeResourceFlavor("default").Obj()
 			behavioral.MustCreate(ctx, k8sClient, defaultFlavor)
 			ns = behavioral.CreateNamespaceFromPrefixWithLog(ctx, k8sClient, "custom-labels-disabled-")
@@ -367,7 +402,6 @@ var _ = ginkgo.Describe("CustomMetricLabels", ginkgo.Label("controller:clusterqu
 			behavioral.ExpectObjectToBeDeleted(ctx, k8sClient, cq, true)
 			gomega.Expect(behavioral.DeleteNamespace(ctx, k8sClient, ns)).To(gomega.Succeed())
 			behavioral.ExpectObjectToBeDeleted(ctx, k8sClient, defaultFlavor, true)
-			fwk.StopManager(ctx)
 		})
 
 		ginkgo.It("should not include custom label dimensions in CQ metrics", func() {
@@ -403,14 +437,12 @@ var _ = ginkgo.Describe("CustomMetricLabels", ginkgo.Label("controller:clusterqu
 		)
 
 		ginkgo.BeforeEach(func() {
-			features.SetFeatureGateDuringTest(ginkgo.GinkgoTB(), features.CustomMetricLabels, true)
-			features.SetFeatureGateDuringTest(ginkgo.GinkgoTB(), features.LocalQueueMetrics, true)
 			controllersCfg := &config.Configuration{}
 			controllersCfg.Metrics.CustomLabels = []config.ControllerMetricsCustomLabel{
 				utiltestingapi.MakeCustomLabel("team_cq").SourceLabelKey("team").SourceKind(config.SourceKindClusterQueue).Obj(),
 				utiltestingapi.MakeCustomLabel("team_lq").SourceLabelKey("team").SourceKind(config.SourceKindLocalQueue).Obj(),
 			}
-			fwk.StartManager(ctx, cfg, managerAndControllerSetup(controllersCfg, runScheduler))
+			startManager(controllersCfg, runScheduler)
 			defaultFlavor = utiltestingapi.MakeResourceFlavor("default").Obj()
 			behavioral.MustCreate(ctx, k8sClient, defaultFlavor)
 			ns = behavioral.CreateNamespaceFromPrefixWithLog(ctx, k8sClient, "custom-labels-config-")
@@ -421,8 +453,6 @@ var _ = ginkgo.Describe("CustomMetricLabels", ginkgo.Label("controller:clusterqu
 			behavioral.ExpectObjectToBeDeleted(ctx, k8sClient, cq, true)
 			gomega.Expect(behavioral.DeleteNamespace(ctx, k8sClient, ns)).To(gomega.Succeed())
 			behavioral.ExpectObjectToBeDeleted(ctx, k8sClient, defaultFlavor, true)
-			fwk.StopManager(ctx)
-			metrics.InitMetricVectors(nil)
 		})
 
 		ginkgo.It("should include custom labels end-to-end from Configuration", func() {
@@ -468,16 +498,11 @@ var _ = ginkgo.Describe("CustomMetricLabels", ginkgo.Label("controller:clusterqu
 			lqAlpha      map[string]string
 		)
 
-		ginkgo.BeforeEach(func() {
-			features.SetFeatureGateDuringTest(ginkgo.GinkgoTB(), features.CustomMetricLabels, true)
-			features.SetFeatureGateDuringTest(ginkgo.GinkgoTB(), features.LocalQueueMetrics, true)
-		})
-
 		// Runs after the BeforeEach of each case below, which sets customLabels.
 		ginkgo.JustBeforeEach(func() {
 			controllersCfg := &config.Configuration{}
 			controllersCfg.Metrics.CustomLabels = customLabels
-			fwk.StartManager(ctx, cfg, managerAndControllerSetup(controllersCfg, runScheduler))
+			startManager(controllersCfg, runScheduler)
 			defaultFlavor = utiltestingapi.MakeResourceFlavor("default").Obj()
 			behavioral.MustCreate(ctx, k8sClient, defaultFlavor)
 			ns = behavioral.CreateNamespaceFromPrefixWithLog(ctx, k8sClient, "custom-labels-retention-")
@@ -544,8 +569,6 @@ var _ = ginkgo.Describe("CustomMetricLabels", ginkgo.Label("controller:clusterqu
 			behavioral.ExpectObjectToBeDeleted(ctx, k8sClient, cq, true)
 			gomega.Expect(behavioral.DeleteNamespace(ctx, k8sClient, ns)).To(gomega.Succeed())
 			behavioral.ExpectObjectToBeDeleted(ctx, k8sClient, defaultFlavor, true)
-			fwk.StopManager(ctx)
-			metrics.InitMetricVectors(nil)
 		})
 
 		ginkgo.When("every ClusterQueue label has trackedValues and a LocalQueue label does not", func() {
@@ -608,14 +631,13 @@ var _ = ginkgo.Describe("CustomMetricLabels", ginkgo.Label("controller:clusterqu
 		)
 
 		ginkgo.BeforeEach(func() {
-			features.SetFeatureGateDuringTest(ginkgo.GinkgoTB(), features.CustomMetricLabels, true)
 		})
 
 		// Runs after the BeforeEach of each case below, which sets customLabels.
 		ginkgo.JustBeforeEach(func() {
 			controllersCfg := &config.Configuration{}
 			controllersCfg.Metrics.CustomLabels = customLabels
-			fwk.StartManager(ctx, cfg, managerAndControllerSetup(controllersCfg, runScheduler))
+			startManager(controllersCfg, runScheduler)
 			defaultFlavor = utiltestingapi.MakeResourceFlavor("default").Obj()
 			behavioral.MustCreate(ctx, k8sClient, defaultFlavor)
 			ns = behavioral.CreateNamespaceFromPrefixWithLog(ctx, k8sClient, "custom-labels-cohort-retention-")
@@ -673,8 +695,6 @@ var _ = ginkgo.Describe("CustomMetricLabels", ginkgo.Label("controller:clusterqu
 			behavioral.ExpectObjectToBeDeleted(ctx, k8sClient, cohort, true)
 			gomega.Expect(behavioral.DeleteNamespace(ctx, k8sClient, ns)).To(gomega.Succeed())
 			behavioral.ExpectObjectToBeDeleted(ctx, k8sClient, defaultFlavor, true)
-			fwk.StopManager(ctx)
-			metrics.InitMetricVectors(nil)
 		})
 
 		ginkgo.When("every Cohort label has trackedValues", func() {
@@ -727,14 +747,12 @@ var _ = ginkgo.Describe("CustomMetricLabels", ginkgo.Label("controller:clusterqu
 		)
 
 		ginkgo.BeforeEach(func() {
-			features.SetFeatureGateDuringTest(ginkgo.GinkgoTB(), features.CustomMetricLabels, true)
-			features.SetFeatureGateDuringTest(ginkgo.GinkgoTB(), features.LocalQueueMetrics, true)
 			controllersCfg := &config.Configuration{}
 			controllersCfg.Metrics.CustomLabels = []config.ControllerMetricsCustomLabel{
 				utiltestingapi.MakeCustomLabel("team_cq").SourceLabelKey("team").SourceKind(config.SourceKindClusterQueue).Obj(),
 				utiltestingapi.MakeCustomLabel("team_lq").SourceLabelKey("team").SourceKind(config.SourceKindLocalQueue).Obj(),
 			}
-			fwk.StartManager(ctx, cfg, managerAndControllerSetup(controllersCfg, runScheduler))
+			startManager(controllersCfg, runScheduler)
 			defaultFlavor = utiltestingapi.MakeResourceFlavor("default").Obj()
 			behavioral.MustCreate(ctx, k8sClient, defaultFlavor)
 			ns = behavioral.CreateNamespaceFromPrefixWithLog(ctx, k8sClient, "custom-labels-lq-")
@@ -745,8 +763,6 @@ var _ = ginkgo.Describe("CustomMetricLabels", ginkgo.Label("controller:clusterqu
 			behavioral.ExpectObjectToBeDeleted(ctx, k8sClient, cq, true)
 			gomega.Expect(behavioral.DeleteNamespace(ctx, k8sClient, ns)).To(gomega.Succeed())
 			behavioral.ExpectObjectToBeDeleted(ctx, k8sClient, defaultFlavor, true)
-			fwk.StopManager(ctx)
-			metrics.InitMetricVectors(nil)
 		})
 
 		ginkgo.It("should include custom labels in LQ admitted and evicted metrics", func() {
@@ -886,6 +902,54 @@ var _ = ginkgo.Describe("CustomMetricLabels", ginkgo.Label("controller:clusterqu
 				})).To(gomega.BeEmpty())
 			}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
 		})
+
+		ginkgo.It("should resync LQ active workloads metrics when label changes and queue is stopped in the same update", func() {
+			cq = utiltestingapi.MakeClusterQueue("cq-lq-stop").
+				ResourceGroup(
+					*utiltestingapi.MakeFlavorQuotas(defaultFlavor.Name).
+						Resource(corev1.ResourceCPU, "5").
+						Obj(),
+				).Obj()
+			behavioral.CreateClusterQueuesAndWaitForActive(ctx, k8sClient, cq)
+
+			lq := utiltestingapi.MakeLocalQueue("lq-stop", ns.Name).
+				Label("team", "alpha").
+				ClusterQueue(cq.Name).Obj()
+			behavioral.CreateLocalQueuesAndWaitForActive(ctx, k8sClient, lq)
+
+			wl := utiltestingapi.MakeWorkload("wl-lq-stop", ns.Name).
+				Queue(kueue.LocalQueueName(lq.Name)).
+				Request(corev1.ResourceCPU, "1").Obj()
+			behavioral.MustCreate(ctx, k8sClient, wl)
+			behavioral.ExpectWorkloadsToHaveQuotaReservation(ctx, k8sClient, cq.Name, wl)
+			behavioral.ExpectLQAdmittedActiveWorkloadsGaugeMetric(lq, 1, "alpha")
+			behavioral.ExpectLQReservingActiveWorkloadsMetric(lq, 1, "alpha")
+
+			gomega.Eventually(func(g gomega.Gomega) {
+				var updatedLq kueue.LocalQueue
+				g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(lq), &updatedLq)).To(gomega.Succeed())
+				updatedLq.Labels["team"] = "beta"
+				updatedLq.Spec.StopPolicy = new(kueue.Hold)
+				g.Expect(k8sClient.Update(ctx, &updatedLq)).To(gomega.Succeed())
+			}, behavioral.Timeout, behavioral.ShortInterval).Should(gomega.Succeed())
+
+			behavioral.ExpectLQAdmittedActiveWorkloadsGaugeMetric(lq, 1, "beta")
+			behavioral.ExpectLQReservingActiveWorkloadsMetric(lq, 1, "beta")
+
+			gomega.Eventually(func(g gomega.Gomega) {
+				alphaLabels := map[string]string{
+					"name":           lq.Name,
+					"namespace":      lq.Namespace,
+					"custom_team_lq": "alpha",
+				}
+				g.Expect(testingmetrics.CollectFilteredGaugeVec(metrics.LocalQueueAdmittedActiveWorkloads, alphaLabels)).To(gomega.BeEmpty())
+				g.Expect(testingmetrics.CollectFilteredGaugeVec(metrics.LocalQueueReservingActiveWorkloads, alphaLabels)).To(gomega.BeEmpty())
+			}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
+
+			integration.FinishWorkloads(ctx, k8sClient, wl)
+			behavioral.ExpectLQAdmittedActiveWorkloadsGaugeMetric(lq, 0, "beta")
+			behavioral.ExpectLQReservingActiveWorkloadsMetric(lq, 0, "beta")
+		})
 	})
 
 	ginkgo.When("CustomMetricLabels enabled with scheduler for preemption", func() {
@@ -895,13 +959,11 @@ var _ = ginkgo.Describe("CustomMetricLabels", ginkgo.Label("controller:clusterqu
 		)
 
 		ginkgo.BeforeEach(func() {
-			features.SetFeatureGateDuringTest(ginkgo.GinkgoTB(), features.CustomMetricLabels, true)
-			features.SetFeatureGateDuringTest(ginkgo.GinkgoTB(), features.LocalQueueMetrics, true)
 			controllersCfg := &config.Configuration{}
 			controllersCfg.Metrics.CustomLabels = []config.ControllerMetricsCustomLabel{
 				utiltestingapi.MakeCustomLabel("team").SourceKind(config.SourceKindClusterQueue).Obj(),
 			}
-			fwk.StartManager(ctx, cfg, managerAndControllerSetup(controllersCfg, runScheduler))
+			startManager(controllersCfg, runScheduler)
 			defaultFlavor = utiltestingapi.MakeResourceFlavor("default").Obj()
 			behavioral.MustCreate(ctx, k8sClient, defaultFlavor)
 			ns = behavioral.CreateNamespaceFromPrefixWithLog(ctx, k8sClient, "custom-labels-preempt-")
@@ -913,8 +975,6 @@ var _ = ginkgo.Describe("CustomMetricLabels", ginkgo.Label("controller:clusterqu
 			behavioral.ExpectObjectToBeDeleted(ctx, k8sClient, victimCQ, true)
 			gomega.Expect(behavioral.DeleteNamespace(ctx, k8sClient, ns)).To(gomega.Succeed())
 			behavioral.ExpectObjectToBeDeleted(ctx, k8sClient, defaultFlavor, true)
-			fwk.StopManager(ctx)
-			metrics.InitMetricVectors(nil)
 		})
 
 		ginkgo.It("should include custom labels in PreemptedWorkloadsTotal", func() {
@@ -992,14 +1052,13 @@ var _ = ginkgo.Describe("CustomMetricLabels", ginkgo.Label("controller:clusterqu
 		)
 
 		ginkgo.BeforeEach(func() {
-			features.SetFeatureGateDuringTest(ginkgo.GinkgoTB(), features.CustomMetricLabels, true)
 			controllersCfg := &config.Configuration{}
 			controllersCfg.FairSharing = &config.FairSharing{}
 			controllersCfg.Metrics.CustomLabels = []config.ControllerMetricsCustomLabel{
 				utiltestingapi.MakeCustomLabel("team_cq").SourceLabelKey("team").SourceKind(config.SourceKindClusterQueue).Obj(),
 				utiltestingapi.MakeCustomLabel("team_cohort").SourceLabelKey("team").SourceKind(config.SourceKindCohort).Obj(),
 			}
-			fwk.StartManager(ctx, cfg, managerAndControllerSetup(controllersCfg, runScheduler))
+			startManager(controllersCfg, runScheduler)
 			defaultFlavor = utiltestingapi.MakeResourceFlavor("default").Obj()
 			behavioral.MustCreate(ctx, k8sClient, defaultFlavor)
 			ns = behavioral.CreateNamespaceFromPrefixWithLog(ctx, k8sClient, "custom-labels-cohort-")
@@ -1011,8 +1070,6 @@ var _ = ginkgo.Describe("CustomMetricLabels", ginkgo.Label("controller:clusterqu
 			behavioral.ExpectObjectToBeDeleted(ctx, k8sClient, cohort, true)
 			gomega.Expect(behavioral.DeleteNamespace(ctx, k8sClient, ns)).To(gomega.Succeed())
 			behavioral.ExpectObjectToBeDeleted(ctx, k8sClient, defaultFlavor, true)
-			fwk.StopManager(ctx)
-			metrics.InitMetricVectors(nil)
 		})
 
 		ginkgo.It("should include custom labels in CohortWeightedShare", func() {
@@ -1155,12 +1212,11 @@ var _ = ginkgo.Describe("CustomMetricLabels", ginkgo.Label("controller:clusterqu
 		)
 
 		ginkgo.BeforeEach(func() {
-			features.SetFeatureGateDuringTest(ginkgo.GinkgoTB(), features.CustomMetricLabels, true)
 			controllersCfg := &config.Configuration{}
 			controllersCfg.Metrics.CustomLabels = []config.ControllerMetricsCustomLabel{
 				utiltestingapi.MakeCustomLabel("team").SourceLabelKey("team").SourceKind(config.SourceKindClusterQueue).Obj(),
 			}
-			fwk.StartManager(ctx, cfg, managerAndControllerSetup(controllersCfg, runScheduler))
+			startManager(controllersCfg, runScheduler)
 			defaultFlavor = utiltestingapi.MakeResourceFlavor("default").Obj()
 			behavioral.MustCreate(ctx, k8sClient, defaultFlavor)
 			ns = behavioral.CreateNamespaceFromPrefixWithLog(ctx, k8sClient, "custom-labels-cohort-admitted-")
@@ -1174,8 +1230,6 @@ var _ = ginkgo.Describe("CustomMetricLabels", ginkgo.Label("controller:clusterqu
 			behavioral.ExpectObjectToBeDeleted(ctx, k8sClient, cohort, true)
 			gomega.Expect(behavioral.DeleteNamespace(ctx, k8sClient, ns)).To(gomega.Succeed())
 			behavioral.ExpectObjectToBeDeleted(ctx, k8sClient, defaultFlavor, true)
-			fwk.StopManager(ctx)
-			metrics.InitMetricVectors(nil)
 		})
 
 		ginkgo.It("should count only matching ClusterQueues on each custom-label series", func() {
@@ -1233,6 +1287,64 @@ var _ = ginkgo.Describe("CustomMetricLabels", ginkgo.Label("controller:clusterqu
 				g.Expect(beta[0].Value).To(gomega.Equal(1.0))
 			}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
 		})
+
+		ginkgo.It("should move the cohort admitted-active series when a ClusterQueue is relabeled", func() {
+			cohort = utiltestingapi.MakeCohort("cohort-admitted-relabel").Obj()
+			behavioral.MustCreate(ctx, k8sClient, cohort)
+
+			cq := utiltestingapi.MakeClusterQueue("cq-admitted-relabel").
+				Label("team", "alpha").
+				Cohort("cohort-admitted-relabel").
+				ResourceGroup(
+					*utiltestingapi.MakeFlavorQuotas(defaultFlavor.Name).
+						Resource(corev1.ResourceCPU, "5").
+						Obj(),
+				).Obj()
+			cqs = []*kueue.ClusterQueue{cq}
+			behavioral.CreateClusterQueuesAndWaitForActive(ctx, k8sClient, cq)
+
+			lq := utiltestingapi.MakeLocalQueue("lq-admitted-relabel", ns.Name).
+				ClusterQueue(cq.Name).Obj()
+			behavioral.CreateLocalQueuesAndWaitForActive(ctx, k8sClient, lq)
+
+			wl := utiltestingapi.MakeWorkload("wl-admitted-relabel", ns.Name).
+				Queue(kueue.LocalQueueName(lq.Name)).
+				Request(corev1.ResourceCPU, "1").Obj()
+			behavioral.MustCreate(ctx, k8sClient, wl)
+			behavioral.ExpectWorkloadsToBeAdmitted(ctx, k8sClient, wl)
+
+			ginkgo.By("verifying the cohort gauge is on the original ClusterQueue label")
+			gomega.Eventually(func(g gomega.Gomega) {
+				alpha := testingmetrics.CollectFilteredGaugeVec(metrics.CohortSubtreeAdmittedActiveWorkloads, map[string]string{
+					"cohort":      cohort.Name,
+					"custom_team": "alpha",
+				})
+				g.Expect(alpha).To(gomega.HaveLen(1))
+				g.Expect(alpha[0].Value).To(gomega.Equal(1.0))
+			}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
+
+			ginkgo.By("relabeling the ClusterQueue without changing its Cohort")
+			gomega.Eventually(func(g gomega.Gomega) {
+				var updatedCQ kueue.ClusterQueue
+				g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(cq), &updatedCQ)).To(gomega.Succeed())
+				updatedCQ.Labels["team"] = "beta"
+				g.Expect(k8sClient.Update(ctx, &updatedCQ)).To(gomega.Succeed())
+			}, behavioral.Timeout, behavioral.ShortInterval).Should(gomega.Succeed())
+
+			ginkgo.By("verifying the old series is gone and the new series carries the admitted count")
+			gomega.Eventually(func(g gomega.Gomega) {
+				g.Expect(testingmetrics.CollectFilteredGaugeVec(metrics.CohortSubtreeAdmittedActiveWorkloads, map[string]string{
+					"cohort":      cohort.Name,
+					"custom_team": "alpha",
+				})).To(gomega.BeEmpty())
+				beta := testingmetrics.CollectFilteredGaugeVec(metrics.CohortSubtreeAdmittedActiveWorkloads, map[string]string{
+					"cohort":      cohort.Name,
+					"custom_team": "beta",
+				})
+				g.Expect(beta).To(gomega.HaveLen(1))
+				g.Expect(beta[0].Value).To(gomega.Equal(1.0))
+			}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
+		})
 	})
 
 	ginkgo.When("CustomMetricLabels is enabled with cohort and workload custom labels", func() {
@@ -1243,14 +1355,13 @@ var _ = ginkgo.Describe("CustomMetricLabels", ginkgo.Label("controller:clusterqu
 		)
 
 		ginkgo.BeforeEach(func() {
-			features.SetFeatureGateDuringTest(ginkgo.GinkgoTB(), features.CustomMetricLabels, true)
 			controllersCfg := &config.Configuration{}
 			controllersCfg.Metrics.CustomLabels = []config.ControllerMetricsCustomLabel{
 				utiltestingapi.MakeCustomLabel("team_cohort").SourceLabelKey("team").SourceKind(config.SourceKindCohort).Obj(),
 				utiltestingapi.MakeCustomLabel("wl_kind").SourceLabelKey("workload-kind").SourceKind(config.SourceKindWorkload).TrackedValues("kind1", "kind2").Obj(),
 				utiltestingapi.MakeCustomLabel("wl_anno").SourceAnnotationKey("workload-anno").SourceKind(config.SourceKindWorkload).TrackedValues("anno1", "anno2").Obj(),
 			}
-			fwk.StartManager(ctx, cfg, managerAndControllerSetup(controllersCfg, runScheduler))
+			startManager(controllersCfg, runScheduler)
 			defaultFlavor = utiltestingapi.MakeResourceFlavor("default").Obj()
 			behavioral.MustCreate(ctx, k8sClient, defaultFlavor)
 			ns = behavioral.CreateNamespaceFromPrefixWithLog(ctx, k8sClient, "custom-labels-cohort-wl-")
@@ -1263,8 +1374,6 @@ var _ = ginkgo.Describe("CustomMetricLabels", ginkgo.Label("controller:clusterqu
 			behavioral.ExpectObjectToBeDeleted(ctx, k8sClient, parentCohort, true)
 			gomega.Expect(behavioral.DeleteNamespace(ctx, k8sClient, ns)).To(gomega.Succeed())
 			behavioral.ExpectObjectToBeDeleted(ctx, k8sClient, defaultFlavor, true)
-			fwk.StopManager(ctx)
-			metrics.InitMetricVectors(nil)
 		})
 
 		ginkgo.It("CohortSubtreeAdmittedWorkloadsTotal should track workloads by custom Cohort and WL labels in every ancestor", func() {
@@ -1337,9 +1446,8 @@ var _ = ginkgo.Describe("CustomMetricLabels", ginkgo.Label("controller:clusterqu
 		)
 
 		ginkgo.BeforeEach(func() {
-			features.SetFeatureGateDuringTest(ginkgo.GinkgoTB(), features.CustomMetricLabels, true)
 			// No custom labels configured — metrics should work as before
-			fwk.StartManager(ctx, cfg, managerAndControllerSetup(nil))
+			fwk.StartManagerForSpec(ctx, cfg, managerAndControllerSetup(nil))
 			defaultFlavor = utiltestingapi.MakeResourceFlavor("default").Obj()
 			behavioral.MustCreate(ctx, k8sClient, defaultFlavor)
 			ns = behavioral.CreateNamespaceFromPrefixWithLog(ctx, k8sClient, "custom-labels-empty-")
@@ -1350,7 +1458,6 @@ var _ = ginkgo.Describe("CustomMetricLabels", ginkgo.Label("controller:clusterqu
 			behavioral.ExpectObjectToBeDeleted(ctx, k8sClient, cq, true)
 			gomega.Expect(behavioral.DeleteNamespace(ctx, k8sClient, ns)).To(gomega.Succeed())
 			behavioral.ExpectObjectToBeDeleted(ctx, k8sClient, defaultFlavor, true)
-			fwk.StopManager(ctx)
 		})
 
 		ginkgo.It("should produce metrics without extra label dimensions", func() {
@@ -1382,8 +1489,6 @@ var _ = ginkgo.Describe("CustomMetricLabels", ginkgo.Label("controller:clusterqu
 		)
 
 		ginkgo.BeforeEach(func() {
-			features.SetFeatureGateDuringTest(ginkgo.GinkgoTB(), features.CustomMetricLabels, true)
-			features.SetFeatureGateDuringTest(ginkgo.GinkgoTB(), features.LocalQueueMetrics, true)
 			controllersCfg := &config.Configuration{}
 			controllersCfg.Metrics.CustomLabels = []config.ControllerMetricsCustomLabel{
 				utiltestingapi.MakeCustomLabel("team_cq").SourceLabelKey("team").SourceKind(config.SourceKindClusterQueue).Obj(),
@@ -1391,7 +1496,7 @@ var _ = ginkgo.Describe("CustomMetricLabels", ginkgo.Label("controller:clusterqu
 				utiltestingapi.MakeCustomLabel("wl_anno").SourceAnnotationKey("workload-anno").SourceKind(config.SourceKindWorkload).TrackedValues("anno1", "anno2").Obj(),
 				utiltestingapi.MakeCustomLabel("lq_label").SourceLabelKey("lq-label").SourceKind(config.SourceKindLocalQueue).Obj(),
 			}
-			fwk.StartManager(ctx, cfg, managerAndControllerSetup(controllersCfg, runScheduler))
+			startManager(controllersCfg, runScheduler)
 			defaultFlavor = utiltestingapi.MakeResourceFlavor("default").Obj()
 			behavioral.MustCreate(ctx, k8sClient, defaultFlavor)
 			ns = behavioral.CreateNamespaceFromPrefixWithLog(ctx, k8sClient, "custom-labels-wl-")
@@ -1402,8 +1507,6 @@ var _ = ginkgo.Describe("CustomMetricLabels", ginkgo.Label("controller:clusterqu
 			behavioral.ExpectObjectToBeDeleted(ctx, k8sClient, cq, true)
 			gomega.Expect(behavioral.DeleteNamespace(ctx, k8sClient, ns)).To(gomega.Succeed())
 			behavioral.ExpectObjectToBeDeleted(ctx, k8sClient, defaultFlavor, true)
-			fwk.StopManager(ctx)
-			metrics.InitMetricVectors(nil)
 		})
 
 		ginkgo.It("AdmittedActiveWorkloads metrics should track workloads by custom CQ and WL labels", func() {
@@ -1689,6 +1792,115 @@ var _ = ginkgo.Describe("CustomMetricLabels", ginkgo.Label("controller:clusterqu
 			behavioral.ExpectLQAdmittedWorkloadsTotalMetric(lq, "", 1, "lq-val", "kind1", "anno1")
 		})
 
+		ginkgo.It("PodsReadyActiveWorkloads metrics should track workloads by custom CQ, LQ, and WL labels across PodsReady transitions, relabels, and finish", func() {
+			cq = utiltestingapi.MakeClusterQueue("cq-pods-ready").
+				ResourceGroup(
+					*utiltestingapi.MakeFlavorQuotas(defaultFlavor.Name).
+						Resource(corev1.ResourceCPU, "5").
+						Obj(),
+				).Label("team", "ml-team").Obj()
+			behavioral.CreateClusterQueuesAndWaitForActive(ctx, k8sClient, cq)
+
+			lq := utiltestingapi.MakeLocalQueue("lq-pods-ready", ns.Name).
+				Label("lq-label", "lq-val").
+				ClusterQueue(cq.Name).Obj()
+			behavioral.CreateLocalQueuesAndWaitForActive(ctx, k8sClient, lq)
+
+			wl1 := utiltestingapi.MakeWorkload("wl1-pr", ns.Name).
+				Label("workload-kind", "kind1").
+				Annotation("workload-anno", "anno1").
+				Queue(kueue.LocalQueueName(lq.Name)).
+				Request(corev1.ResourceCPU, "1").Obj()
+			behavioral.MustCreate(ctx, k8sClient, wl1)
+
+			wl2 := utiltestingapi.MakeWorkload("wl2-pr", ns.Name).
+				Label("workload-kind", "kind1").
+				Annotation("workload-anno", "anno1").
+				Queue(kueue.LocalQueueName(lq.Name)).
+				Request(corev1.ResourceCPU, "1").Obj()
+			behavioral.MustCreate(ctx, k8sClient, wl2)
+
+			wl3 := utiltestingapi.MakeWorkload("wl3-pr", ns.Name).
+				Label("workload-kind", "kind2").
+				Annotation("workload-anno", "anno2").
+				Queue(kueue.LocalQueueName(lq.Name)).
+				Request(corev1.ResourceCPU, "1").Obj()
+			behavioral.MustCreate(ctx, k8sClient, wl3)
+
+			behavioral.ExpectWorkloadsToBeAdmitted(ctx, k8sClient, wl1, wl2, wl3)
+
+			ginkgo.By("marking all three admitted workloads as PodsReady=True")
+			integration.SetPodsReadyCondition(ctx, k8sClient, client.ObjectKeyFromObject(wl1), metav1.ConditionTrue)
+			integration.SetPodsReadyCondition(ctx, k8sClient, client.ObjectKeyFromObject(wl2), metav1.ConditionTrue)
+			integration.SetPodsReadyCondition(ctx, k8sClient, client.ObjectKeyFromObject(wl3), metav1.ConditionTrue)
+
+			cqRef := kueue.ClusterQueueReference(cq.Name)
+			behavioral.ExpectPodsReadyActiveWorkloadsGaugeMetric(cqRef, 2, "ml-team", "kind1", "anno1")
+			behavioral.ExpectPodsReadyActiveWorkloadsGaugeMetric(cqRef, 1, "ml-team", "kind2", "anno2")
+			behavioral.ExpectLQPodsReadyActiveWorkloadsGaugeMetric(lq, 2, "lq-val", "kind1", "anno1")
+			behavioral.ExpectLQPodsReadyActiveWorkloadsGaugeMetric(lq, 1, "lq-val", "kind2", "anno2")
+
+			ginkgo.By("relabeling wl3 to an untracked workload-kind while PodsReady=True")
+			gomega.Eventually(func(g gomega.Gomega) {
+				var updatedWl3 kueue.Workload
+				g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(wl3), &updatedWl3)).To(gomega.Succeed())
+				updatedWl3.Labels["workload-kind"] = "untracked-kind"
+				g.Expect(k8sClient.Update(ctx, &updatedWl3)).To(gomega.Succeed())
+			}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
+
+			behavioral.ExpectPodsReadyActiveWorkloadsGaugeMetric(cqRef, 0, "ml-team", "kind2", "anno2")
+			behavioral.ExpectPodsReadyActiveWorkloadsGaugeMetric(cqRef, 1, "ml-team", config.UntrackedCustomLabelValue, "anno2")
+			behavioral.ExpectLQPodsReadyActiveWorkloadsGaugeMetric(lq, 0, "lq-val", "kind2", "anno2")
+			behavioral.ExpectLQPodsReadyActiveWorkloadsGaugeMetric(lq, 1, "lq-val", config.UntrackedCustomLabelValue, "anno2")
+
+			ginkgo.By("relabeling both ClusterQueue and LocalQueue and verifying resync cleans old series")
+			gomega.Eventually(func(g gomega.Gomega) {
+				var updatedCq kueue.ClusterQueue
+				g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(cq), &updatedCq)).To(gomega.Succeed())
+				updatedCq.Labels["team"] = "data-team"
+				g.Expect(k8sClient.Update(ctx, &updatedCq)).To(gomega.Succeed())
+			}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
+
+			gomega.Eventually(func(g gomega.Gomega) {
+				var updatedLq kueue.LocalQueue
+				g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(lq), &updatedLq)).To(gomega.Succeed())
+				updatedLq.Labels["lq-label"] = "lq-val-2"
+				g.Expect(k8sClient.Update(ctx, &updatedLq)).To(gomega.Succeed())
+			}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
+
+			behavioral.ExpectPodsReadyActiveWorkloadsGaugeMetric(cqRef, 2, "data-team", "kind1", "anno1")
+			behavioral.ExpectPodsReadyActiveWorkloadsGaugeMetric(cqRef, 1, "data-team", config.UntrackedCustomLabelValue, "anno2")
+			expectNoRemainingSeries(map[string]prometheus.Collector{
+				"kueue_pods_ready_active_workloads": metrics.PodsReadyActiveWorkloads,
+			}, map[string]string{
+				"cluster_queue":  cq.Name,
+				"custom_team_cq": "ml-team",
+			})
+
+			behavioral.ExpectLQPodsReadyActiveWorkloadsGaugeMetric(lq, 2, "lq-val-2", "kind1", "anno1")
+			behavioral.ExpectLQPodsReadyActiveWorkloadsGaugeMetric(lq, 1, "lq-val-2", config.UntrackedCustomLabelValue, "anno2")
+			expectNoRemainingSeries(map[string]prometheus.Collector{
+				"kueue_local_queue_pods_ready_active_workloads": metrics.LocalQueuePodsReadyActiveWorkloads,
+			}, map[string]string{
+				"name":            lq.Name,
+				"namespace":       lq.Namespace,
+				"custom_lq_label": "lq-val",
+			})
+
+			ginkgo.By("transitioning wl1 to PodsReady=False, finishing wl2, and deleting wl3")
+			integration.SetPodsReadyCondition(ctx, k8sClient, client.ObjectKeyFromObject(wl1), metav1.ConditionFalse)
+			behavioral.ExpectPodsReadyActiveWorkloadsGaugeMetric(cqRef, 1, "data-team", "kind1", "anno1")
+			behavioral.ExpectLQPodsReadyActiveWorkloadsGaugeMetric(lq, 1, "lq-val-2", "kind1", "anno1")
+
+			integration.FinishWorkloads(ctx, k8sClient, wl2)
+			behavioral.ExpectObjectToBeDeleted(ctx, k8sClient, wl3, true)
+
+			behavioral.ExpectPodsReadyActiveWorkloadsGaugeMetric(cqRef, 0, "data-team", "kind1", "anno1")
+			behavioral.ExpectPodsReadyActiveWorkloadsGaugeMetric(cqRef, 0, "data-team", config.UntrackedCustomLabelValue, "anno2")
+			behavioral.ExpectLQPodsReadyActiveWorkloadsGaugeMetric(lq, 0, "lq-val-2", "kind1", "anno1")
+			behavioral.ExpectLQPodsReadyActiveWorkloadsGaugeMetric(lq, 0, "lq-val-2", config.UntrackedCustomLabelValue, "anno2")
+		})
+
 		// Custom label order for LQ pending metrics: lq_label, wl_kind, wl_anno
 		// (SourceKind strings sorted alphabetically: LocalQueue < Workload).
 		ginkgo.It("LQ pending workloads metric should track workloads by custom WL and LQ labels", func() {
@@ -1770,15 +1982,12 @@ var _ = ginkgo.Describe("CustomMetricLabels", ginkgo.Label("controller:clusterqu
 		)
 
 		ginkgo.BeforeEach(func() {
-			features.SetFeatureGateDuringTest(ginkgo.GinkgoTB(), features.CustomMetricLabels, true)
-			// LocalQueueMetrics must be enabled for reportLQPendingWorkloads to be called.
-			features.SetFeatureGateDuringTest(ginkgo.GinkgoTB(), features.LocalQueueMetrics, true)
 			controllersCfg := &config.Configuration{}
 			controllersCfg.Metrics.CustomLabels = []config.ControllerMetricsCustomLabel{
 				utiltestingapi.MakeCustomLabel("team_cq").SourceLabelKey("team").SourceKind(config.SourceKindClusterQueue).Obj(),
 				utiltestingapi.MakeCustomLabel("wl_kind").SourceLabelKey("workload-kind").SourceKind(config.SourceKindWorkload).TrackedValues("kind1", "kind2").Obj(),
 			}
-			fwk.StartManager(ctx, cfg, managerAndControllerSetup(controllersCfg))
+			startManager(controllersCfg)
 			defaultFlavor = utiltestingapi.MakeResourceFlavor("default").Obj()
 			behavioral.MustCreate(ctx, k8sClient, defaultFlavor)
 			ns = behavioral.CreateNamespaceFromPrefixWithLog(ctx, k8sClient, "custom-labels-wl-")
@@ -1789,8 +1998,6 @@ var _ = ginkgo.Describe("CustomMetricLabels", ginkgo.Label("controller:clusterqu
 			behavioral.ExpectObjectToBeDeleted(ctx, k8sClient, cq, true)
 			gomega.Expect(behavioral.DeleteNamespace(ctx, k8sClient, ns)).To(gomega.Succeed())
 			behavioral.ExpectObjectToBeDeleted(ctx, k8sClient, defaultFlavor, true)
-			fwk.StopManager(ctx)
-			metrics.InitMetricVectors(nil)
 		})
 
 		ginkgo.It("should track active pending workloads with custom labels", func() {
@@ -2007,8 +2214,6 @@ var _ = ginkgo.Describe("CustomMetricLabels", ginkgo.Label("controller:clusterqu
 		)
 
 		ginkgo.BeforeEach(func() {
-			features.SetFeatureGateDuringTest(ginkgo.GinkgoTB(), features.CustomMetricLabels, true)
-			features.SetFeatureGateDuringTest(ginkgo.GinkgoTB(), features.LocalQueueMetrics, true)
 			controllersCfg := &config.Configuration{}
 			controllersCfg.Metrics.CustomLabels = []config.ControllerMetricsCustomLabel{
 				utiltestingapi.MakeCustomLabel("team_cq").SourceLabelKey("team").SourceKind(config.SourceKindClusterQueue).Obj(),
@@ -2016,7 +2221,7 @@ var _ = ginkgo.Describe("CustomMetricLabels", ginkgo.Label("controller:clusterqu
 				utiltestingapi.MakeCustomLabel("team_cohort").SourceLabelKey("team").SourceKind(config.SourceKindCohort).Obj(),
 				utiltestingapi.MakeCustomLabel("wl_kind").SourceLabelKey("workload-kind").SourceKind(config.SourceKindWorkload).TrackedValues("training").Obj(),
 			}
-			fwk.StartManager(ctx, cfg, managerAndControllerSetup(controllersCfg, runScheduler))
+			startManager(controllersCfg, runScheduler)
 			defaultFlavor = utiltestingapi.MakeResourceFlavor("default").Obj()
 			behavioral.MustCreate(ctx, k8sClient, defaultFlavor)
 			ns = behavioral.CreateNamespaceFromPrefixWithLog(ctx, k8sClient, "custom-labels-deleted-")
@@ -2028,8 +2233,6 @@ var _ = ginkgo.Describe("CustomMetricLabels", ginkgo.Label("controller:clusterqu
 			behavioral.ExpectObjectToBeDeleted(ctx, k8sClient, cohort, true)
 			gomega.Expect(behavioral.DeleteNamespace(ctx, k8sClient, ns)).To(gomega.Succeed())
 			behavioral.ExpectObjectToBeDeleted(ctx, k8sClient, defaultFlavor, true)
-			fwk.StopManager(ctx)
-			metrics.InitMetricVectors(nil)
 		})
 
 		ginkgo.It("should clear ClusterQueue series and stored label values when the ClusterQueue is deleted", func() {
@@ -2053,6 +2256,7 @@ var _ = ginkgo.Describe("CustomMetricLabels", ginkgo.Label("controller:clusterqu
 				Request(corev1.ResourceCPU, "1").Obj()
 			behavioral.MustCreate(ctx, k8sClient, admitted)
 			behavioral.ExpectWorkloadsToBeAdmitted(ctx, k8sClient, admitted)
+			integration.SetPodsReadyCondition(ctx, k8sClient, client.ObjectKeyFromObject(admitted), metav1.ConditionTrue)
 
 			// Requests more than the nominal quota, so it stays pending and keeps
 			// the pending-workload series alive until the ClusterQueue is gone.
@@ -2065,6 +2269,7 @@ var _ = ginkgo.Describe("CustomMetricLabels", ginkgo.Label("controller:clusterqu
 			ginkgo.By("verifying the ClusterQueue series and stored label values are present")
 			expectSeriesPresent(clusterQueueScopedMetrics(), map[string]string{"cluster_queue": cq.Name})
 			behavioral.ExpectAdmittedActiveWorkloadsGaugeMetric(kueue.ClusterQueueReference(cq.Name), 1, "platform", "training")
+			behavioral.ExpectPodsReadyActiveWorkloadsGaugeMetric(kueue.ClusterQueueReference(cq.Name), 1, "platform", "training")
 			gomega.Expect(customMetricLabels.CQGet(kueue.ClusterQueueReference(cq.Name))).To(gomega.Equal([]string{"platform"}))
 
 			ginkgo.By("deleting the admitted workload and the ClusterQueue")
@@ -2078,6 +2283,55 @@ var _ = ginkgo.Describe("CustomMetricLabels", ginkgo.Label("controller:clusterqu
 			gomega.Eventually(func() []string {
 				return customMetricLabels.StoredRefsForTest(config.SourceKindClusterQueue)
 			}, behavioral.Timeout, behavioral.Interval).ShouldNot(gomega.ContainElement(cq.Name))
+		})
+
+		ginkgo.It("should move ClusterQueue series to the new label value when a terminating ClusterQueue is relabeled", func() {
+			cq = utiltestingapi.MakeClusterQueue("cq-terminating").
+				Label("team", "platform").
+				ResourceGroup(
+					*utiltestingapi.MakeFlavorQuotas(defaultFlavor.Name).
+						Resource(corev1.ResourceCPU, "5").
+						Obj(),
+				).Obj()
+			behavioral.CreateClusterQueuesAndWaitForActive(ctx, k8sClient, cq)
+
+			lq := utiltestingapi.MakeLocalQueue("lq-terminating", ns.Name).
+				ClusterQueue(cq.Name).Obj()
+			behavioral.CreateLocalQueuesAndWaitForActive(ctx, k8sClient, lq)
+
+			wl1 := utiltestingapi.MakeWorkload("wl-terminating-1", ns.Name).
+				Label("workload-kind", "training").
+				Queue(kueue.LocalQueueName(lq.Name)).
+				Request(corev1.ResourceCPU, "1").Obj()
+			behavioral.MustCreate(ctx, k8sClient, wl1)
+			wl2 := utiltestingapi.MakeWorkload("wl-terminating-2", ns.Name).
+				Label("workload-kind", "training").
+				Queue(kueue.LocalQueueName(lq.Name)).
+				Request(corev1.ResourceCPU, "1").Obj()
+			behavioral.MustCreate(ctx, k8sClient, wl2)
+			behavioral.ExpectWorkloadsToBeAdmitted(ctx, k8sClient, wl1, wl2)
+			behavioral.ExpectAdmittedActiveWorkloadsGaugeMetric(kueue.ClusterQueueReference(cq.Name), 2, "platform", "training")
+
+			ginkgo.By("deleting the ClusterQueue while its workloads are admitted")
+			gomega.Expect(behavioral.DeleteObject(ctx, k8sClient, cq)).To(gomega.Succeed())
+			behavioral.ExpectClusterQueueStatusMetric(cq, metrics.CQStatusTerminating, "platform")
+
+			ginkgo.By("updating the terminating ClusterQueue label to team=infra")
+			gomega.Eventually(func(g gomega.Gomega) {
+				var updatedCQ kueue.ClusterQueue
+				g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(cq), &updatedCQ)).To(gomega.Succeed())
+				updatedCQ.Labels["team"] = "infra"
+				g.Expect(k8sClient.Update(ctx, &updatedCQ)).To(gomega.Succeed())
+			}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
+			behavioral.ExpectAdmittedActiveWorkloadsGaugeMetric(kueue.ClusterQueueReference(cq.Name), 2, "infra", "training")
+
+			ginkgo.By("deleting one of the admitted workloads")
+			behavioral.ExpectObjectToBeDeleted(ctx, k8sClient, wl1, true)
+
+			ginkgo.By("verifying the series carry only the new label value")
+			behavioral.ExpectAdmittedActiveWorkloadsGaugeMetric(kueue.ClusterQueueReference(cq.Name), 1, "infra", "training")
+			behavioral.ExpectClusterQueueStatusMetric(cq, metrics.CQStatusTerminating, "infra")
+			expectNoRemainingSeries(clusterQueueScopedMetrics(), map[string]string{"cluster_queue": cq.Name, "custom_team_cq": "platform"})
 		})
 
 		ginkgo.It("should clear LocalQueue series and stored label values when the LocalQueue is deleted", func() {
@@ -2101,6 +2355,7 @@ var _ = ginkgo.Describe("CustomMetricLabels", ginkgo.Label("controller:clusterqu
 				Request(corev1.ResourceCPU, "1").Obj()
 			behavioral.MustCreate(ctx, k8sClient, admitted)
 			behavioral.ExpectWorkloadsToBeAdmitted(ctx, k8sClient, admitted)
+			integration.SetPodsReadyCondition(ctx, k8sClient, client.ObjectKeyFromObject(admitted), metav1.ConditionTrue)
 
 			// Requests more than the nominal quota, so it stays pending and keeps
 			// the pending-workload series alive until the LocalQueue is gone.
@@ -2113,6 +2368,7 @@ var _ = ginkgo.Describe("CustomMetricLabels", ginkgo.Label("controller:clusterqu
 			ginkgo.By("verifying the LocalQueue series and stored label values are present")
 			expectSeriesPresent(localQueueScopedMetrics(), map[string]string{"name": lq.Name, "namespace": lq.Namespace})
 			behavioral.ExpectLQAdmittedActiveWorkloadsGaugeMetric(lq, 1, "platform", "training")
+			behavioral.ExpectLQPodsReadyActiveWorkloadsGaugeMetric(lq, 1, "platform", "training")
 			gomega.Expect(customMetricLabels.LQGet(utilqueue.Key(lq))).To(gomega.Equal([]string{"platform"}))
 
 			ginkgo.By("deleting the admitted workload and the LocalQueue")
@@ -2242,6 +2498,7 @@ func clusterQueueScopedMetrics() map[string]prometheus.Collector {
 		"kueue_cluster_queue_status":               metrics.ClusterQueueByStatus,
 		"kueue_cluster_queue_info":                 metrics.ClusterQueueInfo,
 		"kueue_admitted_active_workloads":          metrics.AdmittedActiveWorkloads,
+		"kueue_pods_ready_active_workloads":        metrics.PodsReadyActiveWorkloads,
 		"kueue_reserving_active_workloads":         metrics.ReservingActiveWorkloads,
 		"kueue_admitted_workloads_total":           metrics.AdmittedWorkloadsTotal,
 		"kueue_quota_reserved_workloads_total":     metrics.QuotaReservedWorkloadsTotal,
@@ -2253,13 +2510,14 @@ func clusterQueueScopedMetrics() map[string]prometheus.Collector {
 
 func localQueueScopedMetrics() map[string]prometheus.Collector {
 	return map[string]prometheus.Collector{
-		"kueue_local_queue_pending_workloads":          metrics.LocalQueuePendingWorkloads,
-		"kueue_local_queue_status":                     metrics.LocalQueueByStatus,
-		"kueue_local_queue_admitted_active_workloads":  metrics.LocalQueueAdmittedActiveWorkloads,
-		"kueue_local_queue_reserving_active_workloads": metrics.LocalQueueReservingActiveWorkloads,
-		"kueue_local_queue_admitted_workloads_total":   metrics.LocalQueueAdmittedWorkloadsTotal,
-		"kueue_local_queue_resource_usage":             metrics.LocalQueueResourceUsage,
-		"kueue_local_queue_resource_reservation":       metrics.LocalQueueResourceReservations,
+		"kueue_local_queue_pending_workloads":           metrics.LocalQueuePendingWorkloads,
+		"kueue_local_queue_status":                      metrics.LocalQueueByStatus,
+		"kueue_local_queue_admitted_active_workloads":   metrics.LocalQueueAdmittedActiveWorkloads,
+		"kueue_local_queue_pods_ready_active_workloads": metrics.LocalQueuePodsReadyActiveWorkloads,
+		"kueue_local_queue_reserving_active_workloads":  metrics.LocalQueueReservingActiveWorkloads,
+		"kueue_local_queue_admitted_workloads_total":    metrics.LocalQueueAdmittedWorkloadsTotal,
+		"kueue_local_queue_resource_usage":              metrics.LocalQueueResourceUsage,
+		"kueue_local_queue_resource_reservation":        metrics.LocalQueueResourceReservations,
 	}
 }
 

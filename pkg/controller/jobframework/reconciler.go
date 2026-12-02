@@ -51,6 +51,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
 	configapi "sigs.k8s.io/kueue/apis/config/v1beta2"
+	kueuealpha "sigs.k8s.io/kueue/apis/kueue/v1alpha1"
 	kueue "sigs.k8s.io/kueue/apis/kueue/v1beta2"
 	qcache "sigs.k8s.io/kueue/pkg/cache/queue"
 	schdcache "sigs.k8s.io/kueue/pkg/cache/scheduler"
@@ -66,14 +67,13 @@ import (
 	clientutil "sigs.k8s.io/kueue/pkg/util/client"
 	"sigs.k8s.io/kueue/pkg/util/equality"
 	"sigs.k8s.io/kueue/pkg/util/kubeversion"
+	utillogging "sigs.k8s.io/kueue/pkg/util/logging"
 	utilpriority "sigs.k8s.io/kueue/pkg/util/priority"
 	utilqueue "sigs.k8s.io/kueue/pkg/util/queue"
 	"sigs.k8s.io/kueue/pkg/util/roletracker"
 	"sigs.k8s.io/kueue/pkg/util/slices"
 	"sigs.k8s.io/kueue/pkg/util/waitforpodsready"
 	"sigs.k8s.io/kueue/pkg/workload"
-	workloadevict "sigs.k8s.io/kueue/pkg/workload/evict"
-	workloadfinish "sigs.k8s.io/kueue/pkg/workload/finish"
 	workloadpatching "sigs.k8s.io/kueue/pkg/workload/patching"
 	"sigs.k8s.io/kueue/pkg/workloadslicing"
 )
@@ -240,7 +240,6 @@ var (
 		controllerconsts.ComponentWorkloadIndexAnnotation,
 		controllerconsts.JobOwnerGVKAnnotation,
 		controllerconsts.JobOwnerNameAnnotation,
-		controllerconsts.PriorityBoostAnnotationKey,
 		controllerconsts.WorkloadAllowedResourceFlavorAnnotation,
 		kueue.WorkloadSliceNameAnnotation,
 		workloadslicing.WorkloadSliceReplacementFor,
@@ -265,6 +264,44 @@ func WithAnnotationsToCopy(s sets.Set[string]) Option {
 	return func(o *Options) {
 		o.AnnotationsToCopy = s.Clone().Delete(nonInheritableAnnotations...)
 	}
+}
+
+// IsReservedAnnotationKey reports whether key is in ReservedAnnotationDomain or a subdomain.
+func IsReservedAnnotationKey(key string) bool {
+	prefix, _, hasPrefix := strings.Cut(key, "/")
+	return hasPrefix && (prefix == controllerconsts.ReservedAnnotationDomain || strings.HasSuffix(prefix, "."+controllerconsts.ReservedAnnotationDomain))
+}
+
+// KeysToCopy returns the keys to copy from a job into its Workload.
+// CustomMetricLabels and AnnotationKeysToCopy are checked only here.
+func KeysToCopy(log logr.Logger, cfg *configapi.Configuration) (labelKeysToCopy, annotationsToCopy sets.Set[string]) {
+	labelKeysToCopy = sets.New(cfg.Integrations.LabelKeysToCopy...)
+	annotationsToCopy = sets.New[string]()
+	if features.Enabled(features.CustomMetricLabels) {
+		metricLabels, metricAnnotations := metrics.WorkloadCustomLabelSources(cfg.Metrics.CustomLabels)
+		labelKeysToCopy = labelKeysToCopy.Union(metricLabels)
+		annotationsToCopy = annotationsToCopy.Union(metricAnnotations)
+	}
+	// With the gate off, the sets are the ones built before the field existed.
+	if !features.Enabled(features.AnnotationKeysToCopy) {
+		if len(cfg.Integrations.AnnotationKeysToCopy) > 0 {
+			log.V(1).Info("integrations.annotationKeysToCopy is ignored because the AnnotationKeysToCopy feature gate is disabled")
+		}
+		return labelKeysToCopy, annotationsToCopy
+	}
+	annotationsToCopy.Insert(cfg.Integrations.AnnotationKeysToCopy...)
+	reserved := sets.New[string]()
+	for key := range annotationsToCopy {
+		if IsReservedAnnotationKey(key) {
+			reserved.Insert(key)
+		}
+	}
+	if reserved.Len() > 0 {
+		annotationsToCopy = annotationsToCopy.Difference(reserved)
+		log.V(1).Info("Annotation keys in the reserved domain are not added to the keys to copy. Kueue's own copy rules for its keys still apply",
+			"domain", controllerconsts.ReservedAnnotationDomain, "annotations", sets.List(reserved))
+	}
+	return labelKeysToCopy, annotationsToCopy
 }
 
 // WithQueues adds the queue manager.
@@ -372,6 +409,8 @@ func (r *JobReconciler) ReconcileGenericJob(ctx context.Context, req ctrl.Reques
 
 	defer func() {
 		err = r.ignoreUnretryableError(log, err)
+		// controller-runtime logs the returned error without the gvk of log.
+		err = utillogging.ErrorWithValues(err, "gvk", job.GVK())
 	}()
 
 	loadResult, err := r.loadJob(ctx, &req.NamespacedName, job)
@@ -481,6 +520,11 @@ func (r *JobReconciler) ReconcileGenericJob(ctx context.Context, req ctrl.Reques
 
 	if done, result, err := r.reconcileNotAdmittedJob(ctx, job, wl); done {
 		return result, err
+	}
+
+	// Evict the over-target Pods of a partial-preemption target (reactive downscaling).
+	if err := r.reconcilePartialPreemption(ctx, job, wl); err != nil {
+		return ctrl.Result{}, err
 	}
 
 	// Workload is admitted and job is running, nothing to do. For elastic jobs,
@@ -640,7 +684,7 @@ func (r *JobReconciler) syncCustomWorkloadActivation(ctx context.Context, job Ge
 }
 
 func (r *JobReconciler) reconcileFinishedWorkload(ctx context.Context, job GenericJob, wl *kueue.Workload) (done bool, result ctrl.Result, err error) {
-	if wl != nil && workloadfinish.IsFinished(wl) {
+	if wl != nil && workload.IsFinished(wl) {
 		if err := r.finalizeJob(ctx, job); err != nil {
 			return true, ctrl.Result{}, err
 		}
@@ -688,12 +732,12 @@ func (r *JobReconciler) reconcileOnHold(ctx context.Context, job GenericJob, wl 
 func (r *JobReconciler) reconcileFinishedJob(ctx context.Context, job GenericJob, wl *kueue.Workload) (done bool, result ctrl.Result, err error) {
 	if message, success, finished := job.Finished(ctx); finished {
 		ctrl.LoggerFrom(ctx).V(3).Info("Job is finished")
-		if wl != nil && !workloadfinish.IsFinished(wl) {
+		if wl != nil && !workload.IsFinished(wl) {
 			reason := kueue.WorkloadFinishedReasonSucceeded
 			if !success {
 				reason = kueue.WorkloadFinishedReasonFailed
 			}
-			err := workloadfinish.Finish(ctx, r.client, wl, reason, message, r.clock)
+			err := workload.Finish(ctx, r.client, wl, reason, message, r.clock)
 			if err != nil && !apierrors.IsNotFound(err) {
 				return true, ctrl.Result{}, err
 			}
@@ -772,6 +816,10 @@ func (r *JobReconciler) reconcileEvicted(ctx context.Context, job GenericJob, wl
 
 func (r *JobReconciler) reconcileSuspendedJob(ctx context.Context, job GenericJob, wl *kueue.Workload) (ctrl.Result, error) {
 	log := ctrl.LoggerFrom(ctx)
+	wl, err := r.admittedSliceReplacedByProbe(ctx, job, wl)
+	if err != nil {
+		return ctrl.Result{}, err
+	}
 	// start the job if the workload has been admitted, and the job is still suspended
 	if workload.IsAdmitted(wl) {
 		log.V(4).Info("Job admitted, unsuspending")
@@ -779,7 +827,7 @@ func (r *JobReconciler) reconcileSuspendedJob(ctx context.Context, job GenericJo
 			if podset.IsPermanent(err) {
 				log.Error(err, "Job cannot start because of a permanent error")
 				// Mark the workload as finished with failure since the is no point to retry.
-				if errUpdateStatus := workloadfinish.Finish(ctx, r.client, wl, FailedToStartFinishedReason, err.Error(), r.clock); errUpdateStatus != nil {
+				if errUpdateStatus := workload.Finish(ctx, r.client, wl, FailedToStartFinishedReason, err.Error(), r.clock); errUpdateStatus != nil {
 					return ctrl.Result{}, fmt.Errorf("finishing Workload %s after permanent start failure: %w", klog.KObj(wl), errUpdateStatus)
 				}
 				return ctrl.Result{}, nil
@@ -799,6 +847,28 @@ func (r *JobReconciler) reconcileSuspendedJob(ctx context.Context, job GenericJo
 
 	log.V(3).Info("Job is suspended and workload not yet admitted by a clusterQueue, nothing to do")
 	return ctrl.Result{}, nil
+}
+
+// admittedSliceReplacedByProbe returns the admitted slice that wl replaces when wl is a pending scale-up probe.
+// Otherwise it returns wl.
+// The job reconciler gets the pending probe while the slice it replaces holds the admission.
+// A suspended job, for example one whose previous slice was preempted, must start on that admitted slice.
+func (r *JobReconciler) admittedSliceReplacedByProbe(ctx context.Context, job GenericJob, wl *kueue.Workload) (*kueue.Workload, error) {
+	key := workloadslicing.ReplacementForKey(wl)
+	if !WorkloadSliceEnabled(job) || key == nil || workload.HasQuotaReservation(wl) {
+		return wl, nil
+	}
+	active, err := workloadslicing.FindLatestActiveWorkload(ctx, r.client, job.Object(), job.GVK())
+	if err != nil {
+		return nil, err
+	}
+	// A slice that is being deleted must not start the job.
+	// The job reconciler does not get that slice while the probe is pending.
+	// The job starts once the scheduler admits the probe and finishes the slice it replaces.
+	if active != nil && workload.Key(active) == *key && workload.IsAdmitted(active) && active.DeletionTimestamp.IsZero() {
+		return active, nil
+	}
+	return wl, nil
 }
 
 func (r *JobReconciler) reconcileNotAdmittedJob(ctx context.Context, job GenericJob, wl *kueue.Workload) (done bool, result ctrl.Result, err error) {
@@ -854,7 +924,7 @@ func (r *JobReconciler) finalizeWorkloads(ctx context.Context, key types.Namespa
 		if jobFound && wl.DeletionTimestamp.IsZero() {
 			continue
 		}
-		if isComposable && !jobFound && wl.DeletionTimestamp.IsZero() && !workloadfinish.IsFinished(wl) {
+		if isComposable && !jobFound && wl.DeletionTimestamp.IsZero() && !workload.IsFinished(wl) {
 			// An empty composable job only means that its member Pods are gone. A
 			// live owner managed by Kueue can still recreate those Pods.
 			hasLiveOwner, err := r.hasLiveManagedOwner(ctx, wl)
@@ -911,7 +981,7 @@ func (r *JobReconciler) clearAdmissionAfterEviction(ctx context.Context, job Gen
 			return false, nil
 		}
 		// The requeued condition status is true only for preemption or node failures.
-		setRequeued := (evCond.Reason == kueue.WorkloadEvictedByPreemption) || (evCond.Reason == kueue.WorkloadEvictedDueToNodeFailures)
+		setRequeued := workload.IsRequeuedOnEviction(evCond.Reason)
 		// A pod-owned Workload dies with its pod; requeuing it would recompute an assignment nothing can consume
 		// (placement drift). A pod that is still suspended (gated) has nothing placed and Stop leaves it in place.
 		// Its Workload must be requeued or both stay stuck.
@@ -928,20 +998,7 @@ func (r *JobReconciler) clearAdmissionAfterEviction(ctx context.Context, job Gen
 			}
 			return false, nil
 		}
-		updated := workload.SetRequeuedCondition(wl, evCond.Reason, evCond.Message, setRequeued)
-		reason := workload.UnadmittedWorkloadReasonWithFallback(
-			kueue.WorkloadQuotaReservedReasonPendingEvaluation,
-			kueue.WorkloadPending, //nolint:staticcheck // SA1019: fallback
-		)
-		if workload.UnsetQuotaReservationWithCondition(
-			wl,
-			reason,
-			evCond.Message,
-			r.clock.Now(),
-		) {
-			updated = true
-		}
-		return updated, nil
+		return workload.ReleaseQuotaAfterEviction(wl, evCond, setRequeued, r.clock.Now()), nil
 	})
 }
 
@@ -957,7 +1014,11 @@ func QueueNameChange(ctx context.Context, c client.Client, job GenericJob, wl *k
 		prevQueueName := wl.Spec.QueueName
 		wl.Spec.QueueName = queueName
 		if err := c.Update(ctx, wl); err != nil {
-			return fmt.Errorf("updating Workload %s queue name: %w", klog.KObj(wl), err)
+			err = fmt.Errorf("updating Workload %s queue name from %q to %q: %w", klog.KObj(wl), prevQueueName, queueName, err)
+			return utillogging.ErrorWithValues(err,
+				"workload", klog.KObj(wl),
+				"previousLocalQueue", klog.KRef(wl.Namespace, string(prevQueueName)),
+				"localQueue", klog.KRef(wl.Namespace, string(queueName)))
 		}
 		ctrl.LoggerFrom(ctx).V(3).Info("Updated Workload queue name",
 			"workload", klog.KObj(wl),
@@ -975,7 +1036,7 @@ func (r *JobReconciler) updateWorkloadPriorityAndQueueName(ctx context.Context, 
 		// A reserved workload can still change its WorkloadPriorityClass, but
 		// cannot move queues. Do not let an illegal queue change block priority.
 		if !job.IsSuspended() || workload.IsAdmitted(wl) || workload.HasQuotaReservation(wl) ||
-			workloadfinish.IsFinished(wl) || !wl.DeletionTimestamp.IsZero() {
+			workload.IsFinished(wl) || !wl.DeletionTimestamp.IsZero() {
 			return
 		}
 		if jobOnHold, ok := job.(JobWithOnHold); ok && jobOnHold.IsOnHold() {
@@ -1000,9 +1061,9 @@ func (r *JobReconciler) shouldSuspendChildJob(ctx context.Context, childJob Gene
 	_, _, finished := childJob.Finished(ctx)
 	if !finished && !childJob.IsSuspended() {
 		if ancestorNotFinishedWorkload, err := r.getLatestNotFinishedWorkloadForObject(ctx, ancestorJob); err != nil {
-			// Logged before returning to keep ancestorJob as a structured key.
-			ctrl.LoggerFrom(ctx).Error(err, "Couldn't get an ancestor job not-finished workload", "ancestorJob", klog.KObj(ancestorJob))
-			return false, fmt.Errorf("getting unfinished Workload for ancestor job %s: %w", klog.KObj(ancestorJob), err)
+			err = fmt.Errorf("getting unfinished Workload for ancestor job %s: %w", klog.KObj(ancestorJob), err)
+			// Attach ancestorJob, so that the record that logs the error keeps it as a structured key.
+			return false, utillogging.ErrorWithValues(err, "ancestorJob", klog.KObj(ancestorJob))
 		} else {
 			if ancestorNotFinishedWorkload == nil {
 				return true, nil
@@ -1011,7 +1072,7 @@ func (r *JobReconciler) shouldSuspendChildJob(ctx context.Context, childJob Gene
 				// With workload slicing, during autoscaling-up, there will be two workloads at certain time for workload slice
 				// replacement. The old one was finished, the new one is going to be admitted. There is no admitted workload in
 				// this case, and we should not suspend the job. As a workaround, check evicted status instead.
-				return workloadevict.IsEvicted(ancestorNotFinishedWorkload), nil
+				return workload.IsEvicted(ancestorNotFinishedWorkload), nil
 			}
 			// For none workload slicing, suspend the job if workload not admitted
 			return !workload.IsAdmitted(ancestorNotFinishedWorkload), nil
@@ -1021,7 +1082,7 @@ func (r *JobReconciler) shouldSuspendChildJob(ctx context.Context, childJob Gene
 }
 
 func (r *JobReconciler) shouldHandleDeletionOfDeactivatedWorkload(wl *kueue.Workload) bool {
-	return r.workloadRetentionPolicy.AfterDeactivatedByKueue != nil && !workload.IsActive(wl) && workloadevict.IsEvictedDueToDeactivationByKueue(wl)
+	return r.workloadRetentionPolicy.AfterDeactivatedByKueue != nil && !workload.IsActive(wl) && workload.IsEvictedDueToDeactivationByKueue(wl)
 }
 
 func (r *JobReconciler) handleWorkloadAfterDeactivatedPolicy(ctx context.Context, job GenericJob, wl *kueue.Workload) (time.Duration, error) {
@@ -1122,7 +1183,8 @@ func (m *IntegrationManager) FindAncestorJobManagedByKueue(ctx context.Context, 
 	var topLevelJob client.Object
 	for {
 		if seen.Has(currentObj.GetUID()) {
-			return nil, fmt.Errorf("%w: %s is its own ancestor", ErrCyclicOwnership, klog.KObj(currentObj))
+			err := fmt.Errorf("%w: %s is its own ancestor", ErrCyclicOwnership, klog.KObj(currentObj))
+			return nil, utillogging.ErrorWithValues(err, "currentObj", klog.KObj(currentObj))
 		}
 		seen.Insert(currentObj.GetUID())
 
@@ -1171,16 +1233,16 @@ func (m *IntegrationManager) FindAncestorJobManagedByKueue(ctx context.Context, 
 	}
 }
 
-// syncWorkloadSlicePriority applies a priority-class label change to the slices
-// a compatible scale decision leaves live. Slice compatibility only considers
-// the pod set shape, so the label change arrives here with the old priority
+// syncWorkloadSliceState applies a priority-class label change and the partial-preemption
+// opt-in to the slices a compatible scale decision leaves live. Slice compatibility only
+// considers the pod set shape, so these job-level changes arrive here with the old values
 // still on the slice.
 //
 // While a scale-up waits for quota the admitted slice is kept alongside its
 // pending replacement and only the replacement is returned, but both are
 // ordered against other Workloads during preemption, so updating one alone
 // would split the Job's priority. wl is nil when a new slice is to be created.
-func (r *JobReconciler) syncWorkloadSlicePriority(ctx context.Context, job GenericJob, object client.Object, wl *kueue.Workload) error {
+func (r *JobReconciler) syncWorkloadSliceState(ctx context.Context, job GenericJob, object client.Object, wl *kueue.Workload) error {
 	log := ctrl.LoggerFrom(ctx)
 
 	// Quota-reserved rather than admitted: FindLatestActiveWorkload selects on
@@ -1198,7 +1260,10 @@ func (r *JobReconciler) syncWorkloadSlicePriority(ctx context.Context, job Gener
 	// The quota-reserved/no-priorityClassRef legality check lives in
 	// UpdateWorkloadPriority so the ordinary Job and LeaderWorkerSet paths, which
 	// reach the shared helper without this caller's filtering, get the same guard.
-	return r.updateWorkloadPriorityAndQueueName(ctx, job, live...)
+	if err := r.updateWorkloadPriorityAndQueueName(ctx, job, live...); err != nil {
+		return err
+	}
+	return UpdatePartialPreemptionAnnotation(ctx, r.client, job.Object(), live...)
 }
 
 // workloadOwnedBy reports whether the workload is already associated with the
@@ -1264,7 +1329,7 @@ func (r *JobReconciler) ensureOneWorkload(ctx context.Context, job GenericJob, o
 		// reservation. A finished workload owned by this job is still
 		// returned, so that the job is finalized and the workload finalizer is
 		// removed as usual.
-		if workloadfinish.IsFinished(wl) && !workloadOwnedBy(wl, job) {
+		if workload.IsFinished(wl) && !workloadOwnedBy(wl, job) {
 			log.V(3).Info(
 				"Skipping finished prebuilt Workload",
 				"workload", klog.KObj(wl),
@@ -1350,7 +1415,7 @@ func (r *JobReconciler) ensureOneWorkload(ctx context.Context, job GenericJob, o
 			return nil, err
 		}
 		if compatible {
-			if err := r.syncWorkloadSlicePriority(ctx, job, object, wl); err != nil {
+			if err := r.syncWorkloadSliceState(ctx, job, object, wl); err != nil {
 				return nil, err
 			}
 			if wl != nil {
@@ -1440,6 +1505,10 @@ func (r *JobReconciler) ensureOneWorkload(ctx context.Context, job GenericJob, o
 			if err := UpdateAdmissionGatedBy(ctx, r.client, r.record, job.Object(), match); err != nil {
 				return nil, err
 			}
+		}
+
+		if err := UpdatePartialPreemptionAnnotation(ctx, r.client, job.Object(), match); err != nil {
+			return nil, err
 		}
 
 		if err := r.updateWorkloadPriorityAndQueueName(ctx, job, match); err != nil {
@@ -1567,7 +1636,7 @@ const (
 func SyncWaitForPodsReady(ctx context.Context, obj client.Object, wl *kueue.Workload) (persist bool, event WaitForPodsReadyEvent) {
 	desiredCfg, err := waitforpodsready.ParseWaitForPodsReady(obj)
 	if err != nil {
-		ctrl.LoggerFrom(ctx).V(2).Info("Failed to parse WaitForPodsReady annotation", "error", err)
+		ctrl.LoggerFrom(ctx).V(3).Info("Failed to parse WaitForPodsReady annotation", "error", err)
 		return false, WaitForPodsReadyEventNone
 	}
 
@@ -1857,7 +1926,7 @@ func (r *JobReconciler) ensurePrebuiltWorkloadInSync(ctx context.Context, wl *ku
 		}
 		// mark the workload as finished
 		msg := "The prebuilt workload is out of sync with its user job"
-		return false, workloadfinish.Finish(ctx, r.client, wl, kueue.WorkloadFinishedReasonOutOfSync, msg, r.clock)
+		return false, workload.Finish(ctx, r.client, wl, kueue.WorkloadFinishedReasonOutOfSync, msg, r.clock)
 	}
 	return true, nil
 }
@@ -1973,7 +2042,10 @@ func (r *JobReconciler) updateWorkloadToMatchJob(ctx context.Context, job Generi
 	if err != nil {
 		return nil, fmt.Errorf("can't construct workload for update: %w", err)
 	}
+	// The priority boost is not derived from the job, so keep the value set on the workload.
+	newWl.Spec.PriorityBoost = wl.Spec.PriorityBoost
 	wl.Spec = newWl.Spec
+	PropagatePartialPreemptionAnnotation(job.Object(), wl)
 	if err = r.client.Update(ctx, wl); err != nil {
 		return nil, fmt.Errorf("updating existed workload: %w", err)
 	}
@@ -2311,6 +2383,8 @@ func (r *JobReconciler) prepareWorkload(ctx context.Context, job GenericJob, wl 
 		return err
 	}
 
+	PropagatePartialPreemptionAnnotation(job.Object(), wl)
+
 	// Elastic jobs only get their elastic annotation in prepareWorkloadSlice, so it must run before
 	// clearUnusableMinCounts: MinCountsUsable recognizes elastic workloads by that annotation and
 	// would otherwise drop the minCounts of elastic partial scale-up workloads before the annotation
@@ -2330,6 +2404,22 @@ func (r *JobReconciler) prepareWorkload(ctx context.Context, job GenericJob, wl 
 	return nil
 }
 
+// ExtractPriority resolves the priority the Workload should carry: from the
+// WorkloadPriorityClass the kueue.x-k8s.io/priority-class label names, and
+// otherwise from the scheduling.k8s.io PriorityClass the job names, either
+// through the integration's own accessor or through the first PodSet template
+// that sets one.
+//
+// A named class that does not exist is reported as a Warning event on the
+// object, here rather than from the error, which the callers aggregate and can
+// drop. Only a lookup a name sent us on reports, since that is the only case
+// where the missing class is known to be the one the object asked for rather
+// than a guess: an empty name resolves the cluster default, which names no
+// class, and a NotFound raised anywhere else keeps its existing handling.
+//
+// The event does not stand in for the error, which is returned unchanged, so
+// the reconcile still fails and no Workload is created or updated. A later
+// reconciliation succeeds once the class exists.
 func ExtractPriority(
 	ctx context.Context,
 	c client.Client,
@@ -2340,19 +2430,38 @@ func ExtractPriority(
 ) (*kueue.PriorityClassRef, int32, error) {
 	if workloadPriorityClass := WorkloadPriorityClassName(obj); len(workloadPriorityClass) > 0 {
 		ref, priority, err := utilpriority.GetPriorityFromWorkloadPriorityClass(ctx, c, workloadPriorityClass)
-		// Reported here rather than from the error, which the callers
-		// aggregate and can drop. Only reached when the label named a class,
-		// so a NotFound is that class and not one of the fallbacks below.
 		if apierrors.IsNotFound(err) {
 			r.Eventf(obj, nil, corev1.EventTypeWarning, ReasonWorkloadPriorityClassNotFound,
 				"WorkloadPriorityClassNotFound", "WorkloadPriorityClass %q not found", workloadPriorityClass)
 		}
 		return ref, priority, err
 	}
-	if customPriorityClassFunc != nil {
-		return utilpriority.GetPriorityFromPriorityClass(ctx, c, customPriorityClassFunc())
+
+	priorityClassName := resolvePriorityClassName(podSets, customPriorityClassFunc)
+	// A name the integration's accessor returns may appear in no Pod template, and
+	// even a name from a Pod template is only refused by the API server once a Pod
+	// is created, which a suspended job never does, so this lookup is where a
+	// missing class has to be noticed.
+	ref, priority, err := utilpriority.GetPriorityFromPriorityClass(ctx, c, priorityClassName)
+	// An empty name resolved the cluster default instead, so there is no class
+	// the object asked for that a message could name.
+	if len(priorityClassName) > 0 && apierrors.IsNotFound(err) {
+		r.Eventf(obj, nil, corev1.EventTypeWarning, ReasonPriorityClassNotFound,
+			"PriorityClassNotFound", "PriorityClass %q not found", priorityClassName)
 	}
-	return utilpriority.GetPriorityFromPriorityClass(ctx, c, extractPriorityFromPodSets(podSets))
+	return ref, priority, err
+}
+
+// resolvePriorityClassName returns the PriorityClass name the object asks for.
+// The integration's own accessor wins over the PodSets, and can name a class
+// that no Pod template carries: MPIJob and the Kubeflow jobs read
+// .spec.runPolicy.schedulingPolicy.priorityClass ahead of their replica
+// templates.
+func resolvePriorityClassName(podSets []kueue.PodSet, customPriorityClassFunc func() string) string {
+	if customPriorityClassFunc != nil {
+		return customPriorityClassFunc()
+	}
+	return extractPriorityFromPodSets(podSets)
 }
 
 func extractPriorityFromPodSets(podSets []kueue.PodSet) string {
@@ -2405,9 +2514,23 @@ func getPodSetsInfoFromStatus(ctx context.Context, c client.Client, w *kueue.Wor
 				}
 			}
 		}
+		addCapacityBufferGate(&info)
 		podSetsInfo[i] = info
 	}
 	return podSetsInfo, nil
+}
+
+// The CapacityBuffer check cannot set scheduling gates through PodSetUpdate,
+// so it marks the PodSet with an annotation instead. The gate lets the
+// CapacityBuffer keep the capacity until all the Pods of the PodSet exist.
+func addCapacityBufferGate(info *podset.PodSetInfo) {
+	if !features.Enabled(features.CapacityBufferACC) {
+		return
+	}
+	if info.Annotations[kueuealpha.CapacityBufferGatedAnnotation] != "true" {
+		return
+	}
+	info.SchedulingGates = append(info.SchedulingGates, corev1.PodSchedulingGate{Name: kueuealpha.CapacityBufferSchedulingGate})
 }
 
 // podSetAssignmentsInSpecOrder reorders the admission, which lists the members
@@ -2445,9 +2568,24 @@ func (r *JobReconciler) handleJobWithNoWorkload(ctx context.Context, job Generic
 
 	prebuiltWorkload := PrebuiltWorkloadNameFor(job.Object())
 	if prebuiltWorkload != "" {
-		// Stop the job if not already suspended
-		if stopErr := r.stopJob(ctx, job, nil, StopReasonNoMatchingWorkload, "missing workload"); stopErr != nil {
-			return stopErr
+		replacement, err := r.admittedReplacementOfPrebuiltSlice(ctx, object, prebuiltWorkload)
+		if err != nil {
+			return err
+		}
+		if replacement == nil {
+			// Stop the job if not already suspended
+			if stopErr := r.stopJob(ctx, job, nil, StopReasonNoMatchingWorkload, "missing workload"); stopErr != nil {
+				return stopErr
+			}
+		} else {
+			// With MultiKueue autoscaling, an old slice can be finished as replaced
+			// before this Job adopts it (sets its owner reference). The MultiKueue
+			// manager then repoints the Job to the new slice, so do not stop the Job.
+			// The ErrPrebuiltWorkloadNotFound below retries this reconcile until then.
+			log.V(3).Info("Waiting for the Job to be pointed at the replacement of its prebuilt Workload",
+				"workload", klog.KRef(object.GetNamespace(), prebuiltWorkload),
+				"replacement", klog.KObj(replacement),
+			)
 		}
 	}
 
@@ -2473,6 +2611,10 @@ func (r *JobReconciler) handleJobWithNoWorkload(ctx context.Context, job Generic
 		return err
 	}
 	if err = r.client.Create(ctx, wl); err != nil {
+		if !apierrors.IsAlreadyExists(err) {
+			message := api.TruncateEventMessage(fmt.Sprintf("Failed to create Workload: %v", err))
+			r.record.Eventf(object, nil, corev1.EventTypeWarning, ReasonFailedCreateWorkload, ReasonFailedCreateWorkload, "%s", message)
+		}
 		return err
 	}
 	r.record.Eventf(object, nil, corev1.EventTypeNormal, ReasonCreatedWorkload, "CreatedWorkload",
@@ -2481,6 +2623,23 @@ func (r *JobReconciler) handleJobWithNoWorkload(ctx context.Context, job Generic
 	RecordWorkloadCreationLatency(ctx, job.Object(), job.GVK().Kind, wl, r.queues, r.customLabels, r.RoleTracker())
 
 	return nil
+}
+
+// admittedReplacementOfPrebuiltSlice returns the admitted, unfinished slice
+// that replaces the prebuilt workload of a workload-slice Job, when that
+// prebuilt workload was finished by a slice replacement. Otherwise, it returns nil.
+func (r *JobReconciler) admittedReplacementOfPrebuiltSlice(ctx context.Context, object client.Object, prebuiltWorkload string) (*kueue.Workload, error) {
+	if !workloadslicing.Enabled(object) {
+		return nil, nil
+	}
+	wl := &kueue.Workload{}
+	if err := r.client.Get(ctx, types.NamespacedName{Name: prebuiltWorkload, Namespace: object.GetNamespace()}, wl); err != nil {
+		return nil, client.IgnoreNotFound(err)
+	}
+	if !workloadslicing.IsReplaced(wl.Status) {
+		return nil, nil
+	}
+	return workloadslicing.FindLatestAdmittedWorkloadForSlice(ctx, r.client, wl.Namespace, workloadslicing.SliceName(wl))
 }
 
 func (r *JobReconciler) ignoreUnretryableError(log logr.Logger, err error) error {
@@ -2549,21 +2708,21 @@ func (r *JobReconciler) reconcilePodsReadyCondition(ctx context.Context, job Gen
 			admittedCond := apimeta.FindStatusCondition(wl.Status.Conditions, kueue.WorkloadAdmitted)
 			admittedUntilReadyWaitTime := condition.LastTransitionTime.Sub(admittedCond.LastTransitionTime.Time)
 			metrics.ReportAdmittedUntilReadyWaitTime(cqName, priorityClassName, admittedUntilReadyWaitTime, r.customLabels.CQGet(cqName), r.roleTracker)
-			if r.cache.ShouldExposeLocalQueueMetricsForWorkload(log, wl) {
+			r.cache.RecordLocalQueueMetricsForWorkload(log, wl, func() {
 				lqRef := metrics.LQRefFromWorkload(wl)
 				lqCustomLabels := r.customLabels.LQGet(utilqueue.KeyFromWorkload(wl))
 				metrics.LocalQueueReadyWaitTime(lqRef, priorityClassName, queuedUntilReadyWaitTime, lqCustomLabels, r.roleTracker)
 				metrics.ReportLocalQueueAdmittedUntilReadyWaitTime(lqRef, priorityClassName, admittedUntilReadyWaitTime, lqCustomLabels, r.roleTracker)
-			}
+			})
 		case kueue.WorkloadRecovered:
 			if prevPodsReadyReason == kueue.WorkloadWaitForRecovery {
 				recoveryWaitTime := condition.LastTransitionTime.Sub(prevPodsReadyTransitionTime)
 				metrics.ReportWorkloadRecoveryWaitTime(cqName, priorityClassName, recoveryWaitTime, r.customLabels.CQGet(cqName), r.roleTracker)
-				if r.cache.ShouldExposeLocalQueueMetricsForWorkload(log, wl) {
+				r.cache.RecordLocalQueueMetricsForWorkload(log, wl, func() {
 					lqRef := metrics.LQRefFromWorkload(wl)
 					lqCustomLabels := r.customLabels.LQGet(utilqueue.KeyFromWorkload(wl))
 					metrics.ReportLocalQueueWorkloadRecoveryWaitTime(lqRef, priorityClassName, recoveryWaitTime, lqCustomLabels, r.roleTracker)
-				}
+				})
 			}
 		}
 	}

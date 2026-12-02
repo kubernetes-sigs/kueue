@@ -1676,10 +1676,7 @@ func TestReconcile(t *testing.T) {
 			},
 		},
 		"no pods but a current condition and enough reclaimable pods report all pods scheduled": {
-			features: map[featuregate.Feature]bool{
-				features.WaitForPodsReadyUnscheduledTimeout: true,
-				features.ReclaimablePods:                    true,
-			},
+			features: map[featuregate.Feature]bool{features.WaitForPodsReadyUnscheduledTimeout: true},
 			workloads: []*kueue.Workload{
 				utiltestingapi.MakeWorkload(testWorkload, testNamespace).
 					UID(testWorkloadUID).
@@ -1737,10 +1734,7 @@ func TestReconcile(t *testing.T) {
 			},
 		},
 		"no pods and no condition with enough reclaimable pods leaves the workload untouched": {
-			features: map[featuregate.Feature]bool{
-				features.WaitForPodsReadyUnscheduledTimeout: true,
-				features.ReclaimablePods:                    true,
-			},
+			features: map[featuregate.Feature]bool{features.WaitForPodsReadyUnscheduledTimeout: true},
 			workloads: []*kueue.Workload{
 				utiltestingapi.MakeWorkload(testWorkload, testNamespace).
 					UID(testWorkloadUID).
@@ -2028,10 +2022,7 @@ func TestReconcile(t *testing.T) {
 			},
 		},
 		"only failed pods with enough reclaimable pods do not open the observation": {
-			features: map[featuregate.Feature]bool{
-				features.WaitForPodsReadyUnscheduledTimeout: true,
-				features.ReclaimablePods:                    true,
-			},
+			features: map[featuregate.Feature]bool{features.WaitForPodsReadyUnscheduledTimeout: true},
 			workloads: []*kueue.Workload{
 				utiltestingapi.MakeWorkload(testWorkload, testNamespace).
 					UID(testWorkloadUID).
@@ -2952,10 +2943,7 @@ func TestReconcile(t *testing.T) {
 			},
 		},
 		"reclaimable pods satisfy the grant of deleted succeeded pods": {
-			features: map[featuregate.Feature]bool{
-				features.WaitForPodsReadyUnscheduledTimeout: true,
-				features.ReclaimablePods:                    true,
-			},
+			features: map[featuregate.Feature]bool{features.WaitForPodsReadyUnscheduledTimeout: true},
 			workloads: []*kueue.Workload{
 				utiltestingapi.MakeWorkload(testWorkload, testNamespace).
 					UID(testWorkloadUID).
@@ -3082,10 +3070,7 @@ func TestReconcile(t *testing.T) {
 			},
 		},
 		"reclaimable and succeeded pods are not summed": {
-			features: map[featuregate.Feature]bool{
-				features.WaitForPodsReadyUnscheduledTimeout: true,
-				features.ReclaimablePods:                    true,
-			},
+			features: map[featuregate.Feature]bool{features.WaitForPodsReadyUnscheduledTimeout: true},
 			workloads: []*kueue.Workload{
 				utiltestingapi.MakeWorkload(testWorkload, testNamespace).
 					UID(testWorkloadUID).
@@ -3728,7 +3713,6 @@ func TestReconcile(t *testing.T) {
 		"scale-down while unscheduled preserves the admission count and observation timestamp": {
 			features: map[featuregate.Feature]bool{
 				features.WaitForPodsReadyUnscheduledTimeout: true,
-				features.ElasticJobsViaWorkloadSlices:       true,
 			},
 			workloads: []*kueue.Workload{
 				utiltestingapi.MakeWorkload(testWorkload, testNamespace).
@@ -4217,7 +4201,6 @@ func TestReconcile(t *testing.T) {
 		"elastic scale-down preserves the scheduled observation even with a pending replacement": {
 			features: map[featuregate.Feature]bool{
 				features.WaitForPodsReadyUnscheduledTimeout: true,
-				features.ElasticJobsViaWorkloadSlices:       true,
 			},
 			workloads: []*kueue.Workload{
 				utiltestingapi.MakeWorkload(testWorkload, testNamespace).
@@ -4651,7 +4634,6 @@ func TestReconcile(t *testing.T) {
 		"elastic job: the finished origin slice redirects to the admitted slice": {
 			features: map[featuregate.Feature]bool{
 				features.WaitForPodsReadyUnscheduledTimeout: true,
-				features.ElasticJobsViaWorkloadSlices:       true,
 			},
 			request: &types.NamespacedName{
 				Namespace: testNamespace,
@@ -4771,7 +4753,6 @@ func TestReconcile(t *testing.T) {
 		"elastic job: the replaced slice still admitted redirects to the replacement": {
 			features: map[featuregate.Feature]bool{
 				features.WaitForPodsReadyUnscheduledTimeout: true,
-				features.ElasticJobsViaWorkloadSlices:       true,
 			},
 			request: &types.NamespacedName{
 				Namespace: testNamespace,
@@ -4896,7 +4877,6 @@ func TestReconcile(t *testing.T) {
 		"elastic job: a deleted origin slice resolves to the admitted slice": {
 			features: map[featuregate.Feature]bool{
 				features.WaitForPodsReadyUnscheduledTimeout: true,
-				features.ElasticJobsViaWorkloadSlices:       true,
 			},
 			request: &types.NamespacedName{
 				Namespace: testNamespace,
@@ -4963,7 +4943,6 @@ func TestReconcile(t *testing.T) {
 		"elastic job: a redirect to a variant slice is skipped": {
 			features: map[featuregate.Feature]bool{
 				features.WaitForPodsReadyUnscheduledTimeout: true,
-				features.ElasticJobsViaWorkloadSlices:       true,
 				features.ConcurrentAdmission:                true,
 			},
 			request: &types.NamespacedName{

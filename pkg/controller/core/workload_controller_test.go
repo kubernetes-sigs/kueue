@@ -18,7 +18,7 @@ package core
 
 import (
 	"context"
-	stderrors "errors"
+	"errors"
 	"fmt"
 	"maps"
 	"math"
@@ -34,7 +34,7 @@ import (
 	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
 	resourcev1 "k8s.io/api/resource/v1"
-	"k8s.io/apimachinery/pkg/api/errors"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	apimeta "k8s.io/apimachinery/pkg/api/meta"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -1226,15 +1226,8 @@ type reconcileTestCase struct {
 	additionalObjects         []client.Object
 	cq                        *kueue.ClusterQueue
 	lq                        *kueue.LocalQueue
-	resourceClaims            []*resourcev1.ResourceClaim
-	resourceClaimTemplates    []*resourcev1.ResourceClaimTemplate
 	patchErr                  error
 	listErr                   error
-	wantDRAResourceTotal      *int64
-	wantAbsentDRAResources    []corev1.ResourceName
-	wantWorkloadsInQueue      *int
-	wantWorkloadInHeap        *bool
-	wantWorkloadInadmissible  *bool
 	wantPendingWorkloads      map[kueue.ClusterQueueReference]map[workload.Reference]*workload.Info
 	wantWorkload              *kueue.Workload
 	wantWorkloadUseMergePatch *kueue.Workload // workload version to compensate for the difference between use of Apply and Merge patch in FakeClient
@@ -1244,6 +1237,7 @@ type reconcileTestCase struct {
 	wantResult                reconcile.Result
 	reconcilerOpts            []Option
 	beforeReconcile           func(context.Context, client.Client, *qcache.Manager)
+	verify                    func(t *testing.T, qManager *qcache.Manager, cqName kueue.ClusterQueueReference)
 }
 
 func TestPendingEventsPreserveAssumedReservation(t *testing.T) {
@@ -1297,6 +1291,198 @@ func TestPendingEventsPreserveAssumedReservation(t *testing.T) {
 			if usage.ReservingWorkloads != 1 || len(usage.ReservedResources) != 1 ||
 				len(usage.ReservedResources[0].Resources) != 1 || usage.ReservedResources[0].Resources[0].Total.Cmp(resource.MustParse("2")) != 0 {
 				t.Fatalf("pending event changed assumed quota: %+v", usage)
+			}
+		})
+	}
+}
+
+func TestUpdateElasticWorkloadWithClearedAdmission(t *testing.T) {
+	features.SetFeatureGateDuringTest(t, features.ElasticJobsViaWorkloadSlicesWithTAS, true)
+	now := time.Now().Truncate(time.Second)
+	oldWl := utiltestingapi.MakeWorkload("wl", "ns").
+		Annotation(constants.ElasticJobAnnotation, "true").
+		ReserveQuotaAt(utiltestingapi.MakeAdmission("cq").PodSets(
+			utiltestingapi.MakePodSetAssignment("main").Count(1).TopologyAssignment(
+				utiltestingapi.MakeTopologyAssignment([]string{corev1.LabelHostname}).
+					Domains(utiltestingapi.MakeTopologyDomainAssignment([]string{"node"}, 1).Obj()).Obj(),
+			).Obj(),
+		).Obj(), now).
+		AdmittedAt(true, now).Obj()
+	newWl := oldWl.DeepCopy()
+	newWl.Status.Admission = nil
+	apimeta.RemoveStatusCondition(&newWl.Status.Conditions, kueue.WorkloadQuotaReserved)
+
+	cl := utiltesting.NewClientBuilder().Build()
+	cqCache := schdcache.New(cl)
+	qManager := qcache.NewManagerForUnitTests(cl, cqCache)
+	reconciler := NewWorkloadReconciler(cl, qManager, cqCache, &utiltesting.EventRecorder{})
+	ctx, _ := utiltesting.ContextWithLog(t)
+	updated := reconciler.handleUpdate(ctx, event.TypedUpdateEvent[*kueue.Workload]{ObjectOld: oldWl, ObjectNew: newWl})
+
+	if !updated {
+		t.Fatal("Update rejected an elastic workload with cleared admission")
+	}
+}
+
+func TestUpdateRequeuesAfterTopologyAssignmentShrinks(t *testing.T) {
+	now := time.Now().Truncate(time.Second)
+	originalAssignment := utiltestingapi.MakeTopologyAssignment([]string{corev1.LabelHostname}).
+		Domains(utiltestingapi.MakeTopologyDomainAssignment([]string{"n1"}, 2).Obj(),
+			utiltestingapi.MakeTopologyDomainAssignment([]string{"n2"}, 2).Obj()).Obj()
+	shrunkAssignment := utiltestingapi.MakeTopologyAssignment([]string{corev1.LabelHostname}).
+		Domains(utiltestingapi.MakeTopologyDomainAssignment([]string{"n2"}, 2).Obj()).Obj()
+	cases := map[string]struct {
+		assignment   *kueue.TopologyAssignment
+		count        int
+		elasticTAS   bool
+		wantRequeued bool
+	}{
+		"topology reservation shrinks": {
+			assignment:   shrunkAssignment,
+			count:        2,
+			elasticTAS:   true,
+			wantRequeued: true,
+		},
+		"topology reservation is cleared": {
+			elasticTAS:   true,
+			wantRequeued: true,
+		},
+		"topology reservation is unchanged": {
+			assignment: originalAssignment,
+			count:      2,
+			elasticTAS: true,
+		},
+		"elastic TAS is disabled": {
+			assignment: shrunkAssignment,
+			count:      2,
+		},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			features.SetFeatureGateDuringTest(t, features.ElasticJobsViaWorkloadSlicesWithTAS, tc.elasticTAS)
+			ctx, log := utiltesting.ContextWithLog(t)
+			waiter := utiltestingapi.MakeWorkload("waiter", "ns").Queue("lq").Obj()
+			cl := utiltesting.NewClientBuilder().WithObjects(utiltesting.MakeNamespace("ns"), waiter).
+				WithIndex(&corev1.LimitRange{}, utilindexer.LimitRangeHasContainerOrPodType, utilindexer.IndexLimitRangeHasContainerOrPodType).Build()
+			cqCache := schdcache.New(cl)
+			qManager, requeuer := qcache.NewManagerForUnitTestsWithRequeuer(cl, nil,
+				qcache.WithPreemptionExpectations(preemptexpectations.New()))
+			reconciler := NewWorkloadReconciler(cl, qManager, cqCache, &utiltesting.EventRecorder{})
+			setupClusterQueue(ctx, t, cl, qManager, cqCache, utiltestingapi.MakeClusterQueue("cq").Active(metav1.ConditionTrue).Obj(), false)
+			setupLocalQueue(ctx, t, cl, qManager, utiltestingapi.MakeLocalQueue("lq", "ns").ClusterQueue("cq").Obj(), false)
+
+			holder := utiltestingapi.MakeWorkload("holder", "ns").Queue("lq").
+				Annotation(constants.ElasticJobAnnotation, "true").
+				PodSets(*utiltestingapi.MakePodSet("main", tc.count).Obj())
+			oldWl := holder.Clone().ReserveQuotaAt(utiltestingapi.MakeAdmission("cq").PodSets(
+				utiltestingapi.MakePodSetAssignment("main").Count(4).TopologyAssignment(originalAssignment).Obj(),
+			).Obj(), now).AdmittedAt(true, now).Obj()
+			if err := qManager.AddOrUpdateWorkload(ctx, log, holder.Obj()); err != nil {
+				t.Fatalf("Could not add holder: %v", err)
+			}
+			reconciler.handleUpdate(ctx, event.TypedUpdateEvent[*kueue.Workload]{ObjectOld: holder.Obj(), ObjectNew: oldWl})
+			requeuer.ProcessRequeues(ctx)
+
+			if err := qManager.AddOrUpdateWorkload(ctx, log, waiter); err != nil {
+				t.Fatalf("Could not add waiter: %v", err)
+			}
+			heads := qManager.Heads(ctx)
+			if len(heads) != 1 {
+				t.Fatalf("Got %d queue heads, want 1", len(heads))
+			}
+			qManager.RequeueWorkload(ctx, &heads[0].Info, qcache.RequeueReasonNoFit, qcache.QuotaReservedReasonWaitingForQuota)
+			if !workloadRefInDump(qManager.DumpInadmissible(), "cq", workload.Key(waiter)) {
+				t.Fatal("Waiter was not placed in the inadmissible queue")
+			}
+
+			// Only the topology assignment changes; no count, reclaim, or priority event can wake the waiter.
+			newWl := oldWl.DeepCopy()
+			newWl.Status.Admission.PodSetAssignments[0].TopologyAssignment = tc.assignment
+			reconciler.handleUpdate(ctx, event.TypedUpdateEvent[*kueue.Workload]{ObjectOld: oldWl, ObjectNew: newWl})
+			requeuer.ProcessRequeues(ctx)
+			if got := workloadRefInDump(qManager.Dump(), "cq", workload.Key(waiter)); got != tc.wantRequeued {
+				t.Errorf("Waiter in active queue = %v, want %v", got, tc.wantRequeued)
+			}
+		})
+	}
+}
+
+// Deleting an assumed Workload after its LocalQueue must still request its
+// ClusterQueue, or the finalizer stays until an unrelated event. A Workload
+// moved to another LocalQueue after the assumption must request both queues.
+func TestDeleteAssumedWorkloadRequestsClusterQueue(t *testing.T) {
+	cases := map[string]struct {
+		localQueueDeleted bool
+		movedToQueue      kueue.LocalQueueName
+		wantCQs           []kueue.ClusterQueueReference
+		wantLQs           []kueue.LocalQueueName
+	}{
+		"LocalQueue present": {
+			wantCQs: []kueue.ClusterQueueReference{"cq"},
+			wantLQs: []kueue.LocalQueueName{"lq"},
+		},
+		"LocalQueue deleted": {
+			localQueueDeleted: true,
+			wantCQs:           []kueue.ClusterQueueReference{"cq"},
+			wantLQs:           []kueue.LocalQueueName{"lq"},
+		},
+		"Workload moved to another LocalQueue": {
+			movedToQueue: "other-lq",
+			wantCQs:      []kueue.ClusterQueueReference{"cq", "other-cq"},
+			wantLQs:      []kueue.LocalQueueName{"lq", "other-lq"},
+		},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			ctx, log := utiltesting.ContextWithLog(t)
+			cl := utiltesting.NewClientBuilder().Build()
+			cache := schdcache.New(cl)
+			queues := qcache.NewManagerForUnitTests(cl, cache, qcache.WithPreemptionExpectations(preemptexpectations.New()))
+			setupClusterQueue(ctx, t, cl, queues, cache, utiltestingapi.MakeClusterQueue("cq").Active(metav1.ConditionTrue).Obj(), false)
+			setupClusterQueue(ctx, t, cl, queues, cache, utiltestingapi.MakeClusterQueue("other-cq").Active(metav1.ConditionTrue).Obj(), false)
+			if !tc.localQueueDeleted {
+				setupLocalQueue(ctx, t, cl, queues, utiltestingapi.MakeLocalQueue("lq", "ns").ClusterQueue("cq").Obj(), false)
+			}
+			setupLocalQueue(ctx, t, cl, queues, utiltestingapi.MakeLocalQueue("other-lq", "ns").ClusterQueue("other-cq").Obj(), false)
+			lqReconciler := NewLocalQueueReconciler(cl, queues, cache)
+			cqReconciler := NewClusterQueueReconciler(cl, queues, cache)
+			r := NewWorkloadReconciler(cl, queues, cache, &utiltesting.EventRecorder{},
+				WithPreemptionExpectations(preemptexpectations.New()), WithWorkloadUpdateWatchers(lqReconciler, cqReconciler))
+			// Watchers send into buffered channels before returning, so a non-blocking drain collects every request.
+			requested := func() (cqs []kueue.ClusterQueueReference, lqs []kueue.LocalQueueName) {
+				for {
+					select {
+					case e := <-cqReconciler.nonCQObjectUpdateCh:
+						cqs = slices.AppendSeq(cqs, e.Object)
+					case e := <-lqReconciler.wlUpdateCh:
+						lqs = append(lqs, e.Object.(*kueue.Workload).Spec.QueueName)
+					default:
+						return cqs, lqs
+					}
+				}
+			}
+			pending := utiltestingapi.MakeWorkload("wl", "ns").Queue("lq").Request(corev1.ResourceCPU, "1")
+			if !cache.AddOrUpdateWorkload(ctx, log, pending.Clone().SimpleReserveQuota("cq", "rf", time.Now()).Obj()) {
+				t.Fatal("adding scheduler assumption")
+			}
+			deleted := pending.Obj()
+			if tc.movedToQueue != "" {
+				deleted = pending.Clone().Queue(tc.movedToQueue).Obj()
+				r.handleUpdate(ctx, event.TypedUpdateEvent[*kueue.Workload]{ObjectOld: pending.Obj(), ObjectNew: deleted})
+				requested()
+			}
+
+			r.handleDelete(ctx, event.TypedDeleteEvent[*kueue.Workload]{Object: deleted})
+
+			if !cache.ClusterQueueEmpty("cq") {
+				t.Fatal("deleted workload is still in the cache")
+			}
+			gotCQs, gotLQs := requested()
+			if diff := cmp.Diff(tc.wantCQs, gotCQs); diff != "" {
+				t.Errorf("requested ClusterQueues (-want,+got):\n%s", diff)
+			}
+			if diff := cmp.Diff(tc.wantLQs, gotLQs); diff != "" {
+				t.Errorf("requested LocalQueues (-want,+got):\n%s", diff)
 			}
 		})
 	}
@@ -1406,6 +1592,83 @@ func TestUpdateRemovesStaleQueueEntryForOnHoldWorkload(t *testing.T) {
 
 	if pending := qManager.PendingWorkloadsInfo("cq"); len(pending) != 0 {
 		t.Fatalf("expected no workloads in pending queue, got %d", len(pending))
+	}
+}
+
+func TestUpdateRequeuesForPodPriorityBoost(t *testing.T) {
+	testCases := map[string]struct {
+		boostEnabled bool
+		newBoost     int32
+		newPriority  int32
+		wantRequeued int
+	}{
+		"boost decreases": {
+			boostEnabled: true,
+			newBoost:     -10,
+			newPriority:  100,
+			wantRequeued: 1,
+		},
+		"feature gate is disabled": {
+			newBoost:    -10,
+			newPriority: 100,
+		},
+		"only base priority changes": {
+			boostEnabled: true,
+			newBoost:     10,
+			newPriority:  50,
+		},
+	}
+
+	for name, tc := range testCases {
+		t.Run(name, func(t *testing.T) {
+			features.SetFeatureGateDuringTest(t, features.PriorityBoost, tc.boostEnabled)
+			ctx, log := utiltesting.ContextWithLog(t)
+			now := time.Now()
+			pending := utiltestingapi.MakeWorkload("pending", "ns").Queue("lq").Obj()
+			cl := utiltesting.NewClientBuilder().WithObjects(
+				utiltesting.MakeNamespaceWrapper("ns").Obj(), pending,
+			).Build()
+			cqCache := schdcache.New(cl)
+			qManager, requeuer := qcache.NewManagerForUnitTestsWithRequeuer(cl, cqCache,
+				qcache.WithPreemptionExpectations(preemptexpectations.New()))
+			reconciler := NewWorkloadReconciler(cl, qManager, cqCache, &utiltesting.EventRecorder{})
+			setupClusterQueue(ctx, t, cl, qManager, cqCache,
+				utiltestingapi.MakeClusterQueue("cq").QueueingStrategy(kueue.BestEffortFIFO).Active(metav1.ConditionTrue).Obj(), false)
+			setupLocalQueue(ctx, t, cl, qManager, utiltestingapi.MakeLocalQueue("lq", "ns").ClusterQueue("cq").Obj(), false)
+
+			base := utiltestingapi.MakeWorkload("admitted", "ns").Queue("lq").
+				PodPriorityClassRef("pod-priority").Priority(100).
+				PriorityBoost(10)
+			if err := qManager.AddOrUpdateWorkload(ctx, log, base.Obj()); err != nil {
+				t.Fatalf("adding the workload before admission: %v", err)
+			}
+			admitted := base.Clone().ReserveQuotaAt(utiltestingapi.MakeAdmission("cq").Obj(), now).AdmittedAt(true, now)
+			reconciler.handleUpdate(ctx, event.TypedUpdateEvent[*kueue.Workload]{
+				ObjectOld: base.Obj(),
+				ObjectNew: admitted.Obj(),
+			})
+
+			if err := qManager.AddOrUpdateWorkload(ctx, log, pending); err != nil {
+				t.Fatalf("adding the pending workload: %v", err)
+			}
+			requeuer.ProcessRequeues(ctx)
+			heads := qManager.Heads(ctx)
+			if len(heads) != 1 || workload.Key(heads[0].Obj) != workload.Key(pending) {
+				t.Fatalf("expected only the pending workload at the queue head, got %v", heads)
+			}
+			qManager.RequeueWorkload(ctx, &heads[0].Info, qcache.RequeueReasonGeneric, "")
+			if !workloadRefInDump(qManager.DumpInadmissible(), "cq", workload.Key(pending)) {
+				t.Fatal("expected the pending workload to be inadmissible before the boost update")
+			}
+
+			reconciler.handleUpdate(ctx, event.TypedUpdateEvent[*kueue.Workload]{
+				ObjectOld: admitted.Obj(),
+				ObjectNew: admitted.Clone().Priority(tc.newPriority).PriorityBoost(tc.newBoost).Obj(),
+			})
+			if got := requeuer.ProcessRequeues(ctx); got != tc.wantRequeued {
+				t.Errorf("requeued %d workloads, want %d", got, tc.wantRequeued)
+			}
+		})
 	}
 }
 
@@ -1585,7 +1848,6 @@ func TestUpdateSettlesAfsEntryPenalty(t *testing.T) {
 // keeps mutating the cache, which is why writes to it take the LocalQueue lock.
 // This only fails under -race.
 func TestAfsAccountedUsageReadRace(t *testing.T) {
-	features.SetFeatureGateDuringTest(t, features.AdmissionFairSharing, true)
 	features.SetFeatureGateDuringTest(t, features.AdmissionFairSharingAnchorAtQuotaReservation, true)
 	now := time.Now().Truncate(time.Second)
 	_, reconciler, ctx, log := setupAfsPenaltyTest(t, now)
@@ -1695,7 +1957,7 @@ func TestUpdateSettlesAfsEntryPenaltyPerReservation(t *testing.T) {
 }
 
 func TestReconcile(t *testing.T) {
-	errTest := stderrors.New("test error")
+	errTest := errors.New("test error")
 	_, log := utiltesting.ContextWithLog(t)
 	// the clock is primarily used with second rounded times
 	// use the current time trimmed.
@@ -1908,7 +2170,6 @@ func TestReconcile(t *testing.T) {
 			wantWorkload: nil,
 		},
 		"remove finalizer for deleted orphaned workload with FinishOrphanedWorkloads enabled": {
-			featureGates: map[featuregate.Feature]bool{features.FinishOrphanedWorkloads: true},
 			workload: utiltestingapi.MakeWorkload("unit-test", "ns").Finalizers(kueue.ResourceInUseFinalizerName).
 				DeletionTimestamp(now).
 				Obj(),
@@ -1922,7 +2183,6 @@ func TestReconcile(t *testing.T) {
 			wantWorkload: nil,
 		},
 		"remove finalizer for orphaned workload with JobUID label and FinishOrphanedWorkloads enabled": {
-			featureGates: map[featuregate.Feature]bool{features.FinishOrphanedWorkloads: true},
 			workload: utiltestingapi.MakeWorkload("unit-test", "ns").Finalizers(kueue.ResourceInUseFinalizerName).
 				JobUID("job_uid").
 				Obj(),
@@ -2040,7 +2300,6 @@ func TestReconcile(t *testing.T) {
 				Obj(),
 		},
 		"should handle finished workload logic for orphaned workloads when FinishOrphanedWorkloads enabled": {
-			featureGates: map[featuregate.Feature]bool{features.FinishOrphanedWorkloads: true},
 			workload: utiltestingapi.MakeWorkload("wl", "ns").
 				Finalizers(kueue.ResourceInUseFinalizerName).
 				JobUID("job_uid").
@@ -2067,7 +2326,6 @@ func TestReconcile(t *testing.T) {
 			},
 		},
 		"shouldn't handle finished workload logic for orphaned workloads on error when FinishOrphanedWorkloads enabled": {
-			featureGates: map[featuregate.Feature]bool{features.FinishOrphanedWorkloads: true},
 			workload: utiltestingapi.MakeWorkload("wl", "ns").
 				Finalizers(kueue.ResourceInUseFinalizerName).
 				JobUID("job_uid").
@@ -2719,9 +2977,6 @@ func TestReconcile(t *testing.T) {
 			reconcilerOpts: []Option{},
 		},
 		"workload with existing controller owner should not be finished": {
-			featureGates: map[featuregate.Feature]bool{
-				features.FinishOrphanedWorkloads: true,
-			},
 			workload: utiltestingapi.MakeWorkload("wl", "ns").
 				ControllerReference(batchv1.SchemeGroupVersion.WithKind("Job"), "ownername", "owneruid").
 				Obj(),
@@ -2880,7 +3135,6 @@ func TestReconcile(t *testing.T) {
 		},
 		"reconcile bypassed workload when SchedulingEquivalenceHashing is enabled (stale status -> bypassed status)": {
 			featureGates: map[featuregate.Feature]bool{
-				features.SchedulingEquivalenceHashing:      true,
 				features.UnadmittedWorkloadsObservability:  true,
 				features.UnadmittedWorkloadsExplicitStatus: true,
 			},
@@ -2918,7 +3172,6 @@ func TestReconcile(t *testing.T) {
 		},
 		"reconcile bypassed workload when SchedulingEquivalenceHashing is enabled and UnadmittedWorkloadsExplicitStatus is disabled (no status stamped on creation)": {
 			featureGates: map[featuregate.Feature]bool{
-				features.SchedulingEquivalenceHashing:      true,
 				features.UnadmittedWorkloadsObservability:  true,
 				features.UnadmittedWorkloadsExplicitStatus: false,
 			},
@@ -2944,7 +3197,6 @@ func TestReconcile(t *testing.T) {
 		},
 		"reconcile bypassed workload when SchedulingEquivalenceHashing is enabled (keep detailed scheduler message)": {
 			featureGates: map[featuregate.Feature]bool{
-				features.SchedulingEquivalenceHashing:      true,
 				features.UnadmittedWorkloadsObservability:  true,
 				features.UnadmittedWorkloadsExplicitStatus: true,
 			},
@@ -3058,6 +3310,350 @@ func TestReconcile(t *testing.T) {
 				}).
 				Obj(),
 		},
+		"evicted ownerless unadmitted workload by AdmissionCheck releases quota with Requeued=False": {
+			workload: utiltestingapi.MakeWorkload("wl", "ns").
+				Queue("lq").
+				ReserveQuotaAt(utiltestingapi.MakeAdmission("cq").Obj(), now).
+				AdmissionCheck(kueue.AdmissionCheckState{
+					Name:       "check",
+					State:      kueue.CheckStatePending,
+					RetryCount: new(int32(1)),
+				}).
+				Condition(metav1.Condition{
+					Type:    kueue.WorkloadEvicted,
+					Status:  metav1.ConditionTrue,
+					Reason:  kueue.WorkloadEvictedByAdmissionCheck,
+					Message: "Evicted due to AdmissionCheck in Retry state",
+				}).
+				Obj(),
+			wantWorkload: utiltestingapi.MakeWorkload("wl", "ns").
+				Queue("lq").
+				ReserveQuotaAt(utiltestingapi.MakeAdmission("cq").Obj(), now).
+				AdmissionCheck(kueue.AdmissionCheckState{
+					Name:       "check",
+					State:      kueue.CheckStatePending,
+					RetryCount: new(int32(1)),
+				}).
+				Condition(metav1.Condition{
+					Type:    kueue.WorkloadEvicted,
+					Status:  metav1.ConditionTrue,
+					Reason:  kueue.WorkloadEvictedByAdmissionCheck,
+					Message: "Evicted due to AdmissionCheck in Retry state",
+				}).
+				Condition(metav1.Condition{
+					Type:    kueue.WorkloadRequeued,
+					Status:  metav1.ConditionFalse,
+					Reason:  kueue.WorkloadEvictedByAdmissionCheck,
+					Message: "Evicted due to AdmissionCheck in Retry state",
+				}).
+				Condition(metav1.Condition{
+					Type:    kueue.WorkloadQuotaReserved,
+					Status:  metav1.ConditionFalse,
+					Reason:  kueue.WorkloadQuotaReservedReasonPendingEvaluation,
+					Message: "Evicted due to AdmissionCheck in Retry state",
+				}).
+				Condition(metav1.Condition{
+					Type:    kueue.WorkloadAdmitted,
+					Status:  metav1.ConditionFalse,
+					Reason:  kueue.WorkloadAdmittedReasonNoReservation,
+					Message: "The workload has no reservation",
+				}).
+				Obj(),
+			wantWorkloadUseMergePatch: utiltestingapi.MakeWorkload("wl", "ns").
+				Queue("lq").
+				AdmissionCheck(kueue.AdmissionCheckState{
+					Name:       "check",
+					State:      kueue.CheckStatePending,
+					RetryCount: new(int32(1)),
+				}).
+				Condition(metav1.Condition{
+					Type:    kueue.WorkloadEvicted,
+					Status:  metav1.ConditionTrue,
+					Reason:  kueue.WorkloadEvictedByAdmissionCheck,
+					Message: "Evicted due to AdmissionCheck in Retry state",
+				}).
+				Condition(metav1.Condition{
+					Type:    kueue.WorkloadRequeued,
+					Status:  metav1.ConditionFalse,
+					Reason:  kueue.WorkloadEvictedByAdmissionCheck,
+					Message: "Evicted due to AdmissionCheck in Retry state",
+				}).
+				Condition(metav1.Condition{
+					Type:    kueue.WorkloadQuotaReserved,
+					Status:  metav1.ConditionFalse,
+					Reason:  kueue.WorkloadQuotaReservedReasonPendingEvaluation,
+					Message: "Evicted due to AdmissionCheck in Retry state",
+				}).
+				Condition(metav1.Condition{
+					Type:    kueue.WorkloadAdmitted,
+					Status:  metav1.ConditionFalse,
+					Reason:  kueue.WorkloadAdmittedReasonNoReservation,
+					Message: "The workload has no reservation",
+				}).
+				Obj(),
+		},
+		"evicted ownerless unadmitted workload by Preemption releases quota with Requeued=True": {
+			workload: utiltestingapi.MakeWorkload("wl", "ns").
+				Queue("lq").
+				ReserveQuotaAt(utiltestingapi.MakeAdmission("cq").Obj(), now).
+				Condition(metav1.Condition{
+					Type:    kueue.WorkloadEvicted,
+					Status:  metav1.ConditionTrue,
+					Reason:  kueue.WorkloadEvictedByPreemption,
+					Message: "Preempted to accommodate a higher priority Workload",
+				}).
+				Obj(),
+			wantWorkload: utiltestingapi.MakeWorkload("wl", "ns").
+				Queue("lq").
+				ReserveQuotaAt(utiltestingapi.MakeAdmission("cq").Obj(), now).
+				Condition(metav1.Condition{
+					Type:    kueue.WorkloadEvicted,
+					Status:  metav1.ConditionTrue,
+					Reason:  kueue.WorkloadEvictedByPreemption,
+					Message: "Preempted to accommodate a higher priority Workload",
+				}).
+				Condition(metav1.Condition{
+					Type:    kueue.WorkloadRequeued,
+					Status:  metav1.ConditionTrue,
+					Reason:  kueue.WorkloadEvictedByPreemption,
+					Message: "Preempted to accommodate a higher priority Workload",
+				}).
+				Condition(metav1.Condition{
+					Type:    kueue.WorkloadQuotaReserved,
+					Status:  metav1.ConditionFalse,
+					Reason:  kueue.WorkloadQuotaReservedReasonPendingEvaluation,
+					Message: "Preempted to accommodate a higher priority Workload",
+				}).
+				Condition(metav1.Condition{
+					Type:    kueue.WorkloadAdmitted,
+					Status:  metav1.ConditionFalse,
+					Reason:  kueue.WorkloadAdmittedReasonNoReservation,
+					Message: "The workload has no reservation",
+				}).
+				Obj(),
+			wantWorkloadUseMergePatch: utiltestingapi.MakeWorkload("wl", "ns").
+				Queue("lq").
+				Condition(metav1.Condition{
+					Type:    kueue.WorkloadEvicted,
+					Status:  metav1.ConditionTrue,
+					Reason:  kueue.WorkloadEvictedByPreemption,
+					Message: "Preempted to accommodate a higher priority Workload",
+				}).
+				Condition(metav1.Condition{
+					Type:    kueue.WorkloadRequeued,
+					Status:  metav1.ConditionTrue,
+					Reason:  kueue.WorkloadEvictedByPreemption,
+					Message: "Preempted to accommodate a higher priority Workload",
+				}).
+				Condition(metav1.Condition{
+					Type:    kueue.WorkloadQuotaReserved,
+					Status:  metav1.ConditionFalse,
+					Reason:  kueue.WorkloadQuotaReservedReasonPendingEvaluation,
+					Message: "Preempted to accommodate a higher priority Workload",
+				}).
+				Condition(metav1.Condition{
+					Type:    kueue.WorkloadAdmitted,
+					Status:  metav1.ConditionFalse,
+					Reason:  kueue.WorkloadAdmittedReasonNoReservation,
+					Message: "The workload has no reservation",
+				}).
+				Obj(),
+		},
+		"evicted ownerless unadmitted workload by Deactivated releases quota with Requeued=False": {
+			workload: utiltestingapi.MakeWorkload("wl", "ns").
+				Queue("lq").
+				Active(false).
+				ReserveQuotaAt(utiltestingapi.MakeAdmission("cq").Obj(), now).
+				Condition(metav1.Condition{
+					Type:    kueue.WorkloadEvicted,
+					Status:  metav1.ConditionTrue,
+					Reason:  kueue.WorkloadDeactivated + "DueTo" + kueue.WorkloadEvictedByAdmissionCheck,
+					Message: "The workload is deactivated due to AdmissionCheck in Rejected state",
+				}).
+				Obj(),
+			wantWorkload: utiltestingapi.MakeWorkload("wl", "ns").
+				Queue("lq").
+				Active(false).
+				ReserveQuotaAt(utiltestingapi.MakeAdmission("cq").Obj(), now).
+				Condition(metav1.Condition{
+					Type:    kueue.WorkloadEvicted,
+					Status:  metav1.ConditionTrue,
+					Reason:  kueue.WorkloadDeactivated + "DueTo" + kueue.WorkloadEvictedByAdmissionCheck,
+					Message: "The workload is deactivated due to AdmissionCheck in Rejected state",
+				}).
+				Condition(metav1.Condition{
+					Type:    kueue.WorkloadRequeued,
+					Status:  metav1.ConditionFalse,
+					Reason:  kueue.WorkloadDeactivated + "DueTo" + kueue.WorkloadEvictedByAdmissionCheck,
+					Message: "The workload is deactivated due to AdmissionCheck in Rejected state",
+				}).
+				Condition(metav1.Condition{
+					Type:    kueue.WorkloadQuotaReserved,
+					Status:  metav1.ConditionFalse,
+					Reason:  kueue.WorkloadQuotaReservedReasonPendingEvaluation,
+					Message: "The workload is deactivated due to AdmissionCheck in Rejected state",
+				}).
+				Condition(metav1.Condition{
+					Type:    kueue.WorkloadAdmitted,
+					Status:  metav1.ConditionFalse,
+					Reason:  kueue.WorkloadAdmittedReasonNoReservation,
+					Message: "The workload has no reservation",
+				}).
+				Obj(),
+			wantWorkloadUseMergePatch: utiltestingapi.MakeWorkload("wl", "ns").
+				Queue("lq").
+				Active(false).
+				Condition(metav1.Condition{
+					Type:    kueue.WorkloadEvicted,
+					Status:  metav1.ConditionTrue,
+					Reason:  kueue.WorkloadDeactivated + "DueTo" + kueue.WorkloadEvictedByAdmissionCheck,
+					Message: "The workload is deactivated due to AdmissionCheck in Rejected state",
+				}).
+				Condition(metav1.Condition{
+					Type:    kueue.WorkloadRequeued,
+					Status:  metav1.ConditionFalse,
+					Reason:  kueue.WorkloadDeactivated + "DueTo" + kueue.WorkloadEvictedByAdmissionCheck,
+					Message: "The workload is deactivated due to AdmissionCheck in Rejected state",
+				}).
+				Condition(metav1.Condition{
+					Type:    kueue.WorkloadQuotaReserved,
+					Status:  metav1.ConditionFalse,
+					Reason:  kueue.WorkloadQuotaReservedReasonPendingEvaluation,
+					Message: "The workload is deactivated due to AdmissionCheck in Rejected state",
+				}).
+				Condition(metav1.Condition{
+					Type:    kueue.WorkloadAdmitted,
+					Status:  metav1.ConditionFalse,
+					Reason:  kueue.WorkloadAdmittedReasonNoReservation,
+					Message: "The workload has no reservation",
+				}).
+				Obj(),
+		},
+		"evicted ownerless unadmitted workload consumes DeactivationTarget before releasing quota": {
+			workload: utiltestingapi.MakeWorkload("wl", "ns").
+				Queue("lq").
+				Active(false).
+				ReserveQuotaAt(utiltestingapi.MakeAdmission("cq").Obj(), now).
+				Condition(metav1.Condition{
+					Type:    kueue.WorkloadEvicted,
+					Status:  metav1.ConditionTrue,
+					Reason:  kueue.WorkloadEvictedByPreemption,
+					Message: "Preempted",
+				}).
+				Condition(metav1.Condition{
+					Type:    kueue.WorkloadDeactivationTarget,
+					Status:  metav1.ConditionTrue,
+					Reason:  kueue.WorkloadEvictedByAdmissionCheck,
+					Message: "AdmissionCheck in Rejected state",
+				}).
+				Obj(),
+			wantWorkload: utiltestingapi.MakeWorkload("wl", "ns").
+				Queue("lq").
+				Active(false).
+				ReserveQuotaAt(utiltestingapi.MakeAdmission("cq").Obj(), now).
+				Condition(metav1.Condition{
+					Type:    kueue.WorkloadEvicted,
+					Status:  metav1.ConditionTrue,
+					Reason:  kueue.WorkloadDeactivated + "DueTo" + kueue.WorkloadEvictedByAdmissionCheck,
+					Message: "The workload is deactivated due to AdmissionCheck in Rejected state",
+				}).
+				Obj(),
+		},
+		"evicted ownerless admitted workload keeps quota reservation": {
+			workload: utiltestingapi.MakeWorkload("wl", "ns").
+				Queue("lq").
+				ReserveQuotaAt(utiltestingapi.MakeAdmission("cq").Obj(), now).
+				AdmittedAt(true, now).
+				Condition(metav1.Condition{
+					Type:    kueue.WorkloadEvicted,
+					Status:  metav1.ConditionTrue,
+					Reason:  kueue.WorkloadEvictedByPreemption,
+					Message: "Preempted",
+				}).
+				Obj(),
+			wantWorkload: utiltestingapi.MakeWorkload("wl", "ns").
+				Queue("lq").
+				ReserveQuotaAt(utiltestingapi.MakeAdmission("cq").Obj(), now).
+				AdmittedAt(true, now).
+				Condition(metav1.Condition{
+					Type:    kueue.WorkloadEvicted,
+					Status:  metav1.ConditionTrue,
+					Reason:  kueue.WorkloadEvictedByPreemption,
+					Message: "Preempted",
+				}).
+				Obj(),
+		},
+		"evicted owned unadmitted workload keeps quota reservation and is not promoted to Admitted": {
+			workload: utiltestingapi.MakeWorkload("wl", "ns").
+				Queue("lq").
+				ControllerReference(batchv1.SchemeGroupVersion.WithKind("Job"), "ownername", "owneruid").
+				ReserveQuotaAt(utiltestingapi.MakeAdmission("cq").
+					PodSets(utiltestingapi.MakePodSetAssignment(kueue.DefaultPodSetName).
+						Assignment("cpu", "flavor1", "1").
+						Obj()).
+					Obj(), now).
+				AdmissionCheck(kueue.AdmissionCheckState{
+					Name:  "check",
+					State: kueue.CheckStateReady,
+				}).
+				Condition(metav1.Condition{
+					Type:    kueue.WorkloadEvicted,
+					Status:  metav1.ConditionTrue,
+					Reason:  kueue.WorkloadEvictedByAdmissionCheck,
+					Message: "Evicted due to AdmissionCheck in Retry state",
+				}).
+				Obj(),
+			cq: utiltestingapi.MakeClusterQueue("cq").
+				ResourceGroup(*utiltestingapi.MakeFlavorQuotas("flavor1").Obj()).
+				AdmissionChecks("check").
+				Obj(),
+			lq: utiltestingapi.MakeLocalQueue("lq", "ns").ClusterQueue("cq").Obj(),
+			wantWorkload: utiltestingapi.MakeWorkload("wl", "ns").
+				Queue("lq").
+				ControllerReference(batchv1.SchemeGroupVersion.WithKind("Job"), "ownername", "owneruid").
+				ReserveQuotaAt(utiltestingapi.MakeAdmission("cq").
+					PodSets(utiltestingapi.MakePodSetAssignment(kueue.DefaultPodSetName).
+						Assignment("cpu", "flavor1", "1").
+						Obj()).
+					Obj(), now).
+				AdmissionCheck(kueue.AdmissionCheckState{
+					Name:  "check",
+					State: kueue.CheckStateReady,
+				}).
+				Condition(metav1.Condition{
+					Type:    kueue.WorkloadEvicted,
+					Status:  metav1.ConditionTrue,
+					Reason:  kueue.WorkloadEvictedByAdmissionCheck,
+					Message: "Evicted due to AdmissionCheck in Retry state",
+				}).
+				Obj(),
+		},
+		"evicted workload with non-controller owner reference keeps quota reservation": {
+			workload: utiltestingapi.MakeWorkload("wl", "ns").
+				Queue("lq").
+				OwnerReference(corev1.SchemeGroupVersion.WithKind("Pod"), "pod-0", "pod-uid").
+				ReserveQuotaAt(utiltestingapi.MakeAdmission("cq").Obj(), now).
+				Condition(metav1.Condition{
+					Type:    kueue.WorkloadEvicted,
+					Status:  metav1.ConditionTrue,
+					Reason:  kueue.WorkloadEvictedByPreemption,
+					Message: "Preempted",
+				}).
+				Obj(),
+			cq: utiltestingapi.MakeClusterQueue("cq").Obj(),
+			lq: utiltestingapi.MakeLocalQueue("lq", "ns").ClusterQueue("cq").Obj(),
+			wantWorkload: utiltestingapi.MakeWorkload("wl", "ns").
+				Queue("lq").
+				OwnerReference(corev1.SchemeGroupVersion.WithKind("Pod"), "pod-0", "pod-uid").
+				ReserveQuotaAt(utiltestingapi.MakeAdmission("cq").Obj(), now).
+				Condition(metav1.Condition{
+					Type:    kueue.WorkloadEvicted,
+					Status:  metav1.ConditionTrue,
+					Reason:  kueue.WorkloadEvictedByPreemption,
+					Message: "Preempted",
+				}).
+				Obj(),
+		},
 	}
 	runReconcileTestCases(t, cases, fakeClock)
 }
@@ -3099,8 +3695,7 @@ func runReconcileTestCases(t *testing.T, cases map[string]reconcileTestCase, fak
 
 			t.Run(fmt.Sprintf("%s WorkloadRequestUseMergePatch enabled: %t, UnadmittedWorkloadsObservability enabled: %t",
 				name, scenario[features.WorkloadRequestUseMergePatch], scenario[features.UnadmittedWorkloadsObservability]), func(t *testing.T) {
-				fgMap := map[featuregate.Feature]bool{features.AdmissionGatedBy: true}
-				maps.Copy(fgMap, scenario)
+				fgMap := maps.Clone(scenario)
 				maps.Copy(fgMap, tc.featureGates)
 				features.SetFeatureGatesDuringTest(t, fgMap)
 
@@ -3118,19 +3713,13 @@ func runReconcileTestCases(t *testing.T, cases map[string]reconcileTestCase, fak
 					})
 				}
 				objs = append(objs, tc.additionalObjects...)
-				for _, rc := range tc.resourceClaims {
-					objs = append(objs, rc)
-				}
-
-				for _, rct := range tc.resourceClaimTemplates {
-					objs = append(objs, rct)
-				}
 
 				// Create a stub owner object so that the FinishOrphanedWorkloads
-				// check does not incorrectly mark them as orphaned. Skip when
-				// the test explicitly enables the feature gate (those tests
-				// provide their own additionalObjects to control ownership).
-				if ref := metav1.GetControllerOf(testWl); ref != nil && !tc.featureGates[features.FinishOrphanedWorkloads] {
+				// check does not incorrectly mark them as orphaned.
+				// Skip when the case provides the owner in additionalObjects.
+				if ref := metav1.GetControllerOf(testWl); ref != nil && !slices.ContainsFunc(tc.additionalObjects, func(o client.Object) bool {
+					return o.GetUID() == ref.UID
+				}) {
 					objs = append(objs, &batchv1.Job{
 						Name:      ref.Name,
 						Namespace: testWl.Namespace,
@@ -3203,25 +3792,6 @@ func runReconcileTestCases(t *testing.T, cases map[string]reconcileTestCase, fak
 					setupLocalQueue(ctx, t, cl, qManager, tc.lq, tc.shouldDeleteLQ)
 				}
 
-				if needsDRAMapperSetup(tc, testWl) {
-					draConfig := []configapi.DeviceClassMapping{
-						{
-							Name:             corev1.ResourceName("foo"),
-							DeviceClassNames: []corev1.ResourceName{"foo.example.com"},
-						},
-						{
-							Name:             corev1.ResourceName("gpu"),
-							DeviceClassNames: []corev1.ResourceName{"gpu.example.com", "gpu-class"},
-						},
-					}
-					draMapper := dra.NewResourceMapper()
-					err := draMapper.PopulateFromConfiguration(draConfig)
-					if err != nil {
-						t.Fatalf("Failed to initialize DRA mapper: %v", err)
-					}
-					reconciler.draMapper = draMapper
-				}
-
 				if tc.beforeReconcile != nil {
 					tc.beforeReconcile(ctx, cl, qManager)
 				}
@@ -3230,7 +3800,7 @@ func runReconcileTestCases(t *testing.T, cases map[string]reconcileTestCase, fak
 
 				// wantError and wantErrorMsg are checked independently, so a case can
 				// assert both causes of a joined error.
-				if tc.wantError != nil && !stderrors.Is(gotError, tc.wantError) {
+				if tc.wantError != nil && !errors.Is(gotError, tc.wantError) {
 					t.Errorf("unexpected error: want %v, got %v", tc.wantError, gotError)
 				}
 				if tc.wantErrorMsg != "" && (gotError == nil || !strings.Contains(gotError.Error(), tc.wantErrorMsg)) {
@@ -3247,7 +3817,7 @@ func runReconcileTestCases(t *testing.T, cases map[string]reconcileTestCase, fak
 				if tc.wantWorkload != nil {
 					gotWorkload := &kueue.Workload{}
 					if err := cl.Get(ctx, client.ObjectKeyFromObject(testWl), gotWorkload); err != nil {
-						if !errors.IsNotFound(err) {
+						if !apierrors.IsNotFound(err) {
 							t.Fatalf("Could not get Workloads after reconcile: %v", err)
 						}
 						t.Fatalf("expected workload to persist")
@@ -3298,78 +3868,12 @@ func runReconcileTestCases(t *testing.T, cases map[string]reconcileTestCase, fak
 					}
 				}
 
-				// For DRA tests, verify that workloads are properly queued/cached
-				if needsDRAQueueVerification(tc, testWl) {
-					workloadKey := client.ObjectKeyFromObject(testWl)
-
-					if cqName, found := qManager.ClusterQueueFromLocalQueue(utilqueue.KeyFromWorkload(testWl)); found {
-						pendingWorkloads := qManager.PendingWorkloadsInfo(cqName)
-
-						if tc.wantWorkloadsInQueue != nil {
-							if len(pendingWorkloads) != *tc.wantWorkloadsInQueue {
-								t.Errorf("Expected exactly %d workload(s) in queue, got %d workloads", *tc.wantWorkloadsInQueue, len(pendingWorkloads))
-								for i, wl := range pendingWorkloads {
-									t.Logf("Workload %d: %s/%s", i, wl.Obj.Namespace, wl.Obj.Name)
-								}
-							}
-						}
-
-						var foundInQueue bool
-						for _, wlInfo := range pendingWorkloads {
-							if wlInfo.Obj.Name == workloadKey.Name && wlInfo.Obj.Namespace == workloadKey.Namespace {
-								foundInQueue = true
-								if wlInfo.TotalRequests != nil && (tc.wantDRAResourceTotal != nil || len(tc.wantAbsentDRAResources) > 0) {
-									t.Logf("DRA workload found in queue with TotalRequests: %+v", wlInfo.TotalRequests)
-
-									if tc.wantDRAResourceTotal != nil {
-										if len(wlInfo.TotalRequests) > 0 && wlInfo.TotalRequests[0].Requests != nil {
-											gpuVal := wlInfo.TotalRequests[0].Requests.ResourceValue("gpu")
-											if gpuVal.Sign() > 0 {
-												if gpuVal.CmpInt64(*tc.wantDRAResourceTotal) != 0 {
-													t.Errorf("Expected gpu resource total to be %d, got %s", *tc.wantDRAResourceTotal, gpuVal)
-												}
-											} else {
-												t.Errorf("Expected gpu resource in DRA workload TotalRequests, but not found")
-											}
-										} else {
-											t.Errorf("Expected TotalRequests with DRA resources, but TotalRequests is empty")
-										}
-									}
-									for _, resName := range tc.wantAbsentDRAResources {
-										if len(wlInfo.TotalRequests) > 0 && wlInfo.TotalRequests[0].Requests != nil {
-											var found bool
-											wlInfo.TotalRequests[0].Requests.ForEach(func(name corev1.ResourceName, _ resources.Amount) {
-												if name == resName {
-													found = true
-												}
-											})
-											if found {
-												t.Errorf("Expected resource %q to be absent from queued TotalRequests", resName)
-											}
-										}
-									}
-								}
-								break
-							}
-						}
-						if tc.wantWorkloadsInQueue != nil && *tc.wantWorkloadsInQueue > 0 && !foundInQueue {
-							t.Errorf("DRA workload not found in queue - expected to be queued for processing")
-						}
-
-						wlRef := workload.Key(testWl)
-						if tc.wantWorkloadInHeap != nil || tc.wantWorkloadInadmissible != nil {
-							inHeap := workloadRefInDump(qManager.Dump(), cqName, wlRef)
-							inInadmissible := workloadRefInDump(qManager.DumpInadmissible(), cqName, wlRef)
-							if tc.wantWorkloadInHeap != nil && inHeap != *tc.wantWorkloadInHeap {
-								t.Errorf("Expected workload in heap=%v, got %v", *tc.wantWorkloadInHeap, inHeap)
-							}
-							if tc.wantWorkloadInadmissible != nil && inInadmissible != *tc.wantWorkloadInadmissible {
-								t.Errorf("Expected workload in inadmissible=%v, got %v", *tc.wantWorkloadInadmissible, inInadmissible)
-							}
-						}
-					} else if tc.lq != nil {
-						t.Errorf("LocalQueue not found in queue manager - DRA workload should have been queued")
+				if tc.verify != nil {
+					cqName, found := qManager.ClusterQueueFromLocalQueue(utilqueue.KeyFromWorkload(testWl))
+					if !found {
+						t.Fatalf("LocalQueue not found in queue manager - workload should have been queued")
 					}
+					tc.verify(t, qManager, cqName)
 				}
 			})
 		}
@@ -3563,36 +4067,6 @@ func setupLocalQueue(ctx context.Context, t *testing.T, cl client.Client, qManag
 			t.Fatalf("couldn't delete the local queue: %v", err)
 		}
 	}
-}
-
-func needsDRAMapperSetup(tc reconcileTestCase, testWl *kueue.Workload) bool {
-	if testWl == nil || testWl.Namespace != "ns" || len(testWl.Spec.PodSets) == 0 {
-		return false
-	}
-	if len(testWl.Spec.PodSets[0].Template.Spec.ResourceClaims) > 0 {
-		return true
-	}
-	if tc.featureGates[features.KueueDRAIntegrationExtendedResource] {
-		for _, obj := range tc.additionalObjects {
-			if _, ok := obj.(*resourcev1.DeviceClass); ok {
-				return true
-			}
-		}
-	}
-	return false
-}
-
-func needsDRAQueueVerification(tc reconcileTestCase, testWl *kueue.Workload) bool {
-	if !tc.featureGates[features.KueueDRAIntegration] || testWl == nil || len(testWl.Spec.PodSets) == 0 {
-		return false
-	}
-	return len(testWl.Spec.PodSets[0].Template.Spec.ResourceClaims) > 0 ||
-		len(tc.resourceClaimTemplates) > 0 ||
-		tc.wantDRAResourceTotal != nil ||
-		len(tc.wantAbsentDRAResources) > 0 ||
-		tc.wantWorkloadsInQueue != nil ||
-		tc.wantWorkloadInHeap != nil ||
-		tc.wantWorkloadInadmissible != nil
 }
 
 func workloadRefInDump(dump map[kueue.ClusterQueueReference][]workload.Reference, cqName kueue.ClusterQueueReference, wlRef workload.Reference) bool {
@@ -3952,5 +4426,71 @@ func TestRepeatedAfsSettlementFoldsPenaltyOnce(t *testing.T) {
 	}
 	if qManager.AfsUsageLedger.HasPendingPenalty(lqKey) {
 		t.Errorf("penalty still pending after settlement: %v", qManager.AfsUsageLedger.PeekPenalty(lqKey))
+	}
+}
+
+func TestReconcileScaleDown(t *testing.T) {
+	features.SetFeatureGateDuringTest(t, features.PartialPreemption, true)
+	now := time.Now()
+	fakeClock := testingclock.NewFakeClock(now)
+
+	makeWl := func(admitCount, target int32) *kueue.Workload {
+		wl := utiltestingapi.MakeWorkload("wl", "ns").
+			Annotation(constants.PartialPreemptionAnnotation, "true").
+			PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 5).Obj()).
+			ReserveQuotaAt(utiltestingapi.MakeAdmission("cq").
+				PodSets(utiltestingapi.MakePodSetAssignment(kueue.DefaultPodSetName).Count(admitCount).Obj()).Obj(), now).
+			AdmittedAt(true, now).
+			Obj()
+		tgt := target
+		wl.Status.Admission.PodSetAssignments[0].PartialPreemption = &kueue.PodSetPartialPreemptionStatus{RetainedCount: &tgt}
+		workload.SetPartiallyPreemptedCondition(wl, now, true, kueue.InClusterQueueReason, "scale-down")
+		return wl
+	}
+
+	cases := map[string]struct {
+		admitCount    int32
+		target        int32
+		wantChanged   bool
+		wantCompleted bool
+	}{
+		"admitted count reached target marks preemption complete": {admitCount: 2, target: 2, wantChanged: true, wantCompleted: true},
+		"admitted count still above target keeps it in progress":  {admitCount: 4, target: 2, wantChanged: false, wantCompleted: false},
+	}
+
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			ctx, _ := utiltesting.ContextWithLog(t)
+			wl := makeWl(tc.admitCount, tc.target)
+			kClient := utiltesting.NewClientBuilder().WithStatusSubresource(wl).WithObjects(wl).Build()
+			r := &WorkloadReconciler{client: kClient, clock: fakeClock}
+
+			done, err := r.reconcileScaleDown(ctx, wl)
+			if err != nil {
+				t.Fatalf("reconcileScaleDown: %v", err)
+			}
+			if done != tc.wantChanged {
+				t.Errorf("done = %v, want %v", done, tc.wantChanged)
+			}
+
+			var got kueue.Workload
+			if err := kClient.Get(ctx, client.ObjectKeyFromObject(wl), &got); err != nil {
+				t.Fatalf("get workload: %v", err)
+			}
+			// retainedCount is always left in place; completion is signalled by the condition.
+			if got.Status.Admission.PodSetAssignments[0].PartialPreemption == nil {
+				t.Error("PartialPreemption status should not be cleared")
+			}
+			cond := apimeta.FindStatusCondition(got.Status.Conditions, kueue.WorkloadPartiallyPreempted)
+			if tc.wantCompleted {
+				if cond == nil || cond.Status != metav1.ConditionFalse || cond.Reason != kueue.WorkloadPartiallyPreemptedReasonQuotaReleased {
+					t.Errorf("PartiallyPreempted condition = %v, want False/QuotaReleased", cond)
+				}
+			} else {
+				if cond == nil || cond.Status != metav1.ConditionTrue {
+					t.Errorf("PartiallyPreempted condition = %v, want True/in-progress", cond)
+				}
+			}
+		})
 	}
 }

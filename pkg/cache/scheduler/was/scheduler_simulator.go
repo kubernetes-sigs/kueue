@@ -20,7 +20,6 @@ package was
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"iter"
 	"sync"
@@ -31,6 +30,7 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/sets"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	schedLibSimulator "sigs.k8s.io/scheduler-library/pkg/simulator"
 	schedlib "sigs.k8s.io/scheduler-library/pkg/upstreamsync/snapshot"
 
 	"sigs.k8s.io/kueue/pkg/cache/scheduler/podtracker"
@@ -43,14 +43,9 @@ const FailedReasonSkipped = "skipped"
 
 var _ simulator.SchedulerSimulator = (*wasSimulator)(nil)
 
-var (
-	errFindFeasibleNodesNotAllowed = errors.New("FindFeasibleNodes() not allowed when SchedulerLibraryDeepIntegration enabled")
-	errScheduleWorkloadNotAllowed  = errors.New("ScheduleWorkload() not allowed when SchedulerLibraryDeepIntegration disabled")
-)
-
 type wasSimulator struct {
 	// wasSnapshot is the cluster as it stands, with every tracked Pod on its node.
-	wasSnapshot *schedlib.ClusterSnapshot
+	wasSnapshot schedLibSimulator.Simulator
 	// pods is this cycle's tracker, including unmanaged and virtual Pods.
 	// PreemptWorkload only releases Pods indexed by Workload.
 	pods *podtracker.Tracker
@@ -68,14 +63,14 @@ type wasSimulator struct {
 // pay for it.
 type lazyCluster struct {
 	// build produces the cluster. It runs at most once.
-	build func(context.Context) (*schedlib.ClusterSnapshot, error)
+	build func(context.Context) (schedLibSimulator.Simulator, error)
 	once  sync.Once
 	// value and err hold what build returned, and are only read after once has run.
-	value *schedlib.ClusterSnapshot
+	value schedLibSimulator.Simulator
 	err   error
 }
 
-func (s *wasSimulator) getEmptyCluster(ctx context.Context) (*schedlib.ClusterSnapshot, error) {
+func (s *wasSimulator) getEmptyCluster(ctx context.Context) (schedLibSimulator.Simulator, error) {
 	s.emptyCluster.once.Do(func() {
 		cluster, err := s.emptyCluster.build(ctx)
 		if err != nil {
@@ -105,9 +100,6 @@ func (s *wasSimulator) FindFeasibleNodes(
 	requirements *simulator.PodRequirements,
 	stats *simulator.NodeExclusionStats,
 ) ([]simulator.MatchedCandidate, error) {
-	if features.Enabled(features.SchedulerLibraryDeepIntegration) {
-		return nil, errFindFeasibleNodesNotAllowed
-	}
 	var candidateLeaves = make(map[string]simulator.MatchedCandidate)
 	var candidateNodeNames []string
 	var feasibleCandidates []simulator.MatchedCandidate
@@ -128,8 +120,8 @@ func (s *wasSimulator) FindFeasibleNodes(
 		ObjectMeta: requirements.PodTemplate.ObjectMeta,
 		Spec:       requirements.PodTemplate.Spec,
 	}
-	// The simulator builds one profile, so judge the Pod by it rather than by the scheduler it names.
-	dummyPod.Spec.SchedulerName = corev1.DefaultSchedulerName
+	// Judge the Pod by the simulator's feasibility profile rather than by the scheduler it names.
+	dummyPod.Spec.SchedulerName = feasibilityProfileScheduler
 	cluster := s.wasSnapshot
 	if requirements.SimulateEmpty {
 		var err error
@@ -199,10 +191,6 @@ func (s *wasSimulator) Simulate(ctx context.Context, fn func()) error {
 }
 
 func (s *wasSimulator) ScheduleWorkload(ctx context.Context, workloadPods []*corev1.Pod, opts ...simulator.ScheduleOption) simulator.SchedulingResult {
-	if !features.Enabled(features.SchedulerLibraryDeepIntegration) {
-		return simulator.SchedulingResult{Error: errScheduleWorkloadNotAllowed}
-	}
-
 	scheduleOpts := simulator.BuildScheduleOptions(opts...)
 
 	cluster, err := s.clusterForSchedule(ctx, scheduleOpts)
@@ -210,11 +198,11 @@ func (s *wasSimulator) ScheduleWorkload(ctx context.Context, workloadPods []*cor
 		return simulator.SchedulingResult{Error: err}
 	}
 
-	wasResult := cluster.ScheduleWorkload(ctx, copyWithDefaultScheduler(workloadPods...), s.buildScheduleWorkloadOptions(scheduleOpts))
+	wasResult := cluster.ScheduleWorkload(withWASLogger(ctx), copyWithPlacementScheduler(workloadPods...), s.buildScheduleWorkloadOptions(scheduleOpts))
 	return toSchedulingResult(workloadPods, wasResult)
 }
 
-func (s *wasSimulator) clusterForSchedule(ctx context.Context, scheduleOpts *simulator.ScheduleOptions) (*schedlib.ClusterSnapshot, error) {
+func (s *wasSimulator) clusterForSchedule(ctx context.Context, scheduleOpts *simulator.ScheduleOptions) (schedLibSimulator.Simulator, error) {
 	if scheduleOpts.SimulateEmpty {
 		return s.getEmptyCluster(ctx)
 	}
@@ -245,13 +233,13 @@ func toSchedulingResult(workloadPods []*corev1.Pod, wasResult schedlib.WorkloadS
 	for _, podResult := range wasResult.PodResults {
 		podKey := client.ObjectKeyFromObject(podResult.Pod)
 		status := podResult.Status
-		if status.IsSuccess() {
+		switch {
+		case status.IsSuccess():
 			placements[podKey] = &simulator.PodPlacement{Node: types.NodeName(podResult.SelectedNodeName)}
-		} else {
-			placements[podKey] = &simulator.PodPlacement{
-				Error:   status.AsError(),
-				Reasons: status.Reasons(),
-			}
+		case status.IsError():
+			placements[podKey] = &simulator.PodPlacement{Error: status.AsError()}
+		default:
+			placements[podKey] = &simulator.PodPlacement{Reasons: status.Reasons()}
 		}
 	}
 
@@ -321,12 +309,12 @@ func (s *wasSimulator) RemoveCompositePodGroup(ctx context.Context, cpg *schedul
 	return nil
 }
 
-func copyWithDefaultScheduler(pods ...*corev1.Pod) []*corev1.Pod {
+func copyWithPlacementScheduler(pods ...*corev1.Pod) []*corev1.Pod {
 	copiedPods := make([]*corev1.Pod, len(pods))
 	for i, pod := range pods {
 		copiedPods[i] = pod.DeepCopy()
-		// The simulator builds one profile, so judge the Pod by it rather than by the scheduler it names.
-		copiedPods[i].Spec.SchedulerName = corev1.DefaultSchedulerName
+		// Judge the Pod by the simulator's placement profile rather than by the scheduler it names.
+		copiedPods[i].Spec.SchedulerName = placementProfileScheduler
 	}
 	return copiedPods
 }

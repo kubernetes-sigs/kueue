@@ -34,7 +34,6 @@ import (
 	"sigs.k8s.io/kueue/pkg/features"
 	utiltestingapi "sigs.k8s.io/kueue/pkg/util/testing/v1beta2"
 	"sigs.k8s.io/kueue/pkg/workload"
-	workloadevict "sigs.k8s.io/kueue/pkg/workload/evict"
 	workloadpatching "sigs.k8s.io/kueue/pkg/workload/patching"
 	"sigs.k8s.io/kueue/test/integration/framework"
 	"sigs.k8s.io/kueue/test/util/behavioral"
@@ -81,7 +80,7 @@ var _ = ginkgo.Describe("SchedulerWithWaitForPodsReady", func() {
 				},
 			},
 		}
-		fwk.StartManager(ctx, cfg, managerAndSchedulerSetup(configuration))
+		fwk.StartManagerForSpec(ctx, cfg, managerAndSchedulerSetup(configuration))
 
 		defaultFlavor = utiltestingapi.MakeResourceFlavor("default").Obj()
 		behavioral.MustCreate(ctx, k8sClient, defaultFlavor)
@@ -114,7 +113,6 @@ var _ = ginkgo.Describe("SchedulerWithWaitForPodsReady", func() {
 		behavioral.ExpectObjectToBeDeleted(ctx, k8sClient, prodClusterQ, true)
 		behavioral.ExpectObjectToBeDeleted(ctx, k8sClient, devClusterQ, true)
 		behavioral.ExpectObjectToBeDeleted(ctx, k8sClient, defaultFlavor, true)
-		fwk.StopManager(ctx)
 
 		// Reset values that are changed by tests.
 		podsReadyTimeout = defaultPodsReadyTimeout
@@ -152,7 +150,7 @@ var _ = ginkgo.Describe("SchedulerWithWaitForPodsReady", func() {
 			ginkgo.By("verifying the blocking workload stays not-ready and is not evicted while the large timeout applies")
 			gomega.Consistently(func(g gomega.Gomega) {
 				g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(blockingWl), blockingWl)).Should(gomega.Succeed())
-				g.Expect(workloadevict.IsEvicted(blockingWl)).Should(gomega.BeFalse())
+				g.Expect(workload.IsEvicted(blockingWl)).Should(gomega.BeFalse())
 				g.Expect(apimeta.IsStatusConditionTrue(blockingWl.Status.Conditions, kueue.WorkloadPodsReady)).Should(gomega.BeFalse())
 			}, behavioral.LongConsistentDuration, behavioral.Interval).Should(gomega.Succeed())
 
@@ -684,7 +682,7 @@ var _ = ginkgo.Describe("SchedulerWithWaitForPodsReadyNonblockingMode", func() {
 				},
 			},
 		}
-		fwk.StartManager(ctx, cfg, managerAndSchedulerSetup(configuration))
+		fwk.StartManagerForSpec(ctx, cfg, managerAndSchedulerSetup(configuration))
 
 		defaultFlavor = utiltestingapi.MakeResourceFlavor("default").Obj()
 		behavioral.MustCreate(ctx, k8sClient, defaultFlavor)
@@ -717,7 +715,6 @@ var _ = ginkgo.Describe("SchedulerWithWaitForPodsReadyNonblockingMode", func() {
 		behavioral.ExpectObjectToBeDeleted(ctx, k8sClient, prodClusterQ, true)
 		behavioral.ExpectObjectToBeDeleted(ctx, k8sClient, devClusterQ, true)
 		behavioral.ExpectObjectToBeDeleted(ctx, k8sClient, defaultFlavor, true)
-		fwk.StopManager(ctx)
 
 		// Reset values that are changed by tests.
 		podsReadyTimeout = defaultPodsReadyTimeout

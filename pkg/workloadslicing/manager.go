@@ -26,6 +26,7 @@ import (
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/tools/events"
+	"k8s.io/klog/v2"
 	"k8s.io/utils/clock"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
@@ -34,8 +35,6 @@ import (
 	"sigs.k8s.io/kueue/pkg/metrics"
 	"sigs.k8s.io/kueue/pkg/util/roletracker"
 	"sigs.k8s.io/kueue/pkg/workload"
-	workloadevict "sigs.k8s.io/kueue/pkg/workload/evict"
-	workloadfinish "sigs.k8s.io/kueue/pkg/workload/finish"
 )
 
 // Manager holds the dependencies for managing workload slices.
@@ -71,12 +70,12 @@ func (r *Manager) EnsureWorkloadSlices(
 	// replacement has already taken ownership of those Pods.
 	for i := range workloads {
 		wl := &workloads[i]
-		if !workloadevict.IsEvicted(wl) || !workload.HasQuotaReservation(wl) {
+		if !workload.IsEvicted(wl) || !workload.HasQuotaReservation(wl) {
 			continue
 		}
 		replaced := slices.ContainsFunc(workloads, func(candidate kueue.Workload) bool {
 			key := ReplacementForKey(&candidate)
-			return key != nil && *key == workload.Key(wl) && workload.IsAdmitted(&candidate) && !workloadevict.IsEvicted(&candidate)
+			return key != nil && *key == workload.Key(wl) && workload.IsAdmitted(&candidate) && !workload.IsEvicted(&candidate)
 		})
 		if !replaced {
 			return wl, true, nil
@@ -103,6 +102,10 @@ func (r *Manager) EnsureWorkloadSlices(
 			if workload.IsAdmitted(wl) {
 				for _, psa := range wl.Status.Admission.PodSetAssignments {
 					if wlPodSetsCounts[psa.Name] > *psa.Count {
+						if workload.HasPendingPreemptionRetainedCount(wl) {
+							klog.FromContext(ctx).V(3).Info("Deferring scale-up probe while a partial-preemption request is pending", "workload", klog.KObj(wl))
+							return wl, true, nil
+						}
 						// The workload was partially admitted, create the full scale up probe
 						return nil, true, nil
 					}
@@ -119,6 +122,14 @@ func (r *Manager) EnsureWorkloadSlices(
 			if err := r.Client.Update(ctx, wl); err != nil {
 				return nil, true, fmt.Errorf("failed to update workload's pod sets counts: %w", err)
 			}
+			return wl, true, nil
+		}
+
+		// Scale-up on an admitted workload. A pending partial-preemption reclaim target means a
+		// preemptor already asked this workload to scale down; keep the current slice until the
+		// reclaim completes instead of creating a larger one.
+		if workload.HasPendingPreemptionRetainedCount(wl) {
+			klog.FromContext(ctx).V(3).Info("Deferring workload slice scale-up while a partial-preemption reclaim target is still pending", "workload", klog.KObj(wl))
 			return wl, true, nil
 		}
 
@@ -152,6 +163,14 @@ func (r *Manager) EnsureWorkloadSlices(
 			return selectedWorkload, true, nil
 		}
 
+		// Scale-up on an admitted workload. A pending partial-preemption reclaim target means a
+		// preemptor already asked this workload to scale down; keep the current slice until the
+		// reclaim completes instead of creating a larger one.
+		if workload.HasPendingPreemptionRetainedCount(selectedWorkload) {
+			klog.FromContext(ctx).V(3).Info("Deferring workload slice scale-up while a partial-preemption reclaim target is still pending", "workload", klog.KObj(selectedWorkload))
+			return selectedWorkload, true, nil
+		}
+
 		// Scale-up on admitted selected workload — create a new slice.
 		return nil, true, nil
 	}
@@ -181,11 +200,11 @@ func (r *Manager) FinishReplacedWorkloadSlices(ctx context.Context, workloads []
 			// Workload may now have the same name.
 			continue
 		}
-		if workloadfinish.IsFinished(oldSlice) {
+		if workload.IsFinished(oldSlice) {
 			continue
 		}
 		message := fmt.Sprintf("Replaced to accommodate a workload (UID: %s, JobUID: %s) due to workload slice aggregation", newSlice.UID, newSlice.Labels[controllerconsts.JobUIDLabel])
-		if err := workloadfinish.Finish(ctx, r.Client, oldSlice, kueue.WorkloadSliceReplaced, message, r.Clock); err != nil {
+		if err := workload.Finish(ctx, r.Client, oldSlice, kueue.WorkloadSliceReplaced, message, r.Clock); err != nil {
 			if apierrors.IsNotFound(err) {
 				continue
 			}

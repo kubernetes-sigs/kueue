@@ -29,6 +29,7 @@ import (
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/apimachinery/pkg/util/rand"
 	"k8s.io/component-base/featuregate"
 	"k8s.io/utils/ptr"
 	ctrl "sigs.k8s.io/controller-runtime"
@@ -41,6 +42,7 @@ import (
 	"sigs.k8s.io/kueue/pkg/controller/jobframework"
 	workloadmpijob "sigs.k8s.io/kueue/pkg/controller/jobs/mpijob"
 	"sigs.k8s.io/kueue/pkg/features"
+	"sigs.k8s.io/kueue/pkg/metrics"
 	"sigs.k8s.io/kueue/pkg/util/tas"
 	utiltesting "sigs.k8s.io/kueue/pkg/util/testing"
 	utiltestingapi "sigs.k8s.io/kueue/pkg/util/testing/v1beta2"
@@ -63,13 +65,14 @@ const (
 
 var _ = ginkgo.Describe("Job controller", func() {
 	var (
-		ns *corev1.Namespace
+		ns              *corev1.Namespace
+		unmanagedNsName string
 	)
 
 	ginkgo.BeforeEach(func() {
+		unmanagedNsName = "unmanaged-ns-" + rand.String(8)
 		fwk.StartManagerForSpec(ctx, cfg, managerSetup(false, jobframework.WithManageJobsWithoutQueueName(true),
-			jobframework.WithManagedJobsNamespaceSelector(behavioral.NewNamespaceSelectorExcluding("unmanaged-ns"))))
-		behavioral.MustCreateWithRetry(ctx, k8sClient, utiltesting.MakeNamespace("unmanaged-ns"))
+			jobframework.WithManagedJobsNamespaceSelector(behavioral.NewNamespaceSelectorExcluding(unmanagedNsName))))
 		ns = behavioral.CreateNamespaceFromPrefixWithLog(ctx, k8sClient, "core-")
 	})
 	ginkgo.AfterEach(func() {
@@ -259,8 +262,14 @@ var _ = ginkgo.Describe("Job controller", func() {
 	})
 
 	ginkgo.It("Should not manage a job without a queue-name submitted to an unmanaged namespace", func() {
-		ginkgo.By("Creating an unsuspended job without a queue-name in unmanaged-ns")
-		job := testingmpijob.MakeMPIJob(jobName, "unmanaged-ns").
+		unmanagedNs := utiltesting.MakeNamespace(unmanagedNsName)
+		behavioral.MustCreate(ctx, k8sClient, unmanagedNs)
+		ginkgo.DeferCleanup(func() {
+			gomega.Expect(behavioral.DeleteNamespace(ctx, k8sClient, unmanagedNs)).To(gomega.Succeed())
+		})
+
+		ginkgo.By("Creating an unsuspended job without a queue-name in an unmanaged namespace")
+		job := testingmpijob.MakeMPIJob(jobName, unmanagedNsName).
 			Suspend(false).
 			GenericLauncherAndWorker().Obj()
 		behavioral.MustCreate(ctx, k8sClient, job)
@@ -463,14 +472,7 @@ var _ = ginkgo.Describe("Job controller", func() {
 	})
 })
 
-var _ = ginkgo.Describe("Job controller for workloads when only jobs with queue are managed", ginkgo.Ordered, ginkgo.ContinueOnFailure, func() {
-	ginkgo.BeforeAll(func() {
-		fwk.StartManager(ctx, cfg, managerSetup(true))
-	})
-	ginkgo.AfterAll(func() {
-		fwk.StopManager(ctx)
-	})
-
+var _ = ginkgo.Describe("Job controller for workloads when only jobs with queue are managed", func() {
 	var (
 		ns             *corev1.Namespace
 		childLookupKey types.NamespacedName
@@ -478,6 +480,7 @@ var _ = ginkgo.Describe("Job controller for workloads when only jobs with queue 
 		childJobName   = jobName + "-child"
 	)
 	ginkgo.BeforeEach(func() {
+		fwk.StartManagerForSpec(ctx, cfg, managerSetup(true))
 		ns = behavioral.CreateNamespaceFromPrefixWithLog(ctx, k8sClient, "core-")
 		childLookupKey = types.NamespacedName{Name: childJobName, Namespace: ns.Name}
 	})
@@ -590,245 +593,500 @@ var _ = ginkgo.Describe("Job controller for workloads when only jobs with queue 
 	})
 })
 
-var _ = ginkgo.Describe("Job controller when waitForPodsReady enabled", ginkgo.Ordered, ginkgo.ContinueOnFailure, func() {
-	type podsReadyTestSpec struct {
-		featureGates    map[featuregate.Feature]bool
-		podsScheduled   *metav1.Condition
-		beforeJobStatus *kfmpi.JobStatus
-		beforeCondition *metav1.Condition
-		jobStatus       kfmpi.JobStatus
-		suspended       bool
-		wantCondition   *metav1.Condition
-	}
-
+var _ = ginkgo.Describe("Job controller when waitForPodsReady enabled", func() {
 	var (
 		ns            *corev1.Namespace
-		defaultFlavor = utiltestingapi.MakeResourceFlavor("default").NodeLabel(instanceKey, "default").Obj()
+		defaultFlavor *kueue.ResourceFlavor
 	)
 
-	ginkgo.BeforeAll(func() {
-		fwk.StartManager(ctx, cfg, managerSetup(false, jobframework.WithWaitForPodsReady(&configapi.WaitForPodsReady{UnscheduledTimeout: &metav1.Duration{Duration: time.Minute}})))
+	ginkgo.BeforeEach(func() {
+		fwk.StartManagerForSpec(ctx, cfg, managerSetup(false, jobframework.WithWaitForPodsReady(&configapi.WaitForPodsReady{UnscheduledTimeout: &metav1.Duration{Duration: time.Minute}})))
 
 		ginkgo.By("Create a resource flavor")
+		defaultFlavor = utiltestingapi.MakeResourceFlavor("default").NodeLabel(instanceKey, "default").Obj()
 		behavioral.MustCreate(ctx, k8sClient, defaultFlavor)
-	})
-	ginkgo.AfterAll(func() {
-		behavioral.ExpectObjectToBeDeleted(ctx, k8sClient, defaultFlavor, true)
-		fwk.StopManager(ctx)
-	})
 
-	ginkgo.BeforeEach(func() {
 		ns = behavioral.CreateNamespaceFromPrefixWithLog(ctx, k8sClient, "core-")
 	})
 	ginkgo.AfterEach(func() {
 		gomega.Expect(behavioral.DeleteNamespace(ctx, k8sClient, ns)).To(gomega.Succeed())
+		behavioral.ExpectObjectToBeDeleted(ctx, k8sClient, defaultFlavor, true)
 	})
 
-	ginkgo.DescribeTable("Single job at different stages of progress towards completion",
-		func(podsReadyTestSpec podsReadyTestSpec) {
-			features.SetFeatureGatesDuringTest(ginkgo.GinkgoTB(), podsReadyTestSpec.featureGates)
-			ginkgo.By("Create a job")
-			job := testingmpijob.MakeMPIJob(jobName, ns.Name).
-				GenericLauncherAndWorker().
-				Parallelism(2).Obj()
-			jobQueueName := "test-queue"
-			job.Labels = map[string]string{constants.QueueLabel: jobQueueName}
-			behavioral.MustCreate(ctx, k8sClient, job)
-			lookupKey := types.NamespacedName{Name: jobName, Namespace: ns.Name}
-			createdJob := &kfmpi.MPIJob{}
-			gomega.Expect(k8sClient.Get(ctx, lookupKey, createdJob)).Should(gomega.Succeed())
+	ginkgo.It("Should set PodsReady=False with WaitForScheduling for unscheduled pods", func() {
+		features.SetFeatureGatesDuringTest(ginkgo.GinkgoTB(), map[featuregate.Feature]bool{
+			features.WaitForPodsReadyUnscheduledTimeout: true,
+		})
+		ginkgo.By("Create a job")
+		job := testingmpijob.MakeMPIJob(jobName, ns.Name).
+			GenericLauncherAndWorker().
+			Parallelism(2).
+			Queue("test-queue").
+			Obj()
+		behavioral.MustCreate(ctx, k8sClient, job)
+		lookupKey := types.NamespacedName{Name: jobName, Namespace: ns.Name}
+		createdJob := &kfmpi.MPIJob{}
+		gomega.Expect(k8sClient.Get(ctx, lookupKey, createdJob)).Should(gomega.Succeed())
 
-			ginkgo.By("Fetch the workload created for the job")
-			createdWorkload := &kueue.Workload{}
-			wlLookupKey := types.NamespacedName{Name: workloadmpijob.GetWorkloadNameForMPIJob(job.Name, job.UID), Namespace: ns.Name}
-			gomega.Eventually(func(g gomega.Gomega) {
-				g.Expect(k8sClient.Get(ctx, wlLookupKey, createdWorkload)).Should(gomega.Succeed())
-			}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
+		ginkgo.By("Fetch the workload created for the job")
+		createdWorkload := &kueue.Workload{}
+		wlLookupKey := types.NamespacedName{Name: workloadmpijob.GetWorkloadNameForMPIJob(job.Name, job.UID), Namespace: ns.Name}
+		gomega.Eventually(func(g gomega.Gomega) {
+			g.Expect(k8sClient.Get(ctx, wlLookupKey, createdWorkload)).Should(gomega.Succeed())
+		}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
 
-			ginkgo.By("Admit the workload created for the job")
-			admission := utiltestingapi.MakeAdmission("foo").
-				PodSets(
-					kueue.PodSetAssignment{
-						Name: kueue.NewPodSetReference("launcher"),
-						Flavors: map[corev1.ResourceName]kueue.ResourceFlavorReference{
-							corev1.ResourceCPU: "default",
-						},
-						Count: new(createdWorkload.Spec.PodSets[0].Count),
+		ginkgo.By("Admit the workload created for the job")
+		admission := utiltestingapi.MakeAdmission("foo").
+			PodSets(
+				kueue.PodSetAssignment{
+					Name: kueue.NewPodSetReference("launcher"),
+					Flavors: map[corev1.ResourceName]kueue.ResourceFlavorReference{
+						corev1.ResourceCPU: "default",
 					},
-					kueue.PodSetAssignment{
-						Name: kueue.NewPodSetReference("worker"),
-						Flavors: map[corev1.ResourceName]kueue.ResourceFlavorReference{
-							corev1.ResourceCPU: "default",
-						},
-						Count: new(createdWorkload.Spec.PodSets[1].Count),
+					Count: new(createdWorkload.Spec.PodSets[0].Count),
+				},
+				kueue.PodSetAssignment{
+					Name: kueue.NewPodSetReference("worker"),
+					Flavors: map[corev1.ResourceName]kueue.ResourceFlavorReference{
+						corev1.ResourceCPU: "default",
 					},
-				).
-				Obj()
-			integration.SetQuotaReservation(ctx, k8sClient, wlLookupKey, admission)
-			integration.SyncAdmittedConditionForWorkloads(ctx, k8sClient, createdWorkload)
-			gomega.Expect(k8sClient.Get(ctx, wlLookupKey, createdWorkload)).Should(gomega.Succeed())
+					Count: new(createdWorkload.Spec.PodSets[1].Count),
+				},
+			).
+			Obj()
+		integration.SetQuotaReservation(ctx, k8sClient, wlLookupKey, admission)
+		integration.SyncAdmittedConditionForWorkloads(ctx, k8sClient, createdWorkload)
+		gomega.Expect(k8sClient.Get(ctx, wlLookupKey, createdWorkload)).Should(gomega.Succeed())
 
-			ginkgo.By("Await for the job to be unsuspended")
-			gomega.Eventually(func(g gomega.Gomega) {
-				g.Expect(k8sClient.Get(ctx, lookupKey, createdJob)).Should(gomega.Succeed())
-				g.Expect(createdJob.Spec.RunPolicy.Suspend).Should(gomega.Equal(new(false)))
-			}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
+		ginkgo.By("Await for the job to be unsuspended")
+		gomega.Eventually(func(g gomega.Gomega) {
+			g.Expect(k8sClient.Get(ctx, lookupKey, createdJob)).Should(gomega.Succeed())
+			g.Expect(createdJob.Spec.RunPolicy.Suspend).Should(gomega.Equal(new(false)))
+		}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
 
-			if podsReadyTestSpec.podsScheduled != nil {
-				integration.SetPodsScheduledCondition(ctx, k8sClient, wlLookupKey, *podsReadyTestSpec.podsScheduled)
-			}
+		ginkgo.By("Set PodsScheduled=False")
+		integration.SetPodsScheduledCondition(ctx, k8sClient, wlLookupKey, metav1.Condition{
+			Status: metav1.ConditionFalse,
+			Reason: kueue.WorkloadWaitForScheduling,
+		})
 
-			if podsReadyTestSpec.beforeJobStatus != nil {
-				ginkgo.By("Update the job status to simulate its initial progress towards completion")
-				createdJob.Status = *podsReadyTestSpec.beforeJobStatus
-				gomega.Expect(k8sClient.Status().Update(ctx, createdJob)).Should(gomega.Succeed())
-				gomega.Expect(k8sClient.Get(ctx, lookupKey, createdJob)).Should(gomega.Succeed())
-			}
+		ginkgo.By("Verify the PodsReady condition is added")
+		gomega.Eventually(func(g gomega.Gomega) {
+			g.Expect(k8sClient.Get(ctx, wlLookupKey, createdWorkload)).Should(gomega.Succeed())
+			g.Expect(apimeta.FindStatusCondition(createdWorkload.Status.Conditions, kueue.WorkloadPodsReady)).Should(
+				gomega.BeComparableTo(&metav1.Condition{
+					Type:    kueue.WorkloadPodsReady,
+					Status:  metav1.ConditionFalse,
+					Reason:  kueue.WorkloadWaitForScheduling,
+					Message: "Not all pods are ready or succeeded",
+				}, behavioral.IgnoreConditionTimestampsAndObservedGeneration),
+			)
+		}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
+	})
 
-			if podsReadyTestSpec.beforeCondition != nil {
-				ginkgo.By("Update the workload status")
-				gomega.Eventually(func(g gomega.Gomega) {
-					g.Expect(k8sClient.Get(ctx, wlLookupKey, createdWorkload)).Should(gomega.Succeed())
-					g.Expect(apimeta.FindStatusCondition(createdWorkload.Status.Conditions, kueue.WorkloadPodsReady)).Should(
-						gomega.BeComparableTo(podsReadyTestSpec.beforeCondition, behavioral.IgnoreConditionTimestampsAndObservedGeneration),
-					)
-				}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
-			}
+	ginkgo.It("Should ignore unscheduled pods when WaitForPodsReadyUnscheduledTimeout is disabled", func() {
+		features.SetFeatureGatesDuringTest(ginkgo.GinkgoTB(), map[featuregate.Feature]bool{
+			features.WaitForPodsReadyUnscheduledTimeout: false,
+		})
+		ginkgo.By("Create a job")
+		job := testingmpijob.MakeMPIJob(jobName, ns.Name).
+			GenericLauncherAndWorker().
+			Parallelism(2).
+			Queue("test-queue").
+			Obj()
+		behavioral.MustCreate(ctx, k8sClient, job)
+		lookupKey := types.NamespacedName{Name: jobName, Namespace: ns.Name}
+		createdJob := &kfmpi.MPIJob{}
+		gomega.Expect(k8sClient.Get(ctx, lookupKey, createdJob)).Should(gomega.Succeed())
 
-			ginkgo.By("Update the job status to simulate its progress towards completion")
-			createdJob.Status = podsReadyTestSpec.jobStatus
-			gomega.Expect(k8sClient.Status().Update(ctx, createdJob)).Should(gomega.Succeed())
-			gomega.Expect(k8sClient.Get(ctx, lookupKey, createdJob)).Should(gomega.Succeed())
+		ginkgo.By("Fetch the workload created for the job")
+		createdWorkload := &kueue.Workload{}
+		wlLookupKey := types.NamespacedName{Name: workloadmpijob.GetWorkloadNameForMPIJob(job.Name, job.UID), Namespace: ns.Name}
+		gomega.Eventually(func(g gomega.Gomega) {
+			g.Expect(k8sClient.Get(ctx, wlLookupKey, createdWorkload)).Should(gomega.Succeed())
+		}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
 
-			if podsReadyTestSpec.suspended {
-				ginkgo.By("Unset admission of the workload to suspend the job")
-				integration.SetQuotaReservation(ctx, k8sClient, wlLookupKey, nil)
-				integration.SyncAdmittedConditionForWorkloads(ctx, k8sClient, createdWorkload)
-			}
-
-			ginkgo.By("Verify the PodsReady condition is added")
-			gomega.Eventually(func(g gomega.Gomega) {
-				g.Expect(k8sClient.Get(ctx, wlLookupKey, createdWorkload)).Should(gomega.Succeed())
-				g.Expect(apimeta.FindStatusCondition(createdWorkload.Status.Conditions, kueue.WorkloadPodsReady)).Should(
-					gomega.BeComparableTo(podsReadyTestSpec.wantCondition, behavioral.IgnoreConditionTimestampsAndObservedGeneration),
-				)
-			}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
-		},
-		ginkgo.Entry("Unscheduled Pods", podsReadyTestSpec{
-			featureGates: map[featuregate.Feature]bool{
-				features.WaitForPodsReadyUnscheduledTimeout: true,
-			},
-			podsScheduled: &metav1.Condition{
-				Status: metav1.ConditionFalse,
-				Reason: kueue.WorkloadWaitForScheduling,
-			},
-			wantCondition: &metav1.Condition{
-				Type:    kueue.WorkloadPodsReady,
-				Status:  metav1.ConditionFalse,
-				Reason:  kueue.WorkloadWaitForScheduling,
-				Message: "Not all pods are ready or succeeded",
-			},
-		}),
-		ginkgo.Entry("Scheduling observation ignored with feature disabled", podsReadyTestSpec{
-			featureGates: map[featuregate.Feature]bool{
-				features.WaitForPodsReadyUnscheduledTimeout: false,
-			},
-			podsScheduled: &metav1.Condition{
-				Status: metav1.ConditionFalse,
-				Reason: kueue.WorkloadWaitForScheduling,
-			},
-			wantCondition: &metav1.Condition{
-				Type:    kueue.WorkloadPodsReady,
-				Status:  metav1.ConditionFalse,
-				Reason:  kueue.WorkloadWaitForStart,
-				Message: "Not all pods are ready or succeeded",
-			},
-		}),
-		ginkgo.Entry("No progress", podsReadyTestSpec{
-			wantCondition: &metav1.Condition{
-				Type:    kueue.WorkloadPodsReady,
-				Status:  metav1.ConditionFalse,
-				Reason:  kueue.WorkloadWaitForStart,
-				Message: "Not all pods are ready or succeeded",
-			},
-		}),
-		ginkgo.Entry("Running MPIJob", podsReadyTestSpec{
-			jobStatus: kfmpi.JobStatus{
-				Conditions: []kfmpi.JobCondition{
-					{
-						Type:   kfmpi.JobRunning,
-						Status: corev1.ConditionTrue,
-						Reason: "Running",
+		ginkgo.By("Admit the workload created for the job")
+		admission := utiltestingapi.MakeAdmission("foo").
+			PodSets(
+				kueue.PodSetAssignment{
+					Name: kueue.NewPodSetReference("launcher"),
+					Flavors: map[corev1.ResourceName]kueue.ResourceFlavorReference{
+						corev1.ResourceCPU: "default",
 					},
+					Count: new(createdWorkload.Spec.PodSets[0].Count),
+				},
+				kueue.PodSetAssignment{
+					Name: kueue.NewPodSetReference("worker"),
+					Flavors: map[corev1.ResourceName]kueue.ResourceFlavorReference{
+						corev1.ResourceCPU: "default",
+					},
+					Count: new(createdWorkload.Spec.PodSets[1].Count),
+				},
+			).
+			Obj()
+		integration.SetQuotaReservation(ctx, k8sClient, wlLookupKey, admission)
+		integration.SyncAdmittedConditionForWorkloads(ctx, k8sClient, createdWorkload)
+		gomega.Expect(k8sClient.Get(ctx, wlLookupKey, createdWorkload)).Should(gomega.Succeed())
+
+		ginkgo.By("Await for the job to be unsuspended")
+		gomega.Eventually(func(g gomega.Gomega) {
+			g.Expect(k8sClient.Get(ctx, lookupKey, createdJob)).Should(gomega.Succeed())
+			g.Expect(createdJob.Spec.RunPolicy.Suspend).Should(gomega.Equal(new(false)))
+		}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
+
+		ginkgo.By("Set PodsScheduled=False")
+		integration.SetPodsScheduledCondition(ctx, k8sClient, wlLookupKey, metav1.Condition{
+			Status: metav1.ConditionFalse,
+			Reason: kueue.WorkloadWaitForScheduling,
+		})
+
+		ginkgo.By("Verify the PodsReady condition is added")
+		gomega.Eventually(func(g gomega.Gomega) {
+			g.Expect(k8sClient.Get(ctx, wlLookupKey, createdWorkload)).Should(gomega.Succeed())
+			g.Expect(apimeta.FindStatusCondition(createdWorkload.Status.Conditions, kueue.WorkloadPodsReady)).Should(
+				gomega.BeComparableTo(&metav1.Condition{
+					Type:    kueue.WorkloadPodsReady,
+					Status:  metav1.ConditionFalse,
+					Reason:  kueue.WorkloadWaitForStart,
+					Message: "Not all pods are ready or succeeded",
+				}, behavioral.IgnoreConditionTimestampsAndObservedGeneration),
+			)
+		}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
+	})
+
+	ginkgo.It("Should set PodsReady=False when the job makes no progress", func() {
+		ginkgo.By("Create a job")
+		job := testingmpijob.MakeMPIJob(jobName, ns.Name).
+			GenericLauncherAndWorker().
+			Parallelism(2).
+			Queue("test-queue").
+			Obj()
+		behavioral.MustCreate(ctx, k8sClient, job)
+		lookupKey := types.NamespacedName{Name: jobName, Namespace: ns.Name}
+		createdJob := &kfmpi.MPIJob{}
+		gomega.Expect(k8sClient.Get(ctx, lookupKey, createdJob)).Should(gomega.Succeed())
+
+		ginkgo.By("Fetch the workload created for the job")
+		createdWorkload := &kueue.Workload{}
+		wlLookupKey := types.NamespacedName{Name: workloadmpijob.GetWorkloadNameForMPIJob(job.Name, job.UID), Namespace: ns.Name}
+		gomega.Eventually(func(g gomega.Gomega) {
+			g.Expect(k8sClient.Get(ctx, wlLookupKey, createdWorkload)).Should(gomega.Succeed())
+		}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
+
+		ginkgo.By("Admit the workload created for the job")
+		admission := utiltestingapi.MakeAdmission("foo").
+			PodSets(
+				kueue.PodSetAssignment{
+					Name: kueue.NewPodSetReference("launcher"),
+					Flavors: map[corev1.ResourceName]kueue.ResourceFlavorReference{
+						corev1.ResourceCPU: "default",
+					},
+					Count: new(createdWorkload.Spec.PodSets[0].Count),
+				},
+				kueue.PodSetAssignment{
+					Name: kueue.NewPodSetReference("worker"),
+					Flavors: map[corev1.ResourceName]kueue.ResourceFlavorReference{
+						corev1.ResourceCPU: "default",
+					},
+					Count: new(createdWorkload.Spec.PodSets[1].Count),
+				},
+			).
+			Obj()
+		integration.SetQuotaReservation(ctx, k8sClient, wlLookupKey, admission)
+		integration.SyncAdmittedConditionForWorkloads(ctx, k8sClient, createdWorkload)
+		gomega.Expect(k8sClient.Get(ctx, wlLookupKey, createdWorkload)).Should(gomega.Succeed())
+
+		ginkgo.By("Await for the job to be unsuspended")
+		gomega.Eventually(func(g gomega.Gomega) {
+			g.Expect(k8sClient.Get(ctx, lookupKey, createdJob)).Should(gomega.Succeed())
+			g.Expect(createdJob.Spec.RunPolicy.Suspend).Should(gomega.Equal(new(false)))
+		}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
+
+		ginkgo.By("Verify the PodsReady condition is added")
+		gomega.Eventually(func(g gomega.Gomega) {
+			g.Expect(k8sClient.Get(ctx, wlLookupKey, createdWorkload)).Should(gomega.Succeed())
+			g.Expect(apimeta.FindStatusCondition(createdWorkload.Status.Conditions, kueue.WorkloadPodsReady)).Should(
+				gomega.BeComparableTo(&metav1.Condition{
+					Type:    kueue.WorkloadPodsReady,
+					Status:  metav1.ConditionFalse,
+					Reason:  kueue.WorkloadWaitForStart,
+					Message: "Not all pods are ready or succeeded",
+				}, behavioral.IgnoreConditionTimestampsAndObservedGeneration),
+			)
+		}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
+	})
+
+	ginkgo.It("Should set PodsReady=True when the job is running", func() {
+		ginkgo.By("Create a job")
+		job := testingmpijob.MakeMPIJob(jobName, ns.Name).
+			GenericLauncherAndWorker().
+			Parallelism(2).
+			Queue("test-queue").
+			Obj()
+		behavioral.MustCreate(ctx, k8sClient, job)
+		lookupKey := types.NamespacedName{Name: jobName, Namespace: ns.Name}
+		createdJob := &kfmpi.MPIJob{}
+		gomega.Expect(k8sClient.Get(ctx, lookupKey, createdJob)).Should(gomega.Succeed())
+
+		ginkgo.By("Fetch the workload created for the job")
+		createdWorkload := &kueue.Workload{}
+		wlLookupKey := types.NamespacedName{Name: workloadmpijob.GetWorkloadNameForMPIJob(job.Name, job.UID), Namespace: ns.Name}
+		gomega.Eventually(func(g gomega.Gomega) {
+			g.Expect(k8sClient.Get(ctx, wlLookupKey, createdWorkload)).Should(gomega.Succeed())
+		}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
+
+		ginkgo.By("Admit the workload created for the job")
+		admission := utiltestingapi.MakeAdmission("foo").
+			PodSets(
+				kueue.PodSetAssignment{
+					Name: kueue.NewPodSetReference("launcher"),
+					Flavors: map[corev1.ResourceName]kueue.ResourceFlavorReference{
+						corev1.ResourceCPU: "default",
+					},
+					Count: new(createdWorkload.Spec.PodSets[0].Count),
+				},
+				kueue.PodSetAssignment{
+					Name: kueue.NewPodSetReference("worker"),
+					Flavors: map[corev1.ResourceName]kueue.ResourceFlavorReference{
+						corev1.ResourceCPU: "default",
+					},
+					Count: new(createdWorkload.Spec.PodSets[1].Count),
+				},
+			).
+			Obj()
+		integration.SetQuotaReservation(ctx, k8sClient, wlLookupKey, admission)
+		integration.SyncAdmittedConditionForWorkloads(ctx, k8sClient, createdWorkload)
+		gomega.Expect(k8sClient.Get(ctx, wlLookupKey, createdWorkload)).Should(gomega.Succeed())
+
+		ginkgo.By("Await for the job to be unsuspended")
+		gomega.Eventually(func(g gomega.Gomega) {
+			g.Expect(k8sClient.Get(ctx, lookupKey, createdJob)).Should(gomega.Succeed())
+			g.Expect(createdJob.Spec.RunPolicy.Suspend).Should(gomega.Equal(new(false)))
+		}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
+
+		ginkgo.By("Update the job status to simulate its progress towards completion")
+		createdJob.Status = kfmpi.JobStatus{
+			Conditions: []kfmpi.JobCondition{
+				{
+					Type:   kfmpi.JobRunning,
+					Status: corev1.ConditionTrue,
+					Reason: "Running",
 				},
 			},
-			wantCondition: &metav1.Condition{
-				Type:    kueue.WorkloadPodsReady,
-				Status:  metav1.ConditionTrue,
-				Reason:  kueue.WorkloadStarted,
-				Message: "All pods reached readiness and the workload is running",
-			},
-		}),
-		ginkgo.Entry("Running MPIJob; PodsReady=False before", podsReadyTestSpec{
-			beforeCondition: &metav1.Condition{
-				Type:    kueue.WorkloadPodsReady,
-				Status:  metav1.ConditionFalse,
-				Reason:  kueue.WorkloadWaitForStart,
-				Message: "Not all pods are ready or succeeded",
-			},
-			jobStatus: kfmpi.JobStatus{
-				Conditions: []kfmpi.JobCondition{
-					{
-						Type:   kfmpi.JobRunning,
-						Status: corev1.ConditionTrue,
-						Reason: "Running",
+		}
+		gomega.Expect(k8sClient.Status().Update(ctx, createdJob)).Should(gomega.Succeed())
+		gomega.Expect(k8sClient.Get(ctx, lookupKey, createdJob)).Should(gomega.Succeed())
+
+		ginkgo.By("Verify the PodsReady condition is added")
+		gomega.Eventually(func(g gomega.Gomega) {
+			g.Expect(k8sClient.Get(ctx, wlLookupKey, createdWorkload)).Should(gomega.Succeed())
+			g.Expect(apimeta.FindStatusCondition(createdWorkload.Status.Conditions, kueue.WorkloadPodsReady)).Should(
+				gomega.BeComparableTo(&metav1.Condition{
+					Type:    kueue.WorkloadPodsReady,
+					Status:  metav1.ConditionTrue,
+					Reason:  kueue.WorkloadStarted,
+					Message: "All pods reached readiness and the workload is running",
+				}, behavioral.IgnoreConditionTimestampsAndObservedGeneration),
+			)
+		}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
+	})
+
+	ginkgo.It("Should set PodsReady=True when the job starts running after PodsReady=False", func() {
+		ginkgo.By("Create a job")
+		job := testingmpijob.MakeMPIJob(jobName, ns.Name).
+			GenericLauncherAndWorker().
+			Parallelism(2).
+			Queue("test-queue").
+			Obj()
+		behavioral.MustCreate(ctx, k8sClient, job)
+		lookupKey := types.NamespacedName{Name: jobName, Namespace: ns.Name}
+		createdJob := &kfmpi.MPIJob{}
+		gomega.Expect(k8sClient.Get(ctx, lookupKey, createdJob)).Should(gomega.Succeed())
+
+		ginkgo.By("Fetch the workload created for the job")
+		createdWorkload := &kueue.Workload{}
+		wlLookupKey := types.NamespacedName{Name: workloadmpijob.GetWorkloadNameForMPIJob(job.Name, job.UID), Namespace: ns.Name}
+		gomega.Eventually(func(g gomega.Gomega) {
+			g.Expect(k8sClient.Get(ctx, wlLookupKey, createdWorkload)).Should(gomega.Succeed())
+		}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
+
+		ginkgo.By("Admit the workload created for the job")
+		admission := utiltestingapi.MakeAdmission("foo").
+			PodSets(
+				kueue.PodSetAssignment{
+					Name: kueue.NewPodSetReference("launcher"),
+					Flavors: map[corev1.ResourceName]kueue.ResourceFlavorReference{
+						corev1.ResourceCPU: "default",
 					},
+					Count: new(createdWorkload.Spec.PodSets[0].Count),
+				},
+				kueue.PodSetAssignment{
+					Name: kueue.NewPodSetReference("worker"),
+					Flavors: map[corev1.ResourceName]kueue.ResourceFlavorReference{
+						corev1.ResourceCPU: "default",
+					},
+					Count: new(createdWorkload.Spec.PodSets[1].Count),
+				},
+			).
+			Obj()
+		integration.SetQuotaReservation(ctx, k8sClient, wlLookupKey, admission)
+		integration.SyncAdmittedConditionForWorkloads(ctx, k8sClient, createdWorkload)
+		gomega.Expect(k8sClient.Get(ctx, wlLookupKey, createdWorkload)).Should(gomega.Succeed())
+
+		ginkgo.By("Await for the job to be unsuspended")
+		gomega.Eventually(func(g gomega.Gomega) {
+			g.Expect(k8sClient.Get(ctx, lookupKey, createdJob)).Should(gomega.Succeed())
+			g.Expect(createdJob.Spec.RunPolicy.Suspend).Should(gomega.Equal(new(false)))
+		}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
+
+		ginkgo.By("Wait for PodsReady=False")
+		gomega.Eventually(func(g gomega.Gomega) {
+			g.Expect(k8sClient.Get(ctx, wlLookupKey, createdWorkload)).Should(gomega.Succeed())
+			g.Expect(apimeta.FindStatusCondition(createdWorkload.Status.Conditions, kueue.WorkloadPodsReady)).Should(
+				gomega.BeComparableTo(&metav1.Condition{
+					Type:    kueue.WorkloadPodsReady,
+					Status:  metav1.ConditionFalse,
+					Reason:  kueue.WorkloadWaitForStart,
+					Message: "Not all pods are ready or succeeded",
+				}, behavioral.IgnoreConditionTimestampsAndObservedGeneration),
+			)
+		}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
+
+		ginkgo.By("Update the job status to simulate its progress towards completion")
+		createdJob.Status = kfmpi.JobStatus{
+			Conditions: []kfmpi.JobCondition{
+				{
+					Type:   kfmpi.JobRunning,
+					Status: corev1.ConditionTrue,
+					Reason: "Running",
 				},
 			},
-			wantCondition: &metav1.Condition{
-				Type:    kueue.WorkloadPodsReady,
-				Status:  metav1.ConditionTrue,
-				Reason:  kueue.WorkloadStarted,
-				Message: "All pods reached readiness and the workload is running",
-			},
-		}),
-		ginkgo.Entry("Job suspended; PodsReady=True before", podsReadyTestSpec{
-			beforeJobStatus: &kfmpi.JobStatus{
-				Conditions: []kfmpi.JobCondition{
-					{
-						Type:   kfmpi.JobRunning,
-						Status: corev1.ConditionTrue,
-						Reason: "Running",
+		}
+		gomega.Expect(k8sClient.Status().Update(ctx, createdJob)).Should(gomega.Succeed())
+		gomega.Expect(k8sClient.Get(ctx, lookupKey, createdJob)).Should(gomega.Succeed())
+
+		ginkgo.By("Verify PodsReady is updated")
+		gomega.Eventually(func(g gomega.Gomega) {
+			g.Expect(k8sClient.Get(ctx, wlLookupKey, createdWorkload)).Should(gomega.Succeed())
+			g.Expect(apimeta.FindStatusCondition(createdWorkload.Status.Conditions, kueue.WorkloadPodsReady)).Should(
+				gomega.BeComparableTo(&metav1.Condition{
+					Type:    kueue.WorkloadPodsReady,
+					Status:  metav1.ConditionTrue,
+					Reason:  kueue.WorkloadStarted,
+					Message: "All pods reached readiness and the workload is running",
+				}, behavioral.IgnoreConditionTimestampsAndObservedGeneration),
+			)
+		}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
+	})
+
+	ginkgo.It("Should set PodsReady=False when the job is suspended after PodsReady=True", func() {
+		ginkgo.By("Create a job")
+		job := testingmpijob.MakeMPIJob(jobName, ns.Name).
+			GenericLauncherAndWorker().
+			Parallelism(2).
+			Queue("test-queue").
+			Obj()
+		behavioral.MustCreate(ctx, k8sClient, job)
+		lookupKey := types.NamespacedName{Name: jobName, Namespace: ns.Name}
+		createdJob := &kfmpi.MPIJob{}
+		gomega.Expect(k8sClient.Get(ctx, lookupKey, createdJob)).Should(gomega.Succeed())
+
+		ginkgo.By("Fetch the workload created for the job")
+		createdWorkload := &kueue.Workload{}
+		wlLookupKey := types.NamespacedName{Name: workloadmpijob.GetWorkloadNameForMPIJob(job.Name, job.UID), Namespace: ns.Name}
+		gomega.Eventually(func(g gomega.Gomega) {
+			g.Expect(k8sClient.Get(ctx, wlLookupKey, createdWorkload)).Should(gomega.Succeed())
+		}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
+
+		ginkgo.By("Admit the workload created for the job")
+		admission := utiltestingapi.MakeAdmission("foo").
+			PodSets(
+				kueue.PodSetAssignment{
+					Name: kueue.NewPodSetReference("launcher"),
+					Flavors: map[corev1.ResourceName]kueue.ResourceFlavorReference{
+						corev1.ResourceCPU: "default",
 					},
+					Count: new(createdWorkload.Spec.PodSets[0].Count),
+				},
+				kueue.PodSetAssignment{
+					Name: kueue.NewPodSetReference("worker"),
+					Flavors: map[corev1.ResourceName]kueue.ResourceFlavorReference{
+						corev1.ResourceCPU: "default",
+					},
+					Count: new(createdWorkload.Spec.PodSets[1].Count),
+				},
+			).
+			Obj()
+		integration.SetQuotaReservation(ctx, k8sClient, wlLookupKey, admission)
+		integration.SyncAdmittedConditionForWorkloads(ctx, k8sClient, createdWorkload)
+		gomega.Expect(k8sClient.Get(ctx, wlLookupKey, createdWorkload)).Should(gomega.Succeed())
+
+		ginkgo.By("Await for the job to be unsuspended")
+		gomega.Eventually(func(g gomega.Gomega) {
+			g.Expect(k8sClient.Get(ctx, lookupKey, createdJob)).Should(gomega.Succeed())
+			g.Expect(createdJob.Spec.RunPolicy.Suspend).Should(gomega.Equal(new(false)))
+		}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
+
+		ginkgo.By("Update the job status to simulate its initial progress towards completion")
+		createdJob.Status = kfmpi.JobStatus{
+			Conditions: []kfmpi.JobCondition{
+				{
+					Type:   kfmpi.JobRunning,
+					Status: corev1.ConditionTrue,
+					Reason: "Running",
 				},
 			},
-			beforeCondition: &metav1.Condition{
-				Type:    kueue.WorkloadPodsReady,
-				Status:  metav1.ConditionTrue,
-				Reason:  kueue.WorkloadStarted,
-				Message: "All pods reached readiness and the workload is running",
-			},
-			jobStatus: kfmpi.JobStatus{
-				Conditions: []kfmpi.JobCondition{
-					{
-						Type:   kfmpi.JobRunning,
-						Status: corev1.ConditionFalse,
-						Reason: "Suspended",
-					},
+		}
+		gomega.Expect(k8sClient.Status().Update(ctx, createdJob)).Should(gomega.Succeed())
+		gomega.Expect(k8sClient.Get(ctx, lookupKey, createdJob)).Should(gomega.Succeed())
+
+		ginkgo.By("Wait for PodsReady=True")
+		gomega.Eventually(func(g gomega.Gomega) {
+			g.Expect(k8sClient.Get(ctx, wlLookupKey, createdWorkload)).Should(gomega.Succeed())
+			g.Expect(apimeta.FindStatusCondition(createdWorkload.Status.Conditions, kueue.WorkloadPodsReady)).Should(
+				gomega.BeComparableTo(&metav1.Condition{
+					Type:    kueue.WorkloadPodsReady,
+					Status:  metav1.ConditionTrue,
+					Reason:  kueue.WorkloadStarted,
+					Message: "All pods reached readiness and the workload is running",
+				}, behavioral.IgnoreConditionTimestampsAndObservedGeneration),
+			)
+		}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
+
+		ginkgo.By("Update the job status to suspended")
+		createdJob.Status = kfmpi.JobStatus{
+			Conditions: []kfmpi.JobCondition{
+				{
+					Type:   kfmpi.JobRunning,
+					Status: corev1.ConditionFalse,
+					Reason: "Suspended",
 				},
 			},
-			suspended: true,
-			wantCondition: &metav1.Condition{
-				Type:    kueue.WorkloadPodsReady,
-				Status:  metav1.ConditionFalse,
-				Reason:  kueue.WorkloadWaitForStart,
-				Message: "Not all pods are ready or succeeded",
-			},
-		}),
-	)
+		}
+		gomega.Expect(k8sClient.Status().Update(ctx, createdJob)).Should(gomega.Succeed())
+		gomega.Expect(k8sClient.Get(ctx, lookupKey, createdJob)).Should(gomega.Succeed())
+
+		ginkgo.By("Unset admission of the workload to suspend the job")
+		integration.SetQuotaReservation(ctx, k8sClient, wlLookupKey, nil)
+		integration.SyncAdmittedConditionForWorkloads(ctx, k8sClient, createdWorkload)
+
+		ginkgo.By("Verify PodsReady is updated")
+		gomega.Eventually(func(g gomega.Gomega) {
+			g.Expect(k8sClient.Get(ctx, wlLookupKey, createdWorkload)).Should(gomega.Succeed())
+			g.Expect(apimeta.FindStatusCondition(createdWorkload.Status.Conditions, kueue.WorkloadPodsReady)).Should(
+				gomega.BeComparableTo(&metav1.Condition{
+					Type:    kueue.WorkloadPodsReady,
+					Status:  metav1.ConditionFalse,
+					Reason:  kueue.WorkloadWaitForStart,
+					Message: "Not all pods are ready or succeeded",
+				}, behavioral.IgnoreConditionTimestampsAndObservedGeneration),
+			)
+		}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
+	})
 })
 
-var _ = ginkgo.Describe("Job controller interacting with scheduler", ginkgo.Ordered, ginkgo.ContinueOnFailure, func() {
+var _ = ginkgo.Describe("Job controller interacting with scheduler", func() {
 	var (
 		ns                  *corev1.Namespace
 		onDemandFlavor      *kueue.ResourceFlavor
@@ -837,14 +1095,9 @@ var _ = ginkgo.Describe("Job controller interacting with scheduler", ginkgo.Orde
 		localQueue          *kueue.LocalQueue
 	)
 
-	ginkgo.BeforeAll(func() {
-		fwk.StartManager(ctx, cfg, managerAndSchedulerSetup(false))
-	})
-	ginkgo.AfterAll(func() {
-		fwk.StopManager(ctx)
-	})
-
 	ginkgo.BeforeEach(func() {
+		fwk.StartManagerForSpec(ctx, cfg, managerAndSchedulerSetup(false))
+
 		ns = behavioral.CreateNamespaceFromPrefixWithLog(ctx, k8sClient, "core-")
 
 		onDemandFlavor = utiltestingapi.MakeResourceFlavor("on-demand").NodeLabel(instanceKey, "on-demand").Obj()
@@ -865,6 +1118,7 @@ var _ = ginkgo.Describe("Job controller interacting with scheduler", ginkgo.Orde
 		behavioral.ExpectObjectToBeDeleted(ctx, k8sClient, clusterQueue, true)
 		behavioral.ExpectObjectToBeDeleted(ctx, k8sClient, onDemandFlavor, true)
 		behavioral.ExpectObjectToBeDeleted(ctx, k8sClient, spotUntaintedFlavor, true)
+		metrics.ClearClusterQueueMetrics(kueue.ClusterQueueReference(clusterQueue.Name))
 	})
 
 	ginkgo.It("Should schedule jobs as they fit in their ClusterQueue", func() {
@@ -962,7 +1216,7 @@ var _ = ginkgo.Describe("Job controller interacting with scheduler", ginkgo.Orde
 	})
 })
 
-var _ = ginkgo.Describe("MPIJob controller with TopologyAwareScheduling", ginkgo.Ordered, ginkgo.ContinueOnFailure, func() {
+var _ = ginkgo.Describe("MPIJob controller with TopologyAwareScheduling", func() {
 	const (
 		nodeGroupLabel = "node-group"
 	)
@@ -976,15 +1230,9 @@ var _ = ginkgo.Describe("MPIJob controller with TopologyAwareScheduling", ginkgo
 		localQueue   *kueue.LocalQueue
 	)
 
-	ginkgo.BeforeAll(func() {
-		fwk.StartManager(ctx, cfg, managerAndSchedulerSetup(true))
-	})
-
-	ginkgo.AfterAll(func() {
-		fwk.StopManager(ctx)
-	})
-
 	ginkgo.BeforeEach(func() {
+		fwk.StartManagerForSpec(ctx, cfg, managerAndSchedulerSetup(true))
+
 		ns = behavioral.CreateNamespaceFromPrefixWithLog(ctx, k8sClient, "tas-mpijob-")
 
 		nodes = []corev1.Node{
@@ -1028,6 +1276,7 @@ var _ = ginkgo.Describe("MPIJob controller with TopologyAwareScheduling", ginkgo
 		for _, node := range nodes {
 			behavioral.ExpectObjectToBeDeleted(ctx, k8sClient, &node, true)
 		}
+		metrics.ClearClusterQueueMetrics(kueue.ClusterQueueReference(clusterQueue.Name))
 	})
 
 	ginkgo.It("should admit workload which fits in a required topology domain", framework.SlowSpec, func() {
@@ -1180,7 +1429,7 @@ var _ = ginkgo.Describe("MPIJob controller with TopologyAwareScheduling", ginkgo
 	})
 })
 
-var _ = ginkgo.Describe("MPIJob controller interacting with Workload controller when waitForPodsReady is enabled", ginkgo.Ordered, ginkgo.ContinueOnFailure, func() {
+var _ = ginkgo.Describe("MPIJob controller interacting with Workload controller when waitForPodsReady is enabled", func() {
 	var (
 		waitForPodsReady *configapi.WaitForPodsReady
 		ns               *corev1.Namespace
@@ -1188,7 +1437,7 @@ var _ = ginkgo.Describe("MPIJob controller interacting with Workload controller 
 	)
 
 	ginkgo.JustBeforeEach(func() {
-		fwk.StartManager(ctx, cfg, managerSetupWithConfiguration(
+		fwk.StartManagerForSpec(ctx, cfg, managerSetupWithConfiguration(
 			&configapi.Configuration{WaitForPodsReady: waitForPodsReady},
 			false,
 			jobframework.WithWaitForPodsReady(waitForPodsReady),
@@ -1205,7 +1454,6 @@ var _ = ginkgo.Describe("MPIJob controller interacting with Workload controller 
 	ginkgo.JustAfterEach(func() {
 		gomega.Expect(behavioral.DeleteNamespace(ctx, k8sClient, ns)).To(gomega.Succeed())
 		behavioral.ExpectObjectToBeDeleted(ctx, k8sClient, defaultFlavor, true)
-		fwk.StopManager(ctx)
 	})
 
 	ginkgo.When("unscheduledTimeout is configured", func() {

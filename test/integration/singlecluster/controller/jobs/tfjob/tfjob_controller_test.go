@@ -27,6 +27,7 @@ import (
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/apimachinery/pkg/util/rand"
 	"k8s.io/component-base/featuregate"
 
 	configapi "sigs.k8s.io/kueue/apis/config/v1beta2"
@@ -52,22 +53,16 @@ const (
 	instanceKey = "cloud.provider.com/instance"
 )
 
-var _ = ginkgo.Describe("Job controller", framework.RedundantSpec, ginkgo.Ordered, ginkgo.ContinueOnFailure, func() {
-	ginkgo.BeforeAll(func() {
-		fwk.StartManager(ctx, cfg, managerSetup(jobframework.WithManageJobsWithoutQueueName(true),
-			jobframework.WithManagedJobsNamespaceSelector(behavioral.NewNamespaceSelectorExcluding("unmanaged-ns"))))
-		unmanagedNamespace := utiltesting.MakeNamespace("unmanaged-ns")
-		behavioral.MustCreate(ctx, k8sClient, unmanagedNamespace)
-	})
-
-	ginkgo.AfterAll(func() {
-		fwk.StopManager(ctx)
-	})
-
+var _ = ginkgo.Describe("Job controller", framework.RedundantSpec, func() {
 	var (
-		ns *corev1.Namespace
+		ns              *corev1.Namespace
+		unmanagedNsName string
 	)
 	ginkgo.BeforeEach(func() {
+		unmanagedNsName = "unmanaged-ns-" + rand.String(8)
+		fwk.StartManagerForSpec(ctx, cfg, managerSetup(jobframework.WithManageJobsWithoutQueueName(true),
+			jobframework.WithManagedJobsNamespaceSelector(behavioral.NewNamespaceSelectorExcluding(unmanagedNsName))))
+
 		ns = behavioral.CreateNamespaceFromPrefixWithLog(ctx, k8sClient, "core-")
 	})
 	ginkgo.AfterEach(func() {
@@ -95,21 +90,27 @@ var _ = ginkgo.Describe("Job controller", framework.RedundantSpec, ginkgo.Ordere
 	})
 
 	ginkgo.It("Should not manage a job without a queue-name submitted to an unmanaged namespace", func() {
-		ginkgo.By("Creating an unsuspended job without a queue-name in unmanaged-ns")
-		kfJob := kubeflowjob.KubeflowJob{KFJobControl: (*workloadtfjob.JobControl)(testingtfjob.MakeTFJob(jobName, "unmanaged-ns").Suspend(false).Obj())}
+		unmanagedNs := utiltesting.MakeNamespace(unmanagedNsName)
+		behavioral.MustCreate(ctx, k8sClient, unmanagedNs)
+		ginkgo.DeferCleanup(func() {
+			gomega.Expect(behavioral.DeleteNamespace(ctx, k8sClient, unmanagedNs)).To(gomega.Succeed())
+		})
+
+		ginkgo.By("Creating an unsuspended job without a queue-name in an unmanaged namespace")
+		kfJob := kubeflowjob.KubeflowJob{KFJobControl: (*workloadtfjob.JobControl)(testingtfjob.MakeTFJob(jobName, unmanagedNsName).Suspend(false).Obj())}
 		createdJob := kubeflowjob.KubeflowJob{KFJobControl: (*workloadtfjob.JobControl)(&kftraining.TFJob{})}
 		kftesting.ShouldNotReconcileUnmanagedJob(ctx, k8sClient, kfJob, createdJob)
 	})
 })
 
-var _ = ginkgo.Describe("Job controller when waitForPodsReady enabled", framework.RedundantSpec, ginkgo.Ordered, ginkgo.ContinueOnFailure, func() {
+var _ = ginkgo.Describe("Job controller when waitForPodsReady enabled", framework.RedundantSpec, func() {
 	var (
 		ns            *corev1.Namespace
-		defaultFlavor = utiltestingapi.MakeResourceFlavor("default").NodeLabel(instanceKey, "default").Obj()
+		defaultFlavor *kueue.ResourceFlavor
 	)
 
-	ginkgo.BeforeAll(func() {
-		fwk.StartManager(
+	ginkgo.BeforeEach(func() {
+		fwk.StartManagerForSpec(
 			ctx,
 			cfg,
 			managerSetup(
@@ -119,42 +120,21 @@ var _ = ginkgo.Describe("Job controller when waitForPodsReady enabled", framewor
 		)
 
 		ginkgo.By("Create a resource flavor")
+		defaultFlavor = utiltestingapi.MakeResourceFlavor("default").NodeLabel(instanceKey, "default").Obj()
 		behavioral.MustCreate(ctx, k8sClient, defaultFlavor)
-	})
 
-	ginkgo.AfterAll(func() {
-		behavioral.ExpectObjectToBeDeleted(ctx, k8sClient, defaultFlavor, true)
-		fwk.StopManager(ctx)
-	})
-
-	ginkgo.BeforeEach(func() {
 		ns = behavioral.CreateNamespaceFromPrefixWithLog(ctx, k8sClient, "core-")
 	})
 	ginkgo.AfterEach(func() {
 		gomega.Expect(behavioral.DeleteNamespace(ctx, k8sClient, ns)).To(gomega.Succeed())
+		behavioral.ExpectObjectToBeDeleted(ctx, k8sClient, defaultFlavor, true)
 	})
 
-	ginkgo.DescribeTable("Single job at different stages of progress towards completion",
-		func(podsReadyTestSpec kftesting.PodsReadyTestSpec) {
-			kfJob := kubeflowjob.KubeflowJob{KFJobControl: (*workloadtfjob.JobControl)(testingtfjob.MakeTFJob(jobName, ns.Name).TFReplicaSpecsDefault().Parallelism(2, 2).Obj())}
-			createdJob := kubeflowjob.KubeflowJob{KFJobControl: (*workloadtfjob.JobControl)(&kftraining.TFJob{})}
+	ginkgo.It("Should set PodsReady=False with WaitForScheduling for unscheduled pods", func() {
+		kfJob := kubeflowjob.KubeflowJob{KFJobControl: (*workloadtfjob.JobControl)(testingtfjob.MakeTFJob(jobName, ns.Name).TFReplicaSpecsDefault().Parallelism(2, 2).Obj())}
+		createdJob := kubeflowjob.KubeflowJob{KFJobControl: (*workloadtfjob.JobControl)(&kftraining.TFJob{})}
 
-			kftesting.JobControllerWhenWaitForPodsReadyEnabled(ctx, k8sClient, kfJob, createdJob, podsReadyTestSpec, []kftesting.PodSetsResource{
-				{
-					RoleName:    kftraining.TFJobReplicaTypeChief,
-					ResourceCPU: "default",
-				},
-				{
-					RoleName:    kftraining.TFJobReplicaTypePS,
-					ResourceCPU: "default",
-				},
-				{
-					RoleName:    kftraining.TFJobReplicaTypeWorker,
-					ResourceCPU: "default",
-				},
-			})
-		},
-		ginkgo.Entry("Unscheduled Pods", kftesting.PodsReadyTestSpec{
+		kftesting.JobControllerWhenWaitForPodsReadyEnabled(ctx, k8sClient, kfJob, createdJob, kftesting.PodsReadyTestSpec{
 			FeatureGates: map[featuregate.Feature]bool{
 				features.WaitForPodsReadyUnscheduledTimeout: true,
 			},
@@ -168,8 +148,27 @@ var _ = ginkgo.Describe("Job controller when waitForPodsReady enabled", framewor
 				Reason:  kueue.WorkloadWaitForScheduling,
 				Message: "Not all pods are ready or succeeded",
 			},
-		}),
-		ginkgo.Entry("Scheduling observation ignored with feature disabled", kftesting.PodsReadyTestSpec{
+		}, []kftesting.PodSetsResource{
+			{
+				RoleName:    kftraining.TFJobReplicaTypeChief,
+				ResourceCPU: "default",
+			},
+			{
+				RoleName:    kftraining.TFJobReplicaTypePS,
+				ResourceCPU: "default",
+			},
+			{
+				RoleName:    kftraining.TFJobReplicaTypeWorker,
+				ResourceCPU: "default",
+			},
+		})
+	})
+
+	ginkgo.It("Should ignore unscheduled pods when WaitForPodsReadyUnscheduledTimeout is disabled", func() {
+		kfJob := kubeflowjob.KubeflowJob{KFJobControl: (*workloadtfjob.JobControl)(testingtfjob.MakeTFJob(jobName, ns.Name).TFReplicaSpecsDefault().Parallelism(2, 2).Obj())}
+		createdJob := kubeflowjob.KubeflowJob{KFJobControl: (*workloadtfjob.JobControl)(&kftraining.TFJob{})}
+
+		kftesting.JobControllerWhenWaitForPodsReadyEnabled(ctx, k8sClient, kfJob, createdJob, kftesting.PodsReadyTestSpec{
 			FeatureGates: map[featuregate.Feature]bool{
 				features.WaitForPodsReadyUnscheduledTimeout: false,
 			},
@@ -183,16 +182,54 @@ var _ = ginkgo.Describe("Job controller when waitForPodsReady enabled", framewor
 				Reason:  kueue.WorkloadWaitForStart,
 				Message: "Not all pods are ready or succeeded",
 			},
-		}),
-		ginkgo.Entry("No progress", kftesting.PodsReadyTestSpec{
+		}, []kftesting.PodSetsResource{
+			{
+				RoleName:    kftraining.TFJobReplicaTypeChief,
+				ResourceCPU: "default",
+			},
+			{
+				RoleName:    kftraining.TFJobReplicaTypePS,
+				ResourceCPU: "default",
+			},
+			{
+				RoleName:    kftraining.TFJobReplicaTypeWorker,
+				ResourceCPU: "default",
+			},
+		})
+	})
+
+	ginkgo.It("Should set PodsReady=False when the job makes no progress", func() {
+		kfJob := kubeflowjob.KubeflowJob{KFJobControl: (*workloadtfjob.JobControl)(testingtfjob.MakeTFJob(jobName, ns.Name).TFReplicaSpecsDefault().Parallelism(2, 2).Obj())}
+		createdJob := kubeflowjob.KubeflowJob{KFJobControl: (*workloadtfjob.JobControl)(&kftraining.TFJob{})}
+
+		kftesting.JobControllerWhenWaitForPodsReadyEnabled(ctx, k8sClient, kfJob, createdJob, kftesting.PodsReadyTestSpec{
 			WantCondition: &metav1.Condition{
 				Type:    kueue.WorkloadPodsReady,
 				Status:  metav1.ConditionFalse,
 				Reason:  kueue.WorkloadWaitForStart,
 				Message: "Not all pods are ready or succeeded",
 			},
-		}),
-		ginkgo.Entry("Running TFJob", kftesting.PodsReadyTestSpec{
+		}, []kftesting.PodSetsResource{
+			{
+				RoleName:    kftraining.TFJobReplicaTypeChief,
+				ResourceCPU: "default",
+			},
+			{
+				RoleName:    kftraining.TFJobReplicaTypePS,
+				ResourceCPU: "default",
+			},
+			{
+				RoleName:    kftraining.TFJobReplicaTypeWorker,
+				ResourceCPU: "default",
+			},
+		})
+	})
+
+	ginkgo.It("Should set PodsReady=True when the job is running", func() {
+		kfJob := kubeflowjob.KubeflowJob{KFJobControl: (*workloadtfjob.JobControl)(testingtfjob.MakeTFJob(jobName, ns.Name).TFReplicaSpecsDefault().Parallelism(2, 2).Obj())}
+		createdJob := kubeflowjob.KubeflowJob{KFJobControl: (*workloadtfjob.JobControl)(&kftraining.TFJob{})}
+
+		kftesting.JobControllerWhenWaitForPodsReadyEnabled(ctx, k8sClient, kfJob, createdJob, kftesting.PodsReadyTestSpec{
 			JobStatus: kftraining.JobStatus{
 				Conditions: []kftraining.JobCondition{
 					{
@@ -208,8 +245,27 @@ var _ = ginkgo.Describe("Job controller when waitForPodsReady enabled", framewor
 				Reason:  kueue.WorkloadStarted,
 				Message: "All pods reached readiness and the workload is running",
 			},
-		}),
-		ginkgo.Entry("Running TFJob; PodsReady=False before", kftesting.PodsReadyTestSpec{
+		}, []kftesting.PodSetsResource{
+			{
+				RoleName:    kftraining.TFJobReplicaTypeChief,
+				ResourceCPU: "default",
+			},
+			{
+				RoleName:    kftraining.TFJobReplicaTypePS,
+				ResourceCPU: "default",
+			},
+			{
+				RoleName:    kftraining.TFJobReplicaTypeWorker,
+				ResourceCPU: "default",
+			},
+		})
+	})
+
+	ginkgo.It("Should set PodsReady=True when the job starts running after PodsReady=False", func() {
+		kfJob := kubeflowjob.KubeflowJob{KFJobControl: (*workloadtfjob.JobControl)(testingtfjob.MakeTFJob(jobName, ns.Name).TFReplicaSpecsDefault().Parallelism(2, 2).Obj())}
+		createdJob := kubeflowjob.KubeflowJob{KFJobControl: (*workloadtfjob.JobControl)(&kftraining.TFJob{})}
+
+		kftesting.JobControllerWhenWaitForPodsReadyEnabled(ctx, k8sClient, kfJob, createdJob, kftesting.PodsReadyTestSpec{
 			BeforeCondition: &metav1.Condition{
 				Type:    kueue.WorkloadPodsReady,
 				Status:  metav1.ConditionFalse,
@@ -231,8 +287,27 @@ var _ = ginkgo.Describe("Job controller when waitForPodsReady enabled", framewor
 				Reason:  kueue.WorkloadStarted,
 				Message: "All pods reached readiness and the workload is running",
 			},
-		}),
-		ginkgo.Entry("Job suspended; PodsReady=True before", kftesting.PodsReadyTestSpec{
+		}, []kftesting.PodSetsResource{
+			{
+				RoleName:    kftraining.TFJobReplicaTypeChief,
+				ResourceCPU: "default",
+			},
+			{
+				RoleName:    kftraining.TFJobReplicaTypePS,
+				ResourceCPU: "default",
+			},
+			{
+				RoleName:    kftraining.TFJobReplicaTypeWorker,
+				ResourceCPU: "default",
+			},
+		})
+	})
+
+	ginkgo.It("Should set PodsReady=False when the job is suspended after PodsReady=True", func() {
+		kfJob := kubeflowjob.KubeflowJob{KFJobControl: (*workloadtfjob.JobControl)(testingtfjob.MakeTFJob(jobName, ns.Name).TFReplicaSpecsDefault().Parallelism(2, 2).Obj())}
+		createdJob := kubeflowjob.KubeflowJob{KFJobControl: (*workloadtfjob.JobControl)(&kftraining.TFJob{})}
+
+		kftesting.JobControllerWhenWaitForPodsReadyEnabled(ctx, k8sClient, kfJob, createdJob, kftesting.PodsReadyTestSpec{
 			BeforeJobStatus: &kftraining.JobStatus{
 				Conditions: []kftraining.JobCondition{
 					{
@@ -264,11 +339,24 @@ var _ = ginkgo.Describe("Job controller when waitForPodsReady enabled", framewor
 				Reason:  kueue.WorkloadWaitForStart,
 				Message: "Not all pods are ready or succeeded",
 			},
-		}),
-	)
+		}, []kftesting.PodSetsResource{
+			{
+				RoleName:    kftraining.TFJobReplicaTypeChief,
+				ResourceCPU: "default",
+			},
+			{
+				RoleName:    kftraining.TFJobReplicaTypePS,
+				ResourceCPU: "default",
+			},
+			{
+				RoleName:    kftraining.TFJobReplicaTypeWorker,
+				ResourceCPU: "default",
+			},
+		})
+	})
 })
 
-var _ = ginkgo.Describe("Job controller interacting with scheduler", framework.RedundantSpec, ginkgo.Ordered, ginkgo.ContinueOnFailure, func() {
+var _ = ginkgo.Describe("Job controller interacting with scheduler", framework.RedundantSpec, func() {
 	var (
 		ns                  *corev1.Namespace
 		onDemandFlavor      *kueue.ResourceFlavor
@@ -277,15 +365,9 @@ var _ = ginkgo.Describe("Job controller interacting with scheduler", framework.R
 		localQueue          *kueue.LocalQueue
 	)
 
-	ginkgo.BeforeAll(func() {
-		fwk.StartManager(ctx, cfg, managerAndSchedulerSetup(false))
-	})
-
-	ginkgo.AfterAll(func() {
-		fwk.StopManager(ctx)
-	})
-
 	ginkgo.BeforeEach(func() {
+		fwk.StartManagerForSpec(ctx, cfg, managerAndSchedulerSetup(false))
+
 		ns = behavioral.CreateNamespaceFromPrefixWithLog(ctx, k8sClient, "core-")
 
 		onDemandFlavor = utiltestingapi.MakeResourceFlavor("on-demand").NodeLabel(instanceKey, "on-demand").Obj()
@@ -340,7 +422,7 @@ var _ = ginkgo.Describe("Job controller interacting with scheduler", framework.R
 	})
 })
 
-var _ = ginkgo.Describe("TFJob controller with TopologyAwareScheduling", framework.RedundantSpec, ginkgo.Ordered, ginkgo.ContinueOnFailure, func() {
+var _ = ginkgo.Describe("TFJob controller with TopologyAwareScheduling", framework.RedundantSpec, func() {
 	const (
 		nodeGroupLabel = "node-group"
 	)
@@ -354,15 +436,9 @@ var _ = ginkgo.Describe("TFJob controller with TopologyAwareScheduling", framewo
 		localQueue   *kueue.LocalQueue
 	)
 
-	ginkgo.BeforeAll(func() {
-		fwk.StartManager(ctx, cfg, managerAndSchedulerSetup(true))
-	})
-
-	ginkgo.AfterAll(func() {
-		fwk.StopManager(ctx)
-	})
-
 	ginkgo.BeforeEach(func() {
+		fwk.StartManagerForSpec(ctx, cfg, managerAndSchedulerSetup(true))
+
 		ns = behavioral.CreateNamespaceFromPrefixWithLog(ctx, k8sClient, "tas-tfjob-")
 
 		nodes = []corev1.Node{

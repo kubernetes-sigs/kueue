@@ -445,7 +445,7 @@ files:
         onFileCondition: '.kind == "Ingress" and .metadata.name | contains("kueueviz-ingress")'
       - type: UPDATE
         key: .spec.template.spec.containers[0].image
-        value: '"{{ .Values.kueueViz.backend.image.repository }}:{{ .Values.kueueViz.backend.image.tag | default .Chart.AppVersion }}"'
+        value: '"{{ .Values.kueueViz.backend.image.repository }}:{{ .Values.kueueViz.backend.image.tag | cat | default .Chart.AppVersion }}"'
         onFileCondition: '.metadata.name == "kueueviz-backend"'
       - type: UPDATE
         key: .spec.template.spec.containers[0].imagePullPolicy
@@ -453,7 +453,7 @@ files:
         onFileCondition: '.metadata.name == "kueueviz-backend"'
       - type: UPDATE
         key: .spec.template.spec.containers[0].image
-        value: '"{{ .Values.kueueViz.frontend.image.repository }}:{{ .Values.kueueViz.frontend.image.tag | default .Chart.AppVersion }}"'
+        value: '"{{ .Values.kueueViz.frontend.image.repository }}:{{ .Values.kueueViz.frontend.image.tag | cat | default .Chart.AppVersion }}"'
         onFileCondition: '.metadata.name == "kueueviz-frontend"'
       - type: UPDATE
         key: .spec.template.spec.containers[0].imagePullPolicy

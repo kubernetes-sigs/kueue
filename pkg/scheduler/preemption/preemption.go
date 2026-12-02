@@ -24,9 +24,11 @@ import (
 	"slices"
 	"strings"
 	"sync/atomic"
+	"time"
 
 	"github.com/go-logr/logr"
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/sets"
 	"k8s.io/client-go/tools/events"
@@ -49,14 +51,15 @@ import (
 	"sigs.k8s.io/kueue/pkg/scheduler/preemption/classical"
 	configurable "sigs.k8s.io/kueue/pkg/scheduler/preemption/config"
 	"sigs.k8s.io/kueue/pkg/scheduler/preemption/fairsharing"
+	"sigs.k8s.io/kueue/pkg/scheduler/preemption/limits"
 	"sigs.k8s.io/kueue/pkg/scheduler/preemption/policy"
+	cmputil "sigs.k8s.io/kueue/pkg/util/cmp"
 	"sigs.k8s.io/kueue/pkg/util/expectations"
 	"sigs.k8s.io/kueue/pkg/util/logging"
 	"sigs.k8s.io/kueue/pkg/util/priority"
 	"sigs.k8s.io/kueue/pkg/util/roletracker"
 	"sigs.k8s.io/kueue/pkg/util/routine"
 	"sigs.k8s.io/kueue/pkg/workload"
-	workloadevict "sigs.k8s.io/kueue/pkg/workload/evict"
 )
 
 const parallelPreemptions = 8
@@ -75,6 +78,15 @@ type Preemptor struct {
 	roleTracker            *roletracker.RoleTracker
 	customLabels           *metrics.CustomLabels
 	preemptionExpectations *expectations.Store
+	preemptionLimitTracker *limits.PreemptionLimitTracker
+	// limitsSnapshot holds the PreemptionLimits enforced in the current scheduling cycle.
+	limitsSnapshot *limits.PreemptionLimitsSnapshot
+	// retryAt holds the earliest retry time from failed attempts until TakeRetryAt clears it.
+	retryAt *time.Time
+	// blockingLimit holds information about the PreemptionLimit blocking candidate
+	// selection across exhausted strategy iterations (keeping the limit expected to
+	// unlock candidates at the earliest possible time) until TakeBlockingLimit clears it.
+	blockingLimit *policy.BlockingPreemptionLimit
 }
 
 // PreemptionStrategy represents a singular set of ordered potential preemption candidates.
@@ -213,16 +225,38 @@ func (ps *PreemptionStrategy) GetTargets(preemptedWorkloads []workload.Reference
 }
 
 type preemptionCtx struct {
-	log                   logr.Logger
-	clock                 clock.Clock
-	preemptor             workload.Info
-	preemptorCQ           *schdcache.ClusterQueueSnapshot
-	snapshot              *schdcache.Snapshot
-	workloadUsage         workload.Usage
-	tasRequests           schdcache.WorkloadTASRequests
-	assignment            flavorassigner.Assignment
-	frsNeedPreemption     sets.Set[resources.FlavorResource]
-	configurableEvaluator *configurable.PreemptionEvaluator
+	log                      logr.Logger
+	clock                    clock.Clock
+	preemptor                workload.Info
+	preemptorCQ              *schdcache.ClusterQueueSnapshot
+	snapshot                 *schdcache.Snapshot
+	workloadUsage            workload.Usage
+	requestedQuota           resources.FlavorResourceQuantities
+	tasRequests              schdcache.WorkloadTASRequests
+	assignment               flavorassigner.Assignment
+	frsNeedPreemption        sets.Set[resources.FlavorResource]
+	configurableEvaluator    *configurable.PreemptionEvaluator
+	nodeFeasibilityEvaluator simulator.NodeFeasibilityEvaluator
+	// shrinkingPlan is the plan whose shrink pass is walking the candidates of
+	// a strategy right now, nil otherwise. A candidate that the strategy offers
+	// to that pass is not evicted: it shrinks, or stays as it is if it cannot
+	// shrink.
+	shrinkingPlan *partialPlan
+}
+
+type strategyOptions struct {
+	nodeFeasibilityEvaluator simulator.NodeFeasibilityEvaluator
+}
+
+// StrategyOption configures preemption strategy evaluation.
+type StrategyOption func(*strategyOptions)
+
+// WithNodeFeasibilityEvaluator sets the NodeFeasibilityEvaluator used when evaluating
+// topology feasibility during preemption.
+func WithNodeFeasibilityEvaluator(evaluator simulator.NodeFeasibilityEvaluator) StrategyOption {
+	return func(o *strategyOptions) {
+		o.nodeFeasibilityEvaluator = evaluator
+	}
 }
 
 func New(
@@ -235,6 +269,7 @@ func New(
 	tracker *roletracker.RoleTracker,
 	preemptionExpectations *expectations.Store,
 	customLabels *metrics.CustomLabels,
+	preemptionLimitTracker *limits.PreemptionLimitTracker,
 ) *Preemptor {
 	p := &Preemptor{
 		clock:                  clock,
@@ -247,6 +282,7 @@ func New(
 		roleTracker:            tracker,
 		customLabels:           customLabels,
 		preemptionExpectations: preemptionExpectations,
+		preemptionLimitTracker: preemptionLimitTracker,
 	}
 	return p
 }
@@ -256,20 +292,45 @@ type Target = policy.Target
 // ensures that Target implements ObjectRefProvider interface at compile time
 var _ logging.ObjectRefProvider = (*Target)(nil)
 
+func WorkloadReplacements(targets []*Target) []schdcache.WorkloadReplacement {
+	replacements := make([]schdcache.WorkloadReplacement, 0, len(targets))
+	for _, target := range targets {
+		replacement := schdcache.WorkloadReplacement{Full: target.WorkloadInfo}
+		if target.PartialPreemption != nil {
+			replacement.Reduced = target.PartialPreemption.ReducedInfo
+		}
+		replacements = append(replacements, replacement)
+	}
+	return replacements
+}
+
 func (p *Preemptor) GetPreemptionStrategyIterator(
 	ctx context.Context,
 	wl workload.Info,
 	snapshot *schdcache.Snapshot,
 	assignment flavorassigner.Assignment,
+	opts ...StrategyOption,
 ) iter.Seq[PreemptionStrategy] {
-	return p.getPreemptionStrategyIterator(ctx, p.buildContext(ctx, wl, assignment, snapshot))
+	return p.getPreemptionStrategyIterator(ctx, p.buildContext(ctx, wl, assignment, snapshot, opts...))
 }
 
 func (p *Preemptor) getPreemptionStrategyIterator(ctx context.Context, preemptionCtx *preemptionCtx) iter.Seq[PreemptionStrategy] {
+	var strategies iter.Seq[PreemptionStrategy]
 	if p.enableFairSharing {
-		return fairPreemptionStrategy(ctx, p, preemptionCtx, p.fsStrategies)
+		strategies = fairPreemptionStrategy(ctx, p, preemptionCtx, p.fsStrategies)
+	} else {
+		strategies = classicalPreemptionStrategy(ctx, p, preemptionCtx)
 	}
-	return classicalPreemptionStrategy(ctx, p, preemptionCtx)
+	return func(yield func(PreemptionStrategy) bool) {
+		for strategy := range strategies {
+			if !yield(strategy) {
+				return
+			}
+		}
+		// Early exit means a strategy was accepted, so nothing needs a retry.
+		p.retryAt = cmputil.EarliestTime(p.retryAt, preemptionCtx.configurableEvaluator.RetryAt())
+		p.blockingLimit = p.blockingLimit.Earlier(preemptionCtx.configurableEvaluator.BlockingLimit())
+	}
 }
 
 // GetTargetsWithStrategy returns the workloads to evict using the provided preemption strategies.
@@ -282,7 +343,14 @@ func (p *Preemptor) buildContext(
 	wl workload.Info,
 	assignment flavorassigner.Assignment,
 	snapshot *schdcache.Snapshot,
+	opts ...StrategyOption,
 ) *preemptionCtx {
+	options := &strategyOptions{}
+	for _, opt := range opts {
+		if opt != nil {
+			opt(options)
+		}
+	}
 	log := log.FromContext(ctx)
 	cq := snapshot.ClusterQueue(wl.ClusterQueue)
 
@@ -290,6 +358,8 @@ func (p *Preemptor) buildContext(
 	if features.Enabled(features.TopologyAwareScheduling) {
 		tasRequests = assignment.WorkloadsTopologyRequests(log, &wl, cq)
 	}
+
+	requestedQuota := assignment.TotalRequestsFor(log, &wl)
 
 	return &preemptionCtx{
 		log:               log,
@@ -302,12 +372,70 @@ func (p *Preemptor) buildContext(
 		frsNeedPreemption: flavorResourcesNeedPreemption(assignment),
 		workloadUsage: workload.Usage{
 			Quota: workload.ResourceUsage{
-				Assigned: assignment.TotalRequestsFor(log, &wl),
+				Assigned: quotaToAdd(&wl, requestedQuota),
 			},
 			TAS: wl.TASUsage(),
 		},
-		configurableEvaluator: p.newConfigurableEvaluator(ctx, log, cq, &wl),
+		requestedQuota:           requestedQuota,
+		configurableEvaluator:    p.newConfigurableEvaluator(ctx, log, cq, &wl),
+		nodeFeasibilityEvaluator: options.nodeFeasibilityEvaluator,
 	}
+}
+
+// SnapshotPreemptionLimits takes the snapshot of the PreemptionLimits enforced in the
+// current scheduling cycle, from the PreemptionLimitTracker only, so that the
+// PreemptionLimits are consistent with their recorded preemptions.
+func (p *Preemptor) SnapshotPreemptionLimits() {
+	p.limitsSnapshot = nil
+	if !features.Enabled(features.ConfigurablePreemptionLimits) || p.preemptionLimitTracker == nil {
+		return
+	}
+	p.limitsSnapshot = p.preemptionLimitTracker.Snapshot(p.clock.Now())
+}
+
+// WithinPreemptionLimits reports whether the configurable preemptions in targets
+// fit within the remaining PreemptionLimits in the current snapshot.
+func (p *Preemptor) WithinPreemptionLimits(targets []*Target) bool {
+	preemptions := make([]policy.ConsumedLimits, 0, len(targets))
+	for _, target := range targets {
+		if data := target.ConfigurablePreemptionReasonData; data != nil {
+			preemptions = append(preemptions, data.ConsumedLimits)
+		}
+	}
+	return p.limitsSnapshot.WithinLimits(preemptions)
+}
+
+// TakeRetryAt returns and clears the earliest retry timestamp from failed
+// preemption attempts since the last call, or nil if none.
+func (p *Preemptor) TakeRetryAt() *time.Time {
+	retryAt := p.retryAt
+	p.retryAt = nil
+	return retryAt
+}
+
+// TakeBlockingLimit returns and clears the recorded BlockingPreemptionLimit
+// from failed preemption attempts since the last call, or nil if none.
+func (p *Preemptor) TakeBlockingLimit() *policy.BlockingPreemptionLimit {
+	blockingLimit := p.blockingLimit
+	p.blockingLimit = nil
+	return blockingLimit
+}
+
+// quotaToAdd returns the usage that admitting wl adds to the snapshot. A preemptor
+// taking a second pass keeps its quota reservation, which the snapshot already
+// counts, so it adds no usage and only its topology assignment has to fit.
+func quotaToAdd(wl *workload.Info, requestedQuota resources.FlavorResourceQuantities) resources.FlavorResourceQuantities {
+	if !workload.NeedsSecondPass(wl.Obj) {
+		return requestedQuota
+	}
+	quota := make(resources.FlavorResourceQuantities, len(requestedQuota))
+	for fr := range requestedQuota {
+		// The flavor-resource stays in the map with a zero amount: the borrowing
+		// checks loop over this map and add each amount to the usage of the
+		// ClusterQueue, so a missing entry would skip the check.
+		quota[fr] = resources.NewAmount(0)
+	}
+	return quota
 }
 
 // Resolved once per attempt: both algorithms evaluate several triggers, and the
@@ -318,7 +446,8 @@ func (p *Preemptor) newConfigurableEvaluator(ctx context.Context, log logr.Logge
 	if !features.Enabled(features.ConfigurablePreemptions) || cq == nil || cq.PreemptionConfigName == nil {
 		return nil
 	}
-	return configurable.NewEvaluatorForPreemptionConfig(ctx, log, p.client, *cq.PreemptionConfigName, preemptor, p.candidatesOrdering(log, cq.Name))
+	return configurable.NewEvaluatorForPreemptionConfig(ctx, log, p.clock, p.client, p.limitsSnapshot, p.preemptionExpectations,
+		*cq.PreemptionConfigName, preemptor, p.candidatesOrdering(log, cq.Name))
 }
 
 // candidatesOrdering returns the order in which the preemption candidates are
@@ -341,7 +470,7 @@ var HumanReadablePreemptionReasons = map[string]string{
 func priorityInfo(log logr.Logger, w *kueue.Workload) (effectivePri int64, basePri, boost int32) {
 	basePri = priority.Priority(w)
 	effectivePri = priority.EffectivePriority(log, w)
-	boost = int32(effectivePri - int64(basePri))
+	boost = priority.PriorityBoost(w)
 	return effectivePri, basePri, boost
 }
 
@@ -359,6 +488,20 @@ func preemptionMessage(preemptor *kueue.Workload, reason, preemptorPath, preempt
 		preemptorMsgPath,
 		preempteeMsgPath,
 	)
+}
+
+// targetDeleted reports whether err means that the target was deleted after
+// the snapshot, for example with its Deployment. Such a target needs no
+// preemption: the cache drops it on its Delete event, which also requeues the
+// inadmissible Workloads.
+func targetDeleted(log logr.Logger, err error, target *Target, preemptor *workload.Info) bool {
+	if !apierrors.IsNotFound(err) {
+		return false
+	}
+	log.V(3).Info("Preemption target was already deleted",
+		"targetWorkload", klog.KObj(target.WorkloadInfo.Obj),
+		"preemptingWorkload", klog.KObj(preemptor.Obj))
+	return true
 }
 
 func (p *Preemptor) SatisfyPreemptionExpectation(log logr.Logger, wl *kueue.Workload) {
@@ -379,11 +522,25 @@ func (p *Preemptor) IssuePreemptions(
 	ctx, cancel := context.WithCancel(ctx)
 	var successfullyPreempted atomic.Int64
 	var preemptionErrors atomic.Int64
+	// recordedAt holds the timestamp recorded for each target whose preemption counts against PreemptionLimits.
+	recordedAt := make([]*time.Time, len(targets))
 	defer cancel()
 	workqueue.ParallelizeUntil(ctx, parallelPreemptions, len(targets), func(i int) {
 		target := targets[i]
 		targetKey := types.NamespacedName{Name: target.WorkloadInfo.Obj.Name, Namespace: target.WorkloadInfo.Obj.Namespace}
-		if workloadevict.IsEvicted(target.WorkloadInfo.Obj) {
+		if target.PartialPreemption != nil {
+			pp := target.PartialPreemption
+			if currentRetained, ok := workload.PreemptionRetainedCount(target.WorkloadInfo.Obj, pp.PodSet); ok && currentRetained <= pp.RetainedCount {
+				log.V(3).Info("Partial preemption ongoing", "targetWorkload", klog.KObj(target.WorkloadInfo.Obj), "preemptingWorkload", klog.KObj(preemptor.Obj))
+			} else if err := p.partiallyPreempt(ctx, preemptor, target); err != nil && !targetDeleted(log, err, target, preemptor) {
+				errCh.SendErrorWithCancel(err, cancel)
+				preemptionErrors.Add(1)
+				return
+			}
+			successfullyPreempted.Add(1)
+			return
+		}
+		if workload.IsEvicted(target.WorkloadInfo.Obj) {
 			log.V(3).Info("Preemption ongoing", "targetWorkload", klog.KObj(target.WorkloadInfo.Obj), "preemptingWorkload", klog.KObj(preemptor.Obj))
 			successfullyPreempted.Add(1)
 			p.preemptionExpectations.ObservedUID(log, targetKey, target.WorkloadInfo.Obj.UID)
@@ -405,20 +562,31 @@ func (p *Preemptor) IssuePreemptions(
 		message, underlyingCause := messageAndUnderlyingCause(log, target, preemptor, preemptorPath, preempteePath)
 
 		wlCopy := target.WorkloadInfo.Obj.DeepCopy()
-		exposeLqMetrics := cache.ShouldExposeLocalQueueMetricsForWorkload(log, wlCopy)
-		err := workloadevict.Evict(
-			ctx, p.client, p.recorder, wlCopy, kueue.WorkloadEvictedByPreemption, message, underlyingCause, p.clock, exposeLqMetrics, p.roleTracker, p.customLabels,
-			workloadevict.WithCustomPrepare(func(wl *kueue.Workload) {
+		err := workload.Evict(
+			ctx, p.client, p.recorder, wlCopy, kueue.WorkloadEvictedByPreemption, message, underlyingCause, p.clock, cache.RecordLocalQueueMetricsForWorkload, p.roleTracker, p.customLabels,
+			workload.WithEvictCustomPrepare(func(wl *kueue.Workload) {
 				workload.SetPreemptedCondition(wl, p.clock.Now(), target.Reason, message)
 			}),
-			workloadevict.WithLooseOnApply(), workloadevict.WithRetryOnConflict(),
+			workload.WithEvictLooseOnApply(), workload.WithEvictRetryOnConflict(),
 		)
 		if err != nil {
 			p.preemptionExpectations.ObservedUID(log, targetKey, target.WorkloadInfo.Obj.UID)
+			if targetDeleted(log, err, target, preemptor) {
+				successfullyPreempted.Add(1)
+				return
+			}
 			errCh.SendErrorWithCancel(err, cancel)
 			preemptionErrors.Add(1)
 			return
 		}
+		if wlCopy.Status.Admission == nil {
+			// Evict retried and found the target without a quota reservation, so it did not evict it.
+			log.V(3).Info("Preemption skipped, the target has no quota reservation", "targetWorkload", klog.KObj(target.WorkloadInfo.Obj), "preemptingWorkload", klog.KObj(preemptor.Obj))
+			successfullyPreempted.Add(1)
+			p.preemptionExpectations.ObservedUID(log, targetKey, target.WorkloadInfo.Obj.UID)
+			return
+		}
+		recordedAt[i] = p.recordConsumedLimitsInTracker(target)
 		preemptorEffPri, preemptorBase, preemptorBoost := priorityInfo(log, preemptor.Obj)
 		targetEffPri, targetBase, targetBoost := priorityInfo(log, target.WorkloadInfo.Obj)
 		log.V(3).Info("Preempted", "targetWorkload", klog.KObj(target.WorkloadInfo.Obj), "preemptingWorkload", klog.KObj(preemptor.Obj), "preemptorUID", string(preemptor.Obj.UID),
@@ -433,10 +601,35 @@ func (p *Preemptor) IssuePreemptions(
 			"Preempted workload %s (UID: %s) in ClusterQueue %s; preemptor effective priority: %d (base: %d, boost: %d); preemptee effective priority: %d (base: %d, boost: %d)",
 			klog.KObj(target.WorkloadInfo.Obj), target.WorkloadInfo.Obj.UID, target.WorkloadInfo.ClusterQueue,
 			preemptorEffPri, preemptorBase, preemptorBoost, targetEffPri, targetBase, targetBoost)
-		workloadevict.ReportPreemption(preemptor.ClusterQueue, target.Reason, target.WorkloadInfo.ClusterQueue, p.roleTracker, p.customLabels)
+		workload.ReportPreemption(preemptor.ClusterQueue, target.Reason, target.WorkloadInfo.ClusterQueue, p.roleTracker, p.customLabels)
 		successfullyPreempted.Add(1)
 	})
+	p.recordConsumedLimitsInSnapshot(targets, recordedAt)
 	return int(successfullyPreempted.Load()), int(preemptionErrors.Load()), errCh.ReceiveError()
+}
+
+func (p *Preemptor) recordConsumedLimitsInTracker(target *Target) *time.Time {
+	if !features.Enabled(features.ConfigurablePreemptionLimits) || target.ConfigurablePreemptionReasonData == nil || p.preemptionLimitTracker == nil {
+		return nil
+	}
+	ts := p.clock.Now()
+	p.preemptionLimitTracker.Record(ts, target.ConfigurablePreemptionReasonData.ConsumedLimits)
+	return &ts
+}
+
+// recordConsumedLimitsInSnapshot updates the cycle limitsSnapshot with the
+// preemptions recorded in the tracker during IssuePreemptions. limitsSnapshot is
+// not synchronized (scheduling is single-threaded), so this must run after
+// ParallelizeUntil finishes.
+func (p *Preemptor) recordConsumedLimitsInSnapshot(targets []*Target, recordedAt []*time.Time) {
+	if p.limitsSnapshot == nil {
+		return
+	}
+	for i, target := range targets {
+		if recordedAt[i] != nil {
+			p.limitsSnapshot.Record(*recordedAt[i], target.ConfigurablePreemptionReasonData.ConsumedLimits)
+		}
+	}
 }
 
 func messageAndUnderlyingCause(
@@ -476,38 +669,66 @@ type preemptionAttemptOpts struct {
 // Once the Workload fits, the heuristic tries to add Workloads back, in the
 // reverse order in which they were removed, while the incoming Workload still
 // fits.
+// With partial preemption, a partialPlan first makes room by shrinking victims.
 func (p *Preemptor) getTargets(ctx context.Context, strategies iter.Seq[PreemptionStrategy]) []*Target {
-	log := log.FromContext(ctx)
 	for strategy := range strategies {
-		var targets []*Target
-		for candidate := range strategy.candidates {
-			targets = append(targets, candidate)
-			if workloadFits(ctx, strategy.pCtx, strategy.allowBorrowing) {
-				targets = fillBackWorkloads(ctx, strategy.pCtx, targets, strategy.allowBorrowing)
-				if strategy.verify != nil {
-					if valid, reason := strategy.verify(targets); !valid {
-						if logV := log.V(5); logV.Enabled() {
-							logV.Info("Discarding preemption targets: strategy verification failed",
-								"preemptingWorkload", klog.KObj(strategy.pCtx.preemptor.Obj),
-								"targets", logging.GetObjectReferences(targets),
-								"reason", reason)
-						}
-						break
-					}
-				}
-				restoreSnapshot(strategy.pCtx.snapshot, targets)
-				if logV := log.V(5); logV.Enabled() {
-					logV.Info("Preemption target search succeeded",
-						"preemptingWorkload", klog.KObj(strategy.pCtx.preemptor.Obj),
-						"targets", logging.GetObjectReferences(targets))
-				}
-				return targets
-			}
+		if targets := strategy.searchTargets(ctx, newPartialPlan(strategy)); len(targets) > 0 {
+			return targets
 		}
-		restoreSnapshot(strategy.pCtx.snapshot, targets)
 	}
-	log.V(5).Info("Preemption target search found no suitable targets")
+	log.FromContext(ctx).V(5).Info("Preemption target search found no suitable targets")
 	return nil
+}
+
+// searchTargets restores the snapshot before returning. A nil plan uses the
+// original whole-eviction algorithm.
+func (ps *PreemptionStrategy) searchTargets(ctx context.Context, plan *partialPlan) []*Target {
+	if planned := plan.shrinkPass(ctx); planned != nil {
+		return planned
+	}
+	var targets []*Target
+	for candidate := range ps.candidates {
+		targets = append(targets, candidate)
+		if !workloadFits(ctx, ps.pCtx, ps.allowBorrowing) {
+			continue
+		}
+		walked := plan.walkOrder(targets)
+		targets = fillBackWorkloads(ctx, ps.pCtx, targets, ps.allowBorrowing)
+		if planned := plan.evictionPass(ctx, walked); planned != nil {
+			return planned
+		}
+		if !ps.accepts(ctx, targets) {
+			break
+		}
+		restoreSnapshot(ps.pCtx.snapshot, targets)
+		return targets
+	}
+	restoreSnapshot(ps.pCtx.snapshot, targets)
+	return nil
+}
+
+// accepts tells whether the targets satisfy the invariants of the strategy, and
+// logs the outcome of the search. The snapshot has to hold the state that the
+// targets lead to.
+func (ps *PreemptionStrategy) accepts(ctx context.Context, targets []*Target) bool {
+	log := log.FromContext(ctx)
+	if ps.verify != nil {
+		if valid, reason := ps.verify(targets); !valid {
+			if logV := log.V(5); logV.Enabled() {
+				logV.Info("Discarding preemption targets: strategy verification failed",
+					"preemptingWorkload", klog.KObj(ps.pCtx.preemptor.Obj),
+					"targets", logging.GetObjectReferences(targets),
+					"reason", reason)
+			}
+			return false
+		}
+	}
+	if logV := log.V(5); logV.Enabled() {
+		logV.Info("Preemption target search succeeded",
+			"preemptingWorkload", klog.KObj(ps.pCtx.preemptor.Obj),
+			"targets", logging.GetObjectReferences(targets))
+	}
+	return true
 }
 
 func restoreSnapshot(snapshot *schdcache.Snapshot, targets []*Target) {
@@ -685,6 +906,8 @@ func workloadTopologyFits(ctx context.Context, preemptionCtx *preemptionCtx) boo
 		preemptionCtx.preemptorCQ,
 		preemptionCtx.tasRequests,
 		schdcache.WithWorkloadInfo(&preemptionCtx.preemptor),
+		schdcache.WithNodeFeasibilityEvaluator(preemptionCtx.nodeFeasibilityEvaluator),
+		schdcache.WithDRAChecker(preemptionCtx.snapshot.DRAChecker),
 	)
 	return tasResult.Failure() == nil
 }
@@ -705,7 +928,7 @@ func queueUnderNominalInResourcesNeedingPreemption(preemptionCtx *preemptionCtx)
 // request assigned to the incoming workload.
 func requestedFlavorResources(preemptionCtx *preemptionCtx) sets.Set[resources.FlavorResource] {
 	frs := sets.New[resources.FlavorResource]()
-	for fr, request := range preemptionCtx.workloadUsage.Quota.Assigned {
+	for fr, request := range preemptionCtx.requestedQuota {
 		if request.CmpInt64(0) > 0 {
 			frs.Insert(fr)
 		}

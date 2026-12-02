@@ -30,7 +30,9 @@ import (
 	"github.com/go-logr/logr"
 	"github.com/google/go-cmp/cmp"
 	"github.com/google/go-cmp/cmp/cmpopts"
+	promtestutil "github.com/prometheus/client_golang/prometheus/testutil"
 	corev1 "k8s.io/api/core/v1"
+	resourcev1 "k8s.io/api/resource/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -38,12 +40,16 @@ import (
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/util/sets"
 	"k8s.io/component-base/featuregate"
+	"k8s.io/component-base/metrics/testutil"
 	"k8s.io/klog/v2"
+	"k8s.io/klog/v2/ktesting"
 	testingclock "k8s.io/utils/clock/testing"
+	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 
 	config "sigs.k8s.io/kueue/apis/config/v1beta2"
+	kueuealpha "sigs.k8s.io/kueue/apis/kueue/v1alpha1"
 	kueue "sigs.k8s.io/kueue/apis/kueue/v1beta2"
 	qcache "sigs.k8s.io/kueue/pkg/cache/queue"
 	schdcache "sigs.k8s.io/kueue/pkg/cache/scheduler"
@@ -51,10 +57,13 @@ import (
 	"sigs.k8s.io/kueue/pkg/cache/scheduler/simulator"
 	"sigs.k8s.io/kueue/pkg/cache/scheduler/was"
 	"sigs.k8s.io/kueue/pkg/constants"
+	coreindexer "sigs.k8s.io/kueue/pkg/controller/core/indexer"
 	tasindexer "sigs.k8s.io/kueue/pkg/controller/tas/indexer"
 	"sigs.k8s.io/kueue/pkg/features"
+	"sigs.k8s.io/kueue/pkg/metrics"
 	"sigs.k8s.io/kueue/pkg/scheduler/flavorassigner"
 	preemptexpectations "sigs.k8s.io/kueue/pkg/scheduler/preemption/expectations"
+	"sigs.k8s.io/kueue/pkg/util/roletracker"
 	"sigs.k8s.io/kueue/pkg/util/routine"
 	"sigs.k8s.io/kueue/pkg/util/slices"
 	utiltas "sigs.k8s.io/kueue/pkg/util/tas"
@@ -130,7 +139,6 @@ func TestShouldFailFastTASReplacement(t *testing.T) {
 
 func newTryDeferFailedTASReplacementFixture(t *testing.T) (context.Context, logr.Logger, *Scheduler, *schdcache.Snapshot, *entry, *kueue.Workload) {
 	t.Helper()
-	features.SetFeatureGateDuringTest(t, features.TASFailedNodeReplacementFailFast, true)
 
 	ctx, log := utiltesting.ContextWithLog(t)
 	now := time.Now().Truncate(time.Second)
@@ -283,6 +291,71 @@ func TestTryDeferFailedTASReplacementHonorsGuards(t *testing.T) {
 			scheduler.failedTASReplacementRecoveryTimeout = tc.timeout
 			if got := scheduler.tryDeferFailedTASReplacement(ctx, log, e, snapshot); got != tc.want {
 				t.Fatalf("tryDeferFailedTASReplacement() = %t, want %t", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestUpdateUnhealthyNodesAfterTASReplacement(t *testing.T) {
+	now := time.Now().Truncate(time.Second)
+	makeWorkload := func(unhealthy []string, podSets ...kueue.PodSetAssignment) *kueue.Workload {
+		return utiltestingapi.MakeWorkload("wl", "default").
+			UnhealthyNodes(unhealthy...).
+			ReserveQuotaAt(utiltestingapi.MakeAdmission("cq").PodSets(podSets...).Obj(), now).
+			AdmittedAt(true, now).
+			Obj()
+	}
+	hostnameAssignment := func(name string, count int32, nodes ...string) kueue.PodSetAssignment {
+		ta := utiltestingapi.MakeTopologyAssignment([]string{corev1.LabelHostname})
+		for _, node := range nodes {
+			ta = ta.Domain(utiltestingapi.MakeTopologyDomainAssignment([]string{node}, 1).Obj())
+		}
+		return utiltestingapi.MakePodSetAssignment(kueue.PodSetReference(name)).
+			Count(count).
+			TopologyAssignment(ta.Obj()).
+			Obj()
+	}
+	cases := map[string]struct {
+		multipleNodes bool
+		wl            *kueue.Workload
+		want          []kueue.UnhealthyNode
+	}{
+		"a re-placed group drops every unhealthy node the new assignment left": {
+			multipleNodes: true,
+			wl: makeWorkload([]string{"x1", "x2"},
+				hostnameAssignment("leader", 1, "x3"),
+				hostnameAssignment("worker", 2, "x4", "x5")),
+			want: nil,
+		},
+		"a node that is still assigned stays queued for a later pass": {
+			multipleNodes: true,
+			wl: makeWorkload([]string{"x1", "x2"},
+				hostnameAssignment("leader", 1, "x3"),
+				hostnameAssignment("worker", 2, "x2", "x4")),
+			want: []kueue.UnhealthyNode{{Name: "x2"}},
+		},
+		"single-node replacement clears the whole field": {
+			wl:   makeWorkload([]string{"x1"}, hostnameAssignment("leader", 1, "x2")),
+			want: nil,
+		},
+		"without a hostname-scoped assignment no unhealthy node maps back": {
+			multipleNodes: true,
+			wl: makeWorkload([]string{"x1", "x2"},
+				utiltestingapi.MakePodSetAssignment("leader").
+					Count(1).
+					TopologyAssignment(utiltestingapi.MakeTopologyAssignment([]string{"cloud.com/block", "cloud.com/rack"}).
+						Domain(utiltestingapi.MakeTopologyDomainAssignment([]string{"b1", "r1"}, 1).Obj()).
+						Obj()).
+					Obj()),
+			want: nil,
+		},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			features.SetFeatureGateDuringTest(t, features.TASReplaceMultipleFailedNodes, tc.multipleNodes)
+			updateUnhealthyNodesAfterTASReplacement(logr.Discard(), tc.wl, "x1")
+			if diff := cmp.Diff(tc.want, tc.wl.Status.UnhealthyNodes, cmpopts.EquateEmpty()); diff != "" {
+				t.Errorf("Unexpected unhealthy nodes after replacement (-want,+got):\n%s", diff)
 			}
 		})
 	}
@@ -491,10 +564,125 @@ func TestScheduleForTAS(t *testing.T) {
 			Resource(corev1.ResourceMemory, "50Gi").Obj()).
 		AdmissionChecks(kueue.AdmissionCheckReference(defaultCustomCheck.Name)).
 		Obj()
+	defaultCapacityBufferCheck := *utiltestingapi.MakeAdmissionCheck("capacity-buffer-check").
+		ControllerName(kueuealpha.CapacityBufferControllerName).
+		Condition(metav1.Condition{
+			Type:   kueue.AdmissionCheckActive,
+			Status: metav1.ConditionTrue,
+		}).
+		Obj()
+	clusterQueueWithCapacityBuffer := *utiltestingapi.MakeClusterQueue("tas-main").
+		ResourceGroup(*utiltestingapi.MakeFlavorQuotas("tas-default").
+			Resource(corev1.ResourceCPU, "50").
+			Resource(corev1.ResourceMemory, "50Gi").Obj()).
+		AdmissionChecks(kueue.AdmissionCheckReference(defaultCapacityBufferCheck.Name)).
+		Obj()
 	queues := []kueue.LocalQueue{
 		*utiltestingapi.MakeLocalQueue("tas-main", "default").ClusterQueue("tas-main").Obj(),
+		*utiltestingapi.MakeLocalQueue("tas-other", "default").ClusterQueue("tas-other").Obj(),
 	}
 	eventIgnoreMessage := cmpopts.IgnoreFields(utiltesting.EventRecord{}, "Message")
+
+	singleThreeCPUNode := []corev1.Node{
+		*testingnode.MakeNode("x1").
+			Label("tas-node", "true").
+			Label(corev1.LabelHostname, "x1").
+			StatusAllocatable(corev1.ResourceList{
+				corev1.ResourceCPU:  resource.MustParse("3"),
+				corev1.ResourcePods: resource.MustParse("10"),
+			}).
+			Ready().
+			Obj(),
+	}
+
+	// foo takes a second pass in tas-main holding 3 CPUs, and needs the node that the
+	// higher-priority blocker holds in tas-other, which borrows 1 CPU.
+	cohortSecondPassClusterQueues := func(mainCPU, lenderCPU string) []kueue.ClusterQueue {
+		return []kueue.ClusterQueue{
+			*utiltestingapi.MakeClusterQueue("tas-main").
+				Cohort("tas-cohort").
+				Preemption(kueue.ClusterQueuePreemption{
+					WithinClusterQueue:  kueue.PreemptionPolicyLowerPriority,
+					ReclaimWithinCohort: kueue.PreemptionPolicyAny,
+					BorrowWithinCohort:  &kueue.BorrowWithinCohort{Policy: kueue.BorrowWithinCohortPolicyNever},
+				}).
+				ResourceGroup(*utiltestingapi.MakeFlavorQuotas("tas-default").
+					Resource(corev1.ResourceCPU, mainCPU).Obj()).
+				AdmissionChecks(kueue.AdmissionCheckReference(defaultProvCheck.Name)).
+				Obj(),
+			*utiltestingapi.MakeClusterQueue("tas-other").
+				Cohort("tas-cohort").
+				ResourceGroup(*utiltestingapi.MakeFlavorQuotas("tas-default").
+					Resource(corev1.ResourceCPU, "1").Obj()).
+				Obj(),
+			*utiltestingapi.MakeClusterQueue("tas-lender").
+				Cohort("tas-cohort").
+				ResourceGroup(*utiltestingapi.MakeFlavorQuotas("tas-default").
+					Resource(corev1.ResourceCPU, lenderCPU).Obj()).
+				Obj(),
+		}
+	}
+	// tas-main borrows 2 CPUs, more than tas-other.
+	cohortSecondPassBorrowing := cohortSecondPassClusterQueues("1", "3")
+	// tas-main is within its nominal quota, and tas-other borrows.
+	cohortSecondPassWithinNominal := cohortSecondPassClusterQueues("3", "1")
+	cohortSecondPassWorkloads := []kueue.Workload{
+		*utiltestingapi.MakeWorkload("foo", "default").
+			Queue("tas-main").
+			PodSets(*utiltestingapi.MakePodSet("one", 3).
+				RequiredTopologyRequest(corev1.LabelHostname).
+				Request(corev1.ResourceCPU, "1").
+				Obj()).
+			ReserveQuotaAt(
+				utiltestingapi.MakeAdmission("tas-main").
+					PodSets(
+						utiltestingapi.MakePodSetAssignment("one").
+							Assignment(corev1.ResourceCPU, "tas-default", "3").
+							Count(3).
+							DelayedTopologyRequest(kueue.DelayedTopologyRequestStatePending).
+							Obj(),
+					).
+					Obj(), now,
+			).
+			AdmissionCheck(kueue.AdmissionCheckState{
+				Name:  "prov-check",
+				State: kueue.CheckStateReady,
+			}).
+			Obj(),
+		*utiltestingapi.MakeWorkload("blocker", "default").
+			Queue("tas-other").
+			Priority(10).
+			PodSets(*utiltestingapi.MakePodSet("one", 2).
+				RequiredTopologyRequest(corev1.LabelHostname).
+				Request(corev1.ResourceCPU, "1").
+				Obj()).
+			ReserveQuotaAt(
+				utiltestingapi.MakeAdmission("tas-other").
+					PodSets(
+						utiltestingapi.MakePodSetAssignment("one").
+							Assignment(corev1.ResourceCPU, "tas-default", "2").
+							Count(2).
+							TopologyAssignment(utiltestingapi.MakeTopologyAssignment(utiltas.Levels(&defaultSingleLevelTopology)).
+								Domain(utiltestingapi.MakeTopologyDomainAssignment([]string{"x1"}, 2).Obj()).
+								Obj()).
+							Obj(),
+					).
+					Obj(), now,
+			).
+			AdmittedAt(true, now).
+			Obj(),
+	}
+	cohortSecondPassWantNewAssignments := map[workload.Reference]kueue.Admission{
+		"default/foo": *utiltestingapi.MakeAdmission("tas-main").
+			PodSets(
+				utiltestingapi.MakePodSetAssignment("one").
+					Assignment(corev1.ResourceCPU, "tas-default", "3").
+					Count(3).
+					DelayedTopologyRequest(kueue.DelayedTopologyRequestStatePending).
+					Obj(),
+			).
+			Obj(),
+	}
 	cases := map[string]tasScheduleForTASCase{
 		"initial scheduling; one-byte memory request fits on a 2Gi node with vectorized requests disabled": {
 			nodes: []corev1.Node{
@@ -917,6 +1105,258 @@ func TestScheduleForTAS(t *testing.T) {
 							DelayedTopologyRequest(kueue.DelayedTopologyRequestStatePending).
 							Obj(),
 					).
+					Obj(),
+			},
+			eventCmpOpts: cmp.Options{eventIgnoreMessage},
+			wantEvents: []utiltesting.EventRecord{
+				utiltesting.MakeEventRecord("default", "blocker", "EvictedDueToPreempted", corev1.EventTypeNormal).Obj(),
+				utiltesting.MakeEventRecord("default", "blocker", "Preempted", corev1.EventTypeNormal).Obj(),
+				utiltesting.MakeEventRecord("default", "foo", "PreemptedWorkload", corev1.EventTypeNormal).Obj(),
+				utiltesting.MakeEventRecord("default", "foo", "SecondPassFailed", corev1.EventTypeWarning).Obj(),
+			},
+		},
+		"workload in CQ with ProvisioningRequest; second pass; preempts when the cpu quota exactly covers the reserved workloads": {
+			// Regression test for #18597. foo holds 3 of the 5 CPUs of quota and
+			// blocker the other 2. foo's reservation already counts its CPUs; if
+			// counted twice, they would not fit even with blocker evicted, so
+			// nothing would be preempted.
+			nodes:           singleThreeCPUNode,
+			admissionChecks: []kueue.AdmissionCheck{defaultProvCheck},
+			topologies:      []kueue.Topology{defaultSingleLevelTopology},
+			resourceFlavors: []kueue.ResourceFlavor{defaultTASFlavor},
+			clusterQueues: []kueue.ClusterQueue{
+				*utiltestingapi.MakeClusterQueue("tas-main").
+					Preemption(kueue.ClusterQueuePreemption{WithinClusterQueue: kueue.PreemptionPolicyLowerPriority}).
+					ResourceGroup(*utiltestingapi.MakeFlavorQuotas("tas-default").
+						Resource(corev1.ResourceCPU, "5").Obj()).
+					AdmissionChecks(kueue.AdmissionCheckReference(defaultProvCheck.Name)).
+					Obj(),
+			},
+			workloads: []kueue.Workload{
+				*utiltestingapi.MakeWorkload("foo", "default").
+					Queue("tas-main").
+					PodSets(*utiltestingapi.MakePodSet("one", 3).
+						RequiredTopologyRequest(corev1.LabelHostname).
+						Request(corev1.ResourceCPU, "1").
+						Obj()).
+					ReserveQuotaAt(
+						utiltestingapi.MakeAdmission("tas-main").
+							PodSets(
+								utiltestingapi.MakePodSetAssignment("one").
+									Assignment(corev1.ResourceCPU, "tas-default", "3").
+									Count(3).
+									DelayedTopologyRequest(kueue.DelayedTopologyRequestStatePending).
+									Obj(),
+							).
+							Obj(), now,
+					).
+					AdmissionCheck(kueue.AdmissionCheckState{
+						Name:  "prov-check",
+						State: kueue.CheckStateReady,
+					}).
+					Obj(),
+				*utiltestingapi.MakeWorkload("blocker", "default").
+					Queue("tas-main").
+					Priority(-1).
+					PodSets(*utiltestingapi.MakePodSet("one", 2).
+						RequiredTopologyRequest(corev1.LabelHostname).
+						Request(corev1.ResourceCPU, "1").
+						Obj()).
+					ReserveQuotaAt(
+						utiltestingapi.MakeAdmission("tas-main").
+							PodSets(
+								utiltestingapi.MakePodSetAssignment("one").
+									Assignment(corev1.ResourceCPU, "tas-default", "2").
+									Count(2).
+									TopologyAssignment(utiltestingapi.MakeTopologyAssignment(utiltas.Levels(&defaultSingleLevelTopology)).
+										Domain(utiltestingapi.MakeTopologyDomainAssignment([]string{"x1"}, 2).Obj()).
+										Obj()).
+									Obj(),
+							).
+							Obj(), now,
+					).
+					AdmittedAt(true, now).
+					Obj(),
+			},
+			wantNewAssignments: map[workload.Reference]kueue.Admission{
+				"default/foo": *utiltestingapi.MakeAdmission("tas-main").
+					PodSets(
+						utiltestingapi.MakePodSetAssignment("one").
+							Assignment(corev1.ResourceCPU, "tas-default", "3").
+							Count(3).
+							DelayedTopologyRequest(kueue.DelayedTopologyRequestStatePending).
+							Obj(),
+					).
+					Obj(),
+			},
+			eventCmpOpts: cmp.Options{eventIgnoreMessage},
+			wantEvents: []utiltesting.EventRecord{
+				utiltesting.MakeEventRecord("default", "blocker", "EvictedDueToPreempted", corev1.EventTypeNormal).Obj(),
+				utiltesting.MakeEventRecord("default", "blocker", "Preempted", corev1.EventTypeNormal).Obj(),
+				utiltesting.MakeEventRecord("default", "foo", "PreemptedWorkload", corev1.EventTypeNormal).Obj(),
+				utiltesting.MakeEventRecord("default", "foo", "SecondPassFailed", corev1.EventTypeWarning).Obj(),
+			},
+		},
+		"workload in CQ with ProvisioningRequest; second pass; does not reclaim within the cohort while its ClusterQueue borrows": {
+			nodes:              singleThreeCPUNode,
+			admissionChecks:    []kueue.AdmissionCheck{defaultProvCheck},
+			topologies:         []kueue.Topology{defaultSingleLevelTopology},
+			resourceFlavors:    []kueue.ResourceFlavor{defaultTASFlavor},
+			clusterQueues:      cohortSecondPassBorrowing,
+			workloads:          cohortSecondPassWorkloads,
+			wantNewAssignments: cohortSecondPassWantNewAssignments,
+			eventCmpOpts:       cmp.Options{eventIgnoreMessage},
+			wantEvents: []utiltesting.EventRecord{
+				utiltesting.MakeEventRecord("default", "foo", "SecondPassFailed", corev1.EventTypeWarning).Obj(),
+			},
+		},
+		"workload in CQ with ProvisioningRequest; second pass; does not reclaim within the cohort while its ClusterQueue borrows; fair sharing": {
+			fairSharing:        &config.FairSharing{},
+			nodes:              singleThreeCPUNode,
+			admissionChecks:    []kueue.AdmissionCheck{defaultProvCheck},
+			topologies:         []kueue.Topology{defaultSingleLevelTopology},
+			resourceFlavors:    []kueue.ResourceFlavor{defaultTASFlavor},
+			clusterQueues:      cohortSecondPassBorrowing,
+			workloads:          cohortSecondPassWorkloads,
+			wantNewAssignments: cohortSecondPassWantNewAssignments,
+			eventCmpOpts:       cmp.Options{eventIgnoreMessage},
+			wantEvents: []utiltesting.EventRecord{
+				utiltesting.MakeEventRecord("default", "foo", "SecondPassFailed", corev1.EventTypeWarning).Obj(),
+			},
+		},
+		"workload in CQ with ProvisioningRequest; second pass; reclaims within the cohort while its ClusterQueue is within nominal quota": {
+			nodes:              singleThreeCPUNode,
+			admissionChecks:    []kueue.AdmissionCheck{defaultProvCheck},
+			topologies:         []kueue.Topology{defaultSingleLevelTopology},
+			resourceFlavors:    []kueue.ResourceFlavor{defaultTASFlavor},
+			clusterQueues:      cohortSecondPassWithinNominal,
+			workloads:          cohortSecondPassWorkloads,
+			wantNewAssignments: cohortSecondPassWantNewAssignments,
+			eventCmpOpts:       cmp.Options{eventIgnoreMessage},
+			wantEvents: []utiltesting.EventRecord{
+				utiltesting.MakeEventRecord("default", "blocker", "EvictedDueToPreempted", corev1.EventTypeNormal).Obj(),
+				utiltesting.MakeEventRecord("default", "blocker", "Preempted", corev1.EventTypeNormal).Obj(),
+				utiltesting.MakeEventRecord("default", "foo", "PreemptedWorkload", corev1.EventTypeNormal).Obj(),
+				utiltesting.MakeEventRecord("default", "foo", "SecondPassFailed", corev1.EventTypeWarning).Obj(),
+			},
+		},
+		"workload in CQ with ProvisioningRequest; second pass; reclaims within the cohort while its ClusterQueue is within nominal quota; fair sharing": {
+			fairSharing:        &config.FairSharing{},
+			nodes:              singleThreeCPUNode,
+			admissionChecks:    []kueue.AdmissionCheck{defaultProvCheck},
+			topologies:         []kueue.Topology{defaultSingleLevelTopology},
+			resourceFlavors:    []kueue.ResourceFlavor{defaultTASFlavor},
+			clusterQueues:      cohortSecondPassWithinNominal,
+			workloads:          cohortSecondPassWorkloads,
+			wantNewAssignments: cohortSecondPassWantNewAssignments,
+			eventCmpOpts:       cmp.Options{eventIgnoreMessage},
+			wantEvents: []utiltesting.EventRecord{
+				utiltesting.MakeEventRecord("default", "blocker", "EvictedDueToPreempted", corev1.EventTypeNormal).Obj(),
+				utiltesting.MakeEventRecord("default", "blocker", "Preempted", corev1.EventTypeNormal).Obj(),
+				utiltesting.MakeEventRecord("default", "foo", "PreemptedWorkload", corev1.EventTypeNormal).Obj(),
+				utiltesting.MakeEventRecord("default", "foo", "SecondPassFailed", corev1.EventTypeWarning).Obj(),
+			},
+		},
+		"workload with unhealthyNode annotation; second pass; preempts a lower-priority blocker on the spare node when the cpu quota is fully used": {
+			// Regression test for #18597. foo runs on x1 and x2, x1 fails, and the
+			// rack's spare x3 is held by the lower-priority blocker. The quota of 3
+			// CPUs is full; if counted twice, foo's 2 CPUs would not fit even with
+			// blocker evicted.
+			featureGates: map[featuregate.Feature]bool{features.TASFailedNodeReplacementFailFast: false},
+			nodes: []corev1.Node{
+				*testingnode.MakeNode("x1").
+					Label("tas-node", "true").
+					Label(tasRackLabel, "r1").
+					Label(corev1.LabelHostname, "x1").
+					StatusAllocatable(corev1.ResourceList{
+						corev1.ResourceCPU:  resource.MustParse("1"),
+						corev1.ResourcePods: resource.MustParse("10"),
+					}).
+					Ready().
+					Obj(),
+				*testingnode.MakeNode("x2").
+					Label("tas-node", "true").
+					Label(tasRackLabel, "r1").
+					Label(corev1.LabelHostname, "x2").
+					StatusAllocatable(corev1.ResourceList{
+						corev1.ResourceCPU:  resource.MustParse("1"),
+						corev1.ResourcePods: resource.MustParse("10"),
+					}).
+					Ready().
+					Obj(),
+				*testingnode.MakeNode("x3").
+					Label("tas-node", "true").
+					Label(tasRackLabel, "r1").
+					Label(corev1.LabelHostname, "x3").
+					StatusAllocatable(corev1.ResourceList{
+						corev1.ResourceCPU:  resource.MustParse("1"),
+						corev1.ResourcePods: resource.MustParse("10"),
+					}).
+					Ready().
+					Obj(),
+			},
+			topologies:      []kueue.Topology{defaultTwoLevelTopology},
+			resourceFlavors: []kueue.ResourceFlavor{defaultTASTwoLevelFlavor},
+			clusterQueues: []kueue.ClusterQueue{
+				*utiltestingapi.MakeClusterQueue("tas-main").
+					Preemption(kueue.ClusterQueuePreemption{WithinClusterQueue: kueue.PreemptionPolicyLowerPriority}).
+					ResourceGroup(*utiltestingapi.MakeFlavorQuotas("tas-default").
+						Resource(corev1.ResourceCPU, "3").Obj()).
+					Obj(),
+			},
+			workloads: []kueue.Workload{
+				*utiltestingapi.MakeWorkload("foo", "default").
+					UnhealthyNodes("x1").
+					Queue("tas-main").
+					PodSets(*utiltestingapi.MakePodSet("one", 2).
+						RequiredTopologyRequest(tasRackLabel).
+						Request(corev1.ResourceCPU, "1").
+						Obj()).
+					ReserveQuotaAt(
+						utiltestingapi.MakeAdmission("tas-main").
+							PodSets(utiltestingapi.MakePodSetAssignment("one").
+								Assignment(corev1.ResourceCPU, "tas-default", "2").
+								Count(2).
+								TopologyAssignment(utiltestingapi.MakeTopologyAssignment(utiltas.Levels(&defaultSingleLevelTopology)).
+									Domain(utiltestingapi.MakeTopologyDomainAssignment([]string{"x1"}, 1).Obj()).
+									Domain(utiltestingapi.MakeTopologyDomainAssignment([]string{"x2"}, 1).Obj()).
+									Obj()).
+								Obj()).
+							Obj(), now,
+					).
+					AdmittedAt(true, now).
+					Obj(),
+				*utiltestingapi.MakeWorkload("blocker", "default").
+					Queue("tas-main").
+					Priority(-1).
+					PodSets(*utiltestingapi.MakePodSet("one", 1).
+						RequiredTopologyRequest(tasRackLabel).
+						Request(corev1.ResourceCPU, "1").
+						Obj()).
+					ReserveQuotaAt(
+						utiltestingapi.MakeAdmission("tas-main").
+							PodSets(utiltestingapi.MakePodSetAssignment("one").
+								Assignment(corev1.ResourceCPU, "tas-default", "1").
+								Count(1).
+								TopologyAssignment(utiltestingapi.MakeTopologyAssignment(utiltas.Levels(&defaultSingleLevelTopology)).
+									Domain(utiltestingapi.MakeTopologyDomainAssignment([]string{"x3"}, 1).Obj()).
+									Obj()).
+								Obj()).
+							Obj(), now,
+					).
+					AdmittedAt(true, now).
+					Obj(),
+			},
+			wantNewAssignments: map[workload.Reference]kueue.Admission{
+				"default/foo": *utiltestingapi.MakeAdmission("tas-main").
+					PodSets(utiltestingapi.MakePodSetAssignment("one").
+						Assignment(corev1.ResourceCPU, "tas-default", "2").
+						Count(2).
+						TopologyAssignment(utiltestingapi.MakeTopologyAssignment(utiltas.Levels(&defaultSingleLevelTopology)).
+							Domain(utiltestingapi.MakeTopologyDomainAssignment([]string{"x1"}, 1).Obj()).
+							Domain(utiltestingapi.MakeTopologyDomainAssignment([]string{"x2"}, 1).Obj()).
+							Obj()).
+						Obj()).
 					Obj(),
 			},
 			eventCmpOpts: cmp.Options{eventIgnoreMessage},
@@ -2256,6 +2696,11 @@ func TestScheduleForTAS(t *testing.T) {
 						Obj()).
 					Obj(),
 			},
+			wantTASNodeReplacements: map[string]map[string]int{
+				"tas-main": {
+					string(metrics.TASNodeReplacementResultReplaced): 1,
+				},
+			},
 		},
 		"workload with unhealthyNode annotation; second pass; reclaimable pods keep the admitted count and usage": {
 			nodes:           defaultNodes,
@@ -2730,10 +3175,7 @@ func TestScheduleForTAS(t *testing.T) {
 		// PendingPreemption semantics instead of being fail-fast evicted,
 		// keeping its reservation until the eviction completes.
 		"workload with unhealthyNode annotation; second pass; preferred; no fit; in-flight preemption frees capacity; deferred": {
-			featureGates: map[featuregate.Feature]bool{
-				features.TASFailedNodeReplacementFailFast:                           true,
-				features.TASNodeReplacementDeferFailFastWhenUsefulInflightEvictions: true,
-			},
+			featureGates:    map[featuregate.Feature]bool{features.TASNodeReplacementDeferFailFastWhenUsefulInflightEvictions: true},
 			nodes:           defaultNodes,
 			admissionChecks: []kueue.AdmissionCheck{defaultProvCheck},
 			topologies:      []kueue.Topology{defaultThreeLevelTopology},
@@ -3599,6 +4041,92 @@ func TestScheduleForTAS(t *testing.T) {
 				utiltesting.MakeEventRecord("default", "foo", "Admitted", corev1.EventTypeNormal).Obj(),
 			},
 		},
+		"workload in CQ with CapacityBuffer gets QuotaReserved only": {
+			nodes:           []corev1.Node{},
+			featureGates:    map[featuregate.Feature]bool{features.CapacityBufferACC: true},
+			admissionChecks: []kueue.AdmissionCheck{defaultCapacityBufferCheck},
+			topologies:      []kueue.Topology{defaultSingleLevelTopology},
+			resourceFlavors: []kueue.ResourceFlavor{defaultTASFlavor},
+			clusterQueues:   []kueue.ClusterQueue{clusterQueueWithCapacityBuffer},
+			workloads: []kueue.Workload{
+				*utiltestingapi.MakeWorkload("foo", "default").
+					Queue("tas-main").
+					PodSets(*utiltestingapi.MakePodSet("one", 1).
+						RequiredTopologyRequest(corev1.LabelHostname).
+						Request(corev1.ResourceCPU, "1").
+						Obj()).
+					AdmissionCheck(kueue.AdmissionCheckState{
+						Name:  "capacity-buffer-check",
+						State: kueue.CheckStatePending,
+					}).
+					Obj(),
+			},
+			wantNewAssignments: map[workload.Reference]kueue.Admission{
+				"default/foo": *utiltestingapi.MakeAdmission("tas-main").
+					PodSets(
+						utiltestingapi.MakePodSetAssignment("one").
+							Assignment(corev1.ResourceCPU, "tas-default", "1000m").
+							DelayedTopologyRequest(kueue.DelayedTopologyRequestStatePending).
+							Obj(),
+					).
+					Obj(),
+			},
+			eventCmpOpts: cmp.Options{eventIgnoreMessage},
+			wantEvents: []utiltesting.EventRecord{
+				utiltesting.MakeEventRecord("default", "foo", "QuotaReserved", corev1.EventTypeNormal).Obj(),
+			},
+		},
+		// The second pass does not depend on the controller of the check, so this
+		// case passes without the CapacityBuffer delay. It guards that a delayed
+		// CapacityBuffer workload gets its topology once the check is Ready.
+		"workload in CQ with CapacityBuffer; second pass": {
+			nodes:           defaultSingleNode,
+			featureGates:    map[featuregate.Feature]bool{features.CapacityBufferACC: true},
+			admissionChecks: []kueue.AdmissionCheck{defaultCapacityBufferCheck},
+			topologies:      []kueue.Topology{defaultSingleLevelTopology},
+			resourceFlavors: []kueue.ResourceFlavor{defaultTASFlavor},
+			clusterQueues:   []kueue.ClusterQueue{clusterQueueWithCapacityBuffer},
+			workloads: []kueue.Workload{
+				*utiltestingapi.MakeWorkload("foo", "default").
+					Queue("tas-main").
+					PodSets(*utiltestingapi.MakePodSet("one", 1).
+						RequiredTopologyRequest(corev1.LabelHostname).
+						Request(corev1.ResourceCPU, "1").
+						Obj()).
+					ReserveQuotaAt(
+						utiltestingapi.MakeAdmission("tas-main").
+							PodSets(
+								utiltestingapi.MakePodSetAssignment("one").
+									Assignment(corev1.ResourceCPU, "tas-default", "1000m").
+									DelayedTopologyRequest(kueue.DelayedTopologyRequestStatePending).
+									Obj(),
+							).
+							Obj(), now,
+					).
+					AdmissionCheck(kueue.AdmissionCheckState{
+						Name:  "capacity-buffer-check",
+						State: kueue.CheckStateReady,
+					}).
+					Obj(),
+			},
+			wantNewAssignments: map[workload.Reference]kueue.Admission{
+				"default/foo": *utiltestingapi.MakeAdmission("tas-main").
+					PodSets(
+						utiltestingapi.MakePodSetAssignment("one").
+							Assignment(corev1.ResourceCPU, "tas-default", "1000m").
+							DelayedTopologyRequest(kueue.DelayedTopologyRequestStateReady).
+							TopologyAssignment(utiltestingapi.MakeTopologyAssignment(utiltas.Levels(&defaultSingleLevelTopology)).
+								Domain(utiltestingapi.MakeTopologyDomainAssignment([]string{"x1"}, 1).Obj()).
+								Obj()).
+							Obj(),
+					).
+					Obj(),
+			},
+			eventCmpOpts: cmp.Options{eventIgnoreMessage},
+			wantEvents: []utiltesting.EventRecord{
+				utiltesting.MakeEventRecord("default", "foo", "Admitted", corev1.EventTypeNormal).Obj(),
+			},
+		},
 		"workload in CQ with ProvisioningRequest gets QuotaReserved only": {
 			nodes:           []corev1.Node{},
 			admissionChecks: []kueue.AdmissionCheck{defaultProvCheck},
@@ -3626,6 +4154,41 @@ func TestScheduleForTAS(t *testing.T) {
 							DelayedTopologyRequest(kueue.DelayedTopologyRequestStatePending).
 							Obj(),
 					).
+					Obj(),
+			},
+			eventCmpOpts: cmp.Options{eventIgnoreMessage},
+			wantEvents: []utiltesting.EventRecord{
+				utiltesting.MakeEventRecord("default", "foo", "QuotaReserved", corev1.EventTypeNormal).Obj(),
+			},
+		},
+		"workload in CQ with CapacityBuffer gets TAS assigned when CapacityBufferACC is disabled": {
+			nodes:           defaultSingleNode,
+			admissionChecks: []kueue.AdmissionCheck{defaultCapacityBufferCheck},
+			topologies:      []kueue.Topology{defaultSingleLevelTopology},
+			resourceFlavors: []kueue.ResourceFlavor{defaultTASFlavor},
+			clusterQueues:   []kueue.ClusterQueue{clusterQueueWithCapacityBuffer},
+			featureGates:    map[featuregate.Feature]bool{features.CapacityBufferACC: false},
+			workloads: []kueue.Workload{
+				*utiltestingapi.MakeWorkload("foo", "default").
+					Queue("tas-main").
+					PodSets(*utiltestingapi.MakePodSet("one", 1).
+						RequiredTopologyRequest(corev1.LabelHostname).
+						Request(corev1.ResourceCPU, "1").
+						Obj()).
+					AdmissionCheck(kueue.AdmissionCheckState{
+						Name:  "capacity-buffer-check",
+						State: kueue.CheckStatePending,
+					}).
+					Obj(),
+			},
+			wantNewAssignments: map[workload.Reference]kueue.Admission{
+				"default/foo": *utiltestingapi.MakeAdmission("tas-main").
+					PodSets(utiltestingapi.MakePodSetAssignment("one").
+						Assignment(corev1.ResourceCPU, "tas-default", "1000m").
+						TopologyAssignment(utiltestingapi.MakeTopologyAssignment(utiltas.Levels(&defaultSingleLevelTopology)).
+							Domain(utiltestingapi.MakeTopologyDomainAssignment([]string{"x1"}, 1).Obj()).
+							Obj()).
+						Obj()).
 					Obj(),
 			},
 			eventCmpOpts: cmp.Options{eventIgnoreMessage},
@@ -5548,9 +6111,6 @@ func TestScheduleForTAS(t *testing.T) {
 			//    r1       r2
 			//   /  \     /  \
 			// x1(1) x2(4) x3(3) x4(4)
-			featureGates: map[featuregate.Feature]bool{
-				features.TASMultiLayerTopology: true,
-			},
 			nodes: []corev1.Node{
 				*testingnode.MakeNode("b1-r1-x1").
 					Label("tas-node", "true").
@@ -5638,9 +6198,6 @@ func TestScheduleForTAS(t *testing.T) {
 			//       r1
 			//      /    \
 			//   x1(3)  x2(3)
-			featureGates: map[featuregate.Feature]bool{
-				features.TASMultiLayerTopology: true,
-			},
 			nodes: []corev1.Node{
 				*testingnode.MakeNode("b1-r1-x1").
 					Label("tas-node", "true").
@@ -5764,6 +6321,8 @@ type tasScheduleTestCase struct {
 
 	featureGates      map[featuregate.Feature]bool
 	enableFairSharing bool
+	// fairSharingStrategies overrides the FairSharing preemption strategies; empty keeps the default.
+	fairSharingStrategies []config.PreemptionStrategy
 
 	// simulatorOverride allows to set a custom simulator.SchedulerSimulator.
 	simulatorOverride func() simulator.SchedulerSimulator
@@ -5801,6 +6360,10 @@ type tasScheduleTestCase struct {
 	// at the same moment feasibility runs. A call count cannot tell that apart from a
 	// release that happened afterwards.
 	wantSimulatorReleasedTogether []workload.Reference
+
+	// checkLogs, when set, enables buffered logging at verbosity 3 and is called
+	// after scheduling completes with the captured log entries.
+	checkLogs func(t *testing.T, entries ktesting.Log)
 }
 
 type simulatorFactoryOverride struct {
@@ -5953,7 +6516,9 @@ func runTASScheduleTestCases(t *testing.T, cfg tasScheduleTestConfig, cases map[
 						t.Fatal("simulator expectations are set, but SchedulerLibraryIntegration is not enabled in featureGates")
 					}
 					features.SetFeatureGatesDuringTest(t, scenario)
-					features.SetFeatureGatesDuringTest(t, tc.featureGates)
+					if len(tc.featureGates) > 0 {
+						features.SetFeatureGatesDuringTest(t, tc.featureGates)
+					}
 
 					adjustWantWorkloads := func(want []kueue.Workload) []kueue.Workload {
 						if want == nil {
@@ -5966,16 +6531,17 @@ func runTASScheduleTestCases(t *testing.T, cfg tasScheduleTestConfig, cases map[
 						if !scenario[features.UnadmittedWorkloadsObservability] {
 							utiltesting.AdjustWorkloadsForDisabledObservabilityInScheduler(adjusted)
 						}
+						sortWorkloadConditions(adjusted)
 						return adjusted
 					}
 					wantWorkloads := adjustWantWorkloads(tc.wantWorkloads)
 
-					ctx, log := utiltesting.ContextWithLog(t)
+					ctx, log := contextWithLogger(t, tc.checkLogs != nil)
 					testWls := make([]kueue.Workload, 0, len(tc.workloads))
 					for _, wl := range tc.workloads {
 						testWls = append(testWls, *wl.DeepCopy())
 					}
-					clientBuilder := utiltesting.NewClientBuilder().
+					clientBuilder := newSchedulerClientBuilder().
 						WithLists(
 							&kueue.WorkloadList{Items: testWls},
 							&kueue.TopologyList{Items: tc.topologies},
@@ -5990,6 +6556,7 @@ func runTASScheduleTestCases(t *testing.T, cfg tasScheduleTestConfig, cases map[
 						}).
 						WithStatusSubresource(&kueue.Workload{})
 					_ = tasindexer.SetupIndexes(ctx, utiltesting.AsIndexer(clientBuilder))
+					clientBuilder.WithIndex(&resourcev1.DeviceClass{}, coreindexer.DeviceClassExtendedResourceNameIndex, coreindexer.IndexDeviceClassExtendedResourceName)
 					cl := clientBuilder.Build()
 					recorder := &utiltesting.EventRecorder{}
 					var recordingFactory *recordingSimulatorFactory
@@ -6078,7 +6645,7 @@ func runTASScheduleTestCases(t *testing.T, cfg tasScheduleTestConfig, cases map[
 					}
 					var fairSharing *config.FairSharing
 					if tc.enableFairSharing {
-						fairSharing = &config.FairSharing{}
+						fairSharing = &config.FairSharing{PreemptionStrategies: tc.fairSharingStrategies}
 					}
 					recoveryTimeout := 30 * time.Minute
 					if tc.recoveryTimeout != nil {
@@ -6101,6 +6668,9 @@ func runTASScheduleTestCases(t *testing.T, cfg tasScheduleTestConfig, cases map[
 
 					scheduler.schedule(ctx)
 					wg.Wait()
+					if tc.checkLogs != nil {
+						tc.checkLogs(t, log.GetSink().(ktesting.Underlier).GetBuffer().Data())
+					}
 					snapshot, err := cqCache.Snapshot(ctx)
 					if err != nil {
 						t.Fatalf("unexpected error while building snapshot: %v", err)
@@ -6113,13 +6683,11 @@ func runTASScheduleTestCases(t *testing.T, cfg tasScheduleTestConfig, cases map[
 					}
 
 					defaultWorkloadCmpOpts := cmp.Options{
-						cmpopts.EquateEmpty(),
+						cmpEquateEmpty,
 						cmpopts.IgnoreFields(kueue.Workload{}, "ObjectMeta.ResourceVersion"),
-						cmpopts.SortSlices(func(a, b metav1.Condition) bool {
-							return a.Type < b.Type
-						}),
 					}
 
+					sortWorkloadConditions(gotWorkloads.Items)
 					if diff := cmp.Diff(wantWorkloads, gotWorkloads.Items, defaultWorkloadCmpOpts); diff != "" {
 						t.Errorf("Unexpected scheduled workloads (-want,+got):\n%s", diff)
 					}
@@ -6175,6 +6743,7 @@ func runTASScheduleTestCases(t *testing.T, cfg tasScheduleTestConfig, cases map[
 						if err := cl.List(ctx, gotWorkloads); err != nil {
 							t.Fatalf("Unexpected list workloads error: %v", err)
 						}
+						sortWorkloadConditions(gotWorkloads.Items)
 						if diff := cmp.Diff(adjustWantWorkloads(tc.wantWorkloadsAfterSecondSchedule), gotWorkloads.Items, defaultWorkloadCmpOpts); diff != "" {
 							t.Errorf("Unexpected workloads after the second schedule (-want,+got):\n%s", diff)
 						}
@@ -6197,6 +6766,17 @@ func runTASScheduleTestCases(t *testing.T, cfg tasScheduleTestConfig, cases map[
 			)
 		}
 	}
+}
+
+func contextWithLogger(t *testing.T, surfaceBufferLogs bool) (ctx context.Context, log logr.Logger) {
+	t.Helper()
+	if surfaceBufferLogs {
+		log = ktesting.NewLogger(t, ktesting.NewConfig(ktesting.BufferLogs(true), ktesting.Verbosity(3)))
+		ctx = ctrl.LoggerInto(t.Context(), log)
+	} else {
+		ctx, log = utiltesting.ContextWithLog(t)
+	}
+	return
 }
 
 func TestScheduleForTASPreemption(t *testing.T) {
@@ -8381,8 +8961,6 @@ func TestScheduleForTASPreemption(t *testing.T) {
 		},
 		"elastic replacement preempts with quota and topology pressure": {
 			featureGates: map[featuregate.Feature]bool{
-				features.TopologyAwareScheduling:             true,
-				features.ElasticJobsViaWorkloadSlices:        true,
 				features.ElasticJobsViaWorkloadSlicesWithTAS: true,
 			},
 			nodes: []corev1.Node{*testingnode.MakeNode("x1").
@@ -8485,8 +9063,6 @@ func TestScheduleForTASPreemption(t *testing.T) {
 		},
 		"elastic replacement preempts with topology pressure only": {
 			featureGates: map[featuregate.Feature]bool{
-				features.TopologyAwareScheduling:             true,
-				features.ElasticJobsViaWorkloadSlices:        true,
 				features.ElasticJobsViaWorkloadSlicesWithTAS: true,
 			},
 			nodes: []corev1.Node{*testingnode.MakeNode("x1").
@@ -8589,8 +9165,6 @@ func TestScheduleForTASPreemption(t *testing.T) {
 		},
 		"elastic replacement preempts with quota pressure only": {
 			featureGates: map[featuregate.Feature]bool{
-				features.TopologyAwareScheduling:             true,
-				features.ElasticJobsViaWorkloadSlices:        true,
 				features.ElasticJobsViaWorkloadSlicesWithTAS: true,
 			},
 			nodes: []corev1.Node{*testingnode.MakeNode("x1").
@@ -13153,6 +13727,83 @@ func TestScheduleForTASCohorts(t *testing.T) {
 	}, cases)
 }
 
+func TestPatchWorkloadAdmissionTASNodeReplacement(t *testing.T) {
+	now := time.Now().Truncate(time.Second)
+	const cqName = "cq"
+	topologyAssignment := func(nodes ...string) *kueue.TopologyAssignment {
+		assignment := utiltestingapi.MakeTopologyAssignment([]string{corev1.LabelHostname})
+		for _, node := range nodes {
+			assignment.Domain(utiltestingapi.MakeTopologyDomainAssignment([]string{node}, 1).Obj())
+		}
+		return assignment.Obj()
+	}
+	admissionFor := func(nodes ...string) *kueue.Admission {
+		return utiltestingapi.MakeAdmission(kueue.ClusterQueueReference(cqName)).
+			PodSets(utiltestingapi.MakePodSetAssignment("one").
+				Assignment(corev1.ResourceCPU, "rf", "1").
+				TopologyAssignment(topologyAssignment(nodes...)).
+				Obj()).
+			Obj()
+	}
+	cases := map[string]struct {
+		oldNodes []string
+		newNodes []string
+		want     int
+	}{
+		"leaves the unhealthy node": {
+			oldNodes: []string{"x0"},
+			newNodes: []string{"x1"},
+			want:     1,
+		},
+		"new assignment still uses the unhealthy node": {
+			oldNodes: []string{"x0"},
+			newNodes: []string{"x0"},
+		},
+		"unhealthy node was not in the previous assignment": {
+			oldNodes: []string{"x1"},
+			newNodes: []string{"x2"},
+		},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			metrics.TASNodeReplacementsTotal.Reset()
+			ctx, log := utiltesting.ContextWithLog(t)
+			wl := utiltestingapi.MakeWorkload("wl", "default").
+				UnhealthyNodes("x0").
+				PodSets(*utiltestingapi.MakePodSet("one", 1).Request(corev1.ResourceCPU, "1").Obj()).
+				ReserveQuotaAt(admissionFor(tc.oldNodes...), now).
+				AdmittedAt(true, now).
+				Obj()
+			cl := utiltesting.NewClientBuilder().
+				WithObjects(wl.DeepCopy()).
+				WithStatusSubresource(&kueue.Workload{}).
+				Build()
+			s := &Scheduler{
+				client:   cl,
+				clock:    testingclock.NewFakeClock(now),
+				recorder: &utiltesting.EventRecorder{},
+			}
+			if err := s.patchWorkloadAdmission(ctx, log, wl, &schdcache.ClusterQueueSnapshot{}, admissionFor(tc.newNodes...), nil); err != nil {
+				t.Fatalf("patchWorkloadAdmission: %v", err)
+			}
+			if tc.want == 0 {
+				count := promtestutil.CollectAndCount(metrics.TASNodeReplacementsTotal)
+				if count != 0 {
+					t.Errorf("tas_node_replacements_total series = %d, want 0", count)
+				}
+				return
+			}
+			val, err := testutil.GetCounterMetricValue(metrics.TASNodeReplacementsTotal.WithLabelValues(cqName, string(metrics.TASNodeReplacementResultReplaced), roletracker.RoleStandalone))
+			if err != nil {
+				t.Fatalf("tas_node_replacements_total: %v", err)
+			}
+			if int(val) != tc.want {
+				t.Errorf("tas_node_replacements_total replaced = %d, want %d", int(val), tc.want)
+			}
+		})
+	}
+}
+
 func TestScheduleForTASWhenWorkloadModifiedConcurrently(t *testing.T) {
 	now := time.Now().Truncate(time.Second)
 
@@ -13177,10 +13828,34 @@ func TestScheduleForTASWhenWorkloadModifiedConcurrently(t *testing.T) {
 		).
 		Obj()
 	lq := utiltestingapi.MakeLocalQueue("lq", ns.Name).ClusterQueue(cq.Name).Obj()
+	clearedAdmission := utiltestingapi.MakeWorkload("wl", ns.Name).
+		ResourceVersion("2").
+		UnhealthyNodes("x0").
+		Queue("tas-main").
+		PodSets(*utiltestingapi.MakePodSet("one", 1).
+			PreferredTopologyRequest(tasRackLabel).
+			Request(corev1.ResourceCPU, "1").
+			Obj()).
+		ReserveQuotaAt(
+			utiltestingapi.MakeAdmission(kueue.ClusterQueueReference(cq.Name)).
+				PodSets(utiltestingapi.MakePodSetAssignment("one").
+					Assignment(corev1.ResourceCPU, kueue.ResourceFlavorReference(rf.Name), "1000m").
+					TopologyAssignment(utiltestingapi.MakeTopologyAssignment([]string{corev1.LabelHostname}).
+						Domain(utiltestingapi.MakeTopologyDomainAssignment([]string{"x0"}, 1).Obj()).
+						Obj()).
+					Obj()).
+				Obj(),
+			now,
+		).
+		AdmittedAt(true, now).
+		Obj()
+	clearedAdmission.Status.Admission = nil
 	testCases := map[string]struct {
-		workload      *kueue.Workload
-		wantWorkloads []kueue.Workload
-		wantEvents    []utiltesting.EventRecord
+		workload          *kueue.Workload
+		clearAdmission    bool
+		wantWorkloads     []kueue.Workload
+		wantEvents        []utiltesting.EventRecord
+		wantNoReplacement int
 	}{
 		"use patch in evictWorkloadAfterFailedTASReplacement": {
 			workload: utiltestingapi.MakeWorkload("wl", ns.Name).
@@ -13242,12 +13917,44 @@ func TestScheduleForTASWhenWorkloadModifiedConcurrently(t *testing.T) {
 					Message("Workload was evicted as there was no replacement for unhealthy node(s): x0").
 					Obj(),
 			},
+			wantNoReplacement: 1,
+		},
+		"reservation is already gone when fail-fast eviction retries": {
+			clearAdmission: true,
+			workload: utiltestingapi.MakeWorkload("wl", ns.Name).
+				ResourceVersion("1").
+				UnhealthyNodes("x0").
+				Queue("tas-main").
+				PodSets(*utiltestingapi.MakePodSet("one", 1).
+					PreferredTopologyRequest(tasRackLabel).
+					Request(corev1.ResourceCPU, "1").
+					Obj()).
+				ReserveQuotaAt(
+					utiltestingapi.MakeAdmission(kueue.ClusterQueueReference(cq.Name)).
+						PodSets(utiltestingapi.MakePodSetAssignment("one").
+							Assignment(corev1.ResourceCPU, kueue.ResourceFlavorReference(rf.Name), "1000m").
+							TopologyAssignment(utiltestingapi.MakeTopologyAssignment([]string{corev1.LabelHostname}).
+								Domain(utiltestingapi.MakeTopologyDomainAssignment([]string{"x0"}, 1).Obj()).
+								Obj()).
+							Obj()).
+						Obj(),
+					now,
+				).
+				AdmittedAt(true, now).
+				Obj(),
+			wantWorkloads:     []kueue.Workload{*clearedAdmission},
+			wantNoReplacement: 0,
 		},
 	}
 	for name, tc := range testCases {
 		for _, useMergePatch := range []bool{false, true} {
+			if tc.clearAdmission && !useMergePatch {
+				// Only the merge-patch retry observes the cleared admission.
+				continue
+			}
 			t.Run(fmt.Sprintf("%s when the WorkloadRequestUseMergePatch feature is %t", name, useMergePatch), func(t *testing.T) {
 				features.SetFeatureGateDuringTest(t, features.WorkloadRequestUseMergePatch, useMergePatch)
+				metrics.TASNodeReplacementsTotal.Reset()
 				ctx, log := utiltesting.ContextWithLog(t)
 				var patched bool
 				clientBuilder := utiltesting.NewClientBuilder().
@@ -13263,6 +13970,15 @@ func TestScheduleForTASWhenWorkloadModifiedConcurrently(t *testing.T) {
 									wlCopy.Labels = make(map[string]string, 1)
 								}
 								wlCopy.Labels["test.kueue.x-k8s.io/timestamp"] = time.Now().String()
+								if tc.clearAdmission {
+									// Status is a subresource, so only a status update drops the reservation
+									// that the eviction retry will read.
+									wlCopy.Status.Admission = nil
+									if err := c.Status().Update(ctx, wlCopy); err != nil {
+										return err
+									}
+									return apierrors.NewConflict(kueue.Resource("workloads"), wlCopy.Name, errors.New("the object has been modified"))
+								}
 								if err := c.Update(ctx, wlCopy); err != nil {
 									return err
 								}
@@ -13278,6 +13994,9 @@ func TestScheduleForTASWhenWorkloadModifiedConcurrently(t *testing.T) {
 									wlCopy.Labels = make(map[string]string, 1)
 								}
 								wlCopy.Labels["test.kueue.x-k8s.io/timestamp"] = time.Now().String()
+								if tc.clearAdmission {
+									wlCopy.Status.Admission = nil
+								}
 								if err := c.Update(ctx, wlCopy); err != nil {
 									return err
 								}
@@ -13348,6 +14067,22 @@ func TestScheduleForTASWhenWorkloadModifiedConcurrently(t *testing.T) {
 					cmpopts.IgnoreFields(utiltesting.EventRecord{}, "Message"),
 				); diff != "" {
 					t.Errorf("Unexpected events (-want/+got):\n%s", diff)
+				}
+				if tc.wantNoReplacement == 0 {
+					count := promtestutil.CollectAndCount(metrics.TASNodeReplacementsTotal)
+					if count != 0 {
+						t.Errorf("tas_node_replacements_total series = %d, want 0", count)
+					}
+				} else {
+					val, err := testutil.GetCounterMetricValue(
+						metrics.TASNodeReplacementsTotal.WithLabelValues(cq.Name, string(metrics.TASNodeReplacementResultNoReplacement), roletracker.RoleStandalone),
+					)
+					if err != nil {
+						t.Fatalf("tas_node_replacements_total: %v", err)
+					}
+					if int(val) != tc.wantNoReplacement {
+						t.Errorf("tas_node_replacements_total no_replacement = %d, want %d", int(val), tc.wantNoReplacement)
+					}
 				}
 			})
 		}
