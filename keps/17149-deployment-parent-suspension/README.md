@@ -47,6 +47,8 @@ Deployment is paused, Kueue unpauses it so the failure still surfaces as
 | Waiting for quota (gate on) | `true` | `Unknown` / `DeploymentPaused` | `SchedulingGated` |
 | After admission (gate on) | `false` | `True` / `NewReplicaSetAvailable` | `Running` |
 | Failing Pod with gated siblings (gate on) | `false` | `Unknown` → `False` / `ProgressDeadlineExceeded` | `Running`, failing |
+| Failing Pod recovered, siblings gated (gate on) | `true` (re-paused) | `Unknown` / `DeploymentPaused` | `Running`, sibling `SchedulingGated` |
+| Leftover Kueue pause, gate turned off | `false` (lifted) | resumes pre-feature behavior | any |
 | Waiting for quota (gate off) | `false` | `True` → `False` / `ProgressDeadlineExceeded` | `SchedulingGated` |
 
 ## Motivation
@@ -157,15 +159,23 @@ unaffected.
 (waiting for quota), the Pod integration pauses the parent Deployment and records the
 tracking annotation `kueue.x-k8s.io/paused-by-kueue`. The pause is applied only while
 no Pod of the Deployment is in a failure state, so gated sibling Pods cannot re-hide
-a failure that already surfaced. This step is gated by the `DeploymentParentSuspension`
+a failure that already surfaced. Only Pods owned by the Deployment's ReplicaSets
+count toward this decision: a neighboring Pod that merely matches the Deployment's
+selector cannot flip the pause state. This step is gated by the `DeploymentParentSuspension`
 feature gate and is idempotent — an already-paused Deployment is left untouched.
+Kueue reports the pause and unpause with events on the Deployment.
 
-**Failure states:** A Pod is in a failure state when one of its containers (including
-init containers) is crash-looping or cannot pull or start its image, when the Pod
-cannot be scheduled onto any node, or when its phase is Failed. A Pod that is running
-but not yet Ready — for example a serving Pod still loading a model — is not in a
-failure state; unpausing for it would reintroduce the deadline errors this KEP removes.
-Gated Pods are never in a failure state; they are not running.
+**Failure states:** A Pod is in a failure state when its phase is `Failed`, or when a
+container (including init containers) is waiting with `CrashLoopBackOff`,
+`ImagePullBackOff`, `RunContainerError`, `CreateContainerError`, or
+`CreateContainerConfigError` — the states the kubelet only reaches after a failure
+repeats. A Pod that is running but not yet Ready — for example a serving Pod still
+loading a model — is not in a failure state; unpausing for it would reintroduce the
+deadline errors this KEP removes. Transient first attempts are also excluded: an
+`ErrImagePull` pod (the kubelet retries the pull) and an `Unschedulable` pod (node
+pressure) either resolve on their own or escalate into one of the states above;
+unpausing for them would flap the pause on every blip. Gated Pods are never in a
+failure state; they are not running.
 
 **When the unpause happens:** The unpause is attempted on every reconciliation in which
 a Pod's Workload is admitted, and when a Pod is deleted. It traverses Pod → ReplicaSet →
@@ -175,20 +185,30 @@ no other Pods of the Deployment remain scheduling-gated — or when any Pod of t
 Deployment is in a failure state, even while sibling Pods remain gated, so the failure
 surfaces in the old way. The unpause paths are **not** gated by the feature gate.
 
-**Failure reporting:** When Kueue unpauses because a Pod failed, Kubernetes measures
-`progressDeadlineSeconds` from the resume, so a Pod that keeps failing is reported
-`ProgressDeadlineExceeded` within `progressDeadlineSeconds` of the unpause. Users who
-want faster failure reports for serving Deployments can set `progressDeadlineSeconds`
-below the 10-minute default.
+The unpause decision is level-triggered: while the gate is on and gated, non-failing
+Pods remain, any reconcile of the Deployment's Pods keeps — or re-establishes — the
+pause. This closes the gap after a failure blip: a failing Pod lifts the pause, and
+once it recovers with siblings still gated, the recovered Pod's own reconcile
+re-pauses the Deployment, so the quota wait is protected again without waiting for
+the gated siblings to be admitted.
 
-**Disabling the feature gate:** Because only the pause is gated, an admin disabling
-`DeploymentParentSuspension` while Deployments are paused-by-Kueue does not create
-orphaned pauses: each paused Deployment is unpaused as soon as any of its Pods is
-admitted, deleted, or enters a failure state, since the unpause paths always run.
-Users observe: already-paused Deployments with still-gated Pods stay paused until
-their Pods are admitted or deleted, or until a Pod fails;
-newly gated Pods no longer pause their Deployment, so the pre-feature behavior —
-`ProgressDeadlineExceeded` after `progressDeadlineSeconds` — returns.
+**Failure reporting:** When Kueue unpauses because a Pod failed, Kubernetes measures
+`progressDeadlineSeconds` from the resume: on each observed pause/resume transition the
+Deployment controller rewrites the `Progressing` condition (`DeploymentPaused` /
+`DeploymentResumed`) with a fresh `LastUpdateTime`, and the deadline is measured from
+that timestamp. A Pod that keeps failing is therefore reported
+`ProgressDeadlineExceeded` within `progressDeadlineSeconds` of the unpause. (A pause and
+unpause that happen between two Deployment-controller syncs are not observed and do
+not reset the timer.) Users who want faster failure reports for serving Deployments
+can set `progressDeadlineSeconds` below the 10-minute default.
+
+**Disabling the feature gate:** An admin disabling `DeploymentParentSuspension` while
+Deployments are paused-by-Kueue does not create orphaned pauses: every reconcile of a
+Deployment's Pods — including the gated ones — lifts any pause carrying the tracking
+annotation, regardless of how many Pods are still gated. Users observe: already-paused
+Deployments are unpaused on the next reconcile of their Pods, and newly gated Pods no
+longer pause their Deployment, so the pre-feature behavior —
+`ProgressDeadlineExceeded` after `progressDeadlineSeconds` — returns immediately.
 
 **Template drift:** Kueue watches Deployments carrying the tracking annotation. If the
 Deployment's pod template differs from the latest ReplicaSet's template (ignoring
@@ -197,8 +217,9 @@ out the change. New Pods are then gated by Kueue and the Deployment is re-paused
 they remain gated. Drift detection only inspects ReplicaSets owned by the paused
 Deployment.
 
-**RBAC:** The Kueue controller ClusterRole gains `patch` on Deployments (new) and `get`
-on ReplicaSets.
+**RBAC:** The Kueue controller ClusterRole gains `patch` on Deployments (new) and `list`/`watch`
+on ReplicaSets (the Deployment integration already had `get`): the pause patches Deployments,
+and the state and drift checks list ReplicaSets and Pods.
 
 ### Risks and Mitigations
 
@@ -222,11 +243,14 @@ unpauses. New pods are then gated by Kueue, and re-paused if they remain gated.
 **Real failures while paused:** A paused Deployment never reports
 `ProgressDeadlineExceeded`, so a failing admitted Pod would stay hidden while its
 gated siblings wait for quota. The failure-state check unpauses the Deployment when
-any Pod fails, so failures surface in the old way. Two residual cases stay hidden
+any Pod fails, so failures surface in the old way. Three residual cases stay hidden
 while paused: a Pod that runs but never becomes Ready without a failure signal (a
-hung process), and a Pod deleted by node pressure before it reports a failure, whose
-replacement is gated again. `WaitForPodsReady` requeueing covers not-Ready Pods when
-enabled.
+hung process), a Pod deleted by node pressure before it reports a failure, whose
+replacement is gated again, and an admitted Pod that is permanently unschedulable
+(a node selector that matches no node, a fragmented topology) — `Unschedulable` is
+excluded as transient, so the pause holds while such a Pod sits behind gated
+siblings. `WaitForPodsReady` requeueing covers not-Ready and unschedulable admitted
+Pods when enabled.
 
 ## Design Details
 
@@ -250,20 +274,26 @@ to implement this enhancement.
 
 #### Unit tests
 
-- Pod integration: parent lookup and owner-reference traversal (including UID validation),
-  pause, unpause, the gated-siblings check, and the failure-state check.
-- Deployment integration: template drift detection and template comparison.
+- Pod integration: parent lookup and owner-reference traversal (including UID
+  validation), pause, unpause, the gated-siblings check, the failure-state
+  check, the ownership scoping that ignores foreign Pods, and the Kueue events
+  for pause and unpause.
+- Deployment integration: template drift detection, template comparison, and
+  the unpause-by-drift event.
 
 #### Integration tests
 
-- Pause on gate, unpause on admission, unpause on template drift, unpause on pod
-  deletion, no-op when the gate is off, and workload deletion recovery: the gated Pod
-  is deleted, the pause is removed when no sibling Pods remain gated, and a
-  replacement gated Pod re-pauses the Deployment.
-- Partial admission: when an admitted Pod enters a failure state while sibling Pods
-  remain gated, the Deployment is unpaused and is not re-paused by the gated siblings
-  while the failure persists; once the failing Pod recovers with siblings still gated,
-  the Deployment is paused again.
+- Pause on gate, unpause on admission, unpause on template drift, unpause on
+  pod deletion, no-op when the gate is off, cleanup of a leftover Kueue pause
+  when the gate is turned off (also while sibling Pods remain gated), and
+  workload deletion recovery: the gated Pod is deleted, the pause is removed
+  when no sibling Pods remain gated, and a replacement gated Pod re-pauses the
+  Deployment.
+- Partial admission: when an admitted Pod enters a failure state while sibling
+  Pods remain gated, the Deployment is unpaused and is not re-paused by the
+  gated siblings while the failure persists; once the failing Pod recovers
+  with siblings still gated, the Deployment is paused again — from the
+  recovered Pod's own reconcile, without any synthetic trigger.
 
 #### e2e tests
 
@@ -280,10 +310,13 @@ scenarios are added in Beta.
 - Pause the Deployment while its Pods are scheduling-gated; unpause after the last
   gated Pod is admitted or deleted; never override user-initiated pauses.
 - Unpause when any Pod of the Deployment is in a failure state, even while sibling
-  Pods remain gated, so real failures surface as before; covered by integration tests.
+  Pods remain gated, so real failures surface as before; once the failing Pod
+  recovers with siblings still gated, the pause is re-established from the
+  recovered Pod's own reconcile; covered by integration tests.
 - Cleanup of Kueue-managed pauses when the feature gate is disabled, including on Pod
-deletion. A failure to resume during finalization blocks removal of the finalizer, so
-the resume is retried on subsequent reconciliations.
+  deletion and while sibling Pods remain gated, so no pause is left without an owner.
+  A failure to resume during finalization blocks removal of the finalizer, so the
+  resume is retried on subsequent reconciliations.
 - Automatic recovery when a Workload is deleted while the Deployment is paused: the pause
   is removed only once no sibling Pods remain gated (see Risks and Mitigations), covered
   by integration tests.
@@ -304,8 +337,9 @@ graduation to Beta.
 
 ## Implementation History
 
-- 2026-10-01: PR [#15354](https://github.com/kubernetes-sigs/kueue/pull/15354) opened.
 - 2026-10-13: KEP filed as [#17149](https://github.com/kubernetes-sigs/kueue/issues/17149).
+- 2026-12: Implementation of the alpha stage; the state and drift checks scope
+  ReplicaSet and Pod listings to the Deployment's own ReplicaSets.
 
 ## Alternatives
 
