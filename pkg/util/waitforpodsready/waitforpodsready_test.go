@@ -18,7 +18,6 @@ package waitforpodsready
 
 import (
 	"math"
-	"reflect"
 	"testing"
 	"time"
 
@@ -153,8 +152,9 @@ func TestRecoveryTimeout(t *testing.T) {
 	for name, tc := range testCases {
 		t.Run(name, func(t *testing.T) {
 			features.SetFeatureGatesDuringTest(t, tc.featureGates)
-			if got := RecoveryTimeout(tc.cfg); !reflect.DeepEqual(got, tc.want) {
-				t.Errorf("RecoveryTimeout() = %v, want %v", got, tc.want)
+			got := RecoveryTimeout(tc.cfg)
+			if diff := cmp.Diff(tc.want, got); diff != "" {
+				t.Errorf("RecoveryTimeout() mismatch (-want,+got):\n%s", diff)
 			}
 		})
 	}
@@ -255,8 +255,8 @@ func TestParseAnnotation(t *testing.T) {
 			if gotErrMsg != tc.wantErrMsg {
 				t.Errorf("ParseAnnotation() error = %q, want %q", gotErrMsg, tc.wantErrMsg)
 			}
-			if !reflect.DeepEqual(got, tc.want) {
-				t.Errorf("ParseAnnotation() = %v, want %v", got, tc.want)
+			if diff := cmp.Diff(tc.want, got); diff != "" {
+				t.Errorf("ParseAnnotation() mismatch (-want,+got):\n%s", diff)
 			}
 		})
 	}
