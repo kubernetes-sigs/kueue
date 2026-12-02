@@ -50,7 +50,6 @@ type benchTopology struct {
 }
 
 type benchSnapshotMode struct {
-	name            string
 	heartbeatUpdate bool
 	// invalidationPeriod bumps the nodesCache generation on every cycle that is a
 	// multiple of it; 0 never invalidates.
@@ -87,11 +86,11 @@ func BenchmarkTASFlavorSnapshot(b *testing.B) {
 		{nodes: 2500, nodesPerRack: 16, racksPerBlock: 16, flavors: 15, withNonTASPods: true},
 		{nodes: 2500, nodesPerRack: 16, racksPerBlock: 16},
 	}
-	modes := []benchSnapshotMode{
-		{name: "reuse"},
-		{name: "heartbeat", heartbeatUpdate: true},
-		{name: "invalidate-every-cycle", invalidationPeriod: 1},
-		{name: "invalidate-every-2-cycles", invalidationPeriod: 2},
+	modes := map[string]benchSnapshotMode{
+		"reuse":                     {},
+		"heartbeat":                 {heartbeatUpdate: true},
+		"invalidate-every-cycle":    {invalidationPeriod: 1},
+		"invalidate-every-2-cycles": {invalidationPeriod: 2},
 	}
 
 	for _, topo := range topologies {
@@ -100,8 +99,8 @@ func BenchmarkTASFlavorSnapshot(b *testing.B) {
 		if topo.withNonTASPods {
 			name += "/withNonTASPods"
 		}
-		for _, mode := range modes {
-			runBenchmarkTASFlavorSnapshot(b, topo, flavors, fmt.Sprintf("%s/mode=%s", name, mode.name), mode)
+		for modeName, mode := range modes {
+			runBenchmarkTASFlavorSnapshot(b, topo, flavors, fmt.Sprintf("%s/mode=%s", name, modeName), mode)
 		}
 	}
 }
