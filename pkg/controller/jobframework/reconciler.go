@@ -1065,21 +1065,13 @@ func (r *JobReconciler) shouldSuspendChildJob(ctx context.Context, childJob Gene
 			return false, utillogging.ErrorWithValues(err, "ancestorJob", klog.KObj(ancestorJob))
 		} else {
 			if ancestorNotFinishedWorkload == nil {
-				if !workloadslicing.Enabled(ancestorJob) {
-					return true, nil
-				}
 				// With MultiKueue autoscaling, the ancestor can point at a prebuilt slice
 				// that it has not adopted (set its owner reference) yet, or at an old
 				// slice that a not-yet-adopted slice replaced. Do not suspend the child
 				// job while an admitted slice of that slice chain exists.
-				prebuiltSlice, err := r.getPrebuiltWorkload(ctx, ancestorJob)
+				admittedSlice, err := r.admittedSliceOfPrebuiltWorkload(ctx, ancestorJob)
 				if err != nil {
-					err = fmt.Errorf("getting the prebuilt Workload for ancestor job %s: %w", klog.KObj(ancestorJob), err)
-					return false, utillogging.ErrorWithValues(err, "ancestorJob", klog.KObj(ancestorJob))
-				}
-				admittedSlice, err := workloadslicing.FindLatestAdmittedWorkload(ctx, r.client, prebuiltSlice, false)
-				if err != nil {
-					err = fmt.Errorf("getting the admitted slice of the prebuilt Workload for ancestor job %s: %w", klog.KObj(ancestorJob), err)
+					err = fmt.Errorf("finding the admitted slice for ancestor job %s: %w", klog.KObj(ancestorJob), err)
 					return false, utillogging.ErrorWithValues(err, "ancestorJob", klog.KObj(ancestorJob))
 				}
 				return admittedSlice == nil, nil
@@ -2579,17 +2571,9 @@ func (r *JobReconciler) handleJobWithNoWorkload(ctx context.Context, job Generic
 
 	prebuiltWorkload := PrebuiltWorkloadNameFor(job.Object())
 	if prebuiltWorkload != "" {
-		var replacement *kueue.Workload
-		if workloadslicing.Enabled(object) {
-			prebuiltSlice, err := r.getPrebuiltWorkload(ctx, object)
-			if err != nil {
-				return err
-			}
-			if prebuiltSlice != nil && workloadslicing.IsReplaced(prebuiltSlice.Status) {
-				if replacement, err = workloadslicing.FindLatestAdmittedWorkload(ctx, r.client, prebuiltSlice, false); err != nil {
-					return err
-				}
-			}
+		replacement, err := r.admittedReplacementOfPrebuiltSlice(ctx, object)
+		if err != nil {
+			return err
 		}
 		if replacement == nil {
 			// Stop the job if not already suspended
@@ -2644,6 +2628,37 @@ func (r *JobReconciler) handleJobWithNoWorkload(ctx context.Context, job Generic
 	return nil
 }
 
+// admittedReplacementOfPrebuiltSlice returns the admitted, unfinished slice
+// that replaces the prebuilt workload of a workload-slice Job, when that
+// prebuilt workload was finished by a slice replacement. Otherwise, it returns nil.
+func (r *JobReconciler) admittedReplacementOfPrebuiltSlice(ctx context.Context, object client.Object) (*kueue.Workload, error) {
+	if !workloadslicing.Enabled(object) {
+		return nil, nil
+	}
+	wl, err := r.getPrebuiltWorkload(ctx, object)
+	if err != nil {
+		return nil, err
+	}
+	if wl == nil || !workloadslicing.IsReplaced(wl.Status) {
+		return nil, nil
+	}
+	return workloadslicing.FindLatestAdmittedWorkload(ctx, r.client, wl, false)
+}
+
+// admittedSliceOfPrebuiltWorkload returns the latest admitted, unfinished slice
+// in the slice chain of the prebuilt workload of a workload-slice job, whether
+// or not the job owns that slice. Otherwise, it returns nil.
+func (r *JobReconciler) admittedSliceOfPrebuiltWorkload(ctx context.Context, object client.Object) (*kueue.Workload, error) {
+	if !workloadslicing.Enabled(object) {
+		return nil, nil
+	}
+	wl, err := r.getPrebuiltWorkload(ctx, object)
+	if err != nil {
+		return nil, err
+	}
+	return workloadslicing.FindLatestAdmittedWorkload(ctx, r.client, wl, false)
+}
+
 // getPrebuiltWorkload returns the prebuilt workload of the job, or nil when the
 // job has no prebuilt workload or the workload is not found.
 func (r *JobReconciler) getPrebuiltWorkload(ctx context.Context, object client.Object) (*kueue.Workload, error) {
@@ -2653,7 +2668,10 @@ func (r *JobReconciler) getPrebuiltWorkload(ctx context.Context, object client.O
 	}
 	wl := &kueue.Workload{}
 	if err := r.client.Get(ctx, types.NamespacedName{Name: prebuiltWorkload, Namespace: object.GetNamespace()}, wl); err != nil {
-		return nil, client.IgnoreNotFound(err)
+		if apierrors.IsNotFound(err) {
+			return nil, nil
+		}
+		return nil, fmt.Errorf("getting the prebuilt Workload %s: %w", klog.KRef(object.GetNamespace(), prebuiltWorkload), err)
 	}
 	return wl, nil
 }
