@@ -18,6 +18,7 @@ limitations under the License.
 import { afterEach, describe, it, expect, vi } from 'vitest';
 import '@testing-library/jest-dom/vitest';
 import React from 'react';
+import { MemoryRouter } from 'react-router-dom';
 import { cleanup, fireEvent, screen, waitFor, within } from '@testing-library/react';
 import Dashboard, { PREEMPTOR_UID_PATTERN, splitPreemptionMessage } from './Dashboard';
 import useWebSocket from './useWebSocket';
@@ -553,7 +554,7 @@ describe('Dashboard pagination', () => {
     expect(paths()).toEqual(expected);
     expect(items).toEqual(originalOrder);
     responses[DASHBOARD_URL] = { data: { workloads: { items: [...items].reverse() } }, error: null };
-    rerender(<Dashboard />);
+    rerender(<MemoryRouter><Dashboard /></MemoryRouter>);
     expect(paths()).toEqual(expected);
   });
 
@@ -574,7 +575,7 @@ describe('Dashboard pagination', () => {
     expect(document.querySelector('.Toastify')).toBe(container);
     expect(notification).toHaveBeenCalledTimes(1);
     responses[DASHBOARD_URL] = { data: { ...first.data, workloads: { ...first.data.workloads, preemptions: [{ ...preemption, lastTransitionTime: '2026-11-02T00:00:00Z' }] } }, error: null };
-    rerender(<Dashboard />);
+    rerender(<MemoryRouter><Dashboard /></MemoryRouter>);
     expect(notification).toHaveBeenCalledTimes(2);
   });
 
@@ -583,7 +584,7 @@ describe('Dashboard pagination', () => {
     expect(screen.getByText('private')).toBeInTheDocument();
     vi.mocked(useAuth).mockReturnValue({ token: 'new-user' });
     mockWebSocket({ '/ws/namespaces': namespacesResponse });
-    rerender(<Dashboard />);
+    rerender(<MemoryRouter><Dashboard /></MemoryRouter>);
     expect(screen.queryByText('private')).not.toBeInTheDocument();
     expect(screen.getByText('Loading...')).toBeInTheDocument();
   });
