@@ -62,10 +62,9 @@ func TestAdapter_IsJobManagedByKueue(t *testing.T) {
 					},
 				},
 			},
-			featureGates: map[featuregate.Feature]bool{features.MultiKueueAdaptersForCustomJobs: true},
-			want:         true,
-			wantReason:   "",
-			wantErr:      nil,
+			want:       true,
+			wantReason: "",
+			wantErr:    nil,
 		},
 		"not managed by kueue": {
 			object: &unstructured.Unstructured{
@@ -75,10 +74,9 @@ func TestAdapter_IsJobManagedByKueue(t *testing.T) {
 					},
 				},
 			},
-			featureGates: map[featuregate.Feature]bool{features.MultiKueueAdaptersForCustomJobs: true},
-			want:         false,
-			wantReason:   "Expecting .spec.managedBy to be \"kueue.x-k8s.io/multikueue\" not \"other-controller\"",
-			wantErr:      nil,
+			want:       false,
+			wantReason: "Expecting .spec.managedBy to be \"kueue.x-k8s.io/multikueue\" not \"other-controller\"",
+			wantErr:    nil,
 		},
 		"managedBy field not found": {
 			object: &unstructured.Unstructured{
@@ -88,10 +86,9 @@ func TestAdapter_IsJobManagedByKueue(t *testing.T) {
 					},
 				},
 			},
-			featureGates: map[featuregate.Feature]bool{features.MultiKueueAdaptersForCustomJobs: true},
-			want:         false,
-			wantReason:   "Expecting .spec.managedBy to be \"kueue.x-k8s.io/multikueue\" not \"\"",
-			wantErr:      nil,
+			want:       false,
+			wantReason: "Expecting .spec.managedBy to be \"kueue.x-k8s.io/multikueue\" not \"\"",
+			wantErr:    nil,
 		},
 		"managedBy value is not a string": {
 			object: &unstructured.Unstructured{
@@ -101,10 +98,9 @@ func TestAdapter_IsJobManagedByKueue(t *testing.T) {
 					},
 				},
 			},
-			featureGates: map[featuregate.Feature]bool{features.MultiKueueAdaptersForCustomJobs: true},
-			want:         false,
-			wantReason:   "Expecting .spec.managedBy to be \"kueue.x-k8s.io/multikueue\" not \"not-a-string\"",
-			wantErr:      nil,
+			want:       false,
+			wantReason: "Expecting .spec.managedBy to be \"kueue.x-k8s.io/multikueue\" not \"not-a-string\"",
+			wantErr:    nil,
 		},
 	}
 

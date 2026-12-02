@@ -32,13 +32,15 @@ type elasticPlacementResult struct {
 
 // handleElasticWorkload processes delta-only placement for elastic workloads.
 // It keeps previous pods fixed and places only new pods during scale-up,
-// or truncates the assignment during scale-down.
+// or truncates the assignment during scale-down. laterGroups is whether more PodSet
+// groups of the Workload are placed in this flavor after this one.
 func (s *TASFlavorSnapshot) handleElasticWorkload(
 	ctx context.Context,
 	workers TASPodSetRequests,
 	leader *TASPodSetRequests,
 	assumedUsage *assumedUsage,
 	opts *findTopologyAssignmentsOption,
+	laterGroups bool,
 ) elasticPlacementResult {
 	if workers.PreviousAssignment == nil && (leader == nil || leader.PreviousAssignment == nil) {
 		return elasticPlacementResult{applied: false}
@@ -74,7 +76,7 @@ func (s *TASFlavorSnapshot) handleElasticWorkload(
 
 	switch {
 	case workers.Count > previousCount:
-		return s.handleScaleUp(ctx, workers, leader, prevAssignment, previousCount, assumedUsage, opts)
+		return s.handleScaleUp(ctx, workers, leader, prevAssignment, previousCount, assumedUsage, opts, laterGroups)
 	case workers.Count < previousCount:
 		return s.handleScaleDown(workers, leader, prevAssignment, assumedUsage)
 	default:
@@ -92,6 +94,7 @@ func (s *TASFlavorSnapshot) handleScaleUp(
 	previousCount int32,
 	assumedUsage *assumedUsage,
 	opts *findTopologyAssignmentsOption,
+	laterGroups bool,
 ) elasticPlacementResult {
 	result := make(map[kueue.PodSetReference]tasPodSetAssignmentResult)
 
@@ -117,7 +120,18 @@ func (s *TASFlavorSnapshot) handleScaleUp(
 	// Scaling up places new pods, so the group's spreading counts apply, exactly
 	// as they do on the fresh-placement path.
 	podSetGroupCountByDomain := opts.topologySpreadCounts[utiltas.GroupKeyForPodSet(workers.PodSet)]
-	deltaAssignments, deltaLeafAssignments, reason := s.findTopologyAssignment(ctx, deltaRequest, placementLeader, assumedUsage, opts.simulateEmpty, "", opts.workload, podSetGroupCountByDomain)
+	deltaAssignments, deltaLeafAssignments, reason := s.findTopologyAssignment(
+		ctx,
+		deltaRequest,
+		placementLeader,
+		assumedUsage,
+		opts.simulateEmpty,
+		"",
+		opts.workload,
+		podSetGroupCountByDomain,
+		opts.nodesEvaluator,
+		opts.draChecker,
+	)
 	if reason != "" {
 		result[workers.PodSet.Name] = tasPodSetAssignmentResult{FailureReason: reason}
 		return elasticPlacementResult{applied: true, assignments: result}
@@ -138,6 +152,15 @@ func (s *TASFlavorSnapshot) handleScaleUp(
 
 	// Add only delta to avoid double-counting previous pods.
 	s.addAssumedUsageForCycle(assumedUsage, deltaAssignment, deltaLeafAssignments[workers.PodSet.Name], &workers)
+	// Only the later groups read the devices the new Pods take. The previous Pods keep
+	// theirs.
+	if opts.draChecker != nil && laterGroups {
+		placed := FlavorTASRequests{deltaRequest}
+		if leader != nil && leaderPrevAssignment == nil {
+			placed = append(placed, *leader)
+		}
+		s.reserveDevices(ctx, assumedUsage, placed, deltaAssignments, deltaLeafAssignments, opts.workload, opts.draChecker)
+	}
 	return elasticPlacementResult{applied: true, assignments: result}
 }
 

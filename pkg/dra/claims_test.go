@@ -75,23 +75,9 @@ func Test_GetResourceRequests(t *testing.T) {
 		},
 	}
 
-	// Common lookup functions for reuse across test cases
-	defaultLookup := func(dc corev1.ResourceName) (corev1.ResourceName, bool) {
-		if dc == "test-deviceclass-1" {
-			return "res-1", true
-		}
-		return "", false
-	}
-
-	noLookup := func(corev1.ResourceName) (corev1.ResourceName, bool) {
-		return "", false
-	}
-
-	tests := []struct {
-		name         string
+	tests := map[string]struct {
 		modifyWL     func(w *kueue.Workload)
 		extraObjects []runtime.Object
-		lookup       func(corev1.ResourceName) (corev1.ResourceName, bool)
 		// mappings replaces the default res-1/res-2 mappings when set.
 		mappings        []configapi.DeviceClassMapping
 		featureGates    map[featuregate.Feature]bool
@@ -101,22 +87,19 @@ func Test_GetResourceRequests(t *testing.T) {
 		want     map[kueue.PodSetReference]corev1.ResourceList
 		wantErr  field.ErrorList
 	}{
-		{
-			name:         "An Exactly request on a logical resource named cpu is charged in whole units",
+		"An Exactly request on a logical resource named cpu is charged in whole units": {
 			extraObjects: []runtime.Object{testingdra.MakeDeviceClass("test-deviceclass-1").Obj()},
 			modifyWL: func(w *kueue.Workload) {
 				w.Spec.PodSets[0].Template.Spec.ResourceClaims = []corev1.PodResourceClaim{
 					{Name: "req-1", ResourceClaimTemplateName: new("claim-tmpl-1")},
 				}
 			},
-			lookup:   defaultLookup,
 			mappings: []configapi.DeviceClassMapping{{Name: corev1.ResourceCPU, DeviceClassNames: []corev1.ResourceName{"test-deviceclass-1"}}},
 			want: map[kueue.PodSetReference]corev1.ResourceList{
 				"main": {corev1.ResourceCPU: resource.MustParse("2")},
 			},
 		},
-		{
-			name: "A prioritized list on a logical resource named cpu is charged in whole units like an Exactly request",
+		"A prioritized list on a logical resource named cpu is charged in whole units like an Exactly request": {
 			modifyWL: func(w *kueue.Workload) {
 				w.Spec.PodSets[0].Template.Spec.ResourceClaims = []corev1.PodResourceClaim{
 					{Name: "req-1", ResourceClaimTemplateName: new("claim-tmpl-fa")},
@@ -128,40 +111,28 @@ func Test_GetResourceRequests(t *testing.T) {
 					Obj(),
 				testingdra.MakeDeviceClass("test-deviceclass-1").Obj(),
 			},
-			lookup:       defaultLookup,
 			mappings:     []configapi.DeviceClassMapping{{Name: corev1.ResourceCPU, DeviceClassNames: []corev1.ResourceName{"test-deviceclass-1"}}},
 			featureGates: map[featuregate.Feature]bool{features.KueueDRAIntegrationPrioritizedList: true},
 			want: map[kueue.PodSetReference]corev1.ResourceList{
 				"main": {corev1.ResourceCPU: resource.MustParse("2")},
 			},
 		},
-		{
-			name:         "Single claim template with single device",
+		"Single claim template with single device": {
 			extraObjects: []runtime.Object{testingdra.MakeDeviceClass("test-deviceclass-1").Obj()},
-			lookup: func(dc corev1.ResourceName) (corev1.ResourceName, bool) {
-				m := map[corev1.ResourceName]corev1.ResourceName{
-					"test-deviceclass-1": "res-1",
-					"test-deviceclass-2": "res-2",
-				}
-				lr, ok := m[dc]
-				return lr, ok
-			},
 			want: map[kueue.PodSetReference]corev1.ResourceList{
 				"main": {
 					"res-1": resource.MustParse("2"),
 				},
 			},
 		},
-		{
-			name:         "Unmapped DeviceClass returns error",
+		"Unmapped DeviceClass returns error": {
 			extraObjects: []runtime.Object{testingdra.MakeDeviceClass("test-deviceclass-1").Obj()},
-			lookup:       noLookup,
+			mappings:     []configapi.DeviceClassMapping{},
 			wantErr: field.ErrorList{
 				field.NotFound(field.NewPath("spec", "podSets").Index(0).Child("template", "spec", "resourceClaims").Index(0).Child("resourceClaimTemplateName"), ""),
 			},
 		},
-		{
-			name: "Two containers each using different claim templates",
+		"Two containers each using different claim templates": {
 			modifyWL: func(w *kueue.Workload) {
 				w.Spec.PodSets[0].Template.Spec.Containers = []corev1.Container{
 					{
@@ -191,15 +162,9 @@ func Test_GetResourceRequests(t *testing.T) {
 				testingdra.MakeDeviceClass("test-deviceclass-1").Obj(),
 				testingdra.MakeDeviceClass("test-deviceclass-2").Obj(),
 			},
-			lookup: func(dc corev1.ResourceName) (corev1.ResourceName, bool) {
-				m := map[corev1.ResourceName]corev1.ResourceName{"test-deviceclass-1": "res-1", "test-deviceclass-2": "res-2"}
-				lr, ok := m[dc]
-				return lr, ok
-			},
 			want: map[kueue.PodSetReference]corev1.ResourceList{"main": {"res-1": resource.MustParse("2"), "res-2": resource.MustParse("1")}},
 		},
-		{
-			name:         "Two containers sharing one claim template",
+		"Two containers sharing one claim template": {
 			extraObjects: []runtime.Object{testingdra.MakeDeviceClass("test-deviceclass-1").Obj()},
 			modifyWL: func(w *kueue.Workload) {
 				w.Spec.PodSets[0].Template.Spec.Containers = []corev1.Container{
@@ -222,11 +187,9 @@ func Test_GetResourceRequests(t *testing.T) {
 					{Name: "req-a", ResourceClaimTemplateName: new("claim-tmpl-1")},
 				}
 			},
-			lookup: defaultLookup,
-			want:   map[kueue.PodSetReference]corev1.ResourceList{"main": {"res-1": resource.MustParse("2")}},
+			want: map[kueue.PodSetReference]corev1.ResourceList{"main": {"res-1": resource.MustParse("2")}},
 		},
-		{
-			name: "Single template requesting two devices",
+		"Single template requesting two devices": {
 			extraObjects: []runtime.Object{
 				utiltesting.MakeResourceClaimTemplate("claim-tmpl-3", "ns1").
 					DeviceRequest("device-request", "test-deviceclass-1", 2).
@@ -247,11 +210,9 @@ func Test_GetResourceRequests(t *testing.T) {
 					{Name: "req-x", ResourceClaimTemplateName: new("claim-tmpl-3")},
 				}
 			},
-			lookup: defaultLookup,
-			want:   map[kueue.PodSetReference]corev1.ResourceList{"main": {"res-1": resource.MustParse("2")}},
+			want: map[kueue.PodSetReference]corev1.ResourceList{"main": {"res-1": resource.MustParse("2")}},
 		},
-		{
-			name:         "Init and regular container sharing one template",
+		"Init and regular container sharing one template": {
 			extraObjects: []runtime.Object{testingdra.MakeDeviceClass("test-deviceclass-1").Obj()},
 			modifyWL: func(w *kueue.Workload) {
 				w.Spec.PodSets[0].Template.Spec.InitContainers = []corev1.Container{
@@ -276,11 +237,9 @@ func Test_GetResourceRequests(t *testing.T) {
 					{Name: "rc", ResourceClaimTemplateName: new("claim-tmpl-1")},
 				}
 			},
-			lookup: defaultLookup,
-			want:   map[kueue.PodSetReference]corev1.ResourceList{"main": {"res-1": resource.MustParse("2")}},
+			want: map[kueue.PodSetReference]corev1.ResourceList{"main": {"res-1": resource.MustParse("2")}},
 		},
-		{
-			name: "AllocationMode All returns error",
+		"AllocationMode All returns error": {
 			extraObjects: []runtime.Object{
 				utiltesting.MakeResourceClaimTemplate("claim-tmpl-all", "ns1").
 					DeviceRequest("device-request", "test-deviceclass-1", 0).
@@ -292,7 +251,6 @@ func Test_GetResourceRequests(t *testing.T) {
 					{Name: "req-all", ResourceClaimTemplateName: new("claim-tmpl-all")},
 				}
 			},
-			lookup: defaultLookup,
 			wantErr: field.ErrorList{
 				field.Invalid(
 					field.NewPath("spec", "podSets").Index(0).Child("template", "spec", "resourceClaims").Index(0).Child("devices", "requests").Index(0).Child("exactly", "allocationMode"),
@@ -301,8 +259,7 @@ func Test_GetResourceRequests(t *testing.T) {
 				),
 			},
 		},
-		{
-			name: "CEL selectors with DeviceClassName counts correctly",
+		"CEL selectors with DeviceClassName counts correctly": {
 			extraObjects: []runtime.Object{
 				utiltesting.MakeResourceClaimTemplate("claim-tmpl-cel", "ns1").
 					DeviceRequest("req", "test-deviceclass-1", 1).
@@ -320,16 +277,13 @@ func Test_GetResourceRequests(t *testing.T) {
 					{Name: "req-cel", ResourceClaimTemplateName: new("claim-tmpl-cel")},
 				}
 			},
-			lookup: defaultLookup,
 			want: map[kueue.PodSetReference]corev1.ResourceList{
 				"main": {
 					"res-1": resource.MustParse("1"),
 				},
 			},
 		},
-		{
-			name:   "CEL pool validation excludes stale devices from a complete newer generation",
-			lookup: defaultLookup,
+		"CEL pool validation excludes stale devices from a complete newer generation": {
 			extraObjects: []runtime.Object{
 				utiltesting.MakeResourceClaimTemplate("claim-tmpl-cel-pool", "ns1").
 					DeviceRequest("device-request", "test-deviceclass-1", 2).
@@ -352,9 +306,7 @@ func Test_GetResourceRequests(t *testing.T) {
 			},
 			wantErr: celPoolError,
 		},
-		{
-			name:   "CEL pool validation excludes stale slices listed after the latest generation",
-			lookup: defaultLookup,
+		"CEL pool validation excludes stale slices listed after the latest generation": {
 			extraObjects: []runtime.Object{
 				utiltesting.MakeResourceClaimTemplate("claim-tmpl-cel-pool", "ns1").
 					DeviceRequest("device-request", "test-deviceclass-1", 2).
@@ -377,9 +329,7 @@ func Test_GetResourceRequests(t *testing.T) {
 			},
 			wantErr: celPoolError,
 		},
-		{
-			name:   "CEL pool validation excludes an incomplete latest generation and does not fall back",
-			lookup: defaultLookup,
+		"CEL pool validation excludes an incomplete latest generation and does not fall back": {
 			extraObjects: []runtime.Object{
 				utiltesting.MakeResourceClaimTemplate("claim-tmpl-cel-pool", "ns1").
 					DeviceRequest("device-request", "test-deviceclass-1", 2).
@@ -404,9 +354,7 @@ func Test_GetResourceRequests(t *testing.T) {
 			},
 			wantErr: celPoolError,
 		},
-		{
-			name:   "CEL pool validation excludes an incomplete pool without older slices",
-			lookup: defaultLookup,
+		"CEL pool validation excludes an incomplete pool without older slices": {
 			extraObjects: []runtime.Object{
 				utiltesting.MakeResourceClaimTemplate("claim-tmpl-cel-pool", "ns1").
 					DeviceRequest("device-request", "test-deviceclass-1", 2).
@@ -426,9 +374,7 @@ func Test_GetResourceRequests(t *testing.T) {
 			},
 			wantErr: celPoolError,
 		},
-		{
-			name:   "CEL pool validation accepts all slices of the complete latest generation",
-			lookup: defaultLookup,
+		"CEL pool validation accepts all slices of the complete latest generation": {
 			extraObjects: []runtime.Object{
 				utiltesting.MakeResourceClaimTemplate("claim-tmpl-cel-pool", "ns1").
 					DeviceRequest("device-request", "test-deviceclass-1", 2).
@@ -455,9 +401,7 @@ func Test_GetResourceRequests(t *testing.T) {
 			},
 			want: celPoolResources,
 		},
-		{
-			name:   "CEL pool validation keeps complete pools when another pool is incomplete",
-			lookup: defaultLookup,
+		"CEL pool validation keeps complete pools when another pool is incomplete": {
 			extraObjects: []runtime.Object{
 				utiltesting.MakeResourceClaimTemplate("claim-tmpl-cel-pool", "ns1").
 					DeviceRequest("device-request", "test-deviceclass-1", 2).
@@ -481,9 +425,7 @@ func Test_GetResourceRequests(t *testing.T) {
 			},
 			want: celPoolResources,
 		},
-		{
-			name:   "CEL pool validation treats identically named pools from different drivers independently",
-			lookup: defaultLookup,
+		"CEL pool validation treats identically named pools from different drivers independently": {
 			extraObjects: []runtime.Object{
 				utiltesting.MakeResourceClaimTemplate("claim-tmpl-cel-pool", "ns1").
 					DeviceRequest("device-request", "test-deviceclass-1", 2).
@@ -506,9 +448,7 @@ func Test_GetResourceRequests(t *testing.T) {
 			},
 			want: celPoolResources,
 		},
-		{
-			name:   "CEL pool validation preserves device order for overlapping requests across pools",
-			lookup: defaultLookup,
+		"CEL pool validation preserves device order for overlapping requests across pools": {
 			extraObjects: []runtime.Object{
 				utiltesting.MakeResourceClaimTemplate("claim-tmpl-cel-overlap", "ns1").
 					DeviceRequest("any", "test-deviceclass-1", 1).
@@ -535,9 +475,7 @@ func Test_GetResourceRequests(t *testing.T) {
 			},
 			want: celPoolResources,
 		},
-		{
-			name:   "CEL pool validation includes slices without devices in the completeness check",
-			lookup: defaultLookup,
+		"CEL pool validation includes slices without devices in the completeness check": {
 			extraObjects: []runtime.Object{
 				utiltesting.MakeResourceClaimTemplate("claim-tmpl-cel-pool", "ns1").
 					DeviceRequest("device-request", "test-deviceclass-1", 2).
@@ -560,9 +498,7 @@ func Test_GetResourceRequests(t *testing.T) {
 			},
 			want: celPoolResources,
 		},
-		{
-			name:   "CEL pool validation excludes incomplete pools with a counter source",
-			lookup: defaultLookup,
+		"CEL pool validation excludes incomplete pools with a counter source": {
 			extraObjects: []runtime.Object{
 				utiltesting.MakeResourceClaimTemplate("claim-tmpl-cel-pool", "ns1").
 					DeviceRequest("device-request", "test-deviceclass-1", 2).
@@ -593,9 +529,7 @@ func Test_GetResourceRequests(t *testing.T) {
 			}},
 			wantErr: celPoolError,
 		},
-		{
-			name:   "CEL pool validation excludes incomplete pools with a capacity source",
-			lookup: defaultLookup,
+		"CEL pool validation excludes incomplete pools with a capacity source": {
 			extraObjects: []runtime.Object{
 				utiltesting.MakeResourceClaimTemplate("claim-tmpl-cel-pool", "ns1").
 					DeviceRequest("device-request", "test-deviceclass-1", 2).
@@ -626,9 +560,7 @@ func Test_GetResourceRequests(t *testing.T) {
 			}},
 			wantErr: celPoolError,
 		},
-		{
-			name:   "CEL pool validation excludes a pool with duplicate device names",
-			lookup: defaultLookup,
+		"CEL pool validation excludes a pool with duplicate device names": {
 			extraObjects: []runtime.Object{
 				utiltesting.MakeResourceClaimTemplate("claim-tmpl-cel-pool", "ns1").
 					DeviceRequest("device-request", "test-deviceclass-1", 2).
@@ -651,9 +583,7 @@ func Test_GetResourceRequests(t *testing.T) {
 			},
 			wantErr: celPoolError,
 		},
-		{
-			name:   "CEL pool validation excludes a pool whose devices consume an unknown counter set",
-			lookup: defaultLookup,
+		"CEL pool validation excludes a pool whose devices consume an unknown counter set": {
 			extraObjects: []runtime.Object{
 				utiltesting.MakeResourceClaimTemplate("claim-tmpl-cel-pool", "ns1").
 					DeviceRequest("device-request", "test-deviceclass-1", 2).
@@ -675,9 +605,7 @@ func Test_GetResourceRequests(t *testing.T) {
 			},
 			wantErr: celPoolError,
 		},
-		{
-			name:   "CEL pool validation accepts a pool whose devices consume a published counter set",
-			lookup: defaultLookup,
+		"CEL pool validation accepts a pool whose devices consume a published counter set": {
 			extraObjects: []runtime.Object{
 				utiltesting.MakeResourceClaimTemplate("claim-tmpl-cel-pool", "ns1").
 					DeviceRequest("device-request", "test-deviceclass-1", 2).
@@ -703,9 +631,7 @@ func Test_GetResourceRequests(t *testing.T) {
 			},
 			want: celPoolResources,
 		},
-		{
-			name:   "CEL pool validation keeps valid pools when another pool is invalid",
-			lookup: defaultLookup,
+		"CEL pool validation keeps valid pools when another pool is invalid": {
 			extraObjects: []runtime.Object{
 				utiltesting.MakeResourceClaimTemplate("claim-tmpl-cel-pool", "ns1").
 					DeviceRequest("device-request", "test-deviceclass-1", 2).
@@ -730,9 +656,7 @@ func Test_GetResourceRequests(t *testing.T) {
 			},
 			want: celPoolResources,
 		},
-		{
-			name:   "CEL pool validation excludes invalid pools with a counter source",
-			lookup: defaultLookup,
+		"CEL pool validation excludes invalid pools with a counter source": {
 			extraObjects: []runtime.Object{
 				utiltesting.MakeResourceClaimTemplate("claim-tmpl-cel-pool", "ns1").
 					DeviceRequest("device-request", "test-deviceclass-1", 2).
@@ -763,8 +687,7 @@ func Test_GetResourceRequests(t *testing.T) {
 			}},
 			wantErr: celPoolError,
 		},
-		{
-			name: "CEL selectors pre-filtered by DeviceClass selectors",
+		"CEL selectors pre-filtered by DeviceClass selectors": {
 			extraObjects: []runtime.Object{
 				utiltesting.MakeResourceClaimTemplate("claim-tmpl-cel-filtered", "ns1").
 					DeviceRequest("req", "gpu-class", 1).
@@ -789,20 +712,13 @@ func Test_GetResourceRequests(t *testing.T) {
 					{Name: "req-filtered", ResourceClaimTemplateName: new("claim-tmpl-cel-filtered")},
 				}
 			},
-			lookup: func(dc corev1.ResourceName) (corev1.ResourceName, bool) {
-				if dc == "gpu-class" {
-					return "res-1", true
-				}
-				return "", false
-			},
 			want: map[kueue.PodSetReference]corev1.ResourceList{
 				"main": {
 					"res-1": resource.MustParse("1"),
 				},
 			},
 		},
-		{
-			name: "CEL selectors with unsatisfiable expression returns error",
+		"CEL selectors with unsatisfiable expression returns error": {
 			extraObjects: []runtime.Object{
 				utiltesting.MakeResourceClaimTemplate("claim-tmpl-unsat", "ns1").
 					DeviceRequest("req", "test-deviceclass-1", 2).
@@ -819,7 +735,6 @@ func Test_GetResourceRequests(t *testing.T) {
 					{Name: "req-unsat", ResourceClaimTemplateName: new("claim-tmpl-unsat")},
 				}
 			},
-			lookup: defaultLookup,
 			wantErr: field.ErrorList{
 				field.InternalError(
 					field.NewPath("spec", "podSets").Index(0).Child("template", "spec", "resourceClaims").Index(0).Child("devices", "requests").Index(0).Child("exactly", "selectors"),
@@ -827,8 +742,7 @@ func Test_GetResourceRequests(t *testing.T) {
 				),
 			},
 		},
-		{
-			name: "CEL selector on allowMultipleAllocations matches a device that allows multiple allocations",
+		"CEL selector on allowMultipleAllocations matches a device that allows multiple allocations": {
 			extraObjects: []runtime.Object{
 				utiltesting.MakeResourceClaimTemplate("claim-tmpl-shared", "ns1").
 					DeviceRequest("req", "test-deviceclass-1", 1).
@@ -846,15 +760,13 @@ func Test_GetResourceRequests(t *testing.T) {
 					{Name: "req-shared", ResourceClaimTemplateName: new("claim-tmpl-shared")},
 				}
 			},
-			lookup: defaultLookup,
 			want: map[kueue.PodSetReference]corev1.ResourceList{
 				"main": {
 					"res-1": resource.MustParse("1"),
 				},
 			},
 		},
-		{
-			name: "CEL selector on allowMultipleAllocations does not match a device that allows multiple allocations when negated",
+		"CEL selector on allowMultipleAllocations does not match a device that allows multiple allocations when negated": {
 			extraObjects: []runtime.Object{
 				utiltesting.MakeResourceClaimTemplate("claim-tmpl-exclusive", "ns1").
 					DeviceRequest("req", "test-deviceclass-1", 2).
@@ -872,7 +784,6 @@ func Test_GetResourceRequests(t *testing.T) {
 					{Name: "req-exclusive", ResourceClaimTemplateName: new("claim-tmpl-exclusive")},
 				}
 			},
-			lookup: defaultLookup,
 			wantErr: field.ErrorList{
 				field.InternalError(
 					field.NewPath("spec", "podSets").Index(0).Child("template", "spec", "resourceClaims").Index(0).Child("devices", "requests").Index(0).Child("exactly", "selectors"),
@@ -880,8 +791,7 @@ func Test_GetResourceRequests(t *testing.T) {
 				),
 			},
 		},
-		{
-			name: "CEL selectors with insufficient matching devices returns error",
+		"CEL selectors with insufficient matching devices returns error": {
 			extraObjects: []runtime.Object{
 				utiltesting.MakeResourceClaimTemplate("claim-tmpl-insuf", "ns1").
 					DeviceRequest("req", "test-deviceclass-1", 3).
@@ -899,7 +809,6 @@ func Test_GetResourceRequests(t *testing.T) {
 					{Name: "req-insuf", ResourceClaimTemplateName: new("claim-tmpl-insuf")},
 				}
 			},
-			lookup: defaultLookup,
 			wantErr: field.ErrorList{
 				field.InternalError(
 					field.NewPath("spec", "podSets").Index(0).Child("template", "spec", "resourceClaims").Index(0).Child("devices", "requests").Index(0).Child("exactly", "selectors"),
@@ -907,8 +816,7 @@ func Test_GetResourceRequests(t *testing.T) {
 				),
 			},
 		},
-		{
-			name: "CEL selectors on a firstAvailable request fall back to the next alternative with enough devices",
+		"CEL selectors on a firstAvailable request fall back to the next alternative with enough devices": {
 			extraObjects: []runtime.Object{
 				utiltesting.MakeResourceClaimTemplate("claim-tmpl-fa-fallback", "ns1").
 					DeviceRequests(testingdra.MakeFirstAvailableRequest("r",
@@ -930,14 +838,12 @@ func Test_GetResourceRequests(t *testing.T) {
 					{Name: "req-fa-fallback", ResourceClaimTemplateName: new("claim-tmpl-fa-fallback")},
 				}
 			},
-			lookup:       defaultLookup,
 			featureGates: map[featuregate.Feature]bool{features.KueueDRAIntegrationPrioritizedList: true},
 			want: map[kueue.PodSetReference]corev1.ResourceList{
 				"main": {"res-1": resource.MustParse("2")},
 			},
 		},
-		{
-			name: "CEL selectors on a firstAvailable request with no alternative matching enough devices returns error",
+		"CEL selectors on a firstAvailable request with no alternative matching enough devices returns error": {
 			extraObjects: []runtime.Object{
 				utiltesting.MakeResourceClaimTemplate("claim-tmpl-fa-short", "ns1").
 					DeviceRequests(testingdra.MakeFirstAvailableRequest("r",
@@ -959,7 +865,6 @@ func Test_GetResourceRequests(t *testing.T) {
 					{Name: "req-fa-short", ResourceClaimTemplateName: new("claim-tmpl-fa-short")},
 				}
 			},
-			lookup:       defaultLookup,
 			featureGates: map[featuregate.Feature]bool{features.KueueDRAIntegrationPrioritizedList: true},
 			wantErr: field.ErrorList{
 				field.InternalError(
@@ -968,8 +873,7 @@ func Test_GetResourceRequests(t *testing.T) {
 				),
 			},
 		},
-		{
-			name: "CEL selectors on a firstAvailable request are not checked when an alternative has no CEL selector",
+		"CEL selectors on a firstAvailable request are not checked when an alternative has no CEL selector": {
 			extraObjects: []runtime.Object{
 				utiltesting.MakeResourceClaimTemplate("claim-tmpl-fa-nocel", "ns1").
 					DeviceRequests(testingdra.MakeFirstAvailableRequest("r",
@@ -989,14 +893,12 @@ func Test_GetResourceRequests(t *testing.T) {
 					{Name: "req-fa-nocel", ResourceClaimTemplateName: new("claim-tmpl-fa-nocel")},
 				}
 			},
-			lookup:       defaultLookup,
 			featureGates: map[featuregate.Feature]bool{features.KueueDRAIntegrationPrioritizedList: true},
 			want: map[kueue.PodSetReference]corev1.ResourceList{
 				"main": {"res-1": resource.MustParse("3")},
 			},
 		},
-		{
-			name: "CEL selectors on a firstAvailable alternative that falls short leave its devices to later requests",
+		"CEL selectors on a firstAvailable alternative that falls short leave its devices to later requests": {
 			extraObjects: []runtime.Object{
 				utiltesting.MakeResourceClaimTemplate("claim-tmpl-fa-release", "ns1").
 					DeviceRequests(
@@ -1023,14 +925,12 @@ func Test_GetResourceRequests(t *testing.T) {
 					{Name: "req-fa-release", ResourceClaimTemplateName: new("claim-tmpl-fa-release")},
 				}
 			},
-			lookup:       defaultLookup,
 			featureGates: map[featuregate.Feature]bool{features.KueueDRAIntegrationPrioritizedList: true},
 			want: map[kueue.PodSetReference]corev1.ResourceList{
 				"main": {"res-1": resource.MustParse("3")},
 			},
 		},
-		{
-			name: "CEL selectors on a firstAvailable request reserve the devices of the alternative that matches",
+		"CEL selectors on a firstAvailable request reserve the devices of the alternative that matches": {
 			extraObjects: []runtime.Object{
 				utiltesting.MakeResourceClaimTemplate("claim-tmpl-fa-reserve", "ns1").
 					DeviceRequests(
@@ -1052,7 +952,6 @@ func Test_GetResourceRequests(t *testing.T) {
 					{Name: "req-fa-reserve", ResourceClaimTemplateName: new("claim-tmpl-fa-reserve")},
 				}
 			},
-			lookup:       defaultLookup,
 			featureGates: map[featuregate.Feature]bool{features.KueueDRAIntegrationPrioritizedList: true},
 			wantErr: field.ErrorList{
 				field.InternalError(
@@ -1061,8 +960,7 @@ func Test_GetResourceRequests(t *testing.T) {
 				),
 			},
 		},
-		{
-			name: "Multi-request CEL selectors do not double-count devices",
+		"Multi-request CEL selectors do not double-count devices": {
 			extraObjects: []runtime.Object{
 				// Two requests each wanting 1 device, but only 1 device exists.
 				utiltesting.MakeResourceClaimTemplate("claim-tmpl-multi", "ns1").
@@ -1082,7 +980,6 @@ func Test_GetResourceRequests(t *testing.T) {
 					{Name: "req-multi", ResourceClaimTemplateName: new("claim-tmpl-multi")},
 				}
 			},
-			lookup: defaultLookup,
 			wantErr: field.ErrorList{
 				field.InternalError(
 					field.NewPath("spec", "podSets").Index(0).Child("template", "spec", "resourceClaims").Index(0).Child("devices", "requests").Index(1).Child("exactly", "selectors"),
@@ -1090,8 +987,7 @@ func Test_GetResourceRequests(t *testing.T) {
 				),
 			},
 		},
-		{
-			name: "Multi-request CEL selectors move an earlier request to a device that a later request does not need",
+		"Multi-request CEL selectors move an earlier request to a device that a later request does not need": {
 			extraObjects: []runtime.Object{
 				utiltesting.MakeResourceClaimTemplate("claim-tmpl-backtrack", "ns1").
 					DeviceRequest("any", "test-deviceclass-1", 1).
@@ -1113,13 +1009,11 @@ func Test_GetResourceRequests(t *testing.T) {
 					{Name: "req-backtrack", ResourceClaimTemplateName: new("claim-tmpl-backtrack")},
 				}
 			},
-			lookup: defaultLookup,
 			want: map[kueue.PodSetReference]corev1.ResourceList{
 				"main": {"res-1": resource.MustParse("2")},
 			},
 		},
-		{
-			name: "Multi-request CEL selectors fall back to the next firstAvailable alternative when a later request needs the device of the first",
+		"Multi-request CEL selectors fall back to the next firstAvailable alternative when a later request needs the device of the first": {
 			extraObjects: []runtime.Object{
 				utiltesting.MakeResourceClaimTemplate("claim-tmpl-backtrack", "ns1").
 					DeviceRequests(
@@ -1144,14 +1038,12 @@ func Test_GetResourceRequests(t *testing.T) {
 					{Name: "req-backtrack", ResourceClaimTemplateName: new("claim-tmpl-backtrack")},
 				}
 			},
-			lookup:       defaultLookup,
 			featureGates: map[featuregate.Feature]bool{features.KueueDRAIntegrationPrioritizedList: true},
 			want: map[kueue.PodSetReference]corev1.ResourceList{
 				"main": {"res-1": resource.MustParse("2")},
 			},
 		},
-		{
-			name: "Multi-request CEL selectors keep the first firstAvailable alternative when another device lets it satisfy the claim",
+		"Multi-request CEL selectors keep the first firstAvailable alternative when another device lets it satisfy the claim": {
 			extraObjects: []runtime.Object{
 				utiltesting.MakeResourceClaimTemplate("claim-tmpl-backtrack", "ns1").
 					DeviceRequests(
@@ -1176,14 +1068,12 @@ func Test_GetResourceRequests(t *testing.T) {
 					{Name: "req-backtrack", ResourceClaimTemplateName: new("claim-tmpl-backtrack")},
 				}
 			},
-			lookup:       defaultLookup,
 			featureGates: map[featuregate.Feature]bool{features.KueueDRAIntegrationPrioritizedList: true},
 			want: map[kueue.PodSetReference]corev1.ResourceList{
 				"main": {"res-1": resource.MustParse("2")},
 			},
 		},
-		{
-			name: "Multi-request CEL selectors choose another pair of devices for a request with count 2",
+		"Multi-request CEL selectors choose another pair of devices for a request with count 2": {
 			extraObjects: []runtime.Object{
 				utiltesting.MakeResourceClaimTemplate("claim-tmpl-backtrack", "ns1").
 					DeviceRequest("any-two", "test-deviceclass-1", 2).
@@ -1207,13 +1097,11 @@ func Test_GetResourceRequests(t *testing.T) {
 					{Name: "req-backtrack", ResourceClaimTemplateName: new("claim-tmpl-backtrack")},
 				}
 			},
-			lookup: defaultLookup,
 			want: map[kueue.PodSetReference]corev1.ResourceList{
 				"main": {"res-1": resource.MustParse("3")},
 			},
 		},
-		{
-			name: "Multi-request CEL selectors are not evaluated for later requests until the earlier ones fit",
+		"Multi-request CEL selectors are not evaluated for later requests until the earlier ones fit": {
 			extraObjects: []runtime.Object{
 				utiltesting.MakeResourceClaimTemplate("claim-tmpl-backtrack", "ns1").
 					DeviceRequest("not-c", "test-deviceclass-1", 1).
@@ -1240,13 +1128,11 @@ func Test_GetResourceRequests(t *testing.T) {
 					{Name: "req-backtrack", ResourceClaimTemplateName: new("claim-tmpl-backtrack")},
 				}
 			},
-			lookup: defaultLookup,
 			want: map[kueue.PodSetReference]corev1.ResourceList{
 				"main": {"res-1": resource.MustParse("3")},
 			},
 		},
-		{
-			name: "Multi-request CEL selectors do not return an evaluation error on a device that the search does not reach",
+		"Multi-request CEL selectors do not return an evaluation error on a device that the search does not reach": {
 			extraObjects: []runtime.Object{
 				utiltesting.MakeResourceClaimTemplate("claim-tmpl-backtrack", "ns1").
 					DeviceRequest("fails-on-c", "test-deviceclass-1", 1).
@@ -1272,13 +1158,11 @@ func Test_GetResourceRequests(t *testing.T) {
 					{Name: "req-backtrack", ResourceClaimTemplateName: new("claim-tmpl-backtrack")},
 				}
 			},
-			lookup: defaultLookup,
 			want: map[kueue.PodSetReference]corev1.ResourceList{
 				"main": {"res-1": resource.MustParse("3")},
 			},
 		},
-		{
-			name: "Multi-request CEL selectors return the evaluation error of the first device tried",
+		"Multi-request CEL selectors return the evaluation error of the first device tried": {
 			extraObjects: []runtime.Object{
 				utiltesting.MakeResourceClaimTemplate("claim-tmpl-backtrack", "ns1").
 					DeviceRequest("fails-on-c", "test-deviceclass-1", 1).
@@ -1304,7 +1188,6 @@ func Test_GetResourceRequests(t *testing.T) {
 					{Name: "req-backtrack", ResourceClaimTemplateName: new("claim-tmpl-backtrack")},
 				}
 			},
-			lookup: defaultLookup,
 			wantErr: field.ErrorList{
 				field.Invalid(
 					field.NewPath("spec", "podSets").Index(0).Child("template", "spec", "resourceClaims").Index(0).Child("devices", "requests").Index(0).Child("exactly", "selectors"),
@@ -1312,8 +1195,7 @@ func Test_GetResourceRequests(t *testing.T) {
 				),
 			},
 		},
-		{
-			name: "Multi-request CEL selectors keep the shortage with an evaluation error reached while trying other devices",
+		"Multi-request CEL selectors keep the shortage with an evaluation error reached while trying other devices": {
 			extraObjects: []runtime.Object{
 				utiltesting.MakeResourceClaimTemplate("claim-tmpl-backtrack", "ns1").
 					DeviceRequest("any", "test-deviceclass-1", 1).
@@ -1339,7 +1221,6 @@ func Test_GetResourceRequests(t *testing.T) {
 					{Name: "req-backtrack", ResourceClaimTemplateName: new("claim-tmpl-backtrack")},
 				}
 			},
-			lookup: defaultLookup,
 			wantErr: field.ErrorList{
 				field.Invalid(
 					field.NewPath("spec", "podSets").Index(0).Child("template", "spec", "resourceClaims").Index(0).Child("devices", "requests").Index(1).Child("exactly", "selectors"),
@@ -1351,8 +1232,7 @@ func Test_GetResourceRequests(t *testing.T) {
 				),
 			},
 		},
-		{
-			name: "Multi-request CEL selectors return the evaluation error of a device that an earlier request gives back, even when the later request cannot fit",
+		"Multi-request CEL selectors return the evaluation error of a device that an earlier request gives back, even when the later request cannot fit": {
 			extraObjects: []runtime.Object{
 				utiltesting.MakeResourceClaimTemplate("claim-tmpl-backtrack", "ns1").
 					DeviceRequest("not-c", "test-deviceclass-1", 1).
@@ -1378,7 +1258,6 @@ func Test_GetResourceRequests(t *testing.T) {
 					{Name: "req-backtrack", ResourceClaimTemplateName: new("claim-tmpl-backtrack")},
 				}
 			},
-			lookup: defaultLookup,
 			wantErr: field.ErrorList{
 				field.Invalid(
 					field.NewPath("spec", "podSets").Index(0).Child("template", "spec", "resourceClaims").Index(0).Child("devices", "requests").Index(1).Child("exactly", "selectors"),
@@ -1390,8 +1269,7 @@ func Test_GetResourceRequests(t *testing.T) {
 				),
 			},
 		},
-		{
-			name: "Multi-request CEL selectors are not evaluated on a device that an earlier request uses",
+		"Multi-request CEL selectors are not evaluated on a device that an earlier request uses": {
 			extraObjects: []runtime.Object{
 				utiltesting.MakeResourceClaimTemplate("claim-tmpl-backtrack", "ns1").
 					DeviceRequest("any-two", "test-deviceclass-1", 2).
@@ -1417,13 +1295,11 @@ func Test_GetResourceRequests(t *testing.T) {
 					{Name: "req-backtrack", ResourceClaimTemplateName: new("claim-tmpl-backtrack")},
 				}
 			},
-			lookup: defaultLookup,
 			want: map[kueue.PodSetReference]corev1.ResourceList{
 				"main": {"res-1": resource.MustParse("3")},
 			},
 		},
-		{
-			name: "Multi-request CEL selectors return the evaluation errors and the shortage of the first request that falls short",
+		"Multi-request CEL selectors return the evaluation errors and the shortage of the first request that falls short": {
 			extraObjects: []runtime.Object{
 				utiltesting.MakeResourceClaimTemplate("claim-tmpl-backtrack", "ns1").
 					DeviceRequest("fails", "test-deviceclass-1", 1).
@@ -1445,7 +1321,6 @@ func Test_GetResourceRequests(t *testing.T) {
 					{Name: "req-backtrack", ResourceClaimTemplateName: new("claim-tmpl-backtrack")},
 				}
 			},
-			lookup: defaultLookup,
 			wantErr: field.ErrorList{
 				field.Invalid(
 					field.NewPath("spec", "podSets").Index(0).Child("template", "spec", "resourceClaims").Index(0).Child("devices", "requests").Index(0).Child("exactly", "selectors"),
@@ -1457,8 +1332,7 @@ func Test_GetResourceRequests(t *testing.T) {
 				),
 			},
 		},
-		{
-			name: "Multi-request CEL selectors report the shortage of a request that needs a device matched before an evaluation error",
+		"Multi-request CEL selectors report the shortage of a request that needs a device matched before an evaluation error": {
 			extraObjects: []runtime.Object{
 				// two-yes matches dev-a and then fails on dev-b, so only-a cannot take dev-a.
 				utiltesting.MakeResourceClaimTemplate("claim-tmpl-backtrack", "ns1").
@@ -1482,7 +1356,6 @@ func Test_GetResourceRequests(t *testing.T) {
 					{Name: "req-backtrack", ResourceClaimTemplateName: new("claim-tmpl-backtrack")},
 				}
 			},
-			lookup: defaultLookup,
 			wantErr: field.ErrorList{
 				field.Invalid(
 					field.NewPath("spec", "podSets").Index(0).Child("template", "spec", "resourceClaims").Index(0).Child("devices", "requests").Index(0).Child("exactly", "selectors"),
@@ -1494,8 +1367,7 @@ func Test_GetResourceRequests(t *testing.T) {
 				),
 			},
 		},
-		{
-			name: "Multi-request CEL selectors return the evaluation error of a request after the one that falls short",
+		"Multi-request CEL selectors return the evaluation error of a request after the one that falls short": {
 			extraObjects: []runtime.Object{
 				// fails-on-x reaches dev-x only after the search moves two-any to dev-z and dev-w.
 				utiltesting.MakeResourceClaimTemplate("claim-tmpl-backtrack", "ns1").
@@ -1524,7 +1396,6 @@ func Test_GetResourceRequests(t *testing.T) {
 					{Name: "req-backtrack", ResourceClaimTemplateName: new("claim-tmpl-backtrack")},
 				}
 			},
-			lookup: defaultLookup,
 			wantErr: field.ErrorList{
 				field.Invalid(
 					field.NewPath("spec", "podSets").Index(0).Child("template", "spec", "resourceClaims").Index(0).Child("devices", "requests").Index(2).Child("exactly", "selectors"),
@@ -1536,8 +1407,7 @@ func Test_GetResourceRequests(t *testing.T) {
 				),
 			},
 		},
-		{
-			name: "Multi-request CEL selectors return the DeviceClass error of a request that only the search reaches",
+		"Multi-request CEL selectors return the DeviceClass error of a request that only the search reaches": {
 			extraObjects: []runtime.Object{
 				// The first pass stops at only-a, so the search is the first to compile the
 				// selector of test-deviceclass-2.
@@ -1564,7 +1434,6 @@ func Test_GetResourceRequests(t *testing.T) {
 					{Name: "req-backtrack", ResourceClaimTemplateName: new("claim-tmpl-backtrack")},
 				}
 			},
-			lookup: defaultLookup,
 			wantErr: field.ErrorList{
 				field.Invalid(
 					field.NewPath("spec", "podSets").Index(0).Child("template", "spec", "resourceClaims").Index(0).Child("devices", "requests").Index(2).Index(0).Child("cel", "expression"),
@@ -1576,8 +1445,7 @@ func Test_GetResourceRequests(t *testing.T) {
 				),
 			},
 		},
-		{
-			name: "Multi-request CEL selectors report the shortage without spending the search on a firstAvailable alternative that matches too few devices",
+		"Multi-request CEL selectors report the shortage without spending the search on a firstAvailable alternative that matches too few devices": {
 			extraObjects: []runtime.Object{
 				// "main" matches 17 of the 18 devices it needs, and "spare" has 18 only with
 				// dev-first, which only-first needs. A search that still counted the devices
@@ -1606,7 +1474,6 @@ func Test_GetResourceRequests(t *testing.T) {
 					{Name: "req-backtrack", ResourceClaimTemplateName: new("claim-tmpl-backtrack")},
 				}
 			},
-			lookup:       defaultLookup,
 			featureGates: map[featuregate.Feature]bool{features.KueueDRAIntegrationPrioritizedList: true},
 			wantErr: field.ErrorList{
 				field.InternalError(
@@ -1615,8 +1482,7 @@ func Test_GetResourceRequests(t *testing.T) {
 				),
 			},
 		},
-		{
-			name: "Multi-request CEL selectors find devices among 40,000 and reach the next request before the search runs out of steps",
+		"Multi-request CEL selectors find devices among 40,000 and reach the next request before the search runs out of steps": {
 			extraObjects: []runtime.Object{
 				// Counting all 40,000 devices for each device that the search picks would
 				// run out of steps before j-or-k tries dev-k, and let the claim through.
@@ -1650,7 +1516,6 @@ func Test_GetResourceRequests(t *testing.T) {
 					{Name: "req-backtrack", ResourceClaimTemplateName: new("claim-tmpl-backtrack")},
 				}
 			},
-			lookup: defaultLookup,
 			wantErr: field.ErrorList{
 				field.Invalid(
 					field.NewPath("spec", "podSets").Index(0).Child("template", "spec", "resourceClaims").Index(0).Child("devices", "requests").Index(3).Index(0).Child("cel", "expression"),
@@ -1662,8 +1527,7 @@ func Test_GetResourceRequests(t *testing.T) {
 				),
 			},
 		},
-		{
-			name: "Multi-request CEL selectors let the claim through when the search runs out of steps before it finds devices",
+		"Multi-request CEL selectors let the claim through when the search runs out of steps before it finds devices": {
 			extraObjects: []runtime.Object{
 				// r-0 can take dev-10, but the search runs out of steps before it tries dev-10 for r-0.
 				utiltesting.MakeResourceClaimTemplate("claim-tmpl-backtrack", "ns1").
@@ -1703,13 +1567,11 @@ func Test_GetResourceRequests(t *testing.T) {
 					{Name: "req-backtrack", ResourceClaimTemplateName: new("claim-tmpl-backtrack")},
 				}
 			},
-			lookup: defaultLookup,
 			want: map[kueue.PodSetReference]corev1.ResourceList{
 				"main": {"res-1": resource.MustParse("11")},
 			},
 		},
-		{
-			name: "Invalid CEL selector returns error",
+		"Invalid CEL selector returns error": {
 			extraObjects: []runtime.Object{
 				utiltesting.MakeResourceClaimTemplate("claim-tmpl-badcel", "ns1").
 					DeviceRequest("req", "test-deviceclass-1", 1).
@@ -1722,7 +1584,6 @@ func Test_GetResourceRequests(t *testing.T) {
 					{Name: "req-badcel", ResourceClaimTemplateName: new("claim-tmpl-badcel")},
 				}
 			},
-			lookup: defaultLookup,
 			wantErr: field.ErrorList{
 				field.Invalid(
 					field.NewPath("spec", "podSets").Index(0).Child("template", "spec", "resourceClaims").Index(0).Child("devices", "requests").Index(0).Child("exactly", "selectors"),
@@ -1731,8 +1592,7 @@ func Test_GetResourceRequests(t *testing.T) {
 				),
 			},
 		},
-		{
-			name: "CEL selectors with unsatisfiable expression succeeds when skipDeviceCheck is true",
+		"CEL selectors with unsatisfiable expression succeeds when skipDeviceCheck is true": {
 			extraObjects: []runtime.Object{
 				utiltesting.MakeResourceClaimTemplate("claim-tmpl-unsat-skip", "ns1").
 					DeviceRequest("req", "test-deviceclass-1", 2).
@@ -1744,14 +1604,12 @@ func Test_GetResourceRequests(t *testing.T) {
 					{Name: "req-unsat-skip", ResourceClaimTemplateName: new("claim-tmpl-unsat-skip")},
 				}
 			},
-			lookup:          defaultLookup,
 			skipDeviceCheck: true,
 			want: map[kueue.PodSetReference]corev1.ResourceList{
 				"main": {"res-1": resource.MustParse("2")},
 			},
 		},
-		{
-			name: "Invalid CEL selector still returns error when skipDeviceCheck is true",
+		"Invalid CEL selector still returns error when skipDeviceCheck is true": {
 			extraObjects: []runtime.Object{
 				utiltesting.MakeResourceClaimTemplate("claim-tmpl-badcel-skip", "ns1").
 					DeviceRequest("req", "test-deviceclass-1", 1).
@@ -1763,7 +1621,6 @@ func Test_GetResourceRequests(t *testing.T) {
 					{Name: "req-badcel-skip", ResourceClaimTemplateName: new("claim-tmpl-badcel-skip")},
 				}
 			},
-			lookup:          defaultLookup,
 			skipDeviceCheck: true,
 			wantErr: field.ErrorList{
 				field.Invalid(
@@ -1773,8 +1630,7 @@ func Test_GetResourceRequests(t *testing.T) {
 				),
 			},
 		},
-		{
-			name: "CEL selectors on a firstAvailable request with no alternative matching enough devices succeeds when skipDeviceCheck is true",
+		"CEL selectors on a firstAvailable request with no alternative matching enough devices succeeds when skipDeviceCheck is true": {
 			extraObjects: []runtime.Object{
 				utiltesting.MakeResourceClaimTemplate("claim-tmpl-fa-short-skip", "ns1").
 					DeviceRequests(testingdra.MakeFirstAvailableRequest("r",
@@ -1794,15 +1650,13 @@ func Test_GetResourceRequests(t *testing.T) {
 					{Name: "req-fa-short-skip", ResourceClaimTemplateName: new("claim-tmpl-fa-short-skip")},
 				}
 			},
-			lookup:          defaultLookup,
 			featureGates:    map[featuregate.Feature]bool{features.KueueDRAIntegrationPrioritizedList: true},
 			skipDeviceCheck: true,
 			want: map[kueue.PodSetReference]corev1.ResourceList{
 				"main": {"res-1": resource.MustParse("3")},
 			},
 		},
-		{
-			name: "Device constraints are pass-through and counted correctly",
+		"Device constraints are pass-through and counted correctly": {
 			extraObjects: []runtime.Object{
 				utiltesting.MakeResourceClaimTemplate("claim-tmpl-constraints", "ns1").
 					DeviceRequest("gpu-1", "test-deviceclass-1", 1).
@@ -1816,13 +1670,11 @@ func Test_GetResourceRequests(t *testing.T) {
 					{Name: "req-constraints", ResourceClaimTemplateName: new("claim-tmpl-constraints")},
 				}
 			},
-			lookup: defaultLookup,
 			want: map[kueue.PodSetReference]corev1.ResourceList{
 				"main": {"res-1": resource.MustParse("2")},
 			},
 		},
-		{
-			name: "FirstAvailable returns error",
+		"FirstAvailable returns error": {
 			extraObjects: []runtime.Object{
 				utiltesting.MakeResourceClaimTemplate("claim-tmpl-first", "ns1").
 					FirstAvailableRequest("req", "test-deviceclass-1").
@@ -1833,14 +1685,12 @@ func Test_GetResourceRequests(t *testing.T) {
 					{Name: "req-first", ResourceClaimTemplateName: new("claim-tmpl-first")},
 				}
 			},
-			lookup:       defaultLookup,
 			featureGates: map[featuregate.Feature]bool{features.KueueDRAIntegrationPrioritizedList: false},
 			wantErr: field.ErrorList{
 				field.Invalid(field.NewPath("spec", "podSets").Index(0).Child("template", "spec", "resourceClaims").Index(0).Child("devices", "requests").Index(0), "", ""),
 			},
 		},
-		{
-			name: "Exactly and FirstAvailable are nil returns error",
+		"Exactly and FirstAvailable are nil returns error": {
 			extraObjects: []runtime.Object{
 				&resourcev1.ResourceClaimTemplate{
 					Name: "claim-tmpl-empty", Namespace: "ns1",
@@ -1860,13 +1710,11 @@ func Test_GetResourceRequests(t *testing.T) {
 					{Name: "req-empty", ResourceClaimTemplateName: new("claim-tmpl-empty")},
 				}
 			},
-			lookup: defaultLookup,
 			wantErr: field.ErrorList{
 				field.Invalid(field.NewPath("spec", "podSets").Index(0).Child("template", "spec", "resourceClaims").Index(0).Child("devices", "requests").Index(0), "", ""),
 			},
 		},
-		{
-			name: "AdminAccess request with AllocationMode All returns the CEL evaluation error before its first matching device",
+		"AdminAccess request with AllocationMode All returns the CEL evaluation error before its first matching device": {
 			extraObjects: []runtime.Object{
 				utiltesting.MakeResourceClaimTemplate("claim-tmpl-admin-all", "ns1").
 					DeviceRequest("admin-all", "test-deviceclass-1", 0).
@@ -1888,7 +1736,6 @@ func Test_GetResourceRequests(t *testing.T) {
 					{Name: "req-admin-all", ResourceClaimTemplateName: new("claim-tmpl-admin-all")},
 				}
 			},
-			lookup: defaultLookup,
 			wantErr: field.ErrorList{
 				field.Invalid(
 					field.NewPath("spec", "podSets").Index(0).Child("template", "spec", "resourceClaims").Index(0).Child("devices", "requests").Index(0).Child("exactly", "selectors"),
@@ -1896,8 +1743,7 @@ func Test_GetResourceRequests(t *testing.T) {
 				),
 			},
 		},
-		{
-			name: "AdminAccess request with AllocationMode All needs at least one matching device",
+		"AdminAccess request with AllocationMode All needs at least one matching device": {
 			extraObjects: []runtime.Object{
 				utiltesting.MakeResourceClaimTemplate("claim-tmpl-admin-all", "ns1").
 					DeviceRequest("admin-all", "test-deviceclass-1", 0).
@@ -1917,7 +1763,6 @@ func Test_GetResourceRequests(t *testing.T) {
 					{Name: "req-admin-all", ResourceClaimTemplateName: new("claim-tmpl-admin-all")},
 				}
 			},
-			lookup: defaultLookup,
 			wantErr: field.ErrorList{
 				field.InternalError(
 					field.NewPath("spec", "podSets").Index(0).Child("template", "spec", "resourceClaims").Index(0).Child("devices", "requests").Index(0).Child("exactly", "selectors"),
@@ -1925,8 +1770,7 @@ func Test_GetResourceRequests(t *testing.T) {
 				),
 			},
 		},
-		{
-			name: "AdminAccess request with AllocationMode All keeps its first matching device from a later request",
+		"AdminAccess request with AllocationMode All keeps its first matching device from a later request": {
 			extraObjects: []runtime.Object{
 				// admin-all holds dev-a, so only-a cannot take it.
 				utiltesting.MakeResourceClaimTemplate("claim-tmpl-admin-all", "ns1").
@@ -1951,7 +1795,6 @@ func Test_GetResourceRequests(t *testing.T) {
 					{Name: "req-admin-all", ResourceClaimTemplateName: new("claim-tmpl-admin-all")},
 				}
 			},
-			lookup: defaultLookup,
 			wantErr: field.ErrorList{
 				field.InternalError(
 					field.NewPath("spec", "podSets").Index(0).Child("template", "spec", "resourceClaims").Index(0).Child("devices", "requests").Index(1).Child("exactly", "selectors"),
@@ -1959,8 +1802,7 @@ func Test_GetResourceRequests(t *testing.T) {
 				),
 			},
 		},
-		{
-			name: "AdminAccess request with AllocationMode All keeps the shortage when a later request needs one of its devices",
+		"AdminAccess request with AllocationMode All keeps the shortage when a later request needs one of its devices": {
 			extraObjects: []runtime.Object{
 				// kube-scheduler gives admin-all both dev-c and dev-d, so only-d cannot fit.
 				utiltesting.MakeResourceClaimTemplate("claim-tmpl-admin-all", "ns1").
@@ -1993,7 +1835,6 @@ func Test_GetResourceRequests(t *testing.T) {
 					{Name: "req-admin-all", ResourceClaimTemplateName: new("claim-tmpl-admin-all")},
 				}
 			},
-			lookup: defaultLookup,
 			wantErr: field.ErrorList{
 				field.InternalError(
 					field.NewPath("spec", "podSets").Index(0).Child("template", "spec", "resourceClaims").Index(0).Child("devices", "requests").Index(1).Child("exactly", "selectors"),
@@ -2001,8 +1842,7 @@ func Test_GetResourceRequests(t *testing.T) {
 				),
 			},
 		},
-		{
-			name: "AdminAccess request with AllocationMode All keeps the shortage when an earlier request needs one of its devices",
+		"AdminAccess request with AllocationMode All keeps the shortage when an earlier request needs one of its devices": {
 			extraObjects: []runtime.Object{
 				// kube-scheduler cannot give admin-all dev-b once a-or-b holds it, and
 				// only-a needs dev-a.
@@ -2032,7 +1872,6 @@ func Test_GetResourceRequests(t *testing.T) {
 					{Name: "req-admin-all", ResourceClaimTemplateName: new("claim-tmpl-admin-all")},
 				}
 			},
-			lookup: defaultLookup,
 			wantErr: field.ErrorList{
 				field.InternalError(
 					field.NewPath("spec", "podSets").Index(0).Child("template", "spec", "resourceClaims").Index(0).Child("devices", "requests").Index(1).Child("exactly", "selectors"),
@@ -2040,8 +1879,7 @@ func Test_GetResourceRequests(t *testing.T) {
 				),
 			},
 		},
-		{
-			name: "AdminAccess request with AllocationMode All keeps the shortage when it matches no device",
+		"AdminAccess request with AllocationMode All keeps the shortage when it matches no device": {
 			extraObjects: []runtime.Object{
 				// kube-scheduler needs at least one device for admin-all.
 				utiltesting.MakeResourceClaimTemplate("claim-tmpl-admin-all", "ns1").
@@ -2068,7 +1906,6 @@ func Test_GetResourceRequests(t *testing.T) {
 					{Name: "req-admin-all", ResourceClaimTemplateName: new("claim-tmpl-admin-all")},
 				}
 			},
-			lookup: defaultLookup,
 			wantErr: field.ErrorList{
 				field.InternalError(
 					field.NewPath("spec", "podSets").Index(0).Child("template", "spec", "resourceClaims").Index(0).Child("devices", "requests").Index(1).Child("exactly", "selectors"),
@@ -2076,8 +1913,7 @@ func Test_GetResourceRequests(t *testing.T) {
 				),
 			},
 		},
-		{
-			name: "AdminAccess request with AllocationMode All lets the search fit the other requests around its devices",
+		"AdminAccess request with AllocationMode All lets the search fit the other requests around its devices": {
 			extraObjects: []runtime.Object{
 				// The search gives back dev-c when only-a cannot fit, and kube-scheduler gives
 				// the requests dev-b, dev-c and dev-a.
@@ -2107,13 +1943,11 @@ func Test_GetResourceRequests(t *testing.T) {
 					{Name: "req-admin-all", ResourceClaimTemplateName: new("claim-tmpl-admin-all")},
 				}
 			},
-			lookup: defaultLookup,
 			want: map[kueue.PodSetReference]corev1.ResourceList{
 				"main": {"res-1": resource.MustParse("2")},
 			},
 		},
-		{
-			name: "AdminAccess request is skipped with zero quota",
+		"AdminAccess request is skipped with zero quota": {
 			extraObjects: []runtime.Object{
 				utiltesting.MakeResourceClaimTemplate("claim-tmpl-admin", "ns1").
 					DeviceRequest("req", "test-deviceclass-1", 1).
@@ -2126,10 +1960,8 @@ func Test_GetResourceRequests(t *testing.T) {
 					{Name: "req-admin", ResourceClaimTemplateName: new("claim-tmpl-admin")},
 				}
 			},
-			lookup: defaultLookup,
 		},
-		{
-			name: "Mixed AdminAccess and normal requests counts only normal",
+		"Mixed AdminAccess and normal requests counts only normal": {
 			extraObjects: []runtime.Object{
 				utiltesting.MakeResourceClaimTemplate("claim-tmpl-mixed", "ns1").
 					DeviceRequest("normal-req", "test-deviceclass-1", 2).
@@ -2143,13 +1975,11 @@ func Test_GetResourceRequests(t *testing.T) {
 					{Name: "req-mixed", ResourceClaimTemplateName: new("claim-tmpl-mixed")},
 				}
 			},
-			lookup: defaultLookup,
 			want: map[kueue.PodSetReference]corev1.ResourceList{
 				"main": {"res-1": resource.MustParse("2")},
 			},
 		},
-		{
-			name: "CEL selectors with nonexistent DeviceClass returns error",
+		"CEL selectors with nonexistent DeviceClass returns error": {
 			extraObjects: []runtime.Object{
 				utiltesting.MakeResourceClaimTemplate("claim-tmpl-noclass", "ns1").
 					DeviceRequest("req", "nonexistent-class", 1).
@@ -2165,8 +1995,18 @@ func Test_GetResourceRequests(t *testing.T) {
 					{Name: "req-noclass", ResourceClaimTemplateName: new("claim-tmpl-noclass")},
 				}
 			},
-			lookup: func(dc corev1.ResourceName) (corev1.ResourceName, bool) {
-				return "res-1", true
+			wantErr: field.ErrorList{
+				field.NotFound(
+					field.NewPath("spec", "podSets").Index(0).Child("template", "spec", "resourceClaims").Index(0).Child("devices", "requests").Index(0).Child("exactly", "deviceClassName"),
+					"",
+				),
+			},
+		},
+		"A request on a nonexistent DeviceClass returns error": {
+			modifyWL: func(w *kueue.Workload) {
+				w.Spec.PodSets[0].Template.Spec.ResourceClaims = []corev1.PodResourceClaim{
+					{Name: "req-1", ResourceClaimTemplateName: new("claim-tmpl-1")},
+				}
 			},
 			wantErr: field.ErrorList{
 				field.NotFound(
@@ -2175,36 +2015,18 @@ func Test_GetResourceRequests(t *testing.T) {
 				),
 			},
 		},
-		{
-			name: "A request on a nonexistent DeviceClass returns error",
+		"A request on a nonexistent DeviceClass is charged when skipDeviceCheck is true": {
 			modifyWL: func(w *kueue.Workload) {
 				w.Spec.PodSets[0].Template.Spec.ResourceClaims = []corev1.PodResourceClaim{
 					{Name: "req-1", ResourceClaimTemplateName: new("claim-tmpl-1")},
 				}
 			},
-			lookup: defaultLookup,
-			wantErr: field.ErrorList{
-				field.NotFound(
-					field.NewPath("spec", "podSets").Index(0).Child("template", "spec", "resourceClaims").Index(0).Child("devices", "requests").Index(0).Child("exactly", "deviceClassName"),
-					"",
-				),
-			},
-		},
-		{
-			name: "A request on a nonexistent DeviceClass is charged when skipDeviceCheck is true",
-			modifyWL: func(w *kueue.Workload) {
-				w.Spec.PodSets[0].Template.Spec.ResourceClaims = []corev1.PodResourceClaim{
-					{Name: "req-1", ResourceClaimTemplateName: new("claim-tmpl-1")},
-				}
-			},
-			lookup:          defaultLookup,
 			skipDeviceCheck: true,
 			want: map[kueue.PodSetReference]corev1.ResourceList{
 				"main": {"res-1": resource.MustParse("2")},
 			},
 		},
-		{
-			name: "A prioritized list with a nonexistent fallback DeviceClass returns error",
+		"A prioritized list with a nonexistent fallback DeviceClass returns error": {
 			extraObjects: []runtime.Object{
 				utiltesting.MakeResourceClaimTemplate("claim-tmpl-fa-noclass", "ns1").
 					DeviceRequests(testingdra.MakeFirstAvailableRequest("r",
@@ -2219,7 +2041,6 @@ func Test_GetResourceRequests(t *testing.T) {
 					{Name: "req-fa", ResourceClaimTemplateName: new("claim-tmpl-fa-noclass")},
 				}
 			},
-			lookup:       defaultLookup,
 			featureGates: map[featuregate.Feature]bool{features.KueueDRAIntegrationPrioritizedList: true},
 			wantErr: field.ErrorList{
 				field.NotFound(
@@ -2236,8 +2057,7 @@ func Test_GetResourceRequests(t *testing.T) {
 				),
 			},
 		},
-		{
-			name: "CEL selectors with empty DeviceClassName succeeds",
+		"CEL selectors with empty DeviceClassName succeeds": {
 			extraObjects: []runtime.Object{
 				utiltesting.MakeResourceClaimTemplate("claim-tmpl-nodc", "ns1").
 					DeviceRequest("req", "", 1).
@@ -2253,12 +2073,8 @@ func Test_GetResourceRequests(t *testing.T) {
 					{Name: "req-nodc", ResourceClaimTemplateName: new("claim-tmpl-nodc")},
 				}
 			},
-			lookup: func(dc corev1.ResourceName) (corev1.ResourceName, bool) {
-				return "res-1", true
-			},
 		},
-		{
-			name: "Device config is pass-through and counted correctly",
+		"Device config is pass-through and counted correctly": {
 			extraObjects: []runtime.Object{
 				utiltesting.MakeResourceClaimTemplate("claim-tmpl-config", "ns1").
 					DeviceRequest("req", "test-deviceclass-1", 1).
@@ -2271,13 +2087,11 @@ func Test_GetResourceRequests(t *testing.T) {
 					{Name: "req-config", ResourceClaimTemplateName: new("claim-tmpl-config")},
 				}
 			},
-			lookup: defaultLookup,
 			want: map[kueue.PodSetReference]corev1.ResourceList{
 				"main": {"res-1": resource.MustParse("1")},
 			},
 		},
-		{
-			name: "AllocationMode All on an excluded DeviceClass is not charged",
+		"AllocationMode All on an excluded DeviceClass is not charged": {
 			extraObjects: []runtime.Object{
 				utiltesting.MakeResourceClaimTemplate("claim-tmpl-nic", "ns1").
 					DeviceRequest("nic", "nic.example.com", 0).
@@ -2292,12 +2106,10 @@ func Test_GetResourceRequests(t *testing.T) {
 					{Name: "req-nic", ResourceClaimTemplateName: new("claim-tmpl-nic")},
 				}
 			},
-			lookup:   defaultLookup,
 			excluded: []corev1.ResourceName{"nic.example.com"},
 			want:     map[kueue.PodSetReference]corev1.ResourceList{"main": {"res-1": resource.MustParse("2")}},
 		},
-		{
-			name: "ExactCount on an unmapped excluded DeviceClass is not charged",
+		"ExactCount on an unmapped excluded DeviceClass is not charged": {
 			extraObjects: []runtime.Object{
 				utiltesting.MakeResourceClaimTemplate("claim-tmpl-channel", "ns1").
 					DeviceRequest("channel", "channel.example.com", 1).
@@ -2309,11 +2121,9 @@ func Test_GetResourceRequests(t *testing.T) {
 					{Name: "req-channel", ResourceClaimTemplateName: new("claim-tmpl-channel")},
 				}
 			},
-			lookup:   defaultLookup,
 			excluded: []corev1.ResourceName{"channel.example.com"},
 		},
-		{
-			name: "Excluded DeviceClass that does not exist returns error",
+		"Excluded DeviceClass that does not exist returns error": {
 			extraObjects: []runtime.Object{
 				utiltesting.MakeResourceClaimTemplate("claim-tmpl-channel", "ns1").
 					DeviceRequest("channel", "channel.example.com", 1).
@@ -2324,7 +2134,6 @@ func Test_GetResourceRequests(t *testing.T) {
 					{Name: "req-channel", ResourceClaimTemplateName: new("claim-tmpl-channel")},
 				}
 			},
-			lookup:   defaultLookup,
 			excluded: []corev1.ResourceName{"channel.example.com"},
 			wantErr: field.ErrorList{
 				field.NotFound(
@@ -2333,8 +2142,7 @@ func Test_GetResourceRequests(t *testing.T) {
 				),
 			},
 		},
-		{
-			name: "Excluded DeviceClass is rejected as unmapped with the KueueDRAExcludeDeviceClasses gate off",
+		"Excluded DeviceClass is rejected as unmapped with the KueueDRAExcludeDeviceClasses gate off": {
 			extraObjects: []runtime.Object{
 				utiltesting.MakeResourceClaimTemplate("claim-tmpl-channel", "ns1").
 					DeviceRequest("channel", "channel.example.com", 1).
@@ -2346,15 +2154,13 @@ func Test_GetResourceRequests(t *testing.T) {
 					{Name: "req-channel", ResourceClaimTemplateName: new("claim-tmpl-channel")},
 				}
 			},
-			lookup:       defaultLookup,
 			excluded:     []corev1.ResourceName{"channel.example.com"},
 			featureGates: map[featuregate.Feature]bool{features.KueueDRAExcludeDeviceClasses: false},
 			wantErr: field.ErrorList{
 				field.NotFound(field.NewPath("spec", "podSets").Index(0).Child("template", "spec", "resourceClaims").Index(0).Child("resourceClaimTemplateName"), ""),
 			},
 		},
-		{
-			name: "Unmapped DeviceClass missing from the exclude list returns error",
+		"Unmapped DeviceClass missing from the exclude list returns error": {
 			extraObjects: []runtime.Object{
 				utiltesting.MakeResourceClaimTemplate("claim-tmpl-channel", "ns1").
 					DeviceRequest("channel", "channel.example.com", 1).
@@ -2366,14 +2172,12 @@ func Test_GetResourceRequests(t *testing.T) {
 					{Name: "req-channel", ResourceClaimTemplateName: new("claim-tmpl-channel")},
 				}
 			},
-			lookup:   defaultLookup,
 			excluded: []corev1.ResourceName{"nic.example.com"},
 			wantErr: field.ErrorList{
 				field.NotFound(field.NewPath("spec", "podSets").Index(0).Child("template", "spec", "resourceClaims").Index(0).Child("resourceClaimTemplateName"), ""),
 			},
 		},
-		{
-			name: "CEL selector on an excluded DeviceClass skips the ResourceSlice check",
+		"CEL selector on an excluded DeviceClass skips the ResourceSlice check": {
 			extraObjects: []runtime.Object{
 				utiltesting.MakeResourceClaimTemplate("claim-tmpl-nic-cel", "ns1").
 					DeviceRequest("nic", "nic.example.com", 2).
@@ -2388,12 +2192,10 @@ func Test_GetResourceRequests(t *testing.T) {
 					{Name: "req-nic", ResourceClaimTemplateName: new("claim-tmpl-nic-cel")},
 				}
 			},
-			lookup:   defaultLookup,
 			excluded: []corev1.ResourceName{"nic.example.com"},
 			want:     map[kueue.PodSetReference]corev1.ResourceList{"main": {"res-1": resource.MustParse("2")}},
 		},
-		{
-			name: "Invalid CEL selector on an excluded DeviceClass returns error",
+		"Invalid CEL selector on an excluded DeviceClass returns error": {
 			extraObjects: []runtime.Object{
 				utiltesting.MakeResourceClaimTemplate("claim-tmpl-nic-badcel", "ns1").
 					DeviceRequest("nic", "nic.example.com", 1).
@@ -2406,7 +2208,6 @@ func Test_GetResourceRequests(t *testing.T) {
 					{Name: "req-nic", ResourceClaimTemplateName: new("claim-tmpl-nic-badcel")},
 				}
 			},
-			lookup:   defaultLookup,
 			excluded: []corev1.ResourceName{"nic.example.com"},
 			wantErr: field.ErrorList{
 				field.Invalid(
@@ -2416,8 +2217,7 @@ func Test_GetResourceRequests(t *testing.T) {
 				),
 			},
 		},
-		{
-			name: "firstAvailable whose alternatives are all excluded is not charged with the prioritized-list gate off",
+		"firstAvailable whose alternatives are all excluded is not charged with the prioritized-list gate off": {
 			extraObjects: []runtime.Object{
 				utiltesting.MakeResourceClaimTemplate("claim-tmpl-nic-fa", "ns1").
 					DeviceRequests(testingdra.MakeFirstAvailableRequest("nic",
@@ -2435,13 +2235,11 @@ func Test_GetResourceRequests(t *testing.T) {
 					{Name: "req-nic", ResourceClaimTemplateName: new("claim-tmpl-nic-fa")},
 				}
 			},
-			lookup:       defaultLookup,
 			excluded:     []corev1.ResourceName{"nic-a.example.com", "nic-b.example.com"},
 			featureGates: map[featuregate.Feature]bool{features.KueueDRAIntegrationPrioritizedList: false},
 			want:         map[kueue.PodSetReference]corev1.ResourceList{"main": {"res-1": resource.MustParse("2")}},
 		},
-		{
-			name: "firstAvailable whose alternatives are all excluded still compiles their CEL selectors",
+		"firstAvailable whose alternatives are all excluded still compiles their CEL selectors": {
 			extraObjects: []runtime.Object{
 				utiltesting.MakeResourceClaimTemplate("claim-tmpl-nic-fa-badcel", "ns1").
 					DeviceRequests(testingdra.MakeFirstAvailableRequest("nic",
@@ -2455,7 +2253,6 @@ func Test_GetResourceRequests(t *testing.T) {
 					{Name: "req-nic", ResourceClaimTemplateName: new("claim-tmpl-nic-fa-badcel")},
 				}
 			},
-			lookup:   defaultLookup,
 			excluded: []corev1.ResourceName{"nic-a.example.com"},
 			wantErr: field.ErrorList{
 				field.Invalid(
@@ -2473,8 +2270,7 @@ func Test_GetResourceRequests(t *testing.T) {
 				),
 			},
 		},
-		{
-			name: "firstAvailable mixing an excluded and a mapped DeviceClass returns error",
+		"firstAvailable mixing an excluded and a mapped DeviceClass returns error": {
 			extraObjects: []runtime.Object{
 				utiltesting.MakeResourceClaimTemplate("claim-tmpl-mixed-fa", "ns1").
 					DeviceRequests(testingdra.MakeFirstAvailableRequest("gpu",
@@ -2490,7 +2286,6 @@ func Test_GetResourceRequests(t *testing.T) {
 					{Name: "req-mixed", ResourceClaimTemplateName: new("claim-tmpl-mixed-fa")},
 				}
 			},
-			lookup:       defaultLookup,
 			excluded:     []corev1.ResourceName{"nic-a.example.com"},
 			featureGates: map[featuregate.Feature]bool{features.KueueDRAIntegrationPrioritizedList: true},
 			wantErr: field.ErrorList{
@@ -2508,8 +2303,7 @@ func Test_GetResourceRequests(t *testing.T) {
 				),
 			},
 		},
-		{
-			name: "Excluded request does not hide a mapped request in the same ResourceClaimTemplate",
+		"Excluded request does not hide a mapped request in the same ResourceClaimTemplate": {
 			extraObjects: []runtime.Object{
 				utiltesting.MakeResourceClaimTemplate("claim-tmpl-nic-gpu", "ns1").
 					DeviceRequest("nic", "nic.example.com", 0).
@@ -2529,12 +2323,10 @@ func Test_GetResourceRequests(t *testing.T) {
 					{Name: "req-nic-gpu", ResourceClaimTemplateName: new("claim-tmpl-nic-gpu")},
 				}
 			},
-			lookup:   defaultLookup,
 			excluded: []corev1.ResourceName{"nic.example.com"},
 			want:     map[kueue.PodSetReference]corev1.ResourceList{"main": {"res-1": resource.MustParse("1")}},
 		},
-		{
-			name: "Excluded request does not skip the ResourceSlice check of a mapped request in the same ResourceClaimTemplate",
+		"Excluded request does not skip the ResourceSlice check of a mapped request in the same ResourceClaimTemplate": {
 			extraObjects: []runtime.Object{
 				utiltesting.MakeResourceClaimTemplate("claim-tmpl-nic-gpu", "ns1").
 					DeviceRequest("nic", "nic.example.com", 0).
@@ -2550,7 +2342,6 @@ func Test_GetResourceRequests(t *testing.T) {
 					{Name: "req-nic-gpu", ResourceClaimTemplateName: new("claim-tmpl-nic-gpu")},
 				}
 			},
-			lookup:   defaultLookup,
 			excluded: []corev1.ResourceName{"nic.example.com"},
 			wantErr: field.ErrorList{
 				field.InternalError(
@@ -2559,8 +2350,7 @@ func Test_GetResourceRequests(t *testing.T) {
 				),
 			},
 		},
-		{
-			name: "firstAvailable whose alternatives are all excluded is not charged with the prioritized-list gate on",
+		"firstAvailable whose alternatives are all excluded is not charged with the prioritized-list gate on": {
 			extraObjects: []runtime.Object{
 				utiltesting.MakeResourceClaimTemplate("claim-tmpl-nic-fa", "ns1").
 					DeviceRequests(testingdra.MakeFirstAvailableRequest("nic",
@@ -2578,13 +2368,11 @@ func Test_GetResourceRequests(t *testing.T) {
 					{Name: "req-nic", ResourceClaimTemplateName: new("claim-tmpl-nic-fa")},
 				}
 			},
-			lookup:       defaultLookup,
 			excluded:     []corev1.ResourceName{"nic-a.example.com", "nic-b.example.com"},
 			featureGates: map[featuregate.Feature]bool{features.KueueDRAIntegrationPrioritizedList: true},
 			want:         map[kueue.PodSetReference]corev1.ResourceList{"main": {"res-1": resource.MustParse("2")}},
 		},
-		{
-			name: "firstAvailable whose alternatives are all excluded skips the CEL device check",
+		"firstAvailable whose alternatives are all excluded skips the CEL device check": {
 			extraObjects: []runtime.Object{
 				utiltesting.MakeResourceClaimTemplate("claim-tmpl-nic-fa-cel", "ns1").
 					DeviceRequests(testingdra.MakeFirstAvailableRequest("nic",
@@ -2607,43 +2395,34 @@ func Test_GetResourceRequests(t *testing.T) {
 					{Name: "req-nic", ResourceClaimTemplateName: new("claim-tmpl-nic-fa-cel")},
 				}
 			},
-			lookup:       defaultLookup,
 			excluded:     []corev1.ResourceName{"nic-a.example.com", "nic-b.example.com"},
 			featureGates: map[featuregate.Feature]bool{features.KueueDRAIntegrationPrioritizedList: true},
 			want:         map[kueue.PodSetReference]corev1.ResourceList{"main": {"res-1": resource.MustParse("2")}},
 		},
 	}
 
-	for _, tc := range tests {
-		t.Run(tc.name, func(t *testing.T) {
+	for name, tc := range tests {
+		t.Run(name, func(t *testing.T) {
 			features.SetFeatureGateDuringTest(t, features.KueueDRAExcludeDeviceClasses, true)
 			for fg, on := range tc.featureGates {
 				features.SetFeatureGateDuringTest(t, fg, on)
 			}
-			var testMapper *ResourceMapper
-			if tc.lookup != nil {
-				mappings := []configapi.DeviceClassMapping{
-					{
-						Name:             corev1.ResourceName("res-1"),
-						DeviceClassNames: []corev1.ResourceName{"test-deviceclass-1", "gpu-class"},
-					},
-					{
-						Name:             corev1.ResourceName("res-2"),
-						DeviceClassNames: []corev1.ResourceName{"test-deviceclass-2"},
-					},
-				}
-				if tc.name == "Unmapped DeviceClass returns error" {
-					mappings = []configapi.DeviceClassMapping{}
-				}
-				if tc.mappings != nil {
-					mappings = tc.mappings
-				}
-				mapper := NewResourceMapper()
-				err := mapper.PopulateFromConfiguration(mappings)
-				if err != nil {
-					t.Fatalf("Failed to initialize DRA mapper: %v", err)
-				}
-				testMapper = mapper
+			mappings := []configapi.DeviceClassMapping{
+				{
+					Name:             corev1.ResourceName("res-1"),
+					DeviceClassNames: []corev1.ResourceName{"test-deviceclass-1", "gpu-class"},
+				},
+				{
+					Name:             corev1.ResourceName("res-2"),
+					DeviceClassNames: []corev1.ResourceName{"test-deviceclass-2"},
+				},
+			}
+			if tc.mappings != nil {
+				mappings = tc.mappings
+			}
+			testMapper := NewResourceMapper()
+			if err := testMapper.PopulateFromConfiguration(mappings); err != nil {
+				t.Fatalf("Failed to initialize DRA mapper: %v", err)
 			}
 
 			objs := []client.Object{tmpl, claim}
@@ -2664,9 +2443,6 @@ func Test_GetResourceRequests(t *testing.T) {
 			}
 
 			ctx, _ := utiltesting.ContextWithLog(t)
-			if testMapper == nil {
-				testMapper = NewResourceMapper()
-			}
 			testMapper.SetExcludedDeviceClasses(tc.excluded)
 			sliceCache := NewResourceSliceCache(baseClient)
 			got, err := GetResourceRequestsForResourceClaimTemplates(ctx, baseClient, sliceCache, testMapper, wlCopy, tc.skipDeviceCheck)

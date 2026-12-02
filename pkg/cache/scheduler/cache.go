@@ -46,6 +46,7 @@ import (
 	"sigs.k8s.io/kueue/pkg/features"
 	"sigs.k8s.io/kueue/pkg/metrics"
 	"sigs.k8s.io/kueue/pkg/resources"
+	utillogging "sigs.k8s.io/kueue/pkg/util/logging"
 	"sigs.k8s.io/kueue/pkg/util/queue"
 	"sigs.k8s.io/kueue/pkg/util/resourcegroups"
 	"sigs.k8s.io/kueue/pkg/util/roletracker"
@@ -209,7 +210,6 @@ func New(client client.Client, options ...Option) *Cache {
 		hm:                     hierarchy.NewManager(newCohort),
 		resourceFormatter:      resourceFormatter,
 		podTracker:             &podtracker.Tracker{},
-		simulatorFactory:       newDefaultSimulatorFactory(),
 	}
 	for _, option := range options {
 		option(cache)
@@ -548,7 +548,8 @@ func (c *Cache) AddClusterQueue(ctx context.Context, cq *kueue.ClusterQueue) err
 			continue
 		}
 		if _, err := c.addOrUpdateWorkloadWithoutLock(ctx, log, &workloads.Items[i]); err != nil {
-			return fmt.Errorf("adding matching workload %s to ClusterQueue: %w", klog.KObj(&w), err)
+			err = fmt.Errorf("adding matching workload %s to ClusterQueue: %w", klog.KObj(&w), err)
+			return utillogging.ErrorWithValues(err, "workload", klog.KObj(&w))
 		}
 	}
 
@@ -808,6 +809,20 @@ func (c *Cache) DeleteLocalQueue(q *kueue.LocalQueue) {
 	if c.lqMetrics.IsEnabled() {
 		metrics.ClearLocalQueueMetrics(metrics.LocalQueueReference{Name: kueue.LocalQueueName(q.Name), Namespace: q.Namespace})
 	}
+}
+
+// ClusterQueueForLocalQueue returns the name of the ClusterQueue that holds the
+// LocalQueue, and whether it was found. Unlike the queue manager, the cache keeps
+// LocalQueues whose stopPolicy is Hold or HoldAndDrain.
+func (c *Cache) ClusterQueueForLocalQueue(lqKey queue.LocalQueueReference) (kueue.ClusterQueueReference, bool) {
+	c.RLock()
+	defer c.RUnlock()
+	for name, cq := range c.hm.ClusterQueues() {
+		if _, ok := cq.localQueues[lqKey]; ok {
+			return name, true
+		}
+	}
+	return "", false
 }
 
 func (c *Cache) GetCacheLocalQueue(cqName kueue.ClusterQueueReference, lqKey queue.LocalQueueReference) (*LocalQueue, error) {

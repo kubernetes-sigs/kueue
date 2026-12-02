@@ -66,14 +66,13 @@ import (
 	clientutil "sigs.k8s.io/kueue/pkg/util/client"
 	"sigs.k8s.io/kueue/pkg/util/equality"
 	"sigs.k8s.io/kueue/pkg/util/kubeversion"
+	utillogging "sigs.k8s.io/kueue/pkg/util/logging"
 	utilpriority "sigs.k8s.io/kueue/pkg/util/priority"
 	utilqueue "sigs.k8s.io/kueue/pkg/util/queue"
 	"sigs.k8s.io/kueue/pkg/util/roletracker"
 	"sigs.k8s.io/kueue/pkg/util/slices"
 	"sigs.k8s.io/kueue/pkg/util/waitforpodsready"
 	"sigs.k8s.io/kueue/pkg/workload"
-	workloadevict "sigs.k8s.io/kueue/pkg/workload/evict"
-	workloadfinish "sigs.k8s.io/kueue/pkg/workload/finish"
 	workloadpatching "sigs.k8s.io/kueue/pkg/workload/patching"
 	"sigs.k8s.io/kueue/pkg/workloadslicing"
 )
@@ -409,6 +408,8 @@ func (r *JobReconciler) ReconcileGenericJob(ctx context.Context, req ctrl.Reques
 
 	defer func() {
 		err = r.ignoreUnretryableError(log, err)
+		// controller-runtime logs the returned error without the gvk of log.
+		err = utillogging.ErrorWithValues(err, "gvk", job.GVK())
 	}()
 
 	loadResult, err := r.loadJob(ctx, &req.NamespacedName, job)
@@ -682,7 +683,7 @@ func (r *JobReconciler) syncCustomWorkloadActivation(ctx context.Context, job Ge
 }
 
 func (r *JobReconciler) reconcileFinishedWorkload(ctx context.Context, job GenericJob, wl *kueue.Workload) (done bool, result ctrl.Result, err error) {
-	if wl != nil && workloadfinish.IsFinished(wl) {
+	if wl != nil && workload.IsFinished(wl) {
 		if err := r.finalizeJob(ctx, job); err != nil {
 			return true, ctrl.Result{}, err
 		}
@@ -730,12 +731,12 @@ func (r *JobReconciler) reconcileOnHold(ctx context.Context, job GenericJob, wl 
 func (r *JobReconciler) reconcileFinishedJob(ctx context.Context, job GenericJob, wl *kueue.Workload) (done bool, result ctrl.Result, err error) {
 	if message, success, finished := job.Finished(ctx); finished {
 		ctrl.LoggerFrom(ctx).V(3).Info("Job is finished")
-		if wl != nil && !workloadfinish.IsFinished(wl) {
+		if wl != nil && !workload.IsFinished(wl) {
 			reason := kueue.WorkloadFinishedReasonSucceeded
 			if !success {
 				reason = kueue.WorkloadFinishedReasonFailed
 			}
-			err := workloadfinish.Finish(ctx, r.client, wl, reason, message, r.clock)
+			err := workload.Finish(ctx, r.client, wl, reason, message, r.clock)
 			if err != nil && !apierrors.IsNotFound(err) {
 				return true, ctrl.Result{}, err
 			}
@@ -814,6 +815,10 @@ func (r *JobReconciler) reconcileEvicted(ctx context.Context, job GenericJob, wl
 
 func (r *JobReconciler) reconcileSuspendedJob(ctx context.Context, job GenericJob, wl *kueue.Workload) (ctrl.Result, error) {
 	log := ctrl.LoggerFrom(ctx)
+	wl, err := r.admittedSliceReplacedByProbe(ctx, job, wl)
+	if err != nil {
+		return ctrl.Result{}, err
+	}
 	// start the job if the workload has been admitted, and the job is still suspended
 	if workload.IsAdmitted(wl) {
 		log.V(4).Info("Job admitted, unsuspending")
@@ -821,7 +826,7 @@ func (r *JobReconciler) reconcileSuspendedJob(ctx context.Context, job GenericJo
 			if podset.IsPermanent(err) {
 				log.Error(err, "Job cannot start because of a permanent error")
 				// Mark the workload as finished with failure since the is no point to retry.
-				if errUpdateStatus := workloadfinish.Finish(ctx, r.client, wl, FailedToStartFinishedReason, err.Error(), r.clock); errUpdateStatus != nil {
+				if errUpdateStatus := workload.Finish(ctx, r.client, wl, FailedToStartFinishedReason, err.Error(), r.clock); errUpdateStatus != nil {
 					return ctrl.Result{}, fmt.Errorf("finishing Workload %s after permanent start failure: %w", klog.KObj(wl), errUpdateStatus)
 				}
 				return ctrl.Result{}, nil
@@ -841,6 +846,28 @@ func (r *JobReconciler) reconcileSuspendedJob(ctx context.Context, job GenericJo
 
 	log.V(3).Info("Job is suspended and workload not yet admitted by a clusterQueue, nothing to do")
 	return ctrl.Result{}, nil
+}
+
+// admittedSliceReplacedByProbe returns the admitted slice that wl replaces when wl is a pending scale-up probe.
+// Otherwise it returns wl.
+// The job reconciler gets the pending probe while the slice it replaces holds the admission.
+// A suspended job, for example one whose previous slice was preempted, must start on that admitted slice.
+func (r *JobReconciler) admittedSliceReplacedByProbe(ctx context.Context, job GenericJob, wl *kueue.Workload) (*kueue.Workload, error) {
+	key := workloadslicing.ReplacementForKey(wl)
+	if !WorkloadSliceEnabled(job) || key == nil || workload.HasQuotaReservation(wl) {
+		return wl, nil
+	}
+	active, err := workloadslicing.FindLatestActiveWorkload(ctx, r.client, job.Object(), job.GVK())
+	if err != nil {
+		return nil, err
+	}
+	// A slice that is being deleted must not start the job.
+	// The job reconciler does not get that slice while the probe is pending.
+	// The job starts once the scheduler admits the probe and finishes the slice it replaces.
+	if active != nil && workload.Key(active) == *key && workload.IsAdmitted(active) && active.DeletionTimestamp.IsZero() {
+		return active, nil
+	}
+	return wl, nil
 }
 
 func (r *JobReconciler) reconcileNotAdmittedJob(ctx context.Context, job GenericJob, wl *kueue.Workload) (done bool, result ctrl.Result, err error) {
@@ -896,7 +923,7 @@ func (r *JobReconciler) finalizeWorkloads(ctx context.Context, key types.Namespa
 		if jobFound && wl.DeletionTimestamp.IsZero() {
 			continue
 		}
-		if isComposable && !jobFound && wl.DeletionTimestamp.IsZero() && !workloadfinish.IsFinished(wl) {
+		if isComposable && !jobFound && wl.DeletionTimestamp.IsZero() && !workload.IsFinished(wl) {
 			// An empty composable job only means that its member Pods are gone. A
 			// live owner managed by Kueue can still recreate those Pods.
 			hasLiveOwner, err := r.hasLiveManagedOwner(ctx, wl)
@@ -953,7 +980,7 @@ func (r *JobReconciler) clearAdmissionAfterEviction(ctx context.Context, job Gen
 			return false, nil
 		}
 		// The requeued condition status is true only for preemption or node failures.
-		setRequeued := (evCond.Reason == kueue.WorkloadEvictedByPreemption) || (evCond.Reason == kueue.WorkloadEvictedDueToNodeFailures)
+		setRequeued := workload.IsRequeuedOnEviction(evCond.Reason)
 		// A pod-owned Workload dies with its pod; requeuing it would recompute an assignment nothing can consume
 		// (placement drift). A pod that is still suspended (gated) has nothing placed and Stop leaves it in place.
 		// Its Workload must be requeued or both stay stuck.
@@ -970,20 +997,7 @@ func (r *JobReconciler) clearAdmissionAfterEviction(ctx context.Context, job Gen
 			}
 			return false, nil
 		}
-		updated := workload.SetRequeuedCondition(wl, evCond.Reason, evCond.Message, setRequeued)
-		reason := workload.UnadmittedWorkloadReasonWithFallback(
-			kueue.WorkloadQuotaReservedReasonPendingEvaluation,
-			kueue.WorkloadPending, //nolint:staticcheck // SA1019: fallback
-		)
-		if workload.UnsetQuotaReservationWithCondition(
-			wl,
-			reason,
-			evCond.Message,
-			r.clock.Now(),
-		) {
-			updated = true
-		}
-		return updated, nil
+		return workload.ReleaseQuotaAfterEviction(wl, evCond, setRequeued, r.clock.Now()), nil
 	})
 }
 
@@ -999,7 +1013,11 @@ func QueueNameChange(ctx context.Context, c client.Client, job GenericJob, wl *k
 		prevQueueName := wl.Spec.QueueName
 		wl.Spec.QueueName = queueName
 		if err := c.Update(ctx, wl); err != nil {
-			return fmt.Errorf("updating Workload %s queue name: %w", klog.KObj(wl), err)
+			err = fmt.Errorf("updating Workload %s queue name from %q to %q: %w", klog.KObj(wl), prevQueueName, queueName, err)
+			return utillogging.ErrorWithValues(err,
+				"workload", klog.KObj(wl),
+				"previousLocalQueue", klog.KRef(wl.Namespace, string(prevQueueName)),
+				"localQueue", klog.KRef(wl.Namespace, string(queueName)))
 		}
 		ctrl.LoggerFrom(ctx).V(3).Info("Updated Workload queue name",
 			"workload", klog.KObj(wl),
@@ -1017,7 +1035,7 @@ func (r *JobReconciler) updateWorkloadPriorityAndQueueName(ctx context.Context, 
 		// A reserved workload can still change its WorkloadPriorityClass, but
 		// cannot move queues. Do not let an illegal queue change block priority.
 		if !job.IsSuspended() || workload.IsAdmitted(wl) || workload.HasQuotaReservation(wl) ||
-			workloadfinish.IsFinished(wl) || !wl.DeletionTimestamp.IsZero() {
+			workload.IsFinished(wl) || !wl.DeletionTimestamp.IsZero() {
 			return
 		}
 		if jobOnHold, ok := job.(JobWithOnHold); ok && jobOnHold.IsOnHold() {
@@ -1042,9 +1060,9 @@ func (r *JobReconciler) shouldSuspendChildJob(ctx context.Context, childJob Gene
 	_, _, finished := childJob.Finished(ctx)
 	if !finished && !childJob.IsSuspended() {
 		if ancestorNotFinishedWorkload, err := r.getLatestNotFinishedWorkloadForObject(ctx, ancestorJob); err != nil {
-			// Logged before returning to keep ancestorJob as a structured key.
-			ctrl.LoggerFrom(ctx).Error(err, "Couldn't get an ancestor job not-finished workload", "ancestorJob", klog.KObj(ancestorJob))
-			return false, fmt.Errorf("getting unfinished Workload for ancestor job %s: %w", klog.KObj(ancestorJob), err)
+			err = fmt.Errorf("getting unfinished Workload for ancestor job %s: %w", klog.KObj(ancestorJob), err)
+			// Attach ancestorJob, so that the record that logs the error keeps it as a structured key.
+			return false, utillogging.ErrorWithValues(err, "ancestorJob", klog.KObj(ancestorJob))
 		} else {
 			if ancestorNotFinishedWorkload == nil {
 				return true, nil
@@ -1053,7 +1071,7 @@ func (r *JobReconciler) shouldSuspendChildJob(ctx context.Context, childJob Gene
 				// With workload slicing, during autoscaling-up, there will be two workloads at certain time for workload slice
 				// replacement. The old one was finished, the new one is going to be admitted. There is no admitted workload in
 				// this case, and we should not suspend the job. As a workaround, check evicted status instead.
-				return workloadevict.IsEvicted(ancestorNotFinishedWorkload), nil
+				return workload.IsEvicted(ancestorNotFinishedWorkload), nil
 			}
 			// For none workload slicing, suspend the job if workload not admitted
 			return !workload.IsAdmitted(ancestorNotFinishedWorkload), nil
@@ -1063,7 +1081,7 @@ func (r *JobReconciler) shouldSuspendChildJob(ctx context.Context, childJob Gene
 }
 
 func (r *JobReconciler) shouldHandleDeletionOfDeactivatedWorkload(wl *kueue.Workload) bool {
-	return r.workloadRetentionPolicy.AfterDeactivatedByKueue != nil && !workload.IsActive(wl) && workloadevict.IsEvictedDueToDeactivationByKueue(wl)
+	return r.workloadRetentionPolicy.AfterDeactivatedByKueue != nil && !workload.IsActive(wl) && workload.IsEvictedDueToDeactivationByKueue(wl)
 }
 
 func (r *JobReconciler) handleWorkloadAfterDeactivatedPolicy(ctx context.Context, job GenericJob, wl *kueue.Workload) (time.Duration, error) {
@@ -1164,7 +1182,8 @@ func (m *IntegrationManager) FindAncestorJobManagedByKueue(ctx context.Context, 
 	var topLevelJob client.Object
 	for {
 		if seen.Has(currentObj.GetUID()) {
-			return nil, fmt.Errorf("%w: %s is its own ancestor", ErrCyclicOwnership, klog.KObj(currentObj))
+			err := fmt.Errorf("%w: %s is its own ancestor", ErrCyclicOwnership, klog.KObj(currentObj))
+			return nil, utillogging.ErrorWithValues(err, "currentObj", klog.KObj(currentObj))
 		}
 		seen.Insert(currentObj.GetUID())
 
@@ -1309,7 +1328,7 @@ func (r *JobReconciler) ensureOneWorkload(ctx context.Context, job GenericJob, o
 		// reservation. A finished workload owned by this job is still
 		// returned, so that the job is finalized and the workload finalizer is
 		// removed as usual.
-		if workloadfinish.IsFinished(wl) && !workloadOwnedBy(wl, job) {
+		if workload.IsFinished(wl) && !workloadOwnedBy(wl, job) {
 			log.V(3).Info(
 				"Skipping finished prebuilt Workload",
 				"workload", klog.KObj(wl),
@@ -1901,7 +1920,7 @@ func (r *JobReconciler) ensurePrebuiltWorkloadInSync(ctx context.Context, wl *ku
 		}
 		// mark the workload as finished
 		msg := "The prebuilt workload is out of sync with its user job"
-		return false, workloadfinish.Finish(ctx, r.client, wl, kueue.WorkloadFinishedReasonOutOfSync, msg, r.clock)
+		return false, workload.Finish(ctx, r.client, wl, kueue.WorkloadFinishedReasonOutOfSync, msg, r.clock)
 	}
 	return true, nil
 }
@@ -2586,6 +2605,10 @@ func (r *JobReconciler) handleJobWithNoWorkload(ctx context.Context, job Generic
 		return err
 	}
 	if err = r.client.Create(ctx, wl); err != nil {
+		if !apierrors.IsAlreadyExists(err) {
+			message := api.TruncateEventMessage(fmt.Sprintf("Failed to create Workload: %v", err))
+			r.record.Eventf(object, nil, corev1.EventTypeWarning, ReasonFailedCreateWorkload, ReasonFailedCreateWorkload, "%s", message)
+		}
 		return err
 	}
 	r.record.Eventf(object, nil, corev1.EventTypeNormal, ReasonCreatedWorkload, "CreatedWorkload",

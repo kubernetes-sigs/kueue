@@ -76,9 +76,10 @@ import (
 	"sigs.k8s.io/kueue/pkg/controller/jobframework"
 	"sigs.k8s.io/kueue/pkg/features"
 	utildqo "sigs.k8s.io/kueue/pkg/util/dqo"
+	utillogging "sigs.k8s.io/kueue/pkg/util/logging"
 	"sigs.k8s.io/kueue/pkg/util/roletracker"
 	utilwait "sigs.k8s.io/kueue/pkg/util/wait"
-	workloadfinish "sigs.k8s.io/kueue/pkg/workload/finish"
+	"sigs.k8s.io/kueue/pkg/workload"
 	"sigs.k8s.io/kueue/pkg/workloadslicing"
 )
 
@@ -428,9 +429,9 @@ func (rc *remoteClient) updateConfigAndRefreshWatchers(watchCtx context.Context,
 				return false, rc.deferConnAttempt(retryIncrement), err
 			}
 			// not being able to setup a watcher is not ideal but we can function with only the wl watcher.
-			ctrl.LoggerFrom(watchCtx).Error(err, "Failed to establish the watcher", "watchKind", kind)
 			// however let's not accept this for now.
-			return false, rc.increaseFailedConnAttempt(), err
+			err = fmt.Errorf("establishing watcher for %s: %w", kind, err)
+			return false, rc.increaseFailedConnAttempt(), utillogging.ErrorWithValues(err, "watchKind", kind)
 		}
 		startWatcherCallbacks = append(startWatcherCallbacks, startWatcher)
 	}
@@ -465,7 +466,7 @@ func (rc *remoteClient) requeueWorkloadsForCluster(ctx context.Context) *time.Du
 		// A finished workload only needs its remote objects removed. The re-established
 		// watch replays an ADDED event for every remote object that still exists, which
 		// queues the workload, so the resync would only read the worker again for nothing.
-		if wl.DeletionTimestamp.IsZero() && workloadfinish.IsFinished(wl) {
+		if wl.DeletionTimestamp.IsZero() && workload.IsFinished(wl) {
 			continue
 		}
 		// Low priority, so that requeueing every workload of the worker does not delay
@@ -1103,6 +1104,11 @@ func (c *clustersReconciler) Reconcile(ctx context.Context, req reconcile.Reques
 		c.stopAndRemoveCluster(req.Name)
 		return reconcile.Result{}, nil //nolint:nilerr // nil is intentional, as either the cluster is deleted, or not found
 	}
+
+	// Add the client before loading its config, so that a cluster whose config fails to load is
+	// tracked as disconnected, e.g. after a restart, and the workerLostTimeout of the workloads
+	// admitted on it can expire.
+	c.findOrCreateRemoteClient(req.Name, c.origin)
 
 	clientConfig, reason, err := c.loadClientConfig(ctx, cluster)
 	if err != nil {

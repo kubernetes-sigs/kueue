@@ -21,6 +21,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"slices"
 	"strconv"
 	"strings"
@@ -68,7 +69,6 @@ import (
 	"sigs.k8s.io/kueue/pkg/util/roletracker"
 	utilslices "sigs.k8s.io/kueue/pkg/util/slices"
 	"sigs.k8s.io/kueue/pkg/workload"
-	workloadfinish "sigs.k8s.io/kueue/pkg/workload/finish"
 )
 
 const (
@@ -760,6 +760,13 @@ func (p *Pod) groupTotalCount() (int, error) {
 	if gtc < 1 {
 		return 0, fmt.Errorf("incorrect annotation value '%s=%s': group total count should be greater than zero",
 			podconstants.GroupTotalCountAnnotation, gtcAnnotation)
+	}
+
+	// The count becomes the int32 PodSet count, so a larger value would wrap
+	// around (for example, 4294967297 becomes 1).
+	if features.Enabled(features.PodGroupValidateTotalCountAnnotation) && gtc > math.MaxInt32 {
+		return 0, fmt.Errorf("incorrect annotation value '%s=%s': group total count should be less than or equal to %d",
+			podconstants.GroupTotalCountAnnotation, gtcAnnotation, math.MaxInt32)
 	}
 
 	return gtc, nil
@@ -1617,15 +1624,13 @@ func (p *Pod) ListChildWorkloads(ctx context.Context, c client.Client, key types
 			return nil, fmt.Errorf("getting related workload for the pod group: %w", err)
 		}
 
-		// A Workload that merely shares the pod group name may belong to another job.
-		// Treating it as this group's child would strip its finalizer and release its
-		// quota. Workloads built by NewGroupWorkload carry the is-group-workload marker,
-		// and a pod group only ever adds non-controller owner references, so a controller
-		// reference means the Workload is owned by someone else.
-		if features.Enabled(features.PodIntegrationValidateGroupOwner) &&
-			workload.Annotations[podconstants.IsGroupWorkloadAnnotationKey] != podconstants.IsGroupWorkloadAnnotationValue &&
-			metav1.GetControllerOfNoCopy(workload) != nil {
-			log.V(3).Info("Existing workload with the pod group name is owned by another controller; not finalizing",
+		// The Workload named after the group is a child only if the group owns it. A pod
+		// group adds only non-controller owner references to its Workload, prebuilt ones
+		// included, so a controller reference means another object owns it. The
+		// is-group-workload annotation doesn't change that, since whoever creates the
+		// Workload can set it.
+		if features.Enabled(features.PodIntegrationValidateGroupOwner) && metav1.GetControllerOfNoCopy(workload) != nil {
+			log.V(3).Info("Workload with the pod group name is controlled by another object, so it is not a child of the pod group",
 				"workload", klog.KObj(workload))
 			return workloads, nil
 		}
@@ -1768,7 +1773,7 @@ func (p *Pod) countAbsentPods(ps kueue.PodSet, activePods int) int {
 }
 
 func (p *Pod) equivalentToWorkload(wl *kueue.Workload, jobPodSets []kueue.PodSet) bool {
-	workloadFinished := workloadfinish.IsFinished(wl)
+	workloadFinished := workload.IsFinished(wl)
 
 	if wl.GetName() != p.workloadName() {
 		return false

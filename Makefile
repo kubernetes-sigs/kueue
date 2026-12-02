@@ -118,7 +118,7 @@ LD_FLAGS += -X '$(version_pkg).BuildDate=$(shell date -u +%Y-%m-%dT%H:%M:%SZ)'
 
 # Update these variables when preparing a new release or a release branch.
 # Then run `make prepare-release-branch`
-RELEASE_VERSION=v0.20.7
+RELEASE_VERSION=v0.21.0
 RELEASE_BRANCH=main
 # Application version for Helm and npm (strips leading 'v' from RELEASE_VERSION)
 APP_VERSION := $(shell echo $(RELEASE_VERSION) | cut -c2-)
@@ -202,6 +202,11 @@ generate-mocks: mockgen ## Generate mockgen mocks
 		-copyright_file hack/boilerplate.txt \
 		-package mocks \
 		sigs.k8s.io/kueue/pkg/controller/core ResourceFlavorUpdateWatcher
+	$(MOCKGEN) \
+		-destination=$(MOCKS_DIR)/cache/scheduler/simulator/types.go \
+		-copyright_file hack/boilerplate.txt \
+		-package mocks \
+		sigs.k8s.io/kueue/pkg/cache/scheduler/simulator Candidate,MatchedCandidate
 
 .PHONY: fmt
 fmt: ## Run go fmt against code.

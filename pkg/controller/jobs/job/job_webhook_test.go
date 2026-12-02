@@ -33,6 +33,7 @@ import (
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/util/validation/field"
 	"k8s.io/component-base/featuregate"
+	"k8s.io/utils/ptr"
 	jobsetapi "sigs.k8s.io/jobset/api/jobset/v1alpha2"
 
 	kueue "sigs.k8s.io/kueue/apis/kueue/v1beta2"
@@ -460,7 +461,6 @@ func TestValidateCreate(t *testing.T) {
 				SetAnnotation(kueueconstants.AdmissionGatedByAnnotation, "example.com/controller").
 				Obj(),
 			wantValidationErrs: nil,
-			featureGates:       map[featuregate.Feature]bool{features.AdmissionGatedBy: true},
 		},
 		"AdmissionGatedBy annotation - trailing space": {
 			job: testingutil.MakeJob("job", "default").
@@ -468,7 +468,6 @@ func TestValidateCreate(t *testing.T) {
 				SetAnnotation(kueueconstants.AdmissionGatedByAnnotation, "example.com/gate ").
 				Obj(),
 			wantValidationErrs: nil,
-			featureGates:       map[featuregate.Feature]bool{features.AdmissionGatedBy: true},
 		},
 		"AdmissionGatedBy annotation - space before comma": {
 			job: testingutil.MakeJob("job", "default").
@@ -476,7 +475,6 @@ func TestValidateCreate(t *testing.T) {
 				SetAnnotation(kueueconstants.AdmissionGatedByAnnotation, "example.com/gate ,example.com/gate2").
 				Obj(),
 			wantValidationErrs: nil,
-			featureGates:       map[featuregate.Feature]bool{features.AdmissionGatedBy: true},
 		},
 		"AdmissionGatedBy annotation - space after comma": {
 			job: testingutil.MakeJob("job", "default").
@@ -484,7 +482,6 @@ func TestValidateCreate(t *testing.T) {
 				SetAnnotation(kueueconstants.AdmissionGatedByAnnotation, "example.com/gate, example.com/gate2").
 				Obj(),
 			wantValidationErrs: nil,
-			featureGates:       map[featuregate.Feature]bool{features.AdmissionGatedBy: true},
 		},
 		"AdmissionGatedBy annotation - leading space": {
 			job: testingutil.MakeJob("job", "default").
@@ -492,7 +489,6 @@ func TestValidateCreate(t *testing.T) {
 				SetAnnotation(kueueconstants.AdmissionGatedByAnnotation, " example.com/gate").
 				Obj(),
 			wantValidationErrs: nil,
-			featureGates:       map[featuregate.Feature]bool{features.AdmissionGatedBy: true},
 		},
 		"valid AdmissionGatedBy annotation with multiple gates": {
 			job: testingutil.MakeJob("job", "default").
@@ -500,7 +496,6 @@ func TestValidateCreate(t *testing.T) {
 				SetAnnotation(kueueconstants.AdmissionGatedByAnnotation, "example.com/a,not.example.com/b").
 				Obj(),
 			wantValidationErrs: nil,
-			featureGates:       map[featuregate.Feature]bool{features.AdmissionGatedBy: true},
 		},
 		"invalid AdmissionGatedBy annotation - not in subdomain/path format": {
 			job: testingutil.MakeJob("job", "default").
@@ -510,7 +505,6 @@ func TestValidateCreate(t *testing.T) {
 			wantValidationErrs: field.ErrorList{
 				field.Invalid(admissionGatedByAnnotationPath, "this is an invalid value", "must be a domain-prefixed path (such as \"acme.io/foo\")"),
 			},
-			featureGates: map[featuregate.Feature]bool{features.AdmissionGatedBy: true},
 		},
 		"invalid AdmissionGatedBy annotation - duplicate gates": {
 			job: testingutil.MakeJob("job", "default").
@@ -520,7 +514,6 @@ func TestValidateCreate(t *testing.T) {
 			wantValidationErrs: field.ErrorList{
 				field.Invalid(admissionGatedByAnnotationPath, "duplicates.are/invalid,duplicates.are/invalid", "duplicate gate name: duplicates.are/invalid"),
 			},
-			featureGates: map[featuregate.Feature]bool{features.AdmissionGatedBy: true},
 		},
 		"invalid AdmissionGatedBy annotation - gate name too long": {
 			job: testingutil.MakeJob("job", "default").
@@ -530,7 +523,6 @@ func TestValidateCreate(t *testing.T) {
 			wantValidationErrs: field.ErrorList{
 				field.TooLong(admissionGatedByAnnotationPath, "", webhook.MaxGateNameLengthForAdmissionGatedBy),
 			},
-			featureGates: map[featuregate.Feature]bool{features.AdmissionGatedBy: true},
 		},
 		"invalid AdmissionGatedBy annotation - space in path component": {
 			job: testingutil.MakeJob("job", "default").
@@ -540,7 +532,6 @@ func TestValidateCreate(t *testing.T) {
 			wantValidationErrs: field.ErrorList{
 				field.Invalid(admissionGatedByAnnotationPath, "gate name", utiltesting.InvalidPathMessage),
 			},
-			featureGates: map[featuregate.Feature]bool{features.AdmissionGatedBy: true},
 		},
 		"invalid AdmissionGatedBy annotation - space in domain component": {
 			job: testingutil.MakeJob("job", "default").
@@ -550,7 +541,6 @@ func TestValidateCreate(t *testing.T) {
 			wantValidationErrs: field.ErrorList{
 				field.Invalid(admissionGatedByAnnotationPath, "example .com", utiltesting.InvalidRFC1123Message),
 			},
-			featureGates: map[featuregate.Feature]bool{features.AdmissionGatedBy: true},
 		},
 		"invalid AdmissionGatedBy annotation - multiple gates with one containing space": {
 			job: testingutil.MakeJob("job", "default").
@@ -560,7 +550,6 @@ func TestValidateCreate(t *testing.T) {
 			wantValidationErrs: field.ErrorList{
 				field.Invalid(admissionGatedByAnnotationPath, "invalid gate.com", utiltesting.InvalidRFC1123Message),
 			},
-			featureGates: map[featuregate.Feature]bool{features.AdmissionGatedBy: true},
 		},
 		"AdmissionGatedBy annotation with feature gate disabled - valid value": {
 			job: testingutil.MakeJob("job", "default").
@@ -581,7 +570,6 @@ func TestValidateCreate(t *testing.T) {
 				Queue("queue").
 				SetAnnotation(kueueconstants.AdmissionGatedByAnnotation, "").
 				Obj(),
-			featureGates: map[featuregate.Feature]bool{features.AdmissionGatedBy: true},
 		},
 		"partial admission and elastic job cannot be used together": {
 			job: testingutil.MakeJob("job", "default").
@@ -1164,7 +1152,6 @@ func TestValidateUpdate(t *testing.T) {
 			wantValidationErrs: field.ErrorList{
 				field.Forbidden(admissionGatedByAnnotationPath, "cannot add admission gate after creation"),
 			},
-			featureGates: map[featuregate.Feature]bool{features.AdmissionGatedBy: true},
 		},
 		"allow removing AdmissionGatedBy annotation with single gate": {
 			oldJob: testingutil.MakeJob("job", "default").
@@ -1175,7 +1162,6 @@ func TestValidateUpdate(t *testing.T) {
 				Queue("queue").
 				Obj(),
 			wantValidationErrs: nil,
-			featureGates:       map[featuregate.Feature]bool{features.AdmissionGatedBy: true},
 		},
 		"allow removing AdmissionGatedBy annotation with multiple gates": {
 			oldJob: testingutil.MakeJob("job", "default").
@@ -1186,7 +1172,6 @@ func TestValidateUpdate(t *testing.T) {
 				Queue("queue").
 				Obj(),
 			wantValidationErrs: nil,
-			featureGates:       map[featuregate.Feature]bool{features.AdmissionGatedBy: true},
 		},
 		"allow removing one gate from AdmissionGatedBy annotation": {
 			oldJob: testingutil.MakeJob("job", "default").
@@ -1198,7 +1183,6 @@ func TestValidateUpdate(t *testing.T) {
 				SetAnnotation(kueueconstants.AdmissionGatedByAnnotation, "example.com/controller2").
 				Obj(),
 			wantValidationErrs: nil,
-			featureGates:       map[featuregate.Feature]bool{features.AdmissionGatedBy: true},
 		},
 		"reject injecting new gate in AdmissionGatedBy annotation": {
 			oldJob: testingutil.MakeJob("job", "default").
@@ -1212,7 +1196,6 @@ func TestValidateUpdate(t *testing.T) {
 			wantValidationErrs: field.ErrorList{
 				field.Forbidden(admissionGatedByAnnotationPath, "can only remove gates, not add new ones"),
 			},
-			featureGates: map[featuregate.Feature]bool{features.AdmissionGatedBy: true},
 		},
 		"allow reordering gates in AdmissionGatedBy annotation": {
 			oldJob: testingutil.MakeJob("job", "default").
@@ -1224,7 +1207,6 @@ func TestValidateUpdate(t *testing.T) {
 				SetAnnotation(kueueconstants.AdmissionGatedByAnnotation, "example.com/controller2,example.com/controller1").
 				Obj(),
 			wantValidationErrs: nil,
-			featureGates:       map[featuregate.Feature]bool{features.AdmissionGatedBy: true},
 		},
 		"update adding elastic job scale-up strategy atomic is allowed": {
 			oldJob: testingutil.MakeJob("job", "default").
@@ -1564,7 +1546,31 @@ func TestDefault(t *testing.T) {
 				Queue("local-queue").
 				ManagedBy(kueue.MultiKueueControllerName).
 				Obj(),
-			featureGates: map[featuregate.Feature]bool{features.MultiKueue: true},
+		},
+		"managed by is defaulted: local queue is held": {
+			job: testingutil.MakeJob("job", "default").
+				Queue("local-queue").
+				Suspend(false).
+				Obj(),
+			queues: []kueue.LocalQueue{
+				*utiltestingapi.MakeLocalQueue("local-queue", "default").
+					ClusterQueue("cluster-queue").
+					StopPolicy(kueue.Hold).
+					Obj(),
+			},
+			clusterQueues: []kueue.ClusterQueue{
+				*utiltestingapi.MakeClusterQueue("cluster-queue").
+					AdmissionChecks("admission-check").
+					Obj(),
+			},
+			admissionCheck: utiltestingapi.MakeAdmissionCheck("admission-check").
+				ControllerName(kueue.MultiKueueControllerName).
+				Active(metav1.ConditionTrue).
+				Obj(),
+			want: testingutil.MakeJob("job", "default").
+				Queue("local-queue").
+				ManagedBy(kueue.MultiKueueControllerName).
+				Obj(),
 		},
 		"managed by is defaulted in a managed namespace": {
 			job: testingutil.MakeJob("job", "managed").
@@ -1591,7 +1597,6 @@ func TestDefault(t *testing.T) {
 				Queue("local-queue").
 				ManagedBy(kueue.MultiKueueControllerName).
 				Obj(),
-			featureGates: map[featuregate.Feature]bool{features.MultiKueue: true},
 		},
 		"managed by isn't defaulted in an unmanaged namespace": {
 			job: testingutil.MakeJob("job", "unmanaged").
@@ -1618,7 +1623,6 @@ func TestDefault(t *testing.T) {
 				Queue("local-queue").
 				Suspend(false).
 				Obj(),
-			featureGates: map[featuregate.Feature]bool{features.MultiKueue: true},
 		},
 		"no change in managed by: user specified managed by": {
 			job: testingutil.MakeJob("job", "default").
@@ -1644,7 +1648,6 @@ func TestDefault(t *testing.T) {
 				Queue("local-queue").
 				ManagedBy("example.com/foo").
 				Obj(),
-			featureGates: map[featuregate.Feature]bool{features.MultiKueue: true},
 		},
 		"invalid queue name": {
 			job: testingutil.MakeJob("job", "default").
@@ -1654,7 +1657,6 @@ func TestDefault(t *testing.T) {
 			want: testingutil.MakeJob("job", "default").
 				Queue("invalid-local-queue").
 				Obj(),
-			featureGates: map[featuregate.Feature]bool{features.MultiKueue: true},
 		},
 		"default lq is created, job doesn't have queue label": {
 			defaultLqExist: true,
@@ -1721,6 +1723,10 @@ func TestDefault(t *testing.T) {
 			}
 
 			for _, q := range tc.queues {
+				// Like the LocalQueue controller, keep held LocalQueues out of the queue manager.
+				if ptr.Deref(q.Spec.StopPolicy, kueue.None) != kueue.None {
+					continue
+				}
 				if err := queueManager.AddLocalQueue(ctx, &q); err != nil {
 					t.Fatalf("Inserting queue %s/%s in manager: %v", q.Namespace, q.Name, err)
 				}
@@ -1734,6 +1740,11 @@ func TestDefault(t *testing.T) {
 					if err := queueManager.AddClusterQueue(ctx, &cq); err != nil {
 						t.Fatalf("Inserting clusterQueue %s in manager: %v", cq.Name, err)
 					}
+				}
+			}
+			for _, q := range tc.queues {
+				if err := cqCache.AddLocalQueue(&q); err != nil {
+					t.Fatalf("Inserting queue %s/%s in cache: %v", q.Namespace, q.Name, err)
 				}
 			}
 			integrationManager := newTestIntegrationManager(t)
