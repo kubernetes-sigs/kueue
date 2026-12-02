@@ -1387,6 +1387,10 @@ func (c *clustersReconciler) updateStatus(ctx context.Context, cluster *kueue.Mu
 		newCondition.Status = metav1.ConditionTrue
 	}
 
+	// Do not skip the update when the cached condition already matches.
+	// The cache may be stale, and Update() filters status-only events, so a
+	// skipped write is never retried. A stale object fails with a conflict
+	// and the reconcile is requeued.
 	apimeta.SetStatusCondition(&cluster.Status.Conditions, newCondition)
 	return c.localClient.Status().Update(ctx, cluster)
 }
