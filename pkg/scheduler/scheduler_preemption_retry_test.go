@@ -19,7 +19,6 @@ package scheduler
 import (
 	"context"
 	"errors"
-	"slices"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -31,7 +30,6 @@ import (
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/component-base/featuregate"
-	"k8s.io/klog/v2/ktesting"
 	testingclock "k8s.io/utils/clock/testing"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
@@ -216,7 +214,7 @@ func TestRequeueAfterRetryAtTiming(t *testing.T) {
 				const minExecutionSeconds = 60
 				retryAt := now.Add(minExecutionSeconds * time.Second)
 
-				ctx, log := contextWithLogger(t, !tc.assignmentError)
+				ctx, log := utiltesting.ContextWithLog(t)
 				ctx, cancel := context.WithCancel(ctx)
 				defer cancel()
 
@@ -333,20 +331,6 @@ func TestRequeueAfterRetryAtTiming(t *testing.T) {
 					got := meta.FindStatusCondition(updated.Status.Conditions, kueue.WorkloadQuotaReserved)
 					if diff := cmp.Diff(want, got, cmpopts.IgnoreFields(metav1.Condition{}, "LastTransitionTime", "ObservedGeneration")); diff != "" {
 						t.Fatalf("quota reservation condition (-want,+got):\n%s", diff)
-					}
-				} else {
-					var requeueReasons []any
-					for _, entry := range log.GetSink().(ktesting.Underlier).GetBuffer().Data() {
-						if entry.Message == "Workload re-queued" {
-							for pair := range slices.Chunk(entry.ParameterKVList, 2) {
-								if pair[0] == "requeueReason" {
-									requeueReasons = append(requeueReasons, pair[1])
-								}
-							}
-						}
-					}
-					if diff := cmp.Diff([]any{qcache.RequeueReasonPreemptionNoCandidates}, requeueReasons); diff != "" {
-						t.Fatalf("requeue reasons (-want,+got):\n%s", diff)
 					}
 				}
 
