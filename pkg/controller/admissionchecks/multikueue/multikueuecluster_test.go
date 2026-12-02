@@ -32,9 +32,11 @@ import (
 	"github.com/google/go-cmp/cmp/cmpopts"
 	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	apimeta "k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
 	utilruntime "k8s.io/apimachinery/pkg/util/runtime"
 	"k8s.io/apimachinery/pkg/util/sets"
@@ -227,6 +229,7 @@ func TestUpdateConfig(t *testing.T) {
 		reconcileFor     string
 		remoteClients    map[string]*remoteClient
 		clusters         []kueue.MultiKueueCluster
+		cachedClusters   []kueue.MultiKueueCluster
 		secrets          []corev1.Secret
 		clusterprofiles  []inventoryv1alpha2.ClusterProfile
 		cpAccessProvider clusterProfileAccessProvider
@@ -797,6 +800,36 @@ func TestUpdateConfig(t *testing.T) {
 			},
 			wantErr: fmt.Errorf("failed to load client config, reason: BadRestConfig, error: %w", errors.New("bearerTokenFile is not allowed")),
 		},
+		"stale cached status matching the new condition is not skipped": {
+			reconcileFor: "worker1",
+			clusters: []kueue.MultiKueueCluster{
+				*utiltestingapi.MakeMultiKueueCluster("worker1").
+					ClusterProfile("worker1").
+					Active(metav1.ConditionFalse, "BadClusterProfile", "load client config failed: no access provider configured", 1).
+					Generation(1).
+					Obj(),
+			},
+			cachedClusters: []kueue.MultiKueueCluster{
+				*utiltestingapi.MakeMultiKueueCluster("worker1").
+					ClusterProfile("worker1").
+					Active(metav1.ConditionFalse, "BadClusterProfile", `load client config failed: clusterprofiles.multicluster.x-k8s.io "worker1" not found`, 1).
+					Generation(1).
+					ResourceVersion("1").
+					Obj(),
+			},
+			cpAccessProvider: &testClusterProfileAccessProvider{supportedProviders: map[string]bool{}},
+			wantClusters: []kueue.MultiKueueCluster{
+				*utiltestingapi.MakeMultiKueueCluster("worker1").
+					ClusterProfile("worker1").
+					Active(metav1.ConditionFalse, "BadClusterProfile", "load client config failed: no access provider configured", 1).
+					Generation(1).
+					Obj(),
+			},
+			wantRemoteClients: map[string]*remoteClient{"worker1": {}},
+			wantErr: fmt.Errorf("failed to update MultiKueueCluster status: %w after failing to load client config: %w",
+				apierrors.NewConflict(schema.GroupResource{Group: kueue.SchemeGroupVersion.Group, Resource: "multikueueclusters"}, "worker1", errors.New("object was modified")),
+				apierrors.NewNotFound(schema.GroupResource{Group: inventoryv1alpha2.GroupVersion.Group, Resource: "clusterprofiles"}, "worker1")),
+		},
 	}
 
 	for name, tc := range cases {
@@ -807,6 +840,19 @@ func TestUpdateConfig(t *testing.T) {
 			builder = builder.WithLists(&corev1.SecretList{Items: tc.secrets})
 			builder = builder.WithLists(&inventoryv1alpha2.ClusterProfileList{Items: tc.clusterprofiles})
 			builder = builder.WithStatusSubresource(slices.Map(tc.clusters, func(c *kueue.MultiKueueCluster) client.Object { return c })...)
+			builder = builder.WithInterceptorFuncs(interceptor.Funcs{
+				Get: func(ctx context.Context, cl client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+					if mkc, isMKC := obj.(*kueue.MultiKueueCluster); isMKC {
+						for i := range tc.cachedClusters {
+							if tc.cachedClusters[i].Name == key.Name {
+								tc.cachedClusters[i].DeepCopyInto(mkc)
+								return nil
+							}
+						}
+					}
+					return cl.Get(ctx, key, obj, opts...)
+				},
+			})
 			c := builder.Build()
 
 			adapters, _ := jobs.NewIntegrationManager().GetMultiKueueAdapters(sets.New("batch/job"))
