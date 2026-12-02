@@ -22,6 +22,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/google/go-cmp/cmp"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/component-base/featuregate"
 
@@ -312,8 +313,8 @@ func TestParseWaitForPodsReady(t *testing.T) {
 			if gotErrMsg != tc.wantErrMsg {
 				t.Errorf("ParseWaitForPodsReady() error = %q, want %q", gotErrMsg, tc.wantErrMsg)
 			}
-			if !reflect.DeepEqual(got, tc.want) {
-				t.Errorf("ParseWaitForPodsReady() = %v, want %v", got, tc.want)
+			if diff := cmp.Diff(tc.want, got); diff != "" {
+				t.Errorf("ParseWaitForPodsReady() mismatch (-want,+got):\n%s", diff)
 			}
 		})
 	}
