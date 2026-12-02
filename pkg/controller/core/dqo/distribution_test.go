@@ -2699,7 +2699,8 @@ func TestPreviousOwnerSubtreeCoverage(t *testing.T) {
 					return c.Get(ctx, key, obj, opts...)
 				},
 			},
-			wantErr: lookupErr,
+			wantCovered: true,
+			wantErr:     lookupErr,
 		},
 	}
 	for name, tc := range cases {
@@ -2707,11 +2708,11 @@ func TestPreviousOwnerSubtreeCoverage(t *testing.T) {
 			ctx, _ := utiltesting.ContextWithLog(t)
 			r := NewReconciler(utiltesting.NewClientBuilder().WithObjects(tc.objects...).WithInterceptorFuncs(tc.interceptorFuncs).Build())
 			got, err := r.subtreeCovers(ctx, tc.root, tc.kind, tc.name)
-			if !errors.Is(err, tc.wantErr) {
-				t.Fatalf("subtreeCovers() error = %v, want %v", err, tc.wantErr)
+			if diff := cmp.Diff(tc.wantErr, err, cmpopts.EquateErrors()); diff != "" {
+				t.Errorf("Unexpected subtreeCovers() error (-want +got):\n%s", diff)
 			}
-			if err == nil && got != tc.wantCovered {
-				t.Errorf("subtreeCovers() = %t, want %t", got, tc.wantCovered)
+			if diff := cmp.Diff(tc.wantCovered, got); diff != "" {
+				t.Errorf("Unexpected subtreeCovers() coverage (-want +got):\n%s", diff)
 			}
 		})
 	}
