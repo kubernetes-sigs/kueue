@@ -20,6 +20,7 @@ import (
 	"testing"
 
 	"github.com/google/go-cmp/cmp"
+	"github.com/google/go-cmp/cmp/cmpopts"
 
 	kueue "sigs.k8s.io/kueue/apis/kueue/v1beta2"
 	"sigs.k8s.io/kueue/pkg/controller/constants"
@@ -59,7 +60,7 @@ func TestParseLocalQueueReference(t *testing.T) {
 		ref           LocalQueueReference
 		wantNamespace string
 		wantName      kueue.LocalQueueName
-		wantErr       bool
+		wantErr       error
 	}{
 		"valid": {
 			ref:           "team-a/lq",
@@ -68,29 +69,23 @@ func TestParseLocalQueueReference(t *testing.T) {
 		},
 		"empty": {
 			ref:     "",
-			wantErr: true,
+			wantErr: cmpopts.AnyError,
 		},
 		"missing separator": {
 			ref:     "only-namespace",
-			wantErr: true,
+			wantErr: cmpopts.AnyError,
 		},
 		"too many parts": {
 			ref:     "too/many/parts",
-			wantErr: true,
+			wantErr: cmpopts.AnyError,
 		},
 	}
 
 	for name, tc := range cases {
 		t.Run(name, func(t *testing.T) {
 			gotNamespace, gotName, err := ParseLocalQueueReference(tc.ref)
-			if tc.wantErr {
-				if err == nil {
-					t.Fatalf("ParseLocalQueueReference(%q) want error, got nil", tc.ref)
-				}
-				return
-			}
-			if err != nil {
-				t.Fatalf("ParseLocalQueueReference(%q) unexpected error: %v", tc.ref, err)
+			if diff := cmp.Diff(tc.wantErr, err, cmpopts.EquateErrors()); diff != "" {
+				t.Errorf("ParseLocalQueueReference(%q) error mismatch (-want,+got):\n%s", tc.ref, diff)
 			}
 			if diff := cmp.Diff(tc.wantNamespace, gotNamespace); diff != "" {
 				t.Errorf("ParseLocalQueueReference(%q) namespace mismatch (-want,+got):\n%s", tc.ref, diff)
