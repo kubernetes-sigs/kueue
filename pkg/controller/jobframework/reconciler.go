@@ -1070,9 +1070,8 @@ func (r *JobReconciler) shouldSuspendChildJob(ctx context.Context, childJob Gene
 				}
 				// With MultiKueue autoscaling, the ancestor can point at a prebuilt slice
 				// that it has not adopted (set its owner reference) yet, or at an old
-				// slice that a not-yet-adopted slice replaced. The prebuilt workload is
-				// then the only link from the ancestor to its slice chain. Do not suspend
-				// the child job while an admitted slice of that slice chain exists.
+				// slice that a not-yet-adopted slice replaced. Do not suspend the child
+				// job while an admitted slice of that slice chain exists.
 				prebuiltSlice, err := r.getPrebuiltWorkload(ctx, ancestorJob)
 				if err != nil {
 					err = fmt.Errorf("getting the prebuilt Workload for ancestor job %s: %w", klog.KObj(ancestorJob), err)
