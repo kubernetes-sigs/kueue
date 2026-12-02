@@ -19,6 +19,12 @@
 # package path and load ties by shard index. New packages use the lower median
 # measured duration. Stdout contains Ginkgo paths; diagnostics go to stderr.
 
+# Temporary CI control: use the original assignment for a matched runtime sample.
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+bash "$SCRIPT_DIR/shard_test_packages.sh" "$1" "$2" "${3:-./test/integration/singlecluster/...}" \
+    | sed 's|^sigs.k8s.io/kueue/|./|'
+exit
+
 set -o errexit
 set -o nounset
 set -o pipefail
