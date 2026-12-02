@@ -1399,6 +1399,7 @@ func TestReconcileChildJobWithUnadoptedAncestorSlice(t *testing.T) {
 
 	cases := map[string]struct {
 		elasticJobsDisabled bool
+		ancestorNotElastic  bool
 		prebuiltWorkload    string
 		workloads           []client.Object
 		wantSuspended       bool
@@ -1430,16 +1431,31 @@ func TestReconcileChildJobWithUnadoptedAncestorSlice(t *testing.T) {
 			wantSuspended:       true,
 			wantEvents:          suspendedEvent,
 		},
+		"the ancestor is not elastic and has an admitted prebuilt workload that it has not adopted": {
+			ancestorNotElastic: true,
+			prebuiltWorkload:   "prebuilt",
+			workloads: []client.Object{
+				utiltestingapi.MakeWorkload("prebuilt", metav1.NamespaceDefault).
+					PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 1).Request(corev1.ResourceCPU, "1").Obj()).
+					ReserveQuotaAt(utiltestingapi.MakeAdmission("cq").PodSets(utiltestingapi.MakePodSetAssignment(kueue.DefaultPodSetName).Count(1).Obj()).Obj(), now).
+					AdmittedAt(true, now).
+					Obj(),
+			},
+			wantSuspended: true,
+			wantEvents:    suspendedEvent,
+		},
 	}
 	for name, tc := range cases {
 		t.Run(name, func(t *testing.T) {
 			features.SetFeatureGateDuringTest(t, features.SkipChildJobSuspension, false)
 			features.SetFeatureGateDuringTest(t, features.ElasticJobsViaWorkloadSlices, !tc.elasticJobsDisabled)
 
-			parentJob := testingjob.MakeJob("parent", metav1.NamespaceDefault).UID("parent").Queue("test-lq").
-				SetAnnotation(workloadslicing.EnabledAnnotationKey, workloadslicing.EnabledAnnotationValue).
-				PrebuiltWorkloadLabel(tc.prebuiltWorkload).
-				Obj()
+			parentJobWrapper := testingjob.MakeJob("parent", metav1.NamespaceDefault).UID("parent").Queue("test-lq").
+				PrebuiltWorkloadLabel(tc.prebuiltWorkload)
+			if !tc.ancestorNotElastic {
+				parentJobWrapper.SetAnnotation(workloadslicing.EnabledAnnotationKey, workloadslicing.EnabledAnnotationValue)
+			}
+			parentJob := parentJobWrapper.Obj()
 			childJob := testingjob.MakeJob("child", metav1.NamespaceDefault).UID("child").
 				OwnerReference("parent", jobGVK).
 				Suspend(false).

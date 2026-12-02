@@ -1065,11 +1065,15 @@ func (r *JobReconciler) shouldSuspendChildJob(ctx context.Context, childJob Gene
 			return false, utillogging.ErrorWithValues(err, "ancestorJob", klog.KObj(ancestorJob))
 		} else {
 			if ancestorNotFinishedWorkload == nil {
+				if !workloadslicing.Enabled(ancestorJob) {
+					return true, nil
+				}
 				// With MultiKueue autoscaling, the ancestor can point at a prebuilt slice
 				// that it has not adopted (set its owner reference) yet, or at an old
-				// slice that a not-yet-adopted slice replaced. Do not suspend the child
-				// job while an admitted slice of that slice chain exists.
-				prebuiltSlice, err := r.prebuiltWorkloadSlice(ctx, ancestorJob)
+				// slice that a not-yet-adopted slice replaced. The prebuilt workload is
+				// then the only link from the ancestor to its slice chain. Do not suspend
+				// the child job while an admitted slice of that slice chain exists.
+				prebuiltSlice, err := r.getPrebuiltWorkload(ctx, ancestorJob)
 				var admittedSlice *kueue.Workload
 				if err == nil {
 					admittedSlice, err = workloadslicing.FindLatestAdmittedWorkload(ctx, r.client, prebuiltSlice, false)
@@ -2575,14 +2579,16 @@ func (r *JobReconciler) handleJobWithNoWorkload(ctx context.Context, job Generic
 
 	prebuiltWorkload := PrebuiltWorkloadNameFor(job.Object())
 	if prebuiltWorkload != "" {
-		prebuiltSlice, err := r.prebuiltWorkloadSlice(ctx, object)
-		if err != nil {
-			return err
-		}
 		var replacement *kueue.Workload
-		if prebuiltSlice != nil && workloadslicing.IsReplaced(prebuiltSlice.Status) {
-			if replacement, err = workloadslicing.FindLatestAdmittedWorkload(ctx, r.client, prebuiltSlice, false); err != nil {
+		if workloadslicing.Enabled(object) {
+			prebuiltSlice, err := r.getPrebuiltWorkload(ctx, object)
+			if err != nil {
 				return err
+			}
+			if prebuiltSlice != nil && workloadslicing.IsReplaced(prebuiltSlice.Status) {
+				if replacement, err = workloadslicing.FindLatestAdmittedWorkload(ctx, r.client, prebuiltSlice, false); err != nil {
+					return err
+				}
 			}
 		}
 		if replacement == nil {
@@ -2638,14 +2644,11 @@ func (r *JobReconciler) handleJobWithNoWorkload(ctx context.Context, job Generic
 	return nil
 }
 
-// prebuiltWorkloadSlice returns the prebuilt workload of a workload-slice job.
-// A job has no other link to its slice chain before it adopts (sets its owner
-// reference on) the slices, as on a MultiKueue worker. It returns nil when the
-// job is not a workload-slice job, has no prebuilt workload, or the prebuilt
-// workload is not found.
-func (r *JobReconciler) prebuiltWorkloadSlice(ctx context.Context, object client.Object) (*kueue.Workload, error) {
+// getPrebuiltWorkload returns the prebuilt workload of the job, or nil when the
+// job has no prebuilt workload or the workload is not found.
+func (r *JobReconciler) getPrebuiltWorkload(ctx context.Context, object client.Object) (*kueue.Workload, error) {
 	prebuiltWorkload := PrebuiltWorkloadNameFor(object)
-	if prebuiltWorkload == "" || !workloadslicing.Enabled(object) {
+	if prebuiltWorkload == "" {
 		return nil, nil
 	}
 	wl := &kueue.Workload{}
