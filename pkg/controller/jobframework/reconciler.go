@@ -1074,12 +1074,13 @@ func (r *JobReconciler) shouldSuspendChildJob(ctx context.Context, childJob Gene
 				// then the only link from the ancestor to its slice chain. Do not suspend
 				// the child job while an admitted slice of that slice chain exists.
 				prebuiltSlice, err := r.getPrebuiltWorkload(ctx, ancestorJob)
-				var admittedSlice *kueue.Workload
-				if err == nil {
-					admittedSlice, err = workloadslicing.FindLatestAdmittedWorkload(ctx, r.client, prebuiltSlice, false)
-				}
 				if err != nil {
-					err = fmt.Errorf("getting admitted slice of the prebuilt Workload for ancestor job %s: %w", klog.KObj(ancestorJob), err)
+					err = fmt.Errorf("getting the prebuilt Workload for ancestor job %s: %w", klog.KObj(ancestorJob), err)
+					return false, utillogging.ErrorWithValues(err, "ancestorJob", klog.KObj(ancestorJob))
+				}
+				admittedSlice, err := workloadslicing.FindLatestAdmittedWorkload(ctx, r.client, prebuiltSlice, false)
+				if err != nil {
+					err = fmt.Errorf("getting the admitted slice of the prebuilt Workload for ancestor job %s: %w", klog.KObj(ancestorJob), err)
 					return false, utillogging.ErrorWithValues(err, "ancestorJob", klog.KObj(ancestorJob))
 				}
 				return admittedSlice == nil, nil
