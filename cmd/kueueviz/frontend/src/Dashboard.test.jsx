@@ -153,7 +153,7 @@ describe('Dashboard page', () => {
       extra: { '/ws/workloads/dashboard?page=1&pageSize=25': payload({ page: 1, totalCount: 51, workloads: [dashWorkload('ns-a', 'two')] }) },
     });
     const filter = screen.getByRole('combobox', { name: 'Filter by namespace' });
-    expect(within(filter.closest('td')).getByRole('alert')).toHaveTextContent('namespace discovery failed');
+    expect(within(filter.closest('th')).getByRole('alert')).toHaveTextContent('namespace discovery failed');
     expect(screen.getByRole('link', { name: 'one' })).toBeVisible();
     expect(screen.getByRole('button', { name: 'Go to next page' })).toBeEnabled();
     fireEvent.click(screen.getByRole('button', { name: 'Go to next page' }));
