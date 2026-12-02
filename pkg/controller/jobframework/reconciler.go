@@ -78,9 +78,10 @@ import (
 )
 
 const (
-	FailedToStartFinishedReason = "FailedToStart"
-	managedOwnersChainLimit     = 10
-	scaleUpProbeExtra           = "scale-up-probe"
+	FailedToStartFinishedReason  = "FailedToStart"
+	managedOwnersChainLimit      = 10
+	scaleUpProbeExtra            = "scale-up-probe"
+	prebuiltWorkloadOutOfSyncMsg = "The prebuilt workload is out of sync with its user job"
 )
 
 var (
@@ -452,8 +453,8 @@ func (r *JobReconciler) ReconcileGenericJob(ctx context.Context, req ctrl.Reques
 	log.V(3).Info("Reconciling Job")
 
 	// Attempt to retrieve an existing workload (if any) for this job.
-	wl, err := r.ensureOneWorkload(ctx, job, object)
-	if err != nil {
+	wl, done, err := r.ensureOneWorkload(ctx, job, object)
+	if done || err != nil {
 		return ctrl.Result{}, err
 	}
 
@@ -1300,85 +1301,202 @@ func workloadOwnedBy(wl *kueue.Workload, job GenericJob) bool {
 	return owned
 }
 
-// ensureOneWorkload will query for the single matched workload corresponding to job and return it.
-// If there are more than one workload, we should delete the excess ones.
-// The returned workload could be nil.
-func (r *JobReconciler) ensureOneWorkload(ctx context.Context, job GenericJob, object client.Object) (*kueue.Workload, error) {
+// ensurePrebuiltWorkload looks up and adopts the named prebuilt Workload for job.
+// If the Workload is out of sync, it stops job and handles finishing or cleanup,
+// returning done=true.
+func (r *JobReconciler) ensurePrebuiltWorkload(ctx context.Context, job GenericJob, object client.Object, prebuiltWorkload string) (wl *kueue.Workload, done bool, err error) {
 	log := ctrl.LoggerFrom(ctx)
 
-	if prebuiltWorkload := PrebuiltWorkloadNameFor(job.Object()); prebuiltWorkload != "" {
-		wl := &kueue.Workload{}
-		err := r.client.Get(ctx, types.NamespacedName{Name: prebuiltWorkload, Namespace: object.GetNamespace()}, wl)
-		if err != nil {
-			return nil, client.IgnoreNotFound(err)
-		}
-		// Ignore the workload is controlled by another object.
-		if controlledBy := metav1.GetControllerOfNoCopy(wl); controlledBy != nil && controlledBy.UID != object.GetUID() {
-			log.V(3).Info(
-				"Skipping prebuilt Workload controlled by another object",
-				"workload", klog.KObj(wl),
-				"controlledBy", controlledBy,
-			)
-			return nil, nil
-		}
-
-		// Do not adopt a prebuilt workload that is already finished. It cannot
-		// represent the execution of this job, and adopting it would finalize the
-		// job immediately, leaving it running unmanaged and without a quota
-		// reservation. A finished workload owned by this job is still
-		// returned, so that the job is finalized and the workload finalizer is
-		// removed as usual.
-		if workload.IsFinished(wl) && !workloadOwnedBy(wl, job) {
-			log.V(3).Info(
-				"Skipping finished prebuilt Workload",
-				"workload", klog.KObj(wl),
-			)
-			return nil, nil
-		}
-
-		if cj, implements := job.(ComposableJob); implements {
-			err = cj.EnsureWorkloadOwnedByAllMembers(ctx, r.client, r.record, wl)
-		} else {
-			err = EnsurePrebuiltWorkloadOwnership(ctx, r.client, wl, object)
-		}
-		if err != nil {
-			return nil, err
-		}
-
-		if workloadslicing.Enabled(object) {
-			// TODO(kevin85421): Currently this only handles slices that the scheduler
-			// failed to finish after admitting the replacement. More cases may need
-			// to be handled in the future.
-			if err := workloadslicing.FinishReplacedWorkloadSlices(ctx, r.client, r.clock, wl); err != nil {
-				return nil, err
-			}
-		}
-
-		// Skip the in-sync check for ElasticJob workloads if the workload is a
-		// newly scaled-up replacement. This prevents premature removal of remote
-		// objects for a Job that has not yet been synced after scale-up.
-		if workloadslicing.Enabled(object) && workloadslicing.ScaledUp(wl) {
-			log.V(5).Info("WorkloadSlice: skip in-sync check in ensurePrebuiltWorkload")
-			return wl, nil
-		}
-
-		if features.Enabled(features.MultiKueueRayInTreeAutoscaling) && workloadslicing.Enabled(object) {
-			resizePending, err := hasPendingElasticResize(ctx, r.client, job, wl)
-			if err != nil {
-				return nil, err
-			}
-			if resizePending {
-				log.V(5).Info("WorkloadSlice: skip in-sync check during resize handover")
-				return wl, nil
-			}
-		}
-
-		if inSync, err := r.ensurePrebuiltWorkloadInSync(ctx, wl, job); !inSync || err != nil {
-			return nil, err
-		}
-		return wl, nil
+	wl = &kueue.Workload{}
+	if err = r.client.Get(ctx, types.NamespacedName{Name: prebuiltWorkload, Namespace: object.GetNamespace()}, wl); err != nil {
+		return nil, false, client.IgnoreNotFound(err)
+	}
+	// Ignore the workload if it is controlled by another object.
+	if controlledBy := metav1.GetControllerOfNoCopy(wl); controlledBy != nil && controlledBy.UID != object.GetUID() {
+		log.V(3).Info(
+			"Skipping prebuilt Workload controlled by another object",
+			"workload", klog.KObj(wl),
+			"controlledBy", controlledBy,
+		)
+		return nil, false, nil
 	}
 
+	// Do not adopt a prebuilt workload that is already finished. It cannot
+	// represent the execution of this job, and adopting it would finalize the
+	// job immediately, leaving it running unmanaged and without a quota
+	// reservation. A finished workload owned by this job is still
+	// returned, so that the job is finalized and the workload finalizer is
+	// removed as usual.
+	wasOwned := workloadOwnedBy(wl, job)
+	if workload.IsFinished(wl) && !wasOwned {
+		log.V(3).Info(
+			"Skipping finished prebuilt Workload",
+			"workload", klog.KObj(wl),
+		)
+		return nil, false, nil
+	}
+
+	if cj, implements := job.(ComposableJob); implements {
+		err = cj.EnsureWorkloadOwnedByAllMembers(ctx, r.client, r.record, wl)
+	} else {
+		err = EnsurePrebuiltWorkloadOwnership(ctx, r.client, wl, object)
+	}
+	if err != nil {
+		return nil, false, err
+	}
+
+	if finishedCond := apimeta.FindStatusCondition(wl.Status.Conditions, kueue.WorkloadFinished); finishedCond != nil && finishedCond.Status == metav1.ConditionTrue {
+		if finishedCond.Reason != kueue.WorkloadFinishedReasonOutOfSync {
+			return wl, false, nil
+		}
+		if err := r.handleOutOfSyncPrebuiltWorkload(ctx, job, wl, wasOwned); err != nil {
+			return nil, true, fmt.Errorf("handling out-of-sync prebuilt Workload %s: %w", klog.KObj(wl), err)
+		}
+		return nil, true, nil
+	}
+
+	if workloadslicing.Enabled(object) {
+		// TODO(kevin85421): Currently this only handles slices that the scheduler
+		// failed to finish after admitting the replacement. More cases may need
+		// to be handled in the future.
+		if err := workloadslicing.FinishReplacedWorkloadSlices(ctx, r.client, r.clock, wl); err != nil {
+			return nil, false, err
+		}
+	}
+
+	// Skip the in-sync check for ElasticJob workloads if the workload is a
+	// newly scaled-up replacement. This prevents premature removal of remote
+	// objects for a Job that has not yet been synced after scale-up.
+	if workloadslicing.Enabled(object) && workloadslicing.ScaledUp(wl) {
+		log.V(5).Info("WorkloadSlice: skip in-sync check in ensurePrebuiltWorkload")
+		return wl, false, nil
+	}
+
+	if features.Enabled(features.MultiKueueRayInTreeAutoscaling) && workloadslicing.Enabled(object) {
+		resizePending, err := hasPendingElasticResize(ctx, r.client, job, wl)
+		if err != nil {
+			return nil, false, err
+		}
+		if resizePending {
+			log.V(5).Info("WorkloadSlice: skip in-sync check during resize handover")
+			return wl, false, nil
+		}
+	}
+
+	inSync, err := r.isPrebuiltWorkloadInSync(ctx, wl, job)
+	if err != nil {
+		return nil, false, err
+	}
+	if !inSync {
+		if err := r.handleOutOfSyncPrebuiltWorkload(ctx, job, wl, wasOwned); err != nil {
+			return nil, true, fmt.Errorf("handling out-of-sync prebuilt Workload %s: %w", klog.KObj(wl), err)
+		}
+		return nil, true, nil
+	}
+	return wl, false, nil
+}
+
+// restorePodSetsInfo restores job's pod templates from wl when any field changed.
+func (r *JobReconciler) restorePodSetsInfo(ctx context.Context, job GenericJob, wl *kueue.Workload) error {
+	if wl == nil {
+		return nil
+	}
+	if _, isComposable := job.(ComposableJob); isComposable {
+		return nil
+	}
+	info := GetPodSetsInfoFromWorkload(wl)
+	return clientutil.Patch(ctx, r.client, job.Object(), func() (bool, error) {
+		return job.RestorePodSetsInfo(ctx, info), nil
+	})
+}
+
+// handleOutOfSyncPrebuiltWorkload stops job, waits for active pods to terminate
+// before finishing wl as OutOfSync, and runs post-finish cleanup once inactive.
+func (r *JobReconciler) handleOutOfSyncPrebuiltWorkload(ctx context.Context, job GenericJob, wl *kueue.Workload, wasOwned bool) error {
+	log := ctrl.LoggerFrom(ctx)
+	alreadyFinished := workload.IsFinished(wl)
+
+	// Only restore PodSetsInfo when this job had already adopted an admitted workload
+	// and cleanup has not already completed; otherwise wl's pod template was never
+	// injected into the job (or was already restored) and restoring would overwrite
+	// the job's own template.
+	var restoreWl *kueue.Workload
+	if wasOwned && workload.IsAdmitted(wl) && (!alreadyFinished || !job.IsSuspended() || controllerutil.ContainsFinalizer(wl, kueue.ResourceInUseFinalizerName)) {
+		restoreWl = wl
+	}
+
+	if !wl.DeletionTimestamp.IsZero() {
+		log.V(3).Info("Workload has a deletion timestamp")
+		if err := r.stopJob(ctx, job, nil, StopReasonWorkloadDeleted, "Workload is deleted"); err != nil {
+			return fmt.Errorf("suspending job with deleted Workload: %w", err)
+		}
+		if job.IsActive() {
+			log.V(3).Info("Job is suspended but still has active pods, waiting")
+			return nil
+		}
+		if err := r.restorePodSetsInfo(ctx, job, restoreWl); err != nil {
+			return err
+		}
+		return workload.RemoveFinalizer(ctx, r.client, wl)
+	}
+
+	if done, _, err := r.reconcileFinishedJob(ctx, job, wl); done {
+		if err != nil || !alreadyFinished {
+			return err
+		}
+		return workload.RemoveFinalizer(ctx, r.client, wl)
+	}
+
+	// Restore PodSetsInfo only after wl is marked OutOfSync, never through stopJob:
+	// mutating spec.template on a batch/v1.Job with active pods is rejected in
+	// Kubernetes 1.37+, and restoring PodSetsInfo before wl is finished would erase
+	// a mismatch in restored fields (such as partially admitted parallelism). If
+	// finishing wl then failed, the next reconcile could treat the suspended job as
+	// back in sync and restart it.
+	if err := r.stopJob(ctx, job, nil, StopReasonNoMatchingWorkload, prebuiltWorkloadOutOfSyncMsg); err != nil {
+		return err
+	}
+	if job.IsActive() {
+		log.V(3).Info("Job is suspended but still has active pods, waiting")
+		return nil
+	}
+
+	if !alreadyFinished {
+		if err := workload.Finish(ctx, r.client, wl, kueue.WorkloadFinishedReasonOutOfSync, prebuiltWorkloadOutOfSyncMsg, r.clock); err != nil {
+			return err
+		}
+		if !wasOwned && workload.IsAdmitted(wl) {
+			// wl was admitted before job adopted it, so its PodSetsInfo was never
+			// injected into job. Remove the finalizer now: on the next reconcile wl
+			// is already owned and would otherwise be restored into job.
+			_, _, err := r.reconcileFinishedWorkload(ctx, job, wl)
+			return err
+		}
+		if err := r.restorePodSetsInfo(ctx, job, restoreWl); err != nil {
+			return err
+		}
+		return ErrPrebuiltWorkloadNotFound
+	}
+
+	if err := r.restorePodSetsInfo(ctx, job, restoreWl); err != nil {
+		return err
+	}
+	_, _, err := r.reconcileFinishedWorkload(ctx, job, wl)
+	return err
+}
+
+// ensureOneWorkload will query for the single matched workload corresponding to job and return it.
+// If there are more than one workload, we should delete the excess ones.
+// The returned workload could be nil. When done is true, reconciliation is complete.
+func (r *JobReconciler) ensureOneWorkload(ctx context.Context, job GenericJob, object client.Object) (*kueue.Workload, bool, error) {
+	if prebuiltWorkload := PrebuiltWorkloadNameFor(job.Object()); prebuiltWorkload != "" {
+		return r.ensurePrebuiltWorkload(ctx, job, object, prebuiltWorkload)
+	}
+	wl, err := r.ensureManagedWorkload(ctx, job, object)
+	return wl, false, err
+}
+
+func (r *JobReconciler) ensureManagedWorkload(ctx context.Context, job GenericJob, object client.Object) (*kueue.Workload, error) {
 	// If workload slicing is enabled for this job, use the slice-based processing path.
 	if WorkloadSliceEnabled(job) {
 		podSets, err := JobPodSets(ctx, job, r.client)
@@ -1902,27 +2020,12 @@ func hasPendingElasticResize(ctx context.Context, c client.Client, job GenericJo
 	return !jobCounts.EqualTo(wlCounts), nil
 }
 
-func (r *JobReconciler) ensurePrebuiltWorkloadInSync(ctx context.Context, wl *kueue.Workload, job GenericJob) (bool, error) {
-	var (
-		equivalent bool
-		err        error
-	)
-
+// isPrebuiltWorkloadInSync reports whether job is equivalent to its prebuilt workload wl.
+func (r *JobReconciler) isPrebuiltWorkloadInSync(ctx context.Context, wl *kueue.Workload, job GenericJob) (bool, error) {
 	if cj, implements := job.(ComposableJob); implements {
-		equivalent, err = cj.EquivalentToWorkload(ctx, r.client, wl)
-	} else {
-		equivalent, err = EquivalentToWorkload(ctx, r.client, job, wl)
+		return cj.EquivalentToWorkload(ctx, r.client, wl)
 	}
-
-	if !equivalent || err != nil {
-		if err != nil {
-			return false, err
-		}
-		// mark the workload as finished
-		msg := "The prebuilt workload is out of sync with its user job"
-		return false, workload.Finish(ctx, r.client, wl, kueue.WorkloadFinishedReasonOutOfSync, msg, r.clock)
-	}
-	return true, nil
+	return EquivalentToWorkload(ctx, r.client, job, wl)
 }
 
 // expectedRunningPodSets gets the expected podsets during the job execution, returns nil if the workload has no reservation or
