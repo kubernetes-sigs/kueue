@@ -129,28 +129,25 @@ func Test_GetResourceRequests(t *testing.T) {
 		"Two containers each using different claim templates": {
 			workload: utiltestingapi.MakeWorkload("wl", "ns1").
 				PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 1).
-					PodSpec(corev1.PodSpec{
-						Containers: []corev1.Container{
-							{
-								Name:  "c1",
-								Image: "pause",
-								Resources: corev1.ResourceRequirements{
-									Claims: []corev1.ResourceClaim{{Name: "req-a"}},
-								},
-							},
-							{
-								Name:  "c2",
-								Image: "pause",
-								Resources: corev1.ResourceRequirements{
-									Claims: []corev1.ResourceClaim{{Name: "req-b"}},
-								},
+					ResourceClaimTemplate("req-a", "claim-tmpl-1").
+					ResourceClaimTemplate("req-b", "claim-tmpl-2").
+					Containers(
+						corev1.Container{
+							Name:  "c1",
+							Image: "pause",
+							Resources: corev1.ResourceRequirements{
+								Claims: []corev1.ResourceClaim{{Name: "req-a"}},
 							},
 						},
-						ResourceClaims: []corev1.PodResourceClaim{
-							{Name: "req-a", ResourceClaimTemplateName: new("claim-tmpl-1")},
-							{Name: "req-b", ResourceClaimTemplateName: new("claim-tmpl-2")},
+						corev1.Container{
+							Name:  "c2",
+							Image: "pause",
+							Resources: corev1.ResourceRequirements{
+								Claims: []corev1.ResourceClaim{{Name: "req-b"}},
+							},
 						},
-					}).Obj()).
+					).
+					Obj()).
 				Obj(),
 			extraObjects: []runtime.Object{
 				utiltesting.MakeResourceClaimTemplate("claim-tmpl-2", "ns1").
@@ -165,27 +162,24 @@ func Test_GetResourceRequests(t *testing.T) {
 			extraObjects: []runtime.Object{testingdra.MakeDeviceClass("test-deviceclass-1").Obj()},
 			workload: utiltestingapi.MakeWorkload("wl", "ns1").
 				PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 1).
-					PodSpec(corev1.PodSpec{
-						Containers: []corev1.Container{
-							{
-								Name:  "c1",
-								Image: "pause",
-								Resources: corev1.ResourceRequirements{
-									Claims: []corev1.ResourceClaim{{Name: "req-a"}},
-								},
-							},
-							{
-								Name:  "c2",
-								Image: "pause",
-								Resources: corev1.ResourceRequirements{
-									Claims: []corev1.ResourceClaim{{Name: "req-a"}},
-								},
+					ResourceClaimTemplate("req-a", "claim-tmpl-1").
+					Containers(
+						corev1.Container{
+							Name:  "c1",
+							Image: "pause",
+							Resources: corev1.ResourceRequirements{
+								Claims: []corev1.ResourceClaim{{Name: "req-a"}},
 							},
 						},
-						ResourceClaims: []corev1.PodResourceClaim{
-							{Name: "req-a", ResourceClaimTemplateName: new("claim-tmpl-1")},
+						corev1.Container{
+							Name:  "c2",
+							Image: "pause",
+							Resources: corev1.ResourceRequirements{
+								Claims: []corev1.ResourceClaim{{Name: "req-a"}},
+							},
 						},
-					}).Obj()).
+					).
+					Obj()).
 				Obj(),
 			want: map[kueue.PodSetReference]corev1.ResourceList{"main": {"res-1": resource.MustParse("2")}},
 		},
@@ -198,20 +192,17 @@ func Test_GetResourceRequests(t *testing.T) {
 			},
 			workload: utiltestingapi.MakeWorkload("wl", "ns1").
 				PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 1).
-					PodSpec(corev1.PodSpec{
-						Containers: []corev1.Container{
-							{
-								Name:  "c",
-								Image: "pause",
-								Resources: corev1.ResourceRequirements{
-									Claims: []corev1.ResourceClaim{{Name: "req-x"}},
-								},
+					ResourceClaimTemplate("req-x", "claim-tmpl-3").
+					Containers(
+						corev1.Container{
+							Name:  "c",
+							Image: "pause",
+							Resources: corev1.ResourceRequirements{
+								Claims: []corev1.ResourceClaim{{Name: "req-x"}},
 							},
 						},
-						ResourceClaims: []corev1.PodResourceClaim{
-							{Name: "req-x", ResourceClaimTemplateName: new("claim-tmpl-3")},
-						},
-					}).Obj()).
+					).
+					Obj()).
 				Obj(),
 			want: map[kueue.PodSetReference]corev1.ResourceList{"main": {"res-1": resource.MustParse("2")}},
 		},
@@ -219,29 +210,26 @@ func Test_GetResourceRequests(t *testing.T) {
 			extraObjects: []runtime.Object{testingdra.MakeDeviceClass("test-deviceclass-1").Obj()},
 			workload: utiltestingapi.MakeWorkload("wl", "ns1").
 				PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 1).
-					PodSpec(corev1.PodSpec{
-						InitContainers: []corev1.Container{
-							{
-								Name:  "init",
-								Image: "pause",
-								Resources: corev1.ResourceRequirements{
-									Claims: []corev1.ResourceClaim{{Name: "rc"}},
-								},
+					ResourceClaimTemplate("rc", "claim-tmpl-1").
+					InitContainers(
+						corev1.Container{
+							Name:  "init",
+							Image: "pause",
+							Resources: corev1.ResourceRequirements{
+								Claims: []corev1.ResourceClaim{{Name: "rc"}},
 							},
 						},
-						Containers: []corev1.Container{
-							{
-								Name:  "main",
-								Image: "pause",
-								Resources: corev1.ResourceRequirements{
-									Claims: []corev1.ResourceClaim{{Name: "rc"}},
-								},
+					).
+					Containers(
+						corev1.Container{
+							Name:  "main",
+							Image: "pause",
+							Resources: corev1.ResourceRequirements{
+								Claims: []corev1.ResourceClaim{{Name: "rc"}},
 							},
 						},
-						ResourceClaims: []corev1.PodResourceClaim{
-							{Name: "rc", ResourceClaimTemplateName: new("claim-tmpl-1")},
-						},
-					}).Obj()).
+					).
+					Obj()).
 				Obj(),
 			want: map[kueue.PodSetReference]corev1.ResourceList{"main": {"res-1": resource.MustParse("2")}},
 		},
