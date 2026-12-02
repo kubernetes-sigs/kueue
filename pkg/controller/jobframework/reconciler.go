@@ -1069,7 +1069,11 @@ func (r *JobReconciler) shouldSuspendChildJob(ctx context.Context, childJob Gene
 				// that it has not adopted (set its owner reference) yet, or at an old
 				// slice that a not-yet-adopted slice replaced. Do not suspend the child
 				// job while an admitted slice of that slice chain exists.
-				admittedSlice, err := r.admittedSliceOfPrebuiltWorkload(ctx, ancestorJob)
+				prebuiltSlice, err := r.prebuiltWorkloadSlice(ctx, ancestorJob)
+				var admittedSlice *kueue.Workload
+				if err == nil {
+					admittedSlice, err = workloadslicing.FindLatestAdmittedWorkload(ctx, r.client, prebuiltSlice, false)
+				}
 				if err != nil {
 					err = fmt.Errorf("getting admitted slice of the prebuilt Workload for ancestor job %s: %w", klog.KObj(ancestorJob), err)
 					return false, utillogging.ErrorWithValues(err, "ancestorJob", klog.KObj(ancestorJob))
@@ -2571,9 +2575,15 @@ func (r *JobReconciler) handleJobWithNoWorkload(ctx context.Context, job Generic
 
 	prebuiltWorkload := PrebuiltWorkloadNameFor(job.Object())
 	if prebuiltWorkload != "" {
-		replacement, err := r.admittedReplacementOfPrebuiltSlice(ctx, object, prebuiltWorkload)
+		prebuiltSlice, err := r.prebuiltWorkloadSlice(ctx, object)
 		if err != nil {
 			return err
+		}
+		var replacement *kueue.Workload
+		if prebuiltSlice != nil && workloadslicing.IsReplaced(prebuiltSlice.Status) {
+			if replacement, err = workloadslicing.FindLatestAdmittedWorkload(ctx, r.client, prebuiltSlice, false); err != nil {
+				return err
+			}
 		}
 		if replacement == nil {
 			// Stop the job if not already suspended
@@ -2628,27 +2638,12 @@ func (r *JobReconciler) handleJobWithNoWorkload(ctx context.Context, job Generic
 	return nil
 }
 
-// admittedReplacementOfPrebuiltSlice returns the admitted, unfinished slice
-// that replaces the prebuilt workload of a workload-slice Job, when that
-// prebuilt workload was finished by a slice replacement. Otherwise, it returns nil.
-func (r *JobReconciler) admittedReplacementOfPrebuiltSlice(ctx context.Context, object client.Object, prebuiltWorkload string) (*kueue.Workload, error) {
-	if !workloadslicing.Enabled(object) {
-		return nil, nil
-	}
-	wl := &kueue.Workload{}
-	if err := r.client.Get(ctx, types.NamespacedName{Name: prebuiltWorkload, Namespace: object.GetNamespace()}, wl); err != nil {
-		return nil, client.IgnoreNotFound(err)
-	}
-	if !workloadslicing.IsReplaced(wl.Status) {
-		return nil, nil
-	}
-	return workloadslicing.FindLatestAdmittedWorkloadForSlice(ctx, r.client, wl.Namespace, workloadslicing.SliceName(wl))
-}
-
-// admittedSliceOfPrebuiltWorkload returns the latest admitted, unfinished slice
-// in the slice chain of the prebuilt workload of a workload-slice job, whether
-// or not the job owns that slice. Otherwise, it returns nil.
-func (r *JobReconciler) admittedSliceOfPrebuiltWorkload(ctx context.Context, object client.Object) (*kueue.Workload, error) {
+// prebuiltWorkloadSlice returns the prebuilt workload of a workload-slice job.
+// A job has no other link to its slice chain before it adopts (sets its owner
+// reference on) the slices, as on a MultiKueue worker. It returns nil when the
+// job is not a workload-slice job, has no prebuilt workload, or the prebuilt
+// workload is not found.
+func (r *JobReconciler) prebuiltWorkloadSlice(ctx context.Context, object client.Object) (*kueue.Workload, error) {
 	prebuiltWorkload := PrebuiltWorkloadNameFor(object)
 	if prebuiltWorkload == "" || !workloadslicing.Enabled(object) {
 		return nil, nil
@@ -2657,7 +2652,7 @@ func (r *JobReconciler) admittedSliceOfPrebuiltWorkload(ctx context.Context, obj
 	if err := r.client.Get(ctx, types.NamespacedName{Name: prebuiltWorkload, Namespace: object.GetNamespace()}, wl); err != nil {
 		return nil, client.IgnoreNotFound(err)
 	}
-	return workloadslicing.FindLatestAdmittedWorkloadForSlice(ctx, r.client, wl.Namespace, workloadslicing.SliceName(wl))
+	return wl, nil
 }
 
 func (r *JobReconciler) ignoreUnretryableError(log logr.Logger, err error) error {
