@@ -1387,12 +1387,6 @@ func (c *clustersReconciler) updateStatus(ctx context.Context, cluster *kueue.Mu
 		newCondition.Status = metav1.ConditionTrue
 	}
 
-	// if the condition is up-to-date
-	oldCondition := apimeta.FindStatusCondition(cluster.Status.Conditions, kueue.MultiKueueClusterActive)
-	if isConditionEqual(oldCondition, &newCondition) && oldCondition.ObservedGeneration == newCondition.ObservedGeneration {
-		return nil
-	}
-
 	apimeta.SetStatusCondition(&cluster.Status.Conditions, newCondition)
 	return c.localClient.Status().Update(ctx, cluster)
 }
