@@ -17,6 +17,7 @@ limitations under the License.
 package statefulset
 
 import (
+	"context"
 	"strings"
 	"testing"
 
@@ -30,7 +31,9 @@ import (
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/util/validation/field"
 	"k8s.io/component-base/featuregate"
+	ctrlcache "sigs.k8s.io/controller-runtime/pkg/cache"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 	"sigs.k8s.io/controller-runtime/pkg/webhook/admission"
 	leaderworkersetv1 "sigs.k8s.io/lws/api/leaderworkerset/v1"
 
@@ -472,8 +475,10 @@ func TestValidateUpdate(t *testing.T) {
 		objs         []runtime.Object
 		oldObj       *appsv1.StatefulSet
 		newObj       *appsv1.StatefulSet
-		wantErr      error
-		featureGates map[featuregate.Feature]bool
+		// failLimitRangeList makes listing the LimitRanges fail, as before the cache of the manager starts.
+		failLimitRangeList bool
+		wantErr            error
+		featureGates       map[featuregate.Feature]bool
 	}{
 		"no changes": {
 			oldObj: &appsv1.StatefulSet{
@@ -1314,6 +1319,31 @@ func TestValidateUpdate(t *testing.T) {
 				PodLevelLimit(corev1.ResourceMemory, "8Gi").
 				Obj(),
 		},
+		"allow changing the image without listing the LimitRanges": {
+			failLimitRangeList: true,
+			oldObj: testingstatefulset.MakeStatefulSet("test-sts", "test-ns").
+				Queue("test-queue").
+				Request(corev1.ResourceCPU, "1").
+				Obj(),
+			newObj: testingstatefulset.MakeStatefulSet("test-sts", "test-ns").
+				Queue("test-queue").
+				Request(corev1.ResourceCPU, "1").
+				Image("new-image", nil).
+				Obj(),
+		},
+		"listing the LimitRanges fails when a limit changes": {
+			failLimitRangeList: true,
+			oldObj: testingstatefulset.MakeStatefulSet("test-sts", "test-ns").
+				Queue("test-queue").
+				Request(corev1.ResourceCPU, "1").
+				Obj(),
+			newObj: testingstatefulset.MakeStatefulSet("test-sts", "test-ns").
+				Queue("test-queue").
+				Request(corev1.ResourceCPU, "1").
+				Limit(corev1.ResourceMemory, "1Gi").
+				Obj(),
+			wantErr: &ctrlcache.ErrCacheNotStarted{},
+		},
 		"allow adding a limit that equals the LimitRange default request of a resource that the container does not request": {
 			objs: []runtime.Object{
 				utiltesting.MakeLimitRange("limits", "test-ns").WithValue("DefaultRequest", corev1.ResourceMemory, "1Gi").Obj(),
@@ -1510,10 +1540,20 @@ func TestValidateUpdate(t *testing.T) {
 			integrationManager := newTestIntegrationManager(t)
 			t.Cleanup(integrationManager.EnableIntegrationsForTest(t, tc.integrations...))
 
-			client := utiltesting.NewClientBuilder(awv1beta2.AddToScheme, leaderworkersetv1.AddToScheme).
+			clientBuilder := utiltesting.NewClientBuilder(awv1beta2.AddToScheme, leaderworkersetv1.AddToScheme).
 				WithIndex(&corev1.LimitRange{}, indexer.LimitRangeHasContainerOrPodType, indexer.IndexLimitRangeHasContainerOrPodType).
-				WithRuntimeObjects(tc.objs...).
-				Build()
+				WithRuntimeObjects(tc.objs...)
+			if tc.failLimitRangeList {
+				clientBuilder = clientBuilder.WithInterceptorFuncs(interceptor.Funcs{
+					List: func(ctx context.Context, c client.WithWatch, list client.ObjectList, opts ...client.ListOption) error {
+						if _, ok := list.(*corev1.LimitRangeList); ok {
+							return &ctrlcache.ErrCacheNotStarted{}
+						}
+						return c.List(ctx, list, opts...)
+					},
+				})
+			}
+			client := clientBuilder.Build()
 
 			wh := &Webhook{
 				integrationManager: integrationManager,

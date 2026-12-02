@@ -17,6 +17,7 @@ limitations under the License.
 package disaggregatedset
 
 import (
+	"context"
 	"strings"
 	"testing"
 	"time"
@@ -28,6 +29,9 @@ import (
 	"k8s.io/apimachinery/pkg/util/intstr"
 	"k8s.io/apimachinery/pkg/util/validation/field"
 	"k8s.io/component-base/featuregate"
+	ctrlcache "sigs.k8s.io/controller-runtime/pkg/cache"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 	"sigs.k8s.io/controller-runtime/pkg/webhook/admission"
 	disaggregatedsetv1 "sigs.k8s.io/lws/api/disaggregatedset/v1"
 	leaderworkersetv1 "sigs.k8s.io/lws/api/leaderworkerset/v1"
@@ -816,7 +820,9 @@ func TestValidateUpdate(t *testing.T) {
 		objs         []runtime.Object
 		oldObj       *disaggregatedsetv1.DisaggregatedSet
 		newObj       *disaggregatedsetv1.DisaggregatedSet
-		wantErr      error
+		// failLimitRangeList makes listing the LimitRanges fail, as before the cache of the manager starts.
+		failLimitRangeList bool
+		wantErr            error
 	}{
 		"unrelated update of a DisaggregatedSet that exceeds the limits after Topology Aware Scheduling is enabled": {
 			featureGates: map[featuregate.Feature]bool{features.TopologyAwareScheduling: true},
@@ -1026,6 +1032,11 @@ func TestValidateUpdate(t *testing.T) {
 			oldObj: baseDS.Clone().Roles(baseRole).RoleStatus("prefill", 1).Obj(),
 			newObj: baseDS.Clone().Roles(baseRole.Clone().Image("new-image")).RoleStatus("prefill", 1).Obj(),
 		},
+		"changing the image without listing the LimitRanges": {
+			failLimitRangeList: true,
+			oldObj:             baseDS.Clone().Roles(baseRole).RoleStatus("prefill", 1).Obj(),
+			newObj:             baseDS.Clone().Roles(baseRole.Clone().Image("new-image")).RoleStatus("prefill", 1).Obj(),
+		},
 		"changing a TAS annotation": {
 			oldObj: baseDS.Clone().Roles(baseRole).RoleStatus("prefill", 1).Obj(),
 			newObj: baseDS.Clone().
@@ -1084,10 +1095,20 @@ func TestValidateUpdate(t *testing.T) {
 	for name, tc := range testCases {
 		t.Run(name, func(t *testing.T) {
 			features.SetFeatureGatesDuringTest(t, tc.featureGates)
-			client := utiltesting.NewClientBuilder().
+			clientBuilder := utiltesting.NewClientBuilder().
 				WithIndex(&corev1.LimitRange{}, indexer.LimitRangeHasContainerOrPodType, indexer.IndexLimitRangeHasContainerOrPodType).
-				WithRuntimeObjects(tc.objs...).
-				Build()
+				WithRuntimeObjects(tc.objs...)
+			if tc.failLimitRangeList {
+				clientBuilder = clientBuilder.WithInterceptorFuncs(interceptor.Funcs{
+					List: func(ctx context.Context, c client.WithWatch, list client.ObjectList, opts ...client.ListOption) error {
+						if _, ok := list.(*corev1.LimitRangeList); ok {
+							return &ctrlcache.ErrCacheNotStarted{}
+						}
+						return c.List(ctx, list, opts...)
+					},
+				})
+			}
+			client := clientBuilder.Build()
 			w := &Webhook{integrationManager: newTestIntegrationManager(t), client: client}
 			ctx, _ := utiltesting.ContextWithLog(t)
 			warns, err := w.ValidateUpdate(ctx, tc.oldObj, tc.newObj)

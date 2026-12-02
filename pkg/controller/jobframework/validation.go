@@ -40,6 +40,7 @@ import (
 	"k8s.io/apimachinery/pkg/util/sets"
 	"k8s.io/apimachinery/pkg/util/validation"
 	"k8s.io/apimachinery/pkg/util/validation/field"
+	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	jobset "sigs.k8s.io/jobset/api/jobset/v1alpha2"
 
@@ -426,9 +427,16 @@ func ResolveLimitRangeForPodSpecUpdates(ctx context.Context, c client.Client, na
 // sameEffectiveRequestInputs reports whether the fields that the effective
 // requests of the pods depend on are unchanged.
 func sameEffectiveRequestInputs(newPodSpec, oldPodSpec *corev1.PodSpec) bool {
-	return apiequality.Semantic.DeepEqual(newPodSpec.InitContainers, oldPodSpec.InitContainers) &&
-		apiequality.Semantic.DeepEqual(newPodSpec.Containers, oldPodSpec.Containers) &&
-		apiequality.Semantic.DeepEqual(newPodSpec.Resources, oldPodSpec.Resources)
+	sameInitContainers := slices.EqualFunc(newPodSpec.InitContainers, oldPodSpec.InitContainers, func(new, old corev1.Container) bool {
+		return apiequality.Semantic.DeepEqual(new.Resources, old.Resources) &&
+			ptr.Equal(new.RestartPolicy, old.RestartPolicy)
+	})
+	sameContainers := slices.EqualFunc(newPodSpec.Containers, oldPodSpec.Containers, func(new, old corev1.Container) bool {
+		return apiequality.Semantic.DeepEqual(new.Resources, old.Resources)
+	})
+	samePodResources := apiequality.Semantic.DeepEqual(newPodSpec.Resources, oldPodSpec.Resources)
+
+	return sameInitContainers && sameContainers && samePodResources
 }
 
 // hasWaitForPodsReadyAnnotationChanged reports whether the parsed WaitForPodsReady
