@@ -159,9 +159,9 @@ func TestLocalQueueReconcile(t *testing.T) {
 				}).
 				Obj(),
 			initialConsumedResources: queueafs.UsageLedgerEntry{
-				Resources: corev1.ResourceList{
+				Resources: queueafs.UsageFromResourceList(corev1.ResourceList{
 					corev1.ResourceCPU: resource.MustParse("8"),
-				},
+				}),
 				LastUpdate:      clock.Now().Add(-5 * time.Minute),
 				StatusAccounted: true,
 			},
@@ -198,9 +198,9 @@ func TestLocalQueueReconcile(t *testing.T) {
 					}).
 				Obj(),
 			wantConsumedResources: &queueafs.UsageLedgerEntry{
-				Resources: corev1.ResourceList{
+				Resources: queueafs.UsageFromResourceList(corev1.ResourceList{
 					corev1.ResourceCPU: resource.MustParse("6"),
-				},
+				}),
 				LastUpdate:      clock.Now(),
 				StatusAccounted: true,
 			},
@@ -304,9 +304,9 @@ func TestLocalQueueReconcile(t *testing.T) {
 				}).
 				Obj(),
 			initialConsumedResources: queueafs.UsageLedgerEntry{
-				Resources: corev1.ResourceList{
+				Resources: queueafs.UsageFromResourceList(corev1.ResourceList{
 					corev1.ResourceCPU: resource.MustParse("8"),
-				},
+				}),
 				LastUpdate:      now.Add(-5 * time.Minute),
 				StatusAccounted: true,
 			},
@@ -342,9 +342,9 @@ func TestLocalQueueReconcile(t *testing.T) {
 				}).
 				Obj(),
 			initialConsumedResources: queueafs.UsageLedgerEntry{
-				Resources: corev1.ResourceList{
+				Resources: queueafs.UsageFromResourceList(corev1.ResourceList{
 					corev1.ResourceCPU: resource.MustParse("8"),
-				},
+				}),
 				// A concurrent settlement stamped a LastUpdate later than now.
 				LastUpdate:      now.Add(5 * time.Minute),
 				StatusAccounted: true,
@@ -371,9 +371,9 @@ func TestLocalQueueReconcile(t *testing.T) {
 					}).
 				Obj(),
 			wantConsumedResources: &queueafs.UsageLedgerEntry{
-				Resources: corev1.ResourceList{
+				Resources: queueafs.UsageFromResourceList(corev1.ResourceList{
 					corev1.ResourceCPU: resource.MustParse("8"),
-				},
+				}),
 				// Monotonic: the stored timestamp keeps the later value.
 				LastUpdate:      now.Add(5 * time.Minute),
 				StatusAccounted: true,
@@ -399,9 +399,9 @@ func TestLocalQueueReconcile(t *testing.T) {
 				}).
 				Obj(),
 			initialConsumedResources: queueafs.UsageLedgerEntry{
-				Resources: corev1.ResourceList{
+				Resources: queueafs.UsageFromResourceList(corev1.ResourceList{
 					corev1.ResourceCPU: resource.MustParse("8"),
-				},
+				}),
 				LastUpdate:      clock.Now().Add(-5 * time.Minute),
 				StatusAccounted: true,
 			},
@@ -447,10 +447,10 @@ func TestLocalQueueReconcile(t *testing.T) {
 				}).
 				Obj(),
 			initialConsumedResources: queueafs.UsageLedgerEntry{
-				Resources: corev1.ResourceList{
+				Resources: queueafs.UsageFromResourceList(corev1.ResourceList{
 					corev1.ResourceCPU: resource.MustParse("8"),
 					resourceGPU:        resource.MustParse("16"),
-				},
+				}),
 				LastUpdate:      clock.Now().Add(-5 * time.Minute),
 				StatusAccounted: true,
 			},
@@ -509,9 +509,9 @@ func TestLocalQueueReconcile(t *testing.T) {
 				}).
 				Obj(),
 			initialConsumedResources: queueafs.UsageLedgerEntry{
-				Resources: corev1.ResourceList{
+				Resources: queueafs.UsageFromResourceList(corev1.ResourceList{
 					corev1.ResourceCPU: resource.MustParse("8"),
-				},
+				}),
 				LastUpdate:      clock.Now().Add(-5 * time.Minute),
 				StatusAccounted: true,
 			},
@@ -557,9 +557,9 @@ func TestLocalQueueReconcile(t *testing.T) {
 				}).
 				Obj(),
 			initialConsumedResources: queueafs.UsageLedgerEntry{
-				Resources: corev1.ResourceList{
+				Resources: queueafs.UsageFromResourceList(corev1.ResourceList{
 					corev1.ResourceCPU: resource.MustParse("8"),
-				},
+				}),
 				LastUpdate:      clock.Now().Add(-5 * time.Minute),
 				StatusAccounted: true,
 			},
@@ -595,9 +595,9 @@ func TestLocalQueueReconcile(t *testing.T) {
 				}).
 				Obj(),
 			initialConsumedResources: queueafs.UsageLedgerEntry{
-				Resources: corev1.ResourceList{
+				Resources: queueafs.UsageFromResourceList(corev1.ResourceList{
 					resourceGPU: resource.MustParse("8"),
-				},
+				}),
 				LastUpdate:      clock.Now().Add(-5 * time.Minute),
 				StatusAccounted: true,
 			},
@@ -643,9 +643,9 @@ func TestLocalQueueReconcile(t *testing.T) {
 				}).
 				Obj(),
 			initialConsumedResources: queueafs.UsageLedgerEntry{
-				Resources: corev1.ResourceList{
+				Resources: queueafs.UsageFromResourceList(corev1.ResourceList{
 					resourceGPU: resource.MustParse("8"),
-				},
+				}),
 				LastUpdate:      clock.Now().Add(-5 * time.Minute),
 				StatusAccounted: true,
 			},
@@ -695,9 +695,9 @@ func TestLocalQueueReconcile(t *testing.T) {
 					}).
 				Obj(),
 			initialConsumedResources: queueafs.UsageLedgerEntry{
-				Resources: corev1.ResourceList{
+				Resources: queueafs.UsageFromResourceList(corev1.ResourceList{
 					corev1.ResourceCPU: resource.MustParse("8"),
-				},
+				}),
 				LastUpdate:      clock.Now().Add(-4 * time.Minute),
 				StatusAccounted: true,
 			},
@@ -877,9 +877,9 @@ func TestLocalQueueReconcile(t *testing.T) {
 					}).
 				Obj(),
 			initialConsumedResources: queueafs.UsageLedgerEntry{
-				Resources: corev1.ResourceList{
+				Resources: queueafs.UsageFromResourceList(corev1.ResourceList{
 					corev1.ResourceCPU: resource.MustParse("2"),
-				},
+				}),
 				LastUpdate:      clock.Now().Add(-5 * time.Minute),
 				StatusAccounted: false,
 			},
@@ -910,9 +910,9 @@ func TestLocalQueueReconcile(t *testing.T) {
 					}).
 				Obj(),
 			wantConsumedResources: &queueafs.UsageLedgerEntry{
-				Resources: corev1.ResourceList{
+				Resources: queueafs.UsageFromResourceList(corev1.ResourceList{
 					corev1.ResourceCPU: resource.MustParse("7"),
-				},
+				}),
 				LastUpdate:      clock.Now(),
 				StatusAccounted: true,
 			},
@@ -945,9 +945,9 @@ func TestLocalQueueReconcile(t *testing.T) {
 					}).
 				Obj(),
 			initialConsumedResources: queueafs.UsageLedgerEntry{
-				Resources: corev1.ResourceList{
+				Resources: queueafs.UsageFromResourceList(corev1.ResourceList{
 					corev1.ResourceCPU: resource.MustParse("2"),
-				},
+				}),
 				LastUpdate:      clock.Now().Add(-5 * time.Minute),
 				StatusAccounted: true,
 			},
@@ -978,9 +978,9 @@ func TestLocalQueueReconcile(t *testing.T) {
 					}).
 				Obj(),
 			wantConsumedResources: &queueafs.UsageLedgerEntry{
-				Resources: corev1.ResourceList{
+				Resources: queueafs.UsageFromResourceList(corev1.ResourceList{
 					corev1.ResourceCPU: resource.MustParse("3"),
-				},
+				}),
 				LastUpdate:      clock.Now(),
 				StatusAccounted: true,
 			},
@@ -1001,9 +1001,9 @@ func TestLocalQueueReconcile(t *testing.T) {
 				}).
 				Obj(),
 			initialConsumedResources: queueafs.UsageLedgerEntry{
-				Resources: corev1.ResourceList{
+				Resources: queueafs.UsageFromResourceList(corev1.ResourceList{
 					corev1.ResourceCPU: resource.MustParse("500m"),
-				},
+				}),
 				// 1s ago: within the 5s sampling interval, so reconcile should skip.
 				LastUpdate:      clock.Now().Add(-1 * time.Second),
 				StatusAccounted: true,
@@ -1068,7 +1068,7 @@ func TestLocalQueueReconcile(t *testing.T) {
 			if tc.pendingEntryPenalty != nil {
 				// A pending entry penalty bypasses the sampling-interval guard so
 				// the tick runs even when the cached LastUpdate is not yet stale.
-				qManager.AfsUsageLedger.PushPenalty(utilqueue.Key(tc.localQueue), pendingWlKey, tc.pendingEntryPenalty, clock.Now())
+				qManager.AfsUsageLedger.PushPenalty(utilqueue.Key(tc.localQueue), pendingWlKey, queueafs.UsageFromResourceList(tc.pendingEntryPenalty), clock.Now())
 			}
 			reconciler := NewLocalQueueReconciler(cl, qManager, cqCache,
 				WithClock(clock),
@@ -1190,10 +1190,10 @@ func TestLocalQueueReconcileReportsAdmissionFairSharingUsageMetric(t *testing.T)
 		corev1.ResourceCPU: resource.MustParse("8"),
 		resourceGPU:        resource.MustParse("4"),
 	}, now.Add(-5*time.Minute))
-	qManager.AfsUsageLedger.PushPenalty(lqKey, pendingWlKey, corev1.ResourceList{
+	qManager.AfsUsageLedger.PushPenalty(lqKey, pendingWlKey, queueafs.UsageFromResourceList(corev1.ResourceList{
 		corev1.ResourceCPU: resource.MustParse("1"),
 		resourceGPU:        resource.MustParse("1"),
-	}, now)
+	}), now)
 
 	reconciler := NewLocalQueueReconciler(cl, qManager, cqCache,
 		WithClock(clock),
