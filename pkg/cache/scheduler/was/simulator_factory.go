@@ -43,8 +43,10 @@ import (
 var _ simulator.Factory = (*wasSimulatorFactory)(nil)
 
 // offlineHost is the API server address used when no rest config is given, e.g. in
-// unit tests. The ".invalid" TLD never resolves, and the read-only client rejects
-// mutating requests before they leave the process, so nothing reaches a cluster.
+// unit tests. Nothing is expected to contact it: the informers are backed by a fake
+// clientset (see newWASSimulatorFactory), and the simulation does not otherwise read
+// through the client. As safety nets, the ".invalid" TLD never resolves, and the
+// read-only client rejects mutating requests before they leave the process.
 const offlineHost = "https://no-apiserver.invalid"
 
 type wasSimulatorFactory struct {
