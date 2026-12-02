@@ -95,9 +95,8 @@ func BenchmarkTASFlavorSnapshot(b *testing.B) {
 
 	for topoName, topo := range topologies {
 		for modeName, mode := range modes {
-			flavors := max(1, topo.flavors)
-			name := fmt.Sprintf("%s/mode=%s", topoName, modeName)
-			b.Run(name, func(b *testing.B) {
+			b.Run(fmt.Sprintf("%s/mode=%s", topoName, modeName), func(b *testing.B) {
+				flavors := max(1, topo.flavors)
 				b.ReportAllocs()
 				_, log := utiltesting.ContextWithLog(b)
 
@@ -199,16 +198,14 @@ func BenchmarkTASFlavorAssignment(b *testing.B) {
 		b.Run(name, func(b *testing.B) {
 			b.ReportAllocs()
 			_, log := utiltesting.ContextWithLog(b)
-			topo := tc.topology
-			nodes := buildBenchNodes(topo)
-			levels := tc.levels
+			nodes := buildBenchNodes(tc.topology)
 
 			tasCache := NewTASCache(nil, resources.NewResourceFormatter())
 			for i := range nodes {
 				tasCache.SyncNode(&nodes[i])
 			}
 			flavorCache := tasCache.NewTASFlavorCache(
-				topologyInformation{Levels: levels},
+				topologyInformation{Levels: tc.levels},
 				flavorInformation{TopologyName: "default"},
 			)
 			snapshot, err := flavorCache.snapshot(b.Context(), log, nil)
@@ -216,7 +213,7 @@ func BenchmarkTASFlavorAssignment(b *testing.B) {
 				b.Fatalf("TASFlavorSnapshot creation failed: %v", err)
 			}
 
-			requests := balancedPlacementBenchRequests(topo, tc.withLeader)
+			requests := balancedPlacementBenchRequests(tc.topology, tc.withLeader)
 			_, readyNodes := tasCache.nodesCache.getAllNodes()
 			evaluator := newNativeNodeEvaluator(readyNodes)
 			result := snapshot.FindTopologyAssignmentsForFlavor(b.Context(), requests, WithNodeFeasibilityEvaluator(evaluator))
