@@ -217,6 +217,47 @@ func mergeJobStatus(local, remote *batchv1.JobStatus) *batchv1.JobStatus {
 	return merged
 }
 
+var _ jobframework.MultiKueueLocalStatusResetter = (*multiKueueAdapter)(nil)
+
+// ResetLocalStatus clears the Pod counts copied from the remote Job. No job
+// controller updates the status of a Job managed by MultiKueue, so once the
+// remote Job is gone, nothing else sets status.active back to zero. While it is
+// non-zero, Kueue cannot finish evicting the Workload, and the API server
+// rejects restoring the pod template of the suspended Job.
+// status.startTime is cleared only for a suspended Job, because the API server
+// does not allow removing it from a running one. Finished Jobs, Jobs being
+// deleted, and Jobs not managed by MultiKueue are left unchanged.
+func (b *multiKueueAdapter) ResetLocalStatus(ctx context.Context, localClient client.Client, key types.NamespacedName) error {
+	localJob := batchv1.Job{}
+	if err := localClient.Get(ctx, key, &localJob); err != nil {
+		return client.IgnoreNotFound(err)
+	}
+	if ptr.Deref(localJob.Spec.ManagedBy, "") != kueue.MultiKueueControllerName || !localJob.DeletionTimestamp.IsZero() {
+		return nil
+	}
+	if _, _, finished := fromObject(&localJob).Finished(ctx); finished {
+		return nil
+	}
+	suspended := ptr.Deref(localJob.Spec.Suspend, false)
+	if localJob.Status.Active == 0 && ptr.Deref(localJob.Status.Ready, 0) == 0 &&
+		ptr.Deref(localJob.Status.Terminating, 0) == 0 && (!suspended || localJob.Status.StartTime == nil) {
+		return nil
+	}
+	return clientutil.PatchStatus(ctx, localClient, &localJob, func() (bool, error) {
+		localJob.Status.Active = 0
+		if localJob.Status.Ready != nil {
+			localJob.Status.Ready = new(int32(0))
+		}
+		if localJob.Status.Terminating != nil {
+			localJob.Status.Terminating = new(int32(0))
+		}
+		if suspended {
+			localJob.Status.StartTime = nil
+		}
+		return true, nil
+	})
+}
+
 func (b *multiKueueAdapter) DeleteRemoteObject(ctx context.Context, _ client.Client, remoteClient client.Client, key types.NamespacedName) error {
 	job := batchv1.Job{}
 	job.SetName(key.Name)

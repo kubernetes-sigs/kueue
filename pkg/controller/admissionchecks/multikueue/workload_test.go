@@ -4684,9 +4684,11 @@ func TestWlReconcileResetsLocalStatus(t *testing.T) {
 		resetErr         error
 		// worker1OnStatusUpdateError fails the status updates on worker1.
 		worker1OnStatusUpdateError error
+		worker1Disconnected        bool
 
-		wantResetKeys []types.NamespacedName
-		wantError     error
+		wantResetKeys    []types.NamespacedName
+		wantRequeueAfter time.Duration
+		wantError        error
 		// wantErrors lists errors that the returned error must all match.
 		wantErrors          []error
 		wantWorker1Workload bool
@@ -4723,6 +4725,7 @@ func TestWlReconcileResetsLocalStatus(t *testing.T) {
 		"wl with reservation admitted by a remote does not reset the local status": {
 			managersWorkload:    *baseWorkloadBuilder.Clone().ReserveQuotaAt(admission, now).Obj(),
 			worker1Workloads:    []kueue.Workload{*admittedRemoteWorkload.DeepCopy()},
+			wantRequeueAfter:    defaultWorkerLostTimeout,
 			wantWorker1Workload: true,
 		},
 		"wl with a Ready admission check and no visible admitted remote does not reset the local status": {
@@ -4732,6 +4735,17 @@ func TestWlReconcileResetsLocalStatus(t *testing.T) {
 				ReserveQuotaAt(admission, now).
 				ClusterName("worker1").
 				Obj(),
+		},
+		"wl with reservation does not reset the local status while a worker is unavailable": {
+			managersWorkload:    *baseWorkloadBuilder.Clone().ReserveQuotaAt(admission, now).ClusterName("worker1").Obj(),
+			worker1Disconnected: true,
+			wantRequeueAfter:    defaultWorkerLostTimeout,
+		},
+		"wl without reservation resets the local status while a worker is unavailable": {
+			managersWorkload:    *baseWorkloadBuilder.Clone().Obj(),
+			worker1Disconnected: true,
+			wantResetKeys:       []types.NamespacedName{{Name: "job1", Namespace: TestNamespace}},
+			wantRequeueAfter:    defaultWorkerLostTimeout,
 		},
 		"reset error for wl with reservation does not block the nomination and is returned": {
 			managersWorkload:    *baseWorkloadBuilder.Clone().ReserveQuotaAt(admission, now).Obj(),
@@ -4801,7 +4815,9 @@ func TestWlReconcileResetsLocalStatus(t *testing.T) {
 					SubResourceApply: utiltesting.TreatSSAAsStrategicMergeForApplyConfiguration,
 				}).
 				Build())
-			w1remoteClient.connState.markConnected()
+			if !tc.worker1Disconnected {
+				w1remoteClient.connState.markConnected()
+			}
 			cRec.remoteClients["worker1"] = w1remoteClient
 
 			helper, _ := admissioncheck.NewMultiKueueStoreHelper(managerClient)
@@ -4819,7 +4835,10 @@ func TestWlReconcileResetsLocalStatus(t *testing.T) {
 				WithClock(t, fakeClock),
 			)
 
-			_, gotErr := reconciler.Reconcile(ctx, reconcile.Request{Name: "wl1", Namespace: TestNamespace})
+			gotResult, gotErr := reconciler.Reconcile(ctx, reconcile.Request{Name: "wl1", Namespace: TestNamespace})
+			if gotResult.RequeueAfter != tc.wantRequeueAfter {
+				t.Errorf("unexpected RequeueAfter, want %v, got %v", tc.wantRequeueAfter, gotResult.RequeueAfter)
+			}
 			if len(tc.wantErrors) > 0 {
 				for _, want := range tc.wantErrors {
 					if !errors.Is(gotErr, want) {

@@ -764,15 +764,25 @@ func (w *wlReconciler) reconcileGroup(ctx context.Context, group *wlGroup) (reco
 	// Reset it here too: if quota is reserved again before a reconcile sees the
 	// workload without one, step 2 never runs. A failed reset does not block the
 	// nomination; its error is returned so that the reconcile is retried.
-	resetErr := w.resetLocalStatus(ctx, group)
-	if resetErr != nil {
-		resetErr = fmt.Errorf("resetting local job status: %w", resetErr)
+	// The workload still holds quota here. Its remote job may still run on an
+	// unreachable worker, and eviction cleared status.clusterName, so wait until
+	// every worker is reachable: the copied status keeps the quota until then.
+	var resetErr error
+	var retryResetAfter time.Duration
+	if len(group.unavailableClusters) > 0 {
+		log.V(3).Info("Deferring the reset of the local job status, some clusters are unavailable", "unavailableClusters", group.unavailableClusters, "retryAfter", w.workerLostTimeout)
+		retryResetAfter = w.workerLostTimeout
+	} else if err := w.resetLocalStatus(ctx, group); err != nil {
+		resetErr = fmt.Errorf("resetting local job status: %w", err)
 	}
 
 	// 7. Open the preemption gate if applicable
 	requeueAfterSynchronize, err := w.openNextPreemptionGate(ctx, group)
 	if err != nil {
 		return reconcile.Result{}, errors.Join(resetErr, err)
+	}
+	if retryResetAfter > 0 && (requeueAfterSynchronize == 0 || retryResetAfter < requeueAfterSynchronize) {
+		requeueAfterSynchronize = retryResetAfter
 	}
 
 	// 8. Skip nomination while eviction is still in progress or the
