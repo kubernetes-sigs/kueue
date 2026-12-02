@@ -260,6 +260,7 @@ type upgradeCase struct {
 	noKueueConfig            bool
 	wantErr                  string
 	notes                    string
+	unexpectedNotes          string
 }
 
 func runCases(t *testing.T, cases map[string]upgradeCase) {
@@ -300,12 +301,15 @@ func runCase(t *testing.T, tc upgradeCase) {
 	check(t, "Populator configuration", tc.populator, configMaps[populatorConfigMap])
 	check(t, "container images", tc.images, containerImages(t, rel.Manifest))
 	check(t, "saved values", tc.saved, rel.Config)
-	if tc.notes != "" {
+	if tc.notes != "" || tc.unexpectedNotes != "" {
 		if rel.Info == nil {
 			t.Fatal("Release has no notes information")
 		}
-		if !strings.Contains(rel.Info.Notes, tc.notes) {
+		if tc.notes != "" && !strings.Contains(rel.Info.Notes, tc.notes) {
 			t.Errorf("Release notes %q do not contain %q", rel.Info.Notes, tc.notes)
+		}
+		if tc.unexpectedNotes != "" && strings.Contains(rel.Info.Notes, tc.unexpectedNotes) {
+			t.Errorf("Release notes %q contain unexpected %q", rel.Info.Notes, tc.unexpectedNotes)
 		}
 	}
 }
