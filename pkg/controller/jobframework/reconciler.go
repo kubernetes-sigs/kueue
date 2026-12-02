@@ -1065,7 +1065,16 @@ func (r *JobReconciler) shouldSuspendChildJob(ctx context.Context, childJob Gene
 			return false, utillogging.ErrorWithValues(err, "ancestorJob", klog.KObj(ancestorJob))
 		} else {
 			if ancestorNotFinishedWorkload == nil {
-				return true, nil
+				// With MultiKueue autoscaling, the ancestor can point at a prebuilt slice
+				// that it has not adopted (set its owner reference) yet, or at an old
+				// slice that a not-yet-adopted slice replaced. Do not suspend the child
+				// job while an admitted slice of that slice chain exists.
+				admittedSlice, err := r.admittedSliceOfPrebuiltWorkload(ctx, ancestorJob)
+				if err != nil {
+					err = fmt.Errorf("getting admitted slice of the prebuilt Workload for ancestor job %s: %w", klog.KObj(ancestorJob), err)
+					return false, utillogging.ErrorWithValues(err, "ancestorJob", klog.KObj(ancestorJob))
+				}
+				return admittedSlice == nil, nil
 			}
 			if workloadslicing.Enabled(childJob.Object()) || workloadslicing.Enabled(ancestorJob) {
 				// With workload slicing, during autoscaling-up, there will be two workloads at certain time for workload slice
@@ -2632,6 +2641,21 @@ func (r *JobReconciler) admittedReplacementOfPrebuiltSlice(ctx context.Context, 
 	}
 	if !workloadslicing.IsReplaced(wl.Status) {
 		return nil, nil
+	}
+	return workloadslicing.FindLatestAdmittedWorkloadForSlice(ctx, r.client, wl.Namespace, workloadslicing.SliceName(wl))
+}
+
+// admittedSliceOfPrebuiltWorkload returns the latest admitted, unfinished slice
+// in the slice chain of the prebuilt workload of a workload-slice job, whether
+// or not the job owns that slice. Otherwise, it returns nil.
+func (r *JobReconciler) admittedSliceOfPrebuiltWorkload(ctx context.Context, object client.Object) (*kueue.Workload, error) {
+	prebuiltWorkload := PrebuiltWorkloadNameFor(object)
+	if prebuiltWorkload == "" || !workloadslicing.Enabled(object) {
+		return nil, nil
+	}
+	wl := &kueue.Workload{}
+	if err := r.client.Get(ctx, types.NamespacedName{Name: prebuiltWorkload, Namespace: object.GetNamespace()}, wl); err != nil {
+		return nil, client.IgnoreNotFound(err)
 	}
 	return workloadslicing.FindLatestAdmittedWorkloadForSlice(ctx, r.client, wl.Namespace, workloadslicing.SliceName(wl))
 }
