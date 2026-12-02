@@ -23,6 +23,7 @@ import (
 	"time"
 
 	"github.com/go-logr/logr"
+	"github.com/google/go-cmp/cmp"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -31,6 +32,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	kueue "sigs.k8s.io/kueue/apis/kueue/v1beta2"
+	"sigs.k8s.io/kueue/pkg/constants"
 	coreindexer "sigs.k8s.io/kueue/pkg/controller/core/indexer"
 	"sigs.k8s.io/kueue/pkg/features"
 	"sigs.k8s.io/kueue/pkg/util/tas"
@@ -833,6 +835,42 @@ func TestDeletedTASIntentDetachesOnPodAttributionChange(t *testing.T) {
 				t.Fatal("attribution change left stale intent indexes")
 			}
 		})
+	}
+}
+
+func TestDeletedTASIntentPreservedOnPodSetLabelChange(t *testing.T) {
+	cache := &nonTasUsageCache{}
+	wl := utiltestingapi.MakeWorkload("victim", "ns").Obj()
+	wl.UID = "old"
+	wl.Status.Conditions = []metav1.Condition{{Type: kueue.WorkloadEvicted, Status: metav1.ConditionTrue}}
+
+	pod := makePod("bound", "ns", "node-a", "1")
+	pod.UID = "old-pod"
+	pod.Annotations = map[string]string{kueue.WorkloadAnnotation: wl.Name}
+	pod.Labels = map[string]string{constants.PodSetLabel: "ps-old"}
+	cache.updateTAS(pod, logr.Discard())
+	cache.observeWorkload(wl)
+	cache.deleteWorkload(workload.Key(wl), wl.UID)
+
+	pod.Labels[constants.PodSetLabel] = "ps-new"
+	gotChangedNode := cache.updateTAS(pod, logr.Discard())
+	if diff := cmp.Diff("node-a", gotChangedNode); diff != "" {
+		t.Fatalf("Unexpected changed node after PodSet label update (-want,+got):\n%s", diff)
+	}
+	usage, residual := cache.unreservedTASUsageAndPods(nil)
+	if len(residual) != 1 || !residual[0].releasing || usage["node-a"].ResourceValue(corev1.ResourceCPU).CmpInt64(1000) != 0 {
+		t.Fatalf("PodSet label update dropped frozen release intent or physical usage: pods=%v, usage=%v", residual, usage)
+	}
+	if len(cache.releasingTASWorkloads) != 1 || len(cache.deletedWorkloadsByPod) != 1 {
+		t.Fatalf("expected frozen release intent indexes to be preserved, got releasing=%d byPod=%d",
+			len(cache.releasingTASWorkloads), len(cache.deletedWorkloadsByPod))
+	}
+
+	pod.UID = "replacement"
+	cache.updateTAS(pod, logr.Discard())
+	_, residualAfterUIDChange := cache.unreservedTASUsageAndPods(nil)
+	if len(residualAfterUIDChange) != 1 || residualAfterUIDChange[0].releasing {
+		t.Fatalf("Pod UID replacement retained frozen release intent: pods=%v", residualAfterUIDChange)
 	}
 }
 

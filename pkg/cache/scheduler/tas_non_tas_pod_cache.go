@@ -199,7 +199,7 @@ func (n *nonTasUsageCache) updateTASPodUsage(pod *corev1.Pod, log logr.Logger) s
 	}
 	n.addTASNodeUsage(value)
 	if oldNode != value.node || identityChanged ||
-		(hadOld && (old.deleting != value.deleting || requestsDecreased(old.usage, value.usage))) {
+		(hadOld && (old.podSet != value.podSet || old.deleting != value.deleting || requestsDecreased(old.usage, value.usage))) {
 		return oldNode
 	}
 	return ""
@@ -233,7 +233,6 @@ func newTASPodUsageValue(pod *corev1.Pod) tasPodUsageValue {
 
 func (p tasPodUsageValue) sameReservationIdentity(other tasPodUsageValue) bool {
 	return p.podUID == other.podUID && p.workload == other.workload && p.sliceWorkload == other.sliceWorkload &&
-		p.podSet == other.podSet &&
 		p.ownerUID == other.ownerUID && p.ownerKind == other.ownerKind && p.ownerAPIVersion == other.ownerAPIVersion
 }
 
@@ -363,17 +362,26 @@ type coveredFlavorDomains struct {
 }
 
 type tasReservedWorkload struct {
-	info           *workload.Info
-	partial        bool
-	coveredPodSets sets.Set[kueue.PodSetReference]
-	coveredDomains []coveredFlavorDomains
+	info                 *workload.Info
+	partial              bool
+	coveredPodSetDomains map[kueue.PodSetReference][]coveredFlavorDomains
+	coveredDomains       []coveredFlavorDomains
 }
 
 type tasReservationMatcher struct {
-	owners         tasReservationOwnerIndex
-	partial        bool
-	coveredPodSets sets.Set[kueue.PodSetReference]
-	coveredDomains []coveredFlavorDomains
+	owners               tasReservationOwnerIndex
+	partial              bool
+	coveredPodSetDomains map[kueue.PodSetReference][]coveredFlavorDomains
+	coveredDomains       []coveredFlavorDomains
+}
+
+func coveredDomainsMatchNode(entries []coveredFlavorDomains, nodeName string) bool {
+	for _, entry := range entries {
+		if domainID, ok := entry.tasSnap.usageDomainIDForNode(nodeName); ok && entry.domains.Has(domainID) {
+			return true
+		}
+	}
+	return false
 }
 
 func (m tasReservationMatcher) covers(pod tasPodUsageValue) bool {
@@ -384,14 +392,9 @@ func (m tasReservationMatcher) covers(pod tasPodUsageValue) bool {
 		return true
 	}
 	if pod.podSet != "" {
-		return m.coveredPodSets.Has(pod.podSet)
+		return coveredDomainsMatchNode(m.coveredPodSetDomains[pod.podSet], pod.node)
 	}
-	for _, entry := range m.coveredDomains {
-		if domainID, ok := entry.tasSnap.nodeToDomain[pod.node]; ok && entry.domains.Has(domainID) {
-			return true
-		}
-	}
-	return false
+	return coveredDomainsMatchNode(m.coveredDomains, pod.node)
 }
 
 // unreservedTASUsage builds the residual physical usage from the Pod event
@@ -449,10 +452,10 @@ func (n *nonTasUsageCache) unreservedTASUsageAndPods(reserved map[workload.Refer
 			continue
 		}
 		matcher := tasReservationMatcher{
-			owners:         newTASReservationOwnerIndex(info.Obj),
-			partial:        entry.partial,
-			coveredPodSets: entry.coveredPodSets,
-			coveredDomains: entry.coveredDomains,
+			owners:               newTASReservationOwnerIndex(info.Obj),
+			partial:              entry.partial,
+			coveredPodSetDomains: entry.coveredPodSetDomains,
+			coveredDomains:       entry.coveredDomains,
 		}
 		matchersByRef[ref] = append(matchersByRef[ref], matcher)
 		for _, alias := range workload.Aliases(info.Obj) {

@@ -369,20 +369,21 @@ func TestCacheResourceFlavorTopologyMutation(t *testing.T) {
 	)
 
 	cases := map[string]struct {
-		featureGates             map[featuregate.Feature]bool
-		extraTopologies          []*kueue.Topology
-		initialWorkloads         []*kueue.Workload
-		initialTASPods           []*corev1.Pod
-		initialNonTASPods        []*corev1.Pod
-		flavorUpdates            []*kueue.ResourceFlavor
-		wantTASCachePresent      bool
-		wantTopology             kueue.TopologyReference
-		wantReadinessStatus      metav1.ConditionStatus
-		wantReadinessReason      string
-		wantCQInactiveInSnapshot bool
-		wantIsTASOnly            bool
-		wantFlavorInSnapshot     bool
-		wantSerializedCapacity   string
+		featureGates               map[featuregate.Feature]bool
+		extraTopologies            []*kueue.Topology
+		initialWorkloads           []*kueue.Workload
+		initialTASPods             []*corev1.Pod
+		workloadsAfterFirstUpdate  []*kueue.Workload
+		nonTASPodsAfterFirstUpdate []*corev1.Pod
+		flavorUpdates              []*kueue.ResourceFlavor
+		wantTASCachePresent        bool
+		wantTopology               kueue.TopologyReference
+		wantReadinessStatus        metav1.ConditionStatus
+		wantReadinessReason        string
+		wantCQInactiveInSnapshot   bool
+		wantIsTASOnly              bool
+		wantFlavorInSnapshot       bool
+		wantSerializedCapacity     string
 	}{
 		"unsetting topologyName drops TAS cache and keeps CQ active and workload admitted": {
 			initialWorkloads:     []*kueue.Workload{wl1},
@@ -426,10 +427,11 @@ func TestCacheResourceFlavorTopologyMutation(t *testing.T) {
 			wantSerializedCapacity: wantOnlyWl1Capacity,
 		},
 		"re-setting topologyName accounts earlier TAS reservation and bound non-TAS pod": {
-			featureGates:      map[featuregate.Feature]bool{features.TASResidualPodAccounting: true},
-			initialWorkloads:  []*kueue.Workload{wl1, wl2},
-			initialTASPods:    []*corev1.Pod{wl1Pod},
-			initialNonTASPods: []*corev1.Pod{wl2Pod},
+			featureGates:               map[featuregate.Feature]bool{features.TASResidualPodAccounting: true},
+			initialWorkloads:           []*kueue.Workload{wl1},
+			initialTASPods:             []*corev1.Pod{wl1Pod},
+			workloadsAfterFirstUpdate:  []*kueue.Workload{wl2},
+			nonTASPodsAfterFirstUpdate: []*corev1.Pod{wl2Pod},
 			flavorUpdates: []*kueue.ResourceFlavor{
 				utiltestingapi.MakeResourceFlavor("tas-flavor").NodeLabel("node-group", "tas").Obj(),
 				utiltestingapi.MakeResourceFlavor("tas-flavor").NodeLabel("node-group", "tas").TopologyName(topoA.Name).Obj(),
@@ -541,12 +543,19 @@ func TestCacheResourceFlavorTopologyMutation(t *testing.T) {
 			for _, pod := range tc.initialTASPods {
 				c.TASCache().UpdateTASPodUsage(pod.DeepCopy(), log)
 			}
-			for _, pod := range tc.initialNonTASPods {
-				c.TASCache().UpdateNonTASUsage(pod.DeepCopy(), log)
-			}
 
-			for _, rf := range tc.flavorUpdates {
+			for i, rf := range tc.flavorUpdates {
 				c.AddOrUpdateResourceFlavor(log, rf.DeepCopy())
+				if i == 0 {
+					for _, wl := range tc.workloadsAfterFirstUpdate {
+						if !c.AddOrUpdateWorkload(ctx, log, wl.DeepCopy()) {
+							t.Fatalf("expected workload %s to be added to cache after first flavor update", wl.Name)
+						}
+					}
+					for _, pod := range tc.nonTASPodsAfterFirstUpdate {
+						c.TASCache().UpdateNonTASUsage(pod.DeepCopy(), log)
+					}
+				}
 			}
 
 			gotFlavorCache := c.TASCache().Get(tasFlavorName)
@@ -574,6 +583,11 @@ func TestCacheResourceFlavorTopologyMutation(t *testing.T) {
 				t.Errorf("cq.isTASOnly() = %t, want %t", cqObj.isTASOnly(), tc.wantIsTASOnly)
 			}
 			for _, wl := range tc.initialWorkloads {
+				if _, ok := cqObj.Workloads[workload.Key(wl)]; !ok {
+					t.Errorf("expected workload %s to remain in cq.Workloads", wl.Name)
+				}
+			}
+			for _, wl := range tc.workloadsAfterFirstUpdate {
 				if _, ok := cqObj.Workloads[workload.Key(wl)]; !ok {
 					t.Errorf("expected workload %s to remain in cq.Workloads", wl.Name)
 				}
@@ -1099,6 +1113,435 @@ func TestCacheMultiPodSetUnsetFlavorPreservesPhysicalUsage(t *testing.T) {
 			}
 			if diff := cmp.Diff(tc.wantAfterReset, gotAfterReset); diff != "" {
 				t.Errorf("Unexpected capacity after re-setting flavor-f (-want +got):\n%s", diff)
+			}
+		})
+	}
+}
+
+func TestCachePartiallyCoveredPodSetDomainsPreservesUncoveredNodeUsage(t *testing.T) {
+	const (
+		cqName     = kueue.ClusterQueueReference("cq")
+		flavorF    = kueue.ResourceFlavorReference("flavor-f")
+		flavorRack = kueue.ResourceFlavorReference("flavor-rack")
+	)
+
+	cases := map[string]struct {
+		labelPodSet bool
+	}{
+		"labeled Pods keep uncovered node-b charged on rack flavor":   {labelPodSet: true},
+		"unlabeled Pods keep uncovered node-b charged on rack flavor": {labelPodSet: false},
+	}
+
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			features.SetFeatureGatesDuringTest(t, map[featuregate.Feature]bool{
+				features.TASResidualPodAccounting:       true,
+				features.TASNodeFeasibilityForAllLevels: true,
+			})
+			ctx, log := utiltesting.ContextWithLog(t)
+
+			clientBuilder := utiltesting.NewClientBuilder()
+			if err := utiltesting.AsIndexer(clientBuilder).IndexField(ctx, &corev1.LimitRange{},
+				coreindexer.LimitRangeHasContainerOrPodType, coreindexer.IndexLimitRangeHasContainerOrPodType); err != nil {
+				t.Fatalf("setting up LimitRange index: %v", err)
+			}
+			if err := tasindexer.SetupIndexes(ctx, utiltesting.AsIndexer(clientBuilder)); err != nil {
+				t.Fatalf("setting up TAS indexes: %v", err)
+			}
+
+			c := New(clientBuilder.Build())
+			topoHost := utiltestingapi.MakeDefaultOneLevelTopology("topo-host")
+			topoRack := utiltestingapi.MakeTopology("topo-rack").
+				Levels(utiltesting.DefaultRackTopologyLevel).
+				Obj()
+			c.AddOrUpdateTopology(log, topoHost)
+			c.AddOrUpdateTopology(log, topoRack)
+
+			c.AddOrUpdateResourceFlavor(log, utiltestingapi.MakeResourceFlavor(string(flavorF)).
+				NodeLabel("pool-f", "true").
+				TopologyName(topoHost.Name).
+				Obj())
+			c.AddOrUpdateResourceFlavor(log, utiltestingapi.MakeResourceFlavor(string(flavorRack)).
+				NodeLabel("pool-rack", "true").
+				TopologyName(topoRack.Name).
+				Obj())
+
+			c.TASCache().SyncNode(testingnode.MakeNode("node-a").
+				Label("pool-f", "true").
+				Label("only-a", "true").
+				Label("pool-rack", "true").
+				Label(utiltesting.DefaultRackTopologyLevel, "rack-1").
+				Label(corev1.LabelHostname, "node-a").
+				StatusAllocatable(corev1.ResourceList{
+					corev1.ResourceCPU:  resource.MustParse("4"),
+					corev1.ResourcePods: resource.MustParse("10"),
+				}).
+				Ready().
+				Obj())
+			c.TASCache().SyncNode(testingnode.MakeNode("node-b").
+				Label("pool-f", "true").
+				Label("pool-rack", "true").
+				Label(utiltesting.DefaultRackTopologyLevel, "rack-2").
+				Label(corev1.LabelHostname, "node-b").
+				StatusAllocatable(corev1.ResourceList{
+					corev1.ResourceCPU:  resource.MustParse("4"),
+					corev1.ResourcePods: resource.MustParse("10"),
+				}).
+				Ready().
+				Obj())
+
+			cq := utiltestingapi.MakeClusterQueue(string(cqName)).
+				ResourceGroup(
+					*utiltestingapi.MakeFlavorQuotas(string(flavorF)).Resource(corev1.ResourceCPU, "10").Obj(),
+					*utiltestingapi.MakeFlavorQuotas(string(flavorRack)).Resource(corev1.ResourceCPU, "10").Obj(),
+				).
+				Obj()
+			if err := c.AddClusterQueue(ctx, cq); err != nil {
+				t.Fatalf("adding ClusterQueue: %v", err)
+			}
+
+			wl := utiltestingapi.MakeWorkload("wl", "ns").
+				PodSets(*utiltestingapi.MakePodSet("worker", 2).
+					RequiredTopologyRequest(corev1.LabelHostname).
+					Request(corev1.ResourceCPU, "2").
+					Obj()).
+				ReserveQuotaAt(utiltestingapi.MakeAdmission(cqName).PodSets(
+					utiltestingapi.MakePodSetAssignment("worker").
+						Assignment(corev1.ResourceCPU, flavorF, "4").
+						Count(2).
+						TopologyAssignment(utiltestingapi.MakeTopologyAssignment([]string{corev1.LabelHostname}).
+							Domain(utiltestingapi.MakeTopologyDomainAssignment([]string{"node-a"}, 1).Obj()).
+							Domain(utiltestingapi.MakeTopologyDomainAssignment([]string{"node-b"}, 1).Obj()).
+							Obj()).
+						Obj(),
+				).Obj(), time.Now()).
+				Obj()
+			if !c.AddOrUpdateWorkload(ctx, log, wl) {
+				t.Fatal("expected workload to be added to cache")
+			}
+
+			podA := testingpod.MakePod("pod-a", "ns").
+				NodeName("node-a").
+				Request(corev1.ResourceCPU, "2").
+				Annotation(kueue.WorkloadAnnotation, wl.Name)
+			podB := testingpod.MakePod("pod-b", "ns").
+				NodeName("node-b").
+				Request(corev1.ResourceCPU, "2").
+				Annotation(kueue.WorkloadAnnotation, wl.Name)
+			if tc.labelPodSet {
+				podA = podA.Label(constants.PodSetLabel, "worker")
+				podB = podB.Label(constants.PodSetLabel, "worker")
+			}
+			c.TASCache().UpdateTASPodUsage(podA.Obj(), log)
+			c.TASCache().UpdateTASPodUsage(podB.Obj(), log)
+
+			// Narrow flavor-f so it selects only node-a while flavor-rack still selects node-b.
+			c.AddOrUpdateResourceFlavor(log, utiltestingapi.MakeResourceFlavor(string(flavorF)).
+				NodeLabel("only-a", "true").
+				TopologyName(topoHost.Name).
+				Obj())
+
+			snap, err := c.Snapshot(ctx)
+			if err != nil {
+				t.Fatalf("building snapshot: %v", err)
+			}
+
+			gotHostCap, err := snap.ClusterQueue(cqName).TASFlavors[flavorF].SerializeFreeCapacityPerDomain()
+			if err != nil {
+				t.Fatalf("serializing flavor-f capacity: %v", err)
+			}
+			wantHostCap := `{"node-a":{"freeCapacity":{"cpu":"4","pods":"10"},"tasUsage":{"cpu":"2","pods":"1"}}}`
+			if diff := cmp.Diff(wantHostCap, gotHostCap); diff != "" {
+				t.Errorf("Unexpected flavor-f capacity (-want,+got):\n%s", diff)
+			}
+
+			gotRackCap, err := snap.ClusterQueue(cqName).TASFlavors[flavorRack].SerializeFreeCapacityPerDomain()
+			if err != nil {
+				t.Fatalf("serializing flavor-rack capacity: %v", err)
+			}
+			wantRackCap := `{"node-a":{"freeCapacity":{"cpu":"4","pods":"10"},"tasUsage":{}},"node-b":{"freeCapacity":{"cpu":"2","pods":"9"},"tasUsage":{}},"rack-1":{"freeCapacity":{"cpu":"4","pods":"10"},"tasUsage":{}},"rack-2":{"freeCapacity":{"cpu":"2","pods":"9"},"tasUsage":{}}}`
+			if diff := cmp.Diff(wantRackCap, gotRackCap); diff != "" {
+				t.Errorf("Unexpected flavor-rack capacity (-want,+got):\n%s", diff)
+			}
+		})
+	}
+}
+
+func TestCachePropagatedHostnameTASUsageNotDoubleCounted(t *testing.T) {
+	const (
+		cqName  = kueue.ClusterQueueReference("cq")
+		flavorF = kueue.ResourceFlavorReference("flavor-f")
+		flavorG = kueue.ResourceFlavorReference("flavor-g")
+	)
+
+	topoHost := utiltestingapi.MakeDefaultOneLevelTopology("topo-host")
+
+	cases := map[string]struct {
+		flavorFUpdate *kueue.ResourceFlavor
+		wantFlavorG   string
+	}{
+		"selector stops matching node while topologyName stays set": {
+			flavorFUpdate: utiltestingapi.MakeResourceFlavor(string(flavorF)).
+				NodeLabel("pool-f", "other").
+				TopologyName(topoHost.Name).
+				Obj(),
+			wantFlavorG: `{"node-a":{"freeCapacity":{"cpu":"4","pods":"10"},"tasUsage":{"cpu":"2","pods":"1"}}}`,
+		},
+		"unsetting topologyName stops propagation and charges bound Pod as physical usage": {
+			flavorFUpdate: utiltestingapi.MakeResourceFlavor(string(flavorF)).
+				NodeLabel("pool-f", "true").
+				Obj(),
+			wantFlavorG: `{"node-a":{"freeCapacity":{"cpu":"2","pods":"9"},"tasUsage":{}}}`,
+		},
+	}
+
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			features.SetFeatureGateDuringTest(t, features.TASResidualPodAccounting, true)
+			ctx, log := utiltesting.ContextWithLog(t)
+
+			clientBuilder := utiltesting.NewClientBuilder()
+			if err := utiltesting.AsIndexer(clientBuilder).IndexField(ctx, &corev1.LimitRange{},
+				coreindexer.LimitRangeHasContainerOrPodType, coreindexer.IndexLimitRangeHasContainerOrPodType); err != nil {
+				t.Fatalf("setting up LimitRange index: %v", err)
+			}
+			if err := tasindexer.SetupIndexes(ctx, utiltesting.AsIndexer(clientBuilder)); err != nil {
+				t.Fatalf("setting up TAS indexes: %v", err)
+			}
+
+			c := New(clientBuilder.Build())
+			c.AddOrUpdateTopology(log, topoHost.DeepCopy())
+			c.AddOrUpdateResourceFlavor(log, utiltestingapi.MakeResourceFlavor(string(flavorF)).
+				NodeLabel("pool-f", "true").
+				TopologyName(topoHost.Name).
+				Obj())
+			c.AddOrUpdateResourceFlavor(log, utiltestingapi.MakeResourceFlavor(string(flavorG)).
+				NodeLabel("pool-g", "true").
+				TopologyName(topoHost.Name).
+				Obj())
+
+			c.TASCache().SyncNode(testingnode.MakeNode("node-a").
+				Label("pool-f", "true").
+				Label("pool-g", "true").
+				Label(corev1.LabelHostname, "node-a").
+				StatusAllocatable(corev1.ResourceList{
+					corev1.ResourceCPU:  resource.MustParse("4"),
+					corev1.ResourcePods: resource.MustParse("10"),
+				}).
+				Ready().
+				Obj())
+
+			cq := utiltestingapi.MakeClusterQueue(string(cqName)).
+				ResourceGroup(
+					*utiltestingapi.MakeFlavorQuotas(string(flavorF)).Resource(corev1.ResourceCPU, "10").Obj(),
+					*utiltestingapi.MakeFlavorQuotas(string(flavorG)).Resource(corev1.ResourceCPU, "10").Obj(),
+				).
+				Obj()
+			if err := c.AddClusterQueue(ctx, cq); err != nil {
+				t.Fatalf("adding ClusterQueue: %v", err)
+			}
+
+			wl := utiltestingapi.MakeWorkload("wl", "ns").
+				PodSets(*utiltestingapi.MakePodSet("worker", 1).
+					RequiredTopologyRequest(corev1.LabelHostname).
+					Request(corev1.ResourceCPU, "2").
+					Obj()).
+				ReserveQuotaAt(utiltestingapi.MakeAdmission(cqName).PodSets(
+					utiltestingapi.MakePodSetAssignment("worker").
+						Assignment(corev1.ResourceCPU, flavorF, "2").
+						Count(1).
+						TopologyAssignment(utiltestingapi.MakeTopologyAssignment([]string{corev1.LabelHostname}).
+							Domain(utiltestingapi.MakeTopologyDomainAssignment([]string{"node-a"}, 1).Obj()).
+							Obj()).
+						Obj(),
+				).Obj(), time.Now()).
+				Obj()
+			if !c.AddOrUpdateWorkload(ctx, log, wl) {
+				t.Fatal("expected workload to be added to cache")
+			}
+
+			pod := testingpod.MakePod("pod-a", "ns").
+				NodeName("node-a").
+				Request(corev1.ResourceCPU, "2").
+				Annotation(kueue.WorkloadAnnotation, wl.Name).
+				Label(constants.PodSetLabel, "worker").
+				Obj()
+			c.TASCache().UpdateTASPodUsage(pod, log)
+
+			c.AddOrUpdateResourceFlavor(log, tc.flavorFUpdate.DeepCopy())
+
+			snap, err := c.Snapshot(ctx)
+			if err != nil {
+				t.Fatalf("building snapshot: %v", err)
+			}
+			gotFlavorG, err := snap.ClusterQueue(cqName).TASFlavors[flavorG].SerializeFreeCapacityPerDomain()
+			if err != nil {
+				t.Fatalf("serializing flavor-g capacity: %v", err)
+			}
+			if diff := cmp.Diff(tc.wantFlavorG, gotFlavorG); diff != "" {
+				t.Errorf("Unexpected flavor-g capacity (-want,+got):\n%s", diff)
+			}
+		})
+	}
+}
+
+func TestCacheMultiPodSetRackLevelCoverageUsesUsageDomain(t *testing.T) {
+	const (
+		cqName     = kueue.ClusterQueueReference("cq")
+		flavorF    = kueue.ResourceFlavorReference("flavor-f")
+		flavorRack = kueue.ResourceFlavorReference("flavor-rack")
+	)
+
+	cases := map[string]struct {
+		virtualHostname bool
+		labelPodSet     bool
+		wantRackCap     string
+	}{
+		"virtual hostname leaf with unlabeled Pods avoids double-counting rack reservation": {
+			virtualHostname: true,
+			labelPodSet:     false,
+			wantRackCap:     `{"node-a":{"freeCapacity":{"cpu":"2","pods":"9"},"tasUsage":{}},"node-b":{"freeCapacity":{"cpu":"4","pods":"10"},"tasUsage":{}},"rack-1":{"freeCapacity":{"cpu":"4","pods":"10"},"tasUsage":{"cpu":"1","pods":"1"}},"rack-2":{"freeCapacity":{"cpu":"2","pods":"9"},"tasUsage":{}}}`,
+		},
+		"virtual hostname leaf with labeled Pods avoids double-counting rack reservation": {
+			virtualHostname: true,
+			labelPodSet:     true,
+			wantRackCap:     `{"node-a":{"freeCapacity":{"cpu":"2","pods":"9"},"tasUsage":{}},"node-b":{"freeCapacity":{"cpu":"4","pods":"10"},"tasUsage":{}},"rack-1":{"freeCapacity":{"cpu":"4","pods":"10"},"tasUsage":{"cpu":"1","pods":"1"}},"rack-2":{"freeCapacity":{"cpu":"2","pods":"9"},"tasUsage":{}}}`,
+		},
+		"direct rack leaf with unlabeled Pods avoids double-counting rack reservation": {
+			virtualHostname: false,
+			labelPodSet:     false,
+			wantRackCap:     `{"rack-1":{"freeCapacity":{"cpu":"4","pods":"10"},"tasUsage":{"cpu":"1","pods":"1"}},"rack-2":{"freeCapacity":{"cpu":"2","pods":"9"},"tasUsage":{}}}`,
+		},
+	}
+
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			features.SetFeatureGatesDuringTest(t, map[featuregate.Feature]bool{
+				features.TASResidualPodAccounting:       true,
+				features.TASNodeFeasibilityForAllLevels: tc.virtualHostname,
+			})
+			ctx, log := utiltesting.ContextWithLog(t)
+
+			clientBuilder := utiltesting.NewClientBuilder()
+			if err := utiltesting.AsIndexer(clientBuilder).IndexField(ctx, &corev1.LimitRange{},
+				coreindexer.LimitRangeHasContainerOrPodType, coreindexer.IndexLimitRangeHasContainerOrPodType); err != nil {
+				t.Fatalf("setting up LimitRange index: %v", err)
+			}
+			if err := tasindexer.SetupIndexes(ctx, utiltesting.AsIndexer(clientBuilder)); err != nil {
+				t.Fatalf("setting up TAS indexes: %v", err)
+			}
+
+			c := New(clientBuilder.Build())
+			topoHost := utiltestingapi.MakeDefaultOneLevelTopology("topo-host")
+			topoRack := utiltestingapi.MakeTopology("topo-rack").
+				Levels(utiltesting.DefaultRackTopologyLevel).
+				Obj()
+			c.AddOrUpdateTopology(log, topoHost)
+			c.AddOrUpdateTopology(log, topoRack)
+
+			c.AddOrUpdateResourceFlavor(log, utiltestingapi.MakeResourceFlavor(string(flavorF)).
+				NodeLabel("pool-f", "true").
+				TopologyName(topoHost.Name).
+				Obj())
+			c.AddOrUpdateResourceFlavor(log, utiltestingapi.MakeResourceFlavor(string(flavorRack)).
+				NodeLabel("pool-rack", "true").
+				TopologyName(topoRack.Name).
+				Obj())
+
+			c.TASCache().SyncNode(testingnode.MakeNode("node-a").
+				Label("pool-f", "true").
+				Label("pool-rack", "true").
+				Label(utiltesting.DefaultRackTopologyLevel, "rack-2").
+				Label(corev1.LabelHostname, "node-a").
+				StatusAllocatable(corev1.ResourceList{
+					corev1.ResourceCPU:  resource.MustParse("4"),
+					corev1.ResourcePods: resource.MustParse("10"),
+				}).
+				Ready().
+				Obj())
+			c.TASCache().SyncNode(testingnode.MakeNode("node-b").
+				Label("pool-rack", "true").
+				Label(utiltesting.DefaultRackTopologyLevel, "rack-1").
+				Label(corev1.LabelHostname, "node-b").
+				StatusAllocatable(corev1.ResourceList{
+					corev1.ResourceCPU:  resource.MustParse("4"),
+					corev1.ResourcePods: resource.MustParse("10"),
+				}).
+				Ready().
+				Obj())
+
+			cq := utiltestingapi.MakeClusterQueue(string(cqName)).
+				ResourceGroup(
+					*utiltestingapi.MakeFlavorQuotas(string(flavorF)).Resource(corev1.ResourceCPU, "10").Obj(),
+					*utiltestingapi.MakeFlavorQuotas(string(flavorRack)).Resource(corev1.ResourceCPU, "10").Obj(),
+				).
+				Obj()
+			if err := c.AddClusterQueue(ctx, cq); err != nil {
+				t.Fatalf("adding ClusterQueue: %v", err)
+			}
+
+			wl := utiltestingapi.MakeWorkload("wl", "ns").
+				PodSets(
+					*utiltestingapi.MakePodSet("ps-f", 1).
+						RequiredTopologyRequest(corev1.LabelHostname).
+						Request(corev1.ResourceCPU, "2").
+						Obj(),
+					*utiltestingapi.MakePodSet("ps-g", 1).
+						RequiredTopologyRequest(utiltesting.DefaultRackTopologyLevel).
+						Request(corev1.ResourceCPU, "1").
+						Obj(),
+				).
+				ReserveQuotaAt(utiltestingapi.MakeAdmission(cqName).PodSets(
+					utiltestingapi.MakePodSetAssignment("ps-f").
+						Assignment(corev1.ResourceCPU, flavorF, "2").
+						Count(1).
+						TopologyAssignment(utiltestingapi.MakeTopologyAssignment([]string{corev1.LabelHostname}).
+							Domain(utiltestingapi.MakeTopologyDomainAssignment([]string{"node-a"}, 1).Obj()).
+							Obj()).
+						Obj(),
+					utiltestingapi.MakePodSetAssignment("ps-g").
+						Assignment(corev1.ResourceCPU, flavorRack, "1").
+						Count(1).
+						TopologyAssignment(utiltestingapi.MakeTopologyAssignment([]string{utiltesting.DefaultRackTopologyLevel}).
+							Domain(utiltestingapi.MakeTopologyDomainAssignment([]string{"rack-1"}, 1).Obj()).
+							Obj()).
+						Obj(),
+				).Obj(), time.Now()).
+				Obj()
+			if !c.AddOrUpdateWorkload(ctx, log, wl) {
+				t.Fatal("expected multi-PodSet workload to be added to cache")
+			}
+
+			podF := testingpod.MakePod("pod-f", "ns").
+				NodeName("node-a").
+				Request(corev1.ResourceCPU, "2").
+				Annotation(kueue.WorkloadAnnotation, wl.Name)
+			podG := testingpod.MakePod("pod-g", "ns").
+				NodeName("node-b").
+				Request(corev1.ResourceCPU, "1").
+				Annotation(kueue.WorkloadAnnotation, wl.Name)
+			if tc.labelPodSet {
+				podF = podF.Label(constants.PodSetLabel, "ps-f")
+				podG = podG.Label(constants.PodSetLabel, "ps-g")
+			}
+			c.TASCache().UpdateTASPodUsage(podF.Obj(), log)
+			c.TASCache().UpdateTASPodUsage(podG.Obj(), log)
+
+			// Unset topologyName on flavor-f while flavor-rack still reserves ps-g on rack-1.
+			c.AddOrUpdateResourceFlavor(log, utiltestingapi.MakeResourceFlavor(string(flavorF)).
+				NodeLabel("pool-f", "true").
+				Obj())
+
+			snap, err := c.Snapshot(ctx)
+			if err != nil {
+				t.Fatalf("building snapshot: %v", err)
+			}
+			gotRackCap, err := snap.ClusterQueue(cqName).TASFlavors[flavorRack].SerializeFreeCapacityPerDomain()
+			if err != nil {
+				t.Fatalf("serializing flavor-rack capacity: %v", err)
+			}
+			if diff := cmp.Diff(tc.wantRackCap, gotRackCap); diff != "" {
+				t.Errorf("Unexpected flavor-rack capacity (-want,+got):\n%s", diff)
 			}
 		})
 	}

@@ -163,9 +163,12 @@ place by unsetting `.spec.topologyName` (as an alternative to blue/green
   an assignment error otherwise.
 - Setting `.spec.topologyName` again restores TAS domain reservations for
   still-running workloads that retain a `TopologyAssignment` (for compatible
-  topology levels). Workloads admitted while `.spec.topologyName` was unset have
-  no `TopologyAssignment`: their bound running Pods are accounted on their nodes
-  as non-TAS usage, while unbound Pods consume only `ClusterQueue` quota.
+  topology levels). PodSets admitted without a `TopologyAssignment` while
+  `.spec.topologyName` was unset have their bound running Pods accounted on
+  their nodes as non-TAS usage, while their unbound Pods consume only
+  `ClusterQueue` quota (other PodSets of the same `Workload` that explicitly
+  request TAS on another TAS flavor in a mixed `ClusterQueue` can still receive
+  a `TopologyAssignment`).
 
 When disabling TAS cluster-wide via feature gates instead (by setting
 `TopologyAwareScheduling: false` and disabling dependent `TAS*` feature gates,

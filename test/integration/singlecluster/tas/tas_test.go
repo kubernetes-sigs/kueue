@@ -477,6 +477,7 @@ var _ = ginkgo.Describe("Topology Aware Scheduling", func() {
 					Obj()
 
 				var explicitUID, implicitUID apitypes.UID
+				var explicitTA, implicitTA *kueue.TopologyAssignment
 				ginkgo.By("admitting explicit-TAS and implicit-TAS workloads", func() {
 					behavioral.MustCreate(ctx, k8sClient, explicitWl)
 					behavioral.MustCreate(ctx, k8sClient, implicitWl)
@@ -485,10 +486,12 @@ var _ = ginkgo.Describe("Topology Aware Scheduling", func() {
 					gomega.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(explicitWl), explicitWl)).To(gomega.Succeed())
 					gomega.Expect(explicitWl.Status.Admission.PodSetAssignments[0].TopologyAssignment).NotTo(gomega.BeNil())
 					explicitUID = explicitWl.UID
+					explicitTA = explicitWl.Status.Admission.PodSetAssignments[0].TopologyAssignment.DeepCopy()
 
 					gomega.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(implicitWl), implicitWl)).To(gomega.Succeed())
 					gomega.Expect(implicitWl.Status.Admission.PodSetAssignments[0].TopologyAssignment).NotTo(gomega.BeNil())
 					implicitUID = implicitWl.UID
+					implicitTA = implicitWl.Status.Admission.PodSetAssignments[0].TopologyAssignment.DeepCopy()
 				})
 
 				ginkgo.By("unsetting topologyName on the ResourceFlavor and waiting for the scheduler cache to observe the non-TAS state", func() {
@@ -519,17 +522,24 @@ var _ = ginkgo.Describe("Topology Aware Scheduling", func() {
 					gomega.Expect(behavioral.DeleteObject(ctx, k8sClient, probeWl)).To(gomega.Succeed())
 				})
 
-				ginkgo.By("verifying both workloads keep their UIDs, remain Admitted=True, and are not evicted", func() {
+				ginkgo.By("verifying both workloads keep their UIDs, original TopologyAssignments, remain Admitted=True, and are not evicted", func() {
+					type wantWorkloadState struct {
+						uid apitypes.UID
+						ta  *kueue.TopologyAssignment
+					}
 					gomega.Consistently(func(g gomega.Gomega) {
-						for key, wantUID := range map[client.ObjectKey]apitypes.UID{
-							client.ObjectKeyFromObject(explicitWl): explicitUID,
-							client.ObjectKeyFromObject(implicitWl): implicitUID,
+						for key, want := range map[client.ObjectKey]wantWorkloadState{
+							client.ObjectKeyFromObject(explicitWl): {uid: explicitUID, ta: explicitTA},
+							client.ObjectKeyFromObject(implicitWl): {uid: implicitUID, ta: implicitTA},
 						} {
 							var got kueue.Workload
 							g.Expect(k8sClient.Get(ctx, key, &got)).To(gomega.Succeed())
-							g.Expect(got.UID).To(gomega.Equal(wantUID))
+							g.Expect(got.UID).To(gomega.Equal(want.uid))
 							g.Expect(workload.IsAdmitted(&got)).To(gomega.BeTrue())
 							g.Expect(apimeta.FindStatusCondition(got.Status.Conditions, kueue.WorkloadEvicted)).To(gomega.BeNil())
+							g.Expect(got.Status.Admission).NotTo(gomega.BeNil())
+							g.Expect(got.Status.Admission.PodSetAssignments).To(gomega.HaveLen(1))
+							g.Expect(got.Status.Admission.PodSetAssignments[0].TopologyAssignment).To(gomega.BeComparableTo(want.ta))
 						}
 					}, behavioral.ConsistentDuration, behavioral.ShortInterval).Should(gomega.Succeed())
 				})
