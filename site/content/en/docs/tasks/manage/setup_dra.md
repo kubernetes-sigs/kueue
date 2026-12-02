@@ -635,10 +635,9 @@ instead, because quota is checked first.
 
 ## Path separation
 
-The two paths are independent. Do not configure the same `DeviceClass` in
-both paths for the same workload. If overlap occurs, Kueue merges the
-resources using the `deviceClassMappings` logical name as the quota key,
-which may result in incorrect quota accounting.
+A `DeviceClass` can be used by both paths. See
+[Path separation](/docs/concepts/dynamic_resource_allocation/#path-separation)
+for how Kueue charges it and when it rejects extended resource requests.
 
 ## Recommended: enable WaitForPodsReady
 

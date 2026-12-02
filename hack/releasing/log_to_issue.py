@@ -23,6 +23,9 @@ from mark_step_done import LOG_MARKER_END, LOG_MARKER_START, mark_step_done
 
 LOG_HEADER = "## Release log"
 HISTORY_SECTION_MARKER = "<!-- history-section-start -->"
+HISTORY_SEPARATOR = "\n\n---\n\n"
+# Maximum number of archived runs kept in the history of each command.
+HISTORY_LIMIT = 3
 
 def main():
     command = os.environ.get("INPUT_COMMAND", "").strip()
@@ -42,7 +45,9 @@ def main():
     timestamp = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
     action_link = f"{server_url}/{repository}/actions/runs/{run_id}"
 
-    issue_body = os.environ.get("ISSUE_BODY", "").strip()
+    # The issue body is read from stdin because it can exceed the size limit
+    # of a single environment variable.
+    issue_body = sys.stdin.read().strip()
     if mark_done:
         issue_body = mark_step_done(issue_body, command)
     if alias:
@@ -123,7 +128,7 @@ def main():
             # Strip markers, header, and command from old_entry to avoid redundancy in history
             old_entry_clean = re.sub(r'<!-- entry-start title=".*?"(?:\s+keep[-_]in[-_]history=".*?")? -->\s*', '', old_entry)
             old_entry_clean = re.sub(r'\s*<!-- entry-end -->', '', old_entry_clean)
-            old_entry_clean = re.sub(r'^###? ' + re.escape(title) + r'\b\s*', '', old_entry_clean, flags=re.MULTILINE)
+            old_entry_clean = re.sub(r'^###? ' + re.escape(title) + r'[ \t]*$\s*', '', old_entry_clean, flags=re.MULTILINE)
             old_entry_clean = re.sub(r'^Command:.*?\n\s*', '', old_entry_clean, flags=re.MULTILINE).strip()
 
             details_pattern = (
@@ -136,8 +141,13 @@ def main():
                 prefix_hist = details_match.group(1)
                 content_hist = details_match.group(2).strip()
                 suffix_hist = details_match.group(3)
+                archived = [old_entry_clean]
+                if content_hist:
+                    # Every archived run starts with "Triggered by:", so a horizontal rule
+                    # inside a run's message does not split that run.
+                    archived += [run.strip() for run in re.split(r"\n\s*\n---\n\s*\n(?=Triggered by: )", content_hist)]
                 # Use horizontal rules to separate multiple archived runs of the same command
-                new_content_hist = f"{old_entry_clean}\n\n---\n\n{content_hist}" if content_hist else old_entry_clean
+                new_content_hist = HISTORY_SEPARATOR.join(archived[:HISTORY_LIMIT])
                 history = history[:details_match.start()] + f"{prefix_hist}\n{new_content_hist}\n{suffix_hist}" + history[details_match.end():]
             else:
                 new_details_block = (

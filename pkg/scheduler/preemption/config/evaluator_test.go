@@ -23,7 +23,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/go-logr/logr"
 	"github.com/google/go-cmp/cmp"
 	"github.com/google/go-cmp/cmp/cmpopts"
 	corev1 "k8s.io/api/core/v1"
@@ -1299,28 +1298,11 @@ func TestPreemptionEvaluatorFindCandidates(t *testing.T) {
 	}
 }
 
-// fakeTimeFilter blocks the listed workloads until the given time, or forever when nil.
-type fakeTimeFilter struct {
-	blockedUntil map[string]*time.Time
-}
-
-func (f fakeTimeFilter) Matches(wl *workload.Info) (*time.Time, bool) {
-	retryAt, blocked := f.blockedUntil[wl.Obj.Name]
-	return retryAt, !blocked
-}
-
 func TestPreemptionEvaluatorRetryAt(t *testing.T) {
 	now := time.Date(2026, time.January, 1, 0, 0, 0, 0, time.UTC)
-	tVeryEarly := now.Add(5 * time.Second)
-	tEarly := now.Add(15 * time.Second)
-	tLate := now.Add(40 * time.Second)
 
 	frCPU := resources.FlavorResource{Flavor: "default", Resource: corev1.ResourceCPU}
 	frTASCPU := resources.FlavorResource{Flavor: "tas-default", Resource: corev1.ResourceCPU}
-	anyCQ := utiltestingalpha.MakeCandidateSelector(kueuealpha.AnyClusterQueue).Obj()
-	preemptibleOnly := utiltestingalpha.MakeCandidateSelector(kueuealpha.AnyClusterQueue).
-		LabelSelector(&metav1.LabelSelector{MatchLabels: map[string]string{"preemptible": "true"}}).
-		Obj()
 	unitWl := *utiltestingapi.MakeWorkload("unit", "").Request(corev1.ResourceCPU, "1")
 	tasMemWl := utiltestingapi.MakeWorkload("tas-mem", "").
 		PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 1).
@@ -1337,14 +1319,9 @@ func TestPreemptionEvaluatorRetryAt(t *testing.T) {
 			Obj(), now).
 		AdmittedAt(true, now).
 		Obj()
-	blockedUntil := func(untilByName map[string]*time.Time) []filters.WorkloadTimeFilter {
-		return []filters.WorkloadTimeFilter{fakeTimeFilter{blockedUntil: untilByName}}
-	}
 
 	cases := map[string]struct {
-		config *kueuealpha.PreemptionConfig // Nil leaves the evaluator nil.
-		// timeFilters are added to the selectors of the config, in rule and selector order.
-		timeFilters           [][]filters.WorkloadTimeFilter
+		config                *kueuealpha.PreemptionConfig // Nil leaves the evaluator nil.
 		admitted              []kueue.Workload
 		flavorsNeedPreemption sets.Set[resources.FlavorResource] // Defaults to frCPU.
 		wantCandidates        []string
@@ -1359,143 +1336,215 @@ func TestPreemptionEvaluatorRetryAt(t *testing.T) {
 		},
 		"workload in ClusterQueue out of scope does not record retryAt": {
 			config: utiltestingalpha.MakePreemptionConfig("test").
-				Rule("rule", kueuealpha.Always, utiltestingalpha.MakeCandidateSelector(kueuealpha.WithinClusterQueue).Obj()).
+				Rule("rule", kueuealpha.Always,
+					utiltestingalpha.MakeCandidateSelector(kueuealpha.WithinClusterQueue).
+						Execution(utiltestingalpha.MakeDurationConstraint().MinSeconds(15).Obj()).
+						Obj(),
+				).
 				Obj(),
-			timeFilters: [][]filters.WorkloadTimeFilter{blockedUntil(map[string]*time.Time{"b1": &tEarly})},
 			admitted: []kueue.Workload{
-				*unitWl.Clone().Name("b1").SimpleReserveQuota("b", "default", now).Obj(),
+				*unitWl.Clone().Name("b1").SimpleReserveQuota("b", "default", now).AdmittedAt(true, now).Obj(),
 			},
 		},
 		"workload not matching labels does not record retryAt": {
-			config:      utiltestingalpha.MakePreemptionConfig("test").Rule("rule", kueuealpha.Always, preemptibleOnly).Obj(),
-			timeFilters: [][]filters.WorkloadTimeFilter{blockedUntil(map[string]*time.Time{"a1": &tEarly})},
+			config: utiltestingalpha.MakePreemptionConfig("test").
+				Rule("rule", kueuealpha.Always,
+					utiltestingalpha.MakeCandidateSelector(kueuealpha.AnyClusterQueue).
+						LabelSelector(&metav1.LabelSelector{MatchLabels: map[string]string{"preemptible": "true"}}).
+						Execution(utiltestingalpha.MakeDurationConstraint().MinSeconds(15).Obj()).
+						Obj(),
+				).
+				Obj(),
 			admitted: []kueue.Workload{
-				*unitWl.Clone().Name("a1").SimpleReserveQuota("a", "default", now).Obj(),
+				*unitWl.Clone().Name("a1").SimpleReserveQuota("a", "default", now).AdmittedAt(true, now).Obj(),
 			},
 		},
 		"workload not using needed flavor quota or TAS nodes does not record retryAt": {
-			config:      utiltestingalpha.MakePreemptionConfig("test").Rule("rule", kueuealpha.Always, anyCQ).Obj(),
-			timeFilters: [][]filters.WorkloadTimeFilter{blockedUntil(map[string]*time.Time{"other-flavor": &tEarly, "mem-only": &tEarly})},
+			config: utiltestingalpha.MakePreemptionConfig("test").
+				Rule("rule", kueuealpha.Always,
+					utiltestingalpha.MakeCandidateSelector(kueuealpha.AnyClusterQueue).
+						Execution(utiltestingalpha.MakeDurationConstraint().MinSeconds(15).Obj()).
+						Obj(),
+				).
+				Obj(),
 			admitted: []kueue.Workload{
-				*unitWl.Clone().Name("other-flavor").SimpleReserveQuota("a", "other", now).Obj(),
-				*utiltestingapi.MakeWorkload("mem-only", "").Request(corev1.ResourceMemory, "1Gi").SimpleReserveQuota("a", "default", now).Obj(),
+				*unitWl.Clone().Name("other-flavor").SimpleReserveQuota("a", "other", now).AdmittedAt(true, now).Obj(),
+				*utiltestingapi.MakeWorkload("mem-only", "").Request(corev1.ResourceMemory, "1Gi").SimpleReserveQuota("a", "default", now).AdmittedAt(true, now).Obj(),
 			},
 		},
 		"workload holding TAS node of needed flavor records retryAt without using its quota": {
-			config:                utiltestingalpha.MakePreemptionConfig("test").Rule("rule", kueuealpha.Always, anyCQ).Obj(),
-			timeFilters:           [][]filters.WorkloadTimeFilter{blockedUntil(map[string]*time.Time{"tas-mem": &tEarly})},
+			config: utiltestingalpha.MakePreemptionConfig("test").
+				Rule("rule", kueuealpha.Always,
+					utiltestingalpha.MakeCandidateSelector(kueuealpha.AnyClusterQueue).
+						Execution(utiltestingalpha.MakeDurationConstraint().MinSeconds(15).Obj()).
+						Obj(),
+				).
+				Obj(),
 			admitted:              []kueue.Workload{*tasMemWl},
 			flavorsNeedPreemption: sets.New(frTASCPU),
-			wantRetryAt:           &tEarly,
+			wantRetryAt:           new(now.Add(15 * time.Second)),
 		},
 		"workload never matching one time filter does not record retryAt": {
-			config: utiltestingalpha.MakePreemptionConfig("test").Rule("rule", kueuealpha.Always, anyCQ).Obj(),
-			timeFilters: [][]filters.WorkloadTimeFilter{{
-				fakeTimeFilter{blockedUntil: map[string]*time.Time{"a1": &tEarly}},
-				fakeTimeFilter{blockedUntil: map[string]*time.Time{"a1": nil}},
-			}},
+			config: utiltestingalpha.MakePreemptionConfig("test").
+				Rule("rule", kueuealpha.Always,
+					utiltestingalpha.MakeCandidateSelector(kueuealpha.AnyClusterQueue).
+						Execution(utiltestingalpha.MakeDurationConstraint().MinSeconds(15).Obj()).
+						SinceCreation(utiltestingalpha.MakeDurationConstraint().MaxSeconds(10).Obj()).
+						Obj(),
+				).
+				Obj(),
 			admitted: []kueue.Workload{
-				*unitWl.Clone().Name("a1").SimpleReserveQuota("a", "default", now).Obj(),
+				*unitWl.Clone().Name("a1").Creation(now.Add(-20*time.Second)).SimpleReserveQuota("a", "default", now).AdmittedAt(true, now).Obj(),
 			},
 		},
-		"workload failing several time filters records the latest retryAt": {
-			config: utiltestingalpha.MakePreemptionConfig("test").Rule("rule", kueuealpha.Always, anyCQ).Obj(),
-			timeFilters: [][]filters.WorkloadTimeFilter{{
-				fakeTimeFilter{},
-				fakeTimeFilter{blockedUntil: map[string]*time.Time{"a1": &tEarly}},
-				fakeTimeFilter{blockedUntil: map[string]*time.Time{"a1": &tLate}},
-				fakeTimeFilter{blockedUntil: map[string]*time.Time{"a1": &tVeryEarly}},
-			}},
+		"workload failing several time filters records the latest retryAt (sinceCreation later)": {
+			config: utiltestingalpha.MakePreemptionConfig("test").
+				Rule("rule", kueuealpha.Always,
+					utiltestingalpha.MakeCandidateSelector(kueuealpha.AnyClusterQueue).
+						Execution(utiltestingalpha.MakeDurationConstraint().MinSeconds(15).Obj()).
+						SinceCreation(utiltestingalpha.MakeDurationConstraint().MinSeconds(40).Obj()).
+						Obj(),
+				).
+				Obj(),
 			admitted: []kueue.Workload{
-				*unitWl.Clone().Name("a1").SimpleReserveQuota("a", "default", now).Obj(),
+				*unitWl.Clone().Name("a1").Creation(now).SimpleReserveQuota("a", "default", now).AdmittedAt(true, now).Obj(),
 			},
-			wantRetryAt: &tLate,
+			wantRetryAt: new(now.Add(40 * time.Second)),
+		},
+		"workload failing several time filters records the latest retryAt (execution later)": {
+			config: utiltestingalpha.MakePreemptionConfig("test").
+				Rule("rule", kueuealpha.Always,
+					utiltestingalpha.MakeCandidateSelector(kueuealpha.AnyClusterQueue).
+						Execution(utiltestingalpha.MakeDurationConstraint().MinSeconds(40).Obj()).
+						SinceCreation(utiltestingalpha.MakeDurationConstraint().MinSeconds(15).Obj()).
+						Obj(),
+				).
+				Obj(),
+			admitted: []kueue.Workload{
+				*unitWl.Clone().Name("a1").Creation(now).SimpleReserveQuota("a", "default", now).AdmittedAt(true, now).Obj(),
+			},
+			wantRetryAt: new(now.Add(40 * time.Second)),
+		},
+		"workload matching one time filter and failing another records the failing filter retryAt": {
+			config: utiltestingalpha.MakePreemptionConfig("test").
+				Rule("rule", kueuealpha.Always,
+					utiltestingalpha.MakeCandidateSelector(kueuealpha.AnyClusterQueue).
+						Execution(utiltestingalpha.MakeDurationConstraint().MinSeconds(15).Obj()).
+						SinceCreation(utiltestingalpha.MakeDurationConstraint().MinSeconds(15).Obj()).
+						Obj(),
+				).
+				Obj(),
+			admitted: []kueue.Workload{
+				*unitWl.Clone().Name("a1").Creation(now.Add(-20*time.Second)).SimpleReserveQuota("a", "default", now).AdmittedAt(true, now).Obj(),
+			},
+			wantRetryAt: new(now.Add(15 * time.Second)),
 		},
 		"workloads not selected by any selector record the earliest retryAt": {
-			config: utiltestingalpha.MakePreemptionConfig("test").Rule("rule", kueuealpha.Always, anyCQ, anyCQ, anyCQ).Obj(),
-			timeFilters: [][]filters.WorkloadTimeFilter{
-				blockedUntil(map[string]*time.Time{"a1": &tLate, "a2": nil}),
-				blockedUntil(map[string]*time.Time{"a1": &tEarly, "a2": &tLate}),
-				blockedUntil(map[string]*time.Time{"a1": nil, "a2": nil}),
-			},
+			config: utiltestingalpha.MakePreemptionConfig("test").
+				Rule("rule", kueuealpha.Always,
+					utiltestingalpha.MakeCandidateSelector(kueuealpha.AnyClusterQueue).
+						Execution(utiltestingalpha.MakeDurationConstraint().MinSeconds(65).MaxSeconds(70).Obj()).
+						Obj(),
+					utiltestingalpha.MakeCandidateSelector(kueuealpha.AnyClusterQueue).
+						Execution(utiltestingalpha.MakeDurationConstraint().MinSeconds(115).Obj()).
+						Obj(),
+					utiltestingalpha.MakeCandidateSelector(kueuealpha.AnyClusterQueue).
+						Execution(utiltestingalpha.MakeDurationConstraint().MinSeconds(40).MaxSeconds(70).Obj()).
+						Obj(),
+				).
+				Obj(),
 			admitted: []kueue.Workload{
-				*unitWl.Clone().Name("a1").SimpleReserveQuota("a", "default", now).Obj(),
-				*unitWl.Clone().Name("a2").SimpleReserveQuota("a", "default", now).Obj(),
+				*unitWl.Clone().Name("a1").SimpleReserveQuota("a", "default", now.Add(-25*time.Second)).AdmittedAt(true, now.Add(-25*time.Second)).Obj(),
+				*unitWl.Clone().Name("a2").SimpleReserveQuota("a", "default", now.Add(-75*time.Second)).AdmittedAt(true, now.Add(-75*time.Second)).Obj(),
 			},
-			wantRetryAt: &tEarly,
+			wantRetryAt: new(now.Add(15 * time.Second)),
 		},
 		"workload selected by one selector of a rule does not record retryAt of another selector of the rule, even when a later rule skips it": {
 			config: utiltestingalpha.MakePreemptionConfig("test").
 				Rule("rule", kueuealpha.Always,
-					anyCQ,
+					utiltestingalpha.MakeCandidateSelector(kueuealpha.AnyClusterQueue).
+						Execution(utiltestingalpha.MakeDurationConstraint().MinSeconds(40).Obj()).
+						Obj(),
 					utiltestingalpha.MakeCandidateSelector(kueuealpha.WithinLocalQueue).Obj(),
 				).
-				Rule("skipping-rule", kueuealpha.Always, preemptibleOnly).
+				Rule("skipping-rule", kueuealpha.Always,
+					utiltestingalpha.MakeCandidateSelector(kueuealpha.AnyClusterQueue).
+						LabelSelector(&metav1.LabelSelector{MatchLabels: map[string]string{"preemptible": "true"}}).
+						Obj(),
+				).
 				Obj(),
-			timeFilters: [][]filters.WorkloadTimeFilter{
-				blockedUntil(map[string]*time.Time{"a1": &tEarly, "a2": &tLate}),
-			},
 			admitted: []kueue.Workload{
-				*unitWl.Clone().Name("a1").Queue("lq").SimpleReserveQuota("a", "default", now).Obj(),
-				*unitWl.Clone().Name("a2").Queue("other-lq").SimpleReserveQuota("a", "default", now).Obj(),
+				*unitWl.Clone().Name("a1").Queue("lq").SimpleReserveQuota("a", "default", now.Add(-25*time.Second)).AdmittedAt(true, now.Add(-25*time.Second)).Obj(),
+				*unitWl.Clone().Name("a2").Queue("other-lq").SimpleReserveQuota("a", "default", now).AdmittedAt(true, now).Obj(),
 			},
 			wantCandidates: []string{"a1"},
-			wantRetryAt:    &tLate,
+			wantRetryAt:    new(now.Add(40 * time.Second)),
 		},
 		"workload selected by one rule records retryAt of another rule": {
 			config: utiltestingalpha.MakePreemptionConfig("test").
-				Rule("selecting-rule", kueuealpha.Always, anyCQ).
-				Rule("blocking-rule", kueuealpha.Always, anyCQ).
+				Rule("selecting-rule", kueuealpha.Always,
+					utiltestingalpha.MakeCandidateSelector(kueuealpha.AnyClusterQueue).Obj(),
+				).
+				Rule("blocking-rule", kueuealpha.Always,
+					utiltestingalpha.MakeCandidateSelector(kueuealpha.AnyClusterQueue).
+						Execution(utiltestingalpha.MakeDurationConstraint().MinSeconds(15).Obj()).
+						Obj(),
+				).
 				Obj(),
-			timeFilters: [][]filters.WorkloadTimeFilter{
-				nil,
-				blockedUntil(map[string]*time.Time{"a1": &tEarly}),
-			},
 			admitted: []kueue.Workload{
-				*unitWl.Clone().Name("a1").SimpleReserveQuota("a", "default", now).Obj(),
+				*unitWl.Clone().Name("a1").SimpleReserveQuota("a", "default", now).AdmittedAt(true, now).Obj(),
 			},
 			wantCandidates: []string{"a1"},
-			wantRetryAt:    &tEarly,
+			wantRetryAt:    new(now.Add(15 * time.Second)),
 		},
 		"blocked workloads do not prevent selecting the other workloads of their ClusterQueue": {
-			config: utiltestingalpha.MakePreemptionConfig("test").Rule("rule", kueuealpha.Always, anyCQ).Obj(),
-			timeFilters: [][]filters.WorkloadTimeFilter{blockedUntil(map[string]*time.Time{
-				"a-blocked-late":  &tLate,
-				"b-blocked-early": &tEarly,
-			})},
+			config: utiltestingalpha.MakePreemptionConfig("test").
+				Rule("rule", kueuealpha.Always,
+					utiltestingalpha.MakeCandidateSelector(kueuealpha.AnyClusterQueue).
+						Execution(utiltestingalpha.MakeDurationConstraint().MinSeconds(40).Obj()).
+						Obj(),
+				).
+				Obj(),
 			admitted: []kueue.Workload{
-				*unitWl.Clone().Name("a-blocked-late").SimpleReserveQuota("a", "default", now).Obj(),
-				*unitWl.Clone().Name("a-ready").SimpleReserveQuota("a", "default", now).Obj(),
-				*unitWl.Clone().Name("b-blocked-early").SimpleReserveQuota("b", "default", now).Obj(),
-				*unitWl.Clone().Name("b-ready").SimpleReserveQuota("b", "default", now).Obj(),
+				*unitWl.Clone().Name("a-blocked-late").SimpleReserveQuota("a", "default", now).AdmittedAt(true, now).Obj(),
+				*unitWl.Clone().Name("a-ready").SimpleReserveQuota("a", "default", now.Add(-40*time.Second)).AdmittedAt(true, now.Add(-40*time.Second)).Obj(),
+				*unitWl.Clone().Name("b-blocked-early").SimpleReserveQuota("b", "default", now.Add(-25*time.Second)).AdmittedAt(true, now.Add(-25*time.Second)).Obj(),
+				*unitWl.Clone().Name("b-ready").SimpleReserveQuota("b", "default", now.Add(-40*time.Second)).AdmittedAt(true, now.Add(-40*time.Second)).Obj(),
 			},
 			wantCandidates: []string{"a-ready", "b-ready"},
-			wantRetryAt:    &tEarly,
+			wantRetryAt:    new(now.Add(15 * time.Second)),
 		},
 		"workload blocked by rules of several triggers records the earliest retryAt": {
 			config: utiltestingalpha.MakePreemptionConfig("test").
-				Rule("always", kueuealpha.Always, anyCQ).
-				Rule("insufficient-quota", kueuealpha.InsufficientQuota, anyCQ).
+				Rule("always", kueuealpha.Always,
+					utiltestingalpha.MakeCandidateSelector(kueuealpha.AnyClusterQueue).
+						Execution(utiltestingalpha.MakeDurationConstraint().MinSeconds(15).Obj()).
+						Obj(),
+				).
+				Rule("insufficient-quota", kueuealpha.InsufficientQuota,
+					utiltestingalpha.MakeCandidateSelector(kueuealpha.AnyClusterQueue).
+						Execution(utiltestingalpha.MakeDurationConstraint().MinSeconds(40).Obj()).
+						Obj(),
+				).
 				Obj(),
-			timeFilters: [][]filters.WorkloadTimeFilter{
-				blockedUntil(map[string]*time.Time{"a1": &tEarly}),
-				blockedUntil(map[string]*time.Time{"a1": &tLate}),
-			},
 			admitted: []kueue.Workload{
-				*unitWl.Clone().Name("a1").SimpleReserveQuota("a", "default", now).Obj(),
+				*unitWl.Clone().Name("a1").SimpleReserveQuota("a", "default", now).AdmittedAt(true, now).Obj(),
 			},
-			wantRetryAt: &tEarly,
+			wantRetryAt: new(now.Add(15 * time.Second)),
 		},
 		"invalid rule discards retryAt of the other rules of its trigger": {
 			config: utiltestingalpha.MakePreemptionConfig("test").
-				Rule("rule", kueuealpha.Always, anyCQ).
+				Rule("rule", kueuealpha.Always,
+					utiltestingalpha.MakeCandidateSelector(kueuealpha.AnyClusterQueue).
+						Execution(utiltestingalpha.MakeDurationConstraint().MinSeconds(15).Obj()).
+						Obj(),
+				).
 				Rule("invalid", kueuealpha.Always, utiltestingalpha.MakeCandidateSelector(kueuealpha.AnyClusterQueue).
 					LabelSelector(&metav1.LabelSelector{MatchExpressions: []metav1.LabelSelectorRequirement{{Key: "test", Operator: "invalid"}}}).
 					Obj()).
 				Obj(),
-			timeFilters: [][]filters.WorkloadTimeFilter{blockedUntil(map[string]*time.Time{"a1": &tEarly})},
 			admitted: []kueue.Workload{
-				*unitWl.Clone().Name("a1").SimpleReserveQuota("a", "default", now).Obj(),
+				*unitWl.Clone().Name("a1").SimpleReserveQuota("a", "default", now).AdmittedAt(true, now).Obj(),
 			},
 		},
 	}
@@ -1552,16 +1601,6 @@ func TestPreemptionEvaluatorRetryAt(t *testing.T) {
 				preemptor := workload.NewInfo(log, unitWl.Clone().Name("a-incoming").Queue("lq").Obj())
 				preemptor.ClusterQueue = "a"
 				evaluator = NewPreemptionEvaluator(ctx, log, testingclock.NewFakeClock(now), *tc.config, nil, preemptor, candidatesByName)
-				// TODO(#17600): Set the time filters through the config once NewCandidateFilters builds them.
-				built := 0
-				evaluator.newCandidateFilters = func(log logr.Logger, now time.Time, selector *kueuealpha.PreemptionConfigPreemptionCandidateSelector, preemptor *workload.Info, snapshot *schdcache.Snapshot) (filters.CandidateFilters, []*filters.FilterBuildError) {
-					filter, errs := filters.NewCandidateFilters(log, now, selector, preemptor, snapshot)
-					if built < len(tc.timeFilters) {
-						filter.WLTimeFilters = tc.timeFilters[built]
-					}
-					built++
-					return filter, errs
-				}
 			}
 
 			flavorsNeedPreemption := tc.flavorsNeedPreemption

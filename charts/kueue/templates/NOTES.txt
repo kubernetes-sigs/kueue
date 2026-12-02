@@ -5,6 +5,7 @@
 {{- $emptyYAML := and (eq $source "yaml") (empty (fromYaml (toString $values.controllerManagerConfigYaml))) -}}
 {{- $overrides := $values.structuredOverrides | default dict -}}
 {{- $ignored := and $overrides (ne $source "structured") -}}
+{{- $managerImageTag := .Values.controllerManager.manager.image.tag | cat | default .Chart.AppVersion -}}
 Kueue has been {{ if .Release.IsUpgrade }}upgraded{{ else }}installed{{ end }} in namespace {{ .Release.Namespace }}.
 {{- if and $ignored (eq $mode "yaml") }}
 
@@ -25,6 +26,12 @@ To use your structured overrides, set managerConfig.mode to "structured".
 NOTE: managerConfig.controllerManagerConfigYaml is ignored because managerConfig.mode
 is "structured". YAML settings not copied into structuredOverrides do not apply.
 To remove the YAML, set it to null and upgrade with --reset-then-reuse-values.
+{{- end }}
+{{- if and .Release.IsUpgrade (ne $managerImageTag .Chart.AppVersion) (regexMatch `^v[0-9]+\.[0-9]+\.[0-9]+` $managerImageTag) }}
+
+WARNING: The controller manager image tag {{ $managerImageTag }} does not match this chart's version {{ .Chart.AppVersion }}.
+If you did not set this tag, it was kept from the previous release.
+Upgrade with --reset-then-reuse-values to use the new image.
 {{- end }}
 {{- $fullname := include "kueue.fullname" . }}
 

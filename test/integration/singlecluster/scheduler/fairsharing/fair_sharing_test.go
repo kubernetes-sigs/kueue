@@ -1897,7 +1897,7 @@ var _ = ginkgo.Describe("Scheduler", ginkgo.Label("feature:fairsharing"), func()
 			var firstPenalty corev1.ResourceList
 			gomega.Eventually(func(g gomega.Gomega) {
 				g.Expect(qManager.AfsUsageLedger.HasPendingPenalty(lqKey)).To(gomega.BeTrue(), "entry penalty should be pending for lq-a")
-				firstPenalty = qManager.AfsUsageLedger.PeekPenalty(lqKey).DeepCopy()
+				firstPenalty = qManager.AfsUsageLedger.PeekPenalty(lqKey).AsResourceList()
 			}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
 
 			ginkgo.By("Retrying the admission check so the workload is evicted and reserves quota again")
@@ -1907,7 +1907,7 @@ var _ = ginkgo.Describe("Scheduler", ginkgo.Label("feature:fairsharing"), func()
 
 			ginkgo.By("Verifying the re-push replaced the record instead of stacking a second penalty")
 			gomega.Consistently(func(g gomega.Gomega) {
-				g.Expect(qManager.AfsUsageLedger.PeekPenalty(lqKey)).To(gomega.BeComparableTo(firstPenalty),
+				g.Expect(qManager.AfsUsageLedger.PeekPenalty(lqKey).AsResourceList()).To(gomega.BeComparableTo(firstPenalty),
 					"re-reserving quota for the same workload must not accumulate entry penalties")
 			}, behavioral.ConsistentDuration, behavioral.ShortInterval).Should(gomega.Succeed())
 		})

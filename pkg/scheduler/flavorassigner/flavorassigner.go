@@ -495,7 +495,6 @@ func (a *FlavorAssigner) assignGroupFlavors(
 		groupRequests.Add(podset.podSet.Requests)
 	}
 	probeRequests := a.probeRequestsFor(podSets)
-	zeroCount := probeRequests != nil
 
 	consideredFlavors := make(map[kueue.ResourceFlavorReference]FlavorAssignmentAttempt)
 
@@ -524,7 +523,13 @@ func (a *FlavorAssigner) assignGroupFlavors(
 			continue
 		}
 
-		flavors, status, considered := a.findFlavorWithProbeFallback(ctx, log, assignment, podSets, psIDs, groupRequests, probeRequests, zeroCount, resName, quotaUsage, assignedRequests)
+		flavors, status, considered, fallback := a.findFlavorWithProbeFallback(ctx, log, psIDs, groupRequests, probeRequests, resName, quotaUsage, assignedRequests)
+		if fallback != nil && len(flavors) > 0 && !status.IsError() {
+			if assignment.ZeroCountFlavorFallback != "" {
+				assignment.ZeroCountFlavorFallback += " "
+			}
+			assignment.ZeroCountFlavorFallback += a.zeroCountFallbackMessage(podSets, flavors, resName, fallback.probeReason)
+		}
 		mergeFlavorAttemptsForResource(consideredFlavors, considered, resName, a.cq)
 		if status.IsError() || (len(flavors) == 0 && groupRequests.Len() > 0) {
 			return nil, *status, consideredFlavors
@@ -537,35 +542,34 @@ func (a *FlavorAssigner) assignGroupFlavors(
 	return groupFlavors, groupStatus, consideredFlavors
 }
 
+// probeFallback records that the search for flavors fitting the probe requests
+// found none, and why.
+type probeFallback struct {
+	probeReason string
+}
+
 // findFlavorWithProbeFallback finds the flavors for resName, preferring the ones that fit
 // the probe requests. The probe is a preference, not an admission barrier for zero-count
-// PodSets, so when no flavor fits it the search is repeated without it.
+// PodSets, so when no flavor fits it the search is repeated without it. In that case
+// the returned probeFallback is non-nil and holds the reason the probe failed.
 func (a *FlavorAssigner) findFlavorWithProbeFallback(
 	ctx context.Context,
 	log logr.Logger,
-	assignment *Assignment,
-	podSets []indexedPodSet,
 	psIDs []int,
 	groupRequests resources.Requests,
 	probeRequests resources.Requests,
-	zeroCount bool,
 	resName corev1.ResourceName,
 	quotaUsage resources.FlavorResourceQuantities,
 	assignedRequests resources.FlavorResourceQuantities,
-) (ResourceAssignment, *Status, FlavorAssignmentAttempts) {
+) (ResourceAssignment, *Status, FlavorAssignmentAttempts, *probeFallback) {
+	zeroCount := probeRequests != nil
 	flavors, status, considered := a.findFlavorForPodSets(ctx, log, psIDs, groupRequests, probeRequests, zeroCount, resName, quotaUsage, assignedRequests)
-	if probeRequests == nil || len(flavors) != 0 || status.IsError() {
-		return flavors, status, considered
+	if !zeroCount || len(flavors) != 0 || status.IsError() {
+		return flavors, status, considered, nil
 	}
-	probeReason := status.Message()
+	fallback := &probeFallback{probeReason: status.Message()}
 	flavors, status, considered = a.findFlavorForPodSets(ctx, log, psIDs, groupRequests, nil, zeroCount, resName, quotaUsage, assignedRequests)
-	if len(flavors) > 0 && !status.IsError() {
-		if assignment.ZeroCountFlavorFallback != "" {
-			assignment.ZeroCountFlavorFallback += " "
-		}
-		assignment.ZeroCountFlavorFallback += a.zeroCountFallbackMessage(podSets, flavors, resName, probeReason)
-	}
-	return flavors, status, considered
+	return flavors, status, considered, fallback
 }
 
 // recordGroupAssignment writes the group's result into the assignment and accounts
@@ -896,8 +900,7 @@ func (a *FlavorAssigner) findFlavorForPodSets(
 		podSets[idx] = &a.wl.Obj.Spec.PodSets[psID]
 	}
 
-	var bestAssignment ResourceAssignment
-	bestAssignmentMode := worstGranularMode()
+	best := flavorEvaluation{mode: worstGranularMode()}
 	consideredFlavors := newFlavorAssignmentAttempts(len(resourceGroup.Flavors))
 
 	// Zero-count groups restart both the capacity probe and fallback on every attempt.
@@ -908,167 +911,279 @@ func (a *FlavorAssigner) findFlavorForPodSets(
 
 	// We will only check against the flavors' labels for the resource.
 	for _, fName := range resourceGroup.Flavors {
-		if triedFlavors.Has(fName) {
-			continue
-		}
-		if a.shouldRespectNominationMapping() && a.shouldSkipBasedOnNominationMapping(log, fName, psIDs, resName) {
-			status.appendf("skipping flavor %s as it is not found in the nomination mapping for resource %s", fName, resName)
+		if a.skipFlavor(log, fName, psIDs, resName, triedFlavors, status) {
 			continue
 		}
 
-		triedFlavors.Insert(fName)
-
-		if features.Enabled(features.ConcurrentAdmission) && !concurrentadmission.IsFlavorAllowedForVariant(a.wl.Obj, fName) {
-			status.appendf("skipping flavor %s due to WorkloadAllowedResourceFlavorAnnotation annotation", fName)
-			continue
+		fits, err := a.flavorFitsPodSets(log, fName, psIDs, podSets, resourceGroup, status, &consideredFlavors)
+		if err != nil {
+			return nil, status, consideredFlavors
 		}
-
-		if flavorStatus := a.checkFlavorForPodSets(log, fName, psIDs, podSets, resourceGroup); !flavorStatus.IsFit() {
-			flavorStatus.noFitReason = kueue.WorkloadQuotaReservedReasonNoMatchingFlavor
-			status.reasons = append(status.reasons, flavorStatus.reasons...)
-			consideredFlavors.AddNoFitFlavorAttempt(fName, flavorStatus)
-			if flavorStatus.err != nil {
-				status.err = flavorStatus.err
-				return nil, status, consideredFlavors
-			}
+		if !fits {
 			continue
 		}
 
 		if probeRequests != nil {
-			probeStatus := NewStatus()
-			probeRequests.ForEach(func(rName corev1.ResourceName, val resources.Amount) {
-				fr := resources.FlavorResource{Flavor: fName, Resource: rName}
-				if s := a.fitsMaxCapacity(fr, assignedRequests[fr], val); s != nil {
-					probeStatus.reasons = append(probeStatus.reasons, s.reasons...)
-					probeStatus.noFitReason = s.noFitReason
-				}
-			})
-			if !probeStatus.IsFit() {
+			if probeStatus := a.probeFlavorCapacity(fName, probeRequests, assignedRequests); !probeStatus.IsFit() {
 				status.reasons = append(status.reasons, probeStatus.reasons...)
 				consideredFlavors.AddNoFitFlavorAttempt(fName, probeStatus)
 				continue
 			}
 		}
 
-		assignments := make(ResourceAssignment, requests.Len())
-		// Calculate representativeMode for this assignment as the worst mode among all requests.
-		representativeMode := bestGranularMode()
-		maxBorrow := 0
-		var flavorQuotaReasons []string
-		var flavorNoFitReason string
-
-		requests.ForEach(func(rName corev1.ResourceName, val resources.Amount) {
-			// Ensure the same resource flavor is used for the workload slice as in the original admitted slice.
-			if features.Enabled(features.ElasticJobsViaWorkloadSlices) && a.replaceWorkloadSlice != nil {
-				for _, psID := range psIDs {
-					// The replaced slice's requests come from its admission, which is in group order.
-					preemptWorkloadRequests := podSetResourcesByName(a.replaceWorkloadSlice.TotalRequests, a.wl.Obj.Spec.PodSets[psID].Name)
-					if preemptWorkloadRequests == nil {
-						log.V(1).Info("PodSet not found in the replaced workload slice", "podSet", a.wl.Obj.Spec.PodSets[psID].Name)
-						continue
-					}
-
-					// Enforce consistent resource flavor assignment between slices, but,
-					// when the feature gate is enabled, only while the replaced slice still
-					// has pods in this PodSet. A PodSet scaled to zero has nothing running
-					// on the old flavor, so the new slice may pick any flavor (E.g. fall
-					// through to a flex flavor when the reserved one is full) without
-					// splitting one PodSet across flavors. The old slice's requests are
-					// zero in that case, so the usage delta below stays correct.
-					if features.Enabled(features.ElasticJobsViaWorkloadSlicesFlavorChangeFromZero) && preemptWorkloadRequests.Count == 0 {
-						continue
-					}
-					if originalFlavor := preemptWorkloadRequests.Flavors[rName]; originalFlavor != fName {
-						// Flavor mismatch. Skip further checks for this resource.
-						representativeMode = worstGranularMode()
-						msg := fmt.Sprintf("could not assign %s flavor since the original workload is assigned: %s", fName, originalFlavor)
-						status.reasons = append(status.reasons, msg)
-						flavorQuotaReasons = append(flavorQuotaReasons, msg)
-						flavorNoFitReason = mostSevereReason(flavorNoFitReason, kueue.WorkloadQuotaReservedReasonNoMatchingFlavor)
-						break
-					}
-
-					// Subtract the resource usage of the preempted slice to request only the delta needed.
-					if preemptWorkloadRequests.Requests != nil {
-						val = val.Sub(preemptWorkloadRequests.Requests.ResourceValue(rName))
-					}
-				}
-			}
-
-			resQuota := a.cq.QuotaFor(resources.FlavorResource{Flavor: fName, Resource: rName})
-			// Check considering the flavor usage by previous pod sets.
-			fr := resources.FlavorResource{Flavor: fName, Resource: rName}
-
-			preemptionMode, borrow, s := a.fitsResourceQuota(ctx, fr, assignmentUsage[fr], val, resQuota)
-			if s != nil {
-				flavorQuotaReasons = append(flavorQuotaReasons, s.reasons...)
-				status.reasons = append(status.reasons, s.reasons...)
-				flavorNoFitReason = mostSevereReason(flavorNoFitReason, s.noFitReason)
-			}
-			maxBorrow = max(maxBorrow, borrow)
-			// The flavor needs whatever any of its resources needs: the worst
-			// preemption mode and the deepest borrowing, combined per component.
-			representativeMode = granularMode{
-				preemptionMode: min(representativeMode.preemptionMode, preemptionMode),
-				borrowingLevel: max(representativeMode.borrowingLevel, borrowingLevel(borrow)),
-			}
-			if representativeMode.preemptionMode == noFit {
-				// The flavor doesn't fit, no need to check other resources.
-				return
-			}
-
-			assignments[rName] = &FlavorAssignment{
-				Name:   fName,
-				Mode:   preemptionMode.flavorAssignmentMode(),
-				borrow: borrow,
-			}
-		})
-
-		if representativeMode.preemptionMode > noPreemptionCandidates {
+		result := a.evaluateFlavorResources(ctx, log, fName, psIDs, requests, assignmentUsage)
+		status.reasons = append(status.reasons, result.quotaReasons...)
+		if result.mode.preemptionMode > noPreemptionCandidates {
 			triedFlavors.Delete(fName)
 		}
+		consideredFlavors.AddRepresentativeModeFlavorAttempt(fName, result.mode.preemptionMode, result.maxBorrow, result.quotaReasons, result.noFitReason)
 
-		consideredFlavors.AddRepresentativeModeFlavorAttempt(fName, representativeMode.preemptionMode, maxBorrow, flavorQuotaReasons, flavorNoFitReason)
-
-		if features.Enabled(features.FlavorFungibility) {
-			if !shouldTryNextFlavor(representativeMode, a.cq.FlavorFungibility) {
-				bestAssignment = assignments
-				bestAssignmentMode = representativeMode
-				break
-			}
-			if isPreferred(representativeMode, bestAssignmentMode, a.cq.FlavorFungibility) {
-				bestAssignment = assignments
-				bestAssignmentMode = representativeMode
-			}
-		} else if representativeMode.preemptionMode > bestAssignmentMode.preemptionMode {
-			bestAssignment = assignments
-			bestAssignmentMode = representativeMode
-			if bestAssignmentMode.preemptionMode == fit {
-				// All the resources fit in the cohort, no need to check more flavors.
-				return bestAssignment, nil, consideredFlavors
-			}
+		if a.updateBestAssignment(&best, result) {
+			break
 		}
 	}
 
+	if !features.Enabled(features.FlavorFungibility) {
+		if best.mode.preemptionMode == fit {
+			// All the resources fit in the cohort, no need to check more flavors.
+			return best.assignments, nil, consideredFlavors
+		}
+		return best.assignments, status, consideredFlavors
+	}
+
+	recordTriedFlavors(best, resName, triedFlavors, zeroCount, resourceGroup.Flavors)
+	if best.mode.preemptionMode == fit {
+		return best.assignments, nil, consideredFlavors
+	}
+	return best.assignments, status, consideredFlavors
+}
+
+// flavorEvaluation is the result of assigning one flavor to every resource
+// requested by a group of PodSets.
+type flavorEvaluation struct {
+	assignments ResourceAssignment
+	// mode is the worst mode among all the requested resources.
+	mode         granularMode
+	maxBorrow    int
+	quotaReasons []string
+	noFitReason  string
+}
+
+// skipFlavor reports whether fName should not be evaluated for the PodSets,
+// recording the reason in status. It marks fName as tried unless the flavor
+// was already tried or is not found in the nomination mapping.
+func (a *FlavorAssigner) skipFlavor(
+	log logr.Logger,
+	fName kueue.ResourceFlavorReference,
+	psIDs []int,
+	resName corev1.ResourceName,
+	triedFlavors sets.Set[kueue.ResourceFlavorReference],
+	status *Status,
+) bool {
+	if triedFlavors.Has(fName) {
+		return true
+	}
+	if a.shouldRespectNominationMapping() && a.shouldSkipBasedOnNominationMapping(log, fName, psIDs, resName) {
+		status.appendf("skipping flavor %s as it is not found in the nomination mapping for resource %s", fName, resName)
+		return true
+	}
+
+	triedFlavors.Insert(fName)
+
+	if features.Enabled(features.ConcurrentAdmission) && !concurrentadmission.IsFlavorAllowedForVariant(a.wl.Obj, fName) {
+		status.appendf("skipping flavor %s due to WorkloadAllowedResourceFlavorAnnotation annotation", fName)
+		return true
+	}
+	return false
+}
+
+// flavorFitsPodSets reports whether fName matches the PodSets. When it does
+// not, the reasons are added to status and the attempt to consideredFlavors.
+// A non-nil error is also stored in status.
+func (a *FlavorAssigner) flavorFitsPodSets(
+	log logr.Logger,
+	fName kueue.ResourceFlavorReference,
+	psIDs []int,
+	podSets []*kueue.PodSet,
+	resourceGroup *resourcegroups.ResourceGroup,
+	status *Status,
+	consideredFlavors *FlavorAssignmentAttempts,
+) (bool, error) {
+	flavorStatus := a.checkFlavorForPodSets(log, fName, psIDs, podSets, resourceGroup)
+	if flavorStatus.IsFit() {
+		return true, nil
+	}
+	flavorStatus.noFitReason = kueue.WorkloadQuotaReservedReasonNoMatchingFlavor
+	status.reasons = append(status.reasons, flavorStatus.reasons...)
+	consideredFlavors.AddNoFitFlavorAttempt(fName, flavorStatus)
+	if flavorStatus.err != nil {
+		status.err = flavorStatus.err
+		return false, flavorStatus.err
+	}
+	return false, nil
+}
+
+// probeFlavorCapacity checks probeRequests against the maximum capacity of fName,
+// considering the requests already assigned to the flavor.
+func (a *FlavorAssigner) probeFlavorCapacity(
+	fName kueue.ResourceFlavorReference,
+	probeRequests resources.Requests,
+	assignedRequests resources.FlavorResourceQuantities,
+) *Status {
+	probeStatus := NewStatus()
+	probeRequests.ForEach(func(rName corev1.ResourceName, val resources.Amount) {
+		fr := resources.FlavorResource{Flavor: fName, Resource: rName}
+		if s := a.fitsMaxCapacity(fr, assignedRequests[fr], val); s != nil {
+			probeStatus.reasons = append(probeStatus.reasons, s.reasons...)
+			probeStatus.noFitReason = s.noFitReason
+		}
+	})
+	return probeStatus
+}
+
+// evaluateFlavorResources assigns fName to every resource in requests and
+// computes the mode for the flavor as the worst mode among all requests.
+func (a *FlavorAssigner) evaluateFlavorResources(
+	ctx context.Context,
+	log logr.Logger,
+	fName kueue.ResourceFlavorReference,
+	psIDs []int,
+	requests resources.Requests,
+	assignmentUsage resources.FlavorResourceQuantities,
+) flavorEvaluation {
+	result := flavorEvaluation{
+		assignments: make(ResourceAssignment, requests.Len()),
+		mode:        bestGranularMode(),
+	}
+
+	requests.ForEach(func(rName corev1.ResourceName, val resources.Amount) {
+		// Ensure the same resource flavor is used for the workload slice as in the original admitted slice.
+		if features.Enabled(features.ElasticJobsViaWorkloadSlices) && a.replaceWorkloadSlice != nil {
+			var mismatch string
+			val, mismatch = a.replacedSliceRequest(log, fName, psIDs, rName, val)
+			if mismatch != "" {
+				// Flavor mismatch. Skip further checks for this resource.
+				result.mode = worstGranularMode()
+				result.quotaReasons = append(result.quotaReasons, mismatch)
+				result.noFitReason = mostSevereReason(result.noFitReason, kueue.WorkloadQuotaReservedReasonNoMatchingFlavor)
+			}
+		}
+
+		resQuota := a.cq.QuotaFor(resources.FlavorResource{Flavor: fName, Resource: rName})
+		// Check considering the flavor usage by previous pod sets.
+		fr := resources.FlavorResource{Flavor: fName, Resource: rName}
+
+		preemptionMode, borrow, s := a.fitsResourceQuota(ctx, fr, assignmentUsage[fr], val, resQuota)
+		if s != nil {
+			result.quotaReasons = append(result.quotaReasons, s.reasons...)
+			result.noFitReason = mostSevereReason(result.noFitReason, s.noFitReason)
+		}
+		result.maxBorrow = max(result.maxBorrow, borrow)
+		// The flavor needs whatever any of its resources needs: the worst
+		// preemption mode and the deepest borrowing, combined per component.
+		result.mode = granularMode{
+			preemptionMode: min(result.mode.preemptionMode, preemptionMode),
+			borrowingLevel: max(result.mode.borrowingLevel, borrowingLevel(borrow)),
+		}
+		if result.mode.preemptionMode == noFit {
+			// The flavor doesn't fit, no need to check other resources.
+			return
+		}
+
+		result.assignments[rName] = &FlavorAssignment{
+			Name:   fName,
+			Mode:   preemptionMode.flavorAssignmentMode(),
+			borrow: borrow,
+		}
+	})
+	return result
+}
+
+// replacedSliceRequest adjusts val, the request of rName, for a workload slice
+// that replaces an admitted slice. It returns the request reduced by the usage
+// of the replaced slice, or a message when fName differs from the flavor
+// assigned to the replaced slice.
+func (a *FlavorAssigner) replacedSliceRequest(
+	log logr.Logger,
+	fName kueue.ResourceFlavorReference,
+	psIDs []int,
+	rName corev1.ResourceName,
+	val resources.Amount,
+) (resources.Amount, string) {
+	for _, psID := range psIDs {
+		// The replaced slice's requests come from its admission, which is in group order.
+		preemptWorkloadRequests := podSetResourcesByName(a.replaceWorkloadSlice.TotalRequests, a.wl.Obj.Spec.PodSets[psID].Name)
+		if preemptWorkloadRequests == nil {
+			log.V(1).Info("PodSet not found in the replaced workload slice", "podSet", a.wl.Obj.Spec.PodSets[psID].Name)
+			continue
+		}
+
+		// Enforce consistent resource flavor assignment between slices, but,
+		// when the feature gate is enabled, only while the replaced slice still
+		// has pods in this PodSet. A PodSet scaled to zero has nothing running
+		// on the old flavor, so the new slice may pick any flavor (E.g. fall
+		// through to a flex flavor when the reserved one is full) without
+		// splitting one PodSet across flavors. The old slice's requests are
+		// zero in that case, so the usage delta below stays correct.
+		if features.Enabled(features.ElasticJobsViaWorkloadSlicesFlavorChangeFromZero) && preemptWorkloadRequests.Count == 0 {
+			continue
+		}
+		if originalFlavor := preemptWorkloadRequests.Flavors[rName]; originalFlavor != fName {
+			return val, fmt.Sprintf("could not assign %s flavor since the original workload is assigned: %s", fName, originalFlavor)
+		}
+
+		// Subtract the resource usage of the preempted slice to request only the delta needed.
+		if preemptWorkloadRequests.Requests != nil {
+			val = val.Sub(preemptWorkloadRequests.Requests.ResourceValue(rName))
+		}
+	}
+	return val, ""
+}
+
+// updateBestAssignment stores candidate in best when it is preferred over best.
+// It returns true when no more flavors need to be tried.
+func (a *FlavorAssigner) updateBestAssignment(best *flavorEvaluation, candidate flavorEvaluation) bool {
 	if features.Enabled(features.FlavorFungibility) {
-		if bestAssignmentMode.preemptionMode > noPreemptionCandidates {
-			triedFlavors.Insert(bestAssignment[resName].Name)
+		if !shouldTryNextFlavor(candidate.mode, a.cq.FlavorFungibility) {
+			*best = candidate
+			return true
 		}
-		// Check HasAll so a flavor removed from the ClusterQueue between cycles
-		// does not count toward exhaustion.
-		if zeroCount || bestAssignmentMode.preemptionMode <= noPreemptionCandidates || triedFlavors.HasAll(resourceGroup.Flavors...) {
-			// Zero-count groups must not trigger more retries while another PodSet is blocked.
-			// Completed scans also restart from the first flavor next time.
-			triedFlavors = nil
+		if isPreferred(candidate.mode, best.mode, a.cq.FlavorFungibility) {
+			*best = candidate
 		}
-		for _, assignment := range bestAssignment {
-			assignment.TriedFlavors = triedFlavors
-		}
-		if bestAssignmentMode.preemptionMode == fit {
-			return bestAssignment, nil, consideredFlavors
-		}
+		return false
 	}
-	return bestAssignment, status, consideredFlavors
+	if candidate.mode.preemptionMode > best.mode.preemptionMode {
+		*best = candidate
+		return best.mode.preemptionMode == fit
+	}
+	return false
+}
+
+// recordTriedFlavors stores the flavors tried for the group in the best
+// assignment, so the next scheduling cycle continues the scan from them.
+// The scan restarts from the first flavor for zero-count groups, and once
+// the scan is complete.
+func recordTriedFlavors(
+	best flavorEvaluation,
+	resName corev1.ResourceName,
+	triedFlavors sets.Set[kueue.ResourceFlavorReference],
+	zeroCount bool,
+	flavors []kueue.ResourceFlavorReference,
+) {
+	if best.mode.preemptionMode > noPreemptionCandidates {
+		triedFlavors.Insert(best.assignments[resName].Name)
+	}
+	// Check HasAll so a flavor removed from the ClusterQueue between cycles
+	// does not count toward exhaustion.
+	if zeroCount || best.mode.preemptionMode <= noPreemptionCandidates || triedFlavors.HasAll(flavors...) {
+		// Zero-count groups must not trigger more retries while another PodSet is blocked.
+		// Completed scans also restart from the first flavor next time.
+		triedFlavors = nil
+	}
+	for _, assignment := range best.assignments {
+		assignment.TriedFlavors = triedFlavors
+	}
 }
 
 func (a *FlavorAssigner) checkFlavorForPodSets(

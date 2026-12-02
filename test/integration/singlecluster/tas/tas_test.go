@@ -57,7 +57,6 @@ import (
 	testingnode "sigs.k8s.io/kueue/pkg/util/testingjobs/node"
 	testingpod "sigs.k8s.io/kueue/pkg/util/testingjobs/pod"
 	"sigs.k8s.io/kueue/pkg/workload"
-	workloadevict "sigs.k8s.io/kueue/pkg/workload/evict"
 	workloadpatching "sigs.k8s.io/kueue/pkg/workload/patching"
 	"sigs.k8s.io/kueue/pkg/workloadslicing"
 	"sigs.k8s.io/kueue/test/integration/framework"
@@ -3054,7 +3053,6 @@ var _ = ginkgo.Describe("Topology Aware Scheduling", func() {
 				})
 
 				ginkgo.It("should keep the TopologyAssignment of a single-Pod-owned workload when node fails and SkipReassignmentForPodOwnedWorkloads is enabled", framework.SlowSpec, func() {
-					features.SetFeatureGateDuringTest(ginkgo.GinkgoTB(), features.SkipReassignmentForPodOwnedWorkloads, true)
 					var wl1 *kueue.Workload
 					nodeName := nodes[0].Name
 					originalAssignment := utiltas.V1Beta2From(&utiltas.TopologyAssignment{
@@ -3109,7 +3107,6 @@ var _ = ginkgo.Describe("Topology Aware Scheduling", func() {
 				})
 
 				ginkgo.It("should keep the TopologyAssignment of a single-Pod-owned workload when the node is marked via TASReplaceNodeOnPodTermination", framework.SlowSpec, func() {
-					features.SetFeatureGateDuringTest(ginkgo.GinkgoTB(), features.SkipReassignmentForPodOwnedWorkloads, true)
 					features.SetFeatureGateDuringTest(ginkgo.GinkgoTB(), features.TASReplaceNodeOnPodTermination, true)
 					var wl1 *kueue.Workload
 					nodeName := nodes[0].Name
@@ -3165,7 +3162,6 @@ var _ = ginkgo.Describe("Topology Aware Scheduling", func() {
 				})
 
 				ginkgo.It("should update the TopologyAssignment of a Job-owned workload when node fails and SkipReassignmentForPodOwnedWorkloads is enabled", framework.SlowSpec, func() {
-					features.SetFeatureGateDuringTest(ginkgo.GinkgoTB(), features.SkipReassignmentForPodOwnedWorkloads, true)
 					var wl1 *kueue.Workload
 					nodeName := nodes[0].Name
 
@@ -3345,6 +3341,10 @@ var _ = ginkgo.Describe("Topology Aware Scheduling", func() {
 							g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(wl), wl)).To(gomega.Succeed())
 							g.Expect(wl.Status.UnhealthyNodes).Should(gomega.BeEmpty())
 						}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
+					})
+
+					ginkgo.By("verify the replacement metric is recorded", func() {
+						behavioral.ExpectTASNodeReplacementsTotalMetric(clusterQueue.Name, metrics.TASNodeReplacementResultReplaced, 1)
 					})
 
 					ginkgo.By("delete node object entirely", func() {
@@ -4762,6 +4762,7 @@ var _ = ginkgo.Describe("Topology Aware Scheduling", func() {
 					ginkgo.By("verify the workload is evicted due to no replacement possible", func() {
 						behavioral.FinishEvictionForWorkloads(ctx, k8sClient, wl1)
 						behavioral.ExpectEvictedWorkloadsTotalMetric(clusterQueue.Name, kueue.WorkloadEvictedDueToNodeFailures, "", "", 1)
+						behavioral.ExpectTASNodeReplacementsTotalMetric(clusterQueue.Name, metrics.TASNodeReplacementResultNoReplacement, 1)
 						gomega.Eventually(func(g gomega.Gomega) {
 							updatedWl := &kueue.Workload{}
 							g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(wl1), updatedWl)).To(gomega.Succeed())
@@ -4784,7 +4785,6 @@ var _ = ginkgo.Describe("Topology Aware Scheduling", func() {
 					})
 				})
 				ginkgo.It("should defer the fail-fast eviction of a Workload while an in-flight eviction can free a replacement node", framework.SlowSpec, func() {
-					features.SetFeatureGateDuringTest(ginkgo.GinkgoTB(), features.TASFailedNodeReplacementFailFast, true)
 					features.SetFeatureGateDuringTest(ginkgo.GinkgoTB(), features.TASNodeReplacementDeferFailFastWhenUsefulInflightEvictions, true)
 					makeRackWorkload := func(name string, count int) *kueue.Workload {
 						return utiltestingapi.MakeWorkload(name, ns.Name).
@@ -4833,7 +4833,7 @@ var _ = ginkgo.Describe("Topology Aware Scheduling", func() {
 						gomega.Eventually(func(g gomega.Gomega) {
 							g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(victim), victim)).To(gomega.Succeed())
 							g.Expect(workloadpatching.PatchAdmissionStatus(ctx, k8sClient, victim, behavioral.RealClock, func(wl *kueue.Workload) (bool, error) {
-								return workloadevict.SetEvictedCondition(wl, behavioral.RealClock.Now(), kueue.WorkloadEvictedByPreemption, "Preempted to accommodate a workload"), nil
+								return workload.SetEvictedCondition(wl, behavioral.RealClock.Now(), kueue.WorkloadEvictedByPreemption, "Preempted to accommodate a workload"), nil
 							})).To(gomega.Succeed())
 						}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
 					})
@@ -9112,7 +9112,7 @@ var _ = ginkgo.Describe("Topology Aware Scheduling", func() {
 					ginkgo.By("verify the workload is evicted because the topology was not assigned", func() {
 						gomega.Eventually(func(g gomega.Gomega) {
 							g.Expect(k8sClient.Get(ctx, wlKey, wl)).To(gomega.Succeed())
-							cond, evicted := workloadevict.IsEvictedByAdmissionCheck(wl)
+							cond, evicted := workload.IsEvictedByAdmissionCheck(wl)
 							g.Expect(evicted).To(gomega.BeTrue())
 							g.Expect(cond.Message).To(gomega.ContainSubstring("the topology was not assigned within 1s"))
 						}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
@@ -11535,8 +11535,6 @@ var _ = ginkgo.Describe("Topology Aware Scheduling", func() {
 			)
 
 			ginkgo.BeforeEach(func() {
-				features.SetFeatureGateDuringTest(ginkgo.GinkgoTB(), features.TASMultiLayerTopology, true)
-
 				// Topology:
 				//             b1
 				//         /         \

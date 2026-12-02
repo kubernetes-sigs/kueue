@@ -104,6 +104,10 @@ import sys
 from pathlib import Path
 
 args = sys.argv[1:]
+if args[:2] == ["issue", "edit"] and "--body-file" in args:
+    index = args.index("--body-file") + 1
+    if args[index] == "-":
+        args[index] = sys.stdin.read()
 with Path(os.environ["GH_CALLS"]).open("a") as calls:
     calls.write(json.dumps(args) + "\\n")
 if args[:2] == ["pr", "create"]:
@@ -159,7 +163,7 @@ if args[:2] == ["pr", "list"] and not os.environ.get("NO_PR"):
                     self.assertEqual(bool(edits), want_edit, recorded)
                     if want_edit:
                         for index, args in enumerate(edits):
-                            body = args[args.index("--body") + 1]
+                            body = args[args.index("--body-file") + 1]
                             checked = set(re.findall(r"- \[x\][^\n]*<!-- step:([a-z-]+) -->", body))
                             steps = {"prepare-pull-release"} if phases == 2 and index == 0 else want_steps
                             self.assertEqual(checked, steps)
@@ -207,7 +211,8 @@ if args[:2] == ["issue", "list"]:
 elif args[:2] == ["issue", "view"]:
     print(json.dumps({"body": os.environ["TEST_ISSUE_BODY"]}))
 elif args[:2] == ["issue", "edit"]:
-    Path(os.environ["UPDATED_BODY"]).write_text(args[args.index("--body") + 1])
+    assert args[args.index("--body-file") + 1] == "-", args
+    Path(os.environ["UPDATED_BODY"]).write_text(sys.stdin.read())
 else:
     raise AssertionError(args)
 ''')

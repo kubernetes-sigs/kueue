@@ -233,7 +233,6 @@ func (c *Cache) newClusterQueue(log logr.Logger, cq *kueue.ClusterQueue) (*clust
 		resourceNode:        NewResourceNode(),
 		tasCache:            &c.tasCache,
 		AdmissionScope:      cq.Spec.AdmissionScope,
-		resourceFormatter:   c.resourceFormatter,
 		roleTracker:         c.roleTracker,
 		lqMetrics:           c.lqMetrics,
 		customLabels:        c.customLabels,
@@ -532,7 +531,6 @@ func (c *Cache) AddClusterQueue(ctx context.Context, cq *kueue.ClusterQueue) err
 			admittedUsage:      make(resources.FlavorResourceQuantities),
 			labels:             q.GetLabels(),
 			customLabels:       c.customLabels,
-			resourceFormatter:  c.resourceFormatter,
 		}
 		qImpl.customLabels.LQStore(qKey, q.GetLabels(), q.Annotations)
 		qImpl.resetFlavorsAndResources(cqImpl.resourceNode.Usage, cqImpl.AdmittedUsage)
@@ -809,6 +807,20 @@ func (c *Cache) DeleteLocalQueue(q *kueue.LocalQueue) {
 	if c.lqMetrics.IsEnabled() {
 		metrics.ClearLocalQueueMetrics(metrics.LocalQueueReference{Name: kueue.LocalQueueName(q.Name), Namespace: q.Namespace})
 	}
+}
+
+// ClusterQueueForLocalQueue returns the name of the ClusterQueue that holds the
+// LocalQueue, and whether it was found. Unlike the queue manager, the cache keeps
+// LocalQueues whose stopPolicy is Hold or HoldAndDrain.
+func (c *Cache) ClusterQueueForLocalQueue(lqKey queue.LocalQueueReference) (kueue.ClusterQueueReference, bool) {
+	c.RLock()
+	defer c.RUnlock()
+	for name, cq := range c.hm.ClusterQueues() {
+		if _, ok := cq.localQueues[lqKey]; ok {
+			return name, true
+		}
+	}
+	return "", false
 }
 
 func (c *Cache) GetCacheLocalQueue(cqName kueue.ClusterQueueReference, lqKey queue.LocalQueueReference) (*LocalQueue, error) {
