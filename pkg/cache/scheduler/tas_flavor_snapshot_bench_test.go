@@ -184,7 +184,6 @@ func runBenchmarkTASFlavorSnapshot(b *testing.B, topo benchTopology, flavors int
 // selects whether the topology declares the hostname level or gets a virtual
 // one, which decides where usage is accounted and how the counts roll up.
 type assignmentBenchCase struct {
-	name       string
 	topology   benchTopology
 	levels     []string
 	withLeader bool
@@ -197,20 +196,20 @@ func BenchmarkTASFlavorAssignment(b *testing.B) {
 	hostnameLowest := []string{benchBlockLabel, benchRackLabel, benchHostLabel}
 	rackLowest := []string{benchBlockLabel, benchRackLabel}
 
-	for _, benchmark := range []assignmentBenchCase{
-		{name: "nodes=100/workersOnly", topology: benchTopology{nodes: 100, nodesPerRack: 16, racksPerBlock: 16}, levels: hostnameLowest},
-		{name: "nodes=500/workersOnly", topology: benchTopology{nodes: 500, nodesPerRack: 16, racksPerBlock: 16}, levels: hostnameLowest},
-		{name: "nodes=2500/workersOnly", topology: topo, levels: hostnameLowest},
-		{name: "nodes=2500/withLeader", topology: topo, levels: hostnameLowest, withLeader: true},
-		{name: "nodes=2500/workersOnly/rackLowest", topology: topo, levels: rackLowest},
-		{name: "nodes=2500/withLeader/rackLowest", topology: topo, levels: rackLowest, withLeader: true},
+	for name, benchmark := range map[string]assignmentBenchCase{
+		"nodes=100/workersOnly":             {topology: benchTopology{nodes: 100, nodesPerRack: 16, racksPerBlock: 16}, levels: hostnameLowest},
+		"nodes=500/workersOnly":             {topology: benchTopology{nodes: 500, nodesPerRack: 16, racksPerBlock: 16}, levels: hostnameLowest},
+		"nodes=2500/workersOnly":            {topology: topo, levels: hostnameLowest},
+		"nodes=2500/withLeader":             {topology: topo, levels: hostnameLowest, withLeader: true},
+		"nodes=2500/workersOnly/rackLowest": {topology: topo, levels: rackLowest},
+		"nodes=2500/withLeader/rackLowest":  {topology: topo, levels: rackLowest, withLeader: true},
 	} {
-		runBenchmarkTASFlavorAssignment(b, benchmark)
+		runBenchmarkTASFlavorAssignment(b, name, benchmark)
 	}
 }
 
-func runBenchmarkTASFlavorAssignment(b *testing.B, tc assignmentBenchCase) {
-	b.Run(tc.name, func(b *testing.B) {
+func runBenchmarkTASFlavorAssignment(b *testing.B, name string, tc assignmentBenchCase) {
+	b.Run(name, func(b *testing.B) {
 		b.ReportAllocs()
 		_, log := utiltesting.ContextWithLog(b)
 		topo := tc.topology
