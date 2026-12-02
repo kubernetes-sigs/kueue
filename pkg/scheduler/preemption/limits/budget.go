@@ -17,6 +17,7 @@ limitations under the License.
 package limits
 
 import (
+	"github.com/go-logr/logr"
 	"k8s.io/klog/v2"
 
 	schdcache "sigs.k8s.io/kueue/pkg/cache/scheduler"
@@ -30,15 +31,23 @@ type PreemptionLimitBudget struct {
 	limiter *PreemptionLimiter
 	// taken holds the preemptions taken from this budget.
 	taken preemptionCounts
+
+	snapshot *PreemptionLimitsSnapshot
+	log      logr.Logger
 }
 
 // NewBudget returns an empty budget for one pass of candidate selection.
 // A budget from a nil PreemptionLimiter imposes no limits.
 func (l *PreemptionLimiter) NewBudget() *PreemptionLimitBudget {
-	return &PreemptionLimitBudget{
+	budget := &PreemptionLimitBudget{
 		limiter: l,
 		taken:   preemptionCounts{},
 	}
+	if l != nil {
+		budget.snapshot = l.snapshot
+		budget.log = l.log
+	}
+	return budget
 }
 
 // TryConsume takes one preemption from every limit that preempting target
@@ -59,11 +68,11 @@ func (b *PreemptionLimitBudget) TryConsume(
 		if b.remaining(limit, consumed.AggregationKey) > 0 {
 			continue
 		}
-		slotTime := b.limiter.snapshot.nextTimeSlot(limit, consumed.AggregationKey)
+		slotTime := b.snapshot.nextTimeSlot(limit, consumed.AggregationKey)
 		if slotTime == nil {
 			blockingLimit = &policy.BlockingPreemptionLimit{
 				Limit:       limit,
-				Aggregation: b.limiter.snapshot.aggregation(limit),
+				Aggregation: b.snapshot.aggregation(limit),
 			}
 			b.logSkipped(target, blockingLimit, consumed.AggregationKey)
 			return nil, blockingLimit, false
@@ -71,7 +80,7 @@ func (b *PreemptionLimitBudget) TryConsume(
 		if blockingLimit == nil || slotTime.After(*blockingLimit.RetryAt) {
 			blockingLimit = &policy.BlockingPreemptionLimit{
 				Limit:       limit,
-				Aggregation: b.limiter.snapshot.aggregation(limit),
+				Aggregation: b.snapshot.aggregation(limit),
 				RetryAt:     slotTime,
 			}
 		}
@@ -91,7 +100,7 @@ func (b *PreemptionLimitBudget) logSkipped(
 	blockingLimit *policy.BlockingPreemptionLimit,
 	aggregationKey policy.PreemptionLimitAggregationKey,
 ) {
-	log := b.limiter.log.V(5)
+	log := b.log.V(5)
 	if blockingLimit.RetryAt != nil {
 		log = log.WithValues("nextTimeSlot", *blockingLimit.RetryAt)
 	}
@@ -105,5 +114,5 @@ func (b *PreemptionLimitBudget) logSkipped(
 
 // remaining returns how many more preemptions can be taken from this budget for limit and aggregationKey.
 func (b *PreemptionLimitBudget) remaining(limit policy.PreemptionLimitReference, aggregationKey policy.PreemptionLimitAggregationKey) int32 {
-	return b.limiter.snapshot.allowance(limit, aggregationKey) - b.taken[limit][aggregationKey]
+	return b.snapshot.allowance(limit, aggregationKey) - b.taken[limit][aggregationKey]
 }
