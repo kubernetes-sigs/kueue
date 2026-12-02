@@ -4822,7 +4822,7 @@ func TestSumTotalRequestsWithDRAFromAdmission(t *testing.T) {
 		).Obj()
 
 	info := NewInfo(log, wl)
-	sumReqs := info.SumTotalRequests(resources.NewResourceFormatter())
+	sumReqs := info.SumTotalRequests().AsResourceList()
 
 	// Verify CPU is present
 	cpuVal, hasCPU := sumReqs[corev1.ResourceCPU]
