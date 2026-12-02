@@ -2814,6 +2814,7 @@ func (r *genericReconciler) SetupWithManager(mgr ctrl.Manager) error {
 			LogConstructor: roletracker.NewLogConstructor(r.jr.RoleTracker(), controllerName),
 		})
 	c := mgr.GetClient()
+	b = WatchWorkloadPriorityClasses(b, c, r.newJob().GVK(), nil)
 	for _, f := range r.setup {
 		b = f(b, c)
 	}
