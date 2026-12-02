@@ -28,16 +28,19 @@ design. Each rule, with its reason and linked precedents, is in [rules.md](rules
 
 ## Where the rules come from
 
-They are distilled from the review history of the four current Kueue maintainers who
-review most (2022 to 2026), each comment read with its diff and thread. Each profile
-holds more rules and precedents.
+The rules come from the public review comments of current Kueue maintainers (2022 to
+2026). Each comment was read with its diff and thread. A rule is here when maintainers
+ask for it in more than one PR, and each rule in [rules.md](rules.md) links the comments
+it comes from.
 
-| Reviewer | Standing | Profile |
-|---|---|---|
-| mimowo | approver | [reviewers/mimowo.md](reviewers/mimowo.md) |
-| tenzen-y | approver | [reviewers/tenzen-y.md](reviewers/tenzen-y.md) |
-| sohankunkerkar | approver | [reviewers/sohankunkerkar.md](reviewers/sohankunkerkar.md) |
-| mbobrovskyi | reviewer; approver for tests, kueuectl, jobframework and the pod-based integrations | [reviewers/mbobrovskyi.md](reviewers/mbobrovskyi.md) |
+## Add or change a rule
+
+- Add a rule when maintainers ask for the same change in two or more PRs. Give it the
+  next ID in its section, a line in the checklist, and one to three links to the exact
+  comments, with the quotes copied from them.
+- If a guideline in `site/content/en/community/contribution_guidelines/` already says it,
+  link that section in place of the text. If a linter checks it, leave it out.
+- If a rule no longer matches `main` or the guidelines, change it or remove it.
 
 ## Checklist
 

@@ -3,7 +3,6 @@
 The full rules behind the [checklist](SKILL.md#checklist). Each rule says what to do and
 why, lists the reviewers who raise it, and links one to three of their comments as
 precedents. The links point to the exact comment, and the quotes are copied from it.
-More precedents, and each reviewer's process and focus, are in `reviewers/<login>.md`.
 
 These rules add to the
 [Coding Guidelines](../../../../site/content/en/community/contribution_guidelines/coding_guidelines.md),
@@ -1086,7 +1085,7 @@ newest comments.
 
 - **`DescribeTable`** (MR-H7). Unit tests are Go tables; integration and e2e tests use one
   `It` per scenario, with `DescribeTable` for webhook and CRD validation only
-  (`writing_tests.md`, mimowo and tenzen-y in 2026).
+  (`writing_tests.md`).
 - **Test helpers** (MR-H6). Fixture objects are declared in each case (DAMP), without
   file-local builders or closures. Shared, reusable assertions go to `test/util` with
   `GinkgoHelper()`.
@@ -1094,12 +1093,12 @@ newest comments.
   sohankunkerkar lets `DeleteNamespace` in `AfterEach` remove namespaced objects. Both
   hold: namespaced objects go with the namespace, and every object outside it gets its
   own cleanup.
-- **Error asserts** (MR-H5). Older tests compared `err.Error()` strings; since the 2026-11
-  Coding Guidelines, compare by identity everywhere, or by value for Kubernetes API errors.
-- **Log levels** (MR-E1). Older asks for V(2) on routine lines gave way to the
-  `logging_policy.md` table.
-- **Pointers.** The `forbidigo` linter rejects `ptr.To`; write `new(expr)`. Every
-  maintained release branch builds with Go 1.26 or newer, so picks use `new(expr)` too.
+- **Error asserts** (MR-H5). Compare by identity, or by value for Kubernetes API errors,
+  also where older tests in the file compare `err.Error()` strings.
+- **Log levels** (MR-E1). Use the `logging_policy.md` table, also where older code logs
+  routine lines at V(2).
+- **Pointers.** The `forbidigo` linter rejects `ptr.To`; write `new(expr)`. For a
+  cherry-pick, read the Go version from the branch's `go.mod`: `new(expr)` needs Go 1.26.
   `ptr.Deref` stays.
 
 ### Docs, gates and process
@@ -1131,19 +1130,6 @@ newest comments.
   benchmarks before raising one; mimowo argued that performance should not block it.
   Bring scale evidence or document the performance caveat, and don't treat benchmarks as
   a hard prerequisite.
-
-## Not rules (historical)
-
-These appear in the profiles but are not enforced today. Leave them out of reviews:
-
-- "Don't import `k8s.io/kubernetes`" (tenzen-y): the main module requires it since #13045.
-- Key order in the labels-and-annotations reference (mbobrovskyi): the page is generated
-  and sorted.
-- Requests to squash commits for their own sake (mbobrovskyi, until 2026-05): main is
-  squash-merged, and `hack/cherry_pick_pull.sh` picks each PR as one squashed commit.
-- Starting a shared manager once in `BeforeAll` (mimowo, April 2026): new
-  singlecluster integration suites start the manager per spec with
-  `fwk.StartManagerForSpec`.
 
 [cg-logging]: ../../../../site/content/en/community/contribution_guidelines/coding_guidelines.md#logging
 [cg-mocking]: ../../../../site/content/en/community/contribution_guidelines/coding_guidelines.md#mocking-and-error-injection

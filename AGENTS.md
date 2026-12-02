@@ -94,8 +94,7 @@ against the checklist in
 [maintainers-review](cmd/experimental/skills/maintainers-review/SKILL.md) and
 fix the `[simple]` items. Each rule in
 [rules.md](cmd/experimental/skills/maintainers-review/rules.md) links to the
-maintainers' review comments it comes from. Per-reviewer profiles are in
-[maintainers-review/reviewers](cmd/experimental/skills/maintainers-review/reviewers/).
+maintainers' review comments it comes from.
 
 ## Code Review
 
