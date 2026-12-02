@@ -311,7 +311,7 @@ func TestParseWaitForPodsReady(t *testing.T) {
 				gotErrMsg = err.Error()
 			}
 			if diff := cmp.Diff(tc.wantErrMsg, gotErrMsg); diff != "" {
-				t.Errorf("ParseAnnotation() error mismatch (-want,+got):\n%s", diff)
+				t.Errorf("ParseWaitForPodsReady() error mismatch (-want,+got):\n%s", diff)
 			}
 			if diff := cmp.Diff(tc.want, got); diff != "" {
 				t.Errorf("ParseWaitForPodsReady() mismatch (-want,+got):\n%s", diff)
