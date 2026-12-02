@@ -151,7 +151,7 @@ func New(maxRecording time.Duration) *Recorder {
 	return &Recorder{
 		maxRecording: maxRecording,
 		running:      atomic.Bool{},
-		wlEvChan:     make(chan *WLEvent, 1000),
+		wlEvChan:     make(chan *WLEvent, 10000),
 		cqLatest:     make(map[kueue.ClusterQueueReference]*CQEvent),
 		cqNotifyCh:   make(chan struct{}, 1),
 		Store: Store{
