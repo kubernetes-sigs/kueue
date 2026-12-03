@@ -57,7 +57,9 @@ This is a deliberately trivial marker. If it ever stops appearing, instruction-f
    clear objective and scope.
 3. Implement the agreed scope, follow the coding and testing guidelines below,
    and run the relevant checks locally. Before pushing or opening or updating a PR,
-   follow [kueue-verify](cmd/experimental/skills/kueue-verify/SKILL.md).
+   follow [kueue-verify](cmd/experimental/skills/kueue-verify/SKILL.md) and check the diff
+   against the [maintainers-review](cmd/experimental/skills/maintainers-review/SKILL.md)
+   sections for the changed paths.
    Report the commands and results, including failures and checks that could not run.
 4. Keep PR titles, descriptions and commit messages in English. Follow the
    [PR and issue workflow](cmd/experimental/skills/kueue-pr-issue-workflow/SKILL.md)
@@ -84,17 +86,6 @@ Operational runbook index for common Kueue debugging tasks are in [cmd/experimen
 When a skill is triggered, read the corresponding SKILL.md file directly and follow its steps. These are plain markdown guides, not plugins in the Claude Code skill system.
 
 @cmd/experimental/skills/README.md
-
-## Maintainers
-
-Kueue approvers ask for the same simple fixes in many PRs: unrelated diff churn,
-missing gate-off tests, release-note format, stale comments, tests that pass
-without the fix. Before pushing or opening or updating a PR, check the diff
-against the checklist in
-[maintainers-review](cmd/experimental/skills/maintainers-review/SKILL.md) and
-fix the `[simple]` items. Each rule in
-[rules.md](cmd/experimental/skills/maintainers-review/rules.md) links to the
-maintainers' review comments it comes from.
 
 ## Code Review
 
