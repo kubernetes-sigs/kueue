@@ -5129,3 +5129,49 @@ func TestInfoTopologySpreading(t *testing.T) {
 		})
 	}
 }
+
+func TestAliases(t *testing.T) {
+	wlGVK := kueue.SchemeGroupVersion.WithKind("Workload")
+	cases := map[string]struct {
+		wl   *kueue.Workload
+		want []Reference
+	}{
+		"nil workload": {},
+		"no aliases": {
+			wl: utiltestingapi.MakeWorkload("wl", "ns").Obj(),
+		},
+		"slice annotation matching own name is excluded": {
+			wl: utiltestingapi.MakeWorkload("wl", "ns").
+				Annotation(kueue.WorkloadSliceNameAnnotation, "wl").Obj(),
+		},
+		"slice annotation": {
+			wl: utiltestingapi.MakeWorkload("slice-2", "ns").
+				Annotation(kueue.WorkloadSliceNameAnnotation, "origin").Obj(),
+			want: []Reference{"ns/origin"},
+		},
+		"concurrent admission parent": {
+			wl: utiltestingapi.MakeWorkload("variant", "ns").
+				OwnerReference(wlGVK, "parent", "parent-uid").Obj(),
+			want: []Reference{"ns/parent"},
+		},
+		"distinct slice and parent": {
+			wl: utiltestingapi.MakeWorkload("variant", "ns").
+				Annotation(kueue.WorkloadSliceNameAnnotation, "origin").
+				OwnerReference(wlGVK, "parent", "parent-uid").Obj(),
+			want: []Reference{"ns/origin", "ns/parent"},
+		},
+		"duplicate slice and parent is deduplicated": {
+			wl: utiltestingapi.MakeWorkload("variant", "ns").
+				Annotation(kueue.WorkloadSliceNameAnnotation, "parent").
+				OwnerReference(wlGVK, "parent", "parent-uid").Obj(),
+			want: []Reference{"ns/parent"},
+		},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			if diff := cmp.Diff(tc.want, Aliases(tc.wl)); diff != "" {
+				t.Errorf("Aliases() mismatch (-want,+got):\n%s", diff)
+			}
+		})
+	}
+}
