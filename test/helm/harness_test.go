@@ -252,7 +252,8 @@ func resetThenReuseValues(c chartBuilder, values string) step {
 // the rendered manager configurations, container images and values Helm saved
 // for the last release. With noKueueConfig, the Kueue manager ConfigMap must
 // not be rendered. With wantErr, the last step must fail with an error
-// containing it.
+// containing it. With notes or unexpectedNotes, the release notes must or must
+// not contain that text.
 type upgradeCase struct {
 	steps                    []step
 	config, populator, saved map[string]string

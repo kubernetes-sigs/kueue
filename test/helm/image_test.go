@@ -156,8 +156,8 @@ kueueViz:
 		},
 		"An upgrade with a tag matching the new appVersion does not print a warning": {
 			steps: []step{
-				install(packagedKueueChart("v0.20.5", "v0.20.6"), ""),
-				reuseValues(packagedKueueChart("v0.20.6", ""), ""),
+				install(packagedKueueChart("v0.20.5", "v0.20.5"), ""),
+				reuseValues(packagedKueueChart("v0.20.6", ""), `controllerManager: {manager: {image: {tag: v0.20.6}}}`),
 			},
 			images: map[string]string{
 				"kueue-controller-manager.manager": "us-central1-docker.pkg.dev/k8s-staging-images/kueue/kueue:v0.20.6",
