@@ -3214,9 +3214,9 @@ func TestEnsureWorkloadSlices(t *testing.T) {
 				clockAdvance:     10 * time.Millisecond,
 			},
 		},
-		// A handover marked the replacement, and a user reactivated both the replacement and the slice before the slice was finished.
-		// An active replacement does not stop anything, so the slice is finished as replaced and the replacement keeps running.
-		"ReactivatedSliceAndMarkedReplacement_SliceFinished": {
+		// A handover marked the replacement, and the replacement and the slice are both active again before the slice was finished.
+		// The handover started, so the slice is kept and the marked replacement is cancelled, whatever the state of the replacement.
+		"ReactivatedSliceAndMarkedActiveReplacement_SliceKept": {
 			args: args{
 				clnt: testWorkloadClientBuilder().WithObjects(
 					probeSlice().SimpleReserveQuota("default", "default", now).AdmittedAt(true, now).Obj(),
@@ -3227,11 +3227,9 @@ func TestEnsureWorkloadSlices(t *testing.T) {
 				jobObjectGVK: testJobGVK,
 			},
 			want: want{
-				compatible: true,
-				workload: admittedReplacement.Clone().
-					Annotation(WorkloadSliceDeactivatedForHandover, string(workload.Key(probeSlice().Obj()))).Obj(),
-				finishedWorkloads: map[string]string{testJobObject.Name + "-1": kueue.WorkloadSliceReplaced},
-				activeWorkloads:   map[string]bool{testJobObject.Name + "-1": true, testJobObject.Name + "-2": true},
+				compatible:       true,
+				deletedWorkloads: []string{testJobObject.Name + "-2"},
+				activeWorkloads:  map[string]bool{testJobObject.Name + "-1": true},
 			},
 		},
 		// The replacement is marked for the handover, and then cannot be deactivated, so the slice is not finished.
@@ -3412,7 +3410,9 @@ func TestEnsureWorkloadSlicesAcrossReconciles(t *testing.T) {
 		reactivateBetweenReconciles bool
 		// deactivateAfterTargetOf deactivates the named workload right after a status write sets its DeactivationTarget condition, as the workload controller does.
 		deactivateAfterTargetOf string
-		wantFirstError          error
+		// failDeactivationOf names the workload whose patch to spec.active=false fails in the first reconcile, which leaves it marked and active.
+		failDeactivationOf string
+		wantFirstError     error
 		// wantFirstConflict is whether the first reconcile fails with a Conflict from the API server.
 		wantFirstConflict bool
 		wantFinished      map[string]string
@@ -3443,6 +3443,57 @@ func TestEnsureWorkloadSlicesAcrossReconciles(t *testing.T) {
 			deactivateAfterTargetOf:     testJobObject.Name + "-2",
 			reactivateBetweenReconciles: true,
 			wantFirstConflict:           true,
+			wantActive:                  map[string]bool{testJobObject.Name + "-1": true},
+		},
+		// The first reconcile marks the replacement and fails to deactivate it, so it stays active and marked.
+		// The handover started, so after the user reactivates the slice, the next reconcile keeps the slice and cancels the replacement.
+		"slice reactivated after a reconcile that only marked its replacement is kept": {
+			workloads:                   []client.Object{slice.Clone().Active(false).Obj(), replacement.Clone().Obj()},
+			failDeactivationOf:          testJobObject.Name + "-2",
+			reactivateBetweenReconciles: true,
+			wantFirstError:              errTest,
+			wantActive:                  map[string]bool{testJobObject.Name + "-1": true},
+		},
+		// The first reconcile only marks the replacement, and the slice stays deactivated.
+		// The next reconcile resumes the handover: it deactivates the replacement and finishes the slice.
+		"handover that only marked the replacement resumes while the slice stays deactivated": {
+			workloads:          []client.Object{slice.Clone().Active(false).Obj(), replacement.Clone().Obj()},
+			failDeactivationOf: testJobObject.Name + "-2",
+			wantFirstError:     errTest,
+			wantFinished:       map[string]string{testJobObject.Name + "-1": kueue.WorkloadSliceReplaced},
+			wantActive:         map[string]bool{testJobObject.Name + "-1": false, testJobObject.Name + "-2": false},
+		},
+		// Kueue deactivated the slice, so the first reconcile marks the replacement and sets its DeactivationTarget condition, and then fails to deactivate it.
+		// The replacement stays active, marked, and with a pending deactivation target; the next reconcile still keeps the reactivated slice.
+		"slice reactivated after a reconcile that marked its replacement and set its deactivation target is kept": {
+			workloads: []client.Object{
+				slice.Clone().Active(false).Condition(metav1.Condition{
+					Type:    kueue.WorkloadDeactivationTarget,
+					Status:  metav1.ConditionTrue,
+					Reason:  kueue.WorkloadRequeuingLimitExceeded,
+					Message: "exceeding the maximum number of re-queuing retries",
+				}).Obj(),
+				replacement.Clone().Obj(),
+			},
+			failDeactivationOf:          testJobObject.Name + "-2",
+			reactivateBetweenReconciles: true,
+			wantFirstError:              errTest,
+			wantActive:                  map[string]bool{testJobObject.Name + "-1": true},
+		},
+		// Kueue deactivated the slice, and the first reconcile completes every write on the replacement but fails to finish the slice.
+		"slice reactivated after a reconcile that deactivated its replacement for a Kueue deactivation and failed to finish it is kept": {
+			workloads: []client.Object{
+				slice.Clone().Active(false).Condition(metav1.Condition{
+					Type:    kueue.WorkloadDeactivationTarget,
+					Status:  metav1.ConditionTrue,
+					Reason:  kueue.WorkloadRequeuingLimitExceeded,
+					Message: "exceeding the maximum number of re-queuing retries",
+				}).Obj(),
+				replacement.Clone().Obj(),
+			},
+			failApplyOf:                 testJobObject.Name + "-1",
+			reactivateBetweenReconciles: true,
+			wantFirstError:              errTest,
 			wantActive:                  map[string]bool{testJobObject.Name + "-1": true},
 		},
 		// A user deactivated the replacement, which carries no mark, while the slice was not finished.
@@ -3493,6 +3544,9 @@ func TestEnsureWorkloadSlicesAcrossReconciles(t *testing.T) {
 					},
 					Patch: func(ctx context.Context, c client.WithWatch, obj client.Object, patch client.Patch, opts ...client.PatchOption) error {
 						if firstReconcile && obj.GetName() == tc.failPatchOf {
+							return errTest
+						}
+						if wl, ok := obj.(*kueue.Workload); ok && firstReconcile && wl.Name == tc.failDeactivationOf && !workload.IsActive(wl) {
 							return errTest
 						}
 						if err := c.Patch(ctx, obj, patch, opts...); err != nil {
