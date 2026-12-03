@@ -492,9 +492,60 @@ func (w *CandidateSelectorWrapper) SinceCreation(constraint *kueuealpha.Preempti
 	return w
 }
 
+// Clone returns a deep copy of the CandidateSelectorWrapper.
+func (w *CandidateSelectorWrapper) Clone() *CandidateSelectorWrapper {
+	return &CandidateSelectorWrapper{PreemptionConfigPreemptionCandidateSelector: *w.DeepCopy()}
+}
+
 // Obj returns the inner PreemptionConfigPreemptionCandidateSelector.
 func (w *CandidateSelectorWrapper) Obj() kueuealpha.PreemptionConfigPreemptionCandidateSelector {
 	return w.PreemptionConfigPreemptionCandidateSelector
+}
+
+// NumericLabelConstraintWrapper wraps a PreemptionConfigNumericLabelConstraint.
+type NumericLabelConstraintWrapper struct {
+	kueuealpha.PreemptionConfigNumericLabelConstraint
+}
+
+// MakeNumericLabelConstraint creates a NumericLabelConstraintWrapper with the given label key.
+func MakeNumericLabelConstraint(key string) *NumericLabelConstraintWrapper {
+	return &NumericLabelConstraintWrapper{
+		Key: key,
+	}
+}
+
+// FallbackValue sets the fallback value used when the label is missing or not a valid integer.
+func (w *NumericLabelConstraintWrapper) FallbackValue(value int32) *NumericLabelConstraintWrapper {
+	w.PreemptionConfigNumericLabelConstraint.FallbackValue = &value
+	return w
+}
+
+// Comparison sets how the candidate's label value compares to the preemptor's.
+func (w *NumericLabelConstraintWrapper) Comparison(value kueuealpha.NumericComparison) *NumericLabelConstraintWrapper {
+	w.PreemptionConfigNumericLabelConstraint.Comparison = &value
+	return w
+}
+
+// MinValue sets the minimum label value a candidate workload can have.
+func (w *NumericLabelConstraintWrapper) MinValue(value int32) *NumericLabelConstraintWrapper {
+	w.PreemptionConfigNumericLabelConstraint.MinValue = &value
+	return w
+}
+
+// MaxValue sets the maximum label value a candidate workload can have.
+func (w *NumericLabelConstraintWrapper) MaxValue(value int32) *NumericLabelConstraintWrapper {
+	w.PreemptionConfigNumericLabelConstraint.MaxValue = &value
+	return w
+}
+
+// Clone returns a deep copy of the NumericLabelConstraintWrapper.
+func (w *NumericLabelConstraintWrapper) Clone() *NumericLabelConstraintWrapper {
+	return &NumericLabelConstraintWrapper{PreemptionConfigNumericLabelConstraint: *w.DeepCopy()}
+}
+
+// Obj returns the inner PreemptionConfigNumericLabelConstraint.
+func (w *NumericLabelConstraintWrapper) Obj() kueuealpha.PreemptionConfigNumericLabelConstraint {
+	return w.PreemptionConfigNumericLabelConstraint
 }
 
 func setPriorityClassSourceRef(

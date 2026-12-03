@@ -81,7 +81,6 @@ import (
 	"sigs.k8s.io/kueue/pkg/util/testingjobs/jobset"
 	testingmpijob "sigs.k8s.io/kueue/pkg/util/testingjobs/mpijob"
 	"sigs.k8s.io/kueue/pkg/workload"
-	workloadfinish "sigs.k8s.io/kueue/pkg/workload/finish"
 	"sigs.k8s.io/kueue/pkg/workloadslicing"
 
 	. "sigs.k8s.io/kueue/pkg/controller/jobframework"
@@ -3186,10 +3185,7 @@ func TestReconcileGenericJobWithWaitForPodsReady(t *testing.T) {
 			},
 		},
 		"MultiKueue manager waits for worker job readiness without local scheduling observations": {
-			features: map[featuregate.Feature]bool{
-				features.WaitForPodsReadyUnscheduledTimeout: true,
-				features.MultiKueue:                         true,
-			},
+			features: map[featuregate.Feature]bool{features.WaitForPodsReadyUnscheduledTimeout: true},
 			workload: utiltestingapi.MakeWorkload("job-"+jobName, metav1.NamespaceDefault).
 				Finalizers(kueue.ResourceInUseFinalizerName).
 				Label(constants.JobUIDLabel, jobName).
@@ -3218,10 +3214,7 @@ func TestReconcileGenericJobWithWaitForPodsReady(t *testing.T) {
 			},
 		},
 		"MultiKueue manager reports readiness from the synced worker job status": {
-			features: map[featuregate.Feature]bool{
-				features.WaitForPodsReadyUnscheduledTimeout: true,
-				features.MultiKueue:                         true,
-			},
+			features: map[featuregate.Feature]bool{features.WaitForPodsReadyUnscheduledTimeout: true},
 			workload: utiltestingapi.MakeWorkload("job-"+jobName, metav1.NamespaceDefault).
 				Finalizers(kueue.ResourceInUseFinalizerName).
 				Label(constants.JobUIDLabel, jobName).
@@ -3832,8 +3825,8 @@ func TestReconcilePrebuiltWorkloadFinishesReplacedSlice(t *testing.T) {
 			t.Error("predecessor workload lost its controller reference")
 		}
 		wantFinished := before.Name == old.Name
-		if workloadfinish.IsFinished(got) != wantFinished {
-			t.Errorf("%s Finished = %v, want %v", got.Name, workloadfinish.IsFinished(got), wantFinished)
+		if workload.IsFinished(got) != wantFinished {
+			t.Errorf("%s Finished = %v, want %v", got.Name, workload.IsFinished(got), wantFinished)
 		}
 	}
 }

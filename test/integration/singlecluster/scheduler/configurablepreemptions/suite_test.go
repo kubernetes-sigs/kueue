@@ -84,10 +84,6 @@ var _ = ginkgo.AfterSuite(func() {
 	fwk.Teardown()
 })
 
-var _ = ginkgo.BeforeEach(func() {
-	fwk.StartManagerForSpec(ctx, cfg, managerAndSchedulerSetup(clock.RealClock{}))
-})
-
 func managerAndSchedulerSetup(clk clock.WithTickerAndDelayedExecution) framework.ManagerSetup {
 	ginkgo.GinkgoHelper()
 	return func(ctx context.Context, mgr manager.Manager) {
@@ -102,6 +98,9 @@ func managerAndSchedulerSetup(clk clock.WithTickerAndDelayedExecution) framework
 		}
 		requeuerOptions := []qcache.RequeuerOption{
 			qcache.WithInadmissibleWorkloadRequeuerConfig(&config.InadmissibleWorkloadRequeuer{
+				// Use a 0 batchPeriod so immediate requeues do not stall on a fakeClock
+				// and delayed requeues fire at the exact scheduled time which is necessary for
+				// tests with fakeClock manipulations.
 				BatchPeriod: &metav1.Duration{Duration: 0},
 			}),
 			qcache.WithRequeuerClock(clk),

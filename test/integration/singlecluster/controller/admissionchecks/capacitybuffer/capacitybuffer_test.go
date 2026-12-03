@@ -37,7 +37,7 @@ import (
 	utiltesting "sigs.k8s.io/kueue/pkg/util/testing"
 	utiltestingapi "sigs.k8s.io/kueue/pkg/util/testing/v1beta2"
 	testingpod "sigs.k8s.io/kueue/pkg/util/testingjobs/pod"
-	workloadevict "sigs.k8s.io/kueue/pkg/workload/evict"
+	"sigs.k8s.io/kueue/pkg/workload"
 	"sigs.k8s.io/kueue/test/integration/framework"
 	"sigs.k8s.io/kueue/test/util/behavioral"
 	"sigs.k8s.io/kueue/test/util/behavioral/integration"
@@ -467,7 +467,7 @@ var _ = ginkgo.Describe("CapacityBuffer", ginkgo.Label("controller:capacitybuffe
 					gomega.Eventually(func(g gomega.Gomega) {
 						updatedWl := &kueue.Workload{}
 						g.Expect(k8sClient.Get(ctx, wlKey, updatedWl)).To(gomega.Succeed())
-						_, evicted := workloadevict.IsEvictedByAdmissionCheck(updatedWl)
+						_, evicted := workload.IsEvictedByAdmissionCheck(updatedWl)
 						g.Expect(evicted).To(gomega.BeTrue())
 					}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
 				})
@@ -518,7 +518,7 @@ var _ = ginkgo.Describe("CapacityBuffer", ginkgo.Label("controller:capacitybuffe
 					gomega.Consistently(func(g gomega.Gomega) {
 						updatedWl := &kueue.Workload{}
 						g.Expect(k8sClient.Get(ctx, wlKey, updatedWl)).To(gomega.Succeed())
-						g.Expect(workloadevict.IsEvicted(updatedWl)).To(gomega.BeFalse())
+						g.Expect(workload.IsEvicted(updatedWl)).To(gomega.BeFalse())
 						g.Expect(k8sClient.Get(ctx, bufferKey, &autoscaling.CapacityBuffer{})).Should(utiltesting.BeNotFoundError())
 					}, behavioral.LongConsistentDuration, behavioral.Interval).Should(gomega.Succeed())
 				})
@@ -545,7 +545,7 @@ var _ = ginkgo.Describe("CapacityBuffer", ginkgo.Label("controller:capacitybuffe
 					gomega.Eventually(func(g gomega.Gomega) {
 						updatedWl := &kueue.Workload{}
 						g.Expect(k8sClient.Get(ctx, wlKey, updatedWl)).To(gomega.Succeed())
-						_, evicted := workloadevict.IsEvictedByAdmissionCheck(updatedWl)
+						_, evicted := workload.IsEvictedByAdmissionCheck(updatedWl)
 						g.Expect(evicted).To(gomega.BeTrue())
 					}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
 				})

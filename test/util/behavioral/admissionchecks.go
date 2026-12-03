@@ -29,7 +29,6 @@ import (
 	"sigs.k8s.io/kueue/pkg/util/admissioncheck"
 	utiltesting "sigs.k8s.io/kueue/pkg/util/testing"
 	"sigs.k8s.io/kueue/pkg/workload"
-	workloadevict "sigs.k8s.io/kueue/pkg/workload/evict"
 )
 
 func mustAdmissionCheckState(g gomega.Gomega, updatedWl *kueue.Workload, admissionCheckName string, expectedState kueue.CheckState, expectedMessage string, podSetUpdates ...kueue.PodSetUpdate) {
@@ -131,7 +130,7 @@ func ExpectAdmissionCheckRetried(ctx context.Context, c client.Client, wlKey cli
 	gomega.Eventually(func(g gomega.Gomega) {
 		g.Expect(c.Get(ctx, wlKey, updatedWl)).To(gomega.Succeed())
 		g.Expect(workload.HasQuotaReservation(updatedWl)).To(gomega.BeTrue())
-		g.Expect(workloadevict.IsEvicted(updatedWl)).To(gomega.BeFalse())
+		g.Expect(workload.IsEvicted(updatedWl)).To(gomega.BeFalse())
 		mustAdmissionCheckState(g, updatedWl, admissionCheckName, kueue.CheckStatePending, "")
 		check := admissioncheck.FindAdmissionCheck(updatedWl.Status.AdmissionChecks, kueue.AdmissionCheckReference(admissionCheckName))
 		g.Expect(check.RetryCount).To(gomega.HaveValue(gomega.Equal(expectedRetryCount)))

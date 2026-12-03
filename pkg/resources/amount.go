@@ -75,6 +75,22 @@ func fromBig(v *big.Int) Amount {
 	return Amount{large: v}
 }
 
+// AmountFromBigInt returns the Amount for v without aliasing it.
+func AmountFromBigInt(v *big.Int) Amount {
+	if v.IsInt64() {
+		return Amount{small: v.Int64()}
+	}
+	return Amount{large: new(big.Int).Set(v)}
+}
+
+// BigInt returns a as a *big.Int that does not alias a.
+func (a Amount) BigInt() *big.Int {
+	if a.large != nil {
+		return new(big.Int).Set(a.large)
+	}
+	return big.NewInt(a.small)
+}
+
 // big returns a as a *big.Int the caller may not modify.
 func (a Amount) big() *big.Int {
 	if a.large != nil {

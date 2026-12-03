@@ -339,3 +339,30 @@ func TestNodesCacheSync(t *testing.T) {
 		})
 	}
 }
+
+func TestNodesCacheGetAllNodes(t *testing.T) {
+	features.SetFeatureGateDuringTest(t, features.SchedulerLibraryIntegration, true)
+
+	nc := newNodesCache()
+	nc.sync(node.MakeNode("n-ready").Ready().Obj())
+	nc.sync(node.MakeNode("n-not-ready").NotReady().Obj())
+	nc.sync(node.MakeNode("n-unschedulable").Ready().Unschedulable().Obj())
+
+	all, ready := nc.getAllNodes()
+	gotAllNames := sets.New[string]()
+	for _, n := range all {
+		gotAllNames.Insert(n.Name)
+	}
+	if diff := cmp.Diff(sets.New("n-ready", "n-not-ready", "n-unschedulable"), gotAllNames); diff != "" {
+		t.Errorf("Unexpected all nodes (-want,+got):\n%s", diff)
+	}
+	if diff := cmp.Diff(sets.New("n-ready"), ready); diff != "" {
+		t.Errorf("Unexpected ready nodes (-want,+got):\n%s", diff)
+	}
+
+	// Subsequent cache updates must not mutate the returned ready set.
+	nc.sync(node.MakeNode("n-ready-2").Ready().Obj())
+	if ready.Has("n-ready-2") {
+		t.Errorf("Expected getAllNodes ready set to be a cloned snapshot, but it observed subsequent sync")
+	}
+}

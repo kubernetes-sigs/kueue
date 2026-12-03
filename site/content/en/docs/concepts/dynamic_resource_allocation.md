@@ -57,7 +57,7 @@ name to charge quota against. The number of units charged is determined by the
 
 Only the `ExactCount` allocation mode is supported. The
 `All` allocation mode is not supported, except for an
-[excluded DeviceClass](#excluded-deviceclasses).
+[excluded DeviceClass](#excluded-deviceclasses) or an `adminAccess` request.
 
 For setup instructions, see
 [Set Up Dynamic Resource Allocation](/docs/tasks/manage/setup_dra).
@@ -90,13 +90,24 @@ The extended resource path additionally requires the Kubernetes
 
 ## Path separation
 
-The two paths are independent:
+The two paths find the quota key differently:
 - **ResourceClaimTemplate path**: uses `deviceClassMappings` configuration.
 - **Extended resource path**: uses auto-discovery from `DeviceClass` objects.
 
-Do not configure the same `DeviceClass` in both paths for the same workload.
-If overlap occurs, Kueue merges the resources using the `deviceClassMappings`
-logical name as the quota key, which may result in incorrect quota accounting.
+A `DeviceClass` can be used by both paths. When a `deviceClassMappings` entry
+covers the class, Kueue charges the containers' extended resource requests to
+the mapping's logical name, as it does for `ResourceClaimTemplate` requests.
+For example, suppose a mapping named `example.com/accelerator` covers the
+`gpu.example.com` class, whose `extendedResourceName` is `example.com/gpu`.
+A container that requests `example.com/gpu: 1` and a `ResourceClaimTemplate`
+that requests one `gpu.example.com` device each count as 1
+`example.com/accelerator` per Pod.
+
+If that mapping has `counter` or `capacity` sources, Kueue does not admit a
+workload that requests the extended resource. The message of its
+`QuotaReserved` condition contains `with counters configured` or
+`with capacity sources configured`.
+Request such a class through `ResourceClaimTemplate`s.
 
 ## Excluded DeviceClasses
 
@@ -354,6 +365,10 @@ MultiKueue syncs the workload and its owning job to worker clusters, but
 synced. These must be created on each worker cluster separately by the
 cluster administrator.
 
+The manager does not check CEL selectors against devices; each worker checks
+its copy of the Workload against its own. A manager can therefore hold quota
+for a Workload whose selectors match no devices on any worker.
+
 ## Counter-based quota for partitionable devices
 
 {{< feature-state state="beta" for_version="v0.19" >}}
@@ -497,15 +512,24 @@ The following limitations apply:
   supported and will result in inadmissible workloads.
 - **ExactCount allocation mode only**: the `All` allocation mode is not
   supported, in an `exactly` request or in an alternative of a `firstAvailable`
-  one, except for an [excluded DeviceClass](#excluded-deviceclasses). Kueue
-  reads a `firstAvailable` request only when the
+  one, except for an [excluded DeviceClass](#excluded-deviceclasses) or an
+  `adminAccess` request. Kueue reads a `firstAvailable` request only when the
   `KueueDRAIntegrationPrioritizedList` feature gate is enabled, or skips it
   when every alternative names an excluded DeviceClass. That gate is beta and
   on by default since v0.21; see the note below for what it covers.
-- **No device constraints or config**: Device `constraints` (MatchAttribute)
-  and per-request `config` are not supported.
-- **No AdminAccess**: Device requests with `adminAccess: true` are not
-  supported.
+- **Device constraints and config do not change quota**: Kueue accepts claims
+  that set device `constraints`, such as `matchAttribute`, or `config`, and
+  charges them like any other claim. Without
+  [Topology-Aware Scheduling with DRA](#topology-aware-scheduling-with-dra),
+  Kueue does not check the constraints, so a workload whose constraints no set
+  of devices can meet holds its quota until it is evicted, for example by
+  [WaitForPodsReady](/docs/tasks/manage/setup_wait_for_pods_ready/).
+- **AdminAccess requests are not charged**: Kueue charges no quota for an
+  `exactly` request with `adminAccess: true`, whatever its allocation mode.
+  For a DeviceClass that is not [excluded](#excluded-deviceclasses), Kueue still
+  checks the request's CEL selectors against the devices in the cluster, so the
+  Workload stays pending until they match enough devices. A MultiKueue manager
+  skips this check; see [MultiKueue](#multikueue).
 - **TAS does not see devices**: without
   [Topology-Aware Scheduling with DRA](#topology-aware-scheduling-with-dra), TAS may
   place a Pod on a node without the devices its `ResourceClaimTemplate` requests, and

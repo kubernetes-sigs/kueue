@@ -36,6 +36,7 @@ import (
 	"sigs.k8s.io/kueue/pkg/features"
 	utiltesting "sigs.k8s.io/kueue/pkg/util/testing"
 	utiltestingalpha "sigs.k8s.io/kueue/pkg/util/testing/v1alpha1"
+	utiltestingapi "sigs.k8s.io/kueue/pkg/util/testing/v1beta2"
 )
 
 // makeSynchronizedProvider returns a synchronized CapacityProvider orchestrating
@@ -930,6 +931,123 @@ func TestOtherDQOUpdatePredicate(t *testing.T) {
 	for name, tc := range cases {
 		t.Run(name, func(t *testing.T) {
 			got := otherDQOUpdatePredicate.Update(event.UpdateEvent{
+				ObjectOld: tc.old,
+				ObjectNew: tc.new,
+			})
+			if got != tc.want {
+				t.Errorf("Update() = %v, want %v", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestParticipantUpdatePredicate(t *testing.T) {
+	now := time.Now()
+
+	externalQuota := utiltestingapi.MakeEffectiveQuotaStatus().
+		APIGroup("example.com").
+		Kind("QuotaSyncer").
+		Name("external").
+		ResourceGroups(utiltestingapi.ResourceGroup(
+			*utiltestingapi.MakeFlavorQuotas("f1").Resource(corev1.ResourceCPU, "10").Obj(),
+		)).
+		ExpirationTime(now)
+	cq := utiltestingapi.MakeClusterQueue("cq").
+		Cohort("root").
+		ResourceGroup(*utiltestingapi.MakeFlavorQuotas("f1").Resource(corev1.ResourceCPU, "10").Obj()).
+		Generation(1)
+	cohort := utiltestingapi.MakeCohort("root").
+		ResourceGroup(*utiltestingapi.MakeFlavorQuotas("f1").Resource(corev1.ResourceCPU, "10").Obj())
+
+	cases := map[string]struct {
+		old  client.Object
+		new  client.Object
+		want bool
+	}{
+		"ClusterQueue generation change": {
+			old: cq.Obj(),
+			new: cq.Clone().
+				Generation(2).
+				Obj(),
+			want: true,
+		},
+		"ClusterQueue effective quotas cleared": {
+			old: cq.Clone().
+				EffectiveQuotaStatus(externalQuota.Clone().Obj()).
+				Obj(),
+			new:  cq.Obj(),
+			want: true,
+		},
+		"ClusterQueue effective quotas set": {
+			old: cq.Obj(),
+			new: cq.Clone().
+				EffectiveQuotaStatus(externalQuota.Clone().Obj()).
+				Obj(),
+			want: true,
+		},
+		"ClusterQueue orchestratorRef changed": {
+			old: cq.Clone().
+				EffectiveQuotaStatus(externalQuota.Clone().Obj()).
+				Obj(),
+			new: cq.Clone().
+				EffectiveQuotaStatus(externalQuota.Clone().
+					APIGroup("kueue.x-k8s.io").
+					Kind("DynamicQuotaOrchestrator").
+					Name("dqo").
+					Obj()).
+				Obj(),
+			want: true,
+		},
+		"ClusterQueue effective quota renewal by the same owner": {
+			old: cq.Clone().
+				EffectiveQuotaStatus(externalQuota.Clone().Obj()).
+				Obj(),
+			new: cq.Clone().
+				EffectiveQuotaStatus(externalQuota.Clone().
+					ResourceGroups(utiltestingapi.ResourceGroup(
+						*utiltestingapi.MakeFlavorQuotas("f1").Resource(corev1.ResourceCPU, "20").Obj(),
+					)).
+					ExpirationTime(now.Add(time.Minute)).
+					Obj()).
+				Obj(),
+			want: false,
+		},
+		"ClusterQueue unrelated status change": {
+			old: cq.Clone().
+				EffectiveQuotaStatus(externalQuota.Clone().Obj()).
+				Obj(),
+			new: cq.Clone().
+				EffectiveQuotaStatus(externalQuota.Clone().Obj()).
+				PendingWorkloads(3).
+				Obj(),
+			want: false,
+		},
+		"Cohort effective quotas cleared": {
+			old: cohort.Clone().
+				EffectiveQuotaStatus(externalQuota.Clone().Obj()).
+				Obj(),
+			new:  cohort.Obj(),
+			want: true,
+		},
+		"Cohort effective quota renewal by the same owner": {
+			old: cohort.Clone().
+				EffectiveQuotaStatus(externalQuota.Clone().Obj()).
+				Obj(),
+			new: cohort.Clone().
+				EffectiveQuotaStatus(externalQuota.Clone().
+					ExpirationTime(now.Add(time.Minute)).
+					Obj()).
+				Obj(),
+			want: false,
+		},
+		"nil objects": {
+			want: false,
+		},
+	}
+
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			got := participantUpdatePredicate.Update(event.UpdateEvent{
 				ObjectOld: tc.old,
 				ObjectNew: tc.new,
 			})

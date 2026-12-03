@@ -498,7 +498,7 @@ Kueue will not perform the balanced placement and will fallback to the standard 
 ### Multi-layer topology
 {{< feature-state state="beta" for_version="v0.19" >}}
 {{% alert title="Note" color="primary" %}}
-`TASMultiLayerTopology` is currently an beta feature and is enabled by default.
+`TASMultiLayerTopology` is currently a beta feature and is enabled by default.
 
 You can disable it by editing the `TASMultiLayerTopology` feature gate. Refer to the
 [Installation guide](/docs/installation/#change-the-feature-gates-configuration)

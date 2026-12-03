@@ -54,7 +54,7 @@ const (
 
 	// Allows disabling WaitForPodsReady during the migration period.
 	//
-	// Deprecated: planned to be removed in 0.21. Temporary option while WaitForPodsReady is enabled by default.
+	// Deprecated: planned to be removed in 0.23. Temporary option while WaitForPodsReady is enabled by default.
 	DisableWaitForPodsReady featuregate.Feature = "DisableWaitForPodsReady"
 
 	// owner: @tenzen-y
@@ -1187,6 +1187,7 @@ var defaultVersionedFeatureGates = map[featuregate.Feature]featuregate.Versioned
 	},
 	DisableWaitForPodsReady: {
 		{Version: version.MustParse("0.19"), Default: false, PreRelease: featuregate.Alpha},
+		{Version: version.MustParse("0.21"), Default: false, PreRelease: featuregate.Deprecated}, // remove in 0.23
 	},
 	WaitForPodsReadyUnscheduledTimeout: {
 		{Version: version.MustParse("0.20"), Default: false, PreRelease: featuregate.Alpha},

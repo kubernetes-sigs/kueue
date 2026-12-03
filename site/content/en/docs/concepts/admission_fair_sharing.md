@@ -86,7 +86,7 @@ metadata:
 spec:
   admissionScope:
     admissionMode: UsageBasedAdmissionFairSharing
-  resources:
+  resourceGroups:
     # ...existing resource configuration...
 ```
 

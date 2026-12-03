@@ -21,6 +21,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"strings"
 	"testing"
 	"time"
 
@@ -3375,6 +3376,51 @@ func TestWithPreprocessedDRAResourcesReplacesExtendedResources(t *testing.T) {
 	}
 }
 
+func TestSetDeactivationTarget(t *testing.T) {
+	// metav1.Condition.Message is limited to 32768 bytes by the Workload CRD,
+	// so a longer message makes the API server reject the status patch.
+	const maxConditionMsgSize = 32 * 1024
+	const generation int64 = 3
+	// The workload controller builds this message from every rejected
+	// AdmissionCheck, and each check message alone may be 32768 bytes.
+	rejectedCheckMessage := `AdmissionCheck in Rejected state: "check" (` + strings.Repeat("a", maxConditionMsgSize) + `)`
+
+	cases := map[string]struct {
+		message     string
+		wantMessage string
+	}{
+		"short message is unchanged": {
+			message:     "exceeding the maximum number of re-queuing retries",
+			wantMessage: "exceeding the maximum number of re-queuing retries",
+		},
+		"message built from a long rejected admission check is truncated": {
+			message:     rejectedCheckMessage,
+			wantMessage: rejectedCheckMessage[:maxConditionMsgSize-len(" ...")] + " ...",
+		},
+	}
+
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			wl := utiltestingapi.MakeWorkload("wl", "ns").Generation(generation).Obj()
+
+			if !SetDeactivationTarget(wl, kueue.WorkloadEvictedByAdmissionCheck, tc.message) {
+				t.Fatal("SetDeactivationTarget reported no change")
+			}
+
+			want := []metav1.Condition{{
+				Type:               kueue.WorkloadDeactivationTarget,
+				Status:             metav1.ConditionTrue,
+				Reason:             kueue.WorkloadEvictedByAdmissionCheck,
+				Message:            tc.wantMessage,
+				ObservedGeneration: generation,
+			}}
+			if diff := cmp.Diff(want, wl.Status.Conditions, cmpopts.IgnoreFields(metav1.Condition{}, "LastTransitionTime")); diff != "" {
+				t.Errorf("Unexpected conditions (-want,+got):\n%s", diff)
+			}
+		})
+	}
+}
+
 func TestSetQuotaReservation(t *testing.T) {
 	// test clock and time "constants" uses in conditions.
 	testClock := testingclock.NewFakeClock(time.Now())
@@ -4003,6 +4049,14 @@ func TestEvictionPendingLatency(t *testing.T) {
 }
 
 func TestSchedulingHash(t *testing.T) {
+	const spreadingAnnotation = `{"rules":[{"topologyKey":"kubernetes.io/hostname","maxShareAllowingPlacement":"0.5"}]}`
+	spreadingPodSet := utiltestingapi.MakePodSet("main", 1).
+		RequiredTopologyRequest(corev1.LabelHostname).
+		Annotations(map[string]string{kueue.PodSetTopologySpreadingAnnotation: spreadingAnnotation})
+	spreadingWorkload := utiltestingapi.MakeWorkload("wl", "ns").JobUID("job-a").PodSets(*spreadingPodSet.Obj())
+	explicitSelectorPodSet := spreadingPodSet.Clone().Annotations(map[string]string{
+		kueue.PodSetTopologySpreadingAnnotation: `{"workloadLabelSelectors":[{"key":"app","operator":"In","values":["training"]}],"rules":[{"topologyKey":"kubernetes.io/hostname","maxShareAllowingPlacement":"0.5"}]}`,
+	})
 	cases := map[string]struct {
 		wl1          *kueue.Workload
 		wl2          *kueue.Workload
@@ -4019,6 +4073,60 @@ func TestSchedulingHash(t *testing.T) {
 				Request(corev1.ResourceCPU, "2").
 				Request(corev1.ResourceMemory, "1Gi").Obj(),
 			wantSame: true,
+		},
+		"different jobs with default spreading selectors": {
+			wl1:          spreadingWorkload.Clone().Obj(),
+			wl2:          spreadingWorkload.Clone().Name("other").JobUID("job-b").Obj(),
+			featureGates: map[featuregate.Feature]bool{features.TASTopologySpreading: true},
+		},
+		"same default spreading group": {
+			wl1:          spreadingWorkload.Clone().Obj(),
+			wl2:          spreadingWorkload.Clone().Name("other").Obj(),
+			wantSame:     true,
+			featureGates: map[featuregate.Feature]bool{features.TASTopologySpreading: true},
+		},
+		"different namespaces with default spreading selectors": {
+			wl1:          spreadingWorkload.Clone().Obj(),
+			wl2:          utiltestingapi.MakeWorkload("other", "other-ns").JobUID("job-a").PodSets(*spreadingPodSet.Obj()).Obj(),
+			featureGates: map[featuregate.Feature]bool{features.TASTopologySpreading: true},
+		},
+		"different jobs with the same explicit spreading selector": {
+			wl1:          spreadingWorkload.Clone().PodSets(*explicitSelectorPodSet.Obj()).Obj(),
+			wl2:          spreadingWorkload.Clone().Name("other").JobUID("job-b").PodSets(*explicitSelectorPodSet.Obj()).Obj(),
+			wantSame:     true,
+			featureGates: map[featuregate.Feature]bool{features.TASTopologySpreading: true},
+		},
+		"different namespaces with the same explicit spreading selector": {
+			wl1:          spreadingWorkload.Clone().PodSets(*explicitSelectorPodSet.Obj()).Obj(),
+			wl2:          utiltestingapi.MakeWorkload("other", "other-ns").JobUID("job-a").PodSets(*explicitSelectorPodSet.Obj()).Obj(),
+			featureGates: map[featuregate.Feature]bool{features.TASTopologySpreading: true},
+		},
+		"different spreading PodSet names even when ordinary PodSet names are ignored": {
+			wl1: spreadingWorkload.Clone().Obj(),
+			wl2: spreadingWorkload.Clone().Name("other").PodSets(*utiltestingapi.MakePodSet("other", 1).
+				RequiredTopologyRequest(corev1.LabelHostname).
+				Annotations(map[string]string{kueue.PodSetTopologySpreadingAnnotation: spreadingAnnotation}).Obj()).Obj(),
+			featureGates: map[featuregate.Feature]bool{
+				features.TASTopologySpreading:                         true,
+				features.SchedulingEquivalenceHashingIgnorePodSetName: true,
+			},
+		},
+		"default spreading selector before job adoption": {
+			wl1:          spreadingWorkload.Clone().JobUID("").Obj(),
+			wl2:          spreadingWorkload.Clone().Obj(),
+			featureGates: map[featuregate.Feature]bool{features.TASTopologySpreading: true},
+		},
+		"spreading disabled ignores namespace and job UID": {
+			wl1:          spreadingWorkload.Clone().Obj(),
+			wl2:          utiltestingapi.MakeWorkload("other", "other-ns").JobUID("job-b").PodSets(*spreadingPodSet.Obj()).Obj(),
+			wantSame:     true,
+			featureGates: map[featuregate.Feature]bool{features.TASTopologySpreading: false},
+		},
+		"different jobs without spreading stay equivalent": {
+			wl1:          utiltestingapi.MakeWorkload("wl", "ns").JobUID("job-a").Obj(),
+			wl2:          utiltestingapi.MakeWorkload("other", "other-ns").JobUID("job-b").Obj(),
+			wantSame:     true,
+			featureGates: map[featuregate.Feature]bool{features.TASTopologySpreading: true},
 		},
 		"different resource requests": {
 			wl1: utiltestingapi.MakeWorkload("wl1", "ns").
@@ -4311,7 +4419,7 @@ func TestUpdateSchedulingHashReuse(t *testing.T) {
 			}
 			// A recomputed hash must describe the inputs the Info now holds.
 			if !tc.wantReuse {
-				want := computeSchedulingHash(log, tc.info.Obj, tc.info.TotalRequests, tc.info.EffectivePodSpecs)
+				want := computeSchedulingHash(log, tc.info.Obj, tc.info.TotalRequests, tc.info.EffectivePodSpecs, tc.info.TopologySpreading)
 				if tc.info.SchedulingHash != want {
 					t.Errorf("SchedulingHash = %q, does not describe the Info's own inputs (%q)", tc.info.SchedulingHash, want)
 				}
@@ -4714,7 +4822,7 @@ func TestSumTotalRequestsWithDRAFromAdmission(t *testing.T) {
 		).Obj()
 
 	info := NewInfo(log, wl)
-	sumReqs := info.SumTotalRequests(resources.NewResourceFormatter())
+	sumReqs := info.SumTotalRequests().AsResourceList()
 
 	// Verify CPU is present
 	cpuVal, hasCPU := sumReqs[corev1.ResourceCPU]

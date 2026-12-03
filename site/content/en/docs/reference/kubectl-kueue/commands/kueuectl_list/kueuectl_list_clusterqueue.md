@@ -13,12 +13,12 @@ The file is auto-generated from the Go source code of the component using the
 ## Synopsis
 
 
-Lists all ClusterQueues, potentially limiting output to those that are active/inactive and matching the label selector.
+Lists all ClusterQueues, potentially limiting output to those that are active/inactive, belong to a cohort, and matching the label selector.
 
 KUEUECTL_LIST_REQUEST_LIMIT sets how many objects kueuectl fetches from the Kubernetes API per request. It does not limit the output: all matching objects are listed. The default is 100; 0 fetches all objects in a single request.
 
 ```
-kueuectl list clusterqueue [--selector key1=value1] [--field-selector key1=value1] [--active=true|false]
+kueuectl list clusterqueue [--cohort COHORT_NAME] [--selector key1=value1] [--field-selector key1=value1] [--active=true|false]
 ```
 
 
@@ -27,6 +27,9 @@ kueuectl list clusterqueue [--selector key1=value1] [--field-selector key1=value
 ```
   # List ClusterQueue
   kueuectl list clusterqueue
+  
+  # List ClusterQueue with cohort
+  kueuectl list clusterqueue --cohort my-cohort
 ```
 
 
@@ -55,6 +58,15 @@ kueuectl list clusterqueue [--selector key1=value1] [--field-selector key1=value
         <td></td>
         <td style="line-height: 130%; word-wrap: break-word;">
             <p>If true, ignore any errors in templates when a field or map key is missing in the template. Only applies to golang and jsonpath output formats.</p>
+        </td>
+    </tr>
+    <tr>
+        <td colspan="2">--cohort string</td>
+    </tr>
+    <tr>
+        <td></td>
+        <td style="line-height: 130%; word-wrap: break-word;">
+            <p>Filter by cohort name which is associated with the cluster queue.</p>
         </td>
     </tr>
     <tr>

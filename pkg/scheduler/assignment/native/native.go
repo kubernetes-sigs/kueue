@@ -29,7 +29,6 @@ import (
 	"sigs.k8s.io/kueue/pkg/scheduler/flavorassigner"
 	"sigs.k8s.io/kueue/pkg/scheduler/preemption"
 	"sigs.k8s.io/kueue/pkg/workload"
-	workloadevict "sigs.k8s.io/kueue/pkg/workload/evict"
 )
 
 // NewPlanner returns a native implementation of assignment.Planner
@@ -121,7 +120,7 @@ func (p *nativePlanner) deferForResidualTASPods(ctx context.Context, asgn *flavo
 		}
 		victims := make([]*workload.Info, 0, len(targets))
 		for _, target := range targets {
-			if !workloadevict.IsEvicted(target.WorkloadInfo.Obj) {
+			if !workload.IsEvicted(target.WorkloadInfo.Obj) {
 				return false
 			}
 			victims = append(victims, target.WorkloadInfo)

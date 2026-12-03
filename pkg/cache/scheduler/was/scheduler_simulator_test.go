@@ -41,23 +41,16 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/sets"
 	utilfeature "k8s.io/apiserver/pkg/util/feature"
-	"k8s.io/client-go/informers"
-	"k8s.io/client-go/kubernetes/fake"
 	featuregatetesting "k8s.io/component-base/featuregate/testing"
 	"k8s.io/klog/v2"
 	fwk "k8s.io/kube-scheduler/framework"
 	kubefeatures "k8s.io/kubernetes/pkg/features"
 	schedulerconfig "k8s.io/kubernetes/pkg/scheduler/apis/config"
-	"k8s.io/kubernetes/pkg/scheduler/backend/cache"
-	k8sframework "k8s.io/kubernetes/pkg/scheduler/framework"
 	frameworkruntime "k8s.io/kubernetes/pkg/scheduler/framework/runtime"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	crzap "sigs.k8s.io/controller-runtime/pkg/log/zap"
-	"sigs.k8s.io/scheduler-library/pkg/framework"
-	schedLibPreemption "sigs.k8s.io/scheduler-library/pkg/preemption"
-	"sigs.k8s.io/scheduler-library/pkg/upstreamsync"
-	schedLibSnapshot "sigs.k8s.io/scheduler-library/pkg/upstreamsync/snapshot"
+	schedLibSimulator "sigs.k8s.io/scheduler-library/pkg/simulator"
 
 	kueue "sigs.k8s.io/kueue/apis/kueue/v1beta2"
 	"sigs.k8s.io/kueue/pkg/cache/scheduler/podtracker"
@@ -1188,64 +1181,34 @@ func newTestSimulatorWithPodGroups(
 	opts ...testSimulatorOption,
 ) *wasSimulator {
 	t.Helper()
-	kubeClient := fake.NewSimpleClientset()
-	informerFactory := informers.NewSharedInformerFactory(kubeClient, 0)
-	_ = informerFactory.Core().V1().Nodes().Informer()
-	_ = informerFactory.Core().V1().Pods().Informer()
-	cfg, err := framework.UpdateSimulatorConfig(newWASSchedulerConfig())
-	if err != nil {
-		t.Fatalf("UpdateSimulatorConfig failed: %v", err)
-	}
-	registry, err := framework.SimulatorRegistry()
-	if err != nil {
-		t.Fatalf("SimulatorRegistry failed: %v", err)
-	}
+	cfg := newWASSchedulerConfig()
+	registry := frameworkruntime.Registry{}
 	for _, opt := range opts {
 		for i := range cfg.Profiles {
 			opt(&cfg.Profiles[i], registry)
 		}
 	}
-	comps, err := upstreamsync.NewFrameworkComponents(ctx, kubeClient, informerFactory,
-		upstreamsync.WithProfiles(cfg.Profiles...),
-		upstreamsync.WithFrameworkOutOfTreeRegistry(registry))
+	factory, err := newWASSimulatorFactory(ctx, nil, cfg, schedLibSimulator.WithOutOfTreeRegistry(registry))
 	if err != nil {
-		t.Fatalf("NewFrameworkComponents failed: %v", err)
+		t.Fatalf("newWASSimulatorFactory failed: %v", err)
 	}
-	informerFactory.StartWithContext(ctx)
-	if err := informerFactory.WaitForCacheSyncWithContext(ctx).AsError(); err != nil {
-		t.Fatalf("WaitForCacheSync failed: %v", err)
-	}
-	if err := comps.WaitForHandlersSync(ctx); err != nil {
-		t.Fatalf("WaitForHandlersSync failed: %v", err)
-	}
-
-	snap := cache.NewTestSnapshotWithPodGroups(existingPods, nodes, podGroups)
-	profiles, err := upstreamsync.NewFrameworkMap(ctx, comps, framework.DiscardRecorderFactory, snap,
-		upstreamsync.WithPreemptionManager(schedLibPreemption.NewPrefixPreemptionManager))
+	clusterSnap, err := factory.newSnapshot(ctx, existingPods, nodes, podGroups)
 	if err != nil {
-		t.Fatalf("NewFrameworkMap failed: %v", err)
+		t.Fatalf("newSnapshot failed: %v", err)
 	}
-	framework.ApplySimulationNeutralizers(profiles)
 
 	tracker := &podtracker.Tracker{}
 	for _, pod := range existingPods {
 		tracker.Track(pod)
 	}
 	sim := &wasSimulator{
-		wasSnapshot:        schedLibSnapshot.New(snap, profiles),
+		wasSnapshot:        clusterSnap,
 		pods:               tracker,
 		podGroups:          make(map[client.ObjectKey]*schedulingv1beta1.PodGroup),
 		compositePodGroups: make(map[client.ObjectKey]*schedulingv1alpha3.CompositePodGroup),
 	}
-	sim.emptyCluster.build = func(ctx context.Context) (*schedLibSnapshot.ClusterSnapshot, error) {
-		emptySnap := cache.NewTestSnapshotWithPodGroups(podsNotManagedByKueue(existingPods), nodes, podGroups)
-		emptyProfiles, err := upstreamsync.NewFrameworkMap(ctx, comps, framework.DiscardRecorderFactory, emptySnap,
-			upstreamsync.WithPreemptionManager(schedLibPreemption.NewPrefixPreemptionManager))
-		if err != nil {
-			return nil, err
-		}
-		framework.ApplySimulationNeutralizers(emptyProfiles)
-		return schedLibSnapshot.New(emptySnap, emptyProfiles), nil
+	sim.emptyCluster.build = func(ctx context.Context) (schedLibSimulator.Simulator, error) {
+		return factory.newSnapshot(ctx, podsNotManagedByKueue(existingPods), nodes, podGroups)
 	}
 	return sim
 }
@@ -2292,49 +2255,76 @@ func TestRemoveCompositePodGroup(t *testing.T) {
 	}
 }
 
-func Test_newWASSchedulerConfig_GangSchedulingPluginEnabled(t *testing.T) {
+func TestScheduleWorkload_GangScheduling(t *testing.T) {
 	featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, kubefeatures.GenericWorkload, true)
-	ctx := klog.NewContext(t.Context(), logr.Discard())
+	features.SetFeatureGateDuringTest(t, features.SchedulerLibraryDeepIntegration, true)
 
-	kubeClient := fake.NewSimpleClientset()
-	informerFactory := informers.NewSharedInformerFactory(kubeClient, 0)
-	_ = informerFactory.Core().V1().Nodes().Informer()
-	_ = informerFactory.Core().V1().Pods().Informer()
-	cfg := newWASSchedulerConfig()
-	comps, err := upstreamsync.NewFrameworkComponents(ctx, kubeClient, informerFactory,
-		upstreamsync.WithProfiles(cfg.Profiles...))
-	if err != nil {
-		t.Fatalf("NewFrameworkComponents failed: %v", err)
-	}
-	profiles, err := upstreamsync.NewFrameworkMap(ctx, comps, framework.DiscardRecorderFactory, cache.NewEmptySnapshot())
-	if err != nil {
-		t.Fatalf("NewFrameworkMap failed: %v", err)
-	}
-
-	pod := testingpod.MakePod("p1", "default").UID("p1-uid").Obj()
-	pod.Spec.SchedulerName = placementProfileScheduler
-	schedFwk, err := profiles.FrameworkForPod(pod)
-	if err != nil {
-		t.Fatalf("FrameworkForPod failed: %v", err)
-	}
-
-	pgInfo := &k8sframework.PodGroupInfo{
-		PodGroup: &schedulingv1beta1.PodGroup{
-			Spec: schedulingv1beta1.PodGroupSpec{
-				SchedulingPolicy: schedulingv1beta1.PodGroupSchedulingPolicy{
-					Gang: &schedulingv1beta1.GangSchedulingPolicy{MinCount: 2},
-				},
+	testCases := map[string]struct {
+		pods           []*corev1.Pod
+		wantPlacements simulator.PodPlacements
+	}{
+		"fewer pods than minCount": {
+			pods: []*corev1.Pod{
+				testingpod.MakePod("p1", "default").UID("p1-uid").SchedulingGroup("pg").Obj(),
+			},
+			wantPlacements: simulator.PodPlacements{
+				{Namespace: "default", Name: "p1"}: {Reasons: []string{"minCount (2) cannot be satisfied: 0 scheduled, 1 remaining"}},
+			},
+		},
+		"pods satisfy minCount": {
+			pods: []*corev1.Pod{
+				testingpod.MakePod("p1", "default").UID("p1-uid").SchedulingGroup("pg").Obj(),
+				testingpod.MakePod("p2", "default").UID("p2-uid").SchedulingGroup("pg").Obj(),
+			},
+			wantPlacements: simulator.PodPlacements{
+				{Namespace: "default", Name: "p1"}: {Node: "node1"},
+				{Namespace: "default", Name: "p2"}: {Node: "node1"},
 			},
 		},
 	}
+	for name, tc := range testCases {
+		t.Run(name, func(t *testing.T) {
+			ctx := t.Context()
+			nodes := []*corev1.Node{
+				testingnode.MakeNode("node1").
+					Label(corev1.LabelHostname, "node1").
+					StatusAllocatable(corev1.ResourceList{
+						corev1.ResourceCPU:  resource.MustParse("4"),
+						corev1.ResourcePods: resource.MustParse("10"),
+					}).
+					Ready().
+					Obj(),
+			}
+			factory, err := NewWASSimulatorFactory(klog.NewContext(ctx, logr.Discard()), nil)
+			if err != nil {
+				t.Fatalf("NewWASSimulatorFactory failed: %v", err)
+			}
+			sim, err := factory.NewSimulator(ctx, nodes, &podtracker.Tracker{})
+			if err != nil {
+				t.Fatalf("NewSimulator failed: %v", err)
+			}
+			pg := &schedulingv1beta1.PodGroup{
+				Name:      "pg",
+				Namespace: "default",
+				Spec: schedulingv1beta1.PodGroupSpec{
+					SchedulingPolicy: schedulingv1beta1.PodGroupSchedulingPolicy{
+						Gang: &schedulingv1beta1.GangSchedulingPolicy{MinCount: 2},
+					},
+				},
+			}
+			if err := sim.AddPodGroup(ctx, pg); err != nil {
+				t.Fatalf("AddPodGroup failed: %v", err)
+			}
 
-	// Fewer pods than MinCount (1 < 2) must be rejected
-	status := schedFwk.RunPlacementFeasiblePlugins(ctx, k8sframework.NewCycleState(), pgInfo, k8sframework.PlacementProgress{
-		Remaining: 1,
-		Scheduled: 0,
-	})
-	if status.Code() != fwk.Unschedulable {
-		t.Errorf("RunPlacementFeasiblePlugins status = %v, want %v", status.Code(), fwk.Unschedulable)
+			got := sim.ScheduleWorkload(ctx, tc.pods)
+			if diff := cmp.Diff(tc.wantPlacements, got.PodPlacements, cmpErrorMessage); diff != "" {
+				t.Errorf("ScheduleWorkload() unexpected placements (-want,+got):\n%s", diff)
+			}
+			var wantErr error
+			if diff := cmp.Diff(&wantErr, &got.Error, cmpErrorMessage); diff != "" {
+				t.Errorf("ScheduleWorkload() unexpected error (-want,+got):\n%s", diff)
+			}
+		})
 	}
 }
 

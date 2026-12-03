@@ -55,7 +55,6 @@ import (
 	testingraycluster "sigs.k8s.io/kueue/pkg/util/testingjobs/raycluster"
 	testingrayjob "sigs.k8s.io/kueue/pkg/util/testingjobs/rayjob"
 	"sigs.k8s.io/kueue/pkg/workload"
-	workloadfinish "sigs.k8s.io/kueue/pkg/workload/finish"
 	"sigs.k8s.io/kueue/pkg/workloadslicing"
 	"sigs.k8s.io/kueue/test/integration/framework"
 	"sigs.k8s.io/kueue/test/util/behavioral"
@@ -959,7 +958,7 @@ var _ = ginkgo.Describe("RayCluster with elastic jobs via workload-slices suppor
 			nameBeforeScaleUp := testRayClusterWorkload.Name
 
 			for i := range workloads.Items {
-				if workloadfinish.IsFinished(&workloads.Items[i]) {
+				if workload.IsFinished(&workloads.Items[i]) {
 					g.Expect(workloads.Items[i].Name).Should(gomega.Equal(nameBeforeScaleUp))
 
 					// The original workload had 1 head node, and a single worker group with a single worker
@@ -980,7 +979,7 @@ var _ = ginkgo.Describe("RayCluster with elastic jobs via workload-slices suppor
 		ginkgo.By("the new workload has the correct podSets count")
 		gomega.Eventually(func(g gomega.Gomega) {
 			g.Expect(workload.IsAdmitted(testRayClusterWorkload)).Should(gomega.BeTrue())
-			g.Expect(workloadfinish.IsFinished(testRayClusterWorkload)).Should(gomega.BeFalse())
+			g.Expect(workload.IsFinished(testRayClusterWorkload)).Should(gomega.BeFalse())
 
 			g.Expect(testRayClusterWorkload.Spec.PodSets).Should(gomega.HaveLen(2))
 			g.Expect(testRayClusterWorkload.Spec.PodSets[0].Count).Should(gomega.Equal(int32(1)))
@@ -1108,7 +1107,7 @@ var _ = ginkgo.Describe("RayCluster with elastic jobs via workload-slices suppor
 			g.Expect(workloads.Items).Should(gomega.HaveLen(2))
 			activeSlice = nil
 			for i := range workloads.Items {
-				if !workloadfinish.IsFinished(&workloads.Items[i]) {
+				if !workload.IsFinished(&workloads.Items[i]) {
 					activeSlice = &workloads.Items[i]
 				}
 			}
@@ -1204,10 +1203,10 @@ var _ = ginkgo.Describe("RayCluster with elastic jobs via workload-slices suppor
 			g.Expect(activeSlice.Name).ShouldNot(gomega.Equal(originSliceName))
 			g.Expect(workload.IsAdmitted(activeSlice)).Should(gomega.BeTrue())
 			g.Expect(behavioral.FindConcurrentAdmissionVariants(workloads.Items)).To(gomega.ContainElement(gomega.Satisfy(func(wl kueue.Workload) bool {
-				return workload.IsAdmitted(&wl) && !workloadfinish.IsFinished(&wl)
+				return workload.IsAdmitted(&wl) && !workload.IsFinished(&wl)
 			})))
 			g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(originSlice), originSlice)).To(gomega.Succeed())
-			g.Expect(workloadfinish.IsFinished(originSlice)).To(gomega.BeTrue())
+			g.Expect(workload.IsFinished(originSlice)).To(gomega.BeTrue())
 		}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
 
 		ginkgo.By("tracking incomplete scheduling from a pod linked to the finished origin")
@@ -1348,7 +1347,7 @@ var _ = ginkgo.Describe("RayCluster with elastic jobs via workload-slices suppor
 				g.Expect(workloads.Items).Should(gomega.ContainElement(gomega.Satisfy(func(wl kueue.Workload) bool {
 					replaced := workloadslicing.ReplacementForKey(&wl)
 					return replaced != nil && *replaced == workload.Key(initialSlice) &&
-						!workload.HasQuotaReservation(&wl) && !workloadfinish.IsFinished(&wl)
+						!workload.HasQuotaReservation(&wl) && !workload.IsFinished(&wl)
 				})))
 			}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
 		})
