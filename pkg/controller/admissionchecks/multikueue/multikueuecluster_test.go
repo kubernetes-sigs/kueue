@@ -1955,15 +1955,27 @@ func TestSetRemoteClientConfigDoesNotBlockOtherClusters(t *testing.T) {
 }
 
 func TestValidateKubeConfigPath(t *testing.T) {
-	allowedDir := t.TempDir()
+	root := t.TempDir()
+	allowedDir := filepath.Join(root, "kueue")
+	// A sibling directory whose name starts with the name of the allowed dir.
+	siblingDir := filepath.Join(root, "kueue-other")
+	for _, dir := range []string{allowedDir, siblingDir} {
+		if err := os.Mkdir(dir, 0755); err != nil {
+			t.Fatalf("setup: %v", err)
+		}
+	}
 	// Create a real file under the allowed dir to test symlink resolution.
 	validFile := filepath.Join(allowedDir, "worker.kubeconfig")
 	if err := os.WriteFile(validFile, []byte("test"), 0644); err != nil {
 		t.Fatalf("setup: %v", err)
 	}
+	siblingFile := filepath.Join(siblingDir, "worker.kubeconfig")
+	if err := os.WriteFile(siblingFile, []byte("test"), 0644); err != nil {
+		t.Fatalf("setup: %v", err)
+	}
 
 	// Create a symlink inside allowedDir that points outside.
-	externalFile := filepath.Join(t.TempDir(), "external-secret")
+	externalFile := filepath.Join(root, "external-secret")
 	if err := os.WriteFile(externalFile, []byte("token"), 0644); err != nil {
 		t.Fatalf("setup: %v", err)
 	}
@@ -1995,15 +2007,15 @@ func TestValidateKubeConfigPath(t *testing.T) {
 			featureGate:   true,
 		},
 		"path with dot-dot traversal": {
-			path:          filepath.Join(allowedDir, "..", "etc", "passwd"),
+			path:          allowedDir + "/../external-secret",
 			allowedPrefix: allowedDir,
-			wantErr:       os.ErrNotExist,
+			wantErr:       errPathNotAllowed,
 			featureGate:   true,
 		},
 		"path outside prefix": {
-			path:          "/var/run/secrets/kubernetes.io/serviceaccount/token",
+			path:          externalFile,
 			allowedPrefix: allowedDir,
-			wantErr:       os.ErrNotExist,
+			wantErr:       errPathNotAllowed,
 			featureGate:   true,
 		},
 		"relative path rejected": {
@@ -2025,9 +2037,9 @@ func TestValidateKubeConfigPath(t *testing.T) {
 			featureGate:   true,
 		},
 		"prefix name collision": {
-			// /etc/kueue-other should not match prefix /etc/kueue
-			path:          "/etc/kueue-other/file",
-			allowedPrefix: "/etc/kueue",
+			// kueue-other should not match prefix kueue
+			path:          siblingFile,
+			allowedPrefix: allowedDir,
 			wantErr:       errPathNotAllowed,
 			featureGate:   true,
 		},
