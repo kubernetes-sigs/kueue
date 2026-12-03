@@ -2455,6 +2455,22 @@ func TestReconnectResync(t *testing.T) {
 			ClusterName("worker1").
 			Condition(finished(kueue.WorkloadSliceReplaced)).
 			Obj(),
+		// Pending on a check whose config lists worker1, but not nominated on it, for example
+		// because worker1 was disconnected when the workload was nominated.
+		*utiltestingapi.MakeWorkload("pending-not-nominated", TestNamespace).
+			NominatedClusterNames("worker2").
+			AdmissionCheck(kueue.AdmissionCheckState{Name: "mk-check", State: kueue.CheckStatePending}).
+			Obj(),
+		*utiltestingapi.MakeWorkload("ready-check", TestNamespace).
+			AdmissionCheck(kueue.AdmissionCheckState{Name: "mk-check", State: kueue.CheckStateReady}).
+			Obj(),
+		*utiltestingapi.MakeWorkload("pending-on-other-config", TestNamespace).
+			AdmissionCheck(kueue.AdmissionCheckState{Name: "other-check", State: kueue.CheckStatePending}).
+			Obj(),
+		*utiltestingapi.MakeWorkload("pending-finished", TestNamespace).
+			AdmissionCheck(kueue.AdmissionCheckState{Name: "mk-check", State: kueue.CheckStatePending}).
+			Condition(finished(kueue.WorkloadFinishedReasonSucceeded)).
+			Obj(),
 	}
 	kubeconfig := testKubeconfig("worker1")
 	cluster := utiltestingapi.MakeMultiKueueCluster("worker1").
@@ -2462,8 +2478,18 @@ func TestReconnectResync(t *testing.T) {
 		Generation(1).
 		Obj()
 	secret := makeTestSecret("worker1", kubeconfig)
+	config := utiltestingapi.MakeMultiKueueConfig("config").Clusters("worker1", "worker2").Obj()
+	check := utiltestingapi.MakeAdmissionCheck("mk-check").
+		ControllerName(kueue.MultiKueueControllerName).
+		Parameters(kueue.SchemeGroupVersion.Group, "MultiKueueConfig", "config").
+		Obj()
+	otherConfig := utiltestingapi.MakeMultiKueueConfig("other-config").Clusters("worker2").Obj()
+	otherCheck := utiltestingapi.MakeAdmissionCheck("other-check").
+		ControllerName(kueue.MultiKueueControllerName).
+		Parameters(kueue.SchemeGroupVersion.Group, "MultiKueueConfig", "other-config").
+		Obj()
 	c := getClientBuilder(ctx).
-		WithObjects(cluster, &secret).
+		WithObjects(cluster, &secret, config, check, otherConfig, otherCheck).
 		WithLists(&kueue.WorkloadList{Items: workloads}).
 		WithStatusSubresource(&kueue.MultiKueueCluster{}).
 		Build()
@@ -2503,10 +2529,14 @@ func TestReconnectResync(t *testing.T) {
 		e := (<-reconciler.wlUpdateCh).Object
 		gotEnqueued = append(gotEnqueued, enqueued{name: e.workload.Name, priority: ptr.Deref(e.priority, 0)})
 	}
-	// Finished workloads are skipped, and the others are requeued at low priority.
+	// Finished workloads are skipped, and the others are requeued at low priority. This includes
+	// the workloads that are pending on a check using the worker, even when they are not
+	// nominated on it. Workloads pending on a check whose config does not list the worker,
+	// or whose check is not pending, are not requeued.
 	wantEnqueued := []enqueued{
 		{name: "finished-deleting", priority: handler.LowPriority},
 		{name: "nominated", priority: handler.LowPriority},
+		{name: "pending-not-nominated", priority: handler.LowPriority},
 		{name: "running", priority: handler.LowPriority},
 	}
 	if diff := cmp.Diff(wantEnqueued, gotEnqueued, cmp.AllowUnexported(enqueued{}),
