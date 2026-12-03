@@ -45,7 +45,8 @@ const replacedSliceDeactivatedMsg = "The workload slice that this workload repla
 // TestNominateReplacedSliceDeactivated covers the deactivated-predecessor check at nomination.
 // The predecessor is deactivated but not finished in every case.
 // A replacement without a quota reservation must be held back, and waits for the predecessor to be reactivated.
-// A replacement whose deletion started is held back without a status write, which would only delay its deletion.
+// It is held back without a status write, because the job reconciler deletes it and a status write would only delay that deletion.
+// A replacement whose deletion started is held back without a status write too.
 // A replacement that already holds a reservation, for example one taking a second pass, must not be.
 func TestNominateReplacedSliceDeactivated(t *testing.T) {
 	type heldBack struct {
@@ -59,8 +60,8 @@ func TestNominateReplacedSliceDeactivated(t *testing.T) {
 		// want is how the replacement is held back, or nil if neither check holds it back.
 		want *heldBack
 	}{
-		"replacement without a quota reservation is held back": {
-			want: &heldBack{msg: replacedSliceDeactivatedMsg, reason: kueue.WorkloadQuotaReservedReasonPendingEvaluation},
+		"replacement without a quota reservation is held back without a status write": {
+			want: &heldBack{msg: replacedSliceDeactivatedMsg, reason: kueue.WorkloadQuotaReservedReasonPendingEvaluation, skipStatusWrite: true},
 		},
 		"replacement being deleted is held back without a status write": {
 			deleting: true,

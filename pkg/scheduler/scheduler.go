@@ -1104,6 +1104,8 @@ func (s *Scheduler) nominateWorkload(ctx context.Context, log logr.Logger, h qca
 	} else if deactivated {
 		e.inadmissibleMsg = "The workload slice that this workload replaces is deactivated"
 		e.quotaReservedReason = kueue.WorkloadQuotaReservedReasonPendingEvaluation
+		// The job reconciler deletes this workload, conditioned on its resourceVersion, and a status write would only delay that deletion.
+		e.skipStatusUpdate = true
 	} else if result, err := s.getAssignments(ctx, log, &e.Info, snap); err != nil {
 		log.Error(err, "Failed to compute the initial assignment")
 		e.inadmissibleMsg = err.Error()

@@ -444,3 +444,43 @@ func TestProbeCancellationRaces(t *testing.T) {
 		}
 	}
 }
+
+// TestDeactivatedSliceProbeCancellationNotDelayed covers a scheduling cycle on the pending probe of a deactivated slice.
+// The cycle runs after the job reconciler read the probe and before its deletion request, the usual order of events.
+// The scheduler holds the probe back without a status write, so the deletion conditioned on the copy that was read succeeds.
+// A status write would change the resourceVersion of the probe, and the deletion would fail with Conflict.
+func TestDeactivatedSliceProbeCancellationNotDelayed(t *testing.T) {
+	modes := map[string]map[featuregate.Feature]bool{
+		"server-side apply": {features.WorkloadRequestUseMergePatch: false},
+		"merge patch":       {features.WorkloadRequestUseMergePatch: true},
+	}
+	for modeName, gates := range modes {
+		t.Run(modeName, func(t *testing.T) {
+			features.SetFeatureGatesDuringTest(t, gates)
+			features.SetFeatureGateDuringTest(t, features.ElasticJobsViaWorkloadSlices, true)
+			features.SetFeatureGateDuringTest(t, features.PartialPreemption, true)
+			env := newProbeCancellationEnv(t)
+			env.setPredecessorActive(false)
+			readVersion := env.get("new").ResourceVersion
+			env.beforeDelete = func() {
+				env.runCycle()
+				if probe := env.get("new"); probe.ResourceVersion != readVersion || workload.HasQuotaReservation(probe) {
+					t.Errorf("The scheduling cycle changed the held back probe: resourceVersion %s, want %s, %s", probe.ResourceVersion, readVersion, fmtWorkload(probe))
+				}
+			}
+
+			if _, err := env.reconcileJob(); err != nil {
+				t.Fatalf("Cancelling the probe of the deactivated slice: %v", err)
+			}
+			if env.beforeDelete != nil {
+				t.Fatal("The job reconciler did not request the deletion of the probe")
+			}
+			if _, err := env.reconcileJob(); err != nil {
+				t.Fatalf("Finishing the cancellation: %v", err)
+			}
+			if env.probeExists() {
+				t.Errorf("The probe still exists after its cancellation: %s", fmtWorkload(env.get("new")))
+			}
+		})
+	}
+}
