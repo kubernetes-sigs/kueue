@@ -979,6 +979,9 @@ func TestDeletedTASWorkloadSliceIntentPodUpdates(t *testing.T) {
 				if wlRef == sliceRef {
 					wantValue.workloadRefs[1] = ""
 				}
+				if pod.DeletionTimestamp != nil {
+					wantValue.deletionDeadline = pod.DeletionTimestamp.Time
+				}
 				indexDiffOpts := cmp.Options{
 					cmpopts.EquateEmpty(),
 					cmp.AllowUnexported(tasPodUsageValue{}),
