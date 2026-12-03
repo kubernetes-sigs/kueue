@@ -251,7 +251,7 @@ var _ = ginkgo.Describe("PreemptionLimits", ginkgo.Label("feature:configurablepr
 				ginkgo.By("Blocking preemption while the PreemptionConfig matches the limit's configSelector", func() {
 					highWl1 = createWorkload("high-1", lq.Name, 100, "1")
 					behavioral.ExpectWorkloadsToBePending(ctx, k8sClient, highWl1)
-					expectWorkloadsNotEvictedConsistently(lowWl1, lowWl2)
+					behavioral.ExpectWorkloadsNotEvictedConsistently(ctx, k8sClient, lowWl1, lowWl2)
 				})
 
 				ginkgo.By("Removing the matching label without changing the spec so highWl1 is automatically requeued", func() {
