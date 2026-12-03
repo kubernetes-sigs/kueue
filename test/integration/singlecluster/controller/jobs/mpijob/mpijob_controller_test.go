@@ -735,12 +735,6 @@ var _ = ginkgo.Describe("Job controller when waitForPodsReady enabled", func() {
 			g.Expect(createdJob.Spec.RunPolicy.Suspend).Should(gomega.Equal(new(false)))
 		}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
 
-		ginkgo.By("Set PodsScheduled=False")
-		integration.SetPodsScheduledCondition(ctx, k8sClient, wlLookupKey, metav1.Condition{
-			Status: metav1.ConditionFalse,
-			Reason: kueue.WorkloadWaitForScheduling,
-		})
-
 		ginkgo.By("Verify PodsReady is WaitForStart")
 		wantCondition := &metav1.Condition{
 			Type:    kueue.WorkloadPodsReady,
@@ -755,8 +749,12 @@ var _ = ginkgo.Describe("Job controller when waitForPodsReady enabled", func() {
 			)
 		}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
 
-		// PodsReady was already WaitForStart before PodsScheduled=False was set,
-		// so the check above can pass before Kueue reacts to it.
+		ginkgo.By("Set PodsScheduled=False")
+		integration.SetPodsScheduledCondition(ctx, k8sClient, wlLookupKey, metav1.Condition{
+			Status: metav1.ConditionFalse,
+			Reason: kueue.WorkloadWaitForScheduling,
+		})
+
 		ginkgo.By("Verify PodsReady stays WaitForStart")
 		gomega.Consistently(func(g gomega.Gomega) {
 			g.Expect(k8sClient.Get(ctx, wlLookupKey, createdWorkload)).Should(gomega.Succeed())
