@@ -149,6 +149,8 @@ func WithClock(_ testing.TB, c clock.Clock) Option {
 
 // mayHaveUnreadRemotes reports whether some worker cluster could not be read,
 // so remote objects of the workload may still exist there.
+// TODO(kevin85421): Track the clusters that may hold remote objects of the workload,
+// and check only those clusters instead of requiring every cluster to be available.
 func (g *wlGroup) mayHaveUnreadRemotes() bool {
 	return len(g.unavailableClusters) > 0
 }
@@ -773,9 +775,6 @@ func (w *wlReconciler) reconcileGroup(ctx context.Context, group *wlGroup) (reco
 	// every worker can be read. The workload may be evicted right after this
 	// reconcile, so skip the reset before the eviction too. Nomination is skipped
 	// for an evicted workload, so return and retry once the workers may be readable.
-
-	// TODO(kevin85421): Track the clusters that may hold remote objects of the workload,
-	// and wait only for those clusters instead of requiring every cluster to be available.
 	if group.mayHaveUnreadRemotes() && workload.IsEvicted(group.local) {
 		log.V(3).Info("Deferring the reset of the local job status, some clusters are unavailable", "unavailableClusters", group.unavailableClusters, "retryAfter", w.workerLostTimeout)
 		return reconcile.Result{RequeueAfter: w.workerLostTimeout}, nil
