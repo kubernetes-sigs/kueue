@@ -296,6 +296,18 @@ func groupRequiredTopology(podSets []*kueue.PodSet) string {
 	return ""
 }
 
+func allPodSetsShareRequiredTopology(podSets []*kueue.PodSet, topology string) bool {
+	if topology == "" {
+		return false
+	}
+	for _, ps := range podSets {
+		if ps.TopologyRequest == nil || ps.TopologyRequest.Required == nil || *ps.TopologyRequest.Required != topology {
+			return false
+		}
+	}
+	return true
+}
+
 // buildSubtrees builds the PodGroups for a group of PodSets, wrapping them in a CompositePodGroup if needed
 func (f *virtualPodGroupFactory) buildSubtrees(psgName string, podSets []*kueue.PodSet) ([]schedulingGroupName, error) {
 	hasSlices := hasPodSetSlices(podSets)
@@ -303,7 +315,7 @@ func (f *virtualPodGroupFactory) buildSubtrees(psgName string, podSets []*kueue.
 
 	// PodSets that must share one required topology domain (for example the leader and workers
 	// of a LeaderWorkerSet group) form a single gang, so they share one leaf PodGroup.
-	if !hasSlices && groupTopology != "" && len(podSets) > 1 {
+	if !hasSlices && len(podSets) > 1 && allPodSetsShareRequiredTopology(podSets, groupTopology) {
 		return []schedulingGroupName{f.buildSharedLeafPodGroup(psgName, podSets, groupTopology)}, nil
 	}
 
