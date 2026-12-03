@@ -1508,7 +1508,7 @@ var _ = ginkgo.Describe("Concurrent Admission with Workload custom metric labels
 		features.SetFeatureGateDuringTest(ginkgo.GinkgoTB(), features.LocalQueueMetrics, true)
 		configuration := &configapi.Configuration{}
 		configuration.Metrics.CustomLabels = []configapi.ControllerMetricsCustomLabel{
-			utiltestingapi.MakeCustomLabel("team").SourceLabelKey("team").SourceKind(configapi.SourceKindWorkload).Obj(),
+			utiltestingapi.MakeCustomLabel("team").SourceLabelKey("team").SourceKind(configapi.SourceKindWorkload).TrackedValues("a", "b", "c").Obj(),
 		}
 		ginkgo.DeferCleanup(func() { kueuemetrics.InitMetricVectors(nil) })
 		fwk.StartManagerForSpec(ctx, cfg, managerAndSchedulerSetup(configuration))

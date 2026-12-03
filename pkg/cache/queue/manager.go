@@ -976,15 +976,16 @@ func (m *Manager) DeleteAndForgetWorkload(log logr.Logger, wlKey workload.Refere
 	m.Lock()
 	defer m.Unlock()
 	m.deleteAndForgetWorkloadWithoutLock(log, wlKey)
+	// Only a deleted Parent forgets its label values, not one that moved to another LocalQueue.
+	// A Parent is not queued, so the deletion above does not report the queues that count its Variants.
+	if m.parentLabels.delete(wlKey) {
+		m.reportParentQueues(wlKey)
+	}
 }
 
 // Deletes the workload from local/cluster queue and purges queue assignment caching.
 func (m *Manager) deleteAndForgetWorkloadWithoutLock(log logr.Logger, wlKey workload.Reference) {
 	m.deleteWorkloadWithoutLock(log, wlKey)
-	// A Parent is not queued, so the deletion above does not report the queues that count its Variants.
-	if m.parentLabels.delete(wlKey) {
-		m.reportParentQueues(wlKey)
-	}
 	delete(m.workloadAssignedQueues, wlKey)
 	m.deleteFinishedWorkloadWithoutLock(wlKey)
 	if features.Enabled(features.UnadmittedWorkloadsObservability) {
