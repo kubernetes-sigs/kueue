@@ -52,7 +52,7 @@ function make_pr() { gh pr create; }
                                 {"prepare-pull-release"}, True),
             "prepare main": ("prepare_pull.sh", 'if [[ "$TARGET" == "all"', "main",
                              {"prepare-pull-main"}, True),
-            "promote": ("promote_pull.sh", 'K8S_IO_BRANCH="', "", {"promote-pull"}, False),
+            "promote": ("promote_pull.sh", 'K8S_IO_BRANCH="', "", {"promote-pull"}, True),
             "CI": ("ci_pull.sh", 'CI_BRANCH="', "", {"ci-pull"}, True),
         }
         prepared = ["prepare", "submit"]
