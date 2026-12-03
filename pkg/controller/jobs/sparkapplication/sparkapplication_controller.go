@@ -69,6 +69,10 @@ const (
 	// have started: its starting executors (see startingExecutors) have all been
 	// ready.
 	executorsStartedSubmissionAnnotation = "kueue.x-k8s.io/spark-executors-started-submission"
+
+	scaleUpBatchThresholdPercent = int64(50)
+	scaleUpBatchMaxPendingPods   = int64(1000)
+	sparkMaxPendingPodsConfig    = "spark.kubernetes.allocation.maxPendingPods"
 )
 
 // The driver and executor PodSets are always present, in this order.
@@ -134,6 +138,7 @@ var _ jobframework.GenericJob = (*SparkApplication)(nil)
 var _ jobframework.ElasticWorkloadNameProvider = (*SparkApplication)(nil)
 var _ jobframework.JobWithCustomAnnotations = (*SparkApplication)(nil)
 var _ jobframework.JobWithPartialPreemption = (*SparkApplication)(nil)
+var _ jobframework.JobWithScaleUpBatching = (*SparkApplication)(nil)
 
 func (j *SparkApplication) Object() client.Object {
 	return (*sparkv1beta2.SparkApplication)(j)
@@ -691,6 +696,39 @@ func (j *SparkApplication) GetCustomAnnotations(ctx context.Context, c client.Cl
 		}
 	}
 	return annotations, nil
+}
+
+func (j *SparkApplication) scaleUpBatchingEnabled() bool {
+	return features.Enabled(features.ElasticJobsViaWorkloadSlicesForSparkApplication) &&
+		isAnElasticJob(j) &&
+		j.dynamicAllocation().Enabled &&
+		j.driverStarted() &&
+		j.Status.SubmissionID != ""
+}
+
+// ScaleUpBatchSize implements JobWithScaleUpBatching.
+func (j *SparkApplication) ScaleUpBatchSize() (int32, bool) {
+	if !j.scaleUpBatchingEnabled() {
+		return 0, false
+	}
+	maxPendingPods, ok := j.maxPendingPods()
+	if !ok {
+		return 0, false
+	}
+	return max(1, int32(maxPendingPods*scaleUpBatchThresholdPercent/100)), true
+}
+
+func (j *SparkApplication) maxPendingPods() (int64, bool) {
+	value, found := j.Spec.SparkConf[sparkMaxPendingPodsConfig]
+	if !found {
+		return 0, false
+	}
+	// Batching requires an explicit limit within Kueue's supported range.
+	maxPendingPods, err := strconv.ParseInt(value, 10, 32)
+	if err != nil || maxPendingPods <= 0 || maxPendingPods > scaleUpBatchMaxPendingPods {
+		return 0, false
+	}
+	return maxPendingPods, true
 }
 
 // GetWorkloadNameExtraPart folds the submission attempt and the highest

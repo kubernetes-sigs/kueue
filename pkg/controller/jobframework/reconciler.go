@@ -405,8 +405,13 @@ func (r *JobReconciler) ReconcileGenericJob(ctx context.Context, req ctrl.Reques
 	object := job.Object()
 	log := ctrl.LoggerFrom(ctx).WithValues("job", req.String(), "gvk", job.GVK())
 	ctx = ctrl.LoggerInto(ctx, log)
+	var scaleUpRequeueAfter time.Duration
 
 	defer func() {
+		if err == nil && scaleUpRequeueAfter > 0 &&
+			(result.RequeueAfter == 0 || scaleUpRequeueAfter < result.RequeueAfter) {
+			result.RequeueAfter = scaleUpRequeueAfter
+		}
 		err = r.ignoreUnretryableError(log, err)
 		// controller-runtime logs the returned error without the gvk of log.
 		err = utillogging.ErrorWithValues(err, "gvk", job.GVK())
@@ -455,6 +460,13 @@ func (r *JobReconciler) ReconcileGenericJob(ctx context.Context, req ctrl.Reques
 	wl, err := r.ensureOneWorkload(ctx, job, object)
 	if err != nil {
 		return ctrl.Result{}, err
+	}
+
+	if wl == nil {
+		wl, scaleUpRequeueAfter, err = r.deferScaleUp(ctx, job)
+		if err != nil {
+			return ctrl.Result{}, fmt.Errorf("deferring scale-up: %w", err)
+		}
 	}
 
 	// Update workload conditions if implemented JobWithCustomWorkloadConditions interface.
