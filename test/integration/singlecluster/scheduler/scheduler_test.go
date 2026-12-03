@@ -4804,23 +4804,21 @@ var _ = ginkgo.Describe("Scheduler", func() {
 
 			ginkgo.By("deactivating the slice, which takes its 6 CPU out of the scheduler cache")
 			behavioral.DeactivateWorkload(ctx, k8sClient, client.ObjectKeyFromObject(slice))
+			behavioral.ExpectWorkloadsToBeEvictedByKeys(ctx, k8sClient, client.ObjectKeyFromObject(slice))
 
-			ginkgo.By("the probe is not admitted into the quota of the deactivated slice")
-			gomega.Eventually(func(g gomega.Gomega) {
-				wl := &kueue.Workload{}
-				g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(probe), wl)).Should(gomega.Succeed())
-				cond := meta.FindStatusCondition(wl.Status.Conditions, kueue.WorkloadQuotaReserved)
-				g.Expect(cond).ShouldNot(gomega.BeNil())
-				g.Expect(cond.Status).Should(gomega.Equal(metav1.ConditionFalse))
-				g.Expect(cond.Message).Should(gomega.ContainSubstring("The workload slice that this workload replaces is deactivated"))
-			}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
+			// The scheduler holds the probe back without a status write, which would only delay the deletion of the probe by the job reconciler.
+			ginkgo.By("the probe is not admitted into the quota of the deactivated slice, and its status is not rewritten")
 			gomega.Consistently(func(g gomega.Gomega) {
 				wl := &kueue.Workload{}
 				g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(probe), wl)).Should(gomega.Succeed())
 				g.Expect(wl.Status.Admission).Should(gomega.BeNil())
+				cond := meta.FindStatusCondition(wl.Status.Conditions, kueue.WorkloadQuotaReserved)
+				g.Expect(cond).ShouldNot(gomega.BeNil())
+				g.Expect(cond.Status).Should(gomega.Equal(metav1.ConditionFalse))
+				g.Expect(cond.Message).ShouldNot(gomega.ContainSubstring("The workload slice that this workload replaces is deactivated"))
 				g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(slice), wl)).Should(gomega.Succeed())
 				g.Expect(wl.Status.Conditions).ShouldNot(utiltesting.HaveConditionStatusTrue(kueue.WorkloadFinished))
-			}, behavioral.ConsistentDuration, behavioral.ShortInterval).Should(gomega.Succeed())
+			}, behavioral.LongConsistentDuration, behavioral.ShortInterval).Should(gomega.Succeed())
 		})
 
 		ginkgo.It("should readmit a reactivated slice whose replaced predecessor is deactivated", func() {
