@@ -14,10 +14,10 @@ See the License for the specific language governing permissions and
 limitations under the License.
 */
 
-// Package helm tests how manager configuration values carry across Helm
-// upgrades of charts/kueue and the experimental Kueue Populator chart. It runs
-// Helm's install and upgrade actions with in-memory release storage and a
-// fake Kubernetes client, so no cluster is needed.
+// Package helm tests how configuration values and image tags carry across Helm
+// upgrades of charts/kueue and the experimental Kueue Populator and Priority
+// Booster charts. It runs Helm's install and upgrade actions with in-memory
+// release storage and a fake Kubernetes client, so no cluster is needed.
 package helm
 
 import (
@@ -55,11 +55,11 @@ const (
 )
 
 // Staged copies of the charts, set by TestMain.
-var kueueDir, populatorDir string
+var kueueDir, populatorDir, priorityBoosterDir string
 
-// TestMain copies both charts to a temporary directory before the tests run.
+// TestMain copies the charts to a temporary directory before the tests run.
 // `make verify` packages the charts in parallel, which rewrites their
-// values.yaml files and rebuilds the Populator's charts directory in place.
+// values.yaml files and rebuilds their charts directories in place.
 func TestMain(m *testing.M) {
 	os.Exit(runWithStagedCharts(m))
 }
@@ -73,9 +73,11 @@ func runWithStagedCharts(m *testing.M) int {
 	defer os.RemoveAll(dir)
 	kueueDir = filepath.Join(dir, "kueue")
 	populatorDir = filepath.Join(dir, "kueue-populator")
+	priorityBoosterDir = filepath.Join(dir, "kueue-priority-booster")
 	for src, dst := range map[string]string{
-		filepath.Join("..", "..", "charts", "kueue"):                                                     kueueDir,
-		filepath.Join("..", "..", "cmd", "experimental", "kueue-populator", "charts", "kueue-populator"): populatorDir,
+		filepath.Join("..", "..", "charts", "kueue"):                                                                   kueueDir,
+		filepath.Join("..", "..", "cmd", "experimental", "kueue-populator", "charts", "kueue-populator"):               populatorDir,
+		filepath.Join("..", "..", "cmd", "experimental", "kueue-priority-booster", "charts", "kueue-priority-booster"): priorityBoosterDir,
 	} {
 		if err := copyChart(src, dst); err != nil {
 			fmt.Fprintf(os.Stderr, "Staging %s: %v\n", src, err)
@@ -164,6 +166,18 @@ func populatorChart(t *testing.T) *chart.Chart {
 	return c
 }
 
+// priorityBoosterChart attaches the Kueue chart from this repository as the
+// Priority Booster's dependency, so the test needs no `helm dependency build`.
+func priorityBoosterChart(t *testing.T) *chart.Chart {
+	t.Helper()
+	c, err := loader.Load(priorityBoosterDir)
+	if err != nil {
+		t.Fatalf("Loading the Priority Booster chart: %v", err)
+	}
+	c.SetDependencies(kueueChart(t))
+	return c
+}
+
 // noSchemaChart stands in for a chart release without values.schema.json,
 // which saved manager inputs without validating them.
 func noSchemaChart(t *testing.T) *chart.Chart {
@@ -235,48 +249,64 @@ func resetThenReuseValues(c chartBuilder, values string) step {
 }
 
 // upgradeCase runs its steps against one release and checks dotted paths in
-// the rendered Kueue and Populator manager configurations and in the values
-// Helm saved for the last release. With noKueueConfig, the Kueue manager
-// ConfigMap must not be rendered. With wantErr, the last step must fail with
-// an error containing it.
+// the rendered manager configurations, container images and values Helm saved
+// for the last release. With noKueueConfig, the Kueue manager ConfigMap must
+// not be rendered. With wantErr, the last step must fail with an error
+// containing it.
 type upgradeCase struct {
 	steps                    []step
 	config, populator, saved map[string]string
+	images                   map[string]string
 	noKueueConfig            bool
 	wantErr                  string
+	notes                    string
 }
 
 func runCases(t *testing.T, cases map[string]upgradeCase) {
 	t.Helper()
 	for name, tc := range cases {
 		t.Run(name, func(t *testing.T) {
-			cfg := action.NewConfiguration(action.ConfigurationSetLogger(slog.DiscardHandler))
-			cfg.Releases = storage.Init(driver.NewMemory())
-			cfg.KubeClient = &kubefake.FailingKubeClient{Out: io.Discard}
-			cfg.Capabilities = common.DefaultCapabilities
-
-			var rel *release.Release
-			for i, s := range tc.steps {
-				var err error
-				rel, err = run(t, cfg, s)
-				if i == len(tc.steps)-1 && tc.wantErr != "" {
-					if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
-						t.Fatalf("Running %v: got error %v, want one containing %q", s.command, err, tc.wantErr)
-					}
-					return
-				}
-				if err != nil {
-					t.Fatalf("Running %v with values %q: %v", s.command, s.values, err)
-				}
-			}
-			configMaps := managerConfigs(t, rel.Manifest)
-			if _, rendered := configMaps[kueueConfigMap]; tc.noKueueConfig && rendered {
-				t.Errorf("Kueue manager ConfigMap %s rendered, want none", kueueConfigMap)
-			}
-			check(t, "Kueue manager configuration", tc.config, configMaps[kueueConfigMap])
-			check(t, "Populator configuration", tc.populator, configMaps[populatorConfigMap])
-			check(t, "saved values", tc.saved, rel.Config)
+			runCase(t, tc)
 		})
+	}
+}
+
+func runCase(t *testing.T, tc upgradeCase) {
+	t.Helper()
+	cfg := action.NewConfiguration(action.ConfigurationSetLogger(slog.DiscardHandler))
+	cfg.Releases = storage.Init(driver.NewMemory())
+	cfg.KubeClient = &kubefake.FailingKubeClient{Out: io.Discard}
+	cfg.Capabilities = common.DefaultCapabilities
+
+	var rel *release.Release
+	for i, s := range tc.steps {
+		var err error
+		rel, err = run(t, cfg, s)
+		if i == len(tc.steps)-1 && tc.wantErr != "" {
+			if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+				t.Fatalf("Running %v: got error %v, want one containing %q", s.command, err, tc.wantErr)
+			}
+			return
+		}
+		if err != nil {
+			t.Fatalf("Running %v with values %q: %v", s.command, s.values, err)
+		}
+	}
+	configMaps := managerConfigs(t, rel.Manifest)
+	if _, rendered := configMaps[kueueConfigMap]; tc.noKueueConfig && rendered {
+		t.Errorf("Kueue manager ConfigMap %s rendered, want none", kueueConfigMap)
+	}
+	check(t, "Kueue manager configuration", tc.config, configMaps[kueueConfigMap])
+	check(t, "Populator configuration", tc.populator, configMaps[populatorConfigMap])
+	check(t, "container images", tc.images, containerImages(t, rel.Manifest))
+	check(t, "saved values", tc.saved, rel.Config)
+	if tc.notes != "" {
+		if rel.Info == nil {
+			t.Fatal("Release has no notes information")
+		}
+		if !strings.Contains(rel.Info.Notes, tc.notes) {
+			t.Errorf("Release notes %q do not contain %q", rel.Info.Notes, tc.notes)
+		}
 	}
 }
 
@@ -335,6 +365,40 @@ func managerConfigs(t *testing.T, manifest string) map[string]map[string]any {
 		configs[cm.Metadata.Name] = config
 	}
 	return configs
+}
+
+// containerImages returns container images keyed by Deployment and container name.
+func containerImages(t *testing.T, manifest string) map[string]any {
+	t.Helper()
+	images := map[string]any{}
+	for _, doc := range releaseutil.SplitManifests(manifest) {
+		var deployment struct {
+			Kind     string
+			Metadata struct{ Name string }
+			Spec     struct {
+				Template struct {
+					Spec struct {
+						Containers []struct {
+							Name  string
+							Image string
+						}
+					}
+				}
+			}
+		}
+		if err := yaml.Unmarshal([]byte(doc), &deployment); err != nil {
+			t.Fatalf("Parsing a rendered manifest: %v", err)
+		}
+		if deployment.Kind != "Deployment" {
+			continue
+		}
+		containers := map[string]any{}
+		for _, container := range deployment.Spec.Template.Spec.Containers {
+			containers[container.Name] = container.Image
+		}
+		images[deployment.Metadata.Name] = containers
+	}
+	return images
 }
 
 func check(t *testing.T, what string, want map[string]string, got map[string]any) {
