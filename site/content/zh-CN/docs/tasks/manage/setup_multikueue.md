@@ -37,6 +37,7 @@ kubectl config use-context worker1-cluster
 管理集群可能会为某个工作负载预留配额，但由于空闲配额分散在各个工作集群中，没有工作集群能够接纳该工作负载。
 启用抢占后，该工作负载可以抢占工作集群中优先级较低的工作负载。
 如果工作集群中没有可抢占的低优先级工作负载，抢占也无济于事，该工作负载仍可能一直处于 Pending 状态。
+如果工作集群的 ClusterQueue 共享同一个 cohort，还应设置 `reclaimWithinCohort`，以便收回被其他 ClusterQueue 借用的配额。
 {{% /alert %}}
 
 ### MultiKueue 专用 kubeconfig

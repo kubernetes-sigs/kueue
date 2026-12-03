@@ -10,7 +10,6 @@ metadata:
 spec:
   namespaceSelector: {} # match all.
   preemption:
-    reclaimWithinCohort: Any
     withinClusterQueue: LowerPriority
   resourceGroups:
   - coveredResources: ["cpu", "memory"]
