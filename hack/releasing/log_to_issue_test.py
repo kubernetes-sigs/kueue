@@ -181,7 +181,10 @@ class WorkflowTest(unittest.TestCase):
                 "updated_at": "2026-12-01T10:00:01Z",
                 "user": {"login": "bob", "type": "User"},
             }
-            (root / "issue.json").write_text(json.dumps({"title": "Release v0.21.0", "body": ""}))
+            (root / "issue.json").write_text(json.dumps({
+                "title": "Release v0.21.0",
+                "body": "<!-- processed-commands-start -->\n<!-- processed-commands-end -->",
+            }))
             (root / "comments.json").write_text(json.dumps([alice_comment, bob_comment]))
             event.write_text(json.dumps({"comment": bob_comment}))
             result = subprocess.run(
