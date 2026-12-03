@@ -712,6 +712,32 @@ func Test_GetResourceRequests(t *testing.T) {
 				},
 			},
 		},
+		"DeviceClass selectors exclude devices matching the request selector": {
+			extraObjects: []runtime.Object{
+				utiltesting.MakeResourceClaimTemplate("claim-tmpl-cel-filtered", "ns1").
+					DeviceRequest("req", "gpu-class", 2).
+					WithCELSelectors("true").
+					Obj(),
+				testingdra.MakeDeviceClass("gpu-class").
+					CELSelector("device.driver == \"gpu-driver\"").
+					Obj(),
+				testingdra.MakeResourceSlice("gpu-slice", "gpu-driver").
+					Pool("gpu-pool", 1, 1).
+					Device("gpu-0").
+					Obj(),
+				testingdra.MakeResourceSlice("nic-slice", "nic-driver").
+					Pool("nic-pool", 1, 1).
+					Device("nic-0").
+					Device("nic-1").
+					Obj(),
+			},
+			workload: utiltestingapi.MakeWorkload("wl", "ns1").
+				PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 1).
+					ResourceClaimTemplate("req-filtered", "claim-tmpl-cel-filtered").
+					Obj()).
+				Obj(),
+			wantErr: celPoolError,
+		},
 		"CEL selectors with unsatisfiable expression returns error": {
 			extraObjects: []runtime.Object{
 				utiltesting.MakeResourceClaimTemplate("claim-tmpl-unsat", "ns1").
