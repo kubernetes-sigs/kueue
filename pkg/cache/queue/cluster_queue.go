@@ -37,6 +37,7 @@ import (
 	ctrl "sigs.k8s.io/controller-runtime"
 
 	configapi "sigs.k8s.io/kueue/apis/config/v1beta2"
+	kueuealpha "sigs.k8s.io/kueue/apis/kueue/v1alpha1"
 	kueue "sigs.k8s.io/kueue/apis/kueue/v1beta2"
 	"sigs.k8s.io/kueue/pkg/cache/hierarchy"
 	queueafs "sigs.k8s.io/kueue/pkg/cache/queue/afs"
@@ -194,7 +195,8 @@ type ClusterQueue struct {
 	compareFunc  func(a, b *workload.Info) int
 	snapshotSort func(elements []*workload.Info, lqWeights map[utilqueue.LocalQueueReference]float64)
 
-	queueingStrategy kueue.QueueingStrategy
+	queueingStrategy     kueue.QueueingStrategy
+	preemptionConfigName *string
 
 	rwm sync.RWMutex
 
@@ -334,6 +336,7 @@ func (c *ClusterQueue) Update(apiCQ *kueue.ClusterQueue) error {
 	defer c.rwm.Unlock()
 	c.name = kueue.ClusterQueueReference(apiCQ.Name)
 	c.queueingStrategy = apiCQ.Spec.QueueingStrategy
+	c.preemptionConfigName = preemptionConfigName(apiCQ)
 	nsSelector, err := metav1.LabelSelectorAsSelector(apiCQ.Spec.NamespaceSelector)
 	if err != nil {
 		return err
@@ -593,8 +596,14 @@ func (c *ClusterQueue) requeueIfNotPresent(log logr.Logger, wInfo *workload.Info
 	}
 	log.V(3).Info(logMsg, "clusterQueue", klog.KRef("", string(c.name)), "workload", klog.KObj(wInfo.Obj))
 
+	// Preemption rules that compare candidates against the waiting workload
+	// (relative time comparisons, numeric label comparisons) make "no
+	// candidates" preemptor-dependent, so equivalent workloads of a
+	// ClusterQueue that references a PreemptionConfig must not be bulk-moved
+	// on that reason: they may still be able to preempt right away.
 	if features.Enabled(features.SchedulingEquivalenceHashing) && wInfo.SchedulingHash != workload.SchedulingHashUnknown &&
-		(reason == RequeueReasonNoFit || reason == RequeueReasonPreemptionNoCandidates) {
+		(reason == RequeueReasonNoFit ||
+			(reason == RequeueReasonPreemptionNoCandidates && c.preemptionConfigName == nil)) {
 		if moved := c.handleInadmissibleHash(wInfo.SchedulingHash, resolveQuotaReservedReason(quotaReservedReason)); moved > 0 {
 			log.V(3).Info("Bulk-moved equivalent workloads to inadmissible", "clusterQueue", klog.KRef("", string(c.name)), "hash", wInfo.SchedulingHash, "movedCount", moved)
 		}
@@ -963,4 +972,16 @@ func (c *ClusterQueue) UpdateLocalQueueWeight(lqKey utilqueue.LocalQueueReferenc
 	}
 	c.lqWeights[lqKey] = weight
 	c.workloads.RebuildActiveHeap()
+}
+
+// preemptionConfigName returns the name of the PreemptionConfig referenced by
+// the ClusterQueue annotation, or nil when there is none.
+func preemptionConfigName(apiCQ *kueue.ClusterQueue) *string {
+	if apiCQ.Annotations == nil {
+		return nil
+	}
+	if val, ok := apiCQ.Annotations[kueuealpha.PreemptionConfigNameAnnotation]; ok {
+		return &val
+	}
+	return nil
 }
