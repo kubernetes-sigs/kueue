@@ -773,6 +773,7 @@ func (w *wlReconciler) reconcileGroup(ctx context.Context, group *wlGroup) (reco
 	// every worker can be read. The workload may be evicted right after this
 	// reconcile, so skip the reset before the eviction too. Nomination is skipped
 	// for an evicted workload, so return and retry once the workers may be readable.
+
 	// TODO(kevin85421): Track the clusters that may hold remote objects of the workload,
 	// and wait only for those clusters instead of requiring every cluster to be available.
 	if group.mayHaveUnreadRemotes() && workload.IsEvicted(group.local) {
