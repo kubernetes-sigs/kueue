@@ -155,6 +155,7 @@ func mutateSparkPod(app *sparkv1beta2.SparkApplication, pod *corev1.Pod, legacy 
 	options := []mutateSparkPodOption{
 		addVolumes,
 		addInitContainers,
+		addRoleSidecars(legacy),
 		addPriorityClassName,
 		addNodeSelectors,
 		addAffinity,
@@ -170,11 +171,6 @@ func mutateSparkPod(app *sparkv1beta2.SparkApplication, pod *corev1.Pod, legacy 
 	if sparkutil.IsExecutorPod(pod) {
 		role = &app.Spec.Executor.SparkPodSpec
 	}
-	if legacy {
-		// The previous builder added role-level sidecars before setting Spark resources.
-		appendRoleSidecars(pod, role.Sidecars)
-	}
-
 	for _, option := range options {
 		if err := option(pod, app); err != nil {
 			return err
@@ -193,6 +189,22 @@ func mutateSparkPod(app *sparkv1beta2.SparkApplication, pod *corev1.Pod, legacy 
 }
 
 type mutateSparkPodOption func(pod *corev1.Pod, app *sparkv1beta2.SparkApplication) error
+
+// addRoleSidecars preserves the previous mutation order when reconstructing
+// legacy PodSets: role volume mounts are added before sidecars and Spark
+// resources are set afterward.
+func addRoleSidecars(legacy bool) mutateSparkPodOption {
+	return func(pod *corev1.Pod, app *sparkv1beta2.SparkApplication) error {
+		if legacy {
+			role := &app.Spec.Driver.SparkPodSpec
+			if sparkutil.IsExecutorPod(pod) {
+				role = &app.Spec.Executor.SparkPodSpec
+			}
+			appendRoleSidecars(pod, role.Sidecars)
+		}
+		return nil
+	}
+}
 
 func addObjectMeta(pod *corev1.Pod, app *sparkv1beta2.SparkApplication) error {
 	mergeMetadata := func(base *corev1.PodTemplateSpec, labels, annotations map[string]string) metav1.ObjectMeta {

@@ -446,6 +446,51 @@ func TestInlineTemplatePodSetResources(t *testing.T) {
 	}
 }
 
+func TestLegacyExecutorPodSetVolumeMounts(t *testing.T) {
+	mount := corev1.VolumeMount{Name: "data", MountPath: "/data"}
+	app := sparkapplicationtesting.MakeSparkApplication("spark", "ns").
+		SparkVersion("3.5.0").Suspend(false).AppState(sparkappv1beta2.ApplicationStateRunning).Obj()
+	app.Spec.Volumes = []corev1.Volume{{
+		Name: "data", PersistentVolumeClaim: &corev1.PersistentVolumeClaimVolumeSource{ClaimName: "data"},
+	}}
+	app.Spec.Executor.VolumeMounts = []corev1.VolumeMount{mount}
+	app.Spec.Executor.Sidecars = []corev1.Container{{
+		Name: sparkcommon.SparkExecutorContainerName, Image: "sidecar",
+	}}
+	job := (*SparkApplication)(app)
+	podSets, err := job.PodSets(t.Context(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	containers := podSets[executorPodSetIndex].Template.Spec.Containers
+	if len(containers) != 2 {
+		t.Fatalf("got %d executor containers, want 2", len(containers))
+	}
+	if diff := cmp.Diff([]corev1.VolumeMount{mount}, containers[0].VolumeMounts); diff != "" {
+		t.Errorf("current main container mounts (-want +got):\n%s", diff)
+	}
+	if len(containers[1].VolumeMounts) != 0 {
+		t.Fatal("current sidecar unexpectedly has role volume mounts")
+	}
+
+	// The previous builder attached role mounts before adding sidecars, but
+	// selected the sidecar named executor when applying Spark resources.
+	// Reconstruct that stored shape independently of the legacy builder.
+	containers[0].Resources, containers[1].Resources = containers[1].Resources, containers[0].Resources
+	assignments := make([]kueue.PodSetAssignment, 0, len(podSets))
+	for _, ps := range podSets {
+		assignments = append(assignments, utiltestingapi.MakePodSetAssignment(ps.Name).Count(ps.Count).Obj())
+	}
+	wl := utiltestingapi.MakeWorkload("wl", "ns").
+		ControllerReference(gvk, app.Name, string(app.UID)).PodSets(podSets...).
+		ReserveQuotaAt(utiltestingapi.MakeAdmission("cq").PodSets(assignments...).Obj(), time.Now()).
+		AdmittedAt(true, time.Now()).Obj()
+	match, err := jobframework.EquivalentToWorkload(t.Context(), utiltesting.NewFakeClient(), job, wl)
+	if err != nil || !match {
+		t.Fatalf("EquivalentToWorkload() = %v, %v; want true, nil", match, err)
+	}
+}
+
 func TestPodSetsExecutorCount(t *testing.T) {
 	elasticSparkApp := sparkapplicationtesting.MakeSparkApplication("sparkapp", "ns").
 		Annotation(workloadslicing.EnabledAnnotationKey, workloadslicing.EnabledAnnotationValue).
