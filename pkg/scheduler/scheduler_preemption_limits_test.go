@@ -18,7 +18,6 @@ package scheduler
 
 import (
 	"errors"
-	"strings"
 	"testing"
 	"time"
 
@@ -170,22 +169,6 @@ func TestGetAssignmentsPreemption(t *testing.T) {
 				t.Errorf("candidate search error leaked across assignments: %v", leaked)
 			}
 			if tc.omitConfig {
-				if tc.wantNotFound {
-					// Record a real configuration failure, then exercise the planner-error return path.
-					if _, err := sched.computeAssignmentPlan(ctx, log, wlInfo, snap); err != nil {
-						t.Fatalf("recording configuration failure: %v", err)
-					}
-					planner := snap.ClusterQueue("limits-cq").AssignmentPlanner
-					snap.ClusterQueue("limits-cq").AssignmentPlanner = "invalid"
-					_, plannerErr := sched.getAssignments(ctx, log, wlInfo, snap)
-					snap.ClusterQueue("limits-cq").AssignmentPlanner = planner
-					if !apierrors.IsNotFound(plannerErr) || !strings.Contains(plannerErr.Error(), "unknown assignment planner") {
-						t.Fatalf("expected both configuration and planner errors, got %v", plannerErr)
-					}
-					if leaked := sched.preemptor.TakeCandidateSearchError(); leaked != nil {
-						t.Fatalf("candidate search error leaked after planner failure: %v", leaked)
-					}
-				}
 				e := entry{}
 				e.recordAssignment(result)
 				if diff := cmp.Diff(tc.wantMessage, e.inadmissibleMsg); diff != "" {

@@ -81,47 +81,6 @@ const (
 
 var errSimulator = errors.New("simulator failure")
 
-func TestPlanInitializationErrorBeforePlannerError(t *testing.T) {
-	features.SetFeatureGatesDuringTest(t, map[featuregate.Feature]bool{
-		features.SchedulerLibraryDeepIntegration: true,
-		features.ConfigurablePreemptions:         true,
-	})
-	ctx, log := utiltesting.ContextWithLog(t)
-	snapshot := newTestSnapshot(ctx, t, log, cpuQuota(testFlavor, "20"))
-	snapshot.ClusterQueue(testCQ).PreemptionConfigName = new("missing")
-	testSim := &testSimulator{
-		SchedulerSimulator: snapshot.SchedulerSimulator,
-		steps:              []simulationStep{{err: errSimulator}},
-	}
-	snapshot.SchedulerSimulator = testSim
-	wl := workload.NewInfo(log, utiltestingapi.MakeWorkload(incomingName, testNamespace).
-		Priority(incomingPriority).
-		PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 1).
-			RequiredTopologyRequest(corev1.LabelHostname).
-			Request(corev1.ResourceCPU, "1").Obj()).Obj())
-	wl.ClusterQueue = testCQ
-	preemptor := preemption.New(
-		utiltesting.NewFakeClient(), workload.Ordering{}, &utiltesting.EventRecorder{}, nil, false,
-		clocktesting.NewFakeClock(time.Now()), nil, preemptexpectations.New(), nil, nil,
-	)
-	assigner := flavorassigner.New(
-		wl, snapshot.ClusterQueue(testCQ), snapshot.ResourceFlavors, false,
-		preemption.NewOracle(preemptor, snapshot), nil,
-		configapi.QuotaCheckBlockUndeclared, resources.NewResourceFormatter(), 0,
-	)
-	initial := assigner.AssignFlavors(ctx, log, nil)
-	initial.DemoteTo(flavorassigner.Preempt)
-	plan := NewPlanner(wl, snapshot, preemptor).Plan(ctx, &initial)
-	if !errors.Is(plan.Error, errSimulator) {
-		t.Fatalf("planner error = %v, want simulator failure", plan.Error)
-	}
-	searchErr := preemptor.TakeCandidateSearchError()
-	if searchErr == nil || !strings.Contains(searchErr.Error(), "missing") {
-		t.Fatalf("candidate search error = %v, want missing config", searchErr)
-	}
-	t.Logf("planner error: %v; candidate search error: %v", plan.Error, searchErr)
-}
-
 type scheduleWorkloadCall struct {
 	consumedCandidates []workload.Reference
 	simulateEmpty      bool

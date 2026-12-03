@@ -37,6 +37,7 @@ import (
 	kubefeatures "k8s.io/kubernetes/pkg/features"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
+	kueuealpha "sigs.k8s.io/kueue/apis/kueue/v1alpha1"
 	kueue "sigs.k8s.io/kueue/apis/kueue/v1beta2"
 	"sigs.k8s.io/kueue/pkg/cache/scheduler/simulator"
 	"sigs.k8s.io/kueue/pkg/features"
@@ -1828,17 +1829,19 @@ func TestScheduleErrorHandling(t *testing.T) {
 		*wl2Base.Clone().Obj(),
 	}
 
+	const wantAssignmentError = "failed to schedule workload: injected initial assignment failure; " +
+		`error finding preemption candidates: configurable preemption initialization failed: cannot read PreemptionConfig "missing": preemptionconfigs.kueue.x-k8s.io "missing" not found. Contact your cluster administrator`
 	cases := map[string]tasScheduleTestCase{
-		"error on initial getAssignments for a workload that requires preemption": {
-			// The quota is used by a lower-priority Workload, so the initial
-			// assignment is Preempt, and ScheduleWorkload fails with an error
-			// during nomination. No preemption is issued.
+		"planner and candidate search failures are both reported": {
+			// The admitted workload fills the quota. Candidate search encounters a missing
+			// config before the simulator returns a separate error during nomination.
 			nodes:           singleNode,
 			topologies:      []kueue.Topology{defaultSingleLevelTopology},
 			resourceFlavors: []kueue.ResourceFlavor{defaultTASFlavor},
 			clusterQueues: []kueue.ClusterQueue{
 				*utiltestingapi.MakeClusterQueue("tas-main").
 					Annotation(kueue.PreferredAssignmentPlannerAnnotation, string(kueue.KubeSchedulerDeepIntegration)).
+					Annotation(kueuealpha.PreemptionConfigNameAnnotation, "missing").
 					Preemption(kueue.ClusterQueuePreemption{WithinClusterQueue: kueue.PreemptionPolicyLowerPriority}).
 					ResourceGroup(*utiltestingapi.MakeFlavorQuotas("tas-default").
 						Resource(corev1.ResourceCPU, "1").Obj()).
@@ -1893,7 +1896,7 @@ func TestScheduleErrorHandling(t *testing.T) {
 						Type:               kueue.WorkloadQuotaReserved,
 						Status:             metav1.ConditionFalse,
 						Reason:             kueue.WorkloadQuotaReservedReasonAssignmentError,
-						Message:            "failed to schedule workload: injected initial assignment failure",
+						Message:            wantAssignmentError,
 						LastTransitionTime: metav1.NewTime(now),
 					}).
 					Condition(metav1.Condition{
@@ -1934,11 +1937,15 @@ func TestScheduleErrorHandling(t *testing.T) {
 			wantInadmissibleLeft: map[kueue.ClusterQueueReference][]workload.Reference{
 				"tas-main": {"default/high"},
 			},
-			eventCmpOpts: cmp.Options{eventIgnoreMessage},
 			wantEvents: []utiltesting.EventRecord{
-				utiltesting.MakeEventRecord("default", "high", kueue.WorkloadQuotaReservedReasonAssignmentError, corev1.EventTypeWarning).Obj(),
+				utiltesting.MakeEventRecord("default", "high", kueue.WorkloadQuotaReservedReasonAssignmentError, corev1.EventTypeWarning).
+					Message(wantAssignmentError).Obj(),
 			},
-			featureGates: deepIntegrationGates,
+			featureGates: map[featuregate.Feature]bool{
+				features.SchedulerLibraryIntegration:     true,
+				features.SchedulerLibraryDeepIntegration: true,
+				features.ConfigurablePreemptions:         true,
+			},
 		},
 		"virtualization error on initial getAssignments for a workload without a TAS flavor": {
 			nodes:           singleNode,
