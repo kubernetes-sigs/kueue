@@ -90,11 +90,11 @@ func WrapForTest(t TestReporter, impl simulator.SchedulerSimulator) (simulator.S
 	if tb == nil {
 		tb = noopReporter{}
 	}
-	return &contractEnforcer{t: recorder, tb: tb, impl: impl}, recorder
+	return &contractEnforcer{recorder: recorder, tb: tb, impl: impl}, recorder
 }
 
 type contractEnforcer struct {
-	t TestReporter
+	recorder *Recorder
 	// tb is the caller's reporter. Methods call tb.Helper() directly, because
 	// Helper marks only its direct caller; going through Recorder would mark
 	// Recorder.Helper instead and report violations at the wrong line.
@@ -119,7 +119,7 @@ func (c *contractEnforcer) Simulate(ctx context.Context, fn func()) error {
 		fn()
 	})
 	if err == nil && !called {
-		c.t.Errorf("Simulate: implementation did not execute the provided function")
+		c.recorder.Errorf("Simulate: implementation did not execute the provided function")
 	}
 	return err
 }
@@ -150,7 +150,7 @@ func (c *contractEnforcer) FindFeasibleNodes(
 	// partial results alongside an error, and those must still be a subset.
 	for _, matched := range result {
 		if !inputIDs.Has(matched.GetID()) {
-			c.t.Errorf("FindFeasibleNodes: returned candidate %q not present in inputs", matched.GetID())
+			c.recorder.Errorf("FindFeasibleNodes: returned candidate %q not present in inputs", matched.GetID())
 		}
 	}
 	return result, err
@@ -161,7 +161,7 @@ func (c *contractEnforcer) PreemptWorkload(ctx context.Context, wlKey workload.R
 	c.tb.Helper()
 	revert, err := c.impl.PreemptWorkload(ctx, wlKey)
 	if err == nil && revert == nil {
-		c.t.Errorf("PreemptWorkload(%v): returned nil revert function without an error", wlKey)
+		c.recorder.Errorf("PreemptWorkload(%v): returned nil revert function without an error", wlKey)
 	}
 	return revert, err
 }
@@ -179,7 +179,7 @@ func (c *contractEnforcer) ScheduleWorkload(ctx context.Context, workloadPods []
 
 	if result.Error != nil {
 		if len(result.PodPlacements) != 0 {
-			c.t.Errorf("ScheduleWorkload: returned %d placements alongside an error; expected none", len(result.PodPlacements))
+			c.recorder.Errorf("ScheduleWorkload: returned %d placements alongside an error; expected none", len(result.PodPlacements))
 		}
 		return result
 	}
@@ -189,11 +189,11 @@ func (c *contractEnforcer) ScheduleWorkload(ctx context.Context, workloadPods []
 		inputKeys.Insert(client.ObjectKeyFromObject(pod))
 	}
 	if len(result.PodPlacements) != len(inputKeys) {
-		c.t.Errorf("ScheduleWorkload: got %d placements for %d input pods", len(result.PodPlacements), len(inputKeys))
+		c.recorder.Errorf("ScheduleWorkload: got %d placements for %d input pods", len(result.PodPlacements), len(inputKeys))
 	}
 	for key, placement := range result.PodPlacements {
 		if !inputKeys.Has(key) {
-			c.t.Errorf("ScheduleWorkload: placement for pod %v not present in inputs", key)
+			c.recorder.Errorf("ScheduleWorkload: placement for pod %v not present in inputs", key)
 		}
 		c.checkPlacement(key, placement)
 	}
@@ -221,12 +221,12 @@ func (c *contractEnforcer) RemoveCompositePodGroup(ctx context.Context, cpg *sch
 func (c *contractEnforcer) checkPlacement(key client.ObjectKey, placement *simulator.PodPlacement) {
 	c.tb.Helper()
 	if placement == nil {
-		c.t.Errorf("ScheduleWorkload: nil placement for pod %v", key)
+		c.recorder.Errorf("ScheduleWorkload: nil placement for pod %v", key)
 		return
 	}
 	success := placement.Node != "" && placement.Error == nil && len(placement.Reasons) == 0
 	if !success && placement.Node != "" {
-		c.t.Errorf("ScheduleWorkload: pod %v has node %q but is not a clean success (err=%v, reasons=%v)",
+		c.recorder.Errorf("ScheduleWorkload: pod %v has node %q but is not a clean success (err=%v, reasons=%v)",
 			key, placement.Node, placement.Error, placement.Reasons)
 	}
 }
