@@ -50,6 +50,7 @@ var (
 type Checker struct {
 	cl       client.Client
 	celCache *CELCache
+	counts   *CountCache
 	devices  lazyDevices
 
 	// owners and assumedWorkloads say which Workload holds which devices, and which
@@ -83,6 +84,8 @@ type SnapshotState struct {
 	// come from device plugins and take no devices. Nil treats every extended resource
 	// as one that a DeviceClass may back.
 	DRABackedResources *kueuedra.ExtendedResourceCache
+	// Counts are the Pod counts of earlier snapshots. Nil keeps counts for this snapshot only.
+	Counts *CountCache
 }
 
 // NewChecker builds the shared DRA device check for a snapshot. Pass the scheduler
@@ -96,6 +99,7 @@ func NewChecker(
 	c := &Checker{
 		cl:               cl,
 		celCache:         celCache,
+		counts:           state.Counts,
 		owners:           newPodOwners(state),
 		assumedWorkloads: state.AssumedWorkloads,
 		nodes:            make(map[string]*corev1.Node, len(state.Nodes)),
@@ -113,6 +117,9 @@ func NewChecker(
 	}
 	if state.DRABackedResources != nil {
 		c.draBacked = state.DRABackedResources.Has
+	}
+	if c.counts == nil {
+		c.counts = &CountCache{}
 	}
 	c.devices.build = c.buildDevices
 	return c
@@ -358,7 +365,7 @@ func (c *Checker) ReplacePods(ctx context.Context, wlKey workload.Reference, rep
 // changes nothing.
 func (c *Checker) PodsFit(ctx context.Context, wlKey workload.Reference, replaced []workload.Reference, placements []DevicePlacement) (bool, error) {
 	if devices := c.devices.built(); devices != nil {
-		// Counts made before this check still hold after it.
+		// The node allocators built before this check still serve after it.
 		defer devices.state.beginProbe()()
 	}
 	revert, ok, err := c.ReplacePods(ctx, wlKey, replaced, placements)
@@ -419,7 +426,8 @@ func (c *Checker) filterFeasibleNodes(
 	if requirements.SimulateEmpty {
 		// What would fit if every Workload were preempted: only devices that no admitted
 		// Workload holds stay taken, such as those of Pods Kueue does not manage.
-		// Every device is taken back after, so counts made outside this call still hold.
+		// Every device is taken back after, so the node allocators built outside this
+		// call still serve.
 		defer devices.state.beginProbe()()
 		defer devices.giveBackTemporarily(devices.workloadHolds())()
 	}
@@ -480,7 +488,7 @@ func (d *snapshotDevices) devicePodLimit(
 		return simulator.DevicePodLimit{}, false, err
 	}
 	nodeClaims := claims.forNode(node)
-	workersKey := countKey{node: node.Name, claims: claimsKey}
+	workersKey := d.countKeyOf(node, claimsKey, "")
 	fit, err := d.cachedCount(workersKey, podCount, emptyCluster, func(limit int32) (int32, error) {
 		return d.countPods(ctx, node, nodeClaims, limit)
 	})
@@ -505,7 +513,7 @@ func (d *snapshotDevices) devicePodLimit(
 		return simulator.DevicePodLimit{}, false, err
 	}
 	nodeLeaderClaims := leaderClaims.forNode(node)
-	key := countKey{node: node.Name, claims: claimsKey, leader: leaderKey}
+	key := d.countKeyOf(node, claimsKey, leaderKey)
 	limit.PodsWithLeader, err = d.cachedCount(key, podCount, emptyCluster, func(limit int32) (int32, error) {
 		return d.countPodsWithLeader(ctx, node, nodeLeaderClaims, nodeClaims, limit)
 	})
