@@ -498,21 +498,23 @@ func rollingUpdatePartition(lws *LeaderWorkerSet) int32 {
 	return ptr.Deref(lws.Spec.RolloutStrategy.RollingUpdateConfiguration.Partition, 0)
 }
 
-// podSpecUpdates returns the pod specs of the pod templates that both LeaderWorkerSets have.
+// podSpecUpdates pairs the worker templates, and the leader templates when both
+// LeaderWorkerSets have one, so the worker template is still validated against
+// the LimitRanges when the leader template is added or removed.
 func podSpecUpdates(newLWS, oldLWS *LeaderWorkerSet) []jobframework.PodSpecUpdate {
+	oldLWT, newLWT := &oldLWS.Spec.LeaderWorkerTemplate, &newLWS.Spec.LeaderWorkerTemplate
+	updates := []jobframework.PodSpecUpdate{{New: &newLWT.WorkerTemplate.Spec, Old: &oldLWT.WorkerTemplate.Spec}}
+	if oldLWT.LeaderTemplate != nil && newLWT.LeaderTemplate != nil {
+		updates = append(updates, jobframework.PodSpecUpdate{New: &newLWT.LeaderTemplate.Spec, Old: &oldLWT.LeaderTemplate.Spec})
+	}
 	// `sameEffectiveRequestInputs` compares containers and Pod-level resources.
 	// To preserve behavior when `ValidateEffectiveRequestsOnPodTemplateUpdate` is off,
 	// we strip the Pod-level resources from templates.
-	onlyContainers := !features.Enabled(features.ValidateEffectiveRequestsOnPodTemplateUpdate)
-	var updates []jobframework.PodSpecUpdate
-	oldTemplates := podTemplates((*leaderworkersetv1.LeaderWorkerSet)(oldLWS))
-	for name, newTemplate := range podTemplates((*leaderworkersetv1.LeaderWorkerSet)(newLWS)) {
-		if oldTemplate, found := oldTemplates[name]; found {
-			newSpec, oldSpec := newTemplate.Spec, oldTemplate.Spec
-			if onlyContainers {
-				newSpec.Resources, oldSpec.Resources = nil, nil
-			}
-			updates = append(updates, jobframework.PodSpecUpdate{New: &newSpec, Old: &oldSpec})
+	if !features.Enabled(features.ValidateEffectiveRequestsOnPodTemplateUpdate) {
+		for i, update := range updates {
+			newSpec, oldSpec := *update.New, *update.Old
+			newSpec.Resources, oldSpec.Resources = nil, nil
+			updates[i] = jobframework.PodSpecUpdate{New: &newSpec, Old: &oldSpec}
 		}
 	}
 	return updates
