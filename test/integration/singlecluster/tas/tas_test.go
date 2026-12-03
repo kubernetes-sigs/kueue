@@ -6795,6 +6795,14 @@ var _ = ginkgo.Describe("Topology Aware Scheduling", func() {
 						cq := snapshot.ClusterQueue(kueue.ClusterQueueReference(clusterQueue.Name))
 						g.Expect(cq).NotTo(gomega.BeNil())
 						g.Expect(cq.Workloads).NotTo(gomega.HaveKey(workload.Key(old)))
+						flavor := cq.TASFlavors[kueue.ResourceFlavorReference(tasFlavor.Name)]
+						g.Expect(flavor).NotTo(gomega.BeNil())
+						capacity, err := flavor.SerializeFreeCapacityPerDomain()
+						g.Expect(err).NotTo(gomega.HaveOccurred())
+						g.Expect(capacity).To(gomega.MatchJSON(fmt.Sprintf(`{
+							%q: {"freeCapacity": {"cpu": "0", "memory": "5Gi", "pods": "9"}, "tasUsage": {"cpu": "0", "pods": "0"}},
+							%q: {"freeCapacity": {"cpu": "5", "memory": "5Gi", "pods": "10"}, "tasUsage": {"cpu": "4", "pods": "1"}}
+						}`, node, map[string]string{"x1": "x2", "x2": "x1"}[node])))
 					}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
 
 					incoming := makeWorkload("incoming", 3, "5")
@@ -6875,6 +6883,14 @@ var _ = ginkgo.Describe("Topology Aware Scheduling", func() {
 						behavioral.MustCreate(ctx, k8sClient, high)
 						behavioral.ExpectWorkloadsToBePreempted(ctx, k8sClient, low)
 						behavioral.FinishEvictionForWorkloads(ctx, k8sClient, low)
+						// Until now low's reservation covered the Pod, so the snapshot could not
+						// show the Pod's usage; high waiting for the Pod shows it.
+						gomega.Eventually(func(g gomega.Gomega) {
+							g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(high), high)).To(gomega.Succeed())
+							condition := apimeta.FindStatusCondition(high.Status.Conditions, kueue.WorkloadQuotaReserved)
+							g.Expect(condition).NotTo(gomega.BeNil())
+							g.Expect(condition.Message).To(gomega.ContainSubstring("bound Pods from released TAS reservations"))
+						}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
 						// The finalizer keeps the Pod bound after its deletion deadline, as a
 						// Pod whose process does not exit would be.
 						gomega.Expect(k8sClient.Delete(ctx, lowPod)).To(gomega.Succeed())
