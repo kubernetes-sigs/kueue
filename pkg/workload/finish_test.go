@@ -14,11 +14,10 @@ See the License for the specific language governing permissions and
 limitations under the License.
 */
 
-package finish
+package workload
 
 import (
 	"context"
-	"errors"
 	"testing"
 	"time"
 
@@ -35,8 +34,6 @@ import (
 	utiltesting "sigs.k8s.io/kueue/pkg/util/testing"
 	utiltestingapi "sigs.k8s.io/kueue/pkg/util/testing/v1beta2"
 )
-
-var errTest = errors.New("test error")
 
 func TestFinish(t *testing.T) {
 	const (

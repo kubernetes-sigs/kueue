@@ -147,10 +147,10 @@ func copyAndStripNode(node *corev1.Node) *corev1.Node {
 	}
 }
 
-func (t *nodesCache) getAllNodes() []*corev1.Node {
+func (t *nodesCache) getAllNodes() (all []*corev1.Node, ready sets.Set[string]) {
 	t.lock.RLock()
 	defer t.lock.RUnlock()
-	return slices.Collect(maps.Values(t.nodes))
+	return slices.Collect(maps.Values(t.nodes)), t.schedulableAndReadyNodes.Clone()
 }
 
 // strippedNodesEqual reports whether two stripped nodes carry semantically

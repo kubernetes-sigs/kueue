@@ -347,7 +347,8 @@ func TestSnapshotReuseAfterBalancedPlacement(t *testing.T) {
 	}
 
 	requests := treeTestBalancedRequests("workers")
-	evaluator := newNativeNodeEvaluator()
+	_, readyNodes := tasCache.nodesCache.getAllNodes()
+	evaluator := newNativeNodeEvaluator(readyNodes)
 	first := snapshot.FindTopologyAssignmentsForFlavor(ctx, requests, WithNodeFeasibilityEvaluator(evaluator))
 	if failure := first.Failure(); failure != nil {
 		t.Fatalf("first assignment failed: %s", failure.Reason)
@@ -388,6 +389,7 @@ func TestSnapshotsSharingTreeCanAssignConcurrently(t *testing.T) {
 		t.Fatal("expected snapshots to share the cached topology tree")
 	}
 
+	_, readyNodes := tasCache.nodesCache.getAllNodes()
 	start := make(chan struct{})
 	results := make(chan TASAssignmentsResult, len(snapshots))
 	for _, snapshot := range snapshots {
@@ -395,7 +397,7 @@ func TestSnapshotsSharingTreeCanAssignConcurrently(t *testing.T) {
 			<-start
 			var result TASAssignmentsResult
 			for range 20 {
-				result = snapshot.FindTopologyAssignmentsForFlavor(ctx, treeTestBalancedRequests("workers"), WithNodeFeasibilityEvaluator(newNativeNodeEvaluator()))
+				result = snapshot.FindTopologyAssignmentsForFlavor(ctx, treeTestBalancedRequests("workers"), WithNodeFeasibilityEvaluator(newNativeNodeEvaluator(readyNodes)))
 				if result.Failure() != nil {
 					break
 				}

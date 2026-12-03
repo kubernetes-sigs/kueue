@@ -93,7 +93,7 @@ func (w *RayJobWebhook) Default(ctx context.Context, obj *rayv1.RayJob) error {
 	if err := w.integrationManager.ApplyDefaultForSuspend(ctx, job, w.client, w.manageJobsWithoutQueueName, w.managedJobsNamespaceSelector); err != nil {
 		return err
 	}
-	if err := jobframework.ApplyDefaultForManagedBy(ctx, job, w.queues, w.cache, w.client, w.managedJobsNamespaceSelector, log); err != nil {
+	if err := jobframework.ApplyDefaultForManagedBy(ctx, job, w.cache, w.client, w.managedJobsNamespaceSelector, log); err != nil {
 		return err
 	}
 	return nil
@@ -192,7 +192,13 @@ func (w *RayJobWebhook) ValidateUpdate(ctx context.Context, oldObj, newObj *rayv
 	}
 	log := ctrl.LoggerFrom(ctx).WithName("rayjob-webhook")
 	log.V(5).Info("Validating update")
-	allErrors := jobframework.ValidateJobOnUpdate(oldJob, newJob, w.queues.DefaultLocalQueueExist, w.maxTimeoutOnWorkload)
+	// RayJob.Skip reports a job that selects an existing cluster. It stays
+	// unmanaged, so pass a nil limit and let the shared helper stay unaware of RayJob.
+	maxTimeoutOnWorkload := w.maxTimeoutOnWorkload
+	if newJob.Skip(ctx) {
+		maxTimeoutOnWorkload = nil
+	}
+	allErrors := jobframework.ValidateJobOnUpdate(oldJob, newJob, w.queues.DefaultLocalQueueExist, maxTimeoutOnWorkload)
 	validationErrs, err := w.validateCreate(ctx, newObj, nil)
 	if err != nil {
 		return nil, err

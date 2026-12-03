@@ -79,7 +79,7 @@ import (
 	utillogging "sigs.k8s.io/kueue/pkg/util/logging"
 	"sigs.k8s.io/kueue/pkg/util/roletracker"
 	utilwait "sigs.k8s.io/kueue/pkg/util/wait"
-	workloadfinish "sigs.k8s.io/kueue/pkg/workload/finish"
+	"sigs.k8s.io/kueue/pkg/workload"
 	"sigs.k8s.io/kueue/pkg/workloadslicing"
 )
 
@@ -466,7 +466,7 @@ func (rc *remoteClient) requeueWorkloadsForCluster(ctx context.Context) *time.Du
 		// A finished workload only needs its remote objects removed. The re-established
 		// watch replays an ADDED event for every remote object that still exists, which
 		// queues the workload, so the resync would only read the worker again for nothing.
-		if wl.DeletionTimestamp.IsZero() && workloadfinish.IsFinished(wl) {
+		if wl.DeletionTimestamp.IsZero() && workload.IsFinished(wl) {
 			continue
 		}
 		// Low priority, so that requeueing every workload of the worker does not delay
@@ -1387,12 +1387,10 @@ func (c *clustersReconciler) updateStatus(ctx context.Context, cluster *kueue.Mu
 		newCondition.Status = metav1.ConditionTrue
 	}
 
-	// if the condition is up-to-date
-	oldCondition := apimeta.FindStatusCondition(cluster.Status.Conditions, kueue.MultiKueueClusterActive)
-	if isConditionEqual(oldCondition, &newCondition) && oldCondition.ObservedGeneration == newCondition.ObservedGeneration {
-		return nil
-	}
-
+	// Do not skip the update when the cached condition already matches.
+	// The cache may be stale, and Update() filters status-only events, so a
+	// skipped write is never retried. A stale object fails with a conflict
+	// and the reconcile is requeued.
 	apimeta.SetStatusCondition(&cluster.Status.Conditions, newCondition)
 	return c.localClient.Status().Update(ctx, cluster)
 }

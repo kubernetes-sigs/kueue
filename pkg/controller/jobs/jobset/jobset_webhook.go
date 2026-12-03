@@ -93,7 +93,7 @@ func (w *JobSetWebhook) Default(ctx context.Context, obj *jobsetapi.JobSet) erro
 		return err
 	}
 
-	if err := jobframework.ApplyDefaultForManagedBy(ctx, jobSet, w.queues, w.cache, w.client, w.managedJobsNamespaceSelector, log); err != nil {
+	if err := jobframework.ApplyDefaultForManagedBy(ctx, jobSet, w.cache, w.client, w.managedJobsNamespaceSelector, log); err != nil {
 		return err
 	}
 

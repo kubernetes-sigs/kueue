@@ -37,15 +37,13 @@ import (
 func TestClusterQueueResourceMetricsReportUnlimitedAsInf(t *testing.T) {
 	defer kueuemetrics.InitMetricVectors(nil)
 
-	formatter := resources.NewResourceFormatter()
 	fr := resources.FlavorResource{Flavor: "default", Resource: corev1.ResourceMemory}
 	unlimited := resources.NewAmount(math.MaxInt64)
 	cq := &clusterQueue{
-		Name:              "unlimited-cq",
-		AdmittedUsage:     resources.FlavorResourceQuantities{fr: unlimited},
-		resourceFormatter: formatter,
-		customLabels:      kueuemetrics.NewCustomLabels(nil),
-		resourceNode:      NewResourceNode(),
+		Name:          "unlimited-cq",
+		AdmittedUsage: resources.FlavorResourceQuantities{fr: unlimited},
+		customLabels:  kueuemetrics.NewCustomLabels(nil),
+		resourceNode:  NewResourceNode(),
 	}
 	cq.resourceNode.Quotas[fr] = ResourceQuota{
 		Nominal:        unlimited,
@@ -135,15 +133,13 @@ func TestClusterQueueResourceMetricsReportZeroWeightBorrowingAsNaN(t *testing.T)
 func TestLocalQueueResourceMetricsReportUnlimitedAsInf(t *testing.T) {
 	defer kueuemetrics.InitMetricVectors(nil)
 
-	formatter := resources.NewResourceFormatter()
 	fr := resources.FlavorResource{Flavor: "default", Resource: corev1.ResourceMemory}
 	unlimited := resources.NewAmount(math.MaxInt64)
 	lq := &LocalQueue{
-		key:               queue.NewLocalQueueReference("namespace", "unlimited-lq"),
-		reservedUsage:     resources.FlavorResourceQuantities{fr: unlimited},
-		admittedUsage:     resources.FlavorResourceQuantities{fr: unlimited},
-		customLabels:      kueuemetrics.NewCustomLabels(nil),
-		resourceFormatter: formatter,
+		key:           queue.NewLocalQueueReference("namespace", "unlimited-lq"),
+		reservedUsage: resources.FlavorResourceQuantities{fr: unlimited},
+		admittedUsage: resources.FlavorResourceQuantities{fr: unlimited},
+		customLabels:  kueuemetrics.NewCustomLabels(nil),
 	}
 
 	lq.reportResourceMetrics(map[resources.FlavorResource]ResourceQuota{fr: {}}, nil)

@@ -58,8 +58,6 @@ import (
 	utiltasranks "sigs.k8s.io/kueue/pkg/util/tas/ranks"
 	"sigs.k8s.io/kueue/pkg/workload"
 	"sigs.k8s.io/kueue/pkg/workload/concurrentadmission"
-	workloadevict "sigs.k8s.io/kueue/pkg/workload/evict"
-	workloadfinish "sigs.k8s.io/kueue/pkg/workload/finish"
 	workloadpatching "sigs.k8s.io/kueue/pkg/workload/patching"
 	"sigs.k8s.io/kueue/pkg/workloadslicing"
 )
@@ -200,7 +198,7 @@ func (r *topologyUngater) Reconcile(ctx context.Context, req reconcile.Request) 
 	if err != nil || wl == nil {
 		return reconcile.Result{}, err
 	}
-	if workloadfinish.IsFinished(wl) || workloadevict.IsEvicted(wl) || !shouldReconcileWorkload(wl) {
+	if workload.IsFinished(wl) || workload.IsEvicted(wl) || !shouldReconcileWorkload(wl) {
 		return reconcile.Result{}, nil
 	}
 	workloadSliceName := workloadslicing.SliceName(wl)

@@ -63,8 +63,6 @@ import (
 	utiltaints "sigs.k8s.io/kueue/pkg/util/taints"
 	utiltas "sigs.k8s.io/kueue/pkg/util/tas"
 	"sigs.k8s.io/kueue/pkg/workload"
-	workloadevict "sigs.k8s.io/kueue/pkg/workload/evict"
-	workloadfinish "sigs.k8s.io/kueue/pkg/workload/finish"
 	workloadpatching "sigs.k8s.io/kueue/pkg/workload/patching"
 	"sigs.k8s.io/kueue/pkg/workloadslicing"
 )
@@ -347,7 +345,7 @@ func (r *nodeReconciler) getWorkloadsFromPodsOnNode(
 			log.V(4).Info("Failed to get workload", "nodeHostname", nodeName, "workload", klog.KRef(wlKey.Namespace, wlKey.Name), "error", err)
 			continue
 		}
-		if !workloadfinish.IsFinished(&wl) && !workloadevict.IsEvicted(&wl) {
+		if !workload.IsFinished(&wl) && !workload.IsEvicted(&wl) {
 			latePodWorkloads.Insert(wlKey)
 		}
 	}
@@ -390,14 +388,12 @@ func (r *nodeReconciler) getWorkloadStatus(
 	switch {
 	case !hasTASAssignment:
 		// If a pod arrives late (via nodeSelector) and its node is no longer part
-		// of the topology assignment, we must always check pods
-		// to catch and fail the stray pod.
-		return r.checkPodsOnNode(ctx, node.Name, wl, false, hasTASAssignment, nodeSelectorAssignedPods)
+		// of the topology assignment, catch and fail the stray pod.
+		return workloadHealthCheck{status: workloadHealthy, podsToTerminate: getPodsToTerminate(nodeSelectorAssignedPods)}, nil
 	case !ready:
 		if !features.Enabled(features.TASReplaceNodeOnPodTermination) {
 			return workloadHealthCheck{status: workloadUnhealthy}, nil
 		}
-		return r.checkPodsOnNode(ctx, node.Name, wl, false, hasTASAssignment, nodeSelectorAssignedPods)
 	case !features.Enabled(features.TASReplaceNodeOnNodeTaints):
 		return workloadHealthCheck{status: workloadHealthy}, nil
 	case !hasSchedulingTaints(node.Spec.Taints):
@@ -408,18 +404,16 @@ func (r *nodeReconciler) getWorkloadStatus(
 			return workloadHealthCheck{status: workloadHealthUnknown}, err
 		}
 		untolerated, temporarilyTolerated := classifyTaints(ctx, node.Spec.Taints, podSets)
-
-		if len(untolerated) > 0 {
-			if !features.Enabled(features.TASReplaceNodeOnPodTermination) {
-				return workloadHealthCheck{status: workloadUnhealthy}, nil
-			}
-			return r.checkPodsOnNode(ctx, node.Name, wl, true, hasTASAssignment, nodeSelectorAssignedPods)
+		if len(untolerated) > 0 && !features.Enabled(features.TASReplaceNodeOnPodTermination) {
+			return workloadHealthCheck{status: workloadUnhealthy}, nil
 		}
-		if len(temporarilyTolerated) > 0 {
-			return r.checkPodsOnNode(ctx, node.Name, wl, false, hasTASAssignment, nodeSelectorAssignedPods)
+		if len(untolerated) == 0 && len(temporarilyTolerated) == 0 {
+			return workloadHealthCheck{status: workloadHealthy}, nil
 		}
-		return workloadHealthCheck{status: workloadHealthy}, nil
 	}
+	// The node is NotReady or has taints the workload does not tolerate permanently,
+	// so its health depends on whether its pods on the node are still progressing.
+	return r.checkPodsOnNode(ctx, node.Name, wl, nodeSelectorAssignedPods)
 }
 
 func hasSchedulingTaints(taints []corev1.Taint) bool {
@@ -469,30 +463,23 @@ func (r *nodeReconciler) podSetsWithEffectiveTolerationsOnNode(ctx context.Conte
 	return result, nil
 }
 
+// checkPodsOnNode reports the workload as healthy while any of its pods bound
+// to the node is still progressing, and as unhealthy otherwise.
 func (r *nodeReconciler) checkPodsOnNode(
 	ctx context.Context,
 	nodeName string,
 	wl *kueue.Workload,
-	hasUntoleratedTaints bool,
-	hasTASAssignment bool,
 	nodeSelectorAssignedPods []*corev1.Pod,
 ) (workloadHealthCheck, error) {
-	podsToTerminate, hasProgressingPods, err := r.getPodsToTerminate(ctx, wl, nodeName, nodeSelectorAssignedPods)
+	hasProgressingPods, err := r.hasProgressingPods(ctx, wl, nodeName)
 	if err != nil {
-		return workloadHealthCheck{status: workloadHealthUnknown}, fmt.Errorf("failed to get pods to terminate for node %s: %w", nodeName, err)
+		return workloadHealthCheck{status: workloadHealthUnknown}, fmt.Errorf("failed to list scheduled pods on node %s: %w", nodeName, err)
 	}
-
-	if !hasTASAssignment {
-		// This node is not part of the workload's topology assignment. If pods are assigned
-		// here (e.g., late pods with old node selectors), they are stray and must be terminated.
-		return workloadHealthCheck{status: workloadHealthy, podsToTerminate: podsToTerminate}, nil
+	status := workloadUnhealthy
+	if hasProgressingPods {
+		status = workloadHealthy
 	}
-
-	if hasProgressingPods && (!hasUntoleratedTaints || features.Enabled(features.TASReplaceNodeOnPodTermination)) {
-		return workloadHealthCheck{status: workloadHealthy, podsToTerminate: podsToTerminate}, nil
-	}
-
-	return workloadHealthCheck{status: workloadUnhealthy, podsToTerminate: podsToTerminate}, nil
+	return workloadHealthCheck{status: status, podsToTerminate: getPodsToTerminate(nodeSelectorAssignedPods)}, nil
 }
 
 // evictWorkloadIfNeeded idempotently evicts the workload when the node has failed.
@@ -500,7 +487,7 @@ func (r *nodeReconciler) checkPodsOnNode(
 //
 // TASReplaceMultipleFailedNodes allows up to eight unhealthy nodes to wait for replacement.
 func (r *nodeReconciler) evictWorkloadIfNeeded(ctx context.Context, log logr.Logger, wl *kueue.Workload, nodeName string) (bool, error) {
-	if workload.HasUnhealthyNodes(wl) && !workload.HasUnhealthyNode(wl, nodeName) && !workloadevict.IsEvicted(wl) {
+	if workload.HasUnhealthyNodes(wl) && !workload.HasUnhealthyNode(wl, nodeName) && !workload.IsEvicted(wl) {
 		if features.Enabled(features.TASReplaceMultipleFailedNodes) && len(wl.Status.UnhealthyNodes) < maxUnhealthyNodes {
 			if logV := log.V(3); logV.Enabled() {
 				logV.Info("Skipping eviction; replacing failed nodes in place (within eviction threshold)",
@@ -512,7 +499,7 @@ func (r *nodeReconciler) evictWorkloadIfNeeded(ctx context.Context, log logr.Log
 		allUnhealthyNodeNames := append(unhealthyNodeNames, nodeName)
 		unhealthyNodesList := strings.Join(allUnhealthyNodeNames, ", ")
 		evictionMsg := fmt.Sprintf(nodeMultipleFailuresEvictionMessageFormat, unhealthyNodesList)
-		if evictionErr := workloadevict.Evict(
+		if evictionErr := workload.Evict(
 			ctx, r.client, r.recorder, wl,
 			kueue.WorkloadEvictedDueToNodeFailures, evictionMsg, "",
 			r.clock, r.cache.RecordLocalQueueMetricsForWorkload, r.roleTracker, r.customLabels,
@@ -523,6 +510,11 @@ func (r *nodeReconciler) evictWorkloadIfNeeded(ctx context.Context, log logr.Log
 				"unhealthyNodes", allUnhealthyNodeNames)
 		}
 		log.V(3).Info("Evicted workload due to multiple node failures", "unhealthyNodes", allUnhealthyNodeNames)
+		// Evict writes the condition but reports nothing for a workload without a quota reservation.
+		if wl.Status.Admission != nil {
+			cqName := wl.Status.Admission.ClusterQueue
+			metrics.ReportTASNodeReplacement(cqName, metrics.TASNodeReplacementResultMultipleNodeFailures, r.customLabels.CQGet(cqName), r.roleTracker)
+		}
 		return true, nil
 	}
 	return false, nil
@@ -555,7 +547,7 @@ func (r *nodeReconciler) handleUnhealthyNode(ctx context.Context, nodeName strin
 			workloadProcessingErrors = append(workloadProcessingErrors, err)
 			continue
 		}
-		if evictedNow || workloadevict.IsEvicted(&wl) {
+		if evictedNow || workload.IsEvicted(&wl) {
 			evictedWorkloads.Insert(wlKey)
 			continue
 		}
@@ -713,22 +705,15 @@ func (r *nodeReconciler) addUnhealthyNode(ctx context.Context, wl *kueue.Workloa
 	return nil
 }
 
-// getPodsToTerminate returns a list of pending pods that are assigned to the node by topology (but not yet scheduled),
-// and a boolean indicating if there is at least one pod to retain (e.g. any scheduled pod).
-func (r *nodeReconciler) getPodsToTerminate(ctx context.Context, wl *kueue.Workload, nodeName string, nodeSelectorAssignedPods []*corev1.Pod) ([]*corev1.Pod, bool, error) {
-	hasProgressingPods, err := r.hasProgressingPods(ctx, wl, nodeName)
-	if err != nil {
-		return nil, false, fmt.Errorf("list scheduled pods: %w", err)
-	}
-
+// getPodsToTerminate returns the pending pods that are assigned to the node by topology but not yet scheduled.
+func getPodsToTerminate(nodeSelectorAssignedPods []*corev1.Pod) []*corev1.Pod {
 	var podsToTerminate []*corev1.Pod
 	for _, pod := range nodeSelectorAssignedPods {
 		if len(pod.Spec.NodeName) == 0 && pod.Status.Phase == corev1.PodPending && !utilpod.HasGate(pod, kueue.TopologySchedulingGate) {
 			podsToTerminate = append(podsToTerminate, pod)
 		}
 	}
-
-	return podsToTerminate, hasProgressingPods, nil
+	return podsToTerminate
 }
 
 func (r *nodeReconciler) hasProgressingPods(ctx context.Context, wl *kueue.Workload, nodeName string) (bool, error) {
