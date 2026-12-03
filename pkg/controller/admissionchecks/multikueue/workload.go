@@ -147,6 +147,12 @@ func WithClock(_ testing.TB, c clock.Clock) Option {
 	}
 }
 
+// mayHaveUnreadRemotes reports whether some worker cluster could not be read,
+// so remote objects of the workload may still exist there.
+func (g *wlGroup) mayHaveUnreadRemotes() bool {
+	return len(g.unavailableClusters) > 0
+}
+
 // IsFinished returns true if the local workload is finished.
 func (g *wlGroup) IsFinished() bool {
 	return workload.IsFinished(g.local)
@@ -760,16 +766,17 @@ func (w *wlReconciler) reconcileGroup(ctx context.Context, group *wlGroup) (reco
 		return w.reconcileAdmittingRemote(ctx, log, group, acs, admittingRemote)
 	}
 
-	// 6c. No remote is admitted, so any status copied from an earlier remote is stale.
-	// Reset it here too: if quota is reserved again before a reconcile sees the
-	// workload without one, step 2 never runs. A failed reset does not block the
-	// nomination; its error is returned so that the reconcile is retried.
-	// The workload still holds quota here. Its remote job may still run on an
-	// unreachable worker, and eviction cleared status.clusterName, so wait until
-	// every worker is reachable: the copied status keeps the quota until then.
+	// 6c. No reachable remote is admitted. A remote on an unreachable worker may
+	// still be admitted and running: eviction cleared status.clusterName, so the
+	// reconciler cannot tell which worker ran it. Reset the status copied from an
+	// earlier remote only when every worker is reachable; until then the copied
+	// status keeps the quota of an evicted Job. Reset here too, not only in step 2:
+	// if quota is reserved again before a reconcile sees the workload without one,
+	// step 2 never runs. A failed reset does not block the nomination; its error is
+	// returned so that the reconcile is retried.
 	var resetErr error
 	var retryResetAfter time.Duration
-	if len(group.unavailableClusters) > 0 {
+	if group.mayHaveUnreadRemotes() {
 		log.V(3).Info("Deferring the reset of the local job status, some clusters are unavailable", "unavailableClusters", group.unavailableClusters, "retryAfter", w.workerLostTimeout)
 		retryResetAfter = w.workerLostTimeout
 	} else if err := w.resetLocalStatus(ctx, group); err != nil {
@@ -822,7 +829,7 @@ func (w *wlReconciler) deleteRemoteWorkloads(ctx context.Context, log klog.Logge
 			errs = append(errs, fmt.Errorf("resetting local job status: %w", err))
 		}
 	}
-	if len(group.unavailableClusters) > 0 {
+	if group.mayHaveUnreadRemotes() {
 		log.V(3).Info("Retrying remote workload cleanup, some clusters are unavailable", "unavailableClusters", group.unavailableClusters, "retryAfter", w.workerLostTimeout)
 		return reconcile.Result{RequeueAfter: w.workerLostTimeout}, errors.Join(errs...)
 	}
