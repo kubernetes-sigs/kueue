@@ -486,6 +486,39 @@ class CoordinatorFlowTests(unittest.TestCase):
             body=make_ready_body(patch=True),
             published_tags=["v0.21.0", "v0.20.7"],  # v0.20.8 is NOT latest -> skip step 10
         )
+        # Hold /create-draft-release in progress while promote_pull.sh & /wait-for-prod-images run,
+        # so a serial implementation that waits for 8.1 before 8.2.1 would stall/fail.
+        draft_state = {"in_progress": False, "completed": False}
+        orig_post = gh.post_comment
+
+        def post_with_async_draft(issue_number: int, comment: str) -> None:
+            if comment == "/create-draft-release":
+                gh.comments.append(comment)
+                gh.events.append(f"comment:{comment}")
+                gh.run_counter += 1
+                draft_state["in_progress"] = True
+                gh.body = append_log_entry(
+                    gh.body,
+                    "Create draft release",
+                    "🔄 Building draft release...",
+                    run_id=str(gh.run_counter),
+                )
+                return
+            orig_post(issue_number, comment)
+
+        gh.post_comment = post_with_async_draft  # type: ignore[method-assign]
+
+        def advance_async_draft(_sec: float) -> None:
+            if draft_state["in_progress"] and not draft_state["completed"] and "/wait-for-prod-images" in gh.comments:
+                draft_state["completed"] = True
+                gh.events.append("done:/create-draft-release")
+                gh.body = append_log_entry(
+                    gh.body,
+                    "Create draft release",
+                    "✅ Draft release ready.",
+                    run_id=str(gh.run_counter + 100),
+                )
+                gh.body = mark_step_done(gh.body, "create-draft-release")
 
         def fake_local(cmd: list[str], env: dict[str, str]) -> int:
             gh.events.append(f"local:{' '.join(cmd)}")
@@ -493,6 +526,9 @@ class CoordinatorFlowTests(unittest.TestCase):
                 gh.body = gh.body.replace("<!-- PREPARE_PULL_RELEASE -->", "#19201")
                 gh.body = mark_step_done(gh.body, "prepare-pull-release")
             elif "promote_pull.sh" in cmd[0]:
+                # Draft creation must still be pending when promotion starts.
+                self.assertTrue(draft_state["in_progress"])
+                self.assertFalse(draft_state["completed"])
                 gh.body = gh.body.replace("<!-- K8S_IO_PULL -->", "kubernetes/k8s.io#9001")
                 gh.body = mark_step_done(gh.body, "promote-pull")
             elif "--target" in cmd and "main" in cmd:
@@ -506,19 +542,22 @@ class CoordinatorFlowTests(unittest.TestCase):
             repo_root=REPO_ROOT,
             poll_interval=0,
             input_fn=lambda _prompt: "",  # press Enter for all prompts
-            sleep_fn=lambda _s: None,
+            sleep_fn=advance_async_draft,
             run_local_fn=fake_local,
         )
         coord.run()
 
-        # Verify /create-draft-release is triggered BEFORE promote_pull.sh runs (parallelism).
+        # Verify /create-draft-release starts before promote_pull.sh, stays pending during promotion,
+        # and /publish-release waits for BOTH /wait-for-prod-images and /create-draft-release.
         draft_idx = gh.events.index("comment:/create-draft-release")
         promote_idx = gh.events.index("local:./hack/releasing/promote_pull.sh v0.20.8")
         wait_prod_idx = gh.events.index("comment:/wait-for-prod-images")
+        draft_done_idx = gh.events.index("done:/create-draft-release")
         publish_idx = gh.events.index("comment:/publish-release")
         self.assertLess(draft_idx, promote_idx)
         self.assertLess(promote_idx, wait_prod_idx)
-        self.assertLess(wait_prod_idx, publish_idx)
+        self.assertLess(wait_prod_idx, draft_done_idx)
+        self.assertLess(draft_done_idx, publish_idx)
 
         # Verify non-latest patch skipped krew and major/minor steps.
         self.assertNotIn("/update-krew-index", gh.comments)
@@ -1532,7 +1571,8 @@ class CoordinatorFlowTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, r"Step \[1\] has invalid step-meta JSON"):
             rc.build_release_graph(bad_json, rc.parse_version("v0.20.8"))
 
-    def test_run_fails_when_issue_body_graph_is_invalid(self) -> None:
+    def test_run_fails_when_issue_body_inconsistent_with_template(self) -> None:
+        # 1. Broken/missing steps in issue body -> inconsistent with template.
         broken_body = (
             '- [x] **[1]** A <!-- step-meta:{"kind":"prereq"} -->\n'
             '- [ ] **[3]** Gap without step 2 <!-- step-meta:{"kind":"prereq"} -->\n'
@@ -1543,8 +1583,96 @@ class CoordinatorFlowTests(unittest.TestCase):
             gh=gh,
             repo_root=REPO_ROOT,
         )
-        with self.assertRaisesRegex(ValueError, "non-contiguous numbering"):
+        with self.assertRaisesRegex(ValueError, "Issue body inconsistent with Release template"):
             coord.run()
+
+        # 2. Tampered local_script command in issue body -> inconsistent with template.
+        tampered = make_ready_body(patch=True).replace(
+            '"./hack/releasing/prepare_pull.sh"',
+            '"./evil.sh"',
+            1,
+        )
+        gh_tampered = FakeGitHubClient(body=tampered)
+        coord_tampered = rc.ReleaseCoordinator(
+            version=rc.parse_version("v0.20.8"),
+            gh=gh_tampered,
+            repo_root=REPO_ROOT,
+        )
+        with self.assertRaisesRegex(ValueError, "Issue body inconsistent with Release template"):
+            coord_tampered.run()
+
+    def test_mock_api_url_does_not_inherit_env_token(self) -> None:
+        with mock.patch.dict(os.environ, {"GITHUB_TOKEN": "ghp_live_secret", "GH_TOKEN": "ghp_other"}, clear=True):
+            mock_client = rc.GitHubClient(repo="kubernetes-sigs/kueue", api_url="http://127.0.0.1:8787")
+            self.assertIsNone(mock_client.token)
+            explicit_client = rc.GitHubClient(
+                repo="kubernetes-sigs/kueue", api_url="http://127.0.0.1:8787", token="test-tok"
+            )
+            self.assertEqual(explicit_client.token, "test-tok")
+            prod_client = rc.GitHubClient(repo="kubernetes-sigs/kueue")
+            self.assertEqual(prod_client.token, "ghp_live_secret")
+
+    def test_resume_issue_closure_after_unpin_already_completed(self) -> None:
+        v = rc.parse_version("v0.20.8")
+        body = make_ready_body(patch=True)
+        body = mark_step_done(body, "unpin-release-issue")
+        gh = FakeGitHubClient(body=body)
+        graph = rc.build_release_graph(body, v)
+        coord = rc.ReleaseCoordinator(
+            version=v,
+            gh=gh,
+            repo_root=REPO_ROOT,
+            graph=graph,
+            input_fn=lambda _p: "",  # press Enter to close issue
+        )
+        coord.release_issue = rc.parse_release_issue(body, graph, number=gh.issue_number)
+        coord._execute_step("15", graph["15"])
+        self.assertNotIn("/unpin-release-issue", gh.comments)
+        self.assertTrue(gh.closed)
+
+    def test_retry_pr_does_not_switch_back_to_rejected_issue_pr(self) -> None:
+        v = rc.parse_version("v0.20.8")
+        body = make_ready_body(patch=True).replace("<!-- PREPARE_PULL_RELEASE -->", "#19601")
+        gh = FakeGitHubClient(body=body)
+        gh.pr_states[("kubernetes-sigs/kueue", 19601)] = ["CLOSED"]
+        gh.pr_states[("kubernetes-sigs/kueue", 19602)] = ["CLOSED"]
+        gh.pr_states[("kubernetes-sigs/kueue", 19603)] = ["MERGED"]
+        graph = rc.build_release_graph(body, v)
+        step_5_2 = graph["5.2"]
+
+        # Issue has closed #19601 -> user enters closed #19602 -> on retry, must NOT switch back to #19601!
+        answers = iter(["r", "#19602", "r", "#19603"])
+        coord = rc.ReleaseCoordinator(
+            version=v,
+            gh=gh,
+            repo_root=REPO_ROOT,
+            graph=graph,
+            input_fn=lambda _p: next(answers),
+            sleep_fn=lambda _: None,
+        )
+        coord.release_issue = rc.parse_release_issue(body, graph, number=gh.issue_number)
+        coord._execute_step("5.2", step_5_2)
+        coord._wait_for_pending_steps(step_ids=("5.2",))
+
+    def test_build_release_graph_rejects_unnumbered_items_and_bad_meta_types(self) -> None:
+        unnumbered = (
+            '- [x] **[1]** First <!-- step-meta:{"kind":"prereq"} -->\n'
+            "- [ ] Unnumbered task\n"
+        )
+        with self.assertRaisesRegex(ValueError, "missing numeric"):
+            rc.build_release_graph(unnumbered, rc.parse_version("v0.20.8"))
+
+        null_reqs = (
+            '- [x] **[1]** First <!-- step-meta:{"kind":"prereq","required_steps":null} -->\n'
+        )
+        with self.assertRaisesRegex(ValueError, "required_steps"):
+            rc.build_release_graph(null_reqs, rc.parse_version("v0.20.8"))
+
+        bad_cmd = (
+            '- [x] **[1]** First <!-- step-meta:{"kind":"local_script","command":["echo",123]} -->\n'
+        )
+        with self.assertRaisesRegex(ValueError, "command"):
+            rc.build_release_graph(bad_cmd, rc.parse_version("v0.20.8"))
 
 
 if __name__ == "__main__":

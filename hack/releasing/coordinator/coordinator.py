@@ -93,12 +93,14 @@ from release_graph import (
     REPO_ROOT,
     STEP_ID_RE,
     STEP_MARKER_RE,
+    TEMPLATE_PATH,
     ReleaseGraph,
     Version,
     build_release_graph,
     checklist_section,
     parse_version,
     step_key,
+    verify_issue_matches_template,
 )
 from step import (
     PR_REF_RE,
@@ -389,12 +391,12 @@ class GitHubClient:
         self.token = token if token is not None else self._resolve_token()
 
     def _resolve_token(self) -> Optional[str]:
+        if self.api_url != DEFAULT_API_URL:
+            return None
         for env_var in ("GITHUB_TOKEN", "GH_TOKEN"):
             val = os.environ.get(env_var, "").strip()
             if val:
                 return val
-        if self.api_url != DEFAULT_API_URL:
-            return None
         try:
             proc = subprocess.run(
                 ["gh", "auth", "token"],
@@ -585,7 +587,11 @@ class ReleaseCoordinator:
 
         body = self.gh.get_issue_body(self.release_issue.number)
         if not self.graph:
-            self.graph = build_release_graph(body, version=self.version)
+            template_graph = build_release_graph(
+                TEMPLATE_PATH.read_text(encoding="utf-8"), version=self.version
+            )
+            verify_issue_matches_template(body, template_graph, self.version)
+            self.graph = template_graph
         self.release_issue = parse_release_issue(
             body,
             self.graph,
@@ -625,15 +631,12 @@ class ReleaseCoordinator:
         if step.required_steps:
             self._wait_for_pending_steps(step_ids=step.required_steps, before_step_id=step_id)
 
-        if self._should_skip_step(step_id, step):
-            return
-
-        if step.optional and not self._confirm_optional_step(step_id, step):
-            return
-
-        handle = step.execute(self, step_id)
-        if handle is not None:
-            self._pending_steps[step_id] = handle
+        if not self._should_skip_step(step_id, step):
+            if step.optional and not self._confirm_optional_step(step_id, step):
+                return
+            handle = step.execute(self, step_id)
+            if handle is not None:
+                self._pending_steps[step_id] = handle
 
         if step.close_issue_after:
             self._wait_for_pending_steps()
@@ -671,12 +674,12 @@ class ReleaseCoordinator:
 
         while still_waiting:
             self.sleep_fn(self.poll_interval)
-            state = self.sync_release_issue()
+            self.sync_release_issue()
 
             remaining: list[PendingStepHandle] = []
             changed = False
             for handle in still_waiting:
-                next_handle, handle_changed = self._poll_pending_step(handle, state)
+                next_handle, handle_changed = self._poll_pending_step(handle, self.release_issue)
                 changed = changed or handle_changed
                 if next_handle is not None:
                     remaining.append(next_handle)

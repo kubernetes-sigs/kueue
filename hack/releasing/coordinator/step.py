@@ -375,8 +375,12 @@ class LocalScriptStep(Step):
     """Local script step run interactively on the operator's machine."""
 
     def validate_kind(self, step_id: str) -> list[str]:
-        if not isinstance(self.command, tuple) or not self.command:
-            return [f"Local script step [{step_id}] must define a non-empty command list."]
+        if (
+            not isinstance(self.command, tuple)
+            or not self.command
+            or not all(isinstance(part, str) for part in self.command)
+        ):
+            return [f"Local script step [{step_id}] must define a non-empty string command list."]
         return []
 
     def _confirm_run(
@@ -488,7 +492,11 @@ class WaitPrStep(Step):
             return None
         refreshed_pr = state.pr_ref(sid)
         last_issue_pr = refreshed_pr
-        if refreshed_pr is not None and refreshed_pr != handle.pr:
+        if (
+            refreshed_pr is not None
+            and refreshed_pr != handle.pr
+            and refreshed_pr != handle.last_issue_pr
+        ):
             print(f"ℹ️ Step [{sid}]: Switching to PR {refreshed_pr.display} from issue body.")
             pr = refreshed_pr
         else:

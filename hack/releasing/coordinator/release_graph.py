@@ -100,6 +100,48 @@ def step_key(step_id: str) -> tuple[int, ...]:
     return tuple(int(part) for part in step_id.split("."))
 
 
+def _require_str_tuple(
+    meta: dict[str, object],
+    field_name: str,
+    step_id: str,
+    default: tuple[str, ...],
+) -> tuple[str, ...]:
+    if field_name not in meta:
+        return default
+    raw = meta[field_name]
+    if not isinstance(raw, list) or not all(isinstance(item, str) for item in raw):
+        raise ValueError(f"Step [{step_id}] field {field_name!r} must be a list of strings.")
+    return tuple(raw)
+
+
+def _require_optional_str(
+    meta: dict[str, object],
+    field_name: str,
+    step_id: str,
+    default: Optional[str] = None,
+) -> Optional[str]:
+    if field_name not in meta or meta[field_name] is None:
+        return default
+    val = meta[field_name]
+    if not isinstance(val, str):
+        raise ValueError(f"Step [{step_id}] field {field_name!r} must be a string.")
+    return val
+
+
+def _require_bool(
+    meta: dict[str, object],
+    field_name: str,
+    step_id: str,
+    default: bool,
+) -> bool:
+    if field_name not in meta:
+        return default
+    val = meta[field_name]
+    if not isinstance(val, bool):
+        raise ValueError(f"Step [{step_id}] field {field_name!r} must be a boolean.")
+    return val
+
+
 def build_release_graph(
     template_text: str,
     version: Optional[Version] = None,
@@ -122,13 +164,12 @@ def build_release_graph(
             continue
         text = line_match.group(2)
         id_match = STEP_ID_RE.match(text)
-        if id_match:
-            template_step_ids.add(id_match.group(1))
+        if not id_match:
+            raise ValueError(f"Checklist item is missing numeric **[N]** prefix: {line!r}")
+        template_step_ids.add(id_match.group(1))
         meta_match = STEP_META_RE.search(text)
         if not meta_match:
             continue
-        if not id_match:
-            raise ValueError(f"Step with step-meta is missing numeric **[N]** prefix: {line!r}")
 
         step_id = id_match.group(1)
         path = step_key(step_id)
@@ -153,11 +194,16 @@ def build_release_graph(
             raise ValueError(f"Step [{step_id}] has invalid step-meta JSON: {err}") from err
         if not isinstance(meta, dict):
             raise ValueError(f"Step [{step_id}] step-meta must be a JSON object.")
-        kind = meta.get("kind", "")
+        kind = _require_optional_str(meta, "kind", step_id, "") or ""
         raw_cmd = meta.get("command")
-        command: Optional[Union[str, tuple[str, ...]]] = (
-            tuple(raw_cmd) if isinstance(raw_cmd, list) else raw_cmd
-        )
+        if isinstance(raw_cmd, list):
+            if not all(isinstance(part, str) for part in raw_cmd):
+                raise ValueError(f"Step [{step_id}] field 'command' list must contain only strings.")
+            command: Optional[Union[str, tuple[str, ...]]] = tuple(raw_cmd)
+        elif raw_cmd is None or isinstance(raw_cmd, str):
+            command = raw_cmd
+        else:
+            raise ValueError(f"Step [{step_id}] field 'command' must be a string or list of strings.")
 
         marker_match = STEP_MARKER_RE.search(text)
         example_match = EXAMPLE_HINT_RE.search(text)
@@ -167,22 +213,26 @@ def build_release_graph(
         raw_steps[step_id] = step_cls(
             id=step_id,
             kind=kind,
-            description=meta.get("description") or cleaned_text,
-            marker=meta.get("marker") or (marker_match.group(1) if marker_match else None),
+            description=_require_optional_str(meta, "description", step_id) or cleaned_text,
+            marker=_require_optional_str(meta, "marker", step_id)
+            or (marker_match.group(1) if marker_match else None),
             command=command,
-            pr_example_hint=meta.get("pr_example_hint") or (example_match.group(1) if example_match else None),
-            pr_default_repo=meta.get("pr_default_repo"),
-            text_hints=tuple(meta.get("text_hints", ())),
-            wait_for_user_confirm=meta.get("wait_for_user_confirm", kind in ("local_script", "manual")),
-            confirm_message=meta.get("confirm_message"),
-            applies_to=meta.get("applies_to", "all"),
-            optional=bool(meta.get("optional", False)),
-            only_if_latest=bool(meta.get("only_if_latest", False)),
-            required_steps=tuple(meta.get("required_steps", ())),
-            close_issue_after=bool(meta.get("close_issue_after", False)),
-            success_markers=tuple(meta.get("success_markers", ("✅",))),
-            failure_markers=tuple(meta.get("failure_markers", ("❌",))),
-            in_progress_markers=tuple(meta.get("in_progress_markers", ("🔄",))),
+            pr_example_hint=_require_optional_str(meta, "pr_example_hint", step_id)
+            or (example_match.group(1) if example_match else None),
+            pr_default_repo=_require_optional_str(meta, "pr_default_repo", step_id),
+            text_hints=_require_str_tuple(meta, "text_hints", step_id, ()),
+            wait_for_user_confirm=_require_bool(
+                meta, "wait_for_user_confirm", step_id, kind in ("local_script", "manual")
+            ),
+            confirm_message=_require_optional_str(meta, "confirm_message", step_id),
+            applies_to=_require_optional_str(meta, "applies_to", step_id, "all") or "all",
+            optional=_require_bool(meta, "optional", step_id, False),
+            only_if_latest=_require_bool(meta, "only_if_latest", step_id, False),
+            required_steps=_require_str_tuple(meta, "required_steps", step_id, ()),
+            close_issue_after=_require_bool(meta, "close_issue_after", step_id, False),
+            success_markers=_require_str_tuple(meta, "success_markers", step_id, ("✅",)),
+            failure_markers=_require_str_tuple(meta, "failure_markers", step_id, ("❌",)),
+            in_progress_markers=_require_str_tuple(meta, "in_progress_markers", step_id, ("🔄",)),
         )
 
     release_graph = ReleaseGraph(
@@ -204,6 +254,23 @@ def build_release_graph(
             continue
         effective[sid] = replace(step, required_steps=resolved_reqs[sid])
     return effective
+
+
+def verify_issue_matches_template(
+    issue_body: str,
+    template_graph: ReleaseGraph,
+    version: Version,
+) -> None:
+    """Verify the release issue checklist matches the checked-in release template."""
+    try:
+        issue_graph = build_release_graph(issue_body, version=version)
+    except ValueError as err:
+        raise ValueError("Issue body inconsistent with Release template") from err
+
+    norm_issue = {sid: replace(step, pr_example_hint=None) for sid, step in issue_graph.items()}
+    norm_template = {sid: replace(step, pr_example_hint=None) for sid, step in template_graph.items()}
+    if list(norm_issue.keys()) != list(norm_template.keys()) or norm_issue != norm_template:
+        raise ValueError("Issue body inconsistent with Release template")
 
 
 class ReleaseGraph(dict[str, Step]):
