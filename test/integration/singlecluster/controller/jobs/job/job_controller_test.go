@@ -5009,6 +5009,7 @@ var _ = ginkgo.Describe("Job controller with TopologyAwareScheduling", func() {
 	})
 
 	ginkgo.It("should adopt a prebuilt workload omitting podIndexLabel when TASWithStrictPrebuiltWorkloadEquivalence is disabled", func() {
+		features.SetFeatureGateDuringTest(ginkgo.GinkgoTB(), features.TASWithStrictPrebuiltWorkloadEquivalence, false)
 		container := corev1.Container{
 			Name:  "c",
 			Image: "pause",

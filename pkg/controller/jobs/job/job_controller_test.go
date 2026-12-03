@@ -4746,7 +4746,7 @@ func TestReconciler(t *testing.T) {
 			},
 			wantErr: jobframework.ErrPrebuiltWorkloadNotFound,
 		},
-		"prebuilt workload with a different topology request matches when TASWithStrictPrebuiltWorkloadEquivalence is disabled": {
+		"prebuilt workload omitting podIndexLabel matches when TASWithStrictPrebuiltWorkloadEquivalence is disabled": {
 			featureGates: map[featuregate.Feature]bool{
 				features.TopologyAwareScheduling:                  true,
 				features.TASWithStrictPrebuiltWorkloadEquivalence: false,
@@ -4755,7 +4755,7 @@ func TestReconciler(t *testing.T) {
 				Clone().
 				Suspend(false).
 				PrebuiltWorkloadLabel("prebuilt-workload").
-				PodAnnotation(kueue.PodSetRequiredTopologyAnnotation, corev1.LabelHostname).
+				PodAnnotation(kueue.PodSetRequiredTopologyAnnotation, corev1.LabelTopologyZone).
 				UID("test-uid").
 				Obj(),
 			wantJob: *baseJobWrapper.

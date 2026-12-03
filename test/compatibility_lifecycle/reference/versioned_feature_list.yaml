@@ -887,9 +887,9 @@
     version: "0.21"
 - name: TASWithStrictPrebuiltWorkloadEquivalence
   versionedSpecs:
-  - default: false
+  - default: true
     lockToDefault: false
-    preRelease: Alpha
+    preRelease: Beta
     version: "0.21"
 - name: TLSOptions
   versionedSpecs:

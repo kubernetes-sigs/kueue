@@ -659,21 +659,22 @@ that cannot. For an extended resource, this check replaces the lookup in node
 allocatable. See
 [Topology-Aware Scheduling with DRA](/docs/concepts/dynamic_resource_allocation/#topology-aware-scheduling-with-dra)
 for the prerequisites and limitations.
-### Strict prebuilt Workload equivalence
-{{< feature-state state="alpha" for_version="v0.21" >}}
-{{% alert title="Note" color="primary" %}}
-`TASWithStrictPrebuiltWorkloadEquivalence` is currently an alpha feature and is disabled by default.
 
-You can enable it by editing the `TASWithStrictPrebuiltWorkloadEquivalence` feature gate. Refer to the
+### Strict prebuilt Workload equivalence
+{{< feature-state state="beta" for_version="v0.21" >}}
+{{% alert title="Note" color="primary" %}}
+`TASWithStrictPrebuiltWorkloadEquivalence` is currently a beta feature and is enabled by default.
+
+You can disable it by editing the `TASWithStrictPrebuiltWorkloadEquivalence` feature gate. Refer to the
 [Installation guide](/docs/installation/#change-the-feature-gates-configuration)
 for instructions on configuring feature gates.
 {{% /alert %}}
 
 When using prebuilt Workloads with Topology-Aware Scheduling, Jobs and single Pods automatically derive indexing metadata (such as `batch.kubernetes.io/job-completion-index` for Jobs or `kueue.x-k8s.io/pod-group-pod-index` for single Pods) into their `PodSet.TopologyRequest`.
 
-When `TASWithStrictPrebuiltWorkloadEquivalence` is disabled (default), Kueue maintains backward compatibility by ignoring `TopologyRequest` differences during prebuilt Workload equivalence checks, allowing hand-written prebuilt Workloads that omit the derived index label to match.
+When `TASWithStrictPrebuiltWorkloadEquivalence` is disabled, Kueue maintains backward compatibility by ignoring only the derived index label fields during prebuilt Workload equivalence checks, allowing hand-written prebuilt Workloads that omit the derived index label to match. A different topology level still causes the prebuilt Workload to be marked as `OutOfSync`.
 
-When `TASWithStrictPrebuiltWorkloadEquivalence` is enabled, Kueue strictly verifies that the prebuilt Workload's complete `TopologyRequest` matches the Job or single Pod's request. Any mismatched prebuilt Workload will be marked as `OutOfSync`. To migrate hand-written prebuilt Workloads when enabling this gate, ensure that the prebuilt Workload's `PodSet.TopologyRequest` specifies the exact topology level and indexing field (e.g. `podIndexLabel: "batch.kubernetes.io/job-completion-index"` for Jobs).
+When `TASWithStrictPrebuiltWorkloadEquivalence` is enabled (default), Kueue strictly verifies that the prebuilt Workload's complete `TopologyRequest` matches the Job or single Pod's request. Any mismatched prebuilt Workload is finished as `OutOfSync` and an admitted mismatched Workload cannot be fixed in place. To migrate hand-written prebuilt Workloads, ensure that the prebuilt Workload's `PodSet.TopologyRequest` specifies the exact topology level and indexing field (e.g. `podIndexLabel: "batch.kubernetes.io/job-completion-index"` for Jobs) before the Workload has a quota reservation, as Kueue rejects changes to `PodSet.TopologyRequest` after quota is reserved.
 
 ## Drawbacks
 
