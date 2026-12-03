@@ -4736,10 +4736,16 @@ func TestWlReconcileResetsLocalStatus(t *testing.T) {
 				ClusterName("worker1").
 				Obj(),
 		},
-		"wl with reservation does not reset the local status while a worker is unavailable": {
-			managersWorkload:    *baseWorkloadBuilder.Clone().ReserveQuotaAt(admission, now).ClusterName("worker1").Obj(),
+		"evicted wl with reservation does not reset the local status while a worker is unavailable": {
+			managersWorkload: *baseWorkloadBuilder.Clone().ReserveQuotaAt(admission, now).
+				Condition(metav1.Condition{Type: kueue.WorkloadEvicted, Status: metav1.ConditionTrue, Reason: kueue.WorkloadEvictedByPreemption}).
+				Obj(),
 			worker1Disconnected: true,
 			wantRequeueAfter:    defaultWorkerLostTimeout,
+		},
+		"wl with reservation that is not evicted yet does not reset the local status while a worker is unavailable": {
+			managersWorkload:    *baseWorkloadBuilder.Clone().ReserveQuotaAt(admission, now).ClusterName("worker1").Obj(),
+			worker1Disconnected: true,
 		},
 		"wl without reservation resets the local status while a worker is unavailable": {
 			managersWorkload:    *baseWorkloadBuilder.Clone().Obj(),

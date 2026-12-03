@@ -768,28 +768,33 @@ func (w *wlReconciler) reconcileGroup(ctx context.Context, group *wlGroup) (reco
 
 	// 6c. No reachable remote is admitted. A remote on an unreachable worker may
 	// still be admitted and running: eviction cleared status.clusterName, so the
-	// reconciler cannot tell which worker ran it. Reset the status copied from an
-	// earlier remote only when every worker is reachable; until then the copied
-	// status keeps the quota of an evicted Job. Reset here too, not only in step 2:
-	// if quota is reserved again before a reconcile sees the workload without one,
-	// step 2 never runs. A failed reset does not block the nomination; its error is
-	// returned so that the reconcile is retried.
-	var resetErr error
-	var retryResetAfter time.Duration
-	if group.mayHaveUnreadRemotes() {
+	// reconciler cannot tell which worker ran it. The status copied from that
+	// remote keeps the quota once the workload is evicted, so do not reset it until
+	// every worker can be read. The workload may be evicted right after this
+	// reconcile, so skip the reset before the eviction too. Nomination is skipped
+	// for an evicted workload, so return and retry once the workers may be readable.
+	// TODO(kevin85421): Track the clusters that may hold remote objects of the workload,
+	// and wait only for those clusters instead of requiring every cluster to be available.
+	if group.mayHaveUnreadRemotes() && workload.IsEvicted(group.local) {
 		log.V(3).Info("Deferring the reset of the local job status, some clusters are unavailable", "unavailableClusters", group.unavailableClusters, "retryAfter", w.workerLostTimeout)
-		retryResetAfter = w.workerLostTimeout
-	} else if err := w.resetLocalStatus(ctx, group); err != nil {
-		resetErr = fmt.Errorf("resetting local job status: %w", err)
+		return reconcile.Result{RequeueAfter: w.workerLostTimeout}, nil
+	}
+
+	// When every worker can be read, reset the status copied from an earlier
+	// remote. Reset it here too: if quota is reserved again before a reconcile sees
+	// the workload without one, step 2 never runs. A failed reset does not block
+	// the nomination; its error is returned so that the reconcile is retried.
+	var resetErr error
+	if !group.mayHaveUnreadRemotes() {
+		if err := w.resetLocalStatus(ctx, group); err != nil {
+			resetErr = fmt.Errorf("resetting local job status: %w", err)
+		}
 	}
 
 	// 7. Open the preemption gate if applicable
 	requeueAfterSynchronize, err := w.openNextPreemptionGate(ctx, group)
 	if err != nil {
 		return reconcile.Result{}, errors.Join(resetErr, err)
-	}
-	if retryResetAfter > 0 && (requeueAfterSynchronize == 0 || retryResetAfter < requeueAfterSynchronize) {
-		requeueAfterSynchronize = retryResetAfter
 	}
 
 	// 8. Skip nomination while eviction is still in progress or the
