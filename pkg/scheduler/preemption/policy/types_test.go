@@ -147,10 +147,25 @@ func TestBlockingPreemptionLimitEarlier(t *testing.T) {
 			b:    &BlockingPreemptionLimit{Limit: "z", RetryAt: &t1},
 			want: &BlockingPreemptionLimit{Limit: "z", RetryAt: &t1},
 		},
-		"tie keeps first": {
+		"equal RetryAt picks lexicographically first when first is smaller": {
 			a:    &BlockingPreemptionLimit{Limit: "a", RetryAt: &t1},
 			b:    &BlockingPreemptionLimit{Limit: "b", RetryAt: &t1},
 			want: &BlockingPreemptionLimit{Limit: "a", RetryAt: &t1},
+		},
+		"equal RetryAt picks lexicographically first when second is smaller": {
+			a:    &BlockingPreemptionLimit{Limit: "b", RetryAt: &t1},
+			b:    &BlockingPreemptionLimit{Limit: "a", RetryAt: &t1},
+			want: &BlockingPreemptionLimit{Limit: "a", RetryAt: &t1},
+		},
+		"both nil RetryAt picks lexicographically first when first is smaller": {
+			a:    &BlockingPreemptionLimit{Limit: "a"},
+			b:    &BlockingPreemptionLimit{Limit: "b"},
+			want: &BlockingPreemptionLimit{Limit: "a"},
+		},
+		"both nil RetryAt picks lexicographically first when second is smaller": {
+			a:    &BlockingPreemptionLimit{Limit: "b"},
+			b:    &BlockingPreemptionLimit{Limit: "a"},
+			want: &BlockingPreemptionLimit{Limit: "a"},
 		},
 	}
 

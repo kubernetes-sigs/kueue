@@ -17,6 +17,8 @@ limitations under the License.
 package limits
 
 import (
+	"time"
+
 	"k8s.io/klog/v2"
 
 	schdcache "sigs.k8s.io/kueue/pkg/cache/scheduler"
@@ -45,7 +47,8 @@ func (l *PreemptionLimiter) NewBudget() *PreemptionLimitBudget {
 // consumes, and returns those limits.
 //
 // If any limit has no budget left, it takes nothing and returns false along
-// with the strictest BlockingPreemptionLimit across the exhausted limits on target.
+// with the strictest BlockingPreemptionLimit across the exhausted limits on
+// target (breaking ties by lexicographically smaller limit name).
 func (b *PreemptionLimitBudget) TryConsume(
 	preemptor, target *workload.Info,
 	preemptorCQ, targetCQ *schdcache.ClusterQueueSnapshot,
@@ -60,15 +63,7 @@ func (b *PreemptionLimitBudget) TryConsume(
 			continue
 		}
 		slotTime := b.limiter.snapshot.nextTimeSlot(limit, consumed.AggregationKey)
-		if slotTime == nil {
-			blockingLimit = &policy.BlockingPreemptionLimit{
-				Limit:       limit,
-				Aggregation: b.limiter.snapshot.aggregation(limit),
-			}
-			b.logSkipped(target, blockingLimit, consumed.AggregationKey)
-			return nil, blockingLimit, false
-		}
-		if blockingLimit == nil || slotTime.After(*blockingLimit.RetryAt) {
+		if isStricterBlockingLimit(blockingLimit, limit, slotTime) {
 			blockingLimit = &policy.BlockingPreemptionLimit{
 				Limit:       limit,
 				Aggregation: b.limiter.snapshot.aggregation(limit),
@@ -84,6 +79,26 @@ func (b *PreemptionLimitBudget) TryConsume(
 		b.taken.add(limit, consumed.AggregationKey, 1)
 	}
 	return consumedLimits, nil, true
+}
+
+// isStricterBlockingLimit reports whether a blocking limit with name limit and
+// retry time slotTime is stricter than current (breaking ties by
+// lexicographically smaller limit name). A nil slotTime (non-expiring) is
+// stricter than any finite slotTime.
+func isStricterBlockingLimit(current *policy.BlockingPreemptionLimit, limit policy.PreemptionLimitReference, slotTime *time.Time) bool {
+	if current == nil {
+		return true
+	}
+	if current.RetryAt == nil {
+		return slotTime == nil && limit < current.Limit
+	}
+	if slotTime == nil {
+		return true
+	}
+	if slotTime.After(*current.RetryAt) {
+		return true
+	}
+	return slotTime.Equal(*current.RetryAt) && limit < current.Limit
 }
 
 func (b *PreemptionLimitBudget) logSkipped(

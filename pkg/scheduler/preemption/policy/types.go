@@ -143,20 +143,27 @@ func (b BlockingPreemptionLimit) Message() string {
 	return fmt.Sprintf("preemptions blocked by PreemptionLimit %s (aggregation %s) until %s", b.Limit, b.Aggregation, b.RetryAt.UTC().Format(time.RFC3339))
 }
 
-// Earlier returns whichever of b and other is expected to elapse sooner (keeping
-// b on ties), or nil if both are nil. A non-nil RetryAt elapses sooner than a
-// nil RetryAt.
+// Earlier returns whichever of b and other is expected to elapse sooner (breaking
+// ties by lexicographically smaller Limit name), or nil if both are nil. A non-nil
+// RetryAt elapses sooner than a nil RetryAt.
 func (b *BlockingPreemptionLimit) Earlier(other *BlockingPreemptionLimit) *BlockingPreemptionLimit {
 	switch {
 	case b == nil:
 		return other
 	case other == nil:
 		return b
+	case b.RetryAt == nil && other.RetryAt == nil:
+		if other.Limit < b.Limit {
+			return other
+		}
+		return b
 	case other.RetryAt == nil:
 		return b
 	case b.RetryAt == nil:
 		return other
 	case other.RetryAt.Before(*b.RetryAt):
+		return other
+	case other.RetryAt.Equal(*b.RetryAt) && other.Limit < b.Limit:
 		return other
 	default:
 		return b
