@@ -373,7 +373,8 @@ func (e *entry) markPreemptionOutcome(preempted, errors int) {
 func (e *entry) mayNeedDelayedInadmissibleNotify() bool {
 	return e.requeueReason == qcache.RequeueReasonPreemptionNoCandidates ||
 		e.requeueReason == qcache.RequeueReasonNoFit ||
-		e.requeueReason == qcache.RequeueReasonGeneric
+		e.requeueReason == qcache.RequeueReasonGeneric ||
+		e.requeueReason == qcache.RequeueReasonReplacedSliceLookupFailed
 }
 
 func (s *Scheduler) reportSkippedPreemptions(p map[kueue.ClusterQueueReference]int) {
@@ -1101,6 +1102,7 @@ func (s *Scheduler) nominateWorkload(ctx context.Context, log logr.Logger, h qca
 		e.skipStatusUpdate = true
 		// The read failure is transient and no event is bound to follow it, so the workload is retried after a delay.
 		e.retryAt = new(s.clock.Now().Add(replacedSliceLookupRetryDelay))
+		e.requeueReason = qcache.RequeueReasonReplacedSliceLookupFailed
 	} else if deactivated {
 		e.inadmissibleMsg = "The workload slice that this workload replaces is deactivated"
 		e.quotaReservedReason = kueue.WorkloadQuotaReservedReasonPendingEvaluation

@@ -130,84 +130,88 @@ func TestNominateReplacedSliceDeactivated(t *testing.T) {
 }
 
 // TestNominateRetriesAfterReplacedSliceLookupError covers a failed read of the workload slice that a replacement replaces.
-// The workload keeps its status, and is retried after replacedSliceLookupRetryDelay without any other event.
+// The workload keeps its status, and is retried after replacedSliceLookupRetryDelay without any other event, with either queueing strategy.
 func TestNominateRetriesAfterReplacedSliceLookupError(t *testing.T) {
-	features.SetFeatureGateDuringTest(t, features.ElasticJobsViaWorkloadSlices, true)
-	synctest.Test(t, func(t *testing.T) {
-		ctx, log := utiltesting.ContextWithLog(t)
-		ctx, cancel := context.WithCancel(ctx)
-		defer cancel()
+	for _, strategy := range []kueue.QueueingStrategy{kueue.BestEffortFIFO, kueue.StrictFIFO} {
+		t.Run(string(strategy), func(t *testing.T) {
+			features.SetFeatureGateDuringTest(t, features.ElasticJobsViaWorkloadSlices, true)
+			synctest.Test(t, func(t *testing.T) {
+				ctx, log := utiltesting.ContextWithLog(t)
+				ctx, cancel := context.WithCancel(ctx)
+				defer cancel()
 
-		cq := sliceTestClusterQueue().QueueingStrategy(kueue.BestEffortFIFO).Obj()
-		lq := utiltestingapi.MakeLocalQueue("lq", "default").ClusterQueue("cq").Obj()
-		probe := utiltestingapi.MakeWorkload("new", "default").
-			Queue("lq").
-			Request(corev1.ResourceCPU, "1").
-			Annotation(workloadslicing.WorkloadSliceReplacementFor, "default/old").
-			Obj()
+				cq := sliceTestClusterQueue().QueueingStrategy(strategy).Obj()
+				lq := utiltestingapi.MakeLocalQueue("lq", "default").ClusterQueue("cq").Obj()
+				probe := utiltestingapi.MakeWorkload("new", "default").
+					Queue("lq").
+					Request(corev1.ResourceCPU, "1").
+					Annotation(workloadslicing.WorkloadSliceReplacementFor, "default/old").
+					Obj()
 
-		lookupErr := errors.New("injected read failure")
-		cl := utiltesting.NewClientBuilder().
-			WithLists(&kueue.WorkloadList{Items: []kueue.Workload{*probe}}, &kueue.LocalQueueList{Items: []kueue.LocalQueue{*lq}}).
-			WithObjects(utiltesting.MakeNamespace("default"), utiltestingapi.MakeResourceFlavor("default").Obj(), cq).
-			WithStatusSubresource(&kueue.Workload{}).
-			WithInterceptorFuncs(interceptor.Funcs{
-				Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
-					if _, ok := obj.(*kueue.Workload); ok && key.Name == "old" {
-						return lookupErr
+				lookupErr := errors.New("injected read failure")
+				cl := utiltesting.NewClientBuilder().
+					WithLists(&kueue.WorkloadList{Items: []kueue.Workload{*probe}}, &kueue.LocalQueueList{Items: []kueue.LocalQueue{*lq}}).
+					WithObjects(utiltesting.MakeNamespace("default"), utiltestingapi.MakeResourceFlavor("default").Obj(), cq).
+					WithStatusSubresource(&kueue.Workload{}).
+					WithInterceptorFuncs(interceptor.Funcs{
+						Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+							if _, ok := obj.(*kueue.Workload); ok && key.Name == "old" {
+								return lookupErr
+							}
+							return c.Get(ctx, key, obj, opts...)
+						},
+					}).
+					Build()
+
+				requeuer := qcache.NewRequeuer()
+				cqCache, qManager, scheduler := newSliceTestScheduler(ctx, t, cl, cq, lq, func(c *schdcache.Cache) *qcache.Manager {
+					return qcache.NewManager(cl, c, requeuer, qcache.WithPreemptionExpectations(preemptexpectations.New()))
+				})
+				done := make(chan error, 1)
+				go func() { done <- requeuer.Start(ctx) }()
+				defer func() {
+					cancel()
+					if err := <-done; err != nil {
+						t.Errorf("Requeuer shutdown: %v", err)
 					}
-					return c.Get(ctx, key, obj, opts...)
-				},
-			}).
-			Build()
+				}()
+				// Flush the initial AddClusterQueue requeue notification before the cycle.
+				synctest.Sleep(time.Second)
 
-		requeuer := qcache.NewRequeuer()
-		cqCache, qManager, scheduler := newSliceTestScheduler(ctx, t, cl, cq, lq, func(c *schdcache.Cache) *qcache.Manager {
-			return qcache.NewManager(cl, c, requeuer, qcache.WithPreemptionExpectations(preemptexpectations.New()))
+				heads := qManager.Heads(ctx)
+				if len(heads) != 1 {
+					t.Fatalf("Heads() returned %d workloads, want 1", len(heads))
+				}
+				snapshot, err := cqCache.Snapshot(ctx)
+				if err != nil {
+					t.Fatalf("Taking the snapshot: %v", err)
+				}
+				wantRetryAt := time.Now().Add(replacedSliceLookupRetryDelay)
+				e, nominated := scheduler.nominateWorkload(ctx, log, heads[0], snapshot)
+				if nominated {
+					t.Fatal("The workload was nominated although its predecessor could not be read")
+				}
+				if e.inadmissibleMsg != lookupErr.Error() || !e.skipStatusUpdate {
+					t.Errorf("Unexpected entry: message %q, skipStatusUpdate %v", e.inadmissibleMsg, e.skipStatusUpdate)
+				}
+				if e.retryAt == nil || !e.retryAt.Equal(wantRetryAt) {
+					t.Fatalf("Unexpected retryAt: want %v, got %v", wantRetryAt, e.retryAt)
+				}
+
+				scheduler.requeueAndUpdate(ctx, e)
+				if got := qManager.DumpInadmissible()["cq"]; len(got) != 1 {
+					t.Fatalf("Expected the workload parked as inadmissible, got %v", got)
+				}
+				synctest.Sleep(replacedSliceLookupRetryDelay - time.Nanosecond)
+				if got := qManager.Dump(); len(got) != 0 {
+					t.Fatalf("The workload was retried before the delay elapsed: %v", got)
+				}
+				synctest.Sleep(time.Nanosecond)
+				synctest.Wait()
+				if got := qManager.Dump()["cq"]; len(got) != 1 {
+					t.Errorf("The workload was not retried after the delay: active %v, inadmissible %v", qManager.Dump(), qManager.DumpInadmissible())
+				}
+			})
 		})
-		done := make(chan error, 1)
-		go func() { done <- requeuer.Start(ctx) }()
-		defer func() {
-			cancel()
-			if err := <-done; err != nil {
-				t.Errorf("Requeuer shutdown: %v", err)
-			}
-		}()
-		// Flush the initial AddClusterQueue requeue notification before the cycle.
-		synctest.Sleep(time.Second)
-
-		heads := qManager.Heads(ctx)
-		if len(heads) != 1 {
-			t.Fatalf("Heads() returned %d workloads, want 1", len(heads))
-		}
-		snapshot, err := cqCache.Snapshot(ctx)
-		if err != nil {
-			t.Fatalf("Taking the snapshot: %v", err)
-		}
-		wantRetryAt := time.Now().Add(replacedSliceLookupRetryDelay)
-		e, nominated := scheduler.nominateWorkload(ctx, log, heads[0], snapshot)
-		if nominated {
-			t.Fatal("The workload was nominated although its predecessor could not be read")
-		}
-		if e.inadmissibleMsg != lookupErr.Error() || !e.skipStatusUpdate {
-			t.Errorf("Unexpected entry: message %q, skipStatusUpdate %v", e.inadmissibleMsg, e.skipStatusUpdate)
-		}
-		if e.retryAt == nil || !e.retryAt.Equal(wantRetryAt) {
-			t.Fatalf("Unexpected retryAt: want %v, got %v", wantRetryAt, e.retryAt)
-		}
-
-		scheduler.requeueAndUpdate(ctx, e)
-		if got := qManager.DumpInadmissible()["cq"]; len(got) != 1 {
-			t.Fatalf("Expected the workload parked as inadmissible, got %v", got)
-		}
-		synctest.Sleep(replacedSliceLookupRetryDelay - time.Nanosecond)
-		if got := qManager.Dump(); len(got) != 0 {
-			t.Fatalf("The workload was retried before the delay elapsed: %v", got)
-		}
-		synctest.Sleep(time.Nanosecond)
-		synctest.Wait()
-		if got := qManager.Dump()["cq"]; len(got) != 1 {
-			t.Errorf("The workload was not retried after the delay: active %v, inadmissible %v", qManager.Dump(), qManager.DumpInadmissible())
-		}
-	})
+	}
 }
