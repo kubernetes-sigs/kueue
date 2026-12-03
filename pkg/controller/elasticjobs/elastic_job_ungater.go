@@ -134,6 +134,27 @@ func (r *elasticJobUngater) Reconcile(ctx context.Context, req reconcile.Request
 	if !shouldUngate(active) || workload.IsEvicted(active) {
 		return reconcile.Result{}, nil
 	}
+	// A replacement can be admitted after the slice it replaces was deactivated.
+	// The job reconciler then deactivates the replacement, so its Pods stay gated.
+	replacesDeactivated, err := workloadslicing.ReplacesDeactivatedSlice(ctx, r.client, active)
+	if err != nil {
+		return reconcile.Result{}, fmt.Errorf("getting the workload slice that %s replaces: %w", klog.KObj(active), err)
+	}
+	if replacesDeactivated {
+		log.V(3).Info("Keeping elastic pods gated because the workload slice that the active slice replaces is deactivated", "workload", klog.KObj(active))
+		return reconcile.Result{}, nil
+	}
+	if workloadslicing.ReplacementForKey(active) != nil {
+		// The job reconciler deactivates the replacement before it finishes the slice that the replacement replaces.
+		// The cache applies Workload events in order, so once that finish is read, the deactivation is read too.
+		// The replacement is read again, so a copy from before its deactivation does not ungate its Pods.
+		if err := r.client.Get(ctx, client.ObjectKeyFromObject(active), active); err != nil {
+			return reconcile.Result{}, client.IgnoreNotFound(err)
+		}
+		if !shouldUngate(active) || workload.IsEvicted(active) {
+			return reconcile.Result{}, nil
+		}
+	}
 
 	// Expectations are keyed by the stable chain key (the origin slice name shared
 	// by every slice and pod in the chain), not by the rolling active-slice name,
@@ -458,12 +479,16 @@ func (r *elasticJobUngater) Create(e event.TypedCreateEvent[*kueue.Workload]) bo
 }
 
 func (r *elasticJobUngater) Update(e event.TypedUpdateEvent[*kueue.Workload]) bool {
-	return shouldUngate(e.ObjectNew)
+	// The Pods of a slice stay gated while the slice that it replaces is deactivated and not finished.
+	// Finishing that slice releases them, so the event is mapped to the active slice of the chain.
+	finished := workloadslicing.IsElasticWorkload(e.ObjectNew) && workload.IsFinished(e.ObjectNew) && !workload.IsFinished(e.ObjectOld)
+	return shouldUngate(e.ObjectNew) || finished
 }
 
 func shouldUngate(wl *kueue.Workload) bool {
 	return workloadslicing.IsElasticWorkload(wl) &&
 		!workload.IsFinished(wl) &&
+		workload.IsActive(wl) &&
 		workload.IsAdmitted(wl)
 }
 
