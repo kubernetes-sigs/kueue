@@ -768,8 +768,8 @@ func TestPodSetName(t *testing.T) {
 	}
 	for name, tc := range cases {
 		t.Run(name, func(t *testing.T) {
-			if got := PodSetName(tc.pod); got != tc.want {
-				t.Errorf("PodSetName() = %q, want %q", got, tc.want)
+			if diff := cmp.Diff(tc.want, PodSetName(tc.pod)); diff != "" {
+				t.Errorf("Unexpected PodSet name (-want,+got):\n%s", diff)
 			}
 		})
 	}
