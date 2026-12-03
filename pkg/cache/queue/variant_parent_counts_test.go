@@ -574,10 +574,20 @@ func TestPendingBreakdownWithoutWorkloadCustomLabels(t *testing.T) {
 				cq.PushOrUpdate(makeVariantInfo(log, now.Add(time.Duration(i)*time.Second), fmt.Sprintf("variant-%d", i), "parent"))
 			}
 			cq.PushOrUpdate(makeVariantInfo(log, now.Add(3*time.Second), "regular", ""))
+			// No per-Parent label trackers are kept without Workload custom labels.
+			vp, lqc := cq.workloads.variantParents, cq.workloads.localQueueCounts
+			labelTrackers := len(vp.activeLabels) + len(vp.inadmissibleLabels) + len(vp.inflightLabels) + len(lqc.activeVariantLabels) + len(lqc.inadmissibleVariantLabels)
+			if diff := cmp.Diff(0, labelTrackers); diff != "" {
+				t.Errorf("Per-Parent label trackers after insertion (-want,+got):\n%s", diff)
+			}
 			if inflight := cq.Pop(); inflight == nil {
 				t.Fatal("expected to pop a workload")
 			}
 			cq.requeueIfNotPresent(log, cq.Pop(), false, RequeueReasonGeneric, "")
+			labelTrackers = len(vp.activeLabels) + len(vp.inadmissibleLabels) + len(vp.inflightLabels) + len(lqc.activeVariantLabels) + len(lqc.inadmissibleVariantLabels)
+			if diff := cmp.Diff(0, labelTrackers); diff != "" {
+				t.Errorf("Per-Parent label trackers after status changes (-want,+got):\n%s", diff)
+			}
 
 			tally := cq.workloads.variantParents.tally
 			if diff := cmp.Diff(0, tally.activeVariants.Total()+tally.inadmissibleVariants.Total()); diff != "" {
@@ -599,6 +609,14 @@ func TestPendingBreakdownWithoutWorkloadCustomLabels(t *testing.T) {
 			lqActive, lqInadmissible := cq.PendingBreakdownInLocalQueue(lqRef)
 			if diff := cmp.Diff([]int{wantActive, wantInadmissible}, []int{lqActive.Total(), lqInadmissible.Total()}); diff != "" {
 				t.Errorf("PendingBreakdownInLocalQueue() totals (-want,+got):\n%s", diff)
+			}
+
+			for i := range 3 {
+				cq.Delete(log, workload.NewReference(defaultNamespace, fmt.Sprintf("variant-%d", i)))
+			}
+			labelTrackers = len(vp.activeLabels) + len(vp.inadmissibleLabels) + len(vp.inflightLabels) + len(lqc.activeVariantLabels) + len(lqc.inadmissibleVariantLabels)
+			if diff := cmp.Diff(0, labelTrackers); diff != "" {
+				t.Errorf("Per-Parent label trackers after deletion (-want,+got):\n%s", diff)
 			}
 		})
 	}
@@ -662,4 +680,38 @@ func nonZeroCounts(tracker *metrics.LabelValsTracker) map[string]int {
 		}
 	}
 	return result
+}
+
+// Without Variants, the LocalQueue breakdown allocates no more than one copy of each tracker, as before ConcurrentAdmission Parents were counted.
+// The bound is relative to copyNonZero, so it does not depend on the Go version or the race detector.
+func TestPendingBreakdownInLocalQueueWithoutVariantsCopiesOnce(t *testing.T) {
+	features.SetFeatureGateDuringTest(t, features.ConcurrentAdmission, true)
+	t.Cleanup(func() { metrics.InitMetricVectors(nil) })
+	ctx, log := utiltesting.ContextWithLog(t)
+	now := time.Now()
+	cl := metrics.NewCustomLabels([]config.ControllerMetricsCustomLabel{
+		utiltestingapi.MakeCustomLabel("team").SourceLabelKey("team").SourceKind(config.SourceKindWorkload).TrackedValues("a", "b", "c").Obj(),
+	})
+	cq := newClusterQueueImpl(ctx, cl, defaultOrdering, testingclock.NewFakeClock(now))
+	lqRef := utilqueue.NewLocalQueueReference(defaultNamespace, "lq")
+	wl := utiltestingapi.MakeWorkload("", defaultNamespace).Queue("lq")
+	cq.PushOrUpdate(workload.NewInfo(log, wl.Clone().Name("regular-a").Label("team", "a").Creation(now).Obj()))
+	cq.PushOrUpdate(workload.NewInfo(log, wl.Clone().Name("regular-b").Label("team", "b").Creation(now.Add(time.Second)).Obj()))
+	cq.PushOrUpdate(workload.NewInfo(log, wl.Clone().Name("regular-c").Label("team", "c").Creation(now.Add(2*time.Second)).Obj()))
+	cq.requeueIfNotPresent(log, cq.Pop(), false, RequeueReasonGeneric, "")
+	c := cq.workloads.localQueueCounts
+	if _, found := c.tallies[lqRef]; found {
+		t.Fatal("Unexpected LocalQueue tally without Variants")
+	}
+
+	oneCopy := testing.AllocsPerRun(100, func() {
+		copyNonZero(c.active[lqRef])
+		copyNonZero(c.inadmissible[lqRef])
+	})
+	breakdown := testing.AllocsPerRun(100, func() {
+		c.pendingBreakdownInLocalQueue(lqRef)
+	})
+	if breakdown > oneCopy {
+		t.Errorf("pendingBreakdownInLocalQueue() allocates %v times per call, want at most %v of one copy of each tracker", breakdown, oneCopy)
+	}
 }
