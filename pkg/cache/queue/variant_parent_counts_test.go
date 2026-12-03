@@ -464,21 +464,22 @@ func TestPendingBreakdownCountsEachParentOnce(t *testing.T) {
 				t.Errorf("PendingBreakdown() inadmissible (-want,+got):\n%s", diff)
 			}
 			pendingActive, pendingInadmissible := cq.Pending()
-			if pendingActive != tc.wantPendingActive || pendingInadmissible != tc.wantPendingInadmissible {
-				t.Errorf("Pending() = (%d, %d), want (%d, %d)", pendingActive, pendingInadmissible, tc.wantPendingActive, tc.wantPendingInadmissible)
+			if diff := cmp.Diff([]int{tc.wantPendingActive, tc.wantPendingInadmissible}, []int{pendingActive, pendingInadmissible}); diff != "" {
+				t.Errorf("Pending() (-want,+got):\n%s", diff)
 			}
 			// The per-label counts add up to the totals.
-			if active.Total() != pendingActive || inadmissible.Total() != pendingInadmissible {
-				t.Errorf("PendingBreakdown() totals = (%d, %d), Pending() = (%d, %d)", active.Total(), inadmissible.Total(), pendingActive, pendingInadmissible)
+			if diff := cmp.Diff([]int{pendingActive, pendingInadmissible}, []int{active.Total(), inadmissible.Total()}); diff != "" {
+				t.Errorf("PendingBreakdown() totals differ from Pending() (-want,+got):\n%s", diff)
 			}
 			// Nothing is left behind once no workload is pending.
 			if pendingActive+pendingInadmissible == 0 {
 				vp, lqc := cq.workloads.variantParents, cq.workloads.localQueueCounts
-				if n := len(vp.activeLabels) + len(vp.inadmissibleLabels) + len(vp.inflightLabels) + len(lqc.activeVariantLabels) + len(lqc.inadmissibleVariantLabels); n != 0 {
-					t.Errorf("Found %d leftover per-Parent label trackers", n)
+				leftover := len(vp.activeLabels) + len(vp.inadmissibleLabels) + len(vp.inflightLabels) + len(lqc.activeVariantLabels) + len(lqc.inadmissibleVariantLabels)
+				if diff := cmp.Diff(0, leftover); diff != "" {
+					t.Errorf("Leftover per-Parent label trackers (-want,+got):\n%s", diff)
 				}
-				if n := len(lqc.tallies); n != 0 {
-					t.Errorf("Found %d leftover LocalQueue tallies", n)
+				if diff := cmp.Diff(0, len(lqc.tallies)); diff != "" {
+					t.Errorf("Leftover LocalQueue tallies (-want,+got):\n%s", diff)
 				}
 			}
 			lqActive, lqInadmissible := cq.PendingBreakdownInLocalQueue(lqRef)
@@ -512,8 +513,9 @@ func TestLocalQueueTallyFollowsPendingVariants(t *testing.T) {
 	}
 	check := func(step string, wantTally bool, wantActive, wantInadmissible map[string]int) {
 		t.Helper()
-		if _, got := cq.workloads.localQueueCounts.tallies[lqRef]; got != wantTally {
-			t.Errorf("%s: LocalQueue tally present = %t, want %t", step, got, wantTally)
+		_, gotTally := cq.workloads.localQueueCounts.tallies[lqRef]
+		if diff := cmp.Diff(wantTally, gotTally); diff != "" {
+			t.Errorf("%s: LocalQueue tally present (-want,+got):\n%s", step, diff)
 		}
 		active, inadmissible := cq.PendingBreakdownInLocalQueue(lqRef)
 		if diff := cmp.Diff(wantActive, nonZeroCounts(active)); diff != "" {
@@ -575,25 +577,25 @@ func TestPendingBreakdownWithoutWorkloadCustomLabels(t *testing.T) {
 			cq.requeueIfNotPresent(log, cq.Pop(), false, RequeueReasonGeneric, "")
 
 			tally := cq.workloads.variantParents.tally
-			if n := tally.activeVariants.Total() + tally.inadmissibleVariants.Total(); n != 0 {
-				t.Errorf("ClusterQueue tally counts %d Variants, want 0", n)
+			if diff := cmp.Diff(0, tally.activeVariants.Total()+tally.inadmissibleVariants.Total()); diff != "" {
+				t.Errorf("ClusterQueue tally Variants (-want,+got):\n%s", diff)
 			}
-			if n := len(tally.counted); n != 0 {
-				t.Errorf("ClusterQueue tally counts %d Parents, want 0", n)
+			if diff := cmp.Diff(0, len(tally.counted)); diff != "" {
+				t.Errorf("ClusterQueue tally Parents (-want,+got):\n%s", diff)
 			}
-			if n := len(cq.workloads.localQueueCounts.tallies); n != 0 {
-				t.Errorf("Found %d LocalQueue tallies, want 0", n)
+			if diff := cmp.Diff(0, len(cq.workloads.localQueueCounts.tallies)); diff != "" {
+				t.Errorf("LocalQueue tallies (-want,+got):\n%s", diff)
 			}
 			// Without Workload custom labels the metrics report Pending(), and the breakdown stays a plain count of the pending workloads.
 			// The active count includes the inflight Variant.
 			const wantActive, wantInadmissible = 3, 1
 			active, inadmissible := cq.PendingBreakdown()
-			if active.Total() != wantActive || inadmissible.Total() != wantInadmissible {
-				t.Errorf("PendingBreakdown() totals = (%d, %d), want (%d, %d)", active.Total(), inadmissible.Total(), wantActive, wantInadmissible)
+			if diff := cmp.Diff([]int{wantActive, wantInadmissible}, []int{active.Total(), inadmissible.Total()}); diff != "" {
+				t.Errorf("PendingBreakdown() totals (-want,+got):\n%s", diff)
 			}
 			lqActive, lqInadmissible := cq.PendingBreakdownInLocalQueue(lqRef)
-			if lqActive.Total() != wantActive || lqInadmissible.Total() != wantInadmissible {
-				t.Errorf("PendingBreakdownInLocalQueue() totals = (%d, %d), want (%d, %d)", lqActive.Total(), lqInadmissible.Total(), wantActive, wantInadmissible)
+			if diff := cmp.Diff([]int{wantActive, wantInadmissible}, []int{lqActive.Total(), lqInadmissible.Total()}); diff != "" {
+				t.Errorf("PendingBreakdownInLocalQueue() totals (-want,+got):\n%s", diff)
 			}
 		})
 	}

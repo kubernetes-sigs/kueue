@@ -1636,11 +1636,12 @@ func (r *WorkloadReconciler) handleCreate(ctx context.Context, e event.TypedCrea
 	log := r.logger().WithValues("workload", klog.KObj(e.Object), "localQueue", klog.KRef(e.Object.Namespace, string(e.Object.Spec.QueueName)), "status", status)
 	log.V(3).Info("Workload create event")
 
+	// A finished Parent can still have pending Variants, which count under its labels.
+	r.queues.UpdateConcurrentAdmissionParentLabels(e.Object)
 	if status == workload.StatusFinished {
 		r.queues.AddFinishedWorkload(e.Object)
 		return true
 	}
-	r.queues.UpdateConcurrentAdmissionParentLabels(e.Object)
 
 	ctx = ctrl.LoggerInto(ctx, log)
 	wl := e.Object

@@ -138,6 +138,8 @@ func reportLQPendingWorkloads(m *Manager, lq *LocalQueue) {
 				variants.add(m.customLabels, wInfo)
 			}
 			subtractVariantExcess(active, inadmissible, nil, variants, nil, m.parentLabels)
+			// The label sets of the Variants replaced by their Parents can drop to zero, and must not be reported.
+			active, inadmissible = copyNonZero(active), copyNonZero(inadmissible)
 		}
 		if !cqActive {
 			inadmissible = metrics.MergedTracker(inadmissible, active)
