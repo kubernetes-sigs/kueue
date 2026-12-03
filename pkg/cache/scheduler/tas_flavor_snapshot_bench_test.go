@@ -131,8 +131,9 @@ func BenchmarkTASFlavorSnapshot(b *testing.B) {
 				// Build the initial tree outside the timed loop. This makes reuse a
 				// cache-hit-only benchmark and gives the update modes a tree to
 				// invalidate.
+				initialNodesSnapshot := tasCache.nodesCache.snapshot()
 				for _, flavorCache := range flavorCaches {
-					if _, err := flavorCache.snapshot(b.Context(), log, nil); err != nil {
+					if _, err := flavorCache.snapshot(b.Context(), log, initialNodesSnapshot, nil); err != nil {
 						b.Fatalf("initial TASFlavorSnapshot creation failed: %v", err)
 					}
 				}
@@ -159,8 +160,9 @@ func BenchmarkTASFlavorSnapshot(b *testing.B) {
 						update := cycle / mode.invalidationPeriod
 						tasCache.SyncNode(invalidatingNodes[update%len(invalidatingNodes)])
 					}
+					nodesSnapshot := tasCache.nodesCache.snapshot()
 					for _, flavorCache := range flavorCaches {
-						if _, err := flavorCache.snapshot(b.Context(), log, nil); err != nil {
+						if _, err := flavorCache.snapshot(b.Context(), log, nodesSnapshot, nil); err != nil {
 							b.Fatalf("TASFlavorSnapshot creation failed: %v", err)
 						}
 					}
@@ -208,14 +210,14 @@ func BenchmarkTASFlavorAssignment(b *testing.B) {
 				topologyInformation{Levels: tc.levels},
 				flavorInformation{TopologyName: "default"},
 			)
-			snapshot, err := flavorCache.snapshot(b.Context(), log, nil)
+			nodesSnapshot := tasCache.nodesCache.snapshot()
+			snapshot, err := flavorCache.snapshot(b.Context(), log, nodesSnapshot, nil)
 			if err != nil {
 				b.Fatalf("TASFlavorSnapshot creation failed: %v", err)
 			}
 
 			requests := balancedPlacementBenchRequests(tc.topology, tc.withLeader)
-			_, readyNodes := tasCache.nodesCache.getAllNodes()
-			evaluator := newNativeNodeEvaluator(readyNodes)
+			evaluator := newNativeNodeEvaluator(nodesSnapshot)
 			result := snapshot.FindTopologyAssignmentsForFlavor(b.Context(), requests, WithNodeFeasibilityEvaluator(evaluator))
 			if failure := result.Failure(); failure != nil {
 				b.Fatalf("balanced placement preflight failed: %s", failure.Reason)
@@ -314,11 +316,11 @@ func BenchmarkTASFlavorSnapshotWithWorkloadUsage(b *testing.B) {
 						Count:             1,
 					}})
 				}
-				if _, err := fc.snapshot(b.Context(), log, nil); err != nil {
+				if _, err := fc.snapshot(b.Context(), log, tasCache.nodesCache.snapshot(), nil); err != nil {
 					b.Fatalf("initial TASFlavorSnapshot creation failed: %v", err)
 				}
 				for b.Loop() {
-					if _, err := fc.snapshot(b.Context(), log, nil); err != nil {
+					if _, err := fc.snapshot(b.Context(), log, tasCache.nodesCache.snapshot(), nil); err != nil {
 						b.Fatalf("TASFlavorSnapshot creation failed: %v", err)
 					}
 				}
@@ -362,7 +364,8 @@ func BenchmarkTASLeaderFeasibility(b *testing.B) {
 				topologyInformation{Levels: []string{benchBlockLabel, benchRackLabel, benchHostLabel}},
 				flavorInformation{TopologyName: "default"},
 			)
-			snapshot, err := flavorCache.snapshot(b.Context(), log, nil)
+			nodesSnapshot := tasCache.nodesCache.snapshot()
+			snapshot, err := flavorCache.snapshot(b.Context(), log, nodesSnapshot, nil)
 			if err != nil {
 				b.Fatalf("TASFlavorSnapshot creation failed: %v", err)
 			}
@@ -392,8 +395,7 @@ func BenchmarkTASLeaderFeasibility(b *testing.B) {
 			// its UID, so omitting it would measure an uncached cluster.
 			wl := workload.NewInfo(log, &kueue.Workload{
 				Namespace: "default", Name: "bench", UID: "bench-uid"})
-			_, readyNodes := tasCache.nodesCache.getAllNodes()
-			evaluator := newNativeNodeEvaluator(readyNodes)
+			evaluator := newNativeNodeEvaluator(nodesSnapshot)
 			result := snapshot.FindTopologyAssignmentsForFlavor(b.Context(), requests, WithWorkloadInfo(wl), WithNodeFeasibilityEvaluator(evaluator))
 			if failure := result.Failure(); failure != nil {
 				b.Fatalf("leader feasibility preflight failed: %s", failure.Reason)
