@@ -25,7 +25,6 @@ import (
 
 	sparkv1beta2 "github.com/kubeflow/spark-operator/v2/api/v1beta2"
 	sparkcommon "github.com/kubeflow/spark-operator/v2/pkg/common"
-	sparkutil "github.com/kubeflow/spark-operator/v2/pkg/util"
 	corev1 "k8s.io/api/core/v1"
 	apiequality "k8s.io/apimachinery/pkg/api/equality"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -157,24 +156,16 @@ func (j *SparkApplication) CustomEquivalenceOptions(_ context.Context, _ client.
 	if len(wl.Spec.PodSets) != podSetsCount {
 		return nil
 	}
-	// Spark versions before 3.0 do not support pod templates.
-	if sparkutil.CompareSemanticVersion(j.Spec.SparkVersion, minSparkVersionForPodTemplates) < 0 {
-		return nil
-	}
+	// A Workload built before template init containers were counted stores only
+	// the role-level init containers for both driver and executor.
 	roles := [...]*sparkv1beta2.SparkPodSpec{&j.Spec.Driver.SparkPodSpec, &j.Spec.Executor.SparkPodSpec}
-	// Both roles must match the same accounting mode used to build the Workload.
-	var hasTemplateInit bool
-	matchesLegacy, matchesCurrent := true, true
 	for i, role := range roles {
-		hasTemplateInit = hasTemplateInit || (role.Template != nil && len(role.Template.Spec.InitContainers) > 0)
 		stored := wl.Spec.PodSets[i].Template.Spec.InitContainers
-		matchesLegacy = matchesLegacy && apiequality.Semantic.DeepEqual(stored, appendInitContainers(nil, role.InitContainers))
-		matchesCurrent = matchesCurrent && apiequality.Semantic.DeepEqual(stored, appendInitContainers(nil, sparkInitContainers(role, true)))
+		if !apiequality.Semantic.DeepEqual(stored, appendInitContainers(nil, role.InitContainers)) {
+			return nil
+		}
 	}
-	if hasTemplateInit && (matchesLegacy || matchesCurrent) {
-		return []equality.ComparePodSetsOption{equality.WithIgnoreInitContainers()}
-	}
-	return nil
+	return []equality.ComparePodSetsOption{equality.WithIgnoreInitContainers()}
 }
 
 func (j *SparkApplication) Object() client.Object {
