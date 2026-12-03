@@ -235,6 +235,26 @@ func TestBuildVirtualPodGroups(t *testing.T) {
 				}
 			},
 		},
+		"podset group with differing required topologies keeps separate leaf PodGroups": {
+			workload: utiltesting.MakeWorkload("wl-diff-topo", "default").
+				PodSets(
+					*utiltesting.MakePodSet("launcher", 1).
+						RequiredTopologyRequest("cloud.com/block").
+						PodSetGroup("group-a").
+						Obj(),
+					*utiltesting.MakePodSet("worker", 2).
+						RequiredTopologyRequest("kubernetes.io/hostname").
+						PodSetGroup("group-a").
+						Obj(),
+				).Obj(),
+			wantPodGroups: []*schedulingv1beta1.PodGroup{
+				testPG("wl-diff-topo", "p.launcher", "cloud.com/block", 1, "g.podsetgroup.group-a"),
+				testPG("wl-diff-topo", "p.worker", "kubernetes.io/hostname", 2, "g.podsetgroup.group-a"),
+			},
+			wantCompositePodGroups: []*schedulingv1alpha3.CompositePodGroup{
+				testCPG("wl-diff-topo", "g.podsetgroup.group-a", "cloud.com/block", 2, ""),
+			},
+		},
 		"multi-level slices with single-level required topology": {
 			workload: utiltesting.MakeWorkload("wl-combined", "default").
 				PodSets(
