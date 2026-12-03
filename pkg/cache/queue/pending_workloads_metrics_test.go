@@ -17,6 +17,7 @@ limitations under the License.
 package queue
 
 import (
+	"errors"
 	"fmt"
 	"maps"
 	"math/rand/v2"
@@ -1111,7 +1112,8 @@ func TestUpdateConcurrentAdmissionParentLabelsSkipsUnchangedState(t *testing.T) 
 	}
 }
 
-// A label change of a Parent reports only the queues that count a pending Variant of it.
+// A label change or deletion of a Parent reports only the queues that count a pending Variant of it.
+// This includes a LocalQueue whose ClusterQueue does not exist.
 func TestUpdateConcurrentAdmissionParentLabelsSkipsOtherQueues(t *testing.T) {
 	features.SetFeatureGateDuringTest(t, features.ConcurrentAdmission, true)
 	features.SetFeatureGateDuringTest(t, features.LocalQueueMetrics, true)
@@ -1124,7 +1126,8 @@ func TestUpdateConcurrentAdmissionParentLabelsSkipsOtherQueues(t *testing.T) {
 	lq := utiltestingapi.MakeLocalQueue("lq", "ns").ClusterQueue(cq.Name).Obj()
 	otherCQ := utiltestingapi.MakeClusterQueue("other-cq").Obj()
 	otherLQ := utiltestingapi.MakeLocalQueue("other-lq", "ns").ClusterQueue(otherCQ.Name).Obj()
-	cl := utiltesting.NewClientBuilder().WithObjects(utiltesting.MakeNamespace("ns"), lq, otherLQ).
+	orphanLQ := utiltestingapi.MakeLocalQueue("orphan-lq", "ns").ClusterQueue("missing-cq").Obj()
+	cl := utiltesting.NewClientBuilder().WithObjects(utiltesting.MakeNamespace("ns"), lq, otherLQ, orphanLQ).
 		WithIndex(&corev1.LimitRange{}, indexer.LimitRangeHasContainerOrPodType, indexer.IndexLimitRangeHasContainerOrPodType).Build()
 	m := NewManagerForUnitTests(cl, nil, WithCustomLabels(customLabels), WithPreemptionExpectations(preemptexpectations.New()))
 	for _, queue := range []*kueue.ClusterQueue{cq, otherCQ} {
@@ -1132,7 +1135,7 @@ func TestUpdateConcurrentAdmissionParentLabelsSkipsOtherQueues(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	for _, queue := range []*kueue.LocalQueue{lq, otherLQ} {
+	for _, queue := range []*kueue.LocalQueue{lq, otherLQ, orphanLQ} {
 		if err := m.AddLocalQueue(ctx, queue); err != nil {
 			t.Fatal(err)
 		}
@@ -1158,9 +1161,18 @@ func TestUpdateConcurrentAdmissionParentLabelsSkipsOtherQueues(t *testing.T) {
 		Obj()); err != nil {
 		t.Fatal(err)
 	}
+	if err := m.AddOrUpdateWorkload(ctx, log, utiltestingapi.MakeWorkload("orphan-0", "ns").
+		Queue("orphan-lq").
+		Label("team", "a").
+		ControllerReference(kueue.SchemeGroupVersion.WithKind("Workload"), "orphan", "orphan-uid").
+		Request(corev1.ResourceCPU, "1").
+		Obj()); !errors.Is(err, ErrClusterQueueDoesNotExist) {
+		t.Fatalf("Adding a Workload to a LocalQueue without its ClusterQueue: got %v, want %v", err, ErrClusterQueueDoesNotExist)
+	}
 	// Clear the series of the other queues, so that any report of them shows up again.
 	metrics.PendingWorkloads.DeletePartialMatch(prometheus.Labels{"cluster_queue": otherCQ.Name})
 	metrics.ClearLocalQueuePendingWorkloadsSeries(metrics.LocalQueueReference{Name: kueue.LocalQueueName(otherLQ.Name), Namespace: otherLQ.Namespace})
+	metrics.ClearLocalQueuePendingWorkloadsSeries(metrics.LocalQueueReference{Name: kueue.LocalQueueName(orphanLQ.Name), Namespace: orphanLQ.Namespace})
 
 	m.UpdateConcurrentAdmissionParentLabels(parent.Clone().Label("team", "b").Obj())
 	if diff := cmp.Diff(map[string]float64{"active/b": 1}, pendingSeries(metrics.PendingWorkloads, map[string]string{"cluster_queue": cq.Name})); diff != "" {
@@ -1174,5 +1186,13 @@ func TestUpdateConcurrentAdmissionParentLabelsSkipsOtherQueues(t *testing.T) {
 	}
 	if diff := cmp.Diff(map[string]float64{}, pendingSeries(metrics.LocalQueuePendingWorkloads, map[string]string{"name": otherLQ.Name, "namespace": otherLQ.Namespace})); diff != "" {
 		t.Errorf("Other LocalQueue pending workloads reported (-want,+got):\n%s", diff)
+	}
+	if diff := cmp.Diff(map[string]float64{}, pendingSeries(metrics.LocalQueuePendingWorkloads, map[string]string{"name": orphanLQ.Name, "namespace": orphanLQ.Namespace})); diff != "" {
+		t.Errorf("LocalQueue without ClusterQueue reported after the label change (-want,+got):\n%s", diff)
+	}
+
+	m.DeleteAndForgetWorkload(log, workload.NewReference("ns", "parent"))
+	if diff := cmp.Diff(map[string]float64{}, pendingSeries(metrics.LocalQueuePendingWorkloads, map[string]string{"name": orphanLQ.Name, "namespace": orphanLQ.Namespace})); diff != "" {
+		t.Errorf("LocalQueue without ClusterQueue reported after the Parent deletion (-want,+got):\n%s", diff)
 	}
 }
