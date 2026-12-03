@@ -20,9 +20,11 @@ package workloadslicing
 import (
 	"cmp"
 	"context"
+	"errors"
 	"fmt"
 	"slices"
 	"strings"
+	"time"
 
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	apimeta "k8s.io/apimachinery/pkg/api/meta"
@@ -30,11 +32,11 @@ import (
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/sets"
-	"k8s.io/client-go/util/retry"
 	"k8s.io/klog/v2"
 	"k8s.io/utils/clock"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 
 	kueue "sigs.k8s.io/kueue/apis/kueue/v1beta2"
 	schdcache "sigs.k8s.io/kueue/pkg/cache/scheduler"
@@ -326,7 +328,8 @@ func FinishReplacedWorkloadSlices(ctx context.Context, clnt client.Client, clk c
 		if !replaced.Has(workload.Key(predecessor)) {
 			continue
 		}
-		if err := finishReplacedSlice(ctx, clnt, clk, predecessor, "Replaced to accommodate a new workload slice", replacementsOf(wls, predecessor)); err != nil {
+		// The job refers to its newest prebuilt slice by name, so the predecessor cannot become its workload again, and the handover is not stopped.
+		if err := finishReplacedSlice(ctx, clnt, clk, predecessor, "Replaced to accommodate a new workload slice", wls, false); err != nil {
 			return err
 		}
 		log.V(3).Info("Finished workload slice that was not finished by the scheduler", "workload", klog.KObj(predecessor))
@@ -337,35 +340,186 @@ func FinishReplacedWorkloadSlices(ctx context.Context, clnt client.Client, clk c
 	return nil
 }
 
-// finishReplacedSlice finishes predecessor as replaced by replacements, the listed workloads that name it as the slice they replace.
+// handoverStoppedError is returned by finishReplacedSlice when predecessor was reactivated before it was finished.
+type handoverStoppedError struct {
+	// gone holds the cancelled slices that no longer exist.
+	gone sets.Set[workload.Reference]
+}
+
+func (e *handoverStoppedError) Error() string {
+	return "the deactivated workload slice was reactivated before it was finished"
+}
+
+const (
+	// handoverFinishAttempts is how many times finishFromCurrentCopy tries to finish a workload slice.
+	handoverFinishAttempts = 5
+	// handoverFinishInitialDelay is the delay before the first retry of that finish, and it doubles after each retry.
+	handoverFinishInitialDelay = 10 * time.Millisecond
+)
+
+// finishReplacedSlice finishes predecessor as replaced by its replacements, the workloads in workloads that name it as the slice they replace.
 // A replacement can reserve quota after predecessor was deactivated, when the deactivation lands after the scheduler nominated the replacement.
 // The scheduler then fails to finish predecessor, because that finish is conditioned on a copy read before the deactivation.
 // Finishing predecessor here makes the replacement the job's workload, so every active replacement is deactivated first.
 // Otherwise the job would run against the deactivation, and reactivating the finished predecessor would have no effect.
 // The finish is conditioned on the resourceVersion of predecessor.
 // A deactivation that lands after the finish is ignored, because a finished slice no longer represents the job.
-func finishReplacedSlice(ctx context.Context, clnt client.Client, clk clock.Clock, predecessor *kueue.Workload, message string, replacements []*kueue.Workload) error {
+// When keepReactivated is set and predecessor is reactivated before it is finished, the handover stops, see stopHandover.
+// The retries of the finish are described in finishFromCurrentCopy.
+func finishReplacedSlice(ctx context.Context, clnt client.Client, clk clock.Clock, predecessor *kueue.Workload, message string, workloads []kueue.Workload, keepReactivated bool) error {
 	if workload.IsActive(predecessor) {
 		return workload.Finish(ctx, clnt, predecessor, kueue.WorkloadSliceReplaced, message, clk)
 	}
-	if err := deactivateReplacements(ctx, clnt, clk, predecessor, replacements); err != nil {
+	if err := deactivateReplacements(ctx, clnt, clk, predecessor, replacementsOf(workloads, predecessor)); err != nil {
 		return err
 	}
-	// The replacements now carry the deactivation, so predecessor is finished even if it changed since it was read.
-	// The workload controller usually evicts predecessor in the meantime.
+	// The workload controller usually evicts predecessor in the meantime, so a Conflict is retried from a current copy.
 	// Left unfinished, predecessor would stay the job's workload, and its deactivated replacement would be deleted as a cancelled probe.
-	log := ctrl.LoggerFrom(ctx)
-	return retry.RetryOnConflict(retry.DefaultRetry, func() error {
-		err := workload.Finish(ctx, clnt, predecessor, kueue.WorkloadSliceReplaced, message, clk)
-		if !apierrors.IsConflict(err) {
-			return err
-		}
-		log.V(3).Info("Finishing a deactivated workload slice from a current copy after a conflict", "workload", klog.KObj(predecessor))
-		if getErr := clnt.Get(ctx, client.ObjectKeyFromObject(predecessor), predecessor); getErr != nil {
-			return getErr
-		}
-		return err
+	finished, err := finishFromCurrentCopy(ctx, clnt, clk, predecessor, kueue.WorkloadSliceReplaced, message, func(predecessor *kueue.Workload) bool {
+		return !keepReactivated || !workload.IsActive(predecessor)
 	})
+	if err != nil || finished {
+		return err
+	}
+	return stopHandover(ctx, clnt, clk, predecessor, descendantsOf(workloads, predecessor))
+}
+
+// finishFromCurrentCopy finishes wl, and retries a Conflict from a current copy of wl.
+// The retries wait on clk, 10ms before the first one, and twice as long before each next one.
+// Before each retry, stillToFinish reports whether the current copy must still be finished.
+// It returns false, without an error, when it no longer must be.
+func finishFromCurrentCopy(ctx context.Context, clnt client.Client, clk clock.Clock, wl *kueue.Workload, reason, message string, stillToFinish func(*kueue.Workload) bool) (bool, error) {
+	log := ctrl.LoggerFrom(ctx)
+	delay := handoverFinishInitialDelay
+	for attempt := 1; ; attempt++ {
+		err := workload.Finish(ctx, clnt, wl, reason, message, clk)
+		if !apierrors.IsConflict(err) {
+			return err == nil, err
+		}
+		if attempt == handoverFinishAttempts {
+			return false, fmt.Errorf("failed to finish the workload slice after %d attempts: %w", attempt, err)
+		}
+		log.V(3).Info("Retrying the finish of a workload slice from a current copy after a conflict",
+			"workload", klog.KObj(wl), "reason", reason, "attempt", attempt, "retryAfter", delay)
+		clk.Sleep(delay)
+		delay *= 2
+		if err := clnt.Get(ctx, client.ObjectKeyFromObject(wl), wl); err != nil {
+			return false, err
+		}
+		if !stillToFinish(wl) {
+			return false, nil
+		}
+	}
+}
+
+// stopHandover keeps predecessor, which was reactivated before it was finished, as the job's workload.
+// The slices that descend from it, starting with the replacements that the handover deactivated, are cancelled, see cancelReplacement.
+// A deactivated replacement left in place would take over predecessor at the next reconcile, and the reactivation would be lost.
+// The job is scaled up again with a new replacement, computed from predecessor.
+// It returns a *handoverStoppedError.
+func stopHandover(ctx context.Context, clnt client.Client, clk clock.Clock, predecessor *kueue.Workload, descendants []*kueue.Workload) error {
+	stopped := &handoverStoppedError{gone: sets.New[workload.Reference]()}
+	for _, descendant := range descendants {
+		if workload.IsFinished(descendant) {
+			continue
+		}
+		gone, err := cancelReplacement(ctx, clnt, clk, descendant)
+		if err != nil {
+			return fmt.Errorf("failed to cancel the workload slice of a stopped handover: %w", err)
+		}
+		if gone {
+			stopped.gone.Insert(workload.Key(descendant))
+		}
+		ctrl.LoggerFrom(ctx).V(3).Info("Cancelled the workload slice of a handover that a reactivation stopped",
+			"workload", klog.KObj(descendant), "keptWorkload", klog.KObj(predecessor))
+	}
+	return stopped
+}
+
+// cancelReplacement deletes wl, and reports whether wl no longer exists.
+// The job creates its next replacement with the same name when the job did not change, so a finished wl would block it.
+// The deletion keeps the finalizer of wl.
+// The job reconciler then stops the job and removes the finalizer, as for any deleted workload, so Pods that wl admitted stop before its quota is released.
+// A deactivated replacement whose deletion started no longer replaces its slice, see deactivatedReplacementTarget and normalizeActiveSlices.
+// The deletion is conditioned on the UID and resourceVersion of wl, and a Conflict is retried from a current copy, as in finishFromCurrentCopy.
+// An active wl, further down a chain of replacements, is deactivated first.
+// A wl that a user reactivated in the meantime is left as it is.
+func cancelReplacement(ctx context.Context, clnt client.Client, clk clock.Clock, wl *kueue.Workload) (bool, error) {
+	log := ctrl.LoggerFrom(ctx)
+	if workload.IsActive(wl) {
+		// A descendant further down the chain is still active; it is deactivated first, so that it does not take over predecessor while it is being deleted.
+		err := clientutil.Patch(ctx, clnt, wl, func() (bool, error) {
+			wl.Spec.Active = new(false)
+			return true, nil
+		})
+		if err != nil {
+			return apierrors.IsNotFound(err), client.IgnoreNotFound(err)
+		}
+	}
+	delay := handoverFinishInitialDelay
+	for attempt := 1; ; attempt++ {
+		err := clnt.Delete(ctx, wl, client.Preconditions{UID: new(wl.UID), ResourceVersion: new(wl.ResourceVersion)})
+		if err == nil {
+			break
+		}
+		if apierrors.IsNotFound(err) {
+			return true, nil
+		}
+		if !apierrors.IsConflict(err) {
+			return false, err
+		}
+		if attempt == handoverFinishAttempts {
+			return false, fmt.Errorf("failed to delete the workload slice after %d attempts: %w", attempt, err)
+		}
+		log.V(3).Info("Retrying the deletion of a workload slice from a current copy after a conflict",
+			"workload", klog.KObj(wl), "attempt", attempt, "retryAfter", delay)
+		clk.Sleep(delay)
+		delay *= 2
+		if err := clnt.Get(ctx, client.ObjectKeyFromObject(wl), wl); err != nil {
+			return apierrors.IsNotFound(err), client.IgnoreNotFound(err)
+		}
+		if workload.IsActive(wl) {
+			log.V(3).Info("Keeping the workload slice that a user reactivated", "workload", klog.KObj(wl))
+			return false, nil
+		}
+	}
+	// A read after the deletion can come from a cache that has not observed it, so the outcome is recorded on wl instead.
+	// With its finalizer, wl is being deleted; without it, wl is gone.
+	if !controllerutil.ContainsFinalizer(wl, kueue.ResourceInUseFinalizerName) {
+		return true, nil
+	}
+	wl.DeletionTimestamp = new(metav1.NewTime(clk.Now()))
+	return false, nil
+}
+
+// deletingDeactivatedReplacement returns the first deactivated replacement in workloads whose deletion started, or nil.
+// Such a replacement no longer replaces its slice, and is returned to the job reconciler before any other workload.
+// The job reconciler then stops the job and removes its finalizer, as for any deleted workload.
+func deletingDeactivatedReplacement(workloads []kueue.Workload) *kueue.Workload {
+	for i := range workloads {
+		wl := &workloads[i]
+		if ReplacementForKey(wl) != nil && !workload.IsActive(wl) && !wl.DeletionTimestamp.IsZero() {
+			return wl
+		}
+	}
+	return nil
+}
+
+// descendantsOf returns the workloads in workloads that replace predecessor, directly or through other listed workloads.
+func descendantsOf(workloads []kueue.Workload, predecessor *kueue.Workload) []*kueue.Workload {
+	var descendants []*kueue.Workload
+	seen := sets.New(workload.Key(predecessor))
+	for pending := []*kueue.Workload{predecessor}; len(pending) > 0; pending = pending[1:] {
+		for _, replacement := range replacementsOf(workloads, pending[0]) {
+			if seen.Has(workload.Key(replacement)) {
+				continue
+			}
+			seen.Insert(workload.Key(replacement))
+			descendants = append(descendants, replacement)
+			pending = append(pending, replacement)
+		}
+	}
+	return descendants
 }
 
 // deactivateReplacements deactivates the active replacements of predecessor, which is deactivated.
@@ -480,16 +634,17 @@ func replacementTarget(wl *kueue.Workload) *workload.Reference {
 // If that finish fails, the workload controller can evict the replacement before the next attempt.
 // The slice must still be finished, so that the deactivated replacement stays the job's workload.
 // Otherwise the replacement would release its quota, and then be deleted as a cancelled probe of the deactivated slice.
+// A replacement whose deletion started was cancelled, and replaces nothing.
 func deactivatedReplacementTarget(wl *kueue.Workload) *workload.Reference {
 	key := ReplacementForKey(wl)
-	if key == nil || !workload.HasQuotaReservation(wl) || workload.IsActive(wl) || workload.IsFinished(wl) {
+	if key == nil || !workload.HasQuotaReservation(wl) || workload.IsActive(wl) || workload.IsFinished(wl) || !wl.DeletionTimestamp.IsZero() {
 		return nil
 	}
 	return key
 }
 
 // finishSlicesOfDeactivatedReplacements finishes the slices that deactivated replacements holding quota replace, see deactivatedReplacementTarget.
-// It returns the workloads that are not finished.
+// It returns the workloads that are not finished and still exist.
 func finishSlicesOfDeactivatedReplacements(ctx context.Context, clnt client.Client, clk clock.Clock, workloads []kueue.Workload) ([]kueue.Workload, error) {
 	replaced := sets.New[workload.Reference]()
 	for i := range workloads {
@@ -501,17 +656,31 @@ func finishSlicesOfDeactivatedReplacements(ctx context.Context, clnt client.Clie
 		return workloads, nil
 	}
 	log := ctrl.LoggerFrom(ctx)
+	cancelled := sets.New[workload.Reference]()
+	gone := sets.New[workload.Reference]()
 	for _, i := range predecessorsFirst(workloads) {
 		predecessor := &workloads[i]
-		if !replaced.Has(workload.Key(predecessor)) {
+		if !replaced.Has(workload.Key(predecessor)) || cancelled.Has(workload.Key(predecessor)) {
 			continue
 		}
-		if err := finishReplacedSlice(ctx, clnt, clk, predecessor, "Replaced to accommodate a new workload slice", replacementsOf(workloads, predecessor)); err != nil {
+		err := finishReplacedSlice(ctx, clnt, clk, predecessor, "Replaced to accommodate a new workload slice", workloads, true)
+		if stopped, ok := errors.AsType[*handoverStoppedError](err); ok {
+			log.V(3).Info("Kept the workload slice that was reactivated before it was finished", "workload", klog.KObj(predecessor))
+			for _, descendant := range descendantsOf(workloads, predecessor) {
+				cancelled.Insert(workload.Key(descendant))
+			}
+			gone = gone.Union(stopped.gone)
+			continue
+		}
+		if err != nil {
 			return nil, err
 		}
 		log.V(3).Info("Finished workload slice replaced by a deactivated workload slice", "workload", klog.KObj(predecessor))
 	}
-	return slices.DeleteFunc(slices.Clone(workloads), func(wl kueue.Workload) bool { return workload.IsFinished(&wl) }), nil
+	// A cancelled slice that still exists is being deleted, and is kept, see deletingDeactivatedReplacement.
+	return slices.DeleteFunc(slices.Clone(workloads), func(wl kueue.Workload) bool {
+		return workload.IsFinished(&wl) || gone.Has(workload.Key(&wl))
+	}), nil
 }
 
 // normalizeActiveSlices enforces the workload slice invariant:
@@ -527,6 +696,11 @@ func normalizeActiveSlices(
 	workloads []kueue.Workload,
 ) (*kueue.Workload, error) {
 	log := ctrl.LoggerFrom(ctx)
+
+	if deleting := deletingDeactivatedReplacement(workloads); deleting != nil {
+		log.V(3).Info("Returning the deactivated workload slice whose deletion started", "workload", klog.KObj(deleting))
+		return deleting, nil
+	}
 
 	// Index replacements by the workload they replace. On duplicate claims
 	// (race-created forks), prefer the admitted one.
@@ -598,9 +772,10 @@ func normalizeActiveSlices(
 		selectedWorkload = latestNonEvicted
 	}
 
+	cancelled := sets.New[workload.Reference]()
 	for _, i := range predecessorsFirst(workloads) {
 		wl := &workloads[i]
-		if wl == selectedWorkload || wl == latestWithQuotaReservation {
+		if wl == selectedWorkload || wl == latestWithQuotaReservation || cancelled.Has(workload.Key(wl)) {
 			continue
 		}
 		if cancelPendingReplacement && wl == pendingReplacement {
@@ -611,7 +786,20 @@ func normalizeActiveSlices(
 			continue
 		}
 		if _, replaced := replacements[workload.Key(wl)]; replaced {
-			if err := finishReplacedSlice(ctx, clnt, clk, wl, "Replaced to accommodate a new workload slice", replacementsOf(workloads, wl)); err != nil {
+			err := finishReplacedSlice(ctx, clnt, clk, wl, "Replaced to accommodate a new workload slice", workloads, true)
+			if _, ok := errors.AsType[*handoverStoppedError](err); ok {
+				log.V(3).Info("Kept the workload slice that was reactivated before it was finished", "workload", klog.KObj(wl))
+				// A cancelled replacement that no longer exists was not refreshed, so it has no deletion timestamp and is not returned.
+				if deleting := deletingDeactivatedReplacement(workloads); deleting != nil {
+					return deleting, nil
+				}
+				selectedWorkload = wl
+				for _, descendant := range descendantsOf(workloads, wl) {
+					cancelled.Insert(workload.Key(descendant))
+				}
+				continue
+			}
+			if err != nil {
 				return nil, err
 			}
 			log.V(3).Info("Finished workload slice", "workload", klog.KObj(wl), "reason", kueue.WorkloadSliceReplaced)
