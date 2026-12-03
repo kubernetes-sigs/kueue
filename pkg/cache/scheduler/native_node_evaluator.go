@@ -22,7 +22,6 @@ import (
 	"iter"
 
 	"k8s.io/apimachinery/pkg/labels"
-	"k8s.io/apimachinery/pkg/util/sets"
 	corev1helpers "k8s.io/component-helpers/scheduling/corev1"
 	"sigs.k8s.io/controller-runtime/pkg/log"
 
@@ -31,12 +30,12 @@ import (
 	utiltaints "sigs.k8s.io/kueue/pkg/util/taints"
 )
 
-func newNativeNodeEvaluator(readyNodes sets.Set[string]) simulator.NodeFeasibilityEvaluator {
-	return &nativeNodeEvaluator{readyNodes: readyNodes}
+func newNativeNodeEvaluator(nodesSnapshot *nodesSnapshot) simulator.NodeFeasibilityEvaluator {
+	return &nativeNodeEvaluator{nodesSnapshot: nodesSnapshot}
 }
 
 type nativeNodeEvaluator struct {
-	readyNodes sets.Set[string]
+	nodesSnapshot *nodesSnapshot
 }
 
 func (s *nativeNodeEvaluator) FindFeasibleNodes(
@@ -54,7 +53,7 @@ func (s *nativeNodeEvaluator) FindFeasibleNodes(
 		nodeObj := candidate.GetNode()
 		domainID := candidate.GetID()
 
-		if nodeObj != nil && !s.readyNodes.Has(nodeObj.Name) {
+		if nodeObj != nil && !s.nodesSnapshot.isSchedulableAndReady(nodeObj.Name) {
 			continue
 		}
 		exclusionStats.TotalNodes++

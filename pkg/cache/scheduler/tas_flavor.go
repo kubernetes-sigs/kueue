@@ -94,10 +94,6 @@ type TASFlavorCache struct {
 
 	resourceFormatter *resources.ResourceFormatter
 
-	// nodesCache provides the nodes matching the flavor, and the generation
-	// used to decide whether the cached topology tree can still be reused.
-	nodesCache *nodesCache
-
 	// treeLock guards tree. It is separate from the embedded RWMutex because
 	// snapshot() holds only the read lock, but must store the tree it built.
 	treeLock sync.Mutex
@@ -118,7 +114,6 @@ func (t *tasCache) NewTASFlavorCache(topologyInfo topologyInformation,
 		wlUsage:           make(map[workload.Reference][]workload.TopologyDomainRequests),
 		nonTasUsageCache:  t.nonTasUsageCache,
 		resourceFormatter: t.resourceFormatter,
-		nodesCache:        t.nodesCache,
 	}
 }
 
@@ -179,12 +174,13 @@ func (c *TASFlavorCache) TopologyLevels() []string {
 func (c *TASFlavorCache) snapshot(
 	ctx context.Context,
 	log logr.Logger,
+	nodesSnapshot *nodesSnapshot,
 	aggregatedDomainUsages map[utiltas.TopologyDomainID]resources.Requests,
 ) (*TASFlavorSnapshot, error) {
 	c.RLock()
 	defer c.RUnlock()
 
-	tree, treeReused := c.cachedOrBuiltTree()
+	tree, treeReused := c.cachedOrBuiltTree(nodesSnapshot)
 
 	if logV := log.V(3); logV.Enabled() {
 		logV.Info("Constructing TAS snapshot",
@@ -211,25 +207,29 @@ func (c *TASFlavorCache) snapshot(
 }
 
 // cachedOrBuiltTree returns the cached topology tree when its nodesCache
-// generation is current. Otherwise, it builds a candidate and returns the
-// newest tree retained in the cache, which may have been stored by a concurrent
-// caller. The returned tree must not be mutated.
+// generation matches nodesSnapshot. Otherwise, it builds a tree from
+// nodesSnapshot, stores it if the cache is empty or holds an older tree, and
+// returns a tree for nodesSnapshot.generation. If a concurrent caller already
+// stored a tree for the same generation, it returns that cached tree instead.
+// The bool result is true only when no tree was built. The returned tree must
+// not be mutated.
 //
 // With TASCacheTopologyTree disabled the cache is neither read nor written, so
 // every snapshot gets a tree of its own and no tree is ever shared. Note that
-// storeTree must be skipped too: it returns the newest retained tree, which a
-// concurrent caller may have stored, and that would share a tree after all.
-func (c *TASFlavorCache) cachedOrBuiltTree() (*topologyTree, bool) {
+// storeTree must be skipped too: it returns the cached tree for equal
+// generations, which a concurrent caller may have stored, and that would share
+// a tree.
+func (c *TASFlavorCache) cachedOrBuiltTree(nodesSnapshot *nodesSnapshot) (*topologyTree, bool) {
 	cacheTree := features.Enabled(features.TASCacheTopologyTree)
 	if cacheTree {
-		if tree := c.cachedTree(); tree != nil && tree.generation == c.nodesCache.currentGeneration() {
+		if tree := c.cachedTree(); tree != nil && tree.generation == nodesSnapshot.generation {
 			return tree, true
 		}
 	}
 	// snapshot already holds c.RLock. Do not use c.NodeLabels here: a recursive
 	// RLock can deadlock if a writer is waiting between the two acquisitions.
-	nodes, generation := c.nodesCache.find(c.flavor.NodeLabels, c.topology.Levels)
-	tree := newTopologyTree(c.topology.Levels, nodes, generation)
+	nodes := nodesSnapshot.find(c.flavor.NodeLabels, c.topology.Levels)
+	tree := newTopologyTree(c.topology.Levels, nodes, nodesSnapshot.generation)
 	if !cacheTree {
 		return tree, false
 	}
@@ -247,10 +247,17 @@ func (c *TASFlavorCache) storeTree(tree *topologyTree) *topologyTree {
 	defer c.treeLock.Unlock()
 	// Concurrent snapshot callers may race to store a rebuilt tree; keep the
 	// newest one so the cache cannot regress to an older generation.
-	if c.tree == nil || tree.generation > c.tree.generation {
+	switch {
+	case c.tree == nil || tree.generation > c.tree.generation:
 		c.tree = tree
+		return tree
+	case tree.generation == c.tree.generation:
+		return c.tree
+	default:
+		// A newer generation is already cached. Return the tree built for the
+		// caller's nodesSnapshot so it stays consistent with the snapshot's evaluators.
+		return tree
 	}
-	return c.tree
 }
 
 func (c *TASFlavorCache) addUsage(log logr.Logger, key workload.Reference, topologyRequests []workload.TopologyDomainRequests) {

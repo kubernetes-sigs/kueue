@@ -12638,8 +12638,8 @@ func TestFindTopologyAssignments(t *testing.T) {
 				if tas.IsLowestLevelHostname(tasFlavorCache.topology.Levels) {
 					aggregatedDomainUsage = tc.aggregatedDomainUsages
 				}
-				_, readyNodes := tasCache.nodesCache.getAllNodes()
-				nativeEvaluator := newNativeNodeEvaluator(readyNodes)
+				nodesSnapshot := tasCache.nodesCache.snapshot()
+				nativeEvaluator := newNativeNodeEvaluator(nodesSnapshot)
 				var draChecker *schddra.Checker
 				if len(tc.draObjects) > 0 || features.Enabled(features.KueueDRADeviceFeasibility) {
 					draChecker = schddra.NewChecker(client, &schddra.CELCache{}, true, schddra.SnapshotState{})
@@ -12648,6 +12648,7 @@ func TestFindTopologyAssignments(t *testing.T) {
 				snapshot, err := tasFlavorCache.snapshot(
 					ctx,
 					log,
+					nodesSnapshot,
 					aggregatedDomainUsage,
 				)
 				if err != nil {

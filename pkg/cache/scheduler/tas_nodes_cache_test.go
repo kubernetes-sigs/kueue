@@ -17,6 +17,9 @@ limitations under the License.
 package scheduler
 
 import (
+	"fmt"
+	"strconv"
+	"sync"
 	"testing"
 
 	"github.com/google/go-cmp/cmp"
@@ -150,9 +153,10 @@ func TestNodesCacheFind(t *testing.T) {
 			wantNodes:  []*corev1.Node{copyAndStripNode(node3)},
 		},
 	}
+	nodesSnapshot := nc.snapshot()
 	for name, tc := range testCases {
 		t.Run(name, func(t *testing.T) {
-			gotNodes, _ := nc.find(tc.nodeLabels, tc.levels)
+			gotNodes := nodesSnapshot.find(tc.nodeLabels, tc.levels)
 			if diff := cmp.Diff(tc.wantNodes, gotNodes, cmpopts.SortSlices(func(a, b *corev1.Node) bool {
 				return a.Name < b.Name
 			})); diff != "" {
@@ -271,9 +275,10 @@ func TestNodesCacheGeneration(t *testing.T) {
 			for _, n := range tc.prime {
 				nc.sync(n)
 			}
-			before := nc.currentGeneration()
+			beforeNodesSnapshot := nc.snapshot()
 			tc.op(nc)
-			if delta := nc.currentGeneration() - before; delta != tc.wantDelta {
+			afterNodesSnapshot := nc.snapshot()
+			if delta := afterNodesSnapshot.generation - beforeNodesSnapshot.generation; delta != tc.wantDelta {
 				t.Errorf("unexpected generation delta: got %d, want %d", delta, tc.wantDelta)
 			}
 		})
@@ -288,31 +293,37 @@ func TestNodesCacheSync(t *testing.T) {
 		prime                             []corev1.Node
 		node                              *corev1.Node
 		wantNodes                         []corev1.Node
-		wantSchedulableAndReady           []string
+		wantUnschedulableOrNotReady       []string
 	}{
 		"FG disabled: sync not ready removes node": {
 			node: nodeWrapper.DeepCopy(),
 		},
 		"FG disabled: sync ready adds node": {
-			node:                    nodeWrapper.Clone().Ready().Obj(),
-			wantNodes:               []corev1.Node{*nodeWrapper.Clone().Ready().Obj()},
-			wantSchedulableAndReady: []string{"test"},
+			node:      nodeWrapper.Clone().Ready().Obj(),
+			wantNodes: []corev1.Node{*nodeWrapper.Clone().Ready().Obj()},
 		},
-		"FG enabled: sync not ready keeps node in cache but not in schedulableAndReady": {
+		"FG enabled: sync not ready keeps node in cache and marks it unschedulable or not ready": {
 			enableSchedulerLibraryIntegration: true,
 			node:                              nodeWrapper.DeepCopy(),
 			wantNodes:                         []corev1.Node{*nodeWrapper.DeepCopy()},
+			wantUnschedulableOrNotReady:       []string{"test"},
 		},
-		"FG enabled: sync unschedulable keeps node in cache but not in schedulableAndReady": {
+		"FG enabled: sync unschedulable keeps node in cache and marks it unschedulable or not ready": {
 			enableSchedulerLibraryIntegration: true,
 			node:                              nodeWrapper.Clone().Ready().Unschedulable().Obj(),
 			wantNodes:                         []corev1.Node{*nodeWrapper.Clone().Ready().Unschedulable().Obj()},
+			wantUnschedulableOrNotReady:       []string{"test"},
 		},
-		"FG enabled: sync ready adds node to cache and schedulableAndReady": {
+		"FG enabled: sync ready adds node to cache without marking it unschedulable or not ready": {
 			enableSchedulerLibraryIntegration: true,
 			node:                              nodeWrapper.Clone().Ready().Obj(),
 			wantNodes:                         []corev1.Node{*nodeWrapper.Clone().Ready().Obj()},
-			wantSchedulableAndReady:           []string{"test"},
+		},
+		"FG enabled: sync ready clears previous unschedulable or not ready mark": {
+			enableSchedulerLibraryIntegration: true,
+			prime:                             []corev1.Node{*nodeWrapper.DeepCopy()},
+			node:                              nodeWrapper.Clone().Ready().Obj(),
+			wantNodes:                         []corev1.Node{*nodeWrapper.Clone().Ready().Obj()},
 		},
 	}
 	for name, tc := range testCases {
@@ -333,36 +344,208 @@ func TestNodesCacheSync(t *testing.T) {
 			})); diff != "" {
 				t.Errorf("Unexpected nodes (-want,+got):\n%s", diff)
 			}
-			if diff := cmp.Diff(sets.New(tc.wantSchedulableAndReady...), nc.schedulableAndReadyNodes); diff != "" {
-				t.Errorf("Unexpected schedulableAndReadyNodes (-want,+got):\n%s", diff)
+			if diff := cmp.Diff(sets.New(tc.wantUnschedulableOrNotReady...), nc.unschedulableOrNotReadyNodes); diff != "" {
+				t.Errorf("Unexpected unschedulableOrNotReadyNodes (-want,+got):\n%s", diff)
 			}
 		})
 	}
 }
 
-func TestNodesCacheGetAllNodes(t *testing.T) {
+func TestNodesCacheSnapshot(t *testing.T) {
 	features.SetFeatureGateDuringTest(t, features.SchedulerLibraryIntegration, true)
 
 	nc := newNodesCache()
-	nc.sync(node.MakeNode("n-ready").Ready().Obj())
-	nc.sync(node.MakeNode("n-not-ready").NotReady().Obj())
-	nc.sync(node.MakeNode("n-unschedulable").Ready().Unschedulable().Obj())
+	readyNode := node.MakeNode("n-ready").
+		Label("cloud.provider.com/zone", "us-east-1a").
+		Label(corev1.LabelHostname, "n-ready").
+		Ready().
+		Obj()
+	nc.sync(readyNode)
+	if allHealthySnapshot := nc.snapshot(); allHealthySnapshot.unschedulableOrNotReadyNodes != nil {
+		t.Errorf("Expected nil unschedulableOrNotReadyNodes when all nodes are healthy, got %v", allHealthySnapshot.unschedulableOrNotReadyNodes)
+	}
+	nc.sync(node.MakeNode("n-not-ready").
+		Label("cloud.provider.com/zone", "us-east-1a").
+		Label(corev1.LabelHostname, "n-not-ready").
+		NotReady().
+		Obj())
+	nc.sync(node.MakeNode("n-unschedulable").
+		Label("cloud.provider.com/zone", "us-east-1a").
+		Label(corev1.LabelHostname, "n-unschedulable").
+		Ready().
+		Unschedulable().
+		Obj())
 
-	all, ready := nc.getAllNodes()
+	initialNodesSnapshot := nc.snapshot()
 	gotAllNames := sets.New[string]()
-	for _, n := range all {
+	for _, n := range initialNodesSnapshot.nodes {
 		gotAllNames.Insert(n.Name)
 	}
 	if diff := cmp.Diff(sets.New("n-ready", "n-not-ready", "n-unschedulable"), gotAllNames); diff != "" {
 		t.Errorf("Unexpected all nodes (-want,+got):\n%s", diff)
 	}
-	if diff := cmp.Diff(sets.New("n-ready"), ready); diff != "" {
-		t.Errorf("Unexpected ready nodes (-want,+got):\n%s", diff)
+	if !initialNodesSnapshot.isSchedulableAndReady("n-ready") {
+		t.Errorf("Expected n-ready to be schedulable and ready")
+	}
+	for _, name := range []string{"n-not-ready", "n-unschedulable"} {
+		if initialNodesSnapshot.isSchedulableAndReady(name) {
+			t.Errorf("Expected %q not to be schedulable and ready", name)
+		}
+	}
+	var nilNodesSnapshot *nodesSnapshot
+	if nilNodesSnapshot.isSchedulableAndReady("n-ready") {
+		t.Errorf("Expected nil snapshot to report node as not schedulable and ready")
 	}
 
-	// Subsequent cache updates must not mutate the returned ready set.
-	nc.sync(node.MakeNode("n-ready-2").Ready().Obj())
-	if ready.Has("n-ready-2") {
-		t.Errorf("Expected getAllNodes ready set to be a cloned snapshot, but it observed subsequent sync")
+	// With SchedulerLibraryIntegration, find keeps the unschedulable and not
+	// Ready nodes when the lowest level is the hostname, and skips them otherwise.
+	gotHostNames := sets.New[string]()
+	for _, n := range initialNodesSnapshot.find(nil, []string{corev1.LabelHostname}) {
+		gotHostNames.Insert(n.Name)
 	}
+	if diff := cmp.Diff(sets.New("n-ready", "n-not-ready", "n-unschedulable"), gotHostNames); diff != "" {
+		t.Errorf("Unexpected hostname-level find nodes (-want,+got):\n%s", diff)
+	}
+	gotZoneNames := sets.New[string]()
+	for _, n := range initialNodesSnapshot.find(nil, []string{"cloud.provider.com/zone"}) {
+		gotZoneNames.Insert(n.Name)
+	}
+	if diff := cmp.Diff(sets.New("n-ready"), gotZoneNames); diff != "" {
+		t.Errorf("Unexpected non-hostname find nodes (-want,+got):\n%s", diff)
+	}
+
+	// A sync that changes only the heartbeat does not change the generation.
+	heartbeat := node.MakeNode("n-ready").
+		Label("cloud.provider.com/zone", "us-east-1a").
+		Label(corev1.LabelHostname, "n-ready").
+		Ready().
+		ResourceVersion("2").
+		ConditionHeartbeat(corev1.NodeReady, metav1.Now()).
+		Obj()
+	nc.sync(heartbeat)
+	if afterHeartbeatNodesSnapshot := nc.snapshot(); afterHeartbeatNodesSnapshot.generation != initialNodesSnapshot.generation {
+		t.Errorf("Expected heartbeat-only sync to keep generation %d, got %d", initialNodesSnapshot.generation, afterHeartbeatNodesSnapshot.generation)
+	}
+
+	// A later sync must not change a snapshot that was taken before it.
+	nc.sync(node.MakeNode("n-not-ready-2").NotReady().Obj())
+	afterSyncNodesSnapshot := nc.snapshot()
+	if afterSyncNodesSnapshot.generation != initialNodesSnapshot.generation+1 {
+		t.Errorf("Unexpected snapshot generation: got %d, want %d", afterSyncNodesSnapshot.generation, initialNodesSnapshot.generation+1)
+	}
+	if initialNodesSnapshot.unschedulableOrNotReadyNodes.Has("n-not-ready-2") || len(initialNodesSnapshot.nodes) != 3 {
+		t.Errorf("Previous snapshot observed subsequent sync: unschedulableOrNotReady=%t, len=%d",
+			initialNodesSnapshot.unschedulableOrNotReadyNodes.Has("n-not-ready-2"), len(initialNodesSnapshot.nodes))
+	}
+	if afterSyncNodesSnapshot.isSchedulableAndReady("n-not-ready-2") || len(afterSyncNodesSnapshot.nodes) != 4 {
+		t.Errorf("New snapshot missing synced not-ready node: ready=%t, len=%d",
+			afterSyncNodesSnapshot.isSchedulableAndReady("n-not-ready-2"), len(afterSyncNodesSnapshot.nodes))
+	}
+
+	// A later delete must not change a snapshot that was taken before it.
+	nc.delete("n-not-ready")
+	afterDeleteNodesSnapshot := nc.snapshot()
+	if afterDeleteNodesSnapshot.generation != afterSyncNodesSnapshot.generation+1 {
+		t.Errorf("Unexpected snapshot generation after delete: got %d, want %d", afterDeleteNodesSnapshot.generation, afterSyncNodesSnapshot.generation+1)
+	}
+	if afterSyncNodesSnapshot.isSchedulableAndReady("n-not-ready") || len(afterSyncNodesSnapshot.nodes) != 4 {
+		t.Errorf("Previous snapshot observed subsequent delete")
+	}
+	if afterDeleteNodesSnapshot.unschedulableOrNotReadyNodes.Has("n-not-ready") || len(afterDeleteNodesSnapshot.nodes) != 3 {
+		t.Errorf("New snapshot still contains deleted node: unschedulableOrNotReady=%t, len=%d",
+			afterDeleteNodesSnapshot.unschedulableOrNotReadyNodes.Has("n-not-ready"), len(afterDeleteNodesSnapshot.nodes))
+	}
+}
+
+func TestNodesCacheSnapshotConcurrentAccess(t *testing.T) {
+	features.SetFeatureGateDuringTest(t, features.SchedulerLibraryIntegration, true)
+
+	const (
+		nodeCount  = 16
+		iterations = 300
+		readers    = 4
+	)
+	nc := newNodesCache()
+	for i := range nodeCount {
+		nc.sync(node.MakeNode(fmt.Sprintf("node-%d", i)).
+			Label("cloud.provider.com/zone", "us-east-1a").
+			Label(corev1.LabelHostname, fmt.Sprintf("node-%d", i)).
+			StatusAllocatable(corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("4")}).
+			Ready().
+			Obj())
+	}
+
+	var wg sync.WaitGroup
+	wg.Go(func() {
+		for i := range iterations {
+			name := fmt.Sprintf("node-%d", i%nodeCount)
+			switch i % 4 {
+			case 0:
+				// Change the allocatable resources.
+				nc.sync(node.MakeNode(name).
+					Label("cloud.provider.com/zone", "us-east-1a").
+					Label(corev1.LabelHostname, name).
+					StatusAllocatable(corev1.ResourceList{
+						corev1.ResourceCPU: resource.MustParse(strconv.Itoa(4 + (i % 3))),
+					}).
+					Ready().
+					Obj())
+			case 1:
+				// Make the node not Ready.
+				nc.sync(node.MakeNode(name).
+					Label("cloud.provider.com/zone", "us-east-1a").
+					Label(corev1.LabelHostname, name).
+					StatusAllocatable(corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("4")}).
+					NotReady().
+					Obj())
+			case 2:
+				// Change only the heartbeat.
+				nc.sync(node.MakeNode(name).
+					Label("cloud.provider.com/zone", "us-east-1a").
+					Label(corev1.LabelHostname, name).
+					StatusAllocatable(corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("4")}).
+					Ready().
+					ResourceVersion(strconv.Itoa(i)).
+					ConditionHeartbeat(corev1.NodeReady, metav1.Now()).
+					Obj())
+			case 3:
+				nc.delete(name)
+			}
+		}
+	})
+
+	for range readers {
+		wg.Go(func() {
+			var lastGeneration int64
+			for range iterations {
+				nodesSnapshot := nc.snapshot()
+				if nodesSnapshot.generation < lastGeneration {
+					t.Errorf("observed non-monotonic generation: %d < %d", nodesSnapshot.generation, lastGeneration)
+					return
+				}
+				lastGeneration = nodesSnapshot.generation
+
+				nodeNames := sets.New[string]()
+				for _, n := range nodesSnapshot.nodes {
+					nodeNames.Insert(n.Name)
+					_ = nodesSnapshot.isSchedulableAndReady(n.Name)
+				}
+				for unavailableName := range nodesSnapshot.unschedulableOrNotReadyNodes {
+					if !nodeNames.Has(unavailableName) {
+						t.Errorf("inconsistent snapshot: unschedulable or not-ready node %q is missing from nodes", unavailableName)
+						return
+					}
+				}
+				_ = nodesSnapshot.find(map[string]string{"cloud.provider.com/zone": "us-east-1a"}, []string{corev1.LabelHostname})
+				for _, n := range nodesSnapshot.find(map[string]string{"cloud.provider.com/zone": "us-east-1a"}, []string{"cloud.provider.com/zone"}) {
+					if !nodesSnapshot.isSchedulableAndReady(n.Name) {
+						t.Errorf("non-hostname find returned unhealthy node %q", n.Name)
+						return
+					}
+				}
+			}
+		})
+	}
+
+	wg.Wait()
 }
