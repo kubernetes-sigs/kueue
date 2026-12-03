@@ -33,6 +33,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	kueue "sigs.k8s.io/kueue/apis/kueue/v1beta2"
+	"sigs.k8s.io/kueue/pkg/constants"
 	podconstants "sigs.k8s.io/kueue/pkg/controller/jobs/pod/constants"
 	"sigs.k8s.io/kueue/pkg/features"
 	"sigs.k8s.io/kueue/pkg/metrics"
@@ -233,4 +234,10 @@ func PodGroupNameFromMeta(annotations, labels map[string]string) string {
 
 func IsPodGroup(p *corev1.Pod) bool {
 	return GetPodGroupName(p) != ""
+}
+
+// PodSetName returns the name of the PodSet recorded in the Pod's
+// kueue.x-k8s.io/podset label, or "" if the label is not set.
+func PodSetName(p *corev1.Pod) kueue.PodSetReference {
+	return kueue.PodSetReference(p.Labels[constants.PodSetLabel])
 }
