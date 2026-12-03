@@ -238,6 +238,34 @@ var _ = ginkgo.Describe("PreemptionLimits", ginkgo.Label("feature:configurablepr
 					})
 				})
 			})
+
+			ginkgo.It("should requeue a blocked workload when a PreemptionConfig label change makes the limit stop applying", func() {
+				var lowWl1, lowWl2, highWl1 *kueue.Workload
+
+				ginkgo.By("Admitting two low-priority workloads that saturate the ClusterQueue", func() {
+					lowWl1 = createWorkload("low-1", lq.Name, 10, "1")
+					lowWl2 = createWorkload("low-2", lq.Name, 20, "1")
+					behavioral.ExpectWorkloadsToBeAdmitted(ctx, k8sClient, lowWl1, lowWl2)
+				})
+
+				ginkgo.By("Blocking preemption while the PreemptionConfig matches the limit's configSelector", func() {
+					highWl1 = createWorkload("high-1", lq.Name, 100, "1")
+					behavioral.ExpectWorkloadsToBePending(ctx, k8sClient, highWl1)
+					behavioral.ExpectWorkloadsNotEvictedConsistently(ctx, k8sClient, lowWl1, lowWl2)
+				})
+
+				ginkgo.By("Removing the matching label without changing the spec so highWl1 is automatically requeued", func() {
+					gomega.Eventually(func(g gomega.Gomega) {
+						g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(config), config)).To(gomega.Succeed())
+						delete(config.Labels, "rollout")
+						g.Expect(k8sClient.Update(ctx, config)).To(gomega.Succeed())
+					}, behavioral.Timeout, behavioral.ShortInterval).Should(gomega.Succeed())
+
+					behavioral.FinishEvictionForWorkloads(ctx, k8sClient, lowWl1)
+					behavioral.ExpectWorkloadsToBeAdmitted(ctx, k8sClient, highWl1)
+					behavioral.ExpectWorkloadsToBePending(ctx, k8sClient, lowWl1)
+				})
+			})
 		})
 
 		ginkgo.When("protecting a workload from too many disruptions", func() {
