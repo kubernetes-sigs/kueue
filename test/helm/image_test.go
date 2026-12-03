@@ -144,6 +144,35 @@ kueueViz:
 				"kueue-kueueviz-frontend.frontend": "us-central1-docker.pkg.dev/k8s-staging-images/kueue/kueueviz-frontend:0",
 			},
 		},
+		"An upgrade with the main image tag does not print a warning": {
+			steps: []step{
+				install(packagedKueueChart("v0.20.5", "main"), ""),
+				reuseValues(packagedKueueChart("v0.20.6", ""), ""),
+			},
+			images: map[string]string{
+				"kueue-controller-manager.manager": "us-central1-docker.pkg.dev/k8s-staging-images/kueue/kueue:main",
+			},
+			unexpectedNotes: "WARNING: The controller manager image tag",
+		},
+		"An upgrade with a tag matching the new appVersion does not print a warning": {
+			steps: []step{
+				install(packagedKueueChart("v0.20.5", "v0.20.5"), ""),
+				reuseValues(packagedKueueChart("v0.20.6", ""), `controllerManager: {manager: {image: {tag: v0.20.6}}}`),
+			},
+			images: map[string]string{
+				"kueue-controller-manager.manager": "us-central1-docker.pkg.dev/k8s-staging-images/kueue/kueue:v0.20.6",
+			},
+			unexpectedNotes: "WARNING: The controller manager image tag",
+		},
+		"A fresh install with a mismatched image tag does not print a warning": {
+			steps: []step{
+				install(packagedKueueChart("v0.20.6", "v0.20.5"), ""),
+			},
+			images: map[string]string{
+				"kueue-controller-manager.manager": "us-central1-docker.pkg.dev/k8s-staging-images/kueue/kueue:v0.20.5",
+			},
+			unexpectedNotes: "WARNING: The controller manager image tag",
+		},
 		"An upgrade from a pre-fix release keeps the old tag and prints a warning": {
 			steps: []step{
 				install(packagedKueueChart("v0.20.5", "v0.20.5"), `enableKueueViz: true`),
