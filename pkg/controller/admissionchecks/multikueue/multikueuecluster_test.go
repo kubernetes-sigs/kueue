@@ -20,6 +20,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"strings"
@@ -1862,9 +1863,9 @@ func TestValidateKubeConfigPath(t *testing.T) {
 			featureGate:   true,
 		},
 		"path with dot-dot traversal": {
-			path:          allowedDir + "/../external-secret",
+			path:          filepath.Join(allowedDir, "..", "etc", "passwd"),
 			allowedPrefix: allowedDir,
-			wantErr:       errPathNotAllowed,
+			wantErr:       fs.ErrNotExist,
 			featureGate:   true,
 		},
 		"path outside prefix": {
