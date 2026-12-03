@@ -137,6 +137,28 @@ var _ = ginkgo.Describe("TopologyAwareScheduling for StatefulSet", ginkgo.Label(
 	})
 
 	ginkgo.When("A StatefulSet waits for the Pods of a deactivated StatefulSet to leave", func() {
+		var occupant *appsv1.StatefulSet
+
+		// releaseOccupant force-deletes the occupant's Pods, which then leave at once.
+		releaseOccupant := func() {
+			ginkgo.GinkgoHelper()
+			gomega.Eventually(func(g gomega.Gomega) {
+				pods := &corev1.PodList{}
+				g.Expect(k8sClient.List(ctx, pods, client.InNamespace(ns.Name), client.MatchingLabels(occupant.Spec.Selector.MatchLabels))).To(gomega.Succeed())
+				for i := range pods.Items {
+					g.Expect(client.IgnoreNotFound(k8sClient.Delete(ctx, &pods.Items[i], client.GracePeriodSeconds(0)))).To(gomega.Succeed())
+				}
+			}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
+		}
+
+		// This runs before the namespace is deleted, also when the spec fails midway.
+		ginkgo.AfterEach(func() {
+			if occupant != nil {
+				releaseOccupant()
+				occupant = nil
+			}
+		})
+
 		ginkgo.It("Should admit a StatefulSet that fits elsewhere in the meantime", func() {
 			// The occupant's Pods keep initializing, and ignore SIGTERM for longer than
 			// the spec waits for anything, so they leave only when the spec deletes them.
@@ -172,7 +194,7 @@ var _ = ginkgo.Describe("TopologyAwareScheduling for StatefulSet", ginkgo.Label(
 			}
 
 			ginkgo.By("creating an occupant that holds a rack while its Pods initialize")
-			occupant := makeStatefulSet("occupant", 2, kueue.PodSetRequiredTopologyAnnotation, utiltesting.DefaultRackTopologyLevel)
+			occupant = makeStatefulSet("occupant", 2, kueue.PodSetRequiredTopologyAnnotation, utiltesting.DefaultRackTopologyLevel)
 			occupant.Spec.Template.Spec.InitContainers = []corev1.Container{{
 				Name:  "init",
 				Image: e2e.GetAgnHostImage(),
@@ -180,18 +202,6 @@ var _ = ginkgo.Describe("TopologyAwareScheduling for StatefulSet", ginkgo.Label(
 			}}
 			occupant.Spec.Template.Spec.TerminationGracePeriodSeconds = new(int64((2 * shutdownDelay).Seconds()))
 			behavioral.MustCreate(ctx, k8sClient, occupant)
-			// Force-deleting the occupant's Pods lets them leave. The deferred call also
-			// releases them if the spec fails, before the namespace is deleted.
-			releaseOccupant := func() {
-				pods := &corev1.PodList{}
-				if err := k8sClient.List(ctx, pods, client.InNamespace(ns.Name), client.MatchingLabels(occupant.Spec.Selector.MatchLabels)); err != nil {
-					return
-				}
-				for i := range pods.Items {
-					_ = client.IgnoreNotFound(k8sClient.Delete(ctx, &pods.Items[i], client.GracePeriodSeconds(0)))
-				}
-			}
-			defer releaseOccupant()
 			gomega.Eventually(func(g gomega.Gomega) {
 				pods := listPods(g, occupant)
 				g.Expect(pods).To(gomega.HaveLen(2))
