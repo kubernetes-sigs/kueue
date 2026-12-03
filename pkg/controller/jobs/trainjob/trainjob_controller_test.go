@@ -359,8 +359,14 @@ func TestRunWithPodsetsInfo(t *testing.T) {
 			wantErr:      podset.ErrInvalidPodsetInfo,
 		},
 		"should return an error if the trainjob references an unknown training runtime": {
-			trainJob: testTrainJob.DeepCopy(),
-			wantErr:  cmpopts.AnyError,
+			trainJob: testTrainJob.Clone().
+				RuntimeRef(kftrainerapi.RuntimeRef{
+					APIGroup: new(kftrainerapi.GroupVersion.Group),
+					Name:     "missing",
+					Kind:     new(kftrainerapi.ClusterTrainingRuntimeKind),
+				}).
+				Obj(),
+			wantErr: errRuntimeNotFound,
 		},
 		"should replace existing Kueue overrides (idempotency)": {
 			trainJob: testTrainJob.Clone().
