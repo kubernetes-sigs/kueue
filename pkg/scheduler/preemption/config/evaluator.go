@@ -47,14 +47,22 @@ import (
 
 var errLimitsSnapshotUnavailable = errors.New("PreemptionLimits snapshot is unavailable")
 
+type preemptionConfigOperation string
+
+const (
+	readConfig         preemptionConfigOperation = "read"
+	loadLimitsSnapshot preemptionConfigOperation = "load limits snapshot for"
+	initializeLimiter  preemptionConfigOperation = "initialize limiter for"
+)
+
 type preemptionConfigError struct {
-	operation string
-	name      string
-	err       error
+	operation  preemptionConfigOperation
+	configName string
+	err        error
 }
 
 func (e *preemptionConfigError) Error() string {
-	return fmt.Sprintf("cannot %s PreemptionConfig %q: %v", e.operation, e.name, e.err)
+	return fmt.Sprintf("configurable preemption initialization failed: cannot %s PreemptionConfig %q: %v", e.operation, e.configName, e.err)
 }
 
 func (e *preemptionConfigError) Unwrap() error {
@@ -130,18 +138,18 @@ func NewEvaluatorForPreemptionConfig(
 ) (*PreemptionEvaluator, error) {
 	preemptionConfig := &kueuealpha.PreemptionConfig{}
 	if err := cl.Get(ctx, client.ObjectKey{Name: preemptionConfigName}, preemptionConfig); err != nil {
-		return nil, &preemptionConfigError{operation: "read", name: preemptionConfigName, err: err}
+		return nil, &preemptionConfigError{operation: readConfig, configName: preemptionConfigName, err: err}
 	}
 	var preemptionLimiter *limits.PreemptionLimiter
 	if features.Enabled(features.ConfigurablePreemptionLimits) {
 		// Fail closed so preemptions cannot exceed unreadable or invalid limits.
 		if limitsSnapshot == nil {
-			return nil, &preemptionConfigError{operation: "initialize", name: preemptionConfigName, err: errLimitsSnapshotUnavailable}
+			return nil, &preemptionConfigError{operation: loadLimitsSnapshot, configName: preemptionConfigName, err: errLimitsSnapshotUnavailable}
 		}
 		var err error
 		preemptionLimiter, err = limits.NewPreemptionLimiter(log, limitsSnapshot, preemptionConfig, preemptionExpectations)
 		if err != nil {
-			return nil, &preemptionConfigError{operation: "initialize", name: preemptionConfigName, err: err}
+			return nil, &preemptionConfigError{operation: initializeLimiter, configName: preemptionConfigName, err: err}
 		}
 	}
 	return NewPreemptionEvaluator(ctx, log, clock, *preemptionConfig, preemptionLimiter, preemptor, candidatesOrdering), nil

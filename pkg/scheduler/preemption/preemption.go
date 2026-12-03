@@ -461,7 +461,7 @@ func (p *Preemptor) newConfigurableEvaluator(ctx context.Context, log logr.Logge
 	if err != nil {
 		log.Error(err, "Failed to initialize configurable preemption evaluator", "preemptionConfigName", *cq.PreemptionConfigName)
 		if p.candidateSearchError == nil {
-			p.candidateSearchError = fmt.Errorf("configurable preemption initialization failed: %w", err)
+			p.candidateSearchError = err
 		}
 	}
 	return evaluator
