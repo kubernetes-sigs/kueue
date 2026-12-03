@@ -36,17 +36,14 @@ type PreemptionConfigDurationConstraintApplyConfiguration struct {
 	// minSeconds specifies the minimum elapsed duration, in seconds (inclusive), a candidate workload must have
 	// accumulated for the time metric to be considered for preemption.
 	// If not specified, no lower bound is enforced.
-	//
 	MinSeconds *int32 `json:"minSeconds,omitempty"`
 	// maxSeconds specifies the maximum elapsed duration, in seconds (inclusive),a candidate workload can have
 	// accumulated for the time metric to be considered for preemption.
 	// If not specified, no upper bound is enforced.
-	//
 	MaxSeconds *int32 `json:"maxSeconds,omitempty"`
 	// comparison defines how the candidate's duration compares to the preemptor's
 	// duration for the same constraint.
 	// If not specified, no relative comparison against the preemptor is enforced.
-	//
 	Comparison *kueuev1alpha1.NumericComparison `json:"comparison,omitempty"`
 }
 

@@ -19,9 +19,11 @@ package tas
 import (
 	"testing"
 
+	"github.com/google/go-cmp/cmp"
 	corev1 "k8s.io/api/core/v1"
 
 	testingnode "sigs.k8s.io/kueue/pkg/util/testingjobs/node"
+	testingpod "sigs.k8s.io/kueue/pkg/util/testingjobs/pod"
 )
 
 func TestNodeHostname(t *testing.T) {
@@ -46,6 +48,31 @@ func TestNodeHostname(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			if got := NodeHostname(tc.node); got != tc.want {
 				t.Errorf("NodeHostname() = %q, want %q", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestPodNodeSelectorHostname(t *testing.T) {
+	cases := map[string]struct {
+		pod  *corev1.Pod
+		want string
+	}{
+		"nil nodeSelector": {
+			pod: testingpod.MakePod("p", "ns").NodeName("node-a").Obj(),
+		},
+		"hostname selector absent": {
+			pod: testingpod.MakePod("p", "ns").NodeName("node-a").NodeSelector("rack", "r1").Obj(),
+		},
+		"hostname selector present": {
+			pod:  testingpod.MakePod("p", "ns").NodeName("node-a").NodeSelector(corev1.LabelHostname, "host-a").Obj(),
+			want: "host-a",
+		},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			if diff := cmp.Diff(tc.want, PodNodeSelectorHostname(tc.pod)); diff != "" {
+				t.Errorf("Unexpected hostname (-want,+got):\n%s", diff)
 			}
 		})
 	}

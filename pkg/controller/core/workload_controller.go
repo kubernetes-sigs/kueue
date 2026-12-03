@@ -71,7 +71,6 @@ import (
 	"sigs.k8s.io/kueue/pkg/util/expectations"
 	"sigs.k8s.io/kueue/pkg/util/priority"
 	qutil "sigs.k8s.io/kueue/pkg/util/queue"
-	"sigs.k8s.io/kueue/pkg/util/resource"
 	"sigs.k8s.io/kueue/pkg/util/roletracker"
 	utilslices "sigs.k8s.io/kueue/pkg/util/slices"
 	stringsutils "sigs.k8s.io/kueue/pkg/util/strings"
@@ -1712,129 +1711,37 @@ func (r *WorkloadReconciler) handleDelete(ctx context.Context, e event.TypedDele
 func (r *WorkloadReconciler) handleUpdate(ctx context.Context, e event.TypedUpdateEvent[*kueue.Workload]) bool {
 	defer r.notifyWatchers(e.ObjectOld, e.ObjectNew)
 
-	status := workload.Status(e.ObjectNew)
-	log := r.logger().WithValues("workload", klog.KObj(e.ObjectNew), "localQueue", klog.KRef(e.ObjectNew.Namespace, string(e.ObjectNew.Spec.QueueName)), "status", status)
-	ctx = ctrl.LoggerInto(ctx, log)
-	active := workload.IsActive(e.ObjectNew)
-
-	prevQueue := e.ObjectOld.Spec.QueueName
-	if prevQueue != e.ObjectNew.Spec.QueueName {
-		log = log.WithValues("previousLocalQueue", klog.KRef(e.ObjectOld.Namespace, string(prevQueue)))
-	}
+	wl := e.ObjectNew
+	status := workload.Status(wl)
 	prevStatus := workload.Status(e.ObjectOld)
-	if prevStatus != status {
-		log = log.WithValues("previousStatus", prevStatus)
-	}
-	if workload.HasQuotaReservation(e.ObjectNew) {
-		log = log.WithValues("clusterQueue", klog.KRef("", string(e.ObjectNew.Status.Admission.ClusterQueue)))
-	}
-	if workload.HasQuotaReservation(e.ObjectOld) && (!workload.HasQuotaReservation(e.ObjectNew) || e.ObjectNew.Status.Admission.ClusterQueue != e.ObjectOld.Status.Admission.ClusterQueue) {
-		log = log.WithValues("previousClusterQueue", klog.KRef("", string(e.ObjectOld.Status.Admission.ClusterQueue)))
-	}
+
+	log := r.buildLoggerWithValues(prevStatus, status, e.ObjectOld, e.ObjectNew)
+	ctx = ctrl.LoggerInto(ctx, log)
+
 	if logV := log.V(3); logV.Enabled() {
-		if workload.HasUnhealthyNodes(e.ObjectNew) {
-			logV = logV.WithValues("unhealthyNodes", workload.UnhealthyNodeNames(e.ObjectNew))
+		if workload.HasUnhealthyNodes(wl) {
+			logV = logV.WithValues("unhealthyNodes", workload.UnhealthyNodeNames(wl))
 		}
 		logV.Info("Workload update event")
 	}
 
-	wl := e.ObjectNew
-	wlKey := workload.Key(e.ObjectNew)
-
+	active := workload.IsActive(wl)
+	wlKey := workload.Key(wl)
 	onHold := workload.IsOnHold(wl)
 
 	switch {
 	case status == workload.StatusFinished || !active:
-		if !active {
-			log.V(3).Info("Workload will not be queued because the workload is not active")
-		}
-
-		if status == workload.StatusFinished && prevStatus != workload.StatusFinished {
-			r.reportFinishedWorkload(log, wl)
-		}
-
-		// The workload could have been in the queues if we missed an event.
-		r.queues.DeleteWorkload(log, wlKey)
-		r.queues.AddFinishedWorkload(wl)
-
-		// trigger the move of associated inadmissibleWorkloads, if there are any.
-		r.queues.QueueAssociatedInadmissibleWorkloadsAfter(ctx, wlKey, func() {
-			// Delete the workload from cache while holding the queues lock
-			// to guarantee that requeued workloads are taken into account before
-			// the next scheduling cycle.
-			if err := r.cache.DeleteWorkload(log, wlKey, wl); err != nil && prevStatus == workload.StatusAdmitted {
-				log.Error(err, "Failed to delete workload from cache")
-			}
-		})
+		r.handleFinishedOrInactiveWorkload(ctx, wl, wlKey, active, prevStatus, status)
 	case prevStatus == workload.StatusPending && status == workload.StatusPending:
-		// Keep residual-Pod eviction intent current without clearing a newer
-		// scheduler assumption while the informer still reports pending.
-		r.cache.ObserveTASWorkloadIntent(wl)
-		switch {
-		case onHold:
-			log.V(3).Info("Removing workload from queue because it is on-hold")
-			r.queues.DeleteWorkload(log, wlKey)
-		case r.needsDRAReconcile(ctx, e.ObjectNew):
-			log.V(3).Info("Skipping queue update for DRA workload - handled in Reconcile")
-		default:
-			if err := r.queues.AddOrUpdateWorkload(ctx, log, wl); err != nil {
-				log.V(3).Info("Workload was not added to the scheduling queue", "error", err)
-			}
-		}
+		r.handlePendingWorkload(ctx, wl, wlKey, onHold)
 	case prevStatus == workload.StatusPending && (status == workload.StatusQuotaReserved || status == workload.StatusAdmitted):
 		r.queues.DeleteWorkload(log, wlKey)
 		if !r.cache.AddOrUpdateWorkload(ctx, log, wl) {
 			log.V(3).Info("Workload was not added to the scheduler cache")
 		}
 	case workload.FromQuotaReservedOrAdmittedToPending(prevStatus, status):
-		if cq, reason, latency, ok := workload.EvictionPendingLatency(e.ObjectOld, e.ObjectNew, r.clock.Now()); ok {
-			metrics.ReportWorkloadEvictionLatency(cq, reason, latency, r.customLabels.CQGet(cq), r.roleTracker)
-		}
-		var backoff time.Duration
-		if wl.Status.RequeueState != nil && wl.Status.RequeueState.RequeueAt != nil {
-			backoff = time.Until(e.ObjectNew.Status.RequeueState.RequeueAt.Time)
-		}
-		immediate := backoff <= 0
-		log.V(3).Info("Workload transitioned back to pending", "backoff", backoff, "immediate", immediate)
-		// trigger the move of associated inadmissibleWorkloads, if there are any.
-		r.queues.QueueAssociatedInadmissibleWorkloadsAfter(ctx, wlKey, func() {
-			// Delete the workload from cache while holding the queues lock
-			// to guarantee that requeued workloads are taken into account before
-			// the next scheduling cycle.
-			if err := r.cache.DeleteWorkload(log, wlKey, wl); err != nil {
-				log.Error(err, "Failed to delete workload from cache")
-			}
-			// Here we don't take the lock as it is already taken by the wrapping function.
-			// The delayed requeue is done in the Reconcile function, but we need to
-			// keep the immediate retry here because it will ensure that
-			// AddOrUpdateWorkload is only called once. When moving it to the main
-			// reconciler, we would execute it on every run, which might mess up the state.
-			if immediate {
-				switch {
-				case onHold:
-					log.V(3).Info("Skipping immediate requeue for on-hold workload")
-				case r.needsDRAReconcile(ctx, e.ObjectNew):
-					log.V(3).Info("Skipping immediate requeue for DRA workload - handled in Reconcile")
-				default:
-					if err := r.queues.AddOrUpdateWorkloadWithoutLock(ctx, log, wl); err != nil {
-						log.V(3).Info("Workload was not added to the scheduling queue", "error", err)
-					}
-					r.queues.DeleteSecondPassWithoutLock(wlKey)
-				}
-			}
-
-			// Clean up second pass when the updated workload no longer needs it.
-			if !workload.NeedsSecondPass(wl) {
-				r.queues.DeleteSecondPassWithoutLock(wlKey)
-			}
-		})
-	case prevStatus == workload.StatusAdmitted && status == workload.StatusAdmitted && !equality.Semantic.DeepEqual(e.ObjectOld.Status.ReclaimablePods, e.ObjectNew.Status.ReclaimablePods),
-		features.Enabled(features.ElasticJobsViaWorkloadSlices) && workloadslicing.ScaledDown(workload.ExtractPodSetCountsFromWorkload(e.ObjectOld), workload.ExtractPodSetCountsFromWorkload(e.ObjectNew)),
-		features.Enabled(features.ElasticJobsViaWorkloadSlicesWithTAS) && workload.IsElasticWorkload(e.ObjectNew) &&
-			workload.IsAdmittedByTAS(e.ObjectOld) && workload.IsAdmitted(e.ObjectNew) && e.ObjectNew.Status.Admission != nil &&
-			topologyAssignmentShrank(e.ObjectOld, e.ObjectNew),
-		workload.PriorityChanged(log, e.ObjectOld, e.ObjectNew),
-		features.Enabled(features.PriorityBoost) && podPriorityBoostChanged(e.ObjectOld, e.ObjectNew):
+		r.handleBackToPendingWorkload(ctx, e.ObjectOld, wl, wlKey, onHold)
+	case shouldRequeueInadmissibleWorkloads(log, prevStatus, status, e.ObjectOld, wl):
 		// trigger the move of associated inadmissibleWorkloads, if there are any.
 		r.queues.QueueAssociatedInadmissibleWorkloadsAfter(ctx, wlKey, func() {
 			// Update the workload from cache while holding the queues lock
@@ -1842,15 +1749,164 @@ func (r *WorkloadReconciler) handleUpdate(ctx context.Context, e event.TypedUpda
 			// the next scheduling cycle.
 			r.cache.AddOrUpdateWorkload(ctx, log, wl)
 		})
-
 	default:
 		// Workload update in the cache is handled here; however, some fields are immutable
 		// and are not supposed to actually change anything.
 		r.cache.AddOrUpdateWorkload(ctx, log, wl)
 	}
-	r.reconcileAfsPenaltiesOnUpdate(log, e, wl, active, status, prevStatus, prevQueue)
+
+	r.reconcileAfsPenaltiesOnUpdate(log, e, wl, active, status, prevStatus, e.ObjectOld.Spec.QueueName)
 	r.queues.QueueSecondPassIfNeeded(ctx, wl, 0)
+
 	return true
+}
+
+// buildLoggerWithValues returns the logger for a Workload update event, with the old and new queue and status.
+func (r *WorkloadReconciler) buildLoggerWithValues(prevStatus, status string, objectOld, objectNew *kueue.Workload) logr.Logger {
+	log := r.logger().WithValues("workload", klog.KObj(objectNew), "localQueue", klog.KRef(objectNew.Namespace, string(objectNew.Spec.QueueName)), "status", status)
+
+	prevQueue := objectOld.Spec.QueueName
+	if prevQueue != objectNew.Spec.QueueName {
+		log = log.WithValues("previousLocalQueue", klog.KRef(objectOld.Namespace, string(prevQueue)))
+	}
+	if prevStatus != status {
+		log = log.WithValues("previousStatus", prevStatus)
+	}
+	if workload.HasQuotaReservation(objectNew) {
+		log = log.WithValues("clusterQueue", klog.KRef("", string(objectNew.Status.Admission.ClusterQueue)))
+	}
+	if workload.HasQuotaReservation(objectOld) && (!workload.HasQuotaReservation(objectNew) || objectNew.Status.Admission.ClusterQueue != objectOld.Status.Admission.ClusterQueue) {
+		log = log.WithValues("previousClusterQueue", klog.KRef("", string(objectOld.Status.Admission.ClusterQueue)))
+	}
+
+	return log
+}
+
+// handleFinishedOrInactiveWorkload handles a Workload that finished or became inactive.
+func (r *WorkloadReconciler) handleFinishedOrInactiveWorkload(
+	ctx context.Context,
+	wl *kueue.Workload,
+	wlKey workload.Reference,
+	active bool,
+	prevStatus, status string,
+) {
+	log := ctrl.LoggerFrom(ctx)
+
+	if !active {
+		log.V(3).Info("Workload will not be queued because the workload is not active")
+	}
+
+	if status == workload.StatusFinished && prevStatus != workload.StatusFinished {
+		r.reportFinishedWorkload(log, wl)
+	}
+
+	// The workload could have been in the queues if we missed an event.
+	r.queues.DeleteWorkload(log, wlKey)
+	r.queues.AddFinishedWorkload(wl)
+
+	// trigger the move of associated inadmissibleWorkloads, if there are any.
+	r.queues.QueueAssociatedInadmissibleWorkloadsAfter(ctx, wlKey, func() {
+		// Delete the workload from cache while holding the queues lock
+		// to guarantee that requeued workloads are taken into account before
+		// the next scheduling cycle.
+		if err := r.cache.DeleteWorkload(log, wlKey, wl); err != nil && prevStatus == workload.StatusAdmitted {
+			log.Error(err, "Failed to delete workload from cache")
+		}
+	})
+}
+
+// handlePendingWorkload handles a Workload that stays pending.
+func (r *WorkloadReconciler) handlePendingWorkload(
+	ctx context.Context,
+	wl *kueue.Workload,
+	wlKey workload.Reference,
+	onHold bool,
+) {
+	log := ctrl.LoggerFrom(ctx)
+
+	// Keep residual-Pod eviction intent current without clearing a newer
+	// scheduler assumption while the informer still reports pending.
+	r.cache.ObserveTASWorkloadIntent(wl)
+	switch {
+	case onHold:
+		log.V(3).Info("Removing workload from queue because it is on-hold")
+		r.queues.DeleteWorkload(log, wlKey)
+	case r.needsDRAReconcile(ctx, wl):
+		log.V(3).Info("Skipping queue update for DRA workload - handled in Reconcile")
+	default:
+		if err := r.queues.AddOrUpdateWorkload(ctx, log, wl); err != nil {
+			log.V(3).Info("Workload was not added to the scheduling queue", "error", err)
+		}
+	}
+}
+
+// handleBackToPendingWorkload handles a Workload that goes from quota reserved or admitted back to pending.
+func (r *WorkloadReconciler) handleBackToPendingWorkload(
+	ctx context.Context,
+	objectOld, objectNew *kueue.Workload,
+	wlKey workload.Reference,
+	onHold bool,
+) {
+	log := ctrl.LoggerFrom(ctx)
+
+	if cq, reason, latency, ok := workload.EvictionPendingLatency(objectOld, objectNew, r.clock.Now()); ok {
+		metrics.ReportWorkloadEvictionLatency(cq, reason, latency, r.customLabels.CQGet(cq), r.roleTracker)
+	}
+	var backoff time.Duration
+	if objectNew.Status.RequeueState != nil && objectNew.Status.RequeueState.RequeueAt != nil {
+		backoff = time.Until(objectNew.Status.RequeueState.RequeueAt.Time)
+	}
+	immediate := backoff <= 0
+	log.V(3).Info("Workload transitioned back to pending", "backoff", backoff, "immediate", immediate)
+	// trigger the move of associated inadmissibleWorkloads, if there are any.
+	r.queues.QueueAssociatedInadmissibleWorkloadsAfter(ctx, wlKey, func() {
+		// Delete the workload from cache while holding the queues lock
+		// to guarantee that requeued workloads are taken into account before
+		// the next scheduling cycle.
+		if err := r.cache.DeleteWorkload(log, wlKey, objectNew); err != nil {
+			log.Error(err, "Failed to delete workload from cache")
+		}
+		// Here we don't take the lock as it is already taken by the wrapping function.
+		// The delayed requeue is done in the Reconcile function, but we need to
+		// keep the immediate retry here because it will ensure that
+		// AddOrUpdateWorkload is only called once. When moving it to the main
+		// reconciler, we would execute it on every run, which might mess up the state.
+		if immediate {
+			switch {
+			case onHold:
+				log.V(3).Info("Skipping immediate requeue for on-hold workload")
+			case r.needsDRAReconcile(ctx, objectNew):
+				log.V(3).Info("Skipping immediate requeue for DRA workload - handled in Reconcile")
+			default:
+				if err := r.queues.AddOrUpdateWorkloadWithoutLock(ctx, log, objectNew); err != nil {
+					log.V(3).Info("Workload was not added to the scheduling queue", "error", err)
+				}
+				r.queues.DeleteSecondPassWithoutLock(wlKey)
+			}
+		}
+
+		// Clean up second pass when the updated workload no longer needs it.
+		if !workload.NeedsSecondPass(objectNew) {
+			r.queues.DeleteSecondPassWithoutLock(wlKey)
+		}
+	})
+}
+
+// shouldRequeueInadmissibleWorkloads reports whether the Workload update should requeue inadmissible Workloads.
+func shouldRequeueInadmissibleWorkloads(
+	log logr.Logger,
+	prevStatus, status string,
+	objectOld, objectNew *kueue.Workload,
+) bool {
+	return (prevStatus == workload.StatusAdmitted && status == workload.StatusAdmitted &&
+		!equality.Semantic.DeepEqual(objectOld.Status.ReclaimablePods, objectNew.Status.ReclaimablePods)) ||
+		(features.Enabled(features.ElasticJobsViaWorkloadSlices) &&
+			workloadslicing.ScaledDown(workload.ExtractPodSetCountsFromWorkload(objectOld), workload.ExtractPodSetCountsFromWorkload(objectNew))) ||
+		(features.Enabled(features.ElasticJobsViaWorkloadSlicesWithTAS) && workload.IsElasticWorkload(objectNew) &&
+			workload.IsAdmittedByTAS(objectOld) && workload.IsAdmitted(objectNew) && objectNew.Status.Admission != nil &&
+			topologyAssignmentShrank(objectOld, objectNew)) ||
+		workload.PriorityChanged(log, objectOld, objectNew) ||
+		(features.Enabled(features.PriorityBoost) && podPriorityBoostChanged(objectOld, objectNew))
 }
 
 func podPriorityBoostChanged(oldWl, newWl *kueue.Workload) bool {
@@ -1922,7 +1978,7 @@ func reachedAfsAnchor(e event.TypedUpdateEvent[*kueue.Workload], status, prevSta
 // entry-penalty anchor: both move to quota reservation only for ClusterQueues
 // that admit on usage. Sampling behind the anchor would let a Workload's cost
 // decay away while it still holds quota.
-func afsAccountedUsage(cache *schdcache.Cache, cqName kueue.ClusterQueueReference, lq *schdcache.LocalQueue) corev1.ResourceList {
+func afsAccountedUsage(cache *schdcache.Cache, cqName kueue.ClusterQueueReference, lq *schdcache.LocalQueue) queueafs.Usage {
 	if features.Enabled(features.AdmissionFairSharingAnchorAtQuotaReservation) &&
 		cache.ClusterQueueUsesAdmissionFairSharing(cqName) {
 		return lq.ReservedUsage()
@@ -1944,7 +2000,7 @@ func (r *WorkloadReconciler) updateAfsConsumedUsage(log logr.Logger, wl *kueue.W
 	// ledger while holding the cache lock, so do not read the cache inside Update.
 	newUsage := afsAccountedUsage(r.cache, wl.Status.Admission.ClusterQueue, cacheLq)
 
-	var settled corev1.ResourceList
+	var settled queueafs.Usage
 	updated := r.queues.AfsUsageLedger.Update(lqKey, func(old queueafs.UsageLedgerEntry, found bool) queueafs.UsageLedgerEntry {
 		lastUpdate := old.LastUpdate
 		if !found {
@@ -1958,21 +2014,21 @@ func (r *WorkloadReconciler) updateAfsConsumedUsage(log logr.Logger, wl *kueue.W
 		if lastUpdate.After(now) {
 			storedLastUpdate = lastUpdate
 		}
-		newConsumed := afs.CalculateDecayedConsumed(old.Resources, newUsage, elapsed, r.admissionFSConfig.UsageHalfLifeTime.Seconds())
+		newConsumed := afs.CalculateDecayedConsumed(old.Usage, newUsage, elapsed, r.admissionFSConfig.UsageHalfLifeTime.Seconds())
 		// Fold exactly the pushed amount and drop the record in the same write,
 		// so a repeated settlement folds nothing and other Workloads' pending
 		// penalties are untouched. No record (e.g. pushed before a manager
 		// restart) folds nothing; restart recovery is out of scope.
 		remaining, penalty := old.WithoutPenalty(wlKey)
 		settled = penalty
-		remaining.Resources = resource.MergeResourceListKeepSum(newConsumed, penalty)
+		remaining.Usage = newConsumed.Add(penalty)
 		remaining.LastUpdate = storedLastUpdate
 		return remaining
 	})
 	if len(settled) > 0 {
 		log.V(5).Info("Entry penalty settled into consumed usage", "penalty", settled, "remaining", updated.PendingPenalty())
 	}
-	log.V(5).Info("Updated AFS consumed usage", "consumed", updated.Resources)
+	log.V(5).Info("Updated AFS consumed usage", "consumed", updated.Usage)
 }
 
 func (r *WorkloadReconciler) notifyWatchers(oldWl, newWl *kueue.Workload) {

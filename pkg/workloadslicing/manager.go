@@ -61,9 +61,50 @@ func (r *Manager) EnsureWorkloadSlices(
 		return nil, true, fmt.Errorf("failed to find active workload slices: %w", err)
 	}
 
-	// An evicted slice can still own running Pods. Return it to the job
-	// reconciler until its reservation is released, unless an admitted
-	// replacement has already taken ownership of those Pods.
+	if wl := evictedSliceOwningPods(workloads); wl != nil {
+		return wl, true, nil
+	}
+
+	var wl *kueue.Workload
+	switch len(workloads) {
+	case 0:
+		// No existing slices found — new slice should be created.
+		return nil, true, nil
+	case 1:
+		wl = &workloads[0]
+	default:
+		if wl, err = normalizeActiveSlices(ctx, r.Client, r.Clock, workloads); err != nil || wl == nil {
+			return nil, true, err
+		}
+	}
+
+	wlCounts := workload.ExtractPodSetCountsFromWorkload(wl)
+
+	if !jobPodSetsCounts.HasSamePodSetKeys(wlCounts) {
+		return nil, false, nil
+	}
+	if !jobPodSetsCounts.EqualTo(wlCounts) {
+		wl, err = r.resizeExistingSlice(ctx, wl, wlCounts, jobPodSetsCounts)
+		return wl, true, err
+	}
+	// With several slices, normalizeActiveSlices first finishes the slices the
+	// selected one replaced. A partially admitted slice gets its scale-up probe
+	// on the next reconcile, when it is the only slice left.
+	if len(workloads) == 1 && isPartiallyAdmitted(wl, wlCounts) {
+		if workload.HasPendingPreemptionRetainedCount(wl) {
+			klog.FromContext(ctx).V(3).Info("Deferring scale-up probe while a partial-preemption request is pending", "workload", klog.KObj(wl))
+			return wl, true, nil
+		}
+		// The workload was partially admitted, create the full scale up probe
+		return nil, true, nil
+	}
+
+	return wl, true, nil
+}
+
+// evictedSliceOwningPods returns the first evicted slice that still holds quota, since it
+// can own running Pods, skipping slices already replaced by an admitted slice.
+func evictedSliceOwningPods(workloads []kueue.Workload) *kueue.Workload {
 	for i := range workloads {
 		wl := &workloads[i]
 		if !workload.IsEvicted(wl) || !workload.HasQuotaReservation(wl) {
@@ -74,100 +115,44 @@ func (r *Manager) EnsureWorkloadSlices(
 			return key != nil && *key == workload.Key(wl) && workload.IsAdmitted(&candidate) && !workload.IsEvicted(&candidate)
 		})
 		if !replaced {
-			return wl, true, nil
+			return wl
 		}
 	}
+	return nil
+}
 
-	switch len(workloads) {
-	case 0:
-		// No existing slices found — new slice should be created.
-		return nil, true, nil
-
-	case 1:
-		// A single active workload was found.
-		wl := &workloads[0]
-		wlPodSetsCounts := workload.ExtractPodSetCountsFromWorkload(wl)
-
-		// Check if pod sets are structurally compatible (same number and names).
-		if !jobPodSetsCounts.HasSamePodSetKeys(wlPodSetsCounts) {
-			return nil, false, nil
+// resizeExistingSlice updates the slice in place if unadmitted or scaled down, keeps it
+// while a partial-preemption reclaim is pending, and otherwise returns nil to create a new slice.
+func (r *Manager) resizeExistingSlice(
+	ctx context.Context,
+	wl *kueue.Workload,
+	wlCounts, jobCounts workload.PodSetsCounts,
+) (*kueue.Workload, error) {
+	// Allow updating the existing slice if:
+	// a. It hasn't been admitted (no quota reserved), or
+	// b. It's a scale-down event.
+	if !workload.HasQuotaReservation(wl) || ScaledDown(wlCounts, jobCounts) {
+		workload.ApplyPodSetCounts(wl, jobCounts)
+		if err := r.Client.Update(ctx, wl); err != nil {
+			return nil, fmt.Errorf("failed to update workload's pod set counts: %w", err)
 		}
-
-		// If counts match, return the existing workload slice or nil if the workload was partially admitted.
-		if jobPodSetsCounts.EqualTo(wlPodSetsCounts) {
-			if workload.IsAdmitted(wl) {
-				for _, psa := range wl.Status.Admission.PodSetAssignments {
-					if wlPodSetsCounts[psa.Name] > *psa.Count {
-						if workload.HasPendingPreemptionRetainedCount(wl) {
-							klog.FromContext(ctx).V(3).Info("Deferring scale-up probe while a partial-preemption request is pending", "workload", klog.KObj(wl))
-							return wl, true, nil
-						}
-						// The workload was partially admitted, create the full scale up probe
-						return nil, true, nil
-					}
-				}
-			}
-			return wl, true, nil
-		}
-
-		// Allow updating the existing slice if:
-		// a. It hasn't been admitted (no quota reserved), or
-		// b. It's a scale-down event.
-		if !workload.HasQuotaReservation(wl) || ScaledDown(wlPodSetsCounts, jobPodSetsCounts) {
-			workload.ApplyPodSetCounts(wl, jobPodSetsCounts)
-			if err := r.Client.Update(ctx, wl); err != nil {
-				return nil, true, fmt.Errorf("failed to update workload's pod sets counts: %w", err)
-			}
-			return wl, true, nil
-		}
-
-		// Scale-up on an admitted workload. A pending partial-preemption reclaim target means a
-		// preemptor already asked this workload to scale down; keep the current slice until the
-		// reclaim completes instead of creating a larger one.
-		if workload.HasPendingPreemptionRetainedCount(wl) {
-			klog.FromContext(ctx).V(3).Info("Deferring workload slice scale-up while a partial-preemption reclaim target is still pending", "workload", klog.KObj(wl))
-			return wl, true, nil
-		}
-
-		// Scale-up on admitted workload → create a new slice.
-		return nil, true, nil
-
-	default:
-		selectedWorkload, err := normalizeActiveSlices(ctx, r.Client, r.Clock, workloads)
-		if err != nil {
-			return nil, true, err
-		}
-		if selectedWorkload == nil {
-			return nil, true, nil
-		}
-
-		selectedCounts := workload.ExtractPodSetCountsFromWorkload(selectedWorkload)
-
-		if !jobPodSetsCounts.HasSamePodSetKeys(selectedCounts) {
-			return nil, false, nil
-		}
-
-		if jobPodSetsCounts.EqualTo(selectedCounts) {
-			return selectedWorkload, true, nil
-		}
-
-		if !workload.HasQuotaReservation(selectedWorkload) || ScaledDown(selectedCounts, jobPodSetsCounts) {
-			workload.ApplyPodSetCounts(selectedWorkload, jobPodSetsCounts)
-			if err := r.Client.Update(ctx, selectedWorkload); err != nil {
-				return nil, true, fmt.Errorf("failed to update workload pod set counts: %w", err)
-			}
-			return selectedWorkload, true, nil
-		}
-
-		// Scale-up on an admitted workload. A pending partial-preemption reclaim target means a
-		// preemptor already asked this workload to scale down; keep the current slice until the
-		// reclaim completes instead of creating a larger one.
-		if workload.HasPendingPreemptionRetainedCount(selectedWorkload) {
-			klog.FromContext(ctx).V(3).Info("Deferring workload slice scale-up while a partial-preemption reclaim target is still pending", "workload", klog.KObj(selectedWorkload))
-			return selectedWorkload, true, nil
-		}
-
-		// Scale-up on admitted selected workload — create a new slice.
-		return nil, true, nil
+		return wl, nil
 	}
+
+	// Scale-up on an admitted workload. A pending partial-preemption reclaim target means a
+	// preemptor already asked this workload to scale down; keep the current slice until the
+	// reclaim completes instead of creating a larger one.
+	if workload.HasPendingPreemptionRetainedCount(wl) {
+		klog.FromContext(ctx).V(3).Info("Deferring workload slice scale-up while a partial-preemption reclaim target is still pending", "workload", klog.KObj(wl))
+		return wl, nil
+	}
+
+	// Scale-up on an admitted workload -> create a new slice.
+	return nil, nil
+}
+
+// isPartiallyAdmitted reports whether wl is admitted with fewer Pods than it requests in some pod set.
+func isPartiallyAdmitted(wl *kueue.Workload, counts workload.PodSetsCounts) bool {
+	return workload.IsAdmitted(wl) &&
+		slices.ContainsFunc(wl.Status.Admission.PodSetAssignments, func(psa kueue.PodSetAssignment) bool { return counts[psa.Name] > *psa.Count })
 }
