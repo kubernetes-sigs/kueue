@@ -238,6 +238,7 @@ func (b *multiKueueAdapter) ResetLocalStatus(ctx context.Context, localClient cl
 		return nil
 	}
 	return clientutil.PatchStatus(ctx, localClient, &localJob, func() (bool, error) {
+		// Change only the fields needed for IsActive to return false.
 		localJob.Status.Active = 0
 		// The API server rejects more ready Pods than active ones.
 		if localJob.Status.Ready != nil {
