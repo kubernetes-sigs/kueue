@@ -77,9 +77,9 @@ func (a *Assignment) CandidateVirtualPods(
 
 		if vPgs != nil {
 			opts.LeafPGForPod = func(replicaIdx int) string {
-				return vPgs.LeafPGForPod(string(podSet.Name), replicaIdx)
+				return vPgs.LeafPGForPod(podSet.Name, replicaIdx)
 			}
-			opts.PodIndexOffset = vPgs.PodIndexOffset(string(podSet.Name))
+			opts.PodIndexOffset = vPgs.PodIndexOffset(podSet.Name)
 		}
 
 		pods, err := was.CandidateVirtualPodsForPodSet(wl.Obj, podSet, psAssignment.Count, opts)
