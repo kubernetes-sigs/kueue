@@ -17,7 +17,7 @@ limitations under the License.
 package dra
 
 import (
-	"hash/fnv"
+	"hash/maphash"
 	"maps"
 	"slices"
 
@@ -193,13 +193,20 @@ func (s *deviceState) poolsGeneration(pools []poolKey) uint64 {
 	return highest
 }
 
-// fingerprint hashes the parts, so equal fingerprints stand for equal parts.
+// fingerprintSeed is the seed of every fingerprint, which are only compared with others
+// of this process.
+var fingerprintSeed = maphash.MakeSeed()
+
+// fingerprint hashes the parts, so equal fingerprints stand for equal parts. Fingerprints
+// are summed, so the hash must mix well: sums of FNV hashes are equal for names such as
+// {gpu-0, gpu-3} and {gpu-1, gpu-2}.
 func fingerprint(parts ...string) uint64 {
-	h := fnv.New64a()
+	var h maphash.Hash
+	h.SetSeed(fingerprintSeed)
 	for _, part := range parts {
-		// The hash.Hash interface never returns an error from Write.
-		_, _ = h.Write([]byte(part))
-		_, _ = h.Write([]byte{0})
+		// A maphash.Hash never returns an error from a write.
+		_, _ = h.WriteString(part)
+		_ = h.WriteByte(0)
 	}
 	return h.Sum64()
 }

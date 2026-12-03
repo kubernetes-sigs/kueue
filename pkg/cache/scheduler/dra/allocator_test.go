@@ -389,6 +389,49 @@ func TestCheckerCountsAcrossSnapshots(t *testing.T) {
 		Pool("shared-pool", 1, 1).
 		Device("gpu-0").Device("gpu-1").
 		Obj()
+	// gpu-0 is the only device of model a. A claim of another Pod holds two devices.
+	oneModelA := testingdra.MakeResourceSlice("gpu-node-slice", "gpu.example.com").
+		NodeName("gpu-node").
+		Pool("gpu-pool", 1, 1).
+		Device("gpu-0").Attribute("model", "a").
+		Device("gpu-1").Attribute("model", "b").
+		Device("gpu-2").Attribute("model", "b").
+		Device("gpu-3").Attribute("model", "b").
+		Obj()
+	modelATemplate := utiltesting.MakeResourceClaimTemplate("gpu-template", "default").DeviceRequest("gpu", "gpu.example.com", 1).Obj()
+	modelATemplate.Spec.Spec.Devices.Requests[0].Exactly.Selectors = []resourceapi.DeviceSelector{{
+		CEL: &resourceapi.CELDeviceSelector{Expression: "device.attributes['gpu.example.com'].model == 'a'"},
+	}}
+	holdsGPU1And2 := utiltesting.MakeResourceClaim("held", "other").
+		DeviceRequest("gpu", "gpu.example.com", 2).
+		Allocated("gpu", "gpu.example.com", "gpu-pool", "gpu-1", "gpu-2").
+		Obj()
+	holdsGPU0And3 := utiltesting.MakeResourceClaim("held", "other").
+		DeviceRequest("gpu", "gpu.example.com", 2).
+		Allocated("gpu", "gpu.example.com", "gpu-pool", "gpu-0", "gpu-3").
+		Obj()
+	// Two pools of two drivers, each with a device named gpu-0, and a claim for driver a.
+	driverAGPU := testingdra.MakeResourceSlice("slice-a", "a.example.com").
+		NodeName("gpu-node").
+		Pool("pool-a", 1, 1).
+		Device("gpu-0").
+		Obj()
+	driverBGPU := testingdra.MakeResourceSlice("slice-b", "b.example.com").
+		NodeName("gpu-node").
+		Pool("pool-b", 1, 1).
+		Device("gpu-0").
+		Obj()
+	driverATemplate := utiltesting.MakeResourceClaimTemplate("gpu-template", "default").DeviceRequest("gpu", "gpu.example.com", 1).Obj()
+	driverATemplate.Spec.Spec.Devices.Requests[0].Exactly.Selectors = []resourceapi.DeviceSelector{{
+		CEL: &resourceapi.CELDeviceSelector{Expression: "device.driver == 'a.example.com'"},
+	}}
+	nodeWithZeros := testingnode.MakeNode("gpu-node").Label("key-0", "0").Label("key-1", "0").Obj()
+	nodeWithOnes := testingnode.MakeNode("gpu-node").Label("key-0", "1").Label("key-1", "1").Obj()
+	fourGPUsForKey0Zero := fourGPUs.DeepCopy()
+	fourGPUsForKey0Zero.Spec.NodeName = nil
+	fourGPUsForKey0Zero.Spec.NodeSelector = &corev1.NodeSelector{NodeSelectorTerms: []corev1.NodeSelectorTerm{{
+		MatchExpressions: []corev1.NodeSelectorRequirement{{Key: "key-0", Operator: corev1.NodeSelectorOpIn, Values: []string{"0"}}},
+	}}}
 	fourGPUsInZoneA := fourGPUs.DeepCopy()
 	fourGPUsInZoneA.Spec.NodeName = nil
 	fourGPUsInZoneA.Spec.NodeSelector = &corev1.NodeSelector{NodeSelectorTerms: []corev1.NodeSelectorTerm{{
@@ -522,6 +565,29 @@ func TestCheckerCountsAcrossSnapshots(t *testing.T) {
 			last:      snapshot{node: gpuNode},
 			wantFirst: 3, wantLast: 2,
 		},
+		// The three cases below have equal sums of FNV hashes before and after the change.
+		"other devices are taken, as many as before": {
+			objects:   []client.Object{oneModelA, modelATemplate, holdsGPU1And2},
+			first:     snapshot{node: gpuNode},
+			update:    []client.Object{holdsGPU0And3},
+			last:      snapshot{node: gpuNode},
+			wantFirst: 1, wantLast: 0,
+		},
+		"a DeviceTaintRule moves to a device of the same name in another pool": {
+			featureGates: map[featuregate.Feature]bool{features.KueueDRAIntegrationDeviceTaints: true},
+			objects: []client.Object{driverAGPU, driverBGPU, driverATemplate,
+				utiltesting.MakeDeviceTaintRule("rule", "k").Driver("a.example.com").Device("gpu-0").Obj()},
+			first:     snapshot{node: gpuNode},
+			update:    []client.Object{utiltesting.MakeDeviceTaintRule("rule", "k").Driver("b.example.com").Device("gpu-0").Obj()},
+			last:      snapshot{node: gpuNode},
+			wantFirst: 0, wantLast: 1,
+		},
+		"two labels of the node change": {
+			objects:   []client.Object{fourGPUsForKey0Zero, gpuTemplate},
+			first:     snapshot{node: nodeWithZeros},
+			last:      snapshot{node: nodeWithOnes},
+			wantFirst: 4, wantLast: 0,
+		},
 		"the node leaves the zone that the slice selects": {
 			objects:   []client.Object{fourGPUsInZoneA, gpuTemplate},
 			first:     snapshot{node: nodeInZoneA},
@@ -597,12 +663,13 @@ func TestCheckerCountsAcrossSnapshots(t *testing.T) {
 				if err != nil {
 					t.Fatalf("Snapshot %d: FindFeasibleNodes returned error: %v", i, err)
 				}
-				var got int32
+				var got simulator.DevicePodLimit
 				if len(feasible) > 0 {
-					got = feasible[0].(*testCandidate).devicePodLimit.Pods
+					got = feasible[0].(*testCandidate).devicePodLimit
 				}
-				if got != step.want {
-					t.Errorf("Snapshot %d: Pod limit = %d, want %d", i, got, step.want)
+				want := simulator.DevicePodLimit{Pods: step.want, PodsWithLeader: step.want}
+				if diff := cmp.Diff(want, got); diff != "" {
+					t.Errorf("Snapshot %d: unexpected Pod limit (-want,+got):\n%s", i, diff)
 				}
 			}
 		})
@@ -647,8 +714,9 @@ func TestCheckerReadsCountsOfEarlierSnapshot(t *testing.T) {
 		if len(feasible) != 1 {
 			t.Fatalf("Snapshot %d: got %d feasible nodes, want 1", i, len(feasible))
 		}
-		if got := feasible[0].(*testCandidate).devicePodLimit.Pods; got != want {
-			t.Errorf("Snapshot %d: Pod limit = %d, want %d", i, got, want)
+		wantLimit := simulator.DevicePodLimit{Pods: want, PodsWithLeader: want}
+		if diff := cmp.Diff(wantLimit, feasible[0].(*testCandidate).devicePodLimit); diff != "" {
+			t.Errorf("Snapshot %d: unexpected Pod limit (-want,+got):\n%s", i, diff)
 		}
 		for _, key := range counts.get().Keys() {
 			counts.get().Add(key, countEntry{fit: 1, exact: true}, countCacheTTL)

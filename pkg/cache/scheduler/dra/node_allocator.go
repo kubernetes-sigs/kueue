@@ -217,7 +217,7 @@ func sliceFingerprint(slice *resourceapi.ResourceSlice) uint64 {
 	sum := fingerprint("slice", slice.Name, string(slice.UID), slice.ResourceVersion)
 	for i := range slice.Spec.Devices {
 		for _, taint := range slice.Spec.Devices[i].Taints {
-			sum += fingerprint("taint", slice.Spec.Devices[i].Name, taint.Key, taint.Value, string(taint.Effect))
+			sum += fingerprint("taint", slice.Name, slice.Spec.Devices[i].Name, taint.Key, taint.Value, string(taint.Effect))
 		}
 	}
 	return sum
