@@ -168,7 +168,7 @@ func NewClusterQueueCmd(clientGetter clientgetter.ClientGetter, streams generici
 			if err != nil {
 				return err
 			}
-			err = o.Validate()
+			err = o.validate()
 			if err != nil {
 				return err
 			}
@@ -277,25 +277,50 @@ func (o *ClusterQueueOptions) Complete(clientGetter clientgetter.ClientGetter, c
 	return nil
 }
 
-// Validate validates required fields are set to support structured generation
-func (o *ClusterQueueOptions) Validate() error {
+// validate checks that the name is set and that the enum flags have allowed values.
+func (o *ClusterQueueOptions) validate() error {
 	if len(o.Name) == 0 {
 		return errors.New("name must be specified")
 	}
 
-	if !slices.Contains(validQueueingStrategies, o.QueueingStrategy) {
-		return fmt.Errorf(`invalid %s value (%v). Must be "BestEffortFIFO" or "StrictFIFO"`, queuingStrategy, o.QueueingStrategy)
+	if err := validateEnumFlag(queuingStrategy, o.QueueingStrategy, validQueueingStrategies); err != nil {
+		return err
 	}
 
-	if !slices.Contains(validReclaimWithinCohortPolicies, o.ReclaimWithinCohort) {
-		return fmt.Errorf(`invalid %s value (%v). Must be "Never", "LowerPriority", or "Any"`, reclaimWithinCohort, o.ReclaimWithinCohort)
+	if err := validateEnumFlag(reclaimWithinCohort, o.ReclaimWithinCohort, validReclaimWithinCohortPolicies); err != nil {
+		return err
 	}
 
-	if !slices.Contains(validPreemptionWithinClusterQueuePolicies, o.PreemptionWithinClusterQueue) {
-		return fmt.Errorf(`invalid %s value (%v). Must be "Never", "LowerPriority", or "LowerOrNewerEqualPriority"`, preemptionWithinClusterQueue, o.PreemptionWithinClusterQueue)
+	if err := validateEnumFlag(preemptionWithinClusterQueue, o.PreemptionWithinClusterQueue, validPreemptionWithinClusterQueuePolicies); err != nil {
+		return err
 	}
 
 	return nil
+}
+
+func validateEnumFlag[T ~string](flagName string, value T, allowed []T) error {
+	if value == "" || slices.Contains(allowed, value) {
+		return nil
+	}
+
+	quoted := make([]string, len(allowed))
+	for i, v := range allowed {
+		quoted[i] = fmt.Sprintf("%q", v)
+	}
+
+	var allowedList string
+	switch len(quoted) {
+	case 0:
+		allowedList = ""
+	case 1:
+		allowedList = quoted[0]
+	case 2:
+		allowedList = quoted[0] + " or " + quoted[1]
+	default:
+		allowedList = strings.Join(quoted[:len(quoted)-1], ", ") + ", or " + quoted[len(quoted)-1]
+	}
+
+	return fmt.Errorf("invalid %s value (%s). Must be %s", flagName, value, allowedList)
 }
 
 // Run create clusterqueue

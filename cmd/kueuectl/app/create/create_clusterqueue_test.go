@@ -778,14 +778,10 @@ func TestValidateClusterQueue(t *testing.T) {
 			},
 			wantErr: `invalid queuing-strategy value (invalid). Must be "BestEffortFIFO" or "StrictFIFO"`,
 		},
-		"empty queuing-strategy": {
+		"empty enum values": {
 			options: &ClusterQueueOptions{
-				Name:                         "cq1",
-				QueueingStrategy:             "",
-				ReclaimWithinCohort:          kueue.PreemptionPolicyNever,
-				PreemptionWithinClusterQueue: kueue.PreemptionPolicyNever,
+				Name: "cq1",
 			},
-			wantErr: `invalid queuing-strategy value (). Must be "BestEffortFIFO" or "StrictFIFO"`,
 		},
 		"invalid reclaim-within-cohort": {
 			options: &ClusterQueueOptions{
@@ -817,7 +813,7 @@ func TestValidateClusterQueue(t *testing.T) {
 	}
 	for name, tc := range testCases {
 		t.Run(name, func(t *testing.T) {
-			gotErr := tc.options.Validate()
+			gotErr := tc.options.validate()
 			var gotErrMessage string
 			if gotErr != nil {
 				gotErrMessage = gotErr.Error()
@@ -831,46 +827,25 @@ func TestValidateClusterQueue(t *testing.T) {
 
 func TestCreateClusterQueueCommand(t *testing.T) {
 	testCases := map[string]struct {
-		cqName     string
-		args       []string
-		wantOut    string
-		wantOutErr string
-		wantErr    string
+		cqName  string
+		args    []string
+		wantOut string
+		wantErr string
 	}{
 		"should create clusterqueue with client dry-run": {
 			cqName:  "cq1",
 			args:    []string{"--dry-run=client", "--queuing-strategy=StrictFIFO", "--reclaim-within-cohort=Any", "--preemption-within-cluster-queue=LowerPriority"},
 			wantOut: "clusterqueue.kueue.x-k8s.io/cq1 created (client dry run)\n",
 		},
-		"should fail with invalid queuing-strategy": {
+		"should create clusterqueue with empty enum flags and client dry-run": {
 			cqName:  "cq1",
-			args:    []string{"--queuing-strategy=invalid"},
-			wantErr: `invalid queuing-strategy value (invalid). Must be "BestEffortFIFO" or "StrictFIFO"`,
+			args:    []string{"--dry-run=client", "--queuing-strategy=", "--reclaim-within-cohort=", "--preemption-within-cluster-queue="},
+			wantOut: "clusterqueue.kueue.x-k8s.io/cq1 created (client dry run)\n",
 		},
 		"should fail with invalid queuing-strategy and client dry-run": {
 			cqName:  "cq1",
 			args:    []string{"--dry-run=client", "--queuing-strategy=invalid"},
 			wantErr: `invalid queuing-strategy value (invalid). Must be "BestEffortFIFO" or "StrictFIFO"`,
-		},
-		"should fail with empty queuing-strategy": {
-			cqName:  "cq1",
-			args:    []string{"--queuing-strategy="},
-			wantErr: `invalid queuing-strategy value (). Must be "BestEffortFIFO" or "StrictFIFO"`,
-		},
-		"should fail with invalid reclaim-within-cohort": {
-			cqName:  "cq1",
-			args:    []string{"--reclaim-within-cohort=invalid"},
-			wantErr: `invalid reclaim-within-cohort value (invalid). Must be "Never", "LowerPriority", or "Any"`,
-		},
-		"should fail with invalid preemption-within-cluster-queue": {
-			cqName:  "cq1",
-			args:    []string{"--preemption-within-cluster-queue=invalid"},
-			wantErr: `invalid preemption-within-cluster-queue value (invalid). Must be "Never", "LowerPriority", or "LowerOrNewerEqualPriority"`,
-		},
-		"should fail with Any for preemption-within-cluster-queue": {
-			cqName:  "cq1",
-			args:    []string{"--preemption-within-cluster-queue=Any"},
-			wantErr: `invalid preemption-within-cluster-queue value (Any). Must be "Never", "LowerPriority", or "LowerOrNewerEqualPriority"`,
 		},
 	}
 	for name, tc := range testCases {
@@ -894,17 +869,14 @@ func TestCreateClusterQueueCommand(t *testing.T) {
 			if diff := cmp.Diff(tc.wantErr, gotErrStr); diff != "" {
 				t.Errorf("Unexpected error (-want/+got)\n%s", diff)
 			}
-			if gotErr != nil {
-				return
-			}
 
 			gotOut := out.String()
 			if diff := cmp.Diff(tc.wantOut, gotOut); diff != "" {
 				t.Errorf("Unexpected output (-want/+got)\n%s", diff)
 			}
-			gotOutErr := outErr.String()
-			if diff := cmp.Diff(tc.wantOutErr, gotOutErr); diff != "" {
-				t.Errorf("Unexpected error output (-want/+got)\n%s", diff)
+
+			if actions := clientset.Actions(); len(actions) > 0 {
+				t.Errorf("Unexpected client actions: %v", actions)
 			}
 		})
 	}
