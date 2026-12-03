@@ -138,8 +138,9 @@ var _ = ginkgo.Describe("TopologyAwareScheduling for StatefulSet", ginkgo.Label(
 
 	ginkgo.When("A StatefulSet waits for the Pods of a deactivated StatefulSet to leave", func() {
 		ginkgo.It("Should admit a StatefulSet that fits elsewhere in the meantime", func() {
-			// The occupant's Pods keep initializing, and take this long to stop.
-			const stopDelay = 30 * time.Second
+			// The occupant's Pods keep initializing, and ignore SIGTERM for longer than
+			// the spec waits for anything, so they leave only when the spec deletes them.
+			const shutdownDelay = 5 * time.Minute
 			makeStatefulSet := func(name string, replicas int32, topologyAnnotation, value string) *appsv1.StatefulSet {
 				sts := statefulset.MakeStatefulSet(name, ns.Name).
 					Image(e2e.GetAgnHostImage(), e2e.BehaviorWaitForDeletion).
@@ -175,10 +176,22 @@ var _ = ginkgo.Describe("TopologyAwareScheduling for StatefulSet", ginkgo.Label(
 			occupant.Spec.Template.Spec.InitContainers = []corev1.Container{{
 				Name:  "init",
 				Image: e2e.GetAgnHostImage(),
-				Args:  append(slices.Clone(e2e.BehaviorWaitForDeletion), fmt.Sprintf("--delay-shutdown=%d", int(stopDelay.Seconds()))),
+				Args:  append(slices.Clone(e2e.BehaviorWaitForDeletion), fmt.Sprintf("--delay-shutdown=%d", int(shutdownDelay.Seconds()))),
 			}}
-			occupant.Spec.Template.Spec.TerminationGracePeriodSeconds = new(int64((2 * stopDelay).Seconds()))
+			occupant.Spec.Template.Spec.TerminationGracePeriodSeconds = new(int64((2 * shutdownDelay).Seconds()))
 			behavioral.MustCreate(ctx, k8sClient, occupant)
+			// Force-deleting the occupant's Pods lets them leave. The deferred call also
+			// releases them if the spec fails, before the namespace is deleted.
+			releaseOccupant := func() {
+				pods := &corev1.PodList{}
+				if err := k8sClient.List(ctx, pods, client.InNamespace(ns.Name), client.MatchingLabels(occupant.Spec.Selector.MatchLabels)); err != nil {
+					return
+				}
+				for i := range pods.Items {
+					_ = client.IgnoreNotFound(k8sClient.Delete(ctx, &pods.Items[i], client.GracePeriodSeconds(0)))
+				}
+			}
+			defer releaseOccupant()
 			gomega.Eventually(func(g gomega.Gomega) {
 				pods := listPods(g, occupant)
 				g.Expect(pods).To(gomega.HaveLen(2))
@@ -197,7 +210,7 @@ var _ = ginkgo.Describe("TopologyAwareScheduling for StatefulSet", ginkgo.Label(
 			waiting := makeStatefulSet("waiting", 2, kueue.PodSetRequiredTopologyAnnotation, utiltesting.DefaultRackTopologyLevel)
 			behavioral.MustCreate(ctx, k8sClient, waiting)
 
-			ginkgo.By("deactivating the occupant, whose Pods then take " + stopDelay.String() + " to leave")
+			ginkgo.By("deactivating the occupant, whose Pods then keep terminating")
 			behavioral.DeactivateWorkload(ctx, k8sClient, workloadKey(occupant))
 			gomega.Eventually(func(g gomega.Gomega) {
 				wl := &kueue.Workload{}
@@ -216,10 +229,11 @@ var _ = ginkgo.Describe("TopologyAwareScheduling for StatefulSet", ginkgo.Label(
 				g.Expect(workload.IsAdmitted(wl)).To(gomega.BeTrue())
 			}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
 			occupantPods := listPods(gomega.Default, occupant)
-			gomega.Expect(occupantPods).To(gomega.HaveLen(2), "the occupant's Pods left before the bystander was admitted")
+			gomega.Expect(occupantPods).To(gomega.HaveLen(2))
 			gomega.Expect(occupantPods).To(gomega.HaveEach(gomega.HaveField("DeletionTimestamp", gomega.Not(gomega.BeNil()))))
 
 			ginkgo.By("admitting the waiting StatefulSet once the occupant's Pods leave")
+			releaseOccupant()
 			expectReadyReplicas(waiting, 2, behavioral.LongTimeout)
 			expectReadyReplicas(bystander, 1, behavioral.Timeout)
 		})
