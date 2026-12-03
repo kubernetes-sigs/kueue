@@ -14,7 +14,7 @@ See the License for the specific language governing permissions and
 limitations under the License.
 */
 
-package create
+package workload
 
 import (
 	"context"
@@ -22,6 +22,7 @@ import (
 	"fmt"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/google/go-cmp/cmp"
 	"github.com/google/go-cmp/cmp/cmpopts"
@@ -31,19 +32,22 @@ import (
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/validation/field"
+	"k8s.io/component-base/metrics/testutil"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 
 	kueue "sigs.k8s.io/kueue/apis/kueue/v1beta2"
+	"sigs.k8s.io/kueue/pkg/metrics"
+	"sigs.k8s.io/kueue/pkg/util/roletracker"
 	utiltesting "sigs.k8s.io/kueue/pkg/util/testing"
+	testingmetrics "sigs.k8s.io/kueue/pkg/util/testing/metrics"
 	utiltestingapi "sigs.k8s.io/kueue/pkg/util/testing/v1beta2"
 )
 
 func TestCreate(t *testing.T) {
-	owner := &corev1.Pod{
-		Name:      "test-owner",
-		Namespace: metav1.NamespaceDefault,
-	}
+	owner := &corev1.Pod{}
+	owner.Name = "test-owner"
+	owner.Namespace = metav1.NamespaceDefault
 	ownerKey := types.NamespacedName{Name: owner.Name, Namespace: owner.Namespace}
 	wlName := "test-wl"
 
@@ -182,6 +186,115 @@ func TestCreate(t *testing.T) {
 			}
 			if !tc.wantCreated && !apierrors.IsNotFound(getErr) {
 				t.Errorf("Expected Workload not to be created, got error: %v", getErr)
+			}
+		})
+	}
+}
+
+func TestRecordWorkloadCreationLatency(t *testing.T) {
+	var (
+		testJobName        = "test-job"
+		testLocalQueueName = kueue.LocalQueueName("test-lq")
+	)
+
+	makeOwner := func() client.Object {
+		obj := &corev1.Pod{}
+		obj.Name = testJobName
+		obj.Namespace = metav1.NamespaceDefault
+		obj.UID = types.UID(testJobName)
+		return obj
+	}
+	recordLQ := func(fn func()) { fn() }
+
+	testCases := map[string]struct {
+		jobKind                   string
+		job                       client.Object
+		recordLocalQueueMetrics   func(func())
+		expectedLatency           float64
+		expectedLocalQueueLatency *float64
+	}{
+		"LeaderWorkerSet": {
+			jobKind:                   "LeaderWorkerSet",
+			job:                       makeOwner(),
+			recordLocalQueueMetrics:   recordLQ,
+			expectedLatency:           5.0,
+			expectedLocalQueueLatency: new(5.0),
+		},
+		"GenericJob": {
+			jobKind:                   "Job",
+			job:                       makeOwner(),
+			recordLocalQueueMetrics:   recordLQ,
+			expectedLatency:           5.0,
+			expectedLocalQueueLatency: new(5.0),
+		},
+		"StatefulSet": {
+			jobKind:                   "StatefulSet",
+			job:                       makeOwner(),
+			recordLocalQueueMetrics:   recordLQ,
+			expectedLatency:           5.0,
+			expectedLocalQueueLatency: new(5.0),
+		},
+		"unknown LocalQueue": {
+			jobKind:                 "Job",
+			job:                     makeOwner(),
+			recordLocalQueueMetrics: func(func()) {},
+			expectedLatency:         5.0,
+		},
+		"nil LocalQueue metrics recorder": {
+			jobKind:         "Job",
+			job:             makeOwner(),
+			expectedLatency: 5.0,
+		},
+	}
+
+	for name, tc := range testCases {
+		t.Run(name, func(t *testing.T) {
+			metrics.WorkloadCreationLatency.Reset()
+			metrics.LocalQueueWorkloadCreationLatency.Reset()
+
+			baseTime := time.Now().Truncate(time.Second)
+			jobCreationTime := baseTime.Add(-5 * time.Second)
+
+			tc.job.SetCreationTimestamp(metav1.NewTime(jobCreationTime))
+
+			wl := utiltestingapi.MakeWorkload("job-test-job", metav1.NamespaceDefault).Queue(testLocalQueueName).Obj()
+			wl.CreationTimestamp = metav1.NewTime(baseTime)
+
+			// Absence is checked by collecting the series; WithLabelValues would create it.
+			lqLabels := map[string]string{"name": string(testLocalQueueName), "namespace": metav1.NamespaceDefault}
+
+			tc.job.SetGeneration(2)
+			recordWorkloadCreationLatency(t.Context(), tc.job, tc.jobKind, wl, tc.recordLocalQueueMetrics, nil, nil)
+			if count, err := testutil.GetHistogramMetricCount(metrics.WorkloadCreationLatency.WithLabelValues(tc.jobKind, roletracker.RoleStandalone)); err != nil || count != 0 {
+				t.Errorf("Expecting metric count 0 for generation > 1, got count %d, err %v", count, err)
+			}
+			if got := testingmetrics.CollectFilteredGaugeVec(metrics.LocalQueueWorkloadCreationLatency, lqLabels); len(got) != 0 {
+				t.Errorf("Expecting no LocalQueue series for generation > 1, got %v", got)
+			}
+
+			tc.job.SetGeneration(1)
+			recordWorkloadCreationLatency(t.Context(), tc.job, tc.jobKind, wl, tc.recordLocalQueueMetrics, nil, nil)
+
+			val, err := testutil.GetHistogramMetricValue(metrics.WorkloadCreationLatency.WithLabelValues(tc.jobKind, roletracker.RoleStandalone))
+			if err != nil {
+				t.Fatalf("Failed to get histogram metric value: %v", err)
+			}
+			if val != tc.expectedLatency {
+				t.Errorf("Expecting metric value %f, got %f", tc.expectedLatency, val)
+			}
+			if tc.expectedLocalQueueLatency == nil {
+				if got := testingmetrics.CollectFilteredGaugeVec(metrics.LocalQueueWorkloadCreationLatency, lqLabels); len(got) != 0 {
+					t.Errorf("Expecting no LocalQueue series, got %v", got)
+				}
+			} else {
+				lqVal, err := testutil.GetHistogramMetricValue(metrics.LocalQueueWorkloadCreationLatency.WithLabelValues(
+					string(testLocalQueueName), metav1.NamespaceDefault, tc.jobKind, roletracker.RoleStandalone))
+				if err != nil {
+					t.Fatalf("Failed to get LocalQueue histogram metric value: %v", err)
+				}
+				if lqVal != *tc.expectedLocalQueueLatency {
+					t.Errorf("Expecting LocalQueue metric value %f, got %f", *tc.expectedLocalQueueLatency, lqVal)
+				}
 			}
 		})
 	}

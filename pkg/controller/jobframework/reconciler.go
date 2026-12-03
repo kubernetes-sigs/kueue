@@ -73,7 +73,6 @@ import (
 	"sigs.k8s.io/kueue/pkg/util/slices"
 	"sigs.k8s.io/kueue/pkg/util/waitforpodsready"
 	"sigs.k8s.io/kueue/pkg/workload"
-	workloadcreate "sigs.k8s.io/kueue/pkg/workload/create"
 	workloadpatching "sigs.k8s.io/kueue/pkg/workload/patching"
 	"sigs.k8s.io/kueue/pkg/workloadslicing"
 )
@@ -2597,7 +2596,7 @@ func (r *JobReconciler) handleJobWithNoWorkload(ctx context.Context, job Generic
 	if err != nil {
 		return err
 	}
-	_, err = workloadcreate.Create(ctx, r.client, r.record, object, job.GVK().Kind, wl, r.queues, r.customLabels, r.RoleTracker())
+	_, err = workload.Create(ctx, r.client, r.record, object, job.GVK().Kind, wl, RecordLocalQueueMetrics(r.queues, wl), r.customLabels, r.RoleTracker())
 	return err
 }
 

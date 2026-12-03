@@ -60,7 +60,6 @@ import (
 	utilstatefulset "sigs.k8s.io/kueue/pkg/util/statefulset"
 	"sigs.k8s.io/kueue/pkg/util/waitforpodsready"
 	"sigs.k8s.io/kueue/pkg/workload"
-	workloadcreate "sigs.k8s.io/kueue/pkg/workload/create"
 )
 
 const (
@@ -480,7 +479,7 @@ func (r *Reconciler) createPrebuiltWorkload(ctx context.Context, sts *appsv1.Sta
 		return err
 	}
 
-	_, err = workloadcreate.Create(ctx, r.client, r.record, sts, sts.GroupVersionKind().Kind, createdWorkload, r.queues, r.customLabels, r.roleTracker)
+	_, err = workload.Create(ctx, r.client, r.record, sts, sts.GroupVersionKind().Kind, createdWorkload, jobframework.RecordLocalQueueMetrics(r.queues, createdWorkload), r.customLabels, r.roleTracker)
 	return err
 }
 

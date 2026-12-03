@@ -64,7 +64,6 @@ import (
 	utilslices "sigs.k8s.io/kueue/pkg/util/slices"
 	"sigs.k8s.io/kueue/pkg/util/waitforpodsready"
 	"sigs.k8s.io/kueue/pkg/workload"
-	workloadcreate "sigs.k8s.io/kueue/pkg/workload/create"
 )
 
 const (
@@ -261,7 +260,7 @@ func (r *Reconciler) createWorkload(ctx context.Context, ds *disaggregatedsetv1.
 	if err := jobframework.PrepareWorkloadPriority(ctx, r.client, r.record, ds, wl, nil); err != nil {
 		return fmt.Errorf("preparing the priority of Workload %s of slice %d: %w", wlRef, slice, err)
 	}
-	created, err := workloadcreate.Create(ctx, r.client, r.record, ds, gvk.Kind, wl, r.queues, r.customLabels, r.roleTracker)
+	created, err := workload.Create(ctx, r.client, r.record, ds, gvk.Kind, wl, jobframework.RecordLocalQueueMetrics(r.queues, wl), r.customLabels, r.roleTracker)
 	if err != nil {
 		return fmt.Errorf("creating Workload %s of slice %d: %w", wlRef, slice, err)
 	}
