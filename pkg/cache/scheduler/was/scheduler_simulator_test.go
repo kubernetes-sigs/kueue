@@ -2624,3 +2624,108 @@ func TestWASSimulatorFactory_VirtualPodsCaching(t *testing.T) {
 		t.Errorf("expected virtualPods to be pruned to 0, got %d", cacheLen)
 	}
 }
+
+func TestScheduleWorkload_SharedPodSetGroupPodGroup(t *testing.T) {
+	featuregatetesting.SetFeatureGatesDuringTest(t, utilfeature.DefaultFeatureGate, featuregatetesting.FeatureOverrides{
+		kubefeatures.GenericWorkload:                 true,
+		kubefeatures.TopologyAwareWorkloadScheduling: true,
+	})
+	features.SetFeatureGateDuringTest(t, features.SchedulerLibraryDeepIntegration, true)
+
+	const (
+		ns            = "default"
+		blockLabel    = "cloud.com/block"
+		podIndexLabel = "batch.kubernetes.io/job-completion-index"
+	)
+
+	ctx := klog.NewContext(t.Context(), logr.Discard())
+	makeBlockNode := func(name, block, cpu string) *corev1.Node {
+		return testingnode.MakeNode(name).
+			Label(corev1.LabelHostname, name).
+			Label(blockLabel, block).
+			StatusAllocatable(corev1.ResourceList{
+				corev1.ResourceCPU:  resource.MustParse(cpu),
+				corev1.ResourcePods: resource.MustParse("10"),
+			}).
+			Ready().
+			Obj()
+	}
+	// block-a only has 2 nodes with 2 CPU each (cannot fit 3 pods), while block-b has 3 nodes with 4 CPU each
+	nodes := []*corev1.Node{
+		makeBlockNode("a-0", "block-a", "2"),
+		makeBlockNode("a-1", "block-a", "2"),
+		makeBlockNode("b-0", "block-b", "4"),
+		makeBlockNode("b-1", "block-b", "4"),
+		makeBlockNode("b-2", "block-b", "4"),
+	}
+
+	sim := newTestSimulatorWithPodGroups(ctx, t, nodes, nil, nil)
+
+	wl := utiltestingapi.MakeWorkload("wl-group", ns).
+		UID("wl-group-uid").
+		PodSets(
+			*utiltestingapi.MakePodSet("leader", 1).
+				Request(corev1.ResourceCPU, "2").
+				RequiredTopologyRequest(blockLabel).
+				PodIndexLabel(new(podIndexLabel)).
+				PodSetGroup("group-a").
+				Obj(),
+			*utiltestingapi.MakePodSet("worker", 2).
+				Request(corev1.ResourceCPU, "2").
+				RequiredTopologyRequest(blockLabel).
+				PodIndexLabel(new(podIndexLabel)).
+				PodSetGroup("group-a").
+				Obj(),
+		).
+		Obj()
+
+	vpgs, err := BuildVirtualPodGroups(wl)
+	if err != nil {
+		t.Fatalf("BuildVirtualPodGroups failed: %v", err)
+	}
+	if len(vpgs.CompositePodGroups) != 0 {
+		t.Fatalf("expected 0 CompositePodGroups, got %d", len(vpgs.CompositePodGroups))
+	}
+	if len(vpgs.PodGroups) != 1 {
+		t.Fatalf("expected 1 shared PodGroup, got %d", len(vpgs.PodGroups))
+	}
+	if err := sim.AddPodGroup(ctx, vpgs.PodGroups[0]); err != nil {
+		t.Fatalf("AddPodGroup failed: %v", err)
+	}
+
+	var pods []*corev1.Pod
+	for i := range wl.Spec.PodSets {
+		ps := &wl.Spec.PodSets[i]
+		psPods, err := CandidateVirtualPodsForPodSet(wl, ps, ps.Count, CandidatePodOptions{
+			LeafPGForPod: func(replicaIdx int) string {
+				return vpgs.LeafPGForPod(ps.Name, replicaIdx)
+			},
+			PodIndexOffset: vpgs.PodIndexOffset(ps.Name),
+		})
+		if err != nil {
+			t.Fatalf("CandidateVirtualPodsForPodSet(%s) failed: %v", ps.Name, err)
+		}
+		pods = append(pods, psPods.Pods()...)
+	}
+
+	wantIndexes := []string{"0", "1", "2"}
+	for i, pod := range pods {
+		if got := pod.Labels[podIndexLabel]; got != wantIndexes[i] {
+			t.Errorf("pod[%d].Labels[%q] = %q, want %q", i, podIndexLabel, got, wantIndexes[i])
+		}
+	}
+
+	res := sim.ScheduleWorkload(ctx, pods)
+	if res.Error != nil {
+		t.Fatalf("ScheduleWorkload failed: %v", res.Error)
+	}
+	for _, pod := range pods {
+		pl := res.PodPlacements[client.ObjectKeyFromObject(pod)]
+		if pl == nil || !pl.IsSuccess() {
+			t.Fatalf("pod %s was not placed: %+v", pod.Name, pl)
+		}
+		if !strings.HasPrefix(string(pl.Node), "b-") {
+			t.Errorf("expected pod %s in block-b, got node %q", pod.Name, pl.Node)
+		}
+	}
+}
