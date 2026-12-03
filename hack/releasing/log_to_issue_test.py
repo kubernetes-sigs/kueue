@@ -89,7 +89,7 @@ class WorkflowTest(unittest.TestCase):
                         "html_url": "https://example.com/comment",
                         "created_at": "2026-12-01T10:00:00Z",
                         "updated_at": "2026-12-01T10:00:00Z",
-                        "user": {"login": "release-manager", "type": "User"},
+                        "user": {"login": "mbobrovskyi", "type": "User"},
                     }
                     (root / "issue.json").write_text(json.dumps({"title": "Release v0.21.0", "body": ""}))
                     (root / "comments.json").write_text(json.dumps([comment]))
@@ -135,7 +135,7 @@ class WorkflowTest(unittest.TestCase):
                 "html_url": "https://example.com/comment",
                 "created_at": "2026-12-01T10:00:00Z",
                 "updated_at": "2026-12-01T10:00:00Z",
-                "user": {"login": "release-manager", "type": "User"},
+                "user": {"login": "mbobrovskyi", "type": "User"},
             }
             (root / "issue.json").write_text(json.dumps({"title": "Release v0.21.0", "body": current_body}))
             (root / "comments.json").write_text(json.dumps([comment]))
@@ -152,7 +152,7 @@ class WorkflowTest(unittest.TestCase):
             self.assertEqual(0, result.returncode, result.stderr)
             lines = output.read_text().splitlines()
             self.assertIn("command=publish-release", lines)
-            self.assertIn("actor=release-manager", lines)
+            self.assertIn("actor=mbobrovskyi", lines)
             changelog_starts = [index for index, line in enumerate(lines) if line.startswith("changelog<<")]
             self.assertEqual(1, len(changelog_starts))
             self.assertEqual("- New release note", lines[changelog_starts[-1] + 1])
@@ -171,7 +171,7 @@ class WorkflowTest(unittest.TestCase):
                 "html_url": "https://example.com/comment/301",
                 "created_at": "2026-12-01T10:00:00Z",
                 "updated_at": "2026-12-01T10:00:00Z",
-                "user": {"login": "alice", "type": "User"},
+                "user": {"login": "mbobrovskyi", "type": "User"},
             }
             bob_comment = {
                 "id": 302,
@@ -179,7 +179,7 @@ class WorkflowTest(unittest.TestCase):
                 "html_url": "https://example.com/comment/302",
                 "created_at": "2026-12-01T10:00:01Z",
                 "updated_at": "2026-12-01T10:00:01Z",
-                "user": {"login": "bob", "type": "User"},
+                "user": {"login": "outsider", "type": "User"},
             }
             (root / "issue.json").write_text(json.dumps({
                 "title": "Release v0.21.0",
@@ -198,7 +198,7 @@ class WorkflowTest(unittest.TestCase):
             )
             self.assertEqual(1, result.returncode, result.stderr)
             lines = output.read_text().splitlines()
-            self.assertIn("actor=alice", lines)
+            self.assertIn("actor=mbobrovskyi", lines)
             self.assertFalse(any(line.startswith("command=") for line in lines))
             self.assertTrue(any(line.startswith("error_message=") for line in lines))
 
