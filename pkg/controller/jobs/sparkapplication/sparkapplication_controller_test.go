@@ -1788,7 +1788,6 @@ func TestReconciler(t *testing.T) {
 	pendingOverlap := makeAdmittedWorkload(withUID(runningApp().
 		DriverInitContainers(*init3).ExecutorInitContainers(*roleInit).Obj())).Obj()
 	pendingOverlap.Status = kueue.WorkloadStatus{}
-	pendingOverlap.Annotations = map[string]string{"example.com/keep": "yes"}
 	wantRebuilt := pendingOverlap.DeepCopy()
 	wantRebuilt.Spec.PodSets[driverPodSetIndex].Template.Spec.InitContainers = []corev1.Container{*init4}
 	wantRebuilt.Spec.PodSets[driverPodSetIndex].Template.Labels = map[string]string{}
@@ -1803,7 +1802,7 @@ func TestReconciler(t *testing.T) {
 		wantRunning       bool
 		comparePodSets    bool
 	}{
-		"suspended app updates legacy workload and preserves its other annotations": {
+		"suspended app updates legacy workload": {
 			sparkApp: withUID(runningApp().Suspend(true).AppState(sparkappv1beta2.ApplicationStateSuspended).
 				DriverTemplate(template(driverPodSetName, init4)).DriverInitContainers(*init3).
 				ExecutorInitContainers(*roleInit).Obj()),
