@@ -68,7 +68,6 @@ import (
 	utiltolerations "sigs.k8s.io/kueue/pkg/util/tolerations"
 	"sigs.k8s.io/kueue/pkg/util/waitforpodsready"
 	"sigs.k8s.io/kueue/pkg/workload"
-	workloadcreate "sigs.k8s.io/kueue/pkg/workload/create"
 )
 
 const (
@@ -341,7 +340,7 @@ func (r *Reconciler) createWorkload(ctx context.Context, lws *leaderworkersetv1.
 		return fmt.Errorf("preparing priority of Workload %s: %w", klog.KRef(lws.Namespace, workloadName), err)
 	}
 
-	_, err = workloadcreate.Create(ctx, r.client, r.record, lws, lws.GroupVersionKind().Kind, createdWorkload, r.queues, r.customLabels, r.roleTracker)
+	_, err = workload.Create(ctx, r.client, r.record, lws, lws.GroupVersionKind().Kind, createdWorkload, jobframework.RecordLocalQueueMetrics(r.queues, createdWorkload), r.customLabels, r.roleTracker)
 	if err != nil {
 		log.Error(err, "Failed to create Workload")
 		return fmt.Errorf("creating Workload %s: %w", klog.KRef(lws.Namespace, workloadName), err)

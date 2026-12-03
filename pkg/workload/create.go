@@ -14,7 +14,7 @@ See the License for the specific language governing permissions and
 limitations under the License.
 */
 
-package create
+package workload
 
 import (
 	"context"
@@ -28,7 +28,6 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	kueue "sigs.k8s.io/kueue/apis/kueue/v1beta2"
-	qcache "sigs.k8s.io/kueue/pkg/cache/queue"
 	"sigs.k8s.io/kueue/pkg/metrics"
 	"sigs.k8s.io/kueue/pkg/util/api"
 	utilqueue "sigs.k8s.io/kueue/pkg/util/queue"
@@ -53,7 +52,7 @@ func Create(
 	owner client.Object,
 	ownerKind string,
 	wl *kueue.Workload,
-	queues *qcache.Manager,
+	recordLocalQueueMetrics func(fn func()),
 	customLabels *metrics.CustomLabels,
 	tracker *roletracker.RoleTracker,
 ) (bool, error) {
@@ -75,7 +74,7 @@ func Create(
 		ReasonCreatedWorkload,
 		"Created Workload: %v", client.ObjectKeyFromObject(wl),
 	)
-	recordWorkloadCreationLatency(ctx, owner, ownerKind, wl, queues, customLabels, tracker)
+	recordWorkloadCreationLatency(ctx, owner, ownerKind, wl, recordLocalQueueMetrics, customLabels, tracker)
 	return true, nil
 }
 
@@ -84,7 +83,7 @@ func recordWorkloadCreationLatency(
 	job client.Object,
 	jobKind string,
 	wl *kueue.Workload,
-	queues *qcache.Manager,
+	recordLocalQueueMetrics func(fn func()),
 	customLabels *metrics.CustomLabels,
 	tracker *roletracker.RoleTracker,
 ) {
@@ -96,10 +95,9 @@ func recordWorkloadCreationLatency(
 	wlCreationTime := wl.CreationTimestamp.Time
 	latency := wlCreationTime.Sub(jobCreationTime)
 	metrics.RecordWorkloadCreationLatency(jobKind, latency, tracker)
-	lqKey := utilqueue.KeyFromWorkload(wl)
-	// Unit tests and out-of-tree integrations can build reconcilers without WithQueues.
-	if queues != nil {
-		queues.RecordLocalQueueMetrics(lqKey, func() {
+	if recordLocalQueueMetrics != nil {
+		lqKey := utilqueue.KeyFromWorkload(wl)
+		recordLocalQueueMetrics(func() {
 			metrics.RecordLocalQueueWorkloadCreationLatency(metrics.LQRefFromWorkload(wl), jobKind, latency, customLabels.LQGet(lqKey), tracker)
 		})
 	}
