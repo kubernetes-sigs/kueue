@@ -147,26 +147,49 @@ func (b BlockingPreemptionLimit) Message() string {
 // ties by lexicographically smaller Limit name), or nil if both are nil. A non-nil
 // RetryAt elapses sooner than a nil RetryAt.
 func (b *BlockingPreemptionLimit) Earlier(other *BlockingPreemptionLimit) *BlockingPreemptionLimit {
+	if b == nil {
+		return other
+	}
+	if other == nil {
+		return b
+	}
+	if c := compareRetryAt(other.RetryAt, b.RetryAt); c < 0 || (c == 0 && other.Limit < b.Limit) {
+		return other
+	}
+	return b
+}
+
+// Stricter returns whichever of b and other blocks preemption longer (breaking
+// ties by lexicographically smaller Limit name), or nil if both are nil. A nil
+// RetryAt (non-expiring) is stricter than any non-nil RetryAt.
+//
+// Use Stricter when combining multiple exhausted limits blocking the same
+// candidate (all of them must elapse before the candidate becomes eligible),
+// as opposed to Earlier when combining blocking limits across distinct candidates.
+func (b *BlockingPreemptionLimit) Stricter(other *BlockingPreemptionLimit) *BlockingPreemptionLimit {
+	if b == nil {
+		return other
+	}
+	if other == nil {
+		return b
+	}
+	if c := compareRetryAt(other.RetryAt, b.RetryAt); c > 0 || (c == 0 && other.Limit < b.Limit) {
+		return other
+	}
+	return b
+}
+
+// compareRetryAt orders two RetryAt timestamps with nil treated as +infinity.
+func compareRetryAt(a, b *time.Time) int {
 	switch {
+	case a == nil && b == nil:
+		return 0
+	case a == nil:
+		return 1
 	case b == nil:
-		return other
-	case other == nil:
-		return b
-	case b.RetryAt == nil && other.RetryAt == nil:
-		if other.Limit < b.Limit {
-			return other
-		}
-		return b
-	case other.RetryAt == nil:
-		return b
-	case b.RetryAt == nil:
-		return other
-	case other.RetryAt.Before(*b.RetryAt):
-		return other
-	case other.RetryAt.Equal(*b.RetryAt) && other.Limit < b.Limit:
-		return other
+		return -1
 	default:
-		return b
+		return a.Compare(*b)
 	}
 }
 

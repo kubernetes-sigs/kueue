@@ -17,8 +17,6 @@ limitations under the License.
 package limits
 
 import (
-	"time"
-
 	"k8s.io/klog/v2"
 
 	schdcache "sigs.k8s.io/kueue/pkg/cache/scheduler"
@@ -62,14 +60,11 @@ func (b *PreemptionLimitBudget) TryConsume(
 		if b.remaining(limit, consumed.AggregationKey) > 0 {
 			continue
 		}
-		slotTime := b.limiter.snapshot.nextTimeSlot(limit, consumed.AggregationKey)
-		if isStricterBlockingLimit(blockingLimit, limit, slotTime) {
-			blockingLimit = &policy.BlockingPreemptionLimit{
-				Limit:       limit,
-				Aggregation: b.limiter.snapshot.aggregation(limit),
-				RetryAt:     slotTime,
-			}
-		}
+		blockingLimit = blockingLimit.Stricter(&policy.BlockingPreemptionLimit{
+			Limit:       limit,
+			Aggregation: b.limiter.snapshot.aggregation(limit),
+			RetryAt:     b.limiter.snapshot.nextTimeSlot(limit, consumed.AggregationKey),
+		})
 	}
 	if blockingLimit != nil {
 		b.logSkipped(target, blockingLimit, consumedLimits[blockingLimit.Limit].AggregationKey)
@@ -79,26 +74,6 @@ func (b *PreemptionLimitBudget) TryConsume(
 		b.taken.add(limit, consumed.AggregationKey, 1)
 	}
 	return consumedLimits, nil, true
-}
-
-// isStricterBlockingLimit reports whether a blocking limit with name limit and
-// retry time slotTime is stricter than current (breaking ties by
-// lexicographically smaller limit name). A nil slotTime (non-expiring) is
-// stricter than any finite slotTime.
-func isStricterBlockingLimit(current *policy.BlockingPreemptionLimit, limit policy.PreemptionLimitReference, slotTime *time.Time) bool {
-	if current == nil {
-		return true
-	}
-	if current.RetryAt == nil {
-		return slotTime == nil && limit < current.Limit
-	}
-	if slotTime == nil {
-		return true
-	}
-	if slotTime.After(*current.RetryAt) {
-		return true
-	}
-	return slotTime.Equal(*current.RetryAt) && limit < current.Limit
 }
 
 func (b *PreemptionLimitBudget) logSkipped(
