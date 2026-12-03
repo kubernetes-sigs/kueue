@@ -64,6 +64,7 @@ import (
 	utilslices "sigs.k8s.io/kueue/pkg/util/slices"
 	"sigs.k8s.io/kueue/pkg/util/tas"
 	"sigs.k8s.io/kueue/pkg/util/wait"
+	"sigs.k8s.io/kueue/pkg/workload/concurrentadmission"
 	workloadpatching "sigs.k8s.io/kueue/pkg/workload/patching"
 )
 
@@ -744,6 +745,33 @@ func CanBePartiallyAdmitted(wl *kueue.Workload) bool {
 
 func Key(w *kueue.Workload) Reference {
 	return NewReference(w.Namespace, w.Name)
+}
+
+// Aliases returns other Workload references that Pods of w may use in their
+// Workload annotations (all in the namespace of w):
+//   - the slice name of w, when w is a slice of an elastic Job;
+//   - the name of the parent Workload, when w is a ConcurrentAdmission variant.
+//
+// The result does not include Key(w), and has no duplicates.
+func Aliases(w *kueue.Workload) []Reference {
+	if w == nil {
+		return nil
+	}
+	key := Key(w)
+	var aliases []Reference
+	for _, name := range []string{
+		w.Annotations[kueue.WorkloadSliceNameAnnotation],
+		concurrentadmission.GetParentWorkloadName(w),
+	} {
+		if name == "" {
+			continue
+		}
+		alias := NewReference(w.Namespace, name)
+		if alias != key && !slices.Contains(aliases, alias) {
+			aliases = append(aliases, alias)
+		}
+	}
+	return aliases
 }
 
 // ReclaimableCounts returns the reported reclaimable count for each PodSet.
