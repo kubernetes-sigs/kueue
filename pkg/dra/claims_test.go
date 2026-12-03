@@ -87,7 +87,6 @@ func Test_GetResourceRequests(t *testing.T) {
 	}{
 		"An Exactly request on a logical resource named cpu is charged in whole units": {
 			extraObjects: []runtime.Object{testingdra.MakeDeviceClass("test-deviceclass-1").Obj()},
-			mappings:     []configapi.DeviceClassMapping{},
 			modifyWL: func(w *kueue.Workload) {
 				w.Spec.PodSets[0].Template.Spec.ResourceClaims = []corev1.PodResourceClaim{
 					{Name: "req-1", ResourceClaimTemplateName: new("claim-tmpl-1")},
@@ -126,6 +125,7 @@ func Test_GetResourceRequests(t *testing.T) {
 		},
 		"Unmapped DeviceClass returns error": {
 			extraObjects: []runtime.Object{testingdra.MakeDeviceClass("test-deviceclass-1").Obj()},
+			mappings:     []configapi.DeviceClassMapping{},
 			wantErr: field.ErrorList{
 				field.NotFound(field.NewPath("spec", "podSets").Index(0).Child("template", "spec", "resourceClaims").Index(0).Child("resourceClaimTemplateName"), ""),
 			},
@@ -1884,9 +1884,6 @@ func Test_GetResourceRequests(t *testing.T) {
 			}
 
 			ctx, _ := utiltesting.ContextWithLog(t)
-			if testMapper == nil {
-				testMapper = NewResourceMapper()
-			}
 			sliceCache := NewResourceSliceCache(baseClient)
 			got, err := GetResourceRequestsForResourceClaimTemplates(ctx, baseClient, sliceCache, testMapper, wlCopy, tc.skipDeviceClassCheck)
 
