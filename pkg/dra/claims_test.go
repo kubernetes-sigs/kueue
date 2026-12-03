@@ -713,10 +713,6 @@ func Test_GetResourceRequests(t *testing.T) {
 			},
 		},
 		"DeviceClass selectors exclude devices matching the request selector": {
-			workload: utiltestingapi.MakeWorkload("wl", "ns1").
-				PodSets(*utiltestingapi.MakePodSet("main", 1).
-					ResourceClaimTemplate("req-filtered", "claim-tmpl-cel-filtered").Obj()).
-				Obj(),
 			extraObjects: []runtime.Object{
 				utiltesting.MakeResourceClaimTemplate("claim-tmpl-cel-filtered", "ns1").
 					DeviceRequest("req", "gpu-class", 2).
@@ -735,12 +731,12 @@ func Test_GetResourceRequests(t *testing.T) {
 					Device("nic-1").
 					Obj(),
 			},
-			wantErr: field.ErrorList{
-				field.InternalError(
-					field.NewPath("spec", "podSets").Index(0).Child("template", "spec", "resourceClaims").Index(0).Child("devices", "requests").Index(0).Child("exactly", "selectors"),
-					errors.New(""),
-				),
-			},
+			workload: utiltestingapi.MakeWorkload("wl", "ns1").
+				PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 1).
+					ResourceClaimTemplate("req-filtered", "claim-tmpl-cel-filtered").
+					Obj()).
+				Obj(),
+			wantErr: celPoolError,
 		},
 		"CEL selectors with unsatisfiable expression returns error": {
 			extraObjects: []runtime.Object{
