@@ -185,7 +185,7 @@ func (r *nodeReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.
 
 	if !nodeExists {
 		log.V(3).Info("Node not found. Marking as failed immediately")
-		if features.Enabled(features.TASReplaceNodeOnPodTermination) {
+		if features.Enabled(features.TASReplaceNodeOnPodTermination) && features.Enabled(features.TASKeepNodeWithSucceededPods) {
 			affectedWorkloads, err = r.withoutCompletedWorkloads(ctx, req.Name, affectedWorkloads)
 			if err != nil {
 				return ctrl.Result{}, err
@@ -510,7 +510,8 @@ func (r *nodeReconciler) checkPodsOnNode(
 		return workloadHealthCheck{status: workloadHealthUnknown}, fmt.Errorf("failed to list scheduled pods on node %s: %w", nodeName, err)
 	}
 	status := workloadUnhealthy
-	if hasProgressingPods(boundPods) || allAssignedPodsSucceeded(wl, hostname, slices.Concat(boundPods, nodeSelectorAssignedPods)) {
+	if hasProgressingPods(boundPods) ||
+		(features.Enabled(features.TASKeepNodeWithSucceededPods) && allAssignedPodsSucceeded(wl, hostname, slices.Concat(boundPods, nodeSelectorAssignedPods))) {
 		status = workloadHealthy
 	}
 	return workloadHealthCheck{status: status, podsToTerminate: getPodsToTerminate(nodeSelectorAssignedPods)}, nil
@@ -527,6 +528,10 @@ type podIndex struct {
 // TopologyAssignment places on the node has completed, so no pod of the
 // workload needs to run on the node again.
 //
+// The workload's reclaimablePods must also cover the completed indexes on the
+// node, because only the job integration knows whether a succeeded Pod is
+// replaced; integrations that do not report reclaimablePods keep the node unhealthy.
+//
 // Completion is tracked per pod index rather than per Pod object: an index can
 // have several Pods (for example, a failed Pod and its successful retry, or two
 // Pods created for the same index), and only one success counts. When a Pod's
@@ -534,7 +539,7 @@ type podIndex struct {
 //
 // hostname is the node's kubernetes.io/hostname label, used by the TopologyAssignment.
 func allAssignedPodsSucceeded(wl *kueue.Workload, hostname string, pods []*corev1.Pod) bool {
-	if wl.Status.Admission == nil {
+	if !features.Enabled(features.ReclaimablePods) || wl.Status.Admission == nil {
 		return false
 	}
 	succeeded := make(map[podIndex]bool)
@@ -560,10 +565,18 @@ func allAssignedPodsSucceeded(wl *kueue.Workload, hostname string, pods []*corev
 		}
 		completedCount[key.podSet]++
 	}
+	reclaimable := workload.ReclaimableCounts(wl)
 	for i := range wl.Status.Admission.PodSetAssignments {
 		psa := &wl.Status.Admission.PodSetAssignments[i]
 		// Indexes whose Pods are not created yet still need the node.
 		if completedCount[psa.Name] < utiltas.PodCountOnNodeInPodSetAssignment(psa, hostname) {
+			return false
+		}
+		// A succeeded Pod is not run again only when the job reports it as
+		// reclaimable. For example, a Job with more completions than parallelism
+		// runs its next index in the slot that the succeeded Pod freed, and a
+		// serving workload replaces its succeeded Pods.
+		if completedCount[psa.Name] > reclaimable[psa.Name] {
 			return false
 		}
 	}
