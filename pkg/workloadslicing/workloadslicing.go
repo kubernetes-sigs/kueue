@@ -369,14 +369,15 @@ const (
 // The finish is conditioned on the resourceVersion of predecessor.
 // A deactivation that lands after the finish is ignored, because a finished slice no longer represents the job.
 // When keepReactivated is set and predecessor is reactivated before it is finished, the handover stops, see stopHandover.
-// That also holds when the reactivation lands after an earlier reconcile deactivated a replacement, see deactivatedForHandover.
+// That also holds when the reactivation lands after an earlier reconcile started the handover, see handoverStarted.
 // The retries of the finish are described in finishFromCurrentCopy.
 func finishReplacedSlice(ctx context.Context, clnt client.Client, clk clock.Clock, predecessor *kueue.Workload, message string, workloads []kueue.Workload, keepReactivated bool) error {
 	if workload.IsActive(predecessor) {
-		// An earlier reconcile deactivated a replacement for the handover and did not finish predecessor, which a user then reactivated.
+		// A handover from predecessor started in an earlier reconcile, which did not finish predecessor, and a user then reactivated predecessor.
+		// Until predecessor is finished, a marked replacement is never evidence that an active predecessor was replaced, whatever writes of the handover landed.
 		// The handover stops as if the reactivation had landed during it.
-		// A replacement deactivated by a user carries no mark, and predecessor is finished as replaced, as before.
-		if keepReactivated && slices.ContainsFunc(replacementsOf(workloads, predecessor), deactivatedForHandover) {
+		// A replacement that a user deactivated carries no mark, and predecessor is finished as replaced, as before.
+		if keepReactivated && slices.ContainsFunc(replacementsOf(workloads, predecessor), handoverStarted) {
 			return stopHandover(ctx, clnt, clk, predecessor, descendantsOf(workloads, predecessor))
 		}
 		return workload.Finish(ctx, clnt, predecessor, kueue.WorkloadSliceReplaced, message, clk)
@@ -515,11 +516,13 @@ func deletingDeactivatedReplacement(workloads []kueue.Workload) *kueue.Workload 
 	return nil
 }
 
-// deactivatedForHandover reports whether wl is a deactivated replacement that Kueue deactivated for a handover from the slice that it replaces.
+// handoverStarted reports whether a handover from the slice that wl replaces has started, which its first write records on wl.
+// Every later write of the handover, and the workload controller's deactivation that a DeactivationTarget condition triggers, comes after that mark.
+// So every partial state of the handover is marked, whether wl is still active, has a pending deactivation target, or is deactivated.
 // The state alone cannot tell this: a user can deactivate a replacement while the slice it replaces is unfinished, and the two states look the same.
-func deactivatedForHandover(wl *kueue.Workload) bool {
+func handoverStarted(wl *kueue.Workload) bool {
 	_, marked := wl.Annotations[WorkloadSliceDeactivatedForHandover]
-	return marked && !workload.IsActive(wl)
+	return marked
 }
 
 // descendantsOf returns the workloads in workloads that replace predecessor, directly or through other listed workloads.
