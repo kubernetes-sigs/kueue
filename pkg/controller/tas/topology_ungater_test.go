@@ -4799,6 +4799,16 @@ func TestTopologyUngater_ElasticJobs_Reconciler(t *testing.T) {
 			elasticTAS:              true,
 			wantTopologyAssignments: map[string]*kueue.TopologyAssignment{"replacement": survivorAssignment},
 		},
+		"shrink without a slice size releases capacity like an unsliced PodSet": {
+			workloads: []kueue.Workload{*origin.Clone().Obj(), *shrinking.Clone().
+				PodSets(*utiltestingapi.MakePodSet("workers", 2).
+					SliceRequiredTopologyRequest(corev1.LabelHostname).Obj()).Obj()},
+			pods:                    []corev1.Pod{*survivor.Clone().Obj(), *secondSurvivor.Clone().Obj()},
+			wantPods:                []corev1.Pod{*survivor.Clone().Obj(), *secondSurvivor.Clone().Obj()},
+			nodes:                   shrinkNodes,
+			elasticTAS:              true,
+			wantTopologyAssignments: map[string]*kueue.TopologyAssignment{"replacement": survivorAssignment},
+		},
 		"shrink retains capacity when reclaiming is disabled": {
 			workloads: []kueue.Workload{*origin.Clone().Obj(), *shrinking.Clone().
 				ReclaimablePods(kueue.ReclaimablePod{Name: "workers", Count: 1}).Obj()},

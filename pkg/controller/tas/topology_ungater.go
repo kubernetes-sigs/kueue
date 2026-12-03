@@ -349,14 +349,9 @@ func (r *topologyUngater) reconcileElasticShrink(ctx context.Context, wl *kueue.
 	}
 	before := wl
 	wl = wl.DeepCopy()
-	counts := workload.ExtractPodSetCountsFromWorkload(wl)
+	counts := workload.PodSetsCountsAfterReclaim(wl)
 	psNameToTopologyRequest := workload.PodSetNameToTopologyRequest(wl)
 	rankOffsets := utiltasranks.PodSetRankOffsets(wl.Status.Admission.PodSetAssignments, psNameToTopologyRequest)
-	if features.Enabled(features.ReclaimablePods) {
-		for name, reclaimed := range workload.ReclaimableCounts(wl) {
-			counts[name] -= min(reclaimed, counts[name])
-		}
-	}
 	changed := false
 	var nodeNotFoundErr error
 	for i := range wl.Status.Admission.PodSetAssignments {
@@ -391,19 +386,15 @@ func (r *topologyUngater) reconcileElasticShrink(ctx context.Context, wl *kueue.
 func (r *topologyUngater) trimPodSetTopologyAssignment(ctx context.Context, wl *kueue.Workload, psa *kueue.PodSetAssignment,
 	count int32, psReq *kueue.PodSetTopologyRequest, rankOffset int32) (trimmed, deferred bool, err error) {
 	log := ctrl.LoggerFrom(ctx)
-	sliceSize := int32(1)
-	if constraints := utiltas.PodSetSliceRequiredTopologyConstraints(psReq); len(constraints) > 0 {
-		// The outermost layer is first, and its size is a multiple of the inner ones.
-		sliceSize = constraints[0].Size
-	}
+	sliceSize := utiltas.OutermostSliceSize(psReq)
 	// A slice PodSet keeps whole slices, so it rounds the count up to the slice size.
+	// An unset slice size (0) is treated as unsliced.
 	sliced := count > 0 && sliceSize > 1
 	keep := count
 	if sliced {
 		keep = (count + sliceSize - 1) / sliceSize * sliceSize
 	}
-	assignment := utiltas.InternalFrom(psa.TopologyAssignment)
-	total := utiltas.CountPodsInAssignment(assignment)
+	total := utiltas.TotalPodCount(psa.TopologyAssignment)
 	if keep >= total {
 		return false, false, nil
 	}
@@ -426,6 +417,7 @@ func (r *topologyUngater) trimPodSetTopologyAssignment(ctx context.Context, wl *
 			return false, false, nil
 		}
 	}
+	assignment := utiltas.InternalFrom(psa.TopologyAssignment)
 	domainCounts := make([]int32, len(assignment.Domains))
 	domainIndexes := make(map[utiltas.TopologyDomainID]int, len(assignment.Domains))
 	for j, domain := range assignment.Domains {
