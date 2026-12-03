@@ -181,6 +181,8 @@ type Cache struct {
 	draBackedResources *dra.ExtendedResourceCache
 	// draSelectorsCache is the Cache's own, built lazily on first use.
 	draSelectorsCache schddra.CELCache
+	// draCountCache is the Cache's own, so that the Pod counts of a snapshot serve the next.
+	draCountCache schddra.CountCache
 	// deviceTaintRulesServed is whether the cluster serves DeviceTaintRules, decided at startup.
 	deviceTaintRulesServed bool
 

@@ -521,6 +521,7 @@ func (c *Cache) setupTAS(ctx context.Context, snap *Snapshot) error {
 				AssumedWorkloads:   assumed,
 				Ownership:          podOwnership,
 				DRABackedResources: c.draBackedResources,
+				Counts:             &c.draCountCache,
 			},
 		)
 		snap.NativeNodeEvaluator = snap.DRAChecker.WrapNodeFeasibilityEvaluator(snap.NativeNodeEvaluator)
