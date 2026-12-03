@@ -33,6 +33,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/apimachinery/pkg/util/sets"
 	autoscaling "k8s.io/autoscaler/cluster-autoscaler/apis/provisioningrequest/autoscaling.x-k8s.io/v1"
 	"k8s.io/component-base/featuregate"
 	testingclock "k8s.io/utils/clock/testing"
@@ -996,6 +997,19 @@ func TestReconcile(t *testing.T) {
 			},
 		}).
 		NodeSelector("f2l1", "v1")
+
+	podLevelWorkload := baseWorkload.Clone().PodSets(
+		*utiltestingapi.MakePodSet("ps1", 4).Request(corev1.ResourceCPU, "1").Obj(),
+		*utiltestingapi.MakePodSet("ps2", 3).PodLevelRequest(corev1.ResourceMemory, "1M").Obj(),
+	).Obj()
+	podLevelWorkload.Status.Admission.PodSetAssignments[1] = utiltestingapi.MakePodSetAssignment("ps2").
+		Assignment(corev1.ResourceMemory, "flv2", "3M").Count(3).Obj()
+	podLevelTemplate := baseTemplate2.Clone().
+		Containers(*utiltesting.MakeContainer().Name("c").Image(placeholderImage).Obj()).
+		ControllerReference(autoscaling.SchemeGroupVersion.WithKind("ProvisioningRequest"), "wl-check1-1", "").Obj()
+	podLevelTemplate.Template.Spec.Resources = &corev1.ResourceRequirements{
+		Requests: corev1.ResourceList{corev1.ResourceMemory: resource.MustParse("1M")},
+	}
 
 	// Tenant-precreated PodTemplate at the deterministic name; must be replaced, not reused.
 	foreignTemplate1 := utiltesting.MakePodTemplate("ppt-wl-check1-1-ps1", TestNamespace).
@@ -2477,6 +2491,30 @@ func TestReconcile(t *testing.T) {
 					Message:   `Created ProvisioningRequest: "wl-check1-1"`,
 				},
 			},
+		},
+		"when a PodSet requests managed memory at pod level": {
+			workload: podLevelWorkload,
+			checks:   []kueue.AdmissionCheck{*baseCheck.DeepCopy()},
+			flavors:  []kueue.ResourceFlavor{*baseFlavor1.DeepCopy(), *baseFlavor2.DeepCopy()},
+			configs:  []kueue.ProvisioningRequestConfig{*baseConfig.Clone().WithManagedResource(corev1.ResourceMemory).Obj()},
+			wantWorkloads: map[string]*kueue.Workload{
+				podLevelWorkload.Name: podLevelWorkload.DeepCopy(),
+			},
+			wantRequests: map[string]*autoscaling.ProvisioningRequest{
+				"wl-check1-1": utiltestingapi.MakeProvisioningRequest("wl-check1-1", TestNamespace).
+					Label(constants.ManagedByKueueLabelKey, constants.ManagedByKueueLabelValue).
+					PodSet("ppt-wl-check1-1-ps2", 3).
+					ProvisioningClass("class1").WithParameter("p1", "v1").Obj(),
+			},
+			wantTemplates: map[string]*corev1.PodTemplate{
+				podLevelTemplate.Name: podLevelTemplate,
+			},
+			wantEvents: []utiltesting.EventRecord{{
+				Key:       client.ObjectKeyFromObject(podLevelWorkload),
+				EventType: corev1.EventTypeNormal,
+				Reason:    "ProvisioningRequestCreated",
+				Message:   `Created ProvisioningRequest: "wl-check1-1"`,
+			}},
 		},
 		"when request is needed for one PodSet (resource limit)": {
 			workload: (&utiltestingapi.WorkloadWrapper{Workload: *baseWorkload.DeepCopy()}).Limit("example.com/gpu", "1").Obj(),
@@ -4481,6 +4519,87 @@ func TestUpdateCheckMessage(t *testing.T) {
 			}
 			if diff := cmp.Diff(tc.wantMessage, checkState.Message); diff != "" {
 				t.Errorf("unexpected message (-want/+got):\n%s", diff)
+			}
+		})
+	}
+}
+
+func TestPodUses(t *testing.T) {
+	cases := map[string]struct {
+		podSet           *kueue.PodSet
+		managedResources []corev1.ResourceName
+		want             bool
+	}{
+		"pod-level CPU request": {
+			podSet:           utiltestingapi.MakePodSet("main", 1).PodLevelRequest(corev1.ResourceCPU, "2").Obj(),
+			managedResources: []corev1.ResourceName{corev1.ResourceCPU},
+			want:             true,
+		},
+		"pod-level memory request": {
+			podSet:           utiltestingapi.MakePodSet("main", 1).PodLevelRequest(corev1.ResourceMemory, "1Gi").Obj(),
+			managedResources: []corev1.ResourceName{corev1.ResourceMemory},
+			want:             true,
+		},
+		"pod-level resource limit": {
+			podSet:           utiltestingapi.MakePodSet("main", 1).PodLevelLimit(corev1.ResourceCPU, "2").Obj(),
+			managedResources: []corev1.ResourceName{corev1.ResourceCPU},
+			want:             true,
+		},
+		"nonmatching pod-level resource": {
+			podSet:           utiltestingapi.MakePodSet("main", 1).PodLevelRequest(corev1.ResourceMemory, "1Gi").Obj(),
+			managedResources: []corev1.ResourceName{corev1.ResourceCPU},
+		},
+		"container request with nil pod-level resources": {
+			podSet:           utiltestingapi.MakePodSet("main", 1).Request(corev1.ResourceCPU, "2").Obj(),
+			managedResources: []corev1.ResourceName{corev1.ResourceCPU},
+			want:             true,
+		},
+		"container resource limit": {
+			podSet:           utiltestingapi.MakePodSet("main", 1).Limit(corev1.ResourceCPU, "2").Obj(),
+			managedResources: []corev1.ResourceName{corev1.ResourceCPU},
+			want:             true,
+		},
+		"init container request": {
+			podSet: utiltestingapi.MakePodSet("main", 1).
+				InitContainers(*utiltesting.MakeContainer().Name("init").WithResourceReq(corev1.ResourceCPU, "2").Obj()).Obj(),
+			managedResources: []corev1.ResourceName{corev1.ResourceCPU},
+			want:             true,
+		},
+		"init container limit": {
+			podSet: utiltestingapi.MakePodSet("main", 1).
+				InitContainers(*utiltesting.MakeContainer().Name("init").WithResourceLimit(corev1.ResourceCPU, "2").Obj()).Obj(),
+			managedResources: []corev1.ResourceName{corev1.ResourceCPU},
+			want:             true,
+		},
+		"container request with nonmatching pod-level resources": {
+			podSet:           utiltestingapi.MakePodSet("main", 1).PodLevelRequest(corev1.ResourceMemory, "1Gi").Request(corev1.ResourceCPU, "2").Obj(),
+			managedResources: []corev1.ResourceName{corev1.ResourceCPU},
+			want:             true,
+		},
+		"no resource declarations": {
+			podSet:           utiltestingapi.MakePodSet("main", 1).Obj(),
+			managedResources: []corev1.ResourceName{corev1.ResourceCPU},
+		},
+		"empty pod-level resources": {
+			podSet: utiltestingapi.MakePodSet("main", 1).
+				PodSpec(corev1.PodSpec{Resources: &corev1.ResourceRequirements{}}).Obj(),
+			managedResources: []corev1.ResourceName{corev1.ResourceCPU},
+		},
+		"empty resource set": {
+			podSet: utiltestingapi.MakePodSet("main", 1).PodLevelRequest(corev1.ResourceCPU, "2").Request(corev1.ResourceCPU, "1").Obj(),
+		},
+		"zero quantity still declares the resource": {
+			podSet:           utiltestingapi.MakePodSet("main", 1).Request(corev1.ResourceCPU, "0").Obj(),
+			managedResources: []corev1.ResourceName{corev1.ResourceCPU},
+			want:             true,
+		},
+	}
+
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			got := podUses(&tc.podSet.Template.Spec, sets.New(tc.managedResources...))
+			if diff := cmp.Diff(tc.want, got); diff != "" {
+				t.Errorf("Unexpected managed resource match (-want/+got):\n%s", diff)
 			}
 		})
 	}

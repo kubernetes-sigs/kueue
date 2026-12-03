@@ -246,6 +246,19 @@ func (j *JobWrapper) Request(r corev1.ResourceName, v string) *JobWrapper {
 	return j
 }
 
+// PodLevelRequest adds a pod-level resource request to the pod template spec.
+func (j *JobWrapper) PodLevelRequest(r corev1.ResourceName, v string) *JobWrapper {
+	podSpec := &j.Spec.Template.Spec
+	if podSpec.Resources == nil {
+		podSpec.Resources = &corev1.ResourceRequirements{}
+	}
+	if podSpec.Resources.Requests == nil {
+		podSpec.Resources.Requests = corev1.ResourceList{}
+	}
+	podSpec.Resources.Requests[r] = resource.MustParse(v)
+	return j
+}
+
 // Limit adds a resource limit to the default container.
 func (j *JobWrapper) Limit(r corev1.ResourceName, v string) *JobWrapper {
 	j.Spec.Template.Spec.Containers[0].Resources.Limits[r] = resource.MustParse(v)
