@@ -108,14 +108,14 @@ func BreakConnection(ctx context.Context, cli client.Client, cluster *kueue.Mult
 
 	ginkgo.By(fmt.Sprintf("breaking the connection to %s", clusterKey), func() {
 		setSecretKubeConfig(ctx, cli, secretKey, unreachableKubeConfig(originalKubeConfig))
-		expectClusterActive(ctx, cli, clusterKey, metav1.ConditionFalse, "ClientConnectionFailed")
+		ExpectClusterActive(ctx, cli, clusterKey, metav1.ConditionFalse, "ClientConnectionFailed")
 	})
 
 	return func() {
 		ginkgo.GinkgoHelper()
 		ginkgo.By(fmt.Sprintf("restoring the connection to %s", clusterKey), func() {
 			setSecretKubeConfig(ctx, cli, secretKey, originalKubeConfig)
-			expectClusterActive(ctx, cli, clusterKey, metav1.ConditionTrue, "Active")
+			ExpectClusterActive(ctx, cli, clusterKey, metav1.ConditionTrue, "Active")
 		})
 	}
 }
@@ -145,7 +145,7 @@ func unreachableKubeConfig(kubeConfig []byte) []byte {
 	return out
 }
 
-func expectClusterActive(ctx context.Context, cli client.Client, clusterKey client.ObjectKey, status metav1.ConditionStatus, reason string) {
+func ExpectClusterActive(ctx context.Context, cli client.Client, clusterKey client.ObjectKey, status metav1.ConditionStatus, reason string) {
 	ginkgo.GinkgoHelper()
 	gomega.Eventually(func(g gomega.Gomega) {
 		cluster := &kueue.MultiKueueCluster{}
