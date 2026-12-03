@@ -146,6 +146,21 @@ E2E_K8S_FULL_VERSION=1.37.0 make test-e2e-baseline
 
 For running a subset of tests, see [Running subset of tests](#running-subset-of-integration-or-e2e-tests).
 
+### Manager coverage
+
+To collect coverage from the manager, opt in on both the image build and test run:
+
+```shell
+E2E_COVERAGE=true make kind-image-build test-e2e-baseline
+E2E_COVERAGE=true make kind-image-build test-multikueue-e2e-baseline
+```
+
+Collection stops the manager at teardown and requires the default `E2E_MODE=ci`.
+It writes `filtered.cov`, `filtered.html`, `junit_coverage.xml`, and raw counters
+under `ARTIFACTS`. MultiKueue combines the management and worker clusters.
+See the [collection and aggregation design](https://github.com/kubernetes-sigs/kueue/blob/main/hack/testing/e2e-coverage.md)
+for failure handling and Prow activation.
+
 ### DEV mode (keep the cluster)
 
 Use `E2E_MODE=dev` to create-or-reuse a kind cluster, rebuild/redeploy Kueue, run tests, and keep the cluster running for fast reruns and post-test investigation:

@@ -147,6 +147,7 @@ verify-checks: \
 	verify-kind-k8s-main-image-build \
 	verify-generate-code \
 	verify-merge-unit-coverage \
+	verify-e2e-coverage \
 	verify-fetch-prow-merged-coverage \
 	verify-image-build-test \
 	verify-issue-assignee-cap-test \
@@ -413,6 +414,10 @@ verify-generate-code: ## Validate go install retries in generate-code without ne
 .PHONY: verify-merge-unit-coverage
 verify-merge-unit-coverage: ## Test the unit-shard coverage merge script offline.
 	bash $(PROJECT_DIR)/hack/testing/merge-unit-coverage_test.sh
+
+.PHONY: verify-e2e-coverage
+verify-e2e-coverage: ## Validate manager coverage collection and graceful teardown without clusters.
+	python3 $(PROJECT_DIR)/hack/testing/e2e-coverage_test.py
 
 .PHONY: verify-fetch-prow-merged-coverage
 verify-fetch-prow-merged-coverage: ## Validate the Prow merged-coverage fetch script with stubbed GitHub and GCS data.

@@ -38,6 +38,10 @@
 #
 # Everything is read anonymously from the public bucket and from public git;
 # the pod needs no credentials.
+#
+# COVERAGE_KIND=e2e uses E2E_COVERAGE_JOBS (space-separated presubmit names),
+# checks their E2E_COVERAGE=true environment, and writes under ARTIFACTS/e2e.
+# Unit coverage and its shard-count guard remain the default.
 
 set -o errexit -o nounset -o pipefail
 
@@ -49,6 +53,11 @@ REPO_DIR=${REPO_DIR:-.}
 # pass it, because setting UNIT_TOTAL_SHARDS aborts the build at parse time.
 UNIT_COVERAGE_SHARDS=${UNIT_COVERAGE_SHARDS:-2}
 SHARD_JOB_TEMPLATE=${SHARD_JOB_TEMPLATE:-pull-kueue-test-unit-shard-%d-main}
+# The e2e layer reuses ref/tree matching, with an explicit list of opted-in jobs.
+COVERAGE_KIND=${COVERAGE_KIND:-unit}
+COVERAGE_JOB_COUNT=${UNIT_COVERAGE_SHARDS}
+COVERAGE_DESCRIPTION="unit shards"
+E2E_JOBS=()
 POLL_SECONDS=${POLL_SECONDS:-30}
 # A shard of the same trigger can stay unscheduled for up to its
 # pod_unscheduled_timeout (18m) and then run for up to its timeout (1h).
@@ -111,6 +120,11 @@ check_shard_count() {
   for path in "$@"; do
     [[ -n "${path}" ]] || continue
     pj=$(read_prowjob "${path}") || die "${path} prowjob.json unreadable"
+    if [[ "${COVERAGE_KIND}" == e2e ]]; then
+      value=$("${JQ}" -r '[.spec.pod_spec.containers[]?.env[]? | select(.name=="E2E_COVERAGE") | .value][0] // empty' <<<"${pj}") || value=""
+      [[ "${value}" == true ]] || die "${path} did not run with E2E_COVERAGE=true"
+      continue
+    fi
     # jq -r. A jq error is the same as a missing value.
     value=$("${JQ}" -r '[.spec.pod_spec.containers[]?.env[]? | select(.name=="UNIT_TOTAL_SHARDS") | .value][0] // empty' <<<"${pj}") || value=""
     if [[ ! "${value}" =~ ^[0-9]+$ ]]; then
@@ -123,6 +137,10 @@ check_shard_count() {
 }
 
 shard_job() {
+  if [[ "${COVERAGE_KIND}" == e2e ]]; then
+    printf '%s' "${E2E_JOBS[$1]}"
+    return
+  fi
   # shellcheck disable=SC2059
   printf "${SHARD_JOB_TEMPLATE}" "$1"
 }
@@ -187,6 +205,11 @@ merge_builds() {
   done
   "${GOPHERAGE}" merge "${inputs[@]}" -o "${ARTIFACTS}/filtered.cov"
   "${GOPHERAGE}" junit --threshold 0 "${ARTIFACTS}/filtered.cov" >"${ARTIFACTS}/junit_coverage.xml"
+  if [[ "${COVERAGE_KIND}" == e2e ]]; then
+    sed 's/class_name="go_coverage" name="/class_name="e2e_coverage" name="E2E /g' \
+      "${ARTIFACTS}/junit_coverage.xml" >"${work}/junit.xml"
+    mv "${work}/junit.xml" "${ARTIFACTS}/junit_coverage.xml"
+  fi
   # Prow cloned the tested tree into REPO_DIR; main-module packages resolve
   # without downloading dependencies.
   (cd "${REPO_DIR}" && GOPROXY=off GOFLAGS=-mod=mod go tool cover \
@@ -196,7 +219,7 @@ merge_builds() {
   printf '%s\n' "$@" | "${JQ}" -R . | "${JQ}" -s --arg commit "${commit}" --argjson refs "${refs}" \
     --arg job "${JOB_NAME:-}" '{job: $job, commit: $commit, refs: $refs, shards: .}' \
     >"${ARTIFACTS}/coverage-sources.json"
-  log "Merged statement coverage for ${commit}: $(awk '/name="OVERALL"/ { f = 1 }
+  log "Merged statement coverage for ${commit}: $(awk '/name="(E2E )?OVERALL"/ { f = 1 }
     f && /name="coverage"/ { match($0, /value="[^"]*"/); print substr($0, RSTART + 7, RLENGTH - 8); exit }' \
     "${ARTIFACTS}/junit_coverage.xml")%"
 }
@@ -223,11 +246,11 @@ merge_same_refs() {
     pulls: [.refs.pulls[] | {number, sha}]}' <<<"${JOB_SPEC}")
   pr=$("${JQ}" -r '.refs.pulls[0].number' <<<"${JOB_SPEC}")
   # One comment with every /test line is one trigger, so one base for all.
-  retest=$(for ((i = 0; i < UNIT_COVERAGE_SHARDS; i++)); do printf '/test %s\n' "$(shard_job "${i}")"; done
+  retest=$(for ((i = 0; i < COVERAGE_JOB_COUNT; i++)); do printf '/test %s\n' "$(shard_job "${i}")"; done
     printf '/test %s' "${JOB_NAME:-pull-kueue-test-unit-coverage-main}")
-  log "Waiting for the unit shards on ${want}"
+  log "Waiting for the ${COVERAGE_DESCRIPTION} on ${want}"
   start=$(date +%s)
-  for ((i = 0; i < UNIT_COVERAGE_SHARDS; i++)); do
+  for ((i = 0; i < COVERAGE_JOB_COUNT; i++)); do
     job=$(shard_job "${i}")
     prefix="pr-logs/pull/${ORG_REPO}/${pr}/${job}/"
     seen=""
@@ -326,11 +349,11 @@ pick_exact() {
     t=$(tested_tree "${refs}") || { failed=1; continue; }
     [[ "${t}" == "${tree}" ]] || continue
     echo "${refs}"
-    for ((i = 0; i < UNIT_COVERAGE_SHARDS; i++)); do
+    for ((i = 0; i < COVERAGE_JOB_COUNT; i++)); do
       awk -v i="${i}" -v r="${refs}" '$1 == i && $2 == "success" && $4 == r { print $3; exit }' <<<"${lines}"
     done
     return 0
-  done < <(awk -v n="${UNIT_COVERAGE_SHARDS}" '$2 == "success" && !seen[$4 " " $1]++ {
+  done < <(awk -v n="${COVERAGE_JOB_COUNT}" '$2 == "success" && !seen[$4 " " $1]++ {
       c[$4]++; if (!($4 in order)) { order[$4] = ++k; refs[k] = $4 } }
     END { for (j = 1; j <= k; j++) if (c[refs[j]] == n) print refs[j] }' <<<"${lines}")
   return $((failed ? 2 : 1))
@@ -368,7 +391,7 @@ merge_postsubmit() {
   pr=$(git -C "${REPO_DIR}" log -1 --format=%s "${m}" | sed -nE 's/.*\(#([0-9]+)\)$/\1/p')
 
   if [[ -n "${pr}" ]]; then
-    for ((i = 0; i < UNIT_COVERAGE_SHARDS; i++)); do
+    for ((i = 0; i < COVERAGE_JOB_COUNT; i++)); do
       job=$(shard_job "${i}")
       pr_lines+=$(scan "${job}" "pr-logs/pull/${ORG_REPO}/${pr}/${job}/" \
         | awk -v i="${i}" -v b="${p1}" 'index($3, "\"type\":\"presubmit\"") && index($3, "\"base\":\"" b "\"") { print i, $0 }')$'\n' \
@@ -385,7 +408,7 @@ merge_postsubmit() {
 
   bases=$(git -C "${REPO_DIR}" rev-list --first-parent -n "$((MAX_BATCH + 1))" "${m}" | tail -n +2)
   lines=""
-  for ((i = 0; i < UNIT_COVERAGE_SHARDS; i++)); do
+  for ((i = 0; i < COVERAGE_JOB_COUNT; i++)); do
     job=$(shard_job "${i}")
     lines+=$(scan "${job}" "pr-logs/pull/batch/${job}/" \
       | awk -v i="${i}" -v bases="${bases//$'\n'/ }" 'BEGIN { split(bases, a, " "); for (k in a) ok[a[k]] = 1 }
@@ -409,7 +432,7 @@ merge_postsubmit() {
   candidate=$(awk '$2 == "success" { print $3; exit }' <<<"${pr_lines}")
   [[ -n "${candidate}" ]] || candidate=$(awk '$2 == "success" { print $3; exit }' <<<"${lines}")
   [[ -z "${candidate}" ]] || check_shard_count "${candidate}"
-  skip "no unit shard build tested the tree of ${m} (for example a batch member whose prefix no batch build tested, or unit jobs skipped)" "${m}"
+  skip "no ${COVERAGE_DESCRIPTION%s} build tested the tree of ${m} (for example a batch member whose prefix no batch build tested, or jobs skipped)" "${m}"
 }
 
 main() {
@@ -419,6 +442,26 @@ main() {
   ORG_REPO=$("${JQ}" -r '.refs.org + "_" + .refs.repo' <<<"${JOB_SPEC}")
   # shellcheck disable=SC2016 # jq expressions
   REPO_URL=$("${JQ}" -r '.refs.clone_uri // "https://github.com/\(.refs.org)/\(.refs.repo).git"' <<<"${JOB_SPEC}")
+  case "${COVERAGE_KIND}" in
+    unit)
+      COVERAGE_JOB_COUNT=${UNIT_COVERAGE_SHARDS}
+      COVERAGE_DESCRIPTION="unit shards"
+      ;;
+    e2e)
+      read -r -a E2E_JOBS <<<"${E2E_COVERAGE_JOBS:-}"
+      ((${#E2E_JOBS[@]} > 0)) || die "E2E_COVERAGE_JOBS must list every coverage-enabled presubmit job"
+      local job seen=" "
+      for job in "${E2E_JOBS[@]}"; do
+        [[ "${job}" =~ ^pull-kueue-[a-z0-9-]+$ ]] || die "invalid e2e coverage job: ${job}"
+        [[ "${seen}" != *" ${job} "* ]] || die "duplicate e2e coverage job: ${job}"
+        seen+="${job} "
+      done
+      COVERAGE_JOB_COUNT=${#E2E_JOBS[@]}
+      COVERAGE_DESCRIPTION="e2e suites"
+      ARTIFACTS=${ARTIFACTS}/e2e
+      ;;
+    *) die "unsupported COVERAGE_KIND=${COVERAGE_KIND}" ;;
+  esac
   mkdir -p "${ARTIFACTS}"
   case "$("${JQ}" -r .type <<<"${JOB_SPEC}")" in
     presubmit) merge_same_refs ;;
