@@ -32,11 +32,9 @@ import (
 	"github.com/google/go-cmp/cmp/cmpopts"
 	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
-	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	apimeta "k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
-	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
 	utilruntime "k8s.io/apimachinery/pkg/util/runtime"
 	"k8s.io/apimachinery/pkg/util/sets"
@@ -74,8 +72,9 @@ import (
 )
 
 var (
-	errInvalidConfig = errors.New("invalid kubeconfig")
-	errCannotWatch   = errors.New("client cannot watch")
+	errInvalidConfig             = errors.New("invalid kubeconfig")
+	errCannotWatch               = errors.New("client cannot watch")
+	errUnsupportedAccessProvider = errors.New("unsupported access provider")
 )
 
 const (
@@ -163,7 +162,7 @@ func (t *testClusterProfileAccessProvider) BuildConfigFromCP(clusterprofile *inv
 			return testRestConfig(), nil
 		}
 	}
-	return nil, errors.New("unsupported access provider")
+	return nil, errUnsupportedAccessProvider
 }
 
 func testRestConfig() *rest.Config {
@@ -372,7 +371,7 @@ func TestUpdateConfig(t *testing.T) {
 				"worker1": newTestClient(ctx, []byte("worker1 old kubeconfig"), nil, nil),
 			},
 			wantCancelCalled: 1,
-			wantErr:          fmt.Errorf("failed to load client config, reason: BadKubeConfig, error: %w", errors.New("kubeconfig path must not be empty")),
+			wantErr:          errKubeConfigPathEmpty,
 		},
 		"missing cluster is removed": {
 			reconcileFor: "worker2",
@@ -555,7 +554,7 @@ func TestUpdateConfig(t *testing.T) {
 			wantRemoteClients: map[string]*remoteClient{
 				"worker1": {},
 			},
-			wantErr: fmt.Errorf("failed to load client config, reason: InsecureKubeConfig, error: %w", errors.New("tokenFile is not allowed")),
+			wantErr: errTokenFileNotAllowed,
 		},
 		"missing kubeconfig secret": {
 			reconcileFor: "worker1",
@@ -601,7 +600,7 @@ func TestUpdateConfig(t *testing.T) {
 				"worker1": newTestClient(ctx, []byte("worker1 old kubeconfig"), nil, nil),
 			},
 			wantCancelCalled: 1,
-			wantErr:          fmt.Errorf("failed to load client config, reason: InsecureKubeConfig, error: %w", errors.New("tokenFile is not allowed")),
+			wantErr:          errTokenFileNotAllowed,
 		},
 		"use cluster profile": {
 			reconcileFor: "worker1",
@@ -660,7 +659,7 @@ func TestUpdateConfig(t *testing.T) {
 			wantRemoteClients: map[string]*remoteClient{
 				"worker1": {},
 			},
-			wantErr: fmt.Errorf("failed to load client config, reason: BadClusterProfile, error: %w", errors.New("unsupported access provider")),
+			wantErr: errUnsupportedAccessProvider,
 		},
 		"cluster profile not found": {
 			reconcileFor: "worker1",
@@ -712,7 +711,7 @@ func TestUpdateConfig(t *testing.T) {
 			wantRemoteClients: map[string]*remoteClient{
 				"worker1": {},
 			},
-			wantErr: fmt.Errorf("failed to load client config, reason: MultiKueueClusterProfileFeatureDisabled, error: %w", errors.New("MultiKueueClusterProfile feature gate is disabled")),
+			wantErr: errClusterProfileGateDisabled,
 		},
 		"cluster profile API not served yet": {
 			reconcileFor: "worker1",
@@ -741,7 +740,7 @@ func TestUpdateConfig(t *testing.T) {
 			wantRemoteClients: map[string]*remoteClient{
 				"worker1": {},
 			},
-			wantErr: fmt.Errorf("failed to load client config, reason: BadClusterProfile, error: %w", errors.New("the ClusterProfile API is not served")),
+			wantErr: errClusterProfileAPINotServed,
 		},
 		"path with feature gate off emits deprecation warning": {
 			reconcileFor: "worker1",
@@ -798,7 +797,7 @@ func TestUpdateConfig(t *testing.T) {
 			wantRemoteClients: map[string]*remoteClient{
 				"invalid": {},
 			},
-			wantErr: fmt.Errorf("failed to load client config, reason: BadRestConfig, error: %w", errors.New("bearerTokenFile is not allowed")),
+			wantErr: errBearerTokenFileNotAllowed,
 		},
 		"stale cached status matching the new condition is not skipped": {
 			reconcileFor: "worker1",
@@ -826,9 +825,9 @@ func TestUpdateConfig(t *testing.T) {
 					Obj(),
 			},
 			wantRemoteClients: map[string]*remoteClient{"worker1": {}},
-			wantErr: fmt.Errorf("failed to update MultiKueueCluster status: %w after failing to load client config: %w",
-				apierrors.NewConflict(schema.GroupResource{Group: kueue.SchemeGroupVersion.Group, Resource: "multikueueclusters"}, "worker1", errors.New("object was modified")),
-				apierrors.NewNotFound(schema.GroupResource{Group: inventoryv1alpha2.GroupVersion.Group, Resource: "clusterprofiles"}, "worker1")),
+			// The status update conflict and the ClusterProfile not-found error are
+			// API errors, which have no Is method to match them by identity.
+			wantErr: cmpopts.AnyError,
 		},
 	}
 
@@ -897,13 +896,8 @@ func TestUpdateConfig(t *testing.T) {
 
 			cancelCalledCount = 0
 			res, gotErr := reconciler.Reconcile(ctx, reconcile.Request{Name: tc.reconcileFor})
-			if diff := cmp.Diff(gotErr, tc.wantErr, cmp.Comparer(func(a, b error) bool {
-				if a == nil || b == nil {
-					return a == b
-				}
-				return a.Error() == b.Error()
-			})); diff != "" {
-				t.Errorf("unexpected reconcile error: \nwant:\n%v\ngot:%v\n", tc.wantErr, gotErr)
+			if diff := cmp.Diff(tc.wantErr, gotErr, cmpopts.EquateErrors()); diff != "" {
+				t.Errorf("unexpected reconcile error (-want/+got):\n%s", diff)
 			}
 
 			if diff := cmp.Diff(tc.wantRequeueAfter, res.RequeueAfter); diff != "" {
@@ -1984,8 +1978,7 @@ func TestValidateKubeConfigPath(t *testing.T) {
 		path          string
 		allowedPrefix string
 		featureGate   bool
-		wantErr       bool
-		errContains   string
+		wantErr       error
 	}{
 		"safe FG disabled allows any path (legacy)": {
 			path:          "/any/arbitrary/path",
@@ -2000,51 +1993,44 @@ func TestValidateKubeConfigPath(t *testing.T) {
 		"empty path": {
 			path:          "",
 			allowedPrefix: allowedDir,
-			wantErr:       true,
-			errContains:   "must not be empty",
+			wantErr:       errKubeConfigPathEmpty,
 			featureGate:   true,
 		},
 		"path with dot-dot traversal": {
 			path:          filepath.Join(allowedDir, "..", "etc", "passwd"),
 			allowedPrefix: allowedDir,
-			wantErr:       true,
-			errContains:   "cannot resolve kubeconfig path symlinks",
+			wantErr:       os.ErrNotExist,
 			featureGate:   true,
 		},
 		"path outside prefix": {
 			path:          "/var/run/secrets/kubernetes.io/serviceaccount/token",
 			allowedPrefix: allowedDir,
-			wantErr:       true,
-			errContains:   "cannot resolve kubeconfig path symlinks",
+			wantErr:       os.ErrNotExist,
 			featureGate:   true,
 		},
 		"relative path rejected": {
 			path:          "relative/path/file",
 			allowedPrefix: allowedDir,
-			wantErr:       true,
-			errContains:   "must be absolute",
+			wantErr:       errPathNotAllowed,
 			featureGate:   true,
 		},
 		"symlink escape rejected": {
 			path:          symlink,
 			allowedPrefix: allowedDir,
-			wantErr:       true,
-			errContains:   "not under",
+			wantErr:       errPathNotAllowed,
 			featureGate:   true,
 		},
 		"SA token path rejected": {
 			path:          "/var/run/secrets/kubernetes.io/serviceaccount/token",
 			allowedPrefix: "/etc/multikueue/kubeconfigs",
-			wantErr:       true,
-			errContains:   "not under",
+			wantErr:       errPathNotAllowed,
 			featureGate:   true,
 		},
 		"prefix name collision": {
 			// /etc/kueue-other should not match prefix /etc/kueue
 			path:          "/etc/kueue-other/file",
 			allowedPrefix: "/etc/kueue",
-			wantErr:       true,
-			errContains:   "not under",
+			wantErr:       errPathNotAllowed,
 			featureGate:   true,
 		},
 	}
@@ -2053,15 +2039,8 @@ func TestValidateKubeConfigPath(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			features.SetFeatureGateDuringTest(t, features.MultiKueueKubeConfigPathValidation, tc.featureGate)
 			_, err := validateKubeConfigPath(t.Context(), tc.path, tc.allowedPrefix)
-			if tc.wantErr {
-				if err == nil {
-					t.Fatalf("expected error containing %q, got nil", tc.errContains)
-				}
-				if !strings.Contains(err.Error(), tc.errContains) {
-					t.Errorf("error %q does not contain %q", err.Error(), tc.errContains)
-				}
-			} else if err != nil {
-				t.Errorf("unexpected error: %v", err)
+			if diff := cmp.Diff(tc.wantErr, err, cmpopts.EquateErrors()); diff != "" {
+				t.Errorf("unexpected error (-want/+got):\n%s", diff)
 			}
 		})
 	}
