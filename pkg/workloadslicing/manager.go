@@ -68,6 +68,11 @@ func (r *Manager) EnsureWorkloadSlices(
 		return nil, true, err
 	}
 
+	workloads, err = finishSlicesOfDeactivatedReplacements(ctx, r.Client, r.Clock, workloads)
+	if err != nil {
+		return nil, true, err
+	}
+
 	if wl := evictedSliceOwningPods(workloads); wl != nil {
 		return wl, true, nil
 	}
