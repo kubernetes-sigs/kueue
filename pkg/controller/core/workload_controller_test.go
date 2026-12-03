@@ -1836,9 +1836,9 @@ func TestUpdateSettlesAfsEntryPenalty(t *testing.T) {
 				t.Errorf("HasPendingPenalty() = %t, want %t", hasPending, tc.wantPending)
 			}
 			entry, _ := qManager.AfsUsageLedger.Get(lqKey)
-			cpu := entry.Resources.AsResourceList()[corev1.ResourceCPU]
+			cpu := entry.Usage.AsResourceList()[corev1.ResourceCPU]
 			if folded := !cpu.IsZero(); folded != tc.wantFolded {
-				t.Errorf("penalty folded into consumed usage = %t, want %t (consumed: %v)", folded, tc.wantFolded, entry.Resources)
+				t.Errorf("penalty folded into consumed usage = %t, want %t (consumed: %v)", folded, tc.wantFolded, entry.Usage)
 			}
 		})
 	}
@@ -1932,7 +1932,7 @@ func TestUpdateSettlesAfsEntryPenaltyPerReservation(t *testing.T) {
 			}
 			consumedMilli := func() int64 {
 				entry, _ := qManager.AfsUsageLedger.Get(lqKey)
-				cpu := entry.Resources.AsResourceList()[corev1.ResourceCPU]
+				cpu := entry.Usage.AsResourceList()[corev1.ResourceCPU]
 				return cpu.MilliValue()
 			}
 
@@ -4109,7 +4109,7 @@ func TestUpdateAfsConsumedUsage(t *testing.T) {
 		},
 		"folds into an existing entry and preserves StatusAccounted": {
 			initialEntry: &queueafs.UsageLedgerEntry{
-				Resources:       queueafs.UsageFromResourceList(corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("8")}),
+				Usage:           queueafs.UsageFromResourceList(corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("8")}),
 				LastUpdate:      now,
 				StatusAccounted: true,
 			},
@@ -4123,7 +4123,7 @@ func TestUpdateAfsConsumedUsage(t *testing.T) {
 			// instead of the negative-elapsed path inflating it. The stored
 			// timestamp stays monotonic at the later value rather than rewinding.
 			initialEntry: &queueafs.UsageLedgerEntry{
-				Resources:       queueafs.UsageFromResourceList(corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("8")}),
+				Usage:           queueafs.UsageFromResourceList(corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("8")}),
 				LastUpdate:      now.Add(5 * time.Minute),
 				StatusAccounted: true,
 			},
@@ -4175,7 +4175,7 @@ func TestUpdateAfsConsumedUsage(t *testing.T) {
 			if !found {
 				t.Fatal("expected an AfsUsageLedger entry after settlement")
 			}
-			gotCPU := gotEntry.Resources.AsResourceList()[corev1.ResourceCPU]
+			gotCPU := gotEntry.Usage.AsResourceList()[corev1.ResourceCPU]
 			if gotCPU.MilliValue() != tc.wantCPUMilli {
 				t.Errorf("unexpected consumed CPU: want %dm, got %dm", tc.wantCPUMilli, gotCPU.MilliValue())
 			}
@@ -4246,7 +4246,7 @@ func TestUpdateAfsConsumedUsageReadsAnchoredUsage(t *testing.T) {
 			if !found {
 				t.Fatal("expected an AfsUsageLedger entry after settlement")
 			}
-			gotCPU := gotEntry.Resources.AsResourceList()[corev1.ResourceCPU]
+			gotCPU := gotEntry.Usage.AsResourceList()[corev1.ResourceCPU]
 			if gotCPU.MilliValue() != tc.wantCPUMilli {
 				t.Errorf("unexpected consumed CPU: want %dm, got %dm", tc.wantCPUMilli, gotCPU.MilliValue())
 			}
@@ -4320,7 +4320,7 @@ func TestDeleteSubtractsPendingAfsEntryPenalty(t *testing.T) {
 			qManager.AfsUsageLedger.PeekPenalty(lqKey))
 	}
 	if entry, found := qManager.AfsUsageLedger.Get(lqKey); found {
-		if gotCPU := entry.Resources.AsResourceList()[corev1.ResourceCPU]; !gotCPU.IsZero() {
+		if gotCPU := entry.Usage.AsResourceList()[corev1.ResourceCPU]; !gotCPU.IsZero() {
 			t.Errorf("deletion settled the penalty into consumed usage instead of dropping it: got %s CPU", gotCPU.String())
 		}
 	}
@@ -4421,7 +4421,7 @@ func TestRepeatedAfsSettlementFoldsPenaltyOnce(t *testing.T) {
 	if !found {
 		t.Fatal("expected an AfsUsageLedger entry after settlement")
 	}
-	if gotCPU := entry.Resources.AsResourceList()[corev1.ResourceCPU]; gotCPU.MilliValue() != 2_000 {
+	if gotCPU := entry.Usage.AsResourceList()[corev1.ResourceCPU]; gotCPU.MilliValue() != 2_000 {
 		t.Errorf("consumed CPU after settling twice = %dm, want 2000m (folded once)", gotCPU.MilliValue())
 	}
 	if qManager.AfsUsageLedger.HasPendingPenalty(lqKey) {

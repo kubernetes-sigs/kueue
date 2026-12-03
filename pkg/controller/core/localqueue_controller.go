@@ -387,9 +387,9 @@ func (r *LocalQueueReconciler) initializeAfsIfNeeded(lq *kueue.LocalQueue) (hadC
 		hadCache = found
 		switch {
 		case !found:
-			return queueafs.UsageLedgerEntry{Resources: seeded, LastUpdate: now, StatusAccounted: true}
+			return queueafs.UsageLedgerEntry{Usage: seeded, LastUpdate: now, StatusAccounted: true}
 		case !old.StatusAccounted:
-			old.Resources = old.Resources.Add(seeded)
+			old.Usage = old.Usage.Add(seeded)
 			old.StatusAccounted = true
 			return old
 		default:
@@ -412,7 +412,7 @@ func (r *LocalQueueReconciler) reconcileConsumedUsage(ctx context.Context, lq *k
 			return fmt.Errorf("resetting LocalQueue status: %w", err)
 		}
 		r.queues.AfsUsageLedger.Update(lqKey, func(old queueafs.UsageLedgerEntry, found bool) queueafs.UsageLedgerEntry {
-			old.Resources = queueafs.Usage{}
+			old.Usage = queueafs.Usage{}
 			old.LastUpdate = now
 			old.StatusAccounted = old.StatusAccounted || !found
 			return old
@@ -428,7 +428,7 @@ func (r *LocalQueueReconciler) reconcileConsumedUsage(ctx context.Context, lq *k
 		return err
 	}
 
-	oldUsage := entry.Resources
+	oldUsage := entry.Usage
 	newUsage := afsAccountedUsage(r.cache, lq.Spec.ClusterQueue, cacheLq)
 	// A concurrent settlement can stamp an entry's LastUpdate later than now.
 	// A negative elapsed would drive the decay alpha outside [0, 1] and inflate
@@ -449,7 +449,7 @@ func (r *LocalQueueReconciler) reconcileConsumedUsage(ctx context.Context, lq *k
 	// the stored value by one interval in that case; the next tick converges it.
 	stored := r.queues.AfsUsageLedger.Update(lqKey, func(old queueafs.UsageLedgerEntry, found bool) queueafs.UsageLedgerEntry {
 		if !found {
-			return queueafs.UsageLedgerEntry{Resources: newConsumed, LastUpdate: now, StatusAccounted: true}
+			return queueafs.UsageLedgerEntry{Usage: newConsumed, LastUpdate: now, StatusAccounted: true}
 		}
 		// Clamp elapsed and keep the stored timestamp monotonic; see the
 		// canonical note above.
@@ -458,11 +458,11 @@ func (r *LocalQueueReconciler) reconcileConsumedUsage(ctx context.Context, lq *k
 		if old.LastUpdate.After(now) {
 			storedLastUpdate = old.LastUpdate
 		}
-		old.Resources = afs.CalculateDecayedConsumed(old.Resources, newUsage, elapsed, halfLifeTime)
+		old.Usage = afs.CalculateDecayedConsumed(old.Usage, newUsage, elapsed, halfLifeTime)
 		old.LastUpdate = storedLastUpdate
 		return old
 	})
-	log.V(4).Info("Updated AFS consumed resources cache", "consumedResources", stored.Resources)
+	log.V(4).Info("Updated AFS consumed resources cache", "consumedResources", stored.Usage)
 	return nil
 }
 
@@ -538,7 +538,7 @@ func (r *LocalQueueReconciler) resyncLocalQueueGaugeMetrics(lq *kueue.LocalQueue
 		return
 	}
 	if entry, found := r.queues.AfsUsageLedger.Get(lqKey); found {
-		r.reportAfsUsage(lq, entry.Resources, entry.PendingPenalty())
+		r.reportAfsUsage(lq, entry.Usage, entry.PendingPenalty())
 	}
 	condition := meta.FindStatusCondition(lq.Status.Conditions, kueue.LocalQueueActive)
 	if condition == nil {

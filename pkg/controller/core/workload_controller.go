@@ -2014,21 +2014,21 @@ func (r *WorkloadReconciler) updateAfsConsumedUsage(log logr.Logger, wl *kueue.W
 		if lastUpdate.After(now) {
 			storedLastUpdate = lastUpdate
 		}
-		newConsumed := afs.CalculateDecayedConsumed(old.Resources, newUsage, elapsed, r.admissionFSConfig.UsageHalfLifeTime.Seconds())
+		newConsumed := afs.CalculateDecayedConsumed(old.Usage, newUsage, elapsed, r.admissionFSConfig.UsageHalfLifeTime.Seconds())
 		// Fold exactly the pushed amount and drop the record in the same write,
 		// so a repeated settlement folds nothing and other Workloads' pending
 		// penalties are untouched. No record (e.g. pushed before a manager
 		// restart) folds nothing; restart recovery is out of scope.
 		remaining, penalty := old.WithoutPenalty(wlKey)
 		settled = penalty
-		remaining.Resources = newConsumed.Add(penalty)
+		remaining.Usage = newConsumed.Add(penalty)
 		remaining.LastUpdate = storedLastUpdate
 		return remaining
 	})
 	if len(settled) > 0 {
 		log.V(5).Info("Entry penalty settled into consumed usage", "penalty", settled, "remaining", updated.PendingPenalty())
 	}
-	log.V(5).Info("Updated AFS consumed usage", "consumed", updated.Resources)
+	log.V(5).Info("Updated AFS consumed usage", "consumed", updated.Usage)
 }
 
 func (r *WorkloadReconciler) notifyWatchers(oldWl, newWl *kueue.Workload) {
