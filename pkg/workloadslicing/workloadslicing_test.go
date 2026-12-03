@@ -1028,6 +1028,9 @@ func TestEnsureWorkloadSlices(t *testing.T) {
 		PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 4).Request(corev1.ResourceCPU, "1").Obj()).
 		Active(false)
 	deactivatedReservedReplacement := deactivatedReplacement.Clone().SimpleReserveQuota("default", "default", now).AdmittedAt(true, now)
+	// legacyAdmission has no assignment count, as for a workload admitted before the field was added.
+	legacyAdmission := utiltestingapi.MakeAdmission("default").PodSets(utiltestingapi.MakePodSetAssignment(kueue.DefaultPodSetName).Assignment(corev1.ResourceCPU, "default", "3").Obj()).Obj()
+	legacyAdmission.PodSetAssignments[0].Count = nil
 
 	tests := map[string]struct {
 		args args
@@ -1842,6 +1845,31 @@ func TestEnsureWorkloadSlices(t *testing.T) {
 				jobObjectGVK: testJobGVK,
 			},
 			want: want{compatible: true, workload: deactivatedEvictedSlice.Obj(), deletedWorkloads: []string{testJobObject.Name + "-2"}},
+		},
+		// An admitted slice without an assignment count runs all the Pods of its PodSet, so it is current.
+		"AdmittedSliceWithoutAssignmentCount_Current": {
+			args: args{
+				clnt:         testWorkloadClientBuilder().WithObjects(probeSlice().ReserveQuotaAt(legacyAdmission, now).AdmittedAt(true, now).Obj()).Build(),
+				jobPodSets:   []kueue.PodSet{*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 3).Request(corev1.ResourceCPU, "1").Obj()},
+				jobObject:    testJobObject,
+				jobObjectGVK: testJobGVK,
+			},
+			want: want{
+				compatible: true,
+				workload:   probeSlice().ReserveQuotaAt(legacyAdmission, now).AdmittedAt(true, now).Obj(),
+			},
+		},
+		"DeactivatedSliceWithoutAssignmentCount_Current": {
+			args: args{
+				clnt:         testWorkloadClientBuilder().WithObjects(probeSlice().Active(false).ReserveQuotaAt(legacyAdmission, now).AdmittedAt(true, now).Obj()).Build(),
+				jobPodSets:   []kueue.PodSet{*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 3).Request(corev1.ResourceCPU, "1").Obj()},
+				jobObject:    testJobObject,
+				jobObjectGVK: testJobGVK,
+			},
+			want: want{
+				compatible: true,
+				workload:   probeSlice().Active(false).ReserveQuotaAt(legacyAdmission, now).AdmittedAt(true, now).Obj(),
+			},
 		},
 		// A deactivated slice that holds no quota reservation is resized in place, as an active one is.
 		// No new slice is created, so nothing takes quota while the slice is deactivated.

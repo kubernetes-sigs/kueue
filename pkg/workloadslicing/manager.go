@@ -26,6 +26,7 @@ import (
 	"k8s.io/client-go/tools/events"
 	"k8s.io/klog/v2"
 	"k8s.io/utils/clock"
+	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	kueue "sigs.k8s.io/kueue/apis/kueue/v1beta2"
@@ -168,8 +169,11 @@ func (r *Manager) resizeExistingSlice(
 
 // isPartiallyAdmitted reports whether wl is admitted with fewer Pods than it requests in some pod set.
 func isPartiallyAdmitted(wl *kueue.Workload, counts workload.PodSetsCounts) bool {
+	// The assignment count is missing for workloads admitted before the field was added, and then the PodSet count applies.
 	return workload.IsAdmitted(wl) &&
-		slices.ContainsFunc(wl.Status.Admission.PodSetAssignments, func(psa kueue.PodSetAssignment) bool { return counts[psa.Name] > *psa.Count })
+		slices.ContainsFunc(wl.Status.Admission.PodSetAssignments, func(psa kueue.PodSetAssignment) bool {
+			return counts[psa.Name] > ptr.Deref(psa.Count, counts[psa.Name])
+		})
 }
 
 // dropCancelledProbes cancels pending scale-up probes and returns the other workloads.
