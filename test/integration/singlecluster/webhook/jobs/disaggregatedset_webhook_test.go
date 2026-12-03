@@ -641,6 +641,42 @@ var _ = ginkgo.Describe("DisaggregatedSet Webhook", func() {
 		))
 	})
 
+	ginkgo.It("should reject turning an init container into a sidecar when its LimitRange default increases the effective requests", func() {
+		features.SetFeatureGateDuringTest(ginkgo.GinkgoTB(), features.ValidateEffectiveRequestsOnPodTemplateUpdate, true)
+		limitRange := utiltesting.MakeLimitRange("limits", ns.Name).
+			WithValue("DefaultRequest", corev1.ResourceCPU, "2").
+			Obj()
+		behavioral.MustCreate(ctx, k8sClient, limitRange)
+
+		ds := testingds.MakeDisaggregatedSet("ds", ns.Name).
+			Queue("queue").
+			Roles(testingds.MakeRole("prefill").
+				WithLeader().
+				Size(2).
+				Request(corev1.ResourceCPU, "1").
+				InitContainer(*utiltesting.MakeContainer().Name("init").Image("pause").Obj())).
+			Obj()
+		behavioral.MustCreate(ctx, k8sClient, ds)
+		markReady(ds)
+
+		ginkgo.By("Turning the init container without requests into a sidecar is rejected by the webhook", func() {
+			gomega.Eventually(func(g gomega.Gomega) {
+				g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(ds), ds)).To(gomega.Succeed())
+				ds.Spec.Roles[0].Spec.LeaderWorkerTemplate.WorkerTemplate.Spec.InitContainers[0].RestartPolicy = new(corev1.ContainerRestartPolicyAlways)
+				// A dry run keeps the DisaggregatedSet unchanged when the webhook does
+				// not see the LimitRange yet, so that the next attempt still turns the
+				// init container into a sidecar.
+				g.Expect(k8sClient.Update(ctx, ds, client.DryRunAll)).To(gomega.SatisfyAll(
+					utiltesting.BeForbiddenError(),
+					gomega.MatchError(gomega.ContainSubstring(
+						"spec.roles[0].spec.leaderWorkerTemplate.workerTemplate.spec: Forbidden: "+
+							jobframework.EffectiveRequestsChangedErrMessage+" (per pod: cpu: 2 -> 3)",
+					)),
+				))
+			}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
+		})
+	})
+
 	ginkgo.It("should apply the queue name rules to an unmanaged DisaggregatedSet", func() {
 		ds := testingds.MakeDisaggregatedSet("ds", ns.Name).
 			Roles(testingds.MakeRole("prefill")).
