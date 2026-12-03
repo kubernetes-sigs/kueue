@@ -1,3 +1,12 @@
+# Maintainers: run make update-integration-test-durations when shards drift,
+# suites change substantially, or CI resources, workers, or instrumentation change.
+# Review and commit the regenerated file. The target uses recent successful periodic
+# runs and rejects incomplete reports or incomparable resources/instrumentation.
+# If periodic CPU allocations differ, align them first or use comparable builds:
+# make update-integration-test-durations INTEGRATION_DURATION_ARGS='--build URL0 --build URL1 --build URL2 --build URL3'
+# Repeat groups of four --build URLs for multiple samples. Use --samples and --days
+# through INTEGRATION_DURATION_ARGS to adjust automatic discovery (defaults: 3, 14).
+#
 # Suite wall-clock milliseconds, including setup/teardown, excluding compilation
 # and shared preparation. Sampled on 2026-12-02 from PR 19291 with:
 # main 820c742d83327bc2f73fa4d1c5567b1f86abf581

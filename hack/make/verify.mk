@@ -392,8 +392,9 @@ verify-unit-test-selection: ## Validate unit-test selection and sharding without
 	bash $(PROJECT_DIR)/hack/testing/unit-test-selection_test.sh
 
 .PHONY: verify-integration-test-selection
-verify-integration-test-selection: ## Validate weighted integration sharding without compiling Go.
+verify-integration-test-selection: ## Validate weighted integration sharding and duration refresh without compiling Go.
 	python3 $(PROJECT_DIR)/hack/testing/integration-test-selection_test.py
+	python3 $(PROJECT_DIR)/hack/testing/update-integration-test-durations_test.py
 
 .PHONY: verify-make-failure-summary
 verify-make-failure-summary: ## Validate the verify failure summary.
