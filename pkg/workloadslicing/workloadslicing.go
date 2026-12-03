@@ -400,8 +400,10 @@ func finishReplacedSlice(ctx context.Context, clnt client.Client, clk clock.Cloc
 // The retries wait on clk, 10ms before the first one, and twice as long before each next one.
 // Before each retry, stillToFinish reports whether the current copy must still be finished.
 // It returns false, without an error, when it no longer must be.
+// A current copy with another UID is a workload created again under the same name, which is not finished; an error is returned instead.
 func finishFromCurrentCopy(ctx context.Context, clnt client.Client, clk clock.Clock, wl *kueue.Workload, reason, message string, stillToFinish func(*kueue.Workload) bool) (bool, error) {
 	log := ctrl.LoggerFrom(ctx)
+	uid := wl.UID
 	delay := handoverFinishInitialDelay
 	for attempt := 1; ; attempt++ {
 		err := workload.Finish(ctx, clnt, wl, reason, message, clk)
@@ -417,6 +419,10 @@ func finishFromCurrentCopy(ctx context.Context, clnt client.Client, clk clock.Cl
 		delay *= 2
 		if err := clnt.Get(ctx, client.ObjectKeyFromObject(wl), wl); err != nil {
 			return false, err
+		}
+		if wl.UID != uid {
+			// The workload was deleted and created again under the same name; the new one is not the slice to finish.
+			return false, fmt.Errorf("workload slice %s was created again while it was being finished: %w", klog.KObj(wl), err)
 		}
 		if !stillToFinish(wl) {
 			return false, nil
@@ -455,6 +461,7 @@ func stopHandover(ctx context.Context, clnt client.Client, clk clock.Clock, pred
 // The deletion is conditioned on the UID and resourceVersion of wl, and a Conflict is retried from a current copy, as in finishFromCurrentCopy.
 // An active wl, further down a chain of replacements, is deactivated first.
 // A wl that a user reactivated in the meantime is left as it is.
+// A current copy with another UID is a workload created again under the same name: wl counts as gone, and the new one is left as it is.
 func cancelReplacement(ctx context.Context, clnt client.Client, clk clock.Clock, wl *kueue.Workload) (bool, error) {
 	log := ctrl.LoggerFrom(ctx)
 	if workload.IsActive(wl) {
@@ -467,9 +474,10 @@ func cancelReplacement(ctx context.Context, clnt client.Client, clk clock.Clock,
 			return apierrors.IsNotFound(err), client.IgnoreNotFound(err)
 		}
 	}
+	uid := wl.UID
 	delay := handoverFinishInitialDelay
 	for attempt := 1; ; attempt++ {
-		err := clnt.Delete(ctx, wl, client.Preconditions{UID: new(wl.UID), ResourceVersion: new(wl.ResourceVersion)})
+		err := clnt.Delete(ctx, wl, client.Preconditions{UID: new(uid), ResourceVersion: new(wl.ResourceVersion)})
 		if err == nil {
 			break
 		}
@@ -488,6 +496,10 @@ func cancelReplacement(ctx context.Context, clnt client.Client, clk clock.Clock,
 		delay *= 2
 		if err := clnt.Get(ctx, client.ObjectKeyFromObject(wl), wl); err != nil {
 			return apierrors.IsNotFound(err), client.IgnoreNotFound(err)
+		}
+		if wl.UID != uid {
+			// The workload was deleted and created again under the same name, so the slice to cancel is gone, and the new one is left as it is.
+			return true, nil
 		}
 		if workload.IsActive(wl) {
 			log.V(3).Info("Keeping the workload slice that a user reactivated", "workload", klog.KObj(wl))
