@@ -1124,13 +1124,13 @@ func TestLocalQueueReconcile(t *testing.T) {
 					t.Fatal("expected an AfsUsageLedger entry after reconcile")
 				}
 				if diff := cmp.Diff(tc.wantLedgerEntry.Usage, gotEntry.Usage, cmpopts.EquateEmpty()); diff != "" {
-					t.Errorf("unexpected consumed resources in cache entry (-want,+got):\n%s", diff)
+					t.Errorf("unexpected ledger entry Usage (-want,+got):\n%s", diff)
 				}
 				if !gotEntry.LastUpdate.Equal(tc.wantLedgerEntry.LastUpdate) {
-					t.Errorf("unexpected cache entry LastUpdate: want %v, got %v", tc.wantLedgerEntry.LastUpdate, gotEntry.LastUpdate)
+					t.Errorf("unexpected ledger entry LastUpdate: want %v, got %v", tc.wantLedgerEntry.LastUpdate, gotEntry.LastUpdate)
 				}
 				if gotEntry.StatusAccounted != tc.wantLedgerEntry.StatusAccounted {
-					t.Errorf("unexpected cache entry StatusAccounted: want %t, got %t", tc.wantLedgerEntry.StatusAccounted, gotEntry.StatusAccounted)
+					t.Errorf("unexpected ledger entry StatusAccounted: want %t, got %t", tc.wantLedgerEntry.StatusAccounted, gotEntry.StatusAccounted)
 				}
 			}
 		})
