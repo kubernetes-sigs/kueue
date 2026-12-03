@@ -947,24 +947,19 @@ func Test_multiKueueAdapter_ResetLocalStatus(t *testing.T) {
 		wantJob     *batchv1.Job
 		wantPatches int
 	}{
-		"suspended Job with a status copied from the remote Job": {
+		"Job with a status copied from the remote Job": {
 			localJob:    withTerminating(newJob().Suspend(true).StartTime(startTime).Active(1).Ready(1).Failed(2).Obj(), 1),
-			wantJob:     withTerminating(newJob().Suspend(true).Active(0).Ready(0).Failed(2).Obj(), 0),
+			wantJob:     withTerminating(newJob().Suspend(true).StartTime(startTime).Active(0).Ready(0).Failed(2).Obj(), 1),
 			wantPatches: 1,
 		},
-		"unsuspended Job keeps its startTime": {
-			localJob:    newJob().Suspend(false).StartTime(startTime).Active(1).Ready(1).Obj(),
-			wantJob:     newJob().Suspend(false).StartTime(startTime).Active(0).Ready(0).Obj(),
-			wantPatches: 1,
-		},
-		"suspended Job with only a startTime": {
-			localJob:    newJob().Suspend(true).StartTime(startTime).Obj(),
-			wantJob:     newJob().Suspend(true).Obj(),
+		"Job without a ready count": {
+			localJob:    newJob().Suspend(true).Active(1).Obj(),
+			wantJob:     newJob().Suspend(true).Active(0).Obj(),
 			wantPatches: 1,
 		},
 		"nothing to reset": {
-			localJob: newJob().Suspend(true).Ready(0).Obj(),
-			wantJob:  newJob().Suspend(true).Ready(0).Obj(),
+			localJob: withTerminating(newJob().Suspend(true).StartTime(startTime).Ready(0).Obj(), 1),
+			wantJob:  withTerminating(newJob().Suspend(true).StartTime(startTime).Ready(0).Obj(), 1),
 		},
 		"finished Job": {
 			localJob: newJob().Suspend(false).StartTime(startTime).Active(1).Condition(finishedCondition).Obj(),

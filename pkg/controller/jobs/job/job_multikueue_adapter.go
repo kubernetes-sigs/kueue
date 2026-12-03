@@ -234,22 +234,14 @@ func (b *multiKueueAdapter) ResetLocalStatus(ctx context.Context, localClient cl
 	if _, _, finished := fromObject(&localJob).Finished(ctx); finished {
 		return nil
 	}
-	suspended := ptr.Deref(localJob.Spec.Suspend, false)
-	if localJob.Status.Active == 0 && ptr.Deref(localJob.Status.Ready, 0) == 0 &&
-		ptr.Deref(localJob.Status.Terminating, 0) == 0 && (!suspended || localJob.Status.StartTime == nil) {
+	if localJob.Status.Active == 0 && ptr.Deref(localJob.Status.Ready, 0) == 0 {
 		return nil
 	}
 	return clientutil.PatchStatus(ctx, localClient, &localJob, func() (bool, error) {
 		localJob.Status.Active = 0
+		// The API server rejects more ready Pods than active ones.
 		if localJob.Status.Ready != nil {
 			localJob.Status.Ready = new(int32(0))
-		}
-		if localJob.Status.Terminating != nil {
-			localJob.Status.Terminating = new(int32(0))
-		}
-		// The API server rejects removing the start time of a running Job.
-		if suspended {
-			localJob.Status.StartTime = nil
 		}
 		return true, nil
 	})
