@@ -338,17 +338,17 @@ func (e *entry) recordAssignment(r assignmentResult) {
 	e.retryAt = cmputil.EarliestTime(e.retryAt, r.retryAt)
 	e.inadmissibleMsg = appendBlockingLimitMessage(e.assignment.Message(), r.blockingLimit)
 	if r.preemptionError != nil {
-		e.inadmissibleMsg = appendCandidateSearchError(errors.New(e.inadmissibleMsg), r.preemptionError).Error()
+		e.inadmissibleMsg = appendCandidateSearchError(errors.New(e.inadmissibleMsg)).Error()
 	}
 	e.FlavorScanState = &e.assignment.FlavorScanState
 }
 
-func appendCandidateSearchError(reason, searchErr error) error {
-	diagnostic := fmt.Errorf("error finding preemption candidates: %w. Contact your cluster administrator", searchErr)
+func appendCandidateSearchError(reason error) error {
+	const diagnostic = "an error occurred while searching for preemption candidates. Contact your cluster administrator"
 	if reason.Error() == "" {
-		return diagnostic
+		return errors.New(diagnostic)
 	}
-	return fmt.Errorf("%w; %w", reason, diagnostic)
+	return fmt.Errorf("%w; %s", reason, diagnostic)
 }
 
 func appendBlockingLimitMessage(msg string, blockingLimit *policy.BlockingPreemptionLimit) string {
@@ -1908,7 +1908,7 @@ func (s *Scheduler) getAssignments(ctx context.Context, log logr.Logger, wl *wor
 	preemptionError := s.preemptor.TakeCandidateSearchError()
 	if err != nil {
 		if preemptionError != nil {
-			err = appendCandidateSearchError(err, preemptionError)
+			err = appendCandidateSearchError(err)
 		}
 		return result, err
 	}

@@ -1830,7 +1830,7 @@ func TestScheduleErrorHandling(t *testing.T) {
 	}
 
 	const wantAssignmentError = "failed to schedule workload: injected initial assignment failure; " +
-		`error finding preemption candidates: configurable preemption initialization failed: cannot read PreemptionConfig "missing": preemptionconfigs.kueue.x-k8s.io "missing" not found. Contact your cluster administrator`
+		`an error occurred while searching for preemption candidates. Contact your cluster administrator`
 	cases := map[string]tasScheduleTestCase{
 		"planner and candidate search failures are both reported": {
 			// The admitted workload fills the quota. Candidate search encounters a missing
