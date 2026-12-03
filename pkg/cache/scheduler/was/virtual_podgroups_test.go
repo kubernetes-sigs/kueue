@@ -91,7 +91,7 @@ func TestVirtualGroupName_LongNamePreservesHashSuffix(t *testing.T) {
 func testPG(wlName, groupID, topology string, count int32, parentGroupID string) *schedulingv1beta1.PodGroup {
 	pg := newVPG(virtualGroupName("pg", wlName, groupID), "default", topology, count)
 	if parentGroupID != "" {
-		pg.Spec.ParentCompositePodGroupName = new(virtualGroupName("cpg", wlName, parentGroupID))
+		pg.Spec.ParentCompositePodGroupName = new(string(virtualGroupName("cpg", wlName, parentGroupID)))
 	}
 	return pg
 }
@@ -99,13 +99,13 @@ func testPG(wlName, groupID, topology string, count int32, parentGroupID string)
 func testCPG(wlName, groupID, topology string, groupCount int32, parentGroupID string) *schedulingv1alpha3.CompositePodGroup {
 	cpg := newVCPG(virtualGroupName("cpg", wlName, groupID), "default", topology, groupCount)
 	if parentGroupID != "" {
-		cpg.Spec.ParentCompositePodGroupName = new(virtualGroupName("cpg", wlName, parentGroupID))
+		cpg.Spec.ParentCompositePodGroupName = new(string(virtualGroupName("cpg", wlName, parentGroupID)))
 	}
 	return cpg
 }
 
 func testLeafName(wlName, groupID string) string {
-	return virtualGroupName("pg", wlName, groupID)
+	return string(virtualGroupName("pg", wlName, groupID))
 }
 
 func TestBuildVirtualPodGroups(t *testing.T) {
