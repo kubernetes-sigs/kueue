@@ -2132,21 +2132,16 @@ func TestCohortAdmittedWorkloadsRelabelSynchronizesWithCacheLock(t *testing.T) {
 func TestCohortSubtreeAdmittedActiveWorkloadsWorkloadLabels(t *testing.T) {
 	now := time.Now()
 	flavorQuotas := *utiltestingapi.MakeFlavorQuotas("default").Resource(corev1.ResourceCPU, "10").Obj()
-	admittedWithLabels := func(name string, cq kueue.ClusterQueueReference, labels map[string]string) *kueue.Workload {
-		return utiltestingapi.MakeWorkload(name, "ns").
-			Labels(labels).
-			Request(corev1.ResourceCPU, "1").
-			ReserveQuotaAt(utiltestingapi.MakeAdmission(cq).
-				PodSets(utiltestingapi.MakePodSetAssignment(kueue.DefaultPodSetName).
-					Assignment(corev1.ResourceCPU, "default", "1").
-					Obj()).
-				Obj(), now).
-			AdmittedAt(true, now).
-			Obj()
-	}
-	admitted := func(name string, cq kueue.ClusterQueueReference, kind string) *kueue.Workload {
-		return admittedWithLabels(name, cq, map[string]string{"kind": kind})
-	}
+	podSetAssignment := utiltestingapi.MakePodSetAssignment(kueue.DefaultPodSetName).
+		Assignment(corev1.ResourceCPU, "default", "1").
+		Obj()
+	baseWl := utiltestingapi.MakeWorkload("", "ns").Request(corev1.ResourceCPU, "1")
+	wlOnCQ1 := baseWl.Clone().
+		ReserveQuotaAt(utiltestingapi.MakeAdmission("cq1").PodSets(podSetAssignment).Obj(), now).
+		AdmittedAt(true, now)
+	wlOnCQ2 := baseWl.Clone().
+		ReserveQuotaAt(utiltestingapi.MakeAdmission("cq2").PodSets(podSetAssignment).Obj(), now).
+		AdmittedAt(true, now)
 	cq1 := utiltestingapi.MakeClusterQueue("cq1").ResourceGroup(flavorQuotas)
 	cq2 := utiltestingapi.MakeClusterQueue("cq2").ResourceGroup(flavorQuotas)
 	teamAndKind := []configapi.ControllerMetricsCustomLabel{
@@ -2195,9 +2190,9 @@ func TestCohortSubtreeAdmittedActiveWorkloadsWorkloadLabels(t *testing.T) {
 			cohorts: []*kueue.Cohort{utiltestingapi.MakeCohort("a").Obj()},
 			cqs:     []*kueue.ClusterQueue{cq1.Clone().Cohort("a").Label("team", "alpha").Obj()},
 			workloads: []*kueue.Workload{
-				admitted("wl1", "cq1", "training"),
-				admitted("wl2", "cq1", "training"),
-				admitted("wl3", "cq1", "inference"),
+				wlOnCQ1.Clone().Name("wl1").Label("kind", "training").Obj(),
+				wlOnCQ1.Clone().Name("wl2").Label("kind", "training").Obj(),
+				wlOnCQ1.Clone().Name("wl3").Label("kind", "inference").Obj(),
 			},
 			wantAdmitted: map[kueue.CohortReference]int{"a": 3},
 			wantValues: []seriesValue{
@@ -2216,9 +2211,9 @@ func TestCohortSubtreeAdmittedActiveWorkloadsWorkloadLabels(t *testing.T) {
 				cq2.Clone().Cohort("root").Label("team", "beta").Obj(),
 			},
 			workloads: []*kueue.Workload{
-				admitted("wl1", "cq1", "training"),
-				admitted("wl2", "cq1", "inference"),
-				admitted("wl3", "cq2", "training"),
+				wlOnCQ1.Clone().Name("wl1").Label("kind", "training").Obj(),
+				wlOnCQ1.Clone().Name("wl2").Label("kind", "inference").Obj(),
+				wlOnCQ2.Clone().Name("wl3").Label("kind", "training").Obj(),
 			},
 			wantAdmitted: map[kueue.CohortReference]int{"child": 2, "root": 3},
 			wantValues: []seriesValue{
@@ -2237,9 +2232,9 @@ func TestCohortSubtreeAdmittedActiveWorkloadsWorkloadLabels(t *testing.T) {
 			cohorts: []*kueue.Cohort{utiltestingapi.MakeCohort("a").Obj()},
 			cqs:     []*kueue.ClusterQueue{cq1.Clone().Cohort("a").Label("team", "alpha").Obj()},
 			workloads: []*kueue.Workload{
-				admitted("wl1", "cq1", "finetune"),
-				admittedWithLabels("wl2", "cq1", nil),
-				admitted("wl3", "cq1", "training"),
+				wlOnCQ1.Clone().Name("wl1").Label("kind", "finetune").Obj(),
+				wlOnCQ1.Clone().Name("wl2").Obj(),
+				wlOnCQ1.Clone().Name("wl3").Label("kind", "training").Obj(),
 			},
 			wantAdmitted: map[kueue.CohortReference]int{"a": 3},
 			wantValues: []seriesValue{
@@ -2251,10 +2246,10 @@ func TestCohortSubtreeAdmittedActiveWorkloadsWorkloadLabels(t *testing.T) {
 		"a workload label change moves the count and leaves the old series at zero": {
 			cohorts:   []*kueue.Cohort{utiltestingapi.MakeCohort("a").Obj()},
 			cqs:       []*kueue.ClusterQueue{cq1.Clone().Cohort("a").Label("team", "alpha").Obj()},
-			workloads: []*kueue.Workload{admitted("wl1", "cq1", "training")},
+			workloads: []*kueue.Workload{wlOnCQ1.Clone().Name("wl1").Label("kind", "training").Obj()},
 			change: func(t *testing.T, log logr.Logger, cache *Cache, _ *kueuemetrics.CustomLabels) {
 				expectGaugeValue(t, kueuemetrics.CohortSubtreeAdmittedActiveWorkloads, series("a", "alpha", "training"), 1)
-				if !cache.AddOrUpdateWorkload(t.Context(), log, admitted("wl1", "cq1", "inference")) {
+				if !cache.AddOrUpdateWorkload(t.Context(), log, wlOnCQ1.Clone().Name("wl1").Label("kind", "inference").Obj()) {
 					t.Fatal("workload wl1 not updated")
 				}
 			},
@@ -2268,8 +2263,8 @@ func TestCohortSubtreeAdmittedActiveWorkloadsWorkloadLabels(t *testing.T) {
 			cohorts: []*kueue.Cohort{utiltestingapi.MakeCohort("a").Obj()},
 			cqs:     []*kueue.ClusterQueue{cq1.Clone().Cohort("a").Label("team", "alpha").Obj()},
 			workloads: []*kueue.Workload{
-				admitted("wl1", "cq1", "training"),
-				admitted("wl2", "cq1", "inference"),
+				wlOnCQ1.Clone().Name("wl1").Label("kind", "training").Obj(),
+				wlOnCQ1.Clone().Name("wl2").Label("kind", "inference").Obj(),
 			},
 			change: func(t *testing.T, log logr.Logger, cache *Cache, _ *kueuemetrics.CustomLabels) {
 				if err := cache.DeleteWorkload(log, workload.NewReference("ns", "wl2")); err != nil {
@@ -2286,11 +2281,11 @@ func TestCohortSubtreeAdmittedActiveWorkloadsWorkloadLabels(t *testing.T) {
 			cohorts: []*kueue.Cohort{utiltestingapi.MakeCohort("a").Obj()},
 			cqs:     []*kueue.ClusterQueue{cq1.Clone().Cohort("a").Label("team", "alpha").Obj()},
 			workloads: []*kueue.Workload{
-				admitted("wl1", "cq1", "training"),
-				admitted("wl2", "cq1", "training"),
+				wlOnCQ1.Clone().Name("wl1").Label("kind", "training").Obj(),
+				wlOnCQ1.Clone().Name("wl2").Label("kind", "training").Obj(),
 			},
 			change: func(t *testing.T, log logr.Logger, cache *Cache, _ *kueuemetrics.CustomLabels) {
-				if !cache.AddOrUpdateWorkload(t.Context(), log, admitted("wl2", "cq1", "inference")) {
+				if !cache.AddOrUpdateWorkload(t.Context(), log, wlOnCQ1.Clone().Name("wl2").Label("kind", "inference").Obj()) {
 					t.Fatal("workload wl2 not updated")
 				}
 				// Clear first so the values cannot come from the incremental reports.
@@ -2309,8 +2304,8 @@ func TestCohortSubtreeAdmittedActiveWorkloadsWorkloadLabels(t *testing.T) {
 			cohorts: []*kueue.Cohort{utiltestingapi.MakeCohort("a").Obj()},
 			cqs:     []*kueue.ClusterQueue{cq1.Clone().Cohort("a").Label("team", "alpha").Obj()},
 			workloads: []*kueue.Workload{
-				admitted("wl1", "cq1", "training"),
-				admitted("wl2", "cq1", "inference"),
+				wlOnCQ1.Clone().Name("wl1").Label("kind", "training").Obj(),
+				wlOnCQ1.Clone().Name("wl2").Label("kind", "inference").Obj(),
 			},
 			change: func(t *testing.T, _ logr.Logger, cache *Cache, _ *kueuemetrics.CustomLabels) {
 				kueuemetrics.ClearCohortSubtreeAdmittedActiveWorkloads("a")
@@ -2327,9 +2322,9 @@ func TestCohortSubtreeAdmittedActiveWorkloadsWorkloadLabels(t *testing.T) {
 			cohorts: []*kueue.Cohort{utiltestingapi.MakeCohort("a").Obj()},
 			cqs:     []*kueue.ClusterQueue{cq1.Clone().Cohort("a").Label("team", "alpha").Obj()},
 			workloads: []*kueue.Workload{
-				admitted("wl1", "cq1", "training"),
-				admitted("wl2", "cq1", "training"),
-				admitted("wl3", "cq1", "inference"),
+				wlOnCQ1.Clone().Name("wl1").Label("kind", "training").Obj(),
+				wlOnCQ1.Clone().Name("wl2").Label("kind", "training").Obj(),
+				wlOnCQ1.Clone().Name("wl3").Label("kind", "inference").Obj(),
 			},
 			change: func(t *testing.T, log logr.Logger, cache *Cache, customLabels *kueuemetrics.CustomLabels) {
 				relabel(t, log, cache, customLabels, cq1.Clone().Cohort("a").Label("team", "beta").Obj())
@@ -2351,9 +2346,9 @@ func TestCohortSubtreeAdmittedActiveWorkloadsWorkloadLabels(t *testing.T) {
 				cq2.Clone().Cohort("a").Label("team", "alpha").Obj(),
 			},
 			workloads: []*kueue.Workload{
-				admitted("wl1", "cq1", "training"),
-				admitted("wl2", "cq1", "inference"),
-				admitted("wl3", "cq2", "training"),
+				wlOnCQ1.Clone().Name("wl1").Label("kind", "training").Obj(),
+				wlOnCQ1.Clone().Name("wl2").Label("kind", "inference").Obj(),
+				wlOnCQ2.Clone().Name("wl3").Label("kind", "training").Obj(),
 			},
 			change: func(t *testing.T, log logr.Logger, cache *Cache, customLabels *kueuemetrics.CustomLabels) {
 				relabel(t, log, cache, customLabels, cq1.Clone().Cohort("a").Label("team", "beta").Obj())
@@ -2379,8 +2374,8 @@ func TestCohortSubtreeAdmittedActiveWorkloadsWorkloadLabels(t *testing.T) {
 				cq2.Clone().Cohort("root").Label("team", "alpha").Obj(),
 			},
 			workloads: []*kueue.Workload{
-				admitted("wl1", "cq1", "training"),
-				admitted("wl2", "cq2", "training"),
+				wlOnCQ1.Clone().Name("wl1").Label("kind", "training").Obj(),
+				wlOnCQ2.Clone().Name("wl2").Label("kind", "training").Obj(),
 			},
 			change: func(t *testing.T, log logr.Logger, cache *Cache, customLabels *kueuemetrics.CustomLabels) {
 				relabel(t, log, cache, customLabels, cq1.Clone().Cohort("child").Label("team", "beta").Obj())
@@ -2407,8 +2402,8 @@ func TestCohortSubtreeAdmittedActiveWorkloadsWorkloadLabels(t *testing.T) {
 				cq2.Clone().Cohort("root").Label("team", "alpha").Obj(),
 			},
 			workloads: []*kueue.Workload{
-				admitted("wl1", "cq1", "training"),
-				admitted("wl2", "cq2", "training"),
+				wlOnCQ1.Clone().Name("wl1").Label("kind", "training").Obj(),
+				wlOnCQ2.Clone().Name("wl2").Label("kind", "training").Obj(),
 			},
 			change: func(t *testing.T, log logr.Logger, cache *Cache, customLabels *kueuemetrics.CustomLabels) {
 				if err := cache.DeleteWorkload(log, workload.NewReference("ns", "wl2")); err != nil {
@@ -2435,8 +2430,8 @@ func TestCohortSubtreeAdmittedActiveWorkloadsWorkloadLabels(t *testing.T) {
 			},
 			cqs: []*kueue.ClusterQueue{cq1.Clone().Cohort("child").Label("team", "alpha").Obj()},
 			workloads: []*kueue.Workload{
-				admitted("wl1", "cq1", "training"),
-				admitted("wl2", "cq1", "inference"),
+				wlOnCQ1.Clone().Name("wl1").Label("kind", "training").Obj(),
+				wlOnCQ1.Clone().Name("wl2").Label("kind", "inference").Obj(),
 			},
 			change: func(t *testing.T, log logr.Logger, cache *Cache, customLabels *kueuemetrics.CustomLabels) {
 				if err := cache.DeleteWorkload(log, workload.NewReference("ns", "wl2")); err != nil {
@@ -2458,8 +2453,8 @@ func TestCohortSubtreeAdmittedActiveWorkloadsWorkloadLabels(t *testing.T) {
 		"a relabel under an implicit cohort leaves no zero series behind": {
 			cqs: []*kueue.ClusterQueue{cq1.Clone().Cohort("implicit").Label("team", "alpha").Obj()},
 			workloads: []*kueue.Workload{
-				admitted("wl1", "cq1", "training"),
-				admitted("wl2", "cq1", "inference"),
+				wlOnCQ1.Clone().Name("wl1").Label("kind", "training").Obj(),
+				wlOnCQ1.Clone().Name("wl2").Label("kind", "inference").Obj(),
 			},
 			change: func(t *testing.T, log logr.Logger, cache *Cache, customLabels *kueuemetrics.CustomLabels) {
 				if err := cache.DeleteWorkload(log, workload.NewReference("ns", "wl2")); err != nil {
@@ -2479,8 +2474,8 @@ func TestCohortSubtreeAdmittedActiveWorkloadsWorkloadLabels(t *testing.T) {
 			},
 			cqs: []*kueue.ClusterQueue{cq1.Clone().Cohort("child").Label("team", "alpha").Obj()},
 			workloads: []*kueue.Workload{
-				admitted("wl1", "cq1", "training"),
-				admitted("wl2", "cq1", "inference"),
+				wlOnCQ1.Clone().Name("wl1").Label("kind", "training").Obj(),
+				wlOnCQ1.Clone().Name("wl2").Label("kind", "inference").Obj(),
 			},
 			change: func(t *testing.T, log logr.Logger, cache *Cache, _ *kueuemetrics.CustomLabels) {
 				if err := cache.DeleteWorkload(log, workload.NewReference("ns", "wl2")); err != nil {
@@ -2508,8 +2503,8 @@ func TestCohortSubtreeAdmittedActiveWorkloadsWorkloadLabels(t *testing.T) {
 			cohorts: []*kueue.Cohort{utiltestingapi.MakeCohort("a").Obj()},
 			cqs:     []*kueue.ClusterQueue{cq1.Clone().Cohort("a").Label("team", "alpha").Obj()},
 			workloads: []*kueue.Workload{
-				admitted("wl1", "cq1", "training"),
-				admitted("wl2", "cq1", "inference"),
+				wlOnCQ1.Clone().Name("wl1").Label("kind", "training").Obj(),
+				wlOnCQ1.Clone().Name("wl2").Label("kind", "inference").Obj(),
 			},
 			change: func(t *testing.T, log logr.Logger, cache *Cache, _ *kueuemetrics.CustomLabels) {
 				if err := cache.DeleteWorkload(log, workload.NewReference("ns", "wl2")); err != nil {
@@ -2536,9 +2531,9 @@ func TestCohortSubtreeAdmittedActiveWorkloadsWorkloadLabels(t *testing.T) {
 				cq2.Clone().Cohort("a").Label("team", "beta").Obj(),
 			},
 			workloads: []*kueue.Workload{
-				admitted("wl1", "cq1", "training"),
-				admitted("wl2", "cq1", "inference"),
-				admitted("wl3", "cq2", "training"),
+				wlOnCQ1.Clone().Name("wl1").Label("kind", "training").Obj(),
+				wlOnCQ1.Clone().Name("wl2").Label("kind", "inference").Obj(),
+				wlOnCQ2.Clone().Name("wl3").Label("kind", "training").Obj(),
 			},
 			change: func(t *testing.T, log logr.Logger, cache *Cache, customLabels *kueuemetrics.CustomLabels) {
 				relabel(t, log, cache, customLabels, cq1.Clone().Cohort("b").Label("team", "alpha").Obj())
@@ -2562,8 +2557,8 @@ func TestCohortSubtreeAdmittedActiveWorkloadsWorkloadLabels(t *testing.T) {
 			},
 			cqs: []*kueue.ClusterQueue{cq1.Clone().Cohort("child").Label("team", "alpha").Obj()},
 			workloads: []*kueue.Workload{
-				admitted("wl1", "cq1", "training"),
-				admitted("wl2", "cq1", "inference"),
+				wlOnCQ1.Clone().Name("wl1").Label("kind", "training").Obj(),
+				wlOnCQ1.Clone().Name("wl2").Label("kind", "inference").Obj(),
 			},
 			change: func(t *testing.T, _ logr.Logger, cache *Cache, _ *kueuemetrics.CustomLabels) {
 				if err := cache.AddOrUpdateCohort(utiltestingapi.MakeCohort("child").Parent("root2").Obj()); err != nil {
@@ -2586,9 +2581,9 @@ func TestCohortSubtreeAdmittedActiveWorkloadsWorkloadLabels(t *testing.T) {
 				cq2.Clone().Cohort("a").Label("team", "beta").Obj(),
 			},
 			workloads: []*kueue.Workload{
-				admitted("wl1", "cq1", "training"),
-				admitted("wl2", "cq1", "inference"),
-				admitted("wl3", "cq2", "inference"),
+				wlOnCQ1.Clone().Name("wl1").Label("kind", "training").Obj(),
+				wlOnCQ1.Clone().Name("wl2").Label("kind", "inference").Obj(),
+				wlOnCQ2.Clone().Name("wl3").Label("kind", "inference").Obj(),
 			},
 			change: func(t *testing.T, _ logr.Logger, cache *Cache, _ *kueuemetrics.CustomLabels) {
 				cache.DeleteClusterQueue(cq1.Clone().Cohort("a").Label("team", "alpha").Obj())
@@ -2607,10 +2602,10 @@ func TestCohortSubtreeAdmittedActiveWorkloadsWorkloadLabels(t *testing.T) {
 				cq2.Clone().Cohort("a").Label("team", "alpha").Obj(),
 			},
 			workloads: []*kueue.Workload{
-				admitted("wl1", "cq1", "training"),
-				admitted("wl2", "cq1", "training"),
-				admitted("wl3", "cq1", "inference"),
-				admitted("wl4", "cq2", "training"),
+				wlOnCQ1.Clone().Name("wl1").Label("kind", "training").Obj(),
+				wlOnCQ1.Clone().Name("wl2").Label("kind", "training").Obj(),
+				wlOnCQ1.Clone().Name("wl3").Label("kind", "inference").Obj(),
+				wlOnCQ2.Clone().Name("wl4").Label("kind", "training").Obj(),
 			},
 			change: func(t *testing.T, _ logr.Logger, cache *Cache, _ *kueuemetrics.CustomLabels) {
 				features.SetFeatureGateDuringTest(t, features.TASResidualPodAccounting, true)
@@ -2645,12 +2640,12 @@ func TestCohortSubtreeAdmittedActiveWorkloadsWorkloadLabels(t *testing.T) {
 			},
 			cqs: []*kueue.ClusterQueue{cq1.Clone().Cohort("child").Label("team", "alpha").Obj()},
 			workloads: []*kueue.Workload{
-				admitted("wl1", "cq1", "training"),
-				admitted("wl2", "cq1", "inference"),
+				wlOnCQ1.Clone().Name("wl1").Label("kind", "training").Obj(),
+				wlOnCQ1.Clone().Name("wl2").Label("kind", "inference").Obj(),
 			},
 			change: func(t *testing.T, log logr.Logger, cache *Cache, _ *kueuemetrics.CustomLabels) {
 				cache.DeleteCohort("child")
-				if !cache.AddOrUpdateWorkload(t.Context(), log, admitted("wl3", "cq1", "training")) {
+				if !cache.AddOrUpdateWorkload(t.Context(), log, wlOnCQ1.Clone().Name("wl3").Label("kind", "training").Obj()) {
 					t.Fatal("workload wl3 not added")
 				}
 			},
@@ -2668,9 +2663,9 @@ func TestCohortSubtreeAdmittedActiveWorkloadsWorkloadLabels(t *testing.T) {
 			cohorts: []*kueue.Cohort{utiltestingapi.MakeCohort("a").Obj()},
 			cqs:     []*kueue.ClusterQueue{cq1.Clone().Cohort("a").Label("team", "alpha").Obj()},
 			workloads: []*kueue.Workload{
-				admitted("wl1", "cq1", "training"),
-				admitted("wl2", "cq1", "inference"),
-				admitted("wl3", "cq1", "inference"),
+				wlOnCQ1.Clone().Name("wl1").Label("kind", "training").Obj(),
+				wlOnCQ1.Clone().Name("wl2").Label("kind", "inference").Obj(),
+				wlOnCQ1.Clone().Name("wl3").Label("kind", "inference").Obj(),
 			},
 			wantAdmitted: map[kueue.CohortReference]int{"a": 3},
 			wantValues: []seriesValue{
@@ -2698,7 +2693,7 @@ func TestCohortSubtreeAdmittedActiveWorkloadsWorkloadLabels(t *testing.T) {
 					Obj(),
 			},
 			workloads: []*kueue.Workload{
-				admittedWithLabels("wl1", "cq1", map[string]string{"kind": "training", "tier": "gold"}),
+				wlOnCQ1.Clone().Name("wl1").Label("kind", "training").Label("tier", "gold").Obj(),
 			},
 			wantAdmitted: map[kueue.CohortReference]int{"a": 1},
 			wantValues: []seriesValue{{

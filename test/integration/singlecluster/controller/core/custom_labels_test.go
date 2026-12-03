@@ -1353,15 +1353,9 @@ var _ = ginkgo.Describe("CustomMetricLabels", ginkgo.Label("controller:clusterqu
 			lq           *kueue.LocalQueue
 			parentCohort *kueue.Cohort
 			childCohort  *kueue.Cohort
+			baseWl       *utiltestingapi.WorkloadWrapper
 		)
 
-		makeWorkload := func(name, kind, anno string) *kueue.Workload {
-			return utiltestingapi.MakeWorkload(name, ns.Name).
-				Label("workload-kind", kind).
-				Annotation("workload-anno", anno).
-				Queue(kueue.LocalQueueName(lq.Name)).
-				Request(corev1.ResourceCPU, "1").Obj()
-		}
 		// expectSeries checks the series exists, so a zero value is not mistaken for a missing series.
 		expectSeries := func(cohort *kueue.Cohort, kind, anno string, value float64) {
 			ginkgo.GinkgoHelper()
@@ -1409,6 +1403,10 @@ var _ = ginkgo.Describe("CustomMetricLabels", ginkgo.Label("controller:clusterqu
 			lq = utiltestingapi.MakeLocalQueue("lq-admitted-wl", ns.Name).
 				ClusterQueue(cq.Name).Obj()
 			behavioral.CreateLocalQueuesAndWaitForActive(ctx, k8sClient, lq)
+
+			baseWl = utiltestingapi.MakeWorkload("", ns.Name).
+				Queue(kueue.LocalQueueName(lq.Name)).
+				Request(corev1.ResourceCPU, "1")
 		})
 
 		ginkgo.AfterEach(func() {
@@ -1421,9 +1419,9 @@ var _ = ginkgo.Describe("CustomMetricLabels", ginkgo.Label("controller:clusterqu
 		})
 
 		ginkgo.It("should count admitted workloads by ClusterQueue and Workload labels on both Cohorts", func() {
-			wl1 := makeWorkload("wl1", "kind1", "anno1")
-			wl2 := makeWorkload("wl2", "kind1", "anno1")
-			wl3 := makeWorkload("wl3", "kind3", "anno2")
+			wl1 := baseWl.Clone().Name("wl1").Label("workload-kind", "kind1").Annotation("workload-anno", "anno1").Obj()
+			wl2 := baseWl.Clone().Name("wl2").Label("workload-kind", "kind1").Annotation("workload-anno", "anno1").Obj()
+			wl3 := baseWl.Clone().Name("wl3").Label("workload-kind", "kind3").Annotation("workload-anno", "anno2").Obj()
 			behavioral.MustCreate(ctx, k8sClient, wl1)
 			behavioral.MustCreate(ctx, k8sClient, wl2)
 			behavioral.MustCreate(ctx, k8sClient, wl3)
@@ -1437,7 +1435,7 @@ var _ = ginkgo.Describe("CustomMetricLabels", ginkgo.Label("controller:clusterqu
 		})
 
 		ginkgo.It("should move a workload to its new series when its labels change", func() {
-			wl := makeWorkload("wl", "kind1", "anno1")
+			wl := baseWl.Clone().Name("wl").Label("workload-kind", "kind1").Annotation("workload-anno", "anno1").Obj()
 			behavioral.MustCreate(ctx, k8sClient, wl)
 			behavioral.ExpectWorkloadsToBeAdmitted(ctx, k8sClient, wl)
 			for _, cohort := range []*kueue.Cohort{childCohort, parentCohort} {
@@ -1460,9 +1458,9 @@ var _ = ginkgo.Describe("CustomMetricLabels", ginkgo.Label("controller:clusterqu
 		})
 
 		ginkgo.It("should decrement the series when a workload finishes or is deleted", func() {
-			wl1 := makeWorkload("wl1", "kind1", "anno1")
-			wl2 := makeWorkload("wl2", "kind1", "anno1")
-			wl3 := makeWorkload("wl3", "kind2", "anno2")
+			wl1 := baseWl.Clone().Name("wl1").Label("workload-kind", "kind1").Annotation("workload-anno", "anno1").Obj()
+			wl2 := baseWl.Clone().Name("wl2").Label("workload-kind", "kind1").Annotation("workload-anno", "anno1").Obj()
+			wl3 := baseWl.Clone().Name("wl3").Label("workload-kind", "kind2").Annotation("workload-anno", "anno2").Obj()
 			behavioral.MustCreate(ctx, k8sClient, wl1)
 			behavioral.MustCreate(ctx, k8sClient, wl2)
 			behavioral.MustCreate(ctx, k8sClient, wl3)
@@ -1487,7 +1485,7 @@ var _ = ginkgo.Describe("CustomMetricLabels", ginkgo.Label("controller:clusterqu
 		})
 
 		ginkgo.It("should leave no series for the Cohorts once everything is deleted", func() {
-			wl := makeWorkload("wl", "kind1", "anno1")
+			wl := baseWl.Clone().Name("wl").Label("workload-kind", "kind1").Annotation("workload-anno", "anno1").Obj()
 			behavioral.MustCreate(ctx, k8sClient, wl)
 			behavioral.ExpectWorkloadsToBeAdmitted(ctx, k8sClient, wl)
 			for _, cohort := range []*kueue.Cohort{childCohort, parentCohort} {

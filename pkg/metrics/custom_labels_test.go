@@ -871,6 +871,18 @@ func TestLabelValsTracker(t *testing.T) {
 			},
 			expectedTotal: 2,
 		},
+		"drop zeros": {
+			op: func(t *LabelValsTracker) {
+				t.Add(k1, 2)
+				t.Add(k2, 5)
+				t.Add(k1, -2)
+				t.DropZeros()
+			},
+			expectedCounts: map[labelValsSet]int{
+				k2: 5,
+			},
+			expectedTotal: 5,
+		},
 	}
 
 	for name, tc := range cases {
@@ -932,6 +944,53 @@ func TestCustomLabelsWithWorkloadValues(t *testing.T) {
 			got := cl.WithWorkloadValues(tc.kind, tc.values, valsSetFrom(tc.wlVals))
 			if diff := cmp.Diff(tc.want, got); diff != "" {
 				t.Errorf("Unexpected WithWorkloadValues (-want,+got):\n%s", diff)
+			}
+		})
+	}
+}
+
+func TestCQWorkloadLabelValues(t *testing.T) {
+	// Entries of both kinds are interleaved so the test also checks the order.
+	entries := []configapi.ControllerMetricsCustomLabel{
+		utiltestingapi.MakeCustomLabel("wl_kind").SourceLabelKey("kind").SourceKind(configapi.SourceKindWorkload).TrackedValues("training").Obj(),
+		utiltestingapi.MakeCustomLabel("cq_team").SourceLabelKey("team").SourceKind(configapi.SourceKindClusterQueue).Obj(),
+		utiltestingapi.MakeCustomLabel("wl_tier").SourceLabelKey("tier").SourceKind(configapi.SourceKindWorkload).TrackedValues("gold").Obj(),
+		utiltestingapi.MakeCustomLabel("cq_org").SourceLabelKey("org").SourceKind(configapi.SourceKindClusterQueue).Obj(),
+	}
+	wlVals := valsSetFrom([]string{"training", "gold"})
+	cases := map[string]struct {
+		vals      CQWorkloadVals
+		wantCQ    []string
+		wantNames []string
+		want      []string
+	}{
+		"ClusterQueue and Workload values": {
+			vals:      NewCQWorkloadVals([]string{"alpha", "ml"}, wlVals),
+			wantCQ:    []string{"alpha", "ml"},
+			wantNames: []string{"custom_cq_team", "custom_cq_org", "custom_wl_kind", "custom_wl_tier"},
+			want:      []string{"alpha", "ml", "training", "gold"},
+		},
+		"WithCQ keeps the Workload values": {
+			vals:      NewCQWorkloadVals([]string{"alpha", "ml"}, wlVals).WithCQ([]string{"beta", "infra"}),
+			wantCQ:    []string{"beta", "infra"},
+			wantNames: []string{"custom_cq_team", "custom_cq_org", "custom_wl_kind", "custom_wl_tier"},
+			want:      []string{"beta", "infra", "training", "gold"},
+		},
+	}
+
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			cl := NewCustomLabels(entries)
+			t.Cleanup(func() { InitMetricVectors(nil) })
+
+			if diff := cmp.Diff(tc.wantCQ, tc.vals.CQ()); diff != "" {
+				t.Errorf("Unexpected CQ (-want,+got):\n%s", diff)
+			}
+			if diff := cmp.Diff(tc.wantNames, cl.LabelNames(configapi.SourceKindClusterQueue, configapi.SourceKindWorkload)); diff != "" {
+				t.Errorf("Unexpected LabelNames (-want,+got):\n%s", diff)
+			}
+			if diff := cmp.Diff(tc.want, cl.CQWorkloadLabelValues(tc.vals)); diff != "" {
+				t.Errorf("Unexpected CQWorkloadLabelValues (-want,+got):\n%s", diff)
 			}
 		})
 	}
