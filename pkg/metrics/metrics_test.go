@@ -1299,10 +1299,15 @@ func TestRegisterMultiKueueClusterStatus(t *testing.T) {
 			originalRegistry := ctrlmetrics.Registry
 			ctrlmetrics.Registry = registry
 			MultiKueueClusterByStatus.Reset()
-			t.Cleanup(func() { ctrlmetrics.Registry = originalRegistry; MultiKueueClusterByStatus.Reset() })
+			t.Cleanup(func() {
+				ctrlmetrics.Registry = originalRegistry
+				ReportMultiKueueClusterStatuses(nil, nil)
+			})
 			Register()
 			// Populate even when disabled to verify that the collector is not exposed.
-			ReportMultiKueueClusterStatus("cq", "worker", metav1.ConditionTrue, nil)
+			ReportMultiKueueClusterStatuses(map[kueue.ClusterQueueReference]map[string]metav1.ConditionStatus{
+				"cq": {"worker": metav1.ConditionTrue},
+			}, nil)
 			count, err := testutil.GatherAndCount(registry, "multikueue_cluster_status")
 			if err != nil {
 				t.Fatalf("Gathering metrics: %v", err)
@@ -1315,5 +1320,22 @@ func TestRegisterMultiKueueClusterStatus(t *testing.T) {
 				t.Errorf("Registered series = %d, want %d", count, want)
 			}
 		})
+	}
+}
+
+func TestReportMultiKueueClusterStatusesDropsPreviousRole(t *testing.T) {
+	t.Cleanup(func() { ReportMultiKueueClusterStatuses(nil, nil) })
+	snapshot := map[kueue.ClusterQueueReference]map[string]metav1.ConditionStatus{
+		"cq": {"worker": metav1.ConditionTrue},
+	}
+
+	ReportMultiKueueClusterStatuses(snapshot, roletracker.NewFakeRoleTracker(roletracker.RoleFollower))
+	ReportMultiKueueClusterStatuses(snapshot, roletracker.NewFakeRoleTracker(roletracker.RoleLeader))
+
+	if got := testutil.CollectAndCount(MultiKueueClusterByStatus); got != len(ConditionStatusValues) {
+		t.Errorf("Expected only leader series after the role change, got %d series", got)
+	}
+	if got := testutil.ToFloat64(MultiKueueClusterByStatus.WithLabelValues("cq", "worker", string(metav1.ConditionTrue), roletracker.RoleLeader)); got != 1 {
+		t.Errorf("Leader active series = %v, want 1", got)
 	}
 }

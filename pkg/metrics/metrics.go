@@ -19,6 +19,7 @@ package metrics
 import (
 	"maps"
 	"strconv"
+	"sync"
 	"time"
 
 	"github.com/prometheus/client_golang/prometheus"
@@ -1246,18 +1247,46 @@ func ReportMultiKueueWorkloadAdmitted(cqName kueue.ClusterQueueReference, cluste
 	MultiKueueWorkloadsAdmittedTotal.WithLabelValues(string(cqName), cluster, roletracker.GetRole(tracker)).Inc()
 }
 
-// ReportMultiKueueClusterStatus reports the Active status of a worker cluster as
-// seen by the manager ClusterQueue referencing it. A cluster shared by several
-// ClusterQueues is reported once per ClusterQueue.
-func ReportMultiKueueClusterStatus(cqName kueue.ClusterQueueReference, cluster string, conditionStatus metav1.ConditionStatus, tracker *roletracker.RoleTracker) {
+type multiKueueClusterStatusKey struct {
+	queue   kueue.ClusterQueueReference
+	cluster string
+	role    string
+}
+
+var (
+	multiKueueClusterStatusMu   sync.Mutex
+	multiKueueClusterStatusKeys map[multiKueueClusterStatusKey]struct{}
+)
+
+// ReportMultiKueueClusterStatuses updates the worker status metrics for the
+// supplied ClusterQueue snapshot and removes series absent from it.
+func ReportMultiKueueClusterStatuses(snapshot map[kueue.ClusterQueueReference]map[string]metav1.ConditionStatus, tracker *roletracker.RoleTracker) {
+	multiKueueClusterStatusMu.Lock()
+	defer multiKueueClusterStatusMu.Unlock()
+
 	role := roletracker.GetRole(tracker)
-	for _, status := range ConditionStatusValues {
-		var v float64
-		if status == conditionStatus {
-			v = 1
+	current := make(map[multiKueueClusterStatusKey]struct{})
+	for queue, statuses := range snapshot {
+		for cluster, active := range statuses {
+			current[multiKueueClusterStatusKey{queue: queue, cluster: cluster, role: role}] = struct{}{}
+			for _, status := range ConditionStatusValues {
+				var value float64
+				if status == active {
+					value = 1
+				}
+				MultiKueueClusterByStatus.WithLabelValues(string(queue), cluster, string(status), role).Set(value)
+			}
 		}
-		MultiKueueClusterByStatus.WithLabelValues(string(cqName), cluster, string(status), role).Set(v)
 	}
+	for previous := range multiKueueClusterStatusKeys {
+		if _, stillReported := current[previous]; stillReported {
+			continue
+		}
+		for _, status := range ConditionStatusValues {
+			MultiKueueClusterByStatus.DeleteLabelValues(string(previous.queue), previous.cluster, string(status), previous.role)
+		}
+	}
+	multiKueueClusterStatusKeys = current
 }
 
 func ReportMultiKueueWorkloadEvicted(cqName kueue.ClusterQueueReference, cluster, reason string, tracker *roletracker.RoleTracker) {

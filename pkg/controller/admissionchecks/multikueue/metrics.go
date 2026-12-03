@@ -32,9 +32,7 @@ import (
 	"sigs.k8s.io/kueue/pkg/util/admissioncheck"
 )
 
-// reportWorkerClusterStatuses replaces the metric snapshot from current references.
-// Refreshing the whole snapshot also removes series for deleted or unlinked queues,
-// without retaining a second copy of their former AdmissionCheck relationships.
+// reportWorkerClusterStatuses refreshes the metrics from current references.
 func (a *ACReconciler) reportWorkerClusterStatuses(ctx context.Context) error {
 	a.metricsMu.Lock()
 	defer a.metricsMu.Unlock()
@@ -48,12 +46,7 @@ func (a *ACReconciler) reportWorkerClusterStatuses(ctx context.Context) error {
 		return err
 	}
 	// A failed read above leaves the last complete snapshot in place.
-	metrics.MultiKueueClusterByStatus.Reset()
-	for queue, statuses := range snapshot {
-		for cluster, status := range statuses {
-			metrics.ReportMultiKueueClusterStatus(queue, cluster, status, a.roleTracker)
-		}
-	}
+	metrics.ReportMultiKueueClusterStatuses(snapshot, a.roleTracker)
 	return nil
 }
 

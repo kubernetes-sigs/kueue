@@ -89,6 +89,7 @@ func TestACReconcilerReportsClusterStatusMetric(t *testing.T) {
 	// Each worker is reported under the ClusterQueue that references it.
 	expectCQClusterStatusMetric(t, "cq1", "worker1", metav1.ConditionTrue)
 	expectCQClusterStatusMetric(t, "cq1", "worker2", metav1.ConditionFalse)
+	worker1Active := metrics.MultiKueueClusterByStatus.WithLabelValues("cq1", "worker1", string(metav1.ConditionTrue), roletracker.RoleStandalone)
 
 	// Dropping worker2 from the config must stop reporting it, otherwise a cluster
 	// a ClusterQueue no longer uses would linger as if it were still relevant.
@@ -105,6 +106,9 @@ func TestACReconcilerReportsClusterStatusMetric(t *testing.T) {
 	}
 	if got := testutil.CollectAndCount(metrics.MultiKueueClusterByStatus); got != len(metrics.ConditionStatusValues) {
 		t.Errorf("expected only worker1 series to remain, got %d series", got)
+	}
+	if got := metrics.MultiKueueClusterByStatus.WithLabelValues("cq1", "worker1", string(metav1.ConditionTrue), roletracker.RoleStandalone); got != worker1Active {
+		t.Error("refresh replaced the gauge for the worker that remained in the config")
 	}
 	expectCQClusterStatusMetric(t, "cq1", "worker1", metav1.ConditionTrue)
 
@@ -393,8 +397,10 @@ func TestACReconcilerClearsObsoleteClusterStatusMetrics(t *testing.T) {
 			}
 			metrics.MultiKueueClusterByStatus.Reset()
 			t.Cleanup(metrics.MultiKueueClusterByStatus.Reset)
-			metrics.ReportMultiKueueClusterStatus("cq", "worker", metav1.ConditionTrue, nil)
-			metrics.ReportMultiKueueClusterStatus("other-cq", "worker", metav1.ConditionFalse, nil)
+			metrics.ReportMultiKueueClusterStatuses(map[kueue.ClusterQueueReference]map[string]metav1.ConditionStatus{
+				"cq":       {"worker": metav1.ConditionTrue},
+				"other-cq": {"worker": metav1.ConditionFalse},
+			}, nil)
 			r := newACReconciler(c, helper, nil)
 			if _, err := r.Reconcile(ctx, reconcile.Request{Name: "ac"}); err != nil {
 				t.Fatal(err)
