@@ -142,8 +142,9 @@ func runBenchmarkTASFlavorSnapshot(b *testing.B, topo benchTopology, flavors int
 		// Build the initial tree outside the timed loop. This makes reuse a
 		// cache-hit-only benchmark and gives the update modes a tree to
 		// invalidate.
+		initialNodesSnapshot := tasCache.nodesCache.snapshot()
 		for _, flavorCache := range flavorCaches {
-			if _, err := flavorCache.snapshot(b.Context(), log, nil); err != nil {
+			if _, err := flavorCache.snapshot(b.Context(), log, initialNodesSnapshot, nil); err != nil {
 				b.Fatalf("initial TASFlavorSnapshot creation failed: %v", err)
 			}
 		}
@@ -170,8 +171,9 @@ func runBenchmarkTASFlavorSnapshot(b *testing.B, topo benchTopology, flavors int
 				update := cycle / mode.invalidationPeriod
 				tasCache.SyncNode(invalidatingNodes[update%len(invalidatingNodes)])
 			}
+			nodesSnapshot := tasCache.nodesCache.snapshot()
 			for _, flavorCache := range flavorCaches {
-				if _, err := flavorCache.snapshot(b.Context(), log, nil); err != nil {
+				if _, err := flavorCache.snapshot(b.Context(), log, nodesSnapshot, nil); err != nil {
 					b.Fatalf("TASFlavorSnapshot creation failed: %v", err)
 				}
 			}
@@ -225,7 +227,8 @@ func runBenchmarkTASFlavorAssignment(b *testing.B, tc assignmentBenchCase) {
 			topologyInformation{Levels: levels},
 			flavorInformation{TopologyName: "default"},
 		)
-		snapshot, err := flavorCache.snapshot(b.Context(), log, nil)
+		nodesSnapshot := tasCache.nodesCache.snapshot()
+		snapshot, err := flavorCache.snapshot(b.Context(), log, nodesSnapshot, nil)
 		if err != nil {
 			b.Fatalf("TASFlavorSnapshot creation failed: %v", err)
 		}
@@ -329,11 +332,11 @@ func BenchmarkTASFlavorSnapshotWithWorkloadUsage(b *testing.B) {
 						Count:             1,
 					}})
 				}
-				if _, err := fc.snapshot(b.Context(), log, nil); err != nil {
+				if _, err := fc.snapshot(b.Context(), log, tasCache.nodesCache.snapshot(), nil); err != nil {
 					b.Fatalf("initial TASFlavorSnapshot creation failed: %v", err)
 				}
 				for b.Loop() {
-					if _, err := fc.snapshot(b.Context(), log, nil); err != nil {
+					if _, err := fc.snapshot(b.Context(), log, tasCache.nodesCache.snapshot(), nil); err != nil {
 						b.Fatalf("TASFlavorSnapshot creation failed: %v", err)
 					}
 				}
@@ -377,7 +380,8 @@ func BenchmarkTASLeaderFeasibility(b *testing.B) {
 				topologyInformation{Levels: []string{benchBlockLabel, benchRackLabel, benchHostLabel}},
 				flavorInformation{TopologyName: "default"},
 			)
-			snapshot, err := flavorCache.snapshot(b.Context(), log, nil)
+			nodesSnapshot := tasCache.nodesCache.snapshot()
+			snapshot, err := flavorCache.snapshot(b.Context(), log, nodesSnapshot, nil)
 			if err != nil {
 				b.Fatalf("TASFlavorSnapshot creation failed: %v", err)
 			}

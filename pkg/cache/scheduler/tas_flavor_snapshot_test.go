@@ -2682,7 +2682,8 @@ func TestFitsAfterPerWorkloadRemoval(t *testing.T) {
 	}}
 
 	// Control: with no usage recorded, both devices are free.
-	empty, err := fc.snapshot(ctx, log, nil)
+	nodesSnapshot := tasCache.nodesCache.snapshot()
+	empty, err := fc.snapshot(ctx, log, nodesSnapshot, nil)
 	if err != nil {
 		t.Fatalf("snapshot() error = %v", err)
 	}
@@ -2692,7 +2693,7 @@ func TestFitsAfterPerWorkloadRemoval(t *testing.T) {
 
 	fc.addUsage(log, "wl1", singleDevice)
 	fc.addUsage(log, "wl2", singleDevice)
-	snapshot, err := fc.snapshot(ctx, log, nil)
+	snapshot, err := fc.snapshot(ctx, log, nodesSnapshot, nil)
 	if err != nil {
 		t.Fatalf("snapshot() error = %v", err)
 	}
