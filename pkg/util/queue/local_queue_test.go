@@ -69,15 +69,15 @@ func TestParseLocalQueueReference(t *testing.T) {
 		},
 		"empty": {
 			ref:     "",
-			wantErr: cmpopts.AnyError,
+			wantErr: ErrInvalidLocalQueueReference,
 		},
 		"missing separator": {
 			ref:     "only-namespace",
-			wantErr: cmpopts.AnyError,
+			wantErr: ErrInvalidLocalQueueReference,
 		},
 		"too many parts": {
 			ref:     "too/many/parts",
-			wantErr: cmpopts.AnyError,
+			wantErr: ErrInvalidLocalQueueReference,
 		},
 	}
 
