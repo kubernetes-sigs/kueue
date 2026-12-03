@@ -220,13 +220,8 @@ func mergeJobStatus(local, remote *batchv1.JobStatus) *batchv1.JobStatus {
 var _ jobframework.MultiKueueLocalStatusResetter = (*multiKueueAdapter)(nil)
 
 // ResetLocalStatus clears the Pod counts copied from the remote Job. No job
-// controller updates the status of a Job managed by MultiKueue, so once the
-// remote Job is gone, nothing else sets status.active back to zero. While it is
-// non-zero, Kueue cannot finish evicting the Workload, and the API server
-// rejects restoring the pod template of the suspended Job.
-// status.startTime is cleared only for a suspended Job, because the API server
-// does not allow removing it from a running one. Finished Jobs, Jobs being
-// deleted, and Jobs not managed by MultiKueue are left unchanged.
+// controller updates a Job managed by MultiKueue, so without the reset an
+// evicted Workload waits forever for status.active to drop to zero.
 func (b *multiKueueAdapter) ResetLocalStatus(ctx context.Context, localClient client.Client, key types.NamespacedName) error {
 	localJob := batchv1.Job{}
 	if err := localClient.Get(ctx, key, &localJob); err != nil {
@@ -251,6 +246,7 @@ func (b *multiKueueAdapter) ResetLocalStatus(ctx context.Context, localClient cl
 		if localJob.Status.Terminating != nil {
 			localJob.Status.Terminating = new(int32(0))
 		}
+		// The API server rejects removing the start time of a running Job.
 		if suspended {
 			localJob.Status.StartTime = nil
 		}
