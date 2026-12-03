@@ -49,7 +49,10 @@ class SelectReleaseCommandTest(unittest.TestCase):
     def test_selects_oldest_unprocessed_comment_even_when_triggered_by_newer_comment(self) -> None:
         c1 = make_comment(10, "/publish-release", author="alice", created_at="2026-12-01T10:00:01Z")
         c2 = make_comment(11, "/update-krew-index", author="bob", created_at="2026-12-01T10:00:02Z")
-        issue = {"title": "📦 Release v0.21.0", "body": "## Checklist\n"}
+        issue = {
+            "title": "📦 Release v0.21.0",
+            "body": "## Checklist\n<!-- processed-commands-start -->\n<!-- processed:1 -->\n<!-- processed-commands-end -->\n",
+        }
 
         # First run arrives from c2 out of order: must pick and mark c1 with alice as actor.
         code, outputs, updated_body = select_release_command.select_and_prepare(issue, [c2, c1], c2)
@@ -212,27 +215,13 @@ class SelectReleaseCommandTest(unittest.TestCase):
         )
         new_cmd = make_comment(3, "/tag-release", author="bob", created_at="2026-12-01T15:00:00Z")
         new_cmd2 = make_comment(4, "/wait-for-images", author="bob", created_at="2026-12-01T15:00:01Z")
-        existing_log_body = (
-            "## Checklist\n"
-            "<!-- release-log-start -->\n"
-            "## Release log\n\n"
-            "<!-- entry-start title=\"Sync release notes\" keep-in-history=\"true\" -->\n"
-            "### Sync release notes\n"
-            "Command: /sync-release-notes\n"
-            "Triggered by: @alice\n"
-            "Timestamp: 2026-12-01 09:00:55 UTC\n"
-            "Action link: https://example.com/runs/1\n\n"
-            "✅ Synced\n"
-            "<!-- entry-end -->\n"
-            "<!-- release-log-end -->\n"
-        )
 
-        # Even when triggered out of order by new_cmd2, old_cmd must be marked and skipped,
-        # and new_cmd (oldest post-migration command) must run first.
+        # Without a processed section yet, every command comment older than the triggering comment
+        # is marked processed so stale/pre-migration commands do not run before the triggering one.
         code, outputs, updated_body = select_release_command.select_and_prepare(
-            {"title": "Release v0.21.0", "body": existing_log_body},
+            {"title": "Release v0.21.0", "body": "## Checklist\n"},
             [old_cmd, old_bot, new_cmd2, new_cmd],
-            new_cmd2,
+            new_cmd,
         )
         self.assertEqual(0, code)
         self.assertEqual("tag-release", outputs["command"])
@@ -240,6 +229,21 @@ class SelectReleaseCommandTest(unittest.TestCase):
         self.assertIn("<!-- processed:1 -->", updated_body)
         self.assertIn("<!-- processed:3 -->", updated_body)
         self.assertNotIn("<!-- processed:4 -->", updated_body)
+
+    def test_fresh_issue_runs_reposted_command_when_first_run_failed_before_marking(self) -> None:
+        stale_cmd = make_comment(1, "/tag-release", author="alice", created_at="2026-12-01T10:00:00Z")
+        reposted_cmd = make_comment(2, "/wait-for-images", author="bob", created_at="2026-12-01T10:05:00Z")
+
+        code, outputs, updated_body = select_release_command.select_and_prepare(
+            {"title": "Release v0.21.0", "body": "## Checklist\n"},
+            [stale_cmd, reposted_cmd],
+            reposted_cmd,
+        )
+        self.assertEqual(0, code)
+        self.assertEqual("wait-for-images", outputs["command"])
+        self.assertEqual("bob", outputs["actor"])
+        self.assertIn("<!-- processed:1 -->", updated_body)
+        self.assertIn("<!-- processed:2 -->", updated_body)
 
     def test_processed_markers_survive_log_to_issue_updates(self) -> None:
         c1 = make_comment(10, "/publish-release", author="alice")

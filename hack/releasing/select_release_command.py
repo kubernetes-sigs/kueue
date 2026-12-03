@@ -49,9 +49,6 @@ PROCESSED_SECTION_START = "<!-- processed-commands-start -->"
 PROCESSED_SECTION_END = "<!-- processed-commands-end -->"
 CHANGELOG_START = "<!-- release-changelog-start -->"
 CHANGELOG_END = "<!-- release-changelog-end -->"
-LOG_START = "<!-- release-log-start -->"
-LOG_END = "<!-- release-log-end -->"
-LOG_TIMESTAMP_RE = re.compile(r"^Timestamp:\s*(\d{4}-\d{2}-\d{2})\s+(\d{2}:\d{2}:\d{2})\s+UTC$", re.MULTILINE)
 
 
 def parse_commands(comment_body: str) -> list[str]:
@@ -62,12 +59,6 @@ def parse_commands(comment_body: str) -> list[str]:
         if match:
             commands.append(match.group(1))
     return commands
-
-
-def parse_command(comment_body: str) -> str | None:
-    """Return the standalone release command in comment_body if exactly one exists."""
-    commands = parse_commands(comment_body)
-    return commands[0] if len(commands) == 1 else None
 
 
 def parse_release_version(title: str) -> tuple[str, str]:
@@ -185,47 +176,46 @@ def mark_comment_processed(issue_body: str, comment_id: int) -> str:
     return f"{trimmed}\n\n{section}\n"
 
 
-def _pre_migration_cutoff(issue_body: str, comments: list[dict[str, Any]]) -> str | None:
-    """For issues that ran commands before processed-marker tracking existed,
-    return the ISO timestamp of the latest recorded pre-migration activity so
-    historical commands are marked processed without being re-executed.
+def _seed_pre_migration_comments(
+    issue_body: str,
+    comments: list[dict[str, Any]],
+    event_comment: dict[str, Any] | None,
+) -> str:
+    """When an issue has no processed section yet, mark every command comment
+    older than the triggering comment as processed.
     """
     searchable = _strip_changelog_section(issue_body)
     if PROCESSED_SECTION_START in searchable or processed_comment_ids(issue_body):
-        return None
-    log_start = searchable.find(LOG_START)
-    if log_start == -1:
-        return None
-    log_end = searchable.find(LOG_END, log_start + len(LOG_START))
-    log_section = searchable[log_start:] if log_end == -1 else searchable[log_start:log_end]
-
-    timestamps = [
-        f"{date}T{clock}Z" for date, clock in LOG_TIMESTAMP_RE.findall(log_section)
-    ]
-    for comment in comments:
-        if (comment.get("user") or {}).get("type") == "Bot" and comment.get("created_at"):
-            timestamps.append(str(comment["created_at"]))
-    return max(timestamps) if timestamps else None
-
-
-def _seed_pre_migration_comments(
-    issue_body: str, comments: list[dict[str, Any]]
-) -> str:
-    cutoff = _pre_migration_cutoff(issue_body, comments)
-    if cutoff is None:
         return issue_body
+    if not event_comment:
+        return issue_body
+    trigger_created_at = event_comment.get("created_at") or ""
+    trigger_id = event_comment.get("id")
+    if not trigger_created_at:
+        return issue_body
+
     updated = issue_body
     for comment in sorted(
         (c for c in comments if c.get("id") is not None),
         key=lambda c: (c.get("created_at") or "", int(c["id"])),
     ):
         created_at = comment.get("created_at") or ""
-        if not created_at or created_at > cutoff:
+        if not created_at:
+            continue
+        comment_id = int(comment["id"])
+        is_older = (
+            (created_at, comment_id) < (str(trigger_created_at), int(trigger_id))
+            if trigger_id is not None
+            else created_at < str(trigger_created_at)
+        )
+        if not is_older:
             continue
         if (comment.get("user") or {}).get("type") == "Bot":
             continue
+        if is_edited_comment(comment):
+            continue
         if parse_commands(comment.get("body") or ""):
-            updated = mark_comment_processed(updated, int(comment["id"]))
+            updated = mark_comment_processed(updated, comment_id)
     return updated
 
 
@@ -258,19 +248,6 @@ def _select_next_comment(
     return None
 
 
-def select_oldest_unprocessed_comment(
-    comments: list[dict[str, Any]], issue_body: str
-) -> tuple[dict[str, Any], str] | None:
-    """Select the oldest unprocessed, unedited single-command comment."""
-    selected = _select_next_comment(comments, issue_body)
-    if selected is None:
-        return None
-    comment, commands = selected
-    if len(commands) != 1:
-        return None
-    return comment, commands[0]
-
-
 def _format_outputs(values: dict[str, str]) -> str:
     lines: list[str] = []
     for key, value in values.items():
@@ -294,7 +271,7 @@ def select_and_prepare(
     Returns (exit_code, outputs, updated_issue_body_or_None).
     """
     raw_issue_body = issue.get("body") or ""
-    issue_body = _seed_pre_migration_comments(raw_issue_body, comments)
+    issue_body = _seed_pre_migration_comments(raw_issue_body, comments, event_comment)
     seeded_body = issue_body if issue_body != raw_issue_body else None
     issue_title = issue.get("title") or ""
     processed = processed_comment_ids(issue_body)
