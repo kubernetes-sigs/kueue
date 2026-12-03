@@ -19,6 +19,7 @@ package scheduler
 import (
 	"context"
 	"fmt"
+	"slices"
 	"testing"
 	"time"
 
@@ -250,6 +251,21 @@ func (env *probeCancellationEnv) refreshQueuedProbe() {
 	}
 }
 
+// assertOutdatedCycleReported checks that the scheduler reported the dropped admission write of the probe with an event.
+func (env *probeCancellationEnv) assertOutdatedCycleReported() {
+	env.t.Helper()
+	recorder := env.scheduler.recorder.(*utiltesting.EventRecorder)
+	want := utiltesting.EventRecord{
+		Key:       client.ObjectKey{Namespace: metav1.NamespaceDefault, Name: "new"},
+		EventType: corev1.EventTypeWarning,
+		Reason:    "OutdatedScheduleCycle",
+		Message:   "Skipped admission write because the workload changed while it was being scheduled",
+	}
+	if !slices.Contains(recorder.RecordedEvents, want) {
+		env.t.Errorf("The dropped admission write was not reported, events: %v", recorder.RecordedEvents)
+	}
+}
+
 func assertProbeProtected(t *testing.T, probe *kueue.Workload) {
 	t.Helper()
 	if !workload.HasQuotaReservation(probe) {
@@ -345,6 +361,7 @@ func TestProbeCancellationRaces(t *testing.T) {
 			if env.cqCache.IsAdded(*workload.NewInfo(env.log, probe)) {
 				t.Error("The scheduler cache still holds the assumed probe")
 			}
+			env.assertOutdatedCycleReported()
 			if _, err := env.reconcileJob(); err != nil {
 				t.Fatalf("Finishing the cancellation: %v", err)
 			}
@@ -395,6 +412,7 @@ func TestProbeCancellationRaces(t *testing.T) {
 			if probe := env.get("new"); workload.HasQuotaReservation(probe) {
 				t.Fatalf("The admission computed from an outdated copy landed: %s", fmtWorkload(probe))
 			}
+			env.assertOutdatedCycleReported()
 			env.runCycle()
 
 			assertProbeProtected(t, env.get("new"))
