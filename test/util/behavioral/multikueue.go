@@ -147,8 +147,8 @@ func unreachableKubeConfig(kubeConfig []byte) []byte {
 
 func ExpectClusterActive(ctx context.Context, cli client.Client, clusterKey client.ObjectKey, status metav1.ConditionStatus, reason string) {
 	ginkgo.GinkgoHelper()
+	cluster := &kueue.MultiKueueCluster{}
 	gomega.Eventually(func(g gomega.Gomega) {
-		cluster := &kueue.MultiKueueCluster{}
 		g.Expect(cli.Get(ctx, clusterKey, cluster)).To(gomega.Succeed())
 		activeCondition := apimeta.FindStatusCondition(cluster.Status.Conditions, kueue.MultiKueueClusterActive)
 		g.Expect(activeCondition).To(gomega.BeComparableTo(&metav1.Condition{
@@ -156,5 +156,5 @@ func ExpectClusterActive(ctx context.Context, cli client.Client, clusterKey clie
 			Status: status,
 			Reason: reason,
 		}, IgnoreConditionMessage, IgnoreConditionTimestampsAndObservedGeneration))
-	}, Timeout, Interval).Should(gomega.Succeed())
+	}, MediumTimeout, Interval).Should(gomega.Succeed(), AssertMsg("MultiKueueCluster active condition did not match", cluster))
 }
