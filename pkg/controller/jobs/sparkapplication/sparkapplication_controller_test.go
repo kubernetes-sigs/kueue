@@ -377,6 +377,75 @@ func TestPodSets(t *testing.T) {
 	}
 }
 
+func TestInlineTemplatePodSetResources(t *testing.T) {
+	sidecar := *utiltesting.MakeContainer().Name("logger").Image("logger").WithResourceReq(corev1.ResourceCPU, "2").Obj()
+	main := corev1.Container{Resources: corev1.ResourceRequirements{Claims: []corev1.ResourceClaim{{Name: "gpu"}}}}
+	claim := corev1.PodResourceClaim{Name: "gpu", ResourceClaimName: new("gpu-claim")}
+	volume := corev1.Volume{Name: "block", PersistentVolumeClaim: &corev1.PersistentVolumeClaimVolumeSource{ClaimName: "data"}}
+	init := corev1.Container{
+		Name: "prepare", Image: "init", Resources: main.Resources,
+		VolumeDevices: []corev1.VolumeDevice{{Name: "block", DevicePath: "/dev/data"}},
+	}
+	template := &corev1.PodTemplateSpec{Spec: corev1.PodSpec{
+		Containers: []corev1.Container{sidecar, main}, InitContainers: []corev1.Container{init},
+		ResourceClaims: []corev1.PodResourceClaim{claim}, Volumes: []corev1.Volume{volume, {Name: "unused"}},
+	}}
+	driver := template.DeepCopy()
+	driver.Spec.Containers[1].Name = sparkcommon.SparkDriverContainerName
+	executor := template.DeepCopy()
+	// Exercise Spark's first-container fallback when the configured name is absent.
+	executor.Spec.Containers = []corev1.Container{main, sidecar}
+	executor.Spec.Containers[0].Name = "worker"
+	executor.Spec.InitContainers = nil
+	app := sparkapplicationtesting.MakeSparkApplication("spark", "ns").SparkVersion("3.5.0").
+		DriverTemplate(driver).ExecutorTemplate(executor).ExecutorInitContainers(init).Obj()
+	app.Spec.Driver.Sidecars = []corev1.Container{sidecar}
+	saved := app.DeepCopy()
+	podSets, err := (*SparkApplication)(app).PodSets(t.Context(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, ps := range podSets {
+		spec := &ps.Template.Spec
+		if len(spec.Containers) != 2 {
+			t.Fatalf("%s: got %d containers, want the Spark container and one sidecar", ps.Name, len(spec.Containers))
+		}
+		if diff := cmp.Diff(sidecar, spec.Containers[1]); diff != "" {
+			t.Errorf("%s sidecar (-want +got):\n%s", ps.Name, diff)
+		}
+		if diff := cmp.Diff(main.Resources.Claims, spec.Containers[0].Resources.Claims); diff != "" {
+			t.Errorf("%s Spark container claims (-want +got):\n%s", ps.Name, diff)
+		}
+		if diff := cmp.Diff([]corev1.Container{init}, spec.InitContainers); diff != "" {
+			t.Errorf("%s init containers (-want +got):\n%s", ps.Name, diff)
+		}
+		if diff := cmp.Diff([]corev1.PodResourceClaim{claim}, spec.ResourceClaims); diff != "" {
+			t.Errorf("%s claim declarations (-want +got):\n%s", ps.Name, diff)
+		}
+		if diff := cmp.Diff([]corev1.Volume{volume}, spec.Volumes); diff != "" {
+			t.Errorf("%s referenced volumes (-want +got):\n%s", ps.Name, diff)
+		}
+		spec.Volumes[0].PersistentVolumeClaim.ClaimName = "other"
+		*spec.ResourceClaims[0].ResourceClaimName = "other"
+	}
+	if diff := cmp.Diff(saved, app); diff != "" {
+		t.Errorf("building PodSets mutated the application (-want +got):\n%s", diff)
+	}
+	app.Spec.SparkVersion = "2.4.8"
+	podSets, err = (*SparkApplication)(app).PodSets(t.Context(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(podSets[0].Template.Spec.Containers) != 2 || len(podSets[1].Template.Spec.Containers) != 1 {
+		t.Error("Spark 2 should include only role-level sidecars")
+	}
+	for _, ps := range podSets {
+		if len(ps.Template.Spec.ResourceClaims) != 0 || len(ps.Template.Spec.Volumes) != 0 {
+			t.Errorf("%s: unexpected inline template resources on Spark 2", ps.Name)
+		}
+	}
+}
+
 func TestPodSetsExecutorCount(t *testing.T) {
 	elasticSparkApp := sparkapplicationtesting.MakeSparkApplication("sparkapp", "ns").
 		Annotation(workloadslicing.EnabledAnnotationKey, workloadslicing.EnabledAnnotationValue).
@@ -1598,12 +1667,51 @@ func TestCustomEquivalenceOptions(t *testing.T) {
 		return sparkapplicationtesting.MakeSparkApplication("test-sparkapp", "ns").
 			SparkVersion("3.5.0").Suspend(false).AppState(sparkappv1beta2.ApplicationStateRunning)
 	}
+	sidecarTemplate := func(cpu string) *corev1.PodTemplateSpec {
+		sidecar := utiltesting.MakeContainer().Name("logger").Image("logger").WithResourceReq(corev1.ResourceCPU, cpu).Obj()
+		return &corev1.PodTemplateSpec{Spec: corev1.PodSpec{Containers: []corev1.Container{{Name: "spark"}, *sidecar}}}
+	}
+	blockTemplate := func(claim string) *corev1.PodTemplateSpec {
+		return &corev1.PodTemplateSpec{Spec: corev1.PodSpec{Volumes: []corev1.Volume{{
+			Name: "block", PersistentVolumeClaim: &corev1.PersistentVolumeClaimVolumeSource{ClaimName: claim},
+		}}}}
+	}
+	deviceInit := corev1.Container{Name: "prepare", VolumeDevices: []corev1.VolumeDevice{{Name: "block", DevicePath: "/dev/data"}}}
 	cases := map[string]struct {
 		original *sparkappv1beta2.SparkApplication
 		desired  *sparkappv1beta2.SparkApplication
 		reserved bool
 		want     bool
 	}{
+		"running workload built with template init containers but without sidecars": {
+			original: app().DriverTemplate(template(init3)).Obj(),
+			desired:  app().DriverTemplate(template(init3)).ExecutorTemplate(sidecarTemplate("2")).Obj(),
+			reserved: true, want: true,
+		},
+		"changed sidecar request on a current workload": {
+			original: app().ExecutorTemplate(sidecarTemplate("2")).Obj(),
+			desired:  app().ExecutorTemplate(sidecarTemplate("3")).Obj(),
+			reserved: true,
+		},
+		"driver and executor cannot use different sidecar accounting modes": {
+			original: app().DriverTemplate(sidecarTemplate("1")).Obj(),
+			desired:  app().DriverTemplate(sidecarTemplate("1")).ExecutorTemplate(sidecarTemplate("2")).Obj(),
+			reserved: true,
+		},
+		"legacy pending workload with only a missing volume": {
+			original: app().DriverInitContainers(deviceInit).Obj(),
+			desired:  app().DriverInitContainers(deviceInit).DriverTemplate(blockTemplate("data")).Obj(),
+		},
+		"legacy running workload with only a missing volume": {
+			original: app().DriverInitContainers(deviceInit).Obj(),
+			desired:  app().DriverInitContainers(deviceInit).DriverTemplate(blockTemplate("data")).Obj(),
+			reserved: true, want: true,
+		},
+		"current workload changed block PVC": {
+			original: app().DriverInitContainers(deviceInit).DriverTemplate(blockTemplate("old")).Obj(),
+			desired:  app().DriverInitContainers(deviceInit).DriverTemplate(blockTemplate("new")).Obj(),
+			reserved: true,
+		},
 		"legacy running reservation": {
 			original: app().ExecutorInitContainers(*configure).Obj(),
 			desired:  app().DriverTemplate(template(init3)).ExecutorInitContainers(*configure).Obj(),

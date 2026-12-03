@@ -145,27 +145,39 @@ var _ jobframework.JobWithCustomEquivalenceOptions = (*SparkApplication)(nil)
 // TODO(https://github.com/kubernetes-sigs/kueue/issues/20014): Revisit compatibility
 // after two minor releases containing the fix, accounting for supported upgrade paths.
 func (j *SparkApplication) CustomEquivalenceOptions(_ context.Context, _ client.Client, wl *kueue.Workload) []equality.ComparePodSetsOption {
-	if !workload.HasQuotaReservation(wl) {
-		return nil
+	opts := []equality.ComparePodSetsOption{equality.WithCompareVolumes()}
+	if !workload.HasQuotaReservation(wl) || (j.IsSuspended() && !j.IsActive()) || len(wl.Spec.PodSets) != podSetsCount {
+		return opts
 	}
-	// Stopped applications no longer need their previous reservation preserved.
-	if j.IsSuspended() && !j.IsActive() {
-		return nil
-	}
-	// The compatibility path expects one driver and one executor PodSet.
-	if len(wl.Spec.PodSets) != podSetsCount {
-		return nil
-	}
-	// A Workload built before template init containers were counted stores only
-	// the role-level init containers for both driver and executor.
+
+	// Before inline sidecars, claims, and volumes were included, only
+	// role-level sidecars contributed to the generated PodSet.
+	opts = append(opts, equality.WithLegacyPodSetTemplates(j.legacyPodSetTemplates))
+
+	// Workloads from before template init-container accounting have a
+	// role-only init-container list in both PodSets.
 	roles := [...]*sparkv1beta2.SparkPodSpec{&j.Spec.Driver.SparkPodSpec, &j.Spec.Executor.SparkPodSpec}
 	for i, role := range roles {
 		stored := wl.Spec.PodSets[i].Template.Spec.InitContainers
 		if !apiequality.Semantic.DeepEqual(stored, appendInitContainers(nil, role.InitContainers)) {
-			return nil
+			return opts
 		}
 	}
-	return []equality.ComparePodSetsOption{equality.WithIgnoreInitContainers()}
+	return append(opts, equality.WithIgnoreInitContainers())
+}
+
+func (j *SparkApplication) legacyPodSetTemplates() []corev1.PodTemplateSpec {
+	templates := make([]corev1.PodTemplateSpec, 0, podSetsCount)
+	for _, role := range [...]string{sparkcommon.SparkRoleDriver, sparkcommon.SparkRoleExecutor} {
+		template, err := j.buildPodTemplateSpec(role, true)
+		if err != nil {
+			return nil
+		}
+		ps := kueue.PodSet{Template: *template}
+		jobframework.SanitizePodSet(&ps)
+		templates = append(templates, ps.Template)
+	}
+	return templates
 }
 
 func (j *SparkApplication) Object() client.Object {

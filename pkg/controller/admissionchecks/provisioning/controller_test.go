@@ -43,9 +43,11 @@ import (
 	kueue "sigs.k8s.io/kueue/apis/kueue/v1beta2"
 	"sigs.k8s.io/kueue/pkg/constants"
 	controllerconstants "sigs.k8s.io/kueue/pkg/controller/constants"
+	"sigs.k8s.io/kueue/pkg/controller/jobs/sparkapplication"
 	"sigs.k8s.io/kueue/pkg/features"
 	utiltesting "sigs.k8s.io/kueue/pkg/util/testing"
 	utiltestingapi "sigs.k8s.io/kueue/pkg/util/testing/v1beta2"
+	sparkapplicationtesting "sigs.k8s.io/kueue/pkg/util/testingjobs/sparkapplication"
 	"sigs.k8s.io/kueue/pkg/workload"
 	workloadpatching "sigs.k8s.io/kueue/pkg/workload/patching"
 	"sigs.k8s.io/kueue/pkg/workloadslicing"
@@ -58,6 +60,38 @@ var (
 	errProvisioningRequestExists  = apierrors.NewAlreadyExists(
 		schema.GroupResource{Group: "autoscaling.x-k8s.io", Resource: "provisioningrequests"}, "wl-check1-1")
 )
+
+func TestSparkBlockVolumeInProvisioningPodTemplate(t *testing.T) {
+	device := corev1.VolumeDevice{Name: "block", DevicePath: "/dev/data"}
+	volume := corev1.Volume{Name: device.Name, PersistentVolumeClaim: &corev1.PersistentVolumeClaimVolumeSource{ClaimName: "data"}}
+	template := &corev1.PodTemplateSpec{Spec: corev1.PodSpec{
+		Volumes:        []corev1.Volume{volume},
+		InitContainers: []corev1.Container{{Name: "setup", Image: "init", VolumeDevices: []corev1.VolumeDevice{device}}},
+	}}
+	app := sparkapplicationtesting.MakeSparkApplication("spark", TestNamespace).SparkVersion("3.5.0").
+		DriverTemplate(template).ExecutorTemplate(template.DeepCopy()).Obj()
+	cl := utiltesting.NewFakeClient()
+	podSets, err := (*sparkapplication.SparkApplication)(app).PodSets(t.Context(), cl)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c := &Controller{client: cl}
+	wl := utiltestingapi.MakeWorkload("wl", TestNamespace).PodSets(podSets...).Obj()
+	for i := range wl.Spec.PodSets {
+		ps := &wl.Spec.PodSets[i]
+		assignment := utiltestingapi.MakePodSetAssignment(ps.Name).Count(ps.Count).Obj()
+		pt, err := c.buildPodTemplate(t.Context(), wl, string(ps.Name), ps, &assignment)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if diff := cmp.Diff([]corev1.Volume{volume}, pt.Template.Spec.Volumes); diff != "" {
+			t.Errorf("%s block PVC (-want +got):\n%s", ps.Name, diff)
+		}
+		if diff := cmp.Diff([]corev1.VolumeDevice{device}, pt.Template.Spec.InitContainers[0].VolumeDevices); diff != "" {
+			t.Errorf("%s volume device (-want +got):\n%s", ps.Name, diff)
+		}
+	}
+}
 
 func TestSanitizeProvisioningRequestPodTemplate(t *testing.T) {
 	staleAnnotations := map[string]string{
