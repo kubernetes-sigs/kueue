@@ -66,10 +66,6 @@ export E2E_NON_RETRIABLE_IMAGE_ERRORS="${E2E_MISSING_IMAGE_ERRORS}|not found|pul
 # Composed from git's transport error strings; extend it as CI hits new ones.
 export E2E_RETRIABLE_GIT_ERRORS="could not resolve host|connection refused|connection reset by peer|connection timed out|operation timed out|rpc failed|early eof|remote end hung up unexpectedly|gnutls_handshake|ssl_error|tls handshake timeout|500 internal server error|502 bad gateway|503 service unavailable"
 
-# Retriable: registry and module proxy failures during an image build.
-# Duplicates IMAGE_BUILD_RETRIABLE_ERRORS, which Make does not export to this script.
-export E2E_RETRIABLE_IMAGE_BUILD_ERRORS="context deadline exceeded|unexpected status from HEAD request to .*: 401 Unauthorized|unexpected status from POST request to .*: 502 Bad Gateway|connection reset by peer|too ?many ?requests|ref .* locked for .*: unavailable|tls handshake timeout|stream error: stream ID [0-9]+; INTERNAL_ERROR|http2: server sent GOAWAY|500 Internal Server Error|i/o timeout"
-
 function build_kind_node_image {
     if [[ "$E2E_KIND_VERSION" != kindest/node:v* ]]; then
         echo "Skipping kind node image build for non-standard image: $E2E_KIND_VERSION"
