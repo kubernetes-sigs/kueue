@@ -26,6 +26,8 @@
 #
 # Advanced features:
 #   --no-exponential:    Keep the delay constant instead of doubling it after each failed attempt.
+#   --max-delay SECONDS: Cap the delay at SECONDS when using exponential backoff.
+#   --jitter:            Randomize each sleep in [delay, next_delay) to spread concurrent retry load.
 #   --stream:            Forward stdout/stderr live instead of capturing stdout.
 #   --continue-if "CMD": Evaluates CMD upon failure. If it fails, retries are aborted immediately (fail-fast).
 #                        When set, each attempt's combined output is captured to a temp file, and any '{output}'
@@ -34,7 +36,7 @@
 #   --cleanup "CMD": Evaluates CMD before starting the next retry attempt.
 #
 # Usage:
-#   retry.sh [--attempts N] [--delay SECONDS] [--no-exponential] [--stream] [--continue-if "CMD"] [--cleanup "CMD"] -- <command> [args...]
+#   retry.sh [--attempts N] [--delay SECONDS] [--max-delay SECONDS] [--no-exponential] [--jitter] [--stream] [--continue-if "CMD"] [--cleanup "CMD"] -- <command> [args...]
 #
 # Defaults: --attempts 7, --delay 2, doubling the delay after each failed attempt (2s, 4s, ..., 64s)
 # Exit:     0 on first success, 1 if all attempts fail, 2 on usage error.
@@ -43,7 +45,9 @@ set -u
 
 attempts=7
 delay=2
+max_delay=""
 exponential=true
+jitter=false
 stream=false
 continue_if=""
 cleanup=""
@@ -52,7 +56,10 @@ while [ $# -gt 0 ]; do
     case $1 in
         --attempts)        attempts=$2; shift 2 ;;
         --delay)           delay=$2;    shift 2 ;;
+        --max-delay)       max_delay=$2; shift 2 ;;
+        --max-delay=*)     max_delay=${1#*=}; shift ;;
         --no-exponential)  exponential=false; shift ;;
+        --jitter)          jitter=true; shift ;;
         --stream)          stream=true; shift ;;
         --continue-if)     continue_if=$2; shift 2 ;;
         --cleanup)         cleanup=$2; shift 2 ;;
@@ -116,7 +123,32 @@ for i in $(seq 1 "$attempts"); do
             fi
         fi
 
-        echo "retry [$i/$attempts] failed, retrying in ${delay}s..." 1>&2
+        if [ "$exponential" = "true" ]; then
+            # awk because bash arithmetic rejects fractional delays such as 0.5.
+            next_delay=$(awk -v delay="$delay" -v max="$max_delay" 'BEGIN {
+                next_d = delay * 2
+                if (max != "" && next_d > max) next_d = max
+                print next_d
+            }')
+        else
+            next_delay=$delay
+        fi
+
+        if [ "$jitter" = "true" ]; then
+            # Seed with RANDOM and PID so concurrent CI jobs starting in the same second diverge.
+            sleep_delay=$(awk -v lo="$delay" -v hi="$next_delay" -v seed="$((RANDOM * 32768 + RANDOM + $$))" 'BEGIN {
+                srand(seed)
+                if (hi > lo) {
+                    printf "%.2f", lo + rand() * (hi - lo)
+                } else {
+                    print lo
+                }
+            }')
+        else
+            sleep_delay=$delay
+        fi
+
+        echo "retry [$i/$attempts] failed, retrying in ${sleep_delay}s..." 1>&2
 
         if [ -n "$cleanup" ]; then
             # Run the cleanup command before the next attempt
@@ -127,11 +159,8 @@ for i in $(seq 1 "$attempts"); do
             fi
         fi
 
-        sleep "$delay"
-        if [ "$exponential" = "true" ]; then
-            # awk because bash arithmetic rejects fractional delays such as 0.5.
-            delay=$(awk -v delay="$delay" 'BEGIN { print delay * 2 }')
-        fi
+        sleep "$sleep_delay"
+        delay=$next_delay
     else
         echo "retry [$i/$attempts] failed" 1>&2
     fi
