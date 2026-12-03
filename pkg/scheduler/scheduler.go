@@ -1103,6 +1103,8 @@ func (s *Scheduler) nominateWorkload(ctx context.Context, log logr.Logger, h qca
 		// The read failure is transient and no event is bound to follow it, so the workload is retried after a delay.
 		e.retryAt = new(s.clock.Now().Add(replacedSliceLookupRetryDelay))
 		e.requeueReason = qcache.RequeueReasonReplacedSliceLookupFailed
+		// No flavor was tried in this cycle, and flavor scan progress from an earlier cycle would requeue the workload before the delay.
+		e.FlavorScanState = nil
 	} else if deactivated {
 		e.inadmissibleMsg = "The workload slice that this workload replaces is deactivated"
 		e.quotaReservedReason = kueue.WorkloadQuotaReservedReasonPendingEvaluation
