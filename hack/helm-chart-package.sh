@@ -82,11 +82,11 @@ ${HELM} package --app-version "${GIT_TAG}" "${KUEUE_CHART_DIR}" -d "${PRIORITY_B
 ${HELM} package --version "${chart_version}" --app-version "${GIT_TAG}" "${PRIORITY_BOOSTER_CHART_DIR}" -d "${DEST_CHART_DIR}"
 
 if [ "$HELM_CHART_PUSH" = "true" ]; then
-  : "${IMAGE_BUILD_RETRIABLE_ERRORS:?must be set and nonempty when pushing}"
+  : "${REGISTRY_RETRIABLE_ERRORS:?must be set and nonempty when pushing}"
   for chart in kueue kueue-populator kueue-priority-booster; do
     ./hack/testing/retry.sh \
       --stream \
-      --continue-if "grep -qiE '(${IMAGE_BUILD_RETRIABLE_ERRORS})' {output}" \
+      --continue-if "grep -qiE '(${REGISTRY_RETRIABLE_ERRORS})' {output}" \
       -- "${HELM}" push "${DEST_CHART_DIR}/${chart}-${chart_version}.tgz" "oci://${HELM_CHART_REPO}"
   done
 fi
