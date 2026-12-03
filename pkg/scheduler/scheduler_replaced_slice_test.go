@@ -25,6 +25,7 @@ import (
 
 	"github.com/google/go-cmp/cmp"
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/util/sets"
 	testingclock "k8s.io/utils/clock/testing"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
@@ -131,16 +132,27 @@ func TestNominateReplacedSliceDeactivated(t *testing.T) {
 
 // TestNominateRetriesAfterReplacedSliceLookupError covers a failed read of the workload slice that a replacement replaces.
 // The workload keeps its status, and is retried after replacedSliceLookupRetryDelay without any other event, with either queueing strategy.
+// Flavor scan progress kept from an earlier cycle must not bring the retry forward.
 func TestNominateRetriesAfterReplacedSliceLookupError(t *testing.T) {
-	for _, strategy := range []kueue.QueueingStrategy{kueue.BestEffortFIFO, kueue.StrictFIFO} {
-		t.Run(string(strategy), func(t *testing.T) {
+	cases := map[string]struct {
+		strategy kueue.QueueingStrategy
+		// scanProgress is whether the workload keeps flavor scan progress from an earlier cycle, with flavors left to try.
+		scanProgress bool
+	}{
+		"BestEffortFIFO":                    {strategy: kueue.BestEffortFIFO},
+		"StrictFIFO":                        {strategy: kueue.StrictFIFO},
+		"BestEffortFIFO with scan progress": {strategy: kueue.BestEffortFIFO, scanProgress: true},
+		"StrictFIFO with scan progress":     {strategy: kueue.StrictFIFO, scanProgress: true},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
 			features.SetFeatureGateDuringTest(t, features.ElasticJobsViaWorkloadSlices, true)
 			synctest.Test(t, func(t *testing.T) {
 				ctx, log := utiltesting.ContextWithLog(t)
 				ctx, cancel := context.WithCancel(ctx)
 				defer cancel()
 
-				cq := sliceTestClusterQueue().QueueingStrategy(strategy).Obj()
+				cq := sliceTestClusterQueue().QueueingStrategy(tc.strategy).Obj()
 				lq := utiltestingapi.MakeLocalQueue("lq", "default").ClusterQueue("cq").Obj()
 				probe := utiltestingapi.MakeWorkload("new", "default").
 					Queue("lq").
@@ -181,6 +193,13 @@ func TestNominateRetriesAfterReplacedSliceLookupError(t *testing.T) {
 				heads := qManager.Heads(ctx)
 				if len(heads) != 1 {
 					t.Fatalf("Heads() returned %d workloads, want 1", len(heads))
+				}
+				if tc.scanProgress {
+					heads[0].FlavorScanState = &workload.FlavorScanState{
+						TriedFlavors: []map[corev1.ResourceName]sets.Set[kueue.ResourceFlavorReference]{
+							{corev1.ResourceCPU: sets.New[kueue.ResourceFlavorReference]("default")},
+						},
+					}
 				}
 				snapshot, err := cqCache.Snapshot(ctx)
 				if err != nil {
