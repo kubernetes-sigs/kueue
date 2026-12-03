@@ -825,9 +825,7 @@ func TestUpdateConfig(t *testing.T) {
 					Obj(),
 			},
 			wantRemoteClients: map[string]*remoteClient{"worker1": {}},
-			// The status update conflict and the ClusterProfile not-found error are
-			// API errors, which have no Is method to match them by identity.
-			wantErr: cmpopts.AnyError,
+			wantErr:           errStatusUpdateFailed,
 		},
 	}
 

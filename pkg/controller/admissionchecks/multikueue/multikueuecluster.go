@@ -108,6 +108,7 @@ var (
 	errTokenFileNotAllowed        = errors.New("tokenFile is not allowed")
 	errBearerTokenFileNotAllowed  = errors.New("bearerTokenFile is not allowed")
 	errKubeConfigPathEmpty        = errors.New("kubeconfig path must not be empty")
+	errStatusUpdateFailed         = errors.New("failed to update MultiKueueCluster status")
 
 	establishBackoff = utilwait.NewBackoff(initialEstablishTimeout, maxEstablishTimeout, 2, 0)
 )
@@ -1118,7 +1119,7 @@ func (c *clustersReconciler) Reconcile(ctx context.Context, req reconcile.Reques
 	if err != nil {
 		c.disconnectCluster(req.Name)
 		if updateErr := c.updateStatus(ctx, cluster, false, reason, fmt.Sprintf("load client config failed: %v", err)); updateErr != nil {
-			return reconcile.Result{}, fmt.Errorf("failed to update MultiKueueCluster status: %w after failing to load client config: %w", updateErr, err)
+			return reconcile.Result{}, fmt.Errorf("%w: %w after failing to load client config: %w", errStatusUpdateFailed, updateErr, err)
 		}
 		// Skip triggering another reconciliation without config present,
 		// it will be triggered again when the ClusterProfile or the Secret gets created
