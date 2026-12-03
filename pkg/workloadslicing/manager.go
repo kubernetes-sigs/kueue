@@ -84,11 +84,6 @@ func (r *Manager) EnsureWorkloadSlices(
 		}
 	}
 
-	if !workload.IsActive(wl) {
-		// A deactivated slice is not scaled up until it is reactivated.
-		return wl, true, nil
-	}
-
 	wlCounts := workload.ExtractPodSetCountsFromWorkload(wl)
 
 	if !jobPodSetsCounts.HasSamePodSetKeys(wlCounts) {
@@ -104,6 +99,10 @@ func (r *Manager) EnsureWorkloadSlices(
 	if len(workloads) == 1 && isPartiallyAdmitted(wl, wlCounts) {
 		if workload.HasPendingPreemptionRetainedCount(wl) {
 			klog.FromContext(ctx).V(3).Info("Deferring scale-up probe while a partial-preemption request is pending", "workload", klog.KObj(wl))
+			return wl, true, nil
+		}
+		if !workload.IsActive(wl) {
+			// A deactivated slice is not scaled up until it is reactivated.
 			return wl, true, nil
 		}
 		// The workload was partially admitted, create the full scale up probe
@@ -155,6 +154,11 @@ func (r *Manager) resizeExistingSlice(
 	// reclaim completes instead of creating a larger one.
 	if workload.HasPendingPreemptionRetainedCount(wl) {
 		klog.FromContext(ctx).V(3).Info("Deferring workload slice scale-up while a partial-preemption reclaim target is still pending", "workload", klog.KObj(wl))
+		return wl, nil
+	}
+
+	if !workload.IsActive(wl) {
+		// A deactivated slice is not scaled up until it is reactivated.
 		return wl, nil
 	}
 
