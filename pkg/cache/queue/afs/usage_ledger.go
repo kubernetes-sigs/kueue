@@ -37,10 +37,10 @@ type WorkloadReference string
 // Update closures should mutate the copy they receive rather than build a fresh
 // literal, so fields they do not touch are carried forward by construction.
 type UsageLedgerEntry struct {
-	// Resources is the decayed consumed history.
-	Resources Usage
+	// Usage is the decayed consumed history.
+	Usage Usage
 	// pendingPenalty is the aggregate of the entry penalties not yet settled
-	// into Resources, kept equal to the sum of penaltyRecords by withPenalty
+	// into Usage, kept equal to the sum of penaltyRecords by withPenalty
 	// and WithoutPenalty — the only operations that touch the pair.
 	pendingPenalty Usage
 	// penaltyRecords is the pending penalty per Workload. Recording per
@@ -48,7 +48,7 @@ type UsageLedgerEntry struct {
 	// Workload's record, and rollback or deletion subtracts exactly what was
 	// recorded.
 	penaltyRecords map[WorkloadReference]Usage
-	// LastUpdate anchors the decay clock: when Resources was last decayed,
+	// LastUpdate anchors the decay clock: when Usage was last decayed,
 	// or when the entry was created.
 	LastUpdate time.Time
 	// StatusAccounted records whether the LocalQueue's persisted fair-sharing
@@ -130,7 +130,7 @@ func NewAfsUsageLedger() *AfsUsageLedger {
 // consumed history in tests; production writers must use Update.
 func (a *AfsUsageLedger) SetForTest(lqKey utilqueue.LocalQueueReference, consumed corev1.ResourceList, lastUpdate time.Time) {
 	a.entries.Add(lqKey, UsageLedgerEntry{
-		Resources:  UsageFromResourceList(consumed),
+		Usage:      UsageFromResourceList(consumed),
 		LastUpdate: lastUpdate,
 	})
 }
