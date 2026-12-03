@@ -96,8 +96,8 @@ const (
 	// the key of the workload slice it is intended to replace (i.e., the "old" slice being preempted).
 	WorkloadSliceReplacementFor = constants.WorkloadSliceReplacementForAnnotation
 
-	// WorkloadSliceDeactivatedForHandover marks a replacement that Kueue deactivated to carry over the deactivation of the slice that it replaces.
-	// The mark is written in the same request as the deactivation, so a later reconcile can tell that deactivation from one by a user.
+	// WorkloadSliceDeactivatedForHandover marks a replacement that Kueue deactivates to carry over the deactivation of the slice that it replaces.
+	// The mark is written before the deactivation, so a later reconcile can tell that deactivation from one by a user.
 	WorkloadSliceDeactivatedForHandover = constants.WorkloadSliceDeactivatedForHandoverAnnotation
 )
 
@@ -557,17 +557,26 @@ func deactivateReplacements(ctx context.Context, clnt client.Client, clk clock.C
 	log := ctrl.LoggerFrom(ctx)
 	cause, deactivatedByKueue := kueueDeactivationCause(predecessor)
 	for _, replacement := range active {
+		// The mark goes first, in a write that changes nothing else.
+		// The workload controller deactivates a workload by itself once its DeactivationTarget condition is set, which can land before the deactivation below.
+		// A replacement deactivated that way is still marked, so a later reconcile does not take it for one that a user deactivated.
+		err := clientutil.Patch(ctx, clnt, replacement, func() (bool, error) {
+			metav1.SetMetaDataAnnotation(&replacement.ObjectMeta, WorkloadSliceDeactivatedForHandover, string(workload.Key(predecessor)))
+			return true, nil
+		})
+		if err != nil {
+			return fmt.Errorf("failed to mark the workload slice that replaced a deactivated slice: %w", err)
+		}
 		if deactivatedByKueue {
-			err := workloadpatching.PatchAdmissionStatus(ctx, clnt, replacement, clk, func(wl *kueue.Workload) (bool, error) {
+			err = workloadpatching.PatchAdmissionStatus(ctx, clnt, replacement, clk, func(wl *kueue.Workload) (bool, error) {
 				return workload.SetDeactivationTarget(wl, cause, "the deactivation of the workload slice that it replaces"), nil
 			})
 			if err != nil {
 				return fmt.Errorf("failed to set the deactivation target of the workload slice that replaced a deactivated slice: %w", err)
 			}
 		}
-		err := clientutil.Patch(ctx, clnt, replacement, func() (bool, error) {
+		err = clientutil.Patch(ctx, clnt, replacement, func() (bool, error) {
 			replacement.Spec.Active = new(false)
-			metav1.SetMetaDataAnnotation(&replacement.ObjectMeta, WorkloadSliceDeactivatedForHandover, string(workload.Key(predecessor)))
 			return true, nil
 		})
 		if err != nil {
@@ -669,9 +678,6 @@ func finishSlicesOfDeactivatedReplacements(ctx context.Context, clnt client.Clie
 		if key := deactivatedReplacementTarget(&workloads[i]); key != nil {
 			replaced.Insert(*key)
 		}
-	}
-	if replaced.Len() == 0 {
-		return workloads, nil
 	}
 	log := ctrl.LoggerFrom(ctx)
 	cancelled := sets.New[workload.Reference]()
