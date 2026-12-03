@@ -5577,6 +5577,7 @@ var _ = ginkgo.Describe("Topology Aware Scheduling", func() {
 				ginkgo.It("should NOT update UnhealthyNodes when node has NoSchedule taint and the running pod then succeeds", framework.SlowSpec, func() {
 					features.SetFeatureGateDuringTest(ginkgo.GinkgoTB(), features.TASReplaceNodeOnNodeTaints, true)
 					features.SetFeatureGateDuringTest(ginkgo.GinkgoTB(), features.TASReplaceNodeOnPodTermination, true)
+					features.SetFeatureGateDuringTest(ginkgo.GinkgoTB(), features.TASKeepNodeWithSucceededPods, true)
 
 					var wl1 *kueue.Workload
 					nodeName := nodes[0].Name
@@ -5626,6 +5627,13 @@ var _ = ginkgo.Describe("Topology Aware Scheduling", func() {
 							g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(wl1), wl1)).To(gomega.Succeed())
 							g.Expect(wl1.Status.UnhealthyNodes).Should(gomega.BeEmpty())
 						}, behavioral.ConsistentDuration, behavioral.ShortInterval).Should(gomega.Succeed())
+					})
+
+					ginkgo.By("reporting the pod as reclaimable", func() {
+						gomega.Eventually(func(g gomega.Gomega) {
+							g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(wl1), wl1)).To(gomega.Succeed())
+							g.Expect(workload.UpdateReclaimablePods(ctx, k8sClient, wl1, []kueue.ReclaimablePod{{Name: "worker", Count: 1}})).To(gomega.Succeed())
+						}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
 					})
 
 					ginkgo.By("marking the pod as succeeded", func() {
