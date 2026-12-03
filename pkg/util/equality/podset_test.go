@@ -135,8 +135,26 @@ func TestComparePodSetSlices(t *testing.T) {
 		ignoreTolerations         bool
 		ignoreTopologyRequest     bool
 		ignoreTopologyIndexLabels bool
+		ignoreInitContainers      bool
 		wantEquivalent            bool
 	}{
+		"different init containers": {
+			a:              []kueue.PodSet{*utiltestingapi.MakePodSet("ps", 10).Obj()},
+			b:              []kueue.PodSet{*utiltestingapi.MakePodSet("ps", 10).InitContainers(corev1.Container{Name: "init", Image: "img"}).Obj()},
+			wantEquivalent: false,
+		},
+		"different init containers, ignore init containers": {
+			a:                    []kueue.PodSet{*utiltestingapi.MakePodSet("ps", 10).Obj()},
+			b:                    []kueue.PodSet{*utiltestingapi.MakePodSet("ps", 10).InitContainers(corev1.Container{Name: "init", Image: "img"}).Obj()},
+			ignoreInitContainers: true,
+			wantEquivalent:       true,
+		},
+		"different regular container requests, ignore init containers": {
+			a:                    []kueue.PodSet{*utiltestingapi.MakePodSet("ps", 10).Request("res", "1").Obj()},
+			b:                    []kueue.PodSet{*utiltestingapi.MakePodSet("ps", 10).Request("res", "2").Obj()},
+			ignoreInitContainers: true,
+			wantEquivalent:       false,
+		},
 		"different name": {
 			a:              []kueue.PodSet{*utiltestingapi.MakePodSet("ps", 10).SetMinimumCount(5).Obj()},
 			b:              []kueue.PodSet{*utiltestingapi.MakePodSet("ps2", 10).SetMinimumCount(5).Obj()},
@@ -394,6 +412,9 @@ func TestComparePodSetSlices(t *testing.T) {
 			}
 			if tc.ignoreTopologyIndexLabels {
 				options = append(options, WithIgnoreTopologyIndexLabels())
+			}
+			if tc.ignoreInitContainers {
+				options = append(options, WithIgnoreInitContainers())
 			}
 			got := ComparePodSetSlices(tc.a, tc.b, options...)
 			if got != tc.wantEquivalent {

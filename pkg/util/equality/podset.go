@@ -30,6 +30,7 @@ type ComparePodSetsOptions struct {
 	ignoreTolerations         bool
 	ignoreTopologyRequest     bool
 	ignoreTopologyIndexLabels bool
+	ignoreInitContainers      bool
 	ignoreRuntimeClassName    bool
 }
 
@@ -53,6 +54,12 @@ func WithIgnoreTopologyIndexLabels() ComparePodSetsOption {
 	}
 }
 
+func WithIgnoreInitContainers() ComparePodSetsOption {
+	return func(options *ComparePodSetsOptions) {
+		options.ignoreInitContainers = true
+	}
+}
+
 func WithIgnoreRuntimeClassName() ComparePodSetsOption {
 	return func(options *ComparePodSetsOptions) {
 		options.ignoreRuntimeClassName = true
@@ -73,7 +80,7 @@ func ComparePodTemplate(a, b *corev1.PodSpec, options ...ComparePodSetsOption) b
 	if !opts.ignoreTolerations && !equality.Semantic.DeepEqual(a.Tolerations, b.Tolerations) {
 		return false
 	}
-	if !equality.Semantic.DeepEqual(a.InitContainers, b.InitContainers) {
+	if !opts.ignoreInitContainers && !equality.Semantic.DeepEqual(a.InitContainers, b.InitContainers) {
 		return false
 	}
 	if !equality.Semantic.DeepEqual(a.Containers, b.Containers) {
