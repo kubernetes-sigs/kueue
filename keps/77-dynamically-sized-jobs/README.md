@@ -283,7 +283,7 @@ When the admitted slice is deactivated (`spec.active=false`), by a user or by Ku
 
 - The scheduler does not admit a pending replacement whose replaced slice is deactivated, and the job controller deletes it.
 - The deactivated slice is evicted and releases its quota, but it is not finished. It stays the Job's Workload, so reactivating it requeues the Job.
-- No new replacement is created while the slice is deactivated. Scaling resumes after the slice is reactivated and admitted again.
+- No new replacement is created while the slice is deactivated.
 
 This applies to both the `atomic` and `partial` scale-up strategies (see [KEP-12100](../12100-partial-scaleup-for-elasticjob/README.md)).
 Other evictions, such as a preemption or a ClusterQueue drain, keep the pending replacement in the queue, see [Eviction and readmission behavior](../12100-partial-scaleup-for-elasticjob/README.md#eviction-and-readmission-behavior) in KEP-12100.
