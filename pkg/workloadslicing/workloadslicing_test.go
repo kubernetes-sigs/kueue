@@ -2077,8 +2077,9 @@ func TestEnsureWorkloadSlices(t *testing.T) {
 				jobObjectGVK: testJobGVK,
 			},
 			want: want{
-				compatible:        true,
-				workload:          admittedReplacement.Clone().Active(false).ResourceVersion("2").Obj(),
+				compatible: true,
+				workload: admittedReplacement.Clone().Active(false).ResourceVersion("2").
+					Annotation(WorkloadSliceDeactivatedForHandover, string(workload.Key(probeSlice().Obj()))).Obj(),
 				finishedWorkloads: map[string]string{testJobObject.Name + "-1": kueue.WorkloadSliceReplaced},
 				activeWorkloads:   map[string]bool{testJobObject.Name + "-1": false, testJobObject.Name + "-2": false},
 			},
@@ -2092,8 +2093,9 @@ func TestEnsureWorkloadSlices(t *testing.T) {
 				jobObjectGVK: testJobGVK,
 			},
 			want: want{
-				compatible:        true,
-				workload:          reservedReplacement.Clone().Active(false).ResourceVersion("2").Obj(),
+				compatible: true,
+				workload: reservedReplacement.Clone().Active(false).ResourceVersion("2").
+					Annotation(WorkloadSliceDeactivatedForHandover, string(workload.Key(probeSlice().Obj()))).Obj(),
 				finishedWorkloads: map[string]string{testJobObject.Name + "-1": kueue.WorkloadSliceReplaced},
 				activeWorkloads:   map[string]bool{testJobObject.Name + "-1": false, testJobObject.Name + "-2": false},
 			},
@@ -2108,8 +2110,9 @@ func TestEnsureWorkloadSlices(t *testing.T) {
 				jobObjectGVK: testJobGVK,
 			},
 			want: want{
-				compatible:        true,
-				workload:          admittedReplacement.Clone().Condition(replacementDeactivationCause).Active(false).ResourceVersion("3").Obj(),
+				compatible: true,
+				workload: admittedReplacement.Clone().Condition(replacementDeactivationCause).Active(false).ResourceVersion("3").
+					Annotation(WorkloadSliceDeactivatedForHandover, string(workload.Key(probeSlice().Obj()))).Obj(),
 				finishedWorkloads: map[string]string{testJobObject.Name + "-1": kueue.WorkloadSliceReplaced},
 				activeWorkloads:   map[string]bool{testJobObject.Name + "-1": false, testJobObject.Name + "-2": false},
 			},
@@ -2123,8 +2126,9 @@ func TestEnsureWorkloadSlices(t *testing.T) {
 				jobObjectGVK: testJobGVK,
 			},
 			want: want{
-				compatible:        true,
-				workload:          admittedReplacement.Clone().Condition(replacementDeactivationCause).Active(false).ResourceVersion("3").Obj(),
+				compatible: true,
+				workload: admittedReplacement.Clone().Condition(replacementDeactivationCause).Active(false).ResourceVersion("3").
+					Annotation(WorkloadSliceDeactivatedForHandover, string(workload.Key(probeSlice().Obj()))).Obj(),
 				finishedWorkloads: map[string]string{testJobObject.Name + "-1": kueue.WorkloadSliceReplaced},
 				activeWorkloads:   map[string]bool{testJobObject.Name + "-1": false, testJobObject.Name + "-2": false},
 			},
@@ -2198,8 +2202,9 @@ func TestEnsureWorkloadSlices(t *testing.T) {
 				jobObjectGVK: testJobGVK,
 			},
 			want: want{
-				compatible:        true,
-				workload:          admittedReplacement.Clone().Active(false).ResourceVersion("2").Obj(),
+				compatible: true,
+				workload: admittedReplacement.Clone().Active(false).ResourceVersion("2").
+					Annotation(WorkloadSliceDeactivatedForHandover, string(workload.Key(probeSlice().Obj()))).Obj(),
 				finishedWorkloads: map[string]string{testJobObject.Name + "-1": kueue.WorkloadSliceReplaced},
 				activeWorkloads:   map[string]bool{testJobObject.Name + "-1": false, testJobObject.Name + "-2": false},
 			},
@@ -2277,8 +2282,9 @@ func TestEnsureWorkloadSlices(t *testing.T) {
 				jobObjectGVK: testJobGVK,
 			},
 			want: want{
-				compatible:        true,
-				workload:          admittedReplacement.Clone().Active(false).ResourceVersion("2").Obj(),
+				compatible: true,
+				workload: admittedReplacement.Clone().Active(false).ResourceVersion("2").
+					Annotation(WorkloadSliceDeactivatedForHandover, string(workload.Key(probeSlice().Obj()))).Obj(),
 				finishedWorkloads: map[string]string{testJobObject.Name + "-1": kueue.WorkloadSliceReplaced},
 				activeWorkloads:   map[string]bool{testJobObject.Name + "-1": false, testJobObject.Name + "-2": false},
 			},
@@ -2434,8 +2440,9 @@ func TestEnsureWorkloadSlices(t *testing.T) {
 				clock:        testingclock.NewFakeClock(now),
 			},
 			want: want{
-				compatible:        true,
-				workload:          admittedReplacement.Clone().Finalizers(kueue.ResourceInUseFinalizerName).Active(false).DeletionTimestamp(now).ResourceVersion("2").Obj(),
+				compatible: true,
+				workload: admittedReplacement.Clone().Finalizers(kueue.ResourceInUseFinalizerName).Active(false).DeletionTimestamp(now).ResourceVersion("2").
+					Annotation(WorkloadSliceDeactivatedForHandover, string(workload.Key(probeSlice().Obj()))).Obj(),
 				activeWorkloads:   map[string]bool{testJobObject.Name + "-1": true, testJobObject.Name + "-2": false},
 				clockAdvance:      10 * time.Millisecond,
 				deletingWorkloads: []string{testJobObject.Name + "-2"},
@@ -2498,7 +2505,7 @@ func TestEnsureWorkloadSlices(t *testing.T) {
 					Reason:             kueue.WorkloadDeactivated,
 					Message:            "The workload is deactivated",
 					LastTransitionTime: metav1.NewTime(now),
-				}).DeletionTimestamp(now).ResourceVersion("3").Obj(),
+				}).DeletionTimestamp(now).ResourceVersion("3").Annotation(WorkloadSliceDeactivatedForHandover, string(workload.Key(probeSlice().Obj()))).Obj(),
 				activeWorkloads: map[string]bool{testJobObject.Name + "-1": true, testJobObject.Name + "-2": false},
 				clockAdvance:    20 * time.Millisecond,
 			},
@@ -2773,14 +2780,16 @@ func TestEnsureWorkloadSlices(t *testing.T) {
 				clock:        testingclock.NewFakeClock(now),
 			},
 			want: want{
-				compatible:        true,
-				workload:          admittedReplacement.Clone().Finalizers(kueue.ResourceInUseFinalizerName).Active(false).DeletionTimestamp(now).ResourceVersion("2").Obj(),
+				compatible: true,
+				workload: admittedReplacement.Clone().Finalizers(kueue.ResourceInUseFinalizerName).Active(false).DeletionTimestamp(now).ResourceVersion("2").
+					Annotation(WorkloadSliceDeactivatedForHandover, string(workload.Key(probeSlice().Obj()))).Obj(),
 				activeWorkloads:   map[string]bool{testJobObject.Name + "-1": true, testJobObject.Name + "-2": false, testJobObject.Name + "-3": false},
 				deletingWorkloads: []string{testJobObject.Name + "-2", testJobObject.Name + "-3"},
 				clockAdvance:      10 * time.Millisecond,
 			},
 		},
 		// The second replacement of the chain cannot be deactivated before its deletion, so the error is returned and the reconcile is retried.
+		// The chain is cancelled from its end, so the first replacement is not deleted yet, and still links the chain to the slice.
 		"DeactivatedSlice_ChainOfReplacements_ReactivatedDuringHandover_SecondDeactivationFails": {
 			args: args{
 				clnt: testWorkloadClientBuilder().
@@ -2818,7 +2827,7 @@ func TestEnsureWorkloadSlices(t *testing.T) {
 				compatible:        true,
 				error:             errTest,
 				activeWorkloads:   map[string]bool{testJobObject.Name + "-1": true, testJobObject.Name + "-2": false, testJobObject.Name + "-3": true},
-				deletingWorkloads: []string{testJobObject.Name + "-2"},
+				deletingWorkloads: []string{},
 				clockAdvance:      10 * time.Millisecond,
 			},
 		},
@@ -2953,6 +2962,278 @@ func TestEnsureWorkloadSlices(t *testing.T) {
 				clockAdvance:      10 * time.Millisecond,
 			},
 		},
+		// The second replacement of a chain is gone before the stopped handover deactivates it, so it counts as cancelled.
+		"DeactivatedSlice_ChainOfReplacements_SecondReplacementGoneBeforeItsCancellation": {
+			args: args{
+				clnt: testWorkloadClientBuilder().
+					WithObjects(deactivatedReservedSlice.Clone().Obj(), admittedReplacement.Clone().Finalizers(kueue.ResourceInUseFinalizerName).Obj(), admittedReplacement.Clone().Name(testJobObject.Name+"-3").Annotation(WorkloadSliceReplacementFor, testJobObject.Namespace+"/"+testJobObject.Name+"-2").Obj()).
+					WithInterceptorFuncs(interceptor.Funcs{
+						Patch: func(ctx context.Context, c client.WithWatch, obj client.Object, patch client.Patch, opts ...client.PatchOption) error {
+							if obj.GetName() == testJobObject.Name+"-3" {
+								gone := &kueue.Workload{}
+								if err := c.Get(ctx, client.ObjectKeyFromObject(obj), gone); err != nil {
+									return err
+								}
+								gone.Finalizers = nil
+								if err := c.Update(ctx, gone); err != nil {
+									return err
+								}
+								if err := c.Delete(ctx, gone); err != nil {
+									return err
+								}
+								return apierrors.NewNotFound(kueue.Resource("workloads"), obj.GetName())
+							}
+							if err := c.Patch(ctx, obj, patch, opts...); err != nil {
+								return err
+							}
+							if obj.GetName() != testJobObject.Name+"-1" {
+								return nil
+							}
+							reactivated := &kueue.Workload{}
+							if err := c.Get(ctx, client.ObjectKeyFromObject(obj), reactivated); err != nil {
+								return err
+							}
+							reactivated.Spec.Active = new(true)
+							return c.Update(ctx, reactivated)
+						},
+					}).
+					Build(),
+				jobPodSets:   jobPodSetsOf4,
+				jobObject:    testJobObject,
+				jobObjectGVK: testJobGVK,
+				clock:        testingclock.NewFakeClock(now),
+			},
+			want: want{
+				compatible: true,
+				workload: admittedReplacement.Clone().Finalizers(kueue.ResourceInUseFinalizerName).Active(false).
+					Annotation(WorkloadSliceDeactivatedForHandover, string(workload.Key(probeSlice().Obj()))).DeletionTimestamp(now).ResourceVersion("2").Obj(),
+				activeWorkloads:   map[string]bool{testJobObject.Name + "-1": true, testJobObject.Name + "-2": false},
+				deletingWorkloads: []string{testJobObject.Name + "-2"},
+				clockAdvance:      10 * time.Millisecond,
+			},
+		},
+		// The deletion of the cancelled replacement fails with Conflict, and the replacement is gone when it is read again.
+		"DeactivatedSlice_ReactivatedDuringHandover_ReplacementGoneAfterDeletionConflict": {
+			args: args{
+				clnt: testWorkloadClientBuilder().
+					WithObjects(deactivatedReservedSlice.Clone().Obj(), admittedReplacement.Clone().Obj()).
+					WithInterceptorFuncs(interceptor.Funcs{
+						Patch: func(ctx context.Context, c client.WithWatch, obj client.Object, patch client.Patch, opts ...client.PatchOption) error {
+							if err := c.Patch(ctx, obj, patch, opts...); err != nil {
+								return err
+							}
+							if obj.GetName() != testJobObject.Name+"-1" {
+								return nil
+							}
+							reactivated := &kueue.Workload{}
+							if err := c.Get(ctx, client.ObjectKeyFromObject(obj), reactivated); err != nil {
+								return err
+							}
+							reactivated.Spec.Active = new(true)
+							return c.Update(ctx, reactivated)
+						},
+						Delete: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.DeleteOption) error {
+							if obj.GetName() == testJobObject.Name+"-2" {
+								return errConflict
+							}
+							return c.Delete(ctx, obj, opts...)
+						},
+						Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+							if key.Name == testJobObject.Name+"-2" {
+								if err := c.Delete(ctx, obj); err != nil {
+									return err
+								}
+								return apierrors.NewNotFound(kueue.Resource("workloads"), key.Name)
+							}
+							return c.Get(ctx, key, obj, opts...)
+						},
+					}).
+					Build(),
+				jobPodSets:   jobPodSetsOf4,
+				jobObject:    testJobObject,
+				jobObjectGVK: testJobGVK,
+				clock:        testingclock.NewFakeClock(now),
+			},
+			want: want{
+				compatible:       true,
+				deletedWorkloads: []string{testJobObject.Name + "-2"},
+				activeWorkloads:  map[string]bool{testJobObject.Name + "-1": true},
+				clockAdvance:     20 * time.Millisecond,
+			},
+		},
+		// The deletion of the cancelled replacement fails with Conflict, and the replacement cannot be read again, so the error is returned.
+		"DeactivatedSlice_ReactivatedDuringHandover_ReplacementCannotBeReadAfterDeletionConflict": {
+			args: args{
+				clnt: testWorkloadClientBuilder().
+					WithObjects(deactivatedReservedSlice.Clone().Obj(), admittedReplacement.Clone().Obj()).
+					WithInterceptorFuncs(interceptor.Funcs{
+						Patch: func(ctx context.Context, c client.WithWatch, obj client.Object, patch client.Patch, opts ...client.PatchOption) error {
+							if err := c.Patch(ctx, obj, patch, opts...); err != nil {
+								return err
+							}
+							if obj.GetName() != testJobObject.Name+"-1" {
+								return nil
+							}
+							reactivated := &kueue.Workload{}
+							if err := c.Get(ctx, client.ObjectKeyFromObject(obj), reactivated); err != nil {
+								return err
+							}
+							reactivated.Spec.Active = new(true)
+							return c.Update(ctx, reactivated)
+						},
+						Delete: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.DeleteOption) error {
+							if obj.GetName() == testJobObject.Name+"-2" {
+								return errConflict
+							}
+							return c.Delete(ctx, obj, opts...)
+						},
+						Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+							if key.Name == testJobObject.Name+"-2" {
+								return errTest
+							}
+							return c.Get(ctx, key, obj, opts...)
+						},
+					}).
+					Build(),
+				jobPodSets:   jobPodSetsOf4,
+				jobObject:    testJobObject,
+				jobObjectGVK: testJobGVK,
+				clock:        testingclock.NewFakeClock(now),
+			},
+			want: want{
+				compatible:      true,
+				error:           errTest,
+				activeWorkloads: map[string]bool{testJobObject.Name + "-1": true, testJobObject.Name + "-2": false},
+				clockAdvance:    20 * time.Millisecond,
+			},
+		},
+		// Three deactivated slices that hold quota name each other as the slice they replace, which closes a cycle, and one of them is reactivated.
+		// Collecting the slices to cancel stops at the reactivated slice, so the stopped handover ends.
+		"DeactivatedSlicesInACycle_OneReactivatedBeforeFinish_Ends": {
+			args: args{
+				clnt: testWorkloadClientBuilder().
+					WithObjects(
+						deactivatedReservedSlice.Clone().Annotation(WorkloadSliceReplacementFor, testJobObject.Namespace+"/"+testJobObject.Name+"-3").Obj(),
+						admittedReplacement.Clone().Active(false).Obj(),
+						admittedReplacement.Clone().Name(testJobObject.Name+"-3").Active(false).Annotation(WorkloadSliceReplacementFor, testJobObject.Namespace+"/"+testJobObject.Name+"-2").Obj(),
+					).
+					WithInterceptorFuncs(interceptor.Funcs{
+						SubResourceApply: func(ctx context.Context, c client.Client, subResourceName string, obj runtime.ApplyConfiguration, opts ...client.SubResourceApplyOption) error {
+							slice := &kueue.Workload{}
+							if err := c.Get(ctx, client.ObjectKey{Namespace: testJobObject.Namespace, Name: testJobObject.Name + "-1"}, slice); err != nil {
+								return err
+							}
+							if !workload.IsActive(slice) {
+								slice.Spec.Active = new(true)
+								if err := c.Update(ctx, slice); err != nil {
+									return err
+								}
+							}
+							return c.SubResource(subResourceName).Apply(ctx, obj, opts...)
+						},
+					}).
+					Build(),
+				jobPodSets:   jobPodSetsOf4,
+				jobObject:    testJobObject,
+				jobObjectGVK: testJobGVK,
+				clock:        testingclock.NewFakeClock(now),
+			},
+			want: want{
+				compatible:       true,
+				deletedWorkloads: []string{testJobObject.Name + "-2", testJobObject.Name + "-3"},
+				activeWorkloads:  map[string]bool{testJobObject.Name + "-1": true},
+				clockAdvance:     10 * time.Millisecond,
+			},
+		},
+		// Both deactivated replacements of a chain name a slice to finish, and the slice is reactivated before it is finished.
+		// The stopped handover cancels both, and the first replacement is not handed over again in the same reconcile.
+		"DeactivatedSlice_ChainOfDeactivatedReplacements_ReactivatedBeforeFinish_ChainCancelled": {
+			args: args{
+				clnt: testWorkloadClientBuilder().
+					WithObjects(deactivatedReservedSlice.Clone().Obj(), admittedReplacement.Clone().Active(false).Obj(), admittedReplacement.Clone().Name(testJobObject.Name+"-3").Active(false).Annotation(WorkloadSliceReplacementFor, testJobObject.Namespace+"/"+testJobObject.Name+"-2").Obj()).
+					WithInterceptorFuncs(interceptor.Funcs{
+						SubResourceApply: func(ctx context.Context, c client.Client, subResourceName string, obj runtime.ApplyConfiguration, opts ...client.SubResourceApplyOption) error {
+							slice := &kueue.Workload{}
+							if err := c.Get(ctx, client.ObjectKey{Namespace: testJobObject.Namespace, Name: testJobObject.Name + "-1"}, slice); err != nil {
+								return err
+							}
+							if !workload.IsActive(slice) {
+								slice.Spec.Active = new(true)
+								if err := c.Update(ctx, slice); err != nil {
+									return err
+								}
+							}
+							return c.SubResource(subResourceName).Apply(ctx, obj, opts...)
+						},
+					}).
+					Build(),
+				jobPodSets:   jobPodSetsOf4,
+				jobObject:    testJobObject,
+				jobObjectGVK: testJobGVK,
+				clock:        testingclock.NewFakeClock(now),
+			},
+			want: want{
+				compatible:       true,
+				deletedWorkloads: []string{testJobObject.Name + "-2", testJobObject.Name + "-3"},
+				activeWorkloads:  map[string]bool{testJobObject.Name + "-1": true},
+				clockAdvance:     10 * time.Millisecond,
+			},
+		},
+		// The stopped handover of a chain cancels both replacements, which have no finalizer and are gone at once.
+		// Normalization keeps the slice, and does not hand over the cancelled replacements in the same reconcile.
+		"DeactivatedSlice_ChainOfReplacements_ReactivatedDuringHandover_ChainGone": {
+			args: args{
+				clnt: testWorkloadClientBuilder().
+					WithObjects(deactivatedReservedSlice.Clone().Obj(), admittedReplacement.Clone().Obj(), admittedReplacement.Clone().Name(testJobObject.Name+"-3").Annotation(WorkloadSliceReplacementFor, testJobObject.Namespace+"/"+testJobObject.Name+"-2").Obj()).
+					WithInterceptorFuncs(interceptor.Funcs{
+						Patch: func(ctx context.Context, c client.WithWatch, obj client.Object, patch client.Patch, opts ...client.PatchOption) error {
+							if err := c.Patch(ctx, obj, patch, opts...); err != nil {
+								return err
+							}
+							if obj.GetName() != testJobObject.Name+"-1" {
+								return nil
+							}
+							reactivated := &kueue.Workload{}
+							if err := c.Get(ctx, client.ObjectKeyFromObject(obj), reactivated); err != nil {
+								return err
+							}
+							reactivated.Spec.Active = new(true)
+							return c.Update(ctx, reactivated)
+						},
+					}).
+					Build(),
+				jobPodSets:   jobPodSetsOf4,
+				jobObject:    testJobObject,
+				jobObjectGVK: testJobGVK,
+				clock:        testingclock.NewFakeClock(now),
+			},
+			want: want{
+				compatible:       true,
+				deletedWorkloads: []string{testJobObject.Name + "-2", testJobObject.Name + "-3"},
+				activeWorkloads:  map[string]bool{testJobObject.Name + "-1": true},
+				clockAdvance:     10 * time.Millisecond,
+			},
+		},
+		// A handover marked the replacement, and a user reactivated both the replacement and the slice before the slice was finished.
+		// An active replacement does not stop anything, so the slice is finished as replaced and the replacement keeps running.
+		"ReactivatedSliceAndMarkedReplacement_SliceFinished": {
+			args: args{
+				clnt: testWorkloadClientBuilder().WithObjects(
+					probeSlice().SimpleReserveQuota("default", "default", now).AdmittedAt(true, now).Obj(),
+					admittedReplacement.Clone().Annotation(WorkloadSliceDeactivatedForHandover, string(workload.Key(probeSlice().Obj()))).Obj(),
+				).Build(),
+				jobPodSets:   jobPodSetsOf4,
+				jobObject:    testJobObject,
+				jobObjectGVK: testJobGVK,
+			},
+			want: want{
+				compatible: true,
+				workload: admittedReplacement.Clone().
+					Annotation(WorkloadSliceDeactivatedForHandover, string(workload.Key(probeSlice().Obj()))).Obj(),
+				finishedWorkloads: map[string]string{testJobObject.Name + "-1": kueue.WorkloadSliceReplaced},
+				activeWorkloads:   map[string]bool{testJobObject.Name + "-1": true, testJobObject.Name + "-2": true},
+			},
+		},
 		// The deactivated slice cannot be confirmed as current, so the replacement is not deactivated and the slice is not finished.
 		"DeactivatedSlice_ConfirmationFails_ReplacementKeptActive": {
 			args: args{
@@ -3067,6 +3348,165 @@ func TestEnsureWorkloadSlices(t *testing.T) {
 				if diff := cmp.Diff(tt.want.activeWorkloads, gotActive); diff != "" {
 					t.Errorf("EnsureWorkloadSlices() spec.active of the workloads (-want,+got):\n%s", diff)
 				}
+			}
+		})
+	}
+}
+
+// TestEnsureWorkloadSlicesAcrossReconciles covers handovers that span reconciles.
+// Each case injects failures into the first reconcile only.
+// Between reconciles, the user reactivates the slice if the case says so, and the job reconciler removes the finalizer of each workload being deleted, as it does for a deleted workload.
+func TestEnsureWorkloadSlicesAcrossReconciles(t *testing.T) {
+	now := time.Now()
+	errTest := errors.New("test error")
+	slice := utiltestingapi.MakeWorkload(testJobObject.Name+"-1", testJobObject.Namespace).
+		OwnerReference(testJobGVK, testJobObject.Name, string(testJobObject.UID)).
+		Creation(now.Add(-5*time.Minute)).
+		PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 3).Request(corev1.ResourceCPU, "1").Obj()).
+		SimpleReserveQuota("default", "default", now).AdmittedAt(true, now)
+	replacement := utiltestingapi.MakeWorkload(testJobObject.Name+"-2", testJobObject.Namespace).
+		OwnerReference(testJobGVK, testJobObject.Name, string(testJobObject.UID)).
+		Creation(now).
+		Finalizers(kueue.ResourceInUseFinalizerName).
+		Annotation(WorkloadSliceReplacementFor, string(workload.Key(slice.Obj()))).
+		PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 4).Request(corev1.ResourceCPU, "1").Obj()).
+		SimpleReserveQuota("default", "default", now).AdmittedAt(true, now)
+	secondReplacement := replacement.Clone().Name(testJobObject.Name+"-3").
+		Annotation(WorkloadSliceReplacementFor, string(workload.Key(replacement.Obj()))).
+		PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 5).Request(corev1.ResourceCPU, "1").Obj())
+	jobPodSets := []kueue.PodSet{*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 4).Request(corev1.ResourceCPU, "1").Obj()}
+
+	cases := map[string]struct {
+		workloads []client.Object
+		// failApplyOf and failPatchOf name the workloads whose status apply or patch fails in the first reconcile.
+		failApplyOf string
+		failPatchOf string
+		// reactivateAfterConfirmation reactivates the slice right after the first reconcile confirms its deactivation.
+		reactivateAfterConfirmation bool
+		// reactivateBetweenReconciles reactivates the slice after the first reconcile.
+		reactivateBetweenReconciles bool
+		wantFirstError              error
+		wantFinished                map[string]string
+		wantActive                  map[string]bool
+	}{
+		// The first reconcile deactivates the replacement and fails to finish the slice, and then the user reactivates the slice.
+		// The next reconcile reads the mark of the handover on the replacement, stops the handover, and cancels the replacement.
+		"slice reactivated after a reconcile that deactivated its replacement and failed to finish it is kept": {
+			workloads:                   []client.Object{slice.Clone().Active(false).Obj(), replacement.Clone().Obj()},
+			failApplyOf:                 testJobObject.Name + "-1",
+			reactivateBetweenReconciles: true,
+			wantFirstError:              errTest,
+			wantActive:                  map[string]bool{testJobObject.Name + "-1": true},
+		},
+		// A user deactivated the replacement, which carries no mark, while the slice was not finished.
+		// The slice is finished as replaced, as before, and the deactivated replacement becomes the job's workload.
+		"slice whose replacement a user deactivated is finished": {
+			workloads:    []client.Object{slice.Clone().Obj(), replacement.Clone().Active(false).Obj()},
+			wantFinished: map[string]string{testJobObject.Name + "-1": kueue.WorkloadSliceReplaced},
+			wantActive:   map[string]bool{testJobObject.Name + "-1": true, testJobObject.Name + "-2": false},
+		},
+		// The first reconcile stops the handover of a chain and fails to deactivate the second replacement.
+		// The chain is cancelled from its end, so the first replacement still links the second one to the slice, and the next reconcile cancels both.
+		"chain whose cancellation failed half way is cancelled by the next reconcile": {
+			workloads:                   []client.Object{slice.Clone().Active(false).Obj(), replacement.Clone().Obj(), secondReplacement.Clone().Obj()},
+			failPatchOf:                 testJobObject.Name + "-3",
+			reactivateAfterConfirmation: true,
+			wantFirstError:              errTest,
+			wantActive:                  map[string]bool{testJobObject.Name + "-1": true},
+		},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			ctx, _ := utiltesting.ContextWithLog(t)
+			firstReconcile := true
+			confirmed := false
+			clnt := testWorkloadClientBuilder().
+				WithObjects(tc.workloads...).
+				WithInterceptorFuncs(interceptor.Funcs{
+					SubResourceApply: func(ctx context.Context, c client.Client, subResourceName string, obj runtime.ApplyConfiguration, opts ...client.SubResourceApplyOption) error {
+						wl := &kueue.Workload{}
+						if err := utiltesting.DecodeApplyConfiguration(obj, wl); err != nil {
+							return err
+						}
+						if firstReconcile && wl.Name == tc.failApplyOf {
+							return errTest
+						}
+						return c.SubResource(subResourceName).Apply(ctx, obj, opts...)
+					},
+					Patch: func(ctx context.Context, c client.WithWatch, obj client.Object, patch client.Patch, opts ...client.PatchOption) error {
+						if firstReconcile && obj.GetName() == tc.failPatchOf {
+							return errTest
+						}
+						if err := c.Patch(ctx, obj, patch, opts...); err != nil {
+							return err
+						}
+						if !tc.reactivateAfterConfirmation || confirmed || obj.GetName() != testJobObject.Name+"-1" {
+							return nil
+						}
+						confirmed = true
+						reactivated := &kueue.Workload{}
+						if err := c.Get(ctx, client.ObjectKeyFromObject(obj), reactivated); err != nil {
+							return err
+						}
+						reactivated.Spec.Active = new(true)
+						return c.Update(ctx, reactivated)
+					},
+				}).
+				Build()
+			manager := Manager{Client: clnt, Clock: testingclock.NewFakeClock(now)}
+
+			_, _, err := manager.EnsureWorkloadSlices(ctx, jobPodSets, testJobObject, testJobGVK)
+			if diff := cmp.Diff(tc.wantFirstError, err, cmpopts.EquateErrors()); diff != "" {
+				t.Fatalf("First EnsureWorkloadSlices() error (-want,+got):\n%s", diff)
+			}
+			firstReconcile = false
+			if tc.reactivateBetweenReconciles {
+				reactivated := &kueue.Workload{}
+				if err := clnt.Get(ctx, client.ObjectKeyFromObject(tc.workloads[0]), reactivated); err != nil {
+					t.Fatalf("Getting the slice: %v", err)
+				}
+				reactivated.Spec.Active = new(true)
+				if err := clnt.Update(ctx, reactivated); err != nil {
+					t.Fatalf("Reactivating the slice: %v", err)
+				}
+			}
+
+			// Each later reconcile hands at most one workload being deleted to the job reconciler, so the chain needs one per replacement.
+			for range len(tc.workloads) {
+				if _, _, err := manager.EnsureWorkloadSlices(ctx, jobPodSets, testJobObject, testJobGVK); err != nil {
+					t.Fatalf("EnsureWorkloadSlices() error = %v", err)
+				}
+				var deleting kueue.WorkloadList
+				if err := clnt.List(ctx, &deleting); err != nil {
+					t.Fatalf("Listing workloads: %v", err)
+				}
+				for i := range deleting.Items {
+					if wl := &deleting.Items[i]; !wl.DeletionTimestamp.IsZero() {
+						if err := workload.RemoveFinalizer(ctx, clnt, wl); err != nil {
+							t.Fatalf("Removing the finalizer of %s: %v", wl.Name, err)
+						}
+					}
+				}
+			}
+
+			var workloads kueue.WorkloadList
+			if err := clnt.List(ctx, &workloads); err != nil {
+				t.Fatalf("Listing workloads: %v", err)
+			}
+			gotFinished := make(map[string]string)
+			gotActive := make(map[string]bool)
+			for i := range workloads.Items {
+				wl := &workloads.Items[i]
+				gotActive[wl.Name] = workload.IsActive(wl)
+				if cond := apimeta.FindStatusCondition(wl.Status.Conditions, kueue.WorkloadFinished); cond != nil && cond.Status == metav1.ConditionTrue {
+					gotFinished[wl.Name] = cond.Reason
+				}
+			}
+			if diff := cmp.Diff(tc.wantFinished, gotFinished, cmpopts.EquateEmpty()); diff != "" {
+				t.Errorf("Finished workloads (-want,+got):\n%s", diff)
+			}
+			if diff := cmp.Diff(tc.wantActive, gotActive); diff != "" {
+				t.Errorf("spec.active of the remaining workloads (-want,+got):\n%s", diff)
 			}
 		})
 	}
@@ -3430,6 +3870,7 @@ func TestNormalizeActiveSlicesDeletesWithdrawnReplacement(t *testing.T) {
 
 func TestFinishReplacedWorkloadSlices(t *testing.T) {
 	now := time.Now().Truncate(time.Second)
+	errFinishTest := errors.New("test error")
 	admission := utiltestingapi.MakeAdmission("cq").Obj()
 	old := utiltestingapi.MakeWorkload("old", "ns").
 		ReserveQuotaAt(admission, now).AdmittedAt(true, now)
@@ -3450,7 +3891,17 @@ func TestFinishReplacedWorkloadSlices(t *testing.T) {
 		wantCallerInactive bool
 		// reactivateAfterPatch reactivates the named workload right after the first patch of it reaches the fake API server.
 		reactivateAfterPatch string
+		// failPatchOf names the workload whose patch fails with errFinishTest.
+		failPatchOf string
+		wantErr     error
 	}{
+		// The replacement cannot be deactivated, so the error is returned and the predecessor is not finished.
+		"handover error is returned": {
+			workloads:    []*kueue.Workload{old.Clone().Active(false).Obj(), admitted.Obj()},
+			failPatchOf:  "new",
+			wantErr:      errFinishTest,
+			wantInactive: []string{"old"},
+		},
 		"single slice": {workloads: []*kueue.Workload{old.Obj()}},
 		// The predecessor was deactivated after the scheduler picked the replacement, and the replacement was admitted.
 		// The replacement becomes the job's workload, so it is deactivated before the predecessor is finished.
@@ -3550,6 +4001,9 @@ func TestFinishReplacedWorkloadSlices(t *testing.T) {
 				WithInterceptorFuncs(interceptor.Funcs{
 					SubResourceApply: utiltesting.TreatSSAAsStrategicMergeForApplyConfiguration,
 					Patch: func(ctx context.Context, c client.WithWatch, obj client.Object, patch client.Patch, opts ...client.PatchOption) error {
+						if obj.GetName() == tc.failPatchOf {
+							return errFinishTest
+						}
 						if err := c.Patch(ctx, obj, patch, opts...); err != nil || obj.GetName() != tc.reactivateAfterPatch {
 							return err
 						}
@@ -3566,8 +4020,8 @@ func TestFinishReplacedWorkloadSlices(t *testing.T) {
 			clk := testingclock.NewFakeClock(now)
 			caller := pending.Clone().Obj()
 
-			if err := FinishReplacedWorkloadSlices(ctx, cl, clk, caller); err != nil {
-				t.Fatal(err)
+			if diff := cmp.Diff(tc.wantErr, FinishReplacedWorkloadSlices(ctx, cl, clk, caller), cmpopts.EquateErrors()); diff != "" {
+				t.Errorf("FinishReplacedWorkloadSlices() error (-want,+got):\n%s", diff)
 			}
 			if gotCallerInactive := !workload.IsActive(caller); gotCallerInactive != tc.wantCallerInactive {
 				t.Errorf("The copy of the caller is inactive: %v, want %v", gotCallerInactive, tc.wantCallerInactive)
