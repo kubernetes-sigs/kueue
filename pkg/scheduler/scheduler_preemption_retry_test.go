@@ -188,6 +188,7 @@ func TestRequeueAndUpdateRetryAt(t *testing.T) {
 
 func TestRequeueAfterRetryAtTiming(t *testing.T) {
 	features.SetFeatureGatesDuringTest(t, map[featuregate.Feature]bool{
+		features.UnadmittedWorkloadsObservability:            true,
 		features.ConfigurablePreemptions:                     true,
 		features.TopologyAwareScheduling:                     true,
 		features.TASRecomputeAssignmentWithinSchedulingCycle: true,
@@ -195,18 +196,23 @@ func TestRequeueAfterRetryAtTiming(t *testing.T) {
 
 	cases := map[string]struct {
 		assignmentError bool
+		wantReason      string
 	}{
-		"TAS recompute across flavor switch requeues only after retryAt":                       {},
-		"AssignmentError (WAS deep integration) in BestEffortFIFO requeues only after retryAt": {assignmentError: true},
+		"TAS recompute across flavor switch requeues only after retryAt": {
+			wantReason: kueue.WorkloadQuotaReservedReasonWaitingForQuota,
+		},
+		"AssignmentError (WAS deep integration) in BestEffortFIFO requeues only after retryAt": {
+			assignmentError: true,
+			wantReason:      kueue.WorkloadQuotaReservedReasonAssignmentError,
+		},
 	}
 
 	for name, tc := range cases {
 		t.Run(name, func(t *testing.T) {
 			if tc.assignmentError {
 				features.SetFeatureGatesDuringTest(t, map[featuregate.Feature]bool{
-					features.SchedulerLibraryIntegration:      true,
-					features.SchedulerLibraryDeepIntegration:  true,
-					features.UnadmittedWorkloadsObservability: true,
+					features.SchedulerLibraryIntegration:     true,
+					features.SchedulerLibraryDeepIntegration: true,
 				})
 			}
 			synctest.Test(t, func(t *testing.T) {
@@ -317,21 +323,18 @@ func TestRequeueAfterRetryAtTiming(t *testing.T) {
 				// Flavor B has quota but hits either a TAS placement failure or the WAS stub error.
 				scheduler.schedule(ctx)
 
-				if tc.assignmentError {
-					var updated kueue.Workload
-					if err := cl.Get(ctx, client.ObjectKeyFromObject(incoming), &updated); err != nil {
-						t.Fatalf("getting workload after scheduling: %v", err)
-					}
-					want := &metav1.Condition{
-						Type:    kueue.WorkloadQuotaReserved,
-						Status:  metav1.ConditionFalse,
-						Reason:  kueue.WorkloadQuotaReservedReasonAssignmentError,
-						Message: "failed to schedule workload: injected WAS scheduling error",
-					}
-					got := meta.FindStatusCondition(updated.Status.Conditions, kueue.WorkloadQuotaReserved)
-					if diff := cmp.Diff(want, got, cmpopts.IgnoreFields(metav1.Condition{}, "LastTransitionTime", "ObservedGeneration")); diff != "" {
-						t.Fatalf("quota reservation condition (-want,+got):\n%s", diff)
-					}
+				var updated kueue.Workload
+				if err := cl.Get(ctx, client.ObjectKeyFromObject(incoming), &updated); err != nil {
+					t.Fatalf("getting workload after scheduling: %v", err)
+				}
+				want := &metav1.Condition{
+					Type:   kueue.WorkloadQuotaReserved,
+					Status: metav1.ConditionFalse,
+					Reason: tc.wantReason,
+				}
+				got := meta.FindStatusCondition(updated.Status.Conditions, want.Type)
+				if diff := cmp.Diff(want, got, cmpopts.IgnoreFields(metav1.Condition{}, "LastTransitionTime", "Message", "ObservedGeneration")); diff != "" {
+					t.Fatalf("quota reservation condition (-want,+got):\n%s", diff)
 				}
 
 				if got := qManager.Dump(); len(got) != 0 {
