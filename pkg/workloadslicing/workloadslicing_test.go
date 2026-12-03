@@ -2267,6 +2267,47 @@ func TestEnsureWorkloadSlices(t *testing.T) {
 				activeWorkloads:   map[string]bool{testJobObject.Name + "-1": false, testJobObject.Name + "-2": false},
 			},
 		},
+		// The job asks for 6 Pods, more than the replacement's 4.
+		// The replacement is deactivated during normalization, so it is returned as it is, and not scaled up into a new slice.
+		"DeactivatedSlice_ReplacementDeactivatedDuringNormalization_NotScaledUp": {
+			args: args{
+				clnt:         testWorkloadClientBuilder().WithObjects(deactivatedReservedSlice.Clone().Obj(), admittedReplacement.Clone().Obj()).Build(),
+				jobPodSets:   []kueue.PodSet{*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 6).Request(corev1.ResourceCPU, "1").Obj()},
+				jobObject:    testJobObject,
+				jobObjectGVK: testJobGVK,
+			},
+			want: want{
+				compatible:        true,
+				workload:          admittedReplacement.Clone().Active(false).ResourceVersion("2").Obj(),
+				finishedWorkloads: map[string]string{testJobObject.Name + "-1": kueue.WorkloadSliceReplaced},
+				activeWorkloads:   map[string]bool{testJobObject.Name + "-1": false, testJobObject.Name + "-2": false},
+			},
+		},
+		// A deactivated replacement that holds no quota is being deleted, and the job asks for 6 Pods.
+		// It holds no quota, so it is removed as a cancelled probe before the slices are classified; it is not resized in place.
+		// The active slice stays, and the job is scaled up again with a new slice.
+		"DeletingDeactivatedReplacementWithoutQuota_RemovedNotResized": {
+			args: args{
+				clnt: testWorkloadClientBuilder().WithObjects(
+					probeSlice().SimpleReserveQuota("default", "default", now).AdmittedAt(true, now).Obj(),
+					utiltestingapi.MakeWorkload(testJobObject.Name+"-2", testJobObject.Namespace).
+						OwnerReference(testJobGVK, testJobObject.Name, string(testJobObject.UID)).
+						ResourceVersion("1").
+						Creation(now).
+						Annotation(WorkloadSliceReplacementFor, string(workload.Key(probeSlice().Obj()))).
+						PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 4).Request(corev1.ResourceCPU, "1").Obj()).
+						Active(false).Finalizers(kueue.ResourceInUseFinalizerName).DeletionTimestamp(now).Obj(),
+				).Build(),
+				jobPodSets:   []kueue.PodSet{*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 6).Request(corev1.ResourceCPU, "1").Obj()},
+				jobObject:    testJobObject,
+				jobObjectGVK: testJobGVK,
+			},
+			want: want{
+				compatible:       true,
+				deletedWorkloads: []string{testJobObject.Name + "-2"},
+				activeWorkloads:  map[string]bool{testJobObject.Name + "-1": true},
+			},
+		},
 		// The DeactivationTarget condition that carries Kueue's cause cannot be written, so nothing else is written.
 		"KueueDeactivatedSlice_DeactivationTargetWriteFails_ReplacementKeptActive": {
 			args: args{
