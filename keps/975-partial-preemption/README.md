@@ -127,8 +127,8 @@ until the preemptor fits. If it still does not fit, the second pass whole-evicts
 then raises shrunk victims back as far as the preemptor allows. There is no priority-band rule in
 Alpha. Classical preemption and Fair Sharing are both supported.
 
-For a Workload placed with Topology-Aware Scheduling (TAS), the shrink frees whole topology domains,
-so a preemptor with a topology request can be placed on them.
+For a Workload placed with Topology-Aware Scheduling (TAS), the shrink frees the topology domains of
+the Pods that leave, so a preemptor with a topology request can be placed on them.
 
 ### User Stories
 
@@ -625,16 +625,16 @@ its whole size fits.
 ### Topology-Aware Scheduling
 
 When an eligible PodSet has a topology assignment (see [Eligibility](#eligibility)), the shrink
-frees whole topology domains, and Kueue releases them together with the quota:
+frees the topology domains of the Pods that leave, and Kueue releases them together with the quota:
 
 1. **Simulation.** The reduced placement keeps the first Pods of the PodSet's topology assignment,
-   up to the target, and frees the domains of the rest. TAS lists the domains of an assignment in
-   topology order (for example block, then rack, then node), so the freed domains are close
-   together. Kueue places the preemptor as if each shrunk victim already had its reduced placement,
-   so it never places the preemptor on a domain that a victim keeps.
+   up to the target, and frees the rest. The last domain it keeps can be freed in part. TAS lists
+   the domains of an assignment in topology order (for example block, then rack, then node), so the
+   freed domains are close together. Kueue places the preemptor as if each shrunk victim already had
+   its reduced placement, so the preemptor uses only what the victims free.
 2. **Which Pods leave.** TAS places Pod indexes in assignment order, so an Indexed Job, which evicts
-   its highest indexes, empties the freed domains. RayCluster, RayJob and RayService evict first the
-   Pods on the domains that the shrink frees, then follow the order in [Shrinking the
+   its highest indexes, evicts the Pods outside the reduced placement. RayCluster, RayJob and
+   RayService evict those Pods first, then follow the order in [Shrinking the
    PodSet](#shrinking-the-podset). SparkApplication evicts its newest executors wherever they run
    (see [Risks and Mitigations](#risks-and-mitigations)).
 3. **Release.** Once no Pod above the target is left, including terminating ones, Kueue rebuilds the
@@ -712,7 +712,7 @@ The `PartialPreemption` gate depends on `ElasticJobsViaWorkloadSlices`.
 | `AdmissionFairSharing` | No change: partial preemption keeps the existing candidate order, including the LocalQueue-usage key. |
 | `PriorityBoost` | No change: candidate ordering uses the effective priority. |
 | Preemption limits (KEP-16925, proposed) | A shrink counts as one preemption of the victim. |
-| Topology-Aware Scheduling | With `ElasticJobsViaWorkloadSlicesWithTAS`, a shrink frees whole topology domains; without it, a PodSet with a topology assignment is evicted whole. See [Topology-Aware Scheduling](#topology-aware-scheduling). |
+| Topology-Aware Scheduling | With `ElasticJobsViaWorkloadSlicesWithTAS`, a shrink frees the topology domains of the Pods that leave; without it, a PodSet with a topology assignment is evicted whole. See [Topology-Aware Scheduling](#topology-aware-scheduling). |
 | MultiKueue | Not supported in Alpha: a worker cluster evicts a Workload with the `kueue.x-k8s.io/multikueue-origin` label whole (see [Eligibility](#eligibility)). Supporting it, including how the manager learns about a release on the worker, is a Beta criterion. |
 | `ElasticJobsViaWorkloadSlicesForProvisioningRequests` | No change for the shrink. The scale-up slice requests only the increment, as for any scale-up. |
 
