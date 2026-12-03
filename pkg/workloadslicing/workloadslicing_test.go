@@ -1019,6 +1019,15 @@ func TestEnsureWorkloadSlices(t *testing.T) {
 	deactivatedEvictedSlice := deactivatedReservedSlice.Clone().EvictedAt(now)
 	deactivatedReleasedSlice := probeSlice().Active(false).EvictedAt(now)
 	activeReleasedSlice := probeSlice().EvictedAt(now)
+	// deactivatedReplacement is the slice that replaces probeSlice, deactivated before probeSlice was finished.
+	deactivatedReplacement := utiltestingapi.MakeWorkload(testJobObject.Name+"-2", testJobObject.Namespace).
+		OwnerReference(testJobGVK, testJobObject.Name, string(testJobObject.UID)).
+		ResourceVersion("1").
+		Creation(now).
+		Annotation(WorkloadSliceReplacementFor, string(workload.Key(probeSlice().Obj()))).
+		PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 4).Request(corev1.ResourceCPU, "1").Obj()).
+		Active(false)
+	deactivatedReservedReplacement := deactivatedReplacement.Clone().SimpleReserveQuota("default", "default", now).AdmittedAt(true, now)
 
 	tests := map[string]struct {
 		args args
@@ -1833,6 +1842,125 @@ func TestEnsureWorkloadSlices(t *testing.T) {
 				jobObjectGVK: testJobGVK,
 			},
 			want: want{compatible: true, workload: deactivatedEvictedSlice.Obj(), deletedWorkloads: []string{testJobObject.Name + "-2"}},
+		},
+		// A deactivated slice that holds no quota reservation is resized in place, as an active one is.
+		// No new slice is created, so nothing takes quota while the slice is deactivated.
+		"DeactivatedSliceWithoutQuota_ScaleUp_UpdatedInPlace": {
+			args: args{
+				clnt:         testWorkloadClientBuilder().WithObjects(deactivatedReleasedSlice.Clone().Obj()).Build(),
+				jobPodSets:   []kueue.PodSet{*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 5).Request(corev1.ResourceCPU, "1").Obj()},
+				jobObject:    testJobObject,
+				jobObjectGVK: testJobGVK,
+			},
+			want: want{
+				compatible: true,
+				workload: deactivatedReleasedSlice.Clone().
+					ResourceVersion("2").
+					PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 5).Request(corev1.ResourceCPU, "1").Obj()).
+					Obj(),
+			},
+		},
+		// A deactivated slice that still holds its quota reservation is scaled down in place, as an active one is.
+		"DeactivatedSliceWithReservedQuota_ScaleDown_UpdatedInPlace": {
+			args: args{
+				clnt:         testWorkloadClientBuilder().WithObjects(deactivatedReservedSlice.Clone().Obj()).Build(),
+				jobPodSets:   []kueue.PodSet{*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 1).Request(corev1.ResourceCPU, "1").Obj()},
+				jobObject:    testJobObject,
+				jobObjectGVK: testJobGVK,
+			},
+			want: want{
+				compatible: true,
+				workload: deactivatedReservedSlice.Clone().
+					ResourceVersion("2").
+					PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 1).Request(corev1.ResourceCPU, "1").Obj()).
+					Obj(),
+			},
+		},
+		// A deactivated slice whose pod sets differ from the job's is reported as incompatible, as an active one is.
+		"DeactivatedSlice_IncompatibleWithJob": {
+			args: args{
+				clnt:         testWorkloadClientBuilder().WithObjects(deactivatedReservedSlice.Clone().Obj()).Build(),
+				jobPodSets:   []kueue.PodSet{*utiltestingapi.MakePodSet("different-name", 3).Request(corev1.ResourceCPU, "1").Obj()},
+				jobObject:    testJobObject,
+				jobObjectGVK: testJobGVK,
+			},
+		},
+		// A deactivated slice admitted with fewer Pods than it asks for does not get the full scale-up probe until it is reactivated.
+		"DeactivatedPartiallyAdmittedSlice_NoFullScaleUpProbe": {
+			args: args{
+				clnt: testWorkloadClientBuilder().WithObjects(
+					probeSlice().
+						Active(false).
+						ReserveQuotaAt(utiltestingapi.MakeAdmission("default").PodSets(utiltestingapi.MakePodSetAssignment(kueue.DefaultPodSetName).Assignment(corev1.ResourceCPU, "default", "1").Count(2).Obj()).Obj(), now).
+						AdmittedAt(true, now).
+						Obj()).
+					Build(),
+				jobPodSets:   []kueue.PodSet{*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 3).Request(corev1.ResourceCPU, "1").Obj()},
+				jobObject:    testJobObject,
+				jobObjectGVK: testJobGVK,
+			},
+			want: want{
+				compatible: true,
+				workload: probeSlice().
+					Active(false).
+					ReserveQuotaAt(utiltestingapi.MakeAdmission("default").PodSets(utiltestingapi.MakePodSetAssignment(kueue.DefaultPodSetName).Assignment(corev1.ResourceCPU, "default", "1").Count(2).Obj()).Obj(), now).
+					AdmittedAt(true, now).
+					Obj(),
+			},
+		},
+		// The deactivated replacement holds no quota reservation, so it is resized in place, as an active one is.
+		"TwoWorkloadSlices_ReplacementDeactivatedWithoutQuota_UpdatedInPlace": {
+			args: args{
+				clnt: testWorkloadClientBuilder().WithObjects(
+					probeSlice().SimpleReserveQuota("default", "default", now).AdmittedAt(true, now).Obj(),
+					deactivatedReplacement.Clone().Obj()).
+					Build(),
+				jobPodSets:   []kueue.PodSet{*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 6).Request(corev1.ResourceCPU, "1").Obj()},
+				jobObject:    testJobObject,
+				jobObjectGVK: testJobGVK,
+			},
+			want: want{
+				compatible: true,
+				workload: deactivatedReplacement.Clone().
+					ResourceVersion("2").
+					PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 6).Request(corev1.ResourceCPU, "1").Obj()).
+					Obj(),
+			},
+		},
+		// The deactivated replacement is selected, and it is scaled down in place, as an active one is.
+		"TwoWorkloadSlices_ReplacementDeactivated_ScaleDown_UpdatedInPlace": {
+			args: args{
+				clnt: testWorkloadClientBuilder().WithObjects(
+					probeSlice().SimpleReserveQuota("default", "default", now).AdmittedAt(true, now).Obj(),
+					deactivatedReservedReplacement.Clone().Obj()).
+					Build(),
+				jobPodSets:   []kueue.PodSet{*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 2).Request(corev1.ResourceCPU, "1").Obj()},
+				jobObject:    testJobObject,
+				jobObjectGVK: testJobGVK,
+			},
+			want: want{
+				compatible: true,
+				workload: deactivatedReservedReplacement.Clone().
+					ResourceVersion("2").
+					PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 2).Request(corev1.ResourceCPU, "1").Obj()).
+					Obj(),
+				finishedWorkloads: map[string]string{testJobObject.Name + "-1": kueue.WorkloadSliceReplaced},
+			},
+		},
+		// The deactivated replacement is selected, and its pod sets differ from the job's, so it is reported as incompatible, as an active one is.
+		"TwoWorkloadSlices_ReplacementDeactivated_IncompatibleWithJob": {
+			args: args{
+				clnt: testWorkloadClientBuilder().WithObjects(
+					probeSlice().SimpleReserveQuota("default", "default", now).AdmittedAt(true, now).Obj(),
+					deactivatedReservedReplacement.Clone().Obj()).
+					Build(),
+				jobPodSets:   []kueue.PodSet{*utiltestingapi.MakePodSet("different-name", 4).Request(corev1.ResourceCPU, "1").Obj()},
+				jobObject:    testJobObject,
+				jobObjectGVK: testJobGVK,
+			},
+			want: want{
+				finishedWorkloads: map[string]string{testJobObject.Name + "-1": kueue.WorkloadSliceReplaced},
+			},
 		},
 		// The slice that replaced its predecessor is deactivated before the predecessor was finished, for example after that finish failed.
 		// The deactivated slice is selected, and it is not scaled up to the job's 6 Pods until it is reactivated.

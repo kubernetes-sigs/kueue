@@ -392,13 +392,22 @@ var _ = ginkgo.Describe("Job with partial replica scale-up for elastic jobs", gi
 
 		expectDeactivationCancelsProbe(testJob, slice, probe)
 
-		// The reactivated slice holds no quota, so the job reconciler resizes it to the job's 10 replicas.
-		// The scheduler may admit it with 5 first, and the job then scales up with a new probe.
-		// Either way, the job runs with 10 replicas once they fit.
-		ginkgo.By("raising the quota to 10 CPUs and reactivating the slice starts the job again")
+		// The evicted slice holds no quota, so the job reconciler resizes it in place, as it does for any pending elastic job.
+		// No new slice is created for this resize.
+		ginkgo.By("the deactivated slice is resized in place to the job's 10 replicas")
+		gomega.Eventually(func(g gomega.Gomega) {
+			wl := &kueue.Workload{}
+			g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(slice), wl)).Should(gomega.Succeed())
+			g.Expect(workload.IsActive(wl)).Should(gomega.BeFalse())
+			g.Expect(wl.Status.Admission).Should(gomega.BeNil())
+			i := slices.IndexFunc(wl.Spec.PodSets, func(ps kueue.PodSet) bool { return ps.Name == kueue.DefaultPodSetName })
+			g.Expect(i).ShouldNot(gomega.Equal(-1))
+			g.Expect(wl.Spec.PodSets[i].Count).Should(gomega.Equal(int32(10)))
+		}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
+
+		ginkgo.By("raising the quota to 10 CPUs and reactivating the slice starts the job again with 10 replicas")
 		behavioral.UpdateClusterQueueResourceNominalQuota(ctx, k8sClient, clusterQueue, corev1.ResourceCPU, "10")
 		reactivate(slice)
-		// Only the end state is asserted, since the order of resize and admission is not fixed.
 		gomega.Eventually(func(g gomega.Gomega) {
 			g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(testJob), testJob)).Should(gomega.Succeed())
 			g.Expect(testJob.Spec.Suspend).Should(gomega.Equal(new(false)))
