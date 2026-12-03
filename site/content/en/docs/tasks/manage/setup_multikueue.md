@@ -40,6 +40,8 @@ because the free quota is fragmented across the workers.
 Preemption lets such a Workload preempt lower-priority Workloads on a worker.
 It does not help when the worker has no lower-priority Workloads to preempt,
 so the Workload can still stay pending.
+If the worker ClusterQueues share a cohort, also set `reclaimWithinCohort`
+so that they can reclaim the quota that other ClusterQueues borrow.
 {{% /alert %}}
 
 ### MultiKueue Specific Kubeconfig
