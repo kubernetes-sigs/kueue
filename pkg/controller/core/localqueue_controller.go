@@ -363,7 +363,7 @@ func (r *LocalQueueReconciler) Update(e event.TypedUpdateEvent[*kueue.LocalQueue
 		// taken while it was stopped don't report it. Report it from the ledger
 		// now, so it isn't missing until the next sample.
 		if entry, found := r.queues.AfsUsageLedger.Get(utilqueue.Key(e.ObjectNew)); found {
-			r.reportAfsUsage(e.ObjectNew, entry.Resources, entry.PendingPenalty())
+			r.reportAfsUsage(e.ObjectNew, entry.Usage, entry.PendingPenalty())
 		}
 	}
 

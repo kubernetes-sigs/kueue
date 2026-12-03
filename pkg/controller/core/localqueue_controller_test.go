@@ -112,7 +112,7 @@ func TestLocalQueueReconcile(t *testing.T) {
 				}).
 				Obj(),
 			initialConsumedResources: queueafs.UsageLedgerEntry{
-				Resources: queueafs.UsageFromResourceList(corev1.ResourceList{
+				Usage: queueafs.UsageFromResourceList(corev1.ResourceList{
 					corev1.ResourceCPU: resource.MustParse("8"),
 				}),
 				LastUpdate:      now.Add(-5 * time.Minute),
@@ -152,7 +152,7 @@ func TestLocalQueueReconcile(t *testing.T) {
 					}).
 				Obj(),
 			wantConsumedResources: &queueafs.UsageLedgerEntry{
-				Resources: queueafs.UsageFromResourceList(corev1.ResourceList{
+				Usage: queueafs.UsageFromResourceList(corev1.ResourceList{
 					corev1.ResourceCPU: resource.MustParse("6"),
 				}),
 				LastUpdate:      clock.Now(),
@@ -173,7 +173,7 @@ func TestLocalQueueReconcile(t *testing.T) {
 				Generation(1).
 				Obj(),
 			initialConsumedResources: queueafs.UsageLedgerEntry{
-				Resources: queueafs.UsageFromResourceList(corev1.ResourceList{
+				Usage: queueafs.UsageFromResourceList(corev1.ResourceList{
 					corev1.ResourceCPU: resource.MustParse("8"),
 				}),
 				LastUpdate:      clock.Now().Add(-1 * time.Minute),
@@ -195,7 +195,7 @@ func TestLocalQueueReconcile(t *testing.T) {
 				).
 				Obj(),
 			wantConsumedResources: &queueafs.UsageLedgerEntry{
-				Resources: queueafs.UsageFromResourceList(corev1.ResourceList{
+				Usage: queueafs.UsageFromResourceList(corev1.ResourceList{
 					corev1.ResourceCPU: resource.MustParse("8"),
 				}),
 				LastUpdate:      clock.Now().Add(-1 * time.Minute),
@@ -217,7 +217,7 @@ func TestLocalQueueReconcile(t *testing.T) {
 				Generation(1).
 				Obj(),
 			initialConsumedResources: queueafs.UsageLedgerEntry{
-				Resources: queueafs.UsageFromResourceList(corev1.ResourceList{
+				Usage: queueafs.UsageFromResourceList(corev1.ResourceList{
 					corev1.ResourceCPU: resource.MustParse("8"),
 				}),
 				LastUpdate:      now.Add(-5 * time.Minute),
@@ -236,7 +236,7 @@ func TestLocalQueueReconcile(t *testing.T) {
 				).
 				Obj(),
 			wantConsumedResources: &queueafs.UsageLedgerEntry{
-				Resources: queueafs.UsageFromResourceList(corev1.ResourceList{
+				Usage: queueafs.UsageFromResourceList(corev1.ResourceList{
 					corev1.ResourceCPU: resource.MustParse("8"),
 				}),
 				LastUpdate:      now.Add(-5 * time.Minute),
