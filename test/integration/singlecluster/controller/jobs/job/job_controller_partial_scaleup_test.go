@@ -21,6 +21,7 @@ import (
 	"github.com/onsi/gomega"
 	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
+	apimeta "k8s.io/apimachinery/pkg/api/meta"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	configapi "sigs.k8s.io/kueue/apis/config/v1beta2"
@@ -254,8 +255,15 @@ var _ = ginkgo.Describe("Job with partial replica scale-up for elastic jobs", gi
 			g.Expect(k8sClient.Update(ctx, clusterQueue)).Should(gomega.Succeed())
 		}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
 
-		ginkgo.By("waiting for the scheduler to apply the 9-pod quota")
-		behavioral.ExpectCQResourceNominalQuota(clusterQueue, resourceFlavor.Name, string(corev1.ResourceCPU), 9)
+		ginkgo.By("waiting for the scheduler to evaluate the workload against the 9-pod quota")
+		// The ClusterQueue update requeues the pending workload, and the scheduler
+		// reports the capacity it used in the QuotaReserved condition.
+		gomega.Eventually(func(g gomega.Gomega) {
+			g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(wl), wl)).Should(gomega.Succeed())
+			cond := apimeta.FindStatusCondition(wl.Status.Conditions, kueue.WorkloadQuotaReserved)
+			g.Expect(cond).NotTo(gomega.BeNil())
+			g.Expect(cond.Message).Should(gomega.ContainSubstring("> maximum capacity (9)"))
+		}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
 
 		ginkgo.By("the initial workload is not admitted partially")
 		// The scheduler now uses the 9-pod quota, so a partial admission against
