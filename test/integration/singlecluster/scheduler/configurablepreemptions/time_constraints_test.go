@@ -38,7 +38,7 @@ var _ = ginkgo.Describe("ConfigurablePreemptions with TimeConstraints", ginkgo.L
 		config *kueuealpha.PreemptionConfig
 	)
 
-	configName := "time-constraints-config"
+	const configName = "time-constraints-config"
 
 	ginkgo.BeforeEach(func() {
 		fwk.StartManagerForSpec(ctx, cfg, managerAndSchedulerSetup(clock.RealClock{}))
