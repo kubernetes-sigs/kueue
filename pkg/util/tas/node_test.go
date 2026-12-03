@@ -19,6 +19,7 @@ package tas
 import (
 	"testing"
 
+	"github.com/google/go-cmp/cmp"
 	corev1 "k8s.io/api/core/v1"
 
 	testingnode "sigs.k8s.io/kueue/pkg/util/testingjobs/node"
@@ -70,8 +71,8 @@ func TestPodNodeSelectorHostname(t *testing.T) {
 	}
 	for name, tc := range cases {
 		t.Run(name, func(t *testing.T) {
-			if got := PodNodeSelectorHostname(tc.pod); got != tc.want {
-				t.Errorf("PodNodeSelectorHostname() = %q, want %q", got, tc.want)
+			if diff := cmp.Diff(tc.want, PodNodeSelectorHostname(tc.pod)); diff != "" {
+				t.Errorf("Unexpected hostname (-want,+got):\n%s", diff)
 			}
 		})
 	}
