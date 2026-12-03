@@ -2596,13 +2596,16 @@ func TestSnapshotAddRemoveWorkloadWithLendingLimit(t *testing.T) {
 	}
 }
 
-type stubSimulatorFactory struct{}
+type stubSimulatorFactory struct {
+	calls int
+}
 
 type stubSchedulerSimulator struct {
 	simulator.SchedulerSimulator
 }
 
 func (s *stubSimulatorFactory) NewSimulator(_ context.Context, _ []*corev1.Node, _ *podtracker.Tracker, _ ...simulator.Option) (simulator.SchedulerSimulator, error) {
+	s.calls++
 	return &stubSchedulerSimulator{}, nil
 }
 
@@ -2679,6 +2682,93 @@ func TestSnapshotErrorsWhenSimulatorNotConfigured(t *testing.T) {
 	}
 	if want := "scheduler-library simulator not configured"; err.Error() != want {
 		t.Errorf("Snapshot() error = %q, want %q", err.Error(), want)
+	}
+}
+
+func TestSnapshotWithoutSchedulerSimulator(t *testing.T) {
+	cases := map[string]struct {
+		featureGates      map[featuregate.Feature]bool
+		withFactory       bool
+		withoutSimulator  bool
+		wantSimulator     bool
+		wantNewSimCalls   int
+		wantNativeWrapped bool
+	}{
+		"without option, simulator is initialized": {
+			featureGates: map[featuregate.Feature]bool{
+				features.SchedulerLibraryIntegration: true,
+			},
+			withFactory:     true,
+			wantSimulator:   true,
+			wantNewSimCalls: 1,
+		},
+		"with WithoutSchedulerSimulator, simulator is skipped": {
+			featureGates: map[featuregate.Feature]bool{
+				features.SchedulerLibraryIntegration: true,
+			},
+			withFactory:      true,
+			withoutSimulator: true,
+			wantSimulator:    false,
+			wantNewSimCalls:  0,
+		},
+		"with WithoutSchedulerSimulator and nil factory, snapshot succeeds": {
+			featureGates: map[featuregate.Feature]bool{
+				features.SchedulerLibraryIntegration: true,
+			},
+			withFactory:      false,
+			withoutSimulator: true,
+			wantSimulator:    false,
+			wantNewSimCalls:  0,
+		},
+		"with WithoutSchedulerSimulator and DRA enabled, only NativeNodeEvaluator is wrapped": {
+			featureGates: map[featuregate.Feature]bool{
+				features.SchedulerLibraryIntegration: true,
+				features.KueueDRADeviceFeasibility:   true,
+			},
+			withFactory:       true,
+			withoutSimulator:  true,
+			wantSimulator:     false,
+			wantNewSimCalls:   0,
+			wantNativeWrapped: true,
+		},
+	}
+
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			features.SetFeatureGatesDuringTest(t, tc.featureGates)
+			ctx, _ := utiltesting.ContextWithLog(t)
+
+			var cacheOpts []Option
+			var factory *stubSimulatorFactory
+			if tc.withFactory {
+				factory = &stubSimulatorFactory{}
+				cacheOpts = append(cacheOpts, WithSimulatorFactory(factory))
+			}
+			cache := New(utiltesting.NewFakeClient(), cacheOpts...)
+
+			var snapOpts []SnapshotOption
+			if tc.withoutSimulator {
+				snapOpts = append(snapOpts, WithoutSchedulerSimulator())
+			}
+			snap, err := cache.Snapshot(ctx, snapOpts...)
+			if err != nil {
+				t.Fatalf("Snapshot() returned unexpected error: %v", err)
+			}
+			if got := snap.SchedulerSimulator != nil; got != tc.wantSimulator {
+				t.Errorf("snapshot SchedulerSimulator set = %v, want %v", got, tc.wantSimulator)
+			}
+			if factory != nil {
+				if diff := cmp.Diff(tc.wantNewSimCalls, factory.calls); diff != "" {
+					t.Errorf("NewSimulator call count mismatch (-want,+got):\n%s", diff)
+				}
+			}
+			isDRAWrapped := func(v any) bool {
+				return v != nil && reflect.TypeOf(v).Elem().PkgPath() == "sigs.k8s.io/kueue/pkg/cache/scheduler/dra"
+			}
+			if got := isDRAWrapped(snap.NativeNodeEvaluator); got != tc.wantNativeWrapped {
+				t.Errorf("snapshot NativeNodeEvaluator wrapped by DRA checker = %v, want %v", got, tc.wantNativeWrapped)
+			}
+		})
 	}
 }
 
