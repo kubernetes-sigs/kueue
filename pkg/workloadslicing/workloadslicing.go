@@ -30,6 +30,7 @@ import (
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/sets"
+	"k8s.io/client-go/util/retry"
 	"k8s.io/klog/v2"
 	"k8s.io/utils/clock"
 	ctrl "sigs.k8s.io/controller-runtime"
@@ -41,9 +42,11 @@ import (
 	"sigs.k8s.io/kueue/pkg/controller/core/indexer"
 	"sigs.k8s.io/kueue/pkg/features"
 	"sigs.k8s.io/kueue/pkg/scheduler/preemption"
+	clientutil "sigs.k8s.io/kueue/pkg/util/client"
 	slicesutil "sigs.k8s.io/kueue/pkg/util/slices"
 	"sigs.k8s.io/kueue/pkg/workload"
 	"sigs.k8s.io/kueue/pkg/workload/concurrentadmission"
+	workloadpatching "sigs.k8s.io/kueue/pkg/workload/patching"
 )
 
 // Workload slicing refers to a specialized Kueue feature designed to support workload scaling up.
@@ -302,6 +305,8 @@ func ScaledUp(workload *kueue.Workload) bool {
 
 // FinishReplacedWorkloadSlices finds the workload slices that should have been
 // replaced and finishes them.
+// If one of them is deactivated, the slices that replace it are deactivated first, see finishReplacedSlice.
+// wl is updated when it is one of them, so the caller does not start the job on it.
 func FinishReplacedWorkloadSlices(ctx context.Context, clnt client.Client, clk clock.Clock, wl *kueue.Workload) error {
 	wls, err := listMatchingWorkloadSlices(ctx, clnt, wl.Namespace, SliceName(wl), func(candidate *kueue.Workload) bool {
 		return !workload.IsFinished(candidate)
@@ -316,17 +321,146 @@ func FinishReplacedWorkloadSlices(ctx context.Context, clnt client.Client, clk c
 			replaced.Insert(*key)
 		}
 	}
-	for i := range wls {
+	for _, i := range predecessorsFirst(wls) {
 		predecessor := &wls[i]
 		if !replaced.Has(workload.Key(predecessor)) {
 			continue
 		}
-		if err := workload.Finish(ctx, clnt, predecessor, kueue.WorkloadSliceReplaced, "Replaced to accommodate a new workload slice", clk); err != nil {
+		if err := finishReplacedSlice(ctx, clnt, clk, predecessor, "Replaced to accommodate a new workload slice", replacementsOf(wls, predecessor)); err != nil {
 			return err
 		}
 		log.V(3).Info("Finished workload slice that was not finished by the scheduler", "workload", klog.KObj(predecessor))
 	}
+	if i := slices.IndexFunc(wls, func(listed kueue.Workload) bool { return workload.Key(&listed) == workload.Key(wl) }); i >= 0 && !workload.IsActive(&wls[i]) {
+		wl.Spec.Active = new(false)
+	}
 	return nil
+}
+
+// finishReplacedSlice finishes predecessor as replaced by replacements, the listed workloads that name it as the slice they replace.
+// A replacement can reserve quota after predecessor was deactivated, when the deactivation lands after the scheduler nominated the replacement.
+// The scheduler then fails to finish predecessor, because that finish is conditioned on a copy read before the deactivation.
+// Finishing predecessor here makes the replacement the job's workload, so every active replacement is deactivated first.
+// Otherwise the job would run against the deactivation, and reactivating the finished predecessor would have no effect.
+// The finish is conditioned on the resourceVersion of predecessor.
+// A deactivation that lands after the finish is ignored, because a finished slice no longer represents the job.
+func finishReplacedSlice(ctx context.Context, clnt client.Client, clk clock.Clock, predecessor *kueue.Workload, message string, replacements []*kueue.Workload) error {
+	if workload.IsActive(predecessor) {
+		return workload.Finish(ctx, clnt, predecessor, kueue.WorkloadSliceReplaced, message, clk)
+	}
+	if err := deactivateReplacements(ctx, clnt, clk, predecessor, replacements); err != nil {
+		return err
+	}
+	// The replacements now carry the deactivation, so predecessor is finished even if it changed since it was read.
+	// The workload controller usually evicts predecessor in the meantime.
+	// Left unfinished, predecessor would stay the job's workload, and its deactivated replacement would be deleted as a cancelled probe.
+	log := ctrl.LoggerFrom(ctx)
+	return retry.RetryOnConflict(retry.DefaultRetry, func() error {
+		err := workload.Finish(ctx, clnt, predecessor, kueue.WorkloadSliceReplaced, message, clk)
+		if !apierrors.IsConflict(err) {
+			return err
+		}
+		log.V(3).Info("Finishing a deactivated workload slice from a current copy after a conflict", "workload", klog.KObj(predecessor))
+		if getErr := clnt.Get(ctx, client.ObjectKeyFromObject(predecessor), predecessor); getErr != nil {
+			return getErr
+		}
+		return err
+	})
+}
+
+// deactivateReplacements deactivates the active replacements of predecessor, which is deactivated.
+// The copy of predecessor must be current before its deactivation is carried over.
+// A stale copy could carry over a deactivation that a reactivation already undid.
+// A patch that changes nothing, conditioned on the resourceVersion of the copy, fails with Conflict on a stale copy.
+// If Kueue deactivated predecessor, each replacement gets a DeactivationTarget condition with the same cause.
+// Its eviction then has a deactivation reason with that cause, so the afterDeactivatedByKueue retention policy applies to it.
+// Each write is conditioned on the resourceVersion of the replacement, so a stale copy cannot undo a later reactivation.
+func deactivateReplacements(ctx context.Context, clnt client.Client, clk clock.Clock, predecessor *kueue.Workload, replacements []*kueue.Workload) error {
+	active := slicesutil.Pick(replacements, func(wl **kueue.Workload) bool { return workload.IsActive(*wl) })
+	if len(active) == 0 {
+		return nil
+	}
+	if err := clientutil.Patch(ctx, clnt, predecessor, func() (bool, error) { return true, nil }); err != nil {
+		return fmt.Errorf("failed to confirm that the deactivated workload slice is current: %w", err)
+	}
+	log := ctrl.LoggerFrom(ctx)
+	cause, deactivatedByKueue := kueueDeactivationCause(predecessor)
+	for _, replacement := range active {
+		if deactivatedByKueue {
+			err := workloadpatching.PatchAdmissionStatus(ctx, clnt, replacement, clk, func(wl *kueue.Workload) (bool, error) {
+				return workload.SetDeactivationTarget(wl, cause, "the deactivation of the workload slice that it replaces"), nil
+			})
+			if err != nil {
+				return fmt.Errorf("failed to set the deactivation target of the workload slice that replaced a deactivated slice: %w", err)
+			}
+		}
+		err := clientutil.Patch(ctx, clnt, replacement, func() (bool, error) {
+			replacement.Spec.Active = new(false)
+			return true, nil
+		})
+		if err != nil {
+			return fmt.Errorf("failed to deactivate the workload slice that replaced a deactivated slice: %w", err)
+		}
+		log.V(3).Info("Deactivated the workload slice that replaced a deactivated slice",
+			"workload", klog.KObj(replacement), "replacementFor", klog.KObj(predecessor), "deactivatedByKueue", deactivatedByKueue)
+	}
+	return nil
+}
+
+// kueueDeactivationCause returns the cause with which Kueue deactivated wl, and false if a user deactivated it.
+// Kueue sets the DeactivationTarget condition before it deactivates a workload.
+// The eviction that follows consumes the condition, and records the cause in its reason.
+func kueueDeactivationCause(wl *kueue.Workload) (string, bool) {
+	if cond := apimeta.FindStatusCondition(wl.Status.Conditions, kueue.WorkloadDeactivationTarget); cond != nil && cond.Status == metav1.ConditionTrue {
+		return cond.Reason, true
+	}
+	if workload.IsEvictedDueToDeactivationByKueue(wl) {
+		cond := apimeta.FindStatusCondition(wl.Status.Conditions, kueue.WorkloadEvicted)
+		return strings.TrimPrefix(cond.Reason, workloadpatching.ReasonWithCause(kueue.WorkloadDeactivated, "")), true
+	}
+	return "", false
+}
+
+// replacementsOf returns the workloads in workloads that name predecessor as the slice they replace.
+func replacementsOf(workloads []kueue.Workload, predecessor *kueue.Workload) []*kueue.Workload {
+	var replacements []*kueue.Workload
+	for i := range workloads {
+		if key := ReplacementForKey(&workloads[i]); key != nil && *key == workload.Key(predecessor) {
+			replacements = append(replacements, &workloads[i])
+		}
+	}
+	return replacements
+}
+
+// predecessorsFirst returns the indexes of workloads, ordered so that each workload comes after the listed workload that it replaces.
+// The order of creation does not give this, because workloads created in the same second are ordered by UID.
+// Finishing in this order carries a deactivation down a chain of replacements before any slice in the chain is finished.
+func predecessorsFirst(workloads []kueue.Workload) []int {
+	index := make(map[workload.Reference]int, len(workloads))
+	for i := range workloads {
+		index[workload.Key(&workloads[i])] = i
+	}
+	depth := make([]int, len(workloads))
+	for i := range workloads {
+		// A chain is at most as long as the list, which also ends a cycle of references.
+		for current := i; depth[i] < len(workloads); depth[i]++ {
+			key := ReplacementForKey(&workloads[current])
+			if key == nil {
+				break
+			}
+			predecessor, listed := index[*key]
+			if !listed {
+				break
+			}
+			current = predecessor
+		}
+	}
+	order := make([]int, len(workloads))
+	for i := range order {
+		order[i] = i
+	}
+	slices.SortStableFunc(order, func(a, b int) int { return cmp.Compare(depth[a], depth[b]) })
+	return order
 }
 
 // replacementTarget returns the slice that wl replaced once wl holds quota,
@@ -336,9 +470,48 @@ func FinishReplacedWorkloadSlices(ctx context.Context, clnt client.Client, clk c
 func replacementTarget(wl *kueue.Workload) *workload.Reference {
 	key := ReplacementForKey(wl)
 	if key == nil || !workload.HasQuotaReservation(wl) || workload.IsEvicted(wl) || workload.IsFinished(wl) {
+		return deactivatedReplacementTarget(wl)
+	}
+	return key
+}
+
+// deactivatedReplacementTarget returns the slice that wl replaced if wl holds quota and is deactivated, also after its eviction.
+// The job reconciler deactivates such a replacement before it finishes the slice, see finishReplacedSlice.
+// If that finish fails, the workload controller can evict the replacement before the next attempt.
+// The slice must still be finished, so that the deactivated replacement stays the job's workload.
+// Otherwise the replacement would release its quota, and then be deleted as a cancelled probe of the deactivated slice.
+func deactivatedReplacementTarget(wl *kueue.Workload) *workload.Reference {
+	key := ReplacementForKey(wl)
+	if key == nil || !workload.HasQuotaReservation(wl) || workload.IsActive(wl) || workload.IsFinished(wl) {
 		return nil
 	}
 	return key
+}
+
+// finishSlicesOfDeactivatedReplacements finishes the slices that deactivated replacements holding quota replace, see deactivatedReplacementTarget.
+// It returns the workloads that are not finished.
+func finishSlicesOfDeactivatedReplacements(ctx context.Context, clnt client.Client, clk clock.Clock, workloads []kueue.Workload) ([]kueue.Workload, error) {
+	replaced := sets.New[workload.Reference]()
+	for i := range workloads {
+		if key := deactivatedReplacementTarget(&workloads[i]); key != nil {
+			replaced.Insert(*key)
+		}
+	}
+	if replaced.Len() == 0 {
+		return workloads, nil
+	}
+	log := ctrl.LoggerFrom(ctx)
+	for _, i := range predecessorsFirst(workloads) {
+		predecessor := &workloads[i]
+		if !replaced.Has(workload.Key(predecessor)) {
+			continue
+		}
+		if err := finishReplacedSlice(ctx, clnt, clk, predecessor, "Replaced to accommodate a new workload slice", replacementsOf(workloads, predecessor)); err != nil {
+			return nil, err
+		}
+		log.V(3).Info("Finished workload slice replaced by a deactivated workload slice", "workload", klog.KObj(predecessor))
+	}
+	return slices.DeleteFunc(slices.Clone(workloads), func(wl kueue.Workload) bool { return workload.IsFinished(&wl) }), nil
 }
 
 // normalizeActiveSlices enforces the workload slice invariant:
@@ -425,7 +598,7 @@ func normalizeActiveSlices(
 		selectedWorkload = latestNonEvicted
 	}
 
-	for i := range workloads {
+	for _, i := range predecessorsFirst(workloads) {
 		wl := &workloads[i]
 		if wl == selectedWorkload || wl == latestWithQuotaReservation {
 			continue
@@ -437,14 +610,17 @@ func normalizeActiveSlices(
 			}
 			continue
 		}
-		reason, message := kueue.WorkloadFinishedReasonOutOfSync, "The workload slice is out of sync with its parent job"
 		if _, replaced := replacements[workload.Key(wl)]; replaced {
-			reason, message = kueue.WorkloadSliceReplaced, "Replaced to accommodate a new workload slice"
+			if err := finishReplacedSlice(ctx, clnt, clk, wl, "Replaced to accommodate a new workload slice", replacementsOf(workloads, wl)); err != nil {
+				return nil, err
+			}
+			log.V(3).Info("Finished workload slice", "workload", klog.KObj(wl), "reason", kueue.WorkloadSliceReplaced)
+			continue
 		}
-		if err := workload.Finish(ctx, clnt, wl, reason, message, clk); err != nil {
+		if err := workload.Finish(ctx, clnt, wl, kueue.WorkloadFinishedReasonOutOfSync, "The workload slice is out of sync with its parent job", clk); err != nil {
 			return nil, err
 		}
-		log.V(3).Info("Finished workload slice", "workload", klog.KObj(wl), "reason", reason)
+		log.V(3).Info("Finished workload slice", "workload", klog.KObj(wl), "reason", kueue.WorkloadFinishedReasonOutOfSync)
 	}
 
 	return selectedWorkload, nil
@@ -506,7 +682,20 @@ func PendingReplacementOfDeactivatedSlice(ctx context.Context, clnt client.Clien
 	if !IsPendingReplacement(wl) {
 		return false, nil
 	}
-	namespace, name, found := strings.Cut(string(*ReplacementForKey(wl)), "/")
+	return ReplacesDeactivatedSlice(ctx, clnt, wl)
+}
+
+// ReplacesDeactivatedSlice reports whether wl replaces a workload slice that is deactivated and not finished.
+// The replaced slice is read from the client.
+// A finished slice no longer represents the job, so its deactivation does not count.
+// A replacement can reserve quota after the slice it replaces was deactivated, and the job reconciler then deactivates it.
+// Until then, its Pods must not start.
+func ReplacesDeactivatedSlice(ctx context.Context, clnt client.Client, wl *kueue.Workload) (bool, error) {
+	key := ReplacementForKey(wl)
+	if key == nil {
+		return false, nil
+	}
+	namespace, name, found := strings.Cut(string(*key), "/")
 	if !found || namespace != wl.Namespace {
 		return false, nil
 	}
