@@ -79,6 +79,11 @@ Residual TAS Pod accounting is controlled by `TASResidualPodAccounting`, a beta
 feature enabled by default in v0.21. Disabling it restores reservation-only TAS
 accounting; non-TAS Pods continue to consume physical capacity. The feature also
 defers admission when waiting for releasing Pods can avoid additional preemption.
+In a `BestEffortFIFO` ClusterQueue, a Workload that waits only for releasing Pods
+does not block the Workloads behind it, unless it issued the preemptions that
+release them. Workloads stop waiting for a deleting Pod that is still bound two
+minutes after the end of its grace period, while the Pod keeps counting against
+its Node.
 
 ### Admin-facing APIs
 
