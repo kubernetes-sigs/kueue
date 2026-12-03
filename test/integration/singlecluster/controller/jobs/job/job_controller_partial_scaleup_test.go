@@ -352,6 +352,7 @@ var _ = ginkgo.Describe("Job with partial replica scale-up for elastic jobs", gi
 	}
 
 	reactivate := func(slice *kueue.Workload) {
+		ginkgo.GinkgoHelper()
 		gomega.Eventually(func(g gomega.Gomega) {
 			g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(slice), slice)).Should(gomega.Succeed())
 			slice.Spec.Active = new(true)

@@ -131,6 +131,7 @@ var _ = ginkgo.Describe("Cancellation of a pending scale-up probe", func() {
 	}
 
 	listWorkloads := func() *kueue.WorkloadList {
+		ginkgo.GinkgoHelper()
 		list := &kueue.WorkloadList{}
 		gomega.Expect(k8sClient.List(ctx, list, client.InNamespace(ns.Name))).To(gomega.Succeed())
 		return list

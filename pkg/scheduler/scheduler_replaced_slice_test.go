@@ -23,6 +23,7 @@ import (
 	"testing/synctest"
 	"time"
 
+	"github.com/google/go-cmp/cmp"
 	corev1 "k8s.io/api/core/v1"
 	testingclock "k8s.io/utils/clock/testing"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -43,15 +44,27 @@ const replacedSliceDeactivatedMsg = "The workload slice that this workload repla
 
 // TestNominateReplacedSliceDeactivated covers the deactivated-predecessor check at nomination.
 // The predecessor is deactivated but not finished in every case.
-// A replacement without a quota reservation must be held back.
+// A replacement without a quota reservation must be held back, and waits for the predecessor to be reactivated.
+// A replacement whose deletion started is held back without a status write, which would only delay its deletion.
 // A replacement that already holds a reservation, for example one taking a second pass, must not be.
 func TestNominateReplacedSliceDeactivated(t *testing.T) {
+	type heldBack struct {
+		msg             string
+		reason          string
+		skipStatusWrite bool
+	}
 	cases := map[string]struct {
 		reserved bool
-		wantMsg  bool
+		deleting bool
+		// want is how the replacement is held back, or nil if neither check holds it back.
+		want *heldBack
 	}{
 		"replacement without a quota reservation is held back": {
-			wantMsg: true,
+			want: &heldBack{msg: replacedSliceDeactivatedMsg, reason: kueue.WorkloadQuotaReservedReasonPendingEvaluation},
+		},
+		"replacement being deleted is held back without a status write": {
+			deleting: true,
+			want:     &heldBack{msg: "The scale-up workload slice is being deleted", skipStatusWrite: true},
 		},
 		"replacement that holds a quota reservation is not held back": {
 			reserved: true,
@@ -80,6 +93,9 @@ func TestNominateReplacedSliceDeactivated(t *testing.T) {
 			if tc.reserved {
 				probeWrapper = probeWrapper.ReserveQuotaAt(admission, now)
 			}
+			if tc.deleting {
+				probeWrapper = probeWrapper.Finalizers(kueue.ResourceInUseFinalizerName).DeletionTimestamp(now)
+			}
 			probe := probeWrapper.Obj()
 
 			cl := utiltesting.NewClientBuilder().
@@ -98,8 +114,15 @@ func TestNominateReplacedSliceDeactivated(t *testing.T) {
 			head.ClusterQueue = "cq"
 			e, _ := scheduler.nominateWorkload(ctx, log, head, snapshot)
 
-			if gotMsg := e.inadmissibleMsg == replacedSliceDeactivatedMsg; gotMsg != tc.wantMsg {
-				t.Errorf("Unexpected deactivated-predecessor rejection: want %v, got %v (message %q)", tc.wantMsg, gotMsg, e.inadmissibleMsg)
+			if tc.want == nil {
+				if e.inadmissibleMsg == replacedSliceDeactivatedMsg {
+					t.Errorf("Unexpected deactivated-predecessor rejection: %q", e.inadmissibleMsg)
+				}
+				return
+			}
+			got := heldBack{msg: e.inadmissibleMsg, reason: e.quotaReservedReason, skipStatusWrite: e.skipStatusUpdate}
+			if diff := cmp.Diff(*tc.want, got, cmp.AllowUnexported(heldBack{})); diff != "" {
+				t.Errorf("Unexpected nomination result (-want,+got):\n%s", diff)
 			}
 		})
 	}

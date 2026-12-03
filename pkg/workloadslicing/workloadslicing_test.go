@@ -999,6 +999,13 @@ func TestEnsureWorkloadSlices(t *testing.T) {
 			PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, count).Request(corev1.ResourceCPU, "1").Obj()).
 			Obj()
 	}
+	// deletingProbe is the pending probe of size count after its deletion was requested with its finalizer kept.
+	deletingProbe := func(count int) *kueue.Workload {
+		wl := probeFor(count)
+		wl.Finalizers = []string{kueue.ResourceInUseFinalizerName}
+		wl.DeletionTimestamp = &metav1.Time{Time: now}
+		return wl
+	}
 	// probeArgs is a job that asks for count Pods, with slice and a pending probe of that size.
 	probeArgs := func(slice *utiltestingapi.WorkloadWrapper, count int) args {
 		return args{
@@ -1758,6 +1765,109 @@ func TestEnsureWorkloadSlices(t *testing.T) {
 				finishedWorkloads: map[string]string{testJobObject.Name + "-1": kueue.WorkloadSliceReplaced},
 			},
 		},
+		// The finalizer of a probe whose deletion started cannot be removed, so the error is returned and the reconcile is retried.
+		"DeletedProbe_FinalizerRemovalFails": {
+			args: args{
+				clnt: testWorkloadClientBuilder().
+					WithObjects(deactivatedEvictedSlice.Clone().Obj(), deletingProbe(3)).
+					WithInterceptorFuncs(interceptor.Funcs{
+						Update: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.UpdateOption) error {
+							if obj.GetName() == testJobObject.Name+"-2" {
+								return errTest
+							}
+							return c.Update(ctx, obj, opts...)
+						},
+					}).
+					Build(),
+				jobPodSets:   []kueue.PodSet{*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 3).Request(corev1.ResourceCPU, "1").Obj()},
+				jobObject:    testJobObject,
+				jobObjectGVK: testJobGVK,
+			},
+			want: want{compatible: true, error: errTest},
+		},
+		// A probe whose deletion started is gone before its finalizer is removed, for example after a concurrent reconcile removed it.
+		"DeletedProbe_GoneBeforeFinalizerRemoval": {
+			args: args{
+				clnt: testWorkloadClientBuilder().
+					WithObjects(deactivatedEvictedSlice.Clone().Obj(), deletingProbe(3)).
+					WithInterceptorFuncs(interceptor.Funcs{
+						Update: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.UpdateOption) error {
+							if obj.GetName() == testJobObject.Name+"-2" {
+								concurrent := &kueue.Workload{}
+								if err := c.Get(ctx, client.ObjectKeyFromObject(obj), concurrent); err != nil {
+									return err
+								}
+								concurrent.Finalizers = nil
+								if err := c.Update(ctx, concurrent); err != nil {
+									return err
+								}
+							}
+							return c.Update(ctx, obj, opts...)
+						},
+					}).
+					Build(),
+				jobPodSets:   []kueue.PodSet{*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 3).Request(corev1.ResourceCPU, "1").Obj()},
+				jobObject:    testJobObject,
+				jobObjectGVK: testJobGVK,
+			},
+			want: want{compatible: true, workload: deactivatedEvictedSlice.Obj(), deletedWorkloads: []string{testJobObject.Name + "-2"}},
+		},
+		// The pending probe of a deactivated slice is gone before it is deleted, for example after a concurrent reconcile deleted it.
+		"DeactivatedSlice_PendingProbeGoneBeforeDelete": {
+			args: args{
+				clnt: testWorkloadClientBuilder().
+					WithObjects(deactivatedEvictedSlice.Clone().Obj(), probeFor(3)).
+					WithInterceptorFuncs(interceptor.Funcs{
+						Delete: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.DeleteOption) error {
+							if obj.GetName() == testJobObject.Name+"-2" {
+								if err := c.Delete(ctx, obj.DeepCopyObject().(client.Object)); err != nil {
+									return err
+								}
+							}
+							return c.Delete(ctx, obj, opts...)
+						},
+					}).
+					Build(),
+				jobPodSets:   []kueue.PodSet{*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 3).Request(corev1.ResourceCPU, "1").Obj()},
+				jobObject:    testJobObject,
+				jobObjectGVK: testJobGVK,
+			},
+			want: want{compatible: true, workload: deactivatedEvictedSlice.Obj(), deletedWorkloads: []string{testJobObject.Name + "-2"}},
+		},
+		// The slice that replaced its predecessor is deactivated before the predecessor was finished, for example after that finish failed.
+		// The deactivated slice is selected, and it is not scaled up to the job's 6 Pods until it is reactivated.
+		"TwoWorkloadSlices_ReplacementDeactivated_NotScaledUp": {
+			args: args{
+				clnt: testWorkloadClientBuilder().WithObjects(
+					probeSlice().SimpleReserveQuota("default", "default", now).AdmittedAt(true, now).Obj(),
+					utiltestingapi.MakeWorkload(testJobObject.Name+"-2", testJobObject.Namespace).
+						OwnerReference(testJobGVK, testJobObject.Name, string(testJobObject.UID)).
+						ResourceVersion("1").
+						Creation(now).
+						Annotation(WorkloadSliceReplacementFor, string(workload.Key(probeSlice().Obj()))).
+						PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 4).Request(corev1.ResourceCPU, "1").Obj()).
+						SimpleReserveQuota("default", "default", now).AdmittedAt(true, now).
+						Active(false).
+						Obj()).
+					Build(),
+				jobPodSets:   []kueue.PodSet{*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 6).Request(corev1.ResourceCPU, "1").Obj()},
+				jobObject:    testJobObject,
+				jobObjectGVK: testJobGVK,
+			},
+			want: want{
+				compatible: true,
+				workload: utiltestingapi.MakeWorkload(testJobObject.Name+"-2", testJobObject.Namespace).
+					OwnerReference(testJobGVK, testJobObject.Name, string(testJobObject.UID)).
+					ResourceVersion("1").
+					Creation(now).
+					Annotation(WorkloadSliceReplacementFor, string(workload.Key(probeSlice().Obj()))).
+					PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 4).Request(corev1.ResourceCPU, "1").Obj()).
+					SimpleReserveQuota("default", "default", now).AdmittedAt(true, now).
+					Active(false).
+					Obj(),
+				finishedWorkloads: map[string]string{testJobObject.Name + "-1": kueue.WorkloadSliceReplaced},
+			},
+		},
 	}
 	for name, tt := range tests {
 		t.Run(name, func(t *testing.T) {
@@ -2048,68 +2158,107 @@ func TestNormalizeActiveSlices(t *testing.T) {
 	}
 }
 
-// TestNormalizeActiveSlicesKeepsReplacementAdmittedBeforeDeletion covers a withdrawn scale-up replacement that the scheduler admits right before its deletion.
-// The admission lands after the replacement was read and before the delete request reaches the API server.
-// The deletion is conditioned on the copy that was read, so it fails and the admitted replacement keeps its finalizer.
+// TestNormalizeActiveSlicesDeletesWithdrawnReplacement covers the deletion of a scale-up replacement withdrawn by a pending partial preemption of its predecessor.
+// The deletion is conditioned on the copy that was read, so it fails and a replacement admitted after that read keeps its finalizer.
 // Removing the finalizer before the delete request would leave nothing to protect the reservation.
-func TestNormalizeActiveSlicesKeepsReplacementAdmittedBeforeDeletion(t *testing.T) {
-	features.SetFeatureGateDuringTest(t, features.PartialPreemption, true)
-	ctx, _ := utiltesting.ContextWithLog(t)
-	now := time.Now()
-	admission := utiltestingapi.MakeAdmission("cq").PodSets(
-		utiltestingapi.MakePodSetAssignment(kueue.DefaultPodSetName).Assignment(corev1.ResourceCPU, "default", "1").Count(3).Obj(),
-	).Obj()
-	admission.PodSetAssignments[0].PartialPreemption = &kueue.PodSetPartialPreemptionStatus{RetainedCount: new(int32(1))}
-	predecessor := utiltestingapi.MakeWorkload("wl-a", "ns").
-		Creation(now.Add(-time.Minute)).
-		Annotation(constants.PartialPreemptionAnnotation, "true").
-		PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 3).Request(corev1.ResourceCPU, "1").Obj()).
-		ReserveQuotaAt(admission, now).
-		Obj()
-	replacement := utiltestingapi.MakeWorkload("wl-b", "ns").
-		Creation(now).
-		Finalizers(kueue.ResourceInUseFinalizerName).
-		Annotation(WorkloadSliceReplacementFor, "ns/wl-a").
-		PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 4).Request(corev1.ResourceCPU, "1").Obj()).
-		Obj()
-	testSchema := runtime.NewScheme()
-	_ = kueue.AddToScheme(testSchema)
-	admitted := false
-	clnt := fake.NewClientBuilder().
-		WithScheme(testSchema).
-		WithStatusSubresource(&kueue.Workload{}).
-		WithObjects(predecessor, replacement).
-		WithInterceptorFuncs(interceptor.Funcs{
-			Delete: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.DeleteOption) error {
-				if !admitted && obj.GetName() == replacement.Name {
-					admitted = true
-					wl := &kueue.Workload{}
-					if err := c.Get(ctx, client.ObjectKeyFromObject(obj), wl); err != nil {
-						return err
-					}
-					wl.Status.Admission = utiltestingapi.MakeAdmission("cq").Obj()
-					if err := c.Status().Update(ctx, wl); err != nil {
-						return err
-					}
-				}
-				return c.Delete(ctx, obj, opts...)
+// A replacement that is already gone needs no deletion.
+func TestNormalizeActiveSlicesDeletesWithdrawnReplacement(t *testing.T) {
+	cases := map[string]struct {
+		// beforeDelete runs on the stored replacement right before the deletion request reaches the fake API server.
+		beforeDelete func(ctx context.Context, c client.WithWatch, replacement *kueue.Workload) error
+		wantConflict bool
+		// wantKept is whether the replacement still exists, admitted and protected, after the call.
+		wantKept bool
+	}{
+		"ReplacementAdmittedBeforeDeletion": {
+			beforeDelete: func(ctx context.Context, c client.WithWatch, replacement *kueue.Workload) error {
+				replacement.Status.Admission = utiltestingapi.MakeAdmission("cq").Obj()
+				return c.Status().Update(ctx, replacement)
 			},
-		}).
-		Build()
-	var read kueue.WorkloadList
-	if err := clnt.List(ctx, &read); err != nil {
-		t.Fatalf("Listing workloads: %v", err)
+			wantConflict: true,
+			wantKept:     true,
+		},
+		"ReplacementGoneBeforeDeletion": {
+			beforeDelete: func(ctx context.Context, c client.WithWatch, replacement *kueue.Workload) error {
+				replacement.Finalizers = nil
+				if err := c.Update(ctx, replacement); err != nil {
+					return err
+				}
+				return c.Delete(ctx, replacement)
+			},
+		},
 	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			features.SetFeatureGateDuringTest(t, features.PartialPreemption, true)
+			ctx, _ := utiltesting.ContextWithLog(t)
+			now := time.Now()
+			admission := utiltestingapi.MakeAdmission("cq").PodSets(
+				utiltestingapi.MakePodSetAssignment(kueue.DefaultPodSetName).Assignment(corev1.ResourceCPU, "default", "1").Count(3).Obj(),
+			).Obj()
+			admission.PodSetAssignments[0].PartialPreemption = &kueue.PodSetPartialPreemptionStatus{RetainedCount: new(int32(1))}
+			predecessor := utiltestingapi.MakeWorkload("wl-a", "ns").
+				Creation(now.Add(-time.Minute)).
+				Annotation(constants.PartialPreemptionAnnotation, "true").
+				PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 3).Request(corev1.ResourceCPU, "1").Obj()).
+				ReserveQuotaAt(admission, now).
+				Obj()
+			replacement := utiltestingapi.MakeWorkload("wl-b", "ns").
+				Creation(now).
+				Finalizers(kueue.ResourceInUseFinalizerName).
+				Annotation(WorkloadSliceReplacementFor, "ns/wl-a").
+				PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 4).Request(corev1.ResourceCPU, "1").Obj()).
+				Obj()
+			testSchema := runtime.NewScheme()
+			_ = kueue.AddToScheme(testSchema)
+			hookRan := false
+			clnt := fake.NewClientBuilder().
+				WithScheme(testSchema).
+				WithStatusSubresource(&kueue.Workload{}).
+				WithObjects(predecessor, replacement).
+				WithInterceptorFuncs(interceptor.Funcs{
+					Delete: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.DeleteOption) error {
+						if !hookRan && obj.GetName() == replacement.Name {
+							hookRan = true
+							stored := &kueue.Workload{}
+							if err := c.Get(ctx, client.ObjectKeyFromObject(obj), stored); err != nil {
+								return err
+							}
+							if err := tc.beforeDelete(ctx, c, stored); err != nil {
+								return err
+							}
+						}
+						return c.Delete(ctx, obj, opts...)
+					},
+				}).
+				Build()
+			var read kueue.WorkloadList
+			if err := clnt.List(ctx, &read); err != nil {
+				t.Fatalf("Listing workloads: %v", err)
+			}
 
-	if _, err := normalizeActiveSlices(ctx, clnt, testingclock.NewFakeClock(now), sortAndFilterNotFinishedWorkloads(read.Items)); !apierrors.IsConflict(err) {
-		t.Errorf("normalizeActiveSlices() error = %v, want a Conflict", err)
-	}
-	got := &kueue.Workload{}
-	if err := clnt.Get(ctx, client.ObjectKeyFromObject(replacement), got); err != nil {
-		t.Fatalf("Getting the replacement: %v", err)
-	}
-	if got.Status.Admission == nil || !got.DeletionTimestamp.IsZero() || !controllerutil.ContainsFinalizer(got, kueue.ResourceInUseFinalizerName) {
-		t.Errorf("The admitted replacement lost its protection: admission %v, deletionTimestamp %v, finalizers %v", got.Status.Admission, got.DeletionTimestamp, got.Finalizers)
+			_, err := normalizeActiveSlices(ctx, clnt, testingclock.NewFakeClock(now), sortAndFilterNotFinishedWorkloads(read.Items))
+			if !hookRan {
+				t.Fatal("normalizeActiveSlices() did not request the deletion of the withdrawn replacement")
+			}
+			if gotConflict := apierrors.IsConflict(err); gotConflict != tc.wantConflict || (!gotConflict && err != nil) {
+				t.Errorf("normalizeActiveSlices() error = %v, want a Conflict: %v", err, tc.wantConflict)
+			}
+			got := &kueue.Workload{}
+			err = clnt.Get(ctx, client.ObjectKeyFromObject(replacement), got)
+			if !tc.wantKept {
+				if !apierrors.IsNotFound(err) {
+					t.Errorf("Getting the replacement returned %v, want NotFound", err)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("Getting the replacement: %v", err)
+			}
+			if got.Status.Admission == nil || !got.DeletionTimestamp.IsZero() || !controllerutil.ContainsFinalizer(got, kueue.ResourceInUseFinalizerName) {
+				t.Errorf("The admitted replacement lost its protection: admission %v, deletionTimestamp %v, finalizers %v", got.Status.Admission, got.DeletionTimestamp, got.Finalizers)
+			}
+		})
 	}
 }
 
@@ -2329,6 +2478,8 @@ func TestPendingReplacementOfDeactivatedSlice(t *testing.T) {
 		wl           *kueue.Workload
 		objects      []client.Object
 		want         bool
+		// wantNoRead is whether the predecessor must not be read.
+		wantNoRead bool
 	}{
 		// With the gate off, the scheduler admits the probe as before, even if its predecessor is deactivated.
 		"FeatureNotEnabled_DeactivatedPredecessor": {
@@ -2342,6 +2493,14 @@ func TestPendingReplacementOfDeactivatedSlice(t *testing.T) {
 		},
 		"PredecessorNotFound": {
 			wl: probe,
+		},
+		// A reference without a namespace separator names no workload, so nothing is read.
+		"MalformedReplacementIsIgnored": {
+			wl: utiltestingapi.MakeWorkload("test-new", "default").
+				Annotation(WorkloadSliceReplacementFor, "default").
+				Obj(),
+			objects:    []client.Object{utiltestingapi.MakeWorkload("default", "default").Active(false).Obj()},
+			wantNoRead: true,
 		},
 		"CrossNamespaceReplacementIsIgnored": {
 			wl: utiltestingapi.MakeWorkload("test-new", "other-ns").
@@ -2382,10 +2541,22 @@ func TestPendingReplacementOfDeactivatedSlice(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			features.SetFeatureGatesDuringTest(t, tt.featureGates)
 			ctx, _ := utiltesting.ContextWithLog(t)
-			clnt := testWorkloadClientBuilder().WithObjects(tt.objects...).Build()
+			reads := 0
+			clnt := testWorkloadClientBuilder().
+				WithObjects(tt.objects...).
+				WithInterceptorFuncs(interceptor.Funcs{
+					Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+						reads++
+						return c.Get(ctx, key, obj, opts...)
+					},
+				}).
+				Build()
 			got, err := PendingReplacementOfDeactivatedSlice(ctx, clnt, tt.wl)
 			if err != nil {
 				t.Fatalf("PendingReplacementOfDeactivatedSlice() error = %v", err)
+			}
+			if tt.wantNoRead && reads != 0 {
+				t.Errorf("PendingReplacementOfDeactivatedSlice() read %d workloads, want none", reads)
 			}
 			if got != tt.want {
 				t.Errorf("PendingReplacementOfDeactivatedSlice() = %v, want %v", got, tt.want)
