@@ -146,6 +146,24 @@ func (w *LeaderWorkerSetWrapper) WorkerTemplateSpecQueue(q string) *LeaderWorker
 	return w.WorkerTemplateSpecLabel(constants.QueueLabel, q)
 }
 
+// WorkerTemplateSpecContainer adds a container to the pod template spec of the workers
+func (w *LeaderWorkerSetWrapper) WorkerTemplateSpecContainer(c corev1.Container) *LeaderWorkerSetWrapper {
+	w.Spec.LeaderWorkerTemplate.WorkerTemplate.Spec.Containers = append(w.Spec.LeaderWorkerTemplate.WorkerTemplate.Spec.Containers, c)
+	return w
+}
+
+// WorkerTemplateSpecInitContainer adds an init container to the pod template spec of the workers
+func (w *LeaderWorkerSetWrapper) WorkerTemplateSpecInitContainer(c corev1.Container) *LeaderWorkerSetWrapper {
+	w.Spec.LeaderWorkerTemplate.WorkerTemplate.Spec.InitContainers = append(w.Spec.LeaderWorkerTemplate.WorkerTemplate.Spec.InitContainers, c)
+	return w
+}
+
+// WorkerTemplateSpecHostNetwork sets hostNetwork in the pod template spec of the workers
+func (w *LeaderWorkerSetWrapper) WorkerTemplateSpecHostNetwork() *LeaderWorkerSetWrapper {
+	w.Spec.LeaderWorkerTemplate.WorkerTemplate.Spec.HostNetwork = true
+	return w
+}
+
 // LeaderTemplateSpecLabel sets the label of the pod template spec of the LeaderLeaderSet
 func (w *LeaderWorkerSetWrapper) LeaderTemplateSpecLabel(k, v string) *LeaderWorkerSetWrapper {
 	if w.Spec.LeaderWorkerTemplate.LeaderTemplate.Labels == nil {
@@ -205,6 +223,32 @@ func (w *LeaderWorkerSetWrapper) Request(r corev1.ResourceName, v string) *Leade
 		w.Spec.LeaderWorkerTemplate.WorkerTemplate.Spec.Containers[0].Resources.Requests = corev1.ResourceList{}
 	}
 	w.Spec.LeaderWorkerTemplate.WorkerTemplate.Spec.Containers[0].Resources.Requests[r] = resource.MustParse(v)
+	return w
+}
+
+// PodLevelRequest adds a pod-level resource request to the pod template spec of the workers.
+func (w *LeaderWorkerSetWrapper) PodLevelRequest(r corev1.ResourceName, v string) *LeaderWorkerSetWrapper {
+	podSpec := &w.Spec.LeaderWorkerTemplate.WorkerTemplate.Spec
+	if podSpec.Resources == nil {
+		podSpec.Resources = &corev1.ResourceRequirements{}
+	}
+	if podSpec.Resources.Requests == nil {
+		podSpec.Resources.Requests = corev1.ResourceList{}
+	}
+	podSpec.Resources.Requests[r] = resource.MustParse(v)
+	return w
+}
+
+// PodLevelLimit adds a pod-level resource limit to the pod template spec of the workers.
+func (w *LeaderWorkerSetWrapper) PodLevelLimit(r corev1.ResourceName, v string) *LeaderWorkerSetWrapper {
+	podSpec := &w.Spec.LeaderWorkerTemplate.WorkerTemplate.Spec
+	if podSpec.Resources == nil {
+		podSpec.Resources = &corev1.ResourceRequirements{}
+	}
+	if podSpec.Resources.Limits == nil {
+		podSpec.Resources.Limits = corev1.ResourceList{}
+	}
+	podSpec.Resources.Limits[r] = resource.MustParse(v)
 	return w
 }
 

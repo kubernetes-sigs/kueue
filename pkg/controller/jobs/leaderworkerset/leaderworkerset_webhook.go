@@ -237,14 +237,24 @@ func (wh *Webhook) ValidateUpdate(ctx context.Context, oldObj, newObj *leaderwor
 		return nil, err
 	}
 	if suspend {
+		var in workload.AdjustmentInputs
+		if features.Enabled(features.ValidateEffectiveRequestsOnPodTemplateUpdate) {
+			if in, err = jobframework.ResolveLimitRangeForPodSpecUpdates(
+				ctx, wh.client, newLeaderWorkerSet.Namespace, podSpecUpdates(newLeaderWorkerSet, oldLeaderWorkerSet)...,
+			); err != nil {
+				return nil, err
+			}
+		}
 		allErrs = append(allErrs, validateImmutablePodTemplateSpec(
 			newLeaderWorkerSet.Spec.LeaderWorkerTemplate.LeaderTemplate,
 			oldLeaderWorkerSet.Spec.LeaderWorkerTemplate.LeaderTemplate,
+			in,
 			leaderTemplatePath,
 		)...)
 		allErrs = append(allErrs, validateImmutablePodTemplateSpec(
 			&newLeaderWorkerSet.Spec.LeaderWorkerTemplate.WorkerTemplate,
 			&oldLeaderWorkerSet.Spec.LeaderWorkerTemplate.WorkerTemplate,
+			in,
 			workerTemplatePath,
 		)...)
 		if features.Enabled(features.LWSImmutableGroupSize) {
@@ -345,12 +355,24 @@ func validateTopologyRequest(lws *LeaderWorkerSet) (field.ErrorList, error) {
 	return nil, podSetsErr
 }
 
-func validateImmutablePodTemplateSpec(newPodTemplateSpec *corev1.PodTemplateSpec, oldPodTemplateSpec *corev1.PodTemplateSpec, fieldPath *field.Path) field.ErrorList {
+func validateImmutablePodTemplateSpec(newPodTemplateSpec *corev1.PodTemplateSpec, oldPodTemplateSpec *corev1.PodTemplateSpec, in workload.AdjustmentInputs, fieldPath *field.Path) field.ErrorList {
 	var allErrors field.ErrorList
 	if newPodTemplateSpec == nil || oldPodTemplateSpec == nil {
 		allErrors = append(allErrors, apivalidation.ValidateImmutableField(newPodTemplateSpec, oldPodTemplateSpec, fieldPath)...)
 	} else {
-		allErrors = append(allErrors, jobframework.ValidateImmutablePodGroupPodSpec(&newPodTemplateSpec.Spec, &oldPodTemplateSpec.Spec, fieldPath.Child("spec"))...)
+		allErrors = append(allErrors, jobframework.ValidateImmutablePodGroupPodSpec(&newPodTemplateSpec.Spec, &oldPodTemplateSpec.Spec, in, fieldPath.Child("spec"))...)
 	}
 	return allErrors
+}
+
+// podSpecUpdates pairs the worker templates, and the leader templates when both
+// LeaderWorkerSets have one, so the worker template is still validated against
+// the LimitRanges when the leader template is added or removed.
+func podSpecUpdates(newLWS, oldLWS *LeaderWorkerSet) []jobframework.PodSpecUpdate {
+	oldLWT, newLWT := &oldLWS.Spec.LeaderWorkerTemplate, &newLWS.Spec.LeaderWorkerTemplate
+	updates := []jobframework.PodSpecUpdate{{New: &newLWT.WorkerTemplate.Spec, Old: &oldLWT.WorkerTemplate.Spec}}
+	if oldLWT.LeaderTemplate != nil && newLWT.LeaderTemplate != nil {
+		updates = append(updates, jobframework.PodSpecUpdate{New: &newLWT.LeaderTemplate.Spec, Old: &oldLWT.LeaderTemplate.Spec})
+	}
+	return updates
 }
