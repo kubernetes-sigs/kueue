@@ -17,21 +17,28 @@ limitations under the License.
 package scheduler
 
 import (
+	"context"
 	"fmt"
 	"maps"
 	"slices"
 	"testing"
 
+	"github.com/go-logr/logr"
 	"github.com/google/go-cmp/cmp"
 	corev1 "k8s.io/api/core/v1"
 	resourcev1 "k8s.io/api/resource/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
 	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/apimachinery/pkg/util/sets"
 	"k8s.io/component-base/featuregate"
+	"k8s.io/klog/v2"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	kueue "sigs.k8s.io/kueue/apis/kueue/v1beta2"
 	schddra "sigs.k8s.io/kueue/pkg/cache/scheduler/dra"
+	"sigs.k8s.io/kueue/pkg/cache/scheduler/podtracker"
+	"sigs.k8s.io/kueue/pkg/cache/scheduler/simulator"
+	"sigs.k8s.io/kueue/pkg/cache/scheduler/was"
 	coreindexer "sigs.k8s.io/kueue/pkg/controller/core/indexer"
 	podconstants "sigs.k8s.io/kueue/pkg/controller/jobs/pod/constants"
 	tasindexer "sigs.k8s.io/kueue/pkg/controller/tas/indexer"
@@ -45,6 +52,46 @@ import (
 	testingpod "sigs.k8s.io/kueue/pkg/util/testingjobs/pod"
 	"sigs.k8s.io/kueue/pkg/workload"
 )
+
+// notReadyTaint mirrors the taint the node lifecycle controller adds to NotReady nodes.
+// With SchedulerLibraryIntegration enabled, TAS keeps NotReady nodes in its cache and
+// relies on the scheduler library rejecting them via this taint.
+var notReadyTaint = corev1.Taint{Key: corev1.TaintNodeNotReady, Effect: corev1.TaintEffectNoSchedule}
+
+// withoutSchedulerLibrary pins cases whose expectations are specific to the gate-off
+// path: NotReady and unschedulable nodes being dropped from the node cache, and the
+// default simulator's per-reason exclusion stats, which the scheduler library does not
+// report yet (see TODO(#13283) in simulator.NodeExclusionStats).
+var withoutSchedulerLibrary = map[featuregate.Feature]bool{features.SchedulerLibraryIntegration: false}
+
+// newTestSimulatorFactory mirrors the wiring in cmd/kueue: the cache gets the WAS
+// simulator factory only when SchedulerLibraryIntegration is enabled, and none otherwise.
+func newTestSimulatorFactory(ctx context.Context, t *testing.T) simulator.Factory {
+	t.Helper()
+	if !features.Enabled(features.SchedulerLibraryIntegration) {
+		return nil
+	}
+	simulatorFactory, err := was.NewWASSimulatorFactory(klog.NewContext(ctx, logr.Discard()), nil)
+	if err != nil {
+		t.Fatalf("Failed to initialize WAS scheduling simulator: %v", err)
+	}
+	return simulatorFactory
+}
+
+// newTestNodeEvaluator mirrors the default planner: nodes are evaluated by the WAS
+// simulator when SchedulerLibraryIntegration is enabled, and natively otherwise.
+func newTestNodeEvaluator(ctx context.Context, t *testing.T, allNodes []*corev1.Node, readyNodes sets.Set[string]) simulator.NodeFeasibilityEvaluator {
+	t.Helper()
+	simulatorFactory := newTestSimulatorFactory(ctx, t)
+	if simulatorFactory == nil {
+		return newNativeNodeEvaluator(readyNodes)
+	}
+	schedulerSimulator, err := simulatorFactory.NewSimulator(ctx, allNodes, &podtracker.Tracker{})
+	if err != nil {
+		t.Fatalf("Simulator creation failed: %v", err)
+	}
+	return schedulerSimulator
+}
 
 // PodSetTestCase defines a test case for a single podset in the consolidated test.
 type PodSetTestCase struct {
@@ -507,11 +554,12 @@ func TestFindTopologyAssignments(t *testing.T) {
 
 	// x1 failed and x2 is cordoned, so both are missing from the snapshot, but only x1 is recorded as unhealthy.
 	// x2 is merged by its hostname alone, so it sorts after x3 and x4.
+	// With SchedulerLibraryIntegration enabled, both stay in the snapshot and the scheduler library rejects them.
 	cordonedNodeReplacementNodes := []corev1.Node{
 		*testingnode.MakeNode("x1").
 			Label(tasBlockLabel, "b1").Label(tasRackLabel, "r1").Label(corev1.LabelHostname, "x1").
 			StatusAllocatable(corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("1"), corev1.ResourcePods: resource.MustParse("10")}).
-			NotReady().Obj(),
+			NotReady().Taints(notReadyTaint).Obj(),
 		*testingnode.MakeNode("x2").
 			Label(tasBlockLabel, "b1").Label(tasRackLabel, "r1").Label(corev1.LabelHostname, "x2").
 			StatusAllocatable(corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("1"), corev1.ResourcePods: resource.MustParse("10")}).
@@ -636,7 +684,7 @@ func TestFindTopologyAssignments(t *testing.T) {
 				*testingnode.MakeNode("x1").
 					Label(corev1.LabelHostname, "x1").
 					StatusAllocatable(corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("1"), corev1.ResourcePods: resource.MustParse("10")}).
-					NotReady().
+					NotReady().Taints(notReadyTaint).
 					Obj(),
 				*testingnode.MakeNode("x2").
 					Label(corev1.LabelHostname, "x2").
@@ -673,7 +721,7 @@ func TestFindTopologyAssignments(t *testing.T) {
 				*testingnode.MakeNode("x1").
 					Label(corev1.LabelHostname, "x1").
 					StatusAllocatable(corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("1"), corev1.ResourcePods: resource.MustParse("10")}).
-					NotReady().
+					NotReady().Taints(notReadyTaint).
 					Obj(),
 				*testingnode.MakeNode("x2").
 					Label(corev1.LabelHostname, "x2").
@@ -711,7 +759,7 @@ func TestFindTopologyAssignments(t *testing.T) {
 				*testingnode.MakeNode("x1").
 					Label(corev1.LabelHostname, "x1").
 					StatusAllocatable(corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("1"), corev1.ResourcePods: resource.MustParse("10")}).
-					NotReady().
+					NotReady().Taints(notReadyTaint).
 					Obj(),
 				*testingnode.MakeNode("x2").
 					Label(corev1.LabelHostname, "x2").
@@ -735,11 +783,12 @@ func TestFindTopologyAssignments(t *testing.T) {
 			}},
 		},
 		"marked workload without admission fails with a reason when there is no room": {
+			featureGates: withoutSchedulerLibrary,
 			nodes: []corev1.Node{
 				*testingnode.MakeNode("x1").
 					Label(corev1.LabelHostname, "x1").
 					StatusAllocatable(corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("1"), corev1.ResourcePods: resource.MustParse("10")}).
-					NotReady().
+					NotReady().Taints(notReadyTaint).
 					Obj(),
 				*testingnode.MakeNode("x2").
 					Label(corev1.LabelHostname, "x2").
@@ -765,7 +814,7 @@ func TestFindTopologyAssignments(t *testing.T) {
 				*testingnode.MakeNode("x1").
 					Label(corev1.LabelHostname, "x1").
 					StatusAllocatable(corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("1"), corev1.ResourcePods: resource.MustParse("10")}).
-					NotReady().
+					NotReady().Taints(notReadyTaint).
 					Obj(),
 				*testingnode.MakeNode("x2").
 					Label(corev1.LabelHostname, "x2").
@@ -803,7 +852,7 @@ func TestFindTopologyAssignments(t *testing.T) {
 				*testingnode.MakeNode("x1").
 					Label(corev1.LabelHostname, "x1").
 					StatusAllocatable(corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("1"), corev1.ResourcePods: resource.MustParse("10")}).
-					NotReady().
+					NotReady().Taints(notReadyTaint).
 					Obj(),
 				*testingnode.MakeNode("x2").
 					Label(corev1.LabelHostname, "x2").
@@ -842,7 +891,7 @@ func TestFindTopologyAssignments(t *testing.T) {
 				*testingnode.MakeNode("x1").
 					Label(corev1.LabelHostname, "x1").
 					StatusAllocatable(corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("1"), corev1.ResourcePods: resource.MustParse("10")}).
-					NotReady().
+					NotReady().Taints(notReadyTaint).
 					Obj(),
 				*testingnode.MakeNode("x2").
 					Label(corev1.LabelHostname, "x2").
@@ -1321,7 +1370,7 @@ func TestFindTopologyAssignments(t *testing.T) {
 				*testingnode.MakeNode("b1-r1-x2").
 					Label(tasBlockLabel, "b1").Label(tasRackLabel, "r1").Label(corev1.LabelHostname, "x2").
 					StatusAllocatable(corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("5"), corev1.ResourcePods: resource.MustParse("10")}).
-					NotReady().Obj(),
+					NotReady().Taints(notReadyTaint).Obj(),
 				*testingnode.MakeNode("b1-r1-x3").
 					Label(tasBlockLabel, "b1").Label(tasRackLabel, "r1").Label(corev1.LabelHostname, "x3").
 					StatusAllocatable(corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("5"), corev1.ResourcePods: resource.MustParse("10")}).
@@ -2140,7 +2189,7 @@ func TestFindTopologyAssignments(t *testing.T) {
 						corev1.ResourcePods: resource.MustParse("10"),
 						"example.com/gpu":   resource.MustParse("2"),
 					}).
-					NotReady().
+					NotReady().Taints(notReadyTaint).
 					Obj(),
 				*testingnode.MakeNode("x2").
 					Label(corev1.LabelHostname, "x2").
@@ -2739,8 +2788,9 @@ func TestFindTopologyAssignments(t *testing.T) {
 			}},
 		},
 		"rack required; untolerated taint inside the rack; per-node feasibility": {
-			nodes:  taintedRackNodes,
-			levels: defaultTwoLevels,
+			featureGates: withoutSchedulerLibrary,
+			nodes:        taintedRackNodes,
+			levels:       defaultTwoLevels,
 			podSets: []PodSetTestCase{{
 				topologyRequest: &kueue.PodSetTopologyRequest{
 					Required: new(tasRackLabel),
@@ -3391,6 +3441,7 @@ func TestFindTopologyAssignments(t *testing.T) {
 			}},
 		},
 		"no assignment as node is not ready; BestFit": {
+			featureGates: withoutSchedulerLibrary,
 			nodes: []corev1.Node{
 				*testingnode.MakeNode("b1-r1-x3").
 					Label("zone", "zone-a").
@@ -3400,7 +3451,7 @@ func TestFindTopologyAssignments(t *testing.T) {
 						corev1.ResourceMemory: resource.MustParse("1Gi"),
 						corev1.ResourcePods:   resource.MustParse("10"),
 					}).
-					NotReady().
+					NotReady().Taints(notReadyTaint).
 					StatusConditions(corev1.NodeCondition{
 						Type:   corev1.NodeNetworkUnavailable,
 						Status: corev1.ConditionTrue,
@@ -3422,7 +3473,43 @@ func TestFindTopologyAssignments(t *testing.T) {
 				"zone": "zone-a",
 			},
 		},
+		"no assignment as node is not ready; BestFit; SchedulerLibraryIntegration": {
+			featureGates: map[featuregate.Feature]bool{features.SchedulerLibraryIntegration: true},
+			nodes: []corev1.Node{
+				*testingnode.MakeNode("b1-r1-x3").
+					Label("zone", "zone-a").
+					Label(corev1.LabelHostname, "x3").
+					StatusAllocatable(corev1.ResourceList{
+						corev1.ResourceCPU:    resource.MustParse("1"),
+						corev1.ResourceMemory: resource.MustParse("1Gi"),
+						corev1.ResourcePods:   resource.MustParse("10"),
+					}).
+					NotReady().Taints(notReadyTaint).
+					StatusConditions(corev1.NodeCondition{
+						Type:   corev1.NodeNetworkUnavailable,
+						Status: corev1.ConditionTrue,
+					}).
+					Obj(),
+			},
+			levels: defaultOneLevel,
+			podSets: []PodSetTestCase{{
+				topologyRequest: &kueue.PodSetTopologyRequest{
+					Required: new(corev1.LabelHostname),
+				},
+				requests: map[corev1.ResourceName]int64{
+					corev1.ResourceCPU: 1000,
+				},
+				count: 1,
+				wantReason: `topology "default" doesn't allow to fit any of 1 pod(s)` +
+					`; all pods must fit in a single "kubernetes.io/hostname" topology domain` +
+					`. Total nodes: 1; excluded: schedulerLibraryNoFit: 1`,
+			}},
+			nodeLabels: map[string]string{
+				"zone": "zone-a",
+			},
+		},
 		"no assignment as node is unschedulable; BestFit": {
+			featureGates: withoutSchedulerLibrary,
 			nodes: []corev1.Node{
 				*testingnode.MakeNode("b1-r1-x3").
 					Label("zone", "zone-a").
@@ -3451,7 +3538,40 @@ func TestFindTopologyAssignments(t *testing.T) {
 				"zone": "zone-a",
 			},
 		},
+		"no assignment as node is unschedulable; BestFit; SchedulerLibraryIntegration": {
+			featureGates: map[featuregate.Feature]bool{features.SchedulerLibraryIntegration: true},
+			nodes: []corev1.Node{
+				*testingnode.MakeNode("b1-r1-x3").
+					Label("zone", "zone-a").
+					Label(corev1.LabelHostname, "x3").
+					StatusAllocatable(corev1.ResourceList{
+						corev1.ResourceCPU:    resource.MustParse("1"),
+						corev1.ResourceMemory: resource.MustParse("1Gi"),
+						corev1.ResourcePods:   resource.MustParse("10"),
+					}).
+					Ready().
+					Unschedulable().
+					Obj(),
+			},
+			levels: defaultOneLevel,
+			podSets: []PodSetTestCase{{
+				topologyRequest: &kueue.PodSetTopologyRequest{
+					Required: new(corev1.LabelHostname),
+				},
+				requests: map[corev1.ResourceName]int64{
+					corev1.ResourceCPU: 1000,
+				},
+				count: 1,
+				wantReason: `topology "default" doesn't allow to fit any of 1 pod(s)` +
+					`; all pods must fit in a single "kubernetes.io/hostname" topology domain` +
+					`. Total nodes: 1; excluded: schedulerLibraryNoFit: 1`,
+			}},
+			nodeLabels: map[string]string{
+				"zone": "zone-a",
+			},
+		},
 		"skip node which has untolerated taint; BestFit": {
+			featureGates: withoutSchedulerLibrary,
 			nodes: []corev1.Node{
 				*testingnode.MakeNode("x3").
 					Label("zone", "zone-a").
@@ -3487,6 +3607,7 @@ func TestFindTopologyAssignments(t *testing.T) {
 			}},
 		},
 		"detailed failure message with exclusion stats": {
+			featureGates: withoutSchedulerLibrary,
 			nodes: []corev1.Node{
 				*testingnode.MakeNode("x1").
 					Label(corev1.LabelHostname, "x1").
@@ -3708,6 +3829,7 @@ func TestFindTopologyAssignments(t *testing.T) {
 			},
 		},
 		"skip node which doesn't match node selector, missing label; BestFit": {
+			featureGates: withoutSchedulerLibrary,
 			nodes: []corev1.Node{
 				*testingnode.MakeNode("x3").
 					Label("zone", "zone-a").
@@ -3742,6 +3864,7 @@ func TestFindTopologyAssignments(t *testing.T) {
 			}},
 		},
 		"skip node which doesn't match node selector, label exists, value doesn't match; BestFit": {
+			featureGates: withoutSchedulerLibrary,
 			nodes: []corev1.Node{
 				*testingnode.MakeNode("x3").
 					Label("zone", "zone-a").
@@ -7896,6 +8019,7 @@ func TestFindTopologyAssignments(t *testing.T) {
 		// Without resetting temporary per-domain state (e.g. podCount/sliceCount), stale
 		// values from the first PodSet would leak and produce a bogus assignment instead of failure.
 		"temporary state cleanup prevents leakage across PodSets": {
+			featureGates: withoutSchedulerLibrary,
 			nodes: []corev1.Node{
 				*testingnode.MakeNode("n1").
 					Label(corev1.LabelHostname, "x1").
@@ -10335,11 +10459,12 @@ func TestFindTopologyAssignments(t *testing.T) {
 			// rack-a and rack-ab are siblings. Once x1 becomes unhealthy, x2
 			// keeps the replacement constrained to rack-a. Since x2 has no
 			// spare capacity, x3 in rack-ab must not be used as the replacement.
+			featureGates: withoutSchedulerLibrary,
 			nodes: []corev1.Node{
 				*testingnode.MakeNode("b1-rack-a-x1").
 					Label(tasBlockLabel, "b1").Label(tasRackLabel, "rack-a").Label(corev1.LabelHostname, "x1").
 					StatusAllocatable(corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("1"), corev1.ResourcePods: resource.MustParse("10")}).
-					NotReady().Obj(),
+					NotReady().Taints(notReadyTaint).Obj(),
 				*testingnode.MakeNode("b1-rack-a-x2").
 					Label(tasBlockLabel, "b1").Label(tasRackLabel, "rack-a").Label(corev1.LabelHostname, "x2").
 					StatusAllocatable(corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("1"), corev1.ResourcePods: resource.MustParse("10")}).
@@ -11277,7 +11402,7 @@ func TestFindTopologyAssignments(t *testing.T) {
 				*testingnode.MakeNode("b1-r2-x3").
 					Label(tasBlockLabel, "b1").Label(tasRackLabel, "r2").Label(corev1.LabelHostname, "x3").
 					StatusAllocatable(corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("1"), corev1.ResourcePods: resource.MustParse("10")}).
-					NotReady().Obj(),
+					NotReady().Taints(notReadyTaint).Obj(),
 				*testingnode.MakeNode("b1-r2-x4").
 					Label(tasBlockLabel, "b1").Label(tasRackLabel, "r2").Label(corev1.LabelHostname, "x4").
 					StatusAllocatable(corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("1"), corev1.ResourcePods: resource.MustParse("10")}).
@@ -11450,7 +11575,7 @@ func TestFindTopologyAssignments(t *testing.T) {
 				*testingnode.MakeNode("node-1").
 					Label(tasBlockLabel, "block-1").Label(corev1.LabelHostname, "node-1").
 					StatusAllocatable(corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("4"), corev1.ResourcePods: resource.MustParse("10")}).
-					NotReady().Obj(),
+					NotReady().Taints(notReadyTaint).Obj(),
 				*testingnode.MakeNode("node-2").
 					Label(tasBlockLabel, "block-1").Label(corev1.LabelHostname, "node-2").
 					StatusAllocatable(corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("6"), corev1.ResourcePods: resource.MustParse("10")}).
@@ -11497,8 +11622,11 @@ func TestFindTopologyAssignments(t *testing.T) {
 		"multi-node replacement: rejects an unknown required rack before unhealthy status catches up": {
 			// node-2 is absent from the snapshot before the node controller
 			// appends it to UnhealthyNodes, so the required rack cannot be determined.
-			featureGates: map[featuregate.Feature]bool{features.TASReplaceMultipleFailedNodes: true},
-			levels:       []string{tasRackLabel, corev1.LabelHostname},
+			featureGates: map[featuregate.Feature]bool{
+				features.TASReplaceMultipleFailedNodes: true,
+				features.SchedulerLibraryIntegration:   false,
+			},
+			levels: []string{tasRackLabel, corev1.LabelHostname},
 			nodes: []corev1.Node{
 				*testingnode.MakeNode("node-1").
 					Label(tasRackLabel, "r1").Label(corev1.LabelHostname, "node-1").
@@ -11593,11 +11721,15 @@ func TestFindTopologyAssignments(t *testing.T) {
 			}},
 		},
 		"node replacement: a cordoned node missing from the snapshot does not make the assignment stale when gate is disabled": {
-			featureGates: map[featuregate.Feature]bool{features.TASReplaceMultipleFailedNodes: false},
-			nodes:        cordonedNodeReplacementNodes,
-			levels:       defaultThreeLevels,
-			workload:     cordonedNodeReplacementWorkload.Clone().Obj(),
-			pods:         cordonedNodeReplacementPods,
+			// Only the gate-off node cache drops the cordoned node from the snapshot.
+			featureGates: map[featuregate.Feature]bool{
+				features.TASReplaceMultipleFailedNodes: false,
+				features.SchedulerLibraryIntegration:   false,
+			},
+			nodes:    cordonedNodeReplacementNodes,
+			levels:   defaultThreeLevels,
+			workload: cordonedNodeReplacementWorkload.Clone().Obj(),
+			pods:     cordonedNodeReplacementPods,
 			podSets: []PodSetTestCase{{
 				podSetName:      "main",
 				topologyRequest: &kueue.PodSetTopologyRequest{Required: new(tasRackLabel)},
@@ -11614,11 +11746,15 @@ func TestFindTopologyAssignments(t *testing.T) {
 			}},
 		},
 		"node replacement: a cordoned node missing from the snapshot does not make the assignment stale when gate is enabled": {
-			featureGates: map[featuregate.Feature]bool{features.TASReplaceMultipleFailedNodes: true},
-			nodes:        cordonedNodeReplacementNodes,
-			levels:       defaultThreeLevels,
-			workload:     cordonedNodeReplacementWorkload.Clone().Obj(),
-			pods:         cordonedNodeReplacementPods,
+			// Only the gate-off node cache drops the cordoned node from the snapshot.
+			featureGates: map[featuregate.Feature]bool{
+				features.TASReplaceMultipleFailedNodes: true,
+				features.SchedulerLibraryIntegration:   false,
+			},
+			nodes:    cordonedNodeReplacementNodes,
+			levels:   defaultThreeLevels,
+			workload: cordonedNodeReplacementWorkload.Clone().Obj(),
+			pods:     cordonedNodeReplacementPods,
 			podSets: []PodSetTestCase{{
 				podSetName:      "main",
 				topologyRequest: &kueue.PodSetTopologyRequest{Required: new(tasRackLabel)},
@@ -11630,6 +11766,56 @@ func TestFindTopologyAssignments(t *testing.T) {
 						{Count: 1, Values: []string{"x3"}},
 						{Count: 1, Values: []string{"x4"}},
 						{Count: 1, Values: []string{"x2"}},
+					},
+				},
+			}},
+		},
+		"node replacement: a cordoned node does not make the assignment stale when gate is disabled; SchedulerLibraryIntegration": {
+			// The cordoned x2 stays in the snapshot, so it keeps its place in the order.
+			featureGates: map[featuregate.Feature]bool{
+				features.TASReplaceMultipleFailedNodes: false,
+				features.SchedulerLibraryIntegration:   true,
+			},
+			nodes:    cordonedNodeReplacementNodes,
+			levels:   defaultThreeLevels,
+			workload: cordonedNodeReplacementWorkload.Clone().Obj(),
+			pods:     cordonedNodeReplacementPods,
+			podSets: []PodSetTestCase{{
+				podSetName:      "main",
+				topologyRequest: &kueue.PodSetTopologyRequest{Required: new(tasRackLabel)},
+				requests:        map[corev1.ResourceName]int64{corev1.ResourceCPU: 1000},
+				count:           3,
+				wantAssignment: &tas.TopologyAssignment{
+					Levels: defaultOneLevel,
+					Domains: []tas.TopologyDomainAssignment{
+						{Count: 1, Values: []string{"x2"}},
+						{Count: 1, Values: []string{"x3"}},
+						{Count: 1, Values: []string{"x4"}},
+					},
+				},
+			}},
+		},
+		"node replacement: a cordoned node does not make the assignment stale when gate is enabled; SchedulerLibraryIntegration": {
+			// The cordoned x2 stays in the snapshot, so it keeps its place in the order.
+			featureGates: map[featuregate.Feature]bool{
+				features.TASReplaceMultipleFailedNodes: true,
+				features.SchedulerLibraryIntegration:   true,
+			},
+			nodes:    cordonedNodeReplacementNodes,
+			levels:   defaultThreeLevels,
+			workload: cordonedNodeReplacementWorkload.Clone().Obj(),
+			pods:     cordonedNodeReplacementPods,
+			podSets: []PodSetTestCase{{
+				podSetName:      "main",
+				topologyRequest: &kueue.PodSetTopologyRequest{Required: new(tasRackLabel)},
+				requests:        map[corev1.ResourceName]int64{corev1.ResourceCPU: 1000},
+				count:           3,
+				wantAssignment: &tas.TopologyAssignment{
+					Levels: defaultOneLevel,
+					Domains: []tas.TopologyDomainAssignment{
+						{Count: 1, Values: []string{"x2"}},
+						{Count: 1, Values: []string{"x3"}},
+						{Count: 1, Values: []string{"x4"}},
 					},
 				},
 			}},
@@ -11702,6 +11888,7 @@ func TestFindTopologyAssignments(t *testing.T) {
 			//  /  \    /    \
 			// x1  x2  x3    x4
 			//          ^(NotReady)
+			featureGates: withoutSchedulerLibrary,
 			nodes: []corev1.Node{
 				*testingnode.MakeNode("b1-r1-x1").
 					Label(tasBlockLabel, "b1").Label(tasRackLabel, "r1").Label(corev1.LabelHostname, "x1").
@@ -11714,7 +11901,7 @@ func TestFindTopologyAssignments(t *testing.T) {
 				*testingnode.MakeNode("b1-r2-x3").
 					Label(tasBlockLabel, "b1").Label(tasRackLabel, "r2").Label(corev1.LabelHostname, "x3").
 					StatusAllocatable(corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("1"), corev1.ResourcePods: resource.MustParse("10")}).
-					NotReady().Obj(),
+					NotReady().Taints(notReadyTaint).Obj(),
 				*testingnode.MakeNode("b1-r2-x4").
 					Label(tasBlockLabel, "b1").Label(tasRackLabel, "r2").Label(corev1.LabelHostname, "x4").
 					StatusAllocatable(corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("500m"), corev1.ResourcePods: resource.MustParse("10")}).
@@ -11790,7 +11977,7 @@ func TestFindTopologyAssignments(t *testing.T) {
 				*testingnode.MakeNode("b1-r1-s2-x3").
 					Label(tasBlockLabel, "b1").Label(tasRackLabel, "r1").Label(tasSwitchLabel, "s2").Label(corev1.LabelHostname, "x3").
 					StatusAllocatable(corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("4"), corev1.ResourcePods: resource.MustParse("10")}).
-					NotReady().Obj(),
+					NotReady().Taints(notReadyTaint).Obj(),
 				*testingnode.MakeNode("b1-r1-s2-x4").
 					Label(tasBlockLabel, "b1").Label(tasRackLabel, "r1").Label(tasSwitchLabel, "s2").Label(corev1.LabelHostname, "x4").
 					StatusAllocatable(corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("8"), corev1.ResourcePods: resource.MustParse("10")}).
@@ -11883,6 +12070,7 @@ func TestFindTopologyAssignments(t *testing.T) {
 			// With fix: effectiveSliceSize = 2. sliceSize=2 needs one host
 			// that can fit 2 pods. Neither x4 nor x5 can. Replacement correctly
 			// fails rather than silently violating the topology constraint.
+			featureGates: withoutSchedulerLibrary,
 			nodes: []corev1.Node{
 				*testingnode.MakeNode("b1-r1-x1").
 					Label(tasBlockLabel, "b1").Label(tasRackLabel, "r1").Label(corev1.LabelHostname, "x1").
@@ -11895,7 +12083,7 @@ func TestFindTopologyAssignments(t *testing.T) {
 				*testingnode.MakeNode("b1-r2-x3").
 					Label(tasBlockLabel, "b1").Label(tasRackLabel, "r2").Label(corev1.LabelHostname, "x3").
 					StatusAllocatable(corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("2"), corev1.ResourcePods: resource.MustParse("10")}).
-					NotReady().Obj(),
+					NotReady().Taints(notReadyTaint).Obj(),
 				*testingnode.MakeNode("b1-r2-x4").
 					Label(tasBlockLabel, "b1").Label(tasRackLabel, "r2").Label(corev1.LabelHostname, "x4").
 					StatusAllocatable(corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("1"), corev1.ResourcePods: resource.MustParse("10")}).
@@ -11952,6 +12140,7 @@ func TestFindTopologyAssignments(t *testing.T) {
 			// map into tc.aggregatedDomainUsages. x4 is the only candidate in r2 for
 			// replacing x3, and its effective capacity is 0 CPU, so
 			// replacement must fail with the no-capacity reason.
+			featureGates: withoutSchedulerLibrary,
 			nodes: []corev1.Node{
 				*testingnode.MakeNode("b1-r1-x1").
 					Label(tasBlockLabel, "b1").Label(tasRackLabel, "r1").Label(corev1.LabelHostname, "x1").
@@ -11964,7 +12153,7 @@ func TestFindTopologyAssignments(t *testing.T) {
 				*testingnode.MakeNode("b1-r2-x3").
 					Label(tasBlockLabel, "b1").Label(tasRackLabel, "r2").Label(corev1.LabelHostname, "x3").
 					StatusAllocatable(corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("1"), corev1.ResourcePods: resource.MustParse("10")}).
-					NotReady().Obj(),
+					NotReady().Taints(notReadyTaint).Obj(),
 				*testingnode.MakeNode("b1-r2-x4").
 					Label(tasBlockLabel, "b1").Label(tasRackLabel, "r2").Label(corev1.LabelHostname, "x4").
 					StatusAllocatable(corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("1"), corev1.ResourcePods: resource.MustParse("10")}).
@@ -12459,7 +12648,7 @@ func TestFindTopologyAssignments(t *testing.T) {
 						corev1.ResourceCPU:  resource.MustParse("1"),
 						corev1.ResourcePods: resource.MustParse("10"),
 					}).
-					NotReady().
+					NotReady().Taints(notReadyTaint).
 					Obj(),
 				*testingnode.MakeNode("b1-r1-x2").
 					Label(tasBlockLabel, "b1").
@@ -12638,12 +12827,12 @@ func TestFindTopologyAssignments(t *testing.T) {
 				if tas.IsLowestLevelHostname(tasFlavorCache.topology.Levels) {
 					aggregatedDomainUsage = tc.aggregatedDomainUsages
 				}
-				_, readyNodes := tasCache.nodesCache.getAllNodes()
-				nativeEvaluator := newNativeNodeEvaluator(readyNodes)
+				allNodes, readyNodes := tasCache.nodesCache.getAllNodes()
+				nodeEvaluator := newTestNodeEvaluator(ctx, t, allNodes, readyNodes)
 				var draChecker *schddra.Checker
 				if len(tc.draObjects) > 0 || features.Enabled(features.KueueDRADeviceFeasibility) {
 					draChecker = schddra.NewChecker(client, &schddra.CELCache{}, true, schddra.SnapshotState{})
-					nativeEvaluator = draChecker.WrapNodeFeasibilityEvaluator(nativeEvaluator)
+					nodeEvaluator = draChecker.WrapNodeFeasibilityEvaluator(nodeEvaluator)
 				}
 				snapshot, err := tasFlavorCache.snapshot(
 					ctx,
@@ -12727,7 +12916,7 @@ func TestFindTopologyAssignments(t *testing.T) {
 					}
 					wantResult[kueue.NewPodSetReference(ps.podSetName)] = wantPodSetResult
 				}
-				findOpts := []FindTopologyAssignmentsOption{WithNodeFeasibilityEvaluator(nativeEvaluator), WithDRAChecker(draChecker)}
+				findOpts := []FindTopologyAssignmentsOption{WithNodeFeasibilityEvaluator(nodeEvaluator), WithDRAChecker(draChecker)}
 				if tc.workload != nil || len(tc.spreadingRules) > 0 {
 					wlObj := tc.workload
 					if wlObj == nil {
