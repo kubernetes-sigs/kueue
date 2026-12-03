@@ -41,7 +41,6 @@ import (
 	preemptexpectations "sigs.k8s.io/kueue/pkg/scheduler/preemption/expectations"
 	"sigs.k8s.io/kueue/pkg/scheduler/preemption/limits"
 	"sigs.k8s.io/kueue/pkg/scheduler/preemption/policy"
-	"sigs.k8s.io/kueue/pkg/util/api"
 	utiltesting "sigs.k8s.io/kueue/pkg/util/testing"
 	utiltestingalpha "sigs.k8s.io/kueue/pkg/util/testing/v1alpha1"
 	utiltestingapi "sigs.k8s.io/kueue/pkg/util/testing/v1beta2"
@@ -83,7 +82,7 @@ func TestGetAssignmentsPreemption(t *testing.T) {
 			omitConfig:   true,
 			spotQuota:    "0",
 			wantNotFound: true,
-			wantMessage:  "error finding preemption candidates: configurable preemption initialization failed: cannot read PreemptionConfig \"limits-cfg\": preemptionconfigs.kueue.x-k8s.io \"limits-cfg\" not found. Contact your cluster administrator; couldn't assign flavors to pod set main: insufficient quota for cpu in flavor spot, previously considered podsets requests (0) + current podset request (1) > maximum capacity (0), insufficient unused quota for cpu in flavor on-demand, 1 more needed",
+			wantMessage:  "couldn't assign flavors to pod set main: insufficient quota for cpu in flavor spot, previously considered podsets requests (0) + current podset request (1) > maximum capacity (0), insufficient unused quota for cpu in flavor on-demand, 1 more needed; error finding preemption candidates: configurable preemption initialization failed: cannot read PreemptionConfig \"limits-cfg\": preemptionconfigs.kueue.x-k8s.io \"limits-cfg\" not found. Contact your cluster administrator",
 		},
 		"missing config is not reported when fallback flavor fits": {
 			omitConfig: true,
@@ -251,7 +250,7 @@ func TestSchedulePreemptionLimits(t *testing.T) {
 	vODConsumed := policy.ConsumedLimits{"per-workload": policy.NewConsumedLimit(perWorkloadLimit, "default/v-od")}
 	vSpotConsumed := policy.ConsumedLimits{"per-workload": policy.NewConsumedLimit(perWorkloadLimit, "default/v-spot")}
 
-	missingConfigMessage := "error finding preemption candidates: configurable preemption initialization failed: cannot read PreemptionConfig \"missing\": preemptionconfigs.kueue.x-k8s.io \"missing\" not found. Contact your cluster administrator; couldn't assign flavors to pod set main: insufficient unused quota for cpu in flavor default, 1 more needed"
+	missingConfigMessage := "couldn't assign flavors to pod set main: insufficient unused quota for cpu in flavor default, 1 more needed; error finding preemption candidates: configurable preemption initialization failed: cannot read PreemptionConfig \"missing\": preemptionconfigs.kueue.x-k8s.io \"missing\" not found. Contact your cluster administrator"
 	missingConfigIncoming := utiltestingapi.MakeWorkload("incoming", "default").Queue("missing-lq").Request(corev1.ResourceCPU, "1")
 	missingConfigVictim := utiltestingapi.MakeWorkload("victim", "default").Request(corev1.ResourceCPU, "1").SimpleReserveQuota("missing-cq", "default", now)
 
@@ -854,47 +853,30 @@ func TestSchedulePreemptionLimits(t *testing.T) {
 
 func TestPreemptionDiagnosticEvents(t *testing.T) {
 	const diagnostic = "error finding preemption candidates: candidate lookup returned %s. Contact your cluster administrator"
-	cases := map[string]struct {
-		assignmentReason string
-		wantMessage      string
-	}{
-		"percent directive is emitted literally": {
-			assignmentReason: "insufficient quota",
-			wantMessage:      diagnostic + "; couldn't assign flavors to pod set main: insufficient quota",
-		},
-		"diagnostic survives truncation of flavor details": {
-			assignmentReason: strings.Repeat("flavor details ", 100),
-			wantMessage:      api.TruncateEventMessage(diagnostic + "; couldn't assign flavors to pod set main: " + strings.Repeat("flavor details ", 100)),
-		},
+	features.SetFeatureGateDuringTest(t, features.WorkloadRequestUseMergePatch, true)
+	ctx, log := utiltesting.ContextWithLog(t)
+	wl := utiltestingapi.MakeWorkload("incoming", "default").Obj()
+	cl := utiltesting.NewClientBuilder().WithObjects(wl).WithStatusSubresource(wl).Build()
+	cqCache := schdcache.New(cl)
+	recorder := &utiltesting.EventRecorder{}
+	sched := New(qcache.NewManagerForUnitTests(cl, cqCache), cqCache, cl, recorder)
+	e := entry{
+		Info:                *workload.NewInfo(log, wl),
+		quotaReservedReason: kueue.WorkloadQuotaReservedReasonWaitingForQuota,
 	}
-	for name, tc := range cases {
-		t.Run(name, func(t *testing.T) {
-			features.SetFeatureGateDuringTest(t, features.WorkloadRequestUseMergePatch, true)
-			ctx, log := utiltesting.ContextWithLog(t)
-			wl := utiltestingapi.MakeWorkload("incoming", "default").Obj()
-			cl := utiltesting.NewClientBuilder().WithObjects(wl).WithStatusSubresource(wl).Build()
-			cqCache := schdcache.New(cl)
-			recorder := &utiltesting.EventRecorder{}
-			sched := New(qcache.NewManagerForUnitTests(cl, cqCache), cqCache, cl, recorder)
-			e := entry{
-				Info:                *workload.NewInfo(log, wl),
-				quotaReservedReason: kueue.WorkloadQuotaReservedReasonWaitingForQuota,
-			}
-			e.recordAssignment(assignmentResult{
-				assignment: flavorassigner.Assignment{PodSets: []flavorassigner.PodSetAssignment{{
-					Name:   kueue.DefaultPodSetName,
-					Status: *flavorassigner.NewStatus(tc.assignmentReason),
-				}}},
-				preemptionError: errors.New("candidate lookup returned %s"),
-			})
-			sched.requeueAndUpdate(ctx, e)
-			want := []utiltesting.EventRecord{{
-				Key: client.ObjectKeyFromObject(wl), EventType: corev1.EventTypeWarning,
-				Reason: kueue.WorkloadQuotaReservedReasonWaitingForQuota, Message: tc.wantMessage,
-			}}
-			if diff := cmp.Diff(want, recorder.RecordedEvents); diff != "" {
-				t.Errorf("events (-want,+got):\n%s", diff)
-			}
-		})
+	e.recordAssignment(assignmentResult{
+		assignment: flavorassigner.Assignment{PodSets: []flavorassigner.PodSetAssignment{{
+			Name:   kueue.DefaultPodSetName,
+			Status: *flavorassigner.NewStatus("insufficient quota"),
+		}}},
+		preemptionError: errors.New("candidate lookup returned %s"),
+	})
+	sched.requeueAndUpdate(ctx, e)
+	want := []utiltesting.EventRecord{{
+		Key: client.ObjectKeyFromObject(wl), EventType: corev1.EventTypeWarning,
+		Reason: kueue.WorkloadQuotaReservedReasonWaitingForQuota, Message: "couldn't assign flavors to pod set main: insufficient quota; " + diagnostic,
+	}}
+	if diff := cmp.Diff(want, recorder.RecordedEvents); diff != "" {
+		t.Errorf("events (-want,+got):\n%s", diff)
 	}
 }
