@@ -19,7 +19,9 @@ package queue
 import (
 	"context"
 	"fmt"
+	"maps"
 	"math/rand/v2"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -28,6 +30,7 @@ import (
 
 	"github.com/go-logr/logr"
 	"github.com/google/go-cmp/cmp"
+	"github.com/google/go-cmp/cmp/cmpopts"
 	"github.com/prometheus/client_golang/prometheus"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -314,12 +317,12 @@ func TestPendingWorkloadsMetricsCountEachParentOnce(t *testing.T) {
 				if tc.customLabelsEnabled {
 					filter["custom_team"] = "a"
 				}
-				got := testingmetrics.CollectFilteredGaugeVec(gauge, filter)
-				if len(got) != 1 {
-					t.Fatalf("[%s] expected one %s metric, got %v", phase, status, got)
+				var got []float64
+				for _, point := range testingmetrics.CollectFilteredGaugeVec(gauge, filter) {
+					got = append(got, point.Value)
 				}
-				if got[0].Value != want {
-					t.Errorf("[%s] %s metric = %g, want %g", phase, status, got[0].Value, want)
+				if diff := cmp.Diff([]float64{want}, got); diff != "" {
+					t.Errorf("[%s] %s metrics (-want,+got):\n%s", phase, status, diff)
 				}
 			}
 			cqFilter := func() map[string]string { return map[string]string{"cluster_queue": cq.Name} }
@@ -414,15 +417,19 @@ type parentLabelsMetricsTest struct {
 	lq  *kueue.LocalQueue
 }
 
-func newParentLabelsMetricsTest(t *testing.T) *parentLabelsMetricsTest {
+// newParentLabelsMetricsTest configures the Workload custom label "team", or labels when given.
+func newParentLabelsMetricsTest(t *testing.T, labels ...config.ControllerMetricsCustomLabel) *parentLabelsMetricsTest {
 	t.Helper()
 	features.SetFeatureGateDuringTest(t, features.ConcurrentAdmission, true)
 	features.SetFeatureGateDuringTest(t, features.LocalQueueMetrics, true)
 	t.Cleanup(func() { metrics.InitMetricVectors(nil) })
 	ctx, log := utiltesting.ContextWithLog(t)
-	customLabels := metrics.NewCustomLabels([]config.ControllerMetricsCustomLabel{
-		utiltestingapi.MakeCustomLabel("team").SourceLabelKey("team").SourceKind(config.SourceKindWorkload).TrackedValues("a", "b", "c").Obj(),
-	})
+	if len(labels) == 0 {
+		labels = []config.ControllerMetricsCustomLabel{
+			utiltestingapi.MakeCustomLabel("team").SourceLabelKey("team").SourceKind(config.SourceKindWorkload).TrackedValues("a", "b", "c").Obj(),
+		}
+	}
+	customLabels := metrics.NewCustomLabels(labels)
 	cq := utiltestingapi.MakeClusterQueue("cq").Obj()
 	lq := utiltestingapi.MakeLocalQueue("lq", "ns").ClusterQueue(cq.Name).Obj()
 	cl := utiltesting.NewClientBuilder().WithObjects(utiltesting.MakeNamespace("ns"), lq).
@@ -487,16 +494,10 @@ func (f *parentLabelsMetricsTest) checkMetrics(phase string, want map[string]flo
 			f.t.Errorf("[%s] %s pending workload series (-want,+got):\n%s", phase, gaugeName, diff)
 		}
 		active, inadmissible := tc.pending()
-		if sums[metrics.PendingStatusActive] != float64(active) || sums[metrics.PendingStatusInadmissible] != float64(inadmissible) {
-			f.t.Errorf(
-				"[%s] %s series add up to (%g, %g), want the totals (%d, %d)",
-				phase,
-				gaugeName,
-				sums[metrics.PendingStatusActive],
-				sums[metrics.PendingStatusInadmissible],
-				active,
-				inadmissible,
-			)
+		wantSums := []float64{float64(active), float64(inadmissible)}
+		gotSums := []float64{sums[metrics.PendingStatusActive], sums[metrics.PendingStatusInadmissible]}
+		if diff := cmp.Diff(wantSums, gotSums); diff != "" {
+			f.t.Errorf("[%s] %s series sums differ from the totals (-want,+got):\n%s", phase, gaugeName, diff)
 		}
 	}
 }
@@ -515,8 +516,8 @@ func TestPendingWorkloadsMetricsCountParentUnderItsLabels(t *testing.T) {
 	checkMetrics("mixed labels", map[string]float64{"active/c": 1})
 
 	// The scheduler checks out the oldest Variant, and then admits it while the other one stays pending.
-	if heads := m.Heads(ctx); len(heads) != 1 || heads[0].Obj.Name != "parent-0" {
-		t.Fatalf("Expected parent-0 as the only head, got %v", heads)
+	if diff := cmp.Diff([]string{"parent-0"}, headNames(m.Heads(ctx))); diff != "" {
+		t.Fatalf("Heads (-want,+got):\n%s", diff)
 	}
 	checkMetrics("one Variant inflight", map[string]float64{"active/c": 1})
 	m.DeleteWorkload(log, workload.NewReference("ns", "parent-0"))
@@ -597,8 +598,8 @@ func TestPendingWorkloadsMetricsParentWithOnlyInflightVariants(t *testing.T) {
 	f.checkMetrics("one Variant pending", map[string]float64{"active/c": 1})
 
 	// The scheduler checks out the last Variant, so the LocalQueue no longer holds it, while it still counts as pending.
-	if heads := f.m.Heads(f.ctx); len(heads) != 1 || heads[0].Obj.Name != "parent-0" {
-		t.Fatalf("Expected parent-0 as the only head, got %v", heads)
+	if diff := cmp.Diff([]string{"parent-0"}, headNames(f.m.Heads(f.ctx))); diff != "" {
+		t.Fatalf("Heads (-want,+got):\n%s", diff)
 	}
 	f.checkMetrics("the Variant inflight", map[string]float64{"active/c": 1})
 
@@ -850,6 +851,161 @@ func BenchmarkPendingBreakdown(b *testing.B) {
 					}
 				})
 			})
+		}
+	}
+}
+
+// headNames returns the names of the heads.
+func headNames(heads []Head) []string {
+	names := make([]string, 0, len(heads))
+	for _, head := range heads {
+		names = append(names, head.Obj.Name)
+	}
+	return names
+}
+
+// pendingSeries returns the pending workload series of gauge that match filter, keyed by status and team label.
+func pendingSeries(gauge prometheus.Collector, filter map[string]string) map[string]float64 {
+	got := make(map[string]float64)
+	for _, point := range testingmetrics.CollectFilteredGaugeVec(gauge, filter) {
+		got[point.Labels["status"]+"/"+point.Labels["custom_team"]] = point.Value
+	}
+	return got
+}
+
+// Without its ClusterQueue, a LocalQueue counts a Parent under the label values of the Parent Workload, and follows their changes and removal.
+func TestPendingWorkloadsMetricsParentLabelsWithoutClusterQueue(t *testing.T) {
+	f := newParentLabelsMetricsTest(t)
+	now := time.Now()
+	lqFilter := map[string]string{"name": f.lq.Name, "namespace": f.lq.Namespace}
+	checkLocalQueueMetrics := func(phase string, want map[string]float64) {
+		t.Helper()
+		if diff := cmp.Diff(want, pendingSeries(metrics.LocalQueuePendingWorkloads, lqFilter)); diff != "" {
+			t.Errorf("[%s] LocalQueue pending workload series (-want,+got):\n%s", phase, diff)
+		}
+	}
+
+	f.m.UpdateConcurrentAdmissionParentLabels(f.makeParent("lq", "c"))
+	f.addOrUpdate(f.makeVariant("parent-0", "a", now))
+	f.addOrUpdate(f.makeVariant("parent-1", "b", now.Add(time.Second)))
+	f.m.DeleteClusterQueue(f.log, f.cq)
+	checkLocalQueueMetrics("ClusterQueue deleted", map[string]float64{"inadmissible/c": 1})
+
+	f.m.UpdateConcurrentAdmissionParentLabels(f.makeParent("lq", "b"))
+	checkLocalQueueMetrics("Parent label changed", map[string]float64{"inadmissible/b": 1})
+
+	// Without the Parent Workload, the Parent counts under the smallest label set of its Variants.
+	f.m.DeleteAndForgetWorkload(f.log, workload.NewReference("ns", "parent"))
+	checkLocalQueueMetrics("Parent deleted", map[string]float64{"inadmissible/a": 1})
+}
+
+// The Parent label updates and deletions that change nothing neither record label values nor report the pending workloads.
+func TestUpdateConcurrentAdmissionParentLabelsSkipsUnchangedState(t *testing.T) {
+	parentKey := workload.NewReference("ns", "parent")
+	cases := map[string]struct {
+		// labels replace the Workload custom label "team" when given.
+		labels []config.ControllerMetricsCustomLabel
+		// setup runs after the Parent "parent" with label "c" got a pending Variant with label "a" in "lq".
+		setup func(f *parentLabelsMetricsTest)
+		act   func(f *parentLabelsMetricsTest)
+		// wantParents are the Parents with recorded label values after act.
+		wantParents []workload.Reference
+	}{
+		"ConcurrentAdmission disabled": {
+			setup: func(f *parentLabelsMetricsTest) {
+				features.SetFeatureGateDuringTest(f.t, features.ConcurrentAdmission, false)
+			},
+			act: func(f *parentLabelsMetricsTest) {
+				f.m.UpdateConcurrentAdmissionParentLabels(f.makeParent("lq", "b"))
+			},
+		},
+		"not a Parent": {
+			act: func(f *parentLabelsMetricsTest) {
+				f.m.UpdateConcurrentAdmissionParentLabels(f.makeVariant("parent-0", "b", time.Now()))
+			},
+		},
+		"no Workload custom labels": {
+			labels: []config.ControllerMetricsCustomLabel{
+				utiltestingapi.MakeCustomLabel("team").SourceLabelKey("team").SourceKind(config.SourceKindLocalQueue).Obj(),
+			},
+			act: func(f *parentLabelsMetricsTest) {
+				f.m.UpdateConcurrentAdmissionParentLabels(f.makeParent("lq", "b"))
+			},
+		},
+		"unchanged labels": {
+			setup: func(f *parentLabelsMetricsTest) {
+				f.m.UpdateConcurrentAdmissionParentLabels(f.makeParent("lq", "c"))
+			},
+			act: func(f *parentLabelsMetricsTest) {
+				f.m.UpdateConcurrentAdmissionParentLabels(f.makeParent("lq", "c"))
+			},
+			wantParents: []workload.Reference{parentKey},
+		},
+		"unknown Parent deleted": {
+			act: func(f *parentLabelsMetricsTest) {
+				f.m.DeleteAndForgetWorkload(f.log, parentKey)
+			},
+		},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			f := newParentLabelsMetricsTest(t, tc.labels...)
+			if tc.setup != nil {
+				tc.setup(f)
+			}
+			f.addOrUpdate(f.makeVariant("parent-0", "a", time.Now()))
+			// Clear the series, so that any report while acting shows up again.
+			metrics.PendingWorkloads.DeletePartialMatch(prometheus.Labels{"cluster_queue": f.cq.Name})
+			metrics.ClearLocalQueuePendingWorkloadsSeries(metrics.LocalQueueReference{Name: kueue.LocalQueueName(f.lq.Name), Namespace: f.lq.Namespace})
+
+			tc.act(f)
+
+			for gaugeName, series := range map[string]map[string]float64{
+				"ClusterQueue": pendingSeries(metrics.PendingWorkloads, map[string]string{"cluster_queue": f.cq.Name}),
+				"LocalQueue":   pendingSeries(metrics.LocalQueuePendingWorkloads, map[string]string{"name": f.lq.Name, "namespace": f.lq.Namespace}),
+			} {
+				if diff := cmp.Diff(map[string]float64{}, series); diff != "" {
+					t.Errorf("%s pending workloads reported (-want,+got):\n%s", gaugeName, diff)
+				}
+			}
+			gotParents := slices.Sorted(maps.Keys(f.m.parentLabels.byParent))
+			if diff := cmp.Diff(tc.wantParents, gotParents, cmpopts.EquateEmpty()); diff != "" {
+				t.Errorf("Parents with recorded labels (-want,+got):\n%s", diff)
+			}
+		})
+	}
+}
+
+// A label change of a Parent reports only the queues that count a pending Variant of it.
+func TestUpdateConcurrentAdmissionParentLabelsSkipsOtherQueues(t *testing.T) {
+	f := newParentLabelsMetricsTest(t)
+	otherCQ := utiltestingapi.MakeClusterQueue("other-cq").Obj()
+	otherLQ := utiltestingapi.MakeLocalQueue("other-lq", "ns").ClusterQueue(otherCQ.Name).Obj()
+	if err := f.m.AddClusterQueue(f.ctx, otherCQ); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.m.AddLocalQueue(f.ctx, otherLQ); err != nil {
+		t.Fatal(err)
+	}
+	f.m.UpdateConcurrentAdmissionParentLabels(f.makeParent("lq", "c"))
+	f.addOrUpdate(f.makeVariant("parent-0", "a", time.Now()))
+	other := f.makeVariant("other-0", "a", time.Now())
+	other.Spec.QueueName = kueue.LocalQueueName(otherLQ.Name)
+	other.OwnerReferences[0].Name = "other"
+	other.OwnerReferences[0].UID = "other-uid"
+	f.addOrUpdate(other)
+	// Clear the series of the other queues, so that any report of them shows up again.
+	metrics.PendingWorkloads.DeletePartialMatch(prometheus.Labels{"cluster_queue": otherCQ.Name})
+	metrics.ClearLocalQueuePendingWorkloadsSeries(metrics.LocalQueueReference{Name: kueue.LocalQueueName(otherLQ.Name), Namespace: otherLQ.Namespace})
+
+	f.m.UpdateConcurrentAdmissionParentLabels(f.makeParent("lq", "b"))
+	f.checkMetrics("Parent label changed", map[string]float64{"active/b": 1})
+	for gaugeName, series := range map[string]map[string]float64{
+		"ClusterQueue": pendingSeries(metrics.PendingWorkloads, map[string]string{"cluster_queue": otherCQ.Name}),
+		"LocalQueue":   pendingSeries(metrics.LocalQueuePendingWorkloads, map[string]string{"name": otherLQ.Name, "namespace": otherLQ.Namespace}),
+	} {
+		if diff := cmp.Diff(map[string]float64{}, series); diff != "" {
+			t.Errorf("Other %s pending workloads reported (-want,+got):\n%s", gaugeName, diff)
 		}
 	}
 }
