@@ -17,11 +17,15 @@ limitations under the License.
 package scheduler
 
 import (
+	"context"
+	"time"
+
 	"github.com/onsi/ginkgo/v2"
 	"github.com/onsi/gomega"
 	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	testingclock "k8s.io/utils/clock/testing"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	kueue "sigs.k8s.io/kueue/apis/kueue/v1beta2"
@@ -271,4 +275,75 @@ var _ = ginkgo.Describe("Replacement admitted after the deactivation of the slic
 		gomega.Expect(workload.IsActive(gotReplacement)).To(gomega.BeTrue())
 		gomega.Expect(gotReplacement.Status.Conditions).To(utiltesting.HaveConditionStatusTrue(kueue.WorkloadQuotaReserved))
 	})
+
+	// The job reconciler confirms that the slice is deactivated, and then a user reactivates it, before the replacement is deactivated.
+	// The finish of the slice fails with Conflict, and the retry reads the slice as active, so the handover stops.
+	// The slice stays the job's workload, and the replacement deactivated for the handover is deleted, with its finalizer kept.
+	// The job reconciler then removes that finalizer as for any deleted workload, which releases the quota and the name of the replacement.
+	// The spec runs both writes against the API server in that order: the reactivation is made right after the confirmation returns.
+	ginkgo.It("keeps the slice that a user reactivates while the job reconciler hands it over", func() {
+		finishErr := admitAfterDeactivation(func() {
+			behavioral.DeactivateWorkload(ctx, k8sClient, client.ObjectKeyFromObject(slice))
+		})
+		gomega.Expect(finishErr).To(gomega.Satisfy(apierrors.IsConflict))
+		// The workload controller evicts the deactivated slice; the step starts after that, so the eviction does not land inside the handover.
+		gomega.Eventually(func(g gomega.Gomega) {
+			wl := &kueue.Workload{}
+			g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(slice), wl)).To(gomega.Succeed())
+			g.Expect(wl.Status.Conditions).To(utiltesting.HaveConditionStatusTrueAndReason(kueue.WorkloadEvicted, kueue.WorkloadDeactivated))
+		}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
+
+		ginkgo.By("running the job reconciler step, with the slice reactivated right after its deactivation is confirmed")
+		stepClient := &reactivateAfterConfirmationClient{jobReconcilerClient: &jobReconcilerClient{Client: k8sClient}, slice: client.ObjectKeyFromObject(slice)}
+		slices := &workloadslicing.Manager{Client: stepClient, Clock: testingclock.NewFakeClock(time.Now())}
+		gomega.Eventually(func() error {
+			_, _, err := slices.EnsureWorkloadSlices(ctx, replacement.Spec.PodSets, job, batchv1.SchemeGroupVersion.WithKind("Job"))
+			return err
+		}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
+		gomega.Expect(stepClient.reactivated).To(gomega.BeTrue())
+
+		gotSlice := &kueue.Workload{}
+		gomega.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(slice), gotSlice)).To(gomega.Succeed())
+		gomega.Expect(workload.IsActive(gotSlice)).To(gomega.BeTrue())
+		gomega.Expect(gotSlice.Status.Conditions).NotTo(utiltesting.HaveConditionStatusTrue(kueue.WorkloadFinished), "the reactivated slice was finished")
+		gotReplacement := &kueue.Workload{}
+		gomega.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(replacement), gotReplacement)).To(gomega.Succeed())
+		gomega.Expect(workload.IsActive(gotReplacement)).To(gomega.BeFalse())
+		gomega.Expect(gotReplacement.DeletionTimestamp).NotTo(gomega.BeNil(), "the cancelled replacement is not being deleted")
+
+		ginkgo.By("removing the finalizer of the cancelled replacement, as the job reconciler does for a deleted workload")
+		gomega.Eventually(func(g gomega.Gomega) {
+			g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(replacement), gotReplacement)).To(gomega.Succeed())
+			g.Expect(workload.RemoveFinalizer(ctx, k8sClient, gotReplacement)).To(gomega.Succeed())
+		}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
+		behavioral.ExpectObjectToBeDeleted(ctx, k8sClient, replacement, false)
+
+		ginkgo.By("the reactivated slice is admitted again once its quota is released")
+		behavioral.FinishEvictionForWorkloads(ctx, k8sClient, slice)
+		behavioral.ExpectWorkloadsToHaveQuotaReservation(ctx, k8sClient, clusterQueue.Name, slice)
+	})
 })
+
+// reactivateAfterConfirmationClient reactivates a slice right after the first successful patch of it, which is the job reconciler's confirmation of its deactivation.
+type reactivateAfterConfirmationClient struct {
+	*jobReconcilerClient
+	slice       client.ObjectKey
+	reactivated bool
+}
+
+func (c *reactivateAfterConfirmationClient) Patch(ctx context.Context, obj client.Object, patch client.Patch, opts ...client.PatchOption) error {
+	if err := c.jobReconcilerClient.Patch(ctx, obj, patch, opts...); err != nil {
+		return err
+	}
+	if c.reactivated || client.ObjectKeyFromObject(obj) != c.slice {
+		return nil
+	}
+	c.reactivated = true
+	wl := &kueue.Workload{}
+	gomega.Eventually(func(g gomega.Gomega) {
+		g.Expect(k8sClient.Get(ctx, c.slice, wl)).To(gomega.Succeed())
+		wl.Spec.Active = new(true)
+		g.Expect(k8sClient.Update(ctx, wl)).To(gomega.Succeed())
+	}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
+	return nil
+}
