@@ -663,12 +663,17 @@ func TestCheckerCountsAcrossSnapshots(t *testing.T) {
 				if err != nil {
 					t.Fatalf("Snapshot %d: FindFeasibleNodes returned error: %v", i, err)
 				}
-				var got simulator.DevicePodLimit
-				if len(feasible) > 0 {
-					got = feasible[0].(*testCandidate).devicePodLimit
+				if step.want == 0 {
+					if len(feasible) != 0 {
+						t.Errorf("Snapshot %d: got %d feasible nodes, want none", i, len(feasible))
+					}
+					continue
+				}
+				if len(feasible) != 1 {
+					t.Fatalf("Snapshot %d: got %d feasible nodes, want 1", i, len(feasible))
 				}
 				want := simulator.DevicePodLimit{Pods: step.want, PodsWithLeader: step.want}
-				if diff := cmp.Diff(want, got); diff != "" {
+				if diff := cmp.Diff(want, feasible[0].(*testCandidate).devicePodLimit); diff != "" {
 					t.Errorf("Snapshot %d: unexpected Pod limit (-want,+got):\n%s", i, diff)
 				}
 			}
