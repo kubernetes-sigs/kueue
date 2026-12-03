@@ -64,6 +64,7 @@ func (r *Recorder) Helper() {
 func (r *Recorder) Errorf(format string, args ...any) {
 	r.Messages = append(r.Messages, fmt.Sprintf(format, args...))
 	if r.TestReporter != nil {
+		r.TestReporter.Helper()
 		r.TestReporter.Errorf(format, args...)
 	}
 }
@@ -85,25 +86,39 @@ func (r *Recorder) Contains(sub string) bool {
 // reported via t.Errorf.
 func WrapForTest(t TestReporter, impl simulator.SchedulerSimulator) (simulator.SchedulerSimulator, *Recorder) {
 	recorder := NewRecorder(t)
-	return &contractEnforcer{t: recorder, impl: impl}, recorder
+	tb := t
+	if tb == nil {
+		tb = noopReporter{}
+	}
+	return &contractEnforcer{t: recorder, tb: tb, impl: impl}, recorder
 }
 
 type contractEnforcer struct {
-	t    TestReporter
+	t TestReporter
+	// tb is the caller's reporter. Methods call tb.Helper() directly, because
+	// Helper marks only its direct caller; going through Recorder would mark
+	// Recorder.Helper instead and report violations at the wrong line.
+	tb   TestReporter
 	impl simulator.SchedulerSimulator
 }
 
+type noopReporter struct{}
+
+func (noopReporter) Helper()               {}
+func (noopReporter) Errorf(string, ...any) {}
+
 var _ simulator.SchedulerSimulator = (*contractEnforcer)(nil)
 
-// Simulate must execute the provided function.
+// Simulate must execute the provided function when it succeeds. An
+// implementation may fail before running fn, for example on a nested call.
 func (c *contractEnforcer) Simulate(ctx context.Context, fn func()) error {
-	c.t.Helper()
+	c.tb.Helper()
 	called := false
 	err := c.impl.Simulate(ctx, func() {
 		called = true
 		fn()
 	})
-	if !called {
+	if err == nil && !called {
 		c.t.Errorf("Simulate: implementation did not execute the provided function")
 	}
 	return err
@@ -116,7 +131,7 @@ func (c *contractEnforcer) FindFeasibleNodes(
 	requirements *simulator.PodRequirements,
 	stats *simulator.NodeExclusionStats,
 ) ([]simulator.MatchedCandidate, error) {
-	c.t.Helper()
+	c.tb.Helper()
 
 	// Record IDs lazily as the implementation consumes candidates, so we never
 	// buffer or over-consume the sequence (it may be large or unbounded).
@@ -143,7 +158,7 @@ func (c *contractEnforcer) FindFeasibleNodes(
 
 // PreemptWorkload must return a non-nil revert function when it succeeds.
 func (c *contractEnforcer) PreemptWorkload(ctx context.Context, wlKey workload.Reference) (func() error, error) {
-	c.t.Helper()
+	c.tb.Helper()
 	revert, err := c.impl.PreemptWorkload(ctx, wlKey)
 	if err == nil && revert == nil {
 		c.t.Errorf("PreemptWorkload(%v): returned nil revert function without an error", wlKey)
@@ -151,10 +166,15 @@ func (c *contractEnforcer) PreemptWorkload(ctx context.Context, wlKey workload.R
 	return revert, err
 }
 
+// PreemptPods may return a nil revert function, meaning nothing changed.
+func (c *contractEnforcer) PreemptPods(ctx context.Context, pods []simulator.PodRef) (func() error, error) {
+	return c.impl.PreemptPods(ctx, pods)
+}
+
 // ScheduleWorkload must either fail completely (error + empty placements) or
 // return a placement for exactly the input pods, each internally consistent.
 func (c *contractEnforcer) ScheduleWorkload(ctx context.Context, workloadPods []*corev1.Pod, opts ...simulator.ScheduleOption) simulator.SchedulingResult {
-	c.t.Helper()
+	c.tb.Helper()
 	result := c.impl.ScheduleWorkload(ctx, workloadPods, opts...)
 
 	if result.Error != nil {
@@ -175,7 +195,7 @@ func (c *contractEnforcer) ScheduleWorkload(ctx context.Context, workloadPods []
 		if !inputKeys.Has(key) {
 			c.t.Errorf("ScheduleWorkload: placement for pod %v not present in inputs", key)
 		}
-		checkPlacement(c.t, key, placement)
+		c.checkPlacement(key, placement)
 	}
 	return result
 }
@@ -198,15 +218,15 @@ func (c *contractEnforcer) RemoveCompositePodGroup(ctx context.Context, cpg *sch
 
 // checkPlacement enforces: success (Node set) excludes Error/Reasons, and a
 // non-success placement has an empty Node.
-func checkPlacement(t TestReporter, key client.ObjectKey, placement *simulator.PodPlacement) {
-	t.Helper()
+func (c *contractEnforcer) checkPlacement(key client.ObjectKey, placement *simulator.PodPlacement) {
+	c.tb.Helper()
 	if placement == nil {
-		t.Errorf("ScheduleWorkload: nil placement for pod %v", key)
+		c.t.Errorf("ScheduleWorkload: nil placement for pod %v", key)
 		return
 	}
 	success := placement.Node != "" && placement.Error == nil && len(placement.Reasons) == 0
 	if !success && placement.Node != "" {
-		t.Errorf("ScheduleWorkload: pod %v has node %q but is not a clean success (err=%v, reasons=%v)",
+		c.t.Errorf("ScheduleWorkload: pod %v has node %q but is not a clean success (err=%v, reasons=%v)",
 			key, placement.Node, placement.Error, placement.Reasons)
 	}
 }

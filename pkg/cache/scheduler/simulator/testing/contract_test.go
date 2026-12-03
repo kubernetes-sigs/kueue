@@ -34,13 +34,6 @@ import (
 	"sigs.k8s.io/kueue/pkg/workload"
 )
 
-type recorder = Recorder
-
-func wrapForTest(t TestReporter, impl simulator.SchedulerSimulator) simulator.SchedulerSimulator {
-	sim, _ := WrapForTest(t, impl)
-	return sim
-}
-
 // fakeCandidate implements simulator.MatchedCandidate.
 type fakeCandidate struct {
 	id    utiltas.TopologyDomainID
@@ -48,14 +41,16 @@ type fakeCandidate struct {
 	score int64
 }
 
-func (f *fakeCandidate) GetID() utiltas.TopologyDomainID { return f.id }
-func (f *fakeCandidate) GetNode() *corev1.Node           { return f.node }
-func (f *fakeCandidate) GetAffinityScore() int64         { return f.score }
-func (f *fakeCandidate) SetAffinityScore(s int64)        { f.score = s }
+func (f *fakeCandidate) GetID() utiltas.TopologyDomainID            { return f.id }
+func (f *fakeCandidate) GetNode() *corev1.Node                      { return f.node }
+func (f *fakeCandidate) GetAffinityScore() int64                    { return f.score }
+func (f *fakeCandidate) SetAffinityScore(s int64)                   { f.score = s }
+func (f *fakeCandidate) SetDevicePodLimit(simulator.DevicePodLimit) {}
 
 // fakeSimulator is a programmable implementation used to exercise the checker.
 type fakeSimulator struct {
 	simulateSkipFn bool
+	simulateErr    error
 	findResult     []simulator.MatchedCandidate
 	findErr        error
 	preemptRevert  func() error
@@ -67,7 +62,7 @@ func (f *fakeSimulator) Simulate(_ context.Context, fn func()) error {
 	if !f.simulateSkipFn {
 		fn()
 	}
-	return nil
+	return f.simulateErr
 }
 
 func (f *fakeSimulator) FindFeasibleNodes(
@@ -84,6 +79,10 @@ func (f *fakeSimulator) FindFeasibleNodes(
 
 func (f *fakeSimulator) PreemptWorkload(context.Context, workload.Reference) (func() error, error) {
 	return f.preemptRevert, f.preemptErr
+}
+
+func (f *fakeSimulator) PreemptPods(context.Context, []simulator.PodRef) (func() error, error) {
+	return nil, nil
 }
 
 func (f *fakeSimulator) ScheduleWorkload(context.Context, []*corev1.Pod, ...simulator.ScheduleOption) simulator.SchedulingResult {
@@ -124,13 +123,34 @@ func key(ns, name string) client.ObjectKey {
 	return client.ObjectKey{Namespace: ns, Name: name}
 }
 
+// countingReporter counts Helper calls so tests can check that violations
+// are attributed to the caller's line rather than to the harness.
+type countingReporter struct {
+	helperCalls int
+	errors      int
+}
+
+func (c *countingReporter) Helper()               { c.helperCalls++ }
+func (c *countingReporter) Errorf(string, ...any) { c.errors++ }
+
+func TestViolationMarksHarnessFramesAsHelpers(t *testing.T) {
+	// One Helper call from the enforcer method and one from Recorder.Errorf,
+	// both on the caller's reporter.
+	tb := &countingReporter{}
+	sim, _ := WrapForTest(tb, &fakeSimulator{simulateSkipFn: true})
+	_ = sim.Simulate(t.Context(), func() {})
+	if tb.errors != 1 || tb.helperCalls != 2 {
+		t.Errorf("expected 1 error and 2 Helper calls on the caller's reporter, got errors=%d helperCalls=%d", tb.errors, tb.helperCalls)
+	}
+}
+
 func TestSimulateMustRunFn(t *testing.T) {
 	ctx := t.Context()
 
 	t.Run("fn executed passes", func(t *testing.T) {
-		r := &recorder{}
 		ran := false
-		_ = wrapForTest(r, &fakeSimulator{}).Simulate(ctx, func() { ran = true })
+		sim, r := WrapForTest(nil, &fakeSimulator{})
+		_ = sim.Simulate(ctx, func() { ran = true })
 		if !ran {
 			t.Fatal("inner fn should have run")
 		}
@@ -140,10 +160,18 @@ func TestSimulateMustRunFn(t *testing.T) {
 	})
 
 	t.Run("fn skipped flags", func(t *testing.T) {
-		r := &recorder{}
-		_ = wrapForTest(r, &fakeSimulator{simulateSkipFn: true}).Simulate(ctx, func() {})
+		sim, r := WrapForTest(nil, &fakeSimulator{simulateSkipFn: true})
+		_ = sim.Simulate(ctx, func() {})
 		if r.Count() != 1 || !r.Contains("did not execute the provided function") {
 			t.Errorf("expected a single fn-not-executed violation, got %v", r.Messages)
+		}
+	})
+
+	t.Run("fn skipped with error passes", func(t *testing.T) {
+		sim, r := WrapForTest(nil, &fakeSimulator{simulateSkipFn: true, simulateErr: errors.New("a transaction is already in progress")})
+		_ = sim.Simulate(ctx, func() {})
+		if r.Count() != 0 {
+			t.Errorf("expected no failures, got %v", r.Messages)
 		}
 	})
 }
@@ -174,9 +202,8 @@ func TestFindFeasibleNodesSubset(t *testing.T) {
 
 	for name, tc := range tests {
 		t.Run(name, func(t *testing.T) {
-			r := &recorder{}
-			impl := &fakeSimulator{findResult: tc.result, findErr: tc.err}
-			_, _ = wrapForTest(r, impl).FindFeasibleNodes(ctx, candidatesSeq(in), &simulator.PodRequirements{}, &simulator.NodeExclusionStats{})
+			sim, r := WrapForTest(nil, &fakeSimulator{findResult: tc.result, findErr: tc.err})
+			_, _ = sim.FindFeasibleNodes(ctx, candidatesSeq(in), &simulator.PodRequirements{}, &simulator.NodeExclusionStats{})
 			if r.Count() != tc.count {
 				t.Errorf("expected %d failures, got %v", tc.count, r.Messages)
 			}
@@ -191,21 +218,30 @@ func TestPreemptWorkloadRevert(t *testing.T) {
 	ctx := t.Context()
 
 	t.Run("nil revert without error flags", func(t *testing.T) {
-		r := &recorder{}
-		_, _ = wrapForTest(r, &fakeSimulator{}).PreemptWorkload(ctx, workload.NewReference("ns", "wl"))
+		sim, r := WrapForTest(nil, &fakeSimulator{})
+		_, _ = sim.PreemptWorkload(ctx, workload.NewReference("ns", "wl"))
 		if r.Count() != 1 || !r.Contains("nil revert function without an error") {
 			t.Errorf("expected a single nil-revert violation, got %v", r.Messages)
 		}
 	})
 
 	t.Run("nil revert with error passes", func(t *testing.T) {
-		r := &recorder{}
-		impl := &fakeSimulator{preemptErr: errors.New("boom")}
-		_, _ = wrapForTest(r, impl).PreemptWorkload(ctx, workload.NewReference("ns", "wl"))
+		sim, r := WrapForTest(nil, &fakeSimulator{preemptErr: errors.New("boom")})
+		_, _ = sim.PreemptWorkload(ctx, workload.NewReference("ns", "wl"))
 		if r.Count() != 0 {
 			t.Errorf("expected no failures, got %d", r.Count())
 		}
 	})
+}
+
+func TestPreemptPodsNilRevertAllowed(t *testing.T) {
+	sim, r := WrapForTest(nil, &fakeSimulator{})
+	if _, err := sim.PreemptPods(t.Context(), nil); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if r.Count() != 0 {
+		t.Errorf("expected no failures, got %v", r.Messages)
+	}
 }
 
 func TestScheduleWorkloadContract(t *testing.T) {
@@ -261,9 +297,8 @@ func TestScheduleWorkloadContract(t *testing.T) {
 
 	for name, tc := range tests {
 		t.Run(name, func(t *testing.T) {
-			r := &recorder{}
-			impl := &fakeSimulator{scheduleResult: tc.result}
-			_ = wrapForTest(r, impl).ScheduleWorkload(ctx, tc.pods)
+			sim, r := WrapForTest(nil, &fakeSimulator{scheduleResult: tc.result})
+			_ = sim.ScheduleWorkload(ctx, tc.pods)
 			if r.Count() != tc.failures {
 				t.Errorf("expected %d failures, got %v", tc.failures, r.Messages)
 			}
