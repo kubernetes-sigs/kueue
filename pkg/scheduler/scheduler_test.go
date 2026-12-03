@@ -11267,6 +11267,7 @@ func TestRequeueAndUpdate(t *testing.T) {
 
 	cases := map[string]struct {
 		wl                *kueue.Workload
+		priorEntry        *entry
 		e                 entry
 		wantWorkloads     map[kueue.ClusterQueueReference][]workload.Reference
 		wantInadmissible  map[kueue.ClusterQueueReference][]workload.Reference
@@ -11380,6 +11381,77 @@ func TestRequeueAndUpdate(t *testing.T) {
 			},
 			wantStatusUpdates: 1,
 		},
+		"skipped for cycle keeps the previous message": {
+			priorEntry: &entry{
+				inadmissibleMsg:     "insufficient unused quota",
+				quotaReservedReason: kueue.WorkloadQuotaReservedReasonWaitingForQuota,
+			},
+			e: entry{
+				status:              skipped,
+				inadmissibleMsg:     "Workload no longer fits after processing another workload",
+				quotaReservedReason: kueue.WorkloadQuotaReservedReasonWaitingForQuota,
+				skippedForCycle:     true,
+			},
+			wantStatus: kueue.WorkloadStatus{
+				Conditions: []metav1.Condition{
+					{
+						Type:    kueue.WorkloadQuotaReserved,
+						Status:  metav1.ConditionFalse,
+						Reason:  kueue.WorkloadQuotaReservedReasonWaitingForQuota,
+						Message: "insufficient unused quota",
+					},
+					{
+						Type:    kueue.WorkloadAdmitted,
+						Status:  metav1.ConditionFalse,
+						Reason:  kueue.WorkloadAdmittedReasonNoReservation,
+						Message: "The workload has no reservation",
+					},
+				},
+				ResourceRequests: []kueue.PodSetRequest{{Name: kueue.DefaultPodSetName}},
+			},
+			wantWorkloads: map[kueue.ClusterQueueReference][]workload.Reference{
+				"cq": {workload.Key(w1)},
+			},
+			wantStatusUpdates: 1,
+		},
+		"skipped for cycle writes its message when the reason differs": {
+			wl: utiltestingapi.MakeWorkload("w1", "ns1").
+				Queue(kueue.LocalQueueName(q1.Name)).
+				Condition(metav1.Condition{
+					Type:    kueue.WorkloadQuotaReserved,
+					Status:  metav1.ConditionFalse,
+					Reason:  kueue.WorkloadQuotaReservedReasonWaitingForPreemptedWorkloads,
+					Message: "Workload will fit after earlier preemptions complete",
+				}).
+				Obj(),
+			e: entry{
+				status:              skipped,
+				inadmissibleMsg:     "Workload no longer fits after processing another workload",
+				quotaReservedReason: kueue.WorkloadQuotaReservedReasonWaitingForQuota,
+				skippedForCycle:     true,
+			},
+			wantStatus: kueue.WorkloadStatus{
+				Conditions: []metav1.Condition{
+					{
+						Type:    kueue.WorkloadQuotaReserved,
+						Status:  metav1.ConditionFalse,
+						Reason:  kueue.WorkloadQuotaReservedReasonWaitingForQuota,
+						Message: "Workload no longer fits after processing another workload",
+					},
+					{
+						Type:    kueue.WorkloadAdmitted,
+						Status:  metav1.ConditionFalse,
+						Reason:  kueue.WorkloadAdmittedReasonNoReservation,
+						Message: "The workload has no reservation",
+					},
+				},
+				ResourceRequests: []kueue.PodSetRequest{{Name: kueue.DefaultPodSetName}},
+			},
+			wantWorkloads: map[kueue.ClusterQueueReference][]workload.Reference{
+				"cq": {workload.Key(w1)},
+			},
+			wantStatusUpdates: 1,
+		},
 		"preemption gated while BlockedOnPreemptionGates is already set": {
 			wl: utiltestingapi.MakeWorkload("w1", "ns1").
 				Queue(kueue.LocalQueueName(q1.Name)).
@@ -11473,6 +11545,10 @@ func TestRequeueAndUpdate(t *testing.T) {
 				wInfos := qManager.Heads(ctx)
 				if len(wInfos) != 1 {
 					t.Fatalf("Failed getting heads in cluster queue")
+				}
+				if tc.priorEntry != nil {
+					tc.priorEntry.Head = wInfos[0]
+					scheduler.requeueAndUpdate(ctx, *tc.priorEntry)
 				}
 				tc.e.Head = wInfos[0]
 				scheduler.requeueAndUpdate(ctx, tc.e)
@@ -12855,6 +12931,65 @@ func TestRecordWorkloadAdmissionEvents(t *testing.T) {
 			gotMsg := recorder.RecordedEvents[0].Message
 			if gotMsg != tc.wantEventMsg {
 				t.Errorf("event message:\n  got:  %q\n  want: %q", gotMsg, tc.wantEventMsg)
+			}
+		})
+	}
+}
+
+func TestSkipOverlappingOrNoLongerFits(t *testing.T) {
+	_, log := utiltesting.ContextWithLog(t)
+	target := &preemption.Target{
+		WorkloadInfo: workload.NewInfo(log, utiltestingapi.MakeWorkload("target", "ns1").Obj()),
+	}
+
+	cases := map[string]struct {
+		fits               bool
+		preemptedWorkloads preemption.PreemptedWorkloads
+		wantSkipped        bool
+		wantEntry          entry
+	}{
+		"overlapping preemption targets": {
+			fits:               true,
+			preemptedWorkloads: preemption.PreemptedWorkloads{workload.Key(target.WorkloadInfo.Obj): target},
+			wantSkipped:        true,
+			wantEntry: entry{
+				status:              skipped,
+				inadmissibleMsg:     "Workload has overlapping preemption targets with another workload",
+				quotaReservedReason: kueue.WorkloadQuotaReservedReasonWaitingForQuota,
+				skippedForCycle:     true,
+			},
+		},
+		"no longer fits": {
+			preemptedWorkloads: preemption.PreemptedWorkloads{},
+			wantSkipped:        true,
+			wantEntry: entry{
+				status:              skipped,
+				inadmissibleMsg:     "Workload no longer fits after processing another workload",
+				quotaReservedReason: kueue.WorkloadQuotaReservedReasonWaitingForQuota,
+				skippedForCycle:     true,
+			},
+		},
+		"fits": {
+			fits:               true,
+			preemptedWorkloads: preemption.PreemptedWorkloads{},
+		},
+	}
+
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			e := entry{preemptionTargets: []*preemption.Target{target}}
+			gotSkipped := skipOverlappingOrNoLongerFits(&e, tc.fits, flavorassigner.Fit, "cq", tc.preemptedWorkloads, map[kueue.ClusterQueueReference]int{})
+			if gotSkipped != tc.wantSkipped {
+				t.Errorf("skipOverlappingOrNoLongerFits() = %t, want %t", gotSkipped, tc.wantSkipped)
+			}
+			got := entry{
+				status:              e.status,
+				inadmissibleMsg:     e.inadmissibleMsg,
+				quotaReservedReason: e.quotaReservedReason,
+				skippedForCycle:     e.skippedForCycle,
+			}
+			if diff := cmp.Diff(tc.wantEntry, got, cmp.AllowUnexported(entry{}), cmpopts.IgnoreFields(entry{}, "Head", "assignment")); diff != "" {
+				t.Errorf("Unexpected entry (-want,+got):\n%s", diff)
 			}
 		})
 	}
