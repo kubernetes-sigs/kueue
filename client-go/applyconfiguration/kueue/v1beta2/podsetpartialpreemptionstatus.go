@@ -38,7 +38,6 @@ type PodSetPartialPreemptionStatusApplyConfiguration struct {
 	// partialPreemption.minRetainedCount and at most the assignment's count.
 	// Kueue may lower it for another partial preemption, but never raises it
 	// within the same admission.
-	//
 	RetainedCount *int32 `json:"retainedCount,omitempty"`
 }
 

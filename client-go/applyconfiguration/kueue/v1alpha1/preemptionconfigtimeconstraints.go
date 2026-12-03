@@ -32,14 +32,12 @@ type PreemptionConfigTimeConstraintsApplyConfiguration struct {
 	// elapsed duration of the current admission, if currently admitted).
 	// Workloads not matching these requirements will not be considered as preemption candidates.
 	// If not specified, no execution requirements are enforced.
-	//
 	Execution *PreemptionConfigDurationConstraintApplyConfiguration `json:"execution,omitempty"`
 	// sinceCreation defines the requirements for candidates based on workload age since creation.
 	// A workload's time since creation is the elapsed duration measured from metadata.creationTimestamp
 	// until the time of preemption evaluation.
 	// Workloads not matching these requirements will not be considered as preemption candidates.
 	// If not specified, no since creation requirements are enforced.
-	//
 	SinceCreation *PreemptionConfigDurationConstraintApplyConfiguration `json:"sinceCreation,omitempty"`
 }
 
