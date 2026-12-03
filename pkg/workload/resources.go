@@ -20,11 +20,14 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	apiresource "k8s.io/apimachinery/pkg/api/resource"
 	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/apimachinery/pkg/util/sets"
 	"k8s.io/apimachinery/pkg/util/validation/field"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
@@ -170,4 +173,30 @@ func ValidateAdmissibility(
 	}
 
 	return nil
+}
+
+// EffectiveRequestsChanges returns the resources whose effective request per
+// pod differs between the two PodSpecs, with the adjustments in `in`, as
+// "<resource>: <old> -> <new>", sorted by resource name. A missing request is 0.
+func EffectiveRequestsChanges(newPodSpec, oldPodSpec *corev1.PodSpec, in AdjustmentInputs) []string {
+	oldRequests, newRequests := effectiveRequests(oldPodSpec, in), effectiveRequests(newPodSpec, in)
+	var changes []string
+	for _, resName := range sets.List(sets.KeySet(oldRequests).Union(sets.KeySet(newRequests))) {
+		oldQuantity, newQuantity := oldRequests[resName], newRequests[resName]
+		if oldQuantity.Cmp(newQuantity) != 0 {
+			changes = append(changes, fmt.Sprintf("%s: %s -> %s", resName, oldQuantity.String(), newQuantity.String()))
+		}
+	}
+	return changes
+}
+
+// effectiveRequests returns the effective requests of the pods without the zero
+// requests, which use no quota, so that adding one, for example `memory: 0`, is
+// not a change.
+func effectiveRequests(podSpec *corev1.PodSpec, in AdjustmentInputs) corev1.ResourceList {
+	requests := resources.PodRequests(new(EffectivePodSpec(podSpec, in)))
+	maps.DeleteFunc(requests, func(_ corev1.ResourceName, q apiresource.Quantity) bool {
+		return q.IsZero()
+	})
+	return requests
 }
