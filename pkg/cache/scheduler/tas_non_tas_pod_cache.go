@@ -372,12 +372,9 @@ func (n *nonTasUsageCache) unreservedTASUsageAndPods(reserved map[workload.Refer
 			maps.Copy(releasingPods, entry.pods)
 			continue
 		}
-		ref := key.ref
-		releasingOwners[ref] = append(releasingOwners[ref], entry.owners)
+		releasingOwners[key.ref] = append(releasingOwners[key.ref], entry.owners)
 		for _, alias := range entry.aliases {
-			if alias != ref {
-				releasingOwners[alias] = append(releasingOwners[alias], entry.owners)
-			}
+			releasingOwners[alias] = append(releasingOwners[alias], entry.owners)
 		}
 	}
 	addPod := func(pod tasPodUsageValue) {
@@ -401,9 +398,7 @@ func (n *nonTasUsageCache) unreservedTASUsageAndPods(reserved map[workload.Refer
 		owners := newTASReservationOwnerIndex(info.Obj)
 		ownersByRef[ref] = append(ownersByRef[ref], owners)
 		for _, alias := range workload.Aliases(info.Obj) {
-			if alias != ref {
-				ownersByRef[alias] = append(ownersByRef[alias], owners)
-			}
+			ownersByRef[alias] = append(ownersByRef[alias], owners)
 		}
 	}
 	for ref, nodeUsages := range n.tasNodeUsage {
