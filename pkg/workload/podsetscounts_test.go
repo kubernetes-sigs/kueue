@@ -312,12 +312,6 @@ func TestApplyPodSetCounts(t *testing.T) {
 		AdmittedAt(true, now)
 	pendingElasticWorkload := utiltestingapi.MakeWorkload("elastic", "test").
 		Annotation(constants.ElasticJobAnnotation, "true")
-	evictedCondition := metav1.Condition{
-		Type:               kueue.WorkloadEvicted,
-		Status:             metav1.ConditionTrue,
-		Reason:             kueue.WorkloadEvictedByPreemption,
-		LastTransitionTime: metav1.NewTime(now),
-	}
 	deactivatedCondition := metav1.Condition{
 		Type:               kueue.WorkloadEvicted,
 		Status:             metav1.ConditionTrue,
@@ -528,14 +522,14 @@ func TestApplyPodSetCounts(t *testing.T) {
 		"keep minimum of an evicted initial workload on scale-up": {
 			args: args{
 				wl: pendingElasticWorkload.Clone().
-					Conditions(evictedCondition).
+					EvictedAt(now).
 					PodSets(kueue.PodSet{Name: "workers", Count: 1, MinCount: new(int32(1))}).
 					Obj(),
 				counts: PodSetsCounts{"workers": 3},
 			},
 			partialScaleUp: true,
 			want: pendingElasticWorkload.Clone().
-				Conditions(evictedCondition).
+				EvictedAt(now).
 				PodSets(kueue.PodSet{Name: "workers", Count: 3, MinCount: new(int32(1))}).
 				Obj(),
 		},

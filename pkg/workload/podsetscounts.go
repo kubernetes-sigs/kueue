@@ -21,7 +21,6 @@ import (
 	"strings"
 
 	apimeta "k8s.io/apimachinery/pkg/api/meta"
-	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/utils/ptr"
 
 	kueue "sigs.k8s.io/kueue/apis/kueue/v1beta2"
@@ -110,20 +109,22 @@ func ExtractPodSetCountsFromWorkload(wl *kueue.Workload) PodSetsCounts {
 // CanReduceMinCountOnScaleDown reports whether an elastic Workload can lower
 // its PodSet minimums when partial scale-up is enabled: when it is admitted,
 // or when it is a scale-up slice that is not admitted yet. The initial Workload
-// keeps its minimums until it is admitted, so its first admission stays
-// all-or-nothing.
+// is not covered here: while it has never been admitted its minimums follow
+// its count instead (see minCountFollowsCount), so its first admission stays
+// all-or-nothing for the current target.
 func CanReduceMinCountOnScaleDown(wl *kueue.Workload) bool {
 	return features.Enabled(features.ElasticJobsViaWorkloadSlicesWithPartialReplicaScaleUp) &&
 		IsElasticWorkload(wl) &&
 		(IsAdmitted(wl) || wl.Annotations[constants.WorkloadSliceReplacementForAnnotation] != "")
 }
 
-// keepsInitialAdmissionFloor reports whether an elastic Workload is the initial
+// minCountFollowsCount reports whether an elastic Workload is the initial
 // slice of a partial scale-up job that has never been admitted. Its PodSet
-// minimums are the all-or-nothing floor of the first admission, so they follow
-// the target count while the Workload waits. A slice evicted after it held quota
-// keeps its stored minimums as the re-admission baseline.
-func keepsInitialAdmissionFloor(wl *kueue.Workload) bool {
+// minimums are the all-or-nothing floor of the first admission, so
+// ApplyPodSetCounts moves them with the target count while the Workload
+// waits. A slice evicted after it held quota keeps its stored minimums as the
+// re-admission baseline.
+func minCountFollowsCount(wl *kueue.Workload) bool {
 	return features.Enabled(features.ElasticJobsViaWorkloadSlicesWithPartialReplicaScaleUp) &&
 		IsElasticWorkload(wl) &&
 		!HasQuotaReservation(wl) &&
@@ -150,7 +151,7 @@ func evictedAfterQuotaReservation(wl *kueue.Workload) bool {
 	if evicted == nil {
 		return false
 	}
-	if evicted.Status != metav1.ConditionTrue || !strings.HasPrefix(evicted.Reason, kueue.WorkloadDeactivated) {
+	if !IsEvictedByDeactivation(wl) {
 		return true
 	}
 	if wl.Status.SchedulingStats != nil {
@@ -182,17 +183,14 @@ func evictedAfterQuotaReservation(wl *kueue.Workload) bool {
 // and calling it with a nil Workload will result in a panic.
 func ApplyPodSetCounts(wl *kueue.Workload, counts PodSetsCounts) {
 	canReduceMinCount := CanReduceMinCountOnScaleDown(wl)
-	keepInitialFloor := keepsInitialAdmissionFloor(wl)
+	followCount := minCountFollowsCount(wl)
 	for i := range wl.Spec.PodSets {
 		ps := &wl.Spec.PodSets[i]
 		if count, found := counts[ps.Name]; found {
-			if ps.MinCount != nil {
-				switch {
-				case keepInitialFloor && (*ps.MinCount == ps.Count || *ps.MinCount > count):
-					ps.MinCount = new(count)
-				case canReduceMinCount && count < ps.Count && *ps.MinCount > count:
-					ps.MinCount = new(count)
-				}
+			if ps.MinCount != nil &&
+				(followCount && (*ps.MinCount == ps.Count || *ps.MinCount > count) ||
+					canReduceMinCount && count < ps.Count && *ps.MinCount > count) {
+				ps.MinCount = new(count)
 			}
 			ps.Count = count
 		}

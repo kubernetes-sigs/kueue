@@ -254,9 +254,12 @@ var _ = ginkgo.Describe("Job with partial replica scale-up for elastic jobs", gi
 			g.Expect(k8sClient.Update(ctx, clusterQueue)).Should(gomega.Succeed())
 		}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
 
+		ginkgo.By("waiting for the scheduler to apply the 9-pod quota")
+		behavioral.ExpectCQResourceNominalQuota(clusterQueue, resourceFlavor.Name, string(corev1.ResourceCPU), 9)
+
 		ginkgo.By("the initial workload is not admitted partially")
-		// Kueue observes the quota update well within this window, so a partial
-		// admission against the 9-pod quota would show up here.
+		// The scheduler now uses the 9-pod quota, so a partial admission against
+		// it would show up here.
 		gomega.Consistently(func(g gomega.Gomega) {
 			g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(wl), wl)).Should(gomega.Succeed())
 			g.Expect(wl.Status.Admission).Should(gomega.BeNil())
