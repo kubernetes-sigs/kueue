@@ -3168,6 +3168,7 @@ func TestReconciler(t *testing.T) {
 				*baseWorkloadWrapper.Clone().
 					Name("probe").
 					Active(false).
+					Annotation(workloadslicing.WorkloadSliceDeactivatedForHandover, "ns/admitted").
 					Labels(map[string]string{controllerconsts.JobUIDLabel: "test-uid"}).
 					Annotation(workloadslicing.WorkloadSliceReplacementFor, "ns/admitted").
 					AdmittedAt(true, now).

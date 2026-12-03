@@ -87,6 +87,11 @@ const (
 	// the key of the workload slice it is intended to replace.
 	WorkloadSliceReplacementForAnnotation = "kueue.x-k8s.io/workload-slice-replacement-for"
 
+	// WorkloadSliceDeactivatedForHandoverAnnotation is set on a replacement workload slice, in the same write that deactivates it,
+	// when Kueue deactivates it to carry over the deactivation of the slice that it replaces.
+	// Its value is the key of that slice.
+	WorkloadSliceDeactivatedForHandoverAnnotation = "kueue.x-k8s.io/workload-slice-deactivated-for-handover"
+
 	// ElasticJobScaleUpAnnotationKey refers to the annotation key present on Jobs that support
 	// partial scale up.
 	// This annotation is alpha-level.
