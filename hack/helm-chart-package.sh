@@ -29,6 +29,7 @@ HELM_CHART_REPO=${HELM_CHART_REPO:-${STAGING_IMAGE_REGISTRY}/charts}
 HELM=${HELM:-./bin/helm}
 YQ=${YQ:-./bin/yq}
 RETRY=${RETRY:-./hack/testing/retry.sh}
+IMAGE_BUILD_RETRIABLE_ERRORS=${IMAGE_BUILD_RETRIABLE_ERRORS:-}
 
 readonly k8s_registry="registry.k8s.io/kueue"
 # This regex matches only Kueue versions for which the images are
@@ -83,11 +84,12 @@ ${HELM} package --app-version "${GIT_TAG}" "${KUEUE_CHART_DIR}" -d "${PRIORITY_B
 ${HELM} package --version "${chart_version}" --app-version "${GIT_TAG}" "${PRIORITY_BOOSTER_CHART_DIR}" -d "${DEST_CHART_DIR}"
 
 if [ "$HELM_CHART_PUSH" = "true" ]; then
-  readonly helm_push_retriable_errors="503:? Service Unavailable|502:? Bad Gateway|500:? Internal Server Error|too ?many ?requests|connection reset by peer|tls handshake timeout|context deadline exceeded|i/o timeout"
+  retry_args=(--stream)
+  if [ -n "${IMAGE_BUILD_RETRIABLE_ERRORS}" ]; then
+    retry_args+=(--continue-if "grep -qiE '(${IMAGE_BUILD_RETRIABLE_ERRORS})' {output}")
+  fi
   for chart in kueue kueue-populator kueue-priority-booster; do
-    "${RETRY}" \
-      --stream \
-      --continue-if "grep -qiE '(${helm_push_retriable_errors})' {output}" \
+    "${RETRY}" "${retry_args[@]}" \
       -- "${HELM}" push "${DEST_CHART_DIR}/${chart}-${chart_version}.tgz" "oci://${HELM_CHART_REPO}"
   done
 fi
