@@ -65,7 +65,6 @@ expect_retries "attempts and delay overrides keep the backoff" "$never" 1 "" 3 "
 expect_retries "no-exponential keeps the delay constant" "$never" 1 "" 4 "3 3 3 " --attempts 4 --delay 3 --no-exponential
 expect_retries "fractional delay keeps the backoff" "$never" 1 "" 4 "0.5 1 2 " --attempts 4 --delay 0.5
 expect_retries "max-delay caps exponential backoff" "$never" 1 "" 8 "2 4 8 16 32 60 60 " --attempts 8 --delay 2 --max-delay 60
-expect_retries "max-delay supports equals syntax" "$never" 1 "" 5 "2 4 5 5 " --attempts 5 --delay 2 --max-delay=5
 
 # Verify --jitter stays within [delay, next_delay) and respects --max-delay.
 : > "$TEST_DIR/calls"

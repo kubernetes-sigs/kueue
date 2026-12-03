@@ -28,6 +28,7 @@
 #   --no-exponential:    Keep the delay constant instead of doubling it after each failed attempt.
 #   --max-delay SECONDS: Cap the delay at SECONDS when using exponential backoff.
 #   --jitter:            Randomize each sleep in [delay, next_delay) to spread concurrent retry load.
+#                        Has no effect with --no-exponential or once the delay reaches --max-delay.
 #   --stream:            Forward stdout/stderr live instead of capturing stdout.
 #   --continue-if "CMD": Evaluates CMD upon failure. If it fails, retries are aborted immediately (fail-fast).
 #                        When set, each attempt's combined output is captured to a temp file, and any '{output}'
@@ -57,7 +58,6 @@ while [ $# -gt 0 ]; do
         --attempts)        attempts=$2; shift 2 ;;
         --delay)           delay=$2;    shift 2 ;;
         --max-delay)       max_delay=$2; shift 2 ;;
-        --max-delay=*)     max_delay=${1#*=}; shift ;;
         --no-exponential)  exponential=false; shift ;;
         --jitter)          jitter=true; shift ;;
         --stream)          stream=true; shift ;;
@@ -135,11 +135,10 @@ for i in $(seq 1 "$attempts"); do
         fi
 
         if [ "$jitter" = "true" ]; then
-            # Seed with RANDOM and PID so concurrent CI jobs starting in the same second diverge.
-            sleep_delay=$(awk -v lo="$delay" -v hi="$next_delay" -v seed="$((RANDOM * 32768 + RANDOM + $$))" 'BEGIN {
-                srand(seed)
+            # Truncate to 2 decimals so printf cannot round up to hi and break [delay, next_delay).
+            sleep_delay=$(awk -v lo="$delay" -v hi="$next_delay" -v r="$RANDOM" 'BEGIN {
                 if (hi > lo) {
-                    printf "%.2f", lo + rand() * (hi - lo)
+                    printf "%.2f", int((lo + r / 32768 * (hi - lo)) * 100) / 100
                 } else {
                     print lo
                 }
