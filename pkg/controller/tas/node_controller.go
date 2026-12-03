@@ -807,22 +807,18 @@ func (h *nodeFailurePodHandler) queueReconcileForPod(object client.Object, q wor
 	}
 
 	// queue for potential stuck pending pods
-	if len(pod.Spec.NodeName) == 0 && pod.Spec.NodeSelector != nil && len(pod.Spec.NodeSelector[corev1.LabelHostname]) > 0 {
-		req := reconcile.Request{
-			Name: pod.Spec.NodeSelector[corev1.LabelHostname],
+	if len(pod.Spec.NodeName) == 0 {
+		if hostname := utiltas.PodNodeSelectorHostname(pod); hostname != "" {
+			q.AddAfter(reconcile.Request{Name: hostname}, reconcileBatchPeriod)
 		}
-		q.AddAfter(req, reconcileBatchPeriod)
 	}
 
 	// queue pods that are failed or being deleted
 	if len(pod.Spec.NodeName) > 0 && (!pod.DeletionTimestamp.IsZero() || utilpod.IsTerminated(pod)) {
-		hostname := pod.Spec.NodeSelector[corev1.LabelHostname]
-		if len(hostname) == 0 {
+		hostname := utiltas.PodNodeSelectorHostname(pod)
+		if hostname == "" {
 			hostname = pod.Spec.NodeName
 		}
-		req := reconcile.Request{
-			Name: hostname,
-		}
-		q.AddAfter(req, reconcileBatchPeriod)
+		q.AddAfter(reconcile.Request{Name: hostname}, reconcileBatchPeriod)
 	}
 }

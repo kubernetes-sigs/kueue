@@ -28,7 +28,7 @@ import (
 
 	kueue "sigs.k8s.io/kueue/apis/kueue/v1beta2"
 	"sigs.k8s.io/kueue/pkg/cache/scheduler/podtracker"
-	"sigs.k8s.io/kueue/pkg/constants"
+	utilpod "sigs.k8s.io/kueue/pkg/util/pod"
 	"sigs.k8s.io/kueue/pkg/workload"
 	"sigs.k8s.io/kueue/pkg/workload/concurrentadmission"
 )
@@ -204,7 +204,7 @@ func (o *podOwners) boundPods(usesDevices func(*corev1.PodSpec) bool, claimsAllo
 		if pod.DeletionTimestamp != nil || !usesDevices(&pod.Spec) || !claimsAllocated(pod) {
 			continue
 		}
-		psName := kueue.PodSetReference(pod.Labels[constants.PodSetLabel])
+		psName := utilpod.PodSetName(pod)
 		for _, wlKey := range o.podWorkloads(pod, false) {
 			if bound[wlKey] == nil {
 				bound[wlKey] = make(map[kueue.PodSetReference]map[string]int32)

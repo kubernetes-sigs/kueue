@@ -31,11 +31,11 @@ import (
 	schedcache "sigs.k8s.io/kueue/pkg/cache/scheduler"
 	"sigs.k8s.io/kueue/pkg/cache/scheduler/simulator"
 	wassim "sigs.k8s.io/kueue/pkg/cache/scheduler/was"
-	"sigs.k8s.io/kueue/pkg/constants"
 	"sigs.k8s.io/kueue/pkg/features"
 	"sigs.k8s.io/kueue/pkg/scheduler/assignment"
 	"sigs.k8s.io/kueue/pkg/scheduler/flavorassigner"
 	"sigs.k8s.io/kueue/pkg/scheduler/preemption"
+	utilpod "sigs.k8s.io/kueue/pkg/util/pod"
 	"sigs.k8s.io/kueue/pkg/workload"
 )
 
@@ -248,7 +248,7 @@ func groupByPodSet(
 		if !ok {
 			continue
 		}
-		psRef := kueue.PodSetReference(pod.Labels[constants.PodSetLabel])
+		psRef := utilpod.PodSetName(pod)
 		if placement.IsSuccess() {
 			placementSummary.countPodPlacement(psRef, placement.Node)
 		} else {
