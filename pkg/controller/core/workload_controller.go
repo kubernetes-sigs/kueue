@@ -1741,6 +1741,12 @@ func (r *WorkloadReconciler) handleUpdate(ctx context.Context, e event.TypedUpda
 		}
 	case workload.FromQuotaReservedOrAdmittedToPending(prevStatus, status):
 		r.handleBackToPendingWorkload(ctx, e.ObjectOld, wl, wlKey, onHold)
+	case features.Enabled(features.ElasticJobsViaWorkloadSlices) && !workload.IsActive(e.ObjectOld) && workload.HasQuotaReservation(wl):
+		// The scheduler holds back the pending scale-up probe of a deactivated workload slice, without a status write.
+		// The reactivation of the slice is the only event that makes the probe admissible again, so it requeues the inadmissible workloads.
+		// The ClusterQueue comes from the admission, because a workload admitted before a restart has no queue assignment.
+		r.cache.AddOrUpdateWorkload(ctx, log, wl)
+		qcache.NotifyRetryInadmissible(r.queues, sets.New(wl.Status.Admission.ClusterQueue))
 	case shouldRequeueInadmissibleWorkloads(log, prevStatus, status, e.ObjectOld, wl):
 		// trigger the move of associated inadmissibleWorkloads, if there are any.
 		r.queues.QueueAssociatedInadmissibleWorkloadsAfter(ctx, wlKey, func() {
