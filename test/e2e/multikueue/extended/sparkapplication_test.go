@@ -48,6 +48,15 @@ func registerSparkApplicationTests(contextProvider func() sparkApplicationTestCo
 
 		const serviceAccountName = "spark"
 
+		ginkgo.By("Creating the Spark service account in the manager cluster", func() {
+			// The SparkApplication must not run here. Without the service account
+			// no driver Pod could be created, and the check below would always pass.
+			behavioral.MustCreate(ctx, k8sManagerClient, &corev1.ServiceAccount{
+				Name:      serviceAccountName,
+				Namespace: managerNs.Name,
+			})
+		})
+
 		ginkgo.By("Creating the Spark service account in the worker clusters", func() {
 			for _, workerClient := range []client.Client{k8sWorker1Client, k8sWorker2Client} {
 				behavioral.MustCreate(ctx, workerClient, &corev1.ServiceAccount{
