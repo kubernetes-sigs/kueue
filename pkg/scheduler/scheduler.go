@@ -74,6 +74,10 @@ import (
 
 const (
 	errCouldNotAdmitWL = "Could not admit Workload and assign flavors in apiserver"
+
+	// defaultResidualTASPodDeletionTolerance is how long after the end of its
+	// grace period a deleting residual TAS Pod is still expected to leave.
+	defaultResidualTASPodDeletionTolerance = 2 * time.Minute
 )
 
 var (
@@ -98,6 +102,7 @@ type Scheduler struct {
 	resourceFormatter                   *resources.ResourceFormatter
 	refillBudget                        int
 	failedTASReplacementRecoveryTimeout time.Duration
+	residualTASPodDeletionTolerance     time.Duration
 
 	// schedulingCycle identifies the number of scheduling
 	// attempts since the last restart.
@@ -117,15 +122,17 @@ type options struct {
 	resourceFormatter                   *resources.ResourceFormatter
 	refillBudget                        int
 	failedTASReplacementRecoveryTimeout time.Duration
+	residualTASPodDeletionTolerance     time.Duration
 }
 
 // Option configures the reconciler.
 type Option func(*options)
 
 var defaultOptions = options{
-	podsReadyRequeuingTimestamp: config.EvictionTimestamp,
-	clock:                       realClock,
-	refillBudget:                defaultRefillBudget,
+	podsReadyRequeuingTimestamp:     config.EvictionTimestamp,
+	clock:                           realClock,
+	refillBudget:                    defaultRefillBudget,
+	residualTASPodDeletionTolerance: defaultResidualTASPodDeletionTolerance,
 }
 
 // WithPodsReadyRequeuingTimestamp sets the timestamp that is used for ordering
@@ -216,6 +223,16 @@ func WithFailedTASReplacementRecoveryTimeout(timeout *time.Duration) Option {
 	}
 }
 
+// WithResidualTASPodDeletionTolerance sets how long after the end of its grace
+// period a deleting residual TAS Pod is still expected to leave. After that,
+// the Pod still counts against its node, but Workloads stop waiting for it.
+// A non-positive tolerance keeps waiting for such Pods indefinitely.
+func WithResidualTASPodDeletionTolerance(tolerance time.Duration) Option {
+	return func(o *options) {
+		o.residualTASPodDeletionTolerance = tolerance
+	}
+}
+
 func New(queues *qcache.Manager, cache *schdcache.Cache, cl client.Client, recorder events.EventRecorder, opts ...Option) *Scheduler {
 	options := defaultOptions
 	for _, opt := range opts {
@@ -255,6 +272,7 @@ func New(queues *qcache.Manager, cache *schdcache.Cache, cl client.Client, recor
 		resourceFormatter:                   options.resourceFormatter,
 		refillBudget:                        options.refillBudget,
 		failedTASReplacementRecoveryTimeout: options.failedTASReplacementRecoveryTimeout,
+		residualTASPodDeletionTolerance:     options.residualTASPodDeletionTolerance,
 	}
 	return s
 }
@@ -402,6 +420,9 @@ func (s *Scheduler) schedule(ctx context.Context) wait.SpeedSignal {
 	var snapshotOpts []schdcache.SnapshotOption
 	if afs.Enabled(s.admissionFairSharing) {
 		snapshotOpts = append(snapshotOpts, schdcache.WithAfsUsageLedger(s.queues.AfsUsageLedger))
+	}
+	if s.residualTASPodDeletionTolerance > 0 {
+		snapshotOpts = append(snapshotOpts, schdcache.WithStuckResidualTASPodCutoff(s.clock.Now().Add(-s.residualTASPodDeletionTolerance)))
 	}
 	phaseStartTime := s.clock.Now()
 	snapshot, err := s.cache.Snapshot(ctx, snapshotOpts...)
@@ -681,7 +702,23 @@ func deferUntilPreemptionsComplete(ctx context.Context, log logr.Logger, e *entr
 	setDeferredFitMessage(e)
 	e.quotaReservedReason = kueue.WorkloadQuotaReservedReasonWaitingForPreemptedWorkloads
 	e.requeueReason = qcache.RequeueReasonPendingPreemption
+	if waitsOnlyForResidualTASRelease(e) {
+		e.requeueReason = qcache.RequeueReasonGeneric
+	}
 	bookUsage(ctx, log, snapshot, cq, e)
+}
+
+// waitsOnlyForResidualTASRelease reports whether an entry waits only for
+// residual TAS Pods to leave or their devices to be deallocated, and is not
+// the preemptor of its ClusterQueue. Such an entry does not keep the head of
+// a BestEffortFIFO ClusterQueue, so it does not block Workloads that fit
+// elsewhere while the Pods terminate. The release requeues it. A preemptor
+// keeps the head, so that the capacity it freed is not taken by others.
+func waitsOnlyForResidualTASRelease(e *entry) bool {
+	return e.assignment.WaitingForResidualTASPods &&
+		!e.waitingForOverlappingPreemptions &&
+		!e.waitingForOtherPreemptionsBlockedByPreemptionLimits &&
+		!e.IsPreemptor
 }
 
 // setDeferredFitMessage sets the inadmissible message for an entry in

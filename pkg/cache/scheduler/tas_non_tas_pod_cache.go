@@ -20,6 +20,7 @@ import (
 	"iter"
 	"maps"
 	"sync"
+	"time"
 
 	"github.com/go-logr/logr"
 	corev1 "k8s.io/api/core/v1"
@@ -72,7 +73,9 @@ type tasPodUsageValue struct {
 	ownerKind            string
 	ownerAPIVersion      string
 	deleting             bool
-	releasing            bool
+	// deletionDeadline is the Pod's deletionTimestamp, the end of its grace period.
+	deletionDeadline time.Time
+	releasing        bool
 }
 
 type releasedTASWorkload struct {
@@ -213,6 +216,9 @@ func newTASPodUsageValue(pod *corev1.Pod) tasPodUsageValue {
 		usage: resources.NewRequestsFromPodSpec(&pod.Spec), podUID: pod.UID,
 		deleting: pod.DeletionTimestamp != nil,
 		podSet:   utilpod.PodSetName(pod), nodeSelectorHostname: utiltas.PodNodeSelectorHostname(pod),
+	}
+	if pod.DeletionTimestamp != nil {
+		value.deletionDeadline = pod.DeletionTimestamp.Time
 	}
 	if name := pod.Annotations[kueue.WorkloadAnnotation]; name != "" {
 		value.workload = workload.NewReference(pod.Namespace, name)
