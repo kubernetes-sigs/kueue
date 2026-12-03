@@ -65,10 +65,9 @@ func (w *WorkloadWebhook) Default(ctx context.Context, wl *kueue.Workload) error
 	log := ctrl.LoggerFrom(ctx).WithName("workload-webhook")
 	log.V(5).Info("Applying defaults")
 
-	// Drop minCounts unless a feature that honors them is enabled for this Workload: classic
-	// PartialAdmission, or elastic partial scale-up (KEP-12100) for elastic jobs. minCounts of a
-	// disabled feature must not reach the scheduler.
-	if !workload.MinCountsUsable(wl) {
+	// A controller from before the upgrade can still create elastic slices with
+	// MinCount while its partial replica scale-up feature is enabled.
+	if !features.Enabled(features.PartialAdmission) && !workload.ElasticPartialScaleUpEnabled(wl) {
 		for i := range wl.Spec.PodSets {
 			wl.Spec.PodSets[i].MinCount = nil
 		}
@@ -124,23 +123,22 @@ func ValidateWorkload(obj, oldObj *kueue.Workload) field.ErrorList {
 		}
 		allErrs = append(allErrs, validatePodSet(ps, oldPS, psPath)...)
 		allErrs = append(allErrs, validatePodSetOverhead(ps, oldPS, psPath.Child("template", "spec", "overhead"))...)
-		if ps.MinCount != nil {
+		if ps.PartialScaleUp != nil && !workload.ElasticPartialScaleUpEnabled(obj) &&
+			!keepsDisabledFloor(obj, ps, oldPS) {
+			allErrs = append(allErrs, field.Forbidden(psPath.Child("partialScaleUp"), "requires an elastic Workload and the partial replica scale-up feature gate"))
+		}
+		if ps.MinCount != nil && !validLegacyElasticMinCount(obj, oldObj, ps, oldPS) {
 			variableCountPodSets++
 		}
 	}
 
 	allErrs = append(allErrs, validateTopologySpreading(obj, oldObj)...)
 
-	// KEP-12100: elastic partial scale-up allows elastic Workloads to use minCount podSets,
-	// so both checks below are skipped for them.
-	elasticPartialScaleUp := features.Enabled(features.ElasticJobsViaWorkloadSlicesWithPartialReplicaScaleUp) &&
-		workloadslicing.Enabled(obj)
-
-	if variableCountPodSets > 1 && !elasticPartialScaleUp {
+	if variableCountPodSets > 1 {
 		allErrs = append(allErrs, field.Invalid(specPath.Child("podSets"), variableCountPodSets, "at most one podSet can use minCount"))
 	}
 
-	if variableCountPodSets > 0 && !elasticPartialScaleUp && workloadslicing.Enabled(obj) {
+	if variableCountPodSets > 0 && workloadslicing.Enabled(obj) {
 		allErrs = append(allErrs, field.Invalid(specPath.Child("podSets"), variableCountPodSets, "partial admission and elastic job cannot be used together"))
 	}
 
@@ -408,6 +406,33 @@ func validateAdmission(obj, oldObj *kueue.Workload, path *field.Path) field.Erro
 	return allErrs
 }
 
+// keepsDisabledFloor lets stored values survive a gate change and stay capped on shrink.
+func keepsDisabledFloor(wl *kueue.Workload, ps, old *kueue.PodSet) bool {
+	if old == nil || old.PartialScaleUp == nil {
+		return false
+	}
+	return ptr.Equal(ps.PartialScaleUp.MinCount, old.PartialScaleUp.MinCount) ||
+		(workload.IsElasticWorkload(wl) && ps.Count < old.Count &&
+			old.PartialScaleUp.MinCount != nil && ptr.Equal(ps.PartialScaleUp.MinCount, new(min(*old.PartialScaleUp.MinCount, ps.Count))))
+}
+
+// validLegacyElasticMinCount preserves the legacy API for enabled elastic jobs.
+// After a gate rollback, an existing floor may be retained or capped on shrink.
+func validLegacyElasticMinCount(wl, oldWL *kueue.Workload, ps, oldPS *kueue.PodSet) bool {
+	if ps.PartialScaleUp != nil || wl.Annotations[workloadslicing.EnabledAnnotationKey] != workloadslicing.EnabledAnnotationValue {
+		return false
+	}
+	if workload.ElasticPartialScaleUpEnabled(wl) {
+		return true
+	}
+	if oldPS == nil || oldPS.MinCount == nil || oldPS.PartialScaleUp != nil ||
+		oldWL.Annotations[workloadslicing.EnabledAnnotationKey] != workloadslicing.EnabledAnnotationValue {
+		return false
+	}
+	return *ps.MinCount == *oldPS.MinCount ||
+		(workload.IsElasticWorkload(wl) && ps.Count < *oldPS.MinCount && *ps.MinCount == ps.Count)
+}
+
 // validateReclaimablePods checks that each reclaimable count refers to a real
 // podSet and doesn't exceed that podSet's size. For elastic workloads it allows
 // a count that is temporarily over the limit after a scale down, so the job can
@@ -458,8 +483,7 @@ func ValidateWorkloadUpdate(newObj, oldObj *kueue.Workload) field.ErrorList {
 	allErrs = append(allErrs, ValidateWorkload(newObj, oldObj)...)
 
 	if workload.HasQuotaReservation(oldObj) {
-		allowMinCountReduction := workload.CanReduceMinCountOnScaleDown(oldObj) && workload.IsElasticWorkload(newObj)
-		allErrs = append(allErrs, validateImmutablePodSets(newObj.Spec.PodSets, oldObj.Spec.PodSets, specPath.Child("podSets"), allowMinCountReduction)...)
+		allErrs = append(allErrs, validateImmutablePodSets(newObj.Spec.PodSets, oldObj, specPath.Child("podSets"))...)
 	}
 	if workload.HasQuotaReservation(newObj) && workload.HasQuotaReservation(oldObj) {
 		allErrs = append(allErrs, validateReclaimablePodsUpdate(newObj, oldObj, field.NewPath("status", "reclaimablePods"))...)
@@ -636,15 +660,37 @@ func scaledDownPodSetNames(wl *kueue.Workload) sets.Set[kueue.PodSetReference] {
 	return scaledDown
 }
 
-// validateImmutablePodSet allows scale-down count changes, accompanying minimum
-// reductions when allowed, and added tolerations.
-func validateImmutablePodSet(new, old kueue.PodSet, path *field.Path, allowMinCountReduction bool) field.ErrorList {
-	if features.Enabled(features.ElasticJobsViaWorkloadSlices) && new.Count < old.Count {
-		// Allow scale-down for elastic jobs.
-		if allowMinCountReduction && old.MinCount != nil && *old.MinCount > new.Count &&
-			new.MinCount != nil && *new.MinCount == new.Count {
+// validateImmutablePodSet allows scale-down count changes, elastic partial scale-up
+// floor changes, and added tolerations.
+func validateImmutablePodSet(new, old kueue.PodSet, oldWL *kueue.Workload, path *field.Path) field.ErrorList {
+	if workload.IsElasticWorkload(oldWL) {
+		if old.MinCount != nil && new.MinCount != nil && new.Count < *old.MinCount && *new.MinCount == new.Count {
+			// An older controller (or a disabled feature) caps its existing encoding on shrink.
 			new.MinCount = old.MinCount
 		}
+		if workload.ElasticPartialScaleUpEnabled(oldWL) {
+			// A slice that holds quota keeps or caps its floor, and never gains one.
+			var expected *int32
+			if floor := workload.PartialScaleUpFloor(oldWL, &old); floor != nil {
+				capped := min(*floor, new.Count)
+				expected = &capped
+			}
+			var next *int32
+			if new.PartialScaleUp != nil {
+				next = new.PartialScaleUp.MinCount
+			}
+			if expected != nil && ptr.Equal(next, expected) {
+				new.PartialScaleUp = old.PartialScaleUp
+				if old.PartialScaleUp == nil && new.MinCount == nil {
+					new.MinCount = old.MinCount
+				}
+			}
+		} else if new.PartialScaleUp != nil && keepsDisabledFloor(oldWL, &new, &old) {
+			new.PartialScaleUp = old.PartialScaleUp
+		}
+	}
+	if features.Enabled(features.ElasticJobsViaWorkloadSlices) && new.Count < old.Count {
+		// Allow scale-down for elastic jobs.
 		new.Count = old.Count
 	}
 	if features.Enabled(features.AllowAddingPodTemplateTolerations) && utiltolerations.ContainsAll(new.Template.Spec.Tolerations, old.Template.Spec.Tolerations) {
@@ -657,13 +703,14 @@ func validateImmutablePodSet(new, old kueue.PodSet, path *field.Path, allowMinCo
 
 // validateImmutablePodSets validates each PodSet's immutability, allowing scale-down adjustments
 // and added tolerations.
-func validateImmutablePodSets(new, old []kueue.PodSet, path *field.Path, allowMinCountReduction bool) field.ErrorList {
+func validateImmutablePodSets(new []kueue.PodSet, oldWL *kueue.Workload, path *field.Path) field.ErrorList {
+	old := oldWL.Spec.PodSets
 	if len(new) != len(old) {
 		return field.ErrorList{field.Invalid(path, new, apivalidation.FieldImmutableErrorMsg)}
 	}
 	allErrs := make(field.ErrorList, 0, len(new))
 	for i := range new {
-		if errs := validateImmutablePodSet(new[i], old[i], path.Child(strconv.Itoa(i)), allowMinCountReduction); len(errs) > 0 {
+		if errs := validateImmutablePodSet(new[i], old[i], oldWL, path.Child(strconv.Itoa(i))); len(errs) > 0 {
 			allErrs = append(allErrs, errs...)
 		}
 	}

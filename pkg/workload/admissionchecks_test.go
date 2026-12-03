@@ -32,6 +32,36 @@ import (
 	utiltestingapi "sigs.k8s.io/kueue/pkg/util/testing/v1beta2"
 )
 
+// Execution time exhaustion resets the elapsed time while the Workload is
+// admitted. Releasing its quota must record the transition even in the same
+// second. A reservation still waiting for checks never reaches this state.
+func TestAdmissionHistoryAfterRelease(t *testing.T) {
+	now := time.Now()
+	reserved := utiltestingapi.MakeWorkload("wl", "ns").
+		ReserveQuotaAt(utiltestingapi.MakeAdmission("cq").Obj(), now)
+	cases := map[string]struct {
+		wl   *kueue.Workload
+		want bool
+	}{
+		"quota reservation without successful admission": {wl: reserved.Clone().AdmittedAt(false, now).Obj()},
+		"admitted with no accumulated seconds":           {wl: reserved.Clone().AdmittedAt(true, now).Obj(), want: true},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			if got := HasEverBeenAdmitted(tc.wl); got != tc.want {
+				t.Errorf("HasEverBeenAdmitted before release = %t, want %t", got, tc.want)
+			}
+			UnsetQuotaReservationWithCondition(tc.wl, "Pending", "Released quota", now)
+			if got := HasEverBeenAdmitted(tc.wl); got != tc.want {
+				t.Errorf("HasEverBeenAdmitted after release = %t, want %t", got, tc.want)
+			}
+			if IsAdmitted(tc.wl) {
+				t.Error("Workload remains admitted after release")
+			}
+		})
+	}
+}
+
 func TestSyncAdmittedCondition(t *testing.T) {
 	testTime := time.Now().Truncate(time.Second)
 	cases := map[string]struct {

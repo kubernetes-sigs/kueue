@@ -142,6 +142,25 @@ spec:
                       required:
                       - minRetainedCount
                       type: object
+                    partialScaleUp:
+                      description: |-
+                        partialScaleUp holds the elastic partial scale-up state of this PodSet.
+                        Kueue manages this field. When it is absent, Kueue reads the
+                        elastic admission floor from the PodSet minCount, if present.
+
+                        This field is alpha-level, and is ignored by Kueue when the
+                        ElasticJobsViaWorkloadSlicesWithPartialReplicaScaleUp feature gate is disabled.
+                      properties:
+                        minCount:
+                          description: |-
+                            minCount is the minimum number of Pods with which Kueue admits this
+                            elastic Workload slice. Kueue caps it at count when it admits.
+                          format: int32
+                          minimum: 0
+                          type: integer
+                      required:
+                      - minCount
+                      type: object
                     template:
                       description: |-
                         template is the Pod template.

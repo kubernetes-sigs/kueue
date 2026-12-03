@@ -1937,7 +1937,8 @@ func expectedRunningPodSets(ctx context.Context, c client.Client, wl *kueue.Work
 	}
 	infoMap := slices.ToRefMap(info, func(psi *podset.PodSetInfo) kueue.PodSetReference { return psi.Name })
 	runningPodSets := wl.Spec.DeepCopy().PodSets
-	canBePartiallyAdmitted := workload.CanBePartiallyAdmitted(wl)
+	// Classic partial admission rewrites the Job replica count. Elastic Jobs retain their target.
+	canBePartiallyAdmitted := !workload.IsElasticWorkload(wl) && workload.CanBePartiallyAdmitted(wl)
 	for i := range runningPodSets {
 		ps := &runningPodSets[i]
 		psi, found := infoMap[ps.Name]
@@ -1990,6 +1991,10 @@ func EquivalentToWorkload(ctx context.Context, c client.Client, job GenericJob, 
 	jobPodSets := clearUnusableMinCounts(getPodSets, wl)
 
 	opts := make([]equality.ComparePodSetsOption, 0, 4)
+	if ElasticPartialScaleUpEnabled(job) && workload.IsElasticWorkload(wl) {
+		// The controller owns the elastic floor. The Job only specifies its current target.
+		opts = append(opts, equality.WithIgnoreMinCount())
+	}
 	if workload.IsAdmitted(wl) {
 		opts = append(opts, equality.WithIgnoreTolerations())
 	}
@@ -2276,25 +2281,39 @@ func prepareWorkloadSliceForScaleUp(ctx context.Context, c client.Client, job Ge
 		prevPodSets := slices.ToRefMap(prevWl.Spec.PodSets, func(ps *kueue.PodSet) kueue.PodSetReference {
 			return ps.Name
 		})
+		initialSlice := !workloadslicing.ScaledUp(prevWl)
 		admitted := int32(0)
 		for i := range podSets {
-			if prevAdmittedCount, ok := grantedCounts[podSets[i].Name]; ok {
-				admitted += prevAdmittedCount
-			}
+			podSet := &podSets[i]
+			grant, granted := grantedCounts[podSet.Name]
+			admitted += grant
 			// Matched by name, not position: predecessor PodSets can be reordered, added,
 			// or removed, so index-aligned comparison (including a same-length check) would misfire.
-			prevPodSet := prevPodSets[podSets[i].Name]
-			if prevPodSet != nil && prevPodSet.Count != podSets[i].Count {
+			prevPodSet := prevPodSets[podSet.Name]
+			if prevPodSet != nil && prevPodSet.Count != podSet.Count {
 				extra = ""
 			}
-			// The baseline is copied forward from the matching predecessor's own floor, not
-			// recomputed from its live grant, so it keeps tracing back to the chain's
-			// origin even once every live predecessor is gone. The scheduler still
-			// enforces that a scale-up must grow at least one PodSet, using the
-			// predecessor's live grant while it's still around (see getInitialAssignments).
-			// Capped at the new Count in case this PodSet shrank while another grew.
-			if prevPodSet != nil && prevPodSet.MinCount != nil {
-				podSets[i].MinCount = new(min(*prevPodSet.MinCount, podSets[i].Count))
+			// Carry the predecessor's effective floor forward for readmission, capped at the
+			// new Count. While the predecessor still holds quota, the scheduler uses its
+			// live grant to require that at least one PodSet grows.
+			switch {
+			case prevPodSet != nil && prevPodSet.PartialScaleUp != nil && prevPodSet.PartialScaleUp.MinCount != nil:
+				podSet.MinCount = nil
+				podSet.PartialScaleUp = &kueue.PodSetPartialScaleUp{MinCount: new(min(*prevPodSet.PartialScaleUp.MinCount, prevPodSet.Count, podSet.Count))}
+			case prevPodSet != nil && prevPodSet.MinCount != nil:
+				floor := *prevPodSet.MinCount
+				// An initial legacy slice seeds MinCount with the full target for first
+				// admission. Partial preemption can reduce its grant while leaving the
+				// target unchanged. Use that reduced grant for the successor's floor.
+				if initialSlice && floor == prevPodSet.Count && granted && grant < floor {
+					if _, partiallyPreempted := workload.PreemptionRetainedCount(prevWl, podSet.Name); partiallyPreempted {
+						floor = grant
+					}
+				}
+				podSet.MinCount = new(min(floor, podSet.Count))
+			case granted && podSet.MinCount != nil:
+				// A typed writer's initial slice can have no stored floor.
+				podSet.MinCount = new(min(grant, podSet.Count))
 			}
 		}
 		if extra != "" {
@@ -2379,10 +2398,7 @@ func (r *JobReconciler) prepareWorkload(ctx context.Context, job GenericJob, wl 
 
 	PropagatePartialPreemptionAnnotation(job.Object(), wl)
 
-	// Elastic jobs only get their elastic annotation in prepareWorkloadSlice, so it must run before
-	// clearUnusableMinCounts: MinCountsUsable recognizes elastic workloads by that annotation and
-	// would otherwise drop the minCounts of elastic partial scale-up workloads before the annotation
-	// exists to protect them.
+	// Mark elastic Workloads before deciding whether to preserve their legacy floors.
 	workloadSliceEnabled := WorkloadSliceEnabled(job)
 	if workloadSliceEnabled {
 		if err := prepareWorkloadSlice(ctx, r.client, job, wl); err != nil {
@@ -2844,7 +2860,7 @@ func (r *genericReconciler) SetupWithManager(mgr ctrl.Manager) error {
 // passed separately from wl because callers compare job-derived podSets against wl, which supplies
 // only the feature/annotation state for the decision.
 func clearUnusableMinCounts(in []kueue.PodSet, wl *kueue.Workload) []kueue.PodSet {
-	if len(in) == 0 || workload.MinCountsUsable(wl) {
+	if len(in) == 0 || workload.MinCountsUsable(wl) || workload.ElasticPartialScaleUpEnabled(wl) {
 		return in
 	}
 	for i := range in {

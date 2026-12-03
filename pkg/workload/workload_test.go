@@ -5600,3 +5600,37 @@ func TestReleaseQuotaAfterEviction(t *testing.T) {
 		})
 	}
 }
+
+func TestSchedulingHashElasticFloor(t *testing.T) {
+	base := utiltestingapi.MakeWorkload("slice", "ns").
+		Annotation(constants.ElasticJobAnnotation, "true").
+		Annotation(constants.WorkloadSliceReplacementForAnnotation, "ns/previous").
+		PodSets(*utiltestingapi.MakePodSet("workers", 4).PartialScaleUpMinCount(2).Obj()).Obj()
+	_, log := utiltesting.ContextWithLog(t)
+	for _, gate := range []bool{true, false} {
+		t.Run(fmt.Sprintf("partialScaleUp=%v", gate), func(t *testing.T) {
+			features.SetFeatureGatesDuringTest(t, map[featuregate.Feature]bool{
+				features.SchedulingEquivalenceHashing: true, features.PartialAdmission: true,
+				features.ElasticJobsViaWorkloadSlices: true, features.ElasticJobsViaWorkloadSlicesWithPartialReplicaScaleUp: gate,
+			})
+			lower := base.DeepCopy()
+			lower.Spec.PodSets[0].PartialScaleUp.MinCount = new(int32(1))
+			legacy := base.DeepCopy()
+			legacy.Spec.PodSets[0].MinCount = new(int32(2))
+			legacy.Spec.PodSets[0].PartialScaleUp = nil
+			before := NewInfo(log, base).SchedulingHash
+			if before == SchedulingHashUnknown || (before != NewInfo(log, lower).SchedulingHash) != gate {
+				t.Errorf("distinct elastic floors should change the hash exactly when enabled")
+			}
+			if before != NewInfo(log, legacy).SchedulingHash {
+				t.Error("equivalent legacy and typed floors should hash together")
+			}
+			if MinCountsUsable(legacy) {
+				t.Error("classic partial admission consumes a legacy elastic floor")
+			}
+			if got := PartialScaleUpFloor(legacy, &legacy.Spec.PodSets[0]); (got != nil) != gate {
+				t.Errorf("unexpected effective legacy floor: %v", got)
+			}
+		})
+	}
+}

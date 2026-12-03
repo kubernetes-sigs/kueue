@@ -684,6 +684,26 @@ type PodSet struct {
 	//
 	// +optional
 	PartialPreemption *PodSetPartialPreemption `json:"partialPreemption,omitempty"`
+
+	// partialScaleUp holds the elastic partial scale-up state of this PodSet.
+	// Kueue manages this field. When it is absent, Kueue reads the
+	// elastic admission floor from the PodSet minCount, if present.
+	//
+	// This field is alpha-level, and is ignored by Kueue when the
+	// ElasticJobsViaWorkloadSlicesWithPartialReplicaScaleUp feature gate is disabled.
+	//
+	// +optional
+	PartialScaleUp *PodSetPartialScaleUp `json:"partialScaleUp,omitempty"`
+}
+
+// PodSetPartialScaleUp holds the elastic partial scale-up state of a PodSet.
+type PodSetPartialScaleUp struct {
+	// minCount is the minimum number of Pods with which Kueue admits this
+	// elastic Workload slice. Kueue caps it at count when it admits.
+	//
+	// +required
+	// +kubebuilder:validation:Minimum=0
+	MinCount *int32 `json:"minCount,omitempty"`
 }
 
 // PodSetPartialPreemption configures partial preemption of a PodSet.

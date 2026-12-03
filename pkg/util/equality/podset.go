@@ -28,6 +28,7 @@ import (
 )
 
 type ComparePodSetsOptions struct {
+	ignoreMinCount            bool
 	ignoreTolerations         bool
 	ignoreTopologyRequest     bool
 	ignoreTopologyIndexLabels bool
@@ -36,6 +37,12 @@ type ComparePodSetsOptions struct {
 }
 
 type ComparePodSetsOption func(*ComparePodSetsOptions)
+
+func WithIgnoreMinCount() ComparePodSetsOption {
+	return func(options *ComparePodSetsOptions) {
+		options.ignoreMinCount = true
+	}
+}
 
 func WithIgnoreTolerations() ComparePodSetsOption {
 	return func(options *ComparePodSetsOptions) {
@@ -194,7 +201,7 @@ func ComparePodSets(a, b *kueue.PodSet, options ...ComparePodSetsOption) bool {
 	if a.Count != b.Count {
 		return false
 	}
-	if ptr.Deref(a.MinCount, -1) != ptr.Deref(b.MinCount, -1) {
+	if !opts.ignoreMinCount && ptr.Deref(a.MinCount, -1) != ptr.Deref(b.MinCount, -1) {
 		return false
 	}
 	if !opts.ignoreTopologyRequest &&

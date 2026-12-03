@@ -1800,6 +1800,10 @@ func TestEquivalentToWorkload(t *testing.T) {
 	stoppingRuntimeClassJob.Spec.Suspend = new(true)
 	stoppingRuntimeClassJob.Status.Active = 1
 
+	elasticJob := (*job.Job)(testingjob.MakeJob(testJobName, testNS).UID(testJobUID).
+		SetAnnotation(workloadslicing.EnabledAnnotationKey, workloadslicing.EnabledAnnotationValue).
+		SetAnnotation(kueueconstants.ElasticJobScaleUpStrategyAnnotationKey, kueueconstants.ElasticJobScaleUpStrategyPartial).
+		Parallelism(4).Suspend(false).Obj())
 	testCases := map[string]struct {
 		featureGates map[featuregate.Feature]bool
 		job          GenericJob
@@ -1900,6 +1904,26 @@ func TestEquivalentToWorkload(t *testing.T) {
 				ControllerReference(testGVK, testJobName, "old-uid").
 				Obj(),
 			want: false,
+		},
+		"running elastic Job keeps its requested target when the prebuilt Workload carries a typed floor": {
+			featureGates: map[featuregate.Feature]bool{features.ElasticJobsViaWorkloadSlicesWithPartialReplicaScaleUp: true},
+			job:          elasticJob,
+			wl: baseWl.Clone().ControllerReference(testGVK, testJobName, testJobUID).
+				Annotation(workloadslicing.EnabledAnnotationKey, workloadslicing.EnabledAnnotationValue).
+				PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 4).PodSpec(elasticJob.Spec.Template.Spec).PartialScaleUpMinCount(1).Obj()).
+				ReserveQuotaAt(utiltestingapi.MakeAdmission("cq").PodSets(kueue.PodSetAssignment{Name: kueue.DefaultPodSetName, Count: new(int32(2))}).Obj(), time.Now()).
+				AdmittedAt(true, time.Now()).Obj(),
+			want: true,
+		},
+		"running elastic Job keeps its requested target when the prebuilt Workload carries a legacy floor": {
+			featureGates: map[featuregate.Feature]bool{features.ElasticJobsViaWorkloadSlicesWithPartialReplicaScaleUp: true},
+			job:          elasticJob,
+			wl: baseWl.Clone().ControllerReference(testGVK, testJobName, testJobUID).
+				Annotation(workloadslicing.EnabledAnnotationKey, workloadslicing.EnabledAnnotationValue).
+				PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 4).PodSpec(elasticJob.Spec.Template.Spec).SetMinimumCount(1).Obj()).
+				ReserveQuotaAt(utiltestingapi.MakeAdmission("cq").PodSets(kueue.PodSetAssignment{Name: kueue.DefaultPodSetName, Count: new(int32(2))}).Obj(), time.Now()).
+				AdmittedAt(true, time.Now()).Obj(),
+			want: true,
 		},
 		"matching controller and pod sets": {
 			job: baseJob(),
@@ -3544,17 +3568,120 @@ func TestConstructWorkloadForPartialScaleUp(t *testing.T) {
 		ControllerReference(gvk, "job-multi", "job-uid-multi").
 		Obj()
 
+	typedPrev := prevWl.DeepCopy()
+	typedPrev.Spec.PodSets[1].MinCount = nil
+	typedPrev.Spec.PodSets[1].PartialScaleUp = &kueue.PodSetPartialScaleUp{MinCount: new(int32(2))}
+
+	shrunkUncappedTypedPrev := prevWl.DeepCopy()
+	shrunkUncappedTypedPrev.Spec.PodSets[1].Count = 2
+	shrunkUncappedTypedPrev.Spec.PodSets[1].MinCount = nil
+	shrunkUncappedTypedPrev.Spec.PodSets[1].PartialScaleUp = &kueue.PodSetPartialScaleUp{MinCount: new(int32(4))}
+
+	floorlessPrev := prevWl.DeepCopy()
+	floorlessPrev.Spec.PodSets[1].MinCount = nil
+
+	partiallyPreempted := utiltestingapi.MakeWorkload("job-multi-prev", "ns").
+		Annotation(workloadslicing.EnabledAnnotationKey, workloadslicing.EnabledAnnotationValue).
+		Annotation(kueueconstants.PartialPreemptionAnnotation, "true").
+		Annotation(kueue.WorkloadSliceNameAnnotation, "job-multi-prev").
+		PodSets(*utiltestingapi.MakePodSet("workers", 4).
+			PartialPreemptionMinRetainedCount(2).Obj()).
+		ReserveQuotaAt(utiltestingapi.MakeAdmission("cq").PodSets(
+			utiltestingapi.MakePodSetAssignment("workers").
+				Assignment(corev1.ResourceCPU, "default", "2").
+				Count(2).
+				PartialPreemptionRetainedCount(2).
+				Obj(),
+		).Obj(), now).
+		AdmittedAt(true, now).
+		ControllerReference(gvk, "job-multi", "job-uid-multi").
+		Obj()
+	partiallyPreempted.Spec.PodSets[0].MinCount = new(int32(4))
+
+	partiallyPreemptedReplacement := partiallyPreempted.DeepCopy()
+	partiallyPreemptedReplacement.Annotations[kueue.WorkloadSliceNameAnnotation] = "job-multi-origin"
+	partiallyPreemptedReplacement.Annotations[workloadslicing.WorkloadSliceReplacementFor] = "ns/job-multi-origin"
+
+	partiallyPreemptedWithLowerFloor := partiallyPreempted.DeepCopy()
+	partiallyPreemptedWithLowerFloor.Spec.PodSets[0].MinCount = new(int32(3))
+
+	partiallyPreemptedWithTypedFloor := partiallyPreempted.DeepCopy()
+	partiallyPreemptedWithTypedFloor.Spec.PodSets[0].MinCount = nil
+	partiallyPreemptedWithTypedFloor.Spec.PodSets[0].PartialScaleUp = &kueue.PodSetPartialScaleUp{MinCount: new(int32(4))}
+
 	cases := map[string]struct {
 		job             client.Object
 		podSets         []kueue.PodSet
 		existingObjects []client.Object
 		wantCounts      map[kueue.PodSetReference]int32
 		wantMinCounts   map[kueue.PodSetReference]*int32
+		wantTypedFloors map[kueue.PodSetReference]*kueue.PodSetPartialScaleUp
 		// wantExtra, when non-nil, is the full extra string the constructed workload's name
 		// should be generated from (job generation, plus a "-scale-up-probe-<admitted>" suffix
 		// for a continued chain).
 		wantExtra *string
 	}{
+		"successor uses the reduced grant of a partially preempted initial slice with a legacy seed": {
+			job:             job,
+			podSets:         []kueue.PodSet{{Name: "workers", Count: 4, MinCount: new(int32(4))}},
+			existingObjects: []client.Object{job, partiallyPreempted},
+			wantCounts:      map[kueue.PodSetReference]int32{"workers": 4},
+			wantMinCounts:   map[kueue.PodSetReference]*int32{"workers": new(int32(2))},
+			wantExtra:       new("0-scale-up-probe-2"),
+		},
+		"successor preserves the legacy floor of a partially preempted replacement": {
+			job:             job,
+			podSets:         []kueue.PodSet{{Name: "workers", Count: 4, MinCount: new(int32(4))}},
+			existingObjects: []client.Object{job, partiallyPreemptedReplacement},
+			wantCounts:      map[kueue.PodSetReference]int32{"workers": 4},
+			wantMinCounts:   map[kueue.PodSetReference]*int32{"workers": new(int32(4))},
+		},
+		"successor preserves a legacy floor below the target of a partially preempted initial slice": {
+			job:             job,
+			podSets:         []kueue.PodSet{{Name: "workers", Count: 4, MinCount: new(int32(4))}},
+			existingObjects: []client.Object{job, partiallyPreemptedWithLowerFloor},
+			wantCounts:      map[kueue.PodSetReference]int32{"workers": 4},
+			wantMinCounts:   map[kueue.PodSetReference]*int32{"workers": new(int32(3))},
+		},
+		"successor preserves the typed floor of a partially preempted slice": {
+			job:             job,
+			podSets:         []kueue.PodSet{{Name: "workers", Count: 4, MinCount: new(int32(4))}},
+			existingObjects: []client.Object{job, partiallyPreemptedWithTypedFloor},
+			wantCounts:      map[kueue.PodSetReference]int32{"workers": 4},
+			wantTypedFloors: map[kueue.PodSetReference]*kueue.PodSetPartialScaleUp{"workers": {MinCount: new(int32(4))}},
+		},
+		"successor caps a typed predecessor floor above the predecessor count": {
+			job: job,
+			podSets: []kueue.PodSet{
+				{Name: "workers-spot", Count: 20, MinCount: new(int32(20))},
+				{Name: "workers-reservation", Count: 6, MinCount: new(int32(6))},
+			},
+			existingObjects: []client.Object{job, shrunkUncappedTypedPrev},
+			wantCounts:      map[kueue.PodSetReference]int32{"workers-spot": 20, "workers-reservation": 6},
+			wantMinCounts:   map[kueue.PodSetReference]*int32{"workers-spot": new(int32(20))},
+			wantTypedFloors: map[kueue.PodSetReference]*kueue.PodSetPartialScaleUp{"workers-reservation": {MinCount: new(int32(2))}},
+		},
+		"successor uses the live grant when the predecessor PodSet has no stored floor": {
+			job: job,
+			podSets: []kueue.PodSet{
+				{Name: "workers-spot", Count: 20, MinCount: new(int32(20))},
+				{Name: "workers-reservation", Count: 6, MinCount: new(int32(6))},
+			},
+			existingObjects: []client.Object{job, floorlessPrev},
+			wantCounts:      map[kueue.PodSetReference]int32{"workers-spot": 20, "workers-reservation": 6},
+			wantMinCounts:   map[kueue.PodSetReference]*int32{"workers-spot": new(int32(20)), "workers-reservation": new(int32(1))},
+		},
+		"successor preserves each predecessor PodSet's encoding": {
+			job: job,
+			podSets: []kueue.PodSet{
+				{Name: "workers-spot", Count: 21, MinCount: new(int32(21))},
+				{Name: "workers-reservation", Count: 5, MinCount: new(int32(5))},
+			},
+			existingObjects: []client.Object{job, typedPrev},
+			wantCounts:      map[kueue.PodSetReference]int32{"workers-spot": 21, "workers-reservation": 5},
+			wantMinCounts:   map[kueue.PodSetReference]*int32{"workers-spot": new(int32(20))},
+			wantTypedFloors: map[kueue.PodSetReference]*kueue.PodSetPartialScaleUp{"workers-reservation": {MinCount: new(int32(2))}},
+		},
 		"initial creation without previous admitted workload": {
 			job: job,
 			podSets: []kueue.PodSet{
@@ -3739,6 +3866,9 @@ func TestConstructWorkloadForPartialScaleUp(t *testing.T) {
 					t.Errorf("expected count=%d for podset %q, got %d", wantCount, ps.Name, ps.Count)
 				}
 
+				if diff := cmp.Diff(tc.wantTypedFloors[ps.Name], ps.PartialScaleUp); diff != "" {
+					t.Errorf("unexpected typed floor for %q (-want,+got):\n%s", ps.Name, diff)
+				}
 				wantMin := tc.wantMinCounts[ps.Name]
 				if wantMin == nil {
 					if ps.MinCount != nil {

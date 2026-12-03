@@ -21,6 +21,7 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"regexp"
 	"slices"
 	"strings"
 	"testing"
@@ -62,6 +63,7 @@ import (
 	"sigs.k8s.io/kueue/pkg/util/api"
 	utillogging "sigs.k8s.io/kueue/pkg/util/logging"
 	utilmaps "sigs.k8s.io/kueue/pkg/util/maps"
+	"sigs.k8s.io/kueue/pkg/util/podset"
 	"sigs.k8s.io/kueue/pkg/util/roletracker"
 	utiltolerations "sigs.k8s.io/kueue/pkg/util/tolerations"
 	"sigs.k8s.io/kueue/pkg/workload"
@@ -723,18 +725,27 @@ func (w *wlReconciler) reconcileGroup(ctx context.Context, group *wlGroup) (reco
 	}
 
 	// 5. Delete workloads that are out of sync or are not in the chosen worker,
-	// except for four cases (in which we'll update the remote workload accordingly):
+	// except for these cases (in which we'll update the remote workload accordingly):
 	// - elastic workloads which have been scaled down
+	// - elastic workloads whose floors have migrated to the typed field
 	// - workloads for which workload priority has changed
 	// - workloads for which the priority boost has changed
 	// - workloads with tolerations added to their PodSets
+	// Workloads that hold the same elastic floors in the other encoding are kept,
+	// and workloads whose elastic floors the worker dropped are kept with a warning event.
 	for rem, remWl := range group.remotes {
 		if remWl != nil && (isRemoteSpecOutOfSync(group.local.Spec, remWl.Spec) || !ptr.Equal(group.local.Spec.PriorityBoost, remWl.Spec.PriorityBoost)) {
 			updated, err := updateRemoteWorkload(ctrl.LoggerInto(ctx, log), group.remoteClients[rem].getClient(), group.local, remWl)
 			if err != nil {
 				return reconcile.Result{}, fmt.Errorf("updating remote workload on worker cluster %q: %w", rem, err)
 			}
-			if updated {
+			if updated || onlyFloorEncodingDiffers(group.local, remWl) {
+				continue
+			}
+			if remoteDroppedPartialScaleUp(group.local, remWl) {
+				// Recreating the remote Workload would only drop the floor again.
+				w.recorder.Eventf(group.local, nil, corev1.EventTypeWarning, "MultiKueue", "MultiKueue",
+					"Worker cluster %q dropped spec.podSets[].partialScaleUp, so it admits the affected PodSets only at their full count", rem)
 				continue
 			}
 
@@ -1096,8 +1107,8 @@ func (w *wlReconciler) resetLocalStatus(ctx context.Context, group *wlGroup) err
 }
 
 // updateRemoteWorkload updates the remote Workload in the cases that keep its
-// admission valid (elastic scale-down, priority change, priority boost change,
-// added tolerations), and reports whether the remote Workload was updated
+// admission valid (elastic scale-down, floor migration, priority change,
+// priority boost change, added tolerations), and reports whether the remote Workload was updated
 // instead of needing recreation.
 func updateRemoteWorkload(ctx context.Context, remoteClient client.Client, local, remote *kueue.Workload) (bool, error) {
 	updated := remote.DeepCopy()
@@ -1106,6 +1117,16 @@ func updateRemoteWorkload(ctx context.Context, remoteClient client.Client, local
 		if err := remoteClient.Update(ctx, updated); err != nil {
 			return false, err
 		}
+		*remote = *updated
+	}
+
+	// The remote already holds the same floors, so moving them to the typed
+	// field is updated separately, and a rejection does not block other updates.
+	floorsMigrated, err := migrateRemoteFloors(ctx, remoteClient, local, updated)
+	if err != nil {
+		return false, fmt.Errorf("migrating elastic floors: %w", err)
+	}
+	if floorsMigrated {
 		*remote = *updated
 	}
 
@@ -1119,7 +1140,36 @@ func updateRemoteWorkload(ctx context.Context, remoteClient client.Client, local
 	if tolerationsAdded {
 		*remote = *updated
 	}
-	return specUpdated || tolerationsAdded, nil
+	return specUpdated || floorsMigrated || tolerationsAdded, nil
+}
+
+// migrateRemoteFloors moves the remote's legacy elastic floors to the typed field
+// of the local Workload, and reports whether the remote Workload holds the local
+// spec afterwards or keeps the same floors because the worker rejected the move.
+func migrateRemoteFloors(ctx context.Context, remoteClient client.Client, local, remote *kueue.Workload) (bool, error) {
+	if !onlyElasticFloorMigration(local, remote) {
+		return false, nil
+	}
+	updated := remote.DeepCopy()
+	preemptionGates := updated.Spec.PreemptionGates
+	local.Spec.DeepCopyInto(&updated.Spec)
+	if features.Enabled(features.MultiKueueOrchestratedPreemption) {
+		// Make sure to not overwrite preemption gates which are managed by the worker.
+		updated.Spec.PreemptionGates = preemptionGates
+	}
+	err := remoteClient.Update(ctx, updated)
+	if partialScaleUpDenied(err, true) {
+		// A worker with the partial scale-up gate disabled rejects the typed field,
+		// and reports the PodSet as immutable, but the remote Workload still holds
+		// the same floor in minCount.
+		ctrl.LoggerFrom(ctx).V(3).Info("Worker rejected moving the elastic floors to the typed field", "remoteWorkload", klog.KObj(remote), "err", err)
+		return true, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	*remote = *updated
+	return true, nil
 }
 
 // applyInPlaceSpecUpdates applies in-place spec changes from local to remote
@@ -1131,7 +1181,10 @@ func applyInPlaceSpecUpdates(log klog.Logger, local, remote *kueue.Workload) boo
 		remotePreemptionGates = remote.Spec.PreemptionGates
 	}
 
-	specOutOfSync := isRemoteSpecOutOfSync(local.Spec, remote.Spec)
+	// A remote that holds the same floors in the other encoding, or that dropped
+	// partialScaleUp, still gets the in-place updates.
+	specOutOfSync := isRemoteSpecOutOfSync(local.Spec, remote.Spec) &&
+		!onlyFloorEncodingDiffers(local, remote) && !remoteDroppedPartialScaleUp(local, remote)
 	boostOutOfSync := !ptr.Equal(local.Spec.PriorityBoost, remote.Spec.PriorityBoost)
 
 	// The priority boost is updated in place. Set it first, so that the
@@ -1140,9 +1193,12 @@ func applyInPlaceSpecUpdates(log klog.Logger, local, remote *kueue.Workload) boo
 	remote.Spec.PriorityBoost = local.Spec.PriorityBoost
 	updated := boostOutOfSync && !specOutOfSync
 
-	// For elastic workloads detect a scale-down event and propagate changes to the remote.
-	if workloadslicing.IsElasticWorkload(local) && workloadslicing.ScaledDown(workload.ExtractPodSetCountsFromWorkload(remote), workload.ExtractPodSetCountsFromWorkload(local)) {
+	// Propagate elastic scale-down to the remote.
+	if workloadslicing.IsElasticWorkload(local) &&
+		workloadslicing.ScaledDown(workload.ExtractPodSetCountsFromWorkload(remote), workload.ExtractPodSetCountsFromWorkload(local)) {
+		remotePodSets := remote.Spec.PodSets
 		local.Spec.DeepCopyInto(&remote.Spec)
+		capRemoteFloors(remote.Spec.PodSets, remotePodSets)
 		updated = true
 	}
 
@@ -1159,6 +1215,169 @@ func applyInPlaceSpecUpdates(log klog.Logger, local, remote *kueue.Workload) boo
 	}
 
 	return updated
+}
+
+// onlyElasticFloorMigration recognizes an equal-count update that converts legacy
+// floors in place. Other spec differences retain the existing replacement path.
+func onlyElasticFloorMigration(local, remote *kueue.Workload) bool {
+	if !workload.ElasticPartialScaleUpEnabled(local) || len(remote.Spec.PodSets) != len(local.Spec.PodSets) {
+		return false
+	}
+	candidate := remote.Spec.DeepCopy()
+	migrated := false
+	for i := range candidate.PodSets {
+		from, to := &candidate.PodSets[i], &local.Spec.PodSets[i]
+		if from.MinCount == nil || from.PartialScaleUp != nil || to.MinCount != nil {
+			continue
+		}
+		if from.Name != to.Name || from.Count != to.Count {
+			return false
+		}
+		// The worker's webhook evaluates the existing floor using the remote Workload.
+		expected := workload.PartialScaleUpFloor(remote, from)
+		if expected == nil || to.PartialScaleUp == nil || !ptr.Equal(expected, to.PartialScaleUp.MinCount) {
+			return false
+		}
+		from.MinCount, from.PartialScaleUp = nil, to.PartialScaleUp
+		migrated = true
+	}
+	return migrated && !isRemoteSpecOutOfSync(local.Spec, *candidate)
+}
+
+// capRemoteFloors keeps the elastic floors of the remote PodSets in their own
+// encoding, capped at the new count. A scale-down never adds a floor to a slice
+// that holds quota, and the worker may not accept the other encoding.
+func capRemoteFloors(podSets, remotePodSets []kueue.PodSet) {
+	for i := range podSets {
+		ps := &podSets[i]
+		remotePS := podset.FindPodSetByName(remotePodSets, ps.Name)
+		if remotePS == nil {
+			continue
+		}
+		ps.MinCount, ps.PartialScaleUp = nil, nil
+		if remotePS.MinCount != nil {
+			ps.MinCount = new(min(*remotePS.MinCount, ps.Count))
+		}
+		if remotePS.PartialScaleUp != nil {
+			ps.PartialScaleUp = remotePS.PartialScaleUp.DeepCopy()
+			if ps.PartialScaleUp.MinCount != nil {
+				ps.PartialScaleUp.MinCount = new(min(*ps.PartialScaleUp.MinCount, ps.Count))
+			}
+		}
+	}
+}
+
+// floorValue returns the stored elastic floor of a PodSet in either encoding.
+// A worker honors a legacy minCount as a floor, because the remote Workload is dispatched.
+func floorValue(ps *kueue.PodSet) *int32 {
+	if ps.PartialScaleUp != nil {
+		return ps.PartialScaleUp.MinCount
+	}
+	return ps.MinCount
+}
+
+// onlyFloorEncodingDiffers reports whether remote differs from local only by
+// elastic floors that hold the same value in the other encoding.
+func onlyFloorEncodingDiffers(local, remote *kueue.Workload) bool {
+	// The minCount of a Workload that is not elastic is a partial admission minimum, not a floor.
+	if !workloadslicing.IsElasticWorkload(local) || len(remote.Spec.PodSets) != len(local.Spec.PodSets) {
+		return false
+	}
+	candidate := remote.Spec.DeepCopy()
+	differs := false
+	for i := range candidate.PodSets {
+		ps, localPS := &candidate.PodSets[i], &local.Spec.PodSets[i]
+		if (ps.PartialScaleUp == nil) == (localPS.PartialScaleUp == nil) || ps.Count != localPS.Count {
+			continue
+		}
+		localFloor, remoteFloor := floorValue(localPS), floorValue(ps)
+		if localFloor == nil || remoteFloor == nil || min(*localFloor, localPS.Count) != min(*remoteFloor, ps.Count) {
+			continue
+		}
+		if ps.PartialScaleUp != nil && ps.MinCount != nil || localPS.PartialScaleUp != nil && localPS.MinCount != nil {
+			continue
+		}
+		ps.MinCount, ps.PartialScaleUp = localPS.MinCount, localPS.PartialScaleUp
+		differs = true
+	}
+	return differs && !isRemoteSpecOutOfSync(local.Spec, *candidate)
+}
+
+// remoteDroppedPartialScaleUp reports whether remote differs from local only by
+// elastic partial scale-up floors that the worker did not store, for example
+// because its Workload CRD predates the field.
+func remoteDroppedPartialScaleUp(local, remote *kueue.Workload) bool {
+	if !workloadslicing.IsElasticWorkload(local) || len(remote.Spec.PodSets) != len(local.Spec.PodSets) {
+		return false
+	}
+	candidate := local.Spec.DeepCopy()
+	dropped := false
+	for i := range candidate.PodSets {
+		ps, remotePS := &candidate.PodSets[i], &remote.Spec.PodSets[i]
+		if ps.PartialScaleUp != nil && remotePS.PartialScaleUp == nil && remotePS.MinCount == nil {
+			ps.PartialScaleUp = nil
+			dropped = true
+		}
+	}
+	return dropped && !isRemoteSpecOutOfSync(*candidate, remote.Spec)
+}
+
+var (
+	partialScaleUpCause  = regexp.MustCompile(`^spec\.podSets\[\d+\]\.partialScaleUp: Forbidden: requires an elastic Workload and the partial replica scale-up feature gate$`)
+	immutablePodSetCause = regexp.MustCompile(`^spec\.podSets(\[\d+\]|\.\d+): Invalid value: .*: field is immutable$`)
+)
+
+// partialScaleUpDenied reports whether a worker's Workload webhook denied a request
+// only because of spec.podSets[].partialScaleUp, as a worker with the partial replica
+// scale-up feature gate disabled does. With allowImmutable, it also accepts the PodSet
+// immutability causes that the same denial reports for an update of the floors.
+func partialScaleUpDenied(err error, allowImmutable bool) bool {
+	var statusErr *apierrors.StatusError
+	if !apierrors.IsForbidden(err) || !errors.As(err, &statusErr) {
+		return false
+	}
+	causes, ok := strings.CutPrefix(statusErr.ErrStatus.Message, `admission webhook "vworkload.kb.io" denied the request: `)
+	if !ok {
+		return false
+	}
+	causes = strings.TrimSuffix(strings.TrimPrefix(causes, "["), "]")
+	found := false
+	for i, cause := range strings.Split(causes, ", spec.") {
+		if i > 0 {
+			cause = "spec." + cause
+		}
+		switch {
+		case partialScaleUpCause.MatchString(cause):
+			found = true
+		case allowImmutable && immutablePodSetCause.MatchString(cause):
+		default:
+			return false
+		}
+	}
+	return found
+}
+
+// errPartialScaleUpRejected marks a create that a worker rejected only because of the elastic floors.
+var errPartialScaleUpRejected = errors.New("worker rejected spec.podSets[].partialScaleUp")
+
+// createRemoteWorkload creates the remote Workload. A worker that rejects only its
+// elastic floors gets no copy without the floors, which would admit the wrong count.
+// A Warning event reports it, and the error keeps the create retried with backoff
+// until the worker enables partial scale-up.
+func (w *wlReconciler) createRemoteWorkload(ctx context.Context, group *wlGroup, clusterName string, preemptionGated bool) error {
+	clone := cloneForCreate(group.local, group.remoteClients[clusterName].origin, preemptionGated)
+	err := group.remoteClients[clusterName].getClient().Create(ctx, clone)
+	if err == nil {
+		metrics.ReportMultiKueueWorkloadDispatched(admittedClusterQueue(group.local), clusterName, w.roleTracker)
+		return nil
+	}
+	if partialScaleUpDenied(err, false) {
+		w.recorder.Eventf(group.local, nil, corev1.EventTypeWarning, "MultiKueue", "MultiKueue",
+			"Worker cluster %q rejected spec.podSets[].partialScaleUp, so the Workload is not dispatched there", clusterName)
+		err = fmt.Errorf("%w: %w", errPartialScaleUpRejected, err)
+	}
+	err = fmt.Errorf("creating remote workload on worker cluster %q: %w", clusterName, err)
+	return utillogging.ErrorWithValues(err, "workerCluster", clusterName)
 }
 
 // addRemoteTolerations copies the tolerations added to the local Workload to the
@@ -1341,12 +1560,8 @@ func (w *wlReconciler) syncToSingleCluster(ctx context.Context, group *wlGroup, 
 	for clusterName, remoteWl := range group.remotes {
 		if clusterName == targetCluster {
 			if remoteWl == nil {
-				clone := cloneForCreate(group.local, group.remoteClients[clusterName].origin, false)
-				if err := group.remoteClients[clusterName].getClient().Create(ctx, clone); err != nil {
-					err = fmt.Errorf("creating remote workload on worker cluster %q: %w", clusterName, err)
-					errs = append(errs, utillogging.ErrorWithValues(err, "workerCluster", clusterName))
-				} else {
-					metrics.ReportMultiKueueWorkloadDispatched(admittedClusterQueue(group.local), clusterName, w.roleTracker)
+				if err := w.createRemoteWorkload(ctx, group, clusterName, false); err != nil {
+					errs = append(errs, err)
 				}
 			}
 			continue
@@ -1465,12 +1680,8 @@ func (w *wlReconciler) nominateAndSynchronizeWorkers(ctx context.Context, group 
 	for rem, remoteWl := range group.remotes {
 		if slices.Contains(nominatedWorkers, rem) {
 			if remoteWl == nil {
-				clone := cloneForCreate(group.local, group.remoteClients[rem].origin, true)
-				if err := group.remoteClients[rem].getClient().Create(ctx, clone); err != nil {
-					err = fmt.Errorf("creating remote workload on worker cluster %q: %w", rem, err)
-					errs = append(errs, utillogging.ErrorWithValues(err, "workerCluster", rem))
-				} else {
-					metrics.ReportMultiKueueWorkloadDispatched(admittedClusterQueue(group.local), rem, w.roleTracker)
+				if err := w.createRemoteWorkload(ctx, group, rem, true); err != nil {
+					errs = append(errs, err)
 				}
 			}
 		} else if remoteWl != nil {
