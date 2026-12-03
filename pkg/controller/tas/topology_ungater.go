@@ -261,7 +261,10 @@ func (r *topologyUngater) podsToUngateForPodSet(
 	if features.Enabled(features.PartialPreemption) && workload.HasPendingPreemptionRetainedCount(wl) {
 		// Pods recreated above a partial-preemption target stay held by the elastic job gate.
 		// Leave them without a domain until the domains of the Pods that leave are released.
-		pods = slices.DeleteFunc(pods, func(p *corev1.Pod) bool { return utilpod.HasGate(p, kueue.ElasticJobSchedulingGate) })
+		// A Pod that already holds a domain still counts against it.
+		pods = slices.DeleteFunc(pods, func(p *corev1.Pod) bool {
+			return utilpod.HasGate(p, kueue.ElasticJobSchedulingGate) && utilpod.HasGate(p, kueue.TopologySchedulingGate)
+		})
 	}
 	gatedPodsToDomains, err := assignGatedPodsToDomains(log, psa, pods, psReq, rankOffset, lendFreeCapacity)
 	if err != nil {

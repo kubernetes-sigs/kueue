@@ -99,6 +99,30 @@ func TestPodsAboveTargets(t *testing.T) {
 			targets: map[kueue.PodSetReference]int32{"workers": 2},
 			want:    []string{"old-on-c"},
 		},
+		"keeps part of a domain, and tells apart racks of the same name in different blocks": {
+			wl: utiltestingapi.MakeWorkload("wl", "ns").
+				Admission(utiltestingapi.MakeAdmission("cq").PodSets(
+					utiltestingapi.MakePodSetAssignment("workers").Count(4).
+						TopologyAssignment(utiltestingapi.MakeTopologyAssignment([]string{utiltesting.DefaultBlockTopologyLevel, utiltesting.DefaultRackTopologyLevel}).
+							Domain(utiltas.TopologyDomainAssignment{Values: []string{"b1", "r1"}, Count: 2}).
+							Domain(utiltas.TopologyDomainAssignment{Values: []string{"b2", "r1"}, Count: 2}).
+							Obj()).
+						Obj(),
+				).Obj()).
+				Obj(),
+			pods: []*corev1.Pod{
+				worker.Clone().Name("cheap-in-b1").CreationTimestamp(now.Add(-4*time.Hour)).Annotation(corev1.PodDeletionCost, "-10").
+					NodeSelector(utiltesting.DefaultBlockTopologyLevel, "b1").NodeSelector(utiltesting.DefaultRackTopologyLevel, "r1").Obj(),
+				worker.Clone().Name("in-b1").CreationTimestamp(now.Add(-3*time.Hour)).
+					NodeSelector(utiltesting.DefaultBlockTopologyLevel, "b1").NodeSelector(utiltesting.DefaultRackTopologyLevel, "r1").Obj(),
+				worker.Clone().Name("old-in-b2").CreationTimestamp(now.Add(-2*time.Hour)).
+					NodeSelector(utiltesting.DefaultBlockTopologyLevel, "b2").NodeSelector(utiltesting.DefaultRackTopologyLevel, "r1").Obj(),
+				worker.Clone().Name("new-in-b2").CreationTimestamp(now.Add(-time.Hour)).
+					NodeSelector(utiltesting.DefaultBlockTopologyLevel, "b2").NodeSelector(utiltesting.DefaultRackTopologyLevel, "r1").Obj(),
+			},
+			targets: map[kueue.PodSetReference]int32{"workers": 3},
+			want:    []string{"new-in-b2"},
+		},
 	}
 	for name, tc := range cases {
 		t.Run(name, func(t *testing.T) {
