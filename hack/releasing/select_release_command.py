@@ -25,6 +25,10 @@ import secrets
 from pathlib import Path
 from typing import Any
 
+import yaml
+
+from authorize_release_actor import get_authorized_actors
+
 COMMANDS = (
     "sync-release-notes",
     "create-release-candidate",
@@ -180,6 +184,7 @@ def _seed_pre_migration_comments(
     issue_body: str,
     comments: list[dict[str, Any]],
     event_comment: dict[str, Any] | None,
+    authorized_actors: set[str] | None,
 ) -> str:
     """When an issue has no processed section yet, mark every command comment
     older than the triggering comment as processed.
@@ -189,6 +194,10 @@ def _seed_pre_migration_comments(
         return issue_body
     if not event_comment:
         return issue_body
+    if authorized_actors is not None:
+        event_actor = (event_comment.get("user") or {}).get("login")
+        if event_actor not in authorized_actors:
+            return issue_body
     trigger_created_at = event_comment.get("created_at") or ""
     trigger_id = event_comment.get("id")
     if not trigger_created_at:
@@ -212,6 +221,9 @@ def _seed_pre_migration_comments(
             continue
         if (comment.get("user") or {}).get("type") == "Bot":
             continue
+        actor = (comment.get("user") or {}).get("login")
+        if authorized_actors is not None and actor not in authorized_actors:
+            continue
         if is_edited_comment(comment):
             continue
         if parse_commands(comment.get("body") or ""):
@@ -227,7 +239,9 @@ def is_edited_comment(comment: dict[str, Any]) -> bool:
 
 
 def _select_next_comment(
-    comments: list[dict[str, Any]], issue_body: str
+    comments: list[dict[str, Any]],
+    issue_body: str,
+    authorized_actors: set[str] | None,
 ) -> tuple[dict[str, Any], list[str]] | None:
     """Return the oldest unprocessed, unedited non-bot comment containing command lines."""
     processed = processed_comment_ids(issue_body)
@@ -241,6 +255,9 @@ def _select_next_comment(
         if is_edited_comment(comment):
             continue
         if (comment.get("user") or {}).get("type") == "Bot":
+            continue
+        actor = (comment.get("user") or {}).get("login")
+        if authorized_actors is not None and actor not in authorized_actors:
             continue
         commands = parse_commands(comment.get("body") or "")
         if commands:
@@ -265,18 +282,21 @@ def select_and_prepare(
     issue: dict[str, Any],
     comments: list[dict[str, Any]],
     event_comment: dict[str, Any] | None,
+    authorized_actors: set[str] | None = None,
 ) -> tuple[int, dict[str, str], str | None]:
     """Select the next command, mark it processed, and build workflow outputs.
 
     Returns (exit_code, outputs, updated_issue_body_or_None).
     """
     raw_issue_body = issue.get("body") or ""
-    issue_body = _seed_pre_migration_comments(raw_issue_body, comments, event_comment)
+    issue_body = _seed_pre_migration_comments(
+        raw_issue_body, comments, event_comment, authorized_actors
+    )
     seeded_body = issue_body if issue_body != raw_issue_body else None
     issue_title = issue.get("title") or ""
     processed = processed_comment_ids(issue_body)
 
-    selected = _select_next_comment(comments, issue_body)
+    selected = _select_next_comment(comments, issue_body, authorized_actors)
     if selected is None:
         if event_comment and event_comment.get("id") is not None:
             event_id = int(event_comment["id"])
@@ -288,6 +308,10 @@ def select_and_prepare(
                 print(f"Ignored edited comment {event_id}.")
                 return 0, {"command": ""}, seeded_body
             if event_id in processed:
+                return 0, {"command": ""}, seeded_body
+            actor = (live_comment.get("user") or {}).get("login")
+            if authorized_actors is not None and actor not in authorized_actors:
+                print(f"Ignored comment {event_id} from an unauthorized author.")
                 return 0, {"command": ""}, seeded_body
             comment_url = live_comment.get("html_url") or ""
             return (
@@ -345,6 +369,8 @@ def main() -> int:
     parser.add_argument("--issue-file", required=True, type=Path)
     parser.add_argument("--comments-file", required=True, type=Path)
     parser.add_argument("--event-file", type=Path)
+    parser.add_argument("--owners-file", required=True, type=Path)
+    parser.add_argument("--alias", action="append", required=True)
     parser.add_argument("--outputs-file", required=True, type=Path)
     parser.add_argument("--updated-body-file", required=True, type=Path)
     args = parser.parse_args()
@@ -365,7 +391,15 @@ def main() -> int:
             if isinstance(raw_comment, dict):
                 event_comment = raw_comment
 
-    exit_code, outputs, updated_body = select_and_prepare(issue, comments, event_comment)
+    try:
+        owners_aliases = args.owners_file.read_text(encoding="utf-8")
+        authorized_actors = get_authorized_actors(owners_aliases, args.alias)
+    except (OSError, ValueError, yaml.YAMLError) as error:
+        parser.exit(2, f"Failed to load release authorization: {error}\n")
+
+    exit_code, outputs, updated_body = select_and_prepare(
+        issue, comments, event_comment, authorized_actors
+    )
     args.outputs_file.write_text(_format_outputs(outputs), encoding="utf-8")
     if updated_body is not None:
         args.updated_body_file.write_text(updated_body, encoding="utf-8")

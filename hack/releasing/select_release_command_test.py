@@ -22,6 +22,8 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
+import yaml
+
 import log_to_issue
 import select_release_command
 
@@ -132,6 +134,82 @@ class SelectReleaseCommandTest(unittest.TestCase):
         self.assertEqual(1, code)
         self.assertIn("Invalid command format", outputs["error_message"])
         self.assertIsNone(updated_body)
+
+    def test_only_authorized_comments_are_selected_or_seeded(self) -> None:
+        unauthorized_old = make_comment(
+            9,
+            "/publish-release",
+            author="outsider",
+            created_at="2026-12-01T10:00:00Z",
+        )
+        authorized = make_comment(
+            10,
+            "/tag-release",
+            author="release-manager",
+            created_at="2026-12-01T10:00:01Z",
+        )
+        trigger = make_comment(
+            11,
+            "/update-krew-index",
+            author="outsider",
+            created_at="2026-12-01T10:00:02Z",
+        )
+        issue = {
+            "title": "Release v0.21.0",
+            "body": "## Checklist\n<!-- processed-commands-start -->\n<!-- processed-commands-end -->\n",
+        }
+        actors = {"release-manager"}
+
+        code, outputs, updated_body = select_release_command.select_and_prepare(
+            issue, [unauthorized_old, authorized, trigger], trigger, actors
+        )
+        self.assertEqual(0, code)
+        self.assertEqual("tag-release", outputs["command"])
+        self.assertEqual("release-manager", outputs["actor"])
+        self.assertIn("<!-- processed:10 -->", updated_body)
+        self.assertNotIn("<!-- processed:9 -->", updated_body)
+        self.assertNotIn("<!-- processed:11 -->", updated_body)
+
+        fresh_issue = {"title": "Release v0.21.0", "body": "## Checklist\n"}
+        code2, outputs2, seeded_body = select_release_command.select_and_prepare(
+            fresh_issue, [unauthorized_old, authorized], authorized, actors
+        )
+        self.assertEqual(0, code2)
+        self.assertEqual("tag-release", outputs2["command"])
+        self.assertIn("<!-- processed:10 -->", seeded_body)
+        self.assertNotIn("<!-- processed:9 -->", seeded_body)
+
+    def test_unauthorized_trigger_does_not_get_marked_or_reported(self) -> None:
+        unauthorized = make_comment(10, "/publish-release", author="outsider")
+        issue = {"title": "Release v0.21.0", "body": ""}
+        stdout = io.StringIO()
+
+        with mock.patch("sys.stdout", stdout):
+            code, outputs, updated_body = select_release_command.select_and_prepare(
+                issue, [unauthorized], unauthorized, {"release-manager"}
+            )
+
+        self.assertEqual(0, code)
+        self.assertEqual("", outputs["command"])
+        self.assertIsNone(updated_body)
+        self.assertIn("Ignored comment 10 from an unauthorized author", stdout.getvalue())
+
+        earlier_authorized = make_comment(
+            9,
+            "/tag-release",
+            author="release-manager",
+            created_at="2026-12-01T09:00:00Z",
+        )
+        code2, outputs2, updated_body2 = select_release_command.select_and_prepare(
+            issue,
+            [earlier_authorized, unauthorized],
+            unauthorized,
+            {"release-manager"},
+        )
+        self.assertEqual(0, code2)
+        self.assertEqual("tag-release", outputs2["command"])
+        self.assertIn("<!-- processed:9 -->", updated_body2)
+        self.assertNotIn("<!-- processed:10 -->", updated_body2)
 
     def test_reads_changelog_from_current_issue_body_not_event(self) -> None:
         c1 = make_comment(10, "/tag-release", author="alice")
@@ -340,11 +418,16 @@ class SelectReleaseCommandTest(unittest.TestCase):
             issue_file = root / "issue.json"
             comments_file = root / "comments.json"
             event_file = root / "event.json"
+            owners_file = root / "OWNERS_ALIASES"
             outputs_file = root / "outputs.txt"
             updated_body_file = root / "updated_body.md"
             issue_file.write_text(json.dumps(issue), encoding="utf-8")
             comments_file.write_text(json.dumps([[c1]]), encoding="utf-8")
             event_file.write_text(json.dumps({"comment": c1}), encoding="utf-8")
+            owners_file.write_text(
+                yaml.safe_dump({"aliases": {"release-team": ["alice"], "kueue-approvers": []}}),
+                encoding="utf-8",
+            )
 
             with mock.patch(
                 "sys.argv",
@@ -353,6 +436,9 @@ class SelectReleaseCommandTest(unittest.TestCase):
                     "--issue-file", str(issue_file),
                     "--comments-file", str(comments_file),
                     "--event-file", str(event_file),
+                    "--owners-file", str(owners_file),
+                    "--alias", "release-team",
+                    "--alias", "kueue-approvers",
                     "--outputs-file", str(outputs_file),
                     "--updated-body-file", str(updated_body_file),
                 ],

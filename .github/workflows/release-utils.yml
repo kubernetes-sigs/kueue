@@ -48,6 +48,7 @@ jobs:
           ref: ${{ github.sha }}
           persist-credentials: false
           sparse-checkout: |
+            OWNERS_ALIASES
             .github
             hack/releasing
 
@@ -55,6 +56,7 @@ jobs:
         id: validate
         run: |
           REQUIRED_ITEMS=(
+            "OWNERS_ALIASES"
             ".github/actions/authorize-release-actor/action.yml"
             ".github/actions/create-devel-tag/action.yml"
             ".github/actions/create-draft-release/action.yml"
@@ -98,6 +100,19 @@ jobs:
           See the [failed workflow run](${RUN_URL}) for details."
           gh issue comment "$ISSUE_NUMBER" --body "$BODY"
 
+      - name: Set up Python for release command authorization
+        uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0
+        with:
+          python-version: '3.12'
+
+      - name: Install release authorization dependencies
+        run: |
+          python3 -m pip install \
+            --no-deps \
+            --only-binary=:all: \
+            --require-hashes \
+            --requirement hack/releasing/requirements.txt
+
       - name: Select and Parse Release Command
         id: parse
         env:
@@ -123,6 +138,9 @@ jobs:
             --issue-file "$ISSUE_JSON" \
             --comments-file "$COMMENTS_JSON" \
             --event-file "$GITHUB_EVENT_PATH" \
+            --owners-file OWNERS_ALIASES \
+            --alias release-team \
+            --alias kueue-approvers \
             --outputs-file "$STEP_OUTPUTS" \
             --updated-body-file "$UPDATED_BODY"
           SELECT_EXIT=$?
