@@ -64,10 +64,8 @@ func indexPodNodeSelectorHostname(o client.Object) []string {
 	if !ok || !utiltas.IsTAS(pod) {
 		return nil
 	}
-	if pod.Spec.NodeSelector != nil {
-		if nodeName, ok := pod.Spec.NodeSelector[corev1.LabelHostname]; ok {
-			return []string{nodeName}
-		}
+	if hostname := utiltas.PodNodeSelectorHostname(pod); hostname != "" {
+		return []string{hostname}
 	}
 	return nil
 }
