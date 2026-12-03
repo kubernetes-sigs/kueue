@@ -61,6 +61,12 @@ type Snapshot struct {
 	// capacity, fixed once the snapshot is built.
 	hostnameLeafTASFlavors map[kueue.ResourceFlavorReference]*TASFlavorSnapshot
 
+	// nodesSnapshot is the snapshot of the node cache taken when this Snapshot
+	// was built. The scheduler simulator and the TAS flavor snapshots all read
+	// nodes from it, so that they see the same set of nodes. It is nil when
+	// TAS is disabled.
+	nodesSnapshot *nodesSnapshot
+
 	// candidateOrderCache memoizes per-CQ preemption candidate ordering per snapshot.
 	candidateOrderCache *CandidateOrderCache
 
@@ -300,11 +306,13 @@ func (c *Cache) Snapshot(ctx context.Context, options ...SnapshotOption) (*Snaps
 		InactiveClusterQueueSets: sets.New[kueue.ClusterQueueReference](),
 	}
 
-	if features.Enabled(features.TopologyAwareScheduling) {
+	tasEnabled := features.Enabled(features.TopologyAwareScheduling)
+	if tasEnabled {
+		snap.nodesSnapshot = c.tasCache.nodesCache.snapshot()
 		var err error
 		snap.SchedulerSimulator, err = c.simulatorFactory.NewSimulator(
 			ctx,
-			c.tasCache.nodesCache.getAllNodes(),
+			snap.nodesSnapshot.nodes,
 			c.podTracker,
 			simulator.WithAssumedWorkloads(c.assumedWorkloads()),
 		)
@@ -325,7 +333,7 @@ func (c *Cache) Snapshot(ctx context.Context, options ...SnapshotOption) (*Snaps
 	recordInactiveClusterQueues(log, &snap, clusterQueues)
 
 	var tasSnapshots map[kueue.ResourceFlavorReference]*TASFlavorSnapshot
-	if features.Enabled(features.TopologyAwareScheduling) {
+	if tasEnabled {
 		var err error
 		tasSnapshots, err = c.snapshotTASFlavors(ctx, log, &snap)
 		if err != nil {
@@ -394,6 +402,7 @@ func (c *Cache) snapshotTASFlavors(
 		tasSnap, err := cache.snapshot(
 			ctx,
 			log,
+			snap.nodesSnapshot,
 			snap.SchedulerSimulator,
 			aggregatedDomainUsagesForFlavor,
 		)
