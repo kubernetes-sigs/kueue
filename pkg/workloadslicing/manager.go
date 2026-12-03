@@ -174,7 +174,7 @@ func isPartiallyAdmitted(wl *kueue.Workload, counts workload.PodSetsCounts) bool
 // A pending probe of a deactivated slice is deleted, keeping its finalizer, see deletePendingReplacement.
 // Left in the queue, it would be admitted into the quota that the deactivated slice releases, and replace that slice.
 // The job would then hold quota against its deactivation, and reactivating the slice would have no effect.
-// A new probe is created after the slice is reactivated and admitted again.
+// Scaling reconciliation resumes after the slice is reactivated.
 // Neither kind of probe is returned, so the job never takes a probe that is being deleted as its workload.
 func dropCancelledProbes(ctx context.Context, clnt client.Client, workloads []kueue.Workload) ([]kueue.Workload, error) {
 	deactivated := sets.New[workload.Reference]()
