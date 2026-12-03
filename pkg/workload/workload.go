@@ -746,7 +746,8 @@ func ReclaimableCounts(wl *kueue.Workload) PodSetsCounts {
 	})
 }
 
-func podSetsCountsAfterReclaim(wl *kueue.Workload) PodSetsCounts {
+// PodSetsCountsAfterReclaim returns the PodSet counts minus the reclaimable Pods when the ReclaimablePods gate is on.
+func PodSetsCountsAfterReclaim(wl *kueue.Workload) PodSetsCounts {
 	totalCounts := ExtractPodSetCountsFromWorkload(wl)
 	if !features.Enabled(features.ReclaimablePods) {
 		return totalCounts
@@ -795,7 +796,7 @@ func totalRequestsFromPodSets(wi *Info, info *InfoOptions) []PodSetResources {
 		return nil
 	}
 	res := make([]PodSetResources, 0, len(wl.Spec.PodSets))
-	currentCounts := podSetsCountsAfterReclaim(wl)
+	currentCounts := PodSetsCountsAfterReclaim(wl)
 	for i, ps := range wl.Spec.PodSets {
 		count := currentCounts[ps.Name]
 		setRes := PodSetResources{
@@ -836,7 +837,7 @@ func totalRequestsFromAdmission(wi *Info) []PodSetResources {
 		return nil
 	}
 	res := make([]PodSetResources, 0, len(wl.Spec.PodSets))
-	currentCounts := podSetsCountsAfterReclaim(wl)
+	currentCounts := PodSetsCountsAfterReclaim(wl)
 	totalCounts := ExtractPodSetCountsFromWorkload(wl)
 	for _, psa := range wl.Status.Admission.PodSetAssignments {
 		setRes := PodSetResources{

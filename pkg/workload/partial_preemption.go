@@ -93,7 +93,7 @@ func HasPendingPreemptionRetainedCount(wl *kueue.Workload) bool {
 	if !IsPartialPreemptionJob(wl) || wl.Status.Admission == nil {
 		return false
 	}
-	effectiveCounts := podSetsCountsAfterReclaim(wl)
+	effectiveCounts := PodSetsCountsAfterReclaim(wl)
 	for i := range wl.Status.Admission.PodSetAssignments {
 		psa := &wl.Status.Admission.PodSetAssignments[i]
 		if psa.PartialPreemption == nil || psa.PartialPreemption.RetainedCount == nil {
