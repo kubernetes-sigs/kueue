@@ -60,6 +60,7 @@ import (
 	schdcache "sigs.k8s.io/kueue/pkg/cache/scheduler"
 	"sigs.k8s.io/kueue/pkg/constants"
 	"sigs.k8s.io/kueue/pkg/controller/core/indexer"
+	"sigs.k8s.io/kueue/pkg/controller/leaderaware"
 	"sigs.k8s.io/kueue/pkg/dra"
 	"sigs.k8s.io/kueue/pkg/features"
 	"sigs.k8s.io/kueue/pkg/metrics"
@@ -83,8 +84,6 @@ import (
 )
 
 var (
-	realClock = clock.RealClock{}
-
 	// schedulerSetReasons contains the reasons for the QuotaReserved=False condition
 	// that are set by the scheduler and must be preserved by the controller during
 	// reconciliation until the next scheduler cycle.
@@ -441,7 +440,7 @@ func NewWorkloadReconciler(client client.Client, queues *qcache.Manager, cache *
 		queues:              queues,
 		cache:               cache,
 		recorder:            recorder,
-		clock:               realClock,
+		clock:               clock.RealClock{},
 		draReconcileChannel: make(chan event.TypedGenericEvent[*kueue.Workload], updateChBuffer),
 		resourceFormatter:   resources.NewResourceFormatter(),
 	}
@@ -1974,18 +1973,6 @@ func reachedAfsAnchor(e event.TypedUpdateEvent[*kueue.Workload], status, prevSta
 		status == workload.StatusAdmitted && prevStatus != workload.StatusAdmitted
 }
 
-// afsAccountedUsage keeps the live usage AFS decays towards aligned with the
-// entry-penalty anchor: both move to quota reservation only for ClusterQueues
-// that admit on usage. Sampling behind the anchor would let a Workload's cost
-// decay away while it still holds quota.
-func afsAccountedUsage(cache *schdcache.Cache, cqName kueue.ClusterQueueReference, lq *schdcache.LocalQueue) queueafs.Usage {
-	if features.Enabled(features.AdmissionFairSharingAnchorAtQuotaReservation) &&
-		cache.ClusterQueueUsesAdmissionFairSharing(cqName) {
-		return lq.ReservedUsage()
-	}
-	return lq.AdmittedUsage()
-}
-
 func (r *WorkloadReconciler) updateAfsConsumedUsage(log logr.Logger, wl *kueue.Workload) {
 	lqKey := qutil.KeyFromWorkload(wl)
 	wlKey := queueafs.WorkloadReference(workload.Key(wl))
@@ -1998,7 +1985,7 @@ func (r *WorkloadReconciler) updateAfsConsumedUsage(log logr.Logger, wl *kueue.W
 	}
 	// Preserve the cache -> ledger lock ordering: scheduler snapshots read the
 	// ledger while holding the cache lock, so do not read the cache inside Update.
-	newUsage := afsAccountedUsage(r.cache, wl.Status.Admission.ClusterQueue, cacheLq)
+	newUsage := r.cache.AfsAccountedUsage(wl.Status.Admission.ClusterQueue, cacheLq)
 
 	var settled queueafs.Usage
 	updated := r.queues.AfsUsageLedger.Update(lqKey, func(old queueafs.UsageLedgerEntry, found bool) queueafs.UsageLedgerEntry {
@@ -2183,7 +2170,7 @@ func (r *WorkloadReconciler) SetupWithManager(mgr ctrl.Manager, cfg *config.Conf
 			bld = bld.Watches(&resourcev1.DeviceClass{}, dch)
 		}
 	}
-	return bld.Complete(WithLeadingManager(mgr, r, &kueue.Workload{}, cfg))
+	return bld.Complete(leaderaware.WithLeadingManager(mgr, r, &kueue.Workload{}, cfg))
 }
 
 // parseWorkloadTimeouts defines the workload timeouts either from workload
