@@ -56,6 +56,10 @@ func classicalPreemptionStrategy(ctx context.Context, preemptor *Preemptor, pree
 		preemptor.clock,
 		policy.CandidatesOrdering,
 	)
+	var candidates candidateIterator = candidatesGenerator
+	if features.Enabled(features.PreemptionRespectsPodDisruptionBudgets) {
+		candidates = newPDBAwareIterator(ctx, log, candidatesGenerator, newPDBBudgets(log, preemptor.client))
+	}
 	var attemptPossibleOpts []preemptionAttemptOpts
 	borrowWithinCohortForbidden, _ := classical.IsBorrowingWithinCohortForbidden(preemptionCtx.preemptorCQ)
 	// We have three types of candidates:
@@ -86,7 +90,7 @@ func classicalPreemptionStrategy(ctx context.Context, preemptor *Preemptor, pree
 		for _, opts := range attemptPossibleOpts {
 			allowBorrowing := opts.borrowing
 			candidateIter := func(yieldCandidate func(*Target) bool) {
-				cont := iterateOverCandidates(ctx, preemptionCtx, candidatesGenerator, allowBorrowing, yieldCandidate)
+				cont := iterateOverCandidates(ctx, preemptionCtx, candidates, allowBorrowing, yieldCandidate)
 				if cont && features.Enabled(features.ConfigurablePreemptions) {
 					preemptionCtx.configurableEvaluator.FindCandidates(
 						preemptionCtx.snapshot,

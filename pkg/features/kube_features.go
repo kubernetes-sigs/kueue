@@ -1095,6 +1095,15 @@ const (
 	// controller does not build a Workload for it. Disable this gate to update
 	// existing Pods that carry such a count.
 	PodGroupValidateTotalCountAnnotation featuregate.Feature = "PodGroupValidateTotalCountAnnotation"
+
+	// owner: @kckang1103
+	// kep: https://github.com/kubernetes-sigs/kueue/tree/main/keps/5273-pdb-aware-preemption
+	//
+	// When enabled, classical preemption prefers victims whose PodDisruptionBudgets
+	// still allow the disruption over victims of the same priority whose budgets
+	// are used up. Victims are still deleted, so a PodDisruptionBudget never delays
+	// or blocks a preemption.
+	PreemptionRespectsPodDisruptionBudgets featuregate.Feature = "PreemptionRespectsPodDisruptionBudgets"
 )
 
 func init() {
@@ -1696,6 +1705,10 @@ var defaultVersionedFeatureGates = map[featuregate.Feature]featuregate.Versioned
 
 	PodGroupValidateTotalCountAnnotation: {
 		{Version: version.MustParse("0.21"), Default: true, PreRelease: featuregate.Beta},
+	},
+
+	PreemptionRespectsPodDisruptionBudgets: {
+		{Version: version.MustParse("0.22"), Default: false, PreRelease: featuregate.Alpha},
 	},
 }
 

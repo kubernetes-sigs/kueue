@@ -40,6 +40,11 @@ type CandidateIterator interface {
 	NoCandidateForHierarchicalReclaim() bool
 	Reset()
 	Next(borrow bool) (*workload.Info, string)
+	// StillEligible reports whether a candidate that Next returned earlier in
+	// the current run could still be preempted, given the workloads removed
+	// from the snapshot since. Its ClusterQueue, or a cohort between it and the
+	// lowest common ancestor, may have come back within nominal quota.
+	StillEligible(wl *workload.Info) bool
 }
 
 type candidateIterator struct {
@@ -50,6 +55,9 @@ type candidateIterator struct {
 	noCandidateFromOtherQueues        bool
 	noCandidateForHierarchicalReclaim bool
 	hierarchicalReclaimCtx            *HierarchicalPreemptionCtx
+
+	// lcaByCQ is built on the first StillEligible call.
+	lcaByCQ map[kueue.ClusterQueueReference]*schdcache.CohortSnapshot
 }
 
 func (c *candidateIterator) NoCandidateFromOtherQueues() bool {
@@ -176,6 +184,25 @@ func (c *candidateIterator) candidateIsValid(candidate *candidateElem, borrow bo
 	// The candidate cannot be preempted once its ClusterQueue, or a cohort
 	// between it and the lca, is back within its nominal quota.
 	return !isAnyNodeBelowAncestorWithinNominal(cq, candidate.lca, c.frsNeedPreemption)
+}
+
+// StillEligible runs the snapshot-dependent part of candidateIsValid again.
+// The lowest common ancestor depends only on the candidate's ClusterQueue.
+func (c *candidateIterator) StillEligible(wl *workload.Info) bool {
+	if c.hierarchicalReclaimCtx.Cq.Name == wl.ClusterQueue {
+		return true
+	}
+	if c.lcaByCQ == nil {
+		c.lcaByCQ = make(map[kueue.ClusterQueueReference]*schdcache.CohortSnapshot)
+		for _, candidate := range c.candidates {
+			c.lcaByCQ[candidate.wl.ClusterQueue] = candidate.lca
+		}
+	}
+	lca, ok := c.lcaByCQ[wl.ClusterQueue]
+	if !ok {
+		return true
+	}
+	return !isAnyNodeBelowAncestorWithinNominal(c.snapshot.ClusterQueue(wl.ClusterQueue), lca, c.frsNeedPreemption)
 }
 
 // isAnyNodeBelowAncestorWithinNominal tells whether cq, or a cohort between cq
