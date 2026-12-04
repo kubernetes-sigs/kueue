@@ -68,7 +68,7 @@ helm install kueue oci://registry.k8s.io/kueue/charts/kueue --version="0.21.0" \
 
 ##### Offline manifest generation
 
-When generating manifests offline, set the target Kubernetes version explicitly so the chart can render version-dependent resources. For example, with Helm:
+When generating manifests offline, set the destination Kubernetes version explicitly. Without `--kube-version`, Helm uses the client's built-in Kubernetes version, and Kustomize uses the same default when `kubeVersion` is omitted. A client default of 1.36 or later renders the enabled MutatingAdmissionPolicy and binding even for a destination cluster older than 1.36. For example, with Helm:
 
 ```bash
 helm template kueue oci://registry.k8s.io/kueue/charts/kueue --version="<FIXED_CHART_VERSION>" \

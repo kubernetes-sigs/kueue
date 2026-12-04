@@ -59,6 +59,25 @@ tests:
           of: MutatingAdmissionPolicyBinding
         documentIndex: 1
 
+  - it: should render MutatingAdmissionPolicy with a vendor prerelease suffix
+    capabilities:
+      majorVersion: 1
+      # helm-unittest appends .0, producing a vendor-style prerelease version.
+      minorVersion: "36.2-gke.1100"
+      apiVersions:
+        - v1
+    set:
+      enableMutatingAdmissionPolicy: true
+    asserts:
+      - hasDocuments:
+          count: 2
+      - isKind:
+          of: MutatingAdmissionPolicy
+        documentIndex: 0
+      - isKind:
+          of: MutatingAdmissionPolicyBinding
+        documentIndex: 1
+
   - it: should not render MutatingAdmissionPolicy when disabled
     capabilities:
       majorVersion: 1
