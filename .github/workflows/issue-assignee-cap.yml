@@ -1,4 +1,4 @@
-# This workflow enforces a cap on open assigned issues per user (8 for contributors, 16 for top-level approvers).
+# This workflow enforces a cap on open assigned issues per user (higher for top-level approvers).
 name: Issue Assignee Cap
 
 on:
