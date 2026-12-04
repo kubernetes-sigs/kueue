@@ -40,6 +40,7 @@
     - [Choosing victims](#choosing-victims)
     - [Choosing which Pods to evict](#choosing-which-pods-to-evict)
   - [Partial Preemption](#partial-preemption)
+  - [Interactions with other features](#interactions-with-other-features)
   - [Future Work](#future-work)
   - [Test Plan](#test-plan)
     - [Prerequisite testing updates](#prerequisite-testing-updates)
@@ -141,9 +142,11 @@ the Deployment they belong to, and a single preemption can remove every replica.
 (`minRetainedCount`) instead of evicting it, but only within a Workload of more than one Pod. A
 Deployment represented as such a Workload, per Deployment or per ReplicaSet, can use that floor.
 KEP-975 can still evict a Workload whole when shrinking isn't enough
-([Shrink and evict passes](/keps/975-partial-preemption#shrink-and-evict-passes)), so the
-guarantee comes from the PodDisruptionBudget (Story 3 and
-[Notes/Constraints/Caveats](#notesconstraintscaveats)).
+([Shrink and evict passes](/keps/975-partial-preemption#shrink-and-evict-passes)), so the floor
+alone is a preference, not a guarantee. To keep at least N replicas, the Deployment also needs a
+PodDisruptionBudget that keeps N available, for example `minAvailable: N`: the PDB caps how many
+Pods a shrink can evict and rules out whole eviction (see [Choosing victims](#choosing-victims)).
+Without a PDB, a preemptor that needs all of the Deployment's quota can evict every replica.
 
 #### Story 3: Preemption respects PodDisruptionBudgets
 
@@ -161,10 +164,12 @@ As a service owner, I want a scale-up of many replicas to be admitted as one dec
 Workload object per replica.
 
 The scheduler considers one pending Workload per ClusterQueue per cycle, so scaling out by 500
-replicas means 500 Workloads admitted over at least 500 cycles. Partial admission ("8 is better
-than 5") would be fine here: the existing partial scale-up for elastic workloads
-([KEP-12100](/keps/12100-partial-scaleup-for-elasticjob)) already covers it, as long as the
-scale-up is one slice.
+replicas means 500 Workloads admitted over at least 500 cycles. In native mode, a scale-up is one
+replacement slice, admitted as one decision. For partial admission ("8 is better than 5"), native
+mode will support the opt-in from [KEP-12100](/keps/12100-partial-scaleup-for-elasticjob): the
+`ElasticJobsViaWorkloadSlicesWithPartialReplicaScaleUp` feature gate (Alpha, off by default) and
+the `kueue.x-k8s.io/elastic-job-scale-up-strategy: "partial"` annotation, which admit the
+replicas that fit and create probe Workloads for the rest.
 
 ### Notes/Constraints/Caveats
 
@@ -294,7 +299,7 @@ described here groups Pods into PodSets by scheduling shape rather than by Repli
   progress the integration doesn't lower counts in place. The Deployment controller shrinks the
   old ReplicaSet and grows the new one in separate steps, and lowering in between would hand the
   freed quota to other pending workloads. Counts are lowered in place only when the Deployment's
-  total replicas go down, or once the rollout is complete.
+  `spec.replicas` goes down, including during a rollout, or once the rollout is complete.
 - A rollout that only changes the image, environment or annotations keeps the same shape, so the
   Workload doesn't change apart from any surge replicas. Rollouts that change the shape are
   described in [Rollouts that change the shape](#rollouts-that-change-the-shape).
@@ -309,11 +314,11 @@ How Deployment changes map onto the Workload:
 | Deployment change | Effect on the Workload |
 |---|---|
 | Replicas up | Replacement slice for the extra replicas |
-| Replicas down | Count lowered in place once the extra Pods are gone, unless a rollout is in progress |
+| Replicas down (`spec.replicas`) | Count lowered in place once the extra Pods are gone, also during a rollout |
 | Rollout, same shape | No change, apart from a slice for any surge Pods |
 | Rollout, new shape | Replacement slice with a PodSet for the new shape; the old shape's PodSet shrinks |
 | Rollback | The old shape's PodSet name returns |
-| Priority label | New class applies to slices created after the change; no Pod rollout |
+| Priority | WorkloadPriorityClass label: a new class applies to the live slices immediately, with no Pod rollout; a class added to a Workload without one applies from the next slice. Kubernetes PriorityClass (`priorityClassName` in the Pod template): a change rolls out the Pods and applies from the next slice |
 | Queue label | New slice chain in the new queue |
 | Labels, annotations, rollout strategy | No effect |
 
@@ -376,7 +381,8 @@ Beyond the [common changes](#changes-common-to-both-options), this option needs:
     that stays on one flavor only asks for the net increase.
 
   The change is expected to be contained, but a prototype needs to confirm it, including its
-  effect on preemption and fair sharing.
+  effect on preemption and fair sharing. Elastic RayServices need the same change for
+  zero-downtime upgrades ([#17587](https://github.com/kubernetes-sigs/kueue/issues/17587)).
 - **Ungating order.** The elastic-job ungater prefers Pods of the newest ReplicaSet when more Pods
   are gated than admitted, so that a rollout moves forward. Today it orders Pods by rank or name;
   this is a small change.
@@ -393,6 +399,13 @@ Unless a scenario says otherwise, it uses one ClusterQueue with 2 CPU of nominal
 `withinClusterQueue: LowerPriority`, and a Deployment `web` with 4 replicas requesting 500m CPU
 each, so `web` fills the ClusterQueue. `web` has a PodDisruptionBudget with `minAvailable: 2`. The
 per-option outcomes are summarised in the [Evaluation](#evaluation).
+
+The Option A and Option B walkthroughs assume the `ElasticDeployments` feature gate and the
+`kueue.x-k8s.io/elastic-job: "true"` annotation on `web` (see [Opt-in](#opt-in)). Scenario 3 also
+assumes the `PartialPreemption` feature gate (KEP-975, Alpha), with
+`kueue.x-k8s.io/partial-preemption: "true"` and
+`kueue.x-k8s.io/podset-partial-preemption-min-retained-count: "2"` on `web` (see
+[Partial Preemption](#partial-preemption)).
 
 #### Scenario 1: Image-only rollout with a competing pending workload
 
@@ -475,10 +488,10 @@ against the points raised in [#6334](https://github.com/kubernetes-sigs/kueue/is
 | Rollout deadlock after a lost replica | Possible: lost quota uses up `maxUnavailable`, and a larger new Pod may not fit | Less likely: quota isn't lost between steps; a net increase can still wait |
 | **Placement** | | |
 | One flavor per Deployment | No: each ReplicaSet gets its own flavor, so a Deployment can be split across flavors during and after a rollout | Per shape: an image-only rollout keeps all Pods on one flavor; a new shape gets its own |
-| Rollout when the first flavor is full | The new ReplicaSet starts on the fallback flavor and stays there as it scales up, so the Deployment can end up on the fallback with the first flavor free | Image-only: new Pods reuse the old Pods' slots on the same flavor. New shape: usually stays, because the old shape's shrink is credited; falls back only if the increase doesn't fit |
+| Rollout when the first flavor is full | The new ReplicaSet starts on the fallback flavor and stays there as it scales up, so the Deployment can end up on the fallback with the first flavor free | Image-only: new Pods reuse the old Pods' slots on the same flavor. New shape: tries the flavors in order, like a new Workload, so it can land on a different flavor than the old shape, including an earlier one that now has room; the old shape's shrink is credited only on its own flavor |
 | MultiKueue | Old and new ReplicaSet Workloads can be sent to different worker clusters unless coordinated | The Deployment's slices stay on one worker, whose Deployment controller runs the rollout |
 | **Model and API** | | |
-| Fit with Workload immutability | Natural: a ReplicaSet is "a stable snapshot of desired state" | Every Deployment change is a new slice; no admitted Workload is edited |
+| Fit with Workload immutability | Natural: a ReplicaSet is "a stable snapshot of desired state" | Increases are new slices; an admitted slice is edited only to lower counts on scale-down. Label, annotation and strategy changes don't affect the Workload |
 | Deployment changes allowed | All | All, with no restrictions on template, label or strategy changes |
 | What a PodSet represents | One ReplicaSet | One scheduling shape; can hold Pods of several ReplicaSets with that shape |
 | PodSet limit (18 per Workload) | Not applicable | Bounded by live shapes, normally 1 or 2; zero-count PodSets are dropped by the next slice |
@@ -523,11 +536,15 @@ This section covers the parts that apply to either option. Option-specific detai
   labels into the Deployment's Pod template, because the Pod integration reads them from each Pod.
   In native mode it copies only the queue name; the Workload reads the priority from the
   Deployment's own label. This edits the Deployment, not its ReplicaSets.
-- **Priority changes.** A Workload's priority class can't change while it has quota reserved
-  ([KEP-973](/keps/973-workload-priority)). So a new priority class applies to slices created
-  after the change, at the next scale-up, rollout or re-admission. Because the label isn't in the
-  Pod template, changing it doesn't trigger a Pod rollout, as it does today. Open question: whether
-  long-running Workloads need priority changes to take effect immediately.
+- **Priority changes.** The Workload reads its priority from the Deployment's
+  WorkloadPriorityClass label. The label isn't in the Pod template, so changing it doesn't roll out
+  the Pods, as it does today. A WorkloadPriorityClass name stays mutable after quota is reserved,
+  and elastic jobs already apply a label change to their live slices, including the
+  quota-reserved one, so it takes effect immediately. Adding a class to a Workload that has none
+  waits for the next slice ([KEP-973](/keps/973-workload-priority)). A Kubernetes PriorityClass is
+  set in the Pod template, so changing it rolls out the Pods and applies from the next slice. Open
+  question: whether long-running Workloads need Kubernetes PriorityClass changes to take effect
+  immediately.
 - **ReplicaSets are never edited.** Other integrations apply admission results by writing them into
   the job's Pod template. That doesn't work for ReplicaSets: the Deployment controller finds its
   current ReplicaSet by comparing the ReplicaSets' templates with the Deployment's, so an edited
@@ -541,9 +558,9 @@ This section covers the parts that apply to either option. Option-specific detai
   depend on the admitted Workload and the ReplicaSet, and ReplicaSets are never edited.
 - **Admission-time Pod changes.** When Kueue admits a Workload, each PodSet is assigned a flavor,
   and the flavor's node labels and tolerations must reach the Pods so that they run on that
-  flavor's nodes. Since the ReplicaSet template can't carry them, the elastic-job ungater applies
-  them to each Pod as it releases it, as it already does for admission check updates. The Pod
-  integration already applies flavor settings to individual Pods in the same way.
+  flavor's nodes. Since the ReplicaSet template can't carry them, the elastic-job ungater will
+  apply them to each Pod as it releases it. It applies annotations and node selectors today; this
+  KEP adds tolerations. The Pod integration already applies flavor settings per Pod.
 - **Job framework hooks** from #6475: loading the object together with its Pods (and, for
   Option B, its ReplicaSets), and not suspending a job whose Workload is a scale-up slice, since
   neither a ReplicaSet nor a Deployment can be suspended.
@@ -560,6 +577,10 @@ Native mode needs two things:
   requires `ElasticJobsViaWorkloadSlices` (Beta, on by default since v0.18).
 - Each Deployment opts in with the `kueue.x-k8s.io/elastic-job: "true"` annotation. Deployments
   without it keep using the Pod-based integration.
+
+A replica floor ([Partial Preemption](#partial-preemption)) also needs the `PartialPreemption`
+feature gate (Alpha since v0.21, off by default). Without it, native mode has no floor, and
+preemption evicts the whole Workload, still through the Eviction API.
 
 Recent Kueue versions reject this annotation on Deployments, and older versions ignore it. A
 Deployment created under an older version with the annotation already set switches to native mode
@@ -621,6 +642,7 @@ Details:
   that aren't running yet, which the Eviction API doesn't check against PDBs, and running Pods
   that aren't ready, when the PDB's `unhealthyPodEvictionPolicy` is `AlwaysAllow` or, with the
   default `IfHealthyBudget`, while the PDB's healthy Pods are at or above its desired number.
+  `unhealthyPodEvictionPolicy` is GA, so every conformant cluster supports it.
 - Kueue can already create evictions; it will also need permission to list and watch
   PodDisruptionBudgets.
 
@@ -647,6 +669,18 @@ is N. During a rollout with two shapes, see
 to the old and new ReplicaSets' Workloads. Like the rest of a PodSet, the floor is fixed once a
 slice has quota reserved, so a change applies from the next slice.
 
+### Interactions with other features
+
+| Feature (gate) | Maturity | Effect on native mode |
+|---|---|---|
+| Workload Slices (`ElasticJobsViaWorkloadSlices`) | Beta, on by default | Required: native mode builds on slices |
+| Partial preemption (`PartialPreemption`) | Alpha, off by default | Needed for a replica floor; without it, preemption evicts the whole Workload. Alpha shrinks at most one PodSet per Workload, and never one with a topology assignment ([#20004](https://github.com/kubernetes-sigs/kueue/issues/20004)) |
+| Partial scale-up (`ElasticJobsViaWorkloadSlicesWithPartialReplicaScaleUp`) | Alpha, off by default | Lets a scale-up be admitted partially (Story 4) |
+| `waitForPodsReady` | On by default since v0.19 | Evicts a Workload whole if its Pods aren't ready in time (see [Notes/Constraints/Caveats](#notesconstraintscaveats)) |
+| Topology Aware Scheduling with slices (`ElasticJobsViaWorkloadSlicesWithTAS`) | Alpha, off by default | Elastic Workloads support only unconstrained topology |
+| ProvisioningRequest admission checks with slices (`ElasticJobsViaWorkloadSlicesForProvisioningRequests`) | Alpha, off by default | Lets slices use ProvisioningRequest admission checks |
+| MultiKueue | | Design to be added |
+
 ### Future Work
 
 - **Kueue status on the Deployment.** Today a Deployment whose Pods wait for quota shows only
@@ -662,19 +696,52 @@ to implement this enhancement.
 
 #### Prerequisite testing updates
 
+None.
+
 #### Unit tests
 
-- `<package>`: `<date>` - `<test coverage>`
+- Shape computation, and grouping a Deployment's ReplicaSets into PodSets by shape.
+- Replacement slices that add or drop PodSets, with quota netted per flavor.
+- Ungating order (newest ReplicaSet first), and applying flavor node selectors and tolerations to
+  released Pods.
+- Victim selection with PDB budgets: a PDB shared by several Deployments, Pods selected by more
+  than one PDB, and `unhealthyPodEvictionPolicy`.
+- Webhook validation of the opt-in annotation.
 
 #### Integration tests
 
+- Scaling up and down, including a partial scale-up.
+- Scenario 1 (an image-only rollout keeps quota while another workload is pending) and Scenario 2
+  (a rollout that changes requests asks only for the net increase).
+- Preemption that respects the replica floor and PDB budgets (Scenario 3).
+- An eviction a PDB refuses: the Workload keeps its quota, and events are recorded.
+- The PodSet limit event.
+
 #### e2e tests
+
+- A rolling update and a preemption of a Deployment with a PodDisruptionBudget, on a kind
+  cluster. Integration tests run neither the Deployment controller nor the disruption controller,
+  which computes a PDB's `disruptionsAllowed`.
 
 ### Graduation Criteria
 
 #### Alpha
 
+- The `ElasticDeployments` feature gate, off by default.
+- The chosen option implemented, including, for Option B, replacement slices that add or remove
+  PodSets.
+- The Eviction API for every eviction of a native-mode Deployment, and PDB-aware victim selection.
+- A `waitForPodsReady` exemption, so that a stuck rollout doesn't evict a Deployment Workload
+  whole. Its design is added to this KEP before Alpha.
+- Events for refused evictions and for the PodSet limit.
+- Unit and integration tests.
+- Documentation and examples.
+
 #### Beta
+
+- Events or status on the Deployment that show replicas waiting for quota.
+- The one-shrinkable-PodSet workaround replaced once KEP-975 supports multiple shrinkable PodSets.
+- Feedback from Alpha users.
 
 ## Implementation History
 
