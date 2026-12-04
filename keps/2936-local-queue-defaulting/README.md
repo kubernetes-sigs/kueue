@@ -38,7 +38,7 @@ Simplify user experience with Kueue.
 
 If the Job doesn't have label for LocalQueue in its Spec and the LocalQueue
 with name `default` is present in Job's namespace and LocalQueueDefaulting feature gate
-is enabled, the `kueue.x-k8s.io/queue-name:default` anotation will be added to the Job.
+is enabled, the `kueue.x-k8s.io/queue-name:default` annotation will be added to the Job.
 
 The `default` LocalQueue itself should be created manually by administrator.
 
@@ -58,7 +58,7 @@ label.
 
 ## Design Details
 
-Update defautling webhook for all types of job to add `kueue.x-k8s.io/queue-name:default`
+Update defaulting webhook for all types of job to add `kueue.x-k8s.io/queue-name:default`
 label if the label is not present and the feature gate is enabled.
 
 ### Test Plan
