@@ -260,6 +260,13 @@ func (c *TASFlavorCache) storeTree(tree *topologyTree) *topologyTree {
 	}
 }
 
+func (c *TASFlavorCache) hasUsage(key workload.Reference) bool {
+	c.RLock()
+	defer c.RUnlock()
+	_, found := c.wlUsage[key]
+	return found
+}
+
 func (c *TASFlavorCache) addUsage(log logr.Logger, key workload.Reference, topologyRequests []workload.TopologyDomainRequests) {
 	if _, found := c.wlUsage[key]; found {
 		log.V(3).Info("Workload usage already exists in TAS flavor cache, self-healing by replacing it")

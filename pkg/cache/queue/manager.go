@@ -152,6 +152,10 @@ type TopologyUpdateWatcher interface {
 	NotifyTopologyUpdate(oldTopology, newTopology *kueue.Topology)
 }
 
+type ResourceFlavorUpdateWatcher interface {
+	NotifyResourceFlavorUpdate(oldRF, newRF *kueue.ResourceFlavor)
+}
+
 type Manager struct {
 	sync.RWMutex
 	cond sync.Cond
@@ -173,7 +177,8 @@ type Manager struct {
 
 	hm hierarchy.Manager[*ClusterQueue, *cohort]
 
-	topologyUpdateWatchers []TopologyUpdateWatcher
+	topologyUpdateWatchers       []TopologyUpdateWatcher
+	resourceFlavorUpdateWatchers []ResourceFlavorUpdateWatcher
 
 	admissionFairSharingConfig *config.AdmissionFairSharing
 	secondPassQueue            *secondPassQueue
@@ -216,11 +221,12 @@ func NewManager(client client.Client, checker StatusChecker, requeuer inadmissib
 		workloadInfoOptions: []workload.InfoOption{},
 		hm:                  hierarchy.NewManager(newCohort),
 
-		topologyUpdateWatchers: make([]TopologyUpdateWatcher, 0),
-		secondPassQueue:        newSecondPassQueue(),
-		AfsUsageLedger:         queueafs.NewAfsUsageLedger(),
-		requeuer:               requeuer,
-		resourceFormatter:      resources.NewResourceFormatter(),
+		topologyUpdateWatchers:       make([]TopologyUpdateWatcher, 0),
+		resourceFlavorUpdateWatchers: make([]ResourceFlavorUpdateWatcher, 0),
+		secondPassQueue:              newSecondPassQueue(),
+		AfsUsageLedger:               queueafs.NewAfsUsageLedger(),
+		requeuer:                     requeuer,
+		resourceFormatter:            resources.NewResourceFormatter(),
 	}
 	for _, option := range options {
 		option(m)
@@ -237,6 +243,16 @@ func (m *Manager) AddTopologyUpdateWatcher(watcher TopologyUpdateWatcher) {
 func (m *Manager) NotifyTopologyUpdateWatchers(oldTopology, newTopology *kueue.Topology) {
 	for _, watcher := range m.topologyUpdateWatchers {
 		watcher.NotifyTopologyUpdate(oldTopology, newTopology)
+	}
+}
+
+func (m *Manager) AddResourceFlavorUpdateWatcher(watcher ResourceFlavorUpdateWatcher) {
+	m.resourceFlavorUpdateWatchers = append(m.resourceFlavorUpdateWatchers, watcher)
+}
+
+func (m *Manager) NotifyResourceFlavorUpdateWatchers(oldRF, newRF *kueue.ResourceFlavor) {
+	for _, watcher := range m.resourceFlavorUpdateWatchers {
+		watcher.NotifyResourceFlavorUpdate(oldRF, newRF)
 	}
 }
 

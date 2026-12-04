@@ -538,3 +538,96 @@ func TestPlanWithResidualTASPod(t *testing.T) {
 		})
 	}
 }
+
+func TestPlanImplicitTASUnhealthyNodeWithResidualPodInMixedCQ(t *testing.T) {
+	features.SetFeatureGateDuringTest(t, features.TASResidualPodAccounting, true)
+	log := testr.New(t)
+	ctx := ctrllog.IntoContext(t.Context(), log)
+
+	cache := schdcache.New(utiltesting.NewFakeClient())
+	cache.AddOrUpdateResourceFlavor(log, utiltestingapi.MakeResourceFlavor(tasTestFlavor).
+		NodeLabel("tas", "true").TopologyName("topology").Obj())
+	cache.AddOrUpdateResourceFlavor(log, utiltestingapi.MakeResourceFlavor("non-tas-flavor").
+		NodeLabel("non-tas", "true").Obj())
+	cache.AddOrUpdateTopology(log, utiltestingapi.MakeTopology("topology").Levels(corev1.LabelHostname).Obj())
+	cache.TASCache().SyncNode(testingnode.MakeNode("node-1").
+		Label("tas", "true").Label(corev1.LabelHostname, "node-1").
+		StatusAllocatable(corev1.ResourceList{
+			corev1.ResourceCPU:  resource.MustParse("4"),
+			corev1.ResourcePods: resource.MustParse("32"),
+		}).NotReady().Obj())
+	cache.TASCache().SyncNode(testingnode.MakeNode("node-2").
+		Label("tas", "true").Label(corev1.LabelHostname, "node-2").
+		StatusAllocatable(corev1.ResourceList{
+			corev1.ResourceCPU:  resource.MustParse("4"),
+			corev1.ResourcePods: resource.MustParse("32"),
+		}).Ready().Obj())
+	if err := cache.AddClusterQueue(ctx, utiltestingapi.MakeClusterQueue(tasTestCQ).
+		ResourceGroup(
+			*utiltestingapi.MakeFlavorQuotas(tasTestFlavor).Resource(corev1.ResourceCPU, "10").Obj(),
+			*utiltestingapi.MakeFlavorQuotas("non-tas-flavor").Resource(corev1.ResourceCPU, "10").Obj(),
+		).Obj()); err != nil {
+		t.Fatalf("adding ClusterQueue: %v", err)
+	}
+
+	admitted := utiltestingapi.MakeWorkload("implicit-wl", "default").
+		UnhealthyNodes("node-1").
+		PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 1).
+			Request(corev1.ResourceCPU, "3").Obj()).
+		ReserveQuotaAt(utiltestingapi.MakeAdmission(tasTestCQ).
+			PodSets(utiltestingapi.MakePodSetAssignment(kueue.DefaultPodSetName).
+				Assignment(corev1.ResourceCPU, tasTestFlavor, "3").
+				TopologyAssignment(utiltestingapi.MakeTopologyAssignment([]string{corev1.LabelHostname}).
+					Domain(utiltestingapi.MakeTopologyDomainAssignment([]string{"node-1"}, 1).Obj()).Obj()).Obj()).Obj(), time.Now()).
+		AdmittedAt(true, time.Now()).
+		Obj()
+	if !cache.AddOrUpdateWorkload(ctx, log, admitted) {
+		t.Fatal("adding admitted implicit-TAS workload")
+	}
+
+	// A deleting residual Pod occupies node-2 so replacement only fits once it terminates.
+	deletingPod := &corev1.Pod{
+		Namespace:         "default",
+		Name:              "deleting-pod",
+		UID:               types.UID("deleting-pod-uid"),
+		Annotations:       map[string]string{kueue.WorkloadAnnotation: "released"},
+		DeletionTimestamp: new(metav1.Now()),
+		Spec: corev1.PodSpec{
+			NodeName: "node-2",
+			Containers: []corev1.Container{{
+				Name: "main",
+				Resources: corev1.ResourceRequirements{
+					Requests: corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("2")},
+				},
+			}},
+		},
+	}
+	cache.TASCache().UpdateTASPodUsage(deletingPod, log)
+
+	snapshot, err := cache.Snapshot(ctx)
+	if err != nil {
+		t.Fatalf("snapshot: %v", err)
+	}
+	wlInfo := workload.NewInfo(log, admitted)
+	wlInfo.ClusterQueue = tasTestCQ
+	preemptor := preemption.New(utiltesting.NewFakeClient(), workload.Ordering{}, &utiltesting.EventRecorder{}, nil, false,
+		clocktesting.NewFakeClock(time.Now()), nil, preemptexpectations.New(), nil, nil)
+	assigner := flavorassigner.New(wlInfo, snapshot.ClusterQueue(tasTestCQ), snapshot.ResourceFlavors, false,
+		preemption.NewOracle(preemptor, snapshot), nil, configapi.QuotaCheckBlockUndeclared, resources.NewResourceFormatter(), 0)
+	asgn := assigner.AssignFlavors(ctx, log, nil)
+	if got := asgn.RepresentativeMode(); got != flavorassigner.Fit {
+		t.Fatalf("initial quota mode=%v, want Fit", got)
+	}
+
+	before := freeCapacity(t, snapshot)
+	plan := NewPlanner(wlInfo, snapshot, preemptor, assigner, snapshot.NativeNodeEvaluator).Plan(ctx, &asgn)
+	if got := plan.Assignment.RepresentativeMode(); got != flavorassigner.DeferredFit {
+		t.Fatalf("plan mode=%v, want DeferredFit", got)
+	}
+	if !asgn.WaitingForResidualTASPods {
+		t.Fatal("expected WaitingForResidualTASPods to be true")
+	}
+	if after := freeCapacity(t, snapshot); after != before {
+		t.Fatalf("probe changed TAS free capacity: before %s, after %s", before, after)
+	}
+}

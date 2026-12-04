@@ -516,6 +516,25 @@ func (s *TASFlavorSnapshot) usageDomain(domainID utiltas.TopologyDomainID) *doma
 	return s.usageDomains()[domainID]
 }
 
+// usageDomainIDForNode returns the domain ID that TAS usage for nodeName is
+// recorded against in this snapshot: the leaf itself when the topology declares
+// the lowest level directly, or the leaf's parent when a virtual hostname leaf
+// was injected.
+func (s *TASFlavorSnapshot) usageDomainIDForNode(nodeName string) (utiltas.TopologyDomainID, bool) {
+	leafID, ok := s.nodeToDomain[nodeName]
+	if !ok {
+		return "", false
+	}
+	if !s.virtualHostname {
+		return leafID, true
+	}
+	leaf := s.leaves[leafID]
+	if leaf == nil || leaf.parent == nil {
+		return "", false
+	}
+	return leaf.parent.id, true
+}
+
 // addTASUsageForHeldDomains adds usage only for the usage domains this snapshot
 // holds. Cross-flavor aggregation can cover far more domains than the flavor
 // selects, so it walks whichever side is smaller.

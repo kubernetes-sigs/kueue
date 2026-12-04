@@ -309,6 +309,187 @@ func WithAfsUsageLedger(ledger *queueafs.AfsUsageLedger) SnapshotOption {
 	}
 }
 
+// domainCoveredByFlavor reports whether a domain reservation from srcSnap was
+// charged onto srcSnap itself or, for hostname-level topologies, propagated
+// via aggregatedDomainUsages onto another hostname-level flavor snapshot.
+func domainCoveredByFlavor(
+	srcSnap *TASFlavorSnapshot,
+	hostnameLeafTASFlavors map[kueue.ResourceFlavorReference]*TASFlavorSnapshot,
+	domID utiltas.TopologyDomainID,
+) bool {
+	if srcSnap.hasDomain(domID) {
+		return true
+	}
+	if !srcSnap.declaresHostnameLevel() {
+		return false
+	}
+	for _, dstSnap := range hostnameLeafTASFlavors {
+		if dstSnap != srcSnap && dstSnap.hasDomain(domID) {
+			return true
+		}
+	}
+	return false
+}
+
+// recordCoveredDomain records every snapshot that received the TAS reservation
+// for domID from srcSnap (srcSnap itself and, for hostname-level topologies,
+// any hostname-level snapshot that received it through aggregatedDomainUsages).
+func recordCoveredDomain(
+	srcSnap *TASFlavorSnapshot,
+	hostnameLeafTASFlavors map[kueue.ResourceFlavorReference]*TASFlavorSnapshot,
+	domID utiltas.TopologyDomainID,
+	out map[*TASFlavorSnapshot]sets.Set[utiltas.TopologyDomainID],
+) {
+	if srcSnap.hasDomain(domID) {
+		if out[srcSnap] == nil {
+			out[srcSnap] = sets.New[utiltas.TopologyDomainID]()
+		}
+		out[srcSnap].Insert(domID)
+	}
+	if !srcSnap.declaresHostnameLevel() {
+		return
+	}
+	for _, dstSnap := range hostnameLeafTASFlavors {
+		if dstSnap != srcSnap && dstSnap.hasDomain(domID) {
+			if out[dstSnap] == nil {
+				out[dstSnap] = sets.New[utiltas.TopologyDomainID]()
+			}
+			out[dstSnap].Insert(domID)
+		}
+	}
+}
+
+// hasTrackedDomain reports whether srcSnap (or, for hostname-level topologies,
+// another hostname-level snapshot receiving its aggregated usage) tracks at
+// least one of the workload's recorded TAS domain IDs. When a flavor switched
+// to a Topology with an incompatible lowest level while a workload remained
+// admitted, none of its recorded domain IDs exist in any receiving snapshot,
+// so omitting it from reserved lets TASResidualPodAccounting account its bound
+// Pods on their nodes.
+func hasTrackedDomain(
+	srcSnap *TASFlavorSnapshot,
+	hostnameLeafTASFlavors map[kueue.ResourceFlavorReference]*TASFlavorSnapshot,
+	domReqs []workload.TopologyDomainRequests,
+) bool {
+	for _, req := range domReqs {
+		if domainCoveredByFlavor(srcSnap, hostnameLeafTASFlavors, utiltas.DomainID(req.Values)) {
+			return true
+		}
+	}
+	return false
+}
+
+func podSetAllDomainsCovered(
+	ps workload.PodSetResources,
+	reclaimable bool,
+	reservedFlavors sets.Set[kueue.ResourceFlavorReference],
+	tasSnapshots map[kueue.ResourceFlavorReference]*TASFlavorSnapshot,
+	hostnameLeafTASFlavors map[kueue.ResourceFlavorReference]*TASFlavorSnapshot,
+) bool {
+	if ps.TopologyRequest == nil || len(ps.TopologyRequest.DomainRequests) == 0 || (reclaimable && ps.Count == 0) {
+		return false
+	}
+	for _, req := range ps.TopologyRequest.DomainRequests {
+		domID := utiltas.DomainID(req.Values)
+		covered := false
+		for _, flv := range ps.Flavors {
+			if !reservedFlavors.Has(flv) {
+				continue
+			}
+			if tasSnap := tasSnapshots[flv]; tasSnap != nil && domainCoveredByFlavor(tasSnap, hostnameLeafTASFlavors, domID) {
+				covered = true
+				break
+			}
+		}
+		if !covered {
+			return false
+		}
+	}
+	return true
+}
+
+// buildTASReservedWorkload computes which PodSets and domains of info are still
+// backed by a surviving TASFlavorSnapshot. When every required domain of every
+// PodSet is covered, the returned entry keeps partial=false (the zero-allocation
+// fast path). When one or more PodSets or domains lost their TAS reservation
+// (for example, because a flavor had topologyName unset, switched to an
+// incompatible Topology, or stopped selecting a node while another PodSet or
+// domain remains reserved), partial=true restricts coverage to the surviving
+// PodSet domains so uncovered Pods remain accounted as physical usage without
+// double-counting covered ones.
+func buildTASReservedWorkload(
+	info *workload.Info,
+	reservedFlavors sets.Set[kueue.ResourceFlavorReference],
+	tasSnapshots map[kueue.ResourceFlavorReference]*TASFlavorSnapshot,
+	hostnameLeafTASFlavors map[kueue.ResourceFlavorReference]*TASFlavorSnapshot,
+) (tasReservedWorkload, bool) {
+	reclaimable := features.Enabled(features.ReclaimablePods)
+	partial := false
+	for _, ps := range info.TotalRequests {
+		if !podSetAllDomainsCovered(ps, reclaimable, reservedFlavors, tasSnapshots, hostnameLeafTASFlavors) {
+			partial = true
+			break
+		}
+	}
+	if !partial {
+		return tasReservedWorkload{info: info}, true
+	}
+
+	coveredPodSetDomains := make(map[kueue.PodSetReference][]coveredFlavorDomains)
+	coveredAllBySnap := make(map[*TASFlavorSnapshot]sets.Set[utiltas.TopologyDomainID])
+	for _, ps := range info.TotalRequests {
+		if ps.TopologyRequest == nil || len(ps.TopologyRequest.DomainRequests) == 0 || (reclaimable && ps.Count == 0) {
+			continue
+		}
+		psBySnap := make(map[*TASFlavorSnapshot]sets.Set[utiltas.TopologyDomainID])
+		seenFlavors := sets.New[kueue.ResourceFlavorReference]()
+		for _, flv := range ps.Flavors {
+			if seenFlavors.Has(flv) || !reservedFlavors.Has(flv) {
+				continue
+			}
+			seenFlavors.Insert(flv)
+			tasSnap := tasSnapshots[flv]
+			if tasSnap == nil {
+				continue
+			}
+			for _, req := range ps.TopologyRequest.DomainRequests {
+				recordCoveredDomain(tasSnap, hostnameLeafTASFlavors, utiltas.DomainID(req.Values), psBySnap)
+			}
+		}
+		if len(psBySnap) == 0 {
+			continue
+		}
+		entries := make([]coveredFlavorDomains, 0, len(psBySnap))
+		for dstSnap, domains := range psBySnap {
+			entries = append(entries, coveredFlavorDomains{
+				tasSnap: dstSnap,
+				domains: domains,
+			})
+			if coveredAllBySnap[dstSnap] == nil {
+				coveredAllBySnap[dstSnap] = sets.New[utiltas.TopologyDomainID]()
+			}
+			coveredAllBySnap[dstSnap].Insert(domains.UnsortedList()...)
+		}
+		coveredPodSetDomains[ps.Name] = entries
+	}
+	if len(coveredAllBySnap) == 0 {
+		return tasReservedWorkload{}, false
+	}
+	coveredDomains := make([]coveredFlavorDomains, 0, len(coveredAllBySnap))
+	for dstSnap, domains := range coveredAllBySnap {
+		coveredDomains = append(coveredDomains, coveredFlavorDomains{
+			tasSnap: dstSnap,
+			domains: domains,
+		})
+	}
+	return tasReservedWorkload{
+		info:                 info,
+		partial:              true,
+		coveredPodSetDomains: coveredPodSetDomains,
+		coveredDomains:       coveredDomains,
+	}, true
+}
+
 // Snapshot returns a point-in-time copy of the ClusterQueue and Cohort trees for
 // one scheduling cycle. Quota is fixed for the snapshot's lifetime while Usage is
 // cloned, so callers can simulate admission and preemption against it without
@@ -389,7 +570,6 @@ func (c *Cache) snapshotTASFlavors(
 	snap *Snapshot,
 ) (map[kueue.ResourceFlavorReference]*TASFlavorSnapshot, error) {
 	flvTASCache := c.tasCache.Clone()
-	reserved := c.reservedTASWorkloads(flvTASCache)
 
 	snap.hostnameLeafTASFlavors = make(map[kueue.ResourceFlavorReference]*TASFlavorSnapshot)
 	aggregatedDomainUsages := make(map[utiltas.TopologyDomainID]resources.Requests)
@@ -416,40 +596,65 @@ func (c *Cache) snapshotTASFlavors(
 		}
 	}
 
+	reserved := c.reservedTASWorkloads(flvTASCache, tasSnapshots, snap.hostnameLeafTASFlavors)
 	c.applyResidualTASUsage(snap, tasSnapshots, reserved)
 	return tasSnapshots, nil
 }
 
-func (c *Cache) reservedTASWorkloads(flvTASCache map[kueue.ResourceFlavorReference]*TASFlavorCache) map[workload.Reference]*workload.Info {
+func (c *Cache) reservedTASWorkloads(
+	flvTASCache map[kueue.ResourceFlavorReference]*TASFlavorCache,
+	tasSnapshots map[kueue.ResourceFlavorReference]*TASFlavorSnapshot,
+	hostnameLeafTASFlavors map[kueue.ResourceFlavorReference]*TASFlavorSnapshot,
+) map[workload.Reference]tasReservedWorkload {
 	if !features.Enabled(features.TASResidualPodAccounting) {
 		return nil
 	}
-	reserved := make(map[workload.Reference]*workload.Info)
-	for _, flavorCache := range flvTASCache {
-		c.collectFlavorReservedWorkloads(flavorCache, reserved)
+	reservedFlavors := make(map[workload.Reference]sets.Set[kueue.ResourceFlavorReference])
+	for flavor, flavorCache := range flvTASCache {
+		collectFlavorReservedWorkloads(flavor, flavorCache, tasSnapshots[flavor], hostnameLeafTASFlavors, reservedFlavors)
 	}
-	return reserved
-}
-
-func (c *Cache) collectFlavorReservedWorkloads(flavorCache *TASFlavorCache, reserved map[workload.Reference]*workload.Info) {
-	flavorCache.RLock()
-	defer flavorCache.RUnlock()
-
-	for ref := range flavorCache.wlUsage {
+	reserved := make(map[workload.Reference]tasReservedWorkload, len(reservedFlavors))
+	for ref, flvs := range reservedFlavors {
 		cq := c.hm.ClusterQueue(c.workloadAssignedQueues[ref])
 		if cq == nil {
 			continue
 		}
-		if info := cq.Workloads[ref]; info != nil {
-			reserved[ref] = info
+		info := cq.Workloads[ref]
+		if info == nil {
+			continue
 		}
+		if entry, ok := buildTASReservedWorkload(info, flvs, tasSnapshots, hostnameLeafTASFlavors); ok {
+			reserved[ref] = entry
+		}
+	}
+	return reserved
+}
+
+func collectFlavorReservedWorkloads(
+	flavor kueue.ResourceFlavorReference,
+	flavorCache *TASFlavorCache,
+	tasSnap *TASFlavorSnapshot,
+	hostnameLeafTASFlavors map[kueue.ResourceFlavorReference]*TASFlavorSnapshot,
+	reservedFlavors map[workload.Reference]sets.Set[kueue.ResourceFlavorReference],
+) {
+	flavorCache.RLock()
+	defer flavorCache.RUnlock()
+
+	for ref, domReqs := range flavorCache.wlUsage {
+		if !hasTrackedDomain(tasSnap, hostnameLeafTASFlavors, domReqs) {
+			continue
+		}
+		if reservedFlavors[ref] == nil {
+			reservedFlavors[ref] = sets.New[kueue.ResourceFlavorReference]()
+		}
+		reservedFlavors[ref].Insert(flavor)
 	}
 }
 
 func (c *Cache) applyResidualTASUsage(
 	snap *Snapshot,
 	tasSnapshots map[kueue.ResourceFlavorReference]*TASFlavorSnapshot,
-	reserved map[workload.Reference]*workload.Info,
+	reserved map[workload.Reference]tasReservedWorkload,
 ) {
 	unreservedTASUsage, residualTASPods := c.tasCache.nonTasUsageCache.unreservedTASUsageAndPods(reserved)
 	snap.residualTASPods = residualTASPods
