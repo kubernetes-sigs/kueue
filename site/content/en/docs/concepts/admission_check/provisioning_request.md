@@ -107,6 +107,7 @@ It offers two options:
   - `spec.containers[*].resources.requests`
   - `spec.initContainers[*].resources.requests`
   - `spec.resources`
+  - `spec.overhead`
   - `spec.nodeSelector`
   - `spec.tolerations`
   - `spec.affinity`

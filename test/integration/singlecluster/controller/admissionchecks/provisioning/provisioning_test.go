@@ -1793,6 +1793,68 @@ var _ = ginkgo.Describe("Provisioning", ginkgo.Label("controller:provisioning", 
 			})
 		})
 
+		ginkgo.It("Should keep PodSets with different RuntimeClass overheads in separate PodTemplates", func() {
+			smallOverhead := corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("100m")}
+			largeOverhead := corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("500m")}
+			// Like the Pods of a group, the PodSets carry the overhead of their RuntimeClass.
+			rcWl := utiltestingapi.MakeWorkload("wl-runtime-class", ns.Name).
+				Queue(kueue.LocalQueueName(lq.Name)).
+				PodSets(
+					*utiltestingapi.MakePodSet("small", 1).
+						Request(corev1.ResourceCPU, "1").
+						RuntimeClass("runc-small").
+						PodOverHead(smallOverhead).
+						Image("image").
+						Obj(),
+					*utiltestingapi.MakePodSet("large", 1).
+						Request(corev1.ResourceCPU, "1").
+						RuntimeClass("runc-large").
+						PodOverHead(largeOverhead).
+						Image("image").
+						Obj(),
+				).
+				Obj()
+			behavioral.MustCreate(ctx, k8sClient, rcWl)
+			rcWlKey := client.ObjectKeyFromObject(rcWl)
+			rcReqKey := types.NamespacedName{
+				Namespace: rcWlKey.Namespace,
+				Name:      provisioning.ProvisioningRequestName(rcWlKey.Name, kueue.AdmissionCheckReference(ac.Name), 1),
+			}
+
+			ginkgo.By("Setting the quota reservation to the workload", func() {
+				integration.SetQuotaReservation(ctx, k8sClient, rcWlKey, utiltestingapi.MakeAdmission(kueue.ClusterQueueReference(cq.Name)).
+					PodSets(
+						utiltestingapi.MakePodSetAssignment("small").
+							Assignment(corev1.ResourceCPU, kueue.ResourceFlavorReference(rf.Name), "1100m").
+							Obj(),
+						utiltestingapi.MakePodSetAssignment("large").
+							Assignment(corev1.ResourceCPU, kueue.ResourceFlavorReference(rf.Name), "1500m").
+							Obj(),
+					).
+					Obj())
+			})
+
+			ginkgo.By("Checking that the large PodSet has a PodTemplate of its own, with its overhead", func() {
+				gomega.Eventually(func(g gomega.Gomega) {
+					g.Expect(k8sClient.Get(ctx, rcReqKey, &createdRequest)).Should(gomega.Succeed())
+				}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
+				gomega.Expect(createdRequest.Spec.PodSets).To(gomega.BeComparableTo([]autoscaling.PodSet{
+					{PodTemplateRef: autoscaling.Reference{Name: fmt.Sprintf("ppt-%s-small", rcReqKey.Name)}, Count: 1},
+					{PodTemplateRef: autoscaling.Reference{Name: fmt.Sprintf("ppt-%s-large", rcReqKey.Name)}, Count: 1},
+				}))
+
+				largeTemplate := &corev1.PodTemplate{}
+				largeTemplateKey := types.NamespacedName{
+					Namespace: createdRequest.Namespace,
+					Name:      createdRequest.Spec.PodSets[1].PodTemplateRef.Name,
+				}
+				gomega.Eventually(func(g gomega.Gomega) {
+					g.Expect(k8sClient.Get(ctx, largeTemplateKey, largeTemplate)).Should(gomega.Succeed())
+				}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
+				gomega.Expect(largeTemplate.Template.Spec.Overhead).To(gomega.BeComparableTo(largeOverhead))
+			})
+		})
+
 		expectNodeSelector := func(podSet autoscaling.PodSet, want map[string]string) {
 			ginkgo.GinkgoHelper()
 			template := &corev1.PodTemplate{}
