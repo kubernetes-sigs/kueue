@@ -19,6 +19,7 @@ package dra
 import (
 	"context"
 	"fmt"
+	"strings"
 	"slices"
 
 	corev1 "k8s.io/api/core/v1"
@@ -318,6 +319,13 @@ func GetResourceRequestsForResourceClaimTemplates(
 			if len(fieldErrs) > 0 {
 				// Prefix the field paths with the podset and resource claim context
 				for _, fieldErr := range fieldErrs {
+					if fieldErr.Type == field.ErrorTypeNotFound && strings.HasSuffix(fieldErr.Field, "exactly.deviceClassName") {
+						allErrs = append(allErrs, field.NotFound(
+							field.NewPath("spec", "podSets").Index(i).Child("template", "spec", "resourceClaims").Index(j).Child("resourceClaimTemplateName"),
+							fmt.Sprintf("DeviceClass %s is not mapped in DRA configuration for podset %s", fieldErr.BadValue, ps.Name),
+						))
+						continue
+					}
 					allErrs = append(allErrs, &field.Error{
 						Type:     fieldErr.Type,
 						Field:    field.NewPath("spec", "podSets").Index(i).Child("template", "spec", "resourceClaims").Index(j).String() + "." + fieldErr.Field,

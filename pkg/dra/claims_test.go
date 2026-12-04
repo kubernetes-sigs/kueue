@@ -129,7 +129,7 @@ func Test_GetResourceRequests(t *testing.T) {
 			extraObjects: []runtime.Object{testingdra.MakeDeviceClass("test-deviceclass-1").Obj()},
 			mappings:     []configapi.DeviceClassMapping{},
 			wantErr: field.ErrorList{
-				field.NotFound(field.NewPath("spec", "podSets").Index(0).Child("template", "spec", "resourceClaims").Index(0).Child("devices", "requests").Index(0).Child("exactly", "deviceClassName"), ""),
+				field.NotFound(field.NewPath("spec", "podSets").Index(0).Child("template", "spec", "resourceClaims").Index(0).Child("resourceClaimTemplateName"), ""),
 			},
 		},
 		"Two containers each using different claim templates": {
@@ -1997,7 +1997,7 @@ func Test_GetResourceRequests(t *testing.T) {
 			},
 			wantErr: field.ErrorList{
 				field.NotFound(
-					field.NewPath("spec", "podSets").Index(0).Child("template", "spec", "resourceClaims").Index(0).Child("devices", "requests").Index(0).Child("exactly", "deviceClassName"),
+					field.NewPath("spec", "podSets").Index(0).Child("template", "spec", "resourceClaims").Index(0).Child("resourceClaimTemplateName"),
 					"",
 				),
 			},
@@ -2157,7 +2157,7 @@ func Test_GetResourceRequests(t *testing.T) {
 			excluded:     []corev1.ResourceName{"channel.example.com"},
 			featureGates: map[featuregate.Feature]bool{features.KueueDRAExcludeDeviceClasses: false},
 			wantErr: field.ErrorList{
-				field.NotFound(field.NewPath("spec", "podSets").Index(0).Child("template", "spec", "resourceClaims").Index(0).Child("devices", "requests").Index(0).Child("exactly", "deviceClassName"), ""),
+				field.NotFound(field.NewPath("spec", "podSets").Index(0).Child("template", "spec", "resourceClaims").Index(0).Child("resourceClaimTemplateName"), ""),
 			},
 		},
 		"Unmapped DeviceClass missing from the exclude list returns error": {
@@ -2174,7 +2174,7 @@ func Test_GetResourceRequests(t *testing.T) {
 			},
 			excluded: []corev1.ResourceName{"nic.example.com"},
 			wantErr: field.ErrorList{
-				field.NotFound(field.NewPath("spec", "podSets").Index(0).Child("template", "spec", "resourceClaims").Index(0).Child("devices", "requests").Index(0).Child("exactly", "deviceClassName"), ""),
+				field.NotFound(field.NewPath("spec", "podSets").Index(0).Child("template", "spec", "resourceClaims").Index(0).Child("resourceClaimTemplateName"), ""),
 			},
 		},
 		"CEL selector on an excluded DeviceClass skips the ResourceSlice check": {
