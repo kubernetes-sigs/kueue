@@ -548,6 +548,13 @@ const (
 	// rack of CPU-only nodes passes for a Workload requesting devices.
 	TASNodeFeasibilityForAllLevels featuregate.Feature = "TASNodeFeasibilityForAllLevels"
 
+	// owner: @guming-learning
+	// kep: https://github.com/kubernetes-sigs/kueue/tree/main/keps/2724-topology-aware-scheduling
+	// Enables independent required-topology placement for two fixed PodSets
+	// within a shared group topology domain.
+	// Requires TopologyAwareScheduling and TASNodeFeasibilityForAllLevels.
+	TASIndependentPodSetGroups featuregate.Feature = "TASIndependentPodSetGroups"
+
 	// owner: @sohankunkerkar
 	// kep: https://github.com/kubernetes-sigs/kueue/tree/main/keps/2724-topology-aware-scheduling
 	// issue: https://github.com/kubernetes-sigs/kueue/issues/15373
@@ -1155,6 +1162,7 @@ var defaultFeatureGateDependencies = map[featuregate.Feature][]featuregate.Featu
 	TASRejectFalseUnconstrainedTopology:                 {TopologyAwareScheduling},
 	UnadmittedWorkloadsExplicitStatus:                   {UnadmittedWorkloadsObservability},
 	TASNodeFeasibilityForAllLevels:                      {TopologyAwareScheduling},
+	TASIndependentPodSetGroups:                          {TopologyAwareScheduling, TASNodeFeasibilityForAllLevels},
 	TASLeaderPodSetFeasibility:                          {TopologyAwareScheduling},
 	TASRecomputeAssignmentWithinSchedulingCycle:         {TopologyAwareScheduling},
 	ElasticJobsViaWorkloadSlicesWithTAS:                 {ElasticJobsViaWorkloadSlices, TopologyAwareScheduling},
@@ -1454,6 +1462,9 @@ var defaultVersionedFeatureGates = map[featuregate.Feature]featuregate.Versioned
 	},
 	TASNodeFeasibilityForAllLevels: {
 		{Version: version.MustParse("0.20"), Default: true, PreRelease: featuregate.Beta},
+	},
+	TASIndependentPodSetGroups: {
+		{Version: version.MustParse("0.22"), Default: false, PreRelease: featuregate.Alpha},
 	},
 	TASLeaderPodSetFeasibility: {
 		{Version: version.MustParse("0.20"), Default: true, PreRelease: featuregate.Beta},

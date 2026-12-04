@@ -1031,6 +1031,11 @@ func (s *TASFlavorSnapshot) findGroupAssignments(
 	laterGroups bool,
 ) string {
 	opts := state.opts
+	if slices.ContainsFunc(trs, func(tr TASPodSetRequests) bool {
+		return tr.PodSet.TopologyRequest != nil && tr.PodSet.TopologyRequest.PodSetGroupRequiredTopology != nil
+	}) {
+		return s.assignIndependentPodSetGroup(ctx, trs, state.assumedUsage, opts, state.result)
+	}
 	// opts.workload is unset on some call paths (e.g. simulateEmpty probing).
 	var wlObj *kueue.Workload
 	if opts.workload != nil {
