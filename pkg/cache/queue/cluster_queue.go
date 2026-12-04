@@ -309,9 +309,9 @@ func newClusterQueueImpl(ctx context.Context, cl *metrics.CustomLabels, wo workl
 		options.afsUsageLedger,
 	)
 	variantParents := newVariantParentCounts(cl)
-	variantParents.parents = options.parentLabels
+	variantParents.parentLabels = options.parentLabels
 	lqCounts := newLocalQueueCounts(cl)
-	lqCounts.parents = options.parentLabels
+	lqCounts.parentLabels = options.parentLabels
 	return &ClusterQueue{
 		workloads: &PendingWorkloads{
 			customLabels:          cl,

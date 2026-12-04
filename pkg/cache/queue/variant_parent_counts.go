@@ -53,10 +53,10 @@ type variantParentCounts struct {
 	activeLabels       variantLabelCounts
 	inadmissibleLabels variantLabelCounts
 	inflightLabels     variantLabelCounts
-	// parents holds the label values of the Parent Workloads, and may be nil.
-	parents *parentLabels
-	// tally counts each Parent once, so the pending breakdown is a copy rather than a walk over the Parents.
-	tally *parentTally
+	// parentLabels holds the label values of the Parent Workloads, and may be nil.
+	parentLabels *parentLabels
+	// parentCounts counts each Parent once, so the pending breakdown is a copy rather than a walk over the Parents.
+	parentCounts *parentCounts
 }
 
 func newVariantParentCounts(cl *metrics.CustomLabels) *variantParentCounts {
@@ -69,7 +69,7 @@ func newVariantParentCounts(cl *metrics.CustomLabels) *variantParentCounts {
 		activeLabels:       make(variantLabelCounts),
 		inadmissibleLabels: make(variantLabelCounts),
 		inflightLabels:     make(variantLabelCounts),
-		tally:              newParentTally(),
+		parentCounts:       newParentCounts(),
 	}
 }
 
@@ -109,7 +109,7 @@ func removeVariant(counts map[workload.Reference]int, wInfo *workload.Info) {
 func (s *variantParentCounts) track(counts map[workload.Reference]int, labels variantLabelCounts, active bool, wInfo *workload.Info) {
 	addVariant(counts, wInfo)
 	labels.add(s.customLabels, wInfo)
-	s.tally.trackVariant(s.customLabels, active, wInfo)
+	s.parentCounts.trackVariant(s.customLabels, active, wInfo)
 	s.refresh(variantParentKey(wInfo))
 }
 
@@ -118,17 +118,17 @@ func (s *variantParentCounts) track(counts map[workload.Reference]int, labels va
 func (s *variantParentCounts) untrack(counts map[workload.Reference]int, labels variantLabelCounts, active bool, wInfo *workload.Info) {
 	removeVariant(counts, wInfo)
 	labels.remove(s.customLabels, wInfo)
-	s.tally.untrackVariant(s.customLabels, active, wInfo)
+	s.parentCounts.untrackVariant(s.customLabels, active, wInfo)
 	s.refresh(variantParentKey(wInfo))
 }
 
-// refresh recounts the Parent key in the tally.
+// refresh recounts the Parent key in parentCounts.
 // Must be called with rwm held for writing.
 func (s *variantParentCounts) refresh(key workload.Reference) {
 	if key == "" || !s.customLabels.KindConfigured(config.SourceKindWorkload) {
 		return
 	}
-	s.tally.refresh(key, s.parents.get(key), s.inadmissibleLabels[key], s.activeLabels[key], s.inflightLabels[key])
+	s.parentCounts.refresh(key, s.parentLabels.get(key), s.inadmissibleLabels[key], s.activeLabels[key], s.inflightLabels[key])
 }
 
 // refreshParent recounts the Parent key after its label values changed.
@@ -222,11 +222,11 @@ func (s *variantParentCounts) excess() (int, int) {
 }
 
 // replaceVariants counts each Parent once in the active and inadmissible trackers, keyed by Workload custom label values, like excess does for the totals.
-// The tally keeps a zero count for every label set a Parent has counted under, so the series of a label set no Parent counts under any more are cleared.
+// parentCounts keeps a zero count for every label set a Parent has counted under, so the series of a label set no Parent counts under any more are cleared.
 func (s *variantParentCounts) replaceVariants(active, inadmissible *metrics.LabelValsTracker) {
 	s.rwm.RLock()
 	defer s.rwm.RUnlock()
-	s.tally.replaceVariants(active, inadmissible)
+	s.parentCounts.replaceVariants(active, inadmissible)
 }
 
 // variantExcess returns how many Variants in the active, inflight and
@@ -297,7 +297,7 @@ func (v variantLabelCounts) remove(cl *metrics.CustomLabels, wInfo *workload.Inf
 // It is active when any of its Variants is active or inflight, and inadmissible otherwise.
 // It counts under the label values of the Parent Workload, so the per-label counts add up to the totals.
 // A nil map or tracker counts as empty.
-// parentTally keeps the same result up to date instead of walking the Parents.
+// parentCounts keeps the same result up to date instead of walking the Parents.
 func subtractVariantExcess(
 	active, inadmissible *metrics.LabelValsTracker,
 	activeVariants, inadmissibleVariants, inflightVariants variantLabelCounts,
@@ -360,9 +360,9 @@ func parentLabelVals(parent *metrics.LabelValsTracker, variants ...*metrics.Labe
 	return slices.Clone(chosen.OrderedList())
 }
 
-// parentTally counts each Parent with pending Variants once, in one status and under one label set, like subtractVariantExcess.
+// parentCounts counts each Parent with pending Variants once, in one status and under one label set, like subtractVariantExcess.
 // It is updated whenever the Variants or the labels of a Parent change, so a read is a copy rather than a walk over the Parents.
-type parentTally struct {
+type parentCounts struct {
 	// counted keeps the status and the label values that each Parent counts under.
 	counted map[workload.Reference]countedParent
 	// activeParents and inadmissibleParents count the Parents per label set.
@@ -379,8 +379,8 @@ type countedParent struct {
 	labelVals []string
 }
 
-func newParentTally() *parentTally {
-	return &parentTally{
+func newParentCounts() *parentCounts {
+	return &parentCounts{
 		counted:              make(map[workload.Reference]countedParent),
 		activeParents:        metrics.NewLabelValsTracker(),
 		inadmissibleParents:  metrics.NewLabelValsTracker(),
@@ -389,14 +389,14 @@ func newParentTally() *parentTally {
 	}
 }
 
-func (t *parentTally) parents(active bool) *metrics.LabelValsTracker {
+func (t *parentCounts) parents(active bool) *metrics.LabelValsTracker {
 	if active {
 		return t.activeParents
 	}
 	return t.inadmissibleParents
 }
 
-func (t *parentTally) variants(active bool) *metrics.LabelValsTracker {
+func (t *parentCounts) variants(active bool) *metrics.LabelValsTracker {
 	if active {
 		return t.activeVariants
 	}
@@ -404,14 +404,14 @@ func (t *parentTally) variants(active bool) *metrics.LabelValsTracker {
 }
 
 // trackVariant counts wInfo in the active or inadmissible Variants when wInfo is a ConcurrentAdmission Variant and Workload custom labels are configured.
-func (t *parentTally) trackVariant(cl *metrics.CustomLabels, active bool, wInfo *workload.Info) {
+func (t *parentCounts) trackVariant(cl *metrics.CustomLabels, active bool, wInfo *workload.Info) {
 	if cl.KindConfigured(config.SourceKindWorkload) && variantParentKey(wInfo) != "" {
 		metrics.TrackWorkload(cl, t.variants(active), wInfo.Obj)
 	}
 }
 
 // untrackVariant reverts trackVariant.
-func (t *parentTally) untrackVariant(cl *metrics.CustomLabels, active bool, wInfo *workload.Info) {
+func (t *parentCounts) untrackVariant(cl *metrics.CustomLabels, active bool, wInfo *workload.Info) {
 	if cl.KindConfigured(config.SourceKindWorkload) && variantParentKey(wInfo) != "" {
 		metrics.UntrackWorkload(cl, t.variants(active), wInfo.Obj)
 	}
@@ -420,7 +420,7 @@ func (t *parentTally) untrackVariant(cl *metrics.CustomLabels, active bool, wInf
 // refresh recounts the Parent key from the label values of its Parent Workload and the label counts of its pending Variants.
 // The Parent is active when any of its Variants is active or inflight, inadmissible when only inadmissible ones are pending, and not counted otherwise.
 // A nil tracker counts as empty.
-func (t *parentTally) refresh(key workload.Reference, parent, inadmissible *metrics.LabelValsTracker, active ...*metrics.LabelValsTracker) {
+func (t *parentCounts) refresh(key workload.Reference, parent, inadmissible *metrics.LabelValsTracker, active ...*metrics.LabelValsTracker) {
 	if old, ok := t.counted[key]; ok {
 		t.parents(old.active).Add(metrics.ValsSetFrom(old.labelVals), -1)
 		delete(t.counted, key)
@@ -439,7 +439,7 @@ func (t *parentTally) refresh(key workload.Reference, parent, inadmissible *metr
 
 // replaceVariants replaces, in the active and inadmissible trackers, the counted Variants with their Parents.
 // The trackers must count the same Variants, so no count drops below zero.
-func (t *parentTally) replaceVariants(active, inadmissible *metrics.LabelValsTracker) {
+func (t *parentCounts) replaceVariants(active, inadmissible *metrics.LabelValsTracker) {
 	subtractCounts(active, t.activeVariants)
 	subtractCounts(inadmissible, t.inadmissibleVariants)
 	active.Merge(t.activeParents)

@@ -471,8 +471,8 @@ func TestPendingBreakdownCountsEachParentOnce(t *testing.T) {
 				if diff := cmp.Diff(0, leftover); diff != "" {
 					t.Errorf("Leftover per-Parent label trackers (-want,+got):\n%s", diff)
 				}
-				if diff := cmp.Diff(0, len(lqc.tallies)); diff != "" {
-					t.Errorf("Leftover LocalQueue tallies (-want,+got):\n%s", diff)
+				if diff := cmp.Diff(0, len(lqc.parentCounts)); diff != "" {
+					t.Errorf("Leftover LocalQueue parentCounts (-want,+got):\n%s", diff)
 				}
 			}
 			lqActive, lqInadmissible := cq.PendingBreakdownInLocalQueue(lqRef)
@@ -504,9 +504,9 @@ func TestLocalQueueTallyFollowsPendingVariants(t *testing.T) {
 	cq.PushOrUpdate(workload.NewInfo(log, wl.Clone().Name("variant-1").Label("team", "a").Creation(now.Add(time.Second)).ControllerReference(parentKind, "parent", "uid-parent").Obj()))
 	cq.PushOrUpdate(workload.NewInfo(log, wl.Clone().Name("regular").Label("team", "b").Creation(now.Add(2*time.Second)).Obj()))
 	cq.requeueIfNotPresent(log, cq.Pop(), false, RequeueReasonGeneric, "")
-	_, gotTally := cq.workloads.localQueueCounts.tallies[lqRef]
+	_, gotTally := cq.workloads.localQueueCounts.parentCounts[lqRef]
 	if !gotTally {
-		t.Error("With Variants: LocalQueue tally is missing")
+		t.Error("With Variants: LocalQueue Parent counts is missing")
 	}
 	active, inadmissible := cq.PendingBreakdownInLocalQueue(lqRef)
 	if diff := cmp.Diff(map[string]int{"a": 1, "b": 1}, nonZeroCounts(active)); diff != "" {
@@ -516,12 +516,12 @@ func TestLocalQueueTallyFollowsPendingVariants(t *testing.T) {
 		t.Errorf("With Variants: PendingBreakdownInLocalQueue() inadmissible (-want,+got):\n%s", diff)
 	}
 
-	// Deleting the last Variant drops the tally, while the regular Workload stays pending.
+	// Deleting the last Variant drops the Parent counts, while the regular Workload stays pending.
 	cq.Delete(log, workload.NewReference(defaultNamespace, "variant-0"))
 	cq.Delete(log, workload.NewReference(defaultNamespace, "variant-1"))
-	_, gotTally = cq.workloads.localQueueCounts.tallies[lqRef]
+	_, gotTally = cq.workloads.localQueueCounts.parentCounts[lqRef]
 	if gotTally {
-		t.Error("After deleting the Variants: LocalQueue tally is left behind")
+		t.Error("After deleting the Variants: LocalQueue Parent counts is left behind")
 	}
 	active, inadmissible = cq.PendingBreakdownInLocalQueue(lqRef)
 	if diff := cmp.Diff(map[string]int{"b": 1}, nonZeroCounts(active)); diff != "" {
@@ -531,12 +531,12 @@ func TestLocalQueueTallyFollowsPendingVariants(t *testing.T) {
 		t.Errorf("After deleting the Variants: PendingBreakdownInLocalQueue() inadmissible (-want,+got):\n%s", diff)
 	}
 
-	// New Variants recreate the tally, which counts each Parent once.
+	// New Variants recreate the Parent counts, which counts each Parent once.
 	cq.PushOrUpdate(workload.NewInfo(log, wl.Clone().Name("variant-2").Label("team", "b").Creation(now.Add(3*time.Second)).ControllerReference(parentKind, "parent-b", "uid-parent-b").Obj()))
 	cq.PushOrUpdate(workload.NewInfo(log, wl.Clone().Name("variant-3").Label("team", "b").Creation(now.Add(4*time.Second)).ControllerReference(parentKind, "parent-b", "uid-parent-b").Obj()))
-	_, gotTally = cq.workloads.localQueueCounts.tallies[lqRef]
+	_, gotTally = cq.workloads.localQueueCounts.parentCounts[lqRef]
 	if !gotTally {
-		t.Error("After adding Variants again: LocalQueue tally is missing")
+		t.Error("After adding Variants again: LocalQueue Parent counts is missing")
 	}
 	active, inadmissible = cq.PendingBreakdownInLocalQueue(lqRef)
 	if diff := cmp.Diff(map[string]int{"b": 2}, nonZeroCounts(active)); diff != "" {
@@ -589,15 +589,15 @@ func TestPendingBreakdownWithoutWorkloadCustomLabels(t *testing.T) {
 				t.Errorf("Per-Parent label trackers after status changes (-want,+got):\n%s", diff)
 			}
 
-			tally := cq.workloads.variantParents.tally
-			if diff := cmp.Diff(0, tally.activeVariants.Total()+tally.inadmissibleVariants.Total()); diff != "" {
-				t.Errorf("ClusterQueue tally Variants (-want,+got):\n%s", diff)
+			counts := cq.workloads.variantParents.parentCounts
+			if diff := cmp.Diff(0, counts.activeVariants.Total()+counts.inadmissibleVariants.Total()); diff != "" {
+				t.Errorf("ClusterQueue Parent counts Variants (-want,+got):\n%s", diff)
 			}
-			if diff := cmp.Diff(0, len(tally.counted)); diff != "" {
-				t.Errorf("ClusterQueue tally Parents (-want,+got):\n%s", diff)
+			if diff := cmp.Diff(0, len(counts.counted)); diff != "" {
+				t.Errorf("ClusterQueue Parent counts Parents (-want,+got):\n%s", diff)
 			}
-			if diff := cmp.Diff(0, len(cq.workloads.localQueueCounts.tallies)); diff != "" {
-				t.Errorf("LocalQueue tallies (-want,+got):\n%s", diff)
+			if diff := cmp.Diff(0, len(cq.workloads.localQueueCounts.parentCounts)); diff != "" {
+				t.Errorf("LocalQueue parentCounts (-want,+got):\n%s", diff)
 			}
 			// Without Workload custom labels the metrics report Pending(), and the breakdown stays a plain count of the pending workloads.
 			// The active count includes the inflight Variant.
@@ -700,8 +700,8 @@ func TestPendingBreakdownInLocalQueueWithoutVariantsCopiesOnce(t *testing.T) {
 	cq.PushOrUpdate(workload.NewInfo(log, wl.Clone().Name("regular-c").Label("team", "c").Creation(now.Add(2*time.Second)).Obj()))
 	cq.requeueIfNotPresent(log, cq.Pop(), false, RequeueReasonGeneric, "")
 	c := cq.workloads.localQueueCounts
-	if _, found := c.tallies[lqRef]; found {
-		t.Fatal("Unexpected LocalQueue tally without Variants")
+	if _, found := c.parentCounts[lqRef]; found {
+		t.Fatal("Unexpected LocalQueue Parent counts without Variants")
 	}
 
 	oneCopy := testing.AllocsPerRun(100, func() {
