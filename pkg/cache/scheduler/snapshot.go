@@ -731,9 +731,9 @@ func (s *Snapshot) SimulateRemovals(ctx context.Context, log logr.Logger, worklo
 }
 
 // isStuckResidualTASPod reports whether pod is deleting and its grace period
-// ended before the snapshot's stuck cutoff.
+// ended at or before the snapshot's stuck cutoff.
 func (s *Snapshot) isStuckResidualTASPod(pod tasPodUsageValue) bool {
-	return pod.deleting && !s.stuckResidualTASPodCutoff.IsZero() && pod.deletionDeadline.Before(s.stuckResidualTASPodCutoff)
+	return pod.deleting && !s.stuckResidualTASPodCutoff.IsZero() && !pod.deletionDeadline.After(s.stuckResidualTASPodCutoff)
 }
 
 // SimulateResidualTASPodRelease temporarily removes selected residual Pods'
@@ -744,10 +744,11 @@ func (s *Snapshot) isStuckResidualTASPod(pod tasPodUsageValue) bool {
 // may justify deferred admission, never admission while the Pods remain bound.
 // The caller must restore before using the snapshot again. onlyDevices
 // is whether it released only such devices and no Pod. Stuck deleting Pods
-// (see WithStuckResidualTASPodCutoff) are never selected.
-func (s *Snapshot) SimulateResidualTASPodRelease(ctx context.Context, log logr.Logger, wl *workload.Info) (revert func(), found, onlyDevices bool) {
+// (see WithStuckResidualTASPodCutoff) are never selected. deletionDeadline is
+// the earliest deletion deadline of the selected deleting Pods, or zero.
+func (s *Snapshot) SimulateResidualTASPodRelease(ctx context.Context, log logr.Logger, wl *workload.Info) (revert func(), found, onlyDevices bool, deletionDeadline time.Time) {
 	if !features.Enabled(features.TASResidualPodAccounting) || wl == nil || wl.Obj == nil {
-		return func() {}, false, false
+		return func() {}, false, false, time.Time{}
 	}
 	owner := newTASReservationOwnerIndex(wl.Obj)
 	ref := workload.Key(wl.Obj)
@@ -767,6 +768,9 @@ func (s *Snapshot) SimulateResidualTASPodRelease(ctx context.Context, log logr.L
 			// a process is in uninterruptible sleep, so it may never leave.
 			continue
 		}
+		if pod.deleting && (deletionDeadline.IsZero() || pod.deletionDeadline.Before(deletionDeadline)) {
+			deletionDeadline = pod.deletionDeadline
+		}
 		if selected[pod.node] == nil {
 			selected[pod.node] = resources.NewRequests()
 		}
@@ -777,10 +781,10 @@ func (s *Snapshot) SimulateResidualTASPodRelease(ctx context.Context, log logr.L
 	revertDevices, freedDevices, err := s.releaseFreeingDevices(ctx, wl.Obj)
 	if err != nil {
 		log.V(3).Info("Could not simulate the release of devices whose claims are being deallocated", "error", err)
-		return func() {}, false, false
+		return func() {}, false, false, time.Time{}
 	}
 	if len(selected) == 0 {
-		return revertDevices, freedDevices, freedDevices
+		return revertDevices, freedDevices, freedDevices, time.Time{}
 	}
 
 	var revertSimPods func() error
@@ -789,7 +793,7 @@ func (s *Snapshot) SimulateResidualTASPodRelease(ctx context.Context, log logr.L
 		if err != nil {
 			log.V(3).Info("Could not simulate residual TAS Pod release", "error", err)
 			revertDevices()
-			return func() {}, false, false
+			return func() {}, false, false, time.Time{}
 		}
 	}
 
@@ -838,7 +842,7 @@ func (s *Snapshot) SimulateResidualTASPodRelease(ctx context.Context, log logr.L
 		if needsFeasibilitySync {
 			s.forgetSimulatedFeasibility()
 		}
-	}, true, false
+	}, true, false, deletionDeadline
 }
 
 // releaseFreeingDevices gives back the devices whose claims are being deallocated, for

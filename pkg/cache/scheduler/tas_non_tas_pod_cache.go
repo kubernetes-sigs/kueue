@@ -214,10 +214,10 @@ func newTASPodUsageValue(pod *corev1.Pod) tasPodUsageValue {
 	value := tasPodUsageValue{
 		podKey: client.ObjectKeyFromObject(pod), node: pod.Spec.NodeName,
 		usage: resources.NewRequestsFromPodSpec(&pod.Spec), podUID: pod.UID,
-		deleting: pod.DeletionTimestamp != nil,
+		deleting: !pod.DeletionTimestamp.IsZero(),
 		podSet:   utilpod.PodSetName(pod), nodeSelectorHostname: utiltas.PodNodeSelectorHostname(pod),
 	}
-	if pod.DeletionTimestamp != nil {
+	if value.deleting {
 		value.deletionDeadline = pod.DeletionTimestamp.Time
 	}
 	if name := pod.Annotations[kueue.WorkloadAnnotation]; name != "" {
