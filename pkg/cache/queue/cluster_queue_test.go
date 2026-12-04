@@ -2434,7 +2434,7 @@ func TestRequeueHashSkippedWithPreemptionConfig(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			ctx, log := utiltesting.ContextWithLog(t)
 			apiCQ := &kueue.ClusterQueue{
-				ObjectMeta: metav1.ObjectMeta{
+				ObjectMeta: {
 					Name:        "cq",
 					Annotations: map[string]string{},
 				},
