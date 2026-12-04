@@ -75,7 +75,7 @@ func TestAdapter_IsJobManagedByKueue(t *testing.T) {
 				},
 			},
 			want:       false,
-			wantReason: "Expecting .spec.managedBy to be \"kueue.x-k8s.io/multikueue\" not \"other-controller\"",
+			wantReason: `Expecting .spec.managedBy to be "kueue.x-k8s.io/multikueue" not "other-controller"`,
 			wantErr:    nil,
 		},
 		"managedBy field not found": {
@@ -87,7 +87,7 @@ func TestAdapter_IsJobManagedByKueue(t *testing.T) {
 				},
 			},
 			want:       false,
-			wantReason: "Expecting .spec.managedBy to be \"kueue.x-k8s.io/multikueue\" not \"\"",
+			wantReason: `Expecting .spec.managedBy to be "kueue.x-k8s.io/multikueue" not ""`,
 			wantErr:    nil,
 		},
 		"managedBy value is not a string": {
@@ -99,7 +99,7 @@ func TestAdapter_IsJobManagedByKueue(t *testing.T) {
 				},
 			},
 			want:       false,
-			wantReason: "Expecting .spec.managedBy to be \"kueue.x-k8s.io/multikueue\" not \"not-a-string\"",
+			wantReason: `Expecting .spec.managedBy to be "kueue.x-k8s.io/multikueue" not "not-a-string"`,
 			wantErr:    nil,
 		},
 	}

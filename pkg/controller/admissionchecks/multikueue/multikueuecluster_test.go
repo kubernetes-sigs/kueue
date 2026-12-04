@@ -680,7 +680,7 @@ func TestUpdateConfig(t *testing.T) {
 			wantClusters: []kueue.MultiKueueCluster{
 				*utiltestingapi.MakeMultiKueueCluster("worker1").
 					ClusterProfile("worker1").
-					Active(metav1.ConditionFalse, "BadClusterProfile", "load client config failed: clusterprofiles.multicluster.x-k8s.io \"worker1\" not found", 1).
+					Active(metav1.ConditionFalse, "BadClusterProfile", `load client config failed: clusterprofiles.multicluster.x-k8s.io "worker1" not found`, 1).
 					Generation(1).
 					Obj(),
 			},

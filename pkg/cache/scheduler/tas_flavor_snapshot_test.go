@@ -2248,11 +2248,11 @@ func TestUsageDomainIgnoresNodeNameCollision(t *testing.T) {
 	snapshot := newTASFlavorSnapshot(log, flavorInformation{TopologyName: "tas-topology"}, tree)
 	leaves := slices.Collect(snapshot.leavesOf(snapshot.usageDomain("r1")))
 	if len(leaves) != 2 {
-		t.Fatalf("usageDomain(\"r1\") holds %d leaves, want rack r1's 2 leaves", len(leaves))
+		t.Fatalf(`usageDomain("r1") holds %d leaves, want rack r1's 2 leaves`, len(leaves))
 	}
 	for _, leaf := range leaves {
 		if leaf.node.Name == "r1" {
-			t.Error("usageDomain(\"r1\") resolved to the node named \"r1\" instead of the rack")
+			t.Error(`usageDomain("r1") resolved to the node named "r1" instead of the rack`)
 		}
 	}
 
@@ -2262,7 +2262,7 @@ func TestUsageDomainIgnoresNodeNameCollision(t *testing.T) {
 	declaredSnapshot := newTASFlavorSnapshot(log, flavorInformation{TopologyName: "tas-topology"}, declaredTree)
 	declaredLeaves := slices.Collect(declaredSnapshot.leavesOf(declaredSnapshot.usageDomain("node-a")))
 	if len(declaredLeaves) != 1 || declaredLeaves[0].node.Name != "node-a" {
-		t.Errorf("usageDomain(\"node-a\") holds %d leaves, want the node-a leaf", len(declaredLeaves))
+		t.Errorf(`usageDomain("node-a") holds %d leaves, want the node-a leaf`, len(declaredLeaves))
 	}
 }
 

@@ -76,7 +76,7 @@ var _ = ginkgo.Describe("DRA Partitionable Devices", func() {
 			ginkgo.By("Creating ResourceClaimTemplate for a GPU partition")
 			rct := utiltesting.MakeResourceClaimTemplate("partition-template", ns.Name).
 				DeviceRequest("gpu-request", e2e.DRAExampleDriverName, 1).
-				WithCELSelectors("device.capacity[\"gpu.example.com\"].memory.compareTo(quantity(\"20Gi\")) == 0").
+				WithCELSelectors(`device.capacity["gpu.example.com"].memory.compareTo(quantity("20Gi")) == 0`).
 				Obj()
 			behavioral.MustCreate(ctx, k8sClient, rct)
 
@@ -106,7 +106,7 @@ var _ = ginkgo.Describe("DRA Partitionable Devices", func() {
 			ginkgo.By("Creating ResourceClaimTemplate for 2 GPU partitions")
 			rct := utiltesting.MakeResourceClaimTemplate("partition-count2-template", ns.Name).
 				DeviceRequest("gpu-request", e2e.DRAExampleDriverName, 2).
-				WithCELSelectors("device.capacity[\"gpu.example.com\"].memory.compareTo(quantity(\"20Gi\")) == 0").
+				WithCELSelectors(`device.capacity["gpu.example.com"].memory.compareTo(quantity("20Gi")) == 0`).
 				Obj()
 			behavioral.MustCreate(ctx, k8sClient, rct)
 
@@ -134,7 +134,7 @@ var _ = ginkgo.Describe("DRA Partitionable Devices", func() {
 			ginkgo.By("Creating ResourceClaimTemplate matching partitions (20Gi) and full GPUs (80Gi)")
 			rct := utiltesting.MakeResourceClaimTemplate("broad-template", ns.Name).
 				DeviceRequest("gpu-request", e2e.DRAExampleDriverName, 1).
-				WithCELSelectors("device.capacity[\"gpu.example.com\"].memory.compareTo(quantity(\"20Gi\")) >= 0").
+				WithCELSelectors(`device.capacity["gpu.example.com"].memory.compareTo(quantity("20Gi")) >= 0`).
 				Obj()
 			behavioral.MustCreate(ctx, k8sClient, rct)
 
@@ -194,7 +194,7 @@ var _ = ginkgo.Describe("DRA Partitionable Devices", func() {
 
 			rctPartition := utiltesting.MakeResourceClaimTemplate("unified-partition-template", ns.Name).
 				DeviceRequest("gpu-request", e2e.DRAExampleDriverName, 1).
-				WithCELSelectors("device.capacity[\"gpu.example.com\"].memory.compareTo(quantity(\"20Gi\")) == 0").
+				WithCELSelectors(`device.capacity["gpu.example.com"].memory.compareTo(quantity("20Gi")) == 0`).
 				Obj()
 			behavioral.MustCreate(ctx, k8sClient, rctPartition)
 
@@ -225,7 +225,7 @@ var _ = ginkgo.Describe("DRA Partitionable Devices", func() {
 			ginkgo.By("Creating ResourceClaimTemplate requesting 10 partitions (200Gi > 160Gi quota)")
 			rct := utiltesting.MakeResourceClaimTemplate("toomany-template", ns.Name).
 				DeviceRequest("gpu-request", e2e.DRAExampleDriverName, 10).
-				WithCELSelectors("device.capacity[\"gpu.example.com\"].memory.compareTo(quantity(\"20Gi\")) == 0").
+				WithCELSelectors(`device.capacity["gpu.example.com"].memory.compareTo(quantity("20Gi")) == 0`).
 				Obj()
 			behavioral.MustCreate(ctx, k8sClient, rct)
 
@@ -260,7 +260,7 @@ var _ = ginkgo.Describe("DRA Partitionable Devices", func() {
 			ginkgo.By("Creating ResourceClaimTemplate for partition")
 			rct := utiltesting.MakeResourceClaimTemplate("share-template", ns.Name).
 				DeviceRequest("gpu-request", e2e.DRAExampleDriverName, 1).
-				WithCELSelectors("device.capacity[\"gpu.example.com\"].memory.compareTo(quantity(\"20Gi\")) == 0").
+				WithCELSelectors(`device.capacity["gpu.example.com"].memory.compareTo(quantity("20Gi")) == 0`).
 				Obj()
 			behavioral.MustCreate(ctx, k8sClient, rct)
 
@@ -304,7 +304,7 @@ var _ = ginkgo.Describe("DRA Partitionable Devices", func() {
 			ginkgo.By("Creating ResourceClaimTemplate with nonexistent capacity selector")
 			rct := utiltesting.MakeResourceClaimTemplate("nomatch-template", ns.Name).
 				DeviceRequest("gpu-request", e2e.DRAExampleDriverName, 1).
-				WithCELSelectors("device.capacity[\"gpu.example.com\"].memory.compareTo(quantity(\"30Gi\")) == 0").
+				WithCELSelectors(`device.capacity["gpu.example.com"].memory.compareTo(quantity("30Gi")) == 0`).
 				Obj()
 			behavioral.MustCreate(ctx, k8sClient, rct)
 

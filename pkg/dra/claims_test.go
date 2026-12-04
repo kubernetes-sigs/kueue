@@ -257,7 +257,7 @@ func Test_GetResourceRequests(t *testing.T) {
 			extraObjects: []runtime.Object{
 				utiltesting.MakeResourceClaimTemplate("claim-tmpl-cel", "ns1").
 					DeviceRequest("req", "test-deviceclass-1", 1).
-					WithCELSelectors("device.driver == \"test-driver\"").
+					WithCELSelectors(`device.driver == "test-driver"`).
 					Obj(),
 				testingdra.MakeDeviceClass("test-deviceclass-1").Obj(),
 				testingdra.MakeResourceSlice("slice-1", "test-driver").
@@ -685,10 +685,10 @@ func Test_GetResourceRequests(t *testing.T) {
 			extraObjects: []runtime.Object{
 				utiltesting.MakeResourceClaimTemplate("claim-tmpl-cel-filtered", "ns1").
 					DeviceRequest("req", "gpu-class", 1).
-					WithCELSelectors("device.driver == \"gpu-driver\"").
+					WithCELSelectors(`device.driver == "gpu-driver"`).
 					Obj(),
 				testingdra.MakeDeviceClass("gpu-class").
-					CELSelector("device.driver == \"gpu-driver\"").
+					CELSelector(`device.driver == "gpu-driver"`).
 					Obj(),
 				testingdra.MakeResourceSlice("gpu-slice", "gpu-driver").
 					Pool("gpu-pool", 1, 1).
@@ -719,7 +719,7 @@ func Test_GetResourceRequests(t *testing.T) {
 					WithCELSelectors("true").
 					Obj(),
 				testingdra.MakeDeviceClass("gpu-class").
-					CELSelector("device.driver == \"gpu-driver\"").
+					CELSelector(`device.driver == "gpu-driver"`).
 					Obj(),
 				testingdra.MakeResourceSlice("gpu-slice", "gpu-driver").
 					Pool("gpu-pool", 1, 1).
@@ -742,7 +742,7 @@ func Test_GetResourceRequests(t *testing.T) {
 			extraObjects: []runtime.Object{
 				utiltesting.MakeResourceClaimTemplate("claim-tmpl-unsat", "ns1").
 					DeviceRequest("req", "test-deviceclass-1", 2).
-					WithCELSelectors("device.driver == \"nonexistent-driver\"").
+					WithCELSelectors(`device.driver == "nonexistent-driver"`).
 					Obj(),
 				testingdra.MakeDeviceClass("test-deviceclass-1").Obj(),
 				testingdra.MakeResourceSlice("slice-2", "test-driver").
@@ -815,7 +815,7 @@ func Test_GetResourceRequests(t *testing.T) {
 			extraObjects: []runtime.Object{
 				utiltesting.MakeResourceClaimTemplate("claim-tmpl-insuf", "ns1").
 					DeviceRequest("req", "test-deviceclass-1", 3).
-					WithCELSelectors("device.driver == \"test-driver\"").
+					WithCELSelectors(`device.driver == "test-driver"`).
 					Obj(),
 				testingdra.MakeDeviceClass("test-deviceclass-1").Obj(),
 				testingdra.MakeResourceSlice("slice-3", "test-driver").
@@ -985,9 +985,9 @@ func Test_GetResourceRequests(t *testing.T) {
 				// Two requests each wanting 1 device, but only 1 device exists.
 				utiltesting.MakeResourceClaimTemplate("claim-tmpl-multi", "ns1").
 					DeviceRequest("req-a", "test-deviceclass-1", 1).
-					WithCELSelectors("device.driver == \"test-driver\"").
+					WithCELSelectors(`device.driver == "test-driver"`).
 					DeviceRequest("req-b", "test-deviceclass-1", 1).
-					WithCELSelectors("device.driver == \"test-driver\"").
+					WithCELSelectors(`device.driver == "test-driver"`).
 					Obj(),
 				testingdra.MakeDeviceClass("test-deviceclass-1").Obj(),
 				testingdra.MakeResourceSlice("slice-multi", "test-driver").
@@ -1616,7 +1616,7 @@ func Test_GetResourceRequests(t *testing.T) {
 			extraObjects: []runtime.Object{
 				utiltesting.MakeResourceClaimTemplate("claim-tmpl-unsat-skip", "ns1").
 					DeviceRequest("req", "test-deviceclass-1", 2).
-					WithCELSelectors("device.driver == \"nonexistent-driver\"").
+					WithCELSelectors(`device.driver == "nonexistent-driver"`).
 					Obj(),
 			},
 			workload: utiltestingapi.MakeWorkload("wl", "ns1").
@@ -2003,7 +2003,7 @@ func Test_GetResourceRequests(t *testing.T) {
 			extraObjects: []runtime.Object{
 				utiltesting.MakeResourceClaimTemplate("claim-tmpl-noclass", "ns1").
 					DeviceRequest("req", "nonexistent-class", 1).
-					WithCELSelectors("device.driver == \"test-driver\"").
+					WithCELSelectors(`device.driver == "test-driver"`).
 					Obj(),
 				testingdra.MakeResourceSlice("slice-noclass", "test-driver").
 					Pool("pool-1", 1, 1).
@@ -2081,7 +2081,7 @@ func Test_GetResourceRequests(t *testing.T) {
 			extraObjects: []runtime.Object{
 				utiltesting.MakeResourceClaimTemplate("claim-tmpl-nodc", "ns1").
 					DeviceRequest("req", "", 1).
-					WithCELSelectors("device.driver == \"test-driver\"").
+					WithCELSelectors(`device.driver == "test-driver"`).
 					Obj(),
 				testingdra.MakeResourceSlice("slice-nodc", "test-driver").
 					Pool("pool-1", 1, 1).

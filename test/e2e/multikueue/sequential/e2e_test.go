@@ -511,7 +511,7 @@ var _ = ginkgo.Describe("MultiKueue Sequential", func() {
 							Type:    kueue.MultiKueueClusterActive,
 							Status:  metav1.ConditionFalse,
 							Reason:  "BadClusterProfile",
-							Message: "load client config failed: ClusterProfile.multicluster.x-k8s.io \"clusterprofile3-missing\" not found",
+							Message: `load client config failed: ClusterProfile.multicluster.x-k8s.io "clusterprofile3-missing" not found`,
 						},
 						behavioral.IgnoreConditionTimestampsAndObservedGeneration)))
 				}, behavioral.MediumTimeout, behavioral.Interval).Should(gomega.Succeed())

@@ -33,6 +33,7 @@ linters:
       enabled-checks:
         - dupImport
         - ruleguard
+        - sprintfQuotedString
         - stringsCompare
       disabled-checks:
         - appendAssign
