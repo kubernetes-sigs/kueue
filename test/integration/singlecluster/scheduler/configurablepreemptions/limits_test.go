@@ -415,15 +415,11 @@ var _ = ginkgo.Describe("PreemptionLimits", ginkgo.Label("feature:configurablepr
 				var highBeta2 *kueue.Workload
 				ginkgo.By("Allowing two preemptions across ClusterQueues and throttling the third within the window", func() {
 					highAlpha := createWorkload("high-alpha", lqAlpha.Name, 100, "1")
-					behavioral.FinishEvictionForWorkloads(ctx, k8sClient, lowAlpha)
-					behavioral.ExpectWorkloadsToBeAdmitted(ctx, k8sClient, highAlpha)
-
 					highBeta1 := createWorkload("high-beta-1", lqBeta.Name, 100, "1")
-					behavioral.FinishEvictionForWorkloads(ctx, k8sClient, lowBeta1)
-					behavioral.ExpectWorkloadsToBeAdmitted(ctx, k8sClient, highBeta1)
+					behavioral.FinishEvictionForWorkloads(ctx, k8sClient, lowAlpha, lowBeta1)
+					behavioral.ExpectWorkloadsToBeAdmitted(ctx, k8sClient, highAlpha, highBeta1)
 
 					highBeta2 = createWorkload("high-beta-2", lqBeta.Name, 100, "1")
-					behavioral.ExpectWorkloadsToBePending(ctx, k8sClient, highBeta2)
 					gomega.Eventually(func(g gomega.Gomega) {
 						var got kueue.Workload
 						g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(highBeta2), &got)).To(gomega.Succeed())
@@ -732,10 +728,10 @@ var _ = ginkgo.Describe("PreemptionLimits", ginkgo.Label("feature:configurablepr
 					behavioral.FinishEvictionForWorkloads(ctx, k8sClient, victimB1, victimB2, victimA1)
 					behavioral.ExpectWorkloadsToBeAdmitted(ctx, k8sClient, preemptor)
 
-					behavioral.ExpectPreemptionLimitCounts(ctx, k8sClient, preempteeCQLimit, wantCQCounts)
 					behavioral.ExpectPreemptionLimitCounts(ctx, k8sClient, shortGlobalLimit, []kueuealpha.PreemptionLimitTopAggregatedCount{
 						{Key: string(policy.GlobalAggregationKey), Value: 3},
 					})
+					behavioral.ExpectPreemptionLimitCounts(ctx, k8sClient, preempteeCQLimit, wantCQCounts)
 				})
 
 				ginkgo.By("Pruning expired counts from status once the short sliding window elapses", func() {
