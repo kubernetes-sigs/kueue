@@ -253,6 +253,18 @@ func assertProbeProtected(t *testing.T, probe *kueue.Workload) {
 	}
 }
 
+// outdatedCycleEvents counts the OutdatedScheduleCycle events recorded for the probe.
+func (env *probeCancellationEnv) outdatedCycleEvents() int {
+	recorder := env.scheduler.recorder.(*utiltesting.EventRecorder)
+	n := 0
+	for _, e := range recorder.RecordedEvents {
+		if e.Reason == "OutdatedScheduleCycle" && e.Key.Name == "new" {
+			n++
+		}
+	}
+	return n
+}
+
 func fmtWorkload(wl *kueue.Workload) string {
 	return fmt.Sprintf("reserved=%v deleting=%v finalizers=%v", workload.HasQuotaReservation(wl), !wl.DeletionTimestamp.IsZero(), wl.Finalizers)
 }
@@ -332,6 +344,10 @@ func TestProbeCancellationRaces(t *testing.T) {
 			if env.cqCache.IsAdded(*workload.NewInfo(env.log, probe)) {
 				t.Error("The scheduler cache still holds the assumed probe")
 			}
+			// The Conflict comes from the condition on the nominated copy, so it is reported as an outdated cycle rather than a failure.
+			if got := env.outdatedCycleEvents(); got != 1 {
+				t.Errorf("OutdatedScheduleCycle events for the probe = %d, want 1", got)
+			}
 			if _, err := env.reconcileJob(); err != nil {
 				t.Fatalf("Finishing the cancellation: %v", err)
 			}
@@ -342,7 +358,7 @@ func TestProbeCancellationRaces(t *testing.T) {
 		// A cancellation stops after the deletion request, and its trigger is then undone.
 		// The deletion cannot be undone, so the probe stays out of admission.
 		// The next reconcile of the job finishes the cancellation instead of taking the deleted probe as the job's workload.
-		// The job reconciler then creates a new probe, which is admitted as usual.
+		// The job reconciler then asks for a new probe.
 		"CancellationInterruptedAndUndone": {run: func(t *testing.T, env *probeCancellationEnv) {
 			env.setCancelled(true)
 			if _, err := env.reconcileJob(); err != nil {
@@ -350,10 +366,16 @@ func TestProbeCancellationRaces(t *testing.T) {
 			}
 			env.setCancelled(false)
 			env.refreshQueuedProbe()
+			deleting := env.get("new").ResourceVersion
 			env.runCycle()
 
-			if probe := env.get("new"); workload.HasQuotaReservation(probe) {
+			probe := env.get("new")
+			if workload.HasQuotaReservation(probe) {
 				t.Fatalf("A fresh admission reserved a probe that is being deleted: %s", fmtWorkload(probe))
+			}
+			// A status write would only change the resourceVersion that the job reconciler's deletion is conditioned on.
+			if probe.ResourceVersion != deleting {
+				t.Errorf("The cycle wrote the probe that is being deleted: resourceVersion %s, want %s", probe.ResourceVersion, deleting)
 			}
 			wl, err := env.reconcileJob()
 			if err != nil {
@@ -381,6 +403,9 @@ func TestProbeCancellationRaces(t *testing.T) {
 
 			if probe := env.get("new"); workload.HasQuotaReservation(probe) {
 				t.Fatalf("The admission computed from an outdated copy landed: %s", fmtWorkload(probe))
+			}
+			if got := env.outdatedCycleEvents(); got != 1 {
+				t.Errorf("OutdatedScheduleCycle events for the probe = %d, want 1", got)
 			}
 			env.runCycle()
 
