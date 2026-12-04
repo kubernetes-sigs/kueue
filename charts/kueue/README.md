@@ -70,7 +70,7 @@ When generating manifests offline, set the destination Kubernetes version explic
 
 ```bash
 helm template kueue oci://registry.k8s.io/kueue/charts/kueue --version="<FIXED_CHART_VERSION>" \
-  --kube-version v1.36.0 --set enableMutatingAdmissionPolicy=true
+  --namespace kueue-system --kube-version v1.36.0 --set enableMutatingAdmissionPolicy=true
 ```
 
 For Kustomize's Helm integration with Helm v4, use Kustomize v5.8.1 or later and this `kustomization.yaml`:
@@ -82,6 +82,7 @@ helmCharts:
     version: <FIXED_CHART_VERSION>
     kubeVersion: v1.36.0
     releaseName: kueue
+    namespace: kueue-system
     valuesInline:
       enableMutatingAdmissionPolicy: true
 ```
