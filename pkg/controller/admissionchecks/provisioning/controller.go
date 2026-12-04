@@ -1387,6 +1387,7 @@ func arePodTemplatesSimilar(template1, template2 *corev1.PodTemplateSpec) bool {
 	return areContainersEqual(template1.Spec.Containers, template2.Spec.Containers) &&
 		areContainersEqual(template1.Spec.InitContainers, template2.Spec.InitContainers) &&
 		equality.Semantic.DeepEqual(template1.Spec.Resources, template2.Spec.Resources) &&
+		equality.Semantic.DeepEqual(template1.Spec.Overhead, template2.Spec.Overhead) &&
 		equality.Semantic.DeepEqual(template1.Spec.NodeSelector, template2.Spec.NodeSelector) &&
 		equality.Semantic.DeepEqual(template1.Spec.Tolerations, template2.Spec.Tolerations) &&
 		equality.Semantic.DeepEqual(template1.Spec.Affinity, template2.Spec.Affinity) &&
