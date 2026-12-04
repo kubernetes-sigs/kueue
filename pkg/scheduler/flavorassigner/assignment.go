@@ -21,6 +21,7 @@ import (
 	"fmt"
 	"slices"
 	"strings"
+	"time"
 
 	"github.com/go-logr/logr"
 	corev1 "k8s.io/api/core/v1"
@@ -48,6 +49,9 @@ type Assignment struct {
 	// with it: the wait is only for DRA devices that the ResourceClaim controller is
 	// deallocating, with no bound Pods left to leave.
 	WaitingForDeallocatingDevices bool
+	// ResidualTASPodsDeletionDeadline is the earliest deletion deadline of the
+	// deleting Pods that a deferred topology fit waits for, or zero.
+	ResidualTASPodsDeletionDeadline time.Time
 	// Borrowing is the height of the smallest cohort tree that fits
 	// the additional Usage. It equals to 0 if no borrowing is required.
 	Borrowing int
