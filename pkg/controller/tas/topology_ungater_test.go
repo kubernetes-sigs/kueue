@@ -4696,11 +4696,12 @@ func TestTopologyUngater_ElasticJobs_Reconciler(t *testing.T) {
 			},
 		},
 		"partial preemption shrink releases the domains and the quota of the Pods that left": {
-			workloads:  []kueue.Workload{*origin.Clone().Obj(), *partiallyPreempted.Clone().Obj()},
-			pods:       []corev1.Pod{*survivor.Clone().Obj(), *secondSurvivor.Clone().Obj(), *recreated.Clone().Obj()},
-			wantPods:   []corev1.Pod{*survivor.Clone().Obj(), *secondSurvivor.Clone().Obj(), *recreated.Clone().Obj()},
-			nodes:      shrinkNodes,
-			elasticTAS: true,
+			workloads:         []kueue.Workload{*origin.Clone().Obj(), *partiallyPreempted.Clone().Obj()},
+			pods:              []corev1.Pod{*survivor.Clone().Obj(), *secondSurvivor.Clone().Obj(), *recreated.Clone().Obj()},
+			wantPods:          []corev1.Pod{*survivor.Clone().Obj(), *secondSurvivor.Clone().Obj(), *recreated.Clone().Obj()},
+			nodes:             shrinkNodes,
+			elasticTAS:        true,
+			partialPreemption: true,
 			wantAdmissions: map[string]*kueue.Admission{"replacement": utiltestingapi.MakeAdmission("cq").PodSets(
 				utiltestingapi.MakePodSetAssignment("workers").Count(2).ResourceUsage(corev1.ResourceCPU, "2").
 					PartialPreemptionRetainedCount(2).TopologyAssignment(survivorAssignment).Obj(),
@@ -4730,6 +4731,15 @@ func TestTopologyUngater_ElasticJobs_Reconciler(t *testing.T) {
 			nodes:             shrinkNodes,
 			elasticTAS:        true,
 			partialPreemption: true,
+		},
+		"partial preemption gives a recreated Pod no domain while a Pod above the target is still running": {
+			workloads:         []kueue.Workload{*origin.Clone().Obj(), *partiallyPreempted.Clone().Obj()},
+			pods:              []corev1.Pod{*survivor.Clone().Obj(), *secondSurvivor.Clone().Obj(), *extraPod.Clone().Obj(), *recreated.Clone().Obj()},
+			wantPods:          []corev1.Pod{*survivor.Clone().Obj(), *secondSurvivor.Clone().Obj(), *extraPod.Clone().Obj(), *recreated.Clone().Obj()},
+			nodes:             shrinkNodes,
+			elasticTAS:        true,
+			partialPreemption: true,
+			wantAdmissions:    map[string]*kueue.Admission{"replacement": partiallyPreempted.Status.Admission},
 		},
 	}
 
