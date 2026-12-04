@@ -243,11 +243,8 @@ var _ = ginkgo.Describe("WorkloadAwareScheduling Job", ginkgo.Label("area:was", 
 			})
 
 			ginkgo.By("deactivating the Kueue Workload", func() {
-				gomega.Eventually(func(g gomega.Gomega) {
-					createdWorkload := workloadForJob(g, jobKey)
-					createdWorkload.Spec.Active = new(false)
-					g.Expect(k8sClient.Update(ctx, createdWorkload)).Should(gomega.Succeed())
-				}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
+				wlKey := types.NamespacedName{Name: workloadjob.GetWorkloadNameForJob(job.Name, job.UID), Namespace: ns.Name}
+				behavioral.DeactivateWorkload(ctx, k8sClient, wlKey)
 			})
 
 			ginkgo.By("verifying that the Workload is evicted and the Job is suspended with no active Pods", func() {
@@ -255,6 +252,8 @@ var _ = ginkgo.Describe("WorkloadAwareScheduling Job", ginkgo.Label("area:was", 
 					createdWorkload := workloadForJob(g, jobKey)
 					g.Expect(createdWorkload.Status.Conditions).Should(
 						utiltesting.HaveConditionStatusTrueAndReason(kueue.WorkloadEvicted, kueue.WorkloadDeactivated))
+					g.Expect(createdWorkload.Status.Conditions).Should(utiltesting.HaveConditionStatusFalse(kueue.WorkloadAdmitted))
+					g.Expect(createdWorkload.Status.Conditions).Should(utiltesting.HaveConditionStatusFalse(kueue.WorkloadQuotaReserved))
 
 					createdJob := &batchv1.Job{}
 					g.Expect(k8sClient.Get(ctx, jobKey, createdJob)).Should(gomega.Succeed())
