@@ -28,6 +28,7 @@ import (
 
 	kueuealpha "sigs.k8s.io/kueue/apis/kueue/v1alpha1"
 	utiltesting "sigs.k8s.io/kueue/pkg/util/testing"
+	behavioralintegration "sigs.k8s.io/kueue/test/util/behavioral/integration"
 	utiltestingalpha "sigs.k8s.io/kueue/pkg/util/testing/v1alpha1"
 	"sigs.k8s.io/kueue/test/util/behavioral"
 )
@@ -52,8 +53,7 @@ var _ = ginkgo.Describe("DynamicQuotaOrchestrator Validation", func() {
 					}()
 				} else {
 					gomega.Expect(err).To(gomega.HaveOccurred())
-					gomega.Expect(err).To(utiltesting.BeInvalidError())
-					gomega.Expect(err.Error()).To(gomega.ContainSubstring("effectiveCapacityMultiplier must be non-negative"))
+					gomega.Expect(err).To(behavioralintegration.BeInvalidErrorWithMessage("effectiveCapacityMultiplier must be non-negative"))
 				}
 			},
 			ginkgo.Entry("Allow nil multiplier (defaults to 1)", nil, true),
@@ -141,8 +141,7 @@ var _ = ginkgo.Describe("DynamicQuotaOrchestrator Validation", func() {
 					gomega.Expect(err).To(gomega.Succeed())
 				} else {
 					gomega.Expect(err).To(gomega.HaveOccurred())
-					gomega.Expect(err).To(utiltesting.BeInvalidError())
-					gomega.Expect(err.Error()).To(gomega.ContainSubstring("resource capacity must have at most 64 entries"))
+					gomega.Expect(err).To(behavioralintegration.BeInvalidErrorWithMessage("resource capacity must have at most 64 entries"))
 				}
 			},
 			ginkgo.Entry("Allow empty resources (count 0)", 0, true),
