@@ -584,7 +584,7 @@ func (s *Scheduler) processEntry(
 	// If the workload only fits because of other preemptions in this cycle,
 	// we must wait for those preemptions to complete.
 	if mode == flavorassigner.DeferredFit {
-		deferUntilPreemptionsComplete(ctx, log, e, snapshot, cq)
+		s.deferUntilPreemptionsComplete(ctx, log, e, snapshot, cq)
 		return
 	}
 
@@ -698,27 +698,30 @@ func (s *Scheduler) blockPreempt(log logr.Logger, e *entry, snapshot *schdcache.
 // deferUntilPreemptionsComplete keeps an entry in DeferredFit mode pending
 // until the preemptions it depends on complete, and books its usage in the
 // snapshot.
-func deferUntilPreemptionsComplete(ctx context.Context, log logr.Logger, e *entry, snapshot *schdcache.Snapshot, cq *schdcache.ClusterQueueSnapshot) {
+func (s *Scheduler) deferUntilPreemptionsComplete(ctx context.Context, log logr.Logger, e *entry, snapshot *schdcache.Snapshot, cq *schdcache.ClusterQueueSnapshot) {
 	setDeferredFitMessage(e)
 	e.quotaReservedReason = kueue.WorkloadQuotaReservedReasonWaitingForPreemptedWorkloads
 	e.requeueReason = qcache.RequeueReasonPendingPreemption
-	if waitsOnlyForResidualTASRelease(e) {
+	// A preemptor keeps the head of a BestEffortFIFO ClusterQueue, so that the
+	// capacity it freed is not taken by others. Any other entry waiting for
+	// residual TAS Pods does not block the Workloads that fit elsewhere. The
+	// release of the Pods requeues it, and so does the retry once they count as
+	// stuck, since nothing else may requeue it then.
+	if waitsOnlyForResidualTASRelease(e) && !e.IsPreemptor {
 		e.requeueReason = qcache.RequeueReasonGeneric
+		if deadline := e.assignment.ResidualTASPodsDeletionDeadline; !deadline.IsZero() && s.residualTASPodDeletionTolerance > 0 {
+			e.retryAt = cmputil.EarliestTime(e.retryAt, new(deadline.Add(s.residualTASPodDeletionTolerance)))
+		}
 	}
 	bookUsage(ctx, log, snapshot, cq, e)
 }
 
 // waitsOnlyForResidualTASRelease reports whether an entry waits only for
-// residual TAS Pods to leave or their devices to be deallocated, and is not
-// the preemptor of its ClusterQueue. Such an entry does not keep the head of
-// a BestEffortFIFO ClusterQueue, so it does not block Workloads that fit
-// elsewhere while the Pods terminate. The release requeues it. A preemptor
-// keeps the head, so that the capacity it freed is not taken by others.
+// residual TAS Pods to leave or their devices to be deallocated.
 func waitsOnlyForResidualTASRelease(e *entry) bool {
 	return e.assignment.WaitingForResidualTASPods &&
 		!e.waitingForOverlappingPreemptions &&
-		!e.waitingForOtherPreemptionsBlockedByPreemptionLimits &&
-		!e.IsPreemptor
+		!e.waitingForOtherPreemptionsBlockedByPreemptionLimits
 }
 
 // setDeferredFitMessage sets the inadmissible message for an entry in

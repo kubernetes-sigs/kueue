@@ -56,21 +56,24 @@ func TestDeferredFitFlavorScanWithResidualTASPods(t *testing.T) {
 		wantNextMode   flavorassigner.FlavorAssignmentMode
 		wantMessage    string
 		wantRequeue    qcache.RequeueReason
+		// wantRetry is whether the entry is retried when the deleting Pod it
+		// waits for counts as stuck.
+		wantRetry bool
 	}{
 		"residual wait explores the alternate flavor": {
 			residual: true, fungibility: true, preserve: true, wantScan: true,
 			wantNextFlavor: "b", wantNextMode: flavorassigner.Fit,
-			wantMessage: residualMessage, wantRequeue: qcache.RequeueReasonGeneric,
+			wantMessage: residualMessage, wantRequeue: qcache.RequeueReasonGeneric, wantRetry: true,
 		},
 		"residual wait explores the alternate flavor without preserving contention progress": {
 			residual: true, fungibility: true, wantScan: true,
 			wantNextFlavor: "b", wantNextMode: flavorassigner.Fit,
-			wantMessage: residualMessage, wantRequeue: qcache.RequeueReasonGeneric,
+			wantMessage: residualMessage, wantRequeue: qcache.RequeueReasonGeneric, wantRetry: true,
 		},
 		"flavor fungibility disabled retries the preferred flavor": {
 			residual: true, wantScan: true,
 			wantNextFlavor: "a", wantNextMode: flavorassigner.DeferredFit,
-			wantMessage: residualMessage, wantRequeue: qcache.RequeueReasonGeneric,
+			wantMessage: residualMessage, wantRequeue: qcache.RequeueReasonGeneric, wantRetry: true,
 		},
 		"a preemptor waiting for residual Pods keeps the head": {
 			residual: true, preemptor: true, fungibility: true, preserve: true, wantScan: true,
@@ -141,6 +144,13 @@ func TestDeferredFitFlavorScanWithResidualTASPods(t *testing.T) {
 			}
 			if e.requeueReason != tc.wantRequeue {
 				t.Errorf("requeue reason=%q, want %q", e.requeueReason, tc.wantRequeue)
+			}
+			var wantRetryAt *time.Time
+			if tc.wantRetry {
+				wantRetryAt = new(pod.DeletionTimestamp.Add(defaultResidualTASPodDeletionTolerance))
+			}
+			if diff := cmp.Diff(wantRetryAt, e.retryAt); diff != "" {
+				t.Errorf("Unexpected retryAt (-want,+got):\n%s", diff)
 			}
 			// A new cycle discards speculative booking but still sees the bound Pod.
 			s.schedulingCycle++
@@ -420,18 +430,26 @@ func TestScheduleWithResidualTASPods(t *testing.T) {
 	now := time.Now().Truncate(time.Second)
 	const residualMessage = "Workload will fit after bound Pods from released TAS reservations terminate or are deleted"
 	topology := *utiltestingapi.MakeDefaultOneLevelTopology("tas-single-level")
-	makeNode := func(name, cpu string) corev1.Node {
-		return *testingnode.MakeNode(name).
+	nodes := []corev1.Node{
+		*testingnode.MakeNode("x1").
 			Label("tas-node", "true").
-			Label(corev1.LabelHostname, name).
+			Label(corev1.LabelHostname, "x1").
 			StatusAllocatable(corev1.ResourceList{
-				corev1.ResourceCPU:  resource.MustParse(cpu),
+				corev1.ResourceCPU:  resource.MustParse("2"),
 				corev1.ResourcePods: resource.MustParse("10"),
 			}).
 			Ready().
-			Obj()
+			Obj(),
+		*testingnode.MakeNode("x2").
+			Label("tas-node", "true").
+			Label(corev1.LabelHostname, "x2").
+			StatusAllocatable(corev1.ResourceList{
+				corev1.ResourceCPU:  resource.MustParse("1"),
+				corev1.ResourcePods: resource.MustParse("10"),
+			}).
+			Ready().
+			Obj(),
 	}
-	nodes := []corev1.Node{makeNode("x1", "2"), makeNode("x2", "1")}
 	flavor := *utiltestingapi.MakeResourceFlavor("tas-default").
 		NodeLabel("tas-node", "true").
 		TopologyName("tas-single-level").
@@ -441,17 +459,6 @@ func TestScheduleWithResidualTASPods(t *testing.T) {
 		Obj()
 	queues := []kueue.LocalQueue{
 		*utiltestingapi.MakeLocalQueue("tas-main", "default").ClusterQueue("tas-main").Obj(),
-	}
-	// The Pod of a released reservation still holds x1.
-	residualPod := func(deletionDeadline time.Time) corev1.Pod {
-		pod := *testingpod.MakePod("residual", "default").
-			Annotation(kueue.WorkloadAnnotation, "released").
-			Request(corev1.ResourceCPU, "2").
-			NodeName("x1").
-			DeletionTimestamp(deletionDeadline).
-			Obj()
-		pod.Finalizers = []string{"kueue.x-k8s.io/test"}
-		return pod
 	}
 	// waiting fits only on x1.
 	waiting := utiltestingapi.MakeWorkload("waiting", "default").
@@ -475,9 +482,16 @@ func TestScheduleWithResidualTASPods(t *testing.T) {
 			topologies:      []kueue.Topology{topology},
 			resourceFlavors: []kueue.ResourceFlavor{flavor},
 			clusterQueues:   []kueue.ClusterQueue{cq},
-			tasPods:         []corev1.Pod{residualPod(now)},
-			workloads:       []kueue.Workload{*waiting.DeepCopy(), *bystander.DeepCopy()},
-			scheduleCycles:  2,
+			// The Pod of a released reservation still holds x1.
+			tasPods: []corev1.Pod{*testingpod.MakePod("residual", "default").
+				Annotation(kueue.WorkloadAnnotation, "released").
+				Request(corev1.ResourceCPU, "2").
+				NodeName("x1").
+				DeletionTimestamp(now).
+				Finalizer("kueue.x-k8s.io/test").
+				Obj()},
+			workloads:      []kueue.Workload{*waiting.DeepCopy(), *bystander.DeepCopy()},
+			scheduleCycles: 2,
 			wantNewAssignments: map[workload.Reference]kueue.Admission{
 				"default/bystander": *utiltestingapi.MakeAdmission("tas-main").
 					PodSets(utiltestingapi.MakePodSetAssignment("main").
@@ -498,13 +512,83 @@ func TestScheduleWithResidualTASPods(t *testing.T) {
 				utiltesting.MakeEventRecord("default", "bystander", "Admitted", corev1.EventTypeNormal).Obj(),
 			},
 		},
+		"a Workload waiting for residual Pods in one flavor is admitted in a free flavor in the next cycle": {
+			nodes: []corev1.Node{
+				*testingnode.MakeNode("a1").
+					Label("group", "a").
+					Label(corev1.LabelHostname, "a1").
+					StatusAllocatable(corev1.ResourceList{
+						corev1.ResourceCPU:  resource.MustParse("1"),
+						corev1.ResourcePods: resource.MustParse("10"),
+					}).
+					Ready().
+					Obj(),
+				*testingnode.MakeNode("b1").
+					Label("group", "b").
+					Label(corev1.LabelHostname, "b1").
+					StatusAllocatable(corev1.ResourceList{
+						corev1.ResourceCPU:  resource.MustParse("1"),
+						corev1.ResourcePods: resource.MustParse("10"),
+					}).
+					Ready().
+					Obj(),
+			},
+			topologies: []kueue.Topology{topology},
+			resourceFlavors: []kueue.ResourceFlavor{
+				*utiltestingapi.MakeResourceFlavor("a").NodeLabel("group", "a").TopologyName("tas-single-level").Obj(),
+				*utiltestingapi.MakeResourceFlavor("b").NodeLabel("group", "b").TopologyName("tas-single-level").Obj(),
+			},
+			clusterQueues: []kueue.ClusterQueue{*utiltestingapi.MakeClusterQueue("tas-main").
+				ResourceGroup(
+					*utiltestingapi.MakeFlavorQuotas("a").Resource(corev1.ResourceCPU, "1").Obj(),
+					*utiltestingapi.MakeFlavorQuotas("b").Resource(corev1.ResourceCPU, "1").Obj()).
+				Obj()},
+			// The Pod of a released reservation still holds a1.
+			tasPods: []corev1.Pod{*testingpod.MakePod("residual", "default").
+				Annotation(kueue.WorkloadAnnotation, "released").
+				Request(corev1.ResourceCPU, "1").
+				NodeName("a1").
+				DeletionTimestamp(now).
+				Finalizer("kueue.x-k8s.io/test").
+				Obj()},
+			workloads: []kueue.Workload{*utiltestingapi.MakeWorkload("waiting", "default").
+				Queue("tas-main").
+				PodSets(*utiltestingapi.MakePodSet("main", 1).
+					RequiredTopologyRequest(corev1.LabelHostname).
+					Request(corev1.ResourceCPU, "1").
+					Obj()).
+				Obj()},
+			scheduleCycles: 2,
+			wantNewAssignments: map[workload.Reference]kueue.Admission{
+				"default/waiting": *utiltestingapi.MakeAdmission("tas-main").
+					PodSets(utiltestingapi.MakePodSetAssignment("main").
+						Assignment(corev1.ResourceCPU, "b", "1").
+						TopologyAssignment(utiltestingapi.MakeTopologyAssignment(utiltas.Levels(&topology)).
+							Domain(utiltestingapi.MakeTopologyDomainAssignment([]string{"b1"}, 1).Obj()).
+							Obj()).
+						Obj()).
+					Obj(),
+			},
+			eventCmpOpts: cmp.Options{cmpopts.IgnoreFields(utiltesting.EventRecord{}, "Message")},
+			wantEvents: []utiltesting.EventRecord{
+				utiltesting.MakeEventRecord("default", "waiting", kueue.WorkloadQuotaReservedReasonWaitingForPreemptedWorkloads, corev1.EventTypeWarning).Obj(),
+				utiltesting.MakeEventRecord("default", "waiting", "QuotaReserved", corev1.EventTypeNormal).Obj(),
+				utiltesting.MakeEventRecord("default", "waiting", "Admitted", corev1.EventTypeNormal).Obj(),
+			},
+		},
 		"a residual Pod within the tolerance after its deletion deadline is waited for": {
 			nodes:           nodes,
 			topologies:      []kueue.Topology{topology},
 			resourceFlavors: []kueue.ResourceFlavor{flavor},
 			clusterQueues:   []kueue.ClusterQueue{cq},
-			tasPods:         []corev1.Pod{residualPod(now.Add(-time.Minute))},
-			workloads:       []kueue.Workload{*waiting.DeepCopy()},
+			tasPods: []corev1.Pod{*testingpod.MakePod("residual", "default").
+				Annotation(kueue.WorkloadAnnotation, "released").
+				Request(corev1.ResourceCPU, "2").
+				NodeName("x1").
+				DeletionTimestamp(now.Add(-time.Minute)).
+				Finalizer("kueue.x-k8s.io/test").
+				Obj()},
+			workloads: []kueue.Workload{*waiting.DeepCopy()},
 			wantInadmissibleLeft: map[kueue.ClusterQueueReference][]workload.Reference{
 				"tas-main": {"default/waiting"},
 			},
@@ -519,8 +603,14 @@ func TestScheduleWithResidualTASPods(t *testing.T) {
 			topologies:      []kueue.Topology{topology},
 			resourceFlavors: []kueue.ResourceFlavor{flavor},
 			clusterQueues:   []kueue.ClusterQueue{cq},
-			tasPods:         []corev1.Pod{residualPod(now.Add(-3 * time.Minute))},
-			workloads:       []kueue.Workload{*waiting.DeepCopy()},
+			tasPods: []corev1.Pod{*testingpod.MakePod("residual", "default").
+				Annotation(kueue.WorkloadAnnotation, "released").
+				Request(corev1.ResourceCPU, "2").
+				NodeName("x1").
+				DeletionTimestamp(now.Add(-3 * time.Minute)).
+				Finalizer("kueue.x-k8s.io/test").
+				Obj()},
+			workloads: []kueue.Workload{*waiting.DeepCopy()},
 			wantInadmissibleLeft: map[kueue.ClusterQueueReference][]workload.Reference{
 				"tas-main": {"default/waiting"},
 			},
