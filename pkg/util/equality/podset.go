@@ -34,6 +34,7 @@ type ComparePodSetsOptions struct {
 	ignoreContainerImages     bool
 	ignoreInitContainers      bool
 	ignoreRuntimeClassName    bool
+	ignoreCounts              bool
 }
 
 type ComparePodSetsOption func(*ComparePodSetsOptions)
@@ -71,6 +72,14 @@ func WithIgnoreInitContainers() ComparePodSetsOption {
 func WithIgnoreRuntimeClassName() ComparePodSetsOption {
 	return func(options *ComparePodSetsOptions) {
 		options.ignoreRuntimeClassName = true
+	}
+}
+
+// WithIgnoreCounts skips PodSet Count and MinCount, which an elastic job
+// changes while its admitted slice stays in place.
+func WithIgnoreCounts() ComparePodSetsOption {
+	return func(options *ComparePodSetsOptions) {
+		options.ignoreCounts = true
 	}
 }
 
@@ -198,11 +207,13 @@ func ComparePodSets(a, b *kueue.PodSet, options ...ComparePodSetsOption) bool {
 	for _, opt := range options {
 		opt(opts)
 	}
-	if a.Count != b.Count {
-		return false
-	}
-	if ptr.Deref(a.MinCount, -1) != ptr.Deref(b.MinCount, -1) {
-		return false
+	if !opts.ignoreCounts {
+		if a.Count != b.Count {
+			return false
+		}
+		if ptr.Deref(a.MinCount, -1) != ptr.Deref(b.MinCount, -1) {
+			return false
+		}
 	}
 	if !opts.ignoreTopologyRequest &&
 		(utiltas.HasTopologyConstraint(a.TopologyRequest) || utiltas.HasTopologyConstraint(b.TopologyRequest)) &&

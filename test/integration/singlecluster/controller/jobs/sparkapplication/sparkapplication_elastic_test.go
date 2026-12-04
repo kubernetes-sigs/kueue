@@ -23,6 +23,7 @@ import (
 	"github.com/onsi/ginkgo/v2"
 	"github.com/onsi/gomega"
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/resource"
 	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
@@ -334,6 +335,78 @@ var _ = ginkgo.Describe("SparkApplication with elastic jobs via workload-slices 
 		behavioral.ExpectWorkloadsToBeAdmittedByKeys(ctx, k8sClient, otherWlKey)
 		expectSuspended(otherApp, false)
 		behavioral.ExpectClusterQueueResourceUsage(ctx, k8sClient, client.ObjectKeyFromObject(clusterQueue), corev1.ResourcePods, 4)
+	})
+
+	ginkgo.It("Should suspend a running elastic SparkApplication when the executor template no longer fits", func() {
+		ginkgo.By("shrinking the CPU quota so a larger executor request cannot be admitted")
+		gomega.Eventually(func(g gomega.Gomega) {
+			g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(clusterQueue), clusterQueue)).Should(gomega.Succeed())
+			behavioral.SetResourceNominalQuota(clusterQueue, corev1.ResourceCPU, "2")
+			g.Expect(k8sClient.Update(ctx, clusterQueue)).Should(gomega.Succeed())
+		}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
+
+		sparkApp := testingsparkapplication.MakeSparkApplication("elastic", ns.Name).
+			Annotation(workloadslicing.EnabledAnnotationKey, workloadslicing.EnabledAnnotationValue).
+			Suspend(true).
+			ExecutorSchedulingGates(corev1.PodSchedulingGate{Name: kueue.ElasticJobSchedulingGate}).
+			Queue(localQueue.Name).
+			ExecutorInstances(1).
+			ExecutorCoreRequest("500m").
+			DynamicAllocation(&sparkv1beta2.DynamicAllocation{Enabled: true, MaxExecutors: new(int32(1))}).
+			Obj()
+		behavioral.MustCreate(ctx, k8sClient, sparkApp)
+		initialSlice := &behavioral.ExpectWorkloadsInNamespace(ctx, k8sClient, ns.Name, 1)[0]
+		behavioral.ExpectPodSetAdmittedCount(ctx, k8sClient, initialSlice, executorPodSetName, 1)
+		expectSuspended(sparkApp, false)
+
+		ginkgo.By("the driver is running under the admitted slice")
+		setAppStatus(ctx, k8sClient, sparkApp, sparkv1beta2.ApplicationStateRunning, sparkv1beta2.ExecutorStateRunning)
+
+		ginkgo.By("the executor core request grows past the quota")
+		gomega.Eventually(func(g gomega.Gomega) {
+			g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(sparkApp), sparkApp)).Should(gomega.Succeed())
+			sparkApp.Spec.Executor.CoreRequest = new("2")
+			g.Expect(k8sClient.Update(ctx, sparkApp)).Should(gomega.Succeed())
+		}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
+
+		ginkgo.By("the SparkApplication is suspended and a workload for the new request stays pending")
+		wantCPU := resource.MustParse("2")
+		var replacement *kueue.Workload
+		gomega.Eventually(func(g gomega.Gomega) {
+			g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(sparkApp), sparkApp)).Should(gomega.Succeed())
+			g.Expect(ptr.Deref(sparkApp.Spec.Suspend, false)).Should(gomega.BeTrue())
+
+			list := &kueue.WorkloadList{}
+			g.Expect(k8sClient.List(ctx, list, client.InNamespace(ns.Name))).Should(gomega.Succeed())
+			var found *kueue.Workload
+			for i := range list.Items {
+				wl := &list.Items[i]
+				if workload.IsFinished(wl) {
+					continue
+				}
+				for _, ps := range wl.Spec.PodSets {
+					if ps.Name != executorPodSetName {
+						continue
+					}
+					for _, container := range ps.Template.Spec.Containers {
+						cpu, ok := container.Resources.Requests[corev1.ResourceCPU]
+						if ok && cpu.Cmp(wantCPU) == 0 {
+							found = wl
+						}
+					}
+				}
+			}
+			g.Expect(found).ShouldNot(gomega.BeNil())
+			g.Expect(workload.IsAdmitted(found)).Should(gomega.BeFalse())
+			replacement = found.DeepCopy()
+		}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
+
+		gomega.Consistently(func(g gomega.Gomega) {
+			g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(sparkApp), sparkApp)).Should(gomega.Succeed())
+			g.Expect(ptr.Deref(sparkApp.Spec.Suspend, false)).Should(gomega.BeTrue())
+			g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(replacement), replacement)).Should(gomega.Succeed())
+			g.Expect(workload.IsAdmitted(replacement)).Should(gomega.BeFalse())
+		}, behavioral.ConsistentDuration, behavioral.ShortInterval).Should(gomega.Succeed())
 	})
 
 	ginkgo.When("ElasticJobsViaWorkloadSlicesForSparkApplication is disabled", func() {
