@@ -96,8 +96,8 @@ func TestPodsAboveTargets(t *testing.T) {
 				worker.Clone().Name("on-b").CreationTimestamp(now.Add(-2*time.Hour)).NodeSelector(corev1.LabelHostname, "node-b").Obj(),
 				worker.Clone().Name("old-on-c").CreationTimestamp(now.Add(-3*time.Hour)).NodeSelector(corev1.LabelHostname, "node-c").Obj(),
 			},
-			targets: map[kueue.PodSetReference]int32{"workers": 2},
-			want:    []string{"old-on-c"},
+			targets: map[kueue.PodSetReference]int32{"workers": 1},
+			want:    []string{"on-b", "old-on-c"},
 		},
 		"keeps part of a domain, and tells apart racks of the same name in different blocks": {
 			wl: utiltestingapi.MakeWorkload("wl", "ns").
