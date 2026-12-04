@@ -667,7 +667,7 @@ Here’s a structured and detailed **Graduation Criteria** section for KEP-77: *
 * [x] Integration tests cover basic scale-up, scale-down, and resource flavor constraints.
 * [x] Feature opt-in is supported via workload annotation (`kueue.x-k8s.io/elastic-job: "true"`).
 * [x] Documented enablement steps, slice behavior, and known limitations.
-* [x] Kueue-native Deployment support leveraging WorkloadSlices.
+* [ ] Kueue-native Deployment support leveraging WorkloadSlices. Superseded by [KEP-6334](/keps/6334-native-deployment-support); #6475 was closed without merging.
 * [x] Topology Aware Scheduling integration: elastic workloads with unconstrained topology preserve topology assignment during scale-up. Scale-down and required/preferred modes are not yet supported.
 
 #### Beta
