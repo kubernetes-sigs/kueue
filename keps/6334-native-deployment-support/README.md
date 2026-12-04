@@ -86,6 +86,9 @@ disruptions that respect PodDisruptionBudgets.
 
 See [#6334](https://github.com/kubernetes-sigs/kueue/issues/6334) and
 [#6475](https://github.com/kubernetes-sigs/kueue/pull/6475) for earlier discussion.
+[KEP-77](/keps/77-dynamically-sized-jobs) lists "Kueue-native Deployment support leveraging
+WorkloadSlices" as an Alpha criterion, but its prototype (#6475) was closed without merging; this
+KEP supersedes that item.
 
 ### Goals
 
