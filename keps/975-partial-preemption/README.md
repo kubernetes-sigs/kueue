@@ -271,9 +271,9 @@ KubeRay deletes the Ray cluster, and when the RayJob is admitted again, the clus
 - **Freed quota is not a freed node.** Without TAS, Kueue picks the Pods to evict without looking at
   nodes, so it can free a little on several nodes. Quota then fits the preemptor, but kube-scheduler
   may not be able to place it. Node-aware Pod selection is future work. With TAS, a SparkApplication
-  can evict executors outside the domains that the shrink frees. The domains that the release frees
-  may then not fit the preemptor, and Kueue shrinks or evicts more (see [Topology-Aware
-  Scheduling](#topology-aware-scheduling)).
+  or an Indexed Job with a Pod outside the domain of its index can evict Pods outside the domains
+  that the shrink frees. The domains that the release frees may then not fit the preemptor, and
+  Kueue shrinks or evicts more (see [Topology-Aware Scheduling](#topology-aware-scheduling)).
 - **Downgrade.** Older versions ignore `partialPreemption` and ungate up to the admitted count,
    which is the count quota is charged at, so they don't over-use quota. An in-flight shrink stops:
    the victim's replacement Pods are ungated back up to its admitted count.
@@ -631,12 +631,15 @@ frees the topology domains of the Pods that leave, and Kueue releases them toget
    up to the target, and frees the rest. The last domain it keeps can be freed in part. TAS lists
    the domains of an assignment in topology order (for example block, then rack, then node), so the
    freed domains are close together. Kueue places the preemptor as if each shrunk victim already had
-   its reduced placement, so the preemptor uses only what the victims free.
+   its reduced placement, so the preemptor never uses what the victims keep.
 2. **Which Pods leave.** TAS places Pod indexes in assignment order, so an Indexed Job, which evicts
-   its highest indexes, evicts the Pods outside the reduced placement. RayCluster, RayJob and
-   RayService evict those Pods first, then follow the order in [Shrinking the
-   PodSet](#shrinking-the-podset). SparkApplication evicts its newest executors wherever they run
-   (see [Risks and Mitigations](#risks-and-mitigations)).
+   its highest indexes, evicts the Pods outside the reduced placement. This holds while each Pod
+   runs in the domain of its index; TAS uses another domain when that one is full or missing, for
+   example when completions exceed parallelism. RayCluster, RayJob and RayService evict the Pods
+   outside the reduced placement first, then follow the order in [Shrinking the
+   PodSet](#shrinking-the-podset). SparkApplication evicts its newest executors wherever they run.
+   When the Pods that leave are not the ones outside the reduced placement, see [Risks and
+   Mitigations](#risks-and-mitigations).
 3. **Release.** Once no Pod above the target is left, including terminating ones, Kueue rebuilds the
    PodSet's topology assignment from the nodes that the remaining Pods run on, and lowers the
    admitted count in the same update. A preemptor never finds the quota free while the domains still
