@@ -14,7 +14,8 @@
     - [Story 3](#story-3)
 - [Design Details](#design-details)
   - [Specifying the Transformation](#specifying-the-transformation)
-  - [Interaction with `excludeResourcePrefixes`](#interaction-with-excluderesourceprefixes)
+  - [Interaction with <code>excludeResourcePrefixes</code>](#interaction-with-excluderesourceprefixes)
+    - [Upgrade and Migration Notes](#upgrade-and-migration-notes)
   - [Observability](#observability)
   - [Test Plan](#test-plan)
       - [Prerequisite testing updates](#prerequisite-testing-updates)
@@ -411,8 +412,10 @@ from the Workload's effective resource requests. This ensures that excluded reso
 be consumed as scaling multipliers (`multiplyBy`) or replaced into tracked quota resources
 (`strategy: Replace`), while preventing silent misconfigurations.
 
-To fail fast on contradictory or ineffective configurations, `ConfigAPI` validation enforces
-the following rules:
+To fail fast on contradictory or ineffective configurations, follow-up work will extend
+`ConfigAPI` validation (`validateResourceTransformations`) to enforce the following proposed
+rules (currently, `ConfigAPI` does not validate `resources.transformations` against
+`resources.excludeResourcePrefixes`):
 
 | Transformation Field | Matches `excludeResourcePrefixes` | Validation Result | Rationale |
 | --- | --- | --- | --- |
@@ -426,18 +429,29 @@ Example of a valid configuration combining `excludeResourcePrefixes` with `strat
 ```yaml
 resources:
   excludeResourcePrefixes:
-    - [nvidia.com/](https://nvidia.com/)
+    - nvidia.com/
   transformations:
-    - input: [nvidia.com/gpumem](https://nvidia.com/gpumem)
+    - input: nvidia.com/gpumem
       strategy: Replace
-      multiplyBy: [nvidia.com/gpu](https://nvidia.com/gpu)
+      multiplyBy: nvidia.com/gpu
       outputs:
-        [example.com/total-gpumem](https://example.com/total-gpumem): 1
+        example.com/total-gpumem: 1
 ```
 
 In this example, all `nvidia.com/` resources are excluded from ClusterQueue quota tracking,
 except that `nvidia.com/gpumem` (scaled by `nvidia.com/gpu`) is transformed into
 `example.com/total-gpumem` before `dropExcludedResources` removes the remaining `nvidia.com/` entries.
+
+#### Upgrade and Migration Notes
+
+Because this KEP is already GA, enforcing these validation rules affects existing installations
+that configure a transformation whose `outputs` match `excludeResourcePrefixes`, or whose `input`
+matches `excludeResourcePrefixes` with `strategy` set to `Retain` or unset. After the validation
+changes are introduced, those configurations will fail startup validation.
+
+Before upgrading, cluster admins must update any affected configuration—for example, by narrowing
+`excludeResourcePrefixes`, switching `strategy` to `Replace` where appropriate, or removing the
+conflicting transformation—so startup is not blocked.
 
 ### Observability
 
