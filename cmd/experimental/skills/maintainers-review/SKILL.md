@@ -37,8 +37,9 @@ rule. You don't need it to apply a rule.
   example [rules/K.md](rules/K.md)) and read only the rule's entry. Search for its heading,
   for example `### MR-K4`.
 - **Reviewing a PR.** Report a violation with its rule ID (for example `MR-H4`) and the file
-  and line, only where the diff breaks the rule. Cite the rule and its precedent from
-  [precedents.md](precedents.md) in place of claiming that a named maintainer would object.
+  and line, only where the diff breaks the rule. Cite the rule and its precedent in place of
+  claiming that a named maintainer would object. Don't read all of
+  [precedents.md](precedents.md): search it for the rule's heading, for example `### MR-H4`.
 - **Checks.** Run [kueue-go-lint](../kueue-go-lint/SKILL.md) and
   [kueue-verify](../kueue-verify/SKILL.md). The checklist leaves out what they already
   check.
