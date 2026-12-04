@@ -4355,6 +4355,8 @@ func TestTopologyUngater_ElasticJobs_Reconciler(t *testing.T) {
 		).Obj(), now).AdmittedAt(true, now)
 	// A Pod recreated above the target waits for both gates, without a domain.
 	recreated := basePod.Clone().Name("recreated").UID("recreated").Gate(kueue.ElasticJobSchedulingGate).TopologySchedulingGate()
+	// A Pod that got a domain on n1 while it still had the elastic gate.
+	held := basePod.Clone().Name("held").UID("held").NodeSelector(corev1.LabelHostname, "n1").Gate(kueue.ElasticJobSchedulingGate)
 
 	testCases := map[string]struct {
 		workloads               []kueue.Workload
@@ -4719,13 +4721,13 @@ func TestTopologyUngater_ElasticJobs_Reconciler(t *testing.T) {
 			pods: []corev1.Pod{
 				*survivor.Clone().Obj(),
 				*secondSurvivor.Clone().Obj(),
-				*basePod.Clone().Name("held").UID("held").NodeSelector(corev1.LabelHostname, "n1").Gate(kueue.ElasticJobSchedulingGate).Obj(),
+				*held.Clone().Obj(),
 				*basePod.Clone().Name("waiting").UID("waiting").TopologySchedulingGate().Obj(),
 			},
 			wantPods: []corev1.Pod{
 				*survivor.Clone().Obj(),
 				*secondSurvivor.Clone().Obj(),
-				*basePod.Clone().Name("held").UID("held").NodeSelector(corev1.LabelHostname, "n1").Gate(kueue.ElasticJobSchedulingGate).Obj(),
+				*held.Clone().Obj(),
 				*basePod.Clone().Name("waiting").UID("waiting").TopologySchedulingGate().Obj(),
 			},
 			nodes:             shrinkNodes,
@@ -4740,6 +4742,23 @@ func TestTopologyUngater_ElasticJobs_Reconciler(t *testing.T) {
 			elasticTAS:        true,
 			partialPreemption: true,
 			wantAdmissions:    map[string]*kueue.Admission{"replacement": partiallyPreempted.Status.Admission},
+		},
+		"partial preemption shrink keeps the domain of a Pod that holds it behind the elastic gate": {
+			workloads:         []kueue.Workload{*origin.Clone().Obj(), *partiallyPreempted.Clone().Obj()},
+			pods:              []corev1.Pod{*survivor.Clone().Obj(), *secondSurvivor.Clone().Obj(), *held.Clone().Obj()},
+			wantPods:          []corev1.Pod{*survivor.Clone().Obj(), *secondSurvivor.Clone().Obj(), *held.Clone().Obj()},
+			nodes:             shrinkNodes,
+			elasticTAS:        true,
+			partialPreemption: true,
+			wantAdmissions:    map[string]*kueue.Admission{"replacement": partiallyPreempted.Status.Admission},
+		},
+		"shrink keeps the domain of a Pod that holds it behind the elastic gate": {
+			workloads:               []kueue.Workload{*origin.Clone().Obj(), *shrinking.Clone().Obj()},
+			pods:                    []corev1.Pod{*survivor.Clone().Obj(), *secondSurvivor.Clone().Obj(), *held.Clone().Obj()},
+			wantPods:                []corev1.Pod{*survivor.Clone().Obj(), *secondSurvivor.Clone().Obj(), *held.Clone().Obj()},
+			nodes:                   shrinkNodes,
+			elasticTAS:              true,
+			wantTopologyAssignments: map[string]*kueue.TopologyAssignment{"replacement": originalAssignment},
 		},
 	}
 

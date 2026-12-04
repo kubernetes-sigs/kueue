@@ -387,10 +387,12 @@ func (r *topologyUngater) reconcileElasticShrink(ctx context.Context, wl *kueue.
 		if err != nil {
 			return false, err
 		}
-		// Pods held by the elastic job gate have no node, like the ones recreated above a
-		// partial-preemption target.
+		// Pods recreated above a partial-preemption target keep both gates and hold no domain.
+		// A Pod that holds a domain behind the elastic gate still blocks the release, so the
+		// release does not depend on when that gate is removed.
 		pods = slices.DeleteFunc(pods, func(p *corev1.Pod) bool {
-			return utilpod.IsTerminated(p) || utilpod.HasGate(p, kueue.ElasticJobSchedulingGate)
+			return utilpod.IsTerminated(p) || partiallyPreempted &&
+				utilpod.HasGate(p, kueue.ElasticJobSchedulingGate) && utilpod.HasGate(p, kueue.TopologySchedulingGate)
 		})
 		// Include terminating Pods until they disappear or become terminal.
 		// Fewer Pods may be a transient observation before replacements arrive.
