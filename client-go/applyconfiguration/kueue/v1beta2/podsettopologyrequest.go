@@ -54,6 +54,18 @@ type PodSetTopologyRequestApplyConfiguration struct {
 	// podSetGroupName indicates the name of the group of PodSets to which this PodSet belongs to.
 	// PodSets with the same `PodSetGroupName` should be assigned the same ResourceFlavor
 	PodSetGroupName *string `json:"podSetGroupName,omitempty"`
+	// podSetGroupRequiredTopology opts this PodSet into independent placement
+	// within the single domain selected for its PodSet group at this topology
+	// level. Each member's required field selects its own domain at that level
+	// or a finer level; member domains may differ. Pod indices are local to each
+	// member, rather than shared across the group.
+	// When unset, existing PodSet grouping behavior is unchanged.
+	// The value must be a nonempty topology label name.
+	// Requires the TASIndependentPodSetGroups feature gate, which is alpha and
+	// disabled by default. Initially, only groups of exactly two fixed,
+	// positive-count PodSets with required topology are supported.
+	// All Workload PodSets become immutable when this field is set.
+	PodSetGroupRequiredTopology *string `json:"podSetGroupRequiredTopology,omitempty"`
 	// podSetSliceRequiredTopology indicates the topology level required by the PodSet slice, as
 	// indicated by the `kueue.x-k8s.io/podset-slice-required-topology` annotation.
 	//
@@ -133,6 +145,14 @@ func (b *PodSetTopologyRequestApplyConfiguration) WithSubGroupCount(value int32)
 // If called multiple times, the PodSetGroupName field is set to the value of the last call.
 func (b *PodSetTopologyRequestApplyConfiguration) WithPodSetGroupName(value string) *PodSetTopologyRequestApplyConfiguration {
 	b.PodSetGroupName = &value
+	return b
+}
+
+// WithPodSetGroupRequiredTopology sets the PodSetGroupRequiredTopology field in the declarative configuration to the given value
+// and returns the receiver, so that objects can be built by chaining "With" function invocations.
+// If called multiple times, the PodSetGroupRequiredTopology field is set to the value of the last call.
+func (b *PodSetTopologyRequestApplyConfiguration) WithPodSetGroupRequiredTopology(value string) *PodSetTopologyRequestApplyConfiguration {
+	b.PodSetGroupRequiredTopology = &value
 	return b
 }
 
