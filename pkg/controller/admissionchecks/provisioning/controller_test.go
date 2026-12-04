@@ -4627,7 +4627,7 @@ func TestBuildPodTemplateRuntimeClassOverhead(t *testing.T) {
 		wantOverhead     corev1.ResourceList
 	}{
 		"populates overhead from RuntimeClass when PodSet has none": {
-			runtimeClassName: &rcName,
+			runtimeClassName: new(rcName),
 			objs:             []client.Object{rc},
 			wantOverhead: corev1.ResourceList{
 				corev1.ResourceCPU:    resource.MustParse("500m"),
@@ -4635,7 +4635,7 @@ func TestBuildPodTemplateRuntimeClassOverhead(t *testing.T) {
 			},
 		},
 		"keeps larger PodSet overhead": {
-			runtimeClassName: &rcName,
+			runtimeClassName: new(rcName),
 			podSetOverhead: corev1.ResourceList{
 				corev1.ResourceCPU: resource.MustParse("1"),
 			},
@@ -4646,7 +4646,7 @@ func TestBuildPodTemplateRuntimeClassOverhead(t *testing.T) {
 			},
 		},
 		"ignores missing RuntimeClass": {
-			runtimeClassName: &rcName,
+			runtimeClassName: new(rcName),
 			wantOverhead:     nil,
 		},
 	}
