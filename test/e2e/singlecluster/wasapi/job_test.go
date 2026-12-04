@@ -28,6 +28,7 @@ import (
 
 	kueue "sigs.k8s.io/kueue/apis/kueue/v1beta2"
 	workloadjob "sigs.k8s.io/kueue/pkg/controller/jobs/job"
+	utiltesting "sigs.k8s.io/kueue/pkg/util/testing"
 	utiltestingapi "sigs.k8s.io/kueue/pkg/util/testing/v1beta2"
 	testingjob "sigs.k8s.io/kueue/pkg/util/testingjobs/job"
 	"sigs.k8s.io/kueue/pkg/workload"
@@ -150,6 +151,64 @@ var _ = ginkgo.Describe("WorkloadAwareScheduling Job", ginkgo.Label("area:was", 
 						"PodGroup gang minCount should match the Kueue Workload pod count",
 					)
 				}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
+			})
+		})
+
+		ginkgo.It("Should run a gang Job whose WorkloadPriorityClass value differs from its Pod priority", func() {
+			podPriorityClass := utiltesting.MakePriorityClass("was-pod-priority-" + ns.Name).PriorityValue(100).Obj()
+			behavioral.MustCreate(ctx, k8sClient, podPriorityClass)
+			ginkgo.DeferCleanup(func() {
+				behavioral.ExpectObjectToBeDeleted(ctx, k8sClient, podPriorityClass, true)
+			})
+			workloadPriorityClass := utiltestingapi.MakeWorkloadPriorityClass("was-workload-priority-" + ns.Name).PriorityValue(9000).Obj()
+			behavioral.MustCreate(ctx, k8sClient, workloadPriorityClass)
+			ginkgo.DeferCleanup(func() {
+				behavioral.ExpectObjectToBeDeleted(ctx, k8sClient, workloadPriorityClass, true)
+			})
+
+			job := testingjob.MakeJob("was-priority-job", ns.Name).
+				Queue("main").
+				WorkloadPriorityClass(workloadPriorityClass.Name).
+				PriorityClass(podPriorityClass.Name).
+				Parallelism(2).
+				Completions(2).
+				Indexed(true).
+				Scheduling(&batchv1.JobSchedulingConfiguration{
+					SchedulingPolicy: &schedulingv1alpha3.WorkloadPodGroupSchedulingPolicy{
+						Gang: &schedulingv1alpha3.WorkloadPodGroupGangSchedulingPolicy{},
+					},
+				}).
+				Image(e2e.GetAgnHostImage(), e2e.BehaviorWaitForDeletion).
+				RequestAndLimit(corev1.ResourceCPU, "200m").
+				RequestAndLimit(corev1.ResourceMemory, "20Mi").
+				TerminationGracePeriod(1).
+				Obj()
+			behavioral.MustCreate(ctx, k8sClient, job)
+
+			ginkgo.By("verifying that the Kueue Workload takes its priority from the WorkloadPriorityClass", func() {
+				wlKey := types.NamespacedName{Name: workloadjob.GetWorkloadNameForJob(job.Name, job.UID), Namespace: ns.Name}
+				behavioral.ExpectWorkloadsWithWorkloadPriority(ctx, k8sClient, workloadPriorityClass.Name, workloadPriorityClass.Value, wlKey)
+			})
+
+			// kube-scheduler schedules a gang only when its Pods have the priority
+			// of their PodGroup, so check that the gang runs too.
+			ginkgo.By("verifying that the gang PodGroup and its Pods keep the PriorityClass priority and run", func() {
+				gomega.Eventually(func(g gomega.Gomega) {
+					podGroups := &schedulingv1beta1.PodGroupList{}
+					g.Expect(k8sClient.List(ctx, podGroups, client.InNamespace(ns.Name))).Should(gomega.Succeed())
+					g.Expect(podGroups.Items).Should(gomega.HaveExactElements(gomega.SatisfyAll(
+						gomega.HaveField("Spec.SchedulingPolicy.Gang", gomega.Not(gomega.BeNil())),
+						gomega.HaveField("Spec.Priority", gomega.Equal(new(podPriorityClass.Value))),
+					)))
+
+					pods := &corev1.PodList{}
+					g.Expect(k8sClient.List(ctx, pods, client.InNamespace(ns.Name), client.MatchingLabels{batchv1.JobNameLabel: job.Name})).Should(gomega.Succeed())
+					g.Expect(pods.Items).Should(gomega.HaveLen(2))
+					g.Expect(pods.Items).Should(gomega.HaveEach(gomega.SatisfyAll(
+						gomega.HaveField("Spec.Priority", gomega.Equal(new(podPriorityClass.Value))),
+						gomega.HaveField("Status.Phase", corev1.PodRunning),
+					)))
+				}, behavioral.MediumTimeout, behavioral.Interval).Should(gomega.Succeed())
 			})
 		})
 	})
