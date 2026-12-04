@@ -461,7 +461,7 @@ var _ = ginkgo.Describe("Trainjob controller", func() {
 				}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
 			})
 
-			ginkgo.By("pinning the stuck state: the stale reclaimablePods entry for \"foo\" is still held right before eviction", func() {
+			ginkgo.By(`pinning the stuck state: the stale reclaimablePods entry for "foo" is still held right before eviction`, func() {
 				// The restart lowered the current count, but the stale "foo" entry must still be
 				// stored on the workload here, otherwise eviction would not exercise the regression.
 				gomega.Consistently(func(g gomega.Gomega) {
