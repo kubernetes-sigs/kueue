@@ -133,6 +133,7 @@ func (p *wasPlanner) simulateWorkloadPlacement(
 				return nil, failures, nil, nil
 			}
 			if !workload.HasUnhealthyNodes(p.wl.Obj) {
+				assignment.RecordPreemptionReason(kueue.WorkloadQuotaReservedReasonTopologyPlacementFailed)
 				resolvePodSetFailures(assignment, failures, flavorassigner.Preempt)
 			}
 		}
