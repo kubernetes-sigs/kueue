@@ -31,7 +31,6 @@ import (
 
 	kueue "sigs.k8s.io/kueue/apis/kueue/v1beta2"
 	"sigs.k8s.io/kueue/pkg/cache/scheduler/podtracker"
-	"sigs.k8s.io/kueue/pkg/constants"
 	"sigs.k8s.io/kueue/pkg/features"
 	"sigs.k8s.io/kueue/pkg/resources"
 	utilpod "sigs.k8s.io/kueue/pkg/util/pod"
@@ -217,9 +216,7 @@ func newTASPodUsageValue(pod *corev1.Pod) tasPodUsageValue {
 	if name := pod.Annotations[kueue.WorkloadSliceNameAnnotation]; name != "" {
 		value.sliceWorkload = workload.NewReference(pod.Namespace, name)
 	}
-	if podSet := pod.Labels[constants.PodSetLabel]; podSet != "" {
-		value.podSet = kueue.PodSetReference(podSet)
-	}
+	value.podSet = utilpod.PodSetName(pod)
 	for _, owner := range pod.OwnerReferences {
 		if owner.Controller != nil && *owner.Controller {
 			value.ownerUID = owner.UID

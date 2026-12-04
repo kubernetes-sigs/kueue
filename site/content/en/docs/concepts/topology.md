@@ -161,6 +161,16 @@ place by unsetting `.spec.topologyName` (as an alternative to blue/green
   remove that annotation before unsetting `.spec.topologyName`; `KubeSchedulerDeepIntegration`
   currently requires every assigned flavor to have a TAS cache entry and reports
   an assignment error otherwise.
+- Keep `TASResidualPodAccounting` enabled (the default) when unsetting
+  `.spec.topologyName` while TAS Pods are still running on nodes shared with
+  other TAS flavors. Existing bound TAS Pods retain their TAS annotations (so
+  they are excluded from ordinary non-TAS Pod usage), and unsetting
+  `.spec.topologyName` deletes that flavor's TAS reservation cache: with
+  `TASResidualPodAccounting` enabled, overlapping TAS flavors still account
+  those bound Pods as physical usage; if `TASResidualPodAccounting` is
+  disabled, overlapping TAS flavors lose visibility of that physical usage
+  during the unset interval, so drain running TAS workloads on the flavor before
+  unsetting `.spec.topologyName`.
 - Setting `.spec.topologyName` again restores TAS domain reservations for
   still-running workloads that retain a `TopologyAssignment` (for compatible
   topology levels). PodSets admitted without a `TopologyAssignment` while

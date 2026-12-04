@@ -1277,10 +1277,12 @@ func TestCachePropagatedHostnameTASUsageNotDoubleCounted(t *testing.T) {
 	topoHost := utiltestingapi.MakeDefaultOneLevelTopology("topo-host")
 
 	cases := map[string]struct {
-		flavorFUpdate *kueue.ResourceFlavor
-		wantFlavorG   string
+		residualAccounting bool
+		flavorFUpdate      *kueue.ResourceFlavor
+		wantFlavorG        string
 	}{
 		"selector stops matching node while topologyName stays set": {
+			residualAccounting: true,
 			flavorFUpdate: utiltestingapi.MakeResourceFlavor(string(flavorF)).
 				NodeLabel("pool-f", "other").
 				TopologyName(topoHost.Name).
@@ -1288,16 +1290,24 @@ func TestCachePropagatedHostnameTASUsageNotDoubleCounted(t *testing.T) {
 			wantFlavorG: `{"node-a":{"freeCapacity":{"cpu":"4","pods":"10"},"tasUsage":{"cpu":"2","pods":"1"}}}`,
 		},
 		"unsetting topologyName stops propagation and charges bound Pod as physical usage": {
+			residualAccounting: true,
 			flavorFUpdate: utiltestingapi.MakeResourceFlavor(string(flavorF)).
 				NodeLabel("pool-f", "true").
 				Obj(),
 			wantFlavorG: `{"node-a":{"freeCapacity":{"cpu":"2","pods":"9"},"tasUsage":{}}}`,
 		},
+		"unsetting topologyName with TASResidualPodAccounting disabled omits residual usage on overlapping flavor": {
+			residualAccounting: false,
+			flavorFUpdate: utiltestingapi.MakeResourceFlavor(string(flavorF)).
+				NodeLabel("pool-f", "true").
+				Obj(),
+			wantFlavorG: `{"node-a":{"freeCapacity":{"cpu":"4","pods":"10"},"tasUsage":{}}}`,
+		},
 	}
 
 	for name, tc := range cases {
 		t.Run(name, func(t *testing.T) {
-			features.SetFeatureGateDuringTest(t, features.TASResidualPodAccounting, true)
+			features.SetFeatureGateDuringTest(t, features.TASResidualPodAccounting, tc.residualAccounting)
 			ctx, log := utiltesting.ContextWithLog(t)
 
 			clientBuilder := utiltesting.NewClientBuilder()
