@@ -99,7 +99,7 @@ func (p *nativePlanner) deferForResidualTASPods(ctx context.Context, asgn *flavo
 			return false
 		}
 	}
-	restoreResidual, found, onlyDevices := p.snapshot.SimulateResidualTASPodRelease(ctx, log, p.wl)
+	restoreResidual, found, onlyDevices, deletionDeadline := p.snapshot.SimulateResidualTASPodRelease(ctx, log, p.wl)
 	defer restoreResidual()
 	if !found {
 		return false
@@ -147,6 +147,7 @@ func (p *nativePlanner) deferForResidualTASPods(ctx context.Context, asgn *flavo
 	asgn.SetRepresentativeMode(flavorassigner.DeferredFit)
 	asgn.WaitingForResidualTASPods = true
 	asgn.WaitingForDeallocatingDevices = onlyDevices
+	asgn.ResidualTASPodsDeletionDeadline = deletionDeadline
 	return true
 }
 
