@@ -23,6 +23,7 @@ import (
 
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
@@ -471,4 +472,64 @@ func TestShouldEnqueueWorkload(t *testing.T) {
 
 func ctrlRequest(name types.NamespacedName) ctrl.Request {
 	return ctrl.Request{NamespacedName: name}
+}
+
+func TestReconcile_ConcurrentManualBoost(t *testing.T) {
+	testCases := map[string]struct {
+		admittedFor time.Duration
+		tier        string
+		boost       *int32
+	}{
+		"setting a boost": {tier: "batch", admittedFor: 2 * defaultTimeWindow},
+		"clearing a boost inside the time-sharing window": {tier: "batch", admittedFor: defaultTimeWindow / 2, boost: new(-defaultNegativeBoost)},
+		"clearing a boost outside the selector":           {tier: "interactive", boost: new(-defaultNegativeBoost)},
+	}
+	for name, tc := range testCases {
+		t.Run(name, func(t *testing.T) {
+			wl := admittedWorkload(time.Now().Add(-tc.admittedFor))
+			wl.Labels = map[string]string{"tier": tc.tier}
+			wl.Spec.PriorityBoost = tc.boost
+			key := client.ObjectKeyFromObject(wl)
+			base := fake.NewClientBuilder().WithScheme(newTestScheme(t)).WithStatusSubresource(wl).WithObjects(wl).Build()
+			updated := false
+			cl := interceptor.NewClient(base, interceptor.Funcs{
+				Patch: func(ctx context.Context, c client.WithWatch, obj client.Object, patch client.Patch, opts ...client.PatchOption) error {
+					if updated {
+						return c.Patch(ctx, obj, patch, opts...)
+					}
+					updated = true
+					var current kueue.Workload
+					if err := c.Get(ctx, key, &current); err != nil {
+						return err
+					}
+					current.Labels["tier"] = "interactive"
+					current.Spec.PriorityBoost = new(int32(500))
+					if err := c.Update(ctx, &current); err != nil {
+						return err
+					}
+					return c.Patch(ctx, obj, patch, opts...)
+				},
+			})
+			recorder := events.NewFakeRecorder(4)
+			opts := append(defaultReconcilerOpts(), WithWorkloadSelector(labels.SelectorFromSet(labels.Set{"tier": "batch"})))
+			r := NewPriorityBoostReconciler(cl, recorder, opts...)
+			if _, err := r.Reconcile(t.Context(), ctrlRequest(key)); !apierrors.IsConflict(err) {
+				t.Errorf("stale reconcile returned %v, want conflict", err)
+			}
+			if _, err := r.Reconcile(t.Context(), ctrlRequest(key)); err != nil {
+				t.Fatalf("reconciling latest workload: %v", err)
+			}
+			if err := base.Get(t.Context(), key, wl); err != nil {
+				t.Fatal(err)
+			}
+			if got := ptr.Deref(wl.Spec.PriorityBoost, 0); got != 500 {
+				t.Errorf("priorityBoost = %d, want 500", got)
+			}
+			select {
+			case event := <-recorder.Events:
+				t.Errorf("unexpected event: %s", event)
+			default:
+			}
+		})
+	}
 }
