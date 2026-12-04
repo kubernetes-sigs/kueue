@@ -2434,14 +2434,12 @@ func TestRequeueHashSkippedWithPreemptionConfig(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			ctx, log := utiltesting.ContextWithLog(t)
 			apiCQ := &kueue.ClusterQueue{
-				ObjectMeta: {
-					Name:        "cq",
-					Annotations: map[string]string{},
-				},
 				Spec: kueue.ClusterQueueSpec{
 					QueueingStrategy: kueue.BestEffortFIFO,
 				},
 			}
+			apiCQ.Name = "cq"
+			apiCQ.Annotations = map[string]string{}
 			if tc.preemptionConfigAnnotation != "" {
 				apiCQ.Annotations[kueuealpha.PreemptionConfigNameAnnotation] = tc.preemptionConfigAnnotation
 			}
