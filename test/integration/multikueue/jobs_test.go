@@ -68,7 +68,20 @@ var _ = ginkgo.Describe("MultiKueue Job admission and cleanup", ginkgo.Label("ar
 	})
 
 	ginkgo.It("Should run a job on worker if admitted", func() {
+		ginkgo.By("waiting for both worker clusters to be connected", func() {
+			// The AllAtOnce dispatcher nominates only the connected workers. A worker that
+			// connects after the first nomination would add a second nomination round.
+			gomega.Eventually(func(g gomega.Gomega) {
+				for _, mkc := range []*kueue.MultiKueueCluster{f.workerCluster1, f.workerCluster2} {
+					cluster := &kueue.MultiKueueCluster{}
+					g.Expect(managerTestCluster.client.Get(managerTestCluster.ctx, client.ObjectKeyFromObject(mkc), cluster)).To(gomega.Succeed())
+					g.Expect(cluster.Status.Conditions).To(utiltesting.HaveConditionStatusTrue(kueue.MultiKueueClusterActive))
+				}
+			}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
+		})
+
 		admittedMetricBefore := behavioral.GetMultiKueueWorkloadsAdmittedTotal(f.managerCq, "worker1")
+		roundsCountBefore, roundsSumBefore := behavioral.GetMultiKueueWorkloadNominationRounds(f.managerCq, config.MultiKueueDispatcherModeAllAtOnce)
 		job := testingjob.MakeJob("job", f.managerNs.Name).
 			Queue(kueue.LocalQueueName(f.managerLq.Name)).
 			Obj()
@@ -118,6 +131,8 @@ var _ = ginkgo.Describe("MultiKueue Job admission and cleanup", ginkgo.Label("ar
 			}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
 
 			behavioral.ExpectMultiKueueWorkloadsAdmittedTotalMetric(f.managerCq, "worker1", admittedMetricBefore+1)
+			// The AllAtOnce dispatcher nominates every connected worker in one round.
+			behavioral.ExpectMultiKueueWorkloadNominationRoundsMetric(f.managerCq, config.MultiKueueDispatcherModeAllAtOnce, roundsCountBefore+1, roundsSumBefore+1)
 		})
 
 		ginkgo.By("finishing the worker job", func() {

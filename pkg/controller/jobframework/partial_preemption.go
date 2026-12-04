@@ -165,7 +165,7 @@ func PodsAboveTargets(ctx context.Context, c client.Client, wl *kueue.Workload, 
 	counts := make(map[kueue.PodSetReference]int32, len(targets))
 	var candidates []*corev1.Pod
 	for _, p := range pods {
-		ps := kueue.PodSetReference(p.Labels[constants.PodSetLabel])
+		ps := utilpod.PodSetName(p)
 		if _, ok := targets[ps]; !ok || utilpod.IsTerminated(p) || p.DeletionTimestamp != nil || utilpod.HasGate(p, kueue.ElasticJobSchedulingGate) {
 			continue
 		}
@@ -175,7 +175,7 @@ func PodsAboveTargets(ctx context.Context, c client.Client, wl *kueue.Workload, 
 	slices.SortFunc(candidates, compareForEviction)
 	var toEvict []*corev1.Pod
 	for _, p := range candidates {
-		ps := kueue.PodSetReference(p.Labels[constants.PodSetLabel])
+		ps := utilpod.PodSetName(p)
 		if counts[ps] > targets[ps] {
 			toEvict = append(toEvict, p)
 			counts[ps]--

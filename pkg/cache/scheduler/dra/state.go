@@ -17,7 +17,9 @@ limitations under the License.
 package dra
 
 import (
+	"hash/maphash"
 	"maps"
+	"slices"
 
 	resourceapi "k8s.io/api/resource/v1"
 	"k8s.io/apimachinery/pkg/util/sets"
@@ -40,6 +42,10 @@ type deviceState struct {
 	lastGeneration  uint64
 	// probes are the generations that each open probe changed, as they were before it.
 	probes []map[poolKey]uint64
+	// takenFingerprints sum the fingerprints of what is taken in each pool. Unlike a
+	// generation, a sum is the same whenever the same devices are taken, in this snapshot
+	// or another.
+	takenFingerprints map[poolKey]uint64
 }
 
 // deviceHold is the devices one allocation takes, kept so they can be given back.
@@ -62,6 +68,7 @@ func newDeviceState(consumableCapacity bool) *deviceState {
 		},
 		consumableCapacity: consumableCapacity,
 		poolGenerations:    make(map[poolKey]uint64),
+		takenFingerprints:  make(map[poolKey]uint64),
 	}
 }
 
@@ -98,7 +105,7 @@ func (s *deviceState) holdOfAllocations(allocations []resourceapi.AllocationResu
 }
 
 func (s *deviceState) take(hold deviceHold) {
-	s.touch(hold)
+	s.touch(hold, 1)
 	s.allocated.AllocatedDevices.Insert(hold.devices...)
 	s.allocated.AllocatedSharedDeviceIDs.Insert(hold.shared...)
 	for _, c := range hold.capacity {
@@ -107,7 +114,8 @@ func (s *deviceState) take(hold deviceHold) {
 }
 
 func (s *deviceState) release(hold deviceHold) {
-	s.touch(hold)
+	// The sums wrap around, so adding the negation takes the hold out of them.
+	s.touch(hold, ^uint64(0))
 	s.allocated.AllocatedDevices.Delete(hold.devices...)
 	s.allocated.AllocatedSharedDeviceIDs.Delete(hold.shared...)
 	for _, c := range hold.capacity {
@@ -115,16 +123,38 @@ func (s *deviceState) release(hold deviceHold) {
 	}
 }
 
-// touch gives every pool the hold takes devices from a new generation.
-func (s *deviceState) touch(hold deviceHold) {
+// takenIn returns one fingerprint of what is taken in the pools.
+func (s *deviceState) takenIn(pools []poolKey) uint64 {
+	var sum uint64
+	for _, pool := range pools {
+		sum += s.takenFingerprints[pool]
+	}
+	return sum
+}
+
+// touch gives every pool the hold takes devices from a new generation, and adds the hold
+// to the taken fingerprint of the pool, sign times.
+func (s *deviceState) touch(hold deviceHold, sign uint64) {
 	for _, id := range hold.devices {
-		s.renewPool(poolKey{driver: id.Driver.String(), pool: id.Pool.String()})
+		pool := poolKey{driver: id.Driver.String(), pool: id.Pool.String()}
+		s.renewPool(pool)
+		s.takenFingerprints[pool] += sign * fingerprint("device", id.String())
 	}
 	for _, id := range hold.shared {
-		s.renewPool(poolKey{driver: id.Driver.String(), pool: id.Pool.String()})
+		pool := poolKey{driver: id.Driver.String(), pool: id.Pool.String()}
+		s.renewPool(pool)
+		// A share counts by its device. Its ID is new in every snapshot for a share that
+		// kube-scheduler has not allocated yet.
+		s.takenFingerprints[pool] += sign * fingerprint("share", id.Driver.String(), id.Pool.String(), id.Device.String())
 	}
 	for _, c := range hold.capacity {
-		s.renewPool(poolKey{driver: c.Driver.String(), pool: c.Pool.String()})
+		pool := poolKey{driver: c.Driver.String(), pool: c.Pool.String()}
+		s.renewPool(pool)
+		parts := []string{"capacity", c.DeviceID.String()}
+		for _, name := range slices.Sorted(maps.Keys(c.ConsumedCapacity)) {
+			parts = append(parts, string(name), c.ConsumedCapacity[name].String())
+		}
+		s.takenFingerprints[pool] += sign * fingerprint(parts...)
 	}
 }
 
@@ -161,4 +191,22 @@ func (s *deviceState) poolsGeneration(pools []poolKey) uint64 {
 		highest = max(highest, s.poolGenerations[pool])
 	}
 	return highest
+}
+
+// fingerprintSeed is the seed of every fingerprint, which are only compared with others
+// of this process.
+var fingerprintSeed = maphash.MakeSeed()
+
+// fingerprint hashes the parts, so equal fingerprints stand for equal parts. Fingerprints
+// are summed, so the hash must mix well: sums of FNV hashes are equal for names such as
+// {gpu-0, gpu-3} and {gpu-1, gpu-2}.
+func fingerprint(parts ...string) uint64 {
+	var h maphash.Hash
+	h.SetSeed(fingerprintSeed)
+	for _, part := range parts {
+		// A maphash.Hash never returns an error from a write.
+		_, _ = h.WriteString(part)
+		_ = h.WriteByte(0)
+	}
+	return h.Sum64()
 }

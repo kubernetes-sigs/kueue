@@ -362,6 +362,15 @@ func (pc *PreemptionConfigWrapper) Label(k, v string) *PreemptionConfigWrapper {
 	return pc
 }
 
+// Annotation sets an annotation of the PreemptionConfig.
+func (pc *PreemptionConfigWrapper) Annotation(k, v string) *PreemptionConfigWrapper {
+	if pc.Annotations == nil {
+		pc.Annotations = make(map[string]string)
+	}
+	pc.Annotations[k] = v
+	return pc
+}
+
 // Clone returns a deep copy of the PreemptionConfigWrapper.
 func (pc *PreemptionConfigWrapper) Clone() *PreemptionConfigWrapper {
 	return &PreemptionConfigWrapper{PreemptionConfig: *pc.DeepCopy()}

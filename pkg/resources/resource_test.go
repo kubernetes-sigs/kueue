@@ -20,25 +20,7 @@ import (
 	"encoding/json"
 	"strings"
 	"testing"
-
-	corev1 "k8s.io/api/core/v1"
 )
-
-// A CPU aggregate past int64 in milli reaches the API as the number it is.
-func TestToResourceListScalesBeforeNarrowing(t *testing.T) {
-	half := cpuAmount("5P")
-	frq := FlavorResourceQuantities{
-		{Flavor: "a", Resource: corev1.ResourceCPU}: half,
-		{Flavor: "b", Resource: corev1.ResourceCPU}: half,
-	}
-	got := frq.ToResourceList(NewResourceFormatter())
-	if q := got[corev1.ResourceCPU]; q.String() != "10P" {
-		t.Errorf("cpu = %s, want 10P", q.String())
-	}
-	if got := (FlavorResourceQuantities{}).ToResourceList(NewResourceFormatter()); got != nil {
-		t.Errorf("ToResourceList() of nothing = %v, want nil", got)
-	}
-}
 
 // The JSON shape is a lossy int64 projection kept for diagnostics.
 func TestFlavorResourceQuantitiesMarshalJSONIsALossyProjection(t *testing.T) {

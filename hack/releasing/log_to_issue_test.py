@@ -217,6 +217,27 @@ class MainTest(unittest.TestCase):
         self.assertIn("<summary><b>Tag release history</b></summary>", body)
         self.assertEqual(body.count("### Tag release"), 1)
 
+    def test_history_keeps_only_the_latest_runs(self) -> None:
+        body = TEMPLATE_PATH.read_text()
+        for run_id in range(1, 7):
+            body = self.run_main({"INPUT_COMMAND": "sync-release-notes", "GITHUB_RUN_ID": str(run_id)}, body)
+        details, history = body.split("### History")
+        self.assertIn("/actions/runs/6\n", details)
+        self.assertEqual(3, history.count("Triggered by:"))
+        for run_id in (5, 4, 3):
+            self.assertIn(f"/actions/runs/{run_id}\n", history)
+        for run_id in (1, 2):
+            self.assertNotIn(f"/actions/runs/{run_id}\n", body)
+
+    def test_history_keeps_messages_with_horizontal_rules(self) -> None:
+        message = "before\n\n---\n\nafter"
+        body = self.run_main({"INPUT_COMMAND": "sync-release-notes", "INPUT_MESSAGE": message})
+        for _ in range(3):
+            body = self.run_main({"INPUT_COMMAND": "sync-release-notes"}, body)
+        history = body.split("### History")[1]
+        self.assertEqual(3, history.count("Triggered by:"))
+        self.assertIn(message, history)
+
 
 if __name__ == "__main__":
     unittest.main()

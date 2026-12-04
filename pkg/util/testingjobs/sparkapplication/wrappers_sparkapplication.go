@@ -194,6 +194,18 @@ func (w *SparkApplicationWrapper) DriverTemplate(t *corev1.PodTemplateSpec) *Spa
 	return w
 }
 
+// DriverInitContainers sets the role-level driver init containers.
+func (w *SparkApplicationWrapper) DriverInitContainers(containers ...corev1.Container) *SparkApplicationWrapper {
+	w.Spec.Driver.InitContainers = containers
+	return w
+}
+
+// ExecutorInitContainers sets the role-level executor init containers.
+func (w *SparkApplicationWrapper) ExecutorInitContainers(containers ...corev1.Container) *SparkApplicationWrapper {
+	w.Spec.Executor.InitContainers = containers
+	return w
+}
+
 // ExecutorServiceAccount sets the executor service account.
 func (w *SparkApplicationWrapper) ExecutorServiceAccount(sa string) *SparkApplicationWrapper {
 	w.Spec.Executor.ServiceAccount = new(sa)

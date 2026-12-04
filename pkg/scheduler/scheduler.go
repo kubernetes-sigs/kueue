@@ -1264,6 +1264,14 @@ func (s *Scheduler) evictWorkloadAfterFailedTASReplacement(ctx context.Context, 
 	); err != nil {
 		return fmt.Errorf("failed to evict workload after failed try to find a replacement for unhealthy nodes: %s, %w", unhealthyNodesCsv, err)
 	}
+	// A conflict retry that reads the workload without a quota reservation
+	// makes Evict write and report nothing.
+	if wl.Status.Admission == nil {
+		log.V(4).Info("Skipped TAS no-replacement metric; workload has no quota reservation")
+		return nil
+	}
+	cqName := wl.Status.Admission.ClusterQueue
+	metrics.ReportTASNodeReplacement(cqName, metrics.TASNodeReplacementResultNoReplacement, s.customLabels.CQGet(cqName), s.roleTracker)
 	return nil
 }
 
@@ -1359,6 +1367,10 @@ func (s *Scheduler) patchWorkloadAdmission(
 	admission *kueue.Admission,
 ) error {
 	replacedNodeName := workload.FirstUnhealthyNodeName(wl)
+	// Count a replacement only when this admission moves the workload off the
+	// unhealthy node it was assigned to. A successful write that still places
+	// pods on that node is not a replacement.
+	replacingAssignedNode := utiltas.HasTASAssignmentOnNode(wl.Status.Admission, replacedNodeName)
 	patchOptions := []workloadpatching.PatchStatusOption{
 		workloadpatching.WithRetryOnConflict(),
 		workloadpatching.WithLooseOnApply(),
@@ -1370,11 +1382,15 @@ func (s *Scheduler) patchWorkloadAdmission(
 			workloadpatching.WithStrictApply(),
 		}
 	}
-	return workloadpatching.PatchAdmissionStatus(ctx, s.client, wl, s.clock, func(wl *kueue.Workload) (bool, error) {
+	err := workloadpatching.PatchAdmissionStatus(ctx, s.client, wl, s.clock, func(wl *kueue.Workload) (bool, error) {
 		s.prepareWorkload(log, wl, cq, admission)
 		updateUnhealthyNodesAfterTASReplacement(log, wl, replacedNodeName)
 		return true, nil
 	}, patchOptions...)
+	if err == nil && admission != nil && replacingAssignedNode && !utiltas.HasTASAssignmentOnNode(admission, replacedNodeName) {
+		metrics.ReportTASNodeReplacement(admission.ClusterQueue, metrics.TASNodeReplacementResultReplaced, s.customLabels.CQGet(admission.ClusterQueue), s.roleTracker)
+	}
+	return err
 }
 
 func updateUnhealthyNodesAfterTASReplacement(log logr.Logger, wl *kueue.Workload, replacedNodeName string) {
@@ -1689,10 +1705,10 @@ const (
 	subtract
 )
 
-// filterByNames returns a new ResourceList containing only resources whose names
+// filterByNames returns a new Resources containing only resources whose names
 // are in the allowed set.
-func filterByNames(requests corev1.ResourceList, allowed sets.Set[corev1.ResourceName]) corev1.ResourceList {
-	filtered := make(corev1.ResourceList, len(requests))
+func filterByNames(requests queueafs.Usage, allowed sets.Set[corev1.ResourceName]) queueafs.Usage {
+	filtered := make(queueafs.Usage, len(requests))
 	for name, qty := range requests {
 		if allowed.Has(name) {
 			filtered[name] = qty
@@ -1727,7 +1743,7 @@ func (s *Scheduler) updateEntryPenalty(log logr.Logger, e *entry, op usageOp) {
 
 	switch op {
 	case add:
-		totalRequests := e.SumTotalRequests(s.resourceFormatter)
+		totalRequests := e.SumTotalRequests()
 		if flavorassigner.IgnoreUndeclaredResources(s.quotaCheckStrategy) {
 			totalRequests = filterByNames(totalRequests, resourcegroups.AllCoveredResources(e.clusterQueueSnapshot.ResourceGroups))
 		}

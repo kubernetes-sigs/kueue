@@ -2151,8 +2151,7 @@ func TestGetCacheLQ(t *testing.T) {
 			getLq:          lq,
 			getCQReference: "cq",
 			wantLq: &LocalQueue{
-				key:               "ns/lq-a",
-				resourceFormatter: resources.NewResourceFormatter(),
+				key: "ns/lq-a",
 			}},
 		"LQ does not exist": {
 			getLq:          utiltestingapi.MakeLocalQueue("non-existing-lq", "ns").ClusterQueue("cq").Obj(),
@@ -2640,11 +2639,6 @@ func TestCacheQueueOperations(t *testing.T) {
 		},
 		// Not tested: changing a workload's queue and changing a queue's cluster queue.
 		// These operations should not be allowed by the webhook.
-	}
-	for _, tc := range cases {
-		for _, localQueue := range tc.wantLocalQueues {
-			localQueue.resourceFormatter = resources.NewResourceFormatter()
-		}
 	}
 	for name, tc := range cases {
 		t.Run(name, func(t *testing.T) {

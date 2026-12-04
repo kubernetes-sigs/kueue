@@ -29,7 +29,6 @@ type PodSetPartialPreemptionApplyConfiguration struct {
 	//
 	// It does not prevent eviction of the whole Workload. It is independent
 	// of the PodSet's minCount, which controls partial admission.
-	//
 	MinRetainedCount *int32 `json:"minRetainedCount,omitempty"`
 }
 

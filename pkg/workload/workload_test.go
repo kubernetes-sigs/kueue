@@ -29,7 +29,6 @@ import (
 	"github.com/google/go-cmp/cmp/cmpopts"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
-	apimeta "k8s.io/apimachinery/pkg/api/meta"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/labels"
@@ -3814,240 +3813,6 @@ func TestWorkloadPriorityClassChanged(t *testing.T) {
 	}
 }
 
-func TestEvictionPendingLatency(t *testing.T) {
-	evictTime := time.Date(2024, 3, 15, 12, 0, 0, 0, time.UTC)
-	metricNow := evictTime.Add(30 * time.Second)
-
-	evictedByPreemption := metav1.Condition{
-		Type:               kueue.WorkloadEvicted,
-		Status:             metav1.ConditionTrue,
-		Reason:             kueue.WorkloadEvictedByPreemption,
-		LastTransitionTime: metav1.NewTime(evictTime),
-	}
-	otherEvicted := metav1.Condition{
-		Type:               kueue.WorkloadEvicted,
-		Status:             metav1.ConditionTrue,
-		Reason:             kueue.WorkloadEvictedByPodsReadyTimeout,
-		LastTransitionTime: metav1.NewTime(evictTime),
-	}
-	evictedByAdmissionCheck := metav1.Condition{
-		Type:               kueue.WorkloadEvicted,
-		Status:             metav1.ConditionTrue,
-		Reason:             kueue.WorkloadEvictedByAdmissionCheck,
-		LastTransitionTime: metav1.NewTime(evictTime),
-	}
-	admittedTrue := metav1.Condition{
-		Type:               kueue.WorkloadAdmitted,
-		Status:             metav1.ConditionTrue,
-		LastTransitionTime: metav1.NewTime(evictTime),
-	}
-	quotaReservedTrue := metav1.Condition{
-		Type:               kueue.WorkloadQuotaReserved,
-		Status:             metav1.ConditionTrue,
-		LastTransitionTime: metav1.NewTime(evictTime),
-	}
-
-	cases := map[string]struct {
-		oldWl       *kueue.Workload
-		newWl       *kueue.Workload
-		now         time.Time
-		wantOK      bool
-		wantCQ      kueue.ClusterQueueReference
-		wantReason  string
-		wantLatency time.Duration
-	}{
-		"nil old workload": {
-			oldWl:  nil,
-			newWl:  &kueue.Workload{Status: kueue.WorkloadStatus{Conditions: []metav1.Condition{evictedByPreemption}}},
-			now:    metricNow,
-			wantOK: false,
-		},
-		"admitted to pending due to preemption eviction (cq from old admission)": {
-			oldWl: &kueue.Workload{
-				Status: kueue.WorkloadStatus{
-					Admission:  &kueue.Admission{ClusterQueue: "cq-a"},
-					Conditions: []metav1.Condition{admittedTrue},
-				},
-			},
-			newWl: &kueue.Workload{
-				Status: kueue.WorkloadStatus{
-					Conditions: []metav1.Condition{evictedByPreemption},
-				},
-			},
-			now:         metricNow,
-			wantOK:      true,
-			wantCQ:      "cq-a",
-			wantReason:  kueue.WorkloadEvictedByPreemption,
-			wantLatency: 30 * time.Second,
-		},
-		"quota reserved to pending due to preemption eviction": {
-			oldWl: &kueue.Workload{
-				Status: kueue.WorkloadStatus{
-					Admission:  &kueue.Admission{ClusterQueue: "cq-b"},
-					Conditions: []metav1.Condition{quotaReservedTrue},
-				},
-			},
-			newWl: &kueue.Workload{
-				Status: kueue.WorkloadStatus{
-					Conditions: []metav1.Condition{evictedByPreemption},
-				},
-			},
-			now:         metricNow,
-			wantOK:      true,
-			wantCQ:      "cq-b",
-			wantReason:  kueue.WorkloadEvictedByPreemption,
-			wantLatency: 30 * time.Second,
-		},
-		"admitted to pending due to PodsReadyTimeout eviction": {
-			oldWl: &kueue.Workload{
-				Status: kueue.WorkloadStatus{
-					Admission:  &kueue.Admission{ClusterQueue: "cq-a"},
-					Conditions: []metav1.Condition{admittedTrue},
-				},
-			},
-			newWl: &kueue.Workload{
-				Status: kueue.WorkloadStatus{
-					Conditions: []metav1.Condition{otherEvicted},
-				},
-			},
-			now:         metricNow,
-			wantOK:      true,
-			wantCQ:      "cq-a",
-			wantReason:  kueue.WorkloadEvictedByPodsReadyTimeout,
-			wantLatency: 30 * time.Second,
-		},
-		"admitted to pending due to AdmissionCheck eviction": {
-			oldWl: &kueue.Workload{
-				Status: kueue.WorkloadStatus{
-					Admission:  &kueue.Admission{ClusterQueue: "cq-a"},
-					Conditions: []metav1.Condition{admittedTrue},
-				},
-			},
-			newWl: &kueue.Workload{
-				Status: kueue.WorkloadStatus{
-					Conditions: []metav1.Condition{evictedByAdmissionCheck},
-				},
-			},
-			now:         metricNow,
-			wantOK:      true,
-			wantCQ:      "cq-a",
-			wantReason:  kueue.WorkloadEvictedByAdmissionCheck,
-			wantLatency: 30 * time.Second,
-		},
-		"skip when old admission missing (no cluster queue for metric)": {
-			oldWl: &kueue.Workload{
-				Status: kueue.WorkloadStatus{},
-			},
-			newWl: &kueue.Workload{
-				Status: kueue.WorkloadStatus{
-					Conditions: []metav1.Condition{evictedByPreemption},
-				},
-			},
-			now:    metricNow,
-			wantOK: false,
-		},
-		"skip when cluster queue empty string": {
-			oldWl: &kueue.Workload{
-				Status: kueue.WorkloadStatus{
-					Admission:  &kueue.Admission{ClusterQueue: ""},
-					Conditions: []metav1.Condition{admittedTrue},
-				},
-			},
-			newWl: &kueue.Workload{
-				Status: kueue.WorkloadStatus{
-					Conditions: []metav1.Condition{evictedByPreemption},
-				},
-			},
-			now:    metricNow,
-			wantOK: false,
-		},
-		"skip when new status not pending (still admitted)": {
-			oldWl: &kueue.Workload{
-				Status: kueue.WorkloadStatus{
-					Admission:  &kueue.Admission{ClusterQueue: "cq-a"},
-					Conditions: []metav1.Condition{admittedTrue},
-				},
-			},
-			newWl: &kueue.Workload{
-				Status: kueue.WorkloadStatus{
-					Admission:  &kueue.Admission{ClusterQueue: "cq-a"},
-					Conditions: []metav1.Condition{admittedTrue, evictedByPreemption},
-				},
-			},
-			now:    metricNow,
-			wantOK: false,
-		},
-		"skip when previous status already pending": {
-			oldWl: &kueue.Workload{
-				Status: kueue.WorkloadStatus{
-					Conditions: []metav1.Condition{evictedByPreemption},
-				},
-			},
-			newWl: &kueue.Workload{
-				Status: kueue.WorkloadStatus{
-					Conditions: []metav1.Condition{evictedByPreemption},
-				},
-			},
-			now:    metricNow,
-			wantOK: false,
-		},
-		"skip missing eviction condition": {
-			oldWl: &kueue.Workload{
-				Status: kueue.WorkloadStatus{
-					Admission:  &kueue.Admission{ClusterQueue: "cq-a"},
-					Conditions: []metav1.Condition{admittedTrue},
-				},
-			},
-			newWl:  &kueue.Workload{Status: kueue.WorkloadStatus{}},
-			now:    metricNow,
-			wantOK: false,
-		},
-		"skip eviction condition not true": {
-			oldWl: &kueue.Workload{
-				Status: kueue.WorkloadStatus{
-					Admission:  &kueue.Admission{ClusterQueue: "cq-a"},
-					Conditions: []metav1.Condition{admittedTrue},
-				},
-			},
-			newWl: &kueue.Workload{
-				Status: kueue.WorkloadStatus{
-					Conditions: []metav1.Condition{
-						{
-							Type:               kueue.WorkloadEvicted,
-							Status:             metav1.ConditionFalse,
-							Reason:             kueue.WorkloadEvictedByPreemption,
-							LastTransitionTime: metav1.NewTime(evictTime),
-						},
-					},
-				},
-			},
-			now:    metricNow,
-			wantOK: false,
-		},
-	}
-
-	for name, tc := range cases {
-		t.Run(name, func(t *testing.T) {
-			gotCQ, gotReason, gotLatency, gotOK := EvictionPendingLatency(tc.oldWl, tc.newWl, tc.now)
-			if gotOK != tc.wantOK {
-				t.Fatalf("ok: got %v want %v (cq=%q reason=%q latency=%v)", gotOK, tc.wantOK, gotCQ, gotReason, gotLatency)
-			}
-			if !tc.wantOK {
-				return
-			}
-			if gotCQ != tc.wantCQ {
-				t.Errorf("cluster queue: got %q want %q", gotCQ, tc.wantCQ)
-			}
-			if gotReason != tc.wantReason {
-				t.Errorf("reason: got %q want %q", gotReason, tc.wantReason)
-			}
-			if gotLatency != tc.wantLatency {
-				t.Errorf("latency: got %v want %v", gotLatency, tc.wantLatency)
-			}
-		})
-	}
-}
-
 func TestSchedulingHash(t *testing.T) {
 	const spreadingAnnotation = `{"rules":[{"topologyKey":"kubernetes.io/hostname","maxShareAllowingPlacement":"0.5"}]}`
 	spreadingPodSet := utiltestingapi.MakePodSet("main", 1).
@@ -4822,7 +4587,7 @@ func TestSumTotalRequestsWithDRAFromAdmission(t *testing.T) {
 		).Obj()
 
 	info := NewInfo(log, wl)
-	sumReqs := info.SumTotalRequests(resources.NewResourceFormatter())
+	sumReqs := info.SumTotalRequests().AsResourceList()
 
 	// Verify CPU is present
 	cpuVal, hasCPU := sumReqs[corev1.ResourceCPU]
@@ -5051,79 +4816,6 @@ func TestCalcLocalQueueFSUsage(t *testing.T) {
 
 			if usage != tc.wantUsage {
 				t.Errorf("CalcLocalQueueFSUsage() = %v, want %v", usage, tc.wantUsage)
-			}
-		})
-	}
-}
-
-func TestTotalExecutionTime(t *testing.T) {
-	now := time.Now().Truncate(time.Second)
-	admission := utiltestingapi.MakeAdmission("cq").Obj()
-
-	cases := map[string]struct {
-		wl   *kueue.Workload
-		want *time.Duration
-	}{
-		"admitted and finished": {
-			wl: utiltestingapi.MakeWorkload("wl", "ns").
-				ReserveQuotaAt(admission, now).
-				AdmittedAt(true, now).
-				FinishedAt(now.Add(10 * time.Second)).
-				Obj(),
-			want: new(10 * time.Second),
-		},
-		"not admitted": {
-			wl: utiltestingapi.MakeWorkload("wl", "ns").Obj(),
-		},
-		"admitted but not finished": {
-			wl: utiltestingapi.MakeWorkload("wl", "ns").
-				ReserveQuotaAt(admission, now).
-				AdmittedAt(true, now).
-				Obj(),
-		},
-		"admitted false": {
-			wl: utiltestingapi.MakeWorkload("wl", "ns").
-				ReserveQuotaAt(admission, now).
-				AdmittedAt(false, now).
-				FinishedAt(now.Add(10 * time.Second)).
-				Obj(),
-		},
-		"finished condition false": {
-			wl: utiltestingapi.MakeWorkload("wl", "ns").
-				ReserveQuotaAt(admission, now).
-				AdmittedAt(true, now).
-				Condition(metav1.Condition{
-					Type:               kueue.WorkloadFinished,
-					Status:             metav1.ConditionFalse,
-					LastTransitionTime: metav1.NewTime(now.Add(10 * time.Second)),
-					Reason:             "ByTest",
-				}).
-				Obj(),
-		},
-		"with accumulated past execution time": {
-			wl: utiltestingapi.MakeWorkload("wl", "ns").
-				ReserveQuotaAt(admission, now).
-				AdmittedAt(true, now).
-				FinishedAt(now.Add(5 * time.Second)).
-				PastAdmittedTime(30).
-				Obj(),
-			want: new(35 * time.Second),
-		},
-	}
-	for name, tc := range cases {
-		t.Run(name, func(t *testing.T) {
-			got := TotalExecutionTime(tc.wl)
-			if tc.want == nil {
-				if got != nil {
-					t.Errorf("TotalExecutionTime() = %v, want nil", *got)
-				}
-			} else {
-				if got == nil {
-					t.Fatalf("TotalExecutionTime() = nil, want %v", *tc.want)
-				}
-				if *got != *tc.want {
-					t.Errorf("TotalExecutionTime() = %v, want %v", *got, *tc.want)
-				}
 			}
 		})
 	}
@@ -5477,125 +5169,47 @@ func TestInfoTopologySpreading(t *testing.T) {
 	}
 }
 
-func TestIsRequeuedOnEviction(t *testing.T) {
+func TestAliases(t *testing.T) {
+	wlGVK := kueue.SchemeGroupVersion.WithKind("Workload")
 	cases := map[string]struct {
-		reason string
-		want   bool
+		wl   *kueue.Workload
+		want []Reference
 	}{
-		"preemption": {
-			reason: kueue.WorkloadEvictedByPreemption,
-			want:   true,
+		"nil workload": {},
+		"no aliases": {
+			wl: utiltestingapi.MakeWorkload("wl", "ns").Obj(),
 		},
-		"node failures": {
-			reason: kueue.WorkloadEvictedDueToNodeFailures,
-			want:   true,
+		"slice annotation matching own name is excluded": {
+			wl: utiltestingapi.MakeWorkload("wl", "ns").
+				Annotation(kueue.WorkloadSliceNameAnnotation, "wl").Obj(),
 		},
-		"admission check": {
-			reason: kueue.WorkloadEvictedByAdmissionCheck,
-			want:   false,
+		"slice annotation": {
+			wl: utiltestingapi.MakeWorkload("slice-2", "ns").
+				Annotation(kueue.WorkloadSliceNameAnnotation, "origin").Obj(),
+			want: []Reference{"ns/origin"},
 		},
-		"deactivated": {
-			reason: kueue.WorkloadDeactivated,
-			want:   false,
+		"concurrent admission parent": {
+			wl: utiltestingapi.MakeWorkload("variant", "ns").
+				OwnerReference(wlGVK, "parent", "parent-uid").Obj(),
+			want: []Reference{"ns/parent"},
 		},
-		"pods ready timeout": {
-			reason: kueue.WorkloadEvictedByPodsReadyTimeout,
-			want:   false,
+		"distinct slice and parent": {
+			wl: utiltestingapi.MakeWorkload("variant", "ns").
+				Annotation(kueue.WorkloadSliceNameAnnotation, "origin").
+				OwnerReference(wlGVK, "parent", "parent-uid").Obj(),
+			want: []Reference{"ns/origin", "ns/parent"},
+		},
+		"duplicate slice and parent is deduplicated": {
+			wl: utiltestingapi.MakeWorkload("variant", "ns").
+				Annotation(kueue.WorkloadSliceNameAnnotation, "parent").
+				OwnerReference(wlGVK, "parent", "parent-uid").Obj(),
+			want: []Reference{"ns/parent"},
 		},
 	}
 	for name, tc := range cases {
 		t.Run(name, func(t *testing.T) {
-			if got := IsRequeuedOnEviction(tc.reason); got != tc.want {
-				t.Errorf("IsRequeuedOnEviction(%q) = %t, want %t", tc.reason, got, tc.want)
-			}
-		})
-	}
-}
-
-func TestReleaseQuotaAfterEviction(t *testing.T) {
-	now := time.Now().Truncate(time.Second)
-
-	cases := map[string]struct {
-		featureGates            map[featuregate.Feature]bool
-		evCond                  metav1.Condition
-		requeued                bool
-		wantRequeued            metav1.ConditionStatus
-		wantQuotaReservedReason string
-	}{
-		"requeued true on preemption": {
-			evCond: metav1.Condition{
-				Type:    kueue.WorkloadEvicted,
-				Status:  metav1.ConditionTrue,
-				Reason:  kueue.WorkloadEvictedByPreemption,
-				Message: "Preempted",
-			},
-			requeued:                true,
-			wantRequeued:            metav1.ConditionTrue,
-			wantQuotaReservedReason: kueue.WorkloadQuotaReservedReasonPendingEvaluation,
-		},
-		"requeued false on admission check retry": {
-			evCond: metav1.Condition{
-				Type:    kueue.WorkloadEvicted,
-				Status:  metav1.ConditionTrue,
-				Reason:  kueue.WorkloadEvictedByAdmissionCheck,
-				Message: "Retrying check",
-			},
-			requeued:                false,
-			wantRequeued:            metav1.ConditionFalse,
-			wantQuotaReservedReason: kueue.WorkloadQuotaReservedReasonPendingEvaluation,
-		},
-		"observability disabled falls back to Pending reason": {
-			featureGates: map[featuregate.Feature]bool{
-				features.UnadmittedWorkloadsObservability: false,
-			},
-			evCond: metav1.Condition{
-				Type:    kueue.WorkloadEvicted,
-				Status:  metav1.ConditionTrue,
-				Reason:  kueue.WorkloadEvictedByAdmissionCheck,
-				Message: "Retrying check",
-			},
-			requeued:                false,
-			wantRequeued:            metav1.ConditionFalse,
-			wantQuotaReservedReason: kueue.WorkloadPending, //nolint:staticcheck // SA1019: fallback when gate is disabled
-		},
-	}
-
-	for name, tc := range cases {
-		t.Run(name, func(t *testing.T) {
-			features.SetFeatureGatesDuringTest(t, tc.featureGates)
-			wl := utiltestingapi.MakeWorkload("wl", "ns").
-				ReserveQuotaAt(utiltestingapi.MakeAdmission("cq").Obj(), now).
-				Condition(tc.evCond).
-				Obj()
-
-			changed := ReleaseQuotaAfterEviction(wl, &tc.evCond, tc.requeued, now)
-			if !changed {
-				t.Fatal("expected ReleaseQuotaAfterEviction to report a change")
-			}
-			if wl.Status.Admission != nil {
-				t.Errorf("expected Status.Admission to be nil, got %+v", wl.Status.Admission)
-			}
-			if HasQuotaReservation(wl) {
-				t.Errorf("expected QuotaReserved to be False")
-			}
-			qrCond := apimeta.FindStatusCondition(wl.Status.Conditions, kueue.WorkloadQuotaReserved)
-			if qrCond == nil {
-				t.Fatal("expected WorkloadQuotaReserved condition to be set")
-			}
-			if qrCond.Reason != tc.wantQuotaReservedReason || qrCond.Message != tc.evCond.Message {
-				t.Errorf("unexpected QuotaReserved condition: got %+v, want reason=%q message=%q",
-					qrCond, tc.wantQuotaReservedReason, tc.evCond.Message)
-			}
-			if IsAdmitted(wl) {
-				t.Errorf("expected Admitted to be False")
-			}
-			reqCond := apimeta.FindStatusCondition(wl.Status.Conditions, kueue.WorkloadRequeued)
-			if reqCond == nil {
-				t.Fatal("expected WorkloadRequeued condition to be set")
-			}
-			if reqCond.Status != tc.wantRequeued || reqCond.Reason != tc.evCond.Reason || reqCond.Message != tc.evCond.Message {
-				t.Errorf("unexpected Requeued condition: got %+v, want status=%s reason=%q message=%q",
-					reqCond, tc.wantRequeued, tc.evCond.Reason, tc.evCond.Message)
+			if diff := cmp.Diff(tc.want, Aliases(tc.wl)); diff != "" {
+				t.Errorf("Aliases() mismatch (-want,+got):\n%s", diff)
 			}
 		})
 	}
