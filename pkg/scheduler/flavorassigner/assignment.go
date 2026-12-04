@@ -440,6 +440,18 @@ func (a *Assignment) findOldPodSetRequest(psName kueue.PodSetReference, resource
 	return resources.Amount{}
 }
 
+// HasTopologyPlacementFailure reports whether the planner excluded a PodSet
+// during topology placement. The resulting topology footprint can still fit
+// the cache's capacity check, for example when spreading excludes its domain.
+func (a *Assignment) HasTopologyPlacementFailure() bool {
+	for _, ps := range a.PodSets {
+		if ps.Status.noFitReason == kueue.WorkloadQuotaReservedReasonTopologyPlacementFailed {
+			return true
+		}
+	}
+	return false
+}
+
 func (a *Assignment) ResolveNoFitReason(cq *schdcache.ClusterQueueSnapshot) {
 	if a.RepresentativeMode() != NoFit {
 		return
