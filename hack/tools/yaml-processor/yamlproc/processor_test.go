@@ -66,6 +66,20 @@ root:
   child: newValue
 `,
 		},
+		"Update_SingleKeyWithUnicodeNBSP": {
+			data:   "\nkey\u00a0name: value\n",
+			opType: Update,
+			key:    ".key\u00a0name",
+			value:  `"newValue"`,
+			want:   "\nkey\u00a0name: newValue\n",
+		},
+		"Update_NestedKeyWithUnicodeNBSP": {
+			data:   "\nroot:\n  child\u00a0name: value\n",
+			opType: Update,
+			key:    ".root.child\u00a0name",
+			value:  `"newValue"`,
+			want:   "\nroot:\n  child\u00a0name: newValue\n",
+		},
 
 		// Append cases
 		"Append_ToSimpleValue": {

@@ -32,7 +32,7 @@ type FlavorResource struct {
 }
 
 func (fr FlavorResource) String() string {
-	return fmt.Sprintf(`{"Flavor":"%s","Resource":"%s"}`, string(fr.Flavor), string(fr.Resource))
+	return fmt.Sprintf(`{"Flavor":%q,"Resource":%q}`, string(fr.Flavor), string(fr.Resource))
 }
 
 type FlavorResourceQuantities map[FlavorResource]Amount

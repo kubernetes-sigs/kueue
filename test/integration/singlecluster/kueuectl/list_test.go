@@ -67,7 +67,7 @@ var _ = ginkgo.Describe("Kueuectl List", func() {
 			behavioral.MustCreate(ctx, k8sClient, sameGroupNamePod)
 
 			output, errOutput := executeKueuectl(cfg, []string{"list", "pods", "-A", "--for", "pod/" + labelPod.Name})
-			gomega.Expect(errOutput.String()).To(gomega.ContainSubstring(fmt.Sprintf("listing all Pods in namespace %q", ns.Name)))
+			gomega.Expect(errOutput.String()).To(gomega.ContainSubstring("listing all Pods in namespace %q", ns.Name))
 			gomega.Expect(output.String()).To(gomega.ContainSubstring(labelPod.Name))
 			gomega.Expect(output.String()).To(gomega.ContainSubstring(annotationPod.Name))
 			gomega.Expect(output.String()).NotTo(gomega.ContainSubstring(otherPod.Name))
@@ -76,7 +76,7 @@ var _ = ginkgo.Describe("Kueuectl List", func() {
 
 		ginkgo.It("Should list mixed Pod group members as JSON for an annotation-based Pod", func() {
 			output, errOutput := executeKueuectl(cfg, []string{"list", "pods", "--namespace", ns.Name, "--for", "pod/" + annotationPod.Name, "-o", "json"})
-			gomega.Expect(errOutput.String()).To(gomega.ContainSubstring(fmt.Sprintf("listing all Pods in namespace %q", ns.Name)))
+			gomega.Expect(errOutput.String()).To(gomega.ContainSubstring("listing all Pods in namespace %q", ns.Name))
 
 			var pods corev1.PodList
 			gomega.Expect(json.Unmarshal(output.Bytes(), &pods)).To(gomega.Succeed())

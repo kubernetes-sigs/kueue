@@ -3156,7 +3156,7 @@ func TestReconcile(t *testing.T) {
 					Type:    kueue.WorkloadQuotaReserved,
 					Status:  metav1.ConditionFalse,
 					Reason:  kueue.WorkloadQuotaReservedReasonMisconfigured,
-					Message: "invalid namespace selector: \"InvalOp\" is not a valid label selector operator",
+					Message: `invalid namespace selector: "InvalOp" is not a valid label selector operator`,
 				}).
 				Condition(metav1.Condition{
 					Type:    kueue.WorkloadAdmitted,
