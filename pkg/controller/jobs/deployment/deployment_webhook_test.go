@@ -394,7 +394,7 @@ func TestValidateCreate(t *testing.T) {
 				SetAnnotation(kueueconstants.AdmissionGatedByAnnotation, "this is an invalid value").
 				Obj(),
 			wantErr: field.ErrorList{
-				field.Invalid(admissionGatedByAnnotationsPath, "this is an invalid value", "must be a domain-prefixed path (such as \"acme.io/foo\")"),
+				field.Invalid(admissionGatedByAnnotationsPath, "this is an invalid value", `must be a domain-prefixed path (such as "acme.io/foo")`),
 			}.ToAggregate(),
 		},
 		"invalid AdmissionGatedBy annotation - duplicate gates": {

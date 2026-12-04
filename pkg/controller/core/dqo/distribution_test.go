@@ -101,7 +101,7 @@ func TestDynamicQuotaOrchestratorDistribution(t *testing.T) {
 					Type:    kueuealpha.DynamicQuotaOrchestratorEffectiveCapacityComputed,
 					Status:  metav1.ConditionFalse,
 					Reason:  kueuealpha.DynamicQuotaOrchestratorReasonMisconfigured,
-					Message: "CapacityProvider \"non-existent-provider\" not found",
+					Message: `CapacityProvider "non-existent-provider" not found`,
 				}).
 				Condition(metav1.Condition{
 					Type:    kueuealpha.DynamicQuotaOrchestratorDistributed,
@@ -557,7 +557,7 @@ func TestDynamicQuotaOrchestratorDistribution(t *testing.T) {
 					Type:    kueuealpha.DynamicQuotaOrchestratorDistributed,
 					Status:  metav1.ConditionFalse,
 					Reason:  kueuealpha.DynamicQuotaOrchestratorReasonConflictingDynamicQuotaOrchestrator,
-					Message: "Conflicts with ancestor DynamicQuotaOrchestrator \"dqo-ancestor\"",
+					Message: `Conflicts with ancestor DynamicQuotaOrchestrator "dqo-ancestor"`,
 				}).
 				Obj(),
 		},
@@ -709,7 +709,7 @@ func TestDynamicQuotaOrchestratorDistribution(t *testing.T) {
 					Type:    kueuealpha.DynamicQuotaOrchestratorDistributed,
 					Status:  metav1.ConditionFalse,
 					Reason:  kueuealpha.DynamicQuotaOrchestratorReasonConflictingDynamicQuotaOrchestrator,
-					Message: "Conflicts with older DynamicQuotaOrchestrator \"dqo-older\"",
+					Message: `Conflicts with older DynamicQuotaOrchestrator "dqo-older"`,
 				}).
 				Obj(),
 		},
@@ -859,7 +859,7 @@ func TestDynamicQuotaOrchestratorDistribution(t *testing.T) {
 					Type:    kueuealpha.DynamicQuotaOrchestratorDistributed,
 					Status:  metav1.ConditionFalse,
 					Reason:  kueuealpha.DynamicQuotaOrchestratorReasonConflictingDynamicQuotaOrchestrator,
-					Message: "Conflicts with ancestor DynamicQuotaOrchestrator \"parent-dqo\"",
+					Message: `Conflicts with ancestor DynamicQuotaOrchestrator "parent-dqo"`,
 				}).
 				Obj(),
 			wantClusterQueues: []*kueue.ClusterQueue{
@@ -928,7 +928,7 @@ func TestDynamicQuotaOrchestratorDistribution(t *testing.T) {
 					Type:    kueuealpha.DynamicQuotaOrchestratorDistributed,
 					Status:  metav1.ConditionFalse,
 					Reason:  kueuealpha.DynamicQuotaOrchestratorReasonEffectiveQuotasConflict,
-					Message: "ClusterQueue \"cq-1\" already managed by DynamicQuotaOrchestrator/other-dqo",
+					Message: `ClusterQueue "cq-1" already managed by DynamicQuotaOrchestrator/other-dqo`,
 				}).
 				Obj(),
 		},
@@ -1131,7 +1131,7 @@ func TestDynamicQuotaOrchestratorDistribution(t *testing.T) {
 					Type:    kueuealpha.DynamicQuotaOrchestratorDistributed,
 					Status:  metav1.ConditionFalse,
 					Reason:  kueuealpha.DynamicQuotaOrchestratorReasonConflictingDynamicQuotaOrchestrator,
-					Message: "Conflicts with ancestor DynamicQuotaOrchestrator \"grandparent-dqo\"",
+					Message: `Conflicts with ancestor DynamicQuotaOrchestrator "grandparent-dqo"`,
 				}).
 				Obj(),
 			wantClusterQueues: []*kueue.ClusterQueue{
@@ -1534,7 +1534,7 @@ func TestDynamicQuotaOrchestratorDistribution(t *testing.T) {
 					Type:    kueuealpha.DynamicQuotaOrchestratorDistributed,
 					Status:  metav1.ConditionFalse,
 					Reason:  kueuealpha.DynamicQuotaOrchestratorReasonEffectiveQuotasConflict,
-					Message: "ClusterQueue \"cq-1\" already managed by DynamicQuotaOrchestrator/other-dqo",
+					Message: `ClusterQueue "cq-1" already managed by DynamicQuotaOrchestrator/other-dqo`,
 				}).
 				Obj(),
 		},
@@ -1580,7 +1580,7 @@ func TestDynamicQuotaOrchestratorDistribution(t *testing.T) {
 					Type:    kueuealpha.DynamicQuotaOrchestratorDistributed,
 					Status:  metav1.ConditionFalse,
 					Reason:  kueuealpha.DynamicQuotaOrchestratorReasonMisconfigured,
-					Message: "ClusterQueue \"missing-cq\" not found",
+					Message: `ClusterQueue "missing-cq" not found`,
 				}).
 				Obj(),
 		},
@@ -1626,7 +1626,7 @@ func TestDynamicQuotaOrchestratorDistribution(t *testing.T) {
 					Type:    kueuealpha.DynamicQuotaOrchestratorDistributed,
 					Status:  metav1.ConditionFalse,
 					Reason:  kueuealpha.DynamicQuotaOrchestratorReasonMisconfigured,
-					Message: "Cohort \"missing-cohort\" not found",
+					Message: `Cohort "missing-cohort" not found`,
 				}).
 				Obj(),
 		},
@@ -1672,7 +1672,7 @@ func TestDynamicQuotaOrchestratorDistribution(t *testing.T) {
 					Type:    kueuealpha.DynamicQuotaOrchestratorDistributed,
 					Status:  metav1.ConditionFalse,
 					Reason:  kueuealpha.DynamicQuotaOrchestratorReasonMisconfigured,
-					Message: "unsupported subtree root kind \"UnknownKind\"",
+					Message: `unsupported subtree root kind "UnknownKind"`,
 				}).
 				Obj(),
 		},

@@ -3136,7 +3136,7 @@ func TestReconcile(t *testing.T) {
 					AdmissionChecks(kueue.AdmissionCheckState{
 						Name:    "check1",
 						State:   kueue.CheckStatePending,
-						Message: "Error creating PodTemplate \"ppt-wl-check1-1-main\": invalid PodTemplate error",
+						Message: `Error creating PodTemplate "ppt-wl-check1-1-main": invalid PodTemplate error`,
 					}).
 					ReserveQuotaAt(utiltestingapi.MakeAdmission("q1").Obj(), now).
 					Obj(),
@@ -3220,7 +3220,7 @@ func TestReconcile(t *testing.T) {
 						kueue.AdmissionCheckState{
 							Name:    "check1",
 							State:   kueue.CheckStatePending,
-							Message: "Error creating ProvisioningRequest \"wl-check1-1\": invalid ProvisioningRequest error",
+							Message: `Error creating ProvisioningRequest "wl-check1-1": invalid ProvisioningRequest error`,
 						},
 						kueue.AdmissionCheckState{
 							Name:  "not-provisioning",

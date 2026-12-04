@@ -118,13 +118,13 @@ func (yq *YQClient) buildHasExpression(key string) string {
 
 	parts := strings.Split(key, ".")
 	if len(parts) == 1 {
-		return fmt.Sprintf("has(\"%s\")", parts[0])
+		return fmt.Sprintf("has(%q)", parts[0])
 	}
 
 	lastElement := parts[len(parts)-1]
 	prefix := strings.Join(parts[:len(parts)-1], ".")
 
-	return fmt.Sprintf(".%s | has(\"%s\")", prefix, lastElement)
+	return fmt.Sprintf(".%s | has(%q)", prefix, lastElement)
 }
 
 func (yq *YQClient) EvaluateCondition(data []byte, condition string) (bool, error) {
