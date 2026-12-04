@@ -113,7 +113,6 @@ var _ = ginkgo.Describe("CapacityProvider Validation", func() {
 			ginkgo.By("Rejecting an update that modifies controllerName")
 			fetched.Spec.ControllerName = "modified-controller"
 			err := k8sClient.Update(ctx, &fetched)
-			gomega.Expect(err).To(gomega.HaveOccurred())
 			gomega.Expect(err).To(behavioralintegration.BeInvalidErrorWithMessage("field is immutable"))
 
 			ginkgo.By("Allowing an update that keeps controllerName unchanged")
@@ -158,7 +157,6 @@ var _ = ginkgo.Describe("CapacityProvider Validation", func() {
 				if isValid {
 					gomega.Expect(err).To(gomega.Succeed())
 				} else {
-					gomega.Expect(err).To(gomega.HaveOccurred())
 					gomega.Expect(err).To(behavioralintegration.BeInvalidErrorWithMessage("resource capacity must have at most 64 entries"))
 				}
 			},

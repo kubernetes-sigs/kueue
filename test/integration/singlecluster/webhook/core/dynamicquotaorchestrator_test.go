@@ -52,7 +52,6 @@ var _ = ginkgo.Describe("DynamicQuotaOrchestrator Validation", func() {
 						behavioral.ExpectObjectToBeDeleted(ctx, k8sClient, dqo, true)
 					}()
 				} else {
-					gomega.Expect(err).To(gomega.HaveOccurred())
 					gomega.Expect(err).To(behavioralintegration.BeInvalidErrorWithMessage("effectiveCapacityMultiplier must be non-negative"))
 				}
 			},
@@ -140,7 +139,6 @@ var _ = ginkgo.Describe("DynamicQuotaOrchestrator Validation", func() {
 				if isValid {
 					gomega.Expect(err).To(gomega.Succeed())
 				} else {
-					gomega.Expect(err).To(gomega.HaveOccurred())
 					gomega.Expect(err).To(behavioralintegration.BeInvalidErrorWithMessage("resource capacity must have at most 64 entries"))
 				}
 			},
