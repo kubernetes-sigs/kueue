@@ -1436,40 +1436,124 @@ func TestUpdateRemovesStaleQueueEntryForOnHoldWorkload(t *testing.T) {
 	}
 }
 
-func TestUpdateRequeuesForPodPriorityBoost(t *testing.T) {
+func TestUpdateRequeuesInadmissibleWorkloads(t *testing.T) {
+	now := time.Now().Truncate(time.Second)
+	reserved := utiltestingapi.MakeWorkload("wl", "ns").Queue("lq").
+		PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 2).Obj()).
+		ReserveQuotaAt(utiltestingapi.MakeAdmission("cq").Obj(), now)
+	admitted := reserved.Clone().AdmittedAt(true, now)
+	elastic := admitted.Clone().Annotation(constants.ElasticJobAnnotation, "true")
+	boosted := admitted.Clone().PodPriorityClassRef("pod-priority").Priority(100).
+		Annotation(controllerconstants.PriorityBoostAnnotationKey, "10")
+
 	testCases := map[string]struct {
-		boostEnabled bool
-		newBoost     string
-		newPriority  int32
+		featureGates map[featuregate.Feature]bool
+		oldWl, newWl *kueue.Workload
 		wantRequeued int
 	}{
-		"boost decreases": {
-			boostEnabled: true,
-			newBoost:     "-10",
-			newPriority:  100,
+		"reclaimable pods change on admitted workload": {
+			oldWl: admitted.Obj(),
+			newWl: admitted.Clone().
+				ReclaimablePods(kueue.ReclaimablePod{Name: kueue.DefaultPodSetName, Count: 1}).
+				Obj(),
 			wantRequeued: 1,
 		},
-		"boost has the same numeric value": {
-			boostEnabled: true,
-			newBoost:     "+10",
-			newPriority:  100,
+		"reclaimable pods change on workload with only quota reserved": {
+			oldWl: reserved.Obj(),
+			newWl: reserved.Clone().
+				ReclaimablePods(kueue.ReclaimablePod{Name: kueue.DefaultPodSetName, Count: 1}).
+				Obj(),
 		},
-		"feature gate is disabled": {
-			newBoost:    "-10",
-			newPriority: 100,
+		"elastic workload scales down": {
+			featureGates: map[featuregate.Feature]bool{features.ElasticJobsViaWorkloadSlices: true},
+			oldWl:        elastic.Obj(),
+			newWl: elastic.Clone().
+				PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 1).Obj()).
+				Obj(),
+			wantRequeued: 1,
 		},
-		"only base priority changes": {
-			boostEnabled: true,
-			newBoost:     "10",
-			newPriority:  50,
+		"elastic workload scales down with ElasticJobsViaWorkloadSlices disabled": {
+			featureGates: map[featuregate.Feature]bool{features.ElasticJobsViaWorkloadSlices: false},
+			oldWl:        elastic.Obj(),
+			newWl: elastic.Clone().
+				PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 1).Obj()).
+				Obj(),
+		},
+		"workload priority class value changes": {
+			oldWl: admitted.Clone().
+				WorkloadPriorityClassRef("wpc").
+				Priority(100).
+				Obj(),
+			newWl: admitted.Clone().
+				WorkloadPriorityClassRef("wpc").
+				Priority(50).
+				Obj(),
+			wantRequeued: 1,
+		},
+		"pod priority class value changes": {
+			oldWl: admitted.Clone().
+				PodPriorityClassRef("pod-priority").
+				Priority(100).
+				Obj(),
+			newWl: admitted.Clone().
+				PodPriorityClassRef("pod-priority").
+				Priority(50).
+				Obj(),
+		},
+		"priority without priority class changes": {
+			featureGates: map[featuregate.Feature]bool{features.PriorityBoost: true},
+			oldWl: admitted.Clone().
+				Priority(100).
+				Obj(),
+			newWl: admitted.Clone().
+				Priority(50).
+				Obj(),
+			wantRequeued: 1,
+		},
+		"priority without priority class changes with PriorityBoost disabled": {
+			featureGates: map[featuregate.Feature]bool{features.PriorityBoost: false},
+			oldWl: admitted.Clone().
+				Priority(100).
+				Obj(),
+			newWl: admitted.Clone().
+				Priority(50).
+				Obj(),
+		},
+		"priority boost decreases": {
+			featureGates: map[featuregate.Feature]bool{features.PriorityBoost: true},
+			oldWl:        boosted.Obj(),
+			newWl: boosted.Clone().
+				Annotation(controllerconstants.PriorityBoostAnnotationKey, "-10").
+				Obj(),
+			wantRequeued: 1,
+		},
+		"priority boost has the same numeric value": {
+			featureGates: map[featuregate.Feature]bool{features.PriorityBoost: true},
+			oldWl:        boosted.Obj(),
+			newWl: boosted.Clone().
+				Annotation(controllerconstants.PriorityBoostAnnotationKey, "+10").
+				Obj(),
+		},
+		"priority boost decreases with PriorityBoost disabled": {
+			featureGates: map[featuregate.Feature]bool{features.PriorityBoost: false},
+			oldWl:        boosted.Obj(),
+			newWl: boosted.Clone().
+				Annotation(controllerconstants.PriorityBoostAnnotationKey, "-10").
+				Obj(),
+		},
+		"only base priority changes on boosted workload": {
+			featureGates: map[featuregate.Feature]bool{features.PriorityBoost: true},
+			oldWl:        boosted.Obj(),
+			newWl: boosted.Clone().
+				Priority(50).
+				Obj(),
 		},
 	}
 
 	for name, tc := range testCases {
 		t.Run(name, func(t *testing.T) {
-			features.SetFeatureGateDuringTest(t, features.PriorityBoost, tc.boostEnabled)
+			features.SetFeatureGatesDuringTest(t, tc.featureGates)
 			ctx, log := utiltesting.ContextWithLog(t)
-			now := time.Now()
 			pending := utiltestingapi.MakeWorkload("pending", "ns").Queue("lq").Obj()
 			cl := utiltesting.NewClientBuilder().WithObjects(
 				utiltesting.MakeNamespaceWrapper("ns").Obj(), pending,
@@ -1482,17 +1566,12 @@ func TestUpdateRequeuesForPodPriorityBoost(t *testing.T) {
 				utiltestingapi.MakeClusterQueue("cq").QueueingStrategy(kueue.BestEffortFIFO).Active(metav1.ConditionTrue).Obj(), false)
 			setupLocalQueue(ctx, t, cl, qManager, utiltestingapi.MakeLocalQueue("lq", "ns").ClusterQueue("cq").Obj(), false)
 
-			base := utiltestingapi.MakeWorkload("admitted", "ns").Queue("lq").
-				PodPriorityClassRef("pod-priority").Priority(100).
-				Annotation(controllerconstants.PriorityBoostAnnotationKey, "10")
-			if err := qManager.AddOrUpdateWorkload(ctx, log, base.Obj()); err != nil {
-				t.Fatalf("adding the workload before admission: %v", err)
+			queued := tc.oldWl.DeepCopy()
+			queued.Status = kueue.WorkloadStatus{}
+			if err := qManager.AddOrUpdateWorkload(ctx, log, queued); err != nil {
+				t.Fatalf("adding the workload before quota reservation: %v", err)
 			}
-			admitted := base.Clone().ReserveQuotaAt(utiltestingapi.MakeAdmission("cq").Obj(), now).AdmittedAt(true, now)
-			reconciler.handleUpdate(ctx, event.TypedUpdateEvent[*kueue.Workload]{
-				ObjectOld: base.Obj(),
-				ObjectNew: admitted.Obj(),
-			})
+			reconciler.handleUpdate(ctx, event.TypedUpdateEvent[*kueue.Workload]{ObjectOld: queued, ObjectNew: tc.oldWl})
 
 			if err := qManager.AddOrUpdateWorkload(ctx, log, pending); err != nil {
 				t.Fatalf("adding the pending workload: %v", err)
@@ -1504,14 +1583,10 @@ func TestUpdateRequeuesForPodPriorityBoost(t *testing.T) {
 			}
 			qManager.RequeueWorkload(ctx, &heads[0].Info, qcache.RequeueReasonGeneric, "")
 			if !workloadRefInDump(qManager.DumpInadmissible(), "cq", workload.Key(pending)) {
-				t.Fatal("expected the pending workload to be inadmissible before the boost update")
+				t.Fatal("expected the pending workload to be inadmissible before the update")
 			}
 
-			reconciler.handleUpdate(ctx, event.TypedUpdateEvent[*kueue.Workload]{
-				ObjectOld: admitted.Obj(),
-				ObjectNew: admitted.Clone().Priority(tc.newPriority).
-					Annotation(controllerconstants.PriorityBoostAnnotationKey, tc.newBoost).Obj(),
-			})
+			reconciler.handleUpdate(ctx, event.TypedUpdateEvent[*kueue.Workload]{ObjectOld: tc.oldWl, ObjectNew: tc.newWl})
 			if got := requeuer.ProcessRequeues(ctx); got != tc.wantRequeued {
 				t.Errorf("requeued %d workloads, want %d", got, tc.wantRequeued)
 			}
