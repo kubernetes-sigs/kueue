@@ -310,6 +310,29 @@ func TestPendingBreakdownCountsEachParentOnce(t *testing.T) {
 			wantInadmissible:        map[string]int{"a": 1},
 			wantPendingInadmissible: 1,
 		},
+		"label update that moves an active Parent to b": {
+			workloads: []*kueue.Workload{
+				wl.Clone().Name("variant-0").Label("team", "a").Creation(now).ControllerReference(parentKind, "parent", "uid-parent").Obj(),
+				wl.Clone().Name("variant-1").Label("team", "b").Creation(now.Add(time.Second)).ControllerReference(parentKind, "parent", "uid-parent").Obj(),
+			},
+			updates: []*kueue.Workload{
+				wl.Clone().Name("variant-0").Label("team", "b").Creation(now).ControllerReference(parentKind, "parent", "uid-parent").Obj(),
+			},
+			wantActive:        map[string]int{"b": 1},
+			wantPendingActive: 1,
+		},
+		"label update that moves an inadmissible Parent to b": {
+			workloads: []*kueue.Workload{
+				wl.Clone().Name("variant-0").Label("team", "a").Creation(now).ControllerReference(parentKind, "parent", "uid-parent").Obj(),
+				wl.Clone().Name("variant-1").Label("team", "b").Creation(now.Add(time.Second)).ControllerReference(parentKind, "parent", "uid-parent").Obj(),
+			},
+			inadmissible: 2,
+			updates: []*kueue.Workload{
+				wl.Clone().Name("variant-0").Label("team", "b").Creation(now).ControllerReference(parentKind, "parent", "uid-parent").Obj(),
+			},
+			wantInadmissible:        map[string]int{"b": 1},
+			wantPendingInadmissible: 1,
+		},
 		"deleting Variants down to the last one": {
 			workloads: []*kueue.Workload{
 				wl.Clone().Name("variant-0").Label("team", "a").Creation(now).ControllerReference(parentKind, "parent", "uid-parent").Obj(),
