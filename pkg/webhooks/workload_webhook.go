@@ -131,6 +131,7 @@ func ValidateWorkload(obj, oldObj *kueue.Workload) field.ErrorList {
 	}
 
 	allErrs = append(allErrs, validateTopologySpreading(obj, oldObj)...)
+	allErrs = append(allErrs, validateIndependentPodSetGroups(obj, oldObj)...)
 
 	// KEP-12100: elastic partial scale-up allows elastic Workloads to use minCount podSets,
 	// so both checks below are skipped for them.
@@ -466,7 +467,9 @@ func ValidateWorkloadUpdate(newObj, oldObj *kueue.Workload) field.ErrorList {
 	statusPath := field.NewPath("status")
 	allErrs = append(allErrs, ValidateWorkload(newObj, oldObj)...)
 
-	if workload.HasQuotaReservation(oldObj) {
+	if hasIndependentPodSetGroups(newObj) || hasIndependentPodSetGroups(oldObj) {
+		allErrs = append(allErrs, apivalidation.ValidateImmutableField(newObj.Spec.PodSets, oldObj.Spec.PodSets, specPath.Child("podSets"))...)
+	} else if workload.HasQuotaReservation(oldObj) {
 		allowMinCountReduction := workload.CanReduceMinCountOnScaleDown(oldObj) && workload.IsElasticWorkload(newObj)
 		allErrs = append(allErrs, validateImmutablePodSets(newObj.Spec.PodSets, oldObj.Spec.PodSets, specPath.Child("podSets"), allowMinCountReduction)...)
 	}
@@ -492,6 +495,7 @@ func validateAdmissionUpdate(newObj, oldObj *kueue.Workload, path *field.Path) f
 		return nil
 	}
 	var allErrs field.ErrorList
+	allErrs = append(allErrs, validateIndependentTopologyAssignmentUpdate(newObj, oldObj, path)...)
 	if features.Enabled(features.TopologyAwareScheduling) {
 		if len(new.PodSetAssignments) != len(old.PodSetAssignments) {
 			return apivalidation.ValidateImmutableField(new, old, path)

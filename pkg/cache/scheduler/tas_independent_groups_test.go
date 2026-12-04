@@ -1,0 +1,324 @@
+/*
+Copyright The Kubernetes Authors.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
+package scheduler
+
+import (
+	"context"
+	"fmt"
+	"testing"
+
+	"github.com/google/go-cmp/cmp"
+	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/resource"
+
+	kueue "sigs.k8s.io/kueue/apis/kueue/v1beta2"
+	"sigs.k8s.io/kueue/pkg/features"
+	"sigs.k8s.io/kueue/pkg/resources"
+	utiltas "sigs.k8s.io/kueue/pkg/util/tas"
+	utiltesting "sigs.k8s.io/kueue/pkg/util/testing"
+	utiltestingapi "sigs.k8s.io/kueue/pkg/util/testing/v1beta2"
+	"sigs.k8s.io/kueue/pkg/util/testingjobs/node"
+	"sigs.k8s.io/kueue/pkg/workload"
+)
+
+func TestIndependentPodSetGroups(t *testing.T) {
+	const zone, rack = "example.org/zone", "example.org/rack"
+	baseNode := node.MakeNode("").Label(zone, "z1").Ready().
+		StatusAllocatable(corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("20"), corev1.ResourcePods: resource.MustParse("30")})
+	first := utiltestingapi.MakePodSet("first", 16).Request(corev1.ResourceCPU, "1").
+		RequiredTopologyRequest(rack).PodSetGroup("pair").GroupRequiredTopologyRequest(zone)
+	second := utiltestingapi.MakePodSet("second", 4).Request(corev1.ResourceCPU, "1").
+		RequiredTopologyRequest(rack).PodSetGroup("pair").GroupRequiredTopologyRequest(zone)
+	cases := map[string]struct {
+		nodes         []*corev1.Node
+		first, second *kueue.PodSet
+		third         *kueue.PodSet
+		gateOff       bool
+		cancel        bool
+		wantReason    string
+		wantPlacement map[kueue.PodSetReference]map[utiltas.TopologyDomainID]int32
+		existing      *kueue.Workload
+		initialCPU    int64
+	}{
+		"sixteen and four fit separate racks in the same zone": {
+			nodes: []*corev1.Node{
+				baseNode.Clone().Name("n1").Label(rack, "r1").Label(corev1.LabelHostname, "n1").Obj(),
+				baseNode.Clone().Name("n2").Label(rack, "r2").Label(corev1.LabelHostname, "n2").Obj(),
+			},
+			first:  first.Clone().NodeSelector(map[string]string{rack: "r1"}).Obj(),
+			second: second.Clone().NodeSelector(map[string]string{rack: "r2"}).Obj(),
+			wantPlacement: map[kueue.PodSetReference]map[utiltas.TopologyDomainID]int32{
+				"first": {"z1,r1": 16}, "second": {"z1,r2": 4},
+			},
+		},
+		"members can share a sufficiently large rack": {
+			nodes: []*corev1.Node{baseNode.Clone().Name("n1").Label(rack, "r1").Label(corev1.LabelHostname, "n1").Obj()},
+			first: first.Clone().Obj(), second: second.Clone().Obj(),
+			wantPlacement: map[kueue.PodSetReference]map[utiltas.TopologyDomainID]int32{
+				"first": {"z1,r1": 16}, "second": {"z1,r1": 4},
+			},
+		},
+		"one member spans nodes but remains within its rack": {
+			nodes: []*corev1.Node{
+				baseNode.Clone().Name("n1").Label(rack, "r1").Label(corev1.LabelHostname, "n1").
+					StatusAllocatable(corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("8"), corev1.ResourcePods: resource.MustParse("30")}).Obj(),
+				baseNode.Clone().Name("n2").Label(rack, "r1").Label(corev1.LabelHostname, "n2").
+					StatusAllocatable(corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("8"), corev1.ResourcePods: resource.MustParse("30")}).Obj(),
+				baseNode.Clone().Name("n3").Label(rack, "r2").Label(corev1.LabelHostname, "n3").
+					StatusAllocatable(corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("4"), corev1.ResourcePods: resource.MustParse("30")}).Obj(),
+			},
+			first: first.Clone().Obj(), second: second.Clone().Obj(),
+			wantPlacement: map[kueue.PodSetReference]map[utiltas.TopologyDomainID]int32{
+				"first": {"z1,r1": 16}, "second": {"z1,r2": 4},
+			},
+		},
+		"aggregate rack capacity cannot hide node fragmentation": {
+			nodes: []*corev1.Node{
+				baseNode.Clone().Name("n1").Label(rack, "r1").Label(corev1.LabelHostname, "n1").
+					StatusAllocatable(corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("11"), corev1.ResourcePods: resource.MustParse("30")}).Obj(),
+				baseNode.Clone().Name("n2").Label(rack, "r1").Label(corev1.LabelHostname, "n2").
+					StatusAllocatable(corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("11"), corev1.ResourcePods: resource.MustParse("30")}).Obj(),
+				baseNode.Clone().Name("n3").Label(rack, "r1").Label(corev1.LabelHostname, "n3").
+					StatusAllocatable(corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("11"), corev1.ResourcePods: resource.MustParse("30")}).Obj(),
+			},
+			first: first.Clone().Request(corev1.ResourceCPU, "2").Obj(), second: second.Clone().Obj(),
+			wantReason: `independent PodSet group does not fit within one "example.org/zone" domain`,
+		},
+		"ungrouped members can occupy different zones": {
+			nodes: []*corev1.Node{
+				baseNode.Clone().Name("n1").Label(rack, "r1").Label(corev1.LabelHostname, "n1").Obj(),
+				baseNode.Clone().Name("n2").Label(zone, "z2").Label(rack, "r2").Label(corev1.LabelHostname, "n2").Obj(),
+			},
+			first: utiltestingapi.MakePodSet("first", 16).Request(corev1.ResourceCPU, "1").
+				RequiredTopologyRequest(rack).NodeSelector(map[string]string{rack: "r1"}).Obj(),
+			second: utiltestingapi.MakePodSet("second", 4).Request(corev1.ResourceCPU, "1").
+				RequiredTopologyRequest(rack).NodeSelector(map[string]string{rack: "r2"}).Obj(),
+			wantPlacement: map[kueue.PodSetReference]map[utiltas.TopologyDomainID]int32{
+				"first": {"z1,r1": 16}, "second": {"z2,r2": 4},
+			},
+		},
+		"fragmented ten plus ten cannot fit sixteen": {
+			nodes: []*corev1.Node{
+				baseNode.Clone().Name("n1").Label(rack, "r1").Label(corev1.LabelHostname, "n1").
+					StatusAllocatable(corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("10"), corev1.ResourcePods: resource.MustParse("30")}).Obj(),
+				baseNode.Clone().Name("n2").Label(rack, "r2").Label(corev1.LabelHostname, "n2").
+					StatusAllocatable(corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("10"), corev1.ResourcePods: resource.MustParse("30")}).Obj(),
+			},
+			first: first.Clone().Obj(), second: second.Clone().Obj(),
+			wantReason: `independent PodSet group does not fit within one "example.org/zone" domain`,
+		},
+		"members feasible only in different zones are rejected": {
+			nodes: []*corev1.Node{
+				baseNode.Clone().Name("n1").Label(rack, "r1").Label(corev1.LabelHostname, "n1").Obj(),
+				baseNode.Clone().Name("n2").Label(zone, "z2").Label(rack, "r2").Label(corev1.LabelHostname, "n2").Obj(),
+			},
+			first:      first.Clone().NodeSelector(map[string]string{rack: "r1"}).Obj(),
+			second:     second.Clone().NodeSelector(map[string]string{rack: "r2"}).Obj(),
+			wantReason: `independent PodSet group does not fit within one "example.org/zone" domain`,
+		},
+		"backtracks when the second member needs the first candidate rack": {
+			nodes: []*corev1.Node{
+				baseNode.Clone().Name("n1").Label(rack, "r1").Label(corev1.LabelHostname, "n1").Label("example.org/accelerator", "special").
+					StatusAllocatable(corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("20"), corev1.ResourcePods: resource.MustParse("30"),
+						"example.org/gpu": resource.MustParse("8")}).Obj(),
+				baseNode.Clone().Name("n2").Label(rack, "r2").Label(corev1.LabelHostname, "n2").Obj(),
+			},
+			first: first.Clone().Obj(),
+			second: utiltestingapi.MakePodSet("second", 8).RequiredTopologyRequest(rack).PodSetGroup("pair").GroupRequiredTopologyRequest(zone).
+				Request(corev1.ResourceCPU, "1").Request("example.org/gpu", "1").
+				NodeSelector(map[string]string{"example.org/accelerator": "special"}).Obj(),
+			wantPlacement: map[kueue.PodSetReference]map[utiltas.TopologyDomainID]int32{
+				"first": {"z1,r2": 16}, "second": {"z1,r1": 8},
+			},
+		},
+		"taints exclude a member's only rack": {
+			nodes: []*corev1.Node{baseNode.Clone().Name("n1").Label(rack, "r1").Label(corev1.LabelHostname, "n1").
+				Taints(corev1.Taint{Key: "example.org/reserved", Effect: corev1.TaintEffectNoSchedule}).Obj()},
+			first: first.Clone().Obj(), second: second.Clone().Obj(),
+			wantReason: `independent PodSet group does not fit within one "example.org/zone" domain`,
+		},
+		"group topology must be at or above the member topology": {
+			nodes:      []*corev1.Node{baseNode.Clone().Name("n1").Label(rack, "r1").Label(corev1.LabelHostname, "n1").Obj()},
+			first:      first.Clone().RequiredTopologyRequest(zone).GroupRequiredTopologyRequest(rack).Obj(),
+			second:     second.Clone().RequiredTopologyRequest(zone).GroupRequiredTopologyRequest(rack).Obj(),
+			wantReason: `group topology "example.org/rack" must exist at or above member topology "example.org/zone"`,
+		},
+		"missing group topology is rejected": {
+			nodes:      []*corev1.Node{baseNode.Clone().Name("n1").Label(rack, "r1").Label(corev1.LabelHostname, "n1").Obj()},
+			first:      first.Clone().GroupRequiredTopologyRequest("example.org/absent").Obj(),
+			second:     second.Clone().GroupRequiredTopologyRequest("example.org/absent").Obj(),
+			wantReason: "no group topology level: example.org/absent",
+		},
+		"failed group does not consume preexisting shared usage": {
+			nodes: []*corev1.Node{baseNode.Clone().Name("n1").Label(rack, "r1").Label(corev1.LabelHostname, "n1").Obj()},
+			first: first.Clone().Obj(), second: second.Clone().Obj(), initialCPU: 1000,
+			wantReason: `independent PodSet group does not fit within one "example.org/zone" domain`,
+		},
+		"committed group capacity is unavailable to the next PodSet": {
+			nodes: []*corev1.Node{baseNode.Clone().Name("n1").Label(rack, "r1").Label(corev1.LabelHostname, "n1").Obj()},
+			first: first.Clone().Obj(), second: second.Clone().Obj(),
+			third:      utiltestingapi.MakePodSet("third", 1).RequiredTopologyRequest(rack).Request(corev1.ResourceCPU, "1").Obj(),
+			wantReason: "topology",
+		},
+		"gate off does not fall back to singleton leader placement": {
+			nodes: []*corev1.Node{baseNode.Clone().Name("n1").Label(rack, "r1").Label(corev1.LabelHostname, "n1").Obj()},
+			first: first.Clone().Obj(), second: second.Clone().Obj(), gateOff: true,
+			wantReason: "independent PodSet groups require TASIndependentPodSetGroups",
+		},
+		"cancellation fails closed": {
+			nodes: []*corev1.Node{baseNode.Clone().Name("n1").Label(rack, "r1").Label(corev1.LabelHostname, "n1").Obj()},
+			first: first.Clone().Obj(), second: second.Clone().Obj(), cancel: true,
+			wantReason: "independent PodSet group search canceled: context canceled",
+		},
+		"admission without assignment permits delayed initial placement": {
+			nodes: []*corev1.Node{baseNode.Clone().Name("n1").Label(rack, "r1").Label(corev1.LabelHostname, "n1").Obj()},
+			first: first.Clone().Obj(), second: second.Clone().Obj(),
+			existing: utiltestingapi.MakeWorkload("wl", "default").Admission(utiltestingapi.MakeAdmission("cq").
+				PodSets(utiltestingapi.MakePodSetAssignment("first").Count(16).Obj(), utiltestingapi.MakePodSetAssignment("second").Count(4).Obj()).Obj()).Obj(),
+			wantPlacement: map[kueue.PodSetReference]map[utiltas.TopologyDomainID]int32{
+				"first": {"z1,r1": 16}, "second": {"z1,r1": 4},
+			},
+		},
+		"active assignment is not relocated by repair": {
+			nodes: []*corev1.Node{baseNode.Clone().Name("n1").Label(rack, "r1").Label(corev1.LabelHostname, "n1").Obj()},
+			first: first.Clone().Obj(), second: second.Clone().Obj(),
+			existing: utiltestingapi.MakeWorkload("wl", "default").Admission(utiltestingapi.MakeAdmission("cq").
+				PodSets(utiltestingapi.MakePodSetAssignment("first").Count(16).TopologyAssignment(utiltestingapi.MakeTopologyAssignment([]string{rack}).
+					Domain(utiltestingapi.MakeTopologyDomainAssignment([]string{"r1"}, 16).Obj()).Obj()).Obj()).Obj()).Obj(),
+			wantReason: "independent PodSet group reassignment requires draining and readmitting the Workload",
+		},
+	}
+	for name, tc := range cases {
+		for _, virtual := range []bool{false, true} {
+			for _, vectorized := range []bool{false, true} {
+				t.Run(fmt.Sprintf("%s/virtual=%t/vectorized=%t", name, virtual, vectorized), func(t *testing.T) {
+					features.SetFeatureGateDuringTest(t, features.TASIndependentPodSetGroups, !tc.gateOff)
+					features.SetFeatureGateDuringTest(t, features.TASNodeFeasibilityForAllLevels, true)
+					features.SetFeatureGateDuringTest(t, features.VectorizedResourceRequests, vectorized)
+					ctx, log := utiltesting.ContextWithLog(t)
+					if tc.cancel {
+						var cancel context.CancelFunc
+						ctx, cancel = context.WithCancel(ctx)
+						cancel()
+					}
+					levels := []string{zone, rack, corev1.LabelHostname}
+					if virtual {
+						levels = levels[:2]
+					}
+					snapshot := newTASFlavorSnapshot(log, flavorInformation{TopologyName: "default"}, newTopologyTree(levels, tc.nodes, 0))
+					requests := FlavorTASRequests{}
+					for _, ps := range []*kueue.PodSet{tc.first, tc.second, tc.third} {
+						if ps != nil {
+							requests = append(requests, TASPodSetRequests{
+								PodSet: ps, Count: ps.Count, SinglePodRequests: resources.NewRequestsFromPodSpec(&ps.Template.Spec),
+							})
+						}
+					}
+
+					shared := make(map[utiltas.TopologyDomainID]resources.Requests)
+					if tc.initialCPU != 0 {
+						id := utiltas.TopologyDomainID("n1")
+						if virtual {
+							id = "z1,r1"
+						}
+						shared[id] = resources.NewRequestsFromMap(map[corev1.ResourceName]int64{corev1.ResourceCPU: tc.initialCPU})
+					}
+					before := cloneGroupUsage(newAssumedUsage(shared))
+					opts := []FindTopologyAssignmentsOption{
+						WithNodeFeasibilityEvaluator(newNativeNodeEvaluator(nodeReadinessSnapshot(tc.nodes))),
+						WithAggregatedDomainUsages(shared),
+					}
+					if tc.existing != nil {
+						opts = append(opts, WithWorkloadInfo(workload.NewInfo(log, tc.existing)))
+					}
+					// Repeat on the same snapshot to exercise ordering and cached feasibility.
+					for range 2 {
+						result := snapshot.FindTopologyAssignmentsForFlavor(ctx, requests, opts...)
+						if tc.wantReason != "" {
+							failure := result.Failure()
+							if failure == nil {
+								t.Fatal("expected placement failure, got assignments")
+							}
+							if tc.third == nil {
+								if diff := cmp.Diff(tc.wantReason, failure.Reason); diff != "" {
+									t.Errorf("failure reason (-want,+got): %s", diff)
+								}
+								if diff := cmp.Diff(before.perDomain, shared, cmp.Comparer(resources.Equal)); diff != "" {
+									t.Errorf("failed candidate changed shared usage (-want,+got): %s", diff)
+								}
+							}
+							continue
+						}
+						if failure := result.Failure(); failure != nil {
+							t.Fatalf("unexpected placement failure: %v", failure)
+						}
+						placement := make(map[kueue.PodSetReference]map[utiltas.TopologyDomainID]int32)
+						for ps, assignment := range result {
+							placement[ps] = make(map[utiltas.TopologyDomainID]int32)
+							for _, d := range assignment.TopologyAssignment.Domains {
+								values := d.Values
+								if !virtual {
+									values = snapshot.leaves[utiltas.TopologyDomainID(values[0])].levelValues
+								}
+								placement[ps][utiltas.DomainID(values[:2])] += d.Count
+							}
+						}
+						if diff := cmp.Diff(tc.wantPlacement, placement); diff != "" {
+							t.Errorf("placement (-want,+got): %s", diff)
+						}
+						clear(shared)
+					}
+				})
+			}
+		}
+	}
+}
+
+func TestIndependentPodSetGroupSearchBudget(t *testing.T) {
+	const zone, rack = "example.org/zone", "example.org/rack"
+	features.SetFeatureGateDuringTest(t, features.TASIndependentPodSetGroups, true)
+	features.SetFeatureGateDuringTest(t, features.TASNodeFeasibilityForAllLevels, true)
+	ctx, log := utiltesting.ContextWithLog(t)
+	nodes := []*corev1.Node{node.MakeNode("n1").Label(zone, "z1").Label(rack, "r1").Label(corev1.LabelHostname, "n1").
+		StatusAllocatable(corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("20"), corev1.ResourcePods: resource.MustParse("30")}).Ready().Obj()}
+	requests := FlavorTASRequests{
+		{PodSet: utiltestingapi.MakePodSet("first", 16).RequiredTopologyRequest(rack).PodSetGroup("pair").GroupRequiredTopologyRequest(zone).Obj(),
+			Count: 16, SinglePodRequests: resources.NewRequestsFromMap(map[corev1.ResourceName]int64{corev1.ResourceCPU: 1000})},
+		{PodSet: utiltestingapi.MakePodSet("second", 4).RequiredTopologyRequest(rack).PodSetGroup("pair").GroupRequiredTopologyRequest(zone).Obj(),
+			Count: 4, SinglePodRequests: resources.NewRequestsFromMap(map[corev1.ResourceName]int64{corev1.ResourceCPU: 1000})},
+	}
+	for name, budget := range map[string]int{"before first fit": 0, "between member fits": 1} {
+		t.Run(name, func(t *testing.T) {
+			snapshot := newTASFlavorSnapshot(log, flavorInformation{TopologyName: "default"}, newTopologyTree([]string{zone, rack}, nodes, 0))
+			usage := newAssumedUsage(nil)
+			assignments, leaves, reason := snapshot.findIndependentGroupAssignment(ctx, requests, usage,
+				&findTopologyAssignmentsOption{nodesEvaluator: newNativeNodeEvaluator(nodeReadinessSnapshot(nodes))}, budget)
+			if diff := cmp.Diff("independent PodSet group search budget exhausted", reason); diff != "" {
+				t.Errorf("failure reason (-want,+got): %s", diff)
+			}
+			if diff := cmp.Diff(map[kueue.PodSetReference]*utiltas.TopologyAssignment(nil), assignments); diff != "" {
+				t.Errorf("partial assignments (-want,+got): %s", diff)
+			}
+			if diff := cmp.Diff(map[kueue.PodSetReference]*utiltas.TopologyAssignment(nil), leaves); diff != "" {
+				t.Errorf("partial leaf assignments (-want,+got): %s", diff)
+			}
+			if diff := cmp.Diff(newAssumedUsage(nil), usage, cmp.AllowUnexported(assumedUsage{})); diff != "" {
+				t.Errorf("search changed caller capacity (-want,+got): %s", diff)
+			}
+		})
+	}
+}
