@@ -52,7 +52,7 @@ function cleanup {
     fi
 
     if e2e_should_delete_cluster; then
-        cluster_cleanup "$KIND_CLUSTER_NAME" || { ((exit_code != 0)) || exit_code=1; }
+        cluster_cleanup "$KIND_CLUSTER_NAME" || echo "WARNING: failed to delete kind cluster '$KIND_CLUSTER_NAME'" >&2
     else
         echo "Keeping kind cluster '$KIND_CLUSTER_NAME' (E2E_MODE=${E2E_MODE})."
         echo "To delete it:"

@@ -65,9 +65,9 @@ function cleanup {
 
     if e2e_should_delete_cluster; then
         # Run cleanup sequentially to prevent kubeconfig lock collisions
-        cluster_cleanup "$MANAGER_KIND_CLUSTER_NAME" || { ((exit_code != 0)) || exit_code=1; }
-        cluster_cleanup "$WORKER1_KIND_CLUSTER_NAME" || { ((exit_code != 0)) || exit_code=1; }
-        cluster_cleanup "$WORKER2_KIND_CLUSTER_NAME" || { ((exit_code != 0)) || exit_code=1; }
+        cluster_cleanup "$MANAGER_KIND_CLUSTER_NAME" || echo "WARNING: failed to delete kind cluster '$MANAGER_KIND_CLUSTER_NAME'" >&2
+        cluster_cleanup "$WORKER1_KIND_CLUSTER_NAME" || echo "WARNING: failed to delete kind cluster '$WORKER1_KIND_CLUSTER_NAME'" >&2
+        cluster_cleanup "$WORKER2_KIND_CLUSTER_NAME" || echo "WARNING: failed to delete kind cluster '$WORKER2_KIND_CLUSTER_NAME'" >&2
         exit "$exit_code"
     fi
 

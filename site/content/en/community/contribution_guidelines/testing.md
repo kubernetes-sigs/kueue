@@ -156,8 +156,9 @@ E2E_COVERAGE=true make kind-image-build test-multikueue-e2e-baseline
 ```
 
 Collection stops the manager at teardown and requires the default `E2E_MODE=ci`.
-It writes `filtered.cov`, `filtered.html`, `junit_coverage.xml`, and raw counters
-under `ARTIFACTS`. MultiKueue combines the management and worker clusters.
+It writes `filtered.cov`, `junit_coverage.xml`, and raw counters under `ARTIFACTS`.
+HTML generation is best effort: `filtered.html` is optional, and a warning is
+logged if it cannot be written. MultiKueue combines the management and worker clusters.
 See the [collection and aggregation design](https://github.com/kubernetes-sigs/kueue/blob/main/hack/testing/e2e-coverage.md)
 for failure handling and Prow activation.
 
