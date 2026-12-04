@@ -52,11 +52,11 @@ type localQueueCounts struct {
 	// They stay empty unless Workload custom labels are configured.
 	activeVariantLabels       map[utilqueue.LocalQueueReference]variantLabelCounts
 	inadmissibleVariantLabels map[utilqueue.LocalQueueReference]variantLabelCounts
-	// parents holds the label values of the Parent Workloads, and may be nil.
-	parents *parentLabels
-	// tallies count each Parent once per LocalQueue, so the pending breakdown is a copy rather than a walk over the Parents.
-	// A LocalQueue has a tally only while it holds pending Variants and Workload custom labels are configured.
-	tallies map[utilqueue.LocalQueueReference]*parentTally
+	// parentLabels holds the label values of the Parent Workloads, and may be nil.
+	parentLabels *parentLabels
+	// parentCounts count each Parent once per LocalQueue, so the pending breakdown is a copy rather than a walk over the Parents.
+	// A LocalQueue has Parent counts only while it holds pending Variants and Workload custom labels are configured.
+	parentCounts map[utilqueue.LocalQueueReference]*parentCounts
 }
 
 func newLocalQueueCounts(cl *metrics.CustomLabels) *localQueueCounts {
@@ -70,7 +70,7 @@ func newLocalQueueCounts(cl *metrics.CustomLabels) *localQueueCounts {
 
 		activeVariantLabels:       make(map[utilqueue.LocalQueueReference]variantLabelCounts),
 		inadmissibleVariantLabels: make(map[utilqueue.LocalQueueReference]variantLabelCounts),
-		tallies:                   make(map[utilqueue.LocalQueueReference]*parentTally),
+		parentCounts:              make(map[utilqueue.LocalQueueReference]*parentCounts),
 	}
 }
 
@@ -105,10 +105,10 @@ func (c *localQueueCounts) track(active bool, wInfo *workload.Info) {
 				variantLabels[lqRef] = make(variantLabelCounts)
 			}
 			variantLabels[lqRef].add(c.customLabels, wInfo)
-			if c.tallies[lqRef] == nil {
-				c.tallies[lqRef] = newParentTally()
+			if c.parentCounts[lqRef] == nil {
+				c.parentCounts[lqRef] = newParentCounts()
 			}
-			c.tallies[lqRef].trackVariant(c.customLabels, active, wInfo)
+			c.parentCounts[lqRef].trackVariant(c.customLabels, active, wInfo)
 			c.refresh(lqRef, key)
 		}
 	}
@@ -137,24 +137,24 @@ func (c *localQueueCounts) untrack(active bool, wInfo *workload.Info) {
 			delete(variantLabels, lqRef)
 		}
 	}
-	if tally := c.tallies[lqRef]; tally != nil {
-		tally.untrackVariant(c.customLabels, active, wInfo)
+	if counts := c.parentCounts[lqRef]; counts != nil {
+		counts.untrackVariant(c.customLabels, active, wInfo)
 		c.refresh(lqRef, variantParentKey(wInfo))
 	}
 }
 
-// refresh recounts the Parent key in the tally of the LocalQueue lqRef, and drops the tally once it counts no Parent.
-// The LocalQueue must have a tally.
+// refresh recounts the Parent key in the Parent counts of the LocalQueue lqRef, and drops them once they count no Parent.
+// The LocalQueue must have Parent counts.
 // The key is empty when an ordinary workload leaves the LocalQueue.
 // Must be called with rwm held for writing.
 func (c *localQueueCounts) refresh(lqRef utilqueue.LocalQueueReference, key workload.Reference) {
 	if key == "" {
 		return
 	}
-	tally := c.tallies[lqRef]
-	tally.refresh(key, c.parents.get(key), c.inadmissibleVariantLabels[lqRef][key], c.activeVariantLabels[lqRef][key])
-	if len(tally.counted) == 0 {
-		delete(c.tallies, lqRef)
+	counts := c.parentCounts[lqRef]
+	counts.refresh(key, c.parentLabels.get(key), c.inadmissibleVariantLabels[lqRef][key], c.activeVariantLabels[lqRef][key])
+	if len(counts.counted) == 0 {
+		delete(c.parentCounts, lqRef)
 	}
 }
 
@@ -162,7 +162,7 @@ func (c *localQueueCounts) refresh(lqRef utilqueue.LocalQueueReference, key work
 func (c *localQueueCounts) refreshParent(key workload.Reference) {
 	c.rwm.Lock()
 	defer c.rwm.Unlock()
-	for lqRef := range c.tallies {
+	for lqRef := range c.parentCounts {
 		c.refresh(lqRef, key)
 	}
 }
@@ -249,15 +249,15 @@ func (c *localQueueCounts) pendingInLocalQueue(lqRef utilqueue.LocalQueueReferen
 func (c *localQueueCounts) pendingBreakdownInLocalQueue(lqRef utilqueue.LocalQueueReference) (*metrics.LabelValsTracker, *metrics.LabelValsTracker) {
 	c.rwm.RLock()
 	defer c.rwm.RUnlock()
-	tally := c.tallies[lqRef]
-	if tally == nil {
+	counts := c.parentCounts[lqRef]
+	if counts == nil {
 		// Without Variants there is nothing to replace, so one copy is enough.
 		return copyNonZero(c.active[lqRef]), copyNonZero(c.inadmissible[lqRef])
 	}
 	active, inadmissible := metrics.Copy(c.active[lqRef]), metrics.Copy(c.inadmissible[lqRef])
 	// The active counts already include the inflight Variants.
 	// The LocalQueue metric clears all its series before reporting, so the zero counts of removed label sets don't matter.
-	tally.replaceVariants(active, inadmissible)
+	counts.replaceVariants(active, inadmissible)
 	return copyNonZero(active), copyNonZero(inadmissible)
 }
 
