@@ -199,6 +199,106 @@ var _ = ginkgo.Describe("Topology Aware Scheduling", func() {
 		gomega.Expect(forceDeleteNamespace(ctx, k8sClient, ns)).To(gomega.Succeed())
 	})
 
+	type waitReasonCase struct {
+		quota, cpu, reason, message string
+		allowPreemption, legacy     bool
+	}
+
+	ginkgo.DescribeTable("reports the reservation reason when a TAS Workload cannot fit",
+		func(tc waitReasonCase) {
+			features.SetFeatureGateDuringTest(ginkgo.GinkgoTB(), features.UnadmittedWorkloadsObservability, !tc.legacy)
+
+			ginkgo.By("reserving half the CPU on each of two nodes")
+			topology := utiltestingapi.MakeDefaultOneLevelTopology("wait-reason")
+			behavioral.MustCreate(ctx, k8sClient, topology)
+			ginkgo.DeferCleanup(func() { behavioral.ExpectObjectToBeDeleted(ctx, k8sClient, topology, true) })
+			flavor := utiltestingapi.MakeResourceFlavor("wait-reason").
+				NodeLabel("node-group", "wait-reason").TopologyName(topology.Name).Obj()
+			behavioral.MustCreate(ctx, k8sClient, flavor)
+			ginkgo.DeferCleanup(func() { behavioral.ExpectObjectToBeDeleted(ctx, k8sClient, flavor, true) })
+			cqBuilder := utiltestingapi.MakeClusterQueue("wait-reason").
+				ResourceGroup(*utiltestingapi.MakeFlavorQuotas(flavor.Name).Resource(corev1.ResourceCPU, tc.quota).Obj())
+			if tc.allowPreemption {
+				cqBuilder.Preemption(kueue.ClusterQueuePreemption{WithinClusterQueue: kueue.PreemptionPolicyLowerPriority})
+			}
+			cq := cqBuilder.Obj()
+			behavioral.CreateClusterQueuesAndWaitForActive(ctx, k8sClient, cq)
+			ginkgo.DeferCleanup(func() { behavioral.ExpectObjectToBeDeleted(ctx, k8sClient, cq, true) })
+			lq := utiltestingapi.MakeLocalQueue("wait-reason", ns.Name).ClusterQueue(cq.Name).Obj()
+			behavioral.CreateLocalQueuesAndWaitForActive(ctx, k8sClient, lq)
+
+			nodes := []corev1.Node{}
+			holder := utiltestingapi.MakeWorkload("holder", ns.Name).Queue(kueue.LocalQueueName(lq.Name)).Priority(1)
+			for _, name := range []string{"node-a", "node-b"} {
+				nodes = append(nodes, *testingnode.MakeNode(name).
+					Label("node-group", "wait-reason").Label(corev1.LabelHostname, name).
+					StatusAllocatable(corev1.ResourceList{
+						corev1.ResourceCPU: resource.MustParse("4"), corev1.ResourcePods: resource.MustParse("10"),
+					}).Ready().Obj())
+			}
+			integration.CreateNodesWithStatus(ctx, k8sClient, nodes)
+			ginkgo.DeferCleanup(func() {
+				gomega.Expect(behavioral.DeleteWorkloadsInNamespace(ctx, k8sClient, ns)).To(gomega.Succeed())
+				for i := range nodes {
+					behavioral.ExpectObjectToBeDeleted(ctx, k8sClient, &nodes[i], true)
+				}
+			})
+			holder.PodSets(
+				*utiltestingapi.MakePodSet("node-a", 1).RequiredTopologyRequest(corev1.LabelHostname).
+					NodeSelector(map[string]string{corev1.LabelHostname: "node-a"}).
+					Request(corev1.ResourceCPU, "2").Obj(),
+				*utiltestingapi.MakePodSet("node-b", 1).RequiredTopologyRequest(corev1.LabelHostname).
+					NodeSelector(map[string]string{corev1.LabelHostname: "node-b"}).
+					Request(corev1.ResourceCPU, "2").Obj(),
+			)
+			behavioral.MustCreate(ctx, k8sClient, holder.Obj())
+			behavioral.ExpectWorkloadsToBeAdmitted(ctx, k8sClient, holder.Obj())
+
+			ginkgo.By("checking why the incoming Workload is not admitted")
+			pending := utiltestingapi.MakeWorkload("pending", ns.Name).Queue(kueue.LocalQueueName(lq.Name)).Priority(2).
+				PodSets(
+					*utiltestingapi.MakePodSet("leader", 1).PreferredTopologyRequest(corev1.LabelHostname).
+						Request(corev1.ResourceCPU, tc.cpu).Obj(),
+					*utiltestingapi.MakePodSet("worker", 1).PreferredTopologyRequest(corev1.LabelHostname).
+						Request(corev1.ResourceCPU, tc.cpu).Obj(),
+				).Obj()
+			behavioral.MustCreate(ctx, k8sClient, pending)
+			gomega.Eventually(func(g gomega.Gomega) {
+				g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(pending), pending)).To(gomega.Succeed())
+				condition := apimeta.FindStatusCondition(pending.Status.Conditions, kueue.WorkloadQuotaReserved)
+				g.Expect(condition).NotTo(gomega.BeNil())
+				g.Expect(condition.Status).To(gomega.Equal(metav1.ConditionFalse))
+				g.Expect(condition.Reason).To(gomega.Equal(tc.reason))
+				g.Expect(condition.Message).To(gomega.ContainSubstring(tc.message))
+			}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
+
+			if tc.allowPreemption {
+				behavioral.ExpectWorkloadsToBePreempted(ctx, k8sClient, holder.Obj())
+			}
+			if tc.reason == kueue.WorkloadQuotaReservedReasonTopologyPlacementFailed {
+				ginkgo.By("admitting the pending Workload after the occupied capacity is released")
+				behavioral.ExpectObjectToBeDeleted(ctx, k8sClient, holder.Obj(), true)
+				behavioral.ExpectWorkloadsToBeAdmitted(ctx, k8sClient, pending)
+			}
+		},
+		ginkgo.Entry("quota fits, but the nodes have no placement and preemption is disabled", waitReasonCase{
+			quota: "10", cpu: "3", reason: kueue.WorkloadQuotaReservedReasonTopologyPlacementFailed, message: "topology \"wait-reason\"",
+		}),
+		ginkgo.Entry("placement fits, but quota is unavailable", waitReasonCase{
+			quota: "7", cpu: "2", reason: kueue.WorkloadQuotaReservedReasonWaitingForQuota, message: "insufficient unused quota",
+		}),
+		ginkgo.Entry("quota and placement both need capacity", waitReasonCase{
+			quota: "8", cpu: "3", reason: kueue.WorkloadQuotaReservedReasonWaitingForQuota, message: "insufficient unused quota",
+		}),
+		ginkgo.Entry("the scheduler can preempt a victim to make room", waitReasonCase{
+			quota: "10", cpu: "3", allowPreemption: true,
+			reason: kueue.WorkloadQuotaReservedReasonWaitingForPreemptedWorkloads, message: "Pending the preemption",
+		}),
+		ginkgo.Entry("observability is disabled", waitReasonCase{
+			quota: "10", cpu: "3", legacy: true, reason: "Pending", message: "topology \"wait-reason\"",
+		}),
+	)
+
 	ginkgo.Context("Topology and flavor configuration", func() {
 		ginkgo.When("Delete Topology", func() {
 			var (
@@ -7306,7 +7406,7 @@ var _ = ginkgo.Describe("Topology Aware Scheduling", func() {
 							cond := apimeta.FindStatusCondition(wlPending.Status.Conditions, kueue.WorkloadQuotaReserved)
 							g.Expect(cond).ToNot(gomega.BeNil())
 							g.Expect(cond.Status).To(gomega.Equal(metav1.ConditionFalse))
-							g.Expect(cond.Reason).To(gomega.Equal(kueue.WorkloadQuotaReservedReasonWaitingForQuota))
+							g.Expect(cond.Reason).To(gomega.Equal(kueue.WorkloadQuotaReservedReasonTopologyPlacementFailed))
 							g.Expect(cond.Message).To(gomega.ContainSubstring(`topology "default" doesn't allow to fit any of 1 pod(s)`))
 						}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
 					})

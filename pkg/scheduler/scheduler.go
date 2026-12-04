@@ -661,6 +661,9 @@ func (s *Scheduler) blockPreempt(log logr.Logger, e *entry, snapshot *schdcache.
 	if len(e.preemptionTargets) == 0 {
 		e.requeueReason = qcache.RequeueReasonPreemptionNoCandidates
 		e.quotaReservedReason = kueue.WorkloadQuotaReservedReasonWaitingForQuota
+		if e.assignment.PreemptionRequiredByTAS {
+			e.quotaReservedReason = kueue.WorkloadQuotaReservedReasonTopologyPlacementFailed
+		}
 		s.reserveCapacityForUnreclaimablePreempt(log, e, snapshot, cq)
 		return true
 	}

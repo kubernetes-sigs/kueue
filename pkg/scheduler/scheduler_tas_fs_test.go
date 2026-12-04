@@ -225,7 +225,7 @@ func TestScheduleForTASFairSharingPreemptWithinClusterQueueFallback(t *testing.T
 			clusterQueues:         clusterQueues,
 			workloads:             workloads,
 			wantWorkloads: []kueue.Workload{
-				*pendingPreemptor(kueue.WorkloadQuotaReservedReasonWaitingForQuota, tasNoFitMessage).Obj(),
+				*pendingPreemptor(kueue.WorkloadQuotaReservedReasonTopologyPlacementFailed, tasNoFitMessage).Obj(),
 				*pLow.Obj(),
 				*s1.Obj(),
 				*s2.Obj(),
@@ -235,7 +235,7 @@ func TestScheduleForTASFairSharingPreemptWithinClusterQueueFallback(t *testing.T
 			},
 			wantInadmissibleLeft: map[kueue.ClusterQueueReference][]workload.Reference{"p": entries},
 			wantEvents: []utiltesting.EventRecord{
-				utiltesting.MakeEventRecord("default", "p_high", kueue.WorkloadQuotaReservedReasonWaitingForQuota, corev1.EventTypeWarning).Obj(),
+				utiltesting.MakeEventRecord("default", "p_high", kueue.WorkloadQuotaReservedReasonTopologyPlacementFailed, corev1.EventTypeWarning).Obj(),
 			},
 			eventCmpOpts: cmp.Options{eventIgnoreMessage},
 		},
