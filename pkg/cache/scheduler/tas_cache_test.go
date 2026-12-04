@@ -8649,7 +8649,7 @@ func TestFindTopologyAssignments(t *testing.T) {
 				features.ElasticJobsViaWorkloadSlicesWithTAS: true,
 			},
 		},
-		"elastic workload scale down with leader from zero: truncates workers, places the leader": {
+		"elastic workload workers scale down with leader from zero: truncates workers, places the leader": {
 			// The truncated workers leave 1 CPU on x1, so the 2 CPU leader can only go to x2.
 			nodes: []corev1.Node{
 				*testingnode.MakeNode("x1").

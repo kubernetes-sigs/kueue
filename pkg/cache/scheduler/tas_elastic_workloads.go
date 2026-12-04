@@ -198,6 +198,8 @@ func (s *TASFlavorSnapshot) finalizeElasticAssignment(
 		// The leader had no Pods in the previous slice, so it goes where the workers leave room.
 		podSetGroupCounts := opts.topologySpreadCounts[utiltas.GroupKeyForPodSet(workers.PodSet)]
 		if reason := s.assignPodSetGroup(ctx, FlavorTASRequests{*leader}, assumedUsage, opts, podSetGroupCounts, laterGroups, result); reason != "" {
+			// Since FindTopologyAssignmentsForFlavor stops at a failure only in the workers' entry,
+			// the workers carry the group's failure.
 			result[workers.PodSet.Name] = tasPodSetAssignmentResult{FailureReason: reason}
 		}
 		return elasticPlacementResult{applied: true, assignments: result}
