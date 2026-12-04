@@ -19,7 +19,7 @@ runs:
         check-latest: true
         cache: true
     - name: Install bom
-      uses: kubernetes-sigs/release-actions/setup-bom@b0b7f95a2bfe30d2613ad1823d693786a3765797 # main
+      uses: kubernetes-sigs/release-actions/setup-bom@5e5ecb41aefa5944b3e8119fc9b5e6558545e142 # main
       with:
         bom-release: '0.7.1'
     - name: Generate SBOM
