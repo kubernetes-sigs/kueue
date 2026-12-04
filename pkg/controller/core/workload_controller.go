@@ -1898,15 +1898,30 @@ func shouldRequeueInadmissibleWorkloads(
 	prevStatus, status string,
 	objectOld, objectNew *kueue.Workload,
 ) bool {
-	return (prevStatus == workload.StatusAdmitted && status == workload.StatusAdmitted &&
-		!equality.Semantic.DeepEqual(objectOld.Status.ReclaimablePods, objectNew.Status.ReclaimablePods)) ||
-		(features.Enabled(features.ElasticJobsViaWorkloadSlices) &&
-			workloadslicing.ScaledDown(workload.ExtractPodSetCountsFromWorkload(objectOld), workload.ExtractPodSetCountsFromWorkload(objectNew))) ||
-		(features.Enabled(features.ElasticJobsViaWorkloadSlicesWithTAS) && workload.IsElasticWorkload(objectNew) &&
-			workload.IsAdmittedByTAS(objectOld) && workload.IsAdmitted(objectNew) && objectNew.Status.Admission != nil &&
-			topologyAssignmentShrank(objectOld, objectNew)) ||
-		workload.PriorityChanged(log, objectOld, objectNew) ||
-		(features.Enabled(features.PriorityBoost) && podPriorityBoostChanged(objectOld, objectNew))
+	if prevStatus == workload.StatusAdmitted && status == workload.StatusAdmitted &&
+		!equality.Semantic.DeepEqual(objectOld.Status.ReclaimablePods, objectNew.Status.ReclaimablePods) {
+		return true
+	}
+
+	if features.Enabled(features.ElasticJobsViaWorkloadSlices) &&
+		workloadslicing.ScaledDown(
+			workload.ExtractPodSetCountsFromWorkload(objectOld),
+			workload.ExtractPodSetCountsFromWorkload(objectNew),
+		) {
+		return true
+	}
+
+	if features.Enabled(features.ElasticJobsViaWorkloadSlicesWithTAS) && workload.IsElasticWorkload(objectNew) &&
+		workload.IsAdmittedByTAS(objectOld) && workload.IsAdmitted(objectNew) &&
+		topologyAssignmentShrank(objectOld, objectNew) {
+		return true
+	}
+
+	if workload.PriorityChanged(log, objectOld, objectNew) {
+		return true
+	}
+
+	return features.Enabled(features.PriorityBoost) && podPriorityBoostChanged(objectOld, objectNew)
 }
 
 func podPriorityBoostChanged(oldWl, newWl *kueue.Workload) bool {
@@ -1917,6 +1932,9 @@ func podPriorityBoostChanged(oldWl, newWl *kueue.Workload) bool {
 }
 
 func topologyAssignmentShrank(oldWl, newWl *kueue.Workload) bool {
+	if oldWl.Status.Admission == nil || newWl.Status.Admission == nil {
+		return false
+	}
 	oldCounts := make(map[kueue.PodSetReference]int32, len(oldWl.Status.Admission.PodSetAssignments))
 	for _, psa := range oldWl.Status.Admission.PodSetAssignments {
 		oldCounts[psa.Name] = utiltas.CountPodsInAssignment(utiltas.InternalFrom(psa.TopologyAssignment))
