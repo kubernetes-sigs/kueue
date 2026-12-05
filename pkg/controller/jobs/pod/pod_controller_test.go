@@ -11118,6 +11118,80 @@ func TestReconciler_UngateGroupWithTerminatingExcessPodWithoutKueueFinalizer(t *
 	}
 }
 
+func TestReconciler_ExcessPodDeletedWhileClusterQueueIsDeleted(t *testing.T) {
+	now := time.Now().Truncate(time.Second)
+	ctx, _ := utiltesting.ContextWithLog(t)
+
+	basePodWrapper := testingpod.MakePod("pod", "ns").
+		Queue("user-queue").
+		Request(corev1.ResourceCPU, "1").
+		Image("", nil).
+		ManagedByKueueLabel().
+		KueueFinalizer().
+		KueueSchedulingGate().
+		GroupNameLabel("test-group").
+		GroupTotalCount("1")
+	pod := *basePodWrapper.
+		Clone().
+		UID("pod-uid").
+		CreationTimestamp(now).
+		Obj()
+	excessPod := *basePodWrapper.
+		Clone().
+		Name("excess-pod").
+		UID("excess-pod-uid").
+		CreationTimestamp(now.Add(time.Minute)).
+		Obj()
+	cq := utiltestingapi.MakeClusterQueue("cq").Obj()
+
+	var cqCache *schdcache.Cache
+	clientBuilder := utiltesting.NewClientBuilder().WithInterceptorFuncs(interceptor.Funcs{
+		SubResourceApply: utiltesting.TreatSSAAsStrategicMergeForApplyConfiguration,
+		// The ClusterQueue is deleted while the excess pod is being deleted, in the
+		// order of the ClusterQueue delete handler: the cache first, then the metrics.
+		Delete: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.DeleteOption) error {
+			cqCache.DeleteClusterQueue(cq)
+			metrics.ClearDeletedClusterQueueMetrics(kueue.ClusterQueueReference(cq.Name))
+			return c.Delete(ctx, obj, opts...)
+		},
+	})
+	indexer := utiltesting.AsIndexer(clientBuilder)
+	if err := SetupIndexes(ctx, indexer); err != nil {
+		t.Fatalf("Could not setup indexes: %v", err)
+	}
+	kClient := clientBuilder.
+		WithObjects(utiltesting.MakeNamespace("ns"), &pod, &excessPod).
+		WithStatusSubresource(&kueue.Workload{}).
+		Build()
+
+	cqCache = schdcache.New(kClient)
+	if err := cqCache.AddClusterQueue(ctx, cq); err != nil {
+		t.Fatalf("Inserting clusterQueue %s in cache: %v", cq.Name, err)
+	}
+	if err := cqCache.AddLocalQueue(utiltestingapi.MakeLocalQueue("user-queue", "ns").ClusterQueue(cq.Name).Obj()); err != nil {
+		t.Fatalf("Inserting queue in cache: %v", err)
+	}
+
+	reconciler, err := NewReconciler(ctx, kClient, indexer, &utiltesting.EventRecorder{}, jobframework.WithClock(testingclock.NewFakeClock(now)), jobframework.WithCache(cqCache))
+	if err != nil {
+		t.Fatalf("Error creating the reconciler: %v", err)
+	}
+
+	metrics.ExcessPodsDeletedTotal.Reset()
+	if _, err := reconciler.Reconcile(ctx, reconcileRequestForPod(&pod)); err != nil {
+		t.Fatalf("Unexpected error in reconcile: %v", err)
+	}
+
+	wantExcessPodsDeleted := []testingmetrics.MetricDataPoint{{
+		Labels: map[string]string{"cluster_queue": "", "replica_role": roletracker.RoleStandalone},
+		Value:  1,
+	}}
+	gotExcessPodsDeleted := testingmetrics.CollectFilteredGaugeVec(metrics.ExcessPodsDeletedTotal, nil)
+	if diff := cmp.Diff(wantExcessPodsDeleted, gotExcessPodsDeleted); diff != "" {
+		t.Errorf("Unexpected kueue_excess_pods_deleted_total (-want,+got):\n%s", diff)
+	}
+}
+
 func TestPod_IsActive(t *testing.T) {
 	now := time.Now().Truncate(time.Second)
 

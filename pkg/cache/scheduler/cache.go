@@ -817,6 +817,22 @@ func (c *Cache) DeleteLocalQueue(q *kueue.LocalQueue) {
 func (c *Cache) ClusterQueueForLocalQueue(lqKey queue.LocalQueueReference) (kueue.ClusterQueueReference, bool) {
 	c.RLock()
 	defer c.RUnlock()
+	return c.clusterQueueForLocalQueueWithoutLock(lqKey)
+}
+
+// RecordClusterQueueMetricsForLocalQueue calls record with the name of the
+// ClusterQueue that holds the LocalQueue, or "" when none does. It holds the
+// read lock during record, so a ClusterQueue that is removed from the cache
+// before its metrics are cleared cannot be recorded again after the clear.
+// record must not call the Cache.
+func (c *Cache) RecordClusterQueueMetricsForLocalQueue(lqKey queue.LocalQueueReference, record func(kueue.ClusterQueueReference)) {
+	c.RLock()
+	defer c.RUnlock()
+	cqName, _ := c.clusterQueueForLocalQueueWithoutLock(lqKey)
+	record(cqName)
+}
+
+func (c *Cache) clusterQueueForLocalQueueWithoutLock(lqKey queue.LocalQueueReference) (kueue.ClusterQueueReference, bool) {
 	for name, cq := range c.hm.ClusterQueues() {
 		if _, ok := cq.localQueues[lqKey]; ok {
 			return name, true

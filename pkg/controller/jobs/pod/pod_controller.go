@@ -1358,10 +1358,7 @@ func (p *Pod) removeExcessPods(ctx context.Context, c client.Client, r events.Ev
 	}
 
 	log := ctrl.LoggerFrom(ctx)
-	// The cache holds only LocalQueues of existing ClusterQueues, so deleted
-	// ClusterQueues are not reported and their cleared series stay cleared.
-	cqName, _ := p.schedulerCache.ClusterQueueForLocalQueue(utilqueue.NewLocalQueueReference(p.pod.Namespace, jobframework.QueueName(p)))
-	customLabelValues := p.customLabels.CQGet(cqName)
+	lqKey := utilqueue.NewLocalQueueReference(p.pod.Namespace, jobframework.QueueName(p))
 
 	// Extract all the latest created extra pods
 	extraPodsUIDs := utilslices.Map(extraPods, func(p *corev1.Pod) types.UID { return p.UID })
@@ -1393,7 +1390,11 @@ func (p *Pod) removeExcessPods(ctx context.Context, c client.Client, r events.Ev
 			}
 			log.V(3).Info("Requested deletion of excess pod in group", "pod", klog.KObj(pod))
 			r.Eventf(pod, nil, corev1.EventTypeNormal, ReasonExcessPodDeleted, "ExcessPodDeleted", "Excess pod deleted")
-			metrics.ReportExcessPodDeleted(cqName, customLabelValues, p.roleTracker)
+			// Look up the ClusterQueue after the delete, so a ClusterQueue deleted
+			// meanwhile is not recorded again after its metrics were cleared.
+			p.schedulerCache.RecordClusterQueueMetricsForLocalQueue(lqKey, func(cqName kueue.ClusterQueueReference) {
+				metrics.ReportExcessPodDeleted(cqName, p.customLabels.CQGet(cqName), p.roleTracker)
+			})
 		}
 		return nil
 	})
