@@ -937,6 +937,78 @@ func TestReconcile(t *testing.T) {
 				},
 			},
 		},
+		"missing ranks: consumes running pods once across repeated domains": {
+			nodeSelectorAssertMode: nodeSelectorAssertExact,
+			workloads: []kueue.Workload{
+				*rankedWorkload.Clone().
+					PodSets(*utiltestingapi.MakePodSet("worker", 4).
+						Request(corev1.ResourceCPU, "1").
+						PodIndexLabel(new(batchv1.JobCompletionIndexAnnotation)).Obj()).
+					ReserveQuotaAt(utiltestingapi.MakeAdmission("cq").PodSets(
+						utiltestingapi.MakePodSetAssignment("worker").
+							Assignment(corev1.ResourceCPU, "unit-test-flavor", "4").Count(4).
+							TopologyAssignment(utiltestingapi.MakeTopologyAssignment(defaultTestLevels).
+								Domains(domainR1, domainR2, domainR3, domainR2).Obj()).Obj(),
+					).Obj(), now).AdmittedAt(true, now).Obj(),
+			},
+			pods: []corev1.Pod{
+				*rankedPod.Clone().Name("pod1").UID("1").
+					NodeSelector(tasBlockLabel, "b1").NodeSelector(tasRackLabel, "r1").Obj(),
+				*rankedPod.Clone().Name("pod2").UID("2").
+					NodeSelector(tasBlockLabel, "b1").NodeSelector(tasRackLabel, "r2").Obj(),
+				*rankedPod.Clone().Name("pod3").UID("3").TopologySchedulingGate().Obj(),
+				*rankedPod.Clone().Name("pod4").UID("4").TopologySchedulingGate().Obj(),
+				*rankedPod.Clone().Name("pod5").UID("5").TopologySchedulingGate().Obj(),
+			},
+			wantPods: []corev1.Pod{
+				*rankedPod.Clone().Name("pod1").UID("1").
+					NodeSelector(tasBlockLabel, "b1").NodeSelector(tasRackLabel, "r1").Obj(),
+				*rankedPod.Clone().Name("pod2").UID("2").
+					NodeSelector(tasBlockLabel, "b1").NodeSelector(tasRackLabel, "r2").Obj(),
+				*rankedPod.Clone().Name("pod3").UID("3").
+					NodeSelector(tasBlockLabel, "b1").NodeSelector(tasRackLabel, "r3").Obj(),
+				*rankedPod.Clone().Name("pod4").UID("4").
+					NodeSelector(tasBlockLabel, "b1").NodeSelector(tasRackLabel, "r2").Obj(),
+				*rankedPod.Clone().Name("pod5").UID("5").TopologySchedulingGate().Obj(),
+			},
+			wantCounts: []counts{countsR1, {NodeSelector: countsR2.NodeSelector, Count: 2}, countsR3},
+		},
+		"missing ranks: consumes running counts spanning repeated domain runs": {
+			nodeSelectorAssertMode: nodeSelectorAssertExact,
+			workloads: []kueue.Workload{
+				*rankedWorkload.Clone().
+					PodSets(*utiltestingapi.MakePodSet("worker", 4).
+						Request(corev1.ResourceCPU, "1").
+						PodIndexLabel(new(batchv1.JobCompletionIndexAnnotation)).Obj()).
+					ReserveQuotaAt(utiltestingapi.MakeAdmission("cq").PodSets(
+						utiltestingapi.MakePodSetAssignment("worker").
+							Assignment(corev1.ResourceCPU, "unit-test-flavor", "4").Count(4).
+							TopologyAssignment(utiltestingapi.MakeTopologyAssignment(defaultTestLevels).
+								Domains(domainR1, domainR2,
+									utiltestingapi.MakeTopologyDomainAssignment([]string{"b1", "r1"}, 2).Obj(),
+								).Obj()).Obj(),
+					).Obj(), now).AdmittedAt(true, now).Obj(),
+			},
+			pods: []corev1.Pod{
+				*rankedPod.Clone().Name("pod1").UID("1").
+					NodeSelector(tasBlockLabel, "b1").NodeSelector(tasRackLabel, "r1").Obj(),
+				*rankedPod.Clone().Name("pod2").UID("2").
+					NodeSelector(tasBlockLabel, "b1").NodeSelector(tasRackLabel, "r1").Obj(),
+				*rankedPod.Clone().Name("pod3").UID("3").TopologySchedulingGate().Obj(),
+				*rankedPod.Clone().Name("pod4").UID("4").TopologySchedulingGate().Obj(),
+			},
+			wantPods: []corev1.Pod{
+				*rankedPod.Clone().Name("pod1").UID("1").
+					NodeSelector(tasBlockLabel, "b1").NodeSelector(tasRackLabel, "r1").Obj(),
+				*rankedPod.Clone().Name("pod2").UID("2").
+					NodeSelector(tasBlockLabel, "b1").NodeSelector(tasRackLabel, "r1").Obj(),
+				*rankedPod.Clone().Name("pod3").UID("3").
+					NodeSelector(tasBlockLabel, "b1").NodeSelector(tasRackLabel, "r2").Obj(),
+				*rankedPod.Clone().Name("pod4").UID("4").
+					NodeSelector(tasBlockLabel, "b1").NodeSelector(tasRackLabel, "r1").Obj(),
+			},
+			wantCounts: []counts{{NodeSelector: countsR1.NodeSelector, Count: 3}, countsR2},
+		},
 		"two pods, one already ungated, second to ungate": {
 			workloads: []kueue.Workload{
 				*utiltestingapi.MakeWorkload("unit-test", "ns").Finalizers(kueue.ResourceInUseFinalizerName).
@@ -4345,6 +4417,25 @@ func TestTopologyUngater_ElasticJobs_Reconciler(t *testing.T) {
 			TopologyAssignment(utiltestingapi.MakeTopologyAssignment([]string{corev1.LabelHostname}).
 				Domains(utiltestingapi.MakeTopologyDomainAssignment([]string{"n1"}, 1).Obj()).Obj()).Obj(),
 	).Obj()
+	repeatedAssignment := utiltestingapi.MakeTopologyAssignment([]string{corev1.LabelHostname}).
+		Domains(utiltestingapi.MakeTopologyDomainAssignment([]string{"n2"}, 3).Obj(),
+			utiltestingapi.MakeTopologyDomainAssignment([]string{"n1"}, 1).Obj(),
+			utiltestingapi.MakeTopologyDomainAssignment([]string{"n2"}, 1).Obj()).Obj()
+	trailingRepeatedAssignment := utiltestingapi.MakeTopologyAssignment([]string{corev1.LabelHostname}).
+		Domains(utiltestingapi.MakeTopologyDomainAssignment([]string{"n2"}, 1).Obj(),
+			utiltestingapi.MakeTopologyDomainAssignment([]string{"n1"}, 1).Obj(),
+			utiltestingapi.MakeTopologyDomainAssignment([]string{"n2"}, 3).Obj()).Obj()
+	overCapacityRepeatedAssignment := utiltestingapi.MakeTopologyAssignment([]string{corev1.LabelHostname}).
+		Domains(utiltestingapi.MakeTopologyDomainAssignment([]string{"n2"}, 1).Obj(),
+			utiltestingapi.MakeTopologyDomainAssignment([]string{"n1"}, 3).Obj(),
+			utiltestingapi.MakeTopologyDomainAssignment([]string{"n2"}, 1).Obj()).Obj()
+	repeatedSurvivors := []corev1.Pod{
+		*survivor.Clone().Obj(),
+		*secondSurvivor.Clone().Obj(),
+		*survivor.Clone().Name("c").UID("c").Obj(),
+		*extraPod.Clone().Name("d").UID("d").Obj(),
+	}
+	repeatedShrinking := shrinking.Clone().PodSets(*utiltestingapi.MakePodSet("workers", 4).Obj())
 
 	testCases := map[string]struct {
 		workloads               []kueue.Workload
@@ -4370,6 +4461,44 @@ func TestTopologyUngater_ElasticJobs_Reconciler(t *testing.T) {
 			nodes:                   shrinkNodes,
 			elasticTAS:              true,
 			wantTopologyAssignments: map[string]*kueue.TopologyAssignment{"replacement": survivorAssignment},
+		},
+		"shrink repeated domains consumes aggregate reserved capacity": {
+			workloads: []kueue.Workload{*origin.Clone().Obj(), *repeatedShrinking.Clone().
+				ReserveQuotaAt(utiltestingapi.MakeAdmission("cq").PodSets(
+					utiltestingapi.MakePodSetAssignment("workers").Count(5).TopologyAssignment(repeatedAssignment).Obj(),
+				).Obj(), now).AdmittedAt(true, now).Obj()},
+			pods:       repeatedSurvivors,
+			wantPods:   repeatedSurvivors,
+			nodes:      shrinkNodes,
+			elasticTAS: true,
+			wantTopologyAssignments: map[string]*kueue.TopologyAssignment{"replacement": utiltestingapi.MakeTopologyAssignment([]string{corev1.LabelHostname}).
+				Domains(utiltestingapi.MakeTopologyDomainAssignment([]string{"n2"}, 3).Obj(),
+					utiltestingapi.MakeTopologyDomainAssignment([]string{"n1"}, 1).Obj()).Obj()},
+		},
+		"shrink repeated domains retains separated runs in assignment order": {
+			workloads: []kueue.Workload{*origin.Clone().Obj(), *repeatedShrinking.Clone().
+				ReserveQuotaAt(utiltestingapi.MakeAdmission("cq").PodSets(
+					utiltestingapi.MakePodSetAssignment("workers").Count(5).TopologyAssignment(trailingRepeatedAssignment).Obj(),
+				).Obj(), now).AdmittedAt(true, now).Obj()},
+			pods:       repeatedSurvivors,
+			wantPods:   repeatedSurvivors,
+			nodes:      shrinkNodes,
+			elasticTAS: true,
+			wantTopologyAssignments: map[string]*kueue.TopologyAssignment{"replacement": utiltestingapi.MakeTopologyAssignment([]string{corev1.LabelHostname}).
+				Domains(utiltestingapi.MakeTopologyDomainAssignment([]string{"n2"}, 1).Obj(),
+					utiltestingapi.MakeTopologyDomainAssignment([]string{"n1"}, 1).Obj(),
+					utiltestingapi.MakeTopologyDomainAssignment([]string{"n2"}, 2).Obj()).Obj()},
+		},
+		"shrink repeated domains rejects survivors exceeding aggregate capacity": {
+			workloads: []kueue.Workload{*origin.Clone().Obj(), *repeatedShrinking.Clone().
+				ReserveQuotaAt(utiltestingapi.MakeAdmission("cq").PodSets(
+					utiltestingapi.MakePodSetAssignment("workers").Count(5).TopologyAssignment(overCapacityRepeatedAssignment).Obj(),
+				).Obj(), now).AdmittedAt(true, now).Obj()},
+			pods:                    repeatedSurvivors,
+			wantPods:                repeatedSurvivors,
+			nodes:                   shrinkNodes,
+			elasticTAS:              true,
+			wantTopologyAssignments: map[string]*kueue.TopologyAssignment{"replacement": overCapacityRepeatedAssignment},
 		},
 		"shrink waits for unhealthy node recovery": {
 			workloads:               []kueue.Workload{*origin.Clone().Obj(), *shrinking.Clone().UnhealthyNodes("n1").Obj()},
