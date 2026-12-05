@@ -126,6 +126,24 @@ func TotalDomainCount(ta *kueue.TopologyAssignment) int {
 	return res
 }
 
+// TotalPodCount returns total pod count across all slices without materializing the internal form.
+func TotalPodCount(ta *kueue.TopologyAssignment) int32 {
+	if ta == nil {
+		return 0
+	}
+	var total int32
+	for _, slice := range ta.Slices {
+		if slice.PodCounts.Universal != nil {
+			total += slice.DomainCount * *slice.PodCounts.Universal
+		} else {
+			for i := range int(slice.DomainCount) {
+				total += slice.PodCounts.Individual[i]
+			}
+		}
+	}
+	return total
+}
+
 func InternalSeqFrom(ta *kueue.TopologyAssignment) iter.Seq[TopologyDomainAssignment] {
 	if ta == nil {
 		return nil
