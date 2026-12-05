@@ -50,17 +50,31 @@ function cleanup {
     cluster_collect_artifacts "$WORKER2_KIND_CLUSTER_NAME" "$WORKER2_KUBECONFIG" &
     wait
 
+    if [[ "${E2E_COVERAGE:-false}" == true ]]; then
+        local coverage_failed=0
+        e2e_coverage_collect "$MANAGER_KIND_CLUSTER_NAME" "$MANAGER_KUBECONFIG" || coverage_failed=1
+        e2e_coverage_collect "$WORKER1_KIND_CLUSTER_NAME" "$WORKER1_KUBECONFIG" || coverage_failed=1
+        e2e_coverage_collect "$WORKER2_KIND_CLUSTER_NAME" "$WORKER2_KUBECONFIG" || coverage_failed=1
+        if ((coverage_failed == 0)); then
+            e2e_coverage_profile || coverage_failed=1
+        fi
+        if ((coverage_failed != 0 && exit_code == 0)); then
+            exit_code=1
+        fi
+    fi
+
     if e2e_should_delete_cluster; then
         # Run cleanup sequentially to prevent kubeconfig lock collisions
-        cluster_cleanup "$MANAGER_KIND_CLUSTER_NAME" 
-        cluster_cleanup "$WORKER1_KIND_CLUSTER_NAME" 
-        cluster_cleanup "$WORKER2_KIND_CLUSTER_NAME"
-        return 0
+        cluster_cleanup "$MANAGER_KIND_CLUSTER_NAME" || echo "WARNING: failed to delete kind cluster '$MANAGER_KIND_CLUSTER_NAME'" >&2
+        cluster_cleanup "$WORKER1_KIND_CLUSTER_NAME" || echo "WARNING: failed to delete kind cluster '$WORKER1_KIND_CLUSTER_NAME'" >&2
+        cluster_cleanup "$WORKER2_KIND_CLUSTER_NAME" || echo "WARNING: failed to delete kind cluster '$WORKER2_KIND_CLUSTER_NAME'" >&2
+        exit "$exit_code"
     fi
 
     echo "Keeping kind clusters '$MANAGER_KIND_CLUSTER_NAME' '$WORKER1_KIND_CLUSTER_NAME' '$WORKER2_KIND_CLUSTER_NAME' (E2E_MODE=${E2E_MODE})."
     echo "To delete them:"
     echo "  kind delete clusters $MANAGER_KIND_CLUSTER_NAME $WORKER1_KIND_CLUSTER_NAME $WORKER2_KIND_CLUSTER_NAME"
+    exit "$exit_code"
 }
 
 
