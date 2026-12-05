@@ -28,6 +28,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	kueue "sigs.k8s.io/kueue/apis/kueue/v1beta2"
+	"sigs.k8s.io/kueue/pkg/features"
 	"sigs.k8s.io/kueue/pkg/metrics"
 	"sigs.k8s.io/kueue/pkg/util/api"
 	utilqueue "sigs.k8s.io/kueue/pkg/util/queue"
@@ -52,7 +53,6 @@ func Create(
 	owner client.Object,
 	ownerKind string,
 	wl *kueue.Workload,
-	recordLocalQueueMetrics func(fn func()),
 	customLabels *metrics.CustomLabels,
 	tracker *roletracker.RoleTracker,
 ) (bool, error) {
@@ -74,7 +74,7 @@ func Create(
 		ReasonCreatedWorkload,
 		"Created Workload: %v", client.ObjectKeyFromObject(wl),
 	)
-	recordWorkloadCreationLatency(ctx, owner, ownerKind, wl, recordLocalQueueMetrics, customLabels, tracker)
+	recordWorkloadCreationLatency(ctx, owner, ownerKind, wl, customLabels, tracker)
 	return true, nil
 }
 
@@ -83,10 +83,12 @@ func recordWorkloadCreationLatency(
 	job client.Object,
 	jobKind string,
 	wl *kueue.Workload,
-	recordLocalQueueMetrics func(fn func()),
 	customLabels *metrics.CustomLabels,
 	tracker *roletracker.RoleTracker,
 ) {
+	if !features.Enabled(features.MetricForWorkloadCreationLatency) {
+		return
+	}
 	if job.GetGeneration() > 1 {
 		ctrl.LoggerFrom(ctx).V(4).Info("Skip recording the workload creation metrics as the owner generation is already greater than 1", "generation", job.GetGeneration())
 		return
@@ -94,11 +96,6 @@ func recordWorkloadCreationLatency(
 	jobCreationTime := job.GetCreationTimestamp().Time
 	wlCreationTime := wl.CreationTimestamp.Time
 	latency := wlCreationTime.Sub(jobCreationTime)
-	metrics.RecordWorkloadCreationLatency(jobKind, latency, tracker)
-	if recordLocalQueueMetrics != nil {
-		lqKey := utilqueue.KeyFromWorkload(wl)
-		recordLocalQueueMetrics(func() {
-			metrics.RecordLocalQueueWorkloadCreationLatency(metrics.LQRefFromWorkload(wl), jobKind, latency, customLabels.LQGet(lqKey), tracker)
-		})
-	}
+	customLabelValues := customLabels.LQGet(utilqueue.KeyFromWorkload(wl))
+	metrics.RecordWorkloadCreationLatency(jobKind, latency, customLabelValues, tracker)
 }
