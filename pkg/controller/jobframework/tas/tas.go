@@ -25,7 +25,9 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
 	kueue "sigs.k8s.io/kueue/apis/kueue/v1beta2"
+	podconstants "sigs.k8s.io/kueue/pkg/controller/jobs/pod/constants"
 	"sigs.k8s.io/kueue/pkg/features"
+	"sigs.k8s.io/kueue/pkg/workload"
 )
 
 var (
@@ -154,4 +156,19 @@ func NeedsDefaultPodIndexOffset(meta *metav1.ObjectMeta) bool {
 	_, grouped := meta.Annotations[kueue.PodSetGroupName]
 	_, found := meta.Annotations[kueue.PodIndexOffsetAnnotation]
 	return grouped && !found
+}
+
+// NeedsTopologyCheck reports whether a pending PodGroup Workload is eligible
+// for a topology request refresh, or for replacement while it holds quota.
+func NeedsTopologyCheck(wl *kueue.Workload) bool {
+	if !wl.DeletionTimestamp.IsZero() || !workload.IsActive(wl) || workload.IsFinished(wl) ||
+		wl.Annotations[podconstants.IsGroupWorkloadAnnotationKey] != podconstants.IsGroupWorkloadAnnotationValue ||
+		workload.IsAdmitted(wl) || workload.IsEvicted(wl) ||
+		workload.HasRetryChecks(wl) || workload.HasRejectedChecks(wl) {
+		return false
+	}
+	if workload.HasQuotaReservation(wl) {
+		return len(wl.Status.AdmissionChecks) > 0
+	}
+	return wl.Status.Admission == nil
 }
