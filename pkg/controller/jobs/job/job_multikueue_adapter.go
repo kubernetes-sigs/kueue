@@ -128,7 +128,16 @@ func determineStatusUpdate(ctx context.Context, log logr.Logger, localJob, remot
 		// This is safe as the local Job has already reached its final spec.
 		// We expect no validation errors from further spec changes.
 		log.V(3).Info("Performing the sync as the local Job is unsuspended")
-		return mergeJobStatus(&localJob.Status, &remoteJob.Status), false
+		status := mergeJobStatus(&localJob.Status, &remoteJob.Status)
+		// The API server rejects any startTime change on an unsuspended Job
+		// (RejectStartTimeUpdateForUnsuspendedJob). When the worker preempts
+		// and quickly re-admits the Workload, the worker Job gets a new (or
+		// cleared) startTime and a wholesale copy would fail every subsequent
+		// sync, leaving the manager Job active and holding quota. The manager
+		// startTime is informational only, so keep the local value.
+		// See https://github.com/kubernetes-sigs/kueue/issues/20446
+		status.StartTime = localJob.Status.StartTime
+		return status, false
 	}
 	remoteJobInfo := fromObject(remoteJob)
 	if remoteJobInfo.IsSuspended() {
