@@ -337,18 +337,20 @@ func (e *entry) recordAssignment(r assignmentResult) {
 	e.preemptionTargets = r.targets
 	e.retryAt = cmputil.EarliestTime(e.retryAt, r.retryAt)
 	e.inadmissibleMsg = appendBlockingLimitMessage(e.assignment.Message(), r.blockingLimit)
-	if r.preemptionError != nil {
-		e.inadmissibleMsg = appendCandidateSearchError(errors.New(e.inadmissibleMsg)).Error()
-	}
+	e.inadmissibleMsg = appendCandidateSearchMessage(e.inadmissibleMsg, r.preemptionError)
 	e.FlavorScanState = &e.assignment.FlavorScanState
 }
 
-func appendCandidateSearchError(reason error) error {
-	const diagnostic = "an error occurred while searching for preemption candidates. Contact your cluster administrator"
-	if reason.Error() == "" {
-		return errors.New(diagnostic)
+func appendCandidateSearchMessage(msg string, searchErr error) string {
+	if searchErr == nil {
+		return msg
 	}
-	return fmt.Errorf("%w; %s", reason, diagnostic)
+	// Workload readers may not have access to the PreemptionConfig. Log details in the preemptor.
+	const diagnostic = "an error occurred while searching for preemption candidates. If the problem persists, contact your cluster administrator."
+	if msg == "" {
+		return diagnostic
+	}
+	return msg + "; " + diagnostic
 }
 
 func appendBlockingLimitMessage(msg string, blockingLimit *policy.BlockingPreemptionLimit) string {
@@ -542,8 +544,6 @@ func (s *Scheduler) processEntry(
 	fits, err := s.updateAssignmentIfNeeded(ctx, log, e, snapshot, cq, preemptedWorkloads)
 	if err != nil {
 		log.Error(err, "Failed to re-compute the assignment")
-		e.markSkipped(err.Error())
-		e.quotaReservedReason = kueue.WorkloadQuotaReservedReasonAssignmentError
 		return
 	}
 	mode := e.assignment.RepresentativeMode()
@@ -1100,7 +1100,7 @@ func (s *Scheduler) nominateWorkload(ctx context.Context, log logr.Logger, h qca
 		}
 	} else if result, err := s.getAssignments(ctx, log, &e.Info, snap); err != nil {
 		log.Error(err, "Failed to compute the initial assignment")
-		e.inadmissibleMsg = err.Error()
+		e.inadmissibleMsg = appendCandidateSearchMessage(err.Error(), result.preemptionError)
 		e.quotaReservedReason = kueue.WorkloadQuotaReservedReasonAssignmentError
 		e.retryAt = cmputil.EarliestTime(e.retryAt, result.retryAt)
 	} else {
@@ -1175,6 +1175,8 @@ func (s *Scheduler) updateAssignmentIfNeeded(
 	e.NominationMapping = nil
 
 	if err != nil {
+		e.markSkipped(appendCandidateSearchMessage(err.Error(), result.preemptionError))
+		e.quotaReservedReason = kueue.WorkloadQuotaReservedReasonAssignmentError
 		return false, err
 	}
 
@@ -1907,9 +1909,7 @@ func (s *Scheduler) getAssignments(ctx context.Context, log logr.Logger, wl *wor
 	blockingLimit := s.preemptor.TakeBlockingLimit()
 	preemptionError := s.preemptor.TakeCandidateSearchError()
 	if err != nil {
-		if preemptionError != nil {
-			err = appendCandidateSearchError(err)
-		}
+		result.preemptionError = preemptionError
 		return result, err
 	}
 	result.assignment, result.targets = *plan.Assignment, plan.PreemptionTargets

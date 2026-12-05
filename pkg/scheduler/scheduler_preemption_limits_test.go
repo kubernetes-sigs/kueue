@@ -81,7 +81,7 @@ func TestGetAssignmentsPreemption(t *testing.T) {
 			omitConfig:   true,
 			spotQuota:    "0",
 			wantNotFound: true,
-			wantMessage:  "couldn't assign flavors to pod set main: insufficient quota for cpu in flavor spot, previously considered podsets requests (0) + current podset request (1) > maximum capacity (0), insufficient unused quota for cpu in flavor on-demand, 1 more needed; an error occurred while searching for preemption candidates. Contact your cluster administrator",
+			wantMessage:  "couldn't assign flavors to pod set main: insufficient quota for cpu in flavor spot, previously considered podsets requests (0) + current podset request (1) > maximum capacity (0), insufficient unused quota for cpu in flavor on-demand, 1 more needed; an error occurred while searching for preemption candidates. If the problem persists, contact your cluster administrator.",
 		},
 		"missing config is not reported when fallback flavor fits": {
 			omitConfig: true,
@@ -233,7 +233,7 @@ func TestSchedulePreemptionLimits(t *testing.T) {
 	vODConsumed := policy.ConsumedLimits{"per-workload": policy.NewConsumedLimit(perWorkloadLimit, "default/v-od")}
 	vSpotConsumed := policy.ConsumedLimits{"per-workload": policy.NewConsumedLimit(perWorkloadLimit, "default/v-spot")}
 
-	missingConfigMessage := "couldn't assign flavors to pod set main: insufficient unused quota for cpu in flavor default, 1 more needed; an error occurred while searching for preemption candidates. Contact your cluster administrator"
+	missingConfigMessage := "couldn't assign flavors to pod set main: insufficient unused quota for cpu in flavor default, 1 more needed; an error occurred while searching for preemption candidates. If the problem persists, contact your cluster administrator."
 	missingConfigIncoming := utiltestingapi.MakeWorkload("incoming", "default").Queue("missing-lq").Request(corev1.ResourceCPU, "1")
 	missingConfigVictim := utiltestingapi.MakeWorkload("victim", "default").Request(corev1.ResourceCPU, "1").SimpleReserveQuota("missing-cq", "default", now)
 
@@ -835,7 +835,7 @@ func TestSchedulePreemptionLimits(t *testing.T) {
 }
 
 func TestPreemptionDiagnosticEvents(t *testing.T) {
-	const diagnostic = "an error occurred while searching for preemption candidates. Contact your cluster administrator"
+	const diagnostic = "an error occurred while searching for preemption candidates. If the problem persists, contact your cluster administrator."
 	features.SetFeatureGateDuringTest(t, features.WorkloadRequestUseMergePatch, true)
 	ctx, log := utiltesting.ContextWithLog(t)
 	wl := utiltestingapi.MakeWorkload("incoming", "default").Obj()

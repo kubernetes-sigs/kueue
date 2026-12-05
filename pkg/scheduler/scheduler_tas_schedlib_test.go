@@ -1830,7 +1830,7 @@ func TestScheduleErrorHandling(t *testing.T) {
 	}
 
 	const wantAssignmentError = "failed to schedule workload: injected initial assignment failure; " +
-		`an error occurred while searching for preemption candidates. Contact your cluster administrator`
+		`an error occurred while searching for preemption candidates. If the problem persists, contact your cluster administrator.`
 	cases := map[string]tasScheduleTestCase{
 		"planner and candidate search failures are both reported": {
 			// The admitted workload fills the quota. Candidate search encounters a missing
