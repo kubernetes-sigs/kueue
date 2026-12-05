@@ -72,9 +72,6 @@ type PreemptionEvaluator struct {
 	// expected to elapse at any point, RetryAt is nil; otherwise
 	// retryAt <= blockingLimit.RetryAt.
 	blockingLimit *policy.BlockingPreemptionLimit
-	// newCandidateFilters is replaced in tests to add WorkloadTimeFilters.
-	// TODO(#17600): Drop once NewCandidateFilters builds them.
-	newCandidateFilters func(logr.Logger, time.Time, *kueuealpha.PreemptionConfigPreemptionCandidateSelector, *workload.Info, *schdcache.Snapshot) (filters.CandidateFilters, []*filters.FilterBuildError)
 }
 
 // NewPreemptionEvaluator returns the PreemptionEvaluator of the given preemptor for the
@@ -90,14 +87,13 @@ func NewPreemptionEvaluator(
 	candidatesOrdering func(a, b *workload.Info) int,
 ) *PreemptionEvaluator {
 	return &PreemptionEvaluator{
-		ctx:                 ctx,
-		log:                 log,
-		clock:               clock,
-		config:              config,
-		preemptionLimiter:   preemptionLimiter,
-		preemptor:           preemptor,
-		candidatesOrdering:  candidatesOrdering,
-		newCandidateFilters: filters.NewCandidateFilters,
+		ctx:                ctx,
+		log:                log,
+		clock:              clock,
+		config:             config,
+		preemptionLimiter:  preemptionLimiter,
+		preemptor:          preemptor,
+		candidatesOrdering: candidatesOrdering,
 	}
 }
 
@@ -357,7 +353,7 @@ func (p *PreemptionEvaluator) candidatesFor(
 		ruleReference := policy.PreemptionConfigRuleReference(rule.Name)
 		retryAtByUID := map[types.UID]*time.Time{}
 		for selectorIndex, selector := range rule.CandidateSelectors {
-			filter, buildErrs := p.newCandidateFilters(p.log, now, &selector, p.preemptor, snapshot)
+			filter, buildErrs := filters.NewCandidateFilters(p.log, now, &selector, p.preemptor, snapshot)
 			if len(buildErrs) > 0 {
 				for _, bErr := range buildErrs {
 					errs = append(errs, fmt.Errorf("preemptionConfig %q rule %q candidateSelectors[%d]: %w", p.config.Name, rule.Name, selectorIndex, bErr))
