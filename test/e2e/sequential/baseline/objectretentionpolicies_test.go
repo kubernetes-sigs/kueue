@@ -28,9 +28,11 @@ import (
 	configapi "sigs.k8s.io/kueue/apis/config/v1beta2"
 	kueue "sigs.k8s.io/kueue/apis/kueue/v1beta2"
 	workloadjob "sigs.k8s.io/kueue/pkg/controller/jobs/job"
+	workloadstatefulset "sigs.k8s.io/kueue/pkg/controller/jobs/statefulset"
 	utiltesting "sigs.k8s.io/kueue/pkg/util/testing"
 	utiltestingapi "sigs.k8s.io/kueue/pkg/util/testing/v1beta2"
 	testingjob "sigs.k8s.io/kueue/pkg/util/testingjobs/job"
+	testingstatefulset "sigs.k8s.io/kueue/pkg/util/testingjobs/statefulset"
 	"sigs.k8s.io/kueue/test/util/behavioral"
 	"sigs.k8s.io/kueue/test/util/behavioral/e2e"
 )
@@ -332,6 +334,33 @@ var _ = ginkgo.Describe("ObjectRetentionPolicies with TinyTimeout and RequeuingL
 			wlKey := types.NamespacedName{
 				Namespace: job.Namespace,
 				Name:      workloadjob.GetWorkloadNameForJob(job.Name, job.UID),
+			}
+			wl := &kueue.Workload{}
+			gomega.Eventually(func(g gomega.Gomega) {
+				g.Expect(k8sClient.Get(ctx, wlKey, wl)).To(utiltesting.BeNotFoundError())
+			}, behavioral.MediumTimeout, behavioral.Interval).Should(gomega.Succeed())
+		})
+	})
+
+	ginkgo.It("should delete StatefulSet", func() {
+		sts := testingstatefulset.MakeStatefulSet("sts", ns.Name).
+			Queue(lq.Name).
+			Image(e2e.GetAgnHostImage(), e2e.BehaviorWaitForDeletion).
+			TerminationGracePeriod(1).
+			RequestAndLimit(corev1.ResourceCPU, "1").
+			Obj()
+		ginkgo.By("Creating a StatefulSet", func() {
+			behavioral.MustCreate(ctx, k8sClient, sts)
+		})
+
+		ginkgo.By("Checking that the StatefulSet is deleted", func() {
+			behavioral.ExpectObjectToBeDeletedWithTimeout(ctx, k8sClient, sts, false, behavioral.MediumTimeout)
+		})
+
+		ginkgo.By("Checking that the Workload is deleted", func() {
+			wlKey := types.NamespacedName{
+				Namespace: sts.Namespace,
+				Name:      workloadstatefulset.GetWorkloadName(sts.UID, sts.Name),
 			}
 			wl := &kueue.Workload{}
 			gomega.Eventually(func(g gomega.Gomega) {
