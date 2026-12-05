@@ -13960,6 +13960,12 @@ func TestScheduleForTASWhenWorkloadModifiedConcurrently(t *testing.T) {
 				ctx, log := utiltesting.ContextWithLog(t)
 				var patched bool
 				var statusWrites int
+				var concurrentResourceVersion string
+				var retryReads struct {
+					sync.Mutex
+					recording        bool
+					resourceVersions []string
+				}
 				// Simulate a concurrent update so the write carries an outdated resourceVersion.
 				bumpOnce := func(ctx context.Context, c client.Client) error {
 					if patched {
@@ -13970,18 +13976,37 @@ func TestScheduleForTASWhenWorkloadModifiedConcurrently(t *testing.T) {
 					if tc.clearAdmission {
 						// Clear the reservation before the eviction write, as a concurrent status update does.
 						workload.UnsetQuotaReservationWithCondition(wlCopy, "Pending", "Reservation cleared concurrently", now)
-						return c.Status().Update(ctx, wlCopy)
+						if err := c.Status().Update(ctx, wlCopy); err != nil {
+							return err
+						}
+						concurrentResourceVersion = wlCopy.ResourceVersion
+						return nil
 					}
 					if wlCopy.Labels == nil {
 						wlCopy.Labels = make(map[string]string, 1)
 					}
 					wlCopy.Labels["test.kueue.x-k8s.io/timestamp"] = time.Now().String()
-					return c.Update(ctx, wlCopy)
+					if err := c.Update(ctx, wlCopy); err != nil {
+						return err
+					}
+					concurrentResourceVersion = wlCopy.ResourceVersion
+					return nil
 				}
 				clientBuilder := utiltesting.NewClientBuilder().
 					WithObjects(ns.DeepCopy(), topology.DeepCopy(), rf.DeepCopy(), cq.DeepCopy(), lq.DeepCopy(), tc.workload.DeepCopy()).
 					WithStatusSubresource(&kueue.Workload{}).
 					WithInterceptorFuncs(interceptor.Funcs{
+						Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+							err := c.Get(ctx, key, obj, opts...)
+							retryReads.Lock()
+							defer retryReads.Unlock()
+							if retryReads.recording && err == nil && key == client.ObjectKeyFromObject(tc.workload) {
+								if wl, ok := obj.(*kueue.Workload); ok {
+									retryReads.resourceVersions = append(retryReads.resourceVersions, wl.ResourceVersion)
+								}
+							}
+							return err
+						},
 						SubResourcePatch: func(ctx context.Context, c client.Client, subResourceName string, obj client.Object, patch client.Patch, opts ...client.SubResourcePatchOption) error {
 							if _, ok := obj.(*kueue.Workload); ok && subResourceName == "status" {
 								statusWrites++
@@ -14049,7 +14074,18 @@ func TestScheduleForTASWhenWorkloadModifiedConcurrently(t *testing.T) {
 				}
 
 				// The retry re-reads the newer Workload before deciding whether another pass is needed.
+				// The fake clock runs the retry inside Step, so its reads are recorded synchronously.
+				retryReads.Lock()
+				retryReads.recording = true
+				retryReads.Unlock()
 				fakeClock.Step(time.Minute)
+				retryReads.Lock()
+				retryReads.recording = false
+				gotRetryResourceVersions := append([]string(nil), retryReads.resourceVersions...)
+				retryReads.Unlock()
+				if diff := cmp.Diff([]string{concurrentResourceVersion}, gotRetryResourceVersions); diff != "" {
+					t.Errorf("unexpected Workload resourceVersions read by the retry (-want,+got):\n%s", diff)
+				}
 				scheduler.schedule(ctx)
 				wg.Wait()
 
@@ -15436,6 +15472,12 @@ func TestSecondPassFailFastEvictionSkipsOutdatedCopy(t *testing.T) {
 				features.SetFeatureGateDuringTest(t, features.WorkloadRequestUseMergePatch, useMergePatch)
 				ctx, log := utiltesting.ContextWithLog(t)
 
+				var concurrentResourceVersion string
+				var retryReads struct {
+					sync.Mutex
+					recording        bool
+					resourceVersions []string
+				}
 				// writeConcurrently stores the case's concurrent write with a fresh resourceVersion.
 				writeConcurrently := func(ctx context.Context, c client.Client) *kueue.Workload {
 					stored := &kueue.Workload{}
@@ -15446,6 +15488,7 @@ func TestSecondPassFailFastEvictionSkipsOutdatedCopy(t *testing.T) {
 					if err := c.Status().Update(ctx, stored); err != nil {
 						t.Fatalf("Writing the concurrent update: %v", err)
 					}
+					concurrentResourceVersion = stored.ResourceVersion
 					return stored
 				}
 				var statusWrites int
@@ -15460,6 +15503,17 @@ func TestSecondPassFailFastEvictionSkipsOutdatedCopy(t *testing.T) {
 					WithObjects(ns.DeepCopy(), topology.DeepCopy(), rf.DeepCopy(), cq.DeepCopy(), lq.DeepCopy(), wlOnFailedNode.DeepCopy()).
 					WithStatusSubresource(&kueue.Workload{}).
 					WithInterceptorFuncs(interceptor.Funcs{
+						Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+							err := c.Get(ctx, key, obj, opts...)
+							retryReads.Lock()
+							defer retryReads.Unlock()
+							if retryReads.recording && err == nil && key == client.ObjectKeyFromObject(wlOnFailedNode) {
+								if wl, ok := obj.(*kueue.Workload); ok {
+									retryReads.resourceVersions = append(retryReads.resourceVersions, wl.ResourceVersion)
+								}
+							}
+							return err
+						},
 						SubResourcePatch: func(ctx context.Context, c client.Client, subResourceName string, obj client.Object, patch client.Patch, opts ...client.SubResourcePatchOption) error {
 							if _, ok := obj.(*kueue.Workload); ok && subResourceName == "status" {
 								beforeWrite(ctx, c)
@@ -15539,8 +15593,8 @@ func TestSecondPassFailFastEvictionSkipsOutdatedCopy(t *testing.T) {
 					cmpopts.IgnoreFields(metav1.Condition{}, "LastTransitionTime"),
 					cmpopts.SortSlices(func(a, b metav1.Condition) bool { return a.Type < b.Type }),
 				}
-				// The fake SSA client cannot clear UnhealthyNodes, so compare the other status fields.
-				if !useMergePatch {
+				// The fake SSA client cannot clear UnhealthyNodes during the fresh-copy eviction.
+				if !useMergePatch && tc.concurrentWrite == nil {
 					workloadCmpOpts = append(workloadCmpOpts, cmpopts.IgnoreFields(kueue.WorkloadStatus{}, "UnhealthyNodes"))
 				}
 				if diff := cmp.Diff(tc.want, got, workloadCmpOpts); diff != "" {
@@ -15551,7 +15605,18 @@ func TestSecondPassFailFastEvictionSkipsOutdatedCopy(t *testing.T) {
 				}
 
 				// The retried second pass re-reads the concurrent write and makes no more writes.
+				// The fake clock runs the retry inside Step, so its reads are recorded synchronously.
+				retryReads.Lock()
+				retryReads.recording = true
+				retryReads.Unlock()
 				fakeClock.Step(time.Minute)
+				retryReads.Lock()
+				retryReads.recording = false
+				gotRetryResourceVersions := append([]string(nil), retryReads.resourceVersions...)
+				retryReads.Unlock()
+				if diff := cmp.Diff([]string{concurrentResourceVersion}, gotRetryResourceVersions); diff != "" {
+					t.Errorf("unexpected Workload resourceVersions read by the retry (-want,+got):\n%s", diff)
+				}
 				scheduler.schedule(ctx)
 				wg.Wait()
 
