@@ -62,7 +62,10 @@ type TargetClusterQueueOrdering struct {
 	// preemption target candidates.
 	prunedClusterQueues sets.Set[*schdcache.ClusterQueueSnapshot]
 	prunedCohorts       sets.Set[*schdcache.CohortSnapshot]
-	log                 logr.Logger
+	// exhaustedLCAs are the Cohorts for which IterAtLCA won't yield
+	// any more targets.
+	exhaustedLCAs sets.Set[*schdcache.CohortSnapshot]
+	log           logr.Logger
 }
 
 func MakeClusterQueueOrdering(
@@ -83,6 +86,7 @@ func MakeClusterQueueOrdering(
 
 		prunedClusterQueues: sets.New[*schdcache.ClusterQueueSnapshot](),
 		prunedCohorts:       sets.New[*schdcache.CohortSnapshot](),
+		exhaustedLCAs:       sets.New[*schdcache.CohortSnapshot](),
 		log:                 log,
 	}
 
@@ -97,10 +101,41 @@ func MakeClusterQueueOrdering(
 	return t
 }
 
+// Iter traverses globally from the root Cohort down, selecting the
+// node with the highest DominantResourceShare at every level.
 func (t *TargetClusterQueueOrdering) Iter() iter.Seq[*TargetClusterQueue] {
+	return t.iterCohorts(func(yield func(*schdcache.CohortSnapshot) bool) {
+		yield(t.preemptorCq.Parent().Root())
+	}, false)
+}
+
+// IterAtLCA yields only the target ClusterQueues whose
+// LeastCommonAncestor with the preemptor ClusterQueue is lca, by highest
+// DominantResourceShare. The subtree on the path to the preemptor and the
+// preemptor ClusterQueue itself are skipped. The same pruning as in Iter
+// applies: a ClusterQueue, or a Cohort below lca, which is within its
+// nominal quota is never entered, so any candidate behind it is protected.
+//
+// Once all targets at lca are exhausted, further calls for the same lca
+// yield nothing. Stopping the iteration early keeps the remaining targets
+// for a later call.
+func (t *TargetClusterQueueOrdering) IterAtLCA(lca *schdcache.CohortSnapshot) iter.Seq[*TargetClusterQueue] {
+	return t.iterCohorts(func(yield func(*schdcache.CohortSnapshot) bool) {
+		yield(lca)
+	}, true)
+}
+
+// iterCohorts walks the given Cohorts in order and, for each of them,
+// yields target ClusterQueues from its subtree until the subtree is
+// pruned. When atLCA is set, only the subtrees which don't contain the
+// preemptor ClusterQueue are considered, see IterAtLCA.
+func (t *TargetClusterQueueOrdering) iterCohorts(cohorts iter.Seq[*schdcache.CohortSnapshot], atLCA bool) iter.Seq[*TargetClusterQueue] {
 	return func(yield func(v *TargetClusterQueue) bool) {
 		// handle CQ without Cohort case.
 		if !t.preemptorCq.HasParent() {
+			if atLCA {
+				return
+			}
 			targetCq := &TargetClusterQueue{
 				ordering: t,
 				targetCq: t.preemptorCq,
@@ -116,17 +151,19 @@ func (t *TargetClusterQueueOrdering) Iter() iter.Seq[*TargetClusterQueue] {
 			return
 		}
 
-		root := t.preemptorCq.Parent().Root()
-		// we stop once we have marked the root as pruned.
-		for !t.prunedCohorts.Has(root) {
-			targetCq := t.nextTarget(root)
+		for cohort := range cohorts {
+			// we stop once we have marked the cohort as pruned, or as
+			// exhausted when iterating at a LeastCommonAncestor.
+			for (atLCA && !t.exhaustedLCAs.Has(cohort)) || (!atLCA && !t.prunedCohorts.Has(cohort)) {
+				targetCq := t.nextTarget(cohort, atLCA)
 
-			// an iteration which just pruned some node(s).
-			if targetCq == nil {
-				continue
-			}
-			if !yield(targetCq) {
-				return
+				// an iteration which just pruned some node(s).
+				if targetCq == nil {
+					continue
+				}
+				if !yield(targetCq) {
+					return
+				}
 			}
 		}
 	}
@@ -206,7 +243,13 @@ func (t *TargetClusterQueueOrdering) isBorrowing(drs schdcache.DRS) bool {
 // respects priority.  The return of nil doesn't mean that there are no
 // more candidate ClusterQueues; an iteration may have only pruned nodes
 // from the tree.
-func (t *TargetClusterQueueOrdering) nextTarget(parent *schdcache.CohortSnapshot) *TargetClusterQueue {
+//
+// With atLCA set, parent is the LeastCommonAncestor of the preemptor and
+// the targets: its children on the path to the preemptor, and the
+// preemptor ClusterQueue itself, are skipped. Once the other children are
+// pruned, parent is marked as exhausted, but not pruned, as it may still
+// hold targets for other LeastCommonAncestors.
+func (t *TargetClusterQueueOrdering) nextTarget(parent *schdcache.CohortSnapshot, atLCA bool) *TargetClusterQueue {
 	var highestCqs []*schdcache.ClusterQueueSnapshot
 	var highestCohorts []*schdcache.CohortSnapshot
 	highestDrs := schdcache.NegativeDRS()
@@ -221,7 +264,7 @@ func (t *TargetClusterQueueOrdering) nextTarget(parent *schdcache.CohortSnapshot
 	}
 
 	for _, cq := range parent.ChildCQs() {
-		if t.prunedClusterQueues.Has(cq) {
+		if t.prunedClusterQueues.Has(cq) || (atLCA && cq == t.preemptorCq) {
 			continue
 		}
 
@@ -239,7 +282,7 @@ func (t *TargetClusterQueueOrdering) nextTarget(parent *schdcache.CohortSnapshot
 	}
 
 	for _, cohort := range parent.ChildCohorts() {
-		if t.prunedCohorts.Has(cohort) {
+		if t.prunedCohorts.Has(cohort) || (atLCA && t.onPathFromRootToPreemptorCQ(cohort)) {
 			continue
 		}
 
@@ -265,6 +308,10 @@ func (t *TargetClusterQueueOrdering) nextTarget(parent *schdcache.CohortSnapshot
 	// None of the children are valid candidates (i.e. all
 	// children pruned), so this Cohort is pruned.
 	if len(highestCqs) == 0 && len(highestCohorts) == 0 {
+		if atLCA {
+			t.exhaustedLCAs.Insert(parent)
+			return nil
+		}
 		t.prunedCohorts.Insert(parent)
 		if logV := t.log.V(6); logV.Enabled() {
 			logV.Info("Pruning Cohort during Target ordering as all children are pruned", "cohort", klog.KRef("", string(parent.GetName())))
@@ -321,7 +368,7 @@ func (t *TargetClusterQueueOrdering) bestTargetOf(
 // Cohort, or nil if the Cohort got pruned.
 func (t *TargetClusterQueueOrdering) nextTargetWithin(cohort *schdcache.CohortSnapshot) *TargetClusterQueue {
 	for !t.prunedCohorts.Has(cohort) {
-		if target := t.nextTarget(cohort); target != nil {
+		if target := t.nextTarget(cohort, false); target != nil {
 			return target
 		}
 	}
