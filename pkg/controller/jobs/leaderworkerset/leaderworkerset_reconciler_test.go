@@ -20,6 +20,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -29,10 +30,13 @@ import (
 	"github.com/google/go-cmp/cmp/cmpopts"
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/intstr"
 	"k8s.io/apimachinery/pkg/util/sets"
+	"k8s.io/apimachinery/pkg/util/validation/field"
 	"k8s.io/component-base/featuregate"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
@@ -75,6 +79,30 @@ func TestReconciler(t *testing.T) {
 	now := time.Now().Truncate(time.Second)
 	request := reconcile.Request{Name: testLWS, Namespace: testNS}
 	workloadUpdateErr := errors.New("workload update failed")
+	workloadName := GetWorkloadName(testLWS, testLWS, "0")
+	invalidWorkloadCreateErr := apierrors.NewInvalid(
+		schema.GroupKind{Group: kueue.Resource("workloads").Group, Kind: "Workload"},
+		workloadName,
+		field.ErrorList{field.Invalid(field.NewPath("spec", "podSets"), "bad", "invalid podSet")},
+	)
+	forbiddenWorkloadCreateErr := apierrors.NewForbidden(
+		kueue.Resource("workloads"),
+		workloadName,
+		errors.New("preferred topology is not supported"),
+	)
+	transientWorkloadCreateErr := apierrors.NewServiceUnavailable("API server overloaded")
+
+	const (
+		maxEventMessageLength  = 1024
+		truncatedMessageSuffix = " ..."
+	)
+	oversizedForbiddenWorkloadCreateErr := apierrors.NewForbidden(
+		kueue.Resource("workloads"),
+		workloadName,
+		errors.New(strings.Repeat("x", maxEventMessageLength)),
+	)
+	oversizedMessage := fmt.Sprintf("Failed to create Workload: %v", oversizedForbiddenWorkloadCreateErr)
+	truncatedOversizedMessage := oversizedMessage[:maxEventMessageLength-len(truncatedMessageSuffix)] + truncatedMessageSuffix
 
 	cases := map[string]struct {
 		featureGates            map[featuregate.Feature]bool
@@ -87,6 +115,7 @@ func TestReconciler(t *testing.T) {
 		// staleWorkloadCache makes the reconciler list no Workloads, as a cache
 		// that has not seen an earlier create would.
 		staleWorkloadCache   bool
+		workloadCreateErr    error
 		wantLeaderWorkerSets []leaderworkersetv1.LeaderWorkerSet
 		wantWorkloads        []kueue.Workload
 		wantPods             []corev1.Pod
@@ -146,6 +175,70 @@ func TestReconciler(t *testing.T) {
 					JobUID(testLWS).
 					OwnerReference(gvk, testLWS, testLWS).
 					Obj(),
+			},
+		},
+		"should report invalid Workload creation error on the owning LeaderWorkerSet": {
+			leaderWorkerSet:   leaderworkerset.MakeLeaderWorkerSet(testLWS, testNS).UID(testLWS).Obj(),
+			workloadCreateErr: invalidWorkloadCreateErr,
+			wantLeaderWorkerSets: []leaderworkersetv1.LeaderWorkerSet{
+				*leaderworkerset.MakeLeaderWorkerSet(testLWS, testNS).UID(testLWS).Obj(),
+			},
+			wantErr: invalidWorkloadCreateErr,
+			wantEvents: []utiltesting.EventRecord{
+				{
+					Key:       types.NamespacedName{Name: testLWS, Namespace: testNS},
+					EventType: corev1.EventTypeWarning,
+					Reason:    jobframework.ReasonFailedCreateWorkload,
+					Message:   fmt.Sprintf("Failed to create Workload: %v", invalidWorkloadCreateErr),
+				},
+			},
+		},
+		"should report forbidden Workload creation error on the owning LeaderWorkerSet": {
+			leaderWorkerSet:   leaderworkerset.MakeLeaderWorkerSet(testLWS, testNS).UID(testLWS).Obj(),
+			workloadCreateErr: forbiddenWorkloadCreateErr,
+			wantLeaderWorkerSets: []leaderworkersetv1.LeaderWorkerSet{
+				*leaderworkerset.MakeLeaderWorkerSet(testLWS, testNS).UID(testLWS).Obj(),
+			},
+			wantErr: forbiddenWorkloadCreateErr,
+			wantEvents: []utiltesting.EventRecord{
+				{
+					Key:       types.NamespacedName{Name: testLWS, Namespace: testNS},
+					EventType: corev1.EventTypeWarning,
+					Reason:    jobframework.ReasonFailedCreateWorkload,
+					Message:   fmt.Sprintf("Failed to create Workload: %v", forbiddenWorkloadCreateErr),
+				},
+			},
+		},
+		"should report transient Workload creation error on the owning LeaderWorkerSet": {
+			leaderWorkerSet:   leaderworkerset.MakeLeaderWorkerSet(testLWS, testNS).UID(testLWS).Obj(),
+			workloadCreateErr: transientWorkloadCreateErr,
+			wantLeaderWorkerSets: []leaderworkersetv1.LeaderWorkerSet{
+				*leaderworkerset.MakeLeaderWorkerSet(testLWS, testNS).UID(testLWS).Obj(),
+			},
+			wantErr: transientWorkloadCreateErr,
+			wantEvents: []utiltesting.EventRecord{
+				{
+					Key:       types.NamespacedName{Name: testLWS, Namespace: testNS},
+					EventType: corev1.EventTypeWarning,
+					Reason:    jobframework.ReasonFailedCreateWorkload,
+					Message:   fmt.Sprintf("Failed to create Workload: %v", transientWorkloadCreateErr),
+				},
+			},
+		},
+		"should truncate an oversized Workload creation failure event message": {
+			leaderWorkerSet:   leaderworkerset.MakeLeaderWorkerSet(testLWS, testNS).UID(testLWS).Obj(),
+			workloadCreateErr: oversizedForbiddenWorkloadCreateErr,
+			wantLeaderWorkerSets: []leaderworkersetv1.LeaderWorkerSet{
+				*leaderworkerset.MakeLeaderWorkerSet(testLWS, testNS).UID(testLWS).Obj(),
+			},
+			wantErr: oversizedForbiddenWorkloadCreateErr,
+			wantEvents: []utiltesting.EventRecord{
+				{
+					Key:       types.NamespacedName{Name: testLWS, Namespace: testNS},
+					EventType: corev1.EventTypeWarning,
+					Reason:    jobframework.ReasonFailedCreateWorkload,
+					Message:   truncatedOversizedMessage,
+				},
 			},
 		},
 		"should create prebuilt workload with leader template": {
@@ -3075,6 +3168,12 @@ func TestReconciler(t *testing.T) {
 			clientBuilder := utiltesting.NewClientBuilder(leaderworkersetv1.AddToScheme)
 			staleWorkloadCache := tc.staleWorkloadCache
 			clientBuilder = clientBuilder.WithInterceptorFuncs(interceptor.Funcs{
+				Create: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.CreateOption) error {
+					if _, ok := obj.(*kueue.Workload); ok && tc.workloadCreateErr != nil {
+						return tc.workloadCreateErr
+					}
+					return c.Create(ctx, obj, opts...)
+				},
 				List: func(ctx context.Context, c client.WithWatch, list client.ObjectList, opts ...client.ListOption) error {
 					if _, ok := list.(*kueue.WorkloadList); ok && staleWorkloadCache {
 						return nil

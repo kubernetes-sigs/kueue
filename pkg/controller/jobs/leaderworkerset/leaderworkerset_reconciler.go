@@ -29,7 +29,6 @@ import (
 	"golang.org/x/sync/errgroup"
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
-	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/util/intstr"
@@ -337,22 +336,11 @@ func (r *Reconciler) createWorkload(ctx context.Context, lws *leaderworkersetv1.
 		return fmt.Errorf("preparing priority of Workload %s: %w", klog.KRef(lws.Namespace, workloadName), err)
 	}
 
-	err = r.client.Create(ctx, createdWorkload)
-	if apierrors.IsAlreadyExists(err) {
-		log.V(5).Info("Workload already exists but is not in the cache yet")
-		return nil
-	}
+	_, err = workload.Create(ctx, r.client, r.record, lws, lws.GroupVersionKind().Kind, createdWorkload, r.customLabels, r.roleTracker)
 	if err != nil {
 		log.Error(err, "Failed to create Workload")
 		return fmt.Errorf("creating Workload %s: %w", klog.KRef(lws.Namespace, workloadName), err)
 	}
-	r.record.Eventf(
-		lws, nil, corev1.EventTypeNormal, jobframework.ReasonCreatedWorkload,
-		"CreatedWorkload",
-		"Created Workload: %v", workload.Key(createdWorkload),
-	)
-
-	jobframework.RecordWorkloadCreationLatency(ctx, lws, lws.GroupVersionKind().Kind, createdWorkload, r.customLabels, r.roleTracker)
 
 	return nil
 }
