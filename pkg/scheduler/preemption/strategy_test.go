@@ -179,7 +179,7 @@ func newStrategyFixture(ctx context.Context, t *testing.T, log logr.Logger, cfg 
 	if err != nil {
 		t.Fatalf("unexpected error while building snapshot: %v", err)
 	}
-	pristine, err := cqCache.Snapshot(ctx)
+	pristine, err := cqCache.Snapshot(ctx, schdcache.WithoutSchedulerSimulator())
 	if err != nil {
 		t.Fatalf("unexpected error while building snapshot: %v", err)
 	}
