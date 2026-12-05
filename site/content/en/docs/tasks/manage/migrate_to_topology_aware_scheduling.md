@@ -1,7 +1,7 @@
 ---
 title: "Migrate an Existing Cluster to Topology-Aware Scheduling"
 date: 2026-10-28
-weight: 7
+weight: 110
 description: >
   Plan, roll out, and roll back Topology-Aware Scheduling on a cluster that already runs workloads.
 ---
