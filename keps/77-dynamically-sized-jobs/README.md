@@ -463,8 +463,11 @@ With dynamic allocation, the Spark driver creates and deletes executor Pods itse
   the same number of executors the driver starts with.
   The driver creates its initial executors in batches, so a lower Pod count during that time is not a scale-down.
   Spark numbers the executors of a submission from 1 and never reuses an ID, so the highest executor ID shows
-  how many executors the driver has created. The initial count is kept until that ID reaches it, or until an
-  executor stops, as the driver stops executors only after lowering its target.
+  how many executors the driver has created. An executor that fails while the driver starts its initial executors
+  is replaced with a new, higher ID, so failed executors do not count as created. The initial count is kept until
+  that number reaches it, or until an executor stops, as the driver stops executors only after lowering its target.
+  The initial count is also released when an executor failed, every remaining executor is ready and none is
+  pending, as the driver may have lowered its target and creates no replacement.
 - After that, the executor count is the number of `Pending` and `Running` executor Pods of the current submission.
   The Kueue `SparkApplication` controller watches the executor Pods and recounts them when their phase changes,
   as the `SparkApplication` spec does not change when the driver scales.
