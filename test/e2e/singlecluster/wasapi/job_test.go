@@ -213,8 +213,7 @@ var _ = ginkgo.Describe("WorkloadAwareScheduling Job", ginkgo.Label("area:was", 
 				}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
 			})
 
-			// Only the scheduling policy is checked: the Job controller may keep the
-			// PodGroup or replace it while the Job is suspended.
+			// The Job controller may replace the PodGroup while the Job is suspended.
 			ginkgo.By("verifying that the Workload is admitted again and all Pods of the gang run with a gang PodGroup", func() {
 				gomega.Eventually(func(g gomega.Gomega) {
 					createdWorkload := workloadForJob(g, jobKey)
@@ -272,10 +271,8 @@ var _ = ginkgo.Describe("WorkloadAwareScheduling Job", ginkgo.Label("area:was", 
 			behavioral.ExpectAllPodsInNamespaceDeleted(ctx, k8sClient, ns)
 		})
 
-		// This test covers the initial scheduling of a partially admitted gang Job,
-		// not its completion. The documentation advises against this combination
-		// (site/content/en/docs/concepts/workload_aware_scheduling.md); revisit
-		// this test if validation starts rejecting it.
+		// The docs advise against partial admission for gang Jobs. Remove this
+		// test if validation starts rejecting that combination.
 		ginkgo.It("Should align the implicit gang minCount with the partially admitted parallelism", func() {
 			job := testingjob.MakeJob("was-partial-gang-job", ns.Name).
 				Queue("main").
@@ -324,8 +321,7 @@ var _ = ginkgo.Describe("WorkloadAwareScheduling Job", ginkgo.Label("area:was", 
 				}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
 			})
 
-			// Without an explicit minCount, the gang minCount follows the Job's
-			// parallelism, so it must drop from 3 to the admitted count.
+			// Without an explicit minCount, minCount follows the Job's parallelism.
 			ginkgo.By("verifying that the PodGroup gang minCount matches the admitted count", func() {
 				gomega.Eventually(func(g gomega.Gomega) {
 					g.Expect(podGroupForJob(g, ns.Name, job.Name).Spec.SchedulingPolicy).Should(gomega.BeComparableTo(
@@ -379,8 +375,7 @@ var _ = ginkgo.Describe("WorkloadAwareScheduling Job", ginkgo.Label("area:was", 
 				}, behavioral.LongTimeout, behavioral.Interval).Should(gomega.Succeed())
 			})
 
-			// A finished Workload keeps its admission, so the count can be checked
-			// after the fast-exiting Pods are gone.
+			// A finished Workload keeps its admission.
 			ginkgo.By("verifying that the Kueue Workload was admitted for 2 Pods", func() {
 				gomega.Expect(createdWorkload.Status.Admission).ShouldNot(gomega.BeNil())
 				gomega.Expect(createdWorkload.Status.Admission.PodSetAssignments).Should(gomega.BeComparableTo(
@@ -417,9 +412,7 @@ func workloadForJob(g gomega.Gomega, jobKey types.NamespacedName) *kueue.Workloa
 	return createdWorkload
 }
 
-// podGroupForJob returns the upstream PodGroup owned by the given Job,
-// asserting that exactly one exists. It is intended for use inside a
-// gomega.Eventually poll.
+// podGroupForJob returns the only PodGroup owned by the given Job.
 func podGroupForJob(g gomega.Gomega, namespace, jobName string) *schedulingv1beta1.PodGroup {
 	ginkgo.GinkgoHelper()
 	podGroupList := &schedulingv1beta1.PodGroupList{}
@@ -438,9 +431,8 @@ func podGroupForJob(g gomega.Gomega, namespace, jobName string) *schedulingv1bet
 	return owned[0]
 }
 
-// podPhasesByCompletionIndex returns the phase of each Pod of the given
-// Indexed Job, keyed by its completion index, asserting that each index has
-// at most one Pod. Pods that are being deleted are skipped.
+// podPhasesByCompletionIndex returns Pod phases keyed by completion index.
+// Pods that are being deleted are skipped.
 func podPhasesByCompletionIndex(g gomega.Gomega, namespace, jobName string) map[string]corev1.PodPhase {
 	ginkgo.GinkgoHelper()
 	pods := &corev1.PodList{}
