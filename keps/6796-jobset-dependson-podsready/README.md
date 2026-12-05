@@ -16,7 +16,7 @@
   - [JobFramework contract](#jobframework-contract)
   - [Covered integrations](#covered-integrations)
   - [Timeout and <code>blockAdmission</code> interaction](#timeout-and-blockadmission-interaction)
-  - [Compatibility and edge cases](#compatibility-and-edge-cases)
+  - [Interactions with other features](#interactions-with-other-features)
   - [Test Plan](#test-plan)
     - [Prerequisite testing updates](#prerequisite-testing-updates)
     - [Unit tests](#unit-tests)
@@ -30,10 +30,10 @@
 - [Drawbacks](#drawbacks)
 - [Alternatives](#alternatives)
   - [Return <code>PodsReady=True</code> when the currently active stage is ready](#return-podsreadytrue-when-the-currently-active-stage-is-ready)
-  - [Release <code>blockAdmission</code> during <code>WaitForDependency</code> in Alpha](#release-blockadmission-during-waitfordependency-in-alpha)
+  - [Pause or release <code>blockAdmission: true</code> during <code>WaitForDependency</code>](#pause-or-release-blockadmission-true-during-waitfordependency)
   - [Add an optional <code>JobWithStagedPodsReady</code> interface](#add-an-optional-jobwithstagedpodsready-interface)
   - [Update <code>PodsReady=False</code> message without new condition reasons](#update-podsreadyfalse-message-without-new-condition-reasons)
-  - [Add a stage counter to <code>WorkloadStatus</code> in Alpha](#add-a-stage-counter-to-workloadstatus-in-alpha)
+  - [Add a stage counter to <code>WorkloadStatus</code>](#add-a-stage-counter-to-workloadstatus)
 <!-- /toc -->
 
 ## Summary
@@ -64,54 +64,66 @@ under `recoveryTimeout` and prematurely released `blockAdmission` (see
 
 ### Goals
 
-- Prevent `WaitForPodsReady` eviction while all currently unblocked stages are ready or succeeded.
-- Give a fresh `waitForPodsReady.timeout` startup budget on each transition into a newly unblocked
-  stage (covering 2-stage `Ready` or `Complete` workloads such as `TrainJob`
-  `initializer -> node`, and multi-stage `Complete` pipelines whose stages run longer than one
-  reconcile cycle).
+- Prevent `WaitForPodsReady` eviction while all currently unblocked stages are ready or succeeded
+  (when `blockAdmission` is `false`, the default).
+- Give a fresh `waitForPodsReady.timeout` startup budget on each observed transition into
+  `WaitForStageStart` (covering all 2-stage `Ready` or `Complete` workloads such as `TrainJob`
+  `initializer -> node`, and multi-stage `Complete` pipelines where Kueue observes
+  `WaitForDependency` before the next stage unblocks).
 - Keep `PodsReady=False` until all stages are ready or succeeded, preserving `recoveryTimeout` for
-  post-startup failures and strict `blockAdmission: true` serialization.
+  post-startup failures and keeping `blockAdmission: true` strictly bounded by `A + timeout`.
 - Support both `JobSet` and `TrainJob` in Alpha.
 
 ### Non-Goals
 
-- Adding new timeout or `blockAdmission` configuration fields in Alpha (reuses cluster and
-  per-Workload `timeout` / `recoveryTimeout` from
+- Adding new timeout or `blockAdmission` configuration fields (reuses cluster and per-Workload
+  `timeout` / `recoveryTimeout` from
   [KEP-4803](../4803-workload-level-wait-for-pods-ready/README.md)).
-- Independent per-stage startup budgets for 3+ stage `DependsOn: Ready` chains where Stage 2
-  reaching `Ready` immediately unblocks Stage 3 without passing through `WaitForDependency`
-  (Stage 2 and Stage 3 share one `timeout` budget in Alpha; revisit via a `WorkloadStatus` stage
-  counter at Beta).
-- Releasing `blockAdmission: true` during `WaitForDependency` in Alpha (preserves strict
-  [KEP-349](../349-all-or-nothing/README.md) serialization; opt-in unblocking can be evaluated at
-  Beta).
+- Independent per-stage startup budgets when a subsequent stage unblocks without an observed
+  `WaitForDependency` pause—including 3+ stage `DependsOn: Ready` chains (where Stage 2 reaching
+  `Ready` immediately unblocks Stage 3) and 3+ stage `DependsOn: Complete` chains where a middle
+  stage finishes before Kueue reconciles `WaitForDependency`. In both cases, `PodsReady` remains
+  `WaitForStageStart` and those stages share one `timeout` budget (exact per-stage tracking via a
+  `WorkloadStatus` stage counter is left to follow-up work).
+- Pausing or extending startup timeouts—or releasing admission blocking—when `blockAdmission: true`
+  (admin-bounded `blockAdmission: true` support, such as a cluster-level max dependency timeout or
+  opt-in unblocking, is left to follow-up work).
+- Per-stage `unscheduledTimeout` and MultiKueue staged `PodsReady` synchronization (left to
+  follow-up work; see [Interactions with other features](#interactions-with-other-features)).
 - Changing behavior for `JobSet` / `TrainJob` workloads without `dependsOn`, deprecated `JobSet`
   `spec.startupPolicy: InOrder`, or non-staged job types.
-- MultiKueue support for staged `PodsReady` reasons in Alpha (revisit at Beta).
 
 ## Proposal
 
 Introduce two `PodsReady=False` condition reasons on `Workload`, guarded by the alpha
-`WaitForPodsReadyStagedStartup` feature gate:
+`WaitForPodsReadyStagedStartup` feature gate and active when `blockAdmission` is `false` (the
+default):
 
 - `WaitForDependency`: all currently unblocked stages are ready or succeeded, while downstream
   stages still wait on `dependsOn`. The startup timeout is paused.
 - `WaitForStageStart`: a `dependsOn`-gated stage has unblocked (or an active stage lost readiness
-  before full startup) and has unready Pods. A fresh `waitForPodsReady.timeout` budget starts from
-  `PodsReady.lastTransitionTime`.
+  after entering a staged state in this admission) and has unready Pods. A fresh
+  `waitForPodsReady.timeout` budget starts from `PodsReady.lastTransitionTime` on each observed
+  transition into `WaitForStageStart`.
 
-`PodsReady` remains `False` until every stage is ready or succeeded, so `blockAdmission: true`
-(non-default) stays active until full startup and `recoveryTimeout` applies only afterward. No CRD
-schema changes are required.
+`PodsReady` remains `False` until every stage is ready or succeeded, so `recoveryTimeout` applies
+only after full startup. When `blockAdmission: true`, staged startup is inactive (`JobReconciler`
+keeps `WaitForStart` and `workload_controller` enforces `A + timeout`) so a single user cannot
+extend global admission blocking past `timeout`. No CRD schema changes are required.
 
 ### User Stories (Optional)
 
+Both stories assume the cluster has the `WaitForPodsReadyStagedStartup` feature gate enabled,
+`waitForPodsReady` set in Kueue's cluster configuration with `timeout: 5m`, `recoveryTimeout: 1m`,
+and default `blockAdmission: false`, the required `integrations.frameworks` enabled
+(`jobset.x-k8s.io/jobset` and/or `trainer.kubeflow.org/trainjob`), and the JobSet (and Kubeflow
+Trainer, for `TrainJob`) operator installed.
+
 #### Story 1: A multi-stage pipeline is evicted while the first stage runs
 
-As an ML user on a queue configured with `timeout: 5m` and `recoveryTimeout: 1m` (default
-`blockAdmission: false`), I submit a `JobSet` (or `TrainJob` with `initializer -> node`) where
-`preprocess` runs for 45m, `train` needs 3m to pull images and runs for 2h, and `eval` needs 2m to
-start:
+As an ML user submitting to this cluster, I run a `JobSet` (or `TrainJob` with
+`initializer -> node`) where `preprocess` runs for 45m, `train` needs 3m to pull images and runs
+for 2h, and `eval` needs 2m to start:
 
 ```yaml
 apiVersion: jobset.x-k8s.io/v1alpha2
@@ -153,21 +165,47 @@ Expected Workload `PodsReady` timeline:
 #### Story 2: Workers start after the leader is Ready
 
 As a distributed training user, I run a `JobSet` where `workers` depends on `leader` reaching
-`Ready`. Both stages need 3m to initialize under `timeout: 5m` and `recoveryTimeout: 1m`. Once
-`leader` is `Ready`, `workers` unblocks immediately and `PodsReady` transitions directly from
+`Ready`:
+
+```yaml
+apiVersion: jobset.x-k8s.io/v1alpha2
+kind: JobSet
+metadata:
+  name: leader-workers
+  labels:
+    kueue.x-k8s.io/queue-name: ml-queue
+spec:
+  replicatedJobs:
+    - name: leader
+      replicas: 1
+      template: ...
+    - name: workers
+      replicas: 4
+      dependsOn:
+        - name: leader
+          status: Ready
+      template: ...
+```
+
+Both stages need 3m to initialize under the cluster's `timeout: 5m` and `recoveryTimeout: 1m`.
+Once `leader` is `Ready`, `workers` unblocks immediately and `PodsReady` transitions directly from
 `WaitForStart` to `WaitForStageStart` with a fresh 5m budget, reaching `True` / `Started` once
 both stages are ready.
 
 ### Risks and Mitigations
 
-- **Global admission blocking when `blockAdmission: true` is used with long prerequisite stages:**
-  Because `PodsReady` stays `False` during `WaitForDependency`, clusters that enable
-  `blockAdmission: true` will block admissions across all ClusterQueues until all stages start.
-  *Mitigation:* `blockAdmission` defaults to `false`; keeping it strict when enabled preserves
-  [KEP-349](../349-all-or-nothing/README.md)'s anti-deadlock guarantee when physical capacity lags
-  behind quota, prerequisite stages can be bounded with `activeDeadlineSeconds` or
-  `maximumExecutionTimeSeconds`, and opt-in unblocking during `WaitForDependency` can be evaluated
-  at Beta.
+- **Unbounded global admission blocking under `blockAdmission: true`:** If staged timeout pausing
+  or refreshing applied while `blockAdmission: true`, a single unprivileged user could block
+  admission across all ClusterQueues indefinitely (for example, Stage 1 running `sleep infinity`
+  with Ready Pods while Stage 2 waits on `Complete`, or flapping readiness probes to oscillate
+  between `WaitForDependency` and `WaitForStageStart`). Because `activeDeadlineSeconds` and
+  `maximumExecutionTimeSeconds` are user-controlled, cluster admins cannot rely on them as a hard
+  bound.
+  *Mitigation:* Staged startup does not pause or extend startup timeouts when `blockAdmission: true`
+  (`JobReconciler` keeps `WaitForStart` and `workload_controller` enforces `A + timeout`). This
+  preserves the existing upper bound on admission blocking without rejecting `blockAdmission: true`
+  configurations on upgrade. Admin-bounded `blockAdmission: true` support (such as a cluster-level
+  max dependency timeout or opt-in unblocking) is deferred to follow-up work.
 - **Pod loss or restarts before first `PodsReady=True`:** If an active stage loses a Pod during
   `WaitForDependency` or a `JobSet` restarts before all stages start, Kueue enters
   `WaitForStageStart` (`timeout`) rather than `WaitForRecovery` (`recoveryTimeout`) because the
@@ -175,6 +213,14 @@ both stages are ready.
   *Mitigation:* Bounded by Job `backoffLimit`, `JobSet` `failurePolicy.maxRestarts`, and Kueue
   `maximumExecutionTimeSeconds` ([KEP-3125](../3125-maximum-execution-time/README.md)); once
   `PodsReady=True` is reached, any pod loss enters `WaitForRecovery`.
+- **Disabling the feature gate or enabling `blockAdmission: true` evicts running staged Workloads:**
+  When `WaitForPodsReadyStagedStartup` is turned off or `blockAdmission` is switched to `true`,
+  Kueue falls back to `A + timeout` for any Workload still in `WaitForDependency` or
+  `WaitForStageStart`, immediately evicting every running staged Workload already past `A + timeout`
+  after controller restart.
+  *Mitigation:* Drain long-running staged pipelines (or wait until they reach `PodsReady=True`)
+  before disabling the gate or enabling `blockAdmission: true`, or temporarily raise
+  `waitForPodsReady.timeout` during rollback.
 
 ## Design Details
 
@@ -188,13 +234,11 @@ stateDiagram-v2
     WaitForDependency --> WaitForStageStart: Dependent stage unblocks\nor active stage pod unready
     WaitForStageStart --> WaitForDependency: Unblocked stages ready\n(more stages remain)
     WaitForStart --> Started: All stages ready/succeeded
+    WaitForDependency --> Started: All stages ready/succeeded\n(e.g., replicas: 0 or fast stage)
     WaitForStageStart --> Started: All stages ready/succeeded
     Started --> WaitForRecovery: Any pod becomes unready
     WaitForRecovery --> Recovered: All stages ready/succeeded
 ```
-
-`WaitForPodsReadyStagedStartup` is incompatible with `DisableWaitForPodsReady` and rejected
-together by configuration validation.
 
 ### Workload API and condition lifecycle
 
@@ -207,19 +251,22 @@ const (
 )
 ```
 
-For an admitted staged Workload (when `WaitForPodsReadyStagedStartup` is enabled), before
-`PodsReady` first reaches `True` (or `WaitForRecovery`):
+For an admitted staged Workload (when `WaitForPodsReadyStagedStartup` is enabled and
+`blockAdmission` is `false`), before `PodsReady` first reaches `True` (or `WaitForRecovery`):
 
 | Condition (`Status` / `Reason`) | Message | When it applies | Refresh `lastTransitionTime`? |
 |---------------------------------|---------|-----------------|-------------------------------|
 | `False` / `WaitForStart` | `Not all pods are ready or succeeded` | Initial root stage(s) still starting and no dependent stage has unblocked yet. | No |
-| `False` / `WaitForDependency` | `Active stage pods are ready; waiting for job dependencies` | Every currently unblocked stage is ready/succeeded, and at least one stage is still blocked. | Yes, on transition into `WaitForDependency` or when existing timestamp predates current admission |
-| `False` / `WaitForStageStart` | `Not all pods are ready or succeeded` | At least one dependent stage is unblocked with unready Pods, or an active stage lost readiness after entering a staged state in this admission. | Yes, on transition into `WaitForStageStart` or when existing timestamp predates current admission |
+| `False` / `WaitForDependency` | `Active stage pods are ready; waiting for job dependencies` | Every currently unblocked stage is ready/succeeded, and at least one stage is still blocked. | Yes, on observed transition into `WaitForDependency` or when existing timestamp predates current admission |
+| `False` / `WaitForStageStart` | `Not all pods are ready or succeeded` | At least one dependent stage is unblocked with unready Pods, or an active stage lost readiness after entering a staged state in this admission. | Yes, on observed transition into `WaitForStageStart` or when existing timestamp predates current admission |
 | `True` / `Started` | `All pods reached readiness and the workload is running` | All stages have `ready + succeeded == replicas`. | Standard `False -> True` transition |
 
 Because standard condition updates preserve `lastTransitionTime` when `Status` stays `False`,
-Kueue explicitly refreshes `lastTransitionTime` when entering `WaitForDependency` or
-`WaitForStageStart` (or replacing a stale timestamp from a prior admission).
+Kueue explicitly refreshes `lastTransitionTime` on an observed transition into `WaitForDependency`
+or `WaitForStageStart` (or when replacing a stale timestamp from a prior admission). If a
+subsequent stage unblocks without an observed intermediate `WaitForDependency` pause (for example,
+a 3+ stage `DependsOn: Ready` chain or a fast middle `Complete` stage that finishes between
+reconciles), `PodsReady` stays `WaitForStageStart` and keeps the existing `lastTransitionTime`.
 
 ### JobFramework contract
 
@@ -245,8 +292,9 @@ type GenericJob interface {
 ```
 
 Non-staged integrations simply return `PodsReadyReady` or `PodsReadyNotReady` (via a small
-`PodsReadyFromBool` helper). When `WaitForPodsReadyStagedStartup` is disabled, `JobReconciler`
-treats all non-`PodsReadyReady` values identically to `PodsReadyNotReady`.
+`PodsReadyFromBool` helper). When `WaitForPodsReadyStagedStartup` is disabled or `blockAdmission`
+is `true`, `JobReconciler` treats all non-`PodsReadyReady` values identically to
+`PodsReadyNotReady`.
 
 ### Covered integrations
 
@@ -291,7 +339,49 @@ result = WaitForDependency   if activeStagesReady
 - **`TrainJob`:** Resolves its child `JobSet` spec from `TrainingRuntime` /
   `ClusterTrainingRuntime` once inside `PodsReady`, maps `status.jobsStatus` (`ready`,
   `succeeded`, `failed`, `active`, `suspended`) onto `ReplicatedJobStatus` entries, and delegates
-  to the same `JobSet` evaluator.
+  to the same `JobSet` evaluator (returning `NotReady` if runtime resolution fails).
+
+Because `job.PodsReady` evaluates only the current job status, `JobReconciler` combines its result
+with the existing `PodsReady` condition (`prevCond`) and `A` (`Admitted=True.lastTransitionTime`)
+when `WaitForPodsReadyStagedStartup` is enabled and `blockAdmission` is `false` (before `PodsReady`
+first reaches `True` or `WaitForRecovery`):
+
+```text
+condInCurrentAdmission = prevCond != nil and prevCond.lastTransitionTime >= A
+alreadyStaged = condInCurrentAdmission
+                and prevCond.reason in {WaitForDependency, WaitForStageStart}
+
+switch job.PodsReady(ctx, c):
+    Ready               -> True  / Started
+    WaitForDependency   -> False / WaitForDependency
+    WaitForStageStart   -> False / WaitForStageStart
+    WaitForInitialStage -> False / WaitForStageStart  if alreadyStaged
+                           False / WaitForStart       otherwise
+    NotReady            -> False / WaitForStageStart  if alreadyStaged
+                           existing WaitForScheduling / WaitForStart path otherwise
+
+refreshLastTransitionTime =
+    reason in {WaitForDependency, WaitForStageStart}
+    and (not condInCurrentAdmission
+         or prevCond.status != False
+         or prevCond.reason != reason)
+```
+
+For example, if a Stage 1 Pod restarts at 30m during `WaitForDependency`, the stateless evaluator
+returns `WaitForInitialStage`, `alreadyStaged` promotes it to `WaitForStageStart`, and the reason
+change (`WaitForDependency -> WaitForStageStart`) refreshes `lastTransitionTime` for a fresh
+`timeout` (while repeated restarts while already in `WaitForStageStart` keep the same deadline).
+The same `alreadyStaged` promotion prevents a transient `TrainJob` runtime lookup failure
+(`NotReady`) from downgrading `WaitForDependency` back to `WaitForStart` and triggering immediate
+eviction.
+
+External dependencies used by the shared evaluator (versions established in Kueue's `go.mod` and
+integration docs):
+
+| External dependency | API version & maturity | Version in Kueue | Required capabilities |
+|---------------------|------------------------|------------------|-----------------------|
+| [JobSet](https://github.com/kubernetes-sigs/jobset) | `jobset.x-k8s.io/v1alpha2` (alpha) | `v0.13.1` | `spec.replicatedJobs[].dependsOn` (`Ready`, `Complete`) in dependency order; `status.replicatedJobsStatus` (`ready`, `succeeded`, `failed`, `active`, `suspended`). |
+| [Kubeflow Trainer](https://github.com/kubeflow/trainer) | `trainer.kubeflow.org/v1alpha1` (alpha) | `v2.4.0` (minimum `v2.0.0`) | `TrainingRuntime` / `ClusterTrainingRuntime` resolving to a child `JobSet` spec with `dependsOn`; `status.jobsStatus` (`ready`, `succeeded`, `failed`, `active`, `suspended`). |
 
 Other job integrations are unchanged unless they adopt sequential stage dependencies in the future.
 
@@ -304,38 +394,47 @@ Let `A` be `Admitted=True.lastTransitionTime` and `R` be `PodsReady.lastTransiti
 | `True` | Any | None | — | No |
 | Absent, `WaitForStart`, or `PodsReady` | Any | `A + timeout` | `WaitForStart` | Yes |
 | `WaitForScheduling` ([KEP-13502](../13502-unscheduled-pods-timeout/README.md)) | Current observation | `min(A + timeout, A + unscheduledTimeout)` | `WaitForScheduling` | Yes |
-| `WaitForDependency` (gate enabled) | `R >= A` | None (paused) | — | Yes |
-| `WaitForDependency` (gate enabled) | `R < A` (stale) | `A + timeout` | `WaitForStart` | Yes |
-| `WaitForStageStart` (gate enabled) | `R >= A` | `R + timeout` | `WaitForStart` | Yes |
-| `WaitForStageStart` (gate enabled) | `R < A` (stale) | `A + timeout` | `WaitForStart` | Yes |
-| `WaitForRecovery` (`recoveryTimeout > 0`) | Any | `R + recoveryTimeout` | `WaitForRecovery` | Yes |
-| `WaitForRecovery` (`recoveryTimeout` unset/`0s`) | Any | None | — | Yes |
+| `WaitForDependency` (gate enabled, `blockAdmission: false`) | `R >= A` | None (paused) | — | — |
+| `WaitForStageStart` (gate enabled, `blockAdmission: false`) | `R >= A` | `R + timeout` (refreshed on observed transitions into `WaitForStageStart`) | `WaitForStart` | — |
+| `WaitForDependency` or `WaitForStageStart` (gate enabled, `blockAdmission: false`) | `R < A` (stale) | `A + timeout` | `WaitForStart` | — |
+| `WaitForDependency` or `WaitForStageStart` (`blockAdmission: true` or gate disabled) | Any | `A + timeout` | `WaitForStart` | Yes |
+| `WaitForRecovery` (`recoveryTimeout > 0`, or omitted and defaulted to `timeout`) | Any | `R + recoveryTimeout` | `WaitForRecovery` | Yes |
+| `WaitForRecovery` (`recoveryTimeout: 0s`) | Any | None | — | Yes |
 
 - **Metrics:** `WaitForStageStart` evictions reuse `EvictionUnderlyingCause = WaitForStart` to
   avoid growing metric label cardinality. `admitted_until_ready_wait_time_seconds` continues to
   measure total `Admitted -> PodsReady=True` duration.
-- **Interaction with `unscheduledTimeout` ([KEP-13502](../13502-unscheduled-pods-timeout/README.md)):**
-  Staged `JobSet` and `TrainJob` workloads (`PodsReadyWaitForInitialStage`) skip
-  `WaitForScheduling` across all stages because uncreated downstream PodSets would otherwise look
-  unscheduled and trigger false evictions during Stage 1 startup. Workloads without `dependsOn`
-  (`PodsReadyNotReady`) keep `WaitForScheduling`; per-stage `unscheduledTimeout` is deferred to
-  Beta.
 
-### Compatibility and edge cases
+### Interactions with other features
 
-- **Eviction and re-admission:** Unadmitted Workloads reset `PodsReady` to `False` /
-  `WaitForStart`. If a Workload is re-admitted before a prior admission's `WaitForDependency` or
-  `WaitForStageStart` is cleared, the `R >= A` freshness guard falls back to `A + timeout` until
-  the job controller stamps a fresh timestamp for the new admission.
-- **Concurrent Admission:** Only the Parent Workload evaluates `PodsReady` and timeouts. Because
-  `blockAdmission: true` continues checking only `PodsReady=True` in Alpha, Variant sync requires
-  no change (if opt-in `blockAdmission` unblocking is added at Beta, Variant sync will also need
-  to propagate `lastTransitionTime` when `Status` stays `False`).
+- **`DisableWaitForPodsReady`:** `WaitForPodsReadyStagedStartup` is incompatible with
+  `DisableWaitForPodsReady` and rejected together by configuration validation.
+- **`unscheduledTimeout` ([KEP-13502](../13502-unscheduled-pods-timeout/README.md)):** When staged
+  startup is active (`blockAdmission: false`), staged `JobSet` and `TrainJob` workloads
+  (`PodsReadyWaitForInitialStage`) skip `WaitForScheduling` across all stages because uncreated
+  downstream PodSets would otherwise look unscheduled and trigger false evictions during Stage 1
+  startup. Workloads without `dependsOn` (`PodsReadyNotReady`) keep `WaitForScheduling`; per-stage
+  `unscheduledTimeout` is left to follow-up work.
+- **Concurrent Admission ([KEP-8691](../8691-concurrent-admission/README.md)):** Only the Parent
+  Workload evaluates `PodsReady` and timeouts. Because `blockAdmission: true` keeps standard
+  `PodsReady=True` / `A + timeout` behavior, Variant sync requires no change.
 - **Elastic Jobs via WorkloadSlices:** Readiness updates target the latest admitted slice,
   consistent with existing `WaitForPodsReady` handling.
-- **Version skew and gate toggle:** No CRD fields are added. When `WaitForPodsReadyStagedStartup`
-  is disabled, any existing `WaitForDependency` or `WaitForStageStart` condition falls back to
-  standard `WaitForStart` semantics (`A + timeout`).
+- **MultiKueue (out of scope):** MultiKueue copies `JobSet` / `TrainJob` `.status` from the worker
+  cluster to the management cluster and does not synchronize `Workload` `PodsReady` conditions or
+  stage timestamps. When `WaitForPodsReadyStagedStartup` is enabled on the worker only, a
+  management cluster with `waitForPodsReady` enabled still enforces `A + timeout` and evicts the
+  Workload (propagating eviction to the worker). Even when enabled on both clusters, the manager
+  evaluates staged readiness independently from synced `.status` snapshots (requiring matching
+  `TrainingRuntime` objects for `TrainJob` and risking missed intermediate stages during status
+  sync). Full MultiKueue support is left to follow-up work.
+- **Eviction, re-admission, and config rollback:** Unadmitted Workloads reset `PodsReady` to
+  `False` / `WaitForStart`. If a Workload is re-admitted before a prior admission's
+  `WaitForDependency` or `WaitForStageStart` is cleared, the `R >= A` freshness guard falls back to
+  `A + timeout` until the job controller stamps a fresh timestamp for the new admission. No CRD
+  fields are added; disabling `WaitForPodsReadyStagedStartup` or enabling `blockAdmission: true`
+  falls back to `A + timeout` (see [Risks and Mitigations](#risks-and-mitigations) for rollback
+  eviction impact).
 
 ### Test Plan
 
@@ -345,7 +444,10 @@ to implement this enhancement.
 
 #### Prerequisite testing updates
 
-None.
+- Export `KUBEFLOW_TRAINER_VERSION` for the `test-e2e-sequential-extended` targets in
+  `hack/make/test.mk` and wait for Kubeflow Trainer availability in
+  `test/e2e/sequential/extended/suite_test.go` so `TrainJob` staged startup e2e tests can run
+  alongside `JobSet` in the sequential extended suite.
 
 #### Unit tests
 
@@ -353,13 +455,15 @@ None.
   multi-dependency fan-in, `replicas: 0` intermediate stages (blocked vs. unblocked), suspended
   stages, failed stages, and non-`dependsOn` workloads.
 - **Staged lifecycle transitions:** Fake-clock timelines for `DependsOn: Complete` (including
-  active-stage pod loss and recovery before full startup), `DependsOn: Ready`, re-admission
-  refreshing stale prior-admission timestamps even with unchanged reason, `WaitForScheduling`
-  suppression for `dependsOn` workloads only, and gate-disabled fallback.
-- **Timestamp refresh persistence:** Verify `PodsReady.lastTransitionTime` refreshes while `Status`
-  remains `False` under both Server-Side Apply and merge-patch status updates.
-- **Timeout enforcement:** Verify `WaitForDependency` pauses timeout, `WaitForStageStart` counts
-  `R + timeout`, and stale (`R < A`) or gate-disabled states fall back to `A + timeout`.
+  Stage 1 pod loss during `WaitForDependency` promoting `WaitForInitialStage -> WaitForStageStart`
+  with a fresh `lastTransitionTime`, `NotReady` during `WaitForDependency` promoting to
+  `WaitForStageStart` while non-staged `NotReady` keeps `WaitForStart`, and repeated restarts while
+  in `WaitForStageStart` keeping the existing deadline), `DependsOn: Ready`, re-admission refreshing
+  stale prior-admission timestamps even with unchanged reason, `WaitForScheduling` suppression for
+  `dependsOn` workloads only, and `blockAdmission: true` / gate-disabled fallback to `WaitForStart`.
+- **Timeout enforcement:** Verify `WaitForDependency` pauses timeout and `WaitForStageStart` counts
+  `R + timeout` when `blockAdmission: false`, while stale (`R < A`), `blockAdmission: true`, or
+  gate-disabled states fall back to `A + timeout`.
 - **Configuration validation:** Reject enabling `WaitForPodsReadyStagedStartup` with
   `DisableWaitForPodsReady`.
 
@@ -371,17 +475,25 @@ In `test/integration/singlecluster/controller/jobs/jobset` and `trainjob`:
   `recoveryTimeout < timeout`: Stage 1 runs past `timeout` under `WaitForDependency`; Stage 2 gets
   full `timeout` under `WaitForStageStart` and evicts with `PodsReadyTimeout` if unready past its
   stage deadline.
-- `blockAdmission: true` keeps subsequent admissions blocked until all stages reach
-  `PodsReady=True`.
+- **Timestamp refresh persistence:** Verify `PodsReady.lastTransitionTime` refreshes while `Status`
+  remains `False` under both Server-Side Apply and merge-patch status updates against the API
+  server (`envtest`).
+- **`blockAdmission: true` protection:** Verify staged Workloads remain bounded by `A + timeout`
+  (staying in `WaitForStart` and evicting after `timeout` instead of blocking other admissions
+  indefinitely).
 - Eviction and re-admission do not reuse stale stage timestamps.
 
 #### e2e tests
 
-In `test/e2e/sequential/baseline/waitforpodsready_test.go`:
+In `test/e2e/sequential/extended` (with the alpha `WaitForPodsReadyStagedStartup` feature gate
+enabled in that suite's Kueue configuration):
 
 - Two-stage `JobSet` (`DependsOn` + `initialDelaySeconds` startup probe on Stage 2) with
   `recoveryTimeout < Stage 2 startup < timeout`: verify `WaitForStart -> WaitForDependency ->
   WaitForStageStart -> Started` without premature `PodsReady=True` or `recoveryTimeout` eviction.
+- Two-stage `TrainJob` (`initializer -> node`) with `recoveryTimeout < node startup < timeout`:
+  verify the same staged `PodsReady` progression through `WaitForDependency`, `WaitForStageStart`,
+  and `Started`.
 
 ### Graduation Criteria
 
@@ -389,15 +501,14 @@ In `test/e2e/sequential/baseline/waitforpodsready_test.go`:
 
 - Feature gate `WaitForPodsReadyStagedStartup` added (default `false`).
 - Staged `PodsReady` support implemented for `JobSet` and `TrainJob` `dependsOn` (`Ready` and
-  `Complete`).
+  `Complete`) when `blockAdmission: false`.
 - Unit, integration, and e2e tests passing.
+- User documentation and examples published for staged `JobSet` and `TrainJob` workloads.
 
 #### Beta
 
 - `WaitForPodsReadyStagedStartup` enabled by default.
-- Evaluate opt-in `blockAdmission` unblocking during `WaitForDependency`, per-stage
-  `unscheduledTimeout` ([KEP-13502](../13502-unscheduled-pods-timeout/README.md)), MultiKueue
-  support, and a `WorkloadStatus` stage counter for 3+ stage `DependsOn: Ready` chains.
+- All reported bugs fixed.
 
 #### Stable
 
@@ -419,8 +530,6 @@ In `test/e2e/sequential/baseline/waitforpodsready_test.go`:
   external consumers inspecting `Workload` conditions.
 - `admitted_until_ready_wait_time_seconds` includes prerequisite stage execution time for
   `DependsOn: Complete` workloads.
-- Under `blockAdmission: true` (non-default), other admissions remain blocked while prerequisite
-  stages run until opt-in unblocking is evaluated at Beta.
 
 ## Alternatives
 
@@ -434,13 +543,18 @@ Implemented in [#7889](https://github.com/kubernetes-sigs/kueue/pull/7889) and r
 2. Stage 1 readiness releases `blockAdmission` before Stage 2 Pods are created.
 3. A fast Stage 1 completion may never be observed as `PodsReady=True`.
 
-### Release `blockAdmission` during `WaitForDependency` in Alpha
+### Pause or release `blockAdmission: true` during `WaitForDependency`
 
-Deferred to Beta (as an opt-in option) because `blockAdmission: true` exists to prevent concurrent
-pod scheduling when physical capacity lags behind quota. Releasing it while Stage 1 runs lets a
-second Workload compete for nodes when Stage 2 starts, risking partial scheduling and
-`PodsReadyTimeout` on both Workloads. Keeping `blockAdmission: true` strict in Alpha avoids
-weakening its contract by default.
+Both options were deferred to follow-up work:
+
+- Pausing the timer while `blockAdmission: true` lets a single unprivileged user block admission
+  across all ClusterQueues indefinitely without an admin-controlled upper bound.
+- Releasing `blockAdmission: true` during `WaitForDependency` weakens its anti-deadlock guarantee
+  when physical capacity lags behind quota, letting a second Workload compete for nodes when
+  Stage 2 starts and causing both Workloads to time out.
+
+Keeping `blockAdmission: true` bounded by `A + timeout` protects cluster admins without adding new
+configuration fields or rejecting `blockAdmission: true` configs on upgrade.
 
 ### Add an optional `JobWithStagedPodsReady` interface
 
@@ -455,9 +569,10 @@ Discarded because `lastTransitionTime` does not update while `Status` stays `Fal
 cannot extend startup time. Distinct reasons are needed to pause the timer (`WaitForDependency`)
 and to anchor downstream startup to `R` (`WaitForStageStart`).
 
-### Add a stage counter to `WorkloadStatus` in Alpha
+### Add a stage counter to `WorkloadStatus`
 
-Deferred to Beta to avoid CRD schema changes in Alpha: reason transitions already give fresh
-budgets to all 2-stage pipelines (`JobSet` and `TrainJob`) and multi-stage `DependsOn: Complete`
-pipelines. A `WorkloadStatus` counter can be added at Beta if 3+ stage `DependsOn: Ready` chains
+Deferred to follow-up work to avoid CRD schema changes in this KEP: reason transitions already give
+fresh budgets to all 2-stage pipelines (`JobSet` and `TrainJob`) and multi-stage `DependsOn:
+Complete` pipelines where `WaitForDependency` is observed between stages. A `WorkloadStatus`
+counter can be added later if 3+ stage `DependsOn: Ready` chains or fast middle `Complete` stages
 need independent per-stage budgets.

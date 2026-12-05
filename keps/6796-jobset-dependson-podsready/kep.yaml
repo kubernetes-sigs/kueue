@@ -16,7 +16,9 @@ approvers:
 see-also:
   - "/keps/349-all-or-nothing"
   - "/keps/1282-pods-ready-requeue-strategy"
+  - "/keps/3125-maximum-execution-time"
   - "/keps/4803-workload-level-wait-for-pods-ready"
+  - "/keps/8691-concurrent-admission"
   - "/keps/13502-unscheduled-pods-timeout"
 
 stage: alpha
