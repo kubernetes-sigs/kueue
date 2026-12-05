@@ -45,7 +45,8 @@ func (l *PreemptionLimiter) NewBudget() *PreemptionLimitBudget {
 // consumes, and returns those limits.
 //
 // If any limit has no budget left, it takes nothing and returns false along
-// with the strictest BlockingPreemptionLimit across the exhausted limits on target.
+// with the strictest BlockingPreemptionLimit across the exhausted limits on
+// target (breaking ties by lexicographically smaller limit name).
 func (b *PreemptionLimitBudget) TryConsume(
 	preemptor, target *workload.Info,
 	preemptorCQ, targetCQ *schdcache.ClusterQueueSnapshot,
@@ -59,22 +60,11 @@ func (b *PreemptionLimitBudget) TryConsume(
 		if b.remaining(limit, consumed.AggregationKey) > 0 {
 			continue
 		}
-		slotTime := b.limiter.snapshot.nextTimeSlot(limit, consumed.AggregationKey)
-		if slotTime == nil {
-			blockingLimit = &policy.BlockingPreemptionLimit{
-				Limit:       limit,
-				Aggregation: b.limiter.snapshot.aggregation(limit),
-			}
-			b.logSkipped(target, blockingLimit, consumed.AggregationKey)
-			return nil, blockingLimit, false
-		}
-		if blockingLimit == nil || slotTime.After(*blockingLimit.RetryAt) {
-			blockingLimit = &policy.BlockingPreemptionLimit{
-				Limit:       limit,
-				Aggregation: b.limiter.snapshot.aggregation(limit),
-				RetryAt:     slotTime,
-			}
-		}
+		blockingLimit = blockingLimit.Stricter(&policy.BlockingPreemptionLimit{
+			Limit:       limit,
+			Aggregation: b.limiter.snapshot.aggregation(limit),
+			RetryAt:     b.limiter.snapshot.nextTimeSlot(limit, consumed.AggregationKey),
+		})
 	}
 	if blockingLimit != nil {
 		b.logSkipped(target, blockingLimit, consumedLimits[blockingLimit.Limit].AggregationKey)

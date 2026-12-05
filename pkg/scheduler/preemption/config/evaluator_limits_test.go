@@ -442,6 +442,96 @@ func TestPreemptionEvaluatorPreemptionLimitsRetryAt(t *testing.T) {
 				Aggregation: kueuealpha.ByPreempteeCQLimitAggregation,
 			},
 		},
+		"candidate blocked by multiple limits with equal RetryAt records lexicographically first BlockingLimit": {
+			config: multiTriggerConfig,
+			preemptionLimits: []kueuealpha.PreemptionLimit{
+				*utiltestingalpha.MakePreemptionLimit("limit-b", kueuealpha.GlobalLimitAggregation).Limit(1).WindowSeconds(windowSeconds).Obj(),
+				*utiltestingalpha.MakePreemptionLimit("limit-a", kueuealpha.GlobalLimitAggregation).Limit(1).WindowSeconds(windowSeconds).Obj(),
+			},
+			recordedEvents: []recordedEvent{
+				{
+					ts:       now.Add(-20 * time.Second),
+					consumed: policy.ConsumedLimits{"limit-b": policy.NewConsumedLimit(&kueuealpha.PreemptionLimit{}, policy.GlobalAggregationKey)},
+				},
+				{
+					ts:       now.Add(-20 * time.Second),
+					consumed: policy.ConsumedLimits{"limit-a": policy.NewConsumedLimit(&kueuealpha.PreemptionLimit{}, policy.GlobalAggregationKey)},
+				},
+			},
+			admitted: []kueue.Workload{
+				*unitWl.Clone().Name("b1").SimpleReserveQuota("b", "default", now).Obj(),
+			},
+			wantRetryAt: new(now.Add(40 * time.Second)),
+			wantBlocking: &policy.BlockingPreemptionLimit{
+				Limit:       "limit-a",
+				Aggregation: kueuealpha.GlobalLimitAggregation,
+				RetryAt:     new(now.Add(40 * time.Second)),
+			},
+		},
+		"candidate blocked by multiple non-expiring limits records lexicographically first BlockingLimit": {
+			config: multiTriggerConfig,
+			preemptionLimits: []kueuealpha.PreemptionLimit{
+				*utiltestingalpha.MakePreemptionLimit("limit-b", kueuealpha.GlobalLimitAggregation).Limit(0).WindowSeconds(windowSeconds).Obj(),
+				*utiltestingalpha.MakePreemptionLimit("limit-a", kueuealpha.GlobalLimitAggregation).Limit(0).WindowSeconds(windowSeconds).Obj(),
+			},
+			admitted: []kueue.Workload{
+				*unitWl.Clone().Name("b1").SimpleReserveQuota("b", "default", now).Obj(),
+			},
+			wantBlocking: &policy.BlockingPreemptionLimit{
+				Limit:       "limit-a",
+				Aggregation: kueuealpha.GlobalLimitAggregation,
+			},
+		},
+		"candidates blocked by limits with equal RetryAt record lexicographically first BlockingLimit": {
+			config: multiTriggerConfig,
+			preemptionLimits: []kueuealpha.PreemptionLimit{
+				*utiltestingalpha.MakePreemptionLimit("limit-b", kueuealpha.ByPreempteeCQLimitAggregation).
+					Limit(1).WindowSeconds(windowSeconds).
+					PreempteeClusterQueueSelector(&metav1.LabelSelector{MatchLabels: map[string]string{"cq": "a"}}).Obj(),
+				*utiltestingalpha.MakePreemptionLimit("limit-a", kueuealpha.ByPreempteeCQLimitAggregation).
+					Limit(1).WindowSeconds(windowSeconds).
+					PreempteeClusterQueueSelector(&metav1.LabelSelector{MatchLabels: map[string]string{"cq": "b"}}).Obj(),
+			},
+			recordedEvents: []recordedEvent{
+				{
+					ts:       now.Add(-20 * time.Second),
+					consumed: policy.ConsumedLimits{"limit-b": policy.NewConsumedLimit(&kueuealpha.PreemptionLimit{}, "a")},
+				},
+				{
+					ts:       now.Add(-20 * time.Second),
+					consumed: policy.ConsumedLimits{"limit-a": policy.NewConsumedLimit(&kueuealpha.PreemptionLimit{}, "b")},
+				},
+			},
+			admitted: []kueue.Workload{
+				*unitWl.Clone().Name("a1").SimpleReserveQuota("a", "default", now).Obj(),
+				*unitWl.Clone().Name("b1").SimpleReserveQuota("b", "default", now).Obj(),
+			},
+			wantRetryAt: new(now.Add(40 * time.Second)),
+			wantBlocking: &policy.BlockingPreemptionLimit{
+				Limit:       "limit-a",
+				Aggregation: kueuealpha.ByPreempteeCQLimitAggregation,
+				RetryAt:     new(now.Add(40 * time.Second)),
+			},
+		},
+		"candidates blocked by non-expiring limits record lexicographically first BlockingLimit": {
+			config: multiTriggerConfig,
+			preemptionLimits: []kueuealpha.PreemptionLimit{
+				*utiltestingalpha.MakePreemptionLimit("limit-b", kueuealpha.ByPreempteeCQLimitAggregation).
+					Limit(0).WindowSeconds(windowSeconds).
+					PreempteeClusterQueueSelector(&metav1.LabelSelector{MatchLabels: map[string]string{"cq": "a"}}).Obj(),
+				*utiltestingalpha.MakePreemptionLimit("limit-a", kueuealpha.ByPreempteeCQLimitAggregation).
+					Limit(0).WindowSeconds(windowSeconds).
+					PreempteeClusterQueueSelector(&metav1.LabelSelector{MatchLabels: map[string]string{"cq": "b"}}).Obj(),
+			},
+			admitted: []kueue.Workload{
+				*unitWl.Clone().Name("a1").SimpleReserveQuota("a", "default", now).Obj(),
+				*unitWl.Clone().Name("b1").SimpleReserveQuota("b", "default", now).Obj(),
+			},
+			wantBlocking: &policy.BlockingPreemptionLimit{
+				Limit:       "limit-a",
+				Aggregation: kueuealpha.ByPreempteeCQLimitAggregation,
+			},
+		},
 		"RetryAt from earlier FindCandidates call is preserved when subsequent call hits no limits": {
 			config:           multiTriggerConfig,
 			preemptionLimits: []kueuealpha.PreemptionLimit{*perPreempteeCQLimit},
