@@ -10532,7 +10532,7 @@ func TestReconciler(t *testing.T) {
 			},
 			workloadCmpOpts: defaultWorkloadCmpOpts,
 		},
-		"when workload is deactivated by kueue and its owner has a finished workload; objectRetentionPolicies.workloads.afterDeactivatedByKueue=0; should delete the owner": {
+		"when workload is deactivated by kueue and its owner has a finished workload; objectRetentionPolicies.workloads.afterDeactivatedByKueue=0; should not delete the owner": {
 			reconcileKey: &types.NamespacedName{Namespace: "group/ns", Name: "test-group"},
 			initObjects:  []client.Object{emptyGroupOwner.DeepCopy()},
 			reconcilerOptions: []jobframework.Option{
@@ -10560,6 +10560,7 @@ func TestReconciler(t *testing.T) {
 				*basePodWrapper.
 					Clone().
 					ManagedByKueueLabel().
+					KueueFinalizer().
 					KueueSchedulingGate().
 					GroupNameLabel("test-group").
 					GroupTotalCount("1").
@@ -10637,15 +10638,6 @@ func TestReconciler(t *testing.T) {
 						LastTransitionTime: metav1.NewTime(now),
 					}).
 					Obj(),
-			},
-			wantDeletedInitObjects: []client.ObjectKey{{Namespace: "ns", Name: "sts"}},
-			wantEvents: []utiltesting.EventRecord{
-				{
-					Key:       types.NamespacedName{Name: "sts", Namespace: "ns"},
-					EventType: "Normal",
-					Reason:    "Deleted",
-					Message:   "Deleted job: deactivation retention period expired",
-				},
 			},
 			workloadCmpOpts: defaultWorkloadCmpOpts,
 		},
