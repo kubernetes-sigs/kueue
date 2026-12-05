@@ -83,16 +83,18 @@ func TestPreemptionLimitTrackerSnapshot(t *testing.T) {
 	cutoff1m := now.Add(-60 * time.Second)
 	perCQLimit1m := utiltestingalpha.MakePreemptionLimit("per-cq", kueuealpha.ByPreemptorCQLimitAggregation).
 		Generation(1).WindowSeconds(60).Obj()
+	perCQLimit1mOf2 := utiltestingalpha.MakePreemptionLimit("per-cq", kueuealpha.ByPreemptorCQLimitAggregation).
+		Generation(1).Limit(2).WindowSeconds(60).Obj()
 	globalLimit1h := utiltestingalpha.MakePreemptionLimit("global", kueuealpha.GlobalLimitAggregation).
 		Generation(1).WindowSeconds(3600).Obj()
 
-	type earliestEvents = map[policy.PreemptionLimitReference]map[policy.PreemptionLimitAggregationKey]time.Time
+	type slotEvents = map[policy.PreemptionLimitReference]map[policy.PreemptionLimitAggregationKey]time.Time
 
 	cases := map[string]struct {
-		initial           limitEvents
-		wantLimits        []*kueuealpha.PreemptionLimit
-		wantRecorded      preemptionCounts
-		wantEarliestEvent earliestEvents
+		initial       limitEvents
+		wantLimits    []*kueuealpha.PreemptionLimit
+		wantRecorded  preemptionCounts
+		wantSlotEvent slotEvents
 	}{
 		"empty tracker gives an empty snapshot": {},
 		"events before the window are not counted": {
@@ -101,9 +103,9 @@ func TestPreemptionLimitTrackerSnapshot(t *testing.T) {
 					"cq-a": {cutoff1m.Add(-time.Hour), cutoff1m.Add(-time.Nanosecond), cutoff1m.Add(time.Nanosecond), now},
 				},
 			},
-			wantLimits:        []*kueuealpha.PreemptionLimit{perCQLimit1m},
-			wantRecorded:      preemptionCounts{"per-cq": {"cq-a": 2}},
-			wantEarliestEvent: earliestEvents{"per-cq": {"cq-a": cutoff1m.Add(time.Nanosecond)}},
+			wantLimits:    []*kueuealpha.PreemptionLimit{perCQLimit1m},
+			wantRecorded:  preemptionCounts{"per-cq": {"cq-a": 2}},
+			wantSlotEvent: slotEvents{"per-cq": {"cq-a": cutoff1m.Add(time.Nanosecond)}},
 		},
 		"event at the start of the window is not counted": {
 			initial: limitEvents{
@@ -115,9 +117,9 @@ func TestPreemptionLimitTrackerSnapshot(t *testing.T) {
 			initial: limitEvents{
 				perCQLimit1m: {"cq-a": {now}},
 			},
-			wantLimits:        []*kueuealpha.PreemptionLimit{perCQLimit1m},
-			wantRecorded:      preemptionCounts{"per-cq": {"cq-a": 1}},
-			wantEarliestEvent: earliestEvents{"per-cq": {"cq-a": now}},
+			wantLimits:    []*kueuealpha.PreemptionLimit{perCQLimit1m},
+			wantRecorded:  preemptionCounts{"per-cq": {"cq-a": 1}},
+			wantSlotEvent: slotEvents{"per-cq": {"cq-a": now}},
 		},
 		"every aggregation key of a limit is counted": {
 			initial: limitEvents{
@@ -126,18 +128,34 @@ func TestPreemptionLimitTrackerSnapshot(t *testing.T) {
 					"cq-b": {now.Add(-10 * time.Second), now},
 				},
 			},
-			wantLimits:        []*kueuealpha.PreemptionLimit{perCQLimit1m},
-			wantRecorded:      preemptionCounts{"per-cq": {"cq-a": 1, "cq-b": 2}},
-			wantEarliestEvent: earliestEvents{"per-cq": {"cq-a": now, "cq-b": now.Add(-10 * time.Second)}},
+			wantLimits:    []*kueuealpha.PreemptionLimit{perCQLimit1m},
+			wantRecorded:  preemptionCounts{"per-cq": {"cq-a": 1, "cq-b": 2}},
+			wantSlotEvent: slotEvents{"per-cq": {"cq-a": now, "cq-b": now.Add(-10 * time.Second)}},
+		},
+		"slot event is the limit-th newest event when more are recorded than the limit": {
+			initial: limitEvents{
+				perCQLimit1mOf2: {"cq-a": {now.Add(-50 * time.Second), now.Add(-40 * time.Second), now.Add(-30 * time.Second), now.Add(-20 * time.Second)}},
+			},
+			wantLimits:    []*kueuealpha.PreemptionLimit{perCQLimit1mOf2},
+			wantRecorded:  preemptionCounts{"per-cq": {"cq-a": 4}},
+			wantSlotEvent: slotEvents{"per-cq": {"cq-a": now.Add(-30 * time.Second)}},
+		},
+		"slot event is the earliest event when fewer are recorded than the limit": {
+			initial: limitEvents{
+				perCQLimit1mOf2: {"cq-a": {now.Add(-50 * time.Second)}},
+			},
+			wantLimits:    []*kueuealpha.PreemptionLimit{perCQLimit1mOf2},
+			wantRecorded:  preemptionCounts{"per-cq": {"cq-a": 1}},
+			wantSlotEvent: slotEvents{"per-cq": {"cq-a": now.Add(-50 * time.Second)}},
 		},
 		"each limit counts within its own window": {
 			initial: limitEvents{
 				perCQLimit1m:  {"cq-a": {now.Add(-30 * time.Minute)}},
 				globalLimit1h: {policy.GlobalAggregationKey: {now.Add(-2 * time.Hour), now.Add(-30 * time.Minute)}},
 			},
-			wantLimits:        []*kueuealpha.PreemptionLimit{globalLimit1h, perCQLimit1m},
-			wantRecorded:      preemptionCounts{"global": {policy.GlobalAggregationKey: 1}},
-			wantEarliestEvent: earliestEvents{"global": {policy.GlobalAggregationKey: now.Add(-30 * time.Minute)}},
+			wantLimits:    []*kueuealpha.PreemptionLimit{globalLimit1h, perCQLimit1m},
+			wantRecorded:  preemptionCounts{"global": {policy.GlobalAggregationKey: 1}},
+			wantSlotEvent: slotEvents{"global": {policy.GlobalAggregationKey: now.Add(-30 * time.Minute)}},
 		},
 	}
 	for name, tc := range cases {
@@ -151,8 +169,8 @@ func TestPreemptionLimitTrackerSnapshot(t *testing.T) {
 				if recorded := tc.wantRecorded[ref]; recorded != nil {
 					ls.recorded = recorded
 				}
-				if earliest := tc.wantEarliestEvent[ref]; earliest != nil {
-					ls.earliestEvent = earliest
+				if slotEvent := tc.wantSlotEvent[ref]; slotEvent != nil {
+					ls.slotEvent = slotEvent
 				}
 				wantLimits[ref] = ls
 			}
@@ -161,6 +179,33 @@ func TestPreemptionLimitTrackerSnapshot(t *testing.T) {
 				t.Errorf("Unexpected snapshot (-want,+got):\n%s", diff)
 			}
 		})
+	}
+}
+
+func TestPreemptionLimitTrackerNextTimeSlotAfterLimitLowered(t *testing.T) {
+	now := time.Date(2026, time.January, 1, 0, 0, 0, 0, time.UTC)
+	limit := utiltestingalpha.MakePreemptionLimit("global", kueuealpha.GlobalLimitAggregation).
+		Generation(1).Limit(3).WindowSeconds(60).Obj()
+	tracker := NewPreemptionLimitTracker()
+	tracker.Sync(limit)
+	consumed := policy.ConsumedLimits{"global": policy.NewConsumedLimit(limit, policy.GlobalAggregationKey)}
+	for _, ts := range []time.Time{now.Add(-40 * time.Second), now.Add(-30 * time.Second), now.Add(-10 * time.Second)} {
+		tracker.Record(ts, consumed)
+	}
+	lowered := limit.DeepCopy()
+	lowered.Generation = 2
+	lowered.Spec.Limit = 1
+	tracker.Sync(lowered)
+
+	slot := tracker.Snapshot(now).nextTimeSlot("global", policy.GlobalAggregationKey)
+	if diff := cmp.Diff(new(now.Add(50*time.Second)), slot); diff != "" {
+		t.Fatalf("nextTimeSlot() (-want,+got):\n%s", diff)
+	}
+	if got := tracker.Snapshot(slot.Add(-time.Nanosecond)).allowance("global", policy.GlobalAggregationKey); got != 0 {
+		t.Errorf("allowance just before the slot = %d, want 0", got)
+	}
+	if got := tracker.Snapshot(*slot).allowance("global", policy.GlobalAggregationKey); got != 1 {
+		t.Errorf("allowance at the slot = %d, want 1", got)
 	}
 }
 
