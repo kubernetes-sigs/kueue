@@ -580,6 +580,12 @@ func MakeResourceClaimTemplate(name, namespace string) *ResourceClaimTemplateWra
 	}
 }
 
+// UID sets the UID of the ResourceClaimTemplate.
+func (r *ResourceClaimTemplateWrapper) UID(uid types.UID) *ResourceClaimTemplateWrapper {
+	r.ObjectMeta.UID = uid
+	return r
+}
+
 // DeviceRequest adds a basic device request with the specified name and device class
 func (r *ResourceClaimTemplateWrapper) DeviceRequest(requestName, deviceClassName string, count int64) *ResourceClaimTemplateWrapper {
 	builder := NewResourceClaimSpecBuilder()
