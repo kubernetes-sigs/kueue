@@ -697,6 +697,28 @@ func (s *Snapshot) SimulatePodRemoval(ctx context.Context, log logr.Logger, work
 	}
 }
 
+// SimulatePodRemovalByRef removes only the selected Pods from the scheduling simulator.
+func (s *Snapshot) SimulatePodRemovalByRef(ctx context.Context, log logr.Logger, pods []simulator.PodRef) func() {
+	if len(pods) == 0 || s.SchedulerSimulator == nil || !features.Enabled(features.SchedulerLibraryIntegration) {
+		return func() {}
+	}
+	revert, err := s.SchedulerSimulator.PreemptPods(ctx, pods)
+	if err != nil {
+		log.V(3).Info("Could not remove partially preempted Pods from the scheduling simulator", "error", err)
+		return func() {}
+	}
+	if revert == nil {
+		return func() {}
+	}
+	s.forgetSimulatedFeasibility()
+	return func() {
+		if err := revert(); err != nil {
+			log.V(3).Info("Could not restore partially preempted Pods in the scheduling simulator", "error", err)
+		}
+		s.forgetSimulatedFeasibility()
+	}
+}
+
 // SimulateRemovals projects the workloads and their Pods out of the snapshot and
 // returns the single undo. Freeing their quota is not enough: until the simulator
 // is told, it still reports their Pods and the nodes they occupy.
