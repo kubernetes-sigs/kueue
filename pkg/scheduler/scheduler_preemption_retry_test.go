@@ -187,21 +187,21 @@ func TestRequeueAndUpdateRetryAt(t *testing.T) {
 }
 
 func TestRequeueAfterRetryAtTiming(t *testing.T) {
-	features.SetFeatureGatesDuringTest(t, map[featuregate.Feature]bool{
-		features.UnadmittedWorkloadsObservability:            true,
-		features.ConfigurablePreemptions:                     true,
-		features.TopologyAwareScheduling:                     true,
-		features.TASRecomputeAssignmentWithinSchedulingCycle: true,
-	})
-
 	cases := map[string]struct {
+		featureGates    map[featuregate.Feature]bool
 		assignmentError bool
 		wantReason      string
 	}{
 		"TAS recompute across flavor switch requeues only after retryAt": {
-			wantReason: kueue.WorkloadQuotaReservedReasonWaitingForQuota,
+			featureGates: map[featuregate.Feature]bool{features.ConfigurablePreemptions: true},
+			wantReason:   kueue.WorkloadQuotaReservedReasonWaitingForQuota,
 		},
 		"AssignmentError (WAS deep integration) in BestEffortFIFO requeues only after retryAt": {
+			featureGates: map[featuregate.Feature]bool{
+				features.ConfigurablePreemptions:         true,
+				features.SchedulerLibraryIntegration:     true,
+				features.SchedulerLibraryDeepIntegration: true,
+			},
 			assignmentError: true,
 			wantReason:      kueue.WorkloadQuotaReservedReasonAssignmentError,
 		},
@@ -209,12 +209,7 @@ func TestRequeueAfterRetryAtTiming(t *testing.T) {
 
 	for name, tc := range cases {
 		t.Run(name, func(t *testing.T) {
-			if tc.assignmentError {
-				features.SetFeatureGatesDuringTest(t, map[featuregate.Feature]bool{
-					features.SchedulerLibraryIntegration:     true,
-					features.SchedulerLibraryDeepIntegration: true,
-				})
-			}
+			features.SetFeatureGatesDuringTest(t, tc.featureGates)
 			synctest.Test(t, func(t *testing.T) {
 				now := time.Now()
 				const minExecutionSeconds = 60
