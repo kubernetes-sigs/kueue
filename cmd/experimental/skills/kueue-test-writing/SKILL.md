@@ -27,10 +27,13 @@ point to the pages and skills that already cover them.
    casing of its `It` text. For a unit test, the neighbor is the existing table
    in the same package.
 3. **Check the diff for fixture builders.** List the functions and closures the
-   diff adds to test files:
+   diff adds to test files.
+   Stage new test files, or run `git add -N` on them, so the diff includes them.
+   Set `<base>` to the PR's target branch, such as `upstream/main`:
 
    ```shell
-   git diff <base> -- '*_test.go' | grep -nE '^\+(.*:= func\(|func [A-Za-z])' |
+   git diff --merge-base <base> -- '*_test.go' |
+     grep -nE '^\+(.*= func\(|func [A-Za-z(])' |
      grep -vE ':\+func (Test|Benchmark|Example|Fuzz)'
    ```
 
