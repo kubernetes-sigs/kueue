@@ -753,7 +753,13 @@ func (r *JobReconciler) reconcileReclaimablePods(ctx context.Context, job Generi
 	// which would block the eviction handling below, so skip it for an evicted workload.
 	evictedAndHoldingQuota := apimeta.IsStatusConditionTrue(wl.Status.Conditions, kueue.WorkloadEvicted) && workload.HasQuotaReservation(wl)
 	if implementsReclaimable && features.Enabled(features.ReclaimablePods) && !evictedAndHoldingQuota {
-		reclPods, err := jobRecl.ReclaimablePods(ctx, r.client)
+		var reclPods []kueue.ReclaimablePod
+		var err error
+		if jobReclWithWorkload, ok := job.(JobWithWorkloadReclaimablePods); ok {
+			reclPods, err = jobReclWithWorkload.ReclaimablePodsForWorkload(ctx, r.client, wl)
+		} else {
+			reclPods, err = jobRecl.ReclaimablePods(ctx, r.client)
+		}
 		if err != nil {
 			return true, ctrl.Result{}, fmt.Errorf("getting reclaimable pods: %w", err)
 		}

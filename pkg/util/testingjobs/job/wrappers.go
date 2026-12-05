@@ -335,6 +335,12 @@ func (j *JobWrapper) Succeeded(c int32) *JobWrapper {
 	return j
 }
 
+// CompletedIndexes sets the .status.completedIndexes.
+func (j *JobWrapper) CompletedIndexes(indexes string) *JobWrapper {
+	j.Status.CompletedIndexes = indexes
+	return j
+}
+
 // Ready sets the .status.ready
 func (j *JobWrapper) Ready(c int32) *JobWrapper {
 	j.Status.Ready = &c
