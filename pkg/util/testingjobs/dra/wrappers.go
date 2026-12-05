@@ -241,9 +241,14 @@ func (w *ResourceSliceWrapper) Device(name string) *ResourceSliceWrapper {
 }
 
 func (w *ResourceSliceWrapper) Attribute(name, value string) *ResourceSliceWrapper {
+	return w.DeviceAttribute(name, resourcev1.DeviceAttribute{StringValue: new(value)})
+}
+
+// DeviceAttribute sets an attribute of any type on the last device.
+func (w *ResourceSliceWrapper) DeviceAttribute(name string, attr resourcev1.DeviceAttribute) *ResourceSliceWrapper {
 	if len(w.Spec.Devices) > 0 {
 		last := &w.Spec.Devices[len(w.Spec.Devices)-1]
-		last.Attributes[resourcev1.QualifiedName(name)] = resourcev1.DeviceAttribute{StringValue: new(value)}
+		last.Attributes[resourcev1.QualifiedName(name)] = *attr.DeepCopy()
 	}
 	return w
 }
