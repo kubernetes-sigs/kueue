@@ -381,6 +381,7 @@ func Test_multiKueueAdapter_SyncJob(t *testing.T) {
 	}
 	startTime1 := time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)
 	startTime2 := time.Date(2026, 12, 1, 11, 0, 0, 0, time.UTC)
+	completionTime1 := time.Date(2026, 12, 1, 10, 30, 0, 0, time.UTC)
 	runningJobCondition := batchv1.JobCondition{
 		Type:   batchv1.JobSuccessCriteriaMet,
 		Status: corev1.ConditionFalse,
@@ -892,6 +893,74 @@ func Test_multiKueueAdapter_SyncJob(t *testing.T) {
 				localJob: newJob().
 					Suspend(false).
 					StartTime(startTime1).
+					Condition(batchv1.JobCondition{
+						Type:   batchv1.JobComplete,
+						Status: corev1.ConditionTrue,
+					}).
+					Obj(),
+			},
+		},
+		"ManagerStartTimeNil_WorkerFinishedWithStartTime": {
+			args: args{
+				// The manager Job is unsuspended but has no startTime: Kueue
+				// does not set it, so the first sync must take the worker's.
+				localClient: fake.NewClientBuilder().WithScheme(schema).WithObjects(newJob().
+					Suspend(false).
+					Obj()).Build(),
+				// Remote (worker) Job finished with a startTime.
+				remoteClient: fake.NewClientBuilder().WithScheme(schema).WithObjects(newJob().
+					Suspend(false).
+					StartTime(startTime1).
+					CompletionTime(completionTime1).
+					Condition(batchv1.JobCondition{
+						Type:   batchv1.JobComplete,
+						Status: corev1.ConditionTrue,
+					}).
+					Obj()).Build(),
+				key: client.ObjectKeyFromObject(newJob().Obj()),
+			},
+			want: want{
+				// A nil-to-set transition is allowed, and a finished Job needs
+				// a startTime (RejectFinishedJobWithoutStartTime).
+				localJob: newJob().
+					Suspend(false).
+					StartTime(startTime1).
+					CompletionTime(completionTime1).
+					Condition(batchv1.JobCondition{
+						Type:   batchv1.JobComplete,
+						Status: corev1.ConditionTrue,
+					}).
+					Obj(),
+			},
+		},
+		"WorkerCompletionTimeBeforeLocalStartTime": {
+			args: args{
+				// The manager remembers a startTime later than the worker's run.
+				localClient: fake.NewClientBuilder().WithScheme(schema).WithObjects(newJob().
+					Suspend(false).
+					StartTime(startTime2).
+					Active(1).
+					Obj()).Build(),
+				// The worker finished before the manager's startTime (clocks
+				// differ across clusters).
+				remoteClient: fake.NewClientBuilder().WithScheme(schema).WithObjects(newJob().
+					Suspend(false).
+					StartTime(startTime1).
+					CompletionTime(completionTime1).
+					Condition(batchv1.JobCondition{
+						Type:   batchv1.JobComplete,
+						Status: corev1.ConditionTrue,
+					}).
+					Obj()).Build(),
+				key: client.ObjectKeyFromObject(newJob().Obj()),
+			},
+			want: want{
+				// The worker's startTime is used so completionTime >= startTime;
+				// the API rejects completionTime before startTime.
+				localJob: newJob().
+					Suspend(false).
+					StartTime(startTime1).
+					CompletionTime(completionTime1).
 					Condition(batchv1.JobCondition{
 						Type:   batchv1.JobComplete,
 						Status: corev1.ConditionTrue,
