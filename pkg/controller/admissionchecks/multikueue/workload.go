@@ -1100,13 +1100,42 @@ func (w *wlReconciler) resetLocalStatus(ctx context.Context, group *wlGroup) err
 // added tolerations), and reports whether the remote Workload was updated
 // instead of needing recreation.
 func updateRemoteWorkload(ctx context.Context, remoteClient client.Client, local, remote *kueue.Workload) (bool, error) {
+	log := ctrl.LoggerFrom(ctx)
+	var specUpdated, scaleDownRejected bool
+
+	// Elastic scale-down is applied separately so that a worker rejecting the
+	// resize (for example when ElasticJobsViaWorkloadSlices is disabled) does
+	// not block independent in-place updates or other remotes.
+	if workloadslicing.IsElasticWorkload(local) && workloadslicing.ScaledDown(workload.ExtractPodSetCountsFromWorkload(remote), workload.ExtractPodSetCountsFromWorkload(local)) {
+		scaleDownTarget := remote.DeepCopy()
+		var remotePreemptionGates []kueue.PreemptionGate
+		if features.Enabled(features.MultiKueueOrchestratedPreemption) {
+			remotePreemptionGates = scaleDownTarget.Spec.PreemptionGates
+		}
+		local.Spec.DeepCopyInto(&scaleDownTarget.Spec)
+		if features.Enabled(features.MultiKueueOrchestratedPreemption) {
+			scaleDownTarget.Spec.PreemptionGates = remotePreemptionGates
+		}
+		if err := remoteClient.Update(ctx, scaleDownTarget); err != nil {
+			if apierrors.IsInvalid(err) || apierrors.IsForbidden(err) {
+				log.Error(err, "Worker rejected elastic scale-down of the remote Workload", "remoteWorkload", klog.KObj(remote))
+				scaleDownRejected = true
+			} else {
+				return false, err
+			}
+		} else {
+			*remote = *scaleDownTarget
+			specUpdated = true
+		}
+	}
+
 	updated := remote.DeepCopy()
-	specUpdated := applyInPlaceSpecUpdates(ctrl.LoggerFrom(ctx), local, updated)
-	if specUpdated {
+	if applyInPlaceSpecUpdates(log, local, updated, scaleDownRejected) {
 		if err := remoteClient.Update(ctx, updated); err != nil {
 			return false, err
 		}
 		*remote = *updated
+		specUpdated = true
 	}
 
 	// Added tolerations keep the remote admission valid, so the remote
@@ -1119,13 +1148,13 @@ func updateRemoteWorkload(ctx context.Context, remoteClient client.Client, local
 	if tolerationsAdded {
 		*remote = *updated
 	}
-	return specUpdated || tolerationsAdded, nil
+	return specUpdated || tolerationsAdded || scaleDownRejected, nil
 }
 
-// applyInPlaceSpecUpdates applies in-place spec changes from local to remote
-// (priority boost, elastic scale-down, and workload priority) and reports
-// whether remote needs to be updated.
-func applyInPlaceSpecUpdates(log klog.Logger, local, remote *kueue.Workload) bool {
+// applyInPlaceSpecUpdates applies independent in-place spec changes from local
+// to remote (priority boost and workload priority) and reports whether remote
+// needs to be updated.
+func applyInPlaceSpecUpdates(log klog.Logger, local, remote *kueue.Workload, allowBoostOnOutOfSync bool) bool {
 	var remotePreemptionGates []kueue.PreemptionGate
 	if features.Enabled(features.MultiKueueOrchestratedPreemption) {
 		remotePreemptionGates = remote.Spec.PreemptionGates
@@ -1136,15 +1165,10 @@ func applyInPlaceSpecUpdates(log klog.Logger, local, remote *kueue.Workload) boo
 
 	// The priority boost is updated in place. Set it first, so that the
 	// priority check below only detects other priority changes. Only mark
-	// remote for update when no other spec field is out of sync.
+	// remote for update when no other spec field is out of sync (or when an
+	// elastic scale-down was rejected and the remote Workload is kept).
 	remote.Spec.PriorityBoost = local.Spec.PriorityBoost
-	updated := boostOutOfSync && !specOutOfSync
-
-	// For elastic workloads detect a scale-down event and propagate changes to the remote.
-	if workloadslicing.IsElasticWorkload(local) && workloadslicing.ScaledDown(workload.ExtractPodSetCountsFromWorkload(remote), workload.ExtractPodSetCountsFromWorkload(local)) {
-		local.Spec.DeepCopyInto(&remote.Spec)
-		updated = true
-	}
+	updated := boostOutOfSync && (!specOutOfSync || allowBoostOnOutOfSync)
 
 	// Update the workload priority class and priority if needed.
 	if workload.PriorityChanged(log, local, remote) {
