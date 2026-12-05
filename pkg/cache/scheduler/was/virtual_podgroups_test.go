@@ -111,6 +111,7 @@ func testLeafName(wlName, groupID string) string {
 func TestBuildVirtualPodGroups(t *testing.T) {
 	cases := map[string]struct {
 		workload               *kueue.Workload
+		topologyLevels         [][]string
 		wantPodGroups          []*schedulingv1beta1.PodGroup
 		wantCompositePodGroups []*schedulingv1alpha3.CompositePodGroup
 		wantUnsupportable      *UnsupportableReason
@@ -160,6 +161,22 @@ func TestBuildVirtualPodGroups(t *testing.T) {
 						t.Errorf("expected leaf PG for replica %d to be %q, got %q", i, wantLeaf, got)
 					}
 				}
+			},
+		},
+		"required topology adds its ancestor constraints": {
+			workload: utiltesting.MakeWorkload("wl-ancestor", "default").
+				PodSets(
+					*utiltesting.MakePodSet("main", 3).
+						RequiredTopologyRequest("cloud.com/rack").
+						Obj(),
+				).Obj(),
+			topologyLevels: [][]string{{"cloud.com/datacenter", "cloud.com/block", "cloud.com/rack", "kubernetes.io/hostname"}},
+			wantPodGroups: []*schedulingv1beta1.PodGroup{
+				testPG("wl-ancestor", "p.main", "cloud.com/rack", 3, "a.podset.main.cloud.com.block"),
+			},
+			wantCompositePodGroups: []*schedulingv1alpha3.CompositePodGroup{
+				testCPG("wl-ancestor", "a.podset.main.cloud.com.block", "cloud.com/block", 1, "a.podset.main.cloud.com.datacenter"),
+				testCPG("wl-ancestor", "a.podset.main.cloud.com.datacenter", "cloud.com/datacenter", 1, ""),
 			},
 		},
 		"multi-level TAS slices": {
@@ -489,7 +506,7 @@ func TestBuildVirtualPodGroups(t *testing.T) {
 
 	for name, tc := range cases {
 		t.Run(name, func(t *testing.T) {
-			res, err := BuildVirtualPodGroups(tc.workload)
+			res, err := BuildVirtualPodGroups(tc.workload, tc.topologyLevels)
 
 			if tc.wantErr != nil {
 				if diff := cmp.Diff(tc.wantErr, err, cmpopts.EquateErrors()); diff != "" {

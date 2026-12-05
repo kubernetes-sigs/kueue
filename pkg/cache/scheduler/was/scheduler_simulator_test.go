@@ -2671,7 +2671,7 @@ func TestScheduleWorkload_SharedPodSetGroupPodGroup(t *testing.T) {
 		).
 		Obj()
 
-	vpgs, err := BuildVirtualPodGroups(wl)
+	vpgs, err := BuildVirtualPodGroups(wl, nil)
 	if err != nil {
 		t.Fatalf("BuildVirtualPodGroups failed: %v", err)
 	}
