@@ -129,20 +129,20 @@ func determineStatusUpdate(ctx context.Context, log logr.Logger, localJob, remot
 		// We expect no validation errors from further spec changes.
 		log.V(3).Info("Performing the sync as the local Job is unsuspended")
 		status := mergeJobStatus(&localJob.Status, &remoteJob.Status)
-		// The API server rejects any startTime change on an unsuspended Job
-		// (RejectStartTimeUpdateForUnsuspendedJob) but allows nil-to-set, and
-		// Kueue does not set the manager startTime itself. Keep the local value
-		// only when set; otherwise take the worker's so a finished Job still
-		// has a startTime (RejectFinishedJobWithoutStartTime). After a quick
-		// worker-side preempt + re-admit the worker has a new or cleared
-		// startTime; the manager value is informational, so the local one wins.
-		// If the worker's completionTime precedes the manager startTime (clock
-		// skew), use the worker's startTime (RejectCompletionTimeBeforeStartTime).
+		// API rules for an unsuspended managedBy Job:
+		// - startTime cannot change (RejectStartTimeUpdateForUnsuspendedJob),
+		//   so the manager's informational startTime is kept. A nil local
+		//   startTime still takes the worker's value: nil-to-set is allowed,
+		//   and a finished Job needs one (RejectFinishedJobWithoutStartTime).
+		// - completionTime must not precede startTime
+		//   (RejectCompletionTimeBeforeStartTime). Worker and manager clocks
+		//   can disagree, so an earlier worker completionTime is clamped up to
+		//   the manager startTime; the terminal condition is what matters.
 		// See https://github.com/kubernetes-sigs/kueue/issues/20446
 		if localStartTime := localJob.Status.StartTime; localStartTime != nil {
 			status.StartTime = localStartTime
 			if status.CompletionTime != nil && status.CompletionTime.Before(localStartTime) {
-				status.StartTime = remoteJob.Status.StartTime
+				status.CompletionTime = localStartTime.DeepCopy()
 			}
 		}
 		return status, false

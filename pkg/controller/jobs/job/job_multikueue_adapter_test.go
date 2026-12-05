@@ -955,12 +955,44 @@ func Test_multiKueueAdapter_SyncJob(t *testing.T) {
 				key: client.ObjectKeyFromObject(newJob().Obj()),
 			},
 			want: want{
-				// The worker's startTime is used so completionTime >= startTime;
-				// the API rejects completionTime before startTime.
+				// The manager startTime cannot change on an unsuspended Job, so
+				// it is kept and the earlier completionTime is clamped up to it
+				// (completionTime must not precede startTime).
+				localJob: newJob().
+					Suspend(false).
+					StartTime(startTime2).
+					CompletionTime(startTime2).
+					Condition(batchv1.JobCondition{
+						Type:   batchv1.JobComplete,
+						Status: corev1.ConditionTrue,
+					}).
+					Obj(),
+			},
+		},
+		"WorkerCompletionTimeEqualsLocalStartTime": {
+			args: args{
+				localClient: fake.NewClientBuilder().WithScheme(schema).WithObjects(newJob().
+					Suspend(false).
+					StartTime(startTime1).
+					Obj()).Build(),
+				// The worker completionTime equals the manager startTime: the
+				// boundary is legal, so nothing is clamped.
+				remoteClient: fake.NewClientBuilder().WithScheme(schema).WithObjects(newJob().
+					Suspend(false).
+					StartTime(startTime1).
+					CompletionTime(startTime1).
+					Condition(batchv1.JobCondition{
+						Type:   batchv1.JobComplete,
+						Status: corev1.ConditionTrue,
+					}).
+					Obj()).Build(),
+				key: client.ObjectKeyFromObject(newJob().Obj()),
+			},
+			want: want{
 				localJob: newJob().
 					Suspend(false).
 					StartTime(startTime1).
-					CompletionTime(completionTime1).
+					CompletionTime(startTime1).
 					Condition(batchv1.JobCondition{
 						Type:   batchv1.JobComplete,
 						Status: corev1.ConditionTrue,
