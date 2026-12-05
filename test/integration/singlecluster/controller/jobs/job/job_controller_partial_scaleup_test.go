@@ -290,6 +290,66 @@ var _ = ginkgo.Describe("Job with partial replica scale-up for elastic jobs", gi
 		behavioral.ExpectPodsReadyCondition(ctx, k8sClient, wlKey)
 	})
 
+	ginkgo.DescribeTable("Should delete the pending scale-up probe of a deactivated slice", func(strategy string) {
+		ginkgo.By("creating a Job at 5 replicas and scaling it to 10, which do not fit in the 7 CPUs")
+		testJob := testingjob.MakeJob("deactivated", ns.Name).
+			SetAnnotation(workloadslicing.EnabledAnnotationKey, workloadslicing.EnabledAnnotationValue).
+			SetAnnotation(constants.ElasticJobScaleUpStrategyAnnotationKey, strategy).
+			Indexed(true).
+			Queue(kueue.LocalQueueName(localQueue.Name)).
+			Request(corev1.ResourceCPU, "1").
+			Parallelism(5).
+			Completions(5).
+			Obj()
+		behavioral.MustCreate(ctx, k8sClient, testJob)
+		slice := &behavioral.ExpectWorkloadsInNamespace(ctx, k8sClient, ns.Name, 1)[0]
+		behavioral.ExpectPodSetAdmittedCount(ctx, k8sClient, slice, kueue.DefaultPodSetName, 5)
+		behavioral.ExpectJobUnsuspended(ctx, k8sClient, client.ObjectKeyFromObject(testJob))
+
+		scaleJob(testJob, 10)
+		if strategy == constants.ElasticJobScaleUpStrategyPartial {
+			// The partial strategy admits 7 of the 10 replicas in a new slice, and that slice gets the probe for the rest.
+			slice = behavioral.ExpectNewWorkloadSlice(ctx, k8sClient, slice)
+			behavioral.ExpectPodSetAdmittedCount(ctx, k8sClient, slice, kueue.DefaultPodSetName, 7)
+		}
+		probe := behavioral.ExpectNewWorkloadSlice(ctx, k8sClient, slice)
+		behavioral.ExpectWorkloadsToBePending(ctx, k8sClient, probe)
+
+		ginkgo.By("deactivating the admitted slice")
+		behavioral.DeactivateWorkload(ctx, k8sClient, client.ObjectKeyFromObject(slice))
+		behavioral.ExpectObjectToBeDeleted(ctx, k8sClient, probe, false)
+		gomega.Eventually(func(g gomega.Gomega) {
+			g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(slice), slice)).Should(gomega.Succeed())
+			g.Expect(slice.Status.Conditions).Should(utiltesting.HaveConditionStatusTrueAndReason(kueue.WorkloadEvicted, kueue.WorkloadDeactivated))
+			g.Expect(slice.Status.Admission).Should(gomega.BeNil())
+		}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
+
+		ginkgo.By("the job stays suspended, no probe is created again, and the deactivated slice is not finished")
+		gomega.Consistently(func(g gomega.Gomega) {
+			g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(testJob), testJob)).Should(gomega.Succeed())
+			g.Expect(testJob.Spec.Suspend).Should(gomega.Equal(new(true)))
+			wls := &kueue.WorkloadList{}
+			g.Expect(k8sClient.List(ctx, wls, client.InNamespace(ns.Name))).Should(gomega.Succeed())
+			nonFinished := behavioral.FindNonFinishedWorkloads(wls.Items)
+			g.Expect(nonFinished).Should(gomega.HaveLen(1))
+			g.Expect(nonFinished[0].Name).Should(gomega.Equal(slice.Name))
+			g.Expect(nonFinished[0].Status.Admission).Should(gomega.BeNil())
+		}, behavioral.LongConsistentDuration, behavioral.Interval).Should(gomega.Succeed())
+
+		ginkgo.By("raising the quota to 10 CPUs and reactivating the slice starts the job again on that slice")
+		behavioral.UpdateClusterQueueResourceNominalQuota(ctx, k8sClient, clusterQueue, corev1.ResourceCPU, "10")
+		gomega.Eventually(func(g gomega.Gomega) {
+			g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(slice), slice)).Should(gomega.Succeed())
+			slice.Spec.Active = new(true)
+			g.Expect(k8sClient.Update(ctx, slice)).Should(gomega.Succeed())
+		}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
+		behavioral.ExpectWorkloadsToBeAdmitted(ctx, k8sClient, slice)
+		behavioral.ExpectJobUnsuspended(ctx, k8sClient, client.ObjectKeyFromObject(testJob))
+	},
+		ginkgo.Entry("with the partial scale-up strategy", constants.ElasticJobScaleUpStrategyPartial),
+		ginkgo.Entry("with the atomic scale-up strategy", constants.ElasticJobScaleUpStrategyAtomic),
+	)
+
 	ginkgo.It("Should start the job on the scale-up probe readmitted after its slice was preempted", func() {
 		ginkgo.By("creating a Job at 5 replicas and scaling it to 10, of which 7 are admitted")
 		testJob := testingjob.MakeJob("preempted", ns.Name).
