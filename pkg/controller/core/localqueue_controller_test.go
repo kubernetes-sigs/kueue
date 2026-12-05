@@ -1257,6 +1257,95 @@ func TestLocalQueueReconcile(t *testing.T) {
 				UsageSamplingInterval: metav1.Duration{Duration: 5 * time.Second},
 			},
 		},
+		"penalty settlement LastUpdate does not postpone sampling when LastSample is stale": {
+			clusterQueue: utiltestingapi.MakeClusterQueue("cq-settlement-stale-sample").
+				Active(metav1.ConditionTrue).
+				Obj(),
+			localQueue: utiltestingapi.MakeLocalQueue("lq-settlement-stale-sample", "default").
+				ClusterQueue("cq-settlement-stale-sample").
+				Active(metav1.ConditionTrue).
+				FairSharing(&kueue.FairSharing{
+					Weight: new(resource.MustParse("1")),
+				}).
+				Obj(),
+			initialLedgerEntry: queueafs.UsageLedgerEntry{
+				Usage: queueafs.UsageFromResourceList(corev1.ResourceList{
+					corev1.ResourceCPU: resource.MustParse("8"),
+				}),
+				// Penalty settlement updated LastUpdate 1s ago, while LastSample is 5m old.
+				LastUpdate:      clock.Now().Add(-1 * time.Second),
+				LastSample:      clock.Now().Add(-5 * time.Minute),
+				StatusAccounted: true,
+			},
+			wantLocalQueue: utiltestingapi.MakeLocalQueue("lq-settlement-stale-sample", "default").
+				ClusterQueue("cq-settlement-stale-sample").
+				Active(metav1.ConditionTrue).
+				FairSharing(&kueue.FairSharing{
+					Weight: new(resource.MustParse("1")),
+				}).
+				FairSharingStatus(
+					&kueue.LocalQueueFairSharingStatus{
+						AdmissionFairSharingStatus: &kueue.LocalQueueAdmissionFairSharingStatus{
+							ConsumedResources: map[corev1.ResourceName]resource.Quantity{
+								corev1.ResourceCPU: resource.MustParse("4"),
+							},
+						},
+					}).
+				Obj(),
+			wantLedgerEntry: &queueafs.UsageLedgerEntry{
+				Usage: queueafs.UsageFromResourceList(corev1.ResourceList{
+					corev1.ResourceCPU: resource.MustParse("4"),
+				}),
+				LastUpdate:      clock.Now(),
+				LastSample:      clock.Now(),
+				StatusAccounted: true,
+			},
+			wantRequeueAfter: new(5 * time.Minute),
+			afsConfig: &config.AdmissionFairSharing{
+				UsageHalfLifeTime:     metav1.Duration{Duration: 1 * time.Second},
+				UsageSamplingInterval: metav1.Duration{Duration: 5 * time.Minute},
+			},
+		},
+		"recent LastSample enforces sampling interval even when LastUpdate is older": {
+			clusterQueue: utiltestingapi.MakeClusterQueue("cq-recent-sample").
+				Active(metav1.ConditionTrue).
+				Obj(),
+			localQueue: utiltestingapi.MakeLocalQueue("lq-recent-sample", "default").
+				ClusterQueue("cq-recent-sample").
+				Active(metav1.ConditionTrue).
+				FairSharing(&kueue.FairSharing{
+					Weight: new(resource.MustParse("1")),
+				}).
+				Obj(),
+			initialLedgerEntry: queueafs.UsageLedgerEntry{
+				Usage: queueafs.UsageFromResourceList(corev1.ResourceList{
+					corev1.ResourceCPU: resource.MustParse("8"),
+				}),
+				LastUpdate:      clock.Now().Add(-5 * time.Minute),
+				LastSample:      clock.Now().Add(-1 * time.Minute),
+				StatusAccounted: true,
+			},
+			wantLocalQueue: utiltestingapi.MakeLocalQueue("lq-recent-sample", "default").
+				ClusterQueue("cq-recent-sample").
+				Active(metav1.ConditionTrue).
+				FairSharing(&kueue.FairSharing{
+					Weight: new(resource.MustParse("1")),
+				}).
+				Obj(),
+			wantLedgerEntry: &queueafs.UsageLedgerEntry{
+				Usage: queueafs.UsageFromResourceList(corev1.ResourceList{
+					corev1.ResourceCPU: resource.MustParse("8"),
+				}),
+				LastUpdate:      clock.Now().Add(-5 * time.Minute),
+				LastSample:      clock.Now().Add(-1 * time.Minute),
+				StatusAccounted: true,
+			},
+			wantRequeueAfter: new(4 * time.Minute),
+			afsConfig: &config.AdmissionFairSharing{
+				UsageHalfLifeTime:     metav1.Duration{Duration: 5 * time.Minute},
+				UsageSamplingInterval: metav1.Duration{Duration: 5 * time.Minute},
+			},
+		},
 	}
 
 	for name, tc := range cases {
@@ -1361,6 +1450,9 @@ func TestLocalQueueReconcile(t *testing.T) {
 				}
 				if !gotEntry.LastUpdate.Equal(tc.wantLedgerEntry.LastUpdate) {
 					t.Errorf("unexpected ledger entry LastUpdate: want %v, got %v", tc.wantLedgerEntry.LastUpdate, gotEntry.LastUpdate)
+				}
+				if !tc.wantLedgerEntry.LastSample.IsZero() && !gotEntry.LastSample.Equal(tc.wantLedgerEntry.LastSample) {
+					t.Errorf("unexpected ledger entry LastSample: want %v, got %v", tc.wantLedgerEntry.LastSample, gotEntry.LastSample)
 				}
 				if gotEntry.StatusAccounted != tc.wantLedgerEntry.StatusAccounted {
 					t.Errorf("unexpected ledger entry StatusAccounted: want %t, got %t", tc.wantLedgerEntry.StatusAccounted, gotEntry.StatusAccounted)
