@@ -27,6 +27,7 @@ import (
 	"github.com/google/go-cmp/cmp"
 	"github.com/google/go-cmp/cmp/cmpopts"
 	corev1 "k8s.io/api/core/v1"
+	nodev1 "k8s.io/api/node/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	apimeta "k8s.io/apimachinery/pkg/api/meta"
 	"k8s.io/apimachinery/pkg/api/resource"
@@ -4601,6 +4602,90 @@ func TestUpdateCheckMessage(t *testing.T) {
 			}
 			if diff := cmp.Diff(tc.wantMessage, checkState.Message); diff != "" {
 				t.Errorf("unexpected message (-want/+got):\n%s", diff)
+			}
+		})
+	}
+}
+
+func TestBuildPodTemplateRuntimeClassOverhead(t *testing.T) {
+	rcName := "runc-large"
+	rc := &nodev1.RuntimeClass{
+		ObjectMeta: metav1.ObjectMeta{Name: rcName},
+		Handler:    "runc",
+		Overhead: &nodev1.Overhead{
+			PodFixed: corev1.ResourceList{
+				corev1.ResourceCPU:    resource.MustParse("500m"),
+				corev1.ResourceMemory: resource.MustParse("64Mi"),
+			},
+		},
+	}
+
+	cases := map[string]struct {
+		runtimeClassName *string
+		podSetOverhead   corev1.ResourceList
+		objs             []client.Object
+		wantOverhead     corev1.ResourceList
+	}{
+		"populates overhead from RuntimeClass when PodSet has none": {
+			runtimeClassName: new(rcName),
+			objs:             []client.Object{rc},
+			wantOverhead: corev1.ResourceList{
+				corev1.ResourceCPU:    resource.MustParse("500m"),
+				corev1.ResourceMemory: resource.MustParse("64Mi"),
+			},
+		},
+		"keeps larger PodSet overhead": {
+			runtimeClassName: new(rcName),
+			podSetOverhead: corev1.ResourceList{
+				corev1.ResourceCPU: resource.MustParse("1"),
+			},
+			objs: []client.Object{rc},
+			wantOverhead: corev1.ResourceList{
+				corev1.ResourceCPU:    resource.MustParse("1"),
+				corev1.ResourceMemory: resource.MustParse("64Mi"),
+			},
+		},
+		"ignores missing RuntimeClass": {
+			runtimeClassName: new(rcName),
+			wantOverhead:     nil,
+		},
+	}
+
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			cl := utiltesting.NewClientBuilder().WithObjects(tc.objs...).Build()
+			c := &Controller{client: cl}
+
+			ps := &kueue.PodSet{
+				Name:  kueue.DefaultPodSetName,
+				Count: 2,
+				Template: corev1.PodTemplateSpec{
+					Spec: corev1.PodSpec{
+						RuntimeClassName: tc.runtimeClassName,
+						Overhead:         tc.podSetOverhead,
+						Containers: []corev1.Container{
+							{
+								Name:  "main",
+								Image: "pause",
+								Resources: corev1.ResourceRequirements{
+									Requests: corev1.ResourceList{
+										corev1.ResourceCPU: resource.MustParse("1"),
+									},
+								},
+							},
+						},
+					},
+				},
+			}
+			wl := utiltestingapi.MakeWorkload("wl", "ns").PodSets(*ps).Obj()
+			psa := &kueue.PodSetAssignment{Name: kueue.DefaultPodSetName}
+
+			pt, err := c.buildPodTemplate(t.Context(), wl, "pt", ps, psa)
+			if err != nil {
+				t.Fatalf("buildPodTemplate() unexpected error: %v", err)
+			}
+			if diff := cmp.Diff(tc.wantOverhead, pt.Template.Spec.Overhead); diff != "" {
+				t.Errorf("unexpected PodTemplate overhead (-want/+got):\n%s", diff)
 			}
 		})
 	}
