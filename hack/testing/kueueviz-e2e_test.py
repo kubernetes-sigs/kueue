@@ -25,6 +25,9 @@ import unittest
 
 ROOT = Path(__file__).resolve().parents[2]
 SUBPROCESS_TIMEOUT = 60
+# Fake compiler lifetime must stay well above SUBPROCESS_TIMEOUT so a missed
+# group signal cannot race the unittest deadline by exiting "naturally".
+COMPILER_SLEEP_SECONDS = 3600
 
 
 def timeout_output(output, encoding):
@@ -91,7 +94,7 @@ kill() {
 ''')
             stub = root / "bin/stub"
             stub.write_text('''#!/usr/bin/env python3
-import json, os, pathlib, signal, subprocess, sys
+import json, os, pathlib, signal, subprocess, sys, threading
 name = pathlib.Path(sys.argv[0]).name
 args = sys.argv[1:]
 with open(os.environ["VIZ_TEST_COMMANDS"], "a") as log:
@@ -99,10 +102,27 @@ with open(os.environ["VIZ_TEST_COMMANDS"], "a") as log:
 failure = os.environ["VIZ_TEST_FAILURE"]
 ready = pathlib.Path(os.environ["VIZ_TEST_BACKEND_READY"])
 acknowledged = ready.with_suffix(".ack")
+# Blocking FIFO open() defers a pending SIGTERM until the syscall returns.
+# Do the open/read/write on a daemon thread and join with a short timeout so
+# the main thread can run the handler (e.g. while waiting on tests.release).
+def fifo_exchange(path, mode, data=None):
+    box, err = [], []
+    def worker():
+        try:
+            with open(path, mode) as pipe:
+                box.append(pipe.write(data) if mode == "w" else pipe.read())
+        except Exception as exc:
+            err.append(exc)
+    thread = threading.Thread(target=worker, daemon=True)
+    thread.start()
+    while thread.is_alive():
+        thread.join(0.05)
+    if err:
+        raise err[0]
+    return box[0]
 def wait_for_backend():
     if not acknowledged.exists():
-        with ready.open() as pipe:
-            assert pipe.read() == "ready\\n"
+        assert fifo_exchange(ready, "r") == "ready\\n"
         acknowledged.touch()
 if name == "go":
     if os.environ.get("KUEUEVIZ_RUN_BACKEND_TESTS") == "true":
@@ -123,7 +143,7 @@ elif name == "make":
     assert args[-1] == "test-kueueviz-backend"
     assert os.environ.get("GOMAXPROCS", "unset") == os.environ["VIZ_TEST_EXPECTED_GOMAXPROCS"]
     pathlib.Path(os.environ["VIZ_TEST_WORKER_GROUP"]).write_text(str(os.getpgrp()))
-    child = subprocess.Popen(["sleep", "60"])
+    child = subprocess.Popen(["sleep", str(int(os.environ["VIZ_TEST_COMPILER_SLEEP"]))])
     pathlib.Path(os.environ["VIZ_TEST_COMPILER_PID"]).write_text(str(child.pid))
     def stopped(*_):
         # The suite must signal the entire group, not just Make. If the compiler
@@ -131,10 +151,8 @@ elif name == "make":
         child.wait()
         sys.exit(143)
     signal.signal(signal.SIGTERM, stopped)
-    with open(os.environ["VIZ_TEST_TESTS_STARTED"], "w") as pipe:
-        pipe.write("started\\n")
-    with open(os.environ["VIZ_TEST_TESTS_RELEASE"]) as pipe:
-        assert pipe.read() == "ready\\n"
+    fifo_exchange(os.environ["VIZ_TEST_TESTS_STARTED"], "w", "started\\n")
+    assert fifo_exchange(os.environ["VIZ_TEST_TESTS_RELEASE"], "r") == "ready\\n"
     child.terminate()
     child.wait()
     if failure == "backend_tests":
@@ -142,7 +160,7 @@ elif name == "make":
     pathlib.Path(os.environ["VIZ_TEST_TESTS_DONE"]).touch()
 elif name == "npm":
     if args[:2] == ["run", "dev"]:
-        os.execlp("sleep", "sleep", "60")
+        os.execlp("sleep", "sleep", os.environ["VIZ_TEST_COMPILER_SLEEP"])
     if args[:2] == ["run", "cypress:run"]:
         wait_for_backend()
         if failure == "backend_exit":
@@ -151,8 +169,7 @@ elif name == "npm":
         sys.exit(7 if failure == "cypress" else 0)
 elif name == "docker" and args[0] == "create":
     if failure == "frontend_create" and os.environ["KUEUEVIZ_RUN_BACKEND_TESTS"] == "true":
-        with open(os.environ["VIZ_TEST_TESTS_STARTED"]) as pipe:
-            assert pipe.read() == "started\\n"
+        assert fifo_exchange(os.environ["VIZ_TEST_TESTS_STARTED"], "r") == "started\\n"
     sys.exit(7 if failure == "frontend_create" else 0)
 elif name == "docker" and args[0] == "rm":
     frontend_pid = pathlib.Path(os.environ["VIZ_TEST_FRONTEND_PID"])
@@ -164,19 +181,16 @@ elif name == "docker" and args[0] == "rm":
 elif name == "docker" and args[0] == "exec":
     if failure in ("frontend_start", "frontend_signal"):
         sys.exit(1)
-    with open(os.environ["VIZ_TEST_FRONTEND_RELEASE"], "w") as pipe:
-        pipe.write("started\\n")
+    fifo_exchange(os.environ["VIZ_TEST_FRONTEND_RELEASE"], "w", "started\\n")
 elif name == "docker" and args[0] == "inspect":
     print(7 if failure == "frontend_start" else 0)
 elif name == "docker" and args[0] == "start":
     pathlib.Path(os.environ["VIZ_TEST_FRONTEND_PID"]).write_text(str(os.getpid()))
-    with open(os.environ["VIZ_TEST_FRONTEND_STARTED"], "w") as pipe:
-        pipe.write("started\\n")
+    fifo_exchange(os.environ["VIZ_TEST_FRONTEND_STARTED"], "w", "started\\n")
     if failure == "frontend_start":
         sys.exit(7)
     wait_for_backend()
-    with open(os.environ["VIZ_TEST_FRONTEND_RELEASE"]) as pipe:
-        assert pipe.read() == "started\\n"
+    assert fifo_exchange(os.environ["VIZ_TEST_FRONTEND_RELEASE"], "r") == "started\\n"
     if failure == "backend_exit":
         os.kill(int(pathlib.Path(os.environ["VIZ_TEST_BACKEND_PID"]).read_text()), signal.SIGTERM)
         sys.exit(7)
@@ -214,15 +228,30 @@ elif name == "curl":
             os.mkfifo(tests_release)
             backend = root / "backend-template"
             backend.write_text('''#!/usr/bin/env python3
-import os, pathlib, signal, sys
+import os, pathlib, signal, sys, threading
 failure = os.environ["VIZ_TEST_FAILURE"]
 is_rbac = os.environ.get("KUEUEVIZ_AUTH_MODE") == "TokenReview"
 race_failures = ("rbac_race",) if is_rbac else ("backend_race", "backend_already_exited")
 status = 66 if failure in race_failures else 0
+# Keep the FIFO write off the main thread so a pending SIGTERM can run before
+# signal.pause() (same race as make blocking on tests.release).
+def fifo_write(path, data):
+    err = []
+    def worker():
+        try:
+            with open(path, "w") as pipe:
+                pipe.write(data)
+        except Exception as exc:
+            err.append(exc)
+    thread = threading.Thread(target=worker, daemon=True)
+    thread.start()
+    while thread.is_alive():
+        thread.join(0.05)
+    if err:
+        raise err[0]
 signal.signal(signal.SIGTERM, lambda *_: sys.exit(status))
 pathlib.Path(os.environ["VIZ_TEST_BACKEND_PID"]).write_text(str(os.getpid()))
-with open(os.environ["VIZ_TEST_BACKEND_READY"], "w") as pipe:
-    pipe.write("ready\\n")
+fifo_write(os.environ["VIZ_TEST_BACKEND_READY"], "ready\\n")
 signal.pause()
 ''')
             env = {**os.environ, "PATH": f"{root / 'bin'}:{os.environ['PATH']}",
@@ -235,6 +264,7 @@ signal.pause()
                    "VIZ_TEST_TESTS_RELEASE": str(tests_release),
                    "VIZ_TEST_TESTS_DONE": str(root / "tests.done"),
                    "VIZ_TEST_COMPILER_PID": str(root / "compiler.pid"),
+                   "VIZ_TEST_COMPILER_SLEEP": str(COMPILER_SLEEP_SECONDS),
                    "VIZ_TEST_WORKER_GROUP": str(root / "worker.group"),
                    "VIZ_TEST_SCRIPT": script,
                    "VIZ_TEST_FRONTEND_PID": str(root / "frontend.pid"),
