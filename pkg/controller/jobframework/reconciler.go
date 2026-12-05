@@ -1106,9 +1106,9 @@ func (r *JobReconciler) objectToDeleteAfterDeactivation(ctx context.Context, job
 	// The owner can have other Workloads, such as the other groups of a
 	// LeaderWorkerSet. Keep it until all of them were deactivated by Kueue and
 	// are past the retention period; the reconcile of the last one to expire
-	// deletes the owner. A finished Workload keeps the owner too, because the
-	// owner can still recreate it, as a DisaggregatedSet does for a slice that
-	// finished out of sync.
+	// deletes the owner. A Workload that is finished or being deleted keeps the
+	// owner even if it was deactivated before, because the owner can recreate
+	// it, as a DisaggregatedSet does for a slice that finished out of sync.
 	var workloads kueue.WorkloadList
 	if err := r.client.List(ctx, &workloads,
 		client.InNamespace(owner.GetNamespace()),
@@ -1118,7 +1118,8 @@ func (r *JobReconciler) objectToDeleteAfterDeactivation(ctx context.Context, job
 	}
 	for i := range workloads.Items {
 		ownedWl := &workloads.Items[i]
-		if !r.shouldHandleDeletionOfDeactivatedWorkload(ownedWl) || r.deactivationRetentionRemaining(ownedWl) > 0 {
+		if workload.IsFinished(ownedWl) || !ownedWl.DeletionTimestamp.IsZero() ||
+			!r.shouldHandleDeletionOfDeactivatedWorkload(ownedWl) || r.deactivationRetentionRemaining(ownedWl) > 0 {
 			return nil, nil
 		}
 	}
@@ -1139,7 +1140,7 @@ func (r *JobReconciler) handleWorkloadAfterDeactivatedPolicy(ctx context.Context
 			return 0, err
 		}
 		if object == nil {
-			log.V(3).Info("Skipping deletion: the Workload owner has other Workloads that are not past the deactivation retention period")
+			log.V(3).Info("Skipping deletion: the Workload owner has a Workload that is finished, being deleted, or not past the deactivation retention period")
 			return 0, nil
 		}
 		log.V(4).Info(
