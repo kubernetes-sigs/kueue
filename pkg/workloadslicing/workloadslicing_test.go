@@ -19,6 +19,7 @@ package workloadslicing
 import (
 	"context"
 	"errors"
+	"slices"
 	"testing"
 	"time"
 
@@ -970,6 +971,7 @@ func TestEnsureWorkloadSlices(t *testing.T) {
 		compatible        bool
 		error             error
 		finishedWorkloads map[string]string
+		deletedWorkloads  []string
 	}
 	now := time.Now()
 	fakeClock := testingclock.NewFakeClock(now)
@@ -978,6 +980,20 @@ func TestEnsureWorkloadSlices(t *testing.T) {
 		OwnerReference(testJobGVK, testJobObject.Name, "")
 
 	errTest := errors.New("test error")
+
+	// deactivationSlice is a slice of 3 Pods, and deactivationProbe is its pending scale-up replacement for the 6 Pods of scaledUpJobPodSets.
+	deactivationSlice := utiltestingapi.MakeWorkload(testJobObject.Name+"-1", testJobObject.Namespace).
+		OwnerReference(testJobGVK, testJobObject.Name, string(testJobObject.UID)).
+		ResourceVersion("1").
+		Creation(fiveMinutesAgo).
+		PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 3).Request(corev1.ResourceCPU, "1").Obj())
+	deactivationProbe := utiltestingapi.MakeWorkload(testJobObject.Name+"-2", testJobObject.Namespace).
+		OwnerReference(testJobGVK, testJobObject.Name, string(testJobObject.UID)).
+		ResourceVersion("1").
+		Creation(now).
+		Annotation(WorkloadSliceReplacementFor, string(workload.Key(deactivationSlice.Obj()))).
+		PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 6).Request(corev1.ResourceCPU, "1").Obj())
+	scaledUpJobPodSets := []kueue.PodSet{*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 6).Request(corev1.ResourceCPU, "1").Obj()}
 
 	tests := map[string]struct {
 		args args
@@ -1699,6 +1715,118 @@ func TestEnsureWorkloadSlices(t *testing.T) {
 					Obj(),
 			},
 		},
+		// The slice is deactivated but not evicted yet, so it still holds its quota.
+		// Its pending probe is deleted, and no new probe is created for the scale-up.
+		"DeactivatedSliceWithQuota_PendingProbeDeletedAndNotRecreated": {
+			args: args{
+				clnt: testWorkloadClientBuilder().WithObjects(
+					deactivationSlice.Clone().Active(false).SimpleReserveQuota("default", "default", now).AdmittedAt(true, now).Obj(),
+					deactivationProbe.Clone().Obj()).
+					Build(),
+				jobPodSets:   scaledUpJobPodSets,
+				jobObject:    testJobObject,
+				jobObjectGVK: testJobGVK,
+			},
+			want: want{
+				compatible:       true,
+				workload:         deactivationSlice.Clone().Active(false).SimpleReserveQuota("default", "default", now).AdmittedAt(true, now).Obj(),
+				deletedWorkloads: []string{testJobObject.Name + "-2"},
+			},
+		},
+		"DeactivatedAndEvictedSliceWithQuota_PendingProbeDeleted": {
+			args: args{
+				clnt: testWorkloadClientBuilder().WithObjects(
+					deactivationSlice.Clone().Active(false).SimpleReserveQuota("default", "default", now).AdmittedAt(true, now).EvictedAt(now).Obj(),
+					deactivationProbe.Clone().Obj()).
+					Build(),
+				jobPodSets:   scaledUpJobPodSets,
+				jobObject:    testJobObject,
+				jobObjectGVK: testJobGVK,
+			},
+			want: want{
+				compatible:       true,
+				workload:         deactivationSlice.Clone().Active(false).SimpleReserveQuota("default", "default", now).AdmittedAt(true, now).EvictedAt(now).Obj(),
+				deletedWorkloads: []string{testJobObject.Name + "-2"},
+			},
+		},
+		// The deactivated slice released its quota, so it is not finished as replaced by the probe.
+		// It is resized in place, as an unadmitted slice is.
+		"DeactivatedSliceWithoutQuota_PendingProbeDeleted": {
+			args: args{
+				clnt: testWorkloadClientBuilder().WithObjects(
+					deactivationSlice.Clone().Active(false).EvictedAt(now).Obj(),
+					deactivationProbe.Clone().Obj()).
+					Build(),
+				jobPodSets:   scaledUpJobPodSets,
+				jobObject:    testJobObject,
+				jobObjectGVK: testJobGVK,
+			},
+			want: want{
+				compatible: true,
+				workload: deactivationSlice.Clone().Active(false).EvictedAt(now).
+					ResourceVersion("2").
+					PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 6).Request(corev1.ResourceCPU, "1").Obj()).
+					Obj(),
+				deletedWorkloads: []string{testJobObject.Name + "-2"},
+			},
+		},
+		// A slice evicted while active, for example by a preemption, keeps its pending probe.
+		"EvictedActiveSliceWithoutQuota_PendingProbeKept": {
+			args: args{
+				clnt: testWorkloadClientBuilder().WithObjects(
+					deactivationSlice.Clone().EvictedAt(now).Obj(),
+					deactivationProbe.Clone().Obj()).
+					Build(),
+				jobPodSets:   scaledUpJobPodSets,
+				jobObject:    testJobObject,
+				jobObjectGVK: testJobGVK,
+			},
+			want: want{
+				compatible:        true,
+				workload:          deactivationProbe.Clone().Obj(),
+				finishedWorkloads: map[string]string{testJobObject.Name + "-1": kueue.WorkloadSliceReplaced},
+			},
+		},
+		// The probe reserved quota before the deactivation was observed, so it is no longer pending and is kept.
+		"DeactivatedSlice_ProbeWithQuotaKept": {
+			args: args{
+				clnt: testWorkloadClientBuilder().WithObjects(
+					deactivationSlice.Clone().Active(false).SimpleReserveQuota("default", "default", now).AdmittedAt(true, now).Obj(),
+					deactivationProbe.Clone().SimpleReserveQuota("default", "default", now).Obj()).
+					Build(),
+				jobPodSets:   scaledUpJobPodSets,
+				jobObject:    testJobObject,
+				jobObjectGVK: testJobGVK,
+			},
+			want: want{
+				compatible:        true,
+				workload:          deactivationProbe.Clone().SimpleReserveQuota("default", "default", now).Obj(),
+				finishedWorkloads: map[string]string{testJobObject.Name + "-1": kueue.WorkloadSliceReplaced},
+			},
+		},
+		// A deactivated slice admitted with fewer Pods than it requests does not get the full scale-up probe.
+		"DeactivatedPartiallyAdmittedSlice_NoFullScaleUpProbe": {
+			args: args{
+				clnt: testWorkloadClientBuilder().WithObjects(
+					deactivationSlice.Clone().
+						Active(false).
+						ReserveQuotaAt(utiltestingapi.MakeAdmission("default").PodSets(utiltestingapi.MakePodSetAssignment(kueue.DefaultPodSetName).Assignment(corev1.ResourceCPU, "default", "2").Count(2).Obj()).Obj(), now).
+						AdmittedAt(true, now).
+						Obj()).
+					Build(),
+				jobPodSets:   []kueue.PodSet{*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 3).Request(corev1.ResourceCPU, "1").Obj()},
+				jobObject:    testJobObject,
+				jobObjectGVK: testJobGVK,
+			},
+			want: want{
+				compatible: true,
+				workload: deactivationSlice.Clone().
+					Active(false).
+					ReserveQuotaAt(utiltestingapi.MakeAdmission("default").PodSets(utiltestingapi.MakePodSetAssignment(kueue.DefaultPodSetName).Assignment(corev1.ResourceCPU, "default", "2").Count(2).Obj()).Obj(), now).
+					AdmittedAt(true, now).
+					Obj(),
+			},
+		},
 	}
 	for name, tt := range tests {
 		t.Run(name, func(t *testing.T) {
@@ -1727,6 +1855,12 @@ func TestEnsureWorkloadSlices(t *testing.T) {
 			}
 			if diff := cmp.Diff(tt.want.finishedWorkloads, gotFinished, cmpopts.EquateEmpty()); diff != "" {
 				t.Errorf("EnsureWorkloadSlices() finished workloads (-want,+got):\n%s", diff)
+			}
+			gotDeleted := slices.DeleteFunc(slices.Clone(tt.want.deletedWorkloads), func(name string) bool {
+				return slices.ContainsFunc(workloads.Items, func(wl kueue.Workload) bool { return wl.Name == name })
+			})
+			if diff := cmp.Diff(tt.want.deletedWorkloads, gotDeleted, cmpopts.EquateEmpty()); diff != "" {
+				t.Errorf("EnsureWorkloadSlices() deleted workloads (-want,+got):\n%s", diff)
 			}
 		})
 	}
