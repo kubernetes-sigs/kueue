@@ -233,6 +233,7 @@ type clusterQueueOptions struct {
 	fsResWeights      map[corev1.ResourceName]float64
 	enableAdmissionFs bool
 	afsUsageLedger    *queueafs.AfsUsageLedger
+	parentLabels      *parentLabels
 }
 
 func withFSResWeights(weights map[corev1.ResourceName]float64) clusterQueueOption {
@@ -253,6 +254,13 @@ func withAfsUsageLedger(ledger *queueafs.AfsUsageLedger) clusterQueueOption {
 	}
 }
 
+// withParentLabels sets the label values of the ConcurrentAdmission Parents, under which the pending breakdown counts them.
+func withParentLabels(parents *parentLabels) clusterQueueOption {
+	return func(o *clusterQueueOptions) {
+		o.parentLabels = parents
+	}
+}
+
 func newClusterQueue(
 	ctx context.Context,
 	cq *kueue.ClusterQueue,
@@ -260,17 +268,15 @@ func newClusterQueue(
 	wo workload.Ordering,
 	afsConfig *configapi.AdmissionFairSharing,
 	afsUsageLedger *queueafs.AfsUsageLedger,
+	opts ...clusterQueueOption,
 ) (*ClusterQueue, error) {
 	enableAdmissionFs, fsResWeights := afs.ResourceWeights(cq.Spec.AdmissionScope, afsConfig)
-	cqImpl := newClusterQueueImpl(
-		ctx,
-		cl,
-		wo,
-		realClock,
+	opts = append([]clusterQueueOption{
 		withFSResWeights(fsResWeights),
 		withEnableAdmissionFs(enableAdmissionFs),
 		withAfsUsageLedger(afsUsageLedger),
-	)
+	}, opts...)
+	cqImpl := newClusterQueueImpl(ctx, cl, wo, realClock, opts...)
 	err := cqImpl.Update(cq)
 	if err != nil {
 		return nil, err
@@ -302,6 +308,10 @@ func newClusterQueueImpl(ctx context.Context, cl *metrics.CustomLabels, wo workl
 		options.enableAdmissionFs, options.fsResWeights,
 		options.afsUsageLedger,
 	)
+	variantParents := newVariantParentCounts(cl)
+	variantParents.parentLabels = options.parentLabels
+	lqCounts := newLocalQueueCounts(cl)
+	lqCounts.parentLabels = options.parentLabels
 	return &ClusterQueue{
 		workloads: &PendingWorkloads{
 			customLabels:          cl,
@@ -311,9 +321,9 @@ func newClusterQueueImpl(ctx context.Context, cl *metrics.CustomLabels, wo workl
 			inadmissibleTracker:   metrics.NewLabelValsTracker(),
 			pendingResourcesTotal: make(map[corev1.ResourceName]resources.Amount),
 			schedulingHashes:      newSchedulingHashCounts(),
-			variantParents:        newVariantParentCounts(),
+			variantParents:        variantParents,
 			inflight:              make(map[workload.Reference]*workload.Info),
-			localQueueCounts:      newLocalQueueCounts(cl),
+			localQueueCounts:      lqCounts,
 		},
 		hashToBulkMoveReason:   make(map[workload.EquivalenceHash]QuotaReservedReason),
 		finishedWorkloads:      sets.New[workload.Reference](),
@@ -663,6 +673,17 @@ func (c *ClusterQueue) PendingBreakdown() (*metrics.LabelValsTracker, *metrics.L
 	c.rwm.RLock()
 	defer c.rwm.RUnlock()
 	return c.workloads.PendingBreakdown()
+}
+
+// refreshParent recounts the Parent key in the pending breakdown after its label values changed.
+func (c *ClusterQueue) refreshParent(key workload.Reference) {
+	c.workloads.variantParents.refreshParent(key)
+	c.workloads.localQueueCounts.refreshParent(key)
+}
+
+// hasPendingVariantsOf returns whether the ClusterQueue counts a pending Variant of the Parent key, inflight Variants included.
+func (c *ClusterQueue) hasPendingVariantsOf(key workload.Reference) bool {
+	return c.workloads.variantParents.hasParent(key)
 }
 
 // PendingInLocalQueue returns the number of active and inadmissible pending workloads in LocalQueue.

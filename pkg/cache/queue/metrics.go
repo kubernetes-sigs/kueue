@@ -132,9 +132,14 @@ func reportLQPendingWorkloads(m *Manager, lq *LocalQueue) {
 			active, inadmissible = cq.PendingBreakdownInLocalQueue(lq.Key)
 		} else {
 			active, inadmissible = metrics.NewLabelValsTracker(), metrics.NewLabelValsTracker()
+			variants := make(variantLabelCounts)
 			for _, wInfo := range lq.items {
 				metrics.TrackWorkload(m.customLabels, inadmissible, wInfo.Obj)
+				variants.add(m.customLabels, wInfo)
 			}
+			subtractVariantExcess(active, inadmissible, nil, variants, nil, m.parentLabels)
+			// The label sets of the Variants replaced by their Parents can drop to zero, and must not be reported.
+			active, inadmissible = copyNonZero(active), copyNonZero(inadmissible)
 		}
 		if !cqActive {
 			inadmissible = metrics.MergedTracker(inadmissible, active)
@@ -150,7 +155,7 @@ func reportLQPendingWorkloads(m *Manager, lq *LocalQueue) {
 		if cq := m.getClusterQueueLockless(lq.ClusterQueue); cq != nil {
 			active, inadmissible = cq.PendingInLocalQueue(lq.Key)
 		} else {
-			inadmissible = len(lq.items)
+			inadmissible = lq.pendingCount()
 		}
 		if !cqActive {
 			inadmissible += active
