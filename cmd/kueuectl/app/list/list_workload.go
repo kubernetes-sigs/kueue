@@ -23,6 +23,7 @@ import (
 	"strings"
 
 	"github.com/spf13/cobra"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime/schema"
@@ -499,7 +500,10 @@ func (o *WorkloadOptions) pendingWorkloads(ctx context.Context, list *kueue.Work
 			var err error
 			pendingWorkloadsSummary, err = o.ClientSet.VisibilityV1beta2().ClusterQueues().
 				GetPendingWorkloadsSummary(ctx, string(clusterQueueName), metav1.GetOptions{})
-			if client.IgnoreNotFound(err) != nil {
+			// NotFound: visibility API missing or CQ has no summary. Forbidden: typical for
+			// namespace-scoped users who can list Workloads but not ClusterQueue pendingworkloads.
+			// Either way, keep listing workloads with empty positions rather than failing.
+			if err != nil && !apierrors.IsNotFound(err) && !apierrors.IsForbidden(err) {
 				return err
 			}
 			if err != nil {
