@@ -40,6 +40,7 @@ import (
 	"k8s.io/component-base/featuregate"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
+	"sigs.k8s.io/controller-runtime/pkg/event"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 	leaderworkersetv1 "sigs.k8s.io/lws/api/leaderworkerset/v1"
 
@@ -3623,6 +3624,51 @@ func TestReconcileWorkloadsDoesNotCancelTheOtherBranches(t *testing.T) {
 	}
 	if created.Spec.Priority == nil || *created.Spec.Priority != 100 {
 		t.Errorf("created Workload priority = %v, want the class value 100", created.Spec.Priority)
+	}
+}
+
+func TestWorkloadPriorityClassHandlerCreate(t *testing.T) {
+	cases := map[string]struct {
+		leaderWorkerSet            *leaderworkersetv1.LeaderWorkerSet
+		manageJobsWithoutQueueName bool
+		wantRequests               []reconcile.Request
+	}{
+		"a LeaderWorkerSet with a queue name is enqueued": {
+			leaderWorkerSet: leaderworkerset.MakeLeaderWorkerSet(testLWS, testNS).Queue("lq").WorkloadPriorityClass("high").Obj(),
+			wantRequests:    []reconcile.Request{{Namespace: testNS, Name: testLWS}},
+		},
+		"a LeaderWorkerSet without a queue name is skipped": {
+			leaderWorkerSet: leaderworkerset.MakeLeaderWorkerSet(testLWS, testNS).WorkloadPriorityClass("high").Obj(),
+		},
+		"a LeaderWorkerSet without a queue name is enqueued when Kueue manages those": {
+			leaderWorkerSet:            leaderworkerset.MakeLeaderWorkerSet(testLWS, testNS).WorkloadPriorityClass("high").Obj(),
+			manageJobsWithoutQueueName: true,
+			wantRequests:               []reconcile.Request{{Namespace: testNS, Name: testLWS}},
+		},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			ctx, _ := utiltesting.ContextWithLog(t)
+			clientBuilder := utiltesting.NewClientBuilder(leaderworkersetv1.AddToScheme).WithObjects(tc.leaderWorkerSet)
+			indexer := utiltesting.AsIndexer(clientBuilder)
+			cl := clientBuilder.Build()
+			reconciler, err := NewReconciler(ctx, cl, indexer, &utiltesting.EventRecorder{},
+				jobframework.WithIntegrationManager(newTestIntegrationManager(t)),
+				jobframework.WithManageJobsWithoutQueueName(tc.manageJobsWithoutQueueName),
+			)
+			if err != nil {
+				t.Fatalf("Creating the reconciler: %v", err)
+			}
+			lwsReconciler := reconciler.(*Reconciler)
+			h := jobframework.NewWorkloadPriorityClassHandler(cl, gvk, lwsReconciler.managedRequests)
+			q := &utiltesting.MockTypedRateLimitingInterface{}
+
+			h.Create(ctx, event.CreateEvent{Object: utiltestingapi.MakeWorkloadPriorityClass("high").Obj()}, q)
+
+			if diff := cmp.Diff(tc.wantRequests, q.Items); diff != "" {
+				t.Errorf("Unexpected reconcile requests (-want,+got):\n%s", diff)
+			}
+		})
 	}
 }
 
