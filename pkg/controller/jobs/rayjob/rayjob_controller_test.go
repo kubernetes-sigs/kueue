@@ -29,6 +29,7 @@ import (
 	"k8s.io/component-base/featuregate"
 
 	kueue "sigs.k8s.io/kueue/apis/kueue/v1beta2"
+	"sigs.k8s.io/kueue/pkg/controller/jobframework"
 	"sigs.k8s.io/kueue/pkg/controller/jobs/raycluster"
 	"sigs.k8s.io/kueue/pkg/features"
 	"sigs.k8s.io/kueue/pkg/podset"
@@ -1308,6 +1309,272 @@ func TestGetCustomAnnotations(t *testing.T) {
 
 			if diff := cmp.Diff(tc.wantCustomAnnotation, gotAnnotations); diff != "" {
 				t.Errorf("GetCustomAnnotations mismatch (-want +got):\n%s", diff)
+			}
+		})
+	}
+}
+
+func TestPodsReady(t *testing.T) {
+	headReady := metav1.Condition{
+		Type:               string(rayv1.HeadPodReady),
+		Status:             metav1.ConditionTrue,
+		Reason:             "HeadPodRunningAndReady",
+		LastTransitionTime: metav1.Now(),
+	}
+	headNotReady := metav1.Condition{
+		Type:               string(rayv1.HeadPodReady),
+		Status:             metav1.ConditionFalse,
+		Reason:             "ContainersNotReady",
+		LastTransitionTime: metav1.Now(),
+	}
+
+	testCases := map[string]struct {
+		gateEnabled    bool
+		rayClusterSpec *rayv1.RayClusterSpec
+		status         rayv1.RayClusterStatus
+		want           bool
+	}{
+		"disabled: legacy state stays ready after a worker is lost": {
+			gateEnabled: false,
+			status: rayv1.RayClusterStatus{
+				State:                 rayv1.Ready,
+				ReadyWorkerReplicas:   0,
+				DesiredWorkerReplicas: 1,
+			},
+			want: true,
+		},
+		"enabled: head and all workers ready": {
+			gateEnabled: true,
+			status: rayv1.RayClusterStatus{
+				State:                 rayv1.Ready,
+				Conditions:            []metav1.Condition{headReady},
+				ReadyWorkerReplicas:   1,
+				DesiredWorkerReplicas: 1,
+			},
+			want: true,
+		},
+		"enabled: a desired worker is missing": {
+			gateEnabled: true,
+			status: rayv1.RayClusterStatus{
+				State:                 rayv1.Ready,
+				Conditions:            []metav1.Condition{headReady},
+				ReadyWorkerReplicas:   0,
+				DesiredWorkerReplicas: 1,
+			},
+			want: false,
+		},
+		"enabled: the head is not ready": {
+			gateEnabled: true,
+			status: rayv1.RayClusterStatus{
+				State:                 rayv1.Ready,
+				Conditions:            []metav1.Condition{headNotReady},
+				ReadyWorkerReplicas:   1,
+				DesiredWorkerReplicas: 1,
+			},
+			want: false,
+		},
+		"enabled: no workers are desired": {
+			gateEnabled: true,
+			status: rayv1.RayClusterStatus{
+				State:      rayv1.Ready,
+				Conditions: []metav1.Condition{headReady},
+			},
+			want: true,
+		},
+		"enabled: older KubeRay without the head condition falls back to state": {
+			gateEnabled: true,
+			status: rayv1.RayClusterStatus{
+				State:                 rayv1.Ready,
+				ReadyWorkerReplicas:   0,
+				DesiredWorkerReplicas: 1,
+			},
+			want: true,
+		},
+		"enabled: older KubeRay without the head condition and not ready": {
+			gateEnabled: true,
+			status: rayv1.RayClusterStatus{
+				State: rayv1.Failed,
+			},
+			want: false,
+		},
+		"enabled: autoscaling scale-up stays ready at the floor": {
+			gateEnabled: true,
+			rayClusterSpec: &rayv1.RayClusterSpec{
+				EnableInTreeAutoscaling: new(true),
+			},
+			status: rayv1.RayClusterStatus{
+				State:                 rayv1.Ready,
+				Conditions:            []metav1.Condition{headReady},
+				ReadyWorkerReplicas:   2,
+				MinWorkerReplicas:     2,
+				DesiredWorkerReplicas: 5,
+			},
+			want: true,
+		},
+		"enabled: autoscaling below the floor is not ready": {
+			gateEnabled: true,
+			rayClusterSpec: &rayv1.RayClusterSpec{
+				EnableInTreeAutoscaling: new(true),
+			},
+			status: rayv1.RayClusterStatus{
+				State:                 rayv1.Ready,
+				Conditions:            []metav1.Condition{headReady},
+				ReadyWorkerReplicas:   1,
+				MinWorkerReplicas:     2,
+				DesiredWorkerReplicas: 5,
+			},
+			want: false,
+		},
+	}
+
+	for name, tc := range testCases {
+		t.Run(name, func(t *testing.T) {
+			features.SetFeatureGateDuringTest(t, features.RayJobPodsReadyFromConditions, tc.gateEnabled)
+			job := &RayJob{
+				Spec:   rayv1.RayJobSpec{RayClusterSpec: tc.rayClusterSpec},
+				Status: rayv1.RayJobStatus{RayClusterStatus: tc.status},
+			}
+			if got := job.PodsReady(t.Context(), nil); got != tc.want {
+				t.Errorf("PodsReady() = %v, want %v", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestPodsReadyElastic(t *testing.T) {
+	headReady := metav1.Condition{
+		Type:               string(rayv1.HeadPodReady),
+		Status:             metav1.ConditionTrue,
+		Reason:             "HeadPodRunningAndReady",
+		LastTransitionTime: metav1.Now(),
+	}
+	// Two worker groups, one with two hosts per replica, so the counts are in
+	// pods: "small" is 3 replicas x 1 host and "multi" is 2 replicas x 2 hosts.
+	rayClusterSpec := &rayv1.RayClusterSpec{
+		EnableInTreeAutoscaling: new(true),
+		WorkerGroupSpecs: []rayv1.WorkerGroupSpec{
+			{GroupName: "small", Replicas: new(int32(3)), NumOfHosts: 1},
+			{GroupName: "multi", Replicas: new(int32(2)), NumOfHosts: 2},
+		},
+	}
+	elastic := map[string]string{workloadslicing.EnabledAnnotationKey: workloadslicing.EnabledAnnotationValue}
+
+	type granted struct {
+		small, multi int32
+		smallRetain  *int32
+		admitted     bool
+		missingMulti bool
+	}
+	makeWorkload := func(g granted) *kueue.Workload {
+		podSets := []kueue.PodSet{
+			*utiltestingapi.MakePodSet(headGroupPodSetName, 1).Obj(),
+			*utiltestingapi.MakePodSet("small", int(g.small)).Obj(),
+		}
+		small := utiltestingapi.MakePodSetAssignment("small").Count(g.small)
+		if g.smallRetain != nil {
+			small = small.PartialPreemptionRetainedCount(*g.smallRetain)
+		}
+		assignments := []kueue.PodSetAssignment{
+			utiltestingapi.MakePodSetAssignment(headGroupPodSetName).Count(1).Obj(),
+			small.Obj(),
+		}
+		if !g.missingMulti {
+			podSets = append(podSets, *utiltestingapi.MakePodSet("multi", int(g.multi)).Obj())
+			assignments = append(assignments, utiltestingapi.MakePodSetAssignment("multi").Count(g.multi).Obj())
+		}
+		return utiltestingapi.MakeWorkload("wl", "ns").
+			PodSets(podSets...).
+			ReserveQuotaAt(utiltestingapi.MakeAdmission("cq").PodSets(assignments...).Obj(), metav1.Now().Time).
+			AdmittedAt(g.admitted, metav1.Now().Time).
+			Obj()
+	}
+
+	testCases := map[string]struct {
+		annotations       map[string]string
+		partialPreemption bool
+		workload          *kueue.Workload
+		ready, desired    int32
+		want              bool
+	}{
+		"admitted scale-up, all granted workers ready": {
+			annotations: elastic,
+			workload:    makeWorkload(granted{small: 3, multi: 4, admitted: true}),
+			ready:       7, desired: 7,
+			want: true,
+		},
+		"a worker lost after an admitted scale-up is not ready": {
+			annotations: elastic,
+			workload:    makeWorkload(granted{small: 3, multi: 4, admitted: true}),
+			ready:       6, desired: 7,
+			want: false,
+		},
+		"a pending scale-up slice does not raise the target": {
+			annotations: elastic,
+			workload:    makeWorkload(granted{small: 3, multi: 4, admitted: true}),
+			ready:       7, desired: 11,
+			want: true,
+		},
+		"a scale-down the workload does not reflect yet": {
+			annotations: elastic,
+			workload:    makeWorkload(granted{small: 3, multi: 4, admitted: true}),
+			ready:       5, desired: 5,
+			want: true,
+		},
+		"partial preemption lowers the target": {
+			annotations:       elastic,
+			partialPreemption: true,
+			workload:          makeWorkload(granted{small: 3, multi: 4, smallRetain: new(int32(1)), admitted: true}),
+			ready:             5, desired: 7,
+			want: true,
+		},
+		"a retained count is ignored with partial preemption off": {
+			annotations: elastic,
+			workload:    makeWorkload(granted{small: 3, multi: 4, smallRetain: new(int32(1)), admitted: true}),
+			ready:       5, desired: 7,
+			want: false,
+		},
+		"no workload: the floor is used": {
+			annotations: elastic,
+			ready:       2, desired: 7,
+			want: true,
+		},
+		"workload not admitted: the floor is used": {
+			annotations: elastic,
+			workload:    makeWorkload(granted{small: 3, multi: 4, admitted: false}),
+			ready:       2, desired: 7,
+			want: true,
+		},
+		"not an elastic job: the floor is used": {
+			workload: makeWorkload(granted{small: 3, multi: 4, admitted: true}),
+			ready:    2, desired: 7,
+			want: true,
+		},
+		"a worker group missing from the admission: the floor is used": {
+			annotations: elastic,
+			workload:    makeWorkload(granted{small: 3, missingMulti: true, admitted: true}),
+			ready:       2, desired: 7,
+			want: true,
+		},
+	}
+
+	for name, tc := range testCases {
+		t.Run(name, func(t *testing.T) {
+			features.SetFeatureGateDuringTest(t, features.RayJobPodsReadyFromConditions, true)
+			features.SetFeatureGateDuringTest(t, features.ElasticJobsViaWorkloadSlices, true)
+			features.SetFeatureGateDuringTest(t, features.PartialPreemption, tc.partialPreemption)
+			job := &RayJob{
+				Spec: rayv1.RayJobSpec{RayClusterSpec: rayClusterSpec},
+				Status: rayv1.RayJobStatus{RayClusterStatus: rayv1.RayClusterStatus{
+					State:                 rayv1.Ready,
+					Conditions:            []metav1.Condition{headReady},
+					ReadyWorkerReplicas:   tc.ready,
+					MinWorkerReplicas:     2,
+					DesiredWorkerReplicas: tc.desired,
+				}},
+			}
+			job.SetAnnotations(tc.annotations)
+			if got := job.PodsReady(t.Context(), nil, jobframework.WithWorkload(tc.workload)); got != tc.want {
+				t.Errorf("PodsReady() = %v, want %v", got, tc.want)
 			}
 		})
 	}
