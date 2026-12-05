@@ -1104,8 +1104,11 @@ func (r *JobReconciler) objectToDeleteAfterDeactivation(ctx context.Context, job
 		return job.Object(), nil
 	}
 	// The owner can have other Workloads, such as the other groups of a
-	// LeaderWorkerSet. Keep it until the retention period of all of them has
-	// expired; the reconcile of the last one to expire deletes the owner.
+	// LeaderWorkerSet. Keep it until all of them were deactivated by Kueue and
+	// are past the retention period; the reconcile of the last one to expire
+	// deletes the owner. A finished Workload keeps the owner too, because the
+	// owner can still recreate it, as a DisaggregatedSet does for a slice that
+	// finished out of sync.
 	var workloads kueue.WorkloadList
 	if err := r.client.List(ctx, &workloads,
 		client.InNamespace(owner.GetNamespace()),
@@ -1115,9 +1118,6 @@ func (r *JobReconciler) objectToDeleteAfterDeactivation(ctx context.Context, job
 	}
 	for i := range workloads.Items {
 		ownedWl := &workloads.Items[i]
-		if !ownedWl.DeletionTimestamp.IsZero() || workload.IsFinished(ownedWl) {
-			continue
-		}
 		if !r.shouldHandleDeletionOfDeactivatedWorkload(ownedWl) || r.deactivationRetentionRemaining(ownedWl) > 0 {
 			return nil, nil
 		}
@@ -1146,7 +1146,12 @@ func (r *JobReconciler) handleWorkloadAfterDeactivatedPolicy(ctx context.Context
 			"Deleting job: deactivation retention period expired",
 			"retention", *r.workloadRetentionPolicy.AfterDeactivatedByKueue,
 		)
-		if err := r.client.Delete(ctx, object, client.PropagationPolicy(metav1.DeletePropagationBackground)); err != nil {
+		// The UID precondition keeps the delete from reaching an object that was
+		// recreated with the same name after it was read.
+		if err := r.client.Delete(ctx, object,
+			client.PropagationPolicy(metav1.DeletePropagationBackground),
+			client.Preconditions{UID: new(object.GetUID())},
+		); err != nil {
 			return 0, client.IgnoreNotFound(err)
 		}
 		r.record.Eventf(object, nil, corev1.EventTypeNormal, ReasonDeleted, "Deleted",
