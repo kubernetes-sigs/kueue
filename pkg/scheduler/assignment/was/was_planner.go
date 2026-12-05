@@ -65,7 +65,12 @@ func (p *wasPlanner) Plan(ctx context.Context, initialAssignment *flavorassigner
 		return
 	}
 
-	vPgs, err := wassim.BuildVirtualPodGroups(p.wl.Obj)
+	cq := p.snapshot.ClusterQueue(p.wl.ClusterQueue)
+	topologyLevels := make([][]string, 0, len(cq.TASFlavors))
+	for _, flavor := range cq.TASFlavors {
+		topologyLevels = append(topologyLevels, flavor.TopologyLevels())
+	}
+	vPgs, err := wassim.BuildVirtualPodGroups(p.wl.Obj, topologyLevels)
 	if err != nil {
 		plan.Error = fmt.Errorf("virtualization error: unable to build virtual pod groups: %w", err)
 		return
@@ -74,7 +79,6 @@ func (p *wasPlanner) Plan(ctx context.Context, initialAssignment *flavorassigner
 		return
 	}
 
-	cq := p.snapshot.ClusterQueue(p.wl.ClusterQueue)
 	pods, err := plan.Assignment.CandidateVirtualPods(p.wl, cq, vPgs)
 	if err != nil {
 		plan.Error = fmt.Errorf("virtualization error: unable to build virtual pods: %w", err)
