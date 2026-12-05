@@ -2236,6 +2236,14 @@ func TestClusterQueueForLocalQueue(t *testing.T) {
 			if diff := cmp.Diff(tc.wantFound, gotFound); diff != "" {
 				t.Errorf("Unexpected found (-want,+got):\n%s", diff)
 			}
+
+			var recordedCQ kueue.ClusterQueueReference
+			cache.RecordClusterQueueMetricsForLocalQueue(tc.lqKey, func(cqName kueue.ClusterQueueReference) {
+				recordedCQ = cqName
+			})
+			if diff := cmp.Diff(tc.wantCQ, recordedCQ); diff != "" {
+				t.Errorf("Unexpected recorded ClusterQueue (-want,+got):\n%s", diff)
+			}
 		})
 	}
 }
