@@ -39,6 +39,7 @@ import (
 	utiltestingapi "sigs.k8s.io/kueue/pkg/util/testing/v1beta2"
 	testingstatefulset "sigs.k8s.io/kueue/pkg/util/testingjobs/statefulset"
 	"sigs.k8s.io/kueue/test/util/behavioral"
+	"sigs.k8s.io/kueue/test/util/behavioral/integration"
 )
 
 var _ = ginkgo.Describe("StatefulSet Webhook", func() {
@@ -114,8 +115,7 @@ var _ = ginkgo.Describe("StatefulSet Webhook", func() {
 				g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(sts), created)).To(gomega.Succeed())
 				created.Spec.Template.Annotations[kueue.PodSetUnconstrainedTopologyAnnotation] = "true"
 				g.Expect(k8sClient.Update(ctx, created)).To(gomega.SatisfyAll(
-					utiltesting.BeForbiddenError(),
-					gomega.MatchError(gomega.ContainSubstring("spec.template.metadata.annotations")),
+					integration.BeForbiddenErrorWithMessage("spec.template.metadata.annotations"),
 					gomega.MatchError(gomega.ContainSubstring("must not contain more than one topology annotation")),
 				))
 			}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
@@ -136,13 +136,8 @@ var _ = ginkgo.Describe("StatefulSet Webhook", func() {
 					created.Spec.Template.Spec.Containers[0].Resources.Limits = corev1.ResourceList{
 						corev1.ResourceMemory: resource.MustParse("1Gi"),
 					}
-					g.Expect(k8sClient.Update(ctx, created)).To(gomega.SatisfyAll(
-						utiltesting.BeForbiddenError(),
-						gomega.MatchError(
-							gomega.ContainSubstring(
-								"spec.template.spec: Forbidden: "+jobframework.EffectiveRequestsChangedErrMessage,
-							),
-						),
+					g.Expect(k8sClient.Update(ctx, created)).To(integration.BeForbiddenErrorWithMessage(
+						"spec.template.spec: Forbidden: " + jobframework.EffectiveRequestsChangedErrMessage,
 					))
 				}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
 			})
@@ -189,12 +184,7 @@ var _ = ginkgo.Describe("StatefulSet Webhook", func() {
 					// A dry run keeps the StatefulSet unchanged when the webhook does not
 					// see the LimitRange yet, so that the next attempt still turns the init
 					// container into a sidecar.
-					g.Expect(k8sClient.Update(ctx, created, client.DryRunAll)).To(gomega.SatisfyAll(
-						utiltesting.BeForbiddenError(),
-						gomega.MatchError(gomega.ContainSubstring(
-							"spec.template.spec: Forbidden: "+jobframework.EffectiveRequestsChangedErrMessage+" (per pod: cpu: 2 -> 3)",
-						)),
-					))
+					g.Expect(k8sClient.Update(ctx, created, client.DryRunAll)).To(integration.BeForbiddenErrorWithMessage("spec.template.spec: Forbidden: " + jobframework.EffectiveRequestsChangedErrMessage + " (per pod: cpu: 2 -> 3)"))
 				}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
 			})
 		})
