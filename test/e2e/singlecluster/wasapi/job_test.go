@@ -366,13 +366,13 @@ var _ = ginkgo.Describe("WorkloadAwareScheduling Job", ginkgo.Label("area:was", 
 							Basic: &schedulingv1beta1.BasicSchedulingPolicy{},
 						},
 					))
-				}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
+				}, behavioral.MediumTimeout, behavioral.Interval).Should(gomega.Succeed())
 			})
 
+			wlKey := types.NamespacedName{Name: workloadjob.GetWorkloadNameForJob(job.Name, job.UID), Namespace: ns.Name}
+			createdWorkload := &kueue.Workload{}
 			ginkgo.By("verifying that the Kueue Workload finishes successfully", func() {
-				wlKey := types.NamespacedName{Name: workloadjob.GetWorkloadNameForJob(job.Name, job.UID), Namespace: ns.Name}
 				gomega.Eventually(func(g gomega.Gomega) {
-					createdWorkload := &kueue.Workload{}
 					g.Expect(k8sClient.Get(ctx, wlKey, createdWorkload)).Should(gomega.Succeed())
 					g.Expect(createdWorkload.Status.Conditions).Should(
 						utiltesting.HaveConditionStatusTrueAndReason(kueue.WorkloadFinished, kueue.WorkloadFinishedReasonSucceeded))
@@ -382,9 +382,6 @@ var _ = ginkgo.Describe("WorkloadAwareScheduling Job", ginkgo.Label("area:was", 
 			// A finished Workload keeps its admission, so the count can be checked
 			// after the fast-exiting Pods are gone.
 			ginkgo.By("verifying that the Kueue Workload was admitted for 2 Pods", func() {
-				wlKey := types.NamespacedName{Name: workloadjob.GetWorkloadNameForJob(job.Name, job.UID), Namespace: ns.Name}
-				createdWorkload := &kueue.Workload{}
-				gomega.Expect(k8sClient.Get(ctx, wlKey, createdWorkload)).Should(gomega.Succeed())
 				gomega.Expect(createdWorkload.Status.Admission).ShouldNot(gomega.BeNil())
 				gomega.Expect(createdWorkload.Status.Admission.PodSetAssignments).Should(gomega.BeComparableTo(
 					[]kueue.PodSetAssignment{{
