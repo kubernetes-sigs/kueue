@@ -281,7 +281,7 @@ func TestTASResidualPodAccountingSnapshot(t *testing.T) {
 			}
 			otherFlavor := snapshot.ClusterQueue("cq").TASFlavors["other-flavor"]
 			otherFlavor.storeMatchingLeaves(podSetMatchKey{WorkloadUID: "incoming", PodSetName: "main"}, nil, nil, nil, nil)
-			restore, found, _ := snapshot.SimulateResidualTASPodRelease(ctx, log,
+			restore, found, _, _ := snapshot.SimulateResidualTASPodRelease(ctx, log,
 				workload.NewInfo(log, utiltestingapi.MakeWorkload("incoming", "ns").Obj()))
 			if found != tc.enabled {
 				t.Fatalf("release probe found=%t, want %t", found, tc.enabled)

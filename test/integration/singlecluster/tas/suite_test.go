@@ -84,6 +84,10 @@ var _ = ginkgo.AfterSuite(func() {
 // manager setup. Tests that set it must reset it.
 var clusterQueueWatchers []core.ClusterQueueUpdateWatcher
 
+// residualTASPodDeletionTolerance, when positive, is passed to the scheduler
+// by the next manager setup. Tests that set it must reset it.
+var residualTASPodDeletionTolerance time.Duration
+
 func managerSetupWithConfig(
 	controllersCfg *config.Configuration,
 	resourceTransformations ...config.ResourceTransformation,
@@ -188,15 +192,21 @@ func managerSetupWithClientTransform(
 		err = cbReconciler.SetupWithManager(mgr)
 		gomega.Expect(err).NotTo(gomega.HaveOccurred())
 
+		schedulerOpts := []scheduler.Option{
+			scheduler.WithPreemptionExpectations(preemptionExpectations),
+			scheduler.WithFairSharing(controllersCfg.FairSharing),
+			scheduler.WithFailedTASReplacementRecoveryTimeout(waitforpodsready.RecoveryTimeout(controllersCfg.WaitForPodsReady)),
+			scheduler.WithCustomLabels(customLabels),
+		}
+		if residualTASPodDeletionTolerance > 0 {
+			schedulerOpts = append(schedulerOpts, scheduler.WithResidualTASPodDeletionTolerance(residualTASPodDeletionTolerance))
+		}
 		sched := scheduler.New(
 			queues,
 			cCache,
 			schedClient,
 			mgr.GetEventRecorder(constants.AdmissionName),
-			scheduler.WithPreemptionExpectations(preemptionExpectations),
-			scheduler.WithFairSharing(controllersCfg.FairSharing),
-			scheduler.WithFailedTASReplacementRecoveryTimeout(waitforpodsready.RecoveryTimeout(controllersCfg.WaitForPodsReady)),
-			scheduler.WithCustomLabels(customLabels),
+			schedulerOpts...,
 		)
 		err = mgr.Add(sched)
 		gomega.Expect(err).NotTo(gomega.HaveOccurred())
