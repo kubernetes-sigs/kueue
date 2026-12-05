@@ -101,6 +101,10 @@ var (
 	errWatchEstablishTimeout      = errors.New("watch establishment timed out")
 	errWatchEstablishInProgress   = errors.New("watch establishment is already in progress")
 	errClusterProfileAPINotServed = errors.New("the ClusterProfile API is not served")
+	errClusterProfileGateDisabled = errors.New("MultiKueueClusterProfile feature gate is disabled")
+	errTokenFileNotAllowed        = errors.New("tokenFile is not allowed")
+	errBearerTokenFileNotAllowed  = errors.New("bearerTokenFile is not allowed")
+	errKubeConfigPathEmpty        = errors.New("kubeconfig path must not be empty")
 
 	establishBackoff = utilwait.NewBackoff(initialEstablishTimeout, maxEstablishTimeout, 2, 0)
 )
@@ -1117,7 +1121,7 @@ func (c *clustersReconciler) Reconcile(ctx context.Context, req reconcile.Reques
 func (c *clustersReconciler) loadClientConfig(ctx context.Context, cluster *kueue.MultiKueueCluster) (*clientConfig, string, error) {
 	if cluster.Spec.ClusterSource.ClusterProfileRef != nil {
 		if !features.Enabled(features.MultiKueueClusterProfile) {
-			return nil, "MultiKueueClusterProfileFeatureDisabled", errors.New("MultiKueueClusterProfile feature gate is disabled")
+			return nil, "MultiKueueClusterProfileFeatureDisabled", errClusterProfileGateDisabled
 		}
 		restConfig, err := c.getRestConfigFromClusterProfile(ctx, cluster.Spec.ClusterSource.ClusterProfileRef)
 		if err != nil {
@@ -1156,7 +1160,7 @@ func validateKubeconfig(kubeconfig []byte) error {
 		for _, authInfo := range config.AuthInfos {
 			// Token is allowed due to service account tokens usage
 			if authInfo.TokenFile != "" {
-				return errors.New("tokenFile is not allowed")
+				return errTokenFileNotAllowed
 			}
 		}
 	}
@@ -1194,7 +1198,7 @@ func validateRestConfig(restConfig *rest.Config, opts validateRestConfigOptions)
 	// BearerTokenFile is not allowed.
 	// Instead BearerToken is allowed due to service account tokens usage.
 	if restConfig.BearerTokenFile != "" {
-		return errors.New("bearerTokenFile is not allowed")
+		return errBearerTokenFileNotAllowed
 	}
 	// lowercase the host to allow FQDN with uppercase letters
 	if !isValidHostname(strings.ToLower(restConfig.Host)) {
@@ -1290,7 +1294,7 @@ func validateKubeConfigPath(ctx context.Context, rawPath, allowedPrefix string) 
 		return rawPath, nil
 	}
 	if rawPath == "" {
-		return "", errors.New("kubeconfig path must not be empty")
+		return "", errKubeConfigPathEmpty
 	}
 
 	cleaned := filepath.Clean(rawPath)
