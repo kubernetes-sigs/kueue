@@ -37,6 +37,7 @@ import (
 	kubefeatures "k8s.io/kubernetes/pkg/features"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
+	kueuealpha "sigs.k8s.io/kueue/apis/kueue/v1alpha1"
 	kueue "sigs.k8s.io/kueue/apis/kueue/v1beta2"
 	"sigs.k8s.io/kueue/pkg/cache/scheduler/simulator"
 	"sigs.k8s.io/kueue/pkg/features"
@@ -1828,22 +1829,19 @@ func TestScheduleErrorHandling(t *testing.T) {
 		*wl2Base.Clone().Obj(),
 	}
 
-	cases := map[string]tasScheduleTestCase{
-		"error on initial getAssignments for a workload that requires preemption": {
-			// The quota is used by a lower-priority Workload, so the initial
-			// assignment is Preempt, and ScheduleWorkload fails with an error
-			// during nomination. No preemption is issued.
+	const plannerMessage = "failed to schedule workload: injected initial assignment failure"
+	preemptionQueue := utiltestingapi.MakeClusterQueue("tas-main").
+		Annotation(kueue.PreferredAssignmentPlannerAnnotation, string(kueue.KubeSchedulerDeepIntegration)).
+		Preemption(kueue.ClusterQueuePreemption{WithinClusterQueue: kueue.PreemptionPolicyLowerPriority}).
+		ResourceGroup(*utiltestingapi.MakeFlavorQuotas("tas-default").Resource(corev1.ResourceCPU, "1").Obj())
+	plannerFailure := func(cq *kueue.ClusterQueue, wantMessage string) tasScheduleTestCase {
+		high := wl1Base.Clone().Name("high")
+		low := wl1Base.Clone().Name("low-admitted").Priority(1).ReserveQuotaAt(&wl1Admission, now).AdmittedAt(true, now)
+		return tasScheduleTestCase{
 			nodes:           singleNode,
 			topologies:      []kueue.Topology{defaultSingleLevelTopology},
 			resourceFlavors: []kueue.ResourceFlavor{defaultTASFlavor},
-			clusterQueues: []kueue.ClusterQueue{
-				*utiltestingapi.MakeClusterQueue("tas-main").
-					Annotation(kueue.PreferredAssignmentPlannerAnnotation, string(kueue.KubeSchedulerDeepIntegration)).
-					Preemption(kueue.ClusterQueuePreemption{WithinClusterQueue: kueue.PreemptionPolicyLowerPriority}).
-					ResourceGroup(*utiltestingapi.MakeFlavorQuotas("tas-default").
-						Resource(corev1.ResourceCPU, "1").Obj()).
-					Obj(),
-			},
+			clusterQueues:   []kueue.ClusterQueue{*cq},
 			simulatorOverride: func() simulator.SchedulerSimulator {
 				return &mockWorkloadScheduler{
 					placementNode: "x1",
@@ -1851,49 +1849,14 @@ func TestScheduleErrorHandling(t *testing.T) {
 					swFailAt:      1,
 				}
 			},
-			workloads: []kueue.Workload{
-				*utiltestingapi.MakeWorkload("high", "default").
-					Queue("tas-main").
-					Priority(10).
-					PodSets(*utiltestingapi.MakePodSet("main", 1).
-						RequiredTopologyRequest(corev1.LabelHostname).
-						Request(corev1.ResourceCPU, "1").
-						Obj()).
-					Obj(),
-				*utiltestingapi.MakeWorkload("low-admitted", "default").
-					Queue("tas-main").
-					Priority(1).
-					ReserveQuotaAt(
-						utiltestingapi.MakeAdmission("tas-main").
-							PodSets(utiltestingapi.MakePodSetAssignment("main").
-								Assignment(corev1.ResourceCPU, "tas-default", "1").
-								TopologyAssignment(utiltestingapi.MakeTopologyAssignment(utiltas.Levels(&defaultSingleLevelTopology)).
-									Domain(utiltestingapi.MakeTopologyDomainAssignment([]string{"x1"}, 1).Obj()).
-									Obj()).
-								Obj()).
-							Obj(),
-						now,
-					).
-					AdmittedAt(true, now).
-					PodSets(*utiltestingapi.MakePodSet("main", 1).
-						RequiredTopologyRequest(corev1.LabelHostname).
-						Request(corev1.ResourceCPU, "1").
-						Obj()).
-					Obj(),
-			},
+			workloads: []kueue.Workload{*high.Obj(), *low.Obj()},
 			wantWorkloads: []kueue.Workload{
-				*utiltestingapi.MakeWorkload("high", "default").
-					Queue("tas-main").
-					Priority(10).
-					PodSets(*utiltestingapi.MakePodSet("main", 1).
-						RequiredTopologyRequest(corev1.LabelHostname).
-						Request(corev1.ResourceCPU, "1").
-						Obj()).
+				*high.Clone().
 					Condition(metav1.Condition{
 						Type:               kueue.WorkloadQuotaReserved,
 						Status:             metav1.ConditionFalse,
 						Reason:             kueue.WorkloadQuotaReservedReasonAssignmentError,
-						Message:            "failed to schedule workload: injected initial assignment failure",
+						Message:            wantMessage,
 						LastTransitionTime: metav1.NewTime(now),
 					}).
 					Condition(metav1.Condition{
@@ -1910,36 +1873,28 @@ func TestScheduleErrorHandling(t *testing.T) {
 						},
 					}).
 					Obj(),
-				*utiltestingapi.MakeWorkload("low-admitted", "default").
-					Queue("tas-main").
-					Priority(1).
-					ReserveQuotaAt(
-						utiltestingapi.MakeAdmission("tas-main").
-							PodSets(utiltestingapi.MakePodSetAssignment("main").
-								Assignment(corev1.ResourceCPU, "tas-default", "1").
-								TopologyAssignment(utiltestingapi.MakeTopologyAssignment(utiltas.Levels(&defaultSingleLevelTopology)).
-									Domain(utiltestingapi.MakeTopologyDomainAssignment([]string{"x1"}, 1).Obj()).
-									Obj()).
-								Obj()).
-							Obj(),
-						now,
-					).
-					AdmittedAt(true, now).
-					PodSets(*utiltestingapi.MakePodSet("main", 1).
-						RequiredTopologyRequest(corev1.LabelHostname).
-						Request(corev1.ResourceCPU, "1").
-						Obj()).
-					Obj(),
+				*low.Obj(),
 			},
 			wantInadmissibleLeft: map[kueue.ClusterQueueReference][]workload.Reference{
 				"tas-main": {"default/high"},
 			},
-			eventCmpOpts: cmp.Options{eventIgnoreMessage},
 			wantEvents: []utiltesting.EventRecord{
-				utiltesting.MakeEventRecord("default", "high", kueue.WorkloadQuotaReservedReasonAssignmentError, corev1.EventTypeWarning).Obj(),
+				utiltesting.MakeEventRecord("default", "high", kueue.WorkloadQuotaReservedReasonAssignmentError, corev1.EventTypeWarning).
+					Message(wantMessage).Obj(),
 			},
-			featureGates: deepIntegrationGates,
-		},
+			featureGates: map[featuregate.Feature]bool{
+				features.SchedulerLibraryIntegration:     true,
+				features.SchedulerLibraryDeepIntegration: true,
+				features.ConfigurablePreemptions:         true,
+			},
+		}
+	}
+	cases := map[string]tasScheduleTestCase{
+		"error on initial getAssignments for a workload that requires preemption": plannerFailure(preemptionQueue.Obj(), plannerMessage),
+		"planner and candidate search failures are both reported": plannerFailure(
+			preemptionQueue.Clone().Annotation(kueuealpha.PreemptionConfigNameAnnotation, "missing").Obj(),
+			plannerMessage+"; an error occurred while searching for preemption candidates. If the problem persists, contact your cluster administrator.",
+		),
 		"virtualization error on initial getAssignments for a workload without a TAS flavor": {
 			nodes:           singleNode,
 			resourceFlavors: []kueue.ResourceFlavor{*utiltestingapi.MakeResourceFlavor("non-tas").Obj()},
