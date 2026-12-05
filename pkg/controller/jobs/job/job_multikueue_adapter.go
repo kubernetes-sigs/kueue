@@ -130,13 +130,21 @@ func determineStatusUpdate(ctx context.Context, log logr.Logger, localJob, remot
 		log.V(3).Info("Performing the sync as the local Job is unsuspended")
 		status := mergeJobStatus(&localJob.Status, &remoteJob.Status)
 		// The API server rejects any startTime change on an unsuspended Job
-		// (RejectStartTimeUpdateForUnsuspendedJob). When the worker preempts
-		// and quickly re-admits the Workload, the worker Job gets a new (or
-		// cleared) startTime and a wholesale copy would fail every subsequent
-		// sync, leaving the manager Job active and holding quota. The manager
-		// startTime is informational only, so keep the local value.
+		// (RejectStartTimeUpdateForUnsuspendedJob) but allows nil-to-set, and
+		// Kueue does not set the manager startTime itself. Keep the local value
+		// only when set; otherwise take the worker's so a finished Job still
+		// has a startTime (RejectFinishedJobWithoutStartTime). After a quick
+		// worker-side preempt + re-admit the worker has a new or cleared
+		// startTime; the manager value is informational, so the local one wins.
+		// If the worker's completionTime precedes the manager startTime (clock
+		// skew), use the worker's startTime (RejectCompletionTimeBeforeStartTime).
 		// See https://github.com/kubernetes-sigs/kueue/issues/20446
-		status.StartTime = localJob.Status.StartTime
+		if localStartTime := localJob.Status.StartTime; localStartTime != nil {
+			status.StartTime = localStartTime
+			if status.CompletionTime != nil && status.CompletionTime.Before(localStartTime) {
+				status.StartTime = remoteJob.Status.StartTime
+			}
+		}
 		return status, false
 	}
 	remoteJobInfo := fromObject(remoteJob)
