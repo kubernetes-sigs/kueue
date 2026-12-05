@@ -3055,6 +3055,126 @@ func TestReconciler(t *testing.T) {
 					Obj(),
 			},
 		},
+		// The slice is deactivated but not yet evicted, so it still holds its admission.
+		// Its pending scale-up probe was already dropped because of the deactivation.
+		// The reconciler gets the deactivated slice, which must not start the job.
+		"suspended elastic job does not start on a deactivated admitted slice whose scale-up probe is dropped": {
+			featureGates: map[featuregate.Feature]bool{features.ElasticJobsViaWorkloadSlicesWithPartialReplicaScaleUp: true},
+			job: baseJobWrapper.Clone().
+				SetAnnotation(constants.ElasticJobAnnotation, "true").
+				UID("test-uid").
+				Obj(),
+			wantJob: *baseJobWrapper.Clone().
+				SetAnnotation(constants.ElasticJobAnnotation, "true").
+				UID("test-uid").
+				Obj(),
+			workloads: []kueue.Workload{
+				*baseWorkloadWrapper.Clone().
+					Name("admitted").
+					Active(false).
+					Labels(map[string]string{controllerconsts.JobUIDLabel: "test-uid"}).
+					ReserveQuotaAt(utiltestingapi.MakeAdmission(kueue.ClusterQueueReference(clusterQueueName)).PodSets(utiltestingapi.MakePodSetAssignment(kueue.DefaultPodSetName).Count(7).Obj()).Obj(), now).
+					AdmittedAt(true, now).
+					Obj(),
+			},
+			wantWorkloads: []kueue.Workload{
+				*baseWorkloadWrapper.Clone().
+					Name("admitted").
+					Active(false).
+					Labels(map[string]string{controllerconsts.JobUIDLabel: "test-uid"}).
+					ReserveQuotaAt(utiltestingapi.MakeAdmission(kueue.ClusterQueueReference(clusterQueueName)).PodSets(utiltestingapi.MakePodSetAssignment(kueue.DefaultPodSetName).Count(7).Obj()).Obj(), now).
+					AdmittedAt(true, now).
+					Obj(),
+			},
+		},
+		// The workload is deactivated but not yet evicted, so it still holds its admission.
+		// A job that is not elastic starts on it, and the eviction stops the job later.
+		"suspended job starts on a deactivated admitted workload that is not yet evicted": {
+			reconcilerOptions: []jobframework.Option{
+				jobframework.WithManageJobsWithoutQueueName(true),
+				jobframework.WithManagedJobsNamespaceSelector(labels.Everything()),
+			},
+			job: baseJobWrapper.DeepCopy(),
+			wantJob: *baseJobWrapper.Clone().
+				Suspend(false).
+				PodLabel(constants.PodSetLabel, string(kueue.DefaultPodSetName)).
+				PodLabel(constants.LocalQueueLabel, localQueueName).
+				PodLabel(constants.ClusterQueueLabel, clusterQueueName).
+				PodAnnotation(kueue.WorkloadAnnotation, "wl").
+				Obj(),
+			workloads: []kueue.Workload{
+				*baseWorkloadWrapper.Clone().
+					Active(false).
+					AdmittedAt(true, now).
+					Obj(),
+			},
+			wantWorkloads: []kueue.Workload{
+				*baseWorkloadWrapper.Clone().
+					Active(false).
+					AdmittedAt(true, now).
+					Obj(),
+			},
+			wantEvents: []utiltesting.EventRecord{
+				{
+					Key:       types.NamespacedName{Name: "job", Namespace: "ns"},
+					EventType: "Normal",
+					Reason:    "Started",
+					Message:   "Admitted by clusterQueue cq",
+				},
+			},
+		},
+		// The slice was deactivated after the scheduler picked its scale-up probe, and the probe was admitted anyway.
+		// The probe replaces the slice and becomes the job's workload, so the reconciler deactivates it before it finishes the slice.
+		// The job stays suspended.
+		"suspended elastic job does not start on a scale-up probe admitted after its slice was deactivated": {
+			featureGates: map[featuregate.Feature]bool{features.ElasticJobsViaWorkloadSlicesWithPartialReplicaScaleUp: true},
+			job: baseJobWrapper.Clone().
+				SetAnnotation(constants.ElasticJobAnnotation, "true").
+				UID("test-uid").
+				Obj(),
+			wantJob: *baseJobWrapper.Clone().
+				SetAnnotation(constants.ElasticJobAnnotation, "true").
+				UID("test-uid").
+				Obj(),
+			workloads: []kueue.Workload{
+				*baseWorkloadWrapper.Clone().
+					Name("admitted").
+					Active(false).
+					Labels(map[string]string{controllerconsts.JobUIDLabel: "test-uid"}).
+					ReserveQuotaAt(utiltestingapi.MakeAdmission(kueue.ClusterQueueReference(clusterQueueName)).PodSets(utiltestingapi.MakePodSetAssignment(kueue.DefaultPodSetName).Count(7).Obj()).Obj(), now).
+					AdmittedAt(true, now).
+					Obj(),
+				*baseWorkloadWrapper.Clone().
+					Name("probe").
+					Labels(map[string]string{controllerconsts.JobUIDLabel: "test-uid"}).
+					Annotation(workloadslicing.WorkloadSliceReplacementFor, "ns/admitted").
+					AdmittedAt(true, now).
+					Obj(),
+			},
+			wantWorkloads: []kueue.Workload{
+				*baseWorkloadWrapper.Clone().
+					Name("admitted").
+					Active(false).
+					Labels(map[string]string{controllerconsts.JobUIDLabel: "test-uid"}).
+					ReserveQuotaAt(utiltestingapi.MakeAdmission(kueue.ClusterQueueReference(clusterQueueName)).PodSets(utiltestingapi.MakePodSetAssignment(kueue.DefaultPodSetName).Count(7).Obj()).Obj(), now).
+					AdmittedAt(true, now).
+					Condition(metav1.Condition{
+						Type:    kueue.WorkloadFinished,
+						Status:  metav1.ConditionTrue,
+						Reason:  kueue.WorkloadSliceReplaced,
+						Message: "Replaced to accommodate a new workload slice",
+					}).
+					Obj(),
+				*baseWorkloadWrapper.Clone().
+					Name("probe").
+					Active(false).
+					Annotation(workloadslicing.WorkloadSliceDeactivatedForHandover, "ns/admitted").
+					Labels(map[string]string{controllerconsts.JobUIDLabel: "test-uid"}).
+					Annotation(workloadslicing.WorkloadSliceReplacementFor, "ns/admitted").
+					AdmittedAt(true, now).
+					Obj(),
+			},
+		},
 		"non-matching admitted workload is deleted": {
 			reconcilerOptions: []jobframework.Option{
 				jobframework.WithManageJobsWithoutQueueName(true),

@@ -65,6 +65,7 @@ import (
 	utiltesting "sigs.k8s.io/kueue/pkg/util/testing"
 	utiltestingapi "sigs.k8s.io/kueue/pkg/util/testing/v1beta2"
 	"sigs.k8s.io/kueue/pkg/workload"
+	"sigs.k8s.io/kueue/pkg/workloadslicing"
 	"sigs.k8s.io/kueue/test/util/behavioral"
 )
 
@@ -1740,6 +1741,104 @@ func TestUpdateRequeuesInadmissibleWorkloads(t *testing.T) {
 			reconciler.handleUpdate(ctx, event.TypedUpdateEvent[*kueue.Workload]{ObjectOld: tc.oldWl, ObjectNew: tc.newWl})
 			if got := requeuer.ProcessRequeues(ctx); got != tc.wantRequeued {
 				t.Errorf("requeued %d workloads, want %d", got, tc.wantRequeued)
+			}
+		})
+	}
+}
+
+// TestUpdateRequeuesProbeAfterSliceReactivation covers a workload slice that is reactivated while it still holds its admission.
+// The scheduler held back the pending scale-up probe of the slice while the slice was deactivated, and the deactivation already woke the probe once.
+// The slice is reactivated before the job reconciler deletes the probe, and no other event follows.
+// The slice is not in the queues, as after a restart, so only its admission names the ClusterQueue.
+func TestUpdateRequeuesProbeAfterSliceReactivation(t *testing.T) {
+	cases := map[string]struct {
+		workloadSlices bool
+		// deactivated is whether the slice is deactivated before the update under test.
+		deactivated bool
+		// withoutReservation is whether the slice released its reservation and finished while it was deactivated.
+		withoutReservation bool
+		wantRequeued       bool
+	}{
+		"admitted slice is reactivated": {
+			workloadSlices: true,
+			deactivated:    true,
+			wantRequeued:   true,
+		},
+		"elastic workload slices are disabled": {
+			deactivated: true,
+		},
+		"admitted slice stays active": {
+			workloadSlices: true,
+		},
+		"slice without a quota reservation is reactivated": {
+			workloadSlices:     true,
+			deactivated:        true,
+			withoutReservation: true,
+		},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			features.SetFeatureGateDuringTest(t, features.ElasticJobsViaWorkloadSlices, tc.workloadSlices)
+			ctx, log := utiltesting.ContextWithLog(t)
+			now := time.Now().Truncate(time.Second)
+			probe := utiltestingapi.MakeWorkload("new", "ns").
+				Queue("lq").
+				Annotation(workloadslicing.WorkloadSliceReplacementFor, "ns/old").
+				Request(corev1.ResourceCPU, "2").
+				Obj()
+			cl := utiltesting.NewClientBuilder().WithObjects(utiltesting.MakeNamespace("ns"), probe).Build()
+			cqCache := schdcache.New(cl)
+			qManager, requeuer := qcache.NewManagerForUnitTestsWithRequeuer(cl, cqCache,
+				qcache.WithPreemptionExpectations(preemptexpectations.New()))
+			reconciler := NewWorkloadReconciler(cl, qManager, cqCache, &utiltesting.EventRecorder{})
+			setupClusterQueue(ctx, t, cl, qManager, cqCache,
+				utiltestingapi.MakeClusterQueue("cq").QueueingStrategy(kueue.BestEffortFIFO).Active(metav1.ConditionTrue).Obj(), false)
+			setupLocalQueue(ctx, t, cl, qManager, utiltestingapi.MakeLocalQueue("lq", "ns").ClusterQueue("cq").Obj(), false)
+
+			releasedSlice := utiltestingapi.MakeWorkload("old", "ns").
+				Queue("lq").
+				Request(corev1.ResourceCPU, "1")
+			activeSlice := releasedSlice.Clone().
+				ReserveQuotaAt(utiltestingapi.MakeAdmission("cq").Obj(), now).
+				AdmittedAt(true, now)
+			if err := qManager.AddOrUpdateWorkload(ctx, log, probe); err != nil {
+				t.Fatalf("Adding the probe: %v", err)
+			}
+			requeuer.ProcessRequeues(ctx)
+			heads := qManager.Heads(ctx)
+			if len(heads) != 1 || workload.Key(heads[0].Obj) != workload.Key(probe) {
+				t.Fatalf("Got heads %v, want only the probe", heads)
+			}
+			qManager.RequeueWorkload(ctx, &heads[0].Info, qcache.RequeueReasonGeneric, qcache.QuotaReservedReason(kueue.WorkloadQuotaReservedReasonPendingEvaluation))
+
+			newSlice := activeSlice.Obj()
+			oldSlice := activeSlice.Clone().Label("unrelated", "change").Obj()
+			if tc.withoutReservation {
+				newSlice = releasedSlice.Obj()
+				oldSlice = releasedSlice.Clone().Active(false).Finished().Obj()
+			} else if tc.deactivated {
+				oldSlice = activeSlice.Clone().Active(false).Obj()
+			}
+			if tc.deactivated {
+				reconciler.handleUpdate(ctx, event.TypedUpdateEvent[*kueue.Workload]{ObjectOld: activeSlice.Obj(), ObjectNew: oldSlice})
+				requeuer.ProcessRequeues(ctx)
+				// The deactivation can wake the probe, and the scheduler holds it back again.
+				if workloadRefInDump(qManager.Dump(), "cq", workload.Key(probe)) {
+					heads = qManager.Heads(ctx)
+					qManager.RequeueWorkload(ctx, &heads[0].Info, qcache.RequeueReasonGeneric, qcache.QuotaReservedReason(kueue.WorkloadQuotaReservedReasonPendingEvaluation))
+				}
+			}
+			if !workloadRefInDump(qManager.DumpInadmissible(), "cq", workload.Key(probe)) {
+				t.Fatal("The probe is not held back as inadmissible before the update")
+			}
+
+			reconciler.handleUpdate(ctx, event.TypedUpdateEvent[*kueue.Workload]{ObjectOld: oldSlice, ObjectNew: newSlice})
+			requeuer.ProcessRequeues(ctx)
+			if got := workloadRefInDump(qManager.Dump(), "cq", workload.Key(probe)); got != tc.wantRequeued {
+				t.Errorf("Probe in the active queue = %v, want %v", got, tc.wantRequeued)
+			}
+			if !tc.withoutReservation && !cqCache.IsAdded(*workload.NewInfo(log, newSlice)) {
+				t.Error("The scheduler cache does not hold the reservation of the active slice")
 			}
 		})
 	}

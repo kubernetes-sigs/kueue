@@ -65,6 +65,9 @@ const (
 	RequeueReasonNoFit                  RequeueReason = "NoFit"
 	RequeueReasonPreemptionNoCandidates RequeueReason = "PreemptionNoCandidates"
 	RequeueReasonSnapshotFailed         RequeueReason = "SnapshotFailed"
+	// RequeueReasonReplacedSliceLookupFailed is used when the workload slice that a workload replaces could not be read.
+	// The workload waits in the inadmissible workloads for a delayed retry, also in StrictFIFO, like a workload with a Namespace mismatch.
+	RequeueReasonReplacedSliceLookupFailed RequeueReason = "ReplacedSliceLookupFailed"
 )
 
 // QuotaReservedReason represents the reason for the WorkloadQuotaReserved condition
@@ -851,7 +854,7 @@ func (c *ClusterQueue) RequeueIfNotPresent(ctx context.Context, wInfo *workload.
 	log := ctrl.LoggerFrom(ctx)
 	var immediate bool
 	if c.queueingStrategy == kueue.StrictFIFO {
-		immediate = reason != RequeueReasonNamespaceMismatch
+		immediate = reason != RequeueReasonNamespaceMismatch && reason != RequeueReasonReplacedSliceLookupFailed
 	} else {
 		immediate = reason == RequeueReasonFailedAfterNomination ||
 			reason == RequeueReasonSnapshotFailed ||
