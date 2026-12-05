@@ -89,7 +89,7 @@ helmCharts:
       enableMutatingAdmissionPolicy: true
 ```
 
-Replace `<FIXED_CHART_VERSION>` with a chart release containing this fix, set the target version to the Kubernetes version of the destination cluster, and run `kustomize build --enable-helm .`. Helm or Kustomize must first be able to retrieve the chart; for offline Kustomize builds, prefetch it under `charts/kueue-<FIXED_CHART_VERSION>/kueue`.
+Replace `<FIXED_CHART_VERSION>` with a chart version that can render MutatingAdmissionPolicy and its binding from the target Kubernetes version when API discovery is unavailable, set the target version to the Kubernetes version of the destination cluster, and run `kustomize build --enable-helm .`. Helm or Kustomize must first be able to retrieve the chart; for offline Kustomize builds, prefetch it under `charts/kueue-<FIXED_CHART_VERSION>/kueue`.
 
 ##### Verify that controller pods are running properly.
 

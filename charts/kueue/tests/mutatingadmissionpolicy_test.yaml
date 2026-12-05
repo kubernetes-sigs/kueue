@@ -64,8 +64,6 @@ tests:
       majorVersion: 1
       # helm-unittest appends .0, producing a vendor-style prerelease version.
       minorVersion: "36.2-gke.1100"
-      apiVersions:
-        - v1
     set:
       enableMutatingAdmissionPolicy: true
     asserts:
