@@ -218,7 +218,6 @@ func TestPreemptionEvaluatorPreemptionLimits(t *testing.T) {
 				tc.admitted[i].UID = types.UID(tc.admitted[i].Name)
 			}
 			cl := utiltesting.NewClientBuilder().
-				WithObjects(preemptionConfig).
 				WithLists(&kueue.WorkloadList{Items: tc.admitted}).
 				Build()
 			cqCache := schdcache.New(cl)
@@ -244,7 +243,7 @@ func TestPreemptionEvaluatorPreemptionLimits(t *testing.T) {
 			}
 			preemptor := workload.NewInfo(log, unitWl.Clone().Name("a_incoming").Obj())
 			preemptor.ClusterQueue = "a"
-			evaluator := NewEvaluatorForPreemptionConfig(ctx, log, testingclock.NewFakeClock(now), cl, preemptionLimits, preemptionExpectations, preemptionConfig.Name, preemptor, candidatesByName)
+			evaluator := NewEvaluatorForPreemptionConfig(ctx, log, testingclock.NewFakeClock(now), preemptionConfig, preemptionLimits, preemptionExpectations, preemptor, candidatesByName)
 
 			// When
 			calls := 1
@@ -473,11 +472,7 @@ func TestPreemptionEvaluatorPreemptionLimitsRetryAt(t *testing.T) {
 			for i := range tc.admitted {
 				tc.admitted[i].UID = types.UID(tc.admitted[i].Name)
 			}
-			builder := utiltesting.NewClientBuilder().WithLists(&kueue.WorkloadList{Items: tc.admitted})
-			if tc.config != nil {
-				builder = builder.WithObjects(tc.config)
-			}
-			cl := builder.Build()
+			cl := utiltesting.NewClientBuilder().WithLists(&kueue.WorkloadList{Items: tc.admitted}).Build()
 			cqCache := schdcache.New(cl)
 			cqCache.AddOrUpdateResourceFlavor(log, utiltestingapi.MakeResourceFlavor("default").Obj())
 			for _, cq := range clusterQueues {
@@ -499,7 +494,7 @@ func TestPreemptionEvaluatorPreemptionLimitsRetryAt(t *testing.T) {
 			if tc.config != nil {
 				preemptor := workload.NewInfo(log, unitWl.Clone().Name("a_incoming").Obj())
 				preemptor.ClusterQueue = "a"
-				evaluator = NewEvaluatorForPreemptionConfig(ctx, log, testingclock.NewFakeClock(now), cl, limitsSnapshot, preemptexpectations.New(), tc.config.Name, preemptor, candidatesByName)
+				evaluator = NewEvaluatorForPreemptionConfig(ctx, log, testingclock.NewFakeClock(now), tc.config, limitsSnapshot, preemptexpectations.New(), preemptor, candidatesByName)
 			}
 
 			frsPerCall := tc.frsPerCall
