@@ -35,6 +35,7 @@ import (
 	"sigs.k8s.io/kueue/pkg/controller/jobs/leaderworkerset"
 	"sigs.k8s.io/kueue/pkg/controller/jobs/pod/constants"
 	"sigs.k8s.io/kueue/pkg/features"
+	utilpod "sigs.k8s.io/kueue/pkg/util/pod"
 	utiltesting "sigs.k8s.io/kueue/pkg/util/testing"
 	utiltestingapi "sigs.k8s.io/kueue/pkg/util/testing/v1beta2"
 	testinglws "sigs.k8s.io/kueue/pkg/util/testingjobs/leaderworkerset"
@@ -539,5 +540,136 @@ var _ = ginkgo.Describe("LeaderWorkerSet controller", ginkgo.Label("job:leaderwo
 			}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
 			gomega.Expect(createdLWS.Labels).NotTo(gomega.HaveKey(controllerconstants.QueueLabel))
 		})
+	})
+})
+
+var _ = ginkgo.Describe("LeaderWorkerSet controller with ObjectRetentionPolicies", ginkgo.Label("job:leaderworkerset", "area:jobs"), func() {
+	var (
+		ns *corev1.Namespace
+		fl *kueue.ResourceFlavor
+		cq *kueue.ClusterQueue
+		lq *kueue.LocalQueue
+	)
+
+	ginkgo.BeforeEach(func() {
+		fwk.StartManagerForSpec(ctx, cfg, managerSetup(
+			jobframework.WithKubeServerVersion(serverVersionFetcher),
+			jobframework.WithEnabledFrameworks([]string{"leaderworkerset.x-k8s.io/leaderworkerset", "pod"}),
+			jobframework.WithObjectRetentionPolicies(&configapi.ObjectRetentionPolicies{
+				Workloads: &configapi.WorkloadRetentionPolicy{
+					AfterDeactivatedByKueue: &metav1.Duration{},
+				},
+			}),
+		))
+		ns = behavioral.CreateNamespaceFromPrefixWithLog(ctx, k8sClient, "lws-retention-")
+
+		fl = utiltestingapi.MakeResourceFlavor("fl").Obj()
+		behavioral.MustCreate(ctx, k8sClient, fl)
+
+		cq = utiltestingapi.MakeClusterQueue("cq").
+			ResourceGroup(*utiltestingapi.MakeFlavorQuotas(fl.Name).
+				Resource(corev1.ResourceCPU, "9").
+				Obj()).
+			Obj()
+		behavioral.MustCreate(ctx, k8sClient, cq)
+
+		lq = utiltestingapi.MakeLocalQueue("lq", ns.Name).ClusterQueue(cq.Name).Obj()
+		behavioral.MustCreate(ctx, k8sClient, lq)
+	})
+
+	ginkgo.AfterEach(func() {
+		gomega.Expect(behavioral.DeleteNamespace(ctx, k8sClient, ns)).To(gomega.Succeed())
+		behavioral.ExpectObjectToBeDeleted(ctx, k8sClient, cq, true)
+		behavioral.ExpectObjectToBeDeleted(ctx, k8sClient, fl, true)
+	})
+
+	ginkgo.It("Should delete the LeaderWorkerSet only after the Workloads of all groups are deactivated by Kueue", func() {
+		lws := testinglws.MakeLeaderWorkerSet("test-lws", ns.Name).
+			Queue(lq.Name).
+			Replicas(2).
+			Request(corev1.ResourceCPU, "100m").
+			RolloutStrategy(leaderworkersetv1.RollingUpdateStrategyType).
+			Obj()
+		behavioral.MustCreate(ctx, k8sClient, lws)
+
+		createdLWS := &leaderworkersetv1.LeaderWorkerSet{}
+		gomega.Eventually(func(g gomega.Gomega) {
+			g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(lws), createdLWS)).Should(gomega.Succeed())
+			g.Expect(createdLWS.UID).ShouldNot(gomega.BeEmpty())
+		}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
+
+		wlKey0 := types.NamespacedName{Name: leaderworkerset.GetWorkloadName(createdLWS.UID, createdLWS.Name, "0"), Namespace: ns.Name}
+		wlKey1 := types.NamespacedName{Name: leaderworkerset.GetWorkloadName(createdLWS.UID, createdLWS.Name, "1"), Namespace: ns.Name}
+		wl := &kueue.Workload{}
+		gomega.Eventually(func(g gomega.Gomega) {
+			g.Expect(k8sClient.Get(ctx, wlKey0, wl)).Should(gomega.Succeed())
+			g.Expect(wl.Status.Admission).ShouldNot(gomega.BeNil())
+			g.Expect(k8sClient.Get(ctx, wlKey1, wl)).Should(gomega.Succeed())
+			g.Expect(wl.Status.Admission).ShouldNot(gomega.BeNil())
+		}, behavioral.LongTimeout, behavioral.Interval).Should(gomega.Succeed())
+
+		ginkgo.By("Manually creating the underlying StatefulSet a real LeaderWorkerSet controller would create")
+		sts := testingstatefulset.MakeStatefulSet(createdLWS.Name, ns.Name).
+			Label(leaderworkersetv1.SetNameLabelKey, createdLWS.Name).
+			Obj()
+		behavioral.MustCreate(ctx, k8sClient, sts)
+
+		ginkgo.By("Deactivating the Workload of group 0 the way Kueue does when the requeuing limit is exceeded")
+		gomega.Eventually(func(g gomega.Gomega) {
+			g.Expect(k8sClient.Get(ctx, wlKey0, wl)).Should(gomega.Succeed())
+			workload.SetDeactivationTarget(wl, kueue.WorkloadRequeuingLimitExceeded, "exceeding the maximum number of re-queuing retries")
+			g.Expect(k8sClient.Status().Update(ctx, wl)).Should(gomega.Succeed())
+		}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
+		gomega.Eventually(func(g gomega.Gomega) {
+			g.Expect(k8sClient.Get(ctx, wlKey0, wl)).Should(gomega.Succeed())
+			g.Expect(workload.IsEvictedDueToDeactivationByKueue(wl)).Should(gomega.BeTrue())
+		}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
+
+		ginkgo.By("Creating the Pod of group 0 a real StatefulSet controller would recreate")
+		pod0 := testingjobspod.MakePod(createdLWS.Name+"-0", ns.Name).
+			OwnerReference(sts.Name, appsv1.SchemeGroupVersion.WithKind("StatefulSet")).
+			Label(leaderworkersetv1.SetNameLabelKey, createdLWS.Name).
+			Label(leaderworkersetv1.GroupIndexLabelKey, "0").
+			Gate(constants.SchedulingGateName).
+			KueueFinalizer().
+			Obj()
+		behavioral.MustCreate(ctx, k8sClient, pod0)
+		gotPod := &corev1.Pod{}
+		gomega.Eventually(func(g gomega.Gomega) {
+			g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(pod0), gotPod)).Should(gomega.Succeed())
+			g.Expect(utilpod.GetPodGroupName(gotPod)).Should(gomega.Equal(wlKey0.Name))
+		}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
+
+		ginkgo.By("Checking that the Pod and the LeaderWorkerSet are kept while group 1 is admitted")
+		gomega.Consistently(func(g gomega.Gomega) {
+			g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(pod0), gotPod)).Should(gomega.Succeed())
+			g.Expect(gotPod.DeletionTimestamp).Should(gomega.BeNil())
+			g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(lws), createdLWS)).Should(gomega.Succeed())
+			g.Expect(createdLWS.DeletionTimestamp).Should(gomega.BeNil())
+		}, behavioral.ConsistentDuration, behavioral.ShortInterval).Should(gomega.Succeed())
+
+		ginkgo.By("Deactivating the Workload of group 1")
+		gomega.Eventually(func(g gomega.Gomega) {
+			g.Expect(k8sClient.Get(ctx, wlKey1, wl)).Should(gomega.Succeed())
+			workload.SetDeactivationTarget(wl, kueue.WorkloadRequeuingLimitExceeded, "exceeding the maximum number of re-queuing retries")
+			g.Expect(k8sClient.Status().Update(ctx, wl)).Should(gomega.Succeed())
+		}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
+		gomega.Eventually(func(g gomega.Gomega) {
+			g.Expect(k8sClient.Get(ctx, wlKey1, wl)).Should(gomega.Succeed())
+			g.Expect(workload.IsEvictedDueToDeactivationByKueue(wl)).Should(gomega.BeTrue())
+		}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
+
+		ginkgo.By("Creating the Pod of group 1 a real StatefulSet controller would recreate")
+		pod1 := testingjobspod.MakePod(createdLWS.Name+"-1", ns.Name).
+			OwnerReference(sts.Name, appsv1.SchemeGroupVersion.WithKind("StatefulSet")).
+			Label(leaderworkersetv1.SetNameLabelKey, createdLWS.Name).
+			Label(leaderworkersetv1.GroupIndexLabelKey, "1").
+			Gate(constants.SchedulingGateName).
+			KueueFinalizer().
+			Obj()
+		behavioral.MustCreate(ctx, k8sClient, pod1)
+
+		ginkgo.By("Checking that the LeaderWorkerSet is deleted")
+		behavioral.ExpectObjectToBeDeleted(ctx, k8sClient, createdLWS, false)
 	})
 })

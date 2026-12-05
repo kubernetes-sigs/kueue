@@ -207,6 +207,10 @@ kubectl get jobs -n default
   Deletion of deactivated workloads may cascade to objects not created by Kueue,
   since deleting the parent Workload owner (e.g. JobSet) can trigger garbage-collection of dependent resources.
   If you manually / automatically deactivate the Workload by specifying `.spec.active=false`, `afterDeactivatedByKueue` is _NOT_ effective.
+- For a StatefulSet, Kueue deletes the StatefulSet itself.
+  An object with several Workloads, such as a LeaderWorkerSet with one Workload per group,
+  is deleted only after all of its Workloads have been deactivated by Kueue and their retention periods have expired.
+  Until then, the Pods of a deactivated Workload stay gated.
 - If a retention duration is mis-configured (invalid duration),
   the controller will fail to start.
 - Deletion is handled synchronously in the reconciliation loop; in
