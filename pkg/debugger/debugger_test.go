@@ -18,11 +18,15 @@ package debugger
 
 import (
 	"context"
+	"strings"
 	"testing"
 
+	"github.com/go-logr/logr/funcr"
 	"github.com/google/go-cmp/cmp"
+	"github.com/google/go-cmp/cmp/cmpopts"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/component-base/featuregate"
+	ctrl "sigs.k8s.io/controller-runtime"
 
 	qcache "sigs.k8s.io/kueue/pkg/cache/queue"
 	schdcache "sigs.k8s.io/kueue/pkg/cache/scheduler"
@@ -60,7 +64,13 @@ func TestDumpAllDoesNotInvokeSchedulerSimulator(t *testing.T) {
 	for name, tc := range cases {
 		t.Run(name, func(t *testing.T) {
 			features.SetFeatureGatesDuringTest(t, tc.featureGates)
-			ctx, _ := utiltesting.ContextWithLog(t)
+			var loggedErrors []string
+			logger := funcr.NewJSON(func(obj string) {
+				if strings.Contains(obj, `"error"`) || strings.Contains(obj, "Failed to build snapshot") {
+					loggedErrors = append(loggedErrors, obj)
+				}
+			}, funcr.Options{})
+			ctx := ctrl.LoggerInto(t.Context(), logger)
 
 			factory := &spySimulatorFactory{}
 			cl := utiltesting.NewFakeClient()
@@ -72,6 +82,9 @@ func TestDumpAllDoesNotInvokeSchedulerSimulator(t *testing.T) {
 
 			if diff := cmp.Diff(0, factory.calls); diff != "" {
 				t.Errorf("NewSimulator call count mismatch (-want,+got):\n%s", diff)
+			}
+			if diff := cmp.Diff([]string(nil), loggedErrors, cmpopts.EquateEmpty()); diff != "" {
+				t.Errorf("unexpected error logs (-want,+got):\n%s", diff)
 			}
 		})
 	}

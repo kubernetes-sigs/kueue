@@ -2609,6 +2609,10 @@ func (s *stubSimulatorFactory) NewSimulator(_ context.Context, _ []*corev1.Node,
 	return &stubSchedulerSimulator{}, nil
 }
 
+func isDRAWrapped(v any) bool {
+	return v != nil && reflect.TypeOf(v).Elem().PkgPath() == "sigs.k8s.io/kueue/pkg/cache/scheduler/dra"
+}
+
 // The device check wraps whichever simulator the cache holds, so it is available to a
 // cluster that does not run the scheduler library. Its gate no longer names that one.
 func TestSnapshotWrapsTheDeviceCheckOnEitherSimulator(t *testing.T) {
@@ -2657,9 +2661,6 @@ func TestSnapshotWrapsTheDeviceCheckOnEitherSimulator(t *testing.T) {
 			}
 			if got := snap.SchedulerSimulator != nil; got != sliEnabled {
 				t.Errorf("snapshot SchedulerSimulator set = %v, want %v", got, sliEnabled)
-			}
-			isDRAWrapped := func(v any) bool {
-				return v != nil && reflect.TypeOf(v).Elem().PkgPath() == "sigs.k8s.io/kueue/pkg/cache/scheduler/dra"
 			}
 			if got := isDRAWrapped(snap.NativeNodeEvaluator); got != tc.wantNativeChecker {
 				t.Errorf("snapshot NativeNodeEvaluator wrapped by DRA checker = %v, want %v", got, tc.wantNativeChecker)
@@ -2761,9 +2762,6 @@ func TestSnapshotWithoutSchedulerSimulator(t *testing.T) {
 				if diff := cmp.Diff(tc.wantNewSimCalls, factory.calls); diff != "" {
 					t.Errorf("NewSimulator call count mismatch (-want,+got):\n%s", diff)
 				}
-			}
-			isDRAWrapped := func(v any) bool {
-				return v != nil && reflect.TypeOf(v).Elem().PkgPath() == "sigs.k8s.io/kueue/pkg/cache/scheduler/dra"
 			}
 			if got := isDRAWrapped(snap.NativeNodeEvaluator); got != tc.wantNativeWrapped {
 				t.Errorf("snapshot NativeNodeEvaluator wrapped by DRA checker = %v, want %v", got, tc.wantNativeWrapped)
