@@ -561,11 +561,8 @@ func (c *Controller) buildPodTemplate(ctx context.Context, wl *kueue.Workload, n
 		// Deep-copy: podset.Merge mutates in place and ps.Template aliases wl.Spec.PodSets.
 		Template: *ps.Template.DeepCopy(),
 	}
-	// PodTemplates forbid ephemeral containers, and they request no resources.
-	newPt.Template.Spec.EphemeralContainers = nil
 	sanitizeProvisioningRequestPodTemplate(&newPt.Template, wl)
-	addPlaceholderVolumes(&newPt.Template.Spec, findDanglingVolumeMounts(&newPt.Template.Spec))
-	fillEmptyContainerImages(&newPt.Template.Spec)
+	admissioncheck.PreparePodSpecForPodTemplate(&newPt.Template.Spec)
 
 	// set the controller reference to workload so that the template is not left orphaned
 	// if the ProvisioningRequest creation fails. The ownership is later transferred to the
@@ -583,55 +580,6 @@ func (c *Controller) buildPodTemplate(ctx context.Context, wl *kueue.Workload, n
 	workload.UseLimitsAsMissingRequestsInPod(&newPt.Template.Spec)
 
 	return newPt, nil
-}
-
-// findDanglingVolumeMounts returns the names of volumes that are mounted by containers but missing from spec.Volumes.
-func findDanglingVolumeMounts(spec *corev1.PodSpec) []string {
-	volumes := sets.New[string]()
-	for _, v := range spec.Volumes {
-		volumes.Insert(v.Name)
-	}
-	var names []string
-	for _, containers := range [][]corev1.Container{spec.InitContainers, spec.Containers} {
-		for _, c := range containers {
-			for _, m := range c.VolumeMounts {
-				if volumes.Has(m.Name) {
-					continue
-				}
-				volumes.Insert(m.Name)
-				names = append(names, m.Name)
-			}
-		}
-	}
-	return names
-}
-
-// addPlaceholderVolumes adds an emptyDir volume for each name. Controllers such as StatefulSet and
-// LeaderWorkerSet (volumeClaimTemplates) and JobSet (volumeClaimPolicies) add those volumes only to the
-// Pods they create, so the API server rejects a PodTemplate whose volumeMounts have no matching volume.
-// The placeholder is optimistic: it does not model the real volume's storage or topology constraints.
-// shortcut: volumeDevices (block-mode claims) are not handled; emptyDir cannot back a device, so they
-// need a PVC/ephemeral placeholder if required.
-func addPlaceholderVolumes(spec *corev1.PodSpec, names []string) {
-	for _, name := range names {
-		spec.Volumes = append(spec.Volumes, corev1.Volume{Name: name, EmptyDir: &corev1.EmptyDirVolumeSource{}})
-	}
-}
-
-// fillEmptyContainerImages sets a placeholder image on every container and
-// init container without an image. The Ray integration mirrors the sidecars
-// KubeRay injects into the head Pod (autoscaler, RayJob submitter) without an
-// image, so the API server rejects the PodTemplate with "image: Required
-// value". The PodTemplate is used only for scheduling simulation, so the image
-// is never pulled. The Workload is not changed.
-func fillEmptyContainerImages(spec *corev1.PodSpec) {
-	for _, cs := range [][]corev1.Container{spec.Containers, spec.InitContainers} {
-		for i := range cs {
-			if cs[i].Image == "" {
-				cs[i].Image = placeholderImage
-			}
-		}
-	}
 }
 
 // setAdmissionCheckRetry sets the admission check to Retry using the
