@@ -2211,6 +2211,55 @@ func TestPodsReadyCountsReadyExecutorPods(t *testing.T) {
 	}
 }
 
+// TestPodsReadyManagedByMultiKueue covers the manager cluster, which has the
+// status copied from the worker cluster but none of the executor pods.
+func TestPodsReadyManagedByMultiKueue(t *testing.T) {
+	baseSparkApp := sparkapplicationtesting.MakeSparkApplication("sparkapp", "ns").
+		ExecutorInstances(2).
+		SubmissionID("sub-1")
+	testCases := map[string]struct {
+		sparkApp *sparkappv1beta2.SparkApplication
+		want     bool
+	}{
+		"managed by MultiKueue, running": {
+			sparkApp: baseSparkApp.Clone().
+				ManagedBy(kueue.MultiKueueControllerName).
+				AppState(sparkappv1beta2.ApplicationStateRunning).
+				Obj(),
+			want: true,
+		},
+		"managed by MultiKueue, submitted": {
+			sparkApp: baseSparkApp.Clone().
+				ManagedBy(kueue.MultiKueueControllerName).
+				AppState(sparkappv1beta2.ApplicationStateSubmitted).
+				Obj(),
+			want: false,
+		},
+		"managed by the Spark Operator, running": {
+			sparkApp: baseSparkApp.Clone().
+				ManagedBy(sparkcommon.SparkOperatorManagerName).
+				AppState(sparkappv1beta2.ApplicationStateRunning).
+				Obj(),
+			want: false,
+		},
+		"managedBy is not set, running": {
+			sparkApp: baseSparkApp.Clone().
+				AppState(sparkappv1beta2.ApplicationStateRunning).
+				Obj(),
+			want: false,
+		},
+	}
+	for name, tc := range testCases {
+		t.Run(name, func(t *testing.T) {
+			ctx, _ := utiltesting.ContextWithLog(t)
+			c := utiltesting.NewClientBuilder().Build()
+			if got := (*SparkApplication)(tc.sparkApp).PodsReady(ctx, c); got != tc.want {
+				t.Errorf("PodsReady() = %v, want %v", got, tc.want)
+			}
+		})
+	}
+}
+
 func TestExecutorPodChanged(t *testing.T) {
 	base := testingpod.MakePod("e1", "ns").StatusPhase(corev1.PodRunning).Obj()
 	ready := base.DeepCopy()
