@@ -1010,8 +1010,14 @@ func TestValidateUpdate(t *testing.T) {
 			newObj:       baseDS.Clone().Roles(sidecarRole).RoleStatus("prefill", 1).Obj(),
 		},
 		"turning an init container into a sidecar with a pod-level limit": {
+			// The sidecar is added to the regular containers, so the aggregate
+			// grows from 1 to 2 even though the pod-level limit is 4.
 			oldObj: baseDS.Clone().Roles(initRole.Clone().PodLevelLimit(corev1.ResourceCPU, "4")).RoleStatus("prefill", 1).Obj(),
 			newObj: baseDS.Clone().Roles(sidecarRole.Clone().PodLevelLimit(corev1.ResourceCPU, "4")).RoleStatus("prefill", 1).Obj(),
+			wantErr: field.ErrorList{
+				field.Forbidden(role0LWTPath.Child("leaderTemplate", "spec"), ""),
+				field.Forbidden(role0LWTPath.Child("workerTemplate", "spec"), ""),
+			}.ToAggregate(),
 		},
 		"turning an init container without requests into a sidecar": {
 			oldObj: baseDS.Clone().Roles(initRoleWithoutRequests).RoleStatus("prefill", 1).Obj(),
