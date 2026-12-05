@@ -2781,3 +2781,36 @@ func TestFindLatestActiveWorkload(t *testing.T) {
 		})
 	}
 }
+
+// A deactivated slice that the probe does not replace does not get that probe deleted.
+// Only the slice named by the probe's replacement annotation decides whether the probe is cancelled.
+func TestDeleteReplacementsOfDeactivatedSlicesKeepsProbeOfActiveSlice(t *testing.T) {
+	ctx, _ := utiltesting.ContextWithLog(t)
+	now := time.Now().Truncate(time.Second)
+	unrelated := utiltestingapi.MakeWorkload(testJobObject.Name+"-0", testJobObject.Namespace).
+		OwnerReference(testJobGVK, testJobObject.Name, string(testJobObject.UID)).
+		Finalizers(kueue.ResourceInUseFinalizerName).
+		Creation(now.Add(-2 * time.Minute)).
+		PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 1).Request(corev1.ResourceCPU, "1").Obj()).
+		Active(false).
+		EvictedAt(now).
+		Obj()
+	slice, probe := deactivatedSliceAndProbe(now)
+	slice.Spec.Active = new(true)
+	clnt := testWorkloadClientBuilder().WithObjects(unrelated, slice, probe).Build()
+
+	got, err := deleteReplacementsOfDeactivatedSlices(ctx, clnt, []kueue.Workload{*unrelated, *slice, *probe})
+	if err != nil {
+		t.Fatalf("deleteReplacementsOfDeactivatedSlices() error = %v, want none", err)
+	}
+	if len(got) != 3 {
+		t.Errorf("deleteReplacementsOfDeactivatedSlices() returned %d workloads, want all 3", len(got))
+	}
+	gotProbe := &kueue.Workload{}
+	if err := clnt.Get(ctx, client.ObjectKeyFromObject(probe), gotProbe); err != nil {
+		t.Fatalf("Getting the probe: %v", err)
+	}
+	if !gotProbe.DeletionTimestamp.IsZero() {
+		t.Errorf("The probe of an active slice was deleted because another slice is deactivated")
+	}
+}
