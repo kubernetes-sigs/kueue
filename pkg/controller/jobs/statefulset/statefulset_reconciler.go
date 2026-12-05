@@ -66,7 +66,7 @@ const (
 	podBatchPeriod = time.Second
 )
 
-// +kubebuilder:rbac:groups="apps",resources=statefulsets,verbs=get;list;watch
+// +kubebuilder:rbac:groups="apps",resources=statefulsets,verbs=get;list;watch;delete
 
 var (
 	_ jobframework.JobReconcilerInterface = (*Reconciler)(nil)

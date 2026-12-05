@@ -1117,6 +1117,59 @@ var _ = ginkgo.Describe("StatefulSet controller", ginkgo.Label("job:statefulset"
 
 		behavioral.ExpectLQWorkloadCreationLatencyMetric(lq, "StatefulSet", 1)
 	})
+
+	ginkgo.Context("When the deactivation retention period is set", func() {
+		ginkgo.BeforeEach(func() {
+			managementOptions = []jobframework.Option{
+				jobframework.WithObjectRetentionPolicies(&configapi.ObjectRetentionPolicies{
+					Workloads: &configapi.WorkloadRetentionPolicy{
+						AfterDeactivatedByKueue: &metav1.Duration{},
+					},
+				}),
+			}
+		})
+
+		ginkgo.It("Should delete the StatefulSet when its Workload is deactivated by Kueue", func() {
+			sts := testingstatefulset.MakeStatefulSet("test-sts", ns.Name).
+				Queue("lq").Replicas(1).Request(corev1.ResourceCPU, "100m").Obj()
+			behavioral.MustCreate(ctx, k8sClient, sts)
+
+			createdSTS := &appsv1.StatefulSet{}
+			gomega.Eventually(func(g gomega.Gomega) {
+				g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(sts), createdSTS)).Should(gomega.Succeed())
+				g.Expect(createdSTS.UID).ShouldNot(gomega.BeEmpty())
+			}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
+			wlKey := types.NamespacedName{
+				Name: statefulset.GetWorkloadName(createdSTS.UID, createdSTS.Name), Namespace: ns.Name,
+			}
+			wl := &kueue.Workload{}
+			gomega.Eventually(func(g gomega.Gomega) {
+				g.Expect(k8sClient.Get(ctx, wlKey, wl)).Should(gomega.Succeed())
+				g.Expect(wl.Status.Admission).ShouldNot(gomega.BeNil())
+			}, behavioral.LongTimeout, behavioral.Interval).Should(gomega.Succeed())
+
+			ginkgo.By("Deactivating the Workload the way Kueue does when the requeuing limit is exceeded")
+			gomega.Eventually(func(g gomega.Gomega) {
+				g.Expect(k8sClient.Get(ctx, wlKey, wl)).Should(gomega.Succeed())
+				workload.SetDeactivationTarget(wl, kueue.WorkloadRequeuingLimitExceeded, "exceeding the maximum number of re-queuing retries")
+				g.Expect(k8sClient.Status().Update(ctx, wl)).Should(gomega.Succeed())
+			}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
+			gomega.Eventually(func(g gomega.Gomega) {
+				g.Expect(k8sClient.Get(ctx, wlKey, wl)).Should(gomega.Succeed())
+				g.Expect(workload.IsEvictedDueToDeactivationByKueue(wl)).Should(gomega.BeTrue())
+			}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
+
+			ginkgo.By("Creating the Pod a real StatefulSet controller would recreate")
+			pod := testingjobspod.MakePod("test-sts-0", ns.Name).
+				OwnerReferenceWithUID(createdSTS.Name, appsv1.SchemeGroupVersion.WithKind("StatefulSet"), string(createdSTS.UID)).
+				Annotation(constants.SuspendedByParentAnnotation, statefulset.FrameworkName).
+				Obj()
+			behavioral.MustCreate(ctx, k8sClient, pod)
+
+			ginkgo.By("Checking that the StatefulSet is deleted")
+			behavioral.ExpectObjectToBeDeleted(ctx, k8sClient, createdSTS, false)
+		})
+	})
 })
 
 var _ = ginkgo.Describe("StatefulSet controller with annotationKeysToCopy", ginkgo.Label("job:statefulset", "area:jobs"), func() {
