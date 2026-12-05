@@ -139,6 +139,8 @@ type MergeOptions struct {
 
 type MergeOption func(*MergeOptions)
 
+// WithIgnoreNodeSelectorConflicts makes Merge keep the existing nodeSelector
+// value for a key that the merged info sets to a different value.
 func WithIgnoreNodeSelectorConflicts() MergeOption {
 	return func(o *MergeOptions) {
 		o.IgnoreNodeSelectorConflicts = true
@@ -175,14 +177,7 @@ func (podSetInfo *PodSetInfo) Merge(o PodSetInfo, options ...MergeOption) error 
 
 func mergeNodeSelector(dst *map[string]string, src map[string]string, ignoreConflicts bool) error {
 	if ignoreConflicts {
-		if *dst == nil && src != nil {
-			*dst = make(map[string]string, len(src))
-		}
-		for k, v := range src {
-			if _, exists := (*dst)[k]; !exists {
-				(*dst)[k] = v
-			}
-		}
+		utilmaps.MergeKeepExisting(dst, src, nil)
 		return nil
 	}
 	if err := utilmaps.HaveConflict(*dst, src); err != nil {

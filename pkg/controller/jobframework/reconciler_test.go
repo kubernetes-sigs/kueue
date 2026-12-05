@@ -1675,10 +1675,10 @@ func TestEquivalentToWorkload(t *testing.T) {
 			want:         false,
 		},
 		"admitted implicit TAS workload with flavor nodeLabels conflict remains equivalent": {
-			featureGates: map[featuregate.Feature]bool{features.TopologyAwareScheduling: true},
 			clientObjects: []client.Object{
 				utiltestingapi.MakeResourceFlavor("tas-flavor").
 					NodeLabel("node-group", "other").
+					TopologyName("default").
 					Obj(),
 			},
 			job: tasConflictJob,
