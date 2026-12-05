@@ -621,21 +621,12 @@ func addPlaceholderVolumes(spec *corev1.PodSpec, names []string) {
 	}
 }
 
-// dropUnbackedVolumeDevices removes every container or init container
-// volumeDevice whose volume is not a PersistentVolumeClaim or Ephemeral volume,
-// the only sources that the API server accepts for a volumeDevice.
-//
-// Block-mode StatefulSet or LeaderWorkerSet volumeClaimTemplates and JobSet
-// spec.volumeClaimPolicies are used through volumeDevices whose
-// PersistentVolumeClaim volume only the owning controller adds to the Pods.
-// An emptyDir placeholder cannot back a device, and a PersistentVolumeClaim or
-// Ephemeral placeholder would refer to a claim that does not exist and fail the
-// VolumeBinding check in the cluster-autoscaler simulation, so the device is
-// dropped instead.
-//
-// Like addPlaceholderVolumes, it only changes templates that the API server
-// would otherwise reject, and it is optimistic: the capacity check ignores the
-// storage and topology constraints of the dropped devices.
+// dropUnbackedVolumeDevices removes volumeDevices whose volume is not a PersistentVolumeClaim
+// or Ephemeral volume, because the API server rejects them. StatefulSet and LeaderWorkerSet add
+// block-mode volumeClaimTemplate volumes only to the Pods they create, and a placeholder claim
+// would fail VolumeBinding in the cluster-autoscaler simulation.
+// Like addPlaceholderVolumes, this is optimistic: it ignores the storage and topology
+// constraints of the dropped devices.
 func dropUnbackedVolumeDevices(spec *corev1.PodSpec) {
 	blockVolumes := sets.New[string]()
 	for _, v := range spec.Volumes {
