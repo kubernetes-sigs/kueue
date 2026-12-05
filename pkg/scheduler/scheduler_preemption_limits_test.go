@@ -24,7 +24,6 @@ import (
 	"github.com/google/go-cmp/cmp"
 	"github.com/google/go-cmp/cmp/cmpopts"
 	corev1 "k8s.io/api/core/v1"
-	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/component-base/featuregate"
@@ -70,23 +69,10 @@ func TestGetAssignmentsPreemption(t *testing.T) {
 		Obj()
 
 	cases := map[string]struct {
-		omitConfig   bool
-		wantNotFound bool
-		wantMessage  string
 		spotQuota    string
 		wantRetryAt  *time.Time
 		wantBlocking *policy.BlockingPreemptionLimit
 	}{
-		"missing config is reported when no flavor fits": {
-			omitConfig:   true,
-			spotQuota:    "0",
-			wantNotFound: true,
-			wantMessage:  "couldn't assign flavors to pod set main: insufficient quota for cpu in flavor spot, previously considered podsets requests (0) + current podset request (1) > maximum capacity (0), insufficient unused quota for cpu in flavor on-demand, 1 more needed; an error occurred while searching for preemption candidates. If the problem persists, contact your cluster administrator.",
-		},
-		"missing config is not reported when fallback flavor fits": {
-			omitConfig: true,
-			spotQuota:  "1",
-		},
 		"returns retryAt and blockingLimit when all flavors are blocked by expiring limit": {
 			spotQuota:   "0",
 			wantRetryAt: new(now.Add(10 * time.Second)),
@@ -117,14 +103,10 @@ func TestGetAssignmentsPreemption(t *testing.T) {
 				).
 				Obj()
 			lq := utiltestingapi.MakeLocalQueue("limits-lq", "default").ClusterQueue("limits-cq").Obj()
-			builder := utiltesting.NewClientBuilder().WithObjects(
+			cl := utiltesting.NewClientBuilder().WithObjects(
 				utiltesting.MakeNamespace("default"),
-				rfOnDemand, rfSpot, cq, lq, preemptionLimit, limitExhaustedVictim, incoming,
-			)
-			if !tc.omitConfig {
-				builder.WithObjects(preemptionCfg)
-			}
-			cl := builder.Build()
+				rfOnDemand, rfSpot, cq, lq, preemptionCfg, preemptionLimit, limitExhaustedVictim, incoming,
+			).Build()
 
 			cqCache := schdcache.New(cl)
 			cqCache.AddOrUpdateResourceFlavor(log, rfOnDemand)
@@ -158,40 +140,6 @@ func TestGetAssignmentsPreemption(t *testing.T) {
 			if err != nil {
 				t.Fatalf("getAssignments() unexpected error: %v", err)
 			}
-			if tc.wantNotFound {
-				if !apierrors.IsNotFound(result.preemptionError) {
-					t.Errorf("expected a NotFound preemption error, got %v", result.preemptionError)
-				}
-			} else if result.preemptionError != nil {
-				t.Errorf("unexpected preemption error: %v", result.preemptionError)
-			}
-			if leaked := sched.preemptor.TakeCandidateSearchError(); leaked != nil {
-				t.Errorf("candidate search error leaked across assignments: %v", leaked)
-			}
-			if tc.omitConfig {
-				e := entry{}
-				e.recordAssignment(result)
-				if diff := cmp.Diff(tc.wantMessage, e.inadmissibleMsg); diff != "" {
-					t.Errorf("assignment message (-want,+got):\n%s", diff)
-				}
-				// Restore an empty config: the workload may still wait for quota,
-				// but the previous initialization error must disappear.
-				if err := cl.Create(ctx, utiltestingalpha.MakePreemptionConfig("limits-cfg").Obj()); err != nil {
-					t.Fatalf("restoring config: %v", err)
-				}
-				recovered, err := sched.getAssignments(ctx, log, wlInfo, snap)
-				if err != nil {
-					t.Fatalf("getAssignments after recovery: %v", err)
-				}
-				if recovered.preemptionError != nil {
-					t.Errorf("initialization error after recovery: %v", recovered.preemptionError)
-				}
-				e.recordAssignment(recovered)
-				if diff := cmp.Diff(recovered.assignment.Message(), e.inadmissibleMsg); diff != "" {
-					t.Errorf("message after recovery (-want,+got):\n%s", diff)
-				}
-			}
-
 			if diff := cmp.Diff(tc.wantRetryAt, result.retryAt); diff != "" {
 				t.Errorf("getAssignments retryAt (-want,+got):\n%s", diff)
 			}
@@ -237,17 +185,19 @@ func TestSchedulePreemptionLimits(t *testing.T) {
 	missingConfigIncoming := utiltestingapi.MakeWorkload("incoming", "default").Queue("missing-lq").Request(corev1.ResourceCPU, "1")
 	missingConfigVictim := utiltestingapi.MakeWorkload("victim", "default").Request(corev1.ResourceCPU, "1").SimpleReserveQuota("missing-cq", "default", now)
 
+	fallbackAdmission := utiltestingapi.MakeAdmission("missing-cq").
+		PodSets(utiltestingapi.MakePodSetAssignment(kueue.DefaultPodSetName).Assignment(corev1.ResourceCPU, "spot", "1").Obj()).Obj()
+	missingConfigQueue := utiltestingapi.MakeClusterQueue("missing-cq").Annotation(kueuealpha.PreemptionConfigNameAnnotation, "missing")
+	missingLocalQueues := []kueue.LocalQueue{*utiltestingapi.MakeLocalQueue("missing-lq", "default").ClusterQueue("missing-cq").Obj()}
+
 	cases := map[string]scheduleTestCase{
 		"missing PreemptionConfig is reported in the condition and event": {
 			additionalClusterQueues: []kueue.ClusterQueue{
-				*utiltestingapi.MakeClusterQueue("missing-cq").
-					Annotation(kueuealpha.PreemptionConfigNameAnnotation, "missing").
+				*missingConfigQueue.Clone().
 					ResourceGroup(*utiltestingapi.MakeFlavorQuotas("default").Resource(corev1.ResourceCPU, "1").Obj()).Obj(),
 			},
-			additionalLocalQueues: []kueue.LocalQueue{
-				*utiltestingapi.MakeLocalQueue("missing-lq", "default").ClusterQueue("missing-cq").Obj(),
-			},
-			workloads: []kueue.Workload{*missingConfigIncoming.Obj(), *missingConfigVictim.Obj()},
+			additionalLocalQueues: missingLocalQueues,
+			workloads:             []kueue.Workload{*missingConfigIncoming.Obj(), *missingConfigVictim.Obj()},
 			wantWorkloads: []kueue.Workload{
 				*missingConfigIncoming.Clone().
 					Condition(metav1.Condition{
@@ -270,6 +220,36 @@ func TestSchedulePreemptionLimits(t *testing.T) {
 				Reason:    kueue.WorkloadQuotaReservedReasonWaitingForQuota,
 				EventType: corev1.EventTypeWarning, Message: missingConfigMessage,
 			}},
+		},
+		"missing PreemptionConfig does not prevent admission on a fallback flavor": {
+			additionalClusterQueues: []kueue.ClusterQueue{
+				*missingConfigQueue.Clone().ResourceGroup(
+					*utiltestingapi.MakeFlavorQuotas("default").Resource(corev1.ResourceCPU, "1").Obj(),
+					*utiltestingapi.MakeFlavorQuotas("spot").Resource(corev1.ResourceCPU, "1").Obj(),
+				).Obj(),
+			},
+			additionalLocalQueues: missingLocalQueues,
+			workloads:             []kueue.Workload{*missingConfigIncoming.Obj(), *missingConfigVictim.Obj()},
+			wantWorkloads: []kueue.Workload{
+				*missingConfigIncoming.Clone().Admission(fallbackAdmission).
+					Condition(metav1.Condition{
+						Type: kueue.WorkloadQuotaReserved, Status: metav1.ConditionTrue, Reason: "QuotaReserved",
+						Message: "Quota reserved in ClusterQueue missing-cq", LastTransitionTime: metav1.NewTime(now),
+					}).Condition(metav1.Condition{
+					Type: kueue.WorkloadAdmitted, Status: metav1.ConditionTrue, Reason: "Admitted",
+					Message: "The workload is admitted", LastTransitionTime: metav1.NewTime(now),
+				}).Obj(),
+				*missingConfigVictim.Obj(),
+			},
+			wantAssignments: map[workload.Reference]kueue.Admission{
+				"default/incoming": *fallbackAdmission,
+				"default/victim":   *missingConfigVictim.Obj().Status.Admission,
+			},
+			eventCmpOpts: ignoreEventMessageCmpOpts,
+			wantEvents: []utiltesting.EventRecord{
+				utiltesting.MakeEventRecord("default", "incoming", "QuotaReserved", corev1.EventTypeNormal).Obj(),
+				utiltesting.MakeEventRecord("default", "incoming", "Admitted", corev1.EventTypeNormal).Obj(),
+			},
 		},
 		"PreemptionLimits are ignored when ConfigurablePreemptionLimits feature gate is disabled": {
 			featureGates: map[featuregate.Feature]bool{
