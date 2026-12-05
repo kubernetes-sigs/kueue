@@ -308,7 +308,8 @@ func (j *SparkApplication) RestorePodSetsInfo(ctx context.Context, podSetsInfo [
 			sparkPodSpec.NodeSelector = maps.Clone(podSetInfo.NodeSelector)
 			changed = true
 		}
-		if !slices.Equal(sparkPodSpec.Tolerations, podSetInfo.Tolerations) {
+		// Toleration.TolerationSeconds is a pointer, so compare values, not addresses.
+		if !apiequality.Semantic.DeepEqual(sparkPodSpec.Tolerations, podSetInfo.Tolerations) {
 			sparkPodSpec.Tolerations = slices.Clone(podSetInfo.Tolerations)
 			changed = true
 		}
