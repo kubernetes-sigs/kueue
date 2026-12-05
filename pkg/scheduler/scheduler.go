@@ -30,6 +30,8 @@ import (
 	"github.com/go-logr/logr"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	apimeta "k8s.io/apimachinery/pkg/api/meta"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/sets"
 	"k8s.io/client-go/tools/events"
@@ -725,12 +727,14 @@ func skipOverlappingOrNoLongerFits(
 	if preemptedWorkloads.HasAny(e.preemptionTargets) {
 		e.markSkipped("Workload has overlapping preemption targets with another workload")
 		e.quotaReservedReason = kueue.WorkloadQuotaReservedReasonWaitingForQuota
+		e.skippedForCycle = true
 		skippedPreemptions[cqName]++
 		return true
 	}
 	if !fits {
 		e.markSkipped("Workload no longer fits after processing another workload")
 		e.quotaReservedReason = kueue.WorkloadQuotaReservedReasonWaitingForQuota
+		e.skippedForCycle = true
 		if mode == flavorassigner.Preempt {
 			skippedPreemptions[cqName]++
 		}
@@ -936,6 +940,10 @@ type entry struct {
 	clusterQueueSnapshot *schdcache.ClusterQueueSnapshot
 	quotaReservedReason  string
 	skipStatusUpdate     bool
+	// skippedForCycle marks an entry skipped only because of other entries
+	// processed earlier in the same cycle. Its message describes this cycle,
+	// so it does not replace an existing message with the same reason.
+	skippedForCycle bool
 	// waitingForOverlappingPreemptions marks an entry deferred because its
 	// recomputed assignment relies on earlier overlapping preemptions completing.
 	waitingForOverlappingPreemptions bool
@@ -1575,7 +1583,14 @@ func (s *Scheduler) requeueAndUpdate(ctx context.Context, e entry) {
 		wl := e.Obj.DeepCopy()
 		condReason := workload.UnadmittedWorkloadReasonWithFallback(e.quotaReservedReason, "Pending")
 		if err := workloadpatching.PatchAdmissionStatus(ctx, s.client, wl, s.clock, func(wl *kueue.Workload) (bool, error) {
-			updated := workload.UnsetQuotaReservationWithCondition(wl, condReason, e.inadmissibleMsg, s.clock.Now())
+			msg := e.inadmissibleMsg
+			if e.skippedForCycle {
+				// Keep the current message so that a message-only change does not cost an API call.
+				if c := apimeta.FindStatusCondition(wl.Status.Conditions, kueue.WorkloadQuotaReserved); c != nil && c.Status == metav1.ConditionFalse && c.Reason == condReason {
+					msg = c.Message
+				}
+			}
+			updated := workload.UnsetQuotaReservationWithCondition(wl, condReason, msg, s.clock.Now())
 			if workload.PropagateResourceRequests(wl, &e.Info, s.resourceFormatter) {
 				updated = true
 			}
