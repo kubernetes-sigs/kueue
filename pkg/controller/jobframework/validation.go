@@ -496,6 +496,12 @@ func ValidateWaitForPodsReadyAnnotation(obj client.Object, maxTimeoutOnWorkload 
 	if err != nil {
 		return field.ErrorList{field.Invalid(waitForPodsReadyAnnotationPath, annotationValue, fmt.Sprintf("must be a valid JSON object: %v", err))}
 	}
+	return validateWaitForPodsReadyConfig(cfg, annotationValue, maxTimeoutOnWorkload)
+}
+
+// validateWaitForPodsReadyConfig checks the values of an already parsed
+// wait-for-pods-ready annotation. It does not check the feature gate.
+func validateWaitForPodsReadyConfig(cfg *waitforpodsready.WorkloadLevelConfig, annotationValue string, maxTimeoutOnWorkload *metav1.Duration) field.ErrorList {
 	var allErrs field.ErrorList
 	if cfg != nil {
 		if cfg.Timeout == nil && cfg.RecoveryTimeout == nil {
@@ -518,6 +524,24 @@ func ValidateWaitForPodsReadyAnnotation(obj client.Object, maxTimeoutOnWorkload 
 	}
 
 	return allErrs
+}
+
+// parseValidWaitForPodsReady returns the WaitForPodsReady configuration from the
+// annotation on obj, or an error when the webhook would reject the annotation.
+// An object created while WorkloadLevelWaitForPodsReady was disabled can carry
+// such an annotation, and copying it to the Workload spec would make the API
+// server reject the Workload. The maximum timeout is a webhook policy that the
+// Workload API does not enforce, so it is not checked here.
+func parseValidWaitForPodsReady(obj client.Object) (*kueue.WaitForPodsReady, error) {
+	annotationValue := obj.GetAnnotations()[constants.WaitForPodsReadyAnnotation]
+	cfg, err := waitforpodsready.ParseAnnotation(annotationValue)
+	if err != nil {
+		return nil, err
+	}
+	if errs := validateWaitForPodsReadyConfig(cfg, annotationValue, nil); len(errs) > 0 {
+		return nil, errs.ToAggregate()
+	}
+	return waitforpodsready.ToWaitForPodsReady(cfg), nil
 }
 
 func validateImmutablePodGroupPodSpecPath(newShape, oldShape map[string]any, fieldPath *field.Path) field.ErrorList {

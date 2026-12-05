@@ -1620,9 +1620,9 @@ const (
 // warrants: WaitForPodsReadyEventUpdated or WaitForPodsReadyEventCleared, or WaitForPodsReadyEventNone
 // when the change is silent (for example removing an annotation that is redundant with the spec).
 func SyncWaitForPodsReady(ctx context.Context, obj client.Object, wl *kueue.Workload) (persist bool, event WaitForPodsReadyEvent) {
-	desiredCfg, err := waitforpodsready.ParseWaitForPodsReady(obj)
+	desiredCfg, err := parseValidWaitForPodsReady(obj)
 	if err != nil {
-		ctrl.LoggerFrom(ctx).V(3).Info("Failed to parse WaitForPodsReady annotation", "error", err)
+		ctrl.LoggerFrom(ctx).V(3).Info("Invalid WaitForPodsReady annotation; leaving workload WaitForPodsReady unchanged", "error", err)
 		return false, WaitForPodsReadyEventNone
 	}
 
