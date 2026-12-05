@@ -31,7 +31,12 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/utils/ptr"
 	ctrl "sigs.k8s.io/controller-runtime"
+	"sigs.k8s.io/controller-runtime/pkg/builder"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/event"
+	"sigs.k8s.io/controller-runtime/pkg/handler"
+	"sigs.k8s.io/controller-runtime/pkg/predicate"
+	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
 	kueue "sigs.k8s.io/kueue/apis/kueue/v1beta2"
 	"sigs.k8s.io/kueue/pkg/controller/jobframework"
@@ -84,8 +89,8 @@ func NewJob() jobframework.GenericJob {
 
 var NewReconciler = jobframework.NewGenericReconcilerFactory(NewJob,
 	func(b *builder.Builder, _ client.Client) *builder.Builder {
-		// PodsReady and the executor count of an elastic job are taken from the executor pods,
-		// as the Spark Operator does not report every executor in the SparkApplication status.
+		// PodsReady is taken from the executor pods, as the Spark Operator does not report
+		// every executor in the SparkApplication status.
 		return b.Watches(&corev1.Pod{}, handler.EnqueueRequestsFromMapFunc(executorPodToSparkApplication),
 			builder.WithPredicates(predicate.Funcs{UpdateFunc: executorPodChanged}))
 	},
@@ -436,6 +441,19 @@ func (j *SparkApplication) readyExecutors(ctx context.Context, c client.Client) 
 
 func podReady(pod *corev1.Pod) bool {
 	return utilpod.HasCondition(pod, &corev1.PodCondition{Type: corev1.PodReady, Status: corev1.ConditionTrue})
+}
+
+// listExecutorPods lists the executor pods of the current submission.
+func (j *SparkApplication) listExecutorPods(ctx context.Context, c client.Client) (*corev1.PodList, error) {
+	var pods corev1.PodList
+	if err := c.List(ctx, &pods, client.InNamespace(j.Namespace), client.MatchingLabels{
+		sparkcommon.LabelSparkAppName: j.Name,
+		sparkcommon.LabelSparkRole:    sparkcommon.SparkRoleExecutor,
+		sparkcommon.LabelSubmissionID: j.Status.SubmissionID,
+	}, client.UnsafeDisableDeepCopy); err != nil {
+		return nil, err
+	}
+	return &pods, nil
 }
 
 func SetupIndexes(ctx context.Context, indexer client.FieldIndexer) error {
