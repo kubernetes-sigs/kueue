@@ -271,7 +271,7 @@ func TestBuildPodTemplateVolumeDevices(t *testing.T) {
 				},
 			},
 		},
-		// A volumeClaimTemplate overrides a same-name pod template volume.
+		// A StatefulSet volumeClaimTemplate replaces a pod template volume with the same name, so the Workload can keep an emptyDir for a device.
 		"device whose volume is an emptyDir is dropped": {
 			podSet: utiltestingapi.MakePodSet("workers", 1).Volumes(emptyDir).
 				Containers(corev1.Container{Name: "c", Image: "image", VolumeDevices: []corev1.VolumeDevice{stateDevice}}).Obj(),
