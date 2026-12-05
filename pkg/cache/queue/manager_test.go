@@ -112,11 +112,11 @@ func TestLocalQueuePendingWorkloadsCountsEachParentOnce(t *testing.T) {
 	now := time.Now().Truncate(time.Second)
 	parent := utiltestingapi.MakeWorkload("parent", defaultNamespace).UID("parent").Queue("lq").
 		ParentVariant().Creation(now.Add(5 * time.Second)).Obj()
-	variant := func(i int) *kueue.Workload {
-		return utiltestingapi.MakeWorkload(fmt.Sprintf("variant-%d", i), defaultNamespace).Queue("lq").
-			ControllerReference(kueue.SchemeGroupVersion.WithKind("Workload"), "parent", "parent").
-			Creation(now.Add(time.Duration(i) * time.Second)).Obj()
-	}
+	variantBase := utiltestingapi.MakeWorkload("", defaultNamespace).Queue("lq").
+		ControllerReference(kueue.SchemeGroupVersion.WithKind("Workload"), "parent", "parent")
+	variant0 := variantBase.Clone().Name("variant-0").Creation(now).Obj()
+	variant1 := variantBase.Clone().Name("variant-1").Creation(now.Add(time.Second)).Obj()
+	variant2 := variantBase.Clone().Name("variant-2").Creation(now.Add(2 * time.Second)).Obj()
 	regular := utiltestingapi.MakeWorkload("regular", defaultNamespace).Queue("lq").
 		Creation(now.Add(10 * time.Second)).Obj()
 	lq := utiltestingapi.MakeLocalQueue("lq", defaultNamespace).ClusterQueue("cq").Obj()
@@ -168,8 +168,7 @@ func TestLocalQueuePendingWorkloadsCountsEachParentOnce(t *testing.T) {
 		{
 			name: "Variant updated",
 			do: func(ctx context.Context, log logr.Logger, m *Manager) {
-				updated := variant(0)
-				updated.Labels = map[string]string{"updated": "true"}
+				updated := variantBase.Clone().Name("variant-0").Creation(now).Label("updated", "true").Obj()
 				if err := m.AddOrUpdateWorkload(ctx, log, updated); err != nil && !errors.Is(err, ErrClusterQueueDoesNotExist) {
 					t.Fatalf("AddOrUpdateWorkload() = %v", err)
 				}
@@ -210,8 +209,8 @@ func TestLocalQueuePendingWorkloadsCountsEachParentOnce(t *testing.T) {
 		{
 			name: "two Variants deleted",
 			do: func(_ context.Context, log logr.Logger, m *Manager) {
-				m.DeleteWorkload(log, workload.Key(variant(0)))
-				m.DeleteWorkload(log, workload.Key(variant(1)))
+				m.DeleteWorkload(log, workload.Key(variant0))
+				m.DeleteWorkload(log, workload.Key(variant1))
 			},
 			wantPending:        2,
 			wantPendingGateOff: 3,
@@ -222,7 +221,7 @@ func TestLocalQueuePendingWorkloadsCountsEachParentOnce(t *testing.T) {
 		t.Run(fmt.Sprintf("ConcurrentAdmission=%t", gateOn), func(t *testing.T) {
 			features.SetFeatureGateDuringTest(t, features.ConcurrentAdmission, gateOn)
 			ctx, log := utiltesting.ContextWithLog(t)
-			kClient := utiltesting.NewFakeClient(lq.DeepCopy(), parent.DeepCopy(), variant(0), variant(1), variant(2), regular.DeepCopy())
+			kClient := utiltesting.NewFakeClient(lq.DeepCopy(), parent.DeepCopy(), variant0.DeepCopy(), variant1.DeepCopy(), variant2.DeepCopy(), regular.DeepCopy())
 			manager := NewManagerForUnitTests(kClient, nil)
 			if err := manager.AddLocalQueue(ctx, lq); err != nil {
 				t.Fatalf("Failed adding LocalQueue: %v", err)
@@ -1952,9 +1951,10 @@ func TestStatus(t *testing.T) {
 func TestRequeueWorkloadSchedulingHash(t *testing.T) {
 	const probe = workload.EquivalenceHash("probe-hash")
 
+	baseWl := utiltestingapi.MakeWorkload("wl", "ns").Queue("foo").Request(corev1.ResourceCPU, "1")
 	cases := map[string]struct {
-		// mutate stands in for an update the scheduler did not see.
-		mutate func(*kueue.Workload)
+		// updated stands in for an update the scheduler did not see.
+		updated *kueue.Workload
 		// seed isolates the requests half of the guard: it moves the effective
 		// requests while the Workload comes back at the same version.
 		seed      client.Object
@@ -1964,7 +1964,7 @@ func TestRequeueWorkloadSchedulingHash(t *testing.T) {
 			wantReuse: true,
 		},
 		"a re-read at a new version recomputes the hash": {
-			mutate: func(wl *kueue.Workload) { wl.Spec.Priority = new(int32(1)) },
+			updated: baseWl.Clone().Priority(1).Obj(),
 		},
 		"a LimitRange default that moves the effective requests recomputes the hash": {
 			seed: utiltesting.MakeLimitRange("lr", "ns").WithType(corev1.LimitTypeContainer).
@@ -1973,8 +1973,7 @@ func TestRequeueWorkloadSchedulingHash(t *testing.T) {
 	}
 	for name, tc := range cases {
 		t.Run(name, func(t *testing.T) {
-			wl := utiltestingapi.MakeWorkload("wl", "ns").Queue("foo").
-				Request(corev1.ResourceCPU, "1").Obj()
+			wl := baseWl.Clone().Obj()
 			cl := utiltesting.NewClientBuilder().
 				WithIndex(&corev1.LimitRange{}, indexer.LimitRangeHasContainerOrPodType, indexer.IndexLimitRangeHasContainerOrPodType).
 				Build()
@@ -2003,9 +2002,9 @@ func TestRequeueWorkloadSchedulingHash(t *testing.T) {
 			}
 			info := &heads[0].Info
 
-			if tc.mutate != nil {
-				updated := wl.DeepCopy()
-				tc.mutate(updated)
+			if tc.updated != nil {
+				updated := tc.updated.DeepCopy()
+				updated.SetResourceVersion(wl.GetResourceVersion())
 				if err := cl.Update(ctx, updated); err != nil {
 					t.Fatalf("Failed updating workload: %v", err)
 				}
@@ -2372,7 +2371,7 @@ func TestUpdateWorkload(t *testing.T) {
 		queues           []*kueue.LocalQueue
 		workloads        []*kueue.Workload
 		assigned         map[workload.Reference]queue.LocalQueueReference
-		update           func(*kueue.Workload)
+		updated          *kueue.Workload
 		wantUpdated      bool
 		wantQueueOrder   map[kueue.ClusterQueueReference][]workload.Reference
 		wantQueueMembers map[queue.LocalQueueReference]sets.Set[workload.Reference]
@@ -2394,9 +2393,7 @@ func TestUpdateWorkload(t *testing.T) {
 				"/a": "/foo",
 				"/b": "/foo",
 			},
-			update: func(w *kueue.Workload) {
-				w.CreationTimestamp = metav1.NewTime(now.Add(time.Minute))
-			},
+			updated:     utiltestingapi.MakeWorkload("a", "").Queue("foo").Creation(now.Add(time.Minute)).Obj(),
 			wantUpdated: true,
 			wantQueueOrder: map[kueue.ClusterQueueReference][]workload.Reference{
 				"cq": {"/b", "/a"},
@@ -2423,9 +2420,7 @@ func TestUpdateWorkload(t *testing.T) {
 			assigned: map[workload.Reference]queue.LocalQueueReference{
 				"/a": "/foo",
 			},
-			update: func(w *kueue.Workload) {
-				w.Spec.QueueName = "bar"
-			},
+			updated:     utiltestingapi.MakeWorkload("a", "").Queue("bar").Obj(),
 			wantUpdated: true,
 			wantQueueOrder: map[kueue.ClusterQueueReference][]workload.Reference{
 				"cq": {"/a"},
@@ -2453,9 +2448,7 @@ func TestUpdateWorkload(t *testing.T) {
 			assigned: map[workload.Reference]queue.LocalQueueReference{
 				"/a": "/foo",
 			},
-			update: func(w *kueue.Workload) {
-				w.Spec.QueueName = "bar"
-			},
+			updated:     utiltestingapi.MakeWorkload("a", "").Queue("bar").Obj(),
 			wantUpdated: true,
 			wantQueueOrder: map[kueue.ClusterQueueReference][]workload.Reference{
 				"cq1": nil,
@@ -2482,9 +2475,7 @@ func TestUpdateWorkload(t *testing.T) {
 			assigned: map[workload.Reference]queue.LocalQueueReference{
 				"/a": "/foo",
 			},
-			update: func(w *kueue.Workload) {
-				w.Spec.QueueName = "bar"
-			},
+			updated: utiltestingapi.MakeWorkload("a", "").Queue("bar").Obj(),
 			wantQueueOrder: map[kueue.ClusterQueueReference][]workload.Reference{
 				"cq": nil,
 			},
@@ -2504,10 +2495,8 @@ func TestUpdateWorkload(t *testing.T) {
 			workloads: []*kueue.Workload{
 				utiltestingapi.MakeWorkload("a", "").Queue("bar").Obj(),
 			},
-			assigned: map[workload.Reference]queue.LocalQueueReference{},
-			update: func(w *kueue.Workload) {
-				w.Spec.QueueName = "foo"
-			},
+			assigned:    map[workload.Reference]queue.LocalQueueReference{},
+			updated:     utiltestingapi.MakeWorkload("a", "").Queue("foo").Obj(),
 			wantUpdated: true,
 			wantQueueOrder: map[kueue.ClusterQueueReference][]workload.Reference{
 				"cq": {"/a"},
@@ -2541,8 +2530,7 @@ func TestUpdateWorkload(t *testing.T) {
 			if diff := gocmp.Diff(tc.assigned, manager.workloadAssignedQueues); diff != "" {
 				t.Errorf("Unexpected initial state of assigned workloads (-want,+got):\n%s", diff)
 			}
-			wl := tc.workloads[0].DeepCopy()
-			tc.update(wl)
+			wl := tc.updated
 			err := manager.AddOrUpdateWorkload(ctx, log, wl)
 			if diff := gocmp.Diff(tc.wantErr, err, cmpopts.EquateErrors()); len(diff) != 0 {
 				t.Errorf("Unexpected UpdatedWorkload returned error (-want,+got):\n%s", diff)

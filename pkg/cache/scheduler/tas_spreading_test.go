@@ -34,8 +34,8 @@ func newSpreadingTestSnapshot(t *testing.T) *TASFlavorSnapshot {
 	levels := []string{treeTestBlockLabel, treeTestRackLabel, corev1.LabelHostname}
 	return newTASFlavorSnapshot(testr.New(t), flavorInformation{TopologyName: "topology"},
 		newTopologyTree(levels, []*corev1.Node{
-			makeTreeTestNode("n1", "b1", "r1"),
-			makeTreeTestNode("n2", "b2", "r2"),
+			readyTreeNode.Clone().Name("n1").Label(treeTestBlockLabel, "b1").Label(treeTestRackLabel, "r1").Label(corev1.LabelHostname, "n1").Obj(),
+			readyTreeNode.Clone().Name("n2").Label(treeTestBlockLabel, "b2").Label(treeTestRackLabel, "r2").Label(corev1.LabelHostname, "n2").Obj(),
 		}, 0))
 }
 
