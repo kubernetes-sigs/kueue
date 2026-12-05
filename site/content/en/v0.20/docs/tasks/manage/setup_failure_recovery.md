@@ -9,7 +9,7 @@ description: >
 This describes how to configure the failure recovery mechanism that automatically transitions pods into the Failed phase when they are assigned to unreachable nodes and stuck terminating.
 This is especially relevant for `Job`-based workloads that
 specify [`podReplacementPolicy: Failed`](https://kubernetes.io/docs/concepts/workloads/controllers/job/#pod-replacement-policy),
-preventing the `Job` from making progress if such scenario occurrs.
+preventing the `Job` from making progress if such scenario occurs.
 
 Without the failure recovery controller, a node failure (e.g. network partition or a malfunction of the `kubelet`) results in the pods running on that node becoming stuck.
 The failure recovery mechanism unblocks workloads relying on pods being in a terminated state by forcefully moving them to the `Failed` phase after
