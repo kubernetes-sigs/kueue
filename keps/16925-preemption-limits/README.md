@@ -426,7 +426,7 @@ This metric was already released in v0.20, so adding the label changes the exist
 For `reason="limits"`, the `result` label values represent:
 - `new_targets`: recomputation selected alternative preemption targets within the remaining limits and the fit check succeeded.
 - `deferred_fit`: the recomputed assignment fits once earlier preemptions complete (`DeferredFit`) and is deferred to a subsequent cycle.
-- `fit`: recomputation switched to another flavor that fits right away without any preemption targets, so the workload is admitted in the same cycle. This value is emitted only with `reason="limits"`.
+- `fit`: recomputation switched to another flavor that fits right away without any preemption targets, so the workload reserves quota in the same cycle (it is admitted once all its AdmissionChecks, if any, are ready). This value is emitted only with `reason="limits"`.
 - `skipped`: recomputation produced none of the above.
 
 The two triggers are exclusive: when targets overlap, only the overlap recomputation can run, so the counter is incremented at most once per workload evaluation. If `RecomputeAssignmentUponPreemptionTargetsOverlap` is disabled, overlapping targets are not recomputed and nothing is recorded.
@@ -452,6 +452,7 @@ Apart from the new subpackage, the following existing components will receive ad
 3. **Scheduling**:
    - Recomputes preemption candidates when concurrent workloads encounter conflicting limit constraints (analogous to overlapping preemption targets).
    - Records `kueue_preemption_target_recomputations_total` outcomes with `reason="limits"` for each `result` value (`new_targets`, `deferred_fit`, `fit`, `skipped`) and verifies that nothing is recorded under `reason="limits"` when targets overlap.
+   - Records the existing `reason="overlap"` series for overlap recomputations, both with `ConfigurablePreemptionLimits` enabled and disabled.
    - Requeues inadmissible workloads when one of the limits blocking them elapses.
    - When a workload cannot be admitted because candidate selection is blocked by an active `PreemptionLimit` (e.g. `Global` or `ByPreemptorClusterQueue` limit budget exhausted), verifies that the workload's `QuotaReserved` condition (`Status: False`) message includes the blocking limit name, `aggregation`, and the timestamp when the limit window will elapse.
 
