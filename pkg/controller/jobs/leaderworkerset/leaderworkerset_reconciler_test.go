@@ -79,6 +79,7 @@ func TestReconciler(t *testing.T) {
 	now := time.Now().Truncate(time.Second)
 	request := reconcile.Request{Name: testLWS, Namespace: testNS}
 	workloadUpdateErr := errors.New("workload update failed")
+	podPatchErr := errors.New("pod patch failed")
 	workloadName := GetWorkloadName(testLWS, testLWS, "0")
 	invalidWorkloadCreateErr := apierrors.NewInvalid(
 		schema.GroupKind{Group: kueue.Resource("workloads").Group, Kind: "Workload"},
@@ -122,6 +123,8 @@ func TestReconciler(t *testing.T) {
 		wantPods             []corev1.Pod
 		wantEvents           []utiltesting.EventRecord
 		wantErr              error
+		podPatchErr          error
+		wantErrs             []error
 	}{
 		"should create prebuilt workload": {
 			leaderWorkerSet: leaderworkerset.MakeLeaderWorkerSet(testLWS, testNS).UID(testLWS).Obj(),
@@ -271,6 +274,167 @@ func TestReconciler(t *testing.T) {
 					JobUID(testLWS).
 					OwnerReference(gvk, testLWS, testLWS).
 					Obj(),
+			},
+		},
+		"should reconcile pods when another workload cannot be created": {
+			leaderWorkerSet: leaderworkerset.MakeLeaderWorkerSet(testLWS, testNS).
+				UID(testLWS).
+				Replicas(2).
+				Queue("queue").
+				Obj(),
+			statefulSets: []appsv1.StatefulSet{
+				*statefulset.MakeStatefulSet(testLWS, testNS).
+					UID("sts-uid").
+					OwnerReference(testLWS, gvk).
+					Label(leaderworkersetv1.SetNameLabelKey, testLWS).
+					Replicas(2).
+					Obj(),
+			},
+			workloads: []kueue.Workload{
+				*utiltestingapi.MakeWorkload(workloadName, testNS).
+					JobUID(testLWS).
+					OwnerReference(gvk, testLWS, testLWS).
+					Annotation(podconstants.IsGroupWorkloadAnnotationKey, podconstants.IsGroupWorkloadAnnotationValue).
+					Annotation(constants.JobOwnerGVKAnnotation, gvk.String()).
+					Annotation(constants.JobOwnerNameAnnotation, testLWS).
+					Annotation(constants.ComponentWorkloadIndexAnnotation, "0").
+					Finalizers(kueue.ResourceInUseFinalizerName).
+					Queue("queue").
+					PodSets(
+						*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 1).
+							RestartPolicy("").
+							Image(utiltestingjobs.TestDefaultContainerImage).
+							PodIndexLabel(new(leaderworkersetv1.WorkerIndexLabelKey)).
+							Obj()).
+					Priority(0).
+					SimpleReserveQuota("cq", "default", now).
+					AdmittedAt(true, now).
+					Obj(),
+			},
+			pods: []corev1.Pod{
+				*testingjobspod.MakePod(testLWS+"-0", testNS).
+					OwnerReferenceWithUID(testLWS, stsGVK, "sts-uid").
+					Label(leaderworkersetv1.SetNameLabelKey, testLWS).
+					Label(leaderworkersetv1.GroupIndexLabelKey, "0").
+					Label(leaderworkersetv1.WorkerIndexLabelKey, "0").
+					Queue("queue").
+					Annotation(podconstants.SuspendedByParentAnnotation, FrameworkName).
+					Annotation(podconstants.GroupServingAnnotationKey, podconstants.GroupServingAnnotationValue).
+					KueueSchedulingGate().
+					KueueFinalizer().
+					Obj(),
+			},
+			workloadCreateErr: transientWorkloadCreateErr,
+			wantLeaderWorkerSets: []leaderworkersetv1.LeaderWorkerSet{
+				*leaderworkerset.MakeLeaderWorkerSet(testLWS, testNS).
+					UID(testLWS).
+					Replicas(2).
+					Queue("queue").
+					Obj(),
+			},
+			wantWorkloads: []kueue.Workload{
+				*utiltestingapi.MakeWorkload(workloadName, testNS).
+					JobUID(testLWS).
+					OwnerReference(gvk, testLWS, testLWS).
+					Annotation(podconstants.IsGroupWorkloadAnnotationKey, podconstants.IsGroupWorkloadAnnotationValue).
+					Annotation(constants.JobOwnerGVKAnnotation, gvk.String()).
+					Annotation(constants.JobOwnerNameAnnotation, testLWS).
+					Annotation(constants.ComponentWorkloadIndexAnnotation, "0").
+					Finalizers(kueue.ResourceInUseFinalizerName).
+					Queue("queue").
+					PodSets(
+						*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 1).
+							RestartPolicy("").
+							Image(utiltestingjobs.TestDefaultContainerImage).
+							PodIndexLabel(new(leaderworkersetv1.WorkerIndexLabelKey)).
+							Obj()).
+					Priority(0).
+					SimpleReserveQuota("cq", "default", now).
+					AdmittedAt(true, now).
+					Obj(),
+			},
+			wantPods: []corev1.Pod{
+				*testingjobspod.MakePod(testLWS+"-0", testNS).
+					OwnerReferenceWithUID(testLWS, stsGVK, "sts-uid").
+					Label(leaderworkersetv1.SetNameLabelKey, testLWS).
+					Label(leaderworkersetv1.GroupIndexLabelKey, "0").
+					Label(leaderworkersetv1.WorkerIndexLabelKey, "0").
+					Queue("queue").
+					ManagedByKueueLabel().
+					GroupNameAnnotation(workloadName).
+					GroupTotalCount("1").
+					PrebuiltWorkloadAnnotation(workloadName).
+					Annotation(podconstants.SuspendedByParentAnnotation, FrameworkName).
+					Annotation(podconstants.GroupServingAnnotationKey, podconstants.GroupServingAnnotationValue).
+					Annotation(podconstants.RoleHashAnnotation, string(kueue.DefaultPodSetName)).
+					KueueSchedulingGate().
+					KueueFinalizer().
+					Obj(),
+			},
+			wantErr: transientWorkloadCreateErr,
+			wantEvents: []utiltesting.EventRecord{
+				{
+					Key:       types.NamespacedName{Name: testLWS, Namespace: testNS},
+					EventType: corev1.EventTypeWarning,
+					Reason:    jobframework.ReasonFailedCreateWorkload,
+					Message:   fmt.Sprintf("Failed to create Workload: %v", transientWorkloadCreateErr),
+				},
+			},
+		},
+		"should return both workload and pod errors": {
+			leaderWorkerSet: leaderworkerset.MakeLeaderWorkerSet(testLWS, testNS).
+				UID(testLWS).
+				Queue("queue").
+				Obj(),
+			statefulSets: []appsv1.StatefulSet{
+				*statefulset.MakeStatefulSet(testLWS, testNS).
+					UID("sts-uid").
+					OwnerReference(testLWS, gvk).
+					Label(leaderworkersetv1.SetNameLabelKey, testLWS).
+					Obj(),
+			},
+			pods: []corev1.Pod{
+				*testingjobspod.MakePod(testLWS+"-0", testNS).
+					OwnerReferenceWithUID(testLWS, stsGVK, "sts-uid").
+					Label(leaderworkersetv1.SetNameLabelKey, testLWS).
+					Label(leaderworkersetv1.GroupIndexLabelKey, "0").
+					Label(leaderworkersetv1.WorkerIndexLabelKey, "0").
+					Queue("queue").
+					Annotation(podconstants.SuspendedByParentAnnotation, FrameworkName).
+					Annotation(podconstants.GroupServingAnnotationKey, podconstants.GroupServingAnnotationValue).
+					KueueSchedulingGate().
+					KueueFinalizer().
+					Obj(),
+			},
+			workloadCreateErr: transientWorkloadCreateErr,
+			podPatchErr:       podPatchErr,
+			wantLeaderWorkerSets: []leaderworkersetv1.LeaderWorkerSet{
+				*leaderworkerset.MakeLeaderWorkerSet(testLWS, testNS).
+					UID(testLWS).
+					Queue("queue").
+					Obj(),
+			},
+			wantPods: []corev1.Pod{
+				*testingjobspod.MakePod(testLWS+"-0", testNS).
+					OwnerReferenceWithUID(testLWS, stsGVK, "sts-uid").
+					Label(leaderworkersetv1.SetNameLabelKey, testLWS).
+					Label(leaderworkersetv1.GroupIndexLabelKey, "0").
+					Label(leaderworkersetv1.WorkerIndexLabelKey, "0").
+					Queue("queue").
+					Annotation(podconstants.SuspendedByParentAnnotation, FrameworkName).
+					Annotation(podconstants.GroupServingAnnotationKey, podconstants.GroupServingAnnotationValue).
+					KueueSchedulingGate().
+					KueueFinalizer().
+					Obj(),
+			},
+			wantErrs: []error{transientWorkloadCreateErr, podPatchErr},
+			wantEvents: []utiltesting.EventRecord{
+				{
+					Key:       types.NamespacedName{Name: testLWS, Namespace: testNS},
+					EventType: corev1.EventTypeWarning,
+					Reason:    jobframework.ReasonFailedCreateWorkload,
+					Message:   fmt.Sprintf("Failed to create Workload: %v", transientWorkloadCreateErr),
+				},
 			},
 		},
 		"should report invalid Workload creation error on the owning LeaderWorkerSet": {
@@ -1581,7 +1745,7 @@ func TestReconciler(t *testing.T) {
 				},
 			},
 		},
-		"should not persist workload metadata when the combined update fails": {
+		"should reconcile pods without persisting workload metadata when the combined update fails": {
 			featureGates: map[featuregate.Feature]bool{features.WorkloadIdentifierAnnotations: false},
 			leaderWorkerSet: leaderworkerset.MakeLeaderWorkerSet(testLWS, testNS).
 				UID(testLWS).
@@ -1617,6 +1781,44 @@ func TestReconciler(t *testing.T) {
 							Obj(),
 						now,
 					).
+					Obj(),
+			},
+			statefulSets: []appsv1.StatefulSet{
+				*statefulset.MakeStatefulSet(testLWS, testNS).
+					UID("sts-uid").
+					OwnerReference(testLWS, gvk).
+					Label(leaderworkersetv1.SetNameLabelKey, testLWS).
+					Obj(),
+			},
+			pods: []corev1.Pod{
+				*testingjobspod.MakePod(testLWS+"-0", testNS).
+					OwnerReferenceWithUID(testLWS, stsGVK, "sts-uid").
+					Label(leaderworkersetv1.SetNameLabelKey, testLWS).
+					Label(leaderworkersetv1.GroupIndexLabelKey, "0").
+					Label(leaderworkersetv1.WorkerIndexLabelKey, "0").
+					Queue("queue").
+					Annotation(podconstants.SuspendedByParentAnnotation, FrameworkName).
+					Annotation(podconstants.GroupServingAnnotationKey, podconstants.GroupServingAnnotationValue).
+					KueueSchedulingGate().
+					KueueFinalizer().
+					Obj(),
+			},
+			wantPods: []corev1.Pod{
+				*testingjobspod.MakePod(testLWS+"-0", testNS).
+					OwnerReferenceWithUID(testLWS, stsGVK, "sts-uid").
+					Label(leaderworkersetv1.SetNameLabelKey, testLWS).
+					Label(leaderworkersetv1.GroupIndexLabelKey, "0").
+					Label(leaderworkersetv1.WorkerIndexLabelKey, "0").
+					Queue("queue").
+					ManagedByKueueLabel().
+					GroupNameLabel(workloadName).
+					GroupTotalCount("1").
+					PrebuiltWorkloadLabel(workloadName).
+					Annotation(podconstants.SuspendedByParentAnnotation, FrameworkName).
+					Annotation(podconstants.GroupServingAnnotationKey, podconstants.GroupServingAnnotationValue).
+					Annotation(podconstants.RoleHashAnnotation, string(kueue.DefaultPodSetName)).
+					KueueSchedulingGate().
+					KueueFinalizer().
 					Obj(),
 			},
 			wantErr: workloadUpdateErr,
@@ -3448,6 +3650,12 @@ func TestReconciler(t *testing.T) {
 					}
 					return c.Create(ctx, obj, opts...)
 				},
+				Patch: func(ctx context.Context, c client.WithWatch, obj client.Object, patch client.Patch, opts ...client.PatchOption) error {
+					if _, ok := obj.(*corev1.Pod); ok && tc.podPatchErr != nil {
+						return tc.podPatchErr
+					}
+					return c.Patch(ctx, obj, patch, opts...)
+				},
 				List: func(ctx context.Context, c client.WithWatch, list client.ObjectList, opts ...client.ListOption) error {
 					if _, ok := list.(*kueue.WorkloadList); ok && staleWorkloadCache {
 						return nil
@@ -3499,7 +3707,13 @@ func TestReconciler(t *testing.T) {
 			}
 
 			_, err = reconciler.Reconcile(ctx, request)
-			if diff := cmp.Diff(tc.wantErr, err, cmpopts.EquateErrors()); diff != "" {
+			if len(tc.wantErrs) > 0 {
+				for _, wantErr := range tc.wantErrs {
+					if !errors.Is(err, wantErr) {
+						t.Errorf("Reconcile returned error %v, want it to contain %v", err, wantErr)
+					}
+				}
+			} else if diff := cmp.Diff(tc.wantErr, err, cmpopts.EquateErrors()); diff != "" {
 				t.Errorf("Reconcile returned error (-want,+got):\n%s", diff)
 			}
 			// The checks below read the stored Workloads.

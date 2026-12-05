@@ -158,21 +158,16 @@ func (r *Reconciler) Reconcile(ctx context.Context, req reconcile.Request) (reco
 		return ctrl.Result{}, err
 	}
 
+	var workloadErr error
 	// If the LeaderWorkerSet is deleted, there is nothing to do with the workloads.
 	if lws != nil {
-		err = r.reconcileWorkloads(ctx, lws)
-		if err != nil {
-			return ctrl.Result{}, err
-		}
+		workloadErr = r.reconcileWorkloads(ctx, lws)
 	}
 
-	// Reconcile Pods only after reconciling workloads to ensure all workloads are recreated if needed.
-	err = r.reconcilePods(ctx, lws, statefulSets, pods)
-	if err != nil {
-		return ctrl.Result{}, err
-	}
+	// Continue reconciling Pods even if some Workloads failed, so other groups can progress.
+	podErr := r.reconcilePods(ctx, lws, statefulSets, pods)
 
-	return ctrl.Result{}, nil
+	return ctrl.Result{}, errors.Join(workloadErr, podErr)
 }
 
 func (r *Reconciler) getLeaderWorkerSet(ctx context.Context, req reconcile.Request) (*leaderworkersetv1.LeaderWorkerSet, error) {
