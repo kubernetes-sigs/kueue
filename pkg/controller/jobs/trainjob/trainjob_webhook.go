@@ -20,6 +20,7 @@ import (
 	"context"
 
 	kftrainerapi "github.com/kubeflow/trainer/v2/pkg/apis/trainer/v1alpha1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/util/validation/field"
@@ -158,9 +159,17 @@ func (w *TrainJobWebhook) validateCreate(ctx context.Context, trainjob *TrainJob
 }
 
 func (w *TrainJobWebhook) validateTopologyRequest(ctx context.Context, trainJob *TrainJob) (field.ErrorList, error) {
-	var allErrs field.ErrorList
+	podSets, err := podSets(ctx, w.client, trainJob)
+	if err != nil {
+		if apierrors.IsNotFound(err) {
+			return field.ErrorList{
+				field.NotFound(field.NewPath("spec", "runtimeRef", "name"), trainJob.Spec.RuntimeRef.Name),
+			}, nil
+		}
+		return nil, err
+	}
 
-	podSets, podSetsErr := podSets(ctx, w.client, trainJob)
+	var allErrs field.ErrorList
 	for _, p := range podSets {
 		jobPath := field.NewPath("job").Key(string(p.Name))
 		allErrs = append(allErrs, jobframeworktas.ValidateTASPodSetRequest(jobPath, &p.Template.ObjectMeta)...)
@@ -174,7 +183,7 @@ func (w *TrainJobWebhook) validateTopologyRequest(ctx context.Context, trainJob 
 		return allErrs, nil
 	}
 
-	return nil, podSetsErr
+	return nil, nil
 }
 
 // ValidateDelete implements webhook.CustomValidator so a webhook will be registered for the type
