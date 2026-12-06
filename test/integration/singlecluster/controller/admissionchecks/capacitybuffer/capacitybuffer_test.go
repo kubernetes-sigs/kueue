@@ -209,6 +209,10 @@ var _ = ginkgo.Describe("CapacityBuffer", ginkgo.Label("controller:capacitybuffe
 
 		ginkgo.AfterEach(func() {
 			gomega.Expect(behavioral.DeleteNamespace(ctx, k8sClient, ns)).To(gomega.Succeed())
+			if ns != nil {
+				gomega.Expect(client.IgnoreNotFound(k8sClient.DeleteAllOf(ctx, &autoscaling.CapacityBuffer{}, client.InNamespace(ns.Name)))).To(gomega.Succeed())
+				gomega.Expect(client.IgnoreNotFound(k8sClient.DeleteAllOf(ctx, &corev1.PodTemplate{}, client.InNamespace(ns.Name)))).To(gomega.Succeed())
+			}
 			behavioral.ExpectObjectToBeDeleted(ctx, k8sClient, cq, true)
 			behavioral.ExpectObjectToBeDeleted(ctx, k8sClient, rf, true)
 			behavioral.ExpectObjectToBeDeleted(ctx, k8sClient, ac, true)
