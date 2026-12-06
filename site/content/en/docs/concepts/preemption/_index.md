@@ -268,12 +268,33 @@ The values you can put in the `preemptionStrategies` list are:
   Note that this strategy doesn't depend on the share usage of the Workload being preempted.
   As a result, the strategy chooses to first preempt workloads with the lowest priority and
   newest start time within the target ClusterQueue.
+- `ReclaimOnly`: Only preempt a Workload to reclaim nominal quota (rule S1 in
+  [KEP-1714](https://sigs.k8s.io/kueue/keps/1714-fair-sharing#choosing-workloads-from-clusterqueues-for-preemption)).
+  A Workload in another ClusterQueue is only preempted if AlmostLCA(preemptor, target), with the
+  preemptor Workload admitted, stays within its nominal quota, and every cohort and ClusterQueue on
+  the path from AlmostLCA(target, preemptor) down to the target's ClusterQueue is borrowing; a
+  cohort or ClusterQueue within its nominal quota protects the Workloads below it. Shares are still
+  used to order admission, but they never trigger a preemption on their own. Candidates are
+  considered starting from the ClusterQueues farthest from the preemptor in the cohort hierarchy;
+  a level that can't be reclaimed yet is revisited after reclaiming elsewhere, so reclaiming from
+  one subtree can make a reclaim from another possible. Workloads in the preemptor's own
+  ClusterQueue can still be preempted according to `withinClusterQueue`.
+
+{{% alert title="Note" color="primary" %}}
+`ReclaimOnly` is currently an alpha feature and is disabled by default.
+
+You can enable it by editing the `FairSharingReclaimOnly` feature gate. Refer to the
+[Installation guide](/docs/installation/#change-the-feature-gates-configuration)
+for instructions on configuring feature gates. While the gate is disabled, a configuration
+that sets `ReclaimOnly` fails validation and Kueue does not start.
+{{% /alert %}}
 
 Kueue only supports the following `preemptionStrategies` lists:
 
 - `[LessThanOrEqualToFinalShare]`
 - `[LessThanInitialShare]`
 - `[LessThanOrEqualToFinalShare, LessThanInitialShare]`
+- `[ReclaimOnly]`
 
 Any other combination or ordering, such as
 `[LessThanInitialShare, LessThanOrEqualToFinalShare]`, fails configuration
@@ -285,7 +306,8 @@ The initial step of the algorithm is to identify the [Workloads that are candida
 with the same criteria and ordering as the classic preemption, and grouped by ClusterQueue.
 
 Next, the above candidates are qualified as preemption targets,
-following an algorithm that can be summarized as follows:
+following an algorithm that, for the share-based strategies (`LessThanOrEqualToFinalShare`
+and `LessThanInitialShare`), can be summarized as follows:
 
 ```
 FindFairPreemptionTargets(X ClusterQueue, W Workload)
@@ -302,6 +324,10 @@ FindFairPreemptionTargets(X ClusterQueue, W Workload)
   In the reverse order of the list of targets:
     Attempt to remove a Workload from the targets, while W still fits.
 ```
+
+`ReclaimOnly` follows the ordering described in [Preemption strategies](#preemption-strategies),
+and a Workload is only removed from the targets in the last step if the remaining targets
+still satisfy the strategy.
 
 By default, Kueue also:
 - Preempts from a borrowing ClusterQueue without comparing share values when AlmostLCA(preemptor, target)

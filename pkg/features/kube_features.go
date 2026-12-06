@@ -104,6 +104,15 @@ const (
 	// when waitForPodsReady blocks admission.
 	FairSharingRefill featuregate.Feature = "FairSharingRefill"
 
+	// owner: @dundysm
+	// kep: https://github.com/kubernetes-sigs/kueue/tree/main/keps/1714-fair-sharing
+	// issue: https://github.com/kubernetes-sigs/kueue/issues/17630
+	//
+	// Allows the ReclaimOnly value of fairSharing.preemptionStrategies in the
+	// Kueue Configuration. With it, fair sharing only preempts workloads of other
+	// ClusterQueues to reclaim nominal quota, and never to rebalance shares.
+	FairSharingReclaimOnly featuregate.Feature = "FairSharingReclaimOnly"
+
 	// owner: @trasc
 	// kep: https://github.com/kubernetes-sigs/kueue/tree/main/keps/693-multikueue
 	//
@@ -1212,6 +1221,9 @@ var defaultVersionedFeatureGates = map[featuregate.Feature]featuregate.Versioned
 	},
 	FairSharingRefill: {
 		{Version: version.MustParse("0.20"), Default: false, PreRelease: featuregate.Alpha},
+	},
+	FairSharingReclaimOnly: {
+		{Version: version.MustParse("0.22"), Default: false, PreRelease: featuregate.Alpha},
 	},
 	MultiKueue: {
 		{Version: version.MustParse("0.6"), Default: false, PreRelease: featuregate.Alpha},

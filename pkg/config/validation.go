@@ -467,6 +467,9 @@ var (
 			configapi.LessThanOrEqualToFinalShare,
 			configapi.LessThanInitialShare,
 		},
+		{
+			configapi.ReclaimOnly,
+		},
 	}
 
 	validStrategySetsStr = func() []string {
@@ -496,6 +499,9 @@ func validateFairSharing(c *configapi.Configuration) field.ErrorList {
 		}
 		if !validStrategy {
 			allErrs = append(allErrs, field.NotSupported(fsPreemptionStrategiesPath, fs.PreemptionStrategies, validStrategySetsStr))
+		} else if slices.Contains(fs.PreemptionStrategies, configapi.ReclaimOnly) && !features.Enabled(features.FairSharingReclaimOnly) {
+			allErrs = append(allErrs, field.Forbidden(fsPreemptionStrategiesPath,
+				"the ReclaimOnly strategy requires the FairSharingReclaimOnly feature gate"))
 		}
 	}
 	return allErrs
