@@ -95,27 +95,43 @@ func TestSetupControllers(t *testing.T) {
 			wl := utiltestingapi.MakeWorkload("workload", "test").UID("workload-uid").Obj()
 			pod := testingpod.MakePod("pod", "test").Gate(kueuealpha.CapacityBufferSchedulingGate, "example.com/other").Obj()
 			pod.ResourceVersion = "1"
-			buffer := autoscaling.CapacityBuffer{ObjectMeta: metav1.ObjectMeta{
-				Name: "buffer", Namespace: wl.Namespace,
+			buffer := autoscaling.CapacityBuffer{
+				Name:            "buffer",
+				Namespace:       wl.Namespace,
 				Labels:          map[string]string{constants.ManagedByKueueLabelKey: constants.ManagedByKueueLabelValue},
 				OwnerReferences: []metav1.OwnerReference{*metav1.NewControllerRef(wl, kueue.SchemeGroupVersion.WithKind("Workload"))},
-			}}
+			}
 			listMeta := metav1.ListMeta{ResourceVersion: "1"}
 			lists := map[string]any{
 				"/api/v1/pods": &corev1.PodList{
-					TypeMeta: metav1.TypeMeta{APIVersion: "v1", Kind: "PodList"}, ListMeta: listMeta, Items: []corev1.Pod{*pod},
+					APIVersion: "v1",
+					Kind:       "PodList",
+					ListMeta:   listMeta,
+					Items:      []corev1.Pod{*pod},
 				},
 				"/apis/kueue.x-k8s.io/v1beta2/workloads": &kueue.WorkloadList{
-					TypeMeta: metav1.TypeMeta{APIVersion: kueue.SchemeGroupVersion.String(), Kind: "WorkloadList"}, ListMeta: listMeta, Items: []kueue.Workload{*wl},
+					APIVersion: kueue.SchemeGroupVersion.String(),
+					Kind:       "WorkloadList",
+					ListMeta:   listMeta,
+					Items:      []kueue.Workload{*wl},
 				},
 				"/apis/kueue.x-k8s.io/v1beta2/admissionchecks": &kueue.AdmissionCheckList{
-					TypeMeta: metav1.TypeMeta{APIVersion: kueue.SchemeGroupVersion.String(), Kind: "AdmissionCheckList"}, ListMeta: listMeta, Items: []kueue.AdmissionCheck{},
+					APIVersion: kueue.SchemeGroupVersion.String(),
+					Kind:       "AdmissionCheckList",
+					ListMeta:   listMeta,
+					Items:      []kueue.AdmissionCheck{},
 				},
 				"/apis/kueue.x-k8s.io/v1alpha1/capacitybufferconfigs": &kueuealpha.CapacityBufferConfigList{
-					TypeMeta: metav1.TypeMeta{APIVersion: kueuealpha.SchemeGroupVersion.String(), Kind: "CapacityBufferConfigList"}, ListMeta: listMeta, Items: []kueuealpha.CapacityBufferConfig{},
+					APIVersion: kueuealpha.SchemeGroupVersion.String(),
+					Kind:       "CapacityBufferConfigList",
+					ListMeta:   listMeta,
+					Items:      []kueuealpha.CapacityBufferConfig{},
 				},
 				"/apis/autoscaling.x-k8s.io/v1beta1/capacitybuffers": &autoscaling.CapacityBufferList{
-					TypeMeta: metav1.TypeMeta{APIVersion: bufferGV.String(), Kind: "CapacityBufferList"}, ListMeta: listMeta, Items: []autoscaling.CapacityBuffer{buffer},
+					APIVersion: bufferGV.String(),
+					Kind:       "CapacityBufferList",
+					ListMeta:   listMeta,
+					Items:      []autoscaling.CapacityBuffer{buffer},
 				},
 			}
 			requestSeen := make(chan struct{})
