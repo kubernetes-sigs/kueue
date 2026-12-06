@@ -258,6 +258,23 @@ type PodSetTopologyRequest struct {
 	// +kubebuilder:validation:MaxLength=256
 	PodSetGroupName *string `json:"podSetGroupName,omitempty"`
 
+	// podSetGroupRequiredTopology opts this PodSet into independent placement
+	// within the single domain selected for its PodSet group at this topology
+	// level. Each member's required field selects its own domain at that level
+	// or a finer level; member domains may differ. Pod indices are local to each
+	// member, rather than shared across the group.
+	// When unset, existing PodSet grouping behavior is unchanged.
+	// The value must be a nonempty topology label name.
+	// Requires the TASIndependentPodSetGroups feature gate, which is alpha and
+	// disabled by default. Initially, only groups of exactly two fixed,
+	// positive-count PodSets with required topology are supported.
+	// All Workload PodSets become immutable when this field is set.
+	//
+	// +optional
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=317
+	PodSetGroupRequiredTopology *string `json:"podSetGroupRequiredTopology,omitempty"`
+
 	// podSetSliceRequiredTopology indicates the topology level required by the PodSet slice, as
 	// indicated by the `kueue.x-k8s.io/podset-slice-required-topology` annotation.
 	//

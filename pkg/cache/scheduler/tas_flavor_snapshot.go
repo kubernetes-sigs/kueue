@@ -1005,6 +1005,14 @@ func (s *TASFlavorSnapshot) FindTopologyAssignmentsForFlavor(ctx context.Context
 		laterGroups := i < len(groupsOrder)-1
 		podSetGroupCounts := opts.topologySpreadCounts[groupKey]
 		trs := groupedTASRequests[groupKey]
+		if slices.ContainsFunc(trs, func(tr TASPodSetRequests) bool {
+			return tr.PodSet.TopologyRequest != nil && tr.PodSet.TopologyRequest.PodSetGroupRequiredTopology != nil
+		}) {
+			if reason := s.assignIndependentPodSetGroup(ctx, trs, assumedUsage, opts, result); reason != "" {
+				return result
+			}
+			continue
+		}
 		// Without an admission there is nothing to replace; take the fresh-placement path.
 		if workload.HasUnhealthyNodes(wlObj) && wlObj.Status.Admission != nil {
 			unhealthyNodeName := workload.FirstUnhealthyNodeName(wlObj)
