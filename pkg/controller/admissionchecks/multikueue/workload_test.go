@@ -6661,6 +6661,10 @@ func TestReconcileGroupRejectedElasticScaleDownDoesNotBlockIndependentUpdates(t 
 		dispatcherName:    config.MultiKueueDispatcherModeAllAtOnce,
 	}
 
+	wantRemote := remote.DeepCopy()
+	wantRemote.Spec.Priority = ptr.To[int32](200)
+	wantRemote.Spec.PodSets[0].Template.Spec.Tolerations = []corev1.Toleration{existingTol, addedTol}
+
 	if _, gotErr := reconciler.reconcileGroup(ctx, group); gotErr != nil {
 		t.Fatalf("reconcileGroup returned unexpected error: %v", gotErr)
 	}
@@ -6672,10 +6676,7 @@ func TestReconcileGroupRejectedElasticScaleDownDoesNotBlockIndependentUpdates(t 
 	if err := workerClient.Get(ctx, client.ObjectKeyFromObject(remote), &gotRemote); err != nil {
 		t.Fatalf("failed to get remote workload: %v", err)
 	}
-	wantRemote := remote.DeepCopy()
-	wantRemote.Spec.Priority = ptr.To[int32](200)
-	wantRemote.Spec.PodSets[0].Template.Spec.Tolerations = []corev1.Toleration{existingTol, addedTol}
-	if diff := cmp.Diff(wantRemote, &gotRemote, cmpopts.IgnoreFields(metav1.ObjectMeta{}, "ResourceVersion")); diff != "" {
+	if diff := cmp.Diff(wantRemote, &gotRemote, cmpopts.IgnoreFields(metav1.ObjectMeta{}, "ResourceVersion"), cmpopts.EquateEmpty()); diff != "" {
 		t.Errorf("unexpected remote workload (-want,+got):\n%s", diff)
 	}
 }
@@ -6783,6 +6784,10 @@ func TestReconcileGroupRejectedTolerationsDoNotBlockElasticScaleDown(t *testing.
 		dispatcherName:    config.MultiKueueDispatcherModeAllAtOnce,
 	}
 
+	wantRemote := remote.DeepCopy()
+	wantRemote.Spec.PodSets[0].Count = 2
+	wantRemote.Spec.Priority = ptr.To[int32](200)
+
 	if _, gotErr := reconciler.reconcileGroup(ctx, group); gotErr != nil {
 		t.Fatalf("reconcileGroup returned unexpected error: %v", gotErr)
 	}
@@ -6791,10 +6796,7 @@ func TestReconcileGroupRejectedTolerationsDoNotBlockElasticScaleDown(t *testing.
 	if err := workerClient.Get(ctx, client.ObjectKeyFromObject(remote), &gotRemote); err != nil {
 		t.Fatalf("failed to get remote workload: %v", err)
 	}
-	wantRemote := remote.DeepCopy()
-	wantRemote.Spec.PodSets[0].Count = 2
-	wantRemote.Spec.Priority = ptr.To[int32](200)
-	if diff := cmp.Diff(wantRemote, &gotRemote, cmpopts.IgnoreFields(metav1.ObjectMeta{}, "ResourceVersion")); diff != "" {
+	if diff := cmp.Diff(wantRemote, &gotRemote, cmpopts.IgnoreFields(metav1.ObjectMeta{}, "ResourceVersion"), cmpopts.EquateEmpty()); diff != "" {
 		t.Errorf("unexpected remote workload (-want,+got):\n%s", diff)
 	}
 }
