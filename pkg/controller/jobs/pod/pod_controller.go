@@ -49,6 +49,7 @@ import (
 
 	kueuealpha "sigs.k8s.io/kueue/apis/kueue/v1alpha1"
 	kueue "sigs.k8s.io/kueue/apis/kueue/v1beta2"
+	schdcache "sigs.k8s.io/kueue/pkg/cache/scheduler"
 	"sigs.k8s.io/kueue/pkg/constants"
 	ctrlconstants "sigs.k8s.io/kueue/pkg/controller/constants"
 	"sigs.k8s.io/kueue/pkg/controller/jobframework"
@@ -66,6 +67,7 @@ import (
 	utilmaps "sigs.k8s.io/kueue/pkg/util/maps"
 	"sigs.k8s.io/kueue/pkg/util/parallelize"
 	utilpod "sigs.k8s.io/kueue/pkg/util/pod"
+	utilqueue "sigs.k8s.io/kueue/pkg/util/queue"
 	"sigs.k8s.io/kueue/pkg/util/roletracker"
 	utilslices "sigs.k8s.io/kueue/pkg/util/slices"
 	"sigs.k8s.io/kueue/pkg/workload"
@@ -142,6 +144,7 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 		WithManageJobsWithoutQueueName(r.manageJobsWithoutQueueName),
 		WithRoleTracker(r.RoleTracker()),
 		WithCustomLabels(r.CustomLabels()),
+		WithSchedulerCache(r.Cache()),
 	))
 }
 
@@ -189,6 +192,7 @@ type Pod struct {
 	clock                      clock.Clock
 	roleTracker                *roletracker.RoleTracker
 	customLabels               *metrics.CustomLabels
+	schedulerCache             *schdcache.Cache
 }
 
 var (
@@ -244,10 +248,17 @@ func WithRoleTracker(tracker *roletracker.RoleTracker) PodOption {
 	}
 }
 
-// WithCustomLabels sets the labels the Pod's scheduling-gate-removal metric is recorded with.
+// WithCustomLabels sets the custom labels the Pod's metrics are recorded with.
 func WithCustomLabels(cl *metrics.CustomLabels) PodOption {
 	return func(pod *Pod) {
 		pod.customLabels = cl
+	}
+}
+
+// WithSchedulerCache sets the cache the Pod looks up its LocalQueue's ClusterQueue in.
+func WithSchedulerCache(c *schdcache.Cache) PodOption {
+	return func(pod *Pod) {
+		pod.schedulerCache = c
 	}
 }
 
@@ -1340,12 +1351,28 @@ func removePodFinalizers(ctx context.Context, c client.Client, pod *corev1.Pod) 
 	return removed, err
 }
 
+// reportExcessPodDeleted counts a deleted excess pod. Call it after the delete,
+// so a ClusterQueue deleted meanwhile is not recorded again after its metrics
+// were cleared. Without a scheduler cache, the pod is counted with an empty
+// ClusterQueue.
+func (p *Pod) reportExcessPodDeleted(lqKey utilqueue.LocalQueueReference) {
+	report := func(cqName kueue.ClusterQueueReference) {
+		metrics.ReportExcessPodDeleted(cqName, p.customLabels.CQGet(cqName), p.roleTracker)
+	}
+	if p.schedulerCache == nil {
+		report("")
+		return
+	}
+	p.schedulerCache.RecordClusterQueueMetricsForLocalQueue(lqKey, report)
+}
+
 func (p *Pod) removeExcessPods(ctx context.Context, c client.Client, r events.EventRecorder, extraPods []corev1.Pod) error {
 	if len(extraPods) == 0 {
 		return nil
 	}
 
 	log := ctrl.LoggerFrom(ctx)
+	lqKey := utilqueue.NewLocalQueueReference(p.pod.Namespace, jobframework.QueueName(p))
 
 	// Extract all the latest created extra pods
 	extraPodsUIDs := utilslices.Map(extraPods, func(p *corev1.Pod) types.UID { return p.UID })
@@ -1377,6 +1404,7 @@ func (p *Pod) removeExcessPods(ctx context.Context, c client.Client, r events.Ev
 			}
 			log.V(3).Info("Requested deletion of excess pod in group", "pod", klog.KObj(pod))
 			r.Eventf(pod, nil, corev1.EventTypeNormal, ReasonExcessPodDeleted, "ExcessPodDeleted", "Excess pod deleted")
+			p.reportExcessPodDeleted(lqKey)
 		}
 		return nil
 	})
