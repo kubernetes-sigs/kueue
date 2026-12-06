@@ -678,8 +678,8 @@ var _ = ginkgo.Describe("Job controller", ginkgo.Label("job:batch", "area:jobs")
 
 			ginkgo.By("checking the workload carries that priority and nothing is reported", func() {
 				behavioral.ExpectWorkloadsWithWorkloadPriority(ctx, k8sClient, wpc.Name, wpc.Value, wlLookupKey)
-				// Polled as (found, err) rather than inverting an inner assertion, so a
-				// failed Event list is a test failure instead of looking like absence.
+				// Check the List error separately, so a failed Event list is a test
+				// failure instead of looking like absence.
 				gomega.Consistently(func(g gomega.Gomega) {
 					appeared, err := utiltesting.HasMatchingEventAppeared(ctx, k8sClient, func(e *eventsv1.Event) bool {
 						return e.Regarding.Namespace == ns.Name && e.Regarding.Name == job.Name &&
@@ -783,8 +783,8 @@ var _ = ginkgo.Describe("Job controller", ginkgo.Label("job:batch", "area:jobs")
 
 			ginkgo.By("checking the workload carries that priority and nothing is reported", func() {
 				behavioral.ExpectWorkloadsWithPodPriority(ctx, k8sClient, pc.Name, pc.Value, wlLookupKey)
-				// Polled as (found, err) rather than inverting an inner assertion, so a
-				// failed Event list is a test failure instead of looking like absence.
+				// Check the List error separately, so a failed Event list is a test
+				// failure instead of looking like absence.
 				gomega.Consistently(func(g gomega.Gomega) {
 					appeared, err := utiltesting.HasMatchingEventAppeared(ctx, k8sClient, func(e *eventsv1.Event) bool {
 						return e.Regarding.Namespace == ns.Name && e.Regarding.Name == job.Name &&
