@@ -284,7 +284,8 @@ var _ = ginkgo.Describe("LeaderWorkerSet Webhook", func() {
 					g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(lws), createdLws)).To(gomega.Succeed())
 					podSpec := &createdLws.Spec.LeaderWorkerTemplate.WorkerTemplate.Spec
 					podSpec.Containers = append(podSpec.Containers, *utiltesting.MakeContainer().Name("proxy").Image(podSpec.Containers[0].Image).Port(8080, 8080, corev1.ProtocolTCP).Obj())
-					g.Expect(k8sClient.Update(ctx, createdLws)).To(integration.BeForbiddenErrorWithMessage("spec.leaderWorkerTemplate.workerTemplate.spec.containers[1].ports[0].hostPort: Forbidden: host ports cannot be added"))
+					g.Expect(k8sClient.Update(ctx, createdLws)).
+						To(integration.BeForbiddenErrorWithMessage("spec.leaderWorkerTemplate.workerTemplate.spec.containers[1].ports[0].hostPort: Forbidden: host ports cannot be added"))
 				}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
 			})
 		})
