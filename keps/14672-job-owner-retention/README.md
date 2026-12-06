@@ -8,7 +8,7 @@
 - [Proposal](#proposal)
   - [User Stories](#user-stories)
     - [Story 1 - Retention for finished owners on a MultiKueue manager](#story-1---retention-for-finished-owners-on-a-multikueue-manager)
-    - [Story 2 - Retention for integrations without a native TTL](#story-2---retention-for-integrations-without-a-native-ttl)
+    - [Story 2 - A uniform ceiling an administrator can enforce](#story-2---a-uniform-ceiling-an-administrator-can-enforce)
   - [Notes/Constraints/Caveats](#notesconstraintscaveats)
   - [Risks and Mitigations](#risks-and-mitigations)
 - [Design Details](#design-details)
@@ -27,52 +27,68 @@
 
 ## Summary
 
-This KEP extends the `objectRetentionPolicies` API introduced in
-[KEP-1618](/keps/1618-optional-gc-of-workloads) — which today covers retention
-of finished and deactivated Workloads — to also cover the Job-like objects
-that own those Workloads (e.g. `batch/Job`, `JobSet`, or any other integration
-managed by Kueue). KEP-1618's own Motivation section explicitly anticipated
-this: "While the primary focus is on Workloads, the API section can be
-extended to include other Kueue-authored objects in the future." This KEP is
-that extension.
+Kueue can already reclaim the objects it creates: `objectRetentionPolicies`
+deletes finished Workloads after a configurable period, and deletes a job
+owner after Kueue itself deactivates it. It cannot reclaim a job owner that
+ran to completion normally, so finished owners accumulate in the clusters
+Kueue manages — including cases where the job type's own
+`ttlSecondsAfterFinished` cannot act, or acts on the wrapped resources rather
+than the owner.
 
-"Job-like owner" here means any object Kueue manages through a `GenericJob`
-integration — `batch/Job`, `JobSet`, RayJob, the Kubeflow types, AppWrapper,
-SparkApplication, and any custom integration registered with the integration
-manager. The policy is integration-agnostic: it applies to whatever owner the
-Workload's controller reference points at.
+This KEP adds `objectRetentionPolicies.jobs.afterFinished`: an opt-in,
+integration-agnostic retention period after which Kueue deletes a job owner
+whose Workload finished successfully or with failure. When the job reconciler
+observes such a Workload it records the finish time on the owner as the
+`kueue.x-k8s.io/workload-finished-at` annotation; the retention clock runs
+from that annotation, and the owner is deleted once the period elapses, with a
+UID precondition so a recreated object of the same name is not affected.
 
-Today, Kueue's Workload retention policy can clean up the Workload object
-itself, and `afterDeactivatedByKueue` deletes the owner when Kueue deactivates
-it. After normal completion, though, the Job (or other owner) is left entirely
-to the user, or to whatever external tooling they run, to clean up.
-For users running large numbers of short-lived batch Jobs, this means
-Job objects accumulate indefinitely unless they build their own external
-cleanup process — exactly the etcd-storage and memory-footprint problem
-KEP-1618 solved for Workloads, just one level up the ownership chain.
+The feature is gated by the alpha `JobOwnerRetentionPolicy` feature gate and
+is disabled unless both the gate is enabled and a duration is configured.
+Owners with no annotation — including those whose Workload was deleted before
+the finish was observed — are never evaluated.
 
 ## Motivation
 
-Kueue already deletes owners in one case: `WorkloadRetentionPolicy.AfterDeactivatedByKueue`
-removes the parent owner after a Kueue-initiated deactivation. It does not
-cover a Job that ran to completion normally.
+Kueue already deletes job owners in one case. With
+`objectRetentionPolicies.workloads.afterDeactivatedByKueue` set, the job
+reconciler's `handleWorkloadAfterDeactivatedPolicy` deletes the owner object
+itself once the retention period expires, gated on the Workload having been
+evicted due to deactivation by Kueue. The mechanism and its location are
+therefore already established; what is missing is a second trigger, for a Job
+that ran to completion normally.
 
-For a single cluster, that gap is largely filled by the job types themselves.
-`batch/Job`, JobSet, RayJob, and the Kubeflow training-operator, MPI-operator
-and trainer types all expose `ttlSecondsAfterFinished` or an equivalent, and
-their own controllers act on it.
+For a single cluster that gap is largely filled by the job types themselves.
+`batch/Job`, JobSet and RayJob all expose `ttlSecondsAfterFinished`, and their
+own controllers act on it: the `batch/v1` TTL controller's `needsCleanup`
+checks only whether the field is set and the Job is finished, and JobSet
+documents that TTL cleanup becomes eligible once an external controller
+records a terminal condition.
 
-The gap that remains is MultiKueue. The manager-side object is a status
-mirror: its own operator skips reconciliation because `managedBy` points to
-MultiKueue, so the TTL field is present but inert. For RayJob specifically,
-`ttlSecondsAfterFinished`, `deletionStrategy` and `DeleteSelf` never run on
-the manager copy. MultiKueue deletes the worker-side object after completion,
-but the manager-side owner remains indefinitely and accumulates at the
-submission rate with no reclamation path.
+The first gap is MultiKueue. When the local Workload finishes, the MultiKueue
+workload reconciler deletes the remote Workload *and* the remote controller
+object on every worker cluster. The manager-side owner is left behind. It is a
+status mirror whose own operator declines to reconcile it, so its TTL field is
+inert: KubeRay returns early for any RayJob whose `spec.managedBy` names an
+external controller, ahead of every deletion path it has —
+`deletionStrategy`, `shutdownAfterJobFinishes`, `ttlSecondsAfterFinished` and
+`DeleteSelf` alike. The worker-side object is reclaimed on completion, the
+manager-side owner accumulates at the submission rate, and no reclamation path
+exists for it.
 
-This applies to any `managedBy` integration, not just KubeRay, which is why a
-single integration-agnostic policy is preferable to a separate external
-janitor per job kind.
+The second gap is independent of MultiKueue. AppWrapper has a success TTL, but
+it reclaims the wrapped components rather than the owner: on success the
+controller calls `deleteComponents`, which deletes each entry in
+`status.componentStatus` and sets `ResourcesDeployed=False`. The AppWrapper
+object itself is never deleted, on a worker cluster or in a single cluster.
+AppWrapper also skips externally-managed objects the same way KubeRay does, so
+on a MultiKueue manager nothing runs at all.
+
+A single integration-agnostic policy is preferable to an external janitor per
+job kind, and it puts the decision with the administrator running the cluster
+rather than the user submitting the job. AppWrapper's own
+`successTTLCeiling` — operator-configured, with a per-object annotation able
+only to lower it — is precedent for that arrangement.
 
 This is distinct from retention of remote worker-cluster mirrors (#13847,
 #16237), which keeps worker-side objects longer rather than removing
@@ -96,31 +112,33 @@ manager-side ones.
   the initial version; this KEP proposes a single, integration-agnostic
   retention duration that applies to any Kueue-managed owner.
 - Collecting owners whose Workload no longer exists. The retention clock
-  starts from the annotation, which is written when `finalizeJob` runs for a
-  Workload finished with `Succeeded` or `Failed`. An owner whose Workload has
-  already been deleted — under `workloads.afterFinished`, or by a user — has
-  no path to a stamp and is never evaluated.
+  starts from the annotation, which `recordFinishedAt` writes on the paths
+  that observe a Workload finished with `Succeeded` or `Failed`. An owner
+  whose Workload has already been deleted — under `workloads.afterFinished`,
+  or by a user — has no path to a stamp and is never evaluated.
 
   This is narrower than "owners that finished before the feature was enabled."
   A Workload that finished earlier but still exists is reconciled on startup
   like any other, reaches the `IsFinished(wl)` branch in
-  `ReconcileGenericJob`, and is stamped with its original
+  `reconcileFinishedWorkload`, and is stamped with its original
   `WorkloadFinished.LastTransitionTime`.
 
-  Backfilling these is not proposed. It would require knowing when each
+  Backfilling the rest is not proposed. It would require knowing when each
   owner finished, and `GenericJob` exposes only
-  `Finished(ctx) (message, success, finished bool)` — whether, not when.
-  Deriving the timestamp would mean either adding a completion-time method
-  to `GenericJob` and implementing it across every integration, or reading
-  each job type's own status from generic code. Both couple the framework to
-  per-type details it deliberately abstracts.
+  `Finished(ctx context.Context) (message string, success, finished bool)` —
+  whether, not when. Deriving the timestamp would mean either adding a
+  completion-time method to `GenericJob` and implementing it across every
+  integration, or reading each job type's own status from generic code. Both
+  couple the framework to per-type details it deliberately abstracts.
 
 - Collecting an owner whose prebuilt Workload finished as `OutOfSync` before
-  the job itself completed. `ensureOneWorkload` returns nil for an out-of-sync
-  prebuilt Workload, and `handleJobWithNoWorkload` suspends the job rather than
-  creating a replacement, so the completion path is reached with no Workload
-  and no finish timestamp to stamp. Deriving one would require the per-type
-  completion time that `GenericJob` does not expose, as above.  
+  the job itself completed. `ensurePrebuiltWorkloadInSync` marks the Workload
+  finished with `WorkloadFinishedReasonOutOfSync` and reports it out of sync,
+  so `ensureOneWorkload` returns no Workload; `handleJobWithNoWorkload` then
+  stops the job with `StopReasonNoMatchingWorkload` rather than creating a
+  replacement. The completion path is reached with no Workload and no finish
+  timestamp to stamp. Deriving one would require the per-type completion time
+  that `GenericJob` does not expose, as above.
 
 ## Proposal
 
@@ -132,51 +150,60 @@ established for `WorkloadRetentionPolicy.AfterFinished`.
 
 #### Story 1 - Retention for finished owners on a MultiKueue manager
 
-As a Kueue administrator running MultiKueue, I want Kueue to delete the
-manager-side Job object some time after its Workload has finished. The job
-type's own `ttlSecondsAfterFinished` is inert on the manager copy, because
-`managedBy` points to MultiKueue and the type's controller skips
-reconciliation, so without this the manager accumulates finished owners at the
-submission rate. I don't want to run a separate janitor per job kind to clean
-them up.
+As a Kueue administrator running RayJobs through MultiKueue, finished
+RayJobs stay in the manager cluster indefinitely: KubeRay skips objects it
+does not manage, so ttlSecondsAfterFinished on the manager copy is inert. 
+I want the manager-side owner removed a configurable period after it finishes.
 
-#### Story 2 - Retention for integrations without a native TTL
+#### Story 2 - A uniform ceiling an administrator can enforce
 
-As a Kueue administrator running AppWrapper or SparkApplication workloads, I
-want the same retention policy to apply to them. Neither type exposes a
-`ttlSecondsAfterFinished` equivalent, so finished owners of those kinds
-accumulate with no native reclamation path, even in a single cluster. A single
-integration-agnostic setting covers them without needing a per-kind janitor.
+As a Kueue administrator, I want a single cluster-wide guarantee that finished
+job owners are reclaimed, without depending on each submitter setting a TTL
+field or on each integration implementing one. AppWrapper is the clearest case
+— its success TTL reclaims the wrapped components but never the AppWrapper object 
+— but the requirement is uniform: one policy, enforced by the operator, across 
+every integration Kueue reconciles.
 
 ### Notes/Constraints/Caveats
 
 The central design challenge for this KEP, not present in KEP-1618's
 Workload-only scope, is an ordering problem: administrators will typically
-want `jobs.afterFinished` to be *longer* than `workloads.afterFinished` (keep
-the user-facing Job around for inspection/history longer than Kueue's own
-internal bookkeeping object). But `handleWorkloadAfterDeactivatedPolicy` (and
-its `AfterFinished` sibling), the existing mechanism this KEP extends, key
-off the Workload's own `WorkloadEvicted`/`WorkloadFinished` condition
-`LastTransitionTime` to decide when the *owner's* retention timer has
-elapsed. If the Workload itself has already been deleted (per its own,
-shorter retention policy) by the time the owner's longer retention window
-is being evaluated, that timestamp is no longer available to check against.
+want `jobs.afterFinished` to be *longer* than `workloads.afterFinished` —
+keeping the user-facing Job around for inspection and history longer than
+Kueue's own internal bookkeeping object.
 
-The proposed mitigation: at Workload-finish time, before the Workload
-becomes eligible for its own deletion, stamp the finish timestamp as an
-annotation directly on the owner object. The owner's own retention check can
-then read this annotation instead of depending on the Workload object's
-continued existence. This is new plumbing — no existing mechanism in Kueue
-currently stamps anything onto the owner at Workload-finish time
-(`finalizeJob`, the closest existing owner-touching hook, today only invokes
-an optional per-job-type `Finalize()` callback and does nothing generic to
-the owner's metadata).
+The existing owner-deleting mechanism this KEP extends,
+`handleWorkloadAfterDeactivatedPolicy`, keys off the Workload's
+`WorkloadEvicted` condition `LastTransitionTime` to decide when the *owner's*
+retention timer has elapsed. It can do so because deactivation leaves the
+Workload in place. A finished Workload does not: `workloads.afterFinished` is
+evaluated by a different controller — the core Workload reconciler — which
+deletes the Workload itself. If the Workload is gone by the time the owner's
+longer retention window is evaluated, the timestamp the owner's timer depends
+on is gone with it.
+
+The proposed mitigation: when the job reconciler observes a finished Workload,
+stamp the finish timestamp as an annotation directly on the owner object. The
+owner's retention check then reads the annotation rather than depending on the
+Workload's continued existence. This is new plumbing — no existing mechanism
+in Kueue writes anything to the owner's metadata at Workload-finish time.
+
+The stamp is best effort, and the two controllers are not ordered with respect
+to each other. Both react to the same finish: the core reconciler to delete
+the Workload once `workloads.afterFinished` elapses, the job reconciler to
+stamp the owner. With `workloads.afterFinished` at or near zero, the Workload
+may be deleted before the job reconciler observes the finish, in which case no
+stamp is written and the owner is not retained. The job reconciler may equally
+reach it first. The frequency of either outcome is unspecified and depends on
+controller wake-up order, so administrators who want owner retention to be
+dependable should leave `workloads.afterFinished` unset or give it enough
+margin for the finish to be observed.
 
 An alternative considered and rejected: simply require
 `jobs.afterFinished <= workloads.afterFinished` as a validated configuration
 constraint, avoiding the need for the stamping mechanism entirely. This was
-rejected as too restrictive for the common case administrators actually
-want (see [Alternatives](#alternatives)).
+rejected as too restrictive for the common case administrators actually want
+(see [Alternatives](#alternatives)).
 
 ### Risks and Mitigations
 
@@ -201,11 +228,17 @@ want (see [Alternatives](#alternatives)).
   specifically because of this higher blast radius, separate from
   `ObjectRetentionPolicies`'s own (already-stable) gate.
 - **R**: Because retention applies retroactively, enabling the feature in a
-  cluster with a backlog of finished Jobs can delete many of them at once.
-  **M**: The feature is opt-in, defaults to disabled, and has its own gate, so
-  enabling it is a deliberate act. Administrators should choose
-  `jobs.afterFinished` knowing it is evaluated against each owner's original
-  finish time. This is the same behavior as `workloads.afterFinished`.  
+  cluster with a backlog of finished Jobs makes all of them eligible for
+  deletion at once.
+  **M**: The feature is opt-in, defaults to disabled, and sits behind its own
+  feature gate, so enabling it is a deliberate act on a cluster whose state
+  the administrator can inspect beforehand. Deletions are issued from the
+  normal reconcile path rather than as a single batch, and the per-kind
+  reconcile concurrency is already operator-configurable through the manager's
+  `GroupKindConcurrency`; no additional rate limiting is proposed. The same
+  retroactivity applies to `workloads.afterFinished` today. Administrators
+  should choose `jobs.afterFinished` knowing it is evaluated against each
+  owner's original finish time, not against the time the feature was enabled.
 - **R**: The finish timestamp is an annotation on the owner, which is a
   user-editable object — `job-editor-role` grants patch on `batch/jobs`. A
   user could set a past timestamp to have a running Job collected, or a future
@@ -419,11 +452,15 @@ necessary to implement this enhancement.
   firing for `WorkloadSliceReplaced` or `OutOfSync`
 - an elastic job with multiple slices: one finishing as `WorkloadSliceReplaced`
   while another remains active, asserting no stamp appears until the surviving
-  slice finishes as `Succeeded`  
+  slice finishes as `Succeeded`
+- the delete-first ordering: the Workload is deleted before the job's finish is
+  observed, so the owner is never stamped and is never collected. The Workload
+  is removed explicitly rather than by a short `workloads.afterFinished`, so the
+  ordering is fixed by the test rather than by controller wake-up order
 - a MultiKueue manager-side owner: the manager Workload is finished by remote
-  propagation, the Workload is deleted under a shorter
-  `workloads.afterFinished`, and the owner is still deleted correctly when
-  `jobs.afterFinished` later elapses
+  propagation and then deleted under a `workloads.afterFinished` shorter than
+  `jobs.afterFinished` but long enough for the finish to be observed, and the
+  owner is still deleted once `jobs.afterFinished` elapses
 - default-disabled backward-compatible behavior
 
 
