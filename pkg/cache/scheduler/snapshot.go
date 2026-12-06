@@ -22,6 +22,7 @@ import (
 	"fmt"
 	"maps"
 	"slices"
+	"time"
 
 	"github.com/go-logr/logr"
 	corev1 "k8s.io/api/core/v1"
@@ -80,6 +81,11 @@ type Snapshot struct {
 	// reservation covers them. Retained only for this scheduling cycle so the
 	// planner can distinguish eventual release from capacity to preempt.
 	residualTASPods []tasPodUsageValue
+
+	// stuckResidualTASPodCutoff is the time before which the grace period of a
+	// deleting residual Pod must have ended for the Pod to count as stuck. Zero
+	// treats no Pod as stuck.
+	stuckResidualTASPodCutoff time.Time
 }
 
 func (s *Snapshot) CandidateOrder() *CandidateOrderCache {
@@ -298,7 +304,8 @@ func (s *Snapshot) Log(log logr.Logger) {
 }
 
 type snapshotOption struct {
-	afsUsageLedger *queueafs.AfsUsageLedger
+	afsUsageLedger            *queueafs.AfsUsageLedger
+	stuckResidualTASPodCutoff time.Time
 }
 
 type SnapshotOption func(*snapshotOption)
@@ -306,6 +313,15 @@ type SnapshotOption func(*snapshotOption)
 func WithAfsUsageLedger(ledger *queueafs.AfsUsageLedger) SnapshotOption {
 	return func(o *snapshotOption) {
 		o.afsUsageLedger = ledger
+	}
+}
+
+// WithStuckResidualTASPodCutoff treats a deleting residual TAS Pod whose grace
+// period ended before cutoff as stuck: it keeps counting against its node, but
+// Workloads no longer wait for it to leave.
+func WithStuckResidualTASPodCutoff(cutoff time.Time) SnapshotOption {
+	return func(o *snapshotOption) {
+		o.stuckResidualTASPodCutoff = cutoff
 	}
 }
 
@@ -323,9 +339,10 @@ func (c *Cache) Snapshot(ctx context.Context, options ...SnapshotOption) (*Snaps
 	}
 
 	snap := Snapshot{
-		Manager:                  hierarchy.NewManager(newCohortSnapshot),
-		ResourceFlavors:          make(map[kueue.ResourceFlavorReference]*kueue.ResourceFlavor, len(c.resourceFlavors)),
-		InactiveClusterQueueSets: sets.New[kueue.ClusterQueueReference](),
+		Manager:                   hierarchy.NewManager(newCohortSnapshot),
+		ResourceFlavors:           make(map[kueue.ResourceFlavorReference]*kueue.ResourceFlavor, len(c.resourceFlavors)),
+		InactiveClusterQueueSets:  sets.New[kueue.ClusterQueueReference](),
+		stuckResidualTASPodCutoff: opts.stuckResidualTASPodCutoff,
 	}
 
 	tasEnabled := features.Enabled(features.TopologyAwareScheduling)
@@ -713,6 +730,12 @@ func (s *Snapshot) SimulateRemovals(ctx context.Context, log logr.Logger, worklo
 	}
 }
 
+// isStuckResidualTASPod reports whether pod is deleting and its grace period
+// ended at or before the snapshot's stuck cutoff.
+func (s *Snapshot) isStuckResidualTASPod(pod tasPodUsageValue) bool {
+	return pod.deleting && !s.stuckResidualTASPodCutoff.IsZero() && !pod.deletionDeadline.After(s.stuckResidualTASPodCutoff)
+}
+
 // SimulateResidualTASPodRelease temporarily removes selected residual Pods'
 // physical usage from topology capacity and, when enabled, the scheduler
 // library and the device check. Select only deleting Pods, Pods awaiting eviction/deactivation cleanup, or Pods
@@ -720,10 +743,12 @@ func (s *Snapshot) SimulateRemovals(ctx context.Context, log logr.Logger, worklo
 // being deallocated, even when no Pod is selected. The result
 // may justify deferred admission, never admission while the Pods remain bound.
 // The caller must restore before using the snapshot again. onlyDevices
-// is whether it released only such devices and no Pod.
-func (s *Snapshot) SimulateResidualTASPodRelease(ctx context.Context, log logr.Logger, wl *workload.Info) (revert func(), found, onlyDevices bool) {
+// is whether it released only such devices and no Pod. Stuck deleting Pods
+// (see WithStuckResidualTASPodCutoff) are never selected. deletionDeadline is
+// the earliest deletion deadline of the selected deleting Pods, or zero.
+func (s *Snapshot) SimulateResidualTASPodRelease(ctx context.Context, log logr.Logger, wl *workload.Info) (revert func(), found, onlyDevices bool, deletionDeadline time.Time) {
 	if !features.Enabled(features.TASResidualPodAccounting) || wl == nil || wl.Obj == nil {
-		return func() {}, false, false
+		return func() {}, false, false, time.Time{}
 	}
 	owner := newTASReservationOwnerIndex(wl.Obj)
 	ref := workload.Key(wl.Obj)
@@ -738,6 +763,14 @@ func (s *Snapshot) SimulateResidualTASPodRelease(ctx context.Context, log logr.L
 		if !pod.deleting && !pod.releasing && !owned {
 			continue
 		}
+		if s.isStuckResidualTASPod(pod) {
+			// Still bound long after its grace period ended, for example because
+			// a process is in uninterruptible sleep, so it may never leave.
+			continue
+		}
+		if pod.deleting && (deletionDeadline.IsZero() || pod.deletionDeadline.Before(deletionDeadline)) {
+			deletionDeadline = pod.deletionDeadline
+		}
 		if selected[pod.node] == nil {
 			selected[pod.node] = resources.NewRequests()
 		}
@@ -748,10 +781,10 @@ func (s *Snapshot) SimulateResidualTASPodRelease(ctx context.Context, log logr.L
 	revertDevices, freedDevices, err := s.releaseFreeingDevices(ctx, wl.Obj)
 	if err != nil {
 		log.V(3).Info("Could not simulate the release of devices whose claims are being deallocated", "error", err)
-		return func() {}, false, false
+		return func() {}, false, false, time.Time{}
 	}
 	if len(selected) == 0 {
-		return revertDevices, freedDevices, freedDevices
+		return revertDevices, freedDevices, freedDevices, time.Time{}
 	}
 
 	var revertSimPods func() error
@@ -760,7 +793,7 @@ func (s *Snapshot) SimulateResidualTASPodRelease(ctx context.Context, log logr.L
 		if err != nil {
 			log.V(3).Info("Could not simulate residual TAS Pod release", "error", err)
 			revertDevices()
-			return func() {}, false, false
+			return func() {}, false, false, time.Time{}
 		}
 	}
 
@@ -809,7 +842,7 @@ func (s *Snapshot) SimulateResidualTASPodRelease(ctx context.Context, log logr.L
 		if needsFeasibilitySync {
 			s.forgetSimulatedFeasibility()
 		}
-	}, true, false
+	}, true, false, deletionDeadline
 }
 
 // releaseFreeingDevices gives back the devices whose claims are being deallocated, for
