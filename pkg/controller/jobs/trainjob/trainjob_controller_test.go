@@ -197,7 +197,6 @@ func TestRunWithPodsetsInfo(t *testing.T) {
 		podsetsInfo      []podset.PodSetInfo
 		wantTrainJob     *kftrainerapi.TrainJob
 		wantErr          error
-		wantErrCheck     func(error) bool
 	}{
 		"should add to the TrainJob the config specified in the PodSet info": {
 			trainJob: testTrainJob.Clone().
@@ -369,7 +368,7 @@ func TestRunWithPodsetsInfo(t *testing.T) {
 					Kind:     new(kftrainerapi.ClusterTrainingRuntimeKind),
 				}).
 				Obj(),
-			wantErrCheck: apierrors.IsNotFound,
+			wantErr: errRuntimeNotFound,
 		},
 		"should preserve the cause when the runtime lookup fails": {
 			trainJob: testTrainJob.DeepCopy(),
@@ -604,11 +603,7 @@ func TestRunWithPodsetsInfo(t *testing.T) {
 			kTrainJob := (*TrainJob)(tc.trainJob)
 			originalTrainJob := tc.trainJob.DeepCopy()
 			err = kTrainJob.RunWithPodSetsInfo(ctx, kClient, tc.podsetsInfo)
-			if tc.wantErrCheck != nil {
-				if !tc.wantErrCheck(err) {
-					t.Errorf("RunWithPodSetsInfo() unexpected error: %v", err)
-				}
-			} else if diff := cmp.Diff(tc.wantErr, err, cmpopts.EquateErrors()); diff != "" {
+			if diff := cmp.Diff(tc.wantErr, err, cmpopts.EquateErrors()); diff != "" {
 				t.Errorf("RunWithPodSetsInfo() unexpected error (-want,+got):\n%s", diff)
 			}
 			if err != nil {
