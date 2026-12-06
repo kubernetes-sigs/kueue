@@ -56,8 +56,15 @@ func mapTableTests(m dsl.Matcher) {
 // instead, so the code base polls in one way and a failure shows the failed
 // assertion and its values.
 func asyncAssertionFunc(m dsl.Matcher) {
-	m.Import("github.com/onsi/gomega")
-	m.Match(`gomega.Eventually($f, $*_)`, `gomega.Consistently($f, $*_)`).
+	// The receiver is the gomega package or the gomega.Gomega of an enclosing
+	// function. Its type is not checked, as ruleguard loads these rules in
+	// modules that do not import gomega.
+	m.Match(
+		`$_.Eventually($f, $*_)`,
+		`$_.Consistently($f, $*_)`,
+		`$_.EventuallyWithOffset($_, $f, $*_)`,
+		`$_.ConsistentlyWithOffset($_, $f, $*_)`,
+	).
 		Where(m["f"].Node.Is("FuncLit") && !m["f"].Text.Matches(`^func\(\w+ gomega\.Gomega\) \{`)).
 		Report(`poll with func(g gomega.Gomega) { ... } and assert with g.Expect`)
 }
