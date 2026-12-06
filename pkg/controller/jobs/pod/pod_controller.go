@@ -1352,6 +1352,21 @@ func removePodFinalizers(ctx context.Context, c client.Client, pod *corev1.Pod) 
 	return removed, err
 }
 
+// reportExcessPodDeleted counts a deleted excess pod. Call it after the delete,
+// so a ClusterQueue deleted meanwhile is not recorded again after its metrics
+// were cleared. Without a scheduler cache, the pod is counted with an empty
+// ClusterQueue.
+func (p *Pod) reportExcessPodDeleted(lqKey utilqueue.LocalQueueReference) {
+	report := func(cqName kueue.ClusterQueueReference) {
+		metrics.ReportExcessPodDeleted(cqName, p.customLabels.CQGet(cqName), p.roleTracker)
+	}
+	if p.schedulerCache == nil {
+		report("")
+		return
+	}
+	p.schedulerCache.RecordClusterQueueMetricsForLocalQueue(lqKey, report)
+}
+
 func (p *Pod) removeExcessPods(ctx context.Context, c client.Client, r events.EventRecorder, extraPods []corev1.Pod) error {
 	if len(extraPods) == 0 {
 		return nil
@@ -1390,11 +1405,7 @@ func (p *Pod) removeExcessPods(ctx context.Context, c client.Client, r events.Ev
 			}
 			log.V(3).Info("Requested deletion of excess pod in group", "pod", klog.KObj(pod))
 			r.Eventf(pod, nil, corev1.EventTypeNormal, ReasonExcessPodDeleted, "ExcessPodDeleted", "Excess pod deleted")
-			// Look up the ClusterQueue after the delete, so a ClusterQueue deleted
-			// meanwhile is not recorded again after its metrics were cleared.
-			p.schedulerCache.RecordClusterQueueMetricsForLocalQueue(lqKey, func(cqName kueue.ClusterQueueReference) {
-				metrics.ReportExcessPodDeleted(cqName, p.customLabels.CQGet(cqName), p.roleTracker)
-			})
+			p.reportExcessPodDeleted(lqKey)
 		}
 		return nil
 	})
