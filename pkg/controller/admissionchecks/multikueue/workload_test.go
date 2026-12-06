@@ -37,6 +37,7 @@ import (
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/sets"
+	"k8s.io/apimachinery/pkg/util/validation/field"
 	"k8s.io/client-go/util/workqueue"
 	"k8s.io/component-base/featuregate"
 	testingclock "k8s.io/utils/clock/testing"
@@ -6551,5 +6552,251 @@ func TestReconcileGroup_SyncDeferred_ShortRequeue(t *testing.T) {
 	if gotResult.RequeueAfter != syncDeferredRequeueAfter {
 		t.Fatalf("reconcileGroup result has RequeueAfter=%v; want %v (sync was deferred)",
 			gotResult.RequeueAfter, syncDeferredRequeueAfter)
+	}
+}
+
+func TestReconcileGroupRejectedElasticScaleDownDoesNotBlockIndependentUpdates(t *testing.T) {
+	features.SetFeatureGateDuringTest(t, features.ElasticJobsViaWorkloadSlices, true)
+	features.SetFeatureGateDuringTest(t, features.AllowAddingPodTemplateTolerations, true)
+
+	ctx, _ := utiltesting.ContextWithLog(t)
+	now := time.Now().Truncate(time.Second)
+	fakeClock := testingclock.NewFakeClock(now)
+
+	const (
+		acName     = "ac1"
+		workerName = "worker1"
+	)
+
+	existingTol := corev1.Toleration{Key: "existing", Operator: corev1.TolerationOpExists, Effect: corev1.TaintEffectNoSchedule}
+	addedTol := corev1.Toleration{Key: "added", Operator: corev1.TolerationOpExists, Effect: corev1.TaintEffectNoSchedule}
+
+	localPodSet := utiltestingapi.MakePodSet("workers", 2)
+	localPodSet.MinCount = ptr.To[int32](1)
+	localPodSet.Template.Spec.Tolerations = []corev1.Toleration{existingTol, addedTol}
+
+	local := utiltestingapi.MakeWorkload("wl1", TestNamespace).
+		Generation(1).
+		Annotation(workloadslicing.EnabledAnnotationKey, workloadslicing.EnabledAnnotationValue).
+		PodSets(*localPodSet.Obj()).
+		WorkloadPriorityClassRef("wpc").
+		Priority(200).
+		SimpleReserveQuota("cq1", "rf1", now).
+		AdmissionCheck(kueue.AdmissionCheckState{
+			Name:               acName,
+			State:              kueue.CheckStateReady,
+			LastTransitionTime: metav1.NewTime(now),
+		}).
+		ClusterName(workerName).
+		Obj()
+
+	remotePodSet := utiltestingapi.MakePodSet("workers", 6)
+	remotePodSet.MinCount = ptr.To[int32](1)
+	remotePodSet.Template.Spec.Tolerations = []corev1.Toleration{existingTol}
+
+	remote := utiltestingapi.MakeWorkload("wl1", TestNamespace).
+		Generation(1).
+		Annotation(workloadslicing.EnabledAnnotationKey, workloadslicing.EnabledAnnotationValue).
+		PodSets(*remotePodSet.Obj()).
+		WorkloadPriorityClassRef("wpc").
+		Priority(100).
+		SimpleReserveQuota("cq1", "rf1", now).
+		Condition(metav1.Condition{
+			Type:               kueue.WorkloadAdmitted,
+			Status:             metav1.ConditionTrue,
+			Reason:             "Admitted",
+			LastTransitionTime: metav1.NewTime(now),
+		}).
+		Obj()
+
+	managerClient := getClientBuilder(ctx).
+		WithObjects(local).
+		WithStatusSubresource(local).
+		Build()
+
+	scaleDownAttempted := false
+	workerBuilder := getClientBuilder(ctx).
+		WithObjects(remote).
+		WithStatusSubresource(remote).
+		WithInterceptorFuncs(interceptor.Funcs{
+			Update: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.UpdateOption) error {
+				if wl, ok := obj.(*kueue.Workload); ok {
+					var stored kueue.Workload
+					if err := c.Get(ctx, client.ObjectKeyFromObject(wl), &stored); err == nil {
+						if len(wl.Spec.PodSets) > 0 && len(stored.Spec.PodSets) > 0 && wl.Spec.PodSets[0].Count != stored.Spec.PodSets[0].Count {
+							scaleDownAttempted = true
+							return apierrors.NewInvalid(
+								kueue.SchemeGroupVersion.WithKind("Workload").GroupKind(),
+								wl.Name,
+								field.ErrorList{
+									field.Invalid(field.NewPath("spec", "podSets").Index(0).Child("count"), wl.Spec.PodSets[0].Count, "field is immutable"),
+								},
+							)
+						}
+					}
+				}
+				return c.Update(ctx, obj, opts...)
+			},
+		})
+	workerClient := NewNeverCachingClient(workerBuilder.Build())
+
+	group := &wlGroup{
+		local:       local,
+		localClient: managerClient,
+		remotes:     map[string]*kueue.Workload{workerName: remote},
+		remoteClients: map[string]*remoteClient{
+			workerName: {client: workerClient, origin: defaultOrigin},
+		},
+		acName:        acName,
+		jobAdapter:    &deferredSyncStubAdapter{deferred: false},
+		controllerKey: types.NamespacedName{Name: "job1", Namespace: TestNamespace},
+	}
+
+	reconciler := &wlReconciler{
+		client:            managerClient,
+		clock:             fakeClock,
+		origin:            defaultOrigin,
+		workerLostTimeout: defaultWorkerLostTimeout,
+		recorder:          &utiltesting.EventRecorder{},
+		dispatcherName:    config.MultiKueueDispatcherModeAllAtOnce,
+	}
+
+	wantRemote := remote.DeepCopy()
+	wantRemote.Spec.Priority = ptr.To[int32](200)
+	wantRemote.Spec.PodSets[0].Template.Spec.Tolerations = []corev1.Toleration{existingTol, addedTol}
+
+	if _, gotErr := reconciler.reconcileGroup(ctx, group); gotErr != nil {
+		t.Fatalf("reconcileGroup returned unexpected error: %v", gotErr)
+	}
+	if !scaleDownAttempted {
+		t.Fatal("expected elastic scale-down Update to be attempted")
+	}
+
+	var gotRemote kueue.Workload
+	if err := workerClient.Get(ctx, client.ObjectKeyFromObject(remote), &gotRemote); err != nil {
+		t.Fatalf("failed to get remote workload: %v", err)
+	}
+	if diff := cmp.Diff(wantRemote, &gotRemote, cmpopts.IgnoreFields(metav1.ObjectMeta{}, "ResourceVersion"), cmpopts.EquateEmpty()); diff != "" {
+		t.Errorf("unexpected remote workload (-want,+got):\n%s", diff)
+	}
+}
+
+func TestReconcileGroupRejectedTolerationsDoNotBlockElasticScaleDown(t *testing.T) {
+	features.SetFeatureGateDuringTest(t, features.ElasticJobsViaWorkloadSlices, true)
+	features.SetFeatureGateDuringTest(t, features.AllowAddingPodTemplateTolerations, true)
+
+	ctx, _ := utiltesting.ContextWithLog(t)
+	now := time.Now().Truncate(time.Second)
+	fakeClock := testingclock.NewFakeClock(now)
+
+	const (
+		acName     = "ac1"
+		workerName = "worker1"
+	)
+
+	existingTol := corev1.Toleration{Key: "existing", Operator: corev1.TolerationOpExists, Effect: corev1.TaintEffectNoSchedule}
+	addedTol := corev1.Toleration{Key: "added", Operator: corev1.TolerationOpExists, Effect: corev1.TaintEffectNoSchedule}
+
+	localPodSet := utiltestingapi.MakePodSet("workers", 2)
+	localPodSet.MinCount = ptr.To[int32](1)
+	localPodSet.Template.Spec.Tolerations = []corev1.Toleration{existingTol, addedTol}
+
+	local := utiltestingapi.MakeWorkload("wl1", TestNamespace).
+		Generation(1).
+		Annotation(workloadslicing.EnabledAnnotationKey, workloadslicing.EnabledAnnotationValue).
+		PodSets(*localPodSet.Obj()).
+		WorkloadPriorityClassRef("wpc").
+		Priority(200).
+		SimpleReserveQuota("cq1", "rf1", now).
+		AdmissionCheck(kueue.AdmissionCheckState{
+			Name:               acName,
+			State:              kueue.CheckStateReady,
+			LastTransitionTime: metav1.NewTime(now),
+		}).
+		ClusterName(workerName).
+		Obj()
+
+	remotePodSet := utiltestingapi.MakePodSet("workers", 6)
+	remotePodSet.MinCount = ptr.To[int32](1)
+	remotePodSet.Template.Spec.Tolerations = []corev1.Toleration{existingTol}
+
+	remote := utiltestingapi.MakeWorkload("wl1", TestNamespace).
+		Generation(1).
+		Annotation(workloadslicing.EnabledAnnotationKey, workloadslicing.EnabledAnnotationValue).
+		PodSets(*remotePodSet.Obj()).
+		WorkloadPriorityClassRef("wpc").
+		Priority(100).
+		SimpleReserveQuota("cq1", "rf1", now).
+		Condition(metav1.Condition{
+			Type:               kueue.WorkloadAdmitted,
+			Status:             metav1.ConditionTrue,
+			Reason:             "Admitted",
+			LastTransitionTime: metav1.NewTime(now),
+		}).
+		Obj()
+
+	managerClient := getClientBuilder(ctx).
+		WithObjects(local).
+		WithStatusSubresource(local).
+		Build()
+
+	workerBuilder := getClientBuilder(ctx).
+		WithObjects(remote).
+		WithStatusSubresource(remote).
+		WithInterceptorFuncs(interceptor.Funcs{
+			Update: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.UpdateOption) error {
+				if wl, ok := obj.(*kueue.Workload); ok {
+					var stored kueue.Workload
+					if err := c.Get(ctx, client.ObjectKeyFromObject(wl), &stored); err == nil {
+						if len(wl.Spec.PodSets) > 0 && len(stored.Spec.PodSets) > 0 &&
+							len(wl.Spec.PodSets[0].Template.Spec.Tolerations) != len(stored.Spec.PodSets[0].Template.Spec.Tolerations) {
+							return apierrors.NewForbidden(
+								kueue.Resource("workloads"),
+								wl.Name,
+								errors.New("adding tolerations is forbidden"),
+							)
+						}
+					}
+				}
+				return c.Update(ctx, obj, opts...)
+			},
+		})
+	workerClient := NewNeverCachingClient(workerBuilder.Build())
+
+	group := &wlGroup{
+		local:       local,
+		localClient: managerClient,
+		remotes:     map[string]*kueue.Workload{workerName: remote},
+		remoteClients: map[string]*remoteClient{
+			workerName: {client: workerClient, origin: defaultOrigin},
+		},
+		acName:        acName,
+		jobAdapter:    &deferredSyncStubAdapter{deferred: false},
+		controllerKey: types.NamespacedName{Name: "job1", Namespace: TestNamespace},
+	}
+
+	reconciler := &wlReconciler{
+		client:            managerClient,
+		clock:             fakeClock,
+		origin:            defaultOrigin,
+		workerLostTimeout: defaultWorkerLostTimeout,
+		recorder:          &utiltesting.EventRecorder{},
+		dispatcherName:    config.MultiKueueDispatcherModeAllAtOnce,
+	}
+
+	wantRemote := remote.DeepCopy()
+	wantRemote.Spec.PodSets[0].Count = 2
+	wantRemote.Spec.Priority = ptr.To[int32](200)
+
+	if _, gotErr := reconciler.reconcileGroup(ctx, group); gotErr != nil {
+		t.Fatalf("reconcileGroup returned unexpected error: %v", gotErr)
+	}
+
+	var gotRemote kueue.Workload
+	if err := workerClient.Get(ctx, client.ObjectKeyFromObject(remote), &gotRemote); err != nil {
+		t.Fatalf("failed to get remote workload: %v", err)
+	}
+	if diff := cmp.Diff(wantRemote, &gotRemote, cmpopts.IgnoreFields(metav1.ObjectMeta{}, "ResourceVersion"), cmpopts.EquateEmpty()); diff != "" {
+		t.Errorf("unexpected remote workload (-want,+got):\n%s", diff)
 	}
 }
