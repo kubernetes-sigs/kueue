@@ -321,6 +321,10 @@ tests:
           path: webhooks[?(@.name == "vstatefulset.kb.io")].failurePolicy
           value: Ignore
         documentIndex: 1
+      - equal:
+          path: webhooks[?(@.name == "vstatefulsetscale.kb.io")].failurePolicy
+          value: Ignore
+        documentIndex: 1
 
   - it: should ignore optional framework webhooks when integrations are removed
     template: webhook/manifests.yaml
@@ -351,6 +355,10 @@ tests:
           path: webhooks[?(@.name == "vstatefulset.kb.io")].failurePolicy
           value: Ignore
         documentIndex: 1
+      - equal:
+          path: webhooks[?(@.name == "vstatefulsetscale.kb.io")].failurePolicy
+          value: Ignore
+        documentIndex: 1
 
   - it: should ignore optional framework webhooks when frameworks are removed
     template: webhook/manifests.yaml
@@ -379,6 +387,10 @@ tests:
         documentIndex: 1
       - equal:
           path: webhooks[?(@.name == "vstatefulset.kb.io")].failurePolicy
+          value: Ignore
+        documentIndex: 1
+      - equal:
+          path: webhooks[?(@.name == "vstatefulsetscale.kb.io")].failurePolicy
           value: Ignore
         documentIndex: 1
 
