@@ -733,6 +733,55 @@ func TestMergeRestore(t *testing.T) {
 	}
 }
 
+func TestRestorePodSpec(t *testing.T) {
+	noSchedule := corev1.Toleration{
+		Key:      "t0",
+		Operator: corev1.TolerationOpEqual,
+		Value:    "t0v",
+		Effect:   corev1.TaintEffectNoSchedule,
+	}
+	notReady := corev1.Toleration{
+		Key:               corev1.TaintNodeNotReady,
+		Operator:          corev1.TolerationOpExists,
+		Effect:            corev1.TaintEffectNoExecute,
+		TolerationSeconds: new(int64(300)),
+	}
+
+	cases := map[string]struct {
+		podSet      *kueue.PodSet
+		info        PodSetInfo
+		wantPodSet  *kueue.PodSet
+		wantChanged bool
+	}{
+		"same tolerations in a different order": {
+			podSet: utiltestingapi.MakePodSet("", 1).
+				Toleration(noSchedule).
+				Toleration(notReady).
+				Obj(),
+			info: PodSetInfo{
+				Tolerations: []corev1.Toleration{notReady, noSchedule},
+			},
+			wantPodSet: utiltestingapi.MakePodSet("", 1).
+				Toleration(notReady).
+				Toleration(noSchedule).
+				Obj(),
+			wantChanged: true,
+		},
+	}
+
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			gotChanged := RestorePodSpec(&tc.podSet.Template.ObjectMeta, &tc.podSet.Template.Spec, tc.info)
+			if gotChanged != tc.wantChanged {
+				t.Errorf("Unexpected restore change status, want: %v, got: %v", tc.wantChanged, gotChanged)
+			}
+			if diff := cmp.Diff(tc.wantPodSet.Template, tc.podSet.Template, cmpopts.EquateEmpty()); diff != "" {
+				t.Errorf("Unexpected template (-want/+got):\n%s", diff)
+			}
+		})
+	}
+}
+
 func TestAddOrUpdateLabel(t *testing.T) {
 	cases := map[string]struct {
 		info     PodSetInfo
