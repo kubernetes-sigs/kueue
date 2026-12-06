@@ -740,7 +740,7 @@ func CapacityBufferName(workloadName string, check kueue.AdmissionCheckReference
 }
 
 // SetupControllers registers the CapacityBuffer controllers and their indexes,
-// or the Pod ungater when either required API is absent.
+// or the Pod ungater when the required APIs cannot be discovered.
 func SetupControllers(ctx context.Context, mgr ctrl.Manager, tracker *roletracker.RoleTracker) error {
 	// Use the same discovery result to choose the controller and its indexes.
 	err := retry.OnError(retry.DefaultBackoff, func(err error) bool {
@@ -748,16 +748,13 @@ func SetupControllers(ctx context.Context, mgr ctrl.Manager, tracker *roletracke
 	}, func() error {
 		return ServerSupportsCapacityBuffer(mgr)
 	})
-	switch {
-	case apimeta.IsNoMatchError(err):
-		ctrl.LoggerFrom(ctx).Info("Skipping CapacityBuffer controller setup: CapacityBuffer or CapacityBufferConfig API is not served", "error", err)
+	if err != nil {
+		ctrl.LoggerFrom(ctx).V(1).Info("Starting the CapacityBuffer ungater because the required APIs could not be discovered", "error", err)
 		// Pods gated while the API was served would otherwise stay gated.
 		if err := NewUngater(mgr.GetClient(), tracker).SetupWithManager(mgr); err != nil {
 			return fmt.Errorf("could not setup capacity buffer ungater: %w", err)
 		}
 		return nil
-	case err != nil:
-		return fmt.Errorf("could not discover CapacityBuffer APIs: %w", err)
 	}
 	if err := SetupIndexer(ctx, mgr.GetFieldIndexer()); err != nil {
 		return fmt.Errorf("could not setup capacity buffer indexer: %w", err)
