@@ -4834,8 +4834,9 @@ func TestQuotaReservedWaitTime(t *testing.T) {
 	}
 	for name, tc := range cases {
 		t.Run(name, func(t *testing.T) {
-			if got := QuotaReservedWaitTime(tc.wl, fakeClock); got != tc.want {
-				t.Errorf("QuotaReservedWaitTime() = %v, want %v", got, tc.want)
+			got := QuotaReservedWaitTime(tc.wl, fakeClock)
+			if diff := cmp.Diff(tc.want, got); diff != "" {
+				t.Errorf("Unexpected QuotaReservedWaitTime result (-want,+got): %s", diff)
 			}
 		})
 	}
