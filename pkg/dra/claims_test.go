@@ -2492,8 +2492,9 @@ func TestChargesForClaimSpec(t *testing.T) {
 		wantErr     bool
 		// Set these when which error comes back is the point of the case, since
 		// several guards on this path reject the same spec for different reasons.
-		wantErrField string
-		wantErrType  field.ErrorType
+		wantErrField  string
+		wantErrType   field.ErrorType
+		wantErrOrigin string
 	}{
 		"exactly requests on one class add up": {
 			spec: utiltesting.NewResourceClaimSpecBuilder().
@@ -2555,6 +2556,17 @@ func TestChargesForClaimSpec(t *testing.T) {
 			wantErr:      true,
 			wantErrField: "devices.requests[1].firstAvailable[1].count",
 			wantErrType:  field.ErrorTypeInvalid,
+		},
+		"an unmapped Exactly DeviceClass has a stable error origin": {
+			spec: utiltesting.NewResourceClaimSpecBuilder().
+				DeviceRequests(
+					testingdra.MakeDeviceRequest("r0", "missing.example.com", 1).Obj(),
+				).
+				Build(),
+			wantErr:       true,
+			wantErrField:  "devices.requests[0].exactly.deviceClassName",
+			wantErrType:   field.ErrorTypeNotFound,
+			wantErrOrigin: deviceClassNotFoundError,
 		},
 		"an Exactly request beside a prioritized list is counted once each": {
 			spec: utiltesting.NewResourceClaimSpecBuilder().
@@ -2641,6 +2653,9 @@ func TestChargesForClaimSpec(t *testing.T) {
 					}
 					if errs[0].Field != tc.wantErrField || errs[0].Type != tc.wantErrType {
 						t.Errorf("got %v on %s, want %v on %s", errs[0].Type, errs[0].Field, tc.wantErrType, tc.wantErrField)
+					}
+					if errs[0].Origin != tc.wantErrOrigin {
+						t.Errorf("got origin %q, want %q", errs[0].Origin, tc.wantErrOrigin)
 					}
 				}
 				return
