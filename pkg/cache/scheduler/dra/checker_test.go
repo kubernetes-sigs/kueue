@@ -114,18 +114,13 @@ func TestCheckerFindFeasibleNodes(t *testing.T) {
 		Name: "cpu-node",
 	}
 
-	gpuDeviceClass := &resourceapi.DeviceClass{
-		Name: "gpu.example.com",
-	}
+	gpuDeviceClass := testingdra.MakeDeviceClass("gpu.example.com").Obj()
 	// Backs an extended resource rather than being named by a claim, so kube-scheduler
 	// creates the claim itself once the Pod is scheduled. It carries no selectors, so it
 	// draws from the same devices as the class above.
-	gpuExtendedClass := &resourceapi.DeviceClass{
-		Name: "gpu-extended.example.com",
-		Spec: resourceapi.DeviceClassSpec{
-			ExtendedResourceName: new("example.com/gpu"),
-		},
-	}
+	gpuExtendedClass := testingdra.MakeDeviceClass("gpu-extended.example.com").
+		ExtendedResourceName("example.com/gpu").
+		Obj()
 	extendedGPU := func(count string) corev1.ResourceList {
 		return corev1.ResourceList{"example.com/gpu": resource.MustParse(count)}
 	}
@@ -214,18 +209,12 @@ func TestCheckerFindFeasibleNodes(t *testing.T) {
 	mixedNode := &corev1.Node{
 		Name: "mixed-node",
 	}
-	fullClass := &resourceapi.DeviceClass{
-		Name: "full.example.com",
-		Spec: resourceapi.DeviceClassSpec{
-			Selectors: []resourceapi.DeviceSelector{{CEL: &resourceapi.CELDeviceSelector{Expression: `device.driver == "full.example.com"`}}},
-		},
-	}
-	sliceClass := &resourceapi.DeviceClass{
-		Name: "slice.example.com",
-		Spec: resourceapi.DeviceClassSpec{
-			Selectors: []resourceapi.DeviceSelector{{CEL: &resourceapi.CELDeviceSelector{Expression: `device.driver == "slice.example.com"`}}},
-		},
-	}
+	fullClass := testingdra.MakeDeviceClass("full.example.com").
+		CELSelector(`device.driver == "full.example.com"`).
+		Obj()
+	sliceClass := testingdra.MakeDeviceClass("slice.example.com").
+		CELSelector(`device.driver == "slice.example.com"`).
+		Obj()
 	fullSlice := testingdra.MakeResourceSlice("mixed-node-full", "full.example.com").
 		NodeName("mixed-node").
 		Pool("full-pool", 1, 1).
