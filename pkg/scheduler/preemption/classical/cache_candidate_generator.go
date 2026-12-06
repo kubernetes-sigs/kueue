@@ -17,7 +17,6 @@ limitations under the License.
 package classical
 
 import (
-	"container/heap"
 	"time"
 
 	"github.com/go-logr/logr"
@@ -30,10 +29,7 @@ import (
 	"sigs.k8s.io/kueue/pkg/workload"
 )
 
-const (
-	numSegments         = 6
-	minHeapMergeBuckets = 4
-)
+const numSegments = 6
 
 // cacheCandidateIterator is the cache-backed implementation of CandidateIterator.
 // It consumes a per-CQ sorted order from CandidateOrderCache through a
@@ -47,7 +43,6 @@ type cacheCandidateIterator struct {
 	segmentIndex int
 	segmentHeap  bucketHeap
 	segmentReady bool
-	useHeap      bool
 	cmp          schdcache.CandidateOrderComparator
 
 	frsNeedPreemption                 sets.Set[resources.FlavorResource]
@@ -78,46 +73,6 @@ type bucket struct {
 	sortedWorkloads          []*workload.Info
 	idx                      int
 	heapOrder                int
-}
-
-// bucketHeap merges the current candidate of each ClusterQueue bucket. The
-// heap order is stable when the workload comparator ties, matching the linear
-// scan it replaces.
-type bucketHeap struct {
-	buckets []*bucket
-	cmp     schdcache.CandidateOrderComparator
-}
-
-func (h bucketHeap) Len() int {
-	return len(h.buckets)
-}
-
-func (h bucketHeap) Less(i, j int) bool {
-	return h.lessBuckets(h.buckets[i], h.buckets[j])
-}
-
-func (h bucketHeap) lessBuckets(a, b *bucket) bool {
-	cmp := h.cmp(a.top(), b.top())
-	if cmp != 0 {
-		return cmp < 0
-	}
-	return a.heapOrder < b.heapOrder
-}
-
-func (h bucketHeap) Swap(i, j int) {
-	h.buckets[i], h.buckets[j] = h.buckets[j], h.buckets[i]
-}
-
-func (h *bucketHeap) Push(x any) {
-	h.buckets = append(h.buckets, x.(*bucket))
-}
-
-func (h *bucketHeap) Pop() any {
-	last := len(h.buckets) - 1
-	b := h.buckets[last]
-	h.buckets[last] = nil
-	h.buckets = h.buckets[:last]
-	return b
 }
 
 func (b *bucket) empty() bool {
@@ -233,64 +188,33 @@ func (c *cacheCandidateIterator) Next(borrow bool) (*workload.Info, string) {
 	for c.segmentIndex < numSegments {
 		if !c.segmentReady {
 			c.segmentReady = true
-			c.useHeap = len(c.segments[c.segmentIndex]) >= minHeapMergeBuckets
-			if c.useHeap {
-				c.initSegmentHeap(borrow)
-			}
+			c.initSegmentHeap(borrow)
 		}
-		if c.useHeap {
-			for c.segmentHeap.Len() > 0 {
-				b := heap.Pop(&c.segmentHeap).(*bucket)
-				variant, ok := c.advanceToEligible(b, borrow)
-				if !ok {
-					continue
-				}
-
-				// A bucket's head can change while earlier preemptions update the
-				// snapshot. Reinsert it when its new head is no longer the minimum.
-				if c.segmentHeap.Len() > 0 && c.segmentHeap.lessBuckets(c.segmentHeap.buckets[0], b) {
-					heap.Push(&c.segmentHeap, b)
-					continue
-				}
-
-				wl := b.top()
-				b.advance()
-				if _, ok := c.advanceToEligible(b, borrow); ok {
-					heap.Push(&c.segmentHeap, b)
-				}
-				return wl, variant.PreemptionReason()
+		for c.segmentHeap.Len() > 0 {
+			b := c.segmentHeap.pop()
+			variant, ok := c.advanceToEligible(b, borrow)
+			if !ok {
+				continue
 			}
-		} else if wl, variant, ok := c.nextFromSegment(c.segments[c.segmentIndex], borrow); ok {
+
+			// A bucket's head can change while earlier preemptions update the
+			// snapshot. Reinsert it when its new head is no longer the minimum.
+			if c.segmentHeap.Len() > 0 && c.segmentHeap.lessBuckets(c.segmentHeap.buckets[0], b) {
+				c.segmentHeap.push(b)
+				continue
+			}
+
+			wl := b.top()
+			b.advance()
+			if _, ok := c.advanceToEligible(b, borrow); ok {
+				c.segmentHeap.push(b)
+			}
 			return wl, variant.PreemptionReason()
 		}
 		c.segmentIndex++
 		c.segmentReady = false
 	}
 	return nil, ""
-}
-
-// nextFromSegment returns the next valid candidate from a single segment by
-// scanning each bucket head. This has lower fixed cost than a heap for the
-// small segments selected by minHeapMergeBuckets.
-func (c *cacheCandidateIterator) nextFromSegment(buckets []*bucket, borrow bool) (*workload.Info, preemptionVariant, bool) {
-	var bestBucket *bucket
-	var bestVariant preemptionVariant
-	for _, b := range buckets {
-		variant, ok := c.advanceToEligible(b, borrow)
-		if !ok {
-			continue
-		}
-		if bestBucket == nil || c.cmp(b.top(), bestBucket.top()) < 0 {
-			bestBucket = b
-			bestVariant = variant
-		}
-	}
-	if bestBucket == nil {
-		return nil, Never, false
-	}
-	wl := bestBucket.top()
-	bestBucket.advance()
-	return wl, bestVariant, true
 }
 
 func (c *cacheCandidateIterator) initSegmentHeap(borrow bool) {
@@ -307,7 +231,7 @@ func (c *cacheCandidateIterator) initSegmentHeap(borrow bool) {
 			c.segmentHeap.buckets = append(c.segmentHeap.buckets, b)
 		}
 	}
-	heap.Init(&c.segmentHeap)
+	c.segmentHeap.init()
 }
 
 // advanceToEligible skips candidates that cannot be returned in the current run
@@ -357,7 +281,6 @@ func (c *cacheCandidateIterator) cqIsPruned(b *bucket) bool {
 func (c *cacheCandidateIterator) Reset() {
 	c.segmentIndex = 0
 	c.segmentReady = false
-	c.useHeap = false
 	for _, seg := range c.segments {
 		for _, b := range seg {
 			b.reset()
