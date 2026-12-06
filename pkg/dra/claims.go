@@ -20,7 +20,6 @@ import (
 	"context"
 	"fmt"
 	"slices"
-	"strings"
 
 	corev1 "k8s.io/api/core/v1"
 	resourcev1 "k8s.io/api/resource/v1"
@@ -59,6 +58,8 @@ type celAlternative struct {
 	deviceClassName     string
 	selectors           []resourcev1.DeviceSelector
 }
+
+const deviceClassNotFoundError = "DeviceClassNotFoundError"
 
 // selectorsPath returns the field path of alt's selectors within the request at reqPath.
 func (r celDeviceRequest) selectorsPath(reqPath *field.Path, alt celAlternative) *field.Path {
@@ -159,7 +160,7 @@ func chargesForClaimSpec(claimSpec *resourcev1.ResourceClaimSpec, mapper *Resour
 		}
 		logical, found := mapper.Lookup(dc)
 		if !found {
-			allErrs = append(allErrs, field.NotFound(devicesRequestsPath.Index(i).Child("exactly", "deviceClassName"), dc))
+			allErrs = append(allErrs, field.NotFound(devicesRequestsPath.Index(i).Child("exactly", "deviceClassName"), dc).WithOrigin(deviceClassNotFoundError))
 			return nil, allErrs
 		}
 		if features.Enabled(features.KueueDRAIntegrationPartitionableDevices) && len(mapper.getCounterConfigs(dc)) > 0 {
@@ -319,7 +320,7 @@ func GetResourceRequestsForResourceClaimTemplates(
 			if len(fieldErrs) > 0 {
 				// Prefix the field paths with the podset and resource claim context
 				for _, fieldErr := range fieldErrs {
-					if fieldErr.Type == field.ErrorTypeNotFound && strings.HasSuffix(fieldErr.Field, "exactly.deviceClassName") {
+					if fieldErr.Origin == deviceClassNotFoundError {
 						allErrs = append(allErrs, field.NotFound(
 							field.NewPath("spec", "podSets").Index(i).Child("template", "spec", "resourceClaims").Index(j).Child("resourceClaimTemplateName"),
 							fmt.Sprintf("DeviceClass %s is not mapped in DRA configuration for podset %s", fieldErr.BadValue, ps.Name),
@@ -331,6 +332,7 @@ func GetResourceRequestsForResourceClaimTemplates(
 						Field:    field.NewPath("spec", "podSets").Index(i).Child("template", "spec", "resourceClaims").Index(j).String() + "." + fieldErr.Field,
 						BadValue: fieldErr.BadValue,
 						Detail:   fmt.Sprintf("ResourceClaimTemplate %s: %s", *prc.ResourceClaimTemplateName, fieldErr.Detail),
+						Origin:   fieldErr.Origin,
 					})
 				}
 				return nil, allErrs
