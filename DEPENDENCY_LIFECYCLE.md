@@ -48,6 +48,24 @@ PRs that touch dependency manifests are labelled with `dependencies`
 and `area/dependency` so they are easy to find in issue search and
 review queues.
 
+## Go version bumps
+
+When raising the `go` directive in `go.mod` (and matching module files), bump
+the Prow `golang` job images in
+[kubernetes/test-infra](https://github.com/kubernetes/test-infra) **before**
+(or in the same release window as) the `go.mod` change. Kueue's unit,
+integration, fuzz, and performance jobs run on
+`public.ecr.aws/docker/library/golang:<minor>`; if that image is still on the
+previous minor while `go.mod` requires a newer one, `GOTOOLCHAIN=auto` (set
+globally by test-infra) silently downloads an exact toolchain patch and CI
+tests that older patch instead of the image.
+
+`make verify-go-toolchain` (pulled in by unit/integration/perf/fuzz entry
+targets) prints `go version` / `go env` and, when `CI` is set, fails if
+`GOROOT` is under the module-cache toolchain download path. That turns the
+next image lag into a red job. Local runs without `CI` only report the
+toolchain.
+
 ## Update cadence
 
 Routine updates are driven by [Dependabot](https://github.com/dependabot),
