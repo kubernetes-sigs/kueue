@@ -902,6 +902,12 @@ func TestClusterQueueIsPreemptor(t *testing.T) {
 		t.Errorf("IsPreemptor(otherInfo) = true, want false for non-preemptor workload")
 	}
 
+	cq.RequeueIfNotPresent(ctx, wInfo, RequeueReasonRefillDeferred, "")
+
+	if !cq.IsPreemptor(wInfo) {
+		t.Errorf("IsPreemptor(wInfo) = false, want true after RequeueReasonRefillDeferred")
+	}
+
 	wlModified := wl.DeepCopy()
 	wlModified.Generation = 2
 	wInfoModified := workload.NewInfo(log, wlModified)
