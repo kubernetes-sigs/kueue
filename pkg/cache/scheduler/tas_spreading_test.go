@@ -25,17 +25,25 @@ import (
 	"k8s.io/apimachinery/pkg/api/resource"
 
 	utiltas "sigs.k8s.io/kueue/pkg/util/tas"
+	testingnode "sigs.k8s.io/kueue/pkg/util/testingjobs/node"
 )
 
 // newSpreadingTestSnapshot builds a snapshot over block/rack/hostname, the
 // level set the spreading helpers are keyed against.
 func newSpreadingTestSnapshot(t *testing.T) *TASFlavorSnapshot {
 	t.Helper()
+	readyTreeNode := testingnode.MakeNode("").
+		StatusAllocatable(corev1.ResourceList{
+			corev1.ResourceCPU:    resource.MustParse("4"),
+			corev1.ResourceMemory: resource.MustParse("16Gi"),
+			corev1.ResourcePods:   resource.MustParse("110"),
+		}).
+		Ready()
 	levels := []string{treeTestBlockLabel, treeTestRackLabel, corev1.LabelHostname}
 	return newTASFlavorSnapshot(testr.New(t), flavorInformation{TopologyName: "topology"},
 		newTopologyTree(levels, []*corev1.Node{
-			makeTreeTestNode("n1", "b1", "r1"),
-			makeTreeTestNode("n2", "b2", "r2"),
+			readyTreeNode.Clone().Name("n1").Label(treeTestBlockLabel, "b1").Label(treeTestRackLabel, "r1").Label(corev1.LabelHostname, "n1").Obj(),
+			readyTreeNode.Clone().Name("n2").Label(treeTestBlockLabel, "b2").Label(treeTestRackLabel, "r2").Label(corev1.LabelHostname, "n2").Obj(),
 		}, 0))
 }
 

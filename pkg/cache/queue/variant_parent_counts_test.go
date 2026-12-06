@@ -21,7 +21,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/go-logr/logr"
 	testingclock "k8s.io/utils/clock/testing"
 
 	kueue "sigs.k8s.io/kueue/apis/kueue/v1beta2"
@@ -31,18 +30,6 @@ import (
 	utiltestingapi "sigs.k8s.io/kueue/pkg/util/testing/v1beta2"
 	"sigs.k8s.io/kueue/pkg/workload"
 )
-
-// makeVariantInfo returns a Variant of the Parent named parentName, or a
-// regular Workload when parentName is empty.
-func makeVariantInfo(log logr.Logger, now time.Time, name, parentName string) *workload.Info {
-	wl := utiltestingapi.MakeWorkload(name, defaultNamespace).
-		Queue("lq").
-		Creation(now)
-	if parentName != "" {
-		wl = wl.ControllerReference(kueue.SchemeGroupVersion.WithKind("Workload"), parentName, "uid-"+parentName)
-	}
-	return workload.NewInfo(log, wl.Obj())
-}
 
 func TestVariantParentCountsExcess(t *testing.T) {
 	now := time.Now()
@@ -102,14 +89,32 @@ func TestVariantParentCountsExcess(t *testing.T) {
 			_, log := utiltesting.ContextWithLog(t)
 			counts := newVariantParentCounts()
 			for i, parent := range tc.active {
-				counts.addActive(makeVariantInfo(log, now, fmt.Sprintf("active-%d", i), parent))
+				wl := utiltestingapi.MakeWorkload(fmt.Sprintf("active-%d", i), defaultNamespace).
+					Queue("lq").
+					Creation(now)
+				if parent != "" {
+					wl = wl.ControllerReference(kueue.SchemeGroupVersion.WithKind("Workload"), parent, "uid-"+parent)
+				}
+				counts.addActive(workload.NewInfo(log, wl.Obj()))
 			}
 			for i, parent := range tc.inadmissible {
-				counts.addInadmissible(makeVariantInfo(log, now, fmt.Sprintf("inadmissible-%d", i), parent))
+				wl := utiltestingapi.MakeWorkload(fmt.Sprintf("inadmissible-%d", i), defaultNamespace).
+					Queue("lq").
+					Creation(now)
+				if parent != "" {
+					wl = wl.ControllerReference(kueue.SchemeGroupVersion.WithKind("Workload"), parent, "uid-"+parent)
+				}
+				counts.addInadmissible(workload.NewInfo(log, wl.Obj()))
 			}
 			for i, parent := range tc.inflight {
 				// Mirror the Pop flow: the workload leaves the active bucket.
-				info := makeVariantInfo(log, now, fmt.Sprintf("inflight-%d", i), parent)
+				wl := utiltestingapi.MakeWorkload(fmt.Sprintf("inflight-%d", i), defaultNamespace).
+					Queue("lq").
+					Creation(now)
+				if parent != "" {
+					wl = wl.ControllerReference(kueue.SchemeGroupVersion.WithKind("Workload"), parent, "uid-"+parent)
+				}
+				info := workload.NewInfo(log, wl.Obj())
 				counts.addActive(info)
 				counts.moveActiveToInflight(info)
 			}
@@ -147,9 +152,16 @@ func TestPendingCountsEachParentOnce(t *testing.T) {
 
 			// Three Variants of one Parent and one regular Workload.
 			for i := range 3 {
-				cq.PushOrUpdate(makeVariantInfo(log, now.Add(time.Duration(i)*time.Second), fmt.Sprintf("variant-%d", i), "parent"))
+				cq.PushOrUpdate(workload.NewInfo(log, utiltestingapi.MakeWorkload(fmt.Sprintf("variant-%d", i), defaultNamespace).
+					Queue("lq").
+					Creation(now.Add(time.Duration(i)*time.Second)).
+					ControllerReference(kueue.SchemeGroupVersion.WithKind("Workload"), "parent", "uid-parent").
+					Obj()))
 			}
-			cq.PushOrUpdate(makeVariantInfo(log, now.Add(3*time.Second), "regular", ""))
+			cq.PushOrUpdate(workload.NewInfo(log, utiltestingapi.MakeWorkload("regular", defaultNamespace).
+				Queue("lq").
+				Creation(now.Add(3*time.Second)).
+				Obj()))
 
 			// Check one Variant out and requeue another one as inadmissible.
 			if inflight := cq.Pop(); inflight == nil {
