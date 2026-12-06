@@ -19,6 +19,7 @@ package metrics
 import (
 	"maps"
 	"strconv"
+	"sync"
 	"time"
 
 	"github.com/prometheus/client_golang/prometheus"
@@ -141,6 +142,10 @@ The label 'stage' reports the maturity of the gate at the running version and ca
 	// +metricsdoc:group=health
 	// +metricsdoc:labels=cluster_queue="the name of the ClusterQueue",cluster="the name of the worker cluster",reason="the eviction reason reported by the worker cluster",replica_role="one of `leader`, `follower`, or `standalone`"
 	MultiKueueWorkloadsEvictedTotal *prometheus.CounterVec
+
+	// +metricsdoc:group=health
+	// +metricsdoc:labels=cluster_queue="the name of the manager ClusterQueue referencing the worker cluster",cluster="the name of the worker cluster",active="one of `True`, `False`, or `Unknown`",replica_role="one of `leader`, `follower`, or `standalone`"
+	MultiKueueClusterByStatus *prometheus.GaugeVec
 
 	// +metricsdoc:group=health
 	// +metricsdoc:labels=cluster_queue="the name of the ClusterQueue",dispatcher="the name of the MultiKueue dispatcher that nominated the worker clusters",replica_role="one of `leader`, `follower`, or `standalone`"
@@ -498,6 +503,16 @@ The label 'result' can have the following values:
 			Name:      "workloads_evicted_total",
 			Help:      `The total number of remote workload evictions on a worker cluster, per 'cluster_queue', 'cluster' and 'reason'. A workload may be counted more than once if it is re-admitted and evicted again.`,
 		}, []string{"cluster_queue", "cluster", "reason", "replica_role"},
+	)
+
+	MultiKueueClusterByStatus = prometheus.NewGaugeVec(
+		prometheus.GaugeOpts{
+			Subsystem: constants.MultiKueueName,
+			Name:      "cluster_status",
+			Help: `Reports a MultiKueue worker 'cluster' with its 'active' status (with possible values 'True', 'False', or 'Unknown'), per manager 'cluster_queue' referencing it, mirroring the Active condition of the MultiKueueCluster, whose reason explains why a cluster is not active.
+For a pair of 'cluster_queue' and worker cluster, the metric only reports a value of 1 for one of the statuses.
+A worker cluster shared by several ClusterQueues is reported once per ClusterQueue, so use 'max by (cluster)' rather than 'sum' to count distinct workers.`,
+		}, []string{"cluster_queue", "cluster", "active", "replica_role"},
 	)
 
 	MultiKueueWorkloadNominationRounds = prometheus.NewHistogramVec(
@@ -1232,6 +1247,48 @@ func ReportMultiKueueWorkloadAdmitted(cqName kueue.ClusterQueueReference, cluste
 	MultiKueueWorkloadsAdmittedTotal.WithLabelValues(string(cqName), cluster, roletracker.GetRole(tracker)).Inc()
 }
 
+type multiKueueClusterStatusKey struct {
+	queue   kueue.ClusterQueueReference
+	cluster string
+	role    string
+}
+
+var (
+	multiKueueClusterStatusMu   sync.Mutex
+	multiKueueClusterStatusKeys map[multiKueueClusterStatusKey]struct{}
+)
+
+// ReportMultiKueueClusterStatuses updates the worker status metrics for the
+// supplied ClusterQueue snapshot and removes series absent from it.
+func ReportMultiKueueClusterStatuses(snapshot map[kueue.ClusterQueueReference]map[string]metav1.ConditionStatus, tracker *roletracker.RoleTracker) {
+	multiKueueClusterStatusMu.Lock()
+	defer multiKueueClusterStatusMu.Unlock()
+
+	role := roletracker.GetRole(tracker)
+	current := make(map[multiKueueClusterStatusKey]struct{})
+	for queue, statuses := range snapshot {
+		for cluster, active := range statuses {
+			current[multiKueueClusterStatusKey{queue: queue, cluster: cluster, role: role}] = struct{}{}
+			for _, status := range ConditionStatusValues {
+				var value float64
+				if status == active {
+					value = 1
+				}
+				MultiKueueClusterByStatus.WithLabelValues(string(queue), cluster, string(status), role).Set(value)
+			}
+		}
+	}
+	for previous := range multiKueueClusterStatusKeys {
+		if _, stillReported := current[previous]; stillReported {
+			continue
+		}
+		for _, status := range ConditionStatusValues {
+			MultiKueueClusterByStatus.DeleteLabelValues(string(previous.queue), previous.cluster, string(status), previous.role)
+		}
+	}
+	multiKueueClusterStatusKeys = current
+}
+
 func ReportMultiKueueWorkloadEvicted(cqName kueue.ClusterQueueReference, cluster, reason string, tracker *roletracker.RoleTracker) {
 	MultiKueueWorkloadsEvictedTotal.WithLabelValues(string(cqName), cluster, reason, roletracker.GetRole(tracker)).Inc()
 }
@@ -1885,6 +1942,10 @@ func ClearClusterQueueResourceReservations(cqName, flavor, resource string) {
 }
 
 func Register() {
+	if features.Enabled(features.MultiKueueMetricForClusterByStatus) {
+		metrics.Registry.MustRegister(MultiKueueClusterByStatus)
+	}
+
 	metrics.Registry.MustRegister(
 		buildInfo,
 		featureEnabled,
