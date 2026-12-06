@@ -18,10 +18,12 @@ package limits
 
 import (
 	"fmt"
+	"time"
 
 	"github.com/go-logr/logr"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/labels"
+	"k8s.io/klog/v2"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	kueuealpha "sigs.k8s.io/kueue/apis/kueue/v1alpha1"
@@ -159,4 +161,37 @@ func aggregationKey(aggregation kueuealpha.PreemptionLimitAggregation, preemptor
 func (l *PreemptionLimiter) preemptionInProgress(target *workload.Info) bool {
 	return workload.IsEvicted(target.Obj) ||
 		!l.expectations.Satisfied(l.log, client.ObjectKeyFromObject(target.Obj))
+}
+
+// aggregation returns the aggregation of limit.
+func (l *PreemptionLimiter) aggregation(limit policy.PreemptionLimitReference) kueuealpha.PreemptionLimitAggregation {
+	return l.snapshot.aggregation(limit)
+}
+
+// allowance returns how many more preemptions are allowed for limit and aggregationKey.
+func (l *PreemptionLimiter) allowance(limit policy.PreemptionLimitReference, aggregationKey policy.PreemptionLimitAggregationKey) int32 {
+	return l.snapshot.allowance(limit, aggregationKey)
+}
+
+// nextTimeSlot returns the time when the earliest recorded preemption for limit
+// and aggregationKey expires, or nil if none is recorded or limit allows no preemptions.
+func (l *PreemptionLimiter) nextTimeSlot(limit policy.PreemptionLimitReference, aggregationKey policy.PreemptionLimitAggregationKey) *time.Time {
+	return l.snapshot.nextTimeSlot(limit, aggregationKey)
+}
+
+func (l *PreemptionLimiter) logSkipped(
+	target *workload.Info,
+	blockingLimit *policy.BlockingPreemptionLimit,
+	aggregationKey policy.PreemptionLimitAggregationKey,
+) {
+	log := l.log.V(5)
+	if blockingLimit.RetryAt != nil {
+		log = log.WithValues("nextTimeSlot", *blockingLimit.RetryAt)
+	}
+	log.Info("Skipping preemption candidate exceeding a PreemptionLimit",
+		"candidate", klog.KObj(target.Obj),
+		"preemptionLimit", blockingLimit.Limit,
+		"aggregation", blockingLimit.Aggregation,
+		"aggregationKey", aggregationKey,
+	)
 }
