@@ -42,7 +42,7 @@ class DurationRefreshTest(unittest.TestCase):
         self.output.write_text("original weights\n")
         self.output.chmod(0o644)
         self.args = argparse.Namespace(build=None, samples=3, days=14, lookback=20,
-                                       output=self.output)
+                                       output=self.output, check=False)
         self.expected = set()
         self.documents = {}
         self.logs = {}
@@ -261,6 +261,97 @@ class DurationRefreshTest(unittest.TestCase):
             read.assert_called_once()
             sleep.assert_not_called()
 
+    def test_check_compares_existing_suites_and_preserves_weights(self):
+        cases = {
+            "unchanged": (30, 31, 32, 33),
+            "increase exactly 25 percent": (24, 31, 32, 33),
+            "decrease exactly 25 percent": (40, 31, 32, 33),
+            "increase below 25 percent": (25, 31, 32, 33),
+            "decrease below 25 percent": (39, 31, 32, 33),
+            "new and removed suites": (None, 31, 32, 33),
+        }
+        self.args.build = self.paths
+        self.args.check = True
+        for name, weights in cases.items():
+            with self.subTest(name=name):
+                original = "# Old provenance is ignored.\n\n" + "".join(
+                    f"{durations.PREFIX}{durations.SUITES}suite{shard} {weight}\n"
+                    for shard, weight in enumerate(weights) if weight is not None)
+                original += f"{durations.PREFIX}{durations.SUITES}removed 1\n"
+                self.output.write_text(original)
+                before = self.output.stat()
+                with mock.patch("sys.stdout", new_callable=io.StringIO) as stdout:
+                    durations.refresh(self.args)
+                self.assertIn("within 25%", stdout.getvalue())
+                self.assertEqual(self.output.read_text(), original)
+                self.assertEqual(self.output.stat().st_mtime_ns, before.st_mtime_ns)
+                self.assertEqual(self.output.stat().st_mode, before.st_mode)
+                self.assertEqual(list(self.root.glob(".integration-durations-*")), [])
+
+    def test_check_fails_for_drift_in_either_direction_without_updating(self):
+        self.args.build = self.paths
+        self.args.check = True
+        original = (f"{durations.PREFIX}{durations.SUITES}suite0 20\n"
+                    f"{durations.PREFIX}{durations.SUITES}suite1 50\n")
+        self.output.write_text(original)
+        with self.assertRaises(ValueError) as error:
+            durations.refresh(self.args)
+        message = str(error.exception)
+        self.assertIn("suite0: 20 -> 30 ms (+50.0%)", message)
+        self.assertIn("suite1: 50 -> 31 ms (-38.0%)", message)
+        self.assertIn("make update-integration-test-durations", message)
+        self.assertEqual(self.output.read_text(), original)
+        self.assertEqual(list(self.root.glob(".integration-durations-*")), [])
+
+    def test_check_rejects_invalid_or_unusable_baselines(self):
+        suite = durations.PREFIX + durations.SUITES + "suite0"
+        cases = {
+            "empty": "# Header only\n",
+            "no common suite": f"{durations.PREFIX}{durations.SUITES}removed 10\n",
+            "invalid row": "original weights\n",
+            "zero weight": f"{suite} 0\n",
+            "negative weight": f"{suite} -1\n",
+            "noninteger weight": f"{suite} 1.5\n",
+            "out of range weight": f"{suite} 86400001\n",
+            "extra column": f"{suite} 30 extra\n",
+            "duplicate suite": f"{suite} 30\n{suite} 31\n",
+        }
+        self.args.build = self.paths
+        self.args.check = True
+        for name, original in cases.items():
+            with self.subTest(name=name):
+                self.output.write_text(original)
+                with self.assertRaises(ValueError):
+                    durations.refresh(self.args)
+                self.assertEqual(self.output.read_text(), original)
+                self.assertEqual(list(self.root.glob(".integration-durations-*")), [])
+        self.output.unlink()
+        with self.assertRaises(FileNotFoundError):
+            durations.refresh(self.args)
+        self.assertFalse(self.output.exists())
+        self.assertEqual(list(self.root.glob(".integration-durations-*")), [])
+
+    def test_check_cli_reports_failure_and_success_exit_status(self):
+        suite = durations.PREFIX + durations.SUITES + "suite0"
+        arguments = [str(SCRIPT), "--check", "--output", str(self.output)]
+        for path in self.paths:
+            arguments.extend(("--build", path))
+        for weight, status in ((20, 1), (30, 0)):
+            with self.subTest(weight=weight):
+                original = f"{suite} {weight}\n"
+                self.output.write_text(original)
+                with mock.patch("sys.argv", arguments), \
+                        mock.patch("sys.stderr", new_callable=io.StringIO) as stderr, \
+                        mock.patch("sys.stdout", new_callable=io.StringIO):
+                    if status:
+                        with self.assertRaises(SystemExit) as error:
+                            durations.main()
+                        self.assertEqual(error.exception.code, status)
+                        self.assertIn("Weights were not updated.", stderr.getvalue())
+                    else:
+                        durations.main()
+                self.assertEqual(self.output.read_text(), original)
+
     def test_build_urls_are_restricted_to_integration_shards(self):
         path = "pr-logs/pull/kubernetes-sigs_kueue/20276/pull-kueue-test-integration-shard-0-main/123"
         for value in (path, durations.PROW + path, durations.GCS + path,
@@ -274,17 +365,18 @@ class DurationRefreshTest(unittest.TestCase):
     def test_make_target_forwards_refresh_arguments_without_test_dependencies(self):
         makefile = self.root / "Makefile"
         makefile.write_text(f"include {SCRIPT.parents[1]}/make/test.mk\n")
-        result = subprocess.run(
-            ["make", "--no-print-directory", "-n", "-f", str(makefile),
-             "update-integration-test-durations", f"PROJECT_DIR={SCRIPT.parents[2]}",
-             "INTEGRATION_DURATION_ARGS=--samples 1 --days 7"],
-            env={key: value for key, value in os.environ.items()
-                 if key not in ("INTEGRATION_TOTAL_SHARDS", "UNIT_TOTAL_SHARDS", "MAKEFLAGS",
-                                "GNUMAKEFLAGS", "MAKEOVERRIDES")},
-            capture_output=True, text=True)
-        self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(result.stdout.strip(),
-                         f"python3 {SCRIPT} --samples 1 --days 7")
+        for arguments in ("--samples 1 --days 7", "--check"):
+            with self.subTest(arguments=arguments):
+                result = subprocess.run(
+                    ["make", "--no-print-directory", "-n", "-f", str(makefile),
+                     "update-integration-test-durations", f"PROJECT_DIR={SCRIPT.parents[2]}",
+                     f"INTEGRATION_DURATION_ARGS={arguments}"],
+                    env={key: value for key, value in os.environ.items()
+                         if key not in ("INTEGRATION_TOTAL_SHARDS", "UNIT_TOTAL_SHARDS", "MAKEFLAGS",
+                                        "GNUMAKEFLAGS", "MAKEOVERRIDES")},
+                    capture_output=True, text=True)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(result.stdout.strip(), f"python3 {SCRIPT} {arguments}")
 
 
 if __name__ == "__main__":

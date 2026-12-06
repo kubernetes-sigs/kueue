@@ -6,6 +6,8 @@
 # make update-integration-test-durations INTEGRATION_DURATION_ARGS='--build URL0 --build URL1 --build URL2 --build URL3'
 # Repeat groups of four --build URLs for multiple samples. Use --samples and --days
 # through INTEGRATION_DURATION_ARGS to adjust automatic discovery (defaults: 3, 14).
+# Check without updating: make update-integration-test-durations INTEGRATION_DURATION_ARGS=--check
+# Check fails above 25% drift for recorded suites; headers and new suites are ignored.
 #
 # Suite wall-clock milliseconds, including setup/teardown, excluding compilation
 # and shared preparation. Sampled on 2026-12-02 from PR 19291 with:

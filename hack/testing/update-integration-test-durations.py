@@ -226,6 +226,8 @@ def generate(rounds, expected):
         "# Maintainers: refresh when shards drift, suites change substantially, or CI",
         "# resources, workers, or instrumentation change. Review and commit the diff.",
         "# Default: 3 recent successful periodic builds per shard within 14 days.",
+        "# Check without updating: make update-integration-test-durations INTEGRATION_DURATION_ARGS=--check",
+        "# Check fails above 25% drift for recorded suites; headers and new suites are ignored.",
         "# All source builds must have comparable resources and instrumentation.",
         "# If periodic resources differ, align them first or specify four comparable",
         "# Prow URLs: make update-integration-test-durations INTEGRATION_DURATION_ARGS='--build URL ...'.",
@@ -242,6 +244,38 @@ def generate(rounds, expected):
     rows = [f"{package} {max(1, (int(statistics.median(values)) + 500000) // 1000000)}"
             for package, values in sorted(samples.items())]
     return "\n".join(header + rows) + "\n"
+
+
+def read_weights(path):
+    weights = {}
+    for number, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
+        fields = line.split()
+        if not fields or fields[0].startswith("#"):
+            continue
+        if (len(fields) != 2 or not fields[0].startswith(PREFIX) or
+                not re.fullmatch(r"[0-9]+", fields[1]) or
+                not 0 < int(fields[1]) <= 86400000 or fields[0] in weights):
+            raise ValueError(f"{path}:{number}: invalid or duplicate package duration")
+        weights[fields[0]] = int(fields[1])
+    return weights
+
+
+def check_weights(output, generated):
+    previous = read_weights(output)
+    current = read_weights(generated)
+    common = previous.keys() & current.keys()
+    if not common:
+        raise ValueError(f"{output}: no recorded suites to compare")
+    drifted = []
+    for package in sorted(common):
+        old, new = previous[package], current[package]
+        # Compare integers so an exact 25% change passes in both directions.
+        if abs(new - old) * 4 > old:
+            drifted.append(f"{package}: {old} -> {new} ms ({(new - old) / old:+.1%})")
+    if drifted:
+        raise ValueError("Suite weights drifted by more than 25%:\n" + "\n".join(drifted) +
+                         "\nRun make update-integration-test-durations and commit the refreshed weights.")
+    print(f"Checked {len(common)} recorded suite weights: all within 25% of {output}.")
 
 
 def refresh(args):
@@ -289,6 +323,9 @@ def refresh(args):
         try:
             temporary.write(content)
             temporary.close()
+            if args.check:
+                check_weights(output, temporary_path)
+                return
             temporary_path.chmod(output.stat().st_mode & 0o777 if output.exists() else 0o644)
             temporary_path.replace(output)
         finally:
@@ -303,6 +340,8 @@ def main():
     parser.add_argument("--days", type=int, default=14, help="periodic lookback window in days (default: 14)")
     parser.add_argument("--lookback", type=int, default=20, help="maximum recent builds inspected per shard (default: 20)")
     parser.add_argument("--output", type=Path, default=ROOT / "hack/testing/integration_test_package_durations.txt")
+    parser.add_argument("--check", action="store_true",
+                        help="fail if a recorded suite weight drifts more than 25%%; do not update weights")
     args = parser.parse_args()
     if min(args.samples, args.days, args.lookback) < 1 or args.samples > args.lookback:
         parser.error("Require positive samples, days, and lookback, with samples <= lookback")
