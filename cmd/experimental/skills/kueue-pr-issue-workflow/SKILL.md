@@ -42,3 +42,6 @@ requirements below come from `.github/PULL_REQUEST_TEMPLATE.md` and `.github/ISS
 - Before `gh issue create`, check that the body has one `/kind` or `/area`
   line for every label in the template's `labels` field. Do not create the
   issue until it does.
+- Leave newly opened issues unassigned unless explicitly asked to assign
+  someone: omit `--assignee` and `-a` in `gh issue create` (and `assignees` in
+  REST API requests) instead of assigning the requester by default.
