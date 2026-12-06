@@ -49,3 +49,16 @@ func mapTableTests(m dsl.Matcher) {
 				m["body"].Contains(`$t.Run(fmt.Sprintf($*_, $tc.$_.$_, $*_), $*_)`))).
 		Report(`use a map-based table keyed by the test case name instead of ranging over a slice and naming subtests with a field of $tc`)
 }
+
+// asyncBoolAssertion reports Eventually and Consistently that poll a function
+// literal returning a bool. On failure it reports only "Expected <bool>: false
+// to be true". Take a gomega.Gomega argument and assert with g.Expect instead,
+// so the failure shows the assertion and its values.
+func asyncBoolAssertion(m dsl.Matcher) {
+	m.Import("github.com/onsi/gomega")
+	m.Match(
+		`gomega.Eventually(func() bool { $*_ }, $*_)`,
+		`gomega.Consistently(func() bool { $*_ }, $*_)`,
+	).
+		Report(`poll with func(g gomega.Gomega) and assert with g.Expect instead of returning a bool`)
+}
