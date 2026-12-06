@@ -523,8 +523,14 @@ The following limitations apply:
   `exactly` request with `adminAccess: true`, whatever its allocation mode.
   For a DeviceClass that is not [excluded](#excluded-deviceclasses), Kueue still
   checks the request's CEL selectors against the devices in the cluster, so the
-  Workload stays pending until they match enough devices. A MultiKueue manager
-  skips this check; see [MultiKueue](#multikueue).
+  Workload stays pending until they match enough devices or the check reaches
+  its search limit. A MultiKueue manager skips this check; see
+  [MultiKueue](#multikueue).
+- **The `ResourceSlice` CEL check has a search limit**: when the first devices
+  Kueue picks leave a request short, the check tries other combinations, and
+  after 1,000,000 device visits it lets the claim through. The Workload can then
+  hold its quota while its Pods stay `Pending`; see
+  [Pods pending after the workload is admitted](/docs/tasks/run/dra/#pods-pending-after-the-workload-is-admitted).
 - **TAS does not see devices**: without
   [Topology-Aware Scheduling with DRA](#topology-aware-scheduling-with-dra), TAS may
   place a Pod on a node without the devices its `ResourceClaimTemplate` requests, and
@@ -553,7 +559,8 @@ The following limitations apply:
   the shared amount, are not supported for `firstAvailable`. When every
   alternative has a CEL selector, Kueue keeps the Workload pending until one
   alternative's selectors match enough devices in the cluster, as for an
-  `exactly` request, and retries the check with backoff. Beyond that, without
+  `exactly` request, and retries the check with backoff. Here too, the check
+  lets the claim through when it reaches its search limit. Beyond that, without
   `KueueDRADeviceFeasibility`, Kueue does not check that any alternative can be
   satisfied by the cluster, so a request whose alternatives are all infeasible
   holds its quota until the Workload is
