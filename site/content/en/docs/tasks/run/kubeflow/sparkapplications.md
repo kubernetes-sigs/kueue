@@ -170,10 +170,11 @@ Kueue then admits the executors that the Spark driver adds or removes while the 
   as for other elastic jobs: the SparkApplication stays suspended, without holding quota, until all its
   initial executors fit.
 
-Dynamic allocation with Kueue has the following limitation:
+Dynamic allocation with Kueue has the following limitations:
 
 - The driver may delete and recreate executors that stay gated for longer than `spark.kubernetes.allocation.executor.timeout`.
   The new executors are gated too.
+- MultiKueue does not support dynamic allocation, see [Run SparkApplications in Multi-Cluster](/docs/tasks/run/multikueue/sparkapplication/#limitations).
 
 ## Sample SparkApplication
 
