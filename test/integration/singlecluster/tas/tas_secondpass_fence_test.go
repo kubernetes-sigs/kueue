@@ -30,6 +30,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/client-go/util/retry"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	config "sigs.k8s.io/kueue/apis/config/v1beta2"
@@ -72,7 +73,7 @@ var _ = ginkgo.Describe("TopologyAwareScheduling: stale second-pass admission wr
 
 	ginkgo.BeforeEach(func() {
 		fwk.StartManagerForSpec(ctx, cfg, managerSetupWithClientTransform(&config.Configuration{}, func(c client.Client) client.Client {
-			return &secondPassBumpClient{Client: c, plain: k8sClient, wlKey: &wlKey, fired: &fired}
+			return &secondPassWriteClient{Client: c, plain: k8sClient, wlKey: &wlKey, fired: &fired, onWrite: bumpUnrelatedAnnotation}
 		}))
 
 		ns = behavioral.CreateNamespaceFromPrefixWithLog(ctx, k8sClient, "tas-fence-")
@@ -204,25 +205,152 @@ var _ = ginkgo.Describe("TopologyAwareScheduling: stale second-pass admission wr
 	})
 })
 
+// A second-pass fail-fast eviction is rejected if the workload changed after the pass read it.
+var _ = ginkgo.Describe("TopologyAwareScheduling: stale second-pass fail-fast eviction", func() {
+	var (
+		ns           *corev1.Namespace
+		topology     *kueue.Topology
+		tasFlavor    *kueue.ResourceFlavor
+		clusterQueue *kueue.ClusterQueue
+		localQueue   *kueue.LocalQueue
+		nodeX1       *corev1.Node
+		// The spec sets the target before creating it; the wrapper does nothing while it is nil.
+		wlKey atomic.Pointer[types.NamespacedName]
+		fired atomic.Bool
+	)
+
+	ginkgo.BeforeEach(func() {
+		fwk.StartManagerForSpec(ctx, cfg, managerSetupWithClientTransform(&config.Configuration{}, func(c client.Client) client.Client {
+			return &secondPassWriteClient{Client: c, plain: k8sClient, wlKey: &wlKey, fired: &fired, onWrite: healFailedNode}
+		}))
+
+		ns = behavioral.CreateNamespaceFromPrefixWithLog(ctx, k8sClient, "tas-fence-")
+		topology = utiltestingapi.MakeDefaultOneLevelTopology("tas-single-level")
+		behavioral.MustCreate(ctx, k8sClient, topology)
+
+		tasFlavor = utiltestingapi.MakeResourceFlavor("tas-flavor").
+			NodeLabel("tas-node", "true").
+			TopologyName(topology.Name).
+			Obj()
+		behavioral.MustCreate(ctx, k8sClient, tasFlavor)
+
+		clusterQueue = utiltestingapi.MakeClusterQueue("cluster-queue").
+			ResourceGroup(*utiltestingapi.MakeFlavorQuotas(tasFlavor.Name).
+				Resource(corev1.ResourceCPU, "1").
+				Obj()).
+			Obj()
+		behavioral.CreateClusterQueuesAndWaitForActive(ctx, k8sClient, clusterQueue)
+
+		localQueue = utiltestingapi.MakeLocalQueue("local-queue", ns.Name).
+			ClusterQueue(clusterQueue.Name).
+			Obj()
+		behavioral.CreateLocalQueuesAndWaitForActive(ctx, k8sClient, localQueue)
+
+		// The only node is the one the workload occupies, so a replacement for it never fits.
+		nodeX1 = testingnode.MakeNode("x1").
+			Label("tas-node", "true").
+			Label(corev1.LabelHostname, "x1").
+			StatusAllocatable(corev1.ResourceList{
+				corev1.ResourceCPU:  resource.MustParse("1"),
+				corev1.ResourcePods: resource.MustParse("10"),
+			}).
+			Ready().
+			Obj()
+		integration.CreateNodesWithStatus(ctx, k8sClient, []corev1.Node{*nodeX1})
+	})
+
+	ginkgo.AfterEach(func() {
+		gomega.Expect(behavioral.DeleteWorkloadsInNamespace(ctx, k8sClient, ns)).Should(gomega.Succeed())
+		behavioral.ExpectObjectToBeDeleted(ctx, k8sClient, localQueue, true)
+		behavioral.ExpectObjectToBeDeleted(ctx, k8sClient, clusterQueue, true)
+		behavioral.ExpectObjectToBeDeleted(ctx, k8sClient, tasFlavor, true)
+		behavioral.ExpectObjectToBeDeleted(ctx, k8sClient, topology, true)
+		behavioral.ExpectObjectToBeDeleted(ctx, k8sClient, nodeX1, true)
+		gomega.Expect(forceDeleteNamespace(ctx, k8sClient, ns)).To(gomega.Succeed())
+	})
+
+	ginkgo.It("keeps the workload admitted when its node heals just before the eviction", func() {
+		fired.Store(false)
+		wlKey.Store(&types.NamespacedName{Namespace: ns.Name, Name: "wl"})
+
+		wl := utiltestingapi.MakeWorkload("wl", ns.Name).
+			Queue(kueue.LocalQueueName(localQueue.Name)).
+			PodSets(*utiltestingapi.MakePodSet("main", 1).
+				RequiredTopologyRequest(corev1.LabelHostname).
+				Request(corev1.ResourceCPU, "1").
+				Obj()).
+			Obj()
+		behavioral.MustCreate(ctx, k8sClient, wl)
+		behavioral.ExpectWorkloadsToBeAdmitted(ctx, k8sClient, wl)
+		// The pending count drops only after the cache the node controller reads has the admission.
+		behavioral.ExpectPendingWorkloadsMetric(clusterQueue, 0, 0)
+
+		ginkgo.By("failing the only node so no replacement fits", func() {
+			behavioral.SetNodeCondition(ctx, k8sClient, nodeX1, &corev1.NodeCondition{
+				Type:               corev1.NodeReady,
+				Status:             corev1.ConditionFalse,
+				LastTransitionTime: metav1.Now(),
+			})
+		})
+
+		ginkgo.By("the stale eviction is rejected and reported with a SecondPassFailed event", func() {
+			gomega.Eventually(func(g gomega.Gomega) bool {
+				var events corev1.EventList
+				g.Expect(k8sClient.List(ctx, &events, client.InNamespace(ns.Name))).To(gomega.Succeed())
+				for _, e := range events.Items {
+					if e.Reason == "SecondPassFailed" && e.InvolvedObject.Name == wl.Name &&
+						e.Message == "Skipped eviction because the workload changed while it was being scheduled" {
+						return true
+					}
+				}
+				return false
+			}, behavioral.Timeout, behavioral.Interval).Should(gomega.BeTrue())
+			gomega.Expect(fired.Load()).To(gomega.BeTrue(), "the node must have been healed before the eviction write")
+		})
+
+		ginkgo.By("the workload keeps its admission and its unhealthy node is cleared", func() {
+			gomega.Eventually(func(g gomega.Gomega) {
+				var got kueue.Workload
+				g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(wl), &got)).To(gomega.Succeed())
+				g.Expect(got.Status.UnhealthyNodes).To(gomega.BeEmpty())
+			}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
+			gomega.Consistently(func(g gomega.Gomega) {
+				var got kueue.Workload
+				g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(wl), &got)).To(gomega.Succeed())
+				g.Expect(workload.IsAdmitted(&got)).To(gomega.BeTrue())
+				g.Expect(apimeta.FindStatusCondition(got.Status.Conditions, kueue.WorkloadEvicted)).To(gomega.BeNil())
+			}, behavioral.ConsistentDuration, behavioral.Interval).Should(gomega.Succeed())
+		})
+	})
+})
+
 // The wrapper that makes the race deterministic: one extra write, then forward the scheduler's write.
-type secondPassBumpClient struct {
+type secondPassWriteClient struct {
 	client.Client
 	plain client.Client
 	wlKey *atomic.Pointer[types.NamespacedName]
 	fired *atomic.Bool
+	// onWrite makes the extra write; it must be a no-op once it has landed.
+	onWrite func(ctx context.Context, c *secondPassWriteClient, key types.NamespacedName) error
 }
 
-func (c *secondPassBumpClient) Status() client.SubResourceWriter {
-	return &bumpWriter{SubResourceWriter: c.Client.Status(), parent: c}
+// shouldFire reports whether key is the target workload and the extra write has not landed yet.
+func (c *secondPassWriteClient) shouldFire(key types.NamespacedName) bool {
+	wlKey := c.wlKey.Load()
+	return wlKey != nil && key == *wlKey && !c.fired.Load()
 }
 
-type bumpWriter struct {
+func (c *secondPassWriteClient) Status() client.SubResourceWriter {
+	return &extraWriteWriter{SubResourceWriter: c.Client.Status(), parent: c}
+}
+
+type extraWriteWriter struct {
 	client.SubResourceWriter
-	parent *secondPassBumpClient
+	parent *secondPassWriteClient
 }
 
 // Status writes go through SSA apply by default, so the extra write lands just before the apply.
-func (w *bumpWriter) Apply(ctx context.Context, obj runtime.ApplyConfiguration, opts ...client.SubResourceApplyOption) error {
+func (w *extraWriteWriter) Apply(ctx context.Context, obj runtime.ApplyConfiguration, opts ...client.SubResourceApplyOption) error {
 	target, ok := obj.(interface {
 		GetName() string
 		GetNamespace() string
@@ -230,40 +358,80 @@ func (w *bumpWriter) Apply(ctx context.Context, obj runtime.ApplyConfiguration, 
 	if !ok {
 		return w.SubResourceWriter.Apply(ctx, obj, opts...)
 	}
-	if err := w.parent.bumpOnce(ctx, types.NamespacedName{Namespace: target.GetNamespace(), Name: target.GetName()}); err != nil {
+	if err := w.parent.onWrite(ctx, w.parent, types.NamespacedName{Namespace: target.GetNamespace(), Name: target.GetName()}); err != nil {
 		return err
 	}
 	return w.SubResourceWriter.Apply(ctx, obj, opts...)
 }
 
 // With WorkloadRequestUseMergePatch, status writes go through a merge patch, so the extra write lands just before the patch.
-func (w *bumpWriter) Patch(ctx context.Context, obj client.Object, patch client.Patch, opts ...client.SubResourcePatchOption) error {
+func (w *extraWriteWriter) Patch(ctx context.Context, obj client.Object, patch client.Patch, opts ...client.SubResourcePatchOption) error {
 	if _, ok := obj.(*kueue.Workload); ok {
-		if err := w.parent.bumpOnce(ctx, client.ObjectKeyFromObject(obj)); err != nil {
+		if err := w.parent.onWrite(ctx, w.parent, client.ObjectKeyFromObject(obj)); err != nil {
 			return err
 		}
 	}
 	return w.SubResourceWriter.Patch(ctx, obj, patch, opts...)
 }
 
-// bumpOnce lands one extra write on the target workload the first time it is written while it lists an unhealthy node.
-func (c *secondPassBumpClient) bumpOnce(ctx context.Context, key types.NamespacedName) error {
-	if wlKey := c.wlKey.Load(); wlKey == nil || key != *wlKey || c.fired.Load() {
+// bumpUnrelatedAnnotation writes an unrelated annotation once while wl lists an unhealthy node.
+func bumpUnrelatedAnnotation(ctx context.Context, c *secondPassWriteClient, key types.NamespacedName) error {
+	if !c.shouldFire(key) {
 		return nil
 	}
 	var probe kueue.Workload
 	if err := c.plain.Get(ctx, key, &probe); err != nil {
 		return err
 	}
-	// In this spec only the second-pass write runs while wl lists an unhealthy node.
-	if len(probe.Status.UnhealthyNodes) > 0 && c.fired.CompareAndSwap(false, true) {
-		// A merge patch without an optimistic lock cannot conflict, so any Conflict comes from the scheduler's write.
-		patch := client.MergeFrom(probe.DeepCopy())
-		if probe.Annotations == nil {
-			probe.Annotations = map[string]string{}
-		}
-		probe.Annotations["fence-test/bump"] = fmt.Sprintf("fired-%d", time.Now().UnixNano())
-		return c.plain.Patch(ctx, &probe, patch)
+	// In these specs only the write under test runs while wl lists an unhealthy node.
+	if len(probe.Status.UnhealthyNodes) == 0 || !c.fired.CompareAndSwap(false, true) {
+		return nil
 	}
-	return nil
+	// A merge patch has no optimistic lock, so only the scheduler's write can Conflict.
+	patch := client.MergeFrom(probe.DeepCopy())
+	if probe.Annotations == nil {
+		probe.Annotations = map[string]string{}
+	}
+	probe.Annotations["fence-test/bump"] = fmt.Sprintf("fired-%d", time.Now().UnixNano())
+	return c.plain.Patch(ctx, &probe, patch)
+}
+
+// healFailedNode readies the failed node and clears its Workload's unhealthy node.
+func healFailedNode(ctx context.Context, c *secondPassWriteClient, key types.NamespacedName) error {
+	if !c.shouldFire(key) {
+		return nil
+	}
+	var probe kueue.Workload
+	if err := c.plain.Get(ctx, key, &probe); err != nil {
+		return err
+	}
+	if len(probe.Status.UnhealthyNodes) == 0 || !c.fired.CompareAndSwap(false, true) {
+		return nil
+	}
+	// The scheduler's goroutine runs this write, so it returns errors instead of calling Eventually.
+	if err := retry.RetryOnConflict(retry.DefaultRetry, func() error {
+		var node corev1.Node
+		if err := c.plain.Get(ctx, types.NamespacedName{Name: probe.Status.UnhealthyNodes[0].Name}, &node); err != nil {
+			return err
+		}
+		ready := utiltas.GetNodeCondition(&node, corev1.NodeReady)
+		if ready == nil {
+			node.Status.Conditions = append(node.Status.Conditions, corev1.NodeCondition{Type: corev1.NodeReady})
+			ready = &node.Status.Conditions[len(node.Status.Conditions)-1]
+		}
+		ready.Status = corev1.ConditionTrue
+		ready.LastTransitionTime = metav1.NewTime(time.Now())
+		return c.plain.Status().Update(ctx, &node)
+	}); err != nil {
+		return err
+	}
+	// The write also leaves the scheduler's eviction carrying an outdated resourceVersion.
+	return retry.RetryOnConflict(retry.DefaultRetry, func() error {
+		var updated kueue.Workload
+		if err := c.plain.Get(ctx, key, &updated); err != nil {
+			return err
+		}
+		updated.Status.UnhealthyNodes = nil
+		return c.plain.Status().Update(ctx, &updated)
+	})
 }
