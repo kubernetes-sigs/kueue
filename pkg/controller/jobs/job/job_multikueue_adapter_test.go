@@ -949,9 +949,9 @@ func Test_multiKueueAdapter_SyncJob(t *testing.T) {
 				key: client.ObjectKeyFromObject(newJob().Obj()),
 			},
 			want: want{
-				// isJobResuming allows the startTime change on resume, so the
-				// worker's new startTime wins over the manager's stale one and
-				// the completionTime is preserved.
+				// isJobResuming only recognizes the flip when the new status
+				// carries an explicit JobSuspended=False, so the sync adds it
+				// alongside the worker's new startTime and completionTime.
 				localJob: newJob().
 					Suspend(false).
 					StartTime(startTime2).
@@ -963,6 +963,12 @@ func Test_multiKueueAdapter_SyncJob(t *testing.T) {
 					Condition(batchv1.JobCondition{
 						Type:   batchv1.JobComplete,
 						Status: corev1.ConditionTrue,
+					}).
+					Condition(batchv1.JobCondition{
+						Type:    batchv1.JobSuspended,
+						Status:  corev1.ConditionFalse,
+						Reason:  "MultiKueueAdapter",
+						Message: "Set by MultiKueue adapter",
 					}).
 					Obj(),
 			},
