@@ -21,6 +21,12 @@ Resume the resource
 ```
   # Resume the workload
   kueuectl resume workload my-workload
+  
+  # Resume the localqueue
+  kueuectl resume localqueue my-localqueue
+  
+  # Resume the clusterqueue
+  kueuectl resume clusterqueue my-clusterqueue
 ```
 
 
