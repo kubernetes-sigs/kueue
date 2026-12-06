@@ -144,9 +144,22 @@ func determineStatusUpdate(ctx context.Context, log logr.Logger, localJob, remot
 		// preemption/resume cycle the worker was restarted, so its new
 		// startTime must win over the manager's stale one; the worker's
 		// completionTime is then consistent with its own startTime.
+		// The flip is only recognized when the new status carries an explicit
+		// JobSuspended=False (batchvalidation.IsConditionFalse); dropping the
+		// condition is not a resume, so set it when missing.
 		// See https://github.com/kubernetes-sigs/kueue/issues/20446
 		if isJobStatusConditionTrue(localJob.Status.Conditions, batchv1.JobSuspended) &&
 			!isJobStatusConditionTrue(status.Conditions, batchv1.JobSuspended) {
+			if !isJobStatusConditionFalse(status.Conditions, batchv1.JobSuspended) {
+				status.Conditions = setJobStatusCondition(status.Conditions, batchv1.JobCondition{
+					Type:               batchv1.JobSuspended,
+					Status:             corev1.ConditionFalse,
+					Reason:             "MultiKueueAdapter",
+					Message:            "Set by MultiKueue adapter",
+					LastProbeTime:      metav1.Now(),
+					LastTransitionTime: metav1.Now(),
+				})
+			}
 			return status, false
 		}
 		if localStartTime := localJob.Status.StartTime; localStartTime != nil {
@@ -219,6 +232,15 @@ func isJobStatusConditionTrue(conditions []batchv1.JobCondition, condType batchv
 	for _, c := range conditions {
 		if c.Type == condType {
 			return c.Status == corev1.ConditionTrue
+		}
+	}
+	return false
+}
+
+func isJobStatusConditionFalse(conditions []batchv1.JobCondition, condType batchv1.JobConditionType) bool {
+	for _, c := range conditions {
+		if c.Type == condType {
+			return c.Status == corev1.ConditionFalse
 		}
 	}
 	return false
