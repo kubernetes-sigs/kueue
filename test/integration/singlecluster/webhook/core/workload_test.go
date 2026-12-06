@@ -2073,9 +2073,7 @@ var _ = ginkgo.Describe("Workload topology-spreading validation", func() {
 		gomega.Eventually(func(g gomega.Gomega) {
 			g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(wl), wl)).To(gomega.Succeed())
 			wl.Spec.PodSets[0].Template.Annotations[kueue.PodSetTopologySpreadingAnnotation] = "also-not-json"
-			err := k8sClient.Update(ctx, wl)
-			g.Expect(err).Should(utiltesting.BeForbiddenError())
-			g.Expect(err.Error()).Should(gomega.ContainSubstring(kueue.PodSetTopologySpreadingAnnotation))
+			g.Expect(k8sClient.Update(ctx, wl)).Should(integration.BeForbiddenErrorWithMessage(kueue.PodSetTopologySpreadingAnnotation))
 		}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
 
 		ginkgo.By("accepting a repair to a valid spreading annotation")

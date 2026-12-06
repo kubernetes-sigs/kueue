@@ -24,7 +24,6 @@ import (
 
 	kueue "sigs.k8s.io/kueue/apis/kueue/v1beta2"
 	"sigs.k8s.io/kueue/pkg/features"
-	utiltesting "sigs.k8s.io/kueue/pkg/util/testing"
 	utiltestingapi "sigs.k8s.io/kueue/pkg/util/testing/v1beta2"
 	"sigs.k8s.io/kueue/pkg/workload"
 	"sigs.k8s.io/kueue/pkg/workloadslicing"
@@ -148,10 +147,7 @@ var _ = ginkgo.Describe("Workload webhooks admit KEP-12100 partial scale-up shap
 			Obj()
 
 		ginkgo.By("creating the Workload")
-		err := k8sClient.Create(ctx, wl)
-		gomega.Expect(err).Should(gomega.HaveOccurred())
-		gomega.Expect(err).Should(utiltesting.BeForbiddenError())
-		gomega.Expect(err.Error()).To(gomega.ContainSubstring("partial admission and elastic job cannot be used together"))
+		gomega.Expect(k8sClient.Create(ctx, wl)).Should(integration.BeForbiddenErrorWithMessage("partial admission and elastic job cannot be used together"))
 	})
 
 	ginkgo.It("allows elastic minimums to be capped during scale-down", func() {

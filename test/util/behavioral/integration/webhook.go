@@ -25,3 +25,8 @@ import (
 func BeInvalidErrorWithMessage(message string) types.GomegaMatcher {
 	return gomega.SatisfyAll(utiltesting.BeInvalidError(), gomega.MatchError(gomega.ContainSubstring(message)))
 }
+
+// BeForbiddenErrorWithMessage matches an API forbidden error whose message contains the given substring.
+func BeForbiddenErrorWithMessage(message string) types.GomegaMatcher {
+	return gomega.SatisfyAll(utiltesting.BeForbiddenError(), gomega.MatchError(gomega.ContainSubstring(message)))
+}
