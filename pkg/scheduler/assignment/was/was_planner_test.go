@@ -36,7 +36,10 @@ import (
 	schedulingv1beta1 "k8s.io/api/scheduling/v1beta1"
 	"k8s.io/apimachinery/pkg/api/resource"
 	"k8s.io/apimachinery/pkg/util/sets"
+	utilfeature "k8s.io/apiserver/pkg/util/feature"
 	"k8s.io/component-base/featuregate"
+	featuregatetesting "k8s.io/component-base/featuregate/testing"
+	kubefeatures "k8s.io/kubernetes/pkg/features"
 	clocktesting "k8s.io/utils/clock/testing"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	ctrllog "sigs.k8s.io/controller-runtime/pkg/log"
@@ -855,7 +858,7 @@ func TestPlan(t *testing.T) {
 					FlavorAssignmentAttempts: []flavorassigner.FlavorAssignmentAttempt{{Flavor: testFlavor, Mode: flavorassigner.Fit}},
 				},
 			},
-			wantAdded: &addedPodGroups{cpgs: 1, pgs: 2},
+			wantAdded: &addedPodGroups{cpgs: 3, pgs: 2},
 		},
 		"multiple PodSets, one fails: the workload does not fit": {
 			flavorQuotas: []kueue.FlavorQuotas{cpuQuota(testFlavor, "20")},
@@ -971,7 +974,7 @@ func TestPlan(t *testing.T) {
 			wantMode:     flavorassigner.Fit,
 			wantErrs:     []string{"virtualization error: unable to add pod group"},
 			wantPodSets:  groupedPodSetsUnchanged,
-			wantAdded:    &addedPodGroups{cpgs: 1},
+			wantAdded:    &addedPodGroups{cpgs: 3},
 		},
 		"last PodGroup fails to be added: planning error, all added groups removed": {
 			flavorQuotas: []kueue.FlavorQuotas{cpuQuota(testFlavor, "20")},
@@ -981,7 +984,7 @@ func TestPlan(t *testing.T) {
 			wantMode:     flavorassigner.Fit,
 			wantErrs:     []string{"virtualization error: unable to add pod group"},
 			wantPodSets:  groupedPodSetsUnchanged,
-			wantAdded:    &addedPodGroups{cpgs: 1, pgs: 1},
+			wantAdded:    &addedPodGroups{cpgs: 3, pgs: 1},
 		},
 		"PodGroup fails to be added and the groups fail to be removed: planning error": {
 			flavorQuotas: []kueue.FlavorQuotas{cpuQuota(testFlavor, "20")},
@@ -996,7 +999,7 @@ func TestPlan(t *testing.T) {
 				"unable to remove composite pod group",
 			},
 			wantPodSets: groupedPodSetsUnchanged,
-			wantAdded:   &addedPodGroups{cpgs: 1, pgs: 1},
+			wantAdded:   &addedPodGroups{cpgs: 3, pgs: 1},
 		},
 		"groups fail to be removed after scheduling: planning error": {
 			flavorQuotas: []kueue.FlavorQuotas{cpuQuota(testFlavor, "20")},
@@ -1028,7 +1031,7 @@ func TestPlan(t *testing.T) {
 					FlavorAssignmentAttempts: []flavorassigner.FlavorAssignmentAttempt{{Flavor: testFlavor, Mode: flavorassigner.Fit}},
 				},
 			},
-			wantAdded: &addedPodGroups{cpgs: 1, pgs: 2},
+			wantAdded: &addedPodGroups{cpgs: 3, pgs: 2},
 		},
 	}
 
@@ -1190,6 +1193,106 @@ func TestPlan(t *testing.T) {
 	}
 }
 
+func TestPlanRequiredTopologyRespectsAncestorDomains(t *testing.T) {
+	featuregatetesting.SetFeatureGatesDuringTest(t, utilfeature.DefaultFeatureGate, featuregatetesting.FeatureOverrides{
+		kubefeatures.GenericWorkload:                 true,
+		kubefeatures.TopologyAwareWorkloadScheduling: true,
+		kubefeatures.CompositePodGroup:               true,
+	})
+	features.SetFeatureGatesDuringTest(t, map[featuregate.Feature]bool{
+		features.SchedulerLibraryDeepIntegration: true,
+	})
+
+	const rackLabel = "cloud.com/topology-rack"
+	cases := map[string]struct {
+		count    int
+		wantMode flavorassigner.FlavorAssignmentMode
+	}{
+		"same rack name in different blocks does not provide combined capacity": {
+			count:    3,
+			wantMode: flavorassigner.NoFit,
+		},
+		"pods fitting in one rack are admitted": {
+			count:    2,
+			wantMode: flavorassigner.Fit,
+		},
+	}
+
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			log := testr.New(t)
+			ctx := ctrllog.IntoContext(t.Context(), log)
+			simFactory, err := wascache.NewWASSimulatorFactory(ctx, nil)
+			if err != nil {
+				t.Fatalf("NewWASSimulatorFactory failed: %v", err)
+			}
+			cache := schdcache.New(utiltesting.NewFakeClient(), schdcache.WithSimulatorFactory(simFactory))
+			cache.AddOrUpdateResourceFlavor(log, utiltestingapi.MakeResourceFlavor(testFlavor).
+				NodeLabel("tas", testFlavor).TopologyName("topology").Obj())
+			cache.AddOrUpdateTopology(log, utiltestingapi.MakeTopology("topology").
+				Levels(testBlockLabel, rackLabel, corev1.LabelHostname).Obj())
+			for _, node := range []struct {
+				name  string
+				block string
+			}{
+				{name: "node-1", block: "block-1"},
+				{name: "node-2", block: "block-1"},
+				{name: "node-3", block: "block-2"},
+				{name: "node-4", block: "block-2"},
+			} {
+				cache.TASCache().SyncNode(testingnode.MakeNode(node.name).
+					Label("tas", testFlavor).
+					Label(testBlockLabel, node.block).
+					Label(rackLabel, "rack-1").
+					Label(corev1.LabelHostname, node.name).
+					StatusAllocatable(corev1.ResourceList{
+						corev1.ResourceCPU:  resource.MustParse("1"),
+						corev1.ResourcePods: resource.MustParse("32"),
+					}).
+					Ready().
+					Obj())
+			}
+			if err := cache.AddClusterQueue(ctx, utiltestingapi.MakeClusterQueue(testCQ).
+				ResourceGroup(cpuQuota(testFlavor, "20")).Obj()); err != nil {
+				t.Fatalf("adding ClusterQueue: %v", err)
+			}
+			snapshot, err := cache.Snapshot(ctx)
+			if err != nil {
+				t.Fatalf("building snapshot: %v", err)
+			}
+
+			wl := workload.NewInfo(log, utiltestingapi.MakeWorkload(incomingName, testNamespace).
+				PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, tc.count).
+					RequiredTopologyRequest(rackLabel).
+					Request(corev1.ResourceCPU, "1").
+					Obj()).
+				Obj())
+			wl.ClusterQueue = testCQ
+			preemptor := preemption.New(
+				utiltesting.NewFakeClient(), workload.Ordering{}, &utiltesting.EventRecorder{}, nil, false,
+				clocktesting.NewFakeClock(time.Now()), nil, preemptexpectations.New(), nil, nil,
+			)
+			assigner := flavorassigner.New(
+				wl, snapshot.ClusterQueue(testCQ), snapshot.ResourceFlavors, false,
+				preemption.NewOracle(preemptor, snapshot), nil,
+				configapi.QuotaCheckBlockUndeclared, resources.NewResourceFormatter(), 0,
+			)
+			assignment := assigner.AssignFlavors(ctx, log, nil)
+			if gotMode := assignment.RepresentativeMode(); gotMode != flavorassigner.Fit {
+				t.Fatalf("AssignFlavors() mode = %v, want %v", gotMode, flavorassigner.Fit)
+			}
+
+			plan := NewPlanner(wl, snapshot, preemptor).Plan(ctx, &assignment)
+			if plan.Error != nil {
+				t.Fatalf("Plan() unexpected error: %v", plan.Error)
+			}
+			if gotMode := plan.Assignment.RepresentativeMode(); gotMode != tc.wantMode {
+				t.Errorf("Plan() assignment mode = %v, want %v", gotMode, tc.wantMode)
+			}
+		})
+	}
+}
+
 func TestPlanVirtualPodGroupsHierarchy(t *testing.T) {
 	features.SetFeatureGatesDuringTest(t, map[featuregate.Feature]bool{
 		features.SchedulerLibraryDeepIntegration: true,
@@ -1236,13 +1339,13 @@ func TestPlanVirtualPodGroupsHierarchy(t *testing.T) {
 		t.Fatalf("Plan() unexpected error: %v", plan.Error)
 	}
 
-	// The PodSets of the group share a required topology, so they share one leaf PodGroup
-	// and no CompositePodGroup is needed.
-	if len(testSim.addedCPGs) != 0 {
-		t.Errorf("expected 0 CompositePodGroups added, got %d", len(testSim.addedCPGs))
+	// The PodSets of the group share one leaf PodGroup, with a CompositePodGroup
+	// constraining it to one block above the hostname level.
+	if len(testSim.addedCPGs) != 1 {
+		t.Errorf("expected 1 CompositePodGroup added, got %d", len(testSim.addedCPGs))
 	}
-	if len(testSim.removedCPGs) != 0 {
-		t.Errorf("expected 0 CompositePodGroups removed, got %d", len(testSim.removedCPGs))
+	if len(testSim.removedCPGs) != 1 {
+		t.Errorf("expected 1 CompositePodGroup removed, got %d", len(testSim.removedCPGs))
 	}
 
 	// Verify PodGroup was added and cleaned up
