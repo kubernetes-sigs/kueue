@@ -652,6 +652,11 @@ func (p *PodSetWrapper) Image(image string) *PodSetWrapper {
 	return p
 }
 
+func (p *PodSetWrapper) Count(count int32) *PodSetWrapper {
+	p.PodSet.Count = count
+	return p
+}
+
 func (p *PodSetWrapper) SetMinimumCount(mc int32) *PodSetWrapper {
 	p.MinCount = &mc
 	return p
@@ -1057,6 +1062,12 @@ func (c *ClusterQueueWrapper) Clone() *ClusterQueueWrapper {
 	return &ClusterQueueWrapper{ClusterQueue: *c.DeepCopy()}
 }
 
+// Name sets the name of the ClusterQueue.
+func (c *ClusterQueueWrapper) Name(name string) *ClusterQueueWrapper {
+	c.ClusterQueue.Name = name
+	return c
+}
+
 // Obj returns the inner ClusterQueue.
 func (c *ClusterQueueWrapper) Obj() *kueue.ClusterQueue {
 	return &c.ClusterQueue
@@ -1129,7 +1140,7 @@ func (c *ClusterQueueWrapper) Active(status metav1.ConditionStatus) *ClusterQueu
 // No name should be given in the MakeClusterQueue for the GeneratedName to work.
 func (c *ClusterQueueWrapper) GeneratedName(name string) *ClusterQueueWrapper {
 	c.GenerateName = name
-	c.Name = ""
+	c.ClusterQueue.Name = ""
 
 	return c
 }

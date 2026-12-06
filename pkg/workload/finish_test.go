@@ -201,17 +201,8 @@ func TestTotalExecutionTime(t *testing.T) {
 	for name, tc := range cases {
 		t.Run(name, func(t *testing.T) {
 			got := TotalExecutionTime(tc.wl)
-			if tc.want == nil {
-				if got != nil {
-					t.Errorf("TotalExecutionTime() = %v, want nil", *got)
-				}
-			} else {
-				if got == nil {
-					t.Fatalf("TotalExecutionTime() = nil, want %v", *tc.want)
-				}
-				if *got != *tc.want {
-					t.Errorf("TotalExecutionTime() = %v, want %v", *got, *tc.want)
-				}
+			if diff := cmp.Diff(tc.want, got); diff != "" {
+				t.Errorf("Unexpected total execution time (-want,+got):\n%s", diff)
 			}
 		})
 	}

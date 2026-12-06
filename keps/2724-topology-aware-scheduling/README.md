@@ -1689,7 +1689,7 @@ Requiring to set the TAS annotations (see [User facing API](#user-facing-api))
 on every PodSet creates a friction for adoption of TAS, and a point of failure.
 
 In order to reduce friction we assume that TAS is used for scheduling workloads
-targetting CQs with only TAS Resource Flavors (RFs with the `spec.topologyName`
+targeting CQs with only TAS Resource Flavors (RFs with the `spec.topologyName`
 field specified).
 
 A PodSet scheduled with TAS without the explicit annotation is handled as
@@ -1798,7 +1798,7 @@ when a Workload still fits in quota but fails the TAS placement check after acco
 previously evaluated Workloads. During this recomputation, the PodSet-to-ResourceFlavor assignment
 remains sticky so that the quota calculations made earlier in the cycle remain valid.
 This behavior was introduced in 0.19.0 and guarded by the `TASRecomputeAssignmentWithinSchedulingCycle`
-feature gate (enabled by defualt as Beta). The fix is also cherry-picked to 0.17.6 and 0.18.2.
+feature gate (enabled by default as Beta). The fix is also cherry-picked to 0.17.6 and 0.18.2.
 
 ### Two-level Topology Aware scheduling
 In consideration of a [Story 5](#story-5) a two-level scheduling is introduced.
@@ -1955,7 +1955,7 @@ in some applications, a more balanced placement (6,6) would be more efficient. S
 all-to-all communication procedures (e.g. Allgather) since more balanced placement leads to more efficient
 cross-domain traffic.
 
-In the first implemetation, we propose to perform the balanced algorithm only on two consequtive levels indicated
+In the first implementation, we propose to perform the balanced algorithm only on two consecutive levels indicated
 by the user with the `preferred` flag. Let L be the level indicated by the `preferred` flag. We assume that the
 request must fit within a single domain on level L-1 and otherwise we fallback to the standard algorithm. The above
 assumptions are motivated by the application of the balanced placement algorithm to all-to-all communication
@@ -1980,7 +1980,7 @@ The algorithm could be summarized as follows:
 6. On level L+1 find an optimal subset of children of domains from step 5 that fit the request:
    - first minimize the size of the subset
    - secondly minimize the total capacity of the subset
-7. For the subset found in step 6, place the pods by first placing T pods on each domain, and then distribute the rest abritrarily.
+7. For the subset found in step 6, place the pods by first placing T pods on each domain, and then distribute the rest arbitrarily.
 ```
 
 The balancing algorithm will support all the job types currently supported by TAS including:

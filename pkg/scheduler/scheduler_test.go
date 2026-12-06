@@ -4760,7 +4760,7 @@ func TestSchedule(t *testing.T) {
 						Type:               kueue.WorkloadQuotaReserved,
 						Status:             metav1.ConditionFalse,
 						Reason:             kueue.WorkloadQuotaReservedReasonMisconfigured,
-						Message:            "resources didn't satisfy LimitRange constraints: spec.podSets[0].template.spec.containers[0]: Invalid value: [\"cpu\"]: requests must not be above the limitRange max",
+						Message:            `resources didn't satisfy LimitRange constraints: spec.podSets[0].template.spec.containers[0]: Invalid value: ["cpu"]: requests must not be above the limitRange max`,
 						LastTransitionTime: metav1.NewTime(now),
 					}).
 					Condition(metav1.Condition{
@@ -4821,7 +4821,7 @@ func TestSchedule(t *testing.T) {
 						Type:               kueue.WorkloadQuotaReserved,
 						Status:             metav1.ConditionFalse,
 						Reason:             kueue.WorkloadQuotaReservedReasonMisconfigured,
-						Message:            "resources validation failed: spec.podSets[0].template.spec.containers[0]: Invalid value: [\"cpu\"]: requests must not exceed its limits",
+						Message:            `resources validation failed: spec.podSets[0].template.spec.containers[0]: Invalid value: ["cpu"]: requests must not exceed its limits`,
 						LastTransitionTime: metav1.NewTime(now),
 					}).
 					Condition(metav1.Condition{
@@ -12124,8 +12124,8 @@ func TestResourcesToReserve(t *testing.T) {
 			cqSnapshot := snapshot.ClusterQueue("cq")
 
 			got := resourcesToReserve(log, e, cqSnapshot)
-			if !reflect.DeepEqual(tc.wantReserved, got.Quota.Assigned) {
-				t.Errorf("%s failed\n: Want reservedMem: %v, got: %v", name, tc.wantReserved, got)
+			if diff := cmp.Diff(tc.wantReserved, got.Quota.Assigned); diff != "" {
+				t.Errorf("Unexpected reserved resources (-want,+got):\n%s", diff)
 			}
 		})
 	}

@@ -430,7 +430,7 @@ func TestSpecShape(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			got, present := SpecShape(tc.podSpec)["resources"]
 			if present != tc.wantPresent {
-				t.Fatalf("Unexpected presence of \"resources\" key: want %v, got %v", tc.wantPresent, present)
+				t.Fatalf(`Unexpected presence of "resources" key: want %v, got %v`, tc.wantPresent, present)
 			}
 			if diff := cmp.Diff(tc.wantResources, got); diff != "" {
 				t.Errorf("Unexpected resources shape (-want,+got):\n%s", diff)

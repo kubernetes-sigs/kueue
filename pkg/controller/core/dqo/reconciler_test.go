@@ -120,7 +120,7 @@ func TestDynamicQuotaOrchestratorReconcile(t *testing.T) {
 					Type:    kueuealpha.DynamicQuotaOrchestratorEffectiveCapacityComputed,
 					Status:  metav1.ConditionFalse,
 					Reason:  kueuealpha.DynamicQuotaOrchestratorReasonMisconfigured,
-					Message: "CapacityProvider \"non-existent-provider\" not found",
+					Message: `CapacityProvider "non-existent-provider" not found`,
 				}).
 				Obj(),
 			wantErr: false,
@@ -138,7 +138,7 @@ func TestDynamicQuotaOrchestratorReconcile(t *testing.T) {
 					Type:    kueuealpha.DynamicQuotaOrchestratorEffectiveCapacityComputed,
 					Status:  metav1.ConditionFalse,
 					Reason:  kueuealpha.DynamicQuotaOrchestratorReasonProviderNotReady,
-					Message: "CapacityProvider \"cp-1\" is not synchronized",
+					Message: `CapacityProvider "cp-1" is not synchronized`,
 				}).
 				Obj(),
 			wantErr: false,
@@ -161,7 +161,7 @@ func TestDynamicQuotaOrchestratorReconcile(t *testing.T) {
 					Type:    kueuealpha.DynamicQuotaOrchestratorEffectiveCapacityComputed,
 					Status:  metav1.ConditionFalse,
 					Reason:  kueuealpha.DynamicQuotaOrchestratorReasonProviderNotReady,
-					Message: "CapacityProvider \"cp-stale\" synchronization is stale (observedGeneration=1, currentGeneration=2)",
+					Message: `CapacityProvider "cp-stale" synchronization is stale (observedGeneration=1, currentGeneration=2)`,
 				}).
 				Obj(),
 		},
@@ -200,7 +200,7 @@ func TestDynamicQuotaOrchestratorReconcile(t *testing.T) {
 					Type:    kueuealpha.DynamicQuotaOrchestratorEffectiveCapacityComputed,
 					Status:  metav1.ConditionFalse,
 					Reason:  kueuealpha.DynamicQuotaOrchestratorReasonProviderNotReady,
-					Message: "CapacityProvider \"cp-stale-retain\" synchronization is stale (observedGeneration=1, currentGeneration=2)",
+					Message: `CapacityProvider "cp-stale-retain" synchronization is stale (observedGeneration=1, currentGeneration=2)`,
 				}).
 				Condition(metav1.Condition{
 					Type:    kueuealpha.DynamicQuotaOrchestratorDistributed,
@@ -245,7 +245,7 @@ func TestDynamicQuotaOrchestratorReconcile(t *testing.T) {
 					Type:    kueuealpha.DynamicQuotaOrchestratorEffectiveCapacityComputed,
 					Status:  metav1.ConditionFalse,
 					Reason:  kueuealpha.DynamicQuotaOrchestratorReasonProviderNotReady,
-					Message: "CapacityProvider \"cp-failed\" is not synchronized",
+					Message: `CapacityProvider "cp-failed" is not synchronized`,
 				}).
 				Obj(),
 		},
@@ -266,7 +266,7 @@ func TestDynamicQuotaOrchestratorReconcile(t *testing.T) {
 					Type:    kueuealpha.DynamicQuotaOrchestratorEffectiveCapacityComputed,
 					Status:  metav1.ConditionFalse,
 					Reason:  kueuealpha.DynamicQuotaOrchestratorReasonProviderNotReady,
-					Message: "CapacityProvider \"cp-zero\" synchronization is stale (observedGeneration=0, currentGeneration=2)",
+					Message: `CapacityProvider "cp-zero" synchronization is stale (observedGeneration=0, currentGeneration=2)`,
 				}).
 				Obj(),
 		},
@@ -296,7 +296,7 @@ func TestDynamicQuotaOrchestratorReconcile(t *testing.T) {
 					Type:    kueuealpha.DynamicQuotaOrchestratorEffectiveCapacityComputed,
 					Status:  metav1.ConditionFalse,
 					Reason:  kueuealpha.DynamicQuotaOrchestratorReasonProviderNotReady,
-					Message: "CapacityProvider \"cp-stale\" synchronization is stale (observedGeneration=1, currentGeneration=2)",
+					Message: `CapacityProvider "cp-stale" synchronization is stale (observedGeneration=1, currentGeneration=2)`,
 				}).
 				Obj(),
 		},
@@ -685,7 +685,7 @@ func TestDynamicQuotaOrchestratorReconcile(t *testing.T) {
 					Type:    kueuealpha.DynamicQuotaOrchestratorEffectiveCapacityComputed,
 					Status:  metav1.ConditionFalse,
 					Reason:  kueuealpha.DynamicQuotaOrchestratorReasonAggregationFailed,
-					Message: "Aggregated capacity for flavor \"f1\" covers 65 distinct resources, which exceeds the supported limit of 64",
+					Message: `Aggregated capacity for flavor "f1" covers 65 distinct resources, which exceeds the supported limit of 64`,
 				}).
 				Obj(),
 		},

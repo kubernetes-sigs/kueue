@@ -41,13 +41,13 @@ func TestNewAdapters(t *testing.T) {
 			configs: []configapi.MultiKueueExternalFramework{
 				{Name: "invalid-format"},
 			},
-			wantErr: errors.New("invalid external framework configuration for \"invalid-format\": invalid GVK format 'invalid-format'"),
+			wantErr: errors.New(`invalid external framework configuration for "invalid-format": invalid GVK format 'invalid-format'`),
 		},
 		"empty name": {
 			configs: []configapi.MultiKueueExternalFramework{
 				{Name: ""},
 			},
-			wantErr: errors.New("invalid external framework configuration for \"\": name is required"),
+			wantErr: errors.New(`invalid external framework configuration for "": name is required`),
 		},
 		"duplicate GVK": {
 			configs: []configapi.MultiKueueExternalFramework{
@@ -62,7 +62,7 @@ func TestNewAdapters(t *testing.T) {
 				{Name: "invalid-format"},
 				{Name: "Workflow.v1alpha1.argoproj.io"},
 			},
-			wantErr: errors.New("invalid external framework configuration for \"invalid-format\": invalid GVK format 'invalid-format'"),
+			wantErr: errors.New(`invalid external framework configuration for "invalid-format": invalid GVK format 'invalid-format'`),
 		},
 	}
 
