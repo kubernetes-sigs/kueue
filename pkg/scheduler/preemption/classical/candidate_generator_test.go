@@ -91,35 +91,32 @@ func drainIter(it CandidateIterator, borrow bool) []string {
 }
 
 func BenchmarkCacheCandidateIteratorDrain(b *testing.B) {
-	for _, tc := range []struct {
+	for name, tc := range map[string]struct {
 		clusterQueues   int
 		candidatesPerCQ int
 	}{
-		{clusterQueues: 1, candidatesPerCQ: 1},
-		{clusterQueues: 2, candidatesPerCQ: 1},
-		{clusterQueues: 4, candidatesPerCQ: 1},
-		{clusterQueues: 8, candidatesPerCQ: 1},
-		{clusterQueues: 10, candidatesPerCQ: 1},
-		{clusterQueues: 16, candidatesPerCQ: 1},
-		{clusterQueues: 100, candidatesPerCQ: 1},
-		{clusterQueues: 1, candidatesPerCQ: 10},
-		{clusterQueues: 2, candidatesPerCQ: 10},
-		{clusterQueues: 4, candidatesPerCQ: 10},
-		{clusterQueues: 8, candidatesPerCQ: 10},
-		{clusterQueues: 10, candidatesPerCQ: 10},
-		{clusterQueues: 16, candidatesPerCQ: 10},
-		{clusterQueues: 100, candidatesPerCQ: 10},
+		"clusterQueues=1/candidatesPerCQ=1":    {clusterQueues: 1, candidatesPerCQ: 1},
+		"clusterQueues=2/candidatesPerCQ=1":    {clusterQueues: 2, candidatesPerCQ: 1},
+		"clusterQueues=4/candidatesPerCQ=1":    {clusterQueues: 4, candidatesPerCQ: 1},
+		"clusterQueues=8/candidatesPerCQ=1":    {clusterQueues: 8, candidatesPerCQ: 1},
+		"clusterQueues=10/candidatesPerCQ=1":   {clusterQueues: 10, candidatesPerCQ: 1},
+		"clusterQueues=16/candidatesPerCQ=1":   {clusterQueues: 16, candidatesPerCQ: 1},
+		"clusterQueues=100/candidatesPerCQ=1":  {clusterQueues: 100, candidatesPerCQ: 1},
+		"clusterQueues=1/candidatesPerCQ=10":   {clusterQueues: 1, candidatesPerCQ: 10},
+		"clusterQueues=2/candidatesPerCQ=10":   {clusterQueues: 2, candidatesPerCQ: 10},
+		"clusterQueues=4/candidatesPerCQ=10":   {clusterQueues: 4, candidatesPerCQ: 10},
+		"clusterQueues=8/candidatesPerCQ=10":   {clusterQueues: 8, candidatesPerCQ: 10},
+		"clusterQueues=10/candidatesPerCQ=10":  {clusterQueues: 10, candidatesPerCQ: 10},
+		"clusterQueues=16/candidatesPerCQ=10":  {clusterQueues: 16, candidatesPerCQ: 10},
+		"clusterQueues=100/candidatesPerCQ=10": {clusterQueues: 100, candidatesPerCQ: 10},
 	} {
-		b.Run(fmt.Sprintf("clusterQueues=%d/candidatesPerCQ=%d", tc.clusterQueues, tc.candidatesPerCQ), func(b *testing.B) {
-			for _, implementation := range []struct {
-				name string
-				new  func(*testing.B, int, int) CandidateIterator
-			}{
-				{name: "linear", new: newBenchmarkLinearCacheCandidateIterator},
-				{name: "heap", new: newBenchmarkHeapCacheCandidateIterator},
+		b.Run(name, func(b *testing.B) {
+			for name, newIterator := range map[string]func(*testing.B, int, int) CandidateIterator{
+				"linear": newBenchmarkLinearCacheCandidateIterator,
+				"heap":   newBenchmarkHeapCacheCandidateIterator,
 			} {
-				b.Run(implementation.name, func(b *testing.B) {
-					it := implementation.new(b, tc.clusterQueues, tc.candidatesPerCQ)
+				b.Run(name, func(b *testing.B) {
+					it := newIterator(b, tc.clusterQueues, tc.candidatesPerCQ)
 					candidates := tc.clusterQueues * tc.candidatesPerCQ
 
 					b.ReportAllocs()
@@ -450,6 +447,35 @@ func TestCacheIterator(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestCacheIteratorDefersFilteringUntilNext(t *testing.T) {
+	first := candidateInfo(t, "a", preemptorCQName, 1)
+	ineligible := candidateInfo(t, "b", preemptorCQName, 1)
+	for i := range ineligible.TotalRequests {
+		ineligible.TotalRequests[i].Flavors = nil
+	}
+	other := candidateInfo(t, "c", preemptorCQName, 1)
+	last := candidateInfo(t, "d", preemptorCQName, 1)
+	bucketWithTail := segmentBucket([]*workload.Info{first, ineligible, last}, false)
+	it := &cacheCandidateIterator{
+		segments: [numSegments][]*bucket{
+			{bucketWithTail, segmentBucket([]*workload.Info{other}, false)},
+		},
+		cmp:                    byName,
+		hierarchicalReclaimCtx: preemptorCtx(t, 10, kueue.PreemptionPolicyAny, kueue.PreemptionPolicyNever, nil),
+	}
+
+	got, _ := it.Next(false)
+	if got == nil || got.Obj.Name != "a" {
+		t.Fatalf("first candidate = %v, want a", got)
+	}
+	if bucketWithTail.idx != 1 {
+		t.Errorf("bucket cursor after first candidate = %d, want 1", bucketWithTail.idx)
+	}
+	if got := drainIter(it, false); !slices.Equal(got, []string{"c", "d"}) {
+		t.Errorf("remaining candidates = %v, want [c d]", got)
 	}
 }
 
