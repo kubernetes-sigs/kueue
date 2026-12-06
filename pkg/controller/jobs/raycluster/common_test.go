@@ -28,7 +28,6 @@ import (
 	rayv1 "github.com/ray-project/kuberay/ray-operator/apis/ray/v1"
 	rayutils "github.com/ray-project/kuberay/ray-operator/controllers/ray/utils"
 	corev1 "k8s.io/api/core/v1"
-	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -1712,13 +1711,15 @@ func TestUpdatePodSetsFayCluster_GetError(t *testing.T) {
 	scheme := runtime.NewScheme()
 	_ = rayv1.AddToScheme(scheme)
 
+	wantErr := errors.New("simulated get error")
+
 	// Create a client that returns an error for Get operations
 	c := fake.NewClientBuilder().
 		WithScheme(scheme).
 		WithInterceptorFuncs(interceptor.Funcs{
 			Get: func(ctx context.Context, client client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
 				if _, ok := obj.(*rayv1.RayCluster); ok {
-					return apierrors.NewInternalError(errors.New("simulated get error"))
+					return wantErr
 				}
 				return client.Get(ctx, key, obj, opts...)
 			},
@@ -1737,13 +1738,8 @@ func TestUpdatePodSetsFayCluster_GetError(t *testing.T) {
 
 	_, err := UpdatePodSets(t.Context(), podSets, c, object, new(true), "target-raycluster")
 
-	if err == nil {
-		t.Error("Expected error but got none")
-		return
-	}
-
-	if !apierrors.IsInternalError(err) {
-		t.Errorf("Expected InternalError, got: %v", err)
+	if !errors.Is(err, wantErr) {
+		t.Errorf("Expected error %v, got: %v", wantErr, err)
 	}
 }
 
