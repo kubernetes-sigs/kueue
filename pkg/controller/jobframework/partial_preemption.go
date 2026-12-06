@@ -29,6 +29,7 @@ import (
 	policyv1 "k8s.io/api/policy/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/klog/v2"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -43,6 +44,30 @@ import (
 	"sigs.k8s.io/kueue/pkg/workload"
 	"sigs.k8s.io/kueue/pkg/workloadslicing"
 )
+
+// PodsToReclaim uses the owning job's integration to select a partial preemption's Pods.
+func (m *IntegrationManager) PodsToReclaim(ctx context.Context, c client.Client, wl *kueue.Workload, targets map[kueue.PodSetReference]int32) ([]*corev1.Pod, error) {
+	owner := metav1.GetControllerOf(wl)
+	if owner == nil {
+		return nil, nil
+	}
+	cb, found := m.GetIntegrationByGVK(schema.FromAPIVersionAndKind(owner.APIVersion, owner.Kind))
+	if !found || cb.NewJob == nil {
+		return nil, nil
+	}
+	job := cb.NewJob()
+	partialJob, ok := job.(JobWithPartialPreemption)
+	if !ok {
+		return nil, nil
+	}
+	if err := c.Get(ctx, client.ObjectKey{Namespace: wl.Namespace, Name: owner.Name}, job.Object()); err != nil {
+		return nil, err
+	}
+	if job.Object().GetUID() != owner.UID {
+		return nil, nil
+	}
+	return partialJob.PodsToReclaim(ctx, c, wl, targets)
+}
 
 // reconcilePartialPreemption evicts the Pods above the retained count of an admitted elastic job
 // whose Workload carries a pending partial-preemption request, so each PodSet drains to its
