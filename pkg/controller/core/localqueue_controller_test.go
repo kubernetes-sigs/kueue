@@ -380,8 +380,7 @@ func TestLocalQueueReconcile(t *testing.T) {
 			wantRequeueAfter: new(4 * time.Minute),
 		},
 		// A ClusterQueue can be inactive without a StopPolicy, for example while
-		// a ResourceFlavor is missing; it admits nothing either, so the pending
-		// penalty can't settle and must not bypass the interval.
+		// a ResourceFlavor is missing.
 		"local queue keeps the sampling interval for a pending penalty while its cluster queue is inactive without a stop policy": {
 			clusterQueue: utiltestingapi.MakeClusterQueue("cq-inactive-penalty").
 				Active(metav1.ConditionFalse).
