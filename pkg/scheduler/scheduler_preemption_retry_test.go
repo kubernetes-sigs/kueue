@@ -18,6 +18,7 @@ package scheduler
 
 import (
 	"context"
+	"errors"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -25,18 +26,21 @@ import (
 	"github.com/google/go-cmp/cmp"
 	"github.com/google/go-cmp/cmp/cmpopts"
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/meta"
 	"k8s.io/apimachinery/pkg/api/resource"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/component-base/featuregate"
 	testingclock "k8s.io/utils/clock/testing"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
+	kueuealpha "sigs.k8s.io/kueue/apis/kueue/v1alpha1"
 	kueue "sigs.k8s.io/kueue/apis/kueue/v1beta2"
 	qcache "sigs.k8s.io/kueue/pkg/cache/queue"
 	schdcache "sigs.k8s.io/kueue/pkg/cache/scheduler"
 	"sigs.k8s.io/kueue/pkg/features"
-	"sigs.k8s.io/kueue/pkg/scheduler/preemption"
 	preemptexpectations "sigs.k8s.io/kueue/pkg/scheduler/preemption/expectations"
 	utiltesting "sigs.k8s.io/kueue/pkg/util/testing"
+	utiltestingalpha "sigs.k8s.io/kueue/pkg/util/testing/v1alpha1"
 	utiltestingapi "sigs.k8s.io/kueue/pkg/util/testing/v1beta2"
 	testingnode "sigs.k8s.io/kueue/pkg/util/testingjobs/node"
 	"sigs.k8s.io/kueue/pkg/workload"
@@ -182,27 +186,34 @@ func TestRequeueAndUpdateRetryAt(t *testing.T) {
 	}
 }
 
-// TODO(#17600): Drive nomination through scheduler.schedule once time filters
-// are wired up in PreemptionConfig.
 func TestRequeueAfterRetryAtTiming(t *testing.T) {
-	features.SetFeatureGatesDuringTest(t, map[featuregate.Feature]bool{
-		features.TopologyAwareScheduling:                     true,
-		features.TASRecomputeAssignmentWithinSchedulingCycle: true,
-	})
-
 	cases := map[string]struct {
+		featureGates    map[featuregate.Feature]bool
 		assignmentError bool
+		wantReason      string
 	}{
-		"TAS recompute across flavor switch requeues only after retryAt":                       {},
-		"AssignmentError (WAS deep integration) in BestEffortFIFO requeues only after retryAt": {assignmentError: true},
+		"TAS recompute across flavor switch requeues only after retryAt": {
+			featureGates: map[featuregate.Feature]bool{features.ConfigurablePreemptions: true},
+			wantReason:   kueue.WorkloadQuotaReservedReasonWaitingForQuota,
+		},
+		"AssignmentError (WAS deep integration) in BestEffortFIFO requeues only after retryAt": {
+			featureGates: map[featuregate.Feature]bool{
+				features.ConfigurablePreemptions:         true,
+				features.SchedulerLibraryIntegration:     true,
+				features.SchedulerLibraryDeepIntegration: true,
+			},
+			assignmentError: true,
+			wantReason:      kueue.WorkloadQuotaReservedReasonAssignmentError,
+		},
 	}
 
 	for name, tc := range cases {
 		t.Run(name, func(t *testing.T) {
+			features.SetFeatureGatesDuringTest(t, tc.featureGates)
 			synctest.Test(t, func(t *testing.T) {
 				now := time.Now()
-				retryDelay := 60 * time.Second
-				retryAt := now.Add(retryDelay)
+				const minExecutionSeconds = 60
+				retryAt := now.Add(minExecutionSeconds * time.Second)
 
 				ctx, log := utiltesting.ContextWithLog(t)
 				ctx, cancel := context.WithCancel(ctx)
@@ -220,7 +231,7 @@ func TestRequeueAfterRetryAtTiming(t *testing.T) {
 						Ready().Obj()
 				}
 				makeAdmitted := func(name, flavor, node string) *kueue.Workload {
-					return utiltestingapi.MakeWorkload(name, "ns").Queue("lq").Priority(10).
+					return utiltestingapi.MakeWorkload(name, "ns").Queue("lq").
 						PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 1).RequiredTopologyRequest(corev1.LabelHostname).Request(corev1.ResourceCPU, "1").Obj()).
 						ReserveQuotaAt(utiltestingapi.MakeAdmission("cq").
 							PodSets(utiltestingapi.MakePodSetAssignment(kueue.DefaultPodSetName).
@@ -233,26 +244,43 @@ func TestRequeueAfterRetryAtTiming(t *testing.T) {
 				}
 
 				rfA, rfB := makeFlavor("flavor-a", "a"), makeFlavor("flavor-b", "b")
+				preemptionConfig := utiltestingalpha.MakePreemptionConfig("min-execution").
+					Rule("within-queue", kueuealpha.InsufficientQuota,
+						utiltestingalpha.MakeCandidateSelector(kueuealpha.WithinClusterQueue).
+							Execution(utiltestingalpha.MakeDurationConstraint().MinSeconds(minExecutionSeconds).Obj()).
+							Obj()).
+					Obj()
 				cq := utiltestingapi.MakeClusterQueue("cq").
+					Annotation(kueuealpha.PreemptionConfigNameAnnotation, preemptionConfig.Name).
 					QueueingStrategy(kueue.BestEffortFIFO).
 					FlavorFungibility(kueue.FlavorFungibility{WhenCanPreempt: kueue.MayStopSearch}).
-					Preemption(kueue.ClusterQueuePreemption{WithinClusterQueue: kueue.PreemptionPolicyLowerPriority}).
 					ResourceGroup(
 						*utiltestingapi.MakeFlavorQuotas("flavor-a").Resource(corev1.ResourceCPU, "1").Obj(),
 						*utiltestingapi.MakeFlavorQuotas("flavor-b").Resource(corev1.ResourceCPU, "2").Obj(),
 					).Obj()
+				var cacheOptions []schdcache.Option
+				if tc.assignmentError {
+					cq.Annotations[kueue.PreferredAssignmentPlannerAnnotation] = string(kueue.KubeSchedulerDeepIntegration)
+					cacheOptions = append(cacheOptions, schdcache.WithSimulatorFactory(&simulatorFactoryOverride{
+						simulatorOverride: &mockWorkloadScheduler{
+							swFailAt:    1,
+							injectError: errors.New("injected WAS scheduling error"),
+						},
+					}))
+				}
+
 				lq := utiltestingapi.MakeLocalQueue("lq", "ns").ClusterQueue(cq.Name).Obj()
 				blockerA, blockerB := makeAdmitted("blocker-a", "flavor-a", "node-a"), makeAdmitted("blocker-b", "flavor-b", "node-b")
-				incoming := utiltestingapi.MakeWorkload("incoming", "ns").Queue("lq").Priority(5).
+				incoming := utiltestingapi.MakeWorkload("incoming", "ns").Queue("lq").
 					PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 1).RequiredTopologyRequest(corev1.LabelHostname).Request(corev1.ResourceCPU, "1").Obj()).Obj()
 
 				cl := utiltesting.NewClientBuilder().
 					WithLists(&kueue.WorkloadList{Items: []kueue.Workload{*blockerA, *blockerB, *incoming}}, &kueue.LocalQueueList{Items: []kueue.LocalQueue{*lq}}).
-					WithObjects(utiltesting.MakeNamespace("ns"), topology, rfA, rfB, cq).
+					WithObjects(utiltesting.MakeNamespace("ns"), topology, rfA, rfB, cq, preemptionConfig).
 					WithStatusSubresource(&kueue.Workload{}).
 					Build()
 
-				cqCache := schdcache.New(cl)
+				cqCache := schdcache.New(cl, cacheOptions...)
 				cqCache.AddOrUpdateTopology(log, topology)
 				cqCache.AddOrUpdateResourceFlavor(log, rfA)
 				cqCache.AddOrUpdateResourceFlavor(log, rfB)
@@ -283,53 +311,44 @@ func TestRequeueAfterRetryAtTiming(t *testing.T) {
 				}()
 				// Flush the initial AddClusterQueue requeue notification before starting the cycle.
 				synctest.Sleep(time.Second)
-				retryAt = time.Now().Add(retryDelay)
-
-				heads := qManager.Heads(ctx)
-				if len(heads) != 1 {
-					t.Fatalf("Heads() returned %d workloads, want 1", len(heads))
-				}
-				snap, err := cqCache.Snapshot(ctx)
-				if err != nil {
-					t.Fatalf("taking snapshot: %v", err)
-				}
 				scheduler := New(qManager, cqCache, cl, &utiltesting.EventRecorder{},
 					WithPreemptionExpectations(preemptionExpectations),
 				)
+				// Flavor A needs preemption but its blocker is too young.
+				// Flavor B has quota but hits either a TAS placement failure or the WAS stub error.
+				scheduler.schedule(ctx)
 
-				e := entry{Head: heads[0], clusterQueueSnapshot: snap.ClusterQueue(heads[0].ClusterQueue)}
-				if tc.assignmentError {
-					e.quotaReservedReason = kueue.WorkloadQuotaReservedReasonAssignmentError
-					e.retryAt = &retryAt
-					scheduler.requeueAndUpdate(ctx, e)
-				} else {
-					result, err := scheduler.getAssignments(ctx, log, &e.Info, snap)
-					if err != nil {
-						t.Fatalf("getAssignments() unexpected error: %v", err)
-					}
-					result.retryAt = &retryAt
-					e.recordAssignment(result)
-					scheduler.processEntry(ctx, &e, snap, make(preemption.PreemptedWorkloads), map[kueue.ClusterQueueReference]int{})
-					scheduler.finishEntry(ctx, log, &e)
+				var updated kueue.Workload
+				if err := cl.Get(ctx, client.ObjectKeyFromObject(incoming), &updated); err != nil {
+					t.Fatalf("getting workload after scheduling: %v", err)
+				}
+				want := &metav1.Condition{
+					Type:   kueue.WorkloadQuotaReserved,
+					Status: metav1.ConditionFalse,
+					Reason: tc.wantReason,
+				}
+				got := meta.FindStatusCondition(updated.Status.Conditions, want.Type)
+				if diff := cmp.Diff(want, got, cmpopts.IgnoreFields(metav1.Condition{}, "LastTransitionTime", "Message", "ObservedGeneration")); diff != "" {
+					t.Fatalf("quota reservation condition (-want,+got):\n%s", diff)
 				}
 
 				if got := qManager.Dump(); len(got) != 0 {
 					t.Fatalf("expected active queue empty immediately after requeue, got %v", got)
 				}
-				if got := qManager.DumpInadmissible(); len(got["cq"]) != 1 {
-					t.Fatalf("expected workload in inadmissible queue, got %v", got)
+				wantQueued := map[kueue.ClusterQueueReference][]workload.Reference{"cq": {workload.Key(incoming)}}
+				if diff := cmp.Diff(wantQueued, qManager.DumpInadmissible()); diff != "" {
+					t.Fatalf("inadmissible queue after scheduling (-want,+got):\n%s", diff)
 				}
 
 				// Must not be rescheduled before retryAt passes.
-				synctest.Sleep(retryDelay - time.Nanosecond)
+				synctest.Sleep(time.Until(retryAt) - time.Nanosecond)
 				if got := qManager.Dump(); len(got) != 0 {
 					t.Fatalf("workload rescheduled before retryAt elapsed: %v", got)
 				}
 
 				// Must move back to active queue as soon as retryAt passes.
 				synctest.Sleep(time.Nanosecond)
-				wantActive := map[kueue.ClusterQueueReference][]workload.Reference{"cq": {workload.Key(incoming)}}
-				if diff := cmp.Diff(wantActive, qManager.Dump()); diff != "" {
+				if diff := cmp.Diff(wantQueued, qManager.Dump()); diff != "" {
 					t.Errorf("active queue after retryAt (-want,+got):\n%s", diff)
 				}
 			})
