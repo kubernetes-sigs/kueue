@@ -100,12 +100,16 @@ func TestScheduleForPreserveFlavorScanProgress(t *testing.T) {
 	cases := map[string]struct {
 		featureGates      map[featuregate.Feature]bool
 		noChurn           bool
+		flavorFungibility *kueue.FlavorFungibility
 		flavors           []testFlavor
 		wantPendingFlavor kueue.ResourceFlavorReference
 	}{
 		"gate disabled": {
 			featureGates: map[featuregate.Feature]bool{
 				features.FlavorFungibilityPreserveScanProgress: false,
+			},
+			flavorFungibility: &kueue.FlavorFungibility{
+				WhenCanPreempt: kueue.MayStopSearch,
 			},
 			flavors: []testFlavor{
 				{
@@ -123,6 +127,28 @@ func TestScheduleForPreserveFlavorScanProgress(t *testing.T) {
 			wantPendingFlavor: "",
 		},
 		"gate enabled": {
+			flavorFungibility: &kueue.FlavorFungibility{
+				WhenCanPreempt: kueue.MayStopSearch,
+			},
+			flavors: []testFlavor{
+				{
+					quotas: *utiltestingapi.MakeFlavorQuotas("tas-flavor-1").
+						Resource(corev1.ResourceCPU, "4").
+						Obj(),
+					blocked: true,
+				},
+				{
+					quotas: *utiltestingapi.MakeFlavorQuotas("tas-flavor-2").
+						Resource(corev1.ResourceCPU, "4").
+						Obj(),
+				},
+			},
+			wantPendingFlavor: "tas-flavor-2",
+		},
+		"gate disabled, TryNextFlavor (same-cycle retry)": {
+			featureGates: map[featuregate.Feature]bool{
+				features.FlavorFungibilityPreserveScanProgress: false,
+			},
 			flavors: []testFlavor{
 				{
 					quotas: *utiltestingapi.MakeFlavorQuotas("tas-flavor-1").
@@ -340,6 +366,9 @@ func TestScheduleForPreserveFlavorScanProgress(t *testing.T) {
 					ReclaimWithinCohort: kueue.PreemptionPolicyAny,
 				}).
 				ResourceGroup(cqFlavors...)
+			if tc.flavorFungibility != nil {
+				cqWrapper = cqWrapper.FlavorFungibility(*tc.flavorFungibility)
+			}
 			if hasCohort {
 				cqWrapper = cqWrapper.Cohort("tas-cohort").
 					FlavorFungibility(kueue.FlavorFungibility{

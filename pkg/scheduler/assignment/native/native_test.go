@@ -538,3 +538,1193 @@ func TestPlanWithResidualTASPod(t *testing.T) {
 		})
 	}
 }
+
+// TestPlan_TASWhenCanPreemptTryNextFlavor verifies issue #17396:
+// When a ClusterQueue has multiple TAS flavors and flavorFungibility.whenCanPreempt: TryNextFlavor,
+// if the first flavor fits by quota but requires preemption in TAS, Plan must evaluate the next flavor
+// and admit on it without preemption instead of immediately preempting lower-priority workloads.
+func TestPlan_TASWhenCanPreemptTryNextFlavor(t *testing.T) {
+	features.SetFeatureGateDuringTest(t, features.TopologyAwareScheduling, true)
+	features.SetFeatureGateDuringTest(t, features.FlavorFungibility, true)
+
+	const (
+		flavorA = "tas-flavor-a"
+		flavorB = "tas-flavor-b"
+		nodeA   = "node-a"
+		nodeB   = "node-b"
+	)
+
+	log := testr.New(t)
+	ctx := ctrllog.IntoContext(t.Context(), log)
+
+	cache := schdcache.New(utiltesting.NewFakeClient())
+	cache.AddOrUpdateTopology(log, utiltestingapi.MakeTopology("topology").Levels(corev1.LabelHostname).Obj())
+
+	cache.AddOrUpdateResourceFlavor(log, utiltestingapi.MakeResourceFlavor(flavorA).
+		NodeLabel("flavor", flavorA).TopologyName("topology").Obj())
+	cache.AddOrUpdateResourceFlavor(log, utiltestingapi.MakeResourceFlavor(flavorB).
+		NodeLabel("flavor", flavorB).TopologyName("topology").Obj())
+
+	cache.TASCache().SyncNode(testingnode.MakeNode(nodeA).
+		Label("flavor", flavorA).
+		Label(corev1.LabelHostname, nodeA).
+		StatusAllocatable(corev1.ResourceList{
+			corev1.ResourceCPU:  resource.MustParse("6"),
+			corev1.ResourcePods: resource.MustParse("32"),
+		}).
+		Ready().
+		Obj())
+
+	cache.TASCache().SyncNode(testingnode.MakeNode(nodeB).
+		Label("flavor", flavorB).
+		Label(corev1.LabelHostname, nodeB).
+		StatusAllocatable(corev1.ResourceList{
+			corev1.ResourceCPU:  resource.MustParse("6"),
+			corev1.ResourcePods: resource.MustParse("32"),
+		}).
+		Ready().
+		Obj())
+
+	// ClusterQueue has TryNextFlavor for preemption, with both flavors in the resource group.
+	cqObj := utiltestingapi.MakeClusterQueue(tasTestCQ).
+		Preemption(kueue.ClusterQueuePreemption{WithinClusterQueue: kueue.PreemptionPolicyLowerPriority}).
+		FlavorFungibility(kueue.FlavorFungibility{WhenCanPreempt: kueue.TryNextFlavor}).
+		ResourceGroup(
+			*utiltestingapi.MakeFlavorQuotas(flavorA).Resource(corev1.ResourceCPU, "10").Obj(),
+			*utiltestingapi.MakeFlavorQuotas(flavorB).Resource(corev1.ResourceCPU, "10").Obj(),
+		).
+		Obj()
+
+	if err := cache.AddClusterQueue(ctx, cqObj); err != nil {
+		t.Fatalf("adding ClusterQueue: %v", err)
+	}
+
+	// Admitted lower-priority victim occupies 4 CPU on nodeA (flavorA), leaving 2 CPU free.
+	victimWL := utiltestingapi.MakeWorkload("victim", "default").
+		Priority(lowPriority).
+		PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 1).
+			RequiredTopologyRequest(corev1.LabelHostname).
+			Request(corev1.ResourceCPU, "4").
+			Obj()).
+		ReserveQuotaAt(utiltestingapi.MakeAdmission(tasTestCQ).
+			PodSets(utiltestingapi.MakePodSetAssignment(kueue.DefaultPodSetName).
+				Assignment(corev1.ResourceCPU, flavorA, "4").
+				TopologyAssignment(utiltestingapi.MakeTopologyAssignment([]string{corev1.LabelHostname}).
+					Domain(utiltestingapi.MakeTopologyDomainAssignment([]string{nodeA}, 1).Obj()).
+					Obj()).
+				Obj()).
+			Obj(), time.Now()).
+		Obj()
+
+	if !cache.AddOrUpdateWorkload(ctx, log, victimWL) {
+		t.Fatalf("adding victim workload to cache")
+	}
+
+	snapshot, err := cache.Snapshot(ctx)
+	if err != nil {
+		t.Fatalf("building snapshot: %v", err)
+	}
+
+	// Incoming workload requests 4 CPU with hostname topology requirement.
+	// Quota fits on flavorA (10 total - 4 used = 6 free >= 4), but topology only has 2 CPU free on nodeA.
+	// FlavorB has 10 quota and nodeB has 6 CPU completely free, so it fits without preemption.
+	wl := workload.NewInfo(log, utiltestingapi.MakeWorkload("incoming", "default").
+		Priority(incomingPriority).
+		PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 1).
+			RequiredTopologyRequest(corev1.LabelHostname).
+			Request(corev1.ResourceCPU, "4").
+			Obj()).
+		Obj())
+	wl.ClusterQueue = tasTestCQ
+
+	preemptor := preemption.New(
+		utiltesting.NewFakeClient(), workload.Ordering{}, &utiltesting.EventRecorder{}, nil, false,
+		clocktesting.NewFakeClock(time.Now()), nil, preemptexpectations.New(), nil, nil,
+	)
+	assigner := flavorassigner.New(
+		wl, snapshot.ClusterQueue(tasTestCQ), snapshot.ResourceFlavors, false,
+		preemption.NewOracle(preemptor, snapshot), nil,
+		configapi.QuotaCheckBlockUndeclared, resources.NewResourceFormatter(), 0,
+	)
+
+	initialAssignment := assigner.AssignFlavors(ctx, log, nil)
+	// Quota-only check initially chooses flavorA because it fits quota.
+	if gotFlavor := initialAssignment.PodSets[0].Flavors[corev1.ResourceCPU].Name; gotFlavor != flavorA {
+		t.Fatalf("Initial AssignFlavors() chose flavor %s, want %s", gotFlavor, flavorA)
+	}
+
+	planner := NewPlanner(wl, snapshot, preemptor, assigner, snapshot.NativeNodeEvaluator)
+	gotPlan := planner.Plan(ctx, &initialAssignment)
+
+	if !gotPlan.CanFit() {
+		t.Errorf("Plan() CanFit() = false, want true")
+	}
+	if gotMode := gotPlan.Assignment.RepresentativeMode(); gotMode != flavorassigner.Fit {
+		t.Errorf("Plan() RepresentativeMode() = %v, want %v", gotMode, flavorassigner.Fit)
+	}
+	if len(gotPlan.PreemptionTargets) != 0 {
+		t.Errorf("Plan() unexpectedly preempted targets %v, want none", targetNames(gotPlan.PreemptionTargets))
+	}
+	if gotFlavor := gotPlan.Assignment.PodSets[0].Flavors[corev1.ResourceCPU].Name; gotFlavor != flavorB {
+		t.Errorf("Plan() assigned flavor %s, want %s (fell back without preemption)", gotFlavor, flavorB)
+	}
+}
+
+// TestPlan_TASWhenCanPreemptTryNextFlavor_SimulatedEmptyFallback tests that when flavor-a
+// fails TAS even with simulated empty (NoFit), TryNextFlavor falls back to flavor-b.
+func TestPlan_TASWhenCanPreemptTryNextFlavor_SimulatedEmptyFallback(t *testing.T) {
+	features.SetFeatureGateDuringTest(t, features.TopologyAwareScheduling, true)
+	features.SetFeatureGateDuringTest(t, features.FlavorFungibility, true)
+
+	const (
+		flavorA = "tas-flavor-a"
+		flavorB = "tas-flavor-b"
+		nodeA   = "node-a"
+		nodeB   = "node-b"
+	)
+
+	log := testr.New(t)
+	ctx := ctrllog.IntoContext(t.Context(), log)
+
+	cache := schdcache.New(utiltesting.NewFakeClient())
+	cache.AddOrUpdateTopology(log, utiltestingapi.MakeTopology("topology").Levels(corev1.LabelHostname).Obj())
+
+	cache.AddOrUpdateResourceFlavor(log, utiltestingapi.MakeResourceFlavor(flavorA).
+		NodeLabel("flavor", flavorA).TopologyName("topology").Obj())
+	cache.AddOrUpdateResourceFlavor(log, utiltestingapi.MakeResourceFlavor(flavorB).
+		NodeLabel("flavor", flavorB).TopologyName("topology").Obj())
+
+	// nodeA has only 2 CPU allocatable (cannot fit 4 CPU even if empty)
+	cache.TASCache().SyncNode(testingnode.MakeNode(nodeA).
+		Label("flavor", flavorA).
+		Label(corev1.LabelHostname, nodeA).
+		StatusAllocatable(corev1.ResourceList{
+			corev1.ResourceCPU:  resource.MustParse("2"),
+			corev1.ResourcePods: resource.MustParse("32"),
+		}).
+		Ready().
+		Obj())
+
+	// nodeB has 6 CPU allocatable and free
+	cache.TASCache().SyncNode(testingnode.MakeNode(nodeB).
+		Label("flavor", flavorB).
+		Label(corev1.LabelHostname, nodeB).
+		StatusAllocatable(corev1.ResourceList{
+			corev1.ResourceCPU:  resource.MustParse("6"),
+			corev1.ResourcePods: resource.MustParse("32"),
+		}).
+		Ready().
+		Obj())
+
+	cqObj := utiltestingapi.MakeClusterQueue(tasTestCQ).
+		Preemption(kueue.ClusterQueuePreemption{WithinClusterQueue: kueue.PreemptionPolicyLowerPriority}).
+		FlavorFungibility(kueue.FlavorFungibility{WhenCanPreempt: kueue.TryNextFlavor}).
+		ResourceGroup(
+			*utiltestingapi.MakeFlavorQuotas(flavorA).Resource(corev1.ResourceCPU, "10").Obj(),
+			*utiltestingapi.MakeFlavorQuotas(flavorB).Resource(corev1.ResourceCPU, "10").Obj(),
+		).
+		Obj()
+
+	if err := cache.AddClusterQueue(ctx, cqObj); err != nil {
+		t.Fatalf("adding ClusterQueue: %v", err)
+	}
+
+	snapshot, err := cache.Snapshot(ctx)
+	if err != nil {
+		t.Fatalf("building snapshot: %v", err)
+	}
+
+	wl := workload.NewInfo(log, utiltestingapi.MakeWorkload("incoming", "default").
+		Priority(incomingPriority).
+		PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 1).
+			RequiredTopologyRequest(corev1.LabelHostname).
+			Request(corev1.ResourceCPU, "4").
+			Obj()).
+		Obj())
+	wl.ClusterQueue = tasTestCQ
+
+	preemptor := preemption.New(
+		utiltesting.NewFakeClient(), workload.Ordering{}, &utiltesting.EventRecorder{}, nil, false,
+		clocktesting.NewFakeClock(time.Now()), nil, preemptexpectations.New(), nil, nil,
+	)
+	assigner := flavorassigner.New(
+		wl, snapshot.ClusterQueue(tasTestCQ), snapshot.ResourceFlavors, false,
+		preemption.NewOracle(preemptor, snapshot), nil,
+		configapi.QuotaCheckBlockUndeclared, resources.NewResourceFormatter(), 0,
+	)
+
+	initialAssignment := assigner.AssignFlavors(ctx, log, nil)
+	planner := NewPlanner(wl, snapshot, preemptor, assigner, snapshot.NativeNodeEvaluator)
+	gotPlan := planner.Plan(ctx, &initialAssignment)
+
+	if !gotPlan.CanFit() {
+		t.Errorf("Plan() CanFit() = false, want true")
+	}
+	if gotMode := gotPlan.Assignment.RepresentativeMode(); gotMode != flavorassigner.Fit {
+		t.Errorf("Plan() RepresentativeMode() = %v, want %v", gotMode, flavorassigner.Fit)
+	}
+	if gotFlavor := gotPlan.Assignment.PodSets[0].Flavors[corev1.ResourceCPU].Name; gotFlavor != flavorB {
+		t.Errorf("Plan() assigned flavor %s, want %s", gotFlavor, flavorB)
+	}
+}
+
+// TestPlan_TASWhenCanPreemptMayStopSearch_NoRetry tests that when WhenCanPreempt is MayStopSearch,
+// Plan does not retry alternate flavors and instead preempts on flavor-a.
+func TestPlan_TASWhenCanPreemptMayStopSearch_NoRetry(t *testing.T) {
+	features.SetFeatureGateDuringTest(t, features.TopologyAwareScheduling, true)
+	features.SetFeatureGateDuringTest(t, features.FlavorFungibility, true)
+
+	const (
+		flavorA = "tas-flavor-a"
+		flavorB = "tas-flavor-b"
+		nodeA   = "node-a"
+		nodeB   = "node-b"
+	)
+
+	log := testr.New(t)
+	ctx := ctrllog.IntoContext(t.Context(), log)
+
+	cache := schdcache.New(utiltesting.NewFakeClient())
+	cache.AddOrUpdateTopology(log, utiltestingapi.MakeTopology("topology").Levels(corev1.LabelHostname).Obj())
+
+	cache.AddOrUpdateResourceFlavor(log, utiltestingapi.MakeResourceFlavor(flavorA).
+		NodeLabel("flavor", flavorA).TopologyName("topology").Obj())
+	cache.AddOrUpdateResourceFlavor(log, utiltestingapi.MakeResourceFlavor(flavorB).
+		NodeLabel("flavor", flavorB).TopologyName("topology").Obj())
+
+	cache.TASCache().SyncNode(testingnode.MakeNode(nodeA).
+		Label("flavor", flavorA).
+		Label(corev1.LabelHostname, nodeA).
+		StatusAllocatable(corev1.ResourceList{
+			corev1.ResourceCPU:  resource.MustParse("6"),
+			corev1.ResourcePods: resource.MustParse("32"),
+		}).
+		Ready().
+		Obj())
+
+	cache.TASCache().SyncNode(testingnode.MakeNode(nodeB).
+		Label("flavor", flavorB).
+		Label(corev1.LabelHostname, nodeB).
+		StatusAllocatable(corev1.ResourceList{
+			corev1.ResourceCPU:  resource.MustParse("6"),
+			corev1.ResourcePods: resource.MustParse("32"),
+		}).
+		Ready().
+		Obj())
+
+	// CQ has WhenCanPreempt: MayStopSearch
+	cqObj := utiltestingapi.MakeClusterQueue(tasTestCQ).
+		Preemption(kueue.ClusterQueuePreemption{WithinClusterQueue: kueue.PreemptionPolicyLowerPriority}).
+		FlavorFungibility(kueue.FlavorFungibility{WhenCanPreempt: kueue.MayStopSearch}).
+		ResourceGroup(
+			*utiltestingapi.MakeFlavorQuotas(flavorA).Resource(corev1.ResourceCPU, "10").Obj(),
+			*utiltestingapi.MakeFlavorQuotas(flavorB).Resource(corev1.ResourceCPU, "10").Obj(),
+		).
+		Obj()
+
+	if err := cache.AddClusterQueue(ctx, cqObj); err != nil {
+		t.Fatalf("adding ClusterQueue: %v", err)
+	}
+
+	victimWL := utiltestingapi.MakeWorkload("victim", "default").
+		Priority(lowPriority).
+		PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 1).
+			RequiredTopologyRequest(corev1.LabelHostname).
+			Request(corev1.ResourceCPU, "4").
+			Obj()).
+		ReserveQuotaAt(utiltestingapi.MakeAdmission(tasTestCQ).
+			PodSets(utiltestingapi.MakePodSetAssignment(kueue.DefaultPodSetName).
+				Assignment(corev1.ResourceCPU, flavorA, "4").
+				TopologyAssignment(utiltestingapi.MakeTopologyAssignment([]string{corev1.LabelHostname}).
+					Domain(utiltestingapi.MakeTopologyDomainAssignment([]string{nodeA}, 1).Obj()).
+					Obj()).
+				Obj()).
+			Obj(), time.Now()).
+		Obj()
+
+	if !cache.AddOrUpdateWorkload(ctx, log, victimWL) {
+		t.Fatalf("adding victim workload to cache")
+	}
+
+	snapshot, err := cache.Snapshot(ctx)
+	if err != nil {
+		t.Fatalf("building snapshot: %v", err)
+	}
+
+	wl := workload.NewInfo(log, utiltestingapi.MakeWorkload("incoming", "default").
+		Priority(incomingPriority).
+		PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 1).
+			RequiredTopologyRequest(corev1.LabelHostname).
+			Request(corev1.ResourceCPU, "4").
+			Obj()).
+		Obj())
+	wl.ClusterQueue = tasTestCQ
+
+	preemptor := preemption.New(
+		utiltesting.NewFakeClient(), workload.Ordering{}, &utiltesting.EventRecorder{}, nil, false,
+		clocktesting.NewFakeClock(time.Now()), nil, preemptexpectations.New(), nil, nil,
+	)
+	assigner := flavorassigner.New(
+		wl, snapshot.ClusterQueue(tasTestCQ), snapshot.ResourceFlavors, false,
+		preemption.NewOracle(preemptor, snapshot), nil,
+		configapi.QuotaCheckBlockUndeclared, resources.NewResourceFormatter(), 0,
+	)
+
+	initialAssignment := assigner.AssignFlavors(ctx, log, nil)
+	planner := NewPlanner(wl, snapshot, preemptor, assigner, snapshot.NativeNodeEvaluator)
+	gotPlan := planner.Plan(ctx, &initialAssignment)
+
+	if gotFlavor := gotPlan.Assignment.PodSets[0].Flavors[corev1.ResourceCPU].Name; gotFlavor != flavorA {
+		t.Errorf("Plan() assigned flavor %s, want %s (did not try flavorB under MayStopSearch)", gotFlavor, flavorA)
+	}
+	if diff := cmp.Diff([]string{"victim"}, targetNames(gotPlan.PreemptionTargets)); diff != "" {
+		t.Errorf("Plan() preemption targets mismatch (-want +got):\n%s", diff)
+	}
+}
+
+// TestPlan_TASWhenCanPreemptTryNextFlavor_AlternativeFlavorFails_RetainsTargets tests that
+// when the alternative flavor also fails, Plan falls back to the original flavor and retains preemption targets.
+func TestPlan_TASWhenCanPreemptTryNextFlavor_AlternativeFlavorFails_RetainsTargets(t *testing.T) {
+	features.SetFeatureGateDuringTest(t, features.TopologyAwareScheduling, true)
+	features.SetFeatureGateDuringTest(t, features.FlavorFungibility, true)
+
+	const (
+		flavorA = "tas-flavor-a"
+		flavorB = "tas-flavor-b"
+		nodeA   = "node-a"
+		nodeB   = "node-b"
+	)
+
+	log := testr.New(t)
+	ctx := ctrllog.IntoContext(t.Context(), log)
+
+	cache := schdcache.New(utiltesting.NewFakeClient())
+	cache.AddOrUpdateTopology(log, utiltestingapi.MakeTopology("topology").Levels(corev1.LabelHostname).Obj())
+
+	cache.AddOrUpdateResourceFlavor(log, utiltestingapi.MakeResourceFlavor(flavorA).
+		NodeLabel("flavor", flavorA).TopologyName("topology").Obj())
+	cache.AddOrUpdateResourceFlavor(log, utiltestingapi.MakeResourceFlavor(flavorB).
+		NodeLabel("flavor", flavorB).TopologyName("topology").Obj())
+
+	cache.TASCache().SyncNode(testingnode.MakeNode(nodeA).
+		Label("flavor", flavorA).
+		Label(corev1.LabelHostname, nodeA).
+		StatusAllocatable(corev1.ResourceList{
+			corev1.ResourceCPU:  resource.MustParse("6"),
+			corev1.ResourcePods: resource.MustParse("32"),
+		}).
+		Ready().
+		Obj())
+
+	// nodeB has only 2 CPU, so 4 CPU cannot fit on flavorB even with simulated empty
+	cache.TASCache().SyncNode(testingnode.MakeNode(nodeB).
+		Label("flavor", flavorB).
+		Label(corev1.LabelHostname, nodeB).
+		StatusAllocatable(corev1.ResourceList{
+			corev1.ResourceCPU:  resource.MustParse("2"),
+			corev1.ResourcePods: resource.MustParse("32"),
+		}).
+		Ready().
+		Obj())
+
+	cqObj := utiltestingapi.MakeClusterQueue(tasTestCQ).
+		Preemption(kueue.ClusterQueuePreemption{WithinClusterQueue: kueue.PreemptionPolicyLowerPriority}).
+		FlavorFungibility(kueue.FlavorFungibility{WhenCanPreempt: kueue.TryNextFlavor}).
+		ResourceGroup(
+			*utiltestingapi.MakeFlavorQuotas(flavorA).Resource(corev1.ResourceCPU, "10").Obj(),
+			*utiltestingapi.MakeFlavorQuotas(flavorB).Resource(corev1.ResourceCPU, "10").Obj(),
+		).
+		Obj()
+
+	if err := cache.AddClusterQueue(ctx, cqObj); err != nil {
+		t.Fatalf("adding ClusterQueue: %v", err)
+	}
+
+	victimWL := utiltestingapi.MakeWorkload("victim", "default").
+		Priority(lowPriority).
+		PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 1).
+			RequiredTopologyRequest(corev1.LabelHostname).
+			Request(corev1.ResourceCPU, "4").
+			Obj()).
+		ReserveQuotaAt(utiltestingapi.MakeAdmission(tasTestCQ).
+			PodSets(utiltestingapi.MakePodSetAssignment(kueue.DefaultPodSetName).
+				Assignment(corev1.ResourceCPU, flavorA, "4").
+				TopologyAssignment(utiltestingapi.MakeTopologyAssignment([]string{corev1.LabelHostname}).
+					Domain(utiltestingapi.MakeTopologyDomainAssignment([]string{nodeA}, 1).Obj()).
+					Obj()).
+				Obj()).
+			Obj(), time.Now()).
+		Obj()
+
+	if !cache.AddOrUpdateWorkload(ctx, log, victimWL) {
+		t.Fatalf("adding victim workload to cache")
+	}
+
+	snapshot, err := cache.Snapshot(ctx)
+	if err != nil {
+		t.Fatalf("building snapshot: %v", err)
+	}
+
+	wl := workload.NewInfo(log, utiltestingapi.MakeWorkload("incoming", "default").
+		Priority(incomingPriority).
+		PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 1).
+			RequiredTopologyRequest(corev1.LabelHostname).
+			Request(corev1.ResourceCPU, "4").
+			Obj()).
+		Obj())
+	wl.ClusterQueue = tasTestCQ
+
+	preemptor := preemption.New(
+		utiltesting.NewFakeClient(), workload.Ordering{}, &utiltesting.EventRecorder{}, nil, false,
+		clocktesting.NewFakeClock(time.Now()), nil, preemptexpectations.New(), nil, nil,
+	)
+	assigner := flavorassigner.New(
+		wl, snapshot.ClusterQueue(tasTestCQ), snapshot.ResourceFlavors, false,
+		preemption.NewOracle(preemptor, snapshot), nil,
+		configapi.QuotaCheckBlockUndeclared, resources.NewResourceFormatter(), 0,
+	)
+
+	initialAssignment := assigner.AssignFlavors(ctx, log, nil)
+	planner := NewPlanner(wl, snapshot, preemptor, assigner, snapshot.NativeNodeEvaluator)
+	gotPlan := planner.Plan(ctx, &initialAssignment)
+
+	if gotFlavor := gotPlan.Assignment.PodSets[0].Flavors[corev1.ResourceCPU].Name; gotFlavor != flavorA {
+		t.Errorf("Plan() assigned flavor %s, want %s (retained original flavorA)", gotFlavor, flavorA)
+	}
+	if diff := cmp.Diff([]string{"victim"}, targetNames(gotPlan.PreemptionTargets)); diff != "" {
+		t.Errorf("Plan() preemption targets mismatch (-want +got):\n%s", diff)
+	}
+}
+
+// TestPlan_TASWhenCanPreemptTryNextFlavor_MultiplePodSetsFitWithoutRetry verifies that
+// multiple independent PodSets fitting on the first pass retain non-nil TopologyAssignments.
+func TestPlan_TASWhenCanPreemptTryNextFlavor_MultiplePodSetsFitWithoutRetry(t *testing.T) {
+	features.SetFeatureGateDuringTest(t, features.TopologyAwareScheduling, true)
+	features.SetFeatureGateDuringTest(t, features.FlavorFungibility, true)
+
+	const (
+		flavorA = "tas-flavor-a"
+		flavorB = "tas-flavor-b"
+		nodeA1  = "node-a1"
+		nodeB1  = "node-b1"
+	)
+
+	log := testr.New(t)
+	ctx := ctrllog.IntoContext(t.Context(), log)
+
+	cache := schdcache.New(utiltesting.NewFakeClient())
+	cache.AddOrUpdateTopology(log, utiltestingapi.MakeTopology("topology").Levels(corev1.LabelHostname).Obj())
+
+	cache.AddOrUpdateResourceFlavor(log, utiltestingapi.MakeResourceFlavor(flavorA).
+		NodeLabel("flavor", flavorA).TopologyName("topology").Obj())
+	cache.AddOrUpdateResourceFlavor(log, utiltestingapi.MakeResourceFlavor(flavorB).
+		NodeLabel("flavor", flavorB).TopologyName("topology").Obj())
+
+	// nodeA1 has 4 CPU free
+	cache.TASCache().SyncNode(testingnode.MakeNode(nodeA1).
+		Label("flavor", flavorA).
+		Label(corev1.LabelHostname, nodeA1).
+		StatusAllocatable(corev1.ResourceList{
+			corev1.ResourceCPU:  resource.MustParse("4"),
+			corev1.ResourcePods: resource.MustParse("32"),
+		}).
+		Ready().
+		Obj())
+
+	// nodeB1 has 4 CPU free
+	cache.TASCache().SyncNode(testingnode.MakeNode(nodeB1).
+		Label("flavor", flavorB).
+		Label(corev1.LabelHostname, nodeB1).
+		StatusAllocatable(corev1.ResourceList{
+			corev1.ResourceCPU:  resource.MustParse("4"),
+			corev1.ResourcePods: resource.MustParse("32"),
+		}).
+		Ready().
+		Obj())
+
+	cqObj := utiltestingapi.MakeClusterQueue(tasTestCQ).
+		Preemption(kueue.ClusterQueuePreemption{WithinClusterQueue: kueue.PreemptionPolicyLowerPriority}).
+		FlavorFungibility(kueue.FlavorFungibility{WhenCanPreempt: kueue.TryNextFlavor}).
+		ResourceGroup(
+			*utiltestingapi.MakeFlavorQuotas(flavorA).Resource(corev1.ResourceCPU, "10").Obj(),
+			*utiltestingapi.MakeFlavorQuotas(flavorB).Resource(corev1.ResourceCPU, "10").Obj(),
+		).
+		Obj()
+
+	if err := cache.AddClusterQueue(ctx, cqObj); err != nil {
+		t.Fatalf("adding ClusterQueue: %v", err)
+	}
+
+	snapshot, err := cache.Snapshot(ctx)
+	if err != nil {
+		t.Fatalf("building snapshot: %v", err)
+	}
+
+	// Two separate PodSets requesting 2 CPU each.
+	wl := workload.NewInfo(log, utiltestingapi.MakeWorkload("incoming", "default").
+		Priority(incomingPriority).
+		PodSets(
+			*utiltestingapi.MakePodSet("ps0", 1).
+				RequiredTopologyRequest(corev1.LabelHostname).
+				Request(corev1.ResourceCPU, "2").
+				Obj(),
+			*utiltestingapi.MakePodSet("ps1", 1).
+				RequiredTopologyRequest(corev1.LabelHostname).
+				Request(corev1.ResourceCPU, "2").
+				Obj(),
+		).
+		Obj())
+	wl.ClusterQueue = tasTestCQ
+
+	preemptor := preemption.New(
+		utiltesting.NewFakeClient(), workload.Ordering{}, &utiltesting.EventRecorder{}, nil, false,
+		clocktesting.NewFakeClock(time.Now()), nil, preemptexpectations.New(), nil, nil,
+	)
+	assigner := flavorassigner.New(
+		wl, snapshot.ClusterQueue(tasTestCQ), snapshot.ResourceFlavors, false,
+		preemption.NewOracle(preemptor, snapshot), nil,
+		configapi.QuotaCheckBlockUndeclared, resources.NewResourceFormatter(), 0,
+	)
+
+	initialAssignment := assigner.AssignFlavors(ctx, log, nil)
+	planner := NewPlanner(wl, snapshot, preemptor, assigner, snapshot.NativeNodeEvaluator)
+	gotPlan := planner.Plan(ctx, &initialAssignment)
+
+	if !gotPlan.CanFit() {
+		t.Errorf("Plan() CanFit() = false, want true")
+	}
+	for i, ps := range gotPlan.Assignment.PodSets {
+		if ps.TopologyAssignment == nil {
+			t.Errorf("Plan() PodSet[%d] TopologyAssignment is nil, expected non-nil assignment", i)
+		}
+	}
+}
+
+// TestPlan_TASWhenCanPreemptTryNextFlavor_SimulatedEmptyDowngradeToAlternativePreempt verifies
+// that when flavorA fits quota but cannot fit TAS even when empty, and flavorB requires quota
+// preemption (tying with flavorA after its initial Fit->Preempt cap), the retry loop completes
+// the preempt->noFit downgrade for flavorA before declaring convergence and falls back to
+// preempting on flavorB.
+func TestPlan_TASWhenCanPreemptTryNextFlavor_SimulatedEmptyDowngradeToAlternativePreempt(t *testing.T) {
+	features.SetFeatureGateDuringTest(t, features.TopologyAwareScheduling, true)
+	features.SetFeatureGateDuringTest(t, features.FlavorFungibility, true)
+
+	const (
+		flavorA          = "tas-flavor-a"
+		flavorB          = "tas-flavor-b"
+		nodeA            = "node-a"
+		nodeB            = "node-b"
+		lowPriority      = int32(10)
+		incomingPriority = int32(100)
+	)
+
+	log := testr.New(t)
+	ctx := ctrllog.IntoContext(t.Context(), log)
+
+	cache := schdcache.New(utiltesting.NewFakeClient())
+	cache.AddOrUpdateTopology(log, utiltestingapi.MakeTopology("topology").Levels(corev1.LabelHostname).Obj())
+
+	cache.AddOrUpdateResourceFlavor(log, utiltestingapi.MakeResourceFlavor(flavorA).
+		NodeLabel("flavor", flavorA).TopologyName("topology").Obj())
+	cache.AddOrUpdateResourceFlavor(log, utiltestingapi.MakeResourceFlavor(flavorB).
+		NodeLabel("flavor", flavorB).TopologyName("topology").Obj())
+
+	// node-a only has 2 CPU capacity, so a 4 CPU workload can never fit TAS on flavorA even when empty.
+	cache.TASCache().SyncNode(testingnode.MakeNode(nodeA).
+		Label("flavor", flavorA).
+		Label(corev1.LabelHostname, nodeA).
+		StatusAllocatable(corev1.ResourceList{
+			corev1.ResourceCPU:  resource.MustParse("2"),
+			corev1.ResourcePods: resource.MustParse("32"),
+		}).
+		Ready().
+		Obj())
+
+	// node-b has 6 CPU capacity, enough for the 4 CPU workload once low-b is preempted.
+	cache.TASCache().SyncNode(testingnode.MakeNode(nodeB).
+		Label("flavor", flavorB).
+		Label(corev1.LabelHostname, nodeB).
+		StatusAllocatable(corev1.ResourceList{
+			corev1.ResourceCPU:  resource.MustParse("6"),
+			corev1.ResourcePods: resource.MustParse("32"),
+		}).
+		Ready().
+		Obj())
+
+	cqObj := utiltestingapi.MakeClusterQueue(tasTestCQ).
+		Preemption(kueue.ClusterQueuePreemption{WithinClusterQueue: kueue.PreemptionPolicyLowerPriority}).
+		FlavorFungibility(kueue.FlavorFungibility{
+			WhenCanBorrow:  kueue.TryNextFlavor,
+			WhenCanPreempt: kueue.TryNextFlavor,
+		}).
+		ResourceGroup(
+			*utiltestingapi.MakeFlavorQuotas(flavorA).Resource(corev1.ResourceCPU, "10").Obj(),
+			*utiltestingapi.MakeFlavorQuotas(flavorB).Resource(corev1.ResourceCPU, "4").Obj(),
+		).
+		Obj()
+
+	if err := cache.AddClusterQueue(ctx, cqObj); err != nil {
+		t.Fatalf("adding ClusterQueue: %v", err)
+	}
+
+	// low-b occupies all 4 CPU quota of flavorB.
+	lowB := utiltestingapi.MakeWorkload("low-b", "default").
+		Priority(lowPriority).
+		PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 1).
+			RequiredTopologyRequest(corev1.LabelHostname).
+			Request(corev1.ResourceCPU, "4").
+			Obj()).
+		ReserveQuotaAt(utiltestingapi.MakeAdmission(tasTestCQ).
+			PodSets(utiltestingapi.MakePodSetAssignment(kueue.DefaultPodSetName).
+				Assignment(corev1.ResourceCPU, flavorB, "4").
+				TopologyAssignment(utiltestingapi.MakeTopologyAssignment([]string{corev1.LabelHostname}).
+					Domain(utiltestingapi.MakeTopologyDomainAssignment([]string{nodeB}, 1).Obj()).
+					Obj()).
+				Obj()).
+			Obj(), time.Now()).
+		Obj()
+	if !cache.AddOrUpdateWorkload(ctx, log, lowB) {
+		t.Fatalf("adding low-b workload to cache")
+	}
+
+	snapshot, err := cache.Snapshot(ctx)
+	if err != nil {
+		t.Fatalf("building snapshot: %v", err)
+	}
+
+	wl := workload.NewInfo(log, utiltestingapi.MakeWorkload("incoming", "default").
+		Priority(incomingPriority).
+		PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 1).
+			RequiredTopologyRequest(corev1.LabelHostname).
+			Request(corev1.ResourceCPU, "4").
+			Obj()).
+		Obj())
+	wl.ClusterQueue = tasTestCQ
+
+	preemptor := preemption.New(
+		utiltesting.NewFakeClient(), workload.Ordering{}, &utiltesting.EventRecorder{}, nil, false,
+		clocktesting.NewFakeClock(time.Now()), nil, preemptexpectations.New(), nil, nil,
+	)
+	assigner := flavorassigner.New(
+		wl, snapshot.ClusterQueue(tasTestCQ), snapshot.ResourceFlavors, false,
+		preemption.NewOracle(preemptor, snapshot), nil,
+		configapi.QuotaCheckBlockUndeclared, resources.NewResourceFormatter(), 0,
+	)
+
+	initialAssignment := assigner.AssignFlavors(ctx, log, nil)
+	if gotFlavor := initialAssignment.PodSets[0].Flavors[corev1.ResourceCPU].Name; gotFlavor != flavorA {
+		t.Fatalf("Initial AssignFlavors() chose flavor %s, want %s", gotFlavor, flavorA)
+	}
+
+	planner := NewPlanner(wl, snapshot, preemptor, assigner, snapshot.NativeNodeEvaluator)
+	gotPlan := planner.Plan(ctx, &initialAssignment)
+
+	if gotMode := gotPlan.Assignment.RepresentativeMode(); gotMode != flavorassigner.Preempt {
+		t.Errorf("Plan() RepresentativeMode() = %v, want %v", gotMode, flavorassigner.Preempt)
+	}
+	if gotFlavor := gotPlan.Assignment.PodSets[0].Flavors[corev1.ResourceCPU].Name; gotFlavor != flavorB {
+		t.Errorf("Plan() assigned flavor %s, want %s", gotFlavor, flavorB)
+	}
+	if got := targetNames(gotPlan.PreemptionTargets); len(got) != 1 || got[0] != "low-b" {
+		t.Errorf("Plan() PreemptionTargets = %v, want [low-b]", got)
+	}
+}
+
+// TestPlan_TASWhenCanPreemptTryNextFlavor_FourPodSetGroups verifies that the
+// retry budget scales with the number of PodSet groups so that 4 independent
+// PodSets can each transition from flavorA to flavorB in a single Plan call.
+func TestPlan_TASWhenCanPreemptTryNextFlavor_FourPodSetGroups(t *testing.T) {
+	features.SetFeatureGateDuringTest(t, features.TopologyAwareScheduling, true)
+	features.SetFeatureGateDuringTest(t, features.FlavorFungibility, true)
+
+	const (
+		flavorA = "tas-flavor-a"
+		flavorB = "tas-flavor-b"
+		nodeA   = "node-a"
+		nodeB   = "node-b"
+	)
+
+	log := testr.New(t)
+	ctx := ctrllog.IntoContext(t.Context(), log)
+
+	cache := schdcache.New(utiltesting.NewFakeClient())
+	cache.AddOrUpdateTopology(log, utiltestingapi.MakeTopology("topology").Levels(corev1.LabelHostname).Obj())
+
+	cache.AddOrUpdateResourceFlavor(log, utiltestingapi.MakeResourceFlavor(flavorA).
+		NodeLabel("flavor", flavorA).TopologyName("topology").Obj())
+	cache.AddOrUpdateResourceFlavor(log, utiltestingapi.MakeResourceFlavor(flavorB).
+		NodeLabel("flavor", flavorB).TopologyName("topology").Obj())
+
+	// node-a has 2 CPU capacity so 4-CPU PodSets cannot fit TAS on flavorA.
+	cache.TASCache().SyncNode(testingnode.MakeNode(nodeA).
+		Label("flavor", flavorA).
+		Label(corev1.LabelHostname, nodeA).
+		StatusAllocatable(corev1.ResourceList{
+			corev1.ResourceCPU:  resource.MustParse("2"),
+			corev1.ResourcePods: resource.MustParse("32"),
+		}).
+		Ready().
+		Obj())
+
+	// node-b has 16 CPU capacity, enough for all four 4-CPU PodSets.
+	cache.TASCache().SyncNode(testingnode.MakeNode(nodeB).
+		Label("flavor", flavorB).
+		Label(corev1.LabelHostname, nodeB).
+		StatusAllocatable(corev1.ResourceList{
+			corev1.ResourceCPU:  resource.MustParse("16"),
+			corev1.ResourcePods: resource.MustParse("32"),
+		}).
+		Ready().
+		Obj())
+
+	cqObj := utiltestingapi.MakeClusterQueue(tasTestCQ).
+		FlavorFungibility(kueue.FlavorFungibility{WhenCanPreempt: kueue.TryNextFlavor}).
+		ResourceGroup(
+			*utiltestingapi.MakeFlavorQuotas(flavorA).Resource(corev1.ResourceCPU, "20").Obj(),
+			*utiltestingapi.MakeFlavorQuotas(flavorB).Resource(corev1.ResourceCPU, "20").Obj(),
+		).
+		Obj()
+
+	if err := cache.AddClusterQueue(ctx, cqObj); err != nil {
+		t.Fatalf("adding ClusterQueue: %v", err)
+	}
+
+	snapshot, err := cache.Snapshot(ctx)
+	if err != nil {
+		t.Fatalf("building snapshot: %v", err)
+	}
+
+	wl := workload.NewInfo(log, utiltestingapi.MakeWorkload("incoming-4ps", "default").
+		PodSets(
+			*utiltestingapi.MakePodSet("ps1", 1).RequiredTopologyRequest(corev1.LabelHostname).Request(corev1.ResourceCPU, "4").Obj(),
+			*utiltestingapi.MakePodSet("ps2", 1).RequiredTopologyRequest(corev1.LabelHostname).Request(corev1.ResourceCPU, "4").Obj(),
+			*utiltestingapi.MakePodSet("ps3", 1).RequiredTopologyRequest(corev1.LabelHostname).Request(corev1.ResourceCPU, "4").Obj(),
+			*utiltestingapi.MakePodSet("ps4", 1).RequiredTopologyRequest(corev1.LabelHostname).Request(corev1.ResourceCPU, "4").Obj(),
+		).
+		Obj())
+	wl.ClusterQueue = tasTestCQ
+
+	preemptor := preemption.New(
+		utiltesting.NewFakeClient(), workload.Ordering{}, &utiltesting.EventRecorder{}, nil, false,
+		clocktesting.NewFakeClock(time.Now()), nil, preemptexpectations.New(), nil, nil,
+	)
+	assigner := flavorassigner.New(
+		wl, snapshot.ClusterQueue(tasTestCQ), snapshot.ResourceFlavors, false,
+		preemption.NewOracle(preemptor, snapshot), nil,
+		configapi.QuotaCheckBlockUndeclared, resources.NewResourceFormatter(), 0,
+	)
+
+	initialAssignment := assigner.AssignFlavors(ctx, log, nil)
+	planner := NewPlanner(wl, snapshot, preemptor, assigner, snapshot.NativeNodeEvaluator)
+	gotPlan := planner.Plan(ctx, &initialAssignment)
+
+	if !gotPlan.CanFit() {
+		t.Fatalf("Plan() CanFit() = false, want true")
+	}
+	if gotMode := gotPlan.Assignment.RepresentativeMode(); gotMode != flavorassigner.Fit {
+		t.Errorf("Plan() RepresentativeMode() = %v, want %v", gotMode, flavorassigner.Fit)
+	}
+	for i, ps := range gotPlan.Assignment.PodSets {
+		if gotFlavor := ps.Flavors[corev1.ResourceCPU].Name; gotFlavor != flavorB {
+			t.Errorf("PodSet[%d] flavor = %s, want %s", i, gotFlavor, flavorB)
+		}
+		if ps.TopologyAssignment == nil {
+			t.Errorf("PodSet[%d] TopologyAssignment is nil, want non-nil", i)
+		}
+	}
+}
+
+// TestPlan_TASWhenCanPreemptTryNextFlavor_PreservesOriginalPreemptionWhenMixedRetryFails
+// verifies that when a multi-PodSet retry produces a mixed assignment that ends in NoFit,
+// Plan restores and completes the original assignment through the normal preemption path.
+func TestPlan_TASWhenCanPreemptTryNextFlavor_PreservesOriginalPreemptionWhenMixedRetryFails(t *testing.T) {
+	features.SetFeatureGateDuringTest(t, features.TopologyAwareScheduling, true)
+	features.SetFeatureGateDuringTest(t, features.FlavorFungibility, true)
+
+	const (
+		flavorNarrow     = "a-narrow"
+		flavorWide       = "z-wide"
+		nodeShared       = "node-shared"
+		nodeOther        = "node-other"
+		lowPriority      = int32(10)
+		incomingPriority = int32(100)
+	)
+
+	log := testr.New(t)
+	ctx := ctrllog.IntoContext(t.Context(), log)
+
+	cache := schdcache.New(utiltesting.NewFakeClient())
+	cache.AddOrUpdateTopology(log, utiltestingapi.MakeTopology("topology").Levels(corev1.LabelHostname).Obj())
+
+	// z-wide covers both nodes; a-narrow covers only node-shared.
+	cache.AddOrUpdateResourceFlavor(log, utiltestingapi.MakeResourceFlavor(flavorWide).
+		NodeLabel("wide", "true").TopologyName("topology").Obj())
+	cache.AddOrUpdateResourceFlavor(log, utiltestingapi.MakeResourceFlavor(flavorNarrow).
+		NodeLabel("narrow", "true").TopologyName("topology").Obj())
+
+	cache.TASCache().SyncNode(testingnode.MakeNode(nodeShared).
+		Label("wide", "true").
+		Label("narrow", "true").
+		Label(corev1.LabelHostname, nodeShared).
+		StatusAllocatable(corev1.ResourceList{
+			corev1.ResourceCPU:  resource.MustParse("4"),
+			corev1.ResourcePods: resource.MustParse("32"),
+		}).
+		Ready().
+		Obj())
+	cache.TASCache().SyncNode(testingnode.MakeNode(nodeOther).
+		Label("wide", "true").
+		Label(corev1.LabelHostname, nodeOther).
+		StatusAllocatable(corev1.ResourceList{
+			corev1.ResourceCPU:  resource.MustParse("4"),
+			corev1.ResourcePods: resource.MustParse("32"),
+		}).
+		Ready().
+		Obj())
+
+	// z-wide is listed first so initial quota selection picks z-wide for both PodSets.
+	cqObj := utiltestingapi.MakeClusterQueue(tasTestCQ).
+		Preemption(kueue.ClusterQueuePreemption{WithinClusterQueue: kueue.PreemptionPolicyLowerPriority}).
+		FlavorFungibility(kueue.FlavorFungibility{WhenCanPreempt: kueue.TryNextFlavor}).
+		ResourceGroup(
+			*utiltestingapi.MakeFlavorQuotas(flavorWide).Resource(corev1.ResourceCPU, "20").Obj(),
+			*utiltestingapi.MakeFlavorQuotas(flavorNarrow).Resource(corev1.ResourceCPU, "20").Obj(),
+		).
+		Obj()
+	if err := cache.AddClusterQueue(ctx, cqObj); err != nil {
+		t.Fatalf("adding ClusterQueue: %v", err)
+	}
+
+	// Lower-priority victim occupies node-other on z-wide.
+	victim := utiltestingapi.MakeWorkload("victim", "default").
+		Priority(lowPriority).
+		PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 1).
+			RequiredTopologyRequest(corev1.LabelHostname).
+			Request(corev1.ResourceCPU, "4").
+			Obj()).
+		ReserveQuotaAt(utiltestingapi.MakeAdmission(tasTestCQ).
+			PodSets(utiltestingapi.MakePodSetAssignment(kueue.DefaultPodSetName).
+				Assignment(corev1.ResourceCPU, flavorWide, "4").
+				TopologyAssignment(utiltestingapi.MakeTopologyAssignment([]string{corev1.LabelHostname}).
+					Domain(utiltestingapi.MakeTopologyDomainAssignment([]string{nodeOther}, 1).Obj()).
+					Obj()).
+				Obj()).
+			Obj(), time.Now()).
+		Obj()
+	if !cache.AddOrUpdateWorkload(ctx, log, victim) {
+		t.Fatalf("adding victim workload")
+	}
+
+	snapshot, err := cache.Snapshot(ctx)
+	if err != nil {
+		t.Fatalf("building snapshot: %v", err)
+	}
+
+	// ps1 can only use node-shared; ps2 can use either node.
+	wl := workload.NewInfo(log, utiltestingapi.MakeWorkload("incoming-mixed", "default").
+		Priority(incomingPriority).
+		PodSets(
+			*utiltestingapi.MakePodSet("ps1", 1).
+				NodeSelector(map[string]string{"narrow": "true"}).
+				RequiredTopologyRequest(corev1.LabelHostname).
+				Request(corev1.ResourceCPU, "4").
+				Obj(),
+			*utiltestingapi.MakePodSet("ps2", 1).
+				RequiredTopologyRequest(corev1.LabelHostname).
+				Request(corev1.ResourceCPU, "4").
+				Obj(),
+		).
+		Obj())
+	wl.ClusterQueue = tasTestCQ
+
+	preemptor := preemption.New(
+		utiltesting.NewFakeClient(), workload.Ordering{}, &utiltesting.EventRecorder{}, nil, false,
+		clocktesting.NewFakeClock(time.Now()), nil, preemptexpectations.New(), nil, nil,
+	)
+	assigner := flavorassigner.New(
+		wl, snapshot.ClusterQueue(tasTestCQ), snapshot.ResourceFlavors, false,
+		preemption.NewOracle(preemptor, snapshot), nil,
+		configapi.QuotaCheckBlockUndeclared, resources.NewResourceFormatter(), 0,
+	)
+
+	initialAssignment := assigner.AssignFlavors(ctx, log, nil)
+	planner := NewPlanner(wl, snapshot, preemptor, assigner, snapshot.NativeNodeEvaluator)
+	gotPlan := planner.Plan(ctx, &initialAssignment)
+
+	if gotMode := gotPlan.Assignment.RepresentativeMode(); gotMode != flavorassigner.Preempt {
+		t.Errorf("Plan() RepresentativeMode() = %v, want %v", gotMode, flavorassigner.Preempt)
+	}
+	if got := targetNames(gotPlan.PreemptionTargets); len(got) != 1 || got[0] != "victim" {
+		t.Errorf("Plan() PreemptionTargets = %v, want [victim]", got)
+	}
+}
+
+// TestPlan_TASWhenCanPreemptTryNextFlavor_RetainsEarlierCandidateWithTargetsWhenFallbackHasNoVictims
+// verifies that when flavorA has an eligible preemption target and flavorB requires preemption
+// but has no eligible targets, Plan retains flavorA's preemption targets.
+func TestPlan_TASWhenCanPreemptTryNextFlavor_RetainsEarlierCandidateWithTargetsWhenFallbackHasNoVictims(t *testing.T) {
+	features.SetFeatureGateDuringTest(t, features.TopologyAwareScheduling, true)
+	features.SetFeatureGateDuringTest(t, features.FlavorFungibility, true)
+
+	const (
+		flavorA          = "tas-flavor-a"
+		flavorB          = "tas-flavor-b"
+		nodeA            = "node-a"
+		nodeB            = "node-b"
+		lowPriority      = int32(10)
+		incomingPriority = int32(100)
+		highPriority     = int32(200)
+	)
+
+	log := testr.New(t)
+	ctx := ctrllog.IntoContext(t.Context(), log)
+
+	cache := schdcache.New(utiltesting.NewFakeClient())
+	cache.AddOrUpdateTopology(log, utiltestingapi.MakeTopology("topology").Levels(corev1.LabelHostname).Obj())
+	cache.AddOrUpdateResourceFlavor(log, utiltestingapi.MakeResourceFlavor(flavorA).
+		NodeLabel("flavor", flavorA).TopologyName("topology").Obj())
+	cache.AddOrUpdateResourceFlavor(log, utiltestingapi.MakeResourceFlavor(flavorB).
+		NodeLabel("flavor", flavorB).TopologyName("topology").Obj())
+
+	cache.TASCache().SyncNode(testingnode.MakeNode(nodeA).
+		Label("flavor", flavorA).
+		Label(corev1.LabelHostname, nodeA).
+		StatusAllocatable(corev1.ResourceList{
+			corev1.ResourceCPU:  resource.MustParse("6"),
+			corev1.ResourcePods: resource.MustParse("32"),
+		}).
+		Ready().
+		Obj())
+	cache.TASCache().SyncNode(testingnode.MakeNode(nodeB).
+		Label("flavor", flavorB).
+		Label(corev1.LabelHostname, nodeB).
+		StatusAllocatable(corev1.ResourceList{
+			corev1.ResourceCPU:  resource.MustParse("6"),
+			corev1.ResourcePods: resource.MustParse("32"),
+		}).
+		Ready().
+		Obj())
+
+	cqObj := utiltestingapi.MakeClusterQueue(tasTestCQ).
+		Preemption(kueue.ClusterQueuePreemption{WithinClusterQueue: kueue.PreemptionPolicyLowerPriority}).
+		FlavorFungibility(kueue.FlavorFungibility{WhenCanPreempt: kueue.TryNextFlavor}).
+		ResourceGroup(
+			*utiltestingapi.MakeFlavorQuotas(flavorA).Resource(corev1.ResourceCPU, "10").Obj(),
+			*utiltestingapi.MakeFlavorQuotas(flavorB).Resource(corev1.ResourceCPU, "4").Obj(),
+		).
+		Obj()
+	if err := cache.AddClusterQueue(ctx, cqObj); err != nil {
+		t.Fatalf("adding ClusterQueue: %v", err)
+	}
+
+	// Low-priority victim on flavorA (eligible for preemption).
+	lowA := utiltestingapi.MakeWorkload("low-a", "default").
+		Priority(lowPriority).
+		PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 1).
+			RequiredTopologyRequest(corev1.LabelHostname).
+			Request(corev1.ResourceCPU, "4").
+			Obj()).
+		ReserveQuotaAt(utiltestingapi.MakeAdmission(tasTestCQ).
+			PodSets(utiltestingapi.MakePodSetAssignment(kueue.DefaultPodSetName).
+				Assignment(corev1.ResourceCPU, flavorA, "4").
+				TopologyAssignment(utiltestingapi.MakeTopologyAssignment([]string{corev1.LabelHostname}).
+					Domain(utiltestingapi.MakeTopologyDomainAssignment([]string{nodeA}, 1).Obj()).
+					Obj()).
+				Obj()).
+			Obj(), time.Now()).
+		Obj()
+	// Higher-priority workload on flavorB (cannot be preempted by incoming).
+	highB := utiltestingapi.MakeWorkload("high-b", "default").
+		Priority(highPriority).
+		PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 1).
+			RequiredTopologyRequest(corev1.LabelHostname).
+			Request(corev1.ResourceCPU, "4").
+			Obj()).
+		ReserveQuotaAt(utiltestingapi.MakeAdmission(tasTestCQ).
+			PodSets(utiltestingapi.MakePodSetAssignment(kueue.DefaultPodSetName).
+				Assignment(corev1.ResourceCPU, flavorB, "4").
+				TopologyAssignment(utiltestingapi.MakeTopologyAssignment([]string{corev1.LabelHostname}).
+					Domain(utiltestingapi.MakeTopologyDomainAssignment([]string{nodeB}, 1).Obj()).
+					Obj()).
+				Obj()).
+			Obj(), time.Now()).
+		Obj()
+	for _, w := range []*kueue.Workload{lowA, highB} {
+		if !cache.AddOrUpdateWorkload(ctx, log, w) {
+			t.Fatalf("adding workload %s", w.Name)
+		}
+	}
+
+	snapshot, err := cache.Snapshot(ctx)
+	if err != nil {
+		t.Fatalf("building snapshot: %v", err)
+	}
+
+	wl := workload.NewInfo(log, utiltestingapi.MakeWorkload("incoming", "default").
+		Priority(incomingPriority).
+		PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 1).
+			RequiredTopologyRequest(corev1.LabelHostname).
+			Request(corev1.ResourceCPU, "4").
+			Obj()).
+		Obj())
+	wl.ClusterQueue = tasTestCQ
+
+	preemptor := preemption.New(
+		utiltesting.NewFakeClient(), workload.Ordering{}, &utiltesting.EventRecorder{}, nil, false,
+		clocktesting.NewFakeClock(time.Now()), nil, preemptexpectations.New(), nil, nil,
+	)
+	assigner := flavorassigner.New(
+		wl, snapshot.ClusterQueue(tasTestCQ), snapshot.ResourceFlavors, false,
+		preemption.NewOracle(preemptor, snapshot), nil,
+		configapi.QuotaCheckBlockUndeclared, resources.NewResourceFormatter(), 0,
+	)
+
+	initialAssignment := assigner.AssignFlavors(ctx, log, nil)
+	planner := NewPlanner(wl, snapshot, preemptor, assigner, snapshot.NativeNodeEvaluator)
+	gotPlan := planner.Plan(ctx, &initialAssignment)
+
+	if gotMode := gotPlan.Assignment.RepresentativeMode(); gotMode != flavorassigner.Preempt {
+		t.Errorf("Plan() RepresentativeMode() = %v, want %v", gotMode, flavorassigner.Preempt)
+	}
+	if gotFlavor := gotPlan.Assignment.PodSets[0].Flavors[corev1.ResourceCPU].Name; gotFlavor != flavorA {
+		t.Errorf("Plan() flavor = %s, want %s", gotFlavor, flavorA)
+	}
+	if got := targetNames(gotPlan.PreemptionTargets); len(got) != 1 || got[0] != "low-a" {
+		t.Errorf("Plan() PreemptionTargets = %v, want [low-a]", got)
+	}
+}
+
+// TestPlan_TASWhenCanPreemptTryNextFlavor_MixedPodSetsFallback verifies that when
+// one PodSet forces the overall assignment mode to Preempt (quota preemption), a
+// second PodSet whose flavor fit quota but needs TAS preemption still falls back
+// to an idle alternative flavor under TryNextFlavor.
+func TestPlan_TASWhenCanPreemptTryNextFlavor_MixedPodSetsFallback(t *testing.T) {
+	features.SetFeatureGateDuringTest(t, features.TopologyAwareScheduling, true)
+	features.SetFeatureGateDuringTest(t, features.FlavorFungibility, true)
+
+	const (
+		flavorQ          = "flavor-q"
+		flavorA          = "flavor-a"
+		flavorB          = "flavor-b"
+		nodeQ            = "node-q"
+		nodeA            = "node-a"
+		nodeB            = "node-b"
+		lowPriority      = int32(10)
+		incomingPriority = int32(100)
+	)
+
+	log := testr.New(t)
+	ctx := ctrllog.IntoContext(t.Context(), log)
+
+	cache := schdcache.New(utiltesting.NewFakeClient())
+	cache.AddOrUpdateTopology(log, utiltestingapi.MakeTopology("topology").Levels(corev1.LabelHostname).Obj())
+	for _, f := range []string{flavorQ, flavorA, flavorB} {
+		cache.AddOrUpdateResourceFlavor(log, utiltestingapi.MakeResourceFlavor(f).
+			NodeLabel("flavor", f).TopologyName("topology").Obj())
+	}
+
+	for _, n := range []struct{ name, flavor string }{{nodeQ, flavorQ}, {nodeA, flavorA}, {nodeB, flavorB}} {
+		cache.TASCache().SyncNode(testingnode.MakeNode(n.name).
+			Label("flavor", n.flavor).
+			Label(corev1.LabelHostname, n.name).
+			StatusAllocatable(corev1.ResourceList{
+				corev1.ResourceCPU:  resource.MustParse("6"),
+				corev1.ResourcePods: resource.MustParse("32"),
+			}).
+			Ready().
+			Obj())
+	}
+
+	cqObj := utiltestingapi.MakeClusterQueue(tasTestCQ).
+		Preemption(kueue.ClusterQueuePreemption{WithinClusterQueue: kueue.PreemptionPolicyLowerPriority}).
+		FlavorFungibility(kueue.FlavorFungibility{WhenCanPreempt: kueue.TryNextFlavor}).
+		ResourceGroup(
+			*utiltestingapi.MakeFlavorQuotas(flavorQ).Resource(corev1.ResourceCPU, "4").Obj(),
+			*utiltestingapi.MakeFlavorQuotas(flavorA).Resource(corev1.ResourceCPU, "10").Obj(),
+			*utiltestingapi.MakeFlavorQuotas(flavorB).Resource(corev1.ResourceCPU, "10").Obj(),
+		).
+		Obj()
+	if err := cache.AddClusterQueue(ctx, cqObj); err != nil {
+		t.Fatalf("adding ClusterQueue: %v", err)
+	}
+
+	// victim-q occupies all 4 CPU quota on flavorQ (forcing ps1 into quota preemption).
+	victimQ := utiltestingapi.MakeWorkload("victim-q", "default").
+		Priority(lowPriority).
+		PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 1).
+			RequiredTopologyRequest(corev1.LabelHostname).
+			Request(corev1.ResourceCPU, "4").
+			Obj()).
+		ReserveQuotaAt(utiltestingapi.MakeAdmission(tasTestCQ).
+			PodSets(utiltestingapi.MakePodSetAssignment(kueue.DefaultPodSetName).
+				Assignment(corev1.ResourceCPU, flavorQ, "4").
+				TopologyAssignment(utiltestingapi.MakeTopologyAssignment([]string{corev1.LabelHostname}).
+					Domain(utiltestingapi.MakeTopologyDomainAssignment([]string{nodeQ}, 1).Obj()).
+					Obj()).
+				Obj()).
+			Obj(), time.Now()).
+		Obj()
+	// victim-a occupies nodeA on flavorA (so ps2 fits quota on flavorA but needs TAS preemption).
+	victimA := utiltestingapi.MakeWorkload("victim-a", "default").
+		Priority(lowPriority).
+		PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 1).
+			RequiredTopologyRequest(corev1.LabelHostname).
+			Request(corev1.ResourceCPU, "4").
+			Obj()).
+		ReserveQuotaAt(utiltestingapi.MakeAdmission(tasTestCQ).
+			PodSets(utiltestingapi.MakePodSetAssignment(kueue.DefaultPodSetName).
+				Assignment(corev1.ResourceCPU, flavorA, "4").
+				TopologyAssignment(utiltestingapi.MakeTopologyAssignment([]string{corev1.LabelHostname}).
+					Domain(utiltestingapi.MakeTopologyDomainAssignment([]string{nodeA}, 1).Obj()).
+					Obj()).
+				Obj()).
+			Obj(), time.Now()).
+		Obj()
+	for _, w := range []*kueue.Workload{victimQ, victimA} {
+		if !cache.AddOrUpdateWorkload(ctx, log, w) {
+			t.Fatalf("adding workload %s", w.Name)
+		}
+	}
+
+	snapshot, err := cache.Snapshot(ctx)
+	if err != nil {
+		t.Fatalf("building snapshot: %v", err)
+	}
+
+	wl := workload.NewInfo(log, utiltestingapi.MakeWorkload("incoming-mixed-ps", "default").
+		Priority(incomingPriority).
+		PodSets(
+			*utiltestingapi.MakePodSet("ps1", 1).
+				NodeSelector(map[string]string{"flavor": flavorQ}).
+				RequiredTopologyRequest(corev1.LabelHostname).
+				Request(corev1.ResourceCPU, "4").
+				Obj(),
+			*utiltestingapi.MakePodSet("ps2", 1).
+				RequiredTopologyRequest(corev1.LabelHostname).
+				Request(corev1.ResourceCPU, "4").
+				Obj(),
+		).
+		Obj())
+	wl.ClusterQueue = tasTestCQ
+
+	preemptor := preemption.New(
+		utiltesting.NewFakeClient(), workload.Ordering{}, &utiltesting.EventRecorder{}, nil, false,
+		clocktesting.NewFakeClock(time.Now()), nil, preemptexpectations.New(), nil, nil,
+	)
+	assigner := flavorassigner.New(
+		wl, snapshot.ClusterQueue(tasTestCQ), snapshot.ResourceFlavors, false,
+		preemption.NewOracle(preemptor, snapshot), nil,
+		configapi.QuotaCheckBlockUndeclared, resources.NewResourceFormatter(), 0,
+	)
+
+	initialAssignment := assigner.AssignFlavors(ctx, log, nil)
+	planner := NewPlanner(wl, snapshot, preemptor, assigner, snapshot.NativeNodeEvaluator)
+	gotPlan := planner.Plan(ctx, &initialAssignment)
+
+	if gotFlavor := gotPlan.Assignment.PodSets[1].Flavors[corev1.ResourceCPU].Name; gotFlavor != flavorB {
+		t.Errorf("Plan() ps2 flavor = %s, want %s (fell back without preempting victim-a)", gotFlavor, flavorB)
+	}
+	if got := targetNames(gotPlan.PreemptionTargets); len(got) != 1 || got[0] != "victim-q" {
+		t.Errorf("Plan() PreemptionTargets = %v, want [victim-q]", got)
+	}
+}
