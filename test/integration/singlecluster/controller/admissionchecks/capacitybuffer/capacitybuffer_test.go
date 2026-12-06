@@ -558,6 +558,74 @@ var _ = ginkgo.Describe("CapacityBuffer", ginkgo.Label("controller:capacitybuffe
 			})
 		})
 
+		ginkgo.It("Should use only the new workload's buffers when a workload is recreated with the same name", func() {
+			oldWorkloadUID := wl.UID
+			oldOwner := metav1.NewControllerRef(wl, kueue.SchemeGroupVersion.WithKind("Workload"))
+			behavioral.ExpectPendingWorkloadsMetric(cq, 1, 0)
+			behavioral.ExpectObjectToBeDeleted(ctx, k8sClient, wl, true)
+			behavioral.ExpectPendingWorkloadsMetric(cq, 0, 0)
+
+			ginkgo.By("Creating a ready buffer left over from the old workload")
+			oldBuffer := &autoscaling.CapacityBuffer{
+				Name:      bufferKey.Name,
+				Namespace: bufferKey.Namespace,
+				Labels: map[string]string{
+					constants.ManagedByKueueLabelKey:                 constants.ManagedByKueueLabelValue,
+					"kueue.x-k8s.io/capacity-buffer-admission-check": ac.Name,
+					"kueue.x-k8s.io/capacity-buffer-podset":          "trainer",
+				},
+				OwnerReferences: []metav1.OwnerReference{*oldOwner},
+				Spec: autoscaling.CapacityBufferSpec{
+					ProvisioningStrategy: new(capacitybuffer.ProvisioningStrategy),
+					PodTemplateRef:       &autoscaling.LocalObjectRef{Name: bufferKey.Name},
+					Replicas:             new(int32(2)),
+				},
+			}
+			behavioral.MustCreate(ctx, k8sClient, oldBuffer)
+			setCapacityBufferFitsExistingCapacity(bufferKey)
+
+			ginkgo.By("Recreating the workload and checking cleanup before quota reservation")
+			wl = utiltestingapi.MakeWorkload(wl.Name, wl.Namespace).
+				Queue(wl.Spec.QueueName).
+				PodSets(wl.Spec.PodSets...).
+				Obj()
+			behavioral.MustCreate(ctx, k8sClient, wl)
+			gomega.Expect(wl.UID).NotTo(gomega.Equal(oldWorkloadUID))
+			newOwner := metav1.NewControllerRef(wl, kueue.SchemeGroupVersion.WithKind("Workload"))
+			ownedBuffer := &autoscaling.CapacityBuffer{
+				Name:            bufferKey.Name + "-owned",
+				Namespace:       wl.Namespace,
+				Labels:          oldBuffer.Labels,
+				OwnerReferences: []metav1.OwnerReference{*newOwner},
+				Spec:            *oldBuffer.Spec.DeepCopy(),
+			}
+			ownedBuffer.Spec.PodTemplateRef.Name = ownedBuffer.Name
+			behavioral.MustCreate(ctx, k8sClient, ownedBuffer)
+			behavioral.ExpectObjectToBeDeleted(ctx, k8sClient, ownedBuffer, false)
+			got := &autoscaling.CapacityBuffer{}
+			gomega.Expect(k8sClient.Get(ctx, bufferKey, got)).To(gomega.Succeed())
+			gomega.Expect(got.UID).To(gomega.Equal(oldBuffer.UID))
+			gomega.Expect(got.OwnerReferences).To(gomega.Equal(oldBuffer.OwnerReferences))
+
+			ginkgo.By("Reserving quota and waiting for the name conflict to leave the check pending")
+			integration.SetQuotaReservation(ctx, k8sClient, wlKey, admission)
+			behavioral.ExpectAdmissionCheckStateWithMessage(ctx, k8sClient, wlKey, ac.Name, kueue.CheckStatePending,
+				fmt.Sprintf("CapacityBuffer %q already exists and is not owned by the workload", bufferKey.Name))
+
+			ginkgo.By("Removing the old buffer and waiting for the replacement to report readiness")
+			gomega.Expect(k8sClient.Delete(ctx, oldBuffer)).To(gomega.Succeed())
+			gomega.Eventually(func(g gomega.Gomega) {
+				created := &autoscaling.CapacityBuffer{}
+				g.Expect(k8sClient.Get(ctx, bufferKey, created)).To(gomega.Succeed())
+				g.Expect(created.UID).NotTo(gomega.Equal(oldBuffer.UID))
+				g.Expect(created.OwnerReferences).To(gomega.Equal([]metav1.OwnerReference{*newOwner}))
+			}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
+			behavioral.ExpectAdmissionCheckStateWithMessage(ctx, k8sClient, wlKey, ac.Name, kueue.CheckStatePending,
+				"waiting for CapacityBuffers to fit existing capacity")
+			setCapacityBufferFitsExistingCapacity(bufferKey)
+			behavioral.ExpectAdmissionCheckState(ctx, k8sClient, wlKey, ac.Name, kueue.CheckStateReady)
+		})
+
 		ginkgo.When("No podset requests a managed resource", func() {
 			ginkgo.BeforeEach(func() {
 				cbc.Spec.ManagedResources = []corev1.ResourceName{"example.com/tpu"}

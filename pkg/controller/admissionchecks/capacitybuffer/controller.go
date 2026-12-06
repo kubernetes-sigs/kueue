@@ -484,18 +484,14 @@ func requiredPodSets(wl *kueue.Workload, cbc *kueuealpha.CapacityBufferConfig) [
 
 func (c *Controller) ownedCapacityBuffers(ctx context.Context, wl *kueue.Workload) ([]*autoscaling.CapacityBuffer, error) {
 	list := &autoscaling.CapacityBufferList{}
-	if err := c.client.List(ctx, list, client.InNamespace(wl.Namespace), client.MatchingLabels{
-		constants.ManagedByKueueLabelKey: constants.ManagedByKueueLabelValue,
-	}); err != nil {
+	if err := c.client.List(ctx, list,
+		client.InNamespace(wl.Namespace),
+		client.MatchingLabels{constants.ManagedByKueueLabelKey: constants.ManagedByKueueLabelValue},
+		client.MatchingFields{capacityBufferOwnerUIDKey: string(wl.UID)},
+	); err != nil {
 		return nil, err
 	}
-	var owned []*autoscaling.CapacityBuffer
-	for i := range list.Items {
-		if metav1.IsControlledBy(&list.Items[i], wl) {
-			owned = append(owned, &list.Items[i])
-		}
-	}
-	return owned, nil
+	return slices.Map(list.Items, func(cb *autoscaling.CapacityBuffer) *autoscaling.CapacityBuffer { return cb }), nil
 }
 
 // ensureCapacityBuffers creates the missing CapacityBuffers, one per PodSet,

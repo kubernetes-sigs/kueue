@@ -797,13 +797,16 @@ func TestReconcile(t *testing.T) {
 				}
 				objs = append(objs, pt)
 			}
-			k8sClient := fake.NewClientBuilder().
+			builder := fake.NewClientBuilder().
 				WithScheme(newScheme()).
 				WithObjects(objs...).
 				WithIndex(&corev1.Pod{}, indexer.WorkloadSliceNameKey, indexer.IndexPodWorkloadSliceName).
 				WithStatusSubresource(tc.workload).
-				WithInterceptorFuncs(interceptor.Funcs{SubResourceApply: utiltesting.TreatSSAAsStrategicMergeForApplyConfiguration}).
-				Build()
+				WithInterceptorFuncs(interceptor.Funcs{SubResourceApply: utiltesting.TreatSSAAsStrategicMergeForApplyConfiguration})
+			if err := SetupIndexer(ctx, utiltesting.AsIndexer(builder)); err != nil {
+				t.Fatalf("Setting up the CapacityBuffer indexes: %v", err)
+			}
+			k8sClient := builder.Build()
 
 			controller, err := NewController(k8sClient, &utiltesting.EventRecorder{}, nil)
 			if err != nil {
@@ -933,6 +936,57 @@ func TestReconcile(t *testing.T) {
 	}
 }
 
+func TestReconcileDeletesOnlyOwnedCapacityBuffers(t *testing.T) {
+	ctx, _ := utiltesting.ContextWithLog(t)
+	wl := utiltestingapi.MakeWorkload("wl", testNamespace).UID("current-uid").Obj()
+	owned := makeCapacityBuffer("owned", "check", "trainer", time.Time{})
+	owned.OwnerReferences[0].UID = wl.UID
+
+	old := owned.DeepCopy()
+	old.Name = "old"
+	old.OwnerReferences[0].UID = "old-uid"
+	otherNamespace := owned.DeepCopy()
+	otherNamespace.Namespace = "other"
+	unmanaged := owned.DeepCopy()
+	unmanaged.Name = "unmanaged"
+	delete(unmanaged.Labels, constants.ManagedByKueueLabelKey)
+	nonController := owned.DeepCopy()
+	nonController.Name = "non-controller"
+	nonController.OwnerReferences[0].Controller = nil
+
+	builder := fake.NewClientBuilder().WithScheme(newScheme()).
+		WithObjects(wl, owned, old, otherNamespace, unmanaged, nonController)
+	if err := SetupIndexer(ctx, utiltesting.AsIndexer(builder)); err != nil {
+		t.Fatalf("Setting up the CapacityBuffer indexes: %v", err)
+	}
+	k8sClient := builder.Build()
+	controller, err := NewController(k8sClient, &utiltesting.EventRecorder{}, nil)
+	if err != nil {
+		t.Fatalf("Setting up the CapacityBuffer controller: %v", err)
+	}
+	if _, err := controller.Reconcile(ctx, reconcile.Request{NamespacedName: client.ObjectKeyFromObject(wl)}); err != nil {
+		t.Fatalf("Reconciling the workload: %v", err)
+	}
+
+	remaining := &autoscaling.CapacityBufferList{}
+	if err := k8sClient.List(ctx, remaining); err != nil {
+		t.Fatalf("Listing the remaining CapacityBuffers: %v", err)
+	}
+	var got []client.ObjectKey
+	for i := range remaining.Items {
+		got = append(got, client.ObjectKeyFromObject(&remaining.Items[i]))
+	}
+	want := []client.ObjectKey{
+		{Namespace: testNamespace, Name: "old"},
+		{Namespace: "other", Name: "owned"},
+		{Namespace: testNamespace, Name: "unmanaged"},
+		{Namespace: testNamespace, Name: "non-controller"},
+	}
+	if diff := cmp.Diff(want, got, cmpopts.SortSlices(func(a, b client.ObjectKey) bool { return a.Name < b.Name })); diff != "" {
+		t.Errorf("Unexpected remaining CapacityBuffers (-want/+got):\n%s", diff)
+	}
+}
+
 func TestReconcileWithTwoChecks(t *testing.T) {
 	now := time.Now().Truncate(time.Second)
 	failingBufferName := CapacityBufferName("wl", "failing", "trainer")
@@ -1016,13 +1070,16 @@ func TestReconcileWithTwoChecks(t *testing.T) {
 					return c.Create(ctx, obj, opts...)
 				}
 			}
-			k8sClient := fake.NewClientBuilder().
+			builder := fake.NewClientBuilder().
 				WithScheme(newScheme()).
 				WithObjects(objs...).
 				WithIndex(&corev1.Pod{}, indexer.WorkloadSliceNameKey, indexer.IndexPodWorkloadSliceName).
 				WithStatusSubresource(wl).
-				WithInterceptorFuncs(funcs).
-				Build()
+				WithInterceptorFuncs(funcs)
+			if err := SetupIndexer(ctx, utiltesting.AsIndexer(builder)); err != nil {
+				t.Fatalf("Setting up the CapacityBuffer indexes: %v", err)
+			}
+			k8sClient := builder.Build()
 			controller, err := NewController(k8sClient, &utiltesting.EventRecorder{}, nil)
 			if err != nil {
 				t.Fatalf("Setting up the capacity buffer controller: %v", err)
