@@ -697,11 +697,12 @@ var _ = ginkgo.Describe(
 					}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
 				})
 				gomega.Expect(worker1TestCluster.client.Delete(worker1TestCluster.ctx, rayJobCRD)).To(gomega.Succeed())
-				gomega.Eventually(func() bool {
+				gomega.Eventually(func(g gomega.Gomega) {
 					deletedCRD := &unstructured.Unstructured{}
 					deletedCRD.SetGroupVersionKind(rayJobCRD.GroupVersionKind())
-					return apierrors.IsNotFound(worker1TestCluster.client.Get(worker1TestCluster.ctx, client.ObjectKeyFromObject(rayJobCRD), deletedCRD))
-				}, behavioral.Timeout, behavioral.Interval).Should(gomega.BeTrue())
+					err := worker1TestCluster.client.Get(worker1TestCluster.ctx, client.ObjectKeyFromObject(rayJobCRD), deletedCRD)
+					g.Expect(apierrors.IsNotFound(err)).To(gomega.BeTrue())
+				}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
 
 				expectNoEviction([]types.NamespacedName{wlLookupKey}, multiKueueAC.Name, testingWorkerLostTimeout*2)
 				workerJob := &batchv1.Job{}
