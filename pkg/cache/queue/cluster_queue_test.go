@@ -2422,8 +2422,9 @@ func TestRequeueHashSkippedWithPreemptionConfig(t *testing.T) {
 			wantHash:                   false,
 		},
 		"preemption no candidates is still equivalent without a PreemptionConfig": {
-			reason:   RequeueReasonPreemptionNoCandidates,
-			wantHash: true,
+			configurablePreemptions: true,
+			reason:                  RequeueReasonPreemptionNoCandidates,
+			wantHash:                true,
 		},
 		"nofit is equivalent with a PreemptionConfig": {
 			preemptionConfigAnnotation: "my-preemption-config",
