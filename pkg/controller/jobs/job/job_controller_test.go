@@ -3055,6 +3055,48 @@ func TestReconciler(t *testing.T) {
 					Obj(),
 			},
 		},
+		// The slice was deactivated and released its quota, so its pending scale-up probe is deleted.
+		// The slice is not finished as replaced by the probe, so reactivating it requeues the job.
+		"suspended elastic job deletes the pending scale-up probe of a deactivated slice": {
+			featureGates: map[featuregate.Feature]bool{features.ElasticJobsViaWorkloadSlicesWithPartialReplicaScaleUp: true},
+			job: baseJobWrapper.Clone().
+				SetAnnotation(constants.ElasticJobAnnotation, "true").
+				SetAnnotation(constants.ElasticJobScaleUpStrategyAnnotationKey, constants.ElasticJobScaleUpStrategyPartial).
+				UID("test-uid").
+				Obj(),
+			wantJob: *baseJobWrapper.Clone().
+				SetAnnotation(constants.ElasticJobAnnotation, "true").
+				SetAnnotation(constants.ElasticJobScaleUpStrategyAnnotationKey, constants.ElasticJobScaleUpStrategyPartial).
+				UID("test-uid").
+				Obj(),
+			workloads: []kueue.Workload{
+				*utiltestingapi.MakeWorkload("deactivated", "ns").
+					Queue(localQueueName).
+					Finalizers(kueue.ResourceInUseFinalizerName).
+					PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 10).Request(corev1.ResourceCPU, "1").Obj()).
+					Active(false).
+					Labels(map[string]string{controllerconsts.JobUIDLabel: "test-uid"}).
+					EvictedAt(now).
+					Obj(),
+				*utiltestingapi.MakeWorkload("probe", "ns").
+					Queue(localQueueName).
+					Finalizers(kueue.ResourceInUseFinalizerName).
+					PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 10).Request(corev1.ResourceCPU, "1").Obj()).
+					Labels(map[string]string{controllerconsts.JobUIDLabel: "test-uid"}).
+					Annotation(workloadslicing.WorkloadSliceReplacementFor, "ns/deactivated").
+					Obj(),
+			},
+			wantWorkloads: []kueue.Workload{
+				*utiltestingapi.MakeWorkload("deactivated", "ns").
+					Queue(localQueueName).
+					Finalizers(kueue.ResourceInUseFinalizerName).
+					PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 10).Request(corev1.ResourceCPU, "1").Obj()).
+					Active(false).
+					Labels(map[string]string{controllerconsts.JobUIDLabel: "test-uid"}).
+					EvictedAt(now).
+					Obj(),
+			},
+		},
 		"non-matching admitted workload is deleted": {
 			reconcilerOptions: []jobframework.Option{
 				jobframework.WithManageJobsWithoutQueueName(true),

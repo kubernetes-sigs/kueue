@@ -61,6 +61,10 @@ func (r *Manager) EnsureWorkloadSlices(
 		return nil, true, fmt.Errorf("failed to find active workload slices: %w", err)
 	}
 
+	if workloads, err = deleteReplacementsOfDeactivatedSlices(ctx, r.Client, workloads); err != nil {
+		return nil, true, err
+	}
+
 	if wl := evictedSliceOwningPods(workloads); wl != nil {
 		return wl, true, nil
 	}
@@ -93,6 +97,10 @@ func (r *Manager) EnsureWorkloadSlices(
 	if len(workloads) == 1 && isPartiallyAdmitted(wl, wlCounts) {
 		if workload.HasPendingPreemptionRetainedCount(wl) {
 			klog.FromContext(ctx).V(3).Info("Deferring scale-up probe while a partial-preemption request is pending", "workload", klog.KObj(wl))
+			return wl, true, nil
+		}
+		if !workload.IsActive(wl) {
+			// A deactivated slice is not scaled up until it is reactivated.
 			return wl, true, nil
 		}
 		// The workload was partially admitted, create the full scale up probe
@@ -147,8 +155,36 @@ func (r *Manager) resizeExistingSlice(
 		return wl, nil
 	}
 
+	if !workload.IsActive(wl) {
+		// A deactivated slice is not scaled up until it is reactivated.
+		return wl, nil
+	}
+
 	// Scale-up on an admitted workload -> create a new slice.
 	return nil, nil
+}
+
+// deleteReplacementsOfDeactivatedSlices deletes the pending scale-up replacements of deactivated slices and returns the other workloads.
+// Left in the queue, such a replacement could be admitted into the quota that the deactivated slice releases, and replace that slice.
+// The deactivated slice stays the job's workload, so reactivating it requeues the job.
+// A replacement that already reserved quota is kept.
+func deleteReplacementsOfDeactivatedSlices(ctx context.Context, clnt client.Client, workloads []kueue.Workload) ([]kueue.Workload, error) {
+	remaining := make([]kueue.Workload, 0, len(workloads))
+	for i := range workloads {
+		wl := &workloads[i]
+		key := ReplacementForKey(wl)
+		if key != nil && !workload.HasQuotaReservation(wl) && slices.ContainsFunc(workloads, func(candidate kueue.Workload) bool {
+			return workload.Key(&candidate) == *key && !workload.IsActive(&candidate)
+		}) {
+			klog.FromContext(ctx).V(3).Info("Deleting the pending replacement of a deactivated workload slice", "workload", klog.KObj(wl), "replacementFor", *key)
+			if _, err := workload.Delete(ctx, clnt, wl); client.IgnoreNotFound(err) != nil {
+				return nil, fmt.Errorf("failed to delete the pending replacement of a deactivated workload slice: %w", err)
+			}
+			continue
+		}
+		remaining = append(remaining, *wl)
+	}
+	return remaining, nil
 }
 
 // isPartiallyAdmitted reports whether wl is admitted with fewer Pods than it requests in some pod set.
