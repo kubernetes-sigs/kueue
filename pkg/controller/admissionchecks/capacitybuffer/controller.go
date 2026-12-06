@@ -31,6 +31,7 @@ import (
 	"k8s.io/apimachinery/pkg/util/sets"
 	autoscaling "k8s.io/autoscaler/cluster-autoscaler/apis/capacitybuffer/autoscaling.x-k8s.io/v1beta1"
 	"k8s.io/client-go/tools/events"
+	"k8s.io/client-go/util/retry"
 	"k8s.io/klog/v2"
 	"k8s.io/utils/clock"
 	"k8s.io/utils/ptr"
@@ -41,6 +42,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/handler"
 	"sigs.k8s.io/controller-runtime/pkg/predicate"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
+	"sigs.k8s.io/controller-runtime/pkg/source"
 
 	kueuealpha "sigs.k8s.io/kueue/apis/kueue/v1alpha1"
 	kueue "sigs.k8s.io/kueue/apis/kueue/v1beta2"
@@ -484,18 +486,14 @@ func requiredPodSets(wl *kueue.Workload, cbc *kueuealpha.CapacityBufferConfig) [
 
 func (c *Controller) ownedCapacityBuffers(ctx context.Context, wl *kueue.Workload) ([]*autoscaling.CapacityBuffer, error) {
 	list := &autoscaling.CapacityBufferList{}
-	if err := c.client.List(ctx, list, client.InNamespace(wl.Namespace), client.MatchingLabels{
-		constants.ManagedByKueueLabelKey: constants.ManagedByKueueLabelValue,
-	}); err != nil {
+	if err := c.client.List(ctx, list,
+		client.InNamespace(wl.Namespace),
+		client.MatchingLabels{constants.ManagedByKueueLabelKey: constants.ManagedByKueueLabelValue},
+		client.MatchingFields{capacityBufferOwnerUIDKey: string(wl.UID)},
+	); err != nil {
 		return nil, err
 	}
-	var owned []*autoscaling.CapacityBuffer
-	for i := range list.Items {
-		if metav1.IsControlledBy(&list.Items[i], wl) {
-			owned = append(owned, &list.Items[i])
-		}
-	}
-	return owned, nil
+	return slices.Map(list.Items, func(cb *autoscaling.CapacityBuffer) *autoscaling.CapacityBuffer { return cb }), nil
 }
 
 // ensureCapacityBuffers creates the missing CapacityBuffers, one per PodSet,
@@ -741,11 +739,43 @@ func CapacityBufferName(workloadName string, check kueue.AdmissionCheckReference
 	return fmt.Sprintf("%s-%s", fullName[:objNameMaxPrefixLength], hex.EncodeToString(h.Sum(nil))[:objNameHashLength])
 }
 
+// SetupControllers registers the CapacityBuffer controllers and their indexes,
+// or the Pod ungater when the required APIs cannot be discovered.
+func SetupControllers(ctx context.Context, mgr ctrl.Manager, tracker *roletracker.RoleTracker) error {
+	// Use the same discovery result to choose the controller and its indexes.
+	err := retry.OnError(retry.DefaultBackoff, func(err error) bool {
+		return !apimeta.IsNoMatchError(err)
+	}, func() error {
+		return ServerSupportsCapacityBuffer(mgr)
+	})
+	if err != nil {
+		ctrl.LoggerFrom(ctx).V(1).Info("Starting the CapacityBuffer ungater because the required APIs could not be discovered", "error", err)
+		// Pods gated while the API was served would otherwise stay gated.
+		if err := NewUngater(mgr.GetClient(), tracker).SetupWithManager(mgr); err != nil {
+			return fmt.Errorf("could not setup capacity buffer ungater: %w", err)
+		}
+		return nil
+	}
+	if err := SetupIndexer(ctx, mgr.GetFieldIndexer()); err != nil {
+		return fmt.Errorf("could not setup capacity buffer indexer: %w", err)
+	}
+	c, err := NewController(mgr.GetClient(), mgr.GetEventRecorder("kueue-capacity-buffer-controller"), tracker)
+	if err != nil {
+		return fmt.Errorf("could not create the capacity buffer controller: %w", err)
+	}
+	if err := c.SetupWithManager(mgr); err != nil {
+		return fmt.Errorf("could not setup capacity buffer controller: %w", err)
+	}
+	return nil
+}
+
 func (c *Controller) SetupWithManager(mgr ctrl.Manager) error {
+	bufferSource := source.TypedKind(mgr.GetCache(), &autoscaling.CapacityBuffer{},
+		handler.TypedEnqueueRequestForOwner[*autoscaling.CapacityBuffer](mgr.GetScheme(), mgr.GetRESTMapper(), &kueue.Workload{}, handler.OnlyControllerOwner()))
 	err := ctrl.NewControllerManagedBy(mgr).
 		Named("capacitybuffer_workload").
 		For(&kueue.Workload{}).
-		Owns(&autoscaling.CapacityBuffer{}).
+		WatchesRawSource(indexedCapacityBufferSource{SyncingSource: bufferSource, indexer: mgr.GetFieldIndexer()}).
 		Watches(&corev1.Pod{}, handler.EnqueueRequestsFromMapFunc(workloadForPod),
 			builder.WithPredicates(predicate.NewPredicateFuncs(func(obj client.Object) bool {
 				return obj.GetAnnotations()[kueuealpha.CapacityBufferGatedAnnotation] == "true"
