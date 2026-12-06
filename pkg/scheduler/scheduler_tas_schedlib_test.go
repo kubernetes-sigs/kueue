@@ -2900,7 +2900,7 @@ func TestScheduleMixedClusterQueuePreemptionAndContention(t *testing.T) {
 			wantWorkloads: []kueue.Workload{
 				waitingWL(
 					contNativeLow,
-					kueue.WorkloadQuotaReservedReasonWaitingForQuota,
+					kueue.WorkloadQuotaReservedReasonTopologyPlacementFailed,
 					`couldn't assign flavors to pod set main: topology "tas-single-level" doesn't allow to fit any of 1 pod(s); all pods must fit in a single "kubernetes.io/hostname" topology domain. Total nodes: 1; excluded: resource "cpu": 1`,
 					"4",
 				),
@@ -2913,7 +2913,7 @@ func TestScheduleMixedClusterQueuePreemptionAndContention(t *testing.T) {
 			wantEvents: []utiltesting.EventRecord{
 				utiltesting.MakeEventRecord("default", "wl-was", "QuotaReserved", corev1.EventTypeNormal).Obj(),
 				utiltesting.MakeEventRecord("default", "wl-was", "Admitted", corev1.EventTypeNormal).Obj(),
-				utiltesting.MakeEventRecord("default", "wl-native", kueue.WorkloadQuotaReservedReasonWaitingForQuota, corev1.EventTypeWarning).Obj(),
+				utiltesting.MakeEventRecord("default", "wl-native", kueue.WorkloadQuotaReservedReasonTopologyPlacementFailed, corev1.EventTypeWarning).Obj(),
 			},
 		},
 		"shared flavor TAS contention: higher-priority native workload admits and lower-priority WAS workload waits": {

@@ -39,6 +39,9 @@ import (
 
 type Assignment struct {
 	PodSets []PodSetAssignment
+	// PreemptionRequiredByTAS is set when the assigned flavors fit quota but
+	// topology placement needs additional capacity.
+	PreemptionRequiredByTAS bool
 	// WaitingForResidualTASPods marks a deferred topology fit that depends on
 	// bound Pods leaving their nodes, or on DRA devices being deallocated. The current
 	// snapshot still charges them, so recomputing against it must not replace the
