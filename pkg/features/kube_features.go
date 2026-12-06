@@ -221,6 +221,14 @@ const (
 	// In TAS, treat node as failed if the node is not ready and the pods assigned to this node terminate.
 	TASReplaceNodeOnPodTermination featuregate.Feature = "TASReplaceNodeOnPodTermination"
 
+	// owner: @Narwhal-fish
+	// issue: https://github.com/kubernetes-sigs/kueue/issues/17379
+	//
+	// In TAS, keep a failed node healthy for a Workload when every Pod index that the
+	// Workload's TopologyAssignment places on the node has succeeded, and the Workload's
+	// reclaimablePods cover those indexes, so none of them is run again.
+	TASKeepNodeWithSucceededPods featuregate.Feature = "TASKeepNodeWithSucceededPods"
+
 	// owner: @tg123
 	// kep: https://github.com/kubernetes-sigs/kueue/tree/main/keps/2724-topology-aware-scheduling
 	//
@@ -1273,6 +1281,9 @@ var defaultVersionedFeatureGates = map[featuregate.Feature]featuregate.Versioned
 	TASReplaceNodeOnPodTermination: {
 		{Version: version.MustParse("0.13"), Default: false, PreRelease: featuregate.Alpha},
 		{Version: version.MustParse("0.14"), Default: true, PreRelease: featuregate.Beta},
+	},
+	TASKeepNodeWithSucceededPods: {
+		{Version: version.MustParse("0.22"), Default: false, PreRelease: featuregate.Alpha},
 	},
 	TASReplaceMultipleFailedNodes: {
 		{Version: version.MustParse("0.20"), Default: false, PreRelease: featuregate.Alpha},
