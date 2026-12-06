@@ -28,6 +28,7 @@ import (
 
 	"github.com/go-logr/logr"
 	corev1 "k8s.io/api/core/v1"
+	nodev1 "k8s.io/api/node/v1"
 	"k8s.io/apimachinery/pkg/api/equality"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	apimeta "k8s.io/apimachinery/pkg/api/meta"
@@ -582,6 +583,17 @@ func (c *Controller) buildPodTemplate(ctx context.Context, wl *kueue.Workload, n
 
 	// copy limits to requests if needed
 	workload.UseLimitsAsMissingRequestsInPod(&newPt.Template.Spec)
+
+	if newPt.Template.Spec.RuntimeClassName != nil {
+		var rc nodev1.RuntimeClass
+		if err := c.client.Get(ctx, client.ObjectKey{Name: *newPt.Template.Spec.RuntimeClassName}, &rc); err != nil {
+			if !apierrors.IsNotFound(err) {
+				return nil, err
+			}
+		} else if rc.Overhead != nil {
+			newPt.Template.Spec.Overhead = utilresource.MergeResourceListKeepMax(newPt.Template.Spec.Overhead, rc.Overhead.PodFixed)
+		}
+	}
 
 	return newPt, nil
 }
