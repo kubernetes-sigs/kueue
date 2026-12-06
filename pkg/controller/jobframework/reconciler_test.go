@@ -81,6 +81,7 @@ import (
 	"sigs.k8s.io/kueue/pkg/util/testingjobs/jobset"
 	testingmpijob "sigs.k8s.io/kueue/pkg/util/testingjobs/mpijob"
 	"sigs.k8s.io/kueue/pkg/workload"
+	workloadpatching "sigs.k8s.io/kueue/pkg/workload/patching"
 	"sigs.k8s.io/kueue/pkg/workloadslicing"
 
 	. "sigs.k8s.io/kueue/pkg/controller/jobframework"
@@ -3420,6 +3421,121 @@ func TestReconcileGenericJob_EvictionClearsQuotaReservation(t *testing.T) {
 			}
 			if cond.Status != metav1.ConditionFalse || cond.Reason != wantReason {
 				t.Errorf("Unexpected QuotaReserved condition status/reason: got %s/%s, want False/%s", cond.Status, cond.Reason, wantReason)
+			}
+		})
+	}
+}
+
+type mockJobWithActiveRecheck struct {
+	*mocks.MockGenericJob
+	recheckAfter time.Duration
+}
+
+func (j *mockJobWithActiveRecheck) IsActiveWithRecheck() (bool, time.Duration) {
+	return true, j.recheckAfter
+}
+
+func TestReconcileGenericJob_EvictionRecheck(t *testing.T) {
+	const podRecheckAfter = 10 * time.Second
+	errDeleteJob := errors.New("deletion failed")
+	now := time.Now().Truncate(time.Second)
+	gvk := batchv1.SchemeGroupVersion.WithKind("Job")
+	podSets := []kueue.PodSet{*utiltestingapi.MakePodSet("main", 1).Obj()}
+	cases := map[string]struct {
+		activityRecheck *time.Duration
+		retention       *metav1.Duration
+		quotaCleared    bool
+		deleteJobError  error
+		wantRequeue     time.Duration
+	}{
+		"active job holding quota requeues at its activity deadline": {
+			activityRecheck: new(podRecheckAfter),
+			wantRequeue:     podRecheckAfter,
+		},
+		"activity deadline precedes retention deadline": {
+			activityRecheck: new(podRecheckAfter),
+			retention:       new(metav1.Duration{Duration: time.Minute}),
+			wantRequeue:     podRecheckAfter,
+		},
+		"retention deadline precedes activity deadline": {
+			activityRecheck: new(podRecheckAfter),
+			retention:       new(metav1.Duration{Duration: 5 * time.Second}),
+			wantRequeue:     5 * time.Second,
+		},
+		"active job with quota already cleared needs no activity recheck": {
+			activityRecheck: new(podRecheckAfter),
+			quotaCleared:    true,
+		},
+		"retention still requeues after quota is cleared": {
+			activityRecheck: new(podRecheckAfter),
+			retention:       new(metav1.Duration{Duration: time.Minute}),
+			quotaCleared:    true,
+			wantRequeue:     time.Minute,
+		},
+		"job without activity rechecks waits for events": {},
+		"unknown activity deadline leaves the retention timer in place": {
+			activityRecheck: new(time.Duration(0)),
+			retention:       new(metav1.Duration{Duration: time.Minute}),
+			wantRequeue:     time.Minute,
+		},
+		"retention failure returns the error for retry": {
+			activityRecheck: new(podRecheckAfter),
+			retention:       new(metav1.Duration{}),
+			deleteJobError:  errDeleteJob,
+		},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			ctx, _ := utiltesting.ContextWithLog(t)
+			job := testingjob.MakeJob("job-1", "ns").Queue("cq").UID("job-1").Suspend(true).Obj()
+			workloadWrapper := utiltestingapi.MakeWorkload("job-1", "ns").
+				PodSets(podSets...).
+				Queue("cq").
+				ControllerReference(gvk, job.Name, string(job.UID)).
+				Active(false)
+			if !tc.quotaCleared {
+				workloadWrapper.ReserveQuotaAt(utiltestingapi.MakeAdmission("cq").Obj(), now)
+			}
+			wl := workloadWrapper.Condition(metav1.Condition{
+				Type:               kueue.WorkloadEvicted,
+				Status:             metav1.ConditionTrue,
+				Reason:             workloadpatching.ReasonWithCause(kueue.WorkloadDeactivated, kueue.WorkloadRequeuingLimitExceeded),
+				LastTransitionTime: metav1.NewTime(now),
+			}).Obj()
+
+			mgj := mocks.NewMockGenericJob(gomock.NewController(t))
+			mgj.EXPECT().Object().Return(job).AnyTimes()
+			mgj.EXPECT().GVK().Return(gvk).AnyTimes()
+			mgj.EXPECT().IsSuspended().Return(true).AnyTimes()
+			mgj.EXPECT().IsActive().Return(true).AnyTimes()
+			mgj.EXPECT().Finished(gomock.Any()).Return("", false, false).AnyTimes()
+			mgj.EXPECT().PodSets(gomock.Any(), gomock.Any()).Return(podSets, nil).AnyTimes()
+			var genericJob GenericJob = mgj
+			if tc.activityRecheck != nil {
+				genericJob = &mockJobWithActiveRecheck{MockGenericJob: mgj, recheckAfter: *tc.activityRecheck}
+			}
+			cl := utiltesting.NewClientBuilder().
+				WithObjects(job, wl, &corev1.Namespace{Name: "ns"}).
+				WithStatusSubresource(job, wl).
+				WithIndex(&kueue.Workload{}, indexer.OwnerReferenceIndexKey(gvk), indexer.WorkloadOwnerIndexFunc(gvk)).
+				WithInterceptorFuncs(interceptor.Funcs{
+					Delete: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.DeleteOption) error {
+						return tc.deleteJobError
+					},
+				}).
+				Build()
+			r := NewReconciler(cl, &utiltesting.EventRecorder{},
+				WithClock(testingclock.NewFakeClock(now)),
+				WithObjectRetentionPolicies(&configapi.ObjectRetentionPolicies{
+					Workloads: &configapi.WorkloadRetentionPolicy{AfterDeactivatedByKueue: tc.retention},
+				}),
+			)
+			result, err := r.ReconcileGenericJob(ctx, controllerruntime.Request{Namespace: job.Namespace, Name: job.Name}, genericJob)
+			if !errors.Is(err, tc.deleteJobError) {
+				t.Errorf("ReconcileGenericJob() error = %v, want %v", err, tc.deleteJobError)
+			}
+			if diff := cmp.Diff(controllerruntime.Result{RequeueAfter: tc.wantRequeue}, result); diff != "" {
+				t.Errorf("Unexpected reconcile result (-want,+got):\n%s", diff)
 			}
 		})
 	}
