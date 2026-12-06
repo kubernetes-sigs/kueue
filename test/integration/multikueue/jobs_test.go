@@ -416,6 +416,331 @@ var _ = ginkgo.Describe("MultiKueue Job admission and cleanup", ginkgo.Label("ar
 		})
 	})
 
+	ginkgo.It("Should sync a worker startTime to an unsuspended manager Job without one (ManagedBy)", func() {
+		job := testingjob.MakeJob("job-nil-starttime", f.managerNs.Name).
+			ManagedBy(kueue.MultiKueueControllerName).
+			Queue(kueue.LocalQueueName(f.managerLq.Name)).
+			Obj()
+		behavioral.MustCreate(managerTestCluster.ctx, managerTestCluster.client, job)
+
+		createdWorkload := &kueue.Workload{}
+		wlLookupKey := types.NamespacedName{Name: workloadjob.GetWorkloadNameForJob(job.Name, job.UID), Namespace: f.managerNs.Name}
+
+		ginkgo.By("setting workload reservation on the manager and worker1, AC becomes Ready", func() {
+			admission := utiltestingapi.MakeAdmission(kueue.ClusterQueueReference(f.managerCq.Name)).
+				PodSets(utiltestingapi.MakePodSetAssignment(kueue.DefaultPodSetName).Flavor(corev1.ResourceCPU, multikueueTestFlavor).Obj()).
+				Obj()
+			integration.SetQuotaReservation(managerTestCluster.ctx, managerTestCluster.client, wlLookupKey, admission)
+			gomega.Eventually(func(g gomega.Gomega) {
+				g.Expect(worker1TestCluster.client.Get(worker1TestCluster.ctx, wlLookupKey, createdWorkload)).To(gomega.Succeed())
+			}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
+			integration.SetQuotaReservation(worker1TestCluster.ctx, worker1TestCluster.client, wlLookupKey, admission)
+			behavioral.ExpectAdmissionCheckStateWithMessage(
+				managerTestCluster.ctx, managerTestCluster.client, wlLookupKey,
+				f.multiKueueAC.Name, kueue.CheckStateReady, `The workload was admitted on "worker1"`,
+			)
+		})
+
+		ginkgo.By("waiting for the Job on the manager to be unsuspended", func() {
+			gomega.Eventually(func(g gomega.Gomega) {
+				createdJob := batchv1.Job{}
+				g.Expect(managerTestCluster.client.Get(managerTestCluster.ctx, client.ObjectKeyFromObject(job), &createdJob)).To(gomega.Succeed())
+				g.Expect(createdJob.Spec.Suspend).To(gomega.Equal(new(false)))
+			}, behavioral.MediumTimeout, behavioral.Interval).Should(gomega.Succeed())
+		})
+
+		ginkgo.By("setting the worker Job startTime while the manager Job has none", func() {
+			startTime := metav1.NewTime(time.Now().Truncate(time.Second))
+			gomega.Eventually(func(g gomega.Gomega) {
+				createdJob := batchv1.Job{}
+				g.Expect(worker1TestCluster.client.Get(worker1TestCluster.ctx, client.ObjectKeyFromObject(job), &createdJob)).To(gomega.Succeed())
+				createdJob.Status.StartTime = &startTime
+				createdJob.Status.Active = 1
+				createdJob.Status.Ready = new(int32(1))
+				g.Expect(worker1TestCluster.client.Status().Update(worker1TestCluster.ctx, &createdJob)).To(gomega.Succeed())
+			}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
+
+			// A nil-to-set startTime on an unsuspended, managedBy Job must be
+			// accepted by the API server; the startTime must not be dropped.
+			gomega.Eventually(func(g gomega.Gomega) {
+				createdJob := batchv1.Job{}
+				g.Expect(managerTestCluster.client.Get(managerTestCluster.ctx, client.ObjectKeyFromObject(job), &createdJob)).To(gomega.Succeed())
+				g.Expect(ptr.Deref(createdJob.Status.StartTime, metav1.Time{})).To(gomega.Equal(startTime))
+			}, behavioral.MediumTimeout, behavioral.Interval).Should(gomega.Succeed())
+		})
+	})
+
+	ginkgo.It("Should keep the manager startTime and clamp a worker completionTime that precedes it (ManagedBy)", func() {
+		// Simulates skewed clocks: the manager already has a startTime an hour
+		// ahead of the worker's, and the worker finishes with a completionTime
+		// in between. The manager must keep its startTime (the API server
+		// rejects startTime changes on an unsuspended Job) and clamp the
+		// completionTime up to it (completionTime must not precede startTime).
+		managerStartTime := metav1.NewTime(time.Now().Truncate(time.Second).Add(time.Hour))
+
+		job := testingjob.MakeJob("job-earlier-completion", f.managerNs.Name).
+			ManagedBy(kueue.MultiKueueControllerName).
+			Queue(kueue.LocalQueueName(f.managerLq.Name)).
+			Obj()
+		behavioral.MustCreate(managerTestCluster.ctx, managerTestCluster.client, job)
+
+		createdWorkload := &kueue.Workload{}
+		wlLookupKey := types.NamespacedName{Name: workloadjob.GetWorkloadNameForJob(job.Name, job.UID), Namespace: f.managerNs.Name}
+
+		ginkgo.By("setting workload reservation on the manager and worker1, AC becomes Ready", func() {
+			admission := utiltestingapi.MakeAdmission(kueue.ClusterQueueReference(f.managerCq.Name)).
+				PodSets(utiltestingapi.MakePodSetAssignment(kueue.DefaultPodSetName).Flavor(corev1.ResourceCPU, multikueueTestFlavor).Obj()).
+				Obj()
+			integration.SetQuotaReservation(managerTestCluster.ctx, managerTestCluster.client, wlLookupKey, admission)
+			gomega.Eventually(func(g gomega.Gomega) {
+				g.Expect(worker1TestCluster.client.Get(worker1TestCluster.ctx, wlLookupKey, createdWorkload)).To(gomega.Succeed())
+			}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
+			integration.SetQuotaReservation(worker1TestCluster.ctx, worker1TestCluster.client, wlLookupKey, admission)
+			behavioral.ExpectAdmissionCheckStateWithMessage(
+				managerTestCluster.ctx, managerTestCluster.client, wlLookupKey,
+				f.multiKueueAC.Name, kueue.CheckStateReady, `The workload was admitted on "worker1"`,
+			)
+		})
+
+		ginkgo.By("waiting for the Job on the manager to be unsuspended", func() {
+			gomega.Eventually(func(g gomega.Gomega) {
+				createdJob := batchv1.Job{}
+				g.Expect(managerTestCluster.client.Get(managerTestCluster.ctx, client.ObjectKeyFromObject(job), &createdJob)).To(gomega.Succeed())
+				g.Expect(createdJob.Spec.Suspend).To(gomega.Equal(new(false)))
+			}, behavioral.MediumTimeout, behavioral.Interval).Should(gomega.Succeed())
+		})
+
+		ginkgo.By("setting the manager Job startTime on the unsuspended manager Job", func() {
+			gomega.Eventually(func(g gomega.Gomega) {
+				createdJob := batchv1.Job{}
+				g.Expect(managerTestCluster.client.Get(managerTestCluster.ctx, client.ObjectKeyFromObject(job), &createdJob)).To(gomega.Succeed())
+				createdJob.Status.StartTime = &managerStartTime
+				// Drop a leftover JobSuspended=True (patched by the adapter
+				// while the Job was suspended): it would make the next sync a
+				// resume, resetting the startTime instead of keeping it.
+				conditions := make([]batchv1.JobCondition, 0, len(createdJob.Status.Conditions))
+				for _, c := range createdJob.Status.Conditions {
+					if c.Type != batchv1.JobSuspended {
+						conditions = append(conditions, c)
+					}
+				}
+				createdJob.Status.Conditions = conditions
+				g.Expect(managerTestCluster.client.Status().Update(managerTestCluster.ctx, &createdJob)).To(gomega.Succeed())
+			}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
+		})
+
+		ginkgo.By("starting the worker Job an hour earlier", func() {
+			startTime := metav1.NewTime(managerStartTime.Add(-time.Hour))
+			gomega.Eventually(func(g gomega.Gomega) {
+				createdJob := batchv1.Job{}
+				g.Expect(worker1TestCluster.client.Get(worker1TestCluster.ctx, client.ObjectKeyFromObject(job), &createdJob)).To(gomega.Succeed())
+				createdJob.Status.StartTime = &startTime
+				createdJob.Status.Active = 1
+				createdJob.Status.Ready = new(int32(1))
+				g.Expect(worker1TestCluster.client.Status().Update(worker1TestCluster.ctx, &createdJob)).To(gomega.Succeed())
+			}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
+
+			gomega.Eventually(func(g gomega.Gomega) {
+				createdJob := batchv1.Job{}
+				g.Expect(managerTestCluster.client.Get(managerTestCluster.ctx, client.ObjectKeyFromObject(job), &createdJob)).To(gomega.Succeed())
+				g.Expect(ptr.Deref(createdJob.Status.StartTime, metav1.Time{})).To(gomega.Equal(managerStartTime))
+			}, behavioral.MediumTimeout, behavioral.Interval).Should(gomega.Succeed())
+		})
+
+		ginkgo.By("finishing the worker Job with a completionTime before the manager startTime", func() {
+			finishJobReason := "Job finished successfully"
+			completionTime := metav1.NewTime(managerStartTime.Add(-time.Minute))
+			now := metav1.Now()
+
+			gomega.Eventually(func(g gomega.Gomega) {
+				createdJob := batchv1.Job{}
+				g.Expect(worker1TestCluster.client.Get(worker1TestCluster.ctx, client.ObjectKeyFromObject(job), &createdJob)).To(gomega.Succeed())
+				createdJob.Status.Conditions = append(createdJob.Status.Conditions,
+					batchv1.JobCondition{
+						Type:               batchv1.JobSuccessCriteriaMet,
+						Status:             corev1.ConditionTrue,
+						LastProbeTime:      now,
+						LastTransitionTime: now,
+					},
+					batchv1.JobCondition{
+						Type:               batchv1.JobComplete,
+						Status:             corev1.ConditionTrue,
+						LastProbeTime:      now,
+						LastTransitionTime: now,
+						Message:            finishJobReason,
+					})
+				createdJob.Status.Active = 0
+				createdJob.Status.Ready = new(int32(0))
+				createdJob.Status.Succeeded = 1
+				createdJob.Status.CompletionTime = &completionTime
+				g.Expect(worker1TestCluster.client.Status().Update(worker1TestCluster.ctx, &createdJob)).To(gomega.Succeed())
+			}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
+
+			waitForWorkloadToFinishAndRemoteWorkloadToBeDeleted(wlLookupKey, finishJobReason)
+
+			// The terminal manager update must have been accepted by the API
+			// server: the startTime is unchanged and the completionTime is
+			// clamped up to the manager startTime.
+			localJob := &batchv1.Job{}
+			gomega.Expect(managerTestCluster.client.Get(managerTestCluster.ctx, client.ObjectKeyFromObject(job), localJob)).To(gomega.Succeed())
+			gomega.Expect(ptr.Deref(localJob.Status.StartTime, metav1.Time{})).To(gomega.Equal(managerStartTime))
+			gomega.Expect(ptr.Deref(localJob.Status.CompletionTime, metav1.Time{})).To(gomega.Equal(managerStartTime))
+			gomega.Expect(localJob.Status.Conditions).Should(gomega.ContainElement(gomega.WithTransform(func(condition batchv1.JobCondition) batchv1.JobCondition {
+				condition.LastProbeTime = now
+				condition.LastTransitionTime = now
+				return condition
+			}, gomega.Equal(batchv1.JobCondition{
+				Type:               batchv1.JobComplete,
+				Status:             corev1.ConditionTrue,
+				LastProbeTime:      now,
+				LastTransitionTime: now,
+				Message:            finishJobReason,
+			}))))
+		})
+	})
+
+	ginkgo.It("Should take the worker startTime when resuming an unsuspended manager Job with JobSuspended=True (ManagedBy)", func() {
+		// After a preemption/resume cycle the manager Job can be unsuspended
+		// while its status still carries the JobSuspended=True condition the
+		// MultiKueue adapter patched in while the Job was suspended. Resuming
+		// (the condition flipping True→False in the status update) lets the
+		// API server accept a startTime change, so the restarted worker's
+		// startTime must win over the manager's stale one.
+		//
+		// The test pins the resume write as the only way the worker's startTime
+		// can reach the manager: the stale startTime is seeded while the
+		// JobSuspended condition is cleared, so every sync until the fixture
+		// re-arms the condition is a non-resume sync that keeps the manager
+		// value (the nil fallback is unreachable), and the worker's startTime
+		// is already visible to the adapter when the resume fires — so the
+		// resume update itself carries it. Without the resume transition the
+		// manager keeps the stale startTime and the final assertion times out;
+		// without the explicit JobSuspended=False in the merged status the API
+		// server rejects the startTime change, with the same outcome.
+		baseTime := metav1.NewTime(time.Now().Truncate(time.Second))
+		staleStartTime := metav1.NewTime(baseTime.Add(time.Hour))
+
+		job := testingjob.MakeJob("job-resume-starttime", f.managerNs.Name).
+			ManagedBy(kueue.MultiKueueControllerName).
+			Queue(kueue.LocalQueueName(f.managerLq.Name)).
+			Obj()
+		behavioral.MustCreate(managerTestCluster.ctx, managerTestCluster.client, job)
+
+		createdWorkload := &kueue.Workload{}
+		wlLookupKey := types.NamespacedName{Name: workloadjob.GetWorkloadNameForJob(job.Name, job.UID), Namespace: f.managerNs.Name}
+
+		ginkgo.By("setting workload reservation on the manager and worker1, AC becomes Ready", func() {
+			admission := utiltestingapi.MakeAdmission(kueue.ClusterQueueReference(f.managerCq.Name)).
+				PodSets(utiltestingapi.MakePodSetAssignment(kueue.DefaultPodSetName).Flavor(corev1.ResourceCPU, multikueueTestFlavor).Obj()).
+				Obj()
+			integration.SetQuotaReservation(managerTestCluster.ctx, managerTestCluster.client, wlLookupKey, admission)
+			gomega.Eventually(func(g gomega.Gomega) {
+				g.Expect(worker1TestCluster.client.Get(worker1TestCluster.ctx, wlLookupKey, createdWorkload)).To(gomega.Succeed())
+			}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
+			integration.SetQuotaReservation(worker1TestCluster.ctx, worker1TestCluster.client, wlLookupKey, admission)
+			behavioral.ExpectAdmissionCheckStateWithMessage(
+				managerTestCluster.ctx, managerTestCluster.client, wlLookupKey,
+				f.multiKueueAC.Name, kueue.CheckStateReady, `The workload was admitted on "worker1"`,
+			)
+		})
+
+		ginkgo.By("waiting for the Job on the manager to be unsuspended", func() {
+			gomega.Eventually(func(g gomega.Gomega) {
+				createdJob := batchv1.Job{}
+				g.Expect(managerTestCluster.client.Get(managerTestCluster.ctx, client.ObjectKeyFromObject(job), &createdJob)).To(gomega.Succeed())
+				g.Expect(createdJob.Spec.Suspend).To(gomega.Equal(new(false)))
+			}, behavioral.MediumTimeout, behavioral.Interval).Should(gomega.Succeed())
+		})
+
+		ginkgo.By("leaving the manager Job with a stale startTime and no JobSuspended condition", func() {
+			gomega.Eventually(func(g gomega.Gomega) {
+				createdJob := batchv1.Job{}
+				g.Expect(managerTestCluster.client.Get(managerTestCluster.ctx, client.ObjectKeyFromObject(job), &createdJob)).To(gomega.Succeed())
+				createdJob.Status.StartTime = &staleStartTime
+				// Drop the leftover JobSuspended=True (patched by the adapter
+				// while the Job was suspended): with the condition cleared, no
+				// sync is treated as a resume before the fixture re-arms it, so
+				// every sync keeps the stale startTime until then.
+				conditions := make([]batchv1.JobCondition, 0, len(createdJob.Status.Conditions))
+				for _, c := range createdJob.Status.Conditions {
+					if c.Type != batchv1.JobSuspended {
+						conditions = append(conditions, c)
+					}
+				}
+				createdJob.Status.Conditions = conditions
+				g.Expect(managerTestCluster.client.Status().Update(managerTestCluster.ctx, &createdJob)).To(gomega.Succeed())
+			}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
+		})
+
+		ginkgo.By("starting the worker Job with its own startTime", func() {
+			workerStartTime := baseTime
+			gomega.Eventually(func(g gomega.Gomega) {
+				createdJob := batchv1.Job{}
+				g.Expect(worker1TestCluster.client.Get(worker1TestCluster.ctx, client.ObjectKeyFromObject(job), &createdJob)).To(gomega.Succeed())
+				createdJob.Status.StartTime = &workerStartTime
+				createdJob.Status.Active = 1
+				createdJob.Status.Ready = new(int32(1))
+				g.Expect(worker1TestCluster.client.Status().Update(worker1TestCluster.ctx, &createdJob)).To(gomega.Succeed())
+			}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
+		})
+
+		ginkgo.By("re-arming the resume: leaving JobSuspended=True on the manager", func() {
+			gomega.Eventually(func(g gomega.Gomega) {
+				createdJob := batchv1.Job{}
+				g.Expect(managerTestCluster.client.Get(managerTestCluster.ctx, client.ObjectKeyFromObject(job), &createdJob)).To(gomega.Succeed())
+				// The worker startTime is already visible to the adapter, so the
+				// resume write below carries it. Drop any existing JobSuspended
+				// entry first: the adapter reads the first entry, so a leftover
+				// [False, True] list would hide the resume transition.
+				conditions := make([]batchv1.JobCondition, 0, len(createdJob.Status.Conditions))
+				for _, c := range createdJob.Status.Conditions {
+					if c.Type != batchv1.JobSuspended {
+						conditions = append(conditions, c)
+					}
+				}
+				createdJob.Status.Conditions = append(conditions, batchv1.JobCondition{
+					Type:               batchv1.JobSuspended,
+					Status:             corev1.ConditionTrue,
+					Reason:             "MultiKueueAdapter",
+					Message:            "Set by MultiKueue adapter",
+					LastProbeTime:      baseTime,
+					LastTransitionTime: baseTime,
+				})
+				g.Expect(managerTestCluster.client.Status().Update(managerTestCluster.ctx, &createdJob)).To(gomega.Succeed())
+			}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
+		})
+
+		ginkgo.By("checking the manager Job takes the worker startTime as it resumes", func() {
+			// The JobSuspended=True→(explicit False) flip in the synced status
+			// makes the API server accept the stale→worker startTime change, and
+			// the sync that flips it already sees the worker's startTime, so the
+			// resume update itself carries it. A non-resume sync would keep the
+			// stale startTime seeded above; the nil fallback cannot produce the
+			// expected value because the manager startTime is non-nil from the
+			// seeding on.
+			gomega.Eventually(func(g gomega.Gomega) {
+				createdJob := batchv1.Job{}
+				g.Expect(managerTestCluster.client.Get(managerTestCluster.ctx, client.ObjectKeyFromObject(job), &createdJob)).To(gomega.Succeed())
+				g.Expect(ptr.Deref(createdJob.Status.StartTime, metav1.Time{})).To(gomega.Equal(baseTime))
+				g.Expect(createdJob.Status.Active).To(gomega.Equal(int32(1)))
+			}, behavioral.MediumTimeout, behavioral.Interval).Should(gomega.Succeed())
+
+			localJob := &batchv1.Job{}
+			gomega.Expect(managerTestCluster.client.Get(managerTestCluster.ctx, client.ObjectKeyFromObject(job), localJob)).To(gomega.Succeed())
+			gomega.Expect(localJob.Status.Conditions).Should(gomega.WithTransform(
+				func(conditions []batchv1.JobCondition) bool {
+					for _, c := range conditions {
+						if c.Type == batchv1.JobSuspended && c.Status == corev1.ConditionTrue {
+							return false
+						}
+					}
+					return true
+				},
+				gomega.BeTrue(),
+			))
+		})
+	})
+
 	ginkgo.It("Should run a job created while its LocalQueue is held on a worker after the LocalQueue is resumed", func() {
 		ctx, c := managerTestCluster.ctx, managerTestCluster.client
 		heldLq := utiltestingapi.MakeLocalQueue("held-lq", f.managerNs.Name).

@@ -20,6 +20,7 @@ import (
 	"context"
 	"errors"
 	"testing"
+	"time"
 
 	"github.com/google/go-cmp/cmp"
 	"github.com/google/go-cmp/cmp/cmpopts"
@@ -379,6 +380,10 @@ func Test_multiKueueAdapter_SyncJob(t *testing.T) {
 	newJob := func() *utiltestingjob.JobWrapper {
 		return utiltestingjob.MakeJob("test", TestNamespace).ResourceVersion("1")
 	}
+	startTime1 := time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)
+	startTime2 := time.Date(2026, 12, 1, 11, 0, 0, 0, time.UTC)
+	completionTime1 := time.Date(2026, 12, 1, 10, 30, 0, 0, time.UTC)
+	completionTime2 := time.Date(2026, 12, 1, 11, 30, 0, 0, time.UTC)
 	runningJobCondition := batchv1.JobCondition{
 		Type:   batchv1.JobSuccessCriteriaMet,
 		Status: corev1.ConditionFalse,
@@ -809,6 +814,320 @@ func Test_multiKueueAdapter_SyncJob(t *testing.T) {
 						Type:   batchv1.JobComplete,
 						Status: corev1.ConditionTrue,
 					}).
+					Obj(),
+			},
+		},
+		// Regression tests for #20446: after a quick worker-side preempt +
+		// re-admit, the worker Job has a new (or cleared) status.startTime.
+		// The API server rejects any startTime change on an unsuspended Job
+		// (RejectStartTimeUpdateForUnsuspendedJob), so without keeping the
+		// local startTime every status sync fails and the manager Job stays
+		// active and holds quota.
+		"RedispatchWithChangedStartTime_LocalUnsuspended": {
+			args: args{
+				// Local (manager) Job is unsuspended with the old startTime.
+				localClient: fake.NewClientBuilder().WithScheme(schema).WithObjects(newJob().
+					Suspend(false).
+					StartTime(startTime1).
+					Active(1).
+					Obj()).Build(),
+				// Remote (worker) Job was re-admitted: new startTime.
+				remoteClient: fake.NewClientBuilder().WithScheme(schema).WithObjects(newJob().
+					Suspend(false).
+					StartTime(startTime2).
+					Active(1).
+					Obj()).Build(),
+				key: client.ObjectKeyFromObject(newJob().Obj()),
+			},
+			want: want{
+				// The manager keeps its own startTime; the rest of the status is synced.
+				localJob: newJob().
+					Suspend(false).
+					StartTime(startTime1).
+					Active(1).
+					Obj(),
+			},
+		},
+		"WorkerEvicted_RemoteSuspended_LocalUnsuspendedKeepsStartTime": {
+			args: args{
+				// Local (manager) Job is unsuspended with a startTime.
+				localClient: fake.NewClientBuilder().WithScheme(schema).WithObjects(newJob().
+					Suspend(false).
+					StartTime(startTime1).
+					Active(1).
+					Obj()).Build(),
+				// Remote (worker) Job was just evicted: suspended, startTime cleared.
+				remoteClient: fake.NewClientBuilder().WithScheme(schema).WithObjects(newJob().
+					Obj()).Build(),
+				key: client.ObjectKeyFromObject(newJob().Obj()),
+			},
+			want: want{
+				// Removing the startTime would be rejected for an unsuspended Job;
+				// the manager keeps it while the rest of the status is synced.
+				localJob: newJob().
+					Suspend(false).
+					StartTime(startTime1).
+					Obj(),
+			},
+		},
+		"WorkerFinishedWithNewStartTime_LocalUnsuspended": {
+			args: args{
+				// Local (manager) Job is unsuspended with the old startTime.
+				localClient: fake.NewClientBuilder().WithScheme(schema).WithObjects(newJob().
+					Suspend(false).
+					StartTime(startTime1).
+					Active(1).
+					Obj()).Build(),
+				// Remote (worker) Job finished after the re-admission, with a
+				// K8s-valid terminal status: SuccessCriteriaMet=True and a
+				// completionTime after both start times.
+				remoteClient: fake.NewClientBuilder().WithScheme(schema).WithObjects(newJob().
+					Suspend(false).
+					StartTime(startTime2).
+					CompletionTime(completionTime2).
+					Condition(batchv1.JobCondition{
+						Type:   batchv1.JobSuccessCriteriaMet,
+						Status: corev1.ConditionTrue,
+					}).
+					Condition(batchv1.JobCondition{
+						Type:   batchv1.JobComplete,
+						Status: corev1.ConditionTrue,
+					}).
+					Obj()).Build(),
+				key: client.ObjectKeyFromObject(newJob().Obj()),
+			},
+			want: want{
+				// The final sync must also succeed: Complete condition synced,
+				// local startTime kept, and the completionTime (after the kept
+				// startTime) is preserved rather than clamped.
+				localJob: newJob().
+					Suspend(false).
+					StartTime(startTime1).
+					CompletionTime(completionTime2).
+					Condition(batchv1.JobCondition{
+						Type:   batchv1.JobSuccessCriteriaMet,
+						Status: corev1.ConditionTrue,
+					}).
+					Condition(batchv1.JobCondition{
+						Type:   batchv1.JobComplete,
+						Status: corev1.ConditionTrue,
+					}).
+					Obj(),
+			},
+		},
+		"WorkerResumedWithNewStartTime_LocalJobSuspendedCondition": {
+			args: args{
+				// Local (manager) Job was suspended and re-admitted: the spec
+				// is unsuspended again, but the JobSuspended=True condition
+				// patched by the adapter during suspension is still in the
+				// status, so this status update flips it True→False (a resume)
+				// and the API server allows the startTime to change.
+				localClient: fake.NewClientBuilder().WithScheme(schema).WithObjects(newJob().
+					Suspend(false).
+					StartTime(startTime1).
+					Condition(batchv1.JobCondition{
+						Type:   batchv1.JobSuspended,
+						Status: corev1.ConditionTrue,
+						Reason: "MultiKueueAdapter",
+					}).
+					Obj()).Build(),
+				// Remote (worker) Job restarted after the resume and finished
+				// with its own new startTime.
+				remoteClient: fake.NewClientBuilder().WithScheme(schema).WithObjects(newJob().
+					Suspend(false).
+					StartTime(startTime2).
+					CompletionTime(completionTime2).
+					Condition(batchv1.JobCondition{
+						Type:   batchv1.JobSuccessCriteriaMet,
+						Status: corev1.ConditionTrue,
+					}).
+					Condition(batchv1.JobCondition{
+						Type:   batchv1.JobComplete,
+						Status: corev1.ConditionTrue,
+					}).
+					Obj()).Build(),
+				key: client.ObjectKeyFromObject(newJob().Obj()),
+			},
+			want: want{
+				// isJobResuming only recognizes the flip when the new status
+				// carries an explicit JobSuspended=False, so the sync adds it
+				// alongside the worker's new startTime and completionTime.
+				localJob: newJob().
+					Suspend(false).
+					StartTime(startTime2).
+					CompletionTime(completionTime2).
+					Condition(batchv1.JobCondition{
+						Type:   batchv1.JobSuccessCriteriaMet,
+						Status: corev1.ConditionTrue,
+					}).
+					Condition(batchv1.JobCondition{
+						Type:   batchv1.JobComplete,
+						Status: corev1.ConditionTrue,
+					}).
+					Condition(batchv1.JobCondition{
+						Type:    batchv1.JobSuspended,
+						Status:  corev1.ConditionFalse,
+						Reason:  "MultiKueueAdapter",
+						Message: "Set by MultiKueue adapter",
+					}).
+					Obj(),
+			},
+		},
+		"StaleJobSuspendedCondition_WorkerStillSuspended_KeepsStartTime": {
+			args: args{
+				// Local (manager) Job was suspended and is unsuspended again,
+				// but the adapter's stale JobSuspended=True is still in its
+				// status.
+				localClient: fake.NewClientBuilder().WithScheme(schema).WithObjects(newJob().
+					Suspend(false).
+					StartTime(startTime1).
+					Condition(batchv1.JobCondition{
+						Type:   batchv1.JobSuspended,
+						Status: corev1.ConditionTrue,
+						Reason: "MultiKueueAdapter",
+					}).
+					Obj()).Build(),
+				// Remote (worker) Job is still suspended by spec and has no
+				// JobSuspended condition in its status yet. The missing
+				// condition must not be treated as a resume.
+				remoteClient: fake.NewClientBuilder().WithScheme(schema).WithObjects(newJob().
+					Suspend(true).
+					Obj()).Build(),
+				key: client.ObjectKeyFromObject(newJob().Obj()),
+			},
+			want: want{
+				// The manager keeps its startTime, and the adapter keeps
+				// JobSuspended=True so a later real resume is still detected.
+				localJob: newJob().
+					Suspend(false).
+					StartTime(startTime1).
+					Condition(batchv1.JobCondition{
+						Type:   batchv1.JobSuspended,
+						Status: corev1.ConditionTrue,
+						Reason: "MultiKueueAdapter",
+					}).
+					Obj(),
+			},
+		},
+		"ManagerStartTimeNil_WorkerFinishedWithStartTime": {
+			args: args{
+				// The manager Job is unsuspended but has no startTime: Kueue
+				// does not set it, so the first sync must take the worker's.
+				localClient: fake.NewClientBuilder().WithScheme(schema).WithObjects(newJob().
+					Suspend(false).
+					Obj()).Build(),
+				// Remote (worker) Job finished with a startTime.
+				remoteClient: fake.NewClientBuilder().WithScheme(schema).WithObjects(newJob().
+					Suspend(false).
+					StartTime(startTime1).
+					CompletionTime(completionTime1).
+					Condition(batchv1.JobCondition{
+						Type:   batchv1.JobComplete,
+						Status: corev1.ConditionTrue,
+					}).
+					Obj()).Build(),
+				key: client.ObjectKeyFromObject(newJob().Obj()),
+			},
+			want: want{
+				// A nil-to-set transition is allowed, and a finished Job needs
+				// a startTime (RejectFinishedJobWithoutStartTime).
+				localJob: newJob().
+					Suspend(false).
+					StartTime(startTime1).
+					CompletionTime(completionTime1).
+					Condition(batchv1.JobCondition{
+						Type:   batchv1.JobComplete,
+						Status: corev1.ConditionTrue,
+					}).
+					Obj(),
+			},
+		},
+		"WorkerCompletionTimeBeforeLocalStartTime": {
+			args: args{
+				// The manager remembers a startTime later than the worker's run.
+				localClient: fake.NewClientBuilder().WithScheme(schema).WithObjects(newJob().
+					Suspend(false).
+					StartTime(startTime2).
+					Active(1).
+					Obj()).Build(),
+				// The worker finished before the manager's startTime (clocks
+				// differ across clusters).
+				remoteClient: fake.NewClientBuilder().WithScheme(schema).WithObjects(newJob().
+					Suspend(false).
+					StartTime(startTime1).
+					CompletionTime(completionTime1).
+					Condition(batchv1.JobCondition{
+						Type:   batchv1.JobComplete,
+						Status: corev1.ConditionTrue,
+					}).
+					Obj()).Build(),
+				key: client.ObjectKeyFromObject(newJob().Obj()),
+			},
+			want: want{
+				// The manager startTime cannot change on an unsuspended Job, so
+				// it is kept and the earlier completionTime is clamped up to it
+				// (completionTime must not precede startTime).
+				localJob: newJob().
+					Suspend(false).
+					StartTime(startTime2).
+					CompletionTime(startTime2).
+					Condition(batchv1.JobCondition{
+						Type:   batchv1.JobComplete,
+						Status: corev1.ConditionTrue,
+					}).
+					Obj(),
+			},
+		},
+		"WorkerCompletionTimeEqualsLocalStartTime": {
+			args: args{
+				localClient: fake.NewClientBuilder().WithScheme(schema).WithObjects(newJob().
+					Suspend(false).
+					StartTime(startTime1).
+					Obj()).Build(),
+				// The worker completionTime equals the manager startTime: the
+				// boundary is legal, so nothing is clamped.
+				remoteClient: fake.NewClientBuilder().WithScheme(schema).WithObjects(newJob().
+					Suspend(false).
+					StartTime(startTime1).
+					CompletionTime(startTime1).
+					Condition(batchv1.JobCondition{
+						Type:   batchv1.JobComplete,
+						Status: corev1.ConditionTrue,
+					}).
+					Obj()).Build(),
+				key: client.ObjectKeyFromObject(newJob().Obj()),
+			},
+			want: want{
+				localJob: newJob().
+					Suspend(false).
+					StartTime(startTime1).
+					CompletionTime(startTime1).
+					Condition(batchv1.JobCondition{
+						Type:   batchv1.JobComplete,
+						Status: corev1.ConditionTrue,
+					}).
+					Obj(),
+			},
+		},
+		"LocalRunning_WorkerReportsSameStartTime_StatusSyncs": {
+			args: args{
+				localClient: fake.NewClientBuilder().WithScheme(schema).WithObjects(newJob().
+					Suspend(false).
+					StartTime(startTime1).
+					Obj()).Build(),
+				remoteClient: fake.NewClientBuilder().WithScheme(schema).WithObjects(newJob().
+					Suspend(false).
+					StartTime(startTime1).
+					Active(1).
+					Obj()).Build(),
+				key: client.ObjectKeyFromObject(newJob().Obj()),
+			},
+			want: want{
+				// No mismatch: the sync behaves as before and picks up active=1.
+				localJob: newJob().
+					Suspend(false).
+					StartTime(startTime1).
+					Active(1).
 					Obj(),
 			},
 		},
