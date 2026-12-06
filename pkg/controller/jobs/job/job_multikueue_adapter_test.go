@@ -383,6 +383,7 @@ func Test_multiKueueAdapter_SyncJob(t *testing.T) {
 	startTime1 := time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)
 	startTime2 := time.Date(2026, 12, 1, 11, 0, 0, 0, time.UTC)
 	completionTime1 := time.Date(2026, 12, 1, 10, 30, 0, 0, time.UTC)
+	completionTime2 := time.Date(2026, 12, 1, 11, 30, 0, 0, time.UTC)
 	runningJobCondition := batchv1.JobCondition{
 		Type:   batchv1.JobSuccessCriteriaMet,
 		Status: corev1.ConditionFalse,
@@ -877,10 +878,17 @@ func Test_multiKueueAdapter_SyncJob(t *testing.T) {
 					StartTime(startTime1).
 					Active(1).
 					Obj()).Build(),
-				// Remote (worker) Job finished after the re-admission.
+				// Remote (worker) Job finished after the re-admission, with a
+				// K8s-valid terminal status: SuccessCriteriaMet=True and a
+				// completionTime after both start times.
 				remoteClient: fake.NewClientBuilder().WithScheme(schema).WithObjects(newJob().
 					Suspend(false).
 					StartTime(startTime2).
+					CompletionTime(completionTime2).
+					Condition(batchv1.JobCondition{
+						Type:   batchv1.JobSuccessCriteriaMet,
+						Status: corev1.ConditionTrue,
+					}).
 					Condition(batchv1.JobCondition{
 						Type:   batchv1.JobComplete,
 						Status: corev1.ConditionTrue,
@@ -890,10 +898,68 @@ func Test_multiKueueAdapter_SyncJob(t *testing.T) {
 			},
 			want: want{
 				// The final sync must also succeed: Complete condition synced,
-				// local startTime kept.
+				// local startTime kept, and the completionTime (after the kept
+				// startTime) is preserved rather than clamped.
 				localJob: newJob().
 					Suspend(false).
 					StartTime(startTime1).
+					CompletionTime(completionTime2).
+					Condition(batchv1.JobCondition{
+						Type:   batchv1.JobSuccessCriteriaMet,
+						Status: corev1.ConditionTrue,
+					}).
+					Condition(batchv1.JobCondition{
+						Type:   batchv1.JobComplete,
+						Status: corev1.ConditionTrue,
+					}).
+					Obj(),
+			},
+		},
+		"WorkerResumedWithNewStartTime_LocalJobSuspendedCondition": {
+			args: args{
+				// Local (manager) Job was suspended and re-admitted: the spec
+				// is unsuspended again, but the JobSuspended=True condition
+				// patched by the adapter during suspension is still in the
+				// status, so this status update flips it True→False (a resume)
+				// and the API server allows the startTime to change.
+				localClient: fake.NewClientBuilder().WithScheme(schema).WithObjects(newJob().
+					Suspend(false).
+					StartTime(startTime1).
+					Condition(batchv1.JobCondition{
+						Type:   batchv1.JobSuspended,
+						Status: corev1.ConditionTrue,
+						Reason: "MultiKueueAdapter",
+					}).
+					Obj()).Build(),
+				// Remote (worker) Job restarted after the resume and finished
+				// with its own new startTime.
+				remoteClient: fake.NewClientBuilder().WithScheme(schema).WithObjects(newJob().
+					Suspend(false).
+					StartTime(startTime2).
+					CompletionTime(completionTime2).
+					Condition(batchv1.JobCondition{
+						Type:   batchv1.JobSuccessCriteriaMet,
+						Status: corev1.ConditionTrue,
+					}).
+					Condition(batchv1.JobCondition{
+						Type:   batchv1.JobComplete,
+						Status: corev1.ConditionTrue,
+					}).
+					Obj()).Build(),
+				key: client.ObjectKeyFromObject(newJob().Obj()),
+			},
+			want: want{
+				// isJobResuming allows the startTime change on resume, so the
+				// worker's new startTime wins over the manager's stale one and
+				// the completionTime is preserved.
+				localJob: newJob().
+					Suspend(false).
+					StartTime(startTime2).
+					CompletionTime(completionTime2).
+					Condition(batchv1.JobCondition{
+						Type:   batchv1.JobSuccessCriteriaMet,
+						Status: corev1.ConditionTrue,
+					}).
 					Condition(batchv1.JobCondition{
 						Type:   batchv1.JobComplete,
 						Status: corev1.ConditionTrue,
