@@ -116,7 +116,7 @@ func BenchmarkCacheCandidateIteratorDrain(b *testing.B) {
 				new  func(*testing.B, int, int) CandidateIterator
 			}{
 				{name: "linear", new: newBenchmarkLinearCacheCandidateIterator},
-				{name: "hybrid", new: newBenchmarkHybridCacheCandidateIterator},
+				{name: "heap", new: newBenchmarkHeapCacheCandidateIterator},
 			} {
 				b.Run(implementation.name, func(b *testing.B) {
 					it := implementation.new(b, tc.clusterQueues, tc.candidatesPerCQ)
@@ -138,7 +138,7 @@ func BenchmarkCacheCandidateIteratorDrain(b *testing.B) {
 	}
 }
 
-func newBenchmarkHybridCacheCandidateIterator(b *testing.B, clusterQueues, candidatesPerCQ int) CandidateIterator {
+func newBenchmarkHeapCacheCandidateIterator(b *testing.B, clusterQueues, candidatesPerCQ int) CandidateIterator {
 	return benchmarkCacheCandidateIterator(b, clusterQueues, candidatesPerCQ)
 }
 
@@ -251,6 +251,7 @@ func TestCacheIterator(t *testing.T) {
 		// first pass
 		borrow           bool
 		removeAfterFirst *workload.Info
+		resetAfterFirst  bool
 		wantFirst        string
 		want             []string // nil means expect no results
 		// optional Reset + second pass
@@ -276,6 +277,21 @@ func TestCacheIterator(t *testing.T) {
 			resetBorrow:    false,
 			wantAfterReset: []string{"a", "b", "c", "d", "e", "f", "g", "h"},
 		},
+		"reset restores the full order while the heap still has candidates": {
+			ctx: ctxWithin,
+			segments: func() [numSegments][]*bucket {
+				var s [numSegments][]*bucket
+				s[0] = []*bucket{
+					segmentBucket([]*workload.Info{a, c}, false),
+					segmentBucket([]*workload.Info{b, d}, false),
+				}
+				return s
+			}(),
+			resetAfterFirst: true,
+			wantFirst:       "a",
+			doReset:         true,
+			wantAfterReset:  []string{"a", "b", "c", "d"},
+		},
 		"heap reinserts a bucket after a snapshot change while preserving tie order": {
 			// a0 is returned first. Removing a1 then exposes b1, which ties
 			// with b0 and must yield to bucket 0's stable ordering.
@@ -295,6 +311,21 @@ func TestCacheIterator(t *testing.T) {
 			removeAfterFirst: a1,
 			wantFirst:        "a0",
 			want:             []string{"b0", "b1", "c0"},
+		},
+		"heap skips a bucket removed from the snapshot between calls": {
+			ctx: ctxWithin,
+			segments: func() [numSegments][]*bucket {
+				var s [numSegments][]*bucket
+				s[0] = []*bucket{
+					segmentBucket([]*workload.Info{a}, false),
+					segmentBucket([]*workload.Info{b}, false),
+					segmentBucket([]*workload.Info{c}, false),
+				}
+				return s
+			}(),
+			removeAfterFirst: b,
+			wantFirst:        "a",
+			want:             []string{"c"},
 		},
 		"earlier segment always precedes a later segment regardless of element order": {
 			// "z" sits in segment 2, "a" in segment 3: segment index must win over cmp.
@@ -381,7 +412,7 @@ func TestCacheIterator(t *testing.T) {
 				cmp:                    cmp,
 				hierarchicalReclaimCtx: tc.ctx,
 			}}
-			if tc.removeAfterFirst != nil {
+			if tc.removeAfterFirst != nil || tc.resetAfterFirst {
 				for _, iterator := range []CandidateIterator{it, linear} {
 					wl, _ := iterator.Next(tc.borrow)
 					got := "<nil>"
@@ -392,17 +423,21 @@ func TestCacheIterator(t *testing.T) {
 						t.Fatalf("first candidate = %q, want %q", got, tc.wantFirst)
 					}
 				}
-				for _, segment := range tc.segments {
-					for _, bkt := range segment {
-						delete(bkt.cq.Workloads, workload.Key(tc.removeAfterFirst.Obj))
+				if tc.removeAfterFirst != nil {
+					for _, segment := range tc.segments {
+						for _, bkt := range segment {
+							delete(bkt.cq.Workloads, workload.Key(tc.removeAfterFirst.Obj))
+						}
 					}
 				}
 			}
-			if got := drainIter(it, tc.borrow); !slices.Equal(got, tc.want) {
-				t.Errorf("first pass = %v, want %v", got, tc.want)
-			}
-			if got := drainIter(linear, tc.borrow); !slices.Equal(got, tc.want) {
-				t.Errorf("linear first pass = %v, want %v", got, tc.want)
+			if !tc.resetAfterFirst {
+				if got := drainIter(it, tc.borrow); !slices.Equal(got, tc.want) {
+					t.Errorf("first pass = %v, want %v", got, tc.want)
+				}
+				if got := drainIter(linear, tc.borrow); !slices.Equal(got, tc.want) {
+					t.Errorf("linear first pass = %v, want %v", got, tc.want)
+				}
 			}
 			if tc.doReset {
 				it.Reset()
