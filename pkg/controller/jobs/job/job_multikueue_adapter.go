@@ -150,17 +150,32 @@ func determineStatusUpdate(ctx context.Context, log logr.Logger, localJob, remot
 		// See https://github.com/kubernetes-sigs/kueue/issues/20446
 		if isJobStatusConditionTrue(localJob.Status.Conditions, batchv1.JobSuspended) &&
 			!isJobStatusConditionTrue(status.Conditions, batchv1.JobSuspended) {
-			if !isJobStatusConditionFalse(status.Conditions, batchv1.JobSuspended) {
-				status.Conditions = setJobStatusCondition(status.Conditions, batchv1.JobCondition{
-					Type:               batchv1.JobSuspended,
-					Status:             corev1.ConditionFalse,
-					Reason:             "MultiKueueAdapter",
-					Message:            "Set by MultiKueue adapter",
-					LastProbeTime:      metav1.Now(),
-					LastTransitionTime: metav1.Now(),
-				})
+			if ptr.Deref(remoteJob.Spec.Suspend, false) {
+				// The worker Job is still suspended by spec, so this sync is
+				// not a resume. Keep the manager's startTime, and keep the
+				// adapter's JobSuspended=True condition: the merge above took
+				// the worker's status, which has no JobSuspended condition
+				// yet, and dropping it here would stop a later, real resume
+				// from being recognized as a True→False flip.
+				for _, c := range localJob.Status.Conditions {
+					if c.Type == batchv1.JobSuspended {
+						status.Conditions = setJobStatusCondition(status.Conditions, c)
+						break
+					}
+				}
+			} else {
+				if !isJobStatusConditionFalse(status.Conditions, batchv1.JobSuspended) {
+					status.Conditions = setJobStatusCondition(status.Conditions, batchv1.JobCondition{
+						Type:               batchv1.JobSuspended,
+						Status:             corev1.ConditionFalse,
+						Reason:             "MultiKueueAdapter",
+						Message:            "Set by MultiKueue adapter",
+						LastProbeTime:      metav1.Now(),
+						LastTransitionTime: metav1.Now(),
+					})
+				}
+				return status, false
 			}
-			return status, false
 		}
 		if localStartTime := localJob.Status.StartTime; localStartTime != nil {
 			status.StartTime = localStartTime

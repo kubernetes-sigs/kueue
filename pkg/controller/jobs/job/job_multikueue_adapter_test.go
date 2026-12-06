@@ -972,6 +972,42 @@ func Test_multiKueueAdapter_SyncJob(t *testing.T) {
 					Obj(),
 			},
 		},
+		"StaleJobSuspendedCondition_WorkerStillSuspended_KeepsStartTime": {
+			args: args{
+				// Local (manager) Job was suspended and is unsuspended again,
+				// but the adapter's stale JobSuspended=True is still in its
+				// status.
+				localClient: fake.NewClientBuilder().WithScheme(schema).WithObjects(newJob().
+					Suspend(false).
+					StartTime(startTime1).
+					Condition(batchv1.JobCondition{
+						Type:   batchv1.JobSuspended,
+						Status: corev1.ConditionTrue,
+						Reason: "MultiKueueAdapter",
+					}).
+					Obj()).Build(),
+				// Remote (worker) Job is still suspended by spec and has no
+				// JobSuspended condition in its status yet. The missing
+				// condition must not be treated as a resume.
+				remoteClient: fake.NewClientBuilder().WithScheme(schema).WithObjects(newJob().
+					Suspend(true).
+					Obj()).Build(),
+				key: client.ObjectKeyFromObject(newJob().Obj()),
+			},
+			want: want{
+				// The manager keeps its startTime, and the adapter keeps
+				// JobSuspended=True so a later real resume is still detected.
+				localJob: newJob().
+					Suspend(false).
+					StartTime(startTime1).
+					Condition(batchv1.JobCondition{
+						Type:   batchv1.JobSuspended,
+						Status: corev1.ConditionTrue,
+						Reason: "MultiKueueAdapter",
+					}).
+					Obj(),
+			},
+		},
 		"ManagerStartTimeNil_WorkerFinishedWithStartTime": {
 			args: args{
 				// The manager Job is unsuspended but has no startTime: Kueue
