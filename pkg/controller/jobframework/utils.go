@@ -37,12 +37,9 @@ import (
 	"sigs.k8s.io/kueue/pkg/constants"
 	controllerconstants "sigs.k8s.io/kueue/pkg/controller/constants"
 	"sigs.k8s.io/kueue/pkg/features"
-	"sigs.k8s.io/kueue/pkg/metrics"
 	"sigs.k8s.io/kueue/pkg/util/admissioncheck"
 	"sigs.k8s.io/kueue/pkg/util/maps"
 	"sigs.k8s.io/kueue/pkg/util/orderedgroups"
-	utilqueue "sigs.k8s.io/kueue/pkg/util/queue"
-	"sigs.k8s.io/kueue/pkg/util/roletracker"
 	"sigs.k8s.io/kueue/pkg/util/waitforpodsready"
 )
 
@@ -94,22 +91,6 @@ func sanitizeContainer(container *corev1.Container) {
 	for _, envVars := range envVarGroups.InOrder {
 		container.Env = append(container.Env, envVars[len(envVars)-1])
 	}
-}
-
-// RecordWorkloadCreationLatency records the latency between job creation and workload creation.
-func RecordWorkloadCreationLatency(ctx context.Context, job client.Object, jobKind string, wl *kueue.Workload, customLabels *metrics.CustomLabels, tracker *roletracker.RoleTracker) {
-	if !features.Enabled(features.MetricForWorkloadCreationLatency) {
-		return
-	}
-	if job.GetGeneration() > 1 {
-		ctrl.LoggerFrom(ctx).V(4).Info("Skip recording the workload creation metrics as the owner generation is already greater than 1", "generation", job.GetGeneration())
-		return
-	}
-	jobCreationTime := job.GetCreationTimestamp().Time
-	wlCreationTime := wl.CreationTimestamp.Time
-	latency := wlCreationTime.Sub(jobCreationTime)
-	customLabelValues := customLabels.LQGet(utilqueue.KeyFromWorkload(wl))
-	metrics.RecordWorkloadCreationLatency(jobKind, latency, customLabelValues, tracker)
 }
 
 type workloadShouldBeSuspendedOptions struct {
