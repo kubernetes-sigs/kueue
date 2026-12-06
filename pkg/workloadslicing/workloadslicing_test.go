@@ -978,6 +978,9 @@ func TestEnsureWorkloadSlices(t *testing.T) {
 		OwnerReference(testJobGVK, testJobObject.Name, "")
 
 	errTest := errors.New("test error")
+	// admissionWithoutCount has no assignment count, as for a workload admitted before the field was added.
+	admissionWithoutCount := utiltestingapi.MakeAdmission("default").PodSets(utiltestingapi.MakePodSetAssignment(kueue.DefaultPodSetName).Assignment(corev1.ResourceCPU, "default", "3").Obj()).Obj()
+	admissionWithoutCount.PodSetAssignments[0].Count = nil
 
 	tests := map[string]struct {
 		args args
@@ -1051,6 +1054,33 @@ func TestEnsureWorkloadSlices(t *testing.T) {
 					PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 1).Request(corev1.ResourceCPU, "1").Obj()).
 					Obj(),
 				compatible: true,
+			},
+		},
+		// The assignment has no count, as for a workload admitted before the field was added, so the PodSet count applies.
+		"OneWorkloadSlice_AdmittedWithoutAssignmentCount_CurrentWorkload": {
+			args: args{
+				clnt: testWorkloadClientBuilder().WithObjects(
+					utiltestingapi.MakeWorkload(testJobObject.Name, testJobObject.Namespace).
+						OwnerReference(testJobGVK, testJobObject.Name, string(testJobObject.UID)).
+						ResourceVersion("1").
+						PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 3).Request(corev1.ResourceCPU, "1").Obj()).
+						ReserveQuotaAt(admissionWithoutCount.DeepCopy(), now).
+						AdmittedAt(true, now).
+						Obj()).
+					Build(),
+				jobPodSets:   []kueue.PodSet{*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 3).Request(corev1.ResourceCPU, "1").Obj()},
+				jobObject:    testJobObject,
+				jobObjectGVK: testJobGVK,
+			},
+			want: want{
+				compatible: true,
+				workload: utiltestingapi.MakeWorkload(testJobObject.Name, testJobObject.Namespace).
+					OwnerReference(testJobGVK, testJobObject.Name, string(testJobObject.UID)).
+					ResourceVersion("1").
+					PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 3).Request(corev1.ResourceCPU, "1").Obj()).
+					ReserveQuotaAt(admissionWithoutCount.DeepCopy(), now).
+					AdmittedAt(true, now).
+					Obj(),
 			},
 		},
 		"OneWorkloadSlice_ReservedQuota_ScaleUp": {
