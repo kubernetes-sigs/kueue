@@ -18,7 +18,6 @@ package list
 
 import (
 	"context"
-	"errors"
 	"fmt"
 
 	"github.com/spf13/cobra"
@@ -34,16 +33,21 @@ import (
 	"sigs.k8s.io/kueue/client-go/clientset/versioned/scheme"
 	kueuev1beta2 "sigs.k8s.io/kueue/client-go/clientset/versioned/typed/kueue/v1beta2"
 	"sigs.k8s.io/kueue/cmd/kueuectl/app/clientgetter"
+	"sigs.k8s.io/kueue/cmd/kueuectl/app/completion"
+	"sigs.k8s.io/kueue/cmd/kueuectl/app/listlimit"
 )
 
 var (
 	cqLong = listLongDesc(`
 		Lists all ClusterQueues, potentially limiting output to those
-		that are active/inactive and matching the label selector.
+		that are active/inactive, belong to a cohort, and matching the label selector.
 	`)
 	cqExample = templates.Examples(`
 		# List ClusterQueue
-  		kueuectl list clusterqueue
+		kueuectl list clusterqueue
+
+		# List ClusterQueue with cohort
+		kueuectl list clusterqueue --cohort my-cohort
 	`)
 )
 
@@ -55,6 +59,7 @@ type ClusterQueueOptions struct {
 	Limit         int64
 	LabelSelector string
 	FieldSelector string
+	CohortFilter  string
 
 	// Kueuectl flags
 	// Active is an optional flag to filter true/false (active/inactive) cluster queues
@@ -78,15 +83,16 @@ func NewClusterQueueCmd(clientGetter clientgetter.ClientGetter, streams generici
 	o := NewClusterQueueOptions(streams, clock)
 
 	cmd := &cobra.Command{
-		Use:                   "clusterqueue [--selector key1=value1] [--field-selector key1=value1] [--active=true|false]",
+		Use:                   "clusterqueue [--cohort COHORT_NAME] [--selector key1=value1] [--field-selector key1=value1] [--active=true|false]",
 		DisableFlagsInUseLine: true,
 		Aliases:               []string{"cq"},
 		Short:                 "List ClusterQueues",
 		Long:                  cqLong,
 		Example:               cqExample,
-		RunE: func(cmd *cobra.Command, args []string) error {
+		Args:                  cobra.NoArgs,
+		RunE: func(cmd *cobra.Command, _ []string) error {
 			cmd.SilenceUsage = true
-			err := o.Complete(clientGetter, cmd, args)
+			err := o.Complete(clientGetter)
 			if err != nil {
 				return err
 			}
@@ -102,16 +108,19 @@ func NewClusterQueueCmd(clientGetter clientgetter.ClientGetter, streams generici
 
 	addFieldSelectorFlagVar(cmd, &o.FieldSelector)
 	addLabelSelectorFlagVar(cmd, &o.LabelSelector)
+	addCohortFilterFlagVar(cmd, &o.CohortFilter)
 	addActiveFilterFlagVar(cmd, &o.Active)
+
+	cobra.CheckErr(cmd.RegisterFlagCompletionFunc("cohort", completion.CohortNameFunc(clientGetter)))
 
 	return cmd
 }
 
-// Complete takes the command arguments and infers any remaining options.
-func (o *ClusterQueueOptions) Complete(clientGetter clientgetter.ClientGetter, cmd *cobra.Command, args []string) error {
+// Complete initializes the list request limit and client.
+func (o *ClusterQueueOptions) Complete(clientGetter clientgetter.ClientGetter) error {
 	var err error
 
-	o.Limit, err = listRequestLimit()
+	o.Limit, err = listlimit.ListRequestLimit()
 	if err != nil {
 		return err
 	}
@@ -122,14 +131,6 @@ func (o *ClusterQueueOptions) Complete(clientGetter clientgetter.ClientGetter, c
 	}
 
 	o.Client = clientset.KueueV1beta2()
-
-	if len(args) > 0 {
-		activeFlag, err := cmd.Flags().GetBoolSlice("active")
-		if err != nil {
-			return err
-		}
-		o.Active = activeFlag
-	}
 
 	return nil
 }
@@ -151,14 +152,10 @@ func (o *ClusterQueueOptions) ToPrinter(headers bool) (printers.ResourcePrinterF
 }
 
 func (o *ClusterQueueOptions) Validate() error {
-	if !o.validActiveFlagOptionProvided() {
-		return errors.New("only one active flag can be provided")
+	if len(o.Active) > 1 {
+		return errMultipleActiveFlags
 	}
 	return nil
-}
-
-func (o *ClusterQueueOptions) validActiveFlagOptionProvided() bool {
-	return len(o.Active) == 0 || len(o.Active) == 1
 }
 
 // Run prints the cluster queues.
@@ -214,18 +211,19 @@ func (o *ClusterQueueOptions) Run(ctx context.Context) error {
 }
 
 func (o *ClusterQueueOptions) filterList(cql *kueue.ClusterQueueList) {
-	if len(o.Active) == 0 {
+	if len(o.CohortFilter) == 0 && len(o.Active) == 0 {
 		return
 	}
 
 	filtered := make([]kueue.ClusterQueue, 0, len(cql.Items))
 	for _, cq := range cql.Items {
-		if o.Active[0] && isActiveStatus(&cq) {
-			filtered = append(filtered, cq)
+		if len(o.CohortFilter) > 0 && cq.Spec.CohortName != kueue.CohortReference(o.CohortFilter) {
+			continue
 		}
-		if !o.Active[0] && !isActiveStatus(&cq) {
-			filtered = append(filtered, cq)
+		if len(o.Active) > 0 && isActiveStatus(&cq) != o.Active[0] {
+			continue
 		}
+		filtered = append(filtered, cq)
 	}
 	cql.Items = filtered
 }

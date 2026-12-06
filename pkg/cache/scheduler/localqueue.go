@@ -20,8 +20,7 @@ import (
 	"maps"
 	"sync"
 
-	corev1 "k8s.io/api/core/v1"
-
+	queueafs "sigs.k8s.io/kueue/pkg/cache/queue/afs"
 	"sigs.k8s.io/kueue/pkg/metrics"
 	"sigs.k8s.io/kueue/pkg/resources"
 	"sigs.k8s.io/kueue/pkg/util/queue"
@@ -39,27 +38,26 @@ type LocalQueue struct {
 	admittedUsage resources.FlavorResourceQuantities
 
 	// allows access to values extracted from K8s labels/annotations, used as custom Prometheus metric labels
-	customLabels      *metrics.CustomLabels
-	labels            map[string]string
-	resourceFormatter *resources.ResourceFormatter
+	customLabels *metrics.CustomLabels
+	labels       map[string]string
 }
 
 func (q *LocalQueue) customMetricLabelValues() []string {
 	return q.customLabels.LQGet(q.key)
 }
 
-func (q *LocalQueue) AdmittedUsage() corev1.ResourceList {
+func (q *LocalQueue) AdmittedUsage() queueafs.Usage {
 	q.RLock()
 	defer q.RUnlock()
-	return q.admittedUsage.ToResourceList(q.resourceFormatter)
+	return queueafs.UsageFromFlavorQuantities(q.admittedUsage)
 }
 
 // ReservedUsage returns the usage of every Workload actively holding a quota
 // reservation.
-func (q *LocalQueue) ReservedUsage() corev1.ResourceList {
+func (q *LocalQueue) ReservedUsage() queueafs.Usage {
 	q.RLock()
 	defer q.RUnlock()
-	return q.reservedUsage.ToResourceList(q.resourceFormatter)
+	return queueafs.UsageFromFlavorQuantities(q.reservedUsage)
 }
 
 func (q *LocalQueue) GetLabels() map[string]string {
@@ -76,16 +74,17 @@ func (q *LocalQueue) resetFlavorsAndResources(cqUsage resources.FlavorResourceQu
 	q.admittedUsage = resetUsage(q.admittedUsage, cqAdmittedUsage)
 }
 
-func (q *LocalQueue) updateAdmittedUsage(usage resources.FlavorResourceQuantities, op usageOp) {
+func (q *LocalQueue) updateWorkloadUsage(admitted bool, usage resources.FlavorResourceQuantities, op usageOp) {
 	q.Lock()
 	defer q.Unlock()
-	updateFlavorUsage(usage, q.admittedUsage, op)
-}
 
-func (q *LocalQueue) updateReservedUsage(usage resources.FlavorResourceQuantities, op usageOp) {
-	q.Lock()
-	defer q.Unlock()
+	delta := op.asSignedOne()
 	updateFlavorUsage(usage, q.reservedUsage, op)
+	q.reservingWorkloads += delta
+	if admitted {
+		updateFlavorUsage(usage, q.admittedUsage, op)
+		q.admittedWorkloads += delta
+	}
 }
 
 func (q *LocalQueue) reportActiveWorkloads(tracker *roletracker.RoleTracker) {

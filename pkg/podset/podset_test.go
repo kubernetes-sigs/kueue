@@ -681,6 +681,27 @@ func TestMergeRestore(t *testing.T) {
 				Obj(),
 			wantRestoreChanges: true,
 		},
+		"podset with tolerationSeconds; empty info": {
+			// The restore info comes from a copy of the PodSet, so its
+			// tolerationSeconds pointer differs from the template's while the
+			// value is the same. Restoring must not report a change.
+			podSet: utiltestingapi.MakePodSet("", 1).
+				Toleration(corev1.Toleration{
+					Key:               corev1.TaintNodeNotReady,
+					Operator:          corev1.TolerationOpExists,
+					Effect:            corev1.TaintEffectNoExecute,
+					TolerationSeconds: new(int64(300)),
+				}).
+				Obj(),
+			wantPodSet: utiltestingapi.MakePodSet("", 1).
+				Toleration(corev1.Toleration{
+					Key:               corev1.TaintNodeNotReady,
+					Operator:          corev1.TolerationOpExists,
+					Effect:            corev1.TaintEffectNoExecute,
+					TolerationSeconds: new(int64(300)),
+				}).
+				Obj(),
+		},
 	}
 
 	for name, tc := range cases {

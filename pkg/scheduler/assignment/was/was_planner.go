@@ -31,11 +31,11 @@ import (
 	schedcache "sigs.k8s.io/kueue/pkg/cache/scheduler"
 	"sigs.k8s.io/kueue/pkg/cache/scheduler/simulator"
 	wassim "sigs.k8s.io/kueue/pkg/cache/scheduler/was"
-	"sigs.k8s.io/kueue/pkg/constants"
 	"sigs.k8s.io/kueue/pkg/features"
 	"sigs.k8s.io/kueue/pkg/scheduler/assignment"
 	"sigs.k8s.io/kueue/pkg/scheduler/flavorassigner"
 	"sigs.k8s.io/kueue/pkg/scheduler/preemption"
+	utilpod "sigs.k8s.io/kueue/pkg/util/pod"
 	"sigs.k8s.io/kueue/pkg/workload"
 )
 
@@ -75,7 +75,7 @@ func (p *wasPlanner) Plan(ctx context.Context, initialAssignment *flavorassigner
 	}
 
 	cq := p.snapshot.ClusterQueue(p.wl.ClusterQueue)
-	pods, err := plan.Assignment.CandidateVirtualPods(p.wl, cq, vPgs.LeafPGForPod)
+	pods, err := plan.Assignment.CandidateVirtualPods(p.wl, cq, vPgs)
 	if err != nil {
 		plan.Error = fmt.Errorf("virtualization error: unable to build virtual pods: %w", err)
 		return
@@ -129,8 +129,13 @@ func (p *wasPlanner) simulateWorkloadPlacement(
 		if err != nil {
 			return nil, nil, nil, err
 		}
-		if len(failures) > 0 && !workload.HasUnhealthyNodes(p.wl.Obj) {
-			resolvePodSetFailures(assignment, failures, flavorassigner.Preempt)
+		if len(failures) > 0 {
+			if failures.hasErrors() {
+				return nil, failures, nil, nil
+			}
+			if !workload.HasUnhealthyNodes(p.wl.Obj) {
+				resolvePodSetFailures(assignment, failures, flavorassigner.Preempt)
+			}
 		}
 	}
 	if assignment.RepresentativeMode() == flavorassigner.Preempt && !workload.HasUnhealthyNodes(p.wl.Obj) {
@@ -153,7 +158,7 @@ func resolvePodSetFailures(
 		assignment.ResolvePodSetFailure(
 			psRef,
 			targetMode,
-			flavorassigner.NewStatus(summary.reasons...),
+			summary.asStatus(),
 		)
 	}
 }
@@ -176,7 +181,7 @@ func (p *wasPlanner) scheduleWithPreemption(
 	pods []*corev1.Pod,
 	assignment flavorassigner.Assignment,
 ) (podSetPlacementSummary, podSetFailureSummary, []*preemption.Target, error) {
-	for strategy := range p.preemptor.GetPreemptionStrategyIterator(ctx, *p.wl, p.snapshot, assignment) {
+	for strategy := range p.preemptor.GetPreemptionStrategyIterator(ctx, *p.wl, p.snapshot, assignment, preemption.WithNodeFeasibilityEvaluator(p.snapshot.SchedulerSimulator)) {
 		placementSummary, failures, preemptedWorkloads, err := p.schedule(
 			ctx,
 			pods,
@@ -237,13 +242,13 @@ func groupByPodSet(
 ) (podSetPlacementSummary, podSetFailureSummary) {
 	placementSummary := make(podSetPlacementSummary)
 	failureSummary := make(podSetFailureSummary)
-	podsByKey := map[client.ObjectKey]*corev1.Pod{}
 	for _, pod := range pods {
-		podsByKey[client.ObjectKeyFromObject(pod)] = pod
-	}
-	for podRef, placement := range placements {
-		pod := podsByKey[podRef]
-		psRef := kueue.PodSetReference(pod.Labels[constants.PodSetLabel])
+		podRef := client.ObjectKeyFromObject(pod)
+		placement, ok := placements[podRef]
+		if !ok {
+			continue
+		}
+		psRef := utilpod.PodSetName(pod)
 		if placement.IsSuccess() {
 			placementSummary.countPodPlacement(psRef, placement.Node)
 		} else {

@@ -33,6 +33,7 @@ import (
 	kueue "sigs.k8s.io/kueue/apis/kueue/v1beta2"
 	qcache "sigs.k8s.io/kueue/pkg/cache/queue"
 	schdcache "sigs.k8s.io/kueue/pkg/cache/scheduler"
+	kueueconstants "sigs.k8s.io/kueue/pkg/constants"
 	"sigs.k8s.io/kueue/pkg/controller/constants"
 	"sigs.k8s.io/kueue/pkg/controller/jobframework"
 	"sigs.k8s.io/kueue/pkg/features"
@@ -643,6 +644,34 @@ func TestValidateCreate(t *testing.T) {
 				Obj(),
 			featureGates: map[featuregate.Feature]bool{features.WorkloadIdentifierAnnotations: true},
 		},
+		"invalid partial preemption annotations": {
+			featureGates: map[featuregate.Feature]bool{features.PartialPreemption: true},
+			job: testingrayutil.MakeCluster("job", "ns").Queue("queue").
+				SetAnnotation(kueueconstants.PartialPreemptionAnnotation, "true").
+				NodeAnnotation(rayv1.HeadNode, kueueconstants.PodSetPartialPreemptionMinRetainedCountAnnotation, "1").
+				NodeAnnotation(rayv1.WorkerNode, kueueconstants.PodSetPartialPreemptionMinRetainedCountAnnotation, "-1").
+				WithNumOfHosts("workers-group-0", 2).
+				Obj(),
+			wantErr: field.ErrorList{
+				field.Invalid(field.NewPath("metadata", "annotations").Key(kueueconstants.PartialPreemptionAnnotation), "true",
+					fmt.Sprintf("partial preemption requires the elastic job annotation %s", kueueconstants.ElasticJobAnnotation)),
+				field.Forbidden(headGroupMetaPath.Child("annotations").Key(kueueconstants.PodSetPartialPreemptionMinRetainedCountAnnotation),
+					"partial preemption is not supported for the head group"),
+				field.Invalid(workerGroupSpecsPath.Index(0).Child("template", "metadata", "annotations").Key(kueueconstants.PodSetPartialPreemptionMinRetainedCountAnnotation),
+					"-1", "must be a non-negative integer"),
+				field.Forbidden(workerGroupSpecsPath.Index(0).Child("template", "metadata", "annotations").Key(kueueconstants.PodSetPartialPreemptionMinRetainedCountAnnotation),
+					"partial preemption is not supported for worker groups with numOfHosts > 1"),
+			}.ToAggregate(),
+		},
+		"partial preemption annotations are not validated with the PartialPreemption gate disabled": {
+			featureGates: map[featuregate.Feature]bool{features.PartialPreemption: false},
+			job: testingrayutil.MakeCluster("job", "ns").Queue("queue").
+				SetAnnotation(kueueconstants.PartialPreemptionAnnotation, "true").
+				NodeAnnotation(rayv1.HeadNode, kueueconstants.PodSetPartialPreemptionMinRetainedCountAnnotation, "1").
+				NodeAnnotation(rayv1.WorkerNode, kueueconstants.PodSetPartialPreemptionMinRetainedCountAnnotation, "-1").
+				WithNumOfHosts("workers-group-0", 2).
+				Obj(),
+		},
 	}
 
 	for name, tc := range testcases {
@@ -796,6 +825,22 @@ func TestValidateUpdate(t *testing.T) {
 			wantErr:              nil,
 			maxTimeoutOnWorkload: &metav1.Duration{Duration: 60 * time.Second},
 			featureGates:         map[featuregate.Feature]bool{features.WorkloadLevelWaitForPodsReady: true},
+		},
+		"unchanged wait-for-pods-ready annotation exceeding maxTimeoutOnWorkload is rejected when the job gains a queue": {
+			oldJob: testingrayutil.MakeCluster("job", "ns").
+				SetAnnotation(constants.WaitForPodsReadyAnnotation, `{"timeoutSeconds":3600}`).Obj(),
+			newJob: testingrayutil.MakeCluster("job", "ns").
+				Queue("queue").
+				SetAnnotation(constants.WaitForPodsReadyAnnotation, `{"timeoutSeconds":3600}`).Obj(),
+			maxTimeoutOnWorkload: &metav1.Duration{Duration: 60 * time.Second},
+			wantErr: field.ErrorList{
+				field.Invalid(
+					field.NewPath("metadata", "annotations").Key(constants.WaitForPodsReadyAnnotation),
+					`{"timeoutSeconds":3600}`,
+					"timeoutSeconds must be less than or equal to 60 seconds",
+				),
+			}.ToAggregate(),
+			featureGates: map[featuregate.Feature]bool{features.WorkloadLevelWaitForPodsReady: true},
 		},
 		"changed wait-for-pods-ready annotation exceeding maxTimeoutOnWorkload is rejected on update": {
 			oldJob: testingrayutil.MakeCluster("job", "ns").

@@ -79,6 +79,16 @@ class NoReleaseBinary(ValueError):
     """The requested release or a verified binary for this host is unavailable."""
 
 
+def require_pinned_version(name, version):
+    """Reject the empty version Make used to pass through after a failed lookup.
+
+    `$(shell)` ignores a non-zero status, so a proxy timeout became `module@`
+    and a 404 was then treated as a missing release.
+    """
+    if not str(version).strip():
+        raise ValueError(f"Refusing to install {name} without a pinned version")
+
+
 def install_source(name, version, destination):
     tool = TOOLS[name]
     module = tool["module"]
@@ -149,7 +159,9 @@ def release_binary(name, version, goos, goarch):
             raise NoReleaseBinary(f"Upstream checksum manifest has no {filename}")
         content = download(base + filename)
     except HTTPError as error:
-        if error.code not in (404, 408, 429) and not 500 <= error.code < 600:
+        # 618 (jwt:expired) is a non-standard transient error returned by
+        # GitHub's release CDN for expired signed download URLs.
+        if error.code not in (404, 408, 429, 618) and not 500 <= error.code < 600:
             raise
         # The pinned Go module can remain available while GitHub releases are unavailable.
         raise NoReleaseBinary(f"Upstream release {repo}@{tag} is unavailable: {error}") from error
@@ -169,6 +181,7 @@ def release_binary(name, version, goos, goarch):
 
 
 def install(name, version, destination):
+    require_pinned_version(name, version)
     goos, goarch = subprocess.check_output(
         [os.environ.get("GO_CMD", "go"), "env", "GOHOSTOS", "GOHOSTARCH"], text=True
     ).split()

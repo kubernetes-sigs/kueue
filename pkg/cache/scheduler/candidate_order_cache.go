@@ -27,7 +27,6 @@ import (
 	kueue "sigs.k8s.io/kueue/apis/kueue/v1beta2"
 	"sigs.k8s.io/kueue/pkg/util/parallelize"
 	"sigs.k8s.io/kueue/pkg/workload"
-	workloadevict "sigs.k8s.io/kueue/pkg/workload/evict"
 )
 
 type CandidateOrderComparator func(a, b *workload.Info) int
@@ -103,7 +102,7 @@ func evictedPrefixLen(sortedWorkloads []*workload.Info) int {
 	// sortedWorkloads must place evicted workloads before non-evicted workloads,
 	// so the evicted workloads form a prefix searched by sort.Search.
 	return sort.Search(len(sortedWorkloads), func(i int) bool {
-		return !workloadevict.IsEvicted(sortedWorkloads[i].Obj)
+		return !workload.IsEvicted(sortedWorkloads[i].Obj)
 	})
 }
 

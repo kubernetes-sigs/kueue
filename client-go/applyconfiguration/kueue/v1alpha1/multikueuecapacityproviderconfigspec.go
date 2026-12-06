@@ -23,7 +23,6 @@ package v1alpha1
 type MultiKueueCapacityProviderConfigSpecApplyConfiguration struct {
 	// managerSubtreeRootRef identifies the manager ClusterQueue whose related
 	// worker ClusterQueues the provider sums. Only the ClusterQueue kind is supported.
-	//
 	ManagerSubtreeRootRef *CapacityDistributionSubtreeRootRefApplyConfiguration `json:"managerSubtreeRootRef,omitempty"`
 }
 

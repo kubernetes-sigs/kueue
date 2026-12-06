@@ -22,6 +22,7 @@ import (
 	"fmt"
 	"strings"
 
+	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/sets"
@@ -236,4 +237,37 @@ func GetRemoteClusters(ctx context.Context, helper *MultiKueueStoreHelper, acNam
 	}
 
 	return cfg.Spec.Clusters, nil
+}
+
+// PodUsesResources reports whether the pod or any of its containers or init
+// containers requests or limits at least one of the resources in resourceSet.
+func PodUsesResources(pod *corev1.PodSpec, resourceSet sets.Set[corev1.ResourceName]) bool {
+	if pod.Resources != nil && resourceRequirementsUseAny(pod.Resources, resourceSet) {
+		return true
+	}
+	for i := range pod.InitContainers {
+		if resourceRequirementsUseAny(&pod.InitContainers[i].Resources, resourceSet) {
+			return true
+		}
+	}
+	for i := range pod.Containers {
+		if resourceRequirementsUseAny(&pod.Containers[i].Resources, resourceSet) {
+			return true
+		}
+	}
+	return false
+}
+
+func resourceRequirementsUseAny(requirements *corev1.ResourceRequirements, resourceSet sets.Set[corev1.ResourceName]) bool {
+	for r := range requirements.Requests {
+		if resourceSet.Has(r) {
+			return true
+		}
+	}
+	for r := range requirements.Limits {
+		if resourceSet.Has(r) {
+			return true
+		}
+	}
+	return false
 }

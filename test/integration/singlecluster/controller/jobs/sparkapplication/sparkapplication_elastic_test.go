@@ -33,7 +33,6 @@ import (
 	utiltestingapi "sigs.k8s.io/kueue/pkg/util/testing/v1beta2"
 	testingsparkapplication "sigs.k8s.io/kueue/pkg/util/testingjobs/sparkapplication"
 	"sigs.k8s.io/kueue/pkg/workload"
-	workloadfinish "sigs.k8s.io/kueue/pkg/workload/finish"
 	"sigs.k8s.io/kueue/pkg/workloadslicing"
 	"sigs.k8s.io/kueue/test/util/behavioral"
 )
@@ -70,7 +69,7 @@ var _ = ginkgo.Describe("SparkApplication with elastic jobs via workload-slices 
 			list := &kueue.WorkloadList{}
 			g.Expect(k8sClient.List(ctx, list, client.InNamespace(ns.Name))).Should(gomega.Succeed())
 			idx := slices.IndexFunc(list.Items, func(wl kueue.Workload) bool {
-				if !workload.IsAdmitted(&wl) || workloadfinish.IsFinished(&wl) {
+				if !workload.IsAdmitted(&wl) || workload.IsFinished(&wl) {
 					return false
 				}
 				return slices.ContainsFunc(wl.Status.Admission.PodSetAssignments, func(psa kueue.PodSetAssignment) bool {

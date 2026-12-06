@@ -32,7 +32,6 @@ import (
 	"sigs.k8s.io/kueue/pkg/metrics"
 	"sigs.k8s.io/kueue/pkg/scheduler/preemption/policy"
 	"sigs.k8s.io/kueue/pkg/workload"
-	workloadevict "sigs.k8s.io/kueue/pkg/workload/evict"
 	"sigs.k8s.io/kueue/pkg/workload/patching"
 )
 
@@ -91,7 +90,7 @@ func (v *victim) full() int32 {
 // progress are done: nothing if it is being evicted, and the count that an
 // earlier partial preemption asked for if it has not shrunk to it yet.
 func (v *victim) inProgress() int32 {
-	if workloadevict.IsEvicted(v.info().Obj) {
+	if workload.IsEvicted(v.info().Obj) {
 		return keepNone
 	}
 	if count, found := workload.PreemptionRetainedCount(v.info().Obj, v.podSet); found && count < v.full() {
@@ -159,10 +158,12 @@ func (p *partialPlan) shrinkPass(ctx context.Context) []*Target {
 		return nil
 	}
 	defer p.restore()
+	p.strategy.pCtx.shrinkingPlan = p
 	for candidate := range p.strategy.candidates {
 		v := p.observe(candidate)
 		p.setKeep(v, v.shrunk())
 	}
+	p.strategy.pCtx.shrinkingPlan = nil
 	if !slices.ContainsFunc(p.victims, (*victim).canShrink) {
 		// The search without partial preemption finds the same targets.
 		p.done = true

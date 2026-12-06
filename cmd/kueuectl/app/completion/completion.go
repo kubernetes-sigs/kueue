@@ -57,8 +57,8 @@ func NamespaceNameFunc(clientGetter clientgetter.ClientGetter) func(*cobra.Comma
 		}
 
 		validArgs := make([]string, len(list.Items))
-		for i, wl := range list.Items {
-			validArgs[i] = wl.Name
+		for i, ns := range list.Items {
+			validArgs[i] = ns.Name
 		}
 
 		return validArgs, cobra.ShellCompDirectiveNoFileComp
@@ -177,8 +177,8 @@ func ClusterQueueNameFunc(clientGetter clientgetter.ClientGetter, activeStatus *
 		}
 
 		validArgs := make([]string, len(list.Items))
-		for i, wl := range list.Items {
-			validArgs[i] = wl.Name
+		for i, cq := range list.Items {
+			validArgs[i] = cq.Name
 		}
 
 		return validArgs, cobra.ShellCompDirectiveNoFileComp
@@ -216,8 +216,29 @@ func LocalQueueNameFunc(clientGetter clientgetter.ClientGetter, activeStatus *bo
 		}
 
 		validArgs := make([]string, len(list.Items))
-		for i, wl := range list.Items {
-			validArgs[i] = wl.Name
+		for i, lq := range list.Items {
+			validArgs[i] = lq.Name
+		}
+
+		return validArgs, cobra.ShellCompDirectiveNoFileComp
+	}
+}
+
+func CohortNameFunc(clientGetter clientgetter.ClientGetter) func(*cobra.Command, []string, string) ([]string, cobra.ShellCompDirective) {
+	return func(cmd *cobra.Command, args []string, toComplete string) ([]string, cobra.ShellCompDirective) {
+		clientSet, err := clientGetter.KueueClientSet()
+		if err != nil {
+			return []string{}, cobra.ShellCompDirectiveError
+		}
+
+		list, err := clientSet.KueueV1beta2().Cohorts().List(cmd.Context(), metav1.ListOptions{Limit: completionLimit})
+		if err != nil {
+			return []string{}, cobra.ShellCompDirectiveError
+		}
+
+		validArgs := make([]string, len(list.Items))
+		for i, c := range list.Items {
+			validArgs[i] = c.Name
 		}
 
 		return validArgs, cobra.ShellCompDirectiveNoFileComp
