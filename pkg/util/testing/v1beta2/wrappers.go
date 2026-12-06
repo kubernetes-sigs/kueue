@@ -1176,6 +1176,20 @@ func (c *ClusterQueueWrapper) ResourceGroup(flavors ...kueue.FlavorQuotas) *Clus
 	return c
 }
 
+// ResourceGroupWithNFlavorsAndResources adds a ResourceGroup with numFlavors flavors named f000, f001, and so on.
+// Each flavor has numResources resources named res000, res001, and so on, each with a nominal quota of 1.
+func (c *ClusterQueueWrapper) ResourceGroupWithNFlavorsAndResources(numFlavors, numResources int) *ClusterQueueWrapper {
+	flavors := make([]kueue.FlavorQuotas, 0, numFlavors)
+	for i := range numFlavors {
+		flavor := MakeFlavorQuotas(fmt.Sprintf("f%03d", i))
+		for j := range numResources {
+			flavor.Resource(corev1.ResourceName(fmt.Sprintf("res%03d", j)), "1")
+		}
+		flavors = append(flavors, *flavor.Obj())
+	}
+	return c.ResourceGroup(flavors...)
+}
+
 // EffectiveQuotas adds a ResourceGroup with flavors to status.effectiveQuotas.
 func (c *ClusterQueueWrapper) EffectiveQuotas(flavors ...kueue.FlavorQuotas) *ClusterQueueWrapper {
 	if c.Status.EffectiveQuotas == nil {
