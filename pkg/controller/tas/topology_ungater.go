@@ -338,7 +338,8 @@ func (r *topologyUngater) ungatePods(ctx context.Context, wl *kueue.Workload, sl
 }
 
 // reconcileElasticShrink releases domains only after the remaining Pods account
-// for the requested size after reclaim.
+// for the requested size after reclaim. Repeated domain runs share capacity and
+// retain their original assignment order.
 func (r *topologyUngater) reconcileElasticShrink(ctx context.Context, wl *kueue.Workload) (bool, error) {
 	// Node recovery needs the assignment to find and clear unhealthyNodes entries.
 	if workload.HasUnhealthyNodes(wl) {
@@ -380,10 +381,10 @@ func (r *topologyUngater) reconcileElasticShrink(ctx context.Context, wl *kueue.
 		if len(pods) != int(count) {
 			continue
 		}
-		domainCounts := make([]int32, len(assignment.Domains))
-		domainIndexes := make(map[utiltas.TopologyDomainID]int, len(assignment.Domains))
-		for j, domain := range assignment.Domains {
-			domainIndexes[utiltas.DomainID(domain.Values)] = j
+		survivorCounts := make(map[utiltas.TopologyDomainID]int32, len(assignment.Domains))
+		reservedCounts := make(map[utiltas.TopologyDomainID]int32, len(assignment.Domains))
+		for _, domain := range assignment.Domains {
+			reservedCounts[utiltas.DomainID(domain.Values)] += domain.Count
 		}
 		for _, pod := range pods {
 			if pod.Spec.NodeName == "" {
@@ -402,14 +403,17 @@ func (r *topologyUngater) reconcileElasticShrink(ctx context.Context, wl *kueue.
 				}
 			}
 			domainID := utiltas.DomainID(utiltas.LevelValues(assignment.Levels, node.Labels))
-			j, found := domainIndexes[domainID]
-			if !found || domainCounts[j] == assignment.Domains[j].Count {
+			reserved, found := reservedCounts[domainID]
+			if !found || survivorCounts[domainID] == reserved {
 				return false, nil
 			}
-			domainCounts[j]++
+			survivorCounts[domainID]++
 		}
 		for j := range assignment.Domains {
-			assignment.Domains[j].Count = domainCounts[j]
+			domainID := utiltas.DomainID(assignment.Domains[j].Values)
+			retained := min(assignment.Domains[j].Count, survivorCounts[domainID])
+			assignment.Domains[j].Count = retained
+			survivorCounts[domainID] -= retained
 		}
 		assignment.Domains = slices.DeleteFunc(assignment.Domains, func(domain utiltas.TopologyDomainAssignment) bool { return domain.Count == 0 })
 		if count == 0 {
@@ -625,8 +629,9 @@ func assignGatedPodsToDomainsGreedy(
 	toUngate := make([]podWithDomain, 0)
 	for psaDomain := range utiltas.InternalSeqFrom(psa.TopologyAssignment) {
 		domainID := utiltas.DomainID(psaDomain.Values)
-		ungatedInDomainCnt := domainIDToUngatedCnt[domainID]
-		remainingUngatedInDomain := max(psaDomain.Count-ungatedInDomainCnt, 0)
+		consumed := min(psaDomain.Count, domainIDToUngatedCnt[domainID])
+		domainIDToUngatedCnt[domainID] -= consumed
+		remainingUngatedInDomain := psaDomain.Count - consumed
 		if remainingUngatedInDomain > 0 {
 			remainingGatedCnt := int32(max(len(gatedPods)-len(toUngate), 0))
 			toUngateCnt := min(remainingUngatedInDomain, remainingGatedCnt)
