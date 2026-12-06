@@ -35,6 +35,7 @@ import (
 	testingclock "k8s.io/utils/clock/testing"
 
 	config "sigs.k8s.io/kueue/apis/config/v1beta2"
+	kueuealpha "sigs.k8s.io/kueue/apis/kueue/v1alpha1"
 	kueue "sigs.k8s.io/kueue/apis/kueue/v1beta2"
 	queueafs "sigs.k8s.io/kueue/pkg/cache/queue/afs"
 	"sigs.k8s.io/kueue/pkg/features"
@@ -2402,6 +2403,152 @@ func TestRequeueHashTriggerByReason(t *testing.T) {
 			_, gotHash := cq.hashToBulkMoveReason["test-hash-abc"]
 			if gotHash != tc.wantHash {
 				t.Errorf("hashToBulkMoveReason.Has(hash) = %v, want %v", gotHash, tc.wantHash)
+			}
+		})
+	}
+}
+
+func TestRequeueHashSkippedWithPreemptionConfig(t *testing.T) {
+	tests := map[string]struct {
+		preemptionConfigAnnotation string
+		configurablePreemptions    bool
+		reason                     RequeueReason
+		wantHash                   bool
+	}{
+		"preemption no candidates is not equivalent with a PreemptionConfig": {
+			preemptionConfigAnnotation: "my-preemption-config",
+			configurablePreemptions:    true,
+			reason:                     RequeueReasonPreemptionNoCandidates,
+			wantHash:                   false,
+		},
+		"preemption no candidates is still equivalent without a PreemptionConfig": {
+			configurablePreemptions: true,
+			reason:                  RequeueReasonPreemptionNoCandidates,
+			wantHash:                true,
+		},
+		"nofit is equivalent with a PreemptionConfig": {
+			preemptionConfigAnnotation: "my-preemption-config",
+			configurablePreemptions:    true,
+			reason:                     RequeueReasonNoFit,
+			wantHash:                   true,
+		},
+		"gate off ignores the PreemptionConfig annotation": {
+			preemptionConfigAnnotation: "my-preemption-config",
+			reason:                     RequeueReasonPreemptionNoCandidates,
+			wantHash:                   true,
+		},
+	}
+
+	for name, tc := range tests {
+		t.Run(name, func(t *testing.T) {
+			features.SetFeatureGateDuringTest(t, features.ConfigurablePreemptions, tc.configurablePreemptions)
+			ctx, log := utiltesting.ContextWithLog(t)
+			apiCQ := &kueue.ClusterQueue{
+				Spec: kueue.ClusterQueueSpec{
+					QueueingStrategy: kueue.BestEffortFIFO,
+				},
+			}
+			apiCQ.Name = "cq"
+			apiCQ.Annotations = map[string]string{}
+			if tc.preemptionConfigAnnotation != "" {
+				apiCQ.Annotations[kueuealpha.PreemptionConfigNameAnnotation] = tc.preemptionConfigAnnotation
+			}
+			cq, _ := newClusterQueue(ctx, apiCQ, nil,
+				workload.Ordering{PodsReadyRequeuingTimestamp: config.EvictionTimestamp},
+				nil, nil)
+			if err := cq.Update(apiCQ); err != nil {
+				t.Fatal(err)
+			}
+
+			wl := utiltestingapi.MakeWorkload("workload-1", defaultNamespace).
+				Request(corev1.ResourceCPU, "1").Obj()
+			info := workload.NewInfo(log, wl)
+			info.SchedulingHash = "test-hash-abc"
+			cq.RequeueIfNotPresent(ctx, info, tc.reason, "WaitingForQuota")
+
+			_, gotHash := cq.hashToBulkMoveReason["test-hash-abc"]
+			if gotHash != tc.wantHash {
+				t.Errorf("hashToBulkMoveReason.Has(hash) = %v, want %v", gotHash, tc.wantHash)
+			}
+		})
+	}
+}
+
+func TestUpdateClearsHashesOnPreemptionConfigChange(t *testing.T) {
+	tests := map[string]struct {
+		oldAnnotation string
+		newAnnotation string
+		gate          bool
+		wantCleared   bool
+	}{
+		"adding the PreemptionConfig annotation clears recorded hashes": {
+			newAnnotation: "my-preemption-config",
+			gate:          true,
+			wantCleared:   true,
+		},
+		"removing the PreemptionConfig annotation clears recorded hashes": {
+			oldAnnotation: "my-preemption-config",
+			gate:          true,
+			wantCleared:   true,
+		},
+		"an update that keeps the annotation keeps recorded hashes": {
+			oldAnnotation: "my-preemption-config",
+			newAnnotation: "my-preemption-config",
+			gate:          true,
+			wantCleared:   false,
+		},
+		"gate off ignores the annotation change": {
+			newAnnotation: "my-preemption-config",
+			wantCleared:   false,
+		},
+	}
+
+	for name, tc := range tests {
+		t.Run(name, func(t *testing.T) {
+			features.SetFeatureGateDuringTest(t, features.ConfigurablePreemptions, tc.gate)
+			ctx, log := utiltesting.ContextWithLog(t)
+			apiCQ := &kueue.ClusterQueue{
+				Spec: kueue.ClusterQueueSpec{
+					QueueingStrategy: kueue.BestEffortFIFO,
+				},
+			}
+			apiCQ.Name = "cq"
+			apiCQ.Annotations = map[string]string{}
+			if tc.oldAnnotation != "" {
+				apiCQ.Annotations[kueuealpha.PreemptionConfigNameAnnotation] = tc.oldAnnotation
+			}
+			cq, _ := newClusterQueue(ctx, apiCQ, nil,
+				workload.Ordering{PodsReadyRequeuingTimestamp: config.EvictionTimestamp},
+				nil, nil)
+			cq.hashToBulkMoveReason["test-hash-abc"] = "dummy-reason"
+
+			apiCQ.Annotations = map[string]string{}
+			if tc.newAnnotation != "" {
+				apiCQ.Annotations[kueuealpha.PreemptionConfigNameAnnotation] = tc.newAnnotation
+			}
+			if err := cq.Update(apiCQ); err != nil {
+				t.Fatal(err)
+			}
+
+			_, gotHash := cq.hashToBulkMoveReason["test-hash-abc"]
+			if gotHash == tc.wantCleared {
+				t.Errorf("hashToBulkMoveReason.Has(hash) = %v, want %v", gotHash, !tc.wantCleared)
+			}
+
+			// A workload queued after the update follows the current map: with the
+			// hash gone it is evaluated on the heap, otherwise it skips the heap.
+			wl := utiltestingapi.MakeWorkload("workload-1", defaultNamespace).
+				Request(corev1.ResourceCPU, "1").Obj()
+			info := workload.NewInfo(log, wl)
+			info.SchedulingHash = "test-hash-abc"
+			cq.PushOrUpdate(info)
+			active, inadmissible := cq.Pending()
+			wantActive, wantInadmissible := 1, 0
+			if !tc.wantCleared {
+				wantActive, wantInadmissible = 0, 1
+			}
+			if active != wantActive || inadmissible != wantInadmissible {
+				t.Errorf("after push: active=%d inadmissible=%d, want active=%d inadmissible=%d", active, inadmissible, wantActive, wantInadmissible)
 			}
 		})
 	}
