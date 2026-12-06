@@ -16,6 +16,7 @@
   - [API](#api)
   - [Validation](#validation)
   - [RBAC](#rbac)
+    - [Supported integrations](#supported-integrations)
   - [Behavior](#behavior)
   - [Test Plan](#test-plan)
     - [Unit Tests](#unit-tests)
@@ -333,27 +334,47 @@ for this — it indicates a hand-edited annotation rather than a Kueue failure.
 
 ### RBAC
 
-Requirements differ per integration, and some will need new grants.
+This feature requires no new RBAC. Stamping needs `patch` and collection needs
+`delete` on the owner type, and every integration in scope already declares
+`get;list;watch;update;patch;delete` on its own — audited against the
+kubebuilder markers in `pkg/controller/jobs/`: `batch/jobs`,
+`jobset.x-k8s.io/jobsets`, `ray.io/rayjobs`, `ray.io/rayclusters`,
+`ray.io/rayservices`, `workload.codeflare.dev/appwrappers`,
+`kubeflow.org/mpijobs`, `tfjobs`, `pytorchjobs`, `paddlejobs`, `xgboostjobs`,
+`jaxjobs`, `sparkoperator.k8s.io/sparkapplications` and
+`trainer.kubeflow.org/trainjobs`.
 
-`batch/jobs` is declared `verbs=get;list;watch;update;patch;delete`
-(`pkg/controller/jobs/job/job_controller.go`), covering both the annotation
-patch and the deletion — unsurprising, since
+That `batch/jobs` already carries both verbs is unsurprising:
 `handleWorkloadAfterDeactivatedPolicy` already deletes owners on the
 deactivation path.
 
-`workload.codeflare.dev/appwrappers` and
-`sparkoperator.k8s.io/sparkapplications` — the two types named in Story 2 —
-are declared the same way, so they need nothing new.
+`apps/statefulsets` is declared `get;list;watch` only, consistent with
+StatefulSet not being suspendable — Kueue gates its pods rather than mutating
+the StatefulSet. No expansion is proposed, because StatefulSet is out of scope
+(see [Supported integrations](#supported-integrations)).
 
-`apps/statefulsets` is declared `verbs=get;list;watch`
-(`pkg/controller/jobs/statefulset/statefulset_reconciler.go`) and would need
-`patch` and `delete` added. That is consistent with StatefulSet not being
-suspendable: Kueue gates its pods rather than mutating the StatefulSet, so it
-has never needed write access to the owner.
+#### Supported integrations
 
-Each integration's markers therefore need auditing during implementation, and
-the ones that gain `delete` are a meaningful permission increase given the
-blast radius noted under Risks.
+An owner is eligible for this policy only if it is reconciled through
+`ReconcileGenericJob`, implements `GenericJob.Finished`, and is the sole
+controller owner of its Workload. On that basis the initial scope is
+`batch/Job`, JobSet, RayJob, RayCluster, RayService, AppWrapper, MPIJob,
+SparkApplication, TrainJob and the Kubeflow training types.
+
+Excluded, and why:
+
+- StatefulSet and LeaderWorkerSet have their own reconcilers, implement no
+  `Finished`, and never reach `ReconcileGenericJob`. The policy cannot act on
+  them, so no RBAC is requested for them.
+- Pod groups have no single controller owner — the pod reconciler attaches an
+  owner reference per member rather than a controller reference — so there is
+  no object whose deletion reclaims the group. `recordFinishedAt` skips any
+  owner that does not control its Workload, which excludes them.
+- Serving workloads have no batch completion signal to start a retention clock
+  from.
+
+Supporting the excluded cases would need a completion signal and a group-level
+owner that the jobframework does not have today; that is out of scope here.
 
 ### Behavior
 
@@ -449,9 +470,14 @@ blast radius noted under Risks.
    unchanged when retention is unset: the path returns early when the new
    field is nil, mirroring `shouldHandleDeletionOfDeactivatedWorkload`.
 
-7. An owner carrying the `kueue.x-k8s.io/multikueue-origin` label is not
-   stamped and is therefore never evaluated against `jobs.afterFinished`, on
-   any cluster. See [Interactions with KEP-693](#interactions-with-kep-693).
+7. An owner is skipped — not stamped, and so never evaluated against
+   `jobs.afterFinished` — if it carries the
+   `kueue.x-k8s.io/multikueue-origin` label, or if it is not the controller
+   owner of its Workload. See
+   [Supported integrations](#supported-integrations) and
+   [Interactions with KEP-693](#interactions-with-kep-693).
+
+
 
 
 ### Test Plan
@@ -464,8 +490,9 @@ necessary to implement this enhancement.
 #### Unit Tests
 
 - `recordFinishedAt`: stamps for `Succeeded` and `Failed`, does not stamp for
-  `WorkloadSliceReplaced`, does not overwrite an existing stamp, and does not
-   stamp an owner carrying `kueue.x-k8s.io/multikueue-origin`.
+  `WorkloadSliceReplaced`, does not overwrite an existing stamp, does not
+  stamp an owner carrying `kueue.x-k8s.io/multikueue-origin`, and does not
+  stamp an owner that is not the controller of its Workload.
 - `handleOwnerAfterFinishedPolicy`: deletes once the period has elapsed,
   requeues with the remaining duration while it has not, does nothing without
   a stamp or without retention configured, and does nothing when the feature
