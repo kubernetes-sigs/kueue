@@ -34,6 +34,7 @@ import (
 	"k8s.io/apimachinery/pkg/util/sets"
 	"k8s.io/klog/v2"
 	"k8s.io/utils/clock"
+	"k8s.io/utils/ptr"
 	ctrl "sigs.k8s.io/controller-runtime"
 
 	configapi "sigs.k8s.io/kueue/apis/config/v1beta2"
@@ -178,7 +179,8 @@ type ClusterQueue struct {
 
 	// hashToBulkMoveReason tracks scheduling equivalence classes and the reason
 	// why workloads with that hash were bulk-moved to inadmissibleWorkloads.
-	// Cleared when queueInadmissibleWorkloads runs.
+	// Cleared when queueInadmissibleWorkloads runs, and when the ClusterQueue's
+	// PreemptionConfig reference changes.
 	hashToBulkMoveReason map[workload.EquivalenceHash]QuotaReservedReason
 
 	finishedWorkloads sets.Set[workload.Reference]
@@ -341,7 +343,15 @@ func (c *ClusterQueue) Update(apiCQ *kueue.ClusterQueue) error {
 	// gate off the queue also ignores the annotation and keeps bulk-moving
 	// equivalent workloads after PreemptionNoCandidates.
 	if features.Enabled(features.ConfigurablePreemptions) {
-		c.preemptionConfigName = preemptionConfigName(apiCQ)
+		// Whether PreemptionNoCandidates bulk-moves equivalent workloads depends
+		// on the referenced PreemptionConfig, so the hashes recorded under the
+		// previous reference no longer describe this ClusterQueue. Forget them,
+		// or a workload queued later with one of those hashes would be moved to
+		// inadmissible without being evaluated.
+		if name := preemptionConfigName(apiCQ); !ptr.Equal(c.preemptionConfigName, name) {
+			c.hashToBulkMoveReason = make(map[workload.EquivalenceHash]QuotaReservedReason)
+			c.preemptionConfigName = name
+		}
 	}
 	nsSelector, err := metav1.LabelSelectorAsSelector(apiCQ.Spec.NamespaceSelector)
 	if err != nil {

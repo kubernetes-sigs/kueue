@@ -2474,6 +2474,86 @@ func TestRequeueHashSkippedWithPreemptionConfig(t *testing.T) {
 	}
 }
 
+func TestUpdateClearsHashesOnPreemptionConfigChange(t *testing.T) {
+	tests := map[string]struct {
+		oldAnnotation string
+		newAnnotation string
+		gate          bool
+		wantCleared   bool
+	}{
+		"adding the PreemptionConfig annotation clears recorded hashes": {
+			newAnnotation: "my-preemption-config",
+			gate:          true,
+			wantCleared:   true,
+		},
+		"removing the PreemptionConfig annotation clears recorded hashes": {
+			oldAnnotation: "my-preemption-config",
+			gate:          true,
+			wantCleared:   true,
+		},
+		"an update that keeps the annotation keeps recorded hashes": {
+			oldAnnotation: "my-preemption-config",
+			newAnnotation: "my-preemption-config",
+			gate:          true,
+			wantCleared:   false,
+		},
+		"gate off ignores the annotation change": {
+			newAnnotation: "my-preemption-config",
+			wantCleared:   false,
+		},
+	}
+
+	for name, tc := range tests {
+		t.Run(name, func(t *testing.T) {
+			features.SetFeatureGateDuringTest(t, features.ConfigurablePreemptions, tc.gate)
+			ctx, log := utiltesting.ContextWithLog(t)
+			apiCQ := &kueue.ClusterQueue{
+				Spec: kueue.ClusterQueueSpec{
+					QueueingStrategy: kueue.BestEffortFIFO,
+				},
+			}
+			apiCQ.Name = "cq"
+			apiCQ.Annotations = map[string]string{}
+			if tc.oldAnnotation != "" {
+				apiCQ.Annotations[kueuealpha.PreemptionConfigNameAnnotation] = tc.oldAnnotation
+			}
+			cq, _ := newClusterQueue(ctx, apiCQ, nil,
+				workload.Ordering{PodsReadyRequeuingTimestamp: config.EvictionTimestamp},
+				nil, nil)
+			cq.hashToBulkMoveReason["test-hash-abc"] = "dummy-reason"
+
+			apiCQ.Annotations = map[string]string{}
+			if tc.newAnnotation != "" {
+				apiCQ.Annotations[kueuealpha.PreemptionConfigNameAnnotation] = tc.newAnnotation
+			}
+			if err := cq.Update(apiCQ); err != nil {
+				t.Fatal(err)
+			}
+
+			_, gotHash := cq.hashToBulkMoveReason["test-hash-abc"]
+			if gotHash == tc.wantCleared {
+				t.Errorf("hashToBulkMoveReason.Has(hash) = %v, want %v", gotHash, !tc.wantCleared)
+			}
+
+			// A workload queued after the update follows the current map: with the
+			// hash gone it is evaluated on the heap, otherwise it skips the heap.
+			wl := utiltestingapi.MakeWorkload("workload-1", defaultNamespace).
+				Request(corev1.ResourceCPU, "1").Obj()
+			info := workload.NewInfo(log, wl)
+			info.SchedulingHash = "test-hash-abc"
+			cq.PushOrUpdate(info)
+			active, inadmissible := cq.Pending()
+			wantActive, wantInadmissible := 1, 0
+			if !tc.wantCleared {
+				wantActive, wantInadmissible = 0, 1
+			}
+			if active != wantActive || inadmissible != wantInadmissible {
+				t.Errorf("after push: active=%d inadmissible=%d, want active=%d inadmissible=%d", active, inadmissible, wantActive, wantInadmissible)
+			}
+		})
+	}
+}
+
 func TestGetNoFitReason(t *testing.T) {
 	cases := map[string]struct {
 		conditionReason        string
