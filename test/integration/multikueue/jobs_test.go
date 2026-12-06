@@ -591,6 +591,17 @@ var _ = ginkgo.Describe("MultiKueue Job admission and cleanup", ginkgo.Label("ar
 		// (the condition flipping True→False in the status update) lets the
 		// API server accept a startTime change, so the restarted worker's
 		// startTime must win over the manager's stale one.
+		//
+		// The test pins the resume write as the only way the worker's startTime
+		// can reach the manager: the stale startTime is seeded while the
+		// JobSuspended condition is cleared, so every sync until the fixture
+		// re-arms the condition is a non-resume sync that keeps the manager
+		// value (the nil fallback is unreachable), and the worker's startTime
+		// is already visible to the adapter when the resume fires — so the
+		// resume update itself carries it. Without the resume transition the
+		// manager keeps the stale startTime and the final assertion times out;
+		// without the explicit JobSuspended=False in the merged status the API
+		// server rejects the startTime change, with the same outcome.
 		baseTime := metav1.NewTime(time.Now().Truncate(time.Second))
 		staleStartTime := metav1.NewTime(baseTime.Add(time.Hour))
 
@@ -626,19 +637,22 @@ var _ = ginkgo.Describe("MultiKueue Job admission and cleanup", ginkgo.Label("ar
 			}, behavioral.MediumTimeout, behavioral.Interval).Should(gomega.Succeed())
 		})
 
-		ginkgo.By("leaving the manager Job with a stale startTime and JobSuspended=True", func() {
+		ginkgo.By("leaving the manager Job with a stale startTime and no JobSuspended condition", func() {
 			gomega.Eventually(func(g gomega.Gomega) {
 				createdJob := batchv1.Job{}
 				g.Expect(managerTestCluster.client.Get(managerTestCluster.ctx, client.ObjectKeyFromObject(job), &createdJob)).To(gomega.Succeed())
 				createdJob.Status.StartTime = &staleStartTime
-				createdJob.Status.Conditions = append(createdJob.Status.Conditions, batchv1.JobCondition{
-					Type:               batchv1.JobSuspended,
-					Status:             corev1.ConditionTrue,
-					Reason:             "MultiKueueAdapter",
-					Message:            "Set by MultiKueue adapter",
-					LastProbeTime:      baseTime,
-					LastTransitionTime: baseTime,
-				})
+				// Drop the leftover JobSuspended=True (patched by the adapter
+				// while the Job was suspended): with the condition cleared, no
+				// sync is treated as a resume before the fixture re-arms it, so
+				// every sync keeps the stale startTime until then.
+				conditions := make([]batchv1.JobCondition, 0, len(createdJob.Status.Conditions))
+				for _, c := range createdJob.Status.Conditions {
+					if c.Type != batchv1.JobSuspended {
+						conditions = append(conditions, c)
+					}
+				}
+				createdJob.Status.Conditions = conditions
 				g.Expect(managerTestCluster.client.Status().Update(managerTestCluster.ctx, &createdJob)).To(gomega.Succeed())
 			}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
 		})
@@ -655,9 +669,40 @@ var _ = ginkgo.Describe("MultiKueue Job admission and cleanup", ginkgo.Label("ar
 			}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
 		})
 
+		ginkgo.By("re-arming the resume: leaving JobSuspended=True on the manager", func() {
+			gomega.Eventually(func(g gomega.Gomega) {
+				createdJob := batchv1.Job{}
+				g.Expect(managerTestCluster.client.Get(managerTestCluster.ctx, client.ObjectKeyFromObject(job), &createdJob)).To(gomega.Succeed())
+				// The worker startTime is already visible to the adapter, so the
+				// resume write below carries it. Drop any existing JobSuspended
+				// entry first: the adapter reads the first entry, so a leftover
+				// [False, True] list would hide the resume transition.
+				conditions := make([]batchv1.JobCondition, 0, len(createdJob.Status.Conditions))
+				for _, c := range createdJob.Status.Conditions {
+					if c.Type != batchv1.JobSuspended {
+						conditions = append(conditions, c)
+					}
+				}
+				createdJob.Status.Conditions = append(conditions, batchv1.JobCondition{
+					Type:               batchv1.JobSuspended,
+					Status:             corev1.ConditionTrue,
+					Reason:             "MultiKueueAdapter",
+					Message:            "Set by MultiKueue adapter",
+					LastProbeTime:      baseTime,
+					LastTransitionTime: baseTime,
+				})
+				g.Expect(managerTestCluster.client.Status().Update(managerTestCluster.ctx, &createdJob)).To(gomega.Succeed())
+			}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
+		})
+
 		ginkgo.By("checking the manager Job takes the worker startTime as it resumes", func() {
-			// The JobSuspended=True→(absent) flip in the synced status makes
-			// the API server accept the stale→worker startTime change.
+			// The JobSuspended=True→(explicit False) flip in the synced status
+			// makes the API server accept the stale→worker startTime change, and
+			// the sync that flips it already sees the worker's startTime, so the
+			// resume update itself carries it. A non-resume sync would keep the
+			// stale startTime seeded above; the nil fallback cannot produce the
+			// expected value because the manager startTime is non-nil from the
+			// seeding on.
 			gomega.Eventually(func(g gomega.Gomega) {
 				createdJob := batchv1.Job{}
 				g.Expect(managerTestCluster.client.Get(managerTestCluster.ctx, client.ObjectKeyFromObject(job), &createdJob)).To(gomega.Succeed())
