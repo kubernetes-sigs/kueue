@@ -388,7 +388,8 @@ var _ = ginkgo.Describe("DisaggregatedSet Webhook", func() {
 					WorkerTemplateAnnotation(leaderworkersetv1.SubGroupExclusiveKeyAnnotationKey, "cloud.com/rack").
 					WorkerTemplateAnnotation(kueue.PodSetRequiredTopologyAnnotation, "cloud.com/block")).
 				Obj()
-			gomega.Expect(k8sClient.Create(ctx, ds)).To(integration.BeForbiddenErrorWithMessage("spec.roles[0].spec.leaderWorkerTemplate.workerTemplate.metadata.annotations[" + leaderworkersetv1.SubGroupExclusiveKeyAnnotationKey + "]"))
+			gomega.Expect(k8sClient.Create(ctx, ds)).
+				To(integration.BeForbiddenErrorWithMessage("spec.roles[0].spec.leaderWorkerTemplate.workerTemplate.metadata.annotations[" + leaderworkersetv1.SubGroupExclusiveKeyAnnotationKey + "]"))
 		})
 
 		ginkgo.It("should accept the annotation on a role without TAS annotations", func() {
@@ -568,7 +569,8 @@ var _ = ginkgo.Describe("DisaggregatedSet Webhook", func() {
 				// A dry run keeps the DisaggregatedSet unchanged when the webhook does
 				// not see the LimitRange yet, so that the next attempt still turns the
 				// init container into a sidecar.
-				g.Expect(k8sClient.Update(ctx, ds, client.DryRunAll)).To(integration.BeForbiddenErrorWithMessage("spec.roles[0].spec.leaderWorkerTemplate.workerTemplate.spec: Forbidden: " + jobframework.EffectiveRequestsChangedErrMessage + " (per pod: cpu: 2 -> 3)"))
+				g.Expect(k8sClient.Update(ctx, ds, client.DryRunAll)).
+					To(integration.BeForbiddenErrorWithMessage("spec.roles[0].spec.leaderWorkerTemplate.workerTemplate.spec: Forbidden: " + jobframework.EffectiveRequestsChangedErrMessage + " (per pod: cpu: 2 -> 3)"))
 			}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
 		})
 	})

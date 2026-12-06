@@ -181,7 +181,8 @@ var _ = ginkgo.Describe("StatefulSet Webhook", func() {
 					// A dry run keeps the StatefulSet unchanged when the webhook does not
 					// see the LimitRange yet, so that the next attempt still turns the init
 					// container into a sidecar.
-					g.Expect(k8sClient.Update(ctx, created, client.DryRunAll)).To(integration.BeForbiddenErrorWithMessage("spec.template.spec: Forbidden: " + jobframework.EffectiveRequestsChangedErrMessage + " (per pod: cpu: 2 -> 3)"))
+					g.Expect(k8sClient.Update(ctx, created, client.DryRunAll)).
+						To(integration.BeForbiddenErrorWithMessage("spec.template.spec: Forbidden: " + jobframework.EffectiveRequestsChangedErrMessage + " (per pod: cpu: 2 -> 3)"))
 				}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
 			})
 		})
