@@ -76,7 +76,6 @@ import (
 	"sigs.k8s.io/kueue/pkg/controller/jobframework"
 	"sigs.k8s.io/kueue/pkg/features"
 	utildqo "sigs.k8s.io/kueue/pkg/util/dqo"
-	utillogging "sigs.k8s.io/kueue/pkg/util/logging"
 	"sigs.k8s.io/kueue/pkg/util/roletracker"
 	utilwait "sigs.k8s.io/kueue/pkg/util/wait"
 	"sigs.k8s.io/kueue/pkg/workload"
@@ -201,7 +200,7 @@ type remoteClient struct {
 	origin       string
 	adapters     map[string]jobframework.MultiKueueAdapter
 
-	watchEstablishing atomic.Bool
+	watchEstablishing map[string]*atomic.Bool
 
 	connState connectionState
 
@@ -226,11 +225,11 @@ type remoteClient struct {
 	mu sync.RWMutex
 }
 
-// connectionState holds a remote client's connection status. Its own mutex guards the fields
-// so connected and disconnectedSince are always read and updated together.
+// connectionState holds a remote client's connection status. Its own mutex guards the fields.
 type connectionState struct {
-	mu        sync.RWMutex
-	connected bool
+	mu                     sync.RWMutex
+	connected              bool
+	pendingDisconnectSince *time.Time
 	// disconnectedSince is when the client last became disconnected: the watch dropping, or the
 	// client's creation for one that has never connected. It becomes nil only when a fully
 	// established connection (markConnected) clears it, and is preserved across failed reconnect
@@ -256,6 +255,24 @@ func (c *connectionState) markConnected() {
 	defer c.mu.Unlock()
 	c.connected = true
 	c.disconnectedSince = nil
+	c.pendingDisconnectSince = nil
+}
+
+// recordPendingDisconnect records when the Workload watch ended without yet marking the worker
+// disconnected. A successful replacement watch clears this time; a failed replacement uses it to
+// start the worker-lost grace period from the original watch loss.
+func (c *connectionState) recordPendingDisconnect(now time.Time) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.connected && c.pendingDisconnectSince == nil {
+		c.pendingDisconnectSince = &now
+	}
+}
+
+func (c *connectionState) clearPendingDisconnect() {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.pendingDisconnectSince = nil
 }
 
 // markDisconnected transitions to disconnected, recording now as the first-drop time only if
@@ -267,8 +284,13 @@ func (c *connectionState) markDisconnected(now time.Time) (wasConnected bool) {
 	wasConnected = c.connected
 	c.connected = false
 	if c.disconnectedSince == nil {
-		c.disconnectedSince = &now
+		if c.pendingDisconnectSince != nil {
+			c.disconnectedSince = c.pendingDisconnectSince
+		} else {
+			c.disconnectedSince = &now
+		}
 	}
+	c.pendingDisconnectSince = nil
 	return wasConnected
 }
 
@@ -407,9 +429,9 @@ func (rc *remoteClient) updateConfigAndRefreshWatchers(watchCtx context.Context,
 
 	rc.setClient(remoteClient)
 
-	// Establish every watch before marking the client connected: each establishWatcher call
+	// Attempt to establish every watch before marking the client connected: each establishWatcher call
 	// only opens the watch and returns a func that begins consuming it. We invoke those funcs
-	// only after markConnected, so connected flips exactly once all watches are up and no watch
+	// only after markConnected, so no watch
 	// goroutine delivers an event while the client still looks disconnected.
 	var startWatcherCallbacks []func()
 
@@ -430,13 +452,11 @@ func (rc *remoteClient) updateConfigAndRefreshWatchers(watchCtx context.Context,
 		}
 		startWatcher, err := rc.establishWatcher(watchCtx, kind, watcher)
 		if err != nil {
-			if errors.Is(err, errWatchEstablishInProgress) {
-				return false, rc.deferConnAttempt(retryIncrement), err
-			}
-			// not being able to setup a watcher is not ideal but we can function with only the wl watcher.
-			// however let's not accept this for now.
-			err = fmt.Errorf("establishing watcher for %s: %w", kind, err)
-			return false, rc.increaseFailedConnAttempt(), utillogging.ErrorWithValues(err, "watchKind", kind)
+			// Not being able to set up an adapter watcher is not ideal, but the
+			// Workload watcher is sufficient to keep the worker connected.
+			ctrl.LoggerFrom(watchCtx).Error(err, "Unable to establish the watcher", "watchKind", kind)
+			startWatcherCallbacks = append(startWatcherCallbacks, rc.startWatcher(watchCtx, kind, watcher, nil))
+			continue
 		}
 		startWatcherCallbacks = append(startWatcherCallbacks, startWatcher)
 	}
@@ -551,26 +571,80 @@ func establishWatch(
 }
 
 func (rc *remoteClient) establishWatcher(ctx context.Context, kind string, w jobframework.MultiKueueWatcher) (func(), error) {
-	log := ctrl.LoggerFrom(ctx).WithValues("watchKind", kind)
-	shouldWatchHonorsCancellation := rc.config == nil || rc.config.RestConfig == nil || rc.config.RestConfig.ExecProvider == nil
-	newWatcher, err := establishWatch(ctx, rc.client, w.GetEmptyList(), rc.origin, establishBackoff.WaitTime(int(rc.failedConnAttempts)+1), &rc.watchEstablishing, shouldWatchHonorsCancellation)
+	newWatcher, err := rc.newWatcher(ctx, kind, w)
 	if err != nil {
 		return nil, err
 	}
+	return rc.startWatcher(ctx, kind, w, newWatcher), nil
+}
 
+func (rc *remoteClient) newWatcher(ctx context.Context, kind string, w jobframework.MultiKueueWatcher) (watch.Interface, error) {
+	shouldWatchHonorsCancellation := rc.config == nil || rc.config.RestConfig == nil || rc.config.RestConfig.ExecProvider == nil
+	return establishWatch(ctx, rc.getClient(), w.GetEmptyList(), rc.origin, establishBackoff.WaitTime(int(rc.getFailedConnAttempts())+1), rc.watchEstablishingFor(kind), shouldWatchHonorsCancellation)
+}
+
+func (rc *remoteClient) watchEstablishingFor(kind string) *atomic.Bool {
+	rc.mu.Lock()
+	defer rc.mu.Unlock()
+	if rc.watchEstablishing == nil {
+		rc.watchEstablishing = make(map[string]*atomic.Bool)
+	}
+	if establishing, found := rc.watchEstablishing[kind]; found {
+		return establishing
+	}
+	establishing := &atomic.Bool{}
+	rc.watchEstablishing[kind] = establishing
+	return establishing
+}
+
+// startWatcher returns a callback that starts a watcher and keeps it alive until its context is cancelled.
+// A Workload watcher is required to consider the worker connected. Other watcher failures are retried
+// independently, so a problem with one job kind cannot evict workloads for every other kind.
+func (rc *remoteClient) startWatcher(ctx context.Context, kind string, w jobframework.MultiKueueWatcher, initialWatcher watch.Interface) func() {
+	log := ctrl.LoggerFrom(ctx).WithValues("watchKind", kind)
+	_, isWorkloadWatcher := w.(*workloadKueueWatcher)
 	return func() {
 		rc.runWatcher(func() {
-			log.V(3).Info("Starting watch")
-			rc.consumeWatch(ctx, log, newWatcher, w)
-			log.V(3).Info("Watch ended", "ctxErr", ctx.Err())
-			if ctx.Err() == nil {
-				if wasConnected := rc.connState.markDisconnected(rc.clock.Now()); wasConnected {
-					log.V(1).Info("Lost the watch on the worker cluster, queueing a reconcile to reconnect")
-					rc.queueWatchEndedEvent(ctx)
+			watcher := initialWatcher
+			var failedAttempts uint
+			for ctx.Err() == nil {
+				if watcher == nil {
+					var err error
+					watcher, err = rc.newWatcher(ctx, kind, w)
+					if err != nil {
+						if isWorkloadWatcher {
+							if wasConnected := rc.connState.markDisconnected(rc.clock.Now()); wasConnected {
+								log.V(1).Info("Lost the watch on the worker cluster, queueing a reconcile to reconnect")
+								rc.queueWatchEndedEvent(ctx)
+							}
+							return
+						}
+						failedAttempts++
+						log.Error(err, "Unable to establish the watcher; retrying", "retryAfter", retryAfter(failedAttempts))
+						select {
+						case <-ctx.Done():
+							return
+						case <-time.After(retryAfter(failedAttempts)):
+						}
+						continue
+					}
+					failedAttempts = 0
+					if isWorkloadWatcher && ctx.Err() == nil {
+						rc.connState.clearPendingDisconnect()
+					}
 				}
+
+				log.V(3).Info("Starting watch")
+				rc.consumeWatch(ctx, log, watcher, w)
+				watcher.Stop()
+				log.V(3).Info("Watch ended", "ctxErr", ctx.Err())
+				if isWorkloadWatcher && ctx.Err() == nil {
+					rc.connState.recordPendingDisconnect(rc.clock.Now())
+				}
+				watcher = nil
 			}
 		})
-	}, nil
+	}
 }
 
 // consumeWatch dispatches events until the watch ends or ctx is cancelled. Cancelling does
