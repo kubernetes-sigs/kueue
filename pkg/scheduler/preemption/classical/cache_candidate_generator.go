@@ -208,7 +208,7 @@ func (c *cacheCandidateIterator) Next(borrow bool) (*workload.Info, string) {
 
 			wl := b.top()
 			b.advance()
-			if _, ok := c.advanceToEligible(b, borrow); ok {
+			if !b.empty() {
 				c.segmentHeap.push(b)
 			}
 			return wl, variant.PreemptionReason()
