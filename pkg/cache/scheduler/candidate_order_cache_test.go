@@ -22,8 +22,6 @@ import (
 	"testing"
 	"time"
 
-	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-
 	kueue "sigs.k8s.io/kueue/apis/kueue/v1beta2"
 	utiltesting "sigs.k8s.io/kueue/pkg/util/testing"
 	utiltestingapi "sigs.k8s.io/kueue/pkg/util/testing/v1beta2"
@@ -61,14 +59,9 @@ func names(infos []*workload.Info) []string {
 // by the comparator with the evicted prefix length recorded.
 func TestBuildCandidateOrderEntry(t *testing.T) {
 	_, log := utiltesting.ContextWithLog(t)
-	evicted := utiltestingapi.MakeWorkload("", "ns").Condition(metav1.Condition{
-		Type:               kueue.WorkloadEvicted,
-		Status:             metav1.ConditionTrue,
-		Reason:             "test",
-		LastTransitionTime: metav1.NewTime(time.Now()),
-	})
-	e1 := workload.NewInfo(log, evicted.Clone().Name("e1").Obj())
-	e2 := workload.NewInfo(log, evicted.Clone().Name("e2").Obj())
+	now := time.Now()
+	e1 := workload.NewInfo(log, utiltestingapi.MakeWorkload("e1", "ns").EvictedAt(now).Obj())
+	e2 := workload.NewInfo(log, utiltestingapi.MakeWorkload("e2", "ns").EvictedAt(now).Obj())
 	n1 := workload.NewInfo(log, utiltestingapi.MakeWorkload("n1", "ns").Obj())
 	n2 := workload.NewInfo(log, utiltestingapi.MakeWorkload("n2", "ns").Obj())
 
@@ -112,15 +105,9 @@ func TestBuildCandidateOrderEntry(t *testing.T) {
 func TestGetBuildsThenReuses(t *testing.T) {
 	_, log := utiltesting.ContextWithLog(t)
 	cache := newCandidateOrderCache()
-	evicted := utiltestingapi.MakeWorkload("", "ns").Condition(metav1.Condition{
-		Type:               kueue.WorkloadEvicted,
-		Status:             metav1.ConditionTrue,
-		Reason:             "test",
-		LastTransitionTime: metav1.NewTime(time.Now()),
-	})
 	cq := cqWith("cq",
 		workload.NewInfo(log, utiltestingapi.MakeWorkload("n1", "ns").Obj()),
-		workload.NewInfo(log, evicted.Clone().Name("e1").Obj()))
+		workload.NewInfo(log, utiltestingapi.MakeWorkload("e1", "ns").EvictedAt(time.Now()).Obj()))
 
 	var first []*workload.Info
 	t.Run("miss builds and returns sorted order", func(t *testing.T) {
@@ -235,15 +222,9 @@ func TestMatches(t *testing.T) {
 func TestWarm(t *testing.T) {
 	_, log := utiltesting.ContextWithLog(t)
 	cache := newCandidateOrderCache()
-	evicted := utiltestingapi.MakeWorkload("", "ns").Condition(metav1.Condition{
-		Type:               kueue.WorkloadEvicted,
-		Status:             metav1.ConditionTrue,
-		Reason:             "test",
-		LastTransitionTime: metav1.NewTime(time.Now()),
-	})
 	cqA := cqWith("a",
 		workload.NewInfo(log, utiltestingapi.MakeWorkload("n1", "ns").Obj()),
-		workload.NewInfo(log, evicted.Clone().Name("e1").Obj()))
+		workload.NewInfo(log, utiltestingapi.MakeWorkload("e1", "ns").EvictedAt(time.Now()).Obj()))
 	cqB := cqWith("b", workload.NewInfo(log, utiltestingapi.MakeWorkload("n2", "ns").Obj()))
 
 	t.Run("populates entries for all CQs", func(t *testing.T) {
@@ -273,14 +254,9 @@ func TestWarm(t *testing.T) {
 // so they form a prefix whose length the binary search must find exactly.
 func TestEvictedPrefixLen(t *testing.T) {
 	_, log := utiltesting.ContextWithLog(t)
-	evicted := utiltestingapi.MakeWorkload("", "ns").Condition(metav1.Condition{
-		Type:               kueue.WorkloadEvicted,
-		Status:             metav1.ConditionTrue,
-		Reason:             "test",
-		LastTransitionTime: metav1.NewTime(time.Now()),
-	})
-	e1 := workload.NewInfo(log, evicted.Clone().Name("e1").Obj())
-	e2 := workload.NewInfo(log, evicted.Clone().Name("e2").Obj())
+	now := time.Now()
+	e1 := workload.NewInfo(log, utiltestingapi.MakeWorkload("e1", "ns").EvictedAt(now).Obj())
+	e2 := workload.NewInfo(log, utiltestingapi.MakeWorkload("e2", "ns").EvictedAt(now).Obj())
 	n1 := workload.NewInfo(log, utiltestingapi.MakeWorkload("n1", "ns").Obj())
 	n2 := workload.NewInfo(log, utiltestingapi.MakeWorkload("n2", "ns").Obj())
 

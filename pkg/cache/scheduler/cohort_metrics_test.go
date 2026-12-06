@@ -2096,38 +2096,10 @@ func TestCohortAdmittedWorkloadsRelabelSynchronizesWithCacheLock(t *testing.T) {
 		Obj()
 	now := time.Now()
 	requested := utiltestingapi.MakeWorkload("", "ns").Request(corev1.ResourceCPU, "1")
-	alpha0 := requested.Clone().Name("cq-alpha-wl-0").
-		ReserveQuotaAt(utiltestingapi.MakeAdmission("cq-alpha").
-			PodSets(utiltestingapi.MakePodSetAssignment(kueue.DefaultPodSetName).
-				Assignment(corev1.ResourceCPU, "default", "1").
-				Obj()).
-			Obj(), now).
-		AdmittedAt(true, now).
-		Obj()
-	beta0 := requested.Clone().Name("cq-beta-wl-0").
-		ReserveQuotaAt(utiltestingapi.MakeAdmission("cq-beta").
-			PodSets(utiltestingapi.MakePodSetAssignment(kueue.DefaultPodSetName).
-				Assignment(corev1.ResourceCPU, "default", "1").
-				Obj()).
-			Obj(), now).
-		AdmittedAt(true, now).
-		Obj()
-	alpha1 := requested.Clone().Name("cq-alpha-wl-1").
-		ReserveQuotaAt(utiltestingapi.MakeAdmission("cq-alpha").
-			PodSets(utiltestingapi.MakePodSetAssignment(kueue.DefaultPodSetName).
-				Assignment(corev1.ResourceCPU, "default", "1").
-				Obj()).
-			Obj(), now).
-		AdmittedAt(true, now).
-		Obj()
-	beta1 := requested.Clone().Name("cq-beta-wl-1").
-		ReserveQuotaAt(utiltestingapi.MakeAdmission("cq-beta").
-			PodSets(utiltestingapi.MakePodSetAssignment(kueue.DefaultPodSetName).
-				Assignment(corev1.ResourceCPU, "default", "1").
-				Obj()).
-			Obj(), now).
-		AdmittedAt(true, now).
-		Obj()
+	alpha0 := requested.Clone().Name("cq-alpha-wl-0").SimpleReserveQuota("cq-alpha", "default", now).AdmittedAt(true, now).Obj()
+	beta0 := requested.Clone().Name("cq-beta-wl-0").SimpleReserveQuota("cq-beta", "default", now).AdmittedAt(true, now).Obj()
+	alpha1 := requested.Clone().Name("cq-alpha-wl-1").SimpleReserveQuota("cq-alpha", "default", now).AdmittedAt(true, now).Obj()
+	beta1 := requested.Clone().Name("cq-beta-wl-1").SimpleReserveQuota("cq-beta", "default", now).AdmittedAt(true, now).Obj()
 	for _, item := range []struct {
 		cq *kueue.ClusterQueue
 		wl *kueue.Workload

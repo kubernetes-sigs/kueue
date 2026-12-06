@@ -1262,21 +1262,17 @@ func (f *fakePreemptionFilter) MayFit() bool {
 func TestScheduleWorkload(t *testing.T) {
 	const ns = "default"
 
-	nodes := []*corev1.Node{testingnode.MakeNode("node1").
-		Label(corev1.LabelHostname, "node1").
-		StatusAllocatable(corev1.ResourceList{
-			corev1.ResourceCPU:  resource.MustParse("4"),
-			corev1.ResourcePods: resource.MustParse("10"),
-		}).
-		Ready().
-		Obj(), testingnode.MakeNode("node2").
-		Label(corev1.LabelHostname, "node2").
-		StatusAllocatable(corev1.ResourceList{
-			corev1.ResourceCPU:  resource.MustParse("4"),
-			corev1.ResourcePods: resource.MustParse("10"),
-		}).
-		Ready().
-		Obj()}
+	baseNode := testingnode.MakeNode("").
+		StatusAllocatable(corev1.ResourceList{corev1.ResourcePods: resource.MustParse("10")}).
+		Ready()
+	nodes := []*corev1.Node{
+		baseNode.Clone().Name("node1").Label(corev1.LabelHostname, "node1").
+			StatusAllocatable(corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("4")}).
+			Obj(),
+		baseNode.Clone().Name("node2").Label(corev1.LabelHostname, "node2").
+			StatusAllocatable(corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("4")}).
+			Obj(),
+	}
 
 	// node1Blocker holds host port 8080 on node1, so a Pod asking for that port can
 	// only go to node2.
@@ -1418,21 +1414,14 @@ func TestScheduleWorkload(t *testing.T) {
 			wantError: errors.New(`failed to schedule other pod from a pod group: running PreFilter plugin "TestPreFilterError": injected PreFilter error for pod errors`),
 		},
 		"node resources: only one of two pods fits: the workload fails": {
-			nodes: []*corev1.Node{testingnode.MakeNode("node1").
-				Label(corev1.LabelHostname, "node1").
-				StatusAllocatable(corev1.ResourceList{
-					corev1.ResourceCPU:  resource.MustParse("4"),
-					corev1.ResourcePods: resource.MustParse("10"),
-				}).
-				Ready().
-				Obj(), testingnode.MakeNode("node2").
-				Label(corev1.LabelHostname, "node2").
-				StatusAllocatable(corev1.ResourceList{
-					corev1.ResourceCPU:  resource.MustParse("8"),
-					corev1.ResourcePods: resource.MustParse("10"),
-				}).
-				Ready().
-				Obj()},
+			nodes: []*corev1.Node{
+				baseNode.Clone().Name("node1").Label(corev1.LabelHostname, "node1").
+					StatusAllocatable(corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("4")}).
+					Obj(),
+				baseNode.Clone().Name("node2").Label(corev1.LabelHostname, "node2").
+					StatusAllocatable(corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("8")}).
+					Obj(),
+			},
 			podGroups: []*schedulingv1beta1.PodGroup{testingpodgroup.MakePodGroup("pg", ns).GangMinCount(2).Obj()},
 			pods: []*corev1.Pod{
 				testingpod.MakePod("p1", ns).
@@ -1453,21 +1442,14 @@ func TestScheduleWorkload(t *testing.T) {
 		},
 		// Ensure 6cpu pod ends up on the 8cpu node, and 3cpu pod on the 4cpu node.
 		"node resources: pods are assigned to nodes that can fit them": {
-			nodes: []*corev1.Node{testingnode.MakeNode("node1").
-				Label(corev1.LabelHostname, "node1").
-				StatusAllocatable(corev1.ResourceList{
-					corev1.ResourceCPU:  resource.MustParse("4"),
-					corev1.ResourcePods: resource.MustParse("10"),
-				}).
-				Ready().
-				Obj(), testingnode.MakeNode("node2").
-				Label(corev1.LabelHostname, "node2").
-				StatusAllocatable(corev1.ResourceList{
-					corev1.ResourceCPU:  resource.MustParse("8"),
-					corev1.ResourcePods: resource.MustParse("10"),
-				}).
-				Ready().
-				Obj()},
+			nodes: []*corev1.Node{
+				baseNode.Clone().Name("node1").Label(corev1.LabelHostname, "node1").
+					StatusAllocatable(corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("4")}).
+					Obj(),
+				baseNode.Clone().Name("node2").Label(corev1.LabelHostname, "node2").
+					StatusAllocatable(corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("8")}).
+					Obj(),
+			},
 			podGroups: []*schedulingv1beta1.PodGroup{testingpodgroup.MakePodGroup("pg", ns).GangMinCount(2).Obj()},
 			pods: []*corev1.Pod{
 				testingpod.MakePod("p1", ns).
@@ -1721,14 +1703,11 @@ func TestScheduleWorkload(t *testing.T) {
 			wantPreempted: []workload.Reference{wlRef("victim-wl")},
 		},
 		"preemption: workload fits after preempting ordered candidate workloads": {
-			nodes: []*corev1.Node{testingnode.MakeNode("node1").
-				Label(corev1.LabelHostname, "node1").
-				StatusAllocatable(corev1.ResourceList{
-					corev1.ResourceCPU:  resource.MustParse("10"),
-					corev1.ResourcePods: resource.MustParse("10"),
-				}).
-				Ready().
-				Obj()},
+			nodes: []*corev1.Node{
+				baseNode.Clone().Name("node1").Label(corev1.LabelHostname, "node1").
+					StatusAllocatable(corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("10")}).
+					Obj(),
+			},
 			existingPods: []*corev1.Pod{
 				testingpod.MakePod("victim-1-pod", ns).
 					UID("victim-1-uid").
@@ -1775,14 +1754,11 @@ func TestScheduleWorkload(t *testing.T) {
 			wantPreempted: []workload.Reference{wlRef("victim-2")},
 		},
 		"preemption: fails when candidate workloads do not free enough resources": {
-			nodes: []*corev1.Node{testingnode.MakeNode("node1").
-				Label(corev1.LabelHostname, "node1").
-				StatusAllocatable(corev1.ResourceList{
-					corev1.ResourceCPU:  resource.MustParse("6"),
-					corev1.ResourcePods: resource.MustParse("10"),
-				}).
-				Ready().
-				Obj()},
+			nodes: []*corev1.Node{
+				baseNode.Clone().Name("node1").Label(corev1.LabelHostname, "node1").
+					StatusAllocatable(corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("6")}).
+					Obj(),
+			},
 			existingPods: []*corev1.Pod{
 				testingpod.MakePod("victim-1-pod", ns).
 					UID("victim-1-uid").
@@ -1859,14 +1835,11 @@ func TestScheduleWorkload(t *testing.T) {
 			wantPreempted: []workload.Reference{wlRef("victim-2")},
 		},
 		"preemption with filter: node-level fit needs one victim, filter requires both victims": {
-			nodes: []*corev1.Node{testingnode.MakeNode("node1").
-				Label(corev1.LabelHostname, "node1").
-				StatusAllocatable(corev1.ResourceList{
-					corev1.ResourceCPU:  resource.MustParse("6"),
-					corev1.ResourcePods: resource.MustParse("10"),
-				}).
-				Ready().
-				Obj()},
+			nodes: []*corev1.Node{
+				baseNode.Clone().Name("node1").Label(corev1.LabelHostname, "node1").
+					StatusAllocatable(corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("6")}).
+					Obj(),
+			},
 			existingPods: []*corev1.Pod{
 				testingpod.MakePod("victim-1-pod", ns).
 					UID("victim-1-uid").
@@ -1909,14 +1882,11 @@ func TestScheduleWorkload(t *testing.T) {
 			wantPreempted: []workload.Reference{wlRef("victim-1"), wlRef("victim-2")},
 		},
 		"preemption with filter: preempts candidate workload without pods to free quota": {
-			nodes: []*corev1.Node{testingnode.MakeNode("node1").
-				Label(corev1.LabelHostname, "node1").
-				StatusAllocatable(corev1.ResourceList{
-					corev1.ResourceCPU:  resource.MustParse("6"),
-					corev1.ResourcePods: resource.MustParse("10"),
-				}).
-				Ready().
-				Obj()},
+			nodes: []*corev1.Node{
+				baseNode.Clone().Name("node1").Label(corev1.LabelHostname, "node1").
+					StatusAllocatable(corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("6")}).
+					Obj(),
+			},
 			podGroups: []*schedulingv1beta1.PodGroup{testingpodgroup.MakePodGroup("pg", ns).GangMinCount(1).Obj()},
 			pods:      []*corev1.Pod{portPod.Clone().Name("p").UID("p-uid").SchedulingGroup("pg").Obj()},
 			scheduleOpts: []simulator.ScheduleOption{
@@ -1931,14 +1901,11 @@ func TestScheduleWorkload(t *testing.T) {
 			wantPreempted: []workload.Reference{wlRef("podless-victim")},
 		},
 		"preemption with filter: fails when preempting candidate workload without pods does not satisfy filter": {
-			nodes: []*corev1.Node{testingnode.MakeNode("node1").
-				Label(corev1.LabelHostname, "node1").
-				StatusAllocatable(corev1.ResourceList{
-					corev1.ResourceCPU:  resource.MustParse("6"),
-					corev1.ResourcePods: resource.MustParse("10"),
-				}).
-				Ready().
-				Obj()},
+			nodes: []*corev1.Node{
+				baseNode.Clone().Name("node1").Label(corev1.LabelHostname, "node1").
+					StatusAllocatable(corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("6")}).
+					Obj(),
+			},
 			podGroups: []*schedulingv1beta1.PodGroup{testingpodgroup.MakePodGroup("pg", ns).GangMinCount(1).Obj()},
 			pods:      []*corev1.Pod{portPod.Clone().Name("p").UID("p-uid").SchedulingGroup("pg").Obj()},
 			scheduleOpts: []simulator.ScheduleOption{

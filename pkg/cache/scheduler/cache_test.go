@@ -3218,6 +3218,18 @@ func TestUpdateWorkloadIfUnchanged(t *testing.T) {
 		Obj()
 	baseWl := utiltestingapi.MakeWorkload("wl", "ns").
 		PodSets(*utiltestingapi.MakePodSet("main", 1).Request(corev1.ResourceCPU, "1").Obj())
+	onDemandWl := baseWl.Clone().
+		ReserveQuotaAt(utiltestingapi.MakeAdmission("cq").
+			PodSets(utiltestingapi.MakePodSetAssignment("main").
+				Assignment(corev1.ResourceCPU, "on-demand", "1").
+				Obj()).
+			Obj(), now)
+	spotWl := baseWl.Clone().
+		ReserveQuotaAt(utiltestingapi.MakeAdmission("cq").
+			PodSets(utiltestingapi.MakePodSetAssignment("main").
+				Assignment(corev1.ResourceCPU, "spot", "1").
+				Obj()).
+			Obj(), now)
 
 	cases := map[string]struct {
 		cached *kueue.Workload
@@ -3234,14 +3246,8 @@ func TestUpdateWorkloadIfUnchanged(t *testing.T) {
 		wantUsage       resources.FlavorResourceQuantities
 	}{
 		"same resourceVersion replaces the cached workload": {
-			cached: baseWl.Clone().
-				ResourceVersion("1").
-				ReserveQuotaAt(utiltestingapi.MakeAdmission("cq").PodSets(utiltestingapi.MakePodSetAssignment("main").Assignment(corev1.ResourceCPU, "on-demand", "1").Obj()).Obj(), now).
-				Obj(),
-			update: baseWl.Clone().
-				ResourceVersion("1").
-				ReserveQuotaAt(utiltestingapi.MakeAdmission("cq").PodSets(utiltestingapi.MakePodSetAssignment("main").Assignment(corev1.ResourceCPU, "spot", "1").Obj()).Obj(), now).
-				Obj(),
+			cached:      onDemandWl.Clone().ResourceVersion("1").Obj(),
+			update:      spotWl.Clone().ResourceVersion("1").Obj(),
 			wantUpdated: true,
 			wantRV:      "1",
 			wantUsage: resources.FlavorResourceQuantities{
@@ -3249,14 +3255,8 @@ func TestUpdateWorkloadIfUnchanged(t *testing.T) {
 			},
 		},
 		"different resourceVersion leaves the cached workload unchanged": {
-			cached: baseWl.Clone().
-				ResourceVersion("2").
-				ReserveQuotaAt(utiltestingapi.MakeAdmission("cq").PodSets(utiltestingapi.MakePodSetAssignment("main").Assignment(corev1.ResourceCPU, "on-demand", "1").Obj()).Obj(), now).
-				Obj(),
-			update: baseWl.Clone().
-				ResourceVersion("1").
-				ReserveQuotaAt(utiltestingapi.MakeAdmission("cq").PodSets(utiltestingapi.MakePodSetAssignment("main").Assignment(corev1.ResourceCPU, "spot", "1").Obj()).Obj(), now).
-				Obj(),
+			cached:      onDemandWl.Clone().ResourceVersion("2").Obj(),
+			update:      spotWl.Clone().ResourceVersion("1").Obj(),
 			wantUpdated: false,
 			wantRV:      "2",
 			wantUsage: resources.FlavorResourceQuantities{
@@ -3264,69 +3264,39 @@ func TestUpdateWorkloadIfUnchanged(t *testing.T) {
 			},
 		},
 		"workload not in the cache is not added": {
-			update: baseWl.Clone().
-				ResourceVersion("1").
-				ReserveQuotaAt(utiltestingapi.MakeAdmission("cq").PodSets(utiltestingapi.MakePodSetAssignment("main").Assignment(corev1.ResourceCPU, "spot", "1").Obj()).Obj(), now).
-				Obj(),
+			update:      spotWl.Clone().ResourceVersion("1").Obj(),
 			wantUpdated: false,
 		},
 		"workload from a removed ClusterQueue is not re-added": {
-			cached: baseWl.Clone().
-				ResourceVersion("1").
-				ReserveQuotaAt(utiltestingapi.MakeAdmission("cq").PodSets(utiltestingapi.MakePodSetAssignment("main").Assignment(corev1.ResourceCPU, "on-demand", "1").Obj()).Obj(), now).
-				Obj(),
+			cached:             onDemandWl.Clone().ResourceVersion("1").Obj(),
 			deleteClusterQueue: true,
-			update: baseWl.Clone().
-				ResourceVersion("1").
-				ReserveQuotaAt(utiltestingapi.MakeAdmission("cq").PodSets(utiltestingapi.MakePodSetAssignment("main").Assignment(corev1.ResourceCPU, "spot", "1").Obj()).Obj(), now).
-				Obj(),
-			wantUpdated: false,
+			update:             spotWl.Clone().ResourceVersion("1").Obj(),
+			wantUpdated:        false,
 		},
 		"workload from a re-created ClusterQueue that misses it is not added": {
-			cached: baseWl.Clone().
-				ResourceVersion("1").
-				ReserveQuotaAt(utiltestingapi.MakeAdmission("cq").PodSets(utiltestingapi.MakePodSetAssignment("main").Assignment(corev1.ResourceCPU, "on-demand", "1").Obj()).Obj(), now).
-				Obj(),
+			cached:               onDemandWl.Clone().ResourceVersion("1").Obj(),
 			deleteClusterQueue:   true,
 			recreateClusterQueue: true,
-			update: baseWl.Clone().
-				ResourceVersion("1").
-				ReserveQuotaAt(utiltestingapi.MakeAdmission("cq").PodSets(utiltestingapi.MakePodSetAssignment("main").Assignment(corev1.ResourceCPU, "spot", "1").Obj()).Obj(), now).
-				Obj(),
-			wantUpdated: false,
+			update:               spotWl.Clone().ResourceVersion("1").Obj(),
+			wantUpdated:          false,
 		},
 		"stale assignment to a removed ClusterQueue is left unchanged": {
-			cached: baseWl.Clone().
-				ResourceVersion("1").
-				ReserveQuotaAt(utiltestingapi.MakeAdmission("cq").PodSets(utiltestingapi.MakePodSetAssignment("main").Assignment(corev1.ResourceCPU, "on-demand", "1").Obj()).Obj(), now).
-				Obj(),
+			cached:             onDemandWl.Clone().ResourceVersion("1").Obj(),
 			deleteClusterQueue: true,
 			staleAssignment:    true,
-			update: baseWl.Clone().
-				ResourceVersion("1").
-				ReserveQuotaAt(utiltestingapi.MakeAdmission("cq").PodSets(utiltestingapi.MakePodSetAssignment("main").Assignment(corev1.ResourceCPU, "spot", "1").Obj()).Obj(), now).
-				Obj(),
-			wantUpdated: false,
+			update:             spotWl.Clone().ResourceVersion("1").Obj(),
+			wantUpdated:        false,
 		},
 		"stale assignment to a re-created ClusterQueue that misses it is left unchanged": {
-			cached: baseWl.Clone().
-				ResourceVersion("1").
-				ReserveQuotaAt(utiltestingapi.MakeAdmission("cq").PodSets(utiltestingapi.MakePodSetAssignment("main").Assignment(corev1.ResourceCPU, "on-demand", "1").Obj()).Obj(), now).
-				Obj(),
+			cached:               onDemandWl.Clone().ResourceVersion("1").Obj(),
 			deleteClusterQueue:   true,
 			recreateClusterQueue: true,
 			staleAssignment:      true,
-			update: baseWl.Clone().
-				ResourceVersion("1").
-				ReserveQuotaAt(utiltestingapi.MakeAdmission("cq").PodSets(utiltestingapi.MakePodSetAssignment("main").Assignment(corev1.ResourceCPU, "spot", "1").Obj()).Obj(), now).
-				Obj(),
-			wantUpdated: false,
+			update:               spotWl.Clone().ResourceVersion("1").Obj(),
+			wantUpdated:          false,
 		},
 		"admission naming a ClusterQueue that is not in the cache leaves the cached workload unchanged": {
-			cached: baseWl.Clone().
-				ResourceVersion("1").
-				ReserveQuotaAt(utiltestingapi.MakeAdmission("cq").PodSets(utiltestingapi.MakePodSetAssignment("main").Assignment(corev1.ResourceCPU, "on-demand", "1").Obj()).Obj(), now).
-				Obj(),
+			cached: onDemandWl.Clone().ResourceVersion("1").Obj(),
 			update: baseWl.Clone().ResourceVersion("1").
 				ReserveQuotaAt(utiltestingapi.MakeAdmission("missing").
 					PodSets(utiltestingapi.MakePodSetAssignment("main").
@@ -3341,14 +3311,8 @@ func TestUpdateWorkloadIfUnchanged(t *testing.T) {
 			},
 		},
 		"same resourceVersion without a quota reservation removes the workload": {
-			cached: baseWl.Clone().
-				ResourceVersion("1").
-				ReserveQuotaAt(utiltestingapi.MakeAdmission("cq").PodSets(utiltestingapi.MakePodSetAssignment("main").Assignment(corev1.ResourceCPU, "on-demand", "1").Obj()).Obj(), now).
-				Obj(),
-			update: utiltestingapi.MakeWorkload("wl", "ns").
-				ResourceVersion("1").
-				PodSets(*utiltestingapi.MakePodSet("main", 1).Request(corev1.ResourceCPU, "1").Obj()).
-				Obj(),
+			cached:      onDemandWl.Clone().ResourceVersion("1").Obj(),
+			update:      baseWl.Clone().ResourceVersion("1").Obj(),
 			wantUpdated: false,
 			wantRemoved: true,
 		},
