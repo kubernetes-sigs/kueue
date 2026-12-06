@@ -108,6 +108,8 @@ OPTIONAL_SHARD_SUFFIX = $(if $(UNIT_TOTAL_SHARDS),-shard-$(UNIT_SHARD_INDEX))
 # merged profile (hack/testing/merge-unit-coverage.sh) uses the shards'
 # filtered.cov as is.
 UNIT_COVERAGE_EXCLUDE := /zz_generated\.|^sigs\.k8s\.io/kueue/(client-go|internal/mocks|cmd/kueuectl/app/testing|test)/
+export UNIT_COVERAGE_EXCLUDE
+export GOPHERAGE
 
 ##@ Tests
 
@@ -138,7 +140,16 @@ test: gotestsum ## Run tests. Set UNIT_TOTAL_SHARDS and UNIT_SHARD_INDEX to run 
 # The shard count lives in that script (UNIT_COVERAGE_SHARDS).
 .PHONY: test-unit-coverage-merge
 test-unit-coverage-merge: gopherage gojq ## Merge the coverage of the unit shards that Prow ran on this job's refs (Prow only).
-	GOPHERAGE=$(GOPHERAGE) JQ=$(GOJQ) \
+	COVERAGE_KIND=unit GOPHERAGE=$(GOPHERAGE) JQ=$(GOJQ) \
+		$(PROJECT_DIR)/hack/testing/merge-unit-coverage.sh
+	@if [[ -n "$${E2E_COVERAGE_JOBS:-}" ]]; then \
+		COVERAGE_KIND=e2e GOPHERAGE=$(GOPHERAGE) JQ=$(GOJQ) \
+			$(PROJECT_DIR)/hack/testing/merge-unit-coverage.sh; \
+	fi
+
+.PHONY: test-e2e-coverage-merge
+test-e2e-coverage-merge: gopherage gojq ## Merge coverage-enabled e2e jobs into artifacts/e2e (Prow only).
+	COVERAGE_KIND=e2e GOPHERAGE=$(GOPHERAGE) JQ=$(GOJQ) \
 		$(PROJECT_DIR)/hack/testing/merge-unit-coverage.sh
 
 # Time budget for fuzzing each individual fuzz target.
@@ -1088,7 +1099,7 @@ ginkgo-top:
 
 .PHONY: setup-e2e-env
 # helm is added here only for an E2E_USE_HELM=true override; the -helm, Spark operator and DRA targets depend on it directly.
-setup-e2e-env: yq dep-crds kind $(if $(filter true,$(E2E_USE_HELM)),helm) ginkgo ginkgo-top kubectl ## Setup environment for e2e tests without running tests.
+setup-e2e-env: yq dep-crds kind $(if $(filter true,$(E2E_USE_HELM)),helm) $(if $(filter true,$(E2E_COVERAGE)),gopherage) ginkgo ginkgo-top kubectl ## Setup environment for e2e tests without running tests.
 	@echo "Setting up environment for e2e tests"
 
 .PHONY: test-e2e-kueueviz-local
