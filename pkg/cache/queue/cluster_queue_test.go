@@ -2411,11 +2411,13 @@ func TestRequeueHashTriggerByReason(t *testing.T) {
 func TestRequeueHashSkippedWithPreemptionConfig(t *testing.T) {
 	tests := map[string]struct {
 		preemptionConfigAnnotation string
+		configurablePreemptions    bool
 		reason                     RequeueReason
 		wantHash                   bool
 	}{
 		"preemption no candidates is not equivalent with a PreemptionConfig": {
 			preemptionConfigAnnotation: "my-preemption-config",
+			configurablePreemptions:    true,
 			reason:                     RequeueReasonPreemptionNoCandidates,
 			wantHash:                   false,
 		},
@@ -2425,13 +2427,20 @@ func TestRequeueHashSkippedWithPreemptionConfig(t *testing.T) {
 		},
 		"nofit is equivalent with a PreemptionConfig": {
 			preemptionConfigAnnotation: "my-preemption-config",
+			configurablePreemptions:    true,
 			reason:                     RequeueReasonNoFit,
+			wantHash:                   true,
+		},
+		"gate off ignores the PreemptionConfig annotation": {
+			preemptionConfigAnnotation: "my-preemption-config",
+			reason:                     RequeueReasonPreemptionNoCandidates,
 			wantHash:                   true,
 		},
 	}
 
 	for name, tc := range tests {
 		t.Run(name, func(t *testing.T) {
+			features.SetFeatureGateDuringTest(t, features.ConfigurablePreemptions, tc.configurablePreemptions)
 			ctx, log := utiltesting.ContextWithLog(t)
 			apiCQ := &kueue.ClusterQueue{
 				Spec: kueue.ClusterQueueSpec{

@@ -336,7 +336,13 @@ func (c *ClusterQueue) Update(apiCQ *kueue.ClusterQueue) error {
 	defer c.rwm.Unlock()
 	c.name = kueue.ClusterQueueReference(apiCQ.Name)
 	c.queueingStrategy = apiCQ.Spec.QueueingStrategy
-	c.preemptionConfigName = preemptionConfigName(apiCQ)
+	// The scheduler cache only reads the PreemptionConfig annotation when
+	// ConfigurablePreemptions is enabled; mirror that here so that with the
+	// gate off the queue also ignores the annotation and keeps bulk-moving
+	// equivalent workloads after PreemptionNoCandidates.
+	if features.Enabled(features.ConfigurablePreemptions) {
+		c.preemptionConfigName = preemptionConfigName(apiCQ)
+	}
 	nsSelector, err := metav1.LabelSelectorAsSelector(apiCQ.Spec.NamespaceSelector)
 	if err != nil {
 		return err
