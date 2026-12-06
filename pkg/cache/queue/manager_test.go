@@ -1073,6 +1073,99 @@ func TestRequeueWorkloadsCohortCycle(t *testing.T) {
 	}
 }
 
+func TestDeleteCohortRequeuesInadmissibleWorkloads(t *testing.T) {
+	cases := map[string]struct {
+		cohorts       []*kueue.Cohort
+		clusterQueues []*kueue.ClusterQueue
+		deleteCohort  kueue.CohortReference
+		wantRoots     sets.Set[kueue.CohortReference]
+	}{
+		"deleting a child with descendants requeues both trees": {
+			cohorts: []*kueue.Cohort{
+				utiltestingapi.MakeCohort("root").Obj(),
+				utiltestingapi.MakeCohort("parent").Parent("root").Obj(),
+				utiltestingapi.MakeCohort("child").Parent("parent").Obj(),
+				utiltestingapi.MakeCohort("grandchild").Parent("child").Obj(),
+			},
+			deleteCohort: "child",
+			wantRoots:    sets.New[kueue.CohortReference]("root", "child"),
+		},
+		"deleting a leaf requeues the surviving root": {
+			cohorts: []*kueue.Cohort{
+				utiltestingapi.MakeCohort("root").Obj(),
+				utiltestingapi.MakeCohort("leaf").Parent("root").Obj(),
+			},
+			deleteCohort: "leaf",
+			wantRoots:    sets.New[kueue.CohortReference]("root"),
+		},
+		"deleting a leaf also removes its empty implicit root": {
+			cohorts: []*kueue.Cohort{
+				utiltestingapi.MakeCohort("leaf").Parent("implicit-root").Obj(),
+			},
+			deleteCohort: "leaf",
+			wantRoots:    sets.New[kueue.CohortReference](),
+		},
+		"deleting an explicit root requeues its implicit replacement": {
+			cohorts: []*kueue.Cohort{
+				utiltestingapi.MakeCohort("root").Obj(),
+			},
+			clusterQueues: []*kueue.ClusterQueue{
+				utiltestingapi.MakeClusterQueue("cq").Cohort("root").Obj(),
+			},
+			deleteCohort: "root",
+			wantRoots:    sets.New[kueue.CohortReference]("root"),
+		},
+		"deleting a member of a cycle requeues the resulting root": {
+			cohorts: []*kueue.Cohort{
+				utiltestingapi.MakeCohort("a").Parent("b").Obj(),
+				utiltestingapi.MakeCohort("b").Parent("a").Obj(),
+			},
+			deleteCohort: "a",
+			wantRoots:    sets.New[kueue.CohortReference]("a"),
+		},
+		"deleting a child of a cycle only requeues its implicit replacement": {
+			cohorts: []*kueue.Cohort{
+				utiltestingapi.MakeCohort("a").Parent("b").Obj(),
+				utiltestingapi.MakeCohort("b").Parent("a").Obj(),
+				utiltestingapi.MakeCohort("child").Parent("a").Obj(),
+				utiltestingapi.MakeCohort("grandchild").Parent("child").Obj(),
+			},
+			deleteCohort: "child",
+			wantRoots:    sets.New[kueue.CohortReference]("child"),
+		},
+		"deleting a missing cohort does not requeue any tree": {
+			deleteCohort: "missing",
+			wantRoots:    sets.New[kueue.CohortReference](),
+		},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			ctx, _ := utiltesting.ContextWithLog(t)
+			manager, requeuer := NewManagerForUnitTestsWithRequeuer(utiltesting.NewFakeClient(), nil)
+			for _, cohort := range tc.cohorts {
+				manager.AddOrUpdateCohort(ctx, cohort)
+			}
+			for _, cq := range tc.clusterQueues {
+				if err := manager.AddClusterQueue(ctx, cq); err != nil {
+					t.Fatalf("Failed adding ClusterQueue %q: %v", cq.Name, err)
+				}
+			}
+			requeuer.ProcessRequeues(ctx)
+
+			manager.DeleteCohort(tc.deleteCohort)
+			if diff := gocmp.Diff(tc.wantRoots, requeuer.cohorts); diff != "" {
+				t.Errorf("Unexpected Cohort requeues after deletion (-want,+got):\n%s", diff)
+			}
+
+			requeuer.ProcessRequeues(ctx)
+			manager.DeleteCohort(tc.deleteCohort)
+			if diff := gocmp.Diff(sets.New[kueue.CohortReference](), requeuer.cohorts); diff != "" {
+				t.Errorf("Unexpected Cohort requeues after repeated deletion (-want,+got):\n%s", diff)
+			}
+		})
+	}
+}
+
 func TestQueueInadmissibleWorkloads(t *testing.T) {
 	now := time.Now()
 	cases := map[string]struct {
