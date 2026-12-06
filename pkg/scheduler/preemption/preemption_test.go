@@ -4395,7 +4395,7 @@ func TestPreemption(t *testing.T) {
 				recorder := &utiltesting.EventRecorder{}
 				preemptor := New(cl, workload.Ordering{}, recorder, nil, false, clocktesting.NewFakeClock(now), nil, preemptexpectations.New(), nil, nil)
 
-				beforeSnapshot, err := cqCache.Snapshot(ctx)
+				beforeSnapshot, err := cqCache.Snapshot(ctx, schdcache.WithoutSchedulerSimulator())
 				if err != nil {
 					t.Fatalf("unexpected error while building snapshot: %v", err)
 				}
@@ -4635,7 +4635,7 @@ func TestPreemptionWhenWorkloadModifiedConcurrently(t *testing.T) {
 				recorder := &utiltesting.EventRecorder{}
 				preemptor := New(cl, workload.Ordering{}, recorder, nil, false, clocktesting.NewFakeClock(now), nil, preemptexpectations.New(), nil, nil)
 
-				beforeSnapshot, err := cqCache.Snapshot(ctx)
+				beforeSnapshot, err := cqCache.Snapshot(ctx, schdcache.WithoutSchedulerSimulator())
 				if err != nil {
 					t.Fatalf("unexpected error while building snapshot: %v", err)
 				}

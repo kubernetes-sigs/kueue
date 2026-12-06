@@ -1127,7 +1127,7 @@ func TestConfigurablePreemptions(t *testing.T) {
 			recorder := &utiltesting.EventRecorder{}
 			preemptor := New(cl, workload.Ordering{}, recorder, tc.fairSharing, false, clocktesting.NewFakeClock(now), nil, preemptexpectations.New(), nil, nil)
 
-			beforeSnapshot, err := cqCache.Snapshot(ctx)
+			beforeSnapshot, err := cqCache.Snapshot(ctx, schdcache.WithoutSchedulerSimulator())
 			if err != nil {
 				t.Fatalf("unexpected error while building snapshot: %v", err)
 			}
@@ -1245,7 +1245,7 @@ func TestPreemptionOracleConfigurablePreemptions(t *testing.T) {
 			if err := cqCache.AddClusterQueue(ctx, clusterQueue); err != nil {
 				t.Fatalf("Couldn't add ClusterQueue to cache: %v", err)
 			}
-			beforeSnapshot, err := cqCache.Snapshot(ctx)
+			beforeSnapshot, err := cqCache.Snapshot(ctx, schdcache.WithoutSchedulerSimulator())
 			if err != nil {
 				t.Fatalf("unexpected error while building snapshot: %v", err)
 			}

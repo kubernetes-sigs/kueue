@@ -61,7 +61,7 @@ func (d *Dumper) DumpAll(ctx context.Context) {
 	defer func() {
 		log.Info("Ended dump")
 	}()
-	if snap, err := d.cache.Snapshot(ctx); err != nil {
+	if snap, err := d.cache.Snapshot(ctx, schdcache.WithoutSchedulerSimulator()); err != nil {
 		log.Error(err, "Failed to build snapshot")
 	} else {
 		snap.Log(log)

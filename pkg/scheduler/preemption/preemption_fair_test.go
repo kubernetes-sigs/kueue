@@ -17,6 +17,7 @@ limitations under the License.
 package preemption
 
 import (
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -2198,7 +2199,7 @@ func TestFairPreemptions(t *testing.T) {
 				PreemptionStrategies: tc.strategies,
 			}, afs.Enabled(tc.admissionFairSharing), clocktesting.NewFakeClock(now), nil, preemptexpectations.New(), nil, nil)
 
-			beforeSnapshot, err := cqCache.Snapshot(ctx, snapshotOpts...)
+			beforeSnapshot, err := cqCache.Snapshot(ctx, append(slices.Clone(snapshotOpts), schdcache.WithoutSchedulerSimulator())...)
 			if err != nil {
 				t.Fatalf("unexpected error while building snapshot: %v", err)
 			}
