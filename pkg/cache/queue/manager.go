@@ -319,10 +319,30 @@ func (m *Manager) AddOrUpdateCohort(ctx context.Context, cohort *kueue.Cohort) {
 	}
 }
 
+// DeleteCohort removes the explicit Cohort and requeues inadmissible workloads
+// in the tree it left and in its implicit replacement, if they still exist.
 func (m *Manager) DeleteCohort(cohortName kueue.CohortReference) {
 	m.Lock()
 	defer m.Unlock()
+
+	c := m.hm.Cohort(cohortName)
+	if c == nil || !c.IsExplicit() {
+		return
+	}
+	var parentName kueue.CohortReference
+	if parent := c.Parent(); parent != nil {
+		parentName = parent.GetName()
+	}
+
 	m.hm.DeleteCohort(cohortName)
+
+	parentRoot, hasParentRoot := hierarchy.RootCohortName(m.hm.Cohort(parentName))
+	if hasParentRoot {
+		m.requeuer.notifyCohort(parentRoot)
+	}
+	if replacementRoot, ok := hierarchy.RootCohortName(m.hm.Cohort(cohortName)); ok && (!hasParentRoot || replacementRoot != parentRoot) {
+		m.requeuer.notifyCohort(replacementRoot)
+	}
 }
 
 func (m *Manager) AddClusterQueue(ctx context.Context, cq *kueue.ClusterQueue) error {
