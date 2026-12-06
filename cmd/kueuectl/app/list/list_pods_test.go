@@ -19,6 +19,7 @@ package list
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -48,6 +49,7 @@ import (
 	kueuecmdtesting "sigs.k8s.io/kueue/cmd/kueuectl/app/testing"
 	"sigs.k8s.io/kueue/pkg/constants"
 	podconstants "sigs.k8s.io/kueue/pkg/controller/jobs/pod/constants"
+	testingjob "sigs.k8s.io/kueue/pkg/util/testingjobs/job"
 	testingpod "sigs.k8s.io/kueue/pkg/util/testingjobs/pod"
 )
 
@@ -62,11 +64,14 @@ type podTestCase struct {
 	wantPodsPath string
 	// forObjectReturnsList makes the fake API use a Kubernetes list response for --for.
 	forObjectReturnsList bool
-	wantOut              string
-	wantPodListNames     []string
-	podListFormat        string
-	wantOutErr           string
-	wantErr              string
+	// forObjectListItems, when set, is returned as a list for the --for lookup
+	// instead of the single job object (used for ambiguous --for with -A).
+	forObjectListItems []runtime.Object
+	wantOut            string
+	wantPodListNames   []string
+	podListFormat      string
+	wantOutErr         string
+	wantErr            string
 }
 
 func TestPodCmd(t *testing.T) {
@@ -616,6 +621,25 @@ valid-pod-2   1/1     Running   0          <unknown>
 			wantOutErr: `No resources found.
 `,
 		},
+		"should fail when --for matches multiple Jobs across all namespaces": {
+			forObjectListItems: []runtime.Object{
+				testingjob.MakeJob("train", "team-a").UID("uid-a").SetTypeMeta().Obj(),
+				testingjob.MakeJob("train", "team-b").UID("uid-b").SetTypeMeta().Obj(),
+			},
+			mapperGVKs: []schema.GroupVersionKind{
+				{
+					Group:   "batch",
+					Version: "v1",
+					Kind:    "Job",
+				}, {
+					Group:   "",
+					Version: "v1",
+					Kind:    "Pod",
+				},
+			},
+			args:    []string{"--for", "job/train", "-A"},
+			wantErr: "multiple resources match --for; use --namespace instead of --all-namespaces: found in namespaces team-a, team-b",
+		},
 		"valid pods for batch/job type in all namespaces": {
 			job: &batchv1.Job{
 				Kind:      "Job",
@@ -1083,7 +1107,19 @@ func mockRESTClient(codec runtime.Codec, tc podTestCase, gotPodsQuery *url.Value
 		reqPathPrefix = ""
 	}
 
-	reqJobKind := strings.ToLower(tc.job.GetObjectKind().GroupVersionKind().Kind) + "s"
+	forObj := tc.job
+	if forObj == nil && len(tc.forObjectListItems) > 0 {
+		forObj = tc.forObjectListItems[0]
+	}
+	if forObj == nil {
+		return nil, errors.New("test case missing --for object fixture")
+	}
+	forMeta, ok := forObj.(metav1.Object)
+	if !ok {
+		return nil, fmt.Errorf("expected metav1.Object --for fixture, got %T", forObj)
+	}
+
+	reqJobKind := strings.ToLower(forObj.GetObjectKind().GroupVersionKind().Kind) + "s"
 	podListPath := fmt.Sprintf("%s/pods", reqPathPrefix)
 	if tc.wantPodsPath != "" {
 		podListPath = tc.wantPodsPath
@@ -1095,11 +1131,24 @@ func mockRESTClient(codec runtime.Codec, tc podTestCase, gotPodsQuery *url.Value
 		Client: restfake.CreateHTTPClient(func(request *http.Request) (*http.Response, error) {
 			// When --for points to a Pod both requests share a path, so they are told
 			// apart by the metadata.name field selector only the --for lookup sends.
-			isForObjectRequest := request.URL.Query().Get("fieldSelector") == fmt.Sprintf("metadata.name=%s", tc.job.(metav1.Object).GetName())
+			isForObjectRequest := request.URL.Query().Get("fieldSelector") == fmt.Sprintf("metadata.name=%s", forMeta.GetName())
 			switch {
 			case isForObjectRequest && request.URL.Path == fmt.Sprintf("%s/%s", reqPathPrefix, reqJobKind):
-				forObject := tc.job
-				if tc.forObjectReturnsList {
+				forObject := forObj
+				if len(tc.forObjectListItems) > 0 {
+					jobs := make([]batchv1.Job, 0, len(tc.forObjectListItems))
+					for _, obj := range tc.forObjectListItems {
+						job, ok := obj.(*batchv1.Job)
+						if !ok {
+							return nil, fmt.Errorf("expected *batchv1.Job in forObjectListItems, got %T", obj)
+						}
+						jobs = append(jobs, *job)
+					}
+					jobList := &batchv1.JobList{Items: jobs}
+					jobList.APIVersion = "batch/v1"
+					jobList.Kind = "JobList"
+					forObject = jobList
+				} else if tc.forObjectReturnsList {
 					pod, ok := tc.job.(*corev1.Pod)
 					if !ok {
 						return nil, fmt.Errorf("expected Pod --for object, got %T", tc.job)
