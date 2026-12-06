@@ -19,6 +19,7 @@ package capacitybuffer
 import (
 	"context"
 	"encoding/json"
+	"math"
 	"net/http"
 	"net/http/httptest"
 	"sync"
@@ -47,18 +48,22 @@ import (
 
 func TestSetupControllers(t *testing.T) {
 	tests := map[string]struct {
-		missingAPI       bool
-		failDiscovery    bool
-		denyBufferReads  bool
-		cacheSyncTimeout time.Duration
-		wantRequest      string
+		missingAPI        bool
+		discoveryFailures int
+		denyBufferReads   bool
+		cacheSyncTimeout  time.Duration
+		wantRequest       string
 	}{
 		"available API supports indexed cleanup": {
 			wantRequest: "DELETE /apis/autoscaling.x-k8s.io/v1beta1/namespaces/test/capacitybuffers/buffer",
 		},
 		"discovery recovers before indexed cleanup": {
-			failDiscovery: true,
-			wantRequest:   "DELETE /apis/autoscaling.x-k8s.io/v1beta1/namespaces/test/capacitybuffers/buffer",
+			discoveryFailures: 1,
+			wantRequest:       "DELETE /apis/autoscaling.x-k8s.io/v1beta1/namespaces/test/capacitybuffers/buffer",
+		},
+		"persistent discovery failure lets the ungater run": {
+			discoveryFailures: math.MaxInt,
+			wantRequest:       "PATCH /api/v1/namespaces/test/pods/pod",
 		},
 		"missing API lets the ungater run": {
 			missingAPI:  true,
@@ -83,8 +88,8 @@ func TestSetupControllers(t *testing.T) {
 				mapper.Add(bufferGV.WithKind("CapacityBuffer"), apimeta.RESTScopeNamespace)
 			}
 			var startupMapper apimeta.RESTMapper = mapper
-			if tc.failDiscovery {
-				startupMapper = &transientCapacityBufferMapper{RESTMapper: mapper}
+			if tc.discoveryFailures > 0 {
+				startupMapper = &capacityBufferDiscoveryMapper{RESTMapper: mapper, failuresRemaining: tc.discoveryFailures}
 			}
 
 			wl := utiltestingapi.MakeWorkload("workload", "test").UID("workload-uid").Obj()
@@ -222,15 +227,15 @@ func TestSetupControllers(t *testing.T) {
 	}
 }
 
-type transientCapacityBufferMapper struct {
+type capacityBufferDiscoveryMapper struct {
 	apimeta.RESTMapper
-	failed bool
+	failuresRemaining int
 }
 
-func (m *transientCapacityBufferMapper) RESTMapping(gk schema.GroupKind, versions ...string) (*apimeta.RESTMapping, error) {
-	if gk == autoscaling.SchemeGroupVersion.WithKind("CapacityBuffer").GroupKind() && !m.failed {
-		m.failed = true
-		return nil, apierrors.NewServiceUnavailable("discovery temporarily unavailable")
+func (m *capacityBufferDiscoveryMapper) RESTMapping(gk schema.GroupKind, versions ...string) (*apimeta.RESTMapping, error) {
+	if gk == autoscaling.SchemeGroupVersion.WithKind("CapacityBuffer").GroupKind() && m.failuresRemaining > 0 {
+		m.failuresRemaining--
+		return nil, apierrors.NewServiceUnavailable("CapacityBuffer discovery unavailable")
 	}
 	return m.RESTMapper.RESTMapping(gk, versions...)
 }
