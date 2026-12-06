@@ -146,7 +146,7 @@ test-unit-coverage-merge: gopherage gojq ## Merge the coverage of the unit shard
 FUZZTIME ?= 1000x
 
 .PHONY: test-fuzz
-test-fuzz: ## Run all fuzz tests with fuzzing enabled, FUZZTIME per target.
+test-fuzz: verify-go-toolchain ## Run all fuzz tests with fuzzing enabled, FUZZTIME per target.
 # 'go test -fuzz' expects a bare fuzz function name, but grep emits whole source
 # lines. The sed replacement extracts the name, for example:
 #   "func FuzzSliceRequestsEquivalence(f *testing.F) {" -> "FuzzSliceRequestsEquivalence"
