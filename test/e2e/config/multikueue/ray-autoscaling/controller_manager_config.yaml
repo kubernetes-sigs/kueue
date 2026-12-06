@@ -14,4 +14,3 @@ integrations:
 featureGates:
   ElasticJobsViaWorkloadSlices: true
   MultiKueueRayInTreeAutoscaling: true
-  SkipChildJobSuspension: true

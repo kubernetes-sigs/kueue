@@ -1364,6 +1364,135 @@ func TestReconcileGenericJob(t *testing.T) {
 	}
 }
 
+// TestReconcileChildJobWithUnadoptedAncestorSlice covers a child job whose
+// elastic ancestor, as on a MultiKueue worker, points at a prebuilt slice and
+// owns no unfinished Workload, because it has not adopted the latest slice yet.
+func TestReconcileChildJobWithUnadoptedAncestorSlice(t *testing.T) {
+	jobGVK := batchv1.SchemeGroupVersion.WithKind("Job")
+	now := time.Now().Truncate(time.Second)
+	sliceWrapper := func(name string) *utiltestingapi.WorkloadWrapper {
+		return utiltestingapi.MakeWorkload(name, metav1.NamespaceDefault).
+			Annotation(kueue.WorkloadSliceNameAnnotation, "slice-a").
+			PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 1).Request(corev1.ResourceCPU, "1").Obj())
+	}
+	replacedSlice := sliceWrapper("slice-a").
+		Condition(metav1.Condition{
+			Type:   kueue.WorkloadFinished,
+			Status: metav1.ConditionTrue,
+			Reason: kueue.WorkloadSliceReplaced,
+		}).
+		Obj()
+	admittedReplacement := sliceWrapper("slice-b").
+		Annotation(workloadslicing.WorkloadSliceReplacementFor, metav1.NamespaceDefault+"/slice-a").
+		ReserveQuotaAt(utiltestingapi.MakeAdmission("cq").PodSets(utiltestingapi.MakePodSetAssignment(kueue.DefaultPodSetName).Count(1).Obj()).Obj(), now).
+		AdmittedAt(true, now).
+		Obj()
+	pendingReplacement := sliceWrapper("slice-b").
+		Annotation(workloadslicing.WorkloadSliceReplacementFor, metav1.NamespaceDefault+"/slice-a").
+		Obj()
+	suspendedEvent := []utiltesting.EventRecord{{
+		Key:       types.NamespacedName{Name: "child", Namespace: metav1.NamespaceDefault},
+		EventType: corev1.EventTypeNormal,
+		Reason:    ReasonSuspended,
+		Message:   "Kueue managed child job suspended",
+	}}
+
+	cases := map[string]struct {
+		elasticJobsDisabled bool
+		ancestorNotElastic  bool
+		prebuiltWorkload    string
+		workloads           []client.Object
+		wantSuspended       bool
+		wantEvents          []utiltesting.EventRecord
+	}{
+		"the prebuilt slice was replaced by an admitted slice that the ancestor has not adopted": {
+			prebuiltWorkload: "slice-a",
+			workloads:        []client.Object{replacedSlice, admittedReplacement},
+		},
+		"the ancestor was repointed to an admitted slice that it has not adopted": {
+			prebuiltWorkload: "slice-b",
+			workloads:        []client.Object{replacedSlice, admittedReplacement},
+		},
+		"the prebuilt slice was replaced by a slice that is not admitted": {
+			prebuiltWorkload: "slice-a",
+			workloads:        []client.Object{replacedSlice, pendingReplacement},
+			wantSuspended:    true,
+			wantEvents:       suspendedEvent,
+		},
+		"the prebuilt slice is not found": {
+			prebuiltWorkload: "slice-a",
+			wantSuspended:    true,
+			wantEvents:       suspendedEvent,
+		},
+		"ElasticJobsViaWorkloadSlices is disabled": {
+			elasticJobsDisabled: true,
+			prebuiltWorkload:    "slice-a",
+			workloads:           []client.Object{replacedSlice, admittedReplacement},
+			wantSuspended:       true,
+			wantEvents:          suspendedEvent,
+		},
+		"the ancestor is not elastic and has an admitted prebuilt workload that it has not adopted": {
+			ancestorNotElastic: true,
+			prebuiltWorkload:   "prebuilt",
+			workloads: []client.Object{
+				utiltestingapi.MakeWorkload("prebuilt", metav1.NamespaceDefault).
+					PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 1).Request(corev1.ResourceCPU, "1").Obj()).
+					ReserveQuotaAt(utiltestingapi.MakeAdmission("cq").PodSets(utiltestingapi.MakePodSetAssignment(kueue.DefaultPodSetName).Count(1).Obj()).Obj(), now).
+					AdmittedAt(true, now).
+					Obj(),
+			},
+			wantSuspended: true,
+			wantEvents:    suspendedEvent,
+		},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			features.SetFeatureGateDuringTest(t, features.SkipChildJobSuspension, false)
+			features.SetFeatureGateDuringTest(t, features.ElasticJobsViaWorkloadSlices, !tc.elasticJobsDisabled)
+
+			parentJobWrapper := testingjob.MakeJob("parent", metav1.NamespaceDefault).UID("parent").Queue("test-lq").
+				PrebuiltWorkloadLabel(tc.prebuiltWorkload)
+			if !tc.ancestorNotElastic {
+				parentJobWrapper.SetAnnotation(workloadslicing.EnabledAnnotationKey, workloadslicing.EnabledAnnotationValue)
+			}
+			parentJob := parentJobWrapper.Obj()
+			childJob := testingjob.MakeJob("child", metav1.NamespaceDefault).UID("child").
+				OwnerReference("parent", jobGVK).
+				Suspend(false).
+				Obj()
+
+			integrationManager := jobs.NewIntegrationManager()
+			t.Cleanup(integrationManager.EnableIntegrationsForTest(t, job.FrameworkName))
+
+			objs := append([]client.Object{utiltesting.MakeNamespace(metav1.NamespaceDefault), parentJob, childJob}, tc.workloads...)
+			cl := utiltesting.NewClientBuilder().
+				WithObjects(objs...).
+				WithIndex(&kueue.Workload{}, indexer.OwnerReferenceIndexKey(jobGVK), indexer.WorkloadOwnerIndexFunc(jobGVK)).
+				WithIndex(&kueue.Workload{}, indexer.WorkloadSliceNameKey, indexer.IndexWorkloadSliceName).
+				Build()
+
+			ctx, _ := utiltesting.ContextWithLog(t)
+			recorder := &utiltesting.EventRecorder{}
+			rec := NewReconciler(cl, recorder, WithIntegrationManager(integrationManager))
+			req := controllerruntime.Request{NamespacedName: client.ObjectKeyFromObject(childJob)}
+			if _, err := rec.ReconcileGenericJob(ctx, req, (*job.Job)(childJob.DeepCopy())); err != nil {
+				t.Fatalf("Unexpected error from ReconcileGenericJob: %v", err)
+			}
+
+			gotChildJob := &batchv1.Job{}
+			if err := cl.Get(ctx, req.NamespacedName, gotChildJob); err != nil {
+				t.Fatalf("Failed to get the child job: %v", err)
+			}
+			if gotSuspended := ptr.Deref(gotChildJob.Spec.Suspend, false); gotSuspended != tc.wantSuspended {
+				t.Errorf("Unexpected suspend of the child job: got %t, want %t", gotSuspended, tc.wantSuspended)
+			}
+			if diff := cmp.Diff(tc.wantEvents, recorder.RecordedEvents, cmpopts.EquateEmpty()); diff != "" {
+				t.Errorf("Unexpected events (-want +got):\n%s", diff)
+			}
+		})
+	}
+}
+
 func TestReconcileGenericJobAncestorWorkloadLookupError(t *testing.T) {
 	features.SetFeatureGateDuringTest(t, features.SkipChildJobSuspension, false)
 
