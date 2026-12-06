@@ -153,6 +153,21 @@ func TestReconcileGenericJob(t *testing.T) {
 		).Obj(), reservedAt).
 		AdmittedAt(true, reservedAt).
 		Obj()
+	// The client drops empty flavor and usage maps, so the stored object has nil.
+	wantPartiallyAdmittedWorkload := partiallyAdmittedWorkload.DeepCopy()
+	wantPartiallyAdmittedWorkload.Status.Admission.PodSetAssignments[0].Flavors = nil
+	wantPartiallyAdmittedWorkload.Status.Admission.PodSetAssignments[0].ResourceUsage = nil
+	finishedAdmittedSlice := baseWl.Clone().Name("job-test-job-finished").
+		Annotation(kueue.WorkloadSliceNameAnnotation, "job-test-job-finished").
+		ReserveQuotaAt(utiltestingapi.MakeAdmission("cq").PodSets(
+			utiltestingapi.MakePodSetAssignment("main").Count(1).Obj(),
+		).Obj(), reservedAt).
+		AdmittedAt(true, reservedAt).
+		FinishedAt(reservedAt).
+		Obj()
+	wantFinishedAdmittedSlice := finishedAdmittedSlice.DeepCopy()
+	wantFinishedAdmittedSlice.Status.Admission.PodSetAssignments[0].Flavors = nil
+	wantFinishedAdmittedSlice.Status.Admission.PodSetAssignments[0].ResourceUsage = nil
 
 	concurrentAdmissionAdmission := &kueue.Admission{
 		ClusterQueue:      "default-cq",
@@ -195,6 +210,7 @@ func TestReconcileGenericJob(t *testing.T) {
 	)
 	oversizedMessage := fmt.Sprintf("Failed to create Workload: %v", oversizedForbiddenError)
 	truncatedOversizedMessage := oversizedMessage[:maxEventMessageLength-len(truncatedMessageSuffix)] + truncatedMessageSuffix
+	errListWorkloads := errors.New("listing workloads for an active elastic job")
 
 	testCases := map[string]struct {
 		featureGates      map[featuregate.Feature]bool
@@ -210,8 +226,12 @@ func TestReconcileGenericJob(t *testing.T) {
 		wantPodSets       []podset.PodSetInfo
 		namespaceMissing  bool
 		workloadCreateErr error
-		wantErr           error
-		wantErrIs         error
+		// workloadListErr is returned by the Workload list in
+		// elasticScaleUpInProgress. Earlier lists in the same reconcile succeed.
+		workloadListErr error
+		wantErr         error
+		wantErrIs       error
+		expectStop      bool
 	}{
 		"job whose workload the cache has not seen yet is not an error": {
 			req:               baseReq,
@@ -307,6 +327,74 @@ func TestReconcileGenericJob(t *testing.T) {
 			wantWorkloads: []kueue.Workload{
 				*baseWl.Clone().Name("job-test-job-ce737").Obj(),
 			},
+		},
+		"active elastic job waits while no admitted slice remains": {
+			req: baseReq,
+			job: baseJob.Clone().
+				Suspend(false).
+				Active(1).
+				SetAnnotation(workloadslicing.EnabledAnnotationKey, workloadslicing.EnabledAnnotationValue).
+				Obj(),
+			podSets:       basePodSets,
+			wantWorkloads: []kueue.Workload{},
+		},
+		"active elastic job waits while only a finished admitted slice remains": {
+			req: baseReq,
+			job: baseJob.Clone().
+				Suspend(false).
+				Active(1).
+				SetAnnotation(workloadslicing.EnabledAnnotationKey, workloadslicing.EnabledAnnotationValue).
+				Obj(),
+			podSets: basePodSets,
+			objs:    []client.Object{finishedAdmittedSlice.DeepCopy()},
+			wantWorkloads: []kueue.Workload{
+				*wantFinishedAdmittedSlice.DeepCopy(),
+			},
+		},
+		"active elastic job returns an error when listing workloads fails": {
+			req: baseReq,
+			job: baseJob.Clone().
+				Suspend(false).
+				Active(1).
+				SetAnnotation(workloadslicing.EnabledAnnotationKey, workloadslicing.EnabledAnnotationValue).
+				Obj(),
+			podSets:         basePodSets,
+			workloadListErr: errListWorkloads,
+			wantErrIs:       errListWorkloads,
+			wantWorkloads:   []kueue.Workload{},
+		},
+		"active elastic job still creates a scale-up slice while an admitted slice exists": {
+			featureGates: map[featuregate.Feature]bool{
+				features.ElasticJobsViaWorkloadSlicesWithPartialReplicaScaleUp: true,
+			},
+			req:     baseReq,
+			job:     elasticJob.Clone().Generation(7).Suspend(false).Active(1).Obj(),
+			podSets: elasticPodSets,
+			objs:    []client.Object{partiallyAdmittedWorkload.DeepCopy()},
+			wantWorkloads: []kueue.Workload{
+				*baseWl.Clone().
+					Name(GenerateWorkloadNameWithExtra(testJobName, types.UID(testJobName), testGVK, "7-scale-up-probe-3")).
+					PodSets(*utiltestingapi.MakePodSet("main", 10).Obj()).
+					Annotations(map[string]string{
+						workloadslicing.EnabledAnnotationKey:        workloadslicing.EnabledAnnotationValue,
+						kueue.WorkloadSliceNameAnnotation:           "job-test-job-prev",
+						workloadslicing.WorkloadSliceReplacementFor: metav1.NamespaceDefault + "/job-test-job-prev",
+					}).
+					Obj(),
+				*wantPartiallyAdmittedWorkload.DeepCopy(),
+			},
+		},
+		"active elastic job waits for pods when workload slices are disabled": {
+			featureGates: map[featuregate.Feature]bool{features.ElasticJobsViaWorkloadSlices: false},
+			req:          baseReq,
+			job: baseJob.Clone().
+				Suspend(false).
+				Active(1).
+				SetAnnotation(workloadslicing.EnabledAnnotationKey, workloadslicing.EnabledAnnotationValue).
+				Obj(),
+			podSets:       basePodSets,
+			expectStop:    true,
+			wantWorkloads: []kueue.Workload{},
 		},
 		"handle job with no workload (elasticJobsViaWorkloadSlicesEnabled = true and elastic job annotation)": {
 			req: baseReq,
@@ -1287,6 +1375,9 @@ func TestReconcileGenericJob(t *testing.T) {
 			mgj.EXPECT().PodsReady(gomock.Any(), gomock.Any(), gomock.Any()).Return(false).AnyTimes()
 			mgj.EXPECT().Finished(gomock.Any()).Return("", false, false).AnyTimes()
 			mgj.EXPECT().PodSets(gomock.Any(), gomock.Any()).Return(tc.podSets, nil).AnyTimes()
+			if tc.expectStop {
+				mgj.EXPECT().Suspend()
+			}
 
 			var genericJob GenericJob = mgj
 			if tc.nameExtraPart != nil {
@@ -1301,13 +1392,25 @@ func TestReconcileGenericJob(t *testing.T) {
 			if !tc.namespaceMissing {
 				clBuilder = clBuilder.WithObjects(utiltesting.MakeNamespace(tc.req.Namespace))
 			}
-			if tc.workloadCreateErr != nil {
+			if tc.workloadCreateErr != nil || tc.workloadListErr != nil {
+				workloadLists := 0
 				clBuilder = clBuilder.WithInterceptorFuncs(interceptor.Funcs{
 					Create: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.CreateOption) error {
-						if _, ok := obj.(*kueue.Workload); ok {
+						if _, ok := obj.(*kueue.Workload); ok && tc.workloadCreateErr != nil {
 							return tc.workloadCreateErr
 						}
 						return c.Create(ctx, obj, opts...)
+					},
+					List: func(ctx context.Context, c client.WithWatch, list client.ObjectList, opts ...client.ListOption) error {
+						if _, ok := list.(*kueue.WorkloadList); ok && tc.workloadListErr != nil {
+							workloadLists++
+							// EnsureWorkloadSlices and syncWorkloadSliceState list
+							// before elasticScaleUpInProgress. Fail that later list once.
+							if workloadLists == 3 {
+								return tc.workloadListErr
+							}
+						}
+						return c.List(ctx, list, opts...)
 					},
 				})
 			}
