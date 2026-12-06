@@ -797,16 +797,14 @@ func TestReconcile(t *testing.T) {
 				}
 				objs = append(objs, pt)
 			}
-			builder := fake.NewClientBuilder().
+			k8sClient := fake.NewClientBuilder().
 				WithScheme(newScheme()).
 				WithObjects(objs...).
 				WithIndex(&corev1.Pod{}, indexer.WorkloadSliceNameKey, indexer.IndexPodWorkloadSliceName).
+				WithIndex(&autoscaling.CapacityBuffer{}, capacityBufferOwnerUIDKey, indexCapacityBufferOwnerUID).
 				WithStatusSubresource(tc.workload).
-				WithInterceptorFuncs(interceptor.Funcs{SubResourceApply: utiltesting.TreatSSAAsStrategicMergeForApplyConfiguration})
-			if err := SetupIndexer(ctx, utiltesting.AsIndexer(builder)); err != nil {
-				t.Fatalf("Setting up the CapacityBuffer indexes: %v", err)
-			}
-			k8sClient := builder.Build()
+				WithInterceptorFuncs(interceptor.Funcs{SubResourceApply: utiltesting.TreatSSAAsStrategicMergeForApplyConfiguration}).
+				Build()
 
 			controller, err := NewController(k8sClient, &utiltesting.EventRecorder{}, nil)
 			if err != nil {
@@ -954,12 +952,10 @@ func TestReconcileDeletesOnlyOwnedCapacityBuffers(t *testing.T) {
 	nonController.Name = "non-controller"
 	nonController.OwnerReferences[0].Controller = nil
 
-	builder := fake.NewClientBuilder().WithScheme(newScheme()).
-		WithObjects(wl, owned, old, otherNamespace, unmanaged, nonController)
-	if err := SetupIndexer(ctx, utiltesting.AsIndexer(builder)); err != nil {
-		t.Fatalf("Setting up the CapacityBuffer indexes: %v", err)
-	}
-	k8sClient := builder.Build()
+	k8sClient := fake.NewClientBuilder().WithScheme(newScheme()).
+		WithObjects(wl, owned, old, otherNamespace, unmanaged, nonController).
+		WithIndex(&autoscaling.CapacityBuffer{}, capacityBufferOwnerUIDKey, indexCapacityBufferOwnerUID).
+		Build()
 	controller, err := NewController(k8sClient, &utiltesting.EventRecorder{}, nil)
 	if err != nil {
 		t.Fatalf("Setting up the CapacityBuffer controller: %v", err)
@@ -1070,16 +1066,14 @@ func TestReconcileWithTwoChecks(t *testing.T) {
 					return c.Create(ctx, obj, opts...)
 				}
 			}
-			builder := fake.NewClientBuilder().
+			k8sClient := fake.NewClientBuilder().
 				WithScheme(newScheme()).
 				WithObjects(objs...).
 				WithIndex(&corev1.Pod{}, indexer.WorkloadSliceNameKey, indexer.IndexPodWorkloadSliceName).
+				WithIndex(&autoscaling.CapacityBuffer{}, capacityBufferOwnerUIDKey, indexCapacityBufferOwnerUID).
 				WithStatusSubresource(wl).
-				WithInterceptorFuncs(funcs)
-			if err := SetupIndexer(ctx, utiltesting.AsIndexer(builder)); err != nil {
-				t.Fatalf("Setting up the CapacityBuffer indexes: %v", err)
-			}
-			k8sClient := builder.Build()
+				WithInterceptorFuncs(funcs).
+				Build()
 			controller, err := NewController(k8sClient, &utiltesting.EventRecorder{}, nil)
 			if err != nil {
 				t.Fatalf("Setting up the capacity buffer controller: %v", err)

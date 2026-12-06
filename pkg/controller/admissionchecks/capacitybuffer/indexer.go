@@ -25,6 +25,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/apiutil"
 	"sigs.k8s.io/controller-runtime/pkg/manager"
+	"sigs.k8s.io/controller-runtime/pkg/source"
 
 	kueuealpha "sigs.k8s.io/kueue/apis/kueue/v1alpha1"
 	kueue "sigs.k8s.io/kueue/apis/kueue/v1beta2"
@@ -42,7 +43,30 @@ func SetupIndexer(ctx context.Context, indexer client.FieldIndexer) error {
 	if err := indexer.IndexField(ctx, &kueue.AdmissionCheck{}, admissionCheckUsingConfigKey, admissioncheck.IndexerByConfigFunction(kueuealpha.CapacityBufferControllerName, configGVK)); err != nil {
 		return fmt.Errorf("setting index on admission checks config: %w", err)
 	}
-	if err := indexer.IndexField(ctx, &autoscaling.CapacityBuffer{}, capacityBufferOwnerUIDKey, indexCapacityBufferOwnerUID); err != nil {
+	return nil
+}
+
+type indexedCapacityBufferSource struct {
+	source.SyncingSource
+	indexer client.FieldIndexer
+}
+
+func (s indexedCapacityBufferSource) WaitForSync(ctx context.Context) error {
+	// Let the watch start the informer under the controller's cache sync timeout.
+	// Registering the index during manager setup would make the manager wait for
+	// this informer before leader election, without that timeout.
+	if err := s.SyncingSource.WaitForSync(ctx); err != nil {
+		return err
+	}
+	if ctx.Err() == context.Canceled {
+		return nil
+	}
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+	// Install the index before workers start. IndexField also indexes objects
+	// already loaded by the watch's initial sync.
+	if err := s.indexer.IndexField(ctx, &autoscaling.CapacityBuffer{}, capacityBufferOwnerUIDKey, indexCapacityBufferOwnerUID); err != nil {
 		return fmt.Errorf("setting index on CapacityBuffer controller owner UID: %w", err)
 	}
 	return nil

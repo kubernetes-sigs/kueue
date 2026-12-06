@@ -31,6 +31,7 @@ import (
 	"k8s.io/apimachinery/pkg/util/sets"
 	autoscaling "k8s.io/autoscaler/cluster-autoscaler/apis/capacitybuffer/autoscaling.x-k8s.io/v1beta1"
 	"k8s.io/client-go/tools/events"
+	"k8s.io/client-go/util/retry"
 	"k8s.io/klog/v2"
 	"k8s.io/utils/clock"
 	"k8s.io/utils/ptr"
@@ -41,6 +42,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/handler"
 	"sigs.k8s.io/controller-runtime/pkg/predicate"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
+	"sigs.k8s.io/controller-runtime/pkg/source"
 
 	kueuealpha "sigs.k8s.io/kueue/apis/kueue/v1alpha1"
 	kueue "sigs.k8s.io/kueue/apis/kueue/v1beta2"
@@ -737,11 +739,46 @@ func CapacityBufferName(workloadName string, check kueue.AdmissionCheckReference
 	return fmt.Sprintf("%s-%s", fullName[:objNameMaxPrefixLength], hex.EncodeToString(h.Sum(nil))[:objNameHashLength])
 }
 
+// SetupControllers registers the CapacityBuffer controllers and their indexes,
+// or the Pod ungater when either required API is absent.
+func SetupControllers(ctx context.Context, mgr ctrl.Manager, tracker *roletracker.RoleTracker) error {
+	// Use the same discovery result to choose the controller and its indexes.
+	err := retry.OnError(retry.DefaultBackoff, func(err error) bool {
+		return !apimeta.IsNoMatchError(err)
+	}, func() error {
+		return ServerSupportsCapacityBuffer(mgr)
+	})
+	switch {
+	case apimeta.IsNoMatchError(err):
+		ctrl.LoggerFrom(ctx).Info("Skipping CapacityBuffer controller setup: CapacityBuffer or CapacityBufferConfig API is not served", "error", err)
+		// Pods gated while the API was served would otherwise stay gated.
+		if err := NewUngater(mgr.GetClient(), tracker).SetupWithManager(mgr); err != nil {
+			return fmt.Errorf("could not setup capacity buffer ungater: %w", err)
+		}
+		return nil
+	case err != nil:
+		return fmt.Errorf("could not discover CapacityBuffer APIs: %w", err)
+	}
+	if err := SetupIndexer(ctx, mgr.GetFieldIndexer()); err != nil {
+		return fmt.Errorf("could not setup capacity buffer indexer: %w", err)
+	}
+	c, err := NewController(mgr.GetClient(), mgr.GetEventRecorder("kueue-capacity-buffer-controller"), tracker)
+	if err != nil {
+		return fmt.Errorf("could not create the capacity buffer controller: %w", err)
+	}
+	if err := c.SetupWithManager(mgr); err != nil {
+		return fmt.Errorf("could not setup capacity buffer controller: %w", err)
+	}
+	return nil
+}
+
 func (c *Controller) SetupWithManager(mgr ctrl.Manager) error {
+	bufferSource := source.TypedKind(mgr.GetCache(), &autoscaling.CapacityBuffer{},
+		handler.TypedEnqueueRequestForOwner[*autoscaling.CapacityBuffer](mgr.GetScheme(), mgr.GetRESTMapper(), &kueue.Workload{}, handler.OnlyControllerOwner()))
 	err := ctrl.NewControllerManagedBy(mgr).
 		Named("capacitybuffer_workload").
 		For(&kueue.Workload{}).
-		Owns(&autoscaling.CapacityBuffer{}).
+		WatchesRawSource(indexedCapacityBufferSource{SyncingSource: bufferSource, indexer: mgr.GetFieldIndexer()}).
 		Watches(&corev1.Pod{}, handler.EnqueueRequestsFromMapFunc(workloadForPod),
 			builder.WithPredicates(predicate.NewPredicateFuncs(func(obj client.Object) bool {
 				return obj.GetAnnotations()[kueuealpha.CapacityBufferGatedAnnotation] == "true"
