@@ -138,7 +138,17 @@ func determineStatusUpdate(ctx context.Context, log logr.Logger, localJob, remot
 		//   (RejectCompletionTimeBeforeStartTime). Worker and manager clocks
 		//   can disagree, so an earlier worker completionTime is clamped up to
 		//   the manager startTime; the terminal condition is what matters.
+		// Resume exception: when the JobSuspended condition flips True→False
+		// in this status update, the API server allows the startTime to change
+		// (isJobResuming in k8s pkg/registry/batch/job/strategy.go). After a
+		// preemption/resume cycle the worker was restarted, so its new
+		// startTime must win over the manager's stale one; the worker's
+		// completionTime is then consistent with its own startTime.
 		// See https://github.com/kubernetes-sigs/kueue/issues/20446
+		if isJobStatusConditionTrue(localJob.Status.Conditions, batchv1.JobSuspended) &&
+			!isJobStatusConditionTrue(status.Conditions, batchv1.JobSuspended) {
+			return status, false
+		}
 		if localStartTime := localJob.Status.StartTime; localStartTime != nil {
 			status.StartTime = localStartTime
 			if status.CompletionTime != nil && status.CompletionTime.Before(localStartTime) {
