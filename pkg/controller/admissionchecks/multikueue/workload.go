@@ -1112,7 +1112,25 @@ func updateRemoteWorkload(ctx context.Context, remoteClient client.Client, local
 		if features.Enabled(features.MultiKueueOrchestratedPreemption) {
 			remotePreemptionGates = scaleDownTarget.Spec.PreemptionGates
 		}
+		// Keep the worker's existing tolerations so a rejected toleration
+		// addition cannot block an accepted elastic scale-down; tolerations
+		// are sent separately by addRemoteTolerations below.
+		remoteTolerations := make(map[kueue.PodSetReference][]corev1.Toleration, len(scaleDownTarget.Spec.PodSets))
+		for i := range scaleDownTarget.Spec.PodSets {
+			ps := &scaleDownTarget.Spec.PodSets[i]
+			if ps.Template.Spec.Tolerations != nil {
+				remoteTolerations[ps.Name] = append([]corev1.Toleration{}, ps.Template.Spec.Tolerations...)
+			} else {
+				remoteTolerations[ps.Name] = nil
+			}
+		}
 		local.Spec.DeepCopyInto(&scaleDownTarget.Spec)
+		for i := range scaleDownTarget.Spec.PodSets {
+			ps := &scaleDownTarget.Spec.PodSets[i]
+			if tols, ok := remoteTolerations[ps.Name]; ok {
+				ps.Template.Spec.Tolerations = tols
+			}
+		}
 		if features.Enabled(features.MultiKueueOrchestratedPreemption) {
 			scaleDownTarget.Spec.PreemptionGates = remotePreemptionGates
 		}
