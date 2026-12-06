@@ -20,6 +20,7 @@ import (
 	"github.com/onsi/ginkgo/v2"
 	"github.com/onsi/gomega"
 	appsv1 "k8s.io/api/apps/v1"
+	autoscalingv1 "k8s.io/api/autoscaling/v1"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -329,6 +330,33 @@ var _ = ginkgo.Describe("StatefulSet Webhook", func() {
 				terminatingChild.Finalizers = nil
 				gomega.Expect(k8sClient.Patch(ctx, &terminatingChild, patch)).To(gomega.Succeed())
 			})
+		})
+
+		ginkgo.It("Should reject resizing through the scale subresource", func() {
+			sts := testingstatefulset.MakeStatefulSet("sts", ns.Name).Queue("user-queue").Replicas(3).Obj()
+			behavioral.MustCreate(ctx, k8sClient, sts)
+
+			scale := &autoscalingv1.Scale{Spec: autoscalingv1.ScaleSpec{Replicas: 5}}
+			gomega.Eventually(func(g gomega.Gomega) {
+				g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(sts), sts)).To(gomega.Succeed())
+				err := k8sClient.SubResource("scale").Update(ctx, sts, client.WithSubResourceBody(scale))
+				g.Expect(err).To(gomega.SatisfyAll(
+					utiltesting.BeForbiddenError(),
+					gomega.MatchError(gomega.ContainSubstring("spec.replicas: Invalid value")),
+					gomega.MatchError(gomega.ContainSubstring("field is immutable")),
+				))
+			}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
+		})
+
+		ginkgo.It("Should allow scaling to zero through the scale subresource", func() {
+			sts := testingstatefulset.MakeStatefulSet("sts", ns.Name).Queue("user-queue").Replicas(3).Obj()
+			behavioral.MustCreate(ctx, k8sClient, sts)
+
+			scale := &autoscalingv1.Scale{Spec: autoscalingv1.ScaleSpec{Replicas: 0}}
+			gomega.Eventually(func(g gomega.Gomega) {
+				g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(sts), sts)).To(gomega.Succeed())
+				g.Expect(k8sClient.SubResource("scale").Update(ctx, sts, client.WithSubResourceBody(scale))).To(gomega.Succeed())
+			}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
 		})
 	})
 })
