@@ -284,6 +284,9 @@ files:
       - type: DELETE
         key: .webhooks.[].failurePolicy
         onItemCondition: '.webhooks.[].clientConfig.service.path == "/validate-apps-v1-statefulset"'
+      - type: DELETE
+        key: .webhooks.[].failurePolicy
+        onItemCondition: '.webhooks.[].clientConfig.service.path == "/validate-apps-v1-statefulset-scale"'
     postOperations:
       - type: INSERT_TEXT
         position: START
@@ -397,6 +400,16 @@ files:
           {{- end }}
         onFileCondition: '.kind == "ValidatingWebhookConfiguration"'
         onItemCondition: '.webhooks.[].clientConfig.service.path == "/validate-apps-v1-statefulset"'
+      - type: INSERT_TEXT
+        key: .webhooks.[].name
+        value: |
+          {{- if has "statefulset" $integrationsConfig.frameworks }}
+          failurePolicy: Fail
+          {{- else }}
+          failurePolicy: Ignore
+          {{- end }}
+        onFileCondition: '.kind == "ValidatingWebhookConfiguration"'
+        onItemCondition: '.webhooks.[].clientConfig.service.path == "/validate-apps-v1-statefulset-scale"'
   - path: ./config/components/map/manifests.yaml
     outputDir: ./charts/kueue/templates/map/
     removeComments: true
