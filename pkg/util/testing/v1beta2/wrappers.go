@@ -202,6 +202,21 @@ func (w *WorkloadWrapper) AdmittedAt(a bool, t time.Time) *WorkloadWrapper {
 	return w
 }
 
+func (w *WorkloadWrapper) PodsReadyAt(r bool, t time.Time) *WorkloadWrapper {
+	cond := metav1.Condition{
+		Type:               kueue.WorkloadPodsReady,
+		Status:             metav1.ConditionTrue,
+		LastTransitionTime: metav1.NewTime(t),
+		Reason:             "ByTest",
+		Message:            "PodsReady set by test",
+	}
+	if !r {
+		cond.Status = metav1.ConditionFalse
+	}
+	apimeta.SetStatusCondition(&w.Status.Conditions, cond)
+	return w
+}
+
 func (w *WorkloadWrapper) Finished() *WorkloadWrapper {
 	return w.FinishedAt(time.Now())
 }
@@ -637,12 +652,17 @@ func (p *PodSetWrapper) Image(image string) *PodSetWrapper {
 	return p
 }
 
+func (p *PodSetWrapper) Count(count int32) *PodSetWrapper {
+	p.PodSet.Count = count
+	return p
+}
+
 func (p *PodSetWrapper) SetMinimumCount(mc int32) *PodSetWrapper {
 	p.MinCount = &mc
 	return p
 }
 
-func (p *PodSetWrapper) SetPartialPreemptionMinRetainedCount(mc int32) *PodSetWrapper {
+func (p *PodSetWrapper) PartialPreemptionMinRetainedCount(mc int32) *PodSetWrapper {
 	p.PartialPreemption = &kueue.PodSetPartialPreemption{MinRetainedCount: &mc}
 	return p
 }
@@ -1042,6 +1062,12 @@ func (c *ClusterQueueWrapper) Clone() *ClusterQueueWrapper {
 	return &ClusterQueueWrapper{ClusterQueue: *c.DeepCopy()}
 }
 
+// Name sets the name of the ClusterQueue.
+func (c *ClusterQueueWrapper) Name(name string) *ClusterQueueWrapper {
+	c.ClusterQueue.Name = name
+	return c
+}
+
 // Obj returns the inner ClusterQueue.
 func (c *ClusterQueueWrapper) Obj() *kueue.ClusterQueue {
 	return &c.ClusterQueue
@@ -1064,6 +1090,12 @@ func (c *ClusterQueueWrapper) ConcurrentAdmissionPolicy(mode kueue.ConcurrentAdm
 			Mode: &mode,
 		},
 	}
+	return c
+}
+
+// ConcurrentAdmissionPolicySpec sets the ConcurrentAdmissionPolicy.
+func (c *ClusterQueueWrapper) ConcurrentAdmissionPolicySpec(in *kueue.ConcurrentAdmissionPolicy) *ClusterQueueWrapper {
+	c.Spec.ConcurrentAdmissionPolicy = in
 	return c
 }
 
@@ -1108,7 +1140,7 @@ func (c *ClusterQueueWrapper) Active(status metav1.ConditionStatus) *ClusterQueu
 // No name should be given in the MakeClusterQueue for the GeneratedName to work.
 func (c *ClusterQueueWrapper) GeneratedName(name string) *ClusterQueueWrapper {
 	c.GenerateName = name
-	c.Name = ""
+	c.ClusterQueue.Name = ""
 
 	return c
 }
@@ -1202,6 +1234,12 @@ func (c *ClusterQueueWrapper) FlavorFungibility(p kueue.FlavorFungibility) *Clus
 // StopPolicy sets the stop policy.
 func (c *ClusterQueueWrapper) StopPolicy(p kueue.StopPolicy) *ClusterQueueWrapper {
 	c.Spec.StopPolicy = &p
+	return c
+}
+
+// Finalizers sets the finalizers on the ClusterQueue.
+func (c *ClusterQueueWrapper) Finalizers(fin ...string) *ClusterQueueWrapper {
+	c.ObjectMeta.Finalizers = fin
 	return c
 }
 
@@ -1587,6 +1625,11 @@ func (p *PodSetAssignmentWrapper) ResourceUsage(resourceName corev1.ResourceName
 
 func (p *PodSetAssignmentWrapper) Count(count int32) *PodSetAssignmentWrapper {
 	p.PodSetAssignment.Count = new(count)
+	return p
+}
+
+func (p *PodSetAssignmentWrapper) PartialPreemptionRetainedCount(count int32) *PodSetAssignmentWrapper {
+	p.PartialPreemption = &kueue.PodSetPartialPreemptionStatus{RetainedCount: &count}
 	return p
 }
 
@@ -2071,4 +2114,10 @@ func (w *MatchExpressionWrapper) Values(values ...string) *MatchExpressionWrappe
 // Obj returns the built LabelSelectorRequirement.
 func (w *MatchExpressionWrapper) Obj() metav1.LabelSelectorRequirement {
 	return w.LabelSelectorRequirement
+}
+
+// ResourceVersion sets the resource version of the MultiKueueCluster.
+func (c *MultiKueueClusterWrapper) ResourceVersion(v string) *MultiKueueClusterWrapper {
+	c.SetResourceVersion(v)
+	return c
 }

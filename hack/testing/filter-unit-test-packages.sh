@@ -18,5 +18,5 @@ set -o errexit
 set -o nounset
 set -o pipefail
 
-# These packages exercise the performance tooling and behavioral helpers without running a benchmark or cluster.
-awk 'index($0, "/test/") == 0 || /^sigs[.]k8s[.]io\/kueue\/test\/(performance\/multikueue(\/|$)|util\/behavioral$)/'
+# Include unit tests for behavioral helpers and performance tooling without running a cluster or benchmark.
+awk 'index($0, "/test/") == 0 || /^sigs[.]k8s[.]io\/kueue\/test\/performance\/multikueue(\/|$)/ || /^sigs[.]k8s[.]io\/kueue\/test\/performance\/scheduler\/runner\/generator$/ || /^sigs[.]k8s[.]io\/kueue\/test\/performance\/scheduler\/runner\/controller$/ || /^sigs[.]k8s[.]io\/kueue\/test\/util\/behavioral$/'

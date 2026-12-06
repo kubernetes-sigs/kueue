@@ -224,13 +224,14 @@ function prepare_local_branch() {
   for periodics_file in "$periodics_file_name" "$multi_arch_periodics_file_name"; do
     yq eval "(.periodics[].extra_refs[].base_ref) = \"$release_branch\"" -i "$periodics_file"
     yq eval "(.periodics[].name) |= sub(\"-main\", \"-$release_suffix\")" -i "$periodics_file"
-    yq eval "(.periodics[].annotations[\"testgrid-tab-name\"]) |= sub(\"-main\", \"-$release_suffix\")" -i "$periodics_file"
+    # Some jobs omit testgrid-tab-name, so rename it only where it is set.
+    yq eval "(.periodics[].annotations | select(has(\"testgrid-tab-name\")) | .[\"testgrid-tab-name\"]) |= sub(\"-main\", \"-$release_suffix\")" -i "$periodics_file"
   done
 
   # Update presubmits file: branches, name, and testgrid-tab-name
   yq eval "(.presubmits.kubernetes-sigs/kueue.[].branches[]) |= sub(\"\^main\", \"^$release_branch\")" -i "$presubmits_file_name"
   yq eval "(.presubmits.kubernetes-sigs/kueue.[].name) |= sub(\"-main\", \"-$release_suffix\")" -i "$presubmits_file_name"
-  yq eval "(.presubmits.kubernetes-sigs/kueue.[].annotations[\"testgrid-tab-name\"]) |= sub(\"-main\", \"-$release_suffix\")" -i "$presubmits_file_name"
+  yq eval "(.presubmits.kubernetes-sigs/kueue.[].annotations | select(has(\"testgrid-tab-name\")) | .[\"testgrid-tab-name\"]) |= sub(\"-main\", \"-$release_suffix\")" -i "$presubmits_file_name"
 
   git add .
   git commit -m "$3"
@@ -299,7 +300,7 @@ CI_PR_NUMBER=$(gh pr list --repo="${KUBERNETES_TEST_INFRA_MAIN_REPO_ORG}/${KUBER
 if [ -n "$CI_PR_NUMBER" ]; then
   NEW_RELEASE_ISSUE_BODY=${RELEASE_ISSUE_BODY//<!-- CI_PULL -->/${KUBERNETES_TEST_INFRA_MAIN_REPO_ORG}/${KUBERNETES_TEST_INFRA_MAIN_REPO_NAME}#${CI_PR_NUMBER}}
   NEW_RELEASE_ISSUE_BODY=$(printf '%s' "${NEW_RELEASE_ISSUE_BODY}" | python3 "${KUBERNETES_SIGS_KUEUE_PATH}/hack/releasing/mark_step_done.py" ci-pull)
-  gh issue edit "${RELEASE_ISSUE_NUMBER}" --body "${NEW_RELEASE_ISSUE_BODY}" --repo="${KUBERNETES_SIGS_KUEUE_MAIN_REPO_ORG}/${KUBERNETES_SIGS_KUEUE_MAIN_REPO_NAME}" || {
+  printf '%s' "${NEW_RELEASE_ISSUE_BODY}" | gh issue edit "${RELEASE_ISSUE_NUMBER}" --body-file - --repo="${KUBERNETES_SIGS_KUEUE_MAIN_REPO_ORG}/${KUBERNETES_SIGS_KUEUE_MAIN_REPO_NAME}" || {
     echo "!!! Failed to edit release issue \"${RELEASE_ISSUE_NAME}\": gh issue edit command failed."
   }
 fi

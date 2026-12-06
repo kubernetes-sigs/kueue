@@ -30,34 +30,31 @@ import (
 func TestIsPartialPreemptionJob(t *testing.T) {
 	cases := map[string]struct {
 		gateEnabled bool
-		annotated   bool
+		wl          *kueue.Workload
 		want        bool
 	}{
 		"gate off": {
-			gateEnabled: false,
-			annotated:   true,
-			want:        false,
+			wl: utiltesting.MakeWorkload("wl", "ns").
+				Annotation(constants.PartialPreemptionAnnotation, "true").
+				Obj(),
 		},
 		"gate on, not annotated": {
 			gateEnabled: true,
-			annotated:   false,
-			want:        false,
+			wl:          utiltesting.MakeWorkload("wl", "ns").Obj(),
 		},
 		"gate on, annotated": {
 			gateEnabled: true,
-			annotated:   true,
-			want:        true,
+			wl: utiltesting.MakeWorkload("wl", "ns").
+				Annotation(constants.PartialPreemptionAnnotation, "true").
+				Obj(),
+			want: true,
 		},
 	}
 
 	for name, tc := range cases {
 		t.Run(name, func(t *testing.T) {
 			features.SetFeatureGateDuringTest(t, features.PartialPreemption, tc.gateEnabled)
-			wl := utiltesting.MakeWorkload("wl", "ns").Obj()
-			if tc.annotated {
-				wl.Annotations = map[string]string{constants.PartialPreemptionAnnotation: "true"}
-			}
-			if got := IsPartialPreemptionJob(wl); got != tc.want {
+			if got := IsPartialPreemptionJob(tc.wl); got != tc.want {
 				t.Errorf("IsPartialPreemptionJob() = %t, want %t", got, tc.want)
 			}
 		})
@@ -67,16 +64,14 @@ func TestIsPartialPreemptionJob(t *testing.T) {
 func TestPreemptionRetainedCount(t *testing.T) {
 	wl := utiltesting.MakeWorkload("wl", "ns").
 		PodSets(*utiltesting.MakePodSet("main", 10).Request(corev1.ResourceCPU, "1").Obj()).
-		Obj()
-	wl.Status.Admission = utiltesting.MakeAdmission("cq").
-		PodSets(
-			utiltesting.MakePodSetAssignment("main").
+		Admission(utiltesting.MakeAdmission("cq").
+			PodSets(utiltesting.MakePodSetAssignment("main").
 				Assignment(corev1.ResourceCPU, "default", "1").
 				Count(10).
-				Obj(),
-		).
+				PartialPreemptionRetainedCount(7).
+				Obj()).
+			Obj()).
 		Obj()
-	wl.Status.Admission.PodSetAssignments[0].PartialPreemption = &kueue.PodSetPartialPreemptionStatus{RetainedCount: new(int32(7))}
 
 	cases := map[string]struct {
 		name      kueue.PodSetReference
@@ -110,82 +105,93 @@ func TestHasPendingPreemptionRetainedCount(t *testing.T) {
 
 	// The active release path lowers spec.Count (synced from job parallelism) and/or reports
 	// reclaimable pods; the effective count is spec.Count minus reclaimable pods.
-	makeWorkload := func(admitted bool, specCount, reclaimable int32, target *int32) *kueue.Workload {
-		wl := utiltesting.MakeWorkload("wl", "ns").
-			Annotation(constants.PartialPreemptionAnnotation, "true").
-			PodSets(*utiltesting.MakePodSet("executor", int(specCount)).
-				Request(corev1.ResourceCPU, "1").
-				SetMinimumCount(1).
-				Obj()).
-			Obj()
-		if admitted {
-			wl.Status.Admission = utiltesting.MakeAdmission("cq").
-				PodSets(utiltesting.MakePodSetAssignment("executor").
-					Assignment(corev1.ResourceCPU, "default", "1").
-					Count(specCount).
-					Obj()).
-				Obj()
-		}
-		if target != nil && wl.Status.Admission != nil {
-			wl.Status.Admission.PodSetAssignments[0].PartialPreemption = &kueue.PodSetPartialPreemptionStatus{RetainedCount: target}
-		}
-		if reclaimable > 0 {
-			wl.Status.ReclaimablePods = []kueue.ReclaimablePod{{Name: "executor", Count: reclaimable}}
-		}
-		return wl
-	}
+	baseWl := utiltesting.MakeWorkload("wl", "ns").
+		Annotation(constants.PartialPreemptionAnnotation, "true")
+	executor := utiltesting.MakePodSet("executor", 5).
+		Request(corev1.ResourceCPU, "1").
+		SetMinimumCount(1)
 
 	cases := map[string]struct {
 		reclaimablePodsGate bool
-		admitted            bool
-		specCount           int32
-		reclaimable         int32
-		target              *int32
+		workload            *kueue.Workload
 		want                bool
 	}{
 		"no admission": {
-			specCount: 5,
-			want:      false,
+			workload: baseWl.Clone().
+				PodSets(*executor.Clone().Obj()).
+				Obj(),
 		},
 		"admission without target": {
-			admitted:  true,
-			specCount: 5,
-			want:      false,
+			workload: baseWl.Clone().
+				PodSets(*executor.Clone().Obj()).
+				Admission(utiltesting.MakeAdmission("cq").
+					PodSets(utiltesting.MakePodSetAssignment("executor").
+						Assignment(corev1.ResourceCPU, "default", "1").
+						Count(5).
+						Obj()).
+					Obj()).
+				Obj(),
 		},
 		"target above spec": {
-			admitted:  true,
-			specCount: 5,
-			target:    new(int32(2)),
-			want:      true,
+			workload: baseWl.Clone().
+				PodSets(*executor.Clone().Obj()).
+				Admission(utiltesting.MakeAdmission("cq").
+					PodSets(utiltesting.MakePodSetAssignment("executor").
+						Assignment(corev1.ResourceCPU, "default", "1").
+						Count(5).
+						PartialPreemptionRetainedCount(2).
+						Obj()).
+					Obj()).
+				Obj(),
+			want: true,
 		},
 		"spec lowered to target": {
-			admitted:  true,
-			specCount: 2,
-			target:    new(int32(2)),
-			want:      false,
+			workload: baseWl.Clone().
+				PodSets(*executor.Clone().Count(2).Obj()).
+				Admission(utiltesting.MakeAdmission("cq").
+					PodSets(utiltesting.MakePodSetAssignment("executor").
+						Assignment(corev1.ResourceCPU, "default", "1").
+						Count(2).
+						PartialPreemptionRetainedCount(2).
+						Obj()).
+					Obj()).
+				Obj(),
 		},
 		"reclaimable reaches target": {
 			reclaimablePodsGate: true,
-			admitted:            true,
-			specCount:           5,
-			reclaimable:         3,
-			target:              new(int32(2)),
-			want:                false,
+			workload: baseWl.Clone().
+				PodSets(*executor.Clone().Obj()).
+				Admission(utiltesting.MakeAdmission("cq").
+					PodSets(utiltesting.MakePodSetAssignment("executor").
+						Assignment(corev1.ResourceCPU, "default", "1").
+						Count(5).
+						PartialPreemptionRetainedCount(2).
+						Obj()).
+					Obj()).
+				ReclaimablePods(kueue.ReclaimablePod{Name: "executor", Count: 3}).
+				Obj(),
 		},
 		"reclaimable above target": {
 			reclaimablePodsGate: true,
-			admitted:            true,
-			specCount:           5,
-			reclaimable:         1,
-			target:              new(int32(2)),
-			want:                true,
+			workload: baseWl.Clone().
+				PodSets(*executor.Clone().Obj()).
+				Admission(utiltesting.MakeAdmission("cq").
+					PodSets(utiltesting.MakePodSetAssignment("executor").
+						Assignment(corev1.ResourceCPU, "default", "1").
+						Count(5).
+						PartialPreemptionRetainedCount(2).
+						Obj()).
+					Obj()).
+				ReclaimablePods(kueue.ReclaimablePod{Name: "executor", Count: 1}).
+				Obj(),
+			want: true,
 		},
 	}
 
 	for name, tc := range cases {
 		t.Run(name, func(t *testing.T) {
 			features.SetFeatureGateDuringTest(t, features.ReclaimablePods, tc.reclaimablePodsGate)
-			if got := HasPendingPreemptionRetainedCount(makeWorkload(tc.admitted, tc.specCount, tc.reclaimable, tc.target)); got != tc.want {
+			if got := HasPendingPreemptionRetainedCount(tc.workload); got != tc.want {
 				t.Fatalf("HasPendingPreemptionRetainedCount() = %t, want %t", got, tc.want)
 			}
 		})

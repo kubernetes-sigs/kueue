@@ -17,6 +17,8 @@ limitations under the License.
 package dqo
 
 import (
+	"context"
+	"errors"
 	"testing"
 	"time"
 
@@ -26,6 +28,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
 	kueuealpha "sigs.k8s.io/kueue/apis/kueue/v1alpha1"
@@ -42,6 +45,33 @@ func TestDynamicQuotaOrchestratorDistribution(t *testing.T) {
 	timeNow := time.Now()
 	timeEarlier := timeNow.Add(-10 * time.Minute)
 
+	queue := utiltestingapi.MakeClusterQueue("").
+		ResourceGroup(*utiltestingapi.MakeFlavorQuotas("flavor-00").Resource(corev1.ResourceCPU, "1").Obj())
+	quota := utiltestingapi.MakeEffectiveQuotaStatus().Name("previous").ResourceGroups(
+		utiltestingapi.ResourceGroup(*utiltestingapi.MakeFlavorQuotas("flavor-00").Resource(corev1.ResourceCPU, "1").Obj()),
+	)
+	handoffDQO := utiltestingalpha.MakeDynamicQuotaOrchestrator("current").
+		DiscoveryProvider("cp", nil).
+		SubtreeRoot(kueuealpha.ClusterQueueSubtreeRootRefKind, "target")
+	computedHandoffDQO := handoffDQO.Clone().
+		EffectiveCapacity(utiltestingalpha.MakeEffectiveCapacity().Flavors(
+			*utiltestingalpha.MakeEffectiveCapacityFlavor("flavor-00").Resource(corev1.ResourceCPU, "1").Obj(),
+		).Obj()).
+		Condition(metav1.Condition{
+			Type:    kueuealpha.DynamicQuotaOrchestratorEffectiveCapacityComputed,
+			Status:  metav1.ConditionTrue,
+			Reason:  kueuealpha.DynamicQuotaOrchestratorReasonComputed,
+			Message: "Aggregated capacity successfully computed",
+		})
+	lookupErr := errors.New("injected owner-root lookup failure")
+	failOwnerRootLookup := true
+	type distributionResult struct {
+		wantDQO           *kueuealpha.DynamicQuotaOrchestrator
+		wantCohorts       []*kueue.Cohort
+		wantClusterQueues []*kueue.ClusterQueue
+		wantErr           error
+	}
+
 	cases := map[string]struct {
 		enableFeatureGate *bool
 		dqo               *kueuealpha.DynamicQuotaOrchestrator
@@ -52,7 +82,9 @@ func TestDynamicQuotaOrchestratorDistribution(t *testing.T) {
 		wantDQO           *kueuealpha.DynamicQuotaOrchestrator
 		wantCohorts       []*kueue.Cohort
 		wantClusterQueues []*kueue.ClusterQueue
-		wantErr           bool
+		wantErr           error
+		interceptorFuncs  interceptor.Funcs
+		wantAfterRetry    *distributionResult
 	}{
 		"distribution: discovery not ready sets EffectiveCapacityNotComputed condition": {
 			dqo: utiltestingalpha.MakeDynamicQuotaOrchestrator("dqo-dist-not-ready").
@@ -69,7 +101,7 @@ func TestDynamicQuotaOrchestratorDistribution(t *testing.T) {
 					Type:    kueuealpha.DynamicQuotaOrchestratorEffectiveCapacityComputed,
 					Status:  metav1.ConditionFalse,
 					Reason:  kueuealpha.DynamicQuotaOrchestratorReasonMisconfigured,
-					Message: "CapacityProvider \"non-existent-provider\" not found",
+					Message: `CapacityProvider "non-existent-provider" not found`,
 				}).
 				Condition(metav1.Condition{
 					Type:    kueuealpha.DynamicQuotaOrchestratorDistributed,
@@ -81,7 +113,6 @@ func TestDynamicQuotaOrchestratorDistribution(t *testing.T) {
 			wantClusterQueues: []*kueue.ClusterQueue{
 				utiltestingapi.MakeClusterQueue("cq-1").Obj(),
 			},
-			wantErr: false,
 		},
 		"distribution: to single ClusterQueue": {
 			dqo: utiltestingalpha.MakeDynamicQuotaOrchestrator("dqo-cq").
@@ -308,6 +339,9 @@ func TestDynamicQuotaOrchestratorDistribution(t *testing.T) {
 				Obj(),
 			wantCohorts: []*kueue.Cohort{
 				utiltestingapi.MakeCohort("root-cohort").
+					ResourceGroup(
+						*utiltestingapi.MakeFlavorQuotas("default-flavor").Resource(corev1.ResourceCPU, "100", "", "80").Obj(),
+					).
 					EffectiveQuotaStatus(
 						// For Cohort, non-null lendingLimit is preserved unchanged (80) even when nominalQuota is 40.
 						utiltestingapi.MakeEffectiveQuotaStatus().
@@ -470,7 +504,6 @@ func TestDynamicQuotaOrchestratorDistribution(t *testing.T) {
 					EffectiveQuotaStatus(utiltestingapi.MakeEffectiveQuotaStatus().Name("dqo-1").Obj()).
 					Obj(),
 			},
-			wantErr: false,
 		},
 		"soft validation: child DQO deactivated when ancestor DQO is distributing": {
 			dqo: utiltestingalpha.MakeDynamicQuotaOrchestrator("dqo-child").
@@ -524,7 +557,7 @@ func TestDynamicQuotaOrchestratorDistribution(t *testing.T) {
 					Type:    kueuealpha.DynamicQuotaOrchestratorDistributed,
 					Status:  metav1.ConditionFalse,
 					Reason:  kueuealpha.DynamicQuotaOrchestratorReasonConflictingDynamicQuotaOrchestrator,
-					Message: "Conflicts with ancestor DynamicQuotaOrchestrator \"dqo-ancestor\"",
+					Message: `Conflicts with ancestor DynamicQuotaOrchestrator "dqo-ancestor"`,
 				}).
 				Obj(),
 		},
@@ -676,7 +709,7 @@ func TestDynamicQuotaOrchestratorDistribution(t *testing.T) {
 					Type:    kueuealpha.DynamicQuotaOrchestratorDistributed,
 					Status:  metav1.ConditionFalse,
 					Reason:  kueuealpha.DynamicQuotaOrchestratorReasonConflictingDynamicQuotaOrchestrator,
-					Message: "Conflicts with older DynamicQuotaOrchestrator \"dqo-older\"",
+					Message: `Conflicts with older DynamicQuotaOrchestrator "dqo-older"`,
 				}).
 				Obj(),
 		},
@@ -764,7 +797,6 @@ func TestDynamicQuotaOrchestratorDistribution(t *testing.T) {
 					).
 					Obj(),
 			},
-			wantErr: false,
 		},
 		"soft validation: child DQO deactivates and retains previously managed effective quotas when ancestor DQO distributes": {
 			dqo: utiltestingalpha.MakeDynamicQuotaOrchestrator("child-dqo").
@@ -827,7 +859,7 @@ func TestDynamicQuotaOrchestratorDistribution(t *testing.T) {
 					Type:    kueuealpha.DynamicQuotaOrchestratorDistributed,
 					Status:  metav1.ConditionFalse,
 					Reason:  kueuealpha.DynamicQuotaOrchestratorReasonConflictingDynamicQuotaOrchestrator,
-					Message: "Conflicts with ancestor DynamicQuotaOrchestrator \"parent-dqo\"",
+					Message: `Conflicts with ancestor DynamicQuotaOrchestrator "parent-dqo"`,
 				}).
 				Obj(),
 			wantClusterQueues: []*kueue.ClusterQueue{
@@ -839,7 +871,6 @@ func TestDynamicQuotaOrchestratorDistribution(t *testing.T) {
 					EffectiveQuotaStatus(utiltestingapi.MakeEffectiveQuotaStatus().Name("child-dqo").Obj()).
 					Obj(),
 			},
-			wantErr: false,
 		},
 		"soft validation: effective quotas conflict when managed by another DynamicQuotaOrchestrator": {
 			dqo: utiltestingalpha.MakeDynamicQuotaOrchestrator("dqo-1").
@@ -897,7 +928,7 @@ func TestDynamicQuotaOrchestratorDistribution(t *testing.T) {
 					Type:    kueuealpha.DynamicQuotaOrchestratorDistributed,
 					Status:  metav1.ConditionFalse,
 					Reason:  kueuealpha.DynamicQuotaOrchestratorReasonEffectiveQuotasConflict,
-					Message: "ClusterQueue \"cq-1\" already managed by DynamicQuotaOrchestrator/other-dqo",
+					Message: `ClusterQueue "cq-1" already managed by DynamicQuotaOrchestrator/other-dqo`,
 				}).
 				Obj(),
 		},
@@ -980,7 +1011,6 @@ func TestDynamicQuotaOrchestratorDistribution(t *testing.T) {
 					).
 					Obj(),
 			},
-			wantErr: false,
 		},
 		"transition: switch to discovery-only preserves stale effective quotas and removes Distributed condition": {
 			dqo: utiltestingalpha.MakeDynamicQuotaOrchestrator("dqo-discovery-only").
@@ -1040,7 +1070,6 @@ func TestDynamicQuotaOrchestratorDistribution(t *testing.T) {
 					EffectiveQuotaStatus(utiltestingapi.MakeEffectiveQuotaStatus().Name("dqo-discovery-only").Obj()).
 					Obj(),
 			},
-			wantErr: false,
 		},
 		"soft validation: grandchild CQ DQO deactivated when ancestor DQO distributes to grandparent cohort": {
 			dqo: utiltestingalpha.MakeDynamicQuotaOrchestrator("child-dqo").
@@ -1102,7 +1131,7 @@ func TestDynamicQuotaOrchestratorDistribution(t *testing.T) {
 					Type:    kueuealpha.DynamicQuotaOrchestratorDistributed,
 					Status:  metav1.ConditionFalse,
 					Reason:  kueuealpha.DynamicQuotaOrchestratorReasonConflictingDynamicQuotaOrchestrator,
-					Message: "Conflicts with ancestor DynamicQuotaOrchestrator \"grandparent-dqo\"",
+					Message: `Conflicts with ancestor DynamicQuotaOrchestrator "grandparent-dqo"`,
 				}).
 				Obj(),
 			wantClusterQueues: []*kueue.ClusterQueue{
@@ -1113,7 +1142,6 @@ func TestDynamicQuotaOrchestratorDistribution(t *testing.T) {
 					).
 					Obj(),
 			},
-			wantErr: false,
 		},
 		"soft validation: ancestor DQO takes over effective quotas on multi-level descendant CQ": {
 			dqo: utiltestingalpha.MakeDynamicQuotaOrchestrator("grandparent-dqo").
@@ -1202,7 +1230,6 @@ func TestDynamicQuotaOrchestratorDistribution(t *testing.T) {
 					).
 					Obj(),
 			},
-			wantErr: false,
 		},
 		"soft validation: sibling cohorts do not conflict and both distribute successfully": {
 			dqo: utiltestingalpha.MakeDynamicQuotaOrchestrator("dqo-a").
@@ -1290,7 +1317,6 @@ func TestDynamicQuotaOrchestratorDistribution(t *testing.T) {
 					).
 					Obj(),
 			},
-			wantErr: false,
 		},
 		"soft validation: separate ClusterQueues do not conflict (ClusterQueue cannot be ancestor)": {
 			dqo: utiltestingalpha.MakeDynamicQuotaOrchestrator("dqo-1").
@@ -1370,7 +1396,6 @@ func TestDynamicQuotaOrchestratorDistribution(t *testing.T) {
 					).
 					Obj(),
 			},
-			wantErr: false,
 		},
 		"soft validation: cyclic cohort hierarchy terminates safely without hanging": {
 			dqo: utiltestingalpha.MakeDynamicQuotaOrchestrator("dqo-a").
@@ -1452,7 +1477,6 @@ func TestDynamicQuotaOrchestratorDistribution(t *testing.T) {
 					).
 					Obj(),
 			},
-			wantErr: false,
 		},
 		"soft validation: managed conflict where other DQO root is non-existent returns conflict error": {
 			dqo: utiltestingalpha.MakeDynamicQuotaOrchestrator("dqo-1").
@@ -1510,10 +1534,9 @@ func TestDynamicQuotaOrchestratorDistribution(t *testing.T) {
 					Type:    kueuealpha.DynamicQuotaOrchestratorDistributed,
 					Status:  metav1.ConditionFalse,
 					Reason:  kueuealpha.DynamicQuotaOrchestratorReasonEffectiveQuotasConflict,
-					Message: "ClusterQueue \"cq-1\" already managed by DynamicQuotaOrchestrator/other-dqo",
+					Message: `ClusterQueue "cq-1" already managed by DynamicQuotaOrchestrator/other-dqo`,
 				}).
 				Obj(),
-			wantErr: false,
 		},
 		"distribution: root ClusterQueue not found sets Misconfigured condition": {
 			dqo: utiltestingalpha.MakeDynamicQuotaOrchestrator("dqo-cq-not-found").
@@ -1557,10 +1580,9 @@ func TestDynamicQuotaOrchestratorDistribution(t *testing.T) {
 					Type:    kueuealpha.DynamicQuotaOrchestratorDistributed,
 					Status:  metav1.ConditionFalse,
 					Reason:  kueuealpha.DynamicQuotaOrchestratorReasonMisconfigured,
-					Message: "ClusterQueue \"missing-cq\" not found",
+					Message: `ClusterQueue "missing-cq" not found`,
 				}).
 				Obj(),
-			wantErr: false,
 		},
 		"distribution: root Cohort not found sets Misconfigured condition": {
 			dqo: utiltestingalpha.MakeDynamicQuotaOrchestrator("dqo-cohort-not-found").
@@ -1604,10 +1626,9 @@ func TestDynamicQuotaOrchestratorDistribution(t *testing.T) {
 					Type:    kueuealpha.DynamicQuotaOrchestratorDistributed,
 					Status:  metav1.ConditionFalse,
 					Reason:  kueuealpha.DynamicQuotaOrchestratorReasonMisconfigured,
-					Message: "Cohort \"missing-cohort\" not found",
+					Message: `Cohort "missing-cohort" not found`,
 				}).
 				Obj(),
-			wantErr: false,
 		},
 		"distribution: unsupported subtree root kind sets Misconfigured condition": {
 			dqo: utiltestingalpha.MakeDynamicQuotaOrchestrator("dqo-unsupported-kind").
@@ -1651,10 +1672,9 @@ func TestDynamicQuotaOrchestratorDistribution(t *testing.T) {
 					Type:    kueuealpha.DynamicQuotaOrchestratorDistributed,
 					Status:  metav1.ConditionFalse,
 					Reason:  kueuealpha.DynamicQuotaOrchestratorReasonMisconfigured,
-					Message: "unsupported subtree root kind \"UnknownKind\"",
+					Message: `unsupported subtree root kind "UnknownKind"`,
 				}).
 				Obj(),
-			wantErr: false,
 		},
 		"distribution: to standalone Cohort with no child queues or cohorts": {
 			dqo: utiltestingalpha.MakeDynamicQuotaOrchestrator("dqo-standalone-cohort").
@@ -1723,7 +1743,6 @@ func TestDynamicQuotaOrchestratorDistribution(t *testing.T) {
 					).
 					Obj(),
 			},
-			wantErr: false,
 		},
 		"distribution: multi-level hierarchy excludes disjoint cohort trees": {
 			dqo: utiltestingalpha.MakeDynamicQuotaOrchestrator("dqo-multi-level").
@@ -1832,7 +1851,6 @@ func TestDynamicQuotaOrchestratorDistribution(t *testing.T) {
 					).
 					Obj(),
 			},
-			wantErr: false,
 		},
 		"distribution: intermediate cohort only distributes to descendants, excludes ancestors and siblings": {
 			dqo: utiltestingalpha.MakeDynamicQuotaOrchestrator("dqo-mid").
@@ -1953,7 +1971,6 @@ func TestDynamicQuotaOrchestratorDistribution(t *testing.T) {
 					).
 					Obj(),
 			},
-			wantErr: false,
 		},
 		"distribution: cyclic cohort hierarchy in subtree resolution terminates safely": {
 			dqo: utiltestingalpha.MakeDynamicQuotaOrchestrator("dqo-cycle").
@@ -2048,7 +2065,6 @@ func TestDynamicQuotaOrchestratorDistribution(t *testing.T) {
 					).
 					Obj(),
 			},
-			wantErr: false,
 		},
 		"proportional distribution: zero sum spec nominal quota allocates zero effective quota": {
 			dqo: utiltestingalpha.MakeDynamicQuotaOrchestrator("dqo-zero-sum").
@@ -2112,6 +2128,9 @@ func TestDynamicQuotaOrchestratorDistribution(t *testing.T) {
 				Obj(),
 			wantCohorts: []*kueue.Cohort{
 				utiltestingapi.MakeCohort("cohort-1").
+					ResourceGroup(
+						*utiltestingapi.MakeFlavorQuotas("default-flavor").Resource(corev1.ResourceCPU, "0").Obj(),
+					).
 					EffectiveQuotaStatus(
 						utiltestingapi.MakeEffectiveQuotaStatus().
 							Name("dqo-zero-sum").
@@ -2207,6 +2226,10 @@ func TestDynamicQuotaOrchestratorDistribution(t *testing.T) {
 				Obj(),
 			wantCohorts: []*kueue.Cohort{
 				utiltestingapi.MakeCohort("cohort-1").
+					UID("uid-b").
+					ResourceGroup(
+						*utiltestingapi.MakeFlavorQuotas("default-flavor").Resource(corev1.ResourceCPU, "1").Obj(),
+					).
 					EffectiveQuotaStatus(
 						utiltestingapi.MakeEffectiveQuotaStatus().
 							Name("dqo-tie-breaker").
@@ -2313,6 +2336,10 @@ func TestDynamicQuotaOrchestratorDistribution(t *testing.T) {
 				Obj(),
 			wantCohorts: []*kueue.Cohort{
 				utiltestingapi.MakeCohort("cohort-1").
+					UID("uid-b").
+					ResourceGroup(
+						*utiltestingapi.MakeFlavorQuotas("default-flavor").Resource(corev1.ResourceMemory, "1").Obj(),
+					).
 					EffectiveQuotaStatus(
 						utiltestingapi.MakeEffectiveQuotaStatus().
 							Name("dqo-scalar-scale").
@@ -2348,6 +2375,122 @@ func TestDynamicQuotaOrchestratorDistribution(t *testing.T) {
 					Obj(),
 			},
 		},
+		"handoff: foreign API group and kind with the same owner name are protected": {
+			dqo:               handoffDQO.Clone().Obj(),
+			capacityProviders: []*kueuealpha.CapacityProvider{makeSynchronizedProvider("cp", "flavor", 1)},
+			clusterQueues: []*kueue.ClusterQueue{
+				queue.Clone().Name("target").EffectiveQuotaStatus(utiltestingapi.MakeEffectiveQuotaStatus().
+					APIGroup("example.com").Kind("Other").Name("current").Obj()).Obj(),
+			},
+			wantDQO: computedHandoffDQO.Clone().Condition(metav1.Condition{
+				Type:    kueuealpha.DynamicQuotaOrchestratorDistributed,
+				Status:  metav1.ConditionFalse,
+				Reason:  kueuealpha.DynamicQuotaOrchestratorReasonEffectiveQuotasConflict,
+				Message: "ClusterQueue \"target\" already managed by Other/current",
+			}).Obj(),
+			wantClusterQueues: []*kueue.ClusterQueue{
+				queue.Clone().Name("target").EffectiveQuotaStatus(utiltestingapi.MakeEffectiveQuotaStatus().
+					APIGroup("example.com").Kind("Other").Name("current").Obj()).Obj(),
+			},
+		},
+		"handoff: foreign API group with the same owner name is protected": {
+			dqo:               handoffDQO.Clone().Obj(),
+			capacityProviders: []*kueuealpha.CapacityProvider{makeSynchronizedProvider("cp", "flavor", 1)},
+			clusterQueues: []*kueue.ClusterQueue{
+				queue.Clone().Name("target").EffectiveQuotaStatus(utiltestingapi.MakeEffectiveQuotaStatus().
+					APIGroup("example.com").Name("current").Obj()).Obj(),
+			},
+			wantDQO: computedHandoffDQO.Clone().Condition(metav1.Condition{
+				Type:    kueuealpha.DynamicQuotaOrchestratorDistributed,
+				Status:  metav1.ConditionFalse,
+				Reason:  kueuealpha.DynamicQuotaOrchestratorReasonEffectiveQuotasConflict,
+				Message: "ClusterQueue \"target\" already managed by DynamicQuotaOrchestrator/current",
+			}).Obj(),
+			wantClusterQueues: []*kueue.ClusterQueue{
+				queue.Clone().Name("target").EffectiveQuotaStatus(utiltestingapi.MakeEffectiveQuotaStatus().
+					APIGroup("example.com").Name("current").Obj()).Obj(),
+			},
+		},
+		"handoff: retargeted queue root allows takeover": {
+			dqo:               handoffDQO.Clone().Obj(),
+			capacityProviders: []*kueuealpha.CapacityProvider{makeSynchronizedProvider("cp", "flavor", 1)},
+			otherDQOs: []*kueuealpha.DynamicQuotaOrchestrator{
+				utiltestingalpha.MakeDynamicQuotaOrchestrator("previous").DiscoveryProvider("cp", nil).
+					SubtreeRoot(kueuealpha.ClusterQueueSubtreeRootRefKind, "other").Obj(),
+			},
+			clusterQueues: []*kueue.ClusterQueue{
+				queue.Clone().Name("target").EffectiveQuotaStatus(quota.Clone().Name("previous").Obj()).Obj(),
+				queue.Clone().Name("other").EffectiveQuotaStatus(quota.Clone().Name("previous").Obj()).Obj(),
+			},
+			wantDQO: computedHandoffDQO.Clone().Condition(metav1.Condition{
+				Type:    kueuealpha.DynamicQuotaOrchestratorDistributed,
+				Status:  metav1.ConditionTrue,
+				Reason:  kueuealpha.DynamicQuotaOrchestratorReasonQuotasDistributed,
+				Message: "Quotas successfully distributed",
+			}).Obj(),
+			wantClusterQueues: []*kueue.ClusterQueue{
+				queue.Clone().Name("target").EffectiveQuotaStatus(quota.Clone().Name("current").Obj()).Obj(),
+				queue.Clone().Name("other").EffectiveQuotaStatus(quota.Clone().Name("previous").Obj()).Obj(),
+			},
+		},
+		"handoff: ownership lookup failure preserves distribution and retries": {
+			dqo: computedHandoffDQO.Clone().SubtreeRoot(kueuealpha.CohortSubtreeRootRefKind, "new-root").
+				Condition(metav1.Condition{
+					Type:    kueuealpha.DynamicQuotaOrchestratorDistributed,
+					Status:  metav1.ConditionTrue,
+					Reason:  kueuealpha.DynamicQuotaOrchestratorReasonQuotasDistributed,
+					Message: "previously distributed",
+				}).Obj(),
+			capacityProviders: []*kueuealpha.CapacityProvider{makeSynchronizedProvider("cp", "flavor", 1)},
+			otherDQOs: []*kueuealpha.DynamicQuotaOrchestrator{
+				utiltestingalpha.MakeDynamicQuotaOrchestrator("previous").DiscoveryProvider("cp", nil).
+					SubtreeRoot(kueuealpha.CohortSubtreeRootRefKind, "old-root").Obj(),
+			},
+			cohorts: []*kueue.Cohort{
+				utiltestingapi.MakeCohort("old-root").Obj(), utiltestingapi.MakeCohort("new-root").Obj(),
+			},
+			clusterQueues: []*kueue.ClusterQueue{
+				queue.Clone().Name("target").Cohort("new-root").
+					EffectiveQuotaStatus(utiltestingapi.MakeEffectiveQuotaStatus().Name("previous").Obj()).Obj(),
+			},
+			interceptorFuncs: interceptor.Funcs{
+				Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+					if _, ok := obj.(*kueue.Cohort); ok && key.Name == "old-root" && failOwnerRootLookup {
+						failOwnerRootLookup = false
+						return lookupErr
+					}
+					return c.Get(ctx, key, obj, opts...)
+				},
+			},
+			wantErr: lookupErr,
+			wantDQO: computedHandoffDQO.Clone().SubtreeRoot(kueuealpha.CohortSubtreeRootRefKind, "new-root").
+				Condition(metav1.Condition{
+					Type:    kueuealpha.DynamicQuotaOrchestratorDistributed,
+					Status:  metav1.ConditionTrue,
+					Reason:  kueuealpha.DynamicQuotaOrchestratorReasonQuotasDistributed,
+					Message: "previously distributed",
+				}).Obj(),
+			wantCohorts: []*kueue.Cohort{utiltestingapi.MakeCohort("new-root").Obj()},
+			wantClusterQueues: []*kueue.ClusterQueue{
+				queue.Clone().Name("target").Cohort("new-root").
+					EffectiveQuotaStatus(utiltestingapi.MakeEffectiveQuotaStatus().Name("previous").Obj()).Obj(),
+			},
+			wantAfterRetry: &distributionResult{
+				wantDQO: computedHandoffDQO.Clone().SubtreeRoot(kueuealpha.CohortSubtreeRootRefKind, "new-root").
+					Condition(metav1.Condition{
+						Type:    kueuealpha.DynamicQuotaOrchestratorDistributed,
+						Status:  metav1.ConditionTrue,
+						Reason:  kueuealpha.DynamicQuotaOrchestratorReasonQuotasDistributed,
+						Message: "Quotas successfully distributed",
+					}).Obj(),
+				wantCohorts: []*kueue.Cohort{
+					utiltestingapi.MakeCohort("new-root").EffectiveQuotaStatus(utiltestingapi.MakeEffectiveQuotaStatus().Name("current").Obj()).Obj(),
+				},
+				wantClusterQueues: []*kueue.ClusterQueue{
+					queue.Clone().Name("target").Cohort("new-root").EffectiveQuotaStatus(quota.Clone().Name("current").Obj()).Obj(),
+				},
+			},
+		},
 	}
 	for name, tc := range cases {
 		t.Run(name, func(t *testing.T) {
@@ -2370,51 +2513,252 @@ func TestDynamicQuotaOrchestratorDistribution(t *testing.T) {
 				objs = append(objs, other)
 			}
 
-			cl := builder.WithObjects(objs...).WithStatusSubresource(objs...).Build()
+			cl := builder.WithObjects(objs...).WithStatusSubresource(objs...).WithInterceptorFuncs(tc.interceptorFuncs).Build()
 			r := NewReconciler(cl)
 
+			ctx, logger := utiltesting.ContextWithLog(t)
+			results := []distributionResult{{
+				wantDQO: tc.wantDQO, wantCohorts: tc.wantCohorts,
+				wantClusterQueues: tc.wantClusterQueues, wantErr: tc.wantErr,
+			}}
+			if tc.wantAfterRetry != nil {
+				results = append(results, *tc.wantAfterRetry)
+			}
+			for attempt, want := range results {
+				logger.Info("Reconciling", "attempt", attempt+1)
+				_, err := r.Reconcile(ctx, reconcile.Request{
+					Name: tc.dqo.Name,
+				})
+				if diff := cmp.Diff(want.wantErr, err, cmpopts.EquateErrors()); diff != "" {
+					t.Errorf("Unexpected reconcile error (-want +got):\n%s", diff)
+				}
+
+				var gotDQO kueuealpha.DynamicQuotaOrchestrator
+				if err := cl.Get(ctx, types.NamespacedName{Name: tc.dqo.Name}, &gotDQO); err != nil {
+					t.Fatalf("Failed to get DQO: %v", err)
+				}
+
+				if diff := cmp.Diff(want.wantDQO, &gotDQO,
+					cmpopts.IgnoreTypes(metav1.TypeMeta{}),
+					cmpopts.IgnoreFields(metav1.ObjectMeta{}, "ResourceVersion", "CreationTimestamp", "Finalizers"),
+					cmpopts.IgnoreFields(metav1.Condition{}, "LastTransitionTime"),
+					cmpopts.EquateEmpty(),
+				); diff != "" {
+					t.Errorf("Unexpected DQO (-want +got):\n%s", diff)
+				}
+
+				for _, wantCQ := range want.wantClusterQueues {
+					var gotCQ kueue.ClusterQueue
+					if err := cl.Get(ctx, types.NamespacedName{Name: wantCQ.Name}, &gotCQ); err != nil {
+						t.Fatalf("Failed to get ClusterQueue %s: %v", wantCQ.Name, err)
+					}
+					if diff := cmp.Diff(wantCQ.Status.EffectiveQuotas, gotCQ.Status.EffectiveQuotas, cmpopts.EquateEmpty()); diff != "" {
+						t.Errorf("Unexpected EffectiveQuotas for ClusterQueue %s (-want +got):\n%s", wantCQ.Name, diff)
+					}
+				}
+
+				for _, wantCohort := range want.wantCohorts {
+					var gotCohort kueue.Cohort
+					if err := cl.Get(ctx, types.NamespacedName{Name: wantCohort.Name}, &gotCohort); err != nil {
+						t.Fatalf("Failed to get Cohort %s: %v", wantCohort.Name, err)
+					}
+					if diff := cmp.Diff(wantCohort, &gotCohort,
+						cmpopts.IgnoreTypes(metav1.TypeMeta{}),
+						cmpopts.IgnoreFields(metav1.ObjectMeta{}, "ResourceVersion"),
+					); diff != "" {
+						t.Errorf("Unexpected Cohort %s (-want +got):\n%s", wantCohort.Name, diff)
+					}
+				}
+			}
+		})
+	}
+}
+
+func TestPreviousOwnerSubtreeCoverage(t *testing.T) {
+	cohortRoot := *utiltestingalpha.MakeSubtreeRootRef(kueuealpha.CohortSubtreeRootRefKind, "old-root").Obj()
+	queueRoot := *utiltestingalpha.MakeSubtreeRootRef(kueuealpha.ClusterQueueSubtreeRootRefKind, "root-cq").Obj()
+	lookupErr := errors.New("injected ancestor lookup failure")
+	cases := map[string]struct {
+		root             kueuealpha.CapacityDistributionSubtreeRootRef
+		kind             kueuealpha.SubtreeRootRefKind
+		name             string
+		objects          []client.Object
+		wantCovered      bool
+		wantErr          error
+		interceptorFuncs interceptor.Funcs
+	}{
+		"queue under old root": {
+			root:        *cohortRoot.DeepCopy(),
+			kind:        kueuealpha.ClusterQueueSubtreeRootRefKind,
+			name:        "target",
+			objects:     []client.Object{utiltestingapi.MakeCohort("old-root").Obj(), utiltestingapi.MakeClusterQueue("target").Cohort("old-root").Obj()},
+			wantCovered: true,
+		},
+		"cohort under old root": {
+			root:        *cohortRoot.DeepCopy(),
+			kind:        kueuealpha.CohortSubtreeRootRefKind,
+			name:        "child",
+			objects:     []client.Object{utiltestingapi.MakeCohort("old-root").Obj(), utiltestingapi.MakeCohort("child").Parent("old-root").Obj()},
+			wantCovered: true,
+		},
+		"queue under nested cohort of old root": {
+			root: *cohortRoot.DeepCopy(),
+			kind: kueuealpha.ClusterQueueSubtreeRootRefKind,
+			name: "target",
+			objects: []client.Object{
+				utiltestingapi.MakeCohort("old-root").Parent("implicit").Obj(),
+				utiltestingapi.MakeCohort("child").Parent("old-root").Obj(),
+				utiltestingapi.MakeClusterQueue("target").Cohort("child").Obj(),
+			},
+			wantCovered: true,
+		},
+		"queue moved outside old root": {
+			root: *cohortRoot.DeepCopy(),
+			kind: kueuealpha.ClusterQueueSubtreeRootRefKind,
+			name: "target",
+			objects: []client.Object{
+				utiltestingapi.MakeCohort("old-root").Obj(),
+				utiltestingapi.MakeCohort("new-root").Obj(),
+				utiltestingapi.MakeClusterQueue("target").Cohort("new-root").Obj(),
+			},
+			wantCovered: false,
+		},
+		"missing root is inconclusive": {
+			root:        *cohortRoot.DeepCopy(),
+			kind:        kueuealpha.ClusterQueueSubtreeRootRefKind,
+			name:        "target",
+			objects:     []client.Object{utiltestingapi.MakeClusterQueue("target").Obj()},
+			wantCovered: true,
+		},
+		"missing target is inconclusive": {
+			root:        *cohortRoot.DeepCopy(),
+			kind:        kueuealpha.ClusterQueueSubtreeRootRefKind,
+			name:        "target",
+			objects:     []client.Object{utiltestingapi.MakeCohort("old-root").Obj()},
+			wantCovered: true,
+		},
+		"implicit parent terminates the hierarchy": {
+			root:        *cohortRoot.DeepCopy(),
+			kind:        kueuealpha.ClusterQueueSubtreeRootRefKind,
+			name:        "target",
+			objects:     []client.Object{utiltestingapi.MakeCohort("old-root").Obj(), utiltestingapi.MakeClusterQueue("target").Cohort("implicit").Obj()},
+			wantCovered: false,
+		},
+		"cohort under implicit parent is outside old root": {
+			root:        *cohortRoot.DeepCopy(),
+			kind:        kueuealpha.CohortSubtreeRootRefKind,
+			name:        "target",
+			objects:     []client.Object{utiltestingapi.MakeCohort("old-root").Obj(), utiltestingapi.MakeCohort("target").Parent("implicit").Obj()},
+			wantCovered: false,
+		},
+		"missing cohort target is inconclusive": {
+			root:        *cohortRoot.DeepCopy(),
+			kind:        kueuealpha.CohortSubtreeRootRefKind,
+			name:        "target",
+			objects:     []client.Object{utiltestingapi.MakeCohort("old-root").Obj()},
+			wantCovered: true,
+		},
+		"cycle is inconclusive": {
+			root: *cohortRoot.DeepCopy(),
+			kind: kueuealpha.CohortSubtreeRootRefKind,
+			name: "child",
+			objects: []client.Object{
+				utiltestingapi.MakeCohort("old-root").Obj(),
+				utiltestingapi.MakeCohort("child").Parent("other").Obj(),
+				utiltestingapi.MakeCohort("other").Parent("child").Obj(),
+			},
+			wantCovered: true,
+		},
+		"queue root covers itself": {
+			root:        *queueRoot.DeepCopy(),
+			kind:        kueuealpha.ClusterQueueSubtreeRootRefKind,
+			name:        "root-cq",
+			objects:     []client.Object{utiltestingapi.MakeClusterQueue("root-cq").Obj()},
+			wantCovered: true,
+		},
+		"queue root does not cover another queue": {
+			root:        *queueRoot.DeepCopy(),
+			kind:        kueuealpha.ClusterQueueSubtreeRootRefKind,
+			name:        "target",
+			objects:     []client.Object{utiltestingapi.MakeClusterQueue("root-cq").Obj(), utiltestingapi.MakeClusterQueue("target").Obj()},
+			wantCovered: false,
+		},
+		"ancestor read error is propagated": {
+			root: *cohortRoot.DeepCopy(),
+			kind: kueuealpha.ClusterQueueSubtreeRootRefKind,
+			name: "target",
+			objects: []client.Object{
+				utiltestingapi.MakeCohort("old-root").Obj(),
+				utiltestingapi.MakeClusterQueue("target").Cohort("parent").Obj(),
+			},
+			interceptorFuncs: interceptor.Funcs{
+				Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+					if _, ok := obj.(*kueue.Cohort); ok && key.Name == "parent" {
+						return lookupErr
+					}
+					return c.Get(ctx, key, obj, opts...)
+				},
+			},
+			wantCovered: true,
+			wantErr:     lookupErr,
+		},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
 			ctx, _ := utiltesting.ContextWithLog(t)
-			_, err := r.Reconcile(ctx, reconcile.Request{
-				Name: tc.dqo.Name,
-			})
-			if (err != nil) != tc.wantErr {
-				t.Fatalf("Reconcile error = %v, wantErr %v", err, tc.wantErr)
+			r := NewReconciler(utiltesting.NewClientBuilder().WithObjects(tc.objects...).WithInterceptorFuncs(tc.interceptorFuncs).Build())
+			got, err := r.subtreeCovers(ctx, tc.root, tc.kind, tc.name)
+			if diff := cmp.Diff(tc.wantErr, err, cmpopts.EquateErrors()); diff != "" {
+				t.Errorf("Unexpected subtreeCovers() error (-want +got):\n%s", diff)
 			}
-
-			var gotDQO kueuealpha.DynamicQuotaOrchestrator
-			if err := cl.Get(ctx, types.NamespacedName{Name: tc.dqo.Name}, &gotDQO); err != nil {
-				t.Fatalf("Failed to get DQO: %v", err)
+			if diff := cmp.Diff(tc.wantCovered, got); diff != "" {
+				t.Errorf("Unexpected subtreeCovers() coverage (-want +got):\n%s", diff)
 			}
+		})
+	}
+}
 
-			if diff := cmp.Diff(tc.wantDQO, &gotDQO,
-				cmpopts.IgnoreTypes(metav1.TypeMeta{}),
-				cmpopts.IgnoreFields(metav1.ObjectMeta{}, "ResourceVersion", "CreationTimestamp", "Finalizers"),
-				cmpopts.IgnoreFields(metav1.Condition{}, "LastTransitionTime"),
-				cmpopts.EquateEmpty(),
-			); diff != "" {
-				t.Errorf("Unexpected DQO (-want +got):\n%s", diff)
-			}
-
-			for _, wantCQ := range tc.wantClusterQueues {
-				var gotCQ kueue.ClusterQueue
-				if err := cl.Get(ctx, types.NamespacedName{Name: wantCQ.Name}, &gotCQ); err != nil {
-					t.Errorf("Failed to get ClusterQueue %s: %v", wantCQ.Name, err)
-					continue
-				}
-				if diff := cmp.Diff(wantCQ.Status.EffectiveQuotas, gotCQ.Status.EffectiveQuotas, cmpopts.EquateEmpty()); diff != "" {
-					t.Errorf("Unexpected EffectiveQuotas for ClusterQueue %s (-want +got):\n%s", wantCQ.Name, diff)
-				}
-			}
-
-			for _, wantCohort := range tc.wantCohorts {
-				var gotCohort kueue.Cohort
-				if err := cl.Get(ctx, types.NamespacedName{Name: wantCohort.Name}, &gotCohort); err != nil {
-					t.Errorf("Failed to get Cohort %s: %v", wantCohort.Name, err)
-					continue
-				}
-				if diff := cmp.Diff(wantCohort.Status.EffectiveQuotas, gotCohort.Status.EffectiveQuotas, cmpopts.EquateEmpty()); diff != "" {
-					t.Errorf("Unexpected EffectiveQuotas for Cohort %s (-want +got):\n%s", wantCohort.Name, diff)
-				}
+func TestStrictAncestorWithImplicitParentsAndCycles(t *testing.T) {
+	cases := map[string]struct {
+		candidate kueuealpha.CapacityDistributionSubtreeRootRef
+		target    kueuealpha.CapacityDistributionSubtreeRootRef
+		objects   []client.Object
+		want      bool
+	}{
+		"implicit parent is an ancestor of a queue": {
+			candidate: *utiltestingalpha.MakeSubtreeRootRef(kueuealpha.CohortSubtreeRootRefKind, "implicit").Obj(),
+			target:    *utiltestingalpha.MakeSubtreeRootRef(kueuealpha.ClusterQueueSubtreeRootRefKind, "target").Obj(),
+			objects:   []client.Object{utiltestingapi.MakeClusterQueue("target").Cohort("implicit").Obj()},
+			want:      true,
+		},
+		"implicit parent is an ancestor of a cohort": {
+			candidate: *utiltestingalpha.MakeSubtreeRootRef(kueuealpha.CohortSubtreeRootRefKind, "implicit").Obj(),
+			target:    *utiltestingalpha.MakeSubtreeRootRef(kueuealpha.CohortSubtreeRootRefKind, "child").Obj(),
+			objects:   []client.Object{utiltestingapi.MakeCohort("child").Parent("implicit").Obj()},
+			want:      true,
+		},
+		"separate implicit parent is not an ancestor": {
+			candidate: *utiltestingalpha.MakeSubtreeRootRef(kueuealpha.CohortSubtreeRootRefKind, "other").Obj(),
+			target:    *utiltestingalpha.MakeSubtreeRootRef(kueuealpha.CohortSubtreeRootRefKind, "child").Obj(),
+			objects:   []client.Object{utiltestingapi.MakeCohort("child").Parent("implicit").Obj()},
+		},
+		"missing target is not established as a descendant": {
+			candidate: *utiltestingalpha.MakeSubtreeRootRef(kueuealpha.CohortSubtreeRootRefKind, "other").Obj(),
+			target:    *utiltestingalpha.MakeSubtreeRootRef(kueuealpha.CohortSubtreeRootRefKind, "missing").Obj(),
+		},
+		"cycle does not establish an unrelated ancestor": {
+			candidate: *utiltestingalpha.MakeSubtreeRootRef(kueuealpha.CohortSubtreeRootRefKind, "other").Obj(),
+			target:    *utiltestingalpha.MakeSubtreeRootRef(kueuealpha.CohortSubtreeRootRefKind, "child").Obj(),
+			objects:   []client.Object{utiltestingapi.MakeCohort("child").Parent("parent").Obj(), utiltestingapi.MakeCohort("parent").Parent("child").Obj()},
+		},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			ctx, _ := utiltesting.ContextWithLog(t)
+			r := NewReconciler(utiltesting.NewClientBuilder().WithObjects(tc.objects...).Build())
+			got, err := r.isStrictAncestor(ctx, tc.candidate, tc.target)
+			if err != nil || got != tc.want {
+				t.Fatalf("isStrictAncestor() = %t, %v; want %t, nil", got, err, tc.want)
 			}
 		})
 	}

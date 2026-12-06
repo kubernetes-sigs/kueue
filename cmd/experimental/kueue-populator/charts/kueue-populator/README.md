@@ -34,7 +34,7 @@ You can install the chart directly from the OCI registry:
 
 ```bash
 helm install kueue-populator oci://registry.k8s.io/kueue/charts/kueue-populator \
-  --version 0.20.7 \
+  --version 0.21.0 \
   --namespace kueue-system \
   --create-namespace \
   --wait
@@ -112,7 +112,7 @@ kueuePopulator:
 
 ```bash
 helm install kueue-populator oci://registry.k8s.io/kueue/charts/kueue-populator \
-  --version 0.20.7 \
+  --version 0.21.0 \
   --namespace kueue-system \
   --create-namespace \
   --wait \
@@ -125,7 +125,7 @@ For simple configuration you may also use the minimalistic command:
 
 ```bash
 helm install kueue-populator oci://registry.k8s.io/kueue/charts/kueue-populator \
-  --version 0.20.7 \
+  --version 0.21.0 \
   --namespace kueue-system \
   --create-namespace \
   --wait \
@@ -142,7 +142,7 @@ The following table lists the configurable parameters under the `kueuePopulator`
 | Key                                                | Type     | Default           | Description                                                                                                |
 | -------------------------------------------------- | -------- | ----------------- | ---------------------------------------------------------------------------------------------------------- |
 | `image.repository`                                 | string   | `null`            | **Required.** Image repository for the populator (e.g., `<YOUR_REGISTRY>/kueue-populator`)            |
-| `image.tag`                                        | string   | `null`            | **Required.** Image tag for the populator (e.g., `latest`)                                                |
+| `image.tag`                                        | string   | `null`            | Image tag for the populator (e.g., `latest`). Defaults to the chart's `appVersion` when empty.             |
 | `image.pullPolicy`                                 | string   | `IfNotPresent`    | Image pull policy                                                                                          |
 | `config.localQueue.name`                           | string   | `default`         | Name of the default LocalQueue to create in namespaces                                                     |
 | `config.clusterQueue.name`                         | string   | `cluster-queue`   | Name of the default ClusterQueue to create and reference in LocalQueues                                    |

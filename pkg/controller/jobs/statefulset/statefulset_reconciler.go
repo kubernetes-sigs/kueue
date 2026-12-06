@@ -25,6 +25,7 @@ import (
 	"golang.org/x/sync/errgroup"
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
+	apiequality "k8s.io/apimachinery/pkg/api/equality"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/util/sets"
@@ -59,7 +60,6 @@ import (
 	utilstatefulset "sigs.k8s.io/kueue/pkg/util/statefulset"
 	"sigs.k8s.io/kueue/pkg/util/waitforpodsready"
 	"sigs.k8s.io/kueue/pkg/workload"
-	workloadfinish "sigs.k8s.io/kueue/pkg/workload/finish"
 )
 
 const (
@@ -305,7 +305,7 @@ func (r *Reconciler) reconcileWorkload(ctx context.Context, sts *appsv1.Stateful
 	// Initialize retry-idempotent flags early so that a partial failure in a
 	// previous reconcile (e.g. owner-ref update succeeded but status patch
 	// failed) does not leave the workload stuck.
-	isActiveUnfinished := !workloadfinish.IsFinished(wl) && workload.IsActive(wl)
+	isActiveUnfinished := !workload.IsFinished(wl) && workload.IsActive(wl)
 	shouldPutOnHold := replicas == 0 && isActiveUnfinished && !workload.IsOnHold(wl)
 	shouldClearOnHold := replicas > 0 && workload.IsOnHold(wl)
 
@@ -341,6 +341,18 @@ func (r *Reconciler) reconcileWorkload(ctx context.Context, sts *appsv1.Stateful
 		desiredCounts := workload.PodSetsCounts{kueue.DefaultPodSetName: replicas}
 		if !desiredCounts.EqualTo(workload.ExtractPodSetCountsFromWorkload(wl)) {
 			workload.ApplyPodSetCounts(wl, desiredCounts)
+			shouldUpdate = true
+		}
+	}
+
+	// Use the current topology request while the Workload is waiting for quota.
+	if replicas > 0 && !workload.HasQuotaReservation(wl) && features.Enabled(features.TopologyAwareScheduling) {
+		topologyRequest, err := podSetTopologyRequest(sts)
+		if err != nil {
+			return 0, err
+		}
+		if !apiequality.Semantic.DeepEqual(wl.Spec.PodSets[0].TopologyRequest, topologyRequest) {
+			wl.Spec.PodSets[0].TopologyRequest = topologyRequest
 			shouldUpdate = true
 		}
 	}
@@ -440,7 +452,7 @@ func (r *Reconciler) clearOnHold(ctx context.Context, wl *kueue.Workload) error 
 }
 
 func (r *Reconciler) putWorkloadOnHold(ctx context.Context, wl *kueue.Workload) error {
-	if wl == nil || workloadfinish.IsFinished(wl) || !workload.IsActive(wl) || workload.IsOnHold(wl) {
+	if wl == nil || workload.IsFinished(wl) || !workload.IsActive(wl) || workload.IsOnHold(wl) {
 		return nil
 	}
 
@@ -467,18 +479,8 @@ func (r *Reconciler) createPrebuiltWorkload(ctx context.Context, sts *appsv1.Sta
 		return err
 	}
 
-	if err := r.client.Create(ctx, createdWorkload); err != nil {
-		return client.IgnoreAlreadyExists(err)
-	}
-	r.record.Eventf(
-		sts, nil, corev1.EventTypeNormal, jobframework.ReasonCreatedWorkload,
-		"CreatedWorkload",
-		"Created Workload: %v", workload.Key(createdWorkload),
-	)
-
-	jobframework.RecordWorkloadCreationLatency(ctx, sts, sts.GroupVersionKind().Kind, createdWorkload, r.queues, r.customLabels, r.roleTracker)
-
-	return nil
+	_, err = workload.Create(ctx, r.client, r.record, sts, sts.GroupVersionKind().Kind, createdWorkload, jobframework.RecordLocalQueueMetrics(r.queues, createdWorkload), r.customLabels, r.roleTracker)
+	return err
 }
 
 func (r *Reconciler) constructWorkload(sts *appsv1.StatefulSet) (*kueue.Workload, error) {
@@ -493,9 +495,7 @@ func (r *Reconciler) constructWorkload(sts *appsv1.StatefulSet) (*kueue.Workload
 	jobframework.SanitizePodSet(&podSet)
 
 	if features.Enabled(features.TopologyAwareScheduling) {
-		topologyRequest, err := jobframeworktas.NewPodSetTopologyRequest(sts.Spec.Template.ObjectMeta.DeepCopy()).
-			PodIndexLabel(new(appsv1.PodIndexLabel)).
-			Build()
+		topologyRequest, err := podSetTopologyRequest(sts)
 		if err != nil {
 			return nil, err
 		}
@@ -523,6 +523,12 @@ func (r *Reconciler) constructWorkload(sts *appsv1.StatefulSet) (*kueue.Workload
 		return nil, err
 	}
 	return wl, nil
+}
+
+func podSetTopologyRequest(sts *appsv1.StatefulSet) (*kueue.PodSetTopologyRequest, error) {
+	return jobframeworktas.NewPodSetTopologyRequest(sts.Spec.Template.ObjectMeta.DeepCopy()).
+		PodIndexLabel(new(appsv1.PodIndexLabel)).
+		Build()
 }
 
 func (r *Reconciler) SetupWithManager(mgr ctrl.Manager) error {

@@ -54,7 +54,6 @@ import (
 	utiltestingapi "sigs.k8s.io/kueue/pkg/util/testing/v1beta2"
 	testingpod "sigs.k8s.io/kueue/pkg/util/testingjobs/pod"
 	"sigs.k8s.io/kueue/pkg/workload"
-	workloadfinish "sigs.k8s.io/kueue/pkg/workload/finish"
 )
 
 func TestEnabled(t *testing.T) {
@@ -1977,7 +1976,7 @@ func TestNormalizeActiveSlices(t *testing.T) {
 					t.Fatalf("failed to get workload %s: %v", tc.workloads[i].Name, err)
 				}
 				kept := wl.Name == tc.want.survivor || wl.Name == tc.want.keptAdmitted
-				if !kept && !workloadfinish.IsFinished(wl) {
+				if !kept && !workload.IsFinished(wl) {
 					t.Errorf("workload %q should be finished but is not", wl.Name)
 				}
 			}

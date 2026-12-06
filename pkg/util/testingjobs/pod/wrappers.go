@@ -377,6 +377,18 @@ func (p *PodWrapper) Limit(r corev1.ResourceName, v string) *PodWrapper {
 	return p
 }
 
+// PodLevelLimit adds a pod-level resource limit.
+func (p *PodWrapper) PodLevelLimit(r corev1.ResourceName, v string) *PodWrapper {
+	if p.Spec.Resources == nil {
+		p.Spec.Resources = &corev1.ResourceRequirements{}
+	}
+	if p.Spec.Resources.Limits == nil {
+		p.Spec.Resources.Limits = corev1.ResourceList{}
+	}
+	p.Spec.Resources.Limits[r] = resource.MustParse(v)
+	return p
+}
+
 // RuntimeClass sets the RuntimeClassName of the Pod.
 func (p *PodWrapper) RuntimeClass(name string) *PodWrapper {
 	p.Spec.RuntimeClassName = &name
@@ -453,6 +465,31 @@ func (p *PodWrapper) DeletionGracePeriod(seconds int64) *PodWrapper {
 // Delete sets a deletion timestamp for the pod object
 func (p *PodWrapper) Delete() *PodWrapper {
 	p.Pod.DeletionTimestamp = new(metav1.NewTime(time.Now()))
+	return p
+}
+
+// ResourceClaimTemplate adds a resource claim using a ResourceClaimTemplate to the pod spec
+// and references it from the first container.
+func (p *PodWrapper) ResourceClaimTemplate(claimName, templateName string) *PodWrapper {
+	p.Spec.ResourceClaims = append(p.Spec.ResourceClaims,
+		corev1.PodResourceClaim{
+			Name:                      claimName,
+			ResourceClaimTemplateName: new(templateName),
+		})
+	if len(p.Spec.Containers) > 0 {
+		p.Spec.Containers[0].Resources.Claims = append(
+			p.Spec.Containers[0].Resources.Claims,
+			corev1.ResourceClaim{Name: claimName})
+	}
+	return p
+}
+
+// ResourceClaimStatus records the name of the ResourceClaim generated for the Pod's claim.
+func (p *PodWrapper) ResourceClaimStatus(claimName, resourceClaimName string) *PodWrapper {
+	p.Status.ResourceClaimStatuses = append(p.Status.ResourceClaimStatuses, corev1.PodResourceClaimStatus{
+		Name:              claimName,
+		ResourceClaimName: new(resourceClaimName),
+	})
 	return p
 }
 

@@ -127,7 +127,9 @@ func (w *JobWebhook) Default(ctx context.Context, obj *batchv1.Job) error {
 	if err := w.integrationManager.ApplyDefaultForSuspend(ctx, job, w.client, w.manageJobsWithoutQueueName, w.managedJobsNamespaceSelector); err != nil {
 		return err
 	}
-	jobframework.ApplyDefaultForManagedBy(job, w.queues, w.cache, log)
+	if err := jobframework.ApplyDefaultForManagedBy(ctx, job, w.cache, w.client, w.managedJobsNamespaceSelector, log); err != nil {
+		return err
+	}
 
 	applyWorkloadSliceSchedulingGate(job)
 
@@ -306,8 +308,8 @@ func (w *JobWebhook) validateUpdate(ctx context.Context, oldJob, newJob *Job) (f
 	var allErrs field.ErrorList
 	// Pass a nil maxTimeoutOnWorkload so the create-path validation does not re-reject an
 	// unchanged wait-for-pods-ready annotation that now exceeds a lowered maxTimeoutOnWorkload
-	// (that would block eviction from suspending the Job). The bound is still enforced for a
-	// changed annotation by ValidateJobOnUpdate below, via ValidateWaitForPodsReadyAnnotationOnUpdate.
+	// (that would block eviction from suspending the Job). ValidateJobOnUpdate still enforces
+	// the bound when the annotation changes or the Job gains a queue-name label.
 	allErrs = append(allErrs, jobframework.ValidateJobOnCreate(newJob, nil)...)
 	// Also revalidate the minimum when the Pod count drops while the Job stays suspended, so
 	// it cannot end up at or above the new count. A rising count cannot make a valid minimum

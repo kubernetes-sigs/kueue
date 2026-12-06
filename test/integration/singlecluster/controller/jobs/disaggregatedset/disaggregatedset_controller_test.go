@@ -46,7 +46,6 @@ import (
 	testingpod "sigs.k8s.io/kueue/pkg/util/testingjobs/pod"
 	testingsts "sigs.k8s.io/kueue/pkg/util/testingjobs/statefulset"
 	"sigs.k8s.io/kueue/pkg/workload"
-	workloadfinish "sigs.k8s.io/kueue/pkg/workload/finish"
 	"sigs.k8s.io/kueue/test/util/behavioral"
 	behavioralintegration "sigs.k8s.io/kueue/test/util/behavioral/integration"
 )
@@ -357,8 +356,6 @@ var _ = ginkgo.Describe("DisaggregatedSet controller", ginkgo.Label("job:disaggr
 	})
 
 	ginkgo.It("should propagate the admission gate to every slice Workload and remove it with the annotation", ginkgo.Label("feature:admissiongatedby"), func() {
-		features.SetFeatureGateDuringTest(ginkgo.GinkgoTB(), features.AdmissionGatedBy, true)
-
 		ds := testingds.MakeDisaggregatedSet("ds", ns.Name).
 			Queue(lq.Name).
 			Slices(2).
@@ -410,14 +407,14 @@ var _ = ginkgo.Describe("DisaggregatedSet controller", ginkgo.Label("job:disaggr
 				Label(disaggregatedsetv1.RevisionLabelKey, "rev").
 				RolloutStrategy(leaderworkersetv1.RollingUpdateStrategyType).
 				Obj()
-			behavioral.MustCreate(ctx, k8sClient, lws)
+			behavioral.MustCreateWithRetry(ctx, k8sClient, lws)
 
 			sts = testingsts.MakeStatefulSet(lwsName, ns.Name).
 				OwnerReferenceWithUID(lws.Name, lwsGVK, string(lws.UID)).
 				Label(disaggregatedsetv1.SetNameLabelKey, ds.Name).
 				Replicas(2).
 				Obj()
-			behavioral.MustCreate(ctx, k8sClient, sts)
+			behavioral.MustCreateWithRetry(ctx, k8sClient, sts)
 
 			basePod = testingpod.MakePod(lwsName+"-0", ns.Name).
 				OwnerReferenceWithUID(sts.Name, stsGVK, string(sts.UID)).
@@ -495,7 +492,7 @@ var _ = ginkgo.Describe("DisaggregatedSet controller", ginkgo.Label("job:disaggr
 					Label(disaggregatedsetv1.SetNameLabelKey, ds.Name).
 					Replicas(2).
 					Obj()
-				behavioral.MustCreate(ctx, k8sClient, sts2)
+				behavioral.MustCreateWithRetry(ctx, k8sClient, sts2)
 				newPod := testingpod.MakePod(lws2.Name+"-0", ns.Name).
 					OwnerReferenceWithUID(sts2.Name, stsGVK, string(sts2.UID)).
 					Label(disaggregatedsetv1.SetNameLabelKey, ds.Name).
@@ -513,7 +510,7 @@ var _ = ginkgo.Describe("DisaggregatedSet controller", ginkgo.Label("job:disaggr
 					g.Expect(newPod.Labels).NotTo(gomega.HaveKey(constants.ManagedByKueueLabelKey))
 					wl := &kueue.Workload{}
 					g.Expect(k8sClient.Get(ctx, sliceKey(ds, 0), wl)).To(gomega.Succeed())
-					g.Expect(workloadfinish.IsFinished(wl)).To(gomega.BeFalse())
+					g.Expect(workload.IsFinished(wl)).To(gomega.BeFalse())
 				}, behavioral.LongConsistentDuration, behavioral.Interval).Should(gomega.Succeed())
 
 				ginkgo.By("removing the old Pod, as the kubelet does once it stopped", func() {
@@ -529,7 +526,7 @@ var _ = ginkgo.Describe("DisaggregatedSet controller", ginkgo.Label("job:disaggr
 				gomega.Expect(newPod.Labels).To(gomega.HaveKey(constants.ManagedByKueueLabelKey))
 				wl := &kueue.Workload{}
 				gomega.Expect(k8sClient.Get(ctx, sliceKey(ds, 0), wl)).To(gomega.Succeed())
-				gomega.Expect(workloadfinish.IsFinished(wl)).To(gomega.BeFalse())
+				gomega.Expect(workload.IsFinished(wl)).To(gomega.BeFalse())
 			})
 		})
 
@@ -547,7 +544,7 @@ var _ = ginkgo.Describe("DisaggregatedSet controller", ginkgo.Label("job:disaggr
 			ginkgo.By("finishing the slice Workload as out of sync, as the pod-group reconciler does", func() {
 				gomega.Eventually(func(g gomega.Gomega) {
 					g.Expect(k8sClient.Get(ctx, sliceKey(ds, 0), old)).To(gomega.Succeed())
-					g.Expect(workloadfinish.Finish(ctx, k8sClient, old, kueue.WorkloadFinishedReasonOutOfSync,
+					g.Expect(workload.Finish(ctx, k8sClient, old, kueue.WorkloadFinishedReasonOutOfSync,
 						"The prebuilt workload is out of sync with its user job", behavioral.RealClock)).To(gomega.Succeed())
 				}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
 			})
@@ -562,7 +559,7 @@ var _ = ginkgo.Describe("DisaggregatedSet controller", ginkgo.Label("job:disaggr
 					wl := &kueue.Workload{}
 					g.Expect(k8sClient.Get(ctx, sliceKey(ds, 0), wl)).To(gomega.Succeed())
 					g.Expect(wl.UID).NotTo(gomega.Equal(old.UID))
-					g.Expect(workloadfinish.IsFinished(wl)).To(gomega.BeFalse())
+					g.Expect(workload.IsFinished(wl)).To(gomega.BeFalse())
 				}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
 				behavioral.ExpectEventAppeared(ctx, k8sClient, eventsv1.Event{
 					Reason: disaggregatedset.ReasonWorkloadRecreated,
@@ -606,7 +603,7 @@ var _ = ginkgo.Describe("DisaggregatedSet controller", ginkgo.Label("job:disaggr
 					Label(disaggregatedsetv1.SetNameLabelKey, ds.Name).
 					Replicas(2).
 					Obj()
-				behavioral.MustCreate(ctx, k8sClient, sts1)
+				behavioral.MustCreateWithRetry(ctx, k8sClient, sts1)
 				for _, name := range []string{lws1Name + "-0", lws1Name + "-1"} {
 					pod := testingpod.MakePod(name, ns.Name).
 						OwnerReferenceWithUID(sts1.Name, stsGVK, string(sts1.UID)).

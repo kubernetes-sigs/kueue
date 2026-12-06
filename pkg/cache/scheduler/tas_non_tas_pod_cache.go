@@ -34,7 +34,6 @@ import (
 	"sigs.k8s.io/kueue/pkg/resources"
 	utilpod "sigs.k8s.io/kueue/pkg/util/pod"
 	"sigs.k8s.io/kueue/pkg/workload"
-	"sigs.k8s.io/kueue/pkg/workload/concurrentadmission"
 )
 
 // nonTasUsageCache caches pod usage, to avoid
@@ -103,14 +102,10 @@ func (n *nonTasUsageCache) observeWorkload(wl *kueue.Workload) {
 	if n.releasingTASWorkloads == nil {
 		n.releasingTASWorkloads = make(map[releasedTASWorkloadKey]releasedTASWorkload)
 	}
-	entry := releasedTASWorkload{owners: newTASReservationOwnerIndex(wl)}
-	if name := wl.Annotations[kueue.WorkloadSliceNameAnnotation]; name != "" {
-		entry.aliases = append(entry.aliases, workload.NewReference(wl.Namespace, name))
+	n.releasingTASWorkloads[key] = releasedTASWorkload{
+		owners:  newTASReservationOwnerIndex(wl),
+		aliases: workload.Aliases(wl),
 	}
-	if name := concurrentadmission.GetParentWorkloadName(wl); name != "" {
-		entry.aliases = append(entry.aliases, workload.NewReference(wl.Namespace, name))
-	}
-	n.releasingTASWorkloads[key] = entry
 }
 
 func (n *nonTasUsageCache) deleteWorkload(ref workload.Reference, uid types.UID) {
@@ -377,12 +372,9 @@ func (n *nonTasUsageCache) unreservedTASUsageAndPods(reserved map[workload.Refer
 			maps.Copy(releasingPods, entry.pods)
 			continue
 		}
-		ref := key.ref
-		releasingOwners[ref] = append(releasingOwners[ref], entry.owners)
+		releasingOwners[key.ref] = append(releasingOwners[key.ref], entry.owners)
 		for _, alias := range entry.aliases {
-			if alias != ref {
-				releasingOwners[alias] = append(releasingOwners[alias], entry.owners)
-			}
+			releasingOwners[alias] = append(releasingOwners[alias], entry.owners)
 		}
 	}
 	addPod := func(pod tasPodUsageValue) {
@@ -405,17 +397,8 @@ func (n *nonTasUsageCache) unreservedTASUsageAndPods(reserved map[workload.Refer
 		}
 		owners := newTASReservationOwnerIndex(info.Obj)
 		ownersByRef[ref] = append(ownersByRef[ref], owners)
-		if name := info.Obj.Annotations[kueue.WorkloadSliceNameAnnotation]; name != "" {
-			alias := workload.NewReference(info.Obj.Namespace, name)
-			if alias != ref {
-				ownersByRef[alias] = append(ownersByRef[alias], owners)
-			}
-		}
-		if parent := concurrentadmission.GetParentWorkloadName(info.Obj); parent != "" {
-			alias := workload.NewReference(info.Obj.Namespace, parent)
-			if alias != ref {
-				ownersByRef[alias] = append(ownersByRef[alias], owners)
-			}
+		for _, alias := range workload.Aliases(info.Obj) {
+			ownersByRef[alias] = append(ownersByRef[alias], owners)
 		}
 	}
 	for ref, nodeUsages := range n.tasNodeUsage {

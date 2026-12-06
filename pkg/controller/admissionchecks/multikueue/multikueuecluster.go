@@ -76,9 +76,10 @@ import (
 	"sigs.k8s.io/kueue/pkg/controller/jobframework"
 	"sigs.k8s.io/kueue/pkg/features"
 	utildqo "sigs.k8s.io/kueue/pkg/util/dqo"
+	utillogging "sigs.k8s.io/kueue/pkg/util/logging"
 	"sigs.k8s.io/kueue/pkg/util/roletracker"
 	utilwait "sigs.k8s.io/kueue/pkg/util/wait"
-	workloadfinish "sigs.k8s.io/kueue/pkg/workload/finish"
+	"sigs.k8s.io/kueue/pkg/workload"
 	"sigs.k8s.io/kueue/pkg/workloadslicing"
 )
 
@@ -103,6 +104,11 @@ var (
 	errWatchEstablishTimeout      = errors.New("watch establishment timed out")
 	errWatchEstablishInProgress   = errors.New("watch establishment is already in progress")
 	errClusterProfileAPINotServed = errors.New("the ClusterProfile API is not served")
+	errClusterProfileGateDisabled = errors.New("MultiKueueClusterProfile feature gate is disabled")
+	errTokenFileNotAllowed        = errors.New("tokenFile is not allowed")
+	errBearerTokenFileNotAllowed  = errors.New("bearerTokenFile is not allowed")
+	errKubeConfigPathEmpty        = errors.New("kubeconfig path must not be empty")
+	errStatusUpdateFailed         = errors.New("failed to update MultiKueueCluster status")
 
 	establishBackoff = utilwait.NewBackoff(initialEstablishTimeout, maxEstablishTimeout, 2, 0)
 )
@@ -177,6 +183,9 @@ type workloadEvent struct {
 	workload *kueue.Workload
 	// priority is the workqueue priority of the request; nil means the default priority.
 	priority *int
+	// previousCluster is a worker cluster that still holds remote objects of the workload
+	// although the workload neither names nor nominates it; empty means there is none.
+	previousCluster string
 }
 
 type remoteClient struct {
@@ -425,9 +434,9 @@ func (rc *remoteClient) updateConfigAndRefreshWatchers(watchCtx context.Context,
 				return false, rc.deferConnAttempt(retryIncrement), err
 			}
 			// not being able to setup a watcher is not ideal but we can function with only the wl watcher.
-			ctrl.LoggerFrom(watchCtx).Error(err, "Failed to establish the watcher", "watchKind", kind)
 			// however let's not accept this for now.
-			return false, rc.increaseFailedConnAttempt(), err
+			err = fmt.Errorf("establishing watcher for %s: %w", kind, err)
+			return false, rc.increaseFailedConnAttempt(), utillogging.ErrorWithValues(err, "watchKind", kind)
 		}
 		startWatcherCallbacks = append(startWatcherCallbacks, startWatcher)
 	}
@@ -462,7 +471,7 @@ func (rc *remoteClient) requeueWorkloadsForCluster(ctx context.Context) *time.Du
 		// A finished workload only needs its remote objects removed. The re-established
 		// watch replays an ADDED event for every remote object that still exists, which
 		// queues the workload, so the resync would only read the worker again for nothing.
-		if wl.DeletionTimestamp.IsZero() && workloadfinish.IsFinished(wl) {
+		if wl.DeletionTimestamp.IsZero() && workload.IsFinished(wl) {
 			continue
 		}
 		// Low priority, so that requeueing every workload of the worker does not delay
@@ -805,6 +814,8 @@ func (rc *remoteClient) remoteControllerOf(remWl *kueue.Workload) (*metav1.Owner
 // runGC - lists all the remote workloads having the same multikueue-origin and remove those who
 // no longer have a local correspondent (missing or awaiting deletion). If the remote workload
 // is owned by a job, also delete the job.
+// A remote workload whose local correspondent neither names nor nominates this cluster is
+// handed to the workload reconciler, see queuePreviousClusterCleanup.
 func (rc *remoteClient) runGC(ctx context.Context) {
 	log := ctrl.LoggerFrom(ctx)
 
@@ -836,7 +847,9 @@ func (rc *remoteClient) runGC(ctx context.Context) {
 		}
 
 		if err == nil && localWl.DeletionTimestamp.IsZero() {
-			// The local workload exists and isn't being deleted, so the remote workload is still relevant.
+			// The local workload exists and isn't being deleted, so the remote workload is still
+			// relevant, unless the local workload no longer uses this cluster.
+			rc.queuePreviousClusterCleanup(wlLog, localWl)
 			continue
 		}
 
@@ -859,6 +872,28 @@ func (rc *remoteClient) runGC(ctx context.Context) {
 			wlLog.Error(err, "Failed to delete remote Workload")
 		}
 	}
+}
+
+// queuePreviousClusterCleanup queues localWl for a reconcile that removes its remote objects
+// on this cluster, if localWl neither names nor nominates the cluster. A workload evicted
+// while admitted on a cluster removed from its MultiKueueConfig is in that state: its
+// reconcile no longer reads the cluster, and remembers it only in memory, so the remote
+// objects would outlive a restart of the manager.
+// The remote objects are not deleted here, because only the workload reconciler knows
+// whether it still reads the cluster, and whether another workload of the job shares the
+// remote controller object.
+func (rc *remoteClient) queuePreviousClusterCleanup(log logr.Logger, localWl *kueue.Workload) {
+	if ptr.Deref(localWl.Status.ClusterName, "") == rc.clusterName ||
+		slices.Contains(localWl.Status.NominatedClusterNames, rc.clusterName) {
+		return
+	}
+	log.V(5).Info("Queueing the removal of remote objects the local Workload no longer uses")
+	// Low priority, as this is background work that must not delay other workloads.
+	rc.wlUpdateCh <- event.TypedGenericEvent[workloadEvent]{Object: workloadEvent{
+		workload:        localWl,
+		priority:        new(handler.LowPriority),
+		previousCluster: rc.clusterName,
+	}}
 }
 
 // clustersReconciler implements the reconciler for all MultiKueueClusters.
@@ -1075,11 +1110,16 @@ func (c *clustersReconciler) Reconcile(ctx context.Context, req reconcile.Reques
 		return reconcile.Result{}, nil //nolint:nilerr // nil is intentional, as either the cluster is deleted, or not found
 	}
 
+	// Add the client before loading its config, so that a cluster whose config fails to load is
+	// tracked as disconnected, e.g. after a restart, and the workerLostTimeout of the workloads
+	// admitted on it can expire.
+	c.findOrCreateRemoteClient(req.Name, c.origin)
+
 	clientConfig, reason, err := c.loadClientConfig(ctx, cluster)
 	if err != nil {
 		c.disconnectCluster(req.Name)
 		if updateErr := c.updateStatus(ctx, cluster, false, reason, fmt.Sprintf("load client config failed: %v", err)); updateErr != nil {
-			return reconcile.Result{}, fmt.Errorf("failed to update MultiKueueCluster status: %w after failing to load client config: %w", updateErr, err)
+			return reconcile.Result{}, fmt.Errorf("%w: %w after failing to load client config: %w", errStatusUpdateFailed, updateErr, err)
 		}
 		// Skip triggering another reconciliation without config present,
 		// it will be triggered again when the ClusterProfile or the Secret gets created
@@ -1108,7 +1148,7 @@ func (c *clustersReconciler) Reconcile(ctx context.Context, req reconcile.Reques
 func (c *clustersReconciler) loadClientConfig(ctx context.Context, cluster *kueue.MultiKueueCluster) (*clientConfig, string, error) {
 	if cluster.Spec.ClusterSource.ClusterProfileRef != nil {
 		if !features.Enabled(features.MultiKueueClusterProfile) {
-			return nil, "MultiKueueClusterProfileFeatureDisabled", errors.New("MultiKueueClusterProfile feature gate is disabled")
+			return nil, "MultiKueueClusterProfileFeatureDisabled", errClusterProfileGateDisabled
 		}
 		restConfig, err := c.getRestConfigFromClusterProfile(ctx, cluster.Spec.ClusterSource.ClusterProfileRef)
 		if err != nil {
@@ -1147,7 +1187,7 @@ func validateKubeconfig(kubeconfig []byte) error {
 		for _, authInfo := range config.AuthInfos {
 			// Token is allowed due to service account tokens usage
 			if authInfo.TokenFile != "" {
-				return errors.New("tokenFile is not allowed")
+				return errTokenFileNotAllowed
 			}
 		}
 	}
@@ -1185,7 +1225,7 @@ func validateRestConfig(restConfig *rest.Config, opts validateRestConfigOptions)
 	// BearerTokenFile is not allowed.
 	// Instead BearerToken is allowed due to service account tokens usage.
 	if restConfig.BearerTokenFile != "" {
-		return errors.New("bearerTokenFile is not allowed")
+		return errBearerTokenFileNotAllowed
 	}
 	// lowercase the host to allow FQDN with uppercase letters
 	if !isValidHostname(strings.ToLower(restConfig.Host)) {
@@ -1281,14 +1321,14 @@ func validateKubeConfigPath(ctx context.Context, rawPath, allowedPrefix string) 
 		return rawPath, nil
 	}
 	if rawPath == "" {
-		return "", errors.New("kubeconfig path must not be empty")
+		return "", errKubeConfigPathEmpty
 	}
 
 	cleaned := filepath.Clean(rawPath)
 
 	// Reject paths where any component is exactly ".." after cleaning.
 	if slices.Contains(strings.Split(cleaned, string(filepath.Separator)), "..") {
-		return "", fmt.Errorf("%w: path contains \"..\"", errPathNotAllowed)
+		return "", fmt.Errorf(`%w: path contains ".."`, errPathNotAllowed)
 	}
 
 	// Require an absolute path.
@@ -1352,12 +1392,10 @@ func (c *clustersReconciler) updateStatus(ctx context.Context, cluster *kueue.Mu
 		newCondition.Status = metav1.ConditionTrue
 	}
 
-	// if the condition is up-to-date
-	oldCondition := apimeta.FindStatusCondition(cluster.Status.Conditions, kueue.MultiKueueClusterActive)
-	if isConditionEqual(oldCondition, &newCondition) && oldCondition.ObservedGeneration == newCondition.ObservedGeneration {
-		return nil
-	}
-
+	// Do not skip the update when the cached condition already matches.
+	// The cache may be stale, and Update() filters status-only events, so a
+	// skipped write is never retried. A stale object fails with a conflict
+	// and the reconcile is requeued.
 	apimeta.SetStatusCondition(&cluster.Status.Conditions, newCondition)
 	return c.localClient.Status().Update(ctx, cluster)
 }

@@ -29,12 +29,6 @@ Make sure the following conditions are met:
   for production).
 - [Kueue is installed](/docs/installation).
 
-{{% alert title="Warning" color="warning" %}}
-In Kueue 0.18, the DRA feature gates were renamed to avoid conflicts with upstream
-Kubernetes feature gates: `DynamicResourceAllocation` is now `KueueDRAIntegration`,
-and `DRAExtendedResources` is now `KueueDRAIntegrationExtendedResource`.
-{{% /alert %}}
-
 ## Choose a quota accounting path
 
 Kueue supports four modes for accounting DRA devices in quota. Choose the
@@ -45,7 +39,7 @@ one that matches your device type and how your users submit workloads:
 | ResourceClaimTemplate | Device count | References a `ResourceClaimTemplate` | Yes (v0.18+) | `deviceClassMappings` required |
 | Extended resource | Device count | Uses `resources.requests` (e.g., `nvidia.com/gpu: 1`) | Yes (v0.19+) | No mapping needed |
 | Counter-based (PD) | Counter value (e.g., GPU memory) | References a `ResourceClaimTemplate` | Yes (v0.19+) | `deviceClassMappings` with `counter` source |
-| Capacity-based (CC) | Capacity dimension (e.g., GPU memory) | References a `ResourceClaimTemplate` with `capacity.requests` | No (Alpha in v0.19) | `deviceClassMappings` with `capacity` source |
+| Capacity-based (CC) | Capacity dimension (e.g., GPU memory) | References a `ResourceClaimTemplate` with `capacity.requests` | Yes (v0.21+) | `deviceClassMappings` with `capacity` source |
 
 ## Set up the ResourceClaimTemplate path
 
@@ -232,8 +226,9 @@ Use this path when your users submit workloads using the standard
 with `spec.extendedResourceName` exists in the cluster. Both
 `KueueDRAIntegration` and `KueueDRAIntegrationExtendedResource` feature gates
 are enabled by default since v0.19. The Kubernetes cluster also needs the
-`DRAExtendedResource` feature gate enabled on kube-apiserver and kube-scheduler
-(beta in Kubernetes 1.36).
+`DRAExtendedResource` feature gate on kube-apiserver, kube-controller-manager,
+kube-scheduler, and kubelet.
+It is enabled by default from Kubernetes 1.36 and GA in 1.37.
 
 ### 1. Verify the DeviceClass
 
@@ -635,10 +630,9 @@ instead, because quota is checked first.
 
 ## Path separation
 
-The two paths are independent. Do not configure the same `DeviceClass` in
-both paths for the same workload. If overlap occurs, Kueue merges the
-resources using the `deviceClassMappings` logical name as the quota key,
-which may result in incorrect quota accounting.
+A `DeviceClass` can be used by both paths. See
+[Path separation](/docs/concepts/dynamic_resource_allocation/#path-separation)
+for how Kueue charges it and when it rejects extended resource requests.
 
 ## Recommended: enable WaitForPodsReady
 
@@ -654,5 +648,6 @@ timeout, allowing them to be re-queued and retried.
 DRA workloads are supported with [MultiKueue](/docs/concepts/multikueue).
 
 MultiKueue syncs the workload and its owning job to worker clusters, but `ResourceClaimTemplate` and `DeviceClass` objects are not automatically synced. These must be created on each worker cluster separately.
+For a `firstAvailable` request, create every `DeviceClass` that an alternative names on each worker, even one with no devices there. Otherwise the worker keeps the workload inadmissible.
 
 For device-count mappings, the manager cluster does not need `ResourceSlice` objects, because the worker cluster runs the CEL device availability check. Counter-based and capacity-based mappings still need `ResourceSlice` objects on the manager. Without them, the workload stays inadmissible, so MultiKueue never dispatches it.
