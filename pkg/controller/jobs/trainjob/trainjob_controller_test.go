@@ -368,7 +368,7 @@ func TestRunWithPodsetsInfo(t *testing.T) {
 					Kind:     new(kftrainerapi.ClusterTrainingRuntimeKind),
 				}).
 				Obj(),
-			wantErr: errRuntimeNotFound,
+			wantErr: errGetRuntime,
 		},
 		"should preserve the cause when the runtime lookup fails": {
 			trainJob: testTrainJob.DeepCopy(),
