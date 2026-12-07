@@ -75,7 +75,7 @@ func TestErrorWithValues(t *testing.T) {
 			if got != nil && got.Error() != tc.err.Error() {
 				t.Errorf("ErrorWithValues changed the message to %q, want %q", got.Error(), tc.err.Error())
 			}
-			if gotSame := got == tc.err; tc.err != nil && gotSame != tc.wantSame {
+			if gotSame := got == tc.err; tc.err != nil && gotSame != tc.wantSame { //nolint:errorlint // checks that the error itself is returned, not a wrapper
 				t.Errorf("ErrorWithValues returned the error itself: %v, want %v", gotSame, tc.wantSame)
 			}
 			if tc.wrap != nil {
