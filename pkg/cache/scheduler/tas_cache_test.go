@@ -10649,7 +10649,6 @@ func TestFindTopologyAssignments(t *testing.T) {
 			// The LeaderWorkerSet shape. 3 workers is one whole slice plus one
 			// trailing pod, so the group spreads over two hosts instead of
 			// leaving the third worker unassigned.
-			featureGates: map[featuregate.Feature]bool{features.TASPartialSlices: true},
 			nodes: []corev1.Node{
 				*testingnode.MakeNode("b1-r1-x1").
 					Label(tasBlockLabel, "b1").Label(tasRackLabel, "r1").Label(corev1.LabelHostname, "x1").
@@ -10762,7 +10761,6 @@ func TestFindTopologyAssignments(t *testing.T) {
 			// it has left over are also the only room for the partial
 			// slice. The leader therefore has to take r2, even though r1 holds
 			// the same number of whole slices with the leader as without it.
-			featureGates: map[featuregate.Feature]bool{features.TASPartialSlices: true},
 			nodes: []corev1.Node{
 				*testingnode.MakeNode("b1-r1-x1").
 					Label(tasBlockLabel, "b1").Label(tasRackLabel, "r1").Label(corev1.LabelHostname, "x1").
@@ -10826,7 +10824,6 @@ func TestFindTopologyAssignments(t *testing.T) {
 			// The 4 pods fit exactly. The whole slice and the trailing worker
 			// are placed separately, so the trailing worker is charged for
 			// itself rather than for a whole slice, and the group is admitted.
-			featureGates: map[featuregate.Feature]bool{features.TASPartialSlices: true},
 			nodes: []corev1.Node{
 				*testingnode.MakeNode("b1-r1-x1").
 					Label(tasBlockLabel, "b1").Label(tasRackLabel, "r1").Label(corev1.LabelHostname, "x1").
@@ -10890,7 +10887,6 @@ func TestFindTopologyAssignments(t *testing.T) {
 			// cannot hold the partial slice as well and its capacity counts
 			// as one slice rather than two. r2 is the only rack that fits the
 			// PodSet, and all 5 pods go there.
-			featureGates: map[featuregate.Feature]bool{features.TASPartialSlices: true},
 			nodes: []corev1.Node{
 				*testingnode.MakeNode("b1-r1-x1").
 					Label(tasBlockLabel, "b1").Label(tasRackLabel, "r1").Label(corev1.LabelHostname, "x1").
@@ -10937,7 +10933,6 @@ func TestFindTopologyAssignments(t *testing.T) {
 			// podCount is smaller (4 < 6). When descending from b1 to the rack
 			// level, best-fit must look past r1 to r2 so all 6 pods stay in a
 			// single rack rather than splitting across r1 and r2.
-			featureGates: map[featuregate.Feature]bool{features.TASPartialSlices: true},
 			nodes: []corev1.Node{
 				*testingnode.MakeNode("b1-r1-x1").
 					Label(tasBlockLabel, "b1").Label(tasRackLabel, "r1").Label(corev1.LabelHostname, "x1").
@@ -10985,7 +10980,6 @@ func TestFindTopologyAssignments(t *testing.T) {
 			// partial slice (sliceCount[obligationTail] = 2). For the remaining 1 whole
 			// slice, best-fit should pick r2 (8 pods) rather than r3 (15 pods), and
 			// place the partial slice in r1 (17 pods total, moved last).
-			featureGates: map[featuregate.Feature]bool{features.TASPartialSlices: true},
 			nodes: []corev1.Node{
 				*testingnode.MakeNode("b1-r1-x1").
 					Label(tasBlockLabel, "b1").Label(tasRackLabel, "r1").Label(corev1.LabelHostname, "x1").
@@ -11039,7 +11033,6 @@ func TestFindTopologyAssignments(t *testing.T) {
 			// holds 3 whole slices without the tail (sliceCount[obligationNone] = 3 > 2).
 			// Best fit must prefer b2 (10 pods, 2 whole slices) over b1 (12 pods, 3
 			// whole slices).
-			featureGates: map[featuregate.Feature]bool{features.TASPartialSlices: true},
 			nodes: []corev1.Node{
 				*testingnode.MakeNode("b1-r1-x1").
 					Label(tasBlockLabel, "b1").Label(tasRackLabel, "r1").Label(corev1.LabelHostname, "x1").
@@ -11101,7 +11094,6 @@ func TestFindTopologyAssignments(t *testing.T) {
 			// Counting the whole slices alone would pick b1 and leave the
 			// trailing pods stranded; reserving a third full slice would reject
 			// both blocks, since neither has room for 12 pods in whole slices.
-			featureGates: map[featuregate.Feature]bool{features.TASPartialSlices: true},
 			nodes: []corev1.Node{
 				*testingnode.MakeNode("b1-r1-x1").
 					Label(tasBlockLabel, "b1").Label(tasRackLabel, "r1").Label(corev1.LabelHostname, "x1").
@@ -11165,7 +11157,6 @@ func TestFindTopologyAssignments(t *testing.T) {
 			// b1 holds both whole slices and nothing else, so the partial
 			// slice has to open b2. Charging it for a whole slice would need a
 			// rack with 4 free slots, which b2 does not have.
-			featureGates: map[featuregate.Feature]bool{features.TASPartialSlices: true},
 			nodes: []corev1.Node{
 				*testingnode.MakeNode("b1-r1-x1").
 					Label(tasBlockLabel, "b1").Label(tasRackLabel, "r1").Label(corev1.LabelHostname, "x1").
@@ -11217,7 +11208,6 @@ func TestFindTopologyAssignments(t *testing.T) {
 			// slices were placed, so it is only found if the search for a home
 			// for the partial slice looks at every block rather than at
 			// those after the one that closed the count.
-			featureGates: map[featuregate.Feature]bool{features.TASPartialSlices: true},
 			nodes: []corev1.Node{
 				*testingnode.MakeNode("b1-r1-x1").
 					Label(tasBlockLabel, "b1").Label(tasRackLabel, "r1").Label(corev1.LabelHostname, "x1").
@@ -11269,7 +11259,6 @@ func TestFindTopologyAssignments(t *testing.T) {
 			// There are no whole slices, so the PodSet is the partial slice
 			// and is placed as a slice of its own size. Reserving a full slice
 			// would need a fourth slot that the topology does not have.
-			featureGates: map[featuregate.Feature]bool{features.TASPartialSlices: true},
 			nodes: []corev1.Node{
 				*testingnode.MakeNode("b1-r1-x1").
 					Label(tasBlockLabel, "b1").Label(tasRackLabel, "r1").Label(corev1.LabelHostname, "x1").
@@ -11308,7 +11297,6 @@ func TestFindTopologyAssignments(t *testing.T) {
 			// before r2, so without reordering the ranks of the whole slice
 			// would be split across the two racks. The whole r2 group, which is
 			// two assignment entries, has to move ahead of r1.
-			featureGates: map[featuregate.Feature]bool{features.TASPartialSlices: true},
 			nodes: []corev1.Node{
 				*testingnode.MakeNode("b1-r1-x1").
 					Label(tasBlockLabel, "b1").Label(tasRackLabel, "r1").Label(corev1.LabelHostname, "x1").
@@ -11356,7 +11344,6 @@ func TestFindTopologyAssignments(t *testing.T) {
 			// 10 pods is 2 whole slices plus 2 trailing pods. The trailing
 			// pods stay together in the last domain of the assignment, so the
 			// rank ordering keeps every slice within a single domain.
-			featureGates: map[featuregate.Feature]bool{features.TASPartialSlices: true},
 			nodes: []corev1.Node{
 				*testingnode.MakeNode("b1-r1-x1").
 					Label(tasBlockLabel, "b1").Label(tasRackLabel, "r1").Label(corev1.LabelHostname, "x1").
@@ -11440,7 +11427,6 @@ func TestFindTopologyAssignments(t *testing.T) {
 			// of the slice size" test. Only r1 is actually damaged, so the
 			// replacement pods must land on x6 (in r1) rather than x7 (in r3),
 			// and normalizeTailLast keeps x5 (r3) at the end after merging x6.
-			featureGates: map[featuregate.Feature]bool{features.TASPartialSlices: true},
 			nodes: []corev1.Node{
 				*testingnode.MakeNode("b1-r1-x1").
 					Label(tasBlockLabel, "b1").Label(tasRackLabel, "r1").Label(corev1.LabelHostname, "x1").

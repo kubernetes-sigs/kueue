@@ -6348,10 +6348,6 @@ var _ = ginkgo.Describe("Topology Aware Scheduling", func() {
 				})
 
 				ginkgo.When("TASPartialSlices feature gate is enabled", func() {
-					ginkgo.BeforeEach(func() {
-						features.SetFeatureGateDuringTest(ginkgo.GinkgoTB(), features.TASPartialSlices, true)
-					})
-
 					ginkgo.It("scheduler covers all pods including the partial slice", func() {
 						var wl *kueue.Workload
 
