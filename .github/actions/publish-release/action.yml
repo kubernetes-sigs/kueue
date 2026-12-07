@@ -84,7 +84,7 @@ runs:
           ISSUE_BODY=$(gh issue view "$ISSUE_NUMBER" --repo "$TARGET_REPO" --json body --jq '.body' || true)
           if [[ -n "$ISSUE_BODY" && "$ISSUE_BODY" == *"<!-- RELEASE_LINK -->"* ]]; then
             NEW_ISSUE_BODY=${ISSUE_BODY//<!-- RELEASE_LINK -->/${RELEASE_URL}}
-            gh issue edit "$ISSUE_NUMBER" --repo "$TARGET_REPO" --body "$NEW_ISSUE_BODY" || {
+            printf '%s' "$NEW_ISSUE_BODY" | gh issue edit "$ISSUE_NUMBER" --repo "$TARGET_REPO" --body-file - || {
               echo "!!! Failed to update release issue body with release link." >&2
             }
           fi

@@ -18,11 +18,11 @@ package core
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"time"
 
 	"github.com/go-logr/logr"
-	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/equality"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
@@ -37,6 +37,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/controller"
 	"sigs.k8s.io/controller-runtime/pkg/event"
 	"sigs.k8s.io/controller-runtime/pkg/handler"
+	"sigs.k8s.io/controller-runtime/pkg/predicate"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 	"sigs.k8s.io/controller-runtime/pkg/source"
 
@@ -51,7 +52,6 @@ import (
 	"sigs.k8s.io/kueue/pkg/metrics"
 	afs "sigs.k8s.io/kueue/pkg/util/admissionfairsharing"
 	utilqueue "sigs.k8s.io/kueue/pkg/util/queue"
-	utilresource "sigs.k8s.io/kueue/pkg/util/resource"
 	"sigs.k8s.io/kueue/pkg/util/roletracker"
 )
 
@@ -125,6 +125,7 @@ type LocalQueueReconciler struct {
 }
 
 var _ reconcile.Reconciler = (*LocalQueueReconciler)(nil)
+var _ predicate.TypedPredicate[*kueue.LocalQueue] = (*LocalQueueReconciler)(nil)
 
 func NewLocalQueueReconciler(
 	client client.Client,
@@ -150,8 +151,8 @@ func NewLocalQueueReconciler(
 	}
 }
 
-func (r *LocalQueueReconciler) logger(ctx context.Context) logr.Logger {
-	return roletracker.WithReplicaRole(ctrl.LoggerFrom(ctx).WithName(r.logName), r.roleTracker)
+func (r *LocalQueueReconciler) logger() logr.Logger {
+	return roletracker.WithReplicaRole(ctrl.Log.WithName(r.logName), r.roleTracker)
 }
 
 func (r *LocalQueueReconciler) NotifyWorkloadUpdate(oldWl, newWl *kueue.Workload) {
@@ -205,22 +206,30 @@ func (r *LocalQueueReconciler) Reconcile(ctx context.Context, req ctrl.Request) 
 			return ctrl.Result{}, client.IgnoreNotFound(err)
 		}
 	} else {
-		err := r.UpdateStatusIfChanged(ctx, &queueObj, metav1.ConditionFalse, clusterQueueIsInactiveReason, clusterQueueIsInactiveMsg)
-		return ctrl.Result{}, client.IgnoreNotFound(err)
+		if err := r.UpdateStatusIfChanged(ctx, &queueObj, metav1.ConditionFalse, clusterQueueIsInactiveReason, clusterQueueIsInactiveMsg); err != nil {
+			return ctrl.Result{}, client.IgnoreNotFound(err)
+		}
+		// Admitted Workloads of an inactive ClusterQueue, for example one on
+		// Hold, keep running, so keep sampling their AFS usage below.
 	}
 
 	if afs.Enabled(r.admissionFSConfig) {
-		lqKey := utilqueue.Key(&queueObj)
 		hadCache, entry := r.initializeAfsIfNeeded(&queueObj)
 		sinceLastUpdate := r.clock.Now().Sub(entry.LastUpdate)
 		// Enforce the sampling interval when the cache already existed
 		// before this reconcile. Without this, self-triggered status
 		// updates cause sub-millisecond reconciles where the decay math
 		// truncates CPU consumed resources to zero.
-		if interval := r.admissionFSConfig.UsageSamplingInterval.Duration; hadCache && sinceLastUpdate < interval && !r.queues.AfsUsageLedger.HasPendingPenalty(lqKey) {
+		if interval := r.admissionFSConfig.UsageSamplingInterval.Duration; hadCache && sinceLastUpdate < interval {
 			return ctrl.Result{RequeueAfter: interval - sinceLastUpdate}, nil
 		}
 		if err := r.reconcileConsumedUsage(ctx, &queueObj); err != nil {
+			if errors.Is(err, schdcache.ErrCqNotFound) {
+				// The ClusterQueue isn't cached yet, for example when it is new
+				// or right after a restart. Retry the sample later.
+				log.V(3).Info("Skipping the AFS usage sample of a LocalQueue whose ClusterQueue isn't cached")
+				return ctrl.Result{RequeueAfter: r.admissionFSConfig.UsageSamplingInterval.Duration}, nil
+			}
 			return ctrl.Result{}, client.IgnoreNotFound(err)
 		}
 		if err := r.queues.RebuildClusterQueue(log, &cq, queueObj.Name); err != nil {
@@ -231,8 +240,8 @@ func (r *LocalQueueReconciler) Reconcile(ctx context.Context, req ctrl.Request) 
 	return ctrl.Result{}, nil
 }
 
-func (r *LocalQueueReconciler) handleCreate(ctx context.Context, e event.TypedCreateEvent[*kueue.LocalQueue]) bool {
-	log := r.logger(ctx).WithValues("localQueue", klog.KObj(e.Object))
+func (r *LocalQueueReconciler) Create(e event.TypedCreateEvent[*kueue.LocalQueue]) bool {
+	log := r.logger().WithValues("localQueue", klog.KObj(e.Object))
 	log.V(3).Info("LocalQueue create event")
 
 	if features.Enabled(features.CustomMetricLabels) {
@@ -240,7 +249,7 @@ func (r *LocalQueueReconciler) handleCreate(ctx context.Context, e event.TypedCr
 	}
 
 	if ptr.Deref(e.Object.Spec.StopPolicy, kueue.None) == kueue.None {
-		ctx = ctrl.LoggerInto(ctx, log)
+		ctx := logr.NewContext(context.Background(), log)
 		if err := r.queues.AddLocalQueue(ctx, e.Object); err != nil {
 			log.Error(err, "Failed to add localQueue to the queueing system")
 		}
@@ -257,12 +266,12 @@ func (r *LocalQueueReconciler) handleCreate(ctx context.Context, e event.TypedCr
 	return true
 }
 
-func (r *LocalQueueReconciler) handleDelete(ctx context.Context, e event.TypedDeleteEvent[*kueue.LocalQueue]) bool {
+func (r *LocalQueueReconciler) Delete(e event.TypedDeleteEvent[*kueue.LocalQueue]) bool {
 	if features.Enabled(features.CustomMetricLabels) {
 		r.customLabels.LQDelete(utilqueue.Key(e.Object))
 	}
 
-	log := r.logger(ctx).WithValues("localQueue", klog.KObj(e.Object))
+	log := r.logger().WithValues("localQueue", klog.KObj(e.Object))
 	log.V(3).Info("LocalQueue delete event")
 	r.queues.DeleteLocalQueue(log, e.Object)
 	// The cache clears the LocalQueue metrics, so it goes after the queue manager,
@@ -279,8 +288,8 @@ func (r *LocalQueueReconciler) handleDelete(ctx context.Context, e event.TypedDe
 	return true
 }
 
-func (r *LocalQueueReconciler) handleUpdate(ctx context.Context, e event.TypedUpdateEvent[*kueue.LocalQueue]) bool {
-	log := r.logger(ctx).WithValues("localQueue", klog.KObj(e.ObjectNew))
+func (r *LocalQueueReconciler) Update(e event.TypedUpdateEvent[*kueue.LocalQueue]) bool {
+	log := r.logger().WithValues("localQueue", klog.KObj(e.ObjectNew))
 	log.V(3).Info("LocalQueue update event")
 	oldMetricsExposed := r.lqMetrics.ShouldExposeLocalQueueMetrics(e.ObjectOld.GetLabels())
 	newMetricsExposed := r.lqMetrics.ShouldExposeLocalQueueMetrics(e.ObjectNew.GetLabels())
@@ -313,7 +322,7 @@ func (r *LocalQueueReconciler) handleUpdate(ctx context.Context, e event.TypedUp
 			}
 		}
 	case newStopPolicy == kueue.None:
-		ctx = ctrl.LoggerInto(ctx, log)
+		ctx := logr.NewContext(context.Background(), log)
 		if err := r.queues.AddLocalQueue(ctx, e.ObjectNew); err != nil {
 			log.Error(err, "Failed to add localQueue to the queueing system")
 		}
@@ -369,17 +378,17 @@ func (r *LocalQueueReconciler) initializeAfsIfNeeded(lq *kueue.LocalQueue) (hadC
 	// The merge can slightly over-count: a second settlement before this reconcile
 	// folds alpha(elapsed) of live usage, which after a restart overlaps the persisted
 	// status; bounded by the short pre-reconcile window and decaying within a half-life.
-	seeded := corev1.ResourceList{}
+	seeded := queueafs.Usage{}
 	if hasStatus {
-		seeded = lq.Status.FairSharing.AdmissionFairSharingStatus.ConsumedResources.DeepCopy()
+		seeded = queueafs.UsageFromResourceList(lq.Status.FairSharing.AdmissionFairSharingStatus.ConsumedResources)
 	}
 	entry = r.queues.AfsUsageLedger.Update(lqKey, func(old queueafs.UsageLedgerEntry, found bool) queueafs.UsageLedgerEntry {
 		hadCache = found
 		switch {
 		case !found:
-			return queueafs.UsageLedgerEntry{Resources: seeded, LastUpdate: now, StatusAccounted: true}
+			return queueafs.UsageLedgerEntry{Usage: seeded, LastUpdate: now, StatusAccounted: true}
 		case !old.StatusAccounted:
-			old.Resources = utilresource.MergeResourceListKeepSum(old.Resources, seeded)
+			old.Usage = old.Usage.Add(seeded)
 			old.StatusAccounted = true
 			return old
 		default:
@@ -398,11 +407,11 @@ func (r *LocalQueueReconciler) reconcileConsumedUsage(ctx context.Context, lq *k
 
 	if halfLifeTime == 0 {
 		entry, _ := r.queues.AfsUsageLedger.Get(lqKey)
-		if err := r.updateAdmissionFsStatus(ctx, lq, corev1.ResourceList{}, entry.PendingPenalty(), now); err != nil {
+		if err := r.updateAdmissionFsStatus(ctx, lq, queueafs.Usage{}, entry.PendingPenalty(), now); err != nil {
 			return fmt.Errorf("resetting LocalQueue status: %w", err)
 		}
 		r.queues.AfsUsageLedger.Update(lqKey, func(old queueafs.UsageLedgerEntry, found bool) queueafs.UsageLedgerEntry {
-			old.Resources = corev1.ResourceList{}
+			old.Usage = queueafs.Usage{}
 			old.LastUpdate = now
 			old.StatusAccounted = old.StatusAccounted || !found
 			return old
@@ -418,7 +427,7 @@ func (r *LocalQueueReconciler) reconcileConsumedUsage(ctx context.Context, lq *k
 		return err
 	}
 
-	oldUsage := entry.Resources
+	oldUsage := entry.Usage
 	newUsage := afsAccountedUsage(r.cache, lq.Spec.ClusterQueue, cacheLq)
 	// A concurrent settlement can stamp an entry's LastUpdate later than now.
 	// A negative elapsed would drive the decay alpha outside [0, 1] and inflate
@@ -439,7 +448,7 @@ func (r *LocalQueueReconciler) reconcileConsumedUsage(ctx context.Context, lq *k
 	// the stored value by one interval in that case; the next tick converges it.
 	stored := r.queues.AfsUsageLedger.Update(lqKey, func(old queueafs.UsageLedgerEntry, found bool) queueafs.UsageLedgerEntry {
 		if !found {
-			return queueafs.UsageLedgerEntry{Resources: newConsumed, LastUpdate: now, StatusAccounted: true}
+			return queueafs.UsageLedgerEntry{Usage: newConsumed, LastUpdate: now, StatusAccounted: true}
 		}
 		// Clamp elapsed and keep the stored timestamp monotonic; see the
 		// canonical note above.
@@ -448,17 +457,17 @@ func (r *LocalQueueReconciler) reconcileConsumedUsage(ctx context.Context, lq *k
 		if old.LastUpdate.After(now) {
 			storedLastUpdate = old.LastUpdate
 		}
-		old.Resources = afs.CalculateDecayedConsumed(old.Resources, newUsage, elapsed, halfLifeTime)
+		old.Usage = afs.CalculateDecayedConsumed(old.Usage, newUsage, elapsed, halfLifeTime)
 		old.LastUpdate = storedLastUpdate
 		return old
 	})
-	log.V(4).Info("Updated AFS consumed resources cache", "consumedResources", stored.Resources)
+	log.V(4).Info("Updated AFS consumed resources cache", "consumedResources", stored.Usage)
 	return nil
 }
 
 // reportAfsUsage takes both halves from the caller's single ledger read so the
 // reported pair is consistent.
-func (r *LocalQueueReconciler) reportAfsUsage(lq *kueue.LocalQueue, consumedResources, penalty corev1.ResourceList) {
+func (r *LocalQueueReconciler) reportAfsUsage(lq *kueue.LocalQueue, consumedResources, penalty queueafs.Usage) {
 	if !afs.Enabled(r.admissionFSConfig) {
 		return
 	}
@@ -475,8 +484,8 @@ func (r *LocalQueueReconciler) reportAfsUsage(lq *kueue.LocalQueue, consumedReso
 	)
 }
 
-func (r *LocalQueueReconciler) updateAdmissionFsStatus(ctx context.Context, lq *kueue.LocalQueue, consumedResources, penalty corev1.ResourceList, lastUpdate time.Time) error {
-	lq.Status.FairSharing.AdmissionFairSharingStatus.ConsumedResources = consumedResources
+func (r *LocalQueueReconciler) updateAdmissionFsStatus(ctx context.Context, lq *kueue.LocalQueue, consumedResources, penalty queueafs.Usage, lastUpdate time.Time) error {
+	lq.Status.FairSharing.AdmissionFairSharingStatus.ConsumedResources = consumedResources.AsResourceList()
 	lq.Status.FairSharing.AdmissionFairSharingStatus.LastUpdate = metav1.NewTime(lastUpdate)
 	if err := r.client.Status().Update(ctx, lq); err != nil {
 		return err
@@ -528,7 +537,7 @@ func (r *LocalQueueReconciler) resyncLocalQueueGaugeMetrics(lq *kueue.LocalQueue
 		return
 	}
 	if entry, found := r.queues.AfsUsageLedger.Get(lqKey); found {
-		r.reportAfsUsage(lq, entry.Resources, entry.PendingPenalty())
+		r.reportAfsUsage(lq, entry.Usage, entry.PendingPenalty())
 	}
 	condition := meta.FindStatusCondition(lq.Status.Conditions, kueue.LocalQueueActive)
 	if condition == nil {
@@ -542,8 +551,8 @@ func (r *LocalQueueReconciler) resyncLocalQueueGaugeMetrics(lq *kueue.LocalQueue
 	)
 }
 
-func (r *LocalQueueReconciler) handleGeneric(ctx context.Context, e event.TypedGenericEvent[*kueue.LocalQueue]) bool {
-	r.logger(ctx).V(5).Info("LocalQueue generic event", "localQueue", klog.KObj(e.Object))
+func (r *LocalQueueReconciler) Generic(e event.TypedGenericEvent[*kueue.LocalQueue]) bool {
+	r.logger().V(5).Info("LocalQueue generic event", "localQueue", klog.KObj(e.Object))
 	return true
 }
 
@@ -620,7 +629,7 @@ func (h *qCQHandler) addLocalQueueToWorkQueue(ctx context.Context, cq *kueue.Clu
 	var queues kueue.LocalQueueList
 	err := h.reconciler.client.List(ctx, &queues, client.MatchingFields{indexer.QueueClusterQueueKey: cq.Name})
 	if err != nil {
-		h.reconciler.logger(ctx).Error(err, "Could not list queues that match the clusterQueue", "clusterQueue", klog.KObj(cq))
+		h.reconciler.logger().Error(err, "Could not list queues that match the clusterQueue", "clusterQueue", klog.KObj(cq))
 		return
 	}
 	for _, q := range queues.Items {
@@ -640,7 +649,8 @@ func (r *LocalQueueReconciler) SetupWithManager(mgr ctrl.Manager, cfg *config.Co
 		WatchesRawSource(r.cache.TrackInitialSync(source.TypedKind(
 			mgr.GetCache(),
 			&kueue.LocalQueue{},
-			&localQueueEventHandler{r: r},
+			&handler.TypedEnqueueRequestForObject[*kueue.LocalQueue]{},
+			r,
 		))).
 		WithOptions(controller.Options{
 			NeedLeaderElection:      new(false),
@@ -713,36 +723,4 @@ func (r *LocalQueueReconciler) updateStatusIfChanged(
 		return r.client.Status().Update(ctx, queue)
 	}
 	return nil
-}
-
-// localQueueEventHandler updates the caches on every replica before enqueuing reconciliation.
-type localQueueEventHandler struct {
-	r       *LocalQueueReconciler
-	enqueue handler.TypedEnqueueRequestForObject[*kueue.LocalQueue]
-}
-
-var _ handler.TypedEventHandler[*kueue.LocalQueue, reconcile.Request] = (*localQueueEventHandler)(nil)
-
-func (h *localQueueEventHandler) Create(ctx context.Context, e event.TypedCreateEvent[*kueue.LocalQueue], q workqueue.TypedRateLimitingInterface[reconcile.Request]) {
-	if h.r.handleCreate(ctx, e) {
-		h.enqueue.Create(ctx, e, q)
-	}
-}
-
-func (h *localQueueEventHandler) Update(ctx context.Context, e event.TypedUpdateEvent[*kueue.LocalQueue], q workqueue.TypedRateLimitingInterface[reconcile.Request]) {
-	if h.r.handleUpdate(ctx, e) {
-		h.enqueue.Update(ctx, e, q)
-	}
-}
-
-func (h *localQueueEventHandler) Delete(ctx context.Context, e event.TypedDeleteEvent[*kueue.LocalQueue], q workqueue.TypedRateLimitingInterface[reconcile.Request]) {
-	if h.r.handleDelete(ctx, e) {
-		h.enqueue.Delete(ctx, e, q)
-	}
-}
-
-func (h *localQueueEventHandler) Generic(ctx context.Context, e event.TypedGenericEvent[*kueue.LocalQueue], q workqueue.TypedRateLimitingInterface[reconcile.Request]) {
-	if h.r.handleGeneric(ctx, e) {
-		h.enqueue.Generic(ctx, e, q)
-	}
 }

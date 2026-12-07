@@ -37,7 +37,7 @@ import (
 	utiltesting "sigs.k8s.io/kueue/pkg/util/testing"
 	utiltestingapi "sigs.k8s.io/kueue/pkg/util/testing/v1beta2"
 	testingpod "sigs.k8s.io/kueue/pkg/util/testingjobs/pod"
-	workloadevict "sigs.k8s.io/kueue/pkg/workload/evict"
+	"sigs.k8s.io/kueue/pkg/workload"
 	"sigs.k8s.io/kueue/test/integration/framework"
 	"sigs.k8s.io/kueue/test/util/behavioral"
 	"sigs.k8s.io/kueue/test/util/behavioral/integration"
@@ -237,8 +237,10 @@ var _ = ginkgo.Describe("CapacityBuffer", ginkgo.Label("controller:capacitybuffe
 				gomega.Expect(k8sClient.Get(ctx, loaderKey, &autoscaling.CapacityBuffer{})).Should(utiltesting.BeNotFoundError())
 
 				createdTemplate := &corev1.PodTemplate{}
-				gomega.Expect(k8sClient.Get(ctx, bufferKey, createdTemplate)).To(gomega.Succeed())
-				gomega.Expect(createdTemplate.Template.Spec.NodeSelector).To(gomega.Equal(map[string]string{"pool": "gpu"}))
+				gomega.Eventually(func(g gomega.Gomega) {
+					g.Expect(k8sClient.Get(ctx, bufferKey, createdTemplate)).To(gomega.Succeed())
+					g.Expect(createdTemplate.Template.Spec.NodeSelector).To(gomega.Equal(map[string]string{"pool": "gpu"}))
+				}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
 			})
 
 			ginkgo.By("Checking that the admission check is pending", func() {
@@ -334,6 +336,51 @@ var _ = ginkgo.Describe("CapacityBuffer", ginkgo.Label("controller:capacitybuffe
 					expectPodsGated(trainerPods, false)
 				})
 			})
+
+			ginkgo.It("Should release the remaining buffers of an admitted workload after its config is deleted", func() {
+				ginkgo.By("Admitting the workload once both buffers fit existing capacity", func() {
+					integration.SetQuotaReservation(ctx, k8sClient, wlKey, admission)
+					setCapacityBufferFitsExistingCapacity(bufferKey)
+					setCapacityBufferFitsExistingCapacity(loaderKey)
+					behavioral.ExpectAdmissionCheckState(ctx, k8sClient, wlKey, ac.Name, kueue.CheckStateReady)
+					integration.SyncAdmittedConditionForWorkloads(ctx, k8sClient, wl)
+					behavioral.ExpectWorkloadsToBeAdmitted(ctx, k8sClient, wl)
+				})
+
+				ginkgo.By("Releasing the buffer of the first podset", func() {
+					loaderPods := createGatedPods(wl, "loader", 0, 1)
+					gomega.Eventually(func(g gomega.Gomega) {
+						g.Expect(k8sClient.Get(ctx, loaderKey, &autoscaling.CapacityBuffer{})).Should(utiltesting.BeNotFoundError())
+					}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
+					expectPodsGated(loaderPods, false)
+				})
+
+				ginkgo.By("Deleting the config while the second podset waits for its Pods", func() {
+					behavioral.ExpectObjectToBeDeleted(ctx, k8sClient, cbc, true)
+					gomega.Eventually(func(g gomega.Gomega) {
+						got := &kueue.AdmissionCheck{}
+						g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(ac), got)).To(gomega.Succeed())
+						g.Expect(apimeta.IsStatusConditionFalse(got.Status.Conditions, kueue.AdmissionCheckActive)).To(gomega.BeTrue())
+					}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
+				})
+
+				var trainerPods []*corev1.Pod
+				ginkgo.By("Creating the Pods of the second podset", func() {
+					trainerPods = createGatedPods(wl, "trainer", 0, 2)
+				})
+
+				ginkgo.By("Checking that the buffer of the second podset is deleted and its Pods are ungated", func() {
+					gomega.Eventually(func(g gomega.Gomega) {
+						g.Expect(k8sClient.Get(ctx, bufferKey, &autoscaling.CapacityBuffer{})).Should(utiltesting.BeNotFoundError())
+					}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
+					expectPodsGated(trainerPods, false)
+				})
+
+				ginkgo.By("Checking that the admission check stays ready and the workload stays admitted", func() {
+					behavioral.ExpectAdmissionCheckState(ctx, k8sClient, wlKey, ac.Name, kueue.CheckStateReady)
+					behavioral.ExpectWorkloadsToBeAdmitted(ctx, k8sClient, wl)
+				})
+			})
 		})
 
 		ginkgo.It("Should delete the buffers when the quota is released and recreate them on the next reservation", func() {
@@ -370,6 +417,42 @@ var _ = ginkgo.Describe("CapacityBuffer", ginkgo.Label("controller:capacitybuffe
 			})
 		})
 
+		ginkgo.It("Should keep an existing API-defaulted PodTemplate when recreating a deleted CapacityBuffer", func() {
+			var firstBufferUID types.UID
+			var firstTemplateUID types.UID
+			ginkgo.By("Setting the quota reservation to the workload", func() {
+				integration.SetQuotaReservation(ctx, k8sClient, wlKey, admission)
+				gomega.Eventually(func(g gomega.Gomega) {
+					cb := &autoscaling.CapacityBuffer{}
+					g.Expect(k8sClient.Get(ctx, bufferKey, cb)).To(gomega.Succeed())
+					firstBufferUID = cb.UID
+					pt := &corev1.PodTemplate{}
+					g.Expect(k8sClient.Get(ctx, bufferKey, pt)).To(gomega.Succeed())
+					firstTemplateUID = pt.UID
+				}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
+			})
+
+			ginkgo.By("Deleting only the CapacityBuffer so the controller recreates it while the PodTemplate exists", func() {
+				cb := &autoscaling.CapacityBuffer{
+					Name:      bufferKey.Name,
+					Namespace: bufferKey.Namespace,
+				}
+				gomega.Expect(k8sClient.Delete(ctx, cb)).To(gomega.Succeed())
+			})
+
+			ginkgo.By("Checking that the CapacityBuffer is recreated and the API-defaulted PodTemplate is kept", func() {
+				gomega.Eventually(func(g gomega.Gomega) {
+					cb := &autoscaling.CapacityBuffer{}
+					g.Expect(k8sClient.Get(ctx, bufferKey, cb)).To(gomega.Succeed())
+					g.Expect(cb.UID).NotTo(gomega.Equal(firstBufferUID))
+				}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
+
+				pt := &corev1.PodTemplate{}
+				gomega.Expect(k8sClient.Get(ctx, bufferKey, pt)).To(gomega.Succeed())
+				gomega.Expect(pt.UID).To(gomega.Equal(firstTemplateUID))
+			})
+		})
+
 		ginkgo.When("The config has a timeout", func() {
 			ginkgo.BeforeEach(func() {
 				cbc.Spec.TimeoutSeconds = new(int32(1))
@@ -384,7 +467,7 @@ var _ = ginkgo.Describe("CapacityBuffer", ginkgo.Label("controller:capacitybuffe
 					gomega.Eventually(func(g gomega.Gomega) {
 						updatedWl := &kueue.Workload{}
 						g.Expect(k8sClient.Get(ctx, wlKey, updatedWl)).To(gomega.Succeed())
-						_, evicted := workloadevict.IsEvictedByAdmissionCheck(updatedWl)
+						_, evicted := workload.IsEvictedByAdmissionCheck(updatedWl)
 						g.Expect(evicted).To(gomega.BeTrue())
 					}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
 				})
@@ -394,6 +477,83 @@ var _ = ginkgo.Describe("CapacityBuffer", ginkgo.Label("controller:capacitybuffe
 						g.Expect(k8sClient.Get(ctx, bufferKey, &autoscaling.CapacityBuffer{})).Should(utiltesting.BeNotFoundError())
 					}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
 					behavioral.ExpectAdmissionCheckState(ctx, k8sClient, wlKey, ac.Name, kueue.CheckStatePending)
+				})
+			})
+
+			ginkgo.It("Should not evict an admitted workload when the check is added to its ClusterQueue", func() {
+				setClusterQueueChecks := func(checks ...kueue.AdmissionCheckReference) {
+					gomega.Eventually(func(g gomega.Gomega) {
+						g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(cq), cq)).To(gomega.Succeed())
+						cq.Spec.AdmissionChecksStrategy = nil
+						if len(checks) > 0 {
+							cq.Spec.AdmissionChecksStrategy = utiltestingapi.MakeClusterQueue("").AdmissionChecks(checks...).Obj().Spec.AdmissionChecksStrategy
+						}
+						g.Expect(k8sClient.Update(ctx, cq)).To(gomega.Succeed())
+					}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
+				}
+
+				ginkgo.By("Removing the check from the ClusterQueue", func() {
+					setClusterQueueChecks()
+					gomega.Eventually(func(g gomega.Gomega) {
+						updatedWl := &kueue.Workload{}
+						g.Expect(k8sClient.Get(ctx, wlKey, updatedWl)).To(gomega.Succeed())
+						g.Expect(updatedWl.Status.AdmissionChecks).To(gomega.BeEmpty())
+					}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
+				})
+
+				ginkgo.By("Admitting the workload without the check", func() {
+					integration.SetQuotaReservation(ctx, k8sClient, wlKey, admission)
+					behavioral.ExpectWorkloadsToBeAdmitted(ctx, k8sClient, wl)
+				})
+
+				ginkgo.By("Adding the check to the ClusterQueue", func() {
+					setClusterQueueChecks(kueue.AdmissionCheckReference(ac.Name))
+				})
+
+				ginkgo.By("Checking that the check is ready", func() {
+					behavioral.ExpectAdmissionCheckStateWithMessage(ctx, k8sClient, wlKey, ac.Name, kueue.CheckStateReady, capacitybuffer.AdmittedBeforeCheckMessage)
+				})
+
+				ginkgo.By("Checking that the workload stays admitted without a CapacityBuffer", func() {
+					gomega.Consistently(func(g gomega.Gomega) {
+						updatedWl := &kueue.Workload{}
+						g.Expect(k8sClient.Get(ctx, wlKey, updatedWl)).To(gomega.Succeed())
+						g.Expect(workload.IsEvicted(updatedWl)).To(gomega.BeFalse())
+						g.Expect(k8sClient.Get(ctx, bufferKey, &autoscaling.CapacityBuffer{})).Should(utiltesting.BeNotFoundError())
+					}, behavioral.LongConsistentDuration, behavioral.Interval).Should(gomega.Succeed())
+				})
+			})
+
+			ginkgo.It("Should evict the workload when its buffers cannot be created in time", func() {
+				foreign := &autoscaling.CapacityBuffer{
+					Name:      bufferKey.Name,
+					Namespace: bufferKey.Namespace,
+					Spec: autoscaling.CapacityBufferSpec{
+						PodTemplateRef: &autoscaling.LocalObjectRef{Name: "other"},
+						Replicas:       new(int32(1)),
+					},
+				}
+				ginkgo.By("Creating a CapacityBuffer with the buffer's name that the workload does not own", func() {
+					behavioral.MustCreate(ctx, k8sClient, foreign)
+				})
+
+				ginkgo.By("Setting the quota reservation to the workload", func() {
+					integration.SetQuotaReservation(ctx, k8sClient, wlKey, admission)
+				})
+
+				ginkgo.By("Checking that the workload is evicted by the admission check", func() {
+					gomega.Eventually(func(g gomega.Gomega) {
+						updatedWl := &kueue.Workload{}
+						g.Expect(k8sClient.Get(ctx, wlKey, updatedWl)).To(gomega.Succeed())
+						_, evicted := workload.IsEvictedByAdmissionCheck(updatedWl)
+						g.Expect(evicted).To(gomega.BeTrue())
+					}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
+				})
+
+				ginkgo.By("Checking that the foreign CapacityBuffer is kept", func() {
+					got := &autoscaling.CapacityBuffer{}
+					gomega.Expect(k8sClient.Get(ctx, bufferKey, got)).To(gomega.Succeed())
+					gomega.Expect(got.UID).To(gomega.Equal(foreign.UID))
 				})
 			})
 		})

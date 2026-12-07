@@ -324,7 +324,7 @@ An update (for example the gate being lifted) will requeue the workload.
 When it becomes the head of the ClusterQueue again, the workload will be part of the assignment process again, which
 might or might not require preemption. In particular, if:
     * Gate wasn't lifted - it's marked as inadmissible if it still requires preemption. Might be admitted otherwise.
-    * Gate was lifted - the preemption is perfomed if required. Might be admitted without preemption if possible.
+    * Gate was lifted - the preemption is performed if required. Might be admitted without preemption if possible.
 
   In practice, this means that in the `BestEffortFIFO` strategy, newer workloads or workloads of lower priority can "leapfrog" the gated one.
 
@@ -368,7 +368,7 @@ The feature will be introduced behind a `MultiKueueOrchestratedPreemption` featu
 
 #### Preferring non-preempting admissions
 
-More generally, even a single preemption in a single worker might be undesireable if the workload could be admitted without preemptions
+More generally, even a single preemption in a single worker might be undesirable if the workload could be admitted without preemptions
 in another cluster. The workload will likely be admitted before the preemption finishes, which unnecessarily disrupts the running jobs.
 
 The orchestration mechanism could be extended to handle such cases, by waiting to see if an admission **without** preempting is possible

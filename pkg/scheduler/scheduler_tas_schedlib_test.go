@@ -914,7 +914,7 @@ func TestScheduleForTASPreemptionSchedulerLibrary(t *testing.T) {
 						Type:               kueue.WorkloadQuotaReserved,
 						Status:             metav1.ConditionFalse,
 						Reason:             kueue.WorkloadQuotaReservedReasonWaitingForPreemptedWorkloads,
-						Message:            "couldn't assign flavors to pod set one: topology \"tas-single-level\" doesn't allow to fit any of 1 pod(s); all pods must fit in a single \"kubernetes.io/hostname\" topology domain. Total nodes: 2; excluded: resource \"cpu\": 2. Pending the preemption of 1 workload(s)",
+						Message:            `couldn't assign flavors to pod set one: topology "tas-single-level" doesn't allow to fit any of 1 pod(s); all pods must fit in a single "kubernetes.io/hostname" topology domain. Total nodes: 2; excluded: resource "cpu": 2. Pending the preemption of 1 workload(s)`,
 						LastTransitionTime: metav1.NewTime(now),
 					}).
 					Condition(metav1.Condition{
@@ -945,7 +945,7 @@ func TestScheduleForTASPreemptionSchedulerLibrary(t *testing.T) {
 						Type:               kueue.WorkloadQuotaReserved,
 						Status:             metav1.ConditionFalse,
 						Reason:             kueue.WorkloadQuotaReservedReasonWaitingForPreemptedWorkloads,
-						Message:            "couldn't assign flavors to pod set one: topology \"tas-single-level\" doesn't allow to fit any of 1 pod(s); all pods must fit in a single \"kubernetes.io/hostname\" topology domain. Total nodes: 2; excluded: resource \"cpu\": 2. Pending the preemption of 1 workload(s)",
+						Message:            `couldn't assign flavors to pod set one: topology "tas-single-level" doesn't allow to fit any of 1 pod(s); all pods must fit in a single "kubernetes.io/hostname" topology domain. Total nodes: 2; excluded: resource "cpu": 2. Pending the preemption of 1 workload(s)`,
 						LastTransitionTime: metav1.NewTime(now),
 					}).
 					Condition(metav1.Condition{
@@ -1071,7 +1071,6 @@ func TestScheduleForTASPreemptionSchedulerLibrary(t *testing.T) {
 			// wantSimulatorPreemptions no longer turns SchedulerLibraryIntegration
 			// on, so enable it here explicitly.
 			featureGates: map[featuregate.Feature]bool{
-				features.TASFailedNodeReplacementFailFast:                           true,
 				features.SchedulerLibraryIntegration:                                true,
 				features.TASNodeReplacementDeferFailFastWhenUsefulInflightEvictions: true,
 			},
@@ -1643,7 +1642,6 @@ func TestScheduleForTASFairSharingSchedulerLibrary(t *testing.T) {
 				kubefeatures.GenericWorkload:             true,
 				features.SchedulerLibraryIntegration:     true,
 				features.SchedulerLibraryDeepIntegration: true,
-				features.FairSharingVerifyFinalTargets:   true,
 			},
 			enableFairSharing: true,
 			nodes:             singleNode,
@@ -2561,11 +2559,11 @@ func TestScheduleMixedClusterQueuePlanners(t *testing.T) {
 		}
 	}
 
-	makeCase := func(deepIntegration bool, wantPlannerLogs map[workload.Reference]kueue.AssignmentPlannerName) tasScheduleTestCase {
+	makeCase := func(shallowIntegration, deepIntegration bool, wantPlannerLogs map[workload.Reference]kueue.AssignmentPlannerName) tasScheduleTestCase {
 		return tasScheduleTestCase{
 			featureGates: map[featuregate.Feature]bool{
 				kubefeatures.GenericWorkload:             true,
-				features.SchedulerLibraryIntegration:     true,
+				features.SchedulerLibraryIntegration:     shallowIntegration,
 				features.SchedulerLibraryDeepIntegration: deepIntegration,
 			},
 			nodes:              nodes,
@@ -2584,6 +2582,7 @@ func TestScheduleMixedClusterQueuePlanners(t *testing.T) {
 	cases := map[string]tasScheduleTestCase{
 		"deep integration enabled routes each CQ to its configured planner in one cycle": makeCase(
 			true,
+			true,
 			map[workload.Reference]kueue.AssignmentPlannerName{
 				"default/wl-native-default":  kueue.KueueNative,
 				"default/wl-native-explicit": kueue.KueueNative,
@@ -2592,7 +2591,19 @@ func TestScheduleMixedClusterQueuePlanners(t *testing.T) {
 				"default/wl-shared-was":      kueue.KubeSchedulerDeepIntegration,
 			},
 		),
-		"deep integration disabled routes all CQs to native planner in one cycle": makeCase(
+		"deep integration disabled with shallow integration enabled routes all CQs to shallow planner in one cycle": makeCase(
+			true,
+			false,
+			map[workload.Reference]kueue.AssignmentPlannerName{
+				"default/wl-native-default":  kueue.KubeSchedulerShallowIntegration,
+				"default/wl-native-explicit": kueue.KubeSchedulerShallowIntegration,
+				"default/wl-was":             kueue.KubeSchedulerShallowIntegration,
+				"default/wl-shared-native":   kueue.KubeSchedulerShallowIntegration,
+				"default/wl-shared-was":      kueue.KubeSchedulerShallowIntegration,
+			},
+		),
+		"scheduler library integration disabled routes all CQs to native planner in one cycle": makeCase(
+			false,
 			false,
 			map[workload.Reference]kueue.AssignmentPlannerName{
 				"default/wl-native-default":  kueue.KueueNative,
@@ -3072,4 +3083,173 @@ func TestScheduleMixedClusterQueuePreemptionAndContention(t *testing.T) {
 		queues: queues,
 		now:    now,
 	}, cases)
+}
+
+func TestScheduleForTASNodeHealthMixedPlanners(t *testing.T) {
+	now := time.Now().Truncate(time.Second)
+
+	topology := *utiltestingapi.MakeDefaultOneLevelTopology("tas-single-level")
+	flavor := *utiltestingapi.MakeResourceFlavor("tas-default").
+		NodeLabel("tas-node", "true").
+		TopologyName("tas-single-level").
+		Obj()
+
+	cqNative := *utiltestingapi.MakeClusterQueue("cq-native").
+		Annotation(kueue.PreferredAssignmentPlannerAnnotation, string(kueue.KueueNative)).
+		ResourceGroup(*utiltestingapi.MakeFlavorQuotas("tas-default").
+			Resource(corev1.ResourceCPU, "50").Obj()).
+		Obj()
+	cqShallow := *utiltestingapi.MakeClusterQueue("cq-shallow").
+		Annotation(kueue.PreferredAssignmentPlannerAnnotation, string(kueue.KubeSchedulerShallowIntegration)).
+		ResourceGroup(*utiltestingapi.MakeFlavorQuotas("tas-default").
+			Resource(corev1.ResourceCPU, "50").Obj()).
+		Obj()
+
+	queues := []kueue.LocalQueue{
+		*utiltestingapi.MakeLocalQueue("lq-native", "default").ClusterQueue("cq-native").Obj(),
+		*utiltestingapi.MakeLocalQueue("lq-shallow", "default").ClusterQueue("cq-shallow").Obj(),
+	}
+
+	mixedGates := map[featuregate.Feature]bool{
+		kubefeatures.GenericWorkload:             true,
+		features.SchedulerLibraryIntegration:     true,
+		features.SchedulerLibraryDeepIntegration: true,
+	}
+	eventIgnoreMessage := cmpopts.IgnoreFields(utiltesting.EventRecord{}, "Message")
+
+	makeNode := func(name string) *testingnode.NodeWrapper {
+		return testingnode.MakeNode(name).
+			Label("tas-node", "true").
+			Label(corev1.LabelHostname, name).
+			StatusAllocatable(corev1.ResourceList{
+				corev1.ResourceCPU:  resource.MustParse("2"),
+				corev1.ResourcePods: resource.MustParse("10"),
+			})
+	}
+	makeAdmission := func(cq kueue.ClusterQueueReference, nodeName string) kueue.Admission {
+		return *utiltestingapi.MakeAdmission(cq).
+			PodSets(utiltestingapi.MakePodSetAssignment("main").
+				Assignment(corev1.ResourceCPU, "tas-default", "1").
+				TopologyAssignment(utiltestingapi.MakeTopologyAssignment(utiltas.Levels(&topology)).
+					Domain(utiltestingapi.MakeTopologyDomainAssignment([]string{nodeName}, 1).Obj()).
+					Obj()).
+				Obj()).
+			Obj()
+	}
+
+	cases := map[string]tasScheduleForTASCase{
+		"KueueNative skips unschedulable node without taint when SchedulerLibraryIntegration is enabled": {
+			nodes: []corev1.Node{
+				*makeNode("x1").Unschedulable().Ready().Obj(),
+				*makeNode("x2").Ready().Obj(),
+			},
+			topologies:      []kueue.Topology{topology},
+			resourceFlavors: []kueue.ResourceFlavor{flavor},
+			clusterQueues:   []kueue.ClusterQueue{cqNative},
+			workloads: []kueue.Workload{
+				*utiltestingapi.MakeWorkload("wl-native", "default").
+					Queue("lq-native").
+					PodSets(*utiltestingapi.MakePodSet("main", 1).
+						RequiredTopologyRequest(corev1.LabelHostname).
+						Request(corev1.ResourceCPU, "1").
+						Obj()).
+					Obj(),
+			},
+			eventCmpOpts: cmp.Options{eventIgnoreMessage},
+			featureGates: mixedGates,
+			wantNewAssignments: map[workload.Reference]kueue.Admission{
+				"default/wl-native": makeAdmission("cq-native", "x2"),
+			},
+			wantEvents: []utiltesting.EventRecord{
+				utiltesting.MakeEventRecord("default", "wl-native", "QuotaReserved", corev1.EventTypeNormal).Obj(),
+				utiltesting.MakeEventRecord("default", "wl-native", "Admitted", corev1.EventTypeNormal).Obj(),
+			},
+		},
+		"KueueNative skips NotReady node without taint when SchedulerLibraryIntegration is enabled": {
+			nodes: []corev1.Node{
+				*makeNode("x1").NotReady().Obj(),
+				*makeNode("x2").Ready().Obj(),
+			},
+			topologies:      []kueue.Topology{topology},
+			resourceFlavors: []kueue.ResourceFlavor{flavor},
+			clusterQueues:   []kueue.ClusterQueue{cqNative},
+			workloads: []kueue.Workload{
+				*utiltestingapi.MakeWorkload("wl-native", "default").
+					Queue("lq-native").
+					PodSets(*utiltestingapi.MakePodSet("main", 1).
+						RequiredTopologyRequest(corev1.LabelHostname).
+						Request(corev1.ResourceCPU, "1").
+						Obj()).
+					Obj(),
+			},
+			eventCmpOpts: cmp.Options{eventIgnoreMessage},
+			featureGates: mixedGates,
+			wantNewAssignments: map[workload.Reference]kueue.Admission{
+				"default/wl-native": makeAdmission("cq-native", "x2"),
+			},
+			wantEvents: []utiltesting.EventRecord{
+				utiltesting.MakeEventRecord("default", "wl-native", "QuotaReserved", corev1.EventTypeNormal).Obj(),
+				utiltesting.MakeEventRecord("default", "wl-native", "Admitted", corev1.EventTypeNormal).Obj(),
+			},
+		},
+		"mixed Native vs Shallow on shared flavor with unschedulable node and toleration": {
+			nodes: []corev1.Node{
+				*makeNode("x1").
+					Unschedulable().
+					Ready().
+					Taints(corev1.Taint{
+						Key:    corev1.TaintNodeUnschedulable,
+						Effect: corev1.TaintEffectNoSchedule,
+					}).
+					Obj(),
+			},
+			topologies:      []kueue.Topology{topology},
+			resourceFlavors: []kueue.ResourceFlavor{flavor},
+			clusterQueues:   []kueue.ClusterQueue{cqNative, cqShallow},
+			workloads: []kueue.Workload{
+				*utiltestingapi.MakeWorkload("wl-native", "default").
+					Queue("lq-native").
+					PodSets(*utiltestingapi.MakePodSet("main", 1).
+						RequiredTopologyRequest(corev1.LabelHostname).
+						Request(corev1.ResourceCPU, "1").
+						Toleration(corev1.Toleration{
+							Key:      corev1.TaintNodeUnschedulable,
+							Operator: corev1.TolerationOpExists,
+							Effect:   corev1.TaintEffectNoSchedule,
+						}).
+						Obj()).
+					Obj(),
+				*utiltestingapi.MakeWorkload("wl-shallow", "default").
+					Queue("lq-shallow").
+					PodSets(*utiltestingapi.MakePodSet("main", 1).
+						RequiredTopologyRequest(corev1.LabelHostname).
+						Request(corev1.ResourceCPU, "1").
+						Toleration(corev1.Toleration{
+							Key:      corev1.TaintNodeUnschedulable,
+							Operator: corev1.TolerationOpExists,
+							Effect:   corev1.TaintEffectNoSchedule,
+						}).
+						Obj()).
+					Obj(),
+			},
+			eventCmpOpts: cmp.Options{
+				eventIgnoreMessage,
+				cmpopts.SortSlices(utiltesting.SortEvents),
+			},
+			featureGates: mixedGates,
+			wantNewAssignments: map[workload.Reference]kueue.Admission{
+				"default/wl-shallow": makeAdmission("cq-shallow", "x1"),
+			},
+			wantInadmissibleLeft: map[kueue.ClusterQueueReference][]workload.Reference{
+				"cq-native": {"default/wl-native"},
+			},
+			wantEvents: []utiltesting.EventRecord{
+				utiltesting.MakeEventRecord("default", "wl-native", kueue.WorkloadQuotaReservedReasonTopologyPlacementFailed, corev1.EventTypeWarning).Obj(),
+				utiltesting.MakeEventRecord("default", "wl-shallow", "QuotaReserved", corev1.EventTypeNormal).Obj(),
+				utiltesting.MakeEventRecord("default", "wl-shallow", "Admitted", corev1.EventTypeNormal).Obj(),
+			},
+		},
+	}
+
+	runScheduleForTASCases(t, queues, now, cases)
 }

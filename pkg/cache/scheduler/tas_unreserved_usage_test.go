@@ -27,9 +27,11 @@ import (
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/component-base/featuregate"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	kueue "sigs.k8s.io/kueue/apis/kueue/v1beta2"
+	"sigs.k8s.io/kueue/pkg/constants"
 	coreindexer "sigs.k8s.io/kueue/pkg/controller/core/indexer"
 	"sigs.k8s.io/kueue/pkg/features"
 	"sigs.k8s.io/kueue/pkg/util/tas"
@@ -215,23 +217,34 @@ func TestDeleteClusterQueueReleasesTASReservation(t *testing.T) {
 
 func TestTASResidualPodAccountingSnapshot(t *testing.T) {
 	cases := map[string]struct {
-		enabled  bool
-		wantCPU  string
-		wantPods string
+		featureGates map[featuregate.Feature]bool
+		enabled      bool
+		wantCPU      string
+		wantPods     string
 	}{
 		"enabled counts residual physical usage": {enabled: true, wantCPU: "1", wantPods: "8"},
 		"disabled keeps non-TAS usage only":      {wantCPU: "3", wantPods: "9"},
+		// The device check gives back nothing for a Pod that holds no devices, so the
+		// nodes that matched before still match.
+		"enabled with KueueDRADeviceFeasibility keeps the matching nodes of Pods holding no devices": {
+			featureGates: map[featuregate.Feature]bool{features.KueueDRADeviceFeasibility: true},
+			enabled:      true, wantCPU: "1", wantPods: "8",
+		},
 	}
 	for name, tc := range cases {
 		t.Run(name, func(t *testing.T) {
+			features.SetFeatureGatesDuringTest(t, tc.featureGates)
 			ctx, log := utiltesting.ContextWithLog(t)
 			cache := New(utiltesting.NewFakeClient())
 			cache.AddOrUpdateTopology(log, utiltestingapi.MakeDefaultOneLevelTopology("topology"))
 			cache.AddOrUpdateResourceFlavor(log, utiltestingapi.MakeResourceFlavor("flavor").TopologyName("topology").Obj())
+			// No node carries this label, so releasing the Pods on node-a changes nothing here.
+			cache.AddOrUpdateResourceFlavor(log, utiltestingapi.MakeResourceFlavor("other-flavor").TopologyName("topology").NodeLabel("pool", "other").Obj())
 			cache.TASCache().SyncNode(testingnode.MakeNode("node-a").Label(corev1.LabelHostname, "node-a").
 				StatusAllocatable(corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("4"), corev1.ResourcePods: resource.MustParse("10")}).Ready().Obj())
 			if err := cache.AddClusterQueue(ctx, utiltestingapi.MakeClusterQueue("cq").ResourceGroup(
-				*utiltestingapi.MakeFlavorQuotas("flavor").Resource(corev1.ResourceCPU, "4").Obj()).Obj()); err != nil {
+				*utiltestingapi.MakeFlavorQuotas("flavor").Resource(corev1.ResourceCPU, "4").Obj(),
+				*utiltestingapi.MakeFlavorQuotas("other-flavor").Resource(corev1.ResourceCPU, "4").Obj()).Obj()); err != nil {
 				t.Fatalf("adding ClusterQueue: %v", err)
 			}
 			pod := testingpod.MakePod("bound", "ns").NodeName("node-a").Request(corev1.ResourceCPU, "2").
@@ -267,10 +280,15 @@ func TestTASResidualPodAccountingSnapshot(t *testing.T) {
 				// Even an external caller with stale residual data must not probe.
 				snapshot.residualTASPods = []tasPodUsageValue{cache.tasCache.nonTasUsageCache.tasPodUsage[client.ObjectKeyFromObject(pod)]}
 			}
-			restore, found := snapshot.SimulateResidualTASPodRelease(ctx, log,
+			otherFlavor := snapshot.ClusterQueue("cq").TASFlavors["other-flavor"]
+			otherFlavor.storeMatchingLeaves(podSetMatchKey{WorkloadUID: "incoming", PodSetName: "main"}, nil, nil, nil, nil)
+			restore, found, _ := snapshot.SimulateResidualTASPodRelease(ctx, log,
 				workload.NewInfo(log, utiltestingapi.MakeWorkload("incoming", "ns").Obj()))
 			if found != tc.enabled {
 				t.Fatalf("release probe found=%t, want %t", found, tc.enabled)
+			}
+			if got := len(otherFlavor.matchingLeavesCache); got != 1 {
+				t.Errorf("release probe left %d matching-leaves cache entries on a flavor without node-a, want the seeded one kept", got)
 			}
 			restore()
 			after, err := flavor.SerializeFreeCapacityPerDomain()
@@ -332,6 +350,111 @@ func TestUnreservedTASPodUsage(t *testing.T) {
 	assertUsage(nil, 0, 0)
 	cache.deleteTAS(client.ObjectKeyFromObject(pod), log)
 	assertUsage(nil, 0, 0)
+}
+
+func TestUnreservedTASUsage(t *testing.T) {
+	features.SetFeatureGateDuringTest(t, features.TopologyAwareScheduling, true)
+	features.SetFeatureGateDuringTest(t, features.TASResidualPodAccounting, true)
+	primary := workload.PodSetResources{
+		Name: kueue.DefaultPodSetName,
+		TopologyRequest: &workload.TopologyRequest{
+			Levels: []string{corev1.LabelHostname},
+			DomainRequests: []workload.TopologyDomainRequests{
+				{Values: []string{"host-b"}, Count: 1},
+			},
+		},
+	}
+	other := workload.PodSetResources{
+		Name: "other",
+		TopologyRequest: &workload.TopologyRequest{
+			Levels: []string{corev1.LabelHostname},
+			DomainRequests: []workload.TopologyDomainRequests{
+				{Values: []string{"host-a"}, Count: 1},
+			},
+		},
+	}
+	const nodeName = "node-a"
+	const hostname = "host-a"
+	testCases := map[string]struct {
+		podSet         kueue.PodSetReference
+		noHostSelector bool
+		reservations   []workload.PodSetResources
+		wantResidual   int64
+		featureGates   map[featuregate.Feature]bool
+	}{
+		"same owner on a previously assigned hostname": {
+			podSet: kueue.DefaultPodSetName, reservations: []workload.PodSetResources{primary}, wantResidual: 1,
+		},
+		"an unrelated PodSet on the old hostname does not cover the Pod": {
+			podSet: kueue.DefaultPodSetName, reservations: []workload.PodSetResources{primary, other}, wantResidual: 1,
+		},
+		"assigned hostname covers the Pod even if the node name differs": {
+			podSet: other.Name, reservations: []workload.PodSetResources{primary, other},
+		},
+		"missing hostname selector keeps ownership-based accounting": {
+			podSet: kueue.DefaultPodSetName, noHostSelector: true, reservations: []workload.PodSetResources{primary},
+		},
+		"missing PodSet label with single known assignment": {
+			reservations: []workload.PodSetResources{primary}, wantResidual: 1,
+		},
+		"missing PodSet label with a matching candidate assignment": {
+			reservations: []workload.PodSetResources{primary, other},
+		},
+		"residual accounting disabled": {
+			podSet: kueue.DefaultPodSetName, reservations: []workload.PodSetResources{primary},
+			featureGates: map[featuregate.Feature]bool{features.TASResidualPodAccounting: false},
+		},
+		"a non-hostname assignment does not establish exact coverage": {
+			podSet: kueue.DefaultPodSetName, reservations: []workload.PodSetResources{{
+				Name: kueue.DefaultPodSetName,
+				TopologyRequest: &workload.TopologyRequest{
+					Levels: []string{"rack"},
+					DomainRequests: []workload.TopologyDomainRequests{
+						{Values: []string{"rack-a"}, Count: 1},
+					},
+				},
+			}},
+		},
+	}
+	for name, tc := range testCases {
+		t.Run(name, func(t *testing.T) {
+			features.SetFeatureGatesDuringTest(t, tc.featureGates)
+			log := logr.Discard()
+			cache := &nonTasUsageCache{}
+			wl := utiltestingapi.MakeWorkload("wl", "ns").Obj()
+			pod := makePod("pod", "ns", nodeName, "2")
+			pod.Annotations = map[string]string{kueue.WorkloadAnnotation: wl.Name}
+			pod.Labels = map[string]string{constants.PodSetLabel: string(tc.podSet)}
+			if !tc.noHostSelector {
+				pod.Spec.NodeSelector = map[string]string{corev1.LabelHostname: hostname}
+			}
+			cache.updateTAS(pod, log)
+			reserved := map[workload.Reference]*workload.Info{
+				workload.Key(wl): {Obj: wl, TotalRequests: tc.reservations},
+			}
+
+			usage, residual := cache.unreservedTASUsageAndPods(reserved)
+			if got := len(residual); got != int(tc.wantResidual) {
+				t.Fatalf("residual Pods = %d, want %d", got, tc.wantResidual)
+			}
+			nodeUsage := usage[nodeName]
+			if tc.wantResidual == 0 {
+				if nodeUsage != nil {
+					t.Errorf("unexpected residual usage: %v", nodeUsage)
+				}
+				return
+			}
+			if nodeUsage == nil {
+				t.Fatal("missing residual node usage")
+			}
+			if got := nodeUsage.ResourceValue(corev1.ResourcePods); got.CmpInt64(tc.wantResidual) != 0 {
+				t.Fatalf("residual pod count = %v, want %d", got, tc.wantResidual)
+			}
+			if got := nodeUsage.ResourceValue(corev1.ResourceCPU); got.CmpInt64(2000*tc.wantResidual) != 0 {
+				t.Fatalf("residual CPU = %v, want %d millicores", got, 2000*tc.wantResidual)
+			}
+		})
+	}
 }
 
 func TestUnreservedTASUsageWithoutPrimaryReference(t *testing.T) {

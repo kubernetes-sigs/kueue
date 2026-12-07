@@ -44,7 +44,6 @@ import (
 	utiltestingapi "sigs.k8s.io/kueue/pkg/util/testing/v1beta2"
 	testingjob "sigs.k8s.io/kueue/pkg/util/testingjobs/job"
 	"sigs.k8s.io/kueue/pkg/workload"
-	workloadevict "sigs.k8s.io/kueue/pkg/workload/evict"
 	"sigs.k8s.io/kueue/test/util/behavioral"
 	"sigs.k8s.io/kueue/test/util/behavioral/e2e"
 )
@@ -512,7 +511,7 @@ var _ = ginkgo.Describe("MultiKueue Sequential", func() {
 							Type:    kueue.MultiKueueClusterActive,
 							Status:  metav1.ConditionFalse,
 							Reason:  "BadClusterProfile",
-							Message: "load client config failed: ClusterProfile.multicluster.x-k8s.io \"clusterprofile3-missing\" not found",
+							Message: `load client config failed: ClusterProfile.multicluster.x-k8s.io "clusterprofile3-missing" not found`,
 						},
 						behavioral.IgnoreConditionTimestampsAndObservedGeneration)))
 				}, behavioral.MediumTimeout, behavioral.Interval).Should(gomega.Succeed())
@@ -941,11 +940,11 @@ var _ = ginkgo.Describe("MultiKueue Sequential", func() {
 
 					g.Expect(k8sManagerClient.Get(ctx, unaffectedWlKey, unaffectedWl)).To(gomega.Succeed())
 					g.Expect(unaffectedWl.Status.Conditions).To(utiltesting.HaveConditionStatusTrue(kueue.WorkloadAdmitted))
-					g.Expect(workloadevict.IsEvicted(unaffectedWl)).To(gomega.BeFalse())
+					g.Expect(workload.IsEvicted(unaffectedWl)).To(gomega.BeFalse())
 
 					g.Expect(unaffectedWorkerClient.Get(ctx, unaffectedWlKey, unaffectedWl)).To(gomega.Succeed())
 					g.Expect(unaffectedWl.Status.Conditions).To(utiltesting.HaveConditionStatusTrue(kueue.WorkloadAdmitted))
-					g.Expect(workloadevict.IsEvicted(unaffectedWl)).To(gomega.BeFalse())
+					g.Expect(workload.IsEvicted(unaffectedWl)).To(gomega.BeFalse())
 				}, behavioral.ConsistentDuration, behavioral.ShortInterval).Should(gomega.Succeed())
 			})
 

@@ -842,7 +842,7 @@ var _ = ginkgo.Describe("DRA Integration", func() {
 			ginkgo.By("Creating a ResourceClaimTemplate with CEL selectors")
 			rct := utiltesting.MakeResourceClaimTemplate("cel-selector-template", ns.Name).
 				DeviceRequest("device-request", "foo.example.com", 2).
-				WithCELSelectors("device.driver == \"test-driver\"").
+				WithCELSelectors(`device.driver == "test-driver"`).
 				Obj()
 			behavioral.MustCreate(ctx, k8sClient, rct)
 
@@ -925,7 +925,7 @@ var _ = ginkgo.Describe("DRA Integration", func() {
 			ginkgo.By("Creating a ResourceClaimTemplate with CEL selector that matches no devices")
 			rct := utiltesting.MakeResourceClaimTemplate("cel-reject-template", ns.Name).
 				DeviceRequest("device-request", "foo.example.com", 2).
-				WithCELSelectors("device.driver == \"nonexistent-driver\"").
+				WithCELSelectors(`device.driver == "nonexistent-driver"`).
 				Obj()
 			behavioral.MustCreate(ctx, k8sClient, rct)
 
@@ -1113,7 +1113,7 @@ var _ = ginkgo.Describe("DRA Integration", func() {
 			ginkgo.By("Creating a ResourceClaimTemplate with CEL selectors that match no devices on the manager")
 			rct := utiltesting.MakeResourceClaimTemplate("mk-cel-template", ns.Name).
 				DeviceRequest("device-request", "foo.example.com", 2).
-				WithCELSelectors("device.driver == \"worker-driver\"").
+				WithCELSelectors(`device.driver == "worker-driver"`).
 				Obj()
 			behavioral.MustCreate(ctx, k8sClient, rct)
 
@@ -1169,7 +1169,7 @@ var _ = ginkgo.Describe("DRA Integration", func() {
 			ginkgo.By("Creating a ResourceClaimTemplate with CEL selectors that match no devices on the manager")
 			rct := utiltesting.MakeResourceClaimTemplate("mk-late-cel-template", ns.Name).
 				DeviceRequest("device-request", "foo.example.com", 2).
-				WithCELSelectors("device.driver == \"worker-driver\"").
+				WithCELSelectors(`device.driver == "worker-driver"`).
 				Obj()
 			behavioral.MustCreate(ctx, k8sClient, rct)
 
@@ -1414,7 +1414,6 @@ var _ = ginkgo.Describe("DRA Integration", func() {
 		const extendedResourceName = "example.com/gpu"
 
 		ginkgo.BeforeEach(func() {
-			features.SetFeatureGateDuringTest(ginkgo.GinkgoTB(), features.KueueDRAIntegrationExtendedResource, true)
 			fwk.StartManagerForSpec(ctx, cfg, managerSetup(nil))
 
 			ns = utiltesting.MakeNamespaceWithGenerateName("dra-ext-")
@@ -1487,9 +1486,6 @@ var _ = ginkgo.Describe("DRA Integration", func() {
 		)
 
 		ginkgo.BeforeEach(func() {
-			features.SetFeatureGateDuringTest(ginkgo.GinkgoTB(), features.KueueDRAIntegration, true)
-			features.SetFeatureGateDuringTest(ginkgo.GinkgoTB(), features.KueueDRAIntegrationExtendedResource, true)
-
 			deviceClass = testingdra.MakeDeviceClass("gpu.example.com").
 				ExtendedResourceName(extendedResourceName).
 				Obj()
@@ -1617,9 +1613,6 @@ var _ = ginkgo.Describe("DRA Integration", func() {
 		)
 
 		ginkgo.BeforeEach(func() {
-			features.SetFeatureGateDuringTest(ginkgo.GinkgoTB(), features.KueueDRAIntegration, true)
-			features.SetFeatureGateDuringTest(ginkgo.GinkgoTB(), features.KueueDRAIntegrationExtendedResource, true)
-
 			deviceClass = testingdra.MakeDeviceClass("gpu-both.example.com").
 				ExtendedResourceName(extendedResourceName).
 				Obj()
@@ -1697,7 +1690,6 @@ var _ = ginkgo.Describe("DRA Integration", func() {
 		const extendedResourceName = "example.com/gpu"
 
 		ginkgo.BeforeEach(func() {
-			features.SetFeatureGateDuringTest(ginkgo.GinkgoTB(), features.KueueDRAIntegration, true)
 			features.SetFeatureGateDuringTest(ginkgo.GinkgoTB(), features.KueueDRAIntegrationExtendedResource, false)
 			fwk.StartManagerForSpec(ctx, cfg, managerSetup(nil))
 
@@ -1810,7 +1802,6 @@ var _ = ginkgo.Describe("DRA Integration", func() {
 
 		ginkgo.BeforeEach(func() {
 			features.SetFeatureGateDuringTest(ginkgo.GinkgoTB(), features.KueueDRAIntegration, false)
-			features.SetFeatureGateDuringTest(ginkgo.GinkgoTB(), features.KueueDRARejectWorkloadsWhenDRADisabled, true)
 			fwk.StartManagerForSpec(ctx, cfg, managerSetup(nil))
 
 			ns = utiltesting.MakeNamespaceWithGenerateName("dra-reject-")

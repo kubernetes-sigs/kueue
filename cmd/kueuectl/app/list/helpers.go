@@ -58,6 +58,11 @@ func addLabelSelectorFlagVar(cmd *cobra.Command, p *string) {
 		"Selector (label query) to filter on, supports '=', '==', and '!='.(e.g. -l key1=value1,key2=value2). Matching objects must satisfy all of the specified label constraints.")
 }
 
+func addCohortFilterFlagVar(cmd *cobra.Command, p *string) {
+	cmd.Flags().StringVar(p, "cohort", "",
+		"Filter by cohort name which is associated with the cluster queue.")
+}
+
 func addClusterQueueFilterFlagVar(cmd *cobra.Command, p *string) {
 	cmd.Flags().StringVarP(p, "clusterqueue", "c", "",
 		"Filter by cluster queue name which is associated with the resource.")
@@ -71,6 +76,7 @@ func addLocalQueueFilterFlagVar(cmd *cobra.Command, p *string) {
 func addActiveFilterFlagVar(cmd *cobra.Command, p *[]bool) {
 	cmd.Flags().BoolSliceVar(p, "active", make([]bool, 0),
 		"Filter by active status. Valid values: 'true' and 'false'.")
+	cobra.CheckErr(cmd.RegisterFlagCompletionFunc("active", cobra.FixedCompletions([]string{"true", "false"}, cobra.ShellCompDirectiveNoFileComp)))
 }
 
 func addForObjectFlagVar(cmd *cobra.Command, p *string) {
@@ -79,8 +85,9 @@ func addForObjectFlagVar(cmd *cobra.Command, p *string) {
 }
 
 // decodeResourceTypeName handles type/name resource formats and returns a resource tuple
-// (empty or not), whether it successfully found one, and an error
-// copied from https://github.com/kubernetes/kubernetes/blob/8565e375251450a291f0af3c6195c7a5bf890292/staging/src/k8s.io/kubectl/pkg/cmd/events/events.go#L380
+// (empty or not), whether it successfully found one, and an error.
+// Returns found=false when either the resource type or name is empty.
+// Adapted from https://github.com/kubernetes/kubernetes/blob/8565e375251450a291f0af3c6195c7a5bf890292/staging/src/k8s.io/kubectl/pkg/cmd/events/events.go#L380
 func decodeResourceTypeName(mapper meta.RESTMapper, s string) (gvk schema.GroupVersionKind, name string, found bool, err error) {
 	seg := strings.Split(s, "/")
 	if len(seg) != 2 {
@@ -89,7 +96,10 @@ func decodeResourceTypeName(mapper meta.RESTMapper, s string) (gvk schema.GroupV
 		}
 		return
 	}
-	resource, name := seg[0], seg[1]
+	if len(seg[0]) == 0 || len(seg[1]) == 0 {
+		return
+	}
+	resource := seg[0]
 
 	fullySpecifiedGVR, groupResource := schema.ParseResourceArg(strings.ToLower(resource))
 	gvr := schema.GroupVersionResource{}
@@ -107,6 +117,7 @@ func decodeResourceTypeName(mapper meta.RESTMapper, s string) (gvk schema.GroupV
 	if err != nil {
 		return
 	}
+	name = seg[1]
 	found = true
 
 	return

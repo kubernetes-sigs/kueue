@@ -245,7 +245,10 @@ the workload is considered ready.</p>
    <p>timeoutSeconds is how long Kueue waits for the CapacityBuffers to reach
 FitsExistingCapacity before setting the AdmissionCheck to Retry, which
 evicts the workload and releases its quota. The timeout is measured from
-the creation of the CapacityBuffers.</p>
+the quota reservation, so it also applies when the CapacityBuffers cannot
+be created. With Topology Aware Scheduling, it also limits the wait for the
+topology assignment after the check is Ready. That wait is measured from
+the time the check became Ready.</p>
 <p>If unset, Kueue waits indefinitely.</p>
 </td>
 </tr>

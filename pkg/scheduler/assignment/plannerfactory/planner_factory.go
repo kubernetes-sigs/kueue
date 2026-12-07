@@ -41,9 +41,19 @@ func NewPlanner(
 ) (planner assignment.Planner, err error) {
 	switch cq.AssignmentPlanner {
 	case kueue.KueueNative:
-		planner = native.NewPlanner(wl, snapshot, preemptor, assigner)
+		planner = native.NewPlanner(wl, snapshot, preemptor, assigner, snapshot.NativeNodeEvaluator)
+	case kueue.KubeSchedulerShallowIntegration:
+		planner = native.NewPlanner(wl, snapshot, preemptor, assigner, snapshot.SchedulerSimulator)
 	case kueue.KubeSchedulerDeepIntegration:
-		planner = was.NewPlanner(wl, snapshot, preemptor)
+		if snapshot.UsesDevices(wl.Obj) {
+			err = fmt.Errorf(
+				"workload using DRA devices cannot be admitted by ClusterQueue with %s=%s",
+				kueue.PreferredAssignmentPlannerAnnotation,
+				cq.AssignmentPlanner,
+			)
+		} else {
+			planner = was.NewPlanner(wl, snapshot, preemptor)
+		}
 	default:
 		err = fmt.Errorf("unknown assignment planner requested: %s", cq.AssignmentPlanner)
 	}

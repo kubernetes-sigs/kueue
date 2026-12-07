@@ -85,7 +85,7 @@ func (w *TrainJobWebhook) Default(ctx context.Context, obj *kftrainerapi.TrainJo
 	if err := w.integrationManager.ApplyDefaultWorkloadPriorityClass(ctx, w.client, trainJob.Object(), w.managedJobsNamespaceSelector); err != nil {
 		return err
 	}
-	if err := jobframework.ApplyDefaultForManagedBy(ctx, trainJob, w.queues, w.cache, w.client, w.managedJobsNamespaceSelector, log); err != nil {
+	if err := jobframework.ApplyDefaultForManagedBy(ctx, trainJob, w.cache, w.client, w.managedJobsNamespaceSelector, log); err != nil {
 		return err
 	}
 	if err := w.integrationManager.ApplyDefaultForSuspend(ctx, trainJob, w.client, w.manageJobsWithoutQueueName, w.managedJobsNamespaceSelector); err != nil {

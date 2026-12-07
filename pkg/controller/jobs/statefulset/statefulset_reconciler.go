@@ -21,6 +21,7 @@ import (
 	"fmt"
 	"time"
 
+	"github.com/go-logr/logr"
 	"golang.org/x/sync/errgroup"
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
@@ -38,6 +39,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 	"sigs.k8s.io/controller-runtime/pkg/event"
 	"sigs.k8s.io/controller-runtime/pkg/handler"
+	"sigs.k8s.io/controller-runtime/pkg/predicate"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
 	kueue "sigs.k8s.io/kueue/apis/kueue/v1beta2"
@@ -58,7 +60,6 @@ import (
 	utilstatefulset "sigs.k8s.io/kueue/pkg/util/statefulset"
 	"sigs.k8s.io/kueue/pkg/util/waitforpodsready"
 	"sigs.k8s.io/kueue/pkg/workload"
-	workloadfinish "sigs.k8s.io/kueue/pkg/workload/finish"
 )
 
 const (
@@ -304,7 +305,7 @@ func (r *Reconciler) reconcileWorkload(ctx context.Context, sts *appsv1.Stateful
 	// Initialize retry-idempotent flags early so that a partial failure in a
 	// previous reconcile (e.g. owner-ref update succeeded but status patch
 	// failed) does not leave the workload stuck.
-	isActiveUnfinished := !workloadfinish.IsFinished(wl) && workload.IsActive(wl)
+	isActiveUnfinished := !workload.IsFinished(wl) && workload.IsActive(wl)
 	shouldPutOnHold := replicas == 0 && isActiveUnfinished && !workload.IsOnHold(wl)
 	shouldClearOnHold := replicas > 0 && workload.IsOnHold(wl)
 
@@ -451,7 +452,7 @@ func (r *Reconciler) clearOnHold(ctx context.Context, wl *kueue.Workload) error 
 }
 
 func (r *Reconciler) putWorkloadOnHold(ctx context.Context, wl *kueue.Workload) error {
-	if wl == nil || workloadfinish.IsFinished(wl) || !workload.IsActive(wl) || workload.IsOnHold(wl) {
+	if wl == nil || workload.IsFinished(wl) || !workload.IsActive(wl) || workload.IsOnHold(wl) {
 		return nil
 	}
 
@@ -478,18 +479,8 @@ func (r *Reconciler) createPrebuiltWorkload(ctx context.Context, sts *appsv1.Sta
 		return err
 	}
 
-	if err := r.client.Create(ctx, createdWorkload); err != nil {
-		return client.IgnoreAlreadyExists(err)
-	}
-	r.record.Eventf(
-		sts, nil, corev1.EventTypeNormal, jobframework.ReasonCreatedWorkload,
-		"CreatedWorkload",
-		"Created Workload: %v", workload.Key(createdWorkload),
-	)
-
-	jobframework.RecordWorkloadCreationLatency(ctx, sts, sts.GroupVersionKind().Kind, createdWorkload, r.queues, r.customLabels, r.roleTracker)
-
-	return nil
+	_, err = workload.Create(ctx, r.client, r.record, sts, sts.GroupVersionKind().Kind, createdWorkload, jobframework.RecordLocalQueueMetrics(r.queues, createdWorkload), r.customLabels, r.roleTracker)
+	return err
 }
 
 func (r *Reconciler) constructWorkload(sts *appsv1.StatefulSet) (*kueue.Workload, error) {
@@ -542,18 +533,17 @@ func podSetTopologyRequest(sts *appsv1.StatefulSet) (*kueue.PodSetTopologyReques
 
 func (r *Reconciler) SetupWithManager(mgr ctrl.Manager) error {
 	mgr.GetLogger().WithName(r.logName).V(1).Info("Setting up StatefulSet reconciler")
-	return ctrl.NewControllerManagedBy(mgr).
-		Named("statefulset").
-		Watches(&appsv1.StatefulSet{}, &statefulSetEventHandler{r: r}).
+	b := ctrl.NewControllerManagedBy(mgr).
+		For(&appsv1.StatefulSet{}).
+		WithEventFilter(r).
 		Watches(&corev1.Pod{}, &podHandler{}).
 		Watches(&kueue.Workload{}, handler.EnqueueRequestForOwner(
 			mgr.GetScheme(), mgr.GetRESTMapper(), &appsv1.StatefulSet{},
 		)).
 		WithOptions(controller.Options{
-			MaxConcurrentReconciles: mgr.GetControllerOptions().GroupKindConcurrency[appsv1.SchemeGroupVersion.WithKind("StatefulSet").GroupKind().String()],
-			LogConstructor:          roletracker.NewLogConstructor(r.roleTracker, "statefulset-reconciler"),
-		}).
-		Complete(r)
+			LogConstructor: roletracker.NewLogConstructor(r.roleTracker, "statefulset-reconciler"),
+		})
+	return jobframework.WatchWorkloadPriorityClasses(b, mgr.GetClient(), gvk, nil).Complete(r)
 }
 
 func NewReconciler(_ context.Context, client client.Client, _ client.FieldIndexer, eventRecorder events.EventRecorder, opts ...jobframework.Option) (jobframework.JobReconcilerInterface, error) {
@@ -577,14 +567,36 @@ func NewReconciler(_ context.Context, client client.Client, _ client.FieldIndexe
 	}, nil
 }
 
-func (r *Reconciler) handle(ctx context.Context, obj client.Object) bool {
+func (r *Reconciler) logger() logr.Logger {
+	return roletracker.WithReplicaRole(ctrl.Log.WithName(r.logName), r.roleTracker)
+}
+
+var _ predicate.Predicate = (*Reconciler)(nil)
+
+func (r *Reconciler) Generic(event.GenericEvent) bool {
+	return false
+}
+
+func (r *Reconciler) Create(e event.CreateEvent) bool {
+	return r.handle(e.Object)
+}
+
+func (r *Reconciler) Update(e event.UpdateEvent) bool {
+	return r.handle(e.ObjectNew)
+}
+
+func (r *Reconciler) Delete(e event.DeleteEvent) bool {
+	return r.handle(e.Object)
+}
+
+func (r *Reconciler) handle(obj client.Object) bool {
 	sts, isSts := obj.(*appsv1.StatefulSet)
 	if !isSts {
 		return true
 	}
 
-	log := roletracker.WithReplicaRole(ctrl.LoggerFrom(ctx).WithName(r.logName), r.roleTracker).WithValues("statefulSet", klog.KObj(sts))
-	ctx = ctrl.LoggerInto(ctx, log)
+	log := r.logger().WithValues("statefulSet", klog.KObj(sts))
+	ctx := ctrl.LoggerInto(context.Background(), log)
 
 	if frameworkName, managed := managedByAnotherFramework(sts); managed {
 		log.V(3).Info("Skipping reconciliation because the object is managed by another framework", "framework", frameworkName)
@@ -636,33 +648,4 @@ func (h *podHandler) handle(obj client.Object, q workqueue.TypedRateLimitingInte
 			Name:      controllerRef.Name,
 		}, podBatchPeriod)
 	}
-}
-
-// statefulSetEventHandler checks management eligibility with the event context.
-type statefulSetEventHandler struct {
-	r       *Reconciler
-	enqueue handler.EnqueueRequestForObject
-}
-
-var _ handler.EventHandler = (*statefulSetEventHandler)(nil)
-
-func (h *statefulSetEventHandler) Create(ctx context.Context, e event.CreateEvent, q workqueue.TypedRateLimitingInterface[reconcile.Request]) {
-	if h.r.handle(ctx, e.Object) {
-		h.enqueue.Create(ctx, e, q)
-	}
-}
-
-func (h *statefulSetEventHandler) Update(ctx context.Context, e event.UpdateEvent, q workqueue.TypedRateLimitingInterface[reconcile.Request]) {
-	if h.r.handle(ctx, e.ObjectNew) {
-		h.enqueue.Update(ctx, e, q)
-	}
-}
-
-func (h *statefulSetEventHandler) Delete(ctx context.Context, e event.DeleteEvent, q workqueue.TypedRateLimitingInterface[reconcile.Request]) {
-	if h.r.handle(ctx, e.Object) {
-		h.enqueue.Delete(ctx, e, q)
-	}
-}
-
-func (h *statefulSetEventHandler) Generic(context.Context, event.GenericEvent, workqueue.TypedRateLimitingInterface[reconcile.Request]) {
 }

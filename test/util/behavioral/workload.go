@@ -44,8 +44,6 @@ import (
 	utiltesting "sigs.k8s.io/kueue/pkg/util/testing"
 	"sigs.k8s.io/kueue/pkg/workload"
 	"sigs.k8s.io/kueue/pkg/workload/concurrentadmission"
-	workloadevict "sigs.k8s.io/kueue/pkg/workload/evict"
-	workloadfinish "sigs.k8s.io/kueue/pkg/workload/finish"
 	workloadpatching "sigs.k8s.io/kueue/pkg/workload/patching"
 	"sigs.k8s.io/kueue/pkg/workloadslicing"
 )
@@ -97,7 +95,7 @@ func ExpectWorkloadsToHaveQuotaReservationByKey(ctx context.Context, k8sClient c
 }
 
 func FilterEvictedWorkloads(ctx context.Context, k8sClient client.Client, wls ...*kueue.Workload) []*kueue.Workload {
-	return filterWorkloads(ctx, k8sClient, workloadevict.IsEvicted, wls...)
+	return filterWorkloads(ctx, k8sClient, workload.IsEvicted, wls...)
 }
 
 func filterWorkloads(ctx context.Context, k8sClient client.Client, filter func(*kueue.Workload) bool, wls ...*kueue.Workload) []*kueue.Workload {
@@ -405,13 +403,27 @@ func ExpectWorkloadsToBeEvictedByKeys(ctx context.Context, k8sClient client.Clie
 		for i, wlKey := range wlKeys {
 			wl := &kueue.Workload{}
 			g.Expect(k8sClient.Get(ctx, wlKey, wl)).To(gomega.Succeed())
-			if workloadevict.IsEvicted(wl) {
+			if workload.IsEvicted(wl) {
 				evicted = append(evicted, wlKey)
 			}
 			wlObjects[i] = wl
 		}
 		g.Expect(evicted).Should(gomega.Equal(wlKeys))
 	}, Timeout, Interval).Should(gomega.Succeed(), AssertMsg("Unexpected workloads were marked for eviction", wlObjects...))
+}
+
+func ExpectWorkloadsNotEvictedConsistently(ctx context.Context, k8sClient client.Client, wls ...*kueue.Workload) {
+	ginkgo.GinkgoHelper()
+	wlObjects := make([]*kueue.Workload, len(wls))
+	gomega.Consistently(func(g gomega.Gomega) {
+		for i, wl := range wls {
+			got := &kueue.Workload{}
+			g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(wl), got)).To(gomega.Succeed())
+			wlObjects[i] = got
+			g.Expect(got.Status.Admission).NotTo(gomega.BeNil())
+			g.Expect(workload.IsEvicted(got)).To(gomega.BeFalse())
+		}
+	}, ConsistentDuration, ShortInterval).Should(gomega.Succeed(), AssertMsg("Workload was unexpectedly evicted or not admitted", wlObjects...))
 }
 
 func FinishEvictionForWorkloads(ctx context.Context, k8sClient client.Client, wls ...*kueue.Workload) {
@@ -493,7 +505,7 @@ func ExpectPreemptedCondition(
 	reason string,
 	status metav1.ConditionStatus,
 	preemptedWl, preempteeWl *kueue.Workload,
-	preemteeWorkloadUID, preempteeJobUID, preemptorPath, preempteePath string,
+	preempteeWorkloadUID, preempteeJobUID, preemptorPath, preempteePath string,
 ) {
 	ginkgo.GinkgoHelper()
 	conditionCmpOpts := cmpopts.IgnoreFields(metav1.Condition{}, "LastTransitionTime", "ObservedGeneration")
@@ -506,7 +518,7 @@ func ExpectPreemptedCondition(
 			Reason: reason,
 			Message: fmt.Sprintf(
 				"Preempted to accommodate a workload (UID: %s, JobUID: %s) due to %s; preemptor path: %s; preemptee path: %s",
-				preemteeWorkloadUID,
+				preempteeWorkloadUID,
 				preempteeJobUID,
 				preemption.HumanReadablePreemptionReasons[reason],
 				preemptorPath,
@@ -591,7 +603,7 @@ func ExpectNewWorkloadSliceWithTimeout(ctx context.Context, k8sClient client.Cli
 func FindNonFinishedWorkloads(workloads []kueue.Workload) []kueue.Workload {
 	var active []kueue.Workload
 	for i := range workloads {
-		if !workloadfinish.IsFinished(&workloads[i]) {
+		if !workload.IsFinished(&workloads[i]) {
 			active = append(active, workloads[i])
 		}
 	}
@@ -717,7 +729,7 @@ func ExpectWorkloadSliceAdmittedBeforeOldFinished(watcher watch.Interface, oldWo
 			wl, isWorkload := evt.Object.(*kueue.Workload)
 			gomega.Expect(isWorkload).Should(gomega.BeTrue())
 
-			if wl.Name == oldWorkloadName && workloadfinish.IsFinished(wl) {
+			if wl.Name == oldWorkloadName && workload.IsFinished(wl) {
 				oldSliceFinished = true
 			}
 			if wl.Name != oldWorkloadName && workload.IsAdmitted(wl) {

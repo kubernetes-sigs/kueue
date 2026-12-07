@@ -46,8 +46,8 @@ import (
 	testingjobspod "sigs.k8s.io/kueue/pkg/util/testingjobs/pod"
 	testingstatefulset "sigs.k8s.io/kueue/pkg/util/testingjobs/statefulset"
 	"sigs.k8s.io/kueue/pkg/workload"
-	workloadevict "sigs.k8s.io/kueue/pkg/workload/evict"
 	workloadpatching "sigs.k8s.io/kueue/pkg/workload/patching"
+	"sigs.k8s.io/kueue/test/integration/framework"
 	"sigs.k8s.io/kueue/test/util/behavioral"
 )
 
@@ -261,6 +261,24 @@ var _ = ginkgo.Describe("StatefulSet controller", ginkgo.Label("job:statefulset"
 			behavioral.MustHaveOwnerReference(g, wl2.OwnerReferences, createdSTS2, k8sClient.Scheme())
 			g.Expect(wl2.Spec.QueueName).To(gomega.Equal(kueue.LocalQueueName("lq")))
 		}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
+	})
+
+	ginkgo.It("Should create the Workload once the class is created, after the retries back off", framework.SlowSpec, ginkgo.Label("feature:jobswatchworkloadpriorityclasses"), func() {
+		sts := testingstatefulset.MakeStatefulSet("sts", ns.Name).Queue(lq.Name).Replicas(1).WorkloadPriorityClass("missing-wpc").Obj()
+		behavioral.MustCreate(ctx, k8sClient, sts)
+
+		ginkgo.By("waiting until the next retry is further away than the timeout", func() {
+			behavioral.ExpectNextRetryAfterTimeout(fwk.ObservedLogs, ns.Name, sts.Name, "missing-wpc")
+		})
+
+		ginkgo.By("checking the workload appears once the class is created", func() {
+			wpc := utiltestingapi.MakeWorkloadPriorityClass("missing-wpc").PriorityValue(1000).Obj()
+			behavioral.MustCreate(ctx, k8sClient, wpc)
+			ginkgo.DeferCleanup(func() {
+				behavioral.ExpectObjectToBeDeleted(ctx, k8sClient, wpc, true)
+			})
+			behavioral.ExpectWorkloadsWithWorkloadPriority(ctx, k8sClient, wpc.Name, wpc.Value, types.NamespacedName{Name: statefulset.GetWorkloadName(sts.UID, sts.Name), Namespace: ns.Name})
+		})
 	})
 
 	// TODO(#17936): Remove this test when DisableStatefulSetWorkloadNameFallback is GAed and legacy fallback is removed.
@@ -975,8 +993,6 @@ var _ = ginkgo.Describe("StatefulSet controller", ginkgo.Label("job:statefulset"
 	})
 
 	ginkgo.It("Should complete eviction for an empty PodGroup with a live StatefulSet owner", func() {
-		features.SetFeatureGateDuringTest(ginkgo.GinkgoTB(), features.FinishOrphanedWorkloads, true)
-
 		ginkgo.By("Creating a StatefulSet whose Workload has no member Pods")
 		sts := testingstatefulset.MakeStatefulSet("test-sts", ns.Name).
 			Queue("lq").
@@ -1007,7 +1023,7 @@ var _ = ginkgo.Describe("StatefulSet controller", ginkgo.Label("job:statefulset"
 			g.Expect(k8sClient.Get(ctx, wlKey, wl)).Should(gomega.Succeed())
 			g.Expect(workloadpatching.PatchAdmissionStatus(ctx, k8sClient, wl, behavioral.RealClock, func(wl *kueue.Workload) (bool, error) {
 				workload.UpdateRequeueState(wl, 60, 60, behavioral.RealClock)
-				return workloadevict.SetEvictedCondition(
+				return workload.SetEvictedCondition(
 					wl,
 					behavioral.RealClock.Now(),
 					kueue.WorkloadEvictedByPodsReadyTimeout,

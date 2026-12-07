@@ -30,12 +30,10 @@ import (
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
-	"k8s.io/client-go/util/workqueue"
 	testingclock "k8s.io/utils/clock/testing"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 	"sigs.k8s.io/controller-runtime/pkg/event"
-	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
 	configapi "sigs.k8s.io/kueue/apis/config/v1beta2"
 	kueue "sigs.k8s.io/kueue/apis/kueue/v1beta2"
@@ -963,7 +961,7 @@ func TestClusterQueueDeleteCohortSubtreeMetrics(t *testing.T) {
 			}
 			var deleted *kueue.ClusterQueue
 			for _, cq := range tc.clusterQueues {
-				r.handleCreate(ctx, event.TypedCreateEvent[*kueue.ClusterQueue]{Object: cq})
+				r.Create(event.TypedCreateEvent[*kueue.ClusterQueue]{Object: cq})
 				if cq.Name == tc.deleteClusterQueue {
 					deleted = cq
 				}
@@ -974,7 +972,7 @@ func TestClusterQueueDeleteCohortSubtreeMetrics(t *testing.T) {
 				cqCache.RecordCohortMetrics(log, cq.Spec.CohortName)
 			}
 
-			r.handleDelete(ctx, event.TypedDeleteEvent[*kueue.ClusterQueue]{Object: deleted})
+			r.Delete(event.TypedDeleteEvent[*kueue.ClusterQueue]{Object: deleted})
 
 			gotQuota := make(map[string]float64)
 			for _, dp := range testingmetrics.CollectFilteredGaugeVec(metrics.CohortSubtreeQuota, map[string]string{"flavor": "default"}) {
@@ -1056,7 +1054,7 @@ func TestClusterQueueCustomLabelUpdateMetricRefresh(t *testing.T) {
 			)
 			r := NewClusterQueueReconciler(cl, qManager, cqCache, WithClusterQueueCustomLabels(cLabels))
 
-			r.handleCreate(ctx, event.TypedCreateEvent[*kueue.ClusterQueue]{Object: cq})
+			r.Create(event.TypedCreateEvent[*kueue.ClusterQueue]{Object: cq})
 			lq := utiltestingapi.MakeLocalQueue("lq", "default").ClusterQueue(cq.Name).Obj()
 			if err := qManager.AddLocalQueue(ctx, lq); err != nil {
 				t.Fatalf("Adding localQueue to manager: %v", err)
@@ -1087,11 +1085,11 @@ func TestClusterQueueCustomLabelUpdateMetricRefresh(t *testing.T) {
 				if _, err := r.Reconcile(ctx, req); err != nil {
 					t.Fatalf("Reconcile error: %v", err)
 				}
-				if !r.handleUpdate(ctx, updateEvt) {
+				if !r.Update(updateEvt) {
 					t.Fatal("Update returned false")
 				}
 			} else {
-				if !r.handleUpdate(ctx, updateEvt) {
+				if !r.Update(updateEvt) {
 					t.Fatal("Update returned false")
 				}
 				if _, err := r.Reconcile(ctx, req); err != nil {
@@ -1154,59 +1152,69 @@ func TestClusterQueueUpdateAssignmentPlannerRequeue(t *testing.T) {
 		lqName = kueue.LocalQueueName("lq")
 	)
 
-	makeCQ := func(annotations map[string]string) *kueue.ClusterQueue {
+	makeCQ := func(val string) *kueue.ClusterQueue {
 		cq := utiltestingapi.MakeClusterQueue(string(cqName)).Obj()
-		cq.Annotations = annotations
+		if val != "" {
+			cq.Annotations = map[string]string{
+				kueue.PreferredAssignmentPlannerAnnotation: val,
+			}
+		}
 		return cq
 	}
 
 	testCases := map[string]struct {
 		deepIntegration bool
-		oldAnnotations  map[string]string
-		newAnnotations  map[string]string
+		oldValue        string
+		newValue        string
 		wantRequeued    bool
 	}{
-		"deep integration enabled: adding annotation requeues inadmissible workload": {
+		"deepIntegration enabled: reschedule when adding annotation value": {
 			deepIntegration: true,
-			newAnnotations: map[string]string{
-				kueue.PreferredAssignmentPlannerAnnotation: string(kueue.KubeSchedulerDeepIntegration),
-			},
-			wantRequeued: true,
+			oldValue:        "",
+			newValue:        string(kueue.KubeSchedulerShallowIntegration),
+			wantRequeued:    true,
 		},
-		"deep integration enabled: switching annotation requeues inadmissible workload": {
+		"deepIntegration enabled: reschedule when removing annotation value": {
 			deepIntegration: true,
-			oldAnnotations: map[string]string{
-				kueue.PreferredAssignmentPlannerAnnotation: string(kueue.KubeSchedulerDeepIntegration),
-			},
-			newAnnotations: map[string]string{
-				kueue.PreferredAssignmentPlannerAnnotation: string(kueue.KueueNative),
-			},
-			wantRequeued: true,
+			oldValue:        string(kueue.KubeSchedulerShallowIntegration),
+			newValue:        "",
+			wantRequeued:    true,
 		},
-		"deep integration enabled: removing annotation requeues inadmissible workload": {
+		"deepIntegration enabled: reschedule when changing annotation value": {
 			deepIntegration: true,
-			oldAnnotations: map[string]string{
-				kueue.PreferredAssignmentPlannerAnnotation: string(kueue.KubeSchedulerDeepIntegration),
-			},
-			wantRequeued: true,
+			oldValue:        string(kueue.KubeSchedulerShallowIntegration),
+			newValue:        string(kueue.KubeSchedulerDeepIntegration),
+			wantRequeued:    true,
 		},
-		"deep integration enabled: unchanged annotation does not requeue inadmissible workload": {
+		"deepIntegration enabled: don't reschedule when annotation value stays the same": {
 			deepIntegration: true,
-			oldAnnotations: map[string]string{
-				kueue.PreferredAssignmentPlannerAnnotation: string(kueue.KubeSchedulerDeepIntegration),
-			},
-			newAnnotations: map[string]string{
-				kueue.PreferredAssignmentPlannerAnnotation: string(kueue.KubeSchedulerDeepIntegration),
-				"unrelated-annotation":                     "value",
-			},
-			wantRequeued: false,
+			oldValue:        string(kueue.KubeSchedulerShallowIntegration),
+			newValue:        string(kueue.KubeSchedulerShallowIntegration),
+			wantRequeued:    false,
 		},
-		"deep integration disabled: changing annotation does not requeue inadmissible workload": {
+		"deepIntegration disabled: don't reschedule when adding annotation value": {
 			deepIntegration: false,
-			newAnnotations: map[string]string{
-				kueue.PreferredAssignmentPlannerAnnotation: string(kueue.KubeSchedulerDeepIntegration),
-			},
-			wantRequeued: false,
+			oldValue:        "",
+			newValue:        string(kueue.KubeSchedulerShallowIntegration),
+			wantRequeued:    false,
+		},
+		"deepIntegration disabled: don't reschedule when removing annotation value": {
+			deepIntegration: false,
+			oldValue:        string(kueue.KubeSchedulerShallowIntegration),
+			newValue:        "",
+			wantRequeued:    false,
+		},
+		"deepIntegration disabled: don't reschedule when changing annotation value": {
+			deepIntegration: false,
+			oldValue:        string(kueue.KubeSchedulerShallowIntegration),
+			newValue:        string(kueue.KubeSchedulerDeepIntegration),
+			wantRequeued:    false,
+		},
+		"deepIntegration disabled: don't reschedule when annotation value stays the same": {
+			deepIntegration: false,
+			oldValue:        string(kueue.KubeSchedulerShallowIntegration),
+			newValue:        string(kueue.KubeSchedulerShallowIntegration),
+			wantRequeued:    false,
 		},
 	}
 
@@ -1215,8 +1223,8 @@ func TestClusterQueueUpdateAssignmentPlannerRequeue(t *testing.T) {
 			features.SetFeatureGateDuringTest(t, features.SchedulerLibraryDeepIntegration, tc.deepIntegration)
 			ctx, log := utiltesting.ContextWithLog(t)
 
-			oldCQ := makeCQ(tc.oldAnnotations)
-			newCQ := makeCQ(tc.newAnnotations)
+			oldCQ := makeCQ(tc.oldValue)
+			newCQ := makeCQ(tc.newValue)
 			wl := utiltestingapi.MakeWorkload("wl", "default").Queue(lqName).Obj()
 			wlKey := workload.Key(wl)
 
@@ -1230,10 +1238,7 @@ func TestClusterQueueUpdateAssignmentPlannerRequeue(t *testing.T) {
 			)
 			r := NewClusterQueueReconciler(cl, qManager, cqCache)
 
-			eventQueue := workqueue.NewTypedRateLimitingQueue(workqueue.DefaultTypedControllerRateLimiter[reconcile.Request]())
-			defer eventQueue.ShutDown()
-			h := clusterQueueEventHandler{r: r}
-			h.Create(ctx, event.TypedCreateEvent[*kueue.ClusterQueue]{Object: oldCQ}, eventQueue)
+			r.Create(event.TypedCreateEvent[*kueue.ClusterQueue]{Object: oldCQ})
 			// Drain any requeue notifications generated during initial setup.
 			requeuer.ProcessRequeues(ctx)
 			lq := utiltestingapi.MakeLocalQueue(string(lqName), "default").ClusterQueue(string(cqName)).Obj()
@@ -1258,7 +1263,7 @@ func TestClusterQueueUpdateAssignmentPlannerRequeue(t *testing.T) {
 				t.Fatalf("Precondition: expected workload in inadmissible queue (-want,+got):\n%s", diff)
 			}
 
-			h.Update(ctx, event.TypedUpdateEvent[*kueue.ClusterQueue]{ObjectOld: oldCQ, ObjectNew: newCQ}, eventQueue)
+			r.Update(event.TypedUpdateEvent[*kueue.ClusterQueue]{ObjectOld: oldCQ, ObjectNew: newCQ})
 			requeuer.ProcessRequeues(ctx)
 
 			var wantActive, wantInadmissible map[kueue.ClusterQueueReference][]workload.Reference

@@ -34,7 +34,6 @@ import (
 	"sigs.k8s.io/kueue/pkg/features"
 	utiltestingapi "sigs.k8s.io/kueue/pkg/util/testing/v1beta2"
 	"sigs.k8s.io/kueue/pkg/workload"
-	workloadevict "sigs.k8s.io/kueue/pkg/workload/evict"
 	workloadpatching "sigs.k8s.io/kueue/pkg/workload/patching"
 	"sigs.k8s.io/kueue/test/integration/framework"
 	"sigs.k8s.io/kueue/test/util/behavioral"
@@ -151,7 +150,7 @@ var _ = ginkgo.Describe("SchedulerWithWaitForPodsReady", func() {
 			ginkgo.By("verifying the blocking workload stays not-ready and is not evicted while the large timeout applies")
 			gomega.Consistently(func(g gomega.Gomega) {
 				g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(blockingWl), blockingWl)).Should(gomega.Succeed())
-				g.Expect(workloadevict.IsEvicted(blockingWl)).Should(gomega.BeFalse())
+				g.Expect(workload.IsEvicted(blockingWl)).Should(gomega.BeFalse())
 				g.Expect(apimeta.IsStatusConditionTrue(blockingWl.Status.Conditions, kueue.WorkloadPodsReady)).Should(gomega.BeFalse())
 			}, behavioral.LongConsistentDuration, behavioral.Interval).Should(gomega.Succeed())
 
