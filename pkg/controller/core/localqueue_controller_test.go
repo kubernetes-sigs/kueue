@@ -111,7 +111,7 @@ func TestLocalQueueReconcile(t *testing.T) {
 					Weight: new(resource.MustParse("1")),
 				}).
 				Obj(),
-			initialConsumedResources: queueafs.UsageLedgerEntry{
+			initialLedgerEntry: queueafs.UsageLedgerEntry{
 				Usage: queueafs.UsageFromResourceList(corev1.ResourceList{
 					corev1.ResourceCPU: resource.MustParse("8"),
 				}),
@@ -151,7 +151,7 @@ func TestLocalQueueReconcile(t *testing.T) {
 						},
 					}).
 				Obj(),
-			wantConsumedResources: &queueafs.UsageLedgerEntry{
+			wantLedgerEntry: &queueafs.UsageLedgerEntry{
 				Usage: queueafs.UsageFromResourceList(corev1.ResourceList{
 					corev1.ResourceCPU: resource.MustParse("6"),
 				}),
@@ -172,7 +172,7 @@ func TestLocalQueueReconcile(t *testing.T) {
 				StopPolicy(kueue.Hold).
 				Generation(1).
 				Obj(),
-			initialConsumedResources: queueafs.UsageLedgerEntry{
+			initialLedgerEntry: queueafs.UsageLedgerEntry{
 				Usage: queueafs.UsageFromResourceList(corev1.ResourceList{
 					corev1.ResourceCPU: resource.MustParse("8"),
 				}),
@@ -194,7 +194,7 @@ func TestLocalQueueReconcile(t *testing.T) {
 					1,
 				).
 				Obj(),
-			wantConsumedResources: &queueafs.UsageLedgerEntry{
+			wantLedgerEntry: &queueafs.UsageLedgerEntry{
 				Usage: queueafs.UsageFromResourceList(corev1.ResourceList{
 					corev1.ResourceCPU: resource.MustParse("8"),
 				}),
@@ -216,7 +216,7 @@ func TestLocalQueueReconcile(t *testing.T) {
 				StopPolicy(kueue.Hold).
 				Generation(1).
 				Obj(),
-			initialConsumedResources: queueafs.UsageLedgerEntry{
+			initialLedgerEntry: queueafs.UsageLedgerEntry{
 				Usage: queueafs.UsageFromResourceList(corev1.ResourceList{
 					corev1.ResourceCPU: resource.MustParse("8"),
 				}),
@@ -235,7 +235,7 @@ func TestLocalQueueReconcile(t *testing.T) {
 					1,
 				).
 				Obj(),
-			wantConsumedResources: &queueafs.UsageLedgerEntry{
+			wantLedgerEntry: &queueafs.UsageLedgerEntry{
 				Usage: queueafs.UsageFromResourceList(corev1.ResourceList{
 					corev1.ResourceCPU: resource.MustParse("8"),
 				}),
