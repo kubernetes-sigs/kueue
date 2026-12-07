@@ -1752,10 +1752,7 @@ func TestFindTopologyAssignments(t *testing.T) {
 		"a leader counts a DRA-backed extended resource on a node advertising it": {
 			// Each node publishes one device, so a node holds the leader or a worker but
 			// not both. Without counting it for the leader, x1 looks able to take both.
-			featureGates: map[featuregate.Feature]bool{
-				features.KueueDRADeviceFeasibility:  true,
-				features.TASLeaderPodSetFeasibility: true,
-			},
+			featureGates: map[featuregate.Feature]bool{features.KueueDRADeviceFeasibility: true},
 			nodes: []corev1.Node{
 				*testingnode.MakeNode("x1").
 					Label(corev1.LabelHostname, "x1").

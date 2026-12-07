@@ -372,10 +372,7 @@ func TestScheduleForTASSchedulerLibrary(t *testing.T) {
 				utiltesting.MakeEventRecord("default", "foo", "QuotaReserved", corev1.EventTypeNormal).Obj(),
 				utiltesting.MakeEventRecord("default", "foo", "Admitted", corev1.EventTypeNormal).Obj(),
 			},
-			featureGates: map[featuregate.Feature]bool{
-				features.SchedulerLibraryIntegration: true,
-				features.TASLeaderPodSetFeasibility:  true,
-			},
+			featureGates: map[featuregate.Feature]bool{features.SchedulerLibraryIntegration: true},
 		},
 		"SchedulerLibraryIntegration enabled: admission check PodSetUpdates nodeSelector reaches the simulated pod": {
 			nodes: []corev1.Node{
