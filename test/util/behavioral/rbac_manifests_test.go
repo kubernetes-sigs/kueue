@@ -86,7 +86,7 @@ func loadRBACResourcesFromKustomization(dir string) (*rbacResources, error) {
 		for {
 			var raw map[string]any
 			if err := decoder.Decode(&raw); err != nil {
-				if err == io.EOF {
+				if errors.Is(err, io.EOF) {
 					break
 				}
 				return nil, fmt.Errorf("decoding yaml doc in %s: %w", path, err)

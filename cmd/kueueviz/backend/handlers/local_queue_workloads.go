@@ -41,7 +41,7 @@ func (h *Handlers) fetchLocalQueueWorkloads(ctx context.Context, namespace, queu
 	wql := &kueueapi.WorkloadList{}
 	err := h.client.List(ctx, wql, ctrlclient.InNamespace(namespace))
 	if err != nil {
-		return nil, fmt.Errorf("error fetching workloads for local queue %s: %v", queueName, err)
+		return nil, fmt.Errorf("error fetching workloads for local queue %s: %w", queueName, err)
 	}
 
 	workloads := make([]any, 0)
