@@ -196,7 +196,7 @@ func (r *LocalQueueReconciler) Reconcile(ctx context.Context, req ctrl.Request) 
 		}
 		if afs.Enabled(r.admissionFSConfig) {
 			// Admitted Workloads can keep running or finish while the queue is stopped.
-			return r.reconcileAfsUsage(ctx, &queueObj, false)
+			return r.reconcileAfsUsage(ctx, &queueObj)
 		}
 		return ctrl.Result{}, nil
 	}
@@ -221,24 +221,20 @@ func (r *LocalQueueReconciler) Reconcile(ctx context.Context, req ctrl.Request) 
 	}
 
 	if afs.Enabled(r.admissionFSConfig) {
-		return r.reconcileAfsUsage(ctx, &queueObj, true)
+		return r.reconcileAfsUsage(ctx, &queueObj)
 	}
 	return ctrl.Result{}, nil
 }
 
 // reconcileAfsUsage samples AFS consumed usage and returns when to requeue.
-// Pending entry penalties can bypass the interval when penaltySkipsInterval
-// is true; stopped LocalQueues disable that bypass because they admit nothing.
-func (r *LocalQueueReconciler) reconcileAfsUsage(ctx context.Context, lq *kueue.LocalQueue, penaltySkipsInterval bool) (ctrl.Result, error) {
-	lqKey := utilqueue.Key(lq)
+func (r *LocalQueueReconciler) reconcileAfsUsage(ctx context.Context, lq *kueue.LocalQueue) (ctrl.Result, error) {
 	hadCache, entry := r.initializeAfsIfNeeded(lq)
 	sinceLastUpdate := r.clock.Now().Sub(entry.LastUpdate)
 	// Enforce the sampling interval when the cache already existed
 	// before this reconcile. Without this, self-triggered status
 	// updates cause sub-millisecond reconciles where the decay math
 	// truncates CPU consumed resources to zero.
-	if interval := r.admissionFSConfig.UsageSamplingInterval.Duration; hadCache && sinceLastUpdate < interval &&
-		(!penaltySkipsInterval || !r.queues.AfsUsageLedger.HasPendingPenalty(lqKey)) {
+	if interval := r.admissionFSConfig.UsageSamplingInterval.Duration; hadCache && sinceLastUpdate < interval {
 		return ctrl.Result{RequeueAfter: interval - sinceLastUpdate}, nil
 	}
 	if err := r.reconcileConsumedUsage(ctx, lq); err != nil {
