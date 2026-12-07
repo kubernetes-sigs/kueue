@@ -185,6 +185,9 @@ func (l *PreemptionLimiter) logSkipped(
 	aggregationKey policy.PreemptionLimitAggregationKey,
 ) {
 	log := l.log.V(5)
+	if !log.Enabled() {
+		return
+	}
 	if blockingLimit.RetryAt != nil {
 		log = log.WithValues("nextTimeSlot", *blockingLimit.RetryAt)
 	}
