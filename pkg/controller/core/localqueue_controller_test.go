@@ -1919,3 +1919,57 @@ func TestLocalQueueDeleteWithConcurrentFinish(t *testing.T) {
 		})
 	}
 }
+
+// A held default LocalQueue still exists: the job webhooks must keep defaulting
+// queue-name to it, so new jobs wait for the queue to resume instead of running
+// outside Kueue.
+func TestLocalQueueHeldDefaultQueueExists(t *testing.T) {
+	cases := map[string]struct {
+		createPolicy kueue.StopPolicy
+		updatePolicy *kueue.StopPolicy
+	}{
+		"created active":                    {createPolicy: kueue.None},
+		"created with Hold":                 {createPolicy: kueue.Hold},
+		"created with HoldAndDrain":         {createPolicy: kueue.HoldAndDrain},
+		"updated from None to Hold":         {createPolicy: kueue.None, updatePolicy: new(kueue.Hold)},
+		"updated from None to HoldAndDrain": {createPolicy: kueue.None, updatePolicy: new(kueue.HoldAndDrain)},
+		"updated from Hold to None":         {createPolicy: kueue.Hold, updatePolicy: new(kueue.None)},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			ctx, _ := utiltesting.ContextWithLog(t)
+			cq := utiltestingapi.MakeClusterQueue("cq").Obj()
+			lq := utiltestingapi.MakeLocalQueue("default", "ns").
+				ClusterQueue("cq").
+				StopPolicy(tc.createPolicy).
+				Obj()
+
+			cl := utiltesting.NewClientBuilder().WithObjects(cq, lq).WithStatusSubresource(cq, lq).Build()
+			cqCache := schdcache.New(cl)
+			if err := cqCache.AddClusterQueue(ctx, cq); err != nil {
+				t.Fatalf("Adding ClusterQueue to cache: %v", err)
+			}
+			qManager := qcache.NewManagerForUnitTests(cl, cqCache)
+			if err := qManager.AddClusterQueue(ctx, cq); err != nil {
+				t.Fatalf("Adding ClusterQueue to manager: %v", err)
+			}
+			r := NewLocalQueueReconciler(cl, qManager, cqCache)
+
+			r.Create(event.TypedCreateEvent[*kueue.LocalQueue]{Object: lq})
+			if tc.updatePolicy != nil {
+				updated := lq.DeepCopy()
+				updated.Spec.StopPolicy = tc.updatePolicy
+				r.Update(event.TypedUpdateEvent[*kueue.LocalQueue]{ObjectOld: lq, ObjectNew: updated})
+			}
+
+			if !qManager.DefaultLocalQueueExist("ns") {
+				t.Errorf("DefaultLocalQueueExist(%q) = false, want true", "ns")
+			}
+
+			r.Delete(event.TypedDeleteEvent[*kueue.LocalQueue]{Object: lq})
+			if qManager.DefaultLocalQueueExist("ns") {
+				t.Errorf("DefaultLocalQueueExist(%q) after delete = true, want false", "ns")
+			}
+		})
+	}
+}

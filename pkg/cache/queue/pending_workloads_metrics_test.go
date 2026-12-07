@@ -29,6 +29,7 @@ import (
 	"sigs.k8s.io/kueue/pkg/features"
 	"sigs.k8s.io/kueue/pkg/metrics"
 	preemptexpectations "sigs.k8s.io/kueue/pkg/scheduler/preemption/expectations"
+	"sigs.k8s.io/kueue/pkg/util/queue"
 	"sigs.k8s.io/kueue/pkg/util/roletracker"
 	utiltesting "sigs.k8s.io/kueue/pkg/util/testing"
 	testingmetrics "sigs.k8s.io/kueue/pkg/util/testing/metrics"
@@ -42,6 +43,10 @@ type pendingWorkloadsStatusChecker struct {
 
 func (c *pendingWorkloadsStatusChecker) ClusterQueueActive(kueue.ClusterQueueReference) bool {
 	return c.active
+}
+
+func (c *pendingWorkloadsStatusChecker) ClusterQueueForLocalQueue(queue.LocalQueueReference) (kueue.ClusterQueueReference, bool) {
+	return "", false
 }
 
 func TestPendingWorkloadsMetricsWithCustomLabels(t *testing.T) {
