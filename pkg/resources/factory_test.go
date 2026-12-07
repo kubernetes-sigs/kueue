@@ -129,7 +129,7 @@ func TestPodRequests(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			got := PodRequests(&tc.podSpec)
 			if diff := cmp.Diff(tc.want, got, cmp.Comparer(func(a, b resource.Quantity) bool {
-				return a.Cmp(b) == 0
+				return a.Equal(b)
 			})); diff != "" {
 				t.Errorf("PodRequests() mismatch (-want +got):\n%s", diff)
 			}
