@@ -30,6 +30,7 @@ import (
 	"github.com/go-logr/logr"
 	"github.com/google/go-cmp/cmp"
 	"github.com/google/go-cmp/cmp/cmpopts"
+	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
 	resourcev1 "k8s.io/api/resource/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -679,7 +680,74 @@ func TestScheduleForTAS(t *testing.T) {
 			).
 			Obj(),
 	}
+	// Replacement moved the original reservation to x2. The old Pod still
+	// belongs to that Workload but remains bound to the recovered x1.
+	recoveredNode := testingnode.MakeNode("x1").
+		Label("tas-node", "true").
+		Label(corev1.LabelHostname, "x1").
+		StatusAllocatable(corev1.ResourceList{
+			corev1.ResourceCPU: resource.MustParse("1"), corev1.ResourcePods: resource.MustParse("10"),
+		}).Ready()
+	replacementNodes := []corev1.Node{
+		*recoveredNode.Obj(), *recoveredNode.Clone().Name("x2").Label(corev1.LabelHostname, "x2").Obj(),
+	}
+	jobGVK := batchv1.SchemeGroupVersion.WithKind("Job")
+	replacedPod := testingpod.MakePod("old-pod", "default").UID("old-pod-uid").
+		NodeName("x1").NodeSelector(corev1.LabelHostname, "x1").Request(corev1.ResourceCPU, "1").
+		Annotation(kueue.WorkloadAnnotation, "original").
+		Annotation(kueue.PodSetRequiredTopologyAnnotation, corev1.LabelHostname).
+		Label(constants.PodSetLabel, "one").OwnerReferenceWithUID("job", jobGVK, "job-uid").
+		StatusPhase(corev1.PodRunning).Finalizer("kueue.x-k8s.io/test").DeletionTimestamp(now)
+	replacedWorkloads := []kueue.Workload{
+		*utiltestingapi.MakeWorkload("original", "default").Queue("tas-main").
+			ControllerReference(jobGVK, "job", "job-uid").
+			PodSets(*utiltestingapi.MakePodSet("one", 1).RequiredTopologyRequest(corev1.LabelHostname).
+				Request(corev1.ResourceCPU, "1").Obj()).
+			ReserveQuotaAt(utiltestingapi.MakeAdmission("tas-main").PodSets(
+				utiltestingapi.MakePodSetAssignment("one").Assignment(corev1.ResourceCPU, "tas-default", "1").Count(1).
+					TopologyAssignment(utiltestingapi.MakeTopologyAssignment([]string{corev1.LabelHostname}).
+						Domain(utiltestingapi.MakeTopologyDomainAssignment([]string{"x2"}, 1).Obj()).Obj()).Obj(),
+			).Obj(), now).AdmittedAt(true, now).Obj(),
+		*utiltestingapi.MakeWorkload("incoming", "default").Queue("tas-main").
+			PodSets(*utiltestingapi.MakePodSet("one", 1).RequiredTopologyRequest(corev1.LabelHostname).
+				NodeSelector(map[string]string{corev1.LabelHostname: "x1"}).Request(corev1.ResourceCPU, "1").Obj()).Obj(),
+	}
 	cases := map[string]tasScheduleForTASCase{
+		"workload waits when a recovered node still holds a terminating pod left by failed-node replacement": {
+			nodes:           replacementNodes,
+			tasPods:         []corev1.Pod{*replacedPod.Obj()},
+			topologies:      []kueue.Topology{defaultSingleLevelTopology},
+			resourceFlavors: []kueue.ResourceFlavor{defaultTASFlavor},
+			clusterQueues:   []kueue.ClusterQueue{defaultClusterQueue},
+			workloads:       replacedWorkloads,
+			featureGates:    map[featuregate.Feature]bool{features.TASResidualPodAccounting: true},
+			wantLeft:        map[kueue.ClusterQueueReference][]workload.Reference{"tas-main": {"default/incoming"}},
+			wantEvents: []utiltesting.EventRecord{
+				utiltesting.MakeEventRecord("default", "incoming", kueue.WorkloadQuotaReservedReasonWaitingForPreemptedWorkloads, corev1.EventTypeWarning).
+					Message("Workload will fit after bound Pods from released TAS reservations terminate or are deleted").Obj(),
+			},
+		},
+		"workload is admitted on a recovered node once the pod left by failed-node replacement is terminal": {
+			nodes:           replacementNodes,
+			tasPods:         []corev1.Pod{*replacedPod.Clone().StatusPhase(corev1.PodFailed).Obj()},
+			topologies:      []kueue.Topology{defaultSingleLevelTopology},
+			resourceFlavors: []kueue.ResourceFlavor{defaultTASFlavor},
+			clusterQueues:   []kueue.ClusterQueue{defaultClusterQueue},
+			workloads:       replacedWorkloads,
+			featureGates:    map[featuregate.Feature]bool{features.TASResidualPodAccounting: true},
+			wantNewAssignments: map[workload.Reference]kueue.Admission{
+				"default/incoming": *utiltestingapi.MakeAdmission("tas-main").PodSets(
+					utiltestingapi.MakePodSetAssignment("one").Assignment(corev1.ResourceCPU, "tas-default", "1000m").
+						TopologyAssignment(utiltestingapi.MakeTopologyAssignment([]string{corev1.LabelHostname}).
+							Domain(utiltestingapi.MakeTopologyDomainAssignment([]string{"x1"}, 1).Obj()).Obj()).Obj(),
+				).Obj(),
+			},
+			eventCmpOpts: cmp.Options{eventIgnoreMessage},
+			wantEvents: []utiltesting.EventRecord{
+				utiltesting.MakeEventRecord("default", "incoming", "QuotaReserved", corev1.EventTypeNormal).Obj(),
+				utiltesting.MakeEventRecord("default", "incoming", "Admitted", corev1.EventTypeNormal).Obj(),
+			},
+		},
 		"initial scheduling; one-byte memory request fits on a 2Gi node with vectorized requests disabled": {
 			nodes: []corev1.Node{
 				*testingnode.MakeNode("x1").
