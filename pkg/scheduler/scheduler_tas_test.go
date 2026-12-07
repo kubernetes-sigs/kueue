@@ -8835,10 +8835,7 @@ func TestScheduleForTASPreemption(t *testing.T) {
 			},
 		},
 		"preempting workload recomputes both overlapping preemption targets and TAS topology assignment; both features enabled": {
-			featureGates: map[featuregate.Feature]bool{
-				features.RecomputeAssignmentUponPreemptionTargetsOverlap: true,
-				features.TASRecomputeAssignmentWithinSchedulingCycle:     true,
-			},
+			featureGates:    map[featuregate.Feature]bool{features.TASRecomputeAssignmentWithinSchedulingCycle: true},
 			nodes:           defaultTwoNodes,
 			topologies:      []kueue.Topology{defaultSingleLevelTopology},
 			resourceFlavors: []kueue.ResourceFlavor{defaultTASFlavor},
