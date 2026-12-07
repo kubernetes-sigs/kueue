@@ -1142,9 +1142,9 @@ var _ = ginkgo.Describe("Pod controller", ginkgo.Label("job:pod", "area:jobs"), 
 				}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
 
 				// Time passing alone does not enqueue the PodGroup; a Pod update triggers the check.
-				gomega.Eventually(func() bool {
-					return time.Now().After(createdPod.DeletionTimestamp.Time)
-				}, behavioral.MediumTimeout, behavioral.Interval).Should(gomega.BeTrue())
+				gomega.Eventually(func(g gomega.Gomega) {
+					g.Expect(time.Now()).To(gomega.BeTemporally(">", createdPod.DeletionTimestamp.Time))
+				}, behavioral.MediumTimeout, behavioral.Interval).Should(gomega.Succeed())
 				gomega.Eventually(func(g gomega.Gomega) {
 					g.Expect(k8sClient.Get(ctx, podKey, createdPod)).To(gomega.Succeed())
 					if createdPod.Annotations == nil {
