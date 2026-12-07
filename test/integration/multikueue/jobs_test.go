@@ -501,6 +501,7 @@ var _ = ginkgo.Describe("MultiKueue Job admission and cleanup", ginkgo.Label("ar
 				createdJob := &batchv1.Job{}
 				g.Expect(managerTestCluster.client.Get(managerTestCluster.ctx, jobKey, createdJob)).To(gomega.Succeed())
 				g.Expect(createdJob.Status.Active).To(gomega.BeZero())
+				g.Expect(createdJob.Status.Ready).To(gomega.HaveValue(gomega.BeZero()))
 				g.Expect(createdJob.Spec.Template.Spec.NodeSelector).NotTo(gomega.HaveKey("example.com/pool"))
 				managerWl := &kueue.Workload{}
 				g.Expect(managerTestCluster.client.Get(managerTestCluster.ctx, wlLookupKey, managerWl)).To(gomega.Succeed())

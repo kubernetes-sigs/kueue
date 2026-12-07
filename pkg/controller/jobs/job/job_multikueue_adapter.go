@@ -219,10 +219,10 @@ func mergeJobStatus(local, remote *batchv1.JobStatus) *batchv1.JobStatus {
 
 var _ jobframework.MultiKueueLocalStatusResetter = (*multiKueueAdapter)(nil)
 
-// ResetLocalStatus clears the Pod counts copied from the remote Job. No job
-// controller updates a Job managed by MultiKueue, so if the remote Job is
-// removed before its final status is copied back, nothing else sets
-// status.active to zero and the evicted Workload keeps its quota.
+// ResetLocalStatus clears the active and ready Pod counts copied from the
+// remote Job. No job controller updates a Job managed by MultiKueue, so if the
+// remote Job is removed before its final status is copied back, nothing else
+// sets status.active to zero and the evicted Workload keeps its quota.
 func (b *multiKueueAdapter) ResetLocalStatus(ctx context.Context, localClient client.Client, key types.NamespacedName) error {
 	localJob := batchv1.Job{}
 	if err := localClient.Get(ctx, key, &localJob); err != nil {
