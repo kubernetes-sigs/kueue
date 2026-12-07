@@ -1751,7 +1751,7 @@ func TestPlan_PreemptionStrategies(t *testing.T) {
 }
 
 func TestAssignedTopologyLevels(t *testing.T) {
-	snapshot := newTestSnapshot(context.Background(), t, testr.New(t), cpuQuota(testNoFitFlavor, "1"), cpuQuota(testFlavor, "20"))
+	snapshot := newTestSnapshot(t.Context(), t, testr.New(t), cpuQuota(testNoFitFlavor, "1"), cpuQuota(testFlavor, "20"))
 	assignment := &flavorassigner.Assignment{PodSets: []flavorassigner.PodSetAssignment{{
 		Name: kueue.DefaultPodSetName,
 		Flavors: flavorassigner.ResourceAssignment{
