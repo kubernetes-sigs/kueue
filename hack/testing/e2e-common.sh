@@ -1280,7 +1280,7 @@ function install_kubeflow_trainer {
         # So in case the jobset controller was already installed, we need to remove the resource from the kustomization file to avoid controller duplications
         # We do it always since is cheap and more readable than dealing with conditionals
         manifests_temp_dir=$(mktemp -d) && trap 'rm -rf "$manifests_temp_dir"' EXIT
-        cp -r "${KUBEFLOW_TRAINER_MANIFEST}"/* "$manifests_temp_dir/" && chmod -R 777 "$manifests_temp_dir"
+        cp -R "${KUBEFLOW_TRAINER_MANIFEST}"/* "$manifests_temp_dir/" && chmod -R 777 "$manifests_temp_dir"
         if [[ -n ${JOBSET_VERSION:-} ]]; then
             $YQ eval 'del(.resources[] | select(. == "../../third-party/jobset"))' -i "$manifests_temp_dir/overlays/manager/kustomization.yaml"
         fi
