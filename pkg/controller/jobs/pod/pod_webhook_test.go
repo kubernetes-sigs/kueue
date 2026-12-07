@@ -702,9 +702,6 @@ func TestDefault(t *testing.T) {
 				Obj(),
 		},
 		"default WorkloadPriorityClass is applied when feature gate is enabled and pod has no priority class label": {
-			featureGates: map[featuregate.Feature]bool{
-				features.WorkloadPriorityClassDefaulting: true,
-			},
 			initObjects: []client.Object{
 				defaultNamespace,
 				utiltestingapi.MakeWorkloadPriorityClass(constants.DefaultWorkloadPriorityClassName).PriorityValue(100).Obj(),
@@ -747,9 +744,6 @@ func TestDefault(t *testing.T) {
 				Obj(),
 		},
 		"default WorkloadPriorityClass is not applied when pod already has a priority class label": {
-			featureGates: map[featuregate.Feature]bool{
-				features.WorkloadPriorityClassDefaulting: true,
-			},
 			initObjects: []client.Object{
 				defaultNamespace,
 				utiltestingapi.MakeWorkloadPriorityClass(constants.DefaultWorkloadPriorityClassName).PriorityValue(100).Obj(),
@@ -771,9 +765,6 @@ func TestDefault(t *testing.T) {
 				Obj(),
 		},
 		"default WorkloadPriorityClass is not applied when default WorkloadPriorityClass does not exist": {
-			featureGates: map[featuregate.Feature]bool{
-				features.WorkloadPriorityClassDefaulting: true,
-			},
 			initObjects:       []client.Object{defaultNamespace},
 			podSelector:       &metav1.LabelSelector{},
 			namespaceSelector: defaultNamespaceSelector,
