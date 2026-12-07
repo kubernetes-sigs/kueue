@@ -1751,32 +1751,74 @@ func TestPlan_PreemptionStrategies(t *testing.T) {
 }
 
 func TestAssignedTopologyLevels(t *testing.T) {
-	snapshot := newTestSnapshot(t.Context(), t, testr.New(t), cpuQuota(testNoFitFlavor, "1"), cpuQuota(testFlavor, "20"))
-	assignment := &flavorassigner.Assignment{PodSets: []flavorassigner.PodSetAssignment{{
-		Name: kueue.DefaultPodSetName,
-		Flavors: flavorassigner.ResourceAssignment{
-			corev1.ResourceCPU: &flavorassigner.FlavorAssignment{Name: testFlavor},
-		},
-	}}}
-	got := assignedTopologyLevels(assignment, snapshot.ClusterQueue(testCQ))
-	if len(got) != 1 || len(got[kueue.DefaultPodSetName]) != 1 || !slices.Equal(got[kueue.DefaultPodSetName][0], []string{testBlockLabel, corev1.LabelHostname}) {
-		t.Fatalf("expected only the assigned flavor topology, got %v", got)
+	log := testr.New(t)
+	cache := schdcache.New(utiltesting.NewFakeClient())
+	cache.AddOrUpdateResourceFlavor(log, utiltestingapi.MakeResourceFlavor(testFlavor).TopologyName("main-topology").Obj())
+	cache.AddOrUpdateResourceFlavor(log, utiltestingapi.MakeResourceFlavor(testNoFitFlavor).TopologyName("other-topology").Obj())
+	cache.AddOrUpdateTopology(log, utiltestingapi.MakeTopology("main-topology").Levels(testBlockLabel, corev1.LabelHostname).Obj())
+	cache.AddOrUpdateTopology(log, utiltestingapi.MakeTopology("other-topology").Levels("cloud.com/rack", corev1.LabelHostname).Obj())
+	if err := cache.AddClusterQueue(t.Context(), utiltestingapi.MakeClusterQueue(testCQ).
+		ResourceGroup(cpuQuota(testNoFitFlavor, "1"), cpuQuota(testFlavor, "20")).Obj()); err != nil {
+		t.Fatalf("adding ClusterQueue: %v", err)
+	}
+	snapshot, err := cache.Snapshot(t.Context())
+	if err != nil {
+		t.Fatalf("building snapshot: %v", err)
 	}
 
-	assignment.PodSets[0].Flavors[corev1.ResourceMemory] = &flavorassigner.FlavorAssignment{Name: testNoFitFlavor}
-	got = assignedTopologyLevels(assignment, snapshot.ClusterQueue(testCQ))
-	if len(got) != 1 || len(got[kueue.DefaultPodSetName]) != 2 {
-		t.Fatalf("expected both assigned flavor topologies, got %v", got)
-	}
-
-	assignment.PodSets = append(assignment.PodSets, flavorassigner.PodSetAssignment{
-		Name: "other",
-		Flavors: flavorassigner.ResourceAssignment{
-			corev1.ResourceCPU: &flavorassigner.FlavorAssignment{Name: testNoFitFlavor},
+	mainLevels := []string{testBlockLabel, corev1.LabelHostname}
+	otherLevels := []string{"cloud.com/rack", corev1.LabelHostname}
+	cases := map[string]struct {
+		assignment *flavorassigner.Assignment
+		want       map[kueue.PodSetReference][][]string
+	}{
+		"only the assigned flavor": {
+			assignment: &flavorassigner.Assignment{PodSets: []flavorassigner.PodSetAssignment{{
+				Name: kueue.DefaultPodSetName,
+				Flavors: flavorassigner.ResourceAssignment{
+					corev1.ResourceCPU: &flavorassigner.FlavorAssignment{Name: testFlavor},
+				},
+			}}},
+			want: map[kueue.PodSetReference][][]string{kueue.DefaultPodSetName: {mainLevels}},
 		},
-	})
-	got = assignedTopologyLevels(assignment, snapshot.ClusterQueue(testCQ))
-	if len(got) != 2 || len(got[kueue.DefaultPodSetName]) != 2 || len(got["other"]) != 1 {
-		t.Fatalf("expected topology levels to be isolated by PodSet, got %v", got)
+		"all flavors assigned to the PodSet": {
+			assignment: &flavorassigner.Assignment{PodSets: []flavorassigner.PodSetAssignment{{
+				Name: kueue.DefaultPodSetName,
+				Flavors: flavorassigner.ResourceAssignment{
+					corev1.ResourceCPU:    &flavorassigner.FlavorAssignment{Name: testFlavor},
+					corev1.ResourceMemory: &flavorassigner.FlavorAssignment{Name: testNoFitFlavor},
+				},
+			}}},
+			want: map[kueue.PodSetReference][][]string{kueue.DefaultPodSetName: {otherLevels, mainLevels}},
+		},
+		"topology levels isolated between PodSets": {
+			assignment: &flavorassigner.Assignment{PodSets: []flavorassigner.PodSetAssignment{
+				{
+					Name: kueue.DefaultPodSetName,
+					Flavors: flavorassigner.ResourceAssignment{
+						corev1.ResourceCPU:    &flavorassigner.FlavorAssignment{Name: testFlavor},
+						corev1.ResourceMemory: &flavorassigner.FlavorAssignment{Name: testNoFitFlavor},
+					},
+				},
+				{
+					Name: "other",
+					Flavors: flavorassigner.ResourceAssignment{
+						corev1.ResourceCPU: &flavorassigner.FlavorAssignment{Name: testNoFitFlavor},
+					},
+				},
+			}},
+			want: map[kueue.PodSetReference][][]string{
+				kueue.DefaultPodSetName: {otherLevels, mainLevels},
+				"other":                 {otherLevels},
+			},
+		},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			got := assignedTopologyLevels(tc.assignment, snapshot.ClusterQueue(testCQ))
+			if diff := cmp.Diff(tc.want, got); diff != "" {
+				t.Errorf("assignedTopologyLevels mismatch (-want,+got):\n%s", diff)
+			}
+		})
 	}
 }
