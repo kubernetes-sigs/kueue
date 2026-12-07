@@ -4116,3 +4116,27 @@ func TestFits(t *testing.T) {
 		}
 	}
 }
+
+func TestTopologyLevelsClonesAndOmitsVirtualHostname(t *testing.T) {
+	snapshot := &TASFlavorSnapshot{
+		topologyTree: &topologyTree{levelKeys: []string{"block", corev1.LabelHostname}, virtualHostname: true},
+	}
+	got := snapshot.TopologyLevels()
+	if len(got) != 1 || got[0] != "block" {
+		t.Fatalf("expected only the published topology level, got %v", got)
+	}
+	got[0] = "mutated"
+	if snapshot.levelKeys[0] != "block" {
+		t.Fatalf("returned levels share the snapshot backing array: %v", snapshot.levelKeys)
+	}
+
+	snapshot.virtualHostname = false
+	got = snapshot.TopologyLevels()
+	if len(got) != 2 {
+		t.Fatalf("expected all topology levels, got %v", got)
+	}
+	got[0] = "mutated-again"
+	if snapshot.levelKeys[0] != "block" {
+		t.Fatalf("cloned levels share the snapshot backing array: %v", snapshot.levelKeys)
+	}
+}

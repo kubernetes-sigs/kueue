@@ -772,6 +772,22 @@ func TestPlan(t *testing.T) {
 				FlavorAssignmentAttempts: []flavorassigner.FlavorAssignmentAttempt{{Flavor: testFlavor, Mode: flavorassigner.Fit}},
 			}},
 		},
+		"all pods placed in the same block: fits": {
+			flavorQuotas: []kueue.FlavorQuotas{cpuQuota(testFlavor, "20")},
+			podSets:      []testPodSet{{name: kueue.DefaultPodSetName, count: 2, cpu: "1", requiredLevel: testBlockLabel}},
+			initialMode:  flavorassigner.Fit,
+			schedulingResult: &simulator.SchedulingResult{PodPlacements: simulator.PodPlacements{
+				podKey(kueue.DefaultPodSetName, 0): {Node: testNode1},
+				podKey(kueue.DefaultPodSetName, 1): {Node: testNode2},
+			}},
+			wantMode: flavorassigner.Fit,
+			wantFit:  true,
+			wantPodSets: []flavorassigner.PodSetAssignment{{
+				Name:                     kueue.DefaultPodSetName,
+				TopologyAssignment:       onNodes(domain(testNode1, 1), domain(testNode2, 1)),
+				FlavorAssignmentAttempts: []flavorassigner.FlavorAssignmentAttempt{{Flavor: testFlavor, Mode: flavorassigner.Fit}},
+			}},
+		},
 		"pods spread across nodes: fits, with a domain per node": {
 			flavorQuotas: []kueue.FlavorQuotas{cpuQuota(testFlavor, "20")},
 			podSets:      []testPodSet{{name: kueue.DefaultPodSetName, count: 3, cpu: "1", requiredLevel: testBlockLabel}},
@@ -1731,5 +1747,25 @@ func TestPlan_PreemptionStrategies(t *testing.T) {
 				t.Errorf("Plan() modified snapshot TAS free capacity: before %s, after %s", freeCapacityBefore, freeCapacityAfter)
 			}
 		})
+	}
+}
+
+func TestAssignedTopologyLevels(t *testing.T) {
+	snapshot := newTestSnapshot(context.Background(), t, testr.New(t), cpuQuota(testNoFitFlavor, "1"), cpuQuota(testFlavor, "20"))
+	assignment := &flavorassigner.Assignment{PodSets: []flavorassigner.PodSetAssignment{{
+		Name: kueue.DefaultPodSetName,
+		Flavors: flavorassigner.ResourceAssignment{
+			corev1.ResourceCPU: &flavorassigner.FlavorAssignment{Name: testFlavor},
+		},
+	}}}
+	got := assignedTopologyLevels(assignment, snapshot.ClusterQueue(testCQ))
+	if len(got) != 1 || !slices.Equal(got[0], []string{testBlockLabel, corev1.LabelHostname}) {
+		t.Fatalf("expected only the assigned flavor topology, got %v", got)
+	}
+
+	assignment.PodSets[0].Flavors[corev1.ResourceMemory] = &flavorassigner.FlavorAssignment{Name: testNoFitFlavor}
+	got = assignedTopologyLevels(assignment, snapshot.ClusterQueue(testCQ))
+	if len(got) != 2 {
+		t.Fatalf("expected both assigned flavor topologies, got %v", got)
 	}
 }

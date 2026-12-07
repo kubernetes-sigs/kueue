@@ -163,20 +163,42 @@ func TestBuildVirtualPodGroups(t *testing.T) {
 				}
 			},
 		},
-		"required topology adds its ancestor constraints": {
+		"required topology adds its ancestor constraints with identical flavor definitions": {
 			workload: utiltesting.MakeWorkload("wl-ancestor", "default").
 				PodSets(
 					*utiltesting.MakePodSet("main", 3).
 						RequiredTopologyRequest("cloud.com/rack").
 						Obj(),
 				).Obj(),
-			topologyLevels: [][]string{{"cloud.com/datacenter", "cloud.com/block", "cloud.com/rack", "kubernetes.io/hostname"}},
+			topologyLevels: [][]string{
+				{"cloud.com/datacenter", "cloud.com/block", "cloud.com/rack", "kubernetes.io/hostname"},
+				{"cloud.com/datacenter", "cloud.com/block", "cloud.com/rack", "kubernetes.io/hostname"},
+			},
 			wantPodGroups: []*schedulingv1beta1.PodGroup{
-				testPG("wl-ancestor", "p.main", "cloud.com/rack", 3, "a.podset.main.cloud.com.block"),
+				testPG("wl-ancestor", "p.main", "cloud.com/rack", 3, "a.podset.main.1"),
 			},
 			wantCompositePodGroups: []*schedulingv1alpha3.CompositePodGroup{
-				testCPG("wl-ancestor", "a.podset.main.cloud.com.block", "cloud.com/block", 1, "a.podset.main.cloud.com.datacenter"),
-				testCPG("wl-ancestor", "a.podset.main.cloud.com.datacenter", "cloud.com/datacenter", 1, ""),
+				testCPG("wl-ancestor", "a.podset.main.1", "cloud.com/block", 1, "a.podset.main.0"),
+				testCPG("wl-ancestor", "a.podset.main.0", "cloud.com/datacenter", 1, ""),
+			},
+		},
+		"top-level topology does not add ancestor groups": {
+			workload: utiltesting.MakeWorkload("wl-top-level", "default").
+				PodSets(*utiltesting.MakePodSet("main", 2).RequiredTopologyRequest("cloud.com/datacenter").Obj()).Obj(),
+			topologyLevels: [][]string{{"cloud.com/datacenter", "cloud.com/block"}},
+			wantPodGroups: []*schedulingv1beta1.PodGroup{
+				testPG("wl-top-level", "p.main", "cloud.com/datacenter", 2, ""),
+			},
+		},
+		"long topology key uses a short ancestor index": {
+			workload: utiltesting.MakeWorkload("wl-long-topology", "default").
+				PodSets(*utiltesting.MakePodSet("main", 2).RequiredTopologyRequest(strings.Repeat("t", 240)).Obj()).Obj(),
+			topologyLevels: [][]string{{"cloud.com/block", strings.Repeat("t", 240)}},
+			wantPodGroups: []*schedulingv1beta1.PodGroup{
+				testPG("wl-long-topology", "p.main", strings.Repeat("t", 240), 2, "a.podset.main.0"),
+			},
+			wantCompositePodGroups: []*schedulingv1alpha3.CompositePodGroup{
+				testCPG("wl-long-topology", "a.podset.main.0", "cloud.com/block", 1, ""),
 			},
 		},
 		"multi-level TAS slices": {

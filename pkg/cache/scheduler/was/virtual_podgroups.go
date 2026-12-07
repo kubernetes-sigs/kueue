@@ -342,8 +342,8 @@ func (f *virtualPodGroupFactory) buildSubtrees(psgName utiltas.PodSetGroupKey, p
 
 // withAncestorTopologies scopes identically named topology domains to their ancestors.
 func (f *virtualPodGroupFactory) withAncestorTopologies(psgName utiltas.PodSetGroupKey, roots []schedulingGroupName, groupTopology string) []schedulingGroupName {
-	for _, topology := range slices.Backward(f.ancestorTopologies(groupTopology)) {
-		groupID := "a." + strings.ReplaceAll(string(psgName)+"."+topology, "/", ".")
+	for ancestorIndex, topology := range slices.Backward(f.ancestorTopologies(groupTopology)) {
+		groupID := fmt.Sprintf("a.%s.%d", strings.ReplaceAll(string(psgName), "/", "."), ancestorIndex)
 		cpgName := virtualGroupName("cpg", f.wl.Name, groupID)
 		for _, root := range roots {
 			f.setParent(root, cpgName)

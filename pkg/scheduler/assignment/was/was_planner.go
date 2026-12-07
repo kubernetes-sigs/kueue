@@ -20,6 +20,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 
 	corev1 "k8s.io/api/core/v1"
 	schedulingv1alpha3 "k8s.io/api/scheduling/v1alpha3"
@@ -66,10 +67,7 @@ func (p *wasPlanner) Plan(ctx context.Context, initialAssignment *flavorassigner
 	}
 
 	cq := p.snapshot.ClusterQueue(p.wl.ClusterQueue)
-	topologyLevels := make([][]string, 0, len(cq.TASFlavors))
-	for _, flavor := range cq.TASFlavors {
-		topologyLevels = append(topologyLevels, flavor.TopologyLevels())
-	}
+	topologyLevels := assignedTopologyLevels(plan.Assignment, cq)
 	vPgs, err := wassim.BuildVirtualPodGroups(p.wl.Obj, topologyLevels)
 	if err != nil {
 		plan.Error = fmt.Errorf("virtualization error: unable to build virtual pod groups: %w", err)
@@ -121,6 +119,27 @@ func (p *wasPlanner) Plan(ctx context.Context, initialAssignment *flavorassigner
 	tasAssignment := p.calculateTopologyAssignment(ctx, tasRequests, placementSummary)
 	plan.Assignment.UpdateForTASResult(log, cq, p.wl, tasAssignment)
 	return
+}
+
+func assignedTopologyLevels(assignment *flavorassigner.Assignment, cq *schedcache.ClusterQueueSnapshot) [][]string {
+	assignedFlavors := make(map[kueue.ResourceFlavorReference]struct{})
+	for _, podSet := range assignment.PodSets {
+		for _, flavorAssignment := range podSet.Flavors {
+			assignedFlavors[flavorAssignment.Name] = struct{}{}
+		}
+	}
+	flavorNames := make([]kueue.ResourceFlavorReference, 0, len(assignedFlavors))
+	for name := range assignedFlavors {
+		flavorNames = append(flavorNames, name)
+	}
+	slices.Sort(flavorNames)
+	levels := make([][]string, 0, len(flavorNames))
+	for _, name := range flavorNames {
+		if flavor, ok := cq.TASFlavors[name]; ok {
+			levels = append(levels, flavor.TopologyLevels())
+		}
+	}
+	return levels
 }
 
 func (p *wasPlanner) simulateWorkloadPlacement(
