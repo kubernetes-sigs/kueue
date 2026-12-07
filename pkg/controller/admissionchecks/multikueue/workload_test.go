@@ -4753,6 +4753,15 @@ func TestWlReconcileResetsLocalStatus(t *testing.T) {
 			wantResetKeys:       []types.NamespacedName{{Name: "job1", Namespace: TestNamespace}},
 			wantRequeueAfter:    defaultWorkerLostTimeout,
 		},
+		"elastic wl with reservation on the cluster of the slice it replaces does not reset the local status": {
+			featureGates: map[featuregate.Feature]bool{features.ElasticJobsViaWorkloadSlices: true},
+			managersWorkload: *baseWorkloadBuilder.Clone().
+				Annotation(workloadslicing.EnabledAnnotationKey, workloadslicing.EnabledAnnotationValue).
+				ReserveQuotaAt(admission, now).
+				ClusterName("worker1").
+				Obj(),
+			wantWorker1Workload: true,
+		},
 		"reset error for wl with reservation does not block the nomination and is returned": {
 			managersWorkload:    *baseWorkloadBuilder.Clone().ReserveQuotaAt(admission, now).Obj(),
 			resetErr:            resetErr,

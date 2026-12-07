@@ -180,6 +180,14 @@ func (g *wlGroup) isElasticReplacedOrScalingUp() bool {
 			scaleUpInProgress)
 }
 
+// isElasticSliceOnCluster returns true when the group is an elastic workload that still
+// names a worker cluster. A new workload slice keeps the cluster of the slice it
+// replaces, and all slices share one job, so the remote job on that cluster still
+// runs and the status copied from it is current.
+func (g *wlGroup) isElasticSliceOnCluster() bool {
+	return g.IsElasticWorkload() && workload.ClusterName(g.local) != ""
+}
+
 // bestMatchByCondition returns condition if there is a workload with a specified condition type,
 // the string identifies the remote cluster.
 func (g *wlGroup) bestMatchByCondition(conditionType string) (*metav1.Condition, string) {
@@ -1111,7 +1119,7 @@ func (w *wlReconciler) syncQuotaReservationFailures(ctx context.Context, group *
 // job, for adapters that support it.
 func (w *wlReconciler) resetLocalStatus(ctx context.Context, group *wlGroup) error {
 	resetter, ok := group.jobAdapter.(jobframework.MultiKueueLocalStatusResetter)
-	if !ok {
+	if !ok || group.isElasticSliceOnCluster() {
 		return nil
 	}
 	return resetter.ResetLocalStatus(ctx, w.client, group.controllerKey)
