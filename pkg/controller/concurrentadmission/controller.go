@@ -266,7 +266,7 @@ func (r *variantReconciler) Reconcile(ctx context.Context, req ctrl.Request) (re
 		return ctrl.Result{}, fmt.Errorf("activating variants: %w", err)
 	}
 
-	if err := r.syncAdmissionStatus(ctx, parent, variants, flavorOrder, "ConcurrentAdmission", "No variant is running"); err != nil {
+	if err := r.syncAdmissionStatus(ctx, parent, variants, flavorOrder, "ConcurrentAdmission", "No variant is running", false); err != nil {
 		return ctrl.Result{}, fmt.Errorf("syncing admission status: %w", err)
 	}
 
@@ -296,8 +296,20 @@ func (r *variantReconciler) cleanupParentAndVariants(
 ) (ctrl.Result, error) {
 	log.V(3).Info("ConcurrentAdmission is no longer enabled for this ClusterQueue, cleaning up parent and variants")
 
-	if err := r.syncAdmissionStatus(ctx, parent, variants, flavorOrder, "ConcurrentAdmissionDisabled", "ConcurrentAdmission is no longer enabled for this ClusterQueue"); err != nil {
+	// An earlier pass may have promoted an admitted Variant's admission onto the
+	// parent before a delete failed. Deleting that Variant must not look like lost
+	// admission on the retry, or the already-running workload gets evicted.
+	handedOff := parent.Annotations[controllerconsts.ConcurrentAdmissionHandoffAnnotation] == "true"
+	if err := r.syncAdmissionStatus(ctx, parent, variants, flavorOrder, "ConcurrentAdmissionDisabled", "ConcurrentAdmission is no longer enabled for this ClusterQueue", handedOff); err != nil {
 		return ctrl.Result{}, fmt.Errorf("syncing admission status: %w", err)
+	}
+	if !handedOff && getAdmittedVariant(variants) != nil && !workload.IsFinished(parent) {
+		// Persist the handoff before deleting the Variants, so a failed delete can
+		// be resumed instead of being read as lost admission.
+		metav1.SetMetaDataAnnotation(&parent.ObjectMeta, controllerconsts.ConcurrentAdmissionHandoffAnnotation, "true")
+		if err := r.client.Update(ctx, parent); err != nil {
+			return ctrl.Result{}, fmt.Errorf("marking the admission handoff: %w", err)
+		}
 	}
 
 	for i := range variants {
@@ -312,8 +324,16 @@ func (r *variantReconciler) cleanupParentAndVariants(
 		}
 	}
 
+	changed := false
 	if _, ok := parent.Labels[controllerconsts.ConcurrentAdmissionParentLabelKey]; ok {
 		delete(parent.Labels, controllerconsts.ConcurrentAdmissionParentLabelKey)
+		changed = true
+	}
+	if _, ok := parent.Annotations[controllerconsts.ConcurrentAdmissionHandoffAnnotation]; ok {
+		delete(parent.Annotations, controllerconsts.ConcurrentAdmissionHandoffAnnotation)
+		changed = true
+	}
+	if changed {
 		if err := r.client.Update(ctx, parent); err != nil {
 			return ctrl.Result{}, fmt.Errorf("removing parent label: %w", err)
 		}
@@ -763,6 +783,7 @@ func (r *variantReconciler) syncAdmissionStatus(
 	variants []kueue.Workload,
 	flavorOrder map[kueue.ResourceFlavorReference]int,
 	evictReason, evictMessage string,
+	handedOff bool,
 ) error {
 	log := ctrl.LoggerFrom(ctx)
 	if workload.IsFinished(parent) {
@@ -772,6 +793,12 @@ func (r *variantReconciler) syncAdmissionStatus(
 	admittedVariant := getAdmittedVariant(variants)
 	switch {
 	case admittedVariant == nil && workload.IsAdmitted(parent):
+		// The admission came from an admitted Variant that a previous cleanup pass
+		// already deleted. It is not lost admission, so keep it.
+		if handedOff {
+			log.V(3).Info("Keeping the parent admission handed off by an earlier cleanup pass")
+			return nil
+		}
 		var evicted bool
 		err := workloadpatching.PatchAdmissionStatus(ctx, r.client, parent, r.clock, func(wl *kueue.Workload) (bool, error) {
 			evicted = workload.SetEvictedCondition(wl, r.clock.Now(), evictReason, evictMessage)
