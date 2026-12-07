@@ -393,6 +393,7 @@ Raised by: mimowo, tenzen-y, sohankunkerkar, mbobrovskyi.
 
 - mimowo on [#11877](https://github.com/kubernetes-sigs/kueue/pull/11877#issuecomment-4647960890): "please update the release note, the prefix should always be the feature / area, not "fix" ."
 - mimowo on [#17859](https://github.com/kubernetes-sigs/kueue/pull/17859#issuecomment-6463821637): "For action required I would expect recommendation what admins need to do."
+- tenzen-y on [#17227](https://github.com/kubernetes-sigs/kueue/pull/17227#issuecomment-6222235399): "let's just add the action required section since some users probably have a Grafana dashboard based on the scraped Loki logging. After this PR, their dashboard will be broken, and they will have to bump the logging levels to v3."
 ### MR-I2 [simple] Describe the problem, the choice and the evidence
 
 Raised by: mimowo, sohankunkerkar, mbobrovskyi.
@@ -588,9 +589,10 @@ text wins.
   comments; mimowo asks gated API fields and annotations to name their gate. Both hold.
 - **Gate check placement** (MR-G1). Check where main and sibling code already check, with
   an explicit `features.Enabled(...)`, so a search for the gate finds every path.
-- **`ACTION REQUIRED`** (MR-I1). tenzen-y asks for it when log keys or levels change;
-  mimowo wants a concrete admin step. Add it when admins must act (dashboards and log
-  queries included), and name the step.
+- **`ACTION REQUIRED`** (MR-I1). tenzen-y asked for it when watched scheduler logs moved
+  to V(3) (#17227); mimowo wants a concrete admin step. Add it when admins must act
+  (dashboards and log queries included), and name the step. A routine log level fix
+  alone needs none.
 - **Squashing** (MR-I4). Tide squash-merges, so split concerns into PRs (mbobrovskyi).
   Extra commits can help review (sohankunkerkar); squash when a maintainer asks (mimowo,
   when interim commits cause conflicts). `hack/cherry_pick_pull.sh` picks each PR as one

@@ -4,8 +4,10 @@
 
 Follow [kueue-release-notes][release-notes]. In addition, name the gate and its stage
 in the note, and set `/kind` by user impact: a fix to an existing feature is `bug`. Add
-ACTION REQUIRED with the concrete step when admins must act, also when log keys or
-levels change, since dashboards and log queries depend on them.
+ACTION REQUIRED with the concrete step when admins must act. This includes a change that
+removes or renames log keys, or that moves log lines users probably watch to a higher
+verbosity, since dashboards and log queries depend on them. A move of routine lines
+under MR-E1 alone needs no ACTION REQUIRED.
 
 ### MR-I2 [simple] Describe the problem, the choice and the evidence
 
