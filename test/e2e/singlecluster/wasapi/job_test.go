@@ -199,14 +199,14 @@ var _ = ginkgo.Describe("WorkloadAwareScheduling Job", ginkgo.Label("area:was", 
 					g.Expect(podGroups.Items).Should(gomega.HaveLen(1))
 					pg := podGroups.Items[0]
 					g.Expect(pg.Spec.SchedulingPolicy.Gang).ShouldNot(gomega.BeNil())
-					g.Expect(pg.Spec.Priority).Should(gomega.HaveValue(gomega.Equal(podPriorityClass.Value)))
+					g.Expect(pg.Spec.Priority).Should(gomega.Equal(new(podPriorityClass.Value)))
 
 					pods := &corev1.PodList{}
 					g.Expect(k8sClient.List(ctx, pods, client.InNamespace(ns.Name), client.MatchingLabels{batchv1.JobNameLabel: job.Name})).Should(gomega.Succeed())
 					g.Expect(pods.Items).Should(gomega.HaveLen(2))
 					for _, pod := range pods.Items {
-						g.Expect(pod.Spec.Priority).Should(gomega.HaveValue(gomega.Equal(podPriorityClass.Value)))
-						g.Expect(pod.Status.Phase).Should(gomega.Equal(corev1.PodRunning))
+						g.Expect(pod.Spec.Priority).Should(gomega.Equal(new(podPriorityClass.Value)))
+						g.Expect(pod.Status.Phase).Should(gomega.Equal(corev1.PodRunning), "pod %s", pod.Name)
 					}
 				}, behavioral.MediumTimeout, behavioral.Interval).Should(gomega.Succeed())
 			})
