@@ -505,16 +505,9 @@ func (a *FlavorAssigner) assignGroupFlavors(
 	}
 	var groupStatus Status
 	for resName, quantity := range groupRequests.Iter() {
-		// Skip zero-quantity requests for resources not defined in the ClusterQueue (#8079) or
-		// If quotaCheckStrategy is IgnoreUndeclared, skip resources not declared in the ClusterQueue.
-		if a.cq.RGByResource(resName) == nil {
-			if quantity.Sign() == 0 {
-				continue
-			}
-			if IgnoreUndeclaredResources(a.quotaCheckStrategy) {
-				log.V(5).Info("Skipping resource not declared in the ClusterQueue", "resource", resName)
-				continue
-			}
+		if a.skipsResource(resName, quantity) {
+			log.V(5).Info("Skipping resource not declared in the ClusterQueue", "resource", resName)
+			continue
 		}
 
 		if _, found := groupFlavors[resName]; found {
@@ -597,11 +590,36 @@ func (a *FlavorAssigner) recordGroupAssignment(
 				assignedRequests[fr] = assignedRequests[fr].Add(podSet.podSet.Requests.ResourceValue(resName))
 			}
 		}
-		if podSet.podSetAssignment.Status.IsError() || (podSet.podSet.Requests != nil && podSet.podSet.Requests.Len() > 0 && len(podSet.podSetAssignment.Flavors) == 0) {
+		if podSet.podSetAssignment.Status.IsError() || (len(podSet.podSetAssignment.Flavors) == 0 && a.needsFlavor(podSet.podSet.Requests)) {
 			atLeastOnePodsAssignmentFailed = true
 		}
 	}
 	return atLeastOnePodsAssignmentFailed
+}
+
+// skipsResource reports whether flavor assignment skips the resource: a resource
+// the ClusterQueue doesn't declare is skipped when its quantity is zero (#8079),
+// or always when quotaCheckStrategy is IgnoreUndeclared.
+func (a *FlavorAssigner) skipsResource(resName corev1.ResourceName, quantity resources.Amount) bool {
+	if a.cq.RGByResource(resName) != nil {
+		return false
+	}
+	return quantity.Sign() == 0 || IgnoreUndeclaredResources(a.quotaCheckStrategy)
+}
+
+// needsFlavor reports whether the requests include a resource that flavor
+// assignment doesn't skip. A PodSet whose requests are all skipped gets no
+// flavors, and that is not a failure.
+func (a *FlavorAssigner) needsFlavor(requests resources.Requests) bool {
+	if requests == nil {
+		return false
+	}
+	for resName, quantity := range requests.Iter() {
+		if !a.skipsResource(resName, quantity) {
+			return true
+		}
+	}
+	return false
 }
 
 // AssignTopology updates the assignment based on topology requirements.
