@@ -48,7 +48,9 @@ KUBERAY_VERSION = $(call module_version,$(PROJECT_DIR),github.com/ray-project/ku
 APPWRAPPER_VERSION = $(call module_version,$(PROJECT_DIR),github.com/project-codeflare/appwrapper)
 LEADERWORKERSET_VERSION = $(call module_version,$(PROJECT_DIR),sigs.k8s.io/lws)
 CLUSTERPROFILE_VERSION = $(call module_version,$(PROJECT_DIR),sigs.k8s.io/cluster-inventory-api)
-SPARKOPERATOR_VERSION = $(call module_version,$(PROJECT_DIR),github.com/kubeflow/spark-operator/v2)
+# go.mod may pin spark-operator to a commit on its main branch, which has no Helm chart or
+# controller image. Dropping the pre-release suffix gives the release that e2e installs.
+SPARKOPERATOR_VERSION = $(firstword $(subst -, ,$(call module_version,$(PROJECT_DIR),github.com/kubeflow/spark-operator/v2)))
 CERTMANAGER_VERSION = $(call module_version,$(PROJECT_DIR),github.com/cert-manager/cert-manager)
 DRA_EXAMPLE_DRIVER_VERSION = $(call module_version,$(TOOLS_DIR),sigs.k8s.io/dra-example-driver)
 
@@ -100,10 +102,10 @@ golangci-lint: ## Download the pinned upstream golangci-lint binary if necessary
 .PHONY: golangci-lint-kal
 golangci-lint-kal: golangci-lint ## Build golangci-lint-kal from custom configuration.
 	# The custom builder runs in golangci-lint's module; keep Kueue's selected Go toolchain.
-	@identity=$$( { $(GO_CMD) env GOVERSION GOHOSTOS GOHOSTARCH; cat hack/testing/kal-linter/.custom-gcl.yaml; $(GOLANGCI_LINT) version; } | cksum); \
+	@identity=$$( { $(GO_CMD) env GOVERSION GOHOSTOS GOHOSTARCH; echo $(GOLANGCI_LINT_VERSION); cat hack/testing/kal-linter/.custom-gcl.yaml; $(GOLANGCI_LINT) version; } | cksum); \
 	marker="$(GOLANGCI_LINT_KAL).source-version"; \
 	if [ -x "$(GOLANGCI_LINT_KAL)" ] && [ -f "$$marker" ] && [ "$$(cat "$$marker")" = "$$identity" ]; then exit 0; fi; \
-	(cd hack/testing/kal-linter && $(NETWORK_INSTALL_RETRY) GOTOOLCHAIN=$(shell $(GO_CMD) env GOVERSION) $(GOLANGCI_LINT) custom) && \
+	(cd hack/testing/kal-linter && $(NETWORK_INSTALL_RETRY) GOTOOLCHAIN=$(shell $(GO_CMD) env GOVERSION) $(GOLANGCI_LINT) custom --version $(GOLANGCI_LINT_VERSION)) && \
 	mv hack/testing/kal-linter/bin/golangci-lint-kube-api-linter "$(GOLANGCI_LINT_KAL)" && \
 	printf '%s\n' "$$identity" > "$$marker"
 
@@ -353,7 +355,23 @@ spark-operator-crd: ## Copy the CRDs from the spark-operator to the dep-crds dir
 	cp -rf $(SPARKOPERATOR_ROOT)/config/crd/bases/* $(EXTERNAL_CRDS_DIR)/spark-operator-crds/
 
 .PHONY: dep-crds
-dep-crds: mpi-operator-crd kf-training-operator-crd kf-trainer-crd kf-trainer-runtimes ray-operator-crd jobset-operator-crd leaderworkerset-operator-crd cluster-autoscaler-crd appwrapper-crd appwrapper-manifests kf-training-operator-manifests ray-operator-manifests kf-trainer-manifests clusterprofile-crd spark-operator-crd ## Copy the CRDs from the external operators to the dep-crds directory.
+dep-crds: ## Copy the CRDs from the external operators to the dep-crds directory.
+dep-crds: \
+	mpi-operator-crd \
+	kf-training-operator-crd \
+	kf-trainer-crd \
+	kf-trainer-runtimes \
+	ray-operator-crd \
+	jobset-operator-crd \
+	leaderworkerset-operator-crd \
+	cluster-autoscaler-crd \
+	appwrapper-crd \
+	appwrapper-manifests \
+	kf-training-operator-manifests \
+	ray-operator-manifests \
+	kf-trainer-manifests \
+	clusterprofile-crd \
+	spark-operator-crd
 	@echo "Copying CRDs from external operators to dep-crds directory"
 
 KUEUECTL_DOCS = $(BIN_DIR)/kueuectl-docs

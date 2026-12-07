@@ -17,6 +17,8 @@ limitations under the License.
 package capacitybuffer
 
 import (
+	"context"
+	"errors"
 	"fmt"
 	"testing"
 	"time"
@@ -25,9 +27,11 @@ import (
 	"github.com/google/go-cmp/cmp/cmpopts"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	apimeta "k8s.io/apimachinery/pkg/api/meta"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/types"
 	utilruntime "k8s.io/apimachinery/pkg/util/runtime"
 	autoscaling "k8s.io/autoscaler/cluster-autoscaler/apis/capacitybuffer/autoscaling.x-k8s.io/v1beta1"
 	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
@@ -42,6 +46,7 @@ import (
 	kueue "sigs.k8s.io/kueue/apis/kueue/v1beta2"
 	"sigs.k8s.io/kueue/pkg/constants"
 	"sigs.k8s.io/kueue/pkg/controller/core/indexer"
+	"sigs.k8s.io/kueue/pkg/util/admissioncheck"
 	utilpod "sigs.k8s.io/kueue/pkg/util/pod"
 	utiltesting "sigs.k8s.io/kueue/pkg/util/testing"
 	utiltestingapi "sigs.k8s.io/kueue/pkg/util/testing/v1beta2"
@@ -49,8 +54,10 @@ import (
 )
 
 const (
-	testNamespace = "ns"
-	gpuResource   = corev1.ResourceName("nvidia.com/gpu")
+	testNamespace    = "ns"
+	gpuResource      = corev1.ResourceName("nvidia.com/gpu")
+	keptTemplateUID  = types.UID("kept-template")
+	staleTemplateUID = types.UID("stale-template")
 )
 
 func newScheme() *runtime.Scheme {
@@ -81,6 +88,12 @@ func makeCapacityBuffer(name, check, podSet string, created time.Time, condition
 		}},
 		Status: autoscaling.CapacityBufferStatus{Conditions: conditions},
 	}
+}
+
+// reservedAt sets when the workload reserved quota, which the timeout is measured from.
+func reservedAt(wl *kueue.Workload, t time.Time) *kueue.Workload {
+	apimeta.FindStatusCondition(wl.Status.Conditions, kueue.WorkloadQuotaReserved).LastTransitionTime = metav1.NewTime(t)
+	return wl
 }
 
 func makePod(name, podSet string) *testingpod.PodWrapper {
@@ -161,15 +174,67 @@ func TestReconcile(t *testing.T) {
 		Name: "config",
 		Spec: kueuealpha.CapacityBufferConfigSpec{ManagedResources: []corev1.ResourceName{"google.com/tpu"}},
 	}
+	tpuConfigWithTimeout := tpuConfig.DeepCopy()
+	tpuConfigWithTimeout.Spec.TimeoutSeconds = new(int32(60))
 	allResourcesConfig := &kueuealpha.CapacityBufferConfig{Name: "config"}
+	podLevelCPUWorkload := baseWorkload.Clone().PodSets(
+		*utiltestingapi.MakePodSet("trainer", 4).Request(gpuResource, "8").Obj(),
+		*utiltestingapi.MakePodSet("loader", 2).PodLevelRequest(corev1.ResourceCPU, "16").Obj(),
+	).Obj()
+	cpuConfig := &kueuealpha.CapacityBufferConfig{
+		Name: "config",
+		Spec: kueuealpha.CapacityBufferConfigSpec{ManagedResources: []corev1.ResourceName{corev1.ResourceCPU}},
+	}
 
 	trainerBufferName := CapacityBufferName("wl", "check", "trainer")
 	loaderBufferName := CapacityBufferName("wl", "check", "loader")
+	workloadWithImage := baseWorkload.Clone().Obj()
+	workloadWithImage.Spec.PodSets[0].Template.Spec.Containers[0].Image = "image"
+	apiDefaultedTemplate := utiltesting.MakePodTemplate(trainerBufferName, testNamespace).
+		ControllerReference(kueue.SchemeGroupVersion.WithKind("Workload"), "wl", "").
+		NodeSelector("pool", "gpu").
+		Toleration(gpuToleration).
+		Containers(corev1.Container{
+			Name:                     "c",
+			Image:                    "image",
+			ImagePullPolicy:          corev1.PullAlways,
+			TerminationMessagePath:   corev1.TerminationMessagePathDefault,
+			TerminationMessagePolicy: corev1.TerminationMessageReadFile,
+			Resources: corev1.ResourceRequirements{
+				Requests: corev1.ResourceList{gpuResource: resource.MustParse("8")},
+			},
+		}).
+		Obj()
+	apiDefaultedTemplate.UID = keptTemplateUID
+	apiDefaultedTemplate.Template.Spec.DNSPolicy = corev1.DNSClusterFirst
+	apiDefaultedTemplate.Template.Spec.RestartPolicy = corev1.RestartPolicyNever
+	apiDefaultedTemplate.Template.Spec.SchedulerName = corev1.DefaultSchedulerName
+	apiDefaultedTemplate.Template.Spec.SecurityContext = &corev1.PodSecurityContext{}
+	apiDefaultedTemplate.Template.Spec.TerminationGracePeriodSeconds = new(int64(corev1.DefaultTerminationGracePeriodSeconds))
+
+	divergentPullPolicyTemplate := apiDefaultedTemplate.DeepCopy()
+	divergentPullPolicyTemplate.UID = staleTemplateUID
+	divergentPullPolicyTemplate.Template.Spec.Containers[0].ImagePullPolicy = corev1.PullNever
+
 	gatedTrainer := []kueue.PodSetUpdate{{
 		Name:        "trainer",
 		Annotations: map[string]string{kueuealpha.CapacityBufferGatedAnnotation: "true"},
 	}}
 	readyCheck := kueue.AdmissionCheckState{Name: "check", State: kueue.CheckStateReady, Message: buffersReadyMessage, LastTransitionTime: earlier, PodSetUpdates: gatedTrainer}
+	// readySince returns readyCheck with the check Ready for the given duration.
+	readySince := func(d time.Duration) kueue.AdmissionCheckState {
+		c := *readyCheck.DeepCopy()
+		c.LastTransitionTime = metav1.NewTime(now.Add(-d))
+		return c
+	}
+	// topologyPending is a workload with a ready check that waits for the delayed
+	// topology assignment of Topology Aware Scheduling. The quota was reserved an
+	// hour ago, so the timeout of the buffers passed long ago.
+	topologyPending := func(check kueue.AdmissionCheckState) *kueue.Workload {
+		wl := reservedAt(baseWorkload.Clone().AdmissionChecks(check).Obj(), earlier.Time)
+		wl.Status.Admission.PodSetAssignments[0].DelayedTopologyRequest = new(kueue.DelayedTopologyRequestStatePending)
+		return wl
+	}
 
 	cases := map[string]struct {
 		workload *kueue.Workload
@@ -185,14 +250,21 @@ func TestReconcile(t *testing.T) {
 		// wantForeignTemplate expects the trainer PodTemplate to be kept and not
 		// controlled by the workload.
 		wantForeignTemplate bool
+		// wantKeptTemplateUID expects the trainer PodTemplate to keep this UID.
+		wantKeptTemplateUID types.UID
+		// wantReplacedTemplateUID expects the trainer PodTemplate with this UID to be replaced.
+		wantReplacedTemplateUID types.UID
 
 		wantCheck        kueue.AdmissionCheckState
 		wantTransitioned bool
-		wantBuffers      map[string]int32
-		wantNoBuffers    []string
-		wantNodeSelector map[string]map[string]string
-		wantTolerations  map[string][]corev1.Toleration
-		wantRequeueAfter time.Duration
+		// wantTransitionTime is the expected transition time of a check that does
+		// not transition, if it is not one hour ago.
+		wantTransitionTime metav1.Time
+		wantBuffers        map[string]int32
+		wantNoBuffers      []string
+		wantNodeSelector   map[string]map[string]string
+		wantTolerations    map[string][]corev1.Toleration
+		wantRequeueAfter   time.Duration
 		// wantGatedPods lists the Pods that keep CapacityBufferSchedulingGate,
 		// the other Pods must not have it.
 		wantGatedPods []string
@@ -214,6 +286,14 @@ func TestReconcile(t *testing.T) {
 			wantBuffers:      map[string]int32{trainerBufferName: 2},
 			wantNodeSelector: map[string]map[string]string{trainerBufferName: {"pool": "gpu"}},
 			wantTolerations:  map[string][]corev1.Toleration{trainerBufferName: {gpuToleration}},
+		},
+		"creates a buffer for pod-level managed CPU": {
+			workload:         podLevelCPUWorkload,
+			config:           cpuConfig,
+			wantCheck:        kueue.AdmissionCheckState{Name: "check", State: kueue.CheckStatePending, Message: buffersPendingMessage},
+			wantBuffers:      map[string]int32{loaderBufferName: 2},
+			wantNoBuffers:    []string{trainerBufferName},
+			wantNodeSelector: map[string]map[string]string{loaderBufferName: {"pool": "cpu"}},
 		},
 		"creates buffers for all podsets when managedResources is empty": {
 			workload:  baseWorkload.Clone().Obj(),
@@ -266,7 +346,7 @@ func TestReconcile(t *testing.T) {
 			wantBuffers: map[string]int32{trainerBufferName: 0, loaderBufferName: 0},
 		},
 		"requeues at the timeout deadline": {
-			workload: baseWorkload.Clone().Obj(),
+			workload: reservedAt(baseWorkload.Clone().Obj(), now.Add(-20*time.Second)),
 			config:   gpuConfigWithTimeout,
 			buffers: []*autoscaling.CapacityBuffer{
 				makeCapacityBuffer(trainerBufferName, "check", "trainer", now.Add(-20*time.Second)),
@@ -276,10 +356,10 @@ func TestReconcile(t *testing.T) {
 			wantRequeueAfter: 40 * time.Second,
 		},
 		"retry when the timeout expires": {
-			workload: baseWorkload.Clone().Obj(),
+			workload: reservedAt(baseWorkload.Clone().Obj(), now.Add(-time.Minute)),
 			config:   gpuConfigWithTimeout,
 			buffers: []*autoscaling.CapacityBuffer{
-				makeCapacityBuffer(trainerBufferName, "check", "trainer", now.Add(-time.Minute)),
+				makeCapacityBuffer(trainerBufferName, "check", "trainer", now.Add(-time.Minute), provisioningCondition(metav1.ConditionFalse, "RequiresNewCapacity")),
 			},
 			wantCheck: kueue.AdmissionCheckState{
 				Name:                "check",
@@ -291,14 +371,14 @@ func TestReconcile(t *testing.T) {
 			wantBuffers:      map[string]int32{trainerBufferName: 0},
 		},
 		"doubles the backoff with each retry": {
-			workload: baseWorkload.Clone().
+			workload: reservedAt(baseWorkload.Clone().
 				AdmissionChecks(kueue.AdmissionCheckState{
 					Name:               "check",
 					State:              kueue.CheckStatePending,
 					LastTransitionTime: earlier,
 					RetryCount:         new(int32(2)),
 				}).
-				Obj(),
+				Obj(), now.Add(-time.Minute)),
 			config: gpuConfigWithTimeout,
 			buffers: []*autoscaling.CapacityBuffer{
 				makeCapacityBuffer(trainerBufferName, "check", "trainer", now.Add(-time.Minute)),
@@ -314,14 +394,14 @@ func TestReconcile(t *testing.T) {
 			wantBuffers:      map[string]int32{trainerBufferName: 0},
 		},
 		"caps the backoff at the configured maximum": {
-			workload: baseWorkload.Clone().
+			workload: reservedAt(baseWorkload.Clone().
 				AdmissionChecks(kueue.AdmissionCheckState{
 					Name:               "check",
 					State:              kueue.CheckStatePending,
 					LastTransitionTime: earlier,
 					RetryCount:         new(int32(3)),
 				}).
-				Obj(),
+				Obj(), now.Add(-time.Minute)),
 			config: gpuConfigWithRetryStrategy,
 			buffers: []*autoscaling.CapacityBuffer{
 				makeCapacityBuffer(trainerBufferName, "check", "trainer", now.Add(-time.Minute)),
@@ -336,16 +416,173 @@ func TestReconcile(t *testing.T) {
 			wantTransitioned: true,
 			wantBuffers:      map[string]int32{trainerBufferName: 0},
 		},
+		"retry when the timeout expires before the buffers can be created": {
+			workload: reservedAt(baseWorkload.Clone().Obj(), now.Add(-time.Minute)),
+			config:   gpuConfigWithTimeout,
+			foreignBuffers: []*autoscaling.CapacityBuffer{
+				makeCapacityBuffer(trainerBufferName, "check", "trainer", now.Add(-time.Minute)),
+			},
+			wantCheck: kueue.AdmissionCheckState{
+				Name:                "check",
+				State:               kueue.CheckStateRetry,
+				Message:             "CapacityBuffers did not fit existing capacity within 60s",
+				RequeueAfterSeconds: new(int32(60)),
+			},
+			wantTransitioned: true,
+			wantBuffers:      map[string]int32{trainerBufferName: 0},
+		},
+		"retry when the timeout expires and only a buffer of a PodSet that is no longer required fits": {
+			workload: reservedAt(baseWorkload.Clone().Obj(), now.Add(-time.Minute)),
+			config: &kueuealpha.CapacityBufferConfig{
+				Name: "config",
+				Spec: kueuealpha.CapacityBufferConfigSpec{ManagedResources: []corev1.ResourceName{corev1.ResourceCPU}, TimeoutSeconds: new(int32(60))},
+			},
+			buffers: []*autoscaling.CapacityBuffer{
+				makeCapacityBuffer(trainerBufferName, "check", "trainer", now.Add(-time.Minute), provisioningCondition(metav1.ConditionTrue, ReasonFitsExistingCapacity)),
+			},
+			foreignBuffers: []*autoscaling.CapacityBuffer{
+				makeCapacityBuffer(loaderBufferName, "check", "loader", now.Add(-time.Minute)),
+			},
+			wantCheck: kueue.AdmissionCheckState{
+				Name:                "check",
+				State:               kueue.CheckStateRetry,
+				Message:             "CapacityBuffers did not fit existing capacity within 60s",
+				RequeueAfterSeconds: new(int32(60)),
+			},
+			wantTransitioned: true,
+			wantBuffers:      map[string]int32{trainerBufferName: 0, loaderBufferName: 0},
+		},
+		"ready without buffers when the check is added to an admitted workload": {
+			workload: reservedAt(baseWorkload.Clone().AdmittedAt(true, now).Obj(), now.Add(-time.Hour)),
+			config:   gpuConfigWithTimeout,
+			wantCheck: kueue.AdmissionCheckState{
+				Name:    "check",
+				State:   kueue.CheckStateReady,
+				Message: AdmittedBeforeCheckMessage,
+			},
+			wantTransitioned: true,
+			wantNoBuffers:    []string{trainerBufferName, loaderBufferName},
+		},
 		"pending when the config is missing": {
 			workload:      baseWorkload.Clone().Obj(),
 			wantCheck:     kueue.AdmissionCheckState{Name: "check", State: kueue.CheckStatePending, Message: CheckInactiveMessage},
 			wantNoBuffers: []string{trainerBufferName},
+		},
+		"keeps the ready check of an admitted workload and releases its buffer when the config is missing": {
+			workload: baseWorkload.Clone().
+				AdmissionChecks(readyCheck).
+				AdmittedAt(true, now).
+				Obj(),
+			buffers: []*autoscaling.CapacityBuffer{
+				makeCapacityBuffer(trainerBufferName, "check", "trainer", now, provisioningCondition(metav1.ConditionTrue, ReasonFitsExistingCapacity)),
+			},
+			pods:          makeGatedPods("trainer", 4),
+			wantCheck:     readyCheck,
+			wantNoBuffers: []string{trainerBufferName},
+		},
+		"pending when the config of a ready check is missing before admission": {
+			workload: baseWorkload.Clone().
+				AdmissionChecks(readyCheck).
+				Obj(),
+			buffers: []*autoscaling.CapacityBuffer{
+				makeCapacityBuffer(trainerBufferName, "check", "trainer", now, provisioningCondition(metav1.ConditionTrue, ReasonFitsExistingCapacity)),
+			},
+			wantCheck:        kueue.AdmissionCheckState{Name: "check", State: kueue.CheckStatePending, Message: CheckInactiveMessage, PodSetUpdates: gatedTrainer},
+			wantTransitioned: true,
+			wantBuffers:      map[string]int32{trainerBufferName: 0},
 		},
 		"keeps the buffers while the workload is not admitted yet": {
 			workload: baseWorkload.Clone().
 				AdmissionChecks(readyCheck).
 				Obj(),
 			config: gpuConfig,
+			buffers: []*autoscaling.CapacityBuffer{
+				makeCapacityBuffer(trainerBufferName, "check", "trainer", now, provisioningCondition(metav1.ConditionTrue, ReasonFitsExistingCapacity)),
+			},
+			wantCheck:   readyCheck,
+			wantBuffers: map[string]int32{trainerBufferName: 0},
+		},
+		"keeps a ready check while the topology is pending and no timeout is set": {
+			workload: topologyPending(readyCheck),
+			config:   gpuConfig,
+			buffers: []*autoscaling.CapacityBuffer{
+				makeCapacityBuffer(trainerBufferName, "check", "trainer", now, provisioningCondition(metav1.ConditionTrue, ReasonFitsExistingCapacity)),
+			},
+			wantCheck:   readyCheck,
+			wantBuffers: map[string]int32{trainerBufferName: 0},
+		},
+		"requeues a ready check at the timeout deadline while the topology is pending": {
+			workload: topologyPending(readySince(20 * time.Second)),
+			config:   gpuConfigWithTimeout,
+			buffers: []*autoscaling.CapacityBuffer{
+				makeCapacityBuffer(trainerBufferName, "check", "trainer", now, provisioningCondition(metav1.ConditionTrue, ReasonFitsExistingCapacity)),
+			},
+			wantCheck:          readySince(20 * time.Second),
+			wantTransitionTime: metav1.NewTime(now.Add(-20 * time.Second)),
+			wantBuffers:        map[string]int32{trainerBufferName: 0},
+			wantRequeueAfter:   40 * time.Second,
+		},
+		"retry when the timeout expires after the check became ready while the topology is pending": {
+			workload: topologyPending(readySince(time.Minute)),
+			config:   gpuConfigWithTimeout,
+			buffers: []*autoscaling.CapacityBuffer{
+				makeCapacityBuffer(trainerBufferName, "check", "trainer", now, provisioningCondition(metav1.ConditionTrue, ReasonFitsExistingCapacity)),
+			},
+			wantCheck: kueue.AdmissionCheckState{
+				Name:                "check",
+				State:               kueue.CheckStateRetry,
+				Message:             "the topology was not assigned within 60s after the check became Ready",
+				RequeueAfterSeconds: new(int32(60)),
+				// The controller clears the updates, but the fake client merges the
+				// apply patch, so the updates of the Ready state stay.
+				PodSetUpdates: gatedTrainer,
+			},
+			wantTransitioned: true,
+			wantBuffers:      map[string]int32{trainerBufferName: 0},
+		},
+		// The buffers fit only after the timeout of the buffers passed. The check
+		// still gets the full timeout for the topology assignment.
+		"ready check after buffers that fit late gets the full timeout for the topology": {
+			workload: topologyPending(readySince(0)),
+			config:   gpuConfigWithTimeout,
+			buffers: []*autoscaling.CapacityBuffer{
+				makeCapacityBuffer(trainerBufferName, "check", "trainer", now, provisioningCondition(metav1.ConditionTrue, ReasonFitsExistingCapacity)),
+			},
+			wantCheck:          readySince(0),
+			wantTransitionTime: metav1.NewTime(now),
+			wantBuffers:        map[string]int32{trainerBufferName: 0},
+			wantRequeueAfter:   60 * time.Second,
+		},
+		"retry when the timeout expires while the topology is pending and no buffer was needed": {
+			workload: topologyPending(kueue.AdmissionCheckState{
+				Name:               "check",
+				State:              kueue.CheckStateReady,
+				Message:            NoBufferNeededMessage,
+				LastTransitionTime: metav1.NewTime(now.Add(-time.Minute)),
+			}),
+			config: tpuConfigWithTimeout,
+			wantCheck: kueue.AdmissionCheckState{
+				Name:                "check",
+				State:               kueue.CheckStateRetry,
+				Message:             "the topology was not assigned within 60s after the check became Ready",
+				RequeueAfterSeconds: new(int32(60)),
+			},
+			wantTransitioned: true,
+			wantNoBuffers:    []string{trainerBufferName, loaderBufferName},
+		},
+		"ready when the buffers fit after the timeout passed": {
+			workload: reservedAt(baseWorkload.Clone().Obj(), now.Add(-time.Hour)),
+			config:   gpuConfigWithTimeout,
+			buffers: []*autoscaling.CapacityBuffer{
+				makeCapacityBuffer(trainerBufferName, "check", "trainer", now, provisioningCondition(metav1.ConditionTrue, ReasonFitsExistingCapacity)),
+			},
+			wantCheck:        kueue.AdmissionCheckState{Name: "check", State: kueue.CheckStateReady, Message: buffersReadyMessage, PodSetUpdates: gatedTrainer},
+			wantTransitioned: true,
+			wantBuffers:      map[string]int32{trainerBufferName: 0},
+		},
+		"keeps a ready check after the timeout when the topology is not delayed": {
+			workload: reservedAt(baseWorkload.Clone().AdmissionChecks(readyCheck).Obj(), now.Add(-time.Hour)),
+			config:   gpuConfigWithTimeout,
 			buffers: []*autoscaling.CapacityBuffer{
 				makeCapacityBuffer(trainerBufferName, "check", "trainer", now, provisioningCondition(metav1.ConditionTrue, ReasonFitsExistingCapacity)),
 			},
@@ -448,22 +685,44 @@ func TestReconcile(t *testing.T) {
 			wantCheck:     kueue.AdmissionCheckState{Name: "check", State: kueue.CheckStatePending},
 			wantNoBuffers: []string{trainerBufferName},
 		},
+		"keeps a PodTemplate that only differs by API defaults": {
+			workload:            workloadWithImage.DeepCopy(),
+			config:              gpuConfig,
+			podTemplates:        []*corev1.PodTemplate{apiDefaultedTemplate.DeepCopy()},
+			wantCheck:           kueue.AdmissionCheckState{Name: "check", State: kueue.CheckStatePending, Message: buffersPendingMessage},
+			wantBuffers:         map[string]int32{trainerBufferName: 4},
+			wantNodeSelector:    map[string]map[string]string{trainerBufferName: {"pool": "gpu"}},
+			wantTolerations:     map[string][]corev1.Toleration{trainerBufferName: {gpuToleration}},
+			wantKeptTemplateUID: keptTemplateUID,
+		},
+		"replaces a PodTemplate when explicit ImagePullPolicy differs": {
+			workload:                workloadWithImage.DeepCopy(),
+			config:                  gpuConfig,
+			podTemplates:            []*corev1.PodTemplate{divergentPullPolicyTemplate.DeepCopy()},
+			wantCheck:               kueue.AdmissionCheckState{Name: "check", State: kueue.CheckStatePending, Message: buffersPendingMessage},
+			wantBuffers:             map[string]int32{trainerBufferName: 4},
+			wantNodeSelector:        map[string]map[string]string{trainerBufferName: {"pool": "gpu"}},
+			wantTolerations:         map[string][]corev1.Toleration{trainerBufferName: {gpuToleration}},
+			wantReplacedTemplateUID: staleTemplateUID,
+		},
 		"replaces a PodTemplate left from an admission onto another flavor": {
 			workload: baseWorkload.Clone().Obj(),
 			config:   gpuConfig,
 			podTemplates: []*corev1.PodTemplate{{
 				Name:            trainerBufferName,
 				Namespace:       testNamespace,
+				UID:             staleTemplateUID,
 				OwnerReferences: makeCapacityBuffer(trainerBufferName, "check", "trainer", now).OwnerReferences,
 				Template: corev1.PodTemplateSpec{Spec: corev1.PodSpec{
 					NodeSelector: map[string]string{"pool": "cpu"},
 					Containers:   []corev1.Container{{Name: "c", Image: "image"}},
 				}},
 			}},
-			wantCheck:        kueue.AdmissionCheckState{Name: "check", State: kueue.CheckStatePending, Message: buffersPendingMessage},
-			wantBuffers:      map[string]int32{trainerBufferName: 4},
-			wantNodeSelector: map[string]map[string]string{trainerBufferName: {"pool": "gpu"}},
-			wantTolerations:  map[string][]corev1.Toleration{trainerBufferName: {gpuToleration}},
+			wantCheck:               kueue.AdmissionCheckState{Name: "check", State: kueue.CheckStatePending, Message: buffersPendingMessage},
+			wantBuffers:             map[string]int32{trainerBufferName: 4},
+			wantNodeSelector:        map[string]map[string]string{trainerBufferName: {"pool": "gpu"}},
+			wantTolerations:         map[string][]corev1.Toleration{trainerBufferName: {gpuToleration}},
+			wantReplacedTemplateUID: staleTemplateUID,
 		},
 		"does not replace a PodTemplate owned by another workload": {
 			workload:             baseWorkload.Clone().Obj(),
@@ -578,6 +837,9 @@ func TestReconcile(t *testing.T) {
 			}
 			wantCheck := tc.wantCheck
 			wantCheck.LastTransitionTime = earlier
+			if !tc.wantTransitionTime.IsZero() {
+				wantCheck.LastTransitionTime = tc.wantTransitionTime
+			}
 			if tc.wantTransitioned {
 				wantCheck.LastTransitionTime = metav1.NewTime(now)
 			}
@@ -636,6 +898,24 @@ func TestReconcile(t *testing.T) {
 				}
 			}
 
+			if tc.wantKeptTemplateUID != "" {
+				pt := &corev1.PodTemplate{}
+				if err := k8sClient.Get(ctx, client.ObjectKey{Namespace: testNamespace, Name: trainerBufferName}, pt); err != nil {
+					t.Errorf("Getting PodTemplate %q: %v", trainerBufferName, err)
+				} else if pt.UID != tc.wantKeptTemplateUID {
+					t.Errorf("PodTemplate %q was replaced, got uid %q, want %q", trainerBufferName, pt.UID, tc.wantKeptTemplateUID)
+				}
+			}
+
+			if tc.wantReplacedTemplateUID != "" {
+				pt := &corev1.PodTemplate{}
+				if err := k8sClient.Get(ctx, client.ObjectKey{Namespace: testNamespace, Name: trainerBufferName}, pt); err != nil {
+					t.Errorf("Getting PodTemplate %q: %v", trainerBufferName, err)
+				} else if pt.UID == tc.wantReplacedTemplateUID {
+					t.Errorf("PodTemplate %q was not replaced, kept uid %q", trainerBufferName, pt.UID)
+				}
+			}
+
 			var gotGatedPods []string
 			for _, pod := range tc.pods {
 				got := &corev1.Pod{}
@@ -648,6 +928,130 @@ func TestReconcile(t *testing.T) {
 			}
 			if diff := cmp.Diff(tc.wantGatedPods, gotGatedPods, cmpopts.SortSlices(func(a, b string) bool { return a < b })); diff != "" {
 				t.Errorf("Unexpected gated Pods (-want/+got):\n%s", diff)
+			}
+		})
+	}
+}
+
+func TestReconcileWithTwoChecks(t *testing.T) {
+	now := time.Now().Truncate(time.Second)
+	failingBufferName := CapacityBufferName("wl", "failing", "trainer")
+	injectedErr := apierrors.NewInternalError(errors.New("injected create error"))
+
+	cases := map[string]struct {
+		// failingFirst evaluates the failing check before the expired one.
+		failingFirst   bool
+		foreignBuffers []*autoscaling.CapacityBuffer
+		// createErr is returned when creating the failing check's PodTemplate.
+		createErr      error
+		wantForeignErr *foreignObjectError
+	}{
+		"a foreign CapacityBuffer blocks the check after the expired one": {
+			foreignBuffers: []*autoscaling.CapacityBuffer{makeCapacityBuffer(failingBufferName, "failing", "trainer", now)},
+			wantForeignErr: &foreignObjectError{kind: "CapacityBuffer", name: failingBufferName},
+		},
+		"a foreign CapacityBuffer blocks the check before the expired one": {
+			failingFirst:   true,
+			foreignBuffers: []*autoscaling.CapacityBuffer{makeCapacityBuffer(failingBufferName, "failing", "trainer", now)},
+			wantForeignErr: &foreignObjectError{kind: "CapacityBuffer", name: failingBufferName},
+		},
+		"creating the objects of the check after the expired one fails": {
+			createErr: injectedErr,
+		},
+		"creating the objects of the check before the expired one fails": {
+			failingFirst: true,
+			createErr:    injectedErr,
+		},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			ctx, _ := utiltesting.ContextWithLog(t)
+			checks := []kueue.AdmissionCheckState{
+				{Name: "expired", State: kueue.CheckStatePending},
+				{Name: "failing", State: kueue.CheckStatePending},
+			}
+			if tc.failingFirst {
+				checks[0], checks[1] = checks[1], checks[0]
+			}
+			wl := reservedAt(utiltestingapi.MakeWorkload("wl", testNamespace).
+				PodSets(*utiltestingapi.MakePodSet("trainer", 1).Request(gpuResource, "1").Obj()).
+				ReserveQuotaAt(utiltestingapi.MakeAdmission("cq").PodSets(kueue.PodSetAssignment{
+					Name:    "trainer",
+					Flavors: map[corev1.ResourceName]kueue.ResourceFlavorReference{gpuResource: "gpu-flavor"},
+					Count:   new(int32(1)),
+				}).Obj(), now).
+				AdmissionChecks(checks...).
+				Obj(), now.Add(-time.Minute))
+			objs := []client.Object{
+				wl,
+				utiltestingapi.MakeAdmissionCheck("expired").
+					ControllerName(kueuealpha.CapacityBufferControllerName).
+					Parameters(kueue.SchemeGroupVersion.Group, "CapacityBufferConfig", "expired-config").
+					Obj(),
+				utiltestingapi.MakeAdmissionCheck("failing").
+					ControllerName(kueuealpha.CapacityBufferControllerName).
+					Parameters(kueue.SchemeGroupVersion.Group, "CapacityBufferConfig", "failing-config").
+					Obj(),
+				&kueuealpha.CapacityBufferConfig{
+					Name: "expired-config",
+					Spec: kueuealpha.CapacityBufferConfigSpec{ManagedResources: []corev1.ResourceName{gpuResource}, TimeoutSeconds: new(int32(60))},
+				},
+				&kueuealpha.CapacityBufferConfig{
+					Name: "failing-config",
+					Spec: kueuealpha.CapacityBufferConfigSpec{ManagedResources: []corev1.ResourceName{gpuResource}},
+				},
+				utiltestingapi.MakeResourceFlavor("gpu-flavor").Obj(),
+			}
+			for _, cb := range tc.foreignBuffers {
+				cb.OwnerReferences[0].Name = "other"
+				cb.OwnerReferences[0].UID = "other-uid"
+				objs = append(objs, cb)
+			}
+			funcs := interceptor.Funcs{SubResourceApply: utiltesting.TreatSSAAsStrategicMergeForApplyConfiguration}
+			if tc.createErr != nil {
+				funcs.Create = func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.CreateOption) error {
+					if _, isPodTemplate := obj.(*corev1.PodTemplate); isPodTemplate && obj.GetName() == failingBufferName {
+						return tc.createErr
+					}
+					return c.Create(ctx, obj, opts...)
+				}
+			}
+			k8sClient := fake.NewClientBuilder().
+				WithScheme(newScheme()).
+				WithObjects(objs...).
+				WithIndex(&corev1.Pod{}, indexer.WorkloadSliceNameKey, indexer.IndexPodWorkloadSliceName).
+				WithStatusSubresource(wl).
+				WithInterceptorFuncs(funcs).
+				Build()
+			controller, err := NewController(k8sClient, &utiltesting.EventRecorder{}, nil)
+			if err != nil {
+				t.Fatalf("Setting up the capacity buffer controller: %v", err)
+			}
+			controller.clock = testingclock.NewFakeClock(now)
+
+			// The failure of one check must not hide the timeout of the other.
+			_, err = controller.Reconcile(ctx, reconcile.Request{NamespacedName: client.ObjectKeyFromObject(wl)})
+			if tc.createErr != nil && !errors.Is(err, tc.createErr) {
+				t.Errorf("Expected the injected create error, got: %v", err)
+			}
+			if tc.wantForeignErr != nil {
+				if gotErr, ok := errors.AsType[*foreignObjectError](err); !ok || *gotErr != *tc.wantForeignErr {
+					t.Errorf("Expected %v, got: %v", tc.wantForeignErr, err)
+				}
+			}
+
+			got := &kueue.Workload{}
+			if err := k8sClient.Get(ctx, client.ObjectKeyFromObject(wl), got); err != nil {
+				t.Fatalf("Getting the workload: %v", err)
+			}
+			wantStates := map[kueue.AdmissionCheckReference]kueue.CheckState{
+				"expired": kueue.CheckStateRetry,
+				"failing": kueue.CheckStatePending,
+			}
+			for name, want := range wantStates {
+				if state := admissioncheck.FindAdmissionCheck(got.Status.AdmissionChecks, name); state == nil || state.State != want {
+					t.Errorf("Unexpected state of check %q, want %s, got %+v", name, want, state)
+				}
 			}
 		})
 	}

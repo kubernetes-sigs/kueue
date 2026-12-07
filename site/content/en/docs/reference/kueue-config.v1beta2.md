@@ -90,7 +90,9 @@ true and the job's namespace matches ManagedJobsNamespaceSelector.</p>
    <p>WaitForPodsReady is configuration to provide a time-based all-or-nothing
 scheduling semantics for Jobs, by ensuring all pods are ready (running
 and passing the readiness probe) within the specified time. If the timeout
-is exceeded, then the workload is evicted.</p>
+is exceeded, then the workload is evicted.
+Defaults to empty, which enables it with the defaults of each field.
+Enabling the DisableWaitForPodsReady feature gate disables it.</p>
 </td>
 </tr>
 <tr><td><code>clientConnection</code><br/>
@@ -128,6 +130,13 @@ integrations (including K8S job).</p>
 </td>
 <td>
    <p>admissionFairSharing indicates configuration of FairSharing with the <code>AdmissionTime</code> mode on</p>
+</td>
+</tr>
+<tr><td><code>inadmissibleWorkloadRequeuer</code><br/>
+<a href="#config-kueue-x-k8s-io-v1beta2-InadmissibleWorkloadRequeuer"><code>InadmissibleWorkloadRequeuer</code></a>
+</td>
+<td>
+   <p>InadmissibleWorkloadRequeuer configures how Kueue requeues inadmissible workloads.</p>
 </td>
 </tr>
 <tr><td><code>resources</code> <B>[Required]</B><br/>
@@ -929,6 +938,42 @@ newest start time first.</li>
 </tbody>
 </table>
 
+## `InadmissibleWorkloadRequeuer`     {#config-kueue-x-k8s-io-v1beta2-InadmissibleWorkloadRequeuer}
+    
+
+**Appears in:**
+
+- [Configuration](#config-kueue-x-k8s-io-v1beta2-Configuration)
+
+
+<p>InadmissibleWorkloadRequeuer defines how Kueue requeues inadmissible workloads.</p>
+
+
+<table class="table">
+<thead><tr><th width="30%">Field</th><th>Description</th></tr></thead>
+<tbody>
+    
+  
+<tr><td><code>batchPeriod</code><br/>
+<a href="https://kubernetes.io/docs/reference/generated/kubernetes-api/v1.28/#duration-v1-meta"><code>k8s.io/apimachinery/pkg/apis/meta/v1.Duration</code></a>
+</td>
+<td>
+   <p>BatchPeriod is how long Kueue waits after an event that may make
+inadmissible workloads admissible, such as a workload finishing or a
+ClusterQueue, Cohort, or ResourceFlavor changing, before it requeues the
+inadmissible workloads of the affected ClusterQueue.
+Events that arrive during the wait join the same requeue.</p>
+<p>A longer batch period lets the scheduler reach workloads deeper in large
+BestEffortFIFO ClusterQueues, where frequent events otherwise put the
+same inadmissible workloads back at the head in every scheduling cycle.</p>
+<p>Must be greater than 0s and must not exceed 10m.
+Defaults to 1s.
+Requires the ConfigurableInadmissibleWorkloadRequeuer feature gate.</p>
+</td>
+</tr>
+</tbody>
+</table>
+
 ## `IncrementalDispatcherConfig`     {#config-kueue-x-k8s-io-v1beta2-IncrementalDispatcherConfig}
     
 
@@ -1646,7 +1691,8 @@ which is used to ensure that all Pods are ready within the specified time.</p>
 <td>
    <p>Timeout defines the time for an admitted workload to reach the
 PodsReady=true condition. When the timeout is exceeded, the workload
-evicted and requeued in the same cluster queue.</p>
+is evicted and requeued in the same cluster queue.
+Defaults to 30 minutes.</p>
 </td>
 </tr>
 <tr><td><code>blockAdmission</code><br/>

@@ -20,6 +20,7 @@ updates:
     directories:
       - "/"
       - "/hack/tools"
+      - "/test/helm"
       - "/cmd/kueueviz/backend"
     schedule:
       interval: "weekly"
@@ -55,7 +56,9 @@ updates:
       - "area/dependency"
 
   - package-ecosystem: "github-actions"
-    directory: "/"
+    directories:
+      - "/"
+      - "/.github/actions/*"
     schedule:
       interval: "daily"
     labels:

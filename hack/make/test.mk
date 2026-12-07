@@ -17,6 +17,7 @@ ifeq ($(shell uname),Darwin)
 endif
 
 GO_TEST_FLAGS ?= -race
+UNIT_TEST_TIMEOUT ?= 11m
 
 # ENVTEST_K8S_VERSION refers to the version of kubebuilder assets to be downloaded by envtest binary.
 ENVTEST_K8S_VERSION ?= 1.37
@@ -35,6 +36,8 @@ TEST_LOG_LEVEL ?= -3
 # set this value to 1 to run without parallelism.
 INTEGRATION_NPROCS ?= 5
 INTEGRATION_NPROCS_MULTIKUEUE ?= 3
+# Build shared dependencies once before compiling the next MultiKueue suite.
+INTEGRATION_COMPILERS_MULTIKUEUE ?= 1
 # Folder where the integration tests are located.
 ifdef INTEGRATION_TOTAL_SHARDS
 INTEGRATION_TARGET := $(shell ./hack/testing/shard-integration-tests.sh $(INTEGRATION_SHARD_INDEX) $(INTEGRATION_TOTAL_SHARDS))
@@ -123,7 +126,7 @@ test: gotestsum ## Run tests. Set UNIT_TOTAL_SHARDS and UNIT_SHARD_INDEX to run 
 # Otherwise the report only goes to stderr, which gotestsum discards when a package
 # fails under -race without an attributed test failure (kueue issue 13290). The file is
 # written only when a race is actually detected, so green runs stay clean.
-	GORACE="log_path=$(ARTIFACTS)/race$(OPTIONAL_SHARD_SUFFIX)" TEST_LOG_LEVEL=$(TEST_LOG_LEVEL) $(GOTESTSUM) --junitfile $(ARTIFACTS)/junit$(OPTIONAL_SHARD_SUFFIX).xml -- $(GOFLAGS) $(GO_TEST_FLAGS) $(UNIT_TEST_PACKAGES) -coverpkg=$(GO_TEST_TARGET)/... -coverprofile $(ARTIFACTS)/cover$(OPTIONAL_SHARD_SUFFIX).out
+	GORACE="log_path=$(ARTIFACTS)/race$(OPTIONAL_SHARD_SUFFIX)" TEST_LOG_LEVEL=$(TEST_LOG_LEVEL) $(GOTESTSUM) --junitfile $(ARTIFACTS)/junit$(OPTIONAL_SHARD_SUFFIX).xml -- $(GOFLAGS) -timeout=$(UNIT_TEST_TIMEOUT) $(GO_TEST_FLAGS) $(UNIT_TEST_PACKAGES) -coverpkg=$(GO_TEST_TARGET)/... -coverprofile $(ARTIFACTS)/cover$(OPTIONAL_SHARD_SUFFIX).out
 # -coverpkg repeats each block once per test binary, so merge duplicate blocks by
 # summing their counts to keep filtered.cov small. Local sharded runs overwrite filtered.cov.
 	grep -Ev '$(UNIT_COVERAGE_EXCLUDE)' "$(ARTIFACTS)/cover$(OPTIONAL_SHARD_SUFFIX).out" \
@@ -206,7 +209,7 @@ test-multikueue-integration: compile-crd-manifests envtest ginkgo dep-crds ginkg
 	TEST_LOG_LEVEL=$(TEST_LOG_LEVEL) API_LOG_LEVEL=$(INTEGRATION_API_LOG_LEVEL) \
 	GORACE="log_path=$(ARTIFACTS)/race" \
 	GOTRACEBACK=system \
-	$(GINKGO) $(INTEGRATION_FILTERS) $(GINKGO_ARGS) $(GOFLAGS) -procs=$(INTEGRATION_NPROCS_MULTIKUEUE) --race --json-report=multikueue-integration.json --output-interceptor-mode=none --output-dir=$(ARTIFACTS) -v $(INTEGRATION_TARGET_MULTIKUEUE)
+	$(GINKGO) $(INTEGRATION_FILTERS) $(GINKGO_ARGS) $(GOFLAGS) -compilers=$(INTEGRATION_COMPILERS_MULTIKUEUE) -procs=$(INTEGRATION_NPROCS_MULTIKUEUE) --race --json-report=multikueue-integration.json --output-interceptor-mode=none --output-dir=$(ARTIFACTS) -v $(INTEGRATION_TARGET_MULTIKUEUE)
 	$(BIN_DIR)/ginkgo-top -i $(ARTIFACTS)/multikueue-integration.json > $(ARTIFACTS)/multikueue-integration-top.yaml
 
 .PHONY: test-e2e-baseline-helm
@@ -272,9 +275,21 @@ test-multikueue-e2e-sequential-shard-0: test-multikueue-e2e-sequential
 test-multikueue-e2e-sequential-shard-1: GINKGO_ARGS=--label-filter=shard-1
 test-multikueue-e2e-sequential-shard-1: test-multikueue-e2e-sequential
 
-.PHONY: test-multikueue-e2e-helm
-test-multikueue-e2e-helm: E2E_USE_HELM=true
-test-multikueue-e2e-helm: helm test-multikueue-e2e
+.PHONY: test-multikueue-e2e-baseline-helm
+test-multikueue-e2e-baseline-helm: E2E_USE_HELM=true
+test-multikueue-e2e-baseline-helm: helm test-multikueue-e2e-baseline ## Run the baseline MultiKueue e2e test suite using Helm.
+
+.PHONY: test-multikueue-e2e-extended-helm
+test-multikueue-e2e-extended-helm: E2E_USE_HELM=true
+test-multikueue-e2e-extended-helm: helm test-multikueue-e2e-extended ## Run the extended MultiKueue e2e test suite using Helm.
+
+.PHONY: test-multikueue-e2e-sequential-helm
+test-multikueue-e2e-sequential-helm: E2E_USE_HELM=true
+test-multikueue-e2e-sequential-helm: helm test-multikueue-e2e-sequential ## Run the sequential MultiKueue e2e test suite using Helm.
+
+.PHONY: test-multikueue-e2e-extended-ray-autoscaling-helm
+test-multikueue-e2e-extended-ray-autoscaling-helm: E2E_USE_HELM=true
+test-multikueue-e2e-extended-ray-autoscaling-helm: helm test-multikueue-e2e-extended-ray-autoscaling ## Run the extended MultiKueue Ray autoscaling e2e test suite using Helm.
 
 # Assign Shard 0 variables to all parent suites AND all shard-0 targets
 TEST_E2E_SHARD_0_TARGETS := test-e2e-extended test-e2e-extended-shard-0 test-tas-e2e-extended test-tas-e2e-extended-shard-0
@@ -507,6 +522,10 @@ test-e2e-dra-baseline: setup-e2e-env helm run-test-e2e-dra-baseline-$(E2E_KIND_V
 .PHONY: test-e2e-multikueue-dra
 test-e2e-multikueue-dra: setup-e2e-env helm run-test-e2e-multikueue-dra-$(E2E_KIND_VERSION:kindest/node:v%=%) ## Run the MultiKueue Dynamic Resource Allocation (DRA) e2e test suite.
 
+.PHONY: test-e2e-multikueue-dra-helm
+test-e2e-multikueue-dra-helm: E2E_USE_HELM=true
+test-e2e-multikueue-dra-helm: test-e2e-multikueue-dra ## Run the MultiKueue Dynamic Resource Allocation (DRA) e2e test suite using Helm.
+
 run-test-e2e-baseline-%: K8S_VERSION = $(@:run-test-e2e-baseline-%=%)
 run-test-e2e-baseline-%:
 	@echo Running baseline e2e for k8s ${K8S_VERSION}
@@ -680,8 +699,10 @@ run-test-e2e-dra-baseline-%:
 		E2E_SKIP_REINSTALL=$(E2E_SKIP_REINSTALL) \
 		E2E_ENFORCE_OPERATOR_UPDATE=$(E2E_ENFORCE_OPERATOR_UPDATE) \
 		KIND_CLUSTER_FILE="kind-cluster.yaml" E2E_TARGET_FOLDER="dra/whole-device" \
+		E2E_CONFIG_FOLDER="dra/whole-device" \
 		DRA_EXAMPLE_DRIVER_VERSION=$(DRA_EXAMPLE_DRIVER_VERSION) \
 		TEST_LOG_LEVEL=$(TEST_LOG_LEVEL) \
+		E2E_USE_HELM=$(E2E_USE_HELM) \
 		./hack/testing/e2e-test.sh
 
 run-test-e2e-multikueue-dra-%: K8S_VERSION = $(@:run-test-e2e-multikueue-dra-%=%)
@@ -694,7 +715,9 @@ run-test-e2e-multikueue-dra-%:
 		E2E_ENFORCE_OPERATOR_UPDATE=$(E2E_ENFORCE_OPERATOR_UPDATE) \
 		DRA_EXAMPLE_DRIVER_VERSION=$(DRA_EXAMPLE_DRIVER_VERSION) \
 		E2E_TARGET_FOLDER="multikueue/dra" \
+		E2E_CONFIG_FOLDER="dra/whole-device" \
 		TEST_LOG_LEVEL=$(TEST_LOG_LEVEL) \
+		E2E_USE_HELM=$(E2E_USE_HELM) \
 		./hack/testing/e2e-multikueue-test.sh
 
 .PHONY: test-e2e-dra-counter
@@ -709,9 +732,11 @@ run-test-e2e-dra-counter-%:
 		E2E_SKIP_REINSTALL=$(E2E_SKIP_REINSTALL) \
 		E2E_ENFORCE_OPERATOR_UPDATE=$(E2E_ENFORCE_OPERATOR_UPDATE) \
 		KIND_CLUSTER_FILE="kind-cluster.yaml" E2E_TARGET_FOLDER="dra/counter" \
+		E2E_CONFIG_FOLDER="dra/counter" \
 		DRA_EXAMPLE_DRIVER_VERSION=$(DRA_EXAMPLE_DRIVER_VERSION) \
 		DRA_GPU_PARTITIONS=4 \
 		TEST_LOG_LEVEL=$(TEST_LOG_LEVEL) \
+		E2E_USE_HELM=$(E2E_USE_HELM) \
 		./hack/testing/e2e-test.sh
 
 .PHONY: test-e2e-dra-capacity
@@ -726,9 +751,30 @@ run-test-e2e-dra-capacity-%:
 		E2E_SKIP_REINSTALL=$(E2E_SKIP_REINSTALL) \
 		E2E_ENFORCE_OPERATOR_UPDATE=$(E2E_ENFORCE_OPERATOR_UPDATE) \
 		KIND_CLUSTER_FILE="kind-cluster.yaml" E2E_TARGET_FOLDER="dra/capacity" \
+		E2E_CONFIG_FOLDER="dra/capacity" \
 		DRA_EXAMPLE_DRIVER_VERSION=$(DRA_EXAMPLE_DRIVER_VERSION) \
 		DRA_GPU_ALLOW_MULTIPLE_ALLOCATIONS=true \
 		TEST_LOG_LEVEL=$(TEST_LOG_LEVEL) \
+		E2E_USE_HELM=$(E2E_USE_HELM) \
+		./hack/testing/e2e-test.sh
+
+.PHONY: test-e2e-dra-tas
+test-e2e-dra-tas: setup-e2e-env helm run-test-e2e-dra-tas-$(E2E_KIND_VERSION:kindest/node:v%=%)
+
+run-test-e2e-dra-tas-%: K8S_VERSION = $(@:run-test-e2e-dra-tas-%=%)
+run-test-e2e-dra-tas-%:
+	@echo Running DRA device feasibility with TAS e2e for k8s ${K8S_VERSION}
+	E2E_KIND_VERSION="kindest/node:v$(K8S_VERSION)" KIND_CLUSTER_NAME=$(KIND_CLUSTER_NAME) \
+		ARTIFACTS="$(ARTIFACTS)/$@" IMAGE_TAG=$(IMAGE_TAG) GINKGO_ARGS="$(E2E_GINKGO_ARGS)" \
+		E2E_MODE=$(E2E_MODE) \
+		E2E_SKIP_REINSTALL=$(E2E_SKIP_REINSTALL) \
+		E2E_ENFORCE_OPERATOR_UPDATE=$(E2E_ENFORCE_OPERATOR_UPDATE) \
+		KIND_CLUSTER_FILE="kind-cluster.yaml" E2E_TARGET_FOLDER="dra/tas" \
+		E2E_CONFIG_FOLDER="dra/tas" \
+		DRA_EXAMPLE_DRIVER_VERSION=$(DRA_EXAMPLE_DRIVER_VERSION) \
+		DRA_GPU_NUM_DEVICES=2 \
+		TEST_LOG_LEVEL=$(TEST_LOG_LEVEL) \
+		E2E_USE_HELM=$(E2E_USE_HELM) \
 		./hack/testing/e2e-test.sh
 
 run-test-e2e-multikueue-sequential-%: K8S_VERSION = $(@:run-test-e2e-multikueue-sequential-%=%)
@@ -1037,8 +1083,8 @@ run-large-scale-performance-scheduler-in-cluster: envtest performance-scheduler-
 
 .PHONY: ginkgo-top
 ginkgo-top:
-	cd $(TOOLS_DIR) && $(NETWORK_INSTALL_RETRY) $(GO_CMD) mod download && \
-	$(GO_BUILD_ENV) $(GO_CMD) build -ldflags="$(LD_FLAGS)" -o $(BIN_DIR)/ginkgo-top ./ginkgo-top
+# Let Go fetch only this report tool's dependencies rather than every pinned tool.
+	cd $(TOOLS_DIR) && $(NETWORK_INSTALL_RETRY) $(GO_BUILD_ENV) $(GO_CMD) build -mod=readonly -ldflags="$(LD_FLAGS)" -o $(BIN_DIR)/ginkgo-top ./ginkgo-top
 
 .PHONY: setup-e2e-env
 # helm is added here only for an E2E_USE_HELM=true override; the -helm, Spark operator and DRA targets depend on it directly.

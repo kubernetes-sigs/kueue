@@ -18,10 +18,10 @@ package waitforpodsready
 
 import (
 	"math"
-	"reflect"
 	"testing"
 	"time"
 
+	"github.com/google/go-cmp/cmp"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/component-base/featuregate"
 
@@ -152,8 +152,9 @@ func TestRecoveryTimeout(t *testing.T) {
 	for name, tc := range testCases {
 		t.Run(name, func(t *testing.T) {
 			features.SetFeatureGatesDuringTest(t, tc.featureGates)
-			if got := RecoveryTimeout(tc.cfg); !reflect.DeepEqual(got, tc.want) {
-				t.Errorf("RecoveryTimeout() = %v, want %v", got, tc.want)
+			got := RecoveryTimeout(tc.cfg)
+			if diff := cmp.Diff(tc.want, got); diff != "" {
+				t.Errorf("RecoveryTimeout() mismatch (-want,+got):\n%s", diff)
 			}
 		})
 	}
@@ -251,11 +252,11 @@ func TestParseAnnotation(t *testing.T) {
 			if err != nil {
 				gotErrMsg = err.Error()
 			}
-			if gotErrMsg != tc.wantErrMsg {
-				t.Errorf("ParseAnnotation() error = %q, want %q", gotErrMsg, tc.wantErrMsg)
+			if diff := cmp.Diff(tc.wantErrMsg, gotErrMsg); diff != "" {
+				t.Errorf("ParseAnnotation() error mismatch (-want,+got):\n%s", diff)
 			}
-			if !reflect.DeepEqual(got, tc.want) {
-				t.Errorf("ParseAnnotation() = %v, want %v", got, tc.want)
+			if diff := cmp.Diff(tc.want, got); diff != "" {
+				t.Errorf("ParseAnnotation() mismatch (-want,+got):\n%s", diff)
 			}
 		})
 	}
@@ -309,11 +310,11 @@ func TestParseWaitForPodsReady(t *testing.T) {
 			if err != nil {
 				gotErrMsg = err.Error()
 			}
-			if gotErrMsg != tc.wantErrMsg {
-				t.Errorf("ParseWaitForPodsReady() error = %q, want %q", gotErrMsg, tc.wantErrMsg)
+			if diff := cmp.Diff(tc.wantErrMsg, gotErrMsg); diff != "" {
+				t.Errorf("ParseWaitForPodsReady() error mismatch (-want,+got):\n%s", diff)
 			}
-			if !reflect.DeepEqual(got, tc.want) {
-				t.Errorf("ParseWaitForPodsReady() = %v, want %v", got, tc.want)
+			if diff := cmp.Diff(tc.want, got); diff != "" {
+				t.Errorf("ParseWaitForPodsReady() mismatch (-want,+got):\n%s", diff)
 			}
 		})
 	}

@@ -122,7 +122,7 @@ var _ jobframework.JobReconcilerInterface = (*Reconciler)(nil)
 func (r *Reconciler) SetupWithManager(mgr ctrl.Manager) error {
 	mgr.GetLogger().WithName(r.logName).V(1).Info("Setting up DisaggregatedSet reconciler")
 
-	return ctrl.NewControllerManagedBy(mgr).
+	b := ctrl.NewControllerManagedBy(mgr).
 		For(&disaggregatedsetv1.DisaggregatedSet{}, builder.WithPredicates(r)).
 		Named(controllerName).
 		Watches(&kueue.Workload{}, &workloadHandler{}).
@@ -131,8 +131,8 @@ func (r *Reconciler) SetupWithManager(mgr ctrl.Manager) error {
 		Watches(&appsv1.StatefulSet{}, &childDeletionHandler{}).
 		WithOptions(controller.Options{
 			LogConstructor: roletracker.NewLogConstructor(r.roleTracker, "disaggregatedset-reconciler"),
-		}).
-		Complete(r)
+		})
+	return jobframework.WatchWorkloadPriorityClasses(b, mgr.GetClient(), gvk, nil).Complete(r)
 }
 
 // +kubebuilder:rbac:groups=disaggregatedset.x-k8s.io,resources=disaggregatedsets,verbs=get;list;watch
@@ -260,13 +260,13 @@ func (r *Reconciler) createWorkload(ctx context.Context, ds *disaggregatedsetv1.
 	if err := jobframework.PrepareWorkloadPriority(ctx, r.client, r.record, ds, wl, nil); err != nil {
 		return fmt.Errorf("preparing the priority of Workload %s of slice %d: %w", wlRef, slice, err)
 	}
-	if err := r.client.Create(ctx, wl); err != nil {
+	created, err := workload.Create(ctx, r.client, r.record, ds, gvk.Kind, wl, jobframework.RecordLocalQueueMetrics(r.queues, wl), r.customLabels, r.roleTracker)
+	if err != nil {
 		return fmt.Errorf("creating Workload %s of slice %d: %w", wlRef, slice, err)
 	}
-	log.V(3).Info("Created DisaggregatedSet Workload")
-	r.record.Eventf(ds, nil, corev1.EventTypeNormal, jobframework.ReasonCreatedWorkload, "CreatedWorkload",
-		"Created Workload: %v", workload.Key(wl))
-	jobframework.RecordWorkloadCreationLatency(ctx, ds, gvk.Kind, wl, r.queues, r.customLabels, r.roleTracker)
+	if created {
+		log.V(3).Info("Created DisaggregatedSet Workload")
+	}
 	return nil
 }
 

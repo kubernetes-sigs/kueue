@@ -123,7 +123,7 @@ type AdmissionScope struct {
 ```
 
 * When selecting candidates for admission groups all workloads from LQ to CQ or the
-topmost Cohort that is marked with AdmissionScope. Then sort them using criterias:
+topmost Cohort that is marked with AdmissionScope. Then sort them using criteria:
 
 - Usage vector  built from ConsumedResources from TopCohort to LQ
 - Priority
@@ -174,7 +174,7 @@ the half life decay time - after what time the current shared usage will decay t
 
 A = 1 - 0.5 ^ (sampling/half_life_decay)
 
-* Configuration will sit in FairSharing stuct in Kueue config. There will be the following modifications:
+* Configuration will sit in FairSharing struct in Kueue config. There will be the following modifications:
 
   - usageHalfLifeDecayTime - half life decay time of usage, as described above.
   - usageSamplingInterval - how often usage is calculated.
@@ -353,7 +353,7 @@ The implementation will be split into 2 subfeatures:
 Obviously, the second depends on the first to some extent. The first however may reach
 Beta/GA without starting the second.
 
-The graduation criterias are quite standard:
+The graduation criteria are quite standard:
 
 * Beta - positive feedback from Alpha, api seems reasonable.
 * GA - positive feedback, no bugs, no api changes needed.

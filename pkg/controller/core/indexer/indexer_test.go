@@ -35,7 +35,6 @@ import (
 	kueuealpha "sigs.k8s.io/kueue/apis/kueue/v1alpha1"
 	kueue "sigs.k8s.io/kueue/apis/kueue/v1beta2"
 	"sigs.k8s.io/kueue/pkg/controller/core/indexer"
-	"sigs.k8s.io/kueue/pkg/features"
 	utiltesting "sigs.k8s.io/kueue/pkg/util/testing"
 	utiltestingapi "sigs.k8s.io/kueue/pkg/util/testing/v1beta2"
 	testingdra "sigs.k8s.io/kueue/pkg/util/testingjobs/dra"
@@ -579,8 +578,6 @@ func (f *fakeFieldIndexer) IndexField(_ context.Context, obj client.Object, _ st
 }
 
 func TestSetupToleratesNoMatchErrorForDeviceClass(t *testing.T) {
-	features.SetFeatureGateDuringTest(t, features.KueueDRAIntegrationExtendedResource, true)
-
 	noMatchErr := &apimeta.NoKindMatchError{
 		GroupKind:        schema.GroupKind{Group: "resource.k8s.io", Kind: "DeviceClass"},
 		SearchedVersions: []string{"v1"},
@@ -673,6 +670,51 @@ func TestIndexWorkloadExtendedResources(t *testing.T) {
 				cmpopts.SortSlices(func(a, b string) bool { return a < b }),
 				cmpopts.EquateEmpty(),
 			); diff != "" {
+				t.Errorf("mismatch (-want +got):\n%s", diff)
+			}
+		})
+	}
+}
+
+func TestIndexWorkloadResourceClaimTemplates(t *testing.T) {
+	cases := map[string]struct {
+		obj  client.Object
+		want []string
+	}{
+		"non-Workload returns nil": {
+			obj:  utiltestingapi.MakeLocalQueue("lq", "ns").ClusterQueue("cq").Obj(),
+			want: nil,
+		},
+		"workload without resource claims returns nil": {
+			obj:  utiltestingapi.MakeWorkload("wl", "ns").Obj(),
+			want: nil,
+		},
+		"workload returns each template its PodSets reference once": {
+			obj: utiltestingapi.MakeWorkload("wl", "ns").
+				PodSets(
+					*utiltestingapi.MakePodSet("a", 1).
+						ResourceClaimTemplate("gpu", "tmpl-a").
+						ResourceClaimTemplate("nic", "tmpl-b").
+						Obj(),
+					*utiltestingapi.MakePodSet("b", 1).
+						ResourceClaimTemplate("gpu", "tmpl-a").
+						Obj(),
+				).
+				Obj(),
+			want: []string{"tmpl-a", "tmpl-b"},
+		},
+		"workload with only a ResourceClaim by name returns nil": {
+			obj: utiltestingapi.MakeWorkload("wl", "ns").
+				PodSets(*utiltestingapi.MakePodSet("a", 1).ResourceClaim("gpu", "claim").Obj()).
+				Obj(),
+			want: nil,
+		},
+	}
+
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			got := indexer.IndexWorkloadResourceClaimTemplates(tc.obj)
+			if diff := cmp.Diff(tc.want, got, cmpopts.SortSlices(func(a, b string) bool { return a < b })); diff != "" {
 				t.Errorf("mismatch (-want +got):\n%s", diff)
 			}
 		})

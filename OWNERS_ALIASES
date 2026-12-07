@@ -24,22 +24,40 @@ aliases:
     - mykysha
   concurrent-admission-reviewers:
     - ivnovakov
+  configurable-preemptions-reviewers:
+    - dkaluza
+  tas-reviewers:
+    - reruno
+  appwrapper-integration-approvers:
+    - mbobrovskyi
   deployment-integration-approvers:
     - mbobrovskyi
   deployment-integration-reviewers:
     - vladikkuzn
+  job-integration-approvers:
+    - mbobrovskyi
+  jobset-integration-approvers:
+    - mbobrovskyi
+  kubeflow-integration-approvers:
+    - mbobrovskyi
   leaderworkerset-integration-approvers:
     - mbobrovskyi
   leaderworkerset-integration-reviewers:
     - vladikkuzn
+  mpijob-integration-approvers:
+    - mbobrovskyi
   pod-integration-approvers:
     - mbobrovskyi
   pod-integration-reviewers:
     - vladikkuzn
+  ray-integration-approvers:
+    - mbobrovskyi
   statefulset-integration-approvers:
     - mbobrovskyi
   statefulset-integration-reviewers:
     - vladikkuzn
+  trainjob-integration-approvers:
+    - mbobrovskyi
   jobframework-implementation-approvers:
     - mbobrovskyi
   kueue-priority-booster-reviewers:
@@ -53,6 +71,8 @@ aliases:
     - mbobrovskyi
     - olekzabl
   test-reviewers:
+    - ekam-walia
+    - henry3260
     - ivnovakov
     - mykysha
     - reruno
@@ -75,6 +95,8 @@ aliases:
     - mbobrovskyi
   infra-reviewers:
     - vladikkuzn
+  stats-reviewers:
+    - reruno
   release-team:
     - mbobrovskyi
     - Singularity23x0

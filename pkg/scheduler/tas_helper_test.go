@@ -19,6 +19,7 @@ package scheduler
 import (
 	"context"
 	"fmt"
+	stdslices "slices"
 	"sync"
 	"testing"
 	"time"
@@ -30,6 +31,7 @@ import (
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/util/sets"
 	"k8s.io/component-base/featuregate"
+	"k8s.io/component-base/metrics/testutil"
 	"k8s.io/klog/v2"
 	testingclock "k8s.io/utils/clock/testing"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -43,7 +45,9 @@ import (
 	"sigs.k8s.io/kueue/pkg/cache/scheduler/was"
 	tasindexer "sigs.k8s.io/kueue/pkg/controller/tas/indexer"
 	"sigs.k8s.io/kueue/pkg/features"
+	"sigs.k8s.io/kueue/pkg/metrics"
 	preemptexpectations "sigs.k8s.io/kueue/pkg/scheduler/preemption/expectations"
+	"sigs.k8s.io/kueue/pkg/util/roletracker"
 	"sigs.k8s.io/kueue/pkg/util/routine"
 	"sigs.k8s.io/kueue/pkg/util/slices"
 	utiltesting "sigs.k8s.io/kueue/pkg/util/testing"
@@ -56,6 +60,7 @@ type tasScheduleForTASCase struct {
 	resourceTransformations []config.ResourceTransformation
 	nodes                   []corev1.Node
 	pods                    []corev1.Pod
+	tasPods                 []corev1.Pod
 	topologies              []kueue.Topology
 	admissionChecks         []kueue.AdmissionCheck
 	resourceFlavors         []kueue.ResourceFlavor
@@ -76,6 +81,9 @@ type tasScheduleForTASCase struct {
 	wantInadmissibleLeft map[kueue.ClusterQueueReference][]workload.Reference
 	// wantEvents asserts on the events, the comparison options are passed by eventCmpOpts
 	wantEvents []utiltesting.EventRecord
+	// wantTASNodeReplacements, when non-nil, is kueue_tas_node_replacements_total
+	// after this cycle, keyed by ClusterQueue and result.
+	wantTASNodeReplacements map[string]map[string]int
 	// eventCmpOpts are the comparison options for the events
 	eventCmpOpts cmp.Options
 
@@ -142,19 +150,22 @@ func runScheduleForTASCases(t *testing.T, queues []kueue.LocalQueue, now time.Ti
 				),
 				func(t *testing.T) {
 					features.SetFeatureGatesDuringTest(t, scenario)
-					features.SetFeatureGatesDuringTest(t, tc.featureGates)
+					if len(tc.featureGates) > 0 {
+						features.SetFeatureGatesDuringTest(t, tc.featureGates)
+					}
+					metrics.TASNodeReplacementsTotal.Reset()
 					ctx, log := utiltesting.ContextWithLog(t)
 					testWls := make([]kueue.Workload, 0, len(tc.workloads))
 					for _, wl := range tc.workloads {
 						testWls = append(testWls, *wl.DeepCopy())
 					}
 
-					clientBuilder := utiltesting.NewClientBuilder().
+					clientBuilder := newSchedulerClientBuilder().
 						WithLists(
 							&kueue.AdmissionCheckList{Items: tc.admissionChecks},
 							&kueue.WorkloadList{Items: testWls},
 							&kueue.TopologyList{Items: tc.topologies},
-							&corev1.PodList{Items: tc.pods},
+							&corev1.PodList{Items: stdslices.Concat(tc.pods, tc.tasPods)},
 							&corev1.NodeList{Items: tc.nodes},
 							&kueue.LocalQueueList{Items: queues}).
 						WithObjects(utiltesting.MakeNamespace("default")).
@@ -243,6 +254,11 @@ func runScheduleForTASCases(t *testing.T, queues []kueue.LocalQueue, now time.Ti
 					}
 					for _, pod := range tc.pods {
 						cqCache.TASCache().UpdateNonTASUsage(&pod, log)
+						cqCache.TrackPod(ctx, &pod)
+					}
+					for _, pod := range tc.tasPods {
+						cqCache.TASCache().UpdateTASPodUsage(&pod, log)
+						cqCache.TrackPod(ctx, &pod)
 					}
 					initiallyAdmittedWorkloads := sets.New[workload.Reference]()
 					for _, w := range testWls {
@@ -328,6 +344,17 @@ func runScheduleForTASCases(t *testing.T, queues []kueue.LocalQueue, now time.Ti
 					}
 					if diff := cmp.Diff(wantEvents, recorder.RecordedEvents, tc.eventCmpOpts...); diff != "" {
 						t.Errorf("unexpected events (-want/+got):\n%s", diff)
+					}
+					for cqName, resultWants := range tc.wantTASNodeReplacements {
+						for result, want := range resultWants {
+							val, err := testutil.GetCounterMetricValue(metrics.TASNodeReplacementsTotal.WithLabelValues(cqName, result, roletracker.RoleStandalone))
+							if err != nil {
+								t.Fatalf("tas_node_replacements_total cq=%s result=%s: %v", cqName, result, err)
+							}
+							if int(val) != want {
+								t.Errorf("tas_node_replacements_total cq=%s result=%s: got %d, want %d", cqName, result, int(val), want)
+							}
+						}
 					}
 				},
 			)

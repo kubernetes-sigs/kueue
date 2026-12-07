@@ -413,6 +413,21 @@ func TestValidateUpdate(t *testing.T) {
 			maxTimeoutOnWorkload: &metav1.Duration{Duration: 60 * time.Second},
 			featureGates:         map[featuregate.Feature]bool{features.WorkloadLevelWaitForPodsReady: true},
 		},
+		"unchanged wait-for-pods-ready annotation exceeding maxTimeoutOnWorkload is rejected when the job gains a queue": {
+			oldSparkApp: testSparkApp.Clone().Suspend(true).
+				Annotation(controllerconstants.WaitForPodsReadyAnnotation, `{"timeoutSeconds":3600}`).Obj(),
+			newSparkApp: testSparkApp.Clone().Suspend(true).Queue("local-queue").
+				Annotation(controllerconstants.WaitForPodsReadyAnnotation, `{"timeoutSeconds":3600}`).Obj(),
+			maxTimeoutOnWorkload: &metav1.Duration{Duration: 60 * time.Second},
+			wantErr: field.ErrorList{
+				field.Invalid(
+					field.NewPath("metadata", "annotations").Key(controllerconstants.WaitForPodsReadyAnnotation),
+					`{"timeoutSeconds":3600}`,
+					"timeoutSeconds must be less than or equal to 60 seconds",
+				),
+			}.ToAggregate(),
+			featureGates: map[featuregate.Feature]bool{features.WorkloadLevelWaitForPodsReady: true},
+		},
 		"changed wait-for-pods-ready annotation exceeding maxTimeoutOnWorkload is rejected on update": {
 			oldSparkApp: testSparkApp.Clone().Queue("local-queue").
 				Annotation(controllerconstants.WaitForPodsReadyAnnotation, `{"timeoutSeconds":30}`).Obj(),
@@ -464,7 +479,7 @@ func TestDefault(t *testing.T) {
 	testUnManagedNamespace := utiltesting.MakeNamespaceWrapper("ns-unmanaged").Label(corev1.LabelMetadataName, "ns-unmanaged")
 	testSparkApp := sparkapplicationtesting.MakeSparkApplication("test-sparkapp", testManagedNamespace.Name).Suspend(false)
 	testClusterQueue := utiltestingapi.MakeClusterQueue("cluster-queue")
-	testLocalQueue := utiltestingapi.MakeLocalQueue("local-queue", testManagedNamespace.Name).ClusterQueue(testClusterQueue.Name)
+	testLocalQueue := utiltestingapi.MakeLocalQueue("local-queue", testManagedNamespace.Name).ClusterQueue(testClusterQueue.Obj().Name)
 
 	testCases := map[string]struct {
 		sparkApp                      *sparkappv1beta2.SparkApplication
@@ -538,7 +553,7 @@ func TestDefault(t *testing.T) {
 			cq := testClusterQueue.Clone()
 
 			if err := cqCache.AddClusterQueue(ctx, cq.Obj()); err != nil {
-				t.Fatalf("Inserting clusterQueue %s in cache: %v", cq.Name, err)
+				t.Fatalf("Inserting clusterQueue %s in cache: %v", cq.Obj().Name, err)
 			}
 
 			if err := queueManager.AddLocalQueue(ctx, testLocalQueue.Obj()); err != nil {
@@ -547,7 +562,7 @@ func TestDefault(t *testing.T) {
 
 			if tc.withDefaultLocalQueue {
 				if err := queueManager.AddLocalQueue(ctx, utiltestingapi.MakeLocalQueue("default", testManagedNamespace.Name).
-					ClusterQueue(cq.Name).Obj()); err != nil {
+					ClusterQueue(cq.Obj().Name).Obj()); err != nil {
 					t.Fatalf("failed to create default local queue: %s", err)
 				}
 			}
