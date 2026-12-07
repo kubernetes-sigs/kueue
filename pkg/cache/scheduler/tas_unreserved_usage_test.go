@@ -579,6 +579,18 @@ func TestTASPodUsageChangeFreesNode(t *testing.T) {
 	if got := cache.updateTAS(pod, log); got != "node-a" {
 		t.Fatalf("node move freed node %q, want node-a", got)
 	}
+	deadline := metav1.NewTime(time.Now().Add(15 * time.Minute))
+	pod.DeletionTimestamp = &deadline
+	if got := cache.updateTAS(pod, log); got != "node-b" {
+		t.Fatalf("deletion freed node %q, want node-b", got)
+	}
+	if got := cache.updateTAS(pod, log); got != "" {
+		t.Fatalf("unchanged deletion deadline freed node %q", got)
+	}
+	pod.DeletionTimestamp = new(metav1.NewTime(deadline.Add(-10 * time.Minute)))
+	if got := cache.updateTAS(pod, log); got != "node-b" {
+		t.Fatalf("earlier deletion deadline freed node %q, want node-b", got)
+	}
 }
 
 func BenchmarkUnreservedTASUsage(b *testing.B) {
