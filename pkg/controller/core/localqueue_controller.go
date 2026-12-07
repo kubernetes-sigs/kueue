@@ -25,7 +25,7 @@ import (
 	"github.com/go-logr/logr"
 	"k8s.io/apimachinery/pkg/api/equality"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
-	"k8s.io/apimachinery/pkg/api/meta"
+	apimeta "k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/util/workqueue"
 	"k8s.io/klog/v2"
@@ -201,7 +201,7 @@ func (r *LocalQueueReconciler) Reconcile(ctx context.Context, req ctrl.Request) 
 		}
 		return ctrl.Result{}, client.IgnoreNotFound(err)
 	}
-	if meta.IsStatusConditionTrue(cq.Status.Conditions, kueue.ClusterQueueActive) {
+	if apimeta.IsStatusConditionTrue(cq.Status.Conditions, kueue.ClusterQueueActive) {
 		if err := r.UpdateStatusIfChanged(ctx, &queueObj, metav1.ConditionTrue, "Ready", "Can submit new workloads to localQueue"); err != nil {
 			return ctrl.Result{}, client.IgnoreNotFound(err)
 		}
@@ -539,7 +539,7 @@ func (r *LocalQueueReconciler) resyncLocalQueueGaugeMetrics(lq *kueue.LocalQueue
 	if entry, found := r.queues.AfsUsageLedger.Get(lqKey); found {
 		r.reportAfsUsage(lq, entry.Usage, entry.PendingPenalty())
 	}
-	condition := meta.FindStatusCondition(lq.Status.Conditions, kueue.LocalQueueActive)
+	condition := apimeta.FindStatusCondition(lq.Status.Conditions, kueue.LocalQueueActive)
 	if condition == nil {
 		return
 	}
@@ -705,7 +705,7 @@ func (r *LocalQueueReconciler) updateStatusIfChanged(
 	queue.Status.FlavorsReservation = stats.ReservedResources
 	queue.Status.FlavorsUsage = stats.AdmittedResources
 	if len(conditionStatus) != 0 && len(reason) != 0 && len(msg) != 0 {
-		meta.SetStatusCondition(&queue.Status.Conditions, metav1.Condition{
+		apimeta.SetStatusCondition(&queue.Status.Conditions, metav1.Condition{
 			Type:               kueue.LocalQueueActive,
 			Status:             conditionStatus,
 			Reason:             reason,

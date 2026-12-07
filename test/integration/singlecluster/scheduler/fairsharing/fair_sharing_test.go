@@ -23,7 +23,7 @@ import (
 	"github.com/onsi/ginkgo/v2"
 	"github.com/onsi/gomega"
 	corev1 "k8s.io/api/core/v1"
-	"k8s.io/apimachinery/pkg/api/meta"
+	apimeta "k8s.io/apimachinery/pkg/api/meta"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/component-base/metrics/testutil"
@@ -404,11 +404,11 @@ var _ = ginkgo.Describe("Scheduler", ginkgo.Label("feature:fairsharing"), func()
 				var wl kueue.Workload
 				g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(tHero), &wl)).To(gomega.Succeed())
 				g.Expect(workload.IsAdmitted(&wl)).To(gomega.BeTrue(), "t-hero should remain admitted")
-				g.Expect(meta.IsStatusConditionTrue(wl.Status.Conditions, kueue.WorkloadPreempted)).To(gomega.BeFalse(), "t-hero should not be preempted")
+				g.Expect(apimeta.IsStatusConditionTrue(wl.Status.Conditions, kueue.WorkloadPreempted)).To(gomega.BeFalse(), "t-hero should not be preempted")
 
 				g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(pSmall), &wl)).To(gomega.Succeed())
 				g.Expect(workload.IsAdmitted(&wl)).To(gomega.BeTrue(), "p-small should remain admitted")
-				g.Expect(meta.IsStatusConditionTrue(wl.Status.Conditions, kueue.WorkloadPreempted)).To(gomega.BeFalse(), "p-small should not be preempted")
+				g.Expect(apimeta.IsStatusConditionTrue(wl.Status.Conditions, kueue.WorkloadPreempted)).To(gomega.BeFalse(), "p-small should not be preempted")
 
 				g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(pHero), &wl)).To(gomega.Succeed())
 				g.Expect(workload.IsAdmitted(&wl)).To(gomega.BeFalse(), "p-hero should not be admitted")
@@ -503,15 +503,15 @@ var _ = ginkgo.Describe("Scheduler", ginkgo.Label("feature:fairsharing"), func()
 				var wl kueue.Workload
 				g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(vContested1), &wl)).To(gomega.Succeed())
 				g.Expect(workload.IsAdmitted(&wl)).To(gomega.BeTrue(), "v-contested-1 should remain admitted")
-				g.Expect(meta.IsStatusConditionTrue(wl.Status.Conditions, kueue.WorkloadPreempted)).To(gomega.BeFalse(), "v-contested-1 should not be preempted")
+				g.Expect(apimeta.IsStatusConditionTrue(wl.Status.Conditions, kueue.WorkloadPreempted)).To(gomega.BeFalse(), "v-contested-1 should not be preempted")
 
 				g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(vContested2), &wl)).To(gomega.Succeed())
 				g.Expect(workload.IsAdmitted(&wl)).To(gomega.BeTrue(), "v-contested-2 should remain admitted")
-				g.Expect(meta.IsStatusConditionTrue(wl.Status.Conditions, kueue.WorkloadPreempted)).To(gomega.BeFalse(), "v-contested-2 should not be preempted")
+				g.Expect(apimeta.IsStatusConditionTrue(wl.Status.Conditions, kueue.WorkloadPreempted)).To(gomega.BeFalse(), "v-contested-2 should not be preempted")
 
 				g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(vContested3), &wl)).To(gomega.Succeed())
 				g.Expect(workload.IsAdmitted(&wl)).To(gomega.BeTrue(), "v-contested-3 should remain admitted")
-				g.Expect(meta.IsStatusConditionTrue(wl.Status.Conditions, kueue.WorkloadPreempted)).To(gomega.BeFalse(), "v-contested-3 should not be preempted")
+				g.Expect(apimeta.IsStatusConditionTrue(wl.Status.Conditions, kueue.WorkloadPreempted)).To(gomega.BeFalse(), "v-contested-3 should not be preempted")
 
 				g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(pIncoming), &wl)).To(gomega.Succeed())
 				g.Expect(workload.IsAdmitted(&wl)).To(gomega.BeFalse(), "p-incoming should not be admitted")
@@ -737,7 +737,7 @@ var _ = ginkgo.Describe("Scheduler", ginkgo.Label("feature:fairsharing"), func()
 				g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(borrowerWl), createdBorrower)).To(gomega.Succeed())
 				g.Expect(workload.HasQuotaReservation(createdBorrower)).To(gomega.BeTrue())
 
-				preemptedCond := meta.FindStatusCondition(createdBorrower.Status.Conditions, kueue.WorkloadEvicted)
+				preemptedCond := apimeta.FindStatusCondition(createdBorrower.Status.Conditions, kueue.WorkloadEvicted)
 				if preemptedCond != nil && preemptedCond.Reason == kueue.WorkloadPreempted {
 					g.Expect(preemptedCond.Status).ToNot(gomega.Equal(metav1.ConditionTrue))
 				}
@@ -1459,7 +1459,7 @@ var _ = ginkgo.Describe("Scheduler", ginkgo.Label("feature:fairsharing"), func()
 			ginkgo.By("Wait until scheduler attempts to schedule priority=99 wl")
 			gomega.Eventually(func(g gomega.Gomega) {
 				g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(highPriorityWl), highPriorityWl)).To(gomega.Succeed())
-				cond := meta.FindStatusCondition(highPriorityWl.Status.Conditions, kueue.WorkloadQuotaReserved)
+				cond := apimeta.FindStatusCondition(highPriorityWl.Status.Conditions, kueue.WorkloadQuotaReserved)
 				g.Expect(cond).NotTo(gomega.BeNil())
 				g.Expect(cond.Message).To(gomega.ContainSubstring("insufficient unused quota"))
 			}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
@@ -1484,7 +1484,7 @@ var _ = ginkgo.Describe("Scheduler", ginkgo.Label("feature:fairsharing"), func()
 			ginkgo.By("Wait until schedule considers priority=99 wl as NoFit")
 			gomega.Eventually(func(g gomega.Gomega) {
 				g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(highPriorityWl), highPriorityWl)).To(gomega.Succeed())
-				cond := meta.FindStatusCondition(highPriorityWl.Status.Conditions, kueue.WorkloadQuotaReserved)
+				cond := apimeta.FindStatusCondition(highPriorityWl.Status.Conditions, kueue.WorkloadQuotaReserved)
 				g.Expect(cond).NotTo(gomega.BeNil())
 				g.Expect(cond.Message).To(gomega.ContainSubstring("insufficient quota"))
 			}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
@@ -1577,7 +1577,7 @@ var _ = ginkgo.Describe("Scheduler", ginkgo.Label("feature:fairsharing"), func()
 			ginkgo.By("Wait for CQ to stop")
 			gomega.Eventually(func(g gomega.Gomega) {
 				g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(cq1), cq1)).To(gomega.Succeed())
-				activeCond := meta.FindStatusCondition(cq1.Status.Conditions, kueue.ClusterQueueActive)
+				activeCond := apimeta.FindStatusCondition(cq1.Status.Conditions, kueue.ClusterQueueActive)
 				g.Expect(activeCond).NotTo(gomega.BeNil())
 				g.Expect(activeCond.Status).To(gomega.Equal(metav1.ConditionFalse))
 				g.Expect(activeCond.Reason).To(gomega.Equal(kueue.ClusterQueueActiveReasonStopped))
@@ -1743,7 +1743,7 @@ var _ = ginkgo.Describe("Scheduler", ginkgo.Label("feature:fairsharing"), func()
 			behavioral.SetClusterQueueStopPolicy(ctx, k8sClient, cq1, kueue.Hold)
 			gomega.Eventually(func(g gomega.Gomega) {
 				g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(lqA), lqA)).To(gomega.Succeed())
-				g.Expect(meta.IsStatusConditionFalse(lqA.Status.Conditions, kueue.LocalQueueActive)).To(gomega.BeTrue())
+				g.Expect(apimeta.IsStatusConditionFalse(lqA.Status.Conditions, kueue.LocalQueueActive)).To(gomega.BeTrue())
 			}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
 			behavioral.ExpectWorkloadsToBeAdmitted(ctx, k8sClient, wl)
 
@@ -1761,7 +1761,7 @@ var _ = ginkgo.Describe("Scheduler", ginkgo.Label("feature:fairsharing"), func()
 			gomega.Eventually(func(g gomega.Gomega) {
 				updatedLq := &kueue.LocalQueue{}
 				g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(lqA), updatedLq)).To(gomega.Succeed())
-				g.Expect(meta.IsStatusConditionFalse(updatedLq.Status.Conditions, kueue.LocalQueueActive)).To(gomega.BeTrue())
+				g.Expect(apimeta.IsStatusConditionFalse(updatedLq.Status.Conditions, kueue.LocalQueueActive)).To(gomega.BeTrue())
 				afsStatus := updatedLq.Status.FairSharing.AdmissionFairSharingStatus
 				g.Expect(afsStatus.LastUpdate.Time).To(gomega.BeTemporally(">", lastUpdateAtFinish),
 					"AFS usage was not sampled while the ClusterQueue was held")
@@ -1773,7 +1773,7 @@ var _ = ginkgo.Describe("Scheduler", ginkgo.Label("feature:fairsharing"), func()
 			gomega.Eventually(func(g gomega.Gomega) {
 				updatedLq := &kueue.LocalQueue{}
 				g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(lqA), updatedLq)).To(gomega.Succeed())
-				g.Expect(meta.IsStatusConditionFalse(updatedLq.Status.Conditions, kueue.LocalQueueActive)).To(gomega.BeTrue())
+				g.Expect(apimeta.IsStatusConditionFalse(updatedLq.Status.Conditions, kueue.LocalQueueActive)).To(gomega.BeTrue())
 				afsStatus := updatedLq.Status.FairSharing.AdmissionFairSharingStatus
 				usage := afsStatus.ConsumedResources[corev1.ResourceCPU]
 				g.Expect(usage.MilliValue()).To(gomega.BeNumerically("<", usageAtFirstSample),
@@ -2151,7 +2151,7 @@ var _ = ginkgo.Describe("Scheduler", ginkgo.Label("feature:fairsharing"), func()
 			behavioral.ExpectWorkloadsToBePending(ctx, k8sClient, wlA2)
 			gomega.Consistently(func(g gomega.Gomega) {
 				g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(wlB), wlB)).To(gomega.Succeed())
-				cond := meta.FindStatusCondition(wlB.Status.Conditions, kueue.WorkloadEvicted)
+				cond := apimeta.FindStatusCondition(wlB.Status.Conditions, kueue.WorkloadEvicted)
 				g.Expect(cond == nil || cond.Reason != kueue.WorkloadPreempted).To(gomega.BeTrue(),
 					"a preemptor past its cohort's nominal quota must not reclaim on DRS alone")
 			}, behavioral.ConsistentDuration, behavioral.ShortInterval).Should(gomega.Succeed())

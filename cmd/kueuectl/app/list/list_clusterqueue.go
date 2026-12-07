@@ -21,7 +21,7 @@ import (
 	"fmt"
 
 	"github.com/spf13/cobra"
-	"k8s.io/apimachinery/pkg/api/meta"
+	apimeta "k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/cli-runtime/pkg/genericclioptions"
 	"k8s.io/cli-runtime/pkg/genericiooptions"
@@ -229,5 +229,5 @@ func (o *ClusterQueueOptions) filterList(cql *kueue.ClusterQueueList) {
 }
 
 func isActiveStatus(cq *kueue.ClusterQueue) bool {
-	return meta.IsStatusConditionTrue(cq.Status.Conditions, kueue.ClusterQueueActive)
+	return apimeta.IsStatusConditionTrue(cq.Status.Conditions, kueue.ClusterQueueActive)
 }
