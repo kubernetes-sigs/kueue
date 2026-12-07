@@ -10,6 +10,7 @@ linters:
     - copyloopvar
     - dupword
     - durationcheck
+    - errorlint
     - exptostd
     - fatcontext
     - ginkgolinter
@@ -29,6 +30,11 @@ linters:
     - usetesting
     - forbidigo
   settings:
+    errorlint:
+      errorf: true
+      errorf-multi: true
+      asserts: true
+      comparison: true
     gocritic:
       enabled-checks:
         - dupImport
