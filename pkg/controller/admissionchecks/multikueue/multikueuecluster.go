@@ -576,6 +576,8 @@ func (rc *remoteClient) establishWatcher(ctx context.Context, kind string, w job
 // consumeWatch dispatches events until the watch ends or ctx is cancelled. Cancelling does
 // not close the result channel, so the ctx arm is what lets StopWatchers join this goroutine.
 func (rc *remoteClient) consumeWatch(ctx context.Context, log logr.Logger, watcher watch.Interface, w jobframework.MultiKueueWatcher) {
+	// Stop releases the stream reader, which may be blocked sending its final error.
+	defer watcher.Stop()
 	for {
 		select {
 		case <-ctx.Done():
