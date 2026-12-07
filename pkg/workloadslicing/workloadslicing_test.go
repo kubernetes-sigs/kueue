@@ -19,6 +19,7 @@ package workloadslicing
 import (
 	"context"
 	"errors"
+	"reflect"
 	"slices"
 	"testing"
 	"time"
@@ -1068,11 +1069,10 @@ func TestEnsureWorkloadSlices(t *testing.T) {
 	admittedReplacement := replacement.Clone().AdmittedAt(true, now)
 	// replacementDeactivationCause is the DeactivationTarget condition that a replacement takes over from a slice that Kueue deactivated.
 	replacementDeactivationCause := metav1.Condition{
-		Type:               kueue.WorkloadDeactivationTarget,
-		Status:             metav1.ConditionTrue,
-		Reason:             kueue.WorkloadRequeuingLimitExceeded,
-		Message:            "the deactivation of the workload slice that it replaces",
-		LastTransitionTime: metav1.NewTime(now),
+		Type:    kueue.WorkloadDeactivationTarget,
+		Status:  metav1.ConditionTrue,
+		Reason:  kueue.WorkloadRequeuingLimitExceeded,
+		Message: "the deactivation of the workload slice that it replaces",
 	}
 	jobPodSetsOf4 := []kueue.PodSet{*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 4).Request(corev1.ResourceCPU, "1").Obj()}
 	errConflict := apierrors.NewConflict(kueue.Resource("workloads"), testJobObject.Name+"-1", errTest)
@@ -3399,6 +3399,21 @@ func TestEnsureWorkloadSlices(t *testing.T) {
 			},
 		},
 	}
+	// workload.SetDeactivationTarget leaves the condition time to apimeta.SetStatusCondition, which takes it from the wall clock.
+	// A slow run can then put that time more than a second after now, so it is not compared.
+	// The times of the other conditions are still compared.
+	ignoreDeactivationTargetTime := cmp.FilterPath(func(p cmp.Path) bool {
+		if field, ok := p.Last().(cmp.StructField); !ok || field.Name() != "LastTransitionTime" {
+			return false
+		}
+		x, y := p.Index(-2).Values()
+		if !x.IsValid() || !y.IsValid() || !x.CanInterface() || !y.CanInterface() {
+			return false
+		}
+		condX, okX := reflect.TypeAssert[metav1.Condition](x)
+		condY, okY := reflect.TypeAssert[metav1.Condition](y)
+		return okX && okY && condX.Type == kueue.WorkloadDeactivationTarget && condY.Type == kueue.WorkloadDeactivationTarget
+	}, cmp.Ignore())
 	for name, tt := range tests {
 		t.Run(name, func(t *testing.T) {
 			ctx, _ := utiltesting.ContextWithLog(t)
@@ -3422,7 +3437,11 @@ func TestEnsureWorkloadSlices(t *testing.T) {
 				}
 			}
 			// The fake client stamps a deletion with the wall clock, so only whether a deletion timestamp is set is compared.
-			if diff := cmp.Diff(tt.want.workload, gotWorkload, cmpopts.EquateApproxTime(time.Second), cmpopts.IgnoreFields(metav1.ObjectMeta{}, "DeletionTimestamp")); diff != "" {
+			if diff := cmp.Diff(tt.want.workload, gotWorkload,
+				cmpopts.EquateApproxTime(time.Second),
+				cmpopts.IgnoreFields(metav1.ObjectMeta{}, "DeletionTimestamp"),
+				ignoreDeactivationTargetTime,
+			); diff != "" {
 				t.Errorf("EnsureWorkloadSlices() (-want,+got):\n%s", diff)
 			}
 			if tt.want.workload != nil && gotWorkload != nil && tt.want.workload.DeletionTimestamp.IsZero() != gotWorkload.DeletionTimestamp.IsZero() {
