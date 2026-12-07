@@ -20,7 +20,6 @@ integrations:
   - "batch/job"
   - "pod"
 featureGates:
-  KueueDRAIntegration: true
   KueueDRAIntegrationConsumableCapacity: true
 resources:
   deviceClassMappings:

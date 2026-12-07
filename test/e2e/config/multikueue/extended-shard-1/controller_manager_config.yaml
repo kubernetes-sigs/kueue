@@ -34,8 +34,6 @@ integrations:
   - "deployment"
   - "statefulset"
 featureGates:
-  LocalQueueMetrics: true
-  ElasticJobsViaWorkloadSlices: true
   ConcurrentAdmission: true
   MultiKueueManagerQuotaAutomation: true
 tls:
