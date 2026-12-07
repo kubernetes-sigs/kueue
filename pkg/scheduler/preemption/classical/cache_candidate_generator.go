@@ -45,6 +45,11 @@ type cacheCandidateIterator struct {
 	segmentHeap  bucketHeap
 	segmentReady bool
 	cmp          schdcache.CandidateOrderComparator
+	enabledAfs   bool
+	// pending is the last returned bucket, whose next eligible head must be
+	// found after the caller has updated the snapshot. Callers remove yielded
+	// workloads; quota changes in other buckets are checked when they are popped.
+	pending *bucket
 
 	frsNeedPreemption                 sets.Set[resources.FlavorResource]
 	noCandidateFromOtherQueues        bool
@@ -179,6 +184,7 @@ func newCacheCandidateIterator(
 			nonEvictedHierarchy, nonEvictedPriority, nonEvictedSameQueue,
 		},
 		cmp:                               cmp,
+		enabledAfs:                        enabledAfs,
 		frsNeedPreemption:                 frsNeedPreemption,
 		noCandidateFromOtherQueues:        noHierarchyCandidate && noRealCandidate(hierarchicalReclaimCtx, priorityClasses),
 		noCandidateForHierarchicalReclaim: noHierarchyCandidate,
@@ -187,6 +193,12 @@ func newCacheCandidateIterator(
 }
 
 func (c *cacheCandidateIterator) Next(borrow bool) (*workload.Info, string) {
+	if c.pending != nil {
+		if _, ok := c.advanceToEligible(c.pending, borrow); ok {
+			c.segmentHeap.push(c.pending)
+		}
+		c.pending = nil
+	}
 	for c.segmentIndex < numSegments {
 		if !c.segmentReady {
 			c.segmentReady = true
@@ -209,7 +221,13 @@ func (c *cacheCandidateIterator) Next(borrow bool) (*workload.Info, string) {
 			wl := b.top()
 			b.advance()
 			if !b.empty() {
-				c.segmentHeap.push(b)
+				if c.enabledAfs {
+					// AFS may put a lower-priority eligible candidate behind an
+					// ineligible head. Refresh this bucket before the next merge.
+					c.pending = b
+				} else {
+					c.segmentHeap.push(b)
+				}
 			}
 			return wl, variant.PreemptionReason()
 		}
@@ -283,6 +301,7 @@ func (c *cacheCandidateIterator) cqIsPruned(b *bucket) bool {
 func (c *cacheCandidateIterator) Reset() {
 	c.segmentIndex = 0
 	c.segmentReady = false
+	c.pending = nil
 	for _, seg := range c.segments {
 		for _, b := range seg {
 			b.reset()
