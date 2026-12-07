@@ -76,9 +76,9 @@ const (
 	ConditionTypeTerminationTarget = "TerminationTarget"
 )
 
-// errMsgIncorrectGroupRoleCount is derived from jobframework.MaxPodSets so the
-// message stays in sync with the limit.
-var errMsgIncorrectGroupRoleCount = fmt.Sprintf("pod group can't include more than %d roles", jobframework.MaxPodSets)
+// errIncorrectGroupRoleCount derives its message from jobframework.MaxPodSets
+// so the message stays in sync with the limit.
+var errIncorrectGroupRoleCount = jobframework.UnretryableError(fmt.Sprintf("pod group can't include more than %d roles", jobframework.MaxPodSets))
 
 // Event reasons used by the pod controller
 const (
@@ -1520,7 +1520,7 @@ func (p *Pod) ConstructComposableWorkload(ctx context.Context, c client.Client, 
 		return nil, err
 	}
 	if len(podSets) > jobframework.MaxPodSets {
-		return nil, jobframework.UnretryableError(errMsgIncorrectGroupRoleCount)
+		return nil, errIncorrectGroupRoleCount
 	}
 
 	wl := NewGroupWorkload(p.workloadName(), p.Object(), podSets, nil, nil)
