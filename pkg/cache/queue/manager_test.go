@@ -1105,6 +1105,14 @@ func TestDeleteCohortRequeuesInadmissibleWorkloads(t *testing.T) {
 			deleteCohort: "leaf",
 			wantRoots:    sets.New[kueue.CohortReference](),
 		},
+		"deleting a leaf requeues its surviving implicit root": {
+			cohorts: []*kueue.Cohort{
+				utiltestingapi.MakeCohort("leaf").Parent("implicit-root").Obj(),
+				utiltestingapi.MakeCohort("sibling").Parent("implicit-root").Obj(),
+			},
+			deleteCohort: "leaf",
+			wantRoots:    sets.New[kueue.CohortReference]("implicit-root"),
+		},
 		"deleting an explicit root requeues its implicit replacement": {
 			cohorts: []*kueue.Cohort{
 				utiltestingapi.MakeCohort("root").Obj(),
@@ -1174,10 +1182,11 @@ func TestQueueInadmissibleWorkloads(t *testing.T) {
 		localQueues   []*kueue.LocalQueue
 		workloads     []*kueue.Workload
 		cqNames       sets.Set[kueue.ClusterQueueReference]
-		// updatedClusterQueues and updatedCohorts are applied after the
+		// Queue and Cohort changes are applied after the
 		// workloads become inadmissible and the setup requeues are processed.
 		updatedClusterQueues      []*kueue.ClusterQueue
 		updatedCohorts            []*kueue.Cohort
+		deletedCohorts            []kueue.CohortReference
 		wantInadmissible          map[kueue.ClusterQueueReference][]workload.Reference
 		wantActive                map[kueue.ClusterQueueReference][]workload.Reference
 		wantMoveWorkloadsLogCount int
@@ -1285,6 +1294,31 @@ func TestQueueInadmissibleWorkloads(t *testing.T) {
 			},
 			wantMovedCount:            1,
 			wantMoveWorkloadsLogCount: 1,
+		},
+		"deleting a child Cohort with a ClusterQueue requeues both trees": {
+			cohorts: []*kueue.Cohort{
+				utiltestingapi.MakeCohort("root").Obj(),
+				utiltestingapi.MakeCohort("child").Parent("root").Obj(),
+			},
+			clusterQueues: []*kueue.ClusterQueue{
+				utiltestingapi.MakeClusterQueue("cq1").Cohort("root").Obj(),
+				utiltestingapi.MakeClusterQueue("cq2").Cohort("child").Obj(),
+			},
+			localQueues: []*kueue.LocalQueue{
+				utiltestingapi.MakeLocalQueue("foo", defaultNamespace).ClusterQueue("cq1").Obj(),
+				utiltestingapi.MakeLocalQueue("bar", defaultNamespace).ClusterQueue("cq2").Obj(),
+			},
+			workloads: []*kueue.Workload{
+				utiltestingapi.MakeWorkload("a", defaultNamespace).Queue("foo").Creation(now).Obj(),
+				utiltestingapi.MakeWorkload("b", defaultNamespace).Queue("bar").Creation(now.Add(time.Second)).Obj(),
+			},
+			deletedCohorts: []kueue.CohortReference{"child"},
+			wantActive: map[kueue.ClusterQueueReference][]workload.Reference{
+				"cq1": {"default/a"},
+				"cq2": {"default/b"},
+			},
+			wantMovedCount:            2,
+			wantMoveWorkloadsLogCount: 2,
 		},
 		"moving a Cohort into a cycle requeues the tree it left": {
 			// child, with cq2, moves under its own child loop, which makes a
@@ -1438,8 +1472,8 @@ func TestQueueInadmissibleWorkloads(t *testing.T) {
 					t.Fatalf("Failed adding queue %s: %v", lq.Name, err)
 				}
 			}
-			if len(tc.updatedClusterQueues) > 0 || len(tc.updatedCohorts) > 0 {
-				// Process the setup requeues first, so that only the updates
+			if len(tc.updatedClusterQueues) > 0 || len(tc.updatedCohorts) > 0 || len(tc.deletedCohorts) > 0 {
+				// Process the setup requeues first, so that only the changes
 				// below can move the workloads, then start a new scheduling
 				// cycle so that the workloads become inadmissible.
 				watcher.ProcessRequeues(ctx)
@@ -1461,6 +1495,9 @@ func TestQueueInadmissibleWorkloads(t *testing.T) {
 			for _, cohort := range tc.updatedCohorts {
 				manager.AddOrUpdateCohort(ctx, cohort)
 			}
+			for _, cohortName := range tc.deletedCohorts {
+				manager.DeleteCohort(cohortName)
+			}
 			// The moves must take effect, otherwise the requeue of the node's
 			// current tree could pass for the requeue of the tree it left.
 			for _, cq := range tc.updatedClusterQueues {
@@ -1479,6 +1516,11 @@ func TestQueueInadmissibleWorkloads(t *testing.T) {
 				}
 				if gotParent != cohort.Spec.ParentName {
 					t.Fatalf("Cohort %s has parent %q after the update, want %q", cohort.Name, gotParent, cohort.Spec.ParentName)
+				}
+			}
+			for _, cohortName := range tc.deletedCohorts {
+				if cohort := manager.hm.Cohort(cohortName); cohort != nil && (cohort.IsExplicit() || cohort.Parent() != nil) {
+					t.Fatalf("Cohort %q is still explicit or has a parent after deletion", cohortName)
 				}
 			}
 
