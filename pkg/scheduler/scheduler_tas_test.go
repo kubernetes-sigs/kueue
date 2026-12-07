@@ -6292,6 +6292,202 @@ func TestScheduleForTAS(t *testing.T) {
 				utiltesting.MakeEventRecord("default", "block-wl", "Admitted", corev1.EventTypeNormal).Obj(),
 			},
 		},
+		"elastic replacement scales leader from zero while workers keep count": {
+			featureGates: map[featuregate.Feature]bool{
+				features.ElasticJobsViaWorkloadSlicesWithTAS: true,
+			},
+			nodes: []corev1.Node{
+				*testingnode.MakeNode("x1").
+					Label("tas-node", "true").
+					Label(corev1.LabelHostname, "x1").
+					StatusAllocatable(corev1.ResourceList{
+						corev1.ResourceCPU:  resource.MustParse("4"),
+						corev1.ResourcePods: resource.MustParse("10"),
+					}).
+					Ready().
+					Obj(),
+				*testingnode.MakeNode("x2").
+					Label("tas-node", "true").
+					Label(corev1.LabelHostname, "x2").
+					StatusAllocatable(corev1.ResourceList{
+						corev1.ResourceCPU:  resource.MustParse("1"),
+						corev1.ResourcePods: resource.MustParse("10"),
+					}).
+					Ready().
+					Obj(),
+			},
+			topologies:      []kueue.Topology{defaultSingleLevelTopology},
+			resourceFlavors: []kueue.ResourceFlavor{defaultTASFlavor},
+			clusterQueues:   []kueue.ClusterQueue{defaultClusterQueue},
+			workloads: []kueue.Workload{
+				*utiltestingapi.MakeWorkload("old", "default").UID("old-uid").
+					Queue("tas-main").
+					Annotation(workloadslicing.EnabledAnnotationKey, workloadslicing.EnabledAnnotationValue).
+					PodSets(
+						*utiltestingapi.MakePodSet("leader", 0).
+							Request(corev1.ResourceCPU, "1").
+							UnconstrainedTopologyRequest().
+							PodSetGroup("elastic-group").
+							Obj(),
+						*utiltestingapi.MakePodSet("workers", 2).
+							Request(corev1.ResourceCPU, "2").
+							UnconstrainedTopologyRequest().
+							PodSetGroup("elastic-group").
+							Obj(),
+					).
+					ReserveQuotaAt(utiltestingapi.MakeAdmission("tas-main").PodSets(
+						utiltestingapi.MakePodSetAssignment("leader").Count(0).
+							Assignment(corev1.ResourceCPU, "tas-default", "0").
+							Obj(),
+						utiltestingapi.MakePodSetAssignment("workers").Count(2).
+							Assignment(corev1.ResourceCPU, "tas-default", "4").
+							TopologyAssignment(utiltestingapi.MakeTopologyAssignment([]string{corev1.LabelHostname}).
+								Domain(utiltestingapi.MakeTopologyDomainAssignment([]string{"x1"}, 2).Obj()).
+								Obj()).
+							Obj(),
+					).Obj(), now).
+					AdmittedAt(true, now).
+					Obj(),
+				*utiltestingapi.MakeWorkload("replacement", "default").UID("replacement-uid").
+					Queue("tas-main").
+					Annotation(workloadslicing.EnabledAnnotationKey, workloadslicing.EnabledAnnotationValue).
+					Annotation(workloadslicing.WorkloadSliceReplacementFor, "default/old").
+					Annotation(kueue.WorkloadSliceNameAnnotation, "old").
+					PodSets(
+						*utiltestingapi.MakePodSet("leader", 1).
+							Request(corev1.ResourceCPU, "1").
+							UnconstrainedTopologyRequest().
+							PodSetGroup("elastic-group").
+							Obj(),
+						*utiltestingapi.MakePodSet("workers", 2).
+							Request(corev1.ResourceCPU, "2").
+							UnconstrainedTopologyRequest().
+							PodSetGroup("elastic-group").
+							Obj(),
+					).
+					Obj(),
+			},
+			wantNewAssignments: map[workload.Reference]kueue.Admission{
+				"default/replacement": *utiltestingapi.MakeAdmission("tas-main").PodSets(
+					utiltestingapi.MakePodSetAssignment("leader").Count(1).
+						Assignment(corev1.ResourceCPU, "tas-default", "1").
+						TopologyAssignment(utiltestingapi.MakeTopologyAssignment([]string{corev1.LabelHostname}).
+							Domain(utiltestingapi.MakeTopologyDomainAssignment([]string{"x2"}, 1).Obj()).
+							Obj()).
+						Obj(),
+					utiltestingapi.MakePodSetAssignment("workers").Count(2).
+						Assignment(corev1.ResourceCPU, "tas-default", "4").
+						TopologyAssignment(utiltestingapi.MakeTopologyAssignment([]string{corev1.LabelHostname}).
+							Domain(utiltestingapi.MakeTopologyDomainAssignment([]string{"x1"}, 2).Obj()).
+							Obj()).
+						Obj(),
+				).Obj(),
+			},
+			eventCmpOpts: cmp.Options{eventIgnoreMessage, cmpopts.SortSlices(utiltesting.SortEvents)},
+			wantEvents: []utiltesting.EventRecord{
+				utiltesting.MakeEventRecord("default", "old", kueue.WorkloadSliceReplaced, corev1.EventTypeNormal).Obj(),
+				utiltesting.MakeEventRecord("default", "replacement", "QuotaReserved", corev1.EventTypeNormal).Obj(),
+				utiltesting.MakeEventRecord("default", "replacement", "Admitted", corev1.EventTypeNormal).Obj(),
+			},
+		},
+		"elastic replacement scales leader from zero while workers scale down": {
+			featureGates: map[featuregate.Feature]bool{
+				features.ElasticJobsViaWorkloadSlicesWithTAS: true,
+			},
+			nodes: []corev1.Node{
+				*testingnode.MakeNode("x1").
+					Label("tas-node", "true").
+					Label(corev1.LabelHostname, "x1").
+					StatusAllocatable(corev1.ResourceList{
+						corev1.ResourceCPU:  resource.MustParse("4"),
+						corev1.ResourcePods: resource.MustParse("10"),
+					}).
+					Ready().
+					Obj(),
+				*testingnode.MakeNode("x2").
+					Label("tas-node", "true").
+					Label(corev1.LabelHostname, "x2").
+					StatusAllocatable(corev1.ResourceList{
+						corev1.ResourceCPU:  resource.MustParse("2"),
+						corev1.ResourcePods: resource.MustParse("10"),
+					}).
+					Ready().
+					Obj(),
+			},
+			topologies:      []kueue.Topology{defaultSingleLevelTopology},
+			resourceFlavors: []kueue.ResourceFlavor{defaultTASFlavor},
+			clusterQueues:   []kueue.ClusterQueue{defaultClusterQueue},
+			workloads: []kueue.Workload{
+				*utiltestingapi.MakeWorkload("old", "default").UID("old-uid").
+					Queue("tas-main").
+					Annotation(workloadslicing.EnabledAnnotationKey, workloadslicing.EnabledAnnotationValue).
+					PodSets(
+						*utiltestingapi.MakePodSet("leader", 0).
+							Request(corev1.ResourceCPU, "2").
+							UnconstrainedTopologyRequest().
+							PodSetGroup("elastic-group").
+							Obj(),
+						*utiltestingapi.MakePodSet("workers", 4).
+							Request(corev1.ResourceCPU, "1").
+							UnconstrainedTopologyRequest().
+							PodSetGroup("elastic-group").
+							Obj(),
+					).
+					ReserveQuotaAt(utiltestingapi.MakeAdmission("tas-main").PodSets(
+						utiltestingapi.MakePodSetAssignment("leader").Count(0).
+							Assignment(corev1.ResourceCPU, "tas-default", "0").
+							Obj(),
+						utiltestingapi.MakePodSetAssignment("workers").Count(4).
+							Assignment(corev1.ResourceCPU, "tas-default", "4").
+							TopologyAssignment(utiltestingapi.MakeTopologyAssignment([]string{corev1.LabelHostname}).
+								Domain(utiltestingapi.MakeTopologyDomainAssignment([]string{"x1"}, 4).Obj()).
+								Obj()).
+							Obj(),
+					).Obj(), now).
+					AdmittedAt(true, now).
+					Obj(),
+				*utiltestingapi.MakeWorkload("replacement", "default").UID("replacement-uid").
+					Queue("tas-main").
+					Annotation(workloadslicing.EnabledAnnotationKey, workloadslicing.EnabledAnnotationValue).
+					Annotation(workloadslicing.WorkloadSliceReplacementFor, "default/old").
+					Annotation(kueue.WorkloadSliceNameAnnotation, "old").
+					PodSets(
+						*utiltestingapi.MakePodSet("leader", 1).
+							Request(corev1.ResourceCPU, "2").
+							UnconstrainedTopologyRequest().
+							PodSetGroup("elastic-group").
+							Obj(),
+						*utiltestingapi.MakePodSet("workers", 3).
+							Request(corev1.ResourceCPU, "1").
+							UnconstrainedTopologyRequest().
+							PodSetGroup("elastic-group").
+							Obj(),
+					).
+					Obj(),
+			},
+			wantNewAssignments: map[workload.Reference]kueue.Admission{
+				"default/replacement": *utiltestingapi.MakeAdmission("tas-main").PodSets(
+					utiltestingapi.MakePodSetAssignment("leader").Count(1).
+						Assignment(corev1.ResourceCPU, "tas-default", "2").
+						TopologyAssignment(utiltestingapi.MakeTopologyAssignment([]string{corev1.LabelHostname}).
+							Domain(utiltestingapi.MakeTopologyDomainAssignment([]string{"x2"}, 1).Obj()).
+							Obj()).
+						Obj(),
+					utiltestingapi.MakePodSetAssignment("workers").Count(3).
+						Assignment(corev1.ResourceCPU, "tas-default", "3").
+						TopologyAssignment(utiltestingapi.MakeTopologyAssignment([]string{corev1.LabelHostname}).
+							Domain(utiltestingapi.MakeTopologyDomainAssignment([]string{"x1"}, 3).Obj()).
+							Obj()).
+						Obj(),
+				).Obj(),
+			},
+			eventCmpOpts: cmp.Options{eventIgnoreMessage, cmpopts.SortSlices(utiltesting.SortEvents)},
+			wantEvents: []utiltesting.EventRecord{
+				utiltesting.MakeEventRecord("default", "old", kueue.WorkloadSliceReplaced, corev1.EventTypeNormal).Obj(),
+				utiltesting.MakeEventRecord("default", "replacement", "QuotaReserved", corev1.EventTypeNormal).Obj(),
+				utiltesting.MakeEventRecord("default", "replacement", "Admitted", corev1.EventTypeNormal).Obj(),
+			},
+		},
 	}
 	runScheduleForTASCases(t, queues, now, cases)
 }
