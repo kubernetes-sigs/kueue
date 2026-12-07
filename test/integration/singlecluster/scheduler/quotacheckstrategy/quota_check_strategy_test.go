@@ -126,6 +126,40 @@ var _ = ginkgo.Describe("Quota check strategy", ginkgo.Label("feature:quotacheck
 				g.Expect(penalty).NotTo(gomega.HaveKey(corev1.ResourceName("example.com/gpu")))
 			}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
 		})
+		ginkgo.It("should admit a workload whose first PodSet requests only undeclared resources", func() {
+			ginkgo.By("Creating a workload whose first PodSet requests only an undeclared resource")
+			wl := utiltestingapi.MakeWorkload("undeclared-first-podset-wl", ns.Name).
+				Queue(kueue.LocalQueueName(lq.Name)).
+				PodSets(
+					*utiltestingapi.MakePodSet("head", 1).Request("example.com/gpu", "1").Obj(),
+					*utiltestingapi.MakePodSet("workers", 3).Request(corev1.ResourceCPU, "2").Obj(),
+				).
+				Obj()
+			behavioral.MustCreate(ctx, k8sClient, wl)
+
+			ginkgo.By("Verifying the workload is admitted with an assignment for every PodSet")
+			wlKey := client.ObjectKeyFromObject(wl)
+			gomega.Eventually(func(g gomega.Gomega) {
+				g.Expect(k8sClient.Get(ctx, wlKey, wl)).To(gomega.Succeed())
+				g.Expect(workload.IsAdmitted(wl)).To(gomega.BeTrue())
+				g.Expect(wl.Status.Admission.PodSetAssignments).To(gomega.HaveLen(2))
+			}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
+
+			ginkgo.By("Verifying the ClusterQueue usage counts the declared resource of the later PodSet")
+			gomega.Eventually(func(g gomega.Gomega) {
+				var updatedCQ kueue.ClusterQueue
+				g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(cq), &updatedCQ)).To(gomega.Succeed())
+				g.Expect(updatedCQ.Status.FlavorsReservation).Should(gomega.BeComparableTo([]kueue.FlavorUsage{{
+					Name: "default",
+					Resources: []kueue.ResourceUsage{
+						{
+							Name:  corev1.ResourceCPU,
+							Total: resource.MustParse("6"),
+						},
+					},
+				}}))
+			}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
+		})
 		ginkgo.It("should admit workload when nominalQuota is 1E for cpu", func() {
 			updatedCq := &kueue.ClusterQueue{}
 			gomega.Eventually(func(g gomega.Gomega) {
