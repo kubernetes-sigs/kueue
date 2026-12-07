@@ -1315,14 +1315,16 @@ func runRayClusterPreemptionBeforeWorkerAdmissionTest(
 	})
 
 	// The manager ClusterQueue has 2 CPU and the scale-up slice reserves 1500m, so
-	// this 750m high-priority Job preempts it. Requesting two units of the virtual
-	// high-cost GPU resource forces the Job onto worker1, because worker2 has quota
-	// for only one; the Job fits there only after the RayCluster stops.
+	// this 800m high-priority Job preempts it. The 1200m left on the manager is less
+	// than the 1250m the preempted slice needs with zero workers, so the slice cannot
+	// be admitted again and MultiKueue deletes its remote objects. Requesting two units
+	// of the virtual high-cost GPU resource forces the Job onto worker1, because
+	// worker2 has quota for only one; the Job fits there only after the RayCluster stops.
 	highJob := testingjob.MakeJob("raycluster-unadmitted-scale-up-preemptor", managerNs.Name).
 		Image(e2e.GetAgnHostImage(), e2e.BehaviorWaitForDeletion).
 		WorkloadPriorityClass(managerHighWPC.Name).
 		Queue(kueue.LocalQueueName(managerLq.Name)).
-		RequestAndLimit(corev1.ResourceCPU, "750m").
+		RequestAndLimit(corev1.ResourceCPU, "800m").
 		RequestAndLimit(corev1.ResourceName(extraResourceGPUHighCost), "2").
 		TerminationGracePeriod(1).
 		Obj()
@@ -1344,9 +1346,6 @@ func runRayClusterPreemptionBeforeWorkerAdmissionTest(
 		}, behavioral.MediumTimeout, behavioral.Interval).Should(gomega.Succeed())
 	})
 
-	// The preempted slice is requeued with the manager's zero workers and is admitted again
-	// on the manager next to the high-priority Job, but no worker has 1250m left for it
-	// (worker1 keeps 500m, worker2 has 1200m), so the RayCluster is not recreated.
 	ginkgo.By("Checking the RayCluster is deleted on worker1 and the high-priority Job is admitted there", func() {
 		gomega.Eventually(func(g gomega.Gomega) {
 			g.Expect(workerClient.Get(ctx, rayClusterKey, &rayv1.RayCluster{})).To(utiltesting.BeNotFoundError())
