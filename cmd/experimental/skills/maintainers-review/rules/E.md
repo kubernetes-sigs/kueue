@@ -3,7 +3,8 @@
 ### MR-E1 [simple] Pick log verbosity from the Logging Policy table
 
 Follow [wrong-log-verbosity][wrong-log-verbosity] and the [intended use table][lp-table].
-In addition, when a branch "should never happen", log it in place of a comment.
+Use the table also where older code logs routine lines at V(2). In addition, when a
+branch "should never happen", log it in place of a comment.
 
 ### MR-E2 [simple] Use the propagated logger and context
 

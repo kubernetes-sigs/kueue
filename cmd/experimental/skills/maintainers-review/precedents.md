@@ -62,7 +62,7 @@ Raised by: mimowo, tenzen-y, sohankunkerkar.
 - mimowo on [#18397](https://github.com/kubernetes-sigs/kueue/pull/18397#discussion_r4490374279): "Can you wrap this in a named function to reflect better on the intention of the code?"
 - sohankunkerkar on [#18127](https://github.com/kubernetes-sigs/kueue/pull/18127#discussion_r4609150841): "could this four-line condition be a small named helper"
 - tenzen-y on [#15885](https://github.com/kubernetes-sigs/kueue/pull/15885#discussion_r4174829380): "Instead of an anonymous function, we should define a dedicated function in this file."
-### MR-B4 [simple] Fix every similar place, siblings included
+### MR-B4 Fix the same bug in sibling places, or track it
 
 Raised by: mimowo, tenzen-y, sohankunkerkar, mbobrovskyi.
 
@@ -154,7 +154,7 @@ Raised by: mimowo, mbobrovskyi.
 
 - mimowo on [#8376](https://github.com/kubernetes-sigs/kueue/pull/8376#discussion_r2667964884): "I would suggest to drop the translation form this PR. Translation can be done in a follow up PR, and we have dedicated reviewers / approvers for that."
 - mbobrovskyi on [#5899](https://github.com/kubernetes-sigs/kueue/pull/5899#discussion_r2192528144): "Shouldn't we also update the zh-CN version?"
-### MR-D7 [simple] Change install manifests at the source; keep kustomize and Helm in step
+### MR-D7 [simple] Edit manifests at the source, then regenerate
 
 Raised by: mbobrovskyi.
 
@@ -499,6 +499,8 @@ Raised by: mimowo, tenzen-y.
 - mimowo on [#10936](https://github.com/kubernetes-sigs/kueue/pull/10936#discussion_r3289511425): "Kueue should not be setting the Job's conditions really."
 - tenzen-y on [#16088](https://github.com/kubernetes-sigs/kueue/pull/16088#discussion_r4406042101): "Yes, this is actually an anti-pattern in K8S. The spec writer should be unique, like a human or a dedicated controller."
 - mimowo on [#14590](https://github.com/kubernetes-sigs/kueue/pull/14590#discussion_r4602292092): "We shouldn't really be using loose mode from other places than scheduler. We only use loose from scheduler because it is very latency sensitive, and only in limited cases."
+  Scope: the rule is wider than this quote. A new loose patch outside the scheduler is
+  allowed when a comment says why the path can't take a conflict.
 ### MR-K3 Release what Kueue holds, and give every waiting state an exit
 
 Raised by: sohankunkerkar, mbobrovskyi.
@@ -560,7 +562,8 @@ Raised by: mimowo, tenzen-y, sohankunkerkar.
 ## Where reviewers differ
 
 Conflicts are resolved by the guidelines and linters first, then today's code, then the
-newest comments.
+newest comments. Each decision below is also in its rule in [rules/](rules/), and the rule
+text wins.
 
 ### Code and tests
 

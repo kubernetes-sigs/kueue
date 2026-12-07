@@ -31,7 +31,8 @@ addition, put setup fields first and `want*` literals last, set gates with a per
 Compare errors as [Unit Test Assertions][cg-unit-asserts] says. The section and
 [cmp-diff-assertions][cmp-diff] do not cover Kubernetes API errors: `EquateErrors` matches a Kubernetes API error (`*StatusError`) only by pointer, so build
 the expected error (`apierrors.NewNotFound(...)`) and compare it with plain `cmp.Diff`.
-Prefer a specific expected error; `cmpopts.AnyError` fits only where which error it is
+Do this also where older tests in the file compare `err.Error()` strings. Prefer a
+specific expected error; `cmpopts.AnyError` fits only where which error it is
 doesn't matter.
 
 ### MR-H6 [simple] Explicit, minimal test objects

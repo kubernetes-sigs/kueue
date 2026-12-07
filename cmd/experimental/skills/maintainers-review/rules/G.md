@@ -6,7 +6,8 @@ Follow [feature-gated-code][feature-gated-code] and
 [feature-gate-interaction-bugs][gate-interaction]. In addition, put new Alpha logic and
 disruptive fixes (including fixes that will be cherry-picked) behind a feature gate.
 Check the gate first, so the gate-off path runs today's code unchanged and does no extra
-work. Gate the registration of a new controller, index or watch. With the gate
+work. Check it where main and sibling code already check, with an explicit
+`features.Enabled(...)`, so a search for the gate finds every path. Gate the registration of a new controller, index or watch. With the gate
 on, workloads that don't opt in keep today's behaviour through the same code path, not a
 parallel copy that drifts. A change needs its own gate when it changes the outcome for
 objects already in the cluster; a fix that only makes an invalid or disabled state fail
@@ -15,8 +16,8 @@ if pending Workloads can change); for new rejections see MR-G5. Don't add sub-ga
 
 ### MR-G2 [simple] Standard gate stages and entries
 
-Alpha is off by default, Beta is on. A bug-fix gate is Beta on main and ships as Alpha,
-off, on release branches. In `pkg/features/kube_features.go`, add one versioned line
+Alpha is off by default, Beta is on. A bug-fix gate is Beta, on by default, on main and on
+release branches. Only for a risky change, a cherry-pick can switch the gate to Alpha, off. In `pkg/features/kube_features.go`, add one versioned line
 with the next unreleased minor version, `// owner:` and `// kep:` (or `// issue:`)
 comments, and name the gate
 after its real scope with the area prefix (`TAS…`, `MultiKueue…`).
@@ -52,7 +53,8 @@ goes in the webhook. Kueue validates its configuration file at startup, before t
 webhook server runs, so a gated rejection of a config goes in the startup validation
 (`pkg/config`). Otherwise, on CRD APIs use validation markers and CEL, and run
 `make lint-api`; the Configuration API is not a CRD and takes no markers. Test markers
-and CEL in integration tests.
+and CEL in integration tests. To raise a cap later, bring scale evidence or document the
+performance caveat; benchmarks are not a hard prerequisite.
 
 ### MR-G6 Keep existing users working across upgrades, downgrades and gate changes
 

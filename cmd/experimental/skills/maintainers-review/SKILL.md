@@ -26,7 +26,7 @@ rule. You don't need it to apply a rule.
   | Every diff | A, I |
   | Go code (`pkg/`, `cmd/`, `test/`) | B, C, D, E, H |
   | `pkg/controller/`, `pkg/scheduler/`, `pkg/cache/`, `pkg/workload/`, `pkg/webhooks/`, `pkg/dra/`, `pkg/workloadslicing/` | F, K |
-  | `apis/`, `pkg/features/`, `pkg/config/`, `cmd/kueuectl/` | G |
+  | `apis/`, `pkg/features/`, `pkg/config/`, `pkg/webhooks/`, `cmd/kueuectl/`, and any change to validation or a feature gate check | G |
   | `site/`, `config/components/`, `charts/` | D |
   | `keps/` | J |
   | `hack/`, `Makefile`, `.github/`, `go.mod` | `MR-H12`, `MR-I9` |
@@ -109,7 +109,7 @@ ask for it in two or more PRs, or when it states an explicit project policy.
 
 ### F. Controllers and API calls
 
-- [ ] `MR-F1` Patch only on change, once per object, and select with indexes.
+- [ ] `MR-F1` Patch only on change, one request per object part unless order matters, and select with indexes.
 - [ ] `MR-F2` Clean up in-memory state on every delete or finish path; deep-copy shared objects only to change them.
 - [ ] `MR-F3` Handle `Create` after restarts and know the leader-election behaviour.
 - [ ] `MR-F4` Keep event handlers to filtering; retry by returning errors from `Reconcile`.

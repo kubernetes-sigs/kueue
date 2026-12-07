@@ -2,10 +2,12 @@
 
 ### MR-F1 Send fewer API requests
 
-Patch only when the computed object differs, write all changes to one part of an object
-in one request, and decide inside loops but patch once after them. Select objects with a
+Patch only when the computed object differs, combine independent changes to one part of
+an object (`spec` or `status`) in one request, and decide inside loops but patch once after them. Select objects with a
 field index or label selector in place of listing a namespace and filtering in Go. Pass
-down an object the caller already fetched.
+down an object the caller already fetched. Keep separate requests where the order
+matters: `Job.Stop` suspends the Job, clears `status.startTime`, and only then restores
+the scheduling directives.
 
 ### MR-F2 Clean up in-memory state, and copy shared objects only to change them
 
