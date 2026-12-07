@@ -3631,7 +3631,6 @@ var _ = ginkgo.Describe("Pod group when waitForPodsReady enabled with recoveryTi
 	})
 
 	ginkgo.It("shouldn't evict the workload when a pod of the group has succeeded while the others keep running", func() {
-		features.SetFeatureGateDuringTest(ginkgo.GinkgoTB(), features.PodIntegrationCountSucceededPodsAsReady, true)
 		podGroupName := "pod-group"
 		pods := make([]*corev1.Pod, 2)
 		for i := range pods {

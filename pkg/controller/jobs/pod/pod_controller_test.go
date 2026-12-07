@@ -126,10 +126,7 @@ func TestPodsReady(t *testing.T) {
 			want: false,
 		},
 		"single pod succeeded": {
-			pod: succeededPodWrapper.Clone().Obj(),
-			featureGates: map[featuregate.Feature]bool{
-				features.PodIntegrationCountSucceededPodsAsReady: true,
-			},
+			pod:  succeededPodWrapper.Clone().Obj(),
 			want: true,
 		},
 		"single pod succeeded, gate disabled": {
@@ -145,9 +142,6 @@ func TestPodsReady(t *testing.T) {
 				*succeededPodWrapper.Clone().Name("driver").Obj(),
 				*readyPodWrapper.Clone().Name("worker-1").Obj(),
 				*readyPodWrapper.Clone().Name("worker-2").Obj(),
-			},
-			featureGates: map[featuregate.Feature]bool{
-				features.PodIntegrationCountSucceededPodsAsReady: true,
 			},
 			want: true,
 		},
@@ -170,9 +164,6 @@ func TestPodsReady(t *testing.T) {
 				*succeededPodWrapper.Clone().Name("worker-1").Obj(),
 				*succeededPodWrapper.Clone().Name("worker-2").Obj(),
 			},
-			featureGates: map[featuregate.Feature]bool{
-				features.PodIntegrationCountSucceededPodsAsReady: true,
-			},
 			want: true,
 		},
 		"pod group with all pods succeeded, gate disabled": {
@@ -194,9 +185,6 @@ func TestPodsReady(t *testing.T) {
 				*readyPodWrapper.Clone().Name("worker-1").Obj(),
 				*basePodWrapper.Clone().Name("worker-2").Obj(),
 			},
-			featureGates: map[featuregate.Feature]bool{
-				features.PodIntegrationCountSucceededPodsAsReady: true,
-			},
 			want: false,
 		},
 		"serving pod group with some pods succeeded and the rest ready": {
@@ -206,9 +194,6 @@ func TestPodsReady(t *testing.T) {
 				*readyPodWrapper.Clone().Name("worker-1").Obj(),
 				*readyPodWrapper.Clone().Name("worker-2").Obj(),
 			},
-			featureGates: map[featuregate.Feature]bool{
-				features.PodIntegrationCountSucceededPodsAsReady: true,
-			},
 			want: false,
 		},
 		"serving pod group with all pods ready": {
@@ -217,9 +202,6 @@ func TestPodsReady(t *testing.T) {
 				*readyPodWrapper.Clone().Name("driver").Obj(),
 				*readyPodWrapper.Clone().Name("worker-1").Obj(),
 				*readyPodWrapper.Clone().Name("worker-2").Obj(),
-			},
-			featureGates: map[featuregate.Feature]bool{
-				features.PodIntegrationCountSucceededPodsAsReady: true,
 			},
 			want: true,
 		},
@@ -269,11 +251,8 @@ func TestPodsReady(t *testing.T) {
 				*readyPodWrapper.Clone().Name("worker-1").GroupMaxNotReadyCount("1").Obj(),
 				*basePodWrapper.Clone().Name("worker-2").GroupMaxNotReadyCount("1").Obj(),
 			},
-			featureGates: map[featuregate.Feature]bool{
-				features.PodIntegrationCountSucceededPodsAsReady: true,
-				features.WaitForPodsReadyMaxNotReady:             true,
-			},
-			want: true,
+			featureGates: map[featuregate.Feature]bool{features.WaitForPodsReadyMaxNotReady: true},
+			want:         true,
 		},
 		"pod group within max not-ready count with gate disabled": {
 			pod: groupDriverWrapper.Clone().GroupTotalCount("3").GroupMaxNotReadyCount("1").Obj(),
