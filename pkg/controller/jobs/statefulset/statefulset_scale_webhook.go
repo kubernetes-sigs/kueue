@@ -22,7 +22,6 @@ import (
 	appsv1 "k8s.io/api/apps/v1"
 	autoscalingv1 "k8s.io/api/autoscaling/v1"
 	"k8s.io/apimachinery/pkg/types"
-	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/webhook/admission"
 )
 
@@ -30,7 +29,6 @@ const scaleValidationPath = "/validate-apps-v1-statefulset-scale"
 
 type scaleWebhook struct {
 	webhook *Webhook
-	reader  client.Reader
 	noop    bool
 }
 
@@ -48,16 +46,14 @@ func (wh *scaleWebhook) ValidateUpdate(ctx context.Context, oldScale, newScale *
 	}
 
 	sts := &appsv1.StatefulSet{}
-	if err := wh.reader.Get(ctx, types.NamespacedName{Namespace: newScale.Namespace, Name: newScale.Name}, sts); err != nil {
+	if err := wh.webhook.client.Get(ctx, types.NamespacedName{Namespace: newScale.Namespace, Name: newScale.Name}, sts); err != nil {
 		return nil, err
 	}
 
 	oldSTS := sts.DeepCopy()
-	oldSTS.Spec.Replicas = new(int32)
-	*oldSTS.Spec.Replicas = oldScale.Spec.Replicas
+	oldSTS.Spec.Replicas = new(oldScale.Spec.Replicas)
 	newSTS := sts.DeepCopy()
-	newSTS.Spec.Replicas = new(int32)
-	*newSTS.Spec.Replicas = newScale.Spec.Replicas
+	newSTS.Spec.Replicas = new(newScale.Spec.Replicas)
 	return wh.webhook.ValidateUpdate(ctx, oldSTS, newSTS)
 }
 
