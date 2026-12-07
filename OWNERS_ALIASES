@@ -26,6 +26,8 @@ aliases:
     - ivnovakov
   configurable-preemptions-reviewers:
     - dkaluza
+  tas-reviewers:
+    - reruno
   deployment-integration-approvers:
     - mbobrovskyi
   deployment-integration-reviewers:
