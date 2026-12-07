@@ -21,6 +21,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"math"
 	"slices"
 	"strconv"
@@ -68,6 +69,7 @@ import (
 	utilpod "sigs.k8s.io/kueue/pkg/util/pod"
 	"sigs.k8s.io/kueue/pkg/util/roletracker"
 	utilslices "sigs.k8s.io/kueue/pkg/util/slices"
+	utiltas "sigs.k8s.io/kueue/pkg/util/tas"
 	"sigs.k8s.io/kueue/pkg/workload"
 )
 
@@ -100,6 +102,7 @@ var (
 	errNotPodGroupWorkload         = jobframework.UnretryableError("a workload with the pod group name already exists but was not created by the pod group framework")
 	errPodGroupLabelsMismatch      = errors.New("constructing workload: pods have different label values")
 	errPodGroupAnnotationsMismatch = errors.New("constructing workload: pods have different annotation values")
+	errPodWithoutTopologyGate      = errors.New("cannot place a pod without the topology scheduling gate")
 	realClock                      = clock.RealClock{}
 )
 
@@ -334,7 +337,7 @@ func (p *Pod) Run(ctx context.Context, c client.Client, wl *kueue.Workload, podS
 		}
 
 		if err := clientutil.Patch(ctx, c, &p.pod, func() (bool, error) {
-			return true, prepare(log, &p.pod, podSetsInfo[0])
+			return true, prepare(log, &p.pod, podSetsInfo[0], topologyAssignment(wl, podSetsInfo[0].Name))
 		}); err != nil {
 			return err
 		}
@@ -372,7 +375,8 @@ func (p *Pod) Run(ctx context.Context, c client.Client, wl *kueue.Workload, podS
 				return false, fmt.Errorf("%w: podSetInfo with the name '%s' is not found", podset.ErrInvalidPodsetInfo, roleHash)
 			}
 
-			err = prepare(log, pod, podSetsInfo[podSetIndex])
+			info := podSetsInfo[podSetIndex]
+			err = prepare(log, pod, info, topologyAssignment(wl, info.Name))
 			if err != nil {
 				return false, err
 			}
@@ -1949,11 +1953,26 @@ func isGated(pod *corev1.Pod) bool {
 	return utilpod.HasGate(pod, podconstants.SchedulingGateName)
 }
 
-func prepare(log logr.Logger, pod *corev1.Pod, info podset.PodSetInfo) error {
+func prepare(log logr.Logger, pod *corev1.Pod, info podset.PodSetInfo, ta *kueue.TopologyAssignment) error {
+	hasTopologyGate := utilpod.HasGate(pod, kueue.TopologySchedulingGate)
+	wantsTopologyGate := slices.ContainsFunc(info.SchedulingGates, func(g corev1.PodSchedulingGate) bool {
+		return g.Name == kueue.TopologySchedulingGate
+	})
 	// A scheduling gate cannot be added to an existing Pod.
 	info.SchedulingGates = slices.DeleteFunc(slices.Clone(info.SchedulingGates), func(g corev1.PodSchedulingGate) bool {
-		return g.Name == kueuealpha.CapacityBufferSchedulingGate
+		return g.Name == kueuealpha.CapacityBufferSchedulingGate ||
+			(g.Name == kueue.TopologySchedulingGate && !hasTopologyGate)
 	})
+	if wantsTopologyGate && !hasTopologyGate {
+		// The Pod was created while TAS was disabled, so the topology ungater cannot place it.
+		nodeLabels, err := singleDomainNodeLabels(ta)
+		if err != nil {
+			return err
+		}
+		nodeSelector := maps.Clone(info.NodeSelector)
+		utilmaps.Copy(&nodeSelector, nodeLabels)
+		info.NodeSelector = nodeSelector
+	}
 	if err := podset.Merge(log, &pod.ObjectMeta, &pod.Spec, info); err != nil {
 		return err
 	}
@@ -1966,6 +1985,31 @@ func prepare(log logr.Logger, pod *corev1.Pod, info podset.PodSetInfo) error {
 		utilpod.Ungate(pod, kueue.TopologySchedulingGate)
 	}
 	return nil
+}
+
+// topologyAssignment returns the topology assignment of the named PodSet, or nil.
+func topologyAssignment(wl *kueue.Workload, name kueue.PodSetReference) *kueue.TopologyAssignment {
+	if wl == nil || wl.Status.Admission == nil {
+		return nil
+	}
+	for i := range wl.Status.Admission.PodSetAssignments {
+		if psa := &wl.Status.Admission.PodSetAssignments[i]; psa.Name == name {
+			return psa.TopologyAssignment
+		}
+	}
+	return nil
+}
+
+// singleDomainNodeLabels returns the node labels of the only domain in ta.
+func singleDomainNodeLabels(ta *kueue.TopologyAssignment) (map[string]string, error) {
+	if domains := utiltas.TotalDomainCount(ta); domains != 1 {
+		return nil, fmt.Errorf("%w: the topology assignment has %d domains", errPodWithoutTopologyGate, domains)
+	}
+	var nodeLabels map[string]string
+	for domain := range utiltas.InternalSeqFrom(ta) {
+		nodeLabels = utiltas.NodeLabelsFromKeysAndValues(ta.Levels, domain.Values)
+	}
+	return nodeLabels, nil
 }
 
 func gate(pod *corev1.Pod) bool {
