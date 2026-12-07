@@ -149,7 +149,7 @@ func determineStatusUpdate(ctx context.Context, log logr.Logger, localJob, remot
 				workerCompletionTime := status.CompletionTime
 				status.CompletionTime = localStartTime.DeepCopy()
 				log.V(3).Info("Clamping the worker completionTime up to the manager startTime",
-					"startTime", localStartTime, "completionTime", workerCompletionTime)
+					"startTime", localStartTime, "completionTime", workerCompletionTime.Time)
 			}
 		}
 		return status, false
