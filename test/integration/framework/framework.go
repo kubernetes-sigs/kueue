@@ -210,14 +210,16 @@ func (f *Framework) Init() *rest.Config {
 			if err == nil {
 				break
 			}
-			if stopErr := f.testEnv.Stop(); stopErr != nil {
-				ginkgo.GinkgoLogr.Error(stopErr, "failed to stop partially started test environment", "attempt", attempt)
-			}
+			stopErr := f.testEnv.Stop()
 			f.testEnv = nil
 			if apiServerErr != nil {
 				if stderr := strings.TrimSpace(apiServerErr.String()); stderr != "" {
 					ginkgo.GinkgoLogr.Info("kube-apiserver stderr on failed bootstrap", "attempt", attempt, "stderr", stderr)
 				}
+			}
+			if stopErr != nil {
+				err = errors.Join(err, fmt.Errorf("failed to stop partially started test environment on attempt %d: %w", attempt, stopErr))
+				break
 			}
 			if !isTransientEnvStartErr(err) || attempt == maxEnvStartAttempts {
 				break
