@@ -101,6 +101,11 @@ const noWorkerReservedQuotaMessagePrefix = "No worker cluster reserved quota: "
 // workload rejected because every worker deactivated its remote workload.
 const deactivatedOnAllWorkersMessagePrefix = "The workload was deactivated on all worker clusters: "
 
+// dispatchAttemptAnnotation records the local workload's quota-reservation attempt
+// on remote workloads created by MultiKueue, so a stale deactivated remote from an
+// earlier attempt is recreated instead of carrying its rejection over to a new attempt.
+const dispatchAttemptAnnotation = "kueue.x-k8s.io/multikueue-dispatch-attempt"
+
 type wlReconciler struct {
 	client            client.Client
 	helper            *admissioncheck.MultiKueueStoreHelper
@@ -1254,12 +1259,42 @@ func addRemoteTolerations(ctx context.Context, remoteClient client.Client, local
 	return true, nil
 }
 
-// isDeactivatedOnWorker reports whether the worker deactivated the remote workload,
-// for example because an admission check of the worker was rejected. The manager
-// deactivates a remote workload only after it evicts or deactivates the local one.
+// isDeactivatedOnWorker reports whether the worker deactivated the remote workload
+// during the local workload's current dispatch attempt, for example because an
+// admission check of the worker was rejected. A deactivated remote with a missing or
+// different attempt annotation is stale (left over from an earlier attempt or created
+// before this annotation existed) and is recreated instead. The manager deactivates a
+// remote workload only after it evicts or deactivates the local one.
 func isDeactivatedOnWorker(local, remote *kueue.Workload) bool {
-	return !workload.IsActive(remote) && workload.IsActive(local) && !workload.IsEvicted(local) &&
-		!isDeactivatedByManagerEviction(remote)
+	if workload.IsActive(remote) || !workload.IsActive(local) || workload.IsEvicted(local) ||
+		isDeactivatedByManagerEviction(remote) {
+		return false
+	}
+	attempt := dispatchAttempt(local)
+	return attempt != "" && remote.Annotations[dispatchAttemptAnnotation] == attempt
+}
+
+// dispatchAttempt identifies the local workload's current quota-reservation attempt
+// using values from the local status only, so equality checks are unaffected by clock
+// skew between clusters. Including the eviction count distinguishes attempts that fall
+// within the same second, since metav1.Time has one-second resolution.
+func dispatchAttempt(wl *kueue.Workload) string {
+	cond := apimeta.FindStatusCondition(wl.Status.Conditions, kueue.WorkloadQuotaReserved)
+	if cond == nil || cond.Status != metav1.ConditionTrue {
+		return ""
+	}
+	return fmt.Sprintf("%d/%s", totalEvictions(wl), cond.LastTransitionTime.UTC().Format(time.RFC3339))
+}
+
+func totalEvictions(wl *kueue.Workload) int64 {
+	if wl.Status.SchedulingStats == nil {
+		return 0
+	}
+	var total int64
+	for _, eviction := range wl.Status.SchedulingStats.Evictions {
+		total += int64(eviction.Count)
+	}
+	return total
 }
 
 // isDeactivatedByManagerEviction reports whether the remote workload was deactivated
@@ -2099,6 +2134,14 @@ func cloneForCreate(orig *kueue.Workload, origin string, preemptionGated bool) *
 		remoteWl.Labels = make(map[string]string, 1)
 	}
 	remoteWl.Labels[kueue.MultiKueueOriginLabel] = origin
+	if attempt := dispatchAttempt(orig); attempt != "" {
+		if remoteWl.Annotations == nil {
+			remoteWl.Annotations = make(map[string]string, 1)
+		}
+		remoteWl.Annotations[dispatchAttemptAnnotation] = attempt
+	} else {
+		delete(remoteWl.Annotations, dispatchAttemptAnnotation)
+	}
 	orig.Spec.DeepCopyInto(&remoteWl.Spec)
 
 	if features.Enabled(features.MultiKueueOrchestratedPreemption) && preemptionGated {

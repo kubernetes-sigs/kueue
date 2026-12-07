@@ -86,7 +86,10 @@ func TestWlReconcile(t *testing.T) {
 	baseWorkloadBuilder := utiltestingapi.MakeWorkload("wl1", TestNamespace)
 	baseJobBuilder := testingjob.MakeJob("job1", TestNamespace).Suspend(false)
 	baseJobManagedByKueueBuilder := baseJobBuilder.Clone().ManagedBy(kueue.MultiKueueControllerName)
-	workerDeactivatedWorkloadBuilder := baseWorkloadBuilder.Clone().
+	currentAttempt := "0/" + now.UTC().Format(time.RFC3339)
+	earlierAttempt := "0/" + earlier.UTC().Format(time.RFC3339)
+	secondAttempt := "1/" + now.UTC().Format(time.RFC3339)
+	workerDeactivatedWorkloadWithoutAttemptBuilder := baseWorkloadBuilder.Clone().
 		Label(kueue.MultiKueueOriginLabel, defaultOrigin).
 		Active(false).
 		Condition(metav1.Condition{
@@ -95,6 +98,8 @@ func TestWlReconcile(t *testing.T) {
 			Reason:  "DeactivatedDueToAdmissionCheck",
 			Message: "The workload is deactivated due to Admission check(s): [prov-req], were rejected",
 		})
+	workerDeactivatedWorkloadBuilder := workerDeactivatedWorkloadWithoutAttemptBuilder.Clone().
+		Annotation(dispatchAttemptAnnotation, currentAttempt)
 
 	cases := map[string]struct {
 		featureGates map[featuregate.Feature]bool
@@ -434,6 +439,7 @@ func TestWlReconcile(t *testing.T) {
 			wantWorker1Workloads: []kueue.Workload{
 				*baseWorkloadBuilder.Clone().
 					Label(kueue.MultiKueueOriginLabel, defaultOrigin).
+					Annotation(dispatchAttemptAnnotation, currentAttempt).
 					PreemptionGates(kueue.PreemptionGate{Name: constants.MultiKueuePreemptionGate}).
 					Obj(),
 			},
@@ -475,6 +481,7 @@ func TestWlReconcile(t *testing.T) {
 			wantWorker2Workloads: []kueue.Workload{
 				*baseWorkloadBuilder.Clone().
 					Label(kueue.MultiKueueOriginLabel, defaultOrigin).
+					Annotation(dispatchAttemptAnnotation, currentAttempt).
 					PreemptionGates(kueue.PreemptionGate{Name: constants.MultiKueuePreemptionGate}).
 					Obj(),
 			},
@@ -711,6 +718,7 @@ func TestWlReconcile(t *testing.T) {
 			worker1Workloads: []kueue.Workload{
 				*baseWorkloadBuilder.Clone().
 					Label(kueue.MultiKueueOriginLabel, defaultOrigin).
+					Annotation(dispatchAttemptAnnotation, currentAttempt).
 					Active(false).
 					Condition(metav1.Condition{
 						Type:    kueue.WorkloadEvicted,
@@ -732,6 +740,7 @@ func TestWlReconcile(t *testing.T) {
 			wantWorker1Workloads: []kueue.Workload{
 				*baseWorkloadBuilder.Clone().
 					Label(kueue.MultiKueueOriginLabel, defaultOrigin).
+					Annotation(dispatchAttemptAnnotation, currentAttempt).
 					PreemptionGates(kueue.PreemptionGate{Name: constants.MultiKueuePreemptionGate}).
 					Obj(),
 			},
@@ -751,6 +760,7 @@ func TestWlReconcile(t *testing.T) {
 			worker1Workloads: []kueue.Workload{
 				*baseWorkloadBuilder.Clone().
 					Label(kueue.MultiKueueOriginLabel, defaultOrigin).
+					Annotation(dispatchAttemptAnnotation, currentAttempt).
 					Active(false).
 					Condition(metav1.Condition{
 						Type:    kueue.WorkloadDeactivationTarget,
@@ -772,7 +782,217 @@ func TestWlReconcile(t *testing.T) {
 			wantWorker1Workloads: []kueue.Workload{
 				*baseWorkloadBuilder.Clone().
 					Label(kueue.MultiKueueOriginLabel, defaultOrigin).
+					Annotation(dispatchAttemptAnnotation, currentAttempt).
 					PreemptionGates(kueue.PreemptionGate{Name: constants.MultiKueuePreemptionGate}).
+					Obj(),
+			},
+		},
+		"wl that reserved quota again recreates a deactivated remote workload from an earlier attempt": {
+			featureGates: map[featuregate.Feature]bool{features.WorkloadIdentifierAnnotations: false},
+			reconcileFor: "wl1",
+			managersJobs: []batchv1.Job{*baseJobManagedByKueueBuilder.DeepCopy()},
+			managersWorkloads: []kueue.Workload{
+				*baseWorkloadBuilder.Clone().
+					AdmissionCheck(kueue.AdmissionCheckState{Name: "ac1", State: kueue.CheckStatePending}).
+					ControllerReference(batchv1.SchemeGroupVersion.WithKind("Job"), "job1", "uid1").
+					ReserveQuotaAt(utiltestingapi.MakeAdmission("q1").Obj(), now).
+					SchedulingStatsEviction(kueue.WorkloadSchedulingStatsEviction{
+						Reason:          kueue.WorkloadDeactivated,
+						UnderlyingCause: kueue.WorkloadEvictedByAdmissionCheck,
+						Count:           1,
+					}).
+					NominatedClusterNames("worker1").
+					Obj(),
+			},
+			worker1Workloads: []kueue.Workload{
+				*workerDeactivatedWorkloadWithoutAttemptBuilder.Clone().
+					Annotation(dispatchAttemptAnnotation, earlierAttempt).
+					Obj(),
+			},
+			wantManagersJobs: []batchv1.Job{*baseJobManagedByKueueBuilder.DeepCopy()},
+			wantManagersWorkloads: []kueue.Workload{
+				*baseWorkloadBuilder.Clone().
+					AdmissionCheck(kueue.AdmissionCheckState{Name: "ac1", State: kueue.CheckStatePending}).
+					ControllerReference(batchv1.SchemeGroupVersion.WithKind("Job"), "job1", "uid1").
+					ReserveQuotaAt(utiltestingapi.MakeAdmission("q1").Obj(), now).
+					SchedulingStatsEviction(kueue.WorkloadSchedulingStatsEviction{
+						Reason:          kueue.WorkloadDeactivated,
+						UnderlyingCause: kueue.WorkloadEvictedByAdmissionCheck,
+						Count:           1,
+					}).
+					NominatedClusterNames("worker1").
+					Obj(),
+			},
+			wantWorker1Workloads: []kueue.Workload{
+				*baseWorkloadBuilder.Clone().
+					Label(kueue.MultiKueueOriginLabel, defaultOrigin).
+					Annotation(dispatchAttemptAnnotation, secondAttempt).
+					PreemptionGates(kueue.PreemptionGate{Name: constants.MultiKueuePreemptionGate}).
+					Obj(),
+			},
+		},
+		"wl that reserved quota again in the same second recreates a deactivated remote workload from an earlier attempt": {
+			featureGates: map[featuregate.Feature]bool{features.WorkloadIdentifierAnnotations: false},
+			reconcileFor: "wl1",
+			managersJobs: []batchv1.Job{*baseJobManagedByKueueBuilder.DeepCopy()},
+			managersWorkloads: []kueue.Workload{
+				*baseWorkloadBuilder.Clone().
+					AdmissionCheck(kueue.AdmissionCheckState{Name: "ac1", State: kueue.CheckStatePending}).
+					ControllerReference(batchv1.SchemeGroupVersion.WithKind("Job"), "job1", "uid1").
+					ReserveQuotaAt(utiltestingapi.MakeAdmission("q1").Obj(), now).
+					SchedulingStatsEviction(kueue.WorkloadSchedulingStatsEviction{
+						Reason:          kueue.WorkloadDeactivated,
+						UnderlyingCause: kueue.WorkloadEvictedByAdmissionCheck,
+						Count:           1,
+					}).
+					NominatedClusterNames("worker1").
+					Obj(),
+			},
+			worker1Workloads: []kueue.Workload{
+				*workerDeactivatedWorkloadWithoutAttemptBuilder.Clone().
+					Annotation(dispatchAttemptAnnotation, currentAttempt).
+					Obj(),
+			},
+			wantManagersJobs: []batchv1.Job{*baseJobManagedByKueueBuilder.DeepCopy()},
+			wantManagersWorkloads: []kueue.Workload{
+				*baseWorkloadBuilder.Clone().
+					AdmissionCheck(kueue.AdmissionCheckState{Name: "ac1", State: kueue.CheckStatePending}).
+					ControllerReference(batchv1.SchemeGroupVersion.WithKind("Job"), "job1", "uid1").
+					ReserveQuotaAt(utiltestingapi.MakeAdmission("q1").Obj(), now).
+					SchedulingStatsEviction(kueue.WorkloadSchedulingStatsEviction{
+						Reason:          kueue.WorkloadDeactivated,
+						UnderlyingCause: kueue.WorkloadEvictedByAdmissionCheck,
+						Count:           1,
+					}).
+					NominatedClusterNames("worker1").
+					Obj(),
+			},
+			wantWorker1Workloads: []kueue.Workload{
+				*baseWorkloadBuilder.Clone().
+					Label(kueue.MultiKueueOriginLabel, defaultOrigin).
+					Annotation(dispatchAttemptAnnotation, secondAttempt).
+					PreemptionGates(kueue.PreemptionGate{Name: constants.MultiKueuePreemptionGate}).
+					Obj(),
+			},
+		},
+		"wl that reserved quota again without eviction recreates a deactivated remote workload from an earlier attempt": {
+			featureGates: map[featuregate.Feature]bool{features.WorkloadIdentifierAnnotations: false},
+			reconcileFor: "wl1",
+			managersJobs: []batchv1.Job{*baseJobManagedByKueueBuilder.DeepCopy()},
+			managersWorkloads: []kueue.Workload{
+				*baseWorkloadBuilder.Clone().
+					AdmissionCheck(kueue.AdmissionCheckState{Name: "ac1", State: kueue.CheckStatePending}).
+					ControllerReference(batchv1.SchemeGroupVersion.WithKind("Job"), "job1", "uid1").
+					ReserveQuotaAt(utiltestingapi.MakeAdmission("q1").Obj(), now).
+					NominatedClusterNames("worker1").
+					Obj(),
+			},
+			worker1Workloads: []kueue.Workload{
+				*workerDeactivatedWorkloadWithoutAttemptBuilder.Clone().
+					Annotation(dispatchAttemptAnnotation, earlierAttempt).
+					Obj(),
+			},
+			wantManagersJobs: []batchv1.Job{*baseJobManagedByKueueBuilder.DeepCopy()},
+			wantManagersWorkloads: []kueue.Workload{
+				*baseWorkloadBuilder.Clone().
+					AdmissionCheck(kueue.AdmissionCheckState{Name: "ac1", State: kueue.CheckStatePending}).
+					ControllerReference(batchv1.SchemeGroupVersion.WithKind("Job"), "job1", "uid1").
+					ReserveQuotaAt(utiltestingapi.MakeAdmission("q1").Obj(), now).
+					NominatedClusterNames("worker1").
+					Obj(),
+			},
+			wantWorker1Workloads: []kueue.Workload{
+				*baseWorkloadBuilder.Clone().
+					Label(kueue.MultiKueueOriginLabel, defaultOrigin).
+					Annotation(dispatchAttemptAnnotation, currentAttempt).
+					PreemptionGates(kueue.PreemptionGate{Name: constants.MultiKueuePreemptionGate}).
+					Obj(),
+			},
+		},
+		"wl with reservation recreates a deactivated remote workload without an attempt annotation": {
+			featureGates: map[featuregate.Feature]bool{features.WorkloadIdentifierAnnotations: false},
+			reconcileFor: "wl1",
+			managersJobs: []batchv1.Job{*baseJobManagedByKueueBuilder.DeepCopy()},
+			managersWorkloads: []kueue.Workload{
+				*baseWorkloadBuilder.Clone().
+					AdmissionCheck(kueue.AdmissionCheckState{Name: "ac1", State: kueue.CheckStatePending}).
+					ControllerReference(batchv1.SchemeGroupVersion.WithKind("Job"), "job1", "uid1").
+					ReserveQuotaAt(utiltestingapi.MakeAdmission("q1").Obj(), now).
+					NominatedClusterNames("worker1").
+					Obj(),
+			},
+			worker1Workloads: []kueue.Workload{
+				*workerDeactivatedWorkloadWithoutAttemptBuilder.DeepCopy(),
+			},
+			wantManagersJobs: []batchv1.Job{*baseJobManagedByKueueBuilder.DeepCopy()},
+			wantManagersWorkloads: []kueue.Workload{
+				*baseWorkloadBuilder.Clone().
+					AdmissionCheck(kueue.AdmissionCheckState{Name: "ac1", State: kueue.CheckStatePending}).
+					ControllerReference(batchv1.SchemeGroupVersion.WithKind("Job"), "job1", "uid1").
+					ReserveQuotaAt(utiltestingapi.MakeAdmission("q1").Obj(), now).
+					NominatedClusterNames("worker1").
+					Obj(),
+			},
+			wantWorker1Workloads: []kueue.Workload{
+				*baseWorkloadBuilder.Clone().
+					Label(kueue.MultiKueueOriginLabel, defaultOrigin).
+					Annotation(dispatchAttemptAnnotation, currentAttempt).
+					PreemptionGates(kueue.PreemptionGate{Name: constants.MultiKueuePreemptionGate}).
+					Obj(),
+			},
+		},
+		"wl with reservation recreates a stale deactivated remote workload even when another worker deactivated the current attempt": {
+			featureGates: map[featuregate.Feature]bool{features.WorkloadIdentifierAnnotations: false},
+			reconcileFor: "wl1",
+			managersJobs: []batchv1.Job{*baseJobManagedByKueueBuilder.DeepCopy()},
+			managersWorkloads: []kueue.Workload{
+				*baseWorkloadBuilder.Clone().
+					AdmissionCheck(kueue.AdmissionCheckState{Name: "ac1", State: kueue.CheckStatePending}).
+					ControllerReference(batchv1.SchemeGroupVersion.WithKind("Job"), "job1", "uid1").
+					ReserveQuotaAt(utiltestingapi.MakeAdmission("q1").Obj(), now).
+					SchedulingStatsEviction(kueue.WorkloadSchedulingStatsEviction{
+						Reason:          kueue.WorkloadDeactivated,
+						UnderlyingCause: kueue.WorkloadEvictedByAdmissionCheck,
+						Count:           1,
+					}).
+					NominatedClusterNames("worker1", "worker2").
+					Obj(),
+			},
+			worker1Workloads: []kueue.Workload{
+				*workerDeactivatedWorkloadWithoutAttemptBuilder.Clone().
+					Annotation(dispatchAttemptAnnotation, earlierAttempt).
+					Obj(),
+			},
+			useSecondWorker: true,
+			worker2Workloads: []kueue.Workload{
+				*workerDeactivatedWorkloadWithoutAttemptBuilder.Clone().
+					Annotation(dispatchAttemptAnnotation, secondAttempt).
+					Obj(),
+			},
+			wantManagersJobs: []batchv1.Job{*baseJobManagedByKueueBuilder.DeepCopy()},
+			wantManagersWorkloads: []kueue.Workload{
+				*baseWorkloadBuilder.Clone().
+					AdmissionCheck(kueue.AdmissionCheckState{Name: "ac1", State: kueue.CheckStatePending}).
+					ControllerReference(batchv1.SchemeGroupVersion.WithKind("Job"), "job1", "uid1").
+					ReserveQuotaAt(utiltestingapi.MakeAdmission("q1").Obj(), now).
+					SchedulingStatsEviction(kueue.WorkloadSchedulingStatsEviction{
+						Reason:          kueue.WorkloadDeactivated,
+						UnderlyingCause: kueue.WorkloadEvictedByAdmissionCheck,
+						Count:           1,
+					}).
+					NominatedClusterNames("worker1", "worker2").
+					Obj(),
+			},
+			wantWorker1Workloads: []kueue.Workload{
+				*baseWorkloadBuilder.Clone().
+					Label(kueue.MultiKueueOriginLabel, defaultOrigin).
+					Annotation(dispatchAttemptAnnotation, secondAttempt).
+					PreemptionGates(kueue.PreemptionGate{Name: constants.MultiKueuePreemptionGate}).
+					Obj(),
+			},
+			wantWorker2Workloads: []kueue.Workload{
+				*workerDeactivatedWorkloadWithoutAttemptBuilder.Clone().
+					Annotation(dispatchAttemptAnnotation, secondAttempt).
 					Obj(),
 			},
 		},
@@ -795,6 +1015,7 @@ func TestWlReconcile(t *testing.T) {
 				*baseWorkloadBuilder.Clone().
 					ReserveQuotaAt(utiltestingapi.MakeAdmission("q1").Obj(), now).
 					Label(kueue.MultiKueueOriginLabel, defaultOrigin).
+					Annotation(dispatchAttemptAnnotation, currentAttempt).
 					Active(false).
 					Condition(metav1.Condition{
 						Type:   kueue.WorkloadAdmitted,
@@ -826,6 +1047,7 @@ func TestWlReconcile(t *testing.T) {
 				*baseWorkloadBuilder.Clone().
 					ReserveQuotaAt(utiltestingapi.MakeAdmission("q1").Obj(), now).
 					Label(kueue.MultiKueueOriginLabel, defaultOrigin).
+					Annotation(dispatchAttemptAnnotation, currentAttempt).
 					Active(false).
 					Condition(metav1.Condition{
 						Type:   kueue.WorkloadAdmitted,
@@ -3702,6 +3924,7 @@ func TestWlReconcile(t *testing.T) {
 			wantWorker2Workloads: []kueue.Workload{
 				*baseWorkloadBuilder.Clone().
 					Label(kueue.MultiKueueOriginLabel, defaultOrigin).
+					Annotation(dispatchAttemptAnnotation, currentAttempt).
 					PreemptionGates(kueue.PreemptionGate{Name: constants.MultiKueuePreemptionGate}).
 					Obj(),
 			},
@@ -4297,12 +4520,14 @@ func TestWlReconcile(t *testing.T) {
 			wantWorker1Workloads: []kueue.Workload{
 				*baseWorkloadBuilder.Clone().
 					Label(kueue.MultiKueueOriginLabel, defaultOrigin).
+					Annotation(dispatchAttemptAnnotation, currentAttempt).
 					PreemptionGates(kueue.PreemptionGate{Name: constants.MultiKueuePreemptionGate}).
 					Obj(),
 			},
 			wantWorker2Workloads: []kueue.Workload{
 				*baseWorkloadBuilder.Clone().
 					Label(kueue.MultiKueueOriginLabel, defaultOrigin).
+					Annotation(dispatchAttemptAnnotation, currentAttempt).
 					PreemptionGates(kueue.PreemptionGate{Name: constants.MultiKueuePreemptionGate}).
 					Obj(),
 			},
@@ -5980,6 +6205,7 @@ func TestRejectLeaderWorkerSetGroupDeactivatedOnItsWorker(t *testing.T) {
 		"worker1": {
 			baseWorkloadBuilder.Clone().Name("wl1").
 				Annotation(constants.ComponentWorkloadIndexAnnotation, "1").
+				Annotation(dispatchAttemptAnnotation, "0/"+now.UTC().Format(time.RFC3339)).
 				Label(kueue.MultiKueueOriginLabel, defaultOrigin).
 				Active(false).
 				Condition(metav1.Condition{
