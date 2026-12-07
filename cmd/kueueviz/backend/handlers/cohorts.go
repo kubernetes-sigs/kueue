@@ -66,7 +66,7 @@ func (h *Handlers) fetchCohorts(ctx context.Context, identity middleware.Identit
 	// Fetch all Cohort CRD objects directly
 	cohortList := &kueueapi.CohortList{}
 	if err := h.client.List(ctx, cohortList); err != nil {
-		return nil, fmt.Errorf("error fetching cohorts: %v", err)
+		return nil, fmt.Errorf("error fetching cohorts: %w", err)
 	}
 
 	hasClusterQueuesAccess := true
@@ -160,7 +160,7 @@ func implicitCohortNames(cohorts []kueueapi.Cohort, cohortQueues map[string][]ma
 func (h *Handlers) isParentCohort(ctx context.Context, cohortName string) (bool, error) {
 	cohortList := &kueueapi.CohortList{}
 	if err := h.client.List(ctx, cohortList); err != nil {
-		return false, fmt.Errorf("error fetching cohorts: %v", err)
+		return false, fmt.Errorf("error fetching cohorts: %w", err)
 	}
 	for _, cohort := range cohortList.Items {
 		if string(cohort.Spec.ParentName) == cohortName {
@@ -176,7 +176,7 @@ func (h *Handlers) fetchCohortDetails(ctx context.Context, cohortName string, id
 	cohort := &kueueapi.Cohort{}
 	getErr := h.client.Get(ctx, ctrlclient.ObjectKey{Name: cohortName}, cohort)
 	if getErr != nil && !apierrors.IsNotFound(getErr) {
-		return nil, fmt.Errorf("error fetching cohort %s: %v", cohortName, getErr)
+		return nil, fmt.Errorf("error fetching cohort %s: %w", cohortName, getErr)
 	}
 
 	var clusterQueues []map[string]any
@@ -192,7 +192,7 @@ func (h *Handlers) fetchCohortDetails(ctx context.Context, cohortName string, id
 	if hasClusterQueuesAccess {
 		cql := &kueueapi.ClusterQueueList{}
 		if err := h.client.List(ctx, cql); err != nil {
-			return nil, fmt.Errorf("error fetching cluster queues: %v", err)
+			return nil, fmt.Errorf("error fetching cluster queues: %w", err)
 		}
 
 		for _, item := range cql.Items {
@@ -227,7 +227,7 @@ func (h *Handlers) fetchCohortDetails(ctx context.Context, cohortName string, id
 			return nil, err
 		}
 		if !isParent {
-			return nil, fmt.Errorf("error fetching cohort %s: %v", cohortName, getErr)
+			return nil, fmt.Errorf("error fetching cohort %s: %w", cohortName, getErr)
 		}
 	}
 
