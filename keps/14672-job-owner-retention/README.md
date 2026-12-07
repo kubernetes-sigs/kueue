@@ -221,10 +221,11 @@ to each other. Both react to the same finish: the core reconciler to delete
 the Workload once `workloads.afterFinished` elapses, the job reconciler to
 stamp the owner. With `workloads.afterFinished` at or near zero, the Workload
 may be deleted before the job reconciler observes the finish, in which case no
-stamp is written and the owner is not retained. The job reconciler may equally
-reach it first. The frequency of either outcome is unspecified and depends on
-controller wake-up order, so administrators who want owner retention to be
-dependable should leave `workloads.afterFinished` unset or give it enough
+stamp is written and the owner is never collected by this policy — it is left
+in place, exactly as it would be with the feature disabled. The job reconciler
+may equally reach it first. The frequency of either outcome is unspecified and
+depends on controller wake-up order, so administrators who want owner retention
+to be dependable should leave `workloads.afterFinished` unset or give it enough
 margin for the finish to be observed.
 
 An alternative considered and rejected: simply require
@@ -514,13 +515,16 @@ necessary to implement this enhancement.
   while another remains active, asserting no stamp appears until the surviving
   slice finishes as `Succeeded`
 - the delete-first ordering: the Workload is deleted before the job's finish is
-  observed, so the owner is never stamped and is never collected. The Workload
-  is removed explicitly rather than by a short `workloads.afterFinished`, so the
+  observed, so the owner is never stamped and is never collected by this
+  policy. The Job carries a prebuilt-workload label, so the missing-Workload
+  path stops the Job rather than creating a replacement, and the Workload is
+  removed explicitly rather than by a short `workloads.afterFinished` — the
   ordering is fixed by the test rather than by controller wake-up order
 - a MultiKueue manager-side owner: the manager Workload is finished by remote
-  propagation and then deleted under a `workloads.afterFinished` shorter than
-  `jobs.afterFinished` but long enough for the finish to be observed, and the
-  owner is still deleted once `jobs.afterFinished` elapses
+  propagation, the test waits until the owner's stamp is readable through the
+  API, then deletes the Workload explicitly, and asserts the owner is still
+  collected once `jobs.afterFinished` elapses. No `workloads.afterFinished` is
+  configured, so the assertion does not depend on controller scheduling
 - default-disabled backward-compatible behavior
 
 
