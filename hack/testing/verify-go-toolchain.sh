@@ -44,12 +44,12 @@ go_minor() {
   awk -F. '{ print $1 "." $2 }' <<<"${v}"
 }
 
-GOVERSION=$(${GO_CMD} env GOVERSION)
-GOTOOLCHAIN=$(${GO_CMD} env GOTOOLCHAIN)
-GOROOT=$(${GO_CMD} env GOROOT)
-GOMODCACHE=$(${GO_CMD} env GOMODCACHE)
+GOVERSION=$("${GO_CMD}" env GOVERSION)
+GOTOOLCHAIN=$("${GO_CMD}" env GOTOOLCHAIN)
+GOROOT=$("${GO_CMD}" env GOROOT)
+GOMODCACHE=$("${GO_CMD}" env GOMODCACHE)
 
-echo "go version: $(${GO_CMD} version)"
+echo "go version: $("${GO_CMD}" version)"
 echo "GOVERSION=${GOVERSION} GOTOOLCHAIN=${GOTOOLCHAIN}"
 echo "GOROOT=${GOROOT}"
 
@@ -73,7 +73,7 @@ go.mod requires go ${mod_version}.
 
 The job image's Go is older than go.mod, so cmd/go fetched a toolchain
 (typically the exact go.mod patch, not the latest). Bump the kubernetes/test-infra
-golang images for this branch before (or together with) the go.mod bump.
+golang images for this branch before the go.mod bump.
 See DEPENDENCY_LIFECYCLE.md ("Go version bumps").
 EOF
   exit 1

@@ -19,7 +19,7 @@ kueue-priority-booster-test: ## Run unit tests for kueue-priority-booster.
 	$(MAKE) -C cmd/experimental/kueue-priority-booster helm-verify test
 
 .PHONY: kueue-priority-booster-test-integration
-kueue-priority-booster-test-integration: ## Run integration tests for kueue-priority-booster.
+kueue-priority-booster-test-integration: verify-go-toolchain ## Run integration tests for kueue-priority-booster.
 	$(MAKE) -C cmd/experimental/kueue-priority-booster test-integration
 
 .PHONY: kueue-priority-booster-verify
