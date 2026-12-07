@@ -148,7 +148,7 @@ echo "+++ Updating remotes..."
 git remote update "${UPSTREAM_REMOTE}" "${FORK_REMOTE}"
 
 # Check if the branch exists on the remote
-if ! git ls-remote --heads "$UPSTREAM_REMOTE" "${RELEASE_BRANCH}" | grep -q "${RELEASE_BRANCH}"; then
+if ! grep -q "${RELEASE_BRANCH}" < <(git ls-remote --heads "$UPSTREAM_REMOTE" "${RELEASE_BRANCH}"); then
   echo "!!! '$UPSTREAM_REMOTE/${RELEASE_BRANCH}' not found. Please create branch first."
   exit 1
 fi

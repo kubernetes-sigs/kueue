@@ -98,7 +98,7 @@ function find_head_branch() {
   if [[ "${patch}" -ne "0" ]]; then
     candidate_branch="release-${major}.${minor}"
     # Use release branch if it exists
-    if git ls-remote --heads "$UPSTREAM_REMOTE" "$candidate_branch" | grep -q "$candidate_branch"; then
+    if grep -q "$candidate_branch" < <(git ls-remote --heads "$UPSTREAM_REMOTE" "$candidate_branch"); then
       head_branch="$candidate_branch"
     fi
   fi
