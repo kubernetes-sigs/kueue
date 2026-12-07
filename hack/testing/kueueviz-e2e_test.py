@@ -92,19 +92,13 @@ kill() {
     builtin kill "$@"
 }
 ''')
-            stub = root / "bin/stub"
-            stub.write_text('''#!/usr/bin/env python3
-import json, os, pathlib, signal, subprocess, sys, threading
-name = pathlib.Path(sys.argv[0]).name
-args = sys.argv[1:]
-with open(os.environ["VIZ_TEST_COMMANDS"], "a") as log:
-    log.write(json.dumps([name, *args]) + "\\n")
-failure = os.environ["VIZ_TEST_FAILURE"]
-ready = pathlib.Path(os.environ["VIZ_TEST_BACKEND_READY"])
-acknowledged = ready.with_suffix(".ack")
+            # Shared by the make stub and fake backend: only those install a
+            # custom SIGTERM handler that must run while a FIFO open would block.
+            # Default SIGTERM still kills other stubs during a blocking open().
+            fifo_helper = '''
 # Blocking FIFO open() defers a pending SIGTERM until the syscall returns.
 # Do the open/read/write on a daemon thread and join with a short timeout so
-# the main thread can run the handler (e.g. while waiting on tests.release).
+# the main thread can run the handler.
 def fifo_exchange(path, mode, data=None):
     box, err = [], []
     def worker():
@@ -120,9 +114,22 @@ def fifo_exchange(path, mode, data=None):
     if err:
         raise err[0]
     return box[0]
+'''
+            stub = root / "bin/stub"
+            stub.write_text('''#!/usr/bin/env python3
+import json, os, pathlib, signal, subprocess, sys, threading
+name = pathlib.Path(sys.argv[0]).name
+args = sys.argv[1:]
+with open(os.environ["VIZ_TEST_COMMANDS"], "a") as log:
+    log.write(json.dumps([name, *args]) + "\\n")
+failure = os.environ["VIZ_TEST_FAILURE"]
+ready = pathlib.Path(os.environ["VIZ_TEST_BACKEND_READY"])
+acknowledged = ready.with_suffix(".ack")
+''' + fifo_helper + '''
 def wait_for_backend():
     if not acknowledged.exists():
-        assert fifo_exchange(ready, "r") == "ready\\n"
+        with ready.open() as pipe:
+            assert pipe.read() == "ready\\n"
         acknowledged.touch()
 if name == "go":
     if os.environ.get("KUEUEVIZ_RUN_BACKEND_TESTS") == "true":
@@ -171,7 +178,8 @@ elif name == "npm":
         sys.exit(7 if failure == "cypress" else 0)
 elif name == "docker" and args[0] == "create":
     if failure == "frontend_create" and os.environ["KUEUEVIZ_RUN_BACKEND_TESTS"] == "true":
-        assert fifo_exchange(os.environ["VIZ_TEST_TESTS_STARTED"], "r") == "started\\n"
+        with open(os.environ["VIZ_TEST_TESTS_STARTED"]) as pipe:
+            assert pipe.read() == "started\\n"
     sys.exit(7 if failure == "frontend_create" else 0)
 elif name == "docker" and args[0] == "rm":
     frontend_pid = pathlib.Path(os.environ["VIZ_TEST_FRONTEND_PID"])
@@ -183,16 +191,19 @@ elif name == "docker" and args[0] == "rm":
 elif name == "docker" and args[0] == "exec":
     if failure in ("frontend_start", "frontend_signal"):
         sys.exit(1)
-    fifo_exchange(os.environ["VIZ_TEST_FRONTEND_RELEASE"], "w", "started\\n")
+    with open(os.environ["VIZ_TEST_FRONTEND_RELEASE"], "w") as pipe:
+        pipe.write("started\\n")
 elif name == "docker" and args[0] == "inspect":
     print(7 if failure == "frontend_start" else 0)
 elif name == "docker" and args[0] == "start":
     pathlib.Path(os.environ["VIZ_TEST_FRONTEND_PID"]).write_text(str(os.getpid()))
-    fifo_exchange(os.environ["VIZ_TEST_FRONTEND_STARTED"], "w", "started\\n")
+    with open(os.environ["VIZ_TEST_FRONTEND_STARTED"], "w") as pipe:
+        pipe.write("started\\n")
     if failure == "frontend_start":
         sys.exit(7)
     wait_for_backend()
-    assert fifo_exchange(os.environ["VIZ_TEST_FRONTEND_RELEASE"], "r") == "started\\n"
+    with open(os.environ["VIZ_TEST_FRONTEND_RELEASE"]) as pipe:
+        assert pipe.read() == "started\\n"
     if failure == "backend_exit":
         os.kill(int(pathlib.Path(os.environ["VIZ_TEST_BACKEND_PID"]).read_text()), signal.SIGTERM)
         sys.exit(7)
@@ -235,26 +246,11 @@ failure = os.environ["VIZ_TEST_FAILURE"]
 is_rbac = os.environ.get("KUEUEVIZ_AUTH_MODE") == "TokenReview"
 race_failures = ("rbac_race",) if is_rbac else ("backend_race", "backend_already_exited")
 status = 66 if failure in race_failures else 0
-# Keep the FIFO write off the main thread so a pending SIGTERM can run while
-# open() would otherwise block (same race as make on tests.release).
-def fifo_write(path, data):
-    err = []
-    def worker():
-        try:
-            with open(path, "w") as pipe:
-                pipe.write(data)
-        except Exception as exc:
-            err.append(exc)
-    thread = threading.Thread(target=worker, daemon=True)
-    thread.start()
-    while thread.is_alive():
-        thread.join(0.05)
-    if err:
-        raise err[0]
+''' + fifo_helper + '''
 # os._exit: sys.exit during WeakSet cleanup from the FIFO helper is ignored.
 signal.signal(signal.SIGTERM, lambda *_: os._exit(status))
 pathlib.Path(os.environ["VIZ_TEST_BACKEND_PID"]).write_text(str(os.getpid()))
-fifo_write(os.environ["VIZ_TEST_BACKEND_READY"], "ready\\n")
+fifo_exchange(os.environ["VIZ_TEST_BACKEND_READY"], "w", "ready\\n")
 # Do not block in signal.pause(): a SIGTERM just before pause() is queued and
 # never delivered. A short sleep loop lets the handler run.
 while True:
