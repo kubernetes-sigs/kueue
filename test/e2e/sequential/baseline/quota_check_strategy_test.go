@@ -44,9 +44,6 @@ var _ = ginkgo.Describe("QuotaCheckStrategy", ginkgo.Label("feature:quotacheckst
 
 	ginkgo.BeforeAll(func() {
 		e2e.UpdateKueueConfigurationAndRestart(ctx, k8sClient, defaultKueueCfg, kindClusterName, func(cfg *configapi.Configuration) {
-			if cfg.FeatureGates == nil {
-				cfg.FeatureGates = make(map[string]bool)
-			}
 			cfg.Resources = &configapi.Resources{
 				QuotaCheckStrategy: new(configapi.QuotaCheckIgnoreUndeclared),
 			}
