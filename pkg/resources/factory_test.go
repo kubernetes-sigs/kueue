@@ -128,9 +128,7 @@ func TestPodRequests(t *testing.T) {
 	for name, tc := range cases {
 		t.Run(name, func(t *testing.T) {
 			got := PodRequests(&tc.podSpec)
-			if diff := cmp.Diff(tc.want, got, cmp.Comparer(func(a, b resource.Quantity) bool {
-				return a.Cmp(b) == 0
-			})); diff != "" {
+			if diff := cmp.Diff(tc.want, got); diff != "" {
 				t.Errorf("PodRequests() mismatch (-want +got):\n%s", diff)
 			}
 		})
