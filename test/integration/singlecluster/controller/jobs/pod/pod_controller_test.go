@@ -1996,7 +1996,6 @@ var _ = ginkgo.Describe("Pod controller", ginkgo.Label("job:pod", "area:jobs"), 
 			})
 
 			ginkgo.It("Should not recreate the workload while all pods of the group are terminating", func() {
-				features.SetFeatureGateDuringTest(ginkgo.GinkgoTB(), features.FinalizeTerminatingPodGroups, true)
 				ginkgo.By("Creating a pod group whose pods linger Terminating via a holding finalizer")
 				const holdFinalizer = "test.example.com/hold"
 				makePod := func(name string) *corev1.Pod {
@@ -2194,7 +2193,6 @@ var _ = ginkgo.Describe("Pod controller", ginkgo.Label("job:pod", "area:jobs"), 
 			})
 
 			ginkgo.It("Should keep the existing workload while all pods of the group linger Terminating", func() {
-				features.SetFeatureGateDuringTest(ginkgo.GinkgoTB(), features.FinalizeTerminatingPodGroups, true)
 				ginkgo.By("Creating a pod group whose pods linger Terminating via a holding finalizer")
 				const holdFinalizer = "test.example.com/hold"
 				makePod := func(name string) *corev1.Pod {
@@ -2250,7 +2248,6 @@ var _ = ginkgo.Describe("Pod controller", ginkgo.Label("job:pod", "area:jobs"), 
 			})
 
 			ginkgo.It("Should create the workload for replacement pods only from the live pods when FinalizeTerminatingPodGroups is enabled", func() {
-				features.SetFeatureGateDuringTest(ginkgo.GinkgoTB(), features.FinalizeTerminatingPodGroups, true)
 				const holdFinalizer = "test.example.com/hold"
 				makePod := func(name string) *corev1.Pod {
 					return testingpod.MakePod(name, ns.Name).

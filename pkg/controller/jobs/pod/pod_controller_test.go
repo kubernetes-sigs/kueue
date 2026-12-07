@@ -4910,7 +4910,6 @@ func TestReconciler(t *testing.T) {
 		"deleted pods in group are finalized and no workload is created from them if the workload doesn't match": {
 			// The non-matching Workload is being deleted, so a Workload built from the terminating pods would be pinned to their node.
 			// Kueue's finalizer was the pods' last one, so they are gone once it is removed.
-			featureGates: map[featuregate.Feature]bool{features.FinalizeTerminatingPodGroups: true},
 			pods: []corev1.Pod{
 				*basePodWrapper.
 					Clone().
@@ -5057,7 +5056,6 @@ func TestReconciler(t *testing.T) {
 			// The foreign finalizer stands in for the kubelet-held teardown: client and API server cannot keep an object with a deletionTimestamp and no finalizers at all. No new Workload must be
 			// created for it - the pod can never be scheduled again and the
 			// recreated Workload would only hang a reservation.
-			featureGates: map[featuregate.Feature]bool{features.FinalizeTerminatingPodGroups: true},
 			pods: []corev1.Pod{
 				*basePodWrapper.
 					Clone().
@@ -5089,7 +5087,6 @@ func TestReconciler(t *testing.T) {
 			// Replacement-in-progress: a fresh gated (live) member coexists with the old
 			// terminating member that already lost Kueue's finalizer. The all-terminating
 			// skip must not fire while any member pod still needs lifecycle management.
-			featureGates: map[featuregate.Feature]bool{features.FinalizeTerminatingPodGroups: true},
 			pods: []corev1.Pod{
 				*basePodWrapper.
 					Clone().
@@ -5163,7 +5160,6 @@ func TestReconciler(t *testing.T) {
 		"workload is created from the live pod when another pod of the group is terminating on a node": {
 			// The terminating pod still has Kueue's finalizer, so without the gate it would be kept over the gated live pod.
 			// Its deletionTimestamp is in the future, as during the grace period.
-			featureGates: map[featuregate.Feature]bool{features.FinalizeTerminatingPodGroups: true},
 			pods: []corev1.Pod{
 				*basePodWrapper.
 					Clone().
@@ -5241,7 +5237,6 @@ func TestReconciler(t *testing.T) {
 		},
 		"workload keeps the queue of the live pod when a terminating pod of the group has another queue-name": {
 			// The reconcile after the Workload was built from the live pod: the terminating pod lost Kueue's finalizer and sorts first, but must not represent the group.
-			featureGates: map[featuregate.Feature]bool{features.FinalizeTerminatingPodGroups: true},
 			pods: []corev1.Pod{
 				*basePodWrapper.
 					Clone().
@@ -5396,7 +5391,6 @@ func TestReconciler(t *testing.T) {
 			},
 		},
 		"workload is not created while the live pods of the group, without the terminating pod, are fewer than the total": {
-			featureGates: map[featuregate.Feature]bool{features.FinalizeTerminatingPodGroups: true},
 			pods: []corev1.Pod{
 				*basePodWrapper.
 					Clone().
@@ -5459,7 +5453,6 @@ func TestReconciler(t *testing.T) {
 			},
 		},
 		"workload is created from the live pods only when they fill the group next to a terminating pod": {
-			featureGates: map[featuregate.Feature]bool{features.FinalizeTerminatingPodGroups: true},
 			pods: []corev1.Pod{
 				*basePodWrapper.
 					Clone().
@@ -5560,7 +5553,6 @@ func TestReconciler(t *testing.T) {
 		},
 		"workload keeps the owner reference of a deleted pod that was never bound when FinalizeTerminatingPodGroups is enabled": {
 			// An unbound deleted pod is already inactive, so the gate leaves it as it is.
-			featureGates: map[featuregate.Feature]bool{features.FinalizeTerminatingPodGroups: true},
 			pods: []corev1.Pod{
 				*basePodWrapper.
 					Clone().
@@ -5634,7 +5626,6 @@ func TestReconciler(t *testing.T) {
 		},
 		"workload is not created and pods are finalized when every group pod is terminating and no workload remains": {
 			// The Workload is gone, so finalize directly: drop the pod's finalizer, never re-create one.
-			featureGates: map[featuregate.Feature]bool{features.FinalizeTerminatingPodGroups: true},
 			pods: []corev1.Pod{
 				*basePodWrapper.
 					Clone().
@@ -5708,7 +5699,6 @@ func TestReconciler(t *testing.T) {
 			// Regression guard: Load used to rewrite the shared request key to the first pod's
 			// name, so finalizing this group would have reached the Workload named after that pod
 			// (a different group's object) and stripped its finalizer.
-			featureGates: map[featuregate.Feature]bool{features.FinalizeTerminatingPodGroups: true},
 			pods: []corev1.Pod{
 				*basePodWrapper.
 					Clone().
@@ -5756,7 +5746,6 @@ func TestReconciler(t *testing.T) {
 			// Workload owned by another object, which doesn't mean that no Workload remains. The
 			// all-terminating gate must see it: a Workload that remains blocks finalization of
 			// this group.
-			featureGates: map[featuregate.Feature]bool{features.FinalizeTerminatingPodGroups: true},
 			pods: []corev1.Pod{
 				*basePodWrapper.
 					Clone().
@@ -7089,7 +7078,6 @@ func TestReconciler(t *testing.T) {
 		},
 		"deleted pods in incomplete group are finalized": {
 			// All listed pods are terminating with no Workload, so finalization precedes composition: no ErrWorkloadCompose event.
-			featureGates: map[featuregate.Feature]bool{features.FinalizeTerminatingPodGroups: true},
 			pods: []corev1.Pod{
 				*basePodWrapper.
 					Clone().
