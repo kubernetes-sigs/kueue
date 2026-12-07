@@ -296,9 +296,9 @@ var _ = ginkgo.Describe("Replacement admitted after the deactivation of the slic
 		ginkgo.By("running the job reconciler step, with the slice reactivated right after its deactivation is confirmed")
 		stepClient := &reactivateAfterConfirmationClient{jobReconcilerClient: &jobReconcilerClient{Client: k8sClient}, slice: client.ObjectKeyFromObject(slice)}
 		slices := &workloadslicing.Manager{Client: stepClient, Clock: testingclock.NewFakeClock(time.Now())}
-		gomega.Eventually(func() error {
+		gomega.Eventually(func(g gomega.Gomega) {
 			_, _, err := slices.EnsureWorkloadSlices(ctx, replacement.Spec.PodSets, job, batchv1.SchemeGroupVersion.WithKind("Job"))
-			return err
+			g.Expect(err).NotTo(gomega.HaveOccurred())
 		}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
 		gomega.Expect(stepClient.reactivated).To(gomega.BeTrue())
 
