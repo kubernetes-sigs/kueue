@@ -211,7 +211,6 @@ func TestValidateWorkload(t *testing.T) {
 			wantErr: nil,
 		},
 		"should reject invalid podSet template label value": {
-			featureGates: map[featuregate.Feature]bool{features.WorkloadValidationForPodSetMetadata: true},
 			workload: utiltestingapi.MakeWorkload(testWorkloadName, testWorkloadNamespace).
 				PodSets(
 					kueue.PodSet{
@@ -232,7 +231,6 @@ func TestValidateWorkload(t *testing.T) {
 			}, podSetsPath.Index(0).Child("template", "metadata", "labels")).ToAggregate(),
 		},
 		"should reject invalid podSet template annotation key": {
-			featureGates: map[featuregate.Feature]bool{features.WorkloadValidationForPodSetMetadata: true},
 			workload: utiltestingapi.MakeWorkload(testWorkloadName, testWorkloadNamespace).
 				PodSets(
 					kueue.PodSet{
@@ -965,7 +963,6 @@ func TestValidateWorkloadUpdate(t *testing.T) {
 			wantErr: nil,
 		},
 		"should reject invalid podSet template label value on update": {
-			featureGates: map[featuregate.Feature]bool{features.WorkloadValidationForPodSetMetadata: true},
 			before: utiltestingapi.MakeWorkload(testWorkloadName, testWorkloadNamespace).
 				PodSets(*utiltestingapi.MakePodSet("driver", 1).Obj()).
 				Obj(),
