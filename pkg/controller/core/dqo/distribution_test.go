@@ -2542,7 +2542,6 @@ func TestDynamicQuotaOrchestratorDistribution(t *testing.T) {
 					cmpopts.IgnoreTypes(metav1.TypeMeta{}),
 					cmpopts.IgnoreFields(metav1.ObjectMeta{}, "ResourceVersion", "CreationTimestamp", "Finalizers"),
 					cmpopts.IgnoreFields(metav1.Condition{}, "LastTransitionTime"),
-					cmpopts.EquateEmpty(),
 				); diff != "" {
 					t.Errorf("Unexpected DQO (-want +got):\n%s", diff)
 				}
@@ -2552,7 +2551,7 @@ func TestDynamicQuotaOrchestratorDistribution(t *testing.T) {
 					if err := cl.Get(ctx, types.NamespacedName{Name: wantCQ.Name}, &gotCQ); err != nil {
 						t.Fatalf("Failed to get ClusterQueue %s: %v", wantCQ.Name, err)
 					}
-					if diff := cmp.Diff(wantCQ.Status.EffectiveQuotas, gotCQ.Status.EffectiveQuotas, cmpopts.EquateEmpty()); diff != "" {
+					if diff := cmp.Diff(wantCQ.Status.EffectiveQuotas, gotCQ.Status.EffectiveQuotas); diff != "" {
 						t.Errorf("Unexpected EffectiveQuotas for ClusterQueue %s (-want +got):\n%s", wantCQ.Name, diff)
 					}
 				}
