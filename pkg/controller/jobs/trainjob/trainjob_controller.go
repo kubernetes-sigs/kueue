@@ -80,7 +80,7 @@ func RegisterIntegration(m *jobframework.IntegrationManager) error {
 var (
 	errJobsStillActive           = errors.New("jobs are still active")
 	errKueueRuntimePatchNotFound = errors.New("error restoring info to the trainjob")
-	errRuntimeNotFound           = errors.New("not found")
+	errGetRuntime                = errors.New("failed to get TrainingRuntime underlying JobSet")
 )
 
 var newReconciler = jobframework.NewGenericReconcilerFactory(NewJob,
@@ -162,7 +162,7 @@ func getChildJobSet(ctx context.Context, c client.Client, t *TrainJob) (*jobseta
 	trainJob := (*kftrainer.TrainJob)(t)
 	trSpec, err := getRuntimeSpec(ctx, c, trainJob)
 	if err != nil {
-		return nil, fmt.Errorf("runtime '%s' %w", trainJob.Spec.RuntimeRef.Name, errRuntimeNotFound)
+		return nil, fmt.Errorf("%w: %w", errGetRuntime, err)
 	}
 	info, err := runtime.RuntimeInfo(trainJob, trSpec.Template, trSpec.MLPolicy, trSpec.PodGroupPolicy)
 	if err != nil {

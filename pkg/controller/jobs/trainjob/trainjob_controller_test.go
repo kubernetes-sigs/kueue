@@ -24,6 +24,7 @@ import (
 	"github.com/google/go-cmp/cmp/cmpopts"
 	kftrainerapi "github.com/kubeflow/trainer/v2/pkg/apis/trainer/v1alpha1"
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/labels"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -187,13 +188,15 @@ func TestRunWithPodsetsInfo(t *testing.T) {
 	groupWithOffsetJobset := groupJobset.DeepCopy()
 	groupWithOffsetJobset.Spec.ReplicatedJobs[1].Template.Spec.Template.Annotations[kueue.PodIndexOffsetAnnotation] = "1"
 	groupWithOffsetCtr := testingtrainjob.MakeClusterTrainingRuntime("test", groupWithOffsetJobset.Spec)
+	errRuntimeLookup := apierrors.NewServiceUnavailable("apiserver unavailable")
 
 	cases := map[string]struct {
-		trainJob     *kftrainerapi.TrainJob
-		runtime      *kftrainerapi.ClusterTrainingRuntime
-		podsetsInfo  []podset.PodSetInfo
-		wantTrainJob *kftrainerapi.TrainJob
-		wantErr      error
+		trainJob         *kftrainerapi.TrainJob
+		runtime          *kftrainerapi.ClusterTrainingRuntime
+		interceptorFuncs interceptor.Funcs
+		podsetsInfo      []podset.PodSetInfo
+		wantTrainJob     *kftrainerapi.TrainJob
+		wantErr          error
 	}{
 		"should add to the TrainJob the config specified in the PodSet info": {
 			trainJob: testTrainJob.Clone().
@@ -365,7 +368,19 @@ func TestRunWithPodsetsInfo(t *testing.T) {
 					Kind:     new(kftrainerapi.ClusterTrainingRuntimeKind),
 				}).
 				Obj(),
-			wantErr: errRuntimeNotFound,
+			wantErr: errGetRuntime,
+		},
+		"should preserve the cause when the runtime lookup fails": {
+			trainJob: testTrainJob.DeepCopy(),
+			interceptorFuncs: interceptor.Funcs{
+				Get: func(ctx context.Context, clnt client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+					if _, ok := obj.(*kftrainerapi.ClusterTrainingRuntime); ok {
+						return errRuntimeLookup
+					}
+					return clnt.Get(ctx, key, obj, opts...)
+				},
+			},
+			wantErr: errRuntimeLookup,
 		},
 		"should replace existing Kueue overrides (idempotency)": {
 			trainJob: testTrainJob.Clone().
@@ -578,7 +593,7 @@ func TestRunWithPodsetsInfo(t *testing.T) {
 			if runtime == nil {
 				runtime = testCtr
 			}
-			kClient := clientBuilder.WithObjects(tc.trainJob, runtime).Build()
+			kClient := clientBuilder.WithObjects(tc.trainJob, runtime).WithInterceptorFuncs(tc.interceptorFuncs).Build()
 			recorder := &utiltesting.EventRecorder{}
 			_, err := NewReconciler(ctx, kClient, indexer, recorder, jobframework.WithManageJobsWithoutQueueName(true))
 			if err != nil {
