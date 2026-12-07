@@ -1158,20 +1158,17 @@ func TestValidateCreate(t *testing.T) {
 			pod: testingpod.MakePod("test-pod", "test-ns").
 				PrebuiltWorkloadAnnotation("workload-name").
 				Obj(),
-			featureGates: map[featuregate.Feature]bool{features.WorkloadIdentifierAnnotations: true},
 		},
 		"prebuilt workload label fallback for pod, WorkloadIdentifierAnnotations enabled": {
 			pod: testingpod.MakePod("test-pod", "test-ns").
 				PrebuiltWorkloadLabel("workload-name").
 				Obj(),
-			featureGates: map[featuregate.Feature]bool{features.WorkloadIdentifierAnnotations: true},
 		},
 		"prebuilt workload different label and annotation, label ignored, WorkloadIdentifierAnnotations enabled": {
 			pod: testingpod.MakePod("test-pod", "test-ns").
 				PrebuiltWorkloadLabel("workload-a").
 				PrebuiltWorkloadAnnotation("workload-b").
 				Obj(),
-			featureGates: map[featuregate.Feature]bool{features.WorkloadIdentifierAnnotations: true},
 		},
 		"prebuilt workload annotation matches group name annotation, WorkloadIdentifierAnnotations enabled": {
 			pod: testingpod.MakePod("test-pod", "test-ns").
@@ -1179,7 +1176,6 @@ func TestValidateCreate(t *testing.T) {
 				GroupNameAnnotation("group-name").
 				GroupTotalCount("3").
 				Obj(),
-			featureGates: map[featuregate.Feature]bool{features.WorkloadIdentifierAnnotations: true},
 		},
 		"prebuilt workload annotation mismatches group name annotation, WorkloadIdentifierAnnotations enabled": {
 			pod: testingpod.MakePod("test-pod", "test-ns").
@@ -1193,7 +1189,6 @@ func TestValidateCreate(t *testing.T) {
 					Field: "metadata.annotations[kueue.x-k8s.io/prebuilt-workload-name]",
 				},
 			}.ToAggregate(),
-			featureGates: map[featuregate.Feature]bool{features.WorkloadIdentifierAnnotations: true},
 		},
 		"prebuilt workload label mismatches group name annotation, WorkloadIdentifierAnnotations enabled": {
 			pod: testingpod.MakePod("test-pod", "test-ns").
@@ -1207,7 +1202,6 @@ func TestValidateCreate(t *testing.T) {
 					Field: "metadata.labels[kueue.x-k8s.io/prebuilt-workload-name]",
 				},
 			}.ToAggregate(),
-			featureGates: map[featuregate.Feature]bool{features.WorkloadIdentifierAnnotations: true},
 		},
 		"prebuilt workload annotation mismatches group name label, WorkloadIdentifierAnnotations enabled": {
 			pod: testingpod.MakePod("test-pod", "test-ns").
@@ -1221,7 +1215,6 @@ func TestValidateCreate(t *testing.T) {
 					Field: "metadata.annotations[kueue.x-k8s.io/prebuilt-workload-name]",
 				},
 			}.ToAggregate(),
-			featureGates: map[featuregate.Feature]bool{features.WorkloadIdentifierAnnotations: true},
 		},
 		"invalid group name": {
 			featureGates: map[featuregate.Feature]bool{features.WorkloadIdentifierAnnotations: false},
@@ -1247,7 +1240,6 @@ func TestValidateCreate(t *testing.T) {
 					Field: "metadata.labels[kueue.x-k8s.io/pod-group-name]",
 				},
 			}.ToAggregate(),
-			featureGates: map[featuregate.Feature]bool{features.WorkloadIdentifierAnnotations: true},
 		},
 		"invalid group name annotation, WorkloadIdentifierAnnotations enabled": {
 			pod: testingpod.MakePod("test-pod", "test-ns").
@@ -1260,7 +1252,6 @@ func TestValidateCreate(t *testing.T) {
 					Field: "metadata.annotations[kueue.x-k8s.io/pod-group-name]",
 				},
 			}.ToAggregate(),
-			featureGates: map[featuregate.Feature]bool{features.WorkloadIdentifierAnnotations: true},
 		},
 		"different group name label and annotation, label ignored, WorkloadIdentifierAnnotations enabled": {
 			pod: testingpod.MakePod("test-pod", "test-ns").
@@ -1268,7 +1259,6 @@ func TestValidateCreate(t *testing.T) {
 				GroupNameAnnotation("group-name-b").
 				GroupTotalCount("3").
 				Obj(),
-			featureGates: map[featuregate.Feature]bool{features.WorkloadIdentifierAnnotations: true},
 		},
 		"index-label annotation naming an absent label": {
 			featureGates: map[featuregate.Feature]bool{
@@ -1503,7 +1493,6 @@ func TestValidateUpdate(t *testing.T) {
 					Field: "metadata.labels[kueue.x-k8s.io/pod-group-name]",
 				},
 			}.ToAggregate(),
-			featureGates: map[featuregate.Feature]bool{features.WorkloadIdentifierAnnotations: true},
 		},
 		"pod group name is changed, annotations, WorkloadIdentifierAnnotations enabled": {
 			oldPod: testingpod.MakePod("test-pod", "test-ns").
@@ -1520,7 +1509,6 @@ func TestValidateUpdate(t *testing.T) {
 					Field: "metadata.annotations[kueue.x-k8s.io/pod-group-name]",
 				},
 			}.ToAggregate(),
-			featureGates: map[featuregate.Feature]bool{features.WorkloadIdentifierAnnotations: true},
 		},
 		"pod group name is changed, label to annotation, WorkloadIdentifierAnnotations enabled": {
 			oldPod: testingpod.MakePod("test-pod", "test-ns").
@@ -1537,7 +1525,6 @@ func TestValidateUpdate(t *testing.T) {
 					Field: "metadata.annotations[kueue.x-k8s.io/pod-group-name]",
 				},
 			}.ToAggregate(),
-			featureGates: map[featuregate.Feature]bool{features.WorkloadIdentifierAnnotations: true},
 		},
 		"pod group name is changed, annotation to label, WorkloadIdentifierAnnotations enabled": {
 			oldPod: testingpod.MakePod("test-pod", "test-ns").
@@ -1554,7 +1541,6 @@ func TestValidateUpdate(t *testing.T) {
 					Field: "metadata.labels[kueue.x-k8s.io/pod-group-name]",
 				},
 			}.ToAggregate(),
-			featureGates: map[featuregate.Feature]bool{features.WorkloadIdentifierAnnotations: true},
 		},
 		"pod group name label replaced with annotation, WorkloadIdentifierAnnotations enabled": {
 			oldPod: testingpod.MakePod("test-pod", "test-ns").
@@ -1565,7 +1551,6 @@ func TestValidateUpdate(t *testing.T) {
 				GroupNameAnnotation("test-group").
 				GroupTotalCount("2").
 				Obj(),
-			featureGates: map[featuregate.Feature]bool{features.WorkloadIdentifierAnnotations: true},
 		},
 		"assign pod group name": {
 			featureGates: map[featuregate.Feature]bool{features.WorkloadIdentifierAnnotations: false},
@@ -1647,7 +1632,6 @@ func TestValidateUpdate(t *testing.T) {
 				GroupTotalCount("3").
 				KueueSchedulingGate().
 				Obj(),
-			featureGates: map[featuregate.Feature]bool{features.WorkloadIdentifierAnnotations: true},
 		},
 		"prebuilt workload annotation mismatches group name on update, WorkloadIdentifierAnnotations enabled": {
 			oldPod: testingpod.MakePod("test-pod", "test-ns").
@@ -1668,7 +1652,6 @@ func TestValidateUpdate(t *testing.T) {
 					Field: "metadata.annotations[kueue.x-k8s.io/prebuilt-workload-name]",
 				},
 			}.ToAggregate(),
-			featureGates: map[featuregate.Feature]bool{features.WorkloadIdentifierAnnotations: true},
 		},
 		"queue name changed to an invalid value on a gated pod": {
 			oldPod: testingpod.MakePod("test-pod", "test-ns").

@@ -221,7 +221,6 @@ func TestValidateCreate(t *testing.T) {
 			wantValidationErrs: field.ErrorList{
 				field.Invalid(prebuiltWorkloadAnnotationPath, "workload name", utiltesting.InvalidRFC1123Message),
 			},
-			featureGates: map[featuregate.Feature]bool{features.WorkloadIdentifierAnnotations: true},
 		},
 		"valid prebuilt workload annotation, WorkloadIdentifierAnnotations enabled": {
 			job: testingutil.MakeJob("job", "default").
@@ -230,14 +229,12 @@ func TestValidateCreate(t *testing.T) {
 				PrebuiltWorkloadAnnotation("workload-name").
 				Indexed(true).
 				Obj(),
-			featureGates: map[featuregate.Feature]bool{features.WorkloadIdentifierAnnotations: true},
 		},
 		"different prebuilt workload label and annotation, label ignored, WorkloadIdentifierAnnotations enabled": {
 			job: testingutil.MakeJob("job", "default").
 				PrebuiltWorkloadLabel("workload-label").
 				PrebuiltWorkloadAnnotation("workload-annotation").
 				Obj(),
-			featureGates: map[featuregate.Feature]bool{features.WorkloadIdentifierAnnotations: true},
 		},
 		"invalid maximum execution time": {
 			job: testingutil.MakeJob("job", "default").
@@ -1006,7 +1003,6 @@ func TestValidateUpdate(t *testing.T) {
 				SetAnnotation(constants.PrebuiltWorkloadAnnotation, "new-workload").
 				Obj(),
 			wantValidationErrs: apivalidation.ValidateImmutableField("new-workload", "old-workload", prebuiltWorkloadAnnotationPath),
-			featureGates:       map[featuregate.Feature]bool{features.WorkloadIdentifierAnnotations: true},
 		},
 		"migrate from label to annotation, WorkloadIdentifierAnnotations enabled": {
 			oldJob: testingutil.MakeJob("job", "default").
@@ -1018,7 +1014,6 @@ func TestValidateUpdate(t *testing.T) {
 				PrebuiltWorkloadAnnotation("workload-name").
 				Obj(),
 			wantValidationErrs: nil,
-			featureGates:       map[featuregate.Feature]bool{features.WorkloadIdentifierAnnotations: true},
 		},
 		"immutable queue name not suspend": {
 			oldJob: testingutil.MakeJob("job", "default").

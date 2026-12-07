@@ -200,7 +200,6 @@ func TestMultiKueueAdapter(t *testing.T) {
 			},
 		},
 		"sync creates missing remote tfjob, WorkloadIdentifierAnnotations enabled": {
-			featureGates: map[featuregate.Feature]bool{features.WorkloadIdentifierAnnotations: true},
 			managersTFJobs: []kftraining.TFJob{
 				*tfJobBuilder.DeepCopy(),
 			},

@@ -2893,10 +2893,6 @@ var _ = ginkgo.Describe("Pod controller", ginkgo.Label("job:pod", "area:jobs"), 
 		})
 
 		ginkgo.When("WorkloadIdentifierAnnotations feature gate is enabled", func() {
-			ginkgo.BeforeEach(func() {
-				features.SetFeatureGateDuringTest(ginkgo.GinkgoTB(), features.WorkloadIdentifierAnnotations, true)
-			})
-
 			ginkgo.It("should create workload and ungate pod group using GroupNameAnnotation", framework.SlowSpec, func() {
 				pod1 := testingpod.MakePod("test-pod-annotation-1", ns.Name).
 					GroupNameAnnotation("test-group-annotation").

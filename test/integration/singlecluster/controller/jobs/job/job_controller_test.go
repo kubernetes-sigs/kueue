@@ -1074,10 +1074,6 @@ var _ = ginkgo.Describe("Job controller", ginkgo.Label("job:batch", "area:jobs")
 	})
 
 	ginkgo.When("WorkloadIdentifierAnnotations feature gate is enabled", func() {
-		ginkgo.BeforeEach(func() {
-			features.SetFeatureGateDuringTest(ginkgo.GinkgoTB(), features.WorkloadIdentifierAnnotations, true)
-		})
-
 		ginkgo.It("should adopt prebuilt workload via PrebuiltWorkloadLabel fallback", func() {
 			job := testingjob.MakeJob(jobName, ns.Name).
 				Queue("main").

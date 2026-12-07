@@ -741,7 +741,6 @@ func TestValidateCreate(t *testing.T) {
 				Queue("queue").
 				PrebuiltWorkloadAnnotation("wl1").
 				Obj(),
-			featureGates: map[featuregate.Feature]bool{features.WorkloadIdentifierAnnotations: true},
 		},
 	}
 
