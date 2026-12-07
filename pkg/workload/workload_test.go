@@ -4814,6 +4814,34 @@ func TestCalcLocalQueueFSUsage(t *testing.T) {
 	}
 }
 
+func TestQuotaReservedWaitTime(t *testing.T) {
+	fakeClock := testingclock.NewFakeClock(time.Now().Truncate(time.Second))
+	now := fakeClock.Now()
+
+	cases := map[string]struct {
+		wl   *kueue.Workload
+		want time.Duration
+	}{
+		"quota reserved 30 seconds ago": {
+			wl: utiltestingapi.MakeWorkload("wl", "ns").
+				ReserveQuotaAt(utiltestingapi.MakeAdmission("cq").Obj(), now.Add(-30*time.Second)).
+				Obj(),
+			want: 30 * time.Second,
+		},
+		"missing QuotaReserved condition": {
+			wl: utiltestingapi.MakeWorkload("wl", "ns").Obj(),
+		},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			got := QuotaReservedWaitTime(tc.wl, fakeClock)
+			if diff := cmp.Diff(tc.want, got); diff != "" {
+				t.Errorf("Unexpected QuotaReservedWaitTime result (-want,+got): %s", diff)
+			}
+		})
+	}
+}
+
 func TestHasPodsScheduledCondition(t *testing.T) {
 	testCases := map[string]struct {
 		workload *kueue.Workload

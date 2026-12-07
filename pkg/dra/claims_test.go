@@ -2017,7 +2017,7 @@ func Test_GetResourceRequests(t *testing.T) {
 				Obj(),
 			wantErr: field.ErrorList{
 				field.NotFound(
-					field.NewPath("spec", "podSets").Index(0).Child("template", "spec", "resourceClaims").Index(0).Child("devices", "requests").Index(0).Child("exactly", "deviceClassName"),
+					field.NewPath("spec", "podSets").Index(0).Child("template", "spec", "resourceClaims").Index(0).Child("resourceClaimTemplateName"),
 					"",
 				),
 			},
@@ -2486,35 +2486,26 @@ func TestChargesForClaimSpec(t *testing.T) {
 	cases := map[string]struct {
 		spec         resourcev1.ResourceClaimSpec
 		featureGates map[featuregate.Feature]bool
-		// perLogicalResource is always allocated, so an empty map is the expectation
-		// when no prioritized list is charged; ToMap reports no class charges as nil.
-		wantLogical map[corev1.ResourceName]resources.Amount
-		wantClasses map[corev1.ResourceName]resources.Amount
-		wantErr     bool
-		// Set these when which error comes back is the point of the case, since
-		// several guards on this path reject the same spec for different reasons.
-		wantErrField string
-		wantErrType  field.ErrorType
+		wantLogical  map[corev1.ResourceName]resources.Amount
+		wantErr      field.ErrorList
 	}{
 		"exactly requests on one class add up": {
 			spec: utiltesting.NewResourceClaimSpecBuilder().
 				DeviceRequests(
-					testingdra.MakeDeviceRequest("r0", "gpu", 2).Obj(),
-					testingdra.MakeDeviceRequest("r1", "gpu", 3).Obj(),
+					testingdra.MakeDeviceRequest("r0", "fast.example.com", 2).Obj(),
+					testingdra.MakeDeviceRequest("r1", "fast.example.com", 3).Obj(),
 				).
 				Build(),
-			wantLogical: map[corev1.ResourceName]resources.Amount{},
-			wantClasses: map[corev1.ResourceName]resources.Amount{"gpu": resources.NewAmount(5)},
+			wantLogical: map[corev1.ResourceName]resources.Amount{"example.com/gpu": resources.NewAmount(5)},
 		},
 		"an exactly sum past MaxInt64 stays exact": {
 			spec: utiltesting.NewResourceClaimSpecBuilder().
 				DeviceRequests(
-					testingdra.MakeDeviceRequest("r0", "gpu", math.MaxInt64).Obj(),
-					testingdra.MakeDeviceRequest("r1", "gpu", math.MaxInt64).Obj(),
+					testingdra.MakeDeviceRequest("r0", "fast.example.com", math.MaxInt64).Obj(),
+					testingdra.MakeDeviceRequest("r1", "fast.example.com", math.MaxInt64).Obj(),
 				).
 				Build(),
-			wantLogical: map[corev1.ResourceName]resources.Amount{},
-			wantClasses: map[corev1.ResourceName]resources.Amount{"gpu": resources.NewAmount(math.MaxInt64).MulInt64(2)},
+			wantLogical: map[corev1.ResourceName]resources.Amount{"example.com/gpu": resources.NewAmount(math.MaxInt64).MulInt64(2)},
 		},
 		"with the gate off a prioritized list is still refused": {
 			spec: utiltesting.NewResourceClaimSpecBuilder().
@@ -2523,7 +2514,9 @@ func TestChargesForClaimSpec(t *testing.T) {
 				).
 				Build(),
 			featureGates: map[featuregate.Feature]bool{features.KueueDRAIntegrationPrioritizedList: false},
-			wantErr:      true,
+			wantErr: field.ErrorList{
+				field.Invalid(field.NewPath("devices", "requests").Index(0), nil, ""),
+			},
 		},
 		"independent requests add their own counts": {
 			spec: utiltesting.NewResourceClaimSpecBuilder().
@@ -2555,9 +2548,9 @@ func TestChargesForClaimSpec(t *testing.T) {
 				).
 				Build(),
 			featureGates: map[featuregate.Feature]bool{features.KueueDRAIntegrationPrioritizedList: true},
-			wantErr:      true,
-			wantErrField: "devices.requests[1].firstAvailable[1].count",
-			wantErrType:  field.ErrorTypeInvalid,
+			wantErr: field.ErrorList{
+				field.Invalid(field.NewPath("devices", "requests").Index(1).Child("firstAvailable").Index(1).Child("count"), nil, ""),
+			},
 		},
 		"an Exactly request beside a prioritized list is counted once each": {
 			spec: utiltesting.NewResourceClaimSpecBuilder().
@@ -2570,8 +2563,7 @@ func TestChargesForClaimSpec(t *testing.T) {
 				).
 				Build(),
 			featureGates: map[featuregate.Feature]bool{features.KueueDRAIntegrationPrioritizedList: true},
-			wantLogical:  map[corev1.ResourceName]resources.Amount{"example.com/gpu": resources.NewAmount(4)},
-			wantClasses:  map[corev1.ResourceName]resources.Amount{"fast.example.com": resources.NewAmount(2)},
+			wantLogical:  map[corev1.ResourceName]resources.Amount{"example.com/gpu": resources.NewAmount(6)},
 		},
 		"a sum past the int64 range is kept exactly rather than saturated": {
 			spec: utiltesting.NewResourceClaimSpecBuilder().
@@ -2623,9 +2615,19 @@ func TestChargesForClaimSpec(t *testing.T) {
 				).
 				Build(),
 			featureGates: map[featuregate.Feature]bool{features.KueueDRAIntegrationPrioritizedList: true},
-			wantErr:      true,
-			wantErrField: "devices.requests[0].firstAvailable",
-			wantErrType:  field.ErrorTypeRequired,
+			wantErr: field.ErrorList{
+				field.Required(field.NewPath("devices", "requests").Index(0).Child("firstAvailable"), ""),
+			},
+		},
+		"an unmapped Exactly DeviceClass sets deviceClassNotFound origin": {
+			spec: utiltesting.NewResourceClaimSpecBuilder().
+				DeviceRequests(
+					testingdra.MakeDeviceRequest("r0", "unmapped.example.com", 1).Obj(),
+				).
+				Build(),
+			wantErr: field.ErrorList{
+				field.NotFound(field.NewPath("devices", "requests").Index(0).Child("exactly", "deviceClassName"), corev1.ResourceName("unmapped.example.com")).WithOrigin(deviceClassNotFoundError),
+			},
 		},
 	}
 
@@ -2634,29 +2636,12 @@ func TestChargesForClaimSpec(t *testing.T) {
 			for fg, on := range tc.featureGates {
 				features.SetFeatureGateDuringTest(t, fg, on)
 			}
-			got, errs := chargesForClaimSpec(&tc.spec, mapper)
-			if tc.wantErr {
-				if len(errs) == 0 {
-					t.Fatalf("want an error, got %v", got.perLogicalResource)
-				}
-				if tc.wantErrField != "" {
-					if len(errs) != 1 {
-						t.Fatalf("want one error, got %v", errs)
-					}
-					if errs[0].Field != tc.wantErrField || errs[0].Type != tc.wantErrType {
-						t.Errorf("got %v on %s, want %v on %s", errs[0].Type, errs[0].Field, tc.wantErrType, tc.wantErrField)
-					}
-				}
-				return
+			got, gotErr := chargesForClaimSpec(&tc.spec, mapper)
+			if diff := cmp.Diff(tc.wantErr, gotErr, cmpopts.IgnoreFields(field.Error{}, "Detail", "BadValue")); diff != "" {
+				t.Errorf("chargesForClaimSpec() error mismatch (-want +got):\n%s", diff)
 			}
-			if len(errs) != 0 {
-				t.Fatalf("unexpected errors: %v", errs)
-			}
-			if diff := cmp.Diff(tc.wantLogical, got.perLogicalResource, cmp.Comparer(resources.Amount.Equal)); diff != "" {
+			if diff := cmp.Diff(tc.wantLogical, got, cmp.Comparer(resources.Amount.Equal)); diff != "" {
 				t.Errorf("logical charges (-want +got):\n%s", diff)
-			}
-			if diff := cmp.Diff(tc.wantClasses, resources.ToMap(got.perDeviceClass)); diff != "" {
-				t.Errorf("class charges (-want +got):\n%s", diff)
 			}
 		})
 	}

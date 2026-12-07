@@ -12124,8 +12124,8 @@ func TestResourcesToReserve(t *testing.T) {
 			cqSnapshot := snapshot.ClusterQueue("cq")
 
 			got := resourcesToReserve(log, e, cqSnapshot)
-			if !reflect.DeepEqual(tc.wantReserved, got.Quota.Assigned) {
-				t.Errorf("%s failed\n: Want reservedMem: %v, got: %v", name, tc.wantReserved, got)
+			if diff := cmp.Diff(tc.wantReserved, got.Quota.Assigned); diff != "" {
+				t.Errorf("Unexpected reserved resources (-want,+got):\n%s", diff)
 			}
 		})
 	}

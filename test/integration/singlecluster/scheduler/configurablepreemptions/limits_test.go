@@ -747,9 +747,9 @@ var _ = ginkgo.Describe("PreemptionLimits", ginkgo.Label("feature:configurablepr
 					probe := slices.Repeat([]policy.ConsumedLimits{
 						{policy.PreemptionLimitReference(preempteeCQLimit.Name): {AggregationKey: policy.PreemptionLimitAggregationKey(cqVictimB.Name)}},
 					}, 4)
-					gomega.Eventually(func() bool {
-						return preemptionLimitTracker.Snapshot(behavioral.RealClock.Now()).WithinLimits(probe)
-					}, behavioral.Timeout, behavioral.ShortInterval).Should(gomega.BeTrue())
+					gomega.Eventually(func(g gomega.Gomega) {
+						g.Expect(preemptionLimitTracker.Snapshot(behavioral.RealClock.Now()).WithinLimits(probe)).To(gomega.BeTrue())
+					}, behavioral.Timeout, behavioral.ShortInterval).Should(gomega.Succeed())
 					gomega.Consistently(func(g gomega.Gomega) {
 						var got kueuealpha.PreemptionLimit
 						g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(preempteeCQLimit), &got)).To(gomega.Succeed())
