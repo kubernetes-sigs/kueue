@@ -784,10 +784,7 @@ func TestScheduleForTASPreemptionSchedulerLibrary(t *testing.T) {
 			// Kept apart from that case rather than folded into it: this case turns
 			// SchedulerLibraryIntegration on, and that case is the only cover for the
 			// recompute with SchedulerLibraryIntegration off.
-			featureGates: map[featuregate.Feature]bool{
-				features.TASRecomputeAssignmentWithinSchedulingCycle: true,
-				features.SchedulerLibraryIntegration:                 true,
-			},
+			featureGates:    map[featuregate.Feature]bool{features.SchedulerLibraryIntegration: true},
 			nodes:           defaultTwoNodes,
 			topologies:      []kueue.Topology{defaultSingleLevelTopology},
 			resourceFlavors: []kueue.ResourceFlavor{defaultTASFlavor},

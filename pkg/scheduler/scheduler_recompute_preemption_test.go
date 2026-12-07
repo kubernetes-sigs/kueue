@@ -1559,7 +1559,6 @@ func TestScheduleRecomputePreemptionTargets(t *testing.T) {
 			},
 		},
 		"sibling TAS flavor usage is updated for overlapping preemption targets": {
-			featureGates: map[featuregate.Feature]bool{features.TASRecomputeAssignmentWithinSchedulingCycle: true},
 			cohorts: []kueue.Cohort{
 				*utiltestingapi.MakeCohort("tas-cohort").Obj(),
 			},
