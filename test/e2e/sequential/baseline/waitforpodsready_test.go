@@ -246,9 +246,6 @@ var _ = ginkgo.Describe("WaitForPodsReady with default Timeout and a tiny Recove
 		behavioral.MustCreate(ctx, k8sClient, metricsReaderClusterRoleBinding)
 
 		e2e.UpdateKueueConfigurationAndRestart(ctx, k8sClient, defaultKueueCfg, kindClusterName, func(cfg *configapi.Configuration) {
-			if cfg.FeatureGates == nil {
-				cfg.FeatureGates = make(map[string]bool)
-			}
 			cfg.FeatureGates[string(features.WaitForPodsReadyMaxNotReady)] = true
 			cfg.WaitForPodsReady = &configapi.WaitForPodsReady{
 				Timeout:         metav1.Duration{Duration: 5 * time.Minute},
@@ -662,9 +659,6 @@ var _ = ginkgo.Describe("WaitForPodsReady with a short UnscheduledTimeout", gink
 					BackoffBaseSeconds: new(int32(10)),
 					BackoffLimitCount:  new(int32(1)),
 				},
-			}
-			if cfg.FeatureGates == nil {
-				cfg.FeatureGates = make(map[string]bool)
 			}
 			cfg.FeatureGates[string(features.WaitForPodsReadyUnscheduledTimeout)] = true
 		})
