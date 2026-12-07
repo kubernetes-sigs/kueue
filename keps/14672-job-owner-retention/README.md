@@ -236,11 +236,6 @@ rejected as too restrictive for the common case administrators actually want
 
 ### Risks and Mitigations
 
-- **R**: Stamping requires patch permission on each integration's owner type,
-  and deletion requires delete. Some integrations have neither today —
-  `apps/statefulsets` is declared `get;list;watch`.
-  **M**: Markers are audited per integration during implementation; see
-  [RBAC](#rbac). The grants are only exercised when the feature is enabled.
 - **R**: In clusters with a large number of annotated finished owners,
   evaluating them against the retention policy during Kueue's initial
   reconciliation pass could be slow. The exposure is smaller than KEP-1618's,
@@ -338,9 +333,8 @@ for this — it indicates a hand-edited annotation rather than a Kueue failure.
 This feature requires no new RBAC. Stamping needs `patch` and collection needs
 `delete` on the owner type, and every integration in scope already declares
 `get;list;watch;update;patch;delete` on its own — audited against the
-kubebuilder markers in `pkg/controller/jobs/`: `batch/jobs`,
-`jobset.x-k8s.io/jobsets`, `ray.io/rayjobs`, `ray.io/rayclusters`,
-`ray.io/rayservices`, `workload.codeflare.dev/appwrappers`,
+kubebuilder markers in `pkg/controller/jobs/`: `batch/jobs`, core `pods`,
+`jobset.x-k8s.io/jobsets`, `ray.io/rayjobs`, `workload.codeflare.dev/appwrappers`,
 `kubeflow.org/mpijobs`, `tfjobs`, `pytorchjobs`, `paddlejobs`, `xgboostjobs`,
 `jaxjobs`, `sparkoperator.k8s.io/sparkapplications` and
 `trainer.kubeflow.org/trainjobs`.
@@ -357,22 +351,31 @@ the StatefulSet. No expansion is proposed, because StatefulSet is out of scope
 #### Supported integrations
 
 An owner is eligible for this policy only if it is reconciled through
-`ReconcileGenericJob`, implements `GenericJob.Finished`, and is the sole
-controller owner of its Workload. On that basis the initial scope is
-`batch/Job`, JobSet, RayJob, RayCluster, RayService, AppWrapper, MPIJob,
-SparkApplication, TrainJob and the Kubeflow training types.
+`ReconcileGenericJob`, its `GenericJob.Finished` can report a terminal state,
+and it is the sole controller owner of its Workload. On that basis the initial
+scope is `batch/Job`, JobSet, RayJob, AppWrapper, MPIJob, SparkApplication,
+TrainJob, the Kubeflow training types, and standalone Kueue-managed Pods.
+
+A standalone Pod qualifies because `Pod.Finished` reports terminal status for a
+non-group Pod and `ConstructComposableWorkload` delegates to
+`ConstructWorkload` in that case, which sets a controller reference. The Pod is
+therefore the object whose deletion reclaims the work.
 
 Excluded, and why:
 
+- RayCluster and RayService never report a terminal state — both return
+  `finished=false` unconditionally, since neither is a batch job — so no
+  retention clock is ever started for them.
 - StatefulSet and LeaderWorkerSet have their own reconcilers, implement no
   `Finished`, and never reach `ReconcileGenericJob`. The policy cannot act on
-  them, so no RBAC is requested for them.
-- Pod groups have no single controller owner — the pod reconciler attaches an
-  owner reference per member rather than a controller reference — so there is
-  no object whose deletion reclaims the group. `recordFinishedAt` skips any
-  owner that does not control its Workload, which excludes them.
-- Serving workloads have no batch completion signal to start a retention clock
-  from.
+  them.
+- Pod groups, including the serving groups that back Deployment, StatefulSet
+  and LeaderWorkerSet, have no single controller owner — the pod reconciler
+  attaches an owner reference per member rather than a controller reference —
+  so there is no object whose deletion reclaims the group. `recordFinishedAt`
+  skips any owner that does not control its Workload, which excludes them.
+  Serving groups additionally never report a terminal state, since
+  `Pod.Finished` returns `finished=false` for them.
 
 Supporting the excluded cases would need a completion signal and a group-level
 owner that the jobframework does not have today; that is out of scope here.
