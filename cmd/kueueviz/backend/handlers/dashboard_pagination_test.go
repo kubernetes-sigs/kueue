@@ -35,7 +35,7 @@ import (
 	"kueueviz/middleware"
 	ctrlclient "sigs.k8s.io/controller-runtime/pkg/client"
 
-	kueueapi "sigs.k8s.io/kueue/apis/kueue/v1beta2"
+	kueue "sigs.k8s.io/kueue/apis/kueue/v1beta2"
 )
 
 func TestDashboardPaginationQuery(t *testing.T) {
@@ -132,7 +132,7 @@ func TestDashboardPaginationQuery(t *testing.T) {
 
 func TestDashboardPagination(t *testing.T) {
 	finished := makeDashboardWorkload("a", "ns-a", "a1", "job-a")
-	finished.Status.Conditions = []metav1.Condition{{Type: kueueapi.WorkloadFinished, Status: metav1.ConditionTrue}}
+	finished.Status.Conditions = []metav1.Condition{{Type: kueue.WorkloadFinished, Status: metav1.ConditionTrue}}
 	cases := map[string]struct {
 		namespace    string
 		pagination   *dashboardPagination
@@ -151,7 +151,7 @@ func TestDashboardPagination(t *testing.T) {
 	}
 	for name, tc := range cases {
 		t.Run(name, func(t *testing.T) {
-			client := &fakeDashboardClient{workloads: []kueueapi.Workload{
+			client := &fakeDashboardClient{workloads: []kueue.Workload{
 				makeDashboardWorkload("a", "ns-b", "b1", "job-b"),
 				makeDashboardWorkload("z", "ns-a", "a2", "job-z"),
 				finished,
@@ -201,7 +201,7 @@ func TestDashboardPagination(t *testing.T) {
 func TestPaginatedDashboardLinksOffPagePreemptor(t *testing.T) {
 	victim := makeDashboardWorkload("victim", "ns-a", "abc-1", "job-victim")
 	victim.Status.Conditions = []metav1.Condition{{Type: "Evicted", Reason: "Preempted", Status: metav1.ConditionTrue, Message: "Preempted (UID: abc-2, JobUID: abc-3)"}}
-	client := &fakeDashboardClient{workloads: []kueueapi.Workload{
+	client := &fakeDashboardClient{workloads: []kueue.Workload{
 		victim,
 		makeDashboardWorkload("preemptor", "ns-b", "abc-2", "job-preemptor"),
 		makeDashboardWorkload("unrelated", "ns-b", "abc-3", "job-unrelated"),
@@ -256,7 +256,7 @@ func BenchmarkDashboardPagination(b *testing.B) {
 }
 
 func TestPaginatedDashboardOmitsUnauthorizedPods(t *testing.T) {
-	client := &fakeDashboardClient{workloads: []kueueapi.Workload{makeDashboardWorkload("wl", "ns", "uid", "job")}}
+	client := &fakeDashboardClient{workloads: []kueue.Workload{makeDashboardWorkload("wl", "ns", "uid", "job")}}
 	h := &Handlers{client: client, authorizer: authorizerFunc(func(attrs authorizationv1.ResourceAttributes) (bool, error) {
 		return attrs.Resource != "pods", nil
 	})}
@@ -332,7 +332,7 @@ func TestDashboardPaginationLiveUpdates(t *testing.T) {
 	informer.triggerAdd(&last)
 	readPage("a", 0, 1, 0)
 	added := makeDashboardWorkload("c", "ns", "uid-c", "job-c")
-	added.Status.Conditions = []metav1.Condition{{Type: kueueapi.WorkloadFinished, Status: metav1.ConditionTrue}}
+	added.Status.Conditions = []metav1.Condition{{Type: kueue.WorkloadFinished, Status: metav1.ConditionTrue}}
 	if err := writer.Create(t.Context(), &added); err != nil {
 		t.Fatal(err)
 	}
@@ -344,10 +344,10 @@ func TestDashboardPaginationLiveUpdates(t *testing.T) {
 func TestDashboardPreemptionsIncludeOtherPages(t *testing.T) {
 	visible := makeDashboardWorkload("a", "ns-a", "uid-a", "job-a")
 	victim := makeDashboardWorkload("b", "ns-a", "uid-b", "job-b")
-	victim.Status.Conditions = []metav1.Condition{{Type: kueueapi.WorkloadPreempted, Status: metav1.ConditionTrue, Reason: "InClusterQueue", LastTransitionTime: metav1.Now()}}
+	victim.Status.Conditions = []metav1.Condition{{Type: kueue.WorkloadPreempted, Status: metav1.ConditionTrue, Reason: "InClusterQueue", LastTransitionTime: metav1.Now()}}
 	otherNamespace := makeDashboardWorkload("c", "ns-b", "uid-c", "job-c")
 	otherNamespace.Status.Conditions = victim.Status.Conditions
-	client := &fakeDashboardClient{workloads: []kueueapi.Workload{visible, victim, otherNamespace}}
+	client := &fakeDashboardClient{workloads: []kueue.Workload{visible, victim, otherNamespace}}
 	data, _, err := (&Handlers{client: client}).fetchWorkloadsDashboardData(t.Context(), "ns-a", middleware.Identity{}, &dashboardPagination{PageSize: 1})
 	if err != nil {
 		t.Fatal(err)

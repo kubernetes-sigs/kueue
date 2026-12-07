@@ -21,12 +21,12 @@ import (
 	"fmt"
 
 	"github.com/gin-gonic/gin"
-	"k8s.io/api/core/v1"
+	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"kueueviz/middleware"
 	ctrlclient "sigs.k8s.io/controller-runtime/pkg/client"
 
-	kueueapi "sigs.k8s.io/kueue/apis/kueue/v1beta2"
+	kueue "sigs.k8s.io/kueue/apis/kueue/v1beta2"
 )
 
 // ResourceFlavorsWebSocketHandler streams all resource flavors
@@ -55,14 +55,14 @@ func (h *Handlers) ResourceFlavorDetailsWebSocketHandler() gin.HandlerFunc {
 
 // Fetch all resource flavors
 func (h *Handlers) fetchResourceFlavors(ctx context.Context) (any, error) {
-	rfl := &kueueapi.ResourceFlavorList{}
+	rfl := &kueue.ResourceFlavorList{}
 	err := h.client.List(ctx, rfl)
 	if err != nil {
 		return nil, fmt.Errorf("error fetching resource flavors: %v", err)
 	}
 
 	type rfResult struct {
-		kueueapi.ResourceFlavor
+		kueue.ResourceFlavor
 
 		Name    string `json:"name"`
 		Details any    `json:"details"`
@@ -82,7 +82,7 @@ func (h *Handlers) fetchResourceFlavors(ctx context.Context) (any, error) {
 // Fetch details for a specific Resource Flavor
 func (h *Handlers) fetchResourceFlavorDetails(ctx context.Context, flavorName string, identity middleware.Identity) (map[string]any, error) {
 	// Fetch the specified resource flavor details
-	flavor := &kueueapi.ResourceFlavor{}
+	flavor := &kueue.ResourceFlavor{}
 	err := h.client.Get(ctx, ctrlclient.ObjectKey{Name: flavorName}, flavor)
 	if err != nil {
 		return nil, fmt.Errorf("error fetching resource flavor %s: %v", flavorName, err)
@@ -99,7 +99,7 @@ func (h *Handlers) fetchResourceFlavorDetails(ctx context.Context, flavorName st
 	queuesUsingFlavor := []map[string]any{}
 	if hasClusterQueuesAccess {
 		// List all cluster queues
-		cql := &kueueapi.ClusterQueueList{}
+		cql := &kueue.ClusterQueueList{}
 		err = h.client.List(ctx, cql)
 		if err != nil {
 			return nil, fmt.Errorf("error listing cluster queues: %v", err)
@@ -184,7 +184,7 @@ func (h *Handlers) fetchResourceFlavorDetails(ctx context.Context, flavorName st
 // getNodesForFlavor retrieves the nodes that have all the given flavor node labels.
 func (h *Handlers) getNodesForFlavor(ctx context.Context, nodeLabels map[string]string) ([]map[string]any, error) {
 	// List all nodes
-	nl := &v1.NodeList{}
+	nl := &corev1.NodeList{}
 	err := h.client.List(ctx, nl)
 	if err != nil {
 		return nil, fmt.Errorf("error fetching nodes: %v", err)
@@ -209,7 +209,7 @@ func (h *Handlers) getNodesForFlavor(ctx context.Context, nodeLabels map[string]
 				"name":        nodeName,
 				"labels":      node.Labels,
 				"taints":      taints,
-				"tolerations": []v1.Taint{},
+				"tolerations": []corev1.Taint{},
 			})
 		}
 	}

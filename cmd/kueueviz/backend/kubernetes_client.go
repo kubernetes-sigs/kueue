@@ -37,7 +37,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/manager"
 	metricsserver "sigs.k8s.io/controller-runtime/pkg/metrics/server"
 
-	kueueapi "sigs.k8s.io/kueue/apis/kueue/v1beta2"
+	kueue "sigs.k8s.io/kueue/apis/kueue/v1beta2"
 )
 
 var (
@@ -85,7 +85,7 @@ func createK8sClient(ctx context.Context) (dynamic.Interface, manager.Manager, k
 	utilruntime.Must(clientgoscheme.AddToScheme(scheme))
 	utilruntime.Must(schedulingv1.AddToScheme(scheme))
 	utilruntime.Must(corev1.AddToScheme(scheme))
-	utilruntime.Must(kueueapi.AddToScheme(scheme))
+	utilruntime.Must(kueue.AddToScheme(scheme))
 
 	opts := ctrl.Options{
 		Scheme:  scheme,

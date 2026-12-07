@@ -27,14 +27,14 @@ import (
 	ctrlclient "sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 
-	kueueapi "sigs.k8s.io/kueue/apis/kueue/v1beta2"
+	kueue "sigs.k8s.io/kueue/apis/kueue/v1beta2"
 )
 
-func makeCohort(name, parent string) *kueueapi.Cohort {
-	return &kueueapi.Cohort{
+func makeCohort(name, parent string) *kueue.Cohort {
+	return &kueue.Cohort{
 		Name: name,
-		Spec: kueueapi.CohortSpec{
-			ParentName: kueueapi.CohortReference(parent),
+		Spec: kueue.CohortSpec{
+			ParentName: kueue.CohortReference(parent),
 		},
 	}
 }
@@ -77,7 +77,7 @@ func TestFetchCohorts(t *testing.T) {
 			objs: objs,
 			funcs: &interceptor.Funcs{
 				List: func(ctx context.Context, c ctrlclient.WithWatch, list ctrlclient.ObjectList, opts ...ctrlclient.ListOption) error {
-					if _, ok := list.(*kueueapi.ClusterQueueList); ok {
+					if _, ok := list.(*kueue.ClusterQueueList); ok {
 						return errors.New("boom")
 					}
 					return c.List(ctx, list, opts...)
@@ -313,9 +313,9 @@ func TestFetchCohortDetailsImplicitCohortListsOnce(t *testing.T) {
 	funcs := &interceptor.Funcs{
 		List: func(ctx context.Context, c ctrlclient.WithWatch, list ctrlclient.ObjectList, opts ...ctrlclient.ListOption) error {
 			switch list.(type) {
-			case *kueueapi.ClusterQueueList:
+			case *kueue.ClusterQueueList:
 				cqLists++
-			case *kueueapi.CohortList:
+			case *kueue.CohortList:
 				cohortLists++
 			}
 			return c.List(ctx, list, opts...)

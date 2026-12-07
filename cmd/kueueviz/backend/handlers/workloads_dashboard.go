@@ -26,14 +26,14 @@ import (
 
 	"github.com/gin-gonic/gin"
 	corev1 "k8s.io/api/core/v1"
-	"k8s.io/apimachinery/pkg/api/meta"
+	apimeta "k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
 	"kueueviz/middleware"
 	ctrlclient "sigs.k8s.io/controller-runtime/pkg/client"
 
-	kueueapi "sigs.k8s.io/kueue/apis/kueue/v1beta2"
+	kueue "sigs.k8s.io/kueue/apis/kueue/v1beta2"
 	controllerconstants "sigs.k8s.io/kueue/pkg/controller/constants"
 	podconstants "sigs.k8s.io/kueue/pkg/controller/jobs/pod/constants"
 )
@@ -156,7 +156,7 @@ func (h *Handlers) fetchDashboardData(ctx context.Context, namespace string, ide
 }
 
 func (h *Handlers) fetchWorkloadsDashboardData(ctx context.Context, namespace string, identity middleware.Identity, pagination *dashboardPagination) (any, bool, error) {
-	wql := &kueueapi.WorkloadList{}
+	wql := &kueue.WorkloadList{}
 	err := h.client.List(ctx, wql, ctrlclient.InNamespace(namespace))
 
 	if err != nil {
@@ -169,17 +169,17 @@ func (h *Handlers) fetchWorkloadsDashboardData(ctx context.Context, namespace st
 	var pageInfo *dashboardPagination
 	if pagination != nil {
 		for i := range items {
-			if condition := meta.FindStatusCondition(items[i].Status.Conditions, kueueapi.WorkloadPreempted); condition != nil && condition.Status == metav1.ConditionTrue {
+			if condition := apimeta.FindStatusCondition(items[i].Status.Conditions, kueue.WorkloadPreempted); condition != nil && condition.Status == metav1.ConditionTrue {
 				preemptions = append(preemptions, dashboardPreemption{
 					UID: items[i].UID, Name: items[i].Name, Namespace: items[i].Namespace,
 					Reason: condition.Reason, LastTransitionTime: condition.LastTransitionTime,
 				})
 			}
-			if meta.IsStatusConditionTrue(items[i].Status.Conditions, kueueapi.WorkloadFinished) {
+			if apimeta.IsStatusConditionTrue(items[i].Status.Conditions, kueue.WorkloadFinished) {
 				finishedCount++
 			}
 		}
-		slices.SortFunc(items, func(a, b kueueapi.Workload) int {
+		slices.SortFunc(items, func(a, b kueue.Workload) int {
 			if order := cmp.Compare(a.Namespace, b.Namespace); order != 0 {
 				return order
 			}
@@ -199,7 +199,7 @@ func (h *Handlers) fetchWorkloadsDashboardData(ctx context.Context, namespace st
 	for _, workload := range items {
 		workloadPods := podIndex.podsFor(&workload)
 
-		cond := meta.FindStatusCondition(workload.Status.Conditions, kueueapi.WorkloadPreempted)
+		cond := apimeta.FindStatusCondition(workload.Status.Conditions, kueue.WorkloadPreempted)
 
 		preemption := map[string]any{"preempted": false, "reason": ""}
 		if cond != nil && cond.Status == metav1.ConditionTrue {
@@ -229,7 +229,7 @@ func (h *Handlers) fetchWorkloadsDashboardData(ctx context.Context, namespace st
 // Match the same preemptor UID format as the dashboard tooltip.
 var dashboardPreemptorUIDPattern = regexp.MustCompile(`\(UID: ([0-9a-fA-F-]+)`)
 
-func dashboardWorkloadLinks(all, visible []kueueapi.Workload, paginated bool) map[types.UID]string {
+func dashboardWorkloadLinks(all, visible []kueue.Workload, paginated bool) map[types.UID]string {
 	needed := make(map[types.UID]struct{})
 	if paginated {
 		for i := range visible {
@@ -269,7 +269,7 @@ type namespacePods struct {
 
 // buildWorkloadPodsIndex lists pods once per workload namespace and indexes them
 // for lookup by each workload's job UID or name, but respects RBAC.
-func (h *Handlers) buildWorkloadPodsIndex(ctx context.Context, identity middleware.Identity, workloads []kueueapi.Workload) (workloadPodsIndex, bool, error) {
+func (h *Handlers) buildWorkloadPodsIndex(ctx context.Context, identity middleware.Identity, workloads []kueue.Workload) (workloadPodsIndex, bool, error) {
 	workloadNamespaces := make(map[string]struct{})
 	for i := range workloads {
 		workloadNamespaces[workloads[i].Namespace] = struct{}{}
@@ -324,7 +324,7 @@ func (h *Handlers) buildWorkloadPodsIndex(ctx context.Context, identity middlewa
 // match the workload's job UID. Pod group Pods, including those of StatefulSets
 // and LeaderWorkerSets, have no controller UID, so they are matched by the
 // workload name.
-func (i workloadPodsIndex) podsFor(wl *kueueapi.Workload) []map[string]any {
+func (i workloadPodsIndex) podsFor(wl *kueue.Workload) []map[string]any {
 	pods := i.podsByNamespace[wl.Namespace]
 	if jobPods := pods.byControllerUID[wl.Labels[controllerconstants.JobUIDLabel]]; len(jobPods) != 0 {
 		return jobPods
