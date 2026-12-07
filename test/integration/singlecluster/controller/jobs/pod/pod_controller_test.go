@@ -155,6 +155,39 @@ var _ = ginkgo.Describe("Pod controller", ginkgo.Label("job:pod", "area:jobs"), 
 		})
 
 		ginkgo.When("Using single pod", func() {
+			ginkgo.It("Should default a pod without a queue name to a held default LocalQueue", func() {
+				defaultLq := utiltestingapi.MakeLocalQueue("default", ns.Name).
+					ClusterQueue(cq.Name).
+					StopPolicy(kueue.Hold).
+					Obj()
+				ginkgo.By("creating the held default LocalQueue", func() {
+					behavioral.MustCreate(ctx, k8sClient, defaultLq)
+					gomega.Eventually(func(g gomega.Gomega) {
+						g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(defaultLq), defaultLq)).Should(gomega.Succeed())
+						g.Expect(defaultLq.Status.Conditions).Should(utiltesting.HaveConditionStatusFalseAndReason(kueue.LocalQueueActive, "Stopped"))
+					}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
+				})
+
+				pod := testingpod.MakePod(podName, ns.Name).Obj()
+				ginkgo.By("creating a pod without a queue name, which is defaulted to the held LocalQueue and gated", func() {
+					behavioral.MustCreate(ctx, k8sClient, pod)
+					createdPod := &corev1.Pod{}
+					gomega.Expect(k8sClient.Get(ctx, lookupKey, createdPod)).Should(gomega.Succeed())
+					gomega.Expect(createdPod.Labels).Should(gomega.HaveKeyWithValue(controllerconstants.QueueLabel, "default"))
+					gomega.Expect(createdPod.Spec.SchedulingGates).Should(
+						gomega.ContainElement(corev1.PodSchedulingGate{Name: podconstants.SchedulingGateName}))
+				})
+
+				ginkgo.By("checking that the workload is created in the default LocalQueue", func() {
+					wlLookupKey := types.NamespacedName{Name: podcontroller.GetWorkloadNameForPod(pod.Name, pod.UID), Namespace: ns.Name}
+					gomega.Eventually(func(g gomega.Gomega) {
+						createdWorkload := &kueue.Workload{}
+						g.Expect(k8sClient.Get(ctx, wlLookupKey, createdWorkload)).Should(gomega.Succeed())
+						g.Expect(createdWorkload.Spec.QueueName).Should(gomega.Equal(kueue.LocalQueueName("default")))
+					}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
+				})
+			})
+
 			ginkgo.It("Should reconcile the single pod with the queue name", framework.SlowSpec, func() {
 				const cqName = "cluster-queue"
 
