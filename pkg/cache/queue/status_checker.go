@@ -16,10 +16,16 @@ limitations under the License.
 
 package queue
 
-import kueue "sigs.k8s.io/kueue/apis/kueue/v1beta2"
+import (
+	kueue "sigs.k8s.io/kueue/apis/kueue/v1beta2"
+	"sigs.k8s.io/kueue/pkg/util/queue"
+)
 
 // StatusChecker checks status of clusterQueue.
 type StatusChecker interface {
 	// ClusterQueueActive returns whether the clusterQueue is active.
 	ClusterQueueActive(name kueue.ClusterQueueReference) bool
+	// ClusterQueueForLocalQueue returns the ClusterQueue that holds the LocalQueue,
+	// and whether the LocalQueue was found, including held LocalQueues.
+	ClusterQueueForLocalQueue(lqKey queue.LocalQueueReference) (kueue.ClusterQueueReference, bool)
 }

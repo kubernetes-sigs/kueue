@@ -1667,6 +1667,21 @@ func TestDefault(t *testing.T) {
 				Queue("test-queue").
 				Obj(),
 		},
+		"default lq is held, job doesn't have queue label": {
+			job: testingutil.MakeJob("test-job", "default").Suspend(false).Obj(),
+			queues: []kueue.LocalQueue{
+				*utiltestingapi.MakeLocalQueue("default", "default").
+					ClusterQueue("cluster-queue").
+					StopPolicy(kueue.Hold).
+					Obj(),
+			},
+			clusterQueues: []kueue.ClusterQueue{
+				*utiltestingapi.MakeClusterQueue("cluster-queue").Obj(),
+			},
+			want: testingutil.MakeJob("test-job", "default").
+				Queue("default").
+				Obj(),
+		},
 		"default lq isn't created, job doesn't have queue label": {
 			defaultLqExist: false,
 			job:            testingutil.MakeJob("test-job", "default").Obj(),
