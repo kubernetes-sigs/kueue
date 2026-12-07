@@ -2174,6 +2174,7 @@ func (r *WorkloadReconciler) SetupWithManager(mgr ctrl.Manager, cfg *config.Conf
 	wqh := &workloadQueueHandler{r: r}
 	deh := &draEventHandler{}
 	dch := &deviceClassHandler{r: r}
+	rcth := &resourceClaimTemplateHandler{r: r}
 	weh := &workloadEventHandler{r: r}
 	workloadSource := &workloadEventSource{
 		SyncingSource: r.cache.TrackInitialSync(source.TypedKind(mgr.GetCache(), &kueue.Workload{}, weh)),
@@ -2194,11 +2195,12 @@ func (r *WorkloadReconciler) SetupWithManager(mgr ctrl.Manager, cfg *config.Conf
 		Watches(&kueue.LocalQueue{}, wqh)
 	if features.Enabled(features.KueueDRAIntegration) {
 		if _, err := mgr.GetRESTMapper().RESTMapping(resourcev1.SchemeGroupVersion.WithKind("DeviceClass").GroupKind()); err != nil && apimeta.IsNoMatchError(err) {
-			r.logger().V(1).Info("DeviceClass API not available, skipping DeviceClass watcher")
+			r.logger().V(1).Info("DeviceClass API not available, skipping DeviceClass and ResourceClaimTemplate watchers")
 		} else if err != nil {
 			return err
 		} else {
-			bld = bld.Watches(&resourcev1.DeviceClass{}, dch)
+			bld = bld.Watches(&resourcev1.DeviceClass{}, dch).
+				Watches(&resourcev1.ResourceClaimTemplate{}, rcth)
 		}
 	}
 	return bld.Complete(WithLeadingManager(mgr, r, &kueue.Workload{}, cfg))
@@ -2619,6 +2621,62 @@ func (h *draEventHandler) Generic(ctx context.Context, e event.TypedGenericEvent
 // GetDRAReconcileChannel returns the DRA reconcile channel for connecting to the queue manager.
 func (r *WorkloadReconciler) GetDRAReconcileChannel() chan<- event.TypedGenericEvent[*kueue.Workload] {
 	return r.draReconcileChannel
+}
+
+// resourceClaimTemplateHandler requeues pending Workloads when a ResourceClaimTemplate
+// they use is created, so that their DRA charge follows the new template.
+type resourceClaimTemplateHandler struct {
+	r *WorkloadReconciler
+}
+
+var _ handler.EventHandler = (*resourceClaimTemplateHandler)(nil)
+
+func (h *resourceClaimTemplateHandler) Create(ctx context.Context, e event.CreateEvent, q workqueue.TypedRateLimitingInterface[reconcile.Request]) {
+	h.requeuePendingWorkloadsUsing(ctx, q, e.Object)
+}
+
+// Update acts only on a new UID: the spec is immutable, and a relist can report
+// a recreated template as an update.
+func (h *resourceClaimTemplateHandler) Update(ctx context.Context, e event.UpdateEvent, q workqueue.TypedRateLimitingInterface[reconcile.Request]) {
+	if e.ObjectOld.GetUID() != e.ObjectNew.GetUID() {
+		h.requeuePendingWorkloadsUsing(ctx, q, e.ObjectNew)
+	}
+}
+
+// Delete does nothing; a recreated template arrives as a Create or an Update.
+func (h *resourceClaimTemplateHandler) Delete(_ context.Context, _ event.DeleteEvent, _ workqueue.TypedRateLimitingInterface[reconcile.Request]) {
+}
+
+func (h *resourceClaimTemplateHandler) Generic(_ context.Context, _ event.GenericEvent, _ workqueue.TypedRateLimitingInterface[reconcile.Request]) {
+}
+
+// requeuePendingWorkloadsUsing skips Workloads whose Pods exist before admission:
+// the resource claim controller does not wait for scheduling gates, so some of
+// those Pods can already have claims from the old template.
+func (h *resourceClaimTemplateHandler) requeuePendingWorkloadsUsing(ctx context.Context, q workqueue.TypedRateLimitingInterface[reconcile.Request], tmpl client.Object) {
+	log := h.r.logger().WithValues("resourceClaimTemplate", klog.KObj(tmpl))
+	lst := kueue.WorkloadList{}
+	err := h.r.client.List(ctx, &lst,
+		client.InNamespace(tmpl.GetNamespace()),
+		client.MatchingFields{
+			indexer.WorkloadResourceClaimTemplateKey: tmpl.GetName(),
+			indexer.WorkloadQuotaReservedKey:         string(metav1.ConditionFalse),
+		},
+	)
+	if err != nil {
+		log.Error(err, "Could not list workloads for ResourceClaimTemplate")
+		return
+	}
+	log.V(4).Info("Found pending workloads that use the ResourceClaimTemplate", "count", len(lst.Items))
+	for i := range lst.Items {
+		w := &lst.Items[i]
+		if workload.OwnedBySinglePod(w) || workload.IsGroupWorkload(w) || workloadslicing.ScaledUp(w) {
+			log.V(5).Info("Skipping workload whose Pods exist before admission", "workload", klog.KObj(w))
+			continue
+		}
+		log.V(3).Info("Requeuing workload after its ResourceClaimTemplate was created", "workload", klog.KObj(w))
+		q.AddAfter(reconcile.Request{Name: w.Name, Namespace: w.Namespace}, time.Second)
+	}
 }
 
 type deviceClassHandler struct {

@@ -1473,11 +1473,16 @@ func OwnedBySinglePod(w *kueue.Workload) bool {
 	if w == nil || len(w.OwnerReferences) != 1 {
 		return false
 	}
-	if w.Annotations[podconstants.IsGroupWorkloadAnnotationKey] == podconstants.IsGroupWorkloadAnnotationValue {
+	if IsGroupWorkload(w) {
 		return false
 	}
 	ref := w.OwnerReferences[0]
 	return ref.Kind == "Pod" && ref.APIVersion == "v1"
+}
+
+// IsGroupWorkload reports whether w is the Workload of a pod group.
+func IsGroupWorkload(w *kueue.Workload) bool {
+	return w.Annotations[podconstants.IsGroupWorkloadAnnotationKey] == podconstants.IsGroupWorkloadAnnotationValue
 }
 
 func HasUnhealthyNodes(w *kueue.Workload) bool {
