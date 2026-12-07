@@ -997,10 +997,6 @@ func TestConstructGroupPodSetsRoleHashOrderingWhenShapeOrderingDisabled(t *testi
 }
 
 func TestConstructGroupPodSetsSameShapeOrdering(t *testing.T) {
-	features.SetFeatureGatesDuringTest(t, map[featuregate.Feature]bool{
-		features.PodGroupSchedulingShapeOrdering: true,
-	})
-
 	makePod := func(name, roleHash string) corev1.Pod {
 		return *testingpod.MakePod(name, "").
 			RoleHash(roleHash).
@@ -1087,10 +1083,6 @@ func TestConstructGroupPodSetsSameShapeOrdering(t *testing.T) {
 }
 
 func TestConstructGroupPodSetsRoleHashDoesNotAffectOrder(t *testing.T) {
-	features.SetFeatureGatesDuringTest(t, map[featuregate.Feature]bool{
-		features.PodGroupSchedulingShapeOrdering: true,
-	})
-
 	leader := *testingpod.MakePod("", "").
 		Request(corev1.ResourceCPU, "1").
 		ContainerName("leader").
@@ -1163,10 +1155,6 @@ func TestConstructGroupPodSetsRoleHashDoesNotAffectOrder(t *testing.T) {
 }
 
 func TestConstructGroupPodSetsOrderIndependentOfInputOrder(t *testing.T) {
-	features.SetFeatureGatesDuringTest(t, map[featuregate.Feature]bool{
-		features.PodGroupSchedulingShapeOrdering: true,
-	})
-
 	leader := *testingpod.MakePod("leader", "").
 		RoleHash("zzzz").
 		Request(corev1.ResourceCPU, "1").

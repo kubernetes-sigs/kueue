@@ -5833,12 +5833,6 @@ var _ = ginkgo.Describe("Pod controller scheduling shape ordering",
 		gomega.Expect(err).NotTo(gomega.HaveOccurred())
 
 		ginkgo.BeforeEach(func() {
-			features.SetFeatureGateDuringTest(
-				ginkgo.GinkgoTB(),
-				features.PodGroupSchedulingShapeOrdering,
-				true,
-			)
-
 			fwk.StartManagerForSpec(
 				ctx,
 				cfg,
