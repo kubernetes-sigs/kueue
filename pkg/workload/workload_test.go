@@ -4587,7 +4587,7 @@ func TestSumTotalRequestsWithDRAFromAdmission(t *testing.T) {
 	if !hasCPU {
 		t.Fatal("SumTotalRequests should include cpu")
 	}
-	if cpuVal.Cmp(resource.MustParse("1")) != 0 {
+	if !cpuVal.Equal(resource.MustParse("1")) {
 		t.Errorf("cpu = %v, want 1", cpuVal)
 	}
 
@@ -4596,7 +4596,7 @@ func TestSumTotalRequestsWithDRAFromAdmission(t *testing.T) {
 	if !hasGPU {
 		t.Fatal("SumTotalRequests should include DRA logical resource 'gpu-logical' from admission")
 	}
-	if gpuVal.Cmp(resource.MustParse("2")) != 0 {
+	if !gpuVal.Equal(resource.MustParse("2")) {
 		t.Errorf("gpu-logical = %v, want 2", gpuVal)
 	}
 }
