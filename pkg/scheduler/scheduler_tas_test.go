@@ -6640,22 +6640,6 @@ func (sfo *simulatorFactoryOverride) NewSimulator(_ context.Context, _ []*corev1
 	return sfo.simulatorOverride, nil
 }
 
-// contractCheckingSimulatorFactory wraps every simulator it creates with the
-// SchedulerSimulator contract harness, so violations fail the test.
-type contractCheckingSimulatorFactory struct {
-	simulator.Factory
-	t *testing.T
-}
-
-func (f *contractCheckingSimulatorFactory) NewSimulator(ctx context.Context, nodes []*corev1.Node, pods *podtracker.Tracker, options ...simulator.Option) (simulator.SchedulerSimulator, error) {
-	schedulerSimulator, err := f.Factory.NewSimulator(ctx, nodes, pods, options...)
-	if err != nil {
-		return nil, err
-	}
-	wrapped, _ := simulatortesting.WrapForTest(f.t, schedulerSimulator)
-	return wrapped, nil
-}
-
 // tasScheduleTestConfig carries the per-suite fixtures shared by the TAS preemption
 // and cohort scheduling run procedure.
 // recordingSimulatorFactory records which Workloads the scheduler asked the simulator to
@@ -6849,7 +6833,7 @@ func runTASScheduleTestCases(t *testing.T, cfg tasScheduleTestConfig, cases map[
 						if err != nil {
 							t.Fatalf("Failed to initialize WAS scheduling simulator: %v", err)
 						}
-						simulatorFactory = &contractCheckingSimulatorFactory{Factory: simulatorFactory, t: t}
+						simulatorFactory = simulatortesting.WrapFactoryForTest(t, simulatorFactory)
 						if tc.simulatorOverride != nil {
 							simulatorFactory = &simulatorFactoryOverride{
 								Factory:           simulatorFactory,

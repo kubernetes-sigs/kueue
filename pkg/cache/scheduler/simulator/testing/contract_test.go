@@ -28,6 +28,7 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
+	"sigs.k8s.io/kueue/pkg/cache/scheduler/podtracker"
 	"sigs.k8s.io/kueue/pkg/cache/scheduler/simulator"
 	utiltas "sigs.k8s.io/kueue/pkg/util/tas"
 	testingpod "sigs.k8s.io/kueue/pkg/util/testingjobs/pod"
@@ -132,6 +133,43 @@ type countingReporter struct {
 
 func (c *countingReporter) Helper()               { c.helperCalls++ }
 func (c *countingReporter) Errorf(string, ...any) { c.errors++ }
+
+// fakeFactory returns sim, or err when set.
+type fakeFactory struct {
+	sim simulator.SchedulerSimulator
+	err error
+}
+
+func (f *fakeFactory) NewSimulator(context.Context, []*corev1.Node, *podtracker.Tracker, ...simulator.Option) (simulator.SchedulerSimulator, error) {
+	return f.sim, f.err
+}
+
+func TestWrapFactoryForTest(t *testing.T) {
+	t.Run("wraps created simulators", func(t *testing.T) {
+		tb := &countingReporter{}
+		factory := WrapFactoryForTest(tb, &fakeFactory{sim: &fakeSimulator{simulateSkipFn: true}})
+		sim, err := factory.NewSimulator(t.Context(), nil, nil)
+		if err != nil {
+			t.Fatalf("NewSimulator() error = %v", err)
+		}
+		_ = sim.Simulate(t.Context(), func() {})
+		if tb.errors != 1 {
+			t.Errorf("expected 1 contract violation, got %d", tb.errors)
+		}
+	})
+
+	t.Run("passes factory errors through", func(t *testing.T) {
+		wantErr := errors.New("boom")
+		factory := WrapFactoryForTest(nil, &fakeFactory{err: wantErr})
+		sim, err := factory.NewSimulator(t.Context(), nil, nil)
+		if !errors.Is(err, wantErr) {
+			t.Errorf("NewSimulator() error = %v, want %v", err, wantErr)
+		}
+		if sim != nil {
+			t.Errorf("NewSimulator() simulator = %v, want nil", sim)
+		}
+	})
+}
 
 func TestViolationMarksHarnessFramesAsHelpers(t *testing.T) {
 	// One Helper call from the enforcer method and one from Recorder.Errorf,
