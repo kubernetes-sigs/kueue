@@ -4744,6 +4744,28 @@ func TestShouldSkipClusterNomination(t *testing.T) {
 	}
 }
 
+func TestIsGroupWorkload(t *testing.T) {
+	cases := map[string]struct {
+		wl   *kueue.Workload
+		want bool
+	}{
+		"workload without the group annotation": {
+			wl: utiltestingapi.MakeWorkload("wl", "ns").Obj(),
+		},
+		"group workload": {
+			wl:   utiltestingapi.MakeWorkload("wl", "ns").Group().Obj(),
+			want: true,
+		},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			if got := IsGroupWorkload(tc.wl); got != tc.want {
+				t.Errorf("IsGroupWorkload() = %v, want %v", got, tc.want)
+			}
+		})
+	}
+}
+
 func TestFirstUnhealthyNodeName(t *testing.T) {
 	cases := map[string]struct {
 		wl   *kueue.Workload
