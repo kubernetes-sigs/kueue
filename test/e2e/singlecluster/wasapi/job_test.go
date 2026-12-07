@@ -17,6 +17,7 @@ limitations under the License.
 package wasapi
 
 import (
+	"github.com/google/go-cmp/cmp/cmpopts"
 	"github.com/onsi/ginkgo/v2"
 	"github.com/onsi/gomega"
 	batchv1 "k8s.io/api/batch/v1"
@@ -28,6 +29,7 @@ import (
 
 	kueue "sigs.k8s.io/kueue/apis/kueue/v1beta2"
 	workloadjob "sigs.k8s.io/kueue/pkg/controller/jobs/job"
+	utiltesting "sigs.k8s.io/kueue/pkg/util/testing"
 	utiltestingapi "sigs.k8s.io/kueue/pkg/util/testing/v1beta2"
 	testingjob "sigs.k8s.io/kueue/pkg/util/testingjobs/job"
 	"sigs.k8s.io/kueue/pkg/workload"
@@ -139,17 +141,312 @@ var _ = ginkgo.Describe("WorkloadAwareScheduling Job", ginkgo.Label("area:was", 
 				// without a minCount, so the upstream Job controller creates a PodGroup
 				// owned by the Job with minCount defaulted to the Job's parallelism.
 				gomega.Eventually(func(g gomega.Gomega) {
-					createdWorkload := workloadForJob(g, jobKey)
-					g.Expect(createdWorkload.Spec.PodSets).Should(gomega.HaveLen(1))
-
-					minCount, found, err := gangMinCountForJob(ns.Name, job.Name)
-					g.Expect(err).ShouldNot(gomega.HaveOccurred())
-					g.Expect(found).Should(gomega.BeTrue(), "expected a PodGroup owned by the Job with a gang scheduling policy")
-					g.Expect(minCount).Should(
-						gomega.Equal(createdWorkload.Spec.PodSets[0].Count),
-						"PodGroup gang minCount should match the Kueue Workload pod count",
-					)
+					g.Expect(podGroupForJob(g, ns.Name, job.Name).Spec.SchedulingPolicy).Should(gomega.BeComparableTo(
+						schedulingv1beta1.PodGroupSchedulingPolicy{
+							Gang: &schedulingv1beta1.GangSchedulingPolicy{MinCount: parallelism},
+						},
+					))
 				}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
+			})
+		})
+
+		ginkgo.It("Should run a gang Job whose WorkloadPriorityClass value differs from its Pod priority", func() {
+			podPriorityClass := utiltesting.MakePriorityClass("was-pod-priority-" + ns.Name).PriorityValue(100).Obj()
+			behavioral.MustCreate(ctx, k8sClient, podPriorityClass)
+			ginkgo.DeferCleanup(func() {
+				behavioral.ExpectObjectToBeDeleted(ctx, k8sClient, podPriorityClass, true)
+			})
+			workloadPriorityClass := utiltestingapi.MakeWorkloadPriorityClass("was-workload-priority-" + ns.Name).PriorityValue(9000).Obj()
+			behavioral.MustCreate(ctx, k8sClient, workloadPriorityClass)
+			ginkgo.DeferCleanup(func() {
+				behavioral.ExpectObjectToBeDeleted(ctx, k8sClient, workloadPriorityClass, true)
+			})
+
+			job := testingjob.MakeJob("was-priority-job", ns.Name).
+				Queue("main").
+				WorkloadPriorityClass(workloadPriorityClass.Name).
+				PriorityClass(podPriorityClass.Name).
+				Parallelism(2).
+				Completions(2).
+				Indexed(true).
+				Scheduling(&batchv1.JobSchedulingConfiguration{
+					SchedulingPolicy: &schedulingv1alpha3.WorkloadPodGroupSchedulingPolicy{
+						Gang: &schedulingv1alpha3.WorkloadPodGroupGangSchedulingPolicy{},
+					},
+				}).
+				Image(e2e.GetAgnHostImage(), e2e.BehaviorWaitForDeletion).
+				RequestAndLimit(corev1.ResourceCPU, "200m").
+				RequestAndLimit(corev1.ResourceMemory, "20Mi").
+				TerminationGracePeriod(1).
+				Obj()
+			behavioral.MustCreate(ctx, k8sClient, job)
+
+			ginkgo.By("verifying that the Kueue Workload takes its priority from the WorkloadPriorityClass", func() {
+				wlKey := types.NamespacedName{Name: workloadjob.GetWorkloadNameForJob(job.Name, job.UID), Namespace: ns.Name}
+				behavioral.ExpectWorkloadsWithWorkloadPriority(ctx, k8sClient, workloadPriorityClass.Name, workloadPriorityClass.Value, wlKey)
+			})
+
+			// kube-scheduler schedules a gang only when its Pods have the priority
+			// of their PodGroup, so check that the gang runs too.
+			ginkgo.By("verifying that the gang PodGroup and its Pods keep the PriorityClass priority and run", func() {
+				gomega.Eventually(func(g gomega.Gomega) {
+					podGroups := &schedulingv1beta1.PodGroupList{}
+					g.Expect(k8sClient.List(ctx, podGroups, client.InNamespace(ns.Name))).Should(gomega.Succeed())
+					g.Expect(podGroups.Items).Should(gomega.HaveExactElements(gomega.SatisfyAll(
+						gomega.HaveField("Spec.SchedulingPolicy.Gang", gomega.Not(gomega.BeNil())),
+						gomega.HaveField("Spec.Priority", gomega.Equal(new(podPriorityClass.Value))),
+					)))
+
+					pods := &corev1.PodList{}
+					g.Expect(k8sClient.List(ctx, pods, client.InNamespace(ns.Name), client.MatchingLabels{batchv1.JobNameLabel: job.Name})).Should(gomega.Succeed())
+					g.Expect(pods.Items).Should(gomega.HaveLen(2))
+					g.Expect(pods.Items).Should(gomega.HaveEach(gomega.SatisfyAll(
+						gomega.HaveField("Spec.Priority", gomega.Equal(new(podPriorityClass.Value))),
+						gomega.HaveField("Status.Phase", corev1.PodRunning),
+					)))
+				}, behavioral.MediumTimeout, behavioral.Interval).Should(gomega.Succeed())
+			})
+		})
+
+		ginkgo.It("Should run a gang Job again after its Workload is deactivated and reactivated", func() {
+			job := testingjob.MakeJob("was-reactivated-job", ns.Name).
+				Queue("main").
+				Parallelism(3).
+				Completions(3).
+				Indexed(true).
+				Scheduling(&batchv1.JobSchedulingConfiguration{
+					SchedulingPolicy: &schedulingv1alpha3.WorkloadPodGroupSchedulingPolicy{
+						Gang: &schedulingv1alpha3.WorkloadPodGroupGangSchedulingPolicy{},
+					},
+				}).
+				Image(e2e.GetAgnHostImage(), e2e.BehaviorWaitForDeletion).
+				RequestAndLimit(corev1.ResourceCPU, "200m").
+				RequestAndLimit(corev1.ResourceMemory, "20Mi").
+				TerminationGracePeriod(1).
+				Obj()
+			jobKey := client.ObjectKeyFromObject(job)
+			behavioral.MustCreate(ctx, k8sClient, job)
+
+			ginkgo.By("verifying that all Pods of the gang run with a gang PodGroup", func() {
+				gomega.Eventually(func(g gomega.Gomega) {
+					g.Expect(podGroupForJob(g, ns.Name, job.Name).Spec.SchedulingPolicy).Should(gomega.BeComparableTo(
+						schedulingv1beta1.PodGroupSchedulingPolicy{
+							Gang: &schedulingv1beta1.GangSchedulingPolicy{MinCount: 3},
+						},
+					))
+					g.Expect(podPhasesByCompletionIndex(g, ns.Name, job.Name)).Should(gomega.BeComparableTo(map[string]corev1.PodPhase{
+						"0": corev1.PodRunning,
+						"1": corev1.PodRunning,
+						"2": corev1.PodRunning,
+					}))
+				}, behavioral.MediumTimeout, behavioral.Interval).Should(gomega.Succeed())
+			})
+
+			ginkgo.By("deactivating the Kueue Workload", func() {
+				wlKey := types.NamespacedName{Name: workloadjob.GetWorkloadNameForJob(job.Name, job.UID), Namespace: ns.Name}
+				behavioral.DeactivateWorkload(ctx, k8sClient, wlKey)
+			})
+
+			ginkgo.By("verifying that the Workload is evicted and the Job is suspended with no active Pods", func() {
+				gomega.Eventually(func(g gomega.Gomega) {
+					createdWorkload := workloadForJob(g, jobKey)
+					g.Expect(createdWorkload.Status.Conditions).Should(
+						utiltesting.HaveConditionStatusTrueAndReason(kueue.WorkloadEvicted, kueue.WorkloadDeactivated))
+					g.Expect(createdWorkload.Status.Conditions).Should(utiltesting.HaveConditionStatusFalse(kueue.WorkloadAdmitted))
+					g.Expect(createdWorkload.Status.Conditions).Should(utiltesting.HaveConditionStatusFalse(kueue.WorkloadQuotaReserved))
+
+					createdJob := &batchv1.Job{}
+					g.Expect(k8sClient.Get(ctx, jobKey, createdJob)).Should(gomega.Succeed())
+					g.Expect(createdJob.Spec.Suspend).Should(gomega.Equal(new(true)))
+
+					g.Expect(podPhasesByCompletionIndex(g, ns.Name, job.Name)).Should(gomega.BeEmpty())
+				}, behavioral.MediumTimeout, behavioral.Interval).Should(gomega.Succeed())
+			})
+
+			ginkgo.By("reactivating the Kueue Workload", func() {
+				gomega.Eventually(func(g gomega.Gomega) {
+					createdWorkload := workloadForJob(g, jobKey)
+					createdWorkload.Spec.Active = new(true)
+					g.Expect(k8sClient.Update(ctx, createdWorkload)).Should(gomega.Succeed())
+				}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
+			})
+
+			// The Job controller may replace the PodGroup while the Job is suspended.
+			ginkgo.By("verifying that the Workload is admitted again and all Pods of the gang run with a gang PodGroup", func() {
+				gomega.Eventually(func(g gomega.Gomega) {
+					createdWorkload := workloadForJob(g, jobKey)
+					g.Expect(createdWorkload.Status.Conditions).Should(
+						utiltesting.HaveConditionStatusTrueAndReason(kueue.WorkloadAdmitted, kueue.WorkloadAdmitted))
+					g.Expect(podGroupForJob(g, ns.Name, job.Name).Spec.SchedulingPolicy).Should(gomega.BeComparableTo(
+						schedulingv1beta1.PodGroupSchedulingPolicy{
+							Gang: &schedulingv1beta1.GangSchedulingPolicy{MinCount: 3},
+						},
+					))
+					g.Expect(podPhasesByCompletionIndex(g, ns.Name, job.Name)).Should(gomega.BeComparableTo(map[string]corev1.PodPhase{
+						"0": corev1.PodRunning,
+						"1": corev1.PodRunning,
+						"2": corev1.PodRunning,
+					}))
+				}, behavioral.MediumTimeout, behavioral.Interval).Should(gomega.Succeed())
+			})
+		})
+	})
+
+	ginkgo.When("A Job is partially admitted by Kueue", func() {
+		var (
+			onDemandRF       *kueue.ResourceFlavor
+			localQueue       *kueue.LocalQueue
+			clusterQueue     *kueue.ClusterQueue
+			flavorOnDemand   string
+			clusterQueueName string
+		)
+		ginkgo.BeforeEach(func() {
+			flavorOnDemand = "on-demand-was-partial-" + ns.Name
+			clusterQueueName = "cluster-queue-was-partial-" + ns.Name
+			onDemandRF = utiltestingapi.MakeResourceFlavor(flavorOnDemand).
+				NodeLabel("instance-type", "on-demand").Obj()
+			behavioral.MustCreate(ctx, k8sClient, onDemandRF)
+			// The quota fits 2 of the 3 Pods requested by each Job below.
+			clusterQueue = utiltestingapi.MakeClusterQueue(clusterQueueName).
+				ResourceGroup(
+					*utiltestingapi.MakeFlavorQuotas(flavorOnDemand).
+						Resource(corev1.ResourceCPU, "1").
+						Resource(corev1.ResourceMemory, "4Gi").
+						Obj(),
+				).
+				Obj()
+			behavioral.CreateClusterQueuesAndWaitForActive(ctx, k8sClient, clusterQueue)
+			localQueue = utiltestingapi.MakeLocalQueue("main", ns.Name).ClusterQueue(clusterQueueName).Obj()
+			behavioral.CreateLocalQueuesAndWaitForActive(ctx, k8sClient, localQueue)
+		})
+		ginkgo.AfterEach(func() {
+			gomega.Expect(behavioral.DeleteAllJobsInNamespace(ctx, k8sClient, ns)).Should(gomega.Succeed())
+			gomega.Expect(behavioral.DeleteWorkloadsInNamespace(ctx, k8sClient, ns)).Should(gomega.Succeed())
+			gomega.Expect(behavioral.DeleteAllPodsInNamespace(ctx, k8sClient, ns)).Should(gomega.Succeed())
+			behavioral.ExpectObjectToBeDeleted(ctx, k8sClient, localQueue, true)
+			behavioral.ExpectObjectToBeDeleted(ctx, k8sClient, clusterQueue, true)
+			behavioral.ExpectObjectToBeDeleted(ctx, k8sClient, onDemandRF, true)
+			behavioral.ExpectAllPodsInNamespaceDeleted(ctx, k8sClient, ns)
+		})
+
+		// The docs advise against partial admission for gang Jobs. Remove this
+		// test if validation starts rejecting that combination.
+		ginkgo.It("Should align the implicit gang minCount with the partially admitted parallelism", func() {
+			job := testingjob.MakeJob("was-partial-gang-job", ns.Name).
+				Queue("main").
+				Parallelism(3).
+				Completions(3).
+				Indexed(true).
+				SetAnnotation(workloadjob.JobMinParallelismAnnotation, "2").
+				Scheduling(&batchv1.JobSchedulingConfiguration{
+					SchedulingPolicy: &schedulingv1alpha3.WorkloadPodGroupSchedulingPolicy{
+						Gang: &schedulingv1alpha3.WorkloadPodGroupGangSchedulingPolicy{},
+					},
+				}).
+				Image(e2e.GetAgnHostImage(), e2e.BehaviorWaitForDeletion).
+				RequestAndLimit(corev1.ResourceCPU, "500m").
+				RequestAndLimit(corev1.ResourceMemory, "20Mi").
+				TerminationGracePeriod(1).
+				Obj()
+			jobKey := client.ObjectKeyFromObject(job)
+			behavioral.MustCreate(ctx, k8sClient, job)
+
+			ginkgo.By("verifying that the Kueue Workload is admitted for 2 Pods", func() {
+				gomega.Eventually(func(g gomega.Gomega) {
+					createdWorkload := workloadForJob(g, jobKey)
+					g.Expect(createdWorkload.Status.Admission).ShouldNot(gomega.BeNil())
+					g.Expect(createdWorkload.Status.Admission.PodSetAssignments).Should(gomega.BeComparableTo(
+						[]kueue.PodSetAssignment{{
+							Name: kueue.DefaultPodSetName,
+							Flavors: map[corev1.ResourceName]kueue.ResourceFlavorReference{
+								corev1.ResourceCPU:    kueue.ResourceFlavorReference(flavorOnDemand),
+								corev1.ResourceMemory: kueue.ResourceFlavorReference(flavorOnDemand),
+							},
+							Count: new(int32(2)),
+						}},
+						cmpopts.IgnoreFields(kueue.PodSetAssignment{}, "ResourceUsage"),
+					))
+				}, behavioral.MediumTimeout, behavioral.Interval).Should(gomega.Succeed())
+			})
+
+			ginkgo.By("verifying that the Job runs with the admitted parallelism", func() {
+				gomega.Eventually(func(g gomega.Gomega) {
+					createdJob := &batchv1.Job{}
+					g.Expect(k8sClient.Get(ctx, jobKey, createdJob)).Should(gomega.Succeed())
+					g.Expect(createdJob.Spec.Suspend).Should(gomega.Equal(new(false)))
+					g.Expect(createdJob.Spec.Parallelism).Should(gomega.Equal(new(int32(2))))
+					g.Expect(createdJob.Spec.Completions).Should(gomega.Equal(new(int32(3))))
+				}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
+			})
+
+			// Without an explicit minCount, minCount follows the Job's parallelism.
+			ginkgo.By("verifying that the PodGroup gang minCount matches the admitted count", func() {
+				gomega.Eventually(func(g gomega.Gomega) {
+					g.Expect(podGroupForJob(g, ns.Name, job.Name).Spec.SchedulingPolicy).Should(gomega.BeComparableTo(
+						schedulingv1beta1.PodGroupSchedulingPolicy{
+							Gang: &schedulingv1beta1.GangSchedulingPolicy{MinCount: 2},
+						},
+					))
+				}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
+			})
+
+			ginkgo.By("verifying that the admitted Pods run", func() {
+				gomega.Eventually(func(g gomega.Gomega) {
+					g.Expect(podPhasesByCompletionIndex(g, ns.Name, job.Name)).Should(gomega.BeComparableTo(map[string]corev1.PodPhase{
+						"0": corev1.PodRunning,
+						"1": corev1.PodRunning,
+					}))
+				}, behavioral.MediumTimeout, behavioral.Interval).Should(gomega.Succeed())
+			})
+		})
+
+		ginkgo.It("Should finish a partially admitted Job that gets a Basic PodGroup", func() {
+			job := testingjob.MakeJob("was-partial-basic-job", ns.Name).
+				Queue("main").
+				Parallelism(3).
+				Completions(3).
+				Indexed(true).
+				SetAnnotation(workloadjob.JobMinParallelismAnnotation, "2").
+				Image(e2e.GetAgnHostImage(), e2e.BehaviorExitFast).
+				RequestAndLimit(corev1.ResourceCPU, "500m").
+				RequestAndLimit(corev1.ResourceMemory, "20Mi").
+				Obj()
+			behavioral.MustCreate(ctx, k8sClient, job)
+
+			ginkgo.By("verifying that the Job controller creates a Basic PodGroup for the Job", func() {
+				gomega.Eventually(func(g gomega.Gomega) {
+					g.Expect(podGroupForJob(g, ns.Name, job.Name).Spec.SchedulingPolicy).Should(gomega.BeComparableTo(
+						schedulingv1beta1.PodGroupSchedulingPolicy{
+							Basic: &schedulingv1beta1.BasicSchedulingPolicy{},
+						},
+					))
+				}, behavioral.MediumTimeout, behavioral.Interval).Should(gomega.Succeed())
+			})
+
+			wlKey := types.NamespacedName{Name: workloadjob.GetWorkloadNameForJob(job.Name, job.UID), Namespace: ns.Name}
+			createdWorkload := &kueue.Workload{}
+			ginkgo.By("verifying that the Kueue Workload finishes successfully", func() {
+				gomega.Eventually(func(g gomega.Gomega) {
+					g.Expect(k8sClient.Get(ctx, wlKey, createdWorkload)).Should(gomega.Succeed())
+					g.Expect(createdWorkload.Status.Conditions).Should(
+						utiltesting.HaveConditionStatusTrueAndReason(kueue.WorkloadFinished, kueue.WorkloadFinishedReasonSucceeded))
+				}, behavioral.LongTimeout, behavioral.Interval).Should(gomega.Succeed())
+			})
+
+			// A finished Workload keeps its admission.
+			ginkgo.By("verifying that the Kueue Workload was admitted for 2 Pods", func() {
+				gomega.Expect(createdWorkload.Status.Admission).ShouldNot(gomega.BeNil())
+				gomega.Expect(createdWorkload.Status.Admission.PodSetAssignments).Should(gomega.BeComparableTo(
+					[]kueue.PodSetAssignment{{
+						Name: kueue.DefaultPodSetName,
+						Flavors: map[corev1.ResourceName]kueue.ResourceFlavorReference{
+							corev1.ResourceCPU:    kueue.ResourceFlavorReference(flavorOnDemand),
+							corev1.ResourceMemory: kueue.ResourceFlavorReference(flavorOnDemand),
+						},
+						Count: new(int32(2)),
+					}},
+					cmpopts.IgnoreFields(kueue.PodSetAssignment{}, "ResourceUsage"),
+				))
 			})
 		})
 	})
@@ -173,24 +470,40 @@ func workloadForJob(g gomega.Gomega, jobKey types.NamespacedName) *kueue.Workloa
 	return createdWorkload
 }
 
-// gangMinCountForJob returns the gang scheduling minCount of the upstream
-// PodGroup owned by the given Job name, if one exists.
-func gangMinCountForJob(namespace, jobName string) (int32, bool, error) {
+// podGroupForJob returns the only PodGroup owned by the given Job.
+func podGroupForJob(g gomega.Gomega, namespace, jobName string) *schedulingv1beta1.PodGroup {
+	ginkgo.GinkgoHelper()
 	podGroupList := &schedulingv1beta1.PodGroupList{}
-	if err := k8sClient.List(ctx, podGroupList, client.InNamespace(namespace)); err != nil {
-		return 0, false, err
-	}
+	g.Expect(k8sClient.List(ctx, podGroupList, client.InNamespace(namespace))).Should(gomega.Succeed())
 
+	var owned []*schedulingv1beta1.PodGroup
 	for i := range podGroupList.Items {
 		pg := &podGroupList.Items[i]
 		for _, ownerRef := range pg.OwnerReferences {
 			if ownerRef.Kind == "Job" && ownerRef.Name == jobName {
-				if gang := pg.Spec.SchedulingPolicy.Gang; gang != nil {
-					return gang.MinCount, true, nil
-				}
-				return 0, false, nil
+				owned = append(owned, pg)
 			}
 		}
 	}
-	return 0, false, nil
+	g.Expect(owned).Should(gomega.HaveLen(1), "expected one PodGroup owned by the Job")
+	return owned[0]
+}
+
+// podPhasesByCompletionIndex returns Pod phases keyed by completion index.
+// Pods that are being deleted are skipped.
+func podPhasesByCompletionIndex(g gomega.Gomega, namespace, jobName string) map[string]corev1.PodPhase {
+	ginkgo.GinkgoHelper()
+	pods := &corev1.PodList{}
+	g.Expect(k8sClient.List(ctx, pods, client.InNamespace(namespace), client.MatchingLabels{batchv1.JobNameLabel: jobName})).Should(gomega.Succeed())
+
+	phases := make(map[string]corev1.PodPhase, len(pods.Items))
+	for _, pod := range pods.Items {
+		if pod.DeletionTimestamp != nil {
+			continue
+		}
+		index := pod.Annotations[batchv1.JobCompletionIndexAnnotation]
+		g.Expect(phases).ShouldNot(gomega.HaveKey(index), "expected one active Pod per completion index")
+		phases[index] = pod.Status.Phase
+	}
+	return phases
 }
