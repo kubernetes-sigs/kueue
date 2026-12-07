@@ -17,8 +17,6 @@ limitations under the License.
 package limits
 
 import (
-	"k8s.io/klog/v2"
-
 	schdcache "sigs.k8s.io/kueue/pkg/cache/scheduler"
 	"sigs.k8s.io/kueue/pkg/scheduler/preemption/policy"
 	"sigs.k8s.io/kueue/pkg/workload"
@@ -62,12 +60,12 @@ func (b *PreemptionLimitBudget) TryConsume(
 		}
 		blockingLimit = blockingLimit.Stricter(&policy.BlockingPreemptionLimit{
 			Limit:       limit,
-			Aggregation: b.limiter.snapshot.aggregation(limit),
-			RetryAt:     b.limiter.snapshot.nextTimeSlot(limit, consumed.AggregationKey),
+			Aggregation: b.limiter.aggregation(limit),
+			RetryAt:     b.limiter.nextTimeSlot(limit, consumed.AggregationKey),
 		})
 	}
 	if blockingLimit != nil {
-		b.logSkipped(target, blockingLimit, consumedLimits[blockingLimit.Limit].AggregationKey)
+		b.limiter.logSkipped(target, blockingLimit, consumedLimits[blockingLimit.Limit].AggregationKey)
 		return nil, blockingLimit, false
 	}
 	for limit, consumed := range consumedLimits {
@@ -76,24 +74,7 @@ func (b *PreemptionLimitBudget) TryConsume(
 	return consumedLimits, nil, true
 }
 
-func (b *PreemptionLimitBudget) logSkipped(
-	target *workload.Info,
-	blockingLimit *policy.BlockingPreemptionLimit,
-	aggregationKey policy.PreemptionLimitAggregationKey,
-) {
-	log := b.limiter.log.V(5)
-	if blockingLimit.RetryAt != nil {
-		log = log.WithValues("nextTimeSlot", *blockingLimit.RetryAt)
-	}
-	log.Info("Skipping preemption candidate exceeding a PreemptionLimit",
-		"candidate", klog.KObj(target.Obj),
-		"preemptionLimit", blockingLimit.Limit,
-		"aggregation", blockingLimit.Aggregation,
-		"aggregationKey", aggregationKey,
-	)
-}
-
 // remaining returns how many more preemptions can be taken from this budget for limit and aggregationKey.
 func (b *PreemptionLimitBudget) remaining(limit policy.PreemptionLimitReference, aggregationKey policy.PreemptionLimitAggregationKey) int32 {
-	return b.limiter.snapshot.allowance(limit, aggregationKey) - b.taken[limit][aggregationKey]
+	return b.limiter.allowance(limit, aggregationKey) - b.taken[limit][aggregationKey]
 }

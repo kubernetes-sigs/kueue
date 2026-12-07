@@ -27,10 +27,8 @@ type PreemptionLimitTopAggregatedCountApplyConfiguration struct {
 	// For Global aggregation it is "Global".
 	// For ByPreemptorClusterQueue and ByPreempteeClusterQueue aggregations it is the ClusterQueue name.
 	// For ByPreempteeWorkload aggregation it is `<namespace>/<workload-name>`.
-	//
 	Key *string `json:"key,omitempty"`
 	// value is the number of preemptions recorded within the sliding time window.
-	//
 	Value *int32 `json:"value,omitempty"`
 }
 

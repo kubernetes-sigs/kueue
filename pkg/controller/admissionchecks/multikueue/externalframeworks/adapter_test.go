@@ -75,7 +75,7 @@ func TestAdapter_IsJobManagedByKueue(t *testing.T) {
 				},
 			},
 			want:       false,
-			wantReason: "Expecting .spec.managedBy to be \"kueue.x-k8s.io/multikueue\" not \"other-controller\"",
+			wantReason: `Expecting .spec.managedBy to be "kueue.x-k8s.io/multikueue" not "other-controller"`,
 			wantErr:    nil,
 		},
 		"managedBy field not found": {
@@ -87,7 +87,7 @@ func TestAdapter_IsJobManagedByKueue(t *testing.T) {
 				},
 			},
 			want:       false,
-			wantReason: "Expecting .spec.managedBy to be \"kueue.x-k8s.io/multikueue\" not \"\"",
+			wantReason: `Expecting .spec.managedBy to be "kueue.x-k8s.io/multikueue" not ""`,
 			wantErr:    nil,
 		},
 		"managedBy value is not a string": {
@@ -99,7 +99,7 @@ func TestAdapter_IsJobManagedByKueue(t *testing.T) {
 				},
 			},
 			want:       false,
-			wantReason: "Expecting .spec.managedBy to be \"kueue.x-k8s.io/multikueue\" not \"not-a-string\"",
+			wantReason: `Expecting .spec.managedBy to be "kueue.x-k8s.io/multikueue" not "not-a-string"`,
 			wantErr:    nil,
 		},
 	}
@@ -439,10 +439,10 @@ func TestAdapter_GetEmptyList(t *testing.T) {
 
 func TestAdapter_WorkloadKeysFor(t *testing.T) {
 	tests := map[string]struct {
-		gvk        schema.GroupVersionKind
-		object     *unstructured.Unstructured
-		want       []types.NamespacedName
-		wantErrMsg string
+		gvk     schema.GroupVersionKind
+		object  *unstructured.Unstructured
+		want    []types.NamespacedName
+		wantErr error
 	}{
 		"valid object with prebuilt workload label": {
 			gvk: schema.GroupVersionKind{
@@ -483,8 +483,8 @@ func TestAdapter_WorkloadKeysFor(t *testing.T) {
 					},
 				},
 			},
-			want:       nil,
-			wantErrMsg: "no prebuilt workload found for TestJob: test-ns/test-job",
+			want:    nil,
+			wantErr: errNoPrebuiltWorkload,
 		},
 	}
 
@@ -497,20 +497,11 @@ func TestAdapter_WorkloadKeysFor(t *testing.T) {
 
 			result, err := adapter.WorkloadKeysFor(tt.object)
 
-			if tt.wantErrMsg != "" {
-				if err == nil {
-					t.Errorf("Expected error but got none")
-				} else if !strings.Contains(err.Error(), tt.wantErrMsg) {
-					t.Errorf("Expected error to contain '%s', got '%s'", tt.wantErrMsg, err.Error())
-				}
-			} else if err != nil {
-				t.Errorf("Expected no error but got: %v", err)
+			if diff := cmp.Diff(tt.wantErr, err, cmpopts.EquateErrors()); diff != "" {
+				t.Errorf("Adapter.WorkloadKeysFor() error (-want,+got):\n%s", diff)
 			}
-
-			if tt.wantErrMsg == "" {
-				if diff := cmp.Diff(tt.want, result); diff != "" {
-					t.Errorf("Adapter.WorkloadKeysFor() result (-want,+got):\n%s", diff)
-				}
+			if diff := cmp.Diff(tt.want, result); diff != "" {
+				t.Errorf("Adapter.WorkloadKeysFor() result (-want,+got):\n%s", diff)
 			}
 		})
 	}

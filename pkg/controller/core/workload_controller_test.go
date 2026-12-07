@@ -1595,35 +1595,116 @@ func TestUpdateRemovesStaleQueueEntryForOnHoldWorkload(t *testing.T) {
 	}
 }
 
-func TestUpdateRequeuesForPodPriorityBoost(t *testing.T) {
+func TestUpdateRequeuesInadmissibleWorkloads(t *testing.T) {
+	now := time.Now().Truncate(time.Second)
+	reserved := utiltestingapi.MakeWorkload("wl", "ns").Queue("lq").
+		PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 2).Obj()).
+		ReserveQuotaAt(utiltestingapi.MakeAdmission("cq").Obj(), now)
+	admitted := reserved.Clone().AdmittedAt(true, now)
+	elastic := admitted.Clone().Annotation(constants.ElasticJobAnnotation, "true")
+	boosted := admitted.Clone().PodPriorityClassRef("pod-priority").Priority(100).PriorityBoost(10)
+
 	testCases := map[string]struct {
-		boostEnabled bool
-		newBoost     int32
-		newPriority  int32
+		featureGates map[featuregate.Feature]bool
+		oldWl, newWl *kueue.Workload
 		wantRequeued int
 	}{
-		"boost decreases": {
-			boostEnabled: true,
-			newBoost:     -10,
-			newPriority:  100,
+		"reclaimable pods change on admitted workload": {
+			oldWl: admitted.Obj(),
+			newWl: admitted.Clone().
+				ReclaimablePods(kueue.ReclaimablePod{Name: kueue.DefaultPodSetName, Count: 1}).
+				Obj(),
 			wantRequeued: 1,
 		},
-		"feature gate is disabled": {
-			newBoost:    -10,
-			newPriority: 100,
+		"reclaimable pods change on workload with only quota reserved": {
+			oldWl: reserved.Obj(),
+			newWl: reserved.Clone().
+				ReclaimablePods(kueue.ReclaimablePod{Name: kueue.DefaultPodSetName, Count: 1}).
+				Obj(),
 		},
-		"only base priority changes": {
-			boostEnabled: true,
-			newBoost:     10,
-			newPriority:  50,
+		"elastic workload scales down": {
+			featureGates: map[featuregate.Feature]bool{features.ElasticJobsViaWorkloadSlices: true},
+			oldWl:        elastic.Obj(),
+			newWl: elastic.Clone().
+				PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 1).Obj()).
+				Obj(),
+			wantRequeued: 1,
+		},
+		"elastic workload scales down with ElasticJobsViaWorkloadSlices disabled": {
+			featureGates: map[featuregate.Feature]bool{features.ElasticJobsViaWorkloadSlices: false},
+			oldWl:        elastic.Obj(),
+			newWl: elastic.Clone().
+				PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 1).Obj()).
+				Obj(),
+		},
+		"workload priority class value changes": {
+			oldWl: admitted.Clone().
+				WorkloadPriorityClassRef("wpc").
+				Priority(100).
+				Obj(),
+			newWl: admitted.Clone().
+				WorkloadPriorityClassRef("wpc").
+				Priority(50).
+				Obj(),
+			wantRequeued: 1,
+		},
+		"pod priority class value changes": {
+			oldWl: admitted.Clone().
+				PodPriorityClassRef("pod-priority").
+				Priority(100).
+				Obj(),
+			newWl: admitted.Clone().
+				PodPriorityClassRef("pod-priority").
+				Priority(50).
+				Obj(),
+		},
+		"priority without priority class changes": {
+			featureGates: map[featuregate.Feature]bool{features.PriorityBoost: true},
+			oldWl: admitted.Clone().
+				Priority(100).
+				Obj(),
+			newWl: admitted.Clone().
+				Priority(50).
+				Obj(),
+			wantRequeued: 1,
+		},
+		"priority without priority class changes with PriorityBoost disabled": {
+			featureGates: map[featuregate.Feature]bool{features.PriorityBoost: false},
+			oldWl: admitted.Clone().
+				Priority(100).
+				Obj(),
+			newWl: admitted.Clone().
+				Priority(50).
+				Obj(),
+		},
+		"priority boost decreases": {
+			featureGates: map[featuregate.Feature]bool{features.PriorityBoost: true},
+			oldWl:        boosted.Obj(),
+			newWl: boosted.Clone().
+				PriorityBoost(-10).
+				Obj(),
+			wantRequeued: 1,
+		},
+		"priority boost decreases with PriorityBoost disabled": {
+			featureGates: map[featuregate.Feature]bool{features.PriorityBoost: false},
+			oldWl:        boosted.Obj(),
+			newWl: boosted.Clone().
+				PriorityBoost(-10).
+				Obj(),
+		},
+		"only base priority changes on boosted workload": {
+			featureGates: map[featuregate.Feature]bool{features.PriorityBoost: true},
+			oldWl:        boosted.Obj(),
+			newWl: boosted.Clone().
+				Priority(50).
+				Obj(),
 		},
 	}
 
 	for name, tc := range testCases {
 		t.Run(name, func(t *testing.T) {
-			features.SetFeatureGateDuringTest(t, features.PriorityBoost, tc.boostEnabled)
+			features.SetFeatureGatesDuringTest(t, tc.featureGates)
 			ctx, log := utiltesting.ContextWithLog(t)
-			now := time.Now()
 			pending := utiltestingapi.MakeWorkload("pending", "ns").Queue("lq").Obj()
 			cl := utiltesting.NewClientBuilder().WithObjects(
 				utiltesting.MakeNamespaceWrapper("ns").Obj(), pending,
@@ -1636,17 +1717,12 @@ func TestUpdateRequeuesForPodPriorityBoost(t *testing.T) {
 				utiltestingapi.MakeClusterQueue("cq").QueueingStrategy(kueue.BestEffortFIFO).Active(metav1.ConditionTrue).Obj(), false)
 			setupLocalQueue(ctx, t, cl, qManager, utiltestingapi.MakeLocalQueue("lq", "ns").ClusterQueue("cq").Obj(), false)
 
-			base := utiltestingapi.MakeWorkload("admitted", "ns").Queue("lq").
-				PodPriorityClassRef("pod-priority").Priority(100).
-				PriorityBoost(10)
-			if err := qManager.AddOrUpdateWorkload(ctx, log, base.Obj()); err != nil {
-				t.Fatalf("adding the workload before admission: %v", err)
+			queued := tc.oldWl.DeepCopy()
+			queued.Status = kueue.WorkloadStatus{}
+			if err := qManager.AddOrUpdateWorkload(ctx, log, queued); err != nil {
+				t.Fatalf("adding the workload before quota reservation: %v", err)
 			}
-			admitted := base.Clone().ReserveQuotaAt(utiltestingapi.MakeAdmission("cq").Obj(), now).AdmittedAt(true, now)
-			reconciler.handleUpdate(ctx, event.TypedUpdateEvent[*kueue.Workload]{
-				ObjectOld: base.Obj(),
-				ObjectNew: admitted.Obj(),
-			})
+			reconciler.handleUpdate(ctx, event.TypedUpdateEvent[*kueue.Workload]{ObjectOld: queued, ObjectNew: tc.oldWl})
 
 			if err := qManager.AddOrUpdateWorkload(ctx, log, pending); err != nil {
 				t.Fatalf("adding the pending workload: %v", err)
@@ -1658,13 +1734,10 @@ func TestUpdateRequeuesForPodPriorityBoost(t *testing.T) {
 			}
 			qManager.RequeueWorkload(ctx, &heads[0].Info, qcache.RequeueReasonGeneric, "")
 			if !workloadRefInDump(qManager.DumpInadmissible(), "cq", workload.Key(pending)) {
-				t.Fatal("expected the pending workload to be inadmissible before the boost update")
+				t.Fatal("expected the pending workload to be inadmissible before the update")
 			}
 
-			reconciler.handleUpdate(ctx, event.TypedUpdateEvent[*kueue.Workload]{
-				ObjectOld: admitted.Obj(),
-				ObjectNew: admitted.Clone().Priority(tc.newPriority).PriorityBoost(tc.newBoost).Obj(),
-			})
+			reconciler.handleUpdate(ctx, event.TypedUpdateEvent[*kueue.Workload]{ObjectOld: tc.oldWl, ObjectNew: tc.newWl})
 			if got := requeuer.ProcessRequeues(ctx); got != tc.wantRequeued {
 				t.Errorf("requeued %d workloads, want %d", got, tc.wantRequeued)
 			}
@@ -1821,7 +1894,7 @@ func TestUpdateSettlesAfsEntryPenalty(t *testing.T) {
 
 			// Seed the per-Workload penalty record the scheduler would have
 			// pushed at assume time; the settlement folds exactly this record.
-			seeded := afs.CalculateEntryPenalty(workload.NewInfo(log, tc.newWl).SumTotalRequests(reconciler.resourceFormatter), afsConfig)
+			seeded := afs.CalculateEntryPenalty(workload.NewInfo(log, tc.newWl).SumTotalRequests(), afsConfig)
 			if len(seeded) == 0 {
 				t.Fatal("the seeded penalty is empty, so the settlement would subtract nothing and every case would pass")
 			}
@@ -1836,9 +1909,9 @@ func TestUpdateSettlesAfsEntryPenalty(t *testing.T) {
 				t.Errorf("HasPendingPenalty() = %t, want %t", hasPending, tc.wantPending)
 			}
 			entry, _ := qManager.AfsUsageLedger.Get(lqKey)
-			cpu := entry.Resources[corev1.ResourceCPU]
+			cpu := entry.Usage.AsResourceList()[corev1.ResourceCPU]
 			if folded := !cpu.IsZero(); folded != tc.wantFolded {
-				t.Errorf("penalty folded into consumed usage = %t, want %t (consumed: %v)", folded, tc.wantFolded, entry.Resources)
+				t.Errorf("penalty folded into consumed usage = %t, want %t (consumed: %v)", folded, tc.wantFolded, entry.Usage)
 			}
 		})
 	}
@@ -1922,7 +1995,7 @@ func TestUpdateSettlesAfsEntryPenaltyPerReservation(t *testing.T) {
 			reserve := func() {
 				// The penalty the scheduler pushes when it assumes the Workload.
 				penalty := afs.CalculateEntryPenalty(
-					workload.NewInfo(log, quotaReserved).SumTotalRequests(reconciler.resourceFormatter),
+					workload.NewInfo(log, quotaReserved).SumTotalRequests(),
 					reconciler.admissionFSConfig)
 				qManager.AfsUsageLedger.PushPenalty(lqKey, queueafs.WorkloadReference(workload.Key(quotaReserved)), penalty, now)
 				reconciler.handleUpdate(ctx, event.TypedUpdateEvent[*kueue.Workload]{
@@ -1932,7 +2005,7 @@ func TestUpdateSettlesAfsEntryPenaltyPerReservation(t *testing.T) {
 			}
 			consumedMilli := func() int64 {
 				entry, _ := qManager.AfsUsageLedger.Get(lqKey)
-				cpu := entry.Resources[corev1.ResourceCPU]
+				cpu := entry.Usage.AsResourceList()[corev1.ResourceCPU]
 				return cpu.MilliValue()
 			}
 
@@ -3083,7 +3156,7 @@ func TestReconcile(t *testing.T) {
 					Type:    kueue.WorkloadQuotaReserved,
 					Status:  metav1.ConditionFalse,
 					Reason:  kueue.WorkloadQuotaReservedReasonMisconfigured,
-					Message: "invalid namespace selector: \"InvalOp\" is not a valid label selector operator",
+					Message: `invalid namespace selector: "InvalOp" is not a valid label selector operator`,
 				}).
 				Condition(metav1.Condition{
 					Type:    kueue.WorkloadAdmitted,
@@ -4012,7 +4085,7 @@ func TestReconcileSyncAdmissionChecks(t *testing.T) {
 			ctx, ctxCancel := context.WithCancel(ctxWithLogger)
 			defer ctxCancel()
 
-			if _, err := reconciler.reconcileSyncAdmissionChecks(ctx, &tc.wl, &tc.cq); err != nil {
+			if _, _, err := reconciler.reconcileSyncAdmissionChecks(ctx, &tc.wl, &tc.cq); err != nil {
 				t.Errorf("unexpected error: %v", err)
 			}
 
@@ -4109,7 +4182,7 @@ func TestUpdateAfsConsumedUsage(t *testing.T) {
 		},
 		"folds into an existing entry and preserves StatusAccounted": {
 			initialEntry: &queueafs.UsageLedgerEntry{
-				Resources:       corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("8")},
+				Usage:           queueafs.UsageFromResourceList(corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("8")}),
 				LastUpdate:      now,
 				StatusAccounted: true,
 			},
@@ -4123,7 +4196,7 @@ func TestUpdateAfsConsumedUsage(t *testing.T) {
 			// instead of the negative-elapsed path inflating it. The stored
 			// timestamp stays monotonic at the later value rather than rewinding.
 			initialEntry: &queueafs.UsageLedgerEntry{
-				Resources:       corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("8")},
+				Usage:           queueafs.UsageFromResourceList(corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("8")}),
 				LastUpdate:      now.Add(5 * time.Minute),
 				StatusAccounted: true,
 			},
@@ -4167,7 +4240,7 @@ func TestUpdateAfsConsumedUsage(t *testing.T) {
 			// push the scheduler would have done at assume time: half of the 4 CPU
 			// request under halfLifeTime == samplingInterval.
 			qManager.AfsUsageLedger.PushPenalty(lqKey, queueafs.WorkloadReference(workload.Key(wl)),
-				corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("2")}, now)
+				queueafs.UsageFromResourceList(corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("2")}), now)
 
 			reconciler.updateAfsConsumedUsage(log, wl)
 
@@ -4175,7 +4248,7 @@ func TestUpdateAfsConsumedUsage(t *testing.T) {
 			if !found {
 				t.Fatal("expected an AfsUsageLedger entry after settlement")
 			}
-			gotCPU := gotEntry.Resources[corev1.ResourceCPU]
+			gotCPU := gotEntry.Usage.AsResourceList()[corev1.ResourceCPU]
 			if gotCPU.MilliValue() != tc.wantCPUMilli {
 				t.Errorf("unexpected consumed CPU: want %dm, got %dm", tc.wantCPUMilli, gotCPU.MilliValue())
 			}
@@ -4246,7 +4319,7 @@ func TestUpdateAfsConsumedUsageReadsAnchoredUsage(t *testing.T) {
 			if !found {
 				t.Fatal("expected an AfsUsageLedger entry after settlement")
 			}
-			gotCPU := gotEntry.Resources[corev1.ResourceCPU]
+			gotCPU := gotEntry.Usage.AsResourceList()[corev1.ResourceCPU]
 			if gotCPU.MilliValue() != tc.wantCPUMilli {
 				t.Errorf("unexpected consumed CPU: want %dm, got %dm", tc.wantCPUMilli, gotCPU.MilliValue())
 			}
@@ -4311,7 +4384,7 @@ func TestDeleteSubtractsPendingAfsEntryPenalty(t *testing.T) {
 		Obj()
 	lqKey := utilqueue.KeyFromWorkload(wl)
 	qManager.AfsUsageLedger.PushPenalty(lqKey, queueafs.WorkloadReference(workload.Key(wl)),
-		corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("2")}, now)
+		queueafs.UsageFromResourceList(corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("2")}), now)
 
 	reconciler.handleDelete(t.Context(), event.TypedDeleteEvent[*kueue.Workload]{Object: wl})
 
@@ -4320,7 +4393,7 @@ func TestDeleteSubtractsPendingAfsEntryPenalty(t *testing.T) {
 			qManager.AfsUsageLedger.PeekPenalty(lqKey))
 	}
 	if entry, found := qManager.AfsUsageLedger.Get(lqKey); found {
-		if gotCPU := entry.Resources[corev1.ResourceCPU]; !gotCPU.IsZero() {
+		if gotCPU := entry.Usage.AsResourceList()[corev1.ResourceCPU]; !gotCPU.IsZero() {
 			t.Errorf("deletion settled the penalty into consumed usage instead of dropping it: got %s CPU", gotCPU.String())
 		}
 	}
@@ -4377,7 +4450,7 @@ func TestUpdateDropsUnsettleableAfsEntryPenalty(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			qManager, reconciler, _, _ := setupAfsPenaltyTest(t, now)
 			qManager.AfsUsageLedger.PushPenalty("ns/lq", queueafs.WorkloadReference(workload.Key(tc.oldWl)),
-				corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("2")}, now)
+				queueafs.UsageFromResourceList(corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("2")}), now)
 
 			reconciler.handleUpdate(t.Context(), event.TypedUpdateEvent[*kueue.Workload]{
 				ObjectOld: tc.oldWl.DeepCopy(),
@@ -4412,7 +4485,7 @@ func TestRepeatedAfsSettlementFoldsPenaltyOnce(t *testing.T) {
 		Obj()
 	lqKey := utilqueue.KeyFromWorkload(wl)
 	qManager.AfsUsageLedger.PushPenalty(lqKey, queueafs.WorkloadReference(workload.Key(wl)),
-		corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("2")}, now)
+		queueafs.UsageFromResourceList(corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("2")}), now)
 
 	reconciler.updateAfsConsumedUsage(log, wl)
 	reconciler.updateAfsConsumedUsage(log, wl)
@@ -4421,7 +4494,7 @@ func TestRepeatedAfsSettlementFoldsPenaltyOnce(t *testing.T) {
 	if !found {
 		t.Fatal("expected an AfsUsageLedger entry after settlement")
 	}
-	if gotCPU := entry.Resources[corev1.ResourceCPU]; gotCPU.MilliValue() != 2_000 {
+	if gotCPU := entry.Usage.AsResourceList()[corev1.ResourceCPU]; gotCPU.MilliValue() != 2_000 {
 		t.Errorf("consumed CPU after settling twice = %dm, want 2000m (folded once)", gotCPU.MilliValue())
 	}
 	if qManager.AfsUsageLedger.HasPendingPenalty(lqKey) {

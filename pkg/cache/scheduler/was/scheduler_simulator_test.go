@@ -41,22 +41,16 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/sets"
 	utilfeature "k8s.io/apiserver/pkg/util/feature"
-	"k8s.io/client-go/informers"
-	"k8s.io/client-go/kubernetes/fake"
 	featuregatetesting "k8s.io/component-base/featuregate/testing"
 	"k8s.io/klog/v2"
 	fwk "k8s.io/kube-scheduler/framework"
 	kubefeatures "k8s.io/kubernetes/pkg/features"
 	schedulerconfig "k8s.io/kubernetes/pkg/scheduler/apis/config"
-	"k8s.io/kubernetes/pkg/scheduler/backend/cache"
 	frameworkruntime "k8s.io/kubernetes/pkg/scheduler/framework/runtime"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	crzap "sigs.k8s.io/controller-runtime/pkg/log/zap"
-	"sigs.k8s.io/scheduler-library/pkg/framework"
-	schedLibPreemption "sigs.k8s.io/scheduler-library/pkg/preemption"
-	"sigs.k8s.io/scheduler-library/pkg/upstreamsync"
-	schedLibSnapshot "sigs.k8s.io/scheduler-library/pkg/upstreamsync/snapshot"
+	schedLibSimulator "sigs.k8s.io/scheduler-library/pkg/simulator"
 
 	kueue "sigs.k8s.io/kueue/apis/kueue/v1beta2"
 	"sigs.k8s.io/kueue/pkg/cache/scheduler/podtracker"
@@ -1187,64 +1181,34 @@ func newTestSimulatorWithPodGroups(
 	opts ...testSimulatorOption,
 ) *wasSimulator {
 	t.Helper()
-	kubeClient := fake.NewSimpleClientset()
-	informerFactory := informers.NewSharedInformerFactory(kubeClient, 0)
-	_ = informerFactory.Core().V1().Nodes().Informer()
-	_ = informerFactory.Core().V1().Pods().Informer()
-	cfg, err := framework.UpdateSimulatorConfig(newWASSchedulerConfig())
-	if err != nil {
-		t.Fatalf("UpdateSimulatorConfig failed: %v", err)
-	}
-	registry, err := framework.SimulatorRegistry()
-	if err != nil {
-		t.Fatalf("SimulatorRegistry failed: %v", err)
-	}
+	cfg := newWASSchedulerConfig()
+	registry := frameworkruntime.Registry{}
 	for _, opt := range opts {
 		for i := range cfg.Profiles {
 			opt(&cfg.Profiles[i], registry)
 		}
 	}
-	comps, err := upstreamsync.NewFrameworkComponents(ctx, kubeClient, informerFactory,
-		upstreamsync.WithProfiles(cfg.Profiles...),
-		upstreamsync.WithFrameworkOutOfTreeRegistry(registry))
+	factory, err := newWASSimulatorFactory(ctx, nil, cfg, schedLibSimulator.WithOutOfTreeRegistry(registry))
 	if err != nil {
-		t.Fatalf("NewFrameworkComponents failed: %v", err)
+		t.Fatalf("newWASSimulatorFactory failed: %v", err)
 	}
-	informerFactory.StartWithContext(ctx)
-	if err := informerFactory.WaitForCacheSyncWithContext(ctx).AsError(); err != nil {
-		t.Fatalf("WaitForCacheSync failed: %v", err)
-	}
-	if err := comps.WaitForHandlersSync(ctx); err != nil {
-		t.Fatalf("WaitForHandlersSync failed: %v", err)
-	}
-
-	snap := cache.NewTestSnapshotWithPodGroups(existingPods, nodes, podGroups)
-	profiles, err := upstreamsync.NewFrameworkMap(ctx, comps, framework.DiscardRecorderFactory, snap,
-		upstreamsync.WithPreemptionManager(schedLibPreemption.NewPrefixPreemptionManager))
+	clusterSnap, err := factory.newSnapshot(ctx, existingPods, nodes, podGroups)
 	if err != nil {
-		t.Fatalf("NewFrameworkMap failed: %v", err)
+		t.Fatalf("newSnapshot failed: %v", err)
 	}
-	framework.ApplySimulationNeutralizers(profiles)
 
 	tracker := &podtracker.Tracker{}
 	for _, pod := range existingPods {
 		tracker.Track(pod)
 	}
 	sim := &wasSimulator{
-		wasSnapshot:        schedLibSnapshot.New(snap, profiles),
+		wasSnapshot:        clusterSnap,
 		pods:               tracker,
 		podGroups:          make(map[client.ObjectKey]*schedulingv1beta1.PodGroup),
 		compositePodGroups: make(map[client.ObjectKey]*schedulingv1alpha3.CompositePodGroup),
 	}
-	sim.emptyCluster.build = func(ctx context.Context) (*schedLibSnapshot.ClusterSnapshot, error) {
-		emptySnap := cache.NewTestSnapshotWithPodGroups(podsNotManagedByKueue(existingPods), nodes, podGroups)
-		emptyProfiles, err := upstreamsync.NewFrameworkMap(ctx, comps, framework.DiscardRecorderFactory, emptySnap,
-			upstreamsync.WithPreemptionManager(schedLibPreemption.NewPrefixPreemptionManager))
-		if err != nil {
-			return nil, err
-		}
-		framework.ApplySimulationNeutralizers(emptyProfiles)
-		return schedLibSnapshot.New(emptySnap, emptyProfiles), nil
+	sim.emptyCluster.build = func(ctx context.Context) (schedLibSimulator.Simulator, error) {
+		return factory.newSnapshot(ctx, podsNotManagedByKueue(existingPods), nodes, podGroups)
 	}
 	return sim
 }
@@ -2648,5 +2612,110 @@ func TestWASSimulatorFactory_VirtualPodsCaching(t *testing.T) {
 	cacheLen := factory.virtualPods.len()
 	if cacheLen != 0 {
 		t.Errorf("expected virtualPods to be pruned to 0, got %d", cacheLen)
+	}
+}
+
+func TestScheduleWorkload_SharedPodSetGroupPodGroup(t *testing.T) {
+	featuregatetesting.SetFeatureGatesDuringTest(t, utilfeature.DefaultFeatureGate, featuregatetesting.FeatureOverrides{
+		kubefeatures.GenericWorkload:                 true,
+		kubefeatures.TopologyAwareWorkloadScheduling: true,
+	})
+	features.SetFeatureGateDuringTest(t, features.SchedulerLibraryDeepIntegration, true)
+
+	const (
+		ns            = "default"
+		blockLabel    = "cloud.com/block"
+		podIndexLabel = "batch.kubernetes.io/job-completion-index"
+	)
+
+	ctx := klog.NewContext(t.Context(), logr.Discard())
+	makeBlockNode := func(name, block, cpu string) *corev1.Node {
+		return testingnode.MakeNode(name).
+			Label(corev1.LabelHostname, name).
+			Label(blockLabel, block).
+			StatusAllocatable(corev1.ResourceList{
+				corev1.ResourceCPU:  resource.MustParse(cpu),
+				corev1.ResourcePods: resource.MustParse("10"),
+			}).
+			Ready().
+			Obj()
+	}
+	// block-a only has 2 nodes with 2 CPU each (cannot fit 3 pods), while block-b has 3 nodes with 4 CPU each
+	nodes := []*corev1.Node{
+		makeBlockNode("a-0", "block-a", "2"),
+		makeBlockNode("a-1", "block-a", "2"),
+		makeBlockNode("b-0", "block-b", "4"),
+		makeBlockNode("b-1", "block-b", "4"),
+		makeBlockNode("b-2", "block-b", "4"),
+	}
+
+	sim := newTestSimulatorWithPodGroups(ctx, t, nodes, nil, nil)
+
+	wl := utiltestingapi.MakeWorkload("wl-group", ns).
+		UID("wl-group-uid").
+		PodSets(
+			*utiltestingapi.MakePodSet("leader", 1).
+				Request(corev1.ResourceCPU, "2").
+				RequiredTopologyRequest(blockLabel).
+				PodIndexLabel(new(podIndexLabel)).
+				PodSetGroup("group-a").
+				Obj(),
+			*utiltestingapi.MakePodSet("worker", 2).
+				Request(corev1.ResourceCPU, "2").
+				RequiredTopologyRequest(blockLabel).
+				PodIndexLabel(new(podIndexLabel)).
+				PodSetGroup("group-a").
+				Obj(),
+		).
+		Obj()
+
+	vpgs, err := BuildVirtualPodGroups(wl)
+	if err != nil {
+		t.Fatalf("BuildVirtualPodGroups failed: %v", err)
+	}
+	if len(vpgs.CompositePodGroups) != 0 {
+		t.Fatalf("expected 0 CompositePodGroups, got %d", len(vpgs.CompositePodGroups))
+	}
+	if len(vpgs.PodGroups) != 1 {
+		t.Fatalf("expected 1 shared PodGroup, got %d", len(vpgs.PodGroups))
+	}
+	if err := sim.AddPodGroup(ctx, vpgs.PodGroups[0]); err != nil {
+		t.Fatalf("AddPodGroup failed: %v", err)
+	}
+
+	var pods []*corev1.Pod
+	for i := range wl.Spec.PodSets {
+		ps := &wl.Spec.PodSets[i]
+		psPods, err := CandidateVirtualPodsForPodSet(wl, ps, ps.Count, CandidatePodOptions{
+			LeafPGForPod: func(replicaIdx int) string {
+				return vpgs.LeafPGForPod(ps.Name, replicaIdx)
+			},
+			PodIndexOffset: vpgs.PodIndexOffset(ps.Name),
+		})
+		if err != nil {
+			t.Fatalf("CandidateVirtualPodsForPodSet(%s) failed: %v", ps.Name, err)
+		}
+		pods = append(pods, psPods.Pods()...)
+	}
+
+	wantIndexes := []string{"0", "1", "2"}
+	for i, pod := range pods {
+		if got := pod.Labels[podIndexLabel]; got != wantIndexes[i] {
+			t.Errorf("pod[%d].Labels[%q] = %q, want %q", i, podIndexLabel, got, wantIndexes[i])
+		}
+	}
+
+	res := sim.ScheduleWorkload(ctx, pods)
+	if res.Error != nil {
+		t.Fatalf("ScheduleWorkload failed: %v", res.Error)
+	}
+	for _, pod := range pods {
+		pl := res.PodPlacements[client.ObjectKeyFromObject(pod)]
+		if pl == nil || !pl.IsSuccess() {
+			t.Fatalf("pod %s was not placed: %+v", pod.Name, pl)
+		}
+		if !strings.HasPrefix(string(pl.Node), "b-") {
+			t.Errorf("expected pod %s in block-b, got node %q", pod.Name, pl.Node)
+		}
 	}
 }

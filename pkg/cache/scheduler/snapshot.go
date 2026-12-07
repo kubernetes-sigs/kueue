@@ -67,6 +67,12 @@ type Snapshot struct {
 	// capacity, fixed once the snapshot is built.
 	hostnameLeafTASFlavors map[kueue.ResourceFlavorReference]*TASFlavorSnapshot
 
+	// nodesSnapshot is the snapshot of the node cache taken when this Snapshot
+	// was built. The native node evaluator, the scheduler simulator, the DRA
+	// checker and the TAS flavor snapshots all read nodes from it, so that they
+	// see the same set of nodes. It is nil when TAS is disabled.
+	nodesSnapshot *nodesSnapshot
+
 	// candidateOrderCache memoizes per-CQ preemption candidate ordering per snapshot.
 	candidateOrderCache *CandidateOrderCache
 
@@ -322,7 +328,9 @@ func (c *Cache) Snapshot(ctx context.Context, options ...SnapshotOption) (*Snaps
 		InactiveClusterQueueSets: sets.New[kueue.ClusterQueueReference](),
 	}
 
-	if features.Enabled(features.TopologyAwareScheduling) {
+	tasEnabled := features.Enabled(features.TopologyAwareScheduling)
+	if tasEnabled {
+		snap.nodesSnapshot = c.tasCache.nodesCache.snapshot()
 		if err := c.setupTAS(ctx, &snap); err != nil {
 			return nil, err
 		}
@@ -335,7 +343,7 @@ func (c *Cache) Snapshot(ctx context.Context, options ...SnapshotOption) (*Snaps
 	recordInactiveClusterQueues(log, &snap, clusterQueues)
 
 	var tasSnapshots map[kueue.ResourceFlavorReference]*TASFlavorSnapshot
-	if features.Enabled(features.TopologyAwareScheduling) {
+	if tasEnabled {
 		var err error
 		tasSnapshots, err = c.snapshotTASFlavors(ctx, log, &snap)
 		if err != nil {
@@ -398,7 +406,7 @@ func (c *Cache) snapshotTASFlavors(
 		if utiltas.IsLowestLevelHostname(cache.topology.Levels) {
 			aggregatedDomainUsagesForFlavor = aggregatedDomainUsages
 		}
-		tasSnap, err := cache.snapshot(ctx, log, aggregatedDomainUsagesForFlavor)
+		tasSnap, err := cache.snapshot(ctx, log, snap.nodesSnapshot, aggregatedDomainUsagesForFlavor)
 		if err != nil {
 			return nil, err
 		}
@@ -486,17 +494,23 @@ func (c *Cache) snapshotActiveClusterQueues(
 }
 
 func (c *Cache) setupTAS(ctx context.Context, snap *Snapshot) error {
-	allNodes, readyNodes := c.tasCache.nodesCache.getAllNodes()
+	// Set up native NodeFeasibilityEvaluator
+	snap.NativeNodeEvaluator = newNativeNodeEvaluator(snap.nodesSnapshot)
+
+	useSimulator := features.Enabled(features.SchedulerLibraryIntegration)
+	useDRAChecker := features.Enabled(features.KueueDRADeviceFeasibility)
+	if !useSimulator && !useDRAChecker {
+		return nil
+	}
+	if useSimulator && c.simulatorFactory == nil {
+		return errors.New("scheduler-library simulator not configured")
+	}
+
+	allNodes := snap.nodesSnapshot.nodes
 	assumed := c.assumedWorkloads()
 
-	// Set up native NodeFeasibilityEvaluator
-	snap.NativeNodeEvaluator = newNativeNodeEvaluator(readyNodes)
-
 	// Set up SchedulerSimulator
-	if features.Enabled(features.SchedulerLibraryIntegration) {
-		if c.simulatorFactory == nil {
-			return errors.New("scheduler-library simulator not configured")
-		}
+	if useSimulator {
 		var err error
 		snap.SchedulerSimulator, err = c.simulatorFactory.NewSimulator(
 			ctx,
@@ -510,7 +524,7 @@ func (c *Cache) setupTAS(ctx context.Context, snap *Snapshot) error {
 	}
 
 	// If DRA supported, wrap eligible objects with the DRA Checker
-	if features.Enabled(features.KueueDRADeviceFeasibility) {
+	if useDRAChecker {
 		snap.DRAChecker = schddra.NewChecker(
 			c.client,
 			&c.draSelectorsCache,
@@ -521,6 +535,7 @@ func (c *Cache) setupTAS(ctx context.Context, snap *Snapshot) error {
 				AssumedWorkloads:   assumed,
 				Ownership:          podOwnership,
 				DRABackedResources: c.draBackedResources,
+				Counts:             &c.draCountCache,
 			},
 		)
 		snap.NativeNodeEvaluator = snap.DRAChecker.WrapNodeFeasibilityEvaluator(snap.NativeNodeEvaluator)

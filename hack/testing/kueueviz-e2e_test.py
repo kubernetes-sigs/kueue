@@ -214,7 +214,7 @@ elif name == "curl":
             os.mkfifo(tests_release)
             backend = root / "backend-template"
             backend.write_text('''#!/usr/bin/env python3
-import os, pathlib, signal, sys
+import os, pathlib, signal, sys, time
 failure = os.environ["VIZ_TEST_FAILURE"]
 is_rbac = os.environ.get("KUEUEVIZ_AUTH_MODE") == "TokenReview"
 race_failures = ("rbac_race",) if is_rbac else ("backend_race", "backend_already_exited")
@@ -223,7 +223,10 @@ signal.signal(signal.SIGTERM, lambda *_: sys.exit(status))
 pathlib.Path(os.environ["VIZ_TEST_BACKEND_PID"]).write_text(str(os.getpid()))
 with open(os.environ["VIZ_TEST_BACKEND_READY"], "w") as pipe:
     pipe.write("ready\\n")
-signal.pause()
+# Do not block in signal.pause(): Python runs the handler of a SIGTERM that
+# arrives just before the call only after the call returns, which is never.
+while True:
+    time.sleep(0.05)
 ''')
             env = {**os.environ, "PATH": f"{root / 'bin'}:{os.environ['PATH']}",
                    "ARTIFACTS": str(root / "artifacts"), "KIND_CLUSTER_NAME": "test",
@@ -475,7 +478,7 @@ pathlib.Path(os.environ["PROJECT_DIR"], "build-flags").write_text(
                 shutil.copy2(ROOT / "hack/testing/retry.sh", retry)
                 stub = root / "bin/stub"
                 stub.write_text('''#!/usr/bin/env python3
-import json, os, pathlib, signal, sys
+import json, os, pathlib, signal, sys, time
 name = pathlib.Path(sys.argv[0]).name
 args = sys.argv[1:]
 with open(os.environ["VIZ_TEST_COMMANDS"], "a") as log:
@@ -511,7 +514,9 @@ if name == "npm" and args[:2] == ["run", "serve"]:
         pipe.write("ready\\n")
     if failure == "serve_start":
         sys.exit(status)
-    signal.pause()
+    # signal.pause() can miss a SIGTERM that arrives just before it blocks.
+    while True:
+        time.sleep(0.05)
 if (name == "npm" and args == ["test"] and failure == "unit" or
     name == "npm" and args == ["run", "build"] and failure == "build" or
     name == "curl" and failure == "health" or

@@ -40,6 +40,7 @@ import (
 	utiltesting "sigs.k8s.io/kueue/pkg/util/testing"
 	testingds "sigs.k8s.io/kueue/pkg/util/testingjobs/disaggregatedset"
 	"sigs.k8s.io/kueue/test/util/behavioral"
+	"sigs.k8s.io/kueue/test/util/behavioral/integration"
 )
 
 var _ = ginkgo.Describe("DisaggregatedSet Webhook", func() {
@@ -146,10 +147,7 @@ var _ = ginkgo.Describe("DisaggregatedSet Webhook", func() {
 			gomega.Expect(k8sClient.Create(ctx, testingds.MakeDisaggregatedSet("ds-managed", ns.Name).
 				Queue("queue").
 				Roles(testingds.MakeRole("prefill").SubRoles("a")).
-				Obj())).To(gomega.SatisfyAll(
-				utiltesting.BeForbiddenError(),
-				gomega.MatchError(gomega.ContainSubstring("spec.roles[0].subRoles")),
-			))
+				Obj())).To(integration.BeForbiddenErrorWithMessage("spec.roles[0].subRoles"))
 		})
 
 		ginkgo.It("should reject maxSurge greater than zero only on a managed DisaggregatedSet", func() {
@@ -159,10 +157,7 @@ var _ = ginkgo.Describe("DisaggregatedSet Webhook", func() {
 			gomega.Expect(k8sClient.Create(ctx, testingds.MakeDisaggregatedSet("ds-managed", ns.Name).
 				Queue("queue").
 				Roles(testingds.MakeRole("prefill").MaxSurge(intstr.FromInt32(1))).
-				Obj())).To(gomega.SatisfyAll(
-				utiltesting.BeForbiddenError(),
-				gomega.MatchError(gomega.ContainSubstring("spec.roles[0].spec.rolloutStrategy.rollingUpdateConfiguration.maxSurge")),
-			))
+				Obj())).To(integration.BeForbiddenErrorWithMessage("spec.roles[0].spec.rolloutStrategy.rollingUpdateConfiguration.maxSurge"))
 		})
 
 		ginkgo.It("should reject a group restart budget only on a managed DisaggregatedSet", func() {
@@ -172,10 +167,7 @@ var _ = ginkgo.Describe("DisaggregatedSet Webhook", func() {
 			gomega.Expect(k8sClient.Create(ctx, testingds.MakeDisaggregatedSet("ds-managed", ns.Name).
 				Queue("queue").
 				Roles(testingds.MakeRole("prefill").MaxGroupRestarts(3)).
-				Obj())).To(gomega.SatisfyAll(
-				utiltesting.BeForbiddenError(),
-				gomega.MatchError(gomega.ContainSubstring("spec.roles[0].spec.leaderWorkerTemplate.maxGroupRestarts")),
-			))
+				Obj())).To(integration.BeForbiddenErrorWithMessage("spec.roles[0].spec.leaderWorkerTemplate.maxGroupRestarts"))
 		})
 
 		ginkgo.It("should reject a group restart backoff only on a managed DisaggregatedSet", func() {
@@ -185,10 +177,7 @@ var _ = ginkgo.Describe("DisaggregatedSet Webhook", func() {
 			gomega.Expect(k8sClient.Create(ctx, testingds.MakeDisaggregatedSet("ds-managed", ns.Name).
 				Queue("queue").
 				Roles(testingds.MakeRole("prefill").RestartBackoff(10, 300)).
-				Obj())).To(gomega.SatisfyAll(
-				utiltesting.BeForbiddenError(),
-				gomega.MatchError(gomega.ContainSubstring("spec.roles[0].spec.leaderWorkerTemplate.restartBackoff")),
-			))
+				Obj())).To(integration.BeForbiddenErrorWithMessage("spec.roles[0].spec.leaderWorkerTemplate.restartBackoff"))
 		})
 	})
 
@@ -200,10 +189,7 @@ var _ = ginkgo.Describe("DisaggregatedSet Webhook", func() {
 			gomega.Expect(k8sClient.Create(ctx, testingds.MakeDisaggregatedSet("ds-managed", ns.Name).
 				Queue("queue").
 				Roles(testingds.MakeRole("prefill").Label(constants.QueueLabel, "queue")).
-				Obj())).To(gomega.SatisfyAll(
-				utiltesting.BeForbiddenError(),
-				gomega.MatchError(gomega.ContainSubstring("spec.roles[0].metadata.labels[kueue.x-k8s.io/queue-name]")),
-			))
+				Obj())).To(integration.BeForbiddenErrorWithMessage("spec.roles[0].metadata.labels[kueue.x-k8s.io/queue-name]"))
 		})
 
 		ginkgo.It("should reject the priority class in the leader template only on a managed DisaggregatedSet", func() {
@@ -213,10 +199,7 @@ var _ = ginkgo.Describe("DisaggregatedSet Webhook", func() {
 			gomega.Expect(k8sClient.Create(ctx, testingds.MakeDisaggregatedSet("ds-managed", ns.Name).
 				Queue("queue").
 				Roles(testingds.MakeRole("prefill").WithLeader().LeaderTemplateLabel(constants.WorkloadPriorityClassLabel, "high")).
-				Obj())).To(gomega.SatisfyAll(
-				utiltesting.BeForbiddenError(),
-				gomega.MatchError(gomega.ContainSubstring("spec.roles[0].spec.leaderWorkerTemplate.leaderTemplate.metadata.labels[kueue.x-k8s.io/priority-class]")),
-			))
+				Obj())).To(integration.BeForbiddenErrorWithMessage("spec.roles[0].spec.leaderWorkerTemplate.leaderTemplate.metadata.labels[kueue.x-k8s.io/priority-class]"))
 		})
 
 		ginkgo.It("should reject the queue name in the worker template only on a managed DisaggregatedSet", func() {
@@ -226,10 +209,7 @@ var _ = ginkgo.Describe("DisaggregatedSet Webhook", func() {
 			gomega.Expect(k8sClient.Create(ctx, testingds.MakeDisaggregatedSet("ds-managed", ns.Name).
 				Queue("queue").
 				Roles(testingds.MakeRole("prefill").WorkerTemplateLabel(constants.QueueLabel, "queue")).
-				Obj())).To(gomega.SatisfyAll(
-				utiltesting.BeForbiddenError(),
-				gomega.MatchError(gomega.ContainSubstring("spec.roles[0].spec.leaderWorkerTemplate.workerTemplate.metadata.labels[kueue.x-k8s.io/queue-name]")),
-			))
+				Obj())).To(integration.BeForbiddenErrorWithMessage("spec.roles[0].spec.leaderWorkerTemplate.workerTemplate.metadata.labels[kueue.x-k8s.io/queue-name]"))
 		})
 	})
 
@@ -246,8 +226,7 @@ var _ = ginkgo.Describe("DisaggregatedSet Webhook", func() {
 			Queue("queue").
 			Roles(role).
 			Obj())).To(gomega.SatisfyAll(
-			utiltesting.BeForbiddenError(),
-			gomega.MatchError(gomega.ContainSubstring("spec.roles[0].metadata.annotations["+kueueconstants.ElasticJobAnnotation+"]")),
+			integration.BeForbiddenErrorWithMessage("spec.roles[0].metadata.annotations["+kueueconstants.ElasticJobAnnotation+"]"),
 			gomega.MatchError(gomega.ContainSubstring("spec.roles[0].metadata.annotations["+kueueconstants.ElasticJobScaleUpStrategyAnnotationKey+"]")),
 			gomega.MatchError(gomega.ContainSubstring("spec.roles[0].metadata.annotations["+kueueconstants.AdmissionGatedByAnnotation+"]")),
 			gomega.MatchError(gomega.ContainSubstring("spec.roles[0].metadata.annotations["+constants.WaitForPodsReadyAnnotation+"]")),
@@ -263,11 +242,7 @@ var _ = ginkgo.Describe("DisaggregatedSet Webhook", func() {
 		gomega.Expect(k8sClient.Create(ctx, testingds.MakeDisaggregatedSet("ds-managed", ns.Name).
 			Queue("queue").
 			Roles(role).
-			Obj())).To(gomega.SatisfyAll(
-			utiltesting.BeForbiddenError(),
-			gomega.MatchError(gomega.ContainSubstring("spec.roles[0].spec.leaderWorkerTemplate.workerTemplate.metadata.annotations["+
-				podconstants.GroupFastAdmissionAnnotationKey+"]")),
-		))
+			Obj())).To(integration.BeForbiddenErrorWithMessage("spec.roles[0].spec.leaderWorkerTemplate.workerTemplate.metadata.annotations[" + podconstants.GroupFastAdmissionAnnotationKey + "]"))
 	})
 
 	ginkgo.When("a slice Workload would be too large", func() {
@@ -278,10 +253,7 @@ var _ = ginkgo.Describe("DisaggregatedSet Webhook", func() {
 			gomega.Expect(k8sClient.Create(ctx, testingds.MakeDisaggregatedSet("ds-managed", ns.Name).
 				Queue("queue").
 				Roles(testingds.MakeRole("decode").WithLeader().Size(2).Replicas(499)).
-				Obj())).To(gomega.SatisfyAll(
-				utiltesting.BeForbiddenError(),
-				gomega.MatchError(gomega.ContainSubstring("spec.roles")),
-			))
+				Obj())).To(integration.BeForbiddenErrorWithMessage("spec.roles"))
 		})
 
 		ginkgo.It("should reject role templates above 512 KiB only on a managed DisaggregatedSet", func() {
@@ -291,10 +263,7 @@ var _ = ginkgo.Describe("DisaggregatedSet Webhook", func() {
 			gomega.Expect(k8sClient.Create(ctx, testingds.MakeDisaggregatedSet("ds-managed", ns.Name).
 				Queue("queue").
 				Roles(testingds.MakeRole("prefill").Env("LARGE", strings.Repeat("x", 512*1024))).
-				Obj())).To(gomega.SatisfyAll(
-				utiltesting.BeForbiddenError(),
-				gomega.MatchError(gomega.ContainSubstring("spec.roles")),
-			))
+				Obj())).To(integration.BeForbiddenErrorWithMessage("spec.roles"))
 		})
 
 		ginkgo.It("should reject a projected slice Workload size with TAS only on a managed DisaggregatedSet", func() {
@@ -304,10 +273,7 @@ var _ = ginkgo.Describe("DisaggregatedSet Webhook", func() {
 			gomega.Expect(k8sClient.Create(ctx, testingds.MakeDisaggregatedSet("ds-managed", ns.Name).
 				Queue("queue").
 				Roles(testingds.MakeRole("prefill").Replicas(998).WorkerTemplateAnnotation(kueue.PodSetPreferredTopologyAnnotation, "cloud.com/block")).
-				Obj())).To(gomega.SatisfyAll(
-				utiltesting.BeForbiddenError(),
-				gomega.MatchError(gomega.ContainSubstring("spec.roles")),
-			))
+				Obj())).To(integration.BeForbiddenErrorWithMessage("spec.roles"))
 		})
 
 		// A ClusterQueue with only TAS flavors assigns a topology to Pods
@@ -319,10 +285,7 @@ var _ = ginkgo.Describe("DisaggregatedSet Webhook", func() {
 			gomega.Expect(k8sClient.Create(ctx, testingds.MakeDisaggregatedSet("ds-managed", ns.Name).
 				Queue("queue").
 				Roles(testingds.MakeRole("prefill").Replicas(800)).
-				Obj())).To(gomega.SatisfyAll(
-				utiltesting.BeForbiddenError(),
-				gomega.MatchError(gomega.ContainSubstring("the slice Workload can reach")),
-			))
+				Obj())).To(integration.BeForbiddenErrorWithMessage("the slice Workload can reach"))
 		})
 	})
 
@@ -338,10 +301,7 @@ var _ = ginkgo.Describe("DisaggregatedSet Webhook", func() {
 				Roles(testingds.MakeRole("prefill").Size(3).
 					PodTemplateAnnotation(kueue.PodSetRequiredTopologyAnnotation, "cloud.com/block").
 					PodTemplateAnnotation(kueue.PodSetGroupName, "group")).
-				Obj())).To(gomega.SatisfyAll(
-				utiltesting.BeForbiddenError(),
-				gomega.MatchError(gomega.ContainSubstring("spec.roles[0].spec.leaderWorkerTemplate.workerTemplate.metadata.annotations[kueue.x-k8s.io/podset-group-name]")),
-			))
+				Obj())).To(integration.BeForbiddenErrorWithMessage("spec.roles[0].spec.leaderWorkerTemplate.workerTemplate.metadata.annotations[kueue.x-k8s.io/podset-group-name]"))
 		})
 
 		ginkgo.It("should reject a PodSet group with several replicas only on a managed DisaggregatedSet", func() {
@@ -355,10 +315,7 @@ var _ = ginkgo.Describe("DisaggregatedSet Webhook", func() {
 				Roles(testingds.MakeRole("decode").WithLeader().Size(3).Replicas(2).
 					PodTemplateAnnotation(kueue.PodSetRequiredTopologyAnnotation, "cloud.com/block").
 					PodTemplateAnnotation(kueue.PodSetGroupName, "group")).
-				Obj())).To(gomega.SatisfyAll(
-				utiltesting.BeForbiddenError(),
-				gomega.MatchError(gomega.ContainSubstring("spec.roles[0].spec.leaderWorkerTemplate.leaderTemplate.metadata.annotations[kueue.x-k8s.io/podset-group-name]")),
-			))
+				Obj())).To(integration.BeForbiddenErrorWithMessage("spec.roles[0].spec.leaderWorkerTemplate.leaderTemplate.metadata.annotations[kueue.x-k8s.io/podset-group-name]"))
 		})
 
 		ginkgo.It("should reject a PodSet group with required and preferred topology only on a managed DisaggregatedSet", func() {
@@ -374,10 +331,7 @@ var _ = ginkgo.Describe("DisaggregatedSet Webhook", func() {
 					LeaderTemplateAnnotation(kueue.PodSetRequiredTopologyAnnotation, "cloud.com/block").
 					WorkerTemplateAnnotation(kueue.PodSetPreferredTopologyAnnotation, "cloud.com/block").
 					PodTemplateAnnotation(kueue.PodSetGroupName, "group")).
-				Obj())).To(gomega.SatisfyAll(
-				utiltesting.BeForbiddenError(),
-				gomega.MatchError(gomega.ContainSubstring("in group 'role-decode'")),
-			))
+				Obj())).To(integration.BeForbiddenErrorWithMessage("in group 'role-decode'"))
 		})
 	})
 
@@ -386,10 +340,7 @@ var _ = ginkgo.Describe("DisaggregatedSet Webhook", func() {
 			Queue("queue").
 			Roles(testingds.MakeRole("foo").WithLeader(), testingds.MakeRole("foo-leader")).
 			Obj()
-		gomega.Expect(k8sClient.Create(ctx, ds)).To(gomega.SatisfyAll(
-			utiltesting.BeForbiddenError(),
-			gomega.MatchError(gomega.ContainSubstring("spec.roles[1].spec.leaderWorkerTemplate.workerTemplate.metadata")),
-		))
+		gomega.Expect(k8sClient.Create(ctx, ds)).To(integration.BeForbiddenErrorWithMessage("spec.roles[1].spec.leaderWorkerTemplate.workerTemplate.metadata"))
 	})
 
 	ginkgo.It("should accept two roles that use the same PodSet group name", func() {
@@ -416,10 +367,7 @@ var _ = ginkgo.Describe("DisaggregatedSet Webhook", func() {
 			PlacementPolicy(disaggregatedsetv1.PlacementExclusiveSlice, "cloud.com/block").
 			Roles(testingds.MakeRole("prefill").WorkerTemplateAnnotation(kueue.PodSetRequiredTopologyAnnotation, "cloud.com/block")).
 			Obj()
-		gomega.Expect(k8sClient.Create(ctx, ds)).To(gomega.SatisfyAll(
-			utiltesting.BeForbiddenError(),
-			gomega.MatchError(gomega.ContainSubstring("spec.placementPolicy.type")),
-		))
+		gomega.Expect(k8sClient.Create(ctx, ds)).To(integration.BeForbiddenErrorWithMessage("spec.placementPolicy.type"))
 	})
 
 	ginkgo.When("a role uses an LWS exclusive placement annotation", func() {
@@ -430,10 +378,7 @@ var _ = ginkgo.Describe("DisaggregatedSet Webhook", func() {
 					Annotation(leaderworkersetv1.ExclusiveKeyAnnotationKey, "cloud.com/block").
 					WorkerTemplateAnnotation(kueue.PodSetRequiredTopologyAnnotation, "cloud.com/block")).
 				Obj()
-			gomega.Expect(k8sClient.Create(ctx, ds)).To(gomega.SatisfyAll(
-				utiltesting.BeForbiddenError(),
-				gomega.MatchError(gomega.ContainSubstring("spec.roles[0].metadata.annotations["+leaderworkersetv1.ExclusiveKeyAnnotationKey+"]")),
-			))
+			gomega.Expect(k8sClient.Create(ctx, ds)).To(integration.BeForbiddenErrorWithMessage("spec.roles[0].metadata.annotations[" + leaderworkersetv1.ExclusiveKeyAnnotationKey + "]"))
 		})
 
 		ginkgo.It("should reject the annotation in a template of a role with TAS annotations", func() {
@@ -443,10 +388,8 @@ var _ = ginkgo.Describe("DisaggregatedSet Webhook", func() {
 					WorkerTemplateAnnotation(leaderworkersetv1.SubGroupExclusiveKeyAnnotationKey, "cloud.com/rack").
 					WorkerTemplateAnnotation(kueue.PodSetRequiredTopologyAnnotation, "cloud.com/block")).
 				Obj()
-			gomega.Expect(k8sClient.Create(ctx, ds)).To(gomega.SatisfyAll(
-				utiltesting.BeForbiddenError(),
-				gomega.MatchError(gomega.ContainSubstring("spec.roles[0].spec.leaderWorkerTemplate.workerTemplate.metadata.annotations["+leaderworkersetv1.SubGroupExclusiveKeyAnnotationKey+"]")),
-			))
+			gomega.Expect(k8sClient.Create(ctx, ds)).
+				To(integration.BeForbiddenErrorWithMessage("spec.roles[0].spec.leaderWorkerTemplate.workerTemplate.metadata.annotations[" + leaderworkersetv1.SubGroupExclusiveKeyAnnotationKey + "]"))
 		})
 
 		ginkgo.It("should accept the annotation on a role without TAS annotations", func() {
@@ -473,10 +416,7 @@ var _ = ginkgo.Describe("DisaggregatedSet Webhook", func() {
 			ds.Spec.Roles[0].Spec.RolloutStrategy.RollingUpdateConfiguration = &leaderworkersetv1.RollingUpdateConfiguration{
 				MaxUnavailable: intstr.FromInt32(500),
 			}
-		})).To(gomega.SatisfyAll(
-			utiltesting.BeForbiddenError(),
-			gomega.MatchError(gomega.ContainSubstring("spec.roles")),
-		))
+		})).To(integration.BeForbiddenErrorWithMessage("spec.roles"))
 	})
 
 	ginkgo.When("a managed DisaggregatedSet is running", func() {
@@ -495,64 +435,43 @@ var _ = ginkgo.Describe("DisaggregatedSet Webhook", func() {
 		ginkgo.It("should reject removing the queue name", func() {
 			gomega.Expect(update(ds, func(ds *disaggregatedsetv1.DisaggregatedSet) {
 				delete(ds.Labels, constants.QueueLabel)
-			})).To(gomega.SatisfyAll(
-				utiltesting.BeForbiddenError(),
-				gomega.MatchError(gomega.ContainSubstring("metadata.labels[kueue.x-k8s.io/queue-name]")),
-			))
+			})).To(integration.BeForbiddenErrorWithMessage("metadata.labels[kueue.x-k8s.io/queue-name]"))
 		})
 
 		ginkgo.It("should reject changing the queue name", func() {
 			gomega.Expect(update(ds, func(ds *disaggregatedsetv1.DisaggregatedSet) {
 				ds.Labels[constants.QueueLabel] = "other"
-			})).To(gomega.SatisfyAll(
-				utiltesting.BeForbiddenError(),
-				gomega.MatchError(gomega.ContainSubstring("metadata.labels[kueue.x-k8s.io/queue-name]")),
-			))
+			})).To(integration.BeForbiddenErrorWithMessage("metadata.labels[kueue.x-k8s.io/queue-name]"))
 		})
 
 		ginkgo.It("should reject removing the priority class", func() {
 			gomega.Expect(update(ds, func(ds *disaggregatedsetv1.DisaggregatedSet) {
 				delete(ds.Labels, constants.WorkloadPriorityClassLabel)
-			})).To(gomega.SatisfyAll(
-				utiltesting.BeForbiddenError(),
-				gomega.MatchError(gomega.ContainSubstring("metadata.labels[kueue.x-k8s.io/priority-class]")),
-			))
+			})).To(integration.BeForbiddenErrorWithMessage("metadata.labels[kueue.x-k8s.io/priority-class]"))
 		})
 
 		ginkgo.It("should reject adding a role", func() {
 			gomega.Expect(update(ds, func(ds *disaggregatedsetv1.DisaggregatedSet) {
 				ds.Spec.Roles = append(ds.Spec.Roles, *testingds.MakeRole("decode").Obj())
-			})).To(gomega.SatisfyAll(
-				utiltesting.BeForbiddenError(),
-				gomega.MatchError(gomega.ContainSubstring("spec.roles")),
-			))
+			})).To(integration.BeForbiddenErrorWithMessage("spec.roles"))
 		})
 
 		ginkgo.It("should reject changing the group size", func() {
 			gomega.Expect(update(ds, func(ds *disaggregatedsetv1.DisaggregatedSet) {
 				ds.Spec.Roles[0].Spec.LeaderWorkerTemplate.Size = new(int32(3))
-			})).To(gomega.SatisfyAll(
-				utiltesting.BeForbiddenError(),
-				gomega.MatchError(gomega.ContainSubstring("spec.roles[0].spec.leaderWorkerTemplate.size")),
-			))
+			})).To(integration.BeForbiddenErrorWithMessage("spec.roles[0].spec.leaderWorkerTemplate.size"))
 		})
 
 		ginkgo.It("should reject removing the leader template", func() {
 			gomega.Expect(update(ds, func(ds *disaggregatedsetv1.DisaggregatedSet) {
 				ds.Spec.Roles[0].Spec.LeaderWorkerTemplate.LeaderTemplate = nil
-			})).To(gomega.SatisfyAll(
-				utiltesting.BeForbiddenError(),
-				gomega.MatchError(gomega.ContainSubstring("spec.roles[0].spec.leaderWorkerTemplate.leaderTemplate")),
-			))
+			})).To(integration.BeForbiddenErrorWithMessage("spec.roles[0].spec.leaderWorkerTemplate.leaderTemplate"))
 		})
 
 		ginkgo.It("should reject changing the Pod shape", func() {
 			gomega.Expect(update(ds, func(ds *disaggregatedsetv1.DisaggregatedSet) {
 				ds.Spec.Roles[0].Spec.LeaderWorkerTemplate.WorkerTemplate.Spec.Containers[0].Resources.Requests[corev1.ResourceCPU] = resource.MustParse("2")
-			})).To(gomega.SatisfyAll(
-				utiltesting.BeForbiddenError(),
-				gomega.MatchError(gomega.ContainSubstring("spec.roles[0].spec.leaderWorkerTemplate.workerTemplate.spec.containers[0].resources.requests")),
-			))
+			})).To(integration.BeForbiddenErrorWithMessage("spec.roles[0].spec.leaderWorkerTemplate.workerTemplate.spec.containers[0].resources.requests"))
 		})
 
 		ginkgo.It("should reject adding a limit that raises the effective requests", func() {
@@ -560,10 +479,7 @@ var _ = ginkgo.Describe("DisaggregatedSet Webhook", func() {
 				ds.Spec.Roles[0].Spec.LeaderWorkerTemplate.WorkerTemplate.Spec.Containers[0].Resources.Limits = corev1.ResourceList{
 					"example.com/gpu": resource.MustParse("1"),
 				}
-			})).To(gomega.SatisfyAll(
-				utiltesting.BeForbiddenError(),
-				gomega.MatchError(gomega.ContainSubstring("spec.roles[0].spec.leaderWorkerTemplate.workerTemplate.spec.containers[0].resources.requests")),
-			))
+			})).To(integration.BeForbiddenErrorWithMessage("spec.roles[0].spec.leaderWorkerTemplate.workerTemplate.spec.containers[0].resources.requests"))
 		})
 
 		ginkgo.It("should accept adding a limit for a resource that has a request", func() {
@@ -577,28 +493,19 @@ var _ = ginkgo.Describe("DisaggregatedSet Webhook", func() {
 		ginkgo.It("should reject changing a TAS annotation", func() {
 			gomega.Expect(update(ds, func(ds *disaggregatedsetv1.DisaggregatedSet) {
 				ds.Spec.Roles[0].Spec.LeaderWorkerTemplate.WorkerTemplate.Annotations[kueue.PodSetPreferredTopologyAnnotation] = "cloud.com/block"
-			})).To(gomega.SatisfyAll(
-				utiltesting.BeForbiddenError(),
-				gomega.MatchError(gomega.ContainSubstring("spec.roles[0].spec.leaderWorkerTemplate.workerTemplate.metadata.annotations")),
-			))
+			})).To(integration.BeForbiddenErrorWithMessage("spec.roles[0].spec.leaderWorkerTemplate.workerTemplate.metadata.annotations"))
 		})
 
 		ginkgo.It("should reject adding an admission gate to role metadata", func() {
 			gomega.Expect(update(ds, func(ds *disaggregatedsetv1.DisaggregatedSet) {
 				ds.Spec.Roles[0].Annotations = map[string]string{kueueconstants.AdmissionGatedByAnnotation: "example.com/gate"}
-			})).To(gomega.SatisfyAll(
-				utiltesting.BeForbiddenError(),
-				gomega.MatchError(gomega.ContainSubstring("spec.roles[0].metadata.annotations["+kueueconstants.AdmissionGatedByAnnotation+"]")),
-			))
+			})).To(integration.BeForbiddenErrorWithMessage("spec.roles[0].metadata.annotations[" + kueueconstants.AdmissionGatedByAnnotation + "]"))
 		})
 
 		ginkgo.It("should reject changing replicas", func() {
 			gomega.Expect(update(ds, func(ds *disaggregatedsetv1.DisaggregatedSet) {
 				ds.Spec.Roles[0].Spec.Replicas = new(int32(2))
-			})).To(gomega.SatisfyAll(
-				utiltesting.BeForbiddenError(),
-				gomega.MatchError(gomega.ContainSubstring("spec.roles")),
-			))
+			})).To(integration.BeForbiddenErrorWithMessage("spec.roles"))
 		})
 
 		ginkgo.It("should accept changing the image", func() {
@@ -635,10 +542,37 @@ var _ = ginkgo.Describe("DisaggregatedSet Webhook", func() {
 		markReady(ds)
 		gomega.Expect(update(ds, func(ds *disaggregatedsetv1.DisaggregatedSet) {
 			ds.Labels[constants.WorkloadPriorityClassLabel] = "high"
-		})).To(gomega.SatisfyAll(
-			utiltesting.BeForbiddenError(),
-			gomega.MatchError(gomega.ContainSubstring("metadata.labels[kueue.x-k8s.io/priority-class]")),
-		))
+		})).To(integration.BeForbiddenErrorWithMessage("metadata.labels[kueue.x-k8s.io/priority-class]"))
+	})
+
+	ginkgo.It("should reject turning an init container into a sidecar when its LimitRange default increases the effective requests", func() {
+		limitRange := utiltesting.MakeLimitRange("limits", ns.Name).
+			WithValue("DefaultRequest", corev1.ResourceCPU, "2").
+			Obj()
+		behavioral.MustCreate(ctx, k8sClient, limitRange)
+
+		ds := testingds.MakeDisaggregatedSet("ds", ns.Name).
+			Queue("queue").
+			Roles(testingds.MakeRole("prefill").
+				WithLeader().
+				Size(2).
+				Request(corev1.ResourceCPU, "1").
+				InitContainer(*utiltesting.MakeContainer().Name("init").Image("pause").Obj())).
+			Obj()
+		behavioral.MustCreate(ctx, k8sClient, ds)
+		markReady(ds)
+
+		ginkgo.By("Turning the init container without requests into a sidecar is rejected by the webhook", func() {
+			gomega.Eventually(func(g gomega.Gomega) {
+				g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(ds), ds)).To(gomega.Succeed())
+				ds.Spec.Roles[0].Spec.LeaderWorkerTemplate.WorkerTemplate.Spec.InitContainers[0].RestartPolicy = new(corev1.ContainerRestartPolicyAlways)
+				// A dry run keeps the DisaggregatedSet unchanged when the webhook does
+				// not see the LimitRange yet, so that the next attempt still turns the
+				// init container into a sidecar.
+				g.Expect(k8sClient.Update(ctx, ds, client.DryRunAll)).
+					To(integration.BeForbiddenErrorWithMessage("spec.roles[0].spec.leaderWorkerTemplate.workerTemplate.spec: Forbidden: " + jobframework.EffectiveRequestsChangedErrMessage + " (per pod: cpu: 2 -> 3)"))
+			}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
+		})
 	})
 
 	ginkgo.It("should apply the queue name rules to an unmanaged DisaggregatedSet", func() {
@@ -652,10 +586,7 @@ var _ = ginkgo.Describe("DisaggregatedSet Webhook", func() {
 			gomega.Expect(update(ds, func(ds *disaggregatedsetv1.DisaggregatedSet) {
 				metaLabels := map[string]string{constants.QueueLabel: "queue"}
 				ds.Labels = metaLabels
-			})).To(gomega.SatisfyAll(
-				utiltesting.BeForbiddenError(),
-				gomega.MatchError(gomega.ContainSubstring("metadata.labels[kueue.x-k8s.io/queue-name]")),
-			))
+			})).To(integration.BeForbiddenErrorWithMessage("metadata.labels[kueue.x-k8s.io/queue-name]"))
 		})
 
 		ginkgo.By("Adding the queue name after every role has no Ready replicas makes it managed", func() {
@@ -683,10 +614,7 @@ var _ = ginkgo.Describe("DisaggregatedSet Webhook", func() {
 				Annotation(constants.WaitForPodsReadyAnnotation, "not-json").
 				Roles(testingds.MakeRole("prefill")).
 				Obj()
-			gomega.Expect(k8sClient.Create(ctx, ds)).To(gomega.SatisfyAll(
-				utiltesting.BeForbiddenError(),
-				gomega.MatchError(gomega.ContainSubstring(constants.WaitForPodsReadyAnnotation)),
-			))
+			gomega.Expect(k8sClient.Create(ctx, ds)).To(integration.BeForbiddenErrorWithMessage(constants.WaitForPodsReadyAnnotation))
 		})
 
 		ginkgo.It("should validate the admission-gate annotation", func() {
@@ -695,10 +623,7 @@ var _ = ginkgo.Describe("DisaggregatedSet Webhook", func() {
 				Annotation(kueueconstants.AdmissionGatedByAnnotation, "not a gate").
 				Roles(testingds.MakeRole("prefill")).
 				Obj()
-			gomega.Expect(k8sClient.Create(ctx, ds)).To(gomega.SatisfyAll(
-				utiltesting.BeForbiddenError(),
-				gomega.MatchError(gomega.ContainSubstring(kueueconstants.AdmissionGatedByAnnotation)),
-			))
+			gomega.Expect(k8sClient.Create(ctx, ds)).To(integration.BeForbiddenErrorWithMessage(kueueconstants.AdmissionGatedByAnnotation))
 		})
 	})
 

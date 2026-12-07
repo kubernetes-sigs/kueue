@@ -41,7 +41,7 @@ var (
 // VirtualPodGroupName returns a collision-free name for a virtual pod group
 // representing the workload.
 func VirtualPodGroupName(wlName string) string {
-	return virtualGroupName("pg", wlName, "")
+	return string(virtualGroupName("pg", wlName, ""))
 }
 
 const (
@@ -66,15 +66,22 @@ func (e *ErrUnsupportableWorkload) Error() string {
 }
 
 // WorkloadVirtualPodGroups holds the generated PodGroups, CompositePodGroups,
-// and a function mapping each pod to its leaf PodGroup
+// and functions mapping each pod to its leaf PodGroup and index.
 type WorkloadVirtualPodGroups struct {
 	PodGroups          []*schedulingv1beta1.PodGroup
 	CompositePodGroups []*schedulingv1alpha3.CompositePodGroup
-	LeafPGForPod       func(podSetName string, replicaIdx int) string
+	LeafPGForPod       func(podSetName kueue.PodSetReference, replicaIdx int) string
+	// PodIndexOffset returns the offset added to the pod indexes of a PodSet whose pods share
+	// a leaf PodGroup with pods of the PodSets listed before it in the same PodSet group, so
+	// that the pod indexes are unique within the leaf PodGroup.
+	PodIndexOffset func(podSetName kueue.PodSetReference) int
 }
 
+// schedulingGroupName identifies a virtual PodGroup or CompositePodGroup within a workload's hierarchy.
+type schedulingGroupName string
+
 // virtualGroupName generates a unique group name, truncating wlName if needed while keeping groupID and the hash suffix
-func virtualGroupName(prefix, wlName, groupID string) string {
+func virtualGroupName(prefix, wlName, groupID string) schedulingGroupName {
 	h := sha1.New()
 	if groupID != "" {
 		h.Write([]byte(wlName + "\n" + groupID))
@@ -94,13 +101,13 @@ func virtualGroupName(prefix, wlName, groupID string) string {
 	if len(wlName) > maxWlLen {
 		wlName = strings.TrimRight(wlName[:maxWlLen], ".-")
 	}
-	return fmt.Sprintf("%s%s%s", basePrefix, wlName, suffix)
+	return schedulingGroupName(fmt.Sprintf("%s%s%s", basePrefix, wlName, suffix))
 }
 
 // newVPG creates a leaf virtual PodGroup with gang count and optional topology constraint
-func newVPG(name, namespace, topology string, count int32) *schedulingv1beta1.PodGroup {
+func newVPG(name schedulingGroupName, namespace, topology string, count int32) *schedulingv1beta1.PodGroup {
 	pg := &schedulingv1beta1.PodGroup{
-		Name:      name,
+		Name:      string(name),
 		Namespace: namespace,
 		Spec: schedulingv1beta1.PodGroupSpec{
 			SchedulingPolicy: schedulingv1beta1.PodGroupSchedulingPolicy{
@@ -117,9 +124,9 @@ func newVPG(name, namespace, topology string, count int32) *schedulingv1beta1.Po
 }
 
 // newVCPG creates a CompositePodGroup with gang group count and optional topology constraint
-func newVCPG(name, namespace, topology string, groupCount int32) *schedulingv1alpha3.CompositePodGroup {
+func newVCPG(name schedulingGroupName, namespace, topology string, groupCount int32) *schedulingv1alpha3.CompositePodGroup {
 	cpg := &schedulingv1alpha3.CompositePodGroup{
-		Name:      name,
+		Name:      string(name),
 		Namespace: namespace,
 		Spec: schedulingv1alpha3.CompositePodGroupSpec{
 			SchedulingPolicy: schedulingv1alpha3.CompositePodGroupSchedulingPolicy{
@@ -170,9 +177,9 @@ func validateNonNegativePodCount(wl *kueue.Workload) (int64, error) {
 }
 
 // groupPodSets groups non-empty PodSets by group name and rejects preferred topology
-func groupPodSets(wl *kueue.Workload) (map[string][]*kueue.PodSet, []string, error) {
-	groups := make(map[string][]*kueue.PodSet)
-	var psgOrder []string
+func groupPodSets(wl *kueue.Workload) (map[utiltas.PodSetGroupKey][]*kueue.PodSet, []utiltas.PodSetGroupKey, error) {
+	groups := make(map[utiltas.PodSetGroupKey][]*kueue.PodSet)
+	var psgOrder []utiltas.PodSetGroupKey
 
 	for i := range wl.Spec.PodSets {
 		ps := &wl.Spec.PodSets[i]
@@ -187,7 +194,7 @@ func groupPodSets(wl *kueue.Workload) (map[string][]*kueue.PodSet, []string, err
 			continue
 		}
 
-		psgName := string(utiltas.GroupKeyForPodSet(ps))
+		psgName := utiltas.GroupKeyForPodSet(ps)
 		if _, ok := groups[psgName]; !ok {
 			psgOrder = append(psgOrder, psgName)
 		}
@@ -197,32 +204,33 @@ func groupPodSets(wl *kueue.Workload) (map[string][]*kueue.PodSet, []string, err
 }
 
 type podSetLeafMapping struct {
-	sliceSize int32
-	leafPGs   []string
+	sliceSize   int32
+	leafPGs     []schedulingGroupName
+	indexOffset int32
 }
 
 // virtualPodGroupFactory builds and tracks the virtual PodGroup hierarchy for a workload
 type virtualPodGroupFactory struct {
 	wl          *kueue.Workload
-	podToLeafPG map[string]podSetLeafMapping
-	vpgMap      map[string]*schedulingv1beta1.PodGroup
-	vcpgMap     map[string]*schedulingv1alpha3.CompositePodGroup
-	cpgHeights  map[string]int
+	podToLeafPG map[kueue.PodSetReference]podSetLeafMapping
+	vpgMap      map[schedulingGroupName]*schedulingv1beta1.PodGroup
+	vcpgMap     map[schedulingGroupName]*schedulingv1alpha3.CompositePodGroup
+	cpgHeights  map[schedulingGroupName]int
 }
 
 func newVirtualPodGroupFactory(wl *kueue.Workload) *virtualPodGroupFactory {
 	return &virtualPodGroupFactory{
 		wl:          wl,
-		podToLeafPG: make(map[string]podSetLeafMapping),
-		vpgMap:      make(map[string]*schedulingv1beta1.PodGroup),
-		vcpgMap:     make(map[string]*schedulingv1alpha3.CompositePodGroup),
-		cpgHeights:  make(map[string]int),
+		podToLeafPG: make(map[kueue.PodSetReference]podSetLeafMapping),
+		vpgMap:      make(map[schedulingGroupName]*schedulingv1beta1.PodGroup),
+		vcpgMap:     make(map[schedulingGroupName]*schedulingv1alpha3.CompositePodGroup),
+		cpgHeights:  make(map[schedulingGroupName]int),
 	}
 }
 
 // build creates subtrees for all groups, adds a root CompositePodGroup if needed, and checks WAS limits
-func (f *virtualPodGroupFactory) build(groups map[string][]*kueue.PodSet, psgOrder []string) (*WorkloadVirtualPodGroups, error) {
-	var topLevelGroupNames []string
+func (f *virtualPodGroupFactory) build(groups map[utiltas.PodSetGroupKey][]*kueue.PodSet, psgOrder []utiltas.PodSetGroupKey) (*WorkloadVirtualPodGroups, error) {
+	var topLevelGroupNames []schedulingGroupName
 
 	for _, psgName := range psgOrder {
 		roots, err := f.buildSubtrees(psgName, groups[psgName])
@@ -250,47 +258,70 @@ func (f *virtualPodGroupFactory) build(groups map[string][]*kueue.PodSet, psgOrd
 	return &WorkloadVirtualPodGroups{
 		PodGroups:          allPGs,
 		CompositePodGroups: allCPGs,
-		LeafPGForPod: func(podSetName string, replicaIdx int) string {
+		LeafPGForPod: func(podSetName kueue.PodSetReference, replicaIdx int) string {
 			mapping, ok := f.podToLeafPG[podSetName]
 			if !ok || len(mapping.leafPGs) == 0 || replicaIdx < 0 {
 				return ""
 			}
 			if mapping.sliceSize <= 0 {
-				return mapping.leafPGs[0]
+				return string(mapping.leafPGs[0])
 			}
 			idx := replicaIdx / int(mapping.sliceSize)
 			if idx >= len(mapping.leafPGs) {
 				return ""
 			}
-			return mapping.leafPGs[idx]
+			return string(mapping.leafPGs[idx])
+		},
+		PodIndexOffset: func(podSetName kueue.PodSetReference) int {
+			return int(f.podToLeafPG[podSetName].indexOffset)
 		},
 	}, nil
 }
 
-// buildSubtrees builds the PodGroups for a group of PodSets, wrapping them in a CompositePodGroup if needed
-func (f *virtualPodGroupFactory) buildSubtrees(psgName string, podSets []*kueue.PodSet) ([]string, error) {
-	var roots []string
-	hasSlices := false
-
-	// Build groups for each PodSet
+func hasPodSetSlices(podSets []*kueue.PodSet) bool {
 	for _, ps := range podSets {
 		if len(utiltas.PodSetSliceRequiredTopologyConstraints(ps.TopologyRequest)) > 0 {
-			hasSlices = true
+			return true
 		}
-		psRoots, err := f.buildTreesForPodSet(ps)
-		if err != nil {
-			return nil, err
-		}
-		roots = append(roots, psRoots...)
 	}
+	return false
+}
 
-	// Extract group-level required topology constraint
-	var groupTopology string
+func groupRequiredTopology(podSets []*kueue.PodSet) string {
 	for _, ps := range podSets {
 		if ps.TopologyRequest != nil && ps.TopologyRequest.Required != nil {
-			groupTopology = *ps.TopologyRequest.Required
-			break
+			return *ps.TopologyRequest.Required
 		}
+	}
+	return ""
+}
+
+func allPodSetsShareRequiredTopology(podSets []*kueue.PodSet, topology string) bool {
+	if topology == "" {
+		return false
+	}
+	for _, ps := range podSets {
+		if ps.TopologyRequest == nil || ps.TopologyRequest.Required == nil || *ps.TopologyRequest.Required != topology {
+			return false
+		}
+	}
+	return true
+}
+
+// buildSubtrees builds the PodGroups for a group of PodSets, wrapping them in a CompositePodGroup if needed
+func (f *virtualPodGroupFactory) buildSubtrees(psgName utiltas.PodSetGroupKey, podSets []*kueue.PodSet) ([]schedulingGroupName, error) {
+	hasSlices := hasPodSetSlices(podSets)
+	groupTopology := groupRequiredTopology(podSets)
+
+	// PodSets that must share one required topology domain (for example the leader and workers
+	// of a LeaderWorkerSet group) form a single gang, so they share one leaf PodGroup.
+	if !hasSlices && len(podSets) > 1 && allPodSetsShareRequiredTopology(podSets, groupTopology) {
+		return []schedulingGroupName{f.buildSharedLeafPodGroup(psgName, podSets, groupTopology)}, nil
+	}
+
+	roots, err := f.buildPodSetRoots(podSets)
+	if err != nil {
+		return nil, err
 	}
 
 	// Wrap in an enclosing CompositePodGroup if needed
@@ -299,17 +330,44 @@ func (f *virtualPodGroupFactory) buildSubtrees(psgName string, podSets []*kueue.
 		return roots, nil
 	}
 
-	cpgName := virtualGroupName("cpg", f.wl.Name, "g."+strings.ReplaceAll(psgName, "/", "."))
+	cpgName := virtualGroupName("cpg", f.wl.Name, "g."+strings.ReplaceAll(string(psgName), "/", "."))
 	for _, child := range roots {
 		f.setParent(child, cpgName)
 	}
 	f.vcpgMap[cpgName] = newVCPG(cpgName, f.wl.Namespace, groupTopology, int32(len(roots)))
-	return []string{cpgName}, nil
+	return []schedulingGroupName{cpgName}, nil
+}
+
+func (f *virtualPodGroupFactory) buildPodSetRoots(podSets []*kueue.PodSet) ([]schedulingGroupName, error) {
+	var roots []schedulingGroupName
+	for _, ps := range podSets {
+		psRoots, err := f.buildTreesForPodSet(ps)
+		if err != nil {
+			return nil, err
+		}
+		roots = append(roots, psRoots...)
+	}
+	return roots, nil
+}
+
+// buildSharedLeafPodGroup creates one leaf PodGroup holding the pods of all podSets, constrained to
+// topology. The pods of each PodSet are indexed after the pods of the PodSets before it.
+func (f *virtualPodGroupFactory) buildSharedLeafPodGroup(psgName utiltas.PodSetGroupKey, podSets []*kueue.PodSet, topology string) schedulingGroupName {
+	pgName := virtualGroupName("pg", f.wl.Name, "g."+strings.ReplaceAll(string(psgName), "/", "."))
+	var count int32
+	for _, ps := range podSets {
+		f.podToLeafPG[ps.Name] = podSetLeafMapping{
+			leafPGs:     []schedulingGroupName{pgName},
+			indexOffset: count,
+		}
+		count += ps.Count
+	}
+	f.vpgMap[pgName] = newVPG(pgName, f.wl.Namespace, topology, count)
+	return pgName
 }
 
 // buildTreesForPodSet creates the PodGroups for one PodSet (either sliced or a single leaf)
-func (f *virtualPodGroupFactory) buildTreesForPodSet(ps *kueue.PodSet) ([]string, error) {
-	podSetName := string(ps.Name)
+func (f *virtualPodGroupFactory) buildTreesForPodSet(ps *kueue.PodSet) ([]schedulingGroupName, error) {
 	sliceConstraints := utiltas.PodSetSliceRequiredTopologyConstraints(ps.TopologyRequest)
 
 	if len(sliceConstraints) > 0 {
@@ -320,16 +378,16 @@ func (f *virtualPodGroupFactory) buildTreesForPodSet(ps *kueue.PodSet) ([]string
 	if ps.TopologyRequest != nil && ps.TopologyRequest.Required != nil {
 		topology = *ps.TopologyRequest.Required
 	}
-	pgName := virtualGroupName("pg", f.wl.Name, "p."+podSetName)
-	f.podToLeafPG[podSetName] = podSetLeafMapping{
-		leafPGs: []string{pgName},
+	pgName := virtualGroupName("pg", f.wl.Name, "p."+string(ps.Name))
+	f.podToLeafPG[ps.Name] = podSetLeafMapping{
+		leafPGs: []schedulingGroupName{pgName},
 	}
 	f.vpgMap[pgName] = newVPG(pgName, f.wl.Namespace, topology, ps.Count)
-	return []string{pgName}, nil
+	return []schedulingGroupName{pgName}, nil
 }
 
 // buildSlicedTrees builds the hierarchy for sliced topology, from leaf PodGroups up to parent CompositePodGroups
-func (f *virtualPodGroupFactory) buildSlicedTrees(ps *kueue.PodSet, sliceConstraints []kueue.PodsetSliceRequiredTopologyConstraint) ([]string, error) {
+func (f *virtualPodGroupFactory) buildSlicedTrees(ps *kueue.PodSet, sliceConstraints []kueue.PodsetSliceRequiredTopologyConstraint) ([]schedulingGroupName, error) {
 	// Slice sizes must be positive and each child size must evenly divide parent size
 	for i, constraint := range sliceConstraints {
 		if constraint.Size <= 0 {
@@ -342,7 +400,7 @@ func (f *virtualPodGroupFactory) buildSlicedTrees(ps *kueue.PodSet, sliceConstra
 	}
 
 	podSetName := string(ps.Name)
-	var currentLevelNames []string
+	var currentLevelNames []schedulingGroupName
 	for lvl, constraint := range slices.Backward(sliceConstraints) {
 		sliceSize := constraint.Size
 		numSlices := (ps.Count + sliceSize - 1) / sliceSize
@@ -356,13 +414,13 @@ func (f *virtualPodGroupFactory) buildSlicedTrees(ps *kueue.PodSet, sliceConstra
 				f.vpgMap[pgName] = newVPG(pgName, f.wl.Namespace, constraint.Topology, end-start)
 				currentLevelNames = append(currentLevelNames, pgName)
 			}
-			f.podToLeafPG[podSetName] = podSetLeafMapping{
+			f.podToLeafPG[ps.Name] = podSetLeafMapping{
 				sliceSize: sliceSize,
 				leafPGs:   currentLevelNames,
 			}
 		} else {
 			// Higher level: CompositePodGroups grouping the children from the level below
-			var nextLevelNames []string
+			var nextLevelNames []schedulingGroupName
 			childSize := sliceConstraints[lvl+1].Size
 			childrenPerParent := sliceSize / childSize
 
@@ -384,7 +442,7 @@ func (f *virtualPodGroupFactory) buildSlicedTrees(ps *kueue.PodSet, sliceConstra
 }
 
 // buildRootCPG creates a root CompositePodGroup if there is more than one top-level group
-func (f *virtualPodGroupFactory) buildRootCPG(topLevelGroupNames []string) {
+func (f *virtualPodGroupFactory) buildRootCPG(topLevelGroupNames []schedulingGroupName) {
 	if len(topLevelGroupNames) > 1 {
 		rootCPGName := virtualGroupName("cpg", f.wl.Name, "r.root")
 		for _, child := range topLevelGroupNames {
@@ -395,13 +453,13 @@ func (f *virtualPodGroupFactory) buildRootCPG(topLevelGroupNames []string) {
 }
 
 // setParent sets the parent CompositePodGroup name on a child group and updates parent height
-func (f *virtualPodGroupFactory) setParent(child, parent string) {
+func (f *virtualPodGroupFactory) setParent(child, parent schedulingGroupName) {
 	if pg, ok := f.vpgMap[child]; ok {
-		pg.Spec.ParentCompositePodGroupName = new(parent)
+		pg.Spec.ParentCompositePodGroupName = new(string(parent))
 		f.cpgHeights[parent] = max(f.cpgHeights[parent], 2)
 	}
 	if cpg, ok := f.vcpgMap[child]; ok {
-		cpg.Spec.ParentCompositePodGroupName = new(parent)
+		cpg.Spec.ParentCompositePodGroupName = new(string(parent))
 		f.cpgHeights[parent] = max(f.cpgHeights[parent], f.cpgHeights[child]+1)
 	}
 }

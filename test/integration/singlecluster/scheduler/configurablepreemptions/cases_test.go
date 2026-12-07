@@ -25,7 +25,6 @@ import (
 	"k8s.io/apimachinery/pkg/api/meta"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	"k8s.io/utils/clock"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	kueuealpha "sigs.k8s.io/kueue/apis/kueue/v1alpha1"
@@ -62,7 +61,7 @@ var _ = ginkgo.Describe("ConfigurablePreemptions", ginkgo.Label("feature:configu
 	}
 
 	ginkgo.BeforeEach(func() {
-		fwk.StartManagerForSpec(ctx, cfg, managerAndSchedulerSetup(clock.RealClock{}))
+		fwk.StartManagerForSpec(ctx, cfg, managerAndSchedulerSetup())
 		ns = behavioral.CreateNamespaceFromPrefixWithLog(ctx, k8sClient, "configurablepreemptions-")
 	})
 
@@ -358,9 +357,9 @@ var _ = ginkgo.Describe("ConfigurablePreemptions", ginkgo.Label("feature:configu
 			}
 			wlC := newPreemptor()
 			behavioral.MustCreate(ctx, k8sClient, wlC)
-			gomega.Eventually(func() int {
-				return len(fwk.ObservedLogs.FilterMessage("Failed to get candidates for preemption").All())
-			}, behavioral.Timeout, behavioral.Interval).Should(gomega.BeNumerically(">", 0))
+			gomega.Eventually(func(g gomega.Gomega) {
+				g.Expect(fwk.ObservedLogs.FilterMessage("Failed to get candidates for preemption").All()).NotTo(gomega.BeEmpty())
+			}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
 			behavioral.ExpectWorkloadsToBePending(ctx, k8sClient, wlC)
 			gomega.Consistently(func(g gomega.Gomega) {
 				for _, wl := range []*kueue.Workload{wlA, wlB} {

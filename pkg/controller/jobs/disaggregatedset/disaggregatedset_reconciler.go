@@ -260,13 +260,13 @@ func (r *Reconciler) createWorkload(ctx context.Context, ds *disaggregatedsetv1.
 	if err := jobframework.PrepareWorkloadPriority(ctx, r.client, r.record, ds, wl, nil); err != nil {
 		return fmt.Errorf("preparing the priority of Workload %s of slice %d: %w", wlRef, slice, err)
 	}
-	if err := r.client.Create(ctx, wl); err != nil {
+	created, err := workload.Create(ctx, r.client, r.record, ds, gvk.Kind, wl, jobframework.RecordLocalQueueMetrics(r.queues, wl), r.customLabels, r.roleTracker)
+	if err != nil {
 		return fmt.Errorf("creating Workload %s of slice %d: %w", wlRef, slice, err)
 	}
-	log.V(3).Info("Created DisaggregatedSet Workload")
-	r.record.Eventf(ds, nil, corev1.EventTypeNormal, jobframework.ReasonCreatedWorkload, "CreatedWorkload",
-		"Created Workload: %v", workload.Key(wl))
-	jobframework.RecordWorkloadCreationLatency(ctx, ds, gvk.Kind, wl, r.queues, r.customLabels, r.roleTracker)
+	if created {
+		log.V(3).Info("Created DisaggregatedSet Workload")
+	}
 	return nil
 }
 

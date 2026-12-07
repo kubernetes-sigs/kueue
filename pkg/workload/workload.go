@@ -64,6 +64,7 @@ import (
 	utilslices "sigs.k8s.io/kueue/pkg/util/slices"
 	"sigs.k8s.io/kueue/pkg/util/tas"
 	"sigs.k8s.io/kueue/pkg/util/wait"
+	"sigs.k8s.io/kueue/pkg/workload/concurrentadmission"
 	workloadpatching "sigs.k8s.io/kueue/pkg/workload/patching"
 )
 
@@ -603,11 +604,11 @@ func (i *Info) ComputeLocalQueueFSUsage(
 	lqKey := queue.KeyFromWorkload(i.Obj)
 
 	// One Get, so the (consumed, penalty) pair is consistent.
-	consumed := corev1.ResourceList{}
-	penalty := corev1.ResourceList{}
+	consumed := queueafs.Usage{}
+	penalty := queueafs.Usage{}
 	if afsUsageLedger != nil {
 		if entry, found := afsUsageLedger.Get(lqKey); found {
-			consumed = entry.Resources
+			consumed = entry.Usage
 			penalty = entry.PendingPenalty()
 		}
 	}
@@ -668,14 +669,14 @@ func (i *Info) TASUsage() TASUsage {
 	return result
 }
 
-func (i *Info) SumTotalRequests(formatter *resources.ResourceFormatter) corev1.ResourceList {
+func (i *Info) SumTotalRequests() queueafs.Usage {
 	reqs := resources.NewRequests()
 	for _, psReqs := range i.TotalRequests {
 		if psReqs.Requests != nil {
 			reqs.Add(psReqs.Requests)
 		}
 	}
-	return reqs.ToResourceList(formatter)
+	return queueafs.UsageFromRequests(reqs)
 }
 
 func applyResourceTransformations(input, multiplierInput corev1.ResourceList, transforms map[corev1.ResourceName]*config.ResourceTransformation) (retained, generated corev1.ResourceList) {
@@ -744,6 +745,33 @@ func CanBePartiallyAdmitted(wl *kueue.Workload) bool {
 
 func Key(w *kueue.Workload) Reference {
 	return NewReference(w.Namespace, w.Name)
+}
+
+// Aliases returns other Workload references that Pods of w may use in their
+// Workload annotations (all in the namespace of w):
+//   - the slice name of w, when w is a slice of an elastic Job;
+//   - the name of the parent Workload, when w is a ConcurrentAdmission variant.
+//
+// The result does not include Key(w), and has no duplicates.
+func Aliases(w *kueue.Workload) []Reference {
+	if w == nil {
+		return nil
+	}
+	key := Key(w)
+	var aliases []Reference
+	for _, name := range []string{
+		w.Annotations[kueue.WorkloadSliceNameAnnotation],
+		concurrentadmission.GetParentWorkloadName(w),
+	} {
+		if name == "" {
+			continue
+		}
+		alias := NewReference(w.Namespace, name)
+		if alias != key && !slices.Contains(aliases, alias) {
+			aliases = append(aliases, alias)
+		}
+	}
+	return aliases
 }
 
 // ReclaimableCounts returns the reported reclaimable count for each PodSet.
@@ -952,28 +980,6 @@ func UnsetQuotaReservationWithCondition(wl *kueue.Workload, reason, message stri
 	return changed
 }
 
-// IsRequeuedOnEviction reports whether a Workload evicted for the given reason
-// can be requeued immediately. Other eviction reasons wait for a backoff or for
-// the underlying condition (such as queue stop or deactivation) to clear.
-func IsRequeuedOnEviction(evictionReason string) bool {
-	return evictionReason == kueue.WorkloadEvictedByPreemption || evictionReason == kueue.WorkloadEvictedDueToNodeFailures
-}
-
-// ReleaseQuotaAfterEviction completes eviction by recording the WorkloadRequeued
-// condition from evCond and unsetting the quota reservation.
-// Returns whether any change was done.
-func ReleaseQuotaAfterEviction(wl *kueue.Workload, evCond *metav1.Condition, requeued bool, now time.Time) bool {
-	updated := SetRequeuedCondition(wl, evCond.Reason, evCond.Message, requeued)
-	reason := UnadmittedWorkloadReasonWithFallback(
-		kueue.WorkloadQuotaReservedReasonPendingEvaluation,
-		kueue.WorkloadPending, //nolint:staticcheck // SA1019: fallback
-	)
-	if UnsetQuotaReservationWithCondition(wl, reason, evCond.Message, now) {
-		updated = true
-	}
-	return updated
-}
-
 // UpdateRequeueState calculate requeueAt time and update requeuingCount
 func UpdateRequeueState(wl *kueue.Workload, backoffBaseSeconds int32, backoffMaxSeconds int32, clock clock.Clock) {
 	if wl.Status.RequeueState == nil {
@@ -1030,20 +1036,6 @@ func SetRequeuedCondition(wl *kueue.Workload, reason, message string, status boo
 		condition.Status = metav1.ConditionFalse
 	}
 	return apimeta.SetStatusCondition(&wl.Status.Conditions, condition)
-}
-
-// TotalExecutionTime returns the cumulative admitted duration across evict/readmit cycles, or nil if not applicable.
-func TotalExecutionTime(wl *kueue.Workload) *time.Duration {
-	admittedCond := apimeta.FindStatusCondition(wl.Status.Conditions, kueue.WorkloadAdmitted)
-	if admittedCond == nil || admittedCond.Status != metav1.ConditionTrue {
-		return nil
-	}
-	finishedCond := apimeta.FindStatusCondition(wl.Status.Conditions, kueue.WorkloadFinished)
-	if finishedCond == nil || finishedCond.Status != metav1.ConditionTrue {
-		return nil
-	}
-	accumulatedPast := time.Duration(ptr.Deref(wl.Status.AccumulatedPastExecutionTimeSeconds, 0)) * time.Second
-	return new(accumulatedPast + finishedCond.LastTransitionTime.Sub(admittedCond.LastTransitionTime.Time))
 }
 
 func QueuedWaitTime(wl *kueue.Workload, clock clock.Clock) time.Duration {
@@ -1150,17 +1142,6 @@ func HasTopologyAssignmentsPending(w *kueue.Workload) bool {
 		}
 	}
 	return false
-}
-
-func SetPreemptedCondition(w *kueue.Workload, now time.Time, reason string, message string) bool {
-	condition := metav1.Condition{
-		Type:               kueue.WorkloadPreempted,
-		Status:             metav1.ConditionTrue,
-		LastTransitionTime: metav1.NewTime(now),
-		Reason:             reason,
-		Message:            api.TruncateConditionMessage(message),
-	}
-	return apimeta.SetStatusCondition(&w.Status.Conditions, condition)
 }
 
 func SetDeactivationTarget(w *kueue.Workload, reason string, message string) bool {
@@ -1351,33 +1332,6 @@ func (o Ordering) GetQueueOrderTimestamp(w *kueue.Workload) *metav1.Time {
 // HasQuotaReservation checks if workload is admitted based on conditions
 func HasQuotaReservation(w *kueue.Workload) bool {
 	return apimeta.IsStatusConditionTrue(w.Status.Conditions, kueue.WorkloadQuotaReserved)
-}
-
-// EvictionPendingLatency returns cluster queue, eviction reason, and latency from the WorkloadEvicted
-// condition's last transition until now when oldWl→newWl is the quota-release eviction→pending
-// transition that should record workload_eviction_latency_seconds. Otherwise ok is false and other
-// return values are zero.
-func EvictionPendingLatency(oldWl, newWl *kueue.Workload, now time.Time) (kueue.ClusterQueueReference, string, time.Duration, bool) {
-	if oldWl == nil || newWl == nil {
-		return "", "", 0, false
-	}
-	prevStatus := Status(oldWl)
-	newStatus := Status(newWl)
-	if !FromQuotaReservedOrAdmittedToPending(prevStatus, newStatus) {
-		return "", "", 0, false
-	}
-	c := apimeta.FindStatusCondition(newWl.Status.Conditions, kueue.WorkloadEvicted)
-	if c == nil || c.Status != metav1.ConditionTrue {
-		return "", "", 0, false
-	}
-	if oldWl.Status.Admission == nil {
-		return "", "", 0, false
-	}
-	cq := oldWl.Status.Admission.ClusterQueue
-	if cq == "" {
-		return "", "", 0, false
-	}
-	return cq, c.Reason, now.Sub(c.LastTransitionTime.Time), true
 }
 
 // UpdateReclaimablePods updates the ReclaimablePods list for the workload with SSA.

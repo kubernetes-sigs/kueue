@@ -189,7 +189,7 @@ var _ = ginkgo.Describe("Metrics", ginkgo.Ordered, func() {
 			ginkgo.By("Verifying admission metric is available via PromQL")
 			gomega.Eventually(func(g gomega.Gomega) {
 				result, _, _, err := prometheusClient.Query(ctx,
-					fmt.Sprintf(`kueue_admitted_workloads_total{cluster_queue="%s"}`, clusterQueue.Name),
+					fmt.Sprintf("kueue_admitted_workloads_total{cluster_queue=%q}", clusterQueue.Name),
 					time.Now())
 				g.Expect(err).NotTo(gomega.HaveOccurred())
 				vector, ok := result.(model.Vector)
@@ -257,7 +257,7 @@ func getKueueMetricsSecure(curlPodName, curlContainerName string) ([]byte, error
 			"/bin/sh",
 			"-c",
 			fmt.Sprintf(
-				"curl -s --fail --connect-timeout 5 --max-time 15 --cacert %s/ca.crt -H \"Authorization: Bearer $(cat /var/run/secrets/kubernetes.io/serviceaccount/token)\" https://%s.%s.svc.cluster.local:8443/metrics",
+				`curl -s --fail --connect-timeout 5 --max-time 15 --cacert %s/ca.crt -H "Authorization: Bearer $(cat /var/run/secrets/kubernetes.io/serviceaccount/token)" https://%s.%s.svc.cluster.local:8443/metrics`,
 				certMountPath,
 				metricsServiceName,
 				kueueNS,

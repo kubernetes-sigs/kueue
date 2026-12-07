@@ -3074,12 +3074,13 @@ func (s *TASFlavorSnapshot) buildPodRequirements(info podset.PodSetInfo, podSet 
 	// The template must carry the same constraints as the field form rather than the
 	// bare PodSet template: the flavor's tolerations and the nodeSelector and
 	// tolerations set by admission checks.
-	podRequirements.PodTemplate = podSet.Template.DeepCopy()
-	podRequirements.PodTemplate.Spec.Tolerations = podRequirements.Tolerations
-	podRequirements.PodTemplate.Spec.NodeSelector = info.NodeSelector
+	podTemplate := podSet.Template
+	podTemplate.Spec.Tolerations = podRequirements.Tolerations
+	podTemplate.Spec.NodeSelector = info.NodeSelector
 	// A PodSet template carries no namespace, and the simulator resolves the
 	// Workload's namespaced ResourceClaims through it.
-	podRequirements.PodTemplate.Namespace = namespace
+	podTemplate.Namespace = namespace
+	podRequirements.PodTemplate = &podTemplate
 	return podRequirements, nil
 }
 

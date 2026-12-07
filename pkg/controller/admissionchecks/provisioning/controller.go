@@ -38,6 +38,7 @@ import (
 	"k8s.io/client-go/tools/events"
 	"k8s.io/client-go/util/workqueue"
 	"k8s.io/klog/v2"
+	podutil "k8s.io/kubernetes/pkg/api/v1/pod"
 	"k8s.io/utils/clock"
 	"k8s.io/utils/ptr"
 	ctrl "sigs.k8s.io/controller-runtime"
@@ -565,6 +566,7 @@ func (c *Controller) buildPodTemplate(ctx context.Context, wl *kueue.Workload, n
 	newPt.Template.Spec.EphemeralContainers = nil
 	sanitizeProvisioningRequestPodTemplate(&newPt.Template, wl)
 	addPlaceholderVolumes(&newPt.Template.Spec, findDanglingVolumeMounts(&newPt.Template.Spec))
+	dropUnbackedVolumeDevices(&newPt.Template.Spec)
 	fillEmptyContainerImages(&newPt.Template.Spec)
 
 	// set the controller reference to workload so that the template is not left orphaned
@@ -610,11 +612,32 @@ func findDanglingVolumeMounts(spec *corev1.PodSpec) []string {
 // LeaderWorkerSet (volumeClaimTemplates) and JobSet (volumeClaimPolicies) add those volumes only to the
 // Pods they create, so the API server rejects a PodTemplate whose volumeMounts have no matching volume.
 // The placeholder is optimistic: it does not model the real volume's storage or topology constraints.
-// shortcut: volumeDevices (block-mode claims) are not handled; emptyDir cannot back a device, so they
-// need a PVC/ephemeral placeholder if required.
+// volumeDevices (block-mode claims) are handled by dropUnbackedVolumeDevices instead.
 func addPlaceholderVolumes(spec *corev1.PodSpec, names []string) {
 	for _, name := range names {
 		spec.Volumes = append(spec.Volumes, corev1.Volume{Name: name, EmptyDir: &corev1.EmptyDirVolumeSource{}})
+	}
+}
+
+// dropUnbackedVolumeDevices removes volumeDevices whose volume is not a PersistentVolumeClaim
+// or Ephemeral volume, because the API server rejects them. StatefulSet and LeaderWorkerSet add
+// block-mode volumeClaimTemplate volumes only to the Pods they create, and a placeholder claim
+// would fail VolumeBinding in the cluster-autoscaler simulation.
+// Like addPlaceholderVolumes, this is optimistic: it ignores the storage and topology
+// constraints of the dropped devices.
+func dropUnbackedVolumeDevices(spec *corev1.PodSpec) {
+	blockVolumes := sets.New[string]()
+	for _, v := range spec.Volumes {
+		if v.PersistentVolumeClaim != nil || v.Ephemeral != nil {
+			blockVolumes.Insert(v.Name)
+		}
+	}
+	for _, containers := range [][]corev1.Container{spec.InitContainers, spec.Containers} {
+		for i := range containers {
+			containers[i].VolumeDevices = slices.Pick(containers[i].VolumeDevices, func(d *corev1.VolumeDevice) bool {
+				return blockVolumes.Has(d.Name)
+			})
+		}
 	}
 }
 
@@ -1387,10 +1410,20 @@ func arePodTemplatesSimilar(template1, template2 *corev1.PodTemplateSpec) bool {
 	return areContainersEqual(template1.Spec.Containers, template2.Spec.Containers) &&
 		areContainersEqual(template1.Spec.InitContainers, template2.Spec.InitContainers) &&
 		equality.Semantic.DeepEqual(template1.Spec.Resources, template2.Spec.Resources) &&
+		equality.Semantic.DeepEqual(template1.Spec.Overhead, template2.Spec.Overhead) &&
 		equality.Semantic.DeepEqual(template1.Spec.NodeSelector, template2.Spec.NodeSelector) &&
 		equality.Semantic.DeepEqual(template1.Spec.Tolerations, template2.Spec.Tolerations) &&
 		equality.Semantic.DeepEqual(template1.Spec.Affinity, template2.Spec.Affinity) &&
-		equality.Semantic.DeepEqual(template1.Spec.ResourceClaims, template2.Spec.ResourceClaims)
+		equality.Semantic.DeepEqual(template1.Spec.ResourceClaims, template2.Spec.ResourceClaims) &&
+		haveSidecarsAtSamePositions(template1.Spec.InitContainers, template2.Spec.InitContainers)
+}
+
+// haveSidecarsAtSamePositions is needed because a sidecar's requests add to those
+// of the init containers after it and of the app containers.
+func haveSidecarsAtSamePositions(initContainers1, initContainers2 []corev1.Container) bool {
+	return arrayslices.EqualFunc(initContainers1, initContainers2, func(c1, c2 corev1.Container) bool {
+		return podutil.IsRestartableInitContainer(&c1) == podutil.IsRestartableInitContainer(&c2)
+	})
 }
 
 // areContainersEqual reports whether the containers at each position have the same requests,

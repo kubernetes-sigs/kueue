@@ -17,17 +17,13 @@ limitations under the License.
 package configurablepreemptions
 
 import (
-	"fmt"
 	"slices"
-	"time"
 
 	"github.com/onsi/ginkgo/v2"
 	"github.com/onsi/gomega"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	"k8s.io/utils/clock"
-	testingclock "k8s.io/utils/clock/testing"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	kueuealpha "sigs.k8s.io/kueue/apis/kueue/v1alpha1"
@@ -42,15 +38,14 @@ import (
 
 var _ = ginkgo.Describe("PreemptionLimits", ginkgo.Label("feature:configurablepreemptions"), func() {
 	const (
-		limitWindowSeconds     = 60
-		longLimitWindowSeconds = 300
-		nextWindowOffset       = (limitWindowSeconds + 1) * time.Second
+		shortLimitWindowSeconds = 5
+		limitWindowSeconds      = 60
+		longLimitWindowSeconds  = 300
 	)
 
 	var (
-		ns        *corev1.Namespace
-		flavor    *kueue.ResourceFlavor
-		fakeClock *testingclock.FakeClock
+		ns     *corev1.Namespace
+		flavor *kueue.ResourceFlavor
 	)
 
 	createWorkload := func(name, queue string, priority int32, cpu string) *kueue.Workload {
@@ -74,7 +69,7 @@ var _ = ginkgo.Describe("PreemptionLimits", ginkgo.Label("feature:configurablepr
 
 		ginkgo.BeforeEach(func() {
 			features.SetFeatureGateDuringTest(ginkgo.GinkgoTB(), features.ConfigurablePreemptionLimits, false)
-			fwk.StartManagerForSpec(ctx, cfg, managerAndSchedulerSetup(clock.RealClock{}))
+			fwk.StartManagerForSpec(ctx, cfg, managerAndSchedulerSetup())
 
 			ns = behavioral.CreateNamespaceFromPrefixWithLog(ctx, k8sClient, "preemptionlimits-disabled-")
 			flavor = utiltestingapi.MakeResourceFlavor("rf-preemptionlimits-disabled").Obj()
@@ -135,8 +130,7 @@ var _ = ginkgo.Describe("PreemptionLimits", ginkgo.Label("feature:configurablepr
 	ginkgo.Context("when ConfigurablePreemptionLimits feature gate is enabled", func() {
 		ginkgo.BeforeEach(func() {
 			features.SetFeatureGateDuringTest(ginkgo.GinkgoTB(), features.ConfigurablePreemptionLimits, true)
-			fakeClock = testingclock.NewFakeClock(time.Now().Truncate(time.Second))
-			fwk.StartManagerForSpec(ctx, cfg, managerAndSchedulerSetup(fakeClock))
+			fwk.StartManagerForSpec(ctx, cfg, managerAndSchedulerSetup())
 
 			ns = behavioral.CreateNamespaceFromPrefixWithLog(ctx, k8sClient, "preemptionlimits-")
 			flavor = utiltestingapi.MakeResourceFlavor("rf-preemptionlimits").Obj()
@@ -236,6 +230,34 @@ var _ = ginkgo.Describe("PreemptionLimits", ginkgo.Label("feature:configurablepr
 					behavioral.ExpectPreemptionLimitCounts(ctx, k8sClient, limit, []kueuealpha.PreemptionLimitTopAggregatedCount{
 						{Key: string(policy.GlobalAggregationKey), Value: 2},
 					})
+				})
+			})
+
+			ginkgo.It("should requeue a blocked workload when a PreemptionConfig label change makes the limit stop applying", func() {
+				var lowWl1, lowWl2, highWl1 *kueue.Workload
+
+				ginkgo.By("Admitting two low-priority workloads that saturate the ClusterQueue", func() {
+					lowWl1 = createWorkload("low-1", lq.Name, 10, "1")
+					lowWl2 = createWorkload("low-2", lq.Name, 20, "1")
+					behavioral.ExpectWorkloadsToBeAdmitted(ctx, k8sClient, lowWl1, lowWl2)
+				})
+
+				ginkgo.By("Blocking preemption while the PreemptionConfig matches the limit's configSelector", func() {
+					highWl1 = createWorkload("high-1", lq.Name, 100, "1")
+					behavioral.ExpectWorkloadsToBePending(ctx, k8sClient, highWl1)
+					behavioral.ExpectWorkloadsNotEvictedConsistently(ctx, k8sClient, lowWl1, lowWl2)
+				})
+
+				ginkgo.By("Removing the matching label without changing the spec so highWl1 is automatically requeued", func() {
+					gomega.Eventually(func(g gomega.Gomega) {
+						g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(config), config)).To(gomega.Succeed())
+						delete(config.Labels, "rollout")
+						g.Expect(k8sClient.Update(ctx, config)).To(gomega.Succeed())
+					}, behavioral.Timeout, behavioral.ShortInterval).Should(gomega.Succeed())
+
+					behavioral.FinishEvictionForWorkloads(ctx, k8sClient, lowWl1)
+					behavioral.ExpectWorkloadsToBeAdmitted(ctx, k8sClient, highWl1)
+					behavioral.ExpectWorkloadsToBePending(ctx, k8sClient, lowWl1)
 				})
 			})
 		})
@@ -368,7 +390,7 @@ var _ = ginkgo.Describe("PreemptionLimits", ginkgo.Label("feature:configurablepr
 
 				limit = kueuetestalpha1.MakePreemptionLimit("global-rate-limit", kueuealpha.GlobalLimitAggregation).
 					Limit(2).
-					WindowSeconds(limitWindowSeconds).
+					WindowSeconds(shortLimitWindowSeconds).
 					Obj()
 				behavioral.CreatePreemptionLimitAndWaitForSync(ctx, k8sClient, limit)
 			})
@@ -393,15 +415,11 @@ var _ = ginkgo.Describe("PreemptionLimits", ginkgo.Label("feature:configurablepr
 				var highBeta2 *kueue.Workload
 				ginkgo.By("Allowing two preemptions across ClusterQueues and throttling the third within the window", func() {
 					highAlpha := createWorkload("high-alpha", lqAlpha.Name, 100, "1")
-					behavioral.FinishEvictionForWorkloads(ctx, k8sClient, lowAlpha)
-					behavioral.ExpectWorkloadsToBeAdmitted(ctx, k8sClient, highAlpha)
-
 					highBeta1 := createWorkload("high-beta-1", lqBeta.Name, 100, "1")
-					behavioral.FinishEvictionForWorkloads(ctx, k8sClient, lowBeta1)
-					behavioral.ExpectWorkloadsToBeAdmitted(ctx, k8sClient, highBeta1)
+					behavioral.FinishEvictionForWorkloads(ctx, k8sClient, lowAlpha, lowBeta1)
+					behavioral.ExpectWorkloadsToBeAdmitted(ctx, k8sClient, highAlpha, highBeta1)
 
 					highBeta2 = createWorkload("high-beta-2", lqBeta.Name, 100, "1")
-					behavioral.ExpectWorkloadsToBePending(ctx, k8sClient, highBeta2)
 					gomega.Eventually(func(g gomega.Gomega) {
 						var got kueue.Workload
 						g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(highBeta2), &got)).To(gomega.Succeed())
@@ -410,8 +428,8 @@ var _ = ginkgo.Describe("PreemptionLimits", ginkgo.Label("feature:configurablepr
 						g.Expect(cond.Status).To(gomega.Equal(metav1.ConditionFalse))
 						g.Expect(cond.Reason).To(gomega.Equal(kueue.WorkloadQuotaReservedReasonWaitingForQuota))
 						g.Expect(cond.Message).To(gomega.ContainSubstring(
-							fmt.Sprintf("; preemptions blocked by PreemptionLimit %s (aggregation %s) until %s",
-								limit.Name, limit.Spec.Aggregation, fakeClock.Now().Add(limitWindowSeconds*time.Second).UTC().Format(time.RFC3339)),
+							"; preemptions blocked by PreemptionLimit %s (aggregation %s) until ",
+							limit.Name, limit.Spec.Aggregation,
 						))
 					}, behavioral.Timeout, behavioral.ShortInterval).Should(gomega.Succeed())
 					behavioral.ExpectWorkloadsNotEvictedConsistently(ctx, k8sClient, lowBeta2)
@@ -421,8 +439,6 @@ var _ = ginkgo.Describe("PreemptionLimits", ginkgo.Label("feature:configurablepr
 				})
 
 				ginkgo.By("Automatically requeuing the blocked preemptor and allowing preemption after the sliding window expires", func() {
-					fakeClock.Step(nextWindowOffset)
-
 					behavioral.FinishEvictionForWorkloads(ctx, k8sClient, lowBeta2)
 					behavioral.ExpectWorkloadsToBeAdmitted(ctx, k8sClient, highBeta2)
 					behavioral.ExpectPreemptionLimitCounts(ctx, k8sClient, limit, []kueuealpha.PreemptionLimitTopAggregatedCount{
@@ -677,7 +693,7 @@ var _ = ginkgo.Describe("PreemptionLimits", ginkgo.Label("feature:configurablepr
 				shortGlobalLimit = kueuetestalpha1.MakePreemptionLimit("status-short-global-limit", kueuealpha.GlobalLimitAggregation).
 					ConfigSelector(prodConfigSelector).
 					Limit(5).
-					WindowSeconds(limitWindowSeconds).
+					WindowSeconds(shortLimitWindowSeconds).
 					Obj()
 				behavioral.CreatePreemptionLimitAndWaitForSync(ctx, k8sClient, preempteeCQLimit)
 				behavioral.CreatePreemptionLimitAndWaitForSync(ctx, k8sClient, shortGlobalLimit)
@@ -712,14 +728,13 @@ var _ = ginkgo.Describe("PreemptionLimits", ginkgo.Label("feature:configurablepr
 					behavioral.FinishEvictionForWorkloads(ctx, k8sClient, victimB1, victimB2, victimA1)
 					behavioral.ExpectWorkloadsToBeAdmitted(ctx, k8sClient, preemptor)
 
-					behavioral.ExpectPreemptionLimitCounts(ctx, k8sClient, preempteeCQLimit, wantCQCounts)
 					behavioral.ExpectPreemptionLimitCounts(ctx, k8sClient, shortGlobalLimit, []kueuealpha.PreemptionLimitTopAggregatedCount{
 						{Key: string(policy.GlobalAggregationKey), Value: 3},
 					})
+					behavioral.ExpectPreemptionLimitCounts(ctx, k8sClient, preempteeCQLimit, wantCQCounts)
 				})
 
 				ginkgo.By("Pruning expired counts from status once the short sliding window elapses", func() {
-					fakeClock.Step(nextWindowOffset)
 					behavioral.ExpectPreemptionLimitCounts(ctx, k8sClient, shortGlobalLimit, nil)
 					behavioral.ExpectPreemptionLimitCounts(ctx, k8sClient, preempteeCQLimit, wantCQCounts)
 				})
@@ -732,9 +747,9 @@ var _ = ginkgo.Describe("PreemptionLimits", ginkgo.Label("feature:configurablepr
 					probe := slices.Repeat([]policy.ConsumedLimits{
 						{policy.PreemptionLimitReference(preempteeCQLimit.Name): {AggregationKey: policy.PreemptionLimitAggregationKey(cqVictimB.Name)}},
 					}, 4)
-					gomega.Eventually(func() bool {
-						return preemptionLimitTracker.Snapshot(fakeClock.Now()).WithinLimits(probe)
-					}, behavioral.Timeout, behavioral.ShortInterval).Should(gomega.BeTrue())
+					gomega.Eventually(func(g gomega.Gomega) {
+						g.Expect(preemptionLimitTracker.Snapshot(behavioral.RealClock.Now()).WithinLimits(probe)).To(gomega.BeTrue())
+					}, behavioral.Timeout, behavioral.ShortInterval).Should(gomega.Succeed())
 					gomega.Consistently(func(g gomega.Gomega) {
 						var got kueuealpha.PreemptionLimit
 						g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(preempteeCQLimit), &got)).To(gomega.Succeed())

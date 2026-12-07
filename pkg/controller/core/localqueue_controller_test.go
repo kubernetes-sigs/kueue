@@ -62,18 +62,18 @@ func TestLocalQueueReconcile(t *testing.T) {
 	now := time.Now().Truncate(time.Second)
 	clock := testingclock.NewFakeClock(time.Now().Truncate(time.Second))
 	cases := map[string]struct {
-		clusterQueue             *kueue.ClusterQueue
-		clusterQueueNotCached    bool
-		deleteClusterQueue       bool
-		localQueue               *kueue.LocalQueue
-		wantLocalQueue           *kueue.LocalQueue
-		wantError                error
-		afsConfig                *config.AdmissionFairSharing
-		runningWls               []kueue.Workload
-		wantRequeueAfter         *time.Duration
-		initialConsumedResources queueafs.UsageLedgerEntry
-		pendingEntryPenalty      corev1.ResourceList
-		wantConsumedResources    *queueafs.UsageLedgerEntry
+		clusterQueue          *kueue.ClusterQueue
+		clusterQueueNotCached bool
+		deleteClusterQueue    bool
+		localQueue            *kueue.LocalQueue
+		wantLocalQueue        *kueue.LocalQueue
+		wantError             error
+		afsConfig             *config.AdmissionFairSharing
+		runningWls            []kueue.Workload
+		wantRequeueAfter      *time.Duration
+		initialLedgerEntry    queueafs.UsageLedgerEntry
+		pendingEntryPenalty   corev1.ResourceList
+		wantLedgerEntry       *queueafs.UsageLedgerEntry
 	}{
 		"local queue with Hold StopPolicy": {
 			clusterQueue: utiltestingapi.MakeClusterQueue("test-cluster-queue").
@@ -158,10 +158,10 @@ func TestLocalQueueReconcile(t *testing.T) {
 					Weight: new(resource.MustParse("1")),
 				}).
 				Obj(),
-			initialConsumedResources: queueafs.UsageLedgerEntry{
-				Resources: corev1.ResourceList{
+			initialLedgerEntry: queueafs.UsageLedgerEntry{
+				Usage: queueafs.UsageFromResourceList(corev1.ResourceList{
 					corev1.ResourceCPU: resource.MustParse("8"),
-				},
+				}),
 				LastUpdate:      clock.Now().Add(-5 * time.Minute),
 				StatusAccounted: true,
 			},
@@ -197,10 +197,10 @@ func TestLocalQueueReconcile(t *testing.T) {
 						},
 					}).
 				Obj(),
-			wantConsumedResources: &queueafs.UsageLedgerEntry{
-				Resources: corev1.ResourceList{
+			wantLedgerEntry: &queueafs.UsageLedgerEntry{
+				Usage: queueafs.UsageFromResourceList(corev1.ResourceList{
 					corev1.ResourceCPU: resource.MustParse("6"),
-				},
+				}),
 				LastUpdate:      clock.Now(),
 				StatusAccounted: true,
 			},
@@ -303,10 +303,10 @@ func TestLocalQueueReconcile(t *testing.T) {
 					Weight: new(resource.MustParse("1")),
 				}).
 				Obj(),
-			initialConsumedResources: queueafs.UsageLedgerEntry{
-				Resources: corev1.ResourceList{
+			initialLedgerEntry: queueafs.UsageLedgerEntry{
+				Usage: queueafs.UsageFromResourceList(corev1.ResourceList{
 					corev1.ResourceCPU: resource.MustParse("8"),
-				},
+				}),
 				LastUpdate:      now.Add(-5 * time.Minute),
 				StatusAccounted: true,
 			},
@@ -330,62 +330,148 @@ func TestLocalQueueReconcile(t *testing.T) {
 				UsageSamplingInterval: metav1.Duration{Duration: 5 * time.Minute},
 			},
 		},
-		"clamps a future LastUpdate stamped by a concurrent settlement": {
-			clusterQueue: utiltestingapi.MakeClusterQueue("cq").
-				Active(metav1.ConditionTrue).
+		"local queue keeps the sampling interval for a pending penalty while its cluster queue is held": {
+			clusterQueue: utiltestingapi.MakeClusterQueue("cq-hold-penalty").
+				StopPolicy(kueue.Hold).
+				Active(metav1.ConditionFalse).
 				Obj(),
-			localQueue: utiltestingapi.MakeLocalQueue("test-queue", "default").
-				ClusterQueue("cq").
-				Active(metav1.ConditionTrue).
+			localQueue: utiltestingapi.MakeLocalQueue("lq-hold-penalty", "default").
+				ClusterQueue("cq-hold-penalty").
+				Generation(1).
 				FairSharing(&kueue.FairSharing{
 					Weight: new(resource.MustParse("1")),
 				}).
 				Obj(),
-			initialConsumedResources: queueafs.UsageLedgerEntry{
-				Resources: corev1.ResourceList{
+			initialLedgerEntry: queueafs.UsageLedgerEntry{
+				Usage: queueafs.UsageFromResourceList(corev1.ResourceList{
 					corev1.ResourceCPU: resource.MustParse("8"),
-				},
-				// A concurrent settlement stamped a LastUpdate later than now.
-				LastUpdate:      now.Add(5 * time.Minute),
+				}),
+				LastUpdate:      clock.Now().Add(-time.Minute),
 				StatusAccounted: true,
 			},
-			// A pending penalty lets the tick run despite the not-yet-stale
-			// (future) LastUpdate, exercising the clamp instead of an early requeue.
 			pendingEntryPenalty: corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("1")},
-			wantLocalQueue: utiltestingapi.MakeLocalQueue("test-queue", "default").
-				ClusterQueue("cq").
-				Active(metav1.ConditionTrue).
+			wantLocalQueue: utiltestingapi.MakeLocalQueue("lq-hold-penalty", "default").
+				ClusterQueue("cq-hold-penalty").
+				Generation(1).
+				Condition(
+					kueue.LocalQueueActive,
+					metav1.ConditionFalse,
+					clusterQueueIsInactiveReason,
+					clusterQueueIsInactiveMsg,
+					1,
+				).
 				FairSharing(&kueue.FairSharing{
 					Weight: new(resource.MustParse("1")),
 				}).
-				FairSharingStatus(
-					&kueue.LocalQueueFairSharingStatus{
-						AdmissionFairSharingStatus: &kueue.LocalQueueAdmissionFairSharingStatus{
-							ConsumedResources: map[corev1.ResourceName]resource.Quantity{
-								// elapsed clamps to 0, so the persisted status keeps
-								// the usage verbatim instead of inflating it via the
-								// negative-elapsed path.
-								corev1.ResourceCPU: resource.MustParse("8"),
-							},
-						},
-					}).
 				Obj(),
-			wantConsumedResources: &queueafs.UsageLedgerEntry{
-				Resources: corev1.ResourceList{
+			// No sample is taken, so the ledger entry stays as it was.
+			wantLedgerEntry: &queueafs.UsageLedgerEntry{
+				Usage: queueafs.UsageFromResourceList(corev1.ResourceList{
 					corev1.ResourceCPU: resource.MustParse("8"),
-				},
-				// Monotonic: the stored timestamp keeps the later value.
-				LastUpdate:      now.Add(5 * time.Minute),
+				}),
+				LastUpdate:      clock.Now().Add(-time.Minute),
 				StatusAccounted: true,
 			},
 			afsConfig: &config.AdmissionFairSharing{
-				UsageHalfLifeTime:     metav1.Duration{Duration: 5 * time.Minute},
+				UsageHalfLifeTime:     metav1.Duration{Duration: time.Minute},
 				UsageSamplingInterval: metav1.Duration{Duration: 5 * time.Minute},
 			},
-			// The full interval pins that the tick ran; the sampling-interval
-			// guard short-circuit would return interval minus the (negative)
-			// sinceLastUpdate instead.
-			wantRequeueAfter: new(5 * time.Minute),
+			// 5m interval - 1m elapsed = 4m remaining.
+			wantRequeueAfter: new(4 * time.Minute),
+		},
+		// A ClusterQueue can be inactive without a StopPolicy, for example while
+		// a ResourceFlavor is missing.
+		"local queue keeps the sampling interval for a pending penalty while its cluster queue is inactive without a stop policy": {
+			clusterQueue: utiltestingapi.MakeClusterQueue("cq-inactive-penalty").
+				Active(metav1.ConditionFalse).
+				Obj(),
+			localQueue: utiltestingapi.MakeLocalQueue("lq-inactive-penalty", "default").
+				ClusterQueue("cq-inactive-penalty").
+				Generation(1).
+				FairSharing(&kueue.FairSharing{
+					Weight: new(resource.MustParse("1")),
+				}).
+				Obj(),
+			initialLedgerEntry: queueafs.UsageLedgerEntry{
+				Usage: queueafs.UsageFromResourceList(corev1.ResourceList{
+					corev1.ResourceCPU: resource.MustParse("8"),
+				}),
+				LastUpdate:      clock.Now().Add(-time.Minute),
+				StatusAccounted: true,
+			},
+			pendingEntryPenalty: corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("1")},
+			wantLocalQueue: utiltestingapi.MakeLocalQueue("lq-inactive-penalty", "default").
+				ClusterQueue("cq-inactive-penalty").
+				Generation(1).
+				Condition(
+					kueue.LocalQueueActive,
+					metav1.ConditionFalse,
+					clusterQueueIsInactiveReason,
+					clusterQueueIsInactiveMsg,
+					1,
+				).
+				FairSharing(&kueue.FairSharing{
+					Weight: new(resource.MustParse("1")),
+				}).
+				Obj(),
+			wantLedgerEntry: &queueafs.UsageLedgerEntry{
+				Usage: queueafs.UsageFromResourceList(corev1.ResourceList{
+					corev1.ResourceCPU: resource.MustParse("8"),
+				}),
+				LastUpdate:      clock.Now().Add(-time.Minute),
+				StatusAccounted: true,
+			},
+			afsConfig: &config.AdmissionFairSharing{
+				UsageHalfLifeTime:     metav1.Duration{Duration: time.Minute},
+				UsageSamplingInterval: metav1.Duration{Duration: 5 * time.Minute},
+			},
+			wantRequeueAfter: new(4 * time.Minute),
+		},
+		"local queue keeps the sampling interval for a pending penalty while its cluster queue is active": {
+			clusterQueue: utiltestingapi.MakeClusterQueue("cq-active-penalty").
+				Active(metav1.ConditionTrue).
+				Obj(),
+			localQueue: utiltestingapi.MakeLocalQueue("lq-active-penalty", "default").
+				ClusterQueue("cq-active-penalty").
+				Generation(1).
+				FairSharing(&kueue.FairSharing{
+					Weight: new(resource.MustParse("1")),
+				}).
+				Obj(),
+			initialLedgerEntry: queueafs.UsageLedgerEntry{
+				Usage: queueafs.UsageFromResourceList(corev1.ResourceList{
+					corev1.ResourceCPU: resource.MustParse("8"),
+				}),
+				LastUpdate:      clock.Now().Add(-time.Minute),
+				StatusAccounted: true,
+			},
+			pendingEntryPenalty: corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("1")},
+			wantLocalQueue: utiltestingapi.MakeLocalQueue("lq-active-penalty", "default").
+				ClusterQueue("cq-active-penalty").
+				Generation(1).
+				Condition(
+					kueue.LocalQueueActive,
+					metav1.ConditionTrue,
+					"Ready",
+					"Can submit new workloads to localQueue",
+					1,
+				).
+				FairSharing(&kueue.FairSharing{
+					Weight: new(resource.MustParse("1")),
+				}).
+				Obj(),
+			wantLedgerEntry: &queueafs.UsageLedgerEntry{
+				Usage: queueafs.UsageFromResourceList(corev1.ResourceList{
+					corev1.ResourceCPU: resource.MustParse("8"),
+				}),
+				LastUpdate:      clock.Now().Add(-time.Minute),
+				StatusAccounted: true,
+			},
+			afsConfig: &config.AdmissionFairSharing{
+				UsageHalfLifeTime:     metav1.Duration{Duration: time.Minute},
+				UsageSamplingInterval: metav1.Duration{Duration: 5 * time.Minute},
+			},
+			wantRequeueAfter: new(4 * time.Minute),
 		},
 		"local queue decaying usage sums the previous state and running workloads": {
 			clusterQueue: utiltestingapi.MakeClusterQueue("cq").
@@ -398,10 +484,10 @@ func TestLocalQueueReconcile(t *testing.T) {
 					Weight: new(resource.MustParse("1")),
 				}).
 				Obj(),
-			initialConsumedResources: queueafs.UsageLedgerEntry{
-				Resources: corev1.ResourceList{
+			initialLedgerEntry: queueafs.UsageLedgerEntry{
+				Usage: queueafs.UsageFromResourceList(corev1.ResourceList{
 					corev1.ResourceCPU: resource.MustParse("8"),
-				},
+				}),
 				LastUpdate:      clock.Now().Add(-5 * time.Minute),
 				StatusAccounted: true,
 			},
@@ -446,11 +532,11 @@ func TestLocalQueueReconcile(t *testing.T) {
 					Weight: new(resource.MustParse("1")),
 				}).
 				Obj(),
-			initialConsumedResources: queueafs.UsageLedgerEntry{
-				Resources: corev1.ResourceList{
+			initialLedgerEntry: queueafs.UsageLedgerEntry{
+				Usage: queueafs.UsageFromResourceList(corev1.ResourceList{
 					corev1.ResourceCPU: resource.MustParse("8"),
 					resourceGPU:        resource.MustParse("16"),
-				},
+				}),
 				LastUpdate:      clock.Now().Add(-5 * time.Minute),
 				StatusAccounted: true,
 			},
@@ -508,10 +594,10 @@ func TestLocalQueueReconcile(t *testing.T) {
 					Weight: new(resource.MustParse("1")),
 				}).
 				Obj(),
-			initialConsumedResources: queueafs.UsageLedgerEntry{
-				Resources: corev1.ResourceList{
+			initialLedgerEntry: queueafs.UsageLedgerEntry{
+				Usage: queueafs.UsageFromResourceList(corev1.ResourceList{
 					corev1.ResourceCPU: resource.MustParse("8"),
-				},
+				}),
 				LastUpdate:      clock.Now().Add(-5 * time.Minute),
 				StatusAccounted: true,
 			},
@@ -556,10 +642,10 @@ func TestLocalQueueReconcile(t *testing.T) {
 					Weight: new(resource.MustParse("1")),
 				}).
 				Obj(),
-			initialConsumedResources: queueafs.UsageLedgerEntry{
-				Resources: corev1.ResourceList{
+			initialLedgerEntry: queueafs.UsageLedgerEntry{
+				Usage: queueafs.UsageFromResourceList(corev1.ResourceList{
 					corev1.ResourceCPU: resource.MustParse("8"),
-				},
+				}),
 				LastUpdate:      clock.Now().Add(-5 * time.Minute),
 				StatusAccounted: true,
 			},
@@ -594,10 +680,10 @@ func TestLocalQueueReconcile(t *testing.T) {
 					Weight: new(resource.MustParse("1")),
 				}).
 				Obj(),
-			initialConsumedResources: queueafs.UsageLedgerEntry{
-				Resources: corev1.ResourceList{
+			initialLedgerEntry: queueafs.UsageLedgerEntry{
+				Usage: queueafs.UsageFromResourceList(corev1.ResourceList{
 					resourceGPU: resource.MustParse("8"),
-				},
+				}),
 				LastUpdate:      clock.Now().Add(-5 * time.Minute),
 				StatusAccounted: true,
 			},
@@ -642,10 +728,10 @@ func TestLocalQueueReconcile(t *testing.T) {
 					Weight: new(resource.MustParse("1")),
 				}).
 				Obj(),
-			initialConsumedResources: queueafs.UsageLedgerEntry{
-				Resources: corev1.ResourceList{
+			initialLedgerEntry: queueafs.UsageLedgerEntry{
+				Usage: queueafs.UsageFromResourceList(corev1.ResourceList{
 					resourceGPU: resource.MustParse("8"),
-				},
+				}),
 				LastUpdate:      clock.Now().Add(-5 * time.Minute),
 				StatusAccounted: true,
 			},
@@ -694,10 +780,10 @@ func TestLocalQueueReconcile(t *testing.T) {
 						},
 					}).
 				Obj(),
-			initialConsumedResources: queueafs.UsageLedgerEntry{
-				Resources: corev1.ResourceList{
+			initialLedgerEntry: queueafs.UsageLedgerEntry{
+				Usage: queueafs.UsageFromResourceList(corev1.ResourceList{
 					corev1.ResourceCPU: resource.MustParse("8"),
-				},
+				}),
 				LastUpdate:      clock.Now().Add(-4 * time.Minute),
 				StatusAccounted: true,
 			},
@@ -876,10 +962,10 @@ func TestLocalQueueReconcile(t *testing.T) {
 						},
 					}).
 				Obj(),
-			initialConsumedResources: queueafs.UsageLedgerEntry{
-				Resources: corev1.ResourceList{
+			initialLedgerEntry: queueafs.UsageLedgerEntry{
+				Usage: queueafs.UsageFromResourceList(corev1.ResourceList{
 					corev1.ResourceCPU: resource.MustParse("2"),
-				},
+				}),
 				LastUpdate:      clock.Now().Add(-5 * time.Minute),
 				StatusAccounted: false,
 			},
@@ -909,10 +995,10 @@ func TestLocalQueueReconcile(t *testing.T) {
 						},
 					}).
 				Obj(),
-			wantConsumedResources: &queueafs.UsageLedgerEntry{
-				Resources: corev1.ResourceList{
+			wantLedgerEntry: &queueafs.UsageLedgerEntry{
+				Usage: queueafs.UsageFromResourceList(corev1.ResourceList{
 					corev1.ResourceCPU: resource.MustParse("7"),
-				},
+				}),
 				LastUpdate:      clock.Now(),
 				StatusAccounted: true,
 			},
@@ -944,10 +1030,10 @@ func TestLocalQueueReconcile(t *testing.T) {
 						},
 					}).
 				Obj(),
-			initialConsumedResources: queueafs.UsageLedgerEntry{
-				Resources: corev1.ResourceList{
+			initialLedgerEntry: queueafs.UsageLedgerEntry{
+				Usage: queueafs.UsageFromResourceList(corev1.ResourceList{
 					corev1.ResourceCPU: resource.MustParse("2"),
-				},
+				}),
 				LastUpdate:      clock.Now().Add(-5 * time.Minute),
 				StatusAccounted: true,
 			},
@@ -977,10 +1063,10 @@ func TestLocalQueueReconcile(t *testing.T) {
 						},
 					}).
 				Obj(),
-			wantConsumedResources: &queueafs.UsageLedgerEntry{
-				Resources: corev1.ResourceList{
+			wantLedgerEntry: &queueafs.UsageLedgerEntry{
+				Usage: queueafs.UsageFromResourceList(corev1.ResourceList{
 					corev1.ResourceCPU: resource.MustParse("3"),
-				},
+				}),
 				LastUpdate:      clock.Now(),
 				StatusAccounted: true,
 			},
@@ -1000,10 +1086,10 @@ func TestLocalQueueReconcile(t *testing.T) {
 					Weight: new(resource.MustParse("1")),
 				}).
 				Obj(),
-			initialConsumedResources: queueafs.UsageLedgerEntry{
-				Resources: corev1.ResourceList{
+			initialLedgerEntry: queueafs.UsageLedgerEntry{
+				Usage: queueafs.UsageFromResourceList(corev1.ResourceList{
 					corev1.ResourceCPU: resource.MustParse("500m"),
-				},
+				}),
 				// 1s ago: within the 5s sampling interval, so reconcile should skip.
 				LastUpdate:      clock.Now().Add(-1 * time.Second),
 				StatusAccounted: true,
@@ -1059,16 +1145,14 @@ func TestLocalQueueReconcile(t *testing.T) {
 					t.Fatalf("Unexpected error: %v", err)
 				}
 			}
-			if tc.initialConsumedResources.Resources != nil {
+			if tc.initialLedgerEntry.Usage != nil {
 				lqKey := utilqueue.Key(tc.localQueue)
 				qManager.AfsUsageLedger.Update(lqKey, func(queueafs.UsageLedgerEntry, bool) queueafs.UsageLedgerEntry {
-					return tc.initialConsumedResources
+					return tc.initialLedgerEntry
 				})
 			}
 			if tc.pendingEntryPenalty != nil {
-				// A pending entry penalty bypasses the sampling-interval guard so
-				// the tick runs even when the cached LastUpdate is not yet stale.
-				qManager.AfsUsageLedger.PushPenalty(utilqueue.Key(tc.localQueue), pendingWlKey, tc.pendingEntryPenalty, clock.Now())
+				qManager.AfsUsageLedger.PushPenalty(utilqueue.Key(tc.localQueue), pendingWlKey, queueafs.UsageFromResourceList(tc.pendingEntryPenalty), clock.Now())
 			}
 			reconciler := NewLocalQueueReconciler(cl, qManager, cqCache,
 				WithClock(clock),
@@ -1118,19 +1202,19 @@ func TestLocalQueueReconcile(t *testing.T) {
 				}
 			}
 
-			if tc.wantConsumedResources != nil {
+			if tc.wantLedgerEntry != nil {
 				gotEntry, found := qManager.AfsUsageLedger.Get(utilqueue.Key(tc.localQueue))
 				if !found {
 					t.Fatal("expected an AfsUsageLedger entry after reconcile")
 				}
-				if diff := cmp.Diff(tc.wantConsumedResources.Resources, gotEntry.Resources, cmpopts.EquateEmpty()); diff != "" {
-					t.Errorf("unexpected consumed resources in cache entry (-want,+got):\n%s", diff)
+				if diff := cmp.Diff(tc.wantLedgerEntry.Usage, gotEntry.Usage, cmpopts.EquateEmpty()); diff != "" {
+					t.Errorf("unexpected ledger entry Usage (-want,+got):\n%s", diff)
 				}
-				if !gotEntry.LastUpdate.Equal(tc.wantConsumedResources.LastUpdate) {
-					t.Errorf("unexpected cache entry LastUpdate: want %v, got %v", tc.wantConsumedResources.LastUpdate, gotEntry.LastUpdate)
+				if !gotEntry.LastUpdate.Equal(tc.wantLedgerEntry.LastUpdate) {
+					t.Errorf("unexpected ledger entry LastUpdate: want %v, got %v", tc.wantLedgerEntry.LastUpdate, gotEntry.LastUpdate)
 				}
-				if gotEntry.StatusAccounted != tc.wantConsumedResources.StatusAccounted {
-					t.Errorf("unexpected cache entry StatusAccounted: want %t, got %t", tc.wantConsumedResources.StatusAccounted, gotEntry.StatusAccounted)
+				if gotEntry.StatusAccounted != tc.wantLedgerEntry.StatusAccounted {
+					t.Errorf("unexpected ledger entry StatusAccounted: want %t, got %t", tc.wantLedgerEntry.StatusAccounted, gotEntry.StatusAccounted)
 				}
 			}
 		})
@@ -1190,10 +1274,10 @@ func TestLocalQueueReconcileReportsAdmissionFairSharingUsageMetric(t *testing.T)
 		corev1.ResourceCPU: resource.MustParse("8"),
 		resourceGPU:        resource.MustParse("4"),
 	}, now.Add(-5*time.Minute))
-	qManager.AfsUsageLedger.PushPenalty(lqKey, pendingWlKey, corev1.ResourceList{
+	qManager.AfsUsageLedger.PushPenalty(lqKey, pendingWlKey, queueafs.UsageFromResourceList(corev1.ResourceList{
 		corev1.ResourceCPU: resource.MustParse("1"),
 		resourceGPU:        resource.MustParse("1"),
-	}, now)
+	}), now)
 
 	reconciler := NewLocalQueueReconciler(cl, qManager, cqCache,
 		WithClock(clock),
@@ -1321,6 +1405,79 @@ func TestLocalQueueUpdateStatusIfChanged(t *testing.T) {
 				t.Errorf("unexpected number of status updates: want %d, got %d", tc.wantStatusUpdates, statusUpdates)
 			}
 		})
+	}
+}
+
+// A concurrent settlement can stamp a LastUpdate later than now between the
+// sampling-interval guard and the sample, so the sample is called directly.
+func TestLocalQueueReconcileConsumedUsageClampsFutureLastUpdate(t *testing.T) {
+	now := time.Now().Truncate(time.Second)
+	clock := testingclock.NewFakeClock(now)
+	afsConfig := &config.AdmissionFairSharing{
+		UsageHalfLifeTime:     metav1.Duration{Duration: 5 * time.Minute},
+		UsageSamplingInterval: metav1.Duration{Duration: 5 * time.Minute},
+	}
+	clusterQueue := utiltestingapi.MakeClusterQueue("cq").Active(metav1.ConditionTrue).Obj()
+	localQueue := utiltestingapi.MakeLocalQueue("test-queue", "default").
+		ClusterQueue("cq").
+		Active(metav1.ConditionTrue).
+		FairSharing(&kueue.FairSharing{Weight: new(resource.MustParse("1"))}).
+		Obj()
+	lqKey := utilqueue.Key(localQueue)
+
+	objs := []client.Object{clusterQueue, localQueue}
+	cl := utiltesting.NewClientBuilder().
+		WithObjects(objs...).
+		WithStatusSubresource(objs...).
+		Build()
+	ctx, _ := utiltesting.ContextWithLog(t)
+	cqCache := schdcache.New(cl)
+	qManager := qcache.NewManagerForUnitTests(cl, cqCache)
+	if err := cqCache.AddClusterQueue(ctx, clusterQueue); err != nil {
+		t.Fatalf("Unexpected error: %v", err)
+	}
+	if err := qManager.AddClusterQueue(ctx, clusterQueue); err != nil {
+		t.Fatalf("Unexpected error: %v", err)
+	}
+	// AddClusterQueue already cached the LocalQueue from the client.
+	if err := qManager.AddLocalQueue(ctx, localQueue); err != nil {
+		t.Fatalf("Unexpected error: %v", err)
+	}
+	futureLastUpdate := now.Add(5 * time.Minute)
+	qManager.AfsUsageLedger.Update(lqKey, func(queueafs.UsageLedgerEntry, bool) queueafs.UsageLedgerEntry {
+		return queueafs.UsageLedgerEntry{
+			Usage:           queueafs.UsageFromResourceList(corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("8")}),
+			LastUpdate:      futureLastUpdate,
+			StatusAccounted: true,
+		}
+	})
+	reconciler := NewLocalQueueReconciler(cl, qManager, cqCache,
+		WithClock(clock),
+		WithAdmissionFairSharingConfig(afsConfig))
+
+	lq := localQueue.DeepCopy()
+	reconciler.initializeAfsIfNeeded(lq)
+	if err := reconciler.reconcileConsumedUsage(ctx, lq); err != nil {
+		t.Fatalf("reconcileConsumedUsage() error: %v", err)
+	}
+
+	// elapsed clamps to 0, so the usage is kept verbatim instead of inflating
+	// via the negative-elapsed path.
+	wantResources := corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("8")}
+	gotLq := &kueue.LocalQueue{}
+	if err := cl.Get(ctx, client.ObjectKeyFromObject(localQueue), gotLq); err != nil {
+		t.Fatalf("Could not get LocalQueue: %v", err)
+	}
+	if diff := cmp.Diff(wantResources, gotLq.Status.FairSharing.AdmissionFairSharingStatus.ConsumedResources, cmpopts.EquateEmpty()); diff != "" {
+		t.Errorf("unexpected consumed resources in status (-want,+got):\n%s", diff)
+	}
+	gotEntry, _ := qManager.AfsUsageLedger.Get(lqKey)
+	if diff := cmp.Diff(queueafs.UsageFromResourceList(wantResources), gotEntry.Usage, cmpopts.EquateEmpty()); diff != "" {
+		t.Errorf("unexpected consumed resources in cache entry (-want,+got):\n%s", diff)
+	}
+	// Monotonic: the stored timestamp keeps the later value.
+	if !gotEntry.LastUpdate.Equal(futureLastUpdate) {
+		t.Errorf("unexpected cache entry LastUpdate: want %v, got %v", futureLastUpdate, gotEntry.LastUpdate)
 	}
 }
 

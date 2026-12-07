@@ -25,9 +25,9 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	kueuealpha "sigs.k8s.io/kueue/apis/kueue/v1alpha1"
-	utiltesting "sigs.k8s.io/kueue/pkg/util/testing"
 	utiltestingalpha "sigs.k8s.io/kueue/pkg/util/testing/v1alpha1"
 	"sigs.k8s.io/kueue/test/util/behavioral"
+	behavioralintegration "sigs.k8s.io/kueue/test/util/behavioral/integration"
 )
 
 var _ = ginkgo.Describe("MultiKueueCapacityProviderConfig Validation", func() {
@@ -47,8 +47,7 @@ var _ = ginkgo.Describe("MultiKueueCapacityProviderConfig Validation", func() {
 					gomega.Expect(err).To(gomega.Succeed())
 					behavioral.ExpectObjectToBeDeleted(ctx, k8sClient, config, true)
 				} else {
-					gomega.Expect(err).To(utiltesting.BeInvalidError())
-					gomega.Expect(err.Error()).To(gomega.ContainSubstring(wantErr))
+					gomega.Expect(err).To(behavioralintegration.BeInvalidErrorWithMessage(wantErr))
 				}
 			},
 			ginkgo.Entry("Allow a ClusterQueue managerSubtreeRootRef",
@@ -78,8 +77,7 @@ var _ = ginkgo.Describe("MultiKueueCapacityProviderConfig Validation", func() {
 			config := utiltestingalpha.MakeMultiKueueCapacityProviderConfig("mkcpc-no-spec").Obj()
 
 			err := k8sClient.Create(ctx, config)
-			gomega.Expect(err).To(utiltesting.BeInvalidError())
-			gomega.Expect(err.Error()).To(gomega.ContainSubstring("spec: Required value"))
+			gomega.Expect(err).To(behavioralintegration.BeInvalidErrorWithMessage("spec: Required value"))
 		})
 
 		ginkgo.It("Should disallow an empty spec", func() {
@@ -90,8 +88,7 @@ var _ = ginkgo.Describe("MultiKueueCapacityProviderConfig Validation", func() {
 			config.Object["spec"] = map[string]any{}
 
 			err := k8sClient.Create(ctx, config)
-			gomega.Expect(err).To(utiltesting.BeInvalidError())
-			gomega.Expect(err.Error()).To(gomega.ContainSubstring("spec.managerSubtreeRootRef: Required value"))
+			gomega.Expect(err).To(behavioralintegration.BeInvalidErrorWithMessage("spec.managerSubtreeRootRef: Required value"))
 		})
 	})
 
@@ -116,8 +113,7 @@ var _ = ginkgo.Describe("MultiKueueCapacityProviderConfig Validation", func() {
 			gomega.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(config), &fetched)).To(gomega.Succeed())
 			fetched.Spec.ManagerSubtreeRootRef.Kind = kueuealpha.CohortSubtreeRootRefKind
 			err := k8sClient.Update(ctx, &fetched)
-			gomega.Expect(err).To(utiltesting.BeInvalidError())
-			gomega.Expect(err.Error()).To(gomega.ContainSubstring("only the ClusterQueue kind is allowed for managerSubtreeRootRef"))
+			gomega.Expect(err).To(behavioralintegration.BeInvalidErrorWithMessage("only the ClusterQueue kind is allowed for managerSubtreeRootRef"))
 		})
 	})
 })

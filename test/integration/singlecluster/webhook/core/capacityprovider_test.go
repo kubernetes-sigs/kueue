@@ -29,6 +29,7 @@ import (
 	utiltesting "sigs.k8s.io/kueue/pkg/util/testing"
 	utiltestingalpha "sigs.k8s.io/kueue/pkg/util/testing/v1alpha1"
 	"sigs.k8s.io/kueue/test/util/behavioral"
+	behavioralintegration "sigs.k8s.io/kueue/test/util/behavioral/integration"
 )
 
 var _ = ginkgo.Describe("CapacityProvider Validation", func() {
@@ -112,9 +113,7 @@ var _ = ginkgo.Describe("CapacityProvider Validation", func() {
 			ginkgo.By("Rejecting an update that modifies controllerName")
 			fetched.Spec.ControllerName = "modified-controller"
 			err := k8sClient.Update(ctx, &fetched)
-			gomega.Expect(err).To(gomega.HaveOccurred())
-			gomega.Expect(err).To(utiltesting.BeInvalidError())
-			gomega.Expect(err.Error()).To(gomega.ContainSubstring("field is immutable"))
+			gomega.Expect(err).To(behavioralintegration.BeInvalidErrorWithMessage("field is immutable"))
 
 			ginkgo.By("Allowing an update that keeps controllerName unchanged")
 			gomega.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(cp), &fetched)).To(gomega.Succeed())
@@ -158,9 +157,7 @@ var _ = ginkgo.Describe("CapacityProvider Validation", func() {
 				if isValid {
 					gomega.Expect(err).To(gomega.Succeed())
 				} else {
-					gomega.Expect(err).To(gomega.HaveOccurred())
-					gomega.Expect(err).To(utiltesting.BeInvalidError())
-					gomega.Expect(err.Error()).To(gomega.ContainSubstring("resource capacity must have at most 64 entries"))
+					gomega.Expect(err).To(behavioralintegration.BeInvalidErrorWithMessage("resource capacity must have at most 64 entries"))
 				}
 			},
 			ginkgo.Entry("Allow empty resources (count 0)", 0, true),

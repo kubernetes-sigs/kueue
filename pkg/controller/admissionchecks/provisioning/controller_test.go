@@ -225,6 +225,108 @@ func TestAddPlaceholderVolumes(t *testing.T) {
 	}
 }
 
+func TestBuildPodTemplateVolumeDevices(t *testing.T) {
+	pvc := corev1.Volume{
+		Name:                  "data",
+		PersistentVolumeClaim: &corev1.PersistentVolumeClaimVolumeSource{ClaimName: "data"},
+	}
+	ephemeral := corev1.Volume{
+		Name:      "scratch",
+		Ephemeral: &corev1.EphemeralVolumeSource{VolumeClaimTemplate: &corev1.PersistentVolumeClaimTemplate{}},
+	}
+	emptyDir := corev1.Volume{Name: "state", EmptyDir: &corev1.EmptyDirVolumeSource{}}
+	dataDevice := corev1.VolumeDevice{Name: "data", DevicePath: "/dev/data"}
+	scratchDevice := corev1.VolumeDevice{Name: "scratch", DevicePath: "/dev/scratch"}
+	stateDevice := corev1.VolumeDevice{Name: "state", DevicePath: "/dev/state"}
+	stateMount := corev1.VolumeMount{Name: "state", MountPath: "/state"}
+	cases := map[string]struct {
+		podSet   *kueue.PodSet
+		wantSpec corev1.PodSpec
+	}{
+		"devices backed by PersistentVolumeClaim or Ephemeral volumes are kept": {
+			podSet: utiltestingapi.MakePodSet("workers", 1).Volumes(pvc, ephemeral).
+				InitContainers(corev1.Container{Name: "init", Image: "image", VolumeDevices: []corev1.VolumeDevice{scratchDevice}}).
+				Containers(corev1.Container{Name: "c", Image: "image", VolumeDevices: []corev1.VolumeDevice{dataDevice, scratchDevice}}).Obj(),
+			wantSpec: corev1.PodSpec{
+				RestartPolicy:  corev1.RestartPolicyNever,
+				Volumes:        []corev1.Volume{pvc, ephemeral},
+				InitContainers: []corev1.Container{{Name: "init", Image: "image", VolumeDevices: []corev1.VolumeDevice{scratchDevice}}},
+				Containers:     []corev1.Container{{Name: "c", Image: "image", VolumeDevices: []corev1.VolumeDevice{dataDevice, scratchDevice}}},
+			},
+		},
+		"devices without a volume are dropped from init and regular containers": {
+			podSet: utiltestingapi.MakePodSet("workers", 1).Volumes(pvc).
+				InitContainers(corev1.Container{Name: "init", Image: "image", VolumeDevices: []corev1.VolumeDevice{stateDevice}}).
+				Containers(
+					corev1.Container{Name: "c1", Image: "image", VolumeDevices: []corev1.VolumeDevice{stateDevice, dataDevice}},
+					corev1.Container{Name: "c2", Image: "image", VolumeDevices: []corev1.VolumeDevice{scratchDevice}},
+				).Obj(),
+			wantSpec: corev1.PodSpec{
+				RestartPolicy:  corev1.RestartPolicyNever,
+				Volumes:        []corev1.Volume{pvc},
+				InitContainers: []corev1.Container{{Name: "init", Image: "image"}},
+				Containers: []corev1.Container{
+					{Name: "c1", Image: "image", VolumeDevices: []corev1.VolumeDevice{dataDevice}},
+					{Name: "c2", Image: "image"},
+				},
+			},
+		},
+		// A StatefulSet volumeClaimTemplate replaces a pod template volume with the same name, so the Workload can keep an emptyDir for a device.
+		"device whose volume is an emptyDir is dropped": {
+			podSet: utiltestingapi.MakePodSet("workers", 1).Volumes(emptyDir).
+				Containers(corev1.Container{Name: "c", Image: "image", VolumeDevices: []corev1.VolumeDevice{stateDevice}}).Obj(),
+			wantSpec: corev1.PodSpec{
+				RestartPolicy: corev1.RestartPolicyNever,
+				Volumes:       []corev1.Volume{emptyDir},
+				Containers:    []corev1.Container{{Name: "c", Image: "image"}},
+			},
+		},
+		"device of a volume that another container mounts is dropped after the placeholder is added": {
+			podSet: utiltestingapi.MakePodSet("workers", 1).Containers(
+				corev1.Container{Name: "c1", Image: "image", VolumeMounts: []corev1.VolumeMount{stateMount}},
+				corev1.Container{Name: "c2", Image: "image", VolumeDevices: []corev1.VolumeDevice{stateDevice}},
+			).Obj(),
+			wantSpec: corev1.PodSpec{
+				RestartPolicy: corev1.RestartPolicyNever,
+				Volumes:       []corev1.Volume{emptyDir},
+				Containers: []corev1.Container{
+					{Name: "c1", Image: "image", VolumeMounts: []corev1.VolumeMount{stateMount}},
+					{Name: "c2", Image: "image"},
+				},
+			},
+		},
+	}
+
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			ctx, _ := utiltesting.ContextWithLog(t)
+			builder, ctx := getClientBuilder(ctx)
+			c := &Controller{client: builder.Build()}
+			wl := utiltestingapi.MakeWorkload("wl", TestNamespace).Obj()
+			original := tc.podSet.DeepCopy()
+			got, err := c.buildPodTemplate(ctx, wl, "template", tc.podSet, &kueue.PodSetAssignment{Name: "workers"})
+			if err != nil {
+				t.Fatalf("buildPodTemplate: %v", err)
+			}
+			wantMeta := metav1.ObjectMeta{
+				Name: "template", Namespace: TestNamespace,
+				Labels:          map[string]string{constants.ManagedByKueueLabelKey: constants.ManagedByKueueLabelValue},
+				OwnerReferences: []metav1.OwnerReference{*metav1.NewControllerRef(wl, kueue.SchemeGroupVersion.WithKind("Workload"))},
+			}
+			want := &corev1.PodTemplate{
+				ObjectMeta: wantMeta,
+				Template:   corev1.PodTemplateSpec{Spec: tc.wantSpec},
+			}
+			if diff := cmp.Diff(want, got, cmpopts.EquateEmpty()); diff != "" {
+				t.Errorf("Unexpected pod template (-want,+got):\n%s", diff)
+			}
+			if diff := cmp.Diff(original, tc.podSet); diff != "" {
+				t.Errorf("PodSet changed (-want,+got):\n%s", diff)
+			}
+		})
+	}
+}
+
 func TestFillEmptyContainerImages(t *testing.T) {
 	cases := map[string]struct {
 		spec corev1.PodSpec
@@ -760,6 +862,34 @@ func TestMergePodSetsComparesEffectiveTemplates(t *testing.T) {
 			},
 			want: []mergedPodSet{{Name: "ps0", Count: 4}},
 		},
+		"different overheads": {
+			flavors: []kueue.ResourceFlavor{
+				*utiltestingapi.MakeResourceFlavor("flv1").NodeLabel("zone", "a").Obj(),
+			},
+			podSets: []kueue.PodSet{
+				*utiltestingapi.MakePodSet("ps0", 2).Request(corev1.ResourceCPU, "1").PodOverHead(corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("100m")}).Obj(),
+				*utiltestingapi.MakePodSet("ps1", 2).Request(corev1.ResourceCPU, "1").PodOverHead(corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("500m")}).Obj(),
+			},
+			assignments: []kueue.PodSetAssignment{
+				utiltestingapi.MakePodSetAssignment("ps0").Assignment(corev1.ResourceCPU, "flv1", "1").Count(2).Obj(),
+				utiltestingapi.MakePodSetAssignment("ps1").Assignment(corev1.ResourceCPU, "flv1", "1").Count(2).Obj(),
+			},
+			want: []mergedPodSet{{Name: "ps0", Count: 2}, {Name: "ps1", Count: 2}},
+		},
+		"same overheads": {
+			flavors: []kueue.ResourceFlavor{
+				*utiltestingapi.MakeResourceFlavor("flv1").NodeLabel("zone", "a").Obj(),
+			},
+			podSets: []kueue.PodSet{
+				*utiltestingapi.MakePodSet("ps0", 2).Request(corev1.ResourceCPU, "1").PodOverHead(corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("100m")}).Obj(),
+				*utiltestingapi.MakePodSet("ps1", 2).Request(corev1.ResourceCPU, "1").PodOverHead(corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("100m")}).Obj(),
+			},
+			assignments: []kueue.PodSetAssignment{
+				utiltestingapi.MakePodSetAssignment("ps0").Assignment(corev1.ResourceCPU, "flv1", "1").Count(2).Obj(),
+				utiltestingapi.MakePodSetAssignment("ps1").Assignment(corev1.ResourceCPU, "flv1", "1").Count(2).Obj(),
+			},
+			want: []mergedPodSet{{Name: "ps0", Count: 4}},
+		},
 		"same tolerations in a different order": {
 			flavors: []kueue.ResourceFlavor{
 				*utiltestingapi.MakeResourceFlavor("flv1").NodeLabel("zone", "a").Obj(),
@@ -773,6 +903,69 @@ func TestMergePodSetsComparesEffectiveTemplates(t *testing.T) {
 				utiltestingapi.MakePodSetAssignment("ps1").Assignment(corev1.ResourceCPU, "flv1", "1").Count(2).Obj(),
 			},
 			want: []mergedPodSet{{Name: "ps0", Count: 4}},
+		},
+		"init containers with the same requests and a sidecar in only one PodSet": {
+			flavors: []kueue.ResourceFlavor{
+				*utiltestingapi.MakeResourceFlavor("flv1").NodeLabel("zone", "a").Obj(),
+			},
+			podSets: []kueue.PodSet{
+				*utiltestingapi.MakePodSet("ps0", 1).Request(corev1.ResourceCPU, "1").
+					InitContainers(*utiltesting.MakeContainer().Name("init").WithResourceReq(corev1.ResourceCPU, "1").Obj()).
+					Obj(),
+				*utiltestingapi.MakePodSet("ps1", 1).Request(corev1.ResourceCPU, "1").
+					InitContainers(*utiltesting.MakeContainer().Name("init").WithResourceReq(corev1.ResourceCPU, "1").AsSidecar().Obj()).
+					Obj(),
+			},
+			// The Pod of ps0 requests 1 CPU and the Pod of ps1 2 CPU.
+			assignments: []kueue.PodSetAssignment{
+				utiltestingapi.MakePodSetAssignment("ps0").Assignment(corev1.ResourceCPU, "flv1", "1").Count(1).Obj(),
+				utiltestingapi.MakePodSetAssignment("ps1").Assignment(corev1.ResourceCPU, "flv1", "2").Count(1).Obj(),
+			},
+			want: []mergedPodSet{{Name: "ps0", Count: 1}, {Name: "ps1", Count: 1}},
+		},
+		"sidecars with the same requests": {
+			flavors: []kueue.ResourceFlavor{
+				*utiltestingapi.MakeResourceFlavor("flv1").NodeLabel("zone", "a").Obj(),
+			},
+			podSets: []kueue.PodSet{
+				*utiltestingapi.MakePodSet("ps0", 1).Request(corev1.ResourceCPU, "1").
+					InitContainers(*utiltesting.MakeContainer().Name("init").WithResourceReq(corev1.ResourceCPU, "1").AsSidecar().Obj()).
+					Obj(),
+				*utiltestingapi.MakePodSet("ps1", 1).Request(corev1.ResourceCPU, "1").
+					InitContainers(*utiltesting.MakeContainer().Name("init").WithResourceReq(corev1.ResourceCPU, "1").AsSidecar().Obj()).
+					Obj(),
+			},
+			// The Pod of each PodSet requests 2 CPU.
+			assignments: []kueue.PodSetAssignment{
+				utiltestingapi.MakePodSetAssignment("ps0").Assignment(corev1.ResourceCPU, "flv1", "2").Count(1).Obj(),
+				utiltestingapi.MakePodSetAssignment("ps1").Assignment(corev1.ResourceCPU, "flv1", "2").Count(1).Obj(),
+			},
+			want: []mergedPodSet{{Name: "ps0", Count: 2}},
+		},
+		"init containers with the same requests and sidecars at different positions": {
+			flavors: []kueue.ResourceFlavor{
+				*utiltestingapi.MakeResourceFlavor("flv1").NodeLabel("zone", "a").Obj(),
+			},
+			podSets: []kueue.PodSet{
+				*utiltestingapi.MakePodSet("ps0", 1).Request(corev1.ResourceCPU, "1").
+					InitContainers(
+						*utiltesting.MakeContainer().Name("first").WithResourceReq(corev1.ResourceCPU, "2").AsSidecar().Obj(),
+						*utiltesting.MakeContainer().Name("second").WithResourceReq(corev1.ResourceCPU, "2").Obj(),
+					).
+					Obj(),
+				*utiltestingapi.MakePodSet("ps1", 1).Request(corev1.ResourceCPU, "1").
+					InitContainers(
+						*utiltesting.MakeContainer().Name("first").WithResourceReq(corev1.ResourceCPU, "2").Obj(),
+						*utiltesting.MakeContainer().Name("second").WithResourceReq(corev1.ResourceCPU, "2").AsSidecar().Obj(),
+					).
+					Obj(),
+			},
+			// The Pod of ps0 requests 4 CPU and the Pod of ps1 3 CPU.
+			assignments: []kueue.PodSetAssignment{
+				utiltestingapi.MakePodSetAssignment("ps0").Assignment(corev1.ResourceCPU, "flv1", "4").Count(1).Obj(),
+				utiltestingapi.MakePodSetAssignment("ps1").Assignment(corev1.ResourceCPU, "flv1", "3").Count(1).Obj(),
+			},
+			want: []mergedPodSet{{Name: "ps0", Count: 1}, {Name: "ps1", Count: 1}},
 		},
 	}
 
@@ -996,6 +1189,19 @@ func TestReconcile(t *testing.T) {
 			},
 		}).
 		NodeSelector("f2l1", "v1")
+
+	podLevelWorkload := baseWorkload.Clone().PodSets(
+		*utiltestingapi.MakePodSet("ps1", 4).Request(corev1.ResourceCPU, "1").Obj(),
+		*utiltestingapi.MakePodSet("ps2", 3).PodLevelRequest(corev1.ResourceMemory, "1M").Obj(),
+	).Obj()
+	podLevelWorkload.Status.Admission.PodSetAssignments[1] = utiltestingapi.MakePodSetAssignment("ps2").
+		Assignment(corev1.ResourceMemory, "flv2", "3M").Count(3).Obj()
+	podLevelTemplate := baseTemplate2.Clone().
+		Containers(*utiltesting.MakeContainer().Name("c").Image(placeholderImage).Obj()).
+		ControllerReference(autoscaling.SchemeGroupVersion.WithKind("ProvisioningRequest"), "wl-check1-1", "").Obj()
+	podLevelTemplate.Template.Spec.Resources = &corev1.ResourceRequirements{
+		Requests: corev1.ResourceList{corev1.ResourceMemory: resource.MustParse("1M")},
+	}
 
 	// Tenant-precreated PodTemplate at the deterministic name; must be replaced, not reused.
 	foreignTemplate1 := utiltesting.MakePodTemplate("ppt-wl-check1-1-ps1", TestNamespace).
@@ -2561,6 +2767,30 @@ func TestReconcile(t *testing.T) {
 				},
 			},
 		},
+		"when a PodSet requests managed memory at pod level": {
+			workload: podLevelWorkload,
+			checks:   []kueue.AdmissionCheck{*baseCheck.DeepCopy()},
+			flavors:  []kueue.ResourceFlavor{*baseFlavor1.DeepCopy(), *baseFlavor2.DeepCopy()},
+			configs:  []kueue.ProvisioningRequestConfig{*baseConfig.Clone().WithManagedResource(corev1.ResourceMemory).Obj()},
+			wantWorkloads: map[string]*kueue.Workload{
+				podLevelWorkload.Name: podLevelWorkload.DeepCopy(),
+			},
+			wantRequests: map[string]*autoscaling.ProvisioningRequest{
+				"wl-check1-1": utiltestingapi.MakeProvisioningRequest("wl-check1-1", TestNamespace).
+					Label(constants.ManagedByKueueLabelKey, constants.ManagedByKueueLabelValue).
+					PodSet("ppt-wl-check1-1-ps2", 3).
+					ProvisioningClass("class1").WithParameter("p1", "v1").Obj(),
+			},
+			wantTemplates: map[string]*corev1.PodTemplate{
+				podLevelTemplate.Name: podLevelTemplate,
+			},
+			wantEvents: []utiltesting.EventRecord{{
+				Key:       client.ObjectKeyFromObject(podLevelWorkload),
+				EventType: corev1.EventTypeNormal,
+				Reason:    "ProvisioningRequestCreated",
+				Message:   `Created ProvisioningRequest: "wl-check1-1"`,
+			}},
+		},
 		"when request is needed for one PodSet (resource limit)": {
 			workload: (&utiltestingapi.WorkloadWrapper{Workload: *baseWorkload.DeepCopy()}).Limit("example.com/gpu", "1").Obj(),
 			checks:   []kueue.AdmissionCheck{*baseCheck.DeepCopy()},
@@ -3099,7 +3329,7 @@ func TestReconcile(t *testing.T) {
 					AdmissionChecks(kueue.AdmissionCheckState{
 						Name:    "check1",
 						State:   kueue.CheckStatePending,
-						Message: "Error creating PodTemplate \"ppt-wl-check1-1-main\": invalid PodTemplate error",
+						Message: `Error creating PodTemplate "ppt-wl-check1-1-main": invalid PodTemplate error`,
 					}).
 					ReserveQuotaAt(utiltestingapi.MakeAdmission("q1").Obj(), now).
 					Obj(),
@@ -3183,7 +3413,7 @@ func TestReconcile(t *testing.T) {
 						kueue.AdmissionCheckState{
 							Name:    "check1",
 							State:   kueue.CheckStatePending,
-							Message: "Error creating ProvisioningRequest \"wl-check1-1\": invalid ProvisioningRequest error",
+							Message: `Error creating ProvisioningRequest "wl-check1-1": invalid ProvisioningRequest error`,
 						},
 						kueue.AdmissionCheckState{
 							Name:  "not-provisioning",

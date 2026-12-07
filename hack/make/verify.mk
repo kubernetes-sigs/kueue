@@ -311,6 +311,7 @@ endef
 # Validates skills against https://agentskills.io/specification
 define _skills_lint_recipe
 mkdir -p $(ARTIFACTS)
+$(CONTAINER_ENGINE) image inspect $(SKILLSAW_IMAGE) >/dev/null 2>&1 || $(NETWORK_RETRY) -- $(CONTAINER_ENGINE) pull $(SKILLSAW_IMAGE)
 $(CONTAINER_ENGINE) run --rm $(CONTAINER_USERNS_OPTS) --user "$(shell id -u):$(shell id -g)" $(CONTAINER_SECURITY_OPTS) -v $(PROJECT_DIR):/workspace$(VOLUME_FLAGS) -v $(ARTIFACTS):/out$(VOLUME_FLAGS) $(SKILLSAW_IMAGE) -q --config /workspace/cmd/experimental/skills/.skillsaw.yaml --output /out/skillsaw-summary.html
 endef
 
@@ -438,7 +439,7 @@ verify-helm-verify: verify-tree-prereqs helm ## Helm verification after generati
 	$(_helm_verify_recipe)
 
 .PHONY: verify-helm-unit-test
-verify-helm-unit-test: verify-tree-prereqs helm helm-unittest-plugin ## Helm unit tests after generation
+verify-helm-unit-test: verify-tree-prereqs helm yq helm-unittest-plugin ## Helm unit tests after generation
 	$(_helm_unit_test_recipe)
 
 .PHONY: verify-npm-depcheck
@@ -529,7 +530,7 @@ helm-verify: helm helm-lint ## Validate Helm chart rendering with various config
 	$(_helm_verify_recipe)
 
 .PHONY: helm-unit-test
-helm-unit-test: helm helm-unittest-plugin ## Run Helm unit tests for the kueue chart.
+helm-unit-test: helm yq helm-unittest-plugin ## Run Helm unit tests for the kueue chart.
 	$(_helm_unit_test_recipe)
 
 .PHONY: npm-depcheck
