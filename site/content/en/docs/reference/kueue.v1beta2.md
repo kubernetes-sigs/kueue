@@ -181,7 +181,7 @@ description: Generated API reference documentation for kueue.x-k8s.io/v1beta2.
 <tr><td><code>kind</code><br/>string</td><td><code>MultiKueueCluster</code></td></tr>
     
   
-<tr><td><code>spec,omitempty,omitzero</code><br/>
+<tr><td><code>spec</code><br/>
 <a href="#kueue-x-k8s-io-v1beta2-MultiKueueClusterSpec"><code>MultiKueueClusterSpec</code></a>
 </td>
 <td>
@@ -533,7 +533,7 @@ check.</p>
    <p>state of the admissionCheck, one of Pending, Ready, Retry, Rejected</p>
 </td>
 </tr>
-<tr><td><code>lastTransitionTime,omitempty,omitzero</code> <B>[Required]</B><br/>
+<tr><td><code>lastTransitionTime</code> <B>[Required]</B><br/>
 <a href="https://kubernetes.io/docs/reference/generated/kubernetes-api/v1.28/#time-v1-meta"><code>k8s.io/apimachinery/pkg/apis/meta/v1.Time</code></a>
 </td>
 <td>
@@ -1156,7 +1156,7 @@ feature gate is disabled.</p>
 <tbody>
     
   
-<tr><td><code>kubeConfig,omitempty,omitzero</code><br/>
+<tr><td><code>kubeConfig</code><br/>
 <a href="#kueue-x-k8s-io-v1beta2-KubeConfig"><code>KubeConfig</code></a>
 </td>
 <td>
@@ -1448,7 +1448,7 @@ Dynamic Quota Orchestration (DQO).</p>
 <tbody>
     
   
-<tr><td><code>orchestratorRef,omitzero</code> <B>[Required]</B><br/>
+<tr><td><code>orchestratorRef</code> <B>[Required]</B><br/>
 <a href="#kueue-x-k8s-io-v1beta2-EffectiveQuotaStatusOrchestratorRef"><code>EffectiveQuotaStatusOrchestratorRef</code></a>
 </td>
 <td>
@@ -2169,7 +2169,7 @@ Supported modes:</p>
 <tbody>
     
   
-<tr><td><code>clusters,omitempty,omitzero</code> <B>[Required]</B><br/>
+<tr><td><code>clusters</code> <B>[Required]</B><br/>
 <code>[]string</code>
 </td>
 <td>
@@ -2903,7 +2903,7 @@ result in failure during workload admission.</p>
    <p>position of the preemption gate. One of</p>
 </td>
 </tr>
-<tr><td><code>lastTransitionTime,omitempty,omitzero</code> <B>[Required]</B><br/>
+<tr><td><code>lastTransitionTime</code> <B>[Required]</B><br/>
 <a href="https://kubernetes.io/docs/reference/generated/kubernetes-api/v1.28/#time-v1-meta"><code>k8s.io/apimachinery/pkg/apis/meta/v1.Time</code></a>
 </td>
 <td>
