@@ -288,9 +288,9 @@ When the admitted slice is deactivated (`spec.active=false`), by a user or by Ku
 This applies to both the `atomic` and `partial` scale-up strategies (see [KEP-12100](../12100-partial-scaleup-for-elasticjob/README.md)).
 Other evictions, such as a preemption or a ClusterQueue drain, keep the pending replacement in the queue, see [Eviction and readmission behavior](../12100-partial-scaleup-for-elasticjob/README.md#eviction-and-readmission-behavior) in KEP-12100.
 
-A user or Kueue can deactivate the slice after the scheduler picks its pending replacement, but before the scheduler records the quota reservation of the replacement. Then the replacement reserves quota, and the scheduler finishes the deactivated slice as replaced. The replacement becomes the Job's Workload. This can occur before the admission checks of the replacement pass.
+A user or Kueue can deactivate the slice after the scheduler picks its pending replacement, but before the scheduler records the quota reservation of the replacement. Then the replacement reserves quota, and the replacement becomes the Job's Workload. This can occur before the admission checks of the replacement pass. The scheduler tries to finish the deactivated slice as replaced, but this can fail with a conflict, because the scheduler's copy of the slice is older than the deactivation.
 
-In this case, the job controller does not start the Job on the replacement, and it does not remove the scheduling gates of the pods. The job controller deactivates the replacement, so the replacement releases its quota. If the user reactivates the replacement, Kueue requeues the Job. The `afterDeactivatedByKueue` retention policy applies to the replacement only if Kueue deactivated the slice that it replaces.
+In this case, the job controller does not start the Job on the replacement, and it does not remove the scheduling gates of the pods. The job controller deactivates the replacement, so the replacement releases its quota. Then, if the slice is not finished yet, the job controller finishes it as replaced. This order makes sure that no active slice of the Job holds quota between the two steps. If the user reactivates the slice after its replacement reserved quota, Kueue still finishes the slice. If the user reactivates the replacement, Kueue requeues the Job. The `afterDeactivatedByKueue` retention policy applies to the replacement only if Kueue deactivated the slice that it replaces.
 
 ### Pod Scheduling Gates
 
@@ -660,6 +660,8 @@ Unit tests:
 * The job controller does not delete a replacement that already reserved quota.
 * If a slice was finished as replaced before its deactivation, Kueue ignores the deactivation. Kueue does not hold back or remove the replacement.
 * If a replacement reserves quota after the deactivation of the slice that it replaces, the job controller does not start the Job on it. The job controller deactivates the replacement, also before its admission checks pass.
+* The job controller deactivates the replacement before it finishes the slice that the replacement replaces.
+* If the user reactivates the slice after its replacement reserved quota, the job controller still finishes the slice and keeps the replacement deactivated.
 
 Integration tests:
 
