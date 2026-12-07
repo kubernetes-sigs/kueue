@@ -1311,7 +1311,8 @@ func (r *JobReconciler) ensureOneWorkload(ctx context.Context, job GenericJob) (
 }
 
 // ensurePrebuiltWorkload adopts the prebuilt Workload wlName for job and returns it.
-// It returns nil if the Workload is missing, belongs to another object, or is not in sync with job.
+// It returns nil if the Workload is missing, belongs to another object,
+// is finished and not owned by the job, or is not in sync with job.
 func (r *JobReconciler) ensurePrebuiltWorkload(ctx context.Context, wlName string, job GenericJob) (*kueue.Workload, error) {
 	log := ctrl.LoggerFrom(ctx)
 	jobObj := job.Object()
@@ -1406,7 +1407,7 @@ func (r *JobReconciler) ensureWorkloadSlices(ctx context.Context, job GenericJob
 
 	// Workload slices allow modifications only to PodSet.Count.
 	// Any other changes will result in the slice being marked as incompatible,
-	// and the workload will fall back to being processed by the original ensureOneWorkload function.
+	// and the caller will fall back to ensureMatchingWorkload.
 	wl, compatible, err := r.workloadSlices.EnsureWorkloadSlices(ctx, podSets, jobObj, job.GVK())
 	if err != nil {
 		return nil, true, err
@@ -1470,13 +1471,13 @@ func (r *JobReconciler) ensureMatchingWorkload(ctx context.Context, job GenericJ
 
 	// If there is no matching workload and the job is running, suspend it.
 	if match == nil && !job.IsSuspended() {
-		if err = r.stopJobWithoutMatchingWorkload(ctx, job, toDelete); err != nil {
+		if err := r.stopJobWithoutMatchingWorkload(ctx, job, toDelete); err != nil {
 			return nil, err
 		}
 	}
 
 	// Delete duplicate workload instances.
-	if err = r.deleteNotMatchingWorkloads(ctx, job, match, toDelete); err != nil {
+	if err := r.deleteNotMatchingWorkloads(ctx, job, match, toDelete); err != nil {
 		return nil, err
 	}
 
@@ -1485,7 +1486,7 @@ func (r *JobReconciler) ensureMatchingWorkload(ctx context.Context, job GenericJ
 	}
 
 	if match != nil {
-		if err = r.syncMatchingWorkload(ctx, job, match); err != nil {
+		if err := r.syncMatchingWorkload(ctx, job, match); err != nil {
 			return nil, err
 		}
 	}
