@@ -753,6 +753,8 @@ func TestBuildPodSets(t *testing.T) {
 }
 
 func TestUpdatePodSets(t *testing.T) {
+	errGetRayCluster := errors.New("simulated get error")
+
 	testCases := map[string]struct {
 		podSets                              []kueue.PodSet
 		object                               client.Object
@@ -760,9 +762,24 @@ func TestUpdatePodSets(t *testing.T) {
 		enableMultiKueueRayInTreeAutoscaling bool
 		rayClusterName                       string
 		rayClusterInClient                   *rayv1.RayCluster
+		rayClusterGetErr                     error
 		wantPodSets                          []kueue.PodSet
 		wantErr                              error
 	}{
+		"get raycluster error": {
+			podSets: []kueue.PodSet{
+				*utiltestingapi.MakePodSet(headGroupPodSetName, 1).Obj(),
+				*utiltestingapi.MakePodSet("workers", 3).Obj(),
+			},
+			object: testingrayutil.MakeCluster("raycluster", "ns").
+				SetAnnotation("kueue.x-k8s.io/elastic-job", "true").
+				WithEnableAutoscaling(new(true)).
+				Obj(),
+			enableInTreeAutoscaling: new(true),
+			rayClusterName:          "target-raycluster",
+			rayClusterGetErr:        errGetRayCluster,
+			wantErr:                 errGetRayCluster,
+		},
 		"workload slicing disabled - no update": {
 			podSets: []kueue.PodSet{
 				*utiltestingapi.MakePodSet(headGroupPodSetName, 1).Obj(),
@@ -1075,6 +1092,14 @@ func TestUpdatePodSets(t *testing.T) {
 			c := fake.NewClientBuilder().
 				WithScheme(scheme).
 				WithObjects(objs...).
+				WithInterceptorFuncs(interceptor.Funcs{
+					Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+						if _, ok := obj.(*rayv1.RayCluster); ok && tc.rayClusterGetErr != nil {
+							return tc.rayClusterGetErr
+						}
+						return c.Get(ctx, key, obj, opts...)
+					},
+				}).
 				Build()
 
 			gotPodSets, err := UpdatePodSets(t.Context(), tc.podSets, c, tc.object, tc.enableInTreeAutoscaling, tc.rayClusterName)
@@ -1704,42 +1729,6 @@ func TestValidateCreateRayClusterSpec(t *testing.T) {
 				t.Errorf("Expected %d errors, got %d", len(tc.wantErrors), len(gotErrors))
 			}
 		})
-	}
-}
-
-func TestUpdatePodSetsFayCluster_GetError(t *testing.T) {
-	scheme := runtime.NewScheme()
-	_ = rayv1.AddToScheme(scheme)
-
-	wantErr := errors.New("simulated get error")
-
-	// Create a client that returns an error for Get operations
-	c := fake.NewClientBuilder().
-		WithScheme(scheme).
-		WithInterceptorFuncs(interceptor.Funcs{
-			Get: func(ctx context.Context, client client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
-				if _, ok := obj.(*rayv1.RayCluster); ok {
-					return wantErr
-				}
-				return client.Get(ctx, key, obj, opts...)
-			},
-		}).
-		Build()
-
-	podSets := []kueue.PodSet{
-		*utiltestingapi.MakePodSet(headGroupPodSetName, 1).Obj(),
-		*utiltestingapi.MakePodSet("workers", 3).Obj(),
-	}
-
-	object := testingrayutil.MakeCluster("raycluster", "ns").
-		SetAnnotation("kueue.x-k8s.io/elastic-job", "true").
-		WithEnableAutoscaling(new(true)).
-		Obj()
-
-	_, err := UpdatePodSets(t.Context(), podSets, c, object, new(true), "target-raycluster")
-
-	if !errors.Is(err, wantErr) {
-		t.Errorf("Expected error %v, got: %v", wantErr, err)
 	}
 }
 
