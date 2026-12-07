@@ -26,7 +26,7 @@ import (
 	"github.com/google/go-cmp/cmp"
 	"github.com/google/go-cmp/cmp/cmpopts"
 	corev1 "k8s.io/api/core/v1"
-	"k8s.io/apimachinery/pkg/api/meta"
+	apimeta "k8s.io/apimachinery/pkg/api/meta"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/component-base/featuregate"
@@ -327,7 +327,7 @@ func TestRequeueAfterRetryAtTiming(t *testing.T) {
 					Status: metav1.ConditionFalse,
 					Reason: tc.wantReason,
 				}
-				got := meta.FindStatusCondition(updated.Status.Conditions, want.Type)
+				got := apimeta.FindStatusCondition(updated.Status.Conditions, want.Type)
 				if diff := cmp.Diff(want, got, cmpopts.IgnoreFields(metav1.Condition{}, "LastTransitionTime", "Message", "ObservedGeneration")); diff != "" {
 					t.Fatalf("quota reservation condition (-want,+got):\n%s", diff)
 				}

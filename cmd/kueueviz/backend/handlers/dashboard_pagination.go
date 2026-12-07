@@ -21,7 +21,7 @@ import (
 	"net/url"
 	"strconv"
 
-	kueueapi "sigs.k8s.io/kueue/apis/kueue/v1beta2"
+	kueue "sigs.k8s.io/kueue/apis/kueue/v1beta2"
 )
 
 const (
@@ -68,7 +68,7 @@ func parseDashboardPagination(query url.Values) (*dashboardPagination, error) {
 
 // selectPage clamps before multiplying to avoid overflow and handle deletions
 // that shrink the result while a client is subscribed to its last page.
-func (p *dashboardPagination) selectPage(items []kueueapi.Workload) ([]kueueapi.Workload, *dashboardPagination) {
+func (p *dashboardPagination) selectPage(items []kueue.Workload) ([]kueue.Workload, *dashboardPagination) {
 	info := *p
 	info.TotalCount = len(items)
 	lastPage := 0

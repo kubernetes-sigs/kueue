@@ -23,7 +23,7 @@ import (
 	"strings"
 
 	"github.com/spf13/cobra"
-	"k8s.io/apimachinery/pkg/api/meta"
+	apimeta "k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
@@ -77,7 +77,7 @@ type WorkloadOptions struct {
 
 	Client        kueuev1beta2.KueueV1beta2Interface
 	DynamicClient dynamic.Interface
-	RestMapper    meta.RESTMapper
+	RestMapper    apimeta.RESTMapper
 
 	PrintObj printers.ResourcePrinterFunc
 

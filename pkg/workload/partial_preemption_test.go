@@ -24,7 +24,7 @@ import (
 	kueue "sigs.k8s.io/kueue/apis/kueue/v1beta2"
 	"sigs.k8s.io/kueue/pkg/constants"
 	"sigs.k8s.io/kueue/pkg/features"
-	utiltesting "sigs.k8s.io/kueue/pkg/util/testing/v1beta2"
+	utiltestingapi "sigs.k8s.io/kueue/pkg/util/testing/v1beta2"
 )
 
 func TestIsPartialPreemptionJob(t *testing.T) {
@@ -34,17 +34,17 @@ func TestIsPartialPreemptionJob(t *testing.T) {
 		want        bool
 	}{
 		"gate off": {
-			wl: utiltesting.MakeWorkload("wl", "ns").
+			wl: utiltestingapi.MakeWorkload("wl", "ns").
 				Annotation(constants.PartialPreemptionAnnotation, "true").
 				Obj(),
 		},
 		"gate on, not annotated": {
 			gateEnabled: true,
-			wl:          utiltesting.MakeWorkload("wl", "ns").Obj(),
+			wl:          utiltestingapi.MakeWorkload("wl", "ns").Obj(),
 		},
 		"gate on, annotated": {
 			gateEnabled: true,
-			wl: utiltesting.MakeWorkload("wl", "ns").
+			wl: utiltestingapi.MakeWorkload("wl", "ns").
 				Annotation(constants.PartialPreemptionAnnotation, "true").
 				Obj(),
 			want: true,
@@ -62,10 +62,10 @@ func TestIsPartialPreemptionJob(t *testing.T) {
 }
 
 func TestPreemptionRetainedCount(t *testing.T) {
-	wl := utiltesting.MakeWorkload("wl", "ns").
-		PodSets(*utiltesting.MakePodSet("main", 10).Request(corev1.ResourceCPU, "1").Obj()).
-		Admission(utiltesting.MakeAdmission("cq").
-			PodSets(utiltesting.MakePodSetAssignment("main").
+	wl := utiltestingapi.MakeWorkload("wl", "ns").
+		PodSets(*utiltestingapi.MakePodSet("main", 10).Request(corev1.ResourceCPU, "1").Obj()).
+		Admission(utiltestingapi.MakeAdmission("cq").
+			PodSets(utiltestingapi.MakePodSetAssignment("main").
 				Assignment(corev1.ResourceCPU, "default", "1").
 				Count(10).
 				PartialPreemptionRetainedCount(7).
@@ -105,9 +105,9 @@ func TestHasPendingPreemptionRetainedCount(t *testing.T) {
 
 	// The active release path lowers spec.Count (synced from job parallelism) and/or reports
 	// reclaimable pods; the effective count is spec.Count minus reclaimable pods.
-	baseWl := utiltesting.MakeWorkload("wl", "ns").
+	baseWl := utiltestingapi.MakeWorkload("wl", "ns").
 		Annotation(constants.PartialPreemptionAnnotation, "true")
-	executor := utiltesting.MakePodSet("executor", 5).
+	executor := utiltestingapi.MakePodSet("executor", 5).
 		Request(corev1.ResourceCPU, "1").
 		SetMinimumCount(1)
 
@@ -124,8 +124,8 @@ func TestHasPendingPreemptionRetainedCount(t *testing.T) {
 		"admission without target": {
 			workload: baseWl.Clone().
 				PodSets(*executor.Clone().Obj()).
-				Admission(utiltesting.MakeAdmission("cq").
-					PodSets(utiltesting.MakePodSetAssignment("executor").
+				Admission(utiltestingapi.MakeAdmission("cq").
+					PodSets(utiltestingapi.MakePodSetAssignment("executor").
 						Assignment(corev1.ResourceCPU, "default", "1").
 						Count(5).
 						Obj()).
@@ -135,8 +135,8 @@ func TestHasPendingPreemptionRetainedCount(t *testing.T) {
 		"target above spec": {
 			workload: baseWl.Clone().
 				PodSets(*executor.Clone().Obj()).
-				Admission(utiltesting.MakeAdmission("cq").
-					PodSets(utiltesting.MakePodSetAssignment("executor").
+				Admission(utiltestingapi.MakeAdmission("cq").
+					PodSets(utiltestingapi.MakePodSetAssignment("executor").
 						Assignment(corev1.ResourceCPU, "default", "1").
 						Count(5).
 						PartialPreemptionRetainedCount(2).
@@ -148,8 +148,8 @@ func TestHasPendingPreemptionRetainedCount(t *testing.T) {
 		"spec lowered to target": {
 			workload: baseWl.Clone().
 				PodSets(*executor.Clone().Count(2).Obj()).
-				Admission(utiltesting.MakeAdmission("cq").
-					PodSets(utiltesting.MakePodSetAssignment("executor").
+				Admission(utiltestingapi.MakeAdmission("cq").
+					PodSets(utiltestingapi.MakePodSetAssignment("executor").
 						Assignment(corev1.ResourceCPU, "default", "1").
 						Count(2).
 						PartialPreemptionRetainedCount(2).
@@ -161,8 +161,8 @@ func TestHasPendingPreemptionRetainedCount(t *testing.T) {
 			reclaimablePodsGate: true,
 			workload: baseWl.Clone().
 				PodSets(*executor.Clone().Obj()).
-				Admission(utiltesting.MakeAdmission("cq").
-					PodSets(utiltesting.MakePodSetAssignment("executor").
+				Admission(utiltestingapi.MakeAdmission("cq").
+					PodSets(utiltestingapi.MakePodSetAssignment("executor").
 						Assignment(corev1.ResourceCPU, "default", "1").
 						Count(5).
 						PartialPreemptionRetainedCount(2).
@@ -175,8 +175,8 @@ func TestHasPendingPreemptionRetainedCount(t *testing.T) {
 			reclaimablePodsGate: true,
 			workload: baseWl.Clone().
 				PodSets(*executor.Clone().Obj()).
-				Admission(utiltesting.MakeAdmission("cq").
-					PodSets(utiltesting.MakePodSetAssignment("executor").
+				Admission(utiltestingapi.MakeAdmission("cq").
+					PodSets(utiltestingapi.MakePodSetAssignment("executor").
 						Assignment(corev1.ResourceCPU, "default", "1").
 						Count(5).
 						PartialPreemptionRetainedCount(2).
