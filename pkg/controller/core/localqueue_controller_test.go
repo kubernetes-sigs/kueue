@@ -1375,13 +1375,6 @@ func TestLocalQueueReconcile(t *testing.T) {
 // recreate the series that stopping it cleared, and of a LocalQueue that
 // resumes after a sample taken while it was stopped.
 func TestLocalQueueReconcileAdmissionFairSharingUsageMetric(t *testing.T) {
-	lqWrapper := func() *utiltestingapi.LocalQueueWrapper {
-		return utiltestingapi.MakeLocalQueue("lq-afs-metric", "default").
-			ClusterQueue("cq-afs-metric").
-			FairSharing(&kueue.FairSharing{
-				Weight: new(resource.MustParse("2")),
-			})
-	}
 	cases := map[string]struct {
 		localQueue *kueue.LocalQueue
 		resume     bool
@@ -1389,18 +1382,36 @@ func TestLocalQueueReconcileAdmissionFairSharingUsageMetric(t *testing.T) {
 		wantUsage *float64
 	}{
 		"active LocalQueue": {
-			localQueue: lqWrapper().Active(metav1.ConditionTrue).Obj(),
+			localQueue: utiltestingapi.MakeLocalQueue("lq-afs-metric", "default").
+				ClusterQueue("cq-afs-metric").
+				FairSharing(&kueue.FairSharing{
+					Weight: new(resource.MustParse("2")),
+				}).
+				Active(metav1.ConditionTrue).
+				Obj(),
 			// One half-life decays cached usage to CPU=4 and GPU=2.
 			// Pending penalties add CPU=1 and GPU=1: ((4+1)*2 + (2+1)*10) / 2 = 20.
 			wantUsage: new(float64(20)),
 		},
 		"stopped LocalQueue": {
-			localQueue: lqWrapper().StopPolicy(kueue.Hold).Obj(),
+			localQueue: utiltestingapi.MakeLocalQueue("lq-afs-metric", "default").
+				ClusterQueue("cq-afs-metric").
+				FairSharing(&kueue.FairSharing{
+					Weight: new(resource.MustParse("2")),
+				}).
+				StopPolicy(kueue.Hold).
+				Obj(),
 		},
 		"LocalQueue resumed after a sample while stopped": {
-			localQueue: lqWrapper().StopPolicy(kueue.Hold).Obj(),
-			resume:     true,
-			wantUsage:  new(float64(20)),
+			localQueue: utiltestingapi.MakeLocalQueue("lq-afs-metric", "default").
+				ClusterQueue("cq-afs-metric").
+				FairSharing(&kueue.FairSharing{
+					Weight: new(resource.MustParse("2")),
+				}).
+				StopPolicy(kueue.Hold).
+				Obj(),
+			resume:    true,
+			wantUsage: new(float64(20)),
 		},
 	}
 	for name, tc := range cases {
