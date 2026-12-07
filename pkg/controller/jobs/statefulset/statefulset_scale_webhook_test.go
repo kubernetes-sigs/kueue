@@ -34,11 +34,12 @@ import (
 
 func TestScaleValidateUpdate(t *testing.T) {
 	testCases := map[string]struct {
-		sts         *appsv1.StatefulSet
-		oldReplicas int32
-		newReplicas int32
-		noop        bool
-		wantErr     error
+		sts                 *appsv1.StatefulSet
+		oldReplicas         int32
+		newReplicas         int32
+		scaleStatusReplicas int32
+		noop                bool
+		wantErr             error
 	}{
 		"reject resizing a managed StatefulSet": {
 			sts:         testingstatefulset.MakeStatefulSet("test-sts", "test-ns").Queue("test-queue").Replicas(3).Obj(),
@@ -60,6 +61,18 @@ func TestScaleValidateUpdate(t *testing.T) {
 			sts:         testingstatefulset.MakeStatefulSet("test-sts", "test-ns").Queue("test-queue").Replicas(0).Obj(),
 			oldReplicas: 0,
 			newReplicas: 3,
+		},
+		"reject scaling up while pods are still terminating": {
+			sts:                 testingstatefulset.MakeStatefulSet("test-sts", "test-ns").Queue("test-queue").Replicas(0).Obj(),
+			oldReplicas:         0,
+			newReplicas:         3,
+			scaleStatusReplicas: 1,
+			wantErr: field.ErrorList{
+				&field.Error{
+					Type:  field.ErrorTypeForbidden,
+					Field: replicasPath.String(),
+				},
+			}.ToAggregate(),
 		},
 		"allow resizing an unmanaged StatefulSet": {
 			sts:         testingstatefulset.MakeStatefulSet("test-sts", "test-ns").Replicas(3).Obj(),
@@ -100,6 +113,7 @@ func TestScaleValidateUpdate(t *testing.T) {
 			newScale := &autoscalingv1.Scale{
 				ObjectMeta: objectMeta,
 				Spec:       autoscalingv1.ScaleSpec{Replicas: tc.newReplicas},
+				Status:     autoscalingv1.ScaleStatus{Replicas: tc.scaleStatusReplicas},
 			}
 
 			ctx, _ := utiltesting.ContextWithLog(t)

@@ -54,6 +54,7 @@ func (wh *scaleWebhook) ValidateUpdate(ctx context.Context, oldScale, newScale *
 	oldSTS.Spec.Replicas = new(oldScale.Spec.Replicas)
 	newSTS := sts.DeepCopy()
 	newSTS.Spec.Replicas = new(newScale.Spec.Replicas)
+	newSTS.Status.Replicas = newScale.Status.Replicas
 	return wh.webhook.ValidateUpdate(ctx, oldSTS, newSTS)
 }
 
