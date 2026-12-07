@@ -974,22 +974,35 @@ func (s *TASFlavorSnapshot) FindTopologyAssignmentsForFlavor(ctx context.Context
 		option(opts)
 	}
 
-	result := make(map[kueue.PodSetReference]tasPodSetAssignmentResult)
-	assumedUsage := newAssumedUsage(opts.aggregatedDomainUsages)
+	state := &flavorAssignmentState{
+		opts:         opts,
+		assumedUsage: newAssumedUsage(opts.aggregatedDomainUsages),
+		result:       make(TASAssignmentsResult),
+	}
 	if opts.draChecker != nil {
 		// Devices the PodSets take in this call are taken only for the later PodSets of
 		// the same Workload.
-		defer assumedUsage.releaseDevices()
+		defer state.assumedUsage.releaseDevices()
 	}
 
 	groupsOrder, groupedTASRequests := groupByPodSetGroup(flavorTASRequests)
 	for i, groupKey := range groupsOrder {
 		laterGroups := i < len(groupsOrder)-1
-		if reason := s.findGroupAssignments(ctx, groupKey, groupedTASRequests[groupKey], assumedUsage, opts, laterGroups, result); reason != "" {
-			return result
+		if reason := s.findGroupAssignments(ctx, state, groupKey, groupedTASRequests[groupKey], laterGroups); reason != "" {
+			return state.result
 		}
 	}
-	return result
+	return state.result
+}
+
+// flavorAssignmentState is shared by the PodSet groups placed in one
+// FindTopologyAssignmentsForFlavor call.
+type flavorAssignmentState struct {
+	opts *findTopologyAssignmentsOption
+	// assumedUsage holds the usage of the PodSets already placed in this call.
+	assumedUsage *assumedUsage
+	// result holds the assignment, or the failure reason, of each PodSet.
+	result TASAssignmentsResult
 }
 
 // groupByPodSetGroup groups the TAS requests by PodSet group, and returns the
@@ -1008,17 +1021,16 @@ func groupByPodSetGroup(flavorTASRequests FlavorTASRequests) ([]utiltas.PodSetGr
 }
 
 // findGroupAssignments finds the assignments for the PodSets of one group,
-// records them in result and returns the failure reason, if any. laterGroups is
-// whether more PodSet groups of the Workload are placed in this flavor after this one.
+// records them in state.result and returns the failure reason, if any. laterGroups
+// is whether more PodSet groups of the Workload are placed in this flavor after this one.
 func (s *TASFlavorSnapshot) findGroupAssignments(
 	ctx context.Context,
+	state *flavorAssignmentState,
 	groupKey utiltas.PodSetGroupKey,
 	trs FlavorTASRequests,
-	assumedUsage *assumedUsage,
-	opts *findTopologyAssignmentsOption,
 	laterGroups bool,
-	result map[kueue.PodSetReference]tasPodSetAssignmentResult,
 ) string {
+	opts := state.opts
 	// opts.workload is unset on some call paths (e.g. simulateEmpty probing).
 	var wlObj *kueue.Workload
 	if opts.workload != nil {
@@ -1026,36 +1038,34 @@ func (s *TASFlavorSnapshot) findGroupAssignments(
 	}
 	// Without an admission there is nothing to replace; take the fresh-placement path.
 	if workload.HasUnhealthyNodes(wlObj) && wlObj.Status.Admission != nil {
-		return s.replaceUnhealthyNodesInGroup(ctx, groupKey, trs, assumedUsage, opts, laterGroups, result)
+		return s.replaceUnhealthyNodesInGroup(ctx, state, groupKey, trs, laterGroups)
 	}
 
 	if features.Enabled(features.ElasticJobsViaWorkloadSlicesWithTAS) {
 		leader, workers := findLeaderAndWorkers(trs)
-		elasticResult := s.handleElasticWorkload(ctx, workers, leader, assumedUsage, opts, laterGroups)
+		elasticResult := s.handleElasticWorkload(ctx, workers, leader, state.assumedUsage, opts, laterGroups)
 		if elasticResult.applied {
-			maps.Copy(result, elasticResult.assignments)
+			maps.Copy(state.result, elasticResult.assignments)
 			return elasticResult.assignments[workers.PodSet.Name].FailureReason
 		}
 	}
 
 	// Normal path: no previous assignment or stale assignment
-	return s.assignPodSetGroup(ctx, trs, assumedUsage, opts, opts.topologySpreadCounts[groupKey], laterGroups, result)
+	return s.assignPodSetGroup(ctx, state, trs, opts.topologySpreadCounts[groupKey], laterGroups)
 }
 
 // replaceUnhealthyNodesInGroup moves the Pods of an admitted PodSet group off
-// the unhealthy nodes, records the assignments in result and returns the failure
-// reason, if any. laterGroups is whether more PodSet groups of the Workload are
-// placed in this flavor after this one.
+// the unhealthy nodes, records the assignments in state.result and returns the
+// failure reason, if any. laterGroups is whether more PodSet groups of the
+// Workload are placed in this flavor after this one.
 func (s *TASFlavorSnapshot) replaceUnhealthyNodesInGroup(
 	ctx context.Context,
+	state *flavorAssignmentState,
 	groupKey utiltas.PodSetGroupKey,
 	trs FlavorTASRequests,
-	assumedUsage *assumedUsage,
-	opts *findTopologyAssignmentsOption,
 	laterGroups bool,
-	result map[kueue.PodSetReference]tasPodSetAssignmentResult,
 ) string {
-	wlObj := opts.workload.Obj
+	wlObj := state.opts.workload.Obj
 	// When no Pod of the PodSet group remains on a healthy node, nothing pins the
 	// group to a domain. Replacing each PodSet on its own could then pick a different
 	// domain for each, so the group is placed again as a whole. A single PodSet has
@@ -1063,17 +1073,17 @@ func (s *TASFlavorSnapshot) replaceUnhealthyNodesInGroup(
 	if len(trs) > 1 && len(groupDomainsOnHealthyNodes(wlObj, groupKey, "")) == 0 {
 		log.FromContext(ctx).V(3).Info("Placing the PodSet group again, none of its Pods remain on a healthy node", "unhealthyNode", workload.FirstUnhealthyNodeName(wlObj))
 		// Node replacement repairs an admitted Workload, so it does not apply topology spreading.
-		return s.assignPodSetGroup(ctx, withAdmittedCounts(wlObj, trs), assumedUsage, opts, nil, laterGroups, result)
+		return s.assignPodSetGroup(ctx, state, withAdmittedCounts(wlObj, trs), nil, laterGroups)
 	}
-	if opts.draChecker != nil {
+	if draChecker := state.opts.draChecker; draChecker != nil {
 		// The leader takes its devices first, as it does when the Pods are counted.
-		if leader, workers := findLeaderAndWorkers(trs); leader != nil && opts.draChecker.UsesDevices(&leader.PodSet.Template.Spec) {
+		if leader, workers := findLeaderAndWorkers(trs); leader != nil && draChecker.UsesDevices(&leader.PodSet.Template.Spec) {
 			trs = FlavorTASRequests{*leader, workers}
 		}
 	}
 	for i, tr := range trs {
 		laterPodSets := laterGroups || i < len(trs)-1
-		if reason := s.replaceUnhealthyNodesInPodSet(ctx, groupKey, &tr, assumedUsage, opts, laterPodSets, result); reason != "" {
+		if reason := s.replaceUnhealthyNodesInPodSet(ctx, state, groupKey, &tr, laterPodSets); reason != "" {
 			return reason
 		}
 	}
@@ -1081,25 +1091,24 @@ func (s *TASFlavorSnapshot) replaceUnhealthyNodesInGroup(
 }
 
 // replaceUnhealthyNodesInPodSet moves the Pods of one admitted PodSet off the
-// unhealthy nodes, records the assignment in result and returns the failure
+// unhealthy nodes, records the assignment in state.result and returns the failure
 // reason, if any. laterPodSets is whether more PodSets of the Workload are placed
 // in this flavor after this one.
 func (s *TASFlavorSnapshot) replaceUnhealthyNodesInPodSet(
 	ctx context.Context,
+	state *flavorAssignmentState,
 	groupKey utiltas.PodSetGroupKey,
 	tr *TASPodSetRequests,
-	assumedUsage *assumedUsage,
-	opts *findTopologyAssignmentsOption,
 	laterPodSets bool,
-	result map[kueue.PodSetReference]tasPodSetAssignmentResult,
 ) string {
+	opts := state.opts
 	wlObj := opts.workload.Obj
 	psa := findPSA(wlObj, tr.PodSet.Name)
 	if psa == nil || psa.TopologyAssignment == nil {
 		return ""
 	}
 	if shouldKeepExistingAssignment(wlObj, psa) {
-		result[tr.PodSet.Name] = tasPodSetAssignmentResult{TopologyAssignment: utiltas.InternalFrom(psa.TopologyAssignment)}
+		state.result[tr.PodSet.Name] = tasPodSetAssignmentResult{TopologyAssignment: utiltas.InternalFrom(psa.TopologyAssignment)}
 		return ""
 	}
 	// We deepCopy the existing TopologyAssignment, so if we delete unwanted domain,
@@ -1112,50 +1121,60 @@ func (s *TASFlavorSnapshot) replaceUnhealthyNodesInPodSet(
 		utiltas.InternalFrom(existingAssignment),
 		groupAnchor,
 		opts.workload,
-		assumedUsage,
+		state.assumedUsage,
 		opts.nodesEvaluator,
 		opts.draChecker,
 	)
-	result[tr.PodSet.Name] = tasPodSetAssignmentResult{TopologyAssignment: newAssignment, FailureReason: reason}
+	state.result[tr.PodSet.Name] = tasPodSetAssignmentResult{TopologyAssignment: newAssignment, FailureReason: reason}
 	if reason != "" {
 		return reason
 	}
 	log.FromContext(ctx).V(4).Info("Found replacement assignment for workload", "previousAssignment", existingAssignment, "assignment", newAssignment)
-	s.addAssumedUsage(assumedUsage, replacementAssignment, tr)
+	s.addAssumedUsage(state.assumedUsage, replacementAssignment, tr)
 	// TAS usage does not carry devices, so the replacement Pods take them for the
 	// PodSets replaced after them.
 	if opts.draChecker != nil && laterPodSets {
-		s.reserveDevices(
-			ctx,
-			assumedUsage,
-			FlavorTASRequests{*tr},
-			map[kueue.PodSetReference]*utiltas.TopologyAssignment{tr.PodSet.Name: replacementAssignment},
-			nil,
-			opts.workload,
-			opts.draChecker,
-		)
+		s.reservePodSetDevices(ctx, state, tr, replacementAssignment)
 	}
 	return ""
 }
 
+// reservePodSetDevices takes the devices of one PodSet just placed with
+// assignment, so that the PodSets placed after it do not count them as free.
+func (s *TASFlavorSnapshot) reservePodSetDevices(
+	ctx context.Context,
+	state *flavorAssignmentState,
+	tr *TASPodSetRequests,
+	assignment *utiltas.TopologyAssignment,
+) {
+	s.reserveDevices(
+		ctx,
+		state.assumedUsage,
+		FlavorTASRequests{*tr},
+		map[kueue.PodSetReference]*utiltas.TopologyAssignment{tr.PodSet.Name: assignment},
+		nil,
+		state.opts.workload,
+		state.opts.draChecker,
+	)
+}
+
 // assignPodSetGroup places the PodSets of one group together, records their
-// assignments in result and returns the failure reason, if any. laterGroups is whether
-// more PodSet groups of the Workload are placed in this flavor after this one.
+// assignments in state.result and returns the failure reason, if any. laterGroups
+// is whether more PodSet groups of the Workload are placed in this flavor after this one.
 func (s *TASFlavorSnapshot) assignPodSetGroup(
 	ctx context.Context,
+	state *flavorAssignmentState,
 	trs FlavorTASRequests,
-	assumedUsage *assumedUsage,
-	opts *findTopologyAssignmentsOption,
 	podSetGroupCounts *SpreadTreeCount,
 	laterGroups bool,
-	result map[kueue.PodSetReference]tasPodSetAssignmentResult,
 ) string {
+	opts := state.opts
 	leader, workers := findLeaderAndWorkers(trs)
 	assignments, leafAssignments, reason := s.findTopologyAssignment(
 		ctx,
 		workers,
 		leader,
-		assumedUsage,
+		state.assumedUsage,
 		opts.simulateEmpty,
 		"",
 		opts.workload,
@@ -1165,18 +1184,18 @@ func (s *TASFlavorSnapshot) assignPodSetGroup(
 	)
 	for _, tr := range trs {
 		podSetName := tr.PodSet.Name
-		result[podSetName] = tasPodSetAssignmentResult{TopologyAssignment: assignments[podSetName], FailureReason: reason}
+		state.result[podSetName] = tasPodSetAssignmentResult{TopologyAssignment: assignments[podSetName], FailureReason: reason}
 	}
 
 	if reason != "" {
 		return reason
 	}
 	for _, tr := range trs {
-		s.addAssumedUsageForCycle(assumedUsage, assignments[tr.PodSet.Name], leafAssignments[tr.PodSet.Name], &tr)
+		s.addAssumedUsageForCycle(state.assumedUsage, assignments[tr.PodSet.Name], leafAssignments[tr.PodSet.Name], &tr)
 	}
 	// Only the later groups read the devices this group takes.
 	if opts.draChecker != nil && laterGroups {
-		s.reserveDevices(ctx, assumedUsage, trs, assignments, leafAssignments, opts.workload, opts.draChecker)
+		s.reserveDevices(ctx, state.assumedUsage, trs, assignments, leafAssignments, opts.workload, opts.draChecker)
 	}
 	return ""
 }
