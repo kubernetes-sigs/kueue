@@ -356,9 +356,9 @@ var _ = ginkgo.Describe("PreemptionLimit on a follower", func() {
 		ginkgo.By("tracking the PreemptionLimit on the follower", func() {
 			gomega.Expect(follower.elected()).To(gomega.BeFalse())
 			// Counts is nil for a PreemptionLimit that is not tracked.
-			gomega.Eventually(func() bool {
-				return follower.limits.Counts(time.Now(), limitRef) != nil
-			}, behavioral.Timeout, behavioral.ShortInterval).Should(gomega.BeTrue())
+			gomega.Eventually(func(g gomega.Gomega) {
+				g.Expect(follower.limits.Counts(time.Now(), limitRef)).NotTo(gomega.BeNil())
+			}, behavioral.Timeout, behavioral.ShortInterval).Should(gomega.Succeed())
 			gomega.Expect(follower.elected()).To(gomega.BeFalse())
 		})
 
