@@ -1375,22 +1375,30 @@ func TestLocalQueueReconcile(t *testing.T) {
 // recreate the series that stopping it cleared, and of a LocalQueue that
 // resumes after a sample taken while it was stopped.
 func TestLocalQueueReconcileAdmissionFairSharingUsageMetric(t *testing.T) {
+	lqWrapper := func() *utiltestingapi.LocalQueueWrapper {
+		return utiltestingapi.MakeLocalQueue("lq-afs-metric", "default").
+			ClusterQueue("cq-afs-metric").
+			FairSharing(&kueue.FairSharing{
+				Weight: new(resource.MustParse("2")),
+			})
+	}
 	cases := map[string]struct {
-		stopPolicy *kueue.StopPolicy
+		localQueue *kueue.LocalQueue
 		resume     bool
 		// wantUsage is nil when no series is expected.
 		wantUsage *float64
 	}{
 		"active LocalQueue": {
+			localQueue: lqWrapper().Active(metav1.ConditionTrue).Obj(),
 			// One half-life decays cached usage to CPU=4 and GPU=2.
 			// Pending penalties add CPU=1 and GPU=1: ((4+1)*2 + (2+1)*10) / 2 = 20.
 			wantUsage: new(float64(20)),
 		},
 		"stopped LocalQueue": {
-			stopPolicy: new(kueue.Hold),
+			localQueue: lqWrapper().StopPolicy(kueue.Hold).Obj(),
 		},
 		"LocalQueue resumed after a sample while stopped": {
-			stopPolicy: new(kueue.Hold),
+			localQueue: lqWrapper().StopPolicy(kueue.Hold).Obj(),
 			resume:     true,
 			wantUsage:  new(float64(20)),
 		},
@@ -1410,17 +1418,7 @@ func TestLocalQueueReconcileAdmissionFairSharingUsageMetric(t *testing.T) {
 			clusterQueue := utiltestingapi.MakeClusterQueue("cq-afs-metric").
 				Active(metav1.ConditionTrue).
 				Obj()
-			lqWrapper := utiltestingapi.MakeLocalQueue("lq-afs-metric", "default").
-				ClusterQueue("cq-afs-metric").
-				FairSharing(&kueue.FairSharing{
-					Weight: new(resource.MustParse("2")),
-				})
-			if tc.stopPolicy != nil {
-				lqWrapper = lqWrapper.StopPolicy(*tc.stopPolicy)
-			} else {
-				lqWrapper = lqWrapper.Active(metav1.ConditionTrue)
-			}
-			localQueue := lqWrapper.Obj()
+			localQueue := tc.localQueue.DeepCopy()
 			lqKey := utilqueue.Key(localQueue)
 			defer kueuemetrics.ClearLocalQueueMetrics(kueuemetrics.LocalQueueReference{
 				Name:      kueue.LocalQueueName(localQueue.Name),
@@ -1446,7 +1444,8 @@ func TestLocalQueueReconcileAdmissionFairSharingUsageMetric(t *testing.T) {
 			if err := qManager.AddClusterQueue(ctx, clusterQueue); err != nil {
 				t.Fatalf("Unexpected error: %v", err)
 			}
-			if tc.stopPolicy == nil {
+			// Like the Create handler, only a LocalQueue that isn't stopped joins the queue manager.
+			if localQueue.Spec.StopPolicy == nil {
 				if err := qManager.AddLocalQueue(ctx, localQueue); err != nil {
 					t.Fatalf("Unexpected error: %v", err)
 				}
