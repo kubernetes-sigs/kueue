@@ -2825,7 +2825,7 @@ func generatePodsReadyCondition(ctx context.Context, c client.Client, job Generi
 	}
 
 	podsReadyCond := apimeta.FindStatusCondition(wl.Status.Conditions, kueue.WorkloadPodsReady)
-	podsReady := job.PodsReady(ctx, c, WithWorkload(wl))
+	podsReady, notReadyDetails := job.PodsReady(ctx, c, WithWorkload(wl))
 	if logV := log.V(5); logV.Enabled() {
 		if podsReadyCond != nil {
 			logV = logV.WithValues("previousPodsReadyStatus", podsReadyCond.Status, "previousPodsReadyReason", podsReadyCond.Reason)
@@ -2854,10 +2854,8 @@ func generatePodsReadyCondition(ctx context.Context, c client.Client, job Generi
 	default:
 		cond = waitForSchedulingOrStartPodsReadyCondition(wl, clock, podsScheduledTracking)
 	}
-	if jd, ok := job.(JobWithPodsNotReadyDetails); ok {
-		if details := jd.PodsNotReadyDetails(); details != "" {
-			cond.Message += "; " + details
-		}
+	if notReadyDetails != "" {
+		cond.Message += "; " + notReadyDetails
 	}
 	return cond
 }

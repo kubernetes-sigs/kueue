@@ -438,7 +438,7 @@ func (j *Job) Finished(ctx context.Context) (message string, success, finished b
 	return "", true, false
 }
 
-func (j *Job) PodsReady(_ context.Context, _ client.Client, options ...jobframework.PodsReadyOption) bool {
+func (j *Job) PodsReady(_ context.Context, _ client.Client, options ...jobframework.PodsReadyOption) (bool, string) {
 	ready := ptr.Deref(j.Status.Ready, 0)
 	uncountedTerminatedSucceeded := 0
 	if j.Status.UncountedTerminatedPods != nil {
@@ -456,7 +456,7 @@ func (j *Job) PodsReady(_ context.Context, _ client.Client, options ...jobframew
 			}
 		}
 	}
-	return j.Status.Succeeded+ready+int32(uncountedTerminatedSucceeded) >= target
+	return j.Status.Succeeded+ready+int32(uncountedTerminatedSucceeded) >= target, ""
 }
 
 func (j *Job) CanDefaultManagedBy() bool {

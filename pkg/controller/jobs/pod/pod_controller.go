@@ -561,15 +561,15 @@ func (p *Pod) isPodReadyOrSucceeded(pod *corev1.Pod) bool {
 // of ready (or succeeded) pods. For pod groups (plain Pod groups, StatefulSet,
 // LeaderWorkerSet), the not-ready count is evaluated across all pods in the
 // group without distinguishing between PodSet roles (e.g., leader vs. worker).
-func (p *Pod) PodsReady(ctx context.Context, _ client.Client, _ ...jobframework.PodsReadyOption) bool {
+func (p *Pod) PodsReady(ctx context.Context, _ client.Client, _ ...jobframework.PodsReadyOption) (bool, string) {
 	if !p.isGroup {
-		return p.isPodReadyOrSucceeded(&p.pod)
+		return p.isPodReadyOrSucceeded(&p.pod), ""
 	}
 
 	tc, err := p.groupTotalCount()
 	if err != nil {
 		ctrl.LoggerFrom(ctx).Error(err, "Failed to get group total count for PodsReady check")
-		return false
+		return false, ""
 	}
 	allowedNotReady := p.groupMaxNotReadyCount(tc)
 
@@ -589,9 +589,9 @@ func (p *Pod) PodsReady(ctx context.Context, _ client.Client, _ ...jobframework.
 				"totalPods", tc,
 			)
 		}
-		return true
+		return true, ""
 	}
-	return false
+	return false, ""
 }
 
 // GVK returns GVK (Group Version Kind) for the job.

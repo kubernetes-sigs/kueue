@@ -79,7 +79,6 @@ type JobSet jobsetapi.JobSet
 var _ jobframework.GenericJob = (*JobSet)(nil)
 var _ jobframework.JobWithReclaimablePods = (*JobSet)(nil)
 var _ jobframework.JobWithManagedBy = (*JobSet)(nil)
-var _ jobframework.JobWithPodsNotReadyDetails = (*JobSet)(nil)
 
 func fromObject(obj runtime.Object) *JobSet {
 	return (*JobSet)(obj.(*jobsetapi.JobSet))
@@ -185,23 +184,11 @@ func (j *JobSet) Finished(ctx context.Context) (message string, success, finishe
 	return message, success, false
 }
 
-func (j *JobSet) PodsReady(ctx context.Context, _ client.Client, _ ...jobframework.PodsReadyOption) bool {
-	var replicas int32
-	for _, replicatedJob := range j.Spec.ReplicatedJobs {
-		replicas += replicatedJob.Replicas
-	}
-	var readyReplicas int32
-	for _, replicatedJobStatus := range j.Status.ReplicatedJobsStatus {
-		readyReplicas += replicatedJobStatus.Ready + replicatedJobStatus.Succeeded
-	}
-	return replicas == readyReplicas
-}
-
-// PodsNotReadyDetails lists, in spec order, the replicatedJobs whose ready plus
-// succeeded child Jobs are below the desired replicas, counted as in PodsReady.
-// Only names are listed, so the Workload is patched when the not-ready set
-// changes rather than on every ready-count change.
-func (j *JobSet) PodsNotReadyDetails() string {
+// PodsReady reports whether every replicatedJob has ready plus succeeded child
+// Jobs at or above its desired replicas. When not, it lists the not-ready
+// replicatedJobs in spec order. Only names are listed, so the Workload is
+// patched when the not-ready set changes rather than on every ready-count change.
+func (j *JobSet) PodsReady(ctx context.Context, _ client.Client, _ ...jobframework.PodsReadyOption) (bool, string) {
 	statuses := slices.ToRefMap(j.Status.ReplicatedJobsStatus, func(s *jobsetapi.ReplicatedJobStatus) string { return s.Name })
 	var notReady []string
 	for _, rj := range j.Spec.ReplicatedJobs {
@@ -214,9 +201,9 @@ func (j *JobSet) PodsNotReadyDetails() string {
 		}
 	}
 	if len(notReady) == 0 {
-		return ""
+		return true, ""
 	}
-	return "replicatedJobs not ready: " + strings.Join(notReady, ", ")
+	return false, "replicatedJobs not ready: " + strings.Join(notReady, ", ")
 }
 
 func (j *JobSet) ReclaimablePods(ctx context.Context, _ client.Client) ([]kueue.ReclaimablePod, error) {

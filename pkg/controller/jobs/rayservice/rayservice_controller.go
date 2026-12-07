@@ -208,8 +208,8 @@ func (j *RayService) SetManagedBy(managedBy *string) {
 	j.Spec.ManagedBy = managedBy
 }
 
-func (j *RayService) PodsReady(ctx context.Context, _ client.Client, _ ...jobframework.PodsReadyOption) bool {
-	return meta.IsStatusConditionTrue(j.Status.Conditions, string(rayv1.RayServiceReady))
+func (j *RayService) PodsReady(ctx context.Context, _ client.Client, _ ...jobframework.PodsReadyOption) (bool, string) {
+	return meta.IsStatusConditionTrue(j.Status.Conditions, string(rayv1.RayServiceReady)), ""
 }
 
 func (j *RayService) GetCustomAnnotations(ctx context.Context, c client.Client) (map[string]string, error) {

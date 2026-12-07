@@ -174,7 +174,7 @@ func TestPodsReady(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			ctx, _ := utiltesting.ContextWithLog(t)
 			var genericJob jobframework.GenericJob = &tc.job
-			got := genericJob.PodsReady(ctx, nil)
+			got, _ := genericJob.PodsReady(ctx, nil)
 			if tc.want != got {
 				t.Errorf("Unexpected response (want: %v, got: %v)", tc.want, got)
 			}
@@ -294,7 +294,7 @@ func TestPodsReadyWithElasticWorkloadSlice(t *testing.T) {
 			jj := (*Job)(j.Obj())
 
 			ctx, _ := utiltesting.ContextWithLog(t)
-			if got := jj.PodsReady(ctx, nil, jobframework.WithWorkload(tc.workload)); got != tc.wantPodsReady {
+			if got, _ := jj.PodsReady(ctx, nil, jobframework.WithWorkload(tc.workload)); got != tc.wantPodsReady {
 				t.Errorf("Unexpected PodsReady (want: %v, got: %v)", tc.wantPodsReady, got)
 			}
 		})

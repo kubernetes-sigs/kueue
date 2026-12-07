@@ -406,7 +406,7 @@ func TestPodsReady(t *testing.T) {
 				pod.isGroup = true
 				pod.list = corev1.PodList{Items: tc.groupPods}
 			}
-			got := pod.PodsReady(ctx, nil)
+			got, _ := pod.PodsReady(ctx, nil)
 			if tc.want != got {
 				t.Errorf("Unexpected response (want: %v, got: %v)", tc.want, got)
 			}

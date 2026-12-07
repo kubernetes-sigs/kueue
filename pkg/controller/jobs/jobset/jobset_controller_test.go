@@ -111,7 +111,7 @@ func TestPodsReady(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			jobSet := (JobSet)(tc.jobSet)
 			ctx, _ := utiltesting.ContextWithLog(t)
-			got := jobSet.PodsReady(ctx, nil)
+			got, _ := jobSet.PodsReady(ctx, nil)
 			if tc.want != got {
 				t.Errorf("Unexpected response (want: %v, got: %v)", tc.want, got)
 			}
@@ -119,10 +119,11 @@ func TestPodsReady(t *testing.T) {
 	}
 }
 
-func TestPodsNotReadyDetails(t *testing.T) {
+func TestPodsReadyDetails(t *testing.T) {
 	testcases := map[string]struct {
 		replicatedJobs []testingjobset.ReplicatedJobRequirements
 		jobsStatus     []jobset.ReplicatedJobStatus
+		wantReady      bool
 		want           string
 	}{
 		"all replicated jobs are ready or succeeded": {
@@ -144,7 +145,8 @@ func TestPodsNotReadyDetails(t *testing.T) {
 				{Name: "driver", Ready: 1},
 				{Name: "workers", Ready: 3, Succeeded: 1},
 			},
-			want: "",
+			wantReady: true,
+			want:      "",
 		},
 		"one replicated job is partially ready": {
 			replicatedJobs: []testingjobset.ReplicatedJobRequirements{
@@ -245,6 +247,63 @@ func TestPodsNotReadyDetails(t *testing.T) {
 			},
 			want: "replicatedJobs not ready: workers",
 		},
+		"surplus in one replicated job does not hide a not-ready one": {
+			replicatedJobs: []testingjobset.ReplicatedJobRequirements{
+				{
+					Name:        "driver",
+					Replicas:    1,
+					Parallelism: 1,
+					Completions: 1,
+				},
+				{
+					Name:        "workers",
+					Replicas:    2,
+					Parallelism: 1,
+					Completions: 1,
+				},
+			},
+			jobsStatus: []jobset.ReplicatedJobStatus{
+				{Name: "driver", Ready: 1, Succeeded: 1},
+				{Name: "workers", Ready: 1},
+			},
+			want: "replicatedJobs not ready: workers",
+		},
+		"status of a replicated job missing from spec is ignored": {
+			replicatedJobs: []testingjobset.ReplicatedJobRequirements{
+				{
+					Name:        "driver",
+					Replicas:    1,
+					Parallelism: 1,
+					Completions: 1,
+				},
+				{
+					Name:        "workers",
+					Replicas:    1,
+					Parallelism: 1,
+					Completions: 1,
+				},
+			},
+			jobsStatus: []jobset.ReplicatedJobStatus{
+				{Name: "driver", Ready: 1},
+				{Name: "removed", Ready: 1},
+			},
+			want: "replicatedJobs not ready: workers",
+		},
+		"every replicated job ready while the summed count exceeds replicas": {
+			replicatedJobs: []testingjobset.ReplicatedJobRequirements{
+				{
+					Name:        "driver",
+					Replicas:    1,
+					Parallelism: 1,
+					Completions: 1,
+				},
+			},
+			jobsStatus: []jobset.ReplicatedJobStatus{
+				{Name: "driver", Ready: 1, Succeeded: 1},
+			},
+			wantReady: true,
+			want:      "",
+		},
 	}
 
 	for name, tc := range testcases {
@@ -253,8 +312,10 @@ func TestPodsNotReadyDetails(t *testing.T) {
 				ReplicatedJobs(tc.replicatedJobs...).
 				JobsStatus(tc.jobsStatus...).
 				Obj())
-			if got := jobSet.PodsNotReadyDetails(); got != tc.want {
-				t.Errorf("PodsNotReadyDetails() = %q, want %q", got, tc.want)
+			ctx, _ := utiltesting.ContextWithLog(t)
+			gotReady, got := jobSet.PodsReady(ctx, nil)
+			if gotReady != tc.wantReady || got != tc.want {
+				t.Errorf("PodsReady() = (%v, %q), want (%v, %q)", gotReady, got, tc.wantReady, tc.want)
 			}
 		})
 	}

@@ -66,12 +66,15 @@ type GenericJob interface {
 	// IsActive returns true if there are any running pods.
 	IsActive() bool
 
-	// PodsReady indicates whether all job-derived pods are ready.
+	// PodsReady indicates whether all job-derived pods are ready. When they are
+	// not, it may also return a short, deterministic description of the parts that
+	// are not ready, which is appended to the PodsReady=False condition message;
+	// return an empty string if there is nothing to add.
 	// For an elastic job, it should only consider the Pods admitted by the latest
 	// admitted Workload slice, and ignore the Pods of a pending scale-up, such as
 	// scheduling-gated Pods. While a replacement slice is pending, Kueue records
 	// PodsReady on the admitted slice and evaluates the PodsReady timeout there.
-	PodsReady(ctx context.Context, c client.Client, options ...PodsReadyOption) bool
+	PodsReady(ctx context.Context, c client.Client, options ...PodsReadyOption) (bool, string)
 
 	// GVK returns the GroupVersionKind for the job.
 	GVK() schema.GroupVersionKind
@@ -230,15 +233,6 @@ type ComposableJob interface {
 type JobWithCustomWorkloadConditions interface {
 	// CustomWorkloadConditions returns custom workload conditions and whether the status changed.
 	CustomWorkloadConditions(wl *kueue.Workload) ([]metav1.Condition, bool)
-}
-
-// JobWithPodsNotReadyDetails is an optional interface that should be implemented
-// by generic jobs that can explain which of their parts are not ready yet.
-type JobWithPodsNotReadyDetails interface {
-	// PodsNotReadyDetails returns a short, deterministic description of the parts
-	// of the job that are not ready, or an empty string if there is nothing to add.
-	// It is appended to the PodsReady=False condition message.
-	PodsNotReadyDetails() string
 }
 
 // JobWithCustomEquivalenceOptions is an optional interface that should be implemented
