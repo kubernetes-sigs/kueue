@@ -33,7 +33,7 @@ linters:
     errorlint:
       errorf: true
       errorf-multi: true
-      asserts: false
+      asserts: true
       comparison: true
     gocritic:
       enabled-checks:
