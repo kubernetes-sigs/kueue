@@ -22,7 +22,7 @@ PROVIDER=${PROVIDER:=gke}
 
 export EXEC_DEPLOYMENT_YAML="$CL2_HOME_DIR/pkg/execservice/manifest/exec_deployment.yaml"
 
-cp -r "$CL2_HOME_DIR/pkg/prometheus/manifests/" tmp_manifests
+cp -R "$CL2_HOME_DIR/pkg/prometheus/manifests/" tmp_manifests
 trap 'rm -r tmp_manifests' EXIT
 
 PROMETHEUS_MANIFEST_PATH=$(pwd)/tmp_manifests
