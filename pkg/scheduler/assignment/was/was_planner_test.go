@@ -45,6 +45,7 @@ import (
 	kueue "sigs.k8s.io/kueue/apis/kueue/v1beta2"
 	schdcache "sigs.k8s.io/kueue/pkg/cache/scheduler"
 	"sigs.k8s.io/kueue/pkg/cache/scheduler/simulator"
+	simulatortesting "sigs.k8s.io/kueue/pkg/cache/scheduler/simulator/testing"
 	wascache "sigs.k8s.io/kueue/pkg/cache/scheduler/was"
 	"sigs.k8s.io/kueue/pkg/features"
 	"sigs.k8s.io/kueue/pkg/resources"
@@ -310,7 +311,7 @@ func newTestSnapshot(ctx context.Context, t *testing.T, log logr.Logger, flavorQ
 	if err != nil {
 		t.Fatalf("NewWASSimulatorFactory failed: %v", err)
 	}
-	cache := schdcache.New(utiltesting.NewFakeClient(), schdcache.WithSimulatorFactory(simFactory))
+	cache := schdcache.New(utiltesting.NewFakeClient(), schdcache.WithSimulatorFactory(simulatortesting.WrapFactoryForTest(t, simFactory)))
 	for _, fq := range flavorQuotas {
 		cache.AddOrUpdateResourceFlavor(log, utiltestingapi.MakeResourceFlavor(string(fq.Name)).
 			NodeLabel("tas", string(fq.Name)).TopologyName("topology").Obj())
@@ -1539,7 +1540,7 @@ func TestPlan_PreemptionStrategies(t *testing.T) {
 			if err != nil {
 				t.Fatalf("NewWASSimulatorFactory failed: %v", err)
 			}
-			cache := schdcache.New(utiltesting.NewFakeClient(), schdcache.WithSimulatorFactory(simFactory))
+			cache := schdcache.New(utiltesting.NewFakeClient(), schdcache.WithSimulatorFactory(simulatortesting.WrapFactoryForTest(t, simFactory)))
 			cache.AddOrUpdateResourceFlavor(log, utiltestingapi.MakeResourceFlavor(testFlavor).
 				NodeLabel("tas", testFlavor).TopologyName("topology").Obj())
 			cache.AddOrUpdateTopology(log, utiltestingapi.MakeTopology("topology").Levels(testBlockLabel, corev1.LabelHostname).Obj())
