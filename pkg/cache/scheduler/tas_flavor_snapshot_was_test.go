@@ -27,6 +27,7 @@ import (
 	kueue "sigs.k8s.io/kueue/apis/kueue/v1beta2"
 	"sigs.k8s.io/kueue/pkg/cache/scheduler/podtracker"
 	"sigs.k8s.io/kueue/pkg/cache/scheduler/simulator"
+	simulatortesting "sigs.k8s.io/kueue/pkg/cache/scheduler/simulator/testing"
 	"sigs.k8s.io/kueue/pkg/cache/scheduler/was"
 	"sigs.k8s.io/kueue/pkg/features"
 	"sigs.k8s.io/kueue/pkg/resources"
@@ -70,6 +71,7 @@ func wasSnapshotWithVictim(t *testing.T, ns, name string) (*TASFlavorSnapshot, s
 	if err != nil {
 		t.Fatalf("NewSimulator() error = %v", err)
 	}
+	schedulerSimulator, _ = simulatortesting.WrapForTest(t, schedulerSimulator)
 	tree := newTopologyTree([]string{wasRackLabel, corev1.LabelHostname}, nodes, 0)
 	return newTASFlavorSnapshot(log, flavorInformation{TopologyName: "tas-topology"}, tree), schedulerSimulator
 }

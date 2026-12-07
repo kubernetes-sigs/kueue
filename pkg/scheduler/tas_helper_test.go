@@ -203,7 +203,7 @@ func runScheduleForTASCases(t *testing.T, queues []kueue.LocalQueue, now time.Ti
 						if err != nil {
 							t.Fatalf("Failed to initialize WAS scheduling simulator: %v", err)
 						}
-						cacheOptions = append(cacheOptions, schdcache.WithSimulatorFactory(simulatorFactory))
+						cacheOptions = append(cacheOptions, schdcache.WithSimulatorFactory(&contractCheckingSimulatorFactory{Factory: simulatorFactory, t: t}))
 					}
 					cqCache := schdcache.New(cl, cacheOptions...)
 					fakeClock := testingclock.NewFakeClock(now)
