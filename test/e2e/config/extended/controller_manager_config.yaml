@@ -45,8 +45,6 @@ integrations:
   # workloadLabelSelectors can group Workloads by it.
   - "spread-group"
 featureGates:
-  LocalQueueMetrics: true
-  ElasticJobsViaWorkloadSlices: true
   ElasticJobsViaWorkloadSlicesWithPartialReplicaScaleUp: true
   PartialPreemption: true
   ConcurrentAdmission: true
