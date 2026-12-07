@@ -145,30 +145,38 @@ func (f *fakeFactory) NewSimulator(context.Context, []*corev1.Node, *podtracker.
 }
 
 func TestWrapFactoryForTest(t *testing.T) {
-	t.Run("wraps created simulators", func(t *testing.T) {
-		tb := &countingReporter{}
-		factory := WrapFactoryForTest(tb, &fakeFactory{sim: &fakeSimulator{simulateSkipFn: true}})
-		sim, err := factory.NewSimulator(t.Context(), nil, nil)
-		if err != nil {
-			t.Fatalf("NewSimulator() error = %v", err)
-		}
-		_ = sim.Simulate(t.Context(), func() {})
-		if tb.errors != 1 {
-			t.Errorf("expected 1 contract violation, got %d", tb.errors)
-		}
-	})
-
-	t.Run("passes factory errors through", func(t *testing.T) {
-		wantErr := errors.New("boom")
-		factory := WrapFactoryForTest(nil, &fakeFactory{err: wantErr})
-		sim, err := factory.NewSimulator(t.Context(), nil, nil)
-		if !errors.Is(err, wantErr) {
-			t.Errorf("NewSimulator() error = %v, want %v", err, wantErr)
-		}
-		if sim != nil {
-			t.Errorf("NewSimulator() simulator = %v, want nil", sim)
-		}
-	})
+	errBoom := errors.New("boom")
+	cases := map[string]struct {
+		factory        *fakeFactory
+		wantErr        error
+		wantViolations int
+	}{
+		"wraps created simulators": {
+			factory:        &fakeFactory{sim: &fakeSimulator{simulateSkipFn: true}},
+			wantViolations: 1,
+		},
+		"passes factory errors through": {
+			factory: &fakeFactory{err: errBoom},
+			wantErr: errBoom,
+		},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			tb := &countingReporter{}
+			sim, err := WrapFactoryForTest(tb, tc.factory).NewSimulator(t.Context(), nil, nil)
+			if !errors.Is(err, tc.wantErr) {
+				t.Fatalf("NewSimulator() error = %v, want %v", err, tc.wantErr)
+			}
+			if err == nil {
+				_ = sim.Simulate(t.Context(), func() {})
+			} else if sim != nil {
+				t.Errorf("NewSimulator() simulator = %v, want nil", sim)
+			}
+			if tb.errors != tc.wantViolations {
+				t.Errorf("contract violations = %d, want %d", tb.errors, tc.wantViolations)
+			}
+		})
+	}
 }
 
 func TestViolationMarksHarnessFramesAsHelpers(t *testing.T) {
