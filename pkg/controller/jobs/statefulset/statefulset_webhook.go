@@ -76,7 +76,7 @@ func SetupWebhook(mgr ctrl.Manager, opts ...jobframework.Option) error {
 		}
 	}
 	return ctrl.NewWebhookManagedBy(mgr, &autoscalingv1.Scale{}).
-		WithValidator(&scaleWebhook{webhook: wh, reader: mgr.GetAPIReader(), noop: options.NoopWebhook}).
+		WithValidator(&scaleWebhook{webhook: wh, noop: options.NoopWebhook}).
 		WithValidatorCustomPath(scaleValidationPath).
 		WithLogConstructor(roletracker.WebhookLogConstructor(options.RoleTracker)).
 		Complete()

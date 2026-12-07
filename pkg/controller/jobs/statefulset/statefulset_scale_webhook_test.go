@@ -33,12 +33,8 @@ import (
 )
 
 func TestScaleValidateUpdate(t *testing.T) {
-	stsWithTerminatingPods := testingstatefulset.MakeStatefulSet("test-sts", "test-ns").Queue("test-queue").Replicas(0).Obj()
-	stsWithTerminatingPods.Status.Replicas = 1
-
 	testCases := map[string]struct {
 		sts         *appsv1.StatefulSet
-		cachedSTS   *appsv1.StatefulSet
 		oldReplicas int32
 		newReplicas int32
 		noop        bool
@@ -85,45 +81,15 @@ func TestScaleValidateUpdate(t *testing.T) {
 			newReplicas: 5,
 			noop:        true,
 		},
-		"use committed queue metadata when the cache is stale": {
-			sts:         testingstatefulset.MakeStatefulSet("test-sts", "test-ns").Queue("test-queue").Replicas(3).Obj(),
-			cachedSTS:   testingstatefulset.MakeStatefulSet("test-sts", "test-ns").Replicas(3).Obj(),
-			oldReplicas: 3,
-			newReplicas: 5,
-			wantErr: field.ErrorList{
-				&field.Error{
-					Type:  field.ErrorTypeInvalid,
-					Field: replicasPath.String(),
-				},
-			}.ToAggregate(),
-		},
-		"use committed status when the cache is stale": {
-			sts:         stsWithTerminatingPods,
-			cachedSTS:   testingstatefulset.MakeStatefulSet("test-sts", "test-ns").Queue("test-queue").Replicas(0).Obj(),
-			oldReplicas: 0,
-			newReplicas: 3,
-			wantErr: field.ErrorList{
-				&field.Error{
-					Type:  field.ErrorTypeForbidden,
-					Field: replicasPath.String(),
-				},
-			}.ToAggregate(),
-		},
 	}
 
 	for name, tc := range testCases {
 		t.Run(name, func(t *testing.T) {
 			integrationManager := newTestIntegrationManager(t)
 			t.Cleanup(integrationManager.EnableIntegrationsForTest(t, FrameworkName))
-			cachedSTS := tc.cachedSTS
-			if cachedSTS == nil {
-				cachedSTS = tc.sts
-			}
-			k8sClient := utiltesting.NewClientBuilder().WithRuntimeObjects(cachedSTS).Build()
-			apiReader := utiltesting.NewClientBuilder().WithRuntimeObjects(tc.sts).Build()
+			k8sClient := utiltesting.NewClientBuilder().WithRuntimeObjects(tc.sts).Build()
 			wh := &scaleWebhook{
 				webhook: &Webhook{integrationManager: integrationManager, client: k8sClient},
-				reader:  apiReader,
 				noop:    tc.noop,
 			}
 			objectMeta := metav1.ObjectMeta{Name: tc.sts.Name, Namespace: tc.sts.Namespace}
