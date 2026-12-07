@@ -531,7 +531,7 @@ func podSetTopologyRequest(sts *appsv1.StatefulSet) (*kueue.PodSetTopologyReques
 
 func (r *Reconciler) SetupWithManager(mgr ctrl.Manager) error {
 	mgr.GetLogger().WithName(r.logName).V(1).Info("Setting up StatefulSet reconciler")
-	return ctrl.NewControllerManagedBy(mgr).
+	b := ctrl.NewControllerManagedBy(mgr).
 		For(&appsv1.StatefulSet{}).
 		WithEventFilter(r).
 		Watches(&corev1.Pod{}, &podHandler{}).
@@ -540,8 +540,8 @@ func (r *Reconciler) SetupWithManager(mgr ctrl.Manager) error {
 		)).
 		WithOptions(controller.Options{
 			LogConstructor: roletracker.NewLogConstructor(r.roleTracker, "statefulset-reconciler"),
-		}).
-		Complete(r)
+		})
+	return jobframework.WatchWorkloadPriorityClasses(b, mgr.GetClient(), gvk, nil).Complete(r)
 }
 
 func NewReconciler(_ context.Context, client client.Client, _ client.FieldIndexer, eventRecorder events.EventRecorder, opts ...jobframework.Option) (jobframework.JobReconcilerInterface, error) {

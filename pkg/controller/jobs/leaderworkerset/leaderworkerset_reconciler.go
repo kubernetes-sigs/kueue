@@ -121,15 +121,24 @@ var _ jobframework.JobReconcilerInterface = (*Reconciler)(nil)
 func (r *Reconciler) SetupWithManager(mgr ctrl.Manager) error {
 	mgr.GetLogger().WithName(r.logName).V(1).Info("Setting up LeaderWorkerSet reconciler")
 
-	return ctrl.NewControllerManagedBy(mgr).
+	b := ctrl.NewControllerManagedBy(mgr).
 		For(&leaderworkersetv1.LeaderWorkerSet{}, builder.WithPredicates(r)).
 		Named(controllerName).
 		Watches(&kueue.Workload{}, &lwsWorkloadHandler{}).
 		Watches(&corev1.Pod{}, &lwsPodHandler{}).
 		WithOptions(controller.Options{
 			LogConstructor: roletracker.NewLogConstructor(r.roleTracker, "leaderworkerset-reconciler"),
-		}).
-		Complete(r)
+		})
+	return jobframework.WatchWorkloadPriorityClasses(b, mgr.GetClient(), gvk, r.managedRequests).Complete(r)
+}
+
+// managedRequests skips the LeaderWorkerSets Kueue does not manage, as the event
+// predicate does: Reconcile would create Workloads for them.
+func (r *Reconciler) managedRequests(ctx context.Context, obj client.Object) []reconcile.Request {
+	if !r.isManaged(ctx, obj) {
+		return nil
+	}
+	return []reconcile.Request{{NamespacedName: client.ObjectKeyFromObject(obj)}}
 }
 
 // +kubebuilder:rbac:groups=leaderworkerset.x-k8s.io,resources=leaderworkersets,verbs=get;list;watch
@@ -657,13 +666,17 @@ func (r *Reconciler) Delete(event.DeleteEvent) bool {
 }
 
 func (r *Reconciler) handle(obj client.Object) bool {
+	return r.isManaged(context.Background(), obj)
+}
+
+func (r *Reconciler) isManaged(ctx context.Context, obj client.Object) bool {
 	lws, isLws := obj.(*leaderworkersetv1.LeaderWorkerSet)
 	if !isLws {
 		return false
 	}
 
 	log := r.logger().WithValues("leaderWorkerSet", klog.KObj(lws))
-	ctx := ctrl.LoggerInto(context.Background(), log)
+	ctx = ctrl.LoggerInto(ctx, log)
 
 	// Handle only leaderworkerset managed by kueue.
 	suspend, err := r.integrationManager.WorkloadShouldBeSuspended(ctx, lws, r.client, r.manageJobsWithoutQueueName, r.managedJobsNamespaceSelector)
