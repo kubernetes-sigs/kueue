@@ -3303,9 +3303,6 @@ func TestReconcile(t *testing.T) {
 	}
 }
 
-// TestCleanupRetriesAfterVariantDeleteFailure covers a cleanup pass whose
-// Variant delete fails: the parent has to keep its label so the next reconcile
-// picks the workload up again and finishes the cleanup.
 type cleanupRetryFixture struct {
 	r        *variantReconciler
 	req      reconcile.Request
@@ -3314,10 +3311,12 @@ type cleanupRetryFixture struct {
 	spot     *kueue.Workload
 }
 
-// newCleanupRetryFixture builds a labeled parent with an on-demand Variant and a
-// spot Variant in a ClusterQueue that no longer enables ConcurrentAdmission,
-// plus a reconciler for it. The on-demand Variant is admitted when admit is set.
-func newCleanupRetryFixture(t *testing.T, admit bool, funcs interceptor.Funcs) cleanupRetryFixture {
+type cleanupAdmissionState struct {
+	parentAdmitted   bool
+	onDemandAdmitted bool
+}
+
+func newCleanupRetryFixture(t *testing.T, initial cleanupAdmissionState, funcs interceptor.Funcs) cleanupRetryFixture {
 	t.Helper()
 	features.SetFeatureGateDuringTest(t, features.ConcurrentAdmission, true)
 	fakeNow := metav1.Now().Rfc3339Copy().Time
@@ -3336,6 +3335,10 @@ func newCleanupRetryFixture(t *testing.T, admit bool, funcs interceptor.Funcs) c
 		PodSets(*utiltestingapi.MakePodSet("main", 1).Request(corev1.ResourceCPU, "100m").Obj()).
 		Obj()
 
+	if initial.parentAdmitted {
+		parent = promotedParent(fakeNow, true, false)
+	}
+
 	newVariant := func(flavor string, admitted bool) *kueue.Workload {
 		v := utiltestingapi.MakeWorkload("wl-variant-"+flavor, "default").
 			Queue("lq-no-policy").
@@ -3348,7 +3351,7 @@ func newCleanupRetryFixture(t *testing.T, admit bool, funcs interceptor.Funcs) c
 		}
 		return v.Obj()
 	}
-	onDemand := newVariant("on-demand", admit)
+	onDemand := newVariant("on-demand", initial.onDemandAdmitted)
 	spot := newVariant("spot", false)
 	objects := []client.Object{parent, onDemand, spot}
 
@@ -3449,64 +3452,81 @@ func assertCleanupFamily(t *testing.T, r *variantReconciler, key types.Namespace
 // that deletes the admitted Variant and then fails on another one. The retry
 // must resume the cleanup instead of evicting the already-admitted parent.
 func TestCleanupKeepsParentAdmissionAfterPartialDeleteFailure(t *testing.T) {
-	deleteErr := apierrors.NewConflict(kueue.Resource("workloads"), "wl-variant-spot", errors.New("concurrent update"))
-	deletes := 0
-	f := newCleanupRetryFixture(t, true, interceptor.Funcs{
-		Delete: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.DeleteOption) error {
-			deletes++
-			if deletes == 2 {
-				return deleteErr
+	for name, parentAdmitted := range map[string]bool{
+		"parent receives admission during cleanup": false,
+		"parent already admitted before cleanup":   true,
+	} {
+		t.Run(name, func(t *testing.T) {
+			deleteErr := apierrors.NewConflict(kueue.Resource("workloads"), "wl-variant-spot", errors.New("concurrent update"))
+			deletes := 0
+			f := newCleanupRetryFixture(t, cleanupAdmissionState{parentAdmitted: parentAdmitted, onDemandAdmitted: true}, interceptor.Funcs{
+				Delete: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.DeleteOption) error {
+					deletes++
+					if deletes == 2 {
+						return deleteErr
+					}
+					return c.Delete(ctx, obj, opts...)
+				},
+			})
+
+			if _, err := f.r.Reconcile(t.Context(), f.req); !errors.Is(err, deleteErr) {
+				t.Fatalf("First Reconcile() error = %v, want %v", err, deleteErr)
 			}
-			return c.Delete(ctx, obj, opts...)
-		},
-	})
+			assertCleanupFamily(t, f.r, f.req.NamespacedName, promotedParent(f.now, true, true), []kueue.Workload{*f.spot})
 
-	if _, err := f.r.Reconcile(t.Context(), f.req); !errors.Is(err, deleteErr) {
-		t.Fatalf("First Reconcile() error = %v, want %v", err, deleteErr)
+			if _, err := f.r.Reconcile(t.Context(), f.req); err != nil {
+				t.Fatalf("Second Reconcile() error = %v, want nil", err)
+			}
+			assertCleanupFamily(t, f.r, f.req.NamespacedName, promotedParent(f.now, false, false), nil)
+		})
 	}
-	assertCleanupFamily(t, f.r, f.req.NamespacedName, promotedParent(f.now, true, true), []kueue.Workload{*f.spot})
-
-	if _, err := f.r.Reconcile(t.Context(), f.req); err != nil {
-		t.Fatalf("Second Reconcile() error = %v, want nil", err)
-	}
-	assertCleanupFamily(t, f.r, f.req.NamespacedName, promotedParent(f.now, false, false), nil)
 }
 
 // TestCleanupKeepsParentAdmissionAfterLabelUpdateConflict covers a cleanup pass
 // that deletes every Variant and then fails to remove the parent label. The
 // retry must not read the deleted Variants as lost admission.
 func TestCleanupKeepsParentAdmissionAfterLabelUpdateConflict(t *testing.T) {
-	conflictErr := apierrors.NewConflict(kueue.Resource("workloads"), "wl-12345", errors.New("concurrent update"))
-	failLabelUpdate := true
-	f := newCleanupRetryFixture(t, true, interceptor.Funcs{
-		Update: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.UpdateOption) error {
-			if failLabelUpdate {
-				if wl, ok := obj.(*kueue.Workload); ok {
-					if _, labeled := wl.Labels[constants.ConcurrentAdmissionParentLabelKey]; !labeled {
-						failLabelUpdate = false
-						return conflictErr
+	for name, parentAdmitted := range map[string]bool{
+		"parent receives admission during cleanup": false,
+		"parent already admitted before cleanup":   true,
+	} {
+		t.Run(name, func(t *testing.T) {
+			conflictErr := apierrors.NewConflict(kueue.Resource("workloads"), "wl-12345", errors.New("concurrent update"))
+			failLabelUpdate := true
+			f := newCleanupRetryFixture(t, cleanupAdmissionState{parentAdmitted: parentAdmitted, onDemandAdmitted: true}, interceptor.Funcs{
+				Update: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.UpdateOption) error {
+					if failLabelUpdate {
+						if wl, ok := obj.(*kueue.Workload); ok {
+							if _, labeled := wl.Labels[constants.ConcurrentAdmissionParentLabelKey]; !labeled {
+								failLabelUpdate = false
+								return conflictErr
+							}
+						}
 					}
-				}
+					return c.Update(ctx, obj, opts...)
+				},
+			})
+
+			if _, err := f.r.Reconcile(t.Context(), f.req); !errors.Is(err, conflictErr) {
+				t.Fatalf("First Reconcile() error = %v, want %v", err, conflictErr)
 			}
-			return c.Update(ctx, obj, opts...)
-		},
-	})
+			assertCleanupFamily(t, f.r, f.req.NamespacedName, promotedParent(f.now, true, true), nil)
 
-	if _, err := f.r.Reconcile(t.Context(), f.req); !errors.Is(err, conflictErr) {
-		t.Fatalf("First Reconcile() error = %v, want %v", err, conflictErr)
+			if _, err := f.r.Reconcile(t.Context(), f.req); err != nil {
+				t.Fatalf("Second Reconcile() error = %v, want nil", err)
+			}
+			assertCleanupFamily(t, f.r, f.req.NamespacedName, promotedParent(f.now, false, false), nil)
+		})
 	}
-	assertCleanupFamily(t, f.r, f.req.NamespacedName, promotedParent(f.now, true, true), nil)
-
-	if _, err := f.r.Reconcile(t.Context(), f.req); err != nil {
-		t.Fatalf("Second Reconcile() error = %v, want nil", err)
-	}
-	assertCleanupFamily(t, f.r, f.req.NamespacedName, promotedParent(f.now, false, false), nil)
 }
 
+// TestCleanupRetriesAfterVariantDeleteFailure covers a cleanup pass whose
+// Variant delete fails: the parent has to keep its label so the next reconcile
+// picks the workload up again and finishes the cleanup.
 func TestCleanupRetriesAfterVariantDeleteFailure(t *testing.T) {
 	deleteErr := apierrors.NewConflict(kueue.Resource("workloads"), "wl-variant-on-demand", errors.New("concurrent update"))
 	failNextDelete := true
-	f := newCleanupRetryFixture(t, false, interceptor.Funcs{
+	f := newCleanupRetryFixture(t, cleanupAdmissionState{}, interceptor.Funcs{
 		Delete: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.DeleteOption) error {
 			if failNextDelete {
 				failNextDelete = false
