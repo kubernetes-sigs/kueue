@@ -27,6 +27,7 @@ import (
 	"time"
 
 	"github.com/google/go-cmp/cmp"
+	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
 	resourcev1 "k8s.io/api/resource/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -58,6 +59,7 @@ import (
 	utiltestingapi "sigs.k8s.io/kueue/pkg/util/testing/v1beta2"
 	testingdra "sigs.k8s.io/kueue/pkg/util/testingjobs/dra"
 	"sigs.k8s.io/kueue/pkg/workload"
+	"sigs.k8s.io/kueue/pkg/workloadslicing"
 )
 
 func TestReconcileDRA(t *testing.T) {
@@ -2151,5 +2153,226 @@ func TestResourceUpdatesHandler(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+func TestResourceClaimTemplateHandler_Create(t *testing.T) {
+	pending := utiltestingapi.MakeWorkload("wl-pending", "ns").
+		Queue("lq").
+		PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 1).ResourceClaimTemplate("gpu", "tmpl").Obj())
+
+	testCases := map[string]struct {
+		workloads    []client.Object
+		wantRequests []reconcile.Request
+	}{
+		"requeues a pending workload that uses the template": {
+			workloads:    []client.Object{pending.Clone().Obj()},
+			wantRequests: []reconcile.Request{{Namespace: "ns", Name: "wl-pending"}},
+		},
+		"ignores a workload that uses another template": {
+			workloads: []client.Object{
+				pending.Clone().Obj(),
+				utiltestingapi.MakeWorkload("wl-other-template", "ns").
+					Queue("lq").
+					PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 1).ResourceClaimTemplate("gpu", "other").Obj()).
+					Obj(),
+			},
+			wantRequests: []reconcile.Request{{Namespace: "ns", Name: "wl-pending"}},
+		},
+		"ignores a workload in another namespace": {
+			workloads: []client.Object{
+				pending.Clone().Obj(),
+				utiltestingapi.MakeWorkload("wl-other-namespace", "other-ns").
+					Queue("lq").
+					PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 1).ResourceClaimTemplate("gpu", "tmpl").Obj()).
+					Obj(),
+			},
+			wantRequests: []reconcile.Request{{Namespace: "ns", Name: "wl-pending"}},
+		},
+		"ignores a workload that has reserved quota": {
+			workloads: []client.Object{
+				pending.Clone().Obj(),
+				utiltestingapi.MakeWorkload("wl-reserved", "ns").
+					Queue("lq").
+					PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 1).ResourceClaimTemplate("gpu", "tmpl").Obj()).
+					SimpleReserveQuota("cq", "default", time.Now()).
+					Obj(),
+			},
+			wantRequests: []reconcile.Request{{Namespace: "ns", Name: "wl-pending"}},
+		},
+		"skips a workload owned by a single Pod": {
+			workloads: []client.Object{
+				pending.Clone().Obj(),
+				utiltestingapi.MakeWorkload("wl-single-pod", "ns").
+					Queue("lq").
+					ControllerReference(corev1.SchemeGroupVersion.WithKind("Pod"), "pod", "pod-uid").
+					PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 1).ResourceClaimTemplate("gpu", "tmpl").Obj()).
+					Obj(),
+			},
+			wantRequests: []reconcile.Request{{Namespace: "ns", Name: "wl-pending"}},
+		},
+		"skips a pod group workload": {
+			workloads: []client.Object{
+				pending.Clone().Obj(),
+				utiltestingapi.MakeWorkload("wl-pod-group", "ns").
+					Queue("lq").
+					Group().
+					OwnerReference(corev1.SchemeGroupVersion.WithKind("Pod"), "pod-0", "pod-0-uid").
+					OwnerReference(corev1.SchemeGroupVersion.WithKind("Pod"), "pod-1", "pod-1-uid").
+					PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 2).ResourceClaimTemplate("gpu", "tmpl").Obj()).
+					Obj(),
+			},
+			wantRequests: []reconcile.Request{{Namespace: "ns", Name: "wl-pending"}},
+		},
+		"skips the new slice of a workload that scales up": {
+			workloads: []client.Object{
+				pending.Clone().Obj(),
+				utiltestingapi.MakeWorkload("wl-replacement-slice", "ns").
+					Queue("lq").
+					ControllerReference(batchv1.SchemeGroupVersion.WithKind("Job"), "job", "job-uid").
+					Annotation(workloadslicing.WorkloadSliceReplacementFor, "ns/wl-old-slice").
+					PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 2).ResourceClaimTemplate("gpu", "tmpl").Obj()).
+					Obj(),
+			},
+			wantRequests: []reconcile.Request{{Namespace: "ns", Name: "wl-pending"}},
+		},
+	}
+
+	for name, tc := range testCases {
+		t.Run(name, func(t *testing.T) {
+			ctx, _ := utiltesting.ContextWithLog(t)
+			cl := utiltesting.NewClientBuilder().
+				WithIndex(&kueue.Workload{}, indexer.WorkloadQuotaReservedKey, indexer.IndexWorkloadQuotaReserved).
+				WithIndex(&kueue.Workload{}, indexer.WorkloadResourceClaimTemplateKey, indexer.IndexWorkloadResourceClaimTemplates).
+				WithObjects(tc.workloads...).
+				Build()
+			cqCache := schdcache.New(cl)
+			qManager := qcache.NewManagerForUnitTests(cl, cqCache)
+			h := &resourceClaimTemplateHandler{r: NewWorkloadReconciler(cl, qManager, cqCache, &utiltesting.EventRecorder{})}
+			rct := utiltesting.MakeResourceClaimTemplate("tmpl", "ns").DeviceRequest("device-request", "gpu.example.com", 1).Obj()
+			q := &utiltesting.MockTypedRateLimitingInterface{}
+
+			h.Create(ctx, event.CreateEvent{Object: rct}, q)
+
+			if diff := cmp.Diff(tc.wantRequests, q.Items); diff != "" {
+				t.Errorf("Unexpected requests (-want,+got):\n%s", diff)
+			}
+		})
+	}
+}
+
+func TestResourceClaimTemplateHandler_Update(t *testing.T) {
+	pending := utiltestingapi.MakeWorkload("wl-pending", "ns").
+		Queue("lq").
+		PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 1).ResourceClaimTemplate("gpu", "tmpl").Obj()).
+		Obj()
+
+	testCases := map[string]struct {
+		oldRCT       *resourcev1.ResourceClaimTemplate
+		newRCT       *resourcev1.ResourceClaimTemplate
+		wantRequests []reconcile.Request
+	}{
+		"update of a ResourceClaimTemplate that keeps its UID is ignored": {
+			oldRCT: utiltesting.MakeResourceClaimTemplate("tmpl", "ns").UID("uid-1").DeviceRequest("device-request", "gpu.example.com", 1).Obj(),
+			newRCT: utiltesting.MakeResourceClaimTemplate("tmpl", "ns").UID("uid-1").DeviceRequest("device-request", "gpu.example.com", 1).Obj(),
+		},
+		"update of a ResourceClaimTemplate with a new UID requeues pending workloads that use it": {
+			oldRCT:       utiltesting.MakeResourceClaimTemplate("tmpl", "ns").UID("uid-1").DeviceRequest("device-request", "gpu.example.com", 1).Obj(),
+			newRCT:       utiltesting.MakeResourceClaimTemplate("tmpl", "ns").UID("uid-2").DeviceRequest("device-request", "gpu.example.com", 4).Obj(),
+			wantRequests: []reconcile.Request{{Namespace: "ns", Name: "wl-pending"}},
+		},
+	}
+
+	for name, tc := range testCases {
+		t.Run(name, func(t *testing.T) {
+			ctx, _ := utiltesting.ContextWithLog(t)
+			cl := utiltesting.NewClientBuilder().
+				WithIndex(&kueue.Workload{}, indexer.WorkloadQuotaReservedKey, indexer.IndexWorkloadQuotaReserved).
+				WithIndex(&kueue.Workload{}, indexer.WorkloadResourceClaimTemplateKey, indexer.IndexWorkloadResourceClaimTemplates).
+				WithObjects(pending).
+				Build()
+			cqCache := schdcache.New(cl)
+			qManager := qcache.NewManagerForUnitTests(cl, cqCache)
+			h := &resourceClaimTemplateHandler{r: NewWorkloadReconciler(cl, qManager, cqCache, &utiltesting.EventRecorder{})}
+			q := &utiltesting.MockTypedRateLimitingInterface{}
+
+			h.Update(ctx, event.UpdateEvent{ObjectOld: tc.oldRCT, ObjectNew: tc.newRCT}, q)
+
+			if diff := cmp.Diff(tc.wantRequests, q.Items); diff != "" {
+				t.Errorf("Unexpected requests (-want,+got):\n%s", diff)
+			}
+		})
+	}
+}
+
+func TestResourceClaimTemplateHandler_Delete(t *testing.T) {
+	pending := utiltestingapi.MakeWorkload("wl-pending", "ns").
+		Queue("lq").
+		PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 1).ResourceClaimTemplate("gpu", "tmpl").Obj()).
+		Obj()
+
+	testCases := map[string]struct {
+		rct *resourcev1.ResourceClaimTemplate
+	}{
+		"delete of a ResourceClaimTemplate is ignored even when a pending workload references it": {
+			rct: utiltesting.MakeResourceClaimTemplate("tmpl", "ns").DeviceRequest("device-request", "gpu.example.com", 1).Obj(),
+		},
+	}
+
+	for name, tc := range testCases {
+		t.Run(name, func(t *testing.T) {
+			ctx, _ := utiltesting.ContextWithLog(t)
+			cl := utiltesting.NewClientBuilder().
+				WithIndex(&kueue.Workload{}, indexer.WorkloadQuotaReservedKey, indexer.IndexWorkloadQuotaReserved).
+				WithIndex(&kueue.Workload{}, indexer.WorkloadResourceClaimTemplateKey, indexer.IndexWorkloadResourceClaimTemplates).
+				WithObjects(pending).
+				Build()
+			cqCache := schdcache.New(cl)
+			qManager := qcache.NewManagerForUnitTests(cl, cqCache)
+			h := &resourceClaimTemplateHandler{r: NewWorkloadReconciler(cl, qManager, cqCache, &utiltesting.EventRecorder{})}
+			q := &utiltesting.MockTypedRateLimitingInterface{}
+
+			h.Delete(ctx, event.DeleteEvent{Object: tc.rct}, q)
+
+			if diff := cmp.Diff([]reconcile.Request(nil), q.Items); diff != "" {
+				t.Errorf("Unexpected requests (-want,+got):\n%s", diff)
+			}
+		})
+	}
+}
+
+func TestResourceClaimTemplateHandler_Generic(t *testing.T) {
+	pending := utiltestingapi.MakeWorkload("wl-pending", "ns").
+		Queue("lq").
+		PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 1).ResourceClaimTemplate("gpu", "tmpl").Obj()).
+		Obj()
+
+	testCases := map[string]struct {
+		rct *resourcev1.ResourceClaimTemplate
+	}{
+		"generic event is ignored even for a ResourceClaimTemplate that a pending workload references": {
+			rct: utiltesting.MakeResourceClaimTemplate("tmpl", "ns").DeviceRequest("device-request", "gpu.example.com", 1).Obj(),
+		},
+	}
+
+	for name, tc := range testCases {
+		t.Run(name, func(t *testing.T) {
+			ctx, _ := utiltesting.ContextWithLog(t)
+			cl := utiltesting.NewClientBuilder().
+				WithIndex(&kueue.Workload{}, indexer.WorkloadQuotaReservedKey, indexer.IndexWorkloadQuotaReserved).
+				WithIndex(&kueue.Workload{}, indexer.WorkloadResourceClaimTemplateKey, indexer.IndexWorkloadResourceClaimTemplates).
+				WithObjects(pending).
+				Build()
+			cqCache := schdcache.New(cl)
+			qManager := qcache.NewManagerForUnitTests(cl, cqCache)
+			h := &resourceClaimTemplateHandler{r: NewWorkloadReconciler(cl, qManager, cqCache, &utiltesting.EventRecorder{})}
+			q := &utiltesting.MockTypedRateLimitingInterface{}
+
+			h.Generic(ctx, event.GenericEvent{Object: tc.rct}, q)
+
+			if diff := cmp.Diff([]reconcile.Request(nil), q.Items); diff != "" {
+				t.Errorf("Unexpected requests (-want,+got):\n%s", diff)
+			}
+		})
 	}
 }

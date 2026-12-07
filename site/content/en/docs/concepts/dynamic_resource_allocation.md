@@ -226,7 +226,7 @@ its devices:
 ### How the device check works
 
 1. A workload is assigned a flavor with a `topologyName` (a TAS flavor).
-2. Because a Pod's `ResourceClaim` objects do not exist before admission, Kueue builds
+2. Because a Pod's `ResourceClaim` objects might not exist before admission, Kueue builds
    the claims each Pod will need: from its `ResourceClaimTemplate`s, or from the
    `DeviceClass` for an extended resource. For every node that the flavor and the Pod's
    other scheduling constraints allow, Kueue tries to allocate these claims, using the
@@ -525,6 +525,17 @@ The following limitations apply:
   checks the request's CEL selectors against the devices in the cluster, so the
   Workload stays pending until they match enough devices. A MultiKueue manager
   skips this check; see [MultiKueue](#multikueue).
+- **Recreating a ResourceClaimTemplate updates only some charges**: a
+  template's spec cannot be edited, so you change it by deleting it and creating
+  it again under the same name. Kueue then recomputes the charge of a pending
+  Workload whose Pods are created after admission, such as a Job's. When the
+  Pods exist before admission (plain Pods, a StatefulSet, or the new slice of an
+  [elastic workload](/docs/concepts/elastic_workload/) that scales up), some of
+  them can already have `ResourceClaim` objects from the old template, so Kueue
+  recomputes the charge only when it next reconciles the Workload for another
+  reason, such as a Kueue restart or a DeviceClass being created or deleted. A
+  Workload that has reserved quota keeps its charge, even if its later Pods get
+  `ResourceClaim` objects from the new template.
 - **TAS does not see devices**: without
   [Topology-Aware Scheduling with DRA](#topology-aware-scheduling-with-dra), TAS may
   place a Pod on a node without the devices its `ResourceClaimTemplate` requests, and
