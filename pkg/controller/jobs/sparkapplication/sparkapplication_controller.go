@@ -434,10 +434,10 @@ func (j *SparkApplication) Finished(ctx context.Context) (message string, succes
 			j.Status.AppState.State == sparkv1beta2.ApplicationStateFailed
 }
 
-func (j *SparkApplication) PodsReady(ctx context.Context, c client.Client, options ...jobframework.PodsReadyOption) bool {
+func (j *SparkApplication) PodsReady(ctx context.Context, c client.Client, options ...jobframework.PodsReadyOption) (bool, string) {
 	// Driver must be running.
 	if j.Status.AppState.State != sparkv1beta2.ApplicationStateRunning {
-		return false
+		return false, ""
 	}
 	// And enough executors must be ready: running and ready, and not being deleted.
 	// AppState.State alone goes to Running as soon as the driver starts even if
@@ -452,14 +452,14 @@ func (j *SparkApplication) PodsReady(ctx context.Context, c client.Client, optio
 		}
 	}
 	if expected == 0 {
-		return true
+		return true, ""
 	}
 	ready, err := j.readyExecutors(ctx, c)
 	if err != nil {
 		ctrl.LoggerFrom(ctx).Error(err, "Failed to count the ready executors")
-		return false
+		return false, ""
 	}
-	return ready >= expected
+	return ready >= expected, ""
 }
 
 // readyExecutors counts the executor pods of the current submission that are running and ready,

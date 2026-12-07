@@ -150,7 +150,7 @@ func (mr *MockGenericJobMockRecorder) PodSets(ctx, c any) *gomock.Call {
 }
 
 // PodsReady mocks base method.
-func (m *MockGenericJob) PodsReady(ctx context.Context, c client.Client, options ...jobframework.PodsReadyOption) bool {
+func (m *MockGenericJob) PodsReady(ctx context.Context, c client.Client, options ...jobframework.PodsReadyOption) (bool, string) {
 	m.ctrl.T.Helper()
 	varargs := []any{ctx, c}
 	for _, a := range options {
@@ -158,7 +158,8 @@ func (m *MockGenericJob) PodsReady(ctx context.Context, c client.Client, options
 	}
 	ret := m.ctrl.Call(m, "PodsReady", varargs...)
 	ret0, _ := ret[0].(bool)
-	return ret0
+	ret1, _ := ret[1].(string)
+	return ret0, ret1
 }
 
 // PodsReady indicates an expected call of PodsReady.

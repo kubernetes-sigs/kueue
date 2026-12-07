@@ -2204,7 +2204,7 @@ func TestPodsReadyCountsReadyExecutorPods(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
-			if got := (*SparkApplication)(app).PodsReady(ctx, c); got != tc.want {
+			if got, _ := (*SparkApplication)(app).PodsReady(ctx, c); got != tc.want {
 				t.Errorf("PodsReady() = %v, want %v", got, tc.want)
 			}
 		})
@@ -2568,7 +2568,7 @@ func TestPodsReadyDynamicAllocationFloor(t *testing.T) {
 					StatusConditions(corev1.PodCondition{Type: corev1.PodReady, Status: corev1.ConditionTrue}).
 					Obj())
 			}
-			if got := (*SparkApplication)(app).PodsReady(ctx, builder.Build(), jobframework.WithWorkload(tc.workload)); got != tc.want {
+			if got, _ := (*SparkApplication)(app).PodsReady(ctx, builder.Build(), jobframework.WithWorkload(tc.workload)); got != tc.want {
 				t.Errorf("PodsReady() = %v, want %v", got, tc.want)
 			}
 		})
@@ -2806,7 +2806,7 @@ func TestPodsReadyPartialPreemption(t *testing.T) {
 
 			c := utiltesting.NewClientBuilder().WithObjects(readyExecutor("exec-1"), readyExecutor("exec-2")).Build()
 
-			got := (*SparkApplication)(makeSparkApp(!tc.withoutDynamicAllocation)).PodsReady(ctx, c, jobframework.WithWorkload(tc.workload))
+			got, _ := (*SparkApplication)(makeSparkApp(!tc.withoutDynamicAllocation)).PodsReady(ctx, c, jobframework.WithWorkload(tc.workload))
 			if got != tc.want {
 				t.Errorf("PodsReady() = %v, want %v", got, tc.want)
 			}

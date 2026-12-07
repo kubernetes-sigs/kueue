@@ -428,10 +428,10 @@ func (t *TrainJob) Finished(ctx context.Context) (message string, success, finis
 	return message, success, false
 }
 
-func (t *TrainJob) PodsReady(ctx context.Context, c client.Client, _ ...jobframework.PodsReadyOption) bool {
+func (t *TrainJob) PodsReady(ctx context.Context, c client.Client, _ ...jobframework.PodsReadyOption) (bool, string) {
 	jobset, err := getChildJobSet(ctx, c, t)
 	if err != nil {
-		return false
+		return false, ""
 	}
 
 	var replicas int32
@@ -442,7 +442,7 @@ func (t *TrainJob) PodsReady(ctx context.Context, c client.Client, _ ...jobframe
 	for _, jobStatus := range t.Status.JobsStatus {
 		readyReplicas += ptr.Deref(jobStatus.Ready, 0) + ptr.Deref(jobStatus.Succeeded, 0)
 	}
-	return replicas == readyReplicas
+	return replicas == readyReplicas, ""
 }
 
 func (t *TrainJob) ReclaimablePods(ctx context.Context, c client.Client) ([]kueue.ReclaimablePod, error) {
