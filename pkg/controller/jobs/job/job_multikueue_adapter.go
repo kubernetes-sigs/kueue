@@ -131,56 +131,25 @@ func determineStatusUpdate(ctx context.Context, log logr.Logger, localJob, remot
 		status := mergeJobStatus(&localJob.Status, &remoteJob.Status)
 		// API rules for an unsuspended managedBy Job:
 		// - startTime cannot change (RejectStartTimeUpdateForUnsuspendedJob),
-		//   so the manager's informational startTime is kept. A nil local
-		//   startTime still takes the worker's value: nil-to-set is allowed,
-		//   and a finished Job needs one (RejectFinishedJobWithoutStartTime).
+		//   so the manager's informational startTime is always kept. The only
+		//   exception is the resume transition, which does not exist on
+		//   1.32.0-1.32.9, 1.33.0-1.33.5 and 1.34.0-1.34.1; relying on it
+		//   would leave the manager Job stuck on those patch releases, and it
+		//   only works when a sync lands inside the suspension window. A nil
+		//   local startTime still takes the worker's value: nil-to-set is
+		//   allowed, and a finished Job needs one (RejectFinishedJobWithoutStartTime).
 		// - completionTime must not precede startTime
 		//   (RejectCompletionTimeBeforeStartTime). Worker and manager clocks
 		//   can disagree, so an earlier worker completionTime is clamped up to
 		//   the manager startTime; the terminal condition is what matters.
-		// Resume exception: when the JobSuspended condition flips True→False
-		// in this status update, the API server allows the startTime to change
-		// (isJobResuming in k8s pkg/registry/batch/job/strategy.go). After a
-		// preemption/resume cycle the worker was restarted, so its new
-		// startTime must win over the manager's stale one; the worker's
-		// completionTime is then consistent with its own startTime.
-		// The flip is only recognized when the new status carries an explicit
-		// JobSuspended=False (batchvalidation.IsConditionFalse); dropping the
-		// condition is not a resume, so set it when missing.
 		// See https://github.com/kubernetes-sigs/kueue/issues/20446
-		if isJobStatusConditionTrue(localJob.Status.Conditions, batchv1.JobSuspended) &&
-			!isJobStatusConditionTrue(status.Conditions, batchv1.JobSuspended) {
-			if ptr.Deref(remoteJob.Spec.Suspend, false) {
-				// The worker Job is still suspended by spec, so this sync is
-				// not a resume. Keep the manager's startTime, and keep the
-				// adapter's JobSuspended=True condition: the merge above took
-				// the worker's status, which has no JobSuspended condition
-				// yet, and dropping it here would stop a later, real resume
-				// from being recognized as a True→False flip.
-				for _, c := range localJob.Status.Conditions {
-					if c.Type == batchv1.JobSuspended {
-						status.Conditions = setJobStatusCondition(status.Conditions, c)
-						break
-					}
-				}
-			} else {
-				if !isJobStatusConditionFalse(status.Conditions, batchv1.JobSuspended) {
-					status.Conditions = setJobStatusCondition(status.Conditions, batchv1.JobCondition{
-						Type:               batchv1.JobSuspended,
-						Status:             corev1.ConditionFalse,
-						Reason:             "MultiKueueAdapter",
-						Message:            "Set by MultiKueue adapter",
-						LastProbeTime:      metav1.Now(),
-						LastTransitionTime: metav1.Now(),
-					})
-				}
-				return status, false
-			}
-		}
 		if localStartTime := localJob.Status.StartTime; localStartTime != nil {
-			status.StartTime = localStartTime
+			status.StartTime = localStartTime.DeepCopy()
 			if status.CompletionTime != nil && status.CompletionTime.Before(localStartTime) {
+				workerCompletionTime := status.CompletionTime
 				status.CompletionTime = localStartTime.DeepCopy()
+				log.V(3).Info("Clamping the worker completionTime up to the manager startTime",
+					"startTime", localStartTime, "completionTime", workerCompletionTime)
 			}
 		}
 		return status, false
@@ -247,15 +216,6 @@ func isJobStatusConditionTrue(conditions []batchv1.JobCondition, condType batchv
 	for _, c := range conditions {
 		if c.Type == condType {
 			return c.Status == corev1.ConditionTrue
-		}
-	}
-	return false
-}
-
-func isJobStatusConditionFalse(conditions []batchv1.JobCondition, condType batchv1.JobConditionType) bool {
-	for _, c := range conditions {
-		if c.Type == condType {
-			return c.Status == corev1.ConditionFalse
 		}
 	}
 	return false
