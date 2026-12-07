@@ -22,6 +22,9 @@ aliases:
   kueueviz-reviewers:
     - danylott
     - mykysha
+  multikueue-approvers:
+    - mbobrovskyi
+    - olekzabl
   concurrent-admission-reviewers:
     - ivnovakov
   tas-reviewers:
