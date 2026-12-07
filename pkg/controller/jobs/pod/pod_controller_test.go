@@ -932,14 +932,14 @@ func TestConstructComposableWorkloadPodGroupRoleLimit(t *testing.T) {
 
 	testCases := map[string]struct {
 		roleCount int
-		wantErr   string
+		wantErr   error
 	}{
 		"allows maximum pod group roles": {
 			roleCount: jobframework.MaxPodSets,
 		},
 		"rejects more than maximum pod group roles": {
 			roleCount: jobframework.MaxPodSets + 1,
-			wantErr:   errMsgIncorrectGroupRoleCount,
+			wantErr:   errIncorrectGroupRoleCount,
 		},
 	}
 
@@ -950,18 +950,10 @@ func TestConstructComposableWorkloadPodGroupRoleLimit(t *testing.T) {
 
 			wl, gotErr := makePodGroup(tc.roleCount).ConstructComposableWorkload(ctx, kClient, nil, nil, nil)
 
-			if tc.wantErr == "" && gotErr != nil {
-				t.Fatalf("unexpected error: %v", gotErr)
+			if diff := cmp.Diff(tc.wantErr, gotErr, cmpopts.EquateErrors()); diff != "" {
+				t.Fatalf("error mismatch (-want +got):\n%s", diff)
 			}
-			if tc.wantErr != "" {
-				if gotErr == nil {
-					t.Fatalf("got nil error, want %q", tc.wantErr)
-				}
-				if gotErr.Error() != tc.wantErr {
-					t.Fatalf("error = %q, want %q", gotErr.Error(), tc.wantErr)
-				}
-			}
-			if tc.wantErr == "" && len(wl.Spec.PodSets) != tc.roleCount {
+			if tc.wantErr == nil && len(wl.Spec.PodSets) != tc.roleCount {
 				t.Fatalf("podSets count = %d, want %d", len(wl.Spec.PodSets), tc.roleCount)
 			}
 		})
