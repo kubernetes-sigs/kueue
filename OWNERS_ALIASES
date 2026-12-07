@@ -65,6 +65,8 @@ aliases:
     - kannon92
   dependency-emeritus-approvers:
     - pbundyra
+  workload-approvers:
+    - mbobrovskyi
   test-approvers:
     - mbobrovskyi
     - olekzabl
