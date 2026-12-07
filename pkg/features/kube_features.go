@@ -1112,6 +1112,16 @@ const (
 	// - LeaderWorkerSet
 	// - DisaggregatedSet
 	ValidateEffectiveRequestsOnPodTemplateUpdate featuregate.Feature = "ValidateEffectiveRequestsOnPodTemplateUpdate"
+
+	// owner: @anguszzzz
+	// issue: https://github.com/kubernetes-sigs/kueue/issues/17519
+	//
+	// Clears a Workload's requeueState once its PodsReady condition has been True for at
+	// least the resolved WaitForPodsReady timeout. Then backoffLimitCount counts PodsReady
+	// timeouts since the last period in which PodsReady stayed True for the timeout, rather
+	// than over the Workload's lifetime. When disabled, requeueState is cleared only when
+	// the Workload is deactivated.
+	ResetRequeueStateOnPodsReady featuregate.Feature = "ResetRequeueStateOnPodsReady"
 )
 
 func init() {
@@ -1717,6 +1727,10 @@ var defaultVersionedFeatureGates = map[featuregate.Feature]featuregate.Versioned
 
 	ValidateEffectiveRequestsOnPodTemplateUpdate: {
 		{Version: version.MustParse("0.22"), Default: true, PreRelease: featuregate.Beta},
+	},
+
+	ResetRequeueStateOnPodsReady: {
+		{Version: version.MustParse("0.21"), Default: false, PreRelease: featuregate.Alpha},
 	},
 }
 
