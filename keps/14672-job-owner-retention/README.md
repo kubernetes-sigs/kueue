@@ -120,7 +120,7 @@ dispatched again, which is why
 clears `ttlSecondsAfterFinished` on remote Jobs. Retention of mirror owners is
 MultiKueue's concern and is left to #13847.
 
-[kep-693-lifecycle]: https://github.com/kubernetes-sigs/kueue/blob/main/keps/693-multikueue/README.md#lifecycle
+[kep-693-lifecycle]: https://github.com/kubernetes-sigs/kueue/blob/4d48a900359aff658bfa3e29430229fdd9dc9d25/keps/693-multikueue/README.md#lifecycle
 
 ### Goals
 

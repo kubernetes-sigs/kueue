@@ -11,6 +11,7 @@ approvers:
 
 see-also:
   - "/keps/1618-optional-gc-of-workloads"
+  - "/keps/693-multikueue"
 
 # The target maturity stage in the current dev cycle for this KEP.
 stage: alpha
