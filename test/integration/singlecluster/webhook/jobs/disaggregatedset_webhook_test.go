@@ -24,7 +24,6 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
 	"k8s.io/apimachinery/pkg/util/intstr"
-	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	disaggregatedsetv1 "sigs.k8s.io/lws/api/disaggregatedset/v1"
 	leaderworkersetv1 "sigs.k8s.io/lws/api/leaderworkerset/v1"
@@ -32,7 +31,6 @@ import (
 	kueue "sigs.k8s.io/kueue/apis/kueue/v1beta2"
 	kueueconstants "sigs.k8s.io/kueue/pkg/constants"
 	"sigs.k8s.io/kueue/pkg/controller/constants"
-	"sigs.k8s.io/kueue/pkg/controller/core/indexer"
 	"sigs.k8s.io/kueue/pkg/controller/jobframework"
 	"sigs.k8s.io/kueue/pkg/controller/jobs/disaggregatedset"
 	podconstants "sigs.k8s.io/kueue/pkg/controller/jobs/pod/constants"
@@ -49,14 +47,7 @@ var _ = ginkgo.Describe("DisaggregatedSet Webhook", func() {
 	ginkgo.BeforeEach(func() {
 		features.SetFeatureGateDuringTest(ginkgo.GinkgoTB(), features.DisaggregatedSetIntegration, true)
 		fwk.StartManager(ctx, cfg, managerSetup(
-			func(mgr ctrl.Manager, opts ...jobframework.Option) error {
-				// The queue name update rules list the Workloads of the
-				// DisaggregatedSet by owner.
-				if err := indexer.Setup(ctx, mgr.GetFieldIndexer()); err != nil {
-					return err
-				}
-				return disaggregatedset.SetupWebhook(mgr, opts...)
-			},
+			disaggregatedset.SetupWebhook,
 			jobframework.WithManageJobsWithoutQueueName(false),
 		))
 		ns = behavioral.CreateNamespaceFromPrefixWithLog(ctx, k8sClient, "ds-webhook-")
