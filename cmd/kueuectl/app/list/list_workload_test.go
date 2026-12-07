@@ -37,6 +37,7 @@ import (
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/runtime/serializer"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/apimachinery/pkg/util/sets"
 	"k8s.io/cli-runtime/pkg/genericiooptions"
 	"k8s.io/cli-runtime/pkg/resource"
 	fakediscovery "k8s.io/client-go/discovery/fake"
@@ -1589,5 +1590,158 @@ wl1                          lq1          cq1            PENDING                
 				}
 			}
 		})
+	}
+}
+
+func TestWorkloadFilter(t *testing.T) {
+	ownerUID := types.UID("job-uid-1")
+
+	testCases := map[string]struct {
+		options  *WorkloadOptions
+		ownerUID *types.UID
+		in       *kueue.WorkloadList
+		want     *kueue.WorkloadList
+		wantCap  int
+	}{
+		"shouldn't filter when no filters are set": {
+			options: &WorkloadOptions{},
+			in: &kueue.WorkloadList{
+				Items: []kueue.Workload{
+					*utiltestingapi.MakeWorkload("wl1", metav1.NamespaceDefault).Queue("lq1").Obj(),
+					*utiltestingapi.MakeWorkload("wl2", metav1.NamespaceDefault).Queue("lq2").Obj(),
+				},
+			},
+			want: &kueue.WorkloadList{
+				Items: []kueue.Workload{
+					*utiltestingapi.MakeWorkload("wl1", metav1.NamespaceDefault).Queue("lq1").Obj(),
+					*utiltestingapi.MakeWorkload("wl2", metav1.NamespaceDefault).Queue("lq2").Obj(),
+				},
+			},
+			wantCap: 2,
+		},
+		"shouldn't filter when status is all": {
+			options: &WorkloadOptions{
+				StatusesFilter: sets.New(workloadStatusAll),
+			},
+			in: &kueue.WorkloadList{
+				Items: []kueue.Workload{
+					*utiltestingapi.MakeWorkload("wl1", metav1.NamespaceDefault).Queue("lq1").Obj(),
+					*utiltestingapi.MakeWorkload("wl2", metav1.NamespaceDefault).Queue("lq2").Obj(),
+				},
+			},
+			want: &kueue.WorkloadList{
+				Items: []kueue.Workload{
+					*utiltestingapi.MakeWorkload("wl1", metav1.NamespaceDefault).Queue("lq1").Obj(),
+					*utiltestingapi.MakeWorkload("wl2", metav1.NamespaceDefault).Queue("lq2").Obj(),
+				},
+			},
+			wantCap: 2,
+		},
+		"should filter by localqueue and preserve list capacity": {
+			options: &WorkloadOptions{
+				LocalQueueFilter: "lq1",
+			},
+			in: &kueue.WorkloadList{
+				Items: []kueue.Workload{
+					*utiltestingapi.MakeWorkload("wl1", metav1.NamespaceDefault).Queue("lq1").Obj(),
+					*utiltestingapi.MakeWorkload("wl2", metav1.NamespaceDefault).Queue("lq2").Obj(),
+					*utiltestingapi.MakeWorkload("wl3", metav1.NamespaceDefault).Queue("lq2").Obj(),
+					*utiltestingapi.MakeWorkload("wl4", metav1.NamespaceDefault).Queue("lq2").Obj(),
+					*utiltestingapi.MakeWorkload("wl5", metav1.NamespaceDefault).Queue("lq2").Obj(),
+				},
+			},
+			want: &kueue.WorkloadList{
+				Items: []kueue.Workload{
+					*utiltestingapi.MakeWorkload("wl1", metav1.NamespaceDefault).Queue("lq1").Obj(),
+				},
+			},
+			wantCap: 5,
+		},
+		"should filter by status and owner reference": {
+			options: &WorkloadOptions{
+				StatusesFilter: sets.New(workloadStatusPending),
+			},
+			ownerUID: &ownerUID,
+			in: &kueue.WorkloadList{
+				Items: []kueue.Workload{
+					*utiltestingapi.MakeWorkload("wl1", metav1.NamespaceDefault).
+						OwnerReference(batchv1.SchemeGroupVersion.WithKind("Job"), "j1", string(ownerUID)).
+						Obj(),
+					*utiltestingapi.MakeWorkload("wl2", metav1.NamespaceDefault).
+						OwnerReference(batchv1.SchemeGroupVersion.WithKind("Job"), "j2", "other-uid").
+						Obj(),
+					*utiltestingapi.MakeWorkload("wl3", metav1.NamespaceDefault).
+						OwnerReference(batchv1.SchemeGroupVersion.WithKind("Job"), "j1", string(ownerUID)).
+						Condition(metav1.Condition{Type: kueue.WorkloadAdmitted, Status: metav1.ConditionTrue}).
+						Obj(),
+				},
+			},
+			want: &kueue.WorkloadList{
+				Items: []kueue.Workload{
+					*utiltestingapi.MakeWorkload("wl1", metav1.NamespaceDefault).
+						OwnerReference(batchv1.SchemeGroupVersion.WithKind("Job"), "j1", string(ownerUID)).
+						Obj(),
+				},
+			},
+			wantCap: 3,
+		},
+	}
+
+	for name, tc := range testCases {
+		t.Run(name, func(t *testing.T) {
+			tc.options.filterList(tc.in, tc.ownerUID)
+			if diff := cmp.Diff(tc.want, tc.in); diff != "" {
+				t.Errorf("Unexpected result (-want/+got):\n%s", diff)
+			}
+			if cap(tc.in.Items) != tc.wantCap {
+				t.Errorf("Unexpected capacity: got %d, want %d", cap(tc.in.Items), tc.wantCap)
+			}
+		})
+	}
+}
+
+func TestWorkloadForUnexpectedObjectType(t *testing.T) {
+	streams, _, out, outErr := genericiooptions.NewTestIOStreams()
+	clientset := fake.NewSimpleClientset()
+	tcg := cmdtesting.NewTestClientGetter().WithKueueClientset(clientset)
+
+	mapper := meta.NewDefaultRESTMapper([]schema.GroupVersion{})
+	mapper.Add(batchv1.SchemeGroupVersion.WithKind("Job"), meta.RESTScopeNamespace)
+	tcg.WithRESTMapper(mapper)
+
+	scheme := runtime.NewScheme()
+	if err := batchv1.AddToScheme(scheme); err != nil {
+		t.Fatalf("Unexpected error: %v", err)
+	}
+	codecFactory := serializer.NewCodecFactory(scheme)
+	codec := codecFactory.LegacyCodec(batchv1.SchemeGroupVersion)
+	tcg.WithRESTClient(&restfake.RESTClient{
+		NegotiatedSerializer: codecFactory.WithoutConversion(),
+		Resp: &http.Response{
+			StatusCode: http.StatusOK,
+			Body: io.NopCloser(strings.NewReader(runtime.EncodeOrDie(codec, &batchv1.Job{
+				Name:      "job-test",
+				Namespace: metav1.NamespaceDefault,
+			}))),
+		},
+	})
+
+	cmd := NewWorkloadCmd(tcg, streams, testingclock.NewFakeClock(time.Now()))
+	cmd.SetArgs([]string{"--for", "job/job-test"})
+
+	err := cmd.Execute()
+	if diff := cmp.Diff("unexpected type *v1.Job", func() string {
+		if err == nil {
+			return ""
+		}
+		return err.Error()
+	}()); diff != "" {
+		t.Errorf("Unexpected error (-want/+got)\n%s", diff)
+	}
+	if out.Len() != 0 {
+		t.Errorf("Expected empty stdout, got %q", out.String())
+	}
+	if outErr.Len() != 0 {
+		t.Errorf("Expected empty stderr, got %q", outErr.String())
 	}
 }
