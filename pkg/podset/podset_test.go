@@ -352,12 +352,27 @@ func TestMergeRestore(t *testing.T) {
 		}).
 		Obj()
 
+	noScheduleToleration := corev1.Toleration{
+		Key:      "t0",
+		Operator: corev1.TolerationOpEqual,
+		Value:    "t0v",
+		Effect:   corev1.TaintEffectNoSchedule,
+	}
+	notReadyToleration := corev1.Toleration{
+		Key:               corev1.TaintNodeNotReady,
+		Operator:          corev1.TolerationOpExists,
+		Effect:            corev1.TaintEffectNoExecute,
+		TolerationSeconds: new(int64(300)),
+	}
+
 	cases := map[string]struct {
 		featureGates       map[featuregate.Feature]bool
 		podSet             *kueue.PodSet
 		info               PodSetInfo
 		wantError          bool
 		wantPodSet         *kueue.PodSet
+		restoreInfo        *PodSetInfo
+		wantRestoredPodSet *kueue.PodSet
 		wantRestoreChanges bool
 	}{
 		"empty info": {
@@ -702,6 +717,26 @@ func TestMergeRestore(t *testing.T) {
 				}).
 				Obj(),
 		},
+		"podset with tolerations; restore info has them in a different order": {
+			// Merge only appends, so the reordered restore info is given
+			// explicitly. Restoring must report a change and apply its order.
+			podSet: utiltestingapi.MakePodSet("", 1).
+				Toleration(noScheduleToleration).
+				Toleration(notReadyToleration).
+				Obj(),
+			wantPodSet: utiltestingapi.MakePodSet("", 1).
+				Toleration(noScheduleToleration).
+				Toleration(notReadyToleration).
+				Obj(),
+			restoreInfo: &PodSetInfo{
+				Tolerations: []corev1.Toleration{notReadyToleration, noScheduleToleration},
+			},
+			wantRestoredPodSet: utiltestingapi.MakePodSet("", 1).
+				Toleration(notReadyToleration).
+				Toleration(noScheduleToleration).
+				Obj(),
+			wantRestoreChanges: true,
+		},
 	}
 
 	for name, tc := range cases {
@@ -720,12 +755,20 @@ func TestMergeRestore(t *testing.T) {
 					t.Errorf("Unexpected template (-want/+got):\n%s", diff)
 				}
 
+				// By default, restore from the PodSet before Merge and expect it back.
 				restoreInfo := FromPodSet(orig)
+				if tc.restoreInfo != nil {
+					restoreInfo = *tc.restoreInfo
+				}
+				wantRestored := orig
+				if tc.wantRestoredPodSet != nil {
+					wantRestored = tc.wantRestoredPodSet
+				}
 				gotRestoreChange := RestorePodSpec(&tc.podSet.Template.ObjectMeta, &tc.podSet.Template.Spec, restoreInfo)
 				if gotRestoreChange != tc.wantRestoreChanges {
 					t.Errorf("Unexpected restore change status want:%v", tc.wantRestoreChanges)
 				}
-				if diff := cmp.Diff(orig.Template, tc.podSet.Template, cmpopts.EquateEmpty()); diff != "" {
+				if diff := cmp.Diff(wantRestored.Template, tc.podSet.Template, cmpopts.EquateEmpty()); diff != "" {
 					t.Errorf("Unexpected template (-want/+got):\n%s", diff)
 				}
 			}
