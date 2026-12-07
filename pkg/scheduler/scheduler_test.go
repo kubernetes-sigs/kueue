@@ -8901,7 +8901,6 @@ func TestSchedule(t *testing.T) {
 			},
 		},
 		"block preemptions and signal `BlockedOnPreemptionGates` when a preemption gate is present": {
-			featureGates: map[featuregate.Feature]bool{features.MultiKueueOrchestratedPreemption: true},
 			workloads: []kueue.Workload{
 				*utiltestingapi.MakeWorkload("preemptor", "eng-beta").
 					UID("wl-preemptor").
@@ -8982,7 +8981,6 @@ func TestSchedule(t *testing.T) {
 			},
 		},
 		"do not signal `BlockedOnPreemptionGates` when a preemption gate is present, but the workload fits without preemption": {
-			featureGates: map[featuregate.Feature]bool{features.MultiKueueOrchestratedPreemption: true},
 			workloads: []kueue.Workload{
 				*utiltestingapi.MakeWorkload("preemptor", "eng-beta").
 					UID("wl-preemptor").
@@ -9032,7 +9030,6 @@ func TestSchedule(t *testing.T) {
 			},
 		},
 		"do not signal `BlockedOnPreemptionGates` when a preemption gate is present, but the workload had nothing to preempt": {
-			featureGates: map[featuregate.Feature]bool{features.MultiKueueOrchestratedPreemption: true},
 			workloads: []kueue.Workload{
 				*utiltestingapi.MakeWorkload("preemptor", "eng-beta").
 					UID("wl-preemptor").

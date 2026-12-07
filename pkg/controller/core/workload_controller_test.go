@@ -2547,12 +2547,9 @@ func TestReconcile(t *testing.T) {
 			wantError: nil,
 		},
 		"should remove states of preemption gates that are not in the spec": {
-			featureGates: map[featuregate.Feature]bool{
-				features.KueueDRAIntegration:              false,
-				features.MultiKueueOrchestratedPreemption: true,
-			},
-			cq: utiltestingapi.MakeClusterQueue("cq").Obj(),
-			lq: utiltestingapi.MakeLocalQueue("lq", "ns").ClusterQueue("cq").Obj(),
+			featureGates: map[featuregate.Feature]bool{features.KueueDRAIntegration: false},
+			cq:           utiltestingapi.MakeClusterQueue("cq").Obj(),
+			lq:           utiltestingapi.MakeLocalQueue("lq", "ns").ClusterQueue("cq").Obj(),
 			workload: utiltestingapi.MakeWorkload("wl", "ns").
 				Queue("lq").
 				PreemptionGates(
@@ -2636,12 +2633,9 @@ func TestReconcile(t *testing.T) {
 			wantResult: reconcile.Result{},
 		},
 		"should not add states for preemption gates without one": {
-			featureGates: map[featuregate.Feature]bool{
-				features.KueueDRAIntegration:              false,
-				features.MultiKueueOrchestratedPreemption: true,
-			},
-			cq: utiltestingapi.MakeClusterQueue("cq").Obj(),
-			lq: utiltestingapi.MakeLocalQueue("lq", "ns").ClusterQueue("cq").Obj(),
+			featureGates: map[featuregate.Feature]bool{features.KueueDRAIntegration: false},
+			cq:           utiltestingapi.MakeClusterQueue("cq").Obj(),
+			lq:           utiltestingapi.MakeLocalQueue("lq", "ns").ClusterQueue("cq").Obj(),
 			workload: utiltestingapi.MakeWorkload("wl", "ns").
 				Queue("lq").
 				PreemptionGates(kueue.PreemptionGate{Name: "gate"}).
