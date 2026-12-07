@@ -20,7 +20,5 @@ integrations:
   - "batch/job"
   - "pod"
 featureGates:
-  LocalQueueMetrics: true
-  ElasticJobsViaWorkloadSlices: true
   MultiKueueManagerQuotaAutomation: true
   
