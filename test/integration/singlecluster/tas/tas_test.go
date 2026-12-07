@@ -3101,7 +3101,6 @@ var _ = ginkgo.Describe("Topology Aware Scheduling", func() {
 				})
 
 				ginkgo.It("should keep the TopologyAssignment of a single-Pod-owned workload when the node is marked via TASReplaceNodeOnPodTermination", framework.SlowSpec, func() {
-					features.SetFeatureGateDuringTest(ginkgo.GinkgoTB(), features.TASReplaceNodeOnPodTermination, true)
 					var wl1 *kueue.Workload
 					nodeName := nodes[0].Name
 					originalAssignment := utiltas.V1Beta2From(&utiltas.TopologyAssignment{
@@ -5071,8 +5070,6 @@ var _ = ginkgo.Describe("Topology Aware Scheduling", func() {
 					})
 				})
 				ginkgo.It("should NOT update workload UnhealthyNodes immediately when node has NoExecute taint and TASReplaceNodeOnPodTermination is enabled", framework.SlowSpec, func() {
-					features.SetFeatureGateDuringTest(ginkgo.GinkgoTB(), features.TASReplaceNodeOnPodTermination, true)
-
 					var wl1 *kueue.Workload
 					nodeName := nodes[0].Name
 
@@ -5520,8 +5517,6 @@ var _ = ginkgo.Describe("Topology Aware Scheduling", func() {
 				})
 
 				ginkgo.It("should NOT update UnhealthyNodes immediately when node has NoSchedule taint and a pod is running", framework.SlowSpec, func() {
-					features.SetFeatureGateDuringTest(ginkgo.GinkgoTB(), features.TASReplaceNodeOnPodTermination, true)
-
 					var wl1 *kueue.Workload
 					nodeName := nodes[0].Name
 
