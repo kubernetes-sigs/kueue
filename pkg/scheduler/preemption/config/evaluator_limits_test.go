@@ -307,6 +307,20 @@ func TestPreemptionEvaluatorPreemptionLimitsRetryAt(t *testing.T) {
 		UID("zero-b-uid").
 		Limit(0).WindowSeconds(windowSeconds).
 		PreempteeClusterQueueSelector(&metav1.LabelSelector{MatchLabels: map[string]string{"cq": "b"}}).Obj()
+	globalLimitA := utiltestingalpha.MakePreemptionLimit("limit-a", kueuealpha.GlobalLimitAggregation).
+		UID("limit-a-uid").
+		Limit(1).WindowSeconds(windowSeconds)
+	globalLimitB := utiltestingalpha.MakePreemptionLimit("limit-b", kueuealpha.GlobalLimitAggregation).
+		UID("limit-b-uid").
+		Limit(1).WindowSeconds(windowSeconds)
+	perCQALimitB := utiltestingalpha.MakePreemptionLimit("limit-b", kueuealpha.ByPreempteeCQLimitAggregation).
+		UID("limit-b-uid").
+		Limit(1).WindowSeconds(windowSeconds).
+		PreempteeClusterQueueSelector(&metav1.LabelSelector{MatchLabels: map[string]string{"cq": "a"}})
+	perCQBLimitA := utiltestingalpha.MakePreemptionLimit("limit-a", kueuealpha.ByPreempteeCQLimitAggregation).
+		UID("limit-a-uid").
+		Limit(1).WindowSeconds(windowSeconds).
+		PreempteeClusterQueueSelector(&metav1.LabelSelector{MatchLabels: map[string]string{"cq": "b"}})
 
 	type recordedEvent struct {
 		ts       time.Time
@@ -445,17 +459,17 @@ func TestPreemptionEvaluatorPreemptionLimitsRetryAt(t *testing.T) {
 		"candidate blocked by multiple limits with equal RetryAt records lexicographically first BlockingLimit": {
 			config: multiTriggerConfig,
 			preemptionLimits: []kueuealpha.PreemptionLimit{
-				*utiltestingalpha.MakePreemptionLimit("limit-b", kueuealpha.GlobalLimitAggregation).Limit(1).WindowSeconds(windowSeconds).Obj(),
-				*utiltestingalpha.MakePreemptionLimit("limit-a", kueuealpha.GlobalLimitAggregation).Limit(1).WindowSeconds(windowSeconds).Obj(),
+				*globalLimitB.Obj(),
+				*globalLimitA.Obj(),
 			},
 			recordedEvents: []recordedEvent{
 				{
 					ts:       now.Add(-20 * time.Second),
-					consumed: policy.ConsumedLimits{"limit-b": policy.NewConsumedLimit(&kueuealpha.PreemptionLimit{}, policy.GlobalAggregationKey)},
+					consumed: policy.ConsumedLimits{"limit-b": policy.NewConsumedLimit(globalLimitB.Obj(), policy.GlobalAggregationKey)},
 				},
 				{
 					ts:       now.Add(-20 * time.Second),
-					consumed: policy.ConsumedLimits{"limit-a": policy.NewConsumedLimit(&kueuealpha.PreemptionLimit{}, policy.GlobalAggregationKey)},
+					consumed: policy.ConsumedLimits{"limit-a": policy.NewConsumedLimit(globalLimitA.Obj(), policy.GlobalAggregationKey)},
 				},
 			},
 			admitted: []kueue.Workload{
@@ -471,8 +485,8 @@ func TestPreemptionEvaluatorPreemptionLimitsRetryAt(t *testing.T) {
 		"candidate blocked by multiple non-expiring limits records lexicographically first BlockingLimit": {
 			config: multiTriggerConfig,
 			preemptionLimits: []kueuealpha.PreemptionLimit{
-				*utiltestingalpha.MakePreemptionLimit("limit-b", kueuealpha.GlobalLimitAggregation).Limit(0).WindowSeconds(windowSeconds).Obj(),
-				*utiltestingalpha.MakePreemptionLimit("limit-a", kueuealpha.GlobalLimitAggregation).Limit(0).WindowSeconds(windowSeconds).Obj(),
+				*globalLimitB.Clone().Limit(0).Obj(),
+				*globalLimitA.Clone().Limit(0).Obj(),
 			},
 			admitted: []kueue.Workload{
 				*unitWl.Clone().Name("b1").SimpleReserveQuota("b", "default", now).Obj(),
@@ -485,21 +499,17 @@ func TestPreemptionEvaluatorPreemptionLimitsRetryAt(t *testing.T) {
 		"candidates blocked by limits with equal RetryAt record lexicographically first BlockingLimit": {
 			config: multiTriggerConfig,
 			preemptionLimits: []kueuealpha.PreemptionLimit{
-				*utiltestingalpha.MakePreemptionLimit("limit-b", kueuealpha.ByPreempteeCQLimitAggregation).
-					Limit(1).WindowSeconds(windowSeconds).
-					PreempteeClusterQueueSelector(&metav1.LabelSelector{MatchLabels: map[string]string{"cq": "a"}}).Obj(),
-				*utiltestingalpha.MakePreemptionLimit("limit-a", kueuealpha.ByPreempteeCQLimitAggregation).
-					Limit(1).WindowSeconds(windowSeconds).
-					PreempteeClusterQueueSelector(&metav1.LabelSelector{MatchLabels: map[string]string{"cq": "b"}}).Obj(),
+				*perCQALimitB.Obj(),
+				*perCQBLimitA.Obj(),
 			},
 			recordedEvents: []recordedEvent{
 				{
 					ts:       now.Add(-20 * time.Second),
-					consumed: policy.ConsumedLimits{"limit-b": policy.NewConsumedLimit(&kueuealpha.PreemptionLimit{}, "a")},
+					consumed: policy.ConsumedLimits{"limit-b": policy.NewConsumedLimit(perCQALimitB.Obj(), "a")},
 				},
 				{
 					ts:       now.Add(-20 * time.Second),
-					consumed: policy.ConsumedLimits{"limit-a": policy.NewConsumedLimit(&kueuealpha.PreemptionLimit{}, "b")},
+					consumed: policy.ConsumedLimits{"limit-a": policy.NewConsumedLimit(perCQBLimitA.Obj(), "b")},
 				},
 			},
 			admitted: []kueue.Workload{
@@ -516,12 +526,8 @@ func TestPreemptionEvaluatorPreemptionLimitsRetryAt(t *testing.T) {
 		"candidates blocked by non-expiring limits record lexicographically first BlockingLimit": {
 			config: multiTriggerConfig,
 			preemptionLimits: []kueuealpha.PreemptionLimit{
-				*utiltestingalpha.MakePreemptionLimit("limit-b", kueuealpha.ByPreempteeCQLimitAggregation).
-					Limit(0).WindowSeconds(windowSeconds).
-					PreempteeClusterQueueSelector(&metav1.LabelSelector{MatchLabels: map[string]string{"cq": "a"}}).Obj(),
-				*utiltestingalpha.MakePreemptionLimit("limit-a", kueuealpha.ByPreempteeCQLimitAggregation).
-					Limit(0).WindowSeconds(windowSeconds).
-					PreempteeClusterQueueSelector(&metav1.LabelSelector{MatchLabels: map[string]string{"cq": "b"}}).Obj(),
+				*perCQALimitB.Clone().Limit(0).Obj(),
+				*perCQBLimitA.Clone().Limit(0).Obj(),
 			},
 			admitted: []kueue.Workload{
 				*unitWl.Clone().Name("a1").SimpleReserveQuota("a", "default", now).Obj(),
