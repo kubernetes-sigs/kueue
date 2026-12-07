@@ -566,6 +566,7 @@ func (c *Controller) buildPodTemplate(ctx context.Context, wl *kueue.Workload, n
 	newPt.Template.Spec.EphemeralContainers = nil
 	sanitizeProvisioningRequestPodTemplate(&newPt.Template, wl)
 	addPlaceholderVolumes(&newPt.Template.Spec, findDanglingVolumeMounts(&newPt.Template.Spec))
+	dropUnbackedVolumeDevices(&newPt.Template.Spec)
 	fillEmptyContainerImages(&newPt.Template.Spec)
 
 	// set the controller reference to workload so that the template is not left orphaned
@@ -611,11 +612,32 @@ func findDanglingVolumeMounts(spec *corev1.PodSpec) []string {
 // LeaderWorkerSet (volumeClaimTemplates) and JobSet (volumeClaimPolicies) add those volumes only to the
 // Pods they create, so the API server rejects a PodTemplate whose volumeMounts have no matching volume.
 // The placeholder is optimistic: it does not model the real volume's storage or topology constraints.
-// shortcut: volumeDevices (block-mode claims) are not handled; emptyDir cannot back a device, so they
-// need a PVC/ephemeral placeholder if required.
+// volumeDevices (block-mode claims) are handled by dropUnbackedVolumeDevices instead.
 func addPlaceholderVolumes(spec *corev1.PodSpec, names []string) {
 	for _, name := range names {
 		spec.Volumes = append(spec.Volumes, corev1.Volume{Name: name, EmptyDir: &corev1.EmptyDirVolumeSource{}})
+	}
+}
+
+// dropUnbackedVolumeDevices removes volumeDevices whose volume is not a PersistentVolumeClaim
+// or Ephemeral volume, because the API server rejects them. StatefulSet and LeaderWorkerSet add
+// block-mode volumeClaimTemplate volumes only to the Pods they create, and a placeholder claim
+// would fail VolumeBinding in the cluster-autoscaler simulation.
+// Like addPlaceholderVolumes, this is optimistic: it ignores the storage and topology
+// constraints of the dropped devices.
+func dropUnbackedVolumeDevices(spec *corev1.PodSpec) {
+	blockVolumes := sets.New[string]()
+	for _, v := range spec.Volumes {
+		if v.PersistentVolumeClaim != nil || v.Ephemeral != nil {
+			blockVolumes.Insert(v.Name)
+		}
+	}
+	for _, containers := range [][]corev1.Container{spec.InitContainers, spec.Containers} {
+		for i := range containers {
+			containers[i].VolumeDevices = slices.Pick(containers[i].VolumeDevices, func(d *corev1.VolumeDevice) bool {
+				return blockVolumes.Has(d.Name)
+			})
+		}
 	}
 }
 
