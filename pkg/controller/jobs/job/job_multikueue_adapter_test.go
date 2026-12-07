@@ -957,6 +957,15 @@ func Test_multiKueueAdapter_ResetLocalStatus(t *testing.T) {
 			wantJob:     newJob().Suspend(true).Active(0).Obj(),
 			wantPatches: 1,
 		},
+		"Job with ready Pods and no active Pods": {
+			localJob:    newJob().Suspend(true).Active(0).Ready(1).Obj(),
+			wantJob:     newJob().Suspend(true).Active(0).Ready(0).Obj(),
+			wantPatches: 1,
+		},
+		"Job being deleted": {
+			localJob: newJob().Suspend(true).Active(1).Ready(1).Finalizers("test/finalizer").DeletionTimestamp(startTime).Obj(),
+			wantJob:  newJob().Suspend(true).Active(1).Ready(1).Obj(),
+		},
 		"nothing to reset": {
 			localJob: withTerminating(newJob().Suspend(true).StartTime(startTime).Ready(0).Obj(), 1),
 			wantJob:  withTerminating(newJob().Suspend(true).StartTime(startTime).Ready(0).Obj(), 1),

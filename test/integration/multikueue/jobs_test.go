@@ -465,7 +465,7 @@ var _ = ginkgo.Describe("MultiKueue Job admission and cleanup", ginkgo.Label("ar
 			gomega.Eventually(func(g gomega.Gomega) {
 				remoteWl := &kueue.Workload{}
 				g.Expect(worker1TestCluster.client.Get(worker1TestCluster.ctx, wlLookupKey, remoteWl)).To(gomega.Succeed())
-				remoteWl.Annotations = map[string]string{"test/sync": "1"}
+				metav1.SetMetaDataAnnotation(&remoteWl.ObjectMeta, "test/sync", "1")
 				g.Expect(worker1TestCluster.client.Update(worker1TestCluster.ctx, remoteWl)).To(gomega.Succeed())
 			}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
 			gomega.Eventually(func(g gomega.Gomega) {
