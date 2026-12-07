@@ -493,7 +493,7 @@ func TestPreemptionEvaluatorCandidates(t *testing.T) {
 			config: *utiltestingalpha.MakePreemptionConfig("test").
 				Rule("cq-selector-rule", kueuealpha.Always,
 					utiltestingalpha.MakeCandidateSelector(kueuealpha.WithinCohortTree).
-						ClusterQueueSelector(&metav1.LabelSelector{
+						ClusterQueueSelector(metav1.LabelSelector{
 							MatchLabels: map[string]string{"tier": "preemptible"},
 						}).Obj(),
 				).Obj(),

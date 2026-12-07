@@ -209,7 +209,7 @@ func TestNewCandidateFilters(t *testing.T) {
 		"Full combination of all selector criteria compiles into complete CandidateFilters": {
 			selector: &kueuealpha.PreemptionConfigPreemptionCandidateSelector{
 				Scope: kueuealpha.WithinParentCohort,
-				ClusterQueueSelector: &metav1.LabelSelector{
+				ClusterQueueSelector: metav1.LabelSelector{
 					MatchLabels: map[string]string{"env": "prod"},
 				},
 				LabelSelector: &metav1.LabelSelector{
@@ -399,7 +399,7 @@ func TestNewCandidateFilters(t *testing.T) {
 		"ClusterQueueSelector instantiates clusterQueueLabelFilter": {
 			selector: &kueuealpha.PreemptionConfigPreemptionCandidateSelector{
 				Scope: kueuealpha.WithinClusterQueue,
-				ClusterQueueSelector: &metav1.LabelSelector{
+				ClusterQueueSelector: metav1.LabelSelector{
 					MatchLabels: map[string]string{"env": "prod"},
 				},
 			},
@@ -416,7 +416,7 @@ func TestNewCandidateFilters(t *testing.T) {
 		"ClusterQueueSelector with empty selector adds no CQ filter": {
 			selector: &kueuealpha.PreemptionConfigPreemptionCandidateSelector{
 				Scope:                kueuealpha.WithinClusterQueue,
-				ClusterQueueSelector: &metav1.LabelSelector{},
+				ClusterQueueSelector: metav1.LabelSelector{},
 			},
 			preemptor: preemptor,
 			wantFilters: CandidateFilters{
@@ -428,7 +428,7 @@ func TestNewCandidateFilters(t *testing.T) {
 		"ClusterQueueSelector with invalid selector returns error": {
 			selector: &kueuealpha.PreemptionConfigPreemptionCandidateSelector{
 				Scope: kueuealpha.WithinClusterQueue,
-				ClusterQueueSelector: &metav1.LabelSelector{
+				ClusterQueueSelector: metav1.LabelSelector{
 					MatchExpressions: []metav1.LabelSelectorRequirement{
 						{Key: "env", Operator: metav1.LabelSelectorOperator("InvalidOp")},
 					},
@@ -515,7 +515,7 @@ func TestNewCandidateFilters(t *testing.T) {
 		"Multiple invalid filters in a selector aggregate all errors": {
 			selector: &kueuealpha.PreemptionConfigPreemptionCandidateSelector{
 				Scope: kueuealpha.PreemptionConfigPreemptionQueueScope("UnknownScope"),
-				ClusterQueueSelector: &metav1.LabelSelector{
+				ClusterQueueSelector: metav1.LabelSelector{
 					MatchExpressions: []metav1.LabelSelectorRequirement{
 						{Key: "env", Operator: metav1.LabelSelectorOperator("InvalidOp")},
 					},

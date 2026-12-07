@@ -273,10 +273,10 @@ type PreemptionConfigPreemptionCandidateSelector struct {
 	Scope PreemptionConfigPreemptionQueueScope `json:"scope,omitempty"`
 
 	// clusterQueueSelector defines label selector constraints on candidate ClusterQueues.
-	// Accepts all if not set.
+	// Matches all ClusterQueues if not set.
 	//
 	// +optional
-	ClusterQueueSelector *metav1.LabelSelector `json:"clusterQueueSelector,omitempty"`
+	ClusterQueueSelector metav1.LabelSelector `json:"clusterQueueSelector,omitempty"`
 
 	// labelSelector defines label selector constraints on candidate Workloads.
 	// Accepts all if not set.

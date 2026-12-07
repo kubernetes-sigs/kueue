@@ -32,7 +32,7 @@ type PreemptionConfigPreemptionCandidateSelectorApplyConfiguration struct {
 	// scope specifies the queue or cohort relation boundary of candidates to the preemptor workload.
 	Scope *kueuev1alpha1.PreemptionConfigPreemptionQueueScope `json:"scope,omitempty"`
 	// clusterQueueSelector defines label selector constraints on candidate ClusterQueues.
-	// Accepts all if not set.
+	// Matches all ClusterQueues if not set.
 	ClusterQueueSelector *v1.LabelSelectorApplyConfiguration `json:"clusterQueueSelector,omitempty"`
 	// labelSelector defines label selector constraints on candidate Workloads.
 	// Accepts all if not set.

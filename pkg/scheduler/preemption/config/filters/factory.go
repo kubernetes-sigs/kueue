@@ -243,12 +243,9 @@ func buildTimeConstraintsFilters(
 }
 
 func buildClusterQueueLabelFilter(
-	selector *metav1.LabelSelector,
+	selector metav1.LabelSelector,
 ) (ClusterQueueFilter, *FilterBuildError) {
-	if selector == nil {
-		return nil, nil
-	}
-	ls, err := metav1.LabelSelectorAsSelector(selector)
+	ls, err := metav1.LabelSelectorAsSelector(&selector)
 	if err != nil {
 		return nil, &FilterBuildError{
 			Filter: FilterClusterQueueSelector,

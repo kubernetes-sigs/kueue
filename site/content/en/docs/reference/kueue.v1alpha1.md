@@ -1052,7 +1052,7 @@ All specified criteria within a candidate selector are combined using logical AN
 </td>
 <td>
    <p>clusterQueueSelector defines label selector constraints on candidate ClusterQueues.
-Accepts all if not set.</p>
+Matches all ClusterQueues if not set.</p>
 </td>
 </tr>
 <tr><td><code>labelSelector</code><br/>

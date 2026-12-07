@@ -465,7 +465,7 @@ func (w *CandidateSelectorWrapper) LabelSelector(ls *metav1.LabelSelector) *Cand
 }
 
 // ClusterQueueSelector sets the candidate ClusterQueue label selector.
-func (w *CandidateSelectorWrapper) ClusterQueueSelector(cqs *metav1.LabelSelector) *CandidateSelectorWrapper {
+func (w *CandidateSelectorWrapper) ClusterQueueSelector(cqs metav1.LabelSelector) *CandidateSelectorWrapper {
 	w.PreemptionConfigPreemptionCandidateSelector.ClusterQueueSelector = cqs
 	return w
 }
