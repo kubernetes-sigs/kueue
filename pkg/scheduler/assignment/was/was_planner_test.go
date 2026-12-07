@@ -1759,13 +1759,24 @@ func TestAssignedTopologyLevels(t *testing.T) {
 		},
 	}}}
 	got := assignedTopologyLevels(assignment, snapshot.ClusterQueue(testCQ))
-	if len(got) != 1 || !slices.Equal(got[0], []string{testBlockLabel, corev1.LabelHostname}) {
+	if len(got) != 1 || len(got[kueue.DefaultPodSetName]) != 1 || !slices.Equal(got[kueue.DefaultPodSetName][0], []string{testBlockLabel, corev1.LabelHostname}) {
 		t.Fatalf("expected only the assigned flavor topology, got %v", got)
 	}
 
 	assignment.PodSets[0].Flavors[corev1.ResourceMemory] = &flavorassigner.FlavorAssignment{Name: testNoFitFlavor}
 	got = assignedTopologyLevels(assignment, snapshot.ClusterQueue(testCQ))
-	if len(got) != 2 {
+	if len(got) != 1 || len(got[kueue.DefaultPodSetName]) != 2 {
 		t.Fatalf("expected both assigned flavor topologies, got %v", got)
+	}
+
+	assignment.PodSets = append(assignment.PodSets, flavorassigner.PodSetAssignment{
+		Name: "other",
+		Flavors: flavorassigner.ResourceAssignment{
+			corev1.ResourceCPU: &flavorassigner.FlavorAssignment{Name: testNoFitFlavor},
+		},
+	})
+	got = assignedTopologyLevels(assignment, snapshot.ClusterQueue(testCQ))
+	if len(got) != 2 || len(got[kueue.DefaultPodSetName]) != 2 || len(got["other"]) != 1 {
+		t.Fatalf("expected topology levels to be isolated by PodSet, got %v", got)
 	}
 }

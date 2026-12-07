@@ -112,6 +112,7 @@ func TestBuildVirtualPodGroups(t *testing.T) {
 	cases := map[string]struct {
 		workload               *kueue.Workload
 		topologyLevels         [][]string
+		topologyLevelsByPodSet map[kueue.PodSetReference][][]string
 		wantPodGroups          []*schedulingv1beta1.PodGroup
 		wantCompositePodGroups []*schedulingv1alpha3.CompositePodGroup
 		wantUnsupportable      *UnsupportableReason
@@ -199,6 +200,61 @@ func TestBuildVirtualPodGroups(t *testing.T) {
 			},
 			wantCompositePodGroups: []*schedulingv1alpha3.CompositePodGroup{
 				testCPG("wl-long-topology", "a.podset.main.0", "cloud.com/block", 1, ""),
+			},
+		},
+		"ancestor constraints are isolated between PodSet groups": {
+			workload: utiltesting.MakeWorkload("wl-per-podset", "default").
+				PodSets(
+					*utiltesting.MakePodSet("main", 1).RequiredTopologyRequest("cloud.com/rack").Obj(),
+					*utiltesting.MakePodSet("other", 1).RequiredTopologyRequest("cloud.com/rack").Obj(),
+				).Obj(),
+			topologyLevelsByPodSet: map[kueue.PodSetReference][][]string{
+				"main":  {{"cloud.com/block", "cloud.com/rack", "kubernetes.io/hostname"}},
+				"other": {{"cloud.com/rack", "kubernetes.io/hostname"}},
+			},
+			wantPodGroups: []*schedulingv1beta1.PodGroup{
+				testPG("wl-per-podset", "p.main", "cloud.com/rack", 1, "a.podset.main.0"),
+				testPG("wl-per-podset", "p.other", "cloud.com/rack", 1, "r.root"),
+			},
+			wantCompositePodGroups: []*schedulingv1alpha3.CompositePodGroup{
+				testCPG("wl-per-podset", "a.podset.main.0", "cloud.com/block", 1, "r.root"),
+				testCPG("wl-per-podset", "r.root", "", 2, ""),
+			},
+		},
+		"three ancestor levels fit the hierarchy depth limit": {
+			workload: utiltesting.MakeWorkload("wl-depth-boundary", "default").
+				PodSets(*utiltesting.MakePodSet("main", 1).RequiredTopologyRequest("kubernetes.io/hostname").Obj()).Obj(),
+			topologyLevels: [][]string{{"cloud.com/datacenter", "cloud.com/block", "cloud.com/rack", "kubernetes.io/hostname"}},
+			wantPodGroups: []*schedulingv1beta1.PodGroup{
+				testPG("wl-depth-boundary", "p.main", "kubernetes.io/hostname", 1, "a.podset.main.2"),
+			},
+			wantCompositePodGroups: []*schedulingv1alpha3.CompositePodGroup{
+				testCPG("wl-depth-boundary", "a.podset.main.2", "cloud.com/rack", 1, "a.podset.main.1"),
+				testCPG("wl-depth-boundary", "a.podset.main.1", "cloud.com/block", 1, "a.podset.main.0"),
+				testCPG("wl-depth-boundary", "a.podset.main.0", "cloud.com/datacenter", 1, ""),
+			},
+		},
+		"four ancestor levels fall back to the legacy hierarchy": {
+			workload: utiltesting.MakeWorkload("wl-depth-fallback", "default").
+				PodSets(*utiltesting.MakePodSet("main", 1).RequiredTopologyRequest("kubernetes.io/hostname").Obj()).Obj(),
+			topologyLevels: [][]string{{"cloud.com/region", "cloud.com/datacenter", "cloud.com/block", "cloud.com/rack", "kubernetes.io/hostname"}},
+			wantPodGroups: []*schedulingv1beta1.PodGroup{
+				testPG("wl-depth-fallback", "p.main", "kubernetes.io/hostname", 1, ""),
+			},
+		},
+		"independent PodSets with ancestors fall back when the root exceeds the depth limit": {
+			workload: utiltesting.MakeWorkload("wl-depth-root-fallback", "default").
+				PodSets(
+					*utiltesting.MakePodSet("main", 1).RequiredTopologyRequest("kubernetes.io/hostname").Obj(),
+					*utiltesting.MakePodSet("other", 1).RequiredTopologyRequest("kubernetes.io/hostname").Obj(),
+				).Obj(),
+			topologyLevels: [][]string{{"cloud.com/datacenter", "cloud.com/block", "cloud.com/rack", "kubernetes.io/hostname"}},
+			wantPodGroups: []*schedulingv1beta1.PodGroup{
+				testPG("wl-depth-root-fallback", "p.main", "kubernetes.io/hostname", 1, "r.root"),
+				testPG("wl-depth-root-fallback", "p.other", "kubernetes.io/hostname", 1, "r.root"),
+			},
+			wantCompositePodGroups: []*schedulingv1alpha3.CompositePodGroup{
+				testCPG("wl-depth-root-fallback", "r.root", "", 2, ""),
 			},
 		},
 		"multi-level TAS slices": {
@@ -528,7 +584,14 @@ func TestBuildVirtualPodGroups(t *testing.T) {
 
 	for name, tc := range cases {
 		t.Run(name, func(t *testing.T) {
-			res, err := BuildVirtualPodGroups(tc.workload, tc.topologyLevels)
+			topologyLevels := tc.topologyLevelsByPodSet
+			if topologyLevels == nil && len(tc.topologyLevels) > 0 {
+				topologyLevels = make(map[kueue.PodSetReference][][]string, len(tc.workload.Spec.PodSets))
+				for _, podSet := range tc.workload.Spec.PodSets {
+					topologyLevels[podSet.Name] = tc.topologyLevels
+				}
+			}
+			res, err := BuildVirtualPodGroups(tc.workload, topologyLevels)
 
 			if tc.wantErr != nil {
 				if diff := cmp.Diff(tc.wantErr, err, cmpopts.EquateErrors()); diff != "" {

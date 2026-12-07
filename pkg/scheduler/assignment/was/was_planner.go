@@ -121,25 +121,27 @@ func (p *wasPlanner) Plan(ctx context.Context, initialAssignment *flavorassigner
 	return
 }
 
-func assignedTopologyLevels(assignment *flavorassigner.Assignment, cq *schedcache.ClusterQueueSnapshot) [][]string {
-	assignedFlavors := make(map[kueue.ResourceFlavorReference]struct{})
+func assignedTopologyLevels(assignment *flavorassigner.Assignment, cq *schedcache.ClusterQueueSnapshot) map[kueue.PodSetReference][][]string {
+	levelsByPodSet := make(map[kueue.PodSetReference][][]string, len(assignment.PodSets))
 	for _, podSet := range assignment.PodSets {
+		assignedFlavors := make(map[kueue.ResourceFlavorReference]struct{})
 		for _, flavorAssignment := range podSet.Flavors {
 			assignedFlavors[flavorAssignment.Name] = struct{}{}
 		}
-	}
-	flavorNames := make([]kueue.ResourceFlavorReference, 0, len(assignedFlavors))
-	for name := range assignedFlavors {
-		flavorNames = append(flavorNames, name)
-	}
-	slices.Sort(flavorNames)
-	levels := make([][]string, 0, len(flavorNames))
-	for _, name := range flavorNames {
-		if flavor, ok := cq.TASFlavors[name]; ok {
-			levels = append(levels, flavor.TopologyLevels())
+		flavorNames := make([]kueue.ResourceFlavorReference, 0, len(assignedFlavors))
+		for name := range assignedFlavors {
+			flavorNames = append(flavorNames, name)
 		}
+		slices.Sort(flavorNames)
+		levels := make([][]string, 0, len(flavorNames))
+		for _, name := range flavorNames {
+			if flavor, ok := cq.TASFlavors[name]; ok {
+				levels = append(levels, flavor.TopologyLevels())
+			}
+		}
+		levelsByPodSet[podSet.Name] = levels
 	}
-	return levels
+	return levelsByPodSet
 }
 
 func (p *wasPlanner) simulateWorkloadPlacement(
