@@ -27,7 +27,9 @@ import (
 	"github.com/go-logr/logr"
 	"github.com/google/go-cmp/cmp"
 	"github.com/google/go-cmp/cmp/cmpopts"
+	"github.com/prometheus/client_golang/prometheus"
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/util/sets"
 	"k8s.io/component-base/featuregate"
@@ -84,6 +86,12 @@ type tasScheduleForTASCase struct {
 	// wantTASNodeReplacements, when non-nil, is kueue_tas_node_replacements_total
 	// after this cycle, keyed by ClusterQueue and result.
 	wantTASNodeReplacements map[string]map[string]int
+	// wantClusterQueueACWaitTime, when non-nil, is admission_checks_wait_time_seconds
+	// after this cycle, keyed by ClusterQueue.
+	wantClusterQueueACWaitTime map[string]histogramObservations
+	// wantLocalQueueACWaitTime, when non-nil, is local_queue_admission_checks_wait_time_seconds
+	// after this cycle, keyed by namespace/name. Setting it turns on LocalQueue metrics.
+	wantLocalQueueACWaitTime map[string]histogramObservations
 	// eventCmpOpts are the comparison options for the events
 	eventCmpOpts cmp.Options
 
@@ -98,6 +106,25 @@ type tasScheduleForTASCase struct {
 
 	// scheduleCycles sets how many consecutive schedule cycles to execute (defaults to 1).
 	scheduleCycles int
+}
+
+// histogramObservations is how many values a histogram series observed and their sum.
+type histogramObservations struct {
+	Count uint64
+	Sum   float64
+}
+
+func readHistogramObservations(t *testing.T, h prometheus.Observer) histogramObservations {
+	t.Helper()
+	count, err := testutil.GetHistogramMetricCount(h)
+	if err != nil {
+		t.Fatalf("Reading histogram count: %v", err)
+	}
+	sum, err := testutil.GetHistogramMetricValue(h)
+	if err != nil {
+		t.Fatalf("Reading histogram sum: %v", err)
+	}
+	return histogramObservations{Count: count, Sum: sum}
 }
 
 // runScheduleForTASCases runs the shared "build client → schedule → assert" procedure for
@@ -154,6 +181,8 @@ func runScheduleForTASCases(t *testing.T, queues []kueue.LocalQueue, now time.Ti
 						features.SetFeatureGatesDuringTest(t, tc.featureGates)
 					}
 					metrics.TASNodeReplacementsTotal.Reset()
+					metrics.AdmissionChecksWaitTime.Reset()
+					metrics.LocalQueueAdmissionChecksWaitTime.Reset()
 					ctx, log := utiltesting.ContextWithLog(t)
 					testWls := make([]kueue.Workload, 0, len(tc.workloads))
 					for _, wl := range tc.workloads {
@@ -198,6 +227,11 @@ func runScheduleForTASCases(t *testing.T, queues []kueue.LocalQueue, now time.Ti
 						schdcache.WithDeviceTaintRules(true),
 						schdcache.WithFairSharing(tc.fairSharing != nil),
 					}
+					var lqMetrics *metrics.LocalQueueMetricsConfig
+					if tc.wantLocalQueueACWaitTime != nil {
+						lqMetrics = &metrics.LocalQueueMetricsConfig{Enabled: true, QueueSelector: labels.Everything()}
+						cacheOptions = append(cacheOptions, schdcache.WithLocalQueueMetrics(lqMetrics))
+					}
 					if features.Enabled(features.SchedulerLibraryIntegration) {
 						simulatorFactory, err := was.NewWASSimulatorFactory(klog.NewContext(ctx, logr.Discard()), nil)
 						if err != nil {
@@ -210,7 +244,7 @@ func runScheduleForTASCases(t *testing.T, queues []kueue.LocalQueue, now time.Ti
 					preemptionExpectations := preemptexpectations.New()
 					qManager := qcache.NewManagerForUnitTests(cl, cqCache,
 						qcache.WithClock(fakeClock), qcache.WithResourceTransformations(tc.resourceTransformations),
-						qcache.WithPreemptionExpectations(preemptionExpectations))
+						qcache.WithPreemptionExpectations(preemptionExpectations), qcache.WithLocalQueueMetrics(lqMetrics))
 					// Buffered so a DRA Workload handed to the workload controller doesn't block;
 					// draResources below does what that controller would.
 					qManager.SetDRAReconcileChannel(make(chan event.TypedGenericEvent[*kueue.Workload], len(testWls)))
@@ -354,6 +388,28 @@ func runScheduleForTASCases(t *testing.T, queues []kueue.LocalQueue, now time.Ti
 							if int(val) != want {
 								t.Errorf("tas_node_replacements_total cq=%s result=%s: got %d, want %d", cqName, result, int(val), want)
 							}
+						}
+					}
+					if tc.wantClusterQueueACWaitTime != nil {
+						got := make(map[string]histogramObservations)
+						for _, cq := range tc.clusterQueues {
+							if obs := readHistogramObservations(t, metrics.AdmissionChecksWaitTime.WithLabelValues(cq.Name, "", roletracker.RoleStandalone)); obs.Count > 0 {
+								got[cq.Name] = obs
+							}
+						}
+						if diff := cmp.Diff(tc.wantClusterQueueACWaitTime, got); diff != "" {
+							t.Errorf("Unexpected admission_checks_wait_time_seconds (-want,+got):\n%s", diff)
+						}
+					}
+					if tc.wantLocalQueueACWaitTime != nil {
+						got := make(map[string]histogramObservations)
+						for _, q := range queues {
+							if obs := readHistogramObservations(t, metrics.LocalQueueAdmissionChecksWaitTime.WithLabelValues(q.Name, q.Namespace, "", roletracker.RoleStandalone)); obs.Count > 0 {
+								got[q.Namespace+"/"+q.Name] = obs
+							}
+						}
+						if diff := cmp.Diff(tc.wantLocalQueueACWaitTime, got); diff != "" {
+							t.Errorf("Unexpected local_queue_admission_checks_wait_time_seconds (-want,+got):\n%s", diff)
 						}
 					}
 				},
