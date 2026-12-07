@@ -6572,7 +6572,7 @@ func TestReconcileGroupRejectedElasticScaleDownDoesNotBlockIndependentUpdates(t 
 	addedTol := corev1.Toleration{Key: "added", Operator: corev1.TolerationOpExists, Effect: corev1.TaintEffectNoSchedule}
 
 	localPodSet := utiltestingapi.MakePodSet("workers", 2)
-	localPodSet.MinCount = ptr.To[int32](1)
+	localPodSet.MinCount = new(int32(1))
 	localPodSet.Template.Spec.Tolerations = []corev1.Toleration{existingTol, addedTol}
 
 	local := utiltestingapi.MakeWorkload("wl1", TestNamespace).
@@ -6591,7 +6591,7 @@ func TestReconcileGroupRejectedElasticScaleDownDoesNotBlockIndependentUpdates(t 
 		Obj()
 
 	remotePodSet := utiltestingapi.MakePodSet("workers", 6)
-	remotePodSet.MinCount = ptr.To[int32](1)
+	remotePodSet.MinCount = new(int32(1))
 	remotePodSet.Template.Spec.Tolerations = []corev1.Toleration{existingTol}
 
 	remote := utiltestingapi.MakeWorkload("wl1", TestNamespace).
@@ -6662,7 +6662,7 @@ func TestReconcileGroupRejectedElasticScaleDownDoesNotBlockIndependentUpdates(t 
 	}
 
 	wantRemote := remote.DeepCopy()
-	wantRemote.Spec.Priority = ptr.To[int32](200)
+	wantRemote.Spec.Priority = new(int32(200))
 	wantRemote.Spec.PodSets[0].Template.Spec.Tolerations = []corev1.Toleration{existingTol, addedTol}
 
 	if _, gotErr := reconciler.reconcileGroup(ctx, group); gotErr != nil {
@@ -6698,7 +6698,7 @@ func TestReconcileGroupRejectedTolerationsDoNotBlockElasticScaleDown(t *testing.
 	addedTol := corev1.Toleration{Key: "added", Operator: corev1.TolerationOpExists, Effect: corev1.TaintEffectNoSchedule}
 
 	localPodSet := utiltestingapi.MakePodSet("workers", 2)
-	localPodSet.MinCount = ptr.To[int32](1)
+	localPodSet.MinCount = new(int32(1))
 	localPodSet.Template.Spec.Tolerations = []corev1.Toleration{existingTol, addedTol}
 
 	local := utiltestingapi.MakeWorkload("wl1", TestNamespace).
@@ -6717,7 +6717,7 @@ func TestReconcileGroupRejectedTolerationsDoNotBlockElasticScaleDown(t *testing.
 		Obj()
 
 	remotePodSet := utiltestingapi.MakePodSet("workers", 6)
-	remotePodSet.MinCount = ptr.To[int32](1)
+	remotePodSet.MinCount = new(int32(1))
 	remotePodSet.Template.Spec.Tolerations = []corev1.Toleration{existingTol}
 
 	remote := utiltestingapi.MakeWorkload("wl1", TestNamespace).
@@ -6786,7 +6786,7 @@ func TestReconcileGroupRejectedTolerationsDoNotBlockElasticScaleDown(t *testing.
 
 	wantRemote := remote.DeepCopy()
 	wantRemote.Spec.PodSets[0].Count = 2
-	wantRemote.Spec.Priority = ptr.To[int32](200)
+	wantRemote.Spec.Priority = new(int32(200))
 
 	if _, gotErr := reconciler.reconcileGroup(ctx, group); gotErr != nil {
 		t.Fatalf("reconcileGroup returned unexpected error: %v", gotErr)
