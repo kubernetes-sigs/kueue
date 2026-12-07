@@ -52,19 +52,19 @@ review queues.
 
 When raising the `go` directive in `go.mod` (and matching module files), bump
 the Prow `golang` job images in
-[kubernetes/test-infra](https://github.com/kubernetes/test-infra) **before**
-(or in the same release window as) the `go.mod` change. Kueue's unit,
-integration, fuzz, and performance jobs run on
+[kubernetes/test-infra](https://github.com/kubernetes/test-infra) and wait for
+that change to land **before** the `go.mod` change. Kueue's unit, integration,
+fuzz, and performance jobs run on
 `public.ecr.aws/docker/library/golang:<minor>`; if that image is still on the
 previous minor while `go.mod` requires a newer one, `GOTOOLCHAIN=auto` (set
 globally by test-infra) silently downloads an exact toolchain patch and CI
 tests that older patch instead of the image.
 
-`make verify-go-toolchain` (pulled in by unit/integration/perf/fuzz entry
-targets) prints `go version` / `go env` and, when `CI` is set, fails if
-`GOROOT` is under the module-cache toolchain download path. That turns the
-next image lag into a red job. Local runs without `CI` only report the
-toolchain.
+`make verify-go-toolchain` (pulled in by golang-image entry targets such as
+unit, integration, perf, and fuzz — not by kubekins e2e via `ginkgo`) prints
+`go version` / `go env` and, when `CI` is set, fails if `GOROOT` is under the
+module-cache toolchain download path. That turns the next image lag into a
+red job. Local runs without `CI` only report the toolchain.
 
 ## Update cadence
 

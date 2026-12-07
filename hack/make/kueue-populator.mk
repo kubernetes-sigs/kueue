@@ -19,7 +19,7 @@ kueue-populator-test: ## Run unit tests for kueue-populator.
 	$(MAKE) -C cmd/experimental/kueue-populator test
 
 .PHONY: kueue-populator-test-integration
-kueue-populator-test-integration: ## Run integration tests for kueue-populator.
+kueue-populator-test-integration: verify-go-toolchain ## Run integration tests for kueue-populator.
 	$(MAKE) -C cmd/experimental/kueue-populator test-integration
 
 .PHONY: kueue-populator-test-e2e

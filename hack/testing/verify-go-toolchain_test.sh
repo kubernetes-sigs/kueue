@@ -101,4 +101,17 @@ install_fake_go go1.27.0 "${downloaded_root}"
 run_check "CI=1 fails on download" 1 1 >/dev/null
 run_check "CI=YES fails on download" 1 YES >/dev/null
 
+# GO_CMD paths with spaces must stay a single executable (see installers).
+spaced_go="${TEST_DIR}/Go SDK"
+mkdir -p "${spaced_go}"
+install_fake_go go1.27.3 "${local_root}"
+mv "${TEST_DIR}/go" "${spaced_go}/go"
+status=0
+out=$(CI=true GO_CMD="${spaced_go}/go" GO_MOD="${TEST_DIR}/go.mod" bash "${SCRIPT}" 2>&1) || status=$?
+if [[ "${status}" -ne 0 ]]; then
+  printf 'GO_CMD with spaces: want status=0; got %s\n%s\n' "${status}" "${out}" >&2
+  exit 1
+fi
+grep -q "GOVERSION=go1.27.3" <<<"${out}"
+
 echo "verify-go-toolchain tests passed"
