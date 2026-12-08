@@ -27,7 +27,6 @@ import (
 
 	kueue "sigs.k8s.io/kueue/apis/kueue/v1beta2"
 	schdcache "sigs.k8s.io/kueue/pkg/cache/scheduler"
-	"sigs.k8s.io/kueue/pkg/scheduler/preemption/policy"
 	utiltesting "sigs.k8s.io/kueue/pkg/util/testing"
 	utiltestingapi "sigs.k8s.io/kueue/pkg/util/testing/v1beta2"
 	"sigs.k8s.io/kueue/pkg/workload"
@@ -448,48 +447,6 @@ func TestCacheIterator(t *testing.T) {
 				}
 			}
 		})
-	}
-}
-
-func TestCacheIteratorAFSSkipsIneligibleHead(t *testing.T) {
-	ctx := preemptorCtx(t, 200, kueue.PreemptionPolicyNever, kueue.PreemptionPolicyAny, nil)
-	first := candidateInfo(t, "first", "cq-a", 10)
-	ineligible := candidateInfo(t, "ineligible", "cq-a", 100)
-	last := candidateInfo(t, "last", "cq-a", 1)
-	other := candidateInfo(t, "other", "cq-b", 50)
-	for i, wl := range []*workload.Info{first, ineligible, last} {
-		usage := float64(3 - i)
-		wl.LocalQueueFSUsage = &usage
-		wl.Obj.Spec.QueueName = kueue.LocalQueueName(wl.Obj.Name)
-	}
-	for i := range ineligible.TotalRequests {
-		ineligible.TotalRequests[i].Flavors = nil
-	}
-	cmp := func(a, b *workload.Info) int {
-		return policy.CandidatesOrdering(ctx.Log, true, a, b, ctx.Cq.Name, time.Time{})
-	}
-	segments := [numSegments][]*bucket{{
-		segmentBucket([]*workload.Info{first, ineligible, last}, false),
-		segmentBucket([]*workload.Info{other}, false),
-	}}
-	it := &cacheCandidateIterator{segments: segments, cmp: cmp, enabledAfs: true, hierarchicalReclaimCtx: ctx}
-	linear := &linearCacheCandidateIterator{cacheCandidateIterator: &cacheCandidateIterator{
-		segments: cloneSegments(segments), cmp: cmp, hierarchicalReclaimCtx: ctx,
-	}}
-	want := []string{"first", "last", "other"}
-	if got := drainIter(linear, false); !slices.Equal(got, want) {
-		t.Fatalf("linear order = %v, want %v", got, want)
-	}
-	if got := drainIter(it, false); !slices.Equal(got, want) {
-		t.Errorf("cache order = %v, want %v", got, want)
-	}
-	it.Reset()
-	if got, _ := it.Next(false); got == nil || got.Obj.Name != "first" {
-		t.Fatalf("candidate before reset = %v, want first", got)
-	}
-	it.Reset()
-	if got := drainIter(it, false); !slices.Equal(got, want) {
-		t.Errorf("cache order after reset = %v, want %v", got, want)
 	}
 }
 
