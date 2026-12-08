@@ -62,8 +62,9 @@ func NewTASCache(client client.Client, resourceFormatter *resources.ResourceForm
 		nonTasUsageCache: &nonTasUsageCache{
 			podUsage:               make(map[types.NamespacedName]podUsageValue),
 			nodeUsage:              make(map[string]resources.Requests),
-			tasPodUsage:            make(map[types.NamespacedName]tasPodUsageValue),
-			tasPodsBySliceWorkload: make(map[workload.Reference]map[types.NamespacedName]tasPodUsageValue),
+			tasPodUsage:            make(map[types.NamespacedName]*tasPodUsageValue),
+			tasPodsByWorkload:      make(map[workload.Reference]map[types.NamespacedName]*tasPodUsageValue),
+			tasPodsBySliceWorkload: make(map[workload.Reference]map[types.NamespacedName]*tasPodUsageValue),
 			tasNodeUsage:           make(map[workload.Reference]map[string]resources.Requests),
 			lock:                   sync.RWMutex{},
 		},

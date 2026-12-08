@@ -897,6 +897,6 @@ func podOwnership(wl *kueue.Workload) schddra.PodMatcher {
 	owner := newTASReservationOwnerIndex(wl)
 	return func(pod *corev1.Pod) (covers, owns bool) {
 		value := newTASPodUsageValue(pod)
-		return owner.covers(value), owner.owns(value)
+		return owner.covers(*value), owner.owns(*value)
 	}
 }
