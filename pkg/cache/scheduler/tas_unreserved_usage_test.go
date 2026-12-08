@@ -578,7 +578,6 @@ func TestUnreservedTASPodUsage(t *testing.T) {
 }
 
 func TestUnreservedTASUsage(t *testing.T) {
-	features.SetFeatureGateDuringTest(t, features.TopologyAwareScheduling, true)
 	features.SetFeatureGateDuringTest(t, features.TASResidualPodAccounting, true)
 	primary := workload.PodSetResources{
 		Name: kueue.DefaultPodSetName,

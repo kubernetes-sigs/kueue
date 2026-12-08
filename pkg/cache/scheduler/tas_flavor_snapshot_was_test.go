@@ -154,7 +154,6 @@ func TestMatchingLeavesCacheFollowsPreemption(t *testing.T) {
 // Pods that are still running.
 func TestLeaderFeasibilityFollowsSimulateEmpty(t *testing.T) {
 	features.SetFeatureGateDuringTest(t, features.SchedulerLibraryIntegration, true)
-	features.SetFeatureGateDuringTest(t, features.TASLeaderPodSetFeasibility, true)
 	ctx, log := utiltesting.ContextWithLog(t)
 	snapshot, schedulerSimulator := wasSnapshotWithVictim(t, "default", "victim")
 

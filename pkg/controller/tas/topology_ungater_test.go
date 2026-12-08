@@ -2956,7 +2956,6 @@ func TestReconcile(t *testing.T) {
 		},
 		"ranks: topology ungater skips pods that still have the elastic gate when ElasticJobsViaWorkloadSlicesWithTAS is disabled": {
 			featureGates: map[featuregate.Feature]bool{
-				features.TopologyAwareScheduling:             true,
 				features.ElasticJobsViaWorkloadSlices:        true,
 				features.ElasticJobsViaWorkloadSlicesWithTAS: false,
 			},

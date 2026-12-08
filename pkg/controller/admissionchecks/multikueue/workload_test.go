@@ -1662,9 +1662,8 @@ func TestWlReconcile(t *testing.T) {
 		},
 		"elastic scale-down updates remote workload in place and preserves worker preemption gates": {
 			featureGates: map[featuregate.Feature]bool{
-				features.ElasticJobsViaWorkloadSlices:     true,
-				features.MultiKueueOrchestratedPreemption: true,
-				features.WorkloadIdentifierAnnotations:    false,
+				features.ElasticJobsViaWorkloadSlices:  true,
+				features.WorkloadIdentifierAnnotations: false,
 			},
 			reconcileFor: "wl1",
 			managersWorkloads: []kueue.Workload{
@@ -1896,10 +1895,7 @@ func TestWlReconcile(t *testing.T) {
 			wantManagersJobs: []batchv1.Job{*baseJobManagedByKueueBuilder.DeepCopy()},
 		},
 		"priority change updates remote workload and preserves worker preemption gates": {
-			featureGates: map[featuregate.Feature]bool{
-				features.MultiKueueOrchestratedPreemption: true,
-				features.WorkloadIdentifierAnnotations:    false,
-			},
+			featureGates: map[featuregate.Feature]bool{features.WorkloadIdentifierAnnotations: false},
 			reconcileFor: "wl1",
 			managersWorkloads: []kueue.Workload{
 				*baseWorkloadBuilder.Clone().
@@ -3917,9 +3913,6 @@ func TestWlReconcile(t *testing.T) {
 			},
 		},
 		"creating remote workloads with preemption gates": {
-			featureGates: map[featuregate.Feature]bool{
-				features.MultiKueueOrchestratedPreemption: true,
-			},
 			reconcileFor: "wl1",
 
 			managersWorkloads: []kueue.Workload{
@@ -3960,9 +3953,6 @@ func TestWlReconcile(t *testing.T) {
 			},
 		},
 		"opening preemption gate for first workload requiring preemption": {
-			featureGates: map[featuregate.Feature]bool{
-				features.MultiKueueOrchestratedPreemption: true,
-			},
 			reconcileFor: "wl1",
 
 			managersWorkloads: []kueue.Workload{
@@ -4065,9 +4055,6 @@ func TestWlReconcile(t *testing.T) {
 			},
 		},
 		"opening preemption gate for the second workload requiring preemption if timeout elapsed": {
-			featureGates: map[featuregate.Feature]bool{
-				features.MultiKueueOrchestratedPreemption: true,
-			},
 			reconcileFor: "wl1",
 
 			managersWorkloads: []kueue.Workload{
@@ -4154,9 +4141,6 @@ func TestWlReconcile(t *testing.T) {
 			},
 		},
 		"not opening preemption gate for the second workload if timeout did not elapse": {
-			featureGates: map[featuregate.Feature]bool{
-				features.MultiKueueOrchestratedPreemption: true,
-			},
 			reconcileFor: "wl1",
 
 			managersWorkloads: []kueue.Workload{
@@ -4243,9 +4227,6 @@ func TestWlReconcile(t *testing.T) {
 			},
 		},
 		"not opening preemption gate for the second workload if timeout elapsed but it does not require preemption": {
-			featureGates: map[featuregate.Feature]bool{
-				features.MultiKueueOrchestratedPreemption: true,
-			},
 			reconcileFor: "wl1",
 
 			managersWorkloads: []kueue.Workload{
@@ -4745,7 +4726,6 @@ func TestWlReconcileResetsLocalStatus(t *testing.T) {
 			wantError:        resetErr,
 		},
 		"reset error for wl with reservation is returned with the error of opening the preemption gate of a remote": {
-			featureGates:               map[featuregate.Feature]bool{features.MultiKueueOrchestratedPreemption: true},
 			managersWorkload:           *baseWorkloadBuilder.Clone().ReserveQuotaAt(admission, now).Obj(),
 			worker1Workloads:           []kueue.Workload{*preemptionGatedRemoteWorkload.DeepCopy()},
 			worker1OnStatusUpdateError: errFake,
