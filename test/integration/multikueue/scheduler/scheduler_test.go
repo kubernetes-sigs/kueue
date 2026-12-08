@@ -605,10 +605,6 @@ var _ = ginkgo.Describe("MultiKueue with scheduler", ginkgo.Label("area:multikue
 	})
 
 	ginkgo.When("MultiKueueOrchestratedPreemption is enabled", func() {
-		ginkgo.BeforeEach(func() {
-			features.SetFeatureGateDuringTest(ginkgo.GinkgoTB(), features.MultiKueueOrchestratedPreemption, true)
-		})
-
 		ginkgo.It("Should treat manager-level and worker-level preemption gates independently", func() {
 			job := testingjob.MakeJob("job-with-gates", managerNs.Name).
 				Queue(kueue.LocalQueueName(managerLq.Name)).

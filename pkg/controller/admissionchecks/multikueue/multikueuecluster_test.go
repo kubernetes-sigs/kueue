@@ -2287,7 +2287,6 @@ func TestClientConfigToRESTConfig(t *testing.T) {
 }
 
 func TestClientConfigRateLimiterSharedAcrossRESTConfigCopies(t *testing.T) {
-	features.SetFeatureGateDuringTest(t, features.MultiKueueReuseClientConnectionConfigForWorkers, true)
 	config := &clientConfig{
 		Kubeconfig: []byte(testKubeconfig("worker1")),
 		ClientConnection: &configapi.ClientConnection{

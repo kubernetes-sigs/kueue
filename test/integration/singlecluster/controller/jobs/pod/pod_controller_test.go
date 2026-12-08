@@ -1996,7 +1996,6 @@ var _ = ginkgo.Describe("Pod controller", ginkgo.Label("job:pod", "area:jobs"), 
 			})
 
 			ginkgo.It("Should not recreate the workload while all pods of the group are terminating", func() {
-				features.SetFeatureGateDuringTest(ginkgo.GinkgoTB(), features.FinalizeTerminatingPodGroups, true)
 				ginkgo.By("Creating a pod group whose pods linger Terminating via a holding finalizer")
 				const holdFinalizer = "test.example.com/hold"
 				makePod := func(name string) *corev1.Pod {
@@ -2194,7 +2193,6 @@ var _ = ginkgo.Describe("Pod controller", ginkgo.Label("job:pod", "area:jobs"), 
 			})
 
 			ginkgo.It("Should keep the existing workload while all pods of the group linger Terminating", func() {
-				features.SetFeatureGateDuringTest(ginkgo.GinkgoTB(), features.FinalizeTerminatingPodGroups, true)
 				ginkgo.By("Creating a pod group whose pods linger Terminating via a holding finalizer")
 				const holdFinalizer = "test.example.com/hold"
 				makePod := func(name string) *corev1.Pod {
@@ -2250,7 +2248,6 @@ var _ = ginkgo.Describe("Pod controller", ginkgo.Label("job:pod", "area:jobs"), 
 			})
 
 			ginkgo.It("Should create the workload for replacement pods only from the live pods when FinalizeTerminatingPodGroups is enabled", func() {
-				features.SetFeatureGateDuringTest(ginkgo.GinkgoTB(), features.FinalizeTerminatingPodGroups, true)
 				const holdFinalizer = "test.example.com/hold"
 				makePod := func(name string) *corev1.Pod {
 					return testingpod.MakePod(name, ns.Name).
@@ -2896,10 +2893,6 @@ var _ = ginkgo.Describe("Pod controller", ginkgo.Label("job:pod", "area:jobs"), 
 		})
 
 		ginkgo.When("WorkloadIdentifierAnnotations feature gate is enabled", func() {
-			ginkgo.BeforeEach(func() {
-				features.SetFeatureGateDuringTest(ginkgo.GinkgoTB(), features.WorkloadIdentifierAnnotations, true)
-			})
-
 			ginkgo.It("should create workload and ungate pod group using GroupNameAnnotation", framework.SlowSpec, func() {
 				pod1 := testingpod.MakePod("test-pod-annotation-1", ns.Name).
 					GroupNameAnnotation("test-group-annotation").
@@ -3634,7 +3627,6 @@ var _ = ginkgo.Describe("Pod group when waitForPodsReady enabled with recoveryTi
 	})
 
 	ginkgo.It("shouldn't evict the workload when a pod of the group has succeeded while the others keep running", func() {
-		features.SetFeatureGateDuringTest(ginkgo.GinkgoTB(), features.PodIntegrationCountSucceededPodsAsReady, true)
 		podGroupName := "pod-group"
 		pods := make([]*corev1.Pod, 2)
 		for i := range pods {
@@ -5836,12 +5828,6 @@ var _ = ginkgo.Describe("Pod controller scheduling shape ordering",
 		gomega.Expect(err).NotTo(gomega.HaveOccurred())
 
 		ginkgo.BeforeEach(func() {
-			features.SetFeatureGateDuringTest(
-				ginkgo.GinkgoTB(),
-				features.PodGroupSchedulingShapeOrdering,
-				true,
-			)
-
 			fwk.StartManagerForSpec(
 				ctx,
 				cfg,
