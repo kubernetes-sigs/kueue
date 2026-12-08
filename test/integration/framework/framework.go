@@ -188,7 +188,7 @@ func (f *Framework) newTestEnv() (*envtest.Environment, *tailBuffer) {
 		testEnv.ControlPlane.GetAPIServer().Configure().Append("v", strconv.Itoa(level))
 		testEnv.ControlPlane.GetAPIServer().Out = ginkgo.GinkgoWriter
 		testEnv.ControlPlane.GetAPIServer().Err = ginkgo.GinkgoWriter
-	} else {
+	} else if !strings.EqualFold(os.Getenv("KUBEBUILDER_ATTACH_CONTROL_PLANE_OUTPUT"), "true") {
 		apiServerErr = &tailBuffer{max: 16 * 1024}
 		testEnv.ControlPlane.GetAPIServer().Err = apiServerErr
 	}
