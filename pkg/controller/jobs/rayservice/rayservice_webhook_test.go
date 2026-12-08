@@ -21,6 +21,7 @@ import (
 	"time"
 
 	"github.com/google/go-cmp/cmp"
+	"github.com/google/go-cmp/cmp/cmpopts"
 	rayv1 "github.com/ray-project/kuberay/ray-operator/apis/ray/v1"
 	corev1 "k8s.io/api/core/v1"
 	apivalidation "k8s.io/apimachinery/pkg/api/validation"
@@ -481,44 +482,38 @@ func TestValidateManagedJobsNamespaceSelector(t *testing.T) {
 	unmanagedNamespace := utiltesting.MakeNamespace("unmanaged")
 	selector := labels.SelectorFromSet(map[string]string{"kueue.x-k8s.io/managed-namespace": "true"})
 	// Kueue requires a managed RayService to disable zero-downtime upgrades
-	// unless it is an elastic job. This is checked on create only.
-	defaultUpgradeStrategy := func(ns string) *rayv1.RayService {
-		return testingrayservice.MakeService("rayservice", ns).Obj()
-	}
-	defaultUpgradeStrategyWithQueue := func(ns string) *rayv1.RayService {
-		return testingrayservice.MakeService("rayservice", ns).Queue("queue").Obj()
-	}
-	// Kueue allows in-tree autoscaling on a managed RayService only as an elastic job.
-	autoscaling := func(ns string) *rayv1.RayService {
-		service := testingrayservice.MakeService("rayservice", ns).Obj()
-		service.Spec.RayClusterSpec.EnableInTreeAutoscaling = new(true)
-		return service
-	}
-
+	// unless it is an elastic job, checked on create only. It also allows
+	// in-tree autoscaling only as an elastic job.
 	testCases := map[string]struct {
 		oldJob  *rayv1.RayService
 		job     *rayv1.RayService
-		wantErr bool
+		wantErr error
 	}{
 		"create in a managed namespace is validated": {
-			job:     defaultUpgradeStrategy("managed"),
-			wantErr: true,
+			job: testingrayservice.MakeService("rayservice", "managed").Obj(),
+			wantErr: field.ErrorList{
+				field.Forbidden(upgradeStrategyPath, ""),
+			}.ToAggregate(),
 		},
 		"create without a queue name outside managedJobsNamespaceSelector is not validated": {
-			job: defaultUpgradeStrategy("unmanaged"),
+			job: testingrayservice.MakeService("rayservice", "unmanaged").Obj(),
 		},
 		"create with a queue name outside managedJobsNamespaceSelector is validated": {
-			job:     defaultUpgradeStrategyWithQueue("unmanaged"),
-			wantErr: true,
+			job: testingrayservice.MakeService("rayservice", "unmanaged").Queue("queue").Obj(),
+			wantErr: field.ErrorList{
+				field.Forbidden(upgradeStrategyPath, ""),
+			}.ToAggregate(),
 		},
 		"update in a managed namespace is validated": {
-			oldJob:  autoscaling("managed"),
-			job:     autoscaling("managed"),
-			wantErr: true,
+			oldJob: testingrayservice.MakeService("rayservice", "managed").EnableInTreeAutoscaling().Obj(),
+			job:    testingrayservice.MakeService("rayservice", "managed").EnableInTreeAutoscaling().Obj(),
+			wantErr: field.ErrorList{
+				field.Invalid(field.NewPath("spec", "rayClusterConfig", "enableInTreeAutoscaling"), nil, ""),
+			}.ToAggregate(),
 		},
 		"update without a queue name outside managedJobsNamespaceSelector is not validated": {
-			oldJob: autoscaling("unmanaged"),
-			job:    autoscaling("unmanaged"),
+			oldJob: testingrayservice.MakeService("rayservice", "unmanaged").EnableInTreeAutoscaling().Obj(),
+			job:    testingrayservice.MakeService("rayservice", "unmanaged").EnableInTreeAutoscaling().Obj(),
 		},
 	}
 	for name, tc := range testCases {
@@ -541,8 +536,8 @@ func TestValidateManagedJobsNamespaceSelector(t *testing.T) {
 			} else {
 				_, err = wh.ValidateUpdate(ctx, tc.oldJob, tc.job)
 			}
-			if gotErr := err != nil; gotErr != tc.wantErr {
-				t.Errorf("Validation error = %v, wantErr %v", err, tc.wantErr)
+			if diff := cmp.Diff(tc.wantErr, err, cmpopts.IgnoreFields(field.Error{}, "BadValue", "Detail")); diff != "" {
+				t.Errorf("Unexpected validation error (-want,+got):\n%s", diff)
 			}
 		})
 	}

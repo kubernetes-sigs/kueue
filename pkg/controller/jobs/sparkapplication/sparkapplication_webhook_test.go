@@ -21,6 +21,7 @@ import (
 	"time"
 
 	"github.com/google/go-cmp/cmp"
+	"github.com/google/go-cmp/cmp/cmpopts"
 	sparkappv1beta2 "github.com/kubeflow/spark-operator/v2/api/v1beta2"
 	sparkcommon "github.com/kubeflow/spark-operator/v2/pkg/common"
 	corev1 "k8s.io/api/core/v1"
@@ -593,45 +594,45 @@ func TestValidateManagedJobsNamespaceSelector(t *testing.T) {
 	unmanagedNamespace := utiltesting.MakeNamespace("unmanaged")
 	selector := labels.SelectorFromSet(map[string]string{"kueue.x-k8s.io/managed-namespace": "true"})
 	// Kueue requires the partial preemption floor of a managed SparkApplication
-	// to be below the executor instances. This is checked on create only.
-	invalidFloor := func(ns string) *sparkappv1beta2.SparkApplication {
-		return sparkapplicationtesting.MakeSparkApplication("sparkapp", ns).ExecutorInstances(4).
-			ExecutorAnnotation(constants.PodSetPartialPreemptionMinRetainedCountAnnotation, "4").Obj()
-	}
-	invalidFloorWithQueue := func(ns string) *sparkappv1beta2.SparkApplication {
-		return sparkapplicationtesting.MakeSparkApplication("sparkapp", ns).Queue("queue").ExecutorInstances(4).
-			ExecutorAnnotation(constants.PodSetPartialPreemptionMinRetainedCountAnnotation, "4").Obj()
-	}
-	// Kueue allows dynamic allocation on a managed SparkApplication only as an elastic job.
-	dynamicAllocation := func(ns string) *sparkappv1beta2.SparkApplication {
-		return sparkapplicationtesting.MakeSparkApplication("sparkapp", ns).
-			DynamicAllocation(&sparkappv1beta2.DynamicAllocation{Enabled: true}).Obj()
-	}
-
+	// to be below the executor instances, checked on create only. It also allows
+	// dynamic allocation only as an elastic job.
 	testCases := map[string]struct {
 		oldJob  *sparkappv1beta2.SparkApplication
 		job     *sparkappv1beta2.SparkApplication
-		wantErr bool
+		wantErr error
 	}{
 		"create in a managed namespace is validated": {
-			job:     invalidFloor("managed"),
-			wantErr: true,
+			job: sparkapplicationtesting.MakeSparkApplication("sparkapp", "managed").ExecutorInstances(4).
+				ExecutorAnnotation(constants.PodSetPartialPreemptionMinRetainedCountAnnotation, "4").Obj(),
+			wantErr: field.ErrorList{
+				field.Invalid(partialPreemptionMinRetainedCountAnnotationPath, nil, ""),
+			}.ToAggregate(),
 		},
 		"create without a queue name outside managedJobsNamespaceSelector is not validated": {
-			job: invalidFloor("unmanaged"),
+			job: sparkapplicationtesting.MakeSparkApplication("sparkapp", "unmanaged").ExecutorInstances(4).
+				ExecutorAnnotation(constants.PodSetPartialPreemptionMinRetainedCountAnnotation, "4").Obj(),
 		},
 		"create with a queue name outside managedJobsNamespaceSelector is validated": {
-			job:     invalidFloorWithQueue("unmanaged"),
-			wantErr: true,
+			job: sparkapplicationtesting.MakeSparkApplication("sparkapp", "unmanaged").Queue("queue").ExecutorInstances(4).
+				ExecutorAnnotation(constants.PodSetPartialPreemptionMinRetainedCountAnnotation, "4").Obj(),
+			wantErr: field.ErrorList{
+				field.Invalid(partialPreemptionMinRetainedCountAnnotationPath, nil, ""),
+			}.ToAggregate(),
 		},
 		"update in a managed namespace is validated": {
-			oldJob:  dynamicAllocation("managed"),
-			job:     dynamicAllocation("managed"),
-			wantErr: true,
+			oldJob: sparkapplicationtesting.MakeSparkApplication("sparkapp", "managed").
+				DynamicAllocation(&sparkappv1beta2.DynamicAllocation{Enabled: true}).Obj(),
+			job: sparkapplicationtesting.MakeSparkApplication("sparkapp", "managed").
+				DynamicAllocation(&sparkappv1beta2.DynamicAllocation{Enabled: true}).Obj(),
+			wantErr: field.ErrorList{
+				field.Invalid(dynamicAllocationEnabledPath, nil, ""),
+			}.ToAggregate(),
 		},
 		"update without a queue name outside managedJobsNamespaceSelector is not validated": {
-			oldJob: dynamicAllocation("unmanaged"),
-			job:    dynamicAllocation("unmanaged"),
+			oldJob: sparkapplicationtesting.MakeSparkApplication("sparkapp", "unmanaged").
+				DynamicAllocation(&sparkappv1beta2.DynamicAllocation{Enabled: true}).Obj(),
+			job: sparkapplicationtesting.MakeSparkApplication("sparkapp", "unmanaged").
+				DynamicAllocation(&sparkappv1beta2.DynamicAllocation{Enabled: true}).Obj(),
 		},
 	}
 	for name, tc := range testCases {
@@ -653,8 +654,8 @@ func TestValidateManagedJobsNamespaceSelector(t *testing.T) {
 			} else {
 				_, err = wh.ValidateUpdate(ctx, tc.oldJob, tc.job)
 			}
-			if gotErr := err != nil; gotErr != tc.wantErr {
-				t.Errorf("Validation error = %v, wantErr %v", err, tc.wantErr)
+			if diff := cmp.Diff(tc.wantErr, err, cmpopts.IgnoreFields(field.Error{}, "BadValue", "Detail")); diff != "" {
+				t.Errorf("Unexpected validation error (-want,+got):\n%s", diff)
 			}
 		})
 	}

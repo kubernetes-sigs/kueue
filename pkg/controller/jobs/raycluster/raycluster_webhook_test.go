@@ -22,6 +22,7 @@ import (
 	"time"
 
 	"github.com/google/go-cmp/cmp"
+	"github.com/google/go-cmp/cmp/cmpopts"
 	rayv1 "github.com/ray-project/kuberay/ray-operator/apis/ray/v1"
 	corev1 "k8s.io/api/core/v1"
 	apivalidation "k8s.io/apimachinery/pkg/api/validation"
@@ -898,37 +899,36 @@ func TestValidateManagedJobsNamespaceSelector(t *testing.T) {
 	unmanagedNamespace := utiltesting.MakeNamespace("unmanaged")
 	selector := labels.SelectorFromSet(map[string]string{"kueue.x-k8s.io/managed-namespace": "true"})
 	// Kueue allows in-tree autoscaling on a managed RayCluster only as an elastic job.
-	invalidJob := func(ns string) *rayv1.RayCluster {
-		return testingrayutil.MakeCluster("job", ns).WithEnableAutoscaling(new(true)).Obj()
-	}
-	invalidJobWithQueue := func(ns string) *rayv1.RayCluster {
-		return testingrayutil.MakeCluster("job", ns).Queue("queue").WithEnableAutoscaling(new(true)).Obj()
-	}
-
 	testCases := map[string]struct {
 		oldJob  *rayv1.RayCluster
 		job     *rayv1.RayCluster
-		wantErr bool
+		wantErr error
 	}{
 		"create in a managed namespace is validated": {
-			job:     invalidJob("managed"),
-			wantErr: true,
+			job: testingrayutil.MakeCluster("job", "managed").WithEnableAutoscaling(new(true)).Obj(),
+			wantErr: field.ErrorList{
+				field.Invalid(field.NewPath("spec", "enableInTreeAutoscaling"), nil, ""),
+			}.ToAggregate(),
 		},
 		"create without a queue name outside managedJobsNamespaceSelector is not validated": {
-			job: invalidJob("unmanaged"),
+			job: testingrayutil.MakeCluster("job", "unmanaged").WithEnableAutoscaling(new(true)).Obj(),
 		},
 		"create with a queue name outside managedJobsNamespaceSelector is validated": {
-			job:     invalidJobWithQueue("unmanaged"),
-			wantErr: true,
+			job: testingrayutil.MakeCluster("job", "unmanaged").Queue("queue").WithEnableAutoscaling(new(true)).Obj(),
+			wantErr: field.ErrorList{
+				field.Invalid(field.NewPath("spec", "enableInTreeAutoscaling"), nil, ""),
+			}.ToAggregate(),
 		},
 		"update in a managed namespace is validated": {
-			oldJob:  invalidJob("managed"),
-			job:     invalidJob("managed"),
-			wantErr: true,
+			oldJob: testingrayutil.MakeCluster("job", "managed").WithEnableAutoscaling(new(true)).Obj(),
+			job:    testingrayutil.MakeCluster("job", "managed").WithEnableAutoscaling(new(true)).Obj(),
+			wantErr: field.ErrorList{
+				field.Invalid(field.NewPath("spec", "enableInTreeAutoscaling"), nil, ""),
+			}.ToAggregate(),
 		},
 		"update without a queue name outside managedJobsNamespaceSelector is not validated": {
-			oldJob: invalidJob("unmanaged"),
-			job:    invalidJob("unmanaged"),
+			oldJob: testingrayutil.MakeCluster("job", "unmanaged").WithEnableAutoscaling(new(true)).Obj(),
+			job:    testingrayutil.MakeCluster("job", "unmanaged").WithEnableAutoscaling(new(true)).Obj(),
 		},
 	}
 	for name, tc := range testCases {
@@ -950,8 +950,8 @@ func TestValidateManagedJobsNamespaceSelector(t *testing.T) {
 			} else {
 				_, err = wh.ValidateUpdate(ctx, tc.oldJob, tc.job)
 			}
-			if gotErr := err != nil; gotErr != tc.wantErr {
-				t.Errorf("Validation error = %v, wantErr %v", err, tc.wantErr)
+			if diff := cmp.Diff(tc.wantErr, err, cmpopts.IgnoreFields(field.Error{}, "BadValue", "Detail")); diff != "" {
+				t.Errorf("Unexpected validation error (-want,+got):\n%s", diff)
 			}
 		})
 	}
