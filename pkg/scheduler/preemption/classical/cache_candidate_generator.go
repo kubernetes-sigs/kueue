@@ -238,8 +238,11 @@ func (c *cacheCandidateIterator) Next(borrow bool) (*workload.Info, string) {
 			b.advance()
 			if !b.empty() {
 				if c.enabledAfs {
-					// AFS may put a lower-priority eligible candidate behind an
-					// ineligible head. Refresh this bucket before the next merge.
+					// With AFS, CandidatesOrdering compares LocalQueue usage only within a
+					// ClusterQueue, so the order is not transitive across buckets. Keying
+					// this bucket by an ineligible head could sort it after a bucket whose
+					// head should come later. Push it back in the next Next(), after
+					// advanceToEligible has moved it to its next eligible head.
 					c.pending = b
 				} else {
 					c.segmentHeap.PushOrUpdate(b)
