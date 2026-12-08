@@ -133,6 +133,16 @@
   stage: Deprecated
   from: "0.18"
   to: "0.18"
+- feature: DynamicResourceAllocation
+  default: false
+  stage: Alpha
+  from: "0.14"
+  to: "0.17"
+- feature: DynamicResourceAllocation
+  default: false
+  stage: Deprecated
+  from: "0.18"
+  to: "0.18"
 - feature: SanitizePodSets
   default: true
   stage: Beta

@@ -29,7 +29,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
 	kueue "sigs.k8s.io/kueue/apis/kueue/v1beta2"
-	utiltesting "sigs.k8s.io/kueue/pkg/util/testing/v1beta2"
+	utiltestingapi "sigs.k8s.io/kueue/pkg/util/testing/v1beta2"
 )
 
 func TestVirtualPodGroupName(t *testing.T) {
@@ -91,7 +91,7 @@ func TestVirtualGroupName_LongNamePreservesHashSuffix(t *testing.T) {
 func testPG(wlName, groupID, topology string, count int32, parentGroupID string) *schedulingv1beta1.PodGroup {
 	pg := newVPG(virtualGroupName("pg", wlName, groupID), "default", topology, count)
 	if parentGroupID != "" {
-		pg.Spec.ParentCompositePodGroupName = new(virtualGroupName("cpg", wlName, parentGroupID))
+		pg.Spec.ParentCompositePodGroupName = new(string(virtualGroupName("cpg", wlName, parentGroupID)))
 	}
 	return pg
 }
@@ -99,13 +99,13 @@ func testPG(wlName, groupID, topology string, count int32, parentGroupID string)
 func testCPG(wlName, groupID, topology string, groupCount int32, parentGroupID string) *schedulingv1alpha3.CompositePodGroup {
 	cpg := newVCPG(virtualGroupName("cpg", wlName, groupID), "default", topology, groupCount)
 	if parentGroupID != "" {
-		cpg.Spec.ParentCompositePodGroupName = new(virtualGroupName("cpg", wlName, parentGroupID))
+		cpg.Spec.ParentCompositePodGroupName = new(string(virtualGroupName("cpg", wlName, parentGroupID)))
 	}
 	return cpg
 }
 
 func testLeafName(wlName, groupID string) string {
-	return virtualGroupName("pg", wlName, groupID)
+	return string(virtualGroupName("pg", wlName, groupID))
 }
 
 func TestBuildVirtualPodGroups(t *testing.T) {
@@ -118,18 +118,18 @@ func TestBuildVirtualPodGroups(t *testing.T) {
 		checkFn                func(t *testing.T, res *WorkloadVirtualPodGroups)
 	}{
 		"unsupported preferred topology": {
-			workload: utiltesting.MakeWorkload("wl-pref", "default").
+			workload: utiltestingapi.MakeWorkload("wl-pref", "default").
 				PodSets(
-					*utiltesting.MakePodSet("main", 4).
+					*utiltestingapi.MakePodSet("main", 4).
 						PreferredTopologyRequest("cloud.com/rack").
 						Obj(),
 				).Obj(),
 			wantUnsupportable: new(ReasonPreferredTopologyNotSupported),
 		},
 		"plain non-TAS workload": {
-			workload: utiltesting.MakeWorkload("wl-plain", "default").
+			workload: utiltestingapi.MakeWorkload("wl-plain", "default").
 				PodSets(
-					*utiltesting.MakePodSet("main", 3).Obj(),
+					*utiltestingapi.MakePodSet("main", 3).Obj(),
 				).Obj(),
 			wantPodGroups: []*schedulingv1beta1.PodGroup{
 				testPG("wl-plain", "p.main", "", 3, ""),
@@ -144,9 +144,9 @@ func TestBuildVirtualPodGroups(t *testing.T) {
 			},
 		},
 		"single-level required topology": {
-			workload: utiltesting.MakeWorkload("wl-single", "default").
+			workload: utiltestingapi.MakeWorkload("wl-single", "default").
 				PodSets(
-					*utiltesting.MakePodSet("main", 4).
+					*utiltestingapi.MakePodSet("main", 4).
 						RequiredTopologyRequest("cloud.com/rack").
 						Obj(),
 				).Obj(),
@@ -163,9 +163,9 @@ func TestBuildVirtualPodGroups(t *testing.T) {
 			},
 		},
 		"multi-level TAS slices": {
-			workload: utiltesting.MakeWorkload("wl-multi", "default").
+			workload: utiltestingapi.MakeWorkload("wl-multi", "default").
 				PodSets(
-					*utiltesting.MakePodSet("workers", 8).
+					*utiltestingapi.MakePodSet("workers", 8).
 						SliceRequiredTopologyConstraints(
 							kueue.PodsetSliceRequiredTopologyConstraint{Topology: "cloud.com/block", Size: 8},
 							kueue.PodsetSliceRequiredTopologyConstraint{Topology: "cloud.com/rack", Size: 4},
@@ -202,40 +202,63 @@ func TestBuildVirtualPodGroups(t *testing.T) {
 				}
 			},
 		},
-		"podset group name sharing": {
-			workload: utiltesting.MakeWorkload("wl-grouped", "default").
+		"podset group name sharing a required topology shares one leaf PodGroup": {
+			workload: utiltestingapi.MakeWorkload("wl-grouped", "default").
 				PodSets(
-					*utiltesting.MakePodSet("launcher", 1).
+					*utiltestingapi.MakePodSet("launcher", 1).
 						RequiredTopologyRequest("cloud.com/block").
 						PodSetGroup("group-a").
 						Obj(),
-					*utiltesting.MakePodSet("worker", 4).
+					*utiltestingapi.MakePodSet("worker", 4).
 						RequiredTopologyRequest("cloud.com/block").
 						PodSetGroup("group-a").
 						Obj(),
 				).Obj(),
 			wantPodGroups: []*schedulingv1beta1.PodGroup{
-				testPG("wl-grouped", "p.launcher", "cloud.com/block", 1, "g.podsetgroup.group-a"),
-				testPG("wl-grouped", "p.worker", "cloud.com/block", 4, "g.podsetgroup.group-a"),
-			},
-			wantCompositePodGroups: []*schedulingv1alpha3.CompositePodGroup{
-				testCPG("wl-grouped", "g.podsetgroup.group-a", "cloud.com/block", 2, ""),
+				testPG("wl-grouped", "g.podsetgroup.group-a", "cloud.com/block", 5, ""),
 			},
 			checkFn: func(t *testing.T, res *WorkloadVirtualPodGroups) {
-				if got, want := res.LeafPGForPod("launcher", 0), testLeafName("wl-grouped", "p.launcher"); got != want {
-					t.Errorf("expected leaf PG for launcher to be %q, got %q", want, got)
+				wantLeaf := testLeafName("wl-grouped", "g.podsetgroup.group-a")
+				if got := res.LeafPGForPod("launcher", 0); got != wantLeaf {
+					t.Errorf("expected leaf PG for launcher to be %q, got %q", wantLeaf, got)
 				}
 				for i := range 4 {
-					if got, want := res.LeafPGForPod("worker", i), testLeafName("wl-grouped", "p.worker"); got != want {
-						t.Errorf("expected leaf PG for worker %d to be %q, got %q", i, want, got)
+					if got := res.LeafPGForPod("worker", i); got != wantLeaf {
+						t.Errorf("expected leaf PG for worker %d to be %q, got %q", i, wantLeaf, got)
 					}
+				}
+				if got := res.PodIndexOffset("launcher"); got != 0 {
+					t.Errorf("PodIndexOffset(launcher) = %d, want 0", got)
+				}
+				if got := res.PodIndexOffset("worker"); got != 1 {
+					t.Errorf("PodIndexOffset(worker) = %d, want 1", got)
 				}
 			},
 		},
-		"multi-level slices with single-level required topology": {
-			workload: utiltesting.MakeWorkload("wl-combined", "default").
+		"podset group with differing required topologies keeps separate leaf PodGroups": {
+			workload: utiltestingapi.MakeWorkload("wl-diff-topo", "default").
 				PodSets(
-					*utiltesting.MakePodSet("workers", 8).
+					*utiltestingapi.MakePodSet("launcher", 1).
+						RequiredTopologyRequest("cloud.com/block").
+						PodSetGroup("group-a").
+						Obj(),
+					*utiltestingapi.MakePodSet("worker", 2).
+						RequiredTopologyRequest("kubernetes.io/hostname").
+						PodSetGroup("group-a").
+						Obj(),
+				).Obj(),
+			wantPodGroups: []*schedulingv1beta1.PodGroup{
+				testPG("wl-diff-topo", "p.launcher", "cloud.com/block", 1, "g.podsetgroup.group-a"),
+				testPG("wl-diff-topo", "p.worker", "kubernetes.io/hostname", 2, "g.podsetgroup.group-a"),
+			},
+			wantCompositePodGroups: []*schedulingv1alpha3.CompositePodGroup{
+				testCPG("wl-diff-topo", "g.podsetgroup.group-a", "cloud.com/block", 2, ""),
+			},
+		},
+		"multi-level slices with single-level required topology": {
+			workload: utiltestingapi.MakeWorkload("wl-combined", "default").
+				PodSets(
+					*utiltestingapi.MakePodSet("workers", 8).
 						RequiredTopologyRequest("cloud.com/block").
 						SliceRequiredTopologyConstraints(
 							kueue.PodsetSliceRequiredTopologyConstraint{Topology: "cloud.com/rack", Size: 4},
@@ -273,9 +296,9 @@ func TestBuildVirtualPodGroups(t *testing.T) {
 			},
 		},
 		"supports >8 children per group": {
-			workload: utiltesting.MakeWorkload("wl-limit", "default").
+			workload: utiltestingapi.MakeWorkload("wl-limit", "default").
 				PodSets(
-					*utiltesting.MakePodSet("large", 18).
+					*utiltestingapi.MakePodSet("large", 18).
 						SliceRequiredTopologyConstraints(
 							kueue.PodsetSliceRequiredTopologyConstraint{Topology: "cloud.com/block", Size: 18},
 							kueue.PodsetSliceRequiredTopologyConstraint{Topology: "cloud.com/rack", Size: 2},
@@ -302,9 +325,9 @@ func TestBuildVirtualPodGroups(t *testing.T) {
 			},
 		},
 		"exceeds hierarchy depth (>4 levels)": {
-			workload: utiltesting.MakeWorkload("wl-depth", "default").
+			workload: utiltestingapi.MakeWorkload("wl-depth", "default").
 				PodSets(
-					*utiltesting.MakePodSet("workers", 8).
+					*utiltestingapi.MakePodSet("workers", 8).
 						RequiredTopologyRequest("cloud.com/datacenter").
 						PodSetGroup("group-a").
 						SliceRequiredTopologyConstraints(
@@ -313,15 +336,15 @@ func TestBuildVirtualPodGroups(t *testing.T) {
 							kueue.PodsetSliceRequiredTopologyConstraint{Topology: "kubernetes.io/hostname", Size: 1},
 						).
 						Obj(),
-					*utiltesting.MakePodSet("other", 1).Obj(),
+					*utiltestingapi.MakePodSet("other", 1).Obj(),
 				).Obj(),
 			wantUnsupportable: new(ReasonHierarchyDepthExceeded),
 		},
 		"JobSet with launcher and 3-level sliced workers produces valid depth-4 hierarchy": {
-			workload: utiltesting.MakeWorkload("wl-jobset-sliced", "default").
+			workload: utiltestingapi.MakeWorkload("wl-jobset-sliced", "default").
 				PodSets(
-					*utiltesting.MakePodSet("launcher", 1).Obj(),
-					*utiltesting.MakePodSet("workers", 8).
+					*utiltestingapi.MakePodSet("launcher", 1).Obj(),
+					*utiltestingapi.MakePodSet("workers", 8).
 						SliceRequiredTopologyConstraints(
 							kueue.PodsetSliceRequiredTopologyConstraint{Topology: "cloud.com/block", Size: 4},
 							kueue.PodsetSliceRequiredTopologyConstraint{Topology: "cloud.com/rack", Size: 2},
@@ -366,15 +389,15 @@ func TestBuildVirtualPodGroups(t *testing.T) {
 			wantErr:  errWorkloadIsNil,
 		},
 		"zero total pod count": {
-			workload: utiltesting.MakeWorkload("wl-zero", "default").
-				PodSets(*utiltesting.MakePodSet("main", 0).Obj()).
+			workload: utiltestingapi.MakeWorkload("wl-zero", "default").
+				PodSets(*utiltestingapi.MakePodSet("main", 0).Obj()).
 				Obj(),
 		},
 		"zero-count PodSet alongside non-zero PodSet": {
-			workload: utiltesting.MakeWorkload("wl-zero-mixed", "default").
+			workload: utiltestingapi.MakeWorkload("wl-zero-mixed", "default").
 				PodSets(
-					*utiltesting.MakePodSet("empty", 0).Obj(),
-					*utiltesting.MakePodSet("main", 3).Obj(),
+					*utiltestingapi.MakePodSet("empty", 0).Obj(),
+					*utiltestingapi.MakePodSet("main", 3).Obj(),
 				).Obj(),
 			wantPodGroups: []*schedulingv1beta1.PodGroup{
 				testPG("wl-zero-mixed", "p.main", "", 3, ""),
@@ -389,9 +412,9 @@ func TestBuildVirtualPodGroups(t *testing.T) {
 			},
 		},
 		"invalid slice size non-positive": {
-			workload: utiltesting.MakeWorkload("wl-invalid-size", "default").
+			workload: utiltestingapi.MakeWorkload("wl-invalid-size", "default").
 				PodSets(
-					*utiltesting.MakePodSet("main", 4).
+					*utiltestingapi.MakePodSet("main", 4).
 						SliceRequiredTopologyConstraints(
 							kueue.PodsetSliceRequiredTopologyConstraint{Topology: "cloud.com/rack", Size: 0},
 						).
@@ -400,9 +423,9 @@ func TestBuildVirtualPodGroups(t *testing.T) {
 			wantErr: errNonPositiveSliceSize,
 		},
 		"invalid slice size not evenly divisible": {
-			workload: utiltesting.MakeWorkload("wl-indivisible", "default").
+			workload: utiltestingapi.MakeWorkload("wl-indivisible", "default").
 				PodSets(
-					*utiltesting.MakePodSet("main", 12).
+					*utiltestingapi.MakePodSet("main", 12).
 						SliceRequiredTopologyConstraints(
 							kueue.PodsetSliceRequiredTopologyConstraint{Topology: "cloud.com/block", Size: 6},
 							kueue.PodsetSliceRequiredTopologyConstraint{Topology: "cloud.com/rack", Size: 4},
@@ -412,15 +435,15 @@ func TestBuildVirtualPodGroups(t *testing.T) {
 			wantErr: errSliceSizeNotDivisor,
 		},
 		"podset named root does not collide with root composite podgroup": {
-			workload: utiltesting.MakeWorkload("wl-root-name", "default").
+			workload: utiltestingapi.MakeWorkload("wl-root-name", "default").
 				PodSets(
-					*utiltesting.MakePodSet("root", 4).
+					*utiltestingapi.MakePodSet("root", 4).
 						SliceRequiredTopologyConstraints(
 							kueue.PodsetSliceRequiredTopologyConstraint{Topology: "cloud.com/block", Size: 4},
 							kueue.PodsetSliceRequiredTopologyConstraint{Topology: "cloud.com/rack", Size: 2},
 						).
 						Obj(),
-					*utiltesting.MakePodSet("other", 1).Obj(),
+					*utiltestingapi.MakePodSet("other", 1).Obj(),
 				).Obj(),
 			wantPodGroups: []*schedulingv1beta1.PodGroup{
 				testPG("wl-root-name", "s.psroot-l1-s0", "cloud.com/rack", 2, "s.psroot-l0-s0"),

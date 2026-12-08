@@ -91,7 +91,7 @@ var _ = ginkgo.Describe("TopologyAwareScheduling for RayJob", ginkgo.Ordered, gi
 			rayjob := testingrayjob.MakeJob("ranks-ray", ns.Name).
 				Queue(localQueue.Name).
 				WithSubmissionMode(rayv1.K8sJobMode).
-				Entrypoint("python -c \"import ray; ray.init(); print(ray.cluster_resources())\"").
+				Entrypoint(`python -c "import ray; ray.init(); print(ray.cluster_resources())"`).
 				WithHeadGroupSpec(
 					rayv1.HeadGroupSpec{
 						RayStartParams: map[string]string{},

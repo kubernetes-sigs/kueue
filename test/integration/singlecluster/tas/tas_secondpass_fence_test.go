@@ -144,16 +144,11 @@ var _ = ginkgo.Describe("TopologyAwareScheduling: stale second-pass admission wr
 		})
 
 		ginkgo.By("the stale write is rejected and reported with an OutdatedScheduleCycle event", func() {
-			gomega.Eventually(func(g gomega.Gomega) bool {
+			gomega.Eventually(func(g gomega.Gomega) {
 				var evs corev1.EventList
 				g.Expect(k8sClient.List(ctx, &evs, client.InNamespace(ns.Name))).To(gomega.Succeed())
-				for _, e := range evs.Items {
-					if e.Reason == "OutdatedScheduleCycle" {
-						return true
-					}
-				}
-				return false
-			}, behavioral.Timeout, behavioral.Interval).Should(gomega.BeTrue())
+				g.Expect(evs.Items).To(gomega.ContainElement(gomega.HaveField("Reason", "OutdatedScheduleCycle")))
+			}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
 			gomega.Expect(fired.Load()).To(gomega.BeTrue(), "the extra write must have landed before the second-pass write")
 		})
 

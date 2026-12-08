@@ -28,13 +28,11 @@ import (
 // PreemptionLimitWindowStatus defines the state of the sliding time window for a PreemptionLimit.
 type PreemptionLimitWindowStatusApplyConfiguration struct {
 	// lastUpdateTime is the time when the status was last updated.
-	//
 	LastUpdateTime *v1.Time `json:"lastUpdateTime,omitempty"`
 	// topAggregatedCounts shows number of issued preemptions
 	// for this limit. Periodically updated
 	// and only for informational purposes.
 	// Restricted to the top 100 counts to fit within CRD size limits.
-	//
 	TopAggregatedCounts []PreemptionLimitTopAggregatedCountApplyConfiguration `json:"topAggregatedCounts,omitempty"`
 }
 

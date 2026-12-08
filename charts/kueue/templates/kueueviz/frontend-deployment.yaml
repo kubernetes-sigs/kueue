@@ -63,7 +63,7 @@ spec:
           env:
             {{- toYaml . | nindent 12 }}
           {{- end }}
-          image: '{{ .Values.kueueViz.frontend.image.repository }}:{{ .Values.kueueViz.frontend.image.tag | default .Chart.AppVersion }}'
+          image: '{{ .Values.kueueViz.frontend.image.repository }}:{{ .Values.kueueViz.frontend.image.tag | cat | default .Chart.AppVersion }}'
           imagePullPolicy: '{{ .Values.kueueViz.frontend.image.pullPolicy }}'
           resources:
             {{- toYaml .Values.kueueViz.frontend.resources | nindent 12 }}

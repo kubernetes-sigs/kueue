@@ -50,7 +50,7 @@ import (
 	"k8s.io/utils/clock"
 	testingclock "k8s.io/utils/clock/testing"
 	"k8s.io/utils/ptr"
-	controllerruntime "sigs.k8s.io/controller-runtime"
+	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 	crzap "sigs.k8s.io/controller-runtime/pkg/log/zap"
@@ -1319,7 +1319,7 @@ func TestReconcileGenericJob(t *testing.T) {
 
 			recorder := &utiltesting.EventRecorder{}
 			rec := NewReconciler(cl, recorder, tc.reconcilerOptions...)
-			res, err := rec.ReconcileGenericJob(ctx, controllerruntime.Request{NamespacedName: tc.req}, genericJob)
+			res, err := rec.ReconcileGenericJob(ctx, ctrl.Request{NamespacedName: tc.req}, genericJob)
 			if tc.wantErrIs != nil && !errors.Is(err, tc.wantErrIs) {
 				t.Fatalf("Unexpected error from ReconcileGenericJob: want error matching %v, got %v", tc.wantErrIs, err)
 			} else if tc.wantErrIs == nil {
@@ -1332,7 +1332,7 @@ func TestReconcileGenericJob(t *testing.T) {
 					t.Fatalf("Unexpected error from ReconcileGenericJob (-want +got):\n%s", diff)
 				}
 			}
-			if res != (controllerruntime.Result{}) {
+			if res != (ctrl.Result{}) {
 				t.Errorf("Unexpected requeue %+v", res)
 			}
 
@@ -1398,10 +1398,10 @@ func TestReconcileGenericJobAncestorWorkloadLookupError(t *testing.T) {
 		crzap.Level(zapcore.ErrorLevel),
 		crzap.RawZapOpts(zap.WrapCore(utillogging.NewCustomLogProcessor)),
 	)
-	ctx := controllerruntime.LoggerInto(t.Context(), log)
+	ctx := ctrl.LoggerInto(t.Context(), log)
 
 	rec := NewReconciler(cl, &utiltesting.EventRecorder{}, WithIntegrationManager(integrationManager))
-	req := controllerruntime.Request{NamespacedName: client.ObjectKeyFromObject(childJob)}
+	req := ctrl.Request{NamespacedName: client.ObjectKeyFromObject(childJob)}
 	_, err := rec.ReconcileGenericJob(ctx, req, (*job.Job)(childJob.DeepCopy()))
 	if diff := cmp.Diff(errList, err, cmpopts.EquateErrors()); diff != "" {
 		t.Fatalf("Unexpected error from ReconcileGenericJob (-want +got):\n%s", diff)
@@ -1517,7 +1517,7 @@ func TestReconcileGenericJobWithCustomWorkloadActivation(t *testing.T) {
 			mgj.MockGenericJob.EXPECT().PodSets(gomock.Any(), gomock.Any()).Return(basePodSets, nil).AnyTimes()
 			mgj.MockJobWithCustomWorkloadActivation.EXPECT().IsWorkloadActive().Return(tc.jobActive).MaxTimes(1)
 
-			if _, err := reconciler.ReconcileGenericJob(ctx, controllerruntime.Request{NamespacedName: req}, mgj); err != nil {
+			if _, err := reconciler.ReconcileGenericJob(ctx, ctrl.Request{NamespacedName: req}, mgj); err != nil {
 				t.Fatalf("Failed to Reconcile GenericJob: %v", err)
 			}
 
@@ -3315,7 +3315,7 @@ func TestReconcileGenericJobWithWaitForPodsReady(t *testing.T) {
 			}
 			recorder := &utiltesting.EventRecorder{}
 			r := NewReconciler(cl, recorder, options...)
-			_, err := r.ReconcileGenericJob(ctx, controllerruntime.Request{
+			_, err := r.ReconcileGenericJob(ctx, ctrl.Request{
 				Name:      tc.job.Object().GetName(),
 				Namespace: tc.job.Object().GetNamespace()}, tc.job)
 			if !errors.Is(err, tc.wantError) {
@@ -3398,7 +3398,7 @@ func TestReconcileGenericJob_EvictionClearsQuotaReservation(t *testing.T) {
 			recorder := &utiltesting.EventRecorder{}
 			r := NewReconciler(cl, recorder)
 
-			req := controllerruntime.Request{Namespace: "ns", Name: "job-1"}
+			req := ctrl.Request{Namespace: "ns", Name: "job-1"}
 			_, err := r.ReconcileGenericJob(ctx, req, mgj)
 			if err != nil {
 				t.Fatalf("ReconcileGenericJob() error: %v", err)
@@ -3491,7 +3491,7 @@ func TestReconcileJobSetReclaimablePods(t *testing.T) {
 			}
 
 			r := NewReconciler(cl, &utiltesting.EventRecorder{})
-			req := controllerruntime.Request{Namespace: "ns", Name: "job-1"}
+			req := ctrl.Request{Namespace: "ns", Name: "job-1"}
 			if _, err := r.ReconcileGenericJob(ctx, req, genericJob); err != nil {
 				t.Fatalf("ReconcileGenericJob() unexpected error: %v", err)
 			}
@@ -3797,7 +3797,7 @@ func TestReconcilePrebuiltWorkloadFinishesReplacedSlice(t *testing.T) {
 	mgj.EXPECT().PodsReady(gomock.Any(), gomock.Any(), gomock.Any()).Return(false).AnyTimes()
 	mgj.EXPECT().PodSets(gomock.Any(), gomock.Any()).Return(replacement.Spec.PodSets, nil).AnyTimes()
 	rec := NewReconciler(cl, &utiltesting.EventRecorder{})
-	req := controllerruntime.Request{NamespacedName: client.ObjectKeyFromObject(obj)}
+	req := ctrl.Request{NamespacedName: client.ObjectKeyFromObject(obj)}
 
 	if _, err := rec.ReconcileGenericJob(ctx, req, mgj); err != nil {
 		t.Fatal(err)

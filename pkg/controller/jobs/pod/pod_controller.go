@@ -76,9 +76,9 @@ const (
 	ConditionTypeTerminationTarget = "TerminationTarget"
 )
 
-// errMsgIncorrectGroupRoleCount is derived from jobframework.MaxPodSets so the
-// message stays in sync with the limit.
-var errMsgIncorrectGroupRoleCount = fmt.Sprintf("pod group can't include more than %d roles", jobframework.MaxPodSets)
+// errIncorrectGroupRoleCount derives its message from jobframework.MaxPodSets
+// so the message stays in sync with the limit.
+var errIncorrectGroupRoleCount = jobframework.UnretryableError(fmt.Sprintf("pod group can't include more than %d roles", jobframework.MaxPodSets))
 
 // Event reasons used by the pod controller
 const (
@@ -148,15 +148,15 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 func (r *Reconciler) SetupWithManager(mgr ctrl.Manager) error {
 	concurrency := mgr.GetControllerOptions().GroupKindConcurrency[gvk.GroupKind().String()]
 	mgr.GetLogger().WithName(controllerName).V(1).Info("Setting up Pod reconciler", "concurrency", max(1, concurrency))
-	return ctrl.NewControllerManagedBy(mgr).
+	b := ctrl.NewControllerManagedBy(mgr).
 		Named(controllerName).
 		Watches(&corev1.Pod{}, &podEventHandler{cleanedUpPodsExpectations: r.expectationsStore}).
 		Watches(&kueue.Workload{}, &workloadHandler{}).
 		WithOptions(controller.Options{
 			MaxConcurrentReconciles: concurrency,
 			LogConstructor:          roletracker.NewLogConstructor(r.RoleTracker(), controllerName),
-		}).
-		Complete(r)
+		})
+	return jobframework.WatchWorkloadPriorityClasses(b, mgr.GetClient(), gvk, podToReconcileRequests).Complete(r)
 }
 
 func NewJob() jobframework.GenericJob {
@@ -1520,7 +1520,7 @@ func (p *Pod) ConstructComposableWorkload(ctx context.Context, c client.Client, 
 		return nil, err
 	}
 	if len(podSets) > jobframework.MaxPodSets {
-		return nil, jobframework.UnretryableError(errMsgIncorrectGroupRoleCount)
+		return nil, errIncorrectGroupRoleCount
 	}
 
 	wl := NewGroupWorkload(p.workloadName(), p.Object(), podSets, nil, nil)

@@ -676,6 +676,51 @@ func TestIndexWorkloadExtendedResources(t *testing.T) {
 	}
 }
 
+func TestIndexWorkloadResourceClaimTemplates(t *testing.T) {
+	cases := map[string]struct {
+		obj  client.Object
+		want []string
+	}{
+		"non-Workload returns nil": {
+			obj:  utiltestingapi.MakeLocalQueue("lq", "ns").ClusterQueue("cq").Obj(),
+			want: nil,
+		},
+		"workload without resource claims returns nil": {
+			obj:  utiltestingapi.MakeWorkload("wl", "ns").Obj(),
+			want: nil,
+		},
+		"workload returns each template its PodSets reference once": {
+			obj: utiltestingapi.MakeWorkload("wl", "ns").
+				PodSets(
+					*utiltestingapi.MakePodSet("a", 1).
+						ResourceClaimTemplate("gpu", "tmpl-a").
+						ResourceClaimTemplate("nic", "tmpl-b").
+						Obj(),
+					*utiltestingapi.MakePodSet("b", 1).
+						ResourceClaimTemplate("gpu", "tmpl-a").
+						Obj(),
+				).
+				Obj(),
+			want: []string{"tmpl-a", "tmpl-b"},
+		},
+		"workload with only a ResourceClaim by name returns nil": {
+			obj: utiltestingapi.MakeWorkload("wl", "ns").
+				PodSets(*utiltestingapi.MakePodSet("a", 1).ResourceClaim("gpu", "claim").Obj()).
+				Obj(),
+			want: nil,
+		},
+	}
+
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			got := indexer.IndexWorkloadResourceClaimTemplates(tc.obj)
+			if diff := cmp.Diff(tc.want, got, cmpopts.SortSlices(func(a, b string) bool { return a < b })); diff != "" {
+				t.Errorf("mismatch (-want +got):\n%s", diff)
+			}
+		})
+	}
+}
+
 func TestIndexDynamicQuotaOrchestratorCapacityProvider(t *testing.T) {
 	cases := map[string]struct {
 		obj  client.Object

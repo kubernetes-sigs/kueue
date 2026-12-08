@@ -31,11 +31,11 @@ import (
 	schedcache "sigs.k8s.io/kueue/pkg/cache/scheduler"
 	"sigs.k8s.io/kueue/pkg/cache/scheduler/simulator"
 	wassim "sigs.k8s.io/kueue/pkg/cache/scheduler/was"
-	"sigs.k8s.io/kueue/pkg/constants"
 	"sigs.k8s.io/kueue/pkg/features"
 	"sigs.k8s.io/kueue/pkg/scheduler/assignment"
 	"sigs.k8s.io/kueue/pkg/scheduler/flavorassigner"
 	"sigs.k8s.io/kueue/pkg/scheduler/preemption"
+	utilpod "sigs.k8s.io/kueue/pkg/util/pod"
 	"sigs.k8s.io/kueue/pkg/workload"
 )
 
@@ -75,7 +75,7 @@ func (p *wasPlanner) Plan(ctx context.Context, initialAssignment *flavorassigner
 	}
 
 	cq := p.snapshot.ClusterQueue(p.wl.ClusterQueue)
-	pods, err := plan.Assignment.CandidateVirtualPods(p.wl, cq, vPgs.LeafPGForPod)
+	pods, err := plan.Assignment.CandidateVirtualPods(p.wl, cq, vPgs)
 	if err != nil {
 		plan.Error = fmt.Errorf("virtualization error: unable to build virtual pods: %w", err)
 		return
@@ -248,7 +248,7 @@ func groupByPodSet(
 		if !ok {
 			continue
 		}
-		psRef := kueue.PodSetReference(pod.Labels[constants.PodSetLabel])
+		psRef := utilpod.PodSetName(pod)
 		if placement.IsSuccess() {
 			placementSummary.countPodPlacement(psRef, placement.Node)
 		} else {

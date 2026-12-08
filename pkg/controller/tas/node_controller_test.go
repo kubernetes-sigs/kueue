@@ -220,7 +220,12 @@ func TestNodeFailureReconciler(t *testing.T) {
 		wantEvictedLQLabels []string
 		wantEventReason     string
 		wantPatchedPods     []string
-		featureGates        map[featuregate.Feature]bool
+		// wantTASNodeReplacements is a map of (cluster_queue, result) -> expected
+		// counter value for the tas_node_replacements_total metric.
+		wantTASNodeReplacements map[string]map[string]int
+		// cqTeam, when set, configures a "team" custom ClusterQueue metric label with this value.
+		cqTeam       string
+		featureGates map[featuregate.Feature]bool
 		// ignoreUnhealthyNodes is used only when we expect the unhealthy nodes list to be cleared.
 		// Patching the status in tests (via fake client and strategic merge interceptor)
 		// doesn't correctly handle clearing the list.
@@ -279,7 +284,6 @@ func TestNodeFailureReconciler(t *testing.T) {
 			wantUnhealthyNodes: []kueue.UnhealthyNode{{Name: nodeName}},
 		},
 		"Node NotReady, hostname label differs from Node name, pod running on the Node - not marked (ReplaceNodeOnPodTermination)": {
-			featureGates: map[featuregate.Feature]bool{features.TASReplaceNodeOnPodTermination: true},
 			initObjs: []client.Object{
 				nodeWithDifferentName.Clone().StatusConditions(corev1.NodeCondition{
 					Type:               corev1.NodeReady,
@@ -361,7 +365,6 @@ func TestNodeFailureReconciler(t *testing.T) {
 			wantUnhealthyNodes: []kueue.UnhealthyNode{{Name: nodeName}},
 		},
 		"Node NotReady, another workload's running pod does not prevent replacement": {
-			featureGates: map[featuregate.Feature]bool{features.TASReplaceNodeOnPodTermination: true},
 			initObjs: []client.Object{
 				baseNode.Clone().StatusConditions(corev1.NodeCondition{
 					Type:               corev1.NodeReady,
@@ -377,7 +380,6 @@ func TestNodeFailureReconciler(t *testing.T) {
 			wantUnhealthyNodes: []kueue.UnhealthyNode{{Name: nodeName}},
 		},
 		"Node NotReady, an unmanaged running pod does not prevent replacement": {
-			featureGates: map[featuregate.Feature]bool{features.TASReplaceNodeOnPodTermination: true},
 			initObjs: []client.Object{
 				baseNode.Clone().StatusConditions(corev1.NodeCondition{
 					Type:               corev1.NodeReady,
@@ -515,6 +517,45 @@ func TestNodeFailureReconciler(t *testing.T) {
 				Reason:  kueue.WorkloadEvictedDueToNodeFailures,
 				Message: fmt.Sprintf(nodeMultipleFailuresEvictionMessageFormat, nodeName+", "+nodeName2),
 			},
+			wantTASNodeReplacements: map[string]map[string]int{
+				"cq": {
+					string(metrics.TASNodeReplacementResultMultipleNodeFailures): 1,
+				},
+			},
+			ignoreUnhealthyNodes: true,
+		},
+		"Two Nodes Unhealthy (NotReady), custom ClusterQueue metric label - workload evicted": {
+			featureGates: map[featuregate.Feature]bool{features.TASReplaceNodeOnPodTermination: false},
+			cqTeam:       "ml",
+			initObjs: []client.Object{
+				baseNode.Clone().StatusConditions(corev1.NodeCondition{
+					Type:               corev1.NodeReady,
+					Status:             corev1.ConditionFalse,
+					LastTransitionTime: now}).Obj(),
+				baseNode.Clone().Name(nodeName2).StatusConditions(corev1.NodeCondition{
+					Type:               corev1.NodeReady,
+					Status:             corev1.ConditionFalse,
+					LastTransitionTime: now}).Obj(),
+				workloadWithTwoNodes.DeepCopy(),
+				testingpod.MakePod("pod1", nsName).Annotation(kueue.WorkloadAnnotation, wlName).NodeName(nodeName).Obj(),
+				testingpod.MakePod("pod2", nsName).Annotation(kueue.WorkloadAnnotation, wlName).NodeName(nodeName2).Obj(),
+			},
+			reconcileRequests: []reconcile.Request{
+				{Name: nodeName},
+				{Name: nodeName2},
+			},
+			wantUnhealthyNodes: nil,
+			wantEvictedCond: &metav1.Condition{
+				Type:    kueue.WorkloadEvicted,
+				Status:  metav1.ConditionTrue,
+				Reason:  kueue.WorkloadEvictedDueToNodeFailures,
+				Message: fmt.Sprintf(nodeMultipleFailuresEvictionMessageFormat, nodeName+", "+nodeName2),
+			},
+			wantTASNodeReplacements: map[string]map[string]int{
+				"cq": {
+					string(metrics.TASNodeReplacementResultMultipleNodeFailures): 1,
+				},
+			},
 			ignoreUnhealthyNodes: true,
 		},
 		"Node has untolerated NoExecute taint -> Unhealthy": {
@@ -529,10 +570,7 @@ func TestNodeFailureReconciler(t *testing.T) {
 			},
 			reconcileRequests:  []reconcile.Request{{Name: nodeName}},
 			wantUnhealthyNodes: []kueue.UnhealthyNode{{Name: nodeName}},
-			featureGates: map[featuregate.Feature]bool{
-				features.TASReplaceNodeOnNodeTaints:     true,
-				features.TASReplaceNodeOnPodTermination: false,
-			},
+			featureGates:       map[featuregate.Feature]bool{features.TASReplaceNodeOnPodTermination: false},
 		},
 		"Node has NoExecute taint with TolerationSeconds -> Healthy (wait for eviction)": {
 			initObjs: []client.Object{
@@ -568,7 +606,6 @@ func TestNodeFailureReconciler(t *testing.T) {
 			},
 			reconcileRequests:  []reconcile.Request{{Name: nodeName}},
 			wantUnhealthyNodes: nil,
-			featureGates:       map[featuregate.Feature]bool{features.TASReplaceNodeOnNodeTaints: true},
 		},
 		"Node has NoExecute taint with TolerationSeconds, pod terminating -> Unhealthy": {
 			initObjs: []client.Object{
@@ -604,7 +641,6 @@ func TestNodeFailureReconciler(t *testing.T) {
 			},
 			reconcileRequests:  []reconcile.Request{{Name: nodeName}},
 			wantUnhealthyNodes: []kueue.UnhealthyNode{{Name: nodeName}},
-			featureGates:       map[featuregate.Feature]bool{features.TASReplaceNodeOnNodeTaints: true},
 		},
 		"Node has untolerated NoExecute taint, ReplaceNodeOnPodTermination on, pod running -> Healthy (wait)": {
 			initObjs: []client.Object{
@@ -618,10 +654,6 @@ func TestNodeFailureReconciler(t *testing.T) {
 			},
 			reconcileRequests:  []reconcile.Request{{Name: nodeName}},
 			wantUnhealthyNodes: nil,
-			featureGates: map[featuregate.Feature]bool{
-				features.TASReplaceNodeOnNodeTaints:     true,
-				features.TASReplaceNodeOnPodTermination: true,
-			},
 		},
 		"Node has untolerated NoExecute taint, ReplaceNodeOnPodTermination on, pod terminating -> Unhealthy": {
 			initObjs: []client.Object{
@@ -635,10 +667,6 @@ func TestNodeFailureReconciler(t *testing.T) {
 			},
 			reconcileRequests:  []reconcile.Request{{Name: nodeName}},
 			wantUnhealthyNodes: []kueue.UnhealthyNode{{Name: nodeName}},
-			featureGates: map[featuregate.Feature]bool{
-				features.TASReplaceNodeOnNodeTaints:     true,
-				features.TASReplaceNodeOnPodTermination: true,
-			},
 		},
 		"Node has untolerated NoExecute taint, ReplaceNodeOnPodTermination on, no pods -> Unhealthy (immediate)": {
 			initObjs: []client.Object{
@@ -651,10 +679,6 @@ func TestNodeFailureReconciler(t *testing.T) {
 			},
 			reconcileRequests:  []reconcile.Request{{Name: nodeName}},
 			wantUnhealthyNodes: []kueue.UnhealthyNode{{Name: nodeName}},
-			featureGates: map[featuregate.Feature]bool{
-				features.TASReplaceNodeOnNodeTaints:     true,
-				features.TASReplaceNodeOnPodTermination: true,
-			},
 		},
 		"Node has untolerated NoExecute taint, ReplaceNodeOnPodTermination off -> Unhealthy (Immediate)": {
 			initObjs: []client.Object{
@@ -668,10 +692,7 @@ func TestNodeFailureReconciler(t *testing.T) {
 			},
 			reconcileRequests:  []reconcile.Request{{Name: nodeName}},
 			wantUnhealthyNodes: []kueue.UnhealthyNode{{Name: nodeName}},
-			featureGates: map[featuregate.Feature]bool{
-				features.TASReplaceNodeOnNodeTaints:     true,
-				features.TASReplaceNodeOnPodTermination: false,
-			},
+			featureGates:       map[featuregate.Feature]bool{features.TASReplaceNodeOnPodTermination: false},
 		},
 		"Node has NoExecute taint with TolerationSeconds, ReplaceNodeOnPodTermination off -> Healthy (wait for eviction)": {
 			initObjs: []client.Object{
@@ -707,10 +728,7 @@ func TestNodeFailureReconciler(t *testing.T) {
 			},
 			reconcileRequests:  []reconcile.Request{{Name: nodeName}},
 			wantUnhealthyNodes: nil,
-			featureGates: map[featuregate.Feature]bool{
-				features.TASReplaceNodeOnNodeTaints:     true,
-				features.TASReplaceNodeOnPodTermination: false,
-			},
+			featureGates:       map[featuregate.Feature]bool{features.TASReplaceNodeOnPodTermination: false},
 		},
 		"Node has NoExecute taint with TolerationSeconds, ReplaceNodeOnPodTermination off, pod terminating -> Unhealthy": {
 			initObjs: []client.Object{
@@ -746,10 +764,7 @@ func TestNodeFailureReconciler(t *testing.T) {
 			},
 			reconcileRequests:  []reconcile.Request{{Name: nodeName}},
 			wantUnhealthyNodes: []kueue.UnhealthyNode{{Name: nodeName}},
-			featureGates: map[featuregate.Feature]bool{
-				features.TASReplaceNodeOnNodeTaints:     true,
-				features.TASReplaceNodeOnPodTermination: false,
-			},
+			featureGates:       map[featuregate.Feature]bool{features.TASReplaceNodeOnPodTermination: false},
 		},
 		"Node has NoExecute taint and pods missing -> Unhealthy (immediate)": {
 			initObjs: []client.Object{
@@ -769,9 +784,6 @@ func TestNodeFailureReconciler(t *testing.T) {
 			},
 			reconcileRequests:  []reconcile.Request{{Name: nodeName}},
 			wantUnhealthyNodes: []kueue.UnhealthyNode{{Name: nodeName}},
-			featureGates: map[featuregate.Feature]bool{
-				features.TASReplaceNodeOnNodeTaints: true,
-			},
 		},
 		"Node has NoSchedule taint, ReplaceNodeOnPodTermination on, pod running -> Healthy": {
 			initObjs: []client.Object{
@@ -785,9 +797,6 @@ func TestNodeFailureReconciler(t *testing.T) {
 			},
 			reconcileRequests:  []reconcile.Request{{Name: nodeName}},
 			wantUnhealthyNodes: nil,
-			featureGates: map[featuregate.Feature]bool{
-				features.TASReplaceNodeOnNodeTaints: true,
-			},
 		},
 		"Node has NoSchedule taint, ReplaceNodeOnPodTermination off, pod running -> Unhealthy": {
 			initObjs: []client.Object{
@@ -801,10 +810,7 @@ func TestNodeFailureReconciler(t *testing.T) {
 			},
 			reconcileRequests:  []reconcile.Request{{Name: nodeName}},
 			wantUnhealthyNodes: []kueue.UnhealthyNode{{Name: nodeName}},
-			featureGates: map[featuregate.Feature]bool{
-				features.TASReplaceNodeOnNodeTaints:     true,
-				features.TASReplaceNodeOnPodTermination: false,
-			},
+			featureGates:       map[featuregate.Feature]bool{features.TASReplaceNodeOnPodTermination: false},
 		},
 		"Node has NoSchedule taint, tolerated -> Healthy": {
 			initObjs: []client.Object{
@@ -872,9 +878,6 @@ func TestNodeFailureReconciler(t *testing.T) {
 			},
 			reconcileRequests:  []reconcile.Request{{Name: nodeName}},
 			wantUnhealthyNodes: nil,
-			featureGates: map[featuregate.Feature]bool{
-				features.TASReplaceNodeOnNodeTaints: true,
-			},
 		},
 		"Assigned node gets NoSchedule taint tolerated by AdmissionCheck PodSetUpdate -> Healthy": {
 			initObjs: []client.Object{
@@ -917,9 +920,6 @@ func TestNodeFailureReconciler(t *testing.T) {
 			},
 			reconcileRequests:  []reconcile.Request{{Name: nodeName}},
 			wantUnhealthyNodes: nil,
-			featureGates: map[featuregate.Feature]bool{
-				features.TASReplaceNodeOnNodeTaints: true,
-			},
 		},
 		"Node NotReady, pod pending (assigned via nodeSelector) -> Unhealthy": {
 			initObjs: []client.Object{
@@ -957,9 +957,6 @@ func TestNodeFailureReconciler(t *testing.T) {
 			},
 			reconcileRequests:  []reconcile.Request{{Name: nodeName}},
 			wantUnhealthyNodes: []kueue.UnhealthyNode{{Name: nodeName}},
-			featureGates: map[featuregate.Feature]bool{
-				features.TASReplaceNodeOnNodeTaints: true,
-			},
 		},
 		"Node has untolerated NoExecute taint, pod pending (gated by TopologySchedulingGate) -> Unhealthy (immediate)": {
 			initObjs: []client.Object{
@@ -973,9 +970,6 @@ func TestNodeFailureReconciler(t *testing.T) {
 			},
 			reconcileRequests:  []reconcile.Request{{Name: nodeName}},
 			wantUnhealthyNodes: []kueue.UnhealthyNode{{Name: nodeName}},
-			featureGates: map[featuregate.Feature]bool{
-				features.TASReplaceNodeOnNodeTaints: true,
-			},
 		},
 		"Node NotReady, pod pending, no hostname topology level -> Healthy (ignore)": {
 			initObjs: []client.Object{
@@ -1025,10 +1019,6 @@ func TestNodeFailureReconciler(t *testing.T) {
 			reconcileRequests:  []reconcile.Request{{Name: nodeName}},
 			wantUnhealthyNodes: []kueue.UnhealthyNode{{Name: nodeName}},
 			wantPatchedPods:    []string{"pending-pod"},
-			featureGates: map[featuregate.Feature]bool{
-				features.TASReplaceNodeOnNodeTaints:     true,
-				features.TASReplaceNodeOnPodTermination: true,
-			},
 		},
 		"Node has NoSchedule taint, multiple pending pods, only matching one patched": {
 			initObjs: []client.Object{
@@ -1060,10 +1050,6 @@ func TestNodeFailureReconciler(t *testing.T) {
 			reconcileRequests:  []reconcile.Request{{Name: nodeName}},
 			wantUnhealthyNodes: []kueue.UnhealthyNode{{Name: nodeName}},
 			wantPatchedPods:    []string{"pending-pod-1"},
-			featureGates: map[featuregate.Feature]bool{
-				features.TASReplaceNodeOnNodeTaints:     true,
-				features.TASReplaceNodeOnPodTermination: true,
-			},
 		},
 		"Node has untolerated NoSchedule taint, pod is Gated -> Unhealthy": {
 			initObjs: []client.Object{
@@ -1078,10 +1064,6 @@ func TestNodeFailureReconciler(t *testing.T) {
 			},
 			reconcileRequests:  []reconcile.Request{{Name: nodeName}},
 			wantUnhealthyNodes: []kueue.UnhealthyNode{{Name: nodeName}},
-			featureGates: map[featuregate.Feature]bool{
-				features.TASReplaceNodeOnNodeTaints:     true,
-				features.TASReplaceNodeOnPodTermination: true,
-			},
 		},
 		"Node has untolerated NoSchedule taint, workload has no pods at all -> Unhealthy": {
 			initObjs: []client.Object{
@@ -1095,10 +1077,6 @@ func TestNodeFailureReconciler(t *testing.T) {
 			},
 			reconcileRequests:  []reconcile.Request{{Name: nodeName}},
 			wantUnhealthyNodes: []kueue.UnhealthyNode{{Name: nodeName}},
-			featureGates: map[featuregate.Feature]bool{
-				features.TASReplaceNodeOnNodeTaints:     true,
-				features.TASReplaceNodeOnPodTermination: true,
-			},
 		},
 		"Workload without admission (nil Admission status) - handled safely": {
 			initObjs: []client.Object{
@@ -1195,6 +1173,7 @@ func TestNodeFailureReconciler(t *testing.T) {
 		fakeClock.SetTime(testStartTime)
 		t.Run(name, func(t *testing.T) {
 			features.SetFeatureGatesDuringTest(t, tc.featureGates)
+			metrics.TASNodeReplacementsTotal.Reset()
 			fakeClock.SetTime(testStartTime)
 
 			initObjs := append([]client.Object{baseResourceFlavor.DeepCopy()}, tc.initObjs...)
@@ -1230,6 +1209,12 @@ func TestNodeFailureReconciler(t *testing.T) {
 			var customLabels *metrics.CustomLabels
 			var cacheOpts []schdcache.Option
 			var reconcilerOpts []NodeReconcilerOption
+			if tc.cqTeam != "" {
+				customLabels = metrics.NewCustomLabels([]configapi.ControllerMetricsCustomLabel{{Name: "team"}})
+				t.Cleanup(func() { metrics.InitMetricVectors(nil) })
+				customLabels.CQStore("cq", map[string]string{"team": tc.cqTeam}, nil)
+				reconcilerOpts = append(reconcilerOpts, withCustomLabels(customLabels))
+			}
 			if len(tc.customLabels) > 0 {
 				customLabels = metrics.NewCustomLabels(tc.customLabels)
 				t.Cleanup(func() { metrics.InitMetricVectors(nil) })
@@ -1319,6 +1304,22 @@ func TestNodeFailureReconciler(t *testing.T) {
 				})
 				if !foundEvent {
 					t.Errorf("Expected event with reason %q, got %+v", tc.wantEventReason, recorder.RecordedEvents)
+				}
+			}
+
+			for cqName, resultWants := range tc.wantTASNodeReplacements {
+				for result, want := range resultWants {
+					lvs := []string{cqName, result, roletracker.RoleStandalone}
+					if tc.cqTeam != "" {
+						lvs = append(lvs, tc.cqTeam)
+					}
+					val, err := testutil.GetCounterMetricValue(metrics.TASNodeReplacementsTotal.WithLabelValues(lvs...))
+					if err != nil {
+						t.Fatalf("Couldn't get value for metric tas_node_replacements_total for cq=%q result=%q: %v", cqName, result, err)
+					}
+					if want != int(val) {
+						t.Errorf("tas_node_replacements_total: cq=%q result=%q: got %d, want %d", cqName, result, int(val), want)
+					}
 				}
 			}
 
@@ -1446,8 +1447,7 @@ func TestGetWorkloadStatus(t *testing.T) {
 					StatusPhase(corev1.PodRunning).
 					Obj(),
 			},
-			wantStatus:   workloadHealthy,
-			featureGates: map[featuregate.Feature]bool{features.TASReplaceNodeOnPodTermination: true},
+			wantStatus: workloadHealthy,
 		},
 		"Stray pending pod on unassigned node gets terminated (expectedOnNode == 0)": {
 			node:     unassignedNode,

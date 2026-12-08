@@ -211,7 +211,6 @@ func TestValidateWorkload(t *testing.T) {
 			wantErr: nil,
 		},
 		"should reject invalid podSet template label value": {
-			featureGates: map[featuregate.Feature]bool{features.WorkloadValidationForPodSetMetadata: true},
 			workload: utiltestingapi.MakeWorkload(testWorkloadName, testWorkloadNamespace).
 				PodSets(
 					kueue.PodSet{
@@ -232,7 +231,6 @@ func TestValidateWorkload(t *testing.T) {
 			}, podSetsPath.Index(0).Child("template", "metadata", "labels")).ToAggregate(),
 		},
 		"should reject invalid podSet template annotation key": {
-			featureGates: map[featuregate.Feature]bool{features.WorkloadValidationForPodSetMetadata: true},
 			workload: utiltestingapi.MakeWorkload(testWorkloadName, testWorkloadNamespace).
 				PodSets(
 					kueue.PodSet{
@@ -965,7 +963,6 @@ func TestValidateWorkloadUpdate(t *testing.T) {
 			wantErr: nil,
 		},
 		"should reject invalid podSet template label value on update": {
-			featureGates: map[featuregate.Feature]bool{features.WorkloadValidationForPodSetMetadata: true},
 			before: utiltestingapi.MakeWorkload(testWorkloadName, testWorkloadNamespace).
 				PodSets(*utiltestingapi.MakePodSet("driver", 1).Obj()).
 				Obj(),
@@ -1681,19 +1678,16 @@ func TestValidateWorkloadUpdate(t *testing.T) {
 		// strand it: an update is how it writes a condition, deactivates,
 		// and drops its finalizer (kueue#14373).
 		"a workload with a legacy negative request can write an Evicted condition": {
-			featureGates: map[featuregate.Feature]bool{features.WorkloadValidateResourcesAreNonNegative: true},
-			before:       legacyNegativeWorkload.Clone().Obj(),
-			after:        legacyNegativeWorkload.Clone().EvictedAt(now).Obj(),
-			wantErr:      nil,
+			before:  legacyNegativeWorkload.Clone().Obj(),
+			after:   legacyNegativeWorkload.Clone().EvictedAt(now).Obj(),
+			wantErr: nil,
 		},
 		"a workload with a legacy negative request can be deactivated": {
-			featureGates: map[featuregate.Feature]bool{features.WorkloadValidateResourcesAreNonNegative: true},
-			before:       legacyNegativeWorkload.Clone().Obj(),
-			after:        legacyNegativeWorkload.Clone().Active(false).Obj(),
-			wantErr:      nil,
+			before:  legacyNegativeWorkload.Clone().Obj(),
+			after:   legacyNegativeWorkload.Clone().Active(false).Obj(),
+			wantErr: nil,
 		},
 		"a reserved workload with a legacy negative request can be deactivated": {
-			featureGates: map[featuregate.Feature]bool{features.WorkloadValidateResourcesAreNonNegative: true},
 			before: legacyNegativeWorkload.Clone().
 				ReserveQuotaAt(utiltestingapi.MakeAdmission("cluster-queue").
 					PodSets(kueue.PodSetAssignment{Name: "a"}).Obj(), now).
@@ -1706,13 +1700,11 @@ func TestValidateWorkloadUpdate(t *testing.T) {
 			wantErr: nil,
 		},
 		"a workload with a legacy negative request can drop its finalizer": {
-			featureGates: map[featuregate.Feature]bool{features.WorkloadValidateResourcesAreNonNegative: true},
-			before:       legacyNegativeWorkload.Clone().Obj(),
-			after:        legacyNegativeWorkload.Clone().Finalizers().Obj(),
-			wantErr:      nil,
+			before:  legacyNegativeWorkload.Clone().Obj(),
+			after:   legacyNegativeWorkload.Clone().Finalizers().Obj(),
+			wantErr: nil,
 		},
 		"an unnamed container with a legacy negative request can drop its finalizer": {
-			featureGates: map[featuregate.Feature]bool{features.WorkloadValidateResourcesAreNonNegative: true},
 			before: utiltestingapi.MakeWorkload(testWorkloadName, testWorkloadNamespace).
 				PodSets(*utiltestingapi.MakePodSet("a", 1).
 					Containers(*utiltesting.MakeContainer().Name("").WithResourceReq(legacyNegativeGPU, "-3").Obj()).
@@ -1727,7 +1719,6 @@ func TestValidateWorkloadUpdate(t *testing.T) {
 			wantErr: nil,
 		},
 		"a workload with a legacy negative init-container request can drop its finalizer": {
-			featureGates: map[featuregate.Feature]bool{features.WorkloadValidateResourcesAreNonNegative: true},
 			before: utiltestingapi.MakeWorkload(testWorkloadName, testWorkloadNamespace).
 				PodSets(*utiltestingapi.MakePodSet("a", 1).
 					InitContainers(*utiltesting.MakeContainer().Name("init").WithResourceReq(legacyNegativeGPU, "-3").Obj()).
@@ -1742,7 +1733,6 @@ func TestValidateWorkloadUpdate(t *testing.T) {
 			wantErr: nil,
 		},
 		"a workload with a legacy negative pod-level request can drop its finalizer": {
-			featureGates: map[featuregate.Feature]bool{features.WorkloadValidateResourcesAreNonNegative: true},
 			before: utiltestingapi.MakeWorkload(testWorkloadName, testWorkloadNamespace).
 				PodSets(*utiltestingapi.MakePodSet("a", 1).
 					PodLevelRequest(legacyNegativeGPU, "-3").
@@ -1757,7 +1747,6 @@ func TestValidateWorkloadUpdate(t *testing.T) {
 			wantErr: nil,
 		},
 		"a workload with legacy negative limits can drop its finalizer": {
-			featureGates: map[featuregate.Feature]bool{features.WorkloadValidateResourcesAreNonNegative: true},
 			before: utiltestingapi.MakeWorkload(testWorkloadName, testWorkloadNamespace).
 				PodSets(*utiltestingapi.MakePodSet("a", 1).
 					Limit(legacyNegativeGPU, "-3").
@@ -1804,23 +1793,20 @@ func TestValidateWorkloadUpdate(t *testing.T) {
 			}.ToAggregate(),
 		},
 		"changing a legacy negative request to another negative value is refused": {
-			featureGates: map[featuregate.Feature]bool{features.WorkloadValidateResourcesAreNonNegative: true},
-			before:       legacyNegativeWorkload.Clone().Obj(),
-			after:        legacyNegativeWorkload.Clone().Request(legacyNegativeGPU, "-4").Obj(),
+			before: legacyNegativeWorkload.Clone().Obj(),
+			after:  legacyNegativeWorkload.Clone().Request(legacyNegativeGPU, "-4").Obj(),
 			wantErr: field.ErrorList{
 				field.Invalid(podSetsPath.Index(0).Child("template", "spec", "containers").Index(0).Child("resources", "requests").Key(string(legacyNegativeGPU)), nil, ""),
 			}.ToAggregate(),
 		},
 		"introducing a new negative request beside a legacy one is refused": {
-			featureGates: map[featuregate.Feature]bool{features.WorkloadValidateResourcesAreNonNegative: true},
-			before:       legacyNegativeWorkload.Clone().Obj(),
-			after:        legacyNegativeWorkload.Clone().Request(corev1.ResourceMemory, "-1Gi").Obj(),
+			before: legacyNegativeWorkload.Clone().Obj(),
+			after:  legacyNegativeWorkload.Clone().Request(corev1.ResourceMemory, "-1Gi").Obj(),
 			wantErr: field.ErrorList{
 				field.Invalid(podSetsPath.Index(0).Child("template", "spec", "containers").Index(0).Child("resources", "requests").Key(string(corev1.ResourceMemory)), nil, ""),
 			}.ToAggregate(),
 		},
 		"reordering containers keeps a leftover negative request allowed": {
-			featureGates: map[featuregate.Feature]bool{features.WorkloadValidateResourcesAreNonNegative: true},
 			before: utiltestingapi.MakeWorkload(testWorkloadName, testWorkloadNamespace).
 				PodSets(*utiltestingapi.MakePodSet("a", 1).
 					Containers(
@@ -1840,7 +1826,6 @@ func TestValidateWorkloadUpdate(t *testing.T) {
 			wantErr: nil,
 		},
 		"a new container name at an old index does not inherit a leftover exemption": {
-			featureGates: map[featuregate.Feature]bool{features.WorkloadValidateResourcesAreNonNegative: true},
 			before: utiltestingapi.MakeWorkload(testWorkloadName, testWorkloadNamespace).
 				PodSets(*utiltestingapi.MakePodSet("a", 1).
 					Containers(
@@ -1862,7 +1847,6 @@ func TestValidateWorkloadUpdate(t *testing.T) {
 			}.ToAggregate(),
 		},
 		"reordering init containers keeps a leftover negative request allowed": {
-			featureGates: map[featuregate.Feature]bool{features.WorkloadValidateResourcesAreNonNegative: true},
 			before: utiltestingapi.MakeWorkload(testWorkloadName, testWorkloadNamespace).
 				PodSets(*utiltestingapi.MakePodSet("a", 1).
 					InitContainers(
@@ -1882,7 +1866,6 @@ func TestValidateWorkloadUpdate(t *testing.T) {
 			wantErr: nil,
 		},
 		"a new init-container name at an old index does not inherit a leftover exemption": {
-			featureGates: map[featuregate.Feature]bool{features.WorkloadValidateResourcesAreNonNegative: true},
 			before: utiltestingapi.MakeWorkload(testWorkloadName, testWorkloadNamespace).
 				PodSets(*utiltestingapi.MakePodSet("a", 1).
 					InitContainers(

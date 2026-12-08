@@ -119,6 +119,11 @@ type wlReconciler struct {
 	// The sets are replaced, never modified in place, so a reader can range over one
 	// without holding the lock.
 	previousClusterNames *utilmaps.SyncMap[string, sets.Set[string]]
+
+	// nominationRounds counts how many times the nominated worker clusters of a
+	// workload changed since it was last admitted. It is filled from update events
+	// rather than in the dispatchers, so it also covers external dispatchers.
+	nominationRounds *utilmaps.SyncMap[workload.Reference, int]
 }
 
 var _ reconcile.Reconciler = (*wlReconciler)(nil)
@@ -447,7 +452,7 @@ func (w *wlReconciler) Reconcile(ctx context.Context, req reconcile.Request) (re
 // jobs there, and they would keep running after the workload is dispatched again.
 // The clusters come from the evictions seen by this process, and from the garbage collector,
 // which finds the remote objects left by the evictions that an earlier process saw.
-// It returns how long to wait before retrying when any of those clusters is disconnected.
+// It returns how long to wait before retrying the cleanup.
 func (w *wlReconciler) removeObjectsOnPreviousClusters(ctx context.Context, group *wlGroup, key string) (time.Duration, error) {
 	clusterNames, _ := w.previousClusterNames.Get(key)
 	var retryAfter time.Duration
@@ -479,7 +484,7 @@ func (w *wlReconciler) removeObjectsOnPreviousClusters(ctx context.Context, grou
 // removeObjectsOnPreviousCluster deletes the remote objects on clusterName that no other workload
 // of the job uses, unless the group still reads that worker cluster, under this name or through
 // another MultiKueueCluster, or it has no MultiKueueCluster.
-// It returns true when clusterName is disconnected, so the cleanup has to be retried.
+// It returns true if the cleanup needs another attempt.
 func (w *wlReconciler) removeObjectsOnPreviousCluster(ctx context.Context, group *wlGroup, clusterName string) (bool, error) {
 	if _, inGroup := group.remoteClients[clusterName]; inGroup || slices.Contains(group.unavailableClusters, clusterName) {
 		// The group reads this cluster, so the regular flow removes its remote objects.
@@ -513,6 +518,13 @@ func (w *wlReconciler) removeObjectsOnPreviousCluster(ctx context.Context, group
 					"workerCluster", clusterName, "readThrough", groupCluster)
 				return false, nil
 			}
+		}
+		if admitting := workload.ClusterName(group.local); admitting != "" && !group.IsFinished() && slices.Contains(group.unavailableClusters, admitting) {
+			// clusterName may point at the same worker, so the cleanup could delete a running job.
+			// Unrelated cleanup waits too, until the workload is evicted.
+			ctrl.LoggerFrom(ctx).V(3).Info("Deferring removal of remote objects while the cluster of the workload is disconnected",
+				"workerCluster", clusterName, "admittingWorkerCluster", admitting)
+			return true, nil
 		}
 	}
 	if err := group.removeUnsharedObjects(ctx, clusterName, rc, remWl); err != nil {
@@ -1019,6 +1031,7 @@ func (w *wlReconciler) reconcileAdmittingRemote(
 	}
 	if !wasReady && acs.State == kueue.CheckStateReady {
 		metrics.ReportMultiKueueWorkloadAdmitted(admittedClusterQueue(group.local), admittingRemote, w.roleTracker)
+		w.reportNominationRounds(group.local)
 	}
 	if syncDeferred {
 		// The local Job is still suspended; requeue short so the next SyncJob
@@ -1481,6 +1494,7 @@ func (w *wlReconciler) Delete(de event.DeleteEvent) bool {
 		// Dropped here rather than in Reconcile, which can return early for a deleted workload.
 		// The garbage collector removes the remote objects of a deleted workload.
 		w.previousClusterNames.Delete(key)
+		w.nominationRounds.Delete(workload.Key(wl))
 		if !de.DeleteStateUnknown {
 			w.deletedWlCache.Add(key, wl)
 		}
@@ -1495,6 +1509,7 @@ func (w *wlReconciler) Update(e event.UpdateEvent) bool {
 		if clusterName := workload.ClusterName(oldWl); clusterName != "" && workload.ClusterName(newWl) == "" {
 			w.addPreviousClusterName(client.ObjectKeyFromObject(newWl).String(), clusterName)
 		}
+		w.trackNominationRounds(oldWl, newWl)
 	}
 	return true
 }
@@ -1505,6 +1520,41 @@ func (w *wlReconciler) addPreviousClusterName(key, clusterName string) {
 	w.previousClusterNames.Update(key, func(clusterNames sets.Set[string], _ bool) sets.Set[string] {
 		return sets.New(clusterName).Union(clusterNames)
 	})
+}
+
+// trackNominationRounds counts a nomination round, for the
+// multikueue_workload_nomination_rounds metric, each time the nominated worker
+// clusters of the workload change to a nonempty set.
+func (w *wlReconciler) trackNominationRounds(oldWl, newWl *kueue.Workload) {
+	key := workload.Key(newWl)
+	// The informer can report a workload that was deleted and created again under
+	// the same name as one update, with no delete event. The new workload must not
+	// inherit the rounds of the old one.
+	recreated := oldWl.UID != newWl.UID
+	if recreated {
+		w.nominationRounds.Delete(key)
+	}
+	// Clearing the nominations, for example after admission, does not open a round.
+	newNominated := sets.New(newWl.Status.NominatedClusterNames...)
+	if newNominated.Len() > 0 && (recreated || !newNominated.Equal(sets.New(oldWl.Status.NominatedClusterNames...))) {
+		w.nominationRounds.Update(key, func(rounds int, _ bool) int {
+			return rounds + 1
+		})
+	}
+}
+
+// reportNominationRounds observes the rounds the workload needed for this
+// admission and resets its count, so a re-admission after eviction starts from 0.
+// Only the rounds since the last manager restart are known.
+func (w *wlReconciler) reportNominationRounds(wl *kueue.Workload) {
+	var rounds int
+	w.nominationRounds.UpdateOrDelete(workload.Key(wl), func(existing int) (int, bool) {
+		rounds = existing
+		return 0, true
+	})
+	if rounds > 0 {
+		metrics.ReportMultiKueueWorkloadNominationRounds(admittedClusterQueue(wl), w.dispatcherName, rounds, w.roleTracker)
+	}
 }
 
 func (w *wlReconciler) Generic(_ event.GenericEvent) bool {
@@ -1531,6 +1581,7 @@ func newWlReconciler(c client.Client, helper *admissioncheck.MultiKueueStoreHelp
 		roleTracker:       roleTracker,
 
 		previousClusterNames: utilmaps.NewSyncMap[string, sets.Set[string]](0),
+		nominationRounds:     utilmaps.NewSyncMap[workload.Reference, int](0),
 	}
 	for _, option := range options {
 		option(r)

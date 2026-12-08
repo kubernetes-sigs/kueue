@@ -107,7 +107,7 @@ func (c *errorValueCollector) collect(err error) {
 			c.incomplete = true
 		}
 	}()
-	switch e := err.(type) {
+	switch e := err.(type) { //nolint:errorlint // walks every node of the error tree; errors.As stops at the first match
 	case *errorWithValues:
 		c.merge(e.keysAndValues)
 		c.collect(e.err)

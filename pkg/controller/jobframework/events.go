@@ -16,15 +16,19 @@ limitations under the License.
 
 package jobframework
 
+import (
+	"sigs.k8s.io/kueue/pkg/workload"
+)
+
 // JobReconciler event reason list
 const (
 	ReasonStarted               = "Started"
 	ReasonSuspended             = "Suspended"
 	ReasonStopped               = "Stopped"
 	ReasonDeleted               = "Deleted"
-	ReasonCreatedWorkload       = "CreatedWorkload"
+	ReasonCreatedWorkload       = workload.ReasonCreatedWorkload
 	ReasonDeletedWorkload       = "DeletedWorkload"
-	ReasonFailedCreateWorkload  = "FailedCreateWorkload"
+	ReasonFailedCreateWorkload  = workload.ReasonFailedCreateWorkload
 	ReasonUpdatedWorkload       = "UpdatedWorkload"
 	ReasonFinishedWorkload      = "FinishedWorkload"
 	ReasonErrWorkloadCompose    = "ErrWorkloadCompose"

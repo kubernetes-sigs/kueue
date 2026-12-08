@@ -89,9 +89,6 @@ var _ = ginkgo.Describe("Metrics access control", ginkgo.Serial, ginkgo.SpecPrio
 
 		ginkgo.By("enabling loopback metrics with external serving certificates")
 		e2e.UpdateKueueConfiguration(ctx, k8sClient, originalConfig, func(configuration *configapi.Configuration) {
-			if configuration.FeatureGates == nil {
-				configuration.FeatureGates = make(map[string]bool)
-			}
 			configuration.FeatureGates["MetricsAccessControl"] = true
 			configuration.Metrics.AccessControlMode = new(configapi.MetricsAccessControlModeNone)
 			configuration.Metrics.BindAddress = "127.0.0.1:8443"

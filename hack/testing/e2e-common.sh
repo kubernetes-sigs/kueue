@@ -66,10 +66,6 @@ export E2E_NON_RETRIABLE_IMAGE_ERRORS="${E2E_MISSING_IMAGE_ERRORS}|not found|pul
 # Composed from git's transport error strings; extend it as CI hits new ones.
 export E2E_RETRIABLE_GIT_ERRORS="could not resolve host|connection refused|connection reset by peer|connection timed out|operation timed out|rpc failed|early eof|remote end hung up unexpectedly|gnutls_handshake|ssl_error|tls handshake timeout|500 internal server error|502 bad gateway|503 service unavailable"
 
-# Retriable: registry and module proxy failures during an image build.
-# Duplicates IMAGE_BUILD_RETRIABLE_ERRORS, which Make does not export to this script.
-export E2E_RETRIABLE_IMAGE_BUILD_ERRORS="context deadline exceeded|unexpected status from HEAD request to .*: 401 Unauthorized|unexpected status from POST request to .*: 502 Bad Gateway|connection reset by peer|too ?many ?requests|ref .* locked for .*: unavailable|tls handshake timeout|stream error: stream ID [0-9]+; INTERNAL_ERROR|http2: server sent GOAWAY|500 Internal Server Error|i/o timeout"
-
 function build_kind_node_image {
     if [[ "$E2E_KIND_VERSION" != kindest/node:v* ]]; then
         echo "Skipping kind node image build for non-standard image: $E2E_KIND_VERSION"
@@ -174,6 +170,9 @@ function e2e_docker_pull_if_needed {
     export -f e2e_image_pull_is_retriable
     # shellcheck disable=SC2016 # E2E_PULL_IMAGE is expanded by retry.sh's continue-if eval
     E2E_PULL_IMAGE="${image}" "${ROOT_DIR}/hack/testing/retry.sh" \
+        --attempts 8 \
+        --max-delay 60 \
+        --jitter \
         --stream \
         --continue-if 'e2e_image_pull_is_retriable "{output}" "${E2E_PULL_IMAGE}"' \
         -- docker pull "$image"
@@ -185,6 +184,9 @@ function e2e_docker_manifest_available {
 
     # shellcheck disable=SC2016 # the $1 expansion is evaluated by the inner bash -c
     "${ROOT_DIR}/hack/testing/retry.sh" \
+        --attempts 8 \
+        --max-delay 60 \
+        --jitter \
         --stream \
         --continue-if "! grep -qiE '${E2E_NON_RETRIABLE_IMAGE_ERRORS}' {output}" \
         -- bash -c 'docker manifest inspect "$1" 2>&1 >/dev/null' _ "$image"
@@ -1278,7 +1280,7 @@ function install_kubeflow_trainer {
         # So in case the jobset controller was already installed, we need to remove the resource from the kustomization file to avoid controller duplications
         # We do it always since is cheap and more readable than dealing with conditionals
         manifests_temp_dir=$(mktemp -d) && trap 'rm -rf "$manifests_temp_dir"' EXIT
-        cp -r "${KUBEFLOW_TRAINER_MANIFEST}"/* "$manifests_temp_dir/" && chmod -R 777 "$manifests_temp_dir"
+        cp -R "${KUBEFLOW_TRAINER_MANIFEST}"/* "$manifests_temp_dir/" && chmod -R 777 "$manifests_temp_dir"
         if [[ -n ${JOBSET_VERSION:-} ]]; then
             $YQ eval 'del(.resources[] | select(. == "../../third-party/jobset"))' -i "$manifests_temp_dir/overlays/manager/kustomization.yaml"
         fi

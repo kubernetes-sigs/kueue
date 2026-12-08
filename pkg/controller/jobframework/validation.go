@@ -17,6 +17,7 @@ limitations under the License.
 package jobframework
 
 import (
+	"context"
 	"fmt"
 	"maps"
 	"math"
@@ -39,6 +40,7 @@ import (
 	"k8s.io/apimachinery/pkg/util/sets"
 	"k8s.io/apimachinery/pkg/util/validation"
 	"k8s.io/apimachinery/pkg/util/validation/field"
+	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	jobset "sigs.k8s.io/jobset/api/jobset/v1alpha2"
 
@@ -49,8 +51,11 @@ import (
 	utilpod "sigs.k8s.io/kueue/pkg/util/pod"
 	"sigs.k8s.io/kueue/pkg/util/waitforpodsready"
 	"sigs.k8s.io/kueue/pkg/util/webhook"
+	"sigs.k8s.io/kueue/pkg/workload"
 	"sigs.k8s.io/kueue/pkg/workloadslicing"
 )
+
+const EffectiveRequestsChangedErrMessage = "containers, init containers and pod-level resources cannot change the effective resource requests of the pods while the job is managed by Kueue"
 
 var (
 	metaPath                                = field.NewPath("metadata")
@@ -364,10 +369,74 @@ func validateUpdateForMaxExecTime(oldJob, newJob GenericJob) field.ErrorList {
 	return nil
 }
 
-// ValidateImmutablePodGroupPodSpec function is used for serving workloads to ensure no changes are allowed
-// to the PodSpec except fields that required for role-hash generation.
-func ValidateImmutablePodGroupPodSpec(newPodSpec *corev1.PodSpec, oldPodSpec *corev1.PodSpec, fieldPath *field.Path) field.ErrorList {
+// ValidateImmutablePodGroupPodSpec validates an update of the PodSpec of a
+// serving workload that Kueue manages. It rejects changes to the fields that
+// the role hash is computed from and, when the
+// ValidateEffectiveRequestsOnPodTemplateUpdate feature gate is enabled, changes
+// to the effective requests of the pods.
+func ValidateImmutablePodGroupPodSpec(
+	newPodSpec, oldPodSpec *corev1.PodSpec,
+	in workload.AdjustmentInputs,
+	fieldPath *field.Path,
+) field.ErrorList {
+	if errs := ValidateImmutablePodGroupPodSpecShape(newPodSpec, oldPodSpec, fieldPath); len(errs) != 0 {
+		return errs
+	}
+	if !features.Enabled(features.ValidateEffectiveRequestsOnPodTemplateUpdate) {
+		return nil
+	}
+	return ValidateImmutablePodEffectiveRequests(newPodSpec, oldPodSpec, in, fieldPath)
+}
+
+// ValidateImmutablePodGroupPodSpecShape rejects changes to the fields of the
+// PodSpec that the role hash is computed from.
+func ValidateImmutablePodGroupPodSpecShape(newPodSpec, oldPodSpec *corev1.PodSpec, fieldPath *field.Path) field.ErrorList {
 	return validateImmutablePodGroupPodSpecPath(utilpod.SpecShape(newPodSpec), utilpod.SpecShape(oldPodSpec), fieldPath)
+}
+
+// ValidateImmutablePodEffectiveRequests rejects an update of the PodSpec that
+// changes the effective requests of the pods, computed with the given inputs.
+func ValidateImmutablePodEffectiveRequests(newPodSpec, oldPodSpec *corev1.PodSpec, in workload.AdjustmentInputs, fieldPath *field.Path) field.ErrorList {
+	changes := workload.EffectiveRequestsChanges(newPodSpec, oldPodSpec, in)
+	if len(changes) == 0 {
+		return nil
+	}
+	return field.ErrorList{field.Forbidden(fieldPath, fmt.Sprintf(
+		"%s (per pod: %s)", EffectiveRequestsChangedErrMessage, strings.Join(changes, ", "),
+	))}
+}
+
+type PodSpecUpdate struct {
+	New, Old *corev1.PodSpec
+}
+
+// ResolveLimitRangeForPodSpecUpdates returns the inputs to compute the effective requests
+// of the pods of the updated PodSpecs with. It lists the LimitRanges of the
+// namespace only when an update changes the fields that the effective requests
+// depend on, because otherwise the effective requests cannot change.
+func ResolveLimitRangeForPodSpecUpdates(ctx context.Context, c client.Client, namespace string, updates ...PodSpecUpdate) (workload.AdjustmentInputs, error) {
+	var in workload.AdjustmentInputs
+	if !slices.ContainsFunc(updates, func(u PodSpecUpdate) bool { return !sameEffectiveRequestInputs(u.New, u.Old) }) {
+		return in, nil
+	}
+	var err error
+	in.LimitRangeSummary, err = workload.ResolveLimitRangeSummary(ctx, c, namespace)
+	return in, err
+}
+
+// sameEffectiveRequestInputs reports whether the fields that the effective
+// requests of the pods depend on are unchanged.
+func sameEffectiveRequestInputs(newPodSpec, oldPodSpec *corev1.PodSpec) bool {
+	sameInitContainers := slices.EqualFunc(newPodSpec.InitContainers, oldPodSpec.InitContainers, func(new, old corev1.Container) bool {
+		return apiequality.Semantic.DeepEqual(new.Resources, old.Resources) &&
+			ptr.Equal(new.RestartPolicy, old.RestartPolicy)
+	})
+	sameContainers := slices.EqualFunc(newPodSpec.Containers, oldPodSpec.Containers, func(new, old corev1.Container) bool {
+		return apiequality.Semantic.DeepEqual(new.Resources, old.Resources)
+	})
+	samePodResources := apiequality.Semantic.DeepEqual(newPodSpec.Resources, oldPodSpec.Resources)
+
+	return sameInitContainers && sameContainers && samePodResources
 }
 
 // hasWaitForPodsReadyAnnotationChanged reports whether the parsed WaitForPodsReady
@@ -390,12 +459,26 @@ func hasWaitForPodsReadyAnnotationChanged(oldObj, newObj client.Object) bool {
 	return false
 }
 
+// becomesManaged reports whether newObj becomes managed on this update by
+// gaining a queue-name label. The check applies to every integration, not only
+// Ray and Spark. An object that already has a queue-name is already managed.
+// With manageJobsWithoutQueueName, an object is managed before it has the label,
+// so gaining the label is not the only way an object becomes managed.
+func becomesManaged(oldObj, newObj client.Object) bool {
+	return QueueNameForObject(oldObj) == "" && QueueNameForObject(newObj) != ""
+}
+
+// ValidateWaitForPodsReadyAnnotationOnUpdate checks the annotation when its
+// parsed value changes, or when the object becomes managed (see becomesManaged).
+// Updates to unmanaged Ray and Spark objects are not validated, so an annotation
+// above maxTimeoutOnWorkload can be stored until the queue-name label is added.
+// An unchanged annotation on an already managed object is not rechecked, so a
+// lowered maxTimeoutOnWorkload does not block later updates such as suspension.
 func ValidateWaitForPodsReadyAnnotationOnUpdate(oldObj, newObj client.Object, maxTimeoutOnWorkload *metav1.Duration) field.ErrorList {
 	if !features.Enabled(features.WorkloadLevelWaitForPodsReady) {
 		return nil
 	}
-	hasChange := hasWaitForPodsReadyAnnotationChanged(oldObj, newObj)
-	if !hasChange {
+	if !hasWaitForPodsReadyAnnotationChanged(oldObj, newObj) && !becomesManaged(oldObj, newObj) {
 		return nil
 	}
 	return ValidateWaitForPodsReadyAnnotation(newObj, maxTimeoutOnWorkload)

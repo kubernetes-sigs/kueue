@@ -31,7 +31,7 @@ import (
 	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
-	"k8s.io/apimachinery/pkg/api/meta"
+	apimeta "k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
@@ -1496,9 +1496,9 @@ wl1                          lq1          cq1            PENDING                
 			}
 
 			if len(tc.mapperKinds) != 0 {
-				mapper := meta.NewDefaultRESTMapper([]schema.GroupVersion{})
+				mapper := apimeta.NewDefaultRESTMapper([]schema.GroupVersion{})
 				for _, k := range tc.mapperKinds {
-					mapper.Add(k, meta.RESTScopeNamespace)
+					mapper.Add(k, apimeta.RESTScopeNamespace)
 				}
 				tcg.WithRESTMapper(mapper)
 			}
