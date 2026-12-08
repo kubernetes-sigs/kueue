@@ -47,7 +47,6 @@ type nonTasUsageCache struct {
 	// Workloads, so no reservation is looked up under the empty reference.
 	tasPodsByWorkload      map[workload.Reference]map[types.NamespacedName]*tasPodUsageValue
 	tasPodsBySliceWorkload map[workload.Reference]map[types.NamespacedName]*tasPodUsageValue
-	tasNodeUsage           map[workload.Reference]map[string]resources.Requests
 	releasingTASWorkloads  map[releasedTASWorkloadKey]releasedTASWorkload
 	deletedWorkloadsByPod  map[client.ObjectKey]map[releasedTASWorkloadKey]types.UID
 	// reservations lists the Workloads that hold usage in the TAS flavor
@@ -206,7 +205,6 @@ func (n *nonTasUsageCache) updateTASPodUsage(pod *corev1.Pod, log logr.Logger) s
 	if identityChanged {
 		n.removeDeletedPodIntent(key, old.podUID)
 	}
-	n.addTASNodeUsage(value)
 	n.markResidualTASPod(*value)
 	if oldNode != value.node || identityChanged ||
 		(hadOld && (old.deleting != value.deleting || old.podSet != value.podSet ||
@@ -247,22 +245,6 @@ func newTASPodUsageValue(pod *corev1.Pod) *tasPodUsageValue {
 func (p *tasPodUsageValue) sameReservationIdentity(other *tasPodUsageValue) bool {
 	return p.podUID == other.podUID && p.workload == other.workload && p.sliceWorkload == other.sliceWorkload &&
 		p.ownerUID == other.ownerUID && p.ownerKind == other.ownerKind && p.ownerAPIVersion == other.ownerAPIVersion
-}
-
-// addTASNodeUsage updates the pre-aggregated physical usage under the write lock.
-func (n *nonTasUsageCache) addTASNodeUsage(pod *tasPodUsageValue) {
-	if n.tasNodeUsage == nil {
-		n.tasNodeUsage = make(map[workload.Reference]map[string]resources.Requests)
-	}
-	if n.tasNodeUsage[pod.workload] == nil {
-		n.tasNodeUsage[pod.workload] = make(map[string]resources.Requests)
-	}
-	nodes := n.tasNodeUsage[pod.workload]
-	if nodes[pod.node] == nil {
-		nodes[pod.node] = resources.NewRequests()
-	}
-	nodes[pod.node].Add(pod.usage)
-	nodes[pod.node].Add(resources.OnePodRequest)
 }
 
 // addTASPodIndexes stores pod in the direct Pod, Workload, and slice-alias
@@ -341,20 +323,6 @@ func (n *nonTasUsageCache) removeTASPodUsage(key client.ObjectKey, log logr.Logg
 	}
 	n.removeTASPodIndexes(old)
 	n.unmarkResidualTASPod(key)
-	nodes := n.tasNodeUsage[old.workload]
-	if usage := nodes[old.node]; usage != nil {
-		usage.Sub(old.usage)
-		usage.Sub(resources.OnePodRequest)
-		if pods := usage.ResourceValue(corev1.ResourcePods); pods.Sign() <= 0 {
-			if pods.Sign() < 0 {
-				log.V(1).Info("Unexpected negative TAS pod count", "node", klog.KRef("", old.node), "podCount", pods)
-			}
-			delete(nodes, old.node)
-		}
-	}
-	if len(nodes) == 0 {
-		delete(n.tasNodeUsage, old.workload)
-	}
 	return old.node
 }
 
