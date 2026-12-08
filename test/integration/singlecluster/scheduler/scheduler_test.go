@@ -4812,7 +4812,7 @@ var _ = ginkgo.Describe("Scheduler", func() {
 				wl := &kueue.Workload{}
 				g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(probe), wl)).Should(gomega.Succeed())
 				g.Expect(wl.Status.Admission).Should(gomega.BeNil())
-				cond := meta.FindStatusCondition(wl.Status.Conditions, kueue.WorkloadQuotaReserved)
+				cond := apimeta.FindStatusCondition(wl.Status.Conditions, kueue.WorkloadQuotaReserved)
 				g.Expect(cond).ShouldNot(gomega.BeNil())
 				g.Expect(cond.Status).Should(gomega.Equal(metav1.ConditionFalse))
 				g.Expect(cond.Message).ShouldNot(gomega.ContainSubstring("The workload slice that this workload replaces is deactivated"))
