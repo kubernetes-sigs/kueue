@@ -230,6 +230,7 @@ func TestDeleteClusterQueueReleasesTASReservation(t *testing.T) {
 }
 
 func TestSnapshotResidualTASPods(t *testing.T) {
+	features.SetFeatureGateDuringTest(t, features.TASResidualPodAccounting, true)
 	now := time.Now()
 	jobGVK := batchv1.SchemeGroupVersion.WithKind("Job")
 	topology := utiltestingapi.MakeDefaultOneLevelTopology("topology")
