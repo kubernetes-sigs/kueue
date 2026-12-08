@@ -4762,6 +4762,20 @@ func TestWlReconcileResetsLocalStatus(t *testing.T) {
 				Obj(),
 			wantWorker1Workload: true,
 		},
+		"evicted elastic wl with reservation does not reset the local status": {
+			featureGates: map[featuregate.Feature]bool{features.ElasticJobsViaWorkloadSlices: true},
+			managersWorkload: *baseWorkloadBuilder.Clone().
+				Annotation(workloadslicing.EnabledAnnotationKey, workloadslicing.EnabledAnnotationValue).
+				ReserveQuotaAt(admission, now).
+				Condition(metav1.Condition{Type: kueue.WorkloadEvicted, Status: metav1.ConditionTrue, Reason: kueue.WorkloadDeactivated}).
+				Obj(),
+		},
+		"elastic wl without reservation does not reset the local status": {
+			featureGates: map[featuregate.Feature]bool{features.ElasticJobsViaWorkloadSlices: true},
+			managersWorkload: *baseWorkloadBuilder.Clone().
+				Annotation(workloadslicing.EnabledAnnotationKey, workloadslicing.EnabledAnnotationValue).
+				Obj(),
+		},
 		"reset error for wl with reservation does not block the nomination and is returned": {
 			managersWorkload:    *baseWorkloadBuilder.Clone().ReserveQuotaAt(admission, now).Obj(),
 			resetErr:            resetErr,
