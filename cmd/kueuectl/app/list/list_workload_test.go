@@ -57,15 +57,15 @@ func TestWorkloadCmd(t *testing.T) {
 	testStartTime := time.Now()
 
 	testCases := map[string]struct {
-		ns                      string
-		apiResourceLists        []*metav1.APIResourceList
-		pendingWorkloads        []visibility.PendingWorkload
-		pendingSummaryNotFound  bool
-		pendingSummaryForbidden bool
-		objs                    []runtime.Object
-		args                    []string
-		mapperKinds             []schema.GroupVersionKind
-		job                     []runtime.Object
+		ns               string
+		apiResourceLists []*metav1.APIResourceList
+		pendingWorkloads []visibility.PendingWorkload
+		// pendingSummaryErr, if set, is returned for get clusterqueues (pendingworkloads summary).
+		pendingSummaryErr func(name string) error
+		objs              []runtime.Object
+		args              []string
+		mapperKinds       []schema.GroupVersionKind
+		job               []runtime.Object
 		// forbiddenLocalQueues makes Get on these LocalQueues return Forbidden.
 		forbiddenLocalQueues  []string
 		listPages             []runtime.Object
@@ -960,7 +960,9 @@ wl2               j2         lq2          cq2            PENDING   22           
 `,
 		},
 		"should print workload list when ClusterQueue pendingworkloads is Forbidden": {
-			pendingSummaryForbidden: true,
+			pendingSummaryErr: func(name string) error {
+				return apierrors.NewForbidden(kueue.Resource("clusterqueues"), name, nil)
+			},
 			objs: []runtime.Object{
 				utiltestingapi.MakeWorkload("wl1", metav1.NamespaceDefault).
 					OwnerReference(batchv1.SchemeGroupVersion.WithKind("Job"), "j1", "test-uid").
@@ -973,6 +975,26 @@ wl2               j2         lq2          cq2            PENDING   22           
 			wantOut: `NAME   JOB TYPE   JOB NAME   LOCALQUEUE   CLUSTERQUEUE   STATUS    POSITION IN QUEUE   EXEC TIME   AGE
 wl1               j1         lq1          cq1            PENDING                                   60m
 `,
+			wantOutErr: "Warning: access to ClusterQueue pendingworkloads is forbidden; Position in Queue will be empty\n",
+			wantAuxiliaryGetCalls: map[string]int{
+				"clusterqueues": 1,
+				"discovery":     1,
+			},
+		},
+		"should fail when ClusterQueue pendingworkloads returns InternalError": {
+			pendingSummaryErr: func(name string) error {
+				return apierrors.NewInternalError(fmt.Errorf("boom"))
+			},
+			objs: []runtime.Object{
+				utiltestingapi.MakeWorkload("wl1", metav1.NamespaceDefault).
+					OwnerReference(batchv1.SchemeGroupVersion.WithKind("Job"), "j1", "test-uid").
+					Queue("lq1").
+					Active(true).
+					Admission(utiltestingapi.MakeAdmission("cq1").Obj()).
+					Creation(testStartTime.Add(-1 * time.Hour).Truncate(time.Second)).
+					Obj(),
+			},
+			wantErr: "Internal error occurred: boom",
 		},
 		"should reuse auxiliary resources across workload list pages": {
 			apiResourceLists: []*metav1.APIResourceList{
@@ -1075,7 +1097,9 @@ ns-b        wl2    job.batch   j2         lq1          cq-b           PENDING   
 			},
 		},
 		"should reuse NotFound auxiliary resources across workload list pages": {
-			pendingSummaryNotFound: true,
+			pendingSummaryErr: func(name string) error {
+				return apierrors.NewNotFound(kueue.Resource("clusterqueues"), name)
+			},
 			listPages: []runtime.Object{
 				&kueue.WorkloadList{
 					Continue: "page2",
@@ -1564,11 +1588,8 @@ wl1                          lq1          cq1            PENDING                
 			clientset.PrependReactor("get", "clusterqueues", func(action kubetesting.Action) (handled bool, ret runtime.Object, err error) {
 				auxiliaryGetCalls["clusterqueues"]++
 				name := action.(kubetesting.GetAction).GetName()
-				if tc.pendingSummaryNotFound {
-					return true, nil, apierrors.NewNotFound(kueue.Resource("clusterqueues"), name)
-				}
-				if tc.pendingSummaryForbidden {
-					return true, nil, apierrors.NewForbidden(kueue.Resource("clusterqueues"), name, nil)
+				if tc.pendingSummaryErr != nil {
+					return true, nil, tc.pendingSummaryErr(name)
 				}
 				obj := &visibility.PendingWorkloadsSummary{Items: tc.pendingWorkloads}
 				return true, obj, err
