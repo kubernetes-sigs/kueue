@@ -530,13 +530,13 @@ func ExpectCohortInfoWithDynamicQuotaOrchestratorMetric(cohortName, parentCohort
 
 func ExpectClusterQueueInfoMetric(cqName, parentCohort, rootCohort string, count float64, customLabels ...string) {
 	ginkgo.GinkgoHelper()
-	lvs := append([]string{cqName, parentCohort, rootCohort, "", roletracker.RoleStandalone}, customLabels...)
+	lvs := append([]string{cqName, parentCohort, rootCohort, "", roletracker.RoleStandalone, string(kueue.KueueNative)}, customLabels...)
 	expectGaugeMetric(metrics.ClusterQueueInfo, lvs, gomega.Equal(count))
 }
 
 func ExpectClusterQueueInfoWithDynamicQuotaOrchestratorMetric(cqName, parentCohort, rootCohort, dynamicQuotaOrchestrator string, count float64, customLabels ...string) {
 	ginkgo.GinkgoHelper()
-	lvs := append([]string{cqName, parentCohort, rootCohort, dynamicQuotaOrchestrator, roletracker.RoleStandalone}, customLabels...)
+	lvs := append([]string{cqName, parentCohort, rootCohort, dynamicQuotaOrchestrator, roletracker.RoleStandalone, string(kueue.KueueNative)}, customLabels...)
 	expectGaugeMetric(metrics.ClusterQueueInfo, lvs, gomega.Equal(count))
 }
 

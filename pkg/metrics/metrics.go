@@ -419,7 +419,7 @@ The label 'stage' reports the maturity of the gate at the running version and ca
 	CohortInfo *prometheus.GaugeVec
 
 	// +metricsdoc:group=clusterqueue
-	// +metricsdoc:labels=cluster_queue="the name of the ClusterQueue",parent_cohort="the direct parent Cohort name, empty if this ClusterQueue has no Cohort",root_cohort="the root Cohort name in the hierarchy, empty if this ClusterQueue has no Cohort",dynamic_quota_orchestrator="name of the dynamic quota orchestrator, empty if none or if its effective quota is not active",replica_role="one of `leader`, `follower`, or `standalone`"
+	// +metricsdoc:labels=cluster_queue="the name of the ClusterQueue",parent_cohort="the direct parent Cohort name, empty if this ClusterQueue has no Cohort",root_cohort="the root Cohort name in the hierarchy, empty if this ClusterQueue has no Cohort",dynamic_quota_orchestrator="name of the dynamic quota orchestrator, empty if none or if its effective quota is not active",replica_role="one of `leader`, `follower`, or `standalone`",planner="the effective assignment planner, one of `KueueNative`, `KubeSchedulerShallowIntegration`, or `KubeSchedulerDeepIntegration`"
 	ClusterQueueInfo *prometheus.GaugeVec
 )
 
@@ -1206,7 +1206,7 @@ If the Cohort has a weight of zero and is borrowing, this will return NaN.`,
 			Subsystem: constants.KueueName,
 			Name:      "cluster_queue_info",
 			Help:      `Reports ClusterQueue hierarchy information. The metric has value 1 and can be joined using labels.`,
-		}, append([]string{"cluster_queue", "parent_cohort", "root_cohort", "dynamic_quota_orchestrator", "replica_role"}, clusterQueueMetricsLabels...),
+		}, append([]string{"cluster_queue", "parent_cohort", "root_cohort", "dynamic_quota_orchestrator", "replica_role", "planner"}, clusterQueueMetricsLabels...),
 	))
 }
 
@@ -1663,13 +1663,26 @@ func ReportClusterQueueInfo(
 	cqName kueue.ClusterQueueReference,
 	parentCohort, rootCohort kueue.CohortReference,
 	dynamicQuotaOrchestrator kueuealpha.DynamicQuotaOrchestratorReference,
+	planner kueue.AssignmentPlannerName,
 	customLabelValues []string,
 	tracker *roletracker.RoleTracker,
 ) {
-	labels := make([]string, 0, 5+len(customLabelValues))
-	labels = append(labels, string(cqName), string(parentCohort), string(rootCohort), string(dynamicQuotaOrchestrator), roletracker.GetRole(tracker))
+	labels := make([]string, 0, 6+len(customLabelValues))
+	labels = append(labels, string(cqName), string(parentCohort), string(rootCohort), string(dynamicQuotaOrchestrator), roletracker.GetRole(tracker), plannerLabelValue(planner))
 	labels = append(labels, customLabelValues...)
 	ClusterQueueInfo.WithLabelValues(labels...).Set(1)
+}
+
+// plannerLabelValue keeps the planner label bounded to the known assignment
+// planner names, protecting metric cardinality when the annotation-validating
+// webhook is not installed.
+func plannerLabelValue(planner kueue.AssignmentPlannerName) string {
+	switch planner {
+	case kueue.KueueNative, kueue.KubeSchedulerShallowIntegration, kueue.KubeSchedulerDeepIntegration:
+		return string(planner)
+	default:
+		return "Unknown"
+	}
 }
 
 func ClearClusterQueueInfo(cqName kueue.ClusterQueueReference) {
