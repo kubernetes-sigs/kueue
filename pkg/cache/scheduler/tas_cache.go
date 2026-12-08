@@ -44,12 +44,6 @@ type tasCache struct {
 
 	nonTasUsageCache *nonTasUsageCache
 	nodesCache       *nodesCache
-
-	// reservations lists the Workloads that hold usage in flavorCache. Only the
-	// accounting for bound Pods reads it, so it stays empty while
-	// TASResidualPodAccounting is disabled. Like the Pods that nonTasUsageCache
-	// tracks, it does not catch up when the gate changes at runtime.
-	reservations tasReservations
 }
 
 func NewTASCache(client client.Client, resourceFormatter *resources.ResourceFormatter) tasCache {
@@ -68,8 +62,7 @@ func NewTASCache(client client.Client, resourceFormatter *resources.ResourceForm
 			tasNodeUsage:           make(map[workload.Reference]map[string]resources.Requests),
 			lock:                   sync.RWMutex{},
 		},
-		nodesCache:   newNodesCache(),
-		reservations: make(tasReservations),
+		nodesCache: newNodesCache(),
 	}
 }
 
@@ -159,12 +152,12 @@ func (t *tasCache) DeleteTopology(name kueue.TopologyReference) {
 func (t *tasCache) deleteFlavorCache(name kueue.ResourceFlavorReference) {
 	deleted := t.flavorCache[name]
 	delete(t.flavorCache, name)
-	if deleted == nil || len(t.reservations) == 0 {
+	if deleted == nil || !features.Enabled(features.TASResidualPodAccounting) {
 		return
 	}
 	for ref := range deleted.wlUsage {
 		if !t.holdsWorkloadUsage(ref) {
-			t.reservations.remove(ref)
+			t.nonTasUsageCache.removeTASReservation(ref)
 		}
 	}
 }
@@ -202,19 +195,14 @@ func (t *tasCache) updateWorkloadUsage(log logr.Logger, wi *workload.Info, op us
 		}
 	}
 	if holdsUsage && features.Enabled(features.TASResidualPodAccounting) {
-		t.reservations.add(wi)
+		t.nonTasUsageCache.addTASReservation(wi)
 	} else {
-		t.reservations.remove(key)
+		t.nonTasUsageCache.removeTASReservation(key)
 	}
 }
 
 func (t *tasCache) unreservedTASUsageAndPods() (map[string]resources.Requests, []tasPodUsageValue) {
-	if !features.Enabled(features.TASResidualPodAccounting) {
-		return nil, nil
-	}
-	t.RLock()
-	defer t.RUnlock()
-	return t.nonTasUsageCache.unreservedTASUsageAndPods(t.reservations)
+	return t.nonTasUsageCache.unreservedTASUsageAndPods()
 }
 
 // UpdateNonTASUsage updates the non-TAS resource usage cache for the pod.
