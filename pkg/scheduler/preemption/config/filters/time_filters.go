@@ -22,7 +22,7 @@ import (
 	"time"
 
 	"github.com/go-logr/logr"
-	"k8s.io/apimachinery/pkg/api/meta"
+	apimeta "k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/klog/v2"
 	"k8s.io/utils/ptr"
@@ -111,7 +111,7 @@ func cumulativeExecutionDuration(wl *kueue.Workload, now time.Time) time.Duratio
 	pastExecutionSeconds := ptr.Deref(wl.Status.AccumulatedPastExecutionTimeSeconds, 0)
 	pastExecutionDuration := secondsToDuration(pastExecutionSeconds)
 
-	admittedCond := meta.FindStatusCondition(wl.Status.Conditions, kueue.WorkloadAdmitted)
+	admittedCond := apimeta.FindStatusCondition(wl.Status.Conditions, kueue.WorkloadAdmitted)
 	if admittedCond == nil ||
 		admittedCond.Status != metav1.ConditionTrue ||
 		// Should not happen but added for safety

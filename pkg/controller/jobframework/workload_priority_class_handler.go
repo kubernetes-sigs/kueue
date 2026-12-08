@@ -20,7 +20,7 @@ import (
 	"context"
 	"fmt"
 
-	"k8s.io/apimachinery/pkg/api/meta"
+	apimeta "k8s.io/apimachinery/pkg/api/meta"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/util/sets"
 	"k8s.io/client-go/util/workqueue"
@@ -106,7 +106,7 @@ func (h *workloadPriorityClassHandler) enqueue(ctx context.Context, className st
 	if err := h.client.List(ctx, list, client.MatchingLabels{controllerconstants.WorkloadPriorityClassLabel: className}, client.UnsafeDisableDeepCopy); err != nil {
 		return 0, err
 	}
-	items, err := meta.ExtractList(list)
+	items, err := apimeta.ExtractList(list)
 	if err != nil {
 		return 0, err
 	}

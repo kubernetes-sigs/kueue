@@ -25,7 +25,7 @@ import (
 	"github.com/google/go-cmp/cmp"
 	"github.com/google/go-cmp/cmp/cmpopts"
 	corev1 "k8s.io/api/core/v1"
-	"k8s.io/apimachinery/pkg/api/errors"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/labels"
@@ -1242,7 +1242,7 @@ func TestLocalQueueReconcile(t *testing.T) {
 
 			gotLocalQueue := &kueue.LocalQueue{}
 			if err := cl.Get(ctx, client.ObjectKeyFromObject(tc.localQueue), gotLocalQueue); err != nil {
-				if tc.wantLocalQueue != nil && !errors.IsNotFound(err) {
+				if tc.wantLocalQueue != nil && !apierrors.IsNotFound(err) {
 					t.Fatalf("Could not get LocalQueue after reconcile: %v", err)
 				}
 				gotLocalQueue = nil
