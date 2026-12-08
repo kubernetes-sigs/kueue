@@ -65,6 +65,8 @@ func TestWorkloadCmd(t *testing.T) {
 		args                   []string
 		mapperKinds            []schema.GroupVersionKind
 		job                    []runtime.Object
+		// typedJob makes the REST client return job as a typed object instead of Unstructured.
+		typedJob bool
 		// forbiddenLocalQueues makes Get on these LocalQueues return Forbidden.
 		forbiddenLocalQueues  []string
 		listPages             []runtime.Object
@@ -1440,6 +1442,18 @@ wl1                          lq1          cq1            PENDING                
 			mapperKinds: []schema.GroupVersionKind{batchv1.SchemeGroupVersion.WithKind("Job")},
 			wantErr:     "arguments in resource/name form may not have more than one slash",
 		},
+		"should fail when --for object is not unstructured": {
+			args:        []string{"--for", "job/job-test"},
+			mapperKinds: []schema.GroupVersionKind{batchv1.SchemeGroupVersion.WithKind("Job")},
+			job: []runtime.Object{
+				&batchv1.Job{
+					Name:      "job-test",
+					Namespace: "default",
+				},
+			},
+			typedJob: true,
+			wantErr:  "unexpected type *v1.Job",
+		},
 		"should print not found error and no workloads with missing resource filter target": {
 			args: []string{"--for", "job.batch/missing-job"},
 			apiResourceLists: []*metav1.APIResourceList{
@@ -1515,10 +1529,15 @@ wl1                          lq1          cq1            PENDING                
 					t.Errorf("Unexpected error\n%s", err)
 				}
 
-				codec := serializer.NewCodecFactory(scheme).LegacyCodec(scheme.PrioritizedVersionsAllGroups()...)
+				codecFactory := serializer.NewCodecFactory(scheme)
+				codec := codecFactory.LegacyCodec(scheme.PrioritizedVersionsAllGroups()...)
+				negotiatedSerializer := resource.UnstructuredPlusDefaultContentConfig().NegotiatedSerializer
+				if tc.typedJob {
+					negotiatedSerializer = codecFactory.WithoutConversion()
+				}
 
 				tcg.WithRESTClient(&restfake.RESTClient{
-					NegotiatedSerializer: resource.UnstructuredPlusDefaultContentConfig().NegotiatedSerializer,
+					NegotiatedSerializer: negotiatedSerializer,
 					Resp: &http.Response{
 						StatusCode: http.StatusOK,
 						Body:       io.NopCloser(strings.NewReader(runtime.EncodeOrDie(codec, tc.job[0]))),
@@ -1589,51 +1608,5 @@ wl1                          lq1          cq1            PENDING                
 				}
 			}
 		})
-	}
-}
-
-func TestWorkloadForUnexpectedObjectType(t *testing.T) {
-	streams, _, out, outErr := genericiooptions.NewTestIOStreams()
-	clientset := fake.NewSimpleClientset()
-	tcg := cmdtesting.NewTestClientGetter().WithKueueClientset(clientset)
-
-	mapper := apimeta.NewDefaultRESTMapper([]schema.GroupVersion{})
-	mapper.Add(batchv1.SchemeGroupVersion.WithKind("Job"), apimeta.RESTScopeNamespace)
-	tcg.WithRESTMapper(mapper)
-
-	scheme := runtime.NewScheme()
-	if err := batchv1.AddToScheme(scheme); err != nil {
-		t.Fatalf("Unexpected error: %v", err)
-	}
-	codecFactory := serializer.NewCodecFactory(scheme)
-	codec := codecFactory.LegacyCodec(batchv1.SchemeGroupVersion)
-	tcg.WithRESTClient(&restfake.RESTClient{
-		NegotiatedSerializer: codecFactory.WithoutConversion(),
-		Resp: &http.Response{
-			StatusCode: http.StatusOK,
-			Body: io.NopCloser(strings.NewReader(runtime.EncodeOrDie(codec, &batchv1.Job{
-				Name:      "job-test",
-				Namespace: metav1.NamespaceDefault,
-			}))),
-		},
-	})
-
-	cmd := NewWorkloadCmd(tcg, streams, testingclock.NewFakeClock(time.Now()))
-	cmd.SetArgs([]string{"--for", "job/job-test"})
-
-	err := cmd.Execute()
-	if diff := cmp.Diff("unexpected type *v1.Job", func() string {
-		if err == nil {
-			return ""
-		}
-		return err.Error()
-	}()); diff != "" {
-		t.Errorf("Unexpected error (-want/+got)\n%s", diff)
-	}
-	if out.Len() != 0 {
-		t.Errorf("Expected empty stdout, got %q", out.String())
-	}
-	if outErr.Len() != 0 {
-		t.Errorf("Expected empty stderr, got %q", outErr.String())
 	}
 }
