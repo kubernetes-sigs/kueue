@@ -24,7 +24,7 @@ import (
 	"github.com/onsi/ginkgo/v2"
 	"github.com/onsi/gomega"
 	corev1 "k8s.io/api/core/v1"
-	"k8s.io/apimachinery/pkg/api/meta"
+	apimeta "k8s.io/apimachinery/pkg/api/meta"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
@@ -924,7 +924,7 @@ var _ = ginkgo.Describe("Scheduler", func() {
 				if !ok {
 					return fallThrough, nil
 				}
-				if meta.IsStatusConditionTrue(wl.Status.Conditions, kueue.WorkloadQuotaReserved) {
+				if apimeta.IsStatusConditionTrue(wl.Status.Conditions, kueue.WorkloadQuotaReserved) {
 					numCalls.Add(1)
 					return emitResponse, errors.New("simulated admission patch failure")
 				}
@@ -1981,7 +1981,7 @@ var _ = ginkgo.Describe("Scheduler", func() {
 				for _, wl := range []*kueue.Workload{wl1, wl2, wl3} {
 					g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(wl), wl)).Should(gomega.Succeed())
 					g.Expect(wl.Status.Admission).ShouldNot(gomega.BeNil())
-					g.Expect(meta.IsStatusConditionTrue(wl.Status.Conditions, kueue.WorkloadEvicted)).To(gomega.BeFalse())
+					g.Expect(apimeta.IsStatusConditionTrue(wl.Status.Conditions, kueue.WorkloadEvicted)).To(gomega.BeFalse())
 				}
 			}, behavioral.ConsistentDuration, behavioral.ShortInterval).Should(gomega.Succeed())
 
@@ -2126,7 +2126,7 @@ var _ = ginkgo.Describe("Scheduler", func() {
 				for _, wl := range []*kueue.Workload{wl1, wl2, wl3} {
 					g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(wl), wl)).Should(gomega.Succeed())
 					g.Expect(wl.Status.Admission).ShouldNot(gomega.BeNil())
-					g.Expect(meta.IsStatusConditionTrue(wl.Status.Conditions, kueue.WorkloadEvicted)).To(gomega.BeFalse())
+					g.Expect(apimeta.IsStatusConditionTrue(wl.Status.Conditions, kueue.WorkloadEvicted)).To(gomega.BeFalse())
 				}
 			}, behavioral.ConsistentDuration, behavioral.ShortInterval).Should(gomega.Succeed())
 
@@ -2337,7 +2337,7 @@ var _ = ginkgo.Describe("Scheduler", func() {
 				for _, wl := range []*kueue.Workload{wl1, wl2, wl3} {
 					g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(wl), wl)).Should(gomega.Succeed())
 					g.Expect(wl.Status.Admission).ShouldNot(gomega.BeNil())
-					g.Expect(meta.IsStatusConditionTrue(wl.Status.Conditions, kueue.WorkloadEvicted)).To(gomega.BeFalse())
+					g.Expect(apimeta.IsStatusConditionTrue(wl.Status.Conditions, kueue.WorkloadEvicted)).To(gomega.BeFalse())
 				}
 			}, behavioral.ConsistentDuration, behavioral.ShortInterval).Should(gomega.Succeed())
 
@@ -2403,7 +2403,7 @@ var _ = ginkgo.Describe("Scheduler", func() {
 				for _, wl := range []*kueue.Workload{wl1, wl2, wl3} {
 					g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(wl), wl)).Should(gomega.Succeed())
 					g.Expect(wl.Status.Admission).ShouldNot(gomega.BeNil())
-					g.Expect(meta.IsStatusConditionTrue(wl.Status.Conditions, kueue.WorkloadEvicted)).To(gomega.BeFalse())
+					g.Expect(apimeta.IsStatusConditionTrue(wl.Status.Conditions, kueue.WorkloadEvicted)).To(gomega.BeFalse())
 				}
 			}, behavioral.ConsistentDuration, behavioral.ShortInterval).Should(gomega.Succeed())
 
@@ -2503,7 +2503,7 @@ var _ = ginkgo.Describe("Scheduler", func() {
 				for _, wl := range []*kueue.Workload{wl1, wl2, wl3} {
 					g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(wl), wl)).Should(gomega.Succeed())
 					g.Expect(wl.Status.Admission).ShouldNot(gomega.BeNil())
-					g.Expect(meta.IsStatusConditionTrue(wl.Status.Conditions, kueue.WorkloadEvicted)).To(gomega.BeFalse())
+					g.Expect(apimeta.IsStatusConditionTrue(wl.Status.Conditions, kueue.WorkloadEvicted)).To(gomega.BeFalse())
 				}
 			}, behavioral.ConsistentDuration, behavioral.ShortInterval).Should(gomega.Succeed())
 
@@ -2596,7 +2596,7 @@ var _ = ginkgo.Describe("Scheduler", func() {
 			behavioral.ExpectWorkloadsToHaveQuotaReservation(ctx, k8sClient, lenderCq.Name, wlReclaim)
 			gomega.Consistently(func(g gomega.Gomega) {
 				g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(wl2), wl2)).Should(gomega.Succeed())
-				g.Expect(meta.IsStatusConditionTrue(wl2.Status.Conditions, kueue.WorkloadEvicted)).To(gomega.BeFalse())
+				g.Expect(apimeta.IsStatusConditionTrue(wl2.Status.Conditions, kueue.WorkloadEvicted)).To(gomega.BeFalse())
 			}, behavioral.ConsistentDuration, behavioral.ShortInterval).Should(gomega.Succeed())
 		})
 	})
@@ -2919,7 +2919,7 @@ var _ = ginkgo.Describe("Scheduler", func() {
 					gomega.Eventually(func(g gomega.Gomega) {
 						rwl := kueue.Workload{}
 						g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(wl), &rwl)).Should(gomega.Succeed())
-						cond := meta.FindStatusCondition(rwl.Status.Conditions, kueue.WorkloadQuotaReserved)
+						cond := apimeta.FindStatusCondition(rwl.Status.Conditions, kueue.WorkloadQuotaReserved)
 						g.Expect(cond).ShouldNot(gomega.BeNil())
 						g.Expect(cond.Message).Should(gomega.ContainSubstring(tp.wantedStatus))
 					}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
@@ -2981,7 +2981,7 @@ var _ = ginkgo.Describe("Scheduler", func() {
 			gomega.Eventually(func(g gomega.Gomega) {
 				rwl := kueue.Workload{}
 				g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(wl), &rwl)).Should(gomega.Succeed())
-				cond := meta.FindStatusCondition(rwl.Status.Conditions, kueue.WorkloadQuotaReserved)
+				cond := apimeta.FindStatusCondition(rwl.Status.Conditions, kueue.WorkloadQuotaReserved)
 				g.Expect(cond).ShouldNot(gomega.BeNil())
 				g.Expect(cond.Message).Should(gomega.ContainSubstring(wantedStatus))
 			}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
@@ -3176,7 +3176,7 @@ var _ = ginkgo.Describe("Scheduler", func() {
 				createdWl := kueue.Workload{}
 				gomega.Eventually(func(g gomega.Gomega) {
 					g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(wl1), &createdWl)).To(gomega.Succeed())
-					g.Expect(meta.FindStatusCondition(createdWl.Status.Conditions, kueue.WorkloadEvicted)).Should(
+					g.Expect(apimeta.FindStatusCondition(createdWl.Status.Conditions, kueue.WorkloadEvicted)).Should(
 						gomega.BeComparableTo(&metav1.Condition{
 							Type:    kueue.WorkloadEvicted,
 							Status:  metav1.ConditionTrue,
@@ -3216,7 +3216,7 @@ var _ = ginkgo.Describe("Scheduler", func() {
 			createdWl := &kueue.Workload{}
 			gomega.Eventually(func(g gomega.Gomega) {
 				g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(wl), createdWl)).To(gomega.Succeed())
-				g.Expect(meta.FindStatusCondition(createdWl.Status.Conditions, kueue.WorkloadEvicted)).Should(
+				g.Expect(apimeta.FindStatusCondition(createdWl.Status.Conditions, kueue.WorkloadEvicted)).Should(
 					gomega.BeComparableTo(&metav1.Condition{
 						Type:    kueue.WorkloadEvicted,
 						Status:  metav1.ConditionTrue,
@@ -3319,7 +3319,7 @@ var _ = ginkgo.Describe("Scheduler", func() {
 			ginkgo.By("Checking the condition of workload is evicted")
 			gomega.Eventually(func(g gomega.Gomega) {
 				g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(wl1), &createdWl)).To(gomega.Succeed())
-				g.Expect(meta.FindStatusCondition(createdWl.Status.Conditions, kueue.WorkloadEvicted)).Should(gomega.BeComparableTo(
+				g.Expect(apimeta.FindStatusCondition(createdWl.Status.Conditions, kueue.WorkloadEvicted)).Should(gomega.BeComparableTo(
 					&metav1.Condition{
 						Type:    kueue.WorkloadEvicted,
 						Status:  metav1.ConditionTrue,
@@ -4466,7 +4466,7 @@ var _ = ginkgo.Describe("Scheduler", func() {
 			gomega.Eventually(func(g gomega.Gomega) {
 				readCq := &kueue.ClusterQueue{}
 				g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(cycleCq), readCq)).To(gomega.Succeed())
-				cond := meta.FindStatusCondition(readCq.Status.Conditions, kueue.ClusterQueueActive)
+				cond := apimeta.FindStatusCondition(readCq.Status.Conditions, kueue.ClusterQueueActive)
 				g.Expect(cond).NotTo(gomega.BeNil())
 				g.Expect(cond.Status).To(gomega.Equal(metav1.ConditionFalse))
 				g.Expect(cond.Reason).To(gomega.Equal(kueue.ClusterQueueActiveReasonCohortCycleDetected))
@@ -4490,11 +4490,11 @@ var _ = ginkgo.Describe("Scheduler", func() {
 			gomega.Consistently(func(g gomega.Gomega) {
 				g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(admittedWl), admittedWl)).Should(gomega.Succeed())
 				g.Expect(workload.IsAdmitted(admittedWl)).To(gomega.BeTrue(), "admitted workload should not be interrupted by the cycle")
-				g.Expect(meta.IsStatusConditionTrue(admittedWl.Status.Conditions, kueue.WorkloadEvicted)).To(gomega.BeFalse(), "admitted workload should keep running during the cycle")
+				g.Expect(apimeta.IsStatusConditionTrue(admittedWl.Status.Conditions, kueue.WorkloadEvicted)).To(gomega.BeFalse(), "admitted workload should keep running during the cycle")
 				for _, wl := range []*kueue.Workload{wl1, wl2} {
 					g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(wl), wl)).Should(gomega.Succeed())
 					g.Expect(workload.IsAdmitted(wl)).To(gomega.BeFalse(), "workload should not be admitted while CQ is inactive due to cycle")
-					g.Expect(meta.IsStatusConditionTrue(wl.Status.Conditions, kueue.WorkloadEvicted)).To(gomega.BeFalse(), "workload should not be evicted, just unadmitted")
+					g.Expect(apimeta.IsStatusConditionTrue(wl.Status.Conditions, kueue.WorkloadEvicted)).To(gomega.BeFalse(), "workload should not be evicted, just unadmitted")
 				}
 			}, behavioral.ConsistentDuration, behavioral.ShortInterval).Should(gomega.Succeed())
 
@@ -4957,7 +4957,8 @@ var _ = ginkgo.Describe("Scheduler", func() {
 				}
 
 				// Intercept wl1 admission patch
-				if wl.Name == wl1Name && meta.IsStatusConditionTrue(wl.Status.Conditions, kueue.WorkloadQuotaReserved) && !meta.IsStatusConditionTrue(wl.Status.Conditions, kueue.WorkloadEvicted) {
+				if wl.Name == wl1Name && apimeta.IsStatusConditionTrue(wl.Status.Conditions, kueue.WorkloadQuotaReserved) &&
+					!apimeta.IsStatusConditionTrue(wl.Status.Conditions, kueue.WorkloadEvicted) {
 					if admissionPatchCount.Add(1) == 1 {
 						admissionPatchStarted <- struct{}{}
 					}
@@ -4973,7 +4974,8 @@ var _ = ginkgo.Describe("Scheduler", func() {
 				if !ok {
 					return fallThrough, nil
 				}
-				if wl.Name == wl1Name && meta.IsStatusConditionTrue(wl.Status.Conditions, kueue.WorkloadQuotaReserved) && meta.IsStatusConditionTrue(wl.Status.Conditions, kueue.WorkloadEvicted) {
+				if wl.Name == wl1Name && apimeta.IsStatusConditionTrue(wl.Status.Conditions, kueue.WorkloadQuotaReserved) &&
+					apimeta.IsStatusConditionTrue(wl.Status.Conditions, kueue.WorkloadEvicted) {
 					// The first request evicting wl1 will set both the quota reservation and eviction, as this status is assumed in the cache.
 					// We wait here until the admission patch overwrites the eviction and only then continue with the next scheduling cycle.
 					<-continueSchedulingAfterAdmissionPatch
@@ -5004,7 +5006,7 @@ var _ = ginkgo.Describe("Scheduler", func() {
 			ginkgo.By("Waiting for wl1 to be evicted")
 			gomega.Eventually(func(g gomega.Gomega) {
 				g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(wl1), wl1Created)).To(gomega.Succeed())
-				g.Expect(meta.IsStatusConditionTrue(wl1Created.Status.Conditions, kueue.WorkloadEvicted)).To(gomega.BeTrue())
+				g.Expect(apimeta.IsStatusConditionTrue(wl1Created.Status.Conditions, kueue.WorkloadEvicted)).To(gomega.BeTrue())
 			}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
 
 			ginkgo.By("Unblocking wl1 admission patch to overwrite the simulated eviction")
@@ -5014,7 +5016,7 @@ var _ = ginkgo.Describe("Scheduler", func() {
 			ginkgo.By("Waiting for wl1 eviction to be overwritten")
 			gomega.Eventually(func(g gomega.Gomega) {
 				g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(wl1), wl1Created)).To(gomega.Succeed())
-				g.Expect(meta.IsStatusConditionTrue(wl1Created.Status.Conditions, kueue.WorkloadEvicted)).To(gomega.BeFalse())
+				g.Expect(apimeta.IsStatusConditionTrue(wl1Created.Status.Conditions, kueue.WorkloadEvicted)).To(gomega.BeFalse())
 			}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
 
 			ginkgo.By("Unblocking the next scheduling cycle for wl2")

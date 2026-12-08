@@ -22,7 +22,7 @@ import (
 	"github.com/onsi/gomega"
 	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
-	"k8s.io/apimachinery/pkg/api/meta"
+	apimeta "k8s.io/apimachinery/pkg/api/meta"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/envtest"
@@ -89,7 +89,7 @@ var _ = ginkgo.Describe("Setup Controllers", ginkgo.Label("controller:jobframewo
 			Obj()
 
 		ginkgo.By("Check that the JobSet CRDs are not installed", func() {
-			gomega.Expect(k8sClient.Create(ctx, jobSet)).To(gomega.BeComparableTo(&meta.NoKindMatchError{}, cmpopts.EquateErrors()))
+			gomega.Expect(k8sClient.Create(ctx, jobSet)).To(gomega.BeComparableTo(&apimeta.NoKindMatchError{}, cmpopts.EquateErrors()))
 		})
 
 		ginkgo.By("Install the JobSet CRDs", func() {
