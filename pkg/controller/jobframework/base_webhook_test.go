@@ -136,7 +136,6 @@ func TestBaseWebhookDefault(t *testing.T) {
 		"job in managed namespace gets the default workload priority class label": {
 			defaultWpcExist:              true,
 			managedJobsNamespaceSelector: unmanagedNsSelector,
-			featureGates:                 map[featuregate.Feature]bool{features.WorkloadPriorityClassDefaulting: true},
 			job:                          utiljob.MakeJob("job", metav1.NamespaceDefault).Obj(),
 			want: utiljob.MakeJob("job", metav1.NamespaceDefault).
 				WorkloadPriorityClass(constants.DefaultWorkloadPriorityClassName).
@@ -146,7 +145,6 @@ func TestBaseWebhookDefault(t *testing.T) {
 		"job in unmanaged namespace should not get the default workload priority class label": {
 			defaultWpcExist:              true,
 			managedJobsNamespaceSelector: unmanagedNsSelector,
-			featureGates:                 map[featuregate.Feature]bool{features.WorkloadPriorityClassDefaulting: true},
 			job:                          utiljob.MakeJob("job", "unmanaged-ns").Obj(),
 			want:                         utiljob.MakeJob("job", "unmanaged-ns").Obj(),
 			namespaces:                   unmanagedNs,

@@ -563,9 +563,6 @@ func TestValidateClusterQueueUpdate(t *testing.T) {
 				ResourceGroup(*utiltestingapi.MakeFlavorQuotas("alpha").Resource("cpu", "1").Obj()).
 				AdmissionCheckStrategy(*utiltestingapi.MakeAdmissionCheckStrategyRule("ac1", "ghost").Obj()).
 				Obj(),
-			featureGates: map[featuregate.Feature]bool{
-				features.RejectUpdatesToCQWithInvalidOnFlavors: true,
-			},
 			wantErr: field.ErrorList{
 				field.NotSupported(admissionCheckFlavorPath, kueue.ResourceFlavorReference("ghost"), []string{"alpha"}),
 			},
