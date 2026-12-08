@@ -19,12 +19,12 @@ package v1beta1
 import (
 	conversionapi "k8s.io/apimachinery/pkg/conversion"
 
-	"sigs.k8s.io/kueue/apis/kueue/v1beta2"
+	kueue "sigs.k8s.io/kueue/apis/kueue/v1beta2"
 )
 
 //lint:file-ignore ST1003 "generated Convert_* calls below use underscores"
 //revive:disable:var-naming
 
-func Convert_v1beta1_FairSharingStatus_To_v1beta2_FairSharingStatus(in *FairSharingStatus, out *v1beta2.FairSharingStatus, s conversionapi.Scope) error {
+func Convert_v1beta1_FairSharingStatus_To_v1beta2_FairSharingStatus(in *FairSharingStatus, out *kueue.FairSharingStatus, s conversionapi.Scope) error {
 	return autoConvert_v1beta1_FairSharingStatus_To_v1beta2_FairSharingStatus(in, out, s)
 }

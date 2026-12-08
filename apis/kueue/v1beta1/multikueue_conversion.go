@@ -20,23 +20,23 @@ import (
 	conversionapi "k8s.io/apimachinery/pkg/conversion"
 	"sigs.k8s.io/controller-runtime/pkg/conversion"
 
-	"sigs.k8s.io/kueue/apis/kueue/v1beta2"
+	kueue "sigs.k8s.io/kueue/apis/kueue/v1beta2"
 )
 
 //lint:file-ignore ST1003 "generated Convert_* calls below use underscores"
 //revive:disable:var-naming
 
 func (src *MultiKueueCluster) ConvertTo(dstRaw conversion.Hub) error {
-	dst := dstRaw.(*v1beta2.MultiKueueCluster)
+	dst := dstRaw.(*kueue.MultiKueueCluster)
 	return autoConvert_v1beta1_MultiKueueCluster_To_v1beta2_MultiKueueCluster(src, dst, nil)
 }
 
 func (dst *MultiKueueCluster) ConvertFrom(srcRaw conversion.Hub) error {
-	src := srcRaw.(*v1beta2.MultiKueueCluster)
+	src := srcRaw.(*kueue.MultiKueueCluster)
 	return autoConvert_v1beta2_MultiKueueCluster_To_v1beta1_MultiKueueCluster(src, dst, nil)
 }
 
-func Convert_v1beta2_MultiKueueClusterSpec_To_v1beta1_MultiKueueClusterSpec(in *v1beta2.MultiKueueClusterSpec, out *MultiKueueClusterSpec, s conversionapi.Scope) error {
+func Convert_v1beta2_MultiKueueClusterSpec_To_v1beta1_MultiKueueClusterSpec(in *kueue.MultiKueueClusterSpec, out *MultiKueueClusterSpec, s conversionapi.Scope) error {
 	if in.ClusterSource.KubeConfig != nil {
 		out.KubeConfig = KubeConfig{
 			Location:     in.ClusterSource.KubeConfig.Location,
@@ -51,24 +51,24 @@ func Convert_v1beta2_MultiKueueClusterSpec_To_v1beta1_MultiKueueClusterSpec(in *
 	return autoConvert_v1beta2_MultiKueueClusterSpec_To_v1beta1_MultiKueueClusterSpec(in, out, s)
 }
 
-func Convert_v1beta1_MultiKueueClusterSpec_To_v1beta2_MultiKueueClusterSpec(in *MultiKueueClusterSpec, out *v1beta2.MultiKueueClusterSpec, s conversionapi.Scope) error {
+func Convert_v1beta1_MultiKueueClusterSpec_To_v1beta2_MultiKueueClusterSpec(in *MultiKueueClusterSpec, out *kueue.MultiKueueClusterSpec, s conversionapi.Scope) error {
 	if in.KubeConfig.Location != "" {
-		out.ClusterSource = v1beta2.ClusterSource{
-			KubeConfig: &v1beta2.KubeConfig{
+		out.ClusterSource = kueue.ClusterSource{
+			KubeConfig: &kueue.KubeConfig{
 				Location:     in.KubeConfig.Location,
-				LocationType: v1beta2.LocationType(in.KubeConfig.LocationType),
+				LocationType: kueue.LocationType(in.KubeConfig.LocationType),
 			},
 		}
 	}
 	if in.ClusterProfileRef != nil {
-		out.ClusterSource.ClusterProfileRef = &v1beta2.ClusterProfileReference{
+		out.ClusterSource.ClusterProfileRef = &kueue.ClusterProfileReference{
 			Name: in.ClusterProfileRef.Name,
 		}
 	}
 	return autoConvert_v1beta1_MultiKueueClusterSpec_To_v1beta2_MultiKueueClusterSpec(in, out, s)
 }
 
-func Convert_v1beta2_MultiKueueConfigSpec_To_v1beta1_MultiKueueConfigSpec(in *v1beta2.MultiKueueConfigSpec, out *MultiKueueConfigSpec, s conversionapi.Scope) error {
+func Convert_v1beta2_MultiKueueConfigSpec_To_v1beta1_MultiKueueConfigSpec(in *kueue.MultiKueueConfigSpec, out *MultiKueueConfigSpec, s conversionapi.Scope) error {
 	// Copy all fields except the unsupported QuotaManagement.
 	return autoConvert_v1beta2_MultiKueueConfigSpec_To_v1beta1_MultiKueueConfigSpec(in, out, s)
 }

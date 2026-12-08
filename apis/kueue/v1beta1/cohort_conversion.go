@@ -20,22 +20,22 @@ import (
 	conversionapi "k8s.io/apimachinery/pkg/conversion"
 	"sigs.k8s.io/controller-runtime/pkg/conversion"
 
-	"sigs.k8s.io/kueue/apis/kueue/v1beta2"
+	kueue "sigs.k8s.io/kueue/apis/kueue/v1beta2"
 )
 
 //lint:file-ignore ST1003 "generated Convert_* calls below use underscores"
 //revive:disable:var-naming
 
 func (src *Cohort) ConvertTo(dstRaw conversion.Hub) error {
-	dst := dstRaw.(*v1beta2.Cohort)
+	dst := dstRaw.(*kueue.Cohort)
 	return Convert_v1beta1_Cohort_To_v1beta2_Cohort(src, dst, nil)
 }
 
 func (dst *Cohort) ConvertFrom(srcRaw conversion.Hub) error {
-	src := srcRaw.(*v1beta2.Cohort)
+	src := srcRaw.(*kueue.Cohort)
 	return Convert_v1beta2_Cohort_To_v1beta1_Cohort(src, dst, nil)
 }
 
-func Convert_v1beta2_CohortStatus_To_v1beta1_CohortStatus(in *v1beta2.CohortStatus, out *CohortStatus, s conversionapi.Scope) error {
+func Convert_v1beta2_CohortStatus_To_v1beta1_CohortStatus(in *kueue.CohortStatus, out *CohortStatus, s conversionapi.Scope) error {
 	return autoConvert_v1beta2_CohortStatus_To_v1beta1_CohortStatus(in, out, s)
 }

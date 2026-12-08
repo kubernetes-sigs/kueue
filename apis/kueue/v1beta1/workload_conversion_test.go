@@ -22,7 +22,7 @@ import (
 	"github.com/google/go-cmp/cmp"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
-	"sigs.k8s.io/kueue/apis/kueue/v1beta2"
+	kueue "sigs.k8s.io/kueue/apis/kueue/v1beta2"
 )
 
 func TestWorkloadConvertTo(t *testing.T) {
@@ -33,7 +33,7 @@ func TestWorkloadConvertTo(t *testing.T) {
 
 	testCases := map[string]struct {
 		input    *Workload
-		expected *v1beta2.Workload
+		expected *kueue.Workload
 	}{
 		"nil AccumulatedPastExexcutionTimeSeconds": {
 			input: &Workload{
@@ -42,9 +42,9 @@ func TestWorkloadConvertTo(t *testing.T) {
 					AccumulatedPastExexcutionTimeSeconds: nil,
 				},
 			},
-			expected: &v1beta2.Workload{
+			expected: &kueue.Workload{
 				ObjectMeta: defaultObjectMeta,
-				Status: v1beta2.WorkloadStatus{
+				Status: kueue.WorkloadStatus{
 					AccumulatedPastExecutionTimeSeconds: nil,
 				},
 			},
@@ -56,9 +56,9 @@ func TestWorkloadConvertTo(t *testing.T) {
 					AccumulatedPastExexcutionTimeSeconds: new(int32(0)),
 				},
 			},
-			expected: &v1beta2.Workload{
+			expected: &kueue.Workload{
 				ObjectMeta: defaultObjectMeta,
-				Status: v1beta2.WorkloadStatus{
+				Status: kueue.WorkloadStatus{
 					AccumulatedPastExecutionTimeSeconds: new(int32(0)),
 				},
 			},
@@ -70,9 +70,9 @@ func TestWorkloadConvertTo(t *testing.T) {
 					AccumulatedPastExexcutionTimeSeconds: new(int32(3600)),
 				},
 			},
-			expected: &v1beta2.Workload{
+			expected: &kueue.Workload{
 				ObjectMeta: defaultObjectMeta,
-				Status: v1beta2.WorkloadStatus{
+				Status: kueue.WorkloadStatus{
 					AccumulatedPastExecutionTimeSeconds: new(int32(3600)),
 				},
 			},
@@ -91,9 +91,9 @@ func TestWorkloadConvertTo(t *testing.T) {
 					AccumulatedPastExexcutionTimeSeconds: new(int32(7200)),
 				},
 			},
-			expected: &v1beta2.Workload{
+			expected: &kueue.Workload{
 				ObjectMeta: defaultObjectMeta,
-				Status: v1beta2.WorkloadStatus{
+				Status: kueue.WorkloadStatus{
 					Conditions: []metav1.Condition{
 						{
 							Type:   "Admitted",
@@ -114,13 +114,13 @@ func TestWorkloadConvertTo(t *testing.T) {
 					PriorityClassName:   "low",
 				},
 			},
-			expected: &v1beta2.Workload{
+			expected: &kueue.Workload{
 				ObjectMeta: defaultObjectMeta,
-				Spec: v1beta2.WorkloadSpec{
+				Spec: kueue.WorkloadSpec{
 					Priority: new(int32(100)),
-					PriorityClassRef: &v1beta2.PriorityClassRef{
-						Group: v1beta2.PodPriorityClassGroup,
-						Kind:  v1beta2.PodPriorityClassKind,
+					PriorityClassRef: &kueue.PriorityClassRef{
+						Group: kueue.PodPriorityClassGroup,
+						Kind:  kueue.PodPriorityClassKind,
 						Name:  "low",
 					},
 				},
@@ -135,13 +135,13 @@ func TestWorkloadConvertTo(t *testing.T) {
 					PriorityClassName:   "low",
 				},
 			},
-			expected: &v1beta2.Workload{
+			expected: &kueue.Workload{
 				ObjectMeta: defaultObjectMeta,
-				Spec: v1beta2.WorkloadSpec{
+				Spec: kueue.WorkloadSpec{
 					Priority: new(int32(100)),
-					PriorityClassRef: &v1beta2.PriorityClassRef{
-						Group: v1beta2.WorkloadPriorityClassGroup,
-						Kind:  v1beta2.WorkloadPriorityClassKind,
+					PriorityClassRef: &kueue.PriorityClassRef{
+						Group: kueue.WorkloadPriorityClassGroup,
+						Kind:  kueue.WorkloadPriorityClassKind,
 						Name:  "low",
 					},
 				},
@@ -172,29 +172,29 @@ func TestWorkloadConvertTo(t *testing.T) {
 					},
 				},
 			},
-			expected: &v1beta2.Workload{
+			expected: &kueue.Workload{
 				ObjectMeta: defaultObjectMeta,
-				Status: v1beta2.WorkloadStatus{
-					Admission: &v1beta2.Admission{
-						PodSetAssignments: []v1beta2.PodSetAssignment{
+				Status: kueue.WorkloadStatus{
+					Admission: &kueue.Admission{
+						PodSetAssignments: []kueue.PodSetAssignment{
 							{
-								TopologyAssignment: &v1beta2.TopologyAssignment{
+								TopologyAssignment: &kueue.TopologyAssignment{
 									Levels: []string{"a", "b"},
-									Slices: []v1beta2.TopologyAssignmentSlice{
+									Slices: []kueue.TopologyAssignmentSlice{
 										{
 											DomainCount: 2,
-											ValuesPerLevel: []v1beta2.TopologyAssignmentSliceLevelValues{
+											ValuesPerLevel: []kueue.TopologyAssignmentSliceLevelValues{
 												{
 													Universal: new("a1"),
 												},
 												{
-													Individual: &v1beta2.TopologyAssignmentSliceLevelIndividualValues{
+													Individual: &kueue.TopologyAssignmentSliceLevelIndividualValues{
 														Prefix: new("b"),
 														Roots:  []string{"1", "2"},
 													},
 												},
 											},
-											PodCounts: v1beta2.TopologyAssignmentSlicePodCounts{
+											PodCounts: kueue.TopologyAssignmentSlicePodCounts{
 												Individual: []int32{10, 20},
 											},
 										},
@@ -210,7 +210,7 @@ func TestWorkloadConvertTo(t *testing.T) {
 
 	for name, tc := range testCases {
 		t.Run(name, func(t *testing.T) {
-			result := &v1beta2.Workload{}
+			result := &kueue.Workload{}
 			if err := tc.input.ConvertTo(result); err != nil {
 				t.Fatalf("ConvertTo failed: %v", err)
 			}
@@ -228,13 +228,13 @@ func TestWorkloadConvertFrom(t *testing.T) {
 	}
 
 	testCases := map[string]struct {
-		input    *v1beta2.Workload
+		input    *kueue.Workload
 		expected *Workload
 	}{
 		"nil AccumulatedPastExecutionTimeSeconds": {
-			input: &v1beta2.Workload{
+			input: &kueue.Workload{
 				ObjectMeta: defaultObjectMeta,
-				Status: v1beta2.WorkloadStatus{
+				Status: kueue.WorkloadStatus{
 					AccumulatedPastExecutionTimeSeconds: nil,
 				},
 			},
@@ -246,9 +246,9 @@ func TestWorkloadConvertFrom(t *testing.T) {
 			},
 		},
 		"zero AccumulatedPastExecutionTimeSeconds": {
-			input: &v1beta2.Workload{
+			input: &kueue.Workload{
 				ObjectMeta: defaultObjectMeta,
-				Status: v1beta2.WorkloadStatus{
+				Status: kueue.WorkloadStatus{
 					AccumulatedPastExecutionTimeSeconds: new(int32(0)),
 				},
 			},
@@ -260,9 +260,9 @@ func TestWorkloadConvertFrom(t *testing.T) {
 			},
 		},
 		"non-zero AccumulatedPastExecutionTimeSeconds": {
-			input: &v1beta2.Workload{
+			input: &kueue.Workload{
 				ObjectMeta: defaultObjectMeta,
-				Status: v1beta2.WorkloadStatus{
+				Status: kueue.WorkloadStatus{
 					AccumulatedPastExecutionTimeSeconds: new(int32(3600)),
 				},
 			},
@@ -274,9 +274,9 @@ func TestWorkloadConvertFrom(t *testing.T) {
 			},
 		},
 		"with conditions and other fields": {
-			input: &v1beta2.Workload{
+			input: &kueue.Workload{
 				ObjectMeta: defaultObjectMeta,
-				Status: v1beta2.WorkloadStatus{
+				Status: kueue.WorkloadStatus{
 					Conditions: []metav1.Condition{
 						{
 							Type:   "Finished",
@@ -302,13 +302,13 @@ func TestWorkloadConvertFrom(t *testing.T) {
 			},
 		},
 		"with PodPriorityClassRef": {
-			input: &v1beta2.Workload{
+			input: &kueue.Workload{
 				ObjectMeta: defaultObjectMeta,
-				Spec: v1beta2.WorkloadSpec{
+				Spec: kueue.WorkloadSpec{
 					Priority: new(int32(100)),
-					PriorityClassRef: &v1beta2.PriorityClassRef{
-						Group: v1beta2.PodPriorityClassGroup,
-						Kind:  v1beta2.PodPriorityClassKind,
+					PriorityClassRef: &kueue.PriorityClassRef{
+						Group: kueue.PodPriorityClassGroup,
+						Kind:  kueue.PodPriorityClassKind,
 						Name:  "low",
 					},
 				},
@@ -323,13 +323,13 @@ func TestWorkloadConvertFrom(t *testing.T) {
 			},
 		},
 		"with WorkloadPriorityClassRef": {
-			input: &v1beta2.Workload{
+			input: &kueue.Workload{
 				ObjectMeta: defaultObjectMeta,
-				Spec: v1beta2.WorkloadSpec{
+				Spec: kueue.WorkloadSpec{
 					Priority: new(int32(100)),
-					PriorityClassRef: &v1beta2.PriorityClassRef{
-						Group: v1beta2.WorkloadPriorityClassGroup,
-						Kind:  v1beta2.WorkloadPriorityClassKind,
+					PriorityClassRef: &kueue.PriorityClassRef{
+						Group: kueue.WorkloadPriorityClassGroup,
+						Kind:  kueue.WorkloadPriorityClassKind,
 						Name:  "low",
 					},
 				},
@@ -344,29 +344,29 @@ func TestWorkloadConvertFrom(t *testing.T) {
 			},
 		},
 		"with TopologyAssignment": {
-			input: &v1beta2.Workload{
+			input: &kueue.Workload{
 				ObjectMeta: defaultObjectMeta,
-				Status: v1beta2.WorkloadStatus{
-					Admission: &v1beta2.Admission{
-						PodSetAssignments: []v1beta2.PodSetAssignment{
+				Status: kueue.WorkloadStatus{
+					Admission: &kueue.Admission{
+						PodSetAssignments: []kueue.PodSetAssignment{
 							{
-								TopologyAssignment: &v1beta2.TopologyAssignment{
+								TopologyAssignment: &kueue.TopologyAssignment{
 									Levels: []string{"a", "b"},
-									Slices: []v1beta2.TopologyAssignmentSlice{
+									Slices: []kueue.TopologyAssignmentSlice{
 										{
 											DomainCount: 2,
-											ValuesPerLevel: []v1beta2.TopologyAssignmentSliceLevelValues{
+											ValuesPerLevel: []kueue.TopologyAssignmentSliceLevelValues{
 												{
 													Universal: new("a1"),
 												},
 												{
-													Individual: &v1beta2.TopologyAssignmentSliceLevelIndividualValues{
+													Individual: &kueue.TopologyAssignmentSliceLevelIndividualValues{
 														Prefix: new("b"),
 														Roots:  []string{"1", "2"},
 													},
 												},
 											},
-											PodCounts: v1beta2.TopologyAssignmentSlicePodCounts{
+											PodCounts: kueue.TopologyAssignmentSlicePodCounts{
 												Individual: []int32{10, 20},
 											},
 										},
@@ -403,46 +403,46 @@ func TestWorkloadConvertFrom(t *testing.T) {
 			},
 		},
 		"with TopologyAssignment, multiple slices": {
-			input: &v1beta2.Workload{
+			input: &kueue.Workload{
 				ObjectMeta: defaultObjectMeta,
-				Status: v1beta2.WorkloadStatus{
-					Admission: &v1beta2.Admission{
-						PodSetAssignments: []v1beta2.PodSetAssignment{
+				Status: kueue.WorkloadStatus{
+					Admission: &kueue.Admission{
+						PodSetAssignments: []kueue.PodSetAssignment{
 							{
-								TopologyAssignment: &v1beta2.TopologyAssignment{
+								TopologyAssignment: &kueue.TopologyAssignment{
 									Levels: []string{"a", "b"},
-									Slices: []v1beta2.TopologyAssignmentSlice{
+									Slices: []kueue.TopologyAssignmentSlice{
 										{
 											DomainCount: 2,
-											ValuesPerLevel: []v1beta2.TopologyAssignmentSliceLevelValues{
+											ValuesPerLevel: []kueue.TopologyAssignmentSliceLevelValues{
 												{
 													Universal: new("a1"),
 												},
 												{
-													Individual: &v1beta2.TopologyAssignmentSliceLevelIndividualValues{
+													Individual: &kueue.TopologyAssignmentSliceLevelIndividualValues{
 														Prefix: new("b"),
 														Roots:  []string{"1", "2"},
 													},
 												},
 											},
-											PodCounts: v1beta2.TopologyAssignmentSlicePodCounts{
+											PodCounts: kueue.TopologyAssignmentSlicePodCounts{
 												Individual: []int32{10, 20},
 											},
 										},
 										{
 											DomainCount: 2,
-											ValuesPerLevel: []v1beta2.TopologyAssignmentSliceLevelValues{
+											ValuesPerLevel: []kueue.TopologyAssignmentSliceLevelValues{
 												{
 													Universal: new("a2"),
 												},
 												{
-													Individual: &v1beta2.TopologyAssignmentSliceLevelIndividualValues{
+													Individual: &kueue.TopologyAssignmentSliceLevelIndividualValues{
 														Roots:  []string{"first", "second"},
 														Suffix: new("-in-a2"),
 													},
 												},
 											},
-											PodCounts: v1beta2.TopologyAssignmentSlicePodCounts{
+											PodCounts: kueue.TopologyAssignmentSlicePodCounts{
 												Universal: new(int32(50)),
 											},
 										},
@@ -592,7 +592,7 @@ func TestWorkloadConversion_RoundTrip(t *testing.T) {
 	for name, tc := range testCases {
 		t.Run(name, func(t *testing.T) {
 			// Convert v1beta1 -> v1beta2
-			v1beta2Obj := &v1beta2.Workload{}
+			v1beta2Obj := &kueue.Workload{}
 			if err := tc.v1beta1Obj.ConvertTo(v1beta2Obj); err != nil {
 				t.Fatalf("ConvertTo failed: %v", err)
 			}

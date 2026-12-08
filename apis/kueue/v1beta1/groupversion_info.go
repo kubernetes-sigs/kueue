@@ -24,7 +24,7 @@ import (
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 
-	"sigs.k8s.io/kueue/apis/kueue/v1beta2"
+	kueue "sigs.k8s.io/kueue/apis/kueue/v1beta2"
 )
 
 var (
@@ -69,5 +69,5 @@ var convScheme = runtime.NewScheme()
 func init() {
 	// register generated conversions into our local scheme
 	_ = AddToScheme(convScheme)
-	_ = v1beta2.AddToScheme(convScheme)
+	_ = kueue.AddToScheme(convScheme)
 }

@@ -20,7 +20,7 @@ import (
 	conversionapi "k8s.io/apimachinery/pkg/conversion"
 	"sigs.k8s.io/controller-runtime/pkg/conversion"
 
-	"sigs.k8s.io/kueue/apis/kueue/v1beta2"
+	kueue "sigs.k8s.io/kueue/apis/kueue/v1beta2"
 	"sigs.k8s.io/kueue/pkg/util/tas"
 )
 
@@ -28,42 +28,42 @@ import (
 //revive:disable:var-naming
 
 func (src *Workload) ConvertTo(dstRaw conversion.Hub) error {
-	dst := dstRaw.(*v1beta2.Workload)
+	dst := dstRaw.(*kueue.Workload)
 	return Convert_v1beta1_Workload_To_v1beta2_Workload(src, dst, nil)
 }
 
 func (dst *Workload) ConvertFrom(srcRaw conversion.Hub) error {
-	src := srcRaw.(*v1beta2.Workload)
+	src := srcRaw.(*kueue.Workload)
 	return Convert_v1beta2_Workload_To_v1beta1_Workload(src, dst, nil)
 }
 
-func Convert_v1beta2_WorkloadStatus_To_v1beta1_WorkloadStatus(in *v1beta2.WorkloadStatus, out *WorkloadStatus, s conversionapi.Scope) error {
+func Convert_v1beta2_WorkloadStatus_To_v1beta1_WorkloadStatus(in *kueue.WorkloadStatus, out *WorkloadStatus, s conversionapi.Scope) error {
 	out.AccumulatedPastExexcutionTimeSeconds = in.AccumulatedPastExecutionTimeSeconds
 	return autoConvert_v1beta2_WorkloadStatus_To_v1beta1_WorkloadStatus(in, out, s)
 }
 
-func Convert_v1beta1_WorkloadStatus_To_v1beta2_WorkloadStatus(in *WorkloadStatus, out *v1beta2.WorkloadStatus, s conversionapi.Scope) error {
+func Convert_v1beta1_WorkloadStatus_To_v1beta2_WorkloadStatus(in *WorkloadStatus, out *kueue.WorkloadStatus, s conversionapi.Scope) error {
 	out.AccumulatedPastExecutionTimeSeconds = in.AccumulatedPastExexcutionTimeSeconds
 	return autoConvert_v1beta1_WorkloadStatus_To_v1beta2_WorkloadStatus(in, out, s)
 }
 
-func Convert_v1beta1_WorkloadSpec_To_v1beta2_WorkloadSpec(in *WorkloadSpec, out *v1beta2.WorkloadSpec, s conversionapi.Scope) error {
+func Convert_v1beta1_WorkloadSpec_To_v1beta2_WorkloadSpec(in *WorkloadSpec, out *kueue.WorkloadSpec, s conversionapi.Scope) error {
 	switch in.PriorityClassSource {
 	case WorkloadPriorityClassSource:
-		out.PriorityClassRef = v1beta2.NewWorkloadPriorityClassRef(in.PriorityClassName)
+		out.PriorityClassRef = kueue.NewWorkloadPriorityClassRef(in.PriorityClassName)
 	case PodPriorityClassSource:
-		out.PriorityClassRef = v1beta2.NewPodPriorityClassRef(in.PriorityClassName)
+		out.PriorityClassRef = kueue.NewPodPriorityClassRef(in.PriorityClassName)
 	}
 	return autoConvert_v1beta1_WorkloadSpec_To_v1beta2_WorkloadSpec(in, out, s)
 }
 
-func Convert_v1beta2_WorkloadSpec_To_v1beta1_WorkloadSpec(in *v1beta2.WorkloadSpec, out *WorkloadSpec, s conversionapi.Scope) error {
+func Convert_v1beta2_WorkloadSpec_To_v1beta1_WorkloadSpec(in *kueue.WorkloadSpec, out *WorkloadSpec, s conversionapi.Scope) error {
 	if in.PriorityClassRef != nil {
 		switch {
-		case in.PriorityClassRef.Group == v1beta2.WorkloadPriorityClassGroup && in.PriorityClassRef.Kind == v1beta2.WorkloadPriorityClassKind:
+		case in.PriorityClassRef.Group == kueue.WorkloadPriorityClassGroup && in.PriorityClassRef.Kind == kueue.WorkloadPriorityClassKind:
 			out.PriorityClassSource = WorkloadPriorityClassSource
 			out.PriorityClassName = in.PriorityClassRef.Name
-		case in.PriorityClassRef.Group == v1beta2.PodPriorityClassGroup && in.PriorityClassRef.Kind == v1beta2.PodPriorityClassKind:
+		case in.PriorityClassRef.Group == kueue.PodPriorityClassGroup && in.PriorityClassRef.Kind == kueue.PodPriorityClassKind:
 			out.PriorityClassSource = PodPriorityClassSource
 			out.PriorityClassName = in.PriorityClassRef.Name
 		}
@@ -71,13 +71,13 @@ func Convert_v1beta2_WorkloadSpec_To_v1beta1_WorkloadSpec(in *v1beta2.WorkloadSp
 	return autoConvert_v1beta2_WorkloadSpec_To_v1beta1_WorkloadSpec(in, out, s)
 }
 
-func Convert_v1beta2_PodSetTopologyRequest_To_v1beta1_PodSetTopologyRequest(in *v1beta2.PodSetTopologyRequest, out *PodSetTopologyRequest, s conversionapi.Scope) error {
+func Convert_v1beta2_PodSetTopologyRequest_To_v1beta1_PodSetTopologyRequest(in *kueue.PodSetTopologyRequest, out *PodSetTopologyRequest, s conversionapi.Scope) error {
 	// PodsetSliceRequiredTopologyConstraints is intentionally dropped during
 	// conversion to v1beta1 as it has no equivalent field.
 	return autoConvert_v1beta2_PodSetTopologyRequest_To_v1beta1_PodSetTopologyRequest(in, out, s)
 }
 
-func Convert_v1beta1_TopologyAssignment_To_v1beta2_TopologyAssignment(in *TopologyAssignment, out *v1beta2.TopologyAssignment, s conversionapi.Scope) error {
+func Convert_v1beta1_TopologyAssignment_To_v1beta2_TopologyAssignment(in *TopologyAssignment, out *kueue.TopologyAssignment, s conversionapi.Scope) error {
 	ta := &tas.TopologyAssignment{
 		Levels:  in.Levels,
 		Domains: make([]tas.TopologyDomainAssignment, 0, len(in.Domains)),
@@ -94,7 +94,7 @@ func Convert_v1beta1_TopologyAssignment_To_v1beta2_TopologyAssignment(in *Topolo
 	return nil
 }
 
-func Convert_v1beta2_TopologyAssignment_To_v1beta1_TopologyAssignment(in *v1beta2.TopologyAssignment, out *TopologyAssignment, s conversionapi.Scope) error {
+func Convert_v1beta2_TopologyAssignment_To_v1beta1_TopologyAssignment(in *kueue.TopologyAssignment, out *TopologyAssignment, s conversionapi.Scope) error {
 	out.Levels = in.Levels
 	out.Domains = make([]TopologyDomainAssignment, 0, tas.TotalDomainCount(in))
 	for req := range tas.InternalSeqFrom(in) {
