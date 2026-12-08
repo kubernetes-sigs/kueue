@@ -90,6 +90,7 @@ spec:
                           All specified criteria within a candidate selector are combined using logical AND (a candidate workload must satisfy all set fields).
                         properties:
                           clusterQueueSelector:
+                            default: {}
                             description: |-
                               clusterQueueSelector defines label selector constraints on candidate ClusterQueues.
                               Matches all ClusterQueues if not set.

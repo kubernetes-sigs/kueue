@@ -275,6 +275,7 @@ type PreemptionConfigPreemptionCandidateSelector struct {
 	// clusterQueueSelector defines label selector constraints on candidate ClusterQueues.
 	// Matches all ClusterQueues if not set.
 	//
+	// +kubebuilder:default={}
 	// +optional
 	ClusterQueueSelector metav1.LabelSelector `json:"clusterQueueSelector,omitempty"`
 
