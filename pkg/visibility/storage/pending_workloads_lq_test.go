@@ -23,7 +23,7 @@ import (
 
 	"github.com/google/go-cmp/cmp"
 	"github.com/google/go-cmp/cmp/cmpopts"
-	"k8s.io/apimachinery/pkg/api/errors"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apiserver/pkg/endpoints/request"
@@ -460,9 +460,9 @@ func TestPendingWorkloadsInLQ(t *testing.T) {
 				queryParams: defaultQueryParams,
 			},
 			wantResp: &resp{
-				wantErr: errors.NewNotFound(visibility.Resource("localqueue"), "invalid-name"),
+				wantErr: apierrors.NewNotFound(visibility.Resource("localqueue"), "invalid-name"),
 			},
-			wantErrMatch: errors.IsNotFound,
+			wantErrMatch: apierrors.IsNotFound,
 		},
 	}
 	for name, tc := range cases {

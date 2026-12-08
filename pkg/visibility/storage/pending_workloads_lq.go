@@ -21,7 +21,7 @@ import (
 	"fmt"
 
 	"github.com/go-logr/logr"
-	"k8s.io/apimachinery/pkg/api/errors"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/runtime"
 	genericapirequest "k8s.io/apiserver/pkg/endpoints/request"
 	"k8s.io/apiserver/pkg/registry/rest"
@@ -73,7 +73,7 @@ func (m *pendingWorkloadsInLqREST) Get(ctx context.Context, name string, opts ru
 	lqName := kueue.LocalQueueName(name)
 	cqName, ok := m.queueMgr.ClusterQueueFromLocalQueue(utilqueue.NewLocalQueueReference(namespace, lqName))
 	if !ok {
-		return nil, errors.NewNotFound(visibility.Resource("localqueue"), name)
+		return nil, apierrors.NewNotFound(visibility.Resource("localqueue"), name)
 	}
 
 	pendingWorkloadsInfo := m.queueMgr.PendingWorkloadsInfo(cqName)

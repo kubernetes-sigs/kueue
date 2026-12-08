@@ -19,7 +19,7 @@ package handlers
 import (
 	"k8s.io/apimachinery/pkg/api/resource"
 
-	kueueapi "sigs.k8s.io/kueue/apis/kueue/v1beta2"
+	kueue "sigs.k8s.io/kueue/apis/kueue/v1beta2"
 )
 
 // quantityToFloat64 converts a resource.Quantity to a float64 in base units
@@ -30,7 +30,7 @@ func quantityToFloat64(q resource.Quantity) float64 {
 
 // convertResourceGroups converts Kueue ResourceGroups to frontend-friendly maps
 // with numeric values for all resource quantities.
-func convertResourceGroups(rgs []kueueapi.ResourceGroup) []map[string]any {
+func convertResourceGroups(rgs []kueue.ResourceGroup) []map[string]any {
 	result := make([]map[string]any, 0, len(rgs))
 	for _, rg := range rgs {
 		flavors := make([]map[string]any, 0, len(rg.Flavors))
@@ -68,7 +68,7 @@ func convertResourceGroups(rgs []kueueapi.ResourceGroup) []map[string]any {
 
 // convertLocalQueueFlavorsUsage converts LocalQueueFlavorUsage slices to
 // frontend-friendly maps with numeric values.
-func convertLocalQueueFlavorsUsage(fus []kueueapi.LocalQueueFlavorUsage) []map[string]any {
+func convertLocalQueueFlavorsUsage(fus []kueue.LocalQueueFlavorUsage) []map[string]any {
 	result := make([]map[string]any, 0, len(fus))
 	for _, fu := range fus {
 		resources := make([]map[string]any, 0, len(fu.Resources))
@@ -88,7 +88,7 @@ func convertLocalQueueFlavorsUsage(fus []kueueapi.LocalQueueFlavorUsage) []map[s
 
 // convertFlavorsUsage converts Kueue FlavorUsage slices to frontend-friendly maps
 // with numeric values for total and borrowed quantities.
-func convertFlavorsUsage(fus []kueueapi.FlavorUsage) []map[string]any {
+func convertFlavorsUsage(fus []kueue.FlavorUsage) []map[string]any {
 	result := make([]map[string]any, 0, len(fus))
 	for _, fu := range fus {
 		resources := make([]map[string]any, 0, len(fu.Resources))

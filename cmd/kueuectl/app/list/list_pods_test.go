@@ -34,7 +34,7 @@ import (
 	rayutils "github.com/ray-project/kuberay/ray-operator/controllers/ray/utils"
 	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
-	"k8s.io/apimachinery/pkg/api/meta"
+	apimeta "k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
@@ -950,10 +950,10 @@ valid-pod-1   1/1     Running   0          <unknown>
 		t.Run(name, func(t *testing.T) {
 			streams, _, out, outErr := genericiooptions.NewTestIOStreams()
 
-			mapper := func() *meta.DefaultRESTMapper {
-				m := meta.NewDefaultRESTMapper([]schema.GroupVersion{})
+			mapper := func() *apimeta.DefaultRESTMapper {
+				m := apimeta.NewDefaultRESTMapper([]schema.GroupVersion{})
 				for _, gvk := range tc.mapperGVKs {
-					m.Add(gvk, meta.RESTScopeNamespace)
+					m.Add(gvk, apimeta.RESTScopeNamespace)
 				}
 				return m
 			}()

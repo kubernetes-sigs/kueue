@@ -22,14 +22,14 @@ import (
 
 	"github.com/gin-gonic/gin"
 	corev1 "k8s.io/api/core/v1"
-	"k8s.io/apimachinery/pkg/api/meta"
+	apimeta "k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
 	"kueueviz/middleware"
 	ctrlclient "sigs.k8s.io/controller-runtime/pkg/client"
 
-	kueueapi "sigs.k8s.io/kueue/apis/kueue/v1beta2"
+	kueue "sigs.k8s.io/kueue/apis/kueue/v1beta2"
 	controllerconstants "sigs.k8s.io/kueue/pkg/controller/constants"
 	podconstants "sigs.k8s.io/kueue/pkg/controller/jobs/pod/constants"
 )
@@ -129,7 +129,7 @@ func (h *Handlers) fetchDashboardData(ctx context.Context, namespace string, ide
 }
 
 func (h *Handlers) fetchWorkloadsDashboardData(ctx context.Context, namespace string, identity middleware.Identity) (any, bool, error) {
-	wql := &kueueapi.WorkloadList{}
+	wql := &kueue.WorkloadList{}
 	err := h.client.List(ctx, wql, ctrlclient.InNamespace(namespace))
 
 	if err != nil {
@@ -149,7 +149,7 @@ func (h *Handlers) fetchWorkloadsDashboardData(ctx context.Context, namespace st
 		workloadUID := workload.UID
 		workloadPods := podIndex.podsFor(&workload)
 
-		cond := meta.FindStatusCondition(workload.Status.Conditions, kueueapi.WorkloadPreempted)
+		cond := apimeta.FindStatusCondition(workload.Status.Conditions, kueue.WorkloadPreempted)
 
 		preemption := map[string]any{"preempted": false, "reason": ""}
 		if cond != nil && cond.Status == metav1.ConditionTrue {
@@ -188,7 +188,7 @@ type namespacePods struct {
 
 // buildWorkloadPodsIndex lists pods once per workload namespace and indexes them
 // for lookup by each workload's job UID or name, but respects RBAC.
-func (h *Handlers) buildWorkloadPodsIndex(ctx context.Context, identity middleware.Identity, workloads []kueueapi.Workload) (workloadPodsIndex, bool, error) {
+func (h *Handlers) buildWorkloadPodsIndex(ctx context.Context, identity middleware.Identity, workloads []kueue.Workload) (workloadPodsIndex, bool, error) {
 	workloadNamespaces := make(map[string]struct{})
 	for i := range workloads {
 		workloadNamespaces[workloads[i].Namespace] = struct{}{}
@@ -243,7 +243,7 @@ func (h *Handlers) buildWorkloadPodsIndex(ctx context.Context, identity middlewa
 // match the workload's job UID. Pod group Pods, including those of StatefulSets
 // and LeaderWorkerSets, have no controller UID, so they are matched by the
 // workload name.
-func (i workloadPodsIndex) podsFor(wl *kueueapi.Workload) []map[string]any {
+func (i workloadPodsIndex) podsFor(wl *kueue.Workload) []map[string]any {
 	pods := i.podsByNamespace[wl.Namespace]
 	if jobPods := pods.byControllerUID[wl.Labels[controllerconstants.JobUIDLabel]]; len(jobPods) != 0 {
 		return jobPods
