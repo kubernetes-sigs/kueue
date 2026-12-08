@@ -233,7 +233,7 @@ func (c *Controller) activeOrLastPRForChecks(
 			if slices.ContainsFunc(req.OwnerReferences, func(owner metav1.OwnerReference) bool {
 				return owner.UID == wl.UID
 			}) && matchesWorkloadAndCheck(req, wl.Name, checkName) {
-				if reqNeeded && provReqSyncedWithConfig(req, prc) {
+				if reqNeeded && provReqSyncedWithConfig(wl, req, prc) {
 					currPr, exists := activeOrLastPRForChecks[checkName]
 					if !exists || getAttempt(log, currPr, wl.Name, checkName) < getAttempt(log, req, wl.Name, checkName) {
 						activeOrLastPRForChecks[checkName] = req
@@ -435,11 +435,10 @@ func (c *Controller) createProvisioningRequest(
 		},
 		Spec: autoscaling.ProvisioningRequestSpec{
 			ProvisioningClassName: prc.Spec.ProvisioningClassName,
-			Parameters:            parametersKueueToProvisioning(prc.Spec.Parameters),
+			Parameters:            provReqParameters(wl, prc),
 			PodSets:               make([]autoscaling.PodSet, 0, len(podSets)),
 		},
 	}
-	passProvReqParams(wl, req)
 
 	for _, ps := range podSets {
 		req.Spec.PodSets = append(req.Spec.PodSets, autoscaling.PodSet{
