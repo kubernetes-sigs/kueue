@@ -1352,7 +1352,8 @@ Global `fairSharing` in Kueue's `Configuration` still controls cohort admission 
   When off, backfilling only keeps the victim set minimal.
 - `FairSharingPreemptWithinNominal`: Ignored.
   Known v0.22 gap: built-in Fair Sharing lets a preemptor within its nominal quota reclaim borrowed resources without the share check, which `PreemptionConfig` cannot express yet.
-  A standalone `PreemptionConfig` ClusterQueue can reclaim without a share check through a `quota: Borrowing` selector with no `fairSharing`, but it cannot limit that selector to preemptors that stay within nominal quota (if `spec.preemption` is also enabled and `FairSharingPreemptWithinNominal` is on, built-in Fair Sharing still covers this).
+  A standalone `PreemptionConfig` ClusterQueue can reclaim without a share check through a `quota: Borrowing` selector with no `fairSharing`, but it cannot limit that selector to preemptors that stay within nominal quota.
+  Built-in Fair Sharing still covers this for a ClusterQueue whose `reclaimWithinCohort` is not `Never`, when `FairSharingPreemptWithinNominal` is on and only for the candidates that policy allows.
   Non-borrowing reclaim is in [Future Work](FUTURE_WORK.md#isolated-preemption-passes-specpasses-and-non-borrowing-reclaim).
 - `FairSharingPreemptWithinClusterQueueFallback`: Applies.
   When on and verification fails, the search is retried once over candidates in the preemptor's own ClusterQueue only, built-in and `PreemptionConfig` alike.
