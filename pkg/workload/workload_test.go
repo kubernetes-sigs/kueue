@@ -21,6 +21,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"strings"
 	"testing"
 	"time"
 
@@ -33,7 +34,6 @@ import (
 	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
-	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/sets"
 	"k8s.io/component-base/featuregate"
 	testingclock "k8s.io/utils/clock/testing"
@@ -1330,7 +1330,6 @@ func TestNewInfo(t *testing.T) {
 				PodSets(*utiltestingapi.MakePodSet("a", 1).
 					Request("example.com/gpu", "1").Obj()).
 				Obj(),
-			featureGates: map[featuregate.Feature]bool{features.KueueDRAIntegration: true},
 			infoOptions: []InfoOption{
 				WithResourceTransformations([]config.ResourceTransformation{{
 					Input:    "example.com/gpu",
@@ -1365,7 +1364,6 @@ func TestNewInfo(t *testing.T) {
 					Request("vendor.example/gpu", "2").
 					Request("quota.example/credit", "1").Obj()).
 				Obj(),
-			featureGates: map[featuregate.Feature]bool{features.KueueDRAIntegration: true},
 			infoOptions: []InfoOption{
 				WithExcludedResourcePrefixes([]string{"vendor.example/"}),
 				WithResourceTransformations([]config.ResourceTransformation{{
@@ -1429,7 +1427,6 @@ func TestNewInfo(t *testing.T) {
 					PodOverHead(corev1.ResourceList{"example.com/gpu": resource.MustParse("1")}).
 					Obj()).
 				Obj(),
-			featureGates: map[featuregate.Feature]bool{features.KueueDRAIntegration: true},
 			infoOptions: []InfoOption{WithPreprocessedDRAResources(
 				map[kueue.PodSetReference]corev1.ResourceList{"a": {"gpu": resource.MustParse("1")}},
 				map[kueue.PodSetReference]sets.Set[corev1.ResourceName]{"a": sets.New[corev1.ResourceName]("example.com/gpu")},
@@ -1460,7 +1457,6 @@ func TestNewInfo(t *testing.T) {
 						WithResourceReq("example.com/gpu", "-3").Obj()).
 					Obj()).
 				Obj(),
-			featureGates: map[featuregate.Feature]bool{features.KueueDRAIntegration: true},
 			infoOptions: []InfoOption{WithPreprocessedDRAResources(
 				map[kueue.PodSetReference]corev1.ResourceList{"a": {"gpu": resource.MustParse("8")}},
 				map[kueue.PodSetReference]sets.Set[corev1.ResourceName]{"a": sets.New[corev1.ResourceName]("example.com/gpu")},
@@ -1487,7 +1483,6 @@ func TestNewInfo(t *testing.T) {
 					PodOverHead(corev1.ResourceList{"example.com/gpu": resource.MustParse("1")}).
 					Obj()).
 				Obj(),
-			featureGates: map[featuregate.Feature]bool{features.KueueDRAIntegration: true},
 			infoOptions: []InfoOption{WithPreprocessedDRAResources(
 				map[kueue.PodSetReference]corev1.ResourceList{"a": {"gpu": resource.MustParse("8")}},
 				map[kueue.PodSetReference]sets.Set[corev1.ResourceName]{"a": sets.New[corev1.ResourceName]("example.com/gpu")},
@@ -1516,7 +1511,6 @@ func TestNewInfo(t *testing.T) {
 					PodOverHead(corev1.ResourceList{"example.com/gpu": resource.MustParse("1")}).
 					Obj()).
 				Obj(),
-			featureGates: map[featuregate.Feature]bool{features.KueueDRAIntegration: true},
 			infoOptions: []InfoOption{WithPreprocessedDRAResources(
 				map[kueue.PodSetReference]corev1.ResourceList{"a": {"example.com/gpu": resource.MustParse("1")}},
 				map[kueue.PodSetReference]sets.Set[corev1.ResourceName]{"a": sets.New[corev1.ResourceName]("example.com/gpu")},
@@ -1542,7 +1536,6 @@ func TestNewInfo(t *testing.T) {
 					Request("example.com/credit", "1").
 					Request("example.com/gpu", "1").Obj()).
 				Obj(),
-			featureGates: map[featuregate.Feature]bool{features.KueueDRAIntegration: true},
 			infoOptions: []InfoOption{
 				WithResourceTransformations([]config.ResourceTransformation{{
 					Input:    "example.com/credit",
@@ -3154,8 +3147,6 @@ func TestNeedsSecondPass(t *testing.T) {
 }
 
 func TestWithPreprocessedDRAResources(t *testing.T) {
-	features.SetFeatureGateDuringTest(t, features.KueueDRAIntegration, true)
-
 	cases := map[string]struct {
 		workload     kueue.Workload
 		draResources map[kueue.PodSetReference]corev1.ResourceList
@@ -3295,8 +3286,6 @@ func TestWithPreprocessedDRAResources(t *testing.T) {
 }
 
 func TestWithPreprocessedDRAResourcesReplacesExtendedResources(t *testing.T) {
-	features.SetFeatureGateDuringTest(t, features.KueueDRAIntegration, true)
-
 	cases := map[string]struct {
 		workload                  kueue.Workload
 		draResources              map[kueue.PodSetReference]corev1.ResourceList
@@ -3385,6 +3374,51 @@ func TestWithPreprocessedDRAResourcesReplacesExtendedResources(t *testing.T) {
 	}
 }
 
+func TestSetDeactivationTarget(t *testing.T) {
+	// metav1.Condition.Message is limited to 32768 bytes by the Workload CRD,
+	// so a longer message makes the API server reject the status patch.
+	const maxConditionMsgSize = 32 * 1024
+	const generation int64 = 3
+	// The workload controller builds this message from every rejected
+	// AdmissionCheck, and each check message alone may be 32768 bytes.
+	rejectedCheckMessage := `AdmissionCheck in Rejected state: "check" (` + strings.Repeat("a", maxConditionMsgSize) + `)`
+
+	cases := map[string]struct {
+		message     string
+		wantMessage string
+	}{
+		"short message is unchanged": {
+			message:     "exceeding the maximum number of re-queuing retries",
+			wantMessage: "exceeding the maximum number of re-queuing retries",
+		},
+		"message built from a long rejected admission check is truncated": {
+			message:     rejectedCheckMessage,
+			wantMessage: rejectedCheckMessage[:maxConditionMsgSize-len(" ...")] + " ...",
+		},
+	}
+
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			wl := utiltestingapi.MakeWorkload("wl", "ns").Generation(generation).Obj()
+
+			if !SetDeactivationTarget(wl, kueue.WorkloadEvictedByAdmissionCheck, tc.message) {
+				t.Fatal("SetDeactivationTarget reported no change")
+			}
+
+			want := []metav1.Condition{{
+				Type:               kueue.WorkloadDeactivationTarget,
+				Status:             metav1.ConditionTrue,
+				Reason:             kueue.WorkloadEvictedByAdmissionCheck,
+				Message:            tc.wantMessage,
+				ObservedGeneration: generation,
+			}}
+			if diff := cmp.Diff(want, wl.Status.Conditions, cmpopts.IgnoreFields(metav1.Condition{}, "LastTransitionTime")); diff != "" {
+				t.Errorf("Unexpected conditions (-want,+got):\n%s", diff)
+			}
+		})
+	}
+}
+
 func TestSetQuotaReservation(t *testing.T) {
 	// test clock and time "constants" uses in conditions.
 	testClock := testingclock.NewFakeClock(time.Now())
@@ -3396,10 +3430,7 @@ func TestSetQuotaReservation(t *testing.T) {
 	quotaReservedReason := "QuotaReserved"
 	quotaReservedMessage := fmt.Sprintf("Quota reserved in ClusterQueue %s", admission.ClusterQueue)
 
-	// newWorkload wrapper to reduce boilerplate in test cases.
-	newWorkload := func() *utiltestingapi.WorkloadWrapper {
-		return utiltestingapi.MakeWorkload("test", "default").Generation(1)
-	}
+	baseWorkload := utiltestingapi.MakeWorkload("test", "default").Generation(1)
 
 	// newCondition helper.
 	newCondition := func(condition string, status metav1.ConditionStatus, reason, message string, ltt time.Time) metav1.Condition {
@@ -3424,17 +3455,17 @@ func TestSetQuotaReservation(t *testing.T) {
 	}{
 		"WorkloadWithoutConditions": {
 			args: args{
-				workload:  newWorkload().Obj(),
+				workload:  baseWorkload.Clone().Obj(),
 				admission: admission,
 			},
-			want: newWorkload().
+			want: baseWorkload.Clone().
 				Admission(admission).
 				Condition(newCondition(kueue.WorkloadQuotaReserved, metav1.ConditionTrue, quotaReservedReason, quotaReservedMessage, now)).
 				Obj(),
 		},
 		"WorkloadWithActiveConditions": {
 			args: args{
-				workload: newWorkload().
+				workload: baseWorkload.Clone().
 					Conditions(
 						newCondition(kueue.WorkloadEvicted, metav1.ConditionTrue, "TestEvictedReason", "test evicted message", fiveMinutesAgo),
 						newCondition(kueue.WorkloadPreempted, metav1.ConditionTrue, "TestPreemptedReason", "test preempted message", fiveMinutesAgo),
@@ -3442,7 +3473,7 @@ func TestSetQuotaReservation(t *testing.T) {
 					).Obj(),
 				admission: admission,
 			},
-			want: newWorkload().
+			want: baseWorkload.Clone().
 				Admission(admission).
 				Conditions(
 					newCondition(kueue.WorkloadEvicted, metav1.ConditionFalse, quotaReservedReason, "Previously: test evicted message", now),
@@ -3453,7 +3484,7 @@ func TestSetQuotaReservation(t *testing.T) {
 		},
 		"WorkloadWithInactiveConditions": {
 			args: args{
-				workload: newWorkload().
+				workload: baseWorkload.Clone().
 					Conditions(
 						newCondition(kueue.WorkloadEvicted, metav1.ConditionFalse, quotaReservedReason, "Previously: test evicted message", fiveMinutesAgo),
 						newCondition(kueue.WorkloadPreempted, metav1.ConditionFalse, quotaReservedReason, "Previously: test preempted message", fiveMinutesAgo),
@@ -3461,7 +3492,7 @@ func TestSetQuotaReservation(t *testing.T) {
 					).Obj(),
 				admission: admission,
 			},
-			want: newWorkload().
+			want: baseWorkload.Clone().
 				Admission(admission).
 				Conditions(
 					newCondition(kueue.WorkloadEvicted, metav1.ConditionFalse, quotaReservedReason, "Previously: test evicted message", fiveMinutesAgo),
@@ -3778,253 +3809,15 @@ func TestWorkloadPriorityClassChanged(t *testing.T) {
 	}
 }
 
-func TestEvictionPendingLatency(t *testing.T) {
-	evictTime := time.Date(2024, 3, 15, 12, 0, 0, 0, time.UTC)
-	metricNow := evictTime.Add(30 * time.Second)
-
-	evictedByPreemption := metav1.Condition{
-		Type:               kueue.WorkloadEvicted,
-		Status:             metav1.ConditionTrue,
-		Reason:             kueue.WorkloadEvictedByPreemption,
-		LastTransitionTime: metav1.NewTime(evictTime),
-	}
-	otherEvicted := metav1.Condition{
-		Type:               kueue.WorkloadEvicted,
-		Status:             metav1.ConditionTrue,
-		Reason:             kueue.WorkloadEvictedByPodsReadyTimeout,
-		LastTransitionTime: metav1.NewTime(evictTime),
-	}
-	evictedByAdmissionCheck := metav1.Condition{
-		Type:               kueue.WorkloadEvicted,
-		Status:             metav1.ConditionTrue,
-		Reason:             kueue.WorkloadEvictedByAdmissionCheck,
-		LastTransitionTime: metav1.NewTime(evictTime),
-	}
-	admittedTrue := metav1.Condition{
-		Type:               kueue.WorkloadAdmitted,
-		Status:             metav1.ConditionTrue,
-		LastTransitionTime: metav1.NewTime(evictTime),
-	}
-	quotaReservedTrue := metav1.Condition{
-		Type:               kueue.WorkloadQuotaReserved,
-		Status:             metav1.ConditionTrue,
-		LastTransitionTime: metav1.NewTime(evictTime),
-	}
-
-	cases := []struct {
-		name        string
-		oldWl       *kueue.Workload
-		newWl       *kueue.Workload
-		now         time.Time
-		wantOK      bool
-		wantCQ      kueue.ClusterQueueReference
-		wantReason  string
-		wantLatency time.Duration
-	}{
-		{
-			name:   "nil old workload",
-			oldWl:  nil,
-			newWl:  &kueue.Workload{Status: kueue.WorkloadStatus{Conditions: []metav1.Condition{evictedByPreemption}}},
-			now:    metricNow,
-			wantOK: false,
-		},
-		{
-			name: "admitted to pending due to preemption eviction (cq from old admission)",
-			oldWl: &kueue.Workload{
-				Status: kueue.WorkloadStatus{
-					Admission:  &kueue.Admission{ClusterQueue: "cq-a"},
-					Conditions: []metav1.Condition{admittedTrue},
-				},
-			},
-			newWl: &kueue.Workload{
-				Status: kueue.WorkloadStatus{
-					Conditions: []metav1.Condition{evictedByPreemption},
-				},
-			},
-			now:         metricNow,
-			wantOK:      true,
-			wantCQ:      "cq-a",
-			wantReason:  kueue.WorkloadEvictedByPreemption,
-			wantLatency: 30 * time.Second,
-		},
-		{
-			name: "quota reserved to pending due to preemption eviction",
-			oldWl: &kueue.Workload{
-				Status: kueue.WorkloadStatus{
-					Admission:  &kueue.Admission{ClusterQueue: "cq-b"},
-					Conditions: []metav1.Condition{quotaReservedTrue},
-				},
-			},
-			newWl: &kueue.Workload{
-				Status: kueue.WorkloadStatus{
-					Conditions: []metav1.Condition{evictedByPreemption},
-				},
-			},
-			now:         metricNow,
-			wantOK:      true,
-			wantCQ:      "cq-b",
-			wantReason:  kueue.WorkloadEvictedByPreemption,
-			wantLatency: 30 * time.Second,
-		},
-		{
-			name: "admitted to pending due to PodsReadyTimeout eviction",
-			oldWl: &kueue.Workload{
-				Status: kueue.WorkloadStatus{
-					Admission:  &kueue.Admission{ClusterQueue: "cq-a"},
-					Conditions: []metav1.Condition{admittedTrue},
-				},
-			},
-			newWl: &kueue.Workload{
-				Status: kueue.WorkloadStatus{
-					Conditions: []metav1.Condition{otherEvicted},
-				},
-			},
-			now:         metricNow,
-			wantOK:      true,
-			wantCQ:      "cq-a",
-			wantReason:  kueue.WorkloadEvictedByPodsReadyTimeout,
-			wantLatency: 30 * time.Second,
-		},
-		{
-			name: "admitted to pending due to AdmissionCheck eviction",
-			oldWl: &kueue.Workload{
-				Status: kueue.WorkloadStatus{
-					Admission:  &kueue.Admission{ClusterQueue: "cq-a"},
-					Conditions: []metav1.Condition{admittedTrue},
-				},
-			},
-			newWl: &kueue.Workload{
-				Status: kueue.WorkloadStatus{
-					Conditions: []metav1.Condition{evictedByAdmissionCheck},
-				},
-			},
-			now:         metricNow,
-			wantOK:      true,
-			wantCQ:      "cq-a",
-			wantReason:  kueue.WorkloadEvictedByAdmissionCheck,
-			wantLatency: 30 * time.Second,
-		},
-		{
-			name: "skip when old admission missing (no cluster queue for metric)",
-			oldWl: &kueue.Workload{
-				Status: kueue.WorkloadStatus{},
-			},
-			newWl: &kueue.Workload{
-				Status: kueue.WorkloadStatus{
-					Conditions: []metav1.Condition{evictedByPreemption},
-				},
-			},
-			now:    metricNow,
-			wantOK: false,
-		},
-		{
-			name: "skip when cluster queue empty string",
-			oldWl: &kueue.Workload{
-				Status: kueue.WorkloadStatus{
-					Admission:  &kueue.Admission{ClusterQueue: ""},
-					Conditions: []metav1.Condition{admittedTrue},
-				},
-			},
-			newWl: &kueue.Workload{
-				Status: kueue.WorkloadStatus{
-					Conditions: []metav1.Condition{evictedByPreemption},
-				},
-			},
-			now:    metricNow,
-			wantOK: false,
-		},
-		{
-			name: "skip when new status not pending (still admitted)",
-			oldWl: &kueue.Workload{
-				Status: kueue.WorkloadStatus{
-					Admission:  &kueue.Admission{ClusterQueue: "cq-a"},
-					Conditions: []metav1.Condition{admittedTrue},
-				},
-			},
-			newWl: &kueue.Workload{
-				Status: kueue.WorkloadStatus{
-					Admission:  &kueue.Admission{ClusterQueue: "cq-a"},
-					Conditions: []metav1.Condition{admittedTrue, evictedByPreemption},
-				},
-			},
-			now:    metricNow,
-			wantOK: false,
-		},
-		{
-			name: "skip when previous status already pending",
-			oldWl: &kueue.Workload{
-				Status: kueue.WorkloadStatus{
-					Conditions: []metav1.Condition{evictedByPreemption},
-				},
-			},
-			newWl: &kueue.Workload{
-				Status: kueue.WorkloadStatus{
-					Conditions: []metav1.Condition{evictedByPreemption},
-				},
-			},
-			now:    metricNow,
-			wantOK: false,
-		},
-		{
-			name: "skip missing eviction condition",
-			oldWl: &kueue.Workload{
-				Status: kueue.WorkloadStatus{
-					Admission:  &kueue.Admission{ClusterQueue: "cq-a"},
-					Conditions: []metav1.Condition{admittedTrue},
-				},
-			},
-			newWl:  &kueue.Workload{Status: kueue.WorkloadStatus{}},
-			now:    metricNow,
-			wantOK: false,
-		},
-		{
-			name: "skip eviction condition not true",
-			oldWl: &kueue.Workload{
-				Status: kueue.WorkloadStatus{
-					Admission:  &kueue.Admission{ClusterQueue: "cq-a"},
-					Conditions: []metav1.Condition{admittedTrue},
-				},
-			},
-			newWl: &kueue.Workload{
-				Status: kueue.WorkloadStatus{
-					Conditions: []metav1.Condition{
-						{
-							Type:               kueue.WorkloadEvicted,
-							Status:             metav1.ConditionFalse,
-							Reason:             kueue.WorkloadEvictedByPreemption,
-							LastTransitionTime: metav1.NewTime(evictTime),
-						},
-					},
-				},
-			},
-			now:    metricNow,
-			wantOK: false,
-		},
-	}
-
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			gotCQ, gotReason, gotLatency, gotOK := EvictionPendingLatency(tc.oldWl, tc.newWl, tc.now)
-			if gotOK != tc.wantOK {
-				t.Fatalf("ok: got %v want %v (cq=%q reason=%q latency=%v)", gotOK, tc.wantOK, gotCQ, gotReason, gotLatency)
-			}
-			if !tc.wantOK {
-				return
-			}
-			if gotCQ != tc.wantCQ {
-				t.Errorf("cluster queue: got %q want %q", gotCQ, tc.wantCQ)
-			}
-			if gotReason != tc.wantReason {
-				t.Errorf("reason: got %q want %q", gotReason, tc.wantReason)
-			}
-			if gotLatency != tc.wantLatency {
-				t.Errorf("latency: got %v want %v", gotLatency, tc.wantLatency)
-			}
-		})
-	}
-}
-
 func TestSchedulingHash(t *testing.T) {
+	const spreadingAnnotation = `{"rules":[{"topologyKey":"kubernetes.io/hostname","maxShareAllowingPlacement":"0.5"}]}`
+	spreadingPodSet := utiltestingapi.MakePodSet("main", 1).
+		RequiredTopologyRequest(corev1.LabelHostname).
+		Annotations(map[string]string{kueue.PodSetTopologySpreadingAnnotation: spreadingAnnotation})
+	spreadingWorkload := utiltestingapi.MakeWorkload("wl", "ns").JobUID("job-a").PodSets(*spreadingPodSet.Obj())
+	explicitSelectorPodSet := spreadingPodSet.Clone().Annotations(map[string]string{
+		kueue.PodSetTopologySpreadingAnnotation: `{"workloadLabelSelectors":[{"key":"app","operator":"In","values":["training"]}],"rules":[{"topologyKey":"kubernetes.io/hostname","maxShareAllowingPlacement":"0.5"}]}`,
+	})
 	cases := map[string]struct {
 		wl1          *kueue.Workload
 		wl2          *kueue.Workload
@@ -4040,16 +3833,65 @@ func TestSchedulingHash(t *testing.T) {
 			wl2: utiltestingapi.MakeWorkload("wl2", "ns2").
 				Request(corev1.ResourceCPU, "2").
 				Request(corev1.ResourceMemory, "1Gi").Obj(),
+			wantSame: true,
+		},
+		"different jobs with default spreading selectors": {
+			wl1:          spreadingWorkload.Clone().Obj(),
+			wl2:          spreadingWorkload.Clone().Name("other").JobUID("job-b").Obj(),
+			featureGates: map[featuregate.Feature]bool{features.TASTopologySpreading: true},
+		},
+		"same default spreading group": {
+			wl1:          spreadingWorkload.Clone().Obj(),
+			wl2:          spreadingWorkload.Clone().Name("other").Obj(),
 			wantSame:     true,
-			featureGates: map[featuregate.Feature]bool{features.SchedulingEquivalenceHashing: true},
+			featureGates: map[featuregate.Feature]bool{features.TASTopologySpreading: true},
+		},
+		"different namespaces with default spreading selectors": {
+			wl1:          spreadingWorkload.Clone().Obj(),
+			wl2:          utiltestingapi.MakeWorkload("other", "other-ns").JobUID("job-a").PodSets(*spreadingPodSet.Obj()).Obj(),
+			featureGates: map[featuregate.Feature]bool{features.TASTopologySpreading: true},
+		},
+		"different jobs with the same explicit spreading selector": {
+			wl1:          spreadingWorkload.Clone().PodSets(*explicitSelectorPodSet.Obj()).Obj(),
+			wl2:          spreadingWorkload.Clone().Name("other").JobUID("job-b").PodSets(*explicitSelectorPodSet.Obj()).Obj(),
+			wantSame:     true,
+			featureGates: map[featuregate.Feature]bool{features.TASTopologySpreading: true},
+		},
+		"different namespaces with the same explicit spreading selector": {
+			wl1:          spreadingWorkload.Clone().PodSets(*explicitSelectorPodSet.Obj()).Obj(),
+			wl2:          utiltestingapi.MakeWorkload("other", "other-ns").JobUID("job-a").PodSets(*explicitSelectorPodSet.Obj()).Obj(),
+			featureGates: map[featuregate.Feature]bool{features.TASTopologySpreading: true},
+		},
+		"different spreading PodSet names even when ordinary PodSet names are ignored": {
+			wl1: spreadingWorkload.Clone().Obj(),
+			wl2: spreadingWorkload.Clone().Name("other").PodSets(*utiltestingapi.MakePodSet("other", 1).
+				RequiredTopologyRequest(corev1.LabelHostname).
+				Annotations(map[string]string{kueue.PodSetTopologySpreadingAnnotation: spreadingAnnotation}).Obj()).Obj(),
+			featureGates: map[featuregate.Feature]bool{features.TASTopologySpreading: true},
+		},
+		"default spreading selector before job adoption": {
+			wl1:          spreadingWorkload.Clone().JobUID("").Obj(),
+			wl2:          spreadingWorkload.Clone().Obj(),
+			featureGates: map[featuregate.Feature]bool{features.TASTopologySpreading: true},
+		},
+		"spreading disabled ignores namespace and job UID": {
+			wl1:          spreadingWorkload.Clone().Obj(),
+			wl2:          utiltestingapi.MakeWorkload("other", "other-ns").JobUID("job-b").PodSets(*spreadingPodSet.Obj()).Obj(),
+			wantSame:     true,
+			featureGates: map[featuregate.Feature]bool{features.TASTopologySpreading: false},
+		},
+		"different jobs without spreading stay equivalent": {
+			wl1:          utiltestingapi.MakeWorkload("wl", "ns").JobUID("job-a").Obj(),
+			wl2:          utiltestingapi.MakeWorkload("other", "other-ns").JobUID("job-b").Obj(),
+			wantSame:     true,
+			featureGates: map[featuregate.Feature]bool{features.TASTopologySpreading: true},
 		},
 		"different resource requests": {
 			wl1: utiltestingapi.MakeWorkload("wl1", "ns").
 				Request(corev1.ResourceCPU, "1").Obj(),
 			wl2: utiltestingapi.MakeWorkload("wl2", "ns").
 				Request(corev1.ResourceCPU, "2").Obj(),
-			wantSame:     false,
-			featureGates: map[featuregate.Feature]bool{features.SchedulingEquivalenceHashing: true},
+			wantSame: false,
 		},
 		// 3 Pods x 4e18 and 3 Pods x 5e18 both saturate to MaxInt64, so only the
 		// per-Pod requests tell the two Workloads apart.
@@ -4069,10 +3911,6 @@ func TestSchedulingHash(t *testing.T) {
 					kueue.DefaultPodSetName: {"example.com/gpu": resource.MustParse("5E")},
 				}, nil)},
 			wantSame: false,
-			featureGates: map[featuregate.Feature]bool{
-				features.SchedulingEquivalenceHashing: true,
-				features.KueueDRAIntegration:          true,
-			},
 		},
 		"different pod counts": {
 			wl1: utiltestingapi.MakeWorkload("wl1", "ns").
@@ -4081,8 +3919,7 @@ func TestSchedulingHash(t *testing.T) {
 			wl2: utiltestingapi.MakeWorkload("wl2", "ns").
 				PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 5).
 					Request(corev1.ResourceCPU, "1").Obj()).Obj(),
-			wantSame:     false,
-			featureGates: map[featuregate.Feature]bool{features.SchedulingEquivalenceHashing: true},
+			wantSame: false,
 		},
 		"different workload priorities": {
 			wl1: utiltestingapi.MakeWorkload("wl1", "ns").
@@ -4091,8 +3928,7 @@ func TestSchedulingHash(t *testing.T) {
 			wl2: utiltestingapi.MakeWorkload("wl2", "ns").
 				Priority(200).
 				Request(corev1.ResourceCPU, "1").Obj(),
-			wantSame:     false,
-			featureGates: map[featuregate.Feature]bool{features.SchedulingEquivalenceHashing: true},
+			wantSame: false,
 		},
 		"same raw priority but different effective priority": {
 			wl1: utiltestingapi.MakeWorkload("wl1", "ns").
@@ -4102,11 +3938,8 @@ func TestSchedulingHash(t *testing.T) {
 			wl2: utiltestingapi.MakeWorkload("wl2", "ns").
 				Priority(100).
 				Request(corev1.ResourceCPU, "1").Obj(),
-			wantSame: false,
-			featureGates: map[featuregate.Feature]bool{
-				features.SchedulingEquivalenceHashing: true,
-				features.PriorityBoost:                true,
-			},
+			wantSame:     false,
+			featureGates: map[featuregate.Feature]bool{features.PriorityBoost: true},
 		},
 		"same spec, different allowed flavors annotation, concurrent admission enabled produces different hash": {
 			wl1: func() *kueue.Workload {
@@ -4121,11 +3954,8 @@ func TestSchedulingHash(t *testing.T) {
 				wl.Annotations = map[string]string{controllerconstants.WorkloadAllowedResourceFlavorAnnotation: "flavor2"}
 				return wl
 			}(),
-			wantSame: false,
-			featureGates: map[featuregate.Feature]bool{
-				features.SchedulingEquivalenceHashing: true,
-				features.ConcurrentAdmission:          true,
-			},
+			wantSame:     false,
+			featureGates: map[featuregate.Feature]bool{features.ConcurrentAdmission: true},
 		},
 		"same spec, replacing different workload slices produces different hash": {
 			wl1: utiltestingapi.MakeWorkload("wl1", "ns").
@@ -4135,9 +3965,6 @@ func TestSchedulingHash(t *testing.T) {
 				Annotation(constants.WorkloadSliceReplacementForAnnotation, "ns/old-slice-2").
 				Request(corev1.ResourceCPU, "1").Obj(),
 			wantSame: false,
-			featureGates: map[featuregate.Feature]bool{
-				features.SchedulingEquivalenceHashing: true,
-			},
 		},
 		"same spec, replacing different workload slices, elastic jobs disabled produces same hash": {
 			wl1: utiltestingapi.MakeWorkload("wl1", "ns").
@@ -4146,11 +3973,8 @@ func TestSchedulingHash(t *testing.T) {
 			wl2: utiltestingapi.MakeWorkload("wl2", "ns").
 				Annotation(constants.WorkloadSliceReplacementForAnnotation, "ns/old-slice-2").
 				Request(corev1.ResourceCPU, "1").Obj(),
-			wantSame: true,
-			featureGates: map[featuregate.Feature]bool{
-				features.SchedulingEquivalenceHashing: true,
-				features.ElasticJobsViaWorkloadSlices: false,
-			},
+			wantSame:     true,
+			featureGates: map[featuregate.Feature]bool{features.ElasticJobsViaWorkloadSlices: false},
 		},
 		"same spec, different topology spreading annotation produces different hash": {
 			wl1: utiltestingapi.MakeWorkload("wl1", "ns").
@@ -4160,8 +3984,7 @@ func TestSchedulingHash(t *testing.T) {
 			wl2: utiltestingapi.MakeWorkload("wl2", "ns").
 				PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 1).
 					Request(corev1.ResourceCPU, "1").Obj()).Obj(),
-			wantSame:     false,
-			featureGates: map[featuregate.Feature]bool{features.SchedulingEquivalenceHashing: true},
+			wantSame: false,
 		},
 		"different PodSet names when the name is part of the hash": {
 			wl1: utiltestingapi.MakeWorkload("wl1", "ns").
@@ -4170,11 +3993,8 @@ func TestSchedulingHash(t *testing.T) {
 			wl2: utiltestingapi.MakeWorkload("wl2", "ns").
 				PodSets(*utiltestingapi.MakePodSet("f8172213", 1).
 					Request(corev1.ResourceCPU, "1").Obj()).Obj(),
-			wantSame: false,
-			featureGates: map[featuregate.Feature]bool{
-				features.SchedulingEquivalenceHashing:                 true,
-				features.SchedulingEquivalenceHashingIgnorePodSetName: false,
-			},
+			wantSame:     false,
+			featureGates: map[featuregate.Feature]bool{features.SchedulingEquivalenceHashingIgnorePodSetName: false},
 		},
 		"different PodSet names when the name is ignored": {
 			wl1: utiltestingapi.MakeWorkload("wl1", "ns").
@@ -4184,10 +4004,6 @@ func TestSchedulingHash(t *testing.T) {
 				PodSets(*utiltestingapi.MakePodSet("f8172213", 1).
 					Request(corev1.ResourceCPU, "1").Obj()).Obj(),
 			wantSame: true,
-			featureGates: map[featuregate.Feature]bool{
-				features.SchedulingEquivalenceHashing:                 true,
-				features.SchedulingEquivalenceHashingIgnorePodSetName: true,
-			},
 		},
 		// Position still matters: requests are matched to PodSets by index.
 		"PodSet requests swapped between the same names when the name is ignored": {
@@ -4202,10 +4018,6 @@ func TestSchedulingHash(t *testing.T) {
 					*utiltestingapi.MakePodSet("b", 1).Request(corev1.ResourceCPU, "1").Obj(),
 				).Obj(),
 			wantSame: false,
-			featureGates: map[featuregate.Feature]bool{
-				features.SchedulingEquivalenceHashing:                 true,
-				features.SchedulingEquivalenceHashingIgnorePodSetName: true,
-			},
 		},
 		// The Pod group case: same two roles, distinct per-Workload names that sort
 		// into opposite positions, so the ordered descriptions differ.
@@ -4221,10 +4033,6 @@ func TestSchedulingHash(t *testing.T) {
 					*utiltestingapi.MakePodSet("a4586327", 1).Request(corev1.ResourceCPU, "1").Obj(),
 				).Obj(),
 			wantSame: false,
-			featureGates: map[featuregate.Feature]bool{
-				features.SchedulingEquivalenceHashing:                 true,
-				features.SchedulingEquivalenceHashingIgnorePodSetName: true,
-			},
 		},
 	}
 	for name, tc := range cases {
@@ -4249,9 +4057,6 @@ func TestSchedulingHash(t *testing.T) {
 
 	t.Run("DRA translation producing different TotalRequests produces different hash", func(t *testing.T) {
 		_, log := utiltesting.ContextWithLog(t)
-		features.SetFeatureGatesDuringTest(t, map[featuregate.Feature]bool{
-			features.SchedulingEquivalenceHashing: true,
-		})
 		wl := utiltestingapi.MakeWorkload("wl", "ns").
 			Request("example.com/gpu", "1").Obj()
 		before := NewInfo(log, wl)
@@ -4280,17 +4085,11 @@ func TestSchedulingHash(t *testing.T) {
 
 func TestUpdateSchedulingHashReuse(t *testing.T) {
 	_, log := utiltesting.ContextWithLog(t)
-	features.SetFeatureGatesDuringTest(t, map[featuregate.Feature]bool{
-		features.SchedulingEquivalenceHashing: true,
-	})
 
-	// This helper hands back a different shape at an unchanged ResourceVersion,
-	// which production never does, so that reuse is observable. Only priority
-	// varies: the hash reads it, the effective requests do not.
-	workload := func(uid types.UID, rv string, priority int32) *kueue.Workload {
-		return utiltestingapi.MakeWorkload("wl", "ns").UID(uid).ResourceVersion(rv).
-			Priority(priority).Request(corev1.ResourceCPU, "1").Obj()
-	}
+	// Priority changes at an unchanged ResourceVersion, which production never
+	// does, so that hash reuse is observable. The hash reads priority; the
+	// effective requests do not.
+	baseWorkload := utiltestingapi.MakeWorkload("wl", "ns").Request(corev1.ResourceCPU, "1")
 	draWorkload := utiltestingapi.MakeWorkload("wl", "ns").UID("uid").ResourceVersion("1").
 		Request("example.com/gpu", "1").Obj()
 	draOptions := []InfoOption{WithPreprocessedDRAResources(
@@ -4314,37 +4113,37 @@ func TestUpdateSchedulingHashReuse(t *testing.T) {
 		wantReuse bool
 	}{
 		"same UID and ResourceVersion keeps the hash": {
-			info:      NewInfo(log, workload("uid", "1", 1)),
-			reread:    workload("uid", "1", 2),
+			info:      NewInfo(log, baseWorkload.Clone().UID("uid").ResourceVersion("1").Priority(1).Obj()),
+			reread:    baseWorkload.Clone().UID("uid").ResourceVersion("1").Priority(2).Obj(),
 			wantReuse: true,
 		},
 		"changed ResourceVersion recomputes the hash": {
-			info:   NewInfo(log, workload("uid", "1", 1)),
-			reread: workload("uid", "2", 2),
+			info:   NewInfo(log, baseWorkload.Clone().UID("uid").ResourceVersion("1").Priority(1).Obj()),
+			reread: baseWorkload.Clone().UID("uid").ResourceVersion("2").Priority(2).Obj(),
 		},
 		"changed UID recomputes the hash": {
-			info:   NewInfo(log, workload("uid", "1", 1)),
-			reread: workload("other", "1", 2),
+			info:   NewInfo(log, baseWorkload.Clone().UID("uid").ResourceVersion("1").Priority(1).Obj()),
+			reread: baseWorkload.Clone().UID("other").ResourceVersion("1").Priority(2).Obj(),
 		},
 		// Objects that never round-tripped through the API server share the
 		// empty ResourceVersion, which says nothing about their shape.
 		"absent ResourceVersion on both sides recomputes the hash": {
-			info:   NewInfo(log, workload("uid", "", 1)),
-			reread: workload("uid", "", 2),
+			info:   NewInfo(log, baseWorkload.Clone().UID("uid").ResourceVersion("").Priority(1).Obj()),
+			reread: baseWorkload.Clone().UID("uid").ResourceVersion("").Priority(2).Obj(),
 		},
 		"an Info holding no hash computes one": {
 			// Requests match, so only the missing hash can force the recompute.
-			info:   withoutHash(NewInfo(log, workload("uid", "1", 1))),
-			reread: workload("uid", "1", 2),
+			info:   withoutHash(NewInfo(log, baseWorkload.Clone().UID("uid").ResourceVersion("1").Priority(1).Obj())),
+			reread: baseWorkload.Clone().UID("uid").ResourceVersion("1").Priority(2).Obj(),
 		},
 		"an Info holding no object computes one": {
 			info:   &Info{SchedulingHash: "stale"},
-			reread: workload("uid", "1", 2),
+			reread: baseWorkload.Clone().UID("uid").ResourceVersion("1").Priority(2).Obj(),
 		},
 		// The requeue path carries DRA-preprocessed requests over deliberately,
 		// which leaves the version check to decide alone.
 		"preserved TotalRequests leave the decision to the version check": {
-			info: NewInfo(log, workload("uid", "1", 1)),
+			info: NewInfo(log, baseWorkload.Clone().UID("uid").ResourceVersion("1").Priority(1).Obj()),
 			reread: utiltestingapi.MakeWorkload("wl", "ns").UID("uid").ResourceVersion("1").
 				Priority(2).Request(corev1.ResourceCPU, "2").Obj(),
 			opts:      []InfoOption{WithPreserveTotalRequests()},
@@ -4372,7 +4171,7 @@ func TestUpdateSchedulingHashReuse(t *testing.T) {
 			}
 			// A recomputed hash must describe the inputs the Info now holds.
 			if !tc.wantReuse {
-				want := computeSchedulingHash(log, tc.info.Obj, tc.info.TotalRequests, tc.info.EffectivePodSpecs)
+				want := computeSchedulingHash(log, tc.info.Obj, tc.info.TotalRequests, tc.info.EffectivePodSpecs, tc.info.TopologySpreading)
 				if tc.info.SchedulingHash != want {
 					t.Errorf("SchedulingHash = %q, does not describe the Info's own inputs (%q)", tc.info.SchedulingHash, want)
 				}
@@ -4385,8 +4184,8 @@ func TestUpdateSchedulingHashReuse(t *testing.T) {
 		features.SetFeatureGatesDuringTest(t, map[featuregate.Feature]bool{
 			features.SchedulingEquivalenceHashing: false,
 		})
-		info := NewInfo(log, workload("uid", "1", 1))
-		info.Update(log, workload("uid", "1", 2))
+		info := NewInfo(log, baseWorkload.Clone().UID("uid").ResourceVersion("1").Priority(1).Obj())
+		info.Update(log, baseWorkload.Clone().UID("uid").ResourceVersion("1").Priority(2).Obj())
 		if info.SchedulingHash != SchedulingHashUnknown {
 			t.Errorf("SchedulingHash = %q, want %q", info.SchedulingHash, SchedulingHashUnknown)
 		}
@@ -4395,8 +4194,7 @@ func TestUpdateSchedulingHashReuse(t *testing.T) {
 	t.Run("WithSkipSchedulingHash leaves the hash empty and keeps topology spreading", func(t *testing.T) {
 		_, log := utiltesting.ContextWithLog(t)
 		features.SetFeatureGatesDuringTest(t, map[featuregate.Feature]bool{
-			features.SchedulingEquivalenceHashing: true,
-			features.TASTopologySpreading:         true,
+			features.TASTopologySpreading: true,
 		})
 		wl := utiltestingapi.MakeWorkload("wl", "ns").UID("uid").ResourceVersion("1").
 			PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 1).
@@ -4776,14 +4574,14 @@ func TestSumTotalRequestsWithDRAFromAdmission(t *testing.T) {
 		).Obj()
 
 	info := NewInfo(log, wl)
-	sumReqs := info.SumTotalRequests(resources.NewResourceFormatter())
+	sumReqs := info.SumTotalRequests().AsResourceList()
 
 	// Verify CPU is present
 	cpuVal, hasCPU := sumReqs[corev1.ResourceCPU]
 	if !hasCPU {
 		t.Fatal("SumTotalRequests should include cpu")
 	}
-	if cpuVal.Cmp(resource.MustParse("1")) != 0 {
+	if !cpuVal.Equal(resource.MustParse("1")) {
 		t.Errorf("cpu = %v, want 1", cpuVal)
 	}
 
@@ -4792,7 +4590,7 @@ func TestSumTotalRequestsWithDRAFromAdmission(t *testing.T) {
 	if !hasGPU {
 		t.Fatal("SumTotalRequests should include DRA logical resource 'gpu-logical' from admission")
 	}
-	if gpuVal.Cmp(resource.MustParse("2")) != 0 {
+	if !gpuVal.Equal(resource.MustParse("2")) {
 		t.Errorf("gpu-logical = %v, want 2", gpuVal)
 	}
 }
@@ -4883,6 +4681,41 @@ func TestShouldSkipClusterNomination(t *testing.T) {
 			isElastic: true,
 			want:      true,
 		},
+		"admission check reset to Pending by an eviction that still holds quota": {
+			acs: &kueue.AdmissionCheckState{
+				State: kueue.CheckStatePending,
+			},
+			wl: utiltestingapi.MakeWorkload("wl", "ns").
+				ReserveQuotaAt(utiltestingapi.MakeAdmission("cq").Obj(), time.Now()).
+				EvictedAt(time.Now()).
+				Obj(),
+			want: true,
+		},
+		"admission check reset to Pending by an eviction that still holds quota, elastic workload": {
+			acs: &kueue.AdmissionCheckState{
+				State: kueue.CheckStatePending,
+			},
+			wl: utiltestingapi.MakeWorkload("wl", "ns").
+				ReserveQuotaAt(utiltestingapi.MakeAdmission("cq").Obj(), time.Now()).
+				EvictedAt(time.Now()).
+				Obj(),
+			isElastic: true,
+			want:      true,
+		},
+		"admission check Pending, quota reserved again after an eviction": {
+			acs: &kueue.AdmissionCheckState{
+				State: kueue.CheckStatePending,
+			},
+			wl: utiltestingapi.MakeWorkload("wl", "ns").
+				ReserveQuotaAt(utiltestingapi.MakeAdmission("cq").Obj(), time.Now()).
+				Condition(metav1.Condition{
+					Type:   kueue.WorkloadEvicted,
+					Status: metav1.ConditionFalse,
+					Reason: "QuotaReserved",
+				}).
+				Obj(),
+			want: false,
+		},
 	}
 
 	for name, tc := range cases {
@@ -4890,6 +4723,28 @@ func TestShouldSkipClusterNomination(t *testing.T) {
 			got := ShouldSkipClusterNomination(tc.acs, tc.wl, tc.isElastic)
 			if got != tc.want {
 				t.Errorf("ShouldSkipClusterNomination() = %v, want %v", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestIsGroupWorkload(t *testing.T) {
+	cases := map[string]struct {
+		wl   *kueue.Workload
+		want bool
+	}{
+		"workload without the group annotation": {
+			wl: utiltestingapi.MakeWorkload("wl", "ns").Obj(),
+		},
+		"group workload": {
+			wl:   utiltestingapi.MakeWorkload("wl", "ns").Group().Obj(),
+			want: true,
+		},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			if got := IsGroupWorkload(tc.wl); got != tc.want {
+				t.Errorf("IsGroupWorkload() = %v, want %v", got, tc.want)
 			}
 		})
 	}
@@ -4975,74 +4830,29 @@ func TestCalcLocalQueueFSUsage(t *testing.T) {
 	}
 }
 
-func TestTotalExecutionTime(t *testing.T) {
-	now := time.Now().Truncate(time.Second)
-	admission := utiltestingapi.MakeAdmission("cq").Obj()
+func TestQuotaReservedWaitTime(t *testing.T) {
+	fakeClock := testingclock.NewFakeClock(time.Now().Truncate(time.Second))
+	now := fakeClock.Now()
 
 	cases := map[string]struct {
 		wl   *kueue.Workload
-		want *time.Duration
+		want time.Duration
 	}{
-		"admitted and finished": {
+		"quota reserved 30 seconds ago": {
 			wl: utiltestingapi.MakeWorkload("wl", "ns").
-				ReserveQuotaAt(admission, now).
-				AdmittedAt(true, now).
-				FinishedAt(now.Add(10 * time.Second)).
+				ReserveQuotaAt(utiltestingapi.MakeAdmission("cq").Obj(), now.Add(-30*time.Second)).
 				Obj(),
-			want: new(10 * time.Second),
+			want: 30 * time.Second,
 		},
-		"not admitted": {
+		"missing QuotaReserved condition": {
 			wl: utiltestingapi.MakeWorkload("wl", "ns").Obj(),
-		},
-		"admitted but not finished": {
-			wl: utiltestingapi.MakeWorkload("wl", "ns").
-				ReserveQuotaAt(admission, now).
-				AdmittedAt(true, now).
-				Obj(),
-		},
-		"admitted false": {
-			wl: utiltestingapi.MakeWorkload("wl", "ns").
-				ReserveQuotaAt(admission, now).
-				AdmittedAt(false, now).
-				FinishedAt(now.Add(10 * time.Second)).
-				Obj(),
-		},
-		"finished condition false": {
-			wl: utiltestingapi.MakeWorkload("wl", "ns").
-				ReserveQuotaAt(admission, now).
-				AdmittedAt(true, now).
-				Condition(metav1.Condition{
-					Type:               kueue.WorkloadFinished,
-					Status:             metav1.ConditionFalse,
-					LastTransitionTime: metav1.NewTime(now.Add(10 * time.Second)),
-					Reason:             "ByTest",
-				}).
-				Obj(),
-		},
-		"with accumulated past execution time": {
-			wl: utiltestingapi.MakeWorkload("wl", "ns").
-				ReserveQuotaAt(admission, now).
-				AdmittedAt(true, now).
-				FinishedAt(now.Add(5 * time.Second)).
-				PastAdmittedTime(30).
-				Obj(),
-			want: new(35 * time.Second),
 		},
 	}
 	for name, tc := range cases {
 		t.Run(name, func(t *testing.T) {
-			got := TotalExecutionTime(tc.wl)
-			if tc.want == nil {
-				if got != nil {
-					t.Errorf("TotalExecutionTime() = %v, want nil", *got)
-				}
-			} else {
-				if got == nil {
-					t.Fatalf("TotalExecutionTime() = nil, want %v", *tc.want)
-				}
-				if *got != *tc.want {
-					t.Errorf("TotalExecutionTime() = %v, want %v", *got, *tc.want)
-				}
+			got := QuotaReservedWaitTime(tc.wl, fakeClock)
+			if diff := cmp.Diff(tc.want, got); diff != "" {
+				t.Errorf("Unexpected QuotaReservedWaitTime result (-want,+got): %s", diff)
 			}
 		})
 	}
@@ -5084,6 +4894,48 @@ func TestHasPodsScheduledCondition(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			if got := HasPodsScheduledCondition(tc.workload); got != tc.want {
 				t.Errorf("HasPodsScheduledCondition() = %t, want %t", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestIsPodsReady(t *testing.T) {
+	testCases := map[string]struct {
+		workload *kueue.Workload
+		want     bool
+	}{
+		"nil workload": {
+			workload: nil,
+		},
+		"no conditions": {
+			workload: utiltestingapi.MakeWorkload("wl", "ns").Obj(),
+		},
+		"only another condition": {
+			workload: utiltestingapi.MakeWorkload("wl", "ns").
+				Condition(metav1.Condition{Type: kueue.WorkloadAdmitted, Status: metav1.ConditionTrue}).
+				Obj(),
+		},
+		"pods ready true": {
+			workload: utiltestingapi.MakeWorkload("wl", "ns").
+				Condition(metav1.Condition{Type: kueue.WorkloadPodsReady, Status: metav1.ConditionTrue}).
+				Obj(),
+			want: true,
+		},
+		"pods ready false": {
+			workload: utiltestingapi.MakeWorkload("wl", "ns").
+				Condition(metav1.Condition{Type: kueue.WorkloadPodsReady, Status: metav1.ConditionFalse}).
+				Obj(),
+		},
+		"pods ready unknown": {
+			workload: utiltestingapi.MakeWorkload("wl", "ns").
+				Condition(metav1.Condition{Type: kueue.WorkloadPodsReady, Status: metav1.ConditionUnknown}).
+				Obj(),
+		},
+	}
+	for name, tc := range testCases {
+		t.Run(name, func(t *testing.T) {
+			if got := IsPodsReady(tc.workload); got != tc.want {
+				t.Errorf("IsPodsReady() = %t, want %t", got, tc.want)
 			}
 		})
 	}
@@ -5223,11 +5075,8 @@ func TestInfoTopologySpreading(t *testing.T) {
 	noSelectorAnnotation := `{"rules":[{"topologyKey":"topology.kubernetes.io/zone","maxShareAllowingPlacement":"0.45"}]}`
 	malformedAnnotation := `{"workloadLabelSelectors":`
 
-	spreadingPodSet := func(annotation string) kueue.PodSet {
-		return *utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 1).
-			Annotations(map[string]string{kueue.PodSetTopologySpreadingAnnotation: annotation}).
-			Request(corev1.ResourceCPU, "1").Obj()
-	}
+	cpuPodSet := utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 1).
+		Request(corev1.ResourceCPU, "1")
 
 	cases := map[string]struct {
 		wl           *kueue.Workload
@@ -5249,14 +5098,16 @@ func TestInfoTopologySpreading(t *testing.T) {
 		},
 		"gate off, annotation present: treated as absent": {
 			wl: utiltestingapi.MakeWorkload("wl", "ns").
-				PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 1).
+				PodSets(*cpuPodSet.Clone().
 					Annotations(map[string]string{kueue.PodSetTopologySpreadingAnnotation: validAnnotation}).
-					Request(corev1.ResourceCPU, "1").Obj()).Obj(),
+					Obj()).Obj(),
 			featureGates: map[featuregate.Feature]bool{features.TASTopologySpreading: false},
 		},
 		"valid annotation, gate on: populates spec": {
 			wl: utiltestingapi.MakeWorkload("wl", "ns").
-				PodSets(spreadingPodSet(validAnnotation)).Obj(),
+				PodSets(*cpuPodSet.Clone().
+					Annotations(map[string]string{kueue.PodSetTopologySpreadingAnnotation: validAnnotation}).
+					Obj()).Obj(),
 			featureGates:    map[featuregate.Feature]bool{features.TASTopologySpreading: true},
 			wantSpec:        true,
 			peerLabels:      map[string]string{"app": "main"},
@@ -5270,7 +5121,9 @@ func TestInfoTopologySpreading(t *testing.T) {
 		"selectors omitted, job-uid label set: group is the parent job": {
 			wl: utiltestingapi.MakeWorkload("wl", "ns").
 				Label(controllerconstants.JobUIDLabel, "job-uid-1").
-				PodSets(spreadingPodSet(noSelectorAnnotation)).Obj(),
+				PodSets(*cpuPodSet.Clone().
+					Annotations(map[string]string{kueue.PodSetTopologySpreadingAnnotation: noSelectorAnnotation}).
+					Obj()).Obj(),
 			featureGates:    map[featuregate.Feature]bool{features.TASTopologySpreading: true},
 			wantSpec:        true,
 			peerLabels:      map[string]string{controllerconstants.JobUIDLabel: "job-uid-1"},
@@ -5279,7 +5132,9 @@ func TestInfoTopologySpreading(t *testing.T) {
 		"selectors omitted, job-uid label set: another job is not in the group": {
 			wl: utiltestingapi.MakeWorkload("wl", "ns").
 				Label(controllerconstants.JobUIDLabel, "job-uid-1").
-				PodSets(spreadingPodSet(noSelectorAnnotation)).Obj(),
+				PodSets(*cpuPodSet.Clone().
+					Annotations(map[string]string{kueue.PodSetTopologySpreadingAnnotation: noSelectorAnnotation}).
+					Obj()).Obj(),
 			featureGates: map[featuregate.Feature]bool{features.TASTopologySpreading: true},
 			wantSpec:     true,
 			peerLabels:   map[string]string{controllerconstants.JobUIDLabel: "job-uid-2"},
@@ -5289,16 +5144,18 @@ func TestInfoTopologySpreading(t *testing.T) {
 		// Workload in the namespace.
 		"selectors omitted, no job-uid label: group is empty": {
 			wl: utiltestingapi.MakeWorkload("wl", "ns").
-				PodSets(spreadingPodSet(noSelectorAnnotation)).Obj(),
+				PodSets(*cpuPodSet.Clone().
+					Annotations(map[string]string{kueue.PodSetTopologySpreadingAnnotation: noSelectorAnnotation}).
+					Obj()).Obj(),
 			featureGates: map[featuregate.Feature]bool{features.TASTopologySpreading: true},
 			wantSpec:     true,
 			peerLabels:   map[string]string{controllerconstants.JobUIDLabel: "job-uid-1"},
 		},
 		"malformed annotation, gate on: no panic, treated as absent": {
 			wl: utiltestingapi.MakeWorkload("wl", "ns").
-				PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 1).
+				PodSets(*cpuPodSet.Clone().
 					Annotations(map[string]string{kueue.PodSetTopologySpreadingAnnotation: malformedAnnotation}).
-					Request(corev1.ResourceCPU, "1").Obj()).Obj(),
+					Obj()).Obj(),
 			featureGates: map[featuregate.Feature]bool{features.TASTopologySpreading: true},
 		},
 		// The group resolves once, from the first PodSet carrying the
@@ -5349,6 +5206,52 @@ func TestInfoTopologySpreading(t *testing.T) {
 			}
 			if got := spec.Selector().Matches(labels.Set(tc.peerLabels)); got != tc.wantMatchesPeer {
 				t.Errorf("Selector().Matches(%v) = %t, want %t", tc.peerLabels, got, tc.wantMatchesPeer)
+			}
+		})
+	}
+}
+
+func TestAliases(t *testing.T) {
+	wlGVK := kueue.SchemeGroupVersion.WithKind("Workload")
+	cases := map[string]struct {
+		wl   *kueue.Workload
+		want []Reference
+	}{
+		"nil workload": {},
+		"no aliases": {
+			wl: utiltestingapi.MakeWorkload("wl", "ns").Obj(),
+		},
+		"slice annotation matching own name is excluded": {
+			wl: utiltestingapi.MakeWorkload("wl", "ns").
+				Annotation(kueue.WorkloadSliceNameAnnotation, "wl").Obj(),
+		},
+		"slice annotation": {
+			wl: utiltestingapi.MakeWorkload("slice-2", "ns").
+				Annotation(kueue.WorkloadSliceNameAnnotation, "origin").Obj(),
+			want: []Reference{"ns/origin"},
+		},
+		"concurrent admission parent": {
+			wl: utiltestingapi.MakeWorkload("variant", "ns").
+				OwnerReference(wlGVK, "parent", "parent-uid").Obj(),
+			want: []Reference{"ns/parent"},
+		},
+		"distinct slice and parent": {
+			wl: utiltestingapi.MakeWorkload("variant", "ns").
+				Annotation(kueue.WorkloadSliceNameAnnotation, "origin").
+				OwnerReference(wlGVK, "parent", "parent-uid").Obj(),
+			want: []Reference{"ns/origin", "ns/parent"},
+		},
+		"duplicate slice and parent is deduplicated": {
+			wl: utiltestingapi.MakeWorkload("variant", "ns").
+				Annotation(kueue.WorkloadSliceNameAnnotation, "parent").
+				OwnerReference(wlGVK, "parent", "parent-uid").Obj(),
+			want: []Reference{"ns/parent"},
+		},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			if diff := cmp.Diff(tc.want, Aliases(tc.wl)); diff != "" {
+				t.Errorf("Aliases() mismatch (-want,+got):\n%s", diff)
 			}
 		})
 	}

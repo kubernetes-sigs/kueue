@@ -13,13 +13,13 @@ runs:
       id: go-minor
       shell: bash
       run: echo "minor=$(awk '/^go /{split($2, v, "."); print v[1] "." v[2]; exit}' go.mod)" >> "$GITHUB_OUTPUT"
-    - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+    - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
       with:
         go-version: '${{ steps.go-minor.outputs.minor }}.x'
         check-latest: true
         cache: true
     - name: Install bom
-      uses: kubernetes-sigs/release-actions/setup-bom@3f8e1ebff5c0bf20a49a2a63d53feb12195548ab # main
+      uses: kubernetes-sigs/release-actions/setup-bom@5e5ecb41aefa5944b3e8119fc9b5e6558545e142 # main
       with:
         bom-release: '0.7.1'
     - name: Generate SBOM

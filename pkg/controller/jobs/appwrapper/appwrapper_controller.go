@@ -25,7 +25,7 @@ import (
 	kftraining "github.com/kubeflow/training-operator/pkg/apis/kubeflow.org/v1"
 	awv1beta2 "github.com/project-codeflare/appwrapper/api/v1beta2"
 	awutils "github.com/project-codeflare/appwrapper/pkg/utils"
-	"k8s.io/apimachinery/pkg/api/meta"
+	apimeta "k8s.io/apimachinery/pkg/api/meta"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
@@ -112,7 +112,7 @@ func (j *AppWrapper) IsSuspended() bool {
 }
 
 func (j *AppWrapper) IsActive() bool {
-	return meta.IsStatusConditionTrue(j.Status.Conditions, string(awv1beta2.QuotaReserved))
+	return apimeta.IsStatusConditionTrue(j.Status.Conditions, string(awv1beta2.QuotaReserved))
 }
 
 func (j *AppWrapper) Suspend() {
@@ -281,7 +281,7 @@ func (j *AppWrapper) Finished(ctx context.Context) (message string, success, fin
 		return "AppWrapper finished successfully", true, true
 
 	case awv1beta2.AppWrapperFailed:
-		if meta.IsStatusConditionTrue(j.Status.Conditions, string(awv1beta2.ResourcesDeployed)) {
+		if apimeta.IsStatusConditionTrue(j.Status.Conditions, string(awv1beta2.ResourcesDeployed)) {
 			return "Still deleting resources for failed AppWrapper", false, false
 		} else {
 			return "AppWrapper failed", false, true
@@ -291,7 +291,7 @@ func (j *AppWrapper) Finished(ctx context.Context) (message string, success, fin
 }
 
 func (j *AppWrapper) PodsReady(ctx context.Context, _ client.Client, _ ...jobframework.PodsReadyOption) bool {
-	return meta.IsStatusConditionTrue(j.Status.Conditions, string(awv1beta2.PodsReady))
+	return apimeta.IsStatusConditionTrue(j.Status.Conditions, string(awv1beta2.PodsReady))
 }
 
 func (j *AppWrapper) CanDefaultManagedBy() bool {

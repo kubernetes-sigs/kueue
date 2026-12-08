@@ -32,7 +32,7 @@ type FlavorResource struct {
 }
 
 func (fr FlavorResource) String() string {
-	return fmt.Sprintf(`{"Flavor":"%s","Resource":"%s"}`, string(fr.Flavor), string(fr.Resource))
+	return fmt.Sprintf(`{"Flavor":%q,"Resource":%q}`, string(fr.Flavor), string(fr.Resource))
 }
 
 type FlavorResourceQuantities map[FlavorResource]Amount
@@ -47,23 +47,6 @@ func (frq FlavorResourceQuantities) MarshalJSON() ([]byte, error) {
 		temp[flavorResource.String()] = num.asSaturatedInt64()
 	}
 	return json.Marshal(temp)
-}
-
-// ToResourceList sums the flavors of each resource and converts each total
-// once, so the scale is applied before any narrowing.
-func (frq FlavorResourceQuantities) ToResourceList(formatter *ResourceFormatter) corev1.ResourceList {
-	if len(frq) == 0 {
-		return nil
-	}
-	exact := make(map[corev1.ResourceName]Amount, len(frq))
-	for fr, amount := range frq {
-		exact[fr.Resource] = exact[fr.Resource].Add(amount)
-	}
-	out := make(corev1.ResourceList, len(exact))
-	for name, amount := range exact {
-		out[name] = formatter.AmountQuantity(name, amount)
-	}
-	return out
 }
 
 // Clone returns a shallow copy of the map.

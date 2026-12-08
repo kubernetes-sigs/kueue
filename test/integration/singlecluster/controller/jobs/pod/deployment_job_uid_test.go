@@ -159,8 +159,6 @@ var _ = ginkgo.Describe("Pod controller with DeploymentJobUIDLabel", ginkgo.Labe
 	}
 
 	ginkgo.It("should label the workload with the owning Deployment UID", func() {
-		features.SetFeatureGateDuringTest(ginkgo.GinkgoTB(), features.DeploymentJobUIDLabel, true)
-
 		dep, pod := createOwnedPod(true)
 
 		ginkgo.By("checking the workload carries the Deployment UID rather than the Pod UID")
@@ -192,8 +190,6 @@ var _ = ginkgo.Describe("Pod controller with DeploymentJobUIDLabel", ginkgo.Labe
 	})
 
 	ginkgo.It("should keep the Pod UID when only the Pod carries the queue-name", func() {
-		features.SetFeatureGateDuringTest(ginkgo.GinkgoTB(), features.DeploymentJobUIDLabel, true)
-
 		// Kueue does not manage the Deployment, so the Pod is managed standalone.
 		_, pod := createOwnedPod(false)
 

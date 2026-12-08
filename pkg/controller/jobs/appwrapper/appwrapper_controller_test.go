@@ -188,7 +188,6 @@ func TestPodSets(t *testing.T) {
 					PodIndexLabel(new("batch.kubernetes.io/job-completion-index")).
 					Obj(),
 			},
-			featureGates: map[featuregate.Feature]bool{features.TopologyAwareScheduling: true},
 		},
 		"with unconstrained topology annotation in PodSetInfos and no pod index label": {
 			job: testingappwrapper.MakeAppWrapper("aw", "ns").
@@ -206,7 +205,6 @@ func TestPodSets(t *testing.T) {
 					UnconstrainedTopologyRequest().
 					Obj(),
 			},
-			featureGates: map[featuregate.Feature]bool{features.TopologyAwareScheduling: true},
 		},
 		"with other annotations in PodSetInfos": {
 			job: testingappwrapper.MakeAppWrapper("aw", "ns").
@@ -223,7 +221,6 @@ func TestPodSets(t *testing.T) {
 					PodIndexLabel(new("batch.kubernetes.io/job-completion-index")).
 					Obj(),
 			},
-			featureGates: map[featuregate.Feature]bool{features.TopologyAwareScheduling: true},
 		},
 		"with fewer PodSetInfos than PodSets": {
 			job: testingappwrapper.MakeAppWrapper("aw", "ns").
@@ -245,7 +242,6 @@ func TestPodSets(t *testing.T) {
 					PodIndexLabel(new(kftraining.ReplicaIndexLabel)).
 					Obj(),
 			},
-			featureGates: map[featuregate.Feature]bool{features.TopologyAwareScheduling: true},
 		},
 		"with unconstrained topology annotation in PodSetInfos for a declared PodSet without a template": {
 			job: testingappwrapper.MakeAppWrapper("aw", "ns").
@@ -266,7 +262,6 @@ func TestPodSets(t *testing.T) {
 					PodSpec(batchJob.Spec.Template.Spec).
 					Obj(),
 			},
-			featureGates: map[featuregate.Feature]bool{features.TopologyAwareScheduling: true},
 		},
 		"with required and preferred topology annotation and unconstrained topology annotation in PodSetInfos": {
 			job: testingappwrapper.MakeAppWrapper("aw", "ns").
@@ -292,7 +287,6 @@ func TestPodSets(t *testing.T) {
 					PodIndexLabel(new(kftraining.ReplicaIndexLabel)).
 					Obj(),
 			},
-			featureGates: map[featuregate.Feature]bool{features.TopologyAwareScheduling: true},
 		},
 		"with unconstrained topology annotation set to false and unconstrained topology annotation in PodSetInfos": {
 			job: testingappwrapper.MakeAppWrapper("aw", "ns").
@@ -315,7 +309,6 @@ func TestPodSets(t *testing.T) {
 					PodIndexLabel: new("batch.kubernetes.io/job-completion-index"),
 				},
 			}},
-			featureGates: map[featuregate.Feature]bool{features.TopologyAwareScheduling: true},
 		},
 		"without unconstrained topology request if TAS is disabled": {
 			job: testingappwrapper.MakeAppWrapper("aw", "ns").

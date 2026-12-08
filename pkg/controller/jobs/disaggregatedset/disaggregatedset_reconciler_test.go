@@ -623,6 +623,14 @@ func TestReconciler(t *testing.T) {
 			pods:          []corev1.Pod{*prefillPod.Clone().Obj()},
 			wantWorkloads: []kueue.Workload{*baseWorkload.Clone().Obj()},
 			wantPods:      []corev1.Pod{*adoptedPrefillPod.Clone().Obj()},
+			wantEvents: []utiltesting.EventRecord{
+				{
+					Key:       types.NamespacedName{Name: testDS, Namespace: testNS},
+					EventType: corev1.EventTypeWarning,
+					Reason:    jobframework.ReasonFailedCreateWorkload,
+					Message:   "Failed to create Workload: create failed",
+				},
+			},
 		},
 		"does not adopt a Pod whose LeaderWorkerSet belongs to another DisaggregatedSet": {
 			ds: baseDS.Clone().Obj(),

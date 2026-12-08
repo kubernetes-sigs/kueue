@@ -47,7 +47,6 @@ import (
 	"sigs.k8s.io/kueue/pkg/util/roletracker"
 	"sigs.k8s.io/kueue/pkg/workload"
 	"sigs.k8s.io/kueue/pkg/workload/concurrentadmission"
-	workloadfinish "sigs.k8s.io/kueue/pkg/workload/finish"
 )
 
 var (
@@ -253,7 +252,7 @@ func (m *Manager) AddFinishedWorkload(wl *kueue.Workload) {
 func (m *Manager) addFinishedWorkloadWithoutLock(wl *kueue.Workload) {
 	wlKey := workload.Key(wl)
 
-	if !workloadfinish.IsFinished(wl) {
+	if !workload.IsFinished(wl) {
 		return
 	}
 
@@ -300,23 +299,50 @@ func (m *Manager) deleteFinishedWorkloadWithoutLock(wlKey workload.Reference) {
 	reportCQFinishedWorkloads(cq, m.roleTracker, m.customLabels)
 }
 
+// AddOrUpdateCohort adds the Cohort or updates its parent, and requeues the
+// inadmissible workloads of its tree. When the Cohort moves to another tree,
+// the tree it leaves is requeued too, since its quota is freed there.
 func (m *Manager) AddOrUpdateCohort(ctx context.Context, cohort *kueue.Cohort) {
 	m.Lock()
 	defer m.Unlock()
 	cohortName := kueue.CohortReference(cohort.Name)
 
+	oldRoot, hadRoot := hierarchy.RootCohortName(m.hm.Cohort(cohortName))
 	m.hm.AddCohort(cohortName)
 	m.hm.UpdateCohortEdge(cohortName, cohort.Spec.ParentName)
-	c := m.hm.Cohort(cohortName)
-	if !hierarchy.HasCycle(c) {
-		m.requeuer.notifyCohort(c.getRootUnsafe().GetName())
+	newRoot, hasRoot := hierarchy.RootCohortName(m.hm.Cohort(cohortName))
+	if hasRoot {
+		m.requeuer.notifyCohort(newRoot)
+	}
+	if hadRoot && oldRoot != newRoot {
+		m.requeuer.notifyCohort(oldRoot)
 	}
 }
 
+// DeleteCohort removes the explicit Cohort and requeues inadmissible workloads
+// in the tree it left and in its implicit replacement, if they still exist.
 func (m *Manager) DeleteCohort(cohortName kueue.CohortReference) {
 	m.Lock()
 	defer m.Unlock()
+
+	c := m.hm.Cohort(cohortName)
+	if c == nil || !c.IsExplicit() {
+		return
+	}
+	var parentName kueue.CohortReference
+	if parent := c.Parent(); parent != nil {
+		parentName = parent.GetName()
+	}
+
 	m.hm.DeleteCohort(cohortName)
+
+	parentRoot, hasParentRoot := hierarchy.RootCohortName(m.hm.Cohort(parentName))
+	if hasParentRoot {
+		m.requeuer.notifyCohort(parentRoot)
+	}
+	if replacementRoot, ok := hierarchy.RootCohortName(m.hm.Cohort(cohortName)); ok && (!hasParentRoot || replacementRoot != parentRoot) {
+		m.requeuer.notifyCohort(replacementRoot)
+	}
 }
 
 func (m *Manager) AddClusterQueue(ctx context.Context, cq *kueue.ClusterQueue) error {
@@ -417,6 +443,9 @@ func (m *Manager) IsConcurrentAdmissionParentWithoutLock(wl *kueue.Workload) boo
 	return m.ConcurrentAdmissionEnabledWithoutLock(cqName) && !concurrentadmission.IsVariant(wl)
 }
 
+// UpdateClusterQueue updates the ClusterQueue and its place in the Cohort
+// tree. With requeueInadmissibleWorkloads, it requeues the inadmissible
+// workloads of its tree, and of the tree it left if it moved.
 func (m *Manager) UpdateClusterQueue(cq *kueue.ClusterQueue, requeueInadmissibleWorkloads bool) error {
 	m.Lock()
 	defer m.Unlock()
@@ -431,6 +460,7 @@ func (m *Manager) UpdateClusterQueue(cq *kueue.ClusterQueue, requeueInadmissible
 	if err := cqImpl.Update(cq); err != nil {
 		return err
 	}
+	oldRoot, hadRoot := hierarchy.RootCohortName(cqImpl.Parent())
 	m.hm.UpdateClusterQueueEdge(cqName, cq.Spec.CohortName)
 
 	if requeueInadmissibleWorkloads {
@@ -438,6 +468,11 @@ func (m *Manager) UpdateClusterQueue(cq *kueue.ClusterQueue, requeueInadmissible
 		// Immediate broadcast is no-op, as there are no workloads
 		// to process.
 		notifyRetryInadmissibleWithoutLock(m, sets.New(cqName))
+		// A ClusterQueue that moved to another tree frees the quota it used
+		// in the tree it left.
+		if newRoot, _ := hierarchy.RootCohortName(cqImpl.Parent()); hadRoot && oldRoot != newRoot {
+			m.requeuer.notifyCohort(oldRoot)
+		}
 	}
 	becameActive := !oldActive && cqImpl.Active()
 	// CQ readiness changes the metric classification even if no workload moves.
@@ -448,15 +483,29 @@ func (m *Manager) UpdateClusterQueue(cq *kueue.ClusterQueue, requeueInadmissible
 	return nil
 }
 
-func (m *Manager) RebuildClusterQueue(log logr.Logger, cq *kueue.ClusterQueue, lqName string) error {
+// UpdateLocalQueueAfsUsage commits a sample and restores heap order for a
+// registered LocalQueue before scheduling can pop another Workload.
+// update must only compute the new ledger entry.
+func (m *Manager) UpdateLocalQueueAfsUsage(
+	log logr.Logger,
+	lqKey queue.LocalQueueReference,
+	update func(queueafs.UsageLedgerEntry, bool) queueafs.UsageLedgerEntry,
+) (queueafs.UsageLedgerEntry, error) {
 	m.Lock()
 	defer m.Unlock()
-	cqImpl := m.hm.ClusterQueue(kueue.ClusterQueueReference(cq.Name))
-	if cqImpl == nil {
-		return ErrClusterQueueDoesNotExist
+
+	entry := m.AfsUsageLedger.Update(lqKey, update)
+	lq := m.localQueues[lqKey]
+	if lq == nil {
+		return entry, nil
 	}
-	cqImpl.RebuildHeap(log, lqName)
-	return nil
+
+	cq := m.hm.ClusterQueue(lq.ClusterQueue)
+	if cq == nil {
+		return entry, ErrClusterQueueDoesNotExist
+	}
+	cq.RebuildHeap(log, string(lqKey))
+	return entry, nil
 }
 
 func (m *Manager) DeleteClusterQueue(log logr.Logger, cq *kueue.ClusterQueue) {
@@ -522,7 +571,7 @@ func (m *Manager) addLocalQueueLocked(ctx context.Context, q *kueue.LocalQueue) 
 			m.updateUnadmittedWorkloadWithoutLock(ctrl.LoggerFrom(ctx), &w)
 		}
 
-		if workloadfinish.IsFinished(&w) {
+		if workload.IsFinished(&w) {
 			m.addFinishedWorkloadWithoutLock(&w)
 		}
 
@@ -726,18 +775,24 @@ func (m *Manager) AddOrUpdateWorkload(ctx context.Context, log logr.Logger, w *k
 }
 
 func (m *Manager) AddOrUpdateWorkloadWithoutLock(ctx context.Context, log logr.Logger, w *kueue.Workload, opts ...workload.InfoOption) error {
+	wlKey := workload.Key(w)
+	qKey := queue.KeyFromWorkload(w)
+	assignedQueue, ok := m.workloadAssignedQueues[wlKey]
+	queueChanged := ok && assignedQueue != qKey
+
 	if m.IsConcurrentAdmissionParentWithoutLock(w) {
+		// Only the Variants of a Parent are queued. A Workload that moved from
+		// a LocalQueue without ConcurrentAdmission is still queued there.
+		if queueChanged {
+			m.deleteAndForgetWorkloadWithoutLock(log, wlKey)
+		}
 		return nil
 	}
 	if !workload.IsAdmissible(w) {
 		return errWorkloadIsInadmissible
 	}
 
-	wlKey := workload.Key(w)
-	qKey := queue.KeyFromWorkload(w)
-
-	assignedQueue, ok := m.workloadAssignedQueues[wlKey]
-	if ok && assignedQueue != qKey {
+	if queueChanged {
 		m.deleteAndForgetWorkloadWithoutLock(log, wlKey)
 	}
 
@@ -831,6 +886,11 @@ func (m *Manager) requeueWorkloadLocked(ctx context.Context, info *workload.Info
 		if features.Enabled(features.UnadmittedWorkloadsObservability) {
 			m.updateUnadmittedWorkloadWithoutLock(log, &w)
 		}
+	}
+	// The workload became a Parent while it was checked out, for example by
+	// moving to a LocalQueue with ConcurrentAdmission. Only its Variants are queued.
+	if m.IsConcurrentAdmissionParentWithoutLock(&w) {
+		return false, nil
 	}
 
 	q := m.localQueues[qKey]

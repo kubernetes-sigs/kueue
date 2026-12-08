@@ -532,7 +532,7 @@ func TestSnapshotStableWithConcurrentFSUpdates(t *testing.T) {
 			case <-stop:
 				return
 			default:
-				afsUsageLedger.PushPenalty("default/lq1", "default/toggle", corev1.ResourceList{resourceGPU: resource.MustParse("100")}, now)
+				afsUsageLedger.PushPenalty("default/lq1", "default/toggle", queueafs.UsageFromResourceList(corev1.ResourceList{resourceGPU: resource.MustParse("100")}), now)
 				afsUsageLedger.SubPenalty("default/lq1", "default/toggle")
 			}
 		}
@@ -2316,8 +2316,6 @@ func TestPushOrUpdateRespectsInadmissibleHashes(t *testing.T) {
 }
 
 func TestQueueInadmissibleWorkloadsClearsHashes(t *testing.T) {
-	features.SetFeatureGateDuringTest(t, features.SchedulingEquivalenceHashing, true)
-
 	ctx, log := utiltesting.ContextWithLog(t)
 	cq := newClusterQueueImpl(ctx, nil, defaultOrdering, testingclock.NewFakeClock(time.Now()))
 	cq.queueingStrategy = kueue.BestEffortFIFO
@@ -2385,7 +2383,6 @@ func TestRequeueHashTriggerByReason(t *testing.T) {
 
 	for name, tc := range tests {
 		t.Run(name, func(t *testing.T) {
-			features.SetFeatureGateDuringTest(t, features.SchedulingEquivalenceHashing, true)
 			ctx, log := utiltesting.ContextWithLog(t)
 			cq, _ := newClusterQueue(ctx,
 				&kueue.ClusterQueue{
@@ -2411,7 +2408,6 @@ func TestRequeueHashTriggerByReason(t *testing.T) {
 }
 
 func TestGetNoFitReason(t *testing.T) {
-	features.SetFeatureGateDuringTest(t, features.SchedulingEquivalenceHashing, true)
 	cases := map[string]struct {
 		conditionReason        string
 		requeueReason          RequeueReason

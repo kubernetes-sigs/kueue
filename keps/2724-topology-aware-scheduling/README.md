@@ -1538,11 +1538,14 @@ Sometimes node failures are only transient and the node might recover, and so re
 immediately to NotReady condition could result in unnecessary node replacements.
 
 For that reason we introduce two heuristics for marking nodes to replace for a given workload:
-1. when the node is NotReady for over 30s (the default until v0.19; see
+1. when the node is NotReady for over 30s (the default until v0.19; removed in v0.21; see
 [Sunsetting fixed-time marking](#sunsetting-fixed-time-marking-since-v019))
 2. when the node is NotReady and all of the workload's Pods scheduled on that node are terminated
 or terminating (used when the `TASReplaceNodeOnPodTermination` feature gate is enabled which is
-available starting with Kueue v0.13; the only heuristic since v0.19)
+available starting with Kueue v0.13; the default since v0.19)
+
+For heuristic 1, Kueue counts the 30s from the `lastTransitionTime` of the node's Ready
+condition, so a change from `False` to `Unknown` restarts the count.
 
 For the future releases we are going to consider API configuration for the approach, but first we
 would like to collect more user feedback using the feature gates while in Alpha.
@@ -1553,15 +1556,15 @@ Marking a node failed after a fixed NotReady duration is premature in principle:
 node can become Ready again after an arbitrary amount of time, and while the
 workload's Pods are still running on it, a recomputed assignment diverges from where
 the Pods actually run and corrupts per-node capacity accounting. Heuristic 2 (pod
-termination) is therefore the only marking trigger since v0.19.
+termination) is therefore the default marking trigger since v0.19.
 
-The fixed-time heuristic is retained behind the
-`TASReplaceNodeDueToNotReadyOverFixedTime` feature gate: Beta (enabled by default)
-in v0.17 and v0.18 backports, Deprecated (disabled by default) since v0.19, with
-removal planned in v0.21. While that gate is enabled, the interplay with
-`TASReplaceNodeOnPodTermination` is unchanged from v0.14; once it is disabled,
-disabling `TASReplaceNodeOnPodTermination` retains the fixed-time marking. Nodes that are deleted or lack a Ready condition are still marked
-immediately in all configurations.
+The `TASReplaceNodeDueToNotReadyOverFixedTime` feature gate kept the fixed-time
+heuristic available during the transition. It was Beta (enabled by default) in v0.17
+and v0.18 backports, Deprecated (disabled by default) in v0.19 and v0.20, and was
+removed in v0.21. Since v0.21, Kueue does not wait a fixed NotReady duration in any
+configuration. When `TASReplaceNodeOnPodTermination` is disabled, a node is marked as
+soon as it is NotReady, regardless of Pod state. Nodes that are deleted or lack a Ready
+condition are still marked immediately in all configurations.
 
 Kueue tries to find a replacement for a failed node until success (or until it gets
 evicted by e.g. `waitForPodsReady.recoveryTimeout`). One can limit the number of retries
@@ -1686,7 +1689,7 @@ Requiring to set the TAS annotations (see [User facing API](#user-facing-api))
 on every PodSet creates a friction for adoption of TAS, and a point of failure.
 
 In order to reduce friction we assume that TAS is used for scheduling workloads
-targetting CQs with only TAS Resource Flavors (RFs with the `spec.topologyName`
+targeting CQs with only TAS Resource Flavors (RFs with the `spec.topologyName`
 field specified).
 
 A PodSet scheduled with TAS without the explicit annotation is handled as
@@ -1795,7 +1798,7 @@ when a Workload still fits in quota but fails the TAS placement check after acco
 previously evaluated Workloads. During this recomputation, the PodSet-to-ResourceFlavor assignment
 remains sticky so that the quota calculations made earlier in the cycle remain valid.
 This behavior was introduced in 0.19.0 and guarded by the `TASRecomputeAssignmentWithinSchedulingCycle`
-feature gate (enabled by defualt as Beta). The fix is also cherry-picked to 0.17.6 and 0.18.2.
+feature gate (enabled by default as Beta). The fix is also cherry-picked to 0.17.6 and 0.18.2.
 
 ### Two-level Topology Aware scheduling
 In consideration of a [Story 5](#story-5) a two-level scheduling is introduced.
@@ -1952,7 +1955,7 @@ in some applications, a more balanced placement (6,6) would be more efficient. S
 all-to-all communication procedures (e.g. Allgather) since more balanced placement leads to more efficient
 cross-domain traffic.
 
-In the first implemetation, we propose to perform the balanced algorithm only on two consequtive levels indicated
+In the first implementation, we propose to perform the balanced algorithm only on two consecutive levels indicated
 by the user with the `preferred` flag. Let L be the level indicated by the `preferred` flag. We assume that the
 request must fit within a single domain on level L-1 and otherwise we fallback to the standard algorithm. The above
 assumptions are motivated by the application of the balanced placement algorithm to all-to-all communication
@@ -1977,7 +1980,7 @@ The algorithm could be summarized as follows:
 6. On level L+1 find an optimal subset of children of domains from step 5 that fit the request:
    - first minimize the size of the subset
    - secondly minimize the total capacity of the subset
-7. For the subset found in step 6, place the pods by first placing T pods on each domain, and then distribute the rest abritrarily.
+7. For the subset found in step 6, place the pods by first placing T pods on each domain, and then distribute the rest arbitrarily.
 ```
 
 The balancing algorithm will support all the job types currently supported by TAS including:

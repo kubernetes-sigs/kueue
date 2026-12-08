@@ -17,8 +17,6 @@ package afs
 import (
 	"time"
 
-	corev1 "k8s.io/api/core/v1"
-
 	utilqueue "sigs.k8s.io/kueue/pkg/util/queue"
 )
 
@@ -27,7 +25,7 @@ import (
 // cannot stack a second penalty. now stamps a newly created entry's LastUpdate so
 // the first decay elapses from the push rather than from the zero time; such an
 // entry carries StatusAccounted=false so the persisted status is still merged.
-func (a *AfsUsageLedger) PushPenalty(lqKey utilqueue.LocalQueueReference, wlKey WorkloadReference, penalty corev1.ResourceList, now time.Time) {
+func (a *AfsUsageLedger) PushPenalty(lqKey utilqueue.LocalQueueReference, wlKey WorkloadReference, penalty Usage, now time.Time) {
 	a.entries.Update(lqKey, func(entry UsageLedgerEntry, found bool) UsageLedgerEntry {
 		if !found {
 			entry.LastUpdate = now
@@ -42,8 +40,8 @@ func (a *AfsUsageLedger) PushPenalty(lqKey utilqueue.LocalQueueReference, wlKey 
 // Without a record it is a true no-op: nothing is deducted from other
 // Workloads, and no entry is materialized for a LocalQueue that has none — the
 // LocalQueue may already be deleted.
-func (a *AfsUsageLedger) SubPenalty(lqKey utilqueue.LocalQueueReference, wlKey WorkloadReference) corev1.ResourceList {
-	var removed corev1.ResourceList
+func (a *AfsUsageLedger) SubPenalty(lqKey utilqueue.LocalQueueReference, wlKey WorkloadReference) Usage {
+	var removed Usage
 	a.entries.UpdateIfPresent(lqKey, func(entry UsageLedgerEntry) UsageLedgerEntry {
 		entry, removed = entry.WithoutPenalty(wlKey)
 		return entry
@@ -53,10 +51,10 @@ func (a *AfsUsageLedger) SubPenalty(lqKey utilqueue.LocalQueueReference, wlKey W
 
 // PeekPenalty returns the penalties awaiting settlement for a LocalQueue,
 // read-only: the returned map is shared with the ledger, not a copy.
-func (a *AfsUsageLedger) PeekPenalty(lqKey utilqueue.LocalQueueReference) corev1.ResourceList {
+func (a *AfsUsageLedger) PeekPenalty(lqKey utilqueue.LocalQueueReference) Usage {
 	entry, found := a.entries.Get(lqKey)
 	if !found {
-		return corev1.ResourceList{}
+		return Usage{}
 	}
 	return entry.pendingPenalty
 }

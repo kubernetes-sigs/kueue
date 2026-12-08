@@ -32,6 +32,7 @@ import (
 
 	configapi "sigs.k8s.io/kueue/apis/config/v1beta2"
 	kueue "sigs.k8s.io/kueue/apis/kueue/v1beta2"
+	"sigs.k8s.io/kueue/pkg/constants"
 	podconstants "sigs.k8s.io/kueue/pkg/controller/jobs/pod/constants"
 	"sigs.k8s.io/kueue/pkg/features"
 	"sigs.k8s.io/kueue/pkg/metrics"
@@ -429,7 +430,7 @@ func TestSpecShape(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			got, present := SpecShape(tc.podSpec)["resources"]
 			if present != tc.wantPresent {
-				t.Fatalf("Unexpected presence of \"resources\" key: want %v, got %v", tc.wantPresent, present)
+				t.Fatalf(`Unexpected presence of "resources" key: want %v, got %v`, tc.wantPresent, present)
 			}
 			if diff := cmp.Diff(tc.wantResources, got); diff != "" {
 				t.Errorf("Unexpected resources shape (-want,+got):\n%s", diff)
@@ -554,6 +555,47 @@ func TestRecordPodSchedulingGateRemovalSecondsReplicaRole(t *testing.T) {
 	}
 }
 
+func TestPodGroupNameFromMeta(t *testing.T) {
+	features.SetFeatureGateDuringTest(t, features.WorkloadIdentifierAnnotations, false)
+	cases := map[string]struct {
+		pod  *corev1.Pod
+		want string
+	}{
+		"pod without group name": {
+			pod: testingpod.MakePod("pod", "ns").Obj(),
+		},
+		"label only": {
+			pod:  testingpod.MakePod("pod", "ns").GroupNameLabel("group-1").Obj(),
+			want: "group-1",
+		},
+		"annotation only": {
+			pod:  testingpod.MakePod("pod", "ns").GroupNameAnnotation("group-2").Obj(),
+			want: "group-2",
+		},
+		"annotation takes precedence over label": {
+			pod: testingpod.MakePod("pod", "ns").
+				GroupNameLabel("group-from-label").
+				GroupNameAnnotation("group-from-annotation").Obj(),
+			want: "group-from-annotation",
+		},
+		"empty annotation falls back to label": {
+			pod: testingpod.MakePod("pod", "ns").
+				GroupNameLabel("group-from-label").
+				GroupNameAnnotation("").Obj(),
+			want: "group-from-label",
+		},
+	}
+
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			got := PodGroupNameFromMeta(tc.pod.Annotations, tc.pod.Labels)
+			if diff := cmp.Diff(tc.want, got); diff != "" {
+				t.Errorf("Unexpected group name (-want,+got):\n%s", diff)
+			}
+		})
+	}
+}
+
 func TestGetPodGroupName(t *testing.T) {
 	cases := map[string]struct {
 		featureGates map[featuregate.Feature]bool
@@ -570,7 +612,6 @@ func TestGetPodGroupName(t *testing.T) {
 			want: "group-1",
 		},
 		"pod with group name annotation and WorkloadIdentifierAnnotations enabled": {
-			featureGates: map[featuregate.Feature]bool{features.WorkloadIdentifierAnnotations: true},
 			pod: testingpod.MakePod("pod", "ns").
 				Annotation(podconstants.GroupNameAnnotation, "group-2").
 				Obj(),
@@ -584,7 +625,6 @@ func TestGetPodGroupName(t *testing.T) {
 			want: "",
 		},
 		"pod with both label and annotation and WorkloadIdentifierAnnotations enabled prefers annotation": {
-			featureGates: map[featuregate.Feature]bool{features.WorkloadIdentifierAnnotations: true},
 			pod: testingpod.MakePod("pod", "ns").
 				GroupNameLabel("group-from-label").
 				Annotation(podconstants.GroupNameAnnotation, "group-from-annotation").
@@ -592,7 +632,6 @@ func TestGetPodGroupName(t *testing.T) {
 			want: "group-from-annotation",
 		},
 		"pod with both label and empty annotation and WorkloadIdentifierAnnotations enabled falls back to label": {
-			featureGates: map[featuregate.Feature]bool{features.WorkloadIdentifierAnnotations: true},
 			pod: testingpod.MakePod("pod", "ns").
 				GroupNameLabel("group-from-label").
 				Annotation(podconstants.GroupNameAnnotation, "").
@@ -703,6 +742,31 @@ func TestRecordPodSchedulingGateRemovalSecondsCustomLabels(t *testing.T) {
 			got := testingmetrics.CollectFilteredGaugeVec(metrics.PodSchedulingGateRemovalSeconds, tc.wantLabels)
 			if len(got) != 1 {
 				t.Errorf("recorded %d series matching %v, want 1", len(got), tc.wantLabels)
+			}
+		})
+	}
+}
+
+func TestPodSetName(t *testing.T) {
+	cases := map[string]struct {
+		pod  *corev1.Pod
+		want kueue.PodSetReference
+	}{
+		"nil labels": {
+			pod: testingpod.MakePod("p", "ns").Obj(),
+		},
+		"label absent": {
+			pod: testingpod.MakePod("p", "ns").Label("other", "val").Obj(),
+		},
+		"label present": {
+			pod:  testingpod.MakePod("p", "ns").Label(constants.PodSetLabel, "worker").Obj(),
+			want: "worker",
+		},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			if diff := cmp.Diff(tc.want, PodSetName(tc.pod)); diff != "" {
+				t.Errorf("Unexpected PodSet name (-want,+got):\n%s", diff)
 			}
 		})
 	}

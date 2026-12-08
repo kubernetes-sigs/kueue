@@ -20,7 +20,7 @@ import (
 	"errors"
 	"io"
 
-	"k8s.io/apimachinery/pkg/api/meta"
+	apimeta "k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/util/duration"
@@ -105,5 +105,5 @@ func (p *listLocalQueuePrinter) printLocalQueue(localQueue *kueue.LocalQueue) me
 }
 
 func isLocalQueueActive(lq *kueue.LocalQueue) bool {
-	return meta.IsStatusConditionTrue(lq.Status.Conditions, kueue.LocalQueueActive)
+	return apimeta.IsStatusConditionTrue(lq.Status.Conditions, kueue.LocalQueueActive)
 }

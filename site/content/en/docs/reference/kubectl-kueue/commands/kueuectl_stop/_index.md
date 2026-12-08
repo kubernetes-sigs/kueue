@@ -21,6 +21,12 @@ Stop the resource
 ```
   # Stop the workload
   kueuectl stop workload my-workload
+  
+  # Stop the localqueue
+  kueuectl stop localqueue my-localqueue
+  
+  # Stop the clusterqueue
+  kueuectl stop clusterqueue my-clusterqueue
 ```
 
 

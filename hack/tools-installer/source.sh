@@ -35,21 +35,8 @@ go_identity=$("$go_cmd" env GOVERSION GOHOSTOS GOHOSTARCH GOFLAGS | tr '\n' ' ')
 identity="$module $package $version $go_identity CGO_ENABLED=${CGO_ENABLED:-default}"
 marker="$binary.source-version"
 
-sha256() {
-    local output digest
-    if command -v sha256sum >/dev/null 2>&1; then
-        if ! output=$(sha256sum "$1"); then
-            return 1
-        fi
-    else
-        if ! output=$(shasum -a 256 "$1"); then
-            return 1
-        fi
-    fi
-    digest=${output%% *}
-    [[ "$digest" =~ ^[[:xdigit:]]{64}$ ]] || return 1
-    printf '%s\n' "$digest"
-}
+# shellcheck source=hack/tools-installer/common.sh
+source "$(dirname "${BASH_SOURCE[0]}")/common.sh"
 
 if [[ -x "$binary" && -f "$marker" ]]; then
     digest=$(sha256 "$binary") || digest=

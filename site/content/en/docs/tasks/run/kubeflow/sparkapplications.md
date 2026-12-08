@@ -32,7 +32,7 @@ Check [the Spark Operator installation guide](https://www.kubeflow.org/docs/comp
 {{% alert title="Note" color="primary" %}}
 In order to use SparkApplication integration, you must install [Spark Operator](https://github.com/kubeflow/spark-operator) [v2.4.0](https://github.com/kubeflow/spark-operator/releases/tag/v2.4.0) or above.
 
-Please also remember belows:
+Please also remember the following:
 - You will have to activate namespaces that you will deploy SparkApplication as described in [the official installation docs](https://www.kubeflow.org/docs/components/spark-operator/getting-started/#about-spark-job-namespaces).
 - You will have to create spark serviceaccount and attach a proper role beforehand. Please refer to [Spark Operator's Getting Started Guide](https://www.kubeflow.org/docs/components/spark-operator/getting-started/#about-the-service-account-for-driver-pods) for details.
 {{% /alert %}}
@@ -93,8 +93,23 @@ Kueue uses `spec.type` to decide whether an application is a Python or R applica
 decides based on the extension of `spec.mainApplicationFile`. Make sure they agree, otherwise the
 default memory overhead factor reserved by Kueue will differ from the one Spark applies.
 
+For Spark 3.0.0 and later, Kueue includes resource requests from init containers in inline Pod templates
+(`spec.driver.template.spec.initContainers` and `spec.executor.template.spec.initContainers`) when
+reserving quota. Template init containers are considered before role-level init containers; duplicates
+with the same name and image are counted only once.
+
 Resources set through Spark Pod template files (`spark.kubernetes.driver.podTemplateFile` and
-`spark.kubernetes.executor.podTemplateFile`) are not taken into account.
+`spark.kubernetes.executor.podTemplateFile`) are not taken into account. Other inline template fields,
+such as sidecar containers, resource claims, and referenced volumes, are not yet fully accounted for
+(see [#19863](https://github.com/kubernetes-sigs/kueue/issues/19863)).
+
+After an upgrade, new or readmitted SparkApplications may need more quota and remain pending until
+sufficient quota is available. Existing running applications with legacy reservations keep those
+reservations while their PodSets otherwise match.
+
+If an inline template and a role-level init container were identical at admission, changing only
+the template's resource request can leave the running application with its existing reservation.
+A fresh admission uses the updated template request.
 {{% /alert %}}
 
 ### d. Dynamic allocation

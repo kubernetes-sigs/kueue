@@ -25,7 +25,7 @@ import (
 	ctrlclient "sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 
-	kueueapi "sigs.k8s.io/kueue/apis/kueue/v1beta2"
+	kueue "sigs.k8s.io/kueue/apis/kueue/v1beta2"
 )
 
 func TestFetchLocalQueues(t *testing.T) {
@@ -117,7 +117,7 @@ func TestFetchLocalQueueDetails(t *testing.T) {
 				return
 			}
 
-			lq := got.(*kueueapi.LocalQueue)
+			lq := got.(*kueue.LocalQueue)
 			if lq.Namespace != tc.namespace || lq.Name != tc.name {
 				t.Errorf("got %s/%s, want %s/%s", lq.Namespace, lq.Name, tc.namespace, tc.name)
 			}

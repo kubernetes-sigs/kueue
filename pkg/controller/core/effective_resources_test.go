@@ -35,7 +35,6 @@ import (
 	schdcache "sigs.k8s.io/kueue/pkg/cache/scheduler"
 	"sigs.k8s.io/kueue/pkg/controller/core/indexer"
 	"sigs.k8s.io/kueue/pkg/dra"
-	"sigs.k8s.io/kueue/pkg/features"
 	preemptexpectations "sigs.k8s.io/kueue/pkg/scheduler/preemption/expectations"
 	utiltesting "sigs.k8s.io/kueue/pkg/util/testing"
 	utiltestingapi "sigs.k8s.io/kueue/pkg/util/testing/v1beta2"
@@ -50,8 +49,6 @@ import (
 // A fake client makes that intervening change deterministic without depending
 // on informer timing or running the scheduler.
 func TestWorkloadReconcilerPreservesDRAResourceSnapshotWhenQueueing(t *testing.T) {
-	features.SetFeatureGateDuringTest(t, features.KueueDRAIntegration, true)
-	features.SetFeatureGateDuringTest(t, features.KueueDRAIntegrationExtendedResource, true)
 	cases := map[string]struct {
 		requeueAfterBackoff bool
 		preprocessingRead   int
@@ -134,7 +131,7 @@ func TestWorkloadReconcilerPreservesDRAResourceSnapshotWhenQueueing(t *testing.T
 				t.Fatalf("queued Infos = %d, want 1", len(infos))
 			}
 			qty := infos[0].PodSpec(0).Containers[0].Resources.Requests[gpu]
-			if qty.Cmp(resource.MustParse("1")) != 0 {
+			if !qty.Equal(resource.MustParse("1")) {
 				t.Errorf("queued view uses %s GPU, but DRA processed 1", qty.String())
 			}
 			if got := infos[0].TotalRequests[0].Requests.ResourceValue("logical-gpu"); got.CmpInt64(1) != 0 {
@@ -154,8 +151,6 @@ func TestWorkloadReconcilerPreservesDRAResourceSnapshotWhenQueueing(t *testing.T
 // DRA check on every Workload event reads the namespace defaults only when a
 // DeviceClass backs an extended resource.
 func TestNeedsDRAReconcileReadsDefaultsOnlyWithBackedResources(t *testing.T) {
-	features.SetFeatureGateDuringTest(t, features.KueueDRAIntegration, true)
-	features.SetFeatureGateDuringTest(t, features.KueueDRAIntegrationExtendedResource, true)
 	const gpu corev1.ResourceName = "example.com/gpu"
 	cases := map[string]struct {
 		backedResource bool

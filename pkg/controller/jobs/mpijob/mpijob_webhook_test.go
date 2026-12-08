@@ -852,7 +852,6 @@ func TestDefault(t *testing.T) {
 				ControllerName(kueue.MultiKueueControllerName).
 				Active(metav1.ConditionTrue).
 				Obj(),
-			featureGates:  map[featuregate.Feature]bool{features.MultiKueue: true},
 			wantManagedBy: new(kueue.MultiKueueControllerName),
 		},
 		"TestDefault_WithQueueLabel": {
@@ -876,14 +875,12 @@ func TestDefault(t *testing.T) {
 				ControllerName(kueue.MultiKueueControllerName).
 				Active(metav1.ConditionTrue).
 				Obj(),
-			featureGates:  map[featuregate.Feature]bool{features.MultiKueue: true},
 			wantManagedBy: new(kueue.MultiKueueControllerName),
 		},
 		"TestDefault_WithoutQueueLabel": {
 			mpiJob: &v2beta1.MPIJob{
 				Namespace: "default",
 			},
-			featureGates:  map[featuregate.Feature]bool{features.MultiKueue: true},
 			wantManagedBy: nil,
 		},
 		"TestDefault_InvalidQueueName": {
@@ -891,7 +888,6 @@ func TestDefault(t *testing.T) {
 				Labels:    map[string]string{constants.QueueLabel: "invalid-queue"},
 				Namespace: "default",
 			},
-			featureGates: map[featuregate.Feature]bool{features.MultiKueue: true},
 		},
 		"TestDefault_QueueNotFound": {
 			mpiJob: &v2beta1.MPIJob{
@@ -900,7 +896,6 @@ func TestDefault(t *testing.T) {
 				},
 				Namespace: "default",
 			},
-			featureGates: map[featuregate.Feature]bool{features.MultiKueue: true},
 		},
 		"TestDefault_AdmissionCheckNotFound": {
 			mpiJob: &v2beta1.MPIJob{
@@ -919,7 +914,6 @@ func TestDefault(t *testing.T) {
 					AdmissionChecks("non-existent-admission-check").
 					Obj(),
 			},
-			featureGates:  map[featuregate.Feature]bool{features.MultiKueue: true},
 			wantManagedBy: nil,
 		},
 		"TestDefault_MultiKueueFeatureDisabled": {
@@ -972,7 +966,6 @@ func TestDefault(t *testing.T) {
 				ControllerName(kueue.MultiKueueControllerName).
 				Active(metav1.ConditionTrue).
 				Obj(),
-			featureGates:  map[featuregate.Feature]bool{features.MultiKueue: true},
 			wantManagedBy: new("example.com/foo"),
 		},
 		"TestDefault_ClusterQueueWithoutAdmissionCheck": {
@@ -991,7 +984,6 @@ func TestDefault(t *testing.T) {
 				*utiltestingapi.MakeClusterQueue("cluster-queue").
 					Obj(),
 			},
-			featureGates:  map[featuregate.Feature]bool{features.MultiKueue: true},
 			wantManagedBy: nil,
 		},
 		"default lq is created, job doesn't have queue label": {
@@ -1303,6 +1295,11 @@ func TestDefault(t *testing.T) {
 					if err := queueManager.AddClusterQueue(ctx, &cq); err != nil {
 						t.Fatalf("Inserting clusterQueue %s in manager: %v", cq.Name, err)
 					}
+				}
+			}
+			for _, q := range tc.queues {
+				if err := cqCache.AddLocalQueue(&q); err != nil {
+					t.Fatalf("Inserting queue %s/%s in cache: %v", q.Namespace, q.Name, err)
 				}
 			}
 			webhook := &MpiJobWebhook{

@@ -22,13 +22,13 @@ import (
 	"html/template"
 	"io"
 	"os"
-	"os/user"
 	"path/filepath"
 	"slices"
 	"strings"
 
 	"github.com/spf13/cobra"
 	"github.com/spf13/pflag"
+	"k8s.io/client-go/util/homedir"
 )
 
 type Reference struct {
@@ -139,8 +139,8 @@ func htmlFuncMap(s string) template.HTML {
 
 func usageFuncMap(usage string) template.HTML {
 	usage = html.EscapeString(usage)
-	usage = strings.TrimSuffix(usage, "\\n")
-	usage = strings.ReplaceAll(usage, "\\n", "<br/>")
+	usage = strings.TrimSuffix(usage, `\n`)
+	usage = strings.ReplaceAll(usage, `\n`, "<br/>")
 	return htmlFuncMap(usage)
 }
 
@@ -232,7 +232,7 @@ func getNoOptDefVal(flag *pflag.Flag) string {
 
 	switch flag.Value.Type() {
 	case "string":
-		return fmt.Sprintf("[=\"%s\"]", flag.NoOptDefVal)
+		return fmt.Sprintf("[=%q]", flag.NoOptDefVal)
 	case "bool":
 		if flag.NoOptDefVal != "true" {
 			return fmt.Sprintf("[=%s]", flag.NoOptDefVal)
@@ -258,23 +258,27 @@ func getDefaultVal(flag *pflag.Flag) string {
 			}
 			// clean up kueuectl cache-dir flag value
 			if flag.Name == "cache-dir" {
-				myUser, err := user.Current()
-				if err == nil {
-					noprefix := strings.TrimPrefix(defaultVal, myUser.HomeDir)
-					defaultVal = fmt.Sprintf("$HOME%s", noprefix)
-				}
+				defaultVal = replaceHomeDir(defaultVal)
 			}
-			defaultVal = fmt.Sprintf("\"%s\"", defaultVal)
+			defaultVal = fmt.Sprintf("%q", defaultVal)
 		case "stringSlice":
 			// For string slices, the default value should not contain '[' ]r ']'
 			defaultVal = strings.TrimPrefix(defaultVal, "[")
 			defaultVal = strings.TrimSuffix(defaultVal, "]")
 			defaultVal = strings.ReplaceAll(defaultVal, " ", "")
-			defaultVal = fmt.Sprintf("\"%s\"", defaultVal)
+			defaultVal = fmt.Sprintf("%q", defaultVal)
 		}
 	}
 
 	return defaultVal
+}
+
+func replaceHomeDir(path string) string {
+	rel, err := filepath.Rel(homedir.HomeDir(), path)
+	if err != nil || !filepath.IsLocal(rel) {
+		return path
+	}
+	return filepath.ToSlash(filepath.Join("$HOME", rel))
 }
 
 func getLinks(cmd *cobra.Command, linkHandler func(string) string, indexFile bool) []Link {

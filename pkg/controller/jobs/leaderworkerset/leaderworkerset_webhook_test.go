@@ -17,6 +17,7 @@ limitations under the License.
 package leaderworkerset
 
 import (
+	"context"
 	"strings"
 	"testing"
 	"time"
@@ -28,6 +29,9 @@ import (
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/util/validation/field"
 	"k8s.io/component-base/featuregate"
+	ctrlcache "sigs.k8s.io/controller-runtime/pkg/cache"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 	"sigs.k8s.io/controller-runtime/pkg/webhook/admission"
 	leaderworkersetv1 "sigs.k8s.io/lws/api/leaderworkerset/v1"
 
@@ -901,7 +905,6 @@ func TestValidateCreate(t *testing.T) {
 			}.ToAggregate(),
 		},
 		"AdmissionGatedBy Annotation - single gate": {
-			featureGates: map[featuregate.Feature]bool{features.AdmissionGatedBy: true},
 			lws: testingleaderworkerset.MakeLeaderWorkerSet("test-lws", "").
 				Queue("test-queue").
 				LeaderTemplate(corev1.PodTemplateSpec{}).
@@ -909,7 +912,6 @@ func TestValidateCreate(t *testing.T) {
 				Obj(),
 		},
 		"AdmissionGatedBy Annotation - trailing space": {
-			featureGates: map[featuregate.Feature]bool{features.AdmissionGatedBy: true},
 			lws: testingleaderworkerset.MakeLeaderWorkerSet("test-lws", "").
 				Queue("test-queue").
 				LeaderTemplate(corev1.PodTemplateSpec{}).
@@ -917,7 +919,6 @@ func TestValidateCreate(t *testing.T) {
 				Obj(),
 		},
 		"AdmissionGatedBy Annotation - space before comma": {
-			featureGates: map[featuregate.Feature]bool{features.AdmissionGatedBy: true},
 			lws: testingleaderworkerset.MakeLeaderWorkerSet("test-lws", "").
 				Queue("test-queue").
 				LeaderTemplate(corev1.PodTemplateSpec{}).
@@ -925,7 +926,6 @@ func TestValidateCreate(t *testing.T) {
 				Obj(),
 		},
 		"AdmissionGatedBy Annotation - space after comma": {
-			featureGates: map[featuregate.Feature]bool{features.AdmissionGatedBy: true},
 			lws: testingleaderworkerset.MakeLeaderWorkerSet("test-lws", "").
 				Queue("test-queue").
 				LeaderTemplate(corev1.PodTemplateSpec{}).
@@ -933,7 +933,6 @@ func TestValidateCreate(t *testing.T) {
 				Obj(),
 		},
 		"AdmissionGatedBy Annotation - leading space": {
-			featureGates: map[featuregate.Feature]bool{features.AdmissionGatedBy: true},
 			lws: testingleaderworkerset.MakeLeaderWorkerSet("test-lws", "").
 				Queue("test-queue").
 				LeaderTemplate(corev1.PodTemplateSpec{}).
@@ -941,7 +940,6 @@ func TestValidateCreate(t *testing.T) {
 				Obj(),
 		},
 		"AdmissionGatedBy Annotation - multiple gates": {
-			featureGates: map[featuregate.Feature]bool{features.AdmissionGatedBy: true},
 			lws: testingleaderworkerset.MakeLeaderWorkerSet("test-lws", "").
 				Queue("test-queue").
 				LeaderTemplate(corev1.PodTemplateSpec{}).
@@ -949,7 +947,6 @@ func TestValidateCreate(t *testing.T) {
 				Obj(),
 		},
 		"invalid AdmissionGatedBy Annotation - invalid format": {
-			featureGates: map[featuregate.Feature]bool{features.AdmissionGatedBy: true},
 			lws: testingleaderworkerset.MakeLeaderWorkerSet("test-lws", "").
 				Queue("test-queue").
 				LeaderTemplate(corev1.PodTemplateSpec{}).
@@ -960,7 +957,6 @@ func TestValidateCreate(t *testing.T) {
 			}.ToAggregate(),
 		},
 		"invalid AdmissionGatedBy Annotation - duplicate gates": {
-			featureGates: map[featuregate.Feature]bool{features.AdmissionGatedBy: true},
 			lws: testingleaderworkerset.MakeLeaderWorkerSet("test-lws", "").
 				Queue("test-queue").
 				LeaderTemplate(corev1.PodTemplateSpec{}).
@@ -971,7 +967,6 @@ func TestValidateCreate(t *testing.T) {
 			}.ToAggregate(),
 		},
 		"invalid AdmissionGatedBy Annotation - gate name too long": {
-			featureGates: map[featuregate.Feature]bool{features.AdmissionGatedBy: true},
 			lws: testingleaderworkerset.MakeLeaderWorkerSet("test-lws", "").
 				Queue("test-queue").
 				LeaderTemplate(corev1.PodTemplateSpec{}).
@@ -982,7 +977,6 @@ func TestValidateCreate(t *testing.T) {
 			}.ToAggregate(),
 		},
 		"invalid AdmissionGatedBy Annotation - space in path component": {
-			featureGates: map[featuregate.Feature]bool{features.AdmissionGatedBy: true},
 			lws: testingleaderworkerset.MakeLeaderWorkerSet("test-lws", "").
 				Queue("test-queue").
 				LeaderTemplate(corev1.PodTemplateSpec{}).
@@ -993,7 +987,6 @@ func TestValidateCreate(t *testing.T) {
 			}.ToAggregate(),
 		},
 		"invalid AdmissionGatedBy Annotation - space in domain component": {
-			featureGates: map[featuregate.Feature]bool{features.AdmissionGatedBy: true},
 			lws: testingleaderworkerset.MakeLeaderWorkerSet("test-lws", "").
 				Queue("test-queue").
 				LeaderTemplate(corev1.PodTemplateSpec{}).
@@ -1004,7 +997,6 @@ func TestValidateCreate(t *testing.T) {
 			}.ToAggregate(),
 		},
 		"invalid AdmissionGatedBy Annotation - multiple gates where one is invalid": {
-			featureGates: map[featuregate.Feature]bool{features.AdmissionGatedBy: true},
 			lws: testingleaderworkerset.MakeLeaderWorkerSet("test-lws", "").
 				Queue("test-queue").
 				LeaderTemplate(corev1.PodTemplateSpec{}).
@@ -1033,7 +1025,6 @@ func TestValidateCreate(t *testing.T) {
 			wantErr: nil,
 		},
 		"AdmissionGatedBy Annotation with feature gate enabled - empty string": {
-			featureGates: map[featuregate.Feature]bool{features.AdmissionGatedBy: true},
 			lws: testingleaderworkerset.MakeLeaderWorkerSet("test-lws", "").
 				Queue("test-queue").
 				LeaderTemplate(corev1.PodTemplateSpec{}).
@@ -1142,8 +1133,10 @@ func TestValidateUpdate(t *testing.T) {
 		oldObj                     *leaderworkersetv1.LeaderWorkerSet
 		newObj                     *leaderworkersetv1.LeaderWorkerSet
 		featureGates               map[featuregate.Feature]bool
-		wantErr                    error
-		wantWarns                  admission.Warnings
+		// failLimitRangeList makes listing the LimitRanges fail, as before the cache of the manager starts.
+		failLimitRangeList bool
+		wantErr            error
+		wantWarns          admission.Warnings
 	}{
 		"no changes": {
 			oldObj: testingleaderworkerset.MakeLeaderWorkerSet("test-lws", "").
@@ -1204,7 +1197,6 @@ func TestValidateUpdate(t *testing.T) {
 			}.ToAggregate(),
 		},
 		"change size when managed": {
-			featureGates: map[featuregate.Feature]bool{features.LWSImmutableGroupSize: true},
 			oldObj: testingleaderworkerset.MakeLeaderWorkerSet("test-lws", "").
 				LeaderTemplate(corev1.PodTemplateSpec{}).
 				Queue("test-queue").
@@ -1236,7 +1228,6 @@ func TestValidateUpdate(t *testing.T) {
 				Obj(),
 		},
 		"same size when managed": {
-			featureGates: map[featuregate.Feature]bool{features.LWSImmutableGroupSize: true},
 			oldObj: testingleaderworkerset.MakeLeaderWorkerSet("test-lws", "").
 				LeaderTemplate(corev1.PodTemplateSpec{}).
 				Queue("test-queue").
@@ -1480,6 +1471,18 @@ func TestValidateUpdate(t *testing.T) {
 				},
 			}.ToAggregate(),
 		},
+		"allow changing the image without listing the LimitRanges when managed": {
+			failLimitRangeList: true,
+			oldObj: testingleaderworkerset.MakeLeaderWorkerSet("test-lws", "").
+				Queue("test-queue").
+				Request(corev1.ResourceCPU, "1").
+				Obj(),
+			newObj: testingleaderworkerset.MakeLeaderWorkerSet("test-lws", "").
+				Queue("test-queue").
+				Request(corev1.ResourceCPU, "1").
+				Image("new-image", nil).
+				Obj(),
+		},
 		"add init container with a LimitRange default above the effective requests when managed": {
 			featureGates: map[featuregate.Feature]bool{features.AllowMutatingContainersWhenEffectiveRequestsDontChange: true},
 			objs: []runtime.Object{
@@ -1515,6 +1518,56 @@ func TestValidateUpdate(t *testing.T) {
 				Request(corev1.ResourceCPU, "1").
 				WorkerTemplateSpecInitContainer(*utiltesting.MakeContainer().Name("init").Obj()).
 				Obj(),
+		},
+		"add leader template and init container with a LimitRange default above the effective requests of the workers when managed": {
+			objs: []runtime.Object{
+				utiltesting.MakeLimitRange("limits", "").WithValue("DefaultRequest", corev1.ResourceCPU, "2").Obj(),
+			},
+			oldObj: testingleaderworkerset.MakeLeaderWorkerSet("test-lws", "").
+				Queue("test-queue").
+				Request(corev1.ResourceCPU, "1").
+				Obj(),
+			newObj: testingleaderworkerset.MakeLeaderWorkerSet("test-lws", "").
+				LeaderTemplate(corev1.PodTemplateSpec{}).
+				Queue("test-queue").
+				Request(corev1.ResourceCPU, "1").
+				WorkerTemplateSpecInitContainer(*utiltesting.MakeContainer().Name("init").Obj()).
+				Obj(),
+			wantErr: field.ErrorList{
+				&field.Error{
+					Type:  field.ErrorTypeInvalid,
+					Field: leaderTemplatePath.String(),
+				},
+				&field.Error{
+					Type:  field.ErrorTypeForbidden,
+					Field: workerTemplatePath.Child("spec").String(),
+				},
+			}.ToAggregate(),
+		},
+		"remove leader template and add init container with a LimitRange default above the effective requests of the workers when managed": {
+			objs: []runtime.Object{
+				utiltesting.MakeLimitRange("limits", "").WithValue("DefaultRequest", corev1.ResourceCPU, "2").Obj(),
+			},
+			oldObj: testingleaderworkerset.MakeLeaderWorkerSet("test-lws", "").
+				LeaderTemplate(corev1.PodTemplateSpec{}).
+				Queue("test-queue").
+				Request(corev1.ResourceCPU, "1").
+				Obj(),
+			newObj: testingleaderworkerset.MakeLeaderWorkerSet("test-lws", "").
+				Queue("test-queue").
+				Request(corev1.ResourceCPU, "1").
+				WorkerTemplateSpecInitContainer(*utiltesting.MakeContainer().Name("init").Obj()).
+				Obj(),
+			wantErr: field.ErrorList{
+				&field.Error{
+					Type:  field.ErrorTypeInvalid,
+					Field: leaderTemplatePath.String(),
+				},
+				&field.Error{
+					Type:  field.ErrorTypeForbidden,
+					Field: workerTemplatePath.Child("spec").String(),
+				},
+			}.ToAggregate(),
 		},
 		"add sidecar container with requests when managed": {
 			featureGates: map[featuregate.Feature]bool{features.AllowMutatingContainersWhenEffectiveRequestsDontChange: true},
@@ -1656,44 +1709,6 @@ func TestValidateUpdate(t *testing.T) {
 					Field: leaderTemplatePath.Child("spec").String(),
 				},
 			}.ToAggregate(),
-		},
-		"change init container to a sidecar container when managed": {
-			featureGates: map[featuregate.Feature]bool{features.AllowMutatingContainersWhenEffectiveRequestsDontChange: true},
-			oldObj: testingleaderworkerset.MakeLeaderWorkerSet("test-lws", "").
-				Queue("test-queue").
-				Request(corev1.ResourceCPU, "1").
-				WorkerTemplateSpecInitContainer(*utiltesting.MakeContainer().Name("init").WithResourceReq(corev1.ResourceCPU, "500m").Obj()).
-				Obj(),
-			newObj: testingleaderworkerset.MakeLeaderWorkerSet("test-lws", "").
-				Queue("test-queue").
-				Request(corev1.ResourceCPU, "1").
-				WorkerTemplateSpecInitContainer(*utiltesting.MakeContainer().Name("init").AsSidecar().WithResourceReq(corev1.ResourceCPU, "500m").Obj()).
-				Obj(),
-		},
-		"raise init container limit without request when managed": {
-			featureGates: map[featuregate.Feature]bool{features.AllowMutatingContainersWhenEffectiveRequestsDontChange: true},
-			oldObj: testingleaderworkerset.MakeLeaderWorkerSet("test-lws", "").
-				Queue("test-queue").
-				Request(corev1.ResourceCPU, "1").
-				WorkerTemplateSpecInitContainer(*utiltesting.MakeContainer().Name("init").WithResourceLimit(corev1.ResourceCPU, "1").Obj()).
-				Obj(),
-			newObj: testingleaderworkerset.MakeLeaderWorkerSet("test-lws", "").
-				Queue("test-queue").
-				Request(corev1.ResourceCPU, "1").
-				WorkerTemplateSpecInitContainer(*utiltesting.MakeContainer().Name("init").WithResourceLimit(corev1.ResourceCPU, "2").Obj()).
-				Obj(),
-		},
-		"add limit without request to container when managed": {
-			featureGates: map[featuregate.Feature]bool{features.AllowMutatingContainersWhenEffectiveRequestsDontChange: true},
-			oldObj: testingleaderworkerset.MakeLeaderWorkerSet("test-lws", "").
-				Queue("test-queue").
-				Request(corev1.ResourceCPU, "1").
-				Obj(),
-			newObj: testingleaderworkerset.MakeLeaderWorkerSet("test-lws", "").
-				Queue("test-queue").
-				Request(corev1.ResourceCPU, "1").
-				Limit(corev1.ResourceMemory, "1Gi").
-				Obj(),
 		},
 		"move sidecar container before a larger init container when managed": {
 			featureGates: map[featuregate.Feature]bool{features.AllowMutatingContainersWhenEffectiveRequestsDontChange: true},
@@ -2191,7 +2206,6 @@ func TestValidateUpdate(t *testing.T) {
 			}.ToAggregate(),
 		},
 		"groupIdentity Hash when already managed and deleting": {
-			featureGates: map[featuregate.Feature]bool{features.SkipAncestorCheckForDeletedWorkloads: true},
 			oldObj: testingleaderworkerset.MakeLeaderWorkerSet("test-lws", "").
 				LeaderTemplate(corev1.PodTemplateSpec{}).
 				Queue("test-queue").
@@ -2769,7 +2783,6 @@ func TestValidateUpdate(t *testing.T) {
 			}.ToAggregate(),
 		},
 		"AdmissionGatedBy Annotation - reject adding gates after creation": {
-			featureGates: map[featuregate.Feature]bool{features.AdmissionGatedBy: true},
 			oldObj: testingleaderworkerset.MakeLeaderWorkerSet("test-lws", "").
 				Queue("test-queue").
 				LeaderTemplate(corev1.PodTemplateSpec{}).
@@ -2784,7 +2797,6 @@ func TestValidateUpdate(t *testing.T) {
 			}.ToAggregate(),
 		},
 		"AdmissionGatedBy Annotation - allow removing single gate": {
-			featureGates: map[featuregate.Feature]bool{features.AdmissionGatedBy: true},
 			oldObj: testingleaderworkerset.MakeLeaderWorkerSet("test-lws", "").
 				Queue("test-queue").
 				LeaderTemplate(corev1.PodTemplateSpec{}).
@@ -2796,7 +2808,6 @@ func TestValidateUpdate(t *testing.T) {
 				Obj(),
 		},
 		"AdmissionGatedBy Annotation - allow removing all gates": {
-			featureGates: map[featuregate.Feature]bool{features.AdmissionGatedBy: true},
 			oldObj: testingleaderworkerset.MakeLeaderWorkerSet("test-lws", "").
 				Queue("test-queue").
 				LeaderTemplate(corev1.PodTemplateSpec{}).
@@ -2808,7 +2819,6 @@ func TestValidateUpdate(t *testing.T) {
 				Obj(),
 		},
 		"AdmissionGatedBy Annotation - allow removing one gate from multiple": {
-			featureGates: map[featuregate.Feature]bool{features.AdmissionGatedBy: true},
 			oldObj: testingleaderworkerset.MakeLeaderWorkerSet("test-lws", "").
 				Queue("test-queue").
 				LeaderTemplate(corev1.PodTemplateSpec{}).
@@ -2821,7 +2831,6 @@ func TestValidateUpdate(t *testing.T) {
 				Obj(),
 		},
 		"AdmissionGatedBy Annotation - reject injecting new gates": {
-			featureGates: map[featuregate.Feature]bool{features.AdmissionGatedBy: true},
 			oldObj: testingleaderworkerset.MakeLeaderWorkerSet("test-lws", "").
 				Queue("test-queue").
 				LeaderTemplate(corev1.PodTemplateSpec{}).
@@ -2837,7 +2846,6 @@ func TestValidateUpdate(t *testing.T) {
 			}.ToAggregate(),
 		},
 		"AdmissionGatedBy Annotation - allow reordering gates": {
-			featureGates: map[featuregate.Feature]bool{features.AdmissionGatedBy: true},
 			oldObj: testingleaderworkerset.MakeLeaderWorkerSet("test-lws", "").
 				Queue("test-queue").
 				LeaderTemplate(corev1.PodTemplateSpec{}).
@@ -2858,10 +2866,20 @@ func TestValidateUpdate(t *testing.T) {
 				integrationManager.EnableIntegration(integration)
 			}
 			features.SetFeatureGatesDuringTest(t, tc.featureGates)
-			client := utiltesting.NewClientBuilder(leaderworkersetv1.AddToScheme).
+			clientBuilder := utiltesting.NewClientBuilder(leaderworkersetv1.AddToScheme).
 				WithIndex(&corev1.LimitRange{}, indexer.LimitRangeHasContainerOrPodType, indexer.IndexLimitRangeHasContainerOrPodType).
-				WithRuntimeObjects(tc.objs...).
-				Build()
+				WithRuntimeObjects(tc.objs...)
+			if tc.failLimitRangeList {
+				clientBuilder = clientBuilder.WithInterceptorFuncs(interceptor.Funcs{
+					List: func(ctx context.Context, c client.WithWatch, list client.ObjectList, opts ...client.ListOption) error {
+						if _, ok := list.(*corev1.LimitRangeList); ok {
+							return &ctrlcache.ErrCacheNotStarted{}
+						}
+						return c.List(ctx, list, opts...)
+					},
+				})
+			}
+			client := clientBuilder.Build()
 			wh := &Webhook{integrationManager: integrationManager, client: client, manageJobsWithoutQueueName: tc.manageJobsWithoutQueueName}
 
 			ctx, _ := utiltesting.ContextWithLog(t)

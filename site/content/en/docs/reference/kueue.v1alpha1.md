@@ -137,7 +137,7 @@ so that a CapacityProvider can refer to it.</p>
 <tr><td><code>kind</code><br/>string</td><td><code>MultiKueueCapacityProviderConfig</code></td></tr>
     
   
-<tr><td><code>spec,omitzero</code> <B>[Required]</B><br/>
+<tr><td><code>spec</code> <B>[Required]</B><br/>
 <a href="#kueue-x-k8s-io-v1alpha1-MultiKueueCapacityProviderConfigSpec"><code>MultiKueueCapacityProviderConfigSpec</code></a>
 </td>
 <td>
@@ -245,7 +245,10 @@ the workload is considered ready.</p>
    <p>timeoutSeconds is how long Kueue waits for the CapacityBuffers to reach
 FitsExistingCapacity before setting the AdmissionCheck to Retry, which
 evicts the workload and releases its quota. The timeout is measured from
-the creation of the CapacityBuffers.</p>
+the quota reservation, so it also applies when the CapacityBuffers cannot
+be created. With Topology Aware Scheduling, it also limits the wait for the
+topology assignment after the check is Ready. That wait is measured from
+the time the check became Ready.</p>
 <p>If unset, Kueue waits indefinitely.</p>
 </td>
 </tr>
@@ -370,7 +373,7 @@ discovered capacity from this provider. It defaults to 1.</p>
 <tbody>
     
   
-<tr><td><code>subtreeRootQuotaRef,omitzero</code> <B>[Required]</B><br/>
+<tr><td><code>subtreeRootQuotaRef</code> <B>[Required]</B><br/>
 <a href="#kueue-x-k8s-io-v1alpha1-CapacityDistributionSubtreeRootRef"><code>CapacityDistributionSubtreeRootRef</code></a>
 </td>
 <td>
@@ -664,7 +667,7 @@ DQO does not read or validate the referenced object.</p>
 <tbody>
     
   
-<tr><td><code>capacityDiscovery,omitzero</code> <B>[Required]</B><br/>
+<tr><td><code>capacityDiscovery</code> <B>[Required]</B><br/>
 <a href="#kueue-x-k8s-io-v1alpha1-CapacityDiscovery"><code>CapacityDiscovery</code></a>
 </td>
 <td>
@@ -797,7 +800,7 @@ capacity for the flavor.</p>
 <tbody>
     
   
-<tr><td><code>managerSubtreeRootRef,omitzero</code> <B>[Required]</B><br/>
+<tr><td><code>managerSubtreeRootRef</code> <B>[Required]</B><br/>
 <a href="#kueue-x-k8s-io-v1alpha1-CapacityDistributionSubtreeRootRef"><code>CapacityDistributionSubtreeRootRef</code></a>
 </td>
 <td>
@@ -1165,7 +1168,7 @@ When set alongside preemptorSelector, a preempting workload must satisfy both se
 If omitted or empty, workloads of any priority class can trigger this rule.</p>
 </td>
 </tr>
-<tr><td><code>activationPolicy,omitzero</code> <B>[Required]</B><br/>
+<tr><td><code>activationPolicy</code> <B>[Required]</B><br/>
 <a href="#kueue-x-k8s-io-v1alpha1-PreemptionConfigActivationPolicy"><code>PreemptionConfigActivationPolicy</code></a>
 </td>
 <td>
@@ -1523,7 +1526,7 @@ For ByPreempteeWorkload aggregation it is <code>&lt;namespace&gt;/&lt;workload-n
 <tbody>
     
   
-<tr><td><code>lastUpdateTime,omitempty,omitzero</code> <B>[Required]</B><br/>
+<tr><td><code>lastUpdateTime</code> <B>[Required]</B><br/>
 <a href="https://kubernetes.io/docs/reference/generated/kubernetes-api/v1.28/#time-v1-meta"><code>k8s.io/apimachinery/pkg/apis/meta/v1.Time</code></a>
 </td>
 <td>
