@@ -1597,8 +1597,8 @@ func TestWorkloadForUnexpectedObjectType(t *testing.T) {
 	clientset := fake.NewSimpleClientset()
 	tcg := cmdtesting.NewTestClientGetter().WithKueueClientset(clientset)
 
-	mapper := meta.NewDefaultRESTMapper([]schema.GroupVersion{})
-	mapper.Add(batchv1.SchemeGroupVersion.WithKind("Job"), meta.RESTScopeNamespace)
+	mapper := apimeta.NewDefaultRESTMapper([]schema.GroupVersion{})
+	mapper.Add(batchv1.SchemeGroupVersion.WithKind("Job"), apimeta.RESTScopeNamespace)
 	tcg.WithRESTMapper(mapper)
 
 	scheme := runtime.NewScheme()
