@@ -154,6 +154,29 @@ func TestACReconcilerReportsClusterStatusMetric(t *testing.T) {
 	}
 }
 
+func TestACReconcilerSkipsClusterStatusMetricWithCapacityProvider(t *testing.T) {
+	features.SetFeatureGateDuringTest(t, features.MultiKueueMetricForClusterByStatus, false)
+	features.SetFeatureGateDuringTest(t, features.DQOMultiKueueCapacityProvider, true)
+	metrics.MultiKueueClusterByStatus.Reset()
+	t.Cleanup(metrics.MultiKueueClusterByStatus.Reset)
+
+	ctx, _ := utiltesting.ContextWithLog(t)
+	ac := utiltestingapi.MakeAdmissionCheck("ac").ControllerName(kueue.MultiKueueControllerName).
+		Parameters(kueue.SchemeGroupVersion.Group, "MultiKueueConfig", "config").Obj()
+	c := getClientBuilder(ctx).WithStatusSubresource(ac).WithObjects(ac,
+		utiltestingapi.MakeClusterQueue("cq").AdmissionChecks("ac").Obj(),
+		utiltestingapi.MakeMultiKueueConfig("config").Clusters("worker").Obj(),
+		utiltestingapi.MakeMultiKueueCluster("worker").Obj(),
+	).Build()
+	helper, _ := admissioncheck.NewMultiKueueStoreHelper(c)
+	if _, err := newACReconciler(c, helper, nil).Reconcile(ctx, reconcile.Request{Name: ac.Name}); err != nil {
+		t.Fatalf("Reconcile: %v", err)
+	}
+	if got := testutil.CollectAndCount(metrics.MultiKueueClusterByStatus); got != 0 {
+		t.Errorf("Reported %d cluster status series with the metric disabled, want 0", got)
+	}
+}
+
 func TestACReconcilerKeepsClusterStatusMetricOnReadError(t *testing.T) {
 	readErr := errors.New("simulated read failure")
 

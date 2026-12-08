@@ -515,6 +515,9 @@ A worker cluster shared by several ClusterQueues is reported once per ClusterQue
 		}, []string{"cluster_queue", "cluster", "active", "replica_role"},
 	)
 
+	trackGaugeVec(MultiKueueClusterByStatus)
+	multiKueueClusterStatusKeys = nil
+
 	MultiKueueWorkloadNominationRounds = prometheus.NewHistogramVec(
 		prometheus.HistogramOpts{
 			Subsystem: constants.MultiKueueName,

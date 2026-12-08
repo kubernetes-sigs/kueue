@@ -138,12 +138,18 @@ var _ = ginkgo.Describe("MultiKueue cluster status metrics", ginkgo.Label("area:
 	})
 
 	ginkgo.It("Should keep reporting workers until the terminating AdmissionCheck is unlinked", func() {
+		labels := map[string]string{"cluster_queue": f.managerCq.Name}
 		// AdmissionChecks remain protected by their finalizer while a ClusterQueue uses them.
 		gomega.Expect(managerTestCluster.client.Delete(managerTestCluster.ctx, f.multiKueueAC)).To(gomega.Succeed())
 		ac := &kueue.AdmissionCheck{}
 		gomega.Expect(managerTestCluster.client.Get(managerTestCluster.ctx, client.ObjectKeyFromObject(f.multiKueueAC), ac)).To(gomega.Succeed())
 		gomega.Expect(ac.DeletionTimestamp.IsZero()).To(gomega.BeFalse())
-		expectWorkerStatusMetrics(f.managerCq.Name, map[string]metav1.ConditionStatus{f.workerCluster1.Name: metav1.ConditionTrue, f.workerCluster2.Name: metav1.ConditionTrue})
+		gomega.Consistently(func() []testingmetrics.MetricDataPoint {
+			return testingmetrics.CollectFilteredGaugeVec(metrics.MultiKueueClusterByStatus, labels)
+		}, behavioral.LongConsistentDuration, behavioral.ShortInterval).Should(gomega.ConsistOf(workerStatusMetricPoints(f.managerCq.Name, map[string]metav1.ConditionStatus{
+			f.workerCluster1.Name: metav1.ConditionTrue,
+			f.workerCluster2.Name: metav1.ConditionTrue,
+		})))
 		gomega.Eventually(func(g gomega.Gomega) {
 			cq := &kueue.ClusterQueue{}
 			g.Expect(managerTestCluster.client.Get(managerTestCluster.ctx, client.ObjectKeyFromObject(f.managerCq), cq)).To(gomega.Succeed())
@@ -186,6 +192,12 @@ var _ = ginkgo.Describe("MultiKueue cluster status metrics disabled", ginkgo.Lab
 
 func expectWorkerStatusMetrics(cq string, statuses map[string]metav1.ConditionStatus) {
 	ginkgo.GinkgoHelper()
+	gomega.Eventually(func() []testingmetrics.MetricDataPoint {
+		return testingmetrics.CollectFilteredGaugeVec(metrics.MultiKueueClusterByStatus, map[string]string{"cluster_queue": cq})
+	}, behavioral.Timeout, behavioral.Interval).Should(gomega.ConsistOf(workerStatusMetricPoints(cq, statuses)))
+}
+
+func workerStatusMetricPoints(cq string, statuses map[string]metav1.ConditionStatus) []testingmetrics.MetricDataPoint {
 	want := make([]testingmetrics.MetricDataPoint, 0, len(statuses)*len(metrics.ConditionStatusValues))
 	for cluster, status := range statuses {
 		for _, active := range metrics.ConditionStatusValues {
@@ -199,9 +211,7 @@ func expectWorkerStatusMetrics(cq string, statuses map[string]metav1.ConditionSt
 			)
 		}
 	}
-	gomega.Eventually(func() []testingmetrics.MetricDataPoint {
-		return testingmetrics.CollectFilteredGaugeVec(metrics.MultiKueueClusterByStatus, map[string]string{"cluster_queue": cq})
-	}, behavioral.Timeout, behavioral.Interval).Should(gomega.ConsistOf(want))
+	return want
 }
 
 func expectNoWorkerStatusMetrics(labels map[string]string) {

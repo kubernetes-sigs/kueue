@@ -170,22 +170,31 @@ func (a *ACReconciler) setupWithManager(mgr ctrl.Manager) error {
 		Watches(&kueue.MultiKueueConfig{}, &mkConfigHandler{client: a.client}).
 		Watches(&kueue.MultiKueueCluster{}, &mkClusterHandler{client: a.client})
 	if features.Enabled(features.MultiKueueMetricForClusterByStatus) {
-		b = b.Watches(&kueue.ClusterQueue{}, handler.EnqueueRequestsFromMapFunc(func(_ context.Context, obj client.Object) []reconcile.Request {
-			cq := obj.(*kueue.ClusterQueue)
-			if cq.Spec.AdmissionChecksStrategy == nil {
-				return nil
-			}
-			requests := make([]reconcile.Request, 0, len(cq.Spec.AdmissionChecksStrategy.AdmissionChecks))
-			for _, rule := range cq.Spec.AdmissionChecksStrategy.AdmissionChecks {
-				requests = append(requests, reconcile.Request{Name: string(rule.Name)})
-			}
-			return requests
-		}), builder.WithPredicates(predicate.GenerationChangedPredicate{}))
+		b = b.Watches(&kueue.ClusterQueue{}, handler.EnqueueRequestsFromMapFunc(admissionChecksForClusterQueue),
+			builder.WithPredicates(predicate.Funcs{UpdateFunc: clusterQueueAdmissionChecksChanged}))
 	}
 	return b.WithOptions(controller.Options{
 		LogConstructor: roletracker.NewLogConstructor(a.roleTracker, "multikueue-admissioncheck-reconciler"),
 	}).
 		Complete(a)
+}
+
+func admissionChecksForClusterQueue(_ context.Context, obj client.Object) []reconcile.Request {
+	cq := obj.(*kueue.ClusterQueue)
+	if cq.Spec.AdmissionChecksStrategy == nil {
+		return nil
+	}
+	requests := make([]reconcile.Request, 0, len(cq.Spec.AdmissionChecksStrategy.AdmissionChecks))
+	for _, rule := range cq.Spec.AdmissionChecksStrategy.AdmissionChecks {
+		requests = append(requests, reconcile.Request{Name: string(rule.Name)})
+	}
+	return requests
+}
+
+func clusterQueueAdmissionChecksChanged(e event.UpdateEvent) bool {
+	oldQueue := e.ObjectOld.(*kueue.ClusterQueue)
+	newQueue := e.ObjectNew.(*kueue.ClusterQueue)
+	return !equality.Semantic.DeepEqual(oldQueue.Spec.AdmissionChecksStrategy, newQueue.Spec.AdmissionChecksStrategy)
 }
 
 type mkConfigHandler struct {

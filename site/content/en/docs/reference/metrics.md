@@ -29,7 +29,7 @@ configured at runtime and are not shown in the generated tables. See
 Use the following metrics to monitor the health of the kueue controllers:
 
 The `multikueue_cluster_status` metric requires the
-`MultiKueueMetricForClusterByStatus` [feature gate](/docs/installation/#feature-gates),
+`MultiKueueMetricForClusterByStatus` [feature gate](/docs/installation/#change-the-feature-gates-configuration),
 which is Alpha and disabled by default. It reports worker connection status per
 manager ClusterQueue, independently of quota automation.
 

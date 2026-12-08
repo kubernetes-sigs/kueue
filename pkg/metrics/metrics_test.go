@@ -1339,3 +1339,24 @@ func TestReportMultiKueueClusterStatusesDropsPreviousRole(t *testing.T) {
 		t.Errorf("Leader active series = %v, want 1", got)
 	}
 }
+
+func TestMultiKueueClusterStatusCleanup(t *testing.T) {
+	t.Cleanup(func() { ReportMultiKueueClusterStatuses(nil, nil) })
+	snapshot := map[kueue.ClusterQueueReference]map[string]metav1.ConditionStatus{
+		"cq": {"worker": metav1.ConditionTrue},
+	}
+	tracker := roletracker.NewFakeRoleTracker(roletracker.RoleFollower)
+	ReportMultiKueueClusterStatuses(snapshot, tracker)
+	ClearGaugeMetricsForRole(roletracker.RoleLeader)
+	if got := testutil.CollectAndCount(MultiKueueClusterByStatus); got != len(ConditionStatusValues) {
+		t.Errorf("Follower series after clearing leader = %d, want %d", got, len(ConditionStatusValues))
+	}
+	ClearGaugeMetricsForRole(roletracker.RoleFollower)
+	if got := testutil.CollectAndCount(MultiKueueClusterByStatus); got != 0 {
+		t.Errorf("Follower series after clearing follower = %d, want 0", got)
+	}
+	InitMetricVectors(nil)
+	if got := len(multiKueueClusterStatusKeys); got != 0 {
+		t.Errorf("Tracked keys after initializing metric vectors = %d, want 0", got)
+	}
+}

@@ -50,6 +50,7 @@ func (a *ACReconciler) reportWorkerClusterStatuses(ctx context.Context) error {
 	return nil
 }
 
+// clusterQueuesByAdmissionCheck groups queues by the MultiKueue admission check they reference.
 func (a *ACReconciler) clusterQueuesByAdmissionCheck(ctx context.Context) (map[kueue.AdmissionCheckReference][]kueue.ClusterQueueReference, error) {
 	queues := &kueue.ClusterQueueList{}
 	if err := a.client.List(ctx, queues); err != nil {
@@ -78,6 +79,7 @@ func (a *ACReconciler) clusterQueuesByAdmissionCheck(ctx context.Context) (map[k
 	return queuesByCheck, nil
 }
 
+// workerClusterStatusSnapshot resolves each queue's workers and their current Active conditions.
 func (a *ACReconciler) workerClusterStatusSnapshot(
 	ctx context.Context,
 	queuesByCheck map[kueue.AdmissionCheckReference][]kueue.ClusterQueueReference,
