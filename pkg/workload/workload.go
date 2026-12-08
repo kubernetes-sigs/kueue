@@ -1854,6 +1854,8 @@ func IsElasticWorkload(wl *kueue.Workload) bool {
 // scale-up strategy annotation, so that Workloads created before Kueue copied that annotation, and
 // Workloads that MultiKueue creates from a manager that is not upgraded yet, keep their stored
 // MinCount. The scheduler recognizes elastic partial scale-up with IsElasticPartialScaleUp instead.
+//
+// TODO(#20996): drop the elastic branch in v0.24.
 func MinCountsUsable(wl *kueue.Workload) bool {
 	return features.Enabled(features.PartialAdmission) ||
 		(features.Enabled(features.ElasticJobsViaWorkloadSlicesWithPartialReplicaScaleUp) && IsElasticWorkload(wl))

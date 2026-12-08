@@ -1887,6 +1887,20 @@ func TestEquivalentToWorkload(t *testing.T) {
 	stoppingRuntimeClassJob.Spec.Suspend = new(true)
 	stoppingRuntimeClassJob.Status.Active = 1
 
+	elasticJob := (*job.Job)(testingjob.MakeJob(testJobName, testNS).
+		UID(testJobUID).
+		SetAnnotation(workloadslicing.EnabledAnnotationKey, workloadslicing.EnabledAnnotationValue).
+		Obj())
+
+	elasticMinCountWl := utiltestingapi.MakeWorkload("owned-elastic-min-count", testNS).
+		Annotation(workloadslicing.EnabledAnnotationKey, workloadslicing.EnabledAnnotationValue).
+		PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 1).
+			PodSpec(baseJob().Spec.Template.Spec).
+			PodIndexLabel(new(batchv1.JobCompletionIndexAnnotation)).
+			SetMinimumCount(1).
+			Obj()).
+		ControllerReference(testGVK, testJobName, testJobUID)
+
 	testCases := map[string]struct {
 		featureGates map[featuregate.Feature]bool
 		job          GenericJob
@@ -2001,6 +2015,49 @@ func TestEquivalentToWorkload(t *testing.T) {
 				PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 2).
 					PodSpec(baseJob().Spec.Template.Spec).
 					PodIndexLabel(new(batchv1.JobCompletionIndexAnnotation)).
+					Obj()).
+				ControllerReference(testGVK, testJobName, testJobUID).
+				Obj(),
+			want: false,
+		},
+		"elastic workload with a minCount written before the upgrade matches": {
+			featureGates: map[featuregate.Feature]bool{
+				features.ElasticJobsViaWorkloadSlices:                          true,
+				features.ElasticJobsViaWorkloadSlicesWithPartialReplicaScaleUp: true,
+			},
+			job:  elasticJob,
+			wl:   elasticMinCountWl.Clone().Obj(),
+			want: true,
+		},
+		"non-elastic job does not match elastic workload with a minCount": {
+			featureGates: map[featuregate.Feature]bool{
+				features.ElasticJobsViaWorkloadSlices:                          true,
+				features.ElasticJobsViaWorkloadSlicesWithPartialReplicaScaleUp: true,
+			},
+			job:  baseJob(),
+			wl:   elasticMinCountWl.Clone().Obj(),
+			want: false,
+		},
+		"elastic workload with a minCount does not match when partial scale-up is disabled": {
+			featureGates: map[featuregate.Feature]bool{
+				features.ElasticJobsViaWorkloadSlices:                          true,
+				features.ElasticJobsViaWorkloadSlicesWithPartialReplicaScaleUp: false,
+			},
+			job:  elasticJob,
+			wl:   elasticMinCountWl.Clone().Obj(),
+			want: false,
+		},
+		"non-elastic workload with a minCount the job does not set does not match": {
+			featureGates: map[featuregate.Feature]bool{
+				features.ElasticJobsViaWorkloadSlices:                          true,
+				features.ElasticJobsViaWorkloadSlicesWithPartialReplicaScaleUp: true,
+			},
+			job: elasticJob,
+			wl: utiltestingapi.MakeWorkload("owned-min-count", testNS).
+				PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 1).
+					PodSpec(baseJob().Spec.Template.Spec).
+					PodIndexLabel(new(batchv1.JobCompletionIndexAnnotation)).
+					SetMinimumCount(1).
 					Obj()).
 				ControllerReference(testGVK, testJobName, testJobUID).
 				Obj(),

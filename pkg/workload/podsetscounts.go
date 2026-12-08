@@ -22,7 +22,6 @@ import (
 	"k8s.io/utils/ptr"
 
 	kueue "sigs.k8s.io/kueue/apis/kueue/v1beta2"
-	"sigs.k8s.io/kueue/pkg/constants"
 	"sigs.k8s.io/kueue/pkg/features"
 	utilslices "sigs.k8s.io/kueue/pkg/util/slices"
 )
@@ -104,20 +103,10 @@ func ExtractPodSetCountsFromWorkload(wl *kueue.Workload) PodSetsCounts {
 	return ExtractPodSetCounts(wl.Spec.PodSets)
 }
 
-// CanReduceMinCountOnScaleDown reports whether an elastic Workload can lower
-// its PodSet minimums when partial scale-up is enabled: when it is admitted,
-// or when it is a scale-up slice that is not admitted yet. The initial Workload
-// keeps its minimums until it is admitted, so its first admission stays
-// all-or-nothing.
-func CanReduceMinCountOnScaleDown(wl *kueue.Workload) bool {
-	return features.Enabled(features.ElasticJobsViaWorkloadSlicesWithPartialReplicaScaleUp) &&
-		IsElasticWorkload(wl) &&
-		(IsAdmitted(wl) || wl.Annotations[constants.WorkloadSliceReplacementForAnnotation] != "")
-}
-
-// ApplyPodSetCounts updates a Workload's PodSet counts. For elastic Workloads
-// that CanReduceMinCountOnScaleDown, a scale-down below a PodSet's minCount
-// also lowers that minCount to the new count.
+// ApplyPodSetCounts updates a Workload's PodSet counts. When
+// ElasticJobsViaWorkloadSlicesWithPartialReplicaScaleUp is enabled for an
+// elastic Workload, a scale-down below a PodSet's minCount also lowers that
+// minCount to the new count.
 //
 // This function only updates existing PodSets within the Workload. It ignores:
 //   - PodSet names present in the counts map but not found in the Workload.
@@ -126,11 +115,12 @@ func CanReduceMinCountOnScaleDown(wl *kueue.Workload) bool {
 // Important: This function assumes the Workload is not nil. It does not perform a nil check,
 // and calling it with a nil Workload will result in a panic.
 func ApplyPodSetCounts(wl *kueue.Workload, counts PodSetsCounts) {
-	canReduceMinCount := CanReduceMinCountOnScaleDown(wl)
+	canReduceMinCount := features.Enabled(features.ElasticJobsViaWorkloadSlicesWithPartialReplicaScaleUp) && IsElasticWorkload(wl)
 	for i := range wl.Spec.PodSets {
 		ps := &wl.Spec.PodSets[i]
 		if count, found := counts[ps.Name]; found {
-			if canReduceMinCount && count < ps.Count && ps.MinCount != nil && *ps.MinCount > count {
+			// TODO(#20996): remove in v0.24 with the elastic branch of MinCountsUsable.
+			if canReduceMinCount && ps.MinCount != nil && *ps.MinCount > count {
 				ps.MinCount = new(count)
 			}
 			ps.Count = count

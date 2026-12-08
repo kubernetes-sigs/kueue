@@ -1946,6 +1946,7 @@ func (s *Scheduler) computeAssignmentPlan(ctx context.Context, log logr.Logger, 
 	// A replacement slice without the partial strategy, created before Kueue copied the strategy to
 	// the Workload, waits for its full counts while its predecessor is admitted or is a reserved
 	// replacement slice, because its stored MinCount can be below the Pods that may already run.
+	// TODO(#20996): remove the !preservePredecessorGrant && MinCountsUsable branch in v0.24.
 	if !assignmentPlan.CanFit() && assignmentPlan.Error == nil && (partialScaleUp || (!preservePredecessorGrant && workload.MinCountsUsable(wl.Obj))) {
 		// bestPA is tracked here, not returned by fitsFn(), so it can't drift from
 		// the counts Reduce returns.

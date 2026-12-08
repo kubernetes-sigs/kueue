@@ -2071,9 +2071,14 @@ func EquivalentToWorkload(ctx context.Context, c client.Client, job GenericJob, 
 	}
 	jobPodSets := clearUnusableMinCounts(getPodSets, wl)
 
-	opts := make([]equality.ComparePodSetsOption, 0, 4)
+	opts := make([]equality.ComparePodSetsOption, 0, 5)
 	if workload.IsAdmitted(wl) {
 		opts = append(opts, equality.WithIgnoreTolerations())
+	}
+	// TODO(#20996): remove in v0.24 with the elastic branch of workload.MinCountsUsable.
+	if features.Enabled(features.ElasticJobsViaWorkloadSlicesWithPartialReplicaScaleUp) &&
+		WorkloadSliceEnabled(job) && workload.IsElasticWorkload(wl) {
+		opts = append(opts, equality.WithIgnoreMinCount())
 	}
 	// A running Job may have been admitted before RuntimeClassName became part
 	// of this comparison. Keep its reservation while Pods may still be running;
