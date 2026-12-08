@@ -5559,39 +5559,86 @@ func TestAssignFlavors_PodSetWithOnlySkippedResources(t *testing.T) {
 		gpuQuota    string
 		podSets     []kueue.PodSet
 		wantMode    FlavorAssignmentMode
-		wantPodSets int
+		wantPodSets []PodSetAssignment
 		wantUsage   resources.FlavorResourceQuantities
 	}{
 		"IgnoreUndeclared, head with only undeclared cpu comes first": {
-			strategy:    configapi.QuotaCheckIgnoreUndeclared,
-			gpuQuota:    "12",
-			podSets:     []kueue.PodSet{head, workers},
-			wantMode:    Fit,
-			wantPodSets: 2,
-			wantUsage:   resources.FlavorResourceQuantities{{Flavor: "default", Resource: gpu}: resources.NewAmount(12)},
+			strategy: configapi.QuotaCheckIgnoreUndeclared,
+			gpuQuota: "12",
+			podSets:  []kueue.PodSet{head, workers},
+			wantMode: Fit,
+			wantPodSets: []PodSetAssignment{
+				{
+					Name:     "head",
+					Count:    1,
+					Requests: corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("1")},
+				},
+				{
+					Name:     "workers",
+					Count:    3,
+					Flavors:  ResourceAssignment{gpu: {Name: "default", Mode: Fit}},
+					Requests: corev1.ResourceList{gpu: resource.MustParse("12")},
+				},
+			},
+			wantUsage: resources.FlavorResourceQuantities{{Flavor: "default", Resource: gpu}: resources.NewAmount(12)},
 		},
 		"IgnoreUndeclared, head first, workers exceed quota": {
-			strategy:    configapi.QuotaCheckIgnoreUndeclared,
-			gpuQuota:    "4",
-			podSets:     []kueue.PodSet{head, workers},
-			wantMode:    NoFit,
-			wantPodSets: 2,
+			strategy: configapi.QuotaCheckIgnoreUndeclared,
+			gpuQuota: "4",
+			podSets:  []kueue.PodSet{head, workers},
+			wantMode: NoFit,
+			wantPodSets: []PodSetAssignment{
+				{
+					Name:     "head",
+					Count:    1,
+					Requests: corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("1")},
+				},
+				{
+					Name:     "workers",
+					Count:    3,
+					Requests: corev1.ResourceList{gpu: resource.MustParse("12")},
+				},
+			},
 		},
 		"IgnoreUndeclared, head last (control)": {
-			strategy:    configapi.QuotaCheckIgnoreUndeclared,
-			gpuQuota:    "12",
-			podSets:     []kueue.PodSet{workers, head},
-			wantMode:    Fit,
-			wantPodSets: 2,
-			wantUsage:   resources.FlavorResourceQuantities{{Flavor: "default", Resource: gpu}: resources.NewAmount(12)},
+			strategy: configapi.QuotaCheckIgnoreUndeclared,
+			gpuQuota: "12",
+			podSets:  []kueue.PodSet{workers, head},
+			wantMode: Fit,
+			wantPodSets: []PodSetAssignment{
+				{
+					Name:     "workers",
+					Count:    3,
+					Flavors:  ResourceAssignment{gpu: {Name: "default", Mode: Fit}},
+					Requests: corev1.ResourceList{gpu: resource.MustParse("12")},
+				},
+				{
+					Name:     "head",
+					Count:    1,
+					Requests: corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("1")},
+				},
+			},
+			wantUsage: resources.FlavorResourceQuantities{{Flavor: "default", Resource: gpu}: resources.NewAmount(12)},
 		},
 		"BlockUndeclared, head with only a zero-quantity undeclared resource comes first": {
-			strategy:    configapi.QuotaCheckBlockUndeclared,
-			gpuQuota:    "12",
-			podSets:     []kueue.PodSet{headZeroOther, workers},
-			wantMode:    Fit,
-			wantPodSets: 2,
-			wantUsage:   resources.FlavorResourceQuantities{{Flavor: "default", Resource: gpu}: resources.NewAmount(12)},
+			strategy: configapi.QuotaCheckBlockUndeclared,
+			gpuQuota: "12",
+			podSets:  []kueue.PodSet{headZeroOther, workers},
+			wantMode: Fit,
+			wantPodSets: []PodSetAssignment{
+				{
+					Name:     "head",
+					Count:    1,
+					Requests: corev1.ResourceList{other: resource.MustParse("0")},
+				},
+				{
+					Name:     "workers",
+					Count:    3,
+					Flavors:  ResourceAssignment{gpu: {Name: "default", Mode: Fit}},
+					Requests: corev1.ResourceList{gpu: resource.MustParse("12")},
+				},
+			},
+			wantUsage: resources.FlavorResourceQuantities{{Flavor: "default", Resource: gpu}: resources.NewAmount(12)},
 		},
 	}
 	for name, tc := range cases {
@@ -5621,8 +5668,12 @@ func TestAssignFlavors_PodSetWithOnlySkippedResources(t *testing.T) {
 			if mode := got.RepresentativeMode(); mode != tc.wantMode {
 				t.Errorf("RepresentativeMode() = %v, want %v", mode, tc.wantMode)
 			}
-			if len(got.PodSets) != tc.wantPodSets {
-				t.Errorf("len(PodSets) = %d, want %d", len(got.PodSets), tc.wantPodSets)
+			if diff := cmp.Diff(tc.wantPodSets, got.PodSets,
+				cmpopts.EquateEmpty(),
+				cmpopts.IgnoreUnexported(FlavorAssignment{}),
+				cmpopts.IgnoreFields(PodSetAssignment{}, "Status", "FlavorAssignmentAttempts"),
+			); diff != "" {
+				t.Errorf("Unexpected PodSet assignments (-want,+got):\n%s", diff)
 			}
 			if tc.wantMode == Fit {
 				gotUsage := got.Usage.Quota.Assigned
