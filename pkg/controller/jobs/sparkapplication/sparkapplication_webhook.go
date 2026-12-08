@@ -146,7 +146,11 @@ func (w *SparkApplicationWebhook) ValidateCreate(ctx context.Context, obj *spark
 	// required or preferred topology remain updatable (e.g. by Kueue) after an
 	// upgrade or after enabling ElasticJobsViaWorkloadSlicesWithTAS.
 	validationErrs = append(validationErrs, validateElasticJobTopologyRequest(fromObject(obj))...)
-	if w.manageJobsWithoutQueueName || jobframework.QueueName(fromObject(obj)) != "" {
+	validate, err := jobframework.ShouldValidateRayOrSparkJob(ctx, w.client, fromObject(obj), w.manageJobsWithoutQueueName, w.managedJobsNamespaceSelector)
+	if err != nil {
+		return nil, err
+	}
+	if validate {
 		validationErrs = append(validationErrs, validatePartialPreemptionMinRetainedCount(fromObject(obj))...)
 	}
 	return nil, validationErrs.ToAggregate()
@@ -179,7 +183,11 @@ func (w *SparkApplicationWebhook) validateCreate(ctx context.Context, job *spark
 	var allErrors field.ErrorList
 	kueueJob := (*SparkApplication)(job)
 
-	if w.manageJobsWithoutQueueName || jobframework.QueueName(kueueJob) != "" {
+	validate, err := jobframework.ShouldValidateRayOrSparkJob(ctx, w.client, kueueJob, w.manageJobsWithoutQueueName, w.managedJobsNamespaceSelector)
+	if err != nil {
+		return nil, err
+	}
+	if validate {
 		spec := &job.Spec
 
 		if spec.Mode != sparkv1beta2.DeployModeCluster {
@@ -282,7 +290,11 @@ func (w *SparkApplicationWebhook) validateTopologyRequest(ctx context.Context, s
 
 // ValidateUpdate implements webhook.CustomValidator so a webhook will be registered for the type
 func (w *SparkApplicationWebhook) ValidateUpdate(ctx context.Context, oldSparkApp, newSparkApp *sparkv1beta2.SparkApplication) (admission.Warnings, error) {
-	if !jobframework.ShouldValidateRayOrSparkJobOnUpdate(fromObject(oldSparkApp), fromObject(newSparkApp), w.manageJobsWithoutQueueName) {
+	validate, err := jobframework.ShouldValidateRayOrSparkJobOnUpdate(ctx, w.client, fromObject(oldSparkApp), fromObject(newSparkApp), w.manageJobsWithoutQueueName, w.managedJobsNamespaceSelector)
+	if err != nil {
+		return nil, err
+	}
+	if !validate {
 		return nil, nil
 	}
 	log := ctrl.LoggerFrom(ctx).WithName("sparkapplication-webhook")
