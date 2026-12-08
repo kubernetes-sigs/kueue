@@ -136,12 +136,14 @@ func (r *elasticJobUngater) Reconcile(ctx context.Context, req reconcile.Request
 	}
 	// A replacement can be admitted after the slice it replaces was deactivated.
 	// The job reconciler then deactivates the replacement, so its Pods stay gated.
-	replacesDeactivated, err := workloadslicing.ReplacesDeactivatedSlice(ctx, r.client, active)
+	// A replacement that the job reconciler marked for that stays gated until the slice is finished, even if the slice is reactivated first.
+	// The job reconciler then cancels the replacement, see workloadslicing.AwaitsHandover.
+	awaitsHandover, err := workloadslicing.AwaitsHandover(ctx, r.client, active)
 	if err != nil {
 		return reconcile.Result{}, fmt.Errorf("getting the workload slice that %s replaces: %w", klog.KObj(active), err)
 	}
-	if replacesDeactivated {
-		log.V(3).Info("Keeping elastic pods gated because the workload slice that the active slice replaces is deactivated", "workload", klog.KObj(active))
+	if awaitsHandover {
+		log.V(3).Info("Keeping elastic pods gated until the job reconciler hands over the workload slice that the active slice replaces", "workload", klog.KObj(active))
 		return reconcile.Result{}, nil
 	}
 	if workloadslicing.ReplacementForKey(active) != nil {

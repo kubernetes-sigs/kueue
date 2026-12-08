@@ -918,19 +918,46 @@ func PendingReplacementOfDeactivatedSlice(ctx context.Context, clnt client.Clien
 // A replacement can reserve quota after the slice it replaces was deactivated, and the job reconciler then deactivates it.
 // Until then, its Pods must not start.
 func ReplacesDeactivatedSlice(ctx context.Context, clnt client.Client, wl *kueue.Workload) (bool, error) {
+	predecessor, err := unfinishedReplacedSlice(ctx, clnt, wl)
+	if err != nil || predecessor == nil {
+		return false, err
+	}
+	return !workload.IsActive(predecessor), nil
+}
+
+// AwaitsHandover reports whether the Pods of wl must wait for the job reconciler to hand over the slice that wl replaces.
+// That holds while the slice is deactivated and not finished, see ReplacesDeactivatedSlice.
+// It also holds while a handover marked wl and the slice is not finished, even if the slice is active.
+// The deactivation of wl can fail after its mark, and a user can then reactivate the slice.
+// The job reconciler then keeps the slice and cancels wl, see finishReplacedSlice, so the Pods must not start on the grant of wl.
+// Once the slice is finished, wl is the job's workload, and its mark no longer holds back its Pods.
+func AwaitsHandover(ctx context.Context, clnt client.Client, wl *kueue.Workload) (bool, error) {
+	predecessor, err := unfinishedReplacedSlice(ctx, clnt, wl)
+	if err != nil || predecessor == nil {
+		return false, err
+	}
+	return !workload.IsActive(predecessor) || handoverStarted(wl), nil
+}
+
+// unfinishedReplacedSlice reads the slice that wl replaces from the client, and returns it if it is not finished.
+// It returns nil if wl replaces no slice in its namespace, or if that slice is gone or finished.
+func unfinishedReplacedSlice(ctx context.Context, clnt client.Client, wl *kueue.Workload) (*kueue.Workload, error) {
 	key := ReplacementForKey(wl)
 	if key == nil {
-		return false, nil
+		return nil, nil
 	}
 	namespace, name, found := strings.Cut(string(*key), "/")
 	if !found || namespace != wl.Namespace {
-		return false, nil
+		return nil, nil
 	}
 	predecessor := &kueue.Workload{}
 	if err := clnt.Get(ctx, types.NamespacedName{Namespace: namespace, Name: name}, predecessor); err != nil {
-		return false, client.IgnoreNotFound(err)
+		return nil, client.IgnoreNotFound(err)
 	}
-	return !workload.IsActive(predecessor) && !workload.IsFinished(predecessor), nil
+	if workload.IsFinished(predecessor) {
+		return nil, nil
+	}
+	return predecessor, nil
 }
 
 // IsPendingReplacement reports whether wl is a scale-up replacement that holds no quota reservation.
