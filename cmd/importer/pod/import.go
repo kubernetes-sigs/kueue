@@ -43,6 +43,10 @@ import (
 
 var realClock = clock.RealClock{}
 
+// errPodReplaced reports that the Pod was deleted and recreated with the same
+// name while its labels were being updated.
+var errPodReplaced = errors.New("pod was replaced during import")
+
 func Import(ctx context.Context, c client.Client, importCache *cache.ImportCache, jobs uint) error {
 	ch := make(chan corev1.Pod)
 	listErrCh := make(chan error, 1)
@@ -144,6 +148,7 @@ func podNeedsLabels(p *corev1.Pod, queue string, addLabels map[string]string) bo
 }
 
 func addLabels(ctx context.Context, c client.Client, p *corev1.Pod, queue string, addLabels map[string]string) error {
+	key, uid := client.ObjectKeyFromObject(p), p.UID
 	applyLabels := func() {
 		if p.Labels == nil {
 			p.Labels = make(map[string]string)
@@ -160,11 +165,21 @@ func addLabels(ctx context.Context, c client.Client, p *corev1.Pod, queue string
 			return err
 		}
 		if reload {
-			err = c.Get(ctx, client.ObjectKeyFromObject(p), p)
+			current := &corev1.Pod{}
+			err = c.Get(ctx, key, current)
 			if err != nil {
-				retry, reload, timeout = checkError(err)
+				retry, _, timeout = checkError(err)
 				continue
 			}
+			// The Workload was constructed for the original Pod and queue.
+			if current.UID != uid {
+				return fmt.Errorf("%w: %w", errPodReplaced, apierrors.NewConflict(corev1.Resource("pods"), key.Name,
+					fmt.Errorf("UID changed from %q to %q", uid, current.UID)))
+			}
+			if err := validatePodQueueLabel(current, queue); err != nil {
+				return err
+			}
+			*p = *current
 			applyLabels()
 		}
 		err = c.Update(ctx, p)

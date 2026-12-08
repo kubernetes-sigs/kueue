@@ -50,6 +50,16 @@ filters:
     approvers:
       - release-team
 
+  # Any directory depth: values.yaml
+  "values\\.yaml$":
+    approvers:
+      - release-team
+
+  # Any directory depth: kustomization.yaml
+  "kustomization\\.yaml$":
+    approvers:
+      - release-team
+
   "^SECURITY-INSIGHTS\\.yaml$":
     approvers:
       - release-team
@@ -131,3 +141,8 @@ filters:
       - infra-approvers
     reviewers:
       - infra-reviewers
+
+  # Any directory depth: visibility*_test.go
+  "/visibility(_.*)?_test\\.go$":
+    approvers:
+      - visibility-approvers

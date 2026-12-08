@@ -32,13 +32,15 @@ type elasticPlacementResult struct {
 
 // handleElasticWorkload processes delta-only placement for elastic workloads.
 // It keeps previous pods fixed and places only new pods during scale-up,
-// or truncates the assignment during scale-down.
+// or truncates the assignment during scale-down. laterGroups is whether more PodSet
+// groups of the Workload are placed in this flavor after this one.
 func (s *TASFlavorSnapshot) handleElasticWorkload(
 	ctx context.Context,
 	workers TASPodSetRequests,
 	leader *TASPodSetRequests,
 	assumedUsage *assumedUsage,
 	opts *findTopologyAssignmentsOption,
+	laterGroups bool,
 ) elasticPlacementResult {
 	if workers.PreviousAssignment == nil && (leader == nil || leader.PreviousAssignment == nil) {
 		return elasticPlacementResult{applied: false}
@@ -74,12 +76,12 @@ func (s *TASFlavorSnapshot) handleElasticWorkload(
 
 	switch {
 	case workers.Count > previousCount:
-		return s.handleScaleUp(ctx, workers, leader, prevAssignment, previousCount, assumedUsage, opts)
+		return s.handleScaleUp(ctx, workers, leader, prevAssignment, previousCount, assumedUsage, opts, laterGroups)
 	case workers.Count < previousCount:
-		return s.handleScaleDown(workers, leader, prevAssignment, assumedUsage)
+		return s.handleScaleDown(ctx, workers, leader, prevAssignment, assumedUsage, opts, laterGroups)
 	default:
 		// Same count: reuse previous assignment
-		return s.finalizeElasticAssignment(workers, prevAssignment, leader, assumedUsage)
+		return s.finalizeElasticAssignment(ctx, workers, prevAssignment, leader, assumedUsage, opts, laterGroups)
 	}
 }
 
@@ -92,6 +94,7 @@ func (s *TASFlavorSnapshot) handleScaleUp(
 	previousCount int32,
 	assumedUsage *assumedUsage,
 	opts *findTopologyAssignmentsOption,
+	laterGroups bool,
 ) elasticPlacementResult {
 	result := make(map[kueue.PodSetReference]tasPodSetAssignmentResult)
 
@@ -117,7 +120,18 @@ func (s *TASFlavorSnapshot) handleScaleUp(
 	// Scaling up places new pods, so the group's spreading counts apply, exactly
 	// as they do on the fresh-placement path.
 	podSetGroupCountByDomain := opts.topologySpreadCounts[utiltas.GroupKeyForPodSet(workers.PodSet)]
-	deltaAssignments, deltaLeafAssignments, reason := s.findTopologyAssignment(ctx, deltaRequest, placementLeader, assumedUsage, opts.simulateEmpty, "", opts.workload, podSetGroupCountByDomain)
+	deltaAssignments, deltaLeafAssignments, reason := s.findTopologyAssignment(
+		ctx,
+		deltaRequest,
+		placementLeader,
+		assumedUsage,
+		opts.simulateEmpty,
+		"",
+		opts.workload,
+		podSetGroupCountByDomain,
+		opts.nodesEvaluator,
+		opts.draChecker,
+	)
 	if reason != "" {
 		result[workers.PodSet.Name] = tasPodSetAssignmentResult{FailureReason: reason}
 		return elasticPlacementResult{applied: true, assignments: result}
@@ -138,32 +152,59 @@ func (s *TASFlavorSnapshot) handleScaleUp(
 
 	// Add only delta to avoid double-counting previous pods.
 	s.addAssumedUsageForCycle(assumedUsage, deltaAssignment, deltaLeafAssignments[workers.PodSet.Name], &workers)
+	// Only the later groups read the devices the new Pods take. The previous Pods keep
+	// theirs.
+	if opts.draChecker != nil && laterGroups {
+		placed := FlavorTASRequests{deltaRequest}
+		if leader != nil && leaderPrevAssignment == nil {
+			placed = append(placed, *leader)
+		}
+		s.reserveDevices(ctx, assumedUsage, placed, deltaAssignments, deltaLeafAssignments, opts.workload, opts.draChecker)
+	}
 	return elasticPlacementResult{applied: true, assignments: result}
 }
 
 // handleScaleDown truncates the previous assignment to fit fewer pods.
 func (s *TASFlavorSnapshot) handleScaleDown(
+	ctx context.Context,
 	workers TASPodSetRequests,
 	leader *TASPodSetRequests,
 	prevAssignment *utiltas.TopologyAssignment,
 	assumedUsage *assumedUsage,
+	opts *findTopologyAssignmentsOption,
+	laterGroups bool,
 ) elasticPlacementResult {
 	truncatedAssignment := utiltas.TruncateAssignment(prevAssignment, workers.Count)
-	return s.finalizeElasticAssignment(workers, truncatedAssignment, leader, assumedUsage)
+	return s.finalizeElasticAssignment(ctx, workers, truncatedAssignment, leader, assumedUsage, opts, laterGroups)
 }
 
 // finalizeElasticAssignment builds a result with the workers' assignment and, when
 // present, the leader's previous assignment. It also accounts for the resource usage
-// of both.
+// of both. A leader without a previous assignment is placed fresh.
 func (s *TASFlavorSnapshot) finalizeElasticAssignment(
+	ctx context.Context,
 	workers TASPodSetRequests,
 	workersAssignment *utiltas.TopologyAssignment,
 	leader *TASPodSetRequests,
 	assumedUsage *assumedUsage,
+	opts *findTopologyAssignmentsOption,
+	laterGroups bool,
 ) elasticPlacementResult {
 	result := make(map[kueue.PodSetReference]tasPodSetAssignmentResult)
 	result[workers.PodSet.Name] = tasPodSetAssignmentResult{TopologyAssignment: workersAssignment}
 	s.addAssumedUsage(assumedUsage, workersAssignment, &workers)
+
+	if leader != nil && leader.PreviousAssignment == nil {
+		// The leader had no Pods in the previous slice, so it goes where the workers leave room.
+		podSetGroupCounts := opts.topologySpreadCounts[utiltas.GroupKeyForPodSet(workers.PodSet)]
+		state := &flavorAssignmentState{opts: opts, assumedUsage: assumedUsage, result: result}
+		if reason := s.assignPodSetGroup(ctx, state, FlavorTASRequests{*leader}, podSetGroupCounts, laterGroups); reason != "" {
+			// Since FindTopologyAssignmentsForFlavor stops at a failure only in the workers' entry,
+			// the workers carry the group's failure.
+			result[workers.PodSet.Name] = tasPodSetAssignmentResult{FailureReason: reason}
+		}
+		return elasticPlacementResult{applied: true, assignments: result}
+	}
 
 	if leader != nil {
 		leaderPrevAssignment := utiltas.InternalFrom(leader.PreviousAssignment)

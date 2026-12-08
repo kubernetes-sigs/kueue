@@ -55,6 +55,11 @@ var (
 		{name: "resourceflavor", aliases: []string{"rf"}},
 		{name: "cohort", aliases: []string{"co"}},
 		{name: "topology", aliases: []string{"topo"}},
+		{name: "admissioncheck", aliases: []string{"ac"}},
+		{name: "workloadpriorityclass", aliases: []string{"wpc"}},
+		{name: "multikueuecluster", aliases: []string{"mkc"}},
+		{name: "multikueueconfig", aliases: []string{"mkconf"}},
+		{name: "provisioningrequestconfig", aliases: []string{"prc"}},
 	}
 )
 
@@ -91,14 +96,14 @@ func newSubcommand(command passThroughCommand, ptType passThroughType) *cobra.Co
 	cmd := &cobra.Command{
 		Use:                ptType.name,
 		Aliases:            ptType.aliases,
-		Short:              fmt.Sprintf("Pass-through \"%s %s\" to kubectl", command.name, ptType.name),
+		Short:              fmt.Sprintf(`Pass-through "%s %s" to kubectl`, command.name, ptType.name),
 		FParseErrWhitelist: cobra.FParseErrWhitelist{UnknownFlags: true},
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			cmd.SilenceUsage = true
 
 			kubectlPath, err := exec.LookPath("kubectl")
 			if err != nil {
-				return fmt.Errorf("pass-through command are not available: %w, PATH=%q", err, os.Getenv("PATH"))
+				return fmt.Errorf("pass-through commands are not available: %w, PATH=%q", err, os.Getenv("PATH"))
 			}
 
 			// prepare the args

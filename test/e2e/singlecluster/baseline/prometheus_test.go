@@ -129,7 +129,7 @@ var _ = ginkgo.Describe("Prometheus", ginkgo.Label("area:prometheus", "feature:p
 		ginkgo.By("Verifying the admission metric is reported")
 		gomega.Eventually(func(g gomega.Gomega) {
 			result, _, _, err := prometheusClient.Query(ctx,
-				fmt.Sprintf(`%s{cluster_queue="%s"}`, admittedWorkloadsTotalMetric, clusterQueue.Name),
+				fmt.Sprintf("%s{cluster_queue=%q}", admittedWorkloadsTotalMetric, clusterQueue.Name),
 				time.Now())
 			g.Expect(err).NotTo(gomega.HaveOccurred())
 

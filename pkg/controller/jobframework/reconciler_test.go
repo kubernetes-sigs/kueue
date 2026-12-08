@@ -50,7 +50,7 @@ import (
 	"k8s.io/utils/clock"
 	testingclock "k8s.io/utils/clock/testing"
 	"k8s.io/utils/ptr"
-	controllerruntime "sigs.k8s.io/controller-runtime"
+	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 	crzap "sigs.k8s.io/controller-runtime/pkg/log/zap"
@@ -81,7 +81,6 @@ import (
 	"sigs.k8s.io/kueue/pkg/util/testingjobs/jobset"
 	testingmpijob "sigs.k8s.io/kueue/pkg/util/testingjobs/mpijob"
 	"sigs.k8s.io/kueue/pkg/workload"
-	workloadfinish "sigs.k8s.io/kueue/pkg/workload/finish"
 	"sigs.k8s.io/kueue/pkg/workloadslicing"
 
 	. "sigs.k8s.io/kueue/pkg/controller/jobframework"
@@ -441,8 +440,7 @@ func TestReconcileGenericJob(t *testing.T) {
 			},
 		},
 		"job with AdmissionGatedBy annotation should create workload with annotation": {
-			featureGates: map[featuregate.Feature]bool{features.AdmissionGatedBy: true},
-			req:          baseReq,
+			req: baseReq,
 			job: baseJob.Clone().
 				SetAnnotation(kueueconstants.AdmissionGatedByAnnotation, "example.com/controller1").
 				Obj(),
@@ -455,10 +453,9 @@ func TestReconcileGenericJob(t *testing.T) {
 			},
 		},
 		"job with AdmissionGatedBy annotation removed should update workload": {
-			featureGates: map[featuregate.Feature]bool{features.AdmissionGatedBy: true},
-			req:          baseReq,
-			job:          baseJob.DeepCopy(),
-			podSets:      basePodSets,
+			req:     baseReq,
+			job:     baseJob.DeepCopy(),
+			podSets: basePodSets,
 			objs: []client.Object{
 				baseWl.Clone().Name("job-test-job-1").
 					Annotation(kueueconstants.AdmissionGatedByAnnotation, "example.com/controller1").
@@ -469,8 +466,7 @@ func TestReconcileGenericJob(t *testing.T) {
 			},
 		},
 		"job with multiple AdmissionGatedBy gates should create workload with annotation": {
-			featureGates: map[featuregate.Feature]bool{features.AdmissionGatedBy: true},
-			req:          baseReq,
+			req: baseReq,
 			job: baseJob.Clone().
 				SetAnnotation(kueueconstants.AdmissionGatedByAnnotation, "example.com/controller1,example.com/controller2").
 				Obj(),
@@ -496,8 +492,7 @@ func TestReconcileGenericJob(t *testing.T) {
 			},
 		},
 		"job with AdmissionGatedBy annotation unchanged should not emit event": {
-			featureGates: map[featuregate.Feature]bool{features.AdmissionGatedBy: true},
-			req:          baseReq,
+			req: baseReq,
 			job: baseJob.Clone().
 				SetAnnotation(kueueconstants.AdmissionGatedByAnnotation, "example.com/controller1").
 				Obj(),
@@ -515,8 +510,7 @@ func TestReconcileGenericJob(t *testing.T) {
 			wantEvents: nil,
 		},
 		"job with AdmissionGatedBy annotation changed should emit event": {
-			featureGates: map[featuregate.Feature]bool{features.AdmissionGatedBy: true},
-			req:          baseReq,
+			req: baseReq,
 			job: baseJob.Clone().
 				SetAnnotation(kueueconstants.AdmissionGatedByAnnotation, "example.com/controller1,example.com/controller2").
 				Obj(),
@@ -1325,15 +1319,20 @@ func TestReconcileGenericJob(t *testing.T) {
 
 			recorder := &utiltesting.EventRecorder{}
 			rec := NewReconciler(cl, recorder, tc.reconcilerOptions...)
-			res, err := rec.ReconcileGenericJob(ctx, controllerruntime.Request{NamespacedName: tc.req}, genericJob)
+			res, err := rec.ReconcileGenericJob(ctx, ctrl.Request{NamespacedName: tc.req}, genericJob)
 			if tc.wantErrIs != nil && !errors.Is(err, tc.wantErrIs) {
 				t.Fatalf("Unexpected error from ReconcileGenericJob: want error matching %v, got %v", tc.wantErrIs, err)
 			} else if tc.wantErrIs == nil {
-				if diff := cmp.Diff(tc.wantErr, err); diff != "" {
+				if tc.wantErr == nil {
+					if err != nil {
+						t.Fatalf("Unexpected error from ReconcileGenericJob: %v", err)
+					}
+					// ReconcileGenericJob wraps the error it returns to attach the gvk to it.
+				} else if diff := cmp.Diff(tc.wantErr, errors.Unwrap(err)); diff != "" {
 					t.Fatalf("Unexpected error from ReconcileGenericJob (-want +got):\n%s", diff)
 				}
 			}
-			if res != (controllerruntime.Result{}) {
+			if res != (ctrl.Result{}) {
 				t.Errorf("Unexpected requeue %+v", res)
 			}
 
@@ -1399,10 +1398,10 @@ func TestReconcileGenericJobAncestorWorkloadLookupError(t *testing.T) {
 		crzap.Level(zapcore.ErrorLevel),
 		crzap.RawZapOpts(zap.WrapCore(utillogging.NewCustomLogProcessor)),
 	)
-	ctx := controllerruntime.LoggerInto(t.Context(), log)
+	ctx := ctrl.LoggerInto(t.Context(), log)
 
 	rec := NewReconciler(cl, &utiltesting.EventRecorder{}, WithIntegrationManager(integrationManager))
-	req := controllerruntime.Request{NamespacedName: client.ObjectKeyFromObject(childJob)}
+	req := ctrl.Request{NamespacedName: client.ObjectKeyFromObject(childJob)}
 	_, err := rec.ReconcileGenericJob(ctx, req, (*job.Job)(childJob.DeepCopy()))
 	if diff := cmp.Diff(errList, err, cmpopts.EquateErrors()); diff != "" {
 		t.Fatalf("Unexpected error from ReconcileGenericJob (-want +got):\n%s", diff)
@@ -1433,6 +1432,7 @@ func TestReconcileGenericJobAncestorWorkloadLookupError(t *testing.T) {
 			"name":      parentJob.Name,
 			"namespace": parentJob.Namespace,
 		},
+		"gvk": batchv1.SchemeGroupVersion.WithKind("Job").String(),
 	}
 	if diff := cmp.Diff(wantRecord, record); diff != "" {
 		t.Errorf("Unexpected error log record (-want +got):\n%s", diff)
@@ -1517,7 +1517,7 @@ func TestReconcileGenericJobWithCustomWorkloadActivation(t *testing.T) {
 			mgj.MockGenericJob.EXPECT().PodSets(gomock.Any(), gomock.Any()).Return(basePodSets, nil).AnyTimes()
 			mgj.MockJobWithCustomWorkloadActivation.EXPECT().IsWorkloadActive().Return(tc.jobActive).MaxTimes(1)
 
-			if _, err := reconciler.ReconcileGenericJob(ctx, controllerruntime.Request{NamespacedName: req}, mgj); err != nil {
+			if _, err := reconciler.ReconcileGenericJob(ctx, ctrl.Request{NamespacedName: req}, mgj); err != nil {
 				t.Fatalf("Failed to Reconcile GenericJob: %v", err)
 			}
 
@@ -1598,7 +1598,6 @@ func TestFindMatchingWorkloads(t *testing.T) {
 			wantToDelete: []string{"owned-diff-pods"},
 		},
 		"workload controlled by the job with a stale UID is collected for deletion": {
-			featureGates: map[featuregate.Feature]bool{features.FinishOrphanedWorkloads: true},
 			workloads: []*kueue.Workload{
 				baseWl.Clone().Name("stale-uid").
 					ControllerReference(testGVK, testJobName, "old-uid").
@@ -1821,8 +1820,7 @@ func TestEquivalentToWorkload(t *testing.T) {
 			want: false,
 		},
 		"matching UID when FinishOrphanedWorkloads is enabled": {
-			featureGates: map[featuregate.Feature]bool{features.FinishOrphanedWorkloads: true},
-			job:          baseJob(),
+			job: baseJob(),
 			wl: baseWl.Clone().Name("owned-matching-uid").
 				ControllerReference(testGVK, testJobName, testJobUID).
 				Obj(),
@@ -1897,8 +1895,7 @@ func TestEquivalentToWorkload(t *testing.T) {
 			want: false,
 		},
 		"matching controller with a stale UID (FinishOrphanedWorkloads)": {
-			featureGates: map[featuregate.Feature]bool{features.FinishOrphanedWorkloads: true},
-			job:          baseJob(),
+			job: baseJob(),
 			wl: baseWl.Clone().Name("stale-uid").
 				ControllerReference(testGVK, testJobName, "old-uid").
 				Obj(),
@@ -3188,10 +3185,7 @@ func TestReconcileGenericJobWithWaitForPodsReady(t *testing.T) {
 			},
 		},
 		"MultiKueue manager waits for worker job readiness without local scheduling observations": {
-			features: map[featuregate.Feature]bool{
-				features.WaitForPodsReadyUnscheduledTimeout: true,
-				features.MultiKueue:                         true,
-			},
+			features: map[featuregate.Feature]bool{features.WaitForPodsReadyUnscheduledTimeout: true},
 			workload: utiltestingapi.MakeWorkload("job-"+jobName, metav1.NamespaceDefault).
 				Finalizers(kueue.ResourceInUseFinalizerName).
 				Label(constants.JobUIDLabel, jobName).
@@ -3220,10 +3214,7 @@ func TestReconcileGenericJobWithWaitForPodsReady(t *testing.T) {
 			},
 		},
 		"MultiKueue manager reports readiness from the synced worker job status": {
-			features: map[featuregate.Feature]bool{
-				features.WaitForPodsReadyUnscheduledTimeout: true,
-				features.MultiKueue:                         true,
-			},
+			features: map[featuregate.Feature]bool{features.WaitForPodsReadyUnscheduledTimeout: true},
 			workload: utiltestingapi.MakeWorkload("job-"+jobName, metav1.NamespaceDefault).
 				Finalizers(kueue.ResourceInUseFinalizerName).
 				Label(constants.JobUIDLabel, jobName).
@@ -3324,7 +3315,7 @@ func TestReconcileGenericJobWithWaitForPodsReady(t *testing.T) {
 			}
 			recorder := &utiltesting.EventRecorder{}
 			r := NewReconciler(cl, recorder, options...)
-			_, err := r.ReconcileGenericJob(ctx, controllerruntime.Request{
+			_, err := r.ReconcileGenericJob(ctx, ctrl.Request{
 				Name:      tc.job.Object().GetName(),
 				Namespace: tc.job.Object().GetNamespace()}, tc.job)
 			if !errors.Is(err, tc.wantError) {
@@ -3407,7 +3398,7 @@ func TestReconcileGenericJob_EvictionClearsQuotaReservation(t *testing.T) {
 			recorder := &utiltesting.EventRecorder{}
 			r := NewReconciler(cl, recorder)
 
-			req := controllerruntime.Request{Namespace: "ns", Name: "job-1"}
+			req := ctrl.Request{Namespace: "ns", Name: "job-1"}
 			_, err := r.ReconcileGenericJob(ctx, req, mgj)
 			if err != nil {
 				t.Fatalf("ReconcileGenericJob() error: %v", err)
@@ -3500,7 +3491,7 @@ func TestReconcileJobSetReclaimablePods(t *testing.T) {
 			}
 
 			r := NewReconciler(cl, &utiltesting.EventRecorder{})
-			req := controllerruntime.Request{Namespace: "ns", Name: "job-1"}
+			req := ctrl.Request{Namespace: "ns", Name: "job-1"}
 			if _, err := r.ReconcileGenericJob(ctx, req, genericJob); err != nil {
 				t.Fatalf("ReconcileGenericJob() unexpected error: %v", err)
 			}
@@ -3806,7 +3797,7 @@ func TestReconcilePrebuiltWorkloadFinishesReplacedSlice(t *testing.T) {
 	mgj.EXPECT().PodsReady(gomock.Any(), gomock.Any(), gomock.Any()).Return(false).AnyTimes()
 	mgj.EXPECT().PodSets(gomock.Any(), gomock.Any()).Return(replacement.Spec.PodSets, nil).AnyTimes()
 	rec := NewReconciler(cl, &utiltesting.EventRecorder{})
-	req := controllerruntime.Request{NamespacedName: client.ObjectKeyFromObject(obj)}
+	req := ctrl.Request{NamespacedName: client.ObjectKeyFromObject(obj)}
 
 	if _, err := rec.ReconcileGenericJob(ctx, req, mgj); err != nil {
 		t.Fatal(err)
@@ -3834,8 +3825,8 @@ func TestReconcilePrebuiltWorkloadFinishesReplacedSlice(t *testing.T) {
 			t.Error("predecessor workload lost its controller reference")
 		}
 		wantFinished := before.Name == old.Name
-		if workloadfinish.IsFinished(got) != wantFinished {
-			t.Errorf("%s Finished = %v, want %v", got.Name, workloadfinish.IsFinished(got), wantFinished)
+		if workload.IsFinished(got) != wantFinished {
+			t.Errorf("%s Finished = %v, want %v", got.Name, workload.IsFinished(got), wantFinished)
 		}
 	}
 }

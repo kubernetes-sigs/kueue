@@ -30,6 +30,7 @@ import (
 	"github.com/onsi/ginkgo/v2"
 	"github.com/onsi/gomega"
 	corev1 "k8s.io/api/core/v1"
+	apiextensionsv1 "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/util/sets"
@@ -38,6 +39,7 @@ import (
 	"k8s.io/client-go/discovery"
 	"k8s.io/client-go/rest"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/envtest"
 	"sigs.k8s.io/controller-runtime/pkg/manager"
 
 	config "sigs.k8s.io/kueue/apis/config/v1beta2"
@@ -101,7 +103,14 @@ func (c *cluster) kubeConfigBytes() ([]byte, error) {
 }
 
 func (c *cluster) stopAndTeardown() {
-	ctx, cancel := context.WithTimeout(c.ctx, behavioral.LongTimeout)
+	if c == nil || c.fwk == nil {
+		return
+	}
+	parentCtx := c.ctx
+	if parentCtx == nil {
+		parentCtx = context.Background()
+	}
+	ctx, cancel := context.WithTimeout(parentCtx, behavioral.LongTimeout)
 	defer cancel()
 	c.fwk.StopManager(ctx)
 	c.fwk.Teardown()
@@ -113,11 +122,7 @@ var (
 	worker1TestCluster      cluster
 	worker2TestCluster      cluster
 	managersConfigNamespace *corev1.Namespace
-
-	// makes sure there is only one fwk.Init and setupClient at the same time
-	// since these functions are not thread safe due to adding to the common
-	// schema.
-	mu sync.Mutex
+	dependencyCRDs          []*apiextensionsv1.CustomResourceDefinition
 )
 
 func TestMultiKueue(t *testing.T) {
@@ -135,31 +140,32 @@ var depCRDPathsWithoutClusterProfile = []string{
 	behavioral.LeaderWorkerSetCrds,
 }
 
-func createCluster(setupFnc framework.ManagerSetup, apiFeatureGates ...string) cluster {
+func initCluster(c *cluster, setupFnc framework.ManagerSetup, depCRDPaths []string, apiFeatureGates ...string) {
 	ginkgo.GinkgoHelper()
-	depCRDPaths := append([]string{behavioral.ClusterProfileCrds}, depCRDPathsWithoutClusterProfile...)
-	return createClusterWithDepCRDs(setupFnc, depCRDPaths, apiFeatureGates...)
-}
-
-func createClusterWithDepCRDs(setupFnc framework.ManagerSetup, depCRDPaths []string, apiFeatureGates ...string) cluster {
-	ginkgo.GinkgoHelper()
-	c := cluster{}
 	c.fwk = &framework.Framework{
 		WebhookPath:               behavioral.WebhookPath,
 		DepCRDPaths:               depCRDPaths,
 		APIServerFeatureGates:     apiFeatureGates,
 		APIServerAdmissionPlugins: []string{"MutatingAdmissionPolicy"},
 	}
-	mu.Lock()
+	if depCRDPaths == nil {
+		// envtest deep-copies these definitions before setting cluster-specific
+		// conversion webhook addresses and installing the CRDs.
+		c.fwk.DepCRDs = dependencyCRDs
+	}
 	c.cfg = c.fwk.Init()
 	c.ctx, c.client = c.fwk.SetupClient(c.cfg)
-	mu.Unlock()
 
 	// skip the manager setup if setup func is not provided
 	if setupFnc != nil {
 		c.fwk.StartManager(c.ctx, c.cfg, setupFnc)
 	}
+}
 
+func createClusterWithDepCRDs(setupFnc framework.ManagerSetup, depCRDPaths []string, apiFeatureGates ...string) cluster {
+	ginkgo.GinkgoHelper()
+	var c cluster
+	initCluster(&c, setupFnc, depCRDPaths, apiFeatureGates...)
 	return c
 }
 
@@ -545,33 +551,49 @@ func managerAndMultiKueueSetup(
 var _ = ginkgo.BeforeSuite(func() {
 	features.SetFeatureGateDuringTest(ginkgo.GinkgoTB(), features.DQOMultiKueueCapacityProvider, true)
 
+	ginkgo.By("reading dependency CRDs once for all clusters", func() {
+		options := envtest.CRDInstallOptions{
+			Paths:              append([]string{behavioral.ClusterProfileCrds}, depCRDPathsWithoutClusterProfile...),
+			ErrorIfPathMissing: true,
+		}
+		gomega.Expect(envtest.ReadCRDFiles(&options)).To(gomega.Succeed())
+		dependencyCRDs = options.CRDs
+	})
+
 	ginkgo.By("creating the clusters", func() {
 		wg := sync.WaitGroup{}
 		wg.Go(func() {
 			defer ginkgo.GinkgoRecover()
 			// pass nil setup since the manager for the manage cluster is different in some specs.
-			managerTestCluster = createCluster(nil, "MutatingAdmissionPolicy=true")
+			initCluster(&managerTestCluster, nil, nil, "MutatingAdmissionPolicy=true")
 		})
 		wg.Go(func() {
 			defer ginkgo.GinkgoRecover()
 			formatter := resourceFormatterForCounterResource(worker1CounterResource)
 			var schedulerCache *schdcache.Cache
-			worker1TestCluster = createCluster(managerSetupWithResourceFormatter(formatter, func(cache *schdcache.Cache) {
+			initCluster(&worker1TestCluster, managerSetupWithResourceFormatter(formatter, func(cache *schdcache.Cache) {
 				schedulerCache = cache
-			}))
+			}), nil)
 			worker1TestCluster.schedulerCache = schedulerCache
 		})
 		wg.Go(func() {
 			defer ginkgo.GinkgoRecover()
 			formatter := resourceFormatterForCounterResource(worker2CounterResource)
 			var schedulerCache *schdcache.Cache
-			worker2TestCluster = createCluster(managerSetupWithResourceFormatter(formatter, func(cache *schdcache.Cache) {
+			initCluster(&worker2TestCluster, managerSetupWithResourceFormatter(formatter, func(cache *schdcache.Cache) {
 				schedulerCache = cache
-			}))
+			}), nil)
 			worker2TestCluster.schedulerCache = schedulerCache
 		})
 		wg.Wait()
 	})
+
+	if ginkgo.CurrentSpecReport().Failed() ||
+		managerTestCluster.client == nil ||
+		worker1TestCluster.client == nil ||
+		worker2TestCluster.client == nil {
+		return
+	}
 
 	discoveryClient, err := discovery.NewDiscoveryClientForConfig(managerTestCluster.cfg)
 	gomega.Expect(err).NotTo(gomega.HaveOccurred())

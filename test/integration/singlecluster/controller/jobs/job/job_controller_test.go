@@ -69,8 +69,6 @@ import (
 	testingnode "sigs.k8s.io/kueue/pkg/util/testingjobs/node"
 	testingpod "sigs.k8s.io/kueue/pkg/util/testingjobs/pod"
 	"sigs.k8s.io/kueue/pkg/workload"
-	workloadevict "sigs.k8s.io/kueue/pkg/workload/evict"
-	workloadfinish "sigs.k8s.io/kueue/pkg/workload/finish"
 	workloadpatching "sigs.k8s.io/kueue/pkg/workload/patching"
 	"sigs.k8s.io/kueue/pkg/workloadslicing"
 	"sigs.k8s.io/kueue/test/integration/framework"
@@ -651,14 +649,35 @@ var _ = ginkgo.Describe("Job controller", ginkgo.Label("job:batch", "area:jobs")
 				}, behavioral.ConsistentDuration, behavioral.ShortInterval).Should(gomega.Succeed())
 			})
 
-			// The error stays retryable on purpose: the class may simply not have
-			// been created yet, and nothing here watches WorkloadPriorityClass.
+			// The error stays retryable on purpose: the class may not have been created yet.
 			ginkgo.By("checking the workload appears once the class is created", func() {
 				wpc := utiltestingapi.MakeWorkloadPriorityClass("missing-wpc").PriorityValue(1000).Obj()
 				behavioral.MustCreate(ctx, k8sClient, wpc)
 				ginkgo.DeferCleanup(func() {
 					behavioral.ExpectObjectToBeDeleted(ctx, k8sClient, wpc, true)
 				})
+				behavioral.ExpectWorkloadsWithWorkloadPriority(ctx, k8sClient, wpc.Name, wpc.Value, wlLookupKey)
+			})
+		})
+
+		ginkgo.It("Should create the Workload once the class is created, after the retries back off", framework.SlowSpec, ginkgo.Label("feature:jobswatchworkloadpriorityclasses"), func() {
+			job := testingjob.MakeJob(jobName, ns.Name).
+				Queue("main").
+				WorkloadPriorityClass("missing-wpc").
+				Obj()
+			behavioral.MustCreate(ctx, k8sClient, job)
+
+			ginkgo.By("waiting until the next retry is further away than the timeout", func() {
+				behavioral.ExpectNextRetryAfterTimeout(fwk.ObservedLogs, ns.Name, job.Name, "missing-wpc")
+			})
+
+			ginkgo.By("checking the workload appears once the class is created", func() {
+				wpc := utiltestingapi.MakeWorkloadPriorityClass("missing-wpc").PriorityValue(1000).Obj()
+				behavioral.MustCreate(ctx, k8sClient, wpc)
+				ginkgo.DeferCleanup(func() {
+					behavioral.ExpectObjectToBeDeleted(ctx, k8sClient, wpc, true)
+				})
+				wlLookupKey := types.NamespacedName{Name: workloadjob.GetWorkloadNameForJob(job.Name, job.UID), Namespace: ns.Name}
 				behavioral.ExpectWorkloadsWithWorkloadPriority(ctx, k8sClient, wpc.Name, wpc.Value, wlLookupKey)
 			})
 		})
@@ -680,14 +699,16 @@ var _ = ginkgo.Describe("Job controller", ginkgo.Label("job:batch", "area:jobs")
 
 			ginkgo.By("checking the workload carries that priority and nothing is reported", func() {
 				behavioral.ExpectWorkloadsWithWorkloadPriority(ctx, k8sClient, wpc.Name, wpc.Value, wlLookupKey)
-				// Polled as (found, err) rather than inverting an inner assertion, so a
-				// failed Event list is a test failure instead of looking like absence.
-				gomega.Consistently(func() (bool, error) {
-					return utiltesting.HasMatchingEventAppeared(ctx, k8sClient, func(e *eventsv1.Event) bool {
+				// Check the List error separately, so a failed Event list is a test
+				// failure instead of looking like absence.
+				gomega.Consistently(func(g gomega.Gomega) {
+					appeared, err := utiltesting.HasMatchingEventAppeared(ctx, k8sClient, func(e *eventsv1.Event) bool {
 						return e.Regarding.Namespace == ns.Name && e.Regarding.Name == job.Name &&
 							e.Reason == jobframework.ReasonWorkloadPriorityClassNotFound
 					})
-				}, behavioral.ConsistentDuration, behavioral.ShortInterval).Should(gomega.BeFalse())
+					g.Expect(err).NotTo(gomega.HaveOccurred())
+					g.Expect(appeared).To(gomega.BeFalse())
+				}, behavioral.ConsistentDuration, behavioral.ShortInterval).Should(gomega.Succeed())
 			})
 
 			// The class name may change on a Workload that already has one, so this
@@ -783,14 +804,16 @@ var _ = ginkgo.Describe("Job controller", ginkgo.Label("job:batch", "area:jobs")
 
 			ginkgo.By("checking the workload carries that priority and nothing is reported", func() {
 				behavioral.ExpectWorkloadsWithPodPriority(ctx, k8sClient, pc.Name, pc.Value, wlLookupKey)
-				// Polled as (found, err) rather than inverting an inner assertion, so a
-				// failed Event list is a test failure instead of looking like absence.
-				gomega.Consistently(func() (bool, error) {
-					return utiltesting.HasMatchingEventAppeared(ctx, k8sClient, func(e *eventsv1.Event) bool {
+				// Check the List error separately, so a failed Event list is a test
+				// failure instead of looking like absence.
+				gomega.Consistently(func(g gomega.Gomega) {
+					appeared, err := utiltesting.HasMatchingEventAppeared(ctx, k8sClient, func(e *eventsv1.Event) bool {
 						return e.Regarding.Namespace == ns.Name && e.Regarding.Name == job.Name &&
 							e.Reason == jobframework.ReasonPriorityClassNotFound
 					})
-				}, behavioral.ConsistentDuration, behavioral.ShortInterval).Should(gomega.BeFalse())
+					g.Expect(err).NotTo(gomega.HaveOccurred())
+					g.Expect(appeared).To(gomega.BeFalse())
+				}, behavioral.ConsistentDuration, behavioral.ShortInterval).Should(gomega.Succeed())
 			})
 		})
 	})
@@ -1051,10 +1074,6 @@ var _ = ginkgo.Describe("Job controller", ginkgo.Label("job:batch", "area:jobs")
 	})
 
 	ginkgo.When("WorkloadIdentifierAnnotations feature gate is enabled", func() {
-		ginkgo.BeforeEach(func() {
-			features.SetFeatureGateDuringTest(ginkgo.GinkgoTB(), features.WorkloadIdentifierAnnotations, true)
-		})
-
 		ginkgo.It("should adopt prebuilt workload via PrebuiltWorkloadLabel fallback", func() {
 			job := testingjob.MakeJob(jobName, ns.Name).
 				Queue("main").
@@ -1654,6 +1673,50 @@ var _ = ginkgo.Describe("Job controller", ginkgo.Label("job:batch", "area:jobs")
 					g.Expect(createdJob.Spec.Template.Annotations).Should(gomega.HaveKeyWithValue("ann-key", "old-ann-value"))
 				}, behavioral.ConsistentDuration, behavioral.ShortInterval).Should(gomega.Succeed())
 			})
+		})
+	})
+})
+
+var _ = ginkgo.Describe("Job controller with JobsWatchWorkloadPriorityClasses disabled", ginkgo.Label("job:batch", "area:jobs", "feature:jobswatchworkloadpriorityclasses"), func() {
+	var ns *corev1.Namespace
+
+	ginkgo.BeforeEach(func() {
+		features.SetFeatureGateDuringTest(ginkgo.GinkgoTB(), features.JobsWatchWorkloadPriorityClasses, false)
+		fwk.StartManagerForSpec(ctx, cfg, managerSetup())
+		ns = behavioral.CreateNamespaceFromPrefixWithLog(ctx, k8sClient, "core-")
+	})
+
+	ginkgo.AfterEach(func() {
+		gomega.Expect(behavioral.DeleteNamespace(ctx, k8sClient, ns)).To(gomega.Succeed())
+	})
+
+	ginkgo.It("Should leave the Job to the retry when the class is created", framework.SlowSpec, func() {
+		job := testingjob.MakeJob(jobName, ns.Name).
+			Queue("main").
+			WorkloadPriorityClass("missing-wpc").
+			Obj()
+		behavioral.MustCreate(ctx, k8sClient, job)
+		wlLookupKey := types.NamespacedName{Name: workloadjob.GetWorkloadNameForJob(job.Name, job.UID), Namespace: ns.Name}
+
+		ginkgo.By("waiting until the next retry is further away than the check below", func() {
+			behavioral.ExpectNextRetryAfterTimeout(fwk.ObservedLogs, ns.Name, job.Name, "missing-wpc")
+		})
+
+		ginkgo.By("checking that creating the class does not reconcile the Job", func() {
+			wpc := utiltestingapi.MakeWorkloadPriorityClass("missing-wpc").PriorityValue(1000).Obj()
+			behavioral.MustCreate(ctx, k8sClient, wpc)
+			ginkgo.DeferCleanup(func() {
+				behavioral.ExpectObjectToBeDeleted(ctx, k8sClient, wpc, true)
+			})
+			gomega.Consistently(func(g gomega.Gomega) {
+				g.Expect(k8sClient.Get(ctx, wlLookupKey, &kueue.Workload{})).To(utiltesting.BeNotFoundError())
+			}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
+		})
+
+		ginkgo.By("checking that the retry creates the Workload", func() {
+			gomega.Eventually(func(g gomega.Gomega) {
+				g.Expect(k8sClient.Get(ctx, wlLookupKey, &kueue.Workload{})).To(gomega.Succeed())
+			}, behavioral.MediumTimeout, behavioral.Interval).Should(gomega.Succeed())
 		})
 	})
 })
@@ -3257,7 +3320,7 @@ var _ = ginkgo.Describe("Interacting with scheduler", func() {
 			})
 		})
 
-		ginkgo.By("High priority job preemtps low priority job", func() {
+		ginkgo.By("High priority job preempts low priority job", func() {
 			job := testingjob.MakeJob("high", ns.Name).
 				Queue(kueue.LocalQueueName(devLocalQ.Name)).
 				PriorityClass("high").
@@ -3301,7 +3364,7 @@ var _ = ginkgo.Describe("Interacting with scheduler", func() {
 			})
 		})
 
-		ginkgo.By("High priority job preemtps low priority job", func() {
+		ginkgo.By("High priority job preempts low priority job", func() {
 			job := testingjob.MakeJob("high", ns.Name).
 				Queue(kueue.LocalQueueName(devLocalQ.Name)).
 				WorkloadPriorityClass("high-workload").
@@ -3685,7 +3748,7 @@ var _ = ginkgo.Describe("Interacting with scheduler", func() {
 			gomega.Eventually(func(g gomega.Gomega) {
 				g.Expect(k8sClient.Get(ctx, wlKey, wl)).To(gomega.Succeed())
 				g.Expect(workload.IsActive(wl)).To(gomega.BeFalse())
-				g.Expect(workloadevict.IsEvicted(wl)).To(gomega.BeTrue())
+				g.Expect(workload.IsEvicted(wl)).To(gomega.BeTrue())
 				g.Expect(workload.IsAdmitted(wl)).To(gomega.BeFalse())
 			}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
 		})
@@ -3698,7 +3761,7 @@ var _ = ginkgo.Describe("Interacting with scheduler", func() {
 			gomega.Consistently(func(g gomega.Gomega) {
 				g.Expect(k8sClient.Get(ctx, wlKey, wl)).To(gomega.Succeed())
 				g.Expect(workload.IsAdmitted(wl)).To(gomega.BeFalse())
-				g.Expect(workloadevict.IsEvicted(wl)).To(gomega.BeTrue())
+				g.Expect(workload.IsEvicted(wl)).To(gomega.BeTrue())
 				// Using short intervals to make it likely to fail if the conditions flip
 			}, behavioral.ConsistentDuration, behavioral.ShortInterval).Should(gomega.Succeed())
 			// NOTE: controller restart in integration tests does not reset the metrics
@@ -4040,7 +4103,7 @@ var _ = ginkgo.Describe("Job controller interacting with Workload controller whe
 				g.Expect(admittedWorkload.Spec.PodSets[0].Count).Should(gomega.Equal(int32(5)))
 				g.Expect(workload.IsAdmitted(&admittedWorkload)).Should(gomega.BeTrue())
 				g.Expect(apimeta.IsStatusConditionTrue(admittedWorkload.Status.Conditions, kueue.WorkloadPodsReady)).Should(gomega.BeTrue())
-				g.Expect(workloadevict.IsEvicted(&admittedWorkload)).Should(gomega.BeFalse())
+				g.Expect(workload.IsEvicted(&admittedWorkload)).Should(gomega.BeFalse())
 
 				g.Expect(pendingWorkload.Spec.PodSets[0].Count).Should(gomega.Equal(int32(10)))
 				g.Expect(workload.IsAdmitted(pendingWorkload)).Should(gomega.BeFalse())
@@ -4914,7 +4977,7 @@ var _ = ginkgo.Describe("Job controller with TopologyAwareScheduling", func() {
 				g.Expect(active.Status.Admission.PodSetAssignments[0].Count).To(gomega.HaveValue(gomega.Equal(count)))
 				if count > 1 {
 					g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(&origin), &origin)).To(gomega.Succeed())
-					g.Expect(workloadfinish.IsFinished(&origin)).To(gomega.BeTrue())
+					g.Expect(workload.IsFinished(&origin)).To(gomega.BeTrue())
 				}
 			}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
 
@@ -5342,7 +5405,6 @@ var _ = ginkgo.Describe("Job controller with TAS and ElasticJobsViaWorkloadSlice
 				metav1.SetMetaDataLabel(&nodes[i].ObjectMeta, corev1.LabelHostname, nodes[i].Name)
 			}
 			features.SetFeatureGateDuringTest(ginkgo.GinkgoTB(), features.ElasticJobsViaWorkloadSlicesWithTAS, true)
-			features.SetFeatureGateDuringTest(ginkgo.GinkgoTB(), features.TASFailedNodeReplacementFailFast, true)
 		})
 
 		ginkgo.It("should keep a shrunken workload admitted when a released node is deleted", func() {
@@ -6429,7 +6491,7 @@ func expectUnfinishedSliceCounts(nsName string, admitted bool, counts ...int32) 
 		var got []int32
 		for i := range workloads.Items {
 			wl := &workloads.Items[i]
-			if !workloadfinish.IsFinished(wl) && workload.IsAdmitted(wl) == admitted {
+			if !workload.IsFinished(wl) && workload.IsAdmitted(wl) == admitted {
 				got = append(got, wl.Spec.PodSets[0].Count)
 			}
 		}
@@ -6564,7 +6626,7 @@ var _ = ginkgo.DescribeTable("Elastic resize preemption retains occupied capacit
 		urgentWL := behavioral.AwaitAndVerifyCreatedWorkload(ctx, k8sClient, types.NamespacedName{Namespace: ns.Name, Name: workloadjob.GetWorkloadNameForJob(urgent.Name, urgent.UID)}, urgent)
 		gomega.Eventually(func(g gomega.Gomega) {
 			g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(&origin), &origin)).To(gomega.Succeed())
-			g.Expect(workloadevict.IsEvicted(&origin)).To(gomega.BeTrue())
+			g.Expect(workload.IsEvicted(&origin)).To(gomega.BeTrue())
 		}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
 
 		ginkgo.By("suspending the victim before releasing capacity still occupied by its Pods")
@@ -6573,12 +6635,12 @@ var _ = ginkgo.DescribeTable("Elastic resize preemption retains occupied capacit
 			g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(&origin), &origin)).To(gomega.Succeed())
 			g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(urgentWL), urgentWL)).To(gomega.Succeed())
 			g.Expect(ptr.Deref(victim.Spec.Suspend, false)).To(gomega.BeTrue(),
-				"origin finished=%t, urgent admitted=%t, active Pods=%d", workloadfinish.IsFinished(&origin), workload.IsAdmitted(urgentWL), victim.Status.Active)
+				"origin finished=%t, urgent admitted=%t, active Pods=%d", workload.IsFinished(&origin), workload.IsAdmitted(urgentWL), victim.Status.Active)
 		}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
 		ginkgo.By("retaining the reservation while the suspended Job still has active Pods")
 		gomega.Consistently(func(g gomega.Gomega) {
 			g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(&origin), &origin)).To(gomega.Succeed())
-			g.Expect(workloadfinish.IsFinished(&origin)).To(gomega.BeFalse())
+			g.Expect(workload.IsFinished(&origin)).To(gomega.BeFalse())
 			g.Expect(workload.HasQuotaReservation(&origin)).To(gomega.BeTrue())
 			g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(urgentWL), urgentWL)).To(gomega.Succeed())
 			g.Expect(workload.IsAdmitted(urgentWL)).To(gomega.BeFalse())
@@ -6875,7 +6937,7 @@ var _ = ginkgo.Describe("Job with elastic jobs via workload-slices support", fun
 			g.Expect(workloads.Items).Should(gomega.HaveLen(2))
 			for i := range workloads.Items {
 				if workloads.Items[i].Name == testJobWorkload.Name {
-					g.Expect(workloadfinish.IsFinished(&workloads.Items[i])).Should(gomega.BeTrue())
+					g.Expect(workload.IsFinished(&workloads.Items[i])).Should(gomega.BeTrue())
 					continue
 				}
 				g.Expect(workload.IsAdmitted(&workloads.Items[i])).Should(gomega.BeTrue())
@@ -6926,7 +6988,7 @@ var _ = ginkgo.Describe("Job with elastic jobs via workload-slices support", fun
 			g.Expect(workloads.Items).Should(gomega.HaveLen(2))
 			activeSlice = nil
 			for i := range workloads.Items {
-				if !workloadfinish.IsFinished(&workloads.Items[i]) {
+				if !workload.IsFinished(&workloads.Items[i]) {
 					activeSlice = &workloads.Items[i]
 				}
 			}
@@ -7511,7 +7573,7 @@ var _ = ginkgo.Describe("Job with elastic jobs via workload-slices support", fun
 			var foundFinishedRoot bool
 			for i := range workloads.Items {
 				wl := &workloads.Items[i]
-				if workloadfinish.IsFinished(wl) {
+				if workload.IsFinished(wl) {
 					g.Expect(wl.Name).Should(gomega.Equal(rootWorkloadName))
 					foundFinishedRoot = true
 					continue
@@ -8050,7 +8112,7 @@ var _ = ginkgo.Describe("Job with elastic jobs via workload-slices support", fun
 		gomega.Consistently(func(g gomega.Gomega) {
 			wl := &kueue.Workload{}
 			g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(newChainSlice), wl)).Should(gomega.Succeed())
-			g.Expect(workloadfinish.IsFinished(wl)).Should(gomega.BeFalse())
+			g.Expect(workload.IsFinished(wl)).Should(gomega.BeFalse())
 		}, behavioral.ConsistentDuration, behavioral.Interval).Should(gomega.Succeed())
 	})
 
@@ -8126,7 +8188,7 @@ var _ = ginkgo.Describe("Job with elastic jobs via workload-slices support", fun
 			g.Expect(wlList.Items).Should(gomega.HaveLen(2))
 			wl := &kueue.Workload{}
 			g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(replacementSlice), wl)).Should(gomega.Succeed())
-			g.Expect(workloadfinish.IsFinished(wl)).Should(gomega.BeFalse())
+			g.Expect(workload.IsFinished(wl)).Should(gomega.BeFalse())
 		}, behavioral.ConsistentDuration, behavioral.Interval).Should(gomega.Succeed())
 	})
 
@@ -8171,7 +8233,7 @@ var _ = ginkgo.Describe("Job with elastic jobs via workload-slices support", fun
 			g.Expect(k8sClient.List(ctx, wlList, client.InNamespace(testJob.Namespace))).Should(gomega.Succeed())
 			var activeWorkloads []string
 			for i := range wlList.Items {
-				if workload.HasQuotaReservation(&wlList.Items[i]) && !workloadfinish.IsFinished(&wlList.Items[i]) {
+				if workload.HasQuotaReservation(&wlList.Items[i]) && !workload.IsFinished(&wlList.Items[i]) {
 					activeWorkloads = append(activeWorkloads, wlList.Items[i].Name)
 				}
 			}
@@ -9136,7 +9198,7 @@ var _ = ginkgo.Describe("Job controller with waitForPodsReady unscheduledTimeout
 			gomega.Consistently(func(g gomega.Gomega) {
 				wl := &kueue.Workload{}
 				g.Expect(k8sClient.Get(ctx, wlKey, wl)).To(gomega.Succeed())
-				g.Expect(workloadevict.IsEvicted(wl)).To(gomega.BeFalse())
+				g.Expect(workload.IsEvicted(wl)).To(gomega.BeFalse())
 				g.Expect(workload.IsAdmitted(wl)).To(gomega.BeTrue())
 			}, shortUnscheduledTimeout+behavioral.ShortTimeout, behavioral.Interval).Should(gomega.Succeed())
 
@@ -9233,7 +9295,7 @@ var _ = ginkgo.Describe("Job controller with waitForPodsReady unscheduledTimeout
 			gomega.Consistently(func(g gomega.Gomega) {
 				wl := &kueue.Workload{}
 				g.Expect(k8sClient.Get(ctx, wlKey, wl)).To(gomega.Succeed())
-				g.Expect(workloadevict.IsEvicted(wl)).To(gomega.BeFalse())
+				g.Expect(workload.IsEvicted(wl)).To(gomega.BeFalse())
 				g.Expect(workload.IsAdmitted(wl)).To(gomega.BeTrue())
 			}, shortUnscheduledTimeout+behavioral.ShortTimeout, behavioral.Interval).Should(gomega.Succeed())
 			wl = &kueue.Workload{}
@@ -9255,7 +9317,7 @@ var _ = ginkgo.Describe("Job controller with waitForPodsReady unscheduledTimeout
 			gomega.Consistently(func(g gomega.Gomega) {
 				wl := &kueue.Workload{}
 				g.Expect(k8sClient.Get(ctx, wlKey, wl)).To(gomega.Succeed())
-				g.Expect(workloadevict.IsEvicted(wl)).To(gomega.BeFalse())
+				g.Expect(workload.IsEvicted(wl)).To(gomega.BeFalse())
 				g.Expect(workload.IsAdmitted(wl)).To(gomega.BeTrue())
 			}, shortUnscheduledTimeout+behavioral.ShortTimeout, behavioral.Interval).Should(gomega.Succeed())
 			wl := &kueue.Workload{}

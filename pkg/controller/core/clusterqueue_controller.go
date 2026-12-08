@@ -27,7 +27,7 @@ import (
 	"github.com/go-logr/logr"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/equality"
-	"k8s.io/apimachinery/pkg/api/meta"
+	apimeta "k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/util/sets"
 	"k8s.io/client-go/util/workqueue"
@@ -402,12 +402,6 @@ func (r *ClusterQueueReconciler) Update(e event.TypedUpdateEvent[*kueue.ClusterQ
 	log := r.logger().WithValues("clusterQueue", klog.KObj(e.ObjectNew))
 	log.V(3).Info("ClusterQueue update event")
 
-	if !e.ObjectNew.DeletionTimestamp.IsZero() {
-		return true
-	}
-	defer r.notifyWatchers(e.ObjectOld, e.ObjectNew)
-	specOrQuotaUpdated := clusterQueueSpecOrQuotaUpdated(e.ObjectOld, e.ObjectNew)
-
 	var labelsUpdated bool
 	if features.Enabled(features.CustomMetricLabels) {
 		storeUpdated := r.customLabels.CQStore(
@@ -419,6 +413,15 @@ func (r *ClusterQueueReconciler) Update(e event.TypedUpdateEvent[*kueue.ClusterQ
 			e.ObjectNew.GetLabels(), e.ObjectNew.GetAnnotations(),
 		)
 	}
+
+	if !e.ObjectNew.DeletionTimestamp.IsZero() {
+		if labelsUpdated {
+			r.resyncClusterQueueGaugeMetrics(e.ObjectNew)
+		}
+		return true
+	}
+	defer r.notifyWatchers(e.ObjectOld, e.ObjectNew)
+	specOrQuotaUpdated := clusterQueueSpecOrQuotaUpdated(e.ObjectOld, e.ObjectNew)
 
 	if err := r.cache.UpdateClusterQueue(log, e.ObjectNew); err != nil {
 		log.Error(err, "Failed to update clusterQueue in cache")
@@ -566,7 +569,7 @@ func (r *ClusterQueueReconciler) updateCqStatusIfChanged(
 	cq.Status.ReservingWorkloads = int32(stats.ReservingWorkloads)
 	cq.Status.AdmittedWorkloads = int32(stats.AdmittedWorkloads)
 	cq.Status.PendingWorkloads = int32(pendingWorkloads)
-	meta.SetStatusCondition(&cq.Status.Conditions, metav1.Condition{
+	apimeta.SetStatusCondition(&cq.Status.Conditions, metav1.Condition{
 		Type:               kueue.ClusterQueueActive,
 		Status:             conditionStatus,
 		Reason:             reason,

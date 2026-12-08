@@ -21,7 +21,7 @@ import (
 	"testing"
 
 	"github.com/go-logr/logr"
-	"k8s.io/apimachinery/pkg/util/runtime"
+	utilruntime "k8s.io/apimachinery/pkg/util/runtime"
 	"k8s.io/apimachinery/pkg/util/version"
 	utilfeature "k8s.io/apiserver/pkg/util/feature"
 	"k8s.io/component-base/featuregate"
@@ -54,7 +54,7 @@ const (
 
 	// Allows disabling WaitForPodsReady during the migration period.
 	//
-	// Deprecated: planned to be removed in 0.21. Temporary option while WaitForPodsReady is enabled by default.
+	// Deprecated: planned to be removed in 0.23. Temporary option while WaitForPodsReady is enabled by default.
 	DisableWaitForPodsReady featuregate.Feature = "DisableWaitForPodsReady"
 
 	// owner: @tenzen-y
@@ -240,14 +240,6 @@ const (
 	// (its scheduling gate was removed); a pod that is still gated has nothing
 	// placed, and its Workload is requeued.
 	SkipReassignmentForPodOwnedWorkloads featuregate.Feature = "SkipReassignmentForPodOwnedWorkloads"
-
-	// owner: @yakticus
-	// kep: https://github.com/kubernetes-sigs/kueue/tree/main/keps/2724-topology-aware-scheduling
-	//
-	// Mark a TAS node as failed once it has been NotReady for NodeFailureDelay,
-	// regardless of pod state. When disabled, node replacement is driven solely
-	// by pod termination. Sunset gate: deprecated and off by default from 0.19.
-	TASReplaceNodeDueToNotReadyOverFixedTime featuregate.Feature = "TASReplaceNodeDueToNotReadyOverFixedTime"
 
 	// owner: @pajakd
 	// kep: https://github.com/kubernetes-sigs/kueue/tree/main/keps/2724-topology-aware-scheduling
@@ -1093,11 +1085,47 @@ const (
 	//
 	// Enables inadmissibleWorkloadRequeuer.batchPeriod in the Kueue Configuration.
 	ConfigurableInadmissibleWorkloadRequeuer featuregate.Feature = "ConfigurableInadmissibleWorkloadRequeuer"
+
+	// owner: @nikhil3495
+	// pr: https://github.com/kubernetes-sigs/kueue/pull/18863
+	//
+	// Rejects a kueue.x-k8s.io/pod-group-total-count annotation above the int32
+	// maximum, which would otherwise wrap around in the Workload PodSet count.
+	// The Pod webhook rejects such a Pod on create and on update, and the Pod
+	// controller does not build a Workload for it. Disable this gate to update
+	// existing Pods that carry such a count.
+	PodGroupValidateTotalCountAnnotation featuregate.Feature = "PodGroupValidateTotalCountAnnotation"
+
+	// owner: @unaimeds
+	// issue: https://github.com/kubernetes-sigs/kueue/issues/19041
+	//
+	// Rejects an update to the pod template of a job managed by Kueue when the
+	// update changes the quota that Kueue computes for the pods, which would
+	// make the quota of the Workload stale. Besides changes to the requests,
+	// Kueue rejects changes to a container or pod-level limit without a matching
+	// request, or turning an init container into a sidecar, when they change
+	// this quota.
+	// When disabled, the webhooks validate the pod template as before.
+	//
+	// Supported integrations:
+	// - StatefulSet
+	// - LeaderWorkerSet
+	// - DisaggregatedSet
+	ValidateEffectiveRequestsOnPodTemplateUpdate featuregate.Feature = "ValidateEffectiveRequestsOnPodTemplateUpdate"
+
+	// owner: @thc1006
+	// issue: https://github.com/kubernetes-sigs/kueue/issues/13779
+	//
+	// Makes each job controller watch WorkloadPriorityClasses and, when a class is
+	// created, reconcile the objects whose kueue.x-k8s.io/priority-class label
+	// names it. Disable this gate to leave such objects to the reconcile retry,
+	// which can take up to about 17 minutes.
+	JobsWatchWorkloadPriorityClasses featuregate.Feature = "JobsWatchWorkloadPriorityClasses"
 )
 
 func init() {
-	runtime.Must(utilfeature.DefaultMutableFeatureGate.AddVersioned(defaultVersionedFeatureGates))
-	runtime.Must(utilfeature.DefaultMutableFeatureGate.AddDependencies(defaultFeatureGateDependencies))
+	utilruntime.Must(utilfeature.DefaultMutableFeatureGate.AddVersioned(defaultVersionedFeatureGates))
+	utilruntime.Must(utilfeature.DefaultMutableFeatureGate.AddDependencies(defaultFeatureGateDependencies))
 }
 
 // defaultFeatureGateDependencies defines feature gate dependencies.
@@ -1118,7 +1146,6 @@ var defaultFeatureGateDependencies = map[featuregate.Feature][]featuregate.Featu
 	TASFailedNodeReplacement:                            {TopologyAwareScheduling},
 	TASFailedNodeReplacementFailFast:                    {TopologyAwareScheduling, TASFailedNodeReplacement},
 	TASReplaceNodeOnPodTermination:                      {TopologyAwareScheduling, TASFailedNodeReplacement},
-	TASReplaceNodeDueToNotReadyOverFixedTime:            {TopologyAwareScheduling, TASFailedNodeReplacement},
 	TASReplaceMultipleFailedNodes:                       {TopologyAwareScheduling, TASFailedNodeReplacement},
 	TASBalancedPlacement:                                {TopologyAwareScheduling},
 	TASReplaceNodeOnNodeTaints:                          {TopologyAwareScheduling},
@@ -1178,6 +1205,7 @@ var defaultVersionedFeatureGates = map[featuregate.Feature]featuregate.Versioned
 	},
 	DisableWaitForPodsReady: {
 		{Version: version.MustParse("0.19"), Default: false, PreRelease: featuregate.Alpha},
+		{Version: version.MustParse("0.21"), Default: false, PreRelease: featuregate.Deprecated}, // remove in 0.23
 	},
 	WaitForPodsReadyUnscheduledTimeout: {
 		{Version: version.MustParse("0.20"), Default: false, PreRelease: featuregate.Alpha},
@@ -1260,10 +1288,6 @@ var defaultVersionedFeatureGates = map[featuregate.Feature]featuregate.Versioned
 	},
 	SkipReassignmentForPodOwnedWorkloads: {
 		{Version: version.MustParse("0.19"), Default: true, PreRelease: featuregate.Beta},
-	},
-	TASReplaceNodeDueToNotReadyOverFixedTime: {
-		{Version: version.MustParse("0.17"), Default: true, PreRelease: featuregate.Beta},
-		{Version: version.MustParse("0.19"), Default: false, PreRelease: featuregate.Deprecated},
 	},
 	TASBalancedPlacement: {
 		{Version: version.MustParse("0.15"), Default: false, PreRelease: featuregate.Alpha},
@@ -1694,6 +1718,18 @@ var defaultVersionedFeatureGates = map[featuregate.Feature]featuregate.Versioned
 
 	ConfigurableInadmissibleWorkloadRequeuer: {
 		{Version: version.MustParse("0.21"), Default: true, PreRelease: featuregate.Beta},
+	},
+
+	PodGroupValidateTotalCountAnnotation: {
+		{Version: version.MustParse("0.21"), Default: true, PreRelease: featuregate.Beta},
+	},
+
+	ValidateEffectiveRequestsOnPodTemplateUpdate: {
+		{Version: version.MustParse("0.22"), Default: true, PreRelease: featuregate.Beta},
+	},
+
+	JobsWatchWorkloadPriorityClasses: {
+		{Version: version.MustParse("0.22"), Default: true, PreRelease: featuregate.Beta},
 	},
 }
 

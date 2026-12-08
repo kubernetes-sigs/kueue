@@ -18,8 +18,6 @@ package trainjob
 
 import (
 	"context"
-	"errors"
-	"strings"
 	"testing"
 	"time"
 
@@ -27,6 +25,7 @@ import (
 	"github.com/google/go-cmp/cmp/cmpopts"
 	kftrainerapi "github.com/kubeflow/trainer/v2/pkg/apis/trainer/v1alpha1"
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/labels"
 	ctrl "sigs.k8s.io/controller-runtime"
@@ -190,15 +189,15 @@ func TestRunWithPodsetsInfo(t *testing.T) {
 	groupWithOffsetJobset := groupJobset.DeepCopy()
 	groupWithOffsetJobset.Spec.ReplicatedJobs[1].Template.Spec.Template.Annotations[kueue.PodIndexOffsetAnnotation] = "1"
 	groupWithOffsetCtr := testingtrainjob.MakeClusterTrainingRuntime("test", groupWithOffsetJobset.Spec)
+	errRuntimeLookup := apierrors.NewServiceUnavailable("apiserver unavailable")
 
 	cases := map[string]struct {
-		trainJob        *kftrainerapi.TrainJob
-		runtime         *kftrainerapi.ClusterTrainingRuntime
-		podsetsInfo     []podset.PodSetInfo
-		wantTrainJob    *kftrainerapi.TrainJob
-		wantErrIs       error
-		wantErrContains string
-		wantErr         bool
+		trainJob         *kftrainerapi.TrainJob
+		runtime          *kftrainerapi.ClusterTrainingRuntime
+		interceptorFuncs interceptor.Funcs
+		podsetsInfo      []podset.PodSetInfo
+		wantTrainJob     *kftrainerapi.TrainJob
+		wantErr          error
 	}{
 		"should add to the TrainJob the config specified in the PodSet info": {
 			trainJob: testTrainJob.Clone().
@@ -240,7 +239,6 @@ func TestRunWithPodsetsInfo(t *testing.T) {
 				}).
 				Suspend(false).
 				Obj(),
-			wantErr: false,
 		},
 		"should respect user provided RuntimePatches when adding PodSet info config to the trainjob": {
 			trainJob: testTrainJob.Clone().
@@ -301,7 +299,6 @@ func TestRunWithPodsetsInfo(t *testing.T) {
 				}).
 				Suspend(false).
 				Obj(),
-			wantErr: false,
 		},
 		"should match PodSet infos to replicated jobs by name": {
 			trainJob: multiTrainJob.DeepCopy(),
@@ -311,37 +308,31 @@ func TestRunWithPodsetsInfo(t *testing.T) {
 				{Name: "chief", Tolerations: []corev1.Toleration{chiefAdmissionToleration}},
 			},
 			wantTrainJob: multiWantTrainJob,
-			wantErr:      false,
 		},
 		"should reject duplicate PodSet info names": {
-			trainJob:        multiTrainJob.DeepCopy(),
-			runtime:         multiCtr,
-			podsetsInfo:     []podset.PodSetInfo{{Name: "chief"}, {Name: "chief"}},
-			wantTrainJob:    multiTrainJob.DeepCopy(),
-			wantErrIs:       podset.ErrInvalidPodsetInfo,
-			wantErrContains: "appears more than once",
-			wantErr:         true,
+			trainJob:     multiTrainJob.DeepCopy(),
+			runtime:      multiCtr,
+			podsetsInfo:  []podset.PodSetInfo{{Name: "chief"}, {Name: "chief"}},
+			wantTrainJob: multiTrainJob.DeepCopy(),
+			wantErr:      podset.ErrInvalidPodsetInfo,
 		},
 		"should preserve runtime tolerations and discard stale Kueue tolerations": {
 			trainJob:     staleTrainJob.DeepCopy(),
 			runtime:      staleCtr,
 			podsetsInfo:  []podset.PodSetInfo{{Name: "node", Tolerations: []corev1.Toleration{*toleration2.DeepCopy()}}},
 			wantTrainJob: staleWantTrainJob.DeepCopy(),
-			wantErr:      false,
 		},
 		"should not duplicate runtime tolerations on repeated admission": {
 			trainJob:     staleWantTrainJob.DeepCopy(),
 			runtime:      staleCtr,
 			podsetsInfo:  []podset.PodSetInfo{{Name: "node", Tolerations: []corev1.Toleration{*toleration2.DeepCopy()}}},
 			wantTrainJob: staleWantTrainJob.DeepCopy(),
-			wantErr:      false,
 		},
 		"should clear Kueue tolerations when admission has none": {
 			trainJob:     staleWantTrainJob.DeepCopy(),
 			runtime:      staleCtr,
 			podsetsInfo:  []podset.PodSetInfo{{Name: "node"}},
 			wantTrainJob: staleClearedWantTrainJob,
-			wantErr:      false,
 		},
 		"should not modify the TrainJob if the wrong number of PodSet infos is provided": {
 			trainJob: testTrainJob.DeepCopy(),
@@ -360,21 +351,37 @@ func TestRunWithPodsetsInfo(t *testing.T) {
 				},
 			},
 			wantTrainJob: testTrainJob.DeepCopy(),
-			wantErr:      true,
+			wantErr:      podset.ErrInvalidPodsetInfo,
 		},
 		"should reject a PodSet info with an unknown name": {
 			trainJob: testTrainJob.DeepCopy(),
 			podsetsInfo: []podset.PodSetInfo{
 				{Name: "non-existent-job"},
 			},
-			wantTrainJob:    testTrainJob.DeepCopy(),
-			wantErrIs:       podset.ErrInvalidPodsetInfo,
-			wantErrContains: "does not match a replicated job",
-			wantErr:         true,
+			wantTrainJob: testTrainJob.DeepCopy(),
+			wantErr:      podset.ErrInvalidPodsetInfo,
 		},
 		"should return an error if the trainjob references an unknown training runtime": {
+			trainJob: testTrainJob.Clone().
+				RuntimeRef(kftrainerapi.RuntimeRef{
+					APIGroup: new(kftrainerapi.GroupVersion.Group),
+					Name:     "missing",
+					Kind:     new(kftrainerapi.ClusterTrainingRuntimeKind),
+				}).
+				Obj(),
+			wantErr: errGetRuntime,
+		},
+		"should preserve the cause when the runtime lookup fails": {
 			trainJob: testTrainJob.DeepCopy(),
-			wantErr:  true,
+			interceptorFuncs: interceptor.Funcs{
+				Get: func(ctx context.Context, clnt client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+					if _, ok := obj.(*kftrainerapi.ClusterTrainingRuntime); ok {
+						return errRuntimeLookup
+					}
+					return clnt.Get(ctx, key, obj, opts...)
+				},
+			},
+			wantErr: errRuntimeLookup,
 		},
 		"should replace existing Kueue overrides (idempotency)": {
 			trainJob: testTrainJob.Clone().
@@ -446,7 +453,6 @@ func TestRunWithPodsetsInfo(t *testing.T) {
 				}).
 				Suspend(false).
 				Obj(),
-			wantErr: false,
 		},
 		"should set the Pod index offset to 0 on replicated jobs in a PodSet group": {
 			trainJob: testTrainJob.Clone().
@@ -588,7 +594,7 @@ func TestRunWithPodsetsInfo(t *testing.T) {
 			if runtime == nil {
 				runtime = testCtr
 			}
-			kClient := clientBuilder.WithObjects(tc.trainJob, runtime).Build()
+			kClient := clientBuilder.WithObjects(tc.trainJob, runtime).WithInterceptorFuncs(tc.interceptorFuncs).Build()
 			recorder := &utiltesting.EventRecorder{}
 			_, err := NewReconciler(ctx, kClient, indexer, recorder, jobframework.WithManageJobsWithoutQueueName(true))
 			if err != nil {
@@ -598,24 +604,15 @@ func TestRunWithPodsetsInfo(t *testing.T) {
 			kTrainJob := (*TrainJob)(tc.trainJob)
 			originalTrainJob := tc.trainJob.DeepCopy()
 			err = kTrainJob.RunWithPodSetsInfo(ctx, kClient, tc.podsetsInfo)
+			if diff := cmp.Diff(tc.wantErr, err, cmpopts.EquateErrors()); diff != "" {
+				t.Errorf("RunWithPodSetsInfo() unexpected error (-want,+got):\n%s", diff)
+			}
 			if err != nil {
-				if !tc.wantErr {
-					t.Errorf("unexpected RunWithPodSetsInfo() error: %v", err)
-				}
-				if tc.wantErrIs != nil && !errors.Is(err, tc.wantErrIs) {
-					t.Errorf("RunWithPodSetsInfo() error = %v, want error wrapping %v", err, tc.wantErrIs)
-				}
-				if tc.wantErrContains != "" && !strings.Contains(err.Error(), tc.wantErrContains) {
-					t.Errorf("RunWithPodSetsInfo() error = %v, want it to contain %q", err, tc.wantErrContains)
-				}
 				// Ensure that neither the podSpecOverrides nor the suspend fields were modified
 				if diff := cmp.Diff(tc.trainJob, originalTrainJob, tjobCmpOpts); diff != "" {
 					t.Errorf("the original trainJob was modified during a failed RunWithPodSetsInfo() (-want,+got):\n%s", diff)
 				}
 				return
-			}
-			if tc.wantErr {
-				t.Errorf("expected RunWithPodSetsInfo() to fail")
 			}
 			if diff := cmp.Diff(tc.wantTrainJob, tc.trainJob, tjobCmpOpts); diff != "" {
 				t.Errorf("RunWithPodSetsInfo() mismatch (-want,+got):\n%s", diff)

@@ -61,7 +61,7 @@ There is no way to safely expose it via Ingress, and no audit trail.
 1. Authorization (SubjectAccessReview), may be added in a future KEP
 2. Server-side sessions
 3. OAuth2/OIDC integration, users can deploy oauth2-proxy separately
-4. Token refresh, client resposibility
+4. Token refresh, client responsibility
 
 ## Proposal
 

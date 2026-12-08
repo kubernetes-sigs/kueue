@@ -22,7 +22,7 @@ import (
 
 	"github.com/go-logr/logr"
 	corev1 "k8s.io/api/core/v1"
-	"k8s.io/apimachinery/pkg/api/meta"
+	apimeta "k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/client-go/tools/events"
@@ -257,7 +257,7 @@ func (r *PriorityBoostReconciler) computeBoost(wl *kueue.Workload) (boost int32,
 		return 0, 0
 	}
 
-	admittedCond := meta.FindStatusCondition(wl.Status.Conditions, string(kueue.WorkloadAdmitted))
+	admittedCond := apimeta.FindStatusCondition(wl.Status.Conditions, string(kueue.WorkloadAdmitted))
 	if admittedCond == nil || admittedCond.Status != metav1.ConditionTrue {
 		return 0, 0
 	}

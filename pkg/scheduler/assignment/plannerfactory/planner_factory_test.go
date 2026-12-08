@@ -26,32 +26,124 @@ import (
 
 	kueue "sigs.k8s.io/kueue/apis/kueue/v1beta2"
 	schedcache "sigs.k8s.io/kueue/pkg/cache/scheduler"
+	schddra "sigs.k8s.io/kueue/pkg/cache/scheduler/dra"
+	"sigs.k8s.io/kueue/pkg/cache/scheduler/simulator"
 	"sigs.k8s.io/kueue/pkg/scheduler/assignment/native"
 	"sigs.k8s.io/kueue/pkg/scheduler/assignment/was"
+	utiltestingapi "sigs.k8s.io/kueue/pkg/util/testing/v1beta2"
 	"sigs.k8s.io/kueue/pkg/workload"
 )
 
+type stubNodeFeasibilityEvaluator struct {
+	simulator.NodeFeasibilityEvaluator
+}
+
+type stubSchedulerSimulator struct {
+	simulator.SchedulerSimulator
+}
+
 func TestNewPlanner(t *testing.T) {
-	nativeType := reflect.TypeOf(native.NewPlanner(nil, nil, nil, nil))
+	nativeType := reflect.TypeOf(native.NewPlanner(nil, nil, nil, nil, nil))
 	wasType := reflect.TypeOf(was.NewPlanner(nil, nil, nil))
+	nativeEval := &stubNodeFeasibilityEvaluator{}
+	schedulerSim := &stubSchedulerSimulator{}
+	draChecker := schddra.NewChecker(nil, nil, false, schddra.SnapshotState{})
+	nonDRAWL := &workload.Info{Obj: utiltestingapi.MakeWorkload("wl", "default").Obj()}
+	draWL := &workload.Info{
+		Obj: utiltestingapi.MakeWorkload("wl-dra", "default").
+			PodSets(*utiltestingapi.MakePodSet("main", 1).
+				ResourceClaimTemplate("gpu", "gpu-template").
+				Obj()).
+			Obj(),
+	}
 
 	const usingPlannerLog = "Using Planner"
 
 	cases := map[string]struct {
 		cqPlanner     kueue.AssignmentPlannerName
+		wl            *workload.Info
+		snapshot      *schedcache.Snapshot
 		wantType      reflect.Type
+		wantEvaluator simulator.NodeFeasibilityEvaluator
 		wantErrSubstr string
 	}{
-		"KueueNative returns native planner": {
+		"KueueNative returns native planner with NativeNodeEvaluator": {
+			cqPlanner:     kueue.KueueNative,
+			snapshot:      &schedcache.Snapshot{NativeNodeEvaluator: nativeEval},
+			wantType:      nativeType,
+			wantEvaluator: nativeEval,
+		},
+		"KueueNative returns native planner with NativeNodeEvaluator even when SchedulerSimulator is set": {
 			cqPlanner: kueue.KueueNative,
-			wantType:  nativeType,
+			snapshot: &schedcache.Snapshot{
+				NativeNodeEvaluator: nativeEval,
+				SchedulerSimulator:  schedulerSim,
+			},
+			wantType:      nativeType,
+			wantEvaluator: nativeEval,
+		},
+		"KubeSchedulerShallowIntegration returns native planner with SchedulerSimulator": {
+			cqPlanner: kueue.KubeSchedulerShallowIntegration,
+			snapshot: &schedcache.Snapshot{
+				NativeNodeEvaluator: nativeEval,
+				SchedulerSimulator:  schedulerSim,
+			},
+			wantType:      nativeType,
+			wantEvaluator: schedulerSim,
 		},
 		"KubeSchedulerDeepIntegration returns was planner": {
 			cqPlanner: kueue.KubeSchedulerDeepIntegration,
-			wantType:  wasType,
+			snapshot: &schedcache.Snapshot{
+				NativeNodeEvaluator: nativeEval,
+				SchedulerSimulator:  schedulerSim,
+			},
+			wantType: wasType,
+		},
+		"KubeSchedulerDeepIntegration returns error when workload uses DRA devices": {
+			cqPlanner: kueue.KubeSchedulerDeepIntegration,
+			wl:        draWL,
+			snapshot: &schedcache.Snapshot{
+				NativeNodeEvaluator: nativeEval,
+				SchedulerSimulator:  schedulerSim,
+				DRAChecker:          draChecker,
+			},
+			wantErrSubstr: "workload using DRA devices cannot be admitted by ClusterQueue with " + kueue.PreferredAssignmentPlannerAnnotation + "=" + string(kueue.KubeSchedulerDeepIntegration),
+		},
+		"KubeSchedulerDeepIntegration returns was planner for non-DRA workload when DRAChecker is set": {
+			cqPlanner: kueue.KubeSchedulerDeepIntegration,
+			wl:        nonDRAWL,
+			snapshot: &schedcache.Snapshot{
+				NativeNodeEvaluator: nativeEval,
+				SchedulerSimulator:  schedulerSim,
+				DRAChecker:          draChecker,
+			},
+			wantType: wasType,
+		},
+		"KueueNative allows DRA workload when DRAChecker is set": {
+			cqPlanner: kueue.KueueNative,
+			wl:        draWL,
+			snapshot: &schedcache.Snapshot{
+				NativeNodeEvaluator: nativeEval,
+				SchedulerSimulator:  schedulerSim,
+				DRAChecker:          draChecker,
+			},
+			wantType:      nativeType,
+			wantEvaluator: nativeEval,
+		},
+		"KubeSchedulerShallowIntegration allows DRA workload when DRAChecker is set": {
+			cqPlanner: kueue.KubeSchedulerShallowIntegration,
+			wl:        draWL,
+			snapshot: &schedcache.Snapshot{
+				NativeNodeEvaluator: nativeEval,
+				SchedulerSimulator:  schedulerSim,
+				DRAChecker:          draChecker,
+			},
+			wantType:      nativeType,
+			wantEvaluator: schedulerSim,
 		},
 		"unknown planner returns error": {
 			cqPlanner:     kueue.AssignmentPlannerName("UnknownPlanner"),
+			snapshot:      &schedcache.Snapshot{},
 			wantErrSubstr: "unknown assignment planner requested: UnknownPlanner",
 		},
 	}
@@ -62,15 +154,22 @@ func TestNewPlanner(t *testing.T) {
 				Name:              "cq",
 				AssignmentPlanner: tc.cqPlanner,
 			}
+			wl := tc.wl
+			if wl == nil {
+				wl = nonDRAWL
+			}
 
 			plannerLog := ktesting.NewLogger(t, ktesting.NewConfig(ktesting.BufferLogs(true), ktesting.Verbosity(3)))
-			got, err := NewPlanner(plannerLog, &workload.Info{}, cq, nil, nil, nil)
+			got, err := NewPlanner(plannerLog, wl, cq, tc.snapshot, nil, nil)
 			if tc.wantErrSubstr != "" {
 				if err == nil {
 					t.Fatalf("expected error containing %q, got nil", tc.wantErrSubstr)
 				}
 				if !strings.Contains(err.Error(), tc.wantErrSubstr) {
 					t.Errorf("unexpected error %q, want substring %q", err.Error(), tc.wantErrSubstr)
+				}
+				if gotLogs := plannerLog.GetSink().(ktesting.Underlier).GetBuffer().Data(); len(gotLogs) != 0 {
+					t.Errorf("expected no logs on error, got %v", gotLogs)
 				}
 				return
 			}
@@ -79,6 +178,15 @@ func TestNewPlanner(t *testing.T) {
 			}
 			if gotType := reflect.TypeOf(got); gotType != tc.wantType {
 				t.Errorf("NewPlanner returned %v, want %v", gotType, tc.wantType)
+			}
+			if tc.wantEvaluator != nil {
+				gotEval := reflect.ValueOf(got).Elem().FieldByName("nodeFeasibilityEvaluator")
+				if !gotEval.IsValid() || gotEval.IsNil() {
+					t.Fatalf("NewPlanner returned planner with nil nodeFeasibilityEvaluator, want %T", tc.wantEvaluator)
+				}
+				if gotPtr, wantPtr := gotEval.Elem().Pointer(), reflect.ValueOf(tc.wantEvaluator).Pointer(); gotPtr != wantPtr {
+					t.Errorf("NewPlanner evaluator pointer = %#x (%v), want %#x (%T)", gotPtr, gotEval.Elem().Type(), wantPtr, tc.wantEvaluator)
+				}
 			}
 
 			var gotLogMsgs []string

@@ -146,12 +146,6 @@ func hasContainer(pod *corev1.Pod, container *corev1.Container) bool {
 	})
 }
 
-func hasInitContainer(pod *corev1.Pod, container *corev1.Container) bool {
-	return slices.ContainsFunc(pod.Spec.InitContainers, func(c corev1.Container) bool {
-		return container.Name == c.Name && container.Image == c.Image
-	})
-}
-
 func findContainer(pod *corev1.Pod) int {
 	switch {
 	case sparkutil.IsDriverPod(pod):
@@ -282,24 +276,47 @@ func addVolumes(pod *corev1.Pod, app *sparkv1beta2.SparkApplication) error {
 	return nil
 }
 
+// addInitContainers models spark-submit loading the pod template before the
+// Spark Operator webhook adds role-level init containers.
 func addInitContainers(pod *corev1.Pod, app *sparkv1beta2.SparkApplication) error {
-	var initContainers []corev1.Container
-	if sparkutil.IsDriverPod(pod) {
-		initContainers = app.Spec.Driver.InitContainers
-	} else if sparkutil.IsExecutorPod(pod) {
-		initContainers = app.Spec.Executor.InitContainers
+	var spec *sparkv1beta2.SparkPodSpec
+	switch {
+	case sparkutil.IsDriverPod(pod):
+		spec = &app.Spec.Driver.SparkPodSpec
+	case sparkutil.IsExecutorPod(pod):
+		spec = &app.Spec.Executor.SparkPodSpec
+	default:
+		return nil
 	}
 
-	if pod.Spec.InitContainers == nil {
-		pod.Spec.InitContainers = []corev1.Container{}
-	}
+	// Check the version even though the operator validates templates, so Kueue
+	// also models older applications that may already exist.
+	includeTemplate := sparkutil.CompareSemanticVersion(app.Spec.SparkVersion, minSparkVersionForPodTemplates) >= 0
+	pod.Spec.InitContainers = appendInitContainers(pod.Spec.InitContainers, sparkInitContainers(spec, includeTemplate))
+	return nil
+}
 
-	for _, container := range initContainers {
-		if !hasInitContainer(pod, &container) {
-			pod.Spec.InitContainers = append(pod.Spec.InitContainers, *container.DeepCopy())
+// sparkInitContainers returns the containers in Spark's template-then-role order.
+// The caller decides which accounting mode to use.
+func sparkInitContainers(spec *sparkv1beta2.SparkPodSpec, includeTemplate bool) []corev1.Container {
+	if includeTemplate && spec.Template != nil {
+		return slices.Concat(spec.Template.Spec.InitContainers, spec.InitContainers)
+	}
+	return spec.InitContainers
+}
+
+func appendInitContainers(existing, additional []corev1.Container) []corev1.Container {
+	if existing == nil {
+		existing = []corev1.Container{}
+	}
+	for _, container := range additional {
+		if !slices.ContainsFunc(existing, func(c corev1.Container) bool {
+			return container.Name == c.Name && container.Image == c.Image
+		}) {
+			existing = append(existing, *container.DeepCopy())
 		}
 	}
-	return nil
+	return existing
 }
 
 func addSidecarContainers(pod *corev1.Pod, app *sparkv1beta2.SparkApplication) error {
@@ -433,7 +450,7 @@ func addCPULimit(pod *corev1.Pod, app *sparkv1beta2.SparkApplication) error {
 	// Convert CPU limit to a Kubernetes-style unit
 	limitQuantity, err := resource.ParseQuantity(*cpuLimit)
 	if err != nil {
-		return fmt.Errorf("failed to parse CPU limit %s: %v", *cpuLimit, err)
+		return fmt.Errorf("failed to parse CPU limit %s: %w", *cpuLimit, err)
 	}
 
 	if pod.Spec.Containers[i].Resources.Limits == nil {
@@ -496,7 +513,7 @@ func addMemoryLimit(pod *corev1.Pod, app *sparkv1beta2.SparkApplication) error {
 	// Convert memory limit to a Kubernetes-style unit
 	limitQuantity, err := resource.ParseQuantity(sparkutil.ConvertJavaMemoryStringToK8sMemoryString(*memoryLimit))
 	if err != nil {
-		return fmt.Errorf("failed to parse memory limit %s: %v", *memoryLimit, err)
+		return fmt.Errorf("failed to parse memory limit %s: %w", *memoryLimit, err)
 	}
 
 	if pod.Spec.Containers[i].Resources.Limits == nil {

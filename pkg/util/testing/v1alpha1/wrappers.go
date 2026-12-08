@@ -27,6 +27,24 @@ import (
 	kueuealpha "sigs.k8s.io/kueue/apis/kueue/v1alpha1"
 )
 
+// SubtreeRootRefWrapper wraps a CapacityDistributionSubtreeRootRef.
+type SubtreeRootRefWrapper struct {
+	kueuealpha.CapacityDistributionSubtreeRootRef
+}
+
+// MakeSubtreeRootRef creates a subtree root reference wrapper.
+func MakeSubtreeRootRef(kind kueuealpha.SubtreeRootRefKind, name string) *SubtreeRootRefWrapper {
+	return &SubtreeRootRefWrapper{
+		Kind: kind,
+		Name: name,
+	}
+}
+
+// Obj returns the subtree root reference.
+func (w *SubtreeRootRefWrapper) Obj() *kueuealpha.CapacityDistributionSubtreeRootRef {
+	return &w.CapacityDistributionSubtreeRootRef
+}
+
 // DynamicQuotaOrchestratorWrapper wraps a DynamicQuotaOrchestrator.
 type DynamicQuotaOrchestratorWrapper struct {
 	kueuealpha.DynamicQuotaOrchestrator
@@ -362,6 +380,15 @@ func (pc *PreemptionConfigWrapper) Label(k, v string) *PreemptionConfigWrapper {
 	return pc
 }
 
+// Annotation sets an annotation of the PreemptionConfig.
+func (pc *PreemptionConfigWrapper) Annotation(k, v string) *PreemptionConfigWrapper {
+	if pc.Annotations == nil {
+		pc.Annotations = make(map[string]string)
+	}
+	pc.Annotations[k] = v
+	return pc
+}
+
 // Clone returns a deep copy of the PreemptionConfigWrapper.
 func (pc *PreemptionConfigWrapper) Clone() *PreemptionConfigWrapper {
 	return &PreemptionConfigWrapper{PreemptionConfig: *pc.DeepCopy()}
@@ -484,9 +511,68 @@ func (w *CandidateSelectorWrapper) Execution(constraint *kueuealpha.PreemptionCo
 	return w
 }
 
+func (w *CandidateSelectorWrapper) SinceCreation(constraint *kueuealpha.PreemptionConfigDurationConstraint) *CandidateSelectorWrapper {
+	if w.TimeConstraints == nil {
+		w.TimeConstraints = &kueuealpha.PreemptionConfigTimeConstraints{}
+	}
+	w.TimeConstraints.SinceCreation = constraint
+	return w
+}
+
+// Clone returns a deep copy of the CandidateSelectorWrapper.
+func (w *CandidateSelectorWrapper) Clone() *CandidateSelectorWrapper {
+	return &CandidateSelectorWrapper{PreemptionConfigPreemptionCandidateSelector: *w.DeepCopy()}
+}
+
 // Obj returns the inner PreemptionConfigPreemptionCandidateSelector.
 func (w *CandidateSelectorWrapper) Obj() kueuealpha.PreemptionConfigPreemptionCandidateSelector {
 	return w.PreemptionConfigPreemptionCandidateSelector
+}
+
+// NumericLabelConstraintWrapper wraps a PreemptionConfigNumericLabelConstraint.
+type NumericLabelConstraintWrapper struct {
+	kueuealpha.PreemptionConfigNumericLabelConstraint
+}
+
+// MakeNumericLabelConstraint creates a NumericLabelConstraintWrapper with the given label key.
+func MakeNumericLabelConstraint(key string) *NumericLabelConstraintWrapper {
+	return &NumericLabelConstraintWrapper{
+		Key: key,
+	}
+}
+
+// FallbackValue sets the fallback value used when the label is missing or not a valid integer.
+func (w *NumericLabelConstraintWrapper) FallbackValue(value int32) *NumericLabelConstraintWrapper {
+	w.PreemptionConfigNumericLabelConstraint.FallbackValue = &value
+	return w
+}
+
+// Comparison sets how the candidate's label value compares to the preemptor's.
+func (w *NumericLabelConstraintWrapper) Comparison(value kueuealpha.NumericComparison) *NumericLabelConstraintWrapper {
+	w.PreemptionConfigNumericLabelConstraint.Comparison = &value
+	return w
+}
+
+// MinValue sets the minimum label value a candidate workload can have.
+func (w *NumericLabelConstraintWrapper) MinValue(value int32) *NumericLabelConstraintWrapper {
+	w.PreemptionConfigNumericLabelConstraint.MinValue = &value
+	return w
+}
+
+// MaxValue sets the maximum label value a candidate workload can have.
+func (w *NumericLabelConstraintWrapper) MaxValue(value int32) *NumericLabelConstraintWrapper {
+	w.PreemptionConfigNumericLabelConstraint.MaxValue = &value
+	return w
+}
+
+// Clone returns a deep copy of the NumericLabelConstraintWrapper.
+func (w *NumericLabelConstraintWrapper) Clone() *NumericLabelConstraintWrapper {
+	return &NumericLabelConstraintWrapper{PreemptionConfigNumericLabelConstraint: *w.DeepCopy()}
+}
+
+// Obj returns the inner PreemptionConfigNumericLabelConstraint.
+func (w *NumericLabelConstraintWrapper) Obj() kueuealpha.PreemptionConfigNumericLabelConstraint {
+	return w.PreemptionConfigNumericLabelConstraint
 }
 
 func setPriorityClassSourceRef(
@@ -519,6 +605,28 @@ func appendPriorityClassRequirement(
 
 type PreemptionConfigTimeConstraintsWrapper struct {
 	kueuealpha.PreemptionConfigTimeConstraints
+}
+
+func MakeTimeConstraints() *PreemptionConfigTimeConstraintsWrapper {
+	return &PreemptionConfigTimeConstraintsWrapper{}
+}
+
+func (w *PreemptionConfigTimeConstraintsWrapper) Execution(constraint *kueuealpha.PreemptionConfigDurationConstraint) *PreemptionConfigTimeConstraintsWrapper {
+	w.PreemptionConfigTimeConstraints.Execution = constraint
+	return w
+}
+
+func (w *PreemptionConfigTimeConstraintsWrapper) SinceCreation(constraint *kueuealpha.PreemptionConfigDurationConstraint) *PreemptionConfigTimeConstraintsWrapper {
+	w.PreemptionConfigTimeConstraints.SinceCreation = constraint
+	return w
+}
+
+func (w *PreemptionConfigTimeConstraintsWrapper) Clone() *PreemptionConfigTimeConstraintsWrapper {
+	return &PreemptionConfigTimeConstraintsWrapper{PreemptionConfigTimeConstraints: *w.DeepCopy()}
+}
+
+func (w *PreemptionConfigTimeConstraintsWrapper) Obj() *kueuealpha.PreemptionConfigTimeConstraints {
+	return &w.PreemptionConfigTimeConstraints
 }
 
 type PreemptionConfigDurationConstraintWrapper struct {
@@ -661,5 +769,11 @@ func (pl *PreemptionLimitWrapper) PreemptorClusterQueueSelector(selector *metav1
 // PreempteeClusterQueueSelector sets the selector of the preemptee ClusterQueues the limit applies to.
 func (pl *PreemptionLimitWrapper) PreempteeClusterQueueSelector(selector *metav1.LabelSelector) *PreemptionLimitWrapper {
 	pl.Spec.PreempteeClusterQueueSelector = selector
+	return pl
+}
+
+// Generation sets the generation of the PreemptionLimit.
+func (pl *PreemptionLimitWrapper) Generation(generation int64) *PreemptionLimitWrapper {
+	pl.ObjectMeta.Generation = generation
 	return pl
 }

@@ -108,30 +108,29 @@ tags, and then generate with `hack/update-toc.sh`.
     - [E2E Test](#e2e-test)
   - [Graduation Criteria](#graduation-criteria)
     - [Alpha](#alpha)
-      - [KueueDRAIntegration (v0.14)](#kueuedraintegration-v014)
-      - [KueueDRAIntegrationExtendedResource (v0.17)](#kueuedraintegrationextendedresource-v017)
-      - [KueueDRAIntegrationExtendedResource (v0.18)](#kueuedraintegrationextendedresource-v018)
-      - [KueueDRAIntegrationPartitionableDevices (v0.18)](#kueuedraintegrationpartitionabledevices-v018)
-      - [KueueDRAIntegrationConsumableCapacity (v0.19)](#kueuedraintegrationconsumablecapacity-v019)
-      - [KueueDRADeviceFeasibility](#kueuedradevicefeasibility)
-      - [KueueDRAIntegrationDeviceTaints (v0.20)](#kueuedraintegrationdevicetaints-v020)
-      - [KueueDRAIntegrationPrioritizedList (v0.20)](#kueuedraintegrationprioritizedlist-v020)
-      - [KueueDRAExcludeDeviceClasses (v0.21)](#kueuedraexcludedeviceclasses-v021)
-    - [Beta](#beta)
-      - [KueueDRAIntegration (v0.18)](#kueuedraintegration-v018)
+      - [KueueDRAIntegration](#kueuedraintegration)
       - [KueueDRAIntegrationExtendedResource](#kueuedraintegrationextendedresource)
       - [KueueDRAIntegrationPartitionableDevices](#kueuedraintegrationpartitionabledevices)
       - [KueueDRAIntegrationConsumableCapacity](#kueuedraintegrationconsumablecapacity)
-      - [KueueDRADeviceFeasibility](#kueuedradevicefeasibility-1)
+      - [KueueDRADeviceFeasibility](#kueuedradevicefeasibility)
       - [KueueDRAIntegrationDeviceTaints](#kueuedraintegrationdevicetaints)
       - [KueueDRAIntegrationPrioritizedList](#kueuedraintegrationprioritizedlist)
       - [KueueDRAExcludeDeviceClasses](#kueuedraexcludedeviceclasses)
-    - [GA](#ga)
-      - [KueueDRAIntegration](#kueuedraintegration)
+    - [Beta](#beta)
+      - [KueueDRAIntegration](#kueuedraintegration-1)
       - [KueueDRAIntegrationExtendedResource](#kueuedraintegrationextendedresource-1)
       - [KueueDRAIntegrationPartitionableDevices](#kueuedraintegrationpartitionabledevices-1)
       - [KueueDRAIntegrationConsumableCapacity](#kueuedraintegrationconsumablecapacity-1)
+      - [KueueDRADeviceFeasibility](#kueuedradevicefeasibility-1)
+      - [KueueDRAIntegrationDeviceTaints](#kueuedraintegrationdevicetaints-1)
       - [KueueDRAIntegrationPrioritizedList](#kueuedraintegrationprioritizedlist-1)
+      - [KueueDRAExcludeDeviceClasses](#kueuedraexcludedeviceclasses-1)
+    - [GA](#ga)
+      - [KueueDRAIntegration](#kueuedraintegration-2)
+      - [KueueDRAIntegrationExtendedResource](#kueuedraintegrationextendedresource-2)
+      - [KueueDRAIntegrationPartitionableDevices](#kueuedraintegrationpartitionabledevices-2)
+      - [KueueDRAIntegrationConsumableCapacity](#kueuedraintegrationconsumablecapacity-2)
+      - [KueueDRAIntegrationPrioritizedList](#kueuedraintegrationprioritizedlist-2)
       - [KueueDRADeviceFeasibility](#kueuedradevicefeasibility-2)
 - [Implementation History](#implementation-history)
 - [Drawbacks](#drawbacks)
@@ -290,7 +289,7 @@ a simple device class named `gpu.example.com`. This will be the way to enforce q
 
 - `firstAvailable` alternatives that differ in `count`, map to different logical resources, or
   use a `counter` or `capacity` source. Kueue rejects them; the
-  [Beta criteria](#kueuedraintegrationprioritizedlist) say what supporting each one takes.
+  [Beta criteria](#kueuedraintegrationprioritizedlist-1) say what supporting each one takes.
 - Quota accounting for DRADeviceTaints is not included: a tainted device is charged like
   any other. The per-node feasibility check honors taints instead, as
   [Device taints](#device-taints) describes.
@@ -2324,13 +2323,17 @@ a count next to it. Three things bound the total.
 - A Pod that neither names a claim nor requests a DRA-backed extended resource skips the
   allocator and does not build the device state. Extended resources that a device plugin
   serves do not count.
-- Kueue keeps each count for the rest of the cycle, per node and set of claims, until a
-  device in one of the node's pools is taken or given back. Workloads with the same claims
-  count each node once. The counts are kept apart from the feasible nodes cached per
-  Workload and PodSet, because Workloads with the same claims share them.
+- Kueue keeps each count, per node and set of claim specs, across scheduling cycles. A
+  count is reused only if the node's labels, the DeviceClasses, the ResourceSlices in the
+  pools the node can use, and the devices and capacity taken in those pools are all as
+  they were when the Pods were counted. The slices include any taints Kueue adds from
+  DeviceTaintRules. A count expires after a short time, and Kueue keeps a bounded number
+  of them across all nodes. Workloads with the same claim specs share these counts, so the
+  counts are kept apart from the feasible nodes cached per Workload and PodSet.
 - With `TASCacheNodeMatchResults` on, the default, the feasible nodes for a Workload's
-  PodSet are reused until the devices or the simulated Pods change. A PodSet group placed
-  after an earlier group of the same Workload took devices does not reuse them.
+  PodSet are reused within the cycle until the devices or the simulated Pods change. A
+  PodSet group placed after an earlier group of the same Workload took devices does not
+  reuse them.
 
 The allocator computes the counters left in a pool once and keeps them. So on a node whose
 pools use shared counters, as partitionable devices do, Kueue builds a new allocator from
@@ -2368,7 +2371,8 @@ scheduling pass only; the second pass, once quota is reserved, runs the check as
 
 - reads the Kubernetes DRA gates from Kueue's own process, not from the API server, and
   does not check that the two agree or enforce a minimum Kubernetes version
-- device state read once per scheduling cycle, not cached across cycles
+- rebuilds device state when first needed in each scheduling cycle; the counts of Pods
+  that fit on a node can still be reused in later cycles ([Cost](#cost))
 - a ClusterQueue that uses the scheduler library's assignment planner, which
   `SchedulerLibraryDeepIntegration` allows, places Workloads without the check
 - a Workload that preemption only shrinks, with `PartialPreemption`, keeps all its devices,
@@ -2819,19 +2823,23 @@ and that a higher-priority Job preempts one Job, not two, to get its devices.
 
 #### Alpha
 
-##### KueueDRAIntegration (v0.14)
+##### KueueDRAIntegration
+
+###### v0.14
 
 - ResourceClaimTemplate-based DRA quota accounting
 - support v1 API of DRA in core k8s
 - initial e2e tests for baseline scenario
 
-##### KueueDRAIntegrationExtendedResource (v0.17)
+##### KueueDRAIntegrationExtendedResource
+
+###### v0.17
 
 - DeviceClass auto-discovery via field indexer on `extendedResourceName`
 - extended resource detection and resource translation
 - double-counting prevention with `deviceClassMappings`
 
-##### KueueDRAIntegrationExtendedResource (v0.18)
+###### v0.18
 
 - event-driven DeviceClass tracking for late DeviceClass creation
 - DRABackedResources cache to ensure non-DRA workloads with domain-qualified resources
@@ -2839,13 +2847,17 @@ and that a higher-priority Job preempts one Job, not two, to get its devices.
 - workload index by extended resource names for targeted DeviceClass event handling
 - integration and e2e tests for DeviceClass lifecycle scenarios
 
-##### KueueDRAIntegrationPartitionableDevices (v0.18)
+##### KueueDRAIntegrationPartitionableDevices
+
+###### v0.18
 
 - support for partitionable devices via counter-based quota (KEP-4815, beta in k8s 1.36)
 - CEL expression validation against ResourceSlice devices
 - event-driven requeuing of inadmissible workloads on ResourceSlice changes
 
-##### KueueDRAIntegrationConsumableCapacity (v0.19)
+##### KueueDRAIntegrationConsumableCapacity
+
+###### v0.19
 
 - support for consumable capacity devices via capacity-based quota (KEP-5075, beta in k8s 1.36)
 - rounding per RequestPolicy (ValidValues and ValidRange with Step) to prevent quota gaming
@@ -2878,7 +2890,9 @@ and that a higher-priority Job preempts one Job, not two, to get its devices.
 - unit, integration and e2e tests for device counts, devices of admitted Workloads and
   release on preemption
 
-##### KueueDRAIntegrationDeviceTaints (v0.20)
+##### KueueDRAIntegrationDeviceTaints
+
+###### v0.20
 
 - honor device taints and request tolerations in the per-node device check, for taints
   published in ResourceSlices and taints applied by DeviceTaintRules
@@ -2891,7 +2905,9 @@ and that a higher-priority Job preempts one Job, not two, to get its devices.
   startup
 - unit and integration tests
 
-##### KueueDRAIntegrationPrioritizedList (v0.20)
+##### KueueDRAIntegrationPrioritizedList
+
+###### v0.20
 
 - quota for `firstAvailable` requests whose alternatives ask for the same `count` on one logical
   resource under source-less mappings (KEP-4816, GA in k8s 1.36)
@@ -2901,7 +2917,9 @@ and that a higher-priority Job preempts one Job, not two, to get its devices.
 - user documentation stating that the feature is experimental and not for production use
 - unit and integration tests
 
-##### KueueDRAExcludeDeviceClasses (v0.21)
+##### KueueDRAExcludeDeviceClasses
+
+###### v0.21
 
 - `excludeDeviceClassNames` in the Kueue Configuration, validated as
   [Excluded DeviceClasses](#excluded-deviceclasses) describes
@@ -2915,7 +2933,9 @@ and that a higher-priority Job preempts one Job, not two, to get its devices.
 
 #### Beta
 
-##### KueueDRAIntegration (v0.18)
+##### KueueDRAIntegration
+
+###### v0.18
 
 - feature gate enabled by default
 - support integration with MultiKueue
@@ -2984,21 +3004,22 @@ and that a higher-priority Job preempts one Job, not two, to get its devices.
 - decide how to keep kube-scheduler from picking other devices than Kueue took for an
   admitted Pod that is not bound yet, for example by nominating the devices on the
   ResourceClaim once Kubernetes supports it
-- reduce the allocations of the check in each scheduling cycle by at least N% from v0.21,
+- reduce the allocations of the check in each scheduling cycle by at least 20% from v0.21,
   measured with `BenchmarkSchedulerTAS` and the scheduler performance tests, including
   ResourceSlices with shared counters. In each cycle, Kueue:
   - lists and copies every ResourceSlice, ResourceClaim and DeviceClass, and every
     DeviceTaintRule while `KueueDRAIntegrationDeviceTaints` is on, once a Workload that
     uses devices is checked
-  - allocates once for each Pod that fits on a node, to count them
+  - allocates once for each Pod that fits on a node, to count them, unless it reuses a
+    cached count ([Cost](#cost))
   - allocates once for each Pod it places for a PodSet group that a later group follows,
     and twice for each Pod of a Workload it admits without preemption: once to check and
     once to take their devices
   - allocates once for each Pod of an admitted Workload that is not bound yet, to take its
     devices
 
-  Options include keeping these objects, the counts and the taken devices across cycles,
-  and counting the matching devices directly for requests without constraints or counters
+  Options include keeping these objects and the taken devices across cycles, and counting
+  the matching devices directly for requests without constraints or counters
 
 ##### KueueDRAIntegrationDeviceTaints
 

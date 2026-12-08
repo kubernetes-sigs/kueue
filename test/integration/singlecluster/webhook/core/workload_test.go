@@ -48,6 +48,9 @@ var ns *corev1.Namespace
 const (
 	workloadName    = "workload-test"
 	podSetsMaxItems = jobframework.MaxPodSets
+	// The AllAtOnce dispatcher nominates all clusters of a MultiKueueConfig,
+	// so the two limits need to match.
+	nominatedClusterNamesMaxItems = multiKueueConfigClustersMaxItems
 )
 
 var _ = ginkgo.Describe("Workload defaulting webhook", func() {
@@ -1579,6 +1582,22 @@ var _ = ginkgo.Describe("Workload validating webhook ClusterName - Dispatcher Al
 				gomega.Succeed(),
 				gomega.Succeed(),
 			),
+			ginkgo.Entry("Valid: NominatedClusters has the maximum number of clusters",
+				func(wl *kueue.Workload) {},
+				func(wl *kueue.Workload) {
+					wl.Status.NominatedClusterNames = makeClusterNames(nominatedClusterNamesMaxItems)
+				},
+				gomega.Succeed(),
+				gomega.Succeed(),
+			),
+			ginkgo.Entry("Invalid: NominatedClusters has too many clusters",
+				func(wl *kueue.Workload) {},
+				func(wl *kueue.Workload) {
+					wl.Status.NominatedClusterNames = makeClusterNames(nominatedClusterNamesMaxItems + 1)
+				},
+				gomega.Succeed(),
+				utiltesting.BeInvalidError(),
+			),
 		)
 	})
 })
@@ -2054,9 +2073,7 @@ var _ = ginkgo.Describe("Workload topology-spreading validation", func() {
 		gomega.Eventually(func(g gomega.Gomega) {
 			g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(wl), wl)).To(gomega.Succeed())
 			wl.Spec.PodSets[0].Template.Annotations[kueue.PodSetTopologySpreadingAnnotation] = "also-not-json"
-			err := k8sClient.Update(ctx, wl)
-			g.Expect(err).Should(utiltesting.BeForbiddenError())
-			g.Expect(err.Error()).Should(gomega.ContainSubstring(kueue.PodSetTopologySpreadingAnnotation))
+			g.Expect(k8sClient.Update(ctx, wl)).Should(integration.BeForbiddenErrorWithMessage(kueue.PodSetTopologySpreadingAnnotation))
 		}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
 
 		ginkgo.By("accepting a repair to a valid spreading annotation")

@@ -23,13 +23,9 @@ import (
 	corev1 "k8s.io/api/core/v1"
 
 	kueuealpha "sigs.k8s.io/kueue/apis/kueue/v1alpha1"
-	utiltesting "sigs.k8s.io/kueue/pkg/util/testing"
 	"sigs.k8s.io/kueue/test/util/behavioral"
+	behavioralintegration "sigs.k8s.io/kueue/test/util/behavioral/integration"
 )
-
-func beInvalidErrorWithMessage(message string) types.GomegaMatcher {
-	return gomega.SatisfyAll(utiltesting.BeInvalidError(), gomega.MatchError(gomega.ContainSubstring(message)))
-}
 
 var _ = ginkgo.Describe("CapacityBufferConfig Validation", func() {
 	ginkgo.BeforeEach(func() {
@@ -60,15 +56,15 @@ var _ = ginkgo.Describe("CapacityBufferConfig Validation", func() {
 			"cbc-base-equals-max", &kueuealpha.CapacityBufferRetryStrategy{BackoffBaseSeconds: new(int32(1)), BackoffMaxSeconds: new(int32(1))}, gomega.Succeed()),
 		ginkgo.Entry("Disallow a zero base",
 			"cbc-zero-base", &kueuealpha.CapacityBufferRetryStrategy{BackoffBaseSeconds: new(int32(0))},
-			beInvalidErrorWithMessage("spec.retryStrategy.backoffBaseSeconds")),
+			behavioralintegration.BeInvalidErrorWithMessage("spec.retryStrategy.backoffBaseSeconds")),
 		ginkgo.Entry("Disallow a zero max",
 			"cbc-zero-max", &kueuealpha.CapacityBufferRetryStrategy{BackoffBaseSeconds: new(int32(1)), BackoffMaxSeconds: new(int32(0))},
-			beInvalidErrorWithMessage("spec.retryStrategy.backoffMaxSeconds")),
+			behavioralintegration.BeInvalidErrorWithMessage("spec.retryStrategy.backoffMaxSeconds")),
 		ginkgo.Entry("Disallow a base greater than the max",
 			"cbc-base-above-max", &kueuealpha.CapacityBufferRetryStrategy{BackoffBaseSeconds: new(int32(120)), BackoffMaxSeconds: new(int32(60))},
-			beInvalidErrorWithMessage("backoffBaseSeconds must be less than or equal to backoffMaxSeconds")),
+			behavioralintegration.BeInvalidErrorWithMessage("backoffBaseSeconds must be less than or equal to backoffMaxSeconds")),
 		ginkgo.Entry("Disallow a base greater than the default max",
 			"cbc-base-above-default-max", &kueuealpha.CapacityBufferRetryStrategy{BackoffBaseSeconds: new(int32(3600))},
-			beInvalidErrorWithMessage("backoffBaseSeconds must be less than or equal to backoffMaxSeconds")),
+			behavioralintegration.BeInvalidErrorWithMessage("backoffBaseSeconds must be less than or equal to backoffMaxSeconds")),
 	)
 })

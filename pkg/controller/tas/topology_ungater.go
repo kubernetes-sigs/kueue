@@ -49,6 +49,7 @@ import (
 	"sigs.k8s.io/kueue/pkg/metrics"
 	utilclient "sigs.k8s.io/kueue/pkg/util/client"
 	"sigs.k8s.io/kueue/pkg/util/expectations"
+	utillogging "sigs.k8s.io/kueue/pkg/util/logging"
 	"sigs.k8s.io/kueue/pkg/util/parallelize"
 	utilpod "sigs.k8s.io/kueue/pkg/util/pod"
 	"sigs.k8s.io/kueue/pkg/util/roletracker"
@@ -57,8 +58,6 @@ import (
 	utiltasranks "sigs.k8s.io/kueue/pkg/util/tas/ranks"
 	"sigs.k8s.io/kueue/pkg/workload"
 	"sigs.k8s.io/kueue/pkg/workload/concurrentadmission"
-	workloadevict "sigs.k8s.io/kueue/pkg/workload/evict"
-	workloadfinish "sigs.k8s.io/kueue/pkg/workload/finish"
 	workloadpatching "sigs.k8s.io/kueue/pkg/workload/patching"
 	"sigs.k8s.io/kueue/pkg/workloadslicing"
 )
@@ -199,7 +198,7 @@ func (r *topologyUngater) Reconcile(ctx context.Context, req reconcile.Request) 
 	if err != nil || wl == nil {
 		return reconcile.Result{}, err
 	}
-	if workloadfinish.IsFinished(wl) || workloadevict.IsEvicted(wl) || !shouldReconcileWorkload(wl) {
+	if workload.IsFinished(wl) || workload.IsEvicted(wl) || !shouldReconcileWorkload(wl) {
 		return reconcile.Result{}, nil
 	}
 	workloadSliceName := workloadslicing.SliceName(wl)
@@ -255,7 +254,8 @@ func (r *topologyUngater) podsToUngateForPodSet(
 
 	pods, err := r.podsForPodSet(ctx, wl.Namespace, workloadSliceName, psa)
 	if err != nil {
-		return nil, fmt.Errorf("listing Pods for PodSet %s: %w", psa.Name, err)
+		err = fmt.Errorf("listing Pods for PodSet %s: %w", psa.Name, err)
+		return nil, utillogging.ErrorWithValues(err, "podSet", psa.Name)
 	}
 	gatedPodsToDomains, err := assignGatedPodsToDomains(log, psa, pods, psReq, rankOffset, lendFreeCapacity)
 	if err != nil {
@@ -321,7 +321,8 @@ func (r *topologyUngater) ungatePods(ctx context.Context, wl *kueue.Workload, sl
 		if e != nil {
 			// We won't observe this cleanup in the event handler.
 			r.expectationsStore.ObservedUID(log, sliceKey, podWithUngateInfo.pod.UID)
-			errs[i] = fmt.Errorf("ungating pod %s: %w", klog.KObj(podWithUngateInfo.pod), e)
+			e = fmt.Errorf("ungating pod %s: %w", klog.KObj(podWithUngateInfo.pod), e)
+			errs[i] = utillogging.ErrorWithValues(e, "pod", klog.KObj(podWithUngateInfo.pod))
 			return nil
 		}
 		if !ungated {
@@ -465,6 +466,11 @@ func (r *topologyUngater) podsForPodSet(ctx context.Context, ns, workloadSliceNa
 		if utilpod.IsTerminated(pod) {
 			// ignore failed or succeeded pods as they need to be replaced, and
 			// so we don't want to count them as already ungated Pods.
+			continue
+		}
+		if utilpod.HasGate(pod, kueue.TopologySchedulingGate) && utilpod.HasGate(pod, kueue.ElasticJobSchedulingGate) {
+			// ElasticJobUngater selects the pods first. Wait for it, so both ungaters pick the same pod.
+			log.V(4).Info("Skipping pod that still has the elastic job scheduling gate", "pod", klog.KObj(pod))
 			continue
 		}
 		if !utilpod.HasGate(pod, kueue.TopologySchedulingGate) {

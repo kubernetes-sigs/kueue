@@ -160,3 +160,4 @@ in `retryStrategy`, and uses `retryCount` to count attempts.
 
 - Read the [API reference](/docs/reference/kueue.v1beta2/#kueue-x-k8s-io-v1beta2-AdmissionCheck) for `AdmissionCheck`
 - Learn more from the built-in [Provisioning Admission Check Controller](/docs/concepts/admission_check/provisioning_request)
+- Learn more from the built-in [CapacityBuffer Admission Check Controller](/docs/concepts/admission_check/capacity_buffer)

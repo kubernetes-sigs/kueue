@@ -29,13 +29,12 @@ import (
 	"time"
 
 	"github.com/google/go-cmp/cmp"
-	"github.com/google/go-cmp/cmp/cmpopts"
 	kftraining "github.com/kubeflow/training-operator/pkg/apis/kubeflow.org/v1"
 	rayv1 "github.com/ray-project/kuberay/ray-operator/apis/ray/v1"
 	rayutils "github.com/ray-project/kuberay/ray-operator/controllers/ray/utils"
 	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
-	"k8s.io/apimachinery/pkg/api/meta"
+	apimeta "k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
@@ -67,7 +66,7 @@ type podTestCase struct {
 	wantPodListNames     []string
 	podListFormat        string
 	wantOutErr           string
-	wantErr              error
+	wantErr              string
 }
 
 func TestPodCmd(t *testing.T) {
@@ -84,7 +83,35 @@ func TestPodCmd(t *testing.T) {
 			},
 			mapperGVKs: []schema.GroupVersionKind{batchv1.SchemeGroupVersion.WithKind("Job"), corev1.SchemeGroupVersion.WithKind("Pod")},
 			args:       []string{"--for", "job/test-job", "pod1"},
-			wantErr:    cmpopts.AnyError,
+			wantErr:    `unknown command "pod1" for "pods"`,
+		},
+		"invalid --for without slash": {
+			job: &batchv1.Job{
+				Kind:      "Job",
+				Name:      "test-job",
+				Namespace: metav1.NamespaceDefault,
+			},
+			args:    []string{"--for", "job"},
+			wantErr: "invalid value 'job' used in --for flag; value must be in the format TYPE[.API-GROUP]/NAME",
+		},
+		"invalid --for with trailing slash": {
+			job: &batchv1.Job{
+				Kind:      "Job",
+				Name:      "test-job",
+				Namespace: metav1.NamespaceDefault,
+			},
+			mapperGVKs: []schema.GroupVersionKind{batchv1.SchemeGroupVersion.WithKind("Job")},
+			args:       []string{"--for", "job/"},
+			wantErr:    "invalid value 'job/' used in --for flag; value must be in the format TYPE[.API-GROUP]/NAME",
+		},
+		"invalid --for with multiple slashes": {
+			job: &batchv1.Job{
+				Kind:      "Job",
+				Name:      "test-job",
+				Namespace: metav1.NamespaceDefault,
+			},
+			args:    []string{"--for", "job/test/extra"},
+			wantErr: "arguments in resource/name form may not have more than one slash",
 		},
 		"list pods of batch/job with wide output": {
 			job: &batchv1.Job{
@@ -204,12 +231,68 @@ valid-pod-2   1/1     Running   0          <unknown>   <none>   <none>   <none> 
 			mapperGVKs: []schema.GroupVersionKind{{Group: "", Version: "v1", Kind: "Pod"}},
 			args:       []string{"--for", "pod/group-pod-1"},
 			wantPodsQuery: map[string]string{
-				"labelSelector": podconstants.GroupNameLabel + "=test-group",
+				"labelSelector": "",
 				"fieldSelector": "",
 			},
 			wantOut: `NAME          READY   STATUS    RESTARTS   AGE
 group-pod-1   1/1     Running   0          <unknown>
 group-pod-2   1/1     Running   0          <unknown>
+`,
+			wantOutErr: `Warning: listing all Pods in namespace "default" and filtering them client-side to find the members of Pod group "test-group", because members may store the group name in a label or an annotation. Use --selector to narrow the list when the group Pods share a label.
+`,
+		},
+		"list mixed pod group members from a label-based pod": {
+			job: &corev1.Pod{
+				Kind:      "Pod",
+				Name:      "group-pod-1",
+				Namespace: metav1.NamespaceDefault,
+				Labels:    map[string]string{podconstants.GroupNameLabel: "test-group"},
+			},
+			pods: []corev1.Pod{
+				*basePod.Clone().Name("group-pod-1").Label(podconstants.GroupNameLabel, "test-group").Obj(),
+				*basePod.Clone().Name("group-pod-2").GroupNameAnnotation("test-group").Obj(),
+				*basePod.Clone().Name("other-label-group-pod").Label(podconstants.GroupNameLabel, "other-group").Obj(),
+				*basePod.Clone().Name("other-annotation-group-pod").GroupNameAnnotation("other-group").Obj(),
+				*basePod.Clone().Name("conflicting-group-pod").Label(podconstants.GroupNameLabel, "test-group").GroupNameAnnotation("other-group").Obj(),
+				*basePod.Clone().Name("standalone-pod").Obj(),
+			},
+			mapperGVKs: []schema.GroupVersionKind{{Group: "", Version: "v1", Kind: "Pod"}},
+			args:       []string{"--for", "pod/group-pod-1"},
+			wantPodsQuery: map[string]string{
+				"labelSelector": "",
+				"fieldSelector": "",
+			},
+			wantOut: `NAME          READY   STATUS    RESTARTS   AGE
+group-pod-1   1/1     Running   0          <unknown>
+group-pod-2   1/1     Running   0          <unknown>
+`,
+			wantOutErr: `Warning: listing all Pods in namespace "default" and filtering them client-side to find the members of Pod group "test-group", because members may store the group name in a label or an annotation. Use --selector to narrow the list when the group Pods share a label.
+`,
+		},
+		"list mixed pod group members with annotation taking precedence over label": {
+			job: &corev1.Pod{
+				Kind:        "Pod",
+				Name:        "group-pod-2",
+				Namespace:   metav1.NamespaceDefault,
+				Labels:      map[string]string{podconstants.GroupNameLabel: "other-group"},
+				Annotations: map[string]string{podconstants.GroupNameAnnotation: "test-group"},
+			},
+			pods: []corev1.Pod{
+				*basePod.Clone().Name("group-pod-1").Label(podconstants.GroupNameLabel, "test-group").Obj(),
+				*basePod.Clone().Name("group-pod-2").Label(podconstants.GroupNameLabel, "other-group").GroupNameAnnotation("test-group").Obj(),
+				*basePod.Clone().Name("conflicting-group-pod").Label(podconstants.GroupNameLabel, "test-group").GroupNameAnnotation("other-group").Obj(),
+				*basePod.Clone().Name("other-group-pod").Label(podconstants.GroupNameLabel, "other-group").Obj(),
+				*basePod.Clone().Name("standalone-pod").Obj(),
+			},
+			mapperGVKs: []schema.GroupVersionKind{{Group: "", Version: "v1", Kind: "Pod"}},
+			args:       []string{"--for", "pod/group-pod-2", "-o", "json"},
+			wantPodsQuery: map[string]string{
+				"labelSelector": "",
+				"fieldSelector": "",
+			},
+			wantPodListNames: []string{"group-pod-1", "group-pod-2"},
+			podListFormat:    "json",
+			wantOutErr: `Warning: listing all Pods in namespace "default" and filtering them client-side to find the members of Pod group "test-group", because members may store the group name in a label or an annotation. Use --selector to narrow the list when the group Pods share a label.
 `,
 		},
 		"list pods of a pod group identified by annotation is not treated as standalone": {
@@ -223,7 +306,7 @@ group-pod-2   1/1     Running   0          <unknown>
 			// namespace and the non-members are dropped client-side.
 			pods: []corev1.Pod{
 				*basePod.Clone().Name("group-pod-1").GroupNameAnnotation("test-group").Obj(),
-				*basePod.Clone().Name("group-pod-2").GroupNameAnnotation("test-group").Obj(),
+				*basePod.Clone().Name("group-pod-2").Label(podconstants.GroupNameLabel, "test-group").Obj(),
 				*basePod.Clone().Name("other-group-pod").GroupNameAnnotation("other-group").Obj(),
 				*basePod.Clone().Name("standalone-pod").Obj(),
 			},
@@ -237,7 +320,7 @@ group-pod-2   1/1     Running   0          <unknown>
 group-pod-1   1/1     Running   0          <unknown>
 group-pod-2   1/1     Running   0          <unknown>
 `,
-			wantOutErr: `Warning: Pod group "test-group" is identified by an annotation, so listing all Pods in namespace "default" and filtering them client-side. Use --selector to narrow the list when the group Pods share a label.
+			wantOutErr: `Warning: listing all Pods in namespace "default" and filtering them client-side to find the members of Pod group "test-group", because members may store the group name in a label or an annotation. Use --selector to narrow the list when the group Pods share a label.
 `,
 		},
 		"list pods of a pod group identified by annotation with a label selector": {
@@ -259,7 +342,7 @@ group-pod-2   1/1     Running   0          <unknown>
 			wantOut: `NAME          READY   STATUS    RESTARTS   AGE
 group-pod-1   1/1     Running   0          <unknown>
 `,
-			wantOutErr: `Warning: Pod group "test-group" is identified by an annotation, so listing Pods matching label selector "app=trainer" in namespace "default" and filtering them client-side.
+			wantOutErr: `Warning: listing Pods matching label selector "app=trainer" in namespace "default" and filtering them client-side to find the members of Pod group "test-group", because members may store the group name in a label or an annotation.
 `,
 		},
 		"list pods of an annotation-based pod group in all namespaces with a label selector": {
@@ -283,7 +366,7 @@ group-pod-1   1/1     Running   0          <unknown>
 			wantOut: `NAMESPACE   NAME          READY   STATUS    RESTARTS   AGE
 default     group-pod-1   1/1     Running   0          <unknown>
 `,
-			wantOutErr: `Warning: Pod group "test-group" is identified by an annotation, so listing Pods matching label selector "app=trainer" in namespace "default" and filtering them client-side.
+			wantOutErr: `Warning: listing Pods matching label selector "app=trainer" in namespace "default" and filtering them client-side to find the members of Pod group "test-group", because members may store the group name in a label or an annotation.
 `,
 		},
 		"list pods of a pod group identified by annotation with a field selector": {
@@ -305,7 +388,7 @@ default     group-pod-1   1/1     Running   0          <unknown>
 			wantOut: `NAME          READY   STATUS    RESTARTS   AGE
 group-pod-1   1/1     Running   0          <unknown>
 `,
-			wantOutErr: `Warning: Pod group "test-group" is identified by an annotation, so listing Pods matching field selector "status.phase=Running" in namespace "default" and filtering them client-side.
+			wantOutErr: `Warning: listing Pods matching field selector "status.phase=Running" in namespace "default" and filtering them client-side to find the members of Pod group "test-group", because members may store the group name in a label or an annotation.
 `,
 		},
 		"list pods of a pod group identified by annotation with json output": {
@@ -317,6 +400,7 @@ group-pod-1   1/1     Running   0          <unknown>
 			},
 			pods: []corev1.Pod{
 				*basePod.Clone().Name("group-pod-1").GroupNameAnnotation("test-group").Obj(),
+				*basePod.Clone().Name("group-pod-2").Label(podconstants.GroupNameLabel, "test-group").Obj(),
 				*basePod.Clone().Name("other-group-pod").GroupNameAnnotation("other-group").Obj(),
 			},
 			mapperGVKs: []schema.GroupVersionKind{{Group: "", Version: "v1", Kind: "Pod"}},
@@ -325,9 +409,9 @@ group-pod-1   1/1     Running   0          <unknown>
 				"labelSelector": "",
 				"fieldSelector": "",
 			},
-			wantPodListNames: []string{"group-pod-1"},
+			wantPodListNames: []string{"group-pod-1", "group-pod-2"},
 			podListFormat:    "json",
-			wantOutErr: `Warning: Pod group "test-group" is identified by an annotation, so listing all Pods in namespace "default" and filtering them client-side. Use --selector to narrow the list when the group Pods share a label.
+			wantOutErr: `Warning: listing all Pods in namespace "default" and filtering them client-side to find the members of Pod group "test-group", because members may store the group name in a label or an annotation. Use --selector to narrow the list when the group Pods share a label.
 `,
 		},
 		"list pods of an annotation-based pod group in all namespaces": {
@@ -351,7 +435,7 @@ group-pod-1   1/1     Running   0          <unknown>
 			wantOut: `NAMESPACE   NAME          READY   STATUS    RESTARTS   AGE
 default     group-pod-1   1/1     Running   0          <unknown>
 `,
-			wantOutErr: `Warning: Pod group "test-group" is identified by an annotation, so listing all Pods in namespace "default" and filtering them client-side. Use --selector to narrow the list when the group Pods share a label.
+			wantOutErr: `Warning: listing all Pods in namespace "default" and filtering them client-side to find the members of Pod group "test-group", because members may store the group name in a label or an annotation. Use --selector to narrow the list when the group Pods share a label.
 `,
 		},
 		"no pods of a pod group identified by annotation": {
@@ -371,7 +455,7 @@ default     group-pod-1   1/1     Running   0          <unknown>
 				"fieldSelector": "",
 			},
 			wantOut: "",
-			wantOutErr: `Warning: Pod group "test-group" is identified by an annotation, so listing all Pods in namespace "default" and filtering them client-side. Use --selector to narrow the list when the group Pods share a label.
+			wantOutErr: `Warning: listing all Pods in namespace "default" and filtering them client-side to find the members of Pod group "test-group", because members may store the group name in a label or an annotation. Use --selector to narrow the list when the group Pods share a label.
 No resources found in default namespace.
 `,
 		},
@@ -866,10 +950,10 @@ valid-pod-1   1/1     Running   0          <unknown>
 		t.Run(name, func(t *testing.T) {
 			streams, _, out, outErr := genericiooptions.NewTestIOStreams()
 
-			mapper := func() *meta.DefaultRESTMapper {
-				m := meta.NewDefaultRESTMapper([]schema.GroupVersion{})
+			mapper := func() *apimeta.DefaultRESTMapper {
+				m := apimeta.NewDefaultRESTMapper([]schema.GroupVersion{})
 				for _, gvk := range tc.mapperGVKs {
-					m.Add(gvk, meta.RESTScopeNamespace)
+					m.Add(gvk, apimeta.RESTScopeNamespace)
 				}
 				return m
 			}()
@@ -899,8 +983,11 @@ valid-pod-1   1/1     Running   0          <unknown>
 			cmd.SetArgs(tc.args)
 
 			gotErr := cmd.Execute()
-
-			if diff := cmp.Diff(tc.wantErr, gotErr, cmpopts.EquateErrors()); diff != "" {
+			var gotErrStr string
+			if gotErr != nil {
+				gotErrStr = gotErr.Error()
+			}
+			if diff := cmp.Diff(tc.wantErr, gotErrStr); diff != "" {
 				t.Errorf("Unexpected error (-want/+got)\n%s", diff)
 			}
 

@@ -162,22 +162,22 @@ func TestWorkloadEventPreservesResidualTASReleaseIntent(t *testing.T) {
 					wantCPU, wantPods = "6", "32"
 				}
 				capacity := domains["node"].FreeCapacity
-				if capacity.Cpu().Cmp(resource.MustParse(wantCPU)) != 0 || capacity.Pods().Cmp(resource.MustParse(wantPods)) != 0 {
+				if !capacity.Cpu().Equal(resource.MustParse(wantCPU)) || !capacity.Pods().Equal(resource.MustParse(wantPods)) {
 					t.Fatalf("released=%t: physical capacity=%s, want %s CPU and %s Pod slots", released, capacityBefore, wantCPU, wantPods)
 				}
-				if usage := domains["node"].TASUsage; usage.Cpu().Cmp(resource.MustParse("2")) != 0 || usage.Pods().Cmp(resource.MustParse("1")) != 0 {
+				if usage := domains["node"].TASUsage; !usage.Cpu().Equal(resource.MustParse("2")) || !usage.Pods().Equal(resource.MustParse("1")) {
 					t.Fatalf("healthy reservation changed: %s", capacityBefore)
 				}
 				usageBefore := cqSnapshot.ResourceNode.Usage.Clone()
 				preemptor := preemption.New(cl, workload.Ordering{}, &utiltesting.EventRecorder{}, nil, false,
-					testingclock.NewFakeClock(time.Now()), nil, preemptexpectations.New(), nil)
+					testingclock.NewFakeClock(time.Now()), nil, preemptexpectations.New(), nil, nil)
 				assigner := flavorassigner.New(incoming, cqSnapshot, snapshot.ResourceFlavors, false,
 					preemption.NewOracle(preemptor, snapshot), nil, configapi.QuotaCheckBlockUndeclared, resources.NewResourceFormatter(), 0)
 				asgn := assigner.AssignFlavors(ctx, log, nil)
 				if got := asgn.RepresentativeMode(); got != flavorassigner.Fit {
 					t.Fatalf("initial quota mode=%v, want Fit", got)
 				}
-				plan := native.NewPlanner(incoming, snapshot, preemptor, assigner).Plan(ctx, &asgn)
+				plan := native.NewPlanner(incoming, snapshot, preemptor, assigner, snapshot.NativeNodeEvaluator).Plan(ctx, &asgn)
 				wantMode := tc.wantMode
 				if released {
 					wantMode = flavorassigner.Fit

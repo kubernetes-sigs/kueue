@@ -21,10 +21,13 @@ import (
 	"maps"
 	"testing"
 
+	"github.com/google/go-cmp/cmp"
 	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
 
 	kueue "sigs.k8s.io/kueue/apis/kueue/v1beta2"
+	utilpod "sigs.k8s.io/kueue/pkg/util/pod"
+	utiltestingapi "sigs.k8s.io/kueue/pkg/util/testing/v1beta2"
 	testingpod "sigs.k8s.io/kueue/pkg/util/testingjobs/pod"
 )
 
@@ -131,24 +134,107 @@ func TestReadRanksForLabels(t *testing.T) {
 	}
 }
 
+func TestIndexesForPod(t *testing.T) {
+	const subGroupLabel = "subgroup-index"
+	basePod := testingpod.MakePod("pod", "ns")
+	indexOnly := &kueue.PodSetTopologyRequest{
+		PodIndexLabel: new(batchv1.JobCompletionIndexAnnotation),
+	}
+	withSubGroup := &kueue.PodSetTopologyRequest{
+		PodIndexLabel:      new(batchv1.JobCompletionIndexAnnotation),
+		SubGroupIndexLabel: new(subGroupLabel),
+		SubGroupCount:      new(int32(2)),
+	}
+
+	cases := map[string]struct {
+		pod               *corev1.Pod
+		psReq             *kueue.PodSetTopologyRequest
+		wantPodIndex      int
+		wantSubGroupIndex *int
+		wantErr           error
+	}{
+		"reads the pod index": {
+			pod:          basePod.Clone().Label(batchv1.JobCompletionIndexAnnotation, "3").Obj(),
+			psReq:        indexOnly,
+			wantPodIndex: 3,
+		},
+		"reads the pod index and the sub-group index": {
+			pod: basePod.Clone().Label(batchv1.JobCompletionIndexAnnotation, "3").
+				Label(subGroupLabel, "1").Obj(),
+			psReq:             withSubGroup,
+			wantPodIndex:      3,
+			wantSubGroupIndex: new(1),
+		},
+		"missing pod index label": {
+			pod:     basePod.Clone().Obj(),
+			psReq:   indexOnly,
+			wantErr: utilpod.ErrLabelNotFound,
+		},
+		"missing sub-group index label": {
+			pod:     basePod.Clone().Label(batchv1.JobCompletionIndexAnnotation, "3").Obj(),
+			psReq:   withSubGroup,
+			wantErr: utilpod.ErrLabelNotFound,
+		},
+		"sub-group index not below SubGroupCount": {
+			pod: basePod.Clone().Label(batchv1.JobCompletionIndexAnnotation, "3").
+				Label(subGroupLabel, "2").Obj(),
+			psReq:   withSubGroup,
+			wantErr: utilpod.ErrValidation,
+		},
+		"SubGroupCount unset": {
+			pod: basePod.Clone().Label(batchv1.JobCompletionIndexAnnotation, "3").
+				Label(subGroupLabel, "0").Obj(),
+			psReq: &kueue.PodSetTopologyRequest{
+				PodIndexLabel:      new(batchv1.JobCompletionIndexAnnotation),
+				SubGroupIndexLabel: new(subGroupLabel),
+			},
+			wantErr: ErrInvalidSubGroupCount,
+		},
+		"SubGroupCount is zero": {
+			pod: basePod.Clone().Label(batchv1.JobCompletionIndexAnnotation, "3").
+				Label(subGroupLabel, "0").Obj(),
+			psReq: &kueue.PodSetTopologyRequest{
+				PodIndexLabel:      new(batchv1.JobCompletionIndexAnnotation),
+				SubGroupIndexLabel: new(subGroupLabel),
+				SubGroupCount:      new(int32(0)),
+			},
+			wantErr: ErrInvalidSubGroupCount,
+		},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			gotPodIndex, gotSubGroupIndex, err := IndexesForPod(tc.pod, tc.psReq)
+			if !errors.Is(err, tc.wantErr) {
+				t.Fatalf("IndexesForPod() error = %v, want %v", err, tc.wantErr)
+			}
+			if tc.wantErr != nil {
+				return
+			}
+			if diff := cmp.Diff(tc.wantPodIndex, gotPodIndex); diff != "" {
+				t.Errorf("Unexpected pod index (-want,+got):\n%s", diff)
+			}
+			if diff := cmp.Diff(tc.wantSubGroupIndex, gotSubGroupIndex); diff != "" {
+				t.Errorf("Unexpected sub-group index (-want,+got):\n%s", diff)
+			}
+		})
+	}
+}
+
 func TestPodSetRankOffsets(t *testing.T) {
-	makePsa := func(name kueue.PodSetReference, count int32) kueue.PodSetAssignment {
-		return kueue.PodSetAssignment{Name: name, Count: new(count)}
-	}
-	groupedRequest := func(group string) *kueue.PodSetTopologyRequest {
-		return &kueue.PodSetTopologyRequest{PodSetGroupName: new(group)}
-	}
 	cases := map[string]struct {
 		psas                    []kueue.PodSetAssignment
 		psNameToTopologyRequest map[kueue.PodSetReference]*kueue.PodSetTopologyRequest
 		want                    map[kueue.PodSetReference]int32
 	}{
 		"single PodSet without a group": {
-			psas: []kueue.PodSetAssignment{makePsa("main", 4)},
+			psas: []kueue.PodSetAssignment{utiltestingapi.MakePodSetAssignment("main").Count(4).Obj()},
 			want: map[kueue.PodSetReference]int32{"main": 0},
 		},
 		"multiple PodSets without groups get independent zero offsets": {
-			psas: []kueue.PodSetAssignment{makePsa("driver", 1), makePsa("executor", 4)},
+			psas: []kueue.PodSetAssignment{
+				utiltestingapi.MakePodSetAssignment("driver").Count(1).Obj(),
+				utiltestingapi.MakePodSetAssignment("executor").Count(4).Obj(),
+			},
 			psNameToTopologyRequest: map[kueue.PodSetReference]*kueue.PodSetTopologyRequest{
 				"driver":   {},
 				"executor": {},
@@ -156,26 +242,36 @@ func TestPodSetRankOffsets(t *testing.T) {
 			want: map[kueue.PodSetReference]int32{"driver": 0, "executor": 0},
 		},
 		"grouped leader and workers: workers offset by leader count": {
-			psas: []kueue.PodSetAssignment{makePsa("leader", 1), makePsa("workers", 4)},
+			psas: []kueue.PodSetAssignment{
+				utiltestingapi.MakePodSetAssignment("leader").Count(1).Obj(),
+				utiltestingapi.MakePodSetAssignment("workers").Count(4).Obj(),
+			},
 			psNameToTopologyRequest: map[kueue.PodSetReference]*kueue.PodSetTopologyRequest{
-				"leader":  groupedRequest("lws-group"),
-				"workers": groupedRequest("lws-group"),
+				"leader":  {PodSetGroupName: new("lws-group")},
+				"workers": {PodSetGroupName: new("lws-group")},
 			},
 			want: map[kueue.PodSetReference]int32{"leader": 0, "workers": 1},
 		},
 		"grouped PodSets listed larger-first: smaller still gets offset 0": {
-			psas: []kueue.PodSetAssignment{makePsa("workers", 4), makePsa("leader", 1)},
+			psas: []kueue.PodSetAssignment{
+				utiltestingapi.MakePodSetAssignment("workers").Count(4).Obj(),
+				utiltestingapi.MakePodSetAssignment("leader").Count(1).Obj(),
+			},
 			psNameToTopologyRequest: map[kueue.PodSetReference]*kueue.PodSetTopologyRequest{
-				"leader":  groupedRequest("lws-group"),
-				"workers": groupedRequest("lws-group"),
+				"leader":  {PodSetGroupName: new("lws-group")},
+				"workers": {PodSetGroupName: new("lws-group")},
 			},
 			want: map[kueue.PodSetReference]int32{"leader": 0, "workers": 1},
 		},
 		"grouped pair next to an independent PodSet": {
-			psas: []kueue.PodSetAssignment{makePsa("leader", 1), makePsa("workers", 4), makePsa("main", 2)},
+			psas: []kueue.PodSetAssignment{
+				utiltestingapi.MakePodSetAssignment("leader").Count(1).Obj(),
+				utiltestingapi.MakePodSetAssignment("workers").Count(4).Obj(),
+				utiltestingapi.MakePodSetAssignment("main").Count(2).Obj(),
+			},
 			psNameToTopologyRequest: map[kueue.PodSetReference]*kueue.PodSetTopologyRequest{
-				"leader":  groupedRequest("lws-group"),
-				"workers": groupedRequest("lws-group"),
+				"leader":  {PodSetGroupName: new("lws-group")},
+				"workers": {PodSetGroupName: new("lws-group")},
 				"main":    {},
 			},
 			want: map[kueue.PodSetReference]int32{"leader": 0, "workers": 1, "main": 0},

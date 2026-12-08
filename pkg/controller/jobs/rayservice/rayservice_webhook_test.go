@@ -248,7 +248,6 @@ func TestValidateCreate(t *testing.T) {
 	for name, tc := range testCases {
 		t.Run(name, func(t *testing.T) {
 			features.SetFeatureGateDuringTest(t, features.ElasticJobsViaWorkloadSlices, false)
-			features.SetFeatureGateDuringTest(t, features.RayServiceValidateUpgradeStrategy, true)
 			features.SetFeatureGatesDuringTest(t, tc.featureGates)
 			webhook := &RayServiceWebhook{
 				manageJobsWithoutQueueName: tc.manageAll,
@@ -405,6 +404,24 @@ func TestValidateUpdate(t *testing.T) {
 			wantErr:              nil,
 			maxTimeoutOnWorkload: &metav1.Duration{Duration: 60 * time.Second},
 			featureGates:         map[featuregate.Feature]bool{features.WorkloadLevelWaitForPodsReady: true},
+		},
+		"unchanged wait-for-pods-ready annotation exceeding maxTimeoutOnWorkload is rejected when the job gains a queue": {
+			oldService: testingrayservice.MakeService("rayservice", "ns").
+				UpgradeStrategy(rayv1.RayServiceUpgradeNone).
+				Annotation(constants.WaitForPodsReadyAnnotation, `{"timeoutSeconds":3600}`).Obj(),
+			newService: testingrayservice.MakeService("rayservice", "ns").
+				UpgradeStrategy(rayv1.RayServiceUpgradeNone).
+				Queue("queue").
+				Annotation(constants.WaitForPodsReadyAnnotation, `{"timeoutSeconds":3600}`).Obj(),
+			maxTimeoutOnWorkload: &metav1.Duration{Duration: 60 * time.Second},
+			wantErr: field.ErrorList{
+				field.Invalid(
+					field.NewPath("metadata", "annotations").Key(constants.WaitForPodsReadyAnnotation),
+					`{"timeoutSeconds":3600}`,
+					"timeoutSeconds must be less than or equal to 60 seconds",
+				),
+			}.ToAggregate(),
+			featureGates: map[featuregate.Feature]bool{features.WorkloadLevelWaitForPodsReady: true},
 		},
 		"changed wait-for-pods-ready annotation exceeding maxTimeoutOnWorkload is rejected on update": {
 			oldService: testingrayservice.MakeService("rayservice", "ns").

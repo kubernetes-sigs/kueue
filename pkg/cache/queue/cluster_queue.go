@@ -792,11 +792,11 @@ func buildSnapshotSort(
 			if _, exists := usageCache[lqKey]; exists {
 				continue
 			}
-			var consumed, penalty corev1.ResourceList
+			var consumed, penalty queueafs.Usage
 			if afsUsageLedger != nil {
 				if entry, found := afsUsageLedger.Get(lqKey); found {
-					consumed = entry.Resources.DeepCopy()
-					penalty = entry.PendingPenalty().DeepCopy()
+					consumed = entry.Usage
+					penalty = entry.PendingPenalty()
 				}
 			}
 			lqWeight := lookupLQWeight(lqWeights, lqKey)

@@ -18,14 +18,14 @@ package core
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"time"
 
 	"github.com/go-logr/logr"
-	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/equality"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
-	"k8s.io/apimachinery/pkg/api/meta"
+	apimeta "k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/util/workqueue"
 	"k8s.io/klog/v2"
@@ -52,7 +52,6 @@ import (
 	"sigs.k8s.io/kueue/pkg/metrics"
 	afs "sigs.k8s.io/kueue/pkg/util/admissionfairsharing"
 	utilqueue "sigs.k8s.io/kueue/pkg/util/queue"
-	utilresource "sigs.k8s.io/kueue/pkg/util/resource"
 	"sigs.k8s.io/kueue/pkg/util/roletracker"
 )
 
@@ -192,7 +191,14 @@ func (r *LocalQueueReconciler) Reconcile(ctx context.Context, req ctrl.Request) 
 
 	if ptr.Deref(queueObj.Spec.StopPolicy, kueue.None) != kueue.None {
 		err := r.UpdateStatusIfChanged(ctx, &queueObj, metav1.ConditionFalse, StoppedReason, localQueueIsInactiveMsg)
-		return ctrl.Result{}, client.IgnoreNotFound(err)
+		if err != nil {
+			return ctrl.Result{}, client.IgnoreNotFound(err)
+		}
+		if afs.Enabled(r.admissionFSConfig) {
+			// Admitted Workloads can keep running or finish while the queue is stopped.
+			return r.reconcileAfsUsage(ctx, &queueObj)
+		}
+		return ctrl.Result{}, nil
 	}
 
 	var cq kueue.ClusterQueue
@@ -202,35 +208,45 @@ func (r *LocalQueueReconciler) Reconcile(ctx context.Context, req ctrl.Request) 
 		}
 		return ctrl.Result{}, client.IgnoreNotFound(err)
 	}
-	if meta.IsStatusConditionTrue(cq.Status.Conditions, kueue.ClusterQueueActive) {
+	if apimeta.IsStatusConditionTrue(cq.Status.Conditions, kueue.ClusterQueueActive) {
 		if err := r.UpdateStatusIfChanged(ctx, &queueObj, metav1.ConditionTrue, "Ready", "Can submit new workloads to localQueue"); err != nil {
 			return ctrl.Result{}, client.IgnoreNotFound(err)
 		}
 	} else {
-		err := r.UpdateStatusIfChanged(ctx, &queueObj, metav1.ConditionFalse, clusterQueueIsInactiveReason, clusterQueueIsInactiveMsg)
-		return ctrl.Result{}, client.IgnoreNotFound(err)
+		if err := r.UpdateStatusIfChanged(ctx, &queueObj, metav1.ConditionFalse, clusterQueueIsInactiveReason, clusterQueueIsInactiveMsg); err != nil {
+			return ctrl.Result{}, client.IgnoreNotFound(err)
+		}
+		// Admitted Workloads of an inactive ClusterQueue, for example one on
+		// Hold, keep running, so keep sampling their AFS usage below.
 	}
 
 	if afs.Enabled(r.admissionFSConfig) {
-		lqKey := utilqueue.Key(&queueObj)
-		hadCache, entry := r.initializeAfsIfNeeded(&queueObj)
-		sinceLastUpdate := r.clock.Now().Sub(entry.LastUpdate)
-		// Enforce the sampling interval when the cache already existed
-		// before this reconcile. Without this, self-triggered status
-		// updates cause sub-millisecond reconciles where the decay math
-		// truncates CPU consumed resources to zero.
-		if interval := r.admissionFSConfig.UsageSamplingInterval.Duration; hadCache && sinceLastUpdate < interval && !r.queues.AfsUsageLedger.HasPendingPenalty(lqKey) {
-			return ctrl.Result{RequeueAfter: interval - sinceLastUpdate}, nil
-		}
-		if err := r.reconcileConsumedUsage(ctx, &queueObj); err != nil {
-			return ctrl.Result{}, client.IgnoreNotFound(err)
-		}
-		if err := r.queues.RebuildClusterQueue(log, &cq, queueObj.Name); err != nil {
-			return ctrl.Result{}, err
-		}
-		return ctrl.Result{RequeueAfter: r.admissionFSConfig.UsageSamplingInterval.Duration}, nil
+		return r.reconcileAfsUsage(ctx, &queueObj)
 	}
 	return ctrl.Result{}, nil
+}
+
+// reconcileAfsUsage samples AFS consumed usage and returns when to requeue.
+func (r *LocalQueueReconciler) reconcileAfsUsage(ctx context.Context, lq *kueue.LocalQueue) (ctrl.Result, error) {
+	hadCache, entry := r.initializeAfsIfNeeded(lq)
+	sinceLastUpdate := r.clock.Now().Sub(entry.LastUpdate)
+	// Enforce the sampling interval when the cache already existed
+	// before this reconcile. Without this, self-triggered status
+	// updates cause sub-millisecond reconciles where the decay math
+	// truncates CPU consumed resources to zero.
+	if interval := r.admissionFSConfig.UsageSamplingInterval.Duration; hadCache && sinceLastUpdate < interval {
+		return ctrl.Result{RequeueAfter: interval - sinceLastUpdate}, nil
+	}
+	if err := r.reconcileConsumedUsage(ctx, lq); err != nil {
+		if errors.Is(err, schdcache.ErrCqNotFound) {
+			// The ClusterQueue isn't cached yet, for example when it is new
+			// or right after a restart. Retry the sample later.
+			ctrl.LoggerFrom(ctx).V(3).Info("Skipping the AFS usage sample of a LocalQueue whose ClusterQueue isn't cached")
+			return ctrl.Result{RequeueAfter: r.admissionFSConfig.UsageSamplingInterval.Duration}, nil
+		}
+		return ctrl.Result{}, client.IgnoreNotFound(err)
+	}
+	return ctrl.Result{RequeueAfter: r.admissionFSConfig.UsageSamplingInterval.Duration}, nil
 }
 
 func (r *LocalQueueReconciler) Create(e event.TypedCreateEvent[*kueue.LocalQueue]) bool {
@@ -339,8 +355,16 @@ func (r *LocalQueueReconciler) Update(e event.TypedUpdateEvent[*kueue.LocalQueue
 		r.updateLocalQueueResourceMetrics(log, e.ObjectNew)
 	}
 
-	if newMetricsExposed && (customLabelsChanged || !oldMetricsExposed) {
+	switch {
+	case newMetricsExposed && (customLabelsChanged || !oldMetricsExposed):
 		r.resyncLocalQueueGaugeMetrics(e.ObjectNew)
+	case oldStopPolicy != kueue.None && newStopPolicy == kueue.None:
+		// Stopping the LocalQueue cleared its AFS usage series, and the samples
+		// taken while it was stopped don't report it. Report it from the ledger
+		// now, so it isn't missing until the next sample.
+		if entry, found := r.queues.AfsUsageLedger.Get(utilqueue.Key(e.ObjectNew)); found {
+			r.reportAfsUsage(e.ObjectNew, entry.Usage, entry.PendingPenalty())
+		}
 	}
 
 	return true
@@ -371,17 +395,17 @@ func (r *LocalQueueReconciler) initializeAfsIfNeeded(lq *kueue.LocalQueue) (hadC
 	// The merge can slightly over-count: a second settlement before this reconcile
 	// folds alpha(elapsed) of live usage, which after a restart overlaps the persisted
 	// status; bounded by the short pre-reconcile window and decaying within a half-life.
-	seeded := corev1.ResourceList{}
+	seeded := queueafs.Usage{}
 	if hasStatus {
-		seeded = lq.Status.FairSharing.AdmissionFairSharingStatus.ConsumedResources.DeepCopy()
+		seeded = queueafs.UsageFromResourceList(lq.Status.FairSharing.AdmissionFairSharingStatus.ConsumedResources)
 	}
 	entry = r.queues.AfsUsageLedger.Update(lqKey, func(old queueafs.UsageLedgerEntry, found bool) queueafs.UsageLedgerEntry {
 		hadCache = found
 		switch {
 		case !found:
-			return queueafs.UsageLedgerEntry{Resources: seeded, LastUpdate: now, StatusAccounted: true}
+			return queueafs.UsageLedgerEntry{Usage: seeded, LastUpdate: now, StatusAccounted: true}
 		case !old.StatusAccounted:
-			old.Resources = utilresource.MergeResourceListKeepSum(old.Resources, seeded)
+			old.Usage = old.Usage.Add(seeded)
 			old.StatusAccounted = true
 			return old
 		default:
@@ -400,15 +424,17 @@ func (r *LocalQueueReconciler) reconcileConsumedUsage(ctx context.Context, lq *k
 
 	if halfLifeTime == 0 {
 		entry, _ := r.queues.AfsUsageLedger.Get(lqKey)
-		if err := r.updateAdmissionFsStatus(ctx, lq, corev1.ResourceList{}, entry.PendingPenalty(), now); err != nil {
+		if err := r.updateAdmissionFsStatus(ctx, lq, queueafs.Usage{}, entry.PendingPenalty(), now); err != nil {
 			return fmt.Errorf("resetting LocalQueue status: %w", err)
 		}
-		r.queues.AfsUsageLedger.Update(lqKey, func(old queueafs.UsageLedgerEntry, found bool) queueafs.UsageLedgerEntry {
-			old.Resources = corev1.ResourceList{}
+		if _, err := r.queues.UpdateLocalQueueAfsUsage(log, lqKey, func(old queueafs.UsageLedgerEntry, found bool) queueafs.UsageLedgerEntry {
+			old.Usage = queueafs.Usage{}
 			old.LastUpdate = now
 			old.StatusAccounted = old.StatusAccounted || !found
 			return old
-		})
+		}); err != nil {
+			return err
+		}
 		log.V(3).Info("Reset AFS consumed resources cache")
 		return nil
 	}
@@ -420,7 +446,7 @@ func (r *LocalQueueReconciler) reconcileConsumedUsage(ctx context.Context, lq *k
 		return err
 	}
 
-	oldUsage := entry.Resources
+	oldUsage := entry.Usage
 	newUsage := afsAccountedUsage(r.cache, lq.Spec.ClusterQueue, cacheLq)
 	// A concurrent settlement can stamp an entry's LastUpdate later than now.
 	// A negative elapsed would drive the decay alpha outside [0, 1] and inflate
@@ -439,9 +465,9 @@ func (r *LocalQueueReconciler) reconcileConsumedUsage(ctx context.Context, lq *k
 	// land between the Get above and this write (the status update is an API call),
 	// and its folded penalty must not be overwritten. The persisted status may lag
 	// the stored value by one interval in that case; the next tick converges it.
-	stored := r.queues.AfsUsageLedger.Update(lqKey, func(old queueafs.UsageLedgerEntry, found bool) queueafs.UsageLedgerEntry {
+	stored, err := r.queues.UpdateLocalQueueAfsUsage(log, lqKey, func(old queueafs.UsageLedgerEntry, found bool) queueafs.UsageLedgerEntry {
 		if !found {
-			return queueafs.UsageLedgerEntry{Resources: newConsumed, LastUpdate: now, StatusAccounted: true}
+			return queueafs.UsageLedgerEntry{Usage: newConsumed, LastUpdate: now, StatusAccounted: true}
 		}
 		// Clamp elapsed and keep the stored timestamp monotonic; see the
 		// canonical note above.
@@ -450,18 +476,26 @@ func (r *LocalQueueReconciler) reconcileConsumedUsage(ctx context.Context, lq *k
 		if old.LastUpdate.After(now) {
 			storedLastUpdate = old.LastUpdate
 		}
-		old.Resources = afs.CalculateDecayedConsumed(old.Resources, newUsage, elapsed, halfLifeTime)
+		old.Usage = afs.CalculateDecayedConsumed(old.Usage, newUsage, elapsed, halfLifeTime)
 		old.LastUpdate = storedLastUpdate
 		return old
 	})
-	log.V(4).Info("Updated AFS consumed resources cache", "consumedResources", stored.Resources)
+	if err != nil {
+		return err
+	}
+	log.V(4).Info("Updated AFS consumed resources cache", "consumedResources", stored.Usage)
 	return nil
 }
 
 // reportAfsUsage takes both halves from the caller's single ledger read so the
 // reported pair is consistent.
-func (r *LocalQueueReconciler) reportAfsUsage(lq *kueue.LocalQueue, consumedResources, penalty corev1.ResourceList) {
+func (r *LocalQueueReconciler) reportAfsUsage(lq *kueue.LocalQueue, consumedResources, penalty queueafs.Usage) {
 	if !afs.Enabled(r.admissionFSConfig) {
+		return
+	}
+	// Stopping a LocalQueue clears its gauges, and its usage is still sampled
+	// while it is stopped, so don't recreate the series until it resumes.
+	if ptr.Deref(lq.Spec.StopPolicy, kueue.None) != kueue.None {
 		return
 	}
 	if !r.lqMetrics.ShouldExposeLocalQueueMetrics(lq.GetLabels()) {
@@ -477,8 +511,8 @@ func (r *LocalQueueReconciler) reportAfsUsage(lq *kueue.LocalQueue, consumedReso
 	)
 }
 
-func (r *LocalQueueReconciler) updateAdmissionFsStatus(ctx context.Context, lq *kueue.LocalQueue, consumedResources, penalty corev1.ResourceList, lastUpdate time.Time) error {
-	lq.Status.FairSharing.AdmissionFairSharingStatus.ConsumedResources = consumedResources
+func (r *LocalQueueReconciler) updateAdmissionFsStatus(ctx context.Context, lq *kueue.LocalQueue, consumedResources, penalty queueafs.Usage, lastUpdate time.Time) error {
+	lq.Status.FairSharing.AdmissionFairSharingStatus.ConsumedResources = consumedResources.AsResourceList()
 	lq.Status.FairSharing.AdmissionFairSharingStatus.LastUpdate = metav1.NewTime(lastUpdate)
 	if err := r.client.Status().Update(ctx, lq); err != nil {
 		return err
@@ -530,9 +564,9 @@ func (r *LocalQueueReconciler) resyncLocalQueueGaugeMetrics(lq *kueue.LocalQueue
 		return
 	}
 	if entry, found := r.queues.AfsUsageLedger.Get(lqKey); found {
-		r.reportAfsUsage(lq, entry.Resources, entry.PendingPenalty())
+		r.reportAfsUsage(lq, entry.Usage, entry.PendingPenalty())
 	}
-	condition := meta.FindStatusCondition(lq.Status.Conditions, kueue.LocalQueueActive)
+	condition := apimeta.FindStatusCondition(lq.Status.Conditions, kueue.LocalQueueActive)
 	if condition == nil {
 		return
 	}
@@ -698,7 +732,7 @@ func (r *LocalQueueReconciler) updateStatusIfChanged(
 	queue.Status.FlavorsReservation = stats.ReservedResources
 	queue.Status.FlavorsUsage = stats.AdmittedResources
 	if len(conditionStatus) != 0 && len(reason) != 0 && len(msg) != 0 {
-		meta.SetStatusCondition(&queue.Status.Conditions, metav1.Condition{
+		apimeta.SetStatusCondition(&queue.Status.Conditions, metav1.Condition{
 			Type:               kueue.LocalQueueActive,
 			Status:             conditionStatus,
 			Reason:             reason,

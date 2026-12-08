@@ -25,7 +25,7 @@ import (
 	"kueueviz/middleware"
 	ctrlclient "sigs.k8s.io/controller-runtime/pkg/client"
 
-	kueueapi "sigs.k8s.io/kueue/apis/kueue/v1beta2"
+	kueue "sigs.k8s.io/kueue/apis/kueue/v1beta2"
 )
 
 // ClusterQueuesWebSocketHandler streams all cluster queues
@@ -54,10 +54,10 @@ func (h *Handlers) ClusterQueueDetailsWebSocketHandler() gin.HandlerFunc {
 // Fetch all cluster queues
 func (h *Handlers) fetchClusterQueues(ctx context.Context) ([]map[string]any, error) {
 	// Fetch the list of ClusterQueue objects
-	cql := &kueueapi.ClusterQueueList{}
+	cql := &kueue.ClusterQueueList{}
 	err := h.client.List(ctx, cql)
 	if err != nil {
-		return nil, fmt.Errorf("error fetching cluster queues: %v", err)
+		return nil, fmt.Errorf("error fetching cluster queues: %w", err)
 	}
 
 	// Process the ClusterQueue objects
@@ -99,19 +99,19 @@ func (h *Handlers) fetchClusterQueues(ctx context.Context) ([]map[string]any, er
 // Fetch details for a specific cluster queue
 func (h *Handlers) fetchClusterQueueDetails(ctx context.Context, name string, identity middleware.Identity) (any, error) {
 	// Fetch the specific ClusterQueue
-	cq := &kueueapi.ClusterQueue{}
+	cq := &kueue.ClusterQueue{}
 	err := h.client.Get(ctx, ctrlclient.ObjectKey{Name: name}, cq)
 	if err != nil {
-		return nil, fmt.Errorf("error fetching cluster queue %s: %v", name, err)
+		return nil, fmt.Errorf("error fetching cluster queue %s: %w", name, err)
 	}
 
 	var queuesUsingClusterQueue []map[string]any
 
 	// Retrieve all LocalQueues
-	lql := &kueueapi.LocalQueueList{}
+	lql := &kueue.LocalQueueList{}
 	err = h.client.List(ctx, lql)
 	if err != nil {
-		return nil, fmt.Errorf("error fetching local queues: %v", err)
+		return nil, fmt.Errorf("error fetching local queues: %w", err)
 	}
 
 	authCache := make(map[string]bool)

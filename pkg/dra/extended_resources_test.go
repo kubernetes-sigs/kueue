@@ -584,7 +584,6 @@ func TestResolveExtendedResourceQuota(t *testing.T) {
 			},
 		},
 		"extended resource with counters is rejected": {
-			featureGates: map[featuregate.Feature]bool{features.KueueDRAIntegrationPartitionableDevices: true},
 			workload: utiltestingapi.MakeWorkload("wl", "ns1").
 				PodSets(*utiltestingapi.MakePodSet("main", 1).
 					Image("pause").
@@ -839,8 +838,6 @@ func TestNeedsDRAReconcile(t *testing.T) {
 // Limits-only and LimitRange inputs exercise the two sources of those requests;
 // this test covers the DRA helpers, without running a controller or scheduler.
 func TestDRADetectionAndQuotaUseEffectiveRequests(t *testing.T) {
-	features.SetFeatureGateDuringTest(t, features.KueueDRAIntegration, true)
-	features.SetFeatureGateDuringTest(t, features.KueueDRAIntegrationExtendedResource, true)
 	const gpu corev1.ResourceName = "example.com/gpu"
 	for name, useLimitRange := range map[string]bool{"limits only": false, "LimitRange defaults": true} {
 		t.Run(name, func(t *testing.T) {
@@ -864,7 +861,7 @@ func TestDRADetectionAndQuotaUseEffectiveRequests(t *testing.T) {
 				t.Fatal(errs)
 			}
 			qty := got["main"][gpu]
-			if qty.Cmp(resource.MustParse("2")) != 0 || !replaced["main"].Has(gpu) {
+			if !qty.Equal(resource.MustParse("2")) || !replaced["main"].Has(gpu) {
 				t.Errorf("effective DRA requests not charged: requests %v, replaced %v", got, replaced)
 			}
 			if diff := cmp.Diff(original, wl); diff != "" {

@@ -59,7 +59,7 @@ func TestCustomLogProcessor(t *testing.T) {
 	logger := zap.New(NewCustomLogProcessor(core))
 
 	const reconcilerErrorMessage = "Reconciler error"
-	const concurrentModificationErrorDetails = "Operation cannot be fulfilled on workloads.kueue.x-k8s.io \"job-job2-907f9\": the object has been modified; please apply your changes to the latest version and try again"
+	const concurrentModificationErrorDetails = `Operation cannot be fulfilled on workloads.kueue.x-k8s.io "job-job2-907f9": the object has been modified; please apply your changes to the latest version and try again`
 	concurrentModificationErrorDetailsField := newErrorField(concurrentModificationErrorDetails)
 	concurrentModificationErrorDetailsFieldWithCustomPrefixAndSuffix := newErrorField(
 		fmt.Sprintf("clearing admission: %v after some other error: some other error", concurrentModificationErrorDetails),
@@ -167,7 +167,7 @@ func (panickingMarshaler) MarshalLog() any {
 }
 
 func TestCustomLogProcessorErrorValues(t *testing.T) {
-	const writeConflictMessage = "Operation cannot be fulfilled on workloads.kueue.x-k8s.io \"wl\": " +
+	const writeConflictMessage = `Operation cannot be fulfilled on workloads.kueue.x-k8s.io "wl": ` +
 		"the object has been modified; please apply your changes to the latest version and try again"
 
 	errLookup := errors.New("lookup failed")
@@ -831,43 +831,28 @@ func BenchmarkCustomLogProcessor(b *testing.B) {
 	errWithValues := fmt.Errorf("reconciling: %w", ErrorWithValues(errLookup, "ancestorJob", klog.KRef("ns", "parent")))
 	workload := klog.KRef("ns", "wl")
 
-	benchmarks := []struct {
-		name    string
-		logCall func(log logr.Logger)
-	}{
-		{
-			name: "info without error",
-			logCall: func(log logr.Logger) {
-				log.V(2).Info("Admitted Workload", "workload", workload)
-			},
+	benchmarks := map[string]func(log logr.Logger){
+		"info without error": func(log logr.Logger) {
+			log.V(2).Info("Admitted Workload", "workload", workload)
 		},
-		{
-			name: "error without values",
-			logCall: func(log logr.Logger) {
-				log.Error(errLookup, "Reconciler error")
-			},
+		"error without values": func(log logr.Logger) {
+			log.Error(errLookup, "Reconciler error")
 		},
-		{
-			name: "error with values",
-			logCall: func(log logr.Logger) {
-				log.Error(errWithValues, "Reconciler error")
-			},
+		"error with values": func(log logr.Logger) {
+			log.Error(errWithValues, "Reconciler error")
 		},
-		{
-			name: "logger with values",
-			logCall: func(log logr.Logger) {
-				log.WithValues("workload", workload)
-			},
+		"logger with values": func(log logr.Logger) {
+			log.WithValues("workload", workload)
 		},
 	}
-	for _, bm := range benchmarks {
-		b.Run(bm.name, func(b *testing.B) {
+	for name, logCall := range benchmarks {
+		b.Run(name, func(b *testing.B) {
 			encoder := zapcore.NewJSONEncoder(zap.NewProductionEncoderConfig())
 			core := zapcore.NewCore(encoder, zapcore.AddSync(io.Discard), infoLevel)
 			log := zapr.NewLogger(zap.New(NewCustomLogProcessor(core))).WithValues("namespace", "ns", "name", "job")
 			b.ReportAllocs()
 			for b.Loop() {
-				bm.logCall(log)
+				logCall(log)
 			}
 		})
 	}
