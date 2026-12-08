@@ -25,6 +25,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	apivalidation "k8s.io/apimachinery/pkg/api/validation"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/util/validation/field"
 	"k8s.io/component-base/featuregate"
 	"sigs.k8s.io/controller-runtime/pkg/webhook/admission"
@@ -468,6 +469,80 @@ func TestValidateUpdate(t *testing.T) {
 			}
 			if diff := cmp.Diff(admission.Warnings(nil), warnings); diff != "" {
 				t.Errorf("ValidateUpdate() warnings mismatch (-want +got):\n%s", diff)
+			}
+		})
+	}
+}
+
+func TestValidateManagedJobsNamespaceSelector(t *testing.T) {
+	managedNamespace := utiltesting.MakeNamespaceWrapper("managed").
+		Label("kueue.x-k8s.io/managed-namespace", "true").
+		Obj()
+	unmanagedNamespace := utiltesting.MakeNamespace("unmanaged")
+	selector := labels.SelectorFromSet(map[string]string{"kueue.x-k8s.io/managed-namespace": "true"})
+	// Kueue requires a managed RayService to disable zero-downtime upgrades
+	// unless it is an elastic job. This is checked on create only.
+	defaultUpgradeStrategy := func(ns string) *rayv1.RayService {
+		return testingrayservice.MakeService("rayservice", ns).Obj()
+	}
+	defaultUpgradeStrategyWithQueue := func(ns string) *rayv1.RayService {
+		return testingrayservice.MakeService("rayservice", ns).Queue("queue").Obj()
+	}
+	// Kueue allows in-tree autoscaling on a managed RayService only as an elastic job.
+	autoscaling := func(ns string) *rayv1.RayService {
+		service := testingrayservice.MakeService("rayservice", ns).Obj()
+		service.Spec.RayClusterSpec.EnableInTreeAutoscaling = new(true)
+		return service
+	}
+
+	testCases := map[string]struct {
+		oldJob  *rayv1.RayService
+		job     *rayv1.RayService
+		wantErr bool
+	}{
+		"create in a managed namespace is validated": {
+			job:     defaultUpgradeStrategy("managed"),
+			wantErr: true,
+		},
+		"create without a queue name outside managedJobsNamespaceSelector is not validated": {
+			job: defaultUpgradeStrategy("unmanaged"),
+		},
+		"create with a queue name outside managedJobsNamespaceSelector is validated": {
+			job:     defaultUpgradeStrategyWithQueue("unmanaged"),
+			wantErr: true,
+		},
+		"update in a managed namespace is validated": {
+			oldJob:  autoscaling("managed"),
+			job:     autoscaling("managed"),
+			wantErr: true,
+		},
+		"update without a queue name outside managedJobsNamespaceSelector is not validated": {
+			oldJob: autoscaling("unmanaged"),
+			job:    autoscaling("unmanaged"),
+		},
+	}
+	for name, tc := range testCases {
+		t.Run(name, func(t *testing.T) {
+			features.SetFeatureGateDuringTest(t, features.ElasticJobsViaWorkloadSlices, false)
+			features.SetFeatureGateDuringTest(t, features.RayServiceValidateUpgradeStrategy, true)
+			ctx, _ := utiltesting.ContextWithLog(t)
+			cli := utiltesting.NewClientBuilder().WithObjects(managedNamespace, unmanagedNamespace).Build()
+			cqCache := schdcache.New(cli)
+			wh := &RayServiceWebhook{
+				client:                       cli,
+				manageJobsWithoutQueueName:   true,
+				managedJobsNamespaceSelector: selector,
+				queues:                       qcache.NewManagerForUnitTests(cli, cqCache),
+				cache:                        cqCache,
+			}
+			var err error
+			if tc.oldJob == nil {
+				_, err = wh.ValidateCreate(ctx, tc.job)
+			} else {
+				_, err = wh.ValidateUpdate(ctx, tc.oldJob, tc.job)
+			}
+			if gotErr := err != nil; gotErr != tc.wantErr {
+				t.Errorf("Validation error = %v, wantErr %v", err, tc.wantErr)
 			}
 		})
 	}

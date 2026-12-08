@@ -585,3 +585,77 @@ func TestDefault(t *testing.T) {
 		})
 	}
 }
+
+func TestValidateManagedJobsNamespaceSelector(t *testing.T) {
+	managedNamespace := utiltesting.MakeNamespaceWrapper("managed").
+		Label("kueue.x-k8s.io/managed-namespace", "true").
+		Obj()
+	unmanagedNamespace := utiltesting.MakeNamespace("unmanaged")
+	selector := labels.SelectorFromSet(map[string]string{"kueue.x-k8s.io/managed-namespace": "true"})
+	// Kueue requires the partial preemption floor of a managed SparkApplication
+	// to be below the executor instances. This is checked on create only.
+	invalidFloor := func(ns string) *sparkappv1beta2.SparkApplication {
+		return sparkapplicationtesting.MakeSparkApplication("sparkapp", ns).ExecutorInstances(4).
+			ExecutorAnnotation(constants.PodSetPartialPreemptionMinRetainedCountAnnotation, "4").Obj()
+	}
+	invalidFloorWithQueue := func(ns string) *sparkappv1beta2.SparkApplication {
+		return sparkapplicationtesting.MakeSparkApplication("sparkapp", ns).Queue("queue").ExecutorInstances(4).
+			ExecutorAnnotation(constants.PodSetPartialPreemptionMinRetainedCountAnnotation, "4").Obj()
+	}
+	// Kueue allows dynamic allocation on a managed SparkApplication only as an elastic job.
+	dynamicAllocation := func(ns string) *sparkappv1beta2.SparkApplication {
+		return sparkapplicationtesting.MakeSparkApplication("sparkapp", ns).
+			DynamicAllocation(&sparkappv1beta2.DynamicAllocation{Enabled: true}).Obj()
+	}
+
+	testCases := map[string]struct {
+		oldJob  *sparkappv1beta2.SparkApplication
+		job     *sparkappv1beta2.SparkApplication
+		wantErr bool
+	}{
+		"create in a managed namespace is validated": {
+			job:     invalidFloor("managed"),
+			wantErr: true,
+		},
+		"create without a queue name outside managedJobsNamespaceSelector is not validated": {
+			job: invalidFloor("unmanaged"),
+		},
+		"create with a queue name outside managedJobsNamespaceSelector is validated": {
+			job:     invalidFloorWithQueue("unmanaged"),
+			wantErr: true,
+		},
+		"update in a managed namespace is validated": {
+			oldJob:  dynamicAllocation("managed"),
+			job:     dynamicAllocation("managed"),
+			wantErr: true,
+		},
+		"update without a queue name outside managedJobsNamespaceSelector is not validated": {
+			oldJob: dynamicAllocation("unmanaged"),
+			job:    dynamicAllocation("unmanaged"),
+		},
+	}
+	for name, tc := range testCases {
+		t.Run(name, func(t *testing.T) {
+			features.SetFeatureGateDuringTest(t, features.PartialPreemption, true)
+			ctx, _ := utiltesting.ContextWithLog(t)
+			cli := utiltesting.NewClientBuilder().WithObjects(managedNamespace, unmanagedNamespace).Build()
+			cqCache := schdcache.New(cli)
+			wh := &SparkApplicationWebhook{
+				client:                       cli,
+				manageJobsWithoutQueueName:   true,
+				managedJobsNamespaceSelector: selector,
+				queues:                       qcache.NewManagerForUnitTests(cli, cqCache),
+				cache:                        cqCache,
+			}
+			var err error
+			if tc.oldJob == nil {
+				_, err = wh.ValidateCreate(ctx, tc.job)
+			} else {
+				_, err = wh.ValidateUpdate(ctx, tc.oldJob, tc.job)
+			}
+			if gotErr := err != nil; gotErr != tc.wantErr {
+				t.Errorf("Validation error = %v, wantErr %v", err, tc.wantErr)
+			}
+		})
+	}
+}
