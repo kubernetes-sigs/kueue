@@ -31,6 +31,8 @@ aliases:
     - dkaluza
   tas-reviewers:
     - reruno
+  scheduler-reviewers:
+    - vladikkuzn
   appwrapper-integration-approvers:
     - mbobrovskyi
   deployment-integration-approvers:
