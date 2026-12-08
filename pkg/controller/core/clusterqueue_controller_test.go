@@ -1242,6 +1242,10 @@ func TestClusterQueueUpdateAnnotationRequeue(t *testing.T) {
 			},
 			wantRequeued: false,
 		},
+		"ConfigurablePreemptions enabled: no PreemptionConfig reference before or after update": {
+			configurablePreemptions: true,
+			wantRequeued:            false,
+		},
 		"ConfigurablePreemptions disabled: add PreemptionConfig reference": {
 			configurablePreemptions: false,
 			newAnnotations: map[string]string{
