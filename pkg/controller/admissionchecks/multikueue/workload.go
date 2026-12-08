@@ -1103,6 +1103,10 @@ func (w *wlReconciler) resetLocalStatus(ctx context.Context, group *wlGroup) err
 	// All slices of an elastic workload share one job. A remote job may still run
 	// while a slice has no admitted remote, for example when a new slice waits for
 	// admission or is evicted, so keep the status of an elastic job.
+	// Currently, no integration that supports MultiKueue autoscaling, such as
+	// RayCluster, implements MultiKueueLocalStatusResetter.
+	//
+	// TODO(kevin85421): Revisit this if such an integration adds support for it.
 	resetter, ok := group.jobAdapter.(jobframework.MultiKueueLocalStatusResetter)
 	if !ok || group.IsElasticWorkload() {
 		return nil
