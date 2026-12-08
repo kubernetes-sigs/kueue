@@ -2159,7 +2159,6 @@ func TestPodsReadyCountsReadyExecutorPods(t *testing.T) {
 				app.Spec.SparkConf = tc.sparkConf
 			}
 			if tc.elastic {
-				features.SetFeatureGateDuringTest(t, features.ElasticJobsViaWorkloadSlices, true)
 				app.Annotations = map[string]string{workloadslicing.EnabledAnnotationKey: workloadslicing.EnabledAnnotationValue}
 			}
 			if tc.started != "" {
