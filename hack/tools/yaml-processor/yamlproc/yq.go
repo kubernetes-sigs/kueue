@@ -148,7 +148,7 @@ func (yq *YQClient) FindKeyLines(data []byte, key, condition string) ([]int, err
 func (yq *YQClient) extractLineNumbers(data []byte, expression string) ([]int, error) {
 	result, err := yq.Evaluate(data, expression)
 	if err != nil {
-		return nil, fmt.Errorf("failed to evaluate expression '%s': %v", expression, err)
+		return nil, fmt.Errorf("failed to evaluate expression '%s': %w", expression, err)
 	}
 
 	// Parse the line numbers from the result

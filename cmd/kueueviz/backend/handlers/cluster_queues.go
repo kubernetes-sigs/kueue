@@ -57,7 +57,7 @@ func (h *Handlers) fetchClusterQueues(ctx context.Context) ([]map[string]any, er
 	cql := &kueueapi.ClusterQueueList{}
 	err := h.client.List(ctx, cql)
 	if err != nil {
-		return nil, fmt.Errorf("error fetching cluster queues: %v", err)
+		return nil, fmt.Errorf("error fetching cluster queues: %w", err)
 	}
 
 	// Process the ClusterQueue objects
@@ -102,7 +102,7 @@ func (h *Handlers) fetchClusterQueueDetails(ctx context.Context, name string, id
 	cq := &kueueapi.ClusterQueue{}
 	err := h.client.Get(ctx, ctrlclient.ObjectKey{Name: name}, cq)
 	if err != nil {
-		return nil, fmt.Errorf("error fetching cluster queue %s: %v", name, err)
+		return nil, fmt.Errorf("error fetching cluster queue %s: %w", name, err)
 	}
 
 	var queuesUsingClusterQueue []map[string]any
@@ -111,7 +111,7 @@ func (h *Handlers) fetchClusterQueueDetails(ctx context.Context, name string, id
 	lql := &kueueapi.LocalQueueList{}
 	err = h.client.List(ctx, lql)
 	if err != nil {
-		return nil, fmt.Errorf("error fetching local queues: %v", err)
+		return nil, fmt.Errorf("error fetching local queues: %w", err)
 	}
 
 	authCache := make(map[string]bool)

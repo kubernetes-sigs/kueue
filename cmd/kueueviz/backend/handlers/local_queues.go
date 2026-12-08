@@ -60,7 +60,7 @@ func (h *Handlers) fetchLocalQueues(ctx context.Context, namespace string, ident
 		err = h.client.List(ctx, lql)
 	}
 	if err != nil {
-		return nil, fmt.Errorf("error fetching local queues: %v", err)
+		return nil, fmt.Errorf("error fetching local queues: %w", err)
 	}
 
 	items := lql.Items
@@ -91,7 +91,7 @@ func (h *Handlers) fetchLocalQueueDetails(ctx context.Context, namespace, queueN
 	lq := &kueueapi.LocalQueue{}
 	err := h.client.Get(ctx, ctrlclient.ObjectKey{Namespace: namespace, Name: queueName}, lq)
 	if err != nil {
-		return nil, fmt.Errorf("error fetching details for local queue %s: %v", queueName, err)
+		return nil, fmt.Errorf("error fetching details for local queue %s: %w", queueName, err)
 	}
 	return lq, nil
 }
