@@ -365,8 +365,10 @@ var _ = ginkgo.Describe("Job with partial replica scale-up for elastic jobs", gi
 			testJob.Spec.Parallelism = new(int32(1))
 			g.Expect(k8sClient.Update(ctx, testJob)).Should(gomega.Succeed())
 		}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
+		// The scale-up copies the minimum from the slice in the manager's cache. Wait there, or
+		// a stale cached slice makes the new slice inherit the old minimum of four.
 		gomega.Eventually(func(g gomega.Gomega) {
-			g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(wl), wl)).Should(gomega.Succeed())
+			g.Expect(managerClient.Get(ctx, client.ObjectKeyFromObject(wl), wl)).Should(gomega.Succeed())
 			g.Expect(wl.Spec.PodSets[0].Count).Should(gomega.Equal(int32(1)))
 			g.Expect(wl.Spec.PodSets[0].MinCount).Should(gomega.Equal(new(int32(1))))
 		}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
