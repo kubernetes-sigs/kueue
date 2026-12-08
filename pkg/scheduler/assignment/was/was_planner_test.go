@@ -874,7 +874,7 @@ func TestPlan(t *testing.T) {
 					FlavorAssignmentAttempts: []flavorassigner.FlavorAssignmentAttempt{{Flavor: testFlavor, Mode: flavorassigner.Fit}},
 				},
 			},
-			wantAdded: &addedPodGroups{cpgs: 3, pgs: 2},
+			wantAdded: &addedPodGroups{cpgs: 1, pgs: 2},
 		},
 		"multiple PodSets, one fails: the workload does not fit": {
 			flavorQuotas: []kueue.FlavorQuotas{cpuQuota(testFlavor, "20")},
@@ -990,7 +990,7 @@ func TestPlan(t *testing.T) {
 			wantMode:     flavorassigner.Fit,
 			wantErrs:     []string{"virtualization error: unable to add pod group"},
 			wantPodSets:  groupedPodSetsUnchanged,
-			wantAdded:    &addedPodGroups{cpgs: 3},
+			wantAdded:    &addedPodGroups{cpgs: 1},
 		},
 		"last PodGroup fails to be added: planning error, all added groups removed": {
 			flavorQuotas: []kueue.FlavorQuotas{cpuQuota(testFlavor, "20")},
@@ -1000,7 +1000,7 @@ func TestPlan(t *testing.T) {
 			wantMode:     flavorassigner.Fit,
 			wantErrs:     []string{"virtualization error: unable to add pod group"},
 			wantPodSets:  groupedPodSetsUnchanged,
-			wantAdded:    &addedPodGroups{cpgs: 3, pgs: 1},
+			wantAdded:    &addedPodGroups{cpgs: 1, pgs: 1},
 		},
 		"PodGroup fails to be added and the groups fail to be removed: planning error": {
 			flavorQuotas: []kueue.FlavorQuotas{cpuQuota(testFlavor, "20")},
@@ -1015,7 +1015,7 @@ func TestPlan(t *testing.T) {
 				"unable to remove composite pod group",
 			},
 			wantPodSets: groupedPodSetsUnchanged,
-			wantAdded:   &addedPodGroups{cpgs: 3, pgs: 1},
+			wantAdded:   &addedPodGroups{cpgs: 1, pgs: 1},
 		},
 		"groups fail to be removed after scheduling: planning error": {
 			flavorQuotas: []kueue.FlavorQuotas{cpuQuota(testFlavor, "20")},
@@ -1047,7 +1047,7 @@ func TestPlan(t *testing.T) {
 					FlavorAssignmentAttempts: []flavorassigner.FlavorAssignmentAttempt{{Flavor: testFlavor, Mode: flavorassigner.Fit}},
 				},
 			},
-			wantAdded: &addedPodGroups{cpgs: 3, pgs: 2},
+			wantAdded: &addedPodGroups{cpgs: 1, pgs: 2},
 		},
 	}
 
@@ -1221,16 +1221,18 @@ func TestPlanRequiredTopologyRespectsAncestorDomains(t *testing.T) {
 
 	const rackLabel = "cloud.com/topology-rack"
 	cases := map[string]struct {
-		count    int
-		wantMode flavorassigner.FlavorAssignmentMode
+		count         int
+		wantMode      flavorassigner.FlavorAssignmentMode
+		wantSameBlock bool
 	}{
 		"same rack name in different blocks does not provide combined capacity": {
 			count:    3,
 			wantMode: flavorassigner.NoFit,
 		},
 		"pods fitting in one rack are admitted": {
-			count:    2,
-			wantMode: flavorassigner.Fit,
+			count:         2,
+			wantMode:      flavorassigner.Fit,
+			wantSameBlock: true,
 		},
 	}
 
@@ -1305,6 +1307,44 @@ func TestPlanRequiredTopologyRespectsAncestorDomains(t *testing.T) {
 			if gotMode := plan.Assignment.RepresentativeMode(); gotMode != tc.wantMode {
 				t.Errorf("Plan() assignment mode = %v, want %v", gotMode, tc.wantMode)
 			}
+			if tc.wantSameBlock {
+				if len(plan.Assignment.PodSets) != 1 {
+					t.Fatalf("Plan() PodSet assignments = %d, want 1", len(plan.Assignment.PodSets))
+				}
+				topologyAssignment := plan.Assignment.PodSets[0].TopologyAssignment
+				if topologyAssignment == nil {
+					t.Fatal("Plan() TopologyAssignment is nil")
+				}
+				if diff := cmp.Diff([]string{corev1.LabelHostname}, topologyAssignment.Levels); diff != "" {
+					t.Errorf("Plan() TopologyAssignment levels mismatch (-want,+got):\n%s", diff)
+				}
+				nodeBlocks := map[string]string{
+					"node-1": "block-1",
+					"node-2": "block-1",
+					"node-3": "block-2",
+					"node-4": "block-2",
+				}
+				assignedBlock := ""
+				var assignedCount int32
+				for _, domain := range topologyAssignment.Domains {
+					if len(domain.Values) != 1 {
+						t.Fatalf("Plan() TopologyAssignment domain values = %v, want one hostname", domain.Values)
+					}
+					block := nodeBlocks[domain.Values[0]]
+					if block == "" {
+						t.Fatalf("Plan() assigned unexpected node %q", domain.Values[0])
+					}
+					if assignedBlock == "" {
+						assignedBlock = block
+					} else if block != assignedBlock {
+						t.Errorf("Plan() assigned nodes from different blocks: %v", topologyAssignment.Domains)
+					}
+					assignedCount += domain.Count
+				}
+				if assignedCount != int32(tc.count) {
+					t.Errorf("Plan() TopologyAssignment count = %d, want %d", assignedCount, tc.count)
+				}
+			}
 		})
 	}
 }
@@ -1355,13 +1395,12 @@ func TestPlanVirtualPodGroupsHierarchy(t *testing.T) {
 		t.Fatalf("Plan() unexpected error: %v", plan.Error)
 	}
 
-	// The PodSets of the group share one leaf PodGroup, with a CompositePodGroup
-	// constraining it to one block above the hostname level.
-	if len(testSim.addedCPGs) != 1 {
-		t.Errorf("expected 1 CompositePodGroup added, got %d", len(testSim.addedCPGs))
+	// Hostname-level PodSets share one leaf PodGroup without ancestor CompositePodGroups.
+	if len(testSim.addedCPGs) != 0 {
+		t.Errorf("expected no CompositePodGroups added, got %d", len(testSim.addedCPGs))
 	}
-	if len(testSim.removedCPGs) != 1 {
-		t.Errorf("expected 1 CompositePodGroup removed, got %d", len(testSim.removedCPGs))
+	if len(testSim.removedCPGs) != 0 {
+		t.Errorf("expected no CompositePodGroups removed, got %d", len(testSim.removedCPGs))
 	}
 
 	// Verify PodGroup was added and cleaned up

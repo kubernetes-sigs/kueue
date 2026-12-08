@@ -25,6 +25,7 @@ import (
 	"slices"
 	"strings"
 
+	corev1 "k8s.io/api/core/v1"
 	schedulingv1alpha3 "k8s.io/api/scheduling/v1alpha3"
 	schedulingv1beta1 "k8s.io/api/scheduling/v1beta1"
 
@@ -162,14 +163,7 @@ func BuildVirtualPodGroups(wl *kueue.Workload, topologyLevels map[kueue.PodSetRe
 	}
 
 	f := newVirtualPodGroupFactory(wl, topologyLevels)
-	result, err := f.build(groups, psgOrder)
-	// Preserve workloads supported before ancestor scoping when the additional
-	// wrappers would exceed the WAS hierarchy depth limit.
-	var unsupportableErr *ErrUnsupportableWorkload
-	if errors.As(err, &unsupportableErr) && unsupportableErr.Reason == ReasonHierarchyDepthExceeded && len(topologyLevels) > 0 {
-		return newVirtualPodGroupFactory(wl, nil).build(groups, psgOrder)
-	}
-	return result, err
+	return f.build(groups, psgOrder)
 }
 
 func validateNonNegativePodCount(wl *kueue.Workload) (int64, error) {
@@ -362,15 +356,19 @@ func (f *virtualPodGroupFactory) withAncestorTopologies(psgName utiltas.PodSetGr
 }
 
 func (f *virtualPodGroupFactory) ancestorTopologies(podSets []*kueue.PodSet, groupTopology string) []string {
-	if groupTopology == "" {
+	if groupTopology == "" || groupTopology == corev1.LabelHostname {
 		return nil
 	}
 	var ancestors []string
 	for _, podSet := range podSets {
-		for _, levels := range f.topologyLevels[podSet.Name] {
+		levelsList := f.topologyLevels[podSet.Name]
+		if len(levelsList) == 0 {
+			return nil
+		}
+		for _, levels := range levelsList {
 			idx := slices.Index(levels, groupTopology)
 			if idx <= 0 {
-				continue
+				return nil
 			}
 			candidate := levels[:idx]
 			if ancestors != nil && !slices.Equal(ancestors, candidate) {

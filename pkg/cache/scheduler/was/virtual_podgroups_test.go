@@ -221,40 +221,44 @@ func TestBuildVirtualPodGroups(t *testing.T) {
 				testCPG("wl-per-podset", "r.root", "", 2, ""),
 			},
 		},
-		"three ancestor levels fit the hierarchy depth limit": {
-			workload: utiltesting.MakeWorkload("wl-depth-boundary", "default").
+		"hostname required topology skips ancestor constraints": {
+			workload: utiltesting.MakeWorkload("wl-hostname", "default").
 				PodSets(*utiltesting.MakePodSet("main", 1).RequiredTopologyRequest("kubernetes.io/hostname").Obj()).Obj(),
 			topologyLevels: [][]string{{"cloud.com/datacenter", "cloud.com/block", "cloud.com/rack", "kubernetes.io/hostname"}},
 			wantPodGroups: []*schedulingv1beta1.PodGroup{
-				testPG("wl-depth-boundary", "p.main", "kubernetes.io/hostname", 1, "a.podset.main.2"),
-			},
-			wantCompositePodGroups: []*schedulingv1alpha3.CompositePodGroup{
-				testCPG("wl-depth-boundary", "a.podset.main.2", "cloud.com/rack", 1, "a.podset.main.1"),
-				testCPG("wl-depth-boundary", "a.podset.main.1", "cloud.com/block", 1, "a.podset.main.0"),
-				testCPG("wl-depth-boundary", "a.podset.main.0", "cloud.com/datacenter", 1, ""),
+				testPG("wl-hostname", "p.main", "kubernetes.io/hostname", 1, ""),
 			},
 		},
-		"four ancestor levels fall back to the legacy hierarchy": {
-			workload: utiltesting.MakeWorkload("wl-depth-fallback", "default").
-				PodSets(*utiltesting.MakePodSet("main", 1).RequiredTopologyRequest("kubernetes.io/hostname").Obj()).Obj(),
-			topologyLevels: [][]string{{"cloud.com/region", "cloud.com/datacenter", "cloud.com/block", "cloud.com/rack", "kubernetes.io/hostname"}},
+		"mixed topology prefixes do not add ancestor groups": {
+			workload: utiltesting.MakeWorkload("wl-mixed-prefix", "default").
+				PodSets(*utiltesting.MakePodSet("main", 1).RequiredTopologyRequest("cloud.com/rack").Obj()).Obj(),
+			topologyLevels: [][]string{
+				{"cloud.com/rack", "kubernetes.io/hostname"},
+				{"cloud.com/block", "cloud.com/rack", "kubernetes.io/hostname"},
+			},
 			wantPodGroups: []*schedulingv1beta1.PodGroup{
-				testPG("wl-depth-fallback", "p.main", "kubernetes.io/hostname", 1, ""),
+				testPG("wl-mixed-prefix", "p.main", "cloud.com/rack", 1, ""),
 			},
 		},
-		"independent PodSets with ancestors fall back when the root exceeds the depth limit": {
-			workload: utiltesting.MakeWorkload("wl-depth-root-fallback", "default").
+		"four ancestor levels exceed the hierarchy depth limit": {
+			workload: utiltesting.MakeWorkload("wl-depth-exceeded", "default").
+				PodSets(*utiltesting.MakePodSet("main", 1).RequiredTopologyRequest("cloud.com/rack").Obj()).Obj(),
+			topologyLevels:    [][]string{{"cloud.com/region", "cloud.com/datacenter", "cloud.com/block", "cloud.com/room", "cloud.com/rack", "kubernetes.io/hostname"}},
+			wantUnsupportable: new(ReasonHierarchyDepthExceeded),
+		},
+		"hostname ancestor skipping keeps independent PodSets within the depth limit": {
+			workload: utiltesting.MakeWorkload("wl-depth-root", "default").
 				PodSets(
 					*utiltesting.MakePodSet("main", 1).RequiredTopologyRequest("kubernetes.io/hostname").Obj(),
 					*utiltesting.MakePodSet("other", 1).RequiredTopologyRequest("kubernetes.io/hostname").Obj(),
 				).Obj(),
 			topologyLevels: [][]string{{"cloud.com/datacenter", "cloud.com/block", "cloud.com/rack", "kubernetes.io/hostname"}},
 			wantPodGroups: []*schedulingv1beta1.PodGroup{
-				testPG("wl-depth-root-fallback", "p.main", "kubernetes.io/hostname", 1, "r.root"),
-				testPG("wl-depth-root-fallback", "p.other", "kubernetes.io/hostname", 1, "r.root"),
+				testPG("wl-depth-root", "p.main", "kubernetes.io/hostname", 1, "r.root"),
+				testPG("wl-depth-root", "p.other", "kubernetes.io/hostname", 1, "r.root"),
 			},
 			wantCompositePodGroups: []*schedulingv1alpha3.CompositePodGroup{
-				testCPG("wl-depth-root-fallback", "r.root", "", 2, ""),
+				testCPG("wl-depth-root", "r.root", "", 2, ""),
 			},
 		},
 		"multi-level TAS slices": {
