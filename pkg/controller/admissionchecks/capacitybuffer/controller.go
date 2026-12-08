@@ -73,6 +73,7 @@ const (
 	ReasonFitsExistingCapacity = "FitsExistingCapacity"
 
 	CheckInactiveMessage       = "the check is not active"
+	ConfigMissingMessage       = "the CapacityBufferConfig is missing"
 	NoBufferNeededMessage      = "the workload has no podsets requesting managed resources"
 	AdmittedBeforeCheckMessage = "the workload was admitted before the check was added"
 	buffersReadyMessage        = "CapacityBuffers fit existing capacity"
@@ -82,6 +83,9 @@ const (
 	// Scheduling could not assign a topology to the workload in time. The check
 	// can be Ready without buffers, so the message does not mention them.
 	topologyTimedOutTemplate = "the topology was not assigned within %ds after the check became Ready"
+	// invalidParametersRefMessage is used when the check's parameters are not a
+	// valid reference to a CapacityBufferConfig, for example a wrong kind.
+	invalidParametersRefMessage = "the parameters reference of the check is invalid"
 
 	defaultBackoffBaseSeconds = 60
 	defaultBackoffMaxSeconds  = 1800
@@ -193,11 +197,31 @@ func (c *Controller) Reconcile(ctx context.Context, req reconcile.Request) (reco
 		}
 
 		cbc, err := c.helper.ConfigForAdmissionCheck(ctx, check)
-		if client.IgnoreNotFound(err) != nil {
+		noConfigMessage := ConfigMissingMessage
+		switch {
+		// The check is then inactive with the reason BadParametersRef, as when its
+		// config is missing.
+		case errors.Is(err, admissioncheck.ErrNilParametersRef), errors.Is(err, admissioncheck.ErrBadParametersRef):
+			noConfigMessage = invalidParametersRefMessage
+		case client.IgnoreNotFound(err) != nil:
 			return reconcile.Result{}, err
 		}
+		// Without the config, the check and its ClusterQueues are inactive. Kueue does
+		// not release the quota that a workload reserved in an inactive ClusterQueue,
+		// and the autoscaler keeps the capacity of the workload's buffers. Retry evicts
+		// a workload that is not admitted, which releases both. The retry strategy is
+		// part of the config, so the default backoff applies.
 		if cbc == nil {
-			setCheckState(&checkState, kueue.CheckStatePending, CheckInactiveMessage)
+			switch {
+			// Retry and Rejected checks already evict the workload.
+			case checkState.State == kueue.CheckStateRetry || checkState.State == kueue.CheckStateRejected:
+				continue
+			case workload.IsAdmitted(wl):
+				setCheckState(&checkState, kueue.CheckStatePending, CheckInactiveMessage)
+			default:
+				setCheckState(&checkState, kueue.CheckStateRetry, noConfigMessage)
+				workload.UpdateAdmissionCheckRequeueState(&checkState, defaultBackoffBaseSeconds, defaultBackoffMaxSeconds, c.clock)
+			}
 			newStates = append(newStates, checkState)
 			continue
 		}
