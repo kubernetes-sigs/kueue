@@ -389,7 +389,6 @@ func (c *Cache) snapshotTASFlavors(
 	snap *Snapshot,
 ) (map[kueue.ResourceFlavorReference]*TASFlavorSnapshot, error) {
 	flvTASCache := c.tasCache.Clone()
-	reserved := c.reservedTASWorkloads(flvTASCache)
 
 	snap.hostnameLeafTASFlavors = make(map[kueue.ResourceFlavorReference]*TASFlavorSnapshot)
 	aggregatedDomainUsages := make(map[utiltas.TopologyDomainID]resources.Requests)
@@ -416,42 +415,12 @@ func (c *Cache) snapshotTASFlavors(
 		}
 	}
 
-	c.applyResidualTASUsage(snap, tasSnapshots, reserved)
+	c.applyResidualTASUsage(snap, tasSnapshots)
 	return tasSnapshots, nil
 }
 
-func (c *Cache) reservedTASWorkloads(flvTASCache map[kueue.ResourceFlavorReference]*TASFlavorCache) map[workload.Reference]*workload.Info {
-	if !features.Enabled(features.TASResidualPodAccounting) {
-		return nil
-	}
-	reserved := make(map[workload.Reference]*workload.Info)
-	for _, flavorCache := range flvTASCache {
-		c.collectFlavorReservedWorkloads(flavorCache, reserved)
-	}
-	return reserved
-}
-
-func (c *Cache) collectFlavorReservedWorkloads(flavorCache *TASFlavorCache, reserved map[workload.Reference]*workload.Info) {
-	flavorCache.RLock()
-	defer flavorCache.RUnlock()
-
-	for ref := range flavorCache.wlUsage {
-		cq := c.hm.ClusterQueue(c.workloadAssignedQueues[ref])
-		if cq == nil {
-			continue
-		}
-		if info := cq.Workloads[ref]; info != nil {
-			reserved[ref] = info
-		}
-	}
-}
-
-func (c *Cache) applyResidualTASUsage(
-	snap *Snapshot,
-	tasSnapshots map[kueue.ResourceFlavorReference]*TASFlavorSnapshot,
-	reserved map[workload.Reference]*workload.Info,
-) {
-	unreservedTASUsage, residualTASPods := c.tasCache.nonTasUsageCache.unreservedTASUsageAndPods(reserved)
+func (c *Cache) applyResidualTASUsage(snap *Snapshot, tasSnapshots map[kueue.ResourceFlavorReference]*TASFlavorSnapshot) {
+	unreservedTASUsage, residualTASPods := c.tasCache.unreservedTASUsageAndPods()
 	snap.residualTASPods = residualTASPods
 	for _, snapshot := range tasSnapshots {
 		for nodeName, usage := range unreservedTASUsage {
