@@ -177,7 +177,7 @@ func TestAmountQuantity(t *testing.T) {
 			if err := json.Unmarshal(b, &read); err != nil {
 				t.Fatalf("Unmarshal(%s) = %v", b, err)
 			}
-			if read.Cmp(q) != 0 {
+			if !read.Equal(q) {
 				t.Errorf("round trip of %s came back as %s", q.String(), read.String())
 			}
 		})

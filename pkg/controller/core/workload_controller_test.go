@@ -1130,7 +1130,7 @@ func TestPendingEventsPreserveAssumedReservation(t *testing.T) {
 				t.Fatalf("reading quota usage: %v", err)
 			}
 			if usage.ReservingWorkloads != 1 || len(usage.ReservedResources) != 1 ||
-				len(usage.ReservedResources[0].Resources) != 1 || usage.ReservedResources[0].Resources[0].Total.Cmp(resource.MustParse("2")) != 0 {
+				len(usage.ReservedResources[0].Resources) != 1 || !usage.ReservedResources[0].Resources[0].Total.Equal(resource.MustParse("2")) {
 				t.Fatalf("pending event changed assumed quota: %+v", usage)
 			}
 		})
