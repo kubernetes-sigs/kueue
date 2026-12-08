@@ -685,12 +685,30 @@ func deactivatedReplacementTarget(wl *kueue.Workload) *workload.Reference {
 	return key
 }
 
+// markedReplacementTarget returns the slice that wl replaced if a handover marked wl, also while wl is active or evicted.
+// The deactivation of wl can fail after its mark, so wl can still be active, see deactivateReplacements.
+// Evicted, wl would be handed to the job reconciler as a slice that owns Pods, see evictedSliceOwningPods, before normalizeActiveSlices reads its mark.
+// Its quota would then be released, and normalizeActiveSlices would no longer count it as a replacement of its slice.
+// If the slice was reactivated, wl would be finished as out of sync instead of cancelled, and keep the name of the job's next replacement.
+// So the handover is resumed or stopped first, see finishReplacedSlice.
+// A replacement whose deletion started was cancelled, and replaces nothing.
+func markedReplacementTarget(wl *kueue.Workload) *workload.Reference {
+	if !handoverStarted(wl) || !wl.DeletionTimestamp.IsZero() {
+		return nil
+	}
+	return ReplacementForKey(wl)
+}
+
 // finishSlicesOfDeactivatedReplacements finishes the slices that deactivated replacements holding quota replace, see deactivatedReplacementTarget.
+// It also finishes the slices that marked replacements replace, or stops their handover, see markedReplacementTarget.
 // It returns the workloads that are not finished and still exist.
 func finishSlicesOfDeactivatedReplacements(ctx context.Context, clnt client.Client, clk clock.Clock, workloads []kueue.Workload) ([]kueue.Workload, error) {
 	replaced := sets.New[workload.Reference]()
 	for i := range workloads {
 		if key := deactivatedReplacementTarget(&workloads[i]); key != nil {
+			replaced.Insert(*key)
+		}
+		if key := markedReplacementTarget(&workloads[i]); key != nil {
 			replaced.Insert(*key)
 		}
 	}

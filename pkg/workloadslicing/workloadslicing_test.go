@@ -3744,6 +3744,110 @@ func TestEnsureWorkloadSlicesAcrossReconciles(t *testing.T) {
 	}
 }
 
+// TestEnsureWorkloadSlicesEvictedMarkedReplacement covers a replacement that a handover marked and failed to deactivate, and that is then evicted while it holds quota.
+// The handover must be stopped or resumed before the job reconciler releases the quota of the replacement.
+// Between reconciles, the job reconciler acts on the workload it was handed: it removes the finalizer of a workload being deleted, and releases the quota of an evicted one.
+// The replacement is the same in each case unless the case sets its own.
+func TestEnsureWorkloadSlicesEvictedMarkedReplacement(t *testing.T) {
+	now := time.Now()
+	slice := utiltestingapi.MakeWorkload(testJobObject.Name+"-1", testJobObject.Namespace).
+		OwnerReference(testJobGVK, testJobObject.Name, string(testJobObject.UID)).
+		Creation(now.Add(-5*time.Minute)).
+		PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 3).Request(corev1.ResourceCPU, "1").Obj()).
+		SimpleReserveQuota("default", "default", now).AdmittedAt(true, now)
+	replacement := utiltestingapi.MakeWorkload(testJobObject.Name+"-2", testJobObject.Namespace).
+		OwnerReference(testJobGVK, testJobObject.Name, string(testJobObject.UID)).
+		Creation(now).
+		Finalizers(kueue.ResourceInUseFinalizerName).
+		Annotation(WorkloadSliceReplacementFor, string(workload.Key(slice.Obj()))).
+		Annotation(WorkloadSliceDeactivatedForHandover, string(workload.Key(slice.Obj()))).
+		PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 4).Request(corev1.ResourceCPU, "1").Obj()).
+		SimpleReserveQuota("default", "default", now).AdmittedAt(true, now).
+		EvictedAt(now)
+	jobPodSets := []kueue.PodSet{*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 4).Request(corev1.ResourceCPU, "1").Obj()}
+
+	cases := map[string]struct {
+		sliceActive  bool
+		replacement  *utiltestingapi.WorkloadWrapper
+		wantFinished map[string]string
+		wantActive   map[string]bool
+	}{
+		// The user reactivated the slice, so the replacement is cancelled, as in a stopped handover.
+		// Finished as out of sync instead, it would keep the name that the job's next replacement takes.
+		"replacement of a reactivated slice is cancelled": {
+			sliceActive: true,
+			wantActive:  map[string]bool{testJobObject.Name + "-1": true},
+		},
+		// The slice stays deactivated, so the handover resumes: the replacement is deactivated, and the slice is finished.
+		"handover to a replacement of a deactivated slice resumes": {
+			wantFinished: map[string]string{testJobObject.Name + "-1": kueue.WorkloadSliceReplaced},
+			wantActive:   map[string]bool{testJobObject.Name + "-1": false, testJobObject.Name + "-2": false},
+		},
+		// A stopped handover cancelled the replacement, and the user deactivated the slice again before the replacement was gone.
+		// The cancelled replacement replaces nothing, so the slice is not finished as replaced by it.
+		"cancelled replacement of a slice deactivated again does not resume the handover": {
+			replacement: replacement.Clone().Active(false).DeletionTimestamp(now),
+			wantActive:  map[string]bool{testJobObject.Name + "-1": false},
+		},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			ctx, _ := utiltesting.ContextWithLog(t)
+			caseReplacement := replacement
+			if tc.replacement != nil {
+				caseReplacement = tc.replacement
+			}
+			clnt := testWorkloadClientBuilder().WithObjects(slice.Clone().Active(tc.sliceActive).Obj(), caseReplacement.Clone().Obj()).Build()
+			manager := Manager{Client: clnt, Clock: testingclock.NewFakeClock(now)}
+
+			for range 2 {
+				got, _, err := manager.EnsureWorkloadSlices(ctx, jobPodSets, testJobObject, testJobGVK)
+				if err != nil {
+					t.Fatalf("EnsureWorkloadSlices() error = %v", err)
+				}
+				if got == nil {
+					continue
+				}
+				handed := &kueue.Workload{}
+				if err := clnt.Get(ctx, client.ObjectKeyFromObject(got), handed); err != nil {
+					t.Fatalf("Getting the workload handed to the job reconciler: %v", err)
+				}
+				switch {
+				case !handed.DeletionTimestamp.IsZero():
+					if err := workload.RemoveFinalizer(ctx, clnt, handed); err != nil {
+						t.Fatalf("Removing the finalizer of %s: %v", handed.Name, err)
+					}
+				case workload.IsEvicted(handed) && workload.HasQuotaReservation(handed):
+					workload.UnsetQuotaReservationWithCondition(handed, "Pending", "Evicted by test", now)
+					if err := clnt.Status().Update(ctx, handed); err != nil {
+						t.Fatalf("Releasing the quota of %s: %v", handed.Name, err)
+					}
+				}
+			}
+
+			var workloads kueue.WorkloadList
+			if err := clnt.List(ctx, &workloads); err != nil {
+				t.Fatalf("Listing workloads: %v", err)
+			}
+			gotFinished := make(map[string]string)
+			gotActive := make(map[string]bool)
+			for i := range workloads.Items {
+				wl := &workloads.Items[i]
+				gotActive[wl.Name] = workload.IsActive(wl)
+				if cond := apimeta.FindStatusCondition(wl.Status.Conditions, kueue.WorkloadFinished); cond != nil && cond.Status == metav1.ConditionTrue {
+					gotFinished[wl.Name] = cond.Reason
+				}
+			}
+			if diff := cmp.Diff(tc.wantFinished, gotFinished, cmpopts.EquateEmpty()); diff != "" {
+				t.Errorf("Finished workloads (-want,+got):\n%s", diff)
+			}
+			if diff := cmp.Diff(tc.wantActive, gotActive); diff != "" {
+				t.Errorf("spec.active of the remaining workloads (-want,+got):\n%s", diff)
+			}
+		})
+	}
+}
+
 func TestNormalizeActiveSlices(t *testing.T) {
 	now := time.Now()
 	fakeClock := testingclock.NewFakeClock(now)
