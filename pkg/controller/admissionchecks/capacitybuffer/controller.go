@@ -104,7 +104,7 @@ type Controller struct {
 
 var _ reconcile.Reconciler = (*Controller)(nil)
 
-// +kubebuilder:rbac:groups=autoscaling.x-k8s.io,resources=capacitybuffers,verbs=get;list;watch;create;delete
+// +kubebuilder:rbac:groups=autoscaling.x-k8s.io,resources=capacitybuffers,verbs=get;list;watch;create;delete;patch
 // +kubebuilder:rbac:groups=autoscaling.x-k8s.io,resources=capacitybuffers/status,verbs=get
 // +kubebuilder:rbac:groups=kueue.x-k8s.io,resources=capacitybufferconfigs,verbs=get;list;watch
 // +kubebuilder:rbac:groups="",resources=pods,verbs=get;list;watch;patch
@@ -143,8 +143,9 @@ func (c *Controller) Reconcile(ctx context.Context, req reconcile.Request) (reco
 		return reconcile.Result{}, err
 	}
 
-	// The autoscaler keeps capacity for a CapacityBuffer until it is deleted, so
-	// drop the buffers once the workload stops waiting for admission.
+	// The autoscaler keeps capacity for a CapacityBuffer until it is deleted or
+	// scaled to zero. Delete the buffers, also the ones scaled to zero after
+	// admission, once the workload is evicted, finishes or loses its quota.
 	if workload.IsFinished(wl) || workload.IsEvicted(wl) || !workload.HasQuotaReservation(wl) {
 		return reconcile.Result{}, c.deleteCapacityBuffers(ctx, buffers)
 	}
@@ -182,9 +183,10 @@ func (c *Controller) Reconcile(ctx context.Context, req reconcile.Request) (reco
 		// Releasing the buffers does not need the config, so an admitted workload
 		// keeps its ready check and finishes starting if the config is deleted.
 		// The autoscaler refills a buffer whose capacity is consumed, so it is
-		// deleted rather than kept for the workload pods.
-		// TODO: keep the buffers once capped buffers are supported upstream,
-		// see KEP-5133.
+		// scaled to zero before the workload Pods are ungated. It is kept, with its
+		// PodTemplate, until the workload is evicted or finishes.
+		// TODO: keep the replicas and stop holding the Pods once capped buffers
+		// are supported upstream, see KEP-5133.
 		if checkState.State == kueue.CheckStateReady && workload.IsAdmitted(wl) {
 			if err := c.releaseCapacityBuffers(ctx, wl, checkBuffers); err != nil {
 				return reconcile.Result{}, err
@@ -384,21 +386,27 @@ func gatedPodSetUpdates(podSets []kueue.PodSetReference) []kueue.PodSetUpdate {
 	return updates
 }
 
-// Buffers are released per PodSet, so that PodSets whose Pods are created later, as with a
-// JobSet InOrder startup policy, keep their capacity. A PodSet whose Pods never all appear
-// keeps its buffer until the workload is evicted or finishes.
+// releaseCapacityBuffers scales the buffer of each PodSet whose Pods all exist to zero,
+// so that the Pods use the capacity instead of the autoscaler keeping it for the buffer
+// too. The buffer is kept, with its PodTemplate, until the workload is evicted or finishes.
+// Buffers are released per PodSet, so that PodSets whose Pods are created later, as with
+// a JobSet InOrder startup policy, keep their capacity. A PodSet whose Pods never all
+// appear keeps its capacity until the workload is evicted or finishes.
 func (c *Controller) releaseCapacityBuffers(ctx context.Context, wl *kueue.Workload, buffers []*autoscaling.CapacityBuffer) error {
 	assignments := slices.ToRefMap(wl.Status.Admission.PodSetAssignments, func(psa *kueue.PodSetAssignment) kueue.PodSetReference {
 		return psa.Name
 	})
 	podSets := slices.ToRefMap(wl.Spec.PodSets, func(ps *kueue.PodSet) kueue.PodSetReference { return ps.Name })
 
-	var toDelete []*autoscaling.CapacityBuffer
+	var stale []*autoscaling.CapacityBuffer
 	for _, cb := range buffers {
 		psName := kueue.PodSetReference(cb.Labels[podSetLabelKey])
 		ps, psa := podSets[psName], assignments[psName]
 		if ps == nil || psa == nil {
-			toDelete = append(toDelete, cb)
+			stale = append(stale, cb)
+			continue
+		}
+		if scaledToZero(cb) {
 			continue
 		}
 		pods, err := c.podsForPodSet(ctx, wl, psName)
@@ -407,14 +415,45 @@ func (c *Controller) releaseCapacityBuffers(ctx context.Context, wl *kueue.Workl
 		}
 		// Plain Pods exist before admission and cannot be gated, so ungated Pods count too.
 		if int32(len(pods)) >= ptr.Deref(psa.Count, ps.Count) {
-			toDelete = append(toDelete, cb)
+			if err := c.scaleToZero(ctx, cb); err != nil {
+				return err
+			}
 		}
 	}
-	return c.deleteCapacityBuffers(ctx, toDelete)
+	return c.deleteCapacityBuffers(ctx, stale)
+}
+
+// scaleToZero sets the replicas of the buffer to an explicit zero. Without replicas,
+// the autoscaler would provision as many chunks as fit within the limits.
+func (c *Controller) scaleToZero(ctx context.Context, cb *autoscaling.CapacityBuffer) error {
+	// The replicas do not depend on the status that the autoscaler updates, so the
+	// patch does not need the resourceVersion.
+	err := utilclient.Patch(ctx, c.client, cb, func() (bool, error) {
+		cb.Spec.Replicas = new(int32(0))
+		return true, nil
+	}, utilclient.WithLoose())
+	switch {
+	case apierrors.IsNotFound(err):
+		return nil
+	// If Kueue may not patch the buffer, for example under a custom ClusterRole, or the
+	// API rejects zero replicas, delete the buffer as Kueue did before it kept buffers.
+	// Otherwise its Pods would stay gated until waitForPodsReady evicts the workload.
+	case apierrors.IsForbidden(err), apierrors.IsInvalid(err):
+		if delErr := c.deleteCapacityBuffers(ctx, []*autoscaling.CapacityBuffer{cb}); delErr != nil {
+			return delErr
+		}
+		ctrl.LoggerFrom(ctx).V(1).Info("Deleted the CapacityBuffer because it could not be scaled to zero", "capacityBuffer", klog.KObj(cb), "error", err)
+		return nil
+	case err != nil:
+		return fmt.Errorf("scaling CapacityBuffer to zero: %w", err)
+	}
+	ctrl.LoggerFrom(ctx).V(3).Info("Scaled CapacityBuffer to zero", "capacityBuffer", klog.KObj(cb))
+	return nil
 }
 
 // The gate stays in the Pod template while the workload is admitted, so Pods created later,
-// such as replacements, are ungated too.
+// such as replacements, are ungated too. A PodSet is released once its buffers are scaled
+// to zero or deleted.
 func (c *Controller) ungatePods(ctx context.Context, wl *kueue.Workload) error {
 	buffers, err := c.ownedCapacityBuffers(ctx, wl)
 	if err != nil {
@@ -422,7 +461,9 @@ func (c *Controller) ungatePods(ctx context.Context, wl *kueue.Workload) error {
 	}
 	buffered := sets.New[kueue.PodSetReference]()
 	for _, cb := range buffers {
-		buffered.Insert(kueue.PodSetReference(cb.Labels[podSetLabelKey]))
+		if !scaledToZero(cb) {
+			buffered.Insert(kueue.PodSetReference(cb.Labels[podSetLabelKey]))
+		}
 	}
 	var toUngate []*corev1.Pod
 	for _, psa := range wl.Status.Admission.PodSetAssignments {
@@ -519,8 +560,18 @@ func (c *Controller) ensureCapacityBuffers(
 	buffers := make([]*autoscaling.CapacityBuffer, 0, len(podSets))
 	for _, psName := range podSets {
 		if cb, found := existingByPodSet[psName]; found {
-			buffers = append(buffers, cb)
-			continue
+			if !scaledToZero(cb) {
+				buffers = append(buffers, cb)
+				continue
+			}
+			// A buffer scaled to zero is left from an earlier admission, for example
+			// when its deletion after an eviction failed. It is created again, so that
+			// its status does not count for this admission. Its PodTemplate is kept,
+			// and replaced if it is out of date.
+			if err := c.client.Delete(ctx, cb); client.IgnoreNotFound(err) != nil {
+				return nil, fmt.Errorf("deleting CapacityBuffer: %w", err)
+			}
+			ctrl.LoggerFrom(ctx).V(3).Info("Replacing CapacityBuffer scaled to zero", "capacityBuffer", klog.KObj(cb))
 		}
 		cb, err := c.createCapacityBuffer(ctx, wl, check, podSetsMap[psName], assignments[psName])
 		if err != nil {
@@ -674,15 +725,22 @@ func (c *Controller) deleteCapacityBuffers(ctx context.Context, buffers []*autos
 }
 
 // allBuffersReady reports whether every buffer has Provisioning=True with
-// reason FitsExistingCapacity.
+// reason FitsExistingCapacity. A buffer scaled to zero keeps no capacity, so it
+// is not ready whatever its status says.
 func allBuffersReady(buffers []*autoscaling.CapacityBuffer) bool {
 	for _, cb := range buffers {
 		cond := apimeta.FindStatusCondition(cb.Status.Conditions, ProvisioningCondition)
-		if cond == nil || cond.Status != metav1.ConditionTrue || cond.Reason != ReasonFitsExistingCapacity {
+		if scaledToZero(cb) || cond == nil || cond.Status != metav1.ConditionTrue || cond.Reason != ReasonFitsExistingCapacity {
 			return false
 		}
 	}
 	return true
+}
+
+// scaledToZero reports whether the buffer was released by setting its replicas
+// to zero.
+func scaledToZero(cb *autoscaling.CapacityBuffer) bool {
+	return cb.Spec.Replicas != nil && *cb.Spec.Replicas == 0
 }
 
 // buffersReadyForPodSets reports whether each of the PodSets has a buffer that

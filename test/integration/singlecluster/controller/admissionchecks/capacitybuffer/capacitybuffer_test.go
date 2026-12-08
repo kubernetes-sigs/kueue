@@ -38,6 +38,7 @@ import (
 	utiltestingapi "sigs.k8s.io/kueue/pkg/util/testing/v1beta2"
 	testingpod "sigs.k8s.io/kueue/pkg/util/testingjobs/pod"
 	"sigs.k8s.io/kueue/pkg/workload"
+	workloadpatching "sigs.k8s.io/kueue/pkg/workload/patching"
 	"sigs.k8s.io/kueue/test/integration/framework"
 	"sigs.k8s.io/kueue/test/util/behavioral"
 	"sigs.k8s.io/kueue/test/util/behavioral/integration"
@@ -221,7 +222,7 @@ var _ = ginkgo.Describe("CapacityBuffer", ginkgo.Label("controller:capacitybuffe
 			}, behavioral.ConsistentDuration, behavioral.ShortInterval).Should(gomega.Succeed())
 		})
 
-		ginkgo.It("Should admit the workload once the buffers fit existing capacity and delete them once the Pods exist", func() {
+		ginkgo.It("Should admit the workload once the buffers fit existing capacity and scale them to zero once the Pods exist", func() {
 			ginkgo.By("Setting the quota reservation to the workload", func() {
 				integration.SetQuotaReservation(ctx, k8sClient, wlKey, admission)
 			})
@@ -271,9 +272,11 @@ var _ = ginkgo.Describe("CapacityBuffer", ginkgo.Label("controller:capacitybuffe
 				pods = createGatedPods(wl, "trainer", 0, 1)
 			})
 
-			ginkgo.By("Checking that the CapacityBuffer is kept and the Pod stays gated", func() {
+			ginkgo.By("Checking that the CapacityBuffer keeps its replicas and the Pod stays gated", func() {
 				gomega.Consistently(func(g gomega.Gomega) {
-					g.Expect(k8sClient.Get(ctx, bufferKey, &autoscaling.CapacityBuffer{})).To(gomega.Succeed())
+					cb := &autoscaling.CapacityBuffer{}
+					g.Expect(k8sClient.Get(ctx, bufferKey, cb)).To(gomega.Succeed())
+					g.Expect(cb.Spec.Replicas).To(gomega.Equal(new(int32(2))))
 				}, behavioral.ShortConsistentDuration, behavioral.ShortInterval).Should(gomega.Succeed())
 				expectPodsGated(pods, true)
 			})
@@ -282,15 +285,63 @@ var _ = ginkgo.Describe("CapacityBuffer", ginkgo.Label("controller:capacitybuffe
 				pods = append(pods, createGatedPods(wl, "trainer", 1, 1)...)
 			})
 
+			ginkgo.By("Checking that the CapacityBuffer is scaled to zero and kept with its PodTemplate", func() {
+				gomega.Eventually(func(g gomega.Gomega) {
+					cb := &autoscaling.CapacityBuffer{}
+					g.Expect(k8sClient.Get(ctx, bufferKey, cb)).To(gomega.Succeed())
+					g.Expect(cb.Spec).To(gomega.BeComparableTo(autoscaling.CapacityBufferSpec{
+						ProvisioningStrategy: new(capacitybuffer.ProvisioningStrategy),
+						PodTemplateRef:       &autoscaling.LocalObjectRef{Name: bufferKey.Name},
+						Replicas:             new(int32(0)),
+					}))
+					g.Expect(metav1.IsControlledBy(cb, wl)).To(gomega.BeTrue(), "the CapacityBuffer is not controlled by the workload")
+				}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
+				pt := &corev1.PodTemplate{}
+				gomega.Expect(k8sClient.Get(ctx, bufferKey, pt)).To(gomega.Succeed())
+				gomega.Expect(metav1.IsControlledBy(pt, wl)).To(gomega.BeTrue(), "the PodTemplate is not controlled by the workload")
+			})
+
+			ginkgo.By("Checking that the Pods are ungated", func() {
+				expectPodsGated(pods, false)
+			})
+		})
+
+		ginkgo.It("Should delete the CapacityBuffer scaled to zero when the admitted workload is evicted", func() {
+			ginkgo.By("Admitting the workload once the buffer fits existing capacity", func() {
+				integration.SetQuotaReservation(ctx, k8sClient, wlKey, admission)
+				setCapacityBufferFitsExistingCapacity(bufferKey)
+				behavioral.ExpectAdmissionCheckState(ctx, k8sClient, wlKey, ac.Name, kueue.CheckStateReady)
+				integration.SyncAdmittedConditionForWorkloads(ctx, k8sClient, wl)
+				behavioral.ExpectWorkloadsToBeAdmitted(ctx, k8sClient, wl)
+			})
+
+			ginkgo.By("Creating the Pods of the podset", func() {
+				createGatedPods(wl, "trainer", 0, 2)
+			})
+
+			ginkgo.By("Checking that the CapacityBuffer is scaled to zero", func() {
+				gomega.Eventually(func(g gomega.Gomega) {
+					cb := &autoscaling.CapacityBuffer{}
+					g.Expect(k8sClient.Get(ctx, bufferKey, cb)).To(gomega.Succeed())
+					g.Expect(cb.Spec.Replicas).To(gomega.Equal(new(int32(0))))
+				}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
+			})
+
+			ginkgo.By("Evicting the workload", func() {
+				gomega.Eventually(func(g gomega.Gomega) {
+					updatedWl := &kueue.Workload{}
+					g.Expect(k8sClient.Get(ctx, wlKey, updatedWl)).To(gomega.Succeed())
+					g.Expect(workloadpatching.PatchAdmissionStatus(ctx, k8sClient, updatedWl, behavioral.RealClock, func(w *kueue.Workload) (bool, error) {
+						return workload.SetEvictedCondition(w, behavioral.RealClock.Now(), kueue.WorkloadEvictedByPreemption, "Evicted by the test"), nil
+					})).To(gomega.Succeed())
+				}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
+			})
+
 			ginkgo.By("Checking that the CapacityBuffer and its PodTemplate are deleted", func() {
 				gomega.Eventually(func(g gomega.Gomega) {
 					g.Expect(k8sClient.Get(ctx, bufferKey, &autoscaling.CapacityBuffer{})).Should(utiltesting.BeNotFoundError())
 					g.Expect(k8sClient.Get(ctx, bufferKey, &corev1.PodTemplate{})).Should(utiltesting.BeNotFoundError())
 				}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
-			})
-
-			ginkgo.By("Checking that the Pods are ungated", func() {
-				expectPodsGated(pods, false)
 			})
 		})
 
@@ -316,12 +367,16 @@ var _ = ginkgo.Describe("CapacityBuffer", ginkgo.Label("controller:capacitybuffe
 					loaderPods = createGatedPods(wl, "loader", 0, 1)
 				})
 
-				ginkgo.By("Checking that only the buffer of the first podset is deleted and its Pods are ungated", func() {
+				ginkgo.By("Checking that only the buffer of the first podset is scaled to zero and its Pods are ungated", func() {
 					gomega.Eventually(func(g gomega.Gomega) {
-						g.Expect(k8sClient.Get(ctx, loaderKey, &autoscaling.CapacityBuffer{})).Should(utiltesting.BeNotFoundError())
+						cb := &autoscaling.CapacityBuffer{}
+						g.Expect(k8sClient.Get(ctx, loaderKey, cb)).To(gomega.Succeed())
+						g.Expect(cb.Spec.Replicas).To(gomega.Equal(new(int32(0))))
 					}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
 					expectPodsGated(loaderPods, false)
-					gomega.Expect(k8sClient.Get(ctx, bufferKey, &autoscaling.CapacityBuffer{})).To(gomega.Succeed())
+					trainerBuffer := &autoscaling.CapacityBuffer{}
+					gomega.Expect(k8sClient.Get(ctx, bufferKey, trainerBuffer)).To(gomega.Succeed())
+					gomega.Expect(trainerBuffer.Spec.Replicas).To(gomega.Equal(new(int32(2))))
 				})
 
 				var trainerPods []*corev1.Pod
@@ -329,9 +384,11 @@ var _ = ginkgo.Describe("CapacityBuffer", ginkgo.Label("controller:capacitybuffe
 					trainerPods = createGatedPods(wl, "trainer", 0, 2)
 				})
 
-				ginkgo.By("Checking that the buffer of the second podset is deleted and its Pods are ungated", func() {
+				ginkgo.By("Checking that the buffer of the second podset is scaled to zero and its Pods are ungated", func() {
 					gomega.Eventually(func(g gomega.Gomega) {
-						g.Expect(k8sClient.Get(ctx, bufferKey, &autoscaling.CapacityBuffer{})).Should(utiltesting.BeNotFoundError())
+						cb := &autoscaling.CapacityBuffer{}
+						g.Expect(k8sClient.Get(ctx, bufferKey, cb)).To(gomega.Succeed())
+						g.Expect(cb.Spec.Replicas).To(gomega.Equal(new(int32(0))))
 					}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
 					expectPodsGated(trainerPods, false)
 				})
@@ -350,7 +407,9 @@ var _ = ginkgo.Describe("CapacityBuffer", ginkgo.Label("controller:capacitybuffe
 				ginkgo.By("Releasing the buffer of the first podset", func() {
 					loaderPods := createGatedPods(wl, "loader", 0, 1)
 					gomega.Eventually(func(g gomega.Gomega) {
-						g.Expect(k8sClient.Get(ctx, loaderKey, &autoscaling.CapacityBuffer{})).Should(utiltesting.BeNotFoundError())
+						cb := &autoscaling.CapacityBuffer{}
+						g.Expect(k8sClient.Get(ctx, loaderKey, cb)).To(gomega.Succeed())
+						g.Expect(cb.Spec.Replicas).To(gomega.Equal(new(int32(0))))
 					}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
 					expectPodsGated(loaderPods, false)
 				})
@@ -369,9 +428,11 @@ var _ = ginkgo.Describe("CapacityBuffer", ginkgo.Label("controller:capacitybuffe
 					trainerPods = createGatedPods(wl, "trainer", 0, 2)
 				})
 
-				ginkgo.By("Checking that the buffer of the second podset is deleted and its Pods are ungated", func() {
+				ginkgo.By("Checking that the buffer of the second podset is scaled to zero and its Pods are ungated", func() {
 					gomega.Eventually(func(g gomega.Gomega) {
-						g.Expect(k8sClient.Get(ctx, bufferKey, &autoscaling.CapacityBuffer{})).Should(utiltesting.BeNotFoundError())
+						cb := &autoscaling.CapacityBuffer{}
+						g.Expect(k8sClient.Get(ctx, bufferKey, cb)).To(gomega.Succeed())
+						g.Expect(cb.Spec.Replicas).To(gomega.Equal(new(int32(0))))
 					}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
 					expectPodsGated(trainerPods, false)
 				})

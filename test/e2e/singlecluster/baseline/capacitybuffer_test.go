@@ -144,7 +144,7 @@ var _ = ginkgo.Describe("CapacityBuffer admission check", ginkgo.Label("area:sin
 		}
 	}
 
-	expectJobToRunAndBufferToBeDeleted := func() {
+	expectJobToRunAndBufferToBeScaledToZero := func() {
 		ginkgo.GinkgoHelper()
 		ginkgo.By("awaiting the job to be admitted and unsuspended", func() {
 			behavioral.ExpectWorkloadsToBeAdmittedByKeys(ctx, k8sClient, wlKey)
@@ -158,10 +158,12 @@ var _ = ginkgo.Describe("CapacityBuffer admission check", ginkgo.Label("area:sin
 				corev1.PodSchedulingGate{Name: kueuealpha.CapacityBufferSchedulingGate}))
 		})
 
-		ginkgo.By("checking that the CapacityBuffer and its PodTemplate are deleted", func() {
+		ginkgo.By("checking that the CapacityBuffer is scaled to zero and kept with its PodTemplate", func() {
 			gomega.Eventually(func(g gomega.Gomega) {
-				g.Expect(k8sClient.Get(ctx, bufferKey, &autoscalingcb.CapacityBuffer{})).Should(utiltesting.BeNotFoundError())
-				g.Expect(k8sClient.Get(ctx, bufferKey, &corev1.PodTemplate{})).Should(utiltesting.BeNotFoundError())
+				cb := &autoscalingcb.CapacityBuffer{}
+				g.Expect(k8sClient.Get(ctx, bufferKey, cb)).To(gomega.Succeed())
+				g.Expect(cb.Spec.Replicas).To(gomega.Equal(new(int32(0))))
+				g.Expect(k8sClient.Get(ctx, bufferKey, &corev1.PodTemplate{})).To(gomega.Succeed())
 			}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
 		})
 
@@ -195,7 +197,7 @@ var _ = ginkgo.Describe("CapacityBuffer admission check", ginkgo.Label("area:sin
 			setCapacityBufferFitsExistingCapacity(ctx, bufferKey)
 		})
 
-		expectJobToRunAndBufferToBeDeleted()
+		expectJobToRunAndBufferToBeScaledToZero()
 	})
 
 	ginkgo.It("should evict the job and delete its CapacityBuffer after the timeout", func() {
