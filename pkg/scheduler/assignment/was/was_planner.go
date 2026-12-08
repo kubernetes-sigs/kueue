@@ -20,11 +20,11 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"slices"
 
 	corev1 "k8s.io/api/core/v1"
 	schedulingv1alpha3 "k8s.io/api/scheduling/v1alpha3"
 	schedulingv1beta1 "k8s.io/api/scheduling/v1beta1"
+	"k8s.io/apimachinery/pkg/util/sets"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
@@ -124,18 +124,14 @@ func (p *wasPlanner) Plan(ctx context.Context, initialAssignment *flavorassigner
 func assignedTopologyLevels(assignment *flavorassigner.Assignment, cq *schedcache.ClusterQueueSnapshot) map[kueue.PodSetReference][][]string {
 	levelsByPodSet := make(map[kueue.PodSetReference][][]string, len(assignment.PodSets))
 	for _, podSet := range assignment.PodSets {
-		assignedFlavors := make(map[kueue.ResourceFlavorReference]struct{})
+		assignedFlavors := sets.New[kueue.ResourceFlavorReference]()
 		for _, flavorAssignment := range podSet.Flavors {
-			assignedFlavors[flavorAssignment.Name] = struct{}{}
+			assignedFlavors.Insert(flavorAssignment.Name)
 		}
-		flavorNames := make([]kueue.ResourceFlavorReference, 0, len(assignedFlavors))
-		for name := range assignedFlavors {
-			flavorNames = append(flavorNames, name)
-		}
-		slices.Sort(flavorNames)
+		flavorNames := sets.List(assignedFlavors)
 		levels := make([][]string, 0, len(flavorNames))
 		for _, name := range flavorNames {
-			if flavor, ok := cq.TASFlavors[name]; ok {
+			if flavor, ok := cq.TASFlavors[name]; ok && flavor != nil {
 				levels = append(levels, flavor.TopologyLevels())
 			}
 		}

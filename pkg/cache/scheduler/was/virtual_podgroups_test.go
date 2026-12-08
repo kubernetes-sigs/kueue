@@ -229,16 +229,32 @@ func TestBuildVirtualPodGroups(t *testing.T) {
 				testPG("wl-hostname", "p.main", "kubernetes.io/hostname", 1, ""),
 			},
 		},
-		"mixed topology prefixes do not add ancestor groups": {
+		"mixed topology prefixes are unsupportable": {
 			workload: utiltestingapi.MakeWorkload("wl-mixed-prefix", "default").
 				PodSets(*utiltestingapi.MakePodSet("main", 1).RequiredTopologyRequest("cloud.com/rack").Obj()).Obj(),
 			topologyLevels: [][]string{
 				{"cloud.com/rack", "kubernetes.io/hostname"},
 				{"cloud.com/block", "cloud.com/rack", "kubernetes.io/hostname"},
 			},
-			wantPodGroups: []*schedulingv1beta1.PodGroup{
-				testPG("wl-mixed-prefix", "p.main", "cloud.com/rack", 1, ""),
+			wantUnsupportable: new(ReasonInconsistentTopologyLevels),
+		},
+		"grouped PodSets with mixed topology levels are unsupportable": {
+			workload: utiltestingapi.MakeWorkload("wl-grouped-mixed", "default").
+				PodSets(
+					*utiltestingapi.MakePodSet("leader", 1).
+						RequiredTopologyRequest("cloud.com/rack").
+						PodSetGroup("group-a").
+						Obj(),
+					*utiltestingapi.MakePodSet("workers", 2).
+						RequiredTopologyRequest("cloud.com/rack").
+						PodSetGroup("group-a").
+						Obj(),
+				).Obj(),
+			topologyLevelsByPodSet: map[kueue.PodSetReference][][]string{
+				"leader":  {{"cloud.com/rack", "kubernetes.io/hostname"}},
+				"workers": {{"cloud.com/block", "cloud.com/rack", "kubernetes.io/hostname"}},
 			},
+			wantUnsupportable: new(ReasonInconsistentTopologyLevels),
 		},
 		"four ancestor levels exceed the hierarchy depth limit": {
 			workload: utiltestingapi.MakeWorkload("wl-depth-exceeded", "default").

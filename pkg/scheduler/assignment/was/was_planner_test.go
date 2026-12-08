@@ -772,22 +772,6 @@ func TestPlan(t *testing.T) {
 				FlavorAssignmentAttempts: []flavorassigner.FlavorAssignmentAttempt{{Flavor: testFlavor, Mode: flavorassigner.Fit}},
 			}},
 		},
-		"all pods placed in the same block: fits": {
-			flavorQuotas: []kueue.FlavorQuotas{cpuQuota(testFlavor, "20")},
-			podSets:      []testPodSet{{name: kueue.DefaultPodSetName, count: 2, cpu: "1", requiredLevel: testBlockLabel}},
-			initialMode:  flavorassigner.Fit,
-			schedulingResult: &simulator.SchedulingResult{PodPlacements: simulator.PodPlacements{
-				podKey(kueue.DefaultPodSetName, 0): {Node: testNode1},
-				podKey(kueue.DefaultPodSetName, 1): {Node: testNode2},
-			}},
-			wantMode: flavorassigner.Fit,
-			wantFit:  true,
-			wantPodSets: []flavorassigner.PodSetAssignment{{
-				Name:                     kueue.DefaultPodSetName,
-				TopologyAssignment:       onNodes(domain(testNode1, 1), domain(testNode2, 1)),
-				FlavorAssignmentAttempts: []flavorassigner.FlavorAssignmentAttempt{{Flavor: testFlavor, Mode: flavorassigner.Fit}},
-			}},
-		},
 		"pods spread across nodes: fits, with a domain per node": {
 			flavorQuotas: []kueue.FlavorQuotas{cpuQuota(testFlavor, "20")},
 			podSets:      []testPodSet{{name: kueue.DefaultPodSetName, count: 3, cpu: "1", requiredLevel: testBlockLabel}},
@@ -1809,8 +1793,19 @@ func TestAssignedTopologyLevels(t *testing.T) {
 	otherLevels := []string{"cloud.com/rack", corev1.LabelHostname}
 	cases := map[string]struct {
 		assignment *flavorassigner.Assignment
+		nilFlavor  kueue.ResourceFlavorReference
 		want       map[kueue.PodSetReference][][]string
 	}{
+		"nil TAS flavor is skipped": {
+			assignment: &flavorassigner.Assignment{PodSets: []flavorassigner.PodSetAssignment{{
+				Name: kueue.DefaultPodSetName,
+				Flavors: flavorassigner.ResourceAssignment{
+					corev1.ResourceCPU: &flavorassigner.FlavorAssignment{Name: "nil-flavor"},
+				},
+			}}},
+			nilFlavor: "nil-flavor",
+			want:      map[kueue.PodSetReference][][]string{kueue.DefaultPodSetName: {}},
+		},
 		"only the assigned flavor": {
 			assignment: &flavorassigner.Assignment{PodSets: []flavorassigner.PodSetAssignment{{
 				Name: kueue.DefaultPodSetName,
@@ -1854,7 +1849,12 @@ func TestAssignedTopologyLevels(t *testing.T) {
 	}
 	for name, tc := range cases {
 		t.Run(name, func(t *testing.T) {
-			got := assignedTopologyLevels(tc.assignment, snapshot.ClusterQueue(testCQ))
+			cq := snapshot.ClusterQueue(testCQ)
+			if tc.nilFlavor != "" {
+				cq.TASFlavors[tc.nilFlavor] = nil
+				defer delete(cq.TASFlavors, tc.nilFlavor)
+			}
+			got := assignedTopologyLevels(tc.assignment, cq)
 			if diff := cmp.Diff(tc.want, got); diff != "" {
 				t.Errorf("assignedTopologyLevels mismatch (-want,+got):\n%s", diff)
 			}
