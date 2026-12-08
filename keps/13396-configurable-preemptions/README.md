@@ -1279,6 +1279,8 @@ Building the heaps takes `O(n)` and each pick takes `O(log(n/c) + c)` (up to the
    Then each remaining victim that was picked only through `fairSharing` selectors is checked again in the final state (incoming workload admitted, remaining victims evicted).
    It must pass the share check of at least one of those selectors.
    If a victim fails, none of the selected victims is preempted (including victims from earlier tiers), as in built-in Fair Sharing ([issue #14543](https://github.com/kubernetes-sigs/kueue/issues/14543)).
+   This holds even if the victim set before backfilling passed every check.
+   The preemptor then stays pending, unless the `FairSharingPreemptWithinClusterQueueFallback` retry finds victims.
    Victims that also passed a selector without `fairSharing` are not checked; see [Future Work](FUTURE_WORK.md#post-backfill-fair-sharing-re-verification).
    The feature gates that control this step are listed in [Interaction with Global Fair Sharing](#interaction-with-global-fair-sharing-configuration-and-admission-webhooks-since-v022).
 
@@ -1350,10 +1352,13 @@ Global `fairSharing` in Kueue's `Configuration` still controls cohort admission 
   When off, backfilling only keeps the victim set minimal.
 - `FairSharingPreemptWithinNominal`: Ignored.
   Known v0.22 gap: built-in Fair Sharing lets a preemptor within its nominal quota reclaim borrowed resources without the share check, which `PreemptionConfig` cannot express yet.
-  A standalone `PreemptionConfig` ClusterQueue can reclaim without a share check through a `quota: Borrowing` selector with no `fairSharing`, but it cannot limit that selector to preemptors that stay within nominal quota (if `spec.preemption` is also enabled, built-in Fair Sharing still covers this).
+  A standalone `PreemptionConfig` ClusterQueue can reclaim without a share check through a `quota: Borrowing` selector with no `fairSharing`, but it cannot limit that selector to preemptors that stay within nominal quota (if `spec.preemption` is also enabled and `FairSharingPreemptWithinNominal` is on, built-in Fair Sharing still covers this).
   Non-borrowing reclaim is in [Future Work](FUTURE_WORK.md#isolated-preemption-passes-specpasses-and-non-borrowing-reclaim).
 - `FairSharingPreemptWithinClusterQueueFallback`: Applies.
-  When on and verification fails, the search is retried over candidates in the preemptor's own ClusterQueue only.
+  When on and verification fails, the search is retried once over candidates in the preemptor's own ClusterQueue only, built-in and `PreemptionConfig` alike.
+  The retry is the same search from the start, in the same tier order.
+  Selectors with a wider scope still contribute their candidates from that ClusterQueue; cross-ClusterQueue candidates are not retried, even from selectors without `fairSharing`.
+  Currently, the fallback restricts only the built-in candidates.
 - `PrioritySortingWithinCohort`: Documented difference (`PreemptionConfig` victims always use the `ConfigurablePreemption` reason).
 
 **Mixed cohorts:**
@@ -1422,7 +1427,7 @@ to implement this enhancement.
 2. New preemptions are only considered when the feature gate is enabled.
 3. New preemption candidates are appended after candidates from pre-existing preemption mechanisms (or run standalone when `spec.preemption` policies are `Never`), are ordered using the default preemption ordering rules (including Fair Sharing DRS ranking in tiers with a `fairSharing` selector), and never include workloads already selected by pre-existing preemption mechanisms.
 4. Triggers are extended incrementally in tiers until workload is schedulable, first `Always` then `InsufficientQuota`, and finally `QuotaFeasibleAndInsufficientTopology`.
-5. After backfilling, no victim is preempted if a remaining `fairSharing` victim fails its share check in the final state (for example, after an unneeded own-ClusterQueue victim is put back), and the search is retried within the preemptor's ClusterQueue when the fallback gate is on.
+5. After backfilling, no victim is preempted if a remaining `fairSharing` victim fails its share check in the final state (for example, after an unneeded own-ClusterQueue victim is put back), and the search is retried over candidates in the preemptor's own ClusterQueue only when the fallback gate is on.
 6. Admission webhooks (`PreemptionConfig` and `ClusterQueue`):
    - Reject invalid `excludeScope` / `scope` pairs, `quota` without a cross-ClusterQueue cohort scope, and `fairSharing` without `quota`.
    - Reject new or changed `fairSharing` selectors when global Fair Sharing is off, and allow updates that remove them or leave them unchanged.
