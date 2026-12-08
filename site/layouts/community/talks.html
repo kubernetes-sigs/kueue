@@ -60,7 +60,7 @@
 
         <!-- 4. CARDS GRID (Automatically sorted by Date descending at build-time) -->
         <div class="row row-cols-1 row-cols-md-2 row-cols-lg-3 g-4" id="talksGrid">
-          {{ range sort site.Data.talks "date" "desc" }}
+          {{ range sort hugo.Data.talks "date" "desc" }}
           
             <!-- Pre-compute search string for instantaneous client-side searching -->
             {{ $yearMonth := dateFormat "Jan 2006" .date }}
