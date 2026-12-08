@@ -34,6 +34,7 @@ import (
 	"sigs.k8s.io/kueue/cmd/kueuectl/app/clientgetter"
 	"sigs.k8s.io/kueue/cmd/kueuectl/app/completion"
 	"sigs.k8s.io/kueue/cmd/kueuectl/app/dryrun"
+	"sigs.k8s.io/kueue/cmd/kueuectl/app/flags"
 )
 
 var (
@@ -83,7 +84,7 @@ func NewClusterQueueCmd(clientGetter clientgetter.ClientGetter, streams generici
 		},
 	}
 
-	o.PrintFlags.AddFlags(cmd)
+	flags.AddPrintFlags(cmd, o.PrintFlags)
 
 	addKeepAlreadyRunningFlagVar(cmd, &o.KeepAlreadyRunning)
 

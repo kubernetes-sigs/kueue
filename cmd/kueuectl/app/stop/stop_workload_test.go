@@ -26,6 +26,7 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/cli-runtime/pkg/genericclioptions"
 	"k8s.io/cli-runtime/pkg/genericiooptions"
 	kubetesting "k8s.io/client-go/testing"
 
@@ -50,6 +51,32 @@ func TestWorkloadCompletionStopsAfterFirstArgument(t *testing.T) {
 	}
 	if directive != cobra.ShellCompDirectiveNoFileComp {
 		t.Errorf("Unexpected directive: %v", directive)
+	}
+}
+
+func TestStopOutputFlagCompletion(t *testing.T) {
+	clientGetter := cmdtesting.NewTestClientGetter().WithKueueClientset(fake.NewSimpleClientset())
+	streams, _, _, _ := genericiooptions.NewTestIOStreams()
+	cmd := NewStopCmd(clientGetter, streams)
+
+	for _, subCmd := range []string{"clusterqueue", "localqueue", "workload"} {
+		t.Run(subCmd, func(t *testing.T) {
+			sub, _, err := cmd.Find([]string{subCmd})
+			if err != nil {
+				t.Fatalf("Failed to find subcommand %s: %v", subCmd, err)
+			}
+			fn, found := sub.GetFlagCompletionFunc("output")
+			if !found || fn == nil {
+				t.Fatalf("No completion function registered for output flag on %s", subCmd)
+			}
+			comps, directive := fn(sub, nil, "")
+			if diff := cmp.Diff(genericclioptions.NewPrintFlags("").AllowedFormats(), comps); diff != "" {
+				t.Errorf("Unexpected completions for output on %s (-want/+got):\n%s", subCmd, diff)
+			}
+			if directive != cobra.ShellCompDirectiveNoFileComp {
+				t.Errorf("Unexpected directive for output on %s: %v", subCmd, directive)
+			}
+		})
 	}
 }
 

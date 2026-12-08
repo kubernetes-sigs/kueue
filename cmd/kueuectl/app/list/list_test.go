@@ -27,6 +27,7 @@ import (
 	batchv1 "k8s.io/api/batch/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/cli-runtime/pkg/genericclioptions"
 	"k8s.io/cli-runtime/pkg/genericiooptions"
 	kubetesting "k8s.io/client-go/testing"
 	testingclock "k8s.io/utils/clock/testing"
@@ -247,6 +248,36 @@ func TestListFlagCompletions(t *testing.T) {
 			subCmd:        "workload",
 			flagName:      "status",
 			wantComps:     []string{"all", "pending", "quotareserved", "admitted", "finished"},
+			wantDirective: cobra.ShellCompDirectiveNoFileComp,
+		},
+		"clusterqueue output completion": {
+			subCmd:        "clusterqueue",
+			flagName:      "output",
+			wantComps:     genericclioptions.NewPrintFlags("").AllowedFormats(),
+			wantDirective: cobra.ShellCompDirectiveNoFileComp,
+		},
+		"localqueue output completion": {
+			subCmd:        "localqueue",
+			flagName:      "output",
+			wantComps:     genericclioptions.NewPrintFlags("").AllowedFormats(),
+			wantDirective: cobra.ShellCompDirectiveNoFileComp,
+		},
+		"workload output completion": {
+			subCmd:        "workload",
+			flagName:      "output",
+			wantComps:     genericclioptions.NewPrintFlags("").AllowedFormats(),
+			wantDirective: cobra.ShellCompDirectiveNoFileComp,
+		},
+		"resourceflavor output completion": {
+			subCmd:        "resourceflavor",
+			flagName:      "output",
+			wantComps:     genericclioptions.NewPrintFlags("").AllowedFormats(),
+			wantDirective: cobra.ShellCompDirectiveNoFileComp,
+		},
+		"pods output completion": {
+			subCmd:        "pods",
+			flagName:      "output",
+			wantComps:     append(genericclioptions.NewPrintFlags("").AllowedFormats(), "wide"),
 			wantDirective: cobra.ShellCompDirectiveNoFileComp,
 		},
 	}

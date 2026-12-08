@@ -16,7 +16,10 @@ limitations under the License.
 
 package flags
 
-import "github.com/spf13/cobra"
+import (
+	"github.com/spf13/cobra"
+	"k8s.io/cli-runtime/pkg/genericclioptions"
+)
 
 // AddAllNamespacesFlagVar adds the --all-namespaces flag and binds it to target.
 func AddAllNamespacesFlagVar(cmd *cobra.Command, target *bool) {
@@ -32,4 +35,14 @@ func AddDryRunFlag(cmd *cobra.Command) {
 		`Must be "none", "server", or "client". If client strategy, only print the object that would be sent, without sending it. If server strategy, submit server-side request without persisting the resource.`,
 	)
 	cobra.CheckErr(cmd.RegisterFlagCompletionFunc("dry-run", cobra.FixedCompletions([]string{"none", "server", "client"}, cobra.ShellCompDirectiveNoFileComp)))
+}
+
+// AddPrintFlags adds print flags to a command and registers shell completion for --output.
+func AddPrintFlags(cmd *cobra.Command, printFlags *genericclioptions.PrintFlags, extraFormats ...string) {
+	printFlags.AddFlags(cmd)
+	if cmd.Flags().Lookup("output") == nil {
+		return
+	}
+	formats := append(printFlags.AllowedFormats(), extraFormats...)
+	cobra.CheckErr(cmd.RegisterFlagCompletionFunc("output", cobra.FixedCompletions(formats, cobra.ShellCompDirectiveNoFileComp)))
 }
