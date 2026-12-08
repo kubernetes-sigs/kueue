@@ -869,19 +869,7 @@ func (c *clusterQueue) updateWorkloadTASUsage(log logr.Logger, wi *workload.Info
 	if !features.Enabled(features.TopologyAwareScheduling) || !wi.IsUsingTAS() {
 		return
 	}
-	key := workload.Key(wi.Obj)
-	log = log.WithValues("workload", klog.KObj(wi.Obj))
-	for tasFlavor, tasUsage := range wi.TASUsage() {
-		tasFlvCache := c.tasCache.Get(tasFlavor)
-		switch {
-		case tasFlvCache == nil:
-			log.V(3).Info("TAS flavor used by workload not found in cache", "resourceFlavor", klog.KRef("", string(tasFlavor)))
-		case op == add:
-			tasFlvCache.addUsage(log, key, tasUsage)
-		case op == subtract:
-			tasFlvCache.removeUsage(log, key)
-		}
-	}
+	c.tasCache.updateWorkloadUsage(log.WithValues("workload", klog.KObj(wi.Obj)), wi, op)
 }
 
 func updateFlavorUsage(newUsage resources.FlavorResourceQuantities, oldUsage resources.FlavorResourceQuantities, op usageOp) {

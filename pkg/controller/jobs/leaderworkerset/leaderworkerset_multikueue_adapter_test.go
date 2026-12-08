@@ -935,7 +935,6 @@ func TestMultiKueueAdapter(t *testing.T) {
 			wantError: errInvalidLeaderWorkerSetReplicas,
 		},
 		"sync creates missing remote leaderworkerset, WorkloadIdentifierAnnotations enabled": {
-			featureGates: map[featuregate.Feature]bool{features.WorkloadIdentifierAnnotations: true},
 			managersLeaderWorkerSets: []leaderworkersetv1.LeaderWorkerSet{
 				*utiltestingleaderworkerset.MakeLeaderWorkerSet("lws1", TestNamespace).UID("manager-uid-123").Obj(),
 			},

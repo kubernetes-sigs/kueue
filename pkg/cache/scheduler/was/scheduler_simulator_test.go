@@ -1217,7 +1217,9 @@ func newTestSimulatorWithPodGroups(
 // plain fmt.Errorf errors that cannot be matched with errors.Is.
 var cmpErrorMessage = cmp.Comparer(func(a, b error) bool {
 	if a == nil || b == nil {
-		return a == b
+		// At least one is nil, so they are equal only when both are nil.
+		// errorlint rejects a == b on errors.
+		return a == nil && b == nil
 	}
 	return a.Error() == b.Error()
 })

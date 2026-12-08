@@ -82,7 +82,7 @@ func TestRoundToValidValues(t *testing.T) {
 			if err != nil {
 				t.Fatalf("unexpected error: %v", err)
 			}
-			if got.Cmp(resource.MustParse(tc.want)) != 0 {
+			if !got.Equal(resource.MustParse(tc.want)) {
 				t.Errorf("got %s, want %s", got.String(), tc.want)
 			}
 		})
@@ -175,7 +175,7 @@ func TestRoundToValidRange(t *testing.T) {
 			if err != nil {
 				t.Fatalf("unexpected error: %v", err)
 			}
-			if got.Cmp(resource.MustParse(tc.want)) != 0 {
+			if !got.Equal(resource.MustParse(tc.want)) {
 				t.Errorf("got %s, want %s", got.String(), tc.want)
 			}
 		})
@@ -306,7 +306,7 @@ func TestComputeCapacityCharge(t *testing.T) {
 				t.Fatal("expected non-nil result")
 			}
 			want := resource.MustParse(tc.wantCharge)
-			if result.Cmp(want) != 0 {
+			if !result.Equal(want) {
 				t.Errorf("got %s, want %s", result.String(), tc.wantCharge)
 			}
 		})

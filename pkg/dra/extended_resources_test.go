@@ -861,7 +861,7 @@ func TestDRADetectionAndQuotaUseEffectiveRequests(t *testing.T) {
 				t.Fatal(errs)
 			}
 			qty := got["main"][gpu]
-			if qty.Cmp(resource.MustParse("2")) != 0 || !replaced["main"].Has(gpu) {
+			if !qty.Equal(resource.MustParse("2")) || !replaced["main"].Has(gpu) {
 				t.Errorf("effective DRA requests not charged: requests %v, replaced %v", got, replaced)
 			}
 			if diff := cmp.Diff(original, wl); diff != "" {

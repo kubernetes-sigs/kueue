@@ -26,7 +26,7 @@ import (
 	"github.com/onsi/gomega"
 	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
-	"k8s.io/apimachinery/pkg/api/meta"
+	apimeta "k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/manager"
@@ -200,7 +200,7 @@ var _ = ginkgo.Describe("Job partial preemption", ginkgo.Ordered, ginkgo.Continu
 				got, ok := workload.PreemptionRetainedCount(wl, podSet)
 				g.Expect(ok).Should(gomega.BeTrue())
 				g.Expect(got).Should(gomega.Equal(target))
-				cond := meta.FindStatusCondition(wl.Status.Conditions, kueue.WorkloadPartiallyPreempted)
+				cond := apimeta.FindStatusCondition(wl.Status.Conditions, kueue.WorkloadPartiallyPreempted)
 				g.Expect(cond).ShouldNot(gomega.BeNil())
 				g.Expect(cond.Status).Should(gomega.Equal(metav1.ConditionTrue))
 			}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
@@ -219,7 +219,7 @@ var _ = ginkgo.Describe("Job partial preemption", ginkgo.Ordered, ginkgo.Continu
 			gomega.Eventually(func(g gomega.Gomega) {
 				wl := &kueue.Workload{}
 				g.Expect(k8sClient.Get(ctx, victimWlKey, wl)).Should(gomega.Succeed())
-				cond := meta.FindStatusCondition(wl.Status.Conditions, kueue.WorkloadPartiallyPreempted)
+				cond := apimeta.FindStatusCondition(wl.Status.Conditions, kueue.WorkloadPartiallyPreempted)
 				g.Expect(cond).ShouldNot(gomega.BeNil())
 				g.Expect(cond.Status).Should(gomega.Equal(metav1.ConditionFalse))
 				g.Expect(cond.Reason).Should(gomega.Equal(kueue.WorkloadPartiallyPreemptedReasonQuotaReleased))

@@ -13,7 +13,7 @@ require (
 	github.com/kubeflow/spark-operator/v2 v2.6.0-rc.0.0.20261120223855-56849879fe37
 	github.com/kubeflow/trainer/v2 v2.4.0
 	github.com/kubeflow/training-operator v1.9.4
-	github.com/onsi/ginkgo/v2 v2.34.0
+	github.com/onsi/ginkgo/v2 v2.35.0
 	github.com/onsi/gomega v1.44.0
 	github.com/open-policy-agent/cert-controller v0.16.0
 	github.com/project-codeflare/appwrapper v1.2.3
@@ -48,7 +48,7 @@ require (
 	sigs.k8s.io/cluster-inventory-api v0.2.0
 	sigs.k8s.io/controller-runtime v0.25.3
 	sigs.k8s.io/jobset v0.13.1
-	sigs.k8s.io/lws v1.0.0
+	sigs.k8s.io/lws v1.1.0
 	sigs.k8s.io/scheduler-library v0.2.0-alpha4.0.20261113122804-bd17733b1342
 	sigs.k8s.io/structured-merge-diff/v6 v6.4.2
 	sigs.k8s.io/yaml v1.6.0

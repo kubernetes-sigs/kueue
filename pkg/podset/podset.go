@@ -284,7 +284,7 @@ func BadPodSetsInfoLenError(want, got int) error {
 }
 
 func BadPodSetsUpdateError(update string, err error) error {
-	return fmt.Errorf("%w: conflict for %v: %v", ErrInvalidPodSetUpdate, update, err)
+	return fmt.Errorf("%w: conflict for %v: %w", ErrInvalidPodSetUpdate, update, err)
 }
 
 func IsPermanent(e error) bool {

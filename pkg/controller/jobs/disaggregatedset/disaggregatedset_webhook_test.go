@@ -825,9 +825,8 @@ func TestValidateUpdate(t *testing.T) {
 		wantErr            error
 	}{
 		"unrelated update of a DisaggregatedSet that exceeds the limits after Topology Aware Scheduling is enabled": {
-			featureGates: map[featuregate.Feature]bool{features.TopologyAwareScheduling: true},
-			oldObj:       baseDS.Clone().Roles(largeTASRole).RoleStatus("prefill", 1).Obj(),
-			newObj:       baseDS.Clone().Label("example.com/team", "a").Roles(largeTASRole).RoleStatus("prefill", 1).Obj(),
+			oldObj: baseDS.Clone().Roles(largeTASRole).RoleStatus("prefill", 1).Obj(),
+			newObj: baseDS.Clone().Label("example.com/team", "a").Roles(largeTASRole).RoleStatus("prefill", 1).Obj(),
 		},
 		"growing a role template past the size limit": {
 			oldObj: baseDS.Clone().Roles(baseRole).RoleStatus("prefill", 1).Obj(),
@@ -840,9 +839,8 @@ func TestValidateUpdate(t *testing.T) {
 			}.ToAggregate(),
 		},
 		"adding the queue name to a DisaggregatedSet that exceeds the limits": {
-			featureGates: map[featuregate.Feature]bool{features.TopologyAwareScheduling: true},
-			oldObj:       unmanagedDS.Clone().Roles(largeTASRole).Obj(),
-			newObj:       unmanagedDS.Clone().Queue("queue").Roles(largeTASRole).Obj(),
+			oldObj: unmanagedDS.Clone().Roles(largeTASRole).Obj(),
+			newObj: unmanagedDS.Clone().Queue("queue").Roles(largeTASRole).Obj(),
 			wantErr: field.ErrorList{
 				field.Invalid(rolesPath, nil, ""),
 			}.ToAggregate(),

@@ -372,10 +372,7 @@ func TestScheduleForTASSchedulerLibrary(t *testing.T) {
 				utiltesting.MakeEventRecord("default", "foo", "QuotaReserved", corev1.EventTypeNormal).Obj(),
 				utiltesting.MakeEventRecord("default", "foo", "Admitted", corev1.EventTypeNormal).Obj(),
 			},
-			featureGates: map[featuregate.Feature]bool{
-				features.SchedulerLibraryIntegration: true,
-				features.TASLeaderPodSetFeasibility:  true,
-			},
+			featureGates: map[featuregate.Feature]bool{features.SchedulerLibraryIntegration: true},
 		},
 		"SchedulerLibraryIntegration enabled: admission check PodSetUpdates nodeSelector reaches the simulated pod": {
 			nodes: []corev1.Node{
@@ -787,11 +784,7 @@ func TestScheduleForTASPreemptionSchedulerLibrary(t *testing.T) {
 			// Kept apart from that case rather than folded into it: this case turns
 			// SchedulerLibraryIntegration on, and that case is the only cover for the
 			// recompute with SchedulerLibraryIntegration off.
-			featureGates: map[featuregate.Feature]bool{
-				features.RecomputeAssignmentUponPreemptionTargetsOverlap: true,
-				features.TASRecomputeAssignmentWithinSchedulingCycle:     true,
-				features.SchedulerLibraryIntegration:                     true,
-			},
+			featureGates:    map[featuregate.Feature]bool{features.SchedulerLibraryIntegration: true},
 			nodes:           defaultTwoNodes,
 			topologies:      []kueue.Topology{defaultSingleLevelTopology},
 			resourceFlavors: []kueue.ResourceFlavor{defaultTASFlavor},

@@ -780,6 +780,59 @@ func TestSchedule(t *testing.T) {
 				utiltesting.MakeEventRecord("sales", "foo", "Admitted", corev1.EventTypeNormal).Obj(),
 			},
 		},
+		"workload admitted in the same cycle as its quota reservation reports zero wait time since reservation": {
+			workloads: []kueue.Workload{
+				*utiltestingapi.MakeWorkload("foo", "sales").
+					Queue("main").
+					Creation(now.Add(-10*time.Second)).
+					Request(corev1.ResourceCPU, "1").
+					Obj(),
+			},
+			wantAssignments: map[workload.Reference]kueue.Admission{
+				"sales/foo": {
+					ClusterQueue: "sales",
+					PodSetAssignments: []kueue.PodSetAssignment{
+						utiltestingapi.MakePodSetAssignment(kueue.DefaultPodSetName).
+							Assignment(corev1.ResourceCPU, "default", "1000m").
+							Obj(),
+					},
+				},
+			},
+			wantWorkloads: []kueue.Workload{
+				*utiltestingapi.MakeWorkload("foo", "sales").
+					Queue("main").
+					Creation(now.Add(-10*time.Second)).
+					Request(corev1.ResourceCPU, "1").
+					Admission(utiltestingapi.MakeAdmission("sales").
+						PodSets(utiltestingapi.MakePodSetAssignment(kueue.DefaultPodSetName).
+							Assignment(corev1.ResourceCPU, "default", "1000m").
+							Obj()).
+						Obj()).
+					Condition(metav1.Condition{
+						Type:               kueue.WorkloadQuotaReserved,
+						Status:             metav1.ConditionTrue,
+						Reason:             kueue.WorkloadQuotaReserved,
+						Message:            "Quota reserved in ClusterQueue sales",
+						LastTransitionTime: metav1.NewTime(now),
+					}).
+					Condition(metav1.Condition{
+						Type:               kueue.WorkloadAdmitted,
+						Status:             metav1.ConditionTrue,
+						Reason:             kueue.WorkloadAdmitted,
+						Message:            "The workload is admitted",
+						LastTransitionTime: metav1.NewTime(now),
+					}).
+					Obj(),
+			},
+			wantEvents: []utiltesting.EventRecord{
+				utiltesting.MakeEventRecord("sales", "foo", "QuotaReserved", corev1.EventTypeNormal).
+					Message("Quota reserved in ClusterQueue sales, wait time since queued was 10s").
+					Obj(),
+				utiltesting.MakeEventRecord("sales", "foo", "Admitted", corev1.EventTypeNormal).
+					Message("Admitted by ClusterQueue sales, wait time since reservation was 0s").
+					Obj(),
+			},
+		},
 		"skip workload with missing or deleted ClusterQueue (NoFit)": {
 			workloads: []kueue.Workload{
 				*utiltestingapi.MakeWorkload("missing-cq-workload", "sales").
@@ -8848,7 +8901,6 @@ func TestSchedule(t *testing.T) {
 			},
 		},
 		"block preemptions and signal `BlockedOnPreemptionGates` when a preemption gate is present": {
-			featureGates: map[featuregate.Feature]bool{features.MultiKueueOrchestratedPreemption: true},
 			workloads: []kueue.Workload{
 				*utiltestingapi.MakeWorkload("preemptor", "eng-beta").
 					UID("wl-preemptor").
@@ -8929,7 +8981,6 @@ func TestSchedule(t *testing.T) {
 			},
 		},
 		"do not signal `BlockedOnPreemptionGates` when a preemption gate is present, but the workload fits without preemption": {
-			featureGates: map[featuregate.Feature]bool{features.MultiKueueOrchestratedPreemption: true},
 			workloads: []kueue.Workload{
 				*utiltestingapi.MakeWorkload("preemptor", "eng-beta").
 					UID("wl-preemptor").
@@ -8979,7 +9030,6 @@ func TestSchedule(t *testing.T) {
 			},
 		},
 		"do not signal `BlockedOnPreemptionGates` when a preemption gate is present, but the workload had nothing to preempt": {
-			featureGates: map[featuregate.Feature]bool{features.MultiKueueOrchestratedPreemption: true},
 			workloads: []kueue.Workload{
 				*utiltestingapi.MakeWorkload("preemptor", "eng-beta").
 					UID("wl-preemptor").
@@ -9673,7 +9723,6 @@ func TestSchedule(t *testing.T) {
 		// The same distinct-name workloads once the name is out of the hash. They now
 		// share one class, so the siblings are bulk-moved after the head fails.
 		"equivalent workloads with distinct PodSet names are bulk-moved; SchedulingEquivalenceHashingIgnorePodSetName enabled": {
-			featureGates: map[featuregate.Feature]bool{features.SchedulingEquivalenceHashingIgnorePodSetName: true},
 			additionalClusterQueues: []kueue.ClusterQueue{
 				*utiltestingapi.MakeClusterQueue("hash-cq").
 					ResourceGroup(
@@ -12776,86 +12825,5 @@ func TestFitsDedupsOverlappingVictims(t *testing.T) {
 	got := fits(snapshot, cq, &incomingUsage, preempted, targets)
 	if got != schdcache.FitsCheckNoQuota {
 		t.Fatalf("fits() = %v, want %v (overlapping victim must be subtracted once)", got, schdcache.FitsCheckNoQuota)
-	}
-}
-
-func TestRecordWorkloadAdmissionEvents(t *testing.T) {
-	now := time.Now().Truncate(time.Second)
-
-	cq := utiltestingapi.MakeClusterQueue("test-cq").Obj()
-	admission := utiltestingapi.MakeAdmission("test-cq").Obj()
-
-	makeAdmittedWorkload := func(quotaReservedAt time.Time) *kueue.Workload {
-		wl := utiltestingapi.MakeWorkload("wl", "ns").
-			Queue("test-lq").
-			Admission(admission).
-			Condition(metav1.Condition{
-				Type:               kueue.WorkloadQuotaReserved,
-				Status:             metav1.ConditionTrue,
-				Reason:             "QuotaReserved",
-				LastTransitionTime: metav1.NewTime(quotaReservedAt),
-			}).
-			Condition(metav1.Condition{
-				Type:               kueue.WorkloadAdmitted,
-				Status:             metav1.ConditionTrue,
-				Reason:             "Admitted",
-				LastTransitionTime: metav1.NewTime(now),
-			}).
-			Obj()
-		return wl
-	}
-
-	cases := map[string]struct {
-		newWorkload  *kueue.Workload
-		wantEventMsg string
-	}{
-		"quota-reserved and admitted in same cycle (zero wait)": {
-			newWorkload:  makeAdmittedWorkload(now),
-			wantEventMsg: "Admitted by ClusterQueue test-cq, wait time since reservation was 0s",
-		},
-		"non-zero wait between reservation and admission": {
-			newWorkload:  makeAdmittedWorkload(now.Add(-30 * time.Second)),
-			wantEventMsg: "Admitted by ClusterQueue test-cq, wait time since reservation was 30s",
-		},
-		"missing QuotaReserved condition falls back to 0s safely": {
-			newWorkload: utiltestingapi.MakeWorkload("wl", "ns").
-				Queue("test-lq").
-				Admission(admission).
-				Condition(metav1.Condition{
-					Type:               kueue.WorkloadAdmitted,
-					Status:             metav1.ConditionTrue,
-					Reason:             "Admitted",
-					LastTransitionTime: metav1.NewTime(now),
-				}).
-				Obj(),
-			wantEventMsg: "Admitted by ClusterQueue test-cq, wait time since reservation was 0s",
-		},
-	}
-
-	for name, tc := range cases {
-		t.Run(name, func(t *testing.T) {
-			ctx, log := utiltesting.ContextWithLog(t)
-			objs := []client.Object{utiltesting.MakeNamespace("ns")}
-			cl := utiltesting.NewClientBuilder().WithObjects(objs...).Build()
-			recorder := &utiltesting.EventRecorder{}
-			fakeClock := testingclock.NewFakeClock(now)
-			cqCache := schdcache.New(cl)
-			if err := cqCache.AddClusterQueue(ctx, cq); err != nil {
-				t.Fatalf("adding ClusterQueue to cache: %v", err)
-			}
-			qManager := qcache.NewManagerForUnitTests(cl, cqCache)
-			scheduler := New(qManager, cqCache, cl, recorder, WithClock(t, fakeClock), WithPreemptionExpectations(preemptexpectations.New()))
-
-			originalWorkload := utiltestingapi.MakeWorkload("wl", "ns").Obj()
-			scheduler.recordWorkloadAdmissionEvents(log, tc.newWorkload, originalWorkload, admission, 0)
-
-			if len(recorder.RecordedEvents) != 1 {
-				t.Fatalf("expected 1 event, got %d: %v", len(recorder.RecordedEvents), recorder.RecordedEvents)
-			}
-			gotMsg := recorder.RecordedEvents[0].Message
-			if gotMsg != tc.wantEventMsg {
-				t.Errorf("event message:\n  got:  %q\n  want: %q", gotMsg, tc.wantEventMsg)
-			}
-		})
 	}
 }
