@@ -2847,7 +2847,6 @@ func (s *nodeDerefSchedulerSimulator) FindFeasibleNodes(
 // reach the simulator. The WAS simulator reads the node without a nil check.
 func TestLeaderPodSetFeasibilitySkipsSimulatorWithoutNodes(t *testing.T) {
 	features.SetFeatureGateDuringTest(t, features.TASNodeFeasibilityForAllLevels, false)
-	features.SetFeatureGateDuringTest(t, features.TASLeaderPodSetFeasibility, true)
 	const rackLabel = "cloud.provider.com/topology-rack"
 	unconstrained := true
 	ctx, log := utiltesting.ContextWithLog(t)
@@ -3367,7 +3366,6 @@ func TestValidateSpreadingLevels(t *testing.T) {
 // PodSet name, so an entry serving the leader the workers' leaves shows up here as the
 // leader on a node its own nodeSelector forbids.
 func TestMatchingLeavesCacheIsInvisible(t *testing.T) {
-	features.SetFeatureGateDuringTest(t, features.TASLeaderPodSetFeasibility, true)
 	features.SetFeatureGateDuringTest(t, features.TASRespectNodeAffinityPreferred, true)
 	const (
 		blockLabel = "cloud.provider.com/topology-block"

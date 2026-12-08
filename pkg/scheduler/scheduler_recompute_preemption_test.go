@@ -841,9 +841,8 @@ func TestScheduleRecomputePreemptionTargets(t *testing.T) {
 
 		"flavor stickiness with RecomputePreemptionTargetsUponOverlap and TAS disabled": {
 			featureGates: map[featuregate.Feature]bool{
-				features.RecomputeAssignmentUponPreemptionTargetsOverlap: true,
-				features.TopologyAwareScheduling:                         false,
-				features.TASRecomputeAssignmentWithinSchedulingCycle:     false,
+				features.TopologyAwareScheduling:                     false,
+				features.TASRecomputeAssignmentWithinSchedulingCycle: false,
 			},
 			// Admitted state:
 			// - wl-admitted-default (cq-1): uses 10 CPU on default flavor (borrowing 5)
@@ -1040,10 +1039,7 @@ func TestScheduleRecomputePreemptionTargets(t *testing.T) {
 		},
 
 		"flavor stickiness with RecomputePreemptionTargetsUponOverlap and TAS recomputation disabled": {
-			featureGates: map[featuregate.Feature]bool{
-				features.RecomputeAssignmentUponPreemptionTargetsOverlap: true,
-				features.TASRecomputeAssignmentWithinSchedulingCycle:     false,
-			},
+			featureGates:      map[featuregate.Feature]bool{features.TASRecomputeAssignmentWithinSchedulingCycle: false},
 			enableFairSharing: true,
 			cohorts: []kueue.Cohort{
 				*utiltestingapi.MakeCohort("root").Obj(),
@@ -1410,9 +1406,7 @@ func TestScheduleRecomputePreemptionTargets(t *testing.T) {
 		},
 		"sibling TAS flavor usage is updated for overlapping preemption targets": {
 			featureGates: map[featuregate.Feature]bool{
-				features.TASHandleOverlappingFlavors:                     true,
-				features.TASRecomputeAssignmentWithinSchedulingCycle:     true,
-				features.RecomputeAssignmentUponPreemptionTargetsOverlap: true,
+				features.TASHandleOverlappingFlavors: true,
 			},
 			cohorts: []kueue.Cohort{
 				*utiltestingapi.MakeCohort("tas-cohort").Obj(),
@@ -1803,9 +1797,6 @@ func TestScheduleRecomputePreemptionTargets(t *testing.T) {
 		},
 		// After the preemptions x takes 3 and grow 5, leaving room for l.
 		"workload slice replacement deferred by overlapping targets: a later entry does not see the replaced slice twice": {
-			featureGates: map[featuregate.Feature]bool{
-				features.RecomputeAssignmentUponPreemptionTargetsOverlap: true,
-			},
 			additionalClusterQueues: sliceClusterQueues,
 			additionalLocalQueues:   sliceLocalQueues,
 			workloads: []kueue.Workload{
@@ -2013,9 +2004,6 @@ func TestScheduleRecomputePreemptionTargets(t *testing.T) {
 		},
 		// After the preemptions x takes 4 and grow 5, leaving 1 for l.
 		"workload slice replacement deferred by overlapping targets: a later entry sees the replacement's full quota": {
-			featureGates: map[featuregate.Feature]bool{
-				features.RecomputeAssignmentUponPreemptionTargetsOverlap: true,
-			},
 			additionalClusterQueues: sliceClusterQueues,
 			additionalLocalQueues:   sliceLocalQueues,
 			workloads: []kueue.Workload{

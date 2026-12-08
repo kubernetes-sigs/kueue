@@ -50,7 +50,6 @@ func TestScheduleTASSpreadingAcrossJobUIDs(t *testing.T) {
 	for name, hashing := range map[string]bool{"hashing enabled": true, "hashing disabled": false} {
 		t.Run(name, func(t *testing.T) {
 			features.SetFeatureGatesDuringTest(t, map[featuregate.Feature]bool{
-				features.TopologyAwareScheduling:                      true,
 				features.TASTopologySpreading:                         true,
 				features.SchedulingEquivalenceHashing:                 hashing,
 				features.SchedulingEquivalenceHashingIgnorePodSetName: hashing,

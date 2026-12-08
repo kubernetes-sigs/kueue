@@ -8042,10 +8042,6 @@ func TestScheduleForTASPreemption(t *testing.T) {
 			},
 		},
 		"preempting workload recomputes both overlapping preemption targets and TAS topology assignment; both features enabled": {
-			featureGates: map[featuregate.Feature]bool{
-				features.RecomputeAssignmentUponPreemptionTargetsOverlap: true,
-				features.TASRecomputeAssignmentWithinSchedulingCycle:     true,
-			},
 			nodes:           defaultTwoNodes,
 			topologies:      []kueue.Topology{defaultSingleLevelTopology},
 			resourceFlavors: []kueue.ResourceFlavor{defaultTASFlavor},
@@ -8809,9 +8805,6 @@ func TestScheduleForTASCohorts(t *testing.T) {
 		"reclaim within cohort; capacity reserved by preempting workload does not allow to schedule last workload; TASRecomputeAssignmentWithinSchedulingCycle enabled": {
 			// With recomputation enabled, c1 recomputes its topology assignment and triggers
 			// preemption for quota, instead of failing immediately due to its nominated node being taken.
-			featureGates: map[featuregate.Feature]bool{
-				features.TASRecomputeAssignmentWithinSchedulingCycle: true,
-			},
 			nodes:           defaultTwoNodes,
 			topologies:      []kueue.Topology{defaultSingleLevelTopology},
 			resourceFlavors: []kueue.ResourceFlavor{defaultTASFlavor},
@@ -9092,9 +9085,6 @@ func TestScheduleForTASCohorts(t *testing.T) {
 		"two flavors in cohort; re-evaluation is sticky and does not switch to second flavor; TASRecomputeAssignmentWithinSchedulingCycle enabled": {
 			// With recomputation enabled, flavor stickiness is enforced: b1 is forced to stick to
 			// tas-flavor-1 and fails topology, instead of incorrectly switching to tas-flavor-2.
-			featureGates: map[featuregate.Feature]bool{
-				features.TASRecomputeAssignmentWithinSchedulingCycle: true,
-			},
 			nodes: []corev1.Node{
 				*testingnode.MakeNode("node-1").
 					Label("tas-node", "true").
@@ -9252,9 +9242,6 @@ func TestScheduleForTASCohorts(t *testing.T) {
 		"two workloads in cohort nominated to the same node; enough capacity to admit both; TASRecomputeAssignmentWithinSchedulingCycle enabled": {
 			// Both workloads nominate the same node. With recomputation enabled, the second workload (b1)
 			// recomputes and successfully lands on node-2, allowing both to be admitted.
-			featureGates: map[featuregate.Feature]bool{
-				features.TASRecomputeAssignmentWithinSchedulingCycle: true,
-			},
 			nodes: []corev1.Node{
 				*testingnode.MakeNode("node-1").
 					Label("tas-node", "true").
@@ -9412,9 +9399,6 @@ func TestScheduleForTASCohorts(t *testing.T) {
 		"two workloads considered; both overlapping in the initial flavor assignment; TASRecomputeAssignmentWithinSchedulingCycle enabled": {
 			// Workloads overlap in initial flavor assignment. With recomputation enabled, they can
 			// resolve topology conflicts by re-evaluating node assignments, allowing both to admit.
-			featureGates: map[featuregate.Feature]bool{
-				features.TASRecomputeAssignmentWithinSchedulingCycle: true,
-			},
 			nodes:           defaultTwoNodes,
 			topologies:      []kueue.Topology{defaultSingleLevelTopology},
 			resourceFlavors: []kueue.ResourceFlavor{defaultTASFlavor},
@@ -9534,9 +9518,6 @@ func TestScheduleForTASCohorts(t *testing.T) {
 		"two small workloads considered; there is only space for one of them on the initial node; TASRecomputeAssignmentWithinSchedulingCycle enabled": {
 			// Only space for one workload on the initial node. With recomputation enabled, the second
 			// workload (b1) recomputes and lands on the other node (y1), admitting both.
-			featureGates: map[featuregate.Feature]bool{
-				features.TASRecomputeAssignmentWithinSchedulingCycle: true,
-			},
 			nodes:           defaultTwoNodes,
 			topologies:      []kueue.Topology{defaultSingleLevelTopology},
 			resourceFlavors: []kueue.ResourceFlavor{defaultTASFlavor},
@@ -9658,9 +9639,6 @@ func TestScheduleForTASCohorts(t *testing.T) {
 		"two workloads nominated onto a node with one Pod slot; the second lands on the other node; TASRecomputeAssignmentWithinSchedulingCycle enabled": {
 			// x1 has CPU for both workloads but a single Pod slot, and both are
 			// nominated onto it. Once a1 takes the slot, b1 is recomputed onto y1.
-			featureGates: map[featuregate.Feature]bool{
-				features.TASRecomputeAssignmentWithinSchedulingCycle: true,
-			},
 			nodes: []corev1.Node{
 				*testingnode.MakeNode("x1").
 					Label("tas-node", "true").
@@ -9793,9 +9771,6 @@ func TestScheduleForTASCohorts(t *testing.T) {
 			// a1 and both PodSets of b1 are nominated onto x1, which fits either
 			// workload but not both, so b1 is recomputed and its second PodSet
 			// goes to y1.
-			featureGates: map[featuregate.Feature]bool{
-				features.TASRecomputeAssignmentWithinSchedulingCycle: true,
-			},
 			nodes: []corev1.Node{
 				*testingnode.MakeNode("x1").
 					Label("tas-node", "true").
@@ -9953,9 +9928,6 @@ func TestScheduleForTASCohorts(t *testing.T) {
 		"preempting workload with targets reserves capacity so that lower priority workload cannot use it; TASRecomputeAssignmentWithinSchedulingCycle enabled": {
 			// With recomputation enabled, the preempting workload recomputes its assignment to ensure
 			// it correctly reserves capacity, preventing lower priority workloads from using it.
-			featureGates: map[featuregate.Feature]bool{
-				features.TASRecomputeAssignmentWithinSchedulingCycle: true,
-			},
 			nodes:           []corev1.Node{defaultNodeY1},
 			topologies:      []kueue.Topology{defaultSingleLevelTopology},
 			resourceFlavors: []kueue.ResourceFlavor{defaultTASFlavor},
@@ -10124,9 +10096,6 @@ func TestScheduleForTASCohorts(t *testing.T) {
 		"preempting workload without targets reserves capacity so that lower priority workload cannot use it; TASRecomputeAssignmentWithinSchedulingCycle enabled": {
 			// Similar to the 'with targets' case, but without explicit preemption targets. Recomputation
 			// ensures correct capacity reservation.
-			featureGates: map[featuregate.Feature]bool{
-				features.TASRecomputeAssignmentWithinSchedulingCycle: true,
-			},
 			nodes:           []corev1.Node{defaultNodeY1},
 			topologies:      []kueue.Topology{defaultSingleLevelTopology},
 			resourceFlavors: []kueue.ResourceFlavor{defaultTASFlavor},
@@ -10273,9 +10242,6 @@ func TestScheduleForTASCohorts(t *testing.T) {
 			// b1's nominated node (node-2) is taken by a1. With recomputation enabled, b1 recomputes
 			// its assignment to node-3, allowing it to proceed and trigger preemption of b-low-admitted
 			// on node-1 for quota.
-			featureGates: map[featuregate.Feature]bool{
-				features.TASRecomputeAssignmentWithinSchedulingCycle: true,
-			},
 			nodes: []corev1.Node{
 				*testingnode.MakeNode("node-1").
 					Label("tas-node", "true").

@@ -580,7 +580,6 @@ func TestGetPodGroupName(t *testing.T) {
 			want: "group-1",
 		},
 		"pod with group name annotation and WorkloadIdentifierAnnotations enabled": {
-			featureGates: map[featuregate.Feature]bool{features.WorkloadIdentifierAnnotations: true},
 			pod: testingpod.MakePod("pod", "ns").
 				Annotation(podconstants.GroupNameAnnotation, "group-2").
 				Obj(),
@@ -594,7 +593,6 @@ func TestGetPodGroupName(t *testing.T) {
 			want: "",
 		},
 		"pod with both label and annotation and WorkloadIdentifierAnnotations enabled prefers annotation": {
-			featureGates: map[featuregate.Feature]bool{features.WorkloadIdentifierAnnotations: true},
 			pod: testingpod.MakePod("pod", "ns").
 				GroupNameLabel("group-from-label").
 				Annotation(podconstants.GroupNameAnnotation, "group-from-annotation").
@@ -602,7 +600,6 @@ func TestGetPodGroupName(t *testing.T) {
 			want: "group-from-annotation",
 		},
 		"pod with both label and empty annotation and WorkloadIdentifierAnnotations enabled falls back to label": {
-			featureGates: map[featuregate.Feature]bool{features.WorkloadIdentifierAnnotations: true},
 			pod: testingpod.MakePod("pod", "ns").
 				GroupNameLabel("group-from-label").
 				Annotation(podconstants.GroupNameAnnotation, "").
