@@ -25,7 +25,6 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	apimeta "k8s.io/apimachinery/pkg/api/meta"
 	"k8s.io/apimachinery/pkg/types"
-	"k8s.io/apimachinery/pkg/util/sets"
 	"k8s.io/klog/v2"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
@@ -363,12 +362,12 @@ func (n *nonTasUsageCache) removeTASPodUsage(key client.ObjectKey, log logr.Logg
 // unreservedTASUsage builds the residual physical usage from the Pod event
 // cache. It never lists Pods on the scheduling path. Reservation changes are
 // reflected in the next snapshot even when no Pod event follows them.
-func (n *nonTasUsageCache) unreservedTASUsage(reserved map[workload.Reference]*workload.Info) map[string]resources.Requests {
-	usage, _ := n.unreservedTASUsageAndPods(reserved)
+func (n *nonTasUsageCache) unreservedTASUsage(reservations tasReservations) map[string]resources.Requests {
+	usage, _ := n.unreservedTASUsageAndPods(reservations)
 	return usage
 }
 
-func (n *nonTasUsageCache) unreservedTASUsageAndPods(reserved map[workload.Reference]*workload.Info) (map[string]resources.Requests, []tasPodUsageValue) {
+func (n *nonTasUsageCache) unreservedTASUsageAndPods(reservations tasReservations) (map[string]resources.Requests, []tasPodUsageValue) {
 	if !features.Enabled(features.TASResidualPodAccounting) {
 		return nil, nil
 	}
@@ -376,18 +375,14 @@ func (n *nonTasUsageCache) unreservedTASUsageAndPods(reserved map[workload.Refer
 	defer n.lock.RUnlock()
 	result := make(map[string]resources.Requests)
 	var residualPods []tasPodUsageValue
-	releasingOwners := make(map[workload.Reference][]tasReservation, len(n.releasingTASWorkloads))
+	releasing := make(tasReservations, len(n.releasingTASWorkloads))
 	releasingPods := make(map[client.ObjectKey]types.UID)
 	for key, entry := range n.releasingTASWorkloads {
 		if entry.deleted {
 			maps.Copy(releasingPods, entry.pods)
 			continue
 		}
-		reservation := tasReservation{owners: entry.owners}
-		releasingOwners[key.ref] = append(releasingOwners[key.ref], reservation)
-		for _, alias := range entry.aliases {
-			releasingOwners[alias] = append(releasingOwners[alias], reservation)
-		}
+		releasing.list(tasReservation{ref: key.ref, aliases: entry.aliases, owners: entry.owners})
 	}
 	addPod := func(pod tasPodUsageValue) {
 		usage := resources.NewRequests()
@@ -395,36 +390,18 @@ func (n *nonTasUsageCache) unreservedTASUsageAndPods(reserved map[workload.Refer
 		usage.Add(resources.OnePodRequest)
 		addResidualTASUsage(result, pod.node, usage)
 		uid, known := releasingPods[pod.podKey]
-		pod.releasing = (known && uid == pod.podUID) || reservationCoversPod(releasingOwners, pod)
+		pod.releasing = (known && uid == pod.podUID) || releasing.covers(pod)
 		residualPods = append(residualPods, pod)
-	}
-	// A reservation can be named after a replacement slice or a concurrent
-	// admission variant, while its Pods still carry the original Workload name.
-	// Build aliases once per snapshot; never resolve them through the API on the
-	// scheduling path.
-	activeReservations := make(map[workload.Reference][]tasReservation, len(reserved))
-	for ref, info := range reserved {
-		if info == nil || info.Obj == nil {
-			continue
-		}
-		reservation := tasReservation{
-			owners:            newTASReservationOwnerIndex(info.Obj),
-			hostnamesByPodSet: reservationHostnames(info.TotalRequests),
-		}
-		activeReservations[ref] = append(activeReservations[ref], reservation)
-		for _, alias := range workload.Aliases(info.Obj) {
-			activeReservations[alias] = append(activeReservations[alias], reservation)
-		}
 	}
 	for ref, nodeUsages := range n.tasNodeUsage {
 		// Count physical usage if the active reservation belongs to another owner
 		// or if its hostname assignment no longer includes the Pod's node.
 		// A Pod may have an old Workload annotation but a slice-chain name
 		// pointing at the admitted replacement.
-		hasReservation := ref != "" && len(activeReservations[ref]) != 0
+		hasReservation := ref != "" && len(reservations[ref]) != 0
 		if !hasReservation {
 			for pod := range n.tasPodsForWorkload(ref) {
-				if len(activeReservations[pod.sliceWorkload]) != 0 {
+				if len(reservations[pod.sliceWorkload]) != 0 {
 					hasReservation = true
 					break
 				}
@@ -432,7 +409,7 @@ func (n *nonTasUsageCache) unreservedTASUsageAndPods(reserved map[workload.Refer
 		}
 		if hasReservation {
 			for pod := range n.tasPodsForWorkload(ref) {
-				if !reservationCoversPod(activeReservations, pod) {
+				if !reservations.covers(pod) {
 					addPod(pod)
 				}
 			}
@@ -443,22 +420,11 @@ func (n *nonTasUsageCache) unreservedTASUsageAndPods(reserved map[workload.Refer
 		}
 		for pod := range n.tasPodsForWorkload(ref) {
 			uid, known := releasingPods[pod.podKey]
-			pod.releasing = (known && uid == pod.podUID) || reservationCoversPod(releasingOwners, pod)
+			pod.releasing = (known && uid == pod.podUID) || releasing.covers(pod)
 			residualPods = append(residualPods, pod)
 		}
 	}
 	return result, residualPods
-}
-
-func reservationCoversPod(reservations map[workload.Reference][]tasReservation, pod tasPodUsageValue) bool {
-	for _, ref := range pod.workloadRefs {
-		for _, reservation := range reservations[ref] {
-			if reservation.covers(pod) {
-				return true
-			}
-		}
-	}
-	return false
 }
 
 type tasOwnerType struct {
@@ -478,66 +444,9 @@ type tasReservationOwnerIndex struct {
 	identities  map[tasOwnerIdentity]struct{}
 }
 
-// tasReservation identifies a reservation's Pods and the hostnames accounting
-// for their usage. Hostnames are omitted from releasing reservations.
-type tasReservation struct {
-	owners tasReservationOwnerIndex
-	// A nil set means the PodSet has no hostname-level assignment.
-	hostnamesByPodSet map[kueue.PodSetReference]sets.Set[string]
-}
-
-func (r tasReservation) covers(pod tasPodUsageValue) bool {
-	return r.owners.covers(pod) && !r.assignedElsewhere(pod)
-}
-
-// assignedElsewhere reports whether the assignment excludes the hostname
-// recorded by TAS in the Pod's node selector.
-func (r tasReservation) assignedElsewhere(pod tasPodUsageValue) bool {
-	hostname := pod.nodeSelectorHostname
-	if hostname == "" || len(r.hostnamesByPodSet) == 0 {
-		return false
-	}
-	if hostnames, found := r.hostnamesByPodSet[pod.podSet]; found {
-		return hostnames != nil && !hostnames.Has(hostname)
-	}
-	// Older Pods or slice aliases may not identify the PodSet. Only exclude
-	// the hostname if every candidate PodSet has an assignment elsewhere.
-	for _, hostnames := range r.hostnamesByPodSet {
-		if hostnames == nil || hostnames.Has(hostname) {
-			return false
-		}
-	}
-	return true
-}
-
-func reservationHostnames(podSets []workload.PodSetResources) map[kueue.PodSetReference]sets.Set[string] {
-	if len(podSets) == 0 {
-		return nil
-	}
-	byPodSet := make(map[kueue.PodSetReference]sets.Set[string], len(podSets))
-	for _, podSet := range podSets {
-		byPodSet[podSet.Name] = assignedHostnames(podSet.TopologyRequest)
-	}
-	return byPodSet
-}
-
-// assignedHostnames returns the hostnames assigned at least one Pod. A nil
-// result means the request does not identify individual hostnames.
-func assignedHostnames(req *workload.TopologyRequest) sets.Set[string] {
-	if req == nil || len(req.Levels) == 0 || !utiltas.IsLowestLevelHostname(req.Levels) {
-		return nil
-	}
-	hostnames := make(sets.Set[string], len(req.DomainRequests))
-	for _, domain := range req.DomainRequests {
-		if domain.Count > 0 && len(domain.Values) > 0 {
-			hostnames.Insert(domain.Values[len(domain.Values)-1])
-		}
-	}
-	return hostnames
-}
-
 // Build the index once per reservation, not per Pod. OwnerReferences can change
-// between snapshots, so it must not be retained in the Pod usage cache.
+// with an update of the Workload, so build it again then, and do not retain it
+// per Pod.
 func newTASReservationOwnerIndex(wl *kueue.Workload) tasReservationOwnerIndex {
 	if wl == nil {
 		return tasReservationOwnerIndex{}
