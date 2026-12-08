@@ -427,7 +427,7 @@ func (f *fakeSimulatorFactory) NewSimulator(_ context.Context, _ []*corev1.Node,
 	return nil, nil
 }
 
-func TestPodUsageReconcilerReconcile(t *testing.T) {
+func TestPodUsageReconciler_Reconcile(t *testing.T) {
 	podKey := types.NamespacedName{Namespace: "ns", Name: "pod"}
 	tasPodKey := types.NamespacedName{Namespace: "ns", Name: "tas-pod"}
 	errClientGet := errors.New("boom")
