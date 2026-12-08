@@ -141,3 +141,8 @@ filters:
       - infra-approvers
     reviewers:
       - infra-reviewers
+
+  # Any directory depth: visibility*_test.go
+  "/visibility(_.*)?_test\\.go$":
+    approvers:
+      - visibility-approvers
