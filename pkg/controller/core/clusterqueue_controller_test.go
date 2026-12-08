@@ -1156,85 +1156,89 @@ func TestClusterQueueUpdateAnnotationRequeue(t *testing.T) {
 	testCases := map[string]struct {
 		deepIntegration         bool
 		configurablePreemptions bool
-		oldConfig               string
-		newConfig               string
-		oldValue                string
-		newValue                string
+		oldPreemptionConfig     string
+		newPreemptionConfig     string
+		oldAssignmentPlanner    string
+		newAssignmentPlanner    string
 		wantRequeued            bool
 	}{
 		"deepIntegration enabled: reschedule when adding annotation value": {
-			deepIntegration: true,
-			oldValue:        "",
-			newValue:        string(kueue.KubeSchedulerShallowIntegration),
-			wantRequeued:    true,
+			deepIntegration:      true,
+			oldAssignmentPlanner: "",
+			newAssignmentPlanner: string(kueue.KubeSchedulerShallowIntegration),
+			wantRequeued:         true,
 		},
 		"deepIntegration enabled: reschedule when removing annotation value": {
-			deepIntegration: true,
-			oldValue:        string(kueue.KubeSchedulerShallowIntegration),
-			newValue:        "",
-			wantRequeued:    true,
+			deepIntegration:      true,
+			oldAssignmentPlanner: string(kueue.KubeSchedulerShallowIntegration),
+			newAssignmentPlanner: "",
+			wantRequeued:         true,
 		},
 		"deepIntegration enabled: reschedule when changing annotation value": {
-			deepIntegration: true,
-			oldValue:        string(kueue.KubeSchedulerShallowIntegration),
-			newValue:        string(kueue.KubeSchedulerDeepIntegration),
-			wantRequeued:    true,
+			deepIntegration:      true,
+			oldAssignmentPlanner: string(kueue.KubeSchedulerShallowIntegration),
+			newAssignmentPlanner: string(kueue.KubeSchedulerDeepIntegration),
+			wantRequeued:         true,
 		},
 		"deepIntegration enabled: don't reschedule when annotation value stays the same": {
-			deepIntegration: true,
-			oldValue:        string(kueue.KubeSchedulerShallowIntegration),
-			newValue:        string(kueue.KubeSchedulerShallowIntegration),
-			wantRequeued:    false,
+			deepIntegration:      true,
+			oldAssignmentPlanner: string(kueue.KubeSchedulerShallowIntegration),
+			newAssignmentPlanner: string(kueue.KubeSchedulerShallowIntegration),
+			wantRequeued:         false,
 		},
 		"deepIntegration disabled: don't reschedule when adding annotation value": {
-			deepIntegration: false,
-			oldValue:        "",
-			newValue:        string(kueue.KubeSchedulerShallowIntegration),
-			wantRequeued:    false,
+			deepIntegration:      false,
+			oldAssignmentPlanner: "",
+			newAssignmentPlanner: string(kueue.KubeSchedulerShallowIntegration),
+			wantRequeued:         false,
 		},
 		"deepIntegration disabled: don't reschedule when removing annotation value": {
-			deepIntegration: false,
-			oldValue:        string(kueue.KubeSchedulerShallowIntegration),
-			newValue:        "",
-			wantRequeued:    false,
+			deepIntegration:      false,
+			oldAssignmentPlanner: string(kueue.KubeSchedulerShallowIntegration),
+			newAssignmentPlanner: "",
+			wantRequeued:         false,
 		},
 		"deepIntegration disabled: don't reschedule when changing annotation value": {
-			deepIntegration: false,
-			oldValue:        string(kueue.KubeSchedulerShallowIntegration),
-			newValue:        string(kueue.KubeSchedulerDeepIntegration),
-			wantRequeued:    false,
+			deepIntegration:      false,
+			oldAssignmentPlanner: string(kueue.KubeSchedulerShallowIntegration),
+			newAssignmentPlanner: string(kueue.KubeSchedulerDeepIntegration),
+			wantRequeued:         false,
 		},
 		"deepIntegration disabled: don't reschedule when annotation value stays the same": {
-			deepIntegration: false,
-			oldValue:        string(kueue.KubeSchedulerShallowIntegration),
-			newValue:        string(kueue.KubeSchedulerShallowIntegration),
-			wantRequeued:    false,
+			deepIntegration:      false,
+			oldAssignmentPlanner: string(kueue.KubeSchedulerShallowIntegration),
+			newAssignmentPlanner: string(kueue.KubeSchedulerShallowIntegration),
+			wantRequeued:         false,
 		},
 		"ConfigurablePreemptions enabled: add PreemptionConfig reference": {
 			configurablePreemptions: true,
-			newConfig:               "policy-a",
+			newPreemptionConfig:     "policy-a",
 			wantRequeued:            true,
 		},
 		"ConfigurablePreemptions enabled: change PreemptionConfig reference": {
 			configurablePreemptions: true,
-			oldConfig:               "policy-a",
-			newConfig:               "policy-b",
+			oldPreemptionConfig:     "policy-a",
+			newPreemptionConfig:     "policy-b",
 			wantRequeued:            true,
 		},
 		"ConfigurablePreemptions enabled: remove PreemptionConfig reference": {
 			configurablePreemptions: true,
-			oldConfig:               "policy-a",
+			oldPreemptionConfig:     "policy-a",
 			wantRequeued:            true,
 		},
 		"ConfigurablePreemptions enabled: PreemptionConfig reference unchanged": {
 			configurablePreemptions: true,
-			oldConfig:               "policy-a",
-			newConfig:               "policy-a",
+			oldPreemptionConfig:     "policy-a",
+			newPreemptionConfig:     "policy-a",
+			wantRequeued:            false,
+		},
+		"ConfigurablePreemptions enabled: no PreemptionConfig reference before or after update": {
+			configurablePreemptions: true,
 			wantRequeued:            false,
 		},
 		"ConfigurablePreemptions disabled: add PreemptionConfig reference": {
 			configurablePreemptions: false,
-			newConfig:               "policy-a",
+			newPreemptionConfig:     "policy-a",
 			wantRequeued:            false,
 		},
 	}
@@ -1247,17 +1251,17 @@ func TestClusterQueueUpdateAnnotationRequeue(t *testing.T) {
 
 			oldCQ := utiltestingapi.MakeClusterQueue(string(cqName))
 			newCQ := utiltestingapi.MakeClusterQueue(string(cqName))
-			if tc.oldValue != "" {
-				oldCQ.Annotation(kueue.PreferredAssignmentPlannerAnnotation, tc.oldValue)
+			if tc.oldAssignmentPlanner != "" {
+				oldCQ.Annotation(kueue.PreferredAssignmentPlannerAnnotation, tc.oldAssignmentPlanner)
 			}
-			if tc.newValue != "" {
-				newCQ.Annotation(kueue.PreferredAssignmentPlannerAnnotation, tc.newValue)
+			if tc.newAssignmentPlanner != "" {
+				newCQ.Annotation(kueue.PreferredAssignmentPlannerAnnotation, tc.newAssignmentPlanner)
 			}
-			if tc.oldConfig != "" {
-				oldCQ.Annotation(kueuealpha.PreemptionConfigNameAnnotation, tc.oldConfig)
+			if tc.oldPreemptionConfig != "" {
+				oldCQ.Annotation(kueuealpha.PreemptionConfigNameAnnotation, tc.oldPreemptionConfig)
 			}
-			if tc.newConfig != "" {
-				newCQ.Annotation(kueuealpha.PreemptionConfigNameAnnotation, tc.newConfig)
+			if tc.newPreemptionConfig != "" {
+				newCQ.Annotation(kueuealpha.PreemptionConfigNameAnnotation, tc.newPreemptionConfig)
 			}
 			wl := utiltestingapi.MakeWorkload("wl", "default").Queue(lqName).Obj()
 			wlKey := workload.Key(wl)
