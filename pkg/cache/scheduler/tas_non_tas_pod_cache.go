@@ -50,7 +50,11 @@ type nonTasUsageCache struct {
 	tasNodeUsage           map[workload.Reference]map[string]resources.Requests
 	releasingTASWorkloads  map[releasedTASWorkloadKey]releasedTASWorkload
 	deletedWorkloadsByPod  map[client.ObjectKey]map[releasedTASWorkloadKey]types.UID
-	lock                   sync.RWMutex
+	// reservations lists the Workloads that hold usage in the TAS flavor
+	// caches. It stays empty while TASResidualPodAccounting is disabled, and
+	// like the tracked Pods, it does not catch up when the gate changes at runtime.
+	reservations tasReservations
+	lock         sync.RWMutex
 }
 
 type podUsageValue struct {
@@ -347,20 +351,39 @@ func (n *nonTasUsageCache) removeTASPodUsage(key client.ObjectKey, log logr.Logg
 	return old.node
 }
 
+// addTASReservation lists the reservation of wi in place of the one that its
+// reference had.
+func (n *nonTasUsageCache) addTASReservation(wi *workload.Info) {
+	n.lock.Lock()
+	defer n.lock.Unlock()
+	if n.reservations == nil {
+		n.reservations = make(tasReservations)
+	}
+	n.reservations.add(wi)
+}
+
+// removeTASReservation unlists the reservation of the Workload, if any.
+func (n *nonTasUsageCache) removeTASReservation(ref workload.Reference) {
+	n.lock.Lock()
+	defer n.lock.Unlock()
+	n.reservations.remove(ref)
+}
+
 // unreservedTASUsage builds the residual physical usage from the Pod event
 // cache. It never lists Pods on the scheduling path. Reservation changes are
 // reflected in the next snapshot even when no Pod event follows them.
-func (n *nonTasUsageCache) unreservedTASUsage(reservations tasReservations) map[string]resources.Requests {
-	usage, _ := n.unreservedTASUsageAndPods(reservations)
+func (n *nonTasUsageCache) unreservedTASUsage() map[string]resources.Requests {
+	usage, _ := n.unreservedTASUsageAndPods()
 	return usage
 }
 
-func (n *nonTasUsageCache) unreservedTASUsageAndPods(reservations tasReservations) (map[string]resources.Requests, []tasPodUsageValue) {
+func (n *nonTasUsageCache) unreservedTASUsageAndPods() (map[string]resources.Requests, []tasPodUsageValue) {
 	if !features.Enabled(features.TASResidualPodAccounting) {
 		return nil, nil
 	}
 	n.lock.RLock()
 	defer n.lock.RUnlock()
+	reservations := n.reservations
 	result := make(map[string]resources.Requests)
 	var residualPods []tasPodUsageValue
 	releasing := make(tasReservations, len(n.releasingTASWorkloads))
