@@ -961,28 +961,52 @@ func TestDeletedTASWorkloadSliceIntentPodUpdates(t *testing.T) {
 					t.Fatalf("usage=%v, residual=%v, want one charged Pod and releasing=%t", usage, residual, tc.wantReleasing)
 				}
 				podKey := client.ObjectKeyFromObject(pod)
-				if len(cache.tasPodUsage) != 1 || cache.tasPodUsage[podKey] == nil || cache.tasPodUsage[podKey].podUID != pod.UID {
-					t.Fatal("primary Pod reference index is stale")
-				}
-				wlName := pod.Annotations[kueue.WorkloadAnnotation]
-				var wlRef workload.Reference
-				if wlName != "" {
+				var wlRef, sliceRef workload.Reference
+				if wlName := pod.Annotations[kueue.WorkloadAnnotation]; wlName != "" {
 					wlRef = workload.NewReference(pod.Namespace, wlName)
-				} else if len(cache.tasPodsByWorkload[workload.NewReference(pod.Namespace, "")]) != 0 {
-					t.Fatal("unannotated Pod was indexed under an empty Workload name")
-				}
-				if len(cache.tasPodsByWorkload) != 1 || len(cache.tasPodsByWorkload[wlRef]) != 1 ||
-					cache.tasPodsByWorkload[wlRef][podKey].podUID != pod.UID {
-					t.Fatal("Workload Pod reference index is stale")
 				}
 				if sliceName := pod.Annotations[kueue.WorkloadSliceNameAnnotation]; sliceName != "" {
-					sliceRef := workload.NewReference(pod.Namespace, sliceName)
-					if len(cache.tasPodsBySliceWorkload) != 1 || len(cache.tasPodsBySliceWorkload[sliceRef]) != 1 ||
-						cache.tasPodsBySliceWorkload[sliceRef][podKey].podUID != pod.UID {
-						t.Fatal("slice Pod reference index is stale")
+					sliceRef = workload.NewReference(pod.Namespace, sliceName)
+				}
+				wantValue := &tasPodUsageValue{
+					podKey:          podKey,
+					node:            pod.Spec.NodeName,
+					usage:           resources.NewRequestsFromMap(map[corev1.ResourceName]int64{corev1.ResourceCPU: 1000}),
+					workload:        wlRef,
+					sliceWorkload:   sliceRef,
+					workloadRefs:    [2]workload.Reference{wlRef, sliceRef},
+					podUID:          pod.UID,
+					ownerUID:        pod.OwnerReferences[0].UID,
+					ownerKind:       "Job",
+					ownerAPIVersion: "batch/v1",
+					deleting:        pod.DeletionTimestamp != nil,
+				}
+				if wlRef == sliceRef {
+					wantValue.workloadRefs[1] = ""
+				}
+				indexDiffOpts := cmp.Options{
+					cmpopts.EquateEmpty(),
+					cmp.AllowUnexported(tasPodUsageValue{}),
+					cmp.Comparer(resources.Equal),
+				}
+				wantPodUsage := map[types.NamespacedName]*tasPodUsageValue{podKey: wantValue}
+				if diff := cmp.Diff(wantPodUsage, cache.tasPodUsage, indexDiffOpts...); diff != "" {
+					t.Fatalf("primary Pod reference index mismatch (-want,+got):\n%s", diff)
+				}
+				wantByWorkload := map[workload.Reference]map[types.NamespacedName]*tasPodUsageValue{
+					wlRef: {podKey: wantValue},
+				}
+				if diff := cmp.Diff(wantByWorkload, cache.tasPodsByWorkload, indexDiffOpts...); diff != "" {
+					t.Fatalf("Workload Pod reference index mismatch (-want,+got):\n%s", diff)
+				}
+				var wantBySlice map[workload.Reference]map[types.NamespacedName]*tasPodUsageValue
+				if sliceRef != "" {
+					wantBySlice = map[workload.Reference]map[types.NamespacedName]*tasPodUsageValue{
+						sliceRef: {podKey: wantValue},
 					}
-				} else if len(cache.tasPodsBySliceWorkload) != 0 {
-					t.Fatal("removed slice annotation left an index bucket")
+				}
+				if diff := cmp.Diff(wantBySlice, cache.tasPodsBySliceWorkload, indexDiffOpts...); diff != "" {
+					t.Fatalf("slice Pod reference index mismatch (-want,+got):\n%s", diff)
 				}
 			}
 			if tc.wantReleasing {
