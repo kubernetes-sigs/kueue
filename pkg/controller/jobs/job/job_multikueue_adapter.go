@@ -129,19 +129,9 @@ func determineStatusUpdate(ctx context.Context, log logr.Logger, localJob, remot
 		// We expect no validation errors from further spec changes.
 		log.V(3).Info("Performing the sync as the local Job is unsuspended")
 		status := mergeJobStatus(&localJob.Status, &remoteJob.Status)
-		// API rules for an unsuspended managedBy Job:
-		// - startTime cannot change (RejectStartTimeUpdateForUnsuspendedJob),
-		//   so the manager's informational startTime is always kept. The only
-		//   exception is the resume transition, which does not exist on
-		//   1.32.0-1.32.9, 1.33.0-1.33.5 and 1.34.0-1.34.1; relying on it
-		//   would leave the manager Job stuck on those patch releases, and it
-		//   only works when a sync lands inside the suspension window. A nil
-		//   local startTime still takes the worker's value: nil-to-set is
-		//   allowed, and a finished Job needs one (RejectFinishedJobWithoutStartTime).
-		// - completionTime must not precede startTime
-		//   (RejectCompletionTimeBeforeStartTime). Worker and manager clocks
-		//   can disagree, so an earlier worker completionTime is clamped up to
-		//   the manager startTime; the terminal condition is what matters.
+		// The API server rejects startTime changes on an unsuspended Job, so keep
+		// the manager's startTime once set. If the worker's completionTime is earlier
+		// (clock skew), raise it to startTime so the update stays valid.
 		// See https://github.com/kubernetes-sigs/kueue/issues/20446
 		if localStartTime := localJob.Status.StartTime; localStartTime != nil {
 			status.StartTime = localStartTime.DeepCopy()
