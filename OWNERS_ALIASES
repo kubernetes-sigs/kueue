@@ -29,6 +29,7 @@ aliases:
     - ivnovakov
   configurable-preemptions-reviewers:
     - dkaluza
+    - Nilsachy
   tas-reviewers:
     - reruno
   appwrapper-integration-approvers:
