@@ -24,11 +24,11 @@ rule. You don't need it to apply a rule.
   | Changed paths | Sections |
   |---|---|
   | Every diff | A, I |
-  | Go code (`pkg/`, `cmd/`, `test/`) | B, C, D, E, H |
+  | Go code (`apis/`, `pkg/`, `cmd/`, `test/`) | B, C, D, E, H |
   | `pkg/controller/`, `pkg/scheduler/`, `pkg/cache/`, `pkg/workload/`, `pkg/webhooks/`, `pkg/dra/`, `pkg/workloadslicing/` | F, K |
   | `apis/`, `pkg/features/`, `pkg/config/`, `pkg/webhooks/`, `cmd/kueuectl/`, and any change to validation or a feature gate check | G |
   | `site/`, `config/components/`, `charts/` | D |
-  | `keps/` | J |
+  | `keps/` | J, and K when the KEP changes the design |
   | `hack/`, `Makefile`, `.github/`, `go.mod` | `MR-H12`, `MR-I9` |
 
   Fix `[simple]` items directly. For the other rules, change the code or explain your

@@ -14,8 +14,9 @@ under MR-E1 alone needs no ACTION REQUIRED.
 State the user-facing problem under "What this PR does / why we need it?". Put the
 options you weighed, why you chose this one, and the evidence under "Useful notes for
 your reviewer". Report how you verified it as
-[Test intent in Useful notes][test-intent] says, with a run on a real cluster for
-API-server behaviour.
+[Test intent in Useful notes][test-intent] says. An envtest integration test is enough
+evidence for API-server behaviour. Add a run on a real cluster only when the behaviour
+needs components that envtest does not run.
 
 ### MR-I3 [simple] Accurate title and issue links
 
