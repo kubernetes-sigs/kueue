@@ -597,4 +597,111 @@ var _ = ginkgo.Describe("LeaderWorkerSet controller", ginkgo.Label("job:leaderwo
 			gomega.Expect(createdLWS.Labels).NotTo(gomega.HaveKey(controllerconstants.QueueLabel))
 		})
 	})
+
+	ginkgo.It("Should keep the Pods of a new group gated while a Workload that the LeaderWorkerSet does not own has its name", func() {
+		ginkgo.By("Creating a LeaderWorkerSet with one replica")
+		lws := testinglws.MakeLeaderWorkerSet("test-lws", ns.Name).
+			Queue(lq.Name).
+			Request(corev1.ResourceCPU, "100m").
+			RolloutStrategy(leaderworkersetv1.RollingUpdateStrategyType).
+			Obj()
+		behavioral.MustCreate(ctx, k8sClient, lws)
+
+		createdLWS := &leaderworkersetv1.LeaderWorkerSet{}
+		gomega.Eventually(func(g gomega.Gomega) {
+			g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(lws), createdLWS)).Should(gomega.Succeed())
+			g.Expect(createdLWS.UID).ShouldNot(gomega.BeEmpty())
+		}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
+
+		ginkgo.By("Waiting for the Workload of group 0")
+		group0Key := types.NamespacedName{
+			Name:      leaderworkerset.GetWorkloadName(createdLWS.UID, createdLWS.Name, "0"),
+			Namespace: ns.Name,
+		}
+		gomega.Eventually(func(g gomega.Gomega) {
+			g.Expect(k8sClient.Get(ctx, group0Key, &kueue.Workload{})).Should(gomega.Succeed())
+		}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
+
+		ginkgo.By("Pre-creating a Workload with the name of group 1 and no owner reference")
+		group1Key := types.NamespacedName{
+			Name:      leaderworkerset.GetWorkloadName(createdLWS.UID, createdLWS.Name, "1"),
+			Namespace: ns.Name,
+		}
+		squatter := utiltestingapi.MakeWorkload(group1Key.Name, ns.Name).
+			Queue(kueue.LocalQueueName(lq.Name)).
+			Request(corev1.ResourceCPU, "100m").
+			Obj()
+		behavioral.MustCreate(ctx, k8sClient, squatter)
+
+		ginkgo.By("Scaling the LeaderWorkerSet to two replicas")
+		gomega.Eventually(func(g gomega.Gomega) {
+			g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(lws), createdLWS)).Should(gomega.Succeed())
+			createdLWS.Spec.Replicas = new(int32(2))
+			g.Expect(k8sClient.Update(ctx, createdLWS)).Should(gomega.Succeed())
+		}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
+
+		ginkgo.By("Manually creating the StatefulSet and the Pod of group 1 a real LeaderWorkerSet controller would create")
+		sts := testingstatefulset.MakeStatefulSet(createdLWS.Name, ns.Name).
+			OwnerReferenceWithUID(createdLWS.Name, leaderworkersetv1.SchemeGroupVersion.WithKind("LeaderWorkerSet"), string(createdLWS.UID)).
+			Label(leaderworkersetv1.SetNameLabelKey, createdLWS.Name).
+			Obj()
+		behavioral.MustCreate(ctx, k8sClient, sts)
+
+		pod := testingjobspod.MakePod(createdLWS.Name+"-1", ns.Name).
+			OwnerReferenceWithUID(sts.Name, appsv1.SchemeGroupVersion.WithKind("StatefulSet"), string(sts.UID)).
+			Label(leaderworkersetv1.SetNameLabelKey, createdLWS.Name).
+			Label(leaderworkersetv1.GroupIndexLabelKey, "1").
+			Annotation(constants.SuspendedByParentAnnotation, leaderworkerset.FrameworkName).
+			Request(corev1.ResourceCPU, "100m").
+			Gate(constants.SchedulingGateName).
+			KueueFinalizer().
+			Obj()
+		behavioral.MustCreate(ctx, k8sClient, pod)
+
+		ginkgo.By("Verifying the Pod of group 1 points at the Workload name of group 1")
+		gotPod := &corev1.Pod{}
+		gomega.Eventually(func(g gomega.Gomega) {
+			g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(pod), gotPod)).Should(gomega.Succeed())
+			g.Expect(jobframework.PrebuiltWorkloadNameFor(gotPod)).Should(gomega.Equal(group1Key.Name))
+		}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
+
+		ginkgo.By("Verifying the Pod of group 1 stays gated and does not adopt the pre-created Workload")
+		gotWl := &kueue.Workload{}
+		gomega.Consistently(func(g gomega.Gomega) {
+			g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(pod), gotPod)).Should(gomega.Succeed())
+			g.Expect(gotPod.Spec.SchedulingGates).Should(gomega.ContainElement(corev1.PodSchedulingGate{Name: constants.SchedulingGateName}))
+			g.Expect(k8sClient.Get(ctx, group1Key, gotWl)).Should(gomega.Succeed())
+			g.Expect(gotWl.OwnerReferences).Should(gomega.BeEmpty())
+		}, behavioral.LongConsistentDuration, behavioral.Interval).Should(gomega.Succeed())
+
+		ginkgo.By("Verifying the LeaderWorkerSet reports that it does not own the Workload of group 1")
+		gomega.Eventually(func(g gomega.Gomega) {
+			events, err := behavioral.EventsForObject(ctx, k8sClient, client.ObjectKeyFromObject(lws))
+			g.Expect(err).NotTo(gomega.HaveOccurred())
+			g.Expect(events).Should(gomega.ContainElement(gomega.And(
+				gomega.HaveField("Regarding.Kind", "LeaderWorkerSet"),
+				gomega.HaveField("Type", corev1.EventTypeWarning),
+				gomega.HaveField("Reason", workload.ReasonFailedCreateWorkload),
+				gomega.HaveField("Note", gomega.ContainSubstring(group1Key.Name)),
+			)))
+		}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
+
+		ginkgo.By("Deleting the pre-created Workload")
+		behavioral.ExpectObjectToBeDeleted(ctx, k8sClient, squatter, true)
+
+		ginkgo.By("Verifying the LeaderWorkerSet creates its own Workload for group 1, which the Pod adopts and is admitted")
+		gomega.Eventually(func(g gomega.Gomega) {
+			g.Expect(k8sClient.Get(ctx, group1Key, gotWl)).Should(gomega.Succeed())
+			g.Expect(gotWl.UID).ShouldNot(gomega.Equal(squatter.UID))
+			behavioral.MustHaveOwnerReference(g, gotWl.OwnerReferences, createdLWS, k8sClient.Scheme())
+			behavioral.MustHaveOwnerReference(g, gotWl.OwnerReferences, gotPod, k8sClient.Scheme())
+			g.Expect(workload.IsAdmitted(gotWl)).Should(gomega.BeTrue())
+		}, behavioral.LongTimeout, behavioral.Interval).Should(gomega.Succeed())
+
+		ginkgo.By("Verifying the Pod of group 1 is ungated")
+		gomega.Eventually(func(g gomega.Gomega) {
+			g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(pod), gotPod)).Should(gomega.Succeed())
+			g.Expect(gotPod.Spec.SchedulingGates).ShouldNot(gomega.ContainElement(corev1.PodSchedulingGate{Name: constants.SchedulingGateName}))
+		}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
+	})
 })

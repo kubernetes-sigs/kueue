@@ -1399,6 +1399,100 @@ func TestConstructComposableWorkloadDeploymentJobUID(t *testing.T) {
 	}
 }
 
+func TestCanAdoptPrebuiltWorkload(t *testing.T) {
+	statefulSetGVK := appsv1.SchemeGroupVersion.WithKind("StatefulSet")
+
+	// The pod integration cannot import the parent integrations, so the ancestor walk is
+	// given an equivalent registration to resolve against.
+	manager := jobframework.NewIntegrationManager()
+	if err := manager.RegisterIntegration("statefulset", jobframework.IntegrationCallbacks{
+		GVK:           statefulSetGVK,
+		JobType:       &appsv1.StatefulSet{},
+		NewReconciler: jobframework.NewNoopReconcilerFactory(statefulSetGVK),
+		SetupWebhook:  func(ctrl.Manager, ...jobframework.Option) error { return nil },
+	}); err != nil {
+		t.Fatalf("registering statefulset: %v", err)
+	}
+	t.Cleanup(manager.EnableIntegrationsForTest(t, "statefulset"))
+
+	statefulSet := testingstatefulset.MakeStatefulSet("test-statefulset", "ns").UID("statefulset-uid").Queue("user-queue").Obj()
+	unqueuedStatefulSet := testingstatefulset.MakeStatefulSet("test-statefulset", "ns").UID("statefulset-uid").Obj()
+	podOwnedByStatefulSet := testingpod.MakePod("pod", "ns").
+		UID("pod-uid").
+		OwnerReferenceWithUID("test-statefulset", statefulSetGVK, "statefulset-uid")
+	suspendedPod := podOwnedByStatefulSet.Clone().SuspendedByParent("statefulset")
+	unownedWorkload := utiltestingapi.MakeWorkload("prebuilt-workload", "ns")
+
+	testCases := map[string]struct {
+		pod       *corev1.Pod
+		ancestors []client.Object
+		wl        *kueue.Workload
+		want      bool
+		wantErr   error
+	}{
+		"Workload owned by the Kueue-managed ancestor can be adopted": {
+			pod:       suspendedPod.Clone().Obj(),
+			ancestors: []client.Object{statefulSet},
+			wl: unownedWorkload.Clone().
+				OwnerReference(statefulSetGVK, "test-statefulset", "statefulset-uid").
+				Obj(),
+			want: true,
+		},
+		"Workload not owned by the Kueue-managed ancestor cannot be adopted": {
+			pod:       suspendedPod.Clone().Obj(),
+			ancestors: []client.Object{statefulSet},
+			wl:        unownedWorkload.Clone().Obj(),
+			want:      false,
+		},
+		"Workload that MultiKueue created on a worker can be adopted without owner references": {
+			pod:       suspendedPod.Clone().Obj(),
+			ancestors: []client.Object{statefulSet},
+			wl:        unownedWorkload.Clone().Label(kueue.MultiKueueOriginLabel, "origin").Obj(),
+			want:      true,
+		},
+		"pod not suspended by a parent can adopt a Workload that its owner does not own": {
+			pod:       podOwnedByStatefulSet.Clone().Obj(),
+			ancestors: []client.Object{statefulSet},
+			wl:        unownedWorkload.Clone().Obj(),
+			want:      true,
+		},
+		"pod without a Kueue-managed ancestor can adopt a Workload that its owner does not own": {
+			pod:       suspendedPod.Clone().Obj(),
+			ancestors: []client.Object{unqueuedStatefulSet},
+			wl:        unownedWorkload.Clone().Obj(),
+			want:      true,
+		},
+		"ancestor lookup failure is surfaced for retry": {
+			pod:     suspendedPod.Clone().Obj(),
+			wl:      unownedWorkload.Clone().Obj(),
+			want:    false,
+			wantErr: jobframework.ErrWorkloadOwnerNotFound,
+		},
+	}
+
+	for name, tc := range testCases {
+		t.Run(name, func(t *testing.T) {
+			ctx, _ := utiltesting.ContextWithLog(t)
+			kClient := utiltesting.NewClientBuilder().
+				WithObjects(tc.ancestors...).
+				Build()
+
+			pod := &Pod{
+				pod:                *tc.pod,
+				isFound:            true,
+				integrationManager: manager,
+			}
+			got, gotErr := pod.CanAdoptPrebuiltWorkload(ctx, kClient, tc.wl)
+			if diff := cmp.Diff(tc.wantErr, gotErr, cmpopts.EquateErrors()); diff != "" {
+				t.Errorf("Unexpected error (-want,+got):\n%s", diff)
+			}
+			if diff := cmp.Diff(tc.want, got); diff != "" {
+				t.Errorf("Unexpected result (-want,+got):\n%s", diff)
+			}
+		})
+	}
+}
+
 func TestPodSets(t *testing.T) {
 	testCases := map[string]struct {
 		pod          *Pod
@@ -1838,6 +1932,20 @@ func TestReconciler(t *testing.T) {
 	}
 	emptyGroupIntegrationManager := jobframework.NewIntegrationManager()
 	t.Cleanup(emptyGroupIntegrationManager.EnableExternalIntegrationsForTest(t, "StatefulSet.v1.apps"))
+
+	// The pod integration cannot import the parent integrations, so the ancestor walk is
+	// given an equivalent registration to resolve against.
+	statefulSetGVK := appsv1.SchemeGroupVersion.WithKind("StatefulSet")
+	statefulSetIntegrationManager := jobframework.NewIntegrationManager()
+	if err := statefulSetIntegrationManager.RegisterIntegration("statefulset", jobframework.IntegrationCallbacks{
+		GVK:           statefulSetGVK,
+		JobType:       &appsv1.StatefulSet{},
+		NewReconciler: jobframework.NewNoopReconcilerFactory(statefulSetGVK),
+		SetupWebhook:  func(ctrl.Manager, ...jobframework.Option) error { return nil },
+	}); err != nil {
+		t.Fatalf("registering statefulset: %v", err)
+	}
+	t.Cleanup(statefulSetIntegrationManager.EnableIntegrationsForTest(t, "statefulset"))
 	emptyGroupWorkload := utiltestingapi.MakeWorkload("test-group", "ns").Group().
 		Finalizers(kueue.ResourceInUseFinalizerName).
 		Queue(localUserQueueName).
@@ -9572,6 +9680,63 @@ func TestReconciler(t *testing.T) {
 					Reason:    "Stopped",
 					Message:   "Not admitted by cluster queue",
 				},
+			},
+			workloadCmpOpts: defaultWorkloadCmpOpts,
+		},
+		"running pod group keeps the prebuilt workload it owns when its StatefulSet does not own it": {
+			initObjects: []client.Object{
+				testingstatefulset.MakeStatefulSet("sts", "ns").UID("sts-uid").Queue(localUserQueueName).Obj(),
+			},
+			reconcilerOptions: []jobframework.Option{
+				jobframework.WithIntegrationManager(statefulSetIntegrationManager),
+			},
+			pods: []corev1.Pod{
+				*basePodWrapper.
+					Clone().
+					Name("pod1").
+					ManagedByKueueLabel().
+					PrebuiltWorkloadLabel("prebuilt-workload").
+					SuspendedByParent("statefulset").
+					OwnerReferenceWithUID("sts", statefulSetGVK, "sts-uid").
+					KueueFinalizer().
+					StatusPhase(corev1.PodRunning).
+					GroupNameLabel("test-group").
+					GroupTotalCount("1").
+					Obj(),
+			},
+			workloads: []kueue.Workload{
+				*utiltestingapi.MakeWorkload("prebuilt-workload", "ns").
+					Finalizers(kueue.ResourceInUseFinalizerName).
+					PodSets(*utiltestingapi.MakePodSet("dc85db45", 1).Request(corev1.ResourceCPU, "1").Obj()).
+					Queue(localUserQueueName).
+					ReserveQuotaAt(utiltestingapi.MakeAdmission(clusterQueueName).PodSets(utiltestingapi.MakePodSetAssignment("dc85db45").Obj()).Obj(), now).
+					AdmittedAt(true, now).
+					OwnerReference(corev1.SchemeGroupVersion.WithKind("Pod"), "pod1", "test-uid").
+					Obj(),
+			},
+			wantPods: []corev1.Pod{
+				*basePodWrapper.
+					Clone().
+					Name("pod1").
+					ManagedByKueueLabel().
+					PrebuiltWorkloadLabel("prebuilt-workload").
+					SuspendedByParent("statefulset").
+					OwnerReferenceWithUID("sts", statefulSetGVK, "sts-uid").
+					KueueFinalizer().
+					StatusPhase(corev1.PodRunning).
+					GroupNameLabel("test-group").
+					GroupTotalCount("1").
+					Obj(),
+			},
+			wantWorkloads: []kueue.Workload{
+				*utiltestingapi.MakeWorkload("prebuilt-workload", "ns").
+					Finalizers(kueue.ResourceInUseFinalizerName).
+					PodSets(*utiltestingapi.MakePodSet("dc85db45", 1).Request(corev1.ResourceCPU, "1").Obj()).
+					Queue(localUserQueueName).
+					ReserveQuotaAt(utiltestingapi.MakeAdmission(clusterQueueName).PodSets(utiltestingapi.MakePodSetAssignment("dc85db45").Obj()).Obj(), now).
+					AdmittedAt(true, now).
+					OwnerReference(corev1.SchemeGroupVersion.WithKind("Pod"), "pod1", "test-uid").
+					Obj(),
 			},
 			workloadCmpOpts: defaultWorkloadCmpOpts,
 		},
