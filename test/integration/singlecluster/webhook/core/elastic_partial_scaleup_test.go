@@ -151,7 +151,6 @@ var _ = ginkgo.Describe("Workload webhooks admit KEP-12100 partial scale-up shap
 	})
 
 	ginkgo.It("allows elastic minimums to be capped during scale-down", func() {
-		features.SetFeatureGateDuringTest(ginkgo.GinkgoTB(), features.ElasticJobsViaWorkloadSlices, true)
 		features.SetFeatureGateDuringTest(ginkgo.GinkgoTB(), features.ElasticJobsViaWorkloadSlicesWithPartialReplicaScaleUp, true)
 		features.SetFeatureGateDuringTest(ginkgo.GinkgoTB(), features.PartialAdmission, false)
 

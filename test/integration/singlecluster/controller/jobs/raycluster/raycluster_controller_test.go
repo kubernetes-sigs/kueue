@@ -1291,7 +1291,6 @@ var _ = ginkgo.Describe("RayCluster with elastic jobs via workload-slices suppor
 
 		ginkgo.BeforeEach(func() {
 			fwk.StopManager(ctx)
-			features.SetFeatureGateDuringTest(ginkgo.GinkgoTB(), features.RayClusterHeadPodReady, true)
 			waitForPodsReady := &configapi.WaitForPodsReady{
 				Timeout:        metav1.Duration{Duration: podsReadyTimeout},
 				BlockAdmission: new(false),
@@ -1300,7 +1299,6 @@ var _ = ginkgo.Describe("RayCluster with elastic jobs via workload-slices suppor
 					BackoffMaxSeconds:  new(int32(configapi.DefaultRequeuingBackoffMaxSeconds)),
 				},
 			}
-			// Stop the restarted manager before restoring its per-spec feature gate.
 			fwk.StartManagerForSpec(ctx, cfg, managerAndSchedulerSetupWithConfig(
 				&configapi.Configuration{WaitForPodsReady: waitForPodsReady},
 				jobframework.WithWaitForPodsReady(waitForPodsReady),

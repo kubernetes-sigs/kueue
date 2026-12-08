@@ -254,7 +254,6 @@ func newTryDeferFailedTASReplacementFixture(t *testing.T) (context.Context, logr
 // next scheduler entry can observe it. A full scheduling pass cannot catch
 // this: assignments are computed during nomination, before the deferral runs.
 func TestTryDeferFailedTASReplacementRestoresVictim(t *testing.T) {
-	features.SetFeatureGateDuringTest(t, features.TASNodeReplacementDeferFailFastWhenUsefulInflightEvictions, true)
 	ctx, log, scheduler, snapshot, e, victim := newTryDeferFailedTASReplacementFixture(t)
 	if !scheduler.tryDeferFailedTASReplacement(ctx, log, e, snapshot) {
 		t.Fatal("tryDeferFailedTASReplacement() = false, want true")

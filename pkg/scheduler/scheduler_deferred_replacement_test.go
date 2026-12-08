@@ -37,7 +37,6 @@ import (
 )
 
 func TestTryDeferFailedTASReplacementRequiresRecoveryTimeout(t *testing.T) {
-	features.SetFeatureGateDuringTest(t, features.TASNodeReplacementDeferFailFastWhenUsefulInflightEvictions, true)
 	ctx, log := utiltesting.ContextWithLog(t)
 
 	scheduler := &Scheduler{}
