@@ -947,7 +947,7 @@ func TestDeletedTASWorkloadSliceIntentPodUpdates(t *testing.T) {
 			usage, residual := cache.unreservedTASUsageAndPods()
 			if !tc.wantPod {
 				if len(usage) != 0 || len(residual) != 0 || len(cache.tasPodUsage) != 0 ||
-					len(cache.tasPodsByWorkload) != 0 || len(cache.tasPodsBySliceWorkload) != 0 || len(cache.tasNodeUsage) != 0 {
+					len(cache.tasPodsByWorkload) != 0 || len(cache.tasPodsBySliceWorkload) != 0 {
 					t.Fatal("removed Pod left physical usage or stale reference indexes")
 				}
 			} else {
