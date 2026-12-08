@@ -1067,10 +1067,14 @@ func TestReconcile(t *testing.T) {
 		Obj()
 	identicalWantTemplate2.Template.Spec.RestartPolicy = corev1.RestartPolicyNever
 
-	identicalPROwnedTemplate1 := identicalWantTemplate1.DeepCopy()
-	identicalPROwnedTemplate1.OwnerReferences[0].UID = "pr-uid"
-	identicalPROwnedTemplate2 := identicalWantTemplate2.DeepCopy()
-	identicalPROwnedTemplate2.OwnerReferences[0].UID = "pr-uid"
+	identicalPROwnedTemplate1 := baseTemplate1.Clone().
+		ControllerReference(autoscaling.SchemeGroupVersion.WithKind("ProvisioningRequest"), "wl-check1-1", "pr-uid").
+		Obj()
+	identicalPROwnedTemplate1.Template.Spec.RestartPolicy = corev1.RestartPolicyNever
+	identicalPROwnedTemplate2 := baseTemplate2.Clone().
+		ControllerReference(autoscaling.SchemeGroupVersion.WithKind("ProvisioningRequest"), "wl-check1-1", "pr-uid").
+		Obj()
+	identicalPROwnedTemplate2.Template.Spec.RestartPolicy = corev1.RestartPolicyNever
 
 	apiDefaultedTemplate1 := identicalTemplate1.DeepCopy()
 	apiDefaultedTemplate2 := identicalTemplate2.DeepCopy()
