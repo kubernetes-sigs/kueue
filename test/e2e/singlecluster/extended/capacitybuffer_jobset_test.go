@@ -33,7 +33,6 @@ import (
 	"sigs.k8s.io/kueue/pkg/controller/admissionchecks/capacitybuffer"
 	workloadjobset "sigs.k8s.io/kueue/pkg/controller/jobs/jobset"
 	utilpod "sigs.k8s.io/kueue/pkg/util/pod"
-	utiltesting "sigs.k8s.io/kueue/pkg/util/testing"
 	utiltestingapi "sigs.k8s.io/kueue/pkg/util/testing/v1beta2"
 	testingjobset "sigs.k8s.io/kueue/pkg/util/testingjobs/jobset"
 	"sigs.k8s.io/kueue/test/util/behavioral"
@@ -147,10 +146,14 @@ var _ = ginkgo.Describe("CapacityBuffer admission check with JobSet", ginkgo.Lab
 			behavioral.ExpectWorkloadsToBeAdmittedByKeys(ctx, k8sClient, wlKey)
 		})
 
-		ginkgo.By("checking that both CapacityBuffers are deleted", func() {
+		ginkgo.By("checking that both CapacityBuffers are scaled to zero and kept with their PodTemplates", func() {
 			gomega.Eventually(func(g gomega.Gomega) {
-				g.Expect(k8sClient.Get(ctx, bufferKey("first"), &autoscalingcb.CapacityBuffer{})).Should(utiltesting.BeNotFoundError())
-				g.Expect(k8sClient.Get(ctx, bufferKey("second"), &autoscalingcb.CapacityBuffer{})).Should(utiltesting.BeNotFoundError())
+				for _, podSet := range []kueue.PodSetReference{"first", "second"} {
+					cb := &autoscalingcb.CapacityBuffer{}
+					g.Expect(k8sClient.Get(ctx, bufferKey(podSet), cb)).To(gomega.Succeed())
+					g.Expect(cb.Spec.Replicas).To(gomega.Equal(new(int32(0))), "buffer of podset %s", podSet)
+					g.Expect(k8sClient.Get(ctx, bufferKey(podSet), &corev1.PodTemplate{})).To(gomega.Succeed())
+				}
 			}, behavioral.LongTimeout, behavioral.Interval).Should(gomega.Succeed())
 		})
 
