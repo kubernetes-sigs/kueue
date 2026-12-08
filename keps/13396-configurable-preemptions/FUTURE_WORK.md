@@ -326,8 +326,9 @@ type PreemptionConfigTimeConstraints struct {
 
 ## Post-Backfill Fair Sharing Re-Verification
 
-In v0.22, reverse-order backfilling keeps a victim evicted if putting it back would break `fairSharing` for the remaining victims ([issue #14543](https://github.com/kubernetes-sigs/kueue/issues/14543)).
-In the future, we should look into full post-backfill verification (like `FairSharingVerifyFinalTargets`), weighing stricter fairness against cluster utilization, including cases where a remaining victim also matches a non-`fairSharing` selector.
+In v0.22, the verification after backfilling covers victims picked only through `fairSharing` selectors ([issue #14543](https://github.com/kubernetes-sigs/kueue/issues/14543)).
+A victim that also passed a selector without `fairSharing` is not verified.
+In the future, we should look into whether such victims need a share check too, weighing stricter fairness against cluster utilization.
 
 ## Minimum Trigger Duration (MinTriggerRequiredDuration)
 
