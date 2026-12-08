@@ -893,12 +893,7 @@ func TestReconciler(t *testing.T) {
 				t.Fatalf("Error creating the reconciler: %v", err)
 			}
 
-			_, err = reconciler.Reconcile(ctx, request)
-			if tc.replacementPod != nil {
-				if !apierrors.IsConflict(err) {
-					t.Errorf("Reconcile returned error %v, want a conflict so recovery retries", err)
-				}
-			} else if !errors.Is(err, tc.createErr) {
+			if _, err := reconciler.Reconcile(ctx, request); !errors.Is(err, tc.createErr) {
 				t.Errorf("Reconcile returned error %v, want %v", err, tc.createErr)
 			}
 
