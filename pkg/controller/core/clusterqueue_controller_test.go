@@ -36,6 +36,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/event"
 
 	configapi "sigs.k8s.io/kueue/apis/config/v1beta2"
+	kueuealpha "sigs.k8s.io/kueue/apis/kueue/v1alpha1"
 	kueue "sigs.k8s.io/kueue/apis/kueue/v1beta2"
 	qcache "sigs.k8s.io/kueue/pkg/cache/queue"
 	schdcache "sigs.k8s.io/kueue/pkg/cache/scheduler"
@@ -1146,27 +1147,20 @@ func TestClusterQueueCustomLabelUpdateMetricRefresh(t *testing.T) {
 	}
 }
 
-func TestClusterQueueUpdateAssignmentPlannerRequeue(t *testing.T) {
+func TestClusterQueueUpdateAnnotationRequeue(t *testing.T) {
 	const (
 		cqName = kueue.ClusterQueueReference("cq")
 		lqName = kueue.LocalQueueName("lq")
 	)
 
-	makeCQ := func(val string) *kueue.ClusterQueue {
-		cq := utiltestingapi.MakeClusterQueue(string(cqName)).Obj()
-		if val != "" {
-			cq.Annotations = map[string]string{
-				kueue.PreferredAssignmentPlannerAnnotation: val,
-			}
-		}
-		return cq
-	}
-
 	testCases := map[string]struct {
-		deepIntegration bool
-		oldValue        string
-		newValue        string
-		wantRequeued    bool
+		deepIntegration         bool
+		configurablePreemptions bool
+		oldConfig               string
+		newConfig               string
+		oldValue                string
+		newValue                string
+		wantRequeued            bool
 	}{
 		"deepIntegration enabled: reschedule when adding annotation value": {
 			deepIntegration: true,
@@ -1216,15 +1210,55 @@ func TestClusterQueueUpdateAssignmentPlannerRequeue(t *testing.T) {
 			newValue:        string(kueue.KubeSchedulerShallowIntegration),
 			wantRequeued:    false,
 		},
+		"ConfigurablePreemptions enabled: add PreemptionConfig reference": {
+			configurablePreemptions: true,
+			newConfig:               "policy-a",
+			wantRequeued:            true,
+		},
+		"ConfigurablePreemptions enabled: change PreemptionConfig reference": {
+			configurablePreemptions: true,
+			oldConfig:               "policy-a",
+			newConfig:               "policy-b",
+			wantRequeued:            true,
+		},
+		"ConfigurablePreemptions enabled: remove PreemptionConfig reference": {
+			configurablePreemptions: true,
+			oldConfig:               "policy-a",
+			wantRequeued:            true,
+		},
+		"ConfigurablePreemptions enabled: PreemptionConfig reference unchanged": {
+			configurablePreemptions: true,
+			oldConfig:               "policy-a",
+			newConfig:               "policy-a",
+			wantRequeued:            false,
+		},
+		"ConfigurablePreemptions disabled: add PreemptionConfig reference": {
+			configurablePreemptions: false,
+			newConfig:               "policy-a",
+			wantRequeued:            false,
+		},
 	}
 
 	for name, tc := range testCases {
 		t.Run(name, func(t *testing.T) {
 			features.SetFeatureGateDuringTest(t, features.SchedulerLibraryDeepIntegration, tc.deepIntegration)
+			features.SetFeatureGateDuringTest(t, features.ConfigurablePreemptions, tc.configurablePreemptions)
 			ctx, log := utiltesting.ContextWithLog(t)
 
-			oldCQ := makeCQ(tc.oldValue)
-			newCQ := makeCQ(tc.newValue)
+			oldCQ := utiltestingapi.MakeClusterQueue(string(cqName))
+			newCQ := utiltestingapi.MakeClusterQueue(string(cqName))
+			if tc.oldValue != "" {
+				oldCQ.Annotation(kueue.PreferredAssignmentPlannerAnnotation, tc.oldValue)
+			}
+			if tc.newValue != "" {
+				newCQ.Annotation(kueue.PreferredAssignmentPlannerAnnotation, tc.newValue)
+			}
+			if tc.oldConfig != "" {
+				oldCQ.Annotation(kueuealpha.PreemptionConfigNameAnnotation, tc.oldConfig)
+			}
+			if tc.newConfig != "" {
+				newCQ.Annotation(kueuealpha.PreemptionConfigNameAnnotation, tc.newConfig)
+			}
 			wl := utiltestingapi.MakeWorkload("wl", "default").Queue(lqName).Obj()
 			wlKey := workload.Key(wl)
 
@@ -1238,7 +1272,7 @@ func TestClusterQueueUpdateAssignmentPlannerRequeue(t *testing.T) {
 			)
 			r := NewClusterQueueReconciler(cl, qManager, cqCache)
 
-			r.Create(event.TypedCreateEvent[*kueue.ClusterQueue]{Object: oldCQ})
+			r.Create(event.TypedCreateEvent[*kueue.ClusterQueue]{Object: oldCQ.Obj()})
 			// Drain any requeue notifications generated during initial setup.
 			requeuer.ProcessRequeues(ctx)
 			lq := utiltestingapi.MakeLocalQueue(string(lqName), "default").ClusterQueue(string(cqName)).Obj()
@@ -1263,7 +1297,7 @@ func TestClusterQueueUpdateAssignmentPlannerRequeue(t *testing.T) {
 				t.Fatalf("Precondition: expected workload in inadmissible queue (-want,+got):\n%s", diff)
 			}
 
-			r.Update(event.TypedUpdateEvent[*kueue.ClusterQueue]{ObjectOld: oldCQ, ObjectNew: newCQ})
+			r.Update(event.TypedUpdateEvent[*kueue.ClusterQueue]{ObjectOld: oldCQ.Obj(), ObjectNew: newCQ.Obj()})
 			requeuer.ProcessRequeues(ctx)
 
 			var wantActive, wantInadmissible map[kueue.ClusterQueueReference][]workload.Reference
