@@ -4086,6 +4086,41 @@ var _ = ginkgo.Describe("Scheduler", func() {
 			behavioral.ExpectWorkloadsToBePending(ctx, k8sClient, wlAfterDelete)
 		})
 	})
+	ginkgo.It("Should retry pending workloads after deleting a borrowing child Cohort", func() {
+		ginkgo.By("Creating a root Cohort and a child Cohort")
+		root := utiltestingapi.MakeCohort("").GeneratedName("root-").Obj()
+		behavioral.MustCreate(ctx, k8sClient, root)
+		ginkgo.DeferCleanup(behavioral.ExpectObjectToBeDeleted[*kueue.Cohort], ctx, k8sClient, root, true)
+		child := utiltestingapi.MakeCohort("").GeneratedName("child-").
+			Parent(kueue.CohortReference(root.Name)).
+			Obj()
+		behavioral.MustCreate(ctx, k8sClient, child)
+		ginkgo.DeferCleanup(behavioral.ExpectObjectToBeDeleted[*kueue.Cohort], ctx, k8sClient, child, true)
+
+		ginkgo.By("Creating a ClusterQueue with 5 CPU in each Cohort")
+		rootCQ := createQueue(utiltestingapi.MakeClusterQueue("root-cq").
+			Cohort(kueue.CohortReference(root.Name)).
+			ResourceGroup(*utiltestingapi.MakeFlavorQuotas(onDemandFlavor.Name).Resource(corev1.ResourceCPU, "5").Obj()).
+			Obj())
+		childCQ := createQueue(utiltestingapi.MakeClusterQueue("child-cq").
+			Cohort(kueue.CohortReference(child.Name)).
+			ResourceGroup(*utiltestingapi.MakeFlavorQuotas(onDemandFlavor.Name).Resource(corev1.ResourceCPU, "5").Obj()).
+			Obj())
+
+		ginkgo.By("Admitting a child workload that borrows 3 CPU from the root tree")
+		borrowingWorkload := createWorkloadWithPriority(kueue.LocalQueueName(childCQ.Name), "8", 0)
+		behavioral.ExpectWorkloadsToBeAdmitted(ctx, k8sClient, borrowingWorkload)
+
+		ginkgo.By("Waiting until a 5 CPU workload in the root tree is inadmissible")
+		pendingWorkload := createWorkloadWithPriority(kueue.LocalQueueName(rootCQ.Name), "5", 0)
+		behavioral.ExpectPendingWorkloadsMetric(rootCQ, 0, 1)
+
+		ginkgo.By("Deleting the borrowing child Cohort")
+		behavioral.ExpectObjectToBeDeleted(ctx, k8sClient, child, true)
+
+		ginkgo.By("Checking that the freed quota is used and the borrowing workload stays admitted")
+		behavioral.ExpectWorkloadsToBeAdmitted(ctx, k8sClient, pendingWorkload, borrowingWorkload)
+	})
 	ginkgo.When("Cohort lendingLimit caps sibling borrowing in hierarchy", func() {
 		var (
 			root     *kueue.Cohort
