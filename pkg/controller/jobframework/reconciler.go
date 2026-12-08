@@ -126,6 +126,11 @@ func (r *JobReconciler) CustomLabels() *metrics.CustomLabels {
 	return r.customLabels
 }
 
+// Cache returns the scheduler cache for integrations that look up ClusterQueues.
+func (r *JobReconciler) Cache() *schdcache.Cache {
+	return r.cache
+}
+
 func (r *JobReconciler) podsScheduledTrackingEnabled() bool {
 	return waitforpodsready.PodsScheduledTrackingEnabled(r.waitForPodsReadyConfig)
 }
