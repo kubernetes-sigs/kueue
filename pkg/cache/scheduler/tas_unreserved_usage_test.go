@@ -23,6 +23,9 @@ import (
 	"time"
 
 	"github.com/go-logr/logr"
+	"github.com/google/go-cmp/cmp"
+	"github.com/google/go-cmp/cmp/cmpopts"
+	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -34,6 +37,7 @@ import (
 	"sigs.k8s.io/kueue/pkg/constants"
 	coreindexer "sigs.k8s.io/kueue/pkg/controller/core/indexer"
 	"sigs.k8s.io/kueue/pkg/features"
+	"sigs.k8s.io/kueue/pkg/resources"
 	"sigs.k8s.io/kueue/pkg/util/tas"
 	utiltesting "sigs.k8s.io/kueue/pkg/util/testing"
 	utiltestingapi "sigs.k8s.io/kueue/pkg/util/testing/v1beta2"
@@ -179,9 +183,9 @@ func TestDeleteClusterQueueReleasesTASReservation(t *testing.T) {
 			pod := makePod("old-pod", "ns", "node-a", "1")
 			pod.Annotations = map[string]string{kueue.WorkloadAnnotation: wl.Name}
 			cache.tasCache.UpdateTASPodUsage(pod, log)
-			reserved := map[workload.Reference]*workload.Info{ref: cache.hm.ClusterQueue("old-cq").Workloads[ref]}
-			if got := cache.tasCache.nonTasUsageCache.unreservedTASUsage(reserved); len(got) != 0 {
-				t.Fatalf("bound Pod was double-counted before ClusterQueue deletion: %v", got)
+			gotUsage, _ := cache.tasCache.unreservedTASUsageAndPods()
+			if diff := cmp.Diff(map[string]resources.Requests{}, gotUsage, cmpopts.EquateEmpty(), cmp.Comparer(resources.Equal)); diff != "" {
+				t.Fatalf("bound Pod was double-counted before ClusterQueue deletion (-want,+got):\n%s", diff)
 			}
 
 			cache.DeleteClusterQueue(cq)
@@ -191,6 +195,10 @@ func TestDeleteClusterQueueReleasesTASReservation(t *testing.T) {
 				}
 				if _, found := cache.workloadAssignedQueues[ref]; !found {
 					t.Fatal("disabled residual accounting changed ClusterQueue deletion assignment cleanup")
+				}
+				if diff := cmp.Diff(tasReservations{}, cache.tasCache.reservations, cmpopts.EquateEmpty(),
+					cmp.AllowUnexported(tasReservation{}, tasReservationOwnerIndex{})); diff != "" {
+					t.Fatalf("disabled residual accounting listed reservations (-want,+got):\n%s", diff)
 				}
 				return
 			}
@@ -203,13 +211,226 @@ func TestDeleteClusterQueueReleasesTASReservation(t *testing.T) {
 			if _, found := cache.workloadAssignedQueues[ref]; found {
 				t.Fatal("deleted ClusterQueue left the Workload assignment in the cache")
 			}
-			usage := cache.tasCache.nonTasUsageCache.unreservedTASUsage(nil)["node-a"]
-			if usage.ResourceValue(corev1.ResourceCPU).CmpInt64(1000) != 0 || usage.ResourceValue(corev1.ResourcePods).CmpInt64(1) != 0 {
-				t.Fatalf("residual bound Pod usage=%v, want one CPU and one Pod slot", usage)
+			wantUsage := map[string]resources.Requests{
+				"node-a": resources.NewRequestsFromMap(map[corev1.ResourceName]int64{corev1.ResourceCPU: 1000, corev1.ResourcePods: 1}),
+			}
+			gotUsage, _ = cache.tasCache.unreservedTASUsageAndPods()
+			if diff := cmp.Diff(wantUsage, gotUsage, cmpopts.EquateEmpty(), cmp.Comparer(resources.Equal)); diff != "" {
+				t.Fatalf("unexpected residual usage of the bound Pod after ClusterQueue deletion (-want,+got):\n%s", diff)
 			}
 			cache.tasCache.DeleteTASPodUsageByKey(client.ObjectKeyFromObject(pod), log)
-			if got := cache.tasCache.nonTasUsageCache.unreservedTASUsage(nil); len(got) != 0 {
-				t.Fatalf("residual usage after Pod deletion=%v, want none", got)
+			gotUsage, _ = cache.tasCache.unreservedTASUsageAndPods()
+			if diff := cmp.Diff(map[string]resources.Requests{}, gotUsage, cmpopts.EquateEmpty(), cmp.Comparer(resources.Equal)); diff != "" {
+				t.Fatalf("unexpected residual usage after Pod deletion (-want,+got):\n%s", diff)
+			}
+		})
+	}
+}
+
+func TestSnapshotResidualTASPods(t *testing.T) {
+	now := time.Now()
+	jobGVK := batchv1.SchemeGroupVersion.WithKind("Job")
+	topology := utiltestingapi.MakeDefaultOneLevelTopology("topology")
+	flavorA := utiltestingapi.MakeResourceFlavor("tas-a").TopologyName("topology").Obj()
+	flavorB := utiltestingapi.MakeResourceFlavor("tas-b").TopologyName("topology").Obj()
+	cq := utiltestingapi.MakeClusterQueue("cq").
+		ResourceGroup(
+			*utiltestingapi.MakeFlavorQuotas("tas-a").Resource(corev1.ResourceCPU, "4").Obj(),
+			*utiltestingapi.MakeFlavorQuotas("tas-b").Resource(corev1.ResourceCPU, "4").Obj(),
+		).
+		Obj()
+	topologyAssignment := utiltestingapi.MakeTopologyAssignment([]string{corev1.LabelHostname}).
+		Domain(utiltestingapi.MakeTopologyDomainAssignment([]string{"node-a"}, 1).Obj()).
+		Obj()
+	topologyAssignmentNodeB := utiltestingapi.MakeTopologyAssignment([]string{corev1.LabelHostname}).
+		Domain(utiltestingapi.MakeTopologyDomainAssignment([]string{"node-b"}, 1).Obj()).
+		Obj()
+	mainPodSet := utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 1).
+		Request(corev1.ResourceCPU, "1").
+		RequiredTopologyRequest(corev1.LabelHostname).
+		Obj()
+	mainOnFlavorA := utiltestingapi.MakePodSetAssignment(kueue.DefaultPodSetName).
+		Assignment(corev1.ResourceCPU, "tas-a", "1").
+		TopologyAssignment(topologyAssignment).
+		Obj()
+	mainOnFlavorANodeB := utiltestingapi.MakePodSetAssignment(kueue.DefaultPodSetName).
+		Assignment(corev1.ResourceCPU, "tas-a", "1").
+		TopologyAssignment(topologyAssignmentNodeB).
+		Obj()
+	otherPodSet := utiltestingapi.MakePodSet("other", 1).
+		Request(corev1.ResourceCPU, "1").
+		RequiredTopologyRequest(corev1.LabelHostname).
+		Obj()
+	otherOnFlavorB := utiltestingapi.MakePodSetAssignment("other").
+		Assignment(corev1.ResourceCPU, "tas-b", "1").
+		TopologyAssignment(topologyAssignment).
+		Obj()
+	baseWorkload := utiltestingapi.MakeWorkload("wl", "ns").
+		OwnerReference(jobGVK, "job", "job-uid").
+		PodSets(*mainPodSet).
+		ReserveQuotaAt(utiltestingapi.MakeAdmission("cq").PodSets(mainOnFlavorA).Obj(), now)
+	ownedByOtherJob := utiltestingapi.MakeWorkload("wl", "ns").
+		OwnerReference(jobGVK, "job", "other-job-uid").
+		PodSets(*mainPodSet).
+		ReserveQuotaAt(utiltestingapi.MakeAdmission("cq").PodSets(mainOnFlavorA).Obj(), now)
+	movedToNodeB := utiltestingapi.MakeWorkload("wl", "ns").
+		OwnerReference(jobGVK, "job", "job-uid").
+		PodSets(*mainPodSet).
+		ReserveQuotaAt(utiltestingapi.MakeAdmission("cq").PodSets(mainOnFlavorANodeB).Obj(), now)
+	onTwoFlavors := utiltestingapi.MakeWorkload("wl", "ns").
+		OwnerReference(jobGVK, "job", "job-uid").
+		PodSets(*mainPodSet, *otherPodSet).
+		ReserveQuotaAt(utiltestingapi.MakeAdmission("cq").PodSets(mainOnFlavorA, otherOnFlavorB).Obj(), now)
+	replacementSlice := baseWorkload.Clone().Name("replacement").Annotation(kueue.WorkloadSliceNameAnnotation, "wl")
+	pod := testingpod.MakePod("pod", "ns").
+		NodeName("node-a").
+		Request(corev1.ResourceCPU, "1").
+		Annotation(kueue.WorkloadAnnotation, "wl").
+		OwnerReferenceWithUID("job", jobGVK, "job-uid").
+		Obj()
+	pod.Labels = map[string]string{constants.PodSetLabel: string(kueue.DefaultPodSetName)}
+	pod.Spec.NodeSelector = map[string]string{corev1.LabelHostname: "node-a"}
+	podKey := client.ObjectKeyFromObject(pod)
+
+	cases := map[string]struct {
+		workloads        []*kueue.Workload
+		deletedFlavors   []*kueue.ResourceFlavor
+		deleteTopology   bool
+		updatedWorkloads []*kueue.Workload
+		deletedWorkloads []*kueue.Workload
+		// recreateDeleted adds the deleted flavors and Topology again.
+		recreateDeleted  bool
+		wantResidualPods []client.ObjectKey
+	}{
+		"Pod of a Workload with a TAS reservation is covered": {
+			workloads: []*kueue.Workload{baseWorkload.Clone().Obj()},
+		},
+		"Pod is residual after its Workload is deleted": {
+			workloads:        []*kueue.Workload{baseWorkload.Clone().Obj()},
+			deletedWorkloads: []*kueue.Workload{baseWorkload.Clone().Obj()},
+			wantResidualPods: []client.ObjectKey{podKey},
+		},
+		"Pod is residual after its Workload is updated to another owner": {
+			workloads:        []*kueue.Workload{baseWorkload.Clone().Obj()},
+			updatedWorkloads: []*kueue.Workload{ownedByOtherJob.Clone().Obj()},
+			wantResidualPods: []client.ObjectKey{podKey},
+		},
+		"Pod is covered after its Workload is updated to its owner": {
+			workloads:        []*kueue.Workload{ownedByOtherJob.Clone().Obj()},
+			updatedWorkloads: []*kueue.Workload{baseWorkload.Clone().Obj()},
+		},
+		"Pod is residual after its Workload is updated to another hostname": {
+			workloads:        []*kueue.Workload{baseWorkload.Clone().Obj()},
+			updatedWorkloads: []*kueue.Workload{movedToNodeB.Clone().Obj()},
+			wantResidualPods: []client.ObjectKey{podKey},
+		},
+		"Pod is covered after its Workload is updated to its hostname": {
+			workloads:        []*kueue.Workload{movedToNodeB.Clone().Obj()},
+			updatedWorkloads: []*kueue.Workload{baseWorkload.Clone().Obj()},
+		},
+		"Pod named after the original Workload is covered by the reservation of a replacement slice": {
+			workloads: []*kueue.Workload{replacementSlice.Clone().Obj()},
+		},
+		"Pod named after the original Workload is residual after the replacement slice is deleted": {
+			workloads:        []*kueue.Workload{replacementSlice.Clone().Obj()},
+			deletedWorkloads: []*kueue.Workload{replacementSlice.Clone().Obj()},
+			wantResidualPods: []client.ObjectKey{podKey},
+		},
+		"Pod stays covered by a replacement slice after the Workload that it is named after is deleted": {
+			workloads: []*kueue.Workload{
+				replacementSlice.Clone().Obj(),
+				baseWorkload.Clone().Obj(),
+			},
+			deletedWorkloads: []*kueue.Workload{baseWorkload.Clone().Obj()},
+		},
+		"Pod is residual after the TAS flavor of its Workload is deleted": {
+			workloads:        []*kueue.Workload{baseWorkload.Clone().Obj()},
+			deletedFlavors:   []*kueue.ResourceFlavor{flavorA},
+			wantResidualPods: []client.ObjectKey{podKey},
+		},
+		"Pod is residual after its Workload is updated without its TAS flavor": {
+			workloads:        []*kueue.Workload{baseWorkload.Clone().Obj()},
+			deletedFlavors:   []*kueue.ResourceFlavor{flavorA},
+			updatedWorkloads: []*kueue.Workload{baseWorkload.Clone().Obj()},
+			wantResidualPods: []client.ObjectKey{podKey},
+		},
+		"Pod is covered after one of the two TAS flavors of its Workload is deleted": {
+			workloads:      []*kueue.Workload{onTwoFlavors.Clone().Obj()},
+			deletedFlavors: []*kueue.ResourceFlavor{flavorB},
+		},
+		"Pod is covered after the TAS flavor of its Workload is created again": {
+			workloads:       []*kueue.Workload{baseWorkload.Clone().Obj()},
+			deletedFlavors:  []*kueue.ResourceFlavor{flavorA},
+			recreateDeleted: true,
+		},
+		"Pod is residual after the Topology is deleted": {
+			workloads:        []*kueue.Workload{baseWorkload.Clone().Obj()},
+			deleteTopology:   true,
+			wantResidualPods: []client.ObjectKey{podKey},
+		},
+		"Pod is covered after the Topology is created again": {
+			workloads:       []*kueue.Workload{baseWorkload.Clone().Obj()},
+			deleteTopology:  true,
+			recreateDeleted: true,
+		},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			ctx, log := utiltesting.ContextWithLog(t)
+			clientBuilder := utiltesting.NewClientBuilder()
+			if err := utiltesting.AsIndexer(clientBuilder).IndexField(ctx, &corev1.LimitRange{},
+				coreindexer.LimitRangeHasContainerOrPodType, coreindexer.IndexLimitRangeHasContainerOrPodType); err != nil {
+				t.Fatalf("Failed to set up the client indexes: %v", err)
+			}
+			cache := New(clientBuilder.Build())
+			cache.AddOrUpdateTopology(log, topology)
+			cache.AddOrUpdateResourceFlavor(log, flavorA)
+			cache.AddOrUpdateResourceFlavor(log, flavorB)
+			if err := cache.AddClusterQueue(ctx, cq); err != nil {
+				t.Fatalf("Failed to add the ClusterQueue: %v", err)
+			}
+			for _, wl := range tc.workloads {
+				if !cache.AddOrUpdateWorkload(ctx, log, wl) {
+					t.Fatalf("Failed to add Workload %s to the cache", wl.Name)
+				}
+			}
+			cache.TASCache().UpdateTASPodUsage(pod, log)
+
+			for _, flavor := range tc.deletedFlavors {
+				cache.DeleteResourceFlavor(log, flavor)
+			}
+			if tc.deleteTopology {
+				cache.DeleteTopology(log, kueue.TopologyReference(topology.Name))
+			}
+			for _, wl := range tc.updatedWorkloads {
+				if !cache.AddOrUpdateWorkload(ctx, log, wl) {
+					t.Fatalf("Failed to update Workload %s in the cache", wl.Name)
+				}
+			}
+			for _, wl := range tc.deletedWorkloads {
+				if err := cache.DeleteWorkload(log, workload.Key(wl)); err != nil {
+					t.Fatalf("Failed to delete Workload %s from the cache: %v", wl.Name, err)
+				}
+			}
+			if tc.recreateDeleted {
+				for _, flavor := range tc.deletedFlavors {
+					cache.AddOrUpdateResourceFlavor(log, flavor)
+				}
+				if tc.deleteTopology {
+					cache.AddOrUpdateTopology(log, topology)
+				}
+			}
+
+			snapshot, err := cache.Snapshot(ctx)
+			if err != nil {
+				t.Fatalf("Failed to take a snapshot: %v", err)
+			}
+			gotResidualPods := make([]client.ObjectKey, 0, len(snapshot.residualTASPods))
+			for _, pod := range snapshot.residualTASPods {
+				gotResidualPods = append(gotResidualPods, pod.podKey)
+			}
+			if diff := cmp.Diff(tc.wantResidualPods, gotResidualPods, cmpopts.EquateEmpty()); diff != "" {
+				t.Errorf("Unexpected residual Pods in the snapshot (-want,+got):\n%s", diff)
 			}
 		})
 	}
@@ -321,7 +542,7 @@ func TestUnreservedTASPodUsage(t *testing.T) {
 	}
 	cache.updateTAS(pod, log)
 
-	assertUsage := func(reserved map[workload.Reference]*workload.Info, cpu, pods int64) {
+	assertUsage := func(reserved tasReservations, cpu, pods int64) {
 		t.Helper()
 		usage := cache.unreservedTASUsage(reserved)["node-a"]
 		if cpu == 0 && pods == 0 {
@@ -336,8 +557,12 @@ func TestUnreservedTASPodUsage(t *testing.T) {
 	}
 
 	assertUsage(nil, 2000, 1)
-	assertUsage(map[workload.Reference]*workload.Info{"other/wl": {Obj: &kueue.Workload{}}}, 2000, 1)
-	assertUsage(map[workload.Reference]*workload.Info{"ns/wl": {Obj: &kueue.Workload{}}}, 0, 0)
+	otherNamespace := make(tasReservations)
+	otherNamespace.add(&workload.Info{Obj: utiltestingapi.MakeWorkload("wl", "other").Obj()})
+	assertUsage(otherNamespace, 2000, 1)
+	sameNamespace := make(tasReservations)
+	sameNamespace.add(&workload.Info{Obj: utiltestingapi.MakeWorkload("wl", "ns").Obj()})
+	assertUsage(sameNamespace, 0, 0)
 	// Reservation release is detected on the next snapshot without a Pod event.
 	assertUsage(nil, 2000, 1)
 
@@ -353,7 +578,6 @@ func TestUnreservedTASPodUsage(t *testing.T) {
 }
 
 func TestUnreservedTASUsage(t *testing.T) {
-	features.SetFeatureGateDuringTest(t, features.TopologyAwareScheduling, true)
 	features.SetFeatureGateDuringTest(t, features.TASResidualPodAccounting, true)
 	primary := workload.PodSetResources{
 		Name: kueue.DefaultPodSetName,
@@ -429,9 +653,8 @@ func TestUnreservedTASUsage(t *testing.T) {
 				pod.Spec.NodeSelector = map[string]string{corev1.LabelHostname: hostname}
 			}
 			cache.updateTAS(pod, log)
-			reserved := map[workload.Reference]*workload.Info{
-				workload.Key(wl): {Obj: wl, TotalRequests: tc.reservations},
-			}
+			reserved := make(tasReservations)
+			reserved.add(&workload.Info{Obj: wl, TotalRequests: tc.reservations})
 
 			usage, residual := cache.unreservedTASUsageAndPods(reserved)
 			if got := len(residual); got != int(tc.wantResidual) {
@@ -488,7 +711,8 @@ func TestUnreservedTASUsageWithoutPrimaryReference(t *testing.T) {
 				pod.Namespace = tc.namespace
 			}
 			cache.updateTAS(pod, logr.Discard())
-			reserved := map[workload.Reference]*workload.Info{workload.Key(wl): {Obj: wl}}
+			reserved := make(tasReservations)
+			reserved.add(&workload.Info{Obj: wl})
 			usage, residual := cache.unreservedTASUsageAndPods(reserved)
 			if tc.wantCovered {
 				if len(usage) != 0 || len(residual) != 0 {
@@ -535,7 +759,9 @@ func TestUnreservedTASUsageAggregatesPodsAcrossNodesAndWorkloads(t *testing.T) {
 	if got := usage["node-b"].ResourceValue(corev1.ResourceCPU); got.CmpInt64(1000) != 0 {
 		t.Fatalf("node-b residual CPU=%v, want 1000", got)
 	}
-	usage = cache.unreservedTASUsage(map[workload.Reference]*workload.Info{"ns/old": {Obj: &kueue.Workload{}}})
+	reserved := make(tasReservations)
+	reserved.add(&workload.Info{Obj: utiltestingapi.MakeWorkload("old", "ns").Obj()})
+	usage = cache.unreservedTASUsage(reserved)
 	if _, found := usage["node-a"]; found {
 		t.Fatalf("active reservation was double-counted on node-a: %v", usage["node-a"])
 	}
@@ -572,7 +798,9 @@ func TestTASPodUsageChangeFreesNode(t *testing.T) {
 	if got := cache.updateTAS(pod, log); got != "node-a" {
 		t.Fatalf("reservation change freed node %q, want node-a", got)
 	}
-	if usage := cache.unreservedTASUsage(map[workload.Reference]*workload.Info{"ns/new": {Obj: &kueue.Workload{}}}); len(usage) != 0 {
+	reserved := make(tasReservations)
+	reserved.add(&workload.Info{Obj: utiltestingapi.MakeWorkload("new", "ns").Obj()})
+	if usage := cache.unreservedTASUsage(reserved); len(usage) != 0 {
 		t.Fatalf("Pod covered by new reservation was double-counted: %v", usage)
 	}
 	pod.Spec.NodeName = "node-b"
@@ -583,11 +811,11 @@ func TestTASPodUsageChangeFreesNode(t *testing.T) {
 
 func BenchmarkUnreservedTASUsage(b *testing.B) {
 	cache := &nonTasUsageCache{}
-	reserved := make(map[workload.Reference]*workload.Info)
+	reserved := make(tasReservations)
 	for i := range 1000 {
 		name := fmt.Sprintf("wl-%d", i)
 		if i%2 == 0 {
-			reserved[workload.NewReference("ns", name)] = &workload.Info{Obj: &kueue.Workload{}}
+			reserved.add(&workload.Info{Obj: utiltestingapi.MakeWorkload(name, "ns").Obj()})
 		}
 		pod := makePod(fmt.Sprintf("pod-%d", i), "ns", "node-a", "1")
 		pod.Annotations = map[string]string{kueue.WorkloadAnnotation: name}
@@ -613,9 +841,8 @@ func BenchmarkUnreservedTASUsageForPodGroup(b *testing.B) {
 					APIVersion: corev1.SchemeGroupVersion.String(), Kind: "Pod", UID: pod.UID,
 				})
 			}
-			reserved := map[workload.Reference]*workload.Info{
-				"ns/group": {Obj: &kueue.Workload{OwnerReferences: owners}},
-			}
+			reserved := make(tasReservations)
+			reserved.add(&workload.Info{Obj: &kueue.Workload{Namespace: "ns", Name: "group", OwnerReferences: owners}})
 			b.ResetTimer()
 			for range b.N {
 				cache.unreservedTASUsage(reserved)
@@ -783,7 +1010,9 @@ func TestDeletedTASWorkloadSliceIntentSharedAlias(t *testing.T) {
 		cache.updateTAS(pod, logr.Discard())
 		pods = append(pods, pod)
 	}
-	if usage := cache.unreservedTASUsage(map[workload.Reference]*workload.Info{workload.Key(wl): {Obj: wl}}); len(usage) != 0 {
+	reserved := make(tasReservations)
+	reserved.add(&workload.Info{Obj: wl})
+	if usage := cache.unreservedTASUsage(reserved); len(usage) != 0 {
 		t.Fatalf("shared alias double-counted reserved Pods: %v", usage)
 	}
 	wl.Status.Conditions = []metav1.Condition{{Type: kueue.WorkloadEvicted, Status: metav1.ConditionTrue}}
@@ -956,8 +1185,9 @@ func TestUnreservedTASUsageForMixedPodGroupOwners(t *testing.T) {
 			})
 		}
 	}
-	active := &kueue.Workload{OwnerReferences: owners}
-	reserved := map[workload.Reference]*workload.Info{"ns/group": {Obj: active}}
+	active := &kueue.Workload{Namespace: "ns", Name: "group", OwnerReferences: owners}
+	reserved := make(tasReservations)
+	reserved.add(&workload.Info{Obj: active})
 	usage := cache.unreservedTASUsage(reserved)["node-a"]
 	if usage == nil || usage.ResourceValue(corev1.ResourceCPU).CmpInt64(1000) != 0 ||
 		usage.ResourceValue(corev1.ResourcePods).CmpInt64(1) != 0 {
@@ -966,6 +1196,7 @@ func TestUnreservedTASUsageForMixedPodGroupOwners(t *testing.T) {
 	active.OwnerReferences = append(active.OwnerReferences, metav1.OwnerReference{
 		APIVersion: corev1.SchemeGroupVersion.String(), Kind: "Pod", UID: "pod-31",
 	})
+	reserved.add(&workload.Info{Obj: active})
 	if got := cache.unreservedTASUsage(reserved); len(got) != 0 {
 		t.Fatalf("all Pod owners are covered, residual usage=%v", got)
 	}
@@ -977,12 +1208,14 @@ func TestUnreservedTASUsageForReplacementOwner(t *testing.T) {
 	pod.Annotations = map[string]string{kueue.WorkloadAnnotation: "wl"}
 	pod.OwnerReferences = []metav1.OwnerReference{{APIVersion: "batch/v1", Kind: "Job", UID: "old-job", Controller: new(true)}}
 	cache.updateTAS(pod, logr.Discard())
-	active := &kueue.Workload{OwnerReferences: []metav1.OwnerReference{{APIVersion: "batch/v1", Kind: "Job", UID: "new-job"}}}
-	reserved := map[workload.Reference]*workload.Info{"ns/wl": {Obj: active}}
+	active := &kueue.Workload{Namespace: "ns", Name: "wl", OwnerReferences: []metav1.OwnerReference{{APIVersion: "batch/v1", Kind: "Job", UID: "new-job"}}}
+	reserved := make(tasReservations)
+	reserved.add(&workload.Info{Obj: active})
 	if got := cache.unreservedTASUsage(reserved)["node-a"].ResourceValue(corev1.ResourceCPU); got.CmpInt64(1000) != 0 {
 		t.Fatalf("old owner's residual CPU=%v, want 1000", got)
 	}
 	active.OwnerReferences[0].UID = "old-job"
+	reserved.add(&workload.Info{Obj: active})
 	if usage := cache.unreservedTASUsage(reserved); len(usage) != 0 {
 		t.Fatalf("Pod covered by its own active reservation was double-counted: %v", usage)
 	}
@@ -994,12 +1227,14 @@ func TestUnreservedTASUsageForPodGroupReplacement(t *testing.T) {
 	pod.UID = "old-pod-uid"
 	pod.Annotations = map[string]string{kueue.WorkloadAnnotation: "wl"}
 	cache.updateTAS(pod, logr.Discard())
-	active := &kueue.Workload{OwnerReferences: []metav1.OwnerReference{{APIVersion: "v1", Kind: "Pod", UID: "new-pod-uid"}}}
-	reserved := map[workload.Reference]*workload.Info{"ns/wl": {Obj: active}}
+	active := &kueue.Workload{Namespace: "ns", Name: "wl", OwnerReferences: []metav1.OwnerReference{{APIVersion: "v1", Kind: "Pod", UID: "new-pod-uid"}}}
+	reserved := make(tasReservations)
+	reserved.add(&workload.Info{Obj: active})
 	if got := cache.unreservedTASUsage(reserved)["node-a"].ResourceValue(corev1.ResourcePods); got.CmpInt64(1) != 0 {
 		t.Fatalf("old PodGroup member residual Pod count=%v, want 1", got)
 	}
 	active.OwnerReferences[0].UID = pod.UID
+	reserved.add(&workload.Info{Obj: active})
 	if usage := cache.unreservedTASUsage(reserved); len(usage) != 0 {
 		t.Fatalf("PodGroup member covered by reservation was double-counted: %v", usage)
 	}
@@ -1018,11 +1253,13 @@ func TestUnreservedTASUsageForSliceReplacement(t *testing.T) {
 		Namespace: "ns", Name: "replacement-slice",
 		Annotations:     map[string]string{kueue.WorkloadSliceNameAnnotation: "original-slice"},
 		OwnerReferences: []metav1.OwnerReference{{APIVersion: "batch/v1", Kind: "Job", UID: "job-uid"}}}
-	reserved := map[workload.Reference]*workload.Info{"ns/replacement-slice": {Obj: active}}
+	reserved := make(tasReservations)
+	reserved.add(&workload.Info{Obj: active})
 	if got := cache.unreservedTASUsage(reserved); len(got) != 0 {
 		t.Fatalf("slice replacement double-counted its old bound Pod: %v", got)
 	}
 	active.OwnerReferences[0].UID = "different-job"
+	reserved.add(&workload.Info{Obj: active})
 	if got := cache.unreservedTASUsage(reserved)["node-a"].ResourceValue(corev1.ResourceCPU); got.CmpInt64(1000) != 0 {
 		t.Fatalf("different owner's residual CPU=%v, want 1000", got)
 	}
@@ -1038,7 +1275,8 @@ func TestUnreservedTASUsageForConcurrentAdmissionVariant(t *testing.T) {
 		OwnerReferences: []metav1.OwnerReference{{
 			APIVersion: kueue.SchemeGroupVersion.String(), Kind: "Workload", Name: "parent", UID: "parent-uid",
 		}}}
-	reserved := map[workload.Reference]*workload.Info{"ns/variant": {Obj: variant}}
+	reserved := make(tasReservations)
+	reserved.add(&workload.Info{Obj: variant})
 	if got := cache.unreservedTASUsage(reserved); len(got) != 0 {
 		t.Fatalf("variant double-counted its parent's bound Pod: %v", got)
 	}

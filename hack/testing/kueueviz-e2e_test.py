@@ -43,7 +43,7 @@ class KueueVizE2ETest(unittest.TestCase):
             root = Path(temp)
             scripts = root / "hack/testing"
             scripts.mkdir(parents=True)
-            for name in ("backend", "local", "rbac-bypass"):
+            for name in ("backend", "local", "rbac-bypass", "common"):
                 filename = f"e2e-kueueviz-{name}.sh"
                 shutil.copy2(ROOT / "hack/testing" / filename, scripts / filename)
             for directory in ("cmd/kueueviz/backend/bin", "cmd/kueueviz/frontend",
@@ -217,7 +217,7 @@ elif name == "kubectl":
         print("https://api.example.test")
     elif args[:2] == ["get", "pod"]:
         sys.exit(1)
-    elif args[0] == "apply":
+    elif args[0] == "apply" or (args[0] == "create" and args[-2:] == ["-f", "-"]):
         sys.stdin.read()
 elif name == "curl":
     wait_for_backend()
@@ -340,6 +340,8 @@ while True:
                     self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
                     self.assertEqual(events, ["create", "prepare", "load", "deploy", "artifacts", "cleanup"])
                     self.assertIn("SECURE: the backend denied", result.stdout)
+                    for namespace in ("kueueviz-pagination-a", "kueueviz-pagination-b"):
+                        self.assertIn(["kubectl", "create", "namespace", namespace], commands)
                     self.assertTrue(any(c[:3] == ["kubectl", "auth", "can-i"] for c in commands))
                     self.assertTrue(any(c[:3] == ["kubectl", "get", "pod"] and
                                         "--kubeconfig=/dev/null" in c for c in commands))

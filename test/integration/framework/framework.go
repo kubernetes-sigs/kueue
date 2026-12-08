@@ -19,13 +19,17 @@ package framework
 import (
 	"context"
 	"crypto/tls"
+	"errors"
 	"fmt"
+	"io"
 	"net"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	kfmpi "github.com/kubeflow/mpi-operator/pkg/apis/kubeflow/v2beta1"
@@ -104,50 +108,127 @@ var setupLoggerGetObservedLogs = sync.OnceValue(func() *observer.ObservedLogs {
 	return observedLogs
 })
 
+const maxEnvStartAttempts = 3
+
+type tailBuffer struct {
+	mu  sync.Mutex
+	buf []byte
+	max int
+}
+
+func (b *tailBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if len(p) >= b.max {
+		b.buf = append(b.buf[:0], p[len(p)-b.max:]...)
+		return len(p), nil
+	}
+	if overflow := len(b.buf) + len(p) - b.max; overflow > 0 {
+		copy(b.buf, b.buf[overflow:])
+		b.buf = b.buf[:len(b.buf)-overflow]
+	}
+	b.buf = append(b.buf, p...)
+	return len(p), nil
+}
+
+func (b *tailBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return string(b.buf)
+}
+
+func isTransientEnvStartErr(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, syscall.ECONNRESET) ||
+		errors.Is(err, syscall.ECONNREFUSED) ||
+		errors.Is(err, syscall.EPIPE) ||
+		errors.Is(err, io.EOF) ||
+		errors.Is(err, io.ErrUnexpectedEOF) {
+		return true
+	}
+	var netErr net.Error
+	return errors.As(err, &netErr) && netErr.Timeout()
+}
+
+func (f *Framework) newTestEnv() (*envtest.Environment, *tailBuffer) {
+	ginkgo.GinkgoHelper()
+	baseCrdPath := filepath.Join(behavioral.ProjectBaseDir, "config", "components", "crd", "_output")
+	testEnv := &envtest.Environment{
+		Scheme:                  runtime.NewScheme(),
+		CRDs:                    f.DepCRDs,
+		CRDDirectoryPaths:       slices.Concat(f.DepCRDPaths, []string{baseCrdPath}),
+		ErrorIfCRDPathMissing:   true,
+		ControlPlaneStopTimeout: 90 * time.Second,
+	}
+	// Keep conversion webhook type registration local to this environment so
+	// independent control planes can start concurrently without mutating a shared scheme.
+	err := kueue.AddToScheme(testEnv.Scheme)
+	gomega.Expect(err).NotTo(gomega.HaveOccurred())
+	err = kueuealpha.AddToScheme(testEnv.Scheme)
+	gomega.Expect(err).NotTo(gomega.HaveOccurred())
+
+	if len(f.WebhookPath) > 0 {
+		testEnv.WebhookInstallOptions.Paths = []string{f.WebhookPath}
+	}
+
+	if len(f.APIServerFeatureGates) > 0 {
+		testEnv.ControlPlane.GetAPIServer().Configure().Append("feature-gates", strings.Join(f.APIServerFeatureGates, ","))
+	}
+
+	if len(f.APIServerRuntimeConfig) > 0 {
+		testEnv.ControlPlane.GetAPIServer().Configure().Append("runtime-config", strings.Join(f.APIServerRuntimeConfig, ","))
+	}
+
+	if len(f.APIServerAdmissionPlugins) > 0 {
+		testEnv.ControlPlane.GetAPIServer().Configure().Append("enable-admission-plugins", strings.Join(f.APIServerAdmissionPlugins, ","))
+	}
+
+	var apiServerErr *tailBuffer
+	if level, err := strconv.Atoi(os.Getenv("API_LOG_LEVEL")); err == nil && level > 0 {
+		testEnv.ControlPlane.GetAPIServer().Configure().Append("v", strconv.Itoa(level))
+		testEnv.ControlPlane.GetAPIServer().Out = ginkgo.GinkgoWriter
+		testEnv.ControlPlane.GetAPIServer().Err = ginkgo.GinkgoWriter
+	} else if !strings.EqualFold(os.Getenv("KUBEBUILDER_ATTACH_CONTROL_PLANE_OUTPUT"), "true") {
+		apiServerErr = &tailBuffer{max: 16 * 1024}
+		testEnv.ControlPlane.GetAPIServer().Err = apiServerErr
+	}
+
+	return testEnv, apiServerErr
+}
+
 func (f *Framework) Init() *rest.Config {
 	ginkgo.GinkgoHelper()
 	f.ObservedLogs = setupLoggerGetObservedLogs()
 
 	var cfg *rest.Config
 	ginkgo.By("bootstrapping test environment", func() {
-		baseCrdPath := filepath.Join(behavioral.ProjectBaseDir, "config", "components", "crd", "_output")
-		f.testEnv = &envtest.Environment{
-			Scheme:                  runtime.NewScheme(),
-			CRDs:                    f.DepCRDs,
-			CRDDirectoryPaths:       append(f.DepCRDPaths, baseCrdPath),
-			ErrorIfCRDPathMissing:   true,
-			ControlPlaneStopTimeout: 90 * time.Second,
+		var err error
+		for attempt := 1; attempt <= maxEnvStartAttempts; attempt++ {
+			var apiServerErr *tailBuffer
+			f.testEnv, apiServerErr = f.newTestEnv()
+			cfg, err = f.testEnv.Start()
+			if err == nil {
+				break
+			}
+			stopErr := f.testEnv.Stop()
+			f.testEnv = nil
+			if apiServerErr != nil {
+				if stderr := strings.TrimSpace(apiServerErr.String()); stderr != "" {
+					ginkgo.GinkgoLogr.Info("kube-apiserver stderr on failed bootstrap", "attempt", attempt, "stderr", stderr)
+				}
+			}
+			if stopErr != nil {
+				err = errors.Join(err, fmt.Errorf("failed to stop partially started test environment on attempt %d: %w", attempt, stopErr))
+				break
+			}
+			if !isTransientEnvStartErr(err) || attempt == maxEnvStartAttempts {
+				break
+			}
+			ginkgo.GinkgoLogr.Info("retrying test environment bootstrap after transient error", "attempt", attempt, "error", err)
+			time.Sleep(time.Duration(attempt) * time.Second)
 		}
-		// Keep conversion webhook type registration local to this environment so
-		// independent control planes can start concurrently without mutating a shared scheme.
-		err := kueue.AddToScheme(f.testEnv.Scheme)
-		gomega.Expect(err).NotTo(gomega.HaveOccurred())
-		err = kueuealpha.AddToScheme(f.testEnv.Scheme)
-		gomega.Expect(err).NotTo(gomega.HaveOccurred())
-
-		if len(f.WebhookPath) > 0 {
-			f.testEnv.WebhookInstallOptions.Paths = []string{f.WebhookPath}
-		}
-
-		if len(f.APIServerFeatureGates) > 0 {
-			f.testEnv.ControlPlane.GetAPIServer().Configure().Append("feature-gates", strings.Join(f.APIServerFeatureGates, ","))
-		}
-
-		if len(f.APIServerRuntimeConfig) > 0 {
-			f.testEnv.ControlPlane.GetAPIServer().Configure().Append("runtime-config", strings.Join(f.APIServerRuntimeConfig, ","))
-		}
-
-		if len(f.APIServerAdmissionPlugins) > 0 {
-			f.testEnv.ControlPlane.GetAPIServer().Configure().Append("enable-admission-plugins", strings.Join(f.APIServerAdmissionPlugins, ","))
-		}
-
-		if level, err := strconv.Atoi(os.Getenv("API_LOG_LEVEL")); err == nil && level > 0 {
-			f.testEnv.ControlPlane.GetAPIServer().Configure().Append("v", strconv.Itoa(level))
-			f.testEnv.ControlPlane.GetAPIServer().Out = ginkgo.GinkgoWriter
-			f.testEnv.ControlPlane.GetAPIServer().Err = ginkgo.GinkgoWriter
-		}
-
-		cfg, err = f.testEnv.Start()
 		gomega.Expect(err).NotTo(gomega.HaveOccurred())
 		gomega.Expect(cfg).NotTo(gomega.BeNil())
 	})
@@ -306,13 +387,21 @@ func verifyLogs(observedLogs *observer.ObservedLogs) {
 
 func (f *Framework) Teardown() {
 	ginkgo.GinkgoHelper()
+	if f == nil {
+		return
+	}
 	ginkgo.By("tearing down the test environment")
 	if f.cancel != nil {
 		f.cancel()
 	}
-	err := f.testEnv.Stop()
-	gomega.Expect(err).NotTo(gomega.HaveOccurred())
-	verifyLogs(f.ObservedLogs)
+	if f.testEnv != nil {
+		err := f.testEnv.Stop()
+		f.testEnv = nil
+		gomega.Expect(err).NotTo(gomega.HaveOccurred())
+	}
+	if f.ObservedLogs != nil {
+		verifyLogs(f.ObservedLogs)
+	}
 }
 
 var (

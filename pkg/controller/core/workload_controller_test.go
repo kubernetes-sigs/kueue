@@ -1289,7 +1289,7 @@ func TestPendingEventsPreserveAssumedReservation(t *testing.T) {
 				t.Fatalf("reading quota usage: %v", err)
 			}
 			if usage.ReservingWorkloads != 1 || len(usage.ReservedResources) != 1 ||
-				len(usage.ReservedResources[0].Resources) != 1 || usage.ReservedResources[0].Resources[0].Total.Cmp(resource.MustParse("2")) != 0 {
+				len(usage.ReservedResources[0].Resources) != 1 || !usage.ReservedResources[0].Resources[0].Total.Equal(resource.MustParse("2")) {
 				t.Fatalf("pending event changed assumed quota: %+v", usage)
 			}
 		})
@@ -1921,7 +1921,6 @@ func TestUpdateSettlesAfsEntryPenalty(t *testing.T) {
 // keeps mutating the cache, which is why writes to it take the LocalQueue lock.
 // This only fails under -race.
 func TestAfsAccountedUsageReadRace(t *testing.T) {
-	features.SetFeatureGateDuringTest(t, features.AdmissionFairSharingAnchorAtQuotaReservation, true)
 	now := time.Now().Truncate(time.Second)
 	_, reconciler, ctx, log := setupAfsPenaltyTest(t, now)
 
@@ -2548,12 +2547,9 @@ func TestReconcile(t *testing.T) {
 			wantError: nil,
 		},
 		"should remove states of preemption gates that are not in the spec": {
-			featureGates: map[featuregate.Feature]bool{
-				features.KueueDRAIntegration:              false,
-				features.MultiKueueOrchestratedPreemption: true,
-			},
-			cq: utiltestingapi.MakeClusterQueue("cq").Obj(),
-			lq: utiltestingapi.MakeLocalQueue("lq", "ns").ClusterQueue("cq").Obj(),
+			featureGates: map[featuregate.Feature]bool{features.KueueDRAIntegration: false},
+			cq:           utiltestingapi.MakeClusterQueue("cq").Obj(),
+			lq:           utiltestingapi.MakeLocalQueue("lq", "ns").ClusterQueue("cq").Obj(),
 			workload: utiltestingapi.MakeWorkload("wl", "ns").
 				Queue("lq").
 				PreemptionGates(
@@ -2637,12 +2633,9 @@ func TestReconcile(t *testing.T) {
 			wantResult: reconcile.Result{},
 		},
 		"should not add states for preemption gates without one": {
-			featureGates: map[featuregate.Feature]bool{
-				features.KueueDRAIntegration:              false,
-				features.MultiKueueOrchestratedPreemption: true,
-			},
-			cq: utiltestingapi.MakeClusterQueue("cq").Obj(),
-			lq: utiltestingapi.MakeLocalQueue("lq", "ns").ClusterQueue("cq").Obj(),
+			featureGates: map[featuregate.Feature]bool{features.KueueDRAIntegration: false},
+			cq:           utiltestingapi.MakeClusterQueue("cq").Obj(),
+			lq:           utiltestingapi.MakeLocalQueue("lq", "ns").ClusterQueue("cq").Obj(),
 			workload: utiltestingapi.MakeWorkload("wl", "ns").
 				Queue("lq").
 				PreemptionGates(kueue.PreemptionGate{Name: "gate"}).

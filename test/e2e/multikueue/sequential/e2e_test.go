@@ -231,9 +231,6 @@ var _ = ginkgo.Describe("MultiKueue Sequential", func() {
 
 			ginkgo.By("Enabling worker Job TTL clearing", func() {
 				e2e.UpdateKueueConfigurationAndRestart(ctx, k8sManagerClient, defaultManagerKueueCfg, managerClusterName, func(cfg *kueueconfig.Configuration) {
-					if cfg.FeatureGates == nil {
-						cfg.FeatureGates = make(map[string]bool)
-					}
 					cfg.FeatureGates[string(features.MultiKueueBatchJobClearingTTLSecondsAfterFinishedOnWorkerCluster)] = true
 				})
 			})

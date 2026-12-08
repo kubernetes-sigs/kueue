@@ -28,7 +28,7 @@ import (
 	"kueueviz/middleware"
 	ctrlclient "sigs.k8s.io/controller-runtime/pkg/client"
 
-	kueueapi "sigs.k8s.io/kueue/apis/kueue/v1beta2"
+	kueue "sigs.k8s.io/kueue/apis/kueue/v1beta2"
 )
 
 // CohortsWebSocketHandler streams all cohorts.
@@ -64,9 +64,9 @@ func (h *Handlers) CohortDetailsWebSocketHandler() gin.HandlerFunc {
 // Fetch all cohorts
 func (h *Handlers) fetchCohorts(ctx context.Context, identity middleware.Identity) (any, error) {
 	// Fetch all Cohort CRD objects directly
-	cohortList := &kueueapi.CohortList{}
+	cohortList := &kueue.CohortList{}
 	if err := h.client.List(ctx, cohortList); err != nil {
-		return nil, fmt.Errorf("error fetching cohorts: %v", err)
+		return nil, fmt.Errorf("error fetching cohorts: %w", err)
 	}
 
 	hasClusterQueuesAccess := true
@@ -81,7 +81,7 @@ func (h *Handlers) fetchCohorts(ctx context.Context, identity middleware.Identit
 	cohortQueues := make(map[string][]map[string]any)
 	if hasClusterQueuesAccess {
 		// Fetch all ClusterQueues to map them to cohorts
-		cql := &kueueapi.ClusterQueueList{}
+		cql := &kueue.ClusterQueueList{}
 		if err := h.client.List(ctx, cql); err != nil {
 			slog.Warn("Error fetching cluster queues for cohorts", "error", err)
 		}
@@ -137,7 +137,7 @@ func (h *Handlers) fetchCohorts(ctx context.Context, identity middleware.Identit
 
 // implicitCohortNames returns, sorted, the Cohort names that ClusterQueues or
 // Cohort parents reference but that have no Cohort object.
-func implicitCohortNames(cohorts []kueueapi.Cohort, cohortQueues map[string][]map[string]any) []string {
+func implicitCohortNames(cohorts []kueue.Cohort, cohortQueues map[string][]map[string]any) []string {
 	explicit := sets.New[string]()
 	for _, cohort := range cohorts {
 		explicit.Insert(cohort.Name)
@@ -158,9 +158,9 @@ func implicitCohortNames(cohorts []kueueapi.Cohort, cohortQueues map[string][]ma
 
 // isParentCohort reports whether another Cohort names cohortName as its parent.
 func (h *Handlers) isParentCohort(ctx context.Context, cohortName string) (bool, error) {
-	cohortList := &kueueapi.CohortList{}
+	cohortList := &kueue.CohortList{}
 	if err := h.client.List(ctx, cohortList); err != nil {
-		return false, fmt.Errorf("error fetching cohorts: %v", err)
+		return false, fmt.Errorf("error fetching cohorts: %w", err)
 	}
 	for _, cohort := range cohortList.Items {
 		if string(cohort.Spec.ParentName) == cohortName {
@@ -173,10 +173,10 @@ func (h *Handlers) isParentCohort(ctx context.Context, cohortName string) (bool,
 // Fetch details for a specific cohort
 func (h *Handlers) fetchCohortDetails(ctx context.Context, cohortName string, identity middleware.Identity) (map[string]any, error) {
 	// Fetch the specific Cohort CRD
-	cohort := &kueueapi.Cohort{}
+	cohort := &kueue.Cohort{}
 	getErr := h.client.Get(ctx, ctrlclient.ObjectKey{Name: cohortName}, cohort)
 	if getErr != nil && !apierrors.IsNotFound(getErr) {
-		return nil, fmt.Errorf("error fetching cohort %s: %v", cohortName, getErr)
+		return nil, fmt.Errorf("error fetching cohort %s: %w", cohortName, getErr)
 	}
 
 	var clusterQueues []map[string]any
@@ -190,9 +190,9 @@ func (h *Handlers) fetchCohortDetails(ctx context.Context, cohortName string, id
 	}
 
 	if hasClusterQueuesAccess {
-		cql := &kueueapi.ClusterQueueList{}
+		cql := &kueue.ClusterQueueList{}
 		if err := h.client.List(ctx, cql); err != nil {
-			return nil, fmt.Errorf("error fetching cluster queues: %v", err)
+			return nil, fmt.Errorf("error fetching cluster queues: %w", err)
 		}
 
 		for _, item := range cql.Items {
@@ -227,7 +227,7 @@ func (h *Handlers) fetchCohortDetails(ctx context.Context, cohortName string, id
 			return nil, err
 		}
 		if !isParent {
-			return nil, fmt.Errorf("error fetching cohort %s: %v", cohortName, getErr)
+			return nil, fmt.Errorf("error fetching cohort %s: %w", cohortName, getErr)
 		}
 	}
 

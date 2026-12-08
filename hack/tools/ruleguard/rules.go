@@ -68,3 +68,17 @@ func asyncAssertionFunc(m dsl.Matcher) {
 		Where(m["f"].Node.Is("FuncLit") && !m["f"].Text.Matches(`^func\(\w+ gomega\.Gomega\) \{`)).
 		Report(`poll with func(g gomega.Gomega) { ... } and assert with g.Expect`)
 }
+
+// quantityEqual reports resource.Quantity values compared by checking Cmp
+// against 0. Use Equal, which says what the check is.
+func quantityEqual(m dsl.Matcher) {
+	m.Import("k8s.io/apimachinery/pkg/api/resource")
+	m.Match(`$q.Cmp($r) == 0`, `0 == $q.Cmp($r)`).
+		Where(m["q"].Type.Is("resource.Quantity") || m["q"].Type.Is("*resource.Quantity")).
+		Suggest(`$q.Equal($r)`).
+		Report(`use $q.Equal($r) instead of comparing Cmp with 0`)
+	m.Match(`$q.Cmp($r) != 0`, `0 != $q.Cmp($r)`).
+		Where(m["q"].Type.Is("resource.Quantity") || m["q"].Type.Is("*resource.Quantity")).
+		Suggest(`!$q.Equal($r)`).
+		Report(`use !$q.Equal($r) instead of comparing Cmp with 0`)
+}

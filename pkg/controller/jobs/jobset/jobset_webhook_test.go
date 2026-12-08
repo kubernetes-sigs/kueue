@@ -63,15 +63,13 @@ func TestValidateCreate(t *testing.T) {
 			wantErr: nil,
 		},
 		"valid prebuilt workload annotation, WorkloadIdentifierAnnotations enabled": {
-			job:          testingutil.MakeJobSet("job", "default").Queue("queue").PrebuiltWorkloadAnnotation("prebuilt-workload").Obj(),
-			featureGates: map[featuregate.Feature]bool{features.WorkloadIdentifierAnnotations: true},
-			wantErr:      nil,
+			job:     testingutil.MakeJobSet("job", "default").Queue("queue").PrebuiltWorkloadAnnotation("prebuilt-workload").Obj(),
+			wantErr: nil,
 		},
 		"different prebuilt workload label and annotation, label ignored, WorkloadIdentifierAnnotations enabled": {
 			job: testingutil.MakeJobSet("job", "default").Queue("queue").
 				PrebuiltWorkloadLabel("prebuilt-workload-label").
 				PrebuiltWorkloadAnnotation("prebuilt-workload-annotation").Obj(),
-			featureGates: map[featuregate.Feature]bool{features.WorkloadIdentifierAnnotations: true},
 		},
 		"valid topology request": {
 			job: testingutil.MakeJobSet("job", "default").ReplicatedJobs(testingutil.ReplicatedJobRequirements{

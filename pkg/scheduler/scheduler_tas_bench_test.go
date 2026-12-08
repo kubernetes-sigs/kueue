@@ -92,7 +92,6 @@ func BenchmarkSchedulerTAS(b *testing.B) {
 			devicesPerNode:               8,
 			promiseEvery:                 4,
 			featureGates: map[featuregate.Feature]bool{
-				features.TopologyAwareScheduling:        true,
 				features.TASNodeFeasibilityForAllLevels: true,
 				features.KueueDRAIntegration:            true,
 				features.KueueDRADeviceFeasibility:      true,

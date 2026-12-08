@@ -3867,10 +3867,7 @@ func TestSchedulingHash(t *testing.T) {
 			wl2: spreadingWorkload.Clone().Name("other").PodSets(*utiltestingapi.MakePodSet("other", 1).
 				RequiredTopologyRequest(corev1.LabelHostname).
 				Annotations(map[string]string{kueue.PodSetTopologySpreadingAnnotation: spreadingAnnotation}).Obj()).Obj(),
-			featureGates: map[featuregate.Feature]bool{
-				features.TASTopologySpreading:                         true,
-				features.SchedulingEquivalenceHashingIgnorePodSetName: true,
-			},
+			featureGates: map[featuregate.Feature]bool{features.TASTopologySpreading: true},
 		},
 		"default spreading selector before job adoption": {
 			wl1:          spreadingWorkload.Clone().JobUID("").Obj(),
@@ -4006,8 +4003,7 @@ func TestSchedulingHash(t *testing.T) {
 			wl2: utiltestingapi.MakeWorkload("wl2", "ns").
 				PodSets(*utiltestingapi.MakePodSet("f8172213", 1).
 					Request(corev1.ResourceCPU, "1").Obj()).Obj(),
-			wantSame:     true,
-			featureGates: map[featuregate.Feature]bool{features.SchedulingEquivalenceHashingIgnorePodSetName: true},
+			wantSame: true,
 		},
 		// Position still matters: requests are matched to PodSets by index.
 		"PodSet requests swapped between the same names when the name is ignored": {
@@ -4021,8 +4017,7 @@ func TestSchedulingHash(t *testing.T) {
 					*utiltestingapi.MakePodSet("a", 1).Request(corev1.ResourceCPU, "2").Obj(),
 					*utiltestingapi.MakePodSet("b", 1).Request(corev1.ResourceCPU, "1").Obj(),
 				).Obj(),
-			wantSame:     false,
-			featureGates: map[featuregate.Feature]bool{features.SchedulingEquivalenceHashingIgnorePodSetName: true},
+			wantSame: false,
 		},
 		// The Pod group case: same two roles, distinct per-Workload names that sort
 		// into opposite positions, so the ordered descriptions differ.
@@ -4037,8 +4032,7 @@ func TestSchedulingHash(t *testing.T) {
 					*utiltestingapi.MakePodSet("12b10b3c", 1).Request(corev1.ResourceCPU, "2").Obj(),
 					*utiltestingapi.MakePodSet("a4586327", 1).Request(corev1.ResourceCPU, "1").Obj(),
 				).Obj(),
-			wantSame:     false,
-			featureGates: map[featuregate.Feature]bool{features.SchedulingEquivalenceHashingIgnorePodSetName: true},
+			wantSame: false,
 		},
 	}
 	for name, tc := range cases {
@@ -4587,7 +4581,7 @@ func TestSumTotalRequestsWithDRAFromAdmission(t *testing.T) {
 	if !hasCPU {
 		t.Fatal("SumTotalRequests should include cpu")
 	}
-	if cpuVal.Cmp(resource.MustParse("1")) != 0 {
+	if !cpuVal.Equal(resource.MustParse("1")) {
 		t.Errorf("cpu = %v, want 1", cpuVal)
 	}
 
@@ -4596,7 +4590,7 @@ func TestSumTotalRequestsWithDRAFromAdmission(t *testing.T) {
 	if !hasGPU {
 		t.Fatal("SumTotalRequests should include DRA logical resource 'gpu-logical' from admission")
 	}
-	if gpuVal.Cmp(resource.MustParse("2")) != 0 {
+	if !gpuVal.Equal(resource.MustParse("2")) {
 		t.Errorf("gpu-logical = %v, want 2", gpuVal)
 	}
 }
@@ -4729,6 +4723,28 @@ func TestShouldSkipClusterNomination(t *testing.T) {
 			got := ShouldSkipClusterNomination(tc.acs, tc.wl, tc.isElastic)
 			if got != tc.want {
 				t.Errorf("ShouldSkipClusterNomination() = %v, want %v", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestIsGroupWorkload(t *testing.T) {
+	cases := map[string]struct {
+		wl   *kueue.Workload
+		want bool
+	}{
+		"workload without the group annotation": {
+			wl: utiltestingapi.MakeWorkload("wl", "ns").Obj(),
+		},
+		"group workload": {
+			wl:   utiltestingapi.MakeWorkload("wl", "ns").Group().Obj(),
+			want: true,
+		},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			if got := IsGroupWorkload(tc.wl); got != tc.want {
+				t.Errorf("IsGroupWorkload() = %v, want %v", got, tc.want)
 			}
 		})
 	}

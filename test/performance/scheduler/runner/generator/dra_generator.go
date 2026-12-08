@@ -17,11 +17,13 @@ limitations under the License.
 package generator
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
 
 	corev1 "k8s.io/api/core/v1"
+	resourcev1 "k8s.io/api/resource/v1"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
@@ -32,6 +34,12 @@ import (
 // DRAConfig represents the DRA device configuration from YAML
 type DRAConfig struct {
 	DevicesPerNode int `json:"devicesPerNode"`
+	// DeviceAttributes are set on every device. Unqualified names are in the
+	// driver's domain.
+	DeviceAttributes map[string]resourcev1.DeviceAttribute `json:"deviceAttributes,omitempty"`
+	// DeviceClassSelector is the CEL selector of the DeviceClass. It defaults to
+	// matching the driver, which reads no attribute.
+	DeviceClassSelector string `json:"deviceClassSelector,omitempty"`
 }
 
 // generateDRADevices creates the DeviceClass and one ResourceSlice per generated node
@@ -40,8 +48,9 @@ func generateDRADevices(ctx context.Context, c client.Client, config DRAConfig) 
 	log.Info("Start DRA device generation", "devicesPerNode", config.DevicesPerNode)
 	defer log.Info("End DRA device generation")
 
+	selector := cmp.Or(config.DeviceClassSelector, fmt.Sprintf("device.driver == '%s'", controllers.DRADriverName))
 	deviceClass := testingdra.MakeDeviceClass(controllers.DRADeviceClassName).
-		CELSelector(fmt.Sprintf("device.driver == '%s'", controllers.DRADriverName)).
+		CELSelector(selector).
 		Obj()
 	deviceClass.Labels = map[string]string{CleanupLabel: "true"}
 	if err := c.Create(ctx, deviceClass); err != nil {
@@ -62,6 +71,9 @@ func generateDRADevices(ctx context.Context, c client.Client, config DRAConfig) 
 			Pool(node.Name, 1, 1)
 		for i := range config.DevicesPerNode {
 			slice = slice.Device(fmt.Sprintf("gpu-%d", i))
+			for name, attr := range config.DeviceAttributes {
+				slice = slice.DeviceAttribute(name, attr)
+			}
 		}
 		obj := slice.Obj()
 		obj.Labels = map[string]string{CleanupLabel: "true"}

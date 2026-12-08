@@ -10,11 +10,13 @@ linters:
     - copyloopvar
     - dupword
     - durationcheck
+    - errorlint
     - exptostd
     - fatcontext
     - ginkgolinter
     - gocritic
     - goheader
+    - importas
     - intrange
     - loggercheck
     - makezero
@@ -29,6 +31,11 @@ linters:
     - usetesting
     - forbidigo
   settings:
+    errorlint:
+      errorf: true
+      errorf-multi: true
+      asserts: true
+      comparison: true
     gocritic:
       enabled-checks:
         - dupImport
@@ -47,6 +54,32 @@ linters:
     govet:
       enable:
         - nilness
+    importas:
+      # Aliases that most of the code already uses.
+      no-unaliased: true
+      alias:
+        - pkg: k8s.io/api/apps/v1
+          alias: appsv1
+        - pkg: k8s.io/api/batch/v1
+          alias: batchv1
+        - pkg: k8s.io/api/core/v1
+          alias: corev1
+        - pkg: k8s.io/apimachinery/pkg/api/errors
+          alias: apierrors
+        - pkg: k8s.io/apimachinery/pkg/api/meta
+          alias: apimeta
+        - pkg: k8s.io/apimachinery/pkg/apis/meta/v1
+          alias: metav1
+        - pkg: k8s.io/apimachinery/pkg/util/runtime
+          alias: utilruntime
+        - pkg: sigs.k8s.io/controller-runtime
+          alias: ctrl
+        - pkg: sigs.k8s.io/kueue/apis/kueue/v1beta2
+          alias: kueue
+        - pkg: sigs.k8s.io/kueue/pkg/util/testing
+          alias: utiltesting
+        - pkg: sigs.k8s.io/kueue/pkg/util/testing/v1beta2
+          alias: utiltestingapi
     loggercheck:
       rules:
         # Check the key-value pairs of ErrorWithValues like those of a log call.

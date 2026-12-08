@@ -192,18 +192,18 @@ var _ = ginkgo.Describe("WorkloadAwareScheduling Job", ginkgo.Label("area:was", 
 				gomega.Eventually(func(g gomega.Gomega) {
 					podGroups := &schedulingv1beta1.PodGroupList{}
 					g.Expect(k8sClient.List(ctx, podGroups, client.InNamespace(ns.Name))).Should(gomega.Succeed())
-					g.Expect(podGroups.Items).Should(gomega.HaveExactElements(gomega.SatisfyAll(
-						gomega.HaveField("Spec.SchedulingPolicy.Gang", gomega.Not(gomega.BeNil())),
-						gomega.HaveField("Spec.Priority", gomega.Equal(new(podPriorityClass.Value))),
-					)))
+					g.Expect(podGroups.Items).Should(gomega.HaveLen(1))
+					pg := podGroups.Items[0]
+					g.Expect(pg.Spec.SchedulingPolicy.Gang).ShouldNot(gomega.BeNil())
+					g.Expect(pg.Spec.Priority).Should(gomega.Equal(new(podPriorityClass.Value)))
 
 					pods := &corev1.PodList{}
 					g.Expect(k8sClient.List(ctx, pods, client.InNamespace(ns.Name), client.MatchingLabels{batchv1.JobNameLabel: job.Name})).Should(gomega.Succeed())
 					g.Expect(pods.Items).Should(gomega.HaveLen(2))
-					g.Expect(pods.Items).Should(gomega.HaveEach(gomega.SatisfyAll(
-						gomega.HaveField("Spec.Priority", gomega.Equal(new(podPriorityClass.Value))),
-						gomega.HaveField("Status.Phase", corev1.PodRunning),
-					)))
+					for _, pod := range pods.Items {
+						g.Expect(pod.Spec.Priority).Should(gomega.Equal(new(podPriorityClass.Value)))
+						g.Expect(pod.Status.Phase).Should(gomega.Equal(corev1.PodRunning), "pod %s", pod.Name)
+					}
 				}, behavioral.MediumTimeout, behavioral.Interval).Should(gomega.Succeed())
 			})
 		})
