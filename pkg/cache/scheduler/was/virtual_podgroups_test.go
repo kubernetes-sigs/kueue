@@ -165,9 +165,9 @@ func TestBuildVirtualPodGroups(t *testing.T) {
 			},
 		},
 		"required topology adds its ancestor constraints with identical flavor definitions": {
-			workload: utiltesting.MakeWorkload("wl-ancestor", "default").
+			workload: utiltestingapi.MakeWorkload("wl-ancestor", "default").
 				PodSets(
-					*utiltesting.MakePodSet("main", 3).
+					*utiltestingapi.MakePodSet("main", 3).
 						RequiredTopologyRequest("cloud.com/rack").
 						Obj(),
 				).Obj(),
@@ -184,16 +184,16 @@ func TestBuildVirtualPodGroups(t *testing.T) {
 			},
 		},
 		"top-level topology does not add ancestor groups": {
-			workload: utiltesting.MakeWorkload("wl-top-level", "default").
-				PodSets(*utiltesting.MakePodSet("main", 2).RequiredTopologyRequest("cloud.com/datacenter").Obj()).Obj(),
+			workload: utiltestingapi.MakeWorkload("wl-top-level", "default").
+				PodSets(*utiltestingapi.MakePodSet("main", 2).RequiredTopologyRequest("cloud.com/datacenter").Obj()).Obj(),
 			topologyLevels: [][]string{{"cloud.com/datacenter", "cloud.com/block"}},
 			wantPodGroups: []*schedulingv1beta1.PodGroup{
 				testPG("wl-top-level", "p.main", "cloud.com/datacenter", 2, ""),
 			},
 		},
 		"long topology key uses a short ancestor index": {
-			workload: utiltesting.MakeWorkload("wl-long-topology", "default").
-				PodSets(*utiltesting.MakePodSet("main", 2).RequiredTopologyRequest(strings.Repeat("t", 240)).Obj()).Obj(),
+			workload: utiltestingapi.MakeWorkload("wl-long-topology", "default").
+				PodSets(*utiltestingapi.MakePodSet("main", 2).RequiredTopologyRequest(strings.Repeat("t", 240)).Obj()).Obj(),
 			topologyLevels: [][]string{{"cloud.com/block", strings.Repeat("t", 240)}},
 			wantPodGroups: []*schedulingv1beta1.PodGroup{
 				testPG("wl-long-topology", "p.main", strings.Repeat("t", 240), 2, "a.podset.main.0"),
@@ -203,10 +203,10 @@ func TestBuildVirtualPodGroups(t *testing.T) {
 			},
 		},
 		"ancestor constraints are isolated between PodSet groups": {
-			workload: utiltesting.MakeWorkload("wl-per-podset", "default").
+			workload: utiltestingapi.MakeWorkload("wl-per-podset", "default").
 				PodSets(
-					*utiltesting.MakePodSet("main", 1).RequiredTopologyRequest("cloud.com/rack").Obj(),
-					*utiltesting.MakePodSet("other", 1).RequiredTopologyRequest("cloud.com/rack").Obj(),
+					*utiltestingapi.MakePodSet("main", 1).RequiredTopologyRequest("cloud.com/rack").Obj(),
+					*utiltestingapi.MakePodSet("other", 1).RequiredTopologyRequest("cloud.com/rack").Obj(),
 				).Obj(),
 			topologyLevelsByPodSet: map[kueue.PodSetReference][][]string{
 				"main":  {{"cloud.com/block", "cloud.com/rack", "kubernetes.io/hostname"}},
@@ -222,16 +222,16 @@ func TestBuildVirtualPodGroups(t *testing.T) {
 			},
 		},
 		"hostname required topology skips ancestor constraints": {
-			workload: utiltesting.MakeWorkload("wl-hostname", "default").
-				PodSets(*utiltesting.MakePodSet("main", 1).RequiredTopologyRequest("kubernetes.io/hostname").Obj()).Obj(),
+			workload: utiltestingapi.MakeWorkload("wl-hostname", "default").
+				PodSets(*utiltestingapi.MakePodSet("main", 1).RequiredTopologyRequest("kubernetes.io/hostname").Obj()).Obj(),
 			topologyLevels: [][]string{{"cloud.com/datacenter", "cloud.com/block", "cloud.com/rack", "kubernetes.io/hostname"}},
 			wantPodGroups: []*schedulingv1beta1.PodGroup{
 				testPG("wl-hostname", "p.main", "kubernetes.io/hostname", 1, ""),
 			},
 		},
 		"mixed topology prefixes do not add ancestor groups": {
-			workload: utiltesting.MakeWorkload("wl-mixed-prefix", "default").
-				PodSets(*utiltesting.MakePodSet("main", 1).RequiredTopologyRequest("cloud.com/rack").Obj()).Obj(),
+			workload: utiltestingapi.MakeWorkload("wl-mixed-prefix", "default").
+				PodSets(*utiltestingapi.MakePodSet("main", 1).RequiredTopologyRequest("cloud.com/rack").Obj()).Obj(),
 			topologyLevels: [][]string{
 				{"cloud.com/rack", "kubernetes.io/hostname"},
 				{"cloud.com/block", "cloud.com/rack", "kubernetes.io/hostname"},
@@ -241,16 +241,16 @@ func TestBuildVirtualPodGroups(t *testing.T) {
 			},
 		},
 		"four ancestor levels exceed the hierarchy depth limit": {
-			workload: utiltesting.MakeWorkload("wl-depth-exceeded", "default").
-				PodSets(*utiltesting.MakePodSet("main", 1).RequiredTopologyRequest("cloud.com/rack").Obj()).Obj(),
+			workload: utiltestingapi.MakeWorkload("wl-depth-exceeded", "default").
+				PodSets(*utiltestingapi.MakePodSet("main", 1).RequiredTopologyRequest("cloud.com/rack").Obj()).Obj(),
 			topologyLevels:    [][]string{{"cloud.com/region", "cloud.com/datacenter", "cloud.com/block", "cloud.com/room", "cloud.com/rack", "kubernetes.io/hostname"}},
 			wantUnsupportable: new(ReasonHierarchyDepthExceeded),
 		},
 		"hostname ancestor skipping keeps independent PodSets within the depth limit": {
-			workload: utiltesting.MakeWorkload("wl-depth-root", "default").
+			workload: utiltestingapi.MakeWorkload("wl-depth-root", "default").
 				PodSets(
-					*utiltesting.MakePodSet("main", 1).RequiredTopologyRequest("kubernetes.io/hostname").Obj(),
-					*utiltesting.MakePodSet("other", 1).RequiredTopologyRequest("kubernetes.io/hostname").Obj(),
+					*utiltestingapi.MakePodSet("main", 1).RequiredTopologyRequest("kubernetes.io/hostname").Obj(),
+					*utiltestingapi.MakePodSet("other", 1).RequiredTopologyRequest("kubernetes.io/hostname").Obj(),
 				).Obj(),
 			topologyLevels: [][]string{{"cloud.com/datacenter", "cloud.com/block", "cloud.com/rack", "kubernetes.io/hostname"}},
 			wantPodGroups: []*schedulingv1beta1.PodGroup{
