@@ -1,9 +1,9 @@
-{{ $totalAdopters := len site.Data.adopters }}
+{{ $totalAdopters := len hugo.Data.adopters }}
 {{ $endUserCount := 0 }}
 {{ $providerCount := 0 }}
 {{ $withTalksCount := 0 }}
 
-{{ range site.Data.adopters }}
+{{ range hugo.Data.adopters }}
   {{ if eq .type "Provider" }}
     {{ $providerCount = add $providerCount 1 }}
   {{ else if eq .type "End User" }}
@@ -13,7 +13,7 @@
   {{ $shortName := replaceRE "(, Inc\\.?| AI| Cloud)$" "" $adopterName }}
   {{ $shortNameRE := replaceRE "([\\\\.+*?()|\\[\\]{}^$])" "\\${1}" $shortName }}
   {{ $hasTalk := false }}
-  {{ range site.Data.talks }}
+  {{ range hugo.Data.talks }}
     {{ $talk := . }}
     {{ $types := slice }}
     {{ if reflect.IsSlice $talk.type }}{{ $types = $talk.type }}{{ else }}{{ $types = slice $talk.type }}{{ end }}
@@ -81,14 +81,14 @@
 
         <!-- 3. CARD GRID (Pre-sorted alphabetically by name at build-time) -->
         <div class="row row-cols-1 row-cols-md-2 row-cols-lg-3 g-4 mt-1" id="adoptersGrid">
-          {{ range sort site.Data.adopters "name" "asc" }}
+          {{ range sort hugo.Data.adopters "name" "asc" }}
           {{ $adopterName := .name }}
           {{ $shortName := replaceRE "(, Inc\\.?| AI| Cloud)$" "" $adopterName }}
           {{ $shortNameRE := replaceRE "([\\\\.+*?()|\\[\\]{}^$])" "\\${1}" $shortName }}
           {{ $primaryTalks := slice }}
           {{ $tutorialTalks := slice }}
           {{ $talkTitles := slice }}
-          {{ range sort site.Data.talks "date" "desc" }}
+          {{ range sort hugo.Data.talks "date" "desc" }}
             {{ $talk := . }}
             {{ $types := slice }}
             {{ if reflect.IsSlice $talk.type }}
