@@ -118,8 +118,7 @@ var _ = ginkgo.Describe("SparkApplication with partial replica scale-up for elas
 		ginkgo.By("a new workload slice replaces the admitted one, requesting the full 5 executors")
 		partialSlice := behavioral.ExpectNewWorkloadSlice(ctx, k8sClient, initialSlice)
 		gomega.Expect(partialSlice.Spec.PodSets[executorsPodSet].Count).Should(gomega.Equal(int32(5)))
-		// The scale-up slice keeps the floor of the first slice: its 2 executors.
-		gomega.Expect(partialSlice.Spec.PodSets[executorsPodSet].MinCount).Should(gomega.Equal(new(int32(2))))
+		gomega.Expect(partialSlice.Spec.PodSets[executorsPodSet].MinCount).Should(gomega.BeNil())
 
 		ginkgo.By("only 3 of the 5 requested executors fit: 1 driver + 3 executors = the whole quota")
 		behavioral.ExpectPodSetAdmittedCount(ctx, k8sClient, partialSlice, executorPodSetName, 3)
@@ -168,7 +167,7 @@ var _ = ginkgo.Describe("SparkApplication with partial replica scale-up for elas
 			wl = &wls.Items[idx]
 		}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
 		gomega.Expect(wl.Spec.PodSets[executorsPodSet].Count).Should(gomega.Equal(int32(3)))
-		gomega.Expect(wl.Spec.PodSets[executorsPodSet].MinCount).Should(gomega.Equal(new(int32(3))))
+		gomega.Expect(wl.Spec.PodSets[executorsPodSet].MinCount).Should(gomega.BeNil())
 		behavioral.ExpectWorkloadsToBePending(ctx, k8sClient, wl)
 		behavioral.ConsistentlyActiveWorkloadNames(ctx, k8sClient, ns.Name, blockerWl.Name, wl.Name)
 		expectSparkAppSuspended(ctx, k8sClient, testSparkApp, true)
@@ -221,7 +220,7 @@ var _ = ginkgo.Describe("SparkApplication with partial replica scale-up for elas
 		expectSparkAppSuspended(ctx, k8sClient, testSparkApp, false)
 	})
 
-	ginkgo.It("Should update a pending scale-up probe when the executors drop below its minCount", func() {
+	ginkgo.It("Should update a pending scale-up probe when the executors drop below the admitted count", func() {
 		testSparkApp := testingsparkapplication.MakeSparkApplication("foo", ns.Name).
 			Annotation(workloadslicing.EnabledAnnotationKey, workloadslicing.EnabledAnnotationValue).
 			Annotation(constants.ElasticJobScaleUpStrategyAnnotationKey, constants.ElasticJobScaleUpStrategyPartial).
@@ -239,10 +238,9 @@ var _ = ginkgo.Describe("SparkApplication with partial replica scale-up for elas
 		partialSlice := behavioral.ExpectNewWorkloadSlice(ctx, k8sClient, initialSlice)
 		behavioral.ExpectPodSetAdmittedCount(ctx, k8sClient, partialSlice, executorPodSetName, 3)
 		probe := behavioral.ExpectNewWorkloadSlice(ctx, k8sClient, partialSlice)
-		gomega.Expect(probe.Spec.PodSets[executorsPodSet].MinCount).Should(gomega.Equal(new(int32(2))))
 		behavioral.ExpectWorkloadsToBePending(ctx, k8sClient, probe)
 
-		ginkgo.By("the driver removes 4 of its 5 executors, below the probe's minCount of 2")
+		ginkgo.By("the driver removes 4 of its 5 executors, below the 3 admitted ones")
 		setAppStatus(ctx, k8sClient, testSparkApp, sparkv1beta2.ApplicationStateRunning,
 			append([]sparkv1beta2.ExecutorState{sparkv1beta2.ExecutorStateRunning}, slices.Repeat([]sparkv1beta2.ExecutorState{sparkv1beta2.ExecutorStateCompleted}, 4)...)...)
 
@@ -281,7 +279,7 @@ var _ = ginkgo.Describe("SparkApplication with partial replica scale-up for elas
 	})
 
 	// https://github.com/kubernetes-sigs/kueue/issues/19524
-	// After an eviction a SparkApplication asks for its initial executors again, while the minCount stays lowered.
+	// After an eviction a SparkApplication asks for its initial executors again.
 	// A minimum start count of 1 lets the slice be admitted partially, and a scale-up probe is created for the suspended app.
 	ginkgo.It("Should start the app on the partially readmitted slice after a scale-down below its initial executors and an eviction", func() {
 		ginkgo.By("the cluster queue lets a higher-priority workload preempt a lower-priority one")
@@ -317,10 +315,10 @@ var _ = ginkgo.Describe("SparkApplication with partial replica scale-up for elas
 		expectSparkAppSuspended(ctx, k8sClient, testSparkApp, false)
 		setAppStatus(ctx, k8sClient, testSparkApp, sparkv1beta2.ApplicationStateRunning, slices.Repeat([]sparkv1beta2.ExecutorState{sparkv1beta2.ExecutorStateRunning}, 3)...)
 
-		ginkgo.By("the driver keeps 1 of its 3 executors, so the slice is lowered to 1 executor with minCount 1")
+		ginkgo.By("the driver keeps 1 of its 3 executors, so the slice is lowered to 1 executor")
 		setAppStatus(ctx, k8sClient, testSparkApp, sparkv1beta2.ApplicationStateRunning,
 			sparkv1beta2.ExecutorStateRunning, sparkv1beta2.ExecutorStateCompleted, sparkv1beta2.ExecutorStateCompleted)
-		behavioral.ExpectWorkloadPodSet(ctx, k8sClient, client.ObjectKeyFromObject(wl), executorPodSetName, 1, new(int32(1)))
+		behavioral.ExpectWorkloadPodSetCount(ctx, k8sClient, client.ObjectKeyFromObject(wl), executorPodSetName, 1)
 		behavioral.ExpectClusterQueueResourceUsage(ctx, k8sClient, client.ObjectKeyFromObject(clusterQueue), corev1.ResourcePods, 2)
 
 		ginkgo.By("a higher-priority workload needing 3 of the 4 pods evicts the app as a whole")
@@ -338,8 +336,9 @@ var _ = ginkgo.Describe("SparkApplication with partial replica scale-up for elas
 			sparkv1beta2.ExecutorStateCompleted, sparkv1beta2.ExecutorStateCompleted, sparkv1beta2.ExecutorStateCompleted)
 		behavioral.ExpectWorkloadsToBeAdmitted(ctx, k8sClient, preemptor)
 
-		ginkgo.By("the requeued slice asks for the 3 initial executors again, while its minCount stays 1")
-		behavioral.ExpectWorkloadPodSet(ctx, k8sClient, client.ObjectKeyFromObject(wl), executorPodSetName, 3, new(int32(1)))
+		ginkgo.By("the requeued slice asks for the 3 initial executors again, without a minCount")
+		executors := behavioral.ExpectWorkloadPodSetCount(ctx, k8sClient, client.ObjectKeyFromObject(wl), executorPodSetName, 3)
+		gomega.Expect(executors.MinCount).Should(gomega.BeNil())
 		behavioral.ExpectWorkloadsToBePending(ctx, k8sClient, wl)
 
 		ginkgo.By("one more pod of quota leaves room for the driver + 1 executor")

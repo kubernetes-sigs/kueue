@@ -556,45 +556,9 @@ func TestPodSets(t *testing.T) {
 					Obj(),
 			},
 		},
-		"elastic job with partial scale-up strategy seeds MinCount equal to Count": {
+		"elastic job with partial scale-up strategy does not set MinCount": {
 			featureGates: map[featuregate.Feature]bool{
 				features.ElasticJobsViaWorkloadSlicesWithPartialReplicaScaleUp: true,
-			},
-			job: (*Job)(
-				jobTemplate.Clone().
-					Parallelism(3).
-					SetAnnotation(constants.ElasticJobAnnotation, "true").
-					SetAnnotation(constants.ElasticJobScaleUpStrategyAnnotationKey, constants.ElasticJobScaleUpStrategyPartial).
-					Obj(),
-			),
-			wantPodSets: []kueue.PodSet{
-				*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 3).
-					PodSpec(*jobTemplate.Clone().Spec.Template.Spec.DeepCopy()).
-					SetMinimumCount(3).
-					PodIndexLabel(new(batchv1.JobCompletionIndexAnnotation)).
-					Obj(),
-			},
-		},
-		"elastic job without partial scale-up strategy does not seed MinCount": {
-			featureGates: map[featuregate.Feature]bool{
-				features.ElasticJobsViaWorkloadSlicesWithPartialReplicaScaleUp: true,
-			},
-			job: (*Job)(
-				jobTemplate.Clone().
-					Parallelism(3).
-					SetAnnotation(constants.ElasticJobAnnotation, "true").
-					Obj(),
-			),
-			wantPodSets: []kueue.PodSet{
-				*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 3).
-					PodSpec(*jobTemplate.Clone().Spec.Template.Spec.DeepCopy()).
-					PodIndexLabel(new(batchv1.JobCompletionIndexAnnotation)).
-					Obj(),
-			},
-		},
-		"elastic job with partial scale-up strategy but feature gate disabled does not seed MinCount": {
-			featureGates: map[featuregate.Feature]bool{
-				features.ElasticJobsViaWorkloadSlicesWithPartialReplicaScaleUp: false,
 			},
 			job: (*Job)(
 				jobTemplate.Clone().

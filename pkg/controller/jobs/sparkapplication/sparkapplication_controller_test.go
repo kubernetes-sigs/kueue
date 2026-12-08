@@ -432,7 +432,6 @@ func TestPodSetsExecutorCount(t *testing.T) {
 		pods         []corev1.Pod
 		featureGates map[featuregate.Feature]bool
 		wantCount    int32
-		wantMinCount *int32
 	}{
 		"not elastic: initial executors": {
 			sparkApp: sparkapplicationtesting.MakeSparkApplication("sparkapp", "ns").
@@ -731,72 +730,13 @@ func TestPodSetsExecutorCount(t *testing.T) {
 			pods:      executorPods(corev1.PodSucceeded, 1, 2),
 			wantCount: 1,
 		},
-		"elastic, partial scale-up: minCount is the executor count": {
-			sparkApp:     partialSparkApp.Clone().Obj(),
-			pods:         partialExecutorPods,
-			featureGates: map[featuregate.Feature]bool{features.ElasticJobsViaWorkloadSlicesWithPartialReplicaScaleUp: true},
-			wantCount:    3,
-			wantMinCount: new(int32(3)),
-		},
-		"elastic, partial scale-up, dynamic allocation in sparkConf: minCount is the executor count": {
-			sparkApp: partialSparkApp.Clone().
-				DynamicAllocation(nil).
-				SparkConf("spark.dynamicAllocation.enabled", "true").
-				SparkConf("spark.dynamicAllocation.minExecutors", "2").
-				SparkConf("spark.dynamicAllocation.maxExecutors", "4").
-				Obj(),
-			pods:         partialExecutorPods,
-			featureGates: map[featuregate.Feature]bool{features.ElasticJobsViaWorkloadSlicesWithPartialReplicaScaleUp: true},
-			wantCount:    3,
-			wantMinCount: new(int32(3)),
-		},
-		"elastic, partial scale-up without minExecutors: minCount is the executor count": {
-			sparkApp: partialSparkApp.Clone().
-				DynamicAllocation(&sparkappv1beta2.DynamicAllocation{Enabled: true, MaxExecutors: new(int32(4))}).
-				Obj(),
-			pods:         partialExecutorPods,
-			featureGates: map[featuregate.Feature]bool{features.ElasticJobsViaWorkloadSlicesWithPartialReplicaScaleUp: true},
-			wantCount:    3,
-			wantMinCount: new(int32(3)),
-		},
-		"elastic, partial scale-up, minExecutors above maxExecutors: minCount is the executor count": {
+		"elastic, partial scale-up, minExecutors above maxExecutors: count is minExecutors": {
 			sparkApp: partialSparkApp.Clone().
 				DynamicAllocation(&sparkappv1beta2.DynamicAllocation{Enabled: true, MinExecutors: new(int32(3)), MaxExecutors: new(int32(2))}).
 				Obj(),
 			pods:         partialExecutorPods,
 			featureGates: map[featuregate.Feature]bool{features.ElasticJobsViaWorkloadSlicesWithPartialReplicaScaleUp: true},
 			wantCount:    3,
-			wantMinCount: new(int32(3)),
-		},
-		"elastic, partial scale-up, completed: minCount follows the count": {
-			sparkApp: partialSparkApp.Clone().
-				AppState(sparkappv1beta2.ApplicationStateCompleted).
-				Obj(),
-			pods:         executorPods(corev1.PodSucceeded, 1, 2, 3),
-			featureGates: map[featuregate.Feature]bool{features.ElasticJobsViaWorkloadSlicesWithPartialReplicaScaleUp: true},
-			wantCount:    1,
-			wantMinCount: new(int32(1)),
-		},
-		"elastic, partial scale-up gate disabled: atomic": {
-			sparkApp:  partialSparkApp.Clone().Obj(),
-			pods:      partialExecutorPods,
-			wantCount: 3,
-		},
-		"elastic, default scale-up strategy: atomic": {
-			sparkApp: partialSparkApp.Clone().
-				Annotation(constants.ElasticJobScaleUpStrategyAnnotationKey, "").
-				Obj(),
-			pods:         partialExecutorPods,
-			featureGates: map[featuregate.Feature]bool{features.ElasticJobsViaWorkloadSlicesWithPartialReplicaScaleUp: true},
-			wantCount:    3,
-		},
-		"elastic, partial scale-up without dynamic allocation: atomic": {
-			sparkApp: partialSparkApp.Clone().
-				DynamicAllocation(nil).
-				Obj(),
-			pods:         partialExecutorPods,
-			featureGates: map[featuregate.Feature]bool{features.ElasticJobsViaWorkloadSlicesWithPartialReplicaScaleUp: true},
-			wantCount:    1,
 		},
 	}
 	for name, tc := range testCases {
@@ -813,8 +753,8 @@ func TestPodSetsExecutorCount(t *testing.T) {
 			if got[1].Count != tc.wantCount {
 				t.Errorf("executor PodSet Count = %d, want %d", got[1].Count, tc.wantCount)
 			}
-			if diff := cmp.Diff(tc.wantMinCount, got[1].MinCount); diff != "" {
-				t.Errorf("executor PodSet MinCount (-want,+got):\n%s", diff)
+			if got[1].MinCount != nil {
+				t.Errorf("executor PodSet MinCount = %d, want nil", *got[1].MinCount)
 			}
 		})
 	}

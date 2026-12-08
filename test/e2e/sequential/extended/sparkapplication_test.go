@@ -350,7 +350,8 @@ var _ = ginkgo.Describe("SparkApplication integration", ginkgo.Label("feature:sp
 
 			var probe *kueue.Workload
 			ginkgo.By("Admitting only as much of the scale-up as the quota allows", func() {
-				behavioral.ExpectWorkloadPodSet(ctx, k8sClient, client.ObjectKeyFromObject(partialSlice), sparkcommon.SparkRoleExecutor, 5, new(int32(1)))
+				executors := behavioral.ExpectWorkloadPodSetCount(ctx, k8sClient, client.ObjectKeyFromObject(partialSlice), sparkcommon.SparkRoleExecutor, 5)
+				gomega.Expect(executors.MinCount).To(gomega.BeNil())
 				behavioral.ExpectPodSetAdmittedCountWithTimeout(ctx, k8sClient, partialSlice, sparkcommon.SparkRoleExecutor, 3, behavioral.LongTimeout)
 				behavioral.ExpectWorkloadToFinishWithTimeout(ctx, k8sClient, client.ObjectKeyFromObject(initialSlice), behavioral.LongTimeout)
 				e2e.ExpectSparkApplicationExecutorPods(ctx, k8sClient, sparkAppKey, 3, 2)

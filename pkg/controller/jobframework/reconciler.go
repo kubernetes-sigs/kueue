@@ -2379,15 +2379,6 @@ func prepareWorkloadSliceForScaleUp(ctx context.Context, c client.Client, job Ge
 			if prevPodSet != nil && prevPodSet.Count != podSets[i].Count {
 				extra = ""
 			}
-			// The baseline is copied forward from the matching predecessor's own floor, not
-			// recomputed from its live grant, so it keeps tracing back to the chain's
-			// origin even once every live predecessor is gone. The scheduler still
-			// enforces that a scale-up must grow at least one PodSet, using the
-			// predecessor's live grant while it's still around (see getInitialAssignments).
-			// Capped at the new Count in case this PodSet shrank while another grew.
-			if prevPodSet != nil && prevPodSet.MinCount != nil {
-				podSets[i].MinCount = new(min(*prevPodSet.MinCount, podSets[i].Count))
-			}
 		}
 		if extra != "" {
 			// The admitted level the probe is issued against. It grows with every partial
@@ -2474,10 +2465,6 @@ func (r *JobReconciler) prepareWorkload(ctx context.Context, job GenericJob, wl 
 
 	PropagatePartialPreemptionAnnotation(job.Object(), wl)
 
-	// Elastic jobs only get their elastic annotation in prepareWorkloadSlice, so it must run before
-	// clearUnusableMinCounts: MinCountsUsable recognizes elastic workloads by that annotation and
-	// would otherwise drop the minCounts of elastic partial scale-up workloads before the annotation
-	// exists to protect them.
 	workloadSliceEnabled := WorkloadSliceEnabled(job)
 	if workloadSliceEnabled {
 		if err := prepareWorkloadSlice(ctx, r.client, job, wl); err != nil {
