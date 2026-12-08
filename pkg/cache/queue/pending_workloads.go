@@ -85,13 +85,11 @@ type PendingWorkloads struct {
 	// even when no workloads are pending; stale zero entries are pruned on Update().
 	pendingResourcesTotal map[corev1.ResourceName]resources.Amount
 
-	// variantResources tracks, per ConcurrentAdmission Parent, its Variants in
-	// the active workloads heap, the inadmissible workloads list, and inflight.
-	// The Variants copy the spec of their Parent, so pendingResourcesTotal holds
-	// the requests of each Parent with pending Variants once, taken from the
-	// Variant added last. The requests are kept while only inflight Variants
-	// remain, so they are counted the same way.
-	variantResources map[workload.Reference]*parentPendingResources
+	// variantResources counts the requests of each ConcurrentAdmission Parent
+	// once across its Variants in pendingResourcesTotal. The requests of a
+	// Parent whose Variants are all inflight are outside pendingResourcesTotal,
+	// and PendingResources() adds them.
+	variantResources *variantPendingResources
 
 	// localQueueCounts tracks the pending workloads per LocalQueue.
 	localQueueCounts *localQueueCounts
@@ -289,15 +287,6 @@ func (p *PendingWorkloads) RebuildActiveHeap() {
 	p.active.Init()
 }
 
-// parentPendingResources holds the number of pending and inflight Variants of
-// a Parent and its requests, which are in pendingResourcesTotal while a
-// Variant is pending.
-type parentPendingResources struct {
-	variants int
-	inflight int
-	requests map[corev1.ResourceName]resources.Amount
-}
-
 func addRequests(total map[corev1.ResourceName]resources.Amount, wInfo *workload.Info) {
 	for _, ps := range wInfo.TotalRequests {
 		if ps.Requests != nil {
@@ -319,53 +308,19 @@ func subtractRequests(total map[corev1.ResourceName]resources.Amount, wInfo *wor
 }
 
 func (p *PendingWorkloads) addPendingResources(wInfo *workload.Info) {
-	key := variantParentKey(wInfo)
-	if key == "" {
-		addRequests(p.pendingResourcesTotal, wInfo)
+	if key := variantParentKey(wInfo); key != "" {
+		p.variantResources.addPending(p.pendingResourcesTotal, key, wInfo)
 		return
 	}
-	parent, ok := p.variantResources[key]
-	if !ok {
-		parent = &parentPendingResources{}
-		p.variantResources[key] = parent
-	}
-	// Replace the Parent's requests with the ones of this Variant, so an
-	// update of the Variant's requests is reflected in the total.
-	if parent.variants > 0 {
-		p.subtractParentRequests(parent)
-	}
-	parent.requests = make(map[corev1.ResourceName]resources.Amount)
-	addRequests(parent.requests, wInfo)
-	for name, q := range parent.requests {
-		p.pendingResourcesTotal[name] = p.pendingResourcesTotal[name].Add(q)
-	}
-	parent.variants++
+	addRequests(p.pendingResourcesTotal, wInfo)
 }
 
 func (p *PendingWorkloads) subtractPendingResources(wInfo *workload.Info) {
-	key := variantParentKey(wInfo)
-	if key == "" {
-		subtractRequests(p.pendingResourcesTotal, wInfo)
+	if key := variantParentKey(wInfo); key != "" {
+		p.variantResources.removePending(p.pendingResourcesTotal, key)
 		return
 	}
-	parent, ok := p.variantResources[key]
-	if !ok {
-		return
-	}
-	parent.variants--
-	if parent.variants > 0 {
-		return
-	}
-	p.subtractParentRequests(parent)
-	if parent.inflight == 0 {
-		delete(p.variantResources, key)
-	}
-}
-
-func (p *PendingWorkloads) subtractParentRequests(parent *parentPendingResources) {
-	for name, q := range parent.requests {
-		p.pendingResourcesTotal[name] = p.pendingResourcesTotal[name].Sub(q)
-	}
+	subtractRequests(p.pendingResourcesTotal, wInfo)
 }
 
 // UpdateConfiguredResources seeds pendingResourcesTotal with 0 for newly configured
@@ -432,28 +387,12 @@ func (p *PendingWorkloads) PendingResources() map[corev1.ResourceName]resources.
 	defer p.RUnlock()
 
 	result := maps.Clone(p.pendingResourcesTotal)
-	// A Parent whose Variants are all inflight has its requests outside
-	// pendingResourcesTotal, so they are added once from its inflight Variants.
-	var inflightParents sets.Set[workload.Reference]
 	for _, wl := range p.inflight {
-		key := variantParentKey(wl)
-		if key == "" {
+		if variantParentKey(wl) == "" {
 			addRequests(result, wl)
-			continue
-		}
-		if inflightParents.Has(key) {
-			continue
-		}
-		if parent, ok := p.variantResources[key]; ok && parent.variants == 0 {
-			if inflightParents == nil {
-				inflightParents = sets.New[workload.Reference]()
-			}
-			inflightParents.Insert(key)
-			for name, q := range parent.requests {
-				result[name] = result[name].Add(q)
-			}
 		}
 	}
+	p.variantResources.addInflightParents(result)
 	return result
 }
 
@@ -560,14 +499,7 @@ func (p *PendingWorkloads) clearInflight(ref workload.Reference) {
 		p.schedulingHashes.removeInflight(wInfo)
 		p.variantParents.removeInflight(wInfo)
 		p.localQueueCounts.removeActive(wInfo)
-		if key := variantParentKey(wInfo); key != "" {
-			if parent, ok := p.variantResources[key]; ok {
-				parent.inflight--
-				if parent.variants == 0 && parent.inflight == 0 {
-					delete(p.variantResources, key)
-				}
-			}
-		}
+		p.variantResources.removeInflight(variantParentKey(wInfo))
 	}
 }
 
@@ -575,9 +507,7 @@ func (p *PendingWorkloads) setInflight(wl *workload.Info) {
 	p.inflight[workloadKey(wl)] = wl
 	p.schedulingHashes.moveActiveToInflight(wl)
 	p.variantParents.moveActiveToInflight(wl)
-	if parent, ok := p.variantResources[variantParentKey(wl)]; ok {
-		parent.inflight++
-	}
+	p.variantResources.addInflight(variantParentKey(wl))
 }
 
 func (p *PendingWorkloads) addActive(wInfo *workload.Info) bool {
