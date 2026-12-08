@@ -2346,7 +2346,7 @@ func TestSimulateEmptyKeepsInCycleUsage(t *testing.T) {
 		Count:             1,
 	}
 
-	_, _, reason := snapshot.findTopologyAssignment(ctx, tasRequests, nil, assumedUsage, true, "", nil, nil, newNativeNodeEvaluator(nodeReadinessSnapshot(nodes)), nil)
+	_, _, reason := snapshot.findTopologyAssignment(ctx, tasRequests, nil, assumedUsage, true, nil, nil, nil, newNativeNodeEvaluator(nodeReadinessSnapshot(nodes)), nil)
 	if reason == "" {
 		t.Error("findTopologyAssignment() reported a fit while simulating an empty flavor, want none: the rack's two CPUs went to Pods of this same Workload")
 	}
@@ -2406,7 +2406,7 @@ func TestPreferredNodeAffinityIsRespectedWithInjectedHostnameLevel(t *testing.T)
 		Count: 2,
 	}
 
-	assignments, _, reason := snapshot.findTopologyAssignment(ctx, tasRequests, nil, newAssumedUsage(nil), false, "", nil, nil, newNativeNodeEvaluator(nodeReadinessSnapshot(nodes)), nil)
+	assignments, _, reason := snapshot.findTopologyAssignment(ctx, tasRequests, nil, newAssumedUsage(nil), false, nil, nil, nil, newNativeNodeEvaluator(nodeReadinessSnapshot(nodes)), nil)
 	if reason != "" {
 		t.Fatalf("findTopologyAssignment() = %q, want the Pods to fit in the preferred rack", reason)
 	}
@@ -2457,7 +2457,7 @@ func TestBalancedPlacementWithInjectedHostnameLevel(t *testing.T) {
 		Count:             6,
 	}
 
-	assignments, _, reason := snapshot.findTopologyAssignment(ctx, tasRequests, nil, newAssumedUsage(nil), false, "", nil, nil, newNativeNodeEvaluator(nodeReadinessSnapshot(nodes)), nil)
+	assignments, _, reason := snapshot.findTopologyAssignment(ctx, tasRequests, nil, newAssumedUsage(nil), false, nil, nil, nil, newNativeNodeEvaluator(nodeReadinessSnapshot(nodes)), nil)
 	if reason != "" {
 		t.Fatalf("findTopologyAssignment() = %q, want the six Pods to fit across both racks", reason)
 	}
@@ -2511,7 +2511,7 @@ func TestAssumedDomainUsageIsNotChargedToNodeOfTheSameName(t *testing.T) {
 		Count:             1,
 	}
 
-	if _, _, reason := snapshot.findTopologyAssignment(ctx, tasRequests, nil, assumedUsage, false, "", nil, nil, newNativeNodeEvaluator(nodeReadinessSnapshot(nodes)), nil); reason != "" {
+	if _, _, reason := snapshot.findTopologyAssignment(ctx, tasRequests, nil, assumedUsage, false, nil, nil, nil, newNativeNodeEvaluator(nodeReadinessSnapshot(nodes)), nil); reason != "" {
 		t.Errorf("findTopologyAssignment() = %q, want the Pod to fit on the node named r1, which is in rack r2", reason)
 	}
 }
@@ -2639,7 +2639,7 @@ func TestLeaderIsNotPlacedInUsedUpDomain(t *testing.T) {
 			workers := podSet("workers", oneCPU, tc.workerCount)
 			leader := podSet("leader", tc.leaderRequests, 1)
 
-			assignments, _, reason := snapshot.findTopologyAssignment(ctx, workers, &leader, newAssumedUsage(nil), false, "", nil, nil, newNativeNodeEvaluator(nodeReadinessSnapshot(nodes)), nil)
+			assignments, _, reason := snapshot.findTopologyAssignment(ctx, workers, &leader, newAssumedUsage(nil), false, nil, nil, nil, newNativeNodeEvaluator(nodeReadinessSnapshot(nodes)), nil)
 			if reason != "" {
 				t.Fatalf("findTopologyAssignment() = %q, want the Pods to fit in rack r2", reason)
 			}

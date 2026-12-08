@@ -231,7 +231,10 @@ func TestPodSetRankOffsets(t *testing.T) {
 			want: map[kueue.PodSetReference]int32{"main": 0},
 		},
 		"independent members keep local ranks even when one has a single replica": {
-			psas: []kueue.PodSetAssignment{makePsa("first", 1), makePsa("second", 4)},
+			psas: []kueue.PodSetAssignment{
+				utiltestingapi.MakePodSetAssignment("first").Count(1).Obj(),
+				utiltestingapi.MakePodSetAssignment("second").Count(4).Obj(),
+			},
 			psNameToTopologyRequest: map[kueue.PodSetReference]*kueue.PodSetTopologyRequest{
 				"first":  {PodSetGroupName: new("group"), PodSetGroupRequiredTopology: new("example.org/zone")},
 				"second": {PodSetGroupName: new("group"), PodSetGroupRequiredTopology: new("example.org/zone")},
@@ -239,7 +242,10 @@ func TestPodSetRankOffsets(t *testing.T) {
 			want: map[kueue.PodSetReference]int32{"first": 0, "second": 0},
 		},
 		"independent sixteen and four members keep local ranks": {
-			psas: []kueue.PodSetAssignment{makePsa("first", 16), makePsa("second", 4)},
+			psas: []kueue.PodSetAssignment{
+				utiltestingapi.MakePodSetAssignment("first").Count(16).Obj(),
+				utiltestingapi.MakePodSetAssignment("second").Count(4).Obj(),
+			},
 			psNameToTopologyRequest: map[kueue.PodSetReference]*kueue.PodSetTopologyRequest{
 				"first":  {PodSetGroupName: new("group"), PodSetGroupRequiredTopology: new("example.org/zone")},
 				"second": {PodSetGroupName: new("group"), PodSetGroupRequiredTopology: new("example.org/zone")},

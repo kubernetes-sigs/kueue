@@ -119,7 +119,7 @@ func (s *TASFlavorSnapshot) findIndependentGroupAssignment(
 		budget--
 		trial := cloneGroupUsage(usage)
 		ta, la, failure := s.findTopologyAssignment(ctx, trs[0], nil, trial, opts.simulateEmpty,
-			utiltas.DomainID(a.levelValues), opts.workload, nil, opts.nodesEvaluator, nil)
+			new(utiltas.DomainID(a.levelValues)), opts.workload, nil, opts.nodesEvaluator, nil)
 		if err := ctx.Err(); err != nil {
 			return nil, nil, fmt.Sprintf("independent PodSet group search canceled: %v", err)
 		}
@@ -137,7 +137,7 @@ func (s *TASFlavorSnapshot) findIndependentGroupAssignment(
 			}
 			budget--
 			tb, lb, failure := s.findTopologyAssignment(ctx, trs[1], nil, trial, opts.simulateEmpty,
-				utiltas.DomainID(b.levelValues), opts.workload, nil, opts.nodesEvaluator, nil)
+				new(utiltas.DomainID(b.levelValues)), opts.workload, nil, opts.nodesEvaluator, nil)
 			if err := ctx.Err(); err != nil {
 				return nil, nil, fmt.Sprintf("independent PodSet group search canceled: %v", err)
 			}

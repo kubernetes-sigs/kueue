@@ -116,6 +116,9 @@ func validateIndependentPodSetGroupSpec(wl *kueue.Workload) field.ErrorList {
 		if ps.MinCount != nil {
 			allErrs = append(allErrs, field.Forbidden(psPath.Child("minCount"), "partial admission is not supported with independent PodSet groups"))
 		}
+		if ps.PartialPreemption != nil {
+			allErrs = append(allErrs, field.Forbidden(psPath.Child("partialPreemption"), "partial preemption is not supported with independent PodSet groups"))
+		}
 		tr := ps.TopologyRequest
 		if tr == nil || tr.PodSetGroupRequiredTopology == nil {
 			continue
@@ -161,9 +164,6 @@ func validateIndependentPodSetGroupSpec(wl *kueue.Workload) field.ErrorList {
 		}
 		if ps.Count <= 0 {
 			allErrs = append(allErrs, field.Invalid(psPath.Child("count"), ps.Count, "independent PodSet group members require a positive count"))
-		}
-		if ps.PartialPreemption != nil {
-			allErrs = append(allErrs, field.Forbidden(psPath.Child("partialPreemption"), "independent PodSet group members do not support partial preemption"))
 		}
 		if ptr.Deref(tr.Required, "") == "" {
 			allErrs = append(allErrs, field.Required(trPath.Child("required"), "independent PodSet group members require a topology level"))

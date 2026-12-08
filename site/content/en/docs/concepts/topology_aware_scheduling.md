@@ -84,84 +84,51 @@ defers admission when waiting for releasing Pods can avoid additional preemption
 
 {{< feature-state state="alpha" for_version="v0.22" >}}
 
-Platform developers creating prebuilt `Workload` objects can enable
-`TASIndependentPodSetGroups` to place two independent PodSets in one shared
-topology domain while keeping each member in its own required domain.
-The gate is disabled by default and requires `TopologyAwareScheduling` and
+Enable `TASIndependentPodSetGroups` to place two fixed-count PodSets in a shared
+domain while each member fits in its own required domain.
+This default-off gate requires `TopologyAwareScheduling` and
 `TASNodeFeasibilityForAllLevels`.
-This mode uses the native TAS fitter, not `SchedulerLibraryIntegration`.
+It supports the native TAS fitter, not `SchedulerLibraryIntegration`.
 
-For example, with a Topology whose levels are `example.org/zone` and
-`example.org/rack`, these PodSets share a dynamically selected zone.
-All 16 Pods of `first` fit in one rack and all four Pods of `second` fit in
-one rack. The racks may differ, or both members may share a sufficiently
-large rack.
+For a Topology with zone and rack levels, the following `Workload.spec.podSets`
+fragment places 16 Pods in one rack and four in another rack in the same
+dynamically selected zone. The members may also share a rack with enough capacity.
+Pod templates are omitted.
 
 ```yaml
-apiVersion: kueue.x-k8s.io/v1beta2
-kind: Workload
-metadata:
-  name: independent-pair
-spec:
-  queueName: queue
-  podSets:
-  - name: first
-    count: 16
-    topologyRequest:
-      required: example.org/rack
-      podSetGroupName: pair
-      podSetGroupRequiredTopology: example.org/zone
-    template:
-      spec:
-        restartPolicy: Never
-        containers:
-        - name: main
-          image: registry.k8s.io/pause:3.10
-          resources:
-            requests:
-              cpu: "1"
-  - name: second
-    count: 4
-    topologyRequest:
-      required: example.org/rack
-      podSetGroupName: pair
-      podSetGroupRequiredTopology: example.org/zone
-    template:
-      spec:
-        restartPolicy: Never
-        containers:
-        - name: main
-          image: registry.k8s.io/pause:3.10
-          resources:
-            requests:
-              cpu: "1"
+- name: first
+  count: 16
+  topologyRequest:
+    required: example.org/rack
+    podSetGroupName: pair
+    podSetGroupRequiredTopology: example.org/zone
+- name: second
+  count: 4
+  topologyRequest:
+    required: example.org/rack
+    podSetGroupName: pair
+    podSetGroupRequiredTopology: example.org/zone
 ```
 
-Both members must declare the same nonempty group name and group topology
-level. The group level must exist in the assigned flavor's Topology at or
-above each member's `required` level. Member levels may differ.
-The group uses a common flavor and shares capacity accounting, but each
-member retains its own resource requests, node constraints, and zero-based
-Pod indices. An integration must still create and associate Pods with the
-prebuilt Workload; creating a Workload alone does not create Pods.
-Without `podSetGroupRequiredTopology`, existing leader/worker grouping is unchanged.
+Both members must use the same nonempty group name and group topology level.
+The group level must exist at or above each member's `required` level;
+member levels may differ. Members use a common flavor but keep their own
+resource requests, node constraints, and zero-based Pod indices.
+An integration must create and associate Pods with the prebuilt Workload.
+Without the new field, leader/worker grouping is unchanged.
 
 This alpha supports exactly two fixed, positive-count members with required
 topology only. Partial admission, reclaimable Pods, partial preemption,
 elastic Workloads, slices, subgroups, topology spreading, resource claims,
 and admission-check PodSet updates are not supported.
-All PodSets in an opted-in Workload are immutable, including counts, templates,
-membership, and removal of the opt-in. Use a new Workload revision for changes.
-Existing topology assignments cannot be changed in place; drain and readmit
-the Workload instead. Replacement Pods retain their member-local ordinal
-mapping within the existing reservation.
+All PodSets in an opted-in Workload are immutable; use a new revision to change
+counts, templates, membership, or the opt-in. Drain and readmit to change an
+existing topology assignment. Replacement Pods keep their member-local indices.
 
-TAS tries alternative member domains within a shared group domain, committing
-capacity only when both members fit. The search permits at most 256 member
-fitting attempts per group per call. Exhaustion or cancellation leaves the
-Workload pending with an explicit placement failure reason.
-Placement inside a candidate member domain uses the existing greedy fitter:
-it can conservatively reject a feasible heterogeneous node packing.
+TAS commits capacity only when both members fit, trying at most 256 member fits
+per group per call. Exhaustion or cancellation leaves the Workload pending
+with a placement failure reason. Node placement within each candidate domain
+is greedy and can miss a feasible heterogeneous packing.
 
 ### Admin-facing APIs
 
