@@ -36,6 +36,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/event"
 
 	configapi "sigs.k8s.io/kueue/apis/config/v1beta2"
+	kueuealpha "sigs.k8s.io/kueue/apis/kueue/v1alpha1"
 	kueue "sigs.k8s.io/kueue/apis/kueue/v1beta2"
 	qcache "sigs.k8s.io/kueue/pkg/cache/queue"
 	schdcache "sigs.k8s.io/kueue/pkg/cache/scheduler"
@@ -1146,7 +1147,7 @@ func TestClusterQueueCustomLabelUpdateMetricRefresh(t *testing.T) {
 	}
 }
 
-func TestClusterQueueUpdateAssignmentPlannerRequeue(t *testing.T) {
+func TestClusterQueueUpdateAnnotationRequeue(t *testing.T) {
 	const (
 		cqName = kueue.ClusterQueueReference("cq")
 		lqName = kueue.LocalQueueName("lq")
@@ -1159,10 +1160,11 @@ func TestClusterQueueUpdateAssignmentPlannerRequeue(t *testing.T) {
 	}
 
 	testCases := map[string]struct {
-		deepIntegration bool
-		oldAnnotations  map[string]string
-		newAnnotations  map[string]string
-		wantRequeued    bool
+		deepIntegration         bool
+		configurablePreemptions bool
+		oldAnnotations          map[string]string
+		newAnnotations          map[string]string
+		wantRequeued            bool
 	}{
 		"deep integration enabled: adding annotation requeues inadmissible workload": {
 			deepIntegration: true,
@@ -1206,11 +1208,53 @@ func TestClusterQueueUpdateAssignmentPlannerRequeue(t *testing.T) {
 			},
 			wantRequeued: false,
 		},
+		"ConfigurablePreemptions enabled: add PreemptionConfig reference": {
+			configurablePreemptions: true,
+			newAnnotations: map[string]string{
+				kueuealpha.PreemptionConfigNameAnnotation: "policy-a",
+			},
+			wantRequeued: true,
+		},
+		"ConfigurablePreemptions enabled: change PreemptionConfig reference": {
+			configurablePreemptions: true,
+			oldAnnotations: map[string]string{
+				kueuealpha.PreemptionConfigNameAnnotation: "policy-a",
+			},
+			newAnnotations: map[string]string{
+				kueuealpha.PreemptionConfigNameAnnotation: "policy-b",
+			},
+			wantRequeued: true,
+		},
+		"ConfigurablePreemptions enabled: remove PreemptionConfig reference": {
+			configurablePreemptions: true,
+			oldAnnotations: map[string]string{
+				kueuealpha.PreemptionConfigNameAnnotation: "policy-a",
+			},
+			wantRequeued: true,
+		},
+		"ConfigurablePreemptions enabled: PreemptionConfig reference unchanged": {
+			configurablePreemptions: true,
+			oldAnnotations: map[string]string{
+				kueuealpha.PreemptionConfigNameAnnotation: "policy-a",
+			},
+			newAnnotations: map[string]string{
+				kueuealpha.PreemptionConfigNameAnnotation: "policy-a",
+			},
+			wantRequeued: false,
+		},
+		"ConfigurablePreemptions disabled: add PreemptionConfig reference": {
+			configurablePreemptions: false,
+			newAnnotations: map[string]string{
+				kueuealpha.PreemptionConfigNameAnnotation: "policy-a",
+			},
+			wantRequeued: false,
+		},
 	}
 
 	for name, tc := range testCases {
 		t.Run(name, func(t *testing.T) {
 			features.SetFeatureGateDuringTest(t, features.SchedulerLibraryDeepIntegration, tc.deepIntegration)
+			features.SetFeatureGateDuringTest(t, features.ConfigurablePreemptions, tc.configurablePreemptions)
 			ctx, log := utiltesting.ContextWithLog(t)
 
 			oldCQ := makeCQ(tc.oldAnnotations)
