@@ -132,6 +132,16 @@ func (r tasReservations) remove(ref workload.Reference) {
 	}
 }
 
+// listedUnder returns the references that list the reservation of the
+// Workload with the reference, or nil if it is not listed.
+func (r tasReservations) listedUnder(ref workload.Reference) []workload.Reference {
+	i := slices.IndexFunc(r[ref], func(listed tasReservation) bool { return listed.ref == ref })
+	if i < 0 {
+		return nil
+	}
+	return append([]workload.Reference{ref}, r[ref][i].aliases...)
+}
+
 // unlist drops the reservation of the Workload with the reference ref from
 // the ones listed under key.
 func (r tasReservations) unlist(key, ref workload.Reference) {
