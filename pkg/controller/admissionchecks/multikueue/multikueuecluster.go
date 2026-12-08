@@ -1154,7 +1154,7 @@ func validateKubeconfig(kubeconfig []byte) error {
 	// Parse the raw kubeconfig
 	config, err := clientcmd.Load(kubeconfig)
 	if err != nil {
-		return fmt.Errorf("failed to parse kubeconfig(apiconfig): %v", err)
+		return fmt.Errorf("failed to parse kubeconfig(apiconfig): %w", err)
 	}
 	if config.AuthInfos != nil {
 		for _, authInfo := range config.AuthInfos {

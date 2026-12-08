@@ -129,7 +129,7 @@ func applyVisibilityServerOptions(config *genericapiserver.RecommendedConfig, cf
 	o := createVisibilityServerOptions(cfg)
 
 	if err := o.SecureServing.MaybeDefaultWithSelfSignedCerts("localhost", nil, []net.IP{net.ParseIP("127.0.0.1")}); err != nil {
-		return fmt.Errorf("error creating self-signed certificates: %v", err)
+		return fmt.Errorf("error creating self-signed certificates: %w", err)
 	}
 
 	if err := o.ApplyTo(config); err != nil {

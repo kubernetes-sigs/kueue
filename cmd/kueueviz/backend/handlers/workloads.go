@@ -71,7 +71,7 @@ func (h *Handlers) fetchWorkloads(ctx context.Context, namespace string, identit
 	err := h.client.List(ctx, wl, ctrlclient.InNamespace(namespace))
 
 	if err != nil {
-		return nil, fmt.Errorf("error fetching workloads: %v", err)
+		return nil, fmt.Errorf("error fetching workloads: %w", err)
 	}
 
 	return wl, nil
@@ -82,7 +82,7 @@ func (h *Handlers) fetchWorkloadDetails(ctx context.Context, namespace, workload
 	w := &kueueapi.Workload{}
 	err := h.client.Get(ctx, ctrlclient.ObjectKey{Namespace: namespace, Name: workloadName}, w)
 	if err != nil {
-		return nil, fmt.Errorf("error fetching workload %s: %v", workloadName, err)
+		return nil, fmt.Errorf("error fetching workload %s: %w", workloadName, err)
 	}
 
 	// Add preemption details if available
@@ -113,7 +113,7 @@ func (h *Handlers) fetchWorkloadDetails(ctx context.Context, namespace, workload
 			lq := &kueueapi.LocalQueue{}
 			err := h.client.Get(ctx, ctrlclient.ObjectKey{Namespace: namespace, Name: localQueueName}, lq)
 			if err != nil && !apierrors.IsNotFound(err) {
-				return nil, fmt.Errorf("error fetching local queue %s: %v", localQueueName, err)
+				return nil, fmt.Errorf("error fetching local queue %s: %w", localQueueName, err)
 			}
 			if err == nil {
 				res.ClusterQueueName = string(lq.Spec.ClusterQueue)
@@ -145,7 +145,7 @@ func (h *Handlers) fetchWorkloadEvents(ctx context.Context, namespace, workloadN
 		FieldSelector: fields.OneTermEqualSelector("involvedObject.name", workloadName),
 	})
 	if err != nil {
-		return nil, fmt.Errorf("error fetching events for workload %s: %v", workloadName, err)
+		return nil, fmt.Errorf("error fetching events for workload %s: %w", workloadName, err)
 	}
 
 	return el.Items, nil

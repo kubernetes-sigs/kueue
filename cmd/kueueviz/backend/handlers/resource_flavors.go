@@ -58,7 +58,7 @@ func (h *Handlers) fetchResourceFlavors(ctx context.Context) (any, error) {
 	rfl := &kueueapi.ResourceFlavorList{}
 	err := h.client.List(ctx, rfl)
 	if err != nil {
-		return nil, fmt.Errorf("error fetching resource flavors: %v", err)
+		return nil, fmt.Errorf("error fetching resource flavors: %w", err)
 	}
 
 	type rfResult struct {
@@ -85,7 +85,7 @@ func (h *Handlers) fetchResourceFlavorDetails(ctx context.Context, flavorName st
 	flavor := &kueueapi.ResourceFlavor{}
 	err := h.client.Get(ctx, ctrlclient.ObjectKey{Name: flavorName}, flavor)
 	if err != nil {
-		return nil, fmt.Errorf("error fetching resource flavor %s: %v", flavorName, err)
+		return nil, fmt.Errorf("error fetching resource flavor %s: %w", flavorName, err)
 	}
 
 	hasClusterQueuesAccess := true
@@ -102,7 +102,7 @@ func (h *Handlers) fetchResourceFlavorDetails(ctx context.Context, flavorName st
 		cql := &kueueapi.ClusterQueueList{}
 		err = h.client.List(ctx, cql)
 		if err != nil {
-			return nil, fmt.Errorf("error listing cluster queues: %v", err)
+			return nil, fmt.Errorf("error listing cluster queues: %w", err)
 		}
 
 		// Iterate through each cluster queue to find queues using the specified flavor
@@ -187,7 +187,7 @@ func (h *Handlers) getNodesForFlavor(ctx context.Context, nodeLabels map[string]
 	nl := &v1.NodeList{}
 	err := h.client.List(ctx, nl)
 	if err != nil {
-		return nil, fmt.Errorf("error fetching nodes: %v", err)
+		return nil, fmt.Errorf("error fetching nodes: %w", err)
 	}
 
 	var matchingNodes []map[string]any
