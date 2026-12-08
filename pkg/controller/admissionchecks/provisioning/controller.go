@@ -527,6 +527,10 @@ func podTemplateMatches(existing, desired *corev1.PodTemplate, wl *kueue.Workloa
 			isControlledByProvisioningRequest(existing, requestName))
 }
 
+// isControlledByProvisioningRequest matches by name, not UID: the request is
+// created after its PodTemplates, so there is no request object to compare with
+// (it may also exist on the API server but not in the cache yet).
+// transferPodTemplateOwnership later points the reference at the created request.
 func isControlledByProvisioningRequest(pt *corev1.PodTemplate, requestName string) bool {
 	controllerRef := metav1.GetControllerOf(pt)
 	return controllerRef != nil &&
