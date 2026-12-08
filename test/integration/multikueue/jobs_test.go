@@ -534,6 +534,7 @@ var _ = ginkgo.Describe("MultiKueue Job admission and cleanup", ginkgo.Label("ar
 				createdJob := batchv1.Job{}
 				g.Expect(managerTestCluster.client.Get(managerTestCluster.ctx, client.ObjectKeyFromObject(job), &createdJob)).To(gomega.Succeed())
 				g.Expect(ptr.Deref(createdJob.Status.StartTime, metav1.Time{})).To(gomega.Equal(managerStartTime))
+				g.Expect(createdJob.Status.Active).To(gomega.Equal(int32(1)))
 			}, behavioral.MediumTimeout, behavioral.Interval).Should(gomega.Succeed())
 		})
 
