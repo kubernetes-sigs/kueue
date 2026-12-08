@@ -392,7 +392,7 @@ func (p *PendingWorkloads) PendingResources() map[corev1.ResourceName]resources.
 			addRequests(result, wl)
 		}
 	}
-	p.variantResources.addInflightParents(result)
+	p.variantResources.addInflightParents(result, p.inflight)
 	return result
 }
 

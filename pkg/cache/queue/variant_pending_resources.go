@@ -17,6 +17,8 @@ limitations under the License.
 package queue
 
 import (
+	"k8s.io/apimachinery/pkg/util/sets"
+
 	"sigs.k8s.io/kueue/pkg/resources"
 	"sigs.k8s.io/kueue/pkg/workload"
 )
@@ -28,10 +30,7 @@ import (
 // added last. The requests are kept while only inflight Variants remain, so
 // they are counted the same way.
 //
-// It trusts its count of inflight Variants instead of deriving it from
-// PendingWorkloads.inflight, so it relies on each Variant being in at most one
-// place, as variantParentCounts does. It has no lock of its own:
-// PendingWorkloads calls it while holding its lock.
+// It has no lock of its own: PendingWorkloads calls it while holding its lock.
 type variantPendingResources struct {
 	parents map[workload.Reference]*parentPendingResources
 }
@@ -110,12 +109,25 @@ func (v *variantPendingResources) removeInflight(key workload.Reference) {
 	}
 }
 
-// addInflightParents adds to total the requests of each Parent whose Variants
-// are all inflight, as they are not in the pending resources total.
-func (v *variantPendingResources) addInflightParents(total resources.MapRequests) {
-	for _, parent := range v.parents {
-		if parent.variants == 0 && parent.inflight > 0 {
-			total.Add(parent.requests)
+// addInflightParents adds to total, once per Parent, the requests of each
+// Parent whose Variants are all inflight, as they are not in the pending
+// resources total. It looks only at the inflight workloads, which are few,
+// rather than at every tracked Parent.
+func (v *variantPendingResources) addInflightParents(total resources.MapRequests, inflight map[workload.Reference]*workload.Info) {
+	var counted sets.Set[workload.Reference]
+	for _, wl := range inflight {
+		key := variantParentKey(wl)
+		if key == "" || counted.Has(key) {
+			continue
 		}
+		parent, ok := v.parents[key]
+		if !ok || parent.variants > 0 {
+			continue
+		}
+		if counted == nil {
+			counted = sets.New[workload.Reference]()
+		}
+		counted.Insert(key)
+		total.Add(parent.requests)
 	}
 }
