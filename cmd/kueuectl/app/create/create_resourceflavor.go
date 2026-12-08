@@ -335,7 +335,8 @@ func parseToleration(str string) (corev1.Toleration, error) {
 		return toleration, fmt.Errorf("invalid toleration spec: %v", str)
 	}
 
-	if len(key) == 0 && len(value) > 0 {
+	hasEquals := strings.Contains(str, "=")
+	if len(key) == 0 && (len(effect) == 0 || hasEquals) {
 		return toleration, fmt.Errorf("invalid toleration spec: %v", str)
 	}
 
@@ -359,7 +360,7 @@ func parseToleration(str string) (corev1.Toleration, error) {
 	}
 
 	toleration.Key = key
-	if len(key) == 0 || !strings.Contains(str, "=") {
+	if !hasEquals {
 		toleration.Operator = corev1.TolerationOpExists
 	} else {
 		toleration.Operator = corev1.TolerationOpEqual
