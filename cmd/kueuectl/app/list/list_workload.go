@@ -387,9 +387,6 @@ func (o *WorkloadOptions) filterList(list *kueue.WorkloadList, ownerUID *types.U
 	if len(list.Items) == 0 {
 		return
 	}
-	if len(o.LocalQueueFilter) == 0 && (o.StatusesFilter.Len() == 0 || o.StatusesFilter.Has(workloadStatusAll)) && ownerUID == nil {
-		return
-	}
 	filteredItems := make([]kueue.Workload, 0, len(list.Items))
 	for _, wl := range list.Items {
 		if o.filterByLocalQueue(&wl) && o.filterByStatuses(&wl) &&
