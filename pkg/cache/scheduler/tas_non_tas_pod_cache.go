@@ -38,9 +38,13 @@ import (
 // nonTasUsageCache caches pod usage, to avoid
 // the hot path documented in kueue#8449.
 type nonTasUsageCache struct {
-	podUsage               map[types.NamespacedName]podUsageValue
-	nodeUsage              map[string]resources.Requests // pre-aggregated per-node totals
-	tasPodUsage            map[types.NamespacedName]*tasPodUsageValue
+	podUsage    map[types.NamespacedName]podUsageValue
+	nodeUsage   map[string]resources.Requests // pre-aggregated per-node totals
+	tasPodUsage map[types.NamespacedName]*tasPodUsageValue
+	// tasPodsByWorkload indexes the bound TAS Pods by the Workload reference from
+	// their Workload annotation. The empty reference ("") holds the Pods where
+	// this annotation is missing or empty. These Pods can belong to different
+	// Workloads, so no reservation is looked up under the empty reference.
 	tasPodsByWorkload      map[workload.Reference]map[types.NamespacedName]*tasPodUsageValue
 	tasPodsBySliceWorkload map[workload.Reference]map[types.NamespacedName]*tasPodUsageValue
 	tasNodeUsage           map[workload.Reference]map[string]resources.Requests
