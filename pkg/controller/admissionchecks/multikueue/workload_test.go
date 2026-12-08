@@ -6553,3 +6553,16 @@ func TestReconcileGroup_SyncDeferred_ShortRequeue(t *testing.T) {
 			gotResult.RequeueAfter, syncDeferredRequeueAfter)
 	}
 }
+
+func TestIsRemoteSpecOutOfSyncIgnoresWaitForPodsReady(t *testing.T) {
+	local := utiltestingapi.MakeWorkload("wl1", TestNamespace).Obj()
+	local.Spec.WaitForPodsReady = &kueue.WaitForPodsReady{
+		TimeoutSeconds:         new(int64(3600)),
+		RecoveryTimeoutSeconds: new(int64(3600)),
+	}
+	remote := utiltestingapi.MakeWorkload("wl1", TestNamespace).Obj()
+
+	if isRemoteSpecOutOfSync(local.Spec, remote.Spec) {
+		t.Fatalf("expected WaitForPodsReady difference not to mark remote spec out of sync")
+	}
+}
