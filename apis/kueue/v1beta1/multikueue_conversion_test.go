@@ -22,7 +22,7 @@ import (
 	"github.com/google/go-cmp/cmp"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
-	"sigs.k8s.io/kueue/apis/kueue/v1beta2"
+	kueue "sigs.k8s.io/kueue/apis/kueue/v1beta2"
 )
 
 func TestMultiKueueClusterConvertTo(t *testing.T) {
@@ -32,7 +32,7 @@ func TestMultiKueueClusterConvertTo(t *testing.T) {
 
 	testCases := map[string]struct {
 		input    *MultiKueueCluster
-		expected *v1beta2.MultiKueueCluster
+		expected *kueue.MultiKueueCluster
 	}{
 		"KubeConfig conversion": {
 			input: &MultiKueueCluster{
@@ -44,13 +44,13 @@ func TestMultiKueueClusterConvertTo(t *testing.T) {
 					},
 				},
 			},
-			expected: &v1beta2.MultiKueueCluster{
+			expected: &kueue.MultiKueueCluster{
 				ObjectMeta: defaultObjectMeta,
-				Spec: v1beta2.MultiKueueClusterSpec{
-					ClusterSource: v1beta2.ClusterSource{
-						KubeConfig: &v1beta2.KubeConfig{
+				Spec: kueue.MultiKueueClusterSpec{
+					ClusterSource: kueue.ClusterSource{
+						KubeConfig: &kueue.KubeConfig{
 							Location:     "test-location",
-							LocationType: v1beta2.LocationType(SecretLocationType),
+							LocationType: kueue.LocationType(SecretLocationType),
 						},
 					},
 				},
@@ -61,9 +61,9 @@ func TestMultiKueueClusterConvertTo(t *testing.T) {
 				ObjectMeta: defaultObjectMeta,
 				Spec:       MultiKueueClusterSpec{},
 			},
-			expected: &v1beta2.MultiKueueCluster{
+			expected: &kueue.MultiKueueCluster{
 				ObjectMeta: defaultObjectMeta,
-				Spec:       v1beta2.MultiKueueClusterSpec{},
+				Spec:       kueue.MultiKueueClusterSpec{},
 			},
 		},
 		"complete MultiKueueCluster with status": {
@@ -85,17 +85,17 @@ func TestMultiKueueClusterConvertTo(t *testing.T) {
 					},
 				},
 			},
-			expected: &v1beta2.MultiKueueCluster{
+			expected: &kueue.MultiKueueCluster{
 				ObjectMeta: defaultObjectMeta,
-				Spec: v1beta2.MultiKueueClusterSpec{
-					ClusterSource: v1beta2.ClusterSource{
-						KubeConfig: &v1beta2.KubeConfig{
+				Spec: kueue.MultiKueueClusterSpec{
+					ClusterSource: kueue.ClusterSource{
+						KubeConfig: &kueue.KubeConfig{
 							Location:     "test-location",
-							LocationType: v1beta2.LocationType(PathLocationType),
+							LocationType: kueue.LocationType(PathLocationType),
 						},
 					},
 				},
-				Status: v1beta2.MultiKueueClusterStatus{
+				Status: kueue.MultiKueueClusterStatus{
 					Conditions: []metav1.Condition{
 						{
 							Type:   "Active",
@@ -110,7 +110,7 @@ func TestMultiKueueClusterConvertTo(t *testing.T) {
 
 	for name, tc := range testCases {
 		t.Run(name, func(t *testing.T) {
-			result := &v1beta2.MultiKueueCluster{}
+			result := &kueue.MultiKueueCluster{}
 			if err := tc.input.ConvertTo(result); err != nil {
 				t.Fatalf("ConvertTo failed: %v", err)
 			}
@@ -127,17 +127,17 @@ func TestMultiKueueClusterConvertFrom(t *testing.T) {
 	}
 
 	testCases := map[string]struct {
-		input    *v1beta2.MultiKueueCluster
+		input    *kueue.MultiKueueCluster
 		expected *MultiKueueCluster
 	}{
 		"KubeConfig conversion": {
-			input: &v1beta2.MultiKueueCluster{
+			input: &kueue.MultiKueueCluster{
 				ObjectMeta: defaultObjectMeta,
-				Spec: v1beta2.MultiKueueClusterSpec{
-					ClusterSource: v1beta2.ClusterSource{
-						KubeConfig: &v1beta2.KubeConfig{
+				Spec: kueue.MultiKueueClusterSpec{
+					ClusterSource: kueue.ClusterSource{
+						KubeConfig: &kueue.KubeConfig{
 							Location:     "test-location",
-							LocationType: v1beta2.LocationType(SecretLocationType),
+							LocationType: kueue.LocationType(SecretLocationType),
 						},
 					},
 				},
@@ -153,10 +153,10 @@ func TestMultiKueueClusterConvertFrom(t *testing.T) {
 			},
 		},
 		"nil KubeConfig": {
-			input: &v1beta2.MultiKueueCluster{
+			input: &kueue.MultiKueueCluster{
 				ObjectMeta: defaultObjectMeta,
-				Spec: v1beta2.MultiKueueClusterSpec{
-					ClusterSource: v1beta2.ClusterSource{
+				Spec: kueue.MultiKueueClusterSpec{
+					ClusterSource: kueue.ClusterSource{
 						KubeConfig: nil,
 					},
 				},
@@ -167,11 +167,11 @@ func TestMultiKueueClusterConvertFrom(t *testing.T) {
 			},
 		},
 		"ClusterProfileRef conversion": {
-			input: &v1beta2.MultiKueueCluster{
+			input: &kueue.MultiKueueCluster{
 				ObjectMeta: defaultObjectMeta,
-				Spec: v1beta2.MultiKueueClusterSpec{
-					ClusterSource: v1beta2.ClusterSource{
-						ClusterProfileRef: &v1beta2.ClusterProfileReference{
+				Spec: kueue.MultiKueueClusterSpec{
+					ClusterSource: kueue.ClusterSource{
+						ClusterProfileRef: &kueue.ClusterProfileReference{
 							Name: "foobar",
 						},
 					},
@@ -187,17 +187,17 @@ func TestMultiKueueClusterConvertFrom(t *testing.T) {
 			},
 		},
 		"complete MultiKueueCluster with status": {
-			input: &v1beta2.MultiKueueCluster{
+			input: &kueue.MultiKueueCluster{
 				ObjectMeta: defaultObjectMeta,
-				Spec: v1beta2.MultiKueueClusterSpec{
-					ClusterSource: v1beta2.ClusterSource{
-						KubeConfig: &v1beta2.KubeConfig{
+				Spec: kueue.MultiKueueClusterSpec{
+					ClusterSource: kueue.ClusterSource{
+						KubeConfig: &kueue.KubeConfig{
 							Location:     "test-location",
-							LocationType: v1beta2.LocationType(PathLocationType),
+							LocationType: kueue.LocationType(PathLocationType),
 						},
 					},
 				},
-				Status: v1beta2.MultiKueueClusterStatus{
+				Status: kueue.MultiKueueClusterStatus{
 					Conditions: []metav1.Condition{
 						{
 							Type:   "Active",
@@ -275,7 +275,7 @@ func TestMultiKueueClusterConversion_RoundTrip(t *testing.T) {
 	for name, tc := range testCases {
 		t.Run(name, func(t *testing.T) {
 			// Convert v1beta1 -> v1beta2
-			v1beta2Obj := &v1beta2.MultiKueueCluster{}
+			v1beta2Obj := &kueue.MultiKueueCluster{}
 			if err := tc.v1beta1Obj.ConvertTo(v1beta2Obj); err != nil {
 				t.Fatalf("ConvertTo failed: %v", err)
 			}
@@ -296,19 +296,19 @@ func TestMultiKueueClusterConversion_RoundTrip(t *testing.T) {
 
 func TestMultiKueueClusterConversion_RoundTrip_Reverse(t *testing.T) {
 	testCases := map[string]struct {
-		v1beta2Obj *v1beta2.MultiKueueCluster
+		v1beta2Obj *kueue.MultiKueueCluster
 	}{
 		"complete MultiKueueCluster with ClusterProfile and status": {
-			v1beta2Obj: &v1beta2.MultiKueueCluster{
+			v1beta2Obj: &kueue.MultiKueueCluster{
 				Name: "test-multikueuecluster",
-				Spec: v1beta2.MultiKueueClusterSpec{
-					ClusterSource: v1beta2.ClusterSource{
-						ClusterProfileRef: &v1beta2.ClusterProfileReference{
+				Spec: kueue.MultiKueueClusterSpec{
+					ClusterSource: kueue.ClusterSource{
+						ClusterProfileRef: &kueue.ClusterProfileReference{
 							Name: "foobar",
 						},
 					},
 				},
-				Status: v1beta2.MultiKueueClusterStatus{
+				Status: kueue.MultiKueueClusterStatus{
 					Conditions: []metav1.Condition{
 						{
 							Type:   "Active",
@@ -320,17 +320,17 @@ func TestMultiKueueClusterConversion_RoundTrip_Reverse(t *testing.T) {
 			},
 		},
 		"complete MultiKueueCluster with KubeConfig and status": {
-			v1beta2Obj: &v1beta2.MultiKueueCluster{
+			v1beta2Obj: &kueue.MultiKueueCluster{
 				Name: "test-multikueuecluster",
-				Spec: v1beta2.MultiKueueClusterSpec{
-					ClusterSource: v1beta2.ClusterSource{
-						KubeConfig: &v1beta2.KubeConfig{
+				Spec: kueue.MultiKueueClusterSpec{
+					ClusterSource: kueue.ClusterSource{
+						KubeConfig: &kueue.KubeConfig{
 							Location:     "test-location",
-							LocationType: v1beta2.LocationType(SecretLocationType),
+							LocationType: kueue.LocationType(SecretLocationType),
 						},
 					},
 				},
-				Status: v1beta2.MultiKueueClusterStatus{
+				Status: kueue.MultiKueueClusterStatus{
 					Conditions: []metav1.Condition{
 						{
 							Type:   "Active",
@@ -342,7 +342,7 @@ func TestMultiKueueClusterConversion_RoundTrip_Reverse(t *testing.T) {
 			},
 		},
 		"minimal MultiKueueCluster": {
-			v1beta2Obj: &v1beta2.MultiKueueCluster{
+			v1beta2Obj: &kueue.MultiKueueCluster{
 				Name: "minimal-mkc",
 			},
 		},
@@ -357,7 +357,7 @@ func TestMultiKueueClusterConversion_RoundTrip_Reverse(t *testing.T) {
 			}
 
 			// Convert v1beta1 -> v1beta2 (round-trip)
-			roundTripped := &v1beta2.MultiKueueCluster{}
+			roundTripped := &kueue.MultiKueueCluster{}
 			if err := v1beta1Obj.ConvertTo(roundTripped); err != nil {
 				t.Fatalf("ConvertTo failed: %v", err)
 			}

@@ -24,7 +24,7 @@ import (
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
-	"sigs.k8s.io/kueue/apis/kueue/v1beta2"
+	kueue "sigs.k8s.io/kueue/apis/kueue/v1beta2"
 )
 
 func TestLocalQueueConvertTo(t *testing.T) {
@@ -36,7 +36,7 @@ func TestLocalQueueConvertTo(t *testing.T) {
 
 	testCases := map[string]struct {
 		input    *LocalQueue
-		expected *v1beta2.LocalQueue
+		expected *kueue.LocalQueue
 	}{
 		"nil FlavorUsage": {
 			input: &LocalQueue{
@@ -45,9 +45,9 @@ func TestLocalQueueConvertTo(t *testing.T) {
 					FlavorUsage: nil,
 				},
 			},
-			expected: &v1beta2.LocalQueue{
+			expected: &kueue.LocalQueue{
 				ObjectMeta: defaultObjectMeta,
-				Status: v1beta2.LocalQueueStatus{
+				Status: kueue.LocalQueueStatus{
 					FlavorsUsage: nil,
 				},
 			},
@@ -59,10 +59,10 @@ func TestLocalQueueConvertTo(t *testing.T) {
 					FlavorUsage: []LocalQueueFlavorUsage{},
 				},
 			},
-			expected: &v1beta2.LocalQueue{
+			expected: &kueue.LocalQueue{
 				ObjectMeta: defaultObjectMeta,
-				Status: v1beta2.LocalQueueStatus{
-					FlavorsUsage: []v1beta2.LocalQueueFlavorUsage{},
+				Status: kueue.LocalQueueStatus{
+					FlavorsUsage: []kueue.LocalQueueFlavorUsage{},
 				},
 			},
 		},
@@ -83,13 +83,13 @@ func TestLocalQueueConvertTo(t *testing.T) {
 					},
 				},
 			},
-			expected: &v1beta2.LocalQueue{
+			expected: &kueue.LocalQueue{
 				ObjectMeta: defaultObjectMeta,
-				Status: v1beta2.LocalQueueStatus{
-					FlavorsUsage: []v1beta2.LocalQueueFlavorUsage{
+				Status: kueue.LocalQueueStatus{
+					FlavorsUsage: []kueue.LocalQueueFlavorUsage{
 						{
 							Name: "default-flavor",
-							Resources: []v1beta2.LocalQueueResourceUsage{
+							Resources: []kueue.LocalQueueResourceUsage{
 								{
 									Name:  corev1.ResourceCPU,
 									Total: resource.MustParse("10"),
@@ -133,13 +133,13 @@ func TestLocalQueueConvertTo(t *testing.T) {
 					AdmittedWorkloads:  1,
 				},
 			},
-			expected: &v1beta2.LocalQueue{
+			expected: &kueue.LocalQueue{
 				ObjectMeta: defaultObjectMeta,
-				Status: v1beta2.LocalQueueStatus{
-					FlavorsUsage: []v1beta2.LocalQueueFlavorUsage{
+				Status: kueue.LocalQueueStatus{
+					FlavorsUsage: []kueue.LocalQueueFlavorUsage{
 						{
 							Name: "flavor-1",
-							Resources: []v1beta2.LocalQueueResourceUsage{
+							Resources: []kueue.LocalQueueResourceUsage{
 								{
 									Name:  corev1.ResourceCPU,
 									Total: resource.MustParse("10"),
@@ -152,7 +152,7 @@ func TestLocalQueueConvertTo(t *testing.T) {
 						},
 						{
 							Name: "flavor-2",
-							Resources: []v1beta2.LocalQueueResourceUsage{
+							Resources: []kueue.LocalQueueResourceUsage{
 								{
 									Name:  corev1.ResourceCPU,
 									Total: resource.MustParse("5"),
@@ -203,15 +203,15 @@ func TestLocalQueueConvertTo(t *testing.T) {
 					PendingWorkloads: 5,
 				},
 			},
-			expected: &v1beta2.LocalQueue{
+			expected: &kueue.LocalQueue{
 				ObjectMeta: defaultObjectMeta,
-				Spec: v1beta2.LocalQueueSpec{
+				Spec: kueue.LocalQueueSpec{
 					ClusterQueue: "cluster-queue-1",
 				},
-				Status: v1beta2.LocalQueueStatus{
-					FairSharing: &v1beta2.LocalQueueFairSharingStatus{
+				Status: kueue.LocalQueueStatus{
+					FairSharing: &kueue.LocalQueueFairSharingStatus{
 						WeightedShare: 100,
-						AdmissionFairSharingStatus: &v1beta2.LocalQueueAdmissionFairSharingStatus{
+						AdmissionFairSharingStatus: &kueue.LocalQueueAdmissionFairSharingStatus{
 							ConsumedResources: corev1.ResourceList{
 								corev1.ResourceCPU: resource.MustParse("10"),
 							},
@@ -225,10 +225,10 @@ func TestLocalQueueConvertTo(t *testing.T) {
 							Reason: "Ready",
 						},
 					},
-					FlavorsUsage: []v1beta2.LocalQueueFlavorUsage{
+					FlavorsUsage: []kueue.LocalQueueFlavorUsage{
 						{
 							Name: "default-flavor",
-							Resources: []v1beta2.LocalQueueResourceUsage{
+							Resources: []kueue.LocalQueueResourceUsage{
 								{
 									Name:  corev1.ResourceCPU,
 									Total: resource.MustParse("10"),
@@ -244,7 +244,7 @@ func TestLocalQueueConvertTo(t *testing.T) {
 
 	for name, tc := range testCases {
 		t.Run(name, func(t *testing.T) {
-			result := &v1beta2.LocalQueue{}
+			result := &kueue.LocalQueue{}
 			if err := tc.input.ConvertTo(result); err != nil {
 				t.Fatalf("ConvertTo failed: %v", err)
 			}
@@ -262,13 +262,13 @@ func TestLocalQueueConvertFrom(t *testing.T) {
 	}
 
 	testCases := map[string]struct {
-		input    *v1beta2.LocalQueue
+		input    *kueue.LocalQueue
 		expected *LocalQueue
 	}{
 		"nil FlavorsUsage": {
-			input: &v1beta2.LocalQueue{
+			input: &kueue.LocalQueue{
 				ObjectMeta: defaultObjectMeta,
-				Status: v1beta2.LocalQueueStatus{
+				Status: kueue.LocalQueueStatus{
 					FlavorsUsage: nil,
 				},
 			},
@@ -280,10 +280,10 @@ func TestLocalQueueConvertFrom(t *testing.T) {
 			},
 		},
 		"empty FlavorsUsage": {
-			input: &v1beta2.LocalQueue{
+			input: &kueue.LocalQueue{
 				ObjectMeta: defaultObjectMeta,
-				Status: v1beta2.LocalQueueStatus{
-					FlavorsUsage: []v1beta2.LocalQueueFlavorUsage{},
+				Status: kueue.LocalQueueStatus{
+					FlavorsUsage: []kueue.LocalQueueFlavorUsage{},
 				},
 			},
 			expected: &LocalQueue{
@@ -294,13 +294,13 @@ func TestLocalQueueConvertFrom(t *testing.T) {
 			},
 		},
 		"single FlavorsUsage": {
-			input: &v1beta2.LocalQueue{
+			input: &kueue.LocalQueue{
 				ObjectMeta: defaultObjectMeta,
-				Status: v1beta2.LocalQueueStatus{
-					FlavorsUsage: []v1beta2.LocalQueueFlavorUsage{
+				Status: kueue.LocalQueueStatus{
+					FlavorsUsage: []kueue.LocalQueueFlavorUsage{
 						{
 							Name: "default-flavor",
-							Resources: []v1beta2.LocalQueueResourceUsage{
+							Resources: []kueue.LocalQueueResourceUsage{
 								{
 									Name:  corev1.ResourceCPU,
 									Total: resource.MustParse("10"),
@@ -328,13 +328,13 @@ func TestLocalQueueConvertFrom(t *testing.T) {
 			},
 		},
 		"multiple FlavorsUsage with various resources": {
-			input: &v1beta2.LocalQueue{
+			input: &kueue.LocalQueue{
 				ObjectMeta: defaultObjectMeta,
-				Status: v1beta2.LocalQueueStatus{
-					FlavorsUsage: []v1beta2.LocalQueueFlavorUsage{
+				Status: kueue.LocalQueueStatus{
+					FlavorsUsage: []kueue.LocalQueueFlavorUsage{
 						{
 							Name: "flavor-1",
-							Resources: []v1beta2.LocalQueueResourceUsage{
+							Resources: []kueue.LocalQueueResourceUsage{
 								{
 									Name:  corev1.ResourceCPU,
 									Total: resource.MustParse("10"),
@@ -347,7 +347,7 @@ func TestLocalQueueConvertFrom(t *testing.T) {
 						},
 						{
 							Name: "flavor-2",
-							Resources: []v1beta2.LocalQueueResourceUsage{
+							Resources: []kueue.LocalQueueResourceUsage{
 								{
 									Name:  corev1.ResourceCPU,
 									Total: resource.MustParse("5"),
@@ -394,12 +394,12 @@ func TestLocalQueueConvertFrom(t *testing.T) {
 			},
 		},
 		"with conditions and status fields": {
-			input: &v1beta2.LocalQueue{
+			input: &kueue.LocalQueue{
 				ObjectMeta: defaultObjectMeta,
-				Spec: v1beta2.LocalQueueSpec{
+				Spec: kueue.LocalQueueSpec{
 					ClusterQueue: "cluster-queue-1",
 				},
-				Status: v1beta2.LocalQueueStatus{
+				Status: kueue.LocalQueueStatus{
 					Conditions: []metav1.Condition{
 						{
 							Type:   "Active",
@@ -407,10 +407,10 @@ func TestLocalQueueConvertFrom(t *testing.T) {
 							Reason: "Ready",
 						},
 					},
-					FlavorsUsage: []v1beta2.LocalQueueFlavorUsage{
+					FlavorsUsage: []kueue.LocalQueueFlavorUsage{
 						{
 							Name: "default-flavor",
-							Resources: []v1beta2.LocalQueueResourceUsage{
+							Resources: []kueue.LocalQueueResourceUsage{
 								{
 									Name:  corev1.ResourceCPU,
 									Total: resource.MustParse("10"),
@@ -523,7 +523,7 @@ func TestLocalQueueConversion_RoundTrip(t *testing.T) {
 	for name, tc := range testCases {
 		t.Run(name, func(t *testing.T) {
 			// Convert v1beta1 -> v1beta2
-			v1beta2Obj := &v1beta2.LocalQueue{}
+			v1beta2Obj := &kueue.LocalQueue{}
 			if err := tc.v1beta1Obj.ConvertTo(v1beta2Obj); err != nil {
 				t.Fatalf("ConvertTo failed: %v", err)
 			}

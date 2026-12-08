@@ -22,7 +22,7 @@ import (
 	"github.com/google/go-cmp/cmp"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
-	"sigs.k8s.io/kueue/apis/kueue/v1beta2"
+	kueue "sigs.k8s.io/kueue/apis/kueue/v1beta2"
 )
 
 func TestCohortConvertFrom(t *testing.T) {
@@ -31,18 +31,18 @@ func TestCohortConvertFrom(t *testing.T) {
 	}
 
 	testCases := map[string]struct {
-		input    *v1beta2.Cohort
+		input    *kueue.Cohort
 		expected *Cohort
 	}{
 		"EffectiveQuotas in v1beta2 status is ignored when converting to v1beta1": {
-			input: &v1beta2.Cohort{
+			input: &kueue.Cohort{
 				ObjectMeta: defaultObjectMeta,
-				Status: v1beta2.CohortStatus{
-					FairSharing: &v1beta2.FairSharingStatus{
+				Status: kueue.CohortStatus{
+					FairSharing: &kueue.FairSharingStatus{
 						WeightedShare: 50,
 					},
-					EffectiveQuotas: &v1beta2.EffectiveQuotaStatus{
-						OrchestratorRef: v1beta2.EffectiveQuotaStatusOrchestratorRef{
+					EffectiveQuotas: &kueue.EffectiveQuotaStatus{
+						OrchestratorRef: kueue.EffectiveQuotaStatusOrchestratorRef{
 							APIGroup: "kueue.x-k8s.io",
 							Kind:     "DynamicQuotaOrchestrator",
 							Name:     "test-dqo",

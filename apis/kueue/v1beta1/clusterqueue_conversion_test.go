@@ -24,7 +24,7 @@ import (
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
-	"sigs.k8s.io/kueue/apis/kueue/v1beta2"
+	kueue "sigs.k8s.io/kueue/apis/kueue/v1beta2"
 )
 
 func TestClusterQueueConvertTo(t *testing.T) {
@@ -34,7 +34,7 @@ func TestClusterQueueConvertTo(t *testing.T) {
 
 	testCases := map[string]struct {
 		input    *ClusterQueue
-		expected *v1beta2.ClusterQueue
+		expected *kueue.ClusterQueue
 	}{
 		"nil cohort": {
 			input: &ClusterQueue{
@@ -43,9 +43,9 @@ func TestClusterQueueConvertTo(t *testing.T) {
 					Cohort: "",
 				},
 			},
-			expected: &v1beta2.ClusterQueue{
+			expected: &kueue.ClusterQueue{
 				ObjectMeta: defaultObjectMeta,
-				Spec: v1beta2.ClusterQueueSpec{
+				Spec: kueue.ClusterQueueSpec{
 					CohortName: "",
 				},
 			},
@@ -57,9 +57,9 @@ func TestClusterQueueConvertTo(t *testing.T) {
 					Cohort: "test-cohort",
 				},
 			},
-			expected: &v1beta2.ClusterQueue{
+			expected: &kueue.ClusterQueue{
 				ObjectMeta: defaultObjectMeta,
-				Spec: v1beta2.ClusterQueueSpec{
+				Spec: kueue.ClusterQueueSpec{
 					CohortName: "test-cohort",
 				},
 			},
@@ -71,11 +71,11 @@ func TestClusterQueueConvertTo(t *testing.T) {
 					AdmissionChecks: []AdmissionCheckReference{"check1", "check2"},
 				},
 			},
-			expected: &v1beta2.ClusterQueue{
+			expected: &kueue.ClusterQueue{
 				ObjectMeta: defaultObjectMeta,
-				Spec: v1beta2.ClusterQueueSpec{
-					AdmissionChecksStrategy: &v1beta2.AdmissionChecksStrategy{
-						AdmissionChecks: []v1beta2.AdmissionCheckStrategyRule{
+				Spec: kueue.ClusterQueueSpec{
+					AdmissionChecksStrategy: &kueue.AdmissionChecksStrategy{
+						AdmissionChecks: []kueue.AdmissionCheckStrategyRule{
 							{Name: "check1"},
 							{Name: "check2"},
 						},
@@ -95,11 +95,11 @@ func TestClusterQueueConvertTo(t *testing.T) {
 					},
 				},
 			},
-			expected: &v1beta2.ClusterQueue{
+			expected: &kueue.ClusterQueue{
 				ObjectMeta: defaultObjectMeta,
-				Spec: v1beta2.ClusterQueueSpec{
-					AdmissionChecksStrategy: &v1beta2.AdmissionChecksStrategy{
-						AdmissionChecks: []v1beta2.AdmissionCheckStrategyRule{
+				Spec: kueue.ClusterQueueSpec{
+					AdmissionChecksStrategy: &kueue.AdmissionChecksStrategy{
+						AdmissionChecks: []kueue.AdmissionCheckStrategyRule{
 							{Name: "strategy-check1"},
 							{Name: "strategy-check2"},
 						},
@@ -114,9 +114,9 @@ func TestClusterQueueConvertTo(t *testing.T) {
 					AdmissionChecks: []AdmissionCheckReference{},
 				},
 			},
-			expected: &v1beta2.ClusterQueue{
+			expected: &kueue.ClusterQueue{
 				ObjectMeta: defaultObjectMeta,
-				Spec:       v1beta2.ClusterQueueSpec{},
+				Spec:       kueue.ClusterQueueSpec{},
 			},
 		},
 		"FlavorFungibility Preempt to MayStopSearch": {
@@ -128,11 +128,11 @@ func TestClusterQueueConvertTo(t *testing.T) {
 					},
 				},
 			},
-			expected: &v1beta2.ClusterQueue{
+			expected: &kueue.ClusterQueue{
 				ObjectMeta: defaultObjectMeta,
-				Spec: v1beta2.ClusterQueueSpec{
-					FlavorFungibility: &v1beta2.FlavorFungibility{
-						WhenCanPreempt: v1beta2.MayStopSearch,
+				Spec: kueue.ClusterQueueSpec{
+					FlavorFungibility: &kueue.FlavorFungibility{
+						WhenCanPreempt: kueue.MayStopSearch,
 					},
 				},
 			},
@@ -146,11 +146,11 @@ func TestClusterQueueConvertTo(t *testing.T) {
 					},
 				},
 			},
-			expected: &v1beta2.ClusterQueue{
+			expected: &kueue.ClusterQueue{
 				ObjectMeta: defaultObjectMeta,
-				Spec: v1beta2.ClusterQueueSpec{
-					FlavorFungibility: &v1beta2.FlavorFungibility{
-						WhenCanBorrow: v1beta2.MayStopSearch,
+				Spec: kueue.ClusterQueueSpec{
+					FlavorFungibility: &kueue.FlavorFungibility{
+						WhenCanBorrow: kueue.MayStopSearch,
 					},
 				},
 			},
@@ -165,12 +165,12 @@ func TestClusterQueueConvertTo(t *testing.T) {
 					},
 				},
 			},
-			expected: &v1beta2.ClusterQueue{
+			expected: &kueue.ClusterQueue{
 				ObjectMeta: defaultObjectMeta,
-				Spec: v1beta2.ClusterQueueSpec{
-					FlavorFungibility: &v1beta2.FlavorFungibility{
-						WhenCanPreempt: v1beta2.MayStopSearch,
-						WhenCanBorrow:  v1beta2.MayStopSearch,
+				Spec: kueue.ClusterQueueSpec{
+					FlavorFungibility: &kueue.FlavorFungibility{
+						WhenCanPreempt: kueue.MayStopSearch,
+						WhenCanBorrow:  kueue.MayStopSearch,
 					},
 				},
 			},
@@ -185,12 +185,12 @@ func TestClusterQueueConvertTo(t *testing.T) {
 					},
 				},
 			},
-			expected: &v1beta2.ClusterQueue{
+			expected: &kueue.ClusterQueue{
 				ObjectMeta: defaultObjectMeta,
-				Spec: v1beta2.ClusterQueueSpec{
-					FlavorFungibility: &v1beta2.FlavorFungibility{
-						WhenCanPreempt: v1beta2.TryNextFlavor,
-						WhenCanBorrow:  v1beta2.TryNextFlavor,
+				Spec: kueue.ClusterQueueSpec{
+					FlavorFungibility: &kueue.FlavorFungibility{
+						WhenCanPreempt: kueue.TryNextFlavor,
+						WhenCanBorrow:  kueue.TryNextFlavor,
 					},
 				},
 			},
@@ -227,23 +227,23 @@ func TestClusterQueueConvertTo(t *testing.T) {
 					PendingWorkloads: 5,
 				},
 			},
-			expected: &v1beta2.ClusterQueue{
+			expected: &kueue.ClusterQueue{
 				ObjectMeta: defaultObjectMeta,
-				Spec: v1beta2.ClusterQueueSpec{
+				Spec: kueue.ClusterQueueSpec{
 					CohortName: "prod-cohort",
-					AdmissionChecksStrategy: &v1beta2.AdmissionChecksStrategy{
-						AdmissionChecks: []v1beta2.AdmissionCheckStrategyRule{
+					AdmissionChecksStrategy: &kueue.AdmissionChecksStrategy{
+						AdmissionChecks: []kueue.AdmissionCheckStrategyRule{
 							{Name: "multikueue-check"},
 						},
 					},
-					FlavorFungibility: &v1beta2.FlavorFungibility{
-						WhenCanPreempt: v1beta2.TryNextFlavor,
-						WhenCanBorrow:  v1beta2.MayStopSearch,
+					FlavorFungibility: &kueue.FlavorFungibility{
+						WhenCanPreempt: kueue.TryNextFlavor,
+						WhenCanBorrow:  kueue.MayStopSearch,
 					},
-					QueueingStrategy: v1beta2.StrictFIFO,
+					QueueingStrategy: kueue.StrictFIFO,
 				},
-				Status: v1beta2.ClusterQueueStatus{
-					FairSharing: &v1beta2.FairSharingStatus{
+				Status: kueue.ClusterQueueStatus{
+					FairSharing: &kueue.FairSharingStatus{
 						WeightedShare: 100,
 					},
 					Conditions: []metav1.Condition{
@@ -261,7 +261,7 @@ func TestClusterQueueConvertTo(t *testing.T) {
 
 	for name, tc := range testCases {
 		t.Run(name, func(t *testing.T) {
-			result := &v1beta2.ClusterQueue{}
+			result := &kueue.ClusterQueue{}
 			if err := tc.input.ConvertTo(result); err != nil {
 				t.Fatalf("ConvertTo failed: %v", err)
 			}
@@ -278,13 +278,13 @@ func TestClusterQueueConvertFrom(t *testing.T) {
 	}
 
 	testCases := map[string]struct {
-		input    *v1beta2.ClusterQueue
+		input    *kueue.ClusterQueue
 		expected *ClusterQueue
 	}{
 		"nil cohortName": {
-			input: &v1beta2.ClusterQueue{
+			input: &kueue.ClusterQueue{
 				ObjectMeta: defaultObjectMeta,
-				Spec: v1beta2.ClusterQueueSpec{
+				Spec: kueue.ClusterQueueSpec{
 					CohortName: "",
 				},
 			},
@@ -296,9 +296,9 @@ func TestClusterQueueConvertFrom(t *testing.T) {
 			},
 		},
 		"cohortName to cohort conversion": {
-			input: &v1beta2.ClusterQueue{
+			input: &kueue.ClusterQueue{
 				ObjectMeta: defaultObjectMeta,
-				Spec: v1beta2.ClusterQueueSpec{
+				Spec: kueue.ClusterQueueSpec{
 					CohortName: "test-cohort",
 				},
 			},
@@ -310,12 +310,12 @@ func TestClusterQueueConvertFrom(t *testing.T) {
 			},
 		},
 		"FlavorFungibility MayStopSearch preserved": {
-			input: &v1beta2.ClusterQueue{
+			input: &kueue.ClusterQueue{
 				ObjectMeta: defaultObjectMeta,
-				Spec: v1beta2.ClusterQueueSpec{
-					FlavorFungibility: &v1beta2.FlavorFungibility{
-						WhenCanPreempt: v1beta2.MayStopSearch,
-						WhenCanBorrow:  v1beta2.MayStopSearch,
+				Spec: kueue.ClusterQueueSpec{
+					FlavorFungibility: &kueue.FlavorFungibility{
+						WhenCanPreempt: kueue.MayStopSearch,
+						WhenCanBorrow:  kueue.MayStopSearch,
 					},
 				},
 			},
@@ -330,12 +330,12 @@ func TestClusterQueueConvertFrom(t *testing.T) {
 			},
 		},
 		"FlavorFungibility TryNextFlavor preserved": {
-			input: &v1beta2.ClusterQueue{
+			input: &kueue.ClusterQueue{
 				ObjectMeta: defaultObjectMeta,
-				Spec: v1beta2.ClusterQueueSpec{
-					FlavorFungibility: &v1beta2.FlavorFungibility{
-						WhenCanPreempt: v1beta2.TryNextFlavor,
-						WhenCanBorrow:  v1beta2.TryNextFlavor,
+				Spec: kueue.ClusterQueueSpec{
+					FlavorFungibility: &kueue.FlavorFungibility{
+						WhenCanPreempt: kueue.TryNextFlavor,
+						WhenCanBorrow:  kueue.TryNextFlavor,
 					},
 				},
 			},
@@ -350,18 +350,18 @@ func TestClusterQueueConvertFrom(t *testing.T) {
 			},
 		},
 		"complete ClusterQueue with all fields": {
-			input: &v1beta2.ClusterQueue{
+			input: &kueue.ClusterQueue{
 				ObjectMeta: defaultObjectMeta,
-				Spec: v1beta2.ClusterQueueSpec{
+				Spec: kueue.ClusterQueueSpec{
 					CohortName: "prod-cohort",
-					FlavorFungibility: &v1beta2.FlavorFungibility{
-						WhenCanPreempt: v1beta2.MayStopSearch,
-						WhenCanBorrow:  v1beta2.TryNextFlavor,
+					FlavorFungibility: &kueue.FlavorFungibility{
+						WhenCanPreempt: kueue.MayStopSearch,
+						WhenCanBorrow:  kueue.TryNextFlavor,
 					},
-					QueueingStrategy: v1beta2.StrictFIFO,
+					QueueingStrategy: kueue.StrictFIFO,
 				},
-				Status: v1beta2.ClusterQueueStatus{
-					FairSharing: &v1beta2.FairSharingStatus{
+				Status: kueue.ClusterQueueStatus{
+					FairSharing: &kueue.FairSharingStatus{
 						WeightedShare: 100,
 					},
 					Conditions: []metav1.Condition{
@@ -400,12 +400,12 @@ func TestClusterQueueConvertFrom(t *testing.T) {
 			},
 		},
 		"EffectiveQuotas in v1beta2 status is ignored when converting to v1beta1": {
-			input: &v1beta2.ClusterQueue{
+			input: &kueue.ClusterQueue{
 				ObjectMeta: defaultObjectMeta,
-				Status: v1beta2.ClusterQueueStatus{
+				Status: kueue.ClusterQueueStatus{
 					PendingWorkloads: 3,
-					EffectiveQuotas: &v1beta2.EffectiveQuotaStatus{
-						OrchestratorRef: v1beta2.EffectiveQuotaStatusOrchestratorRef{
+					EffectiveQuotas: &kueue.EffectiveQuotaStatus{
+						OrchestratorRef: kueue.EffectiveQuotaStatusOrchestratorRef{
 							APIGroup: "kueue.x-k8s.io",
 							Kind:     "DynamicQuotaOrchestrator",
 							Name:     "test-dqo",
@@ -472,7 +472,7 @@ func TestClusterQueueConversion_RoundTrip(t *testing.T) {
 	for name, tc := range testCases {
 		t.Run(name, func(t *testing.T) {
 			// Convert v1beta1 -> v1beta2
-			v1beta2Obj := &v1beta2.ClusterQueue{}
+			v1beta2Obj := &kueue.ClusterQueue{}
 			if err := tc.v1beta1Obj.ConvertTo(v1beta2Obj); err != nil {
 				t.Fatalf("ConvertTo failed: %v", err)
 			}

@@ -20,23 +20,23 @@ import (
 	conversionapi "k8s.io/apimachinery/pkg/conversion"
 	"sigs.k8s.io/controller-runtime/pkg/conversion"
 
-	"sigs.k8s.io/kueue/apis/kueue/v1beta2"
+	kueue "sigs.k8s.io/kueue/apis/kueue/v1beta2"
 )
 
 //lint:file-ignore ST1003 "generated Convert_* calls below use underscores"
 //revive:disable:var-naming
 
 func (src *LocalQueue) ConvertTo(dstRaw conversion.Hub) error {
-	dst := dstRaw.(*v1beta2.LocalQueue)
+	dst := dstRaw.(*kueue.LocalQueue)
 	return Convert_v1beta1_LocalQueue_To_v1beta2_LocalQueue(src, dst, nil)
 }
 
 func (dst *LocalQueue) ConvertFrom(srcRaw conversion.Hub) error {
-	src := srcRaw.(*v1beta2.LocalQueue)
+	src := srcRaw.(*kueue.LocalQueue)
 	return Convert_v1beta2_LocalQueue_To_v1beta1_LocalQueue(src, dst, nil)
 }
 
-func Convert_v1beta2_LocalQueueStatus_To_v1beta1_LocalQueueStatus(in *v1beta2.LocalQueueStatus, out *LocalQueueStatus, s conversionapi.Scope) error {
+func Convert_v1beta2_LocalQueueStatus_To_v1beta1_LocalQueueStatus(in *kueue.LocalQueueStatus, out *LocalQueueStatus, s conversionapi.Scope) error {
 	if in.FlavorsUsage != nil {
 		out.FlavorUsage = make([]LocalQueueFlavorUsage, len(in.FlavorsUsage))
 		for i := range in.FlavorsUsage {
@@ -48,9 +48,9 @@ func Convert_v1beta2_LocalQueueStatus_To_v1beta1_LocalQueueStatus(in *v1beta2.Lo
 	return autoConvert_v1beta2_LocalQueueStatus_To_v1beta1_LocalQueueStatus(in, out, s)
 }
 
-func Convert_v1beta1_LocalQueueStatus_To_v1beta2_LocalQueueStatus(in *LocalQueueStatus, out *v1beta2.LocalQueueStatus, s conversionapi.Scope) error {
+func Convert_v1beta1_LocalQueueStatus_To_v1beta2_LocalQueueStatus(in *LocalQueueStatus, out *kueue.LocalQueueStatus, s conversionapi.Scope) error {
 	if in.FlavorUsage != nil {
-		out.FlavorsUsage = make([]v1beta2.LocalQueueFlavorUsage, len(in.FlavorUsage))
+		out.FlavorsUsage = make([]kueue.LocalQueueFlavorUsage, len(in.FlavorUsage))
 		for i := range in.FlavorUsage {
 			if err := autoConvert_v1beta1_LocalQueueFlavorUsage_To_v1beta2_LocalQueueFlavorUsage(&in.FlavorUsage[i], &out.FlavorsUsage[i], s); err != nil {
 				return err
