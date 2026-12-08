@@ -97,7 +97,7 @@ var _ = ginkgo.Describe("JobSet Webhook", func() {
 			gomega.Expect(err).To(gomega.HaveOccurred())
 			gomega.Expect(err.Error()).To(
 				gomega.ContainSubstring(
-					"Invalid value: \"%s\": must not be greater than pod set count %d",
+					"Invalid value: %q: must not be greater than pod set count %d",
 					invalidSliceSize, replicas*parallelism,
 				),
 			)

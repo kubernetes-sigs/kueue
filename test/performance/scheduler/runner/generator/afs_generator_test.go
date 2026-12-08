@@ -24,6 +24,7 @@ import (
 
 	"github.com/google/go-cmp/cmp"
 	"github.com/google/go-cmp/cmp/cmpopts"
+	resourcev1 "k8s.io/api/resource/v1"
 	"k8s.io/apimachinery/pkg/util/sets"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
@@ -181,12 +182,26 @@ func TestLoadAndGenerateLocalQueues(t *testing.T) {
 func TestCheckedInConfigsLoad(t *testing.T) {
 	testCases := map[string]struct {
 		wantAFS bool
+		wantDRA *DRAConfig
 	}{
 		"baseline":    {},
 		"large-scale": {},
 		"tas":         {},
-		"tas-dra":     {},
-		"afs":         {wantAFS: true},
+		"tas-dra":     {wantDRA: &DRAConfig{DevicesPerNode: 8}},
+		"tas-dra-attributes": {wantDRA: &DRAConfig{
+			DevicesPerNode: 8,
+			DeviceAttributes: map[string]resourcev1.DeviceAttribute{
+				"type":                  {StringValue: new("gpu")},
+				"productName":           {StringValue: new("NVIDIA H100 80GB HBM3")},
+				"brand":                 {StringValue: new("Nvidia")},
+				"architecture":          {StringValue: new("Hopper")},
+				"cudaComputeCapability": {VersionValue: new("9.0.0")},
+				"driverVersion":         {VersionValue: new("550.0.0")},
+				"cudaDriverVersion":     {VersionValue: new("12.0.0")},
+			},
+			DeviceClassSelector: "device.driver == 'gpu.perf.example.com' && device.attributes['gpu.perf.example.com'].type == 'gpu'",
+		}},
+		"afs": {wantAFS: true},
 	}
 	for name, tc := range testCases {
 		t.Run(name, func(t *testing.T) {
@@ -194,6 +209,9 @@ func TestCheckedInConfigsLoad(t *testing.T) {
 			config, err := LoadConfig(file)
 			if err != nil {
 				t.Fatalf("LoadConfig(%s) error = %v", file, err)
+			}
+			if diff := cmp.Diff(tc.wantDRA, config.DRA); diff != "" {
+				t.Errorf("LoadConfig(%s).DRA (-want,+got):\n%s", file, diff)
 			}
 			if !tc.wantAFS {
 				return

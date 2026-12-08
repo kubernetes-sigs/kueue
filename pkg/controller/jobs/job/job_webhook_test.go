@@ -104,7 +104,7 @@ func TestValidateCreate(t *testing.T) {
 				SetAnnotation(JobMinParallelismAnnotation, "NaN").
 				Obj(),
 			wantValidationErrs: field.ErrorList{
-				field.Invalid(minPodsCountAnnotationsPath, "NaN", "strconv.ParseInt: parsing \"NaN\": invalid syntax"),
+				field.Invalid(minPodsCountAnnotationsPath, "NaN", `strconv.ParseInt: parsing "NaN": invalid syntax`),
 			},
 		},
 		"invalid partial admission annotation (badValue)": {
@@ -124,7 +124,7 @@ func TestValidateCreate(t *testing.T) {
 				SetAnnotation(JobMinParallelismAnnotation, "2147483648").
 				Obj(),
 			wantValidationErrs: field.ErrorList{
-				field.Invalid(minPodsCountAnnotationsPath, "2147483648", "strconv.ParseInt: parsing \"2147483648\": value out of range"),
+				field.Invalid(minPodsCountAnnotationsPath, "2147483648", `strconv.ParseInt: parsing "2147483648": value out of range`),
 			},
 		},
 		"valid partial admission annotation": {
@@ -143,7 +143,7 @@ func TestValidateCreate(t *testing.T) {
 				Indexed(true).
 				Obj(),
 			wantValidationErrs: field.ErrorList{
-				field.Invalid(syncCompletionAnnotationsPath, "-", "strconv.ParseBool: parsing \"-\": invalid syntax"),
+				field.Invalid(syncCompletionAnnotationsPath, "-", `strconv.ParseBool: parsing "-": invalid syntax`),
 			},
 		},
 		"valid sync completions annotation, wrong completions count": {
@@ -503,7 +503,7 @@ func TestValidateCreate(t *testing.T) {
 				SetAnnotation(kueueconstants.AdmissionGatedByAnnotation, "this is an invalid value").
 				Obj(),
 			wantValidationErrs: field.ErrorList{
-				field.Invalid(admissionGatedByAnnotationPath, "this is an invalid value", "must be a domain-prefixed path (such as \"acme.io/foo\")"),
+				field.Invalid(admissionGatedByAnnotationPath, "this is an invalid value", `must be a domain-prefixed path (such as "acme.io/foo")`),
 			},
 		},
 		"invalid AdmissionGatedBy annotation - duplicate gates": {
@@ -1067,7 +1067,7 @@ func TestValidateUpdate(t *testing.T) {
 				SetAnnotation(JobMinParallelismAnnotation, "NaN").
 				Obj(),
 			wantValidationErrs: field.ErrorList{
-				field.Invalid(minPodsCountAnnotationsPath, "NaN", "strconv.ParseInt: parsing \"NaN\": invalid syntax"),
+				field.Invalid(minPodsCountAnnotationsPath, "NaN", `strconv.ParseInt: parsing "NaN": invalid syntax`),
 			},
 		},
 		"immutable max exec time while unsuspended": {

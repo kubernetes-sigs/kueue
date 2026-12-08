@@ -88,9 +88,9 @@ var _ = ginkgo.Describe("ClusterQueue pending workload custom metrics", ginkgo.L
 					Value: 1,
 				})
 			}
-			gomega.Eventually(func() []testingmetrics.MetricDataPoint {
-				return testingmetrics.CollectFilteredGaugeVec(metrics.PendingWorkloads, map[string]string{"cluster_queue": cq.Name})
-			}, behavioral.Timeout, behavioral.Interval).Should(gomega.ConsistOf(want))
+			gomega.Eventually(func(g gomega.Gomega) {
+				g.Expect(testingmetrics.CollectFilteredGaugeVec(metrics.PendingWorkloads, map[string]string{"cluster_queue": cq.Name})).To(gomega.ConsistOf(want))
+			}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
 		}
 
 		ginkgo.By("reporting both workloads as active")

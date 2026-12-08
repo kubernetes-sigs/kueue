@@ -88,6 +88,18 @@ func TestNonTasUsageCacheRemovedNode(t *testing.T) {
 				return cache.update(testingpod.MakePod("pod1", "ns").NodeName("node-a").Request(corev1.ResourceCPU, "4").Obj(), log)
 			},
 		},
+		"replacement pod without the old CPU request returns old node": {
+			setup: func(cache *nonTasUsageCache, log logr.Logger) {
+				pod := testingpod.MakePod("pod1", "ns").NodeName("node-a").Request(corev1.ResourceCPU, "2").UID("old-pod").Obj()
+				cache.update(pod, log)
+			},
+			action: func(cache *nonTasUsageCache, log logr.Logger) string {
+				pod := testingpod.MakePod("pod1", "ns").NodeName("node-a").Request(corev1.ResourceCPU, "0").UID("new-pod").Obj()
+				delete(pod.Spec.Containers[0].Resources.Requests, corev1.ResourceCPU)
+				return cache.update(pod, log)
+			},
+			wantNode: "node-a",
+		},
 		"update existing running pod moved to new node returns old node": {
 			setup: func(cache *nonTasUsageCache, log logr.Logger) {
 				cache.update(testingpod.MakePod("pod1", "ns").NodeName("node-a").Request(corev1.ResourceCPU, "2").Obj(), log)

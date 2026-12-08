@@ -24,7 +24,7 @@ import (
 	"errors"
 	"fmt"
 	"maps"
-	arrayslices "slices"
+	"slices"
 
 	"github.com/go-logr/logr"
 	corev1 "k8s.io/api/core/v1"
@@ -38,6 +38,7 @@ import (
 	"k8s.io/client-go/tools/events"
 	"k8s.io/client-go/util/workqueue"
 	"k8s.io/klog/v2"
+	podutil "k8s.io/kubernetes/pkg/api/v1/pod"
 	"k8s.io/utils/clock"
 	"k8s.io/utils/ptr"
 	ctrl "sigs.k8s.io/controller-runtime"
@@ -58,7 +59,7 @@ import (
 	utillogging "sigs.k8s.io/kueue/pkg/util/logging"
 	utilresource "sigs.k8s.io/kueue/pkg/util/resource"
 	"sigs.k8s.io/kueue/pkg/util/roletracker"
-	"sigs.k8s.io/kueue/pkg/util/slices"
+	utilslices "sigs.k8s.io/kueue/pkg/util/slices"
 	utilstrings "sigs.k8s.io/kueue/pkg/util/strings"
 	"sigs.k8s.io/kueue/pkg/workload"
 	"sigs.k8s.io/kueue/pkg/workload/concurrentadmission"
@@ -230,7 +231,7 @@ func (c *Controller) activeOrLastPRForChecks(
 		for i := range ownedPRs {
 			req := &ownedPRs[i]
 			// PRs relevant for the admission check
-			if arrayslices.ContainsFunc(req.OwnerReferences, func(owner metav1.OwnerReference) bool {
+			if slices.ContainsFunc(req.OwnerReferences, func(owner metav1.OwnerReference) bool {
 				return owner.UID == wl.UID
 			}) && matchesWorkloadAndCheck(req, wl.Name, checkName) {
 				if reqNeeded && provReqSyncedWithConfig(req, prc) {
@@ -565,6 +566,7 @@ func (c *Controller) buildPodTemplate(ctx context.Context, wl *kueue.Workload, n
 	newPt.Template.Spec.EphemeralContainers = nil
 	sanitizeProvisioningRequestPodTemplate(&newPt.Template, wl)
 	addPlaceholderVolumes(&newPt.Template.Spec, findDanglingVolumeMounts(&newPt.Template.Spec))
+	dropUnbackedVolumeDevices(&newPt.Template.Spec)
 	fillEmptyContainerImages(&newPt.Template.Spec)
 
 	// set the controller reference to workload so that the template is not left orphaned
@@ -610,11 +612,32 @@ func findDanglingVolumeMounts(spec *corev1.PodSpec) []string {
 // LeaderWorkerSet (volumeClaimTemplates) and JobSet (volumeClaimPolicies) add those volumes only to the
 // Pods they create, so the API server rejects a PodTemplate whose volumeMounts have no matching volume.
 // The placeholder is optimistic: it does not model the real volume's storage or topology constraints.
-// shortcut: volumeDevices (block-mode claims) are not handled; emptyDir cannot back a device, so they
-// need a PVC/ephemeral placeholder if required.
+// volumeDevices (block-mode claims) are handled by dropUnbackedVolumeDevices instead.
 func addPlaceholderVolumes(spec *corev1.PodSpec, names []string) {
 	for _, name := range names {
 		spec.Volumes = append(spec.Volumes, corev1.Volume{Name: name, EmptyDir: &corev1.EmptyDirVolumeSource{}})
+	}
+}
+
+// dropUnbackedVolumeDevices removes volumeDevices whose volume is not a PersistentVolumeClaim
+// or Ephemeral volume, because the API server rejects them. StatefulSet and LeaderWorkerSet add
+// block-mode volumeClaimTemplate volumes only to the Pods they create, and a placeholder claim
+// would fail VolumeBinding in the cluster-autoscaler simulation.
+// Like addPlaceholderVolumes, this is optimistic: it ignores the storage and topology
+// constraints of the dropped devices.
+func dropUnbackedVolumeDevices(spec *corev1.PodSpec) {
+	blockVolumes := sets.New[string]()
+	for _, v := range spec.Volumes {
+		if v.PersistentVolumeClaim != nil || v.Ephemeral != nil {
+			blockVolumes.Insert(v.Name)
+		}
+	}
+	for _, containers := range [][]corev1.Container{spec.InitContainers, spec.Containers} {
+		for i := range containers {
+			containers[i].VolumeDevices = utilslices.Pick(containers[i].VolumeDevices, func(d *corev1.VolumeDevice) bool {
+				return blockVolumes.Has(d.Name)
+			})
+		}
 	}
 }
 
@@ -744,7 +767,7 @@ func (c *Controller) reqIsNeeded(ctx context.Context, wl *kueue.Workload, prc *k
 }
 
 func hasManagedResources(wl *kueue.Workload, prc *kueue.ProvisioningRequestConfig) (bool, error) {
-	assignments := slices.ToRefMap(wl.Status.Admission.PodSetAssignments, func(psa *kueue.PodSetAssignment) kueue.PodSetReference {
+	assignments := utilslices.ToRefMap(wl.Status.Admission.PodSetAssignments, func(psa *kueue.PodSetAssignment) kueue.PodSetReference {
 		return psa.Name
 	})
 	managedResources := sets.New(prc.Spec.ManagedResources...)
@@ -809,7 +832,7 @@ func (c *Controller) syncCheckStates(
 	activeOrLastPRForChecks map[kueue.AdmissionCheckReference]*autoscaling.ProvisioningRequest,
 ) error {
 	wlInfo.update(wl, c.clock)
-	checksMap := slices.ToRefMap(wl.Status.AdmissionChecks, func(c *kueue.AdmissionCheckState) kueue.AdmissionCheckReference { return c.Name })
+	checksMap := utilslices.ToRefMap(wl.Status.AdmissionChecks, func(c *kueue.AdmissionCheckState) kueue.AdmissionCheckReference { return c.Name })
 	recorderMessages := make([]string, 0, len(checkConfig))
 	updated := false
 	err := workloadpatching.PatchStatus(ctx, c.client, wl, kueue.ProvisioningRequestControllerName, func(wlPatch *kueue.Workload) (bool, error) {
@@ -997,10 +1020,10 @@ func conditionMessage(pr *autoscaling.ProvisioningRequest, condType string) stri
 
 func podSetUpdates(log logr.Logger, wl *kueue.Workload, pr *autoscaling.ProvisioningRequest, prc *kueue.ProvisioningRequestConfig) []kueue.PodSetUpdate {
 	podSets := wl.Spec.PodSets
-	refMap := slices.ToMap(podSets, func(i int) (string, kueue.PodSetReference) {
+	refMap := utilslices.ToMap(podSets, func(i int) (string, kueue.PodSetReference) {
 		return getProvisioningRequestPodTemplateName(pr.Name, podSets[i].Name), podSets[i].Name
 	})
-	return slices.Map(pr.Spec.PodSets, func(ps *autoscaling.PodSet) kueue.PodSetUpdate {
+	return utilslices.Map(pr.Spec.PodSets, func(ps *autoscaling.PodSet) kueue.PodSetUpdate {
 		podSetUpdate := kueue.PodSetUpdate{
 			Name: refMap[ps.PodTemplateRef.Name],
 			Annotations: map[string]string{
@@ -1121,7 +1144,7 @@ func (p *prcHandler) Update(ctx context.Context, event event.UpdateEvent, q work
 	}
 
 	if oldPRC.Spec.ProvisioningClassName != newPRC.Spec.ProvisioningClassName || !maps.Equal(oldPRC.Spec.Parameters, newPRC.Spec.Parameters) ||
-		!slices.CmpNoOrder(oldPRC.Spec.ManagedResources, newPRC.Spec.ManagedResources) {
+		!utilslices.CmpNoOrder(oldPRC.Spec.ManagedResources, newPRC.Spec.ManagedResources) {
 		err := p.reconcileWorkloadsUsing(ctx, oldPRC.Name, q)
 		if err != nil {
 			ctrl.LoggerFrom(ctx).Error(err, "Failed to queue Workloads for ProvisioningRequestConfig update event", "provisioningRequestConfig", klog.KObj(oldPRC))
@@ -1149,7 +1172,7 @@ func (p *prcHandler) reconcileWorkloadsUsing(ctx context.Context, config string,
 	if err := p.client.List(ctx, acs, client.MatchingFields{AdmissionCheckUsingConfigKey: config}); client.IgnoreNotFound(err) != nil {
 		return err
 	}
-	users := slices.Map(acs.Items, func(ac *kueue.AdmissionCheck) string { return ac.Name })
+	users := utilslices.Map(acs.Items, func(ac *kueue.AdmissionCheck) string { return ac.Name })
 	for _, user := range users {
 		if p.acHandlerOverride != nil {
 			if err := p.acHandlerOverride(ctx, user, q); err != nil {
@@ -1288,7 +1311,7 @@ func mergePodSets(
 // findMergeTarget returns the index of the first of templates that template can
 // merge with, or -1 if there is none.
 func findMergeTarget(templates []*corev1.PodTemplateSpec, template *corev1.PodTemplateSpec, mergePolicy *kueue.ProvisioningRequestConfigPodSetMergePolicy) int {
-	return arrayslices.IndexFunc(templates, func(other *corev1.PodTemplateSpec) bool {
+	return slices.IndexFunc(templates, func(other *corev1.PodTemplateSpec) bool {
 		return canMergePodSets(other, template, mergePolicy)
 	})
 }
@@ -1303,8 +1326,8 @@ func requestedPodSets(
 ) ([]MergedPodSet, error) {
 	log := ctrl.LoggerFrom(ctx)
 	expectedPodSets := requiredPodSets(wl.Spec.PodSets, prcSpec.ManagedResources)
-	psaMap := slices.ToRefMap(wl.Status.Admission.PodSetAssignments, func(p *kueue.PodSetAssignment) kueue.PodSetReference { return p.Name })
-	podSetMap := slices.ToRefMap(wl.Spec.PodSets, func(ps *kueue.PodSet) kueue.PodSetReference { return ps.Name })
+	psaMap := utilslices.ToRefMap(wl.Status.Admission.PodSetAssignments, func(p *kueue.PodSetAssignment) kueue.PodSetReference { return p.Name })
+	podSetMap := utilslices.ToRefMap(wl.Spec.PodSets, func(ps *kueue.PodSet) kueue.PodSetReference { return ps.Name })
 
 	requested := []MergedPodSet{}
 	for _, psName := range expectedPodSets {
@@ -1361,7 +1384,7 @@ func effectivePodTemplate(ctx context.Context, cl client.Client, ps *kueue.PodSe
 	}
 	// The flavors of an assignment are kept in a map, so tolerations coming from
 	// several flavors have no stable order.
-	arrayslices.SortFunc(template.Spec.Tolerations, func(a, b corev1.Toleration) int {
+	slices.SortFunc(template.Spec.Tolerations, func(a, b corev1.Toleration) int {
 		return cmp.Or(
 			cmp.Compare(a.Key, b.Key),
 			cmp.Compare(a.Operator, b.Operator),
@@ -1387,10 +1410,20 @@ func arePodTemplatesSimilar(template1, template2 *corev1.PodTemplateSpec) bool {
 	return areContainersEqual(template1.Spec.Containers, template2.Spec.Containers) &&
 		areContainersEqual(template1.Spec.InitContainers, template2.Spec.InitContainers) &&
 		equality.Semantic.DeepEqual(template1.Spec.Resources, template2.Spec.Resources) &&
+		equality.Semantic.DeepEqual(template1.Spec.Overhead, template2.Spec.Overhead) &&
 		equality.Semantic.DeepEqual(template1.Spec.NodeSelector, template2.Spec.NodeSelector) &&
 		equality.Semantic.DeepEqual(template1.Spec.Tolerations, template2.Spec.Tolerations) &&
 		equality.Semantic.DeepEqual(template1.Spec.Affinity, template2.Spec.Affinity) &&
-		equality.Semantic.DeepEqual(template1.Spec.ResourceClaims, template2.Spec.ResourceClaims)
+		equality.Semantic.DeepEqual(template1.Spec.ResourceClaims, template2.Spec.ResourceClaims) &&
+		haveSidecarsAtSamePositions(template1.Spec.InitContainers, template2.Spec.InitContainers)
+}
+
+// haveSidecarsAtSamePositions is needed because a sidecar's requests add to those
+// of the init containers after it and of the app containers.
+func haveSidecarsAtSamePositions(initContainers1, initContainers2 []corev1.Container) bool {
+	return slices.EqualFunc(initContainers1, initContainers2, func(c1, c2 corev1.Container) bool {
+		return podutil.IsRestartableInitContainer(&c1) == podutil.IsRestartableInitContainer(&c2)
+	})
 }
 
 // areContainersEqual reports whether the containers at each position have the same requests,

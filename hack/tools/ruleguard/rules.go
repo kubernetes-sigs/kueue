@@ -49,3 +49,36 @@ func mapTableTests(m dsl.Matcher) {
 				m["body"].Contains(`$t.Run(fmt.Sprintf($*_, $tc.$_.$_, $*_), $*_)`))).
 		Report(`use a map-based table keyed by the test case name instead of ranging over a slice and naming subtests with a field of $tc`)
 }
+
+// asyncAssertionFunc reports Eventually and Consistently that poll a function
+// literal other than func(g gomega.Gomega) { ... }, such as one that returns
+// a bool, a value or an error. Assert with g.Expect inside the function
+// instead, so the code base polls in one way and a failure shows the failed
+// assertion and its values.
+func asyncAssertionFunc(m dsl.Matcher) {
+	// The receiver is the gomega package or the gomega.Gomega of an enclosing
+	// function. Its type is not checked, as ruleguard loads these rules in
+	// modules that do not import gomega.
+	m.Match(
+		`$_.Eventually($f, $*_)`,
+		`$_.Consistently($f, $*_)`,
+		`$_.EventuallyWithOffset($_, $f, $*_)`,
+		`$_.ConsistentlyWithOffset($_, $f, $*_)`,
+	).
+		Where(m["f"].Node.Is("FuncLit") && !m["f"].Text.Matches(`^func\(\w+ gomega\.Gomega\) \{`)).
+		Report(`poll with func(g gomega.Gomega) { ... } and assert with g.Expect`)
+}
+
+// quantityEqual reports resource.Quantity values compared by checking Cmp
+// against 0. Use Equal, which says what the check is.
+func quantityEqual(m dsl.Matcher) {
+	m.Import("k8s.io/apimachinery/pkg/api/resource")
+	m.Match(`$q.Cmp($r) == 0`, `0 == $q.Cmp($r)`).
+		Where(m["q"].Type.Is("resource.Quantity") || m["q"].Type.Is("*resource.Quantity")).
+		Suggest(`$q.Equal($r)`).
+		Report(`use $q.Equal($r) instead of comparing Cmp with 0`)
+	m.Match(`$q.Cmp($r) != 0`, `0 != $q.Cmp($r)`).
+		Where(m["q"].Type.Is("resource.Quantity") || m["q"].Type.Is("*resource.Quantity")).
+		Suggest(`!$q.Equal($r)`).
+		Report(`use !$q.Equal($r) instead of comparing Cmp with 0`)
+}

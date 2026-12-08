@@ -26,6 +26,7 @@ import (
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/util/sets"
+	"k8s.io/component-base/featuregate"
 
 	kueue "sigs.k8s.io/kueue/apis/kueue/v1beta2"
 	"sigs.k8s.io/kueue/pkg/features"
@@ -458,13 +459,22 @@ func TestTopologyTreeInvalidation(t *testing.T) {
 			corev1.ResourcePods:   resource.MustParse("110"),
 		}).
 		Ready()
+	baseNode := testingnode.MakeNode("n3").
+		Label(treeTestBlockLabel, "b3").
+		Label(treeTestRackLabel, "r3").
+		StatusAllocatable(corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("4")})
+
 	tests := map[string]struct {
+		featureGates      map[featuregate.Feature]bool
+		levels            []string
+		extraNodes        []*corev1.Node
 		initialNodeLabels map[string]string
 		mutate            func(*tasCache, *TASFlavorCache)
 		wantTreeReused    bool
 		validate          func(*testing.T, *TASFlavorSnapshot)
 	}{
 		"heartbeat-only update": {
+			levels: []string{treeTestBlockLabel, treeTestRackLabel, corev1.LabelHostname},
 			mutate: func(tasCache *tasCache, _ *TASFlavorCache) {
 				tasCache.SyncNode(readyTreeNode.Clone().
 					Name("n1").
@@ -478,6 +488,7 @@ func TestTopologyTreeInvalidation(t *testing.T) {
 			wantTreeReused: true,
 		},
 		"allocatable change": {
+			levels: []string{treeTestBlockLabel, treeTestRackLabel, corev1.LabelHostname},
 			mutate: func(tasCache *tasCache, _ *TASFlavorCache) {
 				tasCache.SyncNode(readyTreeNode.Clone().
 					Name("n1").
@@ -495,6 +506,7 @@ func TestTopologyTreeInvalidation(t *testing.T) {
 			},
 		},
 		"node added": {
+			levels: []string{treeTestBlockLabel, treeTestRackLabel, corev1.LabelHostname},
 			mutate: func(tasCache *tasCache, _ *TASFlavorCache) {
 				tasCache.SyncNode(readyTreeNode.Clone().Name("n3").Label(treeTestBlockLabel, "b3").Label(treeTestRackLabel, "r3").Label(corev1.LabelHostname, "n3").Obj())
 			},
@@ -505,6 +517,7 @@ func TestTopologyTreeInvalidation(t *testing.T) {
 			},
 		},
 		"node deletion": {
+			levels: []string{treeTestBlockLabel, treeTestRackLabel, corev1.LabelHostname},
 			mutate: func(tasCache *tasCache, _ *TASFlavorCache) {
 				tasCache.DeleteNodeByName("n2")
 			},
@@ -515,6 +528,7 @@ func TestTopologyTreeInvalidation(t *testing.T) {
 			},
 		},
 		"flavor node selector change": {
+			levels:            []string{treeTestBlockLabel, treeTestRackLabel, corev1.LabelHostname},
 			initialNodeLabels: map[string]string{treeTestBlockLabel: "b1"},
 			mutate: func(_ *tasCache, fc *TASFlavorCache) {
 				fc.updateNodeLabels(map[string]string{treeTestBlockLabel: "b2"})
@@ -528,16 +542,47 @@ func TestTopologyTreeInvalidation(t *testing.T) {
 				}
 			},
 		},
+		// Without a declared hostname level, the tree leaves out nodes that are not Ready.
+		"node that becomes not Ready leaves the tree": {
+			featureGates: map[featuregate.Feature]bool{features.SchedulerLibraryIntegration: true},
+			levels:       []string{treeTestBlockLabel, treeTestRackLabel},
+			extraNodes:   []*corev1.Node{baseNode.Clone().Ready().Obj()},
+			mutate: func(tasCache *tasCache, _ *TASFlavorCache) {
+				tasCache.SyncNode(baseNode.Clone().NotReady().Obj())
+			},
+			validate: func(t *testing.T, snapshot *TASFlavorSnapshot) {
+				if diff := cmp.Diff(sets.New[utiltas.TopologyDomainID]("b1", "b2"), sets.KeySet(snapshot.domainsPerLevel[0])); diff != "" {
+					t.Errorf("unexpected block domains (-want,+got):\n%s", diff)
+				}
+			},
+		},
+		"node that becomes Ready joins the tree": {
+			featureGates: map[featuregate.Feature]bool{features.SchedulerLibraryIntegration: true},
+			levels:       []string{treeTestBlockLabel, treeTestRackLabel},
+			extraNodes:   []*corev1.Node{baseNode.Clone().NotReady().Obj()},
+			mutate: func(tasCache *tasCache, _ *TASFlavorCache) {
+				tasCache.SyncNode(baseNode.Clone().Ready().Obj())
+			},
+			validate: func(t *testing.T, snapshot *TASFlavorSnapshot) {
+				if diff := cmp.Diff(sets.New[utiltas.TopologyDomainID]("b1", "b2", "b3"), sets.KeySet(snapshot.domainsPerLevel[0])); diff != "" {
+					t.Errorf("unexpected block domains (-want,+got):\n%s", diff)
+				}
+			},
+		},
 	}
 
 	for name, tc := range tests {
 		t.Run(name, func(t *testing.T) {
+			features.SetFeatureGatesDuringTest(t, tc.featureGates)
 			ctx, log := utiltesting.ContextWithLog(t)
 			tasCache := NewTASCache(nil, resources.NewResourceFormatter())
 			tasCache.SyncNode(readyTreeNode.Clone().Name("n1").Label(treeTestBlockLabel, "b1").Label(treeTestRackLabel, "r1").Label(corev1.LabelHostname, "n1").Obj())
 			tasCache.SyncNode(readyTreeNode.Clone().Name("n2").Label(treeTestBlockLabel, "b2").Label(treeTestRackLabel, "r2").Label(corev1.LabelHostname, "n2").Obj())
+			for _, node := range tc.extraNodes {
+				tasCache.SyncNode(node)
+			}
 			fc := tasCache.NewTASFlavorCache(
-				topologyInformation{Levels: []string{treeTestBlockLabel, treeTestRackLabel, corev1.LabelHostname}},
+				topologyInformation{Levels: tc.levels},
 				flavorInformation{TopologyName: "default", NodeLabels: tc.initialNodeLabels},
 			)
 
