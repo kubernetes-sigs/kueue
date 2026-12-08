@@ -1048,35 +1048,39 @@ func TestClusterQueueUpdatePreemptionConfigRequeue(t *testing.T) {
 
 	testCases := map[string]struct {
 		configurablePreemptions bool
-		oldConfig               string
-		newConfig               string
+		oldPreemptionConfig     string
+		newPreemptionConfig     string
 		wantRequeued            bool
 	}{
 		"ConfigurablePreemptions enabled: add PreemptionConfig reference": {
 			configurablePreemptions: true,
-			newConfig:               "policy-a",
+			newPreemptionConfig:     "policy-a",
 			wantRequeued:            true,
 		},
 		"ConfigurablePreemptions enabled: change PreemptionConfig reference": {
 			configurablePreemptions: true,
-			oldConfig:               "policy-a",
-			newConfig:               "policy-b",
+			oldPreemptionConfig:     "policy-a",
+			newPreemptionConfig:     "policy-b",
 			wantRequeued:            true,
 		},
 		"ConfigurablePreemptions enabled: remove PreemptionConfig reference": {
 			configurablePreemptions: true,
-			oldConfig:               "policy-a",
+			oldPreemptionConfig:     "policy-a",
 			wantRequeued:            true,
 		},
 		"ConfigurablePreemptions enabled: PreemptionConfig reference unchanged": {
 			configurablePreemptions: true,
-			oldConfig:               "policy-a",
-			newConfig:               "policy-a",
+			oldPreemptionConfig:     "policy-a",
+			newPreemptionConfig:     "policy-a",
+			wantRequeued:            false,
+		},
+		"ConfigurablePreemptions enabled: no PreemptionConfig reference before or after update": {
+			configurablePreemptions: true,
 			wantRequeued:            false,
 		},
 		"ConfigurablePreemptions disabled: add PreemptionConfig reference": {
 			configurablePreemptions: false,
-			newConfig:               "policy-a",
+			newPreemptionConfig:     "policy-a",
 			wantRequeued:            false,
 		},
 	}
@@ -1088,11 +1092,11 @@ func TestClusterQueueUpdatePreemptionConfigRequeue(t *testing.T) {
 
 			oldCQ := utiltestingapi.MakeClusterQueue(string(cqName))
 			newCQ := utiltestingapi.MakeClusterQueue(string(cqName))
-			if tc.oldConfig != "" {
-				oldCQ.Annotation(kueuealpha.PreemptionConfigNameAnnotation, tc.oldConfig)
+			if tc.oldPreemptionConfig != "" {
+				oldCQ.Annotation(kueuealpha.PreemptionConfigNameAnnotation, tc.oldPreemptionConfig)
 			}
-			if tc.newConfig != "" {
-				newCQ.Annotation(kueuealpha.PreemptionConfigNameAnnotation, tc.newConfig)
+			if tc.newPreemptionConfig != "" {
+				newCQ.Annotation(kueuealpha.PreemptionConfigNameAnnotation, tc.newPreemptionConfig)
 			}
 			wl := utiltestingapi.MakeWorkload("wl", "default").Queue(lqName).Obj()
 			wlKey := workload.Key(wl)
