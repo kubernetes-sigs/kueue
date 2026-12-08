@@ -191,6 +191,7 @@ func TestClusterQueueUpdateWithAdmissionCheck(t *testing.T) {
 		Obj()
 
 	testCases := map[string]struct {
+		featureGates    map[featuregate.Feature]bool
 		cq              *kueue.ClusterQueue
 		cqStatus        metrics.ClusterQueueStatus
 		admissionChecks map[kueue.AdmissionCheckReference]AdmissionCheck
@@ -359,8 +360,9 @@ func TestClusterQueueUpdateWithAdmissionCheck(t *testing.T) {
 			wantMessage: `Can't admit new workloads: Cannot use both MultiKueue and ProvisioningRequest AdmissionChecks together, found: check1, check3.`,
 		},
 		"Active clusterQueue with both MultiKueue and CapacityBuffer ACs stays active": {
-			cq:       cqWithAC,
-			cqStatus: active,
+			featureGates: map[featuregate.Feature]bool{features.CapacityBufferACC: true},
+			cq:           cqWithAC,
+			cqStatus:     active,
 			admissionChecks: map[kueue.AdmissionCheckReference]AdmissionCheck{
 				"check1": {
 					Active:     true,
@@ -378,6 +380,50 @@ func TestClusterQueueUpdateWithAdmissionCheck(t *testing.T) {
 			wantStatus:  active,
 			wantReason:  "Ready",
 			wantMessage: "Can admit new workloads",
+		},
+		"Active clusterQueue with an active CapacityBuffer AC stays active with the CapacityBufferACC gate enabled": {
+			featureGates: map[featuregate.Feature]bool{features.CapacityBufferACC: true},
+			cq:           cqWithAC,
+			cqStatus:     active,
+			admissionChecks: map[kueue.AdmissionCheckReference]AdmissionCheck{
+				"check1": {
+					Active:     true,
+					Controller: "controller1",
+				},
+				"check2": {
+					Active:     true,
+					Controller: "controller2",
+				},
+				"check3": {
+					Active:     true,
+					Controller: kueuealpha.CapacityBufferControllerName,
+				},
+			},
+			wantStatus:  active,
+			wantReason:  "Ready",
+			wantMessage: "Can admit new workloads",
+		},
+		"Active clusterQueue with an active CapacityBuffer AC becomes inactive with the CapacityBufferACC gate disabled": {
+			featureGates: map[featuregate.Feature]bool{features.CapacityBufferACC: false},
+			cq:           cqWithAC,
+			cqStatus:     active,
+			admissionChecks: map[kueue.AdmissionCheckReference]AdmissionCheck{
+				"check1": {
+					Active:     true,
+					Controller: "controller1",
+				},
+				"check2": {
+					Active:     true,
+					Controller: "controller2",
+				},
+				"check3": {
+					Active:     true,
+					Controller: kueuealpha.CapacityBufferControllerName,
+				},
+			},
+			wantStatus:  pending,
+			wantReason:  kueue.ClusterQueueActiveReasonAdmissionCheckInactive,
+			wantMessage: "Can't admit new workloads: references inactive AdmissionCheck(s): check3.",
 		},
 		"Terminating clusterQueue updated with valid AC list": {
 			cq:       cqWithAC,
@@ -480,6 +526,7 @@ func TestClusterQueueUpdateWithAdmissionCheck(t *testing.T) {
 
 	for name, tc := range testCases {
 		t.Run(name, func(t *testing.T) {
+			features.SetFeatureGatesDuringTest(t, tc.featureGates)
 			_, log := utiltesting.ContextWithLog(t)
 			cache := New(utiltesting.NewFakeClient())
 			cq, err := cache.newClusterQueue(log, tc.cq)
