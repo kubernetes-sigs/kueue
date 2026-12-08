@@ -51,6 +51,10 @@ import (
 	"sigs.k8s.io/kueue/pkg/workloadslicing"
 )
 
+// placeholderImage is the image that admissioncheck.PreparePodSpecForPodTemplate
+// sets on containers without one.
+const placeholderImage = "kueue.x-k8s.io/placeholder-image:placeholder"
+
 var (
 	errInvalidPodTemplate         = errors.New("invalid PodTemplate error")
 	errGetResourceFlavor          = errors.New("get ResourceFlavor error")
@@ -121,105 +125,6 @@ func TestSanitizeProvisioningRequestPodTemplate(t *testing.T) {
 			}
 			if !tc.wantGatesCleared && len(template.Spec.SchedulingGates) != 2 {
 				t.Errorf("expected scheduling gates preserved, got %#v", template.Spec.SchedulingGates)
-			}
-		})
-	}
-}
-
-func TestFindDanglingVolumeMounts(t *testing.T) {
-	pvc := corev1.Volume{
-		Name:                  "data",
-		PersistentVolumeClaim: &corev1.PersistentVolumeClaimVolumeSource{ClaimName: "data"},
-	}
-	cases := map[string]struct {
-		spec corev1.PodSpec
-		want []string
-	}{
-		"no volume mounts": {
-			spec: corev1.PodSpec{Containers: []corev1.Container{{Name: "c"}}},
-		},
-		"mount with existing volume": {
-			spec: corev1.PodSpec{
-				Volumes: []corev1.Volume{pvc},
-				Containers: []corev1.Container{{
-					Name:         "c",
-					VolumeMounts: []corev1.VolumeMount{{Name: "data", MountPath: "/data"}},
-				}},
-			},
-		},
-		"mount used only by an init container": {
-			spec: corev1.PodSpec{
-				InitContainers: []corev1.Container{{
-					Name:         "init",
-					VolumeMounts: []corev1.VolumeMount{{Name: "scratch", MountPath: "/scratch"}},
-				}},
-				Containers: []corev1.Container{{Name: "c"}},
-			},
-			want: []string{"scratch"},
-		},
-		"mounts without volume in init and regular containers are reported once each": {
-			spec: corev1.PodSpec{
-				Volumes: []corev1.Volume{pvc},
-				InitContainers: []corev1.Container{{
-					Name:         "init",
-					VolumeMounts: []corev1.VolumeMount{{Name: "state", MountPath: "/state"}},
-				}},
-				Containers: []corev1.Container{
-					{
-						Name: "c1",
-						VolumeMounts: []corev1.VolumeMount{
-							{Name: "data", MountPath: "/data"},
-							{Name: "state", MountPath: "/state"},
-							{Name: "cache", MountPath: "/cache"},
-						},
-					},
-					{
-						Name:         "c2",
-						VolumeMounts: []corev1.VolumeMount{{Name: "cache", MountPath: "/cache", SubPath: "c2"}},
-					},
-				},
-			},
-			want: []string{"state", "cache"},
-		},
-	}
-
-	for name, tc := range cases {
-		t.Run(name, func(t *testing.T) {
-			got := findDanglingVolumeMounts(&tc.spec)
-			if diff := cmp.Diff(tc.want, got); diff != "" {
-				t.Errorf("Unexpected dangling volume mounts (-want,+got):\n%s", diff)
-			}
-		})
-	}
-}
-
-func TestAddPlaceholderVolumes(t *testing.T) {
-	emptyDir := func(name string) corev1.Volume {
-		return corev1.Volume{Name: name, EmptyDir: &corev1.EmptyDirVolumeSource{}}
-	}
-	pvc := corev1.Volume{
-		Name:                  "data",
-		PersistentVolumeClaim: &corev1.PersistentVolumeClaimVolumeSource{ClaimName: "data"},
-	}
-	cases := map[string]struct {
-		names       []string
-		wantVolumes []corev1.Volume
-	}{
-		"no names": {
-			wantVolumes: []corev1.Volume{pvc},
-		},
-		"names are appended as emptyDir volumes": {
-			names:       []string{"state", "cache"},
-			wantVolumes: []corev1.Volume{pvc, emptyDir("state"), emptyDir("cache")},
-		},
-	}
-
-	for name, tc := range cases {
-		t.Run(name, func(t *testing.T) {
-			spec := corev1.PodSpec{Volumes: []corev1.Volume{pvc}}
-			addPlaceholderVolumes(&spec, tc.names)
-			if diff := cmp.Diff(tc.wantVolumes, spec.Volumes); diff != "" {
-				t.Errorf("Unexpected volumes (-want,+got):\n%s", diff)
 			}
 		})
 	}
@@ -322,74 +227,6 @@ func TestBuildPodTemplateVolumeDevices(t *testing.T) {
 			}
 			if diff := cmp.Diff(original, tc.podSet); diff != "" {
 				t.Errorf("PodSet changed (-want,+got):\n%s", diff)
-			}
-		})
-	}
-}
-
-func TestFillEmptyContainerImages(t *testing.T) {
-	cases := map[string]struct {
-		spec corev1.PodSpec
-		want corev1.PodSpec
-	}{
-		"fills empty containers and init containers with the placeholder": {
-			spec: corev1.PodSpec{
-				InitContainers: []corev1.Container{{Name: "init"}},
-				Containers: []corev1.Container{
-					{Name: "ray-head", Image: "ray:2.9.0"},
-					{Name: "autoscaler"},
-					{Name: "ray-job-submitter"},
-				},
-			},
-			want: corev1.PodSpec{
-				InitContainers: []corev1.Container{{Name: "init", Image: placeholderImage}},
-				Containers: []corev1.Container{
-					{Name: "ray-head", Image: "ray:2.9.0"},
-					{Name: "autoscaler", Image: placeholderImage},
-					{Name: "ray-job-submitter", Image: placeholderImage},
-				},
-			},
-		},
-		"keeps images that are already set": {
-			spec: corev1.PodSpec{
-				InitContainers: []corev1.Container{{Name: "init", Image: "init:1"}},
-				Containers: []corev1.Container{
-					{Name: "a", Image: "a:1"},
-					{Name: "b", Image: "b:1"},
-				},
-			},
-			want: corev1.PodSpec{
-				InitContainers: []corev1.Container{{Name: "init", Image: "init:1"}},
-				Containers: []corev1.Container{
-					{Name: "a", Image: "a:1"},
-					{Name: "b", Image: "b:1"},
-				},
-			},
-		},
-		"fills a spec whose every image is empty": {
-			spec: corev1.PodSpec{
-				InitContainers: []corev1.Container{{Name: "init"}},
-				Containers: []corev1.Container{
-					{Name: "a"},
-					{Name: "b"},
-				},
-			},
-			want: corev1.PodSpec{
-				InitContainers: []corev1.Container{{Name: "init", Image: placeholderImage}},
-				Containers: []corev1.Container{
-					{Name: "a", Image: placeholderImage},
-					{Name: "b", Image: placeholderImage},
-				},
-			},
-		},
-	}
-
-	for name, tc := range cases {
-		t.Run(name, func(t *testing.T) {
-			spec := tc.spec.DeepCopy()
-			fillEmptyContainerImages(spec)
-			if diff := cmp.Diff(&tc.want, spec); diff != "" {
-				t.Errorf("Unexpected pod spec (-want,+got):\n%s", diff)
 			}
 		})
 	}
