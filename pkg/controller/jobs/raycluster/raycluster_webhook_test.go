@@ -37,6 +37,7 @@ import (
 	"sigs.k8s.io/kueue/pkg/controller/constants"
 	"sigs.k8s.io/kueue/pkg/controller/jobframework"
 	"sigs.k8s.io/kueue/pkg/features"
+	"sigs.k8s.io/kueue/pkg/podset"
 	utiltesting "sigs.k8s.io/kueue/pkg/util/testing"
 	utiltestingapi "sigs.k8s.io/kueue/pkg/util/testing/v1beta2"
 	testingrayutil "sigs.k8s.io/kueue/pkg/util/testingjobs/raycluster"
@@ -671,6 +672,45 @@ func TestValidateCreate(t *testing.T) {
 				WithNumOfHosts("workers-group-0", 2).
 				Obj(),
 		},
+		"partial scale-up min start count is forbidden on the head and on multi-host worker groups": {
+			featureGates: map[featuregate.Feature]bool{features.ElasticJobsViaWorkloadSlicesWithPartialReplicaScaleUp: true},
+			job: testingrayutil.MakeCluster("job", "ns").Queue("queue").
+				NodeAnnotation(rayv1.HeadNode, kueueconstants.PodSetPartialScaleUpMinStartCountAnnotation, "1").
+				WithWorkerGroups(
+					*testingrayutil.MakeWorkerGroup("single-host", 2).PodAnnotation(kueueconstants.PodSetPartialScaleUpMinStartCountAnnotation, "1").Obj(),
+					*testingrayutil.MakeWorkerGroup("multi-host", 2).NumOfHosts(2).PodAnnotation(kueueconstants.PodSetPartialScaleUpMinStartCountAnnotation, "1").Obj(),
+				).
+				Obj(),
+			wantErr: field.ErrorList{
+				field.Forbidden(headGroupMetaPath.Child("annotations").Key(kueueconstants.PodSetPartialScaleUpMinStartCountAnnotation),
+					"partial scale-up is not supported for the head group"),
+				field.Forbidden(workerGroupSpecsPath.Index(1).Child("template", "metadata", "annotations").Key(kueueconstants.PodSetPartialScaleUpMinStartCountAnnotation),
+					"partial scale-up is not supported for worker groups with numOfHosts > 1"),
+			}.ToAggregate(),
+		},
+		"negative partial scale-up min start count on a worker group is rejected": {
+			featureGates: map[featuregate.Feature]bool{features.ElasticJobsViaWorkloadSlicesWithPartialReplicaScaleUp: true},
+			job: testingrayutil.MakeCluster("job", "ns").Queue("queue").
+				NodeAnnotation(rayv1.WorkerNode, kueueconstants.PodSetPartialScaleUpMinStartCountAnnotation, "-1").
+				Obj(),
+			wantErr: field.ErrorList{
+				field.Invalid(workerGroupSpecsPath.Index(0).Child("template", "metadata", "annotations").Key(kueueconstants.PodSetPartialScaleUpMinStartCountAnnotation),
+					"-1", "must be a non-negative integer"),
+			}.ToAggregate(),
+		},
+		"partial scale-up min start count on a worker group is accepted without the partial scale-up strategy": {
+			featureGates: map[featuregate.Feature]bool{features.ElasticJobsViaWorkloadSlicesWithPartialReplicaScaleUp: true},
+			job: testingrayutil.MakeCluster("job", "ns").Queue("queue").
+				NodeAnnotation(rayv1.WorkerNode, kueueconstants.PodSetPartialScaleUpMinStartCountAnnotation, "0").
+				Obj(),
+		},
+		"partial scale-up min start count is not validated with the partial scale-up gate disabled": {
+			job: testingrayutil.MakeCluster("job", "ns").Queue("queue").
+				NodeAnnotation(rayv1.HeadNode, kueueconstants.PodSetPartialScaleUpMinStartCountAnnotation, "1").
+				NodeAnnotation(rayv1.WorkerNode, kueueconstants.PodSetPartialScaleUpMinStartCountAnnotation, "-1").
+				WithNumOfHosts("workers-group-0", 2).
+				Obj(),
+		},
 	}
 
 	for name, tc := range testcases {
@@ -858,6 +898,188 @@ func TestValidateUpdate(t *testing.T) {
 			}.ToAggregate(),
 			featureGates: map[featuregate.Feature]bool{features.WorkloadLevelWaitForPodsReady: true},
 		},
+		"changing the partial scale-up min start count of a worker group is accepted": {
+			featureGates: map[featuregate.Feature]bool{features.ElasticJobsViaWorkloadSlicesWithPartialReplicaScaleUp: true},
+			oldJob: testingrayutil.MakeCluster("job", "ns").Queue("queue").
+				NodeAnnotation(rayv1.WorkerNode, kueueconstants.PodSetPartialScaleUpMinStartCountAnnotation, "1").
+				Obj(),
+			newJob: testingrayutil.MakeCluster("job", "ns").Queue("queue").
+				NodeAnnotation(rayv1.WorkerNode, kueueconstants.PodSetPartialScaleUpMinStartCountAnnotation, "2").
+				Obj(),
+		},
+		"removing the partial scale-up min start count of a worker group is accepted": {
+			featureGates: map[featuregate.Feature]bool{features.ElasticJobsViaWorkloadSlicesWithPartialReplicaScaleUp: true},
+			oldJob: testingrayutil.MakeCluster("job", "ns").Queue("queue").
+				NodeAnnotation(rayv1.WorkerNode, kueueconstants.PodSetPartialScaleUpMinStartCountAnnotation, "1").
+				Obj(),
+			newJob: testingrayutil.MakeCluster("job", "ns").Queue("queue").
+				Obj(),
+		},
+		"changing the partial scale-up min start count of a worker group to a negative value is rejected": {
+			featureGates: map[featuregate.Feature]bool{features.ElasticJobsViaWorkloadSlicesWithPartialReplicaScaleUp: true},
+			oldJob: testingrayutil.MakeCluster("job", "ns").Queue("queue").
+				NodeAnnotation(rayv1.WorkerNode, kueueconstants.PodSetPartialScaleUpMinStartCountAnnotation, "1").
+				Obj(),
+			newJob: testingrayutil.MakeCluster("job", "ns").Queue("queue").
+				NodeAnnotation(rayv1.WorkerNode, kueueconstants.PodSetPartialScaleUpMinStartCountAnnotation, "-1").
+				Obj(),
+			wantErr: field.ErrorList{
+				field.Invalid(workerGroupSpecsPath.Index(0).Child("template", "metadata", "annotations").Key(kueueconstants.PodSetPartialScaleUpMinStartCountAnnotation),
+					"-1", "must be a non-negative integer"),
+			}.ToAggregate(),
+		},
+		"adding the partial scale-up min start count to the head on update is rejected": {
+			featureGates: map[featuregate.Feature]bool{features.ElasticJobsViaWorkloadSlicesWithPartialReplicaScaleUp: true},
+			oldJob: testingrayutil.MakeCluster("job", "ns").Queue("queue").
+				Obj(),
+			newJob: testingrayutil.MakeCluster("job", "ns").Queue("queue").
+				NodeAnnotation(rayv1.HeadNode, kueueconstants.PodSetPartialScaleUpMinStartCountAnnotation, "1").
+				Obj(),
+			wantErr: field.ErrorList{
+				field.Forbidden(headGroupMetaPath.Child("annotations").Key(kueueconstants.PodSetPartialScaleUpMinStartCountAnnotation),
+					"partial scale-up is not supported for the head group"),
+			}.ToAggregate(),
+		},
+		"raising numOfHosts above 1 on a worker group with the partial scale-up min start count is rejected": {
+			featureGates: map[featuregate.Feature]bool{features.ElasticJobsViaWorkloadSlicesWithPartialReplicaScaleUp: true},
+			oldJob: testingrayutil.MakeCluster("job", "ns").Queue("queue").
+				NodeAnnotation(rayv1.WorkerNode, kueueconstants.PodSetPartialScaleUpMinStartCountAnnotation, "1").
+				WithNumOfHosts("workers-group-0", 1).
+				Obj(),
+			newJob: testingrayutil.MakeCluster("job", "ns").Queue("queue").
+				NodeAnnotation(rayv1.WorkerNode, kueueconstants.PodSetPartialScaleUpMinStartCountAnnotation, "1").
+				WithNumOfHosts("workers-group-0", 2).
+				Obj(),
+			wantErr: field.ErrorList{
+				field.Forbidden(workerGroupSpecsPath.Index(0).Child("template", "metadata", "annotations").Key(kueueconstants.PodSetPartialScaleUpMinStartCountAnnotation),
+					"partial scale-up is not supported for worker groups with numOfHosts > 1"),
+			}.ToAggregate(),
+		},
+		"lowering numOfHosts to 1 on a worker group with an invalid partial scale-up min start count is rejected": {
+			featureGates: map[featuregate.Feature]bool{features.ElasticJobsViaWorkloadSlicesWithPartialReplicaScaleUp: true},
+			oldJob: testingrayutil.MakeCluster("job", "ns").Queue("queue").
+				NodeAnnotation(rayv1.WorkerNode, kueueconstants.PodSetPartialScaleUpMinStartCountAnnotation, "-1").
+				WithNumOfHosts("workers-group-0", 2).
+				Obj(),
+			newJob: testingrayutil.MakeCluster("job", "ns").Queue("queue").
+				NodeAnnotation(rayv1.WorkerNode, kueueconstants.PodSetPartialScaleUpMinStartCountAnnotation, "-1").
+				WithNumOfHosts("workers-group-0", 1).
+				Obj(),
+			wantErr: field.ErrorList{
+				field.Invalid(workerGroupSpecsPath.Index(0).Child("template", "metadata", "annotations").Key(kueueconstants.PodSetPartialScaleUpMinStartCountAnnotation),
+					"-1", "must be a non-negative integer"),
+			}.ToAggregate(),
+		},
+		"pre-existing forbidden head and invalid worker partial scale-up min start counts remain updatable on unrelated updates": {
+			featureGates: map[featuregate.Feature]bool{features.ElasticJobsViaWorkloadSlicesWithPartialReplicaScaleUp: true},
+			oldJob: func() *rayv1.RayCluster {
+				cluster := testingrayutil.MakeCluster("job", "ns").Queue("queue").
+					Suspend(true).
+					ScaleFirstWorkerGroup(1).
+					NodeAnnotation(rayv1.HeadNode, kueueconstants.PodSetPartialScaleUpMinStartCountAnnotation, "1").
+					NodeAnnotation(rayv1.WorkerNode, kueueconstants.PodSetPartialScaleUpMinStartCountAnnotation, "-1").
+					Obj()
+				cluster.Finalizers = []string{"kueue.x-k8s.io/test"}
+				return cluster
+			}(),
+			newJob: testingrayutil.MakeCluster("job", "ns").Queue("queue").
+				Suspend(false).
+				ScaleFirstWorkerGroup(2).
+				NodeAnnotation(rayv1.HeadNode, kueueconstants.PodSetPartialScaleUpMinStartCountAnnotation, "1").
+				NodeAnnotation(rayv1.WorkerNode, kueueconstants.PodSetPartialScaleUpMinStartCountAnnotation, "-1").
+				Obj(),
+		},
+		"reordering worker groups with pre-existing invalid or forbidden partial scale-up min start counts is accepted": {
+			featureGates: map[featuregate.Feature]bool{features.ElasticJobsViaWorkloadSlicesWithPartialReplicaScaleUp: true},
+			oldJob: testingrayutil.MakeCluster("job", "ns").Queue("queue").
+				WithWorkerGroups(
+					*testingrayutil.MakeWorkerGroup("single-host", 2).PodAnnotation(kueueconstants.PodSetPartialScaleUpMinStartCountAnnotation, "-1").Obj(),
+					*testingrayutil.MakeWorkerGroup("multi-host", 2).NumOfHosts(2).PodAnnotation(kueueconstants.PodSetPartialScaleUpMinStartCountAnnotation, "1").Obj(),
+				).
+				Obj(),
+			newJob: testingrayutil.MakeCluster("job", "ns").Queue("queue").
+				WithWorkerGroups(
+					*testingrayutil.MakeWorkerGroup("multi-host", 2).NumOfHosts(2).PodAnnotation(kueueconstants.PodSetPartialScaleUpMinStartCountAnnotation, "1").Obj(),
+					*testingrayutil.MakeWorkerGroup("single-host", 2).PodAnnotation(kueueconstants.PodSetPartialScaleUpMinStartCountAnnotation, "-1").Obj(),
+				).
+				Obj(),
+		},
+		"duplicate worker group names with invalid partial scale-up min start counts are revalidated on update": {
+			featureGates: map[featuregate.Feature]bool{features.ElasticJobsViaWorkloadSlicesWithPartialReplicaScaleUp: true},
+			oldJob: testingrayutil.MakeCluster("job", "ns").Queue("queue").
+				WithWorkerGroups(
+					*testingrayutil.MakeWorkerGroup("workers", 1).PodAnnotation(kueueconstants.PodSetPartialScaleUpMinStartCountAnnotation, "-1").Obj(),
+					*testingrayutil.MakeWorkerGroup("workers", 2).Obj(),
+				).
+				Obj(),
+			newJob: testingrayutil.MakeCluster("job", "ns").Queue("queue").
+				WithWorkerGroups(
+					*testingrayutil.MakeWorkerGroup("workers", 1).PodAnnotation(kueueconstants.PodSetPartialScaleUpMinStartCountAnnotation, "-1").Obj(),
+					*testingrayutil.MakeWorkerGroup("workers", 3).Obj(),
+				).
+				Obj(),
+			wantErr: field.ErrorList{
+				field.Invalid(workerGroupSpecsPath.Index(0).Child("template", "metadata", "annotations").Key(kueueconstants.PodSetPartialScaleUpMinStartCountAnnotation),
+					"-1", "must be a non-negative integer"),
+			}.ToAggregate(),
+		},
+		"adding a new worker group with an invalid partial scale-up min start count is rejected": {
+			featureGates: map[featuregate.Feature]bool{features.ElasticJobsViaWorkloadSlicesWithPartialReplicaScaleUp: true},
+			oldJob: testingrayutil.MakeCluster("job", "ns").Queue("queue").
+				WithWorkerGroups(
+					*testingrayutil.MakeWorkerGroup("wg1", 1).Obj(),
+				).
+				Obj(),
+			newJob: testingrayutil.MakeCluster("job", "ns").Queue("queue").
+				WithWorkerGroups(
+					*testingrayutil.MakeWorkerGroup("wg1", 1).Obj(),
+					*testingrayutil.MakeWorkerGroup("wg2", 2).PodAnnotation(kueueconstants.PodSetPartialScaleUpMinStartCountAnnotation, "-1").Obj(),
+				).
+				Obj(),
+			wantErr: field.ErrorList{
+				field.Invalid(workerGroupSpecsPath.Index(1).Child("template", "metadata", "annotations").Key(kueueconstants.PodSetPartialScaleUpMinStartCountAnnotation),
+					"-1", "must be a non-negative integer"),
+			}.ToAggregate(),
+		},
+		"unmanaged RayCluster with invalid partial scale-up min start counts is rejected when gaining a queue": {
+			featureGates: map[featuregate.Feature]bool{features.ElasticJobsViaWorkloadSlicesWithPartialReplicaScaleUp: true},
+			oldJob: testingrayutil.MakeCluster("job", "ns").
+				Suspend(true).
+				NodeAnnotation(rayv1.HeadNode, kueueconstants.PodSetPartialScaleUpMinStartCountAnnotation, "1").
+				NodeAnnotation(rayv1.WorkerNode, kueueconstants.PodSetPartialScaleUpMinStartCountAnnotation, "-1").
+				Obj(),
+			newJob: testingrayutil.MakeCluster("job", "ns").
+				Queue("queue").
+				Suspend(true).
+				NodeAnnotation(rayv1.HeadNode, kueueconstants.PodSetPartialScaleUpMinStartCountAnnotation, "1").
+				NodeAnnotation(rayv1.WorkerNode, kueueconstants.PodSetPartialScaleUpMinStartCountAnnotation, "-1").
+				Obj(),
+			wantErr: field.ErrorList{
+				field.Forbidden(headGroupMetaPath.Child("annotations").Key(kueueconstants.PodSetPartialScaleUpMinStartCountAnnotation),
+					"partial scale-up is not supported for the head group"),
+				field.Invalid(workerGroupSpecsPath.Index(0).Child("template", "metadata", "annotations").Key(kueueconstants.PodSetPartialScaleUpMinStartCountAnnotation),
+					"-1", "must be a non-negative integer"),
+			}.ToAggregate(),
+		},
+		"removing queue-name while adding an invalid partial scale-up min start count is accepted when manageJobsWithoutQueueName is disabled": {
+			featureGates: map[featuregate.Feature]bool{features.ElasticJobsViaWorkloadSlicesWithPartialReplicaScaleUp: true},
+			oldJob: testingrayutil.MakeCluster("job", "ns").
+				Queue("queue").
+				Suspend(true).
+				Obj(),
+			newJob: testingrayutil.MakeCluster("job", "ns").
+				Suspend(true).
+				NodeAnnotation(rayv1.WorkerNode, kueueconstants.PodSetPartialScaleUpMinStartCountAnnotation, "-1").
+				Obj(),
+		},
+		"negative partial scale-up min start count set on update is accepted with the partial scale-up gate disabled": {
+			oldJob: testingrayutil.MakeCluster("job", "ns").Queue("queue").
+				NodeAnnotation(rayv1.WorkerNode, kueueconstants.PodSetPartialScaleUpMinStartCountAnnotation, "1").
+				Obj(),
+			newJob: testingrayutil.MakeCluster("job", "ns").Queue("queue").
+				NodeAnnotation(rayv1.WorkerNode, kueueconstants.PodSetPartialScaleUpMinStartCountAnnotation, "-1").
+				Obj(),
+		},
 	}
 
 	for name, tc := range testcases {
@@ -887,5 +1109,63 @@ func TestValidateUpdate(t *testing.T) {
 				t.Errorf("ValidateUpdate() warnings mismatch (-want +got):\n%s", diff)
 			}
 		})
+	}
+}
+
+// TestStopAfterWorkerGroupReorderIsAccepted guards Kueue's stop patch after the user reorders the
+// worker groups of a running elastic RayCluster.
+// RestorePodSetsInfo works by position, so it must not move the partial scale-up min start count
+// annotation onto a multi-host group.
+func TestStopAfterWorkerGroupReorderIsAccepted(t *testing.T) {
+	features.SetFeatureGatesDuringTest(t, map[featuregate.Feature]bool{
+		features.ElasticJobsViaWorkloadSlices:                          true,
+		features.ElasticJobsViaWorkloadSlicesWithPartialReplicaScaleUp: true,
+	})
+	ctx, _ := utiltesting.ContextWithLog(t)
+	running := testingrayutil.MakeCluster("raycluster", "ns").
+		Queue("queue").
+		Suspend(false).
+		SetAnnotation(workloadslicing.EnabledAnnotationKey, workloadslicing.EnabledAnnotationValue).
+		WithWorkerGroups(
+			*testingrayutil.MakeWorkerGroup("single-host", 1).
+				PodAnnotation(kueueconstants.PodSetPartialScaleUpMinStartCountAnnotation, "1").Obj(),
+			*testingrayutil.MakeWorkerGroup("multi-host", 1).NumOfHosts(2).Obj(),
+		).
+		SchedulingGate(kueue.ElasticJobSchedulingGate).
+		Obj()
+	podSets, err := fromObject(running).PodSets(ctx, nil)
+	if err != nil {
+		t.Fatalf("PodSets() returned error: %v", err)
+	}
+	podSetsInfo := make([]podset.PodSetInfo, 0, len(podSets))
+	for i := range podSets {
+		podSetsInfo = append(podSetsInfo, podset.FromPodSet(&podSets[i]))
+	}
+
+	reordered := running.DeepCopy()
+	reordered.Spec.WorkerGroupSpecs = []rayv1.WorkerGroupSpec{running.Spec.WorkerGroupSpecs[1], running.Spec.WorkerGroupSpecs[0]}
+	cli := utiltesting.NewClientBuilder().Build()
+	cqCache := schdcache.New(cli)
+	wh := &RayClusterWebhook{
+		client: cli,
+		queues: qcache.NewManagerForUnitTests(cli, cqCache),
+		cache:  cqCache,
+	}
+	if _, err := wh.ValidateUpdate(ctx, running, reordered); err != nil {
+		t.Fatalf("ValidateUpdate() rejected the reorder: %v", err)
+	}
+
+	stopped := reordered.DeepCopy()
+	fromObject(stopped).Suspend()
+	fromObject(stopped).RestorePodSetsInfo(ctx, podSetsInfo)
+
+	if _, err := wh.ValidateUpdate(ctx, reordered, stopped); err != nil {
+		t.Errorf("ValidateUpdate() rejected the stop patch: %v", err)
+	}
+	if diff := cmp.Diff(reordered.Spec.WorkerGroupSpecs[0].Template.Annotations, stopped.Spec.WorkerGroupSpecs[0].Template.Annotations); diff != "" {
+		t.Errorf("multi-host group annotations mismatch (-want,+got):\n%s", diff)
+	}
+	if diff := cmp.Diff(reordered.Spec.WorkerGroupSpecs[1].Template.Annotations, stopped.Spec.WorkerGroupSpecs[1].Template.Annotations); diff != "" {
+		t.Errorf("single-host group annotations mismatch (-want,+got):\n%s", diff)
 	}
 }

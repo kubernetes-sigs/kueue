@@ -131,6 +131,9 @@ func (w *RayClusterWebhook) ValidateCreate(ctx context.Context, obj *rayv1.RayCl
 	// preferred topology remain updatable (e.g. by the autoscaler or Kueue) after
 	// an upgrade or after enabling ElasticJobsViaWorkloadSlicesWithTAS.
 	validationErrs = append(validationErrs, ValidateElasticJobTopologyRequest(obj, &obj.Spec, headGroupMetaPath, workerGroupSpecsPath)...)
+	if w.manageJobsWithoutQueueName || jobframework.QueueName(fromObject(obj)) != "" {
+		validationErrs = append(validationErrs, ValidatePartialScaleUp(&obj.Spec, field.NewPath("spec"))...)
+	}
 	return nil, validationErrs.ToAggregate()
 }
 
@@ -245,6 +248,15 @@ func (w *RayClusterWebhook) ValidateUpdate(ctx context.Context, oldObj, newObj *
 		return nil, err
 	}
 	allErrors = append(allErrors, validationErrs...)
+	wasManaged := w.manageJobsWithoutQueueName || jobframework.QueueName(oldJob) != ""
+	isManaged := w.manageJobsWithoutQueueName || jobframework.QueueName(newJob) != ""
+	if isManaged {
+		if !wasManaged {
+			allErrors = append(allErrors, ValidatePartialScaleUp(&newObj.Spec, field.NewPath("spec"))...)
+		} else {
+			allErrors = append(allErrors, ValidatePartialScaleUpOnUpdate(&oldObj.Spec, &newObj.Spec, field.NewPath("spec"))...)
+		}
+	}
 	return nil, allErrors.ToAggregate()
 }
 
