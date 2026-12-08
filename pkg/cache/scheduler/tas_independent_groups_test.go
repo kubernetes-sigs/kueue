@@ -130,6 +130,35 @@ func TestIndependentPodSetGroups(t *testing.T) {
 			second:     second.Clone().NodeSelector(map[string]string{rack: "r2"}).Obj(),
 			wantReason: `independent PodSet group does not fit within one "example.org/zone" domain`,
 		},
+		"empty root domain cannot let the first member escape": {
+			nodes: []*corev1.Node{
+				baseNode.Clone().Name("n1").Label(rack, "r1").Label(corev1.LabelHostname, "n1").Obj(),
+				baseNode.Clone().Name("n2").Label(zone, "").Label(rack, "r2").Label(corev1.LabelHostname, "n2").Obj(),
+			},
+			first:      first.Clone().RequiredTopologyRequest(zone).NodeSelector(map[string]string{rack: "r1"}).Obj(),
+			second:     second.Clone().NodeSelector(map[string]string{rack: "r2"}).Obj(),
+			wantReason: `independent PodSet group does not fit within one "example.org/zone" domain`,
+		},
+		"empty root domain cannot let the second member escape": {
+			nodes: []*corev1.Node{
+				baseNode.Clone().Name("n1").Label(rack, "r1").Label(corev1.LabelHostname, "n1").Obj(),
+				baseNode.Clone().Name("n2").Label(zone, "").Label(rack, "r2").Label(corev1.LabelHostname, "n2").Obj(),
+			},
+			first:      first.Clone().NodeSelector(map[string]string{rack: "r2"}).Obj(),
+			second:     second.Clone().RequiredTopologyRequest(zone).NodeSelector(map[string]string{rack: "r1"}).Obj(),
+			wantReason: `independent PodSet group does not fit within one "example.org/zone" domain`,
+		},
+		"members can share a zone with an empty label value": {
+			nodes: []*corev1.Node{
+				baseNode.Clone().Name("n1").Label(zone, "").Label(rack, "r1").Label(corev1.LabelHostname, "n1").Obj(),
+				baseNode.Clone().Name("n2").Label(zone, "").Label(rack, "r2").Label(corev1.LabelHostname, "n2").Obj(),
+			},
+			first:  first.Clone().RequiredTopologyRequest(zone).NodeSelector(map[string]string{rack: "r1"}).Obj(),
+			second: second.Clone().NodeSelector(map[string]string{rack: "r2"}).Obj(),
+			wantPlacement: map[kueue.PodSetReference]map[utiltas.TopologyDomainID]int32{
+				"first": {",r1": 16}, "second": {",r2": 4},
+			},
+		},
 		"backtracks when the second member needs the first candidate rack": {
 			nodes: []*corev1.Node{
 				baseNode.Clone().Name("n1").Label(rack, "r1").Label(corev1.LabelHostname, "n1").Label("example.org/accelerator", "special").
@@ -247,19 +276,32 @@ func TestIndependentPodSetGroups(t *testing.T) {
 					}
 					// Repeat on the same snapshot to exercise ordering and cached feasibility.
 					for range 2 {
+						clear(shared)
+						for id, requests := range before.perDomain {
+							shared[id] = requests.Clone()
+						}
 						result := snapshot.FindTopologyAssignmentsForFlavor(ctx, requests, opts...)
+						if tc.third != nil {
+							for _, name := range []kueue.PodSetReference{tc.first.Name, tc.second.Name} {
+								if assignment := result[name]; assignment.TopologyAssignment == nil || assignment.FailureReason != "" {
+									t.Fatalf("group member %q did not fit: %v", name, assignment)
+								}
+							}
+							if assignment := result[tc.third.Name]; assignment.TopologyAssignment != nil || assignment.FailureReason == "" {
+								t.Fatalf("third PodSet should fail after the group consumes capacity: %v", assignment)
+							}
+							continue
+						}
 						if tc.wantReason != "" {
 							failure := result.Failure()
 							if failure == nil {
 								t.Fatal("expected placement failure, got assignments")
 							}
-							if tc.third == nil {
-								if diff := cmp.Diff(tc.wantReason, failure.Reason); diff != "" {
-									t.Errorf("failure reason (-want,+got): %s", diff)
-								}
-								if diff := cmp.Diff(before.perDomain, shared, cmp.Comparer(resources.Equal)); diff != "" {
-									t.Errorf("failed candidate changed shared usage (-want,+got): %s", diff)
-								}
+							if diff := cmp.Diff(tc.wantReason, failure.Reason); diff != "" {
+								t.Errorf("failure reason (-want,+got): %s", diff)
+							}
+							if diff := cmp.Diff(before.perDomain, shared, cmp.Comparer(resources.Equal)); diff != "" {
+								t.Errorf("failed candidate changed shared usage (-want,+got): %s", diff)
 							}
 							continue
 						}
@@ -280,7 +322,6 @@ func TestIndependentPodSetGroups(t *testing.T) {
 						if diff := cmp.Diff(tc.wantPlacement, placement); diff != "" {
 							t.Errorf("placement (-want,+got): %s", diff)
 						}
-						clear(shared)
 					}
 				})
 			}

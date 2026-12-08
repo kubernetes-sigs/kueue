@@ -163,6 +163,15 @@ func TestValidateWorkloadIndependentPodSetGroups(t *testing.T) {
 			workload: base.Clone().PodSets(*first.Clone().PartialPreemptionMinRetainedCount(1).Obj(), *second.Clone().Obj()).Obj(),
 			wantErrs: field.ErrorList{field.Forbidden(firstPath.Child("partialPreemption"), "")},
 		},
+		"partial preemption is rejected even on an unrelated PodSet": {
+			workload: base.Clone().PodSets(*first.Clone().Obj(), *second.Clone().Obj(),
+				*utiltestingapi.MakePodSet("other", 4).PartialPreemptionMinRetainedCount(1).Obj()).Obj(),
+			wantErrs: field.ErrorList{field.Forbidden(field.NewPath("spec", "podSets").Index(2).Child("partialPreemption"), "")},
+		},
+		"an unrelated PodSet without partial preemption is allowed": {
+			workload: base.Clone().PodSets(*first.Clone().Obj(), *second.Clone().Obj(),
+				*utiltestingapi.MakePodSet("other", 4).Obj()).Obj(),
+		},
 		"other topology modes and subgroups are rejected": {
 			workload: base.Clone().PodSets(*first.Clone().
 				PreferredTopologyRequest("rack").UnconstrainedTopologyRequest().
