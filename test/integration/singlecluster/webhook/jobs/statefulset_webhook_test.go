@@ -196,10 +196,6 @@ var _ = ginkgo.Describe("StatefulSet Webhook", func() {
 		})
 
 		ginkgo.When("The default WorkloadPriorityClass is created after the StatefulSet", func() {
-			ginkgo.BeforeEach(func() {
-				features.SetFeatureGateDuringTest(ginkgo.GinkgoTB(), features.WorkloadPriorityClassDefaulting, true)
-			})
-
 			markReady := func(sts *appsv1.StatefulSet) {
 				ginkgo.By("Marking the StatefulSet as ready")
 				gomega.Eventually(func(g gomega.Gomega) {

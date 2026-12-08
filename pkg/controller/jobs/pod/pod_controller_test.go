@@ -126,10 +126,7 @@ func TestPodsReady(t *testing.T) {
 			want: false,
 		},
 		"single pod succeeded": {
-			pod: succeededPodWrapper.Clone().Obj(),
-			featureGates: map[featuregate.Feature]bool{
-				features.PodIntegrationCountSucceededPodsAsReady: true,
-			},
+			pod:  succeededPodWrapper.Clone().Obj(),
 			want: true,
 		},
 		"single pod succeeded, gate disabled": {
@@ -145,9 +142,6 @@ func TestPodsReady(t *testing.T) {
 				*succeededPodWrapper.Clone().Name("driver").Obj(),
 				*readyPodWrapper.Clone().Name("worker-1").Obj(),
 				*readyPodWrapper.Clone().Name("worker-2").Obj(),
-			},
-			featureGates: map[featuregate.Feature]bool{
-				features.PodIntegrationCountSucceededPodsAsReady: true,
 			},
 			want: true,
 		},
@@ -170,9 +164,6 @@ func TestPodsReady(t *testing.T) {
 				*succeededPodWrapper.Clone().Name("worker-1").Obj(),
 				*succeededPodWrapper.Clone().Name("worker-2").Obj(),
 			},
-			featureGates: map[featuregate.Feature]bool{
-				features.PodIntegrationCountSucceededPodsAsReady: true,
-			},
 			want: true,
 		},
 		"pod group with all pods succeeded, gate disabled": {
@@ -194,9 +185,6 @@ func TestPodsReady(t *testing.T) {
 				*readyPodWrapper.Clone().Name("worker-1").Obj(),
 				*basePodWrapper.Clone().Name("worker-2").Obj(),
 			},
-			featureGates: map[featuregate.Feature]bool{
-				features.PodIntegrationCountSucceededPodsAsReady: true,
-			},
 			want: false,
 		},
 		"serving pod group with some pods succeeded and the rest ready": {
@@ -206,9 +194,6 @@ func TestPodsReady(t *testing.T) {
 				*readyPodWrapper.Clone().Name("worker-1").Obj(),
 				*readyPodWrapper.Clone().Name("worker-2").Obj(),
 			},
-			featureGates: map[featuregate.Feature]bool{
-				features.PodIntegrationCountSucceededPodsAsReady: true,
-			},
 			want: false,
 		},
 		"serving pod group with all pods ready": {
@@ -217,9 +202,6 @@ func TestPodsReady(t *testing.T) {
 				*readyPodWrapper.Clone().Name("driver").Obj(),
 				*readyPodWrapper.Clone().Name("worker-1").Obj(),
 				*readyPodWrapper.Clone().Name("worker-2").Obj(),
-			},
-			featureGates: map[featuregate.Feature]bool{
-				features.PodIntegrationCountSucceededPodsAsReady: true,
 			},
 			want: true,
 		},
@@ -269,11 +251,8 @@ func TestPodsReady(t *testing.T) {
 				*readyPodWrapper.Clone().Name("worker-1").GroupMaxNotReadyCount("1").Obj(),
 				*basePodWrapper.Clone().Name("worker-2").GroupMaxNotReadyCount("1").Obj(),
 			},
-			featureGates: map[featuregate.Feature]bool{
-				features.PodIntegrationCountSucceededPodsAsReady: true,
-				features.WaitForPodsReadyMaxNotReady:             true,
-			},
-			want: true,
+			featureGates: map[featuregate.Feature]bool{features.WaitForPodsReadyMaxNotReady: true},
+			want:         true,
 		},
 		"pod group within max not-ready count with gate disabled": {
 			pod: groupDriverWrapper.Clone().GroupTotalCount("3").GroupMaxNotReadyCount("1").Obj(),
@@ -997,10 +976,6 @@ func TestConstructGroupPodSetsRoleHashOrderingWhenShapeOrderingDisabled(t *testi
 }
 
 func TestConstructGroupPodSetsSameShapeOrdering(t *testing.T) {
-	features.SetFeatureGatesDuringTest(t, map[featuregate.Feature]bool{
-		features.PodGroupSchedulingShapeOrdering: true,
-	})
-
 	makePod := func(name, roleHash string) corev1.Pod {
 		return *testingpod.MakePod(name, "").
 			RoleHash(roleHash).
@@ -1087,10 +1062,6 @@ func TestConstructGroupPodSetsSameShapeOrdering(t *testing.T) {
 }
 
 func TestConstructGroupPodSetsRoleHashDoesNotAffectOrder(t *testing.T) {
-	features.SetFeatureGatesDuringTest(t, map[featuregate.Feature]bool{
-		features.PodGroupSchedulingShapeOrdering: true,
-	})
-
 	leader := *testingpod.MakePod("", "").
 		Request(corev1.ResourceCPU, "1").
 		ContainerName("leader").
@@ -1163,10 +1134,6 @@ func TestConstructGroupPodSetsRoleHashDoesNotAffectOrder(t *testing.T) {
 }
 
 func TestConstructGroupPodSetsOrderIndependentOfInputOrder(t *testing.T) {
-	features.SetFeatureGatesDuringTest(t, map[featuregate.Feature]bool{
-		features.PodGroupSchedulingShapeOrdering: true,
-	})
-
 	leader := *testingpod.MakePod("leader", "").
 		RoleHash("zzzz").
 		Request(corev1.ResourceCPU, "1").
@@ -1291,8 +1258,6 @@ func TestConstructComposableWorkloadDeploymentJobUID(t *testing.T) {
 		}
 	}
 	errAPIDown := errors.New("api is down")
-	gateEnabled := map[featuregate.Feature]bool{features.DeploymentJobUIDLabel: true}
-	gateDisabled := map[featuregate.Feature]bool{features.DeploymentJobUIDLabel: false}
 
 	testCases := map[string]struct {
 		featureGates               map[featuregate.Feature]bool
@@ -1304,40 +1269,35 @@ func TestConstructComposableWorkloadDeploymentJobUID(t *testing.T) {
 		wantErr                    error
 	}{
 		"deployment pod is labelled with the deployment UID": {
-			pod:          gatedPod().Obj(),
-			ancestors:    []client.Object{deployment, owningReplicaSet},
-			featureGates: gateEnabled,
-			wantJobUID:   "deployment-uid",
+			pod:        gatedPod().Obj(),
+			ancestors:  []client.Object{deployment, owningReplicaSet},
+			wantJobUID: "deployment-uid",
 		},
 		"pod from the outgoing replicaset of a rolling update": {
-			pod:          podOwnedBy("old-pod", "test-deployment-old", "old-rs-uid").Obj(),
-			ancestors:    rollingUpdate,
-			featureGates: gateEnabled,
-			wantJobUID:   "deployment-uid",
+			pod:        podOwnedBy("old-pod", "test-deployment-old", "old-rs-uid").Obj(),
+			ancestors:  rollingUpdate,
+			wantJobUID: "deployment-uid",
 		},
 		"pod from the incoming replicaset of a rolling update": {
-			pod:          podOwnedBy("new-pod", "test-deployment-new", "new-rs-uid").Obj(),
-			ancestors:    rollingUpdate,
-			featureGates: gateEnabled,
-			wantJobUID:   "deployment-uid",
+			pod:        podOwnedBy("new-pod", "test-deployment-new", "new-rs-uid").Obj(),
+			ancestors:  rollingUpdate,
+			wantJobUID: "deployment-uid",
 		},
 		"feature disabled keeps the pod UID without walking the owners": {
 			pod:          gatedPod().Obj(),
 			ancestors:    []client.Object{deployment, owningReplicaSet},
-			featureGates: gateDisabled,
+			featureGates: map[featuregate.Feature]bool{features.DeploymentJobUIDLabel: false},
 			interceptors: failMetadataReads(errors.New("owners must not be walked while the feature is disabled")),
 			wantJobUID:   "pod-uid",
 		},
 		"queue-name on the pod rather than the deployment keeps the pod UID": {
-			pod:          gatedPod().Queue("user-queue").Obj(),
-			ancestors:    []client.Object{unqueuedDeployment, owningReplicaSet},
-			featureGates: gateEnabled,
-			wantJobUID:   "pod-uid",
+			pod:        gatedPod().Queue("user-queue").Obj(),
+			ancestors:  []client.Object{unqueuedDeployment, owningReplicaSet},
+			wantJobUID: "pod-uid",
 		},
 		"deployment without a queue-name is used when unqueued jobs are managed": {
 			pod:                        gatedPod().Queue("user-queue").Obj(),
 			ancestors:                  []client.Object{unqueuedDeployment, owningReplicaSet},
-			featureGates:               gateEnabled,
 			manageJobsWithoutQueueName: true,
 			wantJobUID:                 "deployment-uid",
 		},
@@ -1348,9 +1308,8 @@ func TestConstructComposableWorkloadDeploymentJobUID(t *testing.T) {
 				OwnerReferenceWithUID("test-statefulset", statefulSetGVK, "statefulset-uid").
 				Image("", nil).
 				Obj(),
-			ancestors:    []client.Object{statefulSet},
-			featureGates: gateEnabled,
-			wantJobUID:   "pod-uid",
+			ancestors:  []client.Object{statefulSet},
+			wantJobUID: "pod-uid",
 		},
 		"pod gated by an external parent keeps the pod UID": {
 			pod: testingpod.MakePod("pod", "ns").
@@ -1359,9 +1318,8 @@ func TestConstructComposableWorkloadDeploymentJobUID(t *testing.T) {
 				OwnerReferenceWithUID("test-rs", replicaSetGVK, "rs-uid").
 				Image("", nil).
 				Obj(),
-			ancestors:    []client.Object{deployment, owningReplicaSet},
-			featureGates: gateEnabled,
-			wantJobUID:   "pod-uid",
+			ancestors:  []client.Object{deployment, owningReplicaSet},
+			wantJobUID: "pod-uid",
 		},
 		"pod not gated by a parent integration keeps the pod UID": {
 			// The shape a Pod under an unmanaged Deployment actually has: the
@@ -1372,38 +1330,32 @@ func TestConstructComposableWorkloadDeploymentJobUID(t *testing.T) {
 				OwnerReferenceWithUID("test-rs", replicaSetGVK, "rs-uid").
 				Image("", nil).
 				Obj(),
-			ancestors:    []client.Object{unqueuedDeployment, owningReplicaSet},
-			featureGates: gateEnabled,
-			wantJobUID:   "pod-uid",
+			ancestors:  []client.Object{unqueuedDeployment, owningReplicaSet},
+			wantJobUID: "pod-uid",
 		},
 		"standalone pod keeps the pod UID": {
-			pod:          testingpod.MakePod("pod", "ns").UID("pod-uid").Image("", nil).Obj(),
-			featureGates: gateEnabled,
-			wantJobUID:   "pod-uid",
+			pod:        testingpod.MakePod("pod", "ns").UID("pod-uid").Image("", nil).Obj(),
+			wantJobUID: "pod-uid",
 		},
 		"replicaset without a deployment owner keeps the pod UID": {
-			pod:          gatedPod().Obj(),
-			ancestors:    []client.Object{replicaSet("test-rs", "rs-uid")},
-			featureGates: gateEnabled,
-			wantJobUID:   "pod-uid",
+			pod:        gatedPod().Obj(),
+			ancestors:  []client.Object{replicaSet("test-rs", "rs-uid")},
+			wantJobUID: "pod-uid",
 		},
 		"replicaset UID not matching the owner reference keeps the pod UID": {
-			pod:          gatedPod().Obj(),
-			ancestors:    []client.Object{deployment, replicaSet("test-rs", "recreated-rs-uid", deploymentOwner)},
-			featureGates: gateEnabled,
-			wantJobUID:   "pod-uid",
+			pod:        gatedPod().Obj(),
+			ancestors:  []client.Object{deployment, replicaSet("test-rs", "recreated-rs-uid", deploymentOwner)},
+			wantJobUID: "pod-uid",
 		},
 		"missing replicaset is surfaced for retry": {
-			pod:          gatedPod().Obj(),
-			ancestors:    []client.Object{deployment},
-			featureGates: gateEnabled,
-			wantErr:      jobframework.ErrWorkloadOwnerNotFound,
+			pod:       gatedPod().Obj(),
+			ancestors: []client.Object{deployment},
+			wantErr:   jobframework.ErrWorkloadOwnerNotFound,
 		},
 		"replicaset lookup failure is surfaced for retry": {
 			pod:          gatedPod().Obj(),
 			ancestors:    []client.Object{deployment, owningReplicaSet},
 			interceptors: failMetadataReads(errAPIDown),
-			featureGates: gateEnabled,
 			wantErr:      errAPIDown,
 		},
 	}
@@ -4859,7 +4811,6 @@ func TestReconciler(t *testing.T) {
 		"deleted pods in group are finalized and no workload is created from them if the workload doesn't match": {
 			// The non-matching Workload is being deleted, so a Workload built from the terminating pods would be pinned to their node.
 			// Kueue's finalizer was the pods' last one, so they are gone once it is removed.
-			featureGates: map[featuregate.Feature]bool{features.FinalizeTerminatingPodGroups: true},
 			pods: []corev1.Pod{
 				*basePodWrapper.
 					Clone().
@@ -5006,7 +4957,6 @@ func TestReconciler(t *testing.T) {
 			// The foreign finalizer stands in for the kubelet-held teardown: client and API server cannot keep an object with a deletionTimestamp and no finalizers at all. No new Workload must be
 			// created for it - the pod can never be scheduled again and the
 			// recreated Workload would only hang a reservation.
-			featureGates: map[featuregate.Feature]bool{features.FinalizeTerminatingPodGroups: true},
 			pods: []corev1.Pod{
 				*basePodWrapper.
 					Clone().
@@ -5038,7 +4988,6 @@ func TestReconciler(t *testing.T) {
 			// Replacement-in-progress: a fresh gated (live) member coexists with the old
 			// terminating member that already lost Kueue's finalizer. The all-terminating
 			// skip must not fire while any member pod still needs lifecycle management.
-			featureGates: map[featuregate.Feature]bool{features.FinalizeTerminatingPodGroups: true},
 			pods: []corev1.Pod{
 				*basePodWrapper.
 					Clone().
@@ -5112,7 +5061,6 @@ func TestReconciler(t *testing.T) {
 		"workload is created from the live pod when another pod of the group is terminating on a node": {
 			// The terminating pod still has Kueue's finalizer, so without the gate it would be kept over the gated live pod.
 			// Its deletionTimestamp is in the future, as during the grace period.
-			featureGates: map[featuregate.Feature]bool{features.FinalizeTerminatingPodGroups: true},
 			pods: []corev1.Pod{
 				*basePodWrapper.
 					Clone().
@@ -5190,7 +5138,6 @@ func TestReconciler(t *testing.T) {
 		},
 		"workload keeps the queue of the live pod when a terminating pod of the group has another queue-name": {
 			// The reconcile after the Workload was built from the live pod: the terminating pod lost Kueue's finalizer and sorts first, but must not represent the group.
-			featureGates: map[featuregate.Feature]bool{features.FinalizeTerminatingPodGroups: true},
 			pods: []corev1.Pod{
 				*basePodWrapper.
 					Clone().
@@ -5345,7 +5292,6 @@ func TestReconciler(t *testing.T) {
 			},
 		},
 		"workload is not created while the live pods of the group, without the terminating pod, are fewer than the total": {
-			featureGates: map[featuregate.Feature]bool{features.FinalizeTerminatingPodGroups: true},
 			pods: []corev1.Pod{
 				*basePodWrapper.
 					Clone().
@@ -5408,7 +5354,6 @@ func TestReconciler(t *testing.T) {
 			},
 		},
 		"workload is created from the live pods only when they fill the group next to a terminating pod": {
-			featureGates: map[featuregate.Feature]bool{features.FinalizeTerminatingPodGroups: true},
 			pods: []corev1.Pod{
 				*basePodWrapper.
 					Clone().
@@ -5509,7 +5454,6 @@ func TestReconciler(t *testing.T) {
 		},
 		"workload keeps the owner reference of a deleted pod that was never bound when FinalizeTerminatingPodGroups is enabled": {
 			// An unbound deleted pod is already inactive, so the gate leaves it as it is.
-			featureGates: map[featuregate.Feature]bool{features.FinalizeTerminatingPodGroups: true},
 			pods: []corev1.Pod{
 				*basePodWrapper.
 					Clone().
@@ -5583,7 +5527,6 @@ func TestReconciler(t *testing.T) {
 		},
 		"workload is not created and pods are finalized when every group pod is terminating and no workload remains": {
 			// The Workload is gone, so finalize directly: drop the pod's finalizer, never re-create one.
-			featureGates: map[featuregate.Feature]bool{features.FinalizeTerminatingPodGroups: true},
 			pods: []corev1.Pod{
 				*basePodWrapper.
 					Clone().
@@ -5657,7 +5600,6 @@ func TestReconciler(t *testing.T) {
 			// Regression guard: Load used to rewrite the shared request key to the first pod's
 			// name, so finalizing this group would have reached the Workload named after that pod
 			// (a different group's object) and stripped its finalizer.
-			featureGates: map[featuregate.Feature]bool{features.FinalizeTerminatingPodGroups: true},
 			pods: []corev1.Pod{
 				*basePodWrapper.
 					Clone().
@@ -5705,7 +5647,6 @@ func TestReconciler(t *testing.T) {
 			// Workload owned by another object, which doesn't mean that no Workload remains. The
 			// all-terminating gate must see it: a Workload that remains blocks finalization of
 			// this group.
-			featureGates: map[featuregate.Feature]bool{features.FinalizeTerminatingPodGroups: true},
 			pods: []corev1.Pod{
 				*basePodWrapper.
 					Clone().
@@ -7038,7 +6979,6 @@ func TestReconciler(t *testing.T) {
 		},
 		"deleted pods in incomplete group are finalized": {
 			// All listed pods are terminating with no Workload, so finalization precedes composition: no ErrWorkloadCompose event.
-			featureGates: map[featuregate.Feature]bool{features.FinalizeTerminatingPodGroups: true},
 			pods: []corev1.Pod{
 				*basePodWrapper.
 					Clone().
