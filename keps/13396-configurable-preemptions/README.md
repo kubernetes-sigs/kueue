@@ -1251,7 +1251,9 @@ Building the heaps takes `O(n)` and each pick takes `O(log(n/c) + c)` (up to the
 1. **Build a min-heap per queue:** Group workloads by `(CandidateSelector, ClusterQueue)` using only static selector fields.
    Every workload in a queue shares the same DRS path, so its internal order is fixed (the standard ordering).
    Build a min-heap for each queue once when the tier starts; workloads are popped lazily as needed.
-2. **Pick the best head:** Compare the front workload of every active queue using the tier's [default ordering](#default-candidate-ordering), reading current DRS values from the simulated state, and pick the top one.
+2. **Pick the best head:** Read current DRS values from the simulated state and pick in two steps, using the tier's [default ordering](#default-candidate-ordering).
+   First pick the best front workload among the active queues of each ClusterQueue, then pick the top one among those per-ClusterQueue winners.
+   With AdmissionFairSharing, LocalQueue usage is compared only between workloads of one ClusterQueue, so comparing all heads at once could depend on the comparison order.
 3. **Run dynamic checks:** Before accepting the picked workload, check its queue's dynamic rules:
 
    | Queue selector | Dynamic check on the picked workload | If the check fails |
@@ -1277,7 +1279,7 @@ The dynamic checks reuse the same share math, strategies, and per-resource borro
 Known differences from built-in `spec.preemption`:
 - **Per-resource borrowing:** `quota: Borrowing` checks that the workload uses a resource its queue is actually borrowing (matching built-in Fair Sharing, rather than classical preemption's cross-resource check).
 - **Exact DRS ties:** On an exact tie where two paths split, the order follows the default ordering (next level of the path, then standard rules) instead of the built-in tie-break.
-- **`LessThanInitialShare` per ClusterQueue:** Built-in Fair Sharing picks at most one victim per ClusterQueue under this strategy. `PreemptionConfig` re-checks shares before each pick, so it can take several while the check holds.
+- **`LessThanInitialShare` per ClusterQueue:** Built-in Fair Sharing picks at most one victim per ClusterQueue when this strategy runs second (after `LessThanOrEqualToFinalShare`) and evicts whole workloads. `PreemptionConfig` re-checks shares before each pick, so it can take several while the check holds.
 - **Preemption reason:** All victims get `ConfigurablePreemption` (with the config name in `Evicted.underlyingCause`).
 
 #### Workload Requeuing When No Candidates Are Available
@@ -1308,7 +1310,7 @@ Global `fairSharing` in Kueue's `Configuration` still controls cohort admission 
 | 2 | On | No | — | Built-in Fair Sharing preemption (unchanged). |
 | 3 | Off | Yes | No | `PreemptionConfig` runs (after `spec.preemption`, if set). |
 | 4 | Off | Yes | Yes | Webhook rejects new or changed `fairSharing` selectors. If global Fair Sharing is turned off later, the scheduler skips them and logs a warning. |
-| 5 | On | Yes | No | `PreemptionConfig` runs without Fair Sharing preemption by this CQ (admission order, DRS accounting, and incoming preemptions from other CQs still work). Webhook warns when `spec.preemption` is `Never`. |
+| 5 | On | Yes | No | `PreemptionConfig` runs after built-in Fair Sharing preemption, if `spec.preemption` is set. When `spec.preemption` is `Never`, this CQ does no Fair Sharing preemption (admission order, DRS accounting, and incoming preemptions from other CQs still work) and the webhook warns. |
 | 6 | On | Yes | Yes | `fairSharing` selectors run with their own `strategy`, DRS ordering, and CQ/Cohort weights. Global `preemptionStrategies` is ignored. |
 
 **Admission webhooks:**
@@ -1322,12 +1324,19 @@ Global `fairSharing` in Kueue's `Configuration` still controls cohort admission 
 - **`ClusterQueue` validating webhook:**
   - When global Fair Sharing is on, `kueue.x-k8s.io/preemption-config-name` is set, and `spec.preemption` policies are `Never`: checks the referenced `PreemptionConfig` and emits a non-blocking warning if it has no `fairSharing` selectors.
 
+**Mutability and feature gate:**
+- All `PreemptionConfig` fields (including `excludeScope`, `quota`, and `fairSharing`) and the `kueue.x-k8s.io/preemption-config-name` annotation are mutable.
+  A change applies from the next scheduling cycle.
+- When `ConfigurablePreemptions` is turned off, Kueue ignores `PreemptionConfig` objects and the annotation.
+  They stay stored and apply again when the gate is turned back on.
+  Each ClusterQueue then preempts only through `spec.preemption`, so a ClusterQueue with all policies set to `Never` does not preempt.
+
 **Global Fair Sharing feature gates:**
 - `FairSharingReevaluatePreemptionCandidates`: Ignored (DACG already wakes parked candidates).
 - `FairSharingVerifyFinalTargets`: Ignored (backfilling already avoids putting back a victim if that breaks `fairSharing`; full re-verification is in [Future Work](FUTURE_WORK.md)).
 - `FairSharingPreemptWithinNominal`: Ignored.
   Known v0.22 gap: built-in Fair Sharing lets a preemptor within its nominal quota reclaim borrowed resources without the share check, which `PreemptionConfig` cannot express yet.
-  A standalone `PreemptionConfig` ClusterQueue can therefore only reclaim from candidates that pass a `fairSharing` check (if `spec.preemption` is also enabled, built-in Fair Sharing still covers this).
+  A standalone `PreemptionConfig` ClusterQueue can reclaim without a share check through a `quota: Borrowing` selector with no `fairSharing`, but it cannot limit that selector to preemptors that stay within nominal quota (if `spec.preemption` is also enabled, built-in Fair Sharing still covers this).
   Non-borrowing reclaim is in [Future Work](FUTURE_WORK.md#isolated-preemption-passes-specpasses-and-non-borrowing-reclaim).
 - `FairSharingPreemptWithinClusterQueueFallback`: Not applied (this fallback only retries plans rejected by final-target verification, which does not apply to `PreemptionConfig` victims).
 - `PrioritySortingWithinCohort`: Documented difference (`PreemptionConfig` victims always use the `ConfigurablePreemption` reason).

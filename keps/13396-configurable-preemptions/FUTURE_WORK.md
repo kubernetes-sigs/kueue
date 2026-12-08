@@ -23,7 +23,8 @@
 
 As of v0.22, candidates use the [default candidate ordering](README.md#default-candidate-ordering): the standard ordering, preceded by the Fair Sharing DRS path for tiers that have a `fairSharing` selector.
 
-In future iterations, we plan to reintroduce the `Ordering` field in `PreemptionConfigSpec` to allow cluster administrators to configure custom multi-key ordering comparator chains (including `QueueOrderTimestamp`, so equal-priority preemption with Fair Sharing and defragmentation can tie-break by newest queue-order timestamp without loops).
+In future iterations, we plan to reintroduce the `Ordering` field in `PreemptionConfigSpec` to allow cluster administrators to configure custom multi-key ordering comparator chains (including `QueueOrderTimestamp`, so equal-priority preemption with Fair Sharing and defragmentation can tie-break by newest queue-order timestamp).
+Ordering only ranks candidates that already pass the selectors; the selectors prevent preemption loops, for example [`timeConstraints.sinceQueueOrder`](#queue-order-time-constraint-timeconstraintssincequeueorder).
 
 ### Proposed API for Custom Ordering
 
@@ -81,7 +82,7 @@ type PreemptionConfigSpec struct {
 //
 // - "QueueOrderTimestamp": orders workloads by their queue-order timestamp (GetQueueOrderTimestamp).
 //   - Ascending (default): oldest queue-order timestamp first.
-//   - Descending: newest queue-order timestamp first (needed when combining equal-priority preemption with Fair Sharing and defragmentation without loops).
+//   - Descending: newest queue-order timestamp first (a tie-break among eligible candidates when combining equal-priority preemption with Fair Sharing and defragmentation).
 //
 // +kubebuilder:validation:Enum=Priority;AdmissionTimestamp;QueueOrderTimestamp;ClusterQueueDRS;IsOtherCQ;IsOtherCohort;IsDRSLessThanInitialShare;IsDRSLessThanOrEqualToFinalShare;LocalQueueDRS
 type PreemptionConfigOrderingField string
@@ -221,7 +222,11 @@ spec:
 In v0.22, trigger tiers (`Always` → `InsufficientQuota` → `QuotaFeasibleAndInsufficientTopology`) are cumulative: victims chosen in an earlier tier stay evicted when the next tier runs.
 Some policies instead need an all-or-nothing attempt that rolls back if the final state breaks a rule—for example:
 
-- **Non-borrowing reclaim (`reclaimWithinCohort` with `borrowWithinCohort: Never`, or `FairSharingPreemptWithinNominal`):** Reclaim borrowed quota only if the preemptor ClusterQueue ends up within its own nominal quota.
+- **Non-borrowing reclaim:** Reclaim borrowed quota only if the preemptor ends up within nominal quota.
+  The built-in policies check this at different levels:
+  - `reclaimWithinCohort` with `borrowWithinCohort: Never`: the preemptor ClusterQueue must end up within its own nominal quota, except for candidates it can take through [hierarchical subtree reclaim](#hierarchical-subtree-reclaim-borrowingfrompreemptorsubtree).
+  - `FairSharingPreemptWithinNominal`: the preemptor's branch just below its Lowest Common Ancestor with the candidate (AlmostLCA) must be within nominal quota on the requested resources, counting the incoming workload.
+    In a flat cohort, that branch is the preemptor ClusterQueue.
 - **Outcome-constrained runs:** e.g. Preempt lower-priority workloads of the same topology shape; otherwise roll back and fall back to normal Fair Sharing and defragmentation.
 
 ### Proposed API for Isolated Passes
@@ -308,8 +313,11 @@ type PreemptionConfigTimeConstraints struct {
 
   // sinceQueueOrder filters candidates by the time elapsed since their queue-order timestamp.
   // For example, comparison: LessThan selects candidates that entered the queue more recently
-  // than the preemptor (matching LowerOrNewerEqualPriority when paired with
-  // priority: {mode: Boosted, comparison: LessThanOrEqual}).
+  // than the preemptor.
+  // Matching LowerOrNewerEqualPriority takes two selectors, because fields in one selector are ANDed:
+  // - priority: {mode: Boosted, comparison: LessThan}
+  // - priority: {mode: Boosted, comparison: LessThanOrEqual} with
+  //   sinceQueueOrder: {comparison: LessThan}
   //
   // +optional
   SinceQueueOrder *PreemptionConfigDurationConstraint `json:"sinceQueueOrder,omitempty"`
