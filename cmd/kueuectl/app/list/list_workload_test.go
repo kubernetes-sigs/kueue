@@ -65,6 +65,8 @@ func TestWorkloadCmd(t *testing.T) {
 		args                   []string
 		mapperKinds            []schema.GroupVersionKind
 		job                    []runtime.Object
+		// typedJob makes the REST client return job as a typed object instead of Unstructured.
+		typedJob bool
 		// forbiddenLocalQueues makes Get on these LocalQueues return Forbidden.
 		forbiddenLocalQueues  []string
 		listPages             []runtime.Object
@@ -1440,6 +1442,18 @@ wl1                          lq1          cq1            PENDING                
 			mapperKinds: []schema.GroupVersionKind{batchv1.SchemeGroupVersion.WithKind("Job")},
 			wantErr:     "arguments in resource/name form may not have more than one slash",
 		},
+		"should fail when --for object is not unstructured": {
+			args:        []string{"--for", "job/job-test"},
+			mapperKinds: []schema.GroupVersionKind{batchv1.SchemeGroupVersion.WithKind("Job")},
+			job: []runtime.Object{
+				&batchv1.Job{
+					Name:      "job-test",
+					Namespace: "default",
+				},
+			},
+			typedJob: true,
+			wantErr:  "unexpected type *v1.Job",
+		},
 		"should print not found error and no workloads with missing resource filter target": {
 			args: []string{"--for", "job.batch/missing-job"},
 			apiResourceLists: []*metav1.APIResourceList{
@@ -1515,10 +1529,15 @@ wl1                          lq1          cq1            PENDING                
 					t.Errorf("Unexpected error\n%s", err)
 				}
 
-				codec := serializer.NewCodecFactory(scheme).LegacyCodec(scheme.PrioritizedVersionsAllGroups()...)
+				codecFactory := serializer.NewCodecFactory(scheme)
+				codec := codecFactory.LegacyCodec(scheme.PrioritizedVersionsAllGroups()...)
+				negotiatedSerializer := resource.UnstructuredPlusDefaultContentConfig().NegotiatedSerializer
+				if tc.typedJob {
+					negotiatedSerializer = codecFactory.WithoutConversion()
+				}
 
 				tcg.WithRESTClient(&restfake.RESTClient{
-					NegotiatedSerializer: resource.UnstructuredPlusDefaultContentConfig().NegotiatedSerializer,
+					NegotiatedSerializer: negotiatedSerializer,
 					Resp: &http.Response{
 						StatusCode: http.StatusOK,
 						Body:       io.NopCloser(strings.NewReader(runtime.EncodeOrDie(codec, tc.job[0]))),
