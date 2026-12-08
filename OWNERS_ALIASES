@@ -95,6 +95,8 @@ aliases:
     - pbundyra
   hugo-approvers:
     - mbobrovskyi
+  visibility-approvers:
+    - mbobrovskyi
   infra-approvers:
     - mbobrovskyi
   infra-reviewers:
