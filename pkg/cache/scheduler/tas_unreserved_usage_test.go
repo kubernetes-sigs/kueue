@@ -499,7 +499,7 @@ func TestTASResidualPodAccountingSnapshot(t *testing.T) {
 					t.Fatal("disabled accounting populated residual snapshot data")
 				}
 				// Even an external caller with stale residual data must not probe.
-				snapshot.residualTASPods = []tasPodUsageValue{cache.tasCache.nonTasUsageCache.tasPodUsage[client.ObjectKeyFromObject(pod)]}
+				snapshot.residualTASPods = []tasPodUsageValue{*cache.tasCache.nonTasUsageCache.tasPodUsage[client.ObjectKeyFromObject(pod)]}
 			}
 			otherFlavor := snapshot.ClusterQueue("cq").TASFlavors["other-flavor"]
 			otherFlavor.storeMatchingLeaves(podSetMatchKey{WorkloadUID: "incoming", PodSetName: "main"}, nil, nil, nil, nil)
@@ -728,7 +728,7 @@ func TestUnreservedTASUsageWithoutPrimaryReference(t *testing.T) {
 				t.Fatalf("released reservation hid physical usage: usage=%v, residual=%v", usage, residual)
 			}
 			cache.deleteTAS(client.ObjectKeyFromObject(pod), logr.Discard())
-			if usage, residual := cache.unreservedTASUsageAndPods(nil); len(usage) != 0 || len(residual) != 0 || len(cache.tasPods.Pods()) != 0 {
+			if usage, residual := cache.unreservedTASUsageAndPods(nil); len(usage) != 0 || len(residual) != 0 || len(cache.tasPodsByWorkload) != 0 {
 				t.Fatalf("deleted Pod remained tracked: usage=%v, residual=%v", usage, residual)
 			}
 		})
@@ -951,7 +951,7 @@ func TestDeletedTASWorkloadSliceIntentPodUpdates(t *testing.T) {
 			usage, residual := cache.unreservedTASUsageAndPods(nil)
 			if !tc.wantPod {
 				if len(usage) != 0 || len(residual) != 0 || len(cache.tasPodUsage) != 0 ||
-					len(cache.tasPods.Pods()) != 0 || len(cache.tasPodsBySliceWorkload) != 0 || len(cache.tasNodeUsage) != 0 {
+					len(cache.tasPodsByWorkload) != 0 || len(cache.tasPodsBySliceWorkload) != 0 || len(cache.tasNodeUsage) != 0 {
 					t.Fatal("removed Pod left physical usage or stale reference indexes")
 				}
 			} else {
@@ -961,18 +961,19 @@ func TestDeletedTASWorkloadSliceIntentPodUpdates(t *testing.T) {
 					t.Fatalf("usage=%v, residual=%v, want one charged Pod and releasing=%t", usage, residual, tc.wantReleasing)
 				}
 				podKey := client.ObjectKeyFromObject(pod)
-				if len(cache.tasPodUsage) != 1 || len(cache.tasPods.Pods()) != 1 ||
-					cache.tasPods.Pod(podKey) == nil || cache.tasPods.Pod(podKey).UID != pod.UID {
+				if len(cache.tasPodUsage) != 1 || cache.tasPodUsage[podKey] == nil || cache.tasPodUsage[podKey].podUID != pod.UID {
 					t.Fatal("primary Pod reference index is stale")
 				}
 				wlName := pod.Annotations[kueue.WorkloadAnnotation]
-				wlPods := cache.tasPods.PodsForWorkload(workload.NewReference(pod.Namespace, wlName))
-				if wlName == "" {
-					if len(wlPods) != 0 {
-						t.Fatal("unannotated Pod was indexed under an empty Workload name")
-					}
-				} else if len(wlPods) != 1 || wlPods[0].UID != pod.UID {
-					t.Fatal("shared Workload index is stale")
+				var wlRef workload.Reference
+				if wlName != "" {
+					wlRef = workload.NewReference(pod.Namespace, wlName)
+				} else if len(cache.tasPodsByWorkload[workload.NewReference(pod.Namespace, "")]) != 0 {
+					t.Fatal("unannotated Pod was indexed under an empty Workload name")
+				}
+				if len(cache.tasPodsByWorkload) != 1 || len(cache.tasPodsByWorkload[wlRef]) != 1 ||
+					cache.tasPodsByWorkload[wlRef][podKey].podUID != pod.UID {
+					t.Fatal("Workload Pod reference index is stale")
 				}
 				if sliceName := pod.Annotations[kueue.WorkloadSliceNameAnnotation]; sliceName != "" {
 					sliceRef := workload.NewReference(pod.Namespace, sliceName)
@@ -1036,7 +1037,7 @@ func TestDeletedTASWorkloadSliceIntentSharedAlias(t *testing.T) {
 		cache.deleteTAS(client.ObjectKeyFromObject(pods[remaining-1]), logr.Discard())
 	}
 	if len(cache.releasingTASWorkloads) != 0 || len(cache.deletedWorkloadsByPod) != 0 ||
-		len(cache.tasPods.Pods()) != 0 || len(cache.tasPodsBySliceWorkload) != 0 {
+		len(cache.tasPodsByWorkload) != 0 || len(cache.tasPodsBySliceWorkload) != 0 {
 		t.Fatal("shared alias Pod deletion left stale intent or reference mappings")
 	}
 }
