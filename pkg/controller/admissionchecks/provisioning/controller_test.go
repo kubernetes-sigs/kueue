@@ -1067,6 +1067,11 @@ func TestReconcile(t *testing.T) {
 		Obj()
 	identicalWantTemplate2.Template.Spec.RestartPolicy = corev1.RestartPolicyNever
 
+	identicalPROwnedTemplate1 := identicalWantTemplate1.DeepCopy()
+	identicalPROwnedTemplate1.OwnerReferences[0].UID = "pr-uid"
+	identicalPROwnedTemplate2 := identicalWantTemplate2.DeepCopy()
+	identicalPROwnedTemplate2.OwnerReferences[0].UID = "pr-uid"
+
 	apiDefaultedTemplate1 := identicalTemplate1.DeepCopy()
 	apiDefaultedTemplate2 := identicalTemplate2.DeepCopy()
 	apiDefaultedWantTemplate1 := identicalWantTemplate1.DeepCopy()
@@ -2014,14 +2019,14 @@ func TestReconcile(t *testing.T) {
 			flavors:            []kueue.ResourceFlavor{*baseFlavor1.DeepCopy(), *baseFlavor2.DeepCopy()},
 			configs:            []kueue.ProvisioningRequestConfig{*baseConfigWithRetryStrategy.DeepCopy()},
 			requests:           []autoscaling.ProvisioningRequest{},
-			templates:          []corev1.PodTemplate{*identicalWantTemplate1.DeepCopy(), *identicalWantTemplate2.DeepCopy()},
+			templates:          []corev1.PodTemplate{*identicalPROwnedTemplate1.DeepCopy(), *identicalPROwnedTemplate2.DeepCopy()},
 			wantReconcileError: errProvisioningRequestExists,
 			wantWorkloads: map[string]*kueue.Workload{
 				baseWorkload.GetName(): baseWorkload.DeepCopy(),
 			},
 			wantTemplates: map[string]*corev1.PodTemplate{
-				baseTemplate1.Name: identicalWantTemplate1.DeepCopy(),
-				baseTemplate2.Name: identicalWantTemplate2.DeepCopy(),
+				baseTemplate1.Name: identicalPROwnedTemplate1.DeepCopy(),
+				baseTemplate2.Name: identicalPROwnedTemplate2.DeepCopy(),
 			},
 			templateCmpOptions:              tmplCmpOptionsWithRestartPolicy,
 			wantPodTemplateOwnershipUpdates: []string{},
