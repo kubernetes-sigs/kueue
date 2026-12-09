@@ -137,8 +137,10 @@ func reportLQPendingWorkloads(m *Manager, lq *LocalQueue) {
 			counts := newParentCounts(m.customLabels, m.parentLabels)
 			for _, wInfo := range lq.items {
 				metrics.TrackWorkload(m.customLabels, inadmissible, wInfo.Obj)
-				counts.track(false, wInfo)
+				counts.countVariant(false, wInfo)
 			}
+			// Each Parent is recounted once, so the label set of an unknown Parent is chosen once rather than once per Variant.
+			counts.refreshAll()
 			counts.replaceVariants(active, inadmissible)
 			// The label sets of the Variants replaced by their Parents can drop to zero, and must not be reported.
 			active, inadmissible = copyNonZero(active), copyNonZero(inadmissible)
