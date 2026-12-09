@@ -45,13 +45,13 @@ import (
 	"sigs.k8s.io/kueue/pkg/controller/jobframework"
 	jobframeworktas "sigs.k8s.io/kueue/pkg/controller/jobframework/tas"
 	workloadjobset "sigs.k8s.io/kueue/pkg/controller/jobs/jobset"
+	"sigs.k8s.io/kueue/pkg/controller/jobs/trainjob/runtimepatch"
 	"sigs.k8s.io/kueue/pkg/features"
 	"sigs.k8s.io/kueue/pkg/podset"
 	clientutil "sigs.k8s.io/kueue/pkg/util/client"
 	"sigs.k8s.io/kueue/pkg/util/equality"
 	"sigs.k8s.io/kueue/pkg/util/slices"
 	utiltolerations "sigs.k8s.io/kueue/pkg/util/tolerations"
-	utiltrainjob "sigs.k8s.io/kueue/pkg/util/trainjob"
 )
 
 var (
@@ -349,7 +349,7 @@ func (t *TrainJob) RunWithPodSetsInfo(ctx context.Context, c client.Client, podS
 	// Update the runtimePatches while the job is suspended, since is a requirement from the trainjob admission webhook.
 	// Use merge patch to only update the kueue-managed fields.
 	err = clientutil.Patch(ctx, c, t.Object(), func() (bool, error) {
-		kueueRuntimePatch := utiltrainjob.KueueRuntimePatch((*kftrainer.TrainJob)(t))
+		kueueRuntimePatch := runtimepatch.KueueRuntimePatch((*kftrainer.TrainJob)(t))
 		if kueueRuntimePatch == nil {
 			return false, errors.New("kueue runtime patch not found")
 		}
@@ -371,7 +371,7 @@ func getChildJobSetWithoutKueuePatch(ctx context.Context, c client.Client, t *Tr
 	trainJob := (*kftrainer.TrainJob)(t).DeepCopy()
 	userPatches := make([]kftrainer.RuntimePatch, 0, len(trainJob.Spec.RuntimePatches))
 	for _, patch := range trainJob.Spec.RuntimePatches {
-		if patch.Manager != utiltrainjob.KueueRuntimePatchManager {
+		if patch.Manager != runtimepatch.KueueRuntimePatchManager {
 			userPatches = append(userPatches, patch)
 		}
 	}
@@ -395,7 +395,7 @@ func (t *TrainJob) Stop(ctx context.Context, c client.Client, podSetsInfo []pods
 		return stoppedNow, errJobsStillActive
 	}
 
-	if utiltrainjob.KueueRuntimePatch((*kftrainer.TrainJob)(t)) == nil {
+	if runtimepatch.KueueRuntimePatch((*kftrainer.TrainJob)(t)) == nil {
 		return stoppedNow, errKueueRuntimePatchNotFound
 	}
 	// RestorePodSetsInfo reports whether it changed anything, so clientutil.Patch
@@ -410,7 +410,7 @@ func (t *TrainJob) Stop(ctx context.Context, c client.Client, podSetsInfo []pods
 }
 
 func (t *TrainJob) RestorePodSetsInfo(_ context.Context, _ []podset.PodSetInfo) bool {
-	kueueRuntimePatch := utiltrainjob.KueueRuntimePatch((*kftrainer.TrainJob)(t))
+	kueueRuntimePatch := runtimepatch.KueueRuntimePatch((*kftrainer.TrainJob)(t))
 	if kueueRuntimePatch == nil || kueueRuntimePatch.TrainingRuntimeSpec.Template.Spec.ReplicatedJobs == nil {
 		return false
 	}
