@@ -90,24 +90,6 @@ func TestScheduleForAFS(t *testing.T) {
 
 	snapshotErr := errors.New("snapshot failed")
 
-	// admittedCPUWorkload returns a workload that holds 1 CPU in the given
-	// ClusterQueue.
-	admittedCPUWorkload := func(name string, lq kueue.LocalQueueName, cq kueue.ClusterQueueReference, priority int32) *utiltestingapi.WorkloadWrapper {
-		return utiltestingapi.MakeWorkload(name, "default").
-			Queue(lq).
-			Priority(priority).
-			PodSets(*utiltestingapi.MakePodSet("one", 1).
-				Request(corev1.ResourceCPU, "1").
-				Obj()).
-			ReserveQuotaAt(
-				utiltestingapi.MakeAdmission(cq).
-					PodSets(utiltestingapi.MakePodSetAssignment("one").
-						Assignment(corev1.ResourceCPU, "default", "1").
-						Count(1).
-						Obj()).
-					Obj(), now)
-	}
-
 	cases := map[string]struct {
 		featureGates  map[featuregate.Feature]bool
 		initialUsage  map[string]corev1.ResourceList
@@ -949,10 +931,30 @@ func TestScheduleForAFS(t *testing.T) {
 				"lq-a-low":  {corev1.ResourceCPU: resource.MustParse("1")},
 			},
 			workloads: []kueue.Workload{
-				*admittedCPUWorkload("a-high", "lq-a-high", "cq-a", 10).Obj(),
-				*admittedCPUWorkload("a-blocked", "lq-a-mid", "cq-a", 100).Obj(),
-				*admittedCPUWorkload("a-low", "lq-a-low", "cq-a", 1).Obj(),
-				*admittedCPUWorkload("b", "lq-b", "cq-b", 50).Obj(),
+				*utiltestingapi.MakeWorkload("a-high", "default").
+					Queue("lq-a-high").
+					Priority(10).
+					Request(corev1.ResourceCPU, "1").
+					SimpleReserveQuota("cq-a", "default", now).
+					Obj(),
+				*utiltestingapi.MakeWorkload("a-blocked", "default").
+					Queue("lq-a-mid").
+					Priority(100).
+					Request(corev1.ResourceCPU, "1").
+					SimpleReserveQuota("cq-a", "default", now).
+					Obj(),
+				*utiltestingapi.MakeWorkload("a-low", "default").
+					Queue("lq-a-low").
+					Priority(1).
+					Request(corev1.ResourceCPU, "1").
+					SimpleReserveQuota("cq-a", "default", now).
+					Obj(),
+				*utiltestingapi.MakeWorkload("b", "default").
+					Queue("lq-b").
+					Priority(50).
+					Request(corev1.ResourceCPU, "1").
+					SimpleReserveQuota("cq-b", "default", now).
+					Obj(),
 				*utiltestingapi.MakeWorkload("preemptor", "default").
 					Queue("lq-p").
 					Priority(75).
@@ -963,8 +965,17 @@ func TestScheduleForAFS(t *testing.T) {
 					Obj(),
 			},
 			wantWorkloads: []kueue.Workload{
-				*admittedCPUWorkload("a-blocked", "lq-a-mid", "cq-a", 100).Obj(),
-				*admittedCPUWorkload("a-high", "lq-a-high", "cq-a", 10).
+				*utiltestingapi.MakeWorkload("a-blocked", "default").
+					Queue("lq-a-mid").
+					Priority(100).
+					Request(corev1.ResourceCPU, "1").
+					SimpleReserveQuota("cq-a", "default", now).
+					Obj(),
+				*utiltestingapi.MakeWorkload("a-high", "default").
+					Queue("lq-a-high").
+					Priority(10).
+					Request(corev1.ResourceCPU, "1").
+					SimpleReserveQuota("cq-a", "default", now).
 					Condition(metav1.Condition{
 						Type:               kueue.WorkloadEvicted,
 						Status:             metav1.ConditionTrue,
@@ -981,7 +992,11 @@ func TestScheduleForAFS(t *testing.T) {
 					}).
 					SchedulingStatsEviction(kueue.WorkloadSchedulingStatsEviction{Reason: "Preempted", Count: 1}).
 					Obj(),
-				*admittedCPUWorkload("a-low", "lq-a-low", "cq-a", 1).
+				*utiltestingapi.MakeWorkload("a-low", "default").
+					Queue("lq-a-low").
+					Priority(1).
+					Request(corev1.ResourceCPU, "1").
+					SimpleReserveQuota("cq-a", "default", now).
 					Condition(metav1.Condition{
 						Type:               kueue.WorkloadEvicted,
 						Status:             metav1.ConditionTrue,
@@ -998,7 +1013,12 @@ func TestScheduleForAFS(t *testing.T) {
 					}).
 					SchedulingStatsEviction(kueue.WorkloadSchedulingStatsEviction{Reason: "Preempted", Count: 1}).
 					Obj(),
-				*admittedCPUWorkload("b", "lq-b", "cq-b", 50).Obj(),
+				*utiltestingapi.MakeWorkload("b", "default").
+					Queue("lq-b").
+					Priority(50).
+					Request(corev1.ResourceCPU, "1").
+					SimpleReserveQuota("cq-b", "default", now).
+					Obj(),
 				*utiltestingapi.MakeWorkload("preemptor", "default").
 					Queue("lq-p").
 					Priority(75).
