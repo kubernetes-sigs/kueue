@@ -34,10 +34,8 @@ import (
 	"github.com/prometheus/client_golang/prometheus/testutil"
 	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
-	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	apimeta "k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/sets"
 	"k8s.io/apimachinery/pkg/util/wait"
@@ -764,6 +762,9 @@ func TestUpdateConfig(t *testing.T) {
 					ResourceVersion("1").
 					Obj(),
 			},
+			clusterprofiles: []inventoryv1alpha1.ClusterProfile{
+				makeTestClusterProfile("worker2", "accessProvider2"),
+			},
 			cpAccessProvider: &testClusterProfileAccessProvider{supportedProviders: map[string]bool{}},
 			wantClusters: []kueue.MultiKueueCluster{
 				*utiltestingapi.MakeMultiKueueCluster("worker1").
@@ -773,9 +774,7 @@ func TestUpdateConfig(t *testing.T) {
 					Obj(),
 			},
 			wantRemoteClients: map[string]*remoteClient{"worker1": {}},
-			wantErr: fmt.Errorf("failed to update MultiKueueCluster status: %w after failing to load client config: %w",
-				apierrors.NewConflict(schema.GroupResource{Group: kueue.SchemeGroupVersion.Group, Resource: "multikueueclusters"}, "worker1", errors.New("object was modified")),
-				apierrors.NewNotFound(schema.GroupResource{Group: inventoryv1alpha2.GroupVersion.Group, Resource: "clusterprofiles"}, "worker1")),
+			wantErr:           errStatusUpdateFailed,
 		},
 	}
 
