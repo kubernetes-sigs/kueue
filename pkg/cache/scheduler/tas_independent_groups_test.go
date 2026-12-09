@@ -46,6 +46,7 @@ func TestIndependentPodSetGroups(t *testing.T) {
 	cases := map[string]struct {
 		nodes         []*corev1.Node
 		first, second *kueue.PodSet
+		members       []*kueue.PodSet
 		third         *kueue.PodSet
 		gateOff       bool
 		cancel        bool
@@ -54,6 +55,78 @@ func TestIndependentPodSetGroups(t *testing.T) {
 		existing      *kueue.Workload
 		initialCPU    int64
 	}{
+		"a single member fits its required domain": {
+			nodes: []*corev1.Node{baseNode.Clone().Name("n1").Label(rack, "r1").Label(corev1.LabelHostname, "n1").Obj()},
+			first: first.Clone().Obj(),
+			wantPlacement: map[kueue.PodSetReference]map[utiltas.TopologyDomainID]int32{
+				"first": {"z1,r1": 16},
+			},
+		},
+		"three members backtrack through earlier placements": {
+			nodes: []*corev1.Node{
+				baseNode.Clone().Name("n1").Label(rack, "r1").Label(corev1.LabelHostname, "n1").
+					StatusAllocatable(corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("8"), corev1.ResourcePods: resource.MustParse("30")}).Obj(),
+				baseNode.Clone().Name("n2").Label(rack, "r2").Label(corev1.LabelHostname, "n2").
+					StatusAllocatable(corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("8"), corev1.ResourcePods: resource.MustParse("30")}).Obj(),
+			},
+			first: first.Clone().Count(4).Obj(), second: second.Clone().Obj(),
+			members: []*kueue.PodSet{utiltestingapi.MakePodSet("third", 8).Request(corev1.ResourceCPU, "1").
+				RequiredTopologyRequest(rack).PodSetGroup("pair").GroupRequiredTopologyRequest(zone).
+				NodeSelector(map[string]string{rack: "r1"}).Obj()},
+			wantPlacement: map[kueue.PodSetReference]map[utiltas.TopologyDomainID]int32{
+				"first": {"z1,r2": 4}, "second": {"z1,r2": 4}, "third": {"z1,r1": 8},
+			},
+		},
+		"five members share capacity without double booking": {
+			nodes:  []*corev1.Node{baseNode.Clone().Name("n1").Label(rack, "r1").Label(corev1.LabelHostname, "n1").Obj()},
+			first:  first.Clone().Obj(),
+			second: second.Clone().Count(1).Obj(),
+			members: []*kueue.PodSet{
+				second.Clone().Name("third").Count(1).Obj(),
+				second.Clone().Name("fourth").Count(1).Obj(),
+				second.Clone().Name("fifth").Count(1).Obj(),
+			},
+			wantPlacement: map[kueue.PodSetReference]map[utiltas.TopologyDomainID]int32{
+				"first": {"z1,r1": 16}, "second": {"z1,r1": 1},
+				"third": {"z1,r1": 1}, "fourth": {"z1,r1": 1}, "fifth": {"z1,r1": 1},
+			},
+		},
+		"six members are rejected": {
+			nodes:  []*corev1.Node{baseNode.Clone().Name("n1").Label(rack, "r1").Label(corev1.LabelHostname, "n1").Obj()},
+			first:  first.Clone().Count(1).Obj(),
+			second: second.Clone().Count(1).Obj(),
+			members: []*kueue.PodSet{
+				second.Clone().Name("third").Count(1).Obj(),
+				second.Clone().Name("fourth").Count(1).Obj(),
+				second.Clone().Name("fifth").Count(1).Obj(),
+				second.Clone().Name("sixth").Count(1).Obj(),
+			},
+			wantReason: "independent PodSet groups require between 1 and 5 members in the same flavor",
+		},
+		"fifth member failure rolls back every earlier member": {
+			nodes:  []*corev1.Node{baseNode.Clone().Name("n1").Label(rack, "r1").Label(corev1.LabelHostname, "n1").Obj()},
+			first:  first.Clone().Obj(),
+			second: second.Clone().Count(1).Obj(),
+			members: []*kueue.PodSet{
+				second.Clone().Name("third").Count(1).Obj(),
+				second.Clone().Name("fourth").Count(1).Obj(),
+				second.Clone().Name("fifth").Count(2).Obj(),
+			},
+			initialCPU: 1000,
+			wantReason: `independent PodSet group does not fit within one "example.org/zone" domain`,
+		},
+		"third member cannot use capacity in a different zone": {
+			nodes: []*corev1.Node{
+				baseNode.Clone().Name("n1").Label(rack, "r1").Label(corev1.LabelHostname, "n1").Obj(),
+				baseNode.Clone().Name("n2").Label(zone, "z2").Label(rack, "r2").Label(corev1.LabelHostname, "n2").Obj(),
+			},
+			first:  first.Clone().NodeSelector(map[string]string{rack: "r1"}).Obj(),
+			second: second.Clone().Count(3).NodeSelector(map[string]string{rack: "r1"}).Obj(),
+			members: []*kueue.PodSet{second.Clone().Name("third").Count(1).
+				NodeSelector(map[string]string{rack: "r2"}).Obj()},
+			initialCPU: 1000,
+			wantReason: `independent PodSet group does not fit within one "example.org/zone" domain`,
+		},
 		"sixteen and four fit separate racks in the same zone": {
 			nodes: []*corev1.Node{
 				baseNode.Clone().Name("n1").Label(rack, "r1").Label(corev1.LabelHostname, "n1").Obj(),
@@ -250,7 +323,7 @@ func TestIndependentPodSetGroups(t *testing.T) {
 					}
 					snapshot := newTASFlavorSnapshot(log, flavorInformation{TopologyName: "default"}, newTopologyTree(levels, tc.nodes, 0))
 					requests := FlavorTASRequests{}
-					for _, ps := range []*kueue.PodSet{tc.first, tc.second, tc.third} {
+					for _, ps := range append([]*kueue.PodSet{tc.first, tc.second, tc.third}, tc.members...) {
 						if ps != nil {
 							requests = append(requests, TASPodSetRequests{
 								PodSet: ps, Count: ps.Count, SinglePodRequests: resources.NewRequestsFromPodSpec(&ps.Template.Spec),
@@ -339,10 +412,16 @@ func TestIndependentPodSetGroupSearchBudget(t *testing.T) {
 	requests := FlavorTASRequests{
 		{PodSet: utiltestingapi.MakePodSet("first", 16).RequiredTopologyRequest(rack).PodSetGroup("pair").GroupRequiredTopologyRequest(zone).Obj(),
 			Count: 16, SinglePodRequests: resources.NewRequestsFromMap(map[corev1.ResourceName]int64{corev1.ResourceCPU: 1000})},
-		{PodSet: utiltestingapi.MakePodSet("second", 4).RequiredTopologyRequest(rack).PodSetGroup("pair").GroupRequiredTopologyRequest(zone).Obj(),
-			Count: 4, SinglePodRequests: resources.NewRequestsFromMap(map[corev1.ResourceName]int64{corev1.ResourceCPU: 1000})},
+		{PodSet: utiltestingapi.MakePodSet("second", 1).RequiredTopologyRequest(rack).PodSetGroup("pair").GroupRequiredTopologyRequest(zone).Obj(),
+			Count: 1, SinglePodRequests: resources.NewRequestsFromMap(map[corev1.ResourceName]int64{corev1.ResourceCPU: 1000})},
+		{PodSet: utiltestingapi.MakePodSet("third", 1).RequiredTopologyRequest(rack).PodSetGroup("pair").GroupRequiredTopologyRequest(zone).Obj(),
+			Count: 1, SinglePodRequests: resources.NewRequestsFromMap(map[corev1.ResourceName]int64{corev1.ResourceCPU: 1000})},
+		{PodSet: utiltestingapi.MakePodSet("fourth", 1).RequiredTopologyRequest(rack).PodSetGroup("pair").GroupRequiredTopologyRequest(zone).Obj(),
+			Count: 1, SinglePodRequests: resources.NewRequestsFromMap(map[corev1.ResourceName]int64{corev1.ResourceCPU: 1000})},
+		{PodSet: utiltestingapi.MakePodSet("fifth", 1).RequiredTopologyRequest(rack).PodSetGroup("pair").GroupRequiredTopologyRequest(zone).Obj(),
+			Count: 1, SinglePodRequests: resources.NewRequestsFromMap(map[corev1.ResourceName]int64{corev1.ResourceCPU: 1000})},
 	}
-	for name, budget := range map[string]int{"before first fit": 0, "between member fits": 1} {
+	for name, budget := range map[string]int{"before first fit": 0, "before second member": 1, "before third member": 2, "before fifth member": 4} {
 		t.Run(name, func(t *testing.T) {
 			snapshot := newTASFlavorSnapshot(log, flavorInformation{TopologyName: "default"}, newTopologyTree([]string{zone, rack}, nodes, 0))
 			usage := newAssumedUsage(nil)

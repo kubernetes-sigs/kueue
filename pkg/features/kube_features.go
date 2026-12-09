@@ -550,7 +550,7 @@ const (
 
 	// owner: @guming-learning
 	// kep: https://github.com/kubernetes-sigs/kueue/tree/main/keps/2724-topology-aware-scheduling
-	// Enables independent required-topology placement for two fixed PodSets
+	// Enables independent required-topology placement for one to five fixed PodSets
 	// within a shared group topology domain.
 	// Requires TopologyAwareScheduling and TASNodeFeasibilityForAllLevels.
 	TASIndependentPodSetGroups featuregate.Feature = "TASIndependentPodSetGroups"

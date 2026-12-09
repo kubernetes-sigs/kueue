@@ -62,8 +62,8 @@ type PodSetTopologyRequestApplyConfiguration struct {
 	// When unset, existing PodSet grouping behavior is unchanged.
 	// The value must be a nonempty topology label name.
 	// Requires the TASIndependentPodSetGroups feature gate, which is alpha and
-	// disabled by default. Initially, only groups of exactly two fixed,
-	// positive-count PodSets with required topology are supported.
+	// disabled by default. Groups support one to five fixed, positive-count
+	// PodSets with required topology.
 	// All Workload PodSets become immutable when this field is set.
 	PodSetGroupRequiredTopology *string `json:"podSetGroupRequiredTopology,omitempty"`
 	// podSetSliceRequiredTopology indicates the topology level required by the PodSet slice, as

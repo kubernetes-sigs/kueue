@@ -99,24 +99,34 @@ func TestValidateWorkloadIndependentPodSetGroups(t *testing.T) {
 				field.Invalid(secondTRPath.Child("podSetGroupRequiredTopology"), nil, "").WithOrigin("format=k8s-label-key"),
 			},
 		},
-		"a singleton group is rejected": {
+		"a singleton group is accepted": {
 			workload: base.Clone().PodSets(*first.Clone().Obj()).Obj(),
-			wantErrs: field.ErrorList{field.Invalid(firstTRPath.Child("podSetGroupName"), nil, "")},
 		},
-		"three members are rejected": {
+		"three members are accepted": {
 			workload: base.Clone().PodSets(*first.Clone().Obj(), *second.Clone().Obj(),
 				*utiltestingapi.MakePodSet("third", 1).PodSetGroup("group").RequiredTopologyRequest("rack").GroupRequiredTopologyRequest("example.com/block").Obj()).Obj(),
+		},
+		"five members are accepted": {
+			workload: base.Clone().PodSets(*first.Clone().Obj(), *second.Clone().Obj(),
+				*first.Clone().Name("third").Obj(), *first.Clone().Name("fourth").Obj(), *first.Clone().Name("fifth").Obj()).Obj(),
+		},
+		"six members are rejected": {
+			workload: base.Clone().PodSets(*first.Clone().Obj(), *second.Clone().Obj(),
+				*first.Clone().Name("third").Obj(), *first.Clone().Name("fourth").Obj(),
+				*first.Clone().Name("fifth").Obj(), *first.Clone().Name("sixth").Obj()).Obj(),
 			wantErrs: field.ErrorList{
-				field.Invalid(firstTRPath.Child("podSetGroupName"), nil, ""),
-				field.Invalid(secondTRPath.Child("podSetGroupName"), nil, ""),
-				field.Invalid(field.NewPath("spec", "podSets").Index(2).Child("topologyRequest", "podSetGroupName"), nil, ""),
+				field.TooMany(firstTRPath.Child("podSetGroupName"), 6, 5),
+				field.TooMany(secondTRPath.Child("podSetGroupName"), 6, 5),
+				field.TooMany(field.NewPath("spec", "podSets").Index(2).Child("topologyRequest", "podSetGroupName"), 6, 5),
+				field.TooMany(field.NewPath("spec", "podSets").Index(3).Child("topologyRequest", "podSetGroupName"), 6, 5),
+				field.TooMany(field.NewPath("spec", "podSets").Index(4).Child("topologyRequest", "podSetGroupName"), 6, 5),
+				field.TooMany(field.NewPath("spec", "podSets").Index(5).Child("topologyRequest", "podSetGroupName"), 6, 5),
 			},
 		},
 		"group name cannot be empty": {
 			workload: base.Clone().PodSets(*first.Clone().PodSetGroup("").Obj(), *second.Clone().Obj()).Obj(),
 			wantErrs: field.ErrorList{
 				field.Required(firstTRPath.Child("podSetGroupName"), ""),
-				field.Invalid(secondTRPath.Child("podSetGroupName"), nil, ""),
 			},
 		},
 		"two empty group names do not form an independent group": {

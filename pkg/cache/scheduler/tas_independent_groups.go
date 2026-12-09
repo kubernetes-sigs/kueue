@@ -66,8 +66,8 @@ func (s *TASFlavorSnapshot) findIndependentGroupAssignment(
 	if features.Enabled(features.SchedulerLibraryIntegration) || !s.leafIsNode() {
 		return nil, nil, "independent PodSet groups require native node-level feasibility"
 	}
-	if len(trs) != 2 {
-		return nil, nil, "independent PodSet groups require exactly two members in the same flavor"
+	if len(trs) == 0 || len(trs) > kueue.MaxIndependentPodSetGroupSize {
+		return nil, nil, fmt.Sprintf("independent PodSet groups require between 1 and %d members in the same flavor", kueue.MaxIndependentPodSetGroupSize)
 	}
 	first := trs[0].PodSet.TopologyRequest
 	if first == nil || first.PodSetGroupName == nil || *first.PodSetGroupName == "" || first.PodSetGroupRequiredTopology == nil {
@@ -86,7 +86,7 @@ func (s *TASFlavorSnapshot) findIndependentGroupAssignment(
 			tr.Count != tr.PodSet.Count || tr.PodSet.MinCount != nil || tr.DRADelegation != nil ||
 			len(tr.PodSet.Template.Spec.ResourceClaims) != 0 || slicesRequested(req) ||
 			req.SubGroupCount != nil || req.SubGroupIndexLabel != nil {
-			return nil, nil, "independent PodSet groups require two fixed positive required-only members without slices, subgroups or DRA"
+			return nil, nil, "independent PodSet groups require fixed positive required-only members without slices, subgroups or DRA"
 		}
 		if opts.workload != nil {
 			if psa := findPSA(opts.workload.Obj, tr.PodSet.Name); psa != nil && psa.TopologyAssignment != nil {
@@ -100,54 +100,60 @@ func (s *TASFlavorSnapshot) findIndependentGroupAssignment(
 		memberDomains[i] = slices.SortedFunc(maps.Values(s.domainsPerLevel[level]), s.compareDomainLevelValues)
 	}
 
-	// Enumerate member domains, not fictitious homogeneous Pods. Trying every
-	// first-member domain revisits choices that starve a heterogeneous sibling.
-	// Node placement within each chosen domain retains the fitter's greedy
-	// behavior and can therefore conservatively miss a feasible placement.
-	secondDomains := make(map[utiltas.TopologyDomainID][]*domain)
-	for _, d := range memberDomains[1] {
-		id := utiltas.DomainID(d.levelValues[:groupLevel+1])
-		secondDomains[id] = append(secondDomains[id], d)
-	}
-	for _, a := range memberDomains[0] {
+	assignments = make(map[kueue.PodSetReference]*utiltas.TopologyAssignment, len(trs))
+	leaves = make(map[kueue.PodSetReference]*utiltas.TopologyAssignment, len(trs))
+	// Backtrack member domains with private usage for each branch. Node packing
+	// inside a domain remains greedy and can miss a feasible placement.
+	var search func(int, utiltas.TopologyDomainID, *assumedUsage) bool
+	search = func(i int, groupID utiltas.TopologyDomainID, usage *assumedUsage) bool {
 		if err := ctx.Err(); err != nil {
-			return nil, nil, fmt.Sprintf("independent PodSet group search canceled: %v", err)
+			reason = fmt.Sprintf("independent PodSet group search canceled: %v", err)
+			return false
 		}
-		if budget == 0 {
-			return nil, nil, "independent PodSet group search budget exhausted"
+		if i == len(trs) {
+			return true
 		}
-		budget--
-		trial := cloneGroupUsage(usage)
-		ta, la, failure := s.findTopologyAssignment(ctx, trs[0], nil, trial, opts.simulateEmpty,
-			new(utiltas.DomainID(a.levelValues)), opts.workload, nil, opts.nodesEvaluator, nil)
-		if err := ctx.Err(); err != nil {
-			return nil, nil, fmt.Sprintf("independent PodSet group search canceled: %v", err)
-		}
-		if failure != "" {
-			continue
-		}
-		s.addAssumedUsageForCycle(trial, ta[trs[0].PodSet.Name], la[trs[0].PodSet.Name], &trs[0])
-		groupID := utiltas.DomainID(a.levelValues[:groupLevel+1])
-		for _, b := range secondDomains[groupID] {
+		for _, d := range memberDomains[i] {
+			ancestor := utiltas.DomainID(d.levelValues[:groupLevel+1])
+			if i > 0 && ancestor != groupID {
+				continue
+			}
 			if err := ctx.Err(); err != nil {
-				return nil, nil, fmt.Sprintf("independent PodSet group search canceled: %v", err)
+				reason = fmt.Sprintf("independent PodSet group search canceled: %v", err)
+				return false
 			}
 			if budget == 0 {
-				return nil, nil, "independent PodSet group search budget exhausted"
+				reason = "independent PodSet group search budget exhausted"
+				return false
 			}
 			budget--
-			tb, lb, failure := s.findTopologyAssignment(ctx, trs[1], nil, trial, opts.simulateEmpty,
-				new(utiltas.DomainID(b.levelValues)), opts.workload, nil, opts.nodesEvaluator, nil)
+			trial := cloneGroupUsage(usage)
+			ta, la, failure := s.findTopologyAssignment(ctx, trs[i], nil, trial, opts.simulateEmpty,
+				new(utiltas.DomainID(d.levelValues)), opts.workload, nil, opts.nodesEvaluator, nil)
 			if err := ctx.Err(); err != nil {
-				return nil, nil, fmt.Sprintf("independent PodSet group search canceled: %v", err)
+				reason = fmt.Sprintf("independent PodSet group search canceled: %v", err)
+				return false
 			}
 			if failure != "" {
 				continue
 			}
-			maps.Copy(ta, tb)
-			maps.Copy(la, lb)
-			return ta, la, ""
+			s.addAssumedUsageForCycle(trial, ta[trs[i].PodSet.Name], la[trs[i].PodSet.Name], &trs[i])
+			if search(i+1, ancestor, trial) {
+				maps.Copy(assignments, ta)
+				maps.Copy(leaves, la)
+				return true
+			}
+			if reason != "" {
+				return false
+			}
 		}
+		return false
+	}
+	if search(0, "", usage) {
+		return assignments, leaves, ""
+	}
+	if reason != "" {
+		return nil, nil, reason
 	}
 	return nil, nil, fmt.Sprintf("independent PodSet group does not fit within one %q domain", *first.PodSetGroupRequiredTopology)
 }

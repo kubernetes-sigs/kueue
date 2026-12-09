@@ -158,8 +158,8 @@ func validateIndependentPodSetGroupSpec(wl *kueue.Workload) field.ErrorList {
 					)
 				}
 			}
-			if groupSize != 2 {
-				allErrs = append(allErrs, field.Invalid(trPath.Child("podSetGroupName"), groupName, "independent groups require exactly two PodSets"))
+			if groupSize > kueue.MaxIndependentPodSetGroupSize {
+				allErrs = append(allErrs, field.TooMany(trPath.Child("podSetGroupName"), groupSize, kueue.MaxIndependentPodSetGroupSize))
 			}
 		}
 		if ps.Count <= 0 {
