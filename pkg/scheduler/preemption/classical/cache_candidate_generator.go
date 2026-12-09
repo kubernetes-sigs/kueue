@@ -46,7 +46,6 @@ type cacheCandidateIterator struct {
 	segmentHeap  *utilheap.Heap[bucket, int]
 	segmentReady bool
 	cmp          schdcache.CandidateOrderComparator
-	enabledAfs   bool
 	// pending is the last returned bucket, whose next eligible head must be
 	// found after the caller has updated the snapshot. Callers remove yielded
 	// workloads; quota changes in other buckets are checked when they are popped.
@@ -191,7 +190,6 @@ func newCacheCandidateIterator(
 			nonEvictedHierarchy, nonEvictedPriority, nonEvictedSameQueue,
 		},
 		cmp:                               cmp,
-		enabledAfs:                        enabledAfs,
 		frsNeedPreemption:                 frsNeedPreemption,
 		noCandidateFromOtherQueues:        noHierarchyCandidate && noRealCandidate(hierarchicalReclaimCtx, priorityClasses),
 		noCandidateForHierarchicalReclaim: noHierarchyCandidate,
@@ -237,16 +235,10 @@ func (c *cacheCandidateIterator) Next(borrow bool) (*workload.Info, string) {
 			wl := b.top()
 			b.advance()
 			if !b.empty() {
-				if c.enabledAfs {
-					// With AFS, CandidatesOrdering compares LocalQueue usage only within a
-					// ClusterQueue, so the order is not transitive across buckets. Keying
-					// this bucket by an ineligible head could sort it after a bucket whose
-					// head should come later. Push it back in the next Next(), after
-					// advanceToEligible has moved it to its next eligible head.
-					c.pending = b
-				} else {
-					c.segmentHeap.PushOrUpdate(b)
-				}
+				// Push the bucket back in the next Next(), keyed by its next eligible
+				// head. With AFS, the ordering is not transitive across ClusterQueues,
+				// so keying the bucket by an ineligible head could misplace it.
+				c.pending = b
 			}
 			return wl, variant.PreemptionReason()
 		}
