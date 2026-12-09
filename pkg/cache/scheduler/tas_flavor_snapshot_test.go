@@ -2969,19 +2969,9 @@ func TestLeaderPreferredNodeAffinityRanksDomains(t *testing.T) {
 		rackLabel = "cloud.provider.com/topology-rack"
 		zoneLabel = "example.com/zone"
 	)
-	prefer := func(zone string, weight int32) *corev1.Affinity {
-		return &corev1.Affinity{NodeAffinity: &corev1.NodeAffinity{
-			PreferredDuringSchedulingIgnoredDuringExecution: []corev1.PreferredSchedulingTerm{{
-				Weight: weight,
-				Preference: corev1.NodeSelectorTerm{
-					MatchExpressions: []corev1.NodeSelectorRequirement{{
-						Key:      zoneLabel,
-						Operator: corev1.NodeSelectorOpIn,
-						Values:   []string{zone},
-					}},
-				},
-			}},
-		}}
+	prefer := func(zone string, weight int32) []corev1.PreferredSchedulingTerm {
+		return utiltesting.MakePreferredSchedulingTerms().
+			Term(weight, zoneLabel, corev1.NodeSelectorOpIn, zone).Obj()
 	}
 
 	rackNode := node.MakeNode("").
@@ -2993,58 +2983,56 @@ func TestLeaderPreferredNodeAffinityRanksDomains(t *testing.T) {
 	// Both racks fit the whole group, and with no preference r1 wins the tie, so most
 	// cases expect r2 to show that the preferences decided.
 	cases := map[string]struct {
-		extraR1Nodes   []string
-		workerAffinity *corev1.Affinity
-		leaderAffinity *corev1.Affinity
-		leaderSelector map[string]string
-		wantRack       string
+		extraR1Nodes    []string
+		workerPreferred []corev1.PreferredSchedulingTerm
+		leaderPreferred []corev1.PreferredSchedulingTerm
+		leaderSelector  map[string]string
+		wantRack        string
 	}{
 		"one node the leader scores 90 outranks two it scores 50": {
 			extraR1Nodes: []string{"n3"},
-			leaderAffinity: &corev1.Affinity{NodeAffinity: &corev1.NodeAffinity{
-				PreferredDuringSchedulingIgnoredDuringExecution: utiltesting.MakePreferredSchedulingTerms().
-					Term(50, zoneLabel, corev1.NodeSelectorOpIn, "a").
-					Term(90, zoneLabel, corev1.NodeSelectorOpIn, "b").Obj(),
-			}},
+			leaderPreferred: utiltesting.MakePreferredSchedulingTerms().
+				Term(50, zoneLabel, corev1.NodeSelectorOpIn, "a").
+				Term(90, zoneLabel, corev1.NodeSelectorOpIn, "b").Obj(),
 			wantRack: "r2",
 		},
 		"the leader's weight counts once, however many nodes of the rack match": {
-			extraR1Nodes:   []string{"n3", "n4"},
-			workerAffinity: prefer("b", 20),
-			leaderAffinity: prefer("a", 10),
-			wantRack:       "r2",
+			extraR1Nodes:    []string{"n3", "n4"},
+			workerPreferred: prefer("b", 20),
+			leaderPreferred: prefer("a", 10),
+			wantRack:        "r2",
 		},
 		"the workers' weight counts for every node of the rack that matches": {
-			extraR1Nodes:   []string{"n3", "n4"},
-			workerAffinity: prefer("a", 10),
-			leaderAffinity: prefer("b", 20),
-			wantRack:       "r1",
+			extraR1Nodes:    []string{"n3", "n4"},
+			workerPreferred: prefer("a", 10),
+			leaderPreferred: prefer("b", 20),
+			wantRack:        "r1",
 		},
 		"no preference": {
 			wantRack: "r1",
 		},
 		"leader-only preference": {
-			leaderAffinity: prefer("b", 10),
-			wantRack:       "r2",
+			leaderPreferred: prefer("b", 10),
+			wantRack:        "r2",
 		},
 		"worker-only preference": {
-			workerAffinity: prefer("b", 10),
-			wantRack:       "r2",
+			workerPreferred: prefer("b", 10),
+			wantRack:        "r2",
 		},
 		"conflicting preferences, the leader's weight is higher": {
-			workerAffinity: prefer("a", 10),
-			leaderAffinity: prefer("b", 50),
-			wantRack:       "r2",
+			workerPreferred: prefer("a", 10),
+			leaderPreferred: prefer("b", 50),
+			wantRack:        "r2",
 		},
 		"conflicting preferences, the workers' weight is higher": {
-			workerAffinity: prefer("b", 50),
-			leaderAffinity: prefer("a", 10),
-			wantRack:       "r2",
+			workerPreferred: prefer("b", 50),
+			leaderPreferred: prefer("a", 10),
+			wantRack:        "r2",
 		},
 		"leader preference does not override its required placement": {
-			leaderAffinity: prefer("b", 100),
-			leaderSelector: map[string]string{zoneLabel: "a"},
-			wantRack:       "r1",
+			leaderPreferred: prefer("b", 100),
+			leaderSelector:  map[string]string{zoneLabel: "a"},
+			wantRack:        "r1",
 		},
 	}
 	for name, tc := range cases {
@@ -3067,13 +3055,13 @@ func TestLeaderPreferredNodeAffinityRanksDomains(t *testing.T) {
 				oneCPU := resources.NewRequestsFromMap(map[corev1.ResourceName]int64{corev1.ResourceCPU: 1000})
 				workers := utiltestingapi.MakePodSet("workers", 2).
 					PreferredTopologyRequest(rackLabel).
-					PodSetGroup(groupName).Obj()
-				workers.Template.Spec.Affinity = tc.workerAffinity
+					PodSetGroup(groupName).
+					PreferredDuringSchedulingIgnoredDuringExecution(tc.workerPreferred).Obj()
 				leader := utiltestingapi.MakePodSet("leader", 1).
 					PreferredTopologyRequest(rackLabel).
 					PodSetGroup(groupName).
-					NodeSelector(tc.leaderSelector).Obj()
-				leader.Template.Spec.Affinity = tc.leaderAffinity
+					NodeSelector(tc.leaderSelector).
+					PreferredDuringSchedulingIgnoredDuringExecution(tc.leaderPreferred).Obj()
 				requests := FlavorTASRequests{
 					{PodSet: workers, SinglePodRequests: oneCPU, Count: 2, PodSetGroupName: new(groupName)},
 					{PodSet: leader, SinglePodRequests: oneCPU, Count: 1, PodSetGroupName: new(groupName)},
