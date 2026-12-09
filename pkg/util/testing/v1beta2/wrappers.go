@@ -2039,3 +2039,9 @@ func (w *MatchExpressionWrapper) Values(values ...string) *MatchExpressionWrappe
 func (w *MatchExpressionWrapper) Obj() metav1.LabelSelectorRequirement {
 	return w.LabelSelectorRequirement
 }
+
+// ResourceVersion sets the resource version of the MultiKueueCluster.
+func (c *MultiKueueClusterWrapper) ResourceVersion(v string) *MultiKueueClusterWrapper {
+	c.SetResourceVersion(v)
+	return c
+}
