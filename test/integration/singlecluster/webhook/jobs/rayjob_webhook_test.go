@@ -31,6 +31,7 @@ import (
 	testingjob "sigs.k8s.io/kueue/pkg/util/testingjobs/rayjob"
 	"sigs.k8s.io/kueue/pkg/workloadslicing"
 	"sigs.k8s.io/kueue/test/util/behavioral"
+	"sigs.k8s.io/kueue/test/util/behavioral/integration"
 )
 
 var _ = ginkgo.Describe("RayJob Webhook", func() {
@@ -132,10 +133,10 @@ var _ = ginkgo.Describe("RayJob Webhook", func() {
 				}).
 				Obj()
 
-			err := k8sClient.Create(ctx, job)
-			gomega.Expect(err).Should(utiltesting.BeForbiddenError())
-			gomega.Expect(err.Error()).Should(gomega.ContainSubstring("spec.submitterPodTemplate.metadata.annotations." + topologyAnnotation))
-			gomega.Expect(err.Error()).Should(gomega.ContainSubstring("topology is not supported with elastic jobs"))
+			gomega.Expect(k8sClient.Create(ctx, job)).Should(gomega.SatisfyAll(
+				integration.BeForbiddenErrorWithMessage("spec.submitterPodTemplate.metadata.annotations."+topologyAnnotation),
+				gomega.MatchError(gomega.ContainSubstring("topology is not supported with elastic jobs")),
+			))
 		},
 			ginkgo.Entry("required topology", kueue.PodSetRequiredTopologyAnnotation),
 			ginkgo.Entry("preferred topology", kueue.PodSetPreferredTopologyAnnotation),
