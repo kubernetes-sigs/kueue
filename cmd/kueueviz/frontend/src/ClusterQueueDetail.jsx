@@ -221,7 +221,7 @@ const ClusterQueueDetail = () => {
                 const reservations = queue.reservation?.filter((flavor) => flavor.resources?.length) ?? [];
                 const rowSpan = reservations.reduce((total, flavor) => total + flavor.resources.length, 0);
                 const queueName = `${queue.namespace}/${queue.name}`;
-                const queueLink = <Link to={`/local-queue/${queueName}`}>{queue.name}</Link>;
+                const queueLink = <Link to={`/local-queue/${queueName}`}>{queueName}</Link>;
 
                 return (
                   <React.Fragment key={queueName}>

@@ -100,6 +100,17 @@ describe('ClusterQueueDetail Cohort link', () => {
 });
 
 describe('ClusterQueueDetail LocalQueues', () => {
+  it('shows the namespace of each LocalQueue', () => {
+    const reservation = [{ name: 'default', resources: [{ name: 'cpu', total: '1' }] }];
+    renderClusterQueueDetail(undefined, [
+      { namespace: 'team-a', name: 'user-queue', reservation, usage: [] },
+      { namespace: 'team-b', name: 'user-queue', reservation, usage: [] },
+    ]);
+
+    expect(screen.getByRole('link', { name: 'team-a/user-queue' })).toHaveAttribute('href', '/local-queue/team-a/user-queue');
+    expect(screen.getByRole('link', { name: 'team-b/user-queue' })).toHaveAttribute('href', '/local-queue/team-b/user-queue');
+  });
+
   it('keeps a LocalQueue visible when it has no reservations', () => {
     const reservation = [{ name: 'default', resources: [{ name: 'cpu', total: '1' }] }];
     renderClusterQueueDetail(undefined, [
@@ -107,11 +118,10 @@ describe('ClusterQueueDetail LocalQueues', () => {
       { namespace: 'team-b', name: 'user-queue', reservation, usage: [] },
     ]);
 
-    const emptyRow = screen.getByRole('row', { name: 'user-queue No reservation data' });
-    expect(within(emptyRow).getByRole('link', { name: 'user-queue' }))
+    const row = screen.getByRole('row', { name: 'team-a/user-queue No reservation data' });
+    expect(within(row).getByRole('link', { name: 'team-a/user-queue' }))
       .toHaveAttribute('href', '/local-queue/team-a/user-queue');
-    const reservationRow = screen.getByRole('row', { name: /user-queue default cpu/ });
-    expect(within(reservationRow).getByRole('link', { name: 'user-queue' }))
+    expect(screen.getByRole('link', { name: 'team-b/user-queue' }))
       .toHaveAttribute('href', '/local-queue/team-b/user-queue');
   });
 
@@ -126,7 +136,7 @@ describe('ClusterQueueDetail LocalQueues', () => {
       usage: [],
     }]);
 
-    const row = screen.getByRole('row', { name: /user-queue default cpu/ });
-    expect(within(row).getByRole('cell', { name: 'user-queue' })).toHaveAttribute('rowspan', '2');
+    const row = screen.getByRole('row', { name: /team-a\/user-queue default cpu/ });
+    expect(within(row).getByRole('cell', { name: 'team-a/user-queue' })).toHaveAttribute('rowspan', '2');
   });
 });
