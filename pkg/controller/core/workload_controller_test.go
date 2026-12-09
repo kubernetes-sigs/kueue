@@ -1334,9 +1334,47 @@ func TestUpdateRequeuesAfterTopologyAssignmentShrinks(t *testing.T) {
 	cases := map[string]struct {
 		assignment   *kueue.TopologyAssignment
 		count        int
+		oldUnhealthy []string
+		newUnhealthy []string
 		elasticTAS   bool
+		deviceTaint  bool
 		wantRequeued bool
 	}{
+		"last assigned unhealthy node is cleared": {
+			assignment:   originalAssignment,
+			count:        2,
+			oldUnhealthy: []string{"n1"},
+			elasticTAS:   true,
+			deviceTaint:  true,
+			wantRequeued: true,
+		},
+		"an assigned unhealthy node remains": {
+			assignment:   originalAssignment,
+			count:        2,
+			oldUnhealthy: []string{"n1", "n2"},
+			newUnhealthy: []string{"n2"},
+			elasticTAS:   true,
+			deviceTaint:  true,
+		},
+		"an unassigned unhealthy node is cleared": {
+			assignment:   originalAssignment,
+			count:        2,
+			oldUnhealthy: []string{"n3"},
+			elasticTAS:   true,
+			deviceTaint:  true,
+		},
+		"last assigned unhealthy node is cleared with elastic TAS disabled": {
+			assignment:   originalAssignment,
+			count:        2,
+			oldUnhealthy: []string{"n1"},
+			deviceTaint:  true,
+		},
+		"last assigned unhealthy node is cleared with TASReplaceNodeOnDeviceTaintEviction disabled": {
+			assignment:   originalAssignment,
+			count:        2,
+			oldUnhealthy: []string{"n1"},
+			elasticTAS:   true,
+		},
 		"topology reservation shrinks": {
 			assignment:   shrunkAssignment,
 			count:        2,
@@ -1360,6 +1398,7 @@ func TestUpdateRequeuesAfterTopologyAssignmentShrinks(t *testing.T) {
 	for name, tc := range cases {
 		t.Run(name, func(t *testing.T) {
 			features.SetFeatureGateDuringTest(t, features.ElasticJobsViaWorkloadSlicesWithTAS, tc.elasticTAS)
+			features.SetFeatureGateDuringTest(t, features.TASReplaceNodeOnDeviceTaintEviction, tc.deviceTaint)
 			ctx, log := utiltesting.ContextWithLog(t)
 			waiter := utiltestingapi.MakeWorkload("waiter", "ns").Queue("lq").Obj()
 			cl := utiltesting.NewClientBuilder().WithObjects(utiltesting.MakeNamespace("ns"), waiter).
@@ -1376,7 +1415,7 @@ func TestUpdateRequeuesAfterTopologyAssignmentShrinks(t *testing.T) {
 				PodSets(*utiltestingapi.MakePodSet("main", tc.count).Obj())
 			oldWl := holder.Clone().ReserveQuotaAt(utiltestingapi.MakeAdmission("cq").PodSets(
 				utiltestingapi.MakePodSetAssignment("main").Count(4).TopologyAssignment(originalAssignment).Obj(),
-			).Obj(), now).AdmittedAt(true, now).Obj()
+			).Obj(), now).AdmittedAt(true, now).UnhealthyNodes(tc.oldUnhealthy...).Obj()
 			if err := qManager.AddOrUpdateWorkload(ctx, log, holder.Obj()); err != nil {
 				t.Fatalf("Could not add holder: %v", err)
 			}
@@ -1395,9 +1434,13 @@ func TestUpdateRequeuesAfterTopologyAssignmentShrinks(t *testing.T) {
 				t.Fatal("Waiter was not placed in the inadmissible queue")
 			}
 
-			// Only the topology assignment changes; no count, reclaim, or priority event can wake the waiter.
+			// No count, reclaim, or priority event can wake the waiter.
 			newWl := oldWl.DeepCopy()
 			newWl.Status.Admission.PodSetAssignments[0].TopologyAssignment = tc.assignment
+			newWl.Status.UnhealthyNodes = nil
+			for _, name := range tc.newUnhealthy {
+				newWl.Status.UnhealthyNodes = append(newWl.Status.UnhealthyNodes, kueue.UnhealthyNode{Name: name})
+			}
 			reconciler.handleUpdate(ctx, event.TypedUpdateEvent[*kueue.Workload]{ObjectOld: oldWl, ObjectNew: newWl})
 			requeuer.ProcessRequeues(ctx)
 			if got := workloadRefInDump(qManager.Dump(), "cq", workload.Key(waiter)); got != tc.wantRequeued {

@@ -1087,6 +1087,10 @@ func (s *Scheduler) nominateWorkload(ctx context.Context, log logr.Logger, h qca
 				e.requeueReason = qcache.RequeueReasonNamespaceMismatch
 			}
 		}
+	} else if replacedSliceOnUnhealthyNodes(&h.Info, snap) {
+		log.V(3).Info("Deferring the workload slice replacement until the replaced slice leaves its unhealthy nodes")
+		e.inadmissibleMsg = "Waiting for the replaced workload slice to move off its unhealthy nodes"
+		e.quotaReservedReason = kueue.WorkloadQuotaReservedReasonPendingEvaluation
 	} else if result, err := s.getAssignments(ctx, log, &e.Info, snap); err != nil {
 		log.Error(err, "Failed to compute the initial assignment")
 		e.inadmissibleMsg = err.Error()
@@ -1097,6 +1101,17 @@ func (s *Scheduler) nominateWorkload(ctx context.Context, log logr.Logger, h qca
 		return e, true
 	}
 	return e, false
+}
+
+// replacedSliceOnUnhealthyNodes reports whether wl, a pending elastic slice
+// replacement, must wait for the replaced slice to leave its unhealthy nodes.
+func replacedSliceOnUnhealthyNodes(wl *workload.Info, snap *schdcache.Snapshot) bool {
+	if !features.Enabled(features.ElasticJobsViaWorkloadSlicesWithTAS) || !features.Enabled(features.TASReplaceNodeOnDeviceTaintEviction) ||
+		workload.HasQuotaReservation(wl.Obj) || !workload.IsElasticWorkload(wl.Obj) {
+		return false
+	}
+	_, replaced := workloadslicing.ReplacedWorkloadSlice(wl, snap)
+	return replaced != nil && workload.HasTopologyAssignmentWithUnhealthyNode(replaced.Obj)
 }
 
 func (s *Scheduler) updateAssignmentIfNeeded(

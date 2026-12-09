@@ -1910,7 +1910,7 @@ func shouldRequeueInadmissibleWorkloads(
 
 	if features.Enabled(features.ElasticJobsViaWorkloadSlicesWithTAS) && workload.IsElasticWorkload(objectNew) &&
 		workload.IsAdmittedByTAS(objectOld) && workload.IsAdmitted(objectNew) &&
-		topologyAssignmentShrank(objectOld, objectNew) {
+		(topologyAssignmentShrank(objectOld, objectNew) || assignedUnhealthyNodesCleared(objectOld, objectNew)) {
 		return true
 	}
 
@@ -1926,6 +1926,14 @@ func podPriorityBoostChanged(oldWl, newWl *kueue.Workload) bool {
 		return false
 	}
 	return priority.PriorityBoost(oldWl) != priority.PriorityBoost(newWl)
+}
+
+// assignedUnhealthyNodesCleared reports whether the last Pods assigned to the
+// Workload's unhealthy nodes moved off them. The scheduler holds back a
+// replacement of a workload slice until then.
+func assignedUnhealthyNodesCleared(oldWl, newWl *kueue.Workload) bool {
+	return features.Enabled(features.TASReplaceNodeOnDeviceTaintEviction) &&
+		workload.HasTopologyAssignmentWithUnhealthyNode(oldWl) && !workload.HasTopologyAssignmentWithUnhealthyNode(newWl)
 }
 
 func topologyAssignmentShrank(oldWl, newWl *kueue.Workload) bool {
