@@ -7,7 +7,8 @@
   - [Non-Goals](#non-goals)
 - [Proposal](#proposal)
   - [User Stories](#user-stories)
-    - [Story 1 - Safe rollout of experimental PreemptionConfig (or new preemption rule in the future)](#story-1---safe-rollout-of-experimental-preemptionconfig-or-new-preemption-rule-in-the-future)
+    - [Story 1 - Safe rollout of experimental PreemptionConfig](#story-1---safe-rollout-of-experimental-preemptionconfig)
+      - [Story 1.1 - Safe rollout of a new preemption rule](#story-11---safe-rollout-of-a-new-preemption-rule)
     - [Story 2 - Protecting a workload from too many disruptions](#story-2---protecting-a-workload-from-too-many-disruptions)
     - [Story 3 - Global Preemption Rate Limiting](#story-3---global-preemption-rate-limiting)
     - [Story 4 - Protecting a Mission-Critical ClusterQueue from Preemption](#story-4---protecting-a-mission-critical-clusterqueue-from-preemption)
@@ -24,6 +25,8 @@
   - [In-Memory State Management](#in-memory-state-management)
   - [Re-computation of Preemption Targets Upon Preemption Limits Consumption Overlap](#re-computation-of-preemption-targets-upon-preemption-limits-consumption-overlap)
   - [Workload Requeuing When No Candidates Are Available](#workload-requeuing-when-no-candidates-are-available)
+  - [Rule-Level Rate Limiting via <code>ruleNames</code>](#rule-level-rate-limiting-via-rulenames)
+    - [First Matching Rule Satisfying the Limits](#first-matching-rule-satisfying-the-limits)
   - [Observability](#observability)
   - [Test Plan](#test-plan)
     - [Unit tests](#unit-tests)
@@ -51,7 +54,7 @@ While declarative preemption systems (such as Configurable Preemptions via `Pree
 - **ByPreempteeClusterQueue**: Constrains the eviction rate targeting workloads running in specific ClusterQueues, including blocking preemptions entirely (`limit: 0`) to protect mission-critical "hero" queues.
 - **ByPreempteeWorkload**: Limits how frequently an individual workload can be preempted within the window to prevent workload bullying and eviction thrashing loops.
 
-Limits can target a specific subset of preemptions using label selectors (`configSelector`, `preemptorClusterQueueSelector`, and `preempteeClusterQueueSelector`).
+Limits can target a specific subset of preemptions using label selectors (`configSelector`, `preemptorClusterQueueSelector`, and `preempteeClusterQueueSelector`) and rule names (`ruleNames`).
 In Alpha, this capability is introduced specifically for Configurable Preemptions under the `ConfigurablePreemptionLimits` feature gate, with possible extensions to classical and fair-sharing preemption in future iterations.
 
 ## Motivation
@@ -86,9 +89,9 @@ Relevant capabilities include:
 > [!WARNING]
 > In Alpha, this will protect only from preemptions originating from configurable preemptions. Additionally, controller restarts will reset in-memory preemption counting and may lead to preemptions above the defined limits.
 
-#### Story 1 - Safe rollout of experimental PreemptionConfig (or new preemption rule in the future)
+#### Story 1 - Safe rollout of experimental PreemptionConfig
 
-Mistakes in `PreemptionConfig` can lead to serious consequences, such as mass evictions or cluster instability. Introducing rate-limiting for preemptions associated with a new `PreemptionConfig` (or a specific rule within an existing config, deferred to future work) limits the blast radius of such misconfigurations. Cluster administrators can initially set a conservative limit on a new config and gradually increase it while observing cluster stability.
+Mistakes in `PreemptionConfig` can lead to serious consequences, such as mass evictions or cluster instability. Introducing rate-limiting for preemptions associated with a new `PreemptionConfig` limits the blast radius of such misconfigurations. Cluster administrators can initially set a conservative limit on a new config and gradually increase it while observing cluster stability.
 
 ```yaml
 spec:
@@ -98,6 +101,22 @@ spec:
   configSelector:
     matchLabels:
       example.com/config-name: "experimental-preemption-config"
+```
+
+##### Story 1.1 - Safe rollout of a new preemption rule
+
+When adding a new rule to an existing `PreemptionConfig`, administrators can use `ruleNames` to limit only that rule instead of the whole config. Existing stable rules keep running as usual. The new rule starts with a strict limit that administrators can raise or remove once it proves stable.
+
+```yaml
+spec:
+  aggregation: "Global"
+  limit: 1
+  windowSeconds: 3600
+  configSelector:
+    matchLabels:
+      example.com/config-name: "prod-preemption-config"
+  ruleNames:
+    - "experimental-rule"
 ```
 
 #### Story 2 - Protecting a workload from too many disruptions
@@ -169,7 +188,7 @@ spec:
 2. **Reset on controller restarts**: Preemption events are tracked strictly in-memory within the controller cache and are not persisted in etcd. Consequently, if the Kueue controller restarts (e.g. due to pod restart, failover, or upgrade), preemption limits will be reset, temporarily allowing preemption events up to the configured limit immediately following the restart.
 3. **Increasing time window**: Because expired preemption timestamps are periodically trimmed from the in-memory map based on the active sliding window, if a user updates a `PreemptionLimit` to increase `windowSeconds`, events that occurred prior to the previously configured window will have already been pruned and will not be retroactively taken into account.
 4. **Deleted and recreated objects**: Preemption events are tracked in-memory by entity key (`namespace/name` for Workloads, or name for ClusterQueues) rather than by UID. Consequently, objects in the same namespace and with the same name will be treated as the same object, and preemption limits for them will not be reset if an object is deleted and recreated within the active time window.
-5. **Reset on spec changes to aggregation or selectors**: If a `PreemptionLimit` is modified such that its `aggregation`, `configSelector`, `preemptorClusterQueueSelector`, or `preempteeClusterQueueSelector` changes, its limits are reset by clearing all recorded in-memory preemption event timestamps for that limit.
+5. **Reset on spec changes to aggregation or selectors**: If a `PreemptionLimit` is modified such that its `aggregation`, `configSelector`, `preemptorClusterQueueSelector`, `preempteeClusterQueueSelector` or `ruleNames` changes, its limits are reset by clearing all recorded in-memory preemption event timestamps for that limit.
 6. **Rejection of valid candidate sets due to enforcement algorithm limitations**: Because limits are evaluated greedily during the forward candidate search before the backfilling process runs, some candidate sets that would be under the limits after backfilling can be rejected if earlier candidates greedily exhaust the limit allowance before larger, sufficient candidates are evaluated (see [Interaction with Backfilling](#interaction-with-backfilling); addressed as a future enhancement in [Better Candidate Limiting Heuristic](FUTURE_WORK.md#better-candidate-limiting-heuristic)).
 
 ### Risks and Mitigations
@@ -269,6 +288,23 @@ type PreemptionLimitSpec struct {
 	// +optional
 	PreempteeClusterQueueSelector *metav1.LabelSelector `json:"preempteeClusterQueueSelector,omitempty"`
 
+	// ruleNames restricts the limit to specific rule names within matching PreemptionConfigs.
+	// Preemption rules are evaluated by trigger tier (Always, InsufficientQuota,
+	// QuotaFeasibleAndInsufficientTopology) and in spec.rules order within each tier.
+	// When a candidate matches multiple rules, Kueue uses the first matching rule in
+	// order that satisfies all applicable limits, falling back to the next matching rule
+	// if an earlier rule is blocked.
+	// If not set, it applies to all rules.
+	//
+	// +optional
+	// +listType=set
+	// +kubebuilder:validation:MinItems=1
+	// +kubebuilder:validation:MaxItems=64
+	// +kubebuilder:validation:items:MinLength=1
+	// +kubebuilder:validation:items:MaxLength=63
+	// +kubebuilder:validation:items:Pattern="^[a-z0-9]([-a-z0-9]*[a-z0-9])?$"
+	RuleNames []string `json:"ruleNames,omitempty"`
+
 	// limit defines how many preemption events can occur within the given time window.
 	// An event is defined as a confirmed (preemptor, preemptee) eviction pair.
 	// Setting limit to 0 blocks all matching preemptions under this limit.
@@ -364,7 +400,7 @@ An alternative approach—verifying limits post-selection after backfilling—av
 
 ### In-Memory State Management
 
-To manage this data, Kueue stores a comprehensive preemption map in memory, isolated per `PreemptionLimit`. This map tracks all preemption event timestamps indexed by entity key (ClusterQueue name, Workload namespace/name or "Global"), recording events that occurred within the designated `windowSeconds`. Moreover, it records only events that match the selectors of the specific limit; if a preemption does not match the configured `configSelector`, `preemptorClusterQueueSelector`, or `preempteeClusterQueueSelector`, it is not tracked in that limit's preemption map. These selectors filter candidate events independently of the configured `aggregation`. Expired timestamps are periodically trimmed from the map.
+To manage this data, Kueue stores a comprehensive preemption map in memory, isolated per `PreemptionLimit`. This map tracks all preemption event timestamps indexed by entity key (ClusterQueue name, Workload namespace/name or "Global"), recording events that occurred within the designated `windowSeconds`. Moreover, it records only events that match the selectors and `ruleNames` of the specific limit; if a preemption does not match the configured `configSelector`, `preemptorClusterQueueSelector`, `preempteeClusterQueueSelector`, or `ruleNames`, it is not tracked in that limit's preemption map. These filters select candidate events independently of the configured `aggregation`. Expired timestamps are periodically trimmed from the map.
 
 Because preemption event tracking is maintained strictly in-memory rather than persisted per-event in etcd, several operational caveats apply regarding controller restarts or `PreemptionLimit.spec` changes (see [Caveats](#caveats) for details).
 
@@ -372,7 +408,7 @@ Furthermore, the status of the PreemptionLimit is refreshed periodically by a de
 
 `PreemptionLimitReconciler` will be responsible for updating the in-memory representation of limits:
 - When a `PreemptionLimit` is deleted, it removes recorded preemption event timestamps from memory.
-- When a `PreemptionLimit`'s `spec.aggregation`, `spec.configSelector`, `spec.preemptorClusterQueueSelector`, or `spec.preempteeClusterQueueSelector` changes, the recorded in-memory preemption timestamps for that limit are reset.
+- When a `PreemptionLimit`'s `spec.aggregation`, `spec.configSelector`, `spec.preemptorClusterQueueSelector`, `spec.preempteeClusterQueueSelector`, or `spec.ruleNames` changes, the recorded in-memory preemption timestamps for that limit are reset.
 - Modifying a `PreemptionLimit`'s `spec`—such as adjusting `limit`, changing `windowSeconds`, or altering its `aggregation` and selectors—as well as creating or deleting a limit, will re-queue inadmissible workloads in the affected ClusterQueues so that workloads previously blocked by limits can be promptly re-evaluated (see [Workload Requeuing When No Candidates Are Available](#workload-requeuing-when-no-candidates-are-available)).
 
 
@@ -399,6 +435,22 @@ Timestamps indicating when encountered blocking limits will allow further preemp
 
 In the edge case when a `PreemptionLimit` with `limit: 0` is encountered, it will not be treated as a suitable limit for requeue. If it is a blocking limit and search cannot proceed further, no requeue will happen at all. If this is just a limit for a subset of candidates, timestamps from other limits will be used for requeue.
 
+
+### Rule-Level Rate Limiting via `ruleNames`
+
+To enable safe evolution of `PreemptionConfig`s, the `ruleNames` field in `PreemptionLimitSpec` restricts a limit to a specific subset of rules within matching `PreemptionConfig`s.
+
+This enables cluster administrators to define strict rate limits for a new or experimental rule to restrict its blast radius, and then relax or remove the limit once its stability in the cluster is verified.
+
+#### First Matching Rule Satisfying the Limits
+
+A key design challenge arises when a candidate workload matches multiple rules in a `PreemptionConfig`, especially when only some rules have associated preemption limits or remaining budget.
+
+The proposed approach is to **use the first matching rule that satisfies all applicable `PreemptionLimit`s** within each active trigger tier (`Always`, then `InsufficientQuota`, then `QuotaFeasibleAndInsufficientTopology`) and in `spec.rules` order per trigger tier.
+
+- **Deterministic behavior**: Using the first matching rule that satisfies the limits provides a predictable priority order for limit consumption based on the administrator's rule sequence.
+- **Maintainable conditions**: While this approach requires an update to the condition reporting defined in Configurable Preemptions (which originally concatenated all matching rules in the preemption condition message), it leads to more maintainable code as always exactly one rule is unambiguously responsible for the preemption and for consuming the limit.
+- **When all matching rules are blocked**: If every matching rule in the active trigger tier hits a limit, Kueue skips the candidate in that tier (a later tier can still match it) and uses the earliest retry time across those blocked rules for [requeuing](#workload-requeuing-when-no-candidates-are-available) and `QuotaReserved` reporting.
 
 ### Observability
 
@@ -432,6 +484,9 @@ Apart from the new subpackage, the following existing components will receive ad
 1. **Configurable Preemptions Evaluation**:
    - Selects only candidates that do not violate any applicable limits.
    - Accurately reports which limits were consumed by the selected candidates.
+   - Applies limits with `ruleNames` only to matching rules.
+   - When a candidate matches multiple rules in a trigger tier, checks them in `spec.rules` order, takes the first rule that satisfies all applicable limits, and reports only that rule.
+   - When every matching rule for a candidate is blocked, records the earliest retry time across those blocked rules.
 2. **Issuing preemptions**:
    - Records confirmed Configurable Preemption events in the in-memory limits state.
    - Records each event exactly once upon successful preemption issuance.
@@ -439,6 +494,8 @@ Apart from the new subpackage, the following existing components will receive ad
    - Recomputes preemption candidates when concurrent workloads encounter conflicting limit constraints (analogous to overlapping preemption targets).
    - Requeues inadmissible workloads when one of the limits blocking them elapses.
    - When a workload cannot be admitted because candidate selection is blocked by an active `PreemptionLimit` (e.g. `Global` or `ByPreemptorClusterQueue` limit budget exhausted), verifies that the workload's `QuotaReserved` condition (`Status: False`) message includes the blocking limit name, `aggregation`, and the timestamp when the limit window will elapse.
+4. **PreemptionLimit Tracker**:
+   - Resets recorded in-memory timestamps and requeues affected inadmissible workloads when `spec.ruleNames` changes.
 
 #### Integration tests
 
@@ -462,12 +519,12 @@ Apart from the new subpackage, the following existing components will receive ad
 - Existing behavior for classical and fair-sharing preemptions remains unaffected - they are not limited by `PreemptionLimit` resources.
 - Candidates from Configurable Preemptions are not selected if evicting them would violate active `PreemptionLimit`s.
 - The feature is guarded by the `ConfigurablePreemptionLimits` feature gate (Alpha, disabled by default).
+- `PreemptionLimit` supports limiting specific rules within a `PreemptionConfig` (rule-level rate limiting).
 
 #### Beta
 
 - Performance impact of enabling `ConfigurablePreemptionLimits` is evaluated and does not lead to significant degradation in candidate selection latency with up to 10 `PreemptionLimit`s in the cluster.
 - User documentation explains Preemption Limits, how they are configured, and how they can be used to reduce risk during `PreemptionConfig` rollouts.
-- `PreemptionLimit` supports limiting specific rules within a `PreemptionConfig` (rule-level rate limiting).
 - Number of preemptions blocked by the limits can be monitored with metrics.
 - Re-evaluate and implement a mechanism for maintaining preemption limits during controller restarts to avoid large amounts of preemptions over the limit after restart (see [Reconstructing Approximate In-Memory State on Restart from Status](FUTURE_WORK.md#reconstructing-approximate-in-memory-state-on-restart-from-status)).
 - Any bugs discovered during Alpha are resolved.
@@ -483,6 +540,9 @@ TBD
    - `PreemptionEvaluator` updates to respect preemption limits.
    - In-memory tracking of preemption events.
    - Status reporting with `window.topAggregatedCounts` and `window.lastUpdateTime` via `PreemptionLimitReconciler`.
+
+2. v0.22: Extension of Alpha version of `PreemptionLimit` CRD:
+   - Supports limiting specific rules within a `PreemptionConfig` (rule-level rate limiting).
 
 ## Drawbacks
 
@@ -562,6 +622,16 @@ TBD
      - More complex implementation requiring additional CRD definitions, lifecycle handling, and cleanup logic.
 
    Rejected because the multi-step user experience and additional CRD operational complexity outweigh the benefits compared to periodic status reporting in `PreemptionLimit.status`. However, this mechanism could be used as an additional extension to the periodically updated status if a need for on-demand queries arises in the future.
+
+8. **Alternative multi-rule attribution strategies for `ruleNames`**:
+
+   Several alternative approaches for multi-rule attribution were considered:
+   - **Requiring available limits in all matching rules**:
+     - _Drawback_: Would not allow for a stable, safe rollout of new rules. If an existing stable rule permits preemption without limits, adding a new experimental rule with a strict limit would cause preemptions otherwise allowed by the stable rule to be blocked whenever the experimental limit is reached.
+   - **Consuming from all matching rules that currently have limits available**:
+     - _Drawback_: Leads to poor user experience because the number of consumed limits and the attribution behavior would non-deterministically differ depending on whether multiple limits or only one are available at the exact moment of preemption (hard to reason about and predict).
+   - **Checking only the first matching rule without fallback**:
+     - _Drawback_: Blocks preemptions allowed by later matching rules whenever an earlier rule hits its limit. Placing a rate-limited experimental rule ahead of a stable rule in `spec.rules` would block stable preemptions once the experimental limit runs out.
 
 ## Future Work Ideas
 

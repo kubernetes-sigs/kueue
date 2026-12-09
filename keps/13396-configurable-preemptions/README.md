@@ -616,12 +616,17 @@ type PreemptionConfig struct {
 }
 
 type PreemptionConfigSpec struct {
-  // Rules to select preemption candidates.
+  // rules specifies preemption candidate selection rules. Each rule must have a unique name.
+  // Within each trigger tier (Always, InsufficientQuota, QuotaFeasibleAndInsufficientTopology),
+  // rules are checked in spec.rules order, and the first matching rule that allows the
+  // preemption is used.
+  // Because rule order matters, this list uses listType=atomic so Server-Side Apply replaces
+  // the whole list; CEL validation enforces unique rule names.
   //
   // +optional
-  // +listType=map
-  // +listMapKey=name
+  // +listType=atomic
   // +kubebuilder:validation:MaxItems=64
+  // +kubebuilder:validation:XValidation:rule="self.all(x, self.exists_one(y, x.name == y.name))",message="rule names must be unique"
   Rules []PreemptionConfigPreemptionRule `json:"rules,omitempty"`
 }
 
@@ -1137,13 +1142,15 @@ The `Message` for both conditions will be the same (following the existing preem
 - preemptor workload reference,
 - preemption config name, rule name, and selector indices which resulted in choosing this workload as a candidate.
 
+If a candidate workload matches multiple rules in the active trigger tier (`Always`, `InsufficientQuota`, or `QuotaFeasibleAndInsufficientTopology`), Kueue checks them in `preemptionConfig.spec.rules` order. It attributes the preemption to the first matching rule that allows it, falling back to the next matching rule if an earlier rule cannot preempt the candidate. Only the chosen rule is reported.
+
 Example message:
 `Preempted by <preemptor> because of preemption config <preemptionConfig> rule <ruleName>/<selectorIndex>`
 
 In case of multiple selectors which are triggered within one rule, they will be concatenated with ",".
 
 Example message:
-`Preempted by <preemptor> because of preemption config <preemptionConfig> rule <ruleName_1>/<selectorIndex_1>,<selectorIndex_2>,...,<selectorIndex_n>; <ruleName_2>/<selectorIndex_1>,<selectorIndex_2>,...,<selectorIndex_n>; ...`
+`Preempted by <preemptor> because of preemption config <preemptionConfig> rule <ruleName>/<selectorIndex_1>,<selectorIndex_2>,...,<selectorIndex_n>`
 
 
 ### Test Plan
