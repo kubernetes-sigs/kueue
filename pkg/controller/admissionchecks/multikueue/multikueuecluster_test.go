@@ -2455,19 +2455,27 @@ func TestReconnectResync(t *testing.T) {
 			ClusterName("worker1").
 			Condition(finished(kueue.WorkloadSliceReplaced)).
 			Obj(),
-		// Pending on a check whose config lists worker1, but not nominated on it, for example
-		// because worker1 was disconnected when the workload was nominated.
+		// Quota reserved and pending on a check whose config lists worker1, but not nominated on it,
+		// for example because worker1 was disconnected when the workload was nominated.
 		*utiltestingapi.MakeWorkload("pending-not-nominated", TestNamespace).
+			ReserveQuotaAt(utiltestingapi.MakeAdmission("cq").Obj(), now.Time).
 			NominatedClusterNames("worker2").
 			AdmissionCheck(kueue.AdmissionCheckState{Name: "mk-check", State: kueue.CheckStatePending}).
 			Obj(),
+		// Pending on a check whose config lists worker1, but without a quota reservation.
+		*utiltestingapi.MakeWorkload("pending-no-quota", TestNamespace).
+			AdmissionCheck(kueue.AdmissionCheckState{Name: "mk-check", State: kueue.CheckStatePending}).
+			Obj(),
 		*utiltestingapi.MakeWorkload("ready-check", TestNamespace).
+			ReserveQuotaAt(utiltestingapi.MakeAdmission("cq").Obj(), now.Time).
 			AdmissionCheck(kueue.AdmissionCheckState{Name: "mk-check", State: kueue.CheckStateReady}).
 			Obj(),
 		*utiltestingapi.MakeWorkload("pending-on-other-config", TestNamespace).
+			ReserveQuotaAt(utiltestingapi.MakeAdmission("cq").Obj(), now.Time).
 			AdmissionCheck(kueue.AdmissionCheckState{Name: "other-check", State: kueue.CheckStatePending}).
 			Obj(),
 		*utiltestingapi.MakeWorkload("pending-finished", TestNamespace).
+			ReserveQuotaAt(utiltestingapi.MakeAdmission("cq").Obj(), now.Time).
 			AdmissionCheck(kueue.AdmissionCheckState{Name: "mk-check", State: kueue.CheckStatePending}).
 			Condition(finished(kueue.WorkloadFinishedReasonSucceeded)).
 			Obj(),
@@ -2530,9 +2538,9 @@ func TestReconnectResync(t *testing.T) {
 		gotEnqueued = append(gotEnqueued, enqueued{name: e.workload.Name, priority: ptr.Deref(e.priority, 0)})
 	}
 	// Finished workloads are skipped, and the others are requeued at low priority. This includes
-	// the workloads that are pending on a check using the worker, even when they are not
-	// nominated on it. Workloads pending on a check whose config does not list the worker,
-	// or whose check is not pending, are not requeued.
+	// the workloads with a quota reservation that are pending on a check using the worker, even
+	// when they are not nominated on it. Workloads pending on a check whose config does not list
+	// the worker, whose check is not pending, or without a quota reservation, are not requeued.
 	wantEnqueued := []enqueued{
 		{name: "finished-deleting", priority: handler.LowPriority},
 		{name: "nominated", priority: handler.LowPriority},

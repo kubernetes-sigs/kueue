@@ -479,9 +479,11 @@ func hasPendingCheck(wl *kueue.Workload, checks sets.Set[kueue.AdmissionCheckRef
 
 func (rc *remoteClient) requeueWorkloadsForCluster(ctx context.Context) *time.Duration {
 	log := ctrl.LoggerFrom(ctx)
-	// A Workload that is Pending on a check using this cluster might not have the cluster
-	// in its nominations, for example when the cluster was disconnected when the Workload
-	// was nominated, so it needs to be reconciled to be dispatched to the cluster.
+	// A Workload with a quota reservation that is Pending on a check using this cluster
+	// might not have the cluster in its nominations, for example when the cluster was
+	// disconnected when the Workload was nominated, so it needs to be reconciled to be
+	// dispatched to the cluster. A Workload without a quota reservation has all its checks
+	// Pending, but it is not dispatched yet, so there is nothing to resync.
 	checks, err := rc.admissionChecksUsingCluster(ctx)
 	if err != nil {
 		log.Error(err, "Failed to list the MultiKueue AdmissionChecks using the cluster for resync after reconnect")
@@ -498,7 +500,7 @@ func (rc *remoteClient) requeueWorkloadsForCluster(ctx context.Context) *time.Du
 		wl := &wls.Items[i]
 		if ptr.Deref(wl.Status.ClusterName, "") != rc.clusterName &&
 			!slices.Contains(wl.Status.NominatedClusterNames, rc.clusterName) &&
-			!hasPendingCheck(wl, checks) {
+			!(workload.HasQuotaReservation(wl) && hasPendingCheck(wl, checks)) {
 			continue
 		}
 		// A finished workload only needs its remote objects removed. The re-established
