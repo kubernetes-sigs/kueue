@@ -34,6 +34,7 @@ import (
 	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/component-base/featuregate"
 	"k8s.io/component-base/metrics/testutil"
@@ -4469,7 +4470,7 @@ func TestTopologyUngater_ElasticJobs_Reconciler(t *testing.T) {
 		workloads               []kueue.Workload
 		pods                    []corev1.Pod
 		nodes                   []corev1.Node
-		podListErr              error
+		podListErrs             map[kueue.PodSetReference]error
 		elasticTAS              bool
 		disableReclaimable      bool
 		wantTopologyAssignments map[string]*kueue.TopologyAssignment
@@ -4864,16 +4865,33 @@ func TestTopologyUngater_ElasticJobs_Reconciler(t *testing.T) {
 			elasticTAS:              true,
 			wantTopologyAssignments: map[string]*kueue.TopologyAssignment{"replacement": originalAssignment},
 		},
-		"shrink returns a Pod List error without patching": {
-			workloads:               []kueue.Workload{*origin.Clone().Obj(), *shrinking.Clone().Obj()},
-			pods:                    []corev1.Pod{*survivor.Clone().Obj(), *secondSurvivor.Clone().Obj()},
-			wantPods:                []corev1.Pod{*survivor.Clone().Obj(), *secondSurvivor.Clone().Obj()},
+		"shrink returns a Pod List error without patching or ungating": {
+			workloads: []kueue.Workload{*origin.Clone().Obj(), *shrinking.Clone().Obj()},
+			pods: []corev1.Pod{*survivor.Clone().Obj(), *secondSurvivor.Clone().Obj(),
+				*latePod.Clone().TopologySchedulingGate().Obj()},
+			wantPods: []corev1.Pod{*survivor.Clone().Obj(), *secondSurvivor.Clone().Obj(),
+				*latePod.Clone().TopologySchedulingGate().Obj()},
 			nodes:                   shrinkNodes,
-			podListErr:              errPodList,
+			podListErrs:             map[kueue.PodSetReference]error{"workers": errPodList},
 			elasticTAS:              true,
 			wantTopologyAssignments: map[string]*kueue.TopologyAssignment{"replacement": originalAssignment},
 			wantErr:                 errPodList,
 			wantNoPatch:             true,
+		},
+		"shrink returns a Pod List error after a missing survivor Node without ungating": {
+			workloads: []kueue.Workload{*origin.Clone().Obj(), *shrinking.Clone().
+				PodSets(*utiltestingapi.MakePodSet("workers", 2).Obj(), *utiltestingapi.MakePodSet("other", 1).Obj()).
+				ReserveQuotaAt(slicedAndOtherAdmission, now).AdmittedAt(true, now).Obj()},
+			pods: []corev1.Pod{*survivor.Clone().Obj(), *secondSurvivor.Clone().NodeName("missing").Obj(),
+				*latePod.Clone().Label(constants.PodSetLabel, "other").TopologySchedulingGate().Obj()},
+			wantPods: []corev1.Pod{*survivor.Clone().Obj(), *secondSurvivor.Clone().NodeName("missing").Obj(),
+				*latePod.Clone().Label(constants.PodSetLabel, "other").TopologySchedulingGate().Obj()},
+			nodes:          sliceNodes,
+			podListErrs:    map[kueue.PodSetReference]error{"other": errPodList},
+			elasticTAS:     true,
+			wantAdmissions: map[string]*kueue.Admission{"replacement": slicedAndOtherAdmission},
+			wantErr:        errPodList,
+			wantNoPatch:    true,
 		},
 		"missing survivor Node defers shrink and ungates another PodSet": {
 			workloads: []kueue.Workload{*shrinking.Clone().Name("origin").
@@ -5120,13 +5138,21 @@ func TestTopologyUngater_ElasticJobs_Reconciler(t *testing.T) {
 				clientBuilder = clientBuilder.WithObjects(&tc.nodes[i])
 			}
 			kClient := clientBuilder.Build()
-			// podListErr fails only the ungater's Pod List calls, so the checks below can still list Pods.
+			// podListErrs fails the ungater's first Pod List call for each listed PodSet. The checks below
+			// use kClient, so they can still list Pods.
 			var ungaterClient client.Client = kClient
-			if tc.podListErr != nil {
+			if len(tc.podListErrs) > 0 {
+				podListErrs := maps.Clone(tc.podListErrs)
 				ungaterClient = interceptor.NewClient(kClient, interceptor.Funcs{
 					List: func(ctx context.Context, c client.WithWatch, list client.ObjectList, opts ...client.ListOption) error {
-						if _, isPodList := list.(*corev1.PodList); isPodList {
-							return tc.podListErr
+						listOpts := (&client.ListOptions{}).ApplyOptions(opts)
+						if _, isPodList := list.(*corev1.PodList); isPodList && listOpts.LabelSelector != nil {
+							for podSet, err := range podListErrs {
+								if listOpts.LabelSelector.Matches(labels.Set{constants.PodSetLabel: string(podSet)}) {
+									delete(podListErrs, podSet)
+									return err
+								}
+							}
 						}
 						return c.List(ctx, list, opts...)
 					},
