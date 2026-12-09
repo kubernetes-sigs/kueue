@@ -1174,7 +1174,7 @@ func TestScheduleForAFS(t *testing.T) {
 					defer cancel()
 
 					for range len(tc.workloads) {
-						scheduler.schedule(ctx)
+						scheduler.scheduleIfReady(ctx)
 						wg.Wait()
 					}
 

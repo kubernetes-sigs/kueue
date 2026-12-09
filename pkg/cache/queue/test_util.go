@@ -122,3 +122,23 @@ func NewManagerForUnitTestsWithRequeuer(client client.Client, checker StatusChec
 	manager := NewManager(client, checker, requeuer, options...)
 	return manager, requeuer
 }
+
+// HasReadyHeadsForTest reports whether a single-consumer test can start a
+// scheduling cycle without waiting for new work.
+func (m *Manager) HasReadyHeadsForTest() bool {
+	m.RLock()
+	defer m.RUnlock()
+
+	m.secondPassQueue.RLock()
+	hasReadySecondPass := len(m.secondPassQueue.queued) != 0
+	m.secondPassQueue.RUnlock()
+	if hasReadySecondPass {
+		return true
+	}
+	for name := range m.hm.ClusterQueues() {
+		if cq := m.activeCQByName(name); cq != nil && cq.hasQueuedWorkloads() {
+			return true
+		}
+	}
+	return false
+}
