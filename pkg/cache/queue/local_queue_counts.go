@@ -152,7 +152,7 @@ func (c *localQueueCounts) refresh(lqRef utilqueue.LocalQueueReference, key work
 		return
 	}
 	counts := c.parentCounts[lqRef]
-	counts.refresh(key, c.parentLabels.get(key), c.inadmissibleVariantLabels[lqRef][key], c.activeVariantLabels[lqRef][key])
+	counts.refresh(key, c.parentLabels, c.inadmissibleVariantLabels[lqRef][key], c.activeVariantLabels[lqRef][key])
 	if len(counts.counted) == 0 {
 		delete(c.parentCounts, lqRef)
 	}
