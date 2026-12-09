@@ -233,24 +233,17 @@ type variantLabelCounts map[workload.Reference]*metrics.LabelValsTracker
 
 // add counts the Variant wInfo under its Parent key.
 func (v variantLabelCounts) add(cl *metrics.CustomLabels, key workload.Reference, wInfo *workload.Info) {
+	metrics.TrackWorkload(cl, v.trackerOf(key), wInfo.Obj)
+}
+
+// trackerOf returns the label counts of the Parent key, and creates them when they are missing.
+func (v variantLabelCounts) trackerOf(key workload.Reference) *metrics.LabelValsTracker {
 	tracker, ok := v[key]
 	if !ok {
 		tracker = metrics.NewLabelValsTracker()
 		v[key] = tracker
 	}
-	metrics.TrackWorkload(cl, tracker, wInfo.Obj)
-}
-
-// remove reverts add, and forgets the Parent key once none of its Variants is counted.
-func (v variantLabelCounts) remove(cl *metrics.CustomLabels, key workload.Reference, wInfo *workload.Info) {
-	tracker, ok := v[key]
-	if !ok {
-		return
-	}
-	metrics.UntrackWorkload(cl, tracker, wInfo.Obj)
-	if tracker.Total() == 0 {
-		delete(v, key)
-	}
+	return tracker
 }
 
 // subtractCounts subtracts the counts of variants from tracker.
@@ -356,8 +349,10 @@ func (t *parentCounts) countVariant(active bool, wInfo *workload.Info) workload.
 	if key == "" || !t.customLabels.KindConfigured(config.SourceKindWorkload) {
 		return ""
 	}
-	t.labels(active).add(t.customLabels, key, wInfo)
-	metrics.TrackWorkload(t.customLabels, t.variants(active), wInfo.Obj)
+	// Extracting the label values allocates, so they are extracted once for both counts.
+	vals := t.customLabels.MakeValsSet(config.SourceKindWorkload, wInfo.Obj.Labels, wInfo.Obj.Annotations)
+	t.labels(active).trackerOf(key).Incr(vals)
+	t.variants(active).Incr(vals)
 	return key
 }
 
@@ -378,8 +373,16 @@ func (t *parentCounts) untrack(active bool, wInfo *workload.Info) {
 	if key == "" || !t.customLabels.KindConfigured(config.SourceKindWorkload) {
 		return
 	}
-	t.labels(active).remove(t.customLabels, key, wInfo)
-	metrics.UntrackWorkload(t.customLabels, t.variants(active), wInfo.Obj)
+	vals := t.customLabels.MakeValsSet(config.SourceKindWorkload, wInfo.Obj.Labels, wInfo.Obj.Annotations)
+	labels := t.labels(active)
+	if tracker, ok := labels[key]; ok {
+		tracker.Decr(vals)
+		// The Parent key is forgotten once none of its Variants is counted.
+		if tracker.Total() == 0 {
+			delete(labels, key)
+		}
+	}
+	t.variants(active).Decr(vals)
 	t.refresh(key)
 }
 
