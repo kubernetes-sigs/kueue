@@ -1069,6 +1069,9 @@ const (
 	// withinClusterQueue allows, when fair sharing picks the targets that make
 	// room but the final verification of FairSharingVerifyFinalTargets rejects
 	// them. The fallback runs the same search over those workloads only.
+	// When those workloads free enough nominal quota and
+	// FairSharingPreemptWithinNominal is enabled, it also offers them first and
+	// then reclaims the lent quota without borrowing.
 	FairSharingPreemptWithinClusterQueueFallback featuregate.Feature = "FairSharingPreemptWithinClusterQueueFallback"
 
 	// owner: @tenzen-y

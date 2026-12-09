@@ -313,9 +313,9 @@ By default, Kueue also:
   which is enabled by default since v0.21.
 - Checks the final targets from other ClusterQueues against the preemption strategies again, with the
   preemptor admitted, unless AlmostLCA(preemptor, target) is still within its quota. If a target no
-  longer satisfies any strategy, Kueue drops the plan and does not preempt Workloads from other
-  ClusterQueues in this scheduling cycle. It can still preempt within the preempting ClusterQueue, as
-  described in [Preempting within the preemptor's ClusterQueue](#preempting-within-the-preemptors-clusterqueue).
+  longer satisfies any strategy, Kueue drops the plan. It can still preempt within the preempting
+  ClusterQueue and reclaim the quota that the ClusterQueue lent, as described in
+  [Preempting within the preemptor's ClusterQueue](#preempting-within-the-preemptors-clusterqueue).
   You can disable this check by editing the `FairSharingVerifyFinalTargets` feature gate, which is
   enabled by default since v0.21. The `FairSharingPreemptWithinClusterQueueFallback` feature gate
   depends on it, so disable both gates together, or Kueue fails to start.
@@ -373,3 +373,9 @@ preempting Workload's own ClusterQueue that `withinClusterQueue` allows it to pr
 preemption within a ClusterQueue, Kueue does not check these targets against the fair sharing
 strategies. The feature gate depends on `FairSharingVerifyFinalTargets`, the check that rejects the
 plan in the first place. If you disable that gate, disable this one too, or Kueue fails to start.
+
+If the Workloads that `withinClusterQueue` allows to preempt free enough quota for the preempting
+Workload to fit within the nominal quota of its ClusterQueue, Kueue tries one more strategy. It offers
+those Workloads first, then searches the other ClusterQueues without letting the preempting
+ClusterQueue borrow, so that it reclaims the quota it lent. This step also needs the
+`FairSharingPreemptWithinNominal` feature gate, which is enabled by default.
