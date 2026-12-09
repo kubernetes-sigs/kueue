@@ -3184,7 +3184,11 @@ func (s *TASFlavorSnapshot) fillLeaderFeasibleLeaves(
 
 // findLeaderLeaves returns the leaves that suit the leader and the leader's affinity
 // score on each, leaving the workers' scores in domain state as they were.
-func (s *TASFlavorSnapshot) findLeaderLeaves(ctx context.Context, requirements *topologyAssignmentPodRequirements, nodesEvaluator simulator.NodeFeasibilityEvaluator) ([]simulator.MatchedCandidate, []int64, error) {
+func (s *TASFlavorSnapshot) findLeaderLeaves(
+	ctx context.Context,
+	requirements *topologyAssignmentPodRequirements,
+	nodesEvaluator simulator.NodeFeasibilityEvaluator,
+) ([]simulator.MatchedCandidate, []int64, error) {
 	key, cacheable := requirements.leaderMatchKey()
 	if cacheable {
 		if entry, found := s.matchingLeavesCache[key]; found {
