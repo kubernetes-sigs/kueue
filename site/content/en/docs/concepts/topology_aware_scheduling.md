@@ -114,6 +114,8 @@ All members must use the same nonempty group name and group topology level.
 The group level must exist at or above each member's `required` level;
 member levels may differ. Members use a common flavor but keep their own
 resource requests, node constraints, and zero-based Pod indices.
+Groups assigned different TAS flavors are rejected, even when their resources
+are disjoint or the flavors share a Topology.
 An integration must create and associate Pods with the prebuilt Workload.
 Without the new field, leader/worker grouping is unchanged.
 
