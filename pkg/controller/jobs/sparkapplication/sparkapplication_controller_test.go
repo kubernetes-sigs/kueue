@@ -974,24 +974,17 @@ func TestReconciler(t *testing.T) {
 	baseWaitForPodsReadyConf := &configapi.WaitForPodsReady{}
 
 	// SparkApp variants used by the PodsReady cases.
-	// No ExecutorState entries: the Spark Operator flips AppState to Running
-	// as soon as the driver starts, before executors report ready.
+	// The Spark Operator flips AppState to Running as soon as the driver
+	// starts, before any executor Pod is ready.
 	sparkAppDriverRunningOnly := testSparkApp.Clone().UID(testSparkAppUID).
 		ExecutorInstances(2).AppState(sparkappv1beta2.ApplicationStateRunning).Obj()
 	sparkAppAllExecutorsReady := testSparkApp.Clone().UID(testSparkAppUID).
 		ExecutorInstances(2).AppState(sparkappv1beta2.ApplicationStateRunning).
-		ExecutorState("test-sparkapp-exec-1", sparkappv1beta2.ExecutorStateRunning).
-		ExecutorState("test-sparkapp-exec-2", sparkappv1beta2.ExecutorStateRunning).
 		SubmissionID("sub-1").Obj()
 	// Dynamic allocation variant: Instances=10, MinExecutors=5, 5 executors Running.
 	// PodsReady should use MinExecutors (5) as the expected count, not Instances (10).
 	sparkAppDynamicAllocation := testSparkApp.Clone().UID(testSparkAppUID).
 		ExecutorInstances(10).AppState(sparkappv1beta2.ApplicationStateRunning).
-		ExecutorState("test-sparkapp-exec-1", sparkappv1beta2.ExecutorStateRunning).
-		ExecutorState("test-sparkapp-exec-2", sparkappv1beta2.ExecutorStateRunning).
-		ExecutorState("test-sparkapp-exec-3", sparkappv1beta2.ExecutorStateRunning).
-		ExecutorState("test-sparkapp-exec-4", sparkappv1beta2.ExecutorStateRunning).
-		ExecutorState("test-sparkapp-exec-5", sparkappv1beta2.ExecutorStateRunning).
 		SubmissionID("sub-1").
 		DynamicAllocation(&sparkappv1beta2.DynamicAllocation{
 			Enabled:      true,
