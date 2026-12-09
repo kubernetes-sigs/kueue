@@ -44,7 +44,6 @@ type cacheCandidateIterator struct {
 	segments     [numSegments][]*bucket
 	segmentIndex int
 	segmentHeap  *utilheap.Heap[bucket, int]
-	segmentReady bool
 	cmp          schdcache.CandidateOrderComparator
 	// pending is the last returned bucket, whose next eligible head must be
 	// found after the caller has updated the snapshot. Callers remove yielded
@@ -214,8 +213,11 @@ func (c *cacheCandidateIterator) Next(borrow bool) (*workload.Info, string) {
 		c.pending = nil
 	}
 	for c.segmentIndex < numSegments {
-		if !c.segmentReady {
-			c.segmentReady = true
+		if len(c.segments[c.segmentIndex]) == 0 {
+			c.segmentIndex++
+			continue
+		}
+		if c.segmentHeap == nil {
 			c.initSegmentHeap(borrow)
 		}
 		for c.segmentHeap.Len() > 0 {
@@ -243,15 +245,13 @@ func (c *cacheCandidateIterator) Next(borrow bool) (*workload.Info, string) {
 			return wl, variant.PreemptionReason()
 		}
 		c.segmentIndex++
-		c.segmentReady = false
+		c.segmentHeap = nil
 	}
 	return nil, ""
 }
 
 func (c *cacheCandidateIterator) initSegmentHeap(borrow bool) {
-	if c.segmentHeap == nil {
-		c.segmentHeap = utilheap.New(bucketHeapOrder, c.lessBuckets)
-	}
+	c.segmentHeap = utilheap.New(bucketHeapOrder, c.lessBuckets)
 	for i, b := range c.segments[c.segmentIndex] {
 		b.heapOrder = i
 		if _, ok := c.advanceToEligible(b, borrow); ok {
@@ -306,12 +306,8 @@ func (c *cacheCandidateIterator) cqIsPruned(b *bucket) bool {
 
 func (c *cacheCandidateIterator) Reset() {
 	c.segmentIndex = 0
-	c.segmentReady = false
+	c.segmentHeap = nil
 	c.pending = nil
-	// Reset can be called before a segment is drained.
-	for c.segmentHeap != nil && c.segmentHeap.Len() > 0 {
-		c.segmentHeap.Pop()
-	}
 	for _, seg := range c.segments {
 		for _, b := range seg {
 			b.reset()
