@@ -4170,12 +4170,12 @@ func TestScheduleForTAS(t *testing.T) {
 		// case passes without the CapacityBuffer delay. It guards that a delayed
 		// CapacityBuffer workload gets its topology once the check is Ready.
 		"workload in CQ with CapacityBuffer; second pass": {
-			nodes:                      defaultSingleNode,
-			featureGates:               map[featuregate.Feature]bool{features.CapacityBufferACC: true},
-			admissionChecks:            []kueue.AdmissionCheck{defaultCapacityBufferCheck},
-			topologies:                 []kueue.Topology{defaultSingleLevelTopology},
-			resourceFlavors:            []kueue.ResourceFlavor{defaultTASFlavor},
-			clusterQueues:              []kueue.ClusterQueue{clusterQueueWithCapacityBuffer},
+			nodes:           defaultSingleNode,
+			featureGates:    map[featuregate.Feature]bool{features.CapacityBufferACC: true},
+			admissionChecks: []kueue.AdmissionCheck{defaultCapacityBufferCheck},
+			topologies:      []kueue.Topology{defaultSingleLevelTopology},
+			resourceFlavors: []kueue.ResourceFlavor{defaultTASFlavor},
+			clusterQueues:   []kueue.ClusterQueue{clusterQueueWithCapacityBuffer},
 			workloads: []kueue.Workload{
 				*utiltestingapi.MakeWorkload("foo", "default").
 					Queue("tas-main").
