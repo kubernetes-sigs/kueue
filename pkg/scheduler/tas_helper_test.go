@@ -389,7 +389,9 @@ func runScheduleForTASCases(t *testing.T, queues []kueue.LocalQueue, now time.Ti
 					}
 					priorities := map[string]struct{}{"": {}}
 					for _, wl := range tc.workloads {
-						priorities[wl.Spec.PriorityClassName] = struct{}{}
+						if wl.Spec.PriorityClassRef != nil {
+							priorities[wl.Spec.PriorityClassRef.Name] = struct{}{}
+						}
 					}
 					gotClusterQueueACWaitTime := make(map[string]histogramObservations)
 					for _, cq := range tc.clusterQueues {
