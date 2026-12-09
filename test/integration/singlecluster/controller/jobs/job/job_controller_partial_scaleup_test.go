@@ -17,6 +17,8 @@ limitations under the License.
 package job
 
 import (
+	"slices"
+
 	"github.com/onsi/ginkgo/v2"
 	"github.com/onsi/gomega"
 	batchv1 "k8s.io/api/batch/v1"
@@ -31,6 +33,7 @@ import (
 	utiltesting "sigs.k8s.io/kueue/pkg/util/testing"
 	utiltestingapi "sigs.k8s.io/kueue/pkg/util/testing/v1beta2"
 	testingjob "sigs.k8s.io/kueue/pkg/util/testingjobs/job"
+	"sigs.k8s.io/kueue/pkg/workload"
 	"sigs.k8s.io/kueue/pkg/workloadslicing"
 	"sigs.k8s.io/kueue/test/util/behavioral"
 	"sigs.k8s.io/kueue/test/util/behavioral/integration"
@@ -290,9 +293,10 @@ var _ = ginkgo.Describe("Job with partial replica scale-up for elastic jobs", gi
 		behavioral.ExpectPodsReadyCondition(ctx, k8sClient, wlKey)
 	})
 
-	ginkgo.It("Should start the job on the scale-up probe readmitted after its slice was preempted", func() {
-		ginkgo.By("creating a Job at 5 replicas and scaling it to 10, of which 7 are admitted")
-		testJob := testingjob.MakeJob("preempted", ns.Name).
+	// scaleUpToPartialSlice creates a Job at 5 replicas and scales it to 10.
+	// It returns the slice admitted with 7 of the 10 replicas and its pending scale-up probe.
+	scaleUpToPartialSlice := func(name string) (*batchv1.Job, *kueue.Workload, *kueue.Workload) {
+		testJob := testingjob.MakeJob(name, ns.Name).
 			SetAnnotation(workloadslicing.EnabledAnnotationKey, workloadslicing.EnabledAnnotationValue).
 			SetAnnotation(constants.ElasticJobScaleUpStrategyAnnotationKey, constants.ElasticJobScaleUpStrategyPartial).
 			Indexed(true).
@@ -311,6 +315,121 @@ var _ = ginkgo.Describe("Job with partial replica scale-up for elastic jobs", gi
 		behavioral.ExpectPodSetAdmittedCount(ctx, k8sClient, partialSlice, kueue.DefaultPodSetName, 7)
 		probe := behavioral.ExpectNewWorkloadSlice(ctx, k8sClient, partialSlice)
 		behavioral.ExpectWorkloadsToBePending(ctx, k8sClient, probe)
+		return testJob, partialSlice, probe
+	}
+
+	// expectDeactivationCancelsProbe deactivates the admitted slice of testJob, whose scale-up probe is pending.
+	// The probe is deleted and not created again, the job stops, and no workload of the job holds quota.
+	// The slice is not finished, so it can be reactivated.
+	expectDeactivationCancelsProbe := func(testJob *batchv1.Job, slice, probe *kueue.Workload) {
+		ginkgo.GinkgoHelper()
+		ginkgo.By("deactivating the admitted slice")
+		behavioral.DeactivateWorkload(ctx, k8sClient, client.ObjectKeyFromObject(slice))
+		gomega.Eventually(func(g gomega.Gomega) {
+			wl := &kueue.Workload{}
+			g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(slice), wl)).Should(gomega.Succeed())
+			g.Expect(wl.Status.Conditions).Should(utiltesting.HaveConditionStatusTrueAndReason(
+				kueue.WorkloadEvicted, kueue.WorkloadDeactivated))
+			g.Expect(wl.Status.Admission).Should(gomega.BeNil())
+		}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
+		behavioral.ExpectObjectToBeDeleted(ctx, k8sClient, probe, false)
+
+		ginkgo.By("the job stays suspended, no probe is created again, and no slice of the job holds quota")
+		gomega.Consistently(func(g gomega.Gomega) {
+			g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(testJob), testJob)).Should(gomega.Succeed())
+			g.Expect(testJob.Spec.Suspend).Should(gomega.Equal(new(true)))
+			wls := &kueue.WorkloadList{}
+			g.Expect(k8sClient.List(ctx, wls, client.InNamespace(ns.Name))).Should(gomega.Succeed())
+			nonFinished := behavioral.FindNonFinishedWorkloads(wls.Items)
+			g.Expect(nonFinished).Should(gomega.HaveLen(1))
+			g.Expect(nonFinished[0].Name).Should(gomega.Equal(slice.Name))
+			g.Expect(nonFinished[0].Status.Conditions).ShouldNot(utiltesting.HaveConditionStatusTrue(kueue.WorkloadQuotaReserved))
+		}, 5*behavioral.LongConsistentDuration, behavioral.Interval).Should(gomega.Succeed())
+
+		ginkgo.By("the deactivated slice is not finished, so it can be reactivated")
+		gomega.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(slice), slice)).Should(gomega.Succeed())
+		gomega.Expect(slice.Status.Conditions).ShouldNot(utiltesting.HaveConditionStatusTrue(kueue.WorkloadFinished))
+	}
+
+	reactivate := func(slice *kueue.Workload) {
+		ginkgo.GinkgoHelper()
+		gomega.Eventually(func(g gomega.Gomega) {
+			g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(slice), slice)).Should(gomega.Succeed())
+			slice.Spec.Active = new(true)
+			g.Expect(k8sClient.Update(ctx, slice)).Should(gomega.Succeed())
+		}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
+	}
+
+	ginkgo.It("Should not admit the pending scale-up probe of a deactivated slice", func() {
+		testJob, partialSlice, probe := scaleUpToPartialSlice("deactivated")
+		expectDeactivationCancelsProbe(testJob, partialSlice, probe)
+
+		ginkgo.By("reactivating the slice starts the job again")
+		reactivate(partialSlice)
+		behavioral.ExpectPodSetAdmittedCount(ctx, k8sClient, partialSlice, kueue.DefaultPodSetName, 7)
+		behavioral.ExpectJobUnsuspended(ctx, k8sClient, client.ObjectKeyFromObject(testJob))
+	})
+
+	ginkgo.It("Should not admit the pending atomic scale-up probe of a deactivated slice", func() {
+		testJob := testingjob.MakeJob("deactivated-atomic", ns.Name).
+			SetAnnotation(workloadslicing.EnabledAnnotationKey, workloadslicing.EnabledAnnotationValue).
+			SetAnnotation(constants.ElasticJobScaleUpStrategyAnnotationKey, constants.ElasticJobScaleUpStrategyAtomic).
+			Indexed(true).
+			Queue(kueue.LocalQueueName(localQueue.Name)).
+			Request(corev1.ResourceCPU, "1").
+			Parallelism(5).
+			Completions(5).
+			Obj()
+		behavioral.MustCreate(ctx, k8sClient, testJob)
+		slice := &behavioral.ExpectWorkloadsInNamespace(ctx, k8sClient, ns.Name, 1)[0]
+		behavioral.ExpectPodSetAdmittedCount(ctx, k8sClient, slice, kueue.DefaultPodSetName, 5)
+		behavioral.ExpectJobUnsuspended(ctx, k8sClient, client.ObjectKeyFromObject(testJob))
+
+		ginkgo.By("scaling the job to 10 replicas, which do not fit in the 7 CPUs and are not admitted partially")
+		scaleJob(testJob, 10)
+		probe := behavioral.ExpectNewWorkloadSlice(ctx, k8sClient, slice)
+		behavioral.ExpectWorkloadsToBePending(ctx, k8sClient, probe)
+
+		expectDeactivationCancelsProbe(testJob, slice, probe)
+
+		// The evicted slice holds no quota, so the job reconciler resizes it in place, as it does for any pending elastic job.
+		// No new slice is created for this resize.
+		ginkgo.By("the deactivated slice is resized in place to the job's 10 replicas")
+		gomega.Eventually(func(g gomega.Gomega) {
+			wl := &kueue.Workload{}
+			g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(slice), wl)).Should(gomega.Succeed())
+			g.Expect(workload.IsActive(wl)).Should(gomega.BeFalse())
+			g.Expect(wl.Status.Admission).Should(gomega.BeNil())
+			i := slices.IndexFunc(wl.Spec.PodSets, func(ps kueue.PodSet) bool { return ps.Name == kueue.DefaultPodSetName })
+			g.Expect(i).ShouldNot(gomega.Equal(-1))
+			g.Expect(wl.Spec.PodSets[i].Count).Should(gomega.Equal(int32(10)))
+		}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
+
+		ginkgo.By("raising the quota to 10 CPUs and reactivating the slice starts the job again with 10 replicas")
+		behavioral.UpdateClusterQueueResourceNominalQuota(ctx, k8sClient, clusterQueue, corev1.ResourceCPU, "10")
+		reactivate(slice)
+		gomega.Eventually(func(g gomega.Gomega) {
+			g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(testJob), testJob)).Should(gomega.Succeed())
+			g.Expect(testJob.Spec.Suspend).Should(gomega.Equal(new(false)))
+			wls := &kueue.WorkloadList{}
+			g.Expect(k8sClient.List(ctx, wls, client.InNamespace(ns.Name))).Should(gomega.Succeed())
+			nonFinished := behavioral.FindNonFinishedWorkloads(wls.Items)
+			g.Expect(nonFinished).Should(gomega.HaveLen(1))
+			wl := &nonFinished[0]
+			g.Expect(workload.IsActive(wl)).Should(gomega.BeTrue())
+			i := slices.IndexFunc(wl.Spec.PodSets, func(ps kueue.PodSet) bool { return ps.Name == kueue.DefaultPodSetName })
+			g.Expect(i).ShouldNot(gomega.Equal(-1))
+			g.Expect(wl.Spec.PodSets[i].Count).Should(gomega.Equal(int32(10)))
+			g.Expect(wl.Status.Admission).ShouldNot(gomega.BeNil())
+			assignments := wl.Status.Admission.PodSetAssignments
+			j := slices.IndexFunc(assignments, func(psa kueue.PodSetAssignment) bool { return psa.Name == kueue.DefaultPodSetName })
+			g.Expect(j).ShouldNot(gomega.Equal(-1))
+			g.Expect(assignments[j].Count).Should(gomega.Equal(new(int32(10))))
+		}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
+	})
+
+	ginkgo.It("Should start the job on the scale-up probe readmitted after its slice was preempted", func() {
+		testJob, partialSlice, probe := scaleUpToPartialSlice("preempted")
 
 		ginkgo.By("a higher-priority workload preempts the partially admitted slice")
 		preemptor := utiltestingapi.MakeWorkload("preemptor", ns.Name).
