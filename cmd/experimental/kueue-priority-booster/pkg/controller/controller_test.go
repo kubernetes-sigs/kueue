@@ -435,7 +435,7 @@ func TestReconcile_ConflictThenSuccess(t *testing.T) {
 							return err
 						}
 						current.Labels["tier"] = "interactive"
-						current.Spec.PriorityBoost = ptr.To(manualBoost)
+						current.Spec.PriorityBoost = new(manualBoost)
 						if err := c.Update(ctx, &current); err != nil {
 							return err
 						}
