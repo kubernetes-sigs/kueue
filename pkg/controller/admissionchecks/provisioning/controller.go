@@ -224,9 +224,9 @@ func (c *Controller) activeOrLastPRForChecks(
 	activeOrLastPRForChecks := make(map[kueue.AdmissionCheckReference]*autoscaling.ProvisioningRequest)
 	log := ctrl.LoggerFrom(ctx)
 	for checkName, prc := range checkConfig {
-		// The Ready check of an admitted workload keeps its latest request even
-		// when the config is missing or no longer matches it.
-		keepLatest := isReadyCheckOfAdmittedWorkload(wl, checkName)
+		// The Ready or Rejected check of an admitted workload keeps its latest
+		// request even when the config is missing or no longer matches it.
+		keepLatest := isSettledCheckOfAdmittedWorkload(wl, checkName)
 		if prc == nil && !keepLatest {
 			continue
 		}
@@ -255,12 +255,13 @@ func (c *Controller) activeOrLastPRForChecks(
 	return activeOrLastPRForChecks, nil
 }
 
-// isReadyCheckOfAdmittedWorkload reports whether checkName is Ready on an
-// admitted wl. Such a workload runs on the capacity the check provisioned, so
-// the check stays Ready and keeps its request when its config is missing or changed.
-func isReadyCheckOfAdmittedWorkload(wl *kueue.Workload, checkName kueue.AdmissionCheckReference) bool {
+// isSettledCheckOfAdmittedWorkload reports whether checkName is Ready or Rejected
+// on an admitted wl. Such a workload runs on the capacity the check provisioned, so
+// the check keeps its state and its request when its config is missing or changed,
+// and a Rejected check stays Rejected until the workload is evicted.
+func isSettledCheckOfAdmittedWorkload(wl *kueue.Workload, checkName kueue.AdmissionCheckReference) bool {
 	ac := admissioncheck.FindAdmissionCheck(wl.Status.AdmissionChecks, checkName)
-	return ac != nil && ac.State == kueue.CheckStateReady && workload.IsAdmitted(wl)
+	return ac != nil && (ac.State == kueue.CheckStateReady || ac.State == kueue.CheckStateRejected) && workload.IsAdmitted(wl)
 }
 
 // deleteUnusedProvisioningRequests deletes every owned request whose name is not in keep.
@@ -832,9 +833,13 @@ func (c *Controller) syncCheckState(
 	ctx context.Context, wl *kueue.Workload,
 	checkState *kueue.AdmissionCheckState, prc *kueue.ProvisioningRequestConfig, pr *autoscaling.ProvisioningRequest,
 ) (bool, error) {
+	// The request kept for the check of an admitted workload still reports
+	// revoked capacity when its config is missing or no longer needs a request.
+	keptForAdmitted := isSettledCheckOfAdmittedWorkload(wl, checkState.Name)
+	revokedForAdmitted := keptForAdmitted && pr != nil && isCapacityRevoked(pr)
 	if prc == nil {
-		if isReadyCheckOfAdmittedWorkload(wl, checkState.Name) {
-			return false, nil
+		if keptForAdmitted {
+			return revokedForAdmitted && rejectRevokedCheck(wl, checkState, pr), nil
 		}
 		// the check is not active
 		updated := updateCheckState(checkState, kueue.CheckStatePending)
@@ -846,6 +851,9 @@ func (c *Controller) syncCheckState(
 		return false, err
 	}
 	if !reqNeeded {
+		if revokedForAdmitted {
+			return rejectRevokedCheck(wl, checkState, pr), nil
+		}
 		if !updateCheckState(checkState, kueue.CheckStateReady) {
 			return false, nil
 		}
@@ -889,14 +897,7 @@ func (c *Controller) syncCheckStateFromPR(
 	case isFailed(pr):
 		return c.retryOrReject(log, wl, checkState, prc, pr, autoscaling.Failed, "Retrying after failure"), nil
 	case isCapacityRevoked(pr):
-		if !workload.IsActive(wl) || workload.IsFinished(wl) {
-			return false, nil
-		}
-		// We mark the admission check as rejected to trigger workload deactivation.
-		// This is needed to prevent replacement pods being stuck in the pending phase indefinitely
-		// as the nodes are already deleted by Cluster Autoscaler.
-		updated := updateCheckState(checkState, kueue.CheckStateRejected)
-		return updateCheckMessage(checkState, conditionMessage(pr, autoscaling.CapacityRevoked)) || updated, nil
+		return rejectRevokedCheck(wl, checkState, pr), nil
 	case isBookingExpired(pr):
 		if workload.IsAdmitted(wl) {
 			return false, nil
@@ -930,6 +931,19 @@ func (c *Controller) syncCheckStateFromPR(
 		updated := updateCheckMessage(checkState, "")
 		return updateCheckState(checkState, kueue.CheckStatePending) || updated, nil
 	}
+}
+
+// rejectRevokedCheck rejects checkState of an active, unfinished wl whose request
+// reports revoked capacity, reporting whether it changed.
+func rejectRevokedCheck(wl *kueue.Workload, checkState *kueue.AdmissionCheckState, pr *autoscaling.ProvisioningRequest) bool {
+	if !workload.IsActive(wl) || workload.IsFinished(wl) {
+		return false
+	}
+	// We mark the admission check as rejected to trigger workload deactivation.
+	// This is needed to prevent replacement pods being stuck in the pending phase indefinitely
+	// as the nodes are already deleted by Cluster Autoscaler.
+	updated := updateCheckState(checkState, kueue.CheckStateRejected)
+	return updateCheckMessage(checkState, conditionMessage(pr, autoscaling.CapacityRevoked)) || updated
 }
 
 // retryOrReject handles a ProvisioningRequest that ended with condType: the check is retried
