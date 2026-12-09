@@ -6549,4 +6549,9 @@ func TestIsRemoteSpecOutOfSyncIgnoresWaitForPodsReady(t *testing.T) {
 	if isRemoteSpecOutOfSync(local.Spec, remote.Spec) {
 		t.Fatalf("expected WaitForPodsReady difference not to mark remote spec out of sync")
 	}
+
+	local.Spec.Priority = new(int32(10))
+	if !isRemoteSpecOutOfSync(local.Spec, remote.Spec) {
+		t.Fatalf("expected Priority difference to mark remote spec out of sync")
+	}
 }
