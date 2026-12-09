@@ -17,7 +17,6 @@ limitations under the License.
 package scheduler
 
 import (
-	"iter"
 	"maps"
 	"sync"
 
@@ -29,7 +28,6 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	kueue "sigs.k8s.io/kueue/apis/kueue/v1beta2"
-	"sigs.k8s.io/kueue/pkg/cache/scheduler/podtracker"
 	"sigs.k8s.io/kueue/pkg/features"
 	"sigs.k8s.io/kueue/pkg/resources"
 	utilpod "sigs.k8s.io/kueue/pkg/util/pod"
@@ -42,10 +40,13 @@ import (
 type nonTasUsageCache struct {
 	podUsage    map[types.NamespacedName]podUsageValue
 	nodeUsage   map[string]resources.Requests // pre-aggregated per-node totals
-	tasPodUsage map[types.NamespacedName]tasPodUsageValue
-	// Hold lock before accessing tasPods so observations and derived usage agree.
-	tasPods                podtracker.Tracker
-	tasPodsBySliceWorkload map[workload.Reference]map[types.NamespacedName]tasPodUsageValue
+	tasPodUsage map[types.NamespacedName]*tasPodUsageValue
+	// tasPodsByWorkload indexes the bound TAS Pods by the Workload reference from
+	// their Workload annotation. The empty reference ("") holds the Pods where
+	// this annotation is missing or empty. These Pods can belong to different
+	// Workloads, so no reservation is looked up under the empty reference.
+	tasPodsByWorkload      map[workload.Reference]map[types.NamespacedName]*tasPodUsageValue
+	tasPodsBySliceWorkload map[workload.Reference]map[types.NamespacedName]*tasPodUsageValue
 	tasNodeUsage           map[workload.Reference]map[string]resources.Requests
 	releasingTASWorkloads  map[releasedTASWorkloadKey]releasedTASWorkload
 	deletedWorkloadsByPod  map[client.ObjectKey]map[releasedTASWorkloadKey]types.UID
@@ -128,8 +129,8 @@ func (n *nonTasUsageCache) deleteWorkload(ref workload.Reference, uid types.UID)
 	// than attributing a future same-name Workload's Pods to this intent.
 	entry.pods = make(map[client.ObjectKey]types.UID)
 	for _, alias := range append([]workload.Reference{ref}, entry.aliases...) {
-		for _, pods := range []iter.Seq[tasPodUsageValue]{n.tasPodsForWorkload(alias), maps.Values(n.tasPodsBySliceWorkload[alias])} {
-			for pod := range pods {
+		for _, pods := range []map[types.NamespacedName]*tasPodUsageValue{n.tasPodsByWorkload[alias], n.tasPodsBySliceWorkload[alias]} {
+			for _, pod := range pods {
 				if entry.owners.covers(pod) {
 					entry.pods[pod.podKey] = pod.podUID
 				}
@@ -191,7 +192,6 @@ func (n *nonTasUsageCache) updateTASPodUsage(pod *corev1.Pod, log logr.Logger) s
 	old, hadOld := n.tasPodUsage[key]
 	oldNode := n.removeTASPodUsage(key, log)
 	value := newTASPodUsageValue(pod)
-	n.tasPods.Track(pod)
 	n.addTASPodIndexes(value)
 	identityChanged := hadOld && !old.sameReservationIdentity(value)
 	if identityChanged {
@@ -206,8 +206,8 @@ func (n *nonTasUsageCache) updateTASPodUsage(pod *corev1.Pod, log logr.Logger) s
 	return ""
 }
 
-func newTASPodUsageValue(pod *corev1.Pod) tasPodUsageValue {
-	value := tasPodUsageValue{
+func newTASPodUsageValue(pod *corev1.Pod) *tasPodUsageValue {
+	value := &tasPodUsageValue{
 		podKey: client.ObjectKeyFromObject(pod), node: pod.Spec.NodeName,
 		usage: resources.NewRequestsFromPodSpec(&pod.Spec), podUID: pod.UID,
 		deleting: pod.DeletionTimestamp != nil,
@@ -234,13 +234,13 @@ func newTASPodUsageValue(pod *corev1.Pod) tasPodUsageValue {
 	return value
 }
 
-func (p tasPodUsageValue) sameReservationIdentity(other tasPodUsageValue) bool {
+func (p *tasPodUsageValue) sameReservationIdentity(other *tasPodUsageValue) bool {
 	return p.podUID == other.podUID && p.workload == other.workload && p.sliceWorkload == other.sliceWorkload &&
 		p.ownerUID == other.ownerUID && p.ownerKind == other.ownerKind && p.ownerAPIVersion == other.ownerAPIVersion
 }
 
 // addTASNodeUsage updates the pre-aggregated physical usage under the write lock.
-func (n *nonTasUsageCache) addTASNodeUsage(pod tasPodUsageValue) {
+func (n *nonTasUsageCache) addTASNodeUsage(pod *tasPodUsageValue) {
 	if n.tasNodeUsage == nil {
 		n.tasNodeUsage = make(map[workload.Reference]map[string]resources.Requests)
 	}
@@ -255,54 +255,42 @@ func (n *nonTasUsageCache) addTASNodeUsage(pod tasPodUsageValue) {
 	nodes[pod.node].Add(resources.OnePodRequest)
 }
 
-// These derived indexes retain accounting deltas and slice aliases that the
-// shared tracker's primary Workload-annotation index does not provide.
-// Must be called under the write lock.
-func (n *nonTasUsageCache) addTASPodIndexes(pod tasPodUsageValue) {
+// addTASPodIndexes stores pod in the direct Pod, Workload, and slice-alias
+// indexes so snapshots can iterate per-Workload Pods without copying or extra
+// lookups. Must be called under the write lock.
+func (n *nonTasUsageCache) addTASPodIndexes(pod *tasPodUsageValue) {
 	if n.tasPodUsage == nil {
-		n.tasPodUsage = make(map[types.NamespacedName]tasPodUsageValue)
+		n.tasPodUsage = make(map[types.NamespacedName]*tasPodUsageValue)
 	}
 	n.tasPodUsage[pod.podKey] = pod
+	if n.tasPodsByWorkload == nil {
+		n.tasPodsByWorkload = make(map[workload.Reference]map[types.NamespacedName]*tasPodUsageValue)
+	}
+	if n.tasPodsByWorkload[pod.workload] == nil {
+		n.tasPodsByWorkload[pod.workload] = make(map[types.NamespacedName]*tasPodUsageValue)
+	}
+	n.tasPodsByWorkload[pod.workload][pod.podKey] = pod
 	if pod.sliceWorkload == "" {
 		return
 	}
 	if n.tasPodsBySliceWorkload == nil {
-		n.tasPodsBySliceWorkload = make(map[workload.Reference]map[types.NamespacedName]tasPodUsageValue)
+		n.tasPodsBySliceWorkload = make(map[workload.Reference]map[types.NamespacedName]*tasPodUsageValue)
 	}
 	if n.tasPodsBySliceWorkload[pod.sliceWorkload] == nil {
-		n.tasPodsBySliceWorkload[pod.sliceWorkload] = make(map[types.NamespacedName]tasPodUsageValue)
+		n.tasPodsBySliceWorkload[pod.sliceWorkload] = make(map[types.NamespacedName]*tasPodUsageValue)
 	}
 	n.tasPodsBySliceWorkload[pod.sliceWorkload][pod.podKey] = pod
 }
 
-func (n *nonTasUsageCache) removeTASPodIndexes(pod tasPodUsageValue) {
+func (n *nonTasUsageCache) removeTASPodIndexes(pod *tasPodUsageValue) {
 	delete(n.tasPodUsage, pod.podKey)
-	n.tasPods.Untrack(pod.podKey)
+	delete(n.tasPodsByWorkload[pod.workload], pod.podKey)
+	if len(n.tasPodsByWorkload[pod.workload]) == 0 {
+		delete(n.tasPodsByWorkload, pod.workload)
+	}
 	delete(n.tasPodsBySliceWorkload[pod.sliceWorkload], pod.podKey)
 	if len(n.tasPodsBySliceWorkload[pod.sliceWorkload]) == 0 {
 		delete(n.tasPodsBySliceWorkload, pod.sliceWorkload)
-	}
-}
-
-// tasPodsForWorkload uses the shared primary index, then returns derived usage.
-// The empty reference is deliberately outside that index: unannotated Pods,
-// including slice-only Pods, still occupy physical capacity.
-// Must be called and iterated under lock.
-func (n *nonTasUsageCache) tasPodsForWorkload(ref workload.Reference) iter.Seq[tasPodUsageValue] {
-	return func(yield func(tasPodUsageValue) bool) {
-		if ref == "" {
-			for _, pod := range n.tasPodUsage {
-				if pod.workload == "" && !yield(pod) {
-					return
-				}
-			}
-			return
-		}
-		for _, pod := range n.tasPods.PodsForWorkload(ref) {
-			if !yield(n.tasPodUsage[client.ObjectKeyFromObject(pod)]) {
-				return
-			}
-		}
 	}
 }
 
@@ -384,23 +372,25 @@ func (n *nonTasUsageCache) unreservedTASUsageAndPods(reservations tasReservation
 		}
 		releasing.list(tasReservation{ref: key.ref, aliases: entry.aliases, owners: entry.owners})
 	}
-	addPod := func(pod tasPodUsageValue) {
+	addPod := func(pod *tasPodUsageValue) {
 		usage := resources.NewRequests()
 		usage.Add(pod.usage)
 		usage.Add(resources.OnePodRequest)
 		addResidualTASUsage(result, pod.node, usage)
-		uid, known := releasingPods[pod.podKey]
-		pod.releasing = (known && uid == pod.podUID) || releasing.covers(pod)
-		residualPods = append(residualPods, pod)
+		podVal := *pod
+		uid, known := releasingPods[podVal.podKey]
+		podVal.releasing = (known && uid == podVal.podUID) || releasing.covers(pod)
+		residualPods = append(residualPods, podVal)
 	}
 	for ref, nodeUsages := range n.tasNodeUsage {
 		// Count physical usage if the active reservation belongs to another owner
 		// or if its hostname assignment no longer includes the Pod's node.
 		// A Pod may have an old Workload annotation but a slice-chain name
 		// pointing at the admitted replacement.
+		pods := n.tasPodsByWorkload[ref]
 		hasReservation := ref != "" && len(reservations[ref]) != 0
 		if !hasReservation {
-			for pod := range n.tasPodsForWorkload(ref) {
+			for _, pod := range pods {
 				if len(reservations[pod.sliceWorkload]) != 0 {
 					hasReservation = true
 					break
@@ -408,7 +398,7 @@ func (n *nonTasUsageCache) unreservedTASUsageAndPods(reservations tasReservation
 			}
 		}
 		if hasReservation {
-			for pod := range n.tasPodsForWorkload(ref) {
+			for _, pod := range pods {
 				if !reservations.covers(pod) {
 					addPod(pod)
 				}
@@ -418,10 +408,11 @@ func (n *nonTasUsageCache) unreservedTASUsageAndPods(reservations tasReservation
 		for node, usage := range nodeUsages {
 			addResidualTASUsage(result, node, usage)
 		}
-		for pod := range n.tasPodsForWorkload(ref) {
-			uid, known := releasingPods[pod.podKey]
-			pod.releasing = (known && uid == pod.podUID) || releasing.covers(pod)
-			residualPods = append(residualPods, pod)
+		for _, pod := range pods {
+			podVal := *pod
+			uid, known := releasingPods[podVal.podKey]
+			podVal.releasing = (known && uid == podVal.podUID) || releasing.covers(pod)
+			residualPods = append(residualPods, podVal)
 		}
 	}
 	return result, residualPods
@@ -472,7 +463,7 @@ func newTASReservationOwnerIndex(wl *kueue.Workload) tasReservationOwnerIndex {
 // comparable owner mismatch proves that an active reservation is unrelated.
 // Without a Pod owner or comparable controller owner, treat the Pod as covered
 // to avoid double-counting ambiguous ownership.
-func (index tasReservationOwnerIndex) covers(pod tasPodUsageValue) bool {
+func (index tasReservationOwnerIndex) covers(pod *tasPodUsageValue) bool {
 	if !index.valid {
 		return false
 	}
@@ -497,7 +488,7 @@ func (index tasReservationOwnerIndex) covers(pod tasPodUsageValue) bool {
 // owns returns true only for a comparable, exact owner match. An ambiguous
 // controller chain is safe for avoiding double-accounting against an active
 // reservation, but not for crediting physical capacity to a new admission.
-func (index tasReservationOwnerIndex) owns(pod tasPodUsageValue) bool {
+func (index tasReservationOwnerIndex) owns(pod *tasPodUsageValue) bool {
 	if !index.valid {
 		return false
 	}
