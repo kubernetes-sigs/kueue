@@ -1834,7 +1834,7 @@ func TestScheduleErrorHandling(t *testing.T) {
 		Annotation(kueue.PreferredAssignmentPlannerAnnotation, string(kueue.KubeSchedulerDeepIntegration)).
 		Preemption(kueue.ClusterQueuePreemption{WithinClusterQueue: kueue.PreemptionPolicyLowerPriority}).
 		ResourceGroup(*utiltestingapi.MakeFlavorQuotas("tas-default").Resource(corev1.ResourceCPU, "1").Obj())
-	plannerFailure := func(cq *kueue.ClusterQueue, wantMessage string) tasScheduleTestCase {
+	plannerFailure := func(cq *kueue.ClusterQueue, wantMessage string, featureGates map[featuregate.Feature]bool) tasScheduleTestCase {
 		high := wl1Base.Clone().Name("high")
 		low := wl1Base.Clone().Name("low-admitted").Priority(1).ReserveQuotaAt(&wl1Admission, now).AdmittedAt(true, now)
 		return tasScheduleTestCase{
@@ -1882,18 +1882,22 @@ func TestScheduleErrorHandling(t *testing.T) {
 				utiltesting.MakeEventRecord("default", "high", kueue.WorkloadQuotaReservedReasonAssignmentError, corev1.EventTypeWarning).
 					Message(wantMessage).Obj(),
 			},
-			featureGates: map[featuregate.Feature]bool{
+			featureGates: featureGates,
+		}
+	}
+	cases := map[string]tasScheduleTestCase{
+		// The quota is used by a lower-priority Workload, so the initial
+		// assignment is Preempt, and ScheduleWorkload fails with an error
+		// during nomination. No preemption is issued.
+		"error on initial getAssignments for a workload that requires preemption": plannerFailure(preemptionQueue.Obj(), plannerMessage, deepIntegrationGates),
+		"planner and candidate search failures are both reported": plannerFailure(
+			preemptionQueue.Clone().Annotation(kueuealpha.PreemptionConfigNameAnnotation, "missing").Obj(),
+			plannerMessage+"; an error occurred while searching for preemption candidates. If the problem persists, contact your cluster administrator.",
+			map[featuregate.Feature]bool{
 				features.SchedulerLibraryIntegration:     true,
 				features.SchedulerLibraryDeepIntegration: true,
 				features.ConfigurablePreemptions:         true,
 			},
-		}
-	}
-	cases := map[string]tasScheduleTestCase{
-		"error on initial getAssignments for a workload that requires preemption": plannerFailure(preemptionQueue.Obj(), plannerMessage),
-		"planner and candidate search failures are both reported": plannerFailure(
-			preemptionQueue.Clone().Annotation(kueuealpha.PreemptionConfigNameAnnotation, "missing").Obj(),
-			plannerMessage+"; an error occurred while searching for preemption candidates. If the problem persists, contact your cluster administrator.",
 		),
 		"virtualization error on initial getAssignments for a workload without a TAS flavor": {
 			nodes:           singleNode,

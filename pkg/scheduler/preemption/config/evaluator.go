@@ -50,9 +50,9 @@ var errLimitsSnapshotUnavailable = errors.New("PreemptionLimits snapshot is unav
 type preemptionConfigOperation string
 
 const (
-	readConfig         preemptionConfigOperation = "read"
-	loadLimitsSnapshot preemptionConfigOperation = "load limits snapshot for"
-	initializeLimiter  preemptionConfigOperation = "initialize limiter for"
+	readConfig           preemptionConfigOperation = "read configuration"
+	accessLimitsSnapshot preemptionConfigOperation = "access limits snapshot"
+	initializeLimiter    preemptionConfigOperation = "initialize limiter"
 )
 
 type preemptionConfigError struct {
@@ -62,7 +62,7 @@ type preemptionConfigError struct {
 }
 
 func (e *preemptionConfigError) Error() string {
-	return fmt.Sprintf("configurable preemption initialization failed: cannot %s PreemptionConfig %q: %v", e.operation, e.configName, e.err)
+	return fmt.Sprintf("configurable preemption initialization failed for PreemptionConfig %q: cannot %s: %v", e.configName, e.operation, e.err)
 }
 
 func (e *preemptionConfigError) Unwrap() error {
@@ -144,7 +144,7 @@ func NewEvaluatorForPreemptionConfig(
 	if features.Enabled(features.ConfigurablePreemptionLimits) {
 		// Fail closed so preemptions cannot exceed unreadable or invalid limits.
 		if limitsSnapshot == nil {
-			return nil, &preemptionConfigError{operation: loadLimitsSnapshot, configName: preemptionConfigName, err: errLimitsSnapshotUnavailable}
+			return nil, &preemptionConfigError{operation: accessLimitsSnapshot, configName: preemptionConfigName, err: errLimitsSnapshotUnavailable}
 		}
 		var err error
 		preemptionLimiter, err = limits.NewPreemptionLimiter(log, limitsSnapshot, preemptionConfig, preemptionExpectations)

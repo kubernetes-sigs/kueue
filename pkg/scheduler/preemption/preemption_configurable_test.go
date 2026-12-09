@@ -17,6 +17,8 @@ limitations under the License.
 package preemption
 
 import (
+	"context"
+	"errors"
 	"slices"
 	"testing"
 	"time"
@@ -29,6 +31,8 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/sets"
 	clocktesting "k8s.io/utils/clock/testing"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 
 	config "sigs.k8s.io/kueue/apis/config/v1beta2"
 	kueuealpha "sigs.k8s.io/kueue/apis/kueue/v1alpha1"
@@ -1287,5 +1291,38 @@ func TestTakeRetryAt(t *testing.T) {
 	}
 	if got := preemptor.TakeRetryAt(); got != nil {
 		t.Fatalf("second TakeRetryAt() = %v, want nil", got)
+	}
+}
+
+func TestTakeCandidateSearchError(t *testing.T) {
+	features.SetFeatureGateDuringTest(t, features.ConfigurablePreemptions, true)
+	ctx, log := utiltesting.ContextWithLog(t)
+	firstErr := errors.New("first config lookup failed")
+	secondErr := errors.New("second config lookup failed")
+	lookupErrors := map[string]error{"first": firstErr, "second": secondErr}
+	cl := utiltesting.NewClientBuilder().WithInterceptorFuncs(interceptor.Funcs{
+		Get: func(_ context.Context, _ client.WithWatch, key client.ObjectKey, _ client.Object, _ ...client.GetOption) error {
+			return lookupErrors[key.Name]
+		},
+	}).Build()
+	preemptor := New(cl, workload.Ordering{}, &utiltesting.EventRecorder{}, nil, false, clocktesting.NewFakeClock(time.Now()), nil, preemptexpectations.New(), nil, nil)
+	firstCQ := &schdcache.ClusterQueueSnapshot{Name: "first", PreemptionConfigName: new("first")}
+	secondCQ := &schdcache.ClusterQueueSnapshot{Name: "second", PreemptionConfigName: new("second")}
+	wl := workload.NewInfo(log, utiltestingapi.MakeWorkload("incoming", "default").Obj())
+
+	if diff := cmp.Diff(nil, preemptor.TakeCandidateSearchError(), cmpopts.EquateErrors()); diff != "" {
+		t.Fatalf("initial error (-want,+got):\n%s", diff)
+	}
+	preemptor.newConfigurableEvaluator(ctx, log, firstCQ, wl)
+	preemptor.newConfigurableEvaluator(ctx, log, secondCQ, wl)
+	if diff := cmp.Diff(firstErr, preemptor.TakeCandidateSearchError(), cmpopts.EquateErrors()); diff != "" {
+		t.Fatalf("first error should be retained (-want,+got):\n%s", diff)
+	}
+	if diff := cmp.Diff(nil, preemptor.TakeCandidateSearchError(), cmpopts.EquateErrors()); diff != "" {
+		t.Fatalf("error should be cleared after taking it (-want,+got):\n%s", diff)
+	}
+	preemptor.newConfigurableEvaluator(ctx, log, secondCQ, wl)
+	if diff := cmp.Diff(secondErr, preemptor.TakeCandidateSearchError(), cmpopts.EquateErrors()); diff != "" {
+		t.Fatalf("new error after draining (-want,+got):\n%s", diff)
 	}
 }

@@ -11260,6 +11260,34 @@ func TestLastSchedulingContext(t *testing.T) {
 	}
 }
 
+func TestRequeueAndUpdateEventFormatting(t *testing.T) {
+	features.SetFeatureGateDuringTest(t, features.WorkloadRequestUseMergePatch, true)
+	ctx, log := utiltesting.ContextWithLog(t)
+	wl := utiltestingapi.MakeWorkload("incoming", "default").Obj()
+	cl := utiltesting.NewClientBuilder().WithObjects(wl).WithStatusSubresource(wl).Build()
+	cqCache := schdcache.New(cl)
+	recorder := &utiltesting.EventRecorder{}
+	sched := New(qcache.NewManagerForUnitTests(cl, cqCache), cqCache, cl, recorder)
+	e := entry{
+		Info:                *workload.NewInfo(log, wl),
+		quotaReservedReason: kueue.WorkloadQuotaReservedReasonWaitingForQuota,
+	}
+	e.recordAssignment(assignmentResult{
+		assignment: flavorassigner.Assignment{PodSets: []flavorassigner.PodSetAssignment{{
+			Name:   kueue.DefaultPodSetName,
+			Status: *flavorassigner.NewStatus("insufficient quota for %s"),
+		}}},
+	})
+	sched.requeueAndUpdate(ctx, e)
+	want := []utiltesting.EventRecord{{
+		Key: client.ObjectKeyFromObject(wl), EventType: corev1.EventTypeWarning,
+		Reason: kueue.WorkloadQuotaReservedReasonWaitingForQuota, Message: "couldn't assign flavors to pod set main: insufficient quota for %s",
+	}}
+	if diff := cmp.Diff(want, recorder.RecordedEvents); diff != "" {
+		t.Errorf("events (-want,+got):\n%s", diff)
+	}
+}
+
 func TestRequeueAndUpdate(t *testing.T) {
 	cq := utiltestingapi.MakeClusterQueue("cq").Obj()
 	q1 := utiltestingapi.MakeLocalQueue("q1", "ns1").ClusterQueue(cq.Name).Obj()

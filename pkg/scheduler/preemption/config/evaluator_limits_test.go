@@ -189,7 +189,7 @@ func TestPreemptionEvaluatorPreemptionLimits(t *testing.T) {
 		},
 		"no candidates are yielded without a snapshot of the PreemptionLimits": {
 			noSnapshot:       true,
-			wantOperation:    loadLimitsSnapshot,
+			wantOperation:    accessLimitsSnapshot,
 			preemptionLimits: []kueuealpha.PreemptionLimit{*globalLimit.Clone().Limit(10).Obj()},
 			admitted: []kueue.Workload{
 				*unitWl.Clone().Name("a1").SimpleReserveQuota("a", "default", now).Obj(),
