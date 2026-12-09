@@ -224,12 +224,14 @@ func (c *Controller) activeOrLastPRForChecks(
 	activeOrLastPRForChecks := make(map[kueue.AdmissionCheckReference]*autoscaling.ProvisioningRequest)
 	log := ctrl.LoggerFrom(ctx)
 	for checkName, prc := range checkConfig {
+		// The Ready check of an admitted workload keeps its latest request even
+		// when the config is missing or no longer matches it.
+		keepLatest := isReadyCheckOfAdmittedWorkload(wl, checkName)
+		if prc == nil && !keepLatest {
+			continue
+		}
 		var reqNeeded bool
-		if prc == nil {
-			if !isReadyCheckOfAdmittedWorkload(wl, checkName) {
-				continue
-			}
-		} else {
+		if !keepLatest {
 			var err error
 			if reqNeeded, err = c.reqIsNeeded(ctx, wl, prc); err != nil {
 				return nil, err
@@ -241,7 +243,7 @@ func (c *Controller) activeOrLastPRForChecks(
 			if slices.ContainsFunc(req.OwnerReferences, func(owner metav1.OwnerReference) bool {
 				return owner.UID == wl.UID
 			}) && matchesWorkloadAndCheck(req, wl.Name, checkName) {
-				if prc == nil || (reqNeeded && provReqSyncedWithConfig(wl, req, prc)) {
+				if keepLatest || (reqNeeded && provReqSyncedWithConfig(wl, req, prc)) {
 					currPr, exists := activeOrLastPRForChecks[checkName]
 					if !exists || getAttempt(log, currPr, wl.Name, checkName) < getAttempt(log, req, wl.Name, checkName) {
 						activeOrLastPRForChecks[checkName] = req
@@ -255,7 +257,7 @@ func (c *Controller) activeOrLastPRForChecks(
 
 // isReadyCheckOfAdmittedWorkload reports whether checkName is Ready on an
 // admitted wl. Such a workload runs on the capacity the check provisioned, so
-// the check stays Ready and keeps its request when its config is missing.
+// the check stays Ready and keeps its request when its config is missing or changed.
 func isReadyCheckOfAdmittedWorkload(wl *kueue.Workload, checkName kueue.AdmissionCheckReference) bool {
 	ac := admissioncheck.FindAdmissionCheck(wl.Status.AdmissionChecks, checkName)
 	return ac != nil && ac.State == kueue.CheckStateReady && workload.IsAdmitted(wl)
@@ -831,7 +833,7 @@ func (c *Controller) syncCheckState(
 	checkState *kueue.AdmissionCheckState, prc *kueue.ProvisioningRequestConfig, pr *autoscaling.ProvisioningRequest,
 ) (bool, error) {
 	if prc == nil {
-		if checkState.State == kueue.CheckStateReady && workload.IsAdmitted(wl) {
+		if isReadyCheckOfAdmittedWorkload(wl, checkState.Name) {
 			return false, nil
 		}
 		// the check is not active

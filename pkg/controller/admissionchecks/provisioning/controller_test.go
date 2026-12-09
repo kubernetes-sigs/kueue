@@ -1206,6 +1206,9 @@ func TestReconcile(t *testing.T) {
 		WithParameter("p1", "v1").
 		Obj()
 
+	baseRequestWithStaleParameter := baseRequest.DeepCopy()
+	baseRequestWithStaleParameter.Spec.Parameters["p1"] = "v0"
+
 	baseRequestAttempt2 := utiltestingapi.MakeProvisioningRequest("wl-check1-2", TestNamespace).
 		Label(constants.ManagedByKueueLabelKey, constants.ManagedByKueueLabelValue).
 		OwnerReference(workloadOwnerGVK, "wl", "").
@@ -1591,6 +1594,53 @@ func TestReconcile(t *testing.T) {
 			},
 			wantRequests: map[string]*autoscaling.ProvisioningRequest{
 				baseRequest.Name: requestWithCondition(baseRequest, autoscaling.Provisioned, metav1.ConditionTrue),
+			},
+		},
+		"missing config resets the ready check of a workload that is not admitted and deletes its request": {
+			workload: baseWorkloadWithCheck1Ready.DeepCopy(),
+			checks:   []kueue.AdmissionCheck{*baseCheck.DeepCopy()},
+			requests: []autoscaling.ProvisioningRequest{
+				*requestWithCondition(baseRequest, autoscaling.Provisioned, metav1.ConditionTrue),
+			},
+			wantWorkloads: map[string]*kueue.Workload{
+				baseWorkload.GetName(): (&utiltestingapi.WorkloadWrapper{Workload: *baseWorkload.DeepCopy()}).
+					AdmissionChecks(kueue.AdmissionCheckState{
+						Name:    "check1",
+						State:   kueue.CheckStatePending,
+						Message: CheckInactiveMessage,
+					}, kueue.AdmissionCheckState{
+						Name:  "not-provisioning",
+						State: kueue.CheckStatePending,
+					}).
+					Obj(),
+			},
+			wantRequestsNotFound: []string{baseRequest.Name},
+			wantEvents: []utiltesting.EventRecord{
+				{
+					Key:       client.ObjectKeyFromObject(baseWorkload),
+					EventType: corev1.EventTypeNormal,
+					Reason:    "UpdatedAdmissionCheck",
+					Message:   "Admission check check1 updated state from Ready to Pending with message: " + CheckInactiveMessage,
+				},
+			},
+		},
+		"changed config keeps the ready check of an admitted workload and its request": {
+			workload: (&utiltestingapi.WorkloadWrapper{Workload: *baseWorkloadWithCheck1Ready.DeepCopy()}).
+				AdmittedAt(true, now).
+				Obj(),
+			checks:  []kueue.AdmissionCheck{*baseCheck.DeepCopy()},
+			flavors: []kueue.ResourceFlavor{*baseFlavor1.DeepCopy(), *baseFlavor2.DeepCopy()},
+			configs: []kueue.ProvisioningRequestConfig{*baseConfigWithRetryStrategy.DeepCopy()},
+			requests: []autoscaling.ProvisioningRequest{
+				*requestWithCondition(baseRequestWithStaleParameter, autoscaling.Provisioned, metav1.ConditionTrue),
+			},
+			wantWorkloads: map[string]*kueue.Workload{
+				baseWorkload.GetName(): (&utiltestingapi.WorkloadWrapper{Workload: *baseWorkloadWithCheck1Ready.DeepCopy()}).
+					AdmittedAt(true, now).
+					Obj(),
+			},
+			wantRequests: map[string]*autoscaling.ProvisioningRequest{
+				baseRequest.Name: requestWithCondition(baseRequestWithStaleParameter, autoscaling.Provisioned, metav1.ConditionTrue),
 			},
 		},
 		"concurrent admission parent keeps the check mirrored from the variant when the config is missing": {
