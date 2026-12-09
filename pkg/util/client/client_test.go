@@ -43,6 +43,11 @@ var (
 		"test",
 		errors.New("object was modified"),
 	)
+	errTestUpdateConflict = apierrors.NewConflict(
+		schema.GroupResource{Group: "batch", Resource: "jobs"},
+		"test",
+		errors.New("update conflict"),
+	)
 )
 
 func TestPatch(t *testing.T) {
@@ -122,13 +127,13 @@ func TestPatch(t *testing.T) {
 				obj: baseJob.Clone().ResourceVersion("2").Obj(),
 				update: func(job *batchv1.Job) UpdateFunc {
 					return func() (bool, error) {
-						return false, errTestConflict
+						return false, errTestUpdateConflict
 					}
 				},
 			},
 			want: want{
 				fetched: false,
-				err:     errTestConflict,
+				err:     errTestUpdateConflict,
 				obj:     baseJob.Clone().ResourceVersion("2").Obj(),
 			},
 		},
@@ -137,14 +142,14 @@ func TestPatch(t *testing.T) {
 				obj: baseJob.Clone().ResourceVersion("2").Obj(),
 				update: func(job *batchv1.Job) UpdateFunc {
 					return func() (bool, error) {
-						return false, errTestConflict
+						return false, errTestUpdateConflict
 					}
 				},
 				options: []PatchOption{WithRetryOnConflict()},
 			},
 			want: want{
 				fetched: true,
-				err:     errTestConflict,
+				err:     errTestUpdateConflict,
 				obj:     baseJob.Clone().ResourceVersion("2").Obj(),
 			},
 		},
@@ -219,14 +224,17 @@ func TestPatch(t *testing.T) {
 					Update: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.UpdateOption) error {
 						return c.Update(ctx, obj, opts...)
 					},
+					Patch: func(ctx context.Context, c client.WithWatch, obj client.Object, patch client.Patch, opts ...client.PatchOption) error {
+						err := c.Patch(ctx, obj, patch, opts...)
+						if apierrors.IsConflict(err) {
+							return errTestConflict
+						}
+						return err
+					},
 				}).
 				Build()
 			err := Patch(ctx, clnt, tt.args.obj, tt.args.update(tt.args.obj), tt.args.options...)
-			var errOpts cmp.Options
-			if !apierrors.IsConflict(err) {
-				errOpts = append(errOpts, cmpopts.EquateErrors())
-			}
-			if diff := cmp.Diff(tt.want.err, err, errOpts...); diff != "" {
+			if diff := cmp.Diff(tt.want.err, err, cmpopts.EquateErrors()); diff != "" {
 				t.Errorf("unexpected error (-want/+got):\n%s", diff)
 			}
 			if diff := cmp.Diff(tt.want.fetched, fetched); diff != "" {
@@ -319,13 +327,13 @@ func TestPatchStatus(t *testing.T) {
 				obj: baseJob.Clone().ResourceVersion("2").Obj(),
 				update: func(job *batchv1.Job) UpdateFunc {
 					return func() (bool, error) {
-						return false, errTestConflict
+						return false, errTestUpdateConflict
 					}
 				},
 			},
 			want: want{
 				fetched: false,
-				err:     errTestConflict,
+				err:     errTestUpdateConflict,
 				obj:     baseJob.Clone().ResourceVersion("2").Obj(),
 			},
 		},
@@ -334,14 +342,14 @@ func TestPatchStatus(t *testing.T) {
 				obj: baseJob.Clone().ResourceVersion("2").Obj(),
 				update: func(job *batchv1.Job) UpdateFunc {
 					return func() (bool, error) {
-						return false, errTestConflict
+						return false, errTestUpdateConflict
 					}
 				},
 				options: []PatchOption{WithRetryOnConflict()},
 			},
 			want: want{
 				fetched: true,
-				err:     errTestConflict,
+				err:     errTestUpdateConflict,
 				obj:     baseJob.Clone().ResourceVersion("2").Obj(),
 			},
 		},
@@ -415,16 +423,16 @@ func TestPatchStatus(t *testing.T) {
 						return c.Get(ctx, key, obj, opts...)
 					},
 					SubResourcePatch: func(ctx context.Context, c client.Client, subResourceName string, obj client.Object, patch client.Patch, opts ...client.SubResourcePatchOption) error {
-						return c.Status().Patch(ctx, obj, patch, opts...)
+						err := c.Status().Patch(ctx, obj, patch, opts...)
+						if apierrors.IsConflict(err) {
+							return errTestConflict
+						}
+						return err
 					},
 				}).
 				Build()
 			err := PatchStatus(ctx, clnt, tt.args.obj, tt.args.update(tt.args.obj), tt.args.options...)
-			var errOpts cmp.Options
-			if !apierrors.IsConflict(err) {
-				errOpts = append(errOpts, cmpopts.EquateErrors())
-			}
-			if diff := cmp.Diff(tt.want.err, err, errOpts...); diff != "" {
+			if diff := cmp.Diff(tt.want.err, err, cmpopts.EquateErrors()); diff != "" {
 				t.Errorf("unexpected error (-want/+got):\n%s", diff)
 			}
 			if diff := cmp.Diff(tt.want.fetched, fetched); diff != "" {
