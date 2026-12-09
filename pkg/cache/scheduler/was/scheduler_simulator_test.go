@@ -262,14 +262,8 @@ func TestNodePortsFeasibility(t *testing.T) {
 				gotNames[r.GetNode().Name] = true
 			}
 
-			if len(gotNames) != len(tc.wantFeasible) {
-				t.Errorf("got feasible nodes %v, want %v", gotNames, tc.wantFeasible)
-				return
-			}
-			for n := range tc.wantFeasible {
-				if !gotNames[n] {
-					t.Errorf("expected node %s to be feasible, got %v", n, gotNames)
-				}
+			if diff := cmp.Diff(tc.wantFeasible, gotNames); diff != "" {
+				t.Errorf("Unexpected feasible nodes (-want,+got):\n%s", diff)
 			}
 		})
 	}
