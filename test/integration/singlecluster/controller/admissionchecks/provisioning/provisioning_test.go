@@ -934,7 +934,7 @@ var _ = ginkgo.Describe("Provisioning", ginkgo.Label("controller:provisioning", 
 			})
 		})
 
-		ginkgo.It("Should keep the ready check and the provisioning request of an admitted workload when its config is missing", func() {
+		ginkgo.It("Should keep the ready check and the provisioning request of an admitted workload when its config is missing, until capacity is revoked", func() {
 			ginkgo.By("Setting the quota reservation to the workload", func() {
 				integration.SetQuotaReservation(ctx, k8sClient, wlKey, admission)
 			})
@@ -969,6 +969,12 @@ var _ = ginkgo.Describe("Provisioning", ginkgo.Label("controller:provisioning", 
 					updatedAC.Spec.Parameters.Name = "prov-config-missing"
 					g.Expect(k8sClient.Update(ctx, updatedAC)).Should(gomega.Succeed())
 				}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
+				// The controller reads the manager cache, so wait for it to see the missing config.
+				gomega.Eventually(func(g gomega.Gomega) {
+					var cachedAC kueue.AdmissionCheck
+					g.Expect(managerClient.Get(ctx, client.ObjectKeyFromObject(ac), &cachedAC)).Should(gomega.Succeed())
+					g.Expect(cachedAC.Spec.Parameters.Name).Should(gomega.Equal("prov-config-missing"))
+				}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
 			})
 
 			ginkgo.By("Checking that the check stays ready and the provisioning request is kept", func() {
@@ -981,6 +987,25 @@ var _ = ginkgo.Describe("Provisioning", ginkgo.Label("controller:provisioning", 
 					g.Expect(k8sClient.Get(ctx, provReqKey, &createdRequest)).To(gomega.Succeed())
 					g.Expect(createdRequest.DeletionTimestamp).To(gomega.BeNil())
 				}, behavioral.ConsistentDuration, behavioral.ShortInterval).Should(gomega.Succeed())
+			})
+
+			ginkgo.By("Setting the provision request as CapacityRevoked", func() {
+				gomega.Eventually(func(g gomega.Gomega) {
+					g.Expect(k8sClient.Get(ctx, provReqKey, &createdRequest)).To(gomega.Succeed())
+					apimeta.SetStatusCondition(&createdRequest.Status.Conditions, metav1.Condition{
+						Type:   autoscaling.CapacityRevoked,
+						Status: metav1.ConditionTrue,
+						Reason: autoscaling.CapacityRevoked,
+					})
+					g.Expect(k8sClient.Status().Update(ctx, &createdRequest)).To(gomega.Succeed())
+				}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
+			})
+
+			ginkgo.By("Checking that the workload is deactivated", func() {
+				gomega.Eventually(func(g gomega.Gomega) {
+					g.Expect(k8sClient.Get(ctx, wlKey, &updatedWl)).To(gomega.Succeed())
+					g.Expect(workload.IsActive(&updatedWl)).To(gomega.BeFalse())
+				}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
 			})
 		})
 
