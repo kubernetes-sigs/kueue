@@ -23,7 +23,7 @@ import (
 	kftrainer "github.com/kubeflow/trainer/v2/pkg/apis/trainer/v1alpha1"
 )
 
-func TestKueueRuntimePatch(t *testing.T) {
+func TestKueueManaged(t *testing.T) {
 	testCases := map[string]struct {
 		patches   []kftrainer.RuntimePatch
 		wantIndex int
@@ -36,22 +36,22 @@ func TestKueueRuntimePatch(t *testing.T) {
 			wantIndex: -1,
 		},
 		"Kueue runtime patch after user runtime patches": {
-			patches:   []kftrainer.RuntimePatch{{Manager: "user"}, {Manager: KueueRuntimePatchManager}},
+			patches:   []kftrainer.RuntimePatch{{Manager: "user"}, {Manager: KueueManagerName}},
 			wantIndex: 1,
 		},
 	}
 	for name, tc := range testCases {
 		t.Run(name, func(t *testing.T) {
 			trainJob := &kftrainer.TrainJob{Spec: kftrainer.TrainJobSpec{RuntimePatches: tc.patches}}
-			got := KueueRuntimePatch(trainJob)
+			got := KueueManaged(trainJob)
 			if tc.wantIndex < 0 {
 				if got != nil {
-					t.Errorf("KueueRuntimePatch() = %v, want nil", got)
+					t.Errorf("KueueManaged() = %v, want nil", got)
 				}
 				return
 			}
 			if got != &trainJob.Spec.RuntimePatches[tc.wantIndex] {
-				t.Errorf("KueueRuntimePatch() does not point to the Kueue runtime patch in the TrainJob, diff (-want,+got):\n%s",
+				t.Errorf("KueueManaged() does not point to the Kueue runtime patch in the TrainJob, diff (-want,+got):\n%s",
 					cmp.Diff(&trainJob.Spec.RuntimePatches[tc.wantIndex], got))
 			}
 		})

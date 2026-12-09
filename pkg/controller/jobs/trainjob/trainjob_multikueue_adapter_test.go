@@ -88,7 +88,7 @@ func TestMultiKueueAdapter(t *testing.T) {
 			managersTrainJobs: []kftrainerapi.TrainJob{
 				*baseTrainJobManagedByKueueBuilder.Clone().
 					RuntimePatches([]kftrainerapi.RuntimePatch{
-						testingtrainjob.MakeRuntimePatch(runtimepatch.KueueRuntimePatchManager).Obj(),
+						testingtrainjob.MakeRuntimePatch(runtimepatch.KueueManagerName).Obj(),
 					}).
 					Obj(),
 			},
@@ -100,7 +100,7 @@ func TestMultiKueueAdapter(t *testing.T) {
 			wantManagersTrainJobs: []kftrainerapi.TrainJob{
 				*baseTrainJobManagedByKueueBuilder.Clone().
 					RuntimePatches([]kftrainerapi.RuntimePatch{
-						testingtrainjob.MakeRuntimePatch(runtimepatch.KueueRuntimePatchManager).Obj(),
+						testingtrainjob.MakeRuntimePatch(runtimepatch.KueueManagerName).Obj(),
 					}).
 					Obj(),
 			},
