@@ -17,8 +17,11 @@ limitations under the License.
 package sparkapplication
 
 import (
+	"strconv"
 	"testing"
 
+	"github.com/google/go-cmp/cmp"
+	"github.com/google/go-cmp/cmp/cmpopts"
 	sparkv1beta2 "github.com/kubeflow/spark-operator/v2/api/v1beta2"
 	sparkcommon "github.com/kubeflow/spark-operator/v2/pkg/common"
 	corev1 "k8s.io/api/core/v1"
@@ -54,7 +57,7 @@ func TestSparkPodResources(t *testing.T) {
 		app        *sparkv1beta2.SparkApplication
 		wantCPU    string
 		wantMemory string
-		wantErr    bool
+		wantErr    error
 	}{
 		"driver defaults to 1 core and 1g plus the minimum overhead": {
 			pod:        driverPod(sparkcommon.SparkDriverContainerName),
@@ -400,21 +403,21 @@ func TestSparkPodResources(t *testing.T) {
 			app: scalaApp(sparkv1beta2.DriverSpec{
 				Memory: new("512Mi"),
 			}, sparkv1beta2.ExecutorSpec{}),
-			wantErr: true,
+			wantErr: cmpopts.AnyError,
 		},
 		"memory string that overflows": {
 			pod: driverPod(sparkcommon.SparkDriverContainerName),
 			app: scalaApp(sparkv1beta2.DriverSpec{
 				Memory: new("8589934592p"),
 			}, sparkv1beta2.ExecutorSpec{}),
-			wantErr: true,
+			wantErr: cmpopts.AnyError,
 		},
 		"memory and memoryOverhead that overflow together": {
 			pod: driverPod(sparkcommon.SparkDriverContainerName),
 			app: scalaApp(sparkv1beta2.DriverSpec{
 				Memory: new("8191p"), MemoryOverhead: new("8191p"),
 			}, sparkv1beta2.ExecutorSpec{}),
-			wantErr: true,
+			wantErr: cmpopts.AnyError,
 		},
 		"memoryOverheadFactor that overflows": {
 			pod: driverPod(sparkcommon.SparkDriverContainerName),
@@ -425,7 +428,7 @@ func TestSparkPodResources(t *testing.T) {
 				app.Spec.MemoryOverheadFactor = new("1e30")
 				return app
 			}(),
-			wantErr: true,
+			wantErr: cmpopts.AnyError,
 		},
 		"invalid memoryOverheadFactor": {
 			pod: driverPod(sparkcommon.SparkDriverContainerName),
@@ -434,7 +437,7 @@ func TestSparkPodResources(t *testing.T) {
 				app.Spec.MemoryOverheadFactor = new("lots")
 				return app
 			}(),
-			wantErr: true,
+			wantErr: cmpopts.AnyError,
 		},
 		"invalid cores from sparkConf": {
 			pod: driverPod(sparkcommon.SparkDriverContainerName),
@@ -443,7 +446,7 @@ func TestSparkPodResources(t *testing.T) {
 				app.Spec.SparkConf = map[string]string{sparkcommon.SparkDriverCores: "four"}
 				return app
 			}(),
-			wantErr: true,
+			wantErr: strconv.ErrSyntax,
 		},
 	}
 
@@ -453,10 +456,10 @@ func TestSparkPodResources(t *testing.T) {
 			if err == nil {
 				err = addMemoryRequests(tc.pod, tc.app)
 			}
-			if (err != nil) != tc.wantErr {
-				t.Fatalf("unexpected error: %v, wantErr %v", err, tc.wantErr)
+			if diff := cmp.Diff(tc.wantErr, err, cmpopts.EquateErrors()); diff != "" {
+				t.Fatalf("unexpected resource request error (-want,+got):\n%s", diff)
 			}
-			if tc.wantErr {
+			if err != nil {
 				return
 			}
 			res := tc.pod.Spec.Containers[0].Resources

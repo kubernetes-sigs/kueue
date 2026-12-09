@@ -23,8 +23,10 @@ import (
 	"testing"
 
 	"github.com/google/go-cmp/cmp"
+	"github.com/google/go-cmp/cmp/cmpopts"
 	authorizationv1 "k8s.io/api/authorization/v1"
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/resource"
 	"kueueviz/middleware"
 	ctrlclient "sigs.k8s.io/controller-runtime/pkg/client"
@@ -110,6 +112,7 @@ func TestFetchResourceFlavors(t *testing.T) {
 }
 
 func TestFetchResourceFlavorDetails(t *testing.T) {
+	errList := errors.New("boom")
 	cqA := makeClusterQueue("cq-a", "", "spot")
 	cqA.Spec.ResourceGroups[0].CoveredResources = []corev1.ResourceName{corev1.ResourceCPU}
 	cqA.Spec.ResourceGroups[0].Flavors[0].Resources = []kueue.ResourceQuota{
@@ -125,14 +128,15 @@ func TestFetchResourceFlavorDetails(t *testing.T) {
 	}
 
 	tests := map[string]struct {
-		objs        []ctrlclient.Object
-		funcs       *interceptor.Funcs
-		authorizer  middleware.Authorizer
-		flavorName  string
-		wantQueues  []map[string]any
-		wantNodes   []string
-		wantOmitted []string
-		wantErr     bool
+		objs         []ctrlclient.Object
+		funcs        *interceptor.Funcs
+		authorizer   middleware.Authorizer
+		flavorName   string
+		wantQueues   []map[string]any
+		wantNodes    []string
+		wantOmitted  []string
+		wantErr      error
+		wantNotFound bool
 	}{
 		"returns queues and nodes using the flavor": {
 			objs:       objs,
@@ -166,8 +170,8 @@ func TestFetchResourceFlavorDetails(t *testing.T) {
 			wantOmitted: []string{"nodes"},
 		},
 		"missing flavor returns error": {
-			flavorName: "missing",
-			wantErr:    true,
+			flavorName:   "missing",
+			wantNotFound: true,
 		},
 		"node list error is returned": {
 			objs:       objs,
@@ -175,12 +179,12 @@ func TestFetchResourceFlavorDetails(t *testing.T) {
 			funcs: &interceptor.Funcs{
 				List: func(ctx context.Context, c ctrlclient.WithWatch, list ctrlclient.ObjectList, opts ...ctrlclient.ListOption) error {
 					if _, ok := list.(*corev1.NodeList); ok {
-						return errors.New("boom")
+						return errList
 					}
 					return c.List(ctx, list, opts...)
 				},
 			},
-			wantErr: true,
+			wantErr: errList,
 		},
 	}
 
@@ -189,10 +193,14 @@ func TestFetchResourceFlavorDetails(t *testing.T) {
 			h := New(newFakeClient(t, tc.funcs, tc.objs...), nil, tc.authorizer)
 
 			got, err := h.fetchResourceFlavorDetails(t.Context(), tc.flavorName, middleware.Identity{Username: "alice"})
-			if (err != nil) != tc.wantErr {
-				t.Fatalf("fetchResourceFlavorDetails() error = %v, wantErr %v", err, tc.wantErr)
+			if tc.wantNotFound {
+				if !apierrors.IsNotFound(err) {
+					t.Fatalf("fetchResourceFlavorDetails() error = %v, want NotFound", err)
+				}
+			} else if diff := cmp.Diff(tc.wantErr, err, cmpopts.EquateErrors()); diff != "" {
+				t.Fatalf("fetchResourceFlavorDetails() error (-want,+got):\n%s", diff)
 			}
-			if tc.wantErr {
+			if err != nil {
 				return
 			}
 

@@ -1511,31 +1511,30 @@ func TestValidateKubeconfig(t *testing.T) {
 
 	cases := map[string]struct {
 		cfgFn   func() *clientcmdapi.Config
-		wantErr bool
+		wantErr error
 	}{
 		"tokenFile not allowed": {
 			cfgFn: func() *clientcmdapi.Config {
 				return new(kubeconfigBase.Clone().TokenFileAuthInfo("u", "/tmp/tokenfile").Obj())
 			},
-			wantErr: true,
+			wantErr: errTokenFileNotAllowed,
 		},
 		"insecure skip-tls": {
 			cfgFn: func() *clientcmdapi.Config {
 				return new(kubeconfigBase.Clone().InsecureSkipTLSVerify("test", true).Obj())
 			},
-			wantErr: true,
+			wantErr: cmpopts.AnyError,
 		},
 		"certificate-authority file disallowed": {
 			cfgFn: func() *clientcmdapi.Config {
 				return new(kubeconfigBase.Clone().CAFileCluster("test", "/tmp/ca").Obj())
 			},
-			wantErr: true,
+			wantErr: cmpopts.AnyError,
 		},
 		"valid config": {
 			cfgFn: func() *clientcmdapi.Config {
 				return kubeconfigBase.DeepCopy()
 			},
-			wantErr: false,
 		},
 	}
 
@@ -1544,8 +1543,8 @@ func TestValidateKubeconfig(t *testing.T) {
 			c := tc.cfgFn()
 			raw, _ := clientcmd.Write(*c)
 			err := validateKubeconfig(raw)
-			if (err != nil) != tc.wantErr {
-				t.Fatalf("wantErr=%v, got err: %v", tc.wantErr, err)
+			if diff := cmp.Diff(tc.wantErr, err, cmpopts.EquateErrors()); diff != "" {
+				t.Fatalf("validateKubeconfig() error (-want,+got):\n%s", diff)
 			}
 		})
 	}

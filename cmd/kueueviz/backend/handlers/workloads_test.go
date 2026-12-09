@@ -29,9 +29,11 @@ import (
 
 	"github.com/gin-gonic/gin"
 	"github.com/google/go-cmp/cmp"
+	"github.com/google/go-cmp/cmp/cmpopts"
 	"github.com/gorilla/websocket"
 	authorizationv1 "k8s.io/api/authorization/v1"
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"kueueviz/middleware"
 	ctrlclient "sigs.k8s.io/controller-runtime/pkg/client"
@@ -97,6 +99,7 @@ func TestFetchWorkloads(t *testing.T) {
 }
 
 func TestFetchWorkloadDetails(t *testing.T) {
+	errGet := errors.New("boom")
 	preempted := metav1.Condition{
 		Type:   kueue.WorkloadPreempted,
 		Status: metav1.ConditionTrue,
@@ -118,7 +121,8 @@ func TestFetchWorkloadDetails(t *testing.T) {
 		wantPreemption       map[string]any
 		wantAuthCalls        int
 		wantLocalQueueGets   int
-		wantErr              bool
+		wantErr              error
+		wantNotFound         bool
 	}{
 		"cluster queue name comes from the local queue": {
 			objs: []ctrlclient.Object{
@@ -269,18 +273,18 @@ func TestFetchWorkloadDetails(t *testing.T) {
 			funcs: &interceptor.Funcs{
 				Get: func(ctx context.Context, c ctrlclient.WithWatch, key ctrlclient.ObjectKey, obj ctrlclient.Object, opts ...ctrlclient.GetOption) error {
 					if _, ok := obj.(*kueue.LocalQueue); ok {
-						return errors.New("boom")
+						return errGet
 					}
 					return c.Get(ctx, key, obj, opts...)
 				},
 			},
 			workloadName:       "wl-1",
 			wantLocalQueueGets: 1,
-			wantErr:            true,
+			wantErr:            errGet,
 		},
 		"missing workload returns error": {
 			workloadName: "missing",
-			wantErr:      true,
+			wantNotFound: true,
 		},
 	}
 
@@ -321,10 +325,14 @@ func TestFetchWorkloadDetails(t *testing.T) {
 			if localQueueGets != tc.wantLocalQueueGets {
 				t.Errorf("local queue gets = %d, want %d", localQueueGets, tc.wantLocalQueueGets)
 			}
-			if (err != nil) != tc.wantErr {
-				t.Fatalf("fetchWorkloadDetails() error = %v, wantErr %v", err, tc.wantErr)
+			if tc.wantNotFound {
+				if !apierrors.IsNotFound(err) {
+					t.Fatalf("fetchWorkloadDetails() error = %v, want NotFound", err)
+				}
+			} else if diff := cmp.Diff(tc.wantErr, err, cmpopts.EquateErrors()); diff != "" {
+				t.Fatalf("fetchWorkloadDetails() error (-want,+got):\n%s", diff)
 			}
-			if tc.wantErr {
+			if err != nil {
 				return
 			}
 

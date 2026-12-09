@@ -25,6 +25,7 @@ import (
 	"github.com/google/go-cmp/cmp/cmpopts"
 	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
@@ -354,6 +355,8 @@ func TestMultiKueueAdapter(t *testing.T) {
 }
 
 func Test_multiKueueAdapter_SyncJob(t *testing.T) {
+	errPatch := errors.New("test-patch-error")
+	errGet := errors.New("test-error")
 	type fields struct {
 		featureGates map[featuregate.Feature]bool
 	}
@@ -365,7 +368,8 @@ func Test_multiKueueAdapter_SyncJob(t *testing.T) {
 		origin       string
 	}
 	type want struct {
-		err       bool
+		err       error
+		notFound  bool
 		deferred  bool
 		localJob  *batchv1.Job
 		remoteJob *batchv1.Job
@@ -393,7 +397,7 @@ func Test_multiKueueAdapter_SyncJob(t *testing.T) {
 				localClient: fake.NewClientBuilder().Build(),
 			},
 			want: want{
-				err: true,
+				notFound: true,
 			},
 		},
 		"FailureToRetrieveRemoteJob": {
@@ -402,13 +406,13 @@ func Test_multiKueueAdapter_SyncJob(t *testing.T) {
 					ManagedBy("parent").Obj()).Build(),
 				remoteClient: fake.NewClientBuilder().WithInterceptorFuncs(interceptor.Funcs{
 					Get: func(_ context.Context, _ client.WithWatch, _ client.ObjectKey, _ client.Object, _ ...client.GetOption) error {
-						return errors.New("test-error")
+						return errGet
 					},
 				}).Build(),
 				key: client.ObjectKeyFromObject(newJob().Obj()),
 			},
 			want: want{
-				err:      true,
+				err:      errGet,
 				localJob: newJob().ManagedBy("parent").Obj(),
 			},
 		},
@@ -636,14 +640,14 @@ func Test_multiKueueAdapter_SyncJob(t *testing.T) {
 					Obj()).
 					WithInterceptorFuncs(interceptor.Funcs{
 						Patch: func(ctx context.Context, client client.WithWatch, obj client.Object, patch client.Patch, opts ...client.PatchOption) error {
-							return errors.New("test-patch-error")
+							return errPatch
 						},
 					}).Build(),
 				key:          client.ObjectKeyFromObject(newJob().Obj()),
 				workloadName: jobframework.GetWorkloadNameForOwnerWithGVKAndGeneration("test", "", gvk, 0),
 			},
 			want: want{
-				err: true,
+				err: errPatch,
 				localJob: newJob().
 					SetAnnotation(workloadslicing.EnabledAnnotationKey, workloadslicing.EnabledAnnotationValue).
 					Parallelism(22).
@@ -854,8 +858,12 @@ func Test_multiKueueAdapter_SyncJob(t *testing.T) {
 
 			// Function call under test with result (deferred, error) assertion.
 			gotDeferred, gotErr := adapter.SyncJob(ctx, tt.args.localClient, tt.args.remoteClient, tt.args.key, tt.args.workloadName, origin)
-			if (gotErr != nil) != tt.want.err {
-				t.Errorf("SyncJob() error = %v, wantErr %v", gotErr, tt.want.err)
+			if tt.want.notFound {
+				if !apierrors.IsNotFound(gotErr) {
+					t.Fatalf("SyncJob() error = %v, want NotFound", gotErr)
+				}
+			} else if diff := cmp.Diff(tt.want.err, gotErr, cmpopts.EquateErrors()); diff != "" {
+				t.Fatalf("SyncJob() error (-want,+got):\n%s", diff)
 			}
 			if gotDeferred != tt.want.deferred {
 				t.Errorf("SyncJob() deferred = %v, want %v for case %q", gotDeferred, tt.want.deferred, name)
