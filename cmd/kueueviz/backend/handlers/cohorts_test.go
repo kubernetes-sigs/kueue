@@ -22,6 +22,7 @@ import (
 	"testing"
 
 	"github.com/google/go-cmp/cmp"
+	"github.com/google/go-cmp/cmp/cmpopts"
 	authorizationv1 "k8s.io/api/authorization/v1"
 	"kueueviz/middleware"
 	ctrlclient "sigs.k8s.io/controller-runtime/pkg/client"
@@ -40,6 +41,7 @@ func makeCohort(name, parent string) *kueue.Cohort {
 }
 
 func TestFetchCohorts(t *testing.T) {
+	errList := errors.New("boom")
 	objs := []ctrlclient.Object{
 		makeCohort("root", ""),
 		makeCohort("team", "root"),
@@ -54,7 +56,7 @@ func TestFetchCohorts(t *testing.T) {
 		authorizer middleware.Authorizer
 		want       []map[string]any
 		// wantErr is set when listing cohorts fails.
-		wantErr bool
+		wantErr error
 	}{
 		"no cohorts returns empty list": {
 			want: []map[string]any{},
@@ -184,8 +186,8 @@ func TestFetchCohorts(t *testing.T) {
 		},
 		"cohort list error is returned": {
 			objs:    objs,
-			funcs:   listErrorFuncs(errors.New("boom")),
-			wantErr: true,
+			funcs:   listErrorFuncs(errList),
+			wantErr: errList,
 		},
 	}
 
@@ -194,10 +196,10 @@ func TestFetchCohorts(t *testing.T) {
 			h := New(newFakeClient(t, tc.funcs, tc.objs...), nil, tc.authorizer)
 
 			got, err := h.fetchCohorts(t.Context(), middleware.Identity{Username: "alice"})
-			if (err != nil) != tc.wantErr {
-				t.Fatalf("fetchCohorts() error = %v, wantErr %v", err, tc.wantErr)
+			if diff := cmp.Diff(tc.wantErr, err, cmpopts.EquateErrors()); diff != "" {
+				t.Fatalf("fetchCohorts() error (-want,+got):\n%s", diff)
 			}
-			if tc.wantErr {
+			if err != nil {
 				return
 			}
 			if diff := cmp.Diff(tc.want, got.([]map[string]any)); diff != "" {

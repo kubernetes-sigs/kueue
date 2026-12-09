@@ -27,6 +27,8 @@ import (
 	"time"
 
 	"github.com/gin-gonic/gin"
+	"github.com/google/go-cmp/cmp"
+	"github.com/google/go-cmp/cmp/cmpopts"
 	"golang.org/x/time/rate"
 	authenticationv1 "k8s.io/api/authentication/v1"
 	authorizationv1 "k8s.io/api/authorization/v1"
@@ -358,15 +360,16 @@ func TestRateLimiterMiddleware_GlobalLimit(t *testing.T) {
 }
 
 func TestSARAuthorizer(t *testing.T) {
+	errUnavailable := errors.New("apiserver unavailable")
 	tests := map[string]struct {
 		allowed     bool
 		reactErr    error
 		wantAllowed bool
-		wantErr     bool
+		wantErr     error
 	}{
 		"allowed":       {allowed: true, wantAllowed: true},
 		"denied":        {allowed: false, wantAllowed: false},
-		"backend error": {reactErr: errors.New("apiserver unavailable"), wantErr: true},
+		"backend error": {reactErr: errUnavailable, wantErr: errUnavailable},
 	}
 
 	for name, tc := range tests {
@@ -389,14 +392,11 @@ func TestSARAuthorizer(t *testing.T) {
 			}
 			allowed, err := authorizer.Authorize(t.Context(), Identity{Username: "alice", Groups: []string{"dev", "team-a"}, UID: "alice-uid", Extra: map[string][]string{"foo": {"bar"}}}, attrs)
 
-			if tc.wantErr {
-				if err == nil {
-					t.Fatal("expected error, got nil")
-				}
-				return
+			if diff := cmp.Diff(tc.wantErr, err, cmpopts.EquateErrors()); diff != "" {
+				t.Fatalf("Authorize() error (-want,+got):\n%s", diff)
 			}
 			if err != nil {
-				t.Fatalf("unexpected error: %v", err)
+				return
 			}
 			if allowed != tc.wantAllowed {
 				t.Fatalf("allowed = %v, want %v", allowed, tc.wantAllowed)

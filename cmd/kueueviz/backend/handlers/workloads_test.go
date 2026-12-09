@@ -29,6 +29,7 @@ import (
 
 	"github.com/gin-gonic/gin"
 	"github.com/google/go-cmp/cmp"
+	"github.com/google/go-cmp/cmp/cmpopts"
 	"github.com/gorilla/websocket"
 	authorizationv1 "k8s.io/api/authorization/v1"
 	corev1 "k8s.io/api/core/v1"
@@ -49,6 +50,7 @@ func makeWorkloadObj(namespace, name, queueName string, conditions ...metav1.Con
 }
 
 func TestFetchWorkloads(t *testing.T) {
+	errList := errors.New("boom")
 	objs := []ctrlclient.Object{
 		makeWorkloadObj("ns-1", "wl-1", "lq-1"),
 		makeWorkloadObj("ns-2", "wl-2", "lq-1"),
@@ -58,7 +60,7 @@ func TestFetchWorkloads(t *testing.T) {
 		funcs     *interceptor.Funcs
 		namespace string
 		want      []string
-		wantErr   bool
+		wantErr   error
 	}{
 		"empty namespace lists all workloads": {
 			want: []string{"ns-1/wl-1", "ns-2/wl-2"},
@@ -68,8 +70,8 @@ func TestFetchWorkloads(t *testing.T) {
 			want:      []string{"ns-2/wl-2"},
 		},
 		"list error is returned": {
-			funcs:   listErrorFuncs(errors.New("boom")),
-			wantErr: true,
+			funcs:   listErrorFuncs(errList),
+			wantErr: errList,
 		},
 	}
 
@@ -78,10 +80,10 @@ func TestFetchWorkloads(t *testing.T) {
 			h := New(newFakeClient(t, tc.funcs, objs...), nil, nil)
 
 			got, err := h.fetchWorkloads(t.Context(), tc.namespace, middleware.Identity{})
-			if (err != nil) != tc.wantErr {
-				t.Fatalf("fetchWorkloads() error = %v, wantErr %v", err, tc.wantErr)
+			if diff := cmp.Diff(tc.wantErr, err, cmpopts.EquateErrors()); diff != "" {
+				t.Fatalf("fetchWorkloads() error (-want,+got):\n%s", diff)
 			}
-			if tc.wantErr {
+			if err != nil {
 				return
 			}
 
@@ -440,6 +442,7 @@ func TestWorkloadDetailsWebSocketAuthorization(t *testing.T) {
 }
 
 func TestFetchWorkloadEvents(t *testing.T) {
+	errList := errors.New("boom")
 	event := corev1.Event{
 		Namespace: "ns-1", Name: "wl-1.123",
 		InvolvedObject: corev1.ObjectReference{Name: "wl-1"},
@@ -449,14 +452,14 @@ func TestFetchWorkloadEvents(t *testing.T) {
 	tests := map[string]struct {
 		listErr error
 		want    []corev1.Event
-		wantErr bool
+		wantErr error
 	}{
 		"returns events for the workload": {
 			want: []corev1.Event{event},
 		},
 		"list error is returned": {
-			listErr: errors.New("boom"),
-			wantErr: true,
+			listErr: errList,
+			wantErr: errList,
 		},
 	}
 
@@ -478,8 +481,8 @@ func TestFetchWorkloadEvents(t *testing.T) {
 			h := New(newFakeClient(t, funcs), nil, nil)
 
 			got, err := h.fetchWorkloadEvents(t.Context(), "ns-1", "wl-1")
-			if (err != nil) != tc.wantErr {
-				t.Fatalf("fetchWorkloadEvents() error = %v, wantErr %v", err, tc.wantErr)
+			if diff := cmp.Diff(tc.wantErr, err, cmpopts.EquateErrors()); diff != "" {
+				t.Fatalf("fetchWorkloadEvents() error (-want,+got):\n%s", diff)
 			}
 
 			if gotOpts.Namespace != "ns-1" {
@@ -488,7 +491,7 @@ func TestFetchWorkloadEvents(t *testing.T) {
 			if gotOpts.FieldSelector == nil || gotOpts.FieldSelector.String() != "involvedObject.name=wl-1" {
 				t.Errorf("field selector = %v, want %q", gotOpts.FieldSelector, "involvedObject.name=wl-1")
 			}
-			if tc.wantErr {
+			if err != nil {
 				return
 			}
 			if diff := cmp.Diff(tc.want, got.([]corev1.Event)); diff != "" {

@@ -1075,7 +1075,7 @@ func TestRunWithPodsetsInfo(t *testing.T) {
 		sparkApp     *sparkappv1beta2.SparkApplication
 		podsetsInfo  []podset.PodSetInfo
 		wantSparkApp *sparkappv1beta2.SparkApplication
-		wantErr      bool
+		wantErr      error
 	}{
 		"should add to the SparkApplication specified in the PodSet info": {
 			sparkApp: testSparkApp.DeepCopy(),
@@ -1116,7 +1116,6 @@ func TestRunWithPodsetsInfo(t *testing.T) {
 					},
 				}).
 				Obj(),
-			wantErr: false,
 		},
 		"should raise error when PodSet info config conflicts to the SparkApplication": {
 			sparkApp: testSparkApp.Clone().
@@ -1155,7 +1154,7 @@ func TestRunWithPodsetsInfo(t *testing.T) {
 					SchedulingGates: []corev1.PodSchedulingGate{*schedulingGate.DeepCopy()},
 				},
 			},
-			wantErr: true,
+			wantErr: podset.ErrInvalidPodSetUpdate,
 		},
 		"should apply different node selectors per role when global nodeSelector is set": {
 			sparkApp: testSparkApp.Clone().
@@ -1190,7 +1189,6 @@ func TestRunWithPodsetsInfo(t *testing.T) {
 					},
 				}).
 				Obj(),
-			wantErr: false,
 		},
 		"should replace stale workload annotations of an elastic job admitted again under a replacement slice": {
 			sparkApp:     previouslyAdmitted.Clone().Obj(),
@@ -1208,7 +1206,7 @@ func TestRunWithPodsetsInfo(t *testing.T) {
 				ExecutorAnnotation(kueue.WorkloadAnnotation, "wl-1").
 				Obj(),
 			podsetsInfo: elasticPodSetsInfo("wl-2", ""),
-			wantErr:     true,
+			wantErr:     podset.ErrInvalidPodSetUpdate,
 		},
 		"should raise error if the wrong number of PodSet infos is provided": {
 			sparkApp: testSparkApp.DeepCopy(),
@@ -1220,7 +1218,7 @@ func TestRunWithPodsetsInfo(t *testing.T) {
 					SchedulingGates: []corev1.PodSchedulingGate{*schedulingGate.DeepCopy()},
 				},
 			},
-			wantErr: true,
+			wantErr: podset.ErrInvalidPodsetInfo,
 		},
 	}
 
@@ -1231,16 +1229,10 @@ func TestRunWithPodsetsInfo(t *testing.T) {
 
 			kSparkApp := (*SparkApplication)(tc.sparkApp)
 			err := kSparkApp.RunWithPodSetsInfo(ctx, nil, tc.podsetsInfo)
-			if tc.wantErr {
-				if err == nil {
-					t.Errorf("expected RunWithPodSetsInfo() to fail")
-					return
-				}
-				return
+			if diff := cmp.Diff(tc.wantErr, err, cmpopts.EquateErrors()); diff != "" {
+				t.Fatalf("RunWithPodSetsInfo() error (-want,+got):\n%s", diff)
 			}
-
 			if err != nil {
-				t.Errorf("unexpected RunWithPodSetsInfo() error: %v", err)
 				return
 			}
 			if diff := cmp.Diff(tc.wantSparkApp, tc.sparkApp, sparkAppCmpOpts); diff != "" {

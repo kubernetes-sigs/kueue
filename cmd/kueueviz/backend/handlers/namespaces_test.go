@@ -21,6 +21,7 @@ import (
 	"testing"
 
 	"github.com/google/go-cmp/cmp"
+	"github.com/google/go-cmp/cmp/cmpopts"
 	authorizationv1 "k8s.io/api/authorization/v1"
 	"kueueviz/middleware"
 	ctrlclient "sigs.k8s.io/controller-runtime/pkg/client"
@@ -28,6 +29,7 @@ import (
 )
 
 func TestFetchNamespaces(t *testing.T) {
+	errList := errors.New("boom")
 	objs := []ctrlclient.Object{
 		makeLocalQueue("ns-b", "lq-1", "cq-a"),
 		makeLocalQueue("ns-a", "lq-2", "cq-a"),
@@ -41,7 +43,7 @@ func TestFetchNamespaces(t *testing.T) {
 		authorizer           middleware.Authorizer
 		wantNamespaces       []string
 		wantHasClusterAccess bool
-		wantErr              bool
+		wantErr              error
 	}{
 		"no local queues returns empty list": {
 			wantNamespaces:       []string{},
@@ -77,8 +79,8 @@ func TestFetchNamespaces(t *testing.T) {
 			wantHasClusterAccess: false,
 		},
 		"list error is returned": {
-			funcs:   listErrorFuncs(errors.New("boom")),
-			wantErr: true,
+			funcs:   listErrorFuncs(errList),
+			wantErr: errList,
 		},
 	}
 
@@ -87,10 +89,10 @@ func TestFetchNamespaces(t *testing.T) {
 			h := New(newFakeClient(t, tc.funcs, tc.objs...), nil, tc.authorizer)
 
 			got, err := h.fetchNamespaces(t.Context(), middleware.Identity{Username: "alice"})
-			if (err != nil) != tc.wantErr {
-				t.Fatalf("fetchNamespaces() error = %v, wantErr %v", err, tc.wantErr)
+			if diff := cmp.Diff(tc.wantErr, err, cmpopts.EquateErrors()); diff != "" {
+				t.Fatalf("fetchNamespaces() error (-want,+got):\n%s", diff)
 			}
-			if tc.wantErr {
+			if err != nil {
 				return
 			}
 

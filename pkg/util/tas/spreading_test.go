@@ -261,7 +261,7 @@ func TestNewSpreadingSpec(t *testing.T) {
 		defaultJobUID string
 		matchLabels   labels.Set
 		wantMatch     bool
-		wantErr       bool
+		wantErr       error
 	}{
 		"no selectors resolve to the default job UID": {
 			defaultJobUID: "job-uid-1",
@@ -294,13 +294,13 @@ func TestNewSpreadingSpec(t *testing.T) {
 			selectors: []metav1.LabelSelectorRequirement{
 				{Key: "app", Operator: metav1.LabelSelectorOpIn},
 			},
-			wantErr: true,
+			wantErr: ErrTopologySpreadingSelectorInvalid,
 		},
 		"invalid label key does not compile": {
 			selectors: []metav1.LabelSelectorRequirement{
 				{Key: "_bad_", Operator: metav1.LabelSelectorOpIn, Values: []string{"main"}},
 			},
-			wantErr: true,
+			wantErr: ErrTopologySpreadingSelectorInvalid,
 		},
 		"omitted enforcement mode defaults to Required": {
 			rules: []SpreadingRule{{TopologyKey: "a"}},
@@ -337,17 +337,14 @@ func TestNewSpreadingSpec(t *testing.T) {
 
 			spec, err := NewSpreadingSpec(tc.selectors, rules, tc.defaultJobUID)
 
-			if tc.wantErr {
-				if !errors.Is(err, ErrTopologySpreadingSelectorInvalid) {
-					t.Fatalf("NewSpreadingSpec() error = %v, want wrapping %v", err, ErrTopologySpreadingSelectorInvalid)
-				}
+			if diff := cmp.Diff(tc.wantErr, err, cmpopts.EquateErrors()); diff != "" {
+				t.Fatalf("NewSpreadingSpec() error (-want,+got):\n%s", diff)
+			}
+			if err != nil {
 				if spec != nil {
 					t.Errorf("NewSpreadingSpec() = %v, want nil on error", spec)
 				}
 				return
-			}
-			if err != nil {
-				t.Fatalf("NewSpreadingSpec() unexpected error: %v", err)
 			}
 			if diff := cmp.Diff(wantRules, spec.Rules); diff != "" {
 				t.Errorf("NewSpreadingSpec() Rules mismatch (-want +got):\n%s", diff)

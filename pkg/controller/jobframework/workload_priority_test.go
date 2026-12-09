@@ -22,6 +22,7 @@ import (
 	"testing"
 
 	"github.com/google/go-cmp/cmp"
+	"github.com/google/go-cmp/cmp/cmpopts"
 	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
 	schedulingv1 "k8s.io/api/scheduling/v1"
@@ -47,11 +48,12 @@ type priorityStats struct {
 // TestUpdateWorkloadPriority checks batch resolution, partial-failure recovery,
 // and priority legality without changing workload queues.
 func TestUpdateWorkloadPriority(t *testing.T) {
+	errConflict := errors.New("simulated conflict")
 	// One invocation of the helper, with the change to the cluster that only
 	// means something between two of them.
 	type step struct {
 		before  func(t *testing.T, ctx context.Context, cl client.Client)
-		wantErr bool
+		wantErr error
 	}
 	// A nil field is not asserted.
 	type wantWorkload struct {
@@ -281,14 +283,14 @@ func TestUpdateWorkloadPriority(t *testing.T) {
 					Update: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.UpdateOption) error {
 						if wl, ok := obj.(*kueue.Workload); ok && wl.Name == "second" && failSecondOnce {
 							failSecondOnce = false
-							return errors.New("simulated conflict")
+							return errConflict
 						}
 						return c.Update(ctx, obj, opts...)
 					},
 				}
 			},
 			steps: []step{
-				{wantErr: true},
+				{wantErr: errConflict},
 				{before: raiseClassTo(200)},
 			},
 			want: map[string]wantWorkload{
@@ -315,14 +317,14 @@ func TestUpdateWorkloadPriority(t *testing.T) {
 						if _, ok := obj.(*kueue.Workload); ok {
 							s.workloadWrites++
 							if s.workloadWrites == 2 {
-								return errors.New("simulated conflict")
+								return errConflict
 							}
 						}
 						return c.Update(ctx, obj, opts...)
 					},
 				}
 			},
-			steps: []step{{wantErr: true}, {}},
+			steps: []step{{wantErr: errConflict}, {}},
 			want: map[string]wantWorkload{
 				"stale":         {priority: new(int32(200))},
 				"transitioning": {priority: new(int32(200))},
@@ -379,11 +381,8 @@ func TestUpdateWorkloadPriority(t *testing.T) {
 				}
 				live = readLive()
 				err := UpdateWorkloadPriority(ctx, cl, &utiltesting.EventRecorder{}, job, nil, live...)
-				switch {
-				case st.wantErr && err == nil:
-					t.Fatalf("invocation %d: want an error, got none", i)
-				case !st.wantErr && err != nil:
-					t.Fatalf("invocation %d: %v", i, err)
+				if diff := cmp.Diff(st.wantErr, err, cmpopts.EquateErrors()); diff != "" {
+					t.Fatalf("invocation %d: unexpected error (-want,+got):\n%s", i, diff)
 				}
 			}
 
