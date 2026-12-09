@@ -702,7 +702,8 @@ func (s *Snapshot) SimulateResidualTASPodRelease(ctx context.Context, log logr.L
 	}
 	selected := make(map[string]resources.Requests)
 	var podRefs []simulator.PodRef
-	for _, pod := range s.residualTASPods {
+	for i := range s.residualTASPods {
+		pod := &s.residualTASPods[i]
 		owned := (pod.workload == ref || (sliceRef != "" && pod.sliceWorkload == sliceRef)) && owner.owns(pod)
 		if !pod.deleting && !pod.releasing && !owned {
 			continue
