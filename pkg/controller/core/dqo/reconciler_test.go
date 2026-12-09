@@ -106,7 +106,6 @@ func TestDynamicQuotaOrchestratorReconcile(t *testing.T) {
 		clusterQueues     []*kueue.ClusterQueue
 		wantDQO           *kueuealpha.DynamicQuotaOrchestrator
 		wantClusterQueues []*kueue.ClusterQueue
-		wantErr           bool
 	}{
 		"discovery-only: provider not found": {
 			dqo: utiltestingalpha.MakeDynamicQuotaOrchestrator("dqo-1").
@@ -121,7 +120,6 @@ func TestDynamicQuotaOrchestratorReconcile(t *testing.T) {
 					Message: `CapacityProvider "non-existent-provider" not found`,
 				}).
 				Obj(),
-			wantErr: false,
 		},
 		"discovery-only: provider not ready (no condition)": {
 			dqo: utiltestingalpha.MakeDynamicQuotaOrchestrator("dqo-1").
@@ -139,7 +137,6 @@ func TestDynamicQuotaOrchestratorReconcile(t *testing.T) {
 					Message: `CapacityProvider "cp-1" is not synchronized`,
 				}).
 				Obj(),
-			wantErr: false,
 		},
 		"discovery-only: stale provider generation is not ready": {
 			dqo: utiltestingalpha.MakeDynamicQuotaOrchestrator("dqo-stale").
@@ -718,8 +715,8 @@ func TestDynamicQuotaOrchestratorReconcile(t *testing.T) {
 			_, err := r.Reconcile(ctx, reconcile.Request{
 				Name: tc.dqo.Name,
 			})
-			if (err != nil) != tc.wantErr {
-				t.Fatalf("Reconcile error = %v, wantErr %v", err, tc.wantErr)
+			if err != nil {
+				t.Fatalf("Reconcile error = %v", err)
 			}
 
 			var gotDQO kueuealpha.DynamicQuotaOrchestrator
