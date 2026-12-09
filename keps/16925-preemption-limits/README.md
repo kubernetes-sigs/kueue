@@ -418,7 +418,6 @@ status:
 Furthermore, when a blocked workload cannot be admitted because candidate selection is blocked by active preemption limits, the workload's `QuotaReserved` condition (`Status: False`) message is extended with information about which limit blocked preemptions and when it will elapse, such as: `"preemptions blocked by PreemptionLimit <name> (aggregation <aggregation>) until <timestamp>"`.
 
 In-cycle recomputations caused by exhausted `PreemptionLimit` budgets are observed with the generic `kueue_scheduling_assignment_recomputations_total` metric proposed in [kubernetes-sigs/kueue#15065](https://github.com/kubernetes-sigs/kueue/pull/15065), under `reason="PreemptionLimitsExceeded"`.
-The existing `kueue_preemption_target_recomputations_total` metric is unchanged.
 
 ### Test Plan
 
