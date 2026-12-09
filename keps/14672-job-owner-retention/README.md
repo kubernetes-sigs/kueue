@@ -354,7 +354,8 @@ An owner is eligible for this policy only if it is reconciled through
 `ReconcileGenericJob`, its `GenericJob.Finished` can report a terminal state,
 and it is the sole controller owner of its Workload. On that basis the initial
 scope is `batch/Job`, JobSet, RayJob, AppWrapper, MPIJob, SparkApplication,
-TrainJob, the Kubeflow training types, and standalone Kueue-managed Pods.
+TrainJob, the Kubeflow training types, and standalone Kueue-managed Pods —
+those with no suspending parent.
 
 A standalone Pod qualifies because `Pod.Finished` reports terminal status for a
 non-group Pod and `ConstructComposableWorkload` delegates to
@@ -369,13 +370,20 @@ Excluded, and why:
 - StatefulSet and LeaderWorkerSet have their own reconcilers, implement no
   `Finished`, and never reach `ReconcileGenericJob`. The policy cannot act on
   them.
-- Pod groups, including the serving groups that back Deployment, StatefulSet
-  and LeaderWorkerSet, have no single controller owner — the pod reconciler
-  attaches an owner reference per member rather than a controller reference —
-  so there is no object whose deletion reclaims the group. `recordFinishedAt`
-  skips any owner that does not control its Workload, which excludes them.
-  Serving groups additionally never report a terminal state, since
-  `Pod.Finished` returns `finished=false` for them.
+- Pods whose lifecycle is driven by a parent integration. The Deployment,
+  StatefulSet, LeaderWorkerSet and DisaggregatedSet webhooks stamp
+  `kueue.x-k8s.io/pod-suspending-parent` on their pod templates. A terminal
+  Deployment replica would otherwise qualify — it is a plain non-group Pod, its
+  Workload is controlled by the Pod, and `Pod.Finished` reports a terminal
+  phase — so `recordFinishedAt` skips any owner carrying that annotation.
+  Reclaiming those Pods belongs to the controller that created them.
+- Pod groups have no single controller owner — the pod reconciler attaches an
+  owner reference per member rather than a controller reference — so there is
+  no object whose deletion reclaims the group. `recordFinishedAt` skips any
+  owner that does not control its Workload, which excludes them. StatefulSet
+  and LeaderWorkerSet set a group name on their Pods, so they are excluded on
+  this ground as well, and `Pod.Finished` returns `finished=false` for serving
+  groups.
 
 Supporting the excluded cases would need a completion signal and a group-level
 owner that the jobframework does not have today; that is out of scope here.
