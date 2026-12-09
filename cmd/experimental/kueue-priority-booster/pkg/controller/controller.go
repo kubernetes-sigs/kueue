@@ -119,12 +119,13 @@ func (r *PriorityBoostReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 		return ctrl.Result{}, client.IgnoreNotFound(err)
 	}
 
+	// When the Workload is out of scope, leave newBoost at zero to clear a controller-managed negative boost.
 	var newBoost int32
 	var requeueAfter time.Duration
 	if r.workloadInScope(&wl) {
 		newBoost, requeueAfter = r.computeBoost(&wl)
 	} else if wl.Spec.PriorityBoost == nil || *wl.Spec.PriorityBoost >= 0 {
-		// Only clear controller-managed negative boosts outside the selected workloads.
+		// Preserve manual boosts and skip Workloads that have no boost.
 		return ctrl.Result{}, nil
 	}
 
