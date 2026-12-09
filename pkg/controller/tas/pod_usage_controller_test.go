@@ -466,14 +466,14 @@ func TestPodUsageReconciler_Reconcile(t *testing.T) {
 	type testCase struct {
 		podKey           types.NamespacedName
 		featureGates     map[featuregate.Feature]bool
-		preReconcileObj  *corev1.Pod
+		oldPod           *corev1.Pod
+		newPod           *corev1.Pod
 		objects          []client.Object
 		seedNonTASPod    *corev1.Pod
 		seedSimulator    bool
 		seedTASUsage     bool
 		setupTASCluster  bool
 		getErr           error
-		checkIdempotent  bool
 		wantPendingNodes sets.Set[string]
 	}
 
@@ -505,7 +505,6 @@ func TestPodUsageReconciler_Reconcile(t *testing.T) {
 			objects:          []client.Object{terminatedTASPod},
 			seedSimulator:    true,
 			setupTASCluster:  true,
-			checkIdempotent:  true,
 			wantPendingNodes: sets.New("node-a"),
 		},
 		"deleted TAS pod notifies freed node": {
@@ -513,7 +512,6 @@ func TestPodUsageReconciler_Reconcile(t *testing.T) {
 			featureGates:     map[featuregate.Feature]bool{features.SchedulerLibraryIntegration: true},
 			seedSimulator:    true,
 			setupTASCluster:  true,
-			checkIdempotent:  true,
 			wantPendingNodes: sets.New("node-a"),
 		},
 		"terminated TAS pod clears simulator and physical usage": {
@@ -523,7 +521,6 @@ func TestPodUsageReconciler_Reconcile(t *testing.T) {
 			seedSimulator:    true,
 			seedTASUsage:     true,
 			setupTASCluster:  true,
-			checkIdempotent:  true,
 			wantPendingNodes: sets.New("node-a"),
 		},
 		"deleted TAS pod clears simulator and physical usage": {
@@ -532,7 +529,6 @@ func TestPodUsageReconciler_Reconcile(t *testing.T) {
 			seedSimulator:    true,
 			seedTASUsage:     true,
 			setupTASCluster:  true,
-			checkIdempotent:  true,
 			wantPendingNodes: sets.New("node-a"),
 		},
 		"deleted TAS pod with only physical usage notifies freed node": {
@@ -540,37 +536,31 @@ func TestPodUsageReconciler_Reconcile(t *testing.T) {
 			featureGates:     map[featuregate.Feature]bool{features.SchedulerLibraryIntegration: true},
 			seedTASUsage:     true,
 			setupTASCluster:  true,
-			checkIdempotent:  true,
 			wantPendingNodes: sets.New("node-a"),
 		},
 	}
 
-	recreatedCases := []struct {
-		name     string
+	recreatedCases := map[string]struct {
 		requests corev1.ResourceList
 		wantNode bool
 	}{
-		{name: "CPU request disappears", wantNode: true},
-		{
-			name:     "CPU disappears while memory increases",
+		"CPU request disappears": {wantNode: true},
+		"CPU disappears while memory increases": {
 			requests: corev1.ResourceList{corev1.ResourceMemory: resource.MustParse("2Gi")},
 			wantNode: true,
 		},
-		{
-			name:     "CPU request decreases",
+		"CPU request decreases": {
 			requests: corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("1")},
 			wantNode: true,
 		},
-		{
-			name:     "CPU request stays unchanged",
+		"CPU request stays unchanged": {
 			requests: corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("2")},
 		},
-		{
-			name:     "CPU request increases",
+		"CPU request increases": {
 			requests: corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("3")},
 		},
 	}
-	for _, rc := range recreatedCases {
+	for caseName, rc := range recreatedCases {
 		for mode, vectorized := range map[string]bool{"map requests": false, "vectorized requests": true} {
 			newPod := testingpod.MakePod("pod", "ns").UID("new-pod").NodeName("node-a").Obj()
 			newPod.Spec.Containers[0].Resources.Requests = rc.requests
@@ -578,12 +568,11 @@ func TestPodUsageReconciler_Reconcile(t *testing.T) {
 			if rc.wantNode {
 				wantNodes.Insert("node-a")
 			}
-			tests["recreated non-TAS pod ("+rc.name+", "+mode+")"] = testCase{
+			tests["recreated non-TAS pod ("+caseName+", "+mode+")"] = testCase{
 				podKey:           podKey,
 				featureGates:     map[featuregate.Feature]bool{features.VectorizedResourceRequests: vectorized},
-				preReconcileObj:  oldNonTASPod.DeepCopy(),
-				objects:          []client.Object{newPod},
-				checkIdempotent:  true,
+				oldPod:           oldNonTASPod.DeepCopy(),
+				newPod:           newPod,
 				wantPendingNodes: wantNodes,
 			}
 		}
@@ -594,11 +583,9 @@ func TestPodUsageReconciler_Reconcile(t *testing.T) {
 			features.SetFeatureGatesDuringTest(t, tc.featureGates)
 			ctx, log := utiltesting.ContextWithLog(t)
 
-			builder := utiltesting.NewClientBuilder()
-			if tc.preReconcileObj != nil {
-				builder = builder.WithObjects(tc.preReconcileObj)
-			} else {
-				builder = builder.WithObjects(tc.objects...)
+			builder := utiltesting.NewClientBuilder().WithObjects(tc.objects...)
+			if tc.oldPod != nil {
+				builder = builder.WithObjects(tc.oldPod)
 			}
 			if tc.getErr != nil {
 				builder = builder.WithInterceptorFuncs(interceptor.Funcs{
@@ -648,7 +635,7 @@ func TestPodUsageReconciler_Reconcile(t *testing.T) {
 				wantCapacity = freeCapacity()
 			}
 
-			if tc.preReconcileObj != nil {
+			if tc.oldPod != nil {
 				req := ctrl.Request{NamespacedName: tc.podKey}
 				if _, err := r.Reconcile(ctx, req); err != nil {
 					t.Fatal(err)
@@ -658,11 +645,11 @@ func TestPodUsageReconciler_Reconcile(t *testing.T) {
 				}
 				// Delete and create events can coalesce before reconciliation, so
 				// the next Get observes the replacement without a NotFound result.
-				if err := cl.Delete(ctx, tc.preReconcileObj); err != nil {
+				if err := cl.Delete(ctx, tc.oldPod); err != nil {
 					t.Fatal(err)
 				}
-				for _, obj := range tc.objects {
-					if err := cl.Create(ctx, obj); err != nil {
+				if tc.newPod != nil {
+					if err := cl.Create(ctx, tc.newPod); err != nil {
 						t.Fatal(err)
 					}
 				}
@@ -697,7 +684,7 @@ func TestPodUsageReconciler_Reconcile(t *testing.T) {
 					t.Errorf("physical capacity = %s, want %s", got, wantCapacity)
 				}
 			}
-			if tc.checkIdempotent {
+			if tc.getErr == nil {
 				r.pending.drain()
 				if _, err := r.Reconcile(ctx, req); err != nil {
 					t.Fatalf("repeated Reconcile() error = %v", err)
