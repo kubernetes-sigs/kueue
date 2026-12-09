@@ -448,6 +448,14 @@ func MaxAmount(a, b Amount) Amount {
 	return b
 }
 
+// NonNegative returns a, or zero when a is negative.
+func (a Amount) NonNegative() Amount {
+	if a.Sign() < 0 {
+		return NewAmount(0)
+	}
+	return a
+}
+
 // MarshalJSON writes a as a JSON number while it fits an int64, which is the
 // shape map[ResourceName]int64 used to produce, and as a decimal string past
 // that so two amounts do not collapse into one float.

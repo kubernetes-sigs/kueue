@@ -793,13 +793,12 @@ func (c *clusterQueue) reportResourceMetrics(fairSharingEnabled bool) {
 		metrics.ReportClusterQueueResourceUsage(cohort, cqName, fName, rName, c.AdmittedUsage[fr].AsApproximateFloat64(fr.Resource), clVals, c.roleTracker)
 
 		var lendable float64
-		if c.Active() {
+		if c.Active() && c.HasParent() {
 			// Usage within localQuota does not consume quota exposed to the parent.
-			lendableAmt := resources.MaxAmount(resources.NewAmount(0),
-				c.resourceNode.SubtreeQuota[fr].Sub(resources.MaxAmount(c.resourceNode.localQuota(fr), c.resourceNode.Usage[fr])))
+			lendableAmt := c.resourceNode.SubtreeQuota[fr].Sub(resources.MaxAmount(c.resourceNode.localQuota(fr), c.resourceNode.Usage[fr])).NonNegative()
 			lendable = lendableAmt.AsApproximateFloat64(fr.Resource)
 		}
-		metrics.ReportClusterQueueLendableResources(cohort, cqName, fName, rName, lendable, clVals, c.roleTracker)
+		metrics.ReportClusterQueueLendableUnusedQuota(cohort, cqName, fName, rName, lendable, clVals, c.roleTracker)
 	}
 	if fairSharingEnabled {
 		c.reportWeightedShare(cohort)

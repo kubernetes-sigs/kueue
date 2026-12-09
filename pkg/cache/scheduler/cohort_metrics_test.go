@@ -26,6 +26,7 @@ import (
 	"time"
 
 	"github.com/go-logr/logr"
+	"github.com/google/go-cmp/cmp"
 	"github.com/prometheus/client_golang/prometheus"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
@@ -325,19 +326,19 @@ func TestClearCohortMetrics_ClearsTargetAndAncestors(t *testing.T) {
 	expectGaugeValue(t, kueuemetrics.CohortSubtreeQuota, cohortQuotaMetricLabels("ch2", frDefaultCPU), 14)
 	expectGaugeValue(t, kueuemetrics.CohortSubtreeQuota, cohortQuotaMetricLabels("root", frDefaultCPU), 62)
 	expectGaugeValue(t, kueuemetrics.CohortSubtreeResourceReservations, cohortQuotaMetricLabels("root", frDefaultCPU), 13)
-	expectGaugeValue(t, kueuemetrics.CohortLendableResources, cohortQuotaMetricLabels("ch1", frDefaultCPU), 12)
-	expectGaugeValue(t, kueuemetrics.CohortLendableResources, cohortQuotaMetricLabels("root", frDefaultCPU), 49)
+	expectGaugeValue(t, kueuemetrics.CohortLendableUnusedQuota, cohortQuotaMetricLabels("ch1", frDefaultCPU), 12)
+	expectGaugeValue(t, kueuemetrics.CohortLendableUnusedQuota, cohortQuotaMetricLabels("root", frDefaultCPU), 49)
 
 	cache.ClearCohortMetrics(log, "ch1")
 	expectGaugeCount(t, kueuemetrics.CohortSubtreeQuota, 0, cohortQuotaMetricLabels("ch1", frDefaultCPU))
 	expectGaugeCount(t, kueuemetrics.CohortSubtreeResourceReservations, 0, cohortQuotaMetricLabels("ch1", frDefaultCPU))
-	expectGaugeCount(t, kueuemetrics.CohortLendableResources, 0, cohortQuotaMetricLabels("ch1", frDefaultCPU))
+	expectGaugeCount(t, kueuemetrics.CohortLendableUnusedQuota, 0, cohortQuotaMetricLabels("ch1", frDefaultCPU))
 	expectGaugeValue(t, kueuemetrics.CohortSubtreeQuota, cohortQuotaMetricLabels("ch2", frDefaultCPU), 14)
 	expectGaugeValue(t, kueuemetrics.CohortSubtreeResourceReservations, cohortQuotaMetricLabels("ch2", frDefaultCPU), 7)
-	expectGaugeValue(t, kueuemetrics.CohortLendableResources, cohortQuotaMetricLabels("ch2", frDefaultCPU), 7)
+	expectGaugeValue(t, kueuemetrics.CohortLendableUnusedQuota, cohortQuotaMetricLabels("ch2", frDefaultCPU), 7)
 	expectGaugeValue(t, kueuemetrics.CohortSubtreeQuota, cohortQuotaMetricLabels("root", frDefaultCPU), 44)
 	expectGaugeValue(t, kueuemetrics.CohortSubtreeResourceReservations, cohortQuotaMetricLabels("root", frDefaultCPU), 7)
-	expectGaugeValue(t, kueuemetrics.CohortLendableResources, cohortQuotaMetricLabels("root", frDefaultCPU), 37)
+	expectGaugeValue(t, kueuemetrics.CohortLendableUnusedQuota, cohortQuotaMetricLabels("root", frDefaultCPU), 37)
 }
 
 func TestCohortMetricsWrittenUnderCacheLock(t *testing.T) {
@@ -2171,7 +2172,7 @@ func TestCohortAdmittedWorkloadsRelabelSynchronizesWithCacheLock(t *testing.T) {
 	expectGaugeSum(t, kueuemetrics.CohortSubtreeAdmittedActiveWorkloads, map[string]string{"cohort": "a"}, float64(wantAdmitted))
 }
 
-func TestRecordCohortMetrics_LendableResources(t *testing.T) {
+func TestRecordCohortMetrics_LendableUnusedQuota(t *testing.T) {
 	features.SetFeatureGateDuringTest(t, features.MetricsForCohorts, true)
 	fixture := newCohortMetricsFixture(t)
 	cache := fixture.cache
@@ -2200,29 +2201,28 @@ func TestRecordCohortMetrics_LendableResources(t *testing.T) {
 		{cqName: "cqb", fr: frDefaultCPU, val: 3_000},
 	})
 	cache.RecordCohortMetrics(log, "ch")
-	expectGaugeValue(t, kueuemetrics.CohortLendableResources, cohortQuotaMetricLabels("ch", frDefaultCPU), 11)
+	expectGaugeValue(t, kueuemetrics.CohortLendableUnusedQuota, cohortQuotaMetricLabels("ch", frDefaultCPU), 11)
 
 	stopped := utiltestingapi.MakeClusterQueue("cqb").
 		Cohort("ch").
+		StopPolicy(kueue.Hold).
 		ResourceGroup(*utiltestingapi.MakeFlavorQuotas("default").Resource(corev1.ResourceCPU, "8").Obj()).
 		Obj()
-	stopPolicy := kueue.Hold
-	stopped.Spec.StopPolicy = &stopPolicy
 	if err := cache.UpdateClusterQueue(log, stopped); err != nil {
 		t.Fatalf("updating cqb to stopped: %v", err)
 	}
 	cache.RecordCohortMetrics(log, "ch")
-	expectGaugeValue(t, kueuemetrics.CohortLendableResources, cohortQuotaMetricLabels("ch", frDefaultCPU), 6)
+	expectGaugeValue(t, kueuemetrics.CohortLendableUnusedQuota, cohortQuotaMetricLabels("ch", frDefaultCPU), 6)
 
 	addTestUsage(cache, []usageChange{
 		{cqName: "cqa", fr: frDefaultCPU, val: 10_000},
 		{cqName: "cqb", fr: frDefaultCPU, val: 8_000},
 	})
 	cache.RecordCohortMetrics(log, "ch")
-	expectGaugeCount(t, kueuemetrics.CohortLendableResources, 0, cohortQuotaMetricLabels("ch", frDefaultCPU))
+	expectGaugeCount(t, kueuemetrics.CohortLendableUnusedQuota, 0, cohortQuotaMetricLabels("ch", frDefaultCPU))
 }
 
-func TestRecordCohortMetrics_LendableResourcesAcrossNestedCohorts(t *testing.T) {
+func TestRecordCohortMetrics_LendableUnusedQuotaAcrossNestedCohorts(t *testing.T) {
 	fr := resources.FlavorResource{Flavor: "default", Resource: corev1.ResourceCPU}
 	testCases := map[string]struct {
 		cohorts     []*kueue.Cohort
@@ -2265,7 +2265,57 @@ func TestRecordCohortMetrics_LendableResourcesAcrossNestedCohorts(t *testing.T) 
 				utiltestingapi.MakeClusterQueue("idle").Cohort("nested").
 					ResourceGroup(*utiltestingapi.MakeFlavorQuotas("default").Resource(corev1.ResourceCPU, "8").Obj()).Obj(),
 			},
-			want:        map[kueue.CohortReference]float64{"nested": 12, "root": 2},
+			want:        map[kueue.CohortReference]float64{"nested": 2, "root": 2},
+			comparePeer: true,
+		},
+		"nested lending limit caps lendable when usage stays within local quota": {
+			cohorts: []*kueue.Cohort{
+				utiltestingapi.MakeCohort("nested").Parent("root").
+					ResourceGroup(*utiltestingapi.MakeFlavorQuotas("default").Resource(corev1.ResourceCPU, "4", "", "2").Obj()).Obj(),
+			},
+			queues: []*kueue.ClusterQueue{
+				utiltestingapi.MakeClusterQueue("idle").Cohort("nested").
+					ResourceGroup(*utiltestingapi.MakeFlavorQuotas("default").Resource(corev1.ResourceCPU, "8").Obj()).Obj(),
+			},
+			usage:       []usageChange{{cqName: "idle", fr: fr, val: 6_000}},
+			want:        map[kueue.CohortReference]float64{"nested": 2, "root": 2},
+			comparePeer: true,
+		},
+		"usage past local quota reduces nested lendable below lending limit": {
+			cohorts: []*kueue.Cohort{
+				utiltestingapi.MakeCohort("nested").Parent("root").
+					ResourceGroup(*utiltestingapi.MakeFlavorQuotas("default").Resource(corev1.ResourceCPU, "4", "", "2").Obj()).Obj(),
+			},
+			queues: []*kueue.ClusterQueue{
+				utiltestingapi.MakeClusterQueue("idle").Cohort("nested").
+					ResourceGroup(*utiltestingapi.MakeFlavorQuotas("default").Resource(corev1.ResourceCPU, "8").Obj()).Obj(),
+			},
+			usage:       []usageChange{{cqName: "idle", fr: fr, val: 11_000}},
+			want:        map[kueue.CohortReference]float64{"nested": 1, "root": 1},
+			comparePeer: true,
+		},
+		"zero nested lending limit leaves no lendable series": {
+			cohorts: []*kueue.Cohort{
+				utiltestingapi.MakeCohort("nested").Parent("root").
+					ResourceGroup(*utiltestingapi.MakeFlavorQuotas("default").Resource(corev1.ResourceCPU, "4", "", "0").Obj()).Obj(),
+			},
+			queues: []*kueue.ClusterQueue{
+				utiltestingapi.MakeClusterQueue("idle").Cohort("nested").
+					ResourceGroup(*utiltestingapi.MakeFlavorQuotas("default").Resource(corev1.ResourceCPU, "8").Obj()).Obj(),
+			},
+			want:        map[kueue.CohortReference]float64{"nested": 0, "root": 0},
+			comparePeer: true,
+		},
+		"root lending limit does not cap lendable": {
+			cohorts: []*kueue.Cohort{
+				utiltestingapi.MakeCohort("root").
+					ResourceGroup(*utiltestingapi.MakeFlavorQuotas("default").Resource(corev1.ResourceCPU, "5", "", "1").Obj()).Obj(),
+			},
+			queues: []*kueue.ClusterQueue{
+				utiltestingapi.MakeClusterQueue("idle").Cohort("nested").
+					ResourceGroup(*utiltestingapi.MakeFlavorQuotas("default").Resource(corev1.ResourceCPU, "10").Obj()).Obj(),
+			},
+			want:        map[kueue.CohortReference]float64{"nested": 10, "root": 15},
 			comparePeer: true,
 		},
 		"stopped direct child is not a lender": {
@@ -2338,9 +2388,9 @@ func TestRecordCohortMetrics_LendableResourcesAcrossNestedCohorts(t *testing.T) 
 			cache.RecordCohortMetrics(fixture.log, "nested")
 			for cohortName, want := range tc.want {
 				if want == 0 {
-					expectGaugeCount(t, kueuemetrics.CohortLendableResources, 0, cohortQuotaMetricLabels(cohortName, fr))
+					expectGaugeCount(t, kueuemetrics.CohortLendableUnusedQuota, 0, cohortQuotaMetricLabels(cohortName, fr))
 				} else {
-					expectGaugeValue(t, kueuemetrics.CohortLendableResources, cohortQuotaMetricLabels(cohortName, fr), want)
+					expectGaugeValue(t, kueuemetrics.CohortLendableUnusedQuota, cohortQuotaMetricLabels(cohortName, fr), want)
 				}
 			}
 			if tc.comparePeer {
@@ -2349,8 +2399,8 @@ func TestRecordCohortMetrics_LendableResourcesAcrossNestedCohorts(t *testing.T) 
 					t.Fatal(err)
 				}
 				got := snapshot.ClusterQueues()["peer"].Available(fr).AsApproximateFloat64(fr.Resource)
-				if got != tc.want["root"] {
-					t.Errorf("empty peer can borrow %v, cohort metric reports %v", got, tc.want["root"])
+				if diff := cmp.Diff(tc.want["root"], got); diff != "" {
+					t.Errorf("empty peer available quota mismatch (-want,+got):\n%s", diff)
 				}
 			}
 		})
@@ -2363,12 +2413,11 @@ func TestRecordCohortMetrics_ExcludesInactiveQueuesFromNestedCohort(t *testing.T
 	cache := fixture.cache
 	ctx, log := fixture.ctx, fixture.log
 	frDefaultCPU := resources.FlavorResource{Flavor: "default", Resource: corev1.ResourceCPU}
-	stopPolicy := kueue.Hold
 	stopped := utiltestingapi.MakeClusterQueue("stopped").
 		Cohort("nested").
+		StopPolicy(kueue.Hold).
 		ResourceGroup(*utiltestingapi.MakeFlavorQuotas("default").Resource(corev1.ResourceCPU, "8").Obj()).
 		Obj()
-	stopped.Spec.StopPolicy = &stopPolicy
 
 	setupRecordMetricsHierarchy(ctx, t, log, cache,
 		[]*kueue.ResourceFlavor{utiltestingapi.MakeResourceFlavor("default").Obj()},
@@ -2391,19 +2440,19 @@ func TestRecordCohortMetrics_ExcludesInactiveQueuesFromNestedCohort(t *testing.T
 	})
 	cache.RecordCohortMetrics(log, "nested")
 
-	expectGaugeValue(t, kueuemetrics.CohortLendableResources, cohortQuotaMetricLabels("nested", frDefaultCPU), 10)
-	expectGaugeValue(t, kueuemetrics.CohortLendableResources, cohortQuotaMetricLabels("root", frDefaultCPU), 10)
+	expectGaugeValue(t, kueuemetrics.CohortLendableUnusedQuota, cohortQuotaMetricLabels("nested", frDefaultCPU), 10)
+	expectGaugeValue(t, kueuemetrics.CohortLendableUnusedQuota, cohortQuotaMetricLabels("root", frDefaultCPU), 10)
 
 	active := utiltestingapi.MakeClusterQueue("active").
 		Cohort("nested").
+		StopPolicy(kueue.Hold).
 		ResourceGroup(*utiltestingapi.MakeFlavorQuotas("default").Resource(corev1.ResourceCPU, "10").Obj()).
 		Obj()
-	active.Spec.StopPolicy = &stopPolicy
 	if err := cache.UpdateClusterQueue(log, active); err != nil {
 		t.Fatalf("updating active CQ to stopped: %v", err)
 	}
 	cache.RecordCohortMetrics(log, "nested")
 
-	expectGaugeCount(t, kueuemetrics.CohortLendableResources, 0, cohortQuotaMetricLabels("nested", frDefaultCPU))
-	expectGaugeCount(t, kueuemetrics.CohortLendableResources, 0, cohortQuotaMetricLabels("root", frDefaultCPU))
+	expectGaugeCount(t, kueuemetrics.CohortLendableUnusedQuota, 0, cohortQuotaMetricLabels("nested", frDefaultCPU))
+	expectGaugeCount(t, kueuemetrics.CohortLendableUnusedQuota, 0, cohortQuotaMetricLabels("root", frDefaultCPU))
 }

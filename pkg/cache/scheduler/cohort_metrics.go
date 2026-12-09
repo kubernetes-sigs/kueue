@@ -157,9 +157,9 @@ func (c *Cache) applyCohortMetricPoint(p cohortMetricPoint) {
 
 	if features.Enabled(features.MetricsForCohorts) {
 		if p.lendableQty.CmpInt64(0) <= 0 {
-			metrics.ClearCohortLendableResources(p.cohortName, flavor, resource)
+			metrics.ClearCohortLendableUnusedQuota(p.cohortName, flavor, resource)
 		} else {
-			metrics.ReportCohortLendableResources(
+			metrics.ReportCohortLendableUnusedQuota(
 				p.cohortName, flavor, resource,
 				p.lendableQty.AsApproximateFloat64(resource),
 				c.customLabels.CohortGet(p.cohortName), c.roleTracker,
@@ -237,7 +237,7 @@ func (m activeSubtreeResourcesMemo) total(ch *cohort) resourceNode {
 		}
 		// An inactive CQ lends nothing, so only its usage above its own nominal quota borrows from active lenders.
 		for fr, usage := range cq.resourceNode.Usage {
-			total.Usage[fr] = total.Usage[fr].Add(resources.MaxAmount(resources.NewAmount(0), usage.Sub(cq.resourceNode.SubtreeQuota[fr])))
+			total.Usage[fr] = total.Usage[fr].Add(usage.Sub(cq.resourceNode.SubtreeQuota[fr]).NonNegative())
 		}
 	}
 
@@ -249,13 +249,20 @@ func (m activeSubtreeResourcesMemo) total(ch *cohort) resourceNode {
 	return total
 }
 
-// lendable returns the cohort's remaining quota in its subtree, excluding
-// inactive ClusterQueues as lenders at every depth.
+// lendable returns the cohort's unused quota that it can lend, excluding inactive
+// ClusterQueues as lenders at every depth.
+// When the cohort has a parent, the result is capped by its own lending limit.
 func (m activeSubtreeResourcesMemo) lendable(ch *cohort) resources.FlavorResourceQuantities {
 	subtree := m.total(ch)
 	lendable := make(resources.FlavorResourceQuantities, len(subtree.SubtreeQuota))
 	for fr, quota := range subtree.SubtreeQuota {
-		lendable[fr] = resources.MaxAmount(resources.NewAmount(0), quota.Sub(subtree.Usage[fr]))
+		avail := quota.Sub(subtree.Usage[fr]).NonNegative()
+		if ch.HasParent() {
+			if ll := subtree.Quotas[fr].LendingLimit; ll != nil {
+				avail = resources.MinAmount(*ll, avail)
+			}
+		}
+		lendable[fr] = avail
 	}
 	return lendable
 }

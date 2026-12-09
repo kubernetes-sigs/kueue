@@ -1272,16 +1272,12 @@ func TestClusterQueueUpdateAssignmentPlannerRequeue(t *testing.T) {
 	}
 }
 
-func TestRecordClusterQueueLendableResourceMetrics(t *testing.T) {
-	mkQuantity := func(v string) *resource.Quantity {
-		q := resource.MustParse(v)
-		return &q
-	}
-
+func TestRecordClusterQueueLendableUnusedQuotaMetrics(t *testing.T) {
 	testCases := map[string]struct {
 		addFlavor    bool
-		stopPolicy   *kueue.StopPolicy
-		lendingLimit *resource.Quantity
+		stopPolicy   kueue.StopPolicy
+		lendingLimit string
+		noCohort     bool
 		deleted      bool
 		usage        string
 		wantLendable float64
@@ -1293,38 +1289,44 @@ func TestRecordClusterQueueLendableResourceMetrics(t *testing.T) {
 		},
 		"active lending limit below nominal": {
 			addFlavor:    true,
-			lendingLimit: mkQuantity("6"),
+			lendingLimit: "6",
 			usage:        "4",
 			wantLendable: 6,
 		},
 		"active usage exceeds local quota": {
 			addFlavor:    true,
-			lendingLimit: mkQuantity("6"),
+			lendingLimit: "6",
 			usage:        "6",
 			wantLendable: 4,
 		},
 		"active lending limit zero": {
 			addFlavor:    true,
-			lendingLimit: mkQuantity("0"),
+			lendingLimit: "0",
 			usage:        "1",
 			wantLendable: 0,
 		},
 		"active fully utilized": {
 			addFlavor:    true,
-			lendingLimit: mkQuantity("6"),
+			lendingLimit: "6",
 			usage:        "10",
 			wantLendable: 0,
 		},
 		"active borrowing queue": {
 			addFlavor:    true,
-			lendingLimit: mkQuantity("6"),
+			lendingLimit: "6",
 			usage:        "12",
+			wantLendable: 0,
+		},
+		"active cluster queue without cohort reports zero": {
+			addFlavor:    true,
+			noCohort:     true,
+			usage:        "4",
 			wantLendable: 0,
 		},
 		"stopped cluster queue reports zero": {
 			addFlavor:    true,
-			stopPolicy:   func() *kueue.StopPolicy { sp := kueue.Hold; return &sp }(),
-			lendingLimit: mkQuantity("6"),
+			stopPolicy:   kueue.Hold,
+			lendingLimit: "6",
 			usage:        "1",
 			wantLendable: 0,
 		},
@@ -1345,15 +1347,16 @@ func TestRecordClusterQueueLendableResourceMetrics(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			ctx, log := utiltesting.ContextWithLog(t)
 
-			cq := utiltestingapi.MakeClusterQueue("lendable-cq").
-				Cohort("cohort").
-				ResourceGroup(*utiltestingapi.MakeFlavorQuotas("flavor").Resource(corev1.ResourceCPU, "10").Obj()).
-				Obj()
-			cq.Spec.StopPolicy = tc.stopPolicy
-			if tc.lendingLimit != nil {
-				cq.Spec.ResourceGroups[0].Flavors[0].Resources[0].LendingLimit = tc.lendingLimit
+			cqBuilder := utiltestingapi.MakeClusterQueue("lendable-cq").
+				ResourceGroup(*utiltestingapi.MakeFlavorQuotas("flavor").Resource(corev1.ResourceCPU, "10", "", tc.lendingLimit).Obj()).
+				Finalizers(kueue.ResourceInUseFinalizerName)
+			if !tc.noCohort {
+				cqBuilder = cqBuilder.Cohort("cohort")
 			}
-			cq.Finalizers = []string{kueue.ResourceInUseFinalizerName}
+			if tc.stopPolicy != "" {
+				cqBuilder = cqBuilder.StopPolicy(tc.stopPolicy)
+			}
+			cq := cqBuilder.Obj()
 
 			cl := utiltesting.NewClientBuilder().WithObjects(cq).WithStatusSubresource(cq).Build()
 			cqCache := schdcache.New(cl)
@@ -1394,12 +1397,12 @@ func TestRecordClusterQueueLendableResourceMetrics(t *testing.T) {
 					t.Fatalf("Reconcile failed: %v", err)
 				}
 			}
-			got := testingmetrics.CollectFilteredGaugeVec(metrics.ClusterQueueLendableResources, map[string]string{"cluster_queue": cq.Name})
+			got := testingmetrics.CollectFilteredGaugeVec(metrics.ClusterQueueLendableUnusedQuota, map[string]string{"cluster_queue": cq.Name})
 			if len(got) != 1 {
 				t.Fatalf("expected 1 lendable metric, got %d", len(got))
 			}
-			if got[0].Value != tc.wantLendable {
-				t.Fatalf("unexpected lendable value: got %v, want %v", got[0].Value, tc.wantLendable)
+			if diff := cmp.Diff(tc.wantLendable, got[0].Value); diff != "" {
+				t.Fatalf("unexpected lendable value (-want,+got):\n%s", diff)
 			}
 		})
 	}

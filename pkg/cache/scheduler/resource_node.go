@@ -263,7 +263,7 @@ func accumulateResourceNode(parent, child resourceNode) {
 		parent.SubtreeQuota[fr] = parent.SubtreeQuota[fr].Add(delta)
 	}
 	for fr, childUsage := range child.Usage {
-		delta := resources.MaxAmount(resources.NewAmount(0), childUsage.Sub(child.localQuota(fr)))
+		delta := childUsage.Sub(child.localQuota(fr)).NonNegative()
 		parent.Usage[fr] = parent.Usage[fr].Add(delta)
 	}
 }

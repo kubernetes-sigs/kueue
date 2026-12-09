@@ -329,28 +329,28 @@ func TestReportAndCleanupClusterQueueUsage(t *testing.T) {
 	expectFilteredMetricsCount(t, ClusterQueueResourceUsage, 0, "cluster_queue", "queue", "flavor", "flavor", "resource", "res2")
 }
 
-func TestReportAndCleanupClusterQueueLendableResources(t *testing.T) {
-	ReportClusterQueueLendableResources("cohort", "queue", "flavor", "res", 5, nil, nil)
-	ReportClusterQueueLendableResources("cohort", "queue", "flavor2", "res", 3, nil, nil)
+func TestReportAndCleanupClusterQueueLendableUnusedQuota(t *testing.T) {
+	ReportClusterQueueLendableUnusedQuota("cohort", "queue", "flavor", "res", 5, nil, nil)
+	ReportClusterQueueLendableUnusedQuota("cohort", "queue", "flavor2", "res", 3, nil, nil)
 
-	expectFilteredMetricsCount(t, ClusterQueueLendableResources, 2, "cluster_queue", "queue")
+	expectFilteredMetricsCount(t, ClusterQueueLendableUnusedQuota, 2, "cluster_queue", "queue")
 
 	ClearClusterQueueResourceMetrics("queue")
 
-	expectFilteredMetricsCount(t, ClusterQueueLendableResources, 0, "cluster_queue", "queue")
+	expectFilteredMetricsCount(t, ClusterQueueLendableUnusedQuota, 0, "cluster_queue", "queue")
 }
 
-func TestReportAndCleanupCohortLendableResources(t *testing.T) {
-	ReportCohortLendableResources("cohort", "flavor", corev1.ResourceCPU, 7, nil, nil)
-	ReportCohortLendableResources("cohort", "flavor2", corev1.ResourceCPU, 2, nil, nil)
+func TestReportAndCleanupCohortLendableUnusedQuota(t *testing.T) {
+	ReportCohortLendableUnusedQuota("cohort", "flavor", corev1.ResourceCPU, 7, nil, nil)
+	ReportCohortLendableUnusedQuota("cohort", "flavor2", corev1.ResourceCPU, 2, nil, nil)
 
-	expectFilteredMetricsCount(t, CohortLendableResources, 2, "cohort", "cohort")
+	expectFilteredMetricsCount(t, CohortLendableUnusedQuota, 2, "cohort", "cohort")
 
-	ClearCohortLendableResources("cohort", "flavor2", corev1.ResourceCPU)
-	expectFilteredMetricsCount(t, CohortLendableResources, 1, "cohort", "cohort")
+	ClearCohortLendableUnusedQuota("cohort", "flavor2", corev1.ResourceCPU)
+	expectFilteredMetricsCount(t, CohortLendableUnusedQuota, 1, "cohort", "cohort")
 
 	ClearCohortMetrics("cohort")
-	expectFilteredMetricsCount(t, CohortLendableResources, 0, "cohort", "cohort")
+	expectFilteredMetricsCount(t, CohortLendableUnusedQuota, 0, "cohort", "cohort")
 }
 
 func TestReportMultiKueueWorkloadDispatched(t *testing.T) {
