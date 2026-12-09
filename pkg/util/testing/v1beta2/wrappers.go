@@ -1292,6 +1292,11 @@ func (e *EffectiveQuotaStatusWrapper) Obj() *kueue.EffectiveQuotaStatus {
 	return &e.EffectiveQuotaStatus
 }
 
+// Clone returns a deep copy of the EffectiveQuotaStatusWrapper.
+func (e *EffectiveQuotaStatusWrapper) Clone() *EffectiveQuotaStatusWrapper {
+	return &EffectiveQuotaStatusWrapper{EffectiveQuotaStatus: *e.DeepCopy()}
+}
+
 // APIGroup sets the APIGroup of orchestratorRef.
 func (e *EffectiveQuotaStatusWrapper) APIGroup(apiGroup string) *EffectiveQuotaStatusWrapper {
 	e.OrchestratorRef.APIGroup = apiGroup
