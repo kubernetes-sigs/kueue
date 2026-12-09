@@ -280,6 +280,10 @@ func runScheduleForTASCases(t *testing.T, queues []kueue.LocalQueue, now time.Ti
 						}
 					}
 					for i := range testWls {
+						// An admitted Workload is not queued; a second pass reads it from the client.
+						if workload.HasQuotaReservation(&testWls[i]) {
+							continue
+						}
 						if resources, ok := tc.draResources[workload.Key(&testWls[i])]; ok {
 							if err := qManager.AddOrUpdateWorkload(ctx, log, &testWls[i], workload.WithPreprocessedDRAResources(resources, nil)); err != nil {
 								t.Fatalf("Queueing DRA workload %s: %v", testWls[i].Name, err)

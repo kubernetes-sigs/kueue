@@ -847,6 +847,12 @@
     lockToDefault: false
     preRelease: Alpha
     version: "0.20"
+- name: TASReplaceNodeOnDeviceTaintEviction
+  versionedSpecs:
+  - default: false
+    lockToDefault: false
+    preRelease: Alpha
+    version: "0.22"
 - name: TASReplaceNodeOnNodeTaints
   versionedSpecs:
   - default: true
