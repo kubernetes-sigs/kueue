@@ -393,6 +393,18 @@ func TestBuildVirtualPodGroups(t *testing.T) {
 				PodSets(*utiltestingapi.MakePodSet("main", 0).Obj()).
 				Obj(),
 		},
+		"zero-count PodSet with preferred topology does not block the workload": {
+			workload: utiltestingapi.MakeWorkload("wl-zero-pref", "default").
+				PodSets(
+					*utiltestingapi.MakePodSet("empty", 0).
+						PreferredTopologyRequest("cloud.com/rack").
+						Obj(),
+					*utiltestingapi.MakePodSet("main", 3).Obj(),
+				).Obj(),
+			wantPodGroups: []*schedulingv1beta1.PodGroup{
+				testPG("wl-zero-pref", "p.main", "", 3, ""),
+			},
+		},
 		"zero-count PodSet alongside non-zero PodSet": {
 			workload: utiltestingapi.MakeWorkload("wl-zero-mixed", "default").
 				PodSets(
