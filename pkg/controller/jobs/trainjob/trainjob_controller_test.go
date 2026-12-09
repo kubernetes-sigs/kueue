@@ -18,6 +18,7 @@ package trainjob
 
 import (
 	"context"
+	"sync"
 	"testing"
 	"time"
 
@@ -1060,4 +1061,35 @@ func TestReconciler(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestNewReconcilerConcurrent(t *testing.T) {
+	ctx, _ := utiltesting.ContextWithLog(t)
+
+	const workers = 4
+	clients := make([]client.Client, workers)
+	indexers := make([]client.FieldIndexer, workers)
+	for i := range workers {
+		clientBuilder := utiltesting.NewClientBuilder(kftrainerapi.AddToScheme, jobsetapi.AddToScheme)
+		indexers[i] = utiltesting.AsIndexer(clientBuilder)
+		clients[i] = clientBuilder.Build()
+	}
+
+	start := make(chan struct{})
+	var wg sync.WaitGroup
+	for i := range workers {
+		wg.Go(func() {
+			<-start
+			recorder := &utiltesting.EventRecorder{}
+			if _, err := NewReconciler(ctx, clients[i], indexers[i], recorder); err != nil {
+				t.Errorf("Error creating the reconciler: %v", err)
+			}
+		})
+		wg.Go(func() {
+			<-start
+			_ = getAvailableRuntimes()
+		})
+	}
+	close(start)
+	wg.Wait()
 }
