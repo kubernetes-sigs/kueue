@@ -312,10 +312,6 @@ func newClusterQueueImpl(ctx context.Context, cl *metrics.CustomLabels, wo workl
 		options.enableAdmissionFs, options.fsResWeights,
 		options.afsUsageLedger,
 	)
-	variantParents := newVariantParentCounts(cl)
-	variantParents.parentLabels = options.parentLabels
-	lqCounts := newLocalQueueCounts(cl)
-	lqCounts.parentLabels = options.parentLabels
 	return &ClusterQueue{
 		workloads: &PendingWorkloads{
 			customLabels:          cl,
@@ -326,9 +322,9 @@ func newClusterQueueImpl(ctx context.Context, cl *metrics.CustomLabels, wo workl
 			pendingResourcesTotal: make(map[corev1.ResourceName]resources.Amount),
 			variantResources:      newVariantPendingResources(),
 			schedulingHashes:      newSchedulingHashCounts(),
-			variantParents:        variantParents,
+			variantParents:        newVariantParentCounts(cl, options.parentLabels),
 			inflight:              make(map[workload.Reference]*workload.Info),
-			localQueueCounts:      lqCounts,
+			localQueueCounts:      newLocalQueueCounts(cl, options.parentLabels),
 		},
 		hashToBulkMoveReason:   make(map[workload.EquivalenceHash]QuotaReservedReason),
 		finishedWorkloads:      sets.New[workload.Reference](),

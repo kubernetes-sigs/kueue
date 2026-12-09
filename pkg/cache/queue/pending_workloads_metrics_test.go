@@ -724,7 +724,9 @@ func walkPendingBreakdown(cl *metrics.CustomLabels, parents *parentLabels, cq *C
 	count := func(tracker *metrics.LabelValsTracker, variants variantLabelCounts, wInfo *workload.Info) {
 		if lqRef == "" || utilqueue.KeyFromWorkload(wInfo.Obj) == lqRef {
 			metrics.TrackWorkload(cl, tracker, wInfo.Obj)
-			variants.add(cl, wInfo)
+			if key := variantParentKey(wInfo); key != "" {
+				variants.add(cl, key, wInfo)
+			}
 		}
 	}
 	for _, wInfo := range cq.workloads.active.List() {

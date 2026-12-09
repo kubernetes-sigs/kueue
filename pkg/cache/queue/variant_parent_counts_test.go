@@ -18,6 +18,7 @@ package queue
 
 import (
 	"fmt"
+	"maps"
 	"strings"
 	"sync"
 	"testing"
@@ -96,7 +97,7 @@ func TestVariantParentCountsExcess(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			features.SetFeatureGateDuringTest(t, features.ConcurrentAdmission, !tc.disableConcurrentAdmission)
 			_, log := utiltesting.ContextWithLog(t)
-			counts := newVariantParentCounts(nil)
+			counts := newVariantParentCounts(nil, nil)
 			pending := utiltestingapi.MakeWorkload("", defaultNamespace).Queue("lq").Creation(now)
 			for i, parent := range tc.active {
 				wl := pending.Clone().Name(fmt.Sprintf("active-%d", i))
@@ -611,7 +612,7 @@ func TestPendingBreakdownCountsEachParentOnce(t *testing.T) {
 			// Nothing is left behind once no workload is pending.
 			if pendingActive+pendingInadmissible == 0 {
 				vp, lqc := cq.workloads.variantParents, cq.workloads.localQueueCounts
-				leftover := len(vp.activeLabels) + len(vp.inadmissibleLabels) + len(vp.inflightLabels) + len(lqc.activeVariantLabels) + len(lqc.inadmissibleVariantLabels)
+				leftover := len(vp.parentCounts.activeLabels) + len(vp.parentCounts.inadmissibleLabels) + len(lqc.parentCounts)
 				if diff := cmp.Diff(0, leftover); diff != "" {
 					t.Errorf("Leftover per-Parent label trackers (-want,+got):\n%s", diff)
 				}
@@ -728,7 +729,7 @@ func TestPendingBreakdownWithoutWorkloadCustomLabels(t *testing.T) {
 				Obj()))
 			// No per-Parent label trackers are kept without Workload custom labels.
 			vp, lqc := cq.workloads.variantParents, cq.workloads.localQueueCounts
-			labelTrackers := len(vp.activeLabels) + len(vp.inadmissibleLabels) + len(vp.inflightLabels) + len(lqc.activeVariantLabels) + len(lqc.inadmissibleVariantLabels)
+			labelTrackers := len(vp.parentCounts.activeLabels) + len(vp.parentCounts.inadmissibleLabels) + len(lqc.parentCounts)
 			if diff := cmp.Diff(0, labelTrackers); diff != "" {
 				t.Errorf("Per-Parent label trackers after insertion (-want,+got):\n%s", diff)
 			}
@@ -736,14 +737,16 @@ func TestPendingBreakdownWithoutWorkloadCustomLabels(t *testing.T) {
 				t.Fatal("expected to pop a workload")
 			}
 			cq.requeueIfNotPresent(log, cq.Pop(), false, RequeueReasonGeneric, "")
-			labelTrackers = len(vp.activeLabels) + len(vp.inadmissibleLabels) + len(vp.inflightLabels) + len(lqc.activeVariantLabels) + len(lqc.inadmissibleVariantLabels)
+			labelTrackers = len(vp.parentCounts.activeLabels) + len(vp.parentCounts.inadmissibleLabels) + len(lqc.parentCounts)
 			if diff := cmp.Diff(0, labelTrackers); diff != "" {
 				t.Errorf("Per-Parent label trackers after status changes (-want,+got):\n%s", diff)
 			}
 
 			counts := cq.workloads.variantParents.parentCounts
-			if diff := cmp.Diff(0, counts.activeVariants.Total()+counts.inadmissibleVariants.Total()); diff != "" {
-				t.Errorf("ClusterQueue Parent counts Variants (-want,+got):\n%s", diff)
+			// The Variant trackers hold no label set at all, not even one with a zero count.
+			variantLabelSets := len(maps.Collect(counts.activeVariants.Iter())) + len(maps.Collect(counts.inadmissibleVariants.Iter()))
+			if diff := cmp.Diff(0, variantLabelSets); diff != "" {
+				t.Errorf("ClusterQueue Parent counts Variant label sets (-want,+got):\n%s", diff)
 			}
 			if diff := cmp.Diff(0, len(counts.counted)); diff != "" {
 				t.Errorf("ClusterQueue Parent counts Parents (-want,+got):\n%s", diff)
@@ -766,7 +769,7 @@ func TestPendingBreakdownWithoutWorkloadCustomLabels(t *testing.T) {
 			for i := range 3 {
 				cq.Delete(log, workload.NewReference(defaultNamespace, fmt.Sprintf("variant-%d", i)))
 			}
-			labelTrackers = len(vp.activeLabels) + len(vp.inadmissibleLabels) + len(vp.inflightLabels) + len(lqc.activeVariantLabels) + len(lqc.inadmissibleVariantLabels)
+			labelTrackers = len(vp.parentCounts.activeLabels) + len(vp.parentCounts.inadmissibleLabels) + len(lqc.parentCounts)
 			if diff := cmp.Diff(0, labelTrackers); diff != "" {
 				t.Errorf("Per-Parent label trackers after deletion (-want,+got):\n%s", diff)
 			}
