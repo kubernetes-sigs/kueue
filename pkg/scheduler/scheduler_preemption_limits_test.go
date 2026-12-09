@@ -156,30 +156,10 @@ func TestGetAssignmentsPreemption(t *testing.T) {
 	}
 }
 
-func TestSchedulePreemptionLimits(t *testing.T) {
-	features.SetFeatureGatesDuringTest(t, map[featuregate.Feature]bool{
-		features.ConfigurablePreemptions:      true,
-		features.ConfigurablePreemptionLimits: true,
-	})
+func TestScheduleConfigurablePreemption(t *testing.T) {
+	features.SetFeatureGateDuringTest(t, features.ConfigurablePreemptions, true)
 	now := time.Date(2026, time.January, 1, 0, 0, 0, 0, time.UTC)
-	fakeClock := testingclock.NewFakeClock(now)
 	ignoreEventMessageCmpOpts := cmp.Options{cmpopts.IgnoreFields(utiltesting.EventRecord{}, "Message")}
-
-	resourceFlavors := []*kueue.ResourceFlavor{
-		utiltestingapi.MakeResourceFlavor("default").Obj(),
-		utiltestingapi.MakeResourceFlavor("on-demand").Obj(),
-		utiltestingapi.MakeResourceFlavor("spot").Obj(),
-	}
-	preemptionCfg := utiltestingalpha.MakePreemptionConfig("limits-cfg").
-		Rule("within-cq", kueuealpha.InsufficientQuota,
-			utiltestingalpha.MakeCandidateSelector(kueuealpha.WithinClusterQueue).Obj(),
-		).
-		Obj()
-	perWorkloadLimit := utiltestingalpha.MakePreemptionLimit("per-workload", kueuealpha.ByPreempteeWorkloadLimitAggregation).
-		UID("per-workload-uid").
-		Limit(1).WindowSeconds(60).Obj()
-	vODConsumed := policy.ConsumedLimits{"per-workload": policy.NewConsumedLimit(perWorkloadLimit, "default/v-od")}
-	vSpotConsumed := policy.ConsumedLimits{"per-workload": policy.NewConsumedLimit(perWorkloadLimit, "default/v-spot")}
 
 	missingConfigMessage := "couldn't assign flavors to pod set main: insufficient unused quota for cpu in flavor default, 1 more needed; an error occurred while searching for preemption candidates. If the problem persists, contact your cluster administrator."
 	missingConfigIncoming := utiltestingapi.MakeWorkload("incoming", "default").Queue("missing-lq").Request(corev1.ResourceCPU, "1")
@@ -251,6 +231,43 @@ func TestSchedulePreemptionLimits(t *testing.T) {
 				utiltesting.MakeEventRecord("default", "incoming", "Admitted", corev1.EventTypeNormal).Obj(),
 			},
 		},
+	}
+
+	runScheduleTestCases(t, scheduleTestConfig{
+		resourceFlavors: []*kueue.ResourceFlavor{
+			utiltestingapi.MakeResourceFlavor("default").Obj(),
+			utiltestingapi.MakeResourceFlavor("spot").Obj(),
+		},
+		fakeClock: testingclock.NewFakeClock(now),
+	}, cases)
+}
+
+func TestSchedulePreemptionLimits(t *testing.T) {
+	features.SetFeatureGatesDuringTest(t, map[featuregate.Feature]bool{
+		features.ConfigurablePreemptions:      true,
+		features.ConfigurablePreemptionLimits: true,
+	})
+	now := time.Date(2026, time.January, 1, 0, 0, 0, 0, time.UTC)
+	fakeClock := testingclock.NewFakeClock(now)
+	ignoreEventMessageCmpOpts := cmp.Options{cmpopts.IgnoreFields(utiltesting.EventRecord{}, "Message")}
+
+	resourceFlavors := []*kueue.ResourceFlavor{
+		utiltestingapi.MakeResourceFlavor("default").Obj(),
+		utiltestingapi.MakeResourceFlavor("on-demand").Obj(),
+		utiltestingapi.MakeResourceFlavor("spot").Obj(),
+	}
+	preemptionCfg := utiltestingalpha.MakePreemptionConfig("limits-cfg").
+		Rule("within-cq", kueuealpha.InsufficientQuota,
+			utiltestingalpha.MakeCandidateSelector(kueuealpha.WithinClusterQueue).Obj(),
+		).
+		Obj()
+	perWorkloadLimit := utiltestingalpha.MakePreemptionLimit("per-workload", kueuealpha.ByPreempteeWorkloadLimitAggregation).
+		UID("per-workload-uid").
+		Limit(1).WindowSeconds(60).Obj()
+	vODConsumed := policy.ConsumedLimits{"per-workload": policy.NewConsumedLimit(perWorkloadLimit, "default/v-od")}
+	vSpotConsumed := policy.ConsumedLimits{"per-workload": policy.NewConsumedLimit(perWorkloadLimit, "default/v-spot")}
+
+	cases := map[string]scheduleTestCase{
 		"PreemptionLimits are ignored when ConfigurablePreemptionLimits feature gate is disabled": {
 			featureGates: map[featuregate.Feature]bool{
 				features.ConfigurablePreemptionLimits: false,
