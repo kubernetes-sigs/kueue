@@ -1738,16 +1738,13 @@ func SetFeatureGateDuringTest(tb testing.TB, f featuregate.Feature, value bool) 
 	SetFeatureGatesDuringTest(tb, map[featuregate.Feature]bool{f: value})
 }
 
+// SetFeatureGatesDuringTest sets the given feature gates, with their dependencies,
+// and restores them at test cleanup. Nil or empty overrides do nothing; tests that
+// change the registry directly should call RestoreFeatureGatesAfterTest.
 func SetFeatureGatesDuringTest(tb testing.TB, featureGates map[featuregate.Feature]bool) {
 	tb.Helper()
-	if utilfeature.DefaultMutableFeatureGate.ExplicitlySet("AllAlpha") || utilfeature.DefaultMutableFeatureGate.ExplicitlySet("AllBeta") {
-		// ResetFeatureValueToDefault also drops values inherited from aggregate
-		// gates. Recompute those values after the per-feature cleanup below.
-		tb.Cleanup(func() {
-			if err := utilfeature.DefaultMutableFeatureGate.SetFromMap(nil); err != nil {
-				tb.Errorf("error restoring inherited feature values: %v", err)
-			}
-		})
+	if len(featureGates) == 0 {
+		return
 	}
 	overrides := make(map[featuregate.Feature]bool)
 	var enableWithDependencies func(fg featuregate.Feature)
@@ -1784,13 +1781,12 @@ func SetFeatureGatesDuringTest(tb testing.TB, featureGates map[featuregate.Featu
 	// Re-apply explicit caller choices so caller intent is never silently overwritten
 	maps.Copy(overrides, featureGates)
 
-	// Snapshot only overridden gates for ordinary updates. Empty overrides guard
-	// direct registry changes, and aggregate overrides can affect every unset
-	// alpha/beta feature, so both require a complete snapshot.
+	// Aggregate overrides can affect every unset alpha/beta feature, so they
+	// require a complete snapshot.
 	var restoreGates []featuregate.Feature
 	_, allAlpha := overrides["AllAlpha"]
 	_, allBeta := overrides["AllBeta"]
-	if len(overrides) == 0 || allAlpha || allBeta {
+	if allAlpha || allBeta {
 		for fg := range utilfeature.DefaultMutableFeatureGate.GetAll() {
 			restoreGates = append(restoreGates, fg)
 		}
@@ -1798,6 +1794,37 @@ func SetFeatureGatesDuringTest(tb testing.TB, featureGates map[featuregate.Featu
 		for fg := range overrides {
 			restoreGates = append(restoreGates, fg)
 		}
+	}
+	restoreFeatureGatesAfterTest(tb, restoreGates)
+	stringValues := make(map[string]bool, len(overrides))
+	for fg, enabled := range overrides {
+		stringValues[string(fg)] = enabled
+	}
+	if err := utilfeature.DefaultMutableFeatureGate.SetFromMap(stringValues); err != nil {
+		tb.Fatalf("Failed to set feature gates: %v", err)
+	}
+}
+
+// RestoreFeatureGatesAfterTest restores the registry after tests that mutate it directly.
+func RestoreFeatureGatesAfterTest(tb testing.TB) {
+	tb.Helper()
+	var gates []featuregate.Feature
+	for fg := range utilfeature.DefaultMutableFeatureGate.GetAll() {
+		gates = append(gates, fg)
+	}
+	restoreFeatureGatesAfterTest(tb, gates)
+}
+
+func restoreFeatureGatesAfterTest(tb testing.TB, restoreGates []featuregate.Feature) {
+	tb.Helper()
+	if utilfeature.DefaultMutableFeatureGate.ExplicitlySet("AllAlpha") || utilfeature.DefaultMutableFeatureGate.ExplicitlySet("AllBeta") {
+		// ResetFeatureValueToDefault also drops values inherited from aggregate
+		// gates. Recompute those values after the per-feature cleanup below.
+		tb.Cleanup(func() {
+			if err := utilfeature.DefaultMutableFeatureGate.SetFromMap(nil); err != nil {
+				tb.Errorf("error restoring inherited feature values: %v", err)
+			}
+		})
 	}
 	originalValues := make(map[string]bool, len(restoreGates))
 	var originalUnset []featuregate.Feature
@@ -1819,16 +1846,6 @@ func SetFeatureGatesDuringTest(tb testing.TB, featureGates map[featuregate.Featu
 			}
 		}
 	})
-	if len(overrides) == 0 {
-		return
-	}
-	stringValues := make(map[string]bool, len(overrides))
-	for fg, enabled := range overrides {
-		stringValues[string(fg)] = enabled
-	}
-	if err := utilfeature.DefaultMutableFeatureGate.SetFromMap(stringValues); err != nil {
-		tb.Fatalf("Failed to set feature gates: %v", err)
-	}
 }
 
 // Enabled is helper for `utilfeature.DefaultFeatureGate.Enabled()`

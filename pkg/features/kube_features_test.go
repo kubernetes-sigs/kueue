@@ -98,12 +98,7 @@ func TestSetFeatureGatesDuringTest(t *testing.T) {
 			input:     map[featuregate.Feature]bool{ConfigurablePreemptionLimits: false},
 			wantState: map[featuregate.Feature]bool{ConfigurablePreemptionLimits: false},
 		},
-		"nil overrides guard direct registry changes": {
-			directInput: map[string]bool{string(PartialAdmission): false},
-			wantState:   map[featuregate.Feature]bool{PartialAdmission: false},
-		},
-		"empty overrides guard direct registry changes": {
-			input:       map[featuregate.Feature]bool{},
+		"RestoreFeatureGatesAfterTest guards direct registry changes": {
 			directInput: map[string]bool{string(PartialAdmission): false},
 			wantState:   map[featuregate.Feature]bool{PartialAdmission: false},
 		},
@@ -185,7 +180,7 @@ func TestSetFeatureGatesDuringTest(t *testing.T) {
 	for name, tc := range cases {
 		t.Run(name, func(t *testing.T) {
 			if tc.directInitial != nil {
-				SetFeatureGatesDuringTest(t, nil)
+				RestoreFeatureGatesAfterTest(t)
 				if err := utilfeature.DefaultMutableFeatureGate.SetFromMap(tc.directInitial); err != nil {
 					t.Fatalf("failed to initialize inherited feature values: %v", err)
 				}
@@ -195,6 +190,9 @@ func TestSetFeatureGatesDuringTest(t *testing.T) {
 			}
 			before := snapshot()
 			t.Run("override", func(t *testing.T) {
+				if tc.directInput != nil {
+					RestoreFeatureGatesAfterTest(t)
+				}
 				SetFeatureGatesDuringTest(t, tc.input)
 				if tc.directInput != nil {
 					if err := utilfeature.DefaultMutableFeatureGate.SetFromMap(tc.directInput); err != nil {
@@ -223,6 +221,27 @@ func TestSetFeatureGatesDuringTest(t *testing.T) {
 			})
 			if diff := cmp.Diff(before, snapshot(), cmp.AllowUnexported(gateState{})); diff != "" {
 				t.Errorf("overrides leaked feature gate state (-before,+after):\n%s", diff)
+			}
+		})
+	}
+}
+
+func TestEmptyFeatureGateOverridesDoNotRestore(t *testing.T) {
+	for name, overrides := range map[string]map[featuregate.Feature]bool{
+		"nil":   nil,
+		"empty": {},
+	} {
+		t.Run(name, func(t *testing.T) {
+			RestoreFeatureGatesAfterTest(t)
+			want := !Enabled(PartialAdmission)
+			t.Run("empty overrides", func(t *testing.T) {
+				SetFeatureGatesDuringTest(t, overrides)
+				if err := utilfeature.DefaultMutableFeatureGate.SetFromMap(map[string]bool{string(PartialAdmission): want}); err != nil {
+					t.Fatal(err)
+				}
+			})
+			if got := Enabled(PartialAdmission); got != want {
+				t.Errorf("empty overrides restored a direct change: got %v, want %v", got, want)
 			}
 		})
 	}
