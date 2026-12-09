@@ -87,6 +87,7 @@ aliases:
   agent-approvers:
     - amy
     - kannon92
+    - vladikkuzn
   agent-reviewers:
     - vladikkuzn
     - amy
