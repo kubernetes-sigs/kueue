@@ -91,9 +91,9 @@ func (w *TrainJobWebhook) Default(ctx context.Context, obj *kftrainerapi.TrainJo
 	if err := w.integrationManager.ApplyDefaultForSuspend(ctx, trainJob, w.client, w.manageJobsWithoutQueueName, w.managedJobsNamespaceSelector); err != nil {
 		return err
 	}
-	if runtimepatch.KueueRuntimePatch((*kftrainerapi.TrainJob)(trainJob)) == nil {
+	if runtimepatch.KueueManaged((*kftrainerapi.TrainJob)(trainJob)) == nil {
 		trainJob.Spec.RuntimePatches = append(trainJob.Spec.RuntimePatches, kftrainerapi.RuntimePatch{
-			Manager: runtimepatch.KueueRuntimePatchManager,
+			Manager: runtimepatch.KueueManagerName,
 			TrainingRuntimeSpec: &kftrainerapi.TrainingRuntimeSpecPatch{
 				Template: &kftrainerapi.JobSetTemplatePatch{
 					Spec: &kftrainerapi.JobSetSpecPatch{},
