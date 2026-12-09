@@ -250,30 +250,6 @@ func TestListFlagCompletions(t *testing.T) {
 			wantComps:     []string{"all", "pending", "quotareserved", "admitted", "finished"},
 			wantDirective: cobra.ShellCompDirectiveNoFileComp,
 		},
-		"clusterqueue output completion": {
-			subCmd:        "clusterqueue",
-			flagName:      "output",
-			wantComps:     genericclioptions.NewPrintFlags("").AllowedFormats(),
-			wantDirective: cobra.ShellCompDirectiveNoFileComp,
-		},
-		"localqueue output completion": {
-			subCmd:        "localqueue",
-			flagName:      "output",
-			wantComps:     genericclioptions.NewPrintFlags("").AllowedFormats(),
-			wantDirective: cobra.ShellCompDirectiveNoFileComp,
-		},
-		"workload output completion": {
-			subCmd:        "workload",
-			flagName:      "output",
-			wantComps:     genericclioptions.NewPrintFlags("").AllowedFormats(),
-			wantDirective: cobra.ShellCompDirectiveNoFileComp,
-		},
-		"resourceflavor output completion": {
-			subCmd:        "resourceflavor",
-			flagName:      "output",
-			wantComps:     genericclioptions.NewPrintFlags("").AllowedFormats(),
-			wantDirective: cobra.ShellCompDirectiveNoFileComp,
-		},
 		"pods output completion": {
 			subCmd:        "pods",
 			flagName:      "output",

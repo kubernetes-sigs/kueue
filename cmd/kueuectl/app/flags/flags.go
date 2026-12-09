@@ -40,9 +40,6 @@ func AddDryRunFlag(cmd *cobra.Command) {
 // AddPrintFlags adds print flags to a command and registers shell completion for --output.
 func AddPrintFlags(cmd *cobra.Command, printFlags *genericclioptions.PrintFlags, extraFormats ...string) {
 	printFlags.AddFlags(cmd)
-	if cmd.Flags().Lookup("output") == nil {
-		return
-	}
 	formats := append(printFlags.AllowedFormats(), extraFormats...)
 	cobra.CheckErr(cmd.RegisterFlagCompletionFunc("output", cobra.FixedCompletions(formats, cobra.ShellCompDirectiveNoFileComp)))
 }

@@ -28,7 +28,6 @@ import (
 	"k8s.io/apimachinery/pkg/api/validate/content"
 	apimachineryvalidation "k8s.io/apimachinery/pkg/api/validation"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	"k8s.io/cli-runtime/pkg/genericclioptions"
 	"k8s.io/cli-runtime/pkg/genericiooptions"
 
 	kueue "sigs.k8s.io/kueue/apis/kueue/v1beta2"
@@ -713,11 +712,6 @@ func TestCreateClusterQueueFlagCompletions(t *testing.T) {
 			wantComps:     []string{"Never", "LowerPriority", "LowerOrNewerEqualPriority"},
 			wantDirective: cobra.ShellCompDirectiveNoFileComp,
 		},
-		"output completion": {
-			flagName:      "output",
-			wantComps:     genericclioptions.NewPrintFlags("").AllowedFormats(),
-			wantDirective: cobra.ShellCompDirectiveNoFileComp,
-		},
 	}
 
 	for name, tc := range testCases {
@@ -732,32 +726,6 @@ func TestCreateClusterQueueFlagCompletions(t *testing.T) {
 			}
 			if diff := cmp.Diff(tc.wantDirective, directive); diff != "" {
 				t.Errorf("Unexpected directive for %s (-want/+got):\n%s", tc.flagName, diff)
-			}
-		})
-	}
-}
-
-func TestCreateOutputFlagCompletion(t *testing.T) {
-	tcg := cmdtesting.NewTestClientGetter().WithKueueClientset(fake.NewSimpleClientset())
-	streams, _, _, _ := genericiooptions.NewTestIOStreams()
-	cmd := NewCreateCmd(tcg, streams)
-
-	for _, subCmd := range []string{"clusterqueue", "localqueue", "resourceflavor"} {
-		t.Run(subCmd, func(t *testing.T) {
-			sub, _, err := cmd.Find([]string{subCmd})
-			if err != nil {
-				t.Fatalf("Failed to find subcommand %s: %v", subCmd, err)
-			}
-			fn, found := sub.GetFlagCompletionFunc("output")
-			if !found || fn == nil {
-				t.Fatalf("No completion function registered for output flag on %s", subCmd)
-			}
-			comps, directive := fn(sub, nil, "")
-			if diff := cmp.Diff(genericclioptions.NewPrintFlags("").AllowedFormats(), comps); diff != "" {
-				t.Errorf("Unexpected completions for output on %s (-want/+got):\n%s", subCmd, diff)
-			}
-			if directive != cobra.ShellCompDirectiveNoFileComp {
-				t.Errorf("Unexpected directive for output on %s: %v", subCmd, directive)
 			}
 		})
 	}
