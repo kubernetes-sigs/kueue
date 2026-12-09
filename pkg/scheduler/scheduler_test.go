@@ -185,6 +185,12 @@ type scheduleTestConfig struct {
 	unorderedWorkloads bool
 }
 
+func (s *Scheduler) scheduleIfReady(ctx context.Context) {
+	if s.queues.HasReadyHeadsForTest() {
+		s.schedule(ctx)
+	}
+}
+
 // runScheduleTestCases runs the shared "build client → schedule → assert" procedure for
 // the core scheduling tests, including the WorkloadRequestUseMergePatch on/off double run.
 func runScheduleTestCases(t *testing.T, cfg scheduleTestConfig, cases map[string]scheduleTestCase) {
@@ -354,7 +360,7 @@ func runScheduleTestCases(t *testing.T, cfg scheduleTestConfig, cases map[string
 							rawSnapshots[info.Obj] = info.Obj.DeepCopy()
 						}
 					}
-					scheduler.schedule(ctx)
+					scheduler.scheduleIfReady(ctx)
 					wg.Wait()
 					if observedLogs != nil {
 						gotLogs := make(map[string]int)

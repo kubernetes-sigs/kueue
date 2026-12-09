@@ -14749,7 +14749,7 @@ func TestSecondPassAdmissionWriteNotFoundDropsWorkload(t *testing.T) {
 			go cqCache.CleanUpOnContext(ctx)
 			go qManager.CleanUpOnContext(ctx)
 
-			scheduler.schedule(ctx)
+			scheduler.scheduleIfReady(ctx)
 			wg.Wait()
 
 			if statusWrites != 1 {
@@ -14767,7 +14767,7 @@ func TestSecondPassAdmissionWriteNotFoundDropsWorkload(t *testing.T) {
 
 			// A deleted workload must not be requeued, so no later pass writes it again.
 			fakeClock.Step(time.Minute)
-			scheduler.schedule(ctx)
+			scheduler.scheduleIfReady(ctx)
 			wg.Wait()
 
 			if statusWrites != 1 {
