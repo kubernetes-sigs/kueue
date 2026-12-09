@@ -27,6 +27,7 @@ import (
 
 	kueue "sigs.k8s.io/kueue/apis/kueue/v1beta2"
 	utilpod "sigs.k8s.io/kueue/pkg/util/pod"
+	utiltestingapi "sigs.k8s.io/kueue/pkg/util/testing/v1beta2"
 	testingpod "sigs.k8s.io/kueue/pkg/util/testingjobs/pod"
 )
 
@@ -220,23 +221,20 @@ func TestIndexesForPod(t *testing.T) {
 }
 
 func TestPodSetRankOffsets(t *testing.T) {
-	makePsa := func(name kueue.PodSetReference, count int32) kueue.PodSetAssignment {
-		return kueue.PodSetAssignment{Name: name, Count: new(count)}
-	}
-	groupedRequest := func(group string) *kueue.PodSetTopologyRequest {
-		return &kueue.PodSetTopologyRequest{PodSetGroupName: new(group)}
-	}
 	cases := map[string]struct {
 		psas                    []kueue.PodSetAssignment
 		psNameToTopologyRequest map[kueue.PodSetReference]*kueue.PodSetTopologyRequest
 		want                    map[kueue.PodSetReference]int32
 	}{
 		"single PodSet without a group": {
-			psas: []kueue.PodSetAssignment{makePsa("main", 4)},
+			psas: []kueue.PodSetAssignment{utiltestingapi.MakePodSetAssignment("main").Count(4).Obj()},
 			want: map[kueue.PodSetReference]int32{"main": 0},
 		},
 		"multiple PodSets without groups get independent zero offsets": {
-			psas: []kueue.PodSetAssignment{makePsa("driver", 1), makePsa("executor", 4)},
+			psas: []kueue.PodSetAssignment{
+				utiltestingapi.MakePodSetAssignment("driver").Count(1).Obj(),
+				utiltestingapi.MakePodSetAssignment("executor").Count(4).Obj(),
+			},
 			psNameToTopologyRequest: map[kueue.PodSetReference]*kueue.PodSetTopologyRequest{
 				"driver":   {},
 				"executor": {},
@@ -244,26 +242,36 @@ func TestPodSetRankOffsets(t *testing.T) {
 			want: map[kueue.PodSetReference]int32{"driver": 0, "executor": 0},
 		},
 		"grouped leader and workers: workers offset by leader count": {
-			psas: []kueue.PodSetAssignment{makePsa("leader", 1), makePsa("workers", 4)},
+			psas: []kueue.PodSetAssignment{
+				utiltestingapi.MakePodSetAssignment("leader").Count(1).Obj(),
+				utiltestingapi.MakePodSetAssignment("workers").Count(4).Obj(),
+			},
 			psNameToTopologyRequest: map[kueue.PodSetReference]*kueue.PodSetTopologyRequest{
-				"leader":  groupedRequest("lws-group"),
-				"workers": groupedRequest("lws-group"),
+				"leader":  {PodSetGroupName: new("lws-group")},
+				"workers": {PodSetGroupName: new("lws-group")},
 			},
 			want: map[kueue.PodSetReference]int32{"leader": 0, "workers": 1},
 		},
 		"grouped PodSets listed larger-first: smaller still gets offset 0": {
-			psas: []kueue.PodSetAssignment{makePsa("workers", 4), makePsa("leader", 1)},
+			psas: []kueue.PodSetAssignment{
+				utiltestingapi.MakePodSetAssignment("workers").Count(4).Obj(),
+				utiltestingapi.MakePodSetAssignment("leader").Count(1).Obj(),
+			},
 			psNameToTopologyRequest: map[kueue.PodSetReference]*kueue.PodSetTopologyRequest{
-				"leader":  groupedRequest("lws-group"),
-				"workers": groupedRequest("lws-group"),
+				"leader":  {PodSetGroupName: new("lws-group")},
+				"workers": {PodSetGroupName: new("lws-group")},
 			},
 			want: map[kueue.PodSetReference]int32{"leader": 0, "workers": 1},
 		},
 		"grouped pair next to an independent PodSet": {
-			psas: []kueue.PodSetAssignment{makePsa("leader", 1), makePsa("workers", 4), makePsa("main", 2)},
+			psas: []kueue.PodSetAssignment{
+				utiltestingapi.MakePodSetAssignment("leader").Count(1).Obj(),
+				utiltestingapi.MakePodSetAssignment("workers").Count(4).Obj(),
+				utiltestingapi.MakePodSetAssignment("main").Count(2).Obj(),
+			},
 			psNameToTopologyRequest: map[kueue.PodSetReference]*kueue.PodSetTopologyRequest{
-				"leader":  groupedRequest("lws-group"),
-				"workers": groupedRequest("lws-group"),
+				"leader":  {PodSetGroupName: new("lws-group")},
+				"workers": {PodSetGroupName: new("lws-group")},
 				"main":    {},
 			},
 			want: map[kueue.PodSetReference]int32{"leader": 0, "workers": 1, "main": 0},
