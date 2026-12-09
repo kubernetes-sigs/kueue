@@ -34,12 +34,12 @@ import (
 	qcache "sigs.k8s.io/kueue/pkg/cache/queue"
 	schdcache "sigs.k8s.io/kueue/pkg/cache/scheduler"
 	controllerconstants "sigs.k8s.io/kueue/pkg/controller/constants"
+	"sigs.k8s.io/kueue/pkg/controller/jobs/trainjob/runtimepatch"
 	"sigs.k8s.io/kueue/pkg/features"
 	utiltesting "sigs.k8s.io/kueue/pkg/util/testing"
 	utiltestingapi "sigs.k8s.io/kueue/pkg/util/testing/v1beta2"
 	testingjobset "sigs.k8s.io/kueue/pkg/util/testingjobs/jobset"
 	testingtrainjob "sigs.k8s.io/kueue/pkg/util/testingjobs/trainjob"
-	utiltrainjob "sigs.k8s.io/kueue/pkg/util/trainjob"
 )
 
 var (
@@ -85,7 +85,7 @@ func TestValidateCreate(t *testing.T) {
 		"valid topology request in RuntimePatch": {
 			clusterTrainingRuntime: testCtr,
 			trainJob: testTrainJob.Clone().RuntimePatches([]kftrainerapi.RuntimePatch{
-				testingtrainjob.MakeRuntimePatch(utiltrainjob.KueueRuntimePatchManager).
+				testingtrainjob.MakeRuntimePatch(runtimepatch.KueueRuntimePatchManager).
 					ReplicatedJobs(
 						testingtrainjob.MakeReplicatedJobPatch("node").
 							PodAnnotation(kueue.PodSetRequiredTopologyAnnotation, "cloud.com/block").
@@ -110,7 +110,7 @@ func TestValidateCreate(t *testing.T) {
 		"invalid topology request in TrainJob": {
 			clusterTrainingRuntime: testCtr,
 			trainJob: testTrainJob.Clone().RuntimePatches([]kftrainerapi.RuntimePatch{
-				testingtrainjob.MakeRuntimePatch(utiltrainjob.KueueRuntimePatchManager).
+				testingtrainjob.MakeRuntimePatch(runtimepatch.KueueRuntimePatchManager).
 					ReplicatedJobs(
 						testingtrainjob.MakeReplicatedJobPatch("node").
 							PodAnnotation(kueue.PodSetPreferredTopologyAnnotation, "cloud.com/block").
@@ -147,7 +147,7 @@ func TestValidateCreate(t *testing.T) {
 		"invalid slice topology request - slice size larger than number of podsets": {
 			clusterTrainingRuntime: testCtr,
 			trainJob: testTrainJob.Clone().RuntimePatches([]kftrainerapi.RuntimePatch{
-				testingtrainjob.MakeRuntimePatch(utiltrainjob.KueueRuntimePatchManager).
+				testingtrainjob.MakeRuntimePatch(runtimepatch.KueueRuntimePatchManager).
 					ReplicatedJobs(
 						testingtrainjob.MakeReplicatedJobPatch("node").
 							PodAnnotation(kueue.PodSetRequiredTopologyAnnotation, "cloud.com/block").
@@ -196,13 +196,13 @@ func TestDefault(t *testing.T) {
 	testLocalQueue := utiltestingapi.MakeLocalQueue("local-queue", testNamespace.Name).ClusterQueue(testClusterQueue.Obj().Name)
 	testTrainJob := testingtrainjob.MakeTrainJob("trainjob", testNamespace.Name).Suspend(false)
 	testExpectedTrainJob := testTrainJob.Clone().RuntimePatches([]kftrainerapi.RuntimePatch{
-		testingtrainjob.MakeRuntimePatch(utiltrainjob.KueueRuntimePatchManager).Obj(),
+		testingtrainjob.MakeRuntimePatch(runtimepatch.KueueRuntimePatchManager).Obj(),
 	})
 	userRuntimePatch := testingtrainjob.MakeRuntimePatch("example.com/user-manager").Obj()
 	testTrainJobWithUserRuntimePatch := testTrainJob.Clone().RuntimePatches([]kftrainerapi.RuntimePatch{userRuntimePatch})
 	testTrainJobWithRuntimePatch := testTrainJob.Clone().RuntimePatches([]kftrainerapi.RuntimePatch{
 		userRuntimePatch,
-		testingtrainjob.MakeRuntimePatch(utiltrainjob.KueueRuntimePatchManager).
+		testingtrainjob.MakeRuntimePatch(runtimepatch.KueueRuntimePatchManager).
 			Annotation("example.com/key", "value").
 			Obj(),
 	})
@@ -243,7 +243,7 @@ func TestDefault(t *testing.T) {
 			trainJob: testTrainJobWithUserRuntimePatch.DeepCopy(),
 			wantTrainJob: testTrainJobWithUserRuntimePatch.Clone().RuntimePatches([]kftrainerapi.RuntimePatch{
 				userRuntimePatch,
-				testingtrainjob.MakeRuntimePatch(utiltrainjob.KueueRuntimePatchManager).Obj(),
+				testingtrainjob.MakeRuntimePatch(runtimepatch.KueueRuntimePatchManager).Obj(),
 			}).Obj(),
 		},
 		"should preserve an existing Kueue runtime patch without adding a duplicate": {
