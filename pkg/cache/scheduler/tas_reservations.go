@@ -38,13 +38,13 @@ type tasReservation struct {
 	hostnamesByPodSet map[kueue.PodSetReference]sets.Set[string]
 }
 
-func (r tasReservation) covers(pod tasPodUsageValue) bool {
+func (r tasReservation) covers(pod *tasPodUsageValue) bool {
 	return r.owners.covers(pod) && !r.assignedElsewhere(pod)
 }
 
 // assignedElsewhere reports whether the assignment excludes the hostname
 // recorded by TAS in the Pod's node selector.
-func (r tasReservation) assignedElsewhere(pod tasPodUsageValue) bool {
+func (r tasReservation) assignedElsewhere(pod *tasPodUsageValue) bool {
 	hostname := pod.nodeSelectorHostname
 	if hostname == "" || len(r.hostnamesByPodSet) == 0 {
 		return false
@@ -145,7 +145,7 @@ func (r tasReservations) unlist(key, ref workload.Reference) {
 
 // covers reports whether a reservation listed under the Workload reference or
 // the slice reference of the Pod covers it.
-func (r tasReservations) covers(pod tasPodUsageValue) bool {
+func (r tasReservations) covers(pod *tasPodUsageValue) bool {
 	for _, ref := range pod.workloadRefs {
 		if ref == "" {
 			continue
