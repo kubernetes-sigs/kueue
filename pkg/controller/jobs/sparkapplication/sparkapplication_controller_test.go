@@ -33,7 +33,6 @@ import (
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/labels"
-	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/component-base/featuregate"
 	testingclock "k8s.io/utils/clock/testing"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -1681,7 +1680,7 @@ func TestReconciler(t *testing.T) {
 	now := time.Now().Truncate(time.Second)
 
 	testNamespace := utiltesting.MakeNamespaceWrapper("ns").Label(corev1.LabelMetadataName, "ns").Obj()
-	const testSparkAppUID types.UID = "test-sparkapp-uid"
+	const testSparkAppUID = "test-sparkapp-uid"
 	testSparkApp := sparkapplicationtesting.MakeSparkApplication("test-sparkapp", testNamespace.Name)
 
 	// readyExecutorPods are the n executor pods of s, running and ready, from which
@@ -1735,16 +1734,16 @@ func TestReconciler(t *testing.T) {
 	// SparkApp variants used by the PodsReady cases.
 	// No ExecutorState entries: the Spark Operator flips AppState to Running
 	// as soon as the driver starts, before executors report ready.
-	sparkAppDriverRunningOnly := testSparkApp.Clone().UID(string(testSparkAppUID)).
+	sparkAppDriverRunningOnly := testSparkApp.Clone().UID(testSparkAppUID).
 		ExecutorInstances(2).AppState(sparkappv1beta2.ApplicationStateRunning).Obj()
-	sparkAppAllExecutorsReady := testSparkApp.Clone().UID(string(testSparkAppUID)).
+	sparkAppAllExecutorsReady := testSparkApp.Clone().UID(testSparkAppUID).
 		ExecutorInstances(2).AppState(sparkappv1beta2.ApplicationStateRunning).
 		ExecutorState("test-sparkapp-exec-1", sparkappv1beta2.ExecutorStateRunning).
 		ExecutorState("test-sparkapp-exec-2", sparkappv1beta2.ExecutorStateRunning).
 		SubmissionID("sub-1").Obj()
 	// Dynamic allocation variant: Instances=10, MinExecutors=5, 5 executors Running.
 	// PodsReady should use MinExecutors (5) as the expected count, not Instances (10).
-	sparkAppDynamicAllocation := testSparkApp.Clone().UID(string(testSparkAppUID)).
+	sparkAppDynamicAllocation := testSparkApp.Clone().UID(testSparkAppUID).
 		ExecutorInstances(10).AppState(sparkappv1beta2.ApplicationStateRunning).
 		ExecutorState("test-sparkapp-exec-1", sparkappv1beta2.ExecutorStateRunning).
 		ExecutorState("test-sparkapp-exec-2", sparkappv1beta2.ExecutorStateRunning).
@@ -1764,7 +1763,7 @@ func TestReconciler(t *testing.T) {
 		return &utiltestingapi.MakePodSet(name, 1).InitContainers(*c).Obj().Template
 	}
 	runningApp := func() *sparkapplicationtesting.SparkApplicationWrapper {
-		return testSparkApp.Clone().UID(string(testSparkAppUID)).Queue("q").SparkVersion("3.5.0").
+		return testSparkApp.Clone().UID(testSparkAppUID).Queue("q").SparkVersion("3.5.0").
 			Suspend(false).AppState(sparkappv1beta2.ApplicationStateRunning)
 	}
 	legacy := makeAdmittedWorkload(runningApp().ExecutorInitContainers(*roleInit).Obj()).Obj()
