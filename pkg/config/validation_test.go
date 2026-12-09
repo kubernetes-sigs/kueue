@@ -4012,7 +4012,7 @@ func TestLoadAndValidateFeatureGates(t *testing.T) {
 			// LoadAndValidateFeatureGates mutates the process-wide gate state.
 			// Capture it here so each case starts from the real defaults, then
 			// restore it after the subtest.
-			features.SetFeatureGatesDuringTest(t, nil)
+			features.RestoreFeatureGatesAfterTest(t)
 			got := LoadAndValidateFeatureGates(tc.featureGatesCLI, tc.featureGateMap)
 			// Ignore "Detail" field when multiple feature gate dependency errors occur (or when ignoreDetail is set/Detail is empty),
 			// because k8s.io/component-base/featuregate iterates over internal Go maps,
@@ -4029,7 +4029,7 @@ func TestLoadAndValidateFeatureGates(t *testing.T) {
 }
 
 func TestAllAlphaFeatureGates(t *testing.T) {
-	features.SetFeatureGatesDuringTest(t, nil)
+	features.RestoreFeatureGatesAfterTest(t)
 	errs := LoadAndValidateFeatureGates("AllAlpha=true,AllBeta=true,DisableWaitForPodsReady=false", nil)
 	if len(errs) != 0 {
 		t.Errorf("Expected success for AllAlpha=true,AllBeta=true,DisableWaitForPodsReady=false, got %v", errs)
