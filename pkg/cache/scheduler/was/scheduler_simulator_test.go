@@ -31,6 +31,7 @@ import (
 
 	"github.com/go-logr/logr"
 	"github.com/google/go-cmp/cmp"
+	"github.com/google/go-cmp/cmp/cmpopts"
 	zaplog "go.uber.org/zap"
 	"go.uber.org/zap/zapcore"
 	"go.uber.org/zap/zaptest/observer"
@@ -58,6 +59,7 @@ import (
 	"sigs.k8s.io/kueue/pkg/cache/scheduler/podtracker"
 	"sigs.k8s.io/kueue/pkg/cache/scheduler/simulator"
 	simulatortesting "sigs.k8s.io/kueue/pkg/cache/scheduler/simulator/testing"
+	"sigs.k8s.io/kueue/pkg/constants"
 	"sigs.k8s.io/kueue/pkg/features"
 	utiltas "sigs.k8s.io/kueue/pkg/util/tas"
 	utiltesting "sigs.k8s.io/kueue/pkg/util/testing"
@@ -1190,7 +1192,7 @@ func newTestSimulatorWithPodGroups(
 			opt(&cfg.Profiles[i], registry)
 		}
 	}
-	factory, err := newWASSimulatorFactory(ctx, nil, cfg, schedLibSimulator.WithOutOfTreeRegistry(registry))
+	factory, err := newWASSimulatorFactory(ctx, nil, cfg, registry)
 	if err != nil {
 		t.Fatalf("newWASSimulatorFactory failed: %v", err)
 	}
@@ -2472,7 +2474,7 @@ func TestNewWASSimulatorFactory_NilFactoryOnError(t *testing.T) {
 
 func TestWASSimulatorFactory_VirtualPodsCaching(t *testing.T) {
 	ctx := klog.NewContext(t.Context(), logr.Discard())
-	factory, err := newWASSimulatorFactory(ctx, nil, newWASSchedulerConfig())
+	factory, err := newWASSimulatorFactory(ctx, nil, newWASSchedulerConfig(), nil)
 	if err != nil {
 		t.Fatalf("newWASSimulatorFactory failed: %v", err)
 	}
@@ -2689,5 +2691,168 @@ func TestScheduleWorkload_SharedPodSetGroupPodGroup(t *testing.T) {
 		if !strings.HasPrefix(string(pl.Node), "b-") {
 			t.Errorf("expected pod %s in block-b, got node %q", pod.Name, pl.Node)
 		}
+	}
+}
+
+func domainByNode(names ...string) map[string]utiltas.TopologyDomainID {
+	nodes := make(map[string]utiltas.TopologyDomainID, len(names))
+	for _, name := range names {
+		nodes[name] = utiltas.TopologyDomainID(name)
+	}
+	return nodes
+}
+
+func TestScheduleWorkload_TopologyNodes(t *testing.T) {
+	featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, kubefeatures.GenericWorkload, true)
+	features.SetFeatureGateDuringTest(t, features.SchedulerLibraryDeepIntegration, true)
+	ctx := klog.NewContext(t.Context(), logr.Discard())
+
+	const (
+		ns    = "default"
+		zone  = "topology.kubernetes.io/zone"
+		main  = kueue.PodSetReference("main")
+		other = kueue.PodSetReference("other")
+	)
+	west := testingnode.MakeNode("west").
+		Label(corev1.LabelHostname, "west").
+		Label(zone, "west").
+		StatusAllocatable(corev1.ResourceList{
+			corev1.ResourceCPU:    resource.MustParse("4"),
+			corev1.ResourceMemory: resource.MustParse("8Gi"),
+			corev1.ResourcePods:   resource.MustParse("10"),
+		}).
+		Ready().
+		Obj()
+	east := testingnode.MakeNode("east").
+		Label(corev1.LabelHostname, "east").
+		Label(zone, "east").
+		StatusAllocatable(corev1.ResourceList{
+			corev1.ResourceCPU:    resource.MustParse("8"),
+			corev1.ResourceMemory: resource.MustParse("8Gi"),
+			corev1.ResourcePods:   resource.MustParse("10"),
+		}).
+		Ready().
+		Obj()
+	nodes := []*corev1.Node{west, east}
+	onlyWest := simulator.TopologyNodes{main: domainByNode("west")}
+	var wantErr error
+	basePod := testingpod.MakePod("", ns).
+		Label(constants.PodSetLabel, string(main)).
+		SchedulingGroup("pg").
+		Request(corev1.ResourceCPU, "1")
+	restricted := basePod.Clone().Name("restricted").UID("restricted-uid").Obj()
+	// East is the only zone this pod accepts. It stays unplaced if the
+	// previous node set, which named only west, is still installed.
+	free := basePod.Clone().Name("free").UID("free-uid").
+		RequiredNodeSelectorRequirement(zone, corev1.NodeSelectorOpIn, "east").Obj()
+	none := basePod.Clone().Name("none").UID("none-uid").Obj()
+	first := basePod.Clone().Name("first").UID("first-uid").Obj()
+	second := basePod.Clone().Name("second").UID("second-uid").Obj()
+	// Six CPU fits only east. The map names main, not this PodSet.
+	otherPod := basePod.Clone().Name("other-pod").UID("other-pod-uid").
+		Label(constants.PodSetLabel, string(other)).
+		Request(corev1.ResourceCPU, "6").Obj()
+	incoming := basePod.Clone().Name("incoming").UID("incoming-uid").
+		Request(corev1.ResourceCPU, "6").Obj()
+	victim := testingpod.MakePod("victim-pod", ns).
+		UID("victim-uid").
+		Annotation(kueue.WorkloadAnnotation, "victim-wl").
+		NodeName("east").
+		StatusPhase(corev1.PodRunning).
+		Request(corev1.ResourceCPU, "4").
+		Obj()
+
+	cases := map[string]struct {
+		running     []*corev1.Pod
+		pods        []*corev1.Pod
+		topology    simulator.TopologyNodes
+		candidates  []workload.Reference
+		want        simulator.PodPlacements
+		wantVictims []workload.Reference
+		next        *corev1.Pod
+		nextWant    simulator.PodPlacements
+	}{
+		"node set does not apply to the next call": {
+			pods:     []*corev1.Pod{restricted},
+			topology: onlyWest,
+			want: simulator.PodPlacements{
+				client.ObjectKeyFromObject(restricted): {Node: "west"},
+			},
+			next: free,
+			nextWant: simulator.PodPlacements{
+				client.ObjectKeyFromObject(free): {Node: "east"},
+			},
+		},
+		"empty node set matches no node": {
+			pods: []*corev1.Pod{none},
+			topology: simulator.TopologyNodes{
+				main: domainByNode(),
+			},
+			want: simulator.PodPlacements{
+				client.ObjectKeyFromObject(none): {
+					Reasons: []string{"0/2 nodes are available: 2 node(s) were outside the flavor topology."},
+				},
+			},
+		},
+		"pods of one PodSet share the node set": {
+			pods:     []*corev1.Pod{first, second},
+			topology: onlyWest,
+			want: simulator.PodPlacements{
+				client.ObjectKeyFromObject(first):  {Node: "west"},
+				client.ObjectKeyFromObject(second): {Node: "west"},
+			},
+		},
+		"PodSet missing from TopologyNodes is not limited": {
+			pods:     []*corev1.Pod{otherPod},
+			topology: onlyWest,
+			want: simulator.PodPlacements{
+				client.ObjectKeyFromObject(otherPod): {Node: "east"},
+			},
+		},
+		// West has 4 CPU. East has 8, with 4 held by the victim, so 6 CPU fits
+		// there only after preemption. The topology map names only west.
+		"preemption does not place on a node outside the topology": {
+			running:  []*corev1.Pod{victim},
+			pods:     []*corev1.Pod{incoming},
+			topology: onlyWest,
+			candidates: []workload.Reference{
+				workload.NewReference(ns, "victim-wl"),
+			},
+			want: simulator.PodPlacements{
+				client.ObjectKeyFromObject(incoming): {
+					Reasons: []string{"0/2 nodes are available: 1 Insufficient cpu, 1 node(s) were outside the flavor topology."},
+				},
+			},
+		},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			pg := utiltesting.MakePodGroup("pg", ns).GangMinCount(int32(len(tc.pods))).Obj()
+			sim := newTestSimulatorWithPodGroups(ctx, t, nodes, tc.running, []*schedulingv1beta1.PodGroup{pg})
+			opts := []simulator.ScheduleOption{simulator.WithTopologyNodes(tc.topology)}
+			if len(tc.candidates) > 0 {
+				opts = append(opts, simulator.WithPreemptionCandidates(slices.Values(tc.candidates)))
+			}
+			res := sim.ScheduleWorkload(ctx, tc.pods, opts...)
+			if diff := cmp.Diff(&wantErr, &res.Error, cmpErrorMessage); diff != "" {
+				t.Errorf("ScheduleWorkload error (-want +got):\n%s", diff)
+			}
+			if diff := cmp.Diff(tc.want, res.PodPlacements, cmpopts.EquateEmpty()); diff != "" {
+				t.Errorf("placements (-want +got):\n%s", diff)
+			}
+			if diff := cmp.Diff(tc.wantVictims, res.PreemptionVictims, cmpopts.EquateEmpty()); diff != "" {
+				t.Errorf("preemption victims (-want +got):\n%s", diff)
+			}
+			if tc.next == nil {
+				return
+			}
+			res = sim.ScheduleWorkload(ctx, []*corev1.Pod{tc.next})
+			if diff := cmp.Diff(&wantErr, &res.Error, cmpErrorMessage); diff != "" {
+				t.Errorf("next ScheduleWorkload error (-want +got):\n%s", diff)
+			}
+			if diff := cmp.Diff(tc.nextWant, res.PodPlacements, cmpopts.EquateEmpty()); diff != "" {
+				t.Errorf("next placements (-want +got):\n%s", diff)
+			}
+		})
 	}
 }

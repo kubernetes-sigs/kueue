@@ -85,6 +85,9 @@ var errSimulator = errors.New("simulator failure")
 type scheduleWorkloadCall struct {
 	consumedCandidates []workload.Reference
 	simulateEmpty      bool
+	// topologyNodes are the node names ScheduleWorkload received for each PodSet.
+	// Nil means the call did not limit nodes.
+	topologyNodes map[kueue.PodSetReference][]string
 }
 
 // simulationStep scripts a single ScheduleWorkload call in testSimulator.
@@ -171,6 +174,7 @@ func (s *testSimulator) ScheduleWorkload(_ context.Context, pods []*corev1.Pod, 
 	s.receivedCalls = append(s.receivedCalls, scheduleWorkloadCall{
 		consumedCandidates: consumedCandidates,
 		simulateEmpty:      scheduleOpts.SimulateEmpty,
+		topologyNodes:      recordedTopologyNodeNames(scheduleOpts.TopologyNodes),
 	})
 	return simulator.SchedulingResult{
 		PodPlacements:     step.podPlacements,
@@ -1123,7 +1127,8 @@ func TestPlan(t *testing.T) {
 				t.Errorf("Plan() called ScheduleWorkload unexpected number of times: want %d, got %d", wantCallCount, len(testSim.receivedCalls))
 			}
 			if tc.wantCalls != nil {
-				if diff := cmp.Diff(tc.wantCalls, testSim.receivedCalls, cmp.AllowUnexported(scheduleWorkloadCall{})); diff != "" {
+				wantCalls := callsWithTopologyNodes(tc.wantCalls, snapshotTopologyNodes(podSetNames(tc.podSets)))
+				if diff := cmp.Diff(wantCalls, testSim.receivedCalls, cmp.AllowUnexported(scheduleWorkloadCall{})); diff != "" {
 					t.Errorf("Plan() ScheduleWorkload calls mismatch (-want +got):\n%s", diff)
 				}
 			}
@@ -1622,7 +1627,8 @@ func TestPlan_PreemptionStrategies(t *testing.T) {
 			if gotPlan.Error != nil {
 				t.Fatalf("Plan() unexpected error: %v", gotPlan.Error)
 			}
-			if diff := cmp.Diff(tc.wantCalls, testSim.receivedCalls, cmp.AllowUnexported(scheduleWorkloadCall{})); diff != "" {
+			wantCalls := callsWithTopologyNodes(tc.wantCalls, snapshotTopologyNodes([]kueue.PodSetReference{kueue.DefaultPodSetName}))
+			if diff := cmp.Diff(wantCalls, testSim.receivedCalls, cmp.AllowUnexported(scheduleWorkloadCall{})); diff != "" {
 				t.Errorf("Plan() ScheduleWorkload calls mismatch (-want +got):\n%s", diff)
 			}
 			var gotTargets []workload.Reference
@@ -1640,4 +1646,45 @@ func TestPlan_PreemptionStrategies(t *testing.T) {
 			}
 		})
 	}
+}
+
+func podSetNames(podSets []testPodSet) []kueue.PodSetReference {
+	names := make([]kueue.PodSetReference, len(podSets))
+	for i := range podSets {
+		names[i] = podSets[i].name
+	}
+	return names
+}
+
+// snapshotTopologyNodes is the node set Plan passes for PodSets whose
+// flavor snapshot contains testNode1 and testNode2.
+func snapshotTopologyNodes(podSets []kueue.PodSetReference) map[kueue.PodSetReference][]string {
+	nodes := make(map[kueue.PodSetReference][]string, len(podSets))
+	for _, ps := range podSets {
+		nodes[ps] = []string{testNode1, testNode2}
+	}
+	return nodes
+}
+
+// callsWithTopologyNodes fills calls that leave topologyNodes nil with nodes.
+// A call that sets topologyNodes keeps that value.
+func callsWithTopologyNodes(calls []scheduleWorkloadCall, nodes map[kueue.PodSetReference][]string) []scheduleWorkloadCall {
+	out := slices.Clone(calls)
+	for i := range out {
+		if out[i].topologyNodes == nil {
+			out[i].topologyNodes = nodes
+		}
+	}
+	return out
+}
+
+func recordedTopologyNodeNames(nodes simulator.TopologyNodes) map[kueue.PodSetReference][]string {
+	if len(nodes) == 0 {
+		return nil
+	}
+	recorded := make(map[kueue.PodSetReference][]string, len(nodes))
+	for ps, domainByNode := range nodes {
+		recorded[ps] = slices.Sorted(maps.Keys(domainByNode))
+	}
+	return recorded
 }
