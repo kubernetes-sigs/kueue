@@ -12,11 +12,17 @@
 - [Design Details](#design-details)
   - [Background](#background)
   - [Part 1: finish the predecessor at Admitted](#part-1-finish-the-predecessor-at-admitted)
-  - [Part 2: a rejected replacement keeps the predecessor](#part-2-a-rejected-replacement-keeps-the-predecessor)
+  - [Part 2: a retried or rejected replacement keeps the predecessor](#part-2-a-retried-or-rejected-replacement-keeps-the-predecessor)
+    - [Retry: keep the replacement pending](#retry-keep-the-replacement-pending)
+    - [Rejected: finish the replacement and hold the size](#rejected-finish-the-replacement-and-hold-the-size)
+    - [API](#api)
+    - [Validation](#validation)
+    - [Handling](#handling)
   - [Part 3: quota accounting for a pending replacement](#part-3-quota-accounting-for-a-pending-replacement)
   - [Feature gating](#feature-gating)
+  - [Relationship to KEP-14615](#relationship-to-kep-14615)
   - [Observability](#observability)
-  - [Validation](#validation)
+  - [Prototype results](#prototype-results)
   - [Test Plan](#test-plan)
     - [Prerequisite testing updates](#prerequisite-testing-updates)
     - [Unit tests](#unit-tests)
@@ -44,8 +50,8 @@ Today the predecessor is finished as soon as the replacement reserves quota.
 Under TAS a quota-reserved replacement can still be rejected minutes later,
 and when it is the job has no admitted slice left: it is suspended and its
 running pods are deleted. This KEP moves the replacement boundary to
-`Admitted`, defines what happens to a replacement rejected before admission,
-and extends slice-chain quota netting to TAS slices. These are the
+`Admitted`, defines what happens to a replacement retried or rejected before
+admission, and extends slice-chain quota netting to TAS slices. These are the
 prerequisites for graduating `ElasticJobsViaWorkloadSlicesWithTAS` together
 with `ElasticJobsViaWorkloadSlicesForProvisioningRequests`.
 
@@ -65,13 +71,19 @@ unusable", then left until `BookingExpired`) showed:
   the check became `Rejected`, the replacement was deactivated, the job was
   suspended and the running pod from the predecessor was deleted. A 5 -> 10
   scale-up that cannot get capacity takes the whole job down.
+- **A retry kills it too.** The reproduction used `backoffLimitCount: 0` to
+  reach `Rejected` directly. With the default of 3 the first failed request
+  sets the check to `Retry`, which evicts the replacement; the slice manager
+  hands the evicted replacement to the job reconciler, which stops the job.
 
 ### Goals
 
 - A replacement does not retire its predecessor until it is `Admitted`.
+- A replacement whose admission check is retried before admission keeps the
+  predecessor and its retry budget; the job is not stopped.
 - A replacement rejected before admission is finished without stopping the
-  job, and is not recreated for the same size until the job asks for a
-  different one.
+  job. The same size is retried only after a configured non-zero delay; with
+  the default of zero the hold lasts until the job asks for a different size.
 - A pending TAS replacement is netted against ClusterQueue quota.
 - Rejections are visible through an event, a `Finished` reason and a metric.
 
@@ -91,27 +103,73 @@ unusable", then left until `BookingExpired`) showed:
    reconciler finishes it once `Admitted` flips. The slice-normalisation
    helpers treat a quota-reserved, not-admitted replacement as pending, so
    the predecessor stays the live slice.
-2. **A rejected replacement keeps the predecessor.** A replacement
-   deactivated before admission is finished with a dedicated reason, the
-   predecessor is annotated with the rejected size, and no replacement is
-   created for that size until the job asks for another. The job is not
-   suspended and its pods are not deleted.
+2. **A retried or rejected replacement keeps the predecessor.** A
+   replacement evicted by a `Retry` before admission is kept as the pending
+   replacement and re-queued with its retry count and backoff; it is not
+   handed to the job reconciler. A replacement deactivated by a `Rejected`
+   check is finished with a dedicated reason and the predecessor is annotated
+   with the rejected size and time. No replacement is created for that size
+   until the configured retry delay has passed or the job asks for another
+   size. In both cases the job is not suspended and its pods are not deleted.
 3. **Net TAS chains at the quota layer.** Extend the slice tracker
    (kubernetes-sigs/kueue#18397) to TAS chains for ClusterQueue totals while
    the TAS node snapshot stays conservative until the second pass commits.
 
 ### User Stories
 
+Both stories need the `ElasticJobsViaWorkloadSlicesWithTAS` and
+`ElasticJobsViaWorkloadSlicesForProvisioningRequests` feature gates (both
+default to false, and the first requires `ElasticJobsViaWorkloadSlices` and
+`TopologyAwareScheduling`), a ResourceFlavor with `topologyName`, and a
+ClusterQueue with a ProvisioningRequest admission check. The RayCluster story
+also needs `ray.io/raycluster` in `integrations.frameworks`.
+
 **Autoscaled RayCluster.** A RayCluster on a TAS flavor behind a
 ProvisioningRequest check is scaled from 5 to 10 workers. The request for 5
 more expires. Today the head and 5 running workers are deleted. With this KEP
-the replacement is finished, the 5 workers keep working, and the scale-up is
-retried after the configured hold or when the autoscaler asks for a different
-size.
+the replacement is finished, the 5 workers keep working, the owner sees a
+`ScaleUpRejected` event on the RayCluster, and the scale-up is retried after
+the configured hold or when the autoscaler asks for a different size.
+
+```yaml
+apiVersion: ray.io/v1
+kind: RayCluster
+metadata:
+  name: trainer
+  labels:
+    kueue.x-k8s.io/queue-name: tas
+  annotations:
+    kueue.x-k8s.io/elastic-job: "true"
+spec:
+  headGroupSpec: {...}
+  workerGroupSpecs:
+  - groupName: workers
+    replicas: 5
+    minReplicas: 0
+    maxReplicas: 10
+    template: {...}
+```
 
 **Batch Job.** An elastic Indexed Job on a TAS flavor is scaled from 1 to 3
 and the request expires. Today the running pod is deleted. With this KEP it
-keeps running and the Job stays at 1/3 with the extra pods gated.
+keeps running, the Job stays at 1/3 with the extra pods gated, and the owner
+sees a `ScaleUpRejected` event on the Job.
+
+```yaml
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: trainer
+  labels:
+    kueue.x-k8s.io/queue-name: tas
+  annotations:
+    kueue.x-k8s.io/elastic-job: "true"
+spec:
+  completionMode: Indexedgo
+  parallelism: 1
+  completions: 3
+  template: {...}
+```
 
 ### Notes/Constraints/Caveats
 
@@ -130,7 +188,13 @@ keeps running and the Job stays at 1/3 with the extra pods gated.
   until the request expires). Part 3 nets ClusterQueue totals; the TAS node
   snapshot stays conservative so nodes cannot be oversubscribed.
 - **Stale rejection marker**: keyed on exact PodSet counts and removed on the
-  first reconcile that asks for a different size.
+  first reconcile that asks for a different size or after the configured
+  retry delay. Written before the replacement is finished so an interrupted
+  rejection cannot drop the hold.
+- **Retry thrash**: a short `rejectedScaleUpRetryAfter` under constant
+  autoscaler demand re-creates a replacement and a ProvisioningRequest every
+  period. Mitigated by the default of zero and the recommendation of at least
+  one booking lifetime.
 - **Pin rigidity**: pods are pinned to hostnames at admission; node loss
   afterwards is handled by the TAS failed-node replacement gates, which are
   Beta and on by default.
@@ -169,29 +233,81 @@ Three call sites change from `HasQuotaReservation` to `IsAdmitted`:
 
 No API change.
 
-### Part 2: a rejected replacement keeps the predecessor
+### Part 2: a retried or rejected replacement keeps the predecessor
 
-When a check is `Rejected`, the workload controller deactivates the
-replacement (`Evicted=True/DeactivatedDueToAdmissionCheck`). With Part 1 the
-predecessor is still admitted. In `pkg/workloadslicing`:
+With Part 1 the predecessor is still admitted while the replacement waits on
+its check. Two check outcomes reach the replacement before admission:
 
-1. `EnsureWorkloadSlices` skips its "evicted slice may still own pods" early
-   return for a never-admitted replacement whose predecessor is admitted; such
-   a slice never owned pods, and the early return is what stops the job.
-2. `normalizeActiveSlices` finishes the replacement. When it was deactivated
-   by an admission check and its predecessor is the selected slice, it uses
-   reason `WorkloadSliceScaleUpRejected` instead of `OutOfSync`, patches the
-   predecessor with `kueue.x-k8s.io/workload-slice-scale-up-rejected:
-   <podset>=<count>,...`, and emits `ScaleUpRejected` on the job object.
-3. The scale-up branches of `EnsureWorkloadSlices` return the admitted slice
-   while the job's PodSet counts equal the recorded ones, and otherwise remove
-   the annotation and proceed as today.
+- **`Retry`.** The provisioning controller sets `Retry` while the attempt is
+  within `backoffLimitCount` (`retryOrReject`). The workload controller evicts
+  the replacement (`Evicted=True/AdmissionCheck`), and today the slice manager
+  hands the evicted slice to the job reconciler, whose `reconcileEvicted` stops
+  the job and only then releases the reservation.
+- **`Rejected`.** The workload controller deactivates the replacement
+  (`Evicted=True/DeactivatedDueToAdmissionCheck`). Today the finished
+  predecessor leaves no admitted slice and the job is stopped.
+
+`Failed` and pre-admission `BookingExpired` go through the retry limit;
+`CapacityRevoked` is `Rejected` immediately. The rejected-scale-up handling
+below applies after either path reaches `Rejected`.
+
+#### Retry: keep the replacement pending
+
+A never-admitted replacement evicted by `Retry`, whose predecessor is admitted
+and not evicted, never owned a pod. In `pkg/workloadslicing`:
+
+1. `EnsureWorkloadSlices` does not return it from the "evicted slice may still
+   own pods" early return, so the job reconciler keeps the predecessor and the
+   job is not stopped.
+2. `normalizeActiveSlices` does not finish it: it stays the pending
+   replacement and the predecessor stays the selected slice. Finishing it would
+   make the next reconcile create a new Workload, whose check state starts
+   with `retryCount: 0` and whose ProvisioningRequest name restarts the
+   attempt suffix at 1, discarding the retry budget and backoff.
+3. The slice manager releases the replacement's reservation itself with
+   `ReleaseQuotaAfterEviction`, since the job reconciler only does so after the
+   job has stopped. The replacement then follows the existing admission-check
+   `requeueState` backoff, re-reserves quota and the provisioning controller
+   creates attempt n+1 for the same Workload.
+
+#### Rejected: finish the replacement and hold the size
+
+For a replacement deactivated before admission whose predecessor is the
+selected slice, `normalizeActiveSlices`, in this order:
+
+1. Patches the predecessor with the rejection marker (API below). The write
+   is idempotent: an equal marker is not re-patched.
+2. Finishes the replacement with reason `WorkloadSliceScaleUpRejected` and
+   emits `ScaleUpRejected` on the job object.
+
+The marker is written first so that an error or restart between the two
+writes cannot lose the hold: on the next reconcile the replacement is still
+active and deactivated, so step 1 is a no-op and step 2 is retried. If the
+replacement were finished first, the next reconcile would see only the
+predecessor, whose counts are smaller than the job's, and create a new
+replacement of the rejected size. The early return in `EnsureWorkloadSlices`
+skips a deactivated never-admitted replacement for the same reason as the
+`Retry` case.
+
+The scale-up branches of `EnsureWorkloadSlices` return the admitted slice
+while the marker holds for the job's PodSet counts, and otherwise remove the
+marker and proceed as today. The job object's spec is not modified.
+
+#### API
 
 ```golang
+// pkg/workloadslicing
 const (
     // ScaleUpRejectedAnnotation records, on an admitted slice, the PodSet counts
-    // of a replacement that was deactivated before admission.
+    // of a replacement that was deactivated before admission and when.
+    // Value: "<RFC3339 time>;<podset>=<count>[,<podset>=<count>...]", PodSets
+    // sorted by name.
     ScaleUpRejectedAnnotation = "kueue.x-k8s.io/workload-slice-scale-up-rejected"
+
+    // ScaleUpRetryAfterAnnotation, on the job object, overrides
+    // Configuration.workloadSlicing.rejectedScaleUpRetryAfter for that job.
+    // Value: a metav1.Duration string, for example "15m".
+    ScaleUpRetryAfterAnnotation = "kueue.x-k8s.io/workload-slice-scale-up-retry-after"
 
     // WorkloadSliceScaleUpRejected is the Finished reason for a replacement
     // slice whose admission check was rejected before it was admitted.
@@ -199,34 +315,64 @@ const (
 )
 ```
 
-The job object's spec is not modified.
+```golang
+// apis/config/v1beta2
+type Configuration struct {
+    // ...
+    // WorkloadSlicing configures elastic workload slices.
+    // +optional
+    WorkloadSlicing *WorkloadSlicing `json:"workloadSlicing,omitempty"`
+}
 
-Retries happen at two levels. Before `Rejected`, the ProvisioningRequest
-`retryStrategy` (`backoffLimitCount`, default 3) re-creates the request with
-backoff; with Part 1 a pending replacement no longer threatens the running
-pods, so a non-zero retry count is the recommended setting for autoscaled
-workloads and a rejection means those retries are exhausted. After
-`Rejected`, the behaviour is configurable:
-
-```yaml
-# Kueue Configuration
-workloadSlicing:
-  # How long a rejected scale-up is held before the same size is retried.
-  # Zero (default) holds until the job asks for a different size.
-  rejectedScaleUpRetryAfter: 0s
+type WorkloadSlicing struct {
+    // RejectedScaleUpRetryAfter is how long a scale-up whose replacement
+    // slice was rejected before admission is held before the same size is
+    // retried. Zero holds until the job asks for a different size.
+    // Defaults to 0s.
+    // +optional
+    RejectedScaleUpRetryAfter *metav1.Duration `json:"rejectedScaleUpRetryAfter,omitempty"`
+}
 ```
 
-overridable per job with
-`kueue.x-k8s.io/workload-slice-scale-up-retry-after: <duration>`. The marker
-carries the rejection time; once it is older than the configured duration the
-slice manager removes it and the next reconcile creates a fresh replacement,
-with its own quota reservation and ProvisioningRequest. The default is hold,
-which suits a batch Job whose owner reacts to the `ScaleUpRejected` event; an
-autoscaler that keeps requesting the same size sets a duration of at least one
-booking lifetime so it does not re-queue into the same stockout. The
-configuration field is placed on `Configuration` rather than
-`ProvisioningRequestConfig` because the hold is implemented in the slice
-manager and applies to any rejecting admission check.
+The field is on `Configuration` rather than `ProvisioningRequestConfig`
+because the hold is implemented in the slice manager and applies to any
+rejecting admission check. The per-job annotation is Alpha; promoting it to a
+field on the integrations' job specs, or dropping it, is a Beta decision.
+
+#### Validation
+
+- `rejectedScaleUpRetryAfter`: non-negative; values above 24h are rejected.
+  Validated by the configuration loader at startup.
+- `workload-slice-scale-up-retry-after` annotation: a parseable, non-negative
+  `metav1.Duration`. The job webhooks reject other values on create and
+  update. Changing the annotation on a running job is allowed and applies to
+  the current hold.
+- Both are ignored, with a V(2) log, unless
+  `ElasticJobsViaWorkloadSlicesWithTAS` is enabled.
+
+#### Handling
+
+- **Precedence**: annotation on the job object, then
+  `Configuration.workloadSlicing.rejectedScaleUpRetryAfter`, then `0s`.
+- **Hold check**: in the scale-up branches of `EnsureWorkloadSlices`, if the
+  marker's PodSet counts equal the job's and either the duration is zero or
+  `now < rejectedAt + duration`, return the admitted slice. Otherwise remove
+  the marker and create the replacement as today, with a fresh reservation
+  and ProvisioningRequest.
+- **Wakeup**: while holding with a non-zero duration the job reconciler
+  returns `RequeueAfter: rejectedAt + duration - now`. The time is persisted
+  in the marker, so after a controller restart the first reconcile either
+  retries immediately (expired) or re-arms the requeue. With zero duration
+  there is no requeue; only a size change clears the hold.
+- **Gate disabled**: existing markers are ignored. A job whose spec is still
+  larger than its admitted slice gets a replacement on the next reconcile, as
+  before this KEP. The annotation is removed on the next scale-up.
+- **Recommendation**: a batch Job owner can leave `0s` and react to the
+  `ScaleUpRejected` event. An autoscaler that keeps requesting the same size
+  should set at least one booking lifetime (10 min on GKE) so a retry does not
+  re-queue into the same stockout. With Part 1 a pending replacement no longer
+  threatens running pods, so a non-zero `backoffLimitCount` is also safe for
+  these workloads.
 
 ### Part 3: quota accounting for a pending replacement
 
@@ -242,12 +388,37 @@ Measured with Parts 1 and 2 applied, a 1 -> 3 scale-up at 6 CPU per pod held
 the boundary at `Admitted` spans reservation -> nodes Ready -> second pass,
 and on a failed scale-up lasts until the request expires.
 
-Proposed: extend the tracker to TAS chains for the quota layer only.
-ClusterQueue totals charge the covering slice once; the TAS flavor snapshot
-keeps charging the predecessor's placed pods and, once assigned, the
-replacement's domains. The worst case is that quota admits a replacement the
-topology layer cannot yet place, which surfaces as `SecondPassFailed` and a
-retry; it cannot oversubscribe a node.
+The tracker cannot simply be extended to TAS chains. When a covering slice is
+charged, `unchargeSlicesCoveredBy` removes each covered slice with
+`deleteWorkload`, which subtracts its usage from the topology cache as well
+as the ClusterQueue totals and drops it from `Workloads`. For a TAS chain that
+would stop counting the predecessor's running pods on their nodes, and remove
+the record the replacement's second pass reads to restore the predecessor's
+topology assignment (`flavorassigner`), so other workloads could be placed on
+those nodes.
+
+Proposed: a **quota-covered** state in the tracker for TAS chains. A covered
+TAS slice stays in `Workloads` and in the topology cache; only its flavor
+usage is subtracted from the ClusterQueue, Cohort and LocalQueue totals
+(`updateWorkloadUsage` without `updateWorkloadTASUsage`). When the covering
+slice is admitted the covered predecessor is finished by Part 1 and removed as
+today; when the covering slice is rejected or deleted, `untrackChargedSlice`
+re-charges the predecessor's quota usage and nothing changes at the topology
+layer. The snapshot already nets the chain for the replacement's own fit.
+
+Contract, for a size-1 predecessor and a pending size-3 replacement at 6 CPU
+per pod:
+
+| Window | ClusterQueue reservation | Topology cache |
+|---|---|---|
+| Predecessor only | 6 | predecessor's pod on its node |
+| Replacement pending | 18 | predecessor's pod on its node |
+| Replacement admitted | 18 | replacement's 3 pods on their nodes |
+| Replacement rejected | 6 | predecessor's pod on its node |
+
+The worst case is that quota admits a replacement the topology layer cannot
+yet place, which surfaces as `SecondPassFailed` and a retry; a node cannot be
+oversubscribed because the topology cache never releases a placed pod.
 
 ### Feature gating
 
@@ -257,6 +428,26 @@ ProvisioningRequest integration remains under
 `ElasticJobsViaWorkloadSlicesForProvisioningRequests`; the two gates are
 expected to graduate together.
 
+### Relationship to KEP-14615
+
+KEP-14615 leaves TAS with ProvisioningRequests unsupported in its Alpha for
+two reasons: the predecessor's admission state is not retained, and
+provisioning classes that inject a request-specific node selector place the
+new slice's pods on capacity the predecessor's topology assignment does not
+know about. This KEP **amends** that limitation for the first reason only.
+Retaining the predecessor until `Admitted` does not resolve selector
+compatibility.
+
+| Provisioning class | Selector injected | Status under this KEP |
+|---|---|---|
+| `best-effort-atomic-scale-up.autoscaling.x-k8s.io` (Cluster Autoscaler, GKE tested) | no | supported; validated below |
+| `check-capacity.autoscaling.x-k8s.io` (Cluster Autoscaler) | no | expected to work; not validated |
+| `queued-provisioning.gke.io` and other selector-injecting classes | yes | unsupported; retained from KEP-14615 as an explicit limitation |
+
+Supporting selector-injecting classes needs the second pass to place only the
+delta on the request's capacity (see Alternatives). It stays a Beta
+graduation requirement of both this KEP and KEP-14615.
+
 ### Observability
 
 - Event `ScaleUpRejected` on the job object with the rejected counts and the
@@ -264,9 +455,9 @@ expected to graduate together.
 - `Finished` reason `WorkloadSliceScaleUpRejected` on the replacement.
 - Metric `kueue_workload_slice_scale_up_rejected_total{cluster_queue}`.
 
-### Validation
+### Prototype results
 
-Prototype of Parts 1 and 2 on v0.21.0, GKE, `best-effort-atomic-scale-up`,
+Prototype of Parts 1 and 2 (hold only, `backoffLimitCount: 0`) on v0.21.0, GKE, `best-effort-atomic-scale-up`,
 hostname Topology, 6 CPU pods on 8 CPU nodes.
 
 | Scenario | v0.20.3 | Prototype |
@@ -292,23 +483,35 @@ replacement is only quota-reserved move to the new boundary
 #### Unit tests
 
 - `pkg/workloadslicing`: quota-only replacement is pending; admitted
-  replacement retires the predecessor; a deactivated never-admitted
-  replacement is finished with `WorkloadSliceScaleUpRejected`, stamps the
-  marker and is not handed to the job reconciler; marker holds for equal
-  counts and clears for different counts.
+  replacement retires the predecessor; a `Retry`-evicted never-admitted
+  replacement is kept pending, has its reservation released and is not handed
+  to the job reconciler; a deactivated never-admitted replacement gets the
+  marker written before it is finished with `WorkloadSliceScaleUpRejected`;
+  a marker with no finished replacement (interrupted rejection) still holds;
+  marker holds for equal counts and clears for different counts; hold with a
+  non-zero duration expires and returns the requeue delay; annotation
+  overrides the configuration value.
+- `pkg/controller/jobframework`: an unchanged job with a positive hold is
+  requeued at expiry and creates the replacement afterwards.
+- `apis/config`: `rejectedScaleUpRetryAfter` validation and defaulting.
 - `pkg/scheduler`: `admit()` does not finish the predecessor while a delayed
   topology request or admission check is pending.
-- `pkg/cache/scheduler`: tracker nets TAS chains for ClusterQueue totals;
-  TAS flavor snapshot usage unchanged until assignment.
+- `pkg/cache/scheduler`: quota-covered TAS slice stays in `Workloads` and the
+  topology cache while ClusterQueue totals charge the covering slice; the
+  contract table in Part 3 through pending, admitted and rejected.
 
 #### Integration tests
 
 - `tas`: replacement held at `PendingDelayedTopologyRequests` keeps the
-  predecessor admitted; rejecting its check finishes the replacement, emits
-  `ScaleUpRejected`, leaves the job running; a size change afterwards admits a
-  new slice; reservation during the pending window with Part 3.
+  predecessor admitted; a `Retry` on its check keeps the job running and the
+  replacement re-reserves quota with `retryCount` incremented; rejecting its
+  check finishes the replacement, emits `ScaleUpRejected`, leaves the job
+  running; a size change afterwards admits a new slice; an unchanged job with
+  a positive hold gets a new replacement after expiry; reservation during the
+  pending window with Part 3.
 - `controller/jobs/job`, `controller/jobs/raycluster`: the same with
-  ProvisioningRequest `Failed` and `BookingExpired` on a TAS flavor.
+  ProvisioningRequest `Failed` (through the retry limit), `BookingExpired`
+  and `CapacityRevoked` on a TAS flavor.
 
 #### e2e tests
 
@@ -321,9 +524,11 @@ replacement is only quota-reserved move to the new boundary
 **Alpha (v0.22):** Parts 1 to 3 under `ElasticJobsViaWorkloadSlicesWithTAS`,
 tests above, event, reason and metric in place.
 
-**Beta:** decision on required/preferred
-topology modes for elastic workloads; e2e with a ProvisioningRequest
-provider; feedback from an autoscaled Ray deployment;
+**Beta:** the per-job retry-after annotation is promoted to an API field or
+dropped; selector-injecting provisioning classes are supported or the
+limitation is documented as final; decision on required/preferred topology
+modes for elastic workloads; e2e with a ProvisioningRequest provider;
+feedback from an autoscaled Ray deployment;
 `ElasticJobsViaWorkloadSlicesWithTAS` and
 `ElasticJobsViaWorkloadSlicesForProvisioningRequests` graduate together.
 
