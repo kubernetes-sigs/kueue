@@ -500,7 +500,7 @@ func (rc *remoteClient) requeueWorkloadsForCluster(ctx context.Context) *time.Du
 		wl := &wls.Items[i]
 		if ptr.Deref(wl.Status.ClusterName, "") != rc.clusterName &&
 			!slices.Contains(wl.Status.NominatedClusterNames, rc.clusterName) &&
-			!(workload.HasQuotaReservation(wl) && hasPendingCheck(wl, checks)) {
+			(!workload.HasQuotaReservation(wl) || !hasPendingCheck(wl, checks)) {
 			continue
 		}
 		// A finished workload only needs its remote objects removed. The re-established
