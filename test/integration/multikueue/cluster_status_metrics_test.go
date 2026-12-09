@@ -52,9 +52,9 @@ var _ = ginkgo.Describe("MultiKueue cluster status metrics", ginkgo.Label("area:
 	})
 	ginkgo.AfterEach(func() {
 		f.teardown()
-		gomega.Eventually(func() []testingmetrics.MetricDataPoint {
-			return testingmetrics.CollectFilteredGaugeVec(metrics.MultiKueueClusterByStatus, nil)
-		}, behavioral.Timeout, behavioral.Interval).Should(gomega.BeEmpty())
+		gomega.Eventually(func(g gomega.Gomega) {
+			g.Expect(testingmetrics.CollectFilteredGaugeVec(metrics.MultiKueueClusterByStatus, nil)).To(gomega.BeEmpty())
+		}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
 	})
 
 	ginkgo.It("Should report connection loss and recovery without quota automation", func() {
@@ -144,12 +144,13 @@ var _ = ginkgo.Describe("MultiKueue cluster status metrics", ginkgo.Label("area:
 		ac := &kueue.AdmissionCheck{}
 		gomega.Expect(managerTestCluster.client.Get(managerTestCluster.ctx, client.ObjectKeyFromObject(f.multiKueueAC), ac)).To(gomega.Succeed())
 		gomega.Expect(ac.DeletionTimestamp.IsZero()).To(gomega.BeFalse())
-		gomega.Consistently(func() []testingmetrics.MetricDataPoint {
-			return testingmetrics.CollectFilteredGaugeVec(metrics.MultiKueueClusterByStatus, labels)
-		}, behavioral.LongConsistentDuration, behavioral.ShortInterval).Should(gomega.ConsistOf(workerStatusMetricPoints(f.managerCq.Name, map[string]metav1.ConditionStatus{
+		want := workerStatusMetricPoints(f.managerCq.Name, map[string]metav1.ConditionStatus{
 			f.workerCluster1.Name: metav1.ConditionTrue,
 			f.workerCluster2.Name: metav1.ConditionTrue,
-		})))
+		})
+		gomega.Consistently(func(g gomega.Gomega) {
+			g.Expect(testingmetrics.CollectFilteredGaugeVec(metrics.MultiKueueClusterByStatus, labels)).To(gomega.ConsistOf(want))
+		}, behavioral.LongConsistentDuration, behavioral.ShortInterval).Should(gomega.Succeed())
 		gomega.Eventually(func(g gomega.Gomega) {
 			cq := &kueue.ClusterQueue{}
 			g.Expect(managerTestCluster.client.Get(managerTestCluster.ctx, client.ObjectKeyFromObject(f.managerCq), cq)).To(gomega.Succeed())
@@ -184,17 +185,18 @@ var _ = ginkgo.Describe("MultiKueue cluster status metrics disabled", ginkgo.Lab
 		ginkgo.DeferCleanup(func() { managerTestCluster.fwk.StopManager(managerTestCluster.ctx) })
 		f := setupMultiKueueFixture()
 		ginkgo.DeferCleanup(f.teardown)
-		gomega.Consistently(func() []testingmetrics.MetricDataPoint {
-			return testingmetrics.CollectFilteredGaugeVec(metrics.MultiKueueClusterByStatus, nil)
-		}, behavioral.LongConsistentDuration, behavioral.ShortInterval).Should(gomega.BeEmpty())
+		gomega.Consistently(func(g gomega.Gomega) {
+			g.Expect(testingmetrics.CollectFilteredGaugeVec(metrics.MultiKueueClusterByStatus, nil)).To(gomega.BeEmpty())
+		}, behavioral.LongConsistentDuration, behavioral.ShortInterval).Should(gomega.Succeed())
 	})
 })
 
 func expectWorkerStatusMetrics(cq string, statuses map[string]metav1.ConditionStatus) {
 	ginkgo.GinkgoHelper()
-	gomega.Eventually(func() []testingmetrics.MetricDataPoint {
-		return testingmetrics.CollectFilteredGaugeVec(metrics.MultiKueueClusterByStatus, map[string]string{"cluster_queue": cq})
-	}, behavioral.Timeout, behavioral.Interval).Should(gomega.ConsistOf(workerStatusMetricPoints(cq, statuses)))
+	want := workerStatusMetricPoints(cq, statuses)
+	gomega.Eventually(func(g gomega.Gomega) {
+		g.Expect(testingmetrics.CollectFilteredGaugeVec(metrics.MultiKueueClusterByStatus, map[string]string{"cluster_queue": cq})).To(gomega.ConsistOf(want))
+	}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
 }
 
 func workerStatusMetricPoints(cq string, statuses map[string]metav1.ConditionStatus) []testingmetrics.MetricDataPoint {
@@ -216,7 +218,7 @@ func workerStatusMetricPoints(cq string, statuses map[string]metav1.ConditionSta
 
 func expectNoWorkerStatusMetrics(labels map[string]string) {
 	ginkgo.GinkgoHelper()
-	gomega.Eventually(func() []testingmetrics.MetricDataPoint {
-		return testingmetrics.CollectFilteredGaugeVec(metrics.MultiKueueClusterByStatus, labels)
-	}, behavioral.Timeout, behavioral.Interval).Should(gomega.BeEmpty())
+	gomega.Eventually(func(g gomega.Gomega) {
+		g.Expect(testingmetrics.CollectFilteredGaugeVec(metrics.MultiKueueClusterByStatus, labels)).To(gomega.BeEmpty())
+	}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
 }
