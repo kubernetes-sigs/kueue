@@ -124,8 +124,6 @@ def marker_contents(identity, digest, source=False):
 
 def marker_matches(marker, identity, digest, source=False):
     """Check a marker, rejecting legacy markers without a binary digest."""
-    if not marker.is_file():
-        return False
     try:
         return marker.read_text() == marker_contents(identity, digest, source)
     except UnicodeDecodeError:
@@ -219,7 +217,7 @@ def install(name, version, destination):
     marker = destination.with_name(destination.name + ".release-version")
     identity = f"{version} {goos}/{goarch}"
     LOG.debug("Installing %s %s for %s/%s into %s", name, version, goos, goarch, destination)
-    if destination.is_file() and os.access(destination, os.X_OK):
+    if destination.is_file() and os.access(destination, os.X_OK) and marker.is_file():
         digest = binary_digest(destination)
         if marker_matches(marker, identity, digest):
             LOG.info("Reusing %s %s for %s/%s", name, version, goos, goarch)
