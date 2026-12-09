@@ -136,7 +136,9 @@ func (r *PriorityBoostReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 		return ctrl.Result{RequeueAfter: requeueAfter}, nil
 	}
 
-	// Reconcile again if admission, scope, or the boost changed since the Get.
+	// clientutil.Patch includes the observed resourceVersion by default. Return conflicts
+	// so the next reconcile recomputes the boost. WithRetryOnConflict would apply
+	// the stale newBoost to the re-fetched Workload.
 	if err := clientutil.Patch(ctx, r.client, &wl, func() (bool, error) {
 		if newBoost != 0 {
 			wl.Spec.PriorityBoost = &newBoost
