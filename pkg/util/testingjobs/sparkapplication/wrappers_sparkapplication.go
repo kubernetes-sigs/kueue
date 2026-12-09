@@ -17,6 +17,7 @@ package sparkapplication
 import (
 	sparkappv1beta2 "github.com/kubeflow/spark-operator/v2/api/v1beta2"
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/types"
 
 	controllerconstants "sigs.k8s.io/kueue/pkg/controller/constants"
 )
@@ -61,6 +62,12 @@ func MakeSparkApplication(name, ns string) *SparkApplicationWrapper {
 func (w *SparkApplicationWrapper) Clone() *SparkApplicationWrapper {
 	clone := w.DeepCopy()
 	return &SparkApplicationWrapper{*clone}
+}
+
+// UID sets the UID of the SparkApplication.
+func (w *SparkApplicationWrapper) UID(uid string) *SparkApplicationWrapper {
+	w.ObjectMeta.UID = types.UID(uid)
+	return w
 }
 
 // Image sets the container image for the SparkApplication.
@@ -242,6 +249,15 @@ func (w *SparkApplicationWrapper) ExecutorTolerations(ts []corev1.Toleration) *S
 // ExecutorTemplate sets a pod template on the executor pod.
 func (w *SparkApplicationWrapper) ExecutorTemplate(t *corev1.PodTemplateSpec) *SparkApplicationWrapper {
 	w.Spec.Executor.Template = t
+	return w
+}
+
+// ExecutorState sets the state of the named executor in the status.
+func (w *SparkApplicationWrapper) ExecutorState(name string, state sparkappv1beta2.ExecutorState) *SparkApplicationWrapper {
+	if w.Status.ExecutorState == nil {
+		w.Status.ExecutorState = make(map[string]sparkappv1beta2.ExecutorState)
+	}
+	w.Status.ExecutorState[name] = state
 	return w
 }
 
