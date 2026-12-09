@@ -33,7 +33,6 @@ import (
 	"github.com/prometheus/client_golang/prometheus"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	"k8s.io/apimachinery/pkg/util/sets"
 
 	config "sigs.k8s.io/kueue/apis/config/v1beta2"
 	kueue "sigs.k8s.io/kueue/apis/kueue/v1beta2"
@@ -711,38 +710,45 @@ func TestPendingWorkloadsMetricsParentWithOnlyInflightVariants(t *testing.T) {
 	}
 }
 
-// subtractVariantExcess replaces, in the active and inadmissible trackers, the Variants of each Parent with one count under one label set.
-// The active tracker includes the inflight Variants.
+// walkPendingBreakdown counts the active and inadmissible pending workloads of the ClusterQueue per label set, and replaces the Variants of each Parent with one count under one label set.
+// It counts only the workloads of the LocalQueue lqRef when lqRef is not empty.
+// The active workloads include the inflight ones.
 // A Parent counts in one state only, like in variantExcess.
 // It is active when any of its Variants is active or inflight, and inadmissible otherwise.
 // It counts under the label values of the Parent Workload, so the per-label counts add up to the totals.
-// A nil map or tracker counts as empty.
-// It walks over the Parents, and parentCounts must keep the same result up to date.
-func subtractVariantExcess(
-	active, inadmissible *metrics.LabelValsTracker,
-	activeVariants, inadmissibleVariants, inflightVariants variantLabelCounts,
-	parents *parentLabels,
-) {
-	activeParents := sets.New[workload.Reference]()
-	for key := range activeVariants {
-		activeParents.Insert(key)
+// It walks over the queued workloads and the Parents, so it relies on none of the counts that the queues keep, and parentCounts must keep the same result up to date.
+// Must be called with the ClusterQueue lock held.
+func walkPendingBreakdown(cl *metrics.CustomLabels, parents *parentLabels, cq *ClusterQueue, lqRef utilqueue.LocalQueueReference) (*metrics.LabelValsTracker, *metrics.LabelValsTracker) {
+	activeTracker, inadmissibleTracker := metrics.NewLabelValsTracker(), metrics.NewLabelValsTracker()
+	activeVariants, inadmissibleVariants := make(variantLabelCounts), make(variantLabelCounts)
+	count := func(tracker *metrics.LabelValsTracker, variants variantLabelCounts, wInfo *workload.Info) {
+		if lqRef == "" || utilqueue.KeyFromWorkload(wInfo.Obj) == lqRef {
+			metrics.TrackWorkload(cl, tracker, wInfo.Obj)
+			variants.add(cl, wInfo)
+		}
 	}
-	for key := range inflightVariants {
-		activeParents.Insert(key)
+	for _, wInfo := range cq.workloads.active.List() {
+		count(activeTracker, activeVariants, wInfo)
 	}
-	for key := range activeParents {
-		subtractCounts(active, activeVariants[key])
-		subtractCounts(active, inflightVariants[key])
-		subtractCounts(inadmissible, inadmissibleVariants[key])
-		active.Add(metrics.ValsSetFrom(parentLabelVals(parents, key, activeVariants[key], inflightVariants[key])), 1)
+	for _, wInfo := range cq.workloads.inflight {
+		count(activeTracker, activeVariants, wInfo)
 	}
-	for key, tracker := range inadmissibleVariants {
-		if activeParents.Has(key) {
+	for _, wInfo := range cq.workloads.inadmissible {
+		count(inadmissibleTracker, inadmissibleVariants, wInfo)
+	}
+	for key, variants := range activeVariants {
+		subtractCounts(activeTracker, variants)
+		subtractCounts(inadmissibleTracker, inadmissibleVariants[key])
+		activeTracker.Add(metrics.ValsSetFrom(parentLabelVals(parents, key, variants)), 1)
+	}
+	for key, variants := range inadmissibleVariants {
+		if _, isActive := activeVariants[key]; isActive {
 			continue
 		}
-		subtractCounts(inadmissible, tracker)
-		inadmissible.Add(metrics.ValsSetFrom(parentLabelVals(parents, key, tracker)), 1)
+		subtractCounts(inadmissibleTracker, variants)
+		inadmissibleTracker.Add(metrics.ValsSetFrom(parentLabelVals(parents, key, variants)), 1)
 	}
+	return activeTracker, inadmissibleTracker
 }
 
 // The running count of Parents gives the same pending breakdown as a walk over the Parents, after every step of random sequences of Variant, Parent and queue changes.
@@ -845,11 +851,16 @@ func TestPendingBreakdownMatchesWalkOverParents(t *testing.T) {
 				}
 				phase := fmt.Sprintf("step %d, %s", step, op)
 
-				// The walk subtracts the excess Variants of every Parent from a fresh count of the pending workloads.
+				// The walk counts the queued workloads afresh, and replaces the Variants of every Parent with the Parent.
 				cq.rwm.RLock()
-				p, vp := cq.workloads, cq.workloads.variantParents
-				wantActive, wantInadmissible := p.pendingActive(), p.pendingInadmissible()
-				subtractVariantExcess(wantActive, wantInadmissible, vp.activeLabels, vp.inadmissibleLabels, vp.inflightLabels, m.parentLabels)
+				wantActive, wantInadmissible := walkPendingBreakdown(customLabels, m.parentLabels, cq, "")
+				type breakdown struct{ active, inadmissible *metrics.LabelValsTracker }
+				wantLQ := make(map[utilqueue.LocalQueueReference]breakdown, len(lqs))
+				for _, lq := range lqs {
+					lqRef := utilqueue.Key(lq)
+					active, inadmissible := walkPendingBreakdown(customLabels, m.parentLabels, cq, lqRef)
+					wantLQ[lqRef] = breakdown{active: active, inadmissible: inadmissible}
+				}
 				cq.rwm.RUnlock()
 				gotActive, gotInadmissible := cq.PendingBreakdown()
 				if diff := cmp.Diff(nonZeroCounts(wantActive), nonZeroCounts(gotActive)); diff != "" {
@@ -873,14 +884,11 @@ func TestPendingBreakdownMatchesWalkOverParents(t *testing.T) {
 				}
 				for _, lq := range lqs {
 					lqRef := utilqueue.Key(lq)
-					c := cq.workloads.localQueueCounts
-					wantActive, wantInadmissible := metrics.Copy(c.active[lqRef]), metrics.Copy(c.inadmissible[lqRef])
-					subtractVariantExcess(wantActive, wantInadmissible, c.activeVariantLabels[lqRef], c.inadmissibleVariantLabels[lqRef], nil, m.parentLabels)
 					gotActive, gotInadmissible := cq.PendingBreakdownInLocalQueue(lqRef)
-					if diff := cmp.Diff(nonZeroCounts(wantActive), nonZeroCounts(gotActive)); diff != "" {
+					if diff := cmp.Diff(nonZeroCounts(wantLQ[lqRef].active), nonZeroCounts(gotActive)); diff != "" {
 						t.Fatalf("[%s] LocalQueue %s active breakdown (-walk,+running):\n%s", phase, lq.Name, diff)
 					}
-					if diff := cmp.Diff(nonZeroCounts(wantInadmissible), nonZeroCounts(gotInadmissible)); diff != "" {
+					if diff := cmp.Diff(nonZeroCounts(wantLQ[lqRef].inadmissible), nonZeroCounts(gotInadmissible)); diff != "" {
 						t.Fatalf("[%s] LocalQueue %s inadmissible breakdown (-walk,+running):\n%s", phase, lq.Name, diff)
 					}
 				}
