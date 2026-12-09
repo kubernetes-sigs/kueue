@@ -365,7 +365,8 @@ func (r *topologyUngater) reconcileElasticShrink(ctx context.Context, wl *kueue.
 			continue
 		}
 		if err != nil {
-			return false, errors.Join(nodeNotFoundErr, err)
+			// A hard error is returned alone, so Reconcile exits before ungating.
+			return false, err
 		}
 		changed = changed || trimmed
 	}
