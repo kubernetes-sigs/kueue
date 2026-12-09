@@ -75,7 +75,7 @@ func (b *multiKueueAdapter) SyncJob(ctx context.Context, localClient client.Clie
 
 	// Remove the Kueue runtime patch so the remote webhook can add its own.
 	remoteJob.Spec.RuntimePatches = slices.DeleteFunc(remoteJob.Spec.RuntimePatches, func(p kftrainerapi.RuntimePatch) bool {
-		return p.Manager == runtimepatch.KueueRuntimePatchManager
+		return p.Manager == runtimepatch.KueueManagerName
 	})
 
 	return false, remoteClient.Create(ctx, &remoteJob)
