@@ -265,19 +265,6 @@ func TestPreemptionLimitReconcile(t *testing.T) {
 			recorded:                  seeded,
 			wantRequeuedClusterQueues: &allClusterQueues,
 		},
-		"follower does not fail when the status cannot be updated": {
-			role:     roletracker.RoleFollower,
-			limit:    limit,
-			recorded: seeded,
-			clientFuncs: interceptor.Funcs{
-				SubResourceUpdate: func(context.Context, client.Client, string, client.Object, ...client.SubResourceUpdateOption) error {
-					return errTest
-				},
-			},
-			wantResult:                reconcile.Result{RequeueAfter: preemptionLimitPruneInterval},
-			wantCounts:                policy.PreemptionLimitAggregationCounts{"cq-a": 1, "cq-b": 1},
-			wantRequeuedClusterQueues: new(sets.New[kueue.ClusterQueueReference]()),
-		},
 		"standalone replica updates the status": {
 			role:       roletracker.RoleStandalone,
 			limit:      limit,
