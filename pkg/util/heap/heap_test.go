@@ -293,3 +293,27 @@ func TestHeap_Init(t *testing.T) {
 		prev = obj.val
 	}
 }
+
+// TestHeap_Peek tests Heap.Peek and ensures that it does not remove the head.
+func TestHeap_Peek(t *testing.T) {
+	h := New(testHeapObjectKeyFunc, compareInts)
+	if item := h.Peek(); item != nil {
+		t.Fatalf("expected nil from an empty heap, got %v", item)
+	}
+	h.PushOrUpdate(mkHeapObj("foo", 10))
+	h.PushOrUpdate(mkHeapObj("bar", 1))
+	h.PushOrUpdate(mkHeapObj("baz", 11))
+
+	if e, a := 1, h.Peek().val; a != e {
+		t.Fatalf("expected %d, got %d", e, a)
+	}
+	if e, a := 3, h.Len(); a != e {
+		t.Fatalf("expected Len %d after Peek, got %d", e, a)
+	}
+	if e, a := 1, h.Pop().val; a != e {
+		t.Fatalf("expected %d, got %d", e, a)
+	}
+	if e, a := 10, h.Peek().val; a != e {
+		t.Fatalf("expected %d, got %d", e, a)
+	}
+}

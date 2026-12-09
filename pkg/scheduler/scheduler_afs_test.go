@@ -90,6 +90,24 @@ func TestScheduleForAFS(t *testing.T) {
 
 	snapshotErr := errors.New("snapshot failed")
 
+	// admittedCPUWorkload returns a workload that holds 1 CPU in the given
+	// ClusterQueue.
+	admittedCPUWorkload := func(name string, lq kueue.LocalQueueName, cq kueue.ClusterQueueReference, priority int32) *utiltestingapi.WorkloadWrapper {
+		return utiltestingapi.MakeWorkload(name, "default").
+			Queue(lq).
+			Priority(priority).
+			PodSets(*utiltestingapi.MakePodSet("one", 1).
+				Request(corev1.ResourceCPU, "1").
+				Obj()).
+			ReserveQuotaAt(
+				utiltestingapi.MakeAdmission(cq).
+					PodSets(utiltestingapi.MakePodSetAssignment("one").
+						Assignment(corev1.ResourceCPU, "default", "1").
+						Count(1).
+						Obj()).
+					Obj(), now)
+	}
+
 	cases := map[string]struct {
 		featureGates  map[featuregate.Feature]bool
 		initialUsage  map[string]corev1.ResourceList
@@ -100,6 +118,13 @@ func TestScheduleForAFS(t *testing.T) {
 		// wantErr fails every LocalQueue lookup made to resolve a fair-sharing
 		// weight, so the cycles of the case run with a failing snapshot.
 		wantErr error
+
+		// clusterQueues and queues replace the default ones when set.
+		clusterQueues []kueue.ClusterQueue
+		queues        []kueue.LocalQueue
+		// classicalPreemption runs the scheduler without fair sharing, so
+		// preemption uses the classical strategy.
+		classicalPreemption bool
 	}{
 		"admits workload from less active localqueue": {
 			initialUsage: map[string]corev1.ResourceList{
@@ -883,6 +908,130 @@ func TestScheduleForAFS(t *testing.T) {
 				"cq1": {"default/wl-a2"},
 			},
 		},
+		// With AFS, workloads in one ClusterQueue are ordered by LocalQueue usage,
+		// but workloads in different ClusterQueues are ordered by priority. The
+		// classical preemption candidates must still come out in the same order:
+		// a-high, a-low, then b. a-blocked has a higher priority than the
+		// preemptor, so it can't be preempted.
+		"classical preemption skips a candidate that can't be preempted in a usage-ordered ClusterQueue": {
+			classicalPreemption: true,
+			clusterQueues: []kueue.ClusterQueue{
+				*utiltestingapi.MakeClusterQueue("cq-p").
+					Cohort("cohort").
+					ResourceGroup(*utiltestingapi.MakeFlavorQuotas("default").
+						Resource(corev1.ResourceCPU, "4").Obj()).
+					Preemption(kueue.ClusterQueuePreemption{
+						ReclaimWithinCohort: kueue.PreemptionPolicyLowerPriority,
+					}).
+					Obj(),
+				*utiltestingapi.MakeClusterQueue("cq-a").
+					Cohort("cohort").
+					ResourceGroup(*utiltestingapi.MakeFlavorQuotas("default").
+						Resource(corev1.ResourceCPU, "0").Obj()).
+					AdmissionMode(kueue.UsageBasedAdmissionFairSharing).
+					Obj(),
+				*utiltestingapi.MakeClusterQueue("cq-b").
+					Cohort("cohort").
+					ResourceGroup(*utiltestingapi.MakeFlavorQuotas("default").
+						Resource(corev1.ResourceCPU, "0").Obj()).
+					Obj(),
+			},
+			queues: []kueue.LocalQueue{
+				*utiltestingapi.MakeLocalQueue("lq-p", "default").ClusterQueue("cq-p").Obj(),
+				*utiltestingapi.MakeLocalQueue("lq-a-high", "default").ClusterQueue("cq-a").Obj(),
+				*utiltestingapi.MakeLocalQueue("lq-a-mid", "default").ClusterQueue("cq-a").Obj(),
+				*utiltestingapi.MakeLocalQueue("lq-a-low", "default").ClusterQueue("cq-a").Obj(),
+				*utiltestingapi.MakeLocalQueue("lq-b", "default").ClusterQueue("cq-b").Obj(),
+			},
+			initialUsage: map[string]corev1.ResourceList{
+				"lq-a-high": {corev1.ResourceCPU: resource.MustParse("8")},
+				"lq-a-mid":  {corev1.ResourceCPU: resource.MustParse("4")},
+				"lq-a-low":  {corev1.ResourceCPU: resource.MustParse("1")},
+			},
+			workloads: []kueue.Workload{
+				*admittedCPUWorkload("a-high", "lq-a-high", "cq-a", 10).Obj(),
+				*admittedCPUWorkload("a-blocked", "lq-a-mid", "cq-a", 100).Obj(),
+				*admittedCPUWorkload("a-low", "lq-a-low", "cq-a", 1).Obj(),
+				*admittedCPUWorkload("b", "lq-b", "cq-b", 50).Obj(),
+				*utiltestingapi.MakeWorkload("preemptor", "default").
+					Queue("lq-p").
+					Priority(75).
+					PodSets(*utiltestingapi.MakePodSet("one", 1).
+						Request(corev1.ResourceCPU, "2").
+						Obj()).
+					Creation(now).
+					Obj(),
+			},
+			wantWorkloads: []kueue.Workload{
+				*admittedCPUWorkload("a-blocked", "lq-a-mid", "cq-a", 100).Obj(),
+				*admittedCPUWorkload("a-high", "lq-a-high", "cq-a", 10).
+					Condition(metav1.Condition{
+						Type:               kueue.WorkloadEvicted,
+						Status:             metav1.ConditionTrue,
+						Reason:             "Preempted",
+						Message:            "Preempted to accommodate a workload (UID: UNKNOWN, JobUID: UNKNOWN) due to reclamation within the cohort; preemptor path: /cohort/cq-p; preemptee path: /cohort/cq-a",
+						LastTransitionTime: metav1.NewTime(now),
+					}).
+					Condition(metav1.Condition{
+						Type:               kueue.WorkloadPreempted,
+						Status:             metav1.ConditionTrue,
+						Reason:             "InCohortReclamation",
+						Message:            "Preempted to accommodate a workload (UID: UNKNOWN, JobUID: UNKNOWN) due to reclamation within the cohort; preemptor path: /cohort/cq-p; preemptee path: /cohort/cq-a",
+						LastTransitionTime: metav1.NewTime(now),
+					}).
+					SchedulingStatsEviction(kueue.WorkloadSchedulingStatsEviction{Reason: "Preempted", Count: 1}).
+					Obj(),
+				*admittedCPUWorkload("a-low", "lq-a-low", "cq-a", 1).
+					Condition(metav1.Condition{
+						Type:               kueue.WorkloadEvicted,
+						Status:             metav1.ConditionTrue,
+						Reason:             "Preempted",
+						Message:            "Preempted to accommodate a workload (UID: UNKNOWN, JobUID: UNKNOWN) due to reclamation within the cohort; preemptor path: /cohort/cq-p; preemptee path: /cohort/cq-a",
+						LastTransitionTime: metav1.NewTime(now),
+					}).
+					Condition(metav1.Condition{
+						Type:               kueue.WorkloadPreempted,
+						Status:             metav1.ConditionTrue,
+						Reason:             "InCohortReclamation",
+						Message:            "Preempted to accommodate a workload (UID: UNKNOWN, JobUID: UNKNOWN) due to reclamation within the cohort; preemptor path: /cohort/cq-p; preemptee path: /cohort/cq-a",
+						LastTransitionTime: metav1.NewTime(now),
+					}).
+					SchedulingStatsEviction(kueue.WorkloadSchedulingStatsEviction{Reason: "Preempted", Count: 1}).
+					Obj(),
+				*admittedCPUWorkload("b", "lq-b", "cq-b", 50).Obj(),
+				*utiltestingapi.MakeWorkload("preemptor", "default").
+					Queue("lq-p").
+					Priority(75).
+					PodSets(*utiltestingapi.MakePodSet("one", 1).
+						Request(corev1.ResourceCPU, "2").
+						Obj()).
+					Creation(now).
+					Condition(metav1.Condition{
+						Type:               kueue.WorkloadQuotaReserved,
+						Status:             metav1.ConditionFalse,
+						Reason:             kueue.WorkloadQuotaReservedReasonWaitingForPreemptedWorkloads,
+						Message:            "couldn't assign flavors to pod set one: insufficient unused quota for cpu in flavor default, 2 more needed. Pending the preemption of 2 workload(s)",
+						LastTransitionTime: metav1.NewTime(now),
+					}).
+					Condition(metav1.Condition{
+						Type:               kueue.WorkloadAdmitted,
+						Status:             metav1.ConditionFalse,
+						Reason:             kueue.WorkloadAdmittedReasonNoReservation,
+						Message:            "The workload has no reservation",
+						LastTransitionTime: metav1.NewTime(now),
+					}).
+					ResourceRequests(kueue.PodSetRequest{
+						Name: "one",
+						Resources: corev1.ResourceList{
+							corev1.ResourceCPU: resource.MustParse("2"),
+						},
+					}).
+					Obj(),
+			},
+			wantLeft: map[kueue.ClusterQueueReference][]workload.Reference{
+				"cq-p": {"default/preemptor"},
+			},
+		},
 	}
 
 	scenarios := []map[featuregate.Feature]bool{
@@ -921,6 +1070,15 @@ func TestScheduleForAFS(t *testing.T) {
 					}
 					if !scenario[features.UnadmittedWorkloadsObservability] {
 						utiltesting.AdjustWorkloadsForDisabledObservabilityInScheduler(wantWorkloads)
+					}
+
+					clusterQueues := clusterQueues
+					if tc.clusterQueues != nil {
+						clusterQueues = tc.clusterQueues
+					}
+					queues := queues
+					if tc.queues != nil {
+						queues = tc.queues
 					}
 
 					clientBuilder := newSchedulerClientBuilder().
@@ -977,7 +1135,7 @@ func TestScheduleForAFS(t *testing.T) {
 
 					recorder := &utiltesting.EventRecorder{}
 					var preemptionFairSharing *config.FairSharing
-					if afsEnabled {
+					if afsEnabled && !tc.classicalPreemption {
 						preemptionFairSharing = &config.FairSharing{}
 					}
 					scheduler := New(qManager, cqCache, cl, recorder,
@@ -1010,6 +1168,7 @@ func TestScheduleForAFS(t *testing.T) {
 						cmpopts.EquateEmpty(),
 						cmpopts.IgnoreFields(kueue.AdmissionCheckState{}, "LastTransitionTime"),
 						cmpopts.IgnoreFields(kueue.Workload{}, "ObjectMeta.ResourceVersion"),
+						cmpopts.SortSlices(func(a, b metav1.Condition) bool { return a.Type < b.Type }),
 					}
 
 					if diff := cmp.Diff(wantWorkloads, gotWorkloads.Items, defaultWorkloadCmpOpts); diff != "" {
