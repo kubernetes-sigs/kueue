@@ -4603,7 +4603,7 @@ func TestTopologyUngater_ElasticJobs_Reconciler(t *testing.T) {
 			elasticTAS:     true,
 			wantAdmissions: map[string]*kueue.Admission{"replacement": slicedAndShrunkOtherAdmission},
 		},
-		"shrink of an unsliced PodSet with an unbound survivor defers every PodSet": {
+		"shrink keeps an unsliced PodSet whole while a survivor is unbound and another PodSet shrinks": {
 			workloads: []kueue.Workload{*origin.Clone().Obj(), *shrinking.Clone().
 				PodSets(*utiltestingapi.MakePodSet("workers", 2).Obj(), *utiltestingapi.MakePodSet("other", 1).Obj()).
 				ReserveQuotaAt(slicedAndOtherAdmission, now).AdmittedAt(true, now).Obj()},
@@ -4611,8 +4611,18 @@ func TestTopologyUngater_ElasticJobs_Reconciler(t *testing.T) {
 			wantPods:       []corev1.Pod{*survivor.Clone().Obj(), *secondSurvivor.Clone().NodeName("").Obj(), *otherSurvivor.Clone().Obj()},
 			nodes:          sliceNodes,
 			elasticTAS:     true,
-			wantAdmissions: map[string]*kueue.Admission{"replacement": slicedAndOtherAdmission},
-			wantNoPatch:    true,
+			wantAdmissions: map[string]*kueue.Admission{"replacement": slicedAndShrunkOtherAdmission},
+		},
+		"shrink keeps an unsliced PodSet whole while a survivor's Node is missing and another PodSet shrinks": {
+			workloads: []kueue.Workload{*origin.Clone().Obj(), *shrinking.Clone().
+				PodSets(*utiltestingapi.MakePodSet("workers", 2).Obj(), *utiltestingapi.MakePodSet("other", 1).Obj()).
+				ReserveQuotaAt(slicedAndOtherAdmission, now).AdmittedAt(true, now).Obj()},
+			pods:           []corev1.Pod{*survivor.Clone().Obj(), *secondSurvivor.Clone().NodeName("missing").Obj(), *otherSurvivor.Clone().Obj()},
+			wantPods:       []corev1.Pod{*survivor.Clone().Obj(), *secondSurvivor.Clone().NodeName("missing").Obj(), *otherSurvivor.Clone().Obj()},
+			nodes:          sliceNodes,
+			elasticTAS:     true,
+			wantAdmissions: map[string]*kueue.Admission{"replacement": slicedAndShrunkOtherAdmission},
+			wantErr:        errShrinkNodeNotFound,
 		},
 		"ranked shrink keeps a sliced PodSet whole while a survivor's Node is missing and another PodSet shrinks": {
 			workloads: []kueue.Workload{*origin.Clone().Obj(), *shrinking.Clone().
@@ -5112,6 +5122,123 @@ func TestTopologyUngater_ElasticJobs_Reconciler(t *testing.T) {
 						t.Errorf("Topology assignment after retry (-want,+got):\n%s", diff)
 					}
 				}
+			}
+		})
+	}
+}
+
+func TestReleaseUnusedSlices(t *testing.T) {
+	levels := []string{corev1.LabelHostname}
+	cases := map[string]struct {
+		assignment   *kueue.TopologyAssignment
+		podCounts    []int32
+		sliceSize    int32
+		want         *kueue.TopologyAssignment
+		wantReleased bool
+	}{
+		"unsliced releases the slots without Pods": {
+			assignment: utiltestingapi.MakeTopologyAssignment(levels).Domains(utiltestingapi.MakeTopologyDomainAssignment([]string{"n1"}, 2).Obj(),
+				utiltestingapi.MakeTopologyDomainAssignment([]string{"n2"}, 2).Obj()).Obj(),
+			podCounts: []int32{1, 1},
+			sliceSize: 1,
+			want: utiltestingapi.MakeTopologyAssignment(levels).Domains(utiltestingapi.MakeTopologyDomainAssignment([]string{"n1"}, 1).Obj(),
+				utiltestingapi.MakeTopologyDomainAssignment([]string{"n2"}, 1).Obj()).Obj(),
+			wantReleased: true,
+		},
+		"unset slice size releases the slots without Pods": {
+			assignment: utiltestingapi.MakeTopologyAssignment(levels).Domains(utiltestingapi.MakeTopologyDomainAssignment([]string{"n1"}, 2).Obj(),
+				utiltestingapi.MakeTopologyDomainAssignment([]string{"n2"}, 2).Obj()).Obj(),
+			podCounts:    []int32{2, 0},
+			want:         utiltestingapi.MakeTopologyAssignment(levels).Domains(utiltestingapi.MakeTopologyDomainAssignment([]string{"n1"}, 2).Obj()).Obj(),
+			wantReleased: true,
+		},
+		"sliced releases a whole free slice": {
+			assignment: utiltestingapi.MakeTopologyAssignment(levels).Domains(utiltestingapi.MakeTopologyDomainAssignment([]string{"n1"}, 2).Obj(),
+				utiltestingapi.MakeTopologyDomainAssignment([]string{"n2"}, 2).Obj(), utiltestingapi.MakeTopologyDomainAssignment([]string{"n3"}, 2).Obj()).Obj(),
+			podCounts: []int32{2, 2, 0},
+			sliceSize: 2,
+			want: utiltestingapi.MakeTopologyAssignment(levels).Domains(utiltestingapi.MakeTopologyDomainAssignment([]string{"n1"}, 2).Obj(),
+				utiltestingapi.MakeTopologyDomainAssignment([]string{"n2"}, 2).Obj()).Obj(),
+			wantReleased: true,
+		},
+		"sliced keeps a partly used slice whole": {
+			// The first slice spans n1 and n2, and only n1 has Pods.
+			assignment: utiltestingapi.MakeTopologyAssignment(levels).Domains(utiltestingapi.MakeTopologyDomainAssignment([]string{"n1"}, 2).Obj(),
+				utiltestingapi.MakeTopologyDomainAssignment([]string{"n2"}, 2).Obj(), utiltestingapi.MakeTopologyDomainAssignment([]string{"n3"}, 2).Obj(),
+				utiltestingapi.MakeTopologyDomainAssignment([]string{"n4"}, 2).Obj()).Obj(),
+			podCounts: []int32{2, 0, 0, 0},
+			sliceSize: 4,
+			want: utiltestingapi.MakeTopologyAssignment(levels).Domains(utiltestingapi.MakeTopologyDomainAssignment([]string{"n1"}, 2).Obj(),
+				utiltestingapi.MakeTopologyDomainAssignment([]string{"n2"}, 2).Obj()).Obj(),
+			wantReleased: true,
+		},
+		"sliced keeps whole slices for a Pod count that does not divide by the slice size": {
+			assignment: utiltestingapi.MakeTopologyAssignment(levels).Domains(utiltestingapi.MakeTopologyDomainAssignment([]string{"n1"}, 4).Obj(),
+				utiltestingapi.MakeTopologyDomainAssignment([]string{"n2"}, 4).Obj(), utiltestingapi.MakeTopologyDomainAssignment([]string{"n3"}, 4).Obj()).Obj(),
+			podCounts: []int32{4, 2, 0},
+			sliceSize: 4,
+			want: utiltestingapi.MakeTopologyAssignment(levels).Domains(utiltestingapi.MakeTopologyDomainAssignment([]string{"n1"}, 4).Obj(),
+				utiltestingapi.MakeTopologyDomainAssignment([]string{"n2"}, 4).Obj()).Obj(),
+			wantReleased: true,
+		},
+		"sliced keeps the part of a domain that a used slice covers": {
+			// The slices are [n1 n1 n2] and [n2 n3 n3], and the three Pods fit in the first.
+			assignment: utiltestingapi.MakeTopologyAssignment(levels).Domains(utiltestingapi.MakeTopologyDomainAssignment([]string{"n1"}, 2).Obj(),
+				utiltestingapi.MakeTopologyDomainAssignment([]string{"n2"}, 2).Obj(), utiltestingapi.MakeTopologyDomainAssignment([]string{"n3"}, 2).Obj()).Obj(),
+			podCounts: []int32{2, 1, 0},
+			sliceSize: 3,
+			want: utiltestingapi.MakeTopologyAssignment(levels).Domains(utiltestingapi.MakeTopologyDomainAssignment([]string{"n1"}, 2).Obj(),
+				utiltestingapi.MakeTopologyDomainAssignment([]string{"n2"}, 1).Obj()).Obj(),
+			wantReleased: true,
+		},
+		"sliced keeps a used slice that does not lead the assignment": {
+			assignment: utiltestingapi.MakeTopologyAssignment(levels).Domains(utiltestingapi.MakeTopologyDomainAssignment([]string{"n1"}, 2).Obj(),
+				utiltestingapi.MakeTopologyDomainAssignment([]string{"n2"}, 2).Obj()).Obj(),
+			podCounts:    []int32{0, 2},
+			sliceSize:    2,
+			want:         utiltestingapi.MakeTopologyAssignment(levels).Domains(utiltestingapi.MakeTopologyDomainAssignment([]string{"n2"}, 2).Obj()).Obj(),
+			wantReleased: true,
+		},
+		"unsliced releases every slot when no Pod remains": {
+			assignment:   utiltestingapi.MakeTopologyAssignment(levels).Domains(utiltestingapi.MakeTopologyDomainAssignment([]string{"n1"}, 2).Obj()).Obj(),
+			podCounts:    []int32{0},
+			sliceSize:    1,
+			want:         utiltestingapi.MakeTopologyAssignment(levels).Obj(),
+			wantReleased: true,
+		},
+		"sliced releases every slot when no Pod remains": {
+			assignment: utiltestingapi.MakeTopologyAssignment(levels).Domains(utiltestingapi.MakeTopologyDomainAssignment([]string{"n1"}, 2).Obj(),
+				utiltestingapi.MakeTopologyDomainAssignment([]string{"n2"}, 2).Obj()).Obj(),
+			podCounts:    []int32{0, 0},
+			sliceSize:    2,
+			want:         utiltestingapi.MakeTopologyAssignment(levels).Obj(),
+			wantReleased: true,
+		},
+		"unsliced has nothing to release": {
+			assignment: utiltestingapi.MakeTopologyAssignment(levels).Domains(utiltestingapi.MakeTopologyDomainAssignment([]string{"n1"}, 2).Obj(),
+				utiltestingapi.MakeTopologyDomainAssignment([]string{"n2"}, 2).Obj()).Obj(),
+			podCounts: []int32{2, 2},
+			sliceSize: 1,
+			want: utiltestingapi.MakeTopologyAssignment(levels).Domains(utiltestingapi.MakeTopologyDomainAssignment([]string{"n1"}, 2).Obj(),
+				utiltestingapi.MakeTopologyDomainAssignment([]string{"n2"}, 2).Obj()).Obj(),
+		},
+		"sliced has nothing to release when every slice has a Pod": {
+			assignment: utiltestingapi.MakeTopologyAssignment(levels).Domains(utiltestingapi.MakeTopologyDomainAssignment([]string{"n1"}, 2).Obj(),
+				utiltestingapi.MakeTopologyDomainAssignment([]string{"n2"}, 2).Obj()).Obj(),
+			podCounts: []int32{1, 1},
+			sliceSize: 2,
+			want: utiltestingapi.MakeTopologyAssignment(levels).Domains(utiltestingapi.MakeTopologyDomainAssignment([]string{"n1"}, 2).Obj(),
+				utiltestingapi.MakeTopologyDomainAssignment([]string{"n2"}, 2).Obj()).Obj(),
+		},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			assignment := tas.InternalFrom(tc.assignment)
+			if got := releaseUnusedSlices(assignment, tc.podCounts, tc.sliceSize); got != tc.wantReleased {
+				t.Errorf("releaseUnusedSlices() = %v, want %v", got, tc.wantReleased)
+			}
+			if diff := gocmp.Diff(tas.InternalFrom(tc.want), assignment, cmpopts.EquateEmpty()); diff != "" {
+				t.Errorf("Assignment after releaseUnusedSlices (-want,+got):\n%s", diff)
 			}
 		})
 	}

@@ -358,13 +358,13 @@ func (r *topologyUngater) reconcileElasticShrink(ctx context.Context, wl *kueue.
 		if psa.TopologyAssignment == nil {
 			continue
 		}
-		trimmed, deferred, err := r.trimPodSetTopologyAssignment(ctx, wl, psa, counts[psa.Name], psNameToTopologyRequest[psa.Name], rankOffsets[psa.Name])
-		if !deferred && errors.Is(err, errShrinkNodeNotFound) {
-			// A sliced PodSet whose survivor Node is gone stays whole, and the error requests a retry.
+		trimmed, err := r.trimPodSetTopologyAssignment(ctx, wl, psa, counts[psa.Name], psNameToTopologyRequest[psa.Name], rankOffsets[psa.Name])
+		if errors.Is(err, errShrinkNodeNotFound) {
+			// A PodSet whose survivor Node is gone stays whole, and the error requests a retry.
 			nodeNotFoundErr = errors.Join(nodeNotFoundErr, err)
 			continue
 		}
-		if err != nil || deferred {
+		if err != nil {
 			return false, errors.Join(nodeNotFoundErr, err)
 		}
 		changed = changed || trimmed
@@ -381,9 +381,9 @@ func (r *topologyUngater) reconcileElasticShrink(ctx context.Context, wl *kueue.
 }
 
 // trimPodSetTopologyAssignment releases the topology capacity that the remaining Pods of psa no longer need.
-// It reports whether it trimmed psa, and whether the shrink of the whole Workload has to wait.
+// It keeps psa whole while its Pods cannot be accounted to the assignment, and reports whether it trimmed psa.
 func (r *topologyUngater) trimPodSetTopologyAssignment(ctx context.Context, wl *kueue.Workload, psa *kueue.PodSetAssignment,
-	count int32, psReq *kueue.PodSetTopologyRequest, rankOffset int32) (trimmed, deferred bool, err error) {
+	count int32, psReq *kueue.PodSetTopologyRequest, rankOffset int32) (bool, error) {
 	log := ctrl.LoggerFrom(ctx)
 	sliceSize := utiltas.OutermostSliceSize(psReq)
 	// A slice PodSet keeps whole slices, so it rounds the count up to the slice size.
@@ -395,74 +395,75 @@ func (r *topologyUngater) trimPodSetTopologyAssignment(ctx context.Context, wl *
 	}
 	total := utiltas.TotalPodCount(psa.TopologyAssignment)
 	if keep >= total {
-		return false, false, nil
+		return false, nil
 	}
 	pods, err := workloadslicing.ListPodsForWorkloadSlice(ctx, r.client, wl.Namespace, workloadslicing.SliceName(wl),
 		client.MatchingLabels{constants.PodSetLabel: string(psa.Name)})
 	if err != nil {
-		return false, false, err
+		return false, err
 	}
 	pods = slices.DeleteFunc(pods, utilpod.IsTerminated)
 	// Include terminating Pods until they disappear or become terminal.
 	// Fewer Pods may be a transient observation before replacements arrive.
 	if len(pods) != int(count) {
-		return false, false, nil
+		return false, nil
 	}
 	if sliced {
 		// Ranks are required by design: without them nothing is released,
 		// even when the kept slices would already cover every remaining Pod.
 		if err := checkRanksBelow(psa, pods, psReq, rankOffset, keep); err != nil {
 			log.V(3).Info("Keeping the topology slices of a PodSet without usable Pod ranks", "podSet", psa.Name, "error", err)
-			return false, false, nil
+			return false, nil
 		}
 	}
 	assignment := utiltas.InternalFrom(psa.TopologyAssignment)
-	domainCounts := make([]int32, len(assignment.Domains))
-	domainIndexes := make(map[utiltas.TopologyDomainID]int, len(assignment.Domains))
-	for j, domain := range assignment.Domains {
-		domainIndexes[utiltas.DomainID(domain.Values)] = j
+	podCounts, ok, err := r.podCountsPerDomain(ctx, assignment, pods)
+	if err != nil || !ok {
+		return false, err
 	}
-	for _, pod := range pods {
-		if pod.Spec.NodeName == "" {
-			// A sliced PodSet stays whole, so the other PodSets can still shrink.
-			return false, !sliced, nil
-		}
-		node := &corev1.Node{}
-		if err := r.client.Get(ctx, types.NamespacedName{Name: pod.Spec.NodeName}, node); err != nil {
-			if apierrors.IsNotFound(err) {
-				return false, !sliced, errors.Join(errShrinkNodeNotFound, err)
-			}
-			return false, false, err
-		}
-		for _, level := range assignment.Levels {
-			if _, found := node.Labels[level]; !found {
-				return false, !sliced, nil
-			}
-		}
-		domainID := utiltas.DomainID(utiltas.LevelValues(assignment.Levels, node.Labels))
-		j, found := domainIndexes[domainID]
-		if !found || domainCounts[j] == assignment.Domains[j].Count {
-			return false, !sliced, nil
-		}
-		domainCounts[j]++
+	if !releaseUnusedSlices(assignment, podCounts, sliceSize) {
+		return false, nil
 	}
-	if sliced {
-		// Keep the whole slices where the Pods run, which may not lead the assignment after a regrow.
-		var keptSlots int32
-		if domainCounts, keptSlots = sliceSlotsForPods(assignment, domainCounts, sliceSize); keptSlots == total {
-			return false, false, nil
-		}
-	}
-	for j := range assignment.Domains {
-		assignment.Domains[j].Count = domainCounts[j]
-	}
-	assignment.Domains = slices.DeleteFunc(assignment.Domains, func(domain utiltas.TopologyDomainAssignment) bool { return domain.Count == 0 })
 	if count == 0 {
 		psa.TopologyAssignment = nil
 	} else {
 		psa.TopologyAssignment = utiltas.V1Beta2From(assignment)
 	}
-	return true, false, nil
+	return true, nil
+}
+
+// podCountsPerDomain counts the Pods in each domain of the assignment. It reports false while a Pod cannot be
+// accounted to the assignment: it is unbound, or its Node lacks a topology label, is outside the assignment or
+// is in a domain that is already full.
+func (r *topologyUngater) podCountsPerDomain(ctx context.Context, assignment *utiltas.TopologyAssignment, pods []*corev1.Pod) ([]int32, bool, error) {
+	domainIndexes := make(map[utiltas.TopologyDomainID]int, len(assignment.Domains))
+	for i, domain := range assignment.Domains {
+		domainIndexes[utiltas.DomainID(domain.Values)] = i
+	}
+	podCounts := make([]int32, len(assignment.Domains))
+	for _, pod := range pods {
+		if pod.Spec.NodeName == "" {
+			return nil, false, nil
+		}
+		node := &corev1.Node{}
+		if err := r.client.Get(ctx, types.NamespacedName{Name: pod.Spec.NodeName}, node); err != nil {
+			if apierrors.IsNotFound(err) {
+				return nil, false, errors.Join(errShrinkNodeNotFound, err)
+			}
+			return nil, false, err
+		}
+		for _, level := range assignment.Levels {
+			if _, found := node.Labels[level]; !found {
+				return nil, false, nil
+			}
+		}
+		i, found := domainIndexes[utiltas.DomainID(utiltas.LevelValues(assignment.Levels, node.Labels))]
+		if !found || podCounts[i] == assignment.Domains[i].Count {
+			return nil, false, nil
+		}
+		podCounts[i]++
+	}
+	return podCounts, true, nil
 }
 
 // checkRanksBelow returns why the Pods cannot be kept by rank: a Pod without a rank, or a rank not below limit.
@@ -483,26 +484,40 @@ func checkRanksBelow(psa *kueue.PodSetAssignment, pods []*corev1.Pod, psReq *kue
 	return nil
 }
 
-// sliceSlotsForPods splits the assignment into slices of sliceSize slots in assignment order, and keeps
-// each slice that holds a slot still needed by podCounts. It returns the kept slots per domain and in total.
-func sliceSlotsForPods(assignment *utiltas.TopologyAssignment, podCounts []int32, sliceSize int32) ([]int32, int32) {
-	slotDomains := make([]int, 0, utiltas.CountPodsInAssignment(assignment))
-	for j, domain := range assignment.Domains {
-		for range domain.Count {
-			slotDomains = append(slotDomains, j)
-		}
-	}
-	kept := make([]int32, len(assignment.Domains))
-	var keptSlots int32
-	for slice := range slices.Chunk(slotDomains, int(sliceSize)) {
-		if slices.ContainsFunc(slice, func(j int) bool { return kept[j] < podCounts[j] }) {
-			for _, j := range slice {
-				kept[j]++
+// releaseUnusedSlices lowers the domain counts of the assignment to the slots that podCounts needs. With a
+// sliceSize above 1, it keeps each slice of sliceSize slots, in assignment order, that holds a needed slot,
+// so the kept slices need not lead the assignment after a regrow. It reports whether it released any slot.
+func releaseUnusedSlices(assignment *utiltas.TopologyAssignment, podCounts []int32, sliceSize int32) bool {
+	keptSlots := podCounts
+	if sliceSize > 1 {
+		// The index of the domain of each slot.
+		slotDomains := make([]int, 0, utiltas.CountPodsInAssignment(assignment))
+		for i, domain := range assignment.Domains {
+			for range domain.Count {
+				slotDomains = append(slotDomains, i)
 			}
-			keptSlots += int32(len(slice))
+		}
+		keptSlots = make([]int32, len(assignment.Domains))
+		for sliceDomains := range slices.Chunk(slotDomains, int(sliceSize)) {
+			if slices.ContainsFunc(sliceDomains, func(i int) bool { return keptSlots[i] < podCounts[i] }) {
+				for _, i := range sliceDomains {
+					keptSlots[i]++
+				}
+			}
 		}
 	}
-	return kept, keptSlots
+	released := false
+	for i := range assignment.Domains {
+		if keptSlots[i] < assignment.Domains[i].Count {
+			assignment.Domains[i].Count = keptSlots[i]
+			released = true
+		}
+	}
+	if !released {
+		return false
+	}
+	assignment.Domains = slices.DeleteFunc(assignment.Domains, func(domain utiltas.TopologyDomainAssignment) bool { return domain.Count == 0 })
+	return true
 }
 
 func (r *topologyUngater) Create(event event.TypedCreateEvent[*kueue.Workload]) bool {
