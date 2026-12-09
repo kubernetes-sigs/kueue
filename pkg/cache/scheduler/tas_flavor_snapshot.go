@@ -834,6 +834,12 @@ func (p *topologyAssignmentParameters) shape() sliceShape {
 	return sliceShape{size: p.sliceSize, tailSize: p.tailSize}
 }
 
+// sliceCount returns the number of whole slices in the PodSet, without the
+// partial one.
+func (p *topologyAssignmentParameters) sliceCount() int32 {
+	return p.count / p.sliceSize
+}
+
 // findTopologyAssignmentState stores the derived state for a single run of the
 // TAS placement algorithm.
 type findTopologyAssignmentState struct {
@@ -2440,164 +2446,237 @@ func (s *TASFlavorSnapshot) findLevelWithFitDomains(
 	searchLevelIdx int,
 	state *findTopologyAssignmentState,
 ) (int, []*domain, string) {
+	sortedDomain, reason := s.sortedLevelDomains(searchLevelIdx, state)
+	if reason != "" {
+		return 0, nil, reason
+	}
+	topDomain := s.topFitDomain(sortedDomain, state)
+
+	if useLeastFreeCapacityAlgorithm(state.unconstrained) {
+		if i := s.firstFittingDomainIdx(sortedDomain, state); i >= 0 {
+			return searchLevelIdx, []*domain{sortedDomain[i]}, ""
+		}
+		if state.required {
+			maxCapacityFound := s.domainStateOf(sortedDomain[len(sortedDomain)-1]).podCount[obligationNone]
+			return 0, nil, s.levelNotFitReason(searchLevelIdx, state, maxCapacityFound)
+		}
+	}
+	if s.domainStateOf(topDomain).fitsSlices(state.sliceCount(), state.leaderCount, state.shape().hasTail()) {
+		return searchLevelIdx, []*domain{topDomain}, ""
+	}
+	if state.required {
+		if fitDomain := s.reorderedFitDomain(sortedDomain, state); fitDomain != nil {
+			return searchLevelIdx, []*domain{fitDomain}, ""
+		}
+		return 0, nil, s.levelNotFitReason(searchLevelIdx, state, s.domainStateOf(topDomain).sliceCount[obligationNone])
+	}
+	if searchLevelIdx > 0 && !state.unconstrained {
+		return s.findLevelWithFitDomains(searchLevelIdx-1, state)
+	}
+	fitDomains, reason := s.selectDomainsForSlices(sortedDomain, searchLevelIdx, state)
+	if reason != "" {
+		return 0, nil, reason
+	}
+	return searchLevelIdx, fitDomains, ""
+}
+
+// sortedLevelDomains returns the domains at the searched level that topology
+// spreading does not ban, in placement order, or the reason there are none.
+// It also records the banned domains in state.spreadBannedDomains.
+func (s *TASFlavorSnapshot) sortedLevelDomains(searchLevelIdx int, state *findTopologyAssignmentState) ([]*domain, string) {
 	domains := s.domainsPerLevel[searchLevelIdx]
 	if len(domains) == 0 {
-		return 0, nil, fmt.Sprintf("no topology domains at level: %s", s.levelKeys[searchLevelIdx])
+		return nil, fmt.Sprintf("no topology domains at level: %s", s.levelKeys[searchLevelIdx])
 	}
 	levelDomains := slices.Collect(maps.Values(domains))
 	// The only place spreading bans apply: rules can't be below this level, so
 	// the domains visited when descending from here are never banned.
 	levelDomains, state.spreadBannedDomains = s.filterOutBannedDomains(levelDomains, state.spreadRules)
 	if len(levelDomains) == 0 {
-		return 0, nil, fmt.Sprintf("topology spreading excludes all topology domains at level: %s", s.levelKeys[searchLevelIdx])
+		return nil, fmt.Sprintf("topology spreading excludes all topology domains at level: %s", s.levelKeys[searchLevelIdx])
 	}
-	sortedDomain := s.sortedDomains(levelDomains, leaderObligation(state.leaderCount > 0), state.unconstrained, state.spreadRules)
-	topDomain := sortedDomain[0]
+	return s.sortedDomains(levelDomains, leaderObligation(state.leaderCount > 0), state.unconstrained, state.spreadRules), ""
+}
 
-	sliceCount := state.count / state.sliceSize
-	hasTail := state.tailSize > 0
-	// requestedSliceCount counts the partial slice as a slice of its own,
-	// which is how the PodSet reads in the failure messages.
-	requestedSliceCount := sliceCount
-	if hasTail {
+// topFitDomain returns the domain to try for the whole PodSet: the first of
+// sortedDomain or, with the BestFit algorithm, the tightest fitting domain
+// of the top spreading tier.
+func (s *TASFlavorSnapshot) topFitDomain(sortedDomain []*domain, state *findTopologyAssignmentState) *domain {
+	topDomain := sortedDomain[0]
+	hasTail := state.shape().hasTail()
+	// The domains are sorted by the slices they hold without the partial
+	// one, so the first of them is not necessarily able to hold it. The best
+	// fit scan is what finds a domain that can, which is why it also runs when
+	// the first domain does not fit the PodSet.
+	if useBestFitAlgorithm(state.unconstrained) && s.domainStateOf(topDomain).leaderCount >= state.leaderCount &&
+		(s.domainStateOf(topDomain).fitsSlices(state.sliceCount(), state.leaderCount, hasTail) || hasTail) {
+		// optimize the potentially last domain
+		return s.bestFitDomain(s.topSpreadTierDomains(sortedDomain, state.spreadRules), state)
+	}
+	return topDomain
+}
+
+// bestFitDomain returns the tightest fitting domain among candidates, also
+// taking the partial slice into account when there is one. If none fits, it
+// returns the first candidate of the top affinity tier, so callers still have
+// to check the fit.
+func (s *TASFlavorSnapshot) bestFitDomain(candidates []*domain, state *findTopologyAssignmentState) *domain {
+	if state.shape().hasTail() {
+		return s.findBestFitDomainForSlicesWithTail(candidates, state.sliceCount(), state.leaderCount)
+	}
+	return s.findBestFitDomainForSlices(candidates, state.sliceCount(), state.leaderCount)
+}
+
+// firstFittingDomainIdx returns the index of the first domain that holds the
+// whole PodSet, or -1 if none does.
+func (s *TASFlavorSnapshot) firstFittingDomainIdx(domains []*domain, state *findTopologyAssignmentState) int {
+	sliceCount, hasTail := state.sliceCount(), state.shape().hasTail()
+	return slices.IndexFunc(domains, func(d *domain) bool {
+		return s.domainStateOf(d).fitsSlices(sliceCount, state.leaderCount, hasTail)
+	})
+}
+
+// reorderedFitDomain looks past the first domain for one that holds the whole
+// PodSet, or returns nil if there is none.
+//
+// The first domain is the roomiest one only while the order stays
+// capacity-descending. Preferred affinity and topology spreading both reorder
+// it, so a domain further back may still fit.
+func (s *TASFlavorSnapshot) reorderedFitDomain(sortedDomain []*domain, state *findTopologyAssignmentState) *domain {
+	if !features.Enabled(features.TASRespectNodeAffinityPreferred) && len(state.spreadRules) == 0 {
+		return nil
+	}
+	i := s.firstFittingDomainIdx(sortedDomain[1:], state)
+	if i < 0 {
+		return nil
+	}
+	candidates := s.topSpreadTierDomains(sortedDomain[i+1:], state.spreadRules)
+	return s.bestFitDomain(candidates, state)
+}
+
+// levelNotFitReason explains why the PodSet does not fit at the searched
+// level, given the number of slices that did fit.
+func (s *TASFlavorSnapshot) levelNotFitReason(searchLevelIdx int, state *findTopologyAssignmentState, slicesFitCount int32) string {
+	// The partial slice counts as a slice of its own, which is how the PodSet
+	// reads in the failure messages.
+	requestedSliceCount := state.sliceCount()
+	if state.shape().hasTail() {
 		requestedSliceCount++
 	}
-	// The domains are sorted by the slices they hold without the partial
-	// one, so the first of them is not necessarily able to hold it. The scan
-	// below is what finds a domain that can, which is why it also runs when the
-	// first domain does not fit the PodSet.
-	if useBestFitAlgorithm(state.unconstrained) && s.domainStateOf(topDomain).leaderCount >= state.leaderCount &&
-		(s.domainStateOf(topDomain).fitsSlices(sliceCount, state.leaderCount, hasTail) || hasTail) {
-		// optimize the potentially last domain
-		candidates := s.topSpreadTierDomains(sortedDomain, state.spreadRules)
-		if hasTail {
-			topDomain = s.findBestFitDomainForSlicesWithTail(candidates, sliceCount, state.leaderCount)
-		} else {
-			topDomain = s.findBestFitDomainForSlices(candidates, sliceCount, state.leaderCount)
-		}
-	}
-	notFitReason := func(slicesFitCount, totalRequestsSlicesCount int32) string {
-		var reason string
-		if len(state.multiLayerConstraints) > 0 {
-			reason = s.multiLayerNotFitMessage(searchLevelIdx, state.count, state.multiLayerConstraints, state.stats)
-		} else {
-			var requiredTopologyLevel string
-			if state.required {
-				requiredTopologyLevel = s.levelKeys[state.requestedLevelIdx]
-			}
-			reason = s.notFitMessage(slicesFitCount, totalRequestsSlicesCount, state.sliceSize, requiredTopologyLevel, state.stats)
-		}
-		if len(state.spreadBannedDomains) > 0 {
-			reason += fmt.Sprintf("; topology spreading excluded %d topology domain(s) at level: %s", len(state.spreadBannedDomains), s.levelKeys[searchLevelIdx])
-		}
-		return reason
-	}
-
-	if useLeastFreeCapacityAlgorithm(state.unconstrained) {
-		for _, candidateDomain := range sortedDomain {
-			if s.domainStateOf(candidateDomain).fitsSlices(sliceCount, state.leaderCount, hasTail) {
-				return searchLevelIdx, []*domain{candidateDomain}, ""
-			}
-		}
+	var reason string
+	if len(state.multiLayerConstraints) > 0 {
+		reason = s.multiLayerNotFitMessage(searchLevelIdx, state.count, state.multiLayerConstraints, state.stats)
+	} else {
+		var requiredTopologyLevel string
 		if state.required {
-			maxCapacityFound := s.domainStateOf(sortedDomain[len(sortedDomain)-1]).podCount[obligationNone]
-			return 0, nil, notFitReason(maxCapacityFound, requestedSliceCount)
+			requiredTopologyLevel = s.levelKeys[state.requestedLevelIdx]
 		}
+		reason = s.notFitMessage(slicesFitCount, requestedSliceCount, state.sliceSize, requiredTopologyLevel, state.stats)
 	}
-	if !s.domainStateOf(topDomain).fitsSlices(sliceCount, state.leaderCount, hasTail) {
-		if state.required {
-			// topDomain is the roomiest domain only while the order stays
-			// capacity-descending. Preferred affinity and topology spreading
-			// both reorder it, so a domain further back may still fit - scan
-			// the rest before failing.
-			if features.Enabled(features.TASRespectNodeAffinityPreferred) || len(state.spreadRules) > 0 {
-				for i := 1; i < len(sortedDomain); i++ {
-					d := sortedDomain[i]
-					if s.domainStateOf(d).fitsSlices(sliceCount, state.leaderCount, hasTail) {
-						candidates := s.topSpreadTierDomains(sortedDomain[i:], state.spreadRules)
-						if hasTail {
-							return searchLevelIdx, []*domain{s.findBestFitDomainForSlicesWithTail(candidates, sliceCount, state.leaderCount)}, ""
-						}
-						return searchLevelIdx, []*domain{s.findBestFitDomainForSlices(candidates, sliceCount, state.leaderCount)}, ""
-					}
-				}
-			}
-			return 0, nil, notFitReason(s.domainStateOf(topDomain).sliceCount[obligationNone], requestedSliceCount)
-		}
-		if searchLevelIdx > 0 && !state.unconstrained {
-			return s.findLevelWithFitDomains(searchLevelIdx-1, state)
-		}
-		results := []*domain{}
-		// assignedSlices[i] is what results[i] is expected to take, which the
-		// partial slice has to fit next to.
-		assignedSlices := []int32{}
-		takesLeader := []bool{}
-		remainingSliceCount := sliceCount
-		remainingLeaderCount := state.leaderCount
-		// Prioritize before selecting the fitting set, since later descent cannot
-		// recover a feasible leader domain omitted here. updateCountsToMinimumGeneric
-		// repeats this for each newly produced domain set during descent.
-		sortedDomain = s.prioritizeLeaderDomain(sortedDomain, state.count, state.leaderCount, state.shape(), true)
-
-		// Assign leaders first from a domain that preserves total worker capacity.
-		// After assigning all leaders, sort the remaining domains by worker capacity
-		// and assign the remaining workers.
-		idx := 0
-		for ; remainingLeaderCount > 0 && idx < len(sortedDomain) && s.domainStateOf(sortedDomain[idx]).leaderCount > 0; idx++ {
-			domain := sortedDomain[idx]
-			if useBestFitAlgorithm(state.unconstrained) && s.domainStateOf(sortedDomain[idx]).sliceCount[obligationLeader] >= remainingSliceCount {
-				// optimize the last domain
-				domain = s.findBestFitDomainForSlices(s.topSpreadTierDomains(sortedDomain[idx:], state.spreadRules), remainingSliceCount, remainingLeaderCount)
-			}
-			results = append(results, domain)
-			assignedSlices = append(assignedSlices, min(s.domainStateOf(domain).sliceCount[obligationLeader], remainingSliceCount))
-			takesLeader = append(takesLeader, true)
-
-			remainingLeaderCount -= s.domainStateOf(domain).leaderCount
-			remainingSliceCount -= s.domainStateOf(domain).sliceCount[obligationLeader]
-		}
-		if remainingLeaderCount > 0 {
-			return 0, nil, notFitReason(state.leaderCount-remainingLeaderCount, requestedSliceCount)
-		}
-
-		// At this point we have assigned all leaders, so we sort remaining domains based on worker capacity
-		// and assign remaining workers.
-		sortedDomain = s.sortedDomains(sortedDomain[idx:], obligationNone, state.unconstrained, state.spreadRules)
-		for idx := 0; remainingSliceCount > 0 && idx < len(sortedDomain); idx++ {
-			domain := sortedDomain[idx]
-			if useBestFitAlgorithm(state.unconstrained) && s.domainStateOf(sortedDomain[idx]).sliceCount[obligationNone] >= remainingSliceCount {
-				// optimize the last domain
-				domain = s.findBestFitDomainForSlices(s.topSpreadTierDomains(sortedDomain[idx:], state.spreadRules), remainingSliceCount, 0)
-			}
-			results = append(results, domain)
-			assignedSlices = append(assignedSlices, min(s.domainStateOf(domain).sliceCount[obligationNone], remainingSliceCount))
-			takesLeader = append(takesLeader, false)
-
-			remainingSliceCount -= s.domainStateOf(domain).sliceCount[obligationNone]
-		}
-		if remainingSliceCount > 0 {
-			return 0, nil, notFitReason(sliceCount-remainingSliceCount, requestedSliceCount)
-		}
-		if hasTail && !s.selectionHoldsTail(results, assignedSlices, takesLeader) {
-			// None of the selected domains has room for the partial slice
-			// next to the whole ones, so the set has to be widened by a domain
-			// that can hold it. Every domain is a candidate, not only those
-			// past the last one visited: best fit takes the closing domain out
-			// of order, leaving earlier ones unused.
-			//
-			// One of them is always able to hold the partial slice when a
-			// placement exists at all. A domain holding a whole slice holds the
-			// partial one too, since that is smaller, so the greedy above
-			// leaves a domain out only when the slices it holds are not needed.
-			extra := s.firstDomainHostingTail(sortedDomain, results)
-			if extra == nil {
-				return 0, nil, notFitReason(sliceCount, requestedSliceCount)
-			}
-			results = append(results, extra)
-		}
-		return searchLevelIdx, results, ""
+	if len(state.spreadBannedDomains) > 0 {
+		reason += fmt.Sprintf("; topology spreading excluded %d topology domain(s) at level: %s", len(state.spreadBannedDomains), s.levelKeys[searchLevelIdx])
 	}
-	return searchLevelIdx, []*domain{topDomain}, ""
+	return reason
+}
+
+// domainSelection collects the domains that together hold a PodSet which does
+// not fit in a single domain at the searched level.
+type domainSelection struct {
+	domains []*domain
+	// assignedSlices[i] is what domains[i] is expected to take, which the
+	// partial slice has to fit next to.
+	assignedSlices []int32
+	takesLeader    []bool
+
+	remainingSliceCount  int32
+	remainingLeaderCount int32
+}
+
+func (sel *domainSelection) add(d *domain, assignedSlices int32, takesLeader bool) {
+	sel.domains = append(sel.domains, d)
+	sel.assignedSlices = append(sel.assignedSlices, assignedSlices)
+	sel.takesLeader = append(sel.takesLeader, takesLeader)
+}
+
+// selectDomainsForSlices spreads the PodSet over several domains of the
+// searched level: the leaders first, then the workers, and finally a domain
+// for the partial slice if none of the selected ones can hold it.
+func (s *TASFlavorSnapshot) selectDomainsForSlices(
+	sortedDomain []*domain,
+	searchLevelIdx int,
+	state *findTopologyAssignmentState,
+) ([]*domain, string) {
+	sliceCount := state.sliceCount()
+	sel := &domainSelection{remainingSliceCount: sliceCount, remainingLeaderCount: state.leaderCount}
+	// Prioritize before selecting the fitting set, since later descent cannot
+	// recover a feasible leader domain omitted here. updateCountsToMinimumGeneric
+	// repeats this for each newly produced domain set during descent.
+	sortedDomain = s.prioritizeLeaderDomain(sortedDomain, state.count, state.leaderCount, state.shape(), true)
+	idx := s.selectLeaderDomains(sel, sortedDomain, state)
+	if sel.remainingLeaderCount > 0 {
+		return nil, s.levelNotFitReason(searchLevelIdx, state, state.leaderCount-sel.remainingLeaderCount)
+	}
+
+	// At this point we have assigned all leaders, so we sort remaining domains based on worker capacity
+	// and assign remaining workers.
+	workerDomains := s.sortedDomains(sortedDomain[idx:], obligationNone, state.unconstrained, state.spreadRules)
+	s.selectWorkerDomains(sel, workerDomains, state)
+	if sel.remainingSliceCount > 0 {
+		return nil, s.levelNotFitReason(searchLevelIdx, state, sliceCount-sel.remainingSliceCount)
+	}
+	if state.shape().hasTail() && !s.selectionHoldsTail(sel.domains, sel.assignedSlices, sel.takesLeader) {
+		// None of the selected domains has room for the partial slice
+		// next to the whole ones, so the set has to be widened by a domain
+		// that can hold it. Every domain is a candidate, not only those
+		// past the last one visited: best fit takes the closing domain out
+		// of order, leaving earlier ones unused.
+		//
+		// One of them is always able to hold the partial slice when a
+		// placement exists at all. A domain holding a whole slice holds the
+		// partial one too, since that is smaller, so the greedy above
+		// leaves a domain out only when the slices it holds are not needed.
+		extra := s.firstDomainHostingTail(workerDomains, sel.domains)
+		if extra == nil {
+			return nil, s.levelNotFitReason(searchLevelIdx, state, sliceCount)
+		}
+		sel.domains = append(sel.domains, extra)
+	}
+	return sel.domains, ""
+}
+
+// selectLeaderDomains assigns the leaders, and the slices that fit next to
+// them, from the front of sortedDomain, preferring a domain that preserves
+// total worker capacity. It returns the index of the first domain it did not
+// visit.
+func (s *TASFlavorSnapshot) selectLeaderDomains(sel *domainSelection, sortedDomain []*domain, state *findTopologyAssignmentState) int {
+	idx := 0
+	for ; sel.remainingLeaderCount > 0 && idx < len(sortedDomain) && s.domainStateOf(sortedDomain[idx]).leaderCount > 0; idx++ {
+		d := sortedDomain[idx]
+		if useBestFitAlgorithm(state.unconstrained) && s.domainStateOf(sortedDomain[idx]).sliceCount[obligationLeader] >= sel.remainingSliceCount {
+			// optimize the last domain
+			d = s.findBestFitDomainForSlices(s.topSpreadTierDomains(sortedDomain[idx:], state.spreadRules), sel.remainingSliceCount, sel.remainingLeaderCount)
+		}
+		sel.add(d, min(s.domainStateOf(d).sliceCount[obligationLeader], sel.remainingSliceCount), true)
+
+		sel.remainingLeaderCount -= s.domainStateOf(d).leaderCount
+		sel.remainingSliceCount -= s.domainStateOf(d).sliceCount[obligationLeader]
+	}
+	return idx
+}
+
+// selectWorkerDomains assigns the remaining slices to the domains in order
+// of their worker capacity.
+func (s *TASFlavorSnapshot) selectWorkerDomains(sel *domainSelection, sortedDomain []*domain, state *findTopologyAssignmentState) {
+	for idx := 0; sel.remainingSliceCount > 0 && idx < len(sortedDomain); idx++ {
+		d := sortedDomain[idx]
+		if useBestFitAlgorithm(state.unconstrained) && s.domainStateOf(sortedDomain[idx]).sliceCount[obligationNone] >= sel.remainingSliceCount {
+			// optimize the last domain
+			d = s.findBestFitDomainForSlices(s.topSpreadTierDomains(sortedDomain[idx:], state.spreadRules), sel.remainingSliceCount, 0)
+		}
+		sel.add(d, min(s.domainStateOf(d).sliceCount[obligationNone], sel.remainingSliceCount), false)
+
+		sel.remainingSliceCount -= s.domainStateOf(d).sliceCount[obligationNone]
+	}
 }
 
 // topAffinityTierDomains truncates the candidate list to include only the domains
