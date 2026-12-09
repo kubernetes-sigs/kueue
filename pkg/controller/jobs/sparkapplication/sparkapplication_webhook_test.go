@@ -267,7 +267,7 @@ func TestDefault(t *testing.T) {
 	testUnManagedNamespace := utiltesting.MakeNamespaceWrapper("ns-unmanaged").Label(corev1.LabelMetadataName, "ns-unmanaged")
 	testSparkApp := sparkapplicationtesting.MakeSparkApplication("test-sparkapp", testManagedNamespace.Name).Suspend(false)
 	testClusterQueue := utiltestingapi.MakeClusterQueue("cluster-queue")
-	testLocalQueue := utiltestingapi.MakeLocalQueue("local-queue", testManagedNamespace.Name).ClusterQueue(testClusterQueue.Name)
+	testLocalQueue := utiltestingapi.MakeLocalQueue("local-queue", testManagedNamespace.Name).ClusterQueue(testClusterQueue.Obj().Name)
 
 	testCases := map[string]struct {
 		sparkApp                      *sparkappv1beta2.SparkApplication
@@ -325,7 +325,7 @@ func TestDefault(t *testing.T) {
 			cq := testClusterQueue.Clone()
 
 			if err := cqCache.AddClusterQueue(ctx, cq.Obj()); err != nil {
-				t.Fatalf("Inserting clusterQueue %s in cache: %v", cq.Name, err)
+				t.Fatalf("Inserting clusterQueue %s in cache: %v", cq.Obj().Name, err)
 			}
 
 			if err := queueManager.AddLocalQueue(ctx, testLocalQueue.Obj()); err != nil {
@@ -334,7 +334,7 @@ func TestDefault(t *testing.T) {
 
 			if tc.withDefaultLocalQueue {
 				if err := queueManager.AddLocalQueue(ctx, utiltestingapi.MakeLocalQueue("default", testManagedNamespace.Name).
-					ClusterQueue(cq.Name).Obj()); err != nil {
+					ClusterQueue(cq.Obj().Name).Obj()); err != nil {
 					t.Fatalf("failed to create default local queue: %s", err)
 				}
 			}

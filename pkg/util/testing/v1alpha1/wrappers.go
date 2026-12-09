@@ -27,6 +27,24 @@ import (
 	kueuealpha "sigs.k8s.io/kueue/apis/kueue/v1alpha1"
 )
 
+// SubtreeRootRefWrapper wraps a CapacityDistributionSubtreeRootRef.
+type SubtreeRootRefWrapper struct {
+	kueuealpha.CapacityDistributionSubtreeRootRef
+}
+
+// MakeSubtreeRootRef creates a subtree root reference wrapper.
+func MakeSubtreeRootRef(kind kueuealpha.SubtreeRootRefKind, name string) *SubtreeRootRefWrapper {
+	return &SubtreeRootRefWrapper{
+		Kind: kind,
+		Name: name,
+	}
+}
+
+// Obj returns the subtree root reference.
+func (w *SubtreeRootRefWrapper) Obj() *kueuealpha.CapacityDistributionSubtreeRootRef {
+	return &w.CapacityDistributionSubtreeRootRef
+}
+
 // DynamicQuotaOrchestratorWrapper wraps a DynamicQuotaOrchestrator.
 type DynamicQuotaOrchestratorWrapper struct {
 	kueuealpha.DynamicQuotaOrchestrator
