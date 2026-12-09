@@ -114,6 +114,35 @@ type histogramObservations struct {
 	Sum   float64
 }
 
+func collectHistogramObservations(t *testing.T, vec prometheus.Collector, keyFn func(labels map[string]string) string) map[string]histogramObservations {
+	t.Helper()
+	ch := make(chan prometheus.Metric)
+	go func() {
+		vec.Collect(ch)
+		close(ch)
+	}()
+	result := make(map[string]histogramObservations)
+	for m := range ch {
+		var dtoMetric dto.Metric
+		if err := m.Write(&dtoMetric); err != nil {
+			t.Fatalf("failed to write metric: %v", err)
+		}
+		if dtoMetric.Histogram == nil || dtoMetric.Histogram.GetSampleCount() == 0 {
+			continue
+		}
+		labels := make(map[string]string, len(dtoMetric.Label))
+		for _, lp := range dtoMetric.Label {
+			labels[lp.GetName()] = lp.GetValue()
+		}
+		key := keyFn(labels)
+		obs := result[key]
+		obs.Count += dtoMetric.Histogram.GetSampleCount()
+		obs.Sum += dtoMetric.Histogram.GetSampleSum()
+		result[key] = obs
+	}
+	return result
+}
+
 func readHistogramObservations(t *testing.T, h prometheus.Observer) histogramObservations {
 	t.Helper()
 	count, err := testutil.GetHistogramMetricCount(h)
@@ -387,39 +416,15 @@ func runScheduleForTASCases(t *testing.T, queues []kueue.LocalQueue, now time.Ti
 							}
 						}
 					}
-					priorities := map[string]struct{}{"": {}}
-					for _, wl := range tc.workloads {
-						if wl.Spec.PriorityClassRef != nil {
-							priorities[wl.Spec.PriorityClassRef.Name] = struct{}{}
-						}
-					}
-					gotClusterQueueACWaitTime := make(map[string]histogramObservations)
-					for _, cq := range tc.clusterQueues {
-						var total histogramObservations
-						for p := range priorities {
-							obs := readHistogramObservations(t, metrics.AdmissionChecksWaitTime.WithLabelValues(cq.Name, p, roletracker.RoleStandalone))
-							total.Count += obs.Count
-							total.Sum += obs.Sum
-						}
-						if total.Count > 0 {
-							gotClusterQueueACWaitTime[cq.Name] = total
-						}
-					}
+					gotClusterQueueACWaitTime := collectHistogramObservations(t, metrics.AdmissionChecksWaitTime, func(labels map[string]string) string {
+						return labels["cluster_queue"]
+					})
 					if diff := cmp.Diff(tc.wantClusterQueueACWaitTime, gotClusterQueueACWaitTime, cmpopts.EquateEmpty()); diff != "" {
 						t.Errorf("Unexpected admission_checks_wait_time_seconds (-want,+got):\n%s", diff)
 					}
-					gotLocalQueueACWaitTime := make(map[string]histogramObservations)
-					for _, q := range queues {
-						var total histogramObservations
-						for p := range priorities {
-							obs := readHistogramObservations(t, metrics.LocalQueueAdmissionChecksWaitTime.WithLabelValues(q.Name, q.Namespace, p, roletracker.RoleStandalone))
-							total.Count += obs.Count
-							total.Sum += obs.Sum
-						}
-						if total.Count > 0 {
-							gotLocalQueueACWaitTime[q.Namespace+"/"+q.Name] = total
-						}
-					}
+					gotLocalQueueACWaitTime := collectHistogramObservations(t, metrics.LocalQueueAdmissionChecksWaitTime, func(labels map[string]string) string {
+						return labels["namespace"] + "/" + labels["name"]
+					})
 					if diff := cmp.Diff(tc.wantLocalQueueACWaitTime, gotLocalQueueACWaitTime, cmpopts.EquateEmpty()); diff != "" {
 						t.Errorf("Unexpected local_queue_admission_checks_wait_time_seconds (-want,+got):\n%s", diff)
 					}
