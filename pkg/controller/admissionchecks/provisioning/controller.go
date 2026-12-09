@@ -213,6 +213,8 @@ func (c *Controller) Reconcile(ctx context.Context, req reconcile.Request) (reco
 	return reconcile.Result{}, nil
 }
 
+// activeOrLastPRForChecks returns, for each check, the owned request with the
+// highest attempt that the check still uses. The other owned requests are deleted.
 func (c *Controller) activeOrLastPRForChecks(
 	ctx context.Context,
 	wl *kueue.Workload,
@@ -222,12 +224,16 @@ func (c *Controller) activeOrLastPRForChecks(
 	activeOrLastPRForChecks := make(map[kueue.AdmissionCheckReference]*autoscaling.ProvisioningRequest)
 	log := ctrl.LoggerFrom(ctx)
 	for checkName, prc := range checkConfig {
+		var reqNeeded bool
 		if prc == nil {
-			continue
-		}
-		reqNeeded, err := c.reqIsNeeded(ctx, wl, prc)
-		if err != nil {
-			return nil, err
+			if !isReadyCheckOfAdmittedWorkload(wl, checkName) {
+				continue
+			}
+		} else {
+			var err error
+			if reqNeeded, err = c.reqIsNeeded(ctx, wl, prc); err != nil {
+				return nil, err
+			}
 		}
 		for i := range ownedPRs {
 			req := &ownedPRs[i]
@@ -235,7 +241,7 @@ func (c *Controller) activeOrLastPRForChecks(
 			if slices.ContainsFunc(req.OwnerReferences, func(owner metav1.OwnerReference) bool {
 				return owner.UID == wl.UID
 			}) && matchesWorkloadAndCheck(req, wl.Name, checkName) {
-				if reqNeeded && provReqSyncedWithConfig(wl, req, prc) {
+				if prc == nil || (reqNeeded && provReqSyncedWithConfig(wl, req, prc)) {
 					currPr, exists := activeOrLastPRForChecks[checkName]
 					if !exists || getAttempt(log, currPr, wl.Name, checkName) < getAttempt(log, req, wl.Name, checkName) {
 						activeOrLastPRForChecks[checkName] = req
@@ -245,6 +251,14 @@ func (c *Controller) activeOrLastPRForChecks(
 		}
 	}
 	return activeOrLastPRForChecks, nil
+}
+
+// isReadyCheckOfAdmittedWorkload reports whether checkName is Ready on an
+// admitted wl. Such a workload runs on the capacity the check provisioned, so
+// the check stays Ready and keeps its request when its config is missing.
+func isReadyCheckOfAdmittedWorkload(wl *kueue.Workload, checkName kueue.AdmissionCheckReference) bool {
+	ac := admissioncheck.FindAdmissionCheck(wl.Status.AdmissionChecks, checkName)
+	return ac != nil && ac.State == kueue.CheckStateReady && workload.IsAdmitted(wl)
 }
 
 // deleteUnusedProvisioningRequests deletes every owned request whose name is not in keep.
@@ -810,12 +824,16 @@ func copyAdmissionChecks(checks []kueue.AdmissionCheckState) []kueue.AdmissionCh
 }
 
 // syncCheckState updates checkState for one admission check, reporting whether it changed.
-// A check that needs a ProvisioningRequest which does not exist yet is left unchanged.
+// A check that needs a ProvisioningRequest which does not exist yet is left unchanged,
+// unless the workload is already admitted.
 func (c *Controller) syncCheckState(
 	ctx context.Context, wl *kueue.Workload,
 	checkState *kueue.AdmissionCheckState, prc *kueue.ProvisioningRequestConfig, pr *autoscaling.ProvisioningRequest,
 ) (bool, error) {
 	if prc == nil {
+		if checkState.State == kueue.CheckStateReady && workload.IsAdmitted(wl) {
+			return false, nil
+		}
 		// the check is not active
 		updated := updateCheckState(checkState, kueue.CheckStatePending)
 		return updateCheckMessage(checkState, CheckInactiveMessage) || updated, nil
@@ -836,6 +854,14 @@ func (c *Controller) syncCheckState(
 
 	log := ctrl.LoggerFrom(ctx)
 	if pr == nil {
+		// Kueue adds a new check to admitted workloads too. Their pods already
+		// run, and a failed request would evict them.
+		if checkState.State == kueue.CheckStatePending && workload.IsAdmitted(wl) {
+			checkState.State = kueue.CheckStateReady
+			checkState.Message = AdmittedBeforeCheckMessage
+			checkState.PodSetUpdates = nil
+			return true, nil
+		}
 		log.V(4).Info("Skipping admission check without a ProvisioningRequest", "admissionCheck", klog.KRef("", string(checkState.Name)))
 		return false, nil
 	}
