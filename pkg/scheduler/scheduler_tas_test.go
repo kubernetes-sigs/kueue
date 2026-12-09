@@ -1041,8 +1041,6 @@ func TestScheduleForTAS(t *testing.T) {
 			},
 		},
 		"workload in CQ with ProvisioningRequest; second pass; multi-resource workload fully consumes quota": {
-			wantClusterQueueACWaitTime: map[string]histogramObservations{"tas-main": {Count: 1, Sum: 1}},
-			wantLocalQueueACWaitTime:   map[string]histogramObservations{"default/tas-main": {Count: 1, Sum: 1}},
 			// Verifies the second pass does not re-fit a multi-resource
 			// workload against quota that already includes its own first-pass
 			// reservation.
@@ -1101,6 +1099,8 @@ func TestScheduleForTAS(t *testing.T) {
 			wantEvents: []utiltesting.EventRecord{
 				utiltesting.MakeEventRecord("default", "foo", "Admitted", corev1.EventTypeNormal).Obj(),
 			},
+			wantClusterQueueACWaitTime: map[string]histogramObservations{"tas-main": {Count: 1, Sum: 1}},
+			wantLocalQueueACWaitTime:   map[string]histogramObservations{"default/tas-main": {Count: 1, Sum: 1}},
 		},
 		"workload in CQ with ProvisioningRequest; second pass; preempts under a pods quota": {
 			// foo only fits on x1 once blocker is gone. Its reservation already counts

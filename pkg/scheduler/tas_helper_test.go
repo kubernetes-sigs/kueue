@@ -387,10 +387,20 @@ func runScheduleForTASCases(t *testing.T, queues []kueue.LocalQueue, now time.Ti
 							}
 						}
 					}
+					priorities := map[string]struct{}{"": {}}
+					for _, wl := range tc.workloads {
+						priorities[wl.Spec.PriorityClassName] = struct{}{}
+					}
 					gotClusterQueueACWaitTime := make(map[string]histogramObservations)
 					for _, cq := range tc.clusterQueues {
-						if obs := readHistogramObservations(t, metrics.AdmissionChecksWaitTime.WithLabelValues(cq.Name, "", roletracker.RoleStandalone)); obs.Count > 0 {
-							gotClusterQueueACWaitTime[cq.Name] = obs
+						var total histogramObservations
+						for p := range priorities {
+							obs := readHistogramObservations(t, metrics.AdmissionChecksWaitTime.WithLabelValues(cq.Name, p, roletracker.RoleStandalone))
+							total.Count += obs.Count
+							total.Sum += obs.Sum
+						}
+						if total.Count > 0 {
+							gotClusterQueueACWaitTime[cq.Name] = total
 						}
 					}
 					if diff := cmp.Diff(tc.wantClusterQueueACWaitTime, gotClusterQueueACWaitTime, cmpopts.EquateEmpty()); diff != "" {
@@ -398,8 +408,14 @@ func runScheduleForTASCases(t *testing.T, queues []kueue.LocalQueue, now time.Ti
 					}
 					gotLocalQueueACWaitTime := make(map[string]histogramObservations)
 					for _, q := range queues {
-						if obs := readHistogramObservations(t, metrics.LocalQueueAdmissionChecksWaitTime.WithLabelValues(q.Name, q.Namespace, "", roletracker.RoleStandalone)); obs.Count > 0 {
-							gotLocalQueueACWaitTime[q.Namespace+"/"+q.Name] = obs
+						var total histogramObservations
+						for p := range priorities {
+							obs := readHistogramObservations(t, metrics.LocalQueueAdmissionChecksWaitTime.WithLabelValues(q.Name, q.Namespace, p, roletracker.RoleStandalone))
+							total.Count += obs.Count
+							total.Sum += obs.Sum
+						}
+						if total.Count > 0 {
+							gotLocalQueueACWaitTime[q.Namespace+"/"+q.Name] = total
 						}
 					}
 					if diff := cmp.Diff(tc.wantLocalQueueACWaitTime, gotLocalQueueACWaitTime, cmpopts.EquateEmpty()); diff != "" {
