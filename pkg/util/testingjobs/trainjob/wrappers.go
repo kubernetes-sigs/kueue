@@ -103,7 +103,7 @@ func (t *TrainJobWrapper) Label(key, value string) *TrainJobWrapper {
 
 // JobSetLabel sets a label on the child JobSet via RuntimePatches
 func (t *TrainJobWrapper) JobSetLabel(key, value string) *TrainJobWrapper {
-	if kueueRuntimePatch := runtimepatch.KueueRuntimePatch(t.Obj()); kueueRuntimePatch != nil {
+	if kueueRuntimePatch := runtimepatch.KueueManaged(t.Obj()); kueueRuntimePatch != nil {
 		metadata := kueueRuntimePatch.TrainingRuntimeSpec.Template.Metadata
 		if metadata == nil {
 			metadata = &metav1.ObjectMeta{}
@@ -115,7 +115,7 @@ func (t *TrainJobWrapper) JobSetLabel(key, value string) *TrainJobWrapper {
 		kueueRuntimePatch.TrainingRuntimeSpec.Template.Metadata = metadata
 		return t
 	}
-	return t.RuntimePatches(append(t.Spec.RuntimePatches, MakeRuntimePatch(runtimepatch.KueueRuntimePatchManager).
+	return t.RuntimePatches(append(t.Spec.RuntimePatches, MakeRuntimePatch(runtimepatch.KueueManagerName).
 		Label(key, value).
 		Obj()))
 }

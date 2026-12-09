@@ -378,7 +378,7 @@ var _ = ginkgo.Describe("Trainjob controller", func() {
 			ginkgo.By("the admission data is restored from kueue's runtime patch", func() {
 				gomega.Eventually(func(g gomega.Gomega) {
 					g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(trainJob), trainJob)).To(gomega.Succeed())
-					kueueRuntimePatch := runtimepatch.KueueRuntimePatch(trainJob)
+					kueueRuntimePatch := runtimepatch.KueueManaged(trainJob)
 					g.Expect(kueueRuntimePatch).NotTo(gomega.BeNil())
 					g.Expect(kueueRuntimePatch.TrainingRuntimeSpec.Template.Spec.ReplicatedJobs).To(gomega.BeNil())
 				}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
@@ -639,7 +639,7 @@ var _ = ginkgo.Describe("TrainJob controller interacting with scheduler", func()
 		gomega.Eventually(func(g gomega.Gomega) {
 			g.Expect(k8sClient.Get(ctx, types.NamespacedName{Name: trainJob.Name, Namespace: ns.Name}, createdTrainJob)).Should(gomega.Succeed())
 			g.Expect(*createdTrainJob.Spec.Suspend).Should(gomega.BeFalse())
-			kueuePatch := runtimepatch.KueueRuntimePatch(createdTrainJob)
+			kueuePatch := runtimepatch.KueueManaged(createdTrainJob)
 			g.Expect(kueuePatch).ShouldNot(gomega.BeNil())
 			rJobs := kueuePatch.TrainingRuntimeSpec.Template.Spec.ReplicatedJobs
 			g.Expect(rJobs).To(gomega.HaveLen(2))
