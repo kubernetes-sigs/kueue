@@ -364,7 +364,7 @@ func TestValidateUpdateEffectiveRequests(t *testing.T) {
 				t.Run(fmt.Sprintf("%s=%t", features.ValidateEffectiveRequestsOnPodTemplateUpdate, enabled), func(t *testing.T) {
 					wantErr, found := tc.wantErr[enabled]
 					if !found || len(tc.wantErr) != 2 {
-						t.Fatalf("wantErr must list both states of the feature gate (use an explicit nil for \"no error\"), got %d", len(tc.wantErr))
+						t.Fatalf(`wantErr must list both states of the feature gate (use an explicit nil for "no error"), got %d`, len(tc.wantErr))
 					}
 
 					features.SetFeatureGateDuringTest(t, features.ValidateEffectiveRequestsOnPodTemplateUpdate, enabled)

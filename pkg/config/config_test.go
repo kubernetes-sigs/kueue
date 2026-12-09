@@ -901,8 +901,8 @@ objectRetentionPolicies:
 		"invalid config": {
 			configFile: invalidConfig,
 			wantError: runtime.NewStrictDecodingError([]error{
-				errors.New("unknown field \"invalidField\""),
-				errors.New("unknown field \"namespaces\""),
+				errors.New(`unknown field "invalidField"`),
+				errors.New(`unknown field "namespaces"`),
 			}),
 		},
 		"objectRetentionPolicies config": {

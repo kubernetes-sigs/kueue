@@ -43,7 +43,7 @@ func TestCustomLogProcessor(t *testing.T) {
 	logger := zap.New(NewCustomLogProcessor(core))
 
 	const reconcilerErrorMessage = "Reconciler error"
-	const concurrentModificationErrorDetails = "Operation cannot be fulfilled on workloads.kueue.x-k8s.io \"job-job2-907f9\": the object has been modified; please apply your changes to the latest version and try again"
+	const concurrentModificationErrorDetails = `Operation cannot be fulfilled on workloads.kueue.x-k8s.io "job-job2-907f9": the object has been modified; please apply your changes to the latest version and try again`
 	concurrentModificationErrorDetailsField := newErrorField(concurrentModificationErrorDetails)
 	concurrentModificationErrorDetailsFieldWithCustomPrefixAndSuffix := newErrorField(
 		fmt.Sprintf("clearing admission: %v after some other error: some other error", concurrentModificationErrorDetails),

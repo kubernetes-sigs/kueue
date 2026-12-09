@@ -150,7 +150,7 @@ var _ = ginkgo.Describe("Kuberay", ginkgo.Label("area:singlecluster", "feature:k
 		rayJob := testingrayjob.MakeJob("rayjob", ns.Name).
 			Queue(localQueueName).
 			WithSubmissionMode(rayv1.K8sJobMode).
-			Entrypoint("python -c \"import ray; ray.init(); print(ray.cluster_resources())\"").
+			Entrypoint(`python -c "import ray; ray.init(); print(ray.cluster_resources())"`).
 			RequestAndLimit(rayv1.HeadNode, corev1.ResourceCPU, "1").
 			RayStartParam(rayv1.HeadNode, "object-store-memory", objectStoreMemory).
 			RequestAndLimit(rayv1.WorkerNode, corev1.ResourceCPU, "400m").
@@ -598,7 +598,7 @@ print([ray.get(my_task.remote(i, 1)) for i in range(20)])`,
 		rayJob := testingrayjob.MakeJob("rayjob-sidecar", ns.Name).
 			Queue(localQueueName).
 			WithSubmissionMode(rayv1.SidecarMode).
-			Entrypoint("python -c \"import ray; ray.init(); print(ray.cluster_resources())\"").
+			Entrypoint(`python -c "import ray; ray.init(); print(ray.cluster_resources())"`).
 			RequestAndLimit(rayv1.HeadNode, corev1.ResourceCPU, "1").
 			RayStartParam(rayv1.HeadNode, "object-store-memory", objectStoreMemory).
 			RequestAndLimit(rayv1.WorkerNode, corev1.ResourceCPU, "400m").

@@ -925,7 +925,7 @@ var _ = ginkgo.Describe("MultiKueue with ClusterProfile", ginkgo.Label("area:mul
 						Type:    kueue.MultiKueueClusterActive,
 						Status:  metav1.ConditionFalse,
 						Reason:  "BadClusterProfile",
-						Message: "load client config failed: ClusterProfile.multicluster.x-k8s.io \"test-profile\" not found",
+						Message: `load client config failed: ClusterProfile.multicluster.x-k8s.io "test-profile" not found`,
 					}, behavioral.IgnoreConditionTimestampsAndObservedGeneration))
 				}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
 			})
@@ -1348,7 +1348,7 @@ var _ = ginkgo.Describe("MultiKueue with ClusterProfile", ginkgo.Label("area:mul
 						Type:    kueue.MultiKueueClusterActive,
 						Status:  metav1.ConditionFalse,
 						Reason:  "BadClusterProfile",
-						Message: "load client config failed: ClusterProfile.multicluster.x-k8s.io \"cp-late\" not found",
+						Message: `load client config failed: ClusterProfile.multicluster.x-k8s.io "cp-late" not found`,
 					}, behavioral.IgnoreConditionTimestampsAndObservedGeneration))
 				}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
 			})

@@ -39,6 +39,7 @@ linters:
     gocritic:
       enabled-checks:
         - dupImport
+        - sprintfQuotedString
         - stringsCompare
       disabled-checks:
         - appendAssign
