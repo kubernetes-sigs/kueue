@@ -1041,6 +1041,8 @@ func TestScheduleForTAS(t *testing.T) {
 			},
 		},
 		"workload in CQ with ProvisioningRequest; second pass; multi-resource workload fully consumes quota": {
+			wantClusterQueueACWaitTime: map[string]histogramObservations{"tas-main": {Count: 1, Sum: 1}},
+			wantLocalQueueACWaitTime:   map[string]histogramObservations{"default/tas-main": {Count: 1, Sum: 1}},
 			// Verifies the second pass does not re-fit a multi-resource
 			// workload against quota that already includes its own first-pass
 			// reservation.
@@ -3770,6 +3772,8 @@ func TestScheduleForTAS(t *testing.T) {
 			},
 		},
 		"large workload in CQ with ProvisioningRequest; second pass": {
+			wantClusterQueueACWaitTime: map[string]histogramObservations{"tas-main": {Count: 1, Sum: 1}},
+			wantLocalQueueACWaitTime:   map[string]histogramObservations{"default/tas-main": {Count: 1, Sum: 1}},
 			// In this scenario we test a workload which is using 26 out of 50
 			// available units of quota, to make sure we are not double counting
 			// the quota in the second pass.
@@ -3833,6 +3837,8 @@ func TestScheduleForTAS(t *testing.T) {
 			},
 		},
 		"workload in CQ with ProvisioningRequest when two TAS flavors; second pass": {
+			wantClusterQueueACWaitTime: map[string]histogramObservations{"tas-main": {Count: 1, Sum: 1}},
+			wantLocalQueueACWaitTime:   map[string]histogramObservations{"default/tas-main": {Count: 1, Sum: 1}},
 			nodes: []corev1.Node{
 				*testingnode.MakeNode("x1").
 					Label("tas-node", "true").
@@ -3912,6 +3918,8 @@ func TestScheduleForTAS(t *testing.T) {
 			},
 		},
 		"workload in CQ with two TAS flavors - one with ProvisioningRequest, one regular; second pass": {
+			wantClusterQueueACWaitTime: map[string]histogramObservations{"tas-main": {Count: 1, Sum: 1}},
+			wantLocalQueueACWaitTime:   map[string]histogramObservations{"default/tas-main": {Count: 1, Sum: 1}},
 			nodes: []corev1.Node{
 				*testingnode.MakeNode("x1").
 					Label("tas-node", "true").
@@ -4044,6 +4052,8 @@ func TestScheduleForTAS(t *testing.T) {
 			},
 		},
 		"workload in CQ with ProvisioningRequest when two TAS flavors; second pass; implicit defaulting": {
+			wantClusterQueueACWaitTime: map[string]histogramObservations{"tas-main": {Count: 1, Sum: 1}},
+			wantLocalQueueACWaitTime:   map[string]histogramObservations{"default/tas-main": {Count: 1, Sum: 1}},
 			nodes: []corev1.Node{
 				*testingnode.MakeNode("x1").
 					Label("tas-node", "true").
@@ -4160,12 +4170,14 @@ func TestScheduleForTAS(t *testing.T) {
 		// case passes without the CapacityBuffer delay. It guards that a delayed
 		// CapacityBuffer workload gets its topology once the check is Ready.
 		"workload in CQ with CapacityBuffer; second pass": {
-			nodes:           defaultSingleNode,
-			featureGates:    map[featuregate.Feature]bool{features.CapacityBufferACC: true},
-			admissionChecks: []kueue.AdmissionCheck{defaultCapacityBufferCheck},
-			topologies:      []kueue.Topology{defaultSingleLevelTopology},
-			resourceFlavors: []kueue.ResourceFlavor{defaultTASFlavor},
-			clusterQueues:   []kueue.ClusterQueue{clusterQueueWithCapacityBuffer},
+			wantClusterQueueACWaitTime: map[string]histogramObservations{"tas-main": {Count: 1, Sum: 1}},
+			wantLocalQueueACWaitTime:   map[string]histogramObservations{"default/tas-main": {Count: 1, Sum: 1}},
+			nodes:                      defaultSingleNode,
+			featureGates:               map[featuregate.Feature]bool{features.CapacityBufferACC: true},
+			admissionChecks:            []kueue.AdmissionCheck{defaultCapacityBufferCheck},
+			topologies:                 []kueue.Topology{defaultSingleLevelTopology},
+			resourceFlavors:            []kueue.ResourceFlavor{defaultTASFlavor},
+			clusterQueues:              []kueue.ClusterQueue{clusterQueueWithCapacityBuffer},
 			workloads: []kueue.Workload{
 				*utiltestingapi.MakeWorkload("foo", "default").
 					Queue("tas-main").

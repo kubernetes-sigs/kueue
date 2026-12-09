@@ -86,11 +86,11 @@ type tasScheduleForTASCase struct {
 	// wantTASNodeReplacements, when non-nil, is kueue_tas_node_replacements_total
 	// after this cycle, keyed by ClusterQueue and result.
 	wantTASNodeReplacements map[string]map[string]int
-	// wantClusterQueueACWaitTime, when non-nil, is admission_checks_wait_time_seconds
-	// after this cycle, keyed by ClusterQueue.
+	// wantClusterQueueACWaitTime is admission_checks_wait_time_seconds after this cycle,
+	// keyed by ClusterQueue. A nil or empty map means no observations are expected.
 	wantClusterQueueACWaitTime map[string]histogramObservations
-	// wantLocalQueueACWaitTime, when non-nil, is local_queue_admission_checks_wait_time_seconds
-	// after this cycle, keyed by namespace/name. Setting it turns on LocalQueue metrics.
+	// wantLocalQueueACWaitTime is local_queue_admission_checks_wait_time_seconds after this
+	// cycle, keyed by namespace/name. A nil or empty map means no observations are expected.
 	wantLocalQueueACWaitTime map[string]histogramObservations
 	// eventCmpOpts are the comparison options for the events
 	eventCmpOpts cmp.Options
@@ -227,11 +227,8 @@ func runScheduleForTASCases(t *testing.T, queues []kueue.LocalQueue, now time.Ti
 						schdcache.WithDeviceTaintRules(true),
 						schdcache.WithFairSharing(tc.fairSharing != nil),
 					}
-					var lqMetrics *metrics.LocalQueueMetricsConfig
-					if tc.wantLocalQueueACWaitTime != nil {
-						lqMetrics = &metrics.LocalQueueMetricsConfig{Enabled: true, QueueSelector: labels.Everything()}
-						cacheOptions = append(cacheOptions, schdcache.WithLocalQueueMetrics(lqMetrics))
-					}
+					lqMetrics := &metrics.LocalQueueMetricsConfig{Enabled: true, QueueSelector: labels.Everything()}
+					cacheOptions = append(cacheOptions, schdcache.WithLocalQueueMetrics(lqMetrics))
 					if features.Enabled(features.SchedulerLibraryIntegration) {
 						simulatorFactory, err := was.NewWASSimulatorFactory(klog.NewContext(ctx, logr.Discard()), nil)
 						if err != nil {
@@ -390,27 +387,23 @@ func runScheduleForTASCases(t *testing.T, queues []kueue.LocalQueue, now time.Ti
 							}
 						}
 					}
-					if tc.wantClusterQueueACWaitTime != nil {
-						got := make(map[string]histogramObservations)
-						for _, cq := range tc.clusterQueues {
-							if obs := readHistogramObservations(t, metrics.AdmissionChecksWaitTime.WithLabelValues(cq.Name, "", roletracker.RoleStandalone)); obs.Count > 0 {
-								got[cq.Name] = obs
-							}
-						}
-						if diff := cmp.Diff(tc.wantClusterQueueACWaitTime, got); diff != "" {
-							t.Errorf("Unexpected admission_checks_wait_time_seconds (-want,+got):\n%s", diff)
+					gotClusterQueueACWaitTime := make(map[string]histogramObservations)
+					for _, cq := range tc.clusterQueues {
+						if obs := readHistogramObservations(t, metrics.AdmissionChecksWaitTime.WithLabelValues(cq.Name, "", roletracker.RoleStandalone)); obs.Count > 0 {
+							gotClusterQueueACWaitTime[cq.Name] = obs
 						}
 					}
-					if tc.wantLocalQueueACWaitTime != nil {
-						got := make(map[string]histogramObservations)
-						for _, q := range queues {
-							if obs := readHistogramObservations(t, metrics.LocalQueueAdmissionChecksWaitTime.WithLabelValues(q.Name, q.Namespace, "", roletracker.RoleStandalone)); obs.Count > 0 {
-								got[q.Namespace+"/"+q.Name] = obs
-							}
+					if diff := cmp.Diff(tc.wantClusterQueueACWaitTime, gotClusterQueueACWaitTime, cmpopts.EquateEmpty()); diff != "" {
+						t.Errorf("Unexpected admission_checks_wait_time_seconds (-want,+got):\n%s", diff)
+					}
+					gotLocalQueueACWaitTime := make(map[string]histogramObservations)
+					for _, q := range queues {
+						if obs := readHistogramObservations(t, metrics.LocalQueueAdmissionChecksWaitTime.WithLabelValues(q.Name, q.Namespace, "", roletracker.RoleStandalone)); obs.Count > 0 {
+							gotLocalQueueACWaitTime[q.Namespace+"/"+q.Name] = obs
 						}
-						if diff := cmp.Diff(tc.wantLocalQueueACWaitTime, got); diff != "" {
-							t.Errorf("Unexpected local_queue_admission_checks_wait_time_seconds (-want,+got):\n%s", diff)
-						}
+					}
+					if diff := cmp.Diff(tc.wantLocalQueueACWaitTime, gotLocalQueueACWaitTime, cmpopts.EquateEmpty()); diff != "" {
+						t.Errorf("Unexpected local_queue_admission_checks_wait_time_seconds (-want,+got):\n%s", diff)
 					}
 				},
 			)
