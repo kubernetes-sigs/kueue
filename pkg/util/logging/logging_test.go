@@ -25,7 +25,6 @@ import (
 	"io"
 	"net"
 	"net/url"
-	"reflect"
 	"slices"
 	"strings"
 	"testing"
@@ -33,6 +32,7 @@ import (
 	"github.com/go-logr/logr"
 	"github.com/go-logr/zapr"
 	gocmp "github.com/google/go-cmp/cmp"
+	"github.com/google/go-cmp/cmp/cmpopts"
 	"go.uber.org/zap"
 	"go.uber.org/zap/zapcore"
 	"go.uber.org/zap/zaptest/observer"
@@ -128,15 +128,18 @@ func TestCustomLogProcessor(t *testing.T) {
 			}
 
 			log := logs[0]
-			if log.Message != tc.expectedLog.message || log.Level != tc.expectedLog.level {
-				t.Errorf("Unexpected log entry %v\n", log)
+			if diff := gocmp.Diff(tc.expectedLog.message, log.Message); diff != "" {
+				t.Errorf("Unexpected log message (-want,+got):\n%s", diff)
+			}
+			if diff := gocmp.Diff(tc.expectedLog.level, log.Level); diff != "" {
+				t.Errorf("Unexpected log level (-want,+got):\n%s", diff)
 			}
 
 			context := sortFieldsByKeys(log.Context)
 			expectedFields := sortFieldsByKeys(tc.expectedLog.fields)
 
-			if !reflect.DeepEqual(context, expectedFields) {
-				t.Errorf("Unexpected field values %v, expected %v\n", context, expectedFields)
+			if diff := gocmp.Diff(expectedFields, context, cmpopts.EquateErrors()); diff != "" {
+				t.Errorf("Unexpected field values (-want,+got):\n%s", diff)
 			}
 		})
 	}
