@@ -20,8 +20,6 @@ import (
 	"slices"
 	"sync"
 
-	"k8s.io/apimachinery/pkg/util/sets"
-
 	config "sigs.k8s.io/kueue/apis/config/v1beta2"
 	kueue "sigs.k8s.io/kueue/apis/kueue/v1beta2"
 	"sigs.k8s.io/kueue/pkg/features"
@@ -291,40 +289,6 @@ func (v variantLabelCounts) remove(cl *metrics.CustomLabels, wInfo *workload.Inf
 	}
 }
 
-// subtractVariantExcess replaces, in the active and inadmissible trackers, the Variants of each Parent with one count under one label set.
-// The active tracker includes the inflight Variants.
-// A Parent counts in one state only, like in variantExcess.
-// It is active when any of its Variants is active or inflight, and inadmissible otherwise.
-// It counts under the label values of the Parent Workload, so the per-label counts add up to the totals.
-// A nil map or tracker counts as empty.
-// parentCounts keeps the same result up to date instead of walking the Parents.
-func subtractVariantExcess(
-	active, inadmissible *metrics.LabelValsTracker,
-	activeVariants, inadmissibleVariants, inflightVariants variantLabelCounts,
-	parents *parentLabels,
-) {
-	activeParents := sets.New[workload.Reference]()
-	for key := range activeVariants {
-		activeParents.Insert(key)
-	}
-	for key := range inflightVariants {
-		activeParents.Insert(key)
-	}
-	for key := range activeParents {
-		subtractCounts(active, activeVariants[key])
-		subtractCounts(active, inflightVariants[key])
-		subtractCounts(inadmissible, inadmissibleVariants[key])
-		addParent(active, parents, key, activeVariants[key], inflightVariants[key])
-	}
-	for key, tracker := range inadmissibleVariants {
-		if activeParents.Has(key) {
-			continue
-		}
-		subtractCounts(inadmissible, tracker)
-		addParent(inadmissible, parents, key, tracker)
-	}
-}
-
 // subtractCounts subtracts the counts of variants from tracker.
 func subtractCounts(tracker, variants *metrics.LabelValsTracker) {
 	if variants == nil {
@@ -333,11 +297,6 @@ func subtractCounts(tracker, variants *metrics.LabelValsTracker) {
 	for labelVals, n := range variants.Iter() {
 		tracker.Add(labelVals, -n)
 	}
-}
-
-// addParent counts the Parent key in tracker under parentLabelVals.
-func addParent(tracker *metrics.LabelValsTracker, parents *parentLabels, key workload.Reference, variants ...*metrics.LabelValsTracker) {
-	tracker.Add(metrics.ValsSetFrom(parentLabelVals(parents, key, variants...)), 1)
 }
 
 // parentLabelVals returns the label values that the Parent key counts under, which are those of the Parent Workload.
@@ -360,7 +319,7 @@ func parentLabelVals(parents *parentLabels, key workload.Reference, variants ...
 	return slices.Clone(chosen.OrderedList())
 }
 
-// parentCounts counts each Parent with pending Variants once, in one status and under one label set, like subtractVariantExcess.
+// parentCounts counts each Parent with pending Variants once, in one status and under one label set, like variantExcess counts it in the totals.
 // It is updated whenever the Variants or the labels of a Parent change, so a read is a copy rather than a walk over the Parents.
 type parentCounts struct {
 	// counted keeps the status and the label values that each Parent counts under.

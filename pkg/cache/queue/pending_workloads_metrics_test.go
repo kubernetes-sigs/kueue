@@ -33,6 +33,7 @@ import (
 	"github.com/prometheus/client_golang/prometheus"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/util/sets"
 
 	config "sigs.k8s.io/kueue/apis/config/v1beta2"
 	kueue "sigs.k8s.io/kueue/apis/kueue/v1beta2"
@@ -707,6 +708,40 @@ func TestPendingWorkloadsMetricsParentWithOnlyInflightVariants(t *testing.T) {
 	}
 	if diff := cmp.Diff(map[string]float64{"active/a": 1}, pendingSeries(metrics.LocalQueuePendingWorkloads, lqFilter)); diff != "" {
 		t.Errorf("Parent deleted: LocalQueue series (-want,+got):\n%s", diff)
+	}
+}
+
+// subtractVariantExcess replaces, in the active and inadmissible trackers, the Variants of each Parent with one count under one label set.
+// The active tracker includes the inflight Variants.
+// A Parent counts in one state only, like in variantExcess.
+// It is active when any of its Variants is active or inflight, and inadmissible otherwise.
+// It counts under the label values of the Parent Workload, so the per-label counts add up to the totals.
+// A nil map or tracker counts as empty.
+// It walks over the Parents, and parentCounts must keep the same result up to date.
+func subtractVariantExcess(
+	active, inadmissible *metrics.LabelValsTracker,
+	activeVariants, inadmissibleVariants, inflightVariants variantLabelCounts,
+	parents *parentLabels,
+) {
+	activeParents := sets.New[workload.Reference]()
+	for key := range activeVariants {
+		activeParents.Insert(key)
+	}
+	for key := range inflightVariants {
+		activeParents.Insert(key)
+	}
+	for key := range activeParents {
+		subtractCounts(active, activeVariants[key])
+		subtractCounts(active, inflightVariants[key])
+		subtractCounts(inadmissible, inadmissibleVariants[key])
+		active.Add(metrics.ValsSetFrom(parentLabelVals(parents, key, activeVariants[key], inflightVariants[key])), 1)
+	}
+	for key, tracker := range inadmissibleVariants {
+		if activeParents.Has(key) {
+			continue
+		}
+		subtractCounts(inadmissible, tracker)
+		inadmissible.Add(metrics.ValsSetFrom(parentLabelVals(parents, key, tracker)), 1)
 	}
 }
 
