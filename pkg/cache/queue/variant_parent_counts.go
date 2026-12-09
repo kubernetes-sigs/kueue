@@ -165,11 +165,13 @@ func (s *variantParentCounts) moveToInadmissible(wInfo *workload.Info) {
 	s.track(s.inadmissible, false, wInfo)
 }
 
+// moveActiveToInflight moves wInfo from the active to the inflight Variant counts.
+// parentCounts counts the inflight Variants as active, so it is left as it is.
 func (s *variantParentCounts) moveActiveToInflight(wInfo *workload.Info) {
 	s.rwm.Lock()
 	defer s.rwm.Unlock()
-	s.untrack(s.active, true, wInfo)
-	s.track(s.inflight, true, wInfo)
+	removeVariant(s.active, wInfo)
+	addVariant(s.inflight, wInfo)
 }
 
 func (s *variantParentCounts) removeInflight(wInfo *workload.Info) {
