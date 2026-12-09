@@ -293,6 +293,20 @@ func (p *PodTemplateWrapper) Toleration(toleration corev1.Toleration) *PodTempla
 	return p
 }
 
+func (p *PodTemplateWrapper) ResourceClaimTemplate(claimName, templateName string) *PodTemplateWrapper {
+	p.Template.Spec.ResourceClaims = append(p.Template.Spec.ResourceClaims, corev1.PodResourceClaim{
+		Name:                      claimName,
+		ResourceClaimTemplateName: new(templateName),
+	})
+	if len(p.Template.Spec.Containers) > 0 {
+		p.Template.Spec.Containers[0].Resources.Claims = append(
+			p.Template.Spec.Containers[0].Resources.Claims,
+			corev1.ResourceClaim{Name: claimName},
+		)
+	}
+	return p
+}
+
 func (p *PodTemplateWrapper) PriorityClass(pc string) *PodTemplateWrapper {
 	p.Template.Spec.PriorityClassName = pc
 	return p

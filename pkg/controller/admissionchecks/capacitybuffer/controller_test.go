@@ -185,6 +185,10 @@ func TestReconcile(t *testing.T) {
 		Name: "config",
 		Spec: kueuealpha.CapacityBufferConfigSpec{ManagedResources: []corev1.ResourceName{corev1.ResourceCPU}},
 	}
+	draGPUWorkload := baseWorkload.Clone().PodSets(
+		*utiltestingapi.MakePodSet("trainer", 4).ResourceClaimTemplate("gpu", "gpu-template").Obj(),
+		*utiltestingapi.MakePodSet("loader", 2).Request(corev1.ResourceCPU, "16").Obj(),
+	).Obj()
 
 	trainerBufferName := CapacityBufferName("wl", "check", "trainer")
 	loaderBufferName := CapacityBufferName("wl", "check", "loader")
@@ -294,6 +298,15 @@ func TestReconcile(t *testing.T) {
 			wantBuffers:      map[string]int32{loaderBufferName: 2},
 			wantNoBuffers:    []string{trainerBufferName},
 			wantNodeSelector: map[string]map[string]string{loaderBufferName: {"pool": "cpu"}},
+		},
+		"creates a buffer for a podset getting the managed GPU only from a DRA claim": {
+			workload:         draGPUWorkload,
+			config:           gpuConfig,
+			wantCheck:        kueue.AdmissionCheckState{Name: "check", State: kueue.CheckStatePending, Message: buffersPendingMessage},
+			wantBuffers:      map[string]int32{trainerBufferName: 4},
+			wantNoBuffers:    []string{loaderBufferName},
+			wantNodeSelector: map[string]map[string]string{trainerBufferName: {"pool": "gpu"}},
+			wantTolerations:  map[string][]corev1.Toleration{trainerBufferName: {gpuToleration}},
 		},
 		"creates buffers for all podsets when managedResources is empty": {
 			workload:  baseWorkload.Clone().Obj(),

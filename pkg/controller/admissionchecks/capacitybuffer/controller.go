@@ -475,7 +475,7 @@ func requiredPodSets(wl *kueue.Workload, cbc *kueuealpha.CapacityBufferConfig) [
 		if !found || ptr.Deref(psa.Count, ps.Count) <= 0 {
 			continue
 		}
-		if managed.Len() == 0 || admissioncheck.PodUsesResources(&ps.Template.Spec, managed) {
+		if managed.Len() == 0 || admissioncheck.PodUsesResources(&ps.Template.Spec, psa.ResourceUsage, managed) {
 			required = append(required, ps.Name)
 		}
 	}
