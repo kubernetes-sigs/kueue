@@ -4393,11 +4393,13 @@ func TestTopologyUngater_ElasticJobs_Reconciler(t *testing.T) {
 	).Obj()
 	otherSurvivor := survivor.Clone().Name("other").UID("other").Label(constants.PodSetLabel, "other").
 		NodeName("n3").NodeSelector(corev1.LabelHostname, "n3")
+	errPodList := errors.New("pod list error")
 
 	testCases := map[string]struct {
 		workloads               []kueue.Workload
 		pods                    []corev1.Pod
 		nodes                   []corev1.Node
+		podListErr              error
 		elasticTAS              bool
 		disableReclaimable      bool
 		wantTopologyAssignments map[string]*kueue.TopologyAssignment
@@ -4792,6 +4794,17 @@ func TestTopologyUngater_ElasticJobs_Reconciler(t *testing.T) {
 			elasticTAS:              true,
 			wantTopologyAssignments: map[string]*kueue.TopologyAssignment{"replacement": originalAssignment},
 		},
+		"shrink returns a Pod List error without patching": {
+			workloads:               []kueue.Workload{*origin.Clone().Obj(), *shrinking.Clone().Obj()},
+			pods:                    []corev1.Pod{*survivor.Clone().Obj(), *secondSurvivor.Clone().Obj()},
+			wantPods:                []corev1.Pod{*survivor.Clone().Obj(), *secondSurvivor.Clone().Obj()},
+			nodes:                   shrinkNodes,
+			podListErr:              errPodList,
+			elasticTAS:              true,
+			wantTopologyAssignments: map[string]*kueue.TopologyAssignment{"replacement": originalAssignment},
+			wantErr:                 errPodList,
+			wantNoPatch:             true,
+		},
 		"missing survivor Node defers shrink and ungates another PodSet": {
 			workloads: []kueue.Workload{*shrinking.Clone().Name("origin").
 				PodSets(*utiltestingapi.MakePodSet("workers", 2).Obj(), *utiltestingapi.MakePodSet("other", 1).Obj()).
@@ -5037,7 +5050,19 @@ func TestTopologyUngater_ElasticJobs_Reconciler(t *testing.T) {
 				clientBuilder = clientBuilder.WithObjects(&tc.nodes[i])
 			}
 			kClient := clientBuilder.Build()
-			topologyUngater := newTopologyUngater(kClient, nil, nil)
+			// podListErr fails only the ungater's Pod List calls, so the checks below can still list Pods.
+			var ungaterClient client.Client = kClient
+			if tc.podListErr != nil {
+				ungaterClient = interceptor.NewClient(kClient, interceptor.Funcs{
+					List: func(ctx context.Context, c client.WithWatch, list client.ObjectList, opts ...client.ListOption) error {
+						if _, isPodList := list.(*corev1.PodList); isPodList {
+							return tc.podListErr
+						}
+						return c.List(ctx, list, opts...)
+					},
+				})
+			}
+			topologyUngater := newTopologyUngater(ungaterClient, nil, nil)
 			workloadVersions := func() map[string]string {
 				var workloads kueue.WorkloadList
 				if err := kClient.List(ctx, &workloads); err != nil {
