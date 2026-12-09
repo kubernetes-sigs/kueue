@@ -48,10 +48,6 @@ type localQueueCounts struct {
 	// inadmissible.
 	activeVariants       map[utilqueue.LocalQueueReference]map[workload.Reference]int
 	inadmissibleVariants map[utilqueue.LocalQueueReference]map[workload.Reference]int
-	// activeVariantLabels and inadmissibleVariantLabels count the same Variants per LocalQueue, Parent and Workload custom label values.
-	// They stay empty unless Workload custom labels are configured.
-	activeVariantLabels       map[utilqueue.LocalQueueReference]variantLabelCounts
-	inadmissibleVariantLabels map[utilqueue.LocalQueueReference]variantLabelCounts
 	// parentLabels holds the label values of the Parent Workloads, and may be nil.
 	parentLabels *parentLabels
 	// parentCounts count each Parent once per LocalQueue, so the pending breakdown is a copy rather than a walk over the Parents.
@@ -59,7 +55,8 @@ type localQueueCounts struct {
 	parentCounts map[utilqueue.LocalQueueReference]*parentCounts
 }
 
-func newLocalQueueCounts(cl *metrics.CustomLabels) *localQueueCounts {
+// newLocalQueueCounts returns empty counts, whose Parents count under the label values in parents, which may be nil.
+func newLocalQueueCounts(cl *metrics.CustomLabels, parents *parentLabels) *localQueueCounts {
 	return &localQueueCounts{
 		customLabels: cl,
 		active:       make(map[utilqueue.LocalQueueReference]*metrics.LabelValsTracker),
@@ -68,26 +65,24 @@ func newLocalQueueCounts(cl *metrics.CustomLabels) *localQueueCounts {
 		activeVariants:       make(map[utilqueue.LocalQueueReference]map[workload.Reference]int),
 		inadmissibleVariants: make(map[utilqueue.LocalQueueReference]map[workload.Reference]int),
 
-		activeVariantLabels:       make(map[utilqueue.LocalQueueReference]variantLabelCounts),
-		inadmissibleVariantLabels: make(map[utilqueue.LocalQueueReference]variantLabelCounts),
-		parentCounts:              make(map[utilqueue.LocalQueueReference]*parentCounts),
+		parentLabels: parents,
+		parentCounts: make(map[utilqueue.LocalQueueReference]*parentCounts),
 	}
 }
 
-// counts returns the trackers, the per-Parent Variant counts and the per-Parent label counts of the active status when active is true, and of the inadmissible status otherwise.
+// counts returns the trackers and the per-Parent Variant counts of the active status when active is true, and of the inadmissible status otherwise.
 func (c *localQueueCounts) counts(active bool) (
 	map[utilqueue.LocalQueueReference]*metrics.LabelValsTracker,
 	map[utilqueue.LocalQueueReference]map[workload.Reference]int,
-	map[utilqueue.LocalQueueReference]variantLabelCounts,
 ) {
 	if active {
-		return c.active, c.activeVariants, c.activeVariantLabels
+		return c.active, c.activeVariants
 	}
-	return c.inadmissible, c.inadmissibleVariants, c.inadmissibleVariantLabels
+	return c.inadmissible, c.inadmissibleVariants
 }
 
 func (c *localQueueCounts) track(active bool, wInfo *workload.Info) {
-	trackers, variants, variantLabels := c.counts(active)
+	trackers, variants := c.counts(active)
 	lqRef := utilqueue.KeyFromWorkload(wInfo.Obj)
 	tracker, ok := trackers[lqRef]
 	if !ok {
@@ -95,27 +90,28 @@ func (c *localQueueCounts) track(active bool, wInfo *workload.Info) {
 		trackers[lqRef] = tracker
 	}
 	metrics.TrackWorkload(c.customLabels, tracker, wInfo.Obj)
-	if key := variantParentKey(wInfo); key != "" {
-		if variants[lqRef] == nil {
-			variants[lqRef] = make(map[workload.Reference]int)
-		}
-		variants[lqRef][key]++
-		if c.customLabels.KindConfigured(config.SourceKindWorkload) {
-			if variantLabels[lqRef] == nil {
-				variantLabels[lqRef] = make(variantLabelCounts)
-			}
-			variantLabels[lqRef].add(c.customLabels, wInfo)
-			if c.parentCounts[lqRef] == nil {
-				c.parentCounts[lqRef] = newParentCounts()
-			}
-			c.parentCounts[lqRef].trackVariant(c.customLabels, active, wInfo)
-			c.refresh(lqRef, key)
-		}
+	key := variantParentKey(wInfo)
+	if key == "" {
+		return
 	}
+	if variants[lqRef] == nil {
+		variants[lqRef] = make(map[workload.Reference]int)
+	}
+	variants[lqRef][key]++
+	// The Parent counts would count nothing without Workload custom labels, so the LocalQueue gets none.
+	if !c.customLabels.KindConfigured(config.SourceKindWorkload) {
+		return
+	}
+	counts := c.parentCounts[lqRef]
+	if counts == nil {
+		counts = newParentCounts(c.customLabels, c.parentLabels)
+		c.parentCounts[lqRef] = counts
+	}
+	counts.track(active, wInfo)
 }
 
 func (c *localQueueCounts) untrack(active bool, wInfo *workload.Info) {
-	trackers, variants, variantLabels := c.counts(active)
+	trackers, variants := c.counts(active)
 	lqRef := utilqueue.KeyFromWorkload(wInfo.Obj)
 	tracker, ok := trackers[lqRef]
 	if !ok {
@@ -131,39 +127,21 @@ func (c *localQueueCounts) untrack(active bool, wInfo *workload.Info) {
 			delete(variants, lqRef)
 		}
 	}
-	if lqVariantLabels, ok := variantLabels[lqRef]; ok {
-		lqVariantLabels.remove(c.customLabels, wInfo)
-		if len(lqVariantLabels) == 0 {
-			delete(variantLabels, lqRef)
-		}
-	}
 	if counts := c.parentCounts[lqRef]; counts != nil {
-		counts.untrackVariant(c.customLabels, active, wInfo)
-		c.refresh(lqRef, variantParentKey(wInfo))
-	}
-}
-
-// refresh recounts the Parent key in the Parent counts of the LocalQueue lqRef, and drops them once they count no Parent.
-// The LocalQueue must have Parent counts.
-// The key is empty when an ordinary workload leaves the LocalQueue.
-// Must be called with rwm held for writing.
-func (c *localQueueCounts) refresh(lqRef utilqueue.LocalQueueReference, key workload.Reference) {
-	if key == "" {
-		return
-	}
-	counts := c.parentCounts[lqRef]
-	counts.refresh(key, c.parentLabels, c.inadmissibleVariantLabels[lqRef][key], c.activeVariantLabels[lqRef][key])
-	if len(counts.counted) == 0 {
-		delete(c.parentCounts, lqRef)
+		counts.untrack(active, wInfo)
+		if len(counts.counted) == 0 {
+			delete(c.parentCounts, lqRef)
+		}
 	}
 }
 
 // refreshParent recounts the Parent key in every LocalQueue after its label values changed.
+// A refresh keeps a Parent counted while it has pending Variants, so no LocalQueue loses all its Parents here.
 func (c *localQueueCounts) refreshParent(key workload.Reference) {
 	c.rwm.Lock()
 	defer c.rwm.Unlock()
-	for lqRef := range c.parentCounts {
-		c.refresh(lqRef, key)
+	for _, counts := range c.parentCounts {
+		counts.refresh(key)
 	}
 }
 

@@ -134,15 +134,10 @@ func reportLQPendingWorkloads(m *Manager, lq *LocalQueue) {
 			// Without its ClusterQueue, every workload of the LocalQueue is inadmissible.
 			// The Parents are counted by the same parentCounts as in a ClusterQueue, built from the items.
 			active, inadmissible = metrics.NewLabelValsTracker(), metrics.NewLabelValsTracker()
-			counts := newParentCounts()
-			variants := make(variantLabelCounts)
+			counts := newParentCounts(m.customLabels, m.parentLabels)
 			for _, wInfo := range lq.items {
 				metrics.TrackWorkload(m.customLabels, inadmissible, wInfo.Obj)
-				variants.add(m.customLabels, wInfo)
-				counts.trackVariant(m.customLabels, false, wInfo)
-			}
-			for key, tracker := range variants {
-				counts.refresh(key, m.parentLabels, tracker)
+				counts.track(false, wInfo)
 			}
 			counts.replaceVariants(active, inadmissible)
 			// The label sets of the Variants replaced by their Parents can drop to zero, and must not be reported.
