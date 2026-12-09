@@ -100,7 +100,7 @@ If there is not enough quota in your cluster, the Deployment might run only a su
 So, if your workloads are business-critical, 
 you can consider reserving the quota only for the serving workloads by the ClusterQueue `lendingLimit`. 
 The `lendingLimit` allows you to rapidly scale out the critical serving workload.
-For more `lendingLimit` details, please see the [ClusterQueue page](docs/concepts/cluster_queue#lendinglimit).
+For more `lendingLimit` details, please see the [ClusterQueue page](/docs/concepts/cluster_queue#lendinglimit).
 
 ### d. Limitations
 

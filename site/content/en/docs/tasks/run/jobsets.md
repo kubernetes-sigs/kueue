@@ -93,4 +93,4 @@ Force the entire `ReplicatedJob` into a larger domain (e.g. block), but allow it
 
 
 ## Multikueue
-Check [the Multikueue](docs/tasks/run/multikueue) for details on running Jobsets in MultiKueue environment.
+Check [the Multikueue](/docs/tasks/run/multikueue) for details on running Jobsets in MultiKueue environment.

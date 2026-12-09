@@ -79,7 +79,7 @@ _Quota reservation_ is the process during through which the kueue scheduler lock
 Quota reservation is sometimes referred to as _workload scheduling_ or _job scheduling_,
 but it should not to be confused with [pod scheduling](https://kubernetes.io/docs/concepts/scheduling-eviction/assign-pod-node/).
 
-### [Admission](docs/concepts/admission/)
+### [Admission](/docs/concepts/admission/)
 
 _Admission_ is the process of allowing a Workload to start (Pods to be created). 
 

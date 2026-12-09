@@ -44,7 +44,7 @@ It contains the following optional fields:
 
 ### Kueue Configuration
 
-**Configure** Kueue with a 1m retention policy and enable [waitForPodsReady](/docs/tasks/manage/setup_wait_for_pods_ready.md):
+**Configure** Kueue with a 1m retention policy and enable [waitForPodsReady](/docs/tasks/manage/setup_wait_for_pods_ready):
 
 ```yaml
   objectRetentionPolicies:

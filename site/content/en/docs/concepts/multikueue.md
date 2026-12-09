@@ -168,7 +168,7 @@ Known Limitation:
 {{% alert title="Warning" color="primary" %}}
 For the external controller to patch the `.status.nominatedClusterNames` field there are 3 options:
 * Use the `kueue-admission` field manager, because the kueue-admission field manager is responsible for managing updates to the `.status.nominatedClusterNames` field.
-* [Enable `WorkloadRequestUseMergePatch` feature gate](docs/concepts/workload#workload-updates-by-kueue) that drops the `kueue-admission` field manager from the `.status.nominatedClusterNames`.
+* [Enable `WorkloadRequestUseMergePatch` feature gate](/docs/concepts/workload#workload-updates-by-kueue) that drops the `kueue-admission` field manager from the `.status.nominatedClusterNames`.
 * Deploy the `clear-nominated-cluster-names` `MutatingAdmissionPolicy` (available via the `workload-map.yaml` release artifact, `config/components/map` or Helm parameter `enableMutatingAdmissionPolicy`), which automatically clears `.status.nominatedClusterNames` when a workload is admitted or evicted.
 
 Without this, Kueue is not able to admit the MultiKueue workloads.
@@ -178,18 +178,18 @@ Without this, Kueue is not able to admit the MultiKueue workloads.
 
 MultiKueue supports a wide variety of workloads. You can learn how to:
 
-- [Dispatch a Kueue managed Deployment](docs/tasks/run/multikueue/deployment).
-- [Dispatch a Kueue managed batch/Job](docs/tasks/run/multikueue/job).
-- [Dispatch a Kueue managed JobSet](docs/tasks/run/multikueue/jobsets).
-- [Dispatch a Kueue managed Kubeflow Jobs](docs/tasks/run/multikueue/kubeflow).
-- [Dispatch a Kueue managed KubeRay workloads](docs/tasks/run/multikueue/kuberay).
-- [Dispatch a Kueue managed MPIJob](docs/tasks/run/multikueue/mpijob).
-- [Dispatch a Kueue managed SparkApplication](docs/tasks/run/multikueue/sparkapplication).
-- [Dispatch a Kueue managed AppWrapper](docs/tasks/run/multikueue/appwrapper).
-- [Dispatch a Kueue managed plain Pod](docs/tasks/run/multikueue/plain_pods).
-- [Dispatch a Kueue managed StatefulSet](docs/tasks/run/multikueue/statefulset).
-- [Dispatch a Kueue managed LeaderWorkerSet](docs/tasks/run/multikueue/leaderworkerset).
-- [Dispatch a Kueue managed External Framework Job](docs/tasks/run/multikueue/external-frameworks.md)
+- [Dispatch a Kueue managed Deployment](/docs/tasks/run/multikueue/deployment).
+- [Dispatch a Kueue managed batch/Job](/docs/tasks/run/multikueue/job).
+- [Dispatch a Kueue managed JobSet](/docs/tasks/run/multikueue/jobsets).
+- [Dispatch a Kueue managed Kubeflow Jobs](/docs/tasks/run/multikueue/kubeflow).
+- [Dispatch a Kueue managed KubeRay workloads](/docs/tasks/run/multikueue/kuberay).
+- [Dispatch a Kueue managed MPIJob](/docs/tasks/run/multikueue/mpijob).
+- [Dispatch a Kueue managed SparkApplication](/docs/tasks/run/multikueue/sparkapplication).
+- [Dispatch a Kueue managed AppWrapper](/docs/tasks/run/multikueue/appwrapper).
+- [Dispatch a Kueue managed plain Pod](/docs/tasks/run/multikueue/plain_pods).
+- [Dispatch a Kueue managed StatefulSet](/docs/tasks/run/multikueue/statefulset).
+- [Dispatch a Kueue managed LeaderWorkerSet](/docs/tasks/run/multikueue/leaderworkerset).
+- [Dispatch a Kueue managed External Framework Job](/docs/tasks/run/multikueue/external-frameworks)
 
 ## Submitting Jobs
 
