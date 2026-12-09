@@ -131,7 +131,7 @@ func (n *nonTasUsageCache) deleteWorkload(ref workload.Reference, uid types.UID)
 	for _, alias := range append([]workload.Reference{ref}, entry.aliases...) {
 		for _, pods := range []map[types.NamespacedName]*tasPodUsageValue{n.tasPodsByWorkload[alias], n.tasPodsBySliceWorkload[alias]} {
 			for _, pod := range pods {
-				if entry.owners.covers(*pod) {
+				if entry.owners.covers(pod) {
 					entry.pods[pod.podKey] = pod.podUID
 				}
 			}
@@ -193,7 +193,7 @@ func (n *nonTasUsageCache) updateTASPodUsage(pod *corev1.Pod, log logr.Logger) s
 	oldNode := n.removeTASPodUsage(key, log)
 	value := newTASPodUsageValue(pod)
 	n.addTASPodIndexes(value)
-	identityChanged := hadOld && !old.sameReservationIdentity(*value)
+	identityChanged := hadOld && !old.sameReservationIdentity(value)
 	if identityChanged {
 		n.removeDeletedPodIntent(key, old.podUID)
 	}
@@ -234,7 +234,7 @@ func newTASPodUsageValue(pod *corev1.Pod) *tasPodUsageValue {
 	return value
 }
 
-func (p tasPodUsageValue) sameReservationIdentity(other tasPodUsageValue) bool {
+func (p *tasPodUsageValue) sameReservationIdentity(other *tasPodUsageValue) bool {
 	return p.podUID == other.podUID && p.workload == other.workload && p.sliceWorkload == other.sliceWorkload &&
 		p.ownerUID == other.ownerUID && p.ownerKind == other.ownerKind && p.ownerAPIVersion == other.ownerAPIVersion
 }
@@ -379,7 +379,7 @@ func (n *nonTasUsageCache) unreservedTASUsageAndPods(reservations tasReservation
 		addResidualTASUsage(result, pod.node, usage)
 		podVal := *pod
 		uid, known := releasingPods[podVal.podKey]
-		podVal.releasing = (known && uid == podVal.podUID) || releasing.covers(podVal)
+		podVal.releasing = (known && uid == podVal.podUID) || releasing.covers(pod)
 		residualPods = append(residualPods, podVal)
 	}
 	for ref, nodeUsages := range n.tasNodeUsage {
@@ -399,7 +399,7 @@ func (n *nonTasUsageCache) unreservedTASUsageAndPods(reservations tasReservation
 		}
 		if hasReservation {
 			for _, pod := range pods {
-				if !reservations.covers(*pod) {
+				if !reservations.covers(pod) {
 					addPod(pod)
 				}
 			}
@@ -411,7 +411,7 @@ func (n *nonTasUsageCache) unreservedTASUsageAndPods(reservations tasReservation
 		for _, pod := range pods {
 			podVal := *pod
 			uid, known := releasingPods[podVal.podKey]
-			podVal.releasing = (known && uid == podVal.podUID) || releasing.covers(podVal)
+			podVal.releasing = (known && uid == podVal.podUID) || releasing.covers(pod)
 			residualPods = append(residualPods, podVal)
 		}
 	}
@@ -463,7 +463,7 @@ func newTASReservationOwnerIndex(wl *kueue.Workload) tasReservationOwnerIndex {
 // comparable owner mismatch proves that an active reservation is unrelated.
 // Without a Pod owner or comparable controller owner, treat the Pod as covered
 // to avoid double-counting ambiguous ownership.
-func (index tasReservationOwnerIndex) covers(pod tasPodUsageValue) bool {
+func (index tasReservationOwnerIndex) covers(pod *tasPodUsageValue) bool {
 	if !index.valid {
 		return false
 	}
@@ -488,7 +488,7 @@ func (index tasReservationOwnerIndex) covers(pod tasPodUsageValue) bool {
 // owns returns true only for a comparable, exact owner match. An ambiguous
 // controller chain is safe for avoiding double-accounting against an active
 // reservation, but not for crediting physical capacity to a new admission.
-func (index tasReservationOwnerIndex) owns(pod tasPodUsageValue) bool {
+func (index tasReservationOwnerIndex) owns(pod *tasPodUsageValue) bool {
 	if !index.valid {
 		return false
 	}
