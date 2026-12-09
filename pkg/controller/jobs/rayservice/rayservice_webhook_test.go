@@ -21,6 +21,7 @@ import (
 	"time"
 
 	"github.com/google/go-cmp/cmp"
+	"github.com/google/go-cmp/cmp/cmpopts"
 	rayv1 "github.com/ray-project/kuberay/ray-operator/apis/ray/v1"
 	corev1 "k8s.io/api/core/v1"
 	apivalidation "k8s.io/apimachinery/pkg/api/validation"
@@ -61,7 +62,7 @@ func TestValidateCreate(t *testing.T) {
 		service      *rayv1.RayService
 		manageAll    bool
 		featureGates map[featuregate.Feature]bool
-		wantErr      bool
+		wantErr      field.ErrorList
 	}{
 		"valid rayservice": {
 			service: &rayv1.RayService{
@@ -94,7 +95,6 @@ func TestValidateCreate(t *testing.T) {
 				},
 			},
 			manageAll: false,
-			wantErr:   false,
 		},
 		"unmanaged rayservice can use the default upgrade strategy": {
 			service: testingrayservice.MakeService("rayservice", "ns").Obj(),
@@ -103,7 +103,7 @@ func TestValidateCreate(t *testing.T) {
 			service: testingrayservice.MakeService("rayservice", "ns").
 				Queue("queue").
 				Obj(),
-			wantErr: true,
+			wantErr: field.ErrorList{field.Forbidden(upgradeStrategyPath, "")},
 		},
 		"default strategy is allowed when validation is disabled": {
 			service: testingrayservice.MakeService("rayservice", "ns").
@@ -121,7 +121,7 @@ func TestValidateCreate(t *testing.T) {
 		"elastic job with required topology is rejected with ElasticJobsViaWorkloadSlicesWithTAS": {
 			service:      elasticServiceWithRequiredTopology,
 			featureGates: map[featuregate.Feature]bool{features.ElasticJobsViaWorkloadSlicesWithTAS: true},
-			wantErr:      true,
+			wantErr:      field.ErrorList{field.Forbidden(headGroupMetaPath.Child("annotations", kueue.PodSetRequiredTopologyAnnotation), "")},
 		},
 		"elastic job with required topology is accepted without ElasticJobsViaWorkloadSlicesWithTAS": {
 			service: elasticServiceWithRequiredTopology,
@@ -132,7 +132,7 @@ func TestValidateCreate(t *testing.T) {
 		},
 		"strategy without a type requires workload slicing": {
 			service: strategyWithoutType,
-			wantErr: true,
+			wantErr: field.ErrorList{field.Forbidden(upgradeStrategyPath, "")},
 		},
 		"None allows workload slicing to be disabled": {
 			service: testingrayservice.MakeService("rayservice", "ns").
@@ -146,7 +146,7 @@ func TestValidateCreate(t *testing.T) {
 				UpgradeStrategy(rayv1.RayServiceNewCluster).
 				Annotation(workloadslicing.EnabledAnnotationKey, workloadslicing.EnabledAnnotationValue).
 				Obj(),
-			wantErr: true,
+			wantErr: field.ErrorList{field.Forbidden(upgradeStrategyPath, "")},
 		},
 		"NewCluster requires the annotation": {
 			service: testingrayservice.MakeService("rayservice", "ns").
@@ -154,7 +154,7 @@ func TestValidateCreate(t *testing.T) {
 				UpgradeStrategy(rayv1.RayServiceNewCluster).
 				Obj(),
 			featureGates: map[featuregate.Feature]bool{features.ElasticJobsViaWorkloadSlices: true},
-			wantErr:      true,
+			wantErr:      field.ErrorList{field.Forbidden(upgradeStrategyPath, "")},
 		},
 		"NewCluster allows workload slicing": {
 			service: testingrayservice.MakeService("rayservice", "ns").
@@ -193,7 +193,10 @@ func TestValidateCreate(t *testing.T) {
 				},
 			},
 			manageAll: false,
-			wantErr:   true,
+			wantErr: field.ErrorList{
+				field.TooMany(workerGroupSpecsPath, 0, 0),
+				field.Forbidden(upgradeStrategyPath, ""),
+			},
 		},
 		"autoscaling without elastic jobs feature": {
 			service: &rayv1.RayService{
@@ -216,7 +219,10 @@ func TestValidateCreate(t *testing.T) {
 				},
 			},
 			manageAll: false,
-			wantErr:   true,
+			wantErr: field.ErrorList{
+				field.Invalid(field.NewPath("spec", "rayClusterConfig", "enableInTreeAutoscaling"), nil, ""),
+				field.Forbidden(upgradeStrategyPath, ""),
+			},
 		},
 		"MultiKueue autoscaling with its feature gate disabled": {
 			service: testingrayservice.MakeService("rayservice", "ns").
@@ -229,7 +235,7 @@ func TestValidateCreate(t *testing.T) {
 				features.ElasticJobsViaWorkloadSlices:   true,
 				features.MultiKueueRayInTreeAutoscaling: false,
 			},
-			wantErr: true,
+			wantErr: field.ErrorList{field.Forbidden(field.NewPath("spec", "rayClusterConfig", "enableInTreeAutoscaling"), "")},
 		},
 		"MultiKueue autoscaling with its feature gate enabled": {
 			service: testingrayservice.MakeService("rayservice", "ns").
@@ -242,7 +248,6 @@ func TestValidateCreate(t *testing.T) {
 				features.ElasticJobsViaWorkloadSlices:   true,
 				features.MultiKueueRayInTreeAutoscaling: true,
 			},
-			wantErr: false,
 		},
 	}
 
@@ -254,8 +259,8 @@ func TestValidateCreate(t *testing.T) {
 				manageJobsWithoutQueueName: tc.manageAll,
 			}
 			warns, err := webhook.ValidateCreate(t.Context(), tc.service)
-			if (err != nil) != tc.wantErr {
-				t.Errorf("ValidateCreate() error = %v, wantErr %v", err, tc.wantErr)
+			if diff := cmp.Diff(tc.wantErr.ToAggregate(), err, cmpopts.IgnoreFields(field.Error{}, "BadValue", "Detail")); diff != "" {
+				t.Errorf("unexpected validation errors (-want,+got):\n%s", diff)
 			}
 			if diff := cmp.Diff(admission.Warnings(nil), warns); diff != "" {
 				t.Errorf("ValidateCreate() warnings mismatch (-want +got):\n%s", diff)
