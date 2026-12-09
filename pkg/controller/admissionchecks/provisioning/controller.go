@@ -257,7 +257,8 @@ func (c *Controller) activeOrLastPRForChecks(
 
 // isSettledCheckOfAdmittedWorkload reports whether checkName is Ready or Rejected
 // on an admitted wl. Such a workload runs on the capacity the check provisioned, so
-// the check keeps its state and its request when its config is missing or changed,
+// the check keeps its request when its config is missing or changed. The check
+// still follows that request: revoked capacity moves a Ready check to Rejected,
 // and a Rejected check stays Rejected until the workload is evicted.
 func isSettledCheckOfAdmittedWorkload(wl *kueue.Workload, checkName kueue.AdmissionCheckReference) bool {
 	ac := admissioncheck.FindAdmissionCheck(wl.Status.AdmissionChecks, checkName)
