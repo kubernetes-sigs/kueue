@@ -46,20 +46,23 @@ func (n *nonTasUsageCache) markResidualTASPod(pod tasPodUsageValue) {
 	usage.Add(resources.OnePodRequest)
 }
 
-// unmarkResidualTASPod stops counting the Pod as residual, if it was.
+// unmarkResidualTASPod stops counting the Pod as residual, if it was. It
+// returns the node of the Pod and the count of residual Pods left on it.
 // Must be called under the write lock.
-func (n *nonTasUsageCache) unmarkResidualTASPod(key client.ObjectKey) {
+func (n *nonTasUsageCache) unmarkResidualTASPod(key client.ObjectKey) (string, resources.Amount) {
 	pod, found := n.residualTASPods[key]
 	if !found {
-		return
+		return "", resources.Amount{}
 	}
 	delete(n.residualTASPods, key)
 	usage := n.residualTASNodeUsage[pod.node]
 	usage.Sub(pod.usage)
 	usage.Sub(resources.OnePodRequest)
-	if usage.ResourceValue(corev1.ResourcePods).Sign() <= 0 {
+	pods := usage.ResourceValue(corev1.ResourcePods)
+	if pods.Sign() <= 0 {
 		delete(n.residualTASNodeUsage, pod.node)
 	}
+	return pod.node, pods
 }
 
 // refreshResidualTASPods checks again whether a reservation covers the Pods
