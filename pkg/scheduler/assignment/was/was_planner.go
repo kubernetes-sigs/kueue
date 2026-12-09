@@ -99,14 +99,14 @@ func (p *wasPlanner) Plan(ctx context.Context, initialAssignment *flavorassigner
 		plan.Error = err
 		return
 	}
-	plan.PreemptionTargets = targets
 
 	if len(failures) > 0 {
 		// Record the scheduling failures of Pods that failed to secure any Placement.
-		recordSimulationFailures(plan.Assignment, failures)
-		// If any failures occurred, we can already confirm the assignment to be a no-fit.
-		plan.Assignment.SetRepresentativeMode(flavorassigner.NoFit)
-		plan.Assignment.NoFitReason = kueue.WorkloadQuotaReservedReasonSimulationFailed
+		statuses := make(map[kueue.PodSetReference]*flavorassigner.Status, len(failures))
+		for psRef, summary := range failures {
+			statuses[psRef] = summary.asStatus()
+		}
+		recordSimulationFailures(plan.Assignment, statuses)
 		return
 	}
 
@@ -114,6 +114,16 @@ func (p *wasPlanner) Plan(ctx context.Context, initialAssignment *flavorassigner
 	log := ctrl.LoggerFrom(ctx)
 	tasRequests := plan.Assignment.WorkloadsTopologyRequests(log, p.wl, cq)
 	tasAssignment := p.calculateTopologyAssignment(ctx, tasRequests, placementSummary)
+	if topologyFailures := tasAssignment.Failures(); len(topologyFailures) > 0 {
+		statuses := make(map[kueue.PodSetReference]*flavorassigner.Status, len(topologyFailures))
+		for _, failure := range topologyFailures {
+			log.V(1).Info("Simulated placement is outside the flavor topology", "podSet", failure.PodSetName, "reason", failure.Reason)
+			statuses[failure.PodSetName] = flavorassigner.NewStatus(failure.Reason)
+		}
+		recordSimulationFailures(plan.Assignment, statuses)
+		return
+	}
+	plan.PreemptionTargets = targets
 	plan.Assignment.UpdateForTASResult(log, cq, p.wl, tasAssignment)
 	return
 }
@@ -213,12 +223,15 @@ func (p *wasPlanner) scheduleWithPreemption(
 	return placementSummary, failures, nil, nil
 }
 
-func recordSimulationFailures(assignment *flavorassigner.Assignment, failures podSetFailureSummary) {
-	statuses := make(map[kueue.PodSetReference]*flavorassigner.Status, len(failures))
-	for psRef, summary := range failures {
-		statuses[psRef] = summary.asStatus().WithNoFitReason(kueue.WorkloadQuotaReservedReasonSimulationFailed)
+// recordSimulationFailures marks every PodSet in statuses as NoFit with
+// SchedulingSimulationFailed, and the assignment with it.
+func recordSimulationFailures(assignment *flavorassigner.Assignment, statuses map[kueue.PodSetReference]*flavorassigner.Status) {
+	for _, status := range statuses {
+		status.WithNoFitReason(kueue.WorkloadQuotaReservedReasonSimulationFailed)
 	}
 	assignment.ResolvePodSetFailures(statuses, flavorassigner.NoFit)
+	assignment.SetRepresentativeMode(flavorassigner.NoFit)
+	assignment.NoFitReason = kueue.WorkloadQuotaReservedReasonSimulationFailed
 }
 
 // groupByPodSet groups the PodPlacements by PodSet
