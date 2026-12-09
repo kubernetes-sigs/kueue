@@ -18,6 +18,7 @@ package waitforpodsready
 
 import (
 	"math"
+	"reflect"
 	"testing"
 	"time"
 
@@ -144,7 +145,7 @@ func TestRecoveryTimeout(t *testing.T) {
 				Timeout:         metav1.Duration{Duration: 5 * time.Minute},
 				RecoveryTimeout: &metav1.Duration{Duration: 2 * time.Minute},
 			},
-			want: ptr.To(2 * time.Minute),
+			want: new(2 * time.Minute),
 		},
 	}
 	for name, tc := range testCases {

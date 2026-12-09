@@ -724,13 +724,9 @@ func (s *Scheduler) tryDeferFailedTASReplacement(ctx context.Context, log logr.L
 	// first flavor again, mirroring updateAssignmentIfNeeded.
 	e.FlavorScanState = nil
 	e.NominationMapping = e.readResourceToFlavorMapping()
-	newAssignment, newTargets, err := s.getAssignments(ctx, &e.Info, snapshot)
+	newAssignment, newTargets := s.getAssignments(ctx, &e.Info, snapshot)
 	e.NominationMapping = nil
 	revertRemoval()
-	if err != nil {
-		log.Error(err, "Failed to recompute the assignment for the deferred replacement check")
-		return false
-	}
 	if newAssignment.RepresentativeMode() != flavorassigner.Fit {
 		return false
 	}
@@ -763,7 +759,7 @@ func inFlightEvictionVictims(snapshot *schdcache.Snapshot) []*workload.Info {
 	for _, cq := range snapshot.ClusterQueues() {
 		for _, w := range cq.Workloads {
 			usage := w.Usage()
-			if workloadevict.IsEvicted(w.Obj) && (len(usage.Quota.Assigned) > 0 || len(usage.TAS) > 0) {
+			if workload.IsEvicted(w.Obj) && (len(usage.Quota.Assigned) > 0 || len(usage.TAS) > 0) {
 				victims = append(victims, w)
 			}
 		}
