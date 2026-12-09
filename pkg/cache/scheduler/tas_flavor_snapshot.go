@@ -186,8 +186,13 @@ func (s *domainState) capPodCount(obligation obligationMask) {
 	}
 }
 
-// totalAffinityScore is what domains are ranked by.
+// totalAffinityScore is what domains are ranked by. The leader's score counts only
+// where the leader has room, so a domain that cannot host it does not win on its
+// preference.
 func (s *domainState) totalAffinityScore() int64 {
+	if s.leaderCount == 0 {
+		return s.affinityScore
+	}
 	return s.affinityScore + s.leaderAffinityScore
 }
 

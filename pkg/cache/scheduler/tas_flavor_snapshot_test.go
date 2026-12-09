@@ -2957,6 +2957,30 @@ func TestLeaderPodSetFeasibilityKeepsLeaderAffinityScoreSeparate(t *testing.T) {
 	}
 }
 
+// The leader's preferred affinity score counts only in a domain that can host the leader.
+func TestDomainStateTotalAffinityScore(t *testing.T) {
+	cases := map[string]struct {
+		state domainState
+		want  int64
+	}{
+		"the leader fits, so its score counts": {
+			state: domainState{affinityScore: 10, leaderAffinityScore: 50, leaderCount: 1},
+			want:  60,
+		},
+		"the leader does not fit, so its score is ignored": {
+			state: domainState{affinityScore: 10, leaderAffinityScore: 50},
+			want:  10,
+		},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			if got := tc.state.totalAffinityScore(); got != tc.want {
+				t.Errorf("totalAffinityScore() = %d, want %d", got, tc.want)
+			}
+		})
+	}
+}
+
 // The group's domains are ranked by the workers' preferred affinity weights, summed
 // over the domain's nodes, plus the leader's weight on the best node it can use.
 // Required filtering is untouched: the leader's preference only ranks the domains
