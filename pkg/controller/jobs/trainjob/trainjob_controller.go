@@ -98,6 +98,13 @@ var newReconciler = jobframework.NewGenericReconcilerFactory(NewJob,
 // TODO(https://github.com/kubeflow/trainer/issues/4637): Remove once upstream kubeflow/trainer removes global state in pkg/runtime/core.
 var trainerRuntimeMu sync.RWMutex
 
+func newRuntime(ctx context.Context, c client.Client, indexer client.FieldIndexer) error {
+	trainerRuntimeMu.Lock()
+	defer trainerRuntimeMu.Unlock()
+	_, err := kftrainerruntimecore.New(ctx, c, indexer, nil)
+	return err
+}
+
 func NewReconciler(
 	ctx context.Context,
 	c client.Client,
@@ -105,10 +112,7 @@ func NewReconciler(
 	eventRecorder events.EventRecorder,
 	opts ...jobframework.Option,
 ) (jobframework.JobReconcilerInterface, error) {
-	trainerRuntimeMu.Lock()
-	_, err := kftrainerruntimecore.New(ctx, c, indexer, nil)
-	trainerRuntimeMu.Unlock()
-	if err != nil {
+	if err := newRuntime(ctx, c, indexer); err != nil {
 		return nil, err
 	}
 	return newReconciler(ctx, c, indexer, eventRecorder, opts...)
