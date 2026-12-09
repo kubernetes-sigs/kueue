@@ -193,7 +193,10 @@ func (t *tasCache) updateWorkloadUsage(log logr.Logger, wi *workload.Info, op us
 			tasFlvCache.removeUsage(log, key)
 		}
 	}
-	if holdsUsage && features.Enabled(features.TASResidualPodAccounting) {
+	if !features.Enabled(features.TASResidualPodAccounting) {
+		return
+	}
+	if holdsUsage {
 		t.nonTasUsageCache.addTASReservation(wi)
 	} else {
 		t.nonTasUsageCache.removeTASReservation(key)

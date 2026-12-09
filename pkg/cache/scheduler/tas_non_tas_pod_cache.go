@@ -322,7 +322,9 @@ func (n *nonTasUsageCache) removeTASPodUsage(key client.ObjectKey, log logr.Logg
 		return ""
 	}
 	n.removeTASPodIndexes(old)
-	n.unmarkResidualTASPod(key)
+	if node, pods := n.unmarkResidualTASPod(key); pods.Sign() < 0 {
+		log.V(1).Info("Unexpected negative TAS pod count", "node", klog.KRef("", node), "podCount", pods)
+	}
 	return old.node
 }
 
