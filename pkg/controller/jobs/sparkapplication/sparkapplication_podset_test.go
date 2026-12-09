@@ -70,7 +70,6 @@ func TestAddVolumes(t *testing.T) {
 	tests := map[string]struct {
 		pod             *corev1.Pod
 		app             *sparkv1beta2.SparkApplication
-		wantErr         bool
 		wantVolumes     []string
 		wantVolumeMount []string
 	}{
@@ -141,8 +140,8 @@ func TestAddVolumes(t *testing.T) {
 	for name, tc := range tests {
 		t.Run(name, func(t *testing.T) {
 			err := addVolumes(tc.pod, tc.app)
-			if (err != nil) != tc.wantErr {
-				t.Fatalf("addVolumes() error = %v, wantErr %v", err, tc.wantErr)
+			if err != nil {
+				t.Fatalf("addVolumes() error = %v", err)
 			}
 
 			var gotVolumes []string

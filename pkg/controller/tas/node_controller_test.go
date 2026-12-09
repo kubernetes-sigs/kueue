@@ -230,7 +230,6 @@ func TestNodeFailureReconciler(t *testing.T) {
 		// Patching the status in tests (via fake client and strategic merge interceptor)
 		// doesn't correctly handle clearing the list.
 		ignoreUnhealthyNodes bool
-		wantError            bool
 		injectPatchError     bool
 	}{
 		"Node Found and Healthy - not marked as unavailable": {
@@ -489,7 +488,6 @@ func TestNodeFailureReconciler(t *testing.T) {
 			wantUnhealthyNodes:   nil,
 			ignoreUnhealthyNodes: false,
 			injectPatchError:     true,
-			wantError:            false,
 		},
 		"Two Nodes Unhealthy (NotReady) - workload evicted": {
 			featureGates: map[featuregate.Feature]bool{features.TASReplaceNodeOnPodTermination: false},
@@ -1244,8 +1242,8 @@ func TestNodeFailureReconciler(t *testing.T) {
 
 			for _, req := range tc.reconcileRequests {
 				_, err = r.Reconcile(ctx, req)
-				if (err != nil) != tc.wantError {
-					t.Errorf("Reconcile() error = %v, wantError %v for request %v", err, tc.wantError, req)
+				if err != nil {
+					t.Fatalf("Reconcile() error = %v for request %v", err, req)
 				}
 			}
 			wl := &kueue.Workload{}
