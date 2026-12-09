@@ -19,6 +19,7 @@ package queue
 import (
 	"fmt"
 	"maps"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -26,6 +27,7 @@ import (
 
 	"github.com/go-logr/logr"
 	"github.com/google/go-cmp/cmp"
+	"github.com/google/go-cmp/cmp/cmpopts"
 	testingclock "k8s.io/utils/clock/testing"
 
 	config "sigs.k8s.io/kueue/apis/config/v1beta2"
@@ -128,11 +130,14 @@ func TestVariantParentCountsExcess(t *testing.T) {
 	}
 }
 
+// Without Workload custom labels, the pending counts count each Parent once while ConcurrentAdmission is enabled, and no per-Parent label counts are kept.
 func TestPendingCountsEachParentOnce(t *testing.T) {
 	tests := map[string]struct {
 		disableConcurrentAdmission bool
-		wantActive                 int
-		wantInadmissible           int
+		// customLabels has no Workload custom label.
+		customLabels     []config.ControllerMetricsCustomLabel
+		wantActive       int
+		wantInadmissible int
 	}{
 		"gate enabled": {
 			wantActive:       2,
@@ -143,25 +148,53 @@ func TestPendingCountsEachParentOnce(t *testing.T) {
 			wantActive:                 3,
 			wantInadmissible:           1,
 		},
+		"gate enabled with a ClusterQueue custom label only": {
+			customLabels: []config.ControllerMetricsCustomLabel{
+				utiltestingapi.MakeCustomLabel("team").SourceLabelKey("team").SourceKind(config.SourceKindClusterQueue).Obj(),
+			},
+			wantActive:       2,
+			wantInadmissible: 0,
+		},
 	}
 	for name, tc := range tests {
 		t.Run(name, func(t *testing.T) {
 			features.SetFeatureGateDuringTest(t, features.ConcurrentAdmission, !tc.disableConcurrentAdmission)
+			t.Cleanup(func() { metrics.InitMetricVectors(nil) })
 			ctx, log := utiltesting.ContextWithLog(t)
 			now := time.Now()
-			cq := newClusterQueueImpl(ctx, nil, defaultOrdering, testingclock.NewFakeClock(now))
+			cq := newClusterQueueImpl(ctx, metrics.NewCustomLabels(tc.customLabels), defaultOrdering, testingclock.NewFakeClock(now))
+			lqRef := utilqueue.NewLocalQueueReference(defaultNamespace, "lq")
+			checkNoParentCounts := func(phase string) {
+				t.Helper()
+				vp, lqc := cq.workloads.variantParents.parentCounts, cq.workloads.localQueueCounts
+				if diff := cmp.Diff(0, len(vp.activeLabels)+len(vp.inadmissibleLabels)); diff != "" {
+					t.Errorf("%s: ClusterQueue per-Parent label counts (-want,+got):\n%s", phase, diff)
+				}
+				// The Variant trackers hold no label set at all, not even one with a zero count.
+				if diff := cmp.Diff(0, len(maps.Collect(vp.activeVariants.Iter()))+len(maps.Collect(vp.inadmissibleVariants.Iter()))); diff != "" {
+					t.Errorf("%s: ClusterQueue Parent counts Variant label sets (-want,+got):\n%s", phase, diff)
+				}
+				if diff := cmp.Diff(0, len(vp.counted)); diff != "" {
+					t.Errorf("%s: ClusterQueue Parent counts Parents (-want,+got):\n%s", phase, diff)
+				}
+				if diff := cmp.Diff(0, len(lqc.parentCounts)); diff != "" {
+					t.Errorf("%s: LocalQueue parentCounts (-want,+got):\n%s", phase, diff)
+				}
+			}
 
 			// Three Variants of one Parent and one regular Workload.
 			for i := range 3 {
 				cq.PushOrUpdate(makeVariantInfo(log, now.Add(time.Duration(i)*time.Second), fmt.Sprintf("variant-%d", i), "parent"))
 			}
 			cq.PushOrUpdate(makeVariantInfo(log, now.Add(3*time.Second), "regular", ""))
+			checkNoParentCounts("After insertion")
 
 			// Check one Variant out and requeue another one as inadmissible.
 			if inflight := cq.Pop(); inflight == nil {
 				t.Fatal("expected to pop a workload")
 			}
 			cq.requeueIfNotPresent(log, cq.Pop(), false, RequeueReasonGeneric, "")
+			checkNoParentCounts("After status changes")
 
 			active, inadmissible := cq.Pending()
 			if active != tc.wantActive || inadmissible != tc.wantInadmissible {
@@ -171,10 +204,26 @@ func TestPendingCountsEachParentOnce(t *testing.T) {
 				t.Errorf("PendingTotal() = %d, want %d", got, want)
 			}
 			// The LocalQueue counts include the inflight Variant in active.
-			lqActive, lqInadmissible := cq.PendingInLocalQueue(utilqueue.NewLocalQueueReference(defaultNamespace, "lq"))
+			lqActive, lqInadmissible := cq.PendingInLocalQueue(lqRef)
 			if lqActive != tc.wantActive || lqInadmissible != tc.wantInadmissible {
 				t.Errorf("PendingInLocalQueue() = (%d, %d), want (%d, %d)", lqActive, lqInadmissible, tc.wantActive, tc.wantInadmissible)
 			}
+			// Without Workload custom labels the metrics report Pending(), and the breakdown stays a plain count of the pending workloads.
+			// The active count includes the inflight Variant.
+			const breakdownActive, breakdownInadmissible = 3, 1
+			activeBreakdown, inadmissibleBreakdown := cq.PendingBreakdown()
+			if diff := cmp.Diff([]int{breakdownActive, breakdownInadmissible}, []int{activeBreakdown.Total(), inadmissibleBreakdown.Total()}); diff != "" {
+				t.Errorf("PendingBreakdown() totals (-want,+got):\n%s", diff)
+			}
+			lqActiveBreakdown, lqInadmissibleBreakdown := cq.PendingBreakdownInLocalQueue(lqRef)
+			if diff := cmp.Diff([]int{breakdownActive, breakdownInadmissible}, []int{lqActiveBreakdown.Total(), lqInadmissibleBreakdown.Total()}); diff != "" {
+				t.Errorf("PendingBreakdownInLocalQueue() totals (-want,+got):\n%s", diff)
+			}
+
+			for i := range 3 {
+				cq.Delete(log, workload.NewReference(defaultNamespace, fmt.Sprintf("variant-%d", i)))
+			}
+			checkNoParentCounts("After deletion")
 		})
 	}
 }
@@ -195,10 +244,10 @@ func TestPendingBreakdownCountsEachParentOnce(t *testing.T) {
 		inadmissible int
 		// releaseInflight then forgets the last inflight workload, as after its admission.
 		releaseInflight bool
-		// updates are then pushed in order.
-		updates []*kueue.Workload
-		// deleted are the names of the workloads that are deleted at the end.
-		deleted          []string
+		// deleted are the names of the workloads that are then deleted.
+		deleted []string
+		// updates are then pushed in order, at the end.
+		updates          []*kueue.Workload
 		wantActive       map[string]int
 		wantInadmissible map[string]int
 		// wantPendingActive and wantPendingInadmissible are the totals that Pending() reports.
@@ -215,6 +264,42 @@ func TestPendingBreakdownCountsEachParentOnce(t *testing.T) {
 			inflight:          1,
 			inadmissible:      1,
 			wantActive:        map[string]int{"a": 1, "b": 1},
+			wantPendingActive: 2,
+		},
+		"active and inadmissible Variants of one Parent and a regular Workload": {
+			workloads: []*kueue.Workload{
+				wl.Clone().Name("variant-0").Label("team", "a").Creation(now).ControllerReference(parentKind, "parent", "uid-parent").Obj(),
+				wl.Clone().Name("variant-1").Label("team", "a").Creation(now.Add(time.Second)).ControllerReference(parentKind, "parent", "uid-parent").Obj(),
+				wl.Clone().Name("regular").Label("team", "b").Creation(now.Add(2 * time.Second)).Obj(),
+			},
+			inadmissible:      1,
+			wantActive:        map[string]int{"a": 1, "b": 1},
+			wantPendingActive: 2,
+		},
+		"deleting the Variants while a regular Workload stays pending": {
+			workloads: []*kueue.Workload{
+				wl.Clone().Name("variant-0").Label("team", "a").Creation(now).ControllerReference(parentKind, "parent", "uid-parent").Obj(),
+				wl.Clone().Name("variant-1").Label("team", "a").Creation(now.Add(time.Second)).ControllerReference(parentKind, "parent", "uid-parent").Obj(),
+				wl.Clone().Name("regular").Label("team", "b").Creation(now.Add(2 * time.Second)).Obj(),
+			},
+			inadmissible:      1,
+			deleted:           []string{"variant-0", "variant-1"},
+			wantActive:        map[string]int{"b": 1},
+			wantPendingActive: 1,
+		},
+		"adding Variants of another Parent after deleting the last Variant": {
+			workloads: []*kueue.Workload{
+				wl.Clone().Name("variant-0").Label("team", "a").Creation(now).ControllerReference(parentKind, "parent", "uid-parent").Obj(),
+				wl.Clone().Name("variant-1").Label("team", "a").Creation(now.Add(time.Second)).ControllerReference(parentKind, "parent", "uid-parent").Obj(),
+				wl.Clone().Name("regular").Label("team", "b").Creation(now.Add(2 * time.Second)).Obj(),
+			},
+			inadmissible: 1,
+			deleted:      []string{"variant-0", "variant-1"},
+			updates: []*kueue.Workload{
+				wl.Clone().Name("variant-2").Label("team", "b").Creation(now.Add(3*time.Second)).ControllerReference(parentKind, "parent-b", "uid-parent-b").Obj(),
+				wl.Clone().Name("variant-3").Label("team", "b").Creation(now.Add(4*time.Second)).ControllerReference(parentKind, "parent-b", "uid-parent-b").Obj(),
+			},
+			wantActive:        map[string]int{"b": 2},
 			wantPendingActive: 2,
 		},
 		"Parent with an inflight Variant counts as active": {
@@ -459,11 +544,11 @@ func TestPendingBreakdownCountsEachParentOnce(t *testing.T) {
 			if tc.releaseInflight {
 				cq.forgetInflight(workload.Key(inflight.Obj))
 			}
-			for _, w := range tc.updates {
-				cq.PushOrUpdate(workload.NewInfo(log, w))
-			}
 			for _, name := range tc.deleted {
 				cq.Delete(log, workload.NewReference(defaultNamespace, name))
+			}
+			for _, w := range tc.updates {
+				cq.PushOrUpdate(workload.NewInfo(log, w))
 			}
 
 			wantActive, wantInadmissible := tc.wantActive, tc.wantInadmissible
@@ -488,16 +573,21 @@ func TestPendingBreakdownCountsEachParentOnce(t *testing.T) {
 			if diff := cmp.Diff([]int{pendingActive, pendingInadmissible}, []int{active.Total(), inadmissible.Total()}); diff != "" {
 				t.Errorf("PendingBreakdown() totals differ from Pending() (-want,+got):\n%s", diff)
 			}
+			vp, lqc := cq.workloads.variantParents, cq.workloads.localQueueCounts
 			// Nothing is left behind once no workload is pending.
 			if pendingActive+pendingInadmissible == 0 {
-				vp, lqc := cq.workloads.variantParents, cq.workloads.localQueueCounts
-				leftover := len(vp.parentCounts.activeLabels) + len(vp.parentCounts.inadmissibleLabels) + len(lqc.parentCounts)
+				leftover := len(vp.parentCounts.activeLabels) + len(vp.parentCounts.inadmissibleLabels)
 				if diff := cmp.Diff(0, leftover); diff != "" {
 					t.Errorf("Leftover per-Parent label trackers (-want,+got):\n%s", diff)
 				}
-				if diff := cmp.Diff(0, len(lqc.parentCounts)); diff != "" {
-					t.Errorf("Leftover LocalQueue parentCounts (-want,+got):\n%s", diff)
-				}
+			}
+			// All workloads are in one LocalQueue, which has Parent counts exactly while the ClusterQueue counts a pending Variant.
+			var wantLQParentCounts []utilqueue.LocalQueueReference
+			if len(vp.active)+len(vp.inadmissible)+len(vp.inflight) > 0 {
+				wantLQParentCounts = []utilqueue.LocalQueueReference{lqRef}
+			}
+			if diff := cmp.Diff(wantLQParentCounts, slices.Collect(maps.Keys(lqc.parentCounts)), cmpopts.EquateEmpty()); diff != "" {
+				t.Errorf("LocalQueues with Parent counts (-want,+got):\n%s", diff)
 			}
 			lqActive, lqInadmissible := cq.PendingBreakdownInLocalQueue(lqRef)
 			if diff := cmp.Diff(wantActive, nonZeroCounts(lqActive)); diff != "" {
@@ -505,144 +595,6 @@ func TestPendingBreakdownCountsEachParentOnce(t *testing.T) {
 			}
 			if diff := cmp.Diff(wantInadmissible, nonZeroCounts(lqInadmissible)); diff != "" {
 				t.Errorf("PendingBreakdownInLocalQueue() inadmissible (-want,+got):\n%s", diff)
-			}
-		})
-	}
-}
-
-func TestLocalQueueTallyFollowsPendingVariants(t *testing.T) {
-	features.SetFeatureGateDuringTest(t, features.ConcurrentAdmission, true)
-	t.Cleanup(func() { metrics.InitMetricVectors(nil) })
-	ctx, log := utiltesting.ContextWithLog(t)
-	now := time.Now()
-	cl := metrics.NewCustomLabels([]config.ControllerMetricsCustomLabel{
-		utiltestingapi.MakeCustomLabel("team").SourceLabelKey("team").SourceKind(config.SourceKindWorkload).TrackedValues("a", "b").Obj(),
-	})
-	cq := newClusterQueueImpl(ctx, cl, defaultOrdering, testingclock.NewFakeClock(now))
-	lqRef := utilqueue.NewLocalQueueReference(defaultNamespace, "lq")
-	parentKind := kueue.SchemeGroupVersion.WithKind("Workload")
-	wl := utiltestingapi.MakeWorkload("", defaultNamespace).Queue("lq")
-
-	// Two Variants of one Parent, one of them inadmissible, and a regular Workload.
-	cq.PushOrUpdate(workload.NewInfo(log, wl.Clone().Name("variant-0").Label("team", "a").Creation(now).ControllerReference(parentKind, "parent", "uid-parent").Obj()))
-	cq.PushOrUpdate(workload.NewInfo(log, wl.Clone().Name("variant-1").Label("team", "a").Creation(now.Add(time.Second)).ControllerReference(parentKind, "parent", "uid-parent").Obj()))
-	cq.PushOrUpdate(workload.NewInfo(log, wl.Clone().Name("regular").Label("team", "b").Creation(now.Add(2*time.Second)).Obj()))
-	cq.requeueIfNotPresent(log, cq.Pop(), false, RequeueReasonGeneric, "")
-	_, gotTally := cq.workloads.localQueueCounts.parentCounts[lqRef]
-	if !gotTally {
-		t.Error("With Variants: LocalQueue Parent counts is missing")
-	}
-	active, inadmissible := cq.PendingBreakdownInLocalQueue(lqRef)
-	if diff := cmp.Diff(map[string]int{"a": 1, "b": 1}, nonZeroCounts(active)); diff != "" {
-		t.Errorf("With Variants: PendingBreakdownInLocalQueue() active (-want,+got):\n%s", diff)
-	}
-	if diff := cmp.Diff(map[string]int{}, nonZeroCounts(inadmissible)); diff != "" {
-		t.Errorf("With Variants: PendingBreakdownInLocalQueue() inadmissible (-want,+got):\n%s", diff)
-	}
-
-	// Deleting the last Variant drops the Parent counts, while the regular Workload stays pending.
-	cq.Delete(log, workload.NewReference(defaultNamespace, "variant-0"))
-	cq.Delete(log, workload.NewReference(defaultNamespace, "variant-1"))
-	_, gotTally = cq.workloads.localQueueCounts.parentCounts[lqRef]
-	if gotTally {
-		t.Error("After deleting the Variants: LocalQueue Parent counts is left behind")
-	}
-	active, inadmissible = cq.PendingBreakdownInLocalQueue(lqRef)
-	if diff := cmp.Diff(map[string]int{"b": 1}, nonZeroCounts(active)); diff != "" {
-		t.Errorf("After deleting the Variants: PendingBreakdownInLocalQueue() active (-want,+got):\n%s", diff)
-	}
-	if diff := cmp.Diff(map[string]int{}, nonZeroCounts(inadmissible)); diff != "" {
-		t.Errorf("After deleting the Variants: PendingBreakdownInLocalQueue() inadmissible (-want,+got):\n%s", diff)
-	}
-
-	// New Variants recreate the Parent counts, which counts each Parent once.
-	cq.PushOrUpdate(workload.NewInfo(log, wl.Clone().Name("variant-2").Label("team", "b").Creation(now.Add(3*time.Second)).ControllerReference(parentKind, "parent-b", "uid-parent-b").Obj()))
-	cq.PushOrUpdate(workload.NewInfo(log, wl.Clone().Name("variant-3").Label("team", "b").Creation(now.Add(4*time.Second)).ControllerReference(parentKind, "parent-b", "uid-parent-b").Obj()))
-	_, gotTally = cq.workloads.localQueueCounts.parentCounts[lqRef]
-	if !gotTally {
-		t.Error("After adding Variants again: LocalQueue Parent counts is missing")
-	}
-	active, inadmissible = cq.PendingBreakdownInLocalQueue(lqRef)
-	if diff := cmp.Diff(map[string]int{"b": 2}, nonZeroCounts(active)); diff != "" {
-		t.Errorf("After adding Variants again: PendingBreakdownInLocalQueue() active (-want,+got):\n%s", diff)
-	}
-	if diff := cmp.Diff(map[string]int{}, nonZeroCounts(inadmissible)); diff != "" {
-		t.Errorf("After adding Variants again: PendingBreakdownInLocalQueue() inadmissible (-want,+got):\n%s", diff)
-	}
-}
-
-func TestPendingBreakdownWithoutWorkloadCustomLabels(t *testing.T) {
-	clusterQueueLabel := utiltestingapi.MakeCustomLabel("team").
-		SourceLabelKey("team").
-		SourceKind(config.SourceKindClusterQueue).
-		Obj()
-	tests := map[string]struct {
-		customLabels []config.ControllerMetricsCustomLabel
-	}{
-		"no custom labels": {},
-		"ClusterQueue custom label only": {
-			customLabels: []config.ControllerMetricsCustomLabel{clusterQueueLabel},
-		},
-	}
-	for name, tc := range tests {
-		t.Run(name, func(t *testing.T) {
-			features.SetFeatureGateDuringTest(t, features.ConcurrentAdmission, true)
-			t.Cleanup(func() { metrics.InitMetricVectors(nil) })
-			ctx, log := utiltesting.ContextWithLog(t)
-			now := time.Now()
-			cq := newClusterQueueImpl(ctx, metrics.NewCustomLabels(tc.customLabels), defaultOrdering, testingclock.NewFakeClock(now))
-			lqRef := utilqueue.NewLocalQueueReference(defaultNamespace, "lq")
-
-			// Three Variants of one Parent and a regular Workload; one Variant is inflight and one inadmissible.
-			for i := range 3 {
-				cq.PushOrUpdate(makeVariantInfo(log, now.Add(time.Duration(i)*time.Second), fmt.Sprintf("variant-%d", i), "parent"))
-			}
-			cq.PushOrUpdate(makeVariantInfo(log, now.Add(3*time.Second), "regular", ""))
-			// No per-Parent label trackers are kept without Workload custom labels.
-			vp, lqc := cq.workloads.variantParents, cq.workloads.localQueueCounts
-			labelTrackers := len(vp.parentCounts.activeLabels) + len(vp.parentCounts.inadmissibleLabels) + len(lqc.parentCounts)
-			if diff := cmp.Diff(0, labelTrackers); diff != "" {
-				t.Errorf("Per-Parent label trackers after insertion (-want,+got):\n%s", diff)
-			}
-			if inflight := cq.Pop(); inflight == nil {
-				t.Fatal("expected to pop a workload")
-			}
-			cq.requeueIfNotPresent(log, cq.Pop(), false, RequeueReasonGeneric, "")
-			labelTrackers = len(vp.parentCounts.activeLabels) + len(vp.parentCounts.inadmissibleLabels) + len(lqc.parentCounts)
-			if diff := cmp.Diff(0, labelTrackers); diff != "" {
-				t.Errorf("Per-Parent label trackers after status changes (-want,+got):\n%s", diff)
-			}
-
-			counts := cq.workloads.variantParents.parentCounts
-			// The Variant trackers hold no label set at all, not even one with a zero count.
-			variantLabelSets := len(maps.Collect(counts.activeVariants.Iter())) + len(maps.Collect(counts.inadmissibleVariants.Iter()))
-			if diff := cmp.Diff(0, variantLabelSets); diff != "" {
-				t.Errorf("ClusterQueue Parent counts Variant label sets (-want,+got):\n%s", diff)
-			}
-			if diff := cmp.Diff(0, len(counts.counted)); diff != "" {
-				t.Errorf("ClusterQueue Parent counts Parents (-want,+got):\n%s", diff)
-			}
-			if diff := cmp.Diff(0, len(cq.workloads.localQueueCounts.parentCounts)); diff != "" {
-				t.Errorf("LocalQueue parentCounts (-want,+got):\n%s", diff)
-			}
-			// Without Workload custom labels the metrics report Pending(), and the breakdown stays a plain count of the pending workloads.
-			// The active count includes the inflight Variant.
-			const wantActive, wantInadmissible = 3, 1
-			active, inadmissible := cq.PendingBreakdown()
-			if diff := cmp.Diff([]int{wantActive, wantInadmissible}, []int{active.Total(), inadmissible.Total()}); diff != "" {
-				t.Errorf("PendingBreakdown() totals (-want,+got):\n%s", diff)
-			}
-			lqActive, lqInadmissible := cq.PendingBreakdownInLocalQueue(lqRef)
-			if diff := cmp.Diff([]int{wantActive, wantInadmissible}, []int{lqActive.Total(), lqInadmissible.Total()}); diff != "" {
-				t.Errorf("PendingBreakdownInLocalQueue() totals (-want,+got):\n%s", diff)
-			}
-
-			for i := range 3 {
-				cq.Delete(log, workload.NewReference(defaultNamespace, fmt.Sprintf("variant-%d", i)))
-			}
-			labelTrackers = len(vp.parentCounts.activeLabels) + len(vp.parentCounts.inadmissibleLabels) + len(lqc.parentCounts)
-			if diff := cmp.Diff(0, labelTrackers); diff != "" {
-				t.Errorf("Per-Parent label trackers after deletion (-want,+got):\n%s", diff)
 			}
 		})
 	}
