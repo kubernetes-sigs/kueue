@@ -1667,6 +1667,34 @@ Kueue will not terminate a `Pending` Pod if there is more than one node requirin
 
 Nodes with `.spec.unschedulable` set to true are treated as having the `NoSchedule` taint.
 
+A `NoExecute` device taint evicts only the pods that use the tainted device, so the node stays `Ready` and untainted.
+With the `TASReplaceNodeOnDeviceTaintEviction` feature gate (Alpha, disabled by default, from v0.22), when the device
+taint eviction controller has deleted a pod of the workload (the pod has the `DisruptionTarget` condition with the
+`DeletionByDeviceTaintManager` reason), and the workload tolerates the node's taints, the node is considered unhealthy
+once all pods of the workload on it are terminating or terminated. Kueue records the evicted pods in memory when it
+sees them, so the node stays unhealthy after they are gone, until the scheduler replaces it. Only the leading replica
+records them, and a restart or a leader change loses the record. A pod of the workload that keeps running on the
+node, including a replacement pod on a healthy device, only delays marking the node until it stops. With
+`TASKeepNodeWithSucceededPods`, the node is kept, and the recorded evictions are dropped, when all pods assigned to the
+node have succeeded and have the `kueue.x-k8s.io/podset-failed-node-with-succeeded-pods: Keep` annotation, for example
+after the evicted pod was retried on the same node. An unhealthy node is still in
+the TAS snapshot, so node replacement looks for a placement without the nodes listed in `unhealthyNodes`, even when
+such a node still has healthy devices. When nothing else fits, the replacement fails as for other failed nodes, and
+the workload can be evicted, including its pods on other nodes. A ClusterQueue that uses the scheduler library's
+assignment planner, which `SchedulerLibraryDeepIntegration` allows, does not skip these nodes. This is why the feature
+gate is Alpha and disabled by default.
+
+`TASReplaceNodeOnDeviceTaintEviction` does not cover elastic jobs yet: Kueue ignores device taint evictions of their
+pods, and their node replacement does not skip the nodes in `unhealthyNodes`.
+
+Graduation of `TASReplaceNodeOnDeviceTaintEviction` to Beta requires:
+- supporting elastic jobs.
+- keeping the node when its remaining healthy devices fit the workload's pods there, instead of always replacing it.
+  This needs Kueue to see the devices, through the `KueueDRADeviceFeasibility` and `KueueDRAIntegrationDeviceTaints`
+  feature gates.
+- enabling the feature gate by default only when it does not evict workloads that keep running without it, for
+  example when the replacement pod still fits a free device on the same node.
+
 ##### User stories
 
 ###### NoExecute
@@ -2219,6 +2247,8 @@ The new validations which are for MVP, but likely will be relaxed in the future:
   eviction-vs-incremental tradeoff is exposed as a per-ClusterQueue/per-Workload policy (see the
   open questions in [Node failures](#node-failures) and
   [#6514](https://github.com/kubernetes-sigs/kueue/issues/6514)).
+- graduate the `TASReplaceNodeOnDeviceTaintEviction` sub-feature as described in
+  [Tainted nodes treatment](#tainted-nodes-treatment).
 
 #### Stable
 
