@@ -105,6 +105,7 @@ var (
 	errTokenFileNotAllowed        = errors.New("tokenFile is not allowed")
 	errBearerTokenFileNotAllowed  = errors.New("bearerTokenFile is not allowed")
 	errKubeConfigPathEmpty        = errors.New("kubeconfig path must not be empty")
+	errStatusUpdateFailed         = errors.New("failed to update MultiKueueCluster status")
 
 	establishBackoff = utilwait.NewBackoff(initialEstablishTimeout, maxEstablishTimeout, 2, 0)
 )
@@ -1092,7 +1093,7 @@ func (c *clustersReconciler) Reconcile(ctx context.Context, req reconcile.Reques
 	if err != nil {
 		c.disconnectCluster(req.Name)
 		if updateErr := c.updateStatus(ctx, cluster, false, reason, fmt.Sprintf("load client config failed: %v", err)); updateErr != nil {
-			return reconcile.Result{}, fmt.Errorf("failed to update MultiKueueCluster status: %w after failing to load client config: %w", updateErr, err)
+			return reconcile.Result{}, fmt.Errorf("%w: %w after failing to load client config: %w", errStatusUpdateFailed, updateErr, err)
 		}
 		// Skip triggering another reconciliation without config present,
 		// it will be triggered again when the ClusterProfile or the Secret gets created
@@ -1365,12 +1366,10 @@ func (c *clustersReconciler) updateStatus(ctx context.Context, cluster *kueue.Mu
 		newCondition.Status = metav1.ConditionTrue
 	}
 
-	// if the condition is up-to-date
-	oldCondition := apimeta.FindStatusCondition(cluster.Status.Conditions, kueue.MultiKueueClusterActive)
-	if isConditionEqual(oldCondition, &newCondition) && oldCondition.ObservedGeneration == newCondition.ObservedGeneration {
-		return nil
-	}
-
+	// Do not skip the update when the cached condition already matches.
+	// The cache may be stale, and Update() filters status-only events, so a
+	// skipped write is never retried. A stale object fails with a conflict
+	// and the reconcile is requeued.
 	apimeta.SetStatusCondition(&cluster.Status.Conditions, newCondition)
 	return c.localClient.Status().Update(ctx, cluster)
 }

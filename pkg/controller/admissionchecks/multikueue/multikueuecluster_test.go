@@ -199,6 +199,7 @@ func TestUpdateConfig(t *testing.T) {
 		reconcileFor     string
 		remoteClients    map[string]*remoteClient
 		clusters         []kueue.MultiKueueCluster
+		cachedClusters   []kueue.MultiKueueCluster
 		secrets          []corev1.Secret
 		clusterprofiles  []inventoryv1alpha1.ClusterProfile
 		cpAccessProvider clusterProfileAccessProvider
@@ -744,6 +745,37 @@ func TestUpdateConfig(t *testing.T) {
 			},
 			wantErr: errBearerTokenFileNotAllowed,
 		},
+		"stale cached status matching the new condition is not skipped": {
+			reconcileFor: "worker1",
+			clusters: []kueue.MultiKueueCluster{
+				*utiltestingapi.MakeMultiKueueCluster("worker1").
+					ClusterProfile("worker1").
+					Active(metav1.ConditionFalse, "BadClusterProfile", "load client config failed: no access provider configured", 1).
+					Generation(1).
+					Obj(),
+			},
+			cachedClusters: []kueue.MultiKueueCluster{
+				*utiltestingapi.MakeMultiKueueCluster("worker1").
+					ClusterProfile("worker1").
+					Active(metav1.ConditionFalse, "BadClusterProfile", `load client config failed: clusterprofiles.multicluster.x-k8s.io "worker1" not found`, 1).
+					Generation(1).
+					ResourceVersion("1").
+					Obj(),
+			},
+			clusterprofiles: []inventoryv1alpha1.ClusterProfile{
+				makeTestClusterProfile("worker2", "accessProvider2"),
+			},
+			cpAccessProvider: &testClusterProfileAccessProvider{supportedProviders: map[string]bool{}},
+			wantClusters: []kueue.MultiKueueCluster{
+				*utiltestingapi.MakeMultiKueueCluster("worker1").
+					ClusterProfile("worker1").
+					Active(metav1.ConditionFalse, "BadClusterProfile", "load client config failed: no access provider configured", 1).
+					Generation(1).
+					Obj(),
+			},
+			wantRemoteClients: map[string]*remoteClient{"worker1": {}},
+			wantErr:           errStatusUpdateFailed,
+		},
 	}
 
 	for name, tc := range cases {
@@ -754,6 +786,19 @@ func TestUpdateConfig(t *testing.T) {
 			builder = builder.WithLists(&corev1.SecretList{Items: tc.secrets})
 			builder = builder.WithLists(&inventoryv1alpha1.ClusterProfileList{Items: tc.clusterprofiles})
 			builder = builder.WithStatusSubresource(slices.Map(tc.clusters, func(c *kueue.MultiKueueCluster) client.Object { return c })...)
+			builder = builder.WithInterceptorFuncs(interceptor.Funcs{
+				Get: func(ctx context.Context, cl client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+					if mkc, isMKC := obj.(*kueue.MultiKueueCluster); isMKC {
+						for i := range tc.cachedClusters {
+							if tc.cachedClusters[i].Name == key.Name {
+								tc.cachedClusters[i].DeepCopyInto(mkc)
+								return nil
+							}
+						}
+					}
+					return cl.Get(ctx, key, obj, opts...)
+				},
+			})
 			c := builder.Build()
 
 			adapters, _ := jobs.NewIntegrationManager().GetMultiKueueAdapters(sets.New("batch/job"))
