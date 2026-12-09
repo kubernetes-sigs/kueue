@@ -978,6 +978,12 @@ func TestScheduleForTAS(t *testing.T) {
 			wantEvents: []utiltesting.EventRecord{
 				utiltesting.MakeEventRecord("default", "foo", "Admitted", corev1.EventTypeNormal).Obj(),
 			},
+			wantClusterQueueACWaitTime: map[string]histogramObservations{
+				"tas-main": {Count: 1, Sum: 1},
+			},
+			wantLocalQueueACWaitTime: map[string]histogramObservations{
+				"default/tas-main": {Count: 1, Sum: 1},
+			},
 		},
 		"workload in CQ with ProvisioningRequest; second pass; reports reservation wait time": {
 			nodes:           defaultSingleNode,
@@ -1022,6 +1028,12 @@ func TestScheduleForTAS(t *testing.T) {
 				utiltesting.MakeEventRecord("default", "foo", "Admitted", corev1.EventTypeNormal).
 					Message("Admitted by ClusterQueue tas-main, wait time since reservation was 31s").
 					Obj(),
+			},
+			wantClusterQueueACWaitTime: map[string]histogramObservations{
+				"tas-main": {Count: 1, Sum: 31},
+			},
+			wantLocalQueueACWaitTime: map[string]histogramObservations{
+				"default/tas-main": {Count: 1, Sum: 31},
 			},
 		},
 		"workload in CQ with ProvisioningRequest; second pass; multi-resource workload fully consumes quota": {
