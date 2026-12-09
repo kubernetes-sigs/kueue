@@ -18,7 +18,9 @@ package scheduler
 
 import (
 	"fmt"
+	"maps"
 	"math/rand/v2"
+	"slices"
 	"strconv"
 	"testing"
 
@@ -40,7 +42,8 @@ import (
 
 // TestResidualTASPodsMatchFullScan applies random Pod and reservation events,
 // and checks after each one that the residual Pods and their usage per node
-// match a full scan of the tracked Pods.
+// match a full scan of the tracked Pods. Some steps take a snapshot, which
+// applies the pending removals of reservations.
 func TestResidualTASPodsMatchFullScan(t *testing.T) {
 	features.SetFeatureGateDuringTest(t, features.TASResidualPodAccounting, true)
 	jobGVK := batchv1.SchemeGroupVersion.WithKind("Job")
@@ -56,12 +59,13 @@ func TestResidualTASPodsMatchFullScan(t *testing.T) {
 			rng := rand.New(rand.NewPCG(seed, 0))
 			log := logr.Discard()
 			cache := &nonTasUsageCache{}
+			reserved := make(map[string]*workload.Info)
 			for step := range 500 {
 				podName := fmt.Sprintf("pod-%d", rng.IntN(8))
 				podUID := fmt.Sprintf("%s-uid-%d", podName, rng.IntN(2))
 				wlName := workloadNames[1+rng.IntN(len(workloadNames)-1)]
 				var event string
-				switch rng.IntN(4) {
+				switch rng.IntN(5) {
 				case 0:
 					event = "update Pod " + podName
 					pod := testingpod.MakePod(podName, "ns").
@@ -91,7 +95,7 @@ func TestResidualTASPodsMatchFullScan(t *testing.T) {
 					case 1:
 						wl.OwnerReference(podGVK, podName, podUID)
 					}
-					cache.addTASReservation(&workload.Info{
+					wi := &workload.Info{
 						Obj: wl.Obj(),
 						TotalRequests: []workload.PodSetResources{{
 							Name: podSets[rng.IntN(len(podSets))],
@@ -103,16 +107,36 @@ func TestResidualTASPodsMatchFullScan(t *testing.T) {
 								}},
 							},
 						}},
-					})
+					}
+					reserved[wlName] = wi
+					cache.addTASReservation(wi)
 				case 3:
 					event = "release " + wlName
 					cache.removeTASReservation(workload.NewReference("ns", wlName))
+				case 4:
+					// An update of the Workload removes and adds its reservation.
+					event = "update " + wlName
+					cache.removeTASReservation(workload.NewReference("ns", wlName))
+					if wi, found := reserved[wlName]; found {
+						cache.addTASReservation(wi)
+					}
 				}
 
+				var gotPods []tasPodUsageValue
+				var gotUsage map[string]resources.Requests
+				if rng.IntN(3) == 0 {
+					event += ", snapshot"
+					gotUsage, gotPods = cache.unreservedTASUsageAndPods()
+				} else {
+					gotPods = slices.Collect(maps.Values(cache.residualTASPods))
+					gotUsage = cache.residualTASNodeUsage
+				}
+				// A snapshot applies the pending removals. Until then, the
+				// reservations still cover their Pods.
 				var wantPods []tasPodUsageValue
 				wantUsage := make(map[string]resources.Requests)
 				for _, pod := range cache.tasPodUsage {
-					if cache.reservations.covers(pod) {
+					if cache.reservations.covers(pod) || cache.pendingRemovals.covers(pod) {
 						continue
 					}
 					wantPods = append(wantPods, *pod)
@@ -122,7 +146,6 @@ func TestResidualTASPodsMatchFullScan(t *testing.T) {
 					wantUsage[pod.node].Add(pod.usage)
 					wantUsage[pod.node].Add(resources.OnePodRequest)
 				}
-				gotUsage, gotPods := cache.unreservedTASUsageAndPods()
 				if diff := cmp.Diff(wantPods, gotPods, cmpopts.EquateEmpty(),
 					cmp.AllowUnexported(tasPodUsageValue{}), cmp.Comparer(resources.Equal),
 					cmpopts.SortSlices(func(a, b tasPodUsageValue) bool { return a.podKey.String() < b.podKey.String() })); diff != "" {

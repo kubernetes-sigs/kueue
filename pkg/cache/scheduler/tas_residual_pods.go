@@ -17,6 +17,9 @@ limitations under the License.
 package scheduler
 
 import (
+	"maps"
+	"slices"
+
 	corev1 "k8s.io/api/core/v1"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
@@ -24,10 +27,11 @@ import (
 	"sigs.k8s.io/kueue/pkg/workload"
 )
 
-// markResidualTASPod counts the Pod as residual if no reservation covers it.
+// markResidualTASPod counts the Pod as residual if no reservation covers it,
+// including a reservation whose removal is pending.
 // Must be called under the write lock.
 func (n *nonTasUsageCache) markResidualTASPod(pod tasPodUsageValue) {
-	if n.reservations.covers(&pod) {
+	if n.reservations.covers(&pod) || n.pendingRemovals.covers(&pod) {
 		return
 	}
 	if n.residualTASPods == nil {
@@ -82,4 +86,17 @@ func (n *nonTasUsageCache) refreshResidualTASPods(refs []workload.Reference) {
 			n.markResidualTASPod(*pod)
 		}
 	}
+}
+
+// applyPendingTASRemovals checks again the Pods of the reservations whose
+// removal is pending. A snapshot calls it under the Cache read lock, so no
+// Workload update is between the removal and the add of its reservation.
+// Must be called under the write lock.
+func (n *nonTasUsageCache) applyPendingTASRemovals() {
+	if len(n.pendingRemovals) == 0 {
+		return
+	}
+	refs := slices.Collect(maps.Keys(n.pendingRemovals))
+	n.pendingRemovals = nil
+	n.refreshResidualTASPods(refs)
 }
