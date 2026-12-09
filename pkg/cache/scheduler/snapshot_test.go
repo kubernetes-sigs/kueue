@@ -3139,3 +3139,13 @@ func TestSimulatePodRemovalUsesTheSimulatorOfThePlanner(t *testing.T) {
 		})
 	}
 }
+
+func TestSimulatorForNilClusterQueue(t *testing.T) {
+	snap := &Snapshot{
+		ShallowSimulator: &removalRecordingSimulator{},
+		DeepSimulator:    &removalRecordingSimulator{},
+	}
+	if got := snap.SimulatorFor(nil); got != nil {
+		t.Errorf("SimulatorFor(nil) = %v, want nil", got)
+	}
+}
