@@ -19,6 +19,7 @@ package webhooks
 import (
 	"context"
 	"fmt"
+	"maps"
 	"slices"
 	"strconv"
 
@@ -106,10 +107,10 @@ func (w *WorkloadWebhook) ValidateDelete(_ context.Context, _ *kueue.Workload) (
 }
 
 // ValidateWorkload validates obj. On update, oldObj is the workload's previous
-// state; it is nil on create. The previous state is needed so
-// validateReclaimablePods and validateResourceList can let an unchanged legacy
-// value through instead of refusing the update that would let the object
-// converge (kueue#12670, kueue#14373).
+// state; it is nil on create. Several checks compare against it so that an
+// unchanged legacy value does not block the update that would let the object
+// converge, for example a stale reclaimable count (kueue#12670), a negative
+// quantity (kueue#14373) or invalid PodSet template metadata.
 func ValidateWorkload(obj, oldObj *kueue.Workload) field.ErrorList {
 	var allErrs field.ErrorList
 	specPath := field.NewPath("spec")
@@ -165,8 +166,20 @@ func validatePodSet(ps, oldPs *kueue.PodSet, path *field.Path) field.ErrorList {
 
 	// validate metadata labels and annotations
 	if features.Enabled(features.WorkloadValidationForPodSetMetadata) {
-		allErrs = append(allErrs, metav1validation.ValidateLabels(ps.Template.Labels, path.Child("template", "metadata", "labels"))...)
-		allErrs = append(allErrs, apivalidation.ValidateAnnotations(ps.Template.Annotations, path.Child("template", "metadata", "annotations"))...)
+		// A Workload stored before Kueue validated PodSet template metadata, or
+		// while this feature gate was disabled, may already hold invalid labels or
+		// annotations. Refusing them on every update would block the updates that
+		// write a condition, deactivate, or drop the finalizer, so on update each
+		// map is validated only when it differs from the one in the old PodSet with
+		// the same name. The comparison is per map, not per entry, because
+		// ValidateAnnotations also limits the total size of the map: an update that
+		// changes a legacy map must leave the whole map valid.
+		if oldPs == nil || !maps.Equal(ps.Template.Labels, oldPs.Template.Labels) {
+			allErrs = append(allErrs, metav1validation.ValidateLabels(ps.Template.Labels, path.Child("template", "metadata", "labels"))...)
+		}
+		if oldPs == nil || !maps.Equal(ps.Template.Annotations, oldPs.Template.Annotations) {
+			allErrs = append(allErrs, apivalidation.ValidateAnnotations(ps.Template.Annotations, path.Child("template", "metadata", "annotations"))...)
+		}
 	}
 
 	var oldInitContainers, oldContainers []corev1.Container
