@@ -95,7 +95,7 @@ func TestNewPlanner(t *testing.T) {
 			cqPlanner: kueue.KubeSchedulerDeepIntegration,
 			snapshot: &schedcache.Snapshot{
 				NativeNodeEvaluator: nativeEval,
-				ShallowSimulator:    schedulerSim,
+				DeepSimulator:       schedulerSim,
 			},
 			wantType: wasType,
 		},
@@ -104,7 +104,7 @@ func TestNewPlanner(t *testing.T) {
 			wl:        draWL,
 			snapshot: &schedcache.Snapshot{
 				NativeNodeEvaluator: nativeEval,
-				ShallowSimulator:    schedulerSim,
+				DeepSimulator:       schedulerSim,
 				DRAChecker:          draChecker,
 			},
 			wantErrSubstr: "workload using DRA devices cannot be admitted by ClusterQueue with " + kueue.PreferredAssignmentPlannerAnnotation + "=" + string(kueue.KubeSchedulerDeepIntegration),
@@ -114,7 +114,7 @@ func TestNewPlanner(t *testing.T) {
 			wl:        nonDRAWL,
 			snapshot: &schedcache.Snapshot{
 				NativeNodeEvaluator: nativeEval,
-				ShallowSimulator:    schedulerSim,
+				DeepSimulator:       schedulerSim,
 				DRAChecker:          draChecker,
 			},
 			wantType: wasType,

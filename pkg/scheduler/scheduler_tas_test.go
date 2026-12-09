@@ -6605,16 +6605,6 @@ func (s *recordingSimulatorFactory) asked() []workload.Reference {
 	return asked
 }
 
-// releasedAndReverted returns how many releases from the simulators succeeded,
-// and how many of them were reverted.
-func (s *recordingSimulatorFactory) releasedAndReverted() (released, reverted int) {
-	for _, r := range s.recorders {
-		released += r.released
-		reverted += r.reverted
-	}
-	return released, reverted
-}
-
 // releasedTogether returns the most Workloads released out of one simulator at once,
 // at the time when feasibility was computed.
 func (s *recordingSimulatorFactory) releasedTogether() sets.Set[workload.Reference] {
@@ -6953,8 +6943,10 @@ func runTASScheduleTestCases(t *testing.T, cfg tasScheduleTestConfig, cases map[
 						if diff := cmp.Diff(tc.wantSimulatorPreemptions, gotPreemptions, cmpopts.EquateEmpty(), sortRefs); diff != "" {
 							t.Errorf("unexpected preemptions reported to the simulator (-want/+got):\n%s", diff)
 						}
-						if released, reverted := recordingFactory.releasedAndReverted(); reverted != released {
-							t.Errorf("simulator preemptions reverted = %d, want %d: the simulated cluster must be restored", reverted, released)
+						for i, r := range recordingFactory.recorders {
+							if r.reverted != r.released {
+								t.Errorf("simulator %d: preemptions reverted = %d, want %d: the simulated cluster must be restored", i, r.reverted, r.released)
+							}
 						}
 						if tc.wantSimulatorReleasedTogether != nil {
 							gotTogether := sets.List(recordingFactory.releasedTogether())

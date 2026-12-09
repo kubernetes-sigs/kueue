@@ -2691,7 +2691,7 @@ type simulatorTestClusterQueue struct {
 	name    string
 	tas     bool
 	planner kueue.AssignmentPlannerName
-	// inactive makes the ClusterQueue use a missing flavor.
+	// inactive makes the ClusterQueue use a missing flavor besides the TAS one.
 	inactive bool
 }
 
@@ -2701,15 +2701,18 @@ func addSimulatorTestClusterQueues(ctx context.Context, t *testing.T, log logr.L
 	cache.AddOrUpdateResourceFlavor(log, utiltestingapi.MakeResourceFlavor("plain").Obj())
 	cache.AddOrUpdateTopology(log, utiltestingapi.MakeDefaultOneLevelTopology("topology"))
 	for _, cq := range cqs {
-		flavor := "plain"
+		flavors := []string{"plain"}
 		switch {
 		case cq.inactive:
-			flavor = "missing"
+			flavors = []string{"tas", "missing"}
 		case cq.tas:
-			flavor = "tas"
+			flavors = []string{"tas"}
 		}
-		wrapper := utiltestingapi.MakeClusterQueue(cq.name).
-			ResourceGroup(*utiltestingapi.MakeFlavorQuotas(flavor).Resource(corev1.ResourceCPU, "1").Obj())
+		var quotas []kueue.FlavorQuotas
+		for _, flavor := range flavors {
+			quotas = append(quotas, *utiltestingapi.MakeFlavorQuotas(flavor).Resource(corev1.ResourceCPU, "1").Obj())
+		}
+		wrapper := utiltestingapi.MakeClusterQueue(cq.name).ResourceGroup(quotas...)
 		if cq.planner != "" {
 			wrapper.Annotation(kueue.PreferredAssignmentPlannerAnnotation, string(cq.planner))
 		}

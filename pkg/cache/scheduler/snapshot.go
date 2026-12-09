@@ -523,12 +523,12 @@ func (c *Cache) setupTAS(ctx context.Context, snap *Snapshot) error {
 	var err error
 	if needsShallow {
 		if snap.ShallowSimulator, err = newSimulator(); err != nil {
-			return err
+			return fmt.Errorf("setting up the shallow simulator: %w", err)
 		}
 	}
 	if needsDeep {
 		if snap.DeepSimulator, err = newSimulator(); err != nil {
-			return err
+			return fmt.Errorf("setting up the deep simulator: %w", err)
 		}
 	}
 
@@ -687,6 +687,9 @@ func newCohortSnapshot(name kueue.CohortReference) *CohortSnapshot {
 
 // SimulatorFor returns the scheduling simulator used by cq, or nil if there is none.
 func (s *Snapshot) SimulatorFor(cq *ClusterQueueSnapshot) simulator.SchedulerSimulator {
+	if cq == nil {
+		return nil
+	}
 	switch cq.AssignmentPlanner {
 	case kueue.KubeSchedulerShallowIntegration:
 		return s.ShallowSimulator
