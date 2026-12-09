@@ -1148,8 +1148,14 @@ func (r *JobReconciler) handleWorkloadAfterDeactivatedPolicy(ctx context.Context
 			log.V(3).Info("Skipping deletion: the Workload owner has a Workload that is finished, being deleted, or not past the deactivation retention period")
 			return 0, nil
 		}
+		gvk, err := apiutil.GVKForObject(object, r.client.Scheme())
+		if err != nil {
+			return 0, err
+		}
 		log.V(4).Info(
 			"Deleting job: deactivation retention period expired",
+			"object", klog.KObj(object),
+			"objectKind", gvk.Kind,
 			"retention", *r.workloadRetentionPolicy.AfterDeactivatedByKueue,
 		)
 		// The UID precondition keeps the delete from reaching an object that was
@@ -1161,7 +1167,7 @@ func (r *JobReconciler) handleWorkloadAfterDeactivatedPolicy(ctx context.Context
 			return 0, client.IgnoreNotFound(err)
 		}
 		r.record.Eventf(object, nil, corev1.EventTypeNormal, ReasonDeleted, "Deleted",
-			"Deleted job: deactivation retention period expired")
+			"Deleted: deactivation retention period expired")
 		if err := r.finalizeJob(ctx, job); err != nil {
 			return 0, err
 		}
