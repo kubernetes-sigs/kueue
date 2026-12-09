@@ -2257,6 +2257,8 @@ func admittedWLMinCount(specCount, admittedCount, minCount, target int32, now ti
 }
 
 func TestValidateWorkloadUpdatePartialPreemptionRetainedCount(t *testing.T) {
+	admissionPath := field.NewPath("status", "admission")
+	partialPreemptionPath := admissionPath.Child("podSetAssignments").Index(0).Child("partialPreemption")
 	now := time.Now().Truncate(time.Second)
 	cases := map[string]struct {
 		gate       bool
@@ -2265,7 +2267,7 @@ func TestValidateWorkloadUpdatePartialPreemptionRetainedCount(t *testing.T) {
 		oldTarget  int32
 		newCount   int32
 		newTarget  int32
-		wantErr    bool
+		wantErr    field.ErrorList
 	}{
 		"setting target count": {
 			gate:      true,
@@ -2286,21 +2288,30 @@ func TestValidateWorkloadUpdatePartialPreemptionRetainedCount(t *testing.T) {
 			oldTarget: 3,
 			newCount:  5,
 			newTarget: 4,
-			wantErr:   true,
+			wantErr: field.ErrorList{
+				field.Invalid(partialPreemptionPath.Child("retainedCount"), nil, ""),
+				field.Invalid(admissionPath, nil, ""),
+			},
 		},
 		"target cannot be cleared": {
 			gate:      true,
 			oldCount:  5,
 			oldTarget: 3,
 			newCount:  5,
-			wantErr:   true,
+			wantErr: field.ErrorList{
+				field.Forbidden(partialPreemptionPath, ""),
+				field.Invalid(admissionPath, nil, ""),
+			},
 		},
 		"target above new count": {
 			gate:      true,
 			oldCount:  5,
 			newCount:  5,
 			newTarget: 6,
-			wantErr:   true,
+			wantErr: field.ErrorList{
+				field.Invalid(partialPreemptionPath.Child("retainedCount"), nil, ""),
+				field.Invalid(admissionPath, nil, ""),
+			},
 		},
 		"count decrease with pending old target": {
 			gate:      true,
@@ -2313,14 +2324,17 @@ func TestValidateWorkloadUpdatePartialPreemptionRetainedCount(t *testing.T) {
 			gate:     true,
 			oldCount: 5,
 			newCount: 3,
-			wantErr:  true,
+			wantErr:  field.ErrorList{field.Invalid(admissionPath, nil, "")},
 		},
 		"count decrease with old target equal to old count": {
 			gate:      true,
 			oldCount:  5,
 			oldTarget: 5,
 			newCount:  3,
-			wantErr:   true,
+			wantErr: field.ErrorList{
+				field.Forbidden(partialPreemptionPath, ""),
+				field.Invalid(admissionPath, nil, ""),
+			},
 		},
 		"count increase with pending old target": {
 			gate:      true,
@@ -2328,7 +2342,7 @@ func TestValidateWorkloadUpdatePartialPreemptionRetainedCount(t *testing.T) {
 			oldTarget: 3,
 			newCount:  6,
 			newTarget: 3,
-			wantErr:   true,
+			wantErr:   field.ErrorList{field.Invalid(admissionPath, nil, "")},
 		},
 		"non-opted-in workload cannot add a target": {
 			gate:       true,
@@ -2336,7 +2350,7 @@ func TestValidateWorkloadUpdatePartialPreemptionRetainedCount(t *testing.T) {
 			oldCount:   5,
 			newCount:   5,
 			newTarget:  3,
-			wantErr:    true,
+			wantErr:    field.ErrorList{field.Invalid(admissionPath, nil, "")},
 		},
 		"non-opted-in workload cannot use the release exception": {
 			gate:       true,
@@ -2345,7 +2359,7 @@ func TestValidateWorkloadUpdatePartialPreemptionRetainedCount(t *testing.T) {
 			oldTarget:  3,
 			newCount:   3,
 			newTarget:  3,
-			wantErr:    true,
+			wantErr:    field.ErrorList{field.Invalid(admissionPath, nil, "")},
 		},
 		"gate off ignores target update": {
 			gate:      false,
@@ -2363,7 +2377,7 @@ func TestValidateWorkloadUpdatePartialPreemptionRetainedCount(t *testing.T) {
 			gate:     false,
 			oldCount: 5,
 			newCount: 3,
-			wantErr:  true,
+			wantErr:  field.ErrorList{field.Invalid(admissionPath, nil, "")},
 		},
 		"gate off rejects count decrease with stale target": {
 			gate:      false,
@@ -2371,7 +2385,7 @@ func TestValidateWorkloadUpdatePartialPreemptionRetainedCount(t *testing.T) {
 			oldTarget: 3,
 			newCount:  3,
 			newTarget: 3,
-			wantErr:   true,
+			wantErr:   field.ErrorList{field.Invalid(admissionPath, nil, "")},
 		},
 	}
 	for name, tc := range cases {
@@ -2391,14 +2405,15 @@ func TestValidateWorkloadUpdatePartialPreemptionRetainedCount(t *testing.T) {
 			}
 
 			errList := ValidateWorkloadUpdate(after, before)
-			if gotErr := len(errList) > 0; gotErr != tc.wantErr {
-				t.Errorf("ValidateWorkloadUpdate() error = %v (wantErr %v): %v", gotErr, tc.wantErr, errList)
+			if diff := cmp.Diff(tc.wantErr, errList, cmpopts.IgnoreFields(field.Error{}, "BadValue", "Detail")); diff != "" {
+				t.Errorf("unexpected validation errors (-want,+got):\n%s", diff)
 			}
 		})
 	}
 }
 
 func TestValidateWorkloadUpdatePartialPreemptionResourceUsage(t *testing.T) {
+	admissionPath := field.NewPath("status", "admission")
 	now := time.Now().Truncate(time.Second)
 	cases := map[string]struct {
 		oldCount  int32
@@ -2407,7 +2422,7 @@ func TestValidateWorkloadUpdatePartialPreemptionResourceUsage(t *testing.T) {
 		newCount  int32
 		newTarget int32
 		newMilli  int64
-		wantErr   bool
+		wantErr   field.ErrorList
 	}{
 		"proportional decrease to the target": {
 			oldCount:  5,
@@ -2424,7 +2439,7 @@ func TestValidateWorkloadUpdatePartialPreemptionResourceUsage(t *testing.T) {
 			newCount:  5,
 			newTarget: 3,
 			newMilli:  1200,
-			wantErr:   true,
+			wantErr:   field.ErrorList{field.Invalid(admissionPath, nil, "")},
 		},
 		"non-proportional decrease": {
 			oldCount:  5,
@@ -2433,7 +2448,7 @@ func TestValidateWorkloadUpdatePartialPreemptionResourceUsage(t *testing.T) {
 			newCount:  3,
 			newTarget: 3,
 			newMilli:  900,
-			wantErr:   true,
+			wantErr:   field.ErrorList{field.Invalid(admissionPath, nil, "")},
 		},
 		"usage cannot be cleared": {
 			oldCount:  5,
@@ -2442,7 +2457,7 @@ func TestValidateWorkloadUpdatePartialPreemptionResourceUsage(t *testing.T) {
 			newCount:  3,
 			newTarget: 3,
 			newMilli:  0,
-			wantErr:   true,
+			wantErr:   field.ErrorList{field.Invalid(admissionPath, nil, "")},
 		},
 		"count cannot fall below the old target": {
 			oldCount:  5,
@@ -2451,7 +2466,7 @@ func TestValidateWorkloadUpdatePartialPreemptionResourceUsage(t *testing.T) {
 			newCount:  2,
 			newTarget: 2,
 			newMilli:  400,
-			wantErr:   true,
+			wantErr:   field.ErrorList{field.Invalid(admissionPath, nil, "")},
 		},
 	}
 	for name, tc := range cases {
@@ -2465,19 +2480,21 @@ func TestValidateWorkloadUpdatePartialPreemptionResourceUsage(t *testing.T) {
 			after.Status.Admission.PodSetAssignments[0].ResourceUsage[corev1.ResourceCPU] = *resource.NewMilliQuantity(tc.newMilli, resource.DecimalSI)
 
 			errList := ValidateWorkloadUpdate(after, before)
-			if gotErr := len(errList) > 0; gotErr != tc.wantErr {
-				t.Errorf("ValidateWorkloadUpdate() error = %v (wantErr %v): %v", gotErr, tc.wantErr, errList)
+			if diff := cmp.Diff(tc.wantErr, errList, cmpopts.IgnoreFields(field.Error{}, "BadValue", "Detail")); diff != "" {
+				t.Errorf("unexpected validation errors (-want,+got):\n%s", diff)
 			}
 		})
 	}
 }
 
 func TestValidateWorkloadUpdatePartialPreemptionFloor(t *testing.T) {
+	admissionPath := field.NewPath("status", "admission")
+	partialPreemptionPath := admissionPath.Child("podSetAssignments").Index(0).Child("partialPreemption")
 	now := time.Now().Truncate(time.Second)
 	cases := map[string]struct {
 		floor     int32
 		newTarget int32
-		wantErr   bool
+		wantErr   field.ErrorList
 	}{
 		"target at the floor": {
 			floor:     4,
@@ -2486,7 +2503,10 @@ func TestValidateWorkloadUpdatePartialPreemptionFloor(t *testing.T) {
 		"target below the floor": {
 			floor:     4,
 			newTarget: 2,
-			wantErr:   true,
+			wantErr: field.ErrorList{
+				field.Invalid(partialPreemptionPath.Child("retainedCount"), nil, ""),
+				field.Invalid(admissionPath, nil, ""),
+			},
 		},
 		"no floor configured": {
 			newTarget: 2,
@@ -2506,8 +2526,8 @@ func TestValidateWorkloadUpdatePartialPreemptionFloor(t *testing.T) {
 			}
 
 			errList := ValidateWorkloadUpdate(after, before)
-			if gotErr := len(errList) > 0; gotErr != tc.wantErr {
-				t.Errorf("ValidateWorkloadUpdate() error = %v (wantErr %v): %v", gotErr, tc.wantErr, errList)
+			if diff := cmp.Diff(tc.wantErr, errList, cmpopts.IgnoreFields(field.Error{}, "BadValue", "Detail")); diff != "" {
+				t.Errorf("unexpected validation errors (-want,+got):\n%s", diff)
 			}
 		})
 	}
