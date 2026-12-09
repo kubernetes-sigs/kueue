@@ -53,6 +53,10 @@ type nonTasUsageCache struct {
 	// caches. It stays empty while TASResidualPodAccounting is disabled, and
 	// like the tracked Pods, it does not catch up when the gate changes at runtime.
 	reservations tasReservations
+	// pendingRemovals lists the reservations that removeTASReservation
+	// unlisted, until addTASReservation lists them again or a snapshot
+	// applies the removal. Until then, they still cover their Pods.
+	pendingRemovals tasReservations
 	// residualTASPods holds the tracked Pods that no reservation covers, and
 	// residualTASNodeUsage their usage per node. Pod and reservation events
 	// keep them up to date, so a snapshot does not check every Pod.
@@ -329,7 +333,8 @@ func (n *nonTasUsageCache) removeTASPodUsage(key client.ObjectKey, log logr.Logg
 }
 
 // addTASReservation lists the reservation of wi in place of the one that its
-// reference had, and checks again the Pods that either one can cover.
+// reference had, listed or pending removal. It checks again the Pods that
+// either one can cover, unless both cover the same Pods.
 func (n *nonTasUsageCache) addTASReservation(wi *workload.Info) {
 	if wi == nil || wi.Obj == nil {
 		return
@@ -340,25 +345,42 @@ func (n *nonTasUsageCache) addTASReservation(wi *workload.Info) {
 		n.reservations = make(tasReservations)
 	}
 	ref := workload.Key(wi.Obj)
+	old, found := n.reservations.get(ref)
 	oldRefs := n.reservations.listedUnder(ref)
+	if !found {
+		old, found = n.pendingRemovals.get(ref)
+		oldRefs = n.pendingRemovals.listedUnder(ref)
+		n.pendingRemovals.remove(ref)
+	}
 	n.reservations.add(wi)
+	if current, _ := n.reservations.get(ref); found && current.coversSamePods(old) {
+		return
+	}
 	n.refreshResidualTASPods(oldRefs)
 	n.refreshResidualTASPods(n.reservations.listedUnder(ref))
 }
 
 // removeTASReservation unlists the reservation of the Workload, if any, and
-// checks again the Pods that it covered.
+// keeps it pending removal. An update of the Workload removes and adds its
+// reservation, so its Pods are checked again only if the reservation changes,
+// or when a snapshot applies the removal.
 func (n *nonTasUsageCache) removeTASReservation(ref workload.Reference) {
 	n.lock.Lock()
 	defer n.lock.Unlock()
-	refs := n.reservations.listedUnder(ref)
+	reservation, found := n.reservations.get(ref)
+	if !found {
+		return
+	}
 	n.reservations.remove(ref)
-	n.refreshResidualTASPods(refs)
+	if n.pendingRemovals == nil {
+		n.pendingRemovals = make(tasReservations)
+	}
+	n.pendingRemovals.list(reservation)
 }
 
 // unreservedTASUsage returns the residual physical usage that Pod and
-// reservation events keep up to date. It never lists Pods on the scheduling
-// path, and does not check again the Pods that a reservation covers.
+// reservation events keep up to date. On the scheduling path, it checks again
+// only the Pods of the reservations whose removal is pending.
 func (n *nonTasUsageCache) unreservedTASUsage() map[string]resources.Requests {
 	usage, _ := n.unreservedTASUsageAndPods()
 	return usage
@@ -368,8 +390,9 @@ func (n *nonTasUsageCache) unreservedTASUsageAndPods() (map[string]resources.Req
 	if !features.Enabled(features.TASResidualPodAccounting) {
 		return nil, nil
 	}
-	n.lock.RLock()
-	defer n.lock.RUnlock()
+	n.lock.Lock()
+	defer n.lock.Unlock()
+	n.applyPendingTASRemovals()
 	// Copy the usage, since events change the cached values in place.
 	result := make(map[string]resources.Requests, len(n.residualTASNodeUsage))
 	for node, usage := range n.residualTASNodeUsage {
@@ -432,6 +455,14 @@ func newTASReservationOwnerIndex(wl *kueue.Workload) tasReservationOwnerIndex {
 		}
 	}
 	return index
+}
+
+// equal reports whether both indexes cover the same Pods.
+func (index tasReservationOwnerIndex) equal(other tasReservationOwnerIndex) bool {
+	return index.valid == other.valid &&
+		index.hasPodOwner == other.hasPodOwner &&
+		maps.Equal(index.types, other.types) &&
+		maps.Equal(index.identities, other.identities)
 }
 
 // Different owner kinds can be part of one controller chain, so only a
