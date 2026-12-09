@@ -1423,7 +1423,12 @@ function install_lws {
     fi
 
     cluster_kind_load_image "${name}" "${LEADERWORKERSET_IMAGE/#v}"
-    e2e_kubectl_apply_url "${LEADERWORKERSET_MANIFEST}" --kubeconfig="${kubeconfig}"
+    local manifest
+    manifest=$(e2e_download_url "${LEADERWORKERSET_MANIFEST}") || return 1
+    printf '%s\n' "${manifest}" |
+        DEPLOYMENT_NAME="${deployment_name}" "${YQ}" \
+            '(select(.kind == "Deployment" and .metadata.name == strenv(DEPLOYMENT_NAME)) | .spec.replicas) = 1' |
+        kubectl apply --server-side -f - --kubeconfig="${kubeconfig}"
     e2e_wait_for_operator_in_install "${kubeconfig}" "${ns}" "${deployment_name}"
 }
 
