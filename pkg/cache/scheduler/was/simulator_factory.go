@@ -30,6 +30,7 @@ import (
 	"k8s.io/client-go/kubernetes/fake"
 	"k8s.io/client-go/rest"
 	schedulerconfig "k8s.io/kubernetes/pkg/scheduler/apis/config"
+	frameworkruntime "k8s.io/kubernetes/pkg/scheduler/framework/runtime"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	schedLibSimulator "sigs.k8s.io/scheduler-library/pkg/simulator"
@@ -65,7 +66,7 @@ func newWASSimulatorFactory(
 	ctx context.Context,
 	restConfig *rest.Config,
 	cfg *schedulerconfig.KubeSchedulerConfiguration,
-	opts ...schedLibSimulator.SimulatorOption,
+	extraRegistry frameworkruntime.Registry,
 ) (*wasSimulatorFactory, error) {
 	if restConfig == nil {
 		restConfig = &rest.Config{Host: offlineHost}
@@ -80,7 +81,13 @@ func newWASSimulatorFactory(
 	// TODO(#13534): when DRA plugins are enabled, give them the real cluster state,
 	// e.g. through a real-client informer factory or schedLibSimulator.WithSharedDRAManager.
 	informerFactory := informers.NewSharedInformerFactory(fake.NewClientset(), 0)
-	schedSim, err := schedLibSimulator.NewSchedulingSimulator(withWASLogger(ctx), cfg, roClient, informerFactory, opts...)
+	registry, err := topologyNodeRegistry(extraRegistry)
+	if err != nil {
+		return nil, err
+	}
+	schedSim, err := schedLibSimulator.NewSchedulingSimulator(
+		withWASLogger(ctx), cfg, roClient, informerFactory, schedLibSimulator.WithOutOfTreeRegistry(registry),
+	)
 	if err != nil {
 		return nil, err
 	}
@@ -116,6 +123,7 @@ func newWASSchedulerConfig() *schedulerconfig.KubeSchedulerConfiguration {
 		withNodeUnschedulable().
 		withTaintToleration().
 		withNodeAffinity().
+		withTopologyNodes().
 		withNodePorts().
 		withGangScheduling().
 		withNodeResourcesFit(schedulerconfig.LeastAllocated).
@@ -134,7 +142,7 @@ func newWASSchedulerConfig() *schedulerconfig.KubeSchedulerConfiguration {
 // NewWASSimulatorFactory creates the scheduler-library backed simulator factory.
 // A nil restConfig means there is no API server to talk to, e.g. in unit tests.
 func NewWASSimulatorFactory(ctx context.Context, restConfig *rest.Config) (*wasSimulatorFactory, error) {
-	return newWASSimulatorFactory(ctx, restConfig, newWASSchedulerConfig())
+	return newWASSimulatorFactory(ctx, restConfig, newWASSchedulerConfig(), nil)
 }
 
 func (s *wasSimulatorFactory) NewSimulator(ctx context.Context, nodes []*corev1.Node, pods *podtracker.Tracker, options ...simulator.Option) (simulator.SchedulerSimulator, error) {

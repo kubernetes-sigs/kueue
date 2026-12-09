@@ -90,6 +90,32 @@ func TestScheduleForTASSchedulerLibrary(t *testing.T) {
 		*utiltestingapi.MakeLocalQueue("tas-main", "default").ClusterQueue("tas-main").Obj(),
 	}
 	eventIgnoreMessage := cmpopts.IgnoreFields(utiltesting.EventRecord{}, "Message")
+	nodeMissingLevelLabel := *testingnode.MakeNode("x2").
+		Label("tas-node", "true").
+		Label(corev1.LabelHostname, "x2").
+		StatusAllocatable(corev1.ResourceList{
+			corev1.ResourceCPU:  resource.MustParse("8"),
+			corev1.ResourcePods: resource.MustParse("10"),
+		}).
+		Ready().
+		Obj()
+	twoLevelTopology := *utiltestingapi.MakeTopology("tas-two-levels").
+		Levels("cloud.provider.com/topology-block", corev1.LabelHostname).
+		Obj()
+	twoLevelFlavor := *utiltestingapi.MakeResourceFlavor("tas-two-level-flavor").
+		NodeLabel("tas-node", "true").
+		TopologyName("tas-two-levels").
+		Obj()
+	deepIntegrationCQ := *utiltestingapi.MakeClusterQueue("tas-main").
+		Annotation(kueue.PreferredAssignmentPlannerAnnotation, string(kueue.KubeSchedulerDeepIntegration)).
+		ResourceGroup(*utiltestingapi.MakeFlavorQuotas("tas-two-level-flavor").
+			Resource(corev1.ResourceCPU, "50").Obj()).
+		Obj()
+	deepIntegrationGates := map[featuregate.Feature]bool{
+		kubefeatures.GenericWorkload:             true,
+		features.SchedulerLibraryIntegration:     true,
+		features.SchedulerLibraryDeepIntegration: true,
+	}
 
 	cases := map[string]tasScheduleForTASCase{
 		"SchedulerLibraryIntegration enabled: generic TAS workload admitted on healthy node": {
@@ -448,6 +474,84 @@ func TestScheduleForTASSchedulerLibrary(t *testing.T) {
 			featureGates: map[featuregate.Feature]bool{
 				features.SchedulerLibraryIntegration: true,
 			},
+		},
+		"SchedulerLibraryDeepIntegration enabled: node missing a topology level label stays pending": {
+			nodes: []corev1.Node{
+				*testingnode.MakeNode("x1").
+					Label("tas-node", "true").
+					Label("cloud.provider.com/topology-block", "b1").
+					Label(corev1.LabelHostname, "x1").
+					StatusAllocatable(corev1.ResourceList{
+						corev1.ResourceCPU:  resource.MustParse("2"),
+						corev1.ResourcePods: resource.MustParse("10"),
+					}).
+					Ready().
+					Obj(),
+				nodeMissingLevelLabel,
+			},
+			topologies:      []kueue.Topology{twoLevelTopology},
+			resourceFlavors: []kueue.ResourceFlavor{twoLevelFlavor},
+			clusterQueues:   []kueue.ClusterQueue{deepIntegrationCQ},
+			workloads: []kueue.Workload{
+				*utiltestingapi.MakeWorkload("wl-missing-label", "default").
+					Queue("tas-main").
+					PodSets(*utiltestingapi.MakePodSet("main", 1).
+						RequiredTopologyRequest(corev1.LabelHostname).
+						Request(corev1.ResourceCPU, "4").
+						Obj()).
+					Obj(),
+			},
+			wantInadmissibleLeft: map[kueue.ClusterQueueReference][]workload.Reference{
+				"tas-main": {"default/wl-missing-label"},
+			},
+			eventCmpOpts: cmp.Options{eventIgnoreMessage},
+			wantEvents: []utiltesting.EventRecord{
+				utiltesting.MakeEventRecord("default", "wl-missing-label", kueue.WorkloadQuotaReservedReasonSimulationFailed, corev1.EventTypeWarning).Obj(),
+			},
+			featureGates: deepIntegrationGates,
+		},
+		"SchedulerLibraryDeepIntegration enabled: pod is admitted on a topology node when a larger node lacks a level label": {
+			nodes: []corev1.Node{
+				*testingnode.MakeNode("x1").
+					Label("tas-node", "true").
+					Label("cloud.provider.com/topology-block", "b1").
+					Label(corev1.LabelHostname, "x1").
+					StatusAllocatable(corev1.ResourceList{
+						corev1.ResourceCPU:  resource.MustParse("4"),
+						corev1.ResourcePods: resource.MustParse("10"),
+					}).
+					Ready().
+					Obj(),
+				nodeMissingLevelLabel,
+			},
+			topologies:      []kueue.Topology{twoLevelTopology},
+			resourceFlavors: []kueue.ResourceFlavor{twoLevelFlavor},
+			clusterQueues:   []kueue.ClusterQueue{deepIntegrationCQ},
+			workloads: []kueue.Workload{
+				*utiltestingapi.MakeWorkload("wl-topology-node", "default").
+					Queue("tas-main").
+					PodSets(*utiltestingapi.MakePodSet("main", 1).
+						RequiredTopologyRequest(corev1.LabelHostname).
+						Request(corev1.ResourceCPU, "4").
+						Obj()).
+					Obj(),
+			},
+			wantNewAssignments: map[workload.Reference]kueue.Admission{
+				"default/wl-topology-node": *utiltestingapi.MakeAdmission("tas-main").
+					PodSets(utiltestingapi.MakePodSetAssignment("main").
+						Assignment(corev1.ResourceCPU, "tas-two-level-flavor", "4").
+						TopologyAssignment(utiltestingapi.MakeTopologyAssignment([]string{corev1.LabelHostname}).
+							Domain(utiltestingapi.MakeTopologyDomainAssignment([]string{"x1"}, 1).Obj()).
+							Obj()).
+						Obj()).
+					Obj(),
+			},
+			eventCmpOpts: cmp.Options{eventIgnoreMessage},
+			wantEvents: []utiltesting.EventRecord{
+				utiltesting.MakeEventRecord("default", "wl-topology-node", "QuotaReserved", corev1.EventTypeNormal).Obj(),
+				utiltesting.MakeEventRecord("default", "wl-topology-node", "Admitted", corev1.EventTypeNormal).Obj(),
+			},
+			featureGates: deepIntegrationGates,
 		},
 	}
 	runScheduleForTASCases(t, queues, now, cases)

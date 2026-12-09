@@ -198,7 +198,8 @@ func (s *wasSimulator) ScheduleWorkload(ctx context.Context, workloadPods []*cor
 		return simulator.SchedulingResult{Error: err}
 	}
 
-	wasResult := cluster.ScheduleWorkload(withWASLogger(ctx), copyWithPlacementScheduler(workloadPods...), s.buildScheduleWorkloadOptions(scheduleOpts))
+	schedCtx := withTopologyNodes(withWASLogger(ctx), scheduleOpts.TopologyNodes)
+	wasResult := cluster.ScheduleWorkload(schedCtx, copyWithPlacementScheduler(workloadPods...), s.buildScheduleWorkloadOptions(scheduleOpts))
 	return toSchedulingResult(workloadPods, wasResult)
 }
 

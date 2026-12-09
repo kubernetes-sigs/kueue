@@ -25,6 +25,7 @@ import (
 	"k8s.io/component-helpers/scheduling/corev1/nodeaffinity"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
+	kueue "sigs.k8s.io/kueue/apis/kueue/v1beta2"
 	utiltas "sigs.k8s.io/kueue/pkg/util/tas"
 	"sigs.k8s.io/kueue/pkg/workload"
 )
@@ -123,7 +124,17 @@ type ScheduleOptions struct {
 	// already been established as preemption targets/victims.
 	// The list should never contain duplicate keys.
 	CommittedPreemptionVictims []workload.Reference
+	// TopologyNodes limits placement to the nodes in each PodSet's map.
+	// Nil leaves placement unchanged. A PodSet missing from the map is not
+	// limited. An empty map matches no node. The pod's node selector and
+	// required node affinity are still evaluated. The inner maps are shared
+	// with the flavor topology and must not be mutated.
+	TopologyNodes TopologyNodes
 }
+
+// TopologyNodes maps a PodSet to its flavor tree's nodeToDomain.
+// Membership is the map key. The domain ID is not used for filtering.
+type TopologyNodes map[kueue.PodSetReference]map[string]utiltas.TopologyDomainID
 
 type ScheduleOption func(*ScheduleOptions)
 
@@ -160,6 +171,15 @@ func WithPreemptionFilter(filter PreemptionFilter) ScheduleOption {
 func WithSimulateEmpty(simulateEmpty bool) ScheduleOption {
 	return func(o *ScheduleOptions) {
 		o.SimulateEmpty = simulateEmpty
+	}
+}
+
+// WithTopologyNodes limits ScheduleWorkload to the nodes in each PodSet's
+// flavor topology. The pod spec is not changed, so its required affinity
+// still applies.
+func WithTopologyNodes(nodes TopologyNodes) ScheduleOption {
+	return func(o *ScheduleOptions) {
+		o.TopologyNodes = nodes
 	}
 }
 
