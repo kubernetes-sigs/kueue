@@ -43,6 +43,20 @@ import (
 	"sigs.k8s.io/kueue/pkg/workloadslicing"
 )
 
+func jobStatusDeletionRule(status rayv1.JobStatus, policy rayv1.DeletionPolicyType) rayv1.DeletionRule {
+	return rayv1.DeletionRule{
+		Policy:    policy,
+		Condition: rayv1.DeletionCondition{JobStatus: &status},
+	}
+}
+
+func jobDeploymentFailedDeletionRule(policy rayv1.DeletionPolicyType) rayv1.DeletionRule {
+	return rayv1.DeletionRule{
+		Policy:    policy,
+		Condition: rayv1.DeletionCondition{JobDeploymentStatus: new(rayv1.JobDeploymentStatusFailed)},
+	}
+}
+
 func TestDefault(t *testing.T) {
 	testcases := map[string]struct {
 		oldJob         *rayv1.RayJob
@@ -197,7 +211,7 @@ func TestValidateCreate(t *testing.T) {
 				Obj(),
 			manageAll: true,
 			wantErr: field.ErrorList{
-				field.Invalid(field.NewPath("spec", "shutdownAfterJobFinishes"), false, "a kueue managed job should delete the cluster after finishing"),
+				field.Invalid(field.NewPath("spec", "shutdownAfterJobFinishes"), false, clusterNotDeletedMsg),
 			}.ToAggregate(),
 		},
 		"invalid managed - by queue": {
@@ -206,7 +220,128 @@ func TestValidateCreate(t *testing.T) {
 				ShutdownAfterJobFinishes(false).
 				Obj(),
 			wantErr: field.ErrorList{
-				field.Invalid(field.NewPath("spec", "shutdownAfterJobFinishes"), false, "a kueue managed job should delete the cluster after finishing"),
+				field.Invalid(field.NewPath("spec", "shutdownAfterJobFinishes"), false, clusterNotDeletedMsg),
+			}.ToAggregate(),
+		},
+		"valid managed - deletion rules delete the cluster on every terminal state": {
+			job: testingrayutil.MakeJob("job", "ns").Queue("queue").
+				ShutdownAfterJobFinishes(false).
+				DeletionRules(
+					jobStatusDeletionRule(rayv1.JobStatusSucceeded, rayv1.DeleteCluster),
+					jobStatusDeletionRule(rayv1.JobStatusFailed, rayv1.DeleteCluster),
+					jobStatusDeletionRule(rayv1.JobStatusStopped, rayv1.DeleteCluster),
+					jobDeploymentFailedDeletionRule(rayv1.DeleteCluster),
+				).
+				Obj(),
+			wantErr: nil,
+		},
+		"valid managed - deletion rules mix DeleteSelf, DeleteCluster and DeleteWorkers": {
+			job: testingrayutil.MakeJob("job", "ns").Queue("queue").
+				ShutdownAfterJobFinishes(false).
+				DeletionRules(
+					jobStatusDeletionRule(rayv1.JobStatusSucceeded, rayv1.DeleteSelf),
+					jobStatusDeletionRule(rayv1.JobStatusFailed, rayv1.DeleteWorkers),
+					jobStatusDeletionRule(rayv1.JobStatusFailed, rayv1.DeleteCluster),
+					jobStatusDeletionRule(rayv1.JobStatusStopped, rayv1.DeleteSelf),
+					jobDeploymentFailedDeletionRule(rayv1.DeleteSelf),
+				).
+				Obj(),
+			wantErr: nil,
+		},
+		"invalid managed - legacy deletion policies": {
+			job: testingrayutil.MakeJob("job", "ns").Queue("queue").
+				ShutdownAfterJobFinishes(false).
+				LegacyDeletionPolicies(rayv1.DeleteCluster, rayv1.DeleteCluster).
+				Obj(),
+			wantErr: field.ErrorList{
+				field.Invalid(field.NewPath("spec", "shutdownAfterJobFinishes"), false, clusterNotDeletedMsg),
+			}.ToAggregate(),
+		},
+		"invalid managed - deletion rules miss SUCCEEDED": {
+			job: testingrayutil.MakeJob("job", "ns").Queue("queue").
+				ShutdownAfterJobFinishes(false).
+				DeletionRules(
+					jobStatusDeletionRule(rayv1.JobStatusFailed, rayv1.DeleteCluster),
+					jobStatusDeletionRule(rayv1.JobStatusStopped, rayv1.DeleteCluster),
+					jobDeploymentFailedDeletionRule(rayv1.DeleteCluster),
+				).
+				Obj(),
+			wantErr: field.ErrorList{
+				field.Invalid(field.NewPath("spec", "deletionStrategy", "deletionRules"), []rayv1.DeletionRule{
+					jobStatusDeletionRule(rayv1.JobStatusFailed, rayv1.DeleteCluster),
+					jobStatusDeletionRule(rayv1.JobStatusStopped, rayv1.DeleteCluster),
+					jobDeploymentFailedDeletionRule(rayv1.DeleteCluster),
+				}, incompleteDeletionRulesMsg),
+			}.ToAggregate(),
+		},
+		"invalid managed - deletion rules miss FAILED": {
+			job: testingrayutil.MakeJob("job", "ns").Queue("queue").
+				ShutdownAfterJobFinishes(false).
+				DeletionRules(
+					jobStatusDeletionRule(rayv1.JobStatusSucceeded, rayv1.DeleteCluster),
+					jobStatusDeletionRule(rayv1.JobStatusStopped, rayv1.DeleteCluster),
+					jobDeploymentFailedDeletionRule(rayv1.DeleteCluster),
+				).
+				Obj(),
+			wantErr: field.ErrorList{
+				field.Invalid(field.NewPath("spec", "deletionStrategy", "deletionRules"), []rayv1.DeletionRule{
+					jobStatusDeletionRule(rayv1.JobStatusSucceeded, rayv1.DeleteCluster),
+					jobStatusDeletionRule(rayv1.JobStatusStopped, rayv1.DeleteCluster),
+					jobDeploymentFailedDeletionRule(rayv1.DeleteCluster),
+				}, incompleteDeletionRulesMsg),
+			}.ToAggregate(),
+		},
+		"invalid managed - deletion rules miss STOPPED": {
+			job: testingrayutil.MakeJob("job", "ns").Queue("queue").
+				ShutdownAfterJobFinishes(false).
+				DeletionRules(
+					jobStatusDeletionRule(rayv1.JobStatusSucceeded, rayv1.DeleteCluster),
+					jobStatusDeletionRule(rayv1.JobStatusFailed, rayv1.DeleteCluster),
+					jobDeploymentFailedDeletionRule(rayv1.DeleteCluster),
+				).
+				Obj(),
+			wantErr: field.ErrorList{
+				field.Invalid(field.NewPath("spec", "deletionStrategy", "deletionRules"), []rayv1.DeletionRule{
+					jobStatusDeletionRule(rayv1.JobStatusSucceeded, rayv1.DeleteCluster),
+					jobStatusDeletionRule(rayv1.JobStatusFailed, rayv1.DeleteCluster),
+					jobDeploymentFailedDeletionRule(rayv1.DeleteCluster),
+				}, incompleteDeletionRulesMsg),
+			}.ToAggregate(),
+		},
+		"invalid managed - deletion rules miss jobDeploymentStatus Failed": {
+			job: testingrayutil.MakeJob("job", "ns").Queue("queue").
+				ShutdownAfterJobFinishes(false).
+				DeletionRules(
+					jobStatusDeletionRule(rayv1.JobStatusSucceeded, rayv1.DeleteCluster),
+					jobStatusDeletionRule(rayv1.JobStatusFailed, rayv1.DeleteCluster),
+					jobStatusDeletionRule(rayv1.JobStatusStopped, rayv1.DeleteCluster),
+				).
+				Obj(),
+			wantErr: field.ErrorList{
+				field.Invalid(field.NewPath("spec", "deletionStrategy", "deletionRules"), []rayv1.DeletionRule{
+					jobStatusDeletionRule(rayv1.JobStatusSucceeded, rayv1.DeleteCluster),
+					jobStatusDeletionRule(rayv1.JobStatusFailed, rayv1.DeleteCluster),
+					jobStatusDeletionRule(rayv1.JobStatusStopped, rayv1.DeleteCluster),
+				}, incompleteDeletionRulesMsg),
+			}.ToAggregate(),
+		},
+		"invalid managed - deletion rules only delete workers": {
+			job: testingrayutil.MakeJob("job", "ns").Queue("queue").
+				ShutdownAfterJobFinishes(false).
+				DeletionRules(
+					jobStatusDeletionRule(rayv1.JobStatusSucceeded, rayv1.DeleteWorkers),
+					jobStatusDeletionRule(rayv1.JobStatusFailed, rayv1.DeleteWorkers),
+					jobStatusDeletionRule(rayv1.JobStatusStopped, rayv1.DeleteWorkers),
+					jobDeploymentFailedDeletionRule(rayv1.DeleteWorkers),
+				).
+				Obj(),
+			wantErr: field.ErrorList{
+				field.Invalid(field.NewPath("spec", "deletionStrategy", "deletionRules"), []rayv1.DeletionRule{
+					jobStatusDeletionRule(rayv1.JobStatusSucceeded, rayv1.DeleteWorkers),
+					jobStatusDeletionRule(rayv1.JobStatusFailed, rayv1.DeleteWorkers),
+					jobStatusDeletionRule(rayv1.JobStatusStopped, rayv1.DeleteWorkers),
+					jobDeploymentFailedDeletionRule(rayv1.DeleteWorkers),
+				}, incompleteDeletionRulesMsg),
 			}.ToAggregate(),
 		},
 		"invalid managed - has cluster selector and RayClusterSpec": {
@@ -808,7 +943,7 @@ func TestValidateUpdate(t *testing.T) {
 				Obj(),
 			manageAll: true,
 			wantErr: field.ErrorList{
-				field.Invalid(field.NewPath("spec", "shutdownAfterJobFinishes"), false, "a kueue managed job should delete the cluster after finishing"),
+				field.Invalid(field.NewPath("spec", "shutdownAfterJobFinishes"), false, clusterNotDeletedMsg),
 			}.ToAggregate(),
 		},
 		"invalid new managed - by queue": {
@@ -821,7 +956,45 @@ func TestValidateUpdate(t *testing.T) {
 				ShutdownAfterJobFinishes(false).
 				Obj(),
 			wantErr: field.ErrorList{
-				field.Invalid(field.NewPath("spec", "shutdownAfterJobFinishes"), false, "a kueue managed job should delete the cluster after finishing"),
+				field.Invalid(field.NewPath("spec", "shutdownAfterJobFinishes"), false, clusterNotDeletedMsg),
+			}.ToAggregate(),
+		},
+		"valid new managed - switch from shutdownAfterJobFinishes to deletion rules": {
+			oldJob: testingrayutil.MakeJob("job", "ns").
+				Queue("queue").
+				ShutdownAfterJobFinishes(true).
+				Obj(),
+			newJob: testingrayutil.MakeJob("job", "ns").
+				Queue("queue").
+				ShutdownAfterJobFinishes(false).
+				DeletionRules(
+					jobStatusDeletionRule(rayv1.JobStatusSucceeded, rayv1.DeleteCluster),
+					jobStatusDeletionRule(rayv1.JobStatusFailed, rayv1.DeleteCluster),
+					jobStatusDeletionRule(rayv1.JobStatusStopped, rayv1.DeleteCluster),
+					jobDeploymentFailedDeletionRule(rayv1.DeleteCluster),
+				).
+				Obj(),
+			wantErr: nil,
+		},
+		"invalid new managed - deletion rules miss STOPPED": {
+			oldJob: testingrayutil.MakeJob("job", "ns").
+				Queue("queue").
+				Obj(),
+			newJob: testingrayutil.MakeJob("job", "ns").
+				Queue("queue").
+				ShutdownAfterJobFinishes(false).
+				DeletionRules(
+					jobStatusDeletionRule(rayv1.JobStatusSucceeded, rayv1.DeleteCluster),
+					jobStatusDeletionRule(rayv1.JobStatusFailed, rayv1.DeleteSelf),
+					jobDeploymentFailedDeletionRule(rayv1.DeleteCluster),
+				).
+				Obj(),
+			wantErr: field.ErrorList{
+				field.Invalid(field.NewPath("spec", "deletionStrategy", "deletionRules"), []rayv1.DeletionRule{
+					jobStatusDeletionRule(rayv1.JobStatusSucceeded, rayv1.DeleteCluster),
+					jobStatusDeletionRule(rayv1.JobStatusFailed, rayv1.DeleteSelf),
+					jobDeploymentFailedDeletionRule(rayv1.DeleteCluster),
+				}, incompleteDeletionRulesMsg),
 			}.ToAggregate(),
 		},
 		"queue name unchanged while unsuspended": {

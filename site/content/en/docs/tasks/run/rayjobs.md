@@ -70,7 +70,12 @@ Kueue controls the `spec.suspend` field of the RayJob. When a RayJob is admitted
 ### d. Limitations
 
 - A Kueue managed RayJob cannot use an existing RayCluster.
-- The RayCluster should be deleted at the end of the job execution, `spec.ShutdownAfterJobFinishes` should be `true`.
+- The RayCluster should be deleted at the end of the job execution. Either `spec.shutdownAfterJobFinishes` should be `true`,
+  or `spec.deletionStrategy.deletionRules` should delete the cluster (policy `DeleteCluster` or `DeleteSelf`) for each of the
+  terminal states: job statuses `SUCCEEDED`, `FAILED` and `STOPPED`, and job deployment status `Failed`.
+  Rules with the `DeleteWorkers` policy are not enough, because the head Pod keeps running.
+  KubeRay v1.8.0 and earlier do not support deletion rules for a Kueue managed RayJob: they reject the `STOPPED` job status
+  in deletion rules, and they do not allow suspending a RayJob whose `spec.shutdownAfterJobFinishes` is `false`.
 - Because a Kueue workload can have a maximum of 18 PodSets, the maximum number of `spec.rayClusterSpec.workerGroupSpecs` is 17.
 
 ## Example RayJob
