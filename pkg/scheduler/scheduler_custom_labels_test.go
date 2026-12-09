@@ -194,7 +194,7 @@ func TestAdmissionReportAfterWorkloadEvent(t *testing.T) {
 				}
 			}
 			if v, err := testutil.GetCounterMetricValue(metrics.LocalQueueAdmittedWorkloadsTotal.WithLabelValues(lq.Name, lq.Namespace, "", role, "training")); err != nil || v != 1 {
-				t.Errorf("local_queue_admitted_workloads_total{custom_wl_kind=\"training\"} = %v (err %v), want 1", v, err)
+				t.Errorf(`local_queue_admitted_workloads_total{custom_wl_kind="training"} = %v (err %v), want 1`, v, err)
 			}
 		})
 	}

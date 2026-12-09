@@ -1302,7 +1302,7 @@ func validateKubeConfigPath(ctx context.Context, rawPath, allowedPrefix string) 
 
 	// Reject paths where any component is exactly ".." after cleaning.
 	if slices.Contains(strings.Split(cleaned, string(filepath.Separator)), "..") {
-		return "", fmt.Errorf("%w: path contains \"..\"", errPathNotAllowed)
+		return "", fmt.Errorf(`%w: path contains ".."`, errPathNotAllowed)
 	}
 
 	// Require an absolute path.

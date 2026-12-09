@@ -862,7 +862,7 @@ func TestReconcileDRA(t *testing.T) {
 						Type:    kueue.WorkloadQuotaReserved,
 						Status:  metav1.ConditionFalse,
 						Reason:  kueue.WorkloadQuotaReservedReasonDRAResourcesUnresolved,
-						Message: "spec.podSets[0].template.spec.resourceClaims[0].resourceClaimTemplateName: Not found: \"DeviceClass unmapped.example.com is not mapped in DRA configuration for podset main\"",
+						Message: `spec.podSets[0].template.spec.resourceClaims[0].resourceClaimTemplateName: Not found: "DeviceClass unmapped.example.com is not mapped in DRA configuration for podset main"`,
 					}).
 					Condition(metav1.Condition{
 						Type:    kueue.WorkloadAdmitted,
@@ -874,7 +874,7 @@ func TestReconcileDRA(t *testing.T) {
 						Type:    kueue.WorkloadRequeued,
 						Status:  metav1.ConditionFalse,
 						Reason:  kueue.WorkloadDRAResourcesUnresolved,
-						Message: "spec.podSets[0].template.spec.resourceClaims[0].resourceClaimTemplateName: Not found: \"DeviceClass unmapped.example.com is not mapped in DRA configuration for podset main\"",
+						Message: `spec.podSets[0].template.spec.resourceClaims[0].resourceClaimTemplateName: Not found: "DeviceClass unmapped.example.com is not mapped in DRA configuration for podset main"`,
 					}).
 					Obj()
 				wl.Spec.PodSets[0].Template.Spec.ResourceClaims = []corev1.PodResourceClaim{{
@@ -914,7 +914,7 @@ func TestReconcileDRA(t *testing.T) {
 					Type:    kueue.WorkloadQuotaReserved,
 					Status:  metav1.ConditionFalse,
 					Reason:  kueue.WorkloadQuotaReservedReasonDRAResourcesUnresolved,
-					Message: "spec.podSets[0].template.spec.containers[0].resources.requests.example.com/gpu: Invalid value: \"1500m\": extended resource quantity must be an integer",
+					Message: `spec.podSets[0].template.spec.containers[0].resources.requests.example.com/gpu: Invalid value: "1500m": extended resource quantity must be an integer`,
 				}).
 				Condition(metav1.Condition{
 					Type:    kueue.WorkloadAdmitted,
@@ -926,7 +926,7 @@ func TestReconcileDRA(t *testing.T) {
 					Type:    kueue.WorkloadRequeued,
 					Status:  metav1.ConditionFalse,
 					Reason:  kueue.WorkloadDRAResourcesUnresolved,
-					Message: "spec.podSets[0].template.spec.containers[0].resources.requests.example.com/gpu: Invalid value: \"1500m\": extended resource quantity must be an integer",
+					Message: `spec.podSets[0].template.spec.containers[0].resources.requests.example.com/gpu: Invalid value: "1500m": extended resource quantity must be an integer`,
 				}).
 				Obj(),
 			wantEvents: nil,
@@ -991,7 +991,7 @@ func TestReconcileDRA(t *testing.T) {
 				testingdra.MakeDeviceClass("gpu.example.com").Obj(),
 				utiltesting.MakeResourceClaimTemplate("gpu-template", "ns").
 					DeviceRequest("gpu-request", "gpu.example.com", 1).
-					WithCELSelectors("device.driver == \"test-driver\"").
+					WithCELSelectors(`device.driver == "test-driver"`).
 					Obj(),
 			},
 			cq: utiltestingapi.MakeClusterQueue("cq").
@@ -1020,7 +1020,7 @@ func TestReconcileDRA(t *testing.T) {
 				testingdra.MakeDeviceClass("gpu.example.com").Obj(),
 				utiltesting.MakeResourceClaimTemplate("gpu-template", "ns").
 					DeviceRequest("gpu-request", "gpu.example.com", 1).
-					WithCELSelectors("device.driver == \"test-driver\"").
+					WithCELSelectors(`device.driver == "test-driver"`).
 					Obj(),
 			},
 			cq: utiltestingapi.MakeClusterQueue("cq").
@@ -1117,7 +1117,7 @@ func TestReconcileDRA(t *testing.T) {
 					Type:    kueue.WorkloadQuotaReserved,
 					Status:  metav1.ConditionFalse,
 					Reason:  kueue.WorkloadQuotaReservedReasonMisconfigured,
-					Message: "spec.podSets[0].template.spec.resourceClaims[0].resourceClaimTemplateName: Not found: \"DeviceClass unmapped.example.com is not mapped in DRA configuration for podset main\"",
+					Message: `spec.podSets[0].template.spec.resourceClaims[0].resourceClaimTemplateName: Not found: "DeviceClass unmapped.example.com is not mapped in DRA configuration for podset main"`,
 				}).
 				Condition(metav1.Condition{
 					Type:    kueue.WorkloadAdmitted,
@@ -1154,7 +1154,7 @@ func TestReconcileDRA(t *testing.T) {
 						Type:    kueue.WorkloadQuotaReserved,
 						Status:  metav1.ConditionFalse,
 						Reason:  kueue.WorkloadDRAResourcesUnresolved,
-						Message: "spec.podSets[0].template.spec.resourceClaims[0].resourceClaimTemplateName: Not found: \"DeviceClass unmapped.example.com is not mapped in DRA configuration for podset main\"",
+						Message: `spec.podSets[0].template.spec.resourceClaims[0].resourceClaimTemplateName: Not found: "DeviceClass unmapped.example.com is not mapped in DRA configuration for podset main"`,
 					}).
 					Condition(metav1.Condition{
 						Type:    kueue.WorkloadAdmitted,
@@ -1166,7 +1166,7 @@ func TestReconcileDRA(t *testing.T) {
 						Type:    kueue.WorkloadRequeued,
 						Status:  metav1.ConditionFalse,
 						Reason:  kueue.WorkloadDRAResourcesUnresolved,
-						Message: "spec.podSets[0].template.spec.resourceClaims[0].resourceClaimTemplateName: Not found: \"DeviceClass unmapped.example.com is not mapped in DRA configuration for podset main\"",
+						Message: `spec.podSets[0].template.spec.resourceClaims[0].resourceClaimTemplateName: Not found: "DeviceClass unmapped.example.com is not mapped in DRA configuration for podset main"`,
 					}).
 					Obj()
 				wl.Spec.PodSets[0].Template.Spec.ResourceClaims = []corev1.PodResourceClaim{{

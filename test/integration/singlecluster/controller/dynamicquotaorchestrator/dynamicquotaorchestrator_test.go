@@ -269,7 +269,7 @@ var _ = ginkgo.Describe("DynamicQuotaOrchestrator controller", ginkgo.Label("con
 					kueuealpha.DynamicQuotaOrchestratorReasonProviderNotReady,
 				))
 				cond := apimeta.FindStatusCondition(latestDQO.Status.Conditions, kueuealpha.DynamicQuotaOrchestratorEffectiveCapacityComputed)
-				g.Expect(cond.Message).Should(gomega.ContainSubstring("\"transition-cp\" is not synchronized"))
+				g.Expect(cond.Message).Should(gomega.ContainSubstring(`"transition-cp" is not synchronized`))
 				g.Expect(latestDQO.Status.EffectiveCapacity).Should(gomega.BeNil())
 			}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
 		})
@@ -495,7 +495,7 @@ var _ = ginkgo.Describe("DynamicQuotaOrchestrator controller", ginkgo.Label("con
 					kueuealpha.DynamicQuotaOrchestratorReasonMisconfigured,
 				))
 				cond := apimeta.FindStatusCondition(latestDQO.Status.Conditions, kueuealpha.DynamicQuotaOrchestratorEffectiveCapacityComputed)
-				g.Expect(cond.Message).Should(gomega.ContainSubstring("CapacityProvider \"late-cp\" not found"))
+				g.Expect(cond.Message).Should(gomega.ContainSubstring(`CapacityProvider "late-cp" not found`))
 				g.Expect(latestDQO.Status.EffectiveCapacity).Should(gomega.BeNil())
 			}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
 		})

@@ -1014,7 +1014,7 @@ var _ = ginkgo.Describe("DRA Integration", func() {
 			ginkgo.By("Creating a ResourceClaimTemplate with CEL selectors")
 			rct := utiltesting.MakeResourceClaimTemplate("cel-selector-template", ns.Name).
 				DeviceRequest("device-request", "foo.example.com", 2).
-				WithCELSelectors("device.driver == \"test-driver\"").
+				WithCELSelectors(`device.driver == "test-driver"`).
 				Obj()
 			behavioral.MustCreate(ctx, k8sClient, rct)
 
@@ -1097,7 +1097,7 @@ var _ = ginkgo.Describe("DRA Integration", func() {
 			ginkgo.By("Creating a ResourceClaimTemplate with CEL selector that matches no devices")
 			rct := utiltesting.MakeResourceClaimTemplate("cel-reject-template", ns.Name).
 				DeviceRequest("device-request", "foo.example.com", 2).
-				WithCELSelectors("device.driver == \"nonexistent-driver\"").
+				WithCELSelectors(`device.driver == "nonexistent-driver"`).
 				Obj()
 			behavioral.MustCreate(ctx, k8sClient, rct)
 
