@@ -344,13 +344,32 @@ func (t *parentCounts) variants(active bool) *metrics.LabelValsTracker {
 // track counts the pending Variant wInfo, which is active or inflight when active is true, and recounts its Parent.
 // It ignores wInfo when it is not a ConcurrentAdmission Variant or Workload custom labels are not configured.
 func (t *parentCounts) track(active bool, wInfo *workload.Info) {
+	if key := t.countVariant(active, wInfo); key != "" {
+		t.refresh(key)
+	}
+}
+
+// countVariant counts the pending Variant wInfo like track, but leaves its Parent to be recounted by the caller.
+// It returns the key of the Parent, or an empty key when it ignored wInfo.
+func (t *parentCounts) countVariant(active bool, wInfo *workload.Info) workload.Reference {
 	key := variantParentKey(wInfo)
 	if key == "" || !t.customLabels.KindConfigured(config.SourceKindWorkload) {
-		return
+		return ""
 	}
 	t.labels(active).add(t.customLabels, key, wInfo)
 	metrics.TrackWorkload(t.customLabels, t.variants(active), wInfo.Obj)
-	t.refresh(key)
+	return key
+}
+
+// refreshAll recounts every Parent with pending Variants, after they were counted by countVariant.
+// A Parent with both active and inadmissible Variants is recounted twice, with the same result.
+func (t *parentCounts) refreshAll() {
+	for key := range t.activeLabels {
+		t.refresh(key)
+	}
+	for key := range t.inadmissibleLabels {
+		t.refresh(key)
+	}
 }
 
 // untrack reverts track.
