@@ -813,16 +813,17 @@ func (m *Manager) UpdateConcurrentAdmissionParentLabels(wl *kueue.Workload) {
 	}
 }
 
-// reportParentQueues recounts the Parent key in every ClusterQueue after its label values changed.
-// It then reports the pending workloads of every queue that counts a pending Variant of the Parent key.
+// reportParentQueues recounts the Parent key after its label values changed, and reports the pending workloads, in every queue that counts a pending Variant of it.
 // The ClusterQueues are selected by their own Variant counts, because a checked out Variant leaves its LocalQueue while it still counts as pending.
+// A ClusterQueue without a pending Variant of the Parent has none in its LocalQueues either, so it has nothing to recount.
 // Must be called with the lock held.
 func (m *Manager) reportParentQueues(key workload.Reference) {
 	for cqRef, cq := range m.hm.ClusterQueues() {
-		cq.refreshParent(key)
-		if cq.hasPendingVariantsOf(key) {
-			reportPendingWorkloads(m, cqRef)
+		if !cq.hasPendingVariantsOf(key) {
+			continue
 		}
+		cq.refreshParent(key)
+		reportPendingWorkloads(m, cqRef)
 	}
 	// A LocalQueue whose ClusterQueue does not exist yet reports from its own items.
 	for _, q := range m.localQueues {
