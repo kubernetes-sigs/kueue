@@ -1630,11 +1630,12 @@ func TestScheduleForTASFairSharingSchedulerLibrary(t *testing.T) {
 	}
 
 	cases := map[string]tasScheduleTestCase{
-		"victim left after reprieval is not preempted when fair sharing does not justify it": {
+		"victim left after reprieval is not preempted when the fallback is disabled": {
 			featureGates: map[featuregate.Feature]bool{
-				kubefeatures.GenericWorkload:             true,
-				features.SchedulerLibraryIntegration:     true,
-				features.SchedulerLibraryDeepIntegration: true,
+				kubefeatures.GenericWorkload:                          true,
+				features.SchedulerLibraryIntegration:                  true,
+				features.SchedulerLibraryDeepIntegration:              true,
+				features.FairSharingPreemptWithinClusterQueueFallback: false,
 			},
 			enableFairSharing: true,
 			nodes:             singleNode,
@@ -1654,6 +1655,70 @@ func TestScheduleForTASFairSharingSchedulerLibrary(t *testing.T) {
 			eventCmpOpts: cmp.Options{eventIgnoreMessage},
 			wantEvents: []utiltesting.EventRecord{
 				utiltesting.MakeEventRecord("default", "preemptor", kueue.WorkloadQuotaReservedReasonWaitingForQuota, corev1.EventTypeWarning).Obj(),
+			},
+		},
+		"victim left after reprieval is preempted by the within-nominal fallback": {
+			featureGates: map[featuregate.Feature]bool{
+				kubefeatures.GenericWorkload:             true,
+				features.SchedulerLibraryIntegration:     true,
+				features.SchedulerLibraryDeepIntegration: true,
+			},
+			enableFairSharing: true,
+			nodes:             singleNode,
+			topologies:        []kueue.Topology{topology},
+			resourceFlavors:   []kueue.ResourceFlavor{resourceFlavor},
+			clusterQueues:     clusterQueues,
+			workloads:         []kueue.Workload{*preemptor.Obj(), *reprievedCandidate.Obj(), *victim.Obj()},
+			wantWorkloads: []kueue.Workload{
+				preemptorNotReserved(kueue.WorkloadQuotaReservedReasonWaitingForPreemptedWorkloads,
+					"couldn't assign flavors to pod set main: insufficient unused quota for cpu in flavor tas-default, 3 more needed. Pending the preemption of 2 workload(s)"),
+				*reprievedCandidate.Clone().
+					Condition(metav1.Condition{
+						Type:               kueue.WorkloadEvicted,
+						Status:             metav1.ConditionTrue,
+						Reason:             kueue.WorkloadEvictedByPreemption,
+						Message:            "Preempted to accommodate a workload (UID: preemptor-uid, JobUID: preemptor-job-uid) due to prioritization in the ClusterQueue; preemptor path: /tas-cohort/tas-cq-a; preemptee path: /tas-cohort/tas-cq-a",
+						LastTransitionTime: metav1.NewTime(now),
+					}).
+					Condition(metav1.Condition{
+						Type:               kueue.WorkloadPreempted,
+						Status:             metav1.ConditionTrue,
+						Reason:             kueue.InClusterQueueReason,
+						Message:            "Preempted to accommodate a workload (UID: preemptor-uid, JobUID: preemptor-job-uid) due to prioritization in the ClusterQueue; preemptor path: /tas-cohort/tas-cq-a; preemptee path: /tas-cohort/tas-cq-a",
+						LastTransitionTime: metav1.NewTime(now),
+					}).
+					SchedulingStatsEviction(kueue.WorkloadSchedulingStatsEviction{Reason: kueue.WorkloadEvictedByPreemption, Count: 1}).
+					Obj(),
+				*victim.Clone().
+					Condition(metav1.Condition{
+						Type:               kueue.WorkloadEvicted,
+						Status:             metav1.ConditionTrue,
+						Reason:             kueue.WorkloadEvictedByPreemption,
+						Message:            "Preempted to accommodate a workload (UID: preemptor-uid, JobUID: preemptor-job-uid) due to reclamation within the cohort; preemptor path: /tas-cohort/tas-cq-a; preemptee path: /tas-cohort/tas-cq-b",
+						LastTransitionTime: metav1.NewTime(now),
+					}).
+					Condition(metav1.Condition{
+						Type:               kueue.WorkloadPreempted,
+						Status:             metav1.ConditionTrue,
+						Reason:             kueue.InCohortReclamationReason,
+						Message:            "Preempted to accommodate a workload (UID: preemptor-uid, JobUID: preemptor-job-uid) due to reclamation within the cohort; preemptor path: /tas-cohort/tas-cq-a; preemptee path: /tas-cohort/tas-cq-b",
+						LastTransitionTime: metav1.NewTime(now),
+					}).
+					SchedulingStatsEviction(kueue.WorkloadSchedulingStatsEviction{Reason: kueue.WorkloadEvictedByPreemption, Count: 1}).
+					Obj(),
+			},
+			wantLeft: map[kueue.ClusterQueueReference][]workload.Reference{
+				"tas-cq-a": {"default/preemptor"},
+			},
+			eventCmpOpts: cmp.Options{eventIgnoreMessage},
+			wantEvents: []utiltesting.EventRecord{
+				utiltesting.MakeEventRecord("default", "preemptor", "PreemptedWorkload", corev1.EventTypeNormal).Obj(),
+				utiltesting.MakeEventRecord("default", "preemptor", "PreemptedWorkload", corev1.EventTypeNormal).Obj(),
+				utiltesting.MakeEventRecord("default", "preemptor", kueue.WorkloadQuotaReservedReasonWaitingForPreemptedWorkloads, corev1.EventTypeWarning).Obj(),
+				utiltesting.MakeEventRecord("default", "reprieved-candidate", "EvictedDueToPreempted", corev1.EventTypeNormal).Obj(),
+				utiltesting.MakeEventRecord("default", "reprieved-candidate", "Preempted", corev1.EventTypeNormal).Obj(),
+				utiltesting.MakeEventRecord("default", "victim", "EvictedDueToPreempted", corev1.EventTypeNormal).Obj(),
+				utiltesting.MakeEventRecord("default", "victim", "Preempted", corev1.EventTypeNormal).Obj(),
 			},
 		},
 		// Without the final verification, victim is preempted even though fair

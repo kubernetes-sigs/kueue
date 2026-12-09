@@ -81,7 +81,9 @@ type strategiesConsumption struct {
 	stopAfterStrategies int
 	// stopAfterFirstStrategyTargets, when positive, abandons the first
 	// strategy after that many targets. Later strategies are consumed fully.
-	stopAfterFirstStrategyTargets int
+	stopAfterFirstStrategyTargets   int
+	stopAfterTargetsInEveryStrategy int
+	verifyFirstStrategyTargets      bool
 }
 
 // consumeStrategies drains the strategy iterator and returns a comparable
@@ -97,12 +99,18 @@ func consumeStrategies(strategies iter.Seq[PreemptionStrategy], consumption stra
 	gotStrategies := []wantStrategy{}
 	for strategy := range strategies {
 		targets := make([]*Target, 0)
+		stopAfter := consumption.stopAfterTargetsInEveryStrategy
+		if len(gotStrategies) == 0 {
+			stopAfter = max(stopAfter, consumption.stopAfterFirstStrategyTargets)
+		}
 		for candidate := range strategy.candidates {
 			targets = append(targets, candidate)
-			if len(gotStrategies) == 0 && consumption.stopAfterFirstStrategyTargets > 0 &&
-				len(targets) >= consumption.stopAfterFirstStrategyTargets {
+			if stopAfter > 0 && len(targets) >= stopAfter {
 				break
 			}
+		}
+		if len(gotStrategies) == 0 && consumption.verifyFirstStrategyTargets && strategy.verify != nil {
+			strategy.verify(targets)
 		}
 		restoreSnapshot(strategy.pCtx.snapshot, targets)
 		wantTargets := make([]wantTarget, len(targets))
@@ -677,10 +685,11 @@ func TestFairSharingPreemptionStrategy(t *testing.T) {
 		strategies    []config.PreemptionStrategy
 		featureGates  map[featuregate.Feature]bool
 		assignment    flavorassigner.ResourceAssignment
-		// stopAfterTargets, when positive, abandons the iteration after that
-		// many targets. Fair sharing yields a single strategy, so this is
-		// the only way a consumer can leave it early.
-		stopAfterTargets int
+		// stopAfterTargets, when positive, abandons the first strategy after
+		// that many targets.
+		stopAfterTargets                int
+		stopAfterTargetsInEveryStrategy int
+		verifyFirstStrategyTargets      bool
 
 		wantStrategies []wantStrategy
 	}{
@@ -1032,6 +1041,139 @@ func TestFairSharingPreemptionStrategy(t *testing.T) {
 				}},
 			},
 		},
+		"a consumer can leave the within-nominal fallback after its own candidates": {
+			featureGates: map[featuregate.Feature]bool{features.FairSharingPreemptWithinClusterQueueFallback: true},
+			clusterQueues: []*kueue.ClusterQueue{
+				makeCQ("a", "10").Obj(),
+				makeCQ("b", "0").Obj(),
+			},
+			cohorts: []*kueue.Cohort{
+				utiltestingapi.MakeCohort("all").
+					ResourceGroup(*utiltestingapi.MakeFlavorQuotas("default").
+						Resource(corev1.ResourceCPU, "10").
+						Obj()).
+					Obj(),
+			},
+			admitted: []kueue.Workload{
+				admittedWl("a1", "a", "4", 1),
+				admittedWl("a2", "a", "2", 2),
+				admittedWl("b1", "b", "1", 0),
+				admittedWl("b2", "b", "9", 1),
+			},
+			incoming:                        incomingWl("10", 10),
+			targetCQ:                        "a",
+			strategies:                      fsRejectedPlanStrategies,
+			verifyFirstStrategyTargets:      true,
+			stopAfterTargetsInEveryStrategy: 2,
+			wantStrategies: []wantStrategy{
+				{Borrowing: true, Targets: []wantTarget{
+					{Workload: "/b1", Reason: kueue.InCohortFairSharingReason, CQ: "b"},
+					{Workload: "/b2", Reason: kueue.InCohortFairSharingReason, CQ: "b"},
+				}},
+				{Borrowing: true, Targets: []wantTarget{
+					{Workload: "/a1", Reason: kueue.InClusterQueueReason, CQ: "a"},
+					{Workload: "/a2", Reason: kueue.InClusterQueueReason, CQ: "a"},
+				}},
+				{Borrowing: false, Targets: []wantTarget{
+					{Workload: "/a1", Reason: kueue.InClusterQueueReason, CQ: "a"},
+					{Workload: "/a2", Reason: kueue.InClusterQueueReason, CQ: "a"},
+				}},
+			},
+		},
+		"no within-nominal fallback when the own candidates do not free enough nominal quota": {
+			featureGates: map[featuregate.Feature]bool{features.FairSharingPreemptWithinClusterQueueFallback: true},
+			clusterQueues: []*kueue.ClusterQueue{
+				makeCQ("a", "10").Obj(),
+				makeCQ("b", "0").Obj(),
+			},
+			cohorts: []*kueue.Cohort{
+				utiltestingapi.MakeCohort("all").
+					ResourceGroup(*utiltestingapi.MakeFlavorQuotas("default").
+						Resource(corev1.ResourceCPU, "10").Obj()).
+					Obj(),
+			},
+			admitted: []kueue.Workload{
+				admittedWl("a1", "a", "4", 1),
+				admittedWl("a2", "a", "2", 2),
+				admittedWl("a3", "a", "4", 10),
+				admittedWl("b1", "b", "1", 0),
+				admittedWl("b2", "b", "9", 1),
+			},
+			incoming:                   incomingWl("10", 10),
+			targetCQ:                   "a",
+			strategies:                 fsRejectedPlanStrategies,
+			verifyFirstStrategyTargets: true,
+			wantStrategies: []wantStrategy{
+				{Borrowing: true, Targets: []wantTarget{
+					{Workload: "/a1", Reason: kueue.InClusterQueueReason, CQ: "a"},
+					{Workload: "/a2", Reason: kueue.InClusterQueueReason, CQ: "a"},
+					{Workload: "/b1", Reason: kueue.InCohortFairSharingReason, CQ: "b"},
+					{Workload: "/b2", Reason: kueue.InCohortFairSharingReason, CQ: "b"},
+				}},
+			},
+		},
+		"no within-nominal fallback without a rejection": {
+			featureGates: map[featuregate.Feature]bool{features.FairSharingPreemptWithinClusterQueueFallback: true},
+			clusterQueues: []*kueue.ClusterQueue{
+				makeCQ("a", "10").Obj(),
+				makeCQ("b", "0").Obj(),
+			},
+			cohorts: []*kueue.Cohort{
+				utiltestingapi.MakeCohort("all").
+					ResourceGroup(*utiltestingapi.MakeFlavorQuotas("default").
+						Resource(corev1.ResourceCPU, "10").Obj()).
+					Obj(),
+			},
+			admitted: []kueue.Workload{
+				admittedWl("a1", "a", "4", 1),
+				admittedWl("a2", "a", "2", 2),
+				admittedWl("b1", "b", "1", 0),
+				admittedWl("b2", "b", "9", 1),
+			},
+			incoming:   incomingWl("10", 10),
+			targetCQ:   "a",
+			strategies: fsRejectedPlanStrategies,
+			wantStrategies: []wantStrategy{
+				{Borrowing: true, Targets: []wantTarget{
+					{Workload: "/b1", Reason: kueue.InCohortFairSharingReason, CQ: "b"},
+					{Workload: "/b2", Reason: kueue.InCohortFairSharingReason, CQ: "b"},
+					{Workload: "/a1", Reason: kueue.InClusterQueueReason, CQ: "a"},
+					{Workload: "/a2", Reason: kueue.InClusterQueueReason, CQ: "a"},
+				}},
+			},
+		},
+		"no within-nominal fallback when there are no own candidates": {
+			featureGates: map[featuregate.Feature]bool{features.FairSharingPreemptWithinClusterQueueFallback: true},
+			clusterQueues: []*kueue.ClusterQueue{
+				makeCQ("a", "10").Cohort("org-a").Obj(),
+				makeCQ("s", "0").Cohort("org-a").Obj(),
+				makeCQ("x", "0").Cohort("org-b").Obj(),
+			},
+			cohorts: []*kueue.Cohort{
+				utiltestingapi.MakeCohort("root").
+					ResourceGroup(*utiltestingapi.MakeFlavorQuotas("default").
+						Resource(corev1.ResourceCPU, "1").Obj()).
+					Obj(),
+				utiltestingapi.MakeCohort("org-a").Parent("root").Obj(),
+				utiltestingapi.MakeCohort("org-b").Parent("root").Obj(),
+			},
+			admitted: []kueue.Workload{
+				admittedWl("s1", "s", "1", 0),
+				admittedWl("xsmall", "x", "1", 0),
+				admittedWl("xbig", "x", "9", 1),
+			},
+			incoming:                   incomingWl("10", 10),
+			targetCQ:                   "a",
+			strategies:                 fsRejectedPlanStrategies,
+			verifyFirstStrategyTargets: true,
+			stopAfterTargets:           2,
+			wantStrategies: []wantStrategy{
+				{Borrowing: true, Targets: []wantTarget{
+					{Workload: "/xsmall", Reason: kueue.InCohortFairSharingReason, CQ: "x"},
+					{Workload: "/xbig", Reason: kueue.InCohortFairSharingReason, CQ: "x"},
+				}},
+			},
+		},
 	}
 
 	for name, tc := range cases {
@@ -1053,9 +1195,12 @@ func TestFairSharingPreemptionStrategy(t *testing.T) {
 			strategyIter := fairPreemptionStrategy(ctx, fixture.preemptor, fixture.pCtx, fixture.preemptor.fsStrategies)
 			// The strategy simulates the incoming workload's usage itself, so
 			// that the shares account for it while the strategies are
-			// evaluated. Fair sharing yields a single strategy, so capping the
-			// first one caps the whole iteration.
-			gotStrategies := consumeStrategies(strategyIter, strategiesConsumption{stopAfterFirstStrategyTargets: tc.stopAfterTargets})
+			// evaluated.
+			gotStrategies := consumeStrategies(strategyIter, strategiesConsumption{
+				stopAfterFirstStrategyTargets:   tc.stopAfterTargets,
+				stopAfterTargetsInEveryStrategy: tc.stopAfterTargetsInEveryStrategy,
+				verifyFirstStrategyTargets:      tc.verifyFirstStrategyTargets,
+			})
 
 			if diff := cmp.Diff(tc.wantStrategies, gotStrategies, cmpopts.EquateEmpty()); diff != "" {
 				t.Errorf("Unexpected strategies (-want,+got):\n%s", diff)

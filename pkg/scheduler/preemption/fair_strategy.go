@@ -91,7 +91,7 @@ func fairPreemptionStrategy(
 		)
 	}
 
-	iterateCandidates := func(candidateWls []*workload.Info, yieldCandidate func(*Target) bool) {
+	iterateCandidates := func(candidateWls []*workload.Info, allowBorrowing bool, yieldCandidate func(*Target) bool) {
 		targetsInPreemptorCQ := false
 
 		yieldedCandidates := make([]*Target, 0)
@@ -157,8 +157,8 @@ func fairPreemptionStrategy(
 		}
 	}
 
-	candidatesFor := func(wls []*workload.Info) iter.Seq[*Target] {
-		return func(yield func(*Target) bool) { iterateCandidates(wls, yield) }
+	candidatesFor := func(wls []*workload.Info, allowBorrowing bool) iter.Seq[*Target] {
+		return func(yield func(*Target) bool) { iterateCandidates(wls, allowBorrowing, yield) }
 	}
 	return func(yieldStrategy func(PreemptionStrategy) bool) {
 		// The fallback below can still admit the preemptor, so remember the rejection.
@@ -170,37 +170,85 @@ func fairPreemptionStrategy(
 			}
 			return valid, reason
 		})
-		if !yieldStrategy(newPreemptionStrategy(candidatesFor(candidateWls), allowBorrowing, preemptionCtx, verify)) {
+		if !yieldStrategy(newPreemptionStrategy(candidatesFor(candidateWls, allowBorrowing), allowBorrowing, preemptionCtx, verify)) {
 			return
 		}
-		if !features.Enabled(features.FairSharingPreemptWithinClusterQueueFallback) || !fairTargetsRejected {
+		if !fairTargetsRejected {
+			return
+		}
+		if !features.Enabled(features.FairSharingPreemptWithinClusterQueueFallback) {
 			return
 		}
 		ownCandidates := utilslices.Pick(candidateWls, func(wl **workload.Info) bool {
 			return (*wl).ClusterQueue == preemptionCtx.preemptorCQ.Name
 		})
-		if len(ownCandidates) == 0 {
-			if logV := log.V(4); logV.Enabled() {
-				logV.Info("Skipping within-ClusterQueue preemption fallback, no candidates in the ClusterQueue",
-					"preemptingWorkload", klog.KObj(preemptionCtx.preemptor.Obj))
+		withinClusterQueueFallback := func() bool {
+			if len(ownCandidates) == 0 {
+				if logV := log.V(4); logV.Enabled() {
+					logV.Info("Skipping within-ClusterQueue preemption fallback, no candidates in the ClusterQueue",
+						"preemptingWorkload", klog.KObj(preemptionCtx.preemptor.Obj))
+				}
+				return true
 			}
+			// Evicting all of them frees the most quota, so if that is not enough, no subset is.
+			revert := preemptionCtx.snapshot.SimulateWorkloadUsageRemoval(ownCandidates)
+			fits := workloadQuotaFits(preemptionCtx, allowBorrowing)
+			revert()
+			if !fits {
+				return true
+			}
+			if logV := log.V(4); logV.Enabled() {
+				logV.Info("Attempting within-ClusterQueue preemption fallback",
+					"preemptingWorkload", klog.KObj(preemptionCtx.preemptor.Obj),
+					"candidates", workload.References(ownCandidates))
+			}
+			// The fallback is the same search, with the same check, over the preemptor's own candidates.
+			return yieldStrategy(newPreemptionStrategy(candidatesFor(ownCandidates, allowBorrowing), allowBorrowing, preemptionCtx, verify))
+		}
+		if !withinClusterQueueFallback() {
 			return
 		}
-		// Evicting all of them frees the most quota, so if that is not enough, no subset is.
+		if !features.Enabled(features.FairSharingPreemptWithinNominal) {
+			return
+		}
+		if len(ownCandidates) == 0 {
+			return
+		}
 		revert := preemptionCtx.snapshot.SimulateWorkloadUsageRemoval(ownCandidates)
-		fits := workloadQuotaFits(preemptionCtx, allowBorrowing)
+		withinNominal := fitsWithinNominal(preemptionCtx)
 		revert()
-		if !fits {
+		if !withinNominal {
 			return
 		}
+		crossCandidates := utilslices.Pick(candidateWls, func(wl **workload.Info) bool {
+			return (*wl).ClusterQueue != preemptionCtx.preemptorCQ.Name
+		})
 		if logV := log.V(4); logV.Enabled() {
-			logV.Info("Attempting within-ClusterQueue preemption fallback",
+			logV.Info("Attempting within-nominal preemption fallback",
 				"preemptingWorkload", klog.KObj(preemptionCtx.preemptor.Obj),
-				"candidates", workload.References(ownCandidates))
+				"ownCandidates", len(ownCandidates),
+				"crossCandidates", len(crossCandidates))
 		}
-		// The fallback is the same search, with the same check, over the preemptor's own candidates.
-		yieldStrategy(newPreemptionStrategy(candidatesFor(ownCandidates), allowBorrowing, preemptionCtx, verify))
+		ownFirst := func(yield func(*Target) bool) {
+			y := policy.YieldFromSnapshot(preemptionCtx.snapshot, yield)
+			for _, c := range ownCandidates {
+				if !y(&Target{WorkloadInfo: c, Reason: kueue.InClusterQueueReason, WorkloadCq: preemptionCtx.preemptorCQ}) {
+					return
+				}
+			}
+			iterateCandidates(crossCandidates, false, yield)
+		}
+		yieldStrategy(newPreemptionStrategy(ownFirst, false, preemptionCtx, verify))
 	}
+}
+
+func fitsWithinNominal(preemptionCtx *preemptionCtx) bool {
+	for fr, v := range preemptionCtx.workloadUsage.Quota.Assigned {
+		if preemptionCtx.preemptorCQ.BorrowingWith(fr, v) {
+			return false
+		}
+	}
+	return true
 }
 
 // verifyFairSharingTargets checks that every cross-ClusterQueue target in targets

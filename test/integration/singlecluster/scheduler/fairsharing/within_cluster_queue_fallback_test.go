@@ -214,4 +214,59 @@ var _ = ginkgo.Describe("Scheduler with fair sharing within-ClusterQueue fallbac
 		behavioral.ExpectWorkloadsToBePending(ctx, k8sClient, pHigh)
 		expectNothingPreempted(pLow, pMid, s1, x1, x2)
 	})
+
+	ginkgo.It("preempts own workloads and reclaims the lent quota when the fair plan is rejected", func() {
+		features.SetFeatureGateDuringTest(ginkgo.GinkgoTB(), features.FairSharingPreemptWithinClusterQueueFallback, true)
+		queueTree("6", "10")
+
+		pLow := workload("p-low", preemptorLQ, "4", 1)
+		pMid := workload("p-mid", preemptorLQ, "2", 2)
+		sSmall := workload("s-small", siblingLQ, "1", 0)
+		sBig := workload("s-big", siblingLQ, "9", 1)
+		for _, wl := range []*kueue.Workload{pLow, pMid, sSmall, sBig} {
+			behavioral.MustCreate(ctx, k8sClient, wl)
+		}
+		behavioral.ExpectWorkloadsToBeAdmitted(ctx, k8sClient, pLow, pMid, sSmall, sBig)
+
+		pHigh := workload("p-high", preemptorLQ, "10", 10)
+		behavioral.MustCreate(ctx, k8sClient, pHigh)
+
+		behavioral.ExpectWorkloadsToBePreempted(ctx, k8sClient, pLow, pMid, sBig)
+		behavioral.ExpectWorkloadToHaveConditions(ctx, k8sClient, client.ObjectKeyFromObject(pLow), metav1.Condition{
+			Type:   kueue.WorkloadPreempted,
+			Status: metav1.ConditionTrue,
+			Reason: kueue.InClusterQueueReason,
+		})
+		behavioral.ExpectWorkloadToHaveConditions(ctx, k8sClient, client.ObjectKeyFromObject(sBig), metav1.Condition{
+			Type:   kueue.WorkloadPreempted,
+			Status: metav1.ConditionTrue,
+			Reason: kueue.InCohortReclamationReason,
+		})
+		behavioral.ExpectPreemptedWorkloadsTotalMetric(preemptorCQ.Name, kueue.InClusterQueueReason, 2)
+		behavioral.ExpectPreemptedWorkloadsTotalMetric(preemptorCQ.Name, kueue.InCohortReclamationReason, 1)
+
+		behavioral.FinishEvictionForWorkloads(ctx, k8sClient, pLow, pMid, sBig)
+		behavioral.ExpectWorkloadsToBeAdmitted(ctx, k8sClient, pHigh)
+		behavioral.ExpectWorkloadsToBePending(ctx, k8sClient, sBig)
+		expectNothingPreempted(sSmall)
+	})
+
+	ginkgo.It("leaves everything in place when the fallback is disabled and the preemptor fits within nominal", func() {
+		features.SetFeatureGateDuringTest(ginkgo.GinkgoTB(), features.FairSharingPreemptWithinClusterQueueFallback, false)
+		queueTree("6", "10")
+
+		pLow := workload("p-low", preemptorLQ, "4", 1)
+		pMid := workload("p-mid", preemptorLQ, "2", 2)
+		sSmall := workload("s-small", siblingLQ, "1", 0)
+		sBig := workload("s-big", siblingLQ, "9", 1)
+		for _, wl := range []*kueue.Workload{pLow, pMid, sSmall, sBig} {
+			behavioral.MustCreate(ctx, k8sClient, wl)
+		}
+		behavioral.ExpectWorkloadsToBeAdmitted(ctx, k8sClient, pLow, pMid, sSmall, sBig)
+
+		pHigh := workload("p-high", preemptorLQ, "10", 10)
+		behavioral.MustCreate(ctx, k8sClient, pHigh)
+		behavioral.ExpectWorkloadsToBePending(ctx, k8sClient, pHigh)
+		expectNothingPreempted(pLow, pMid, sSmall, sBig)
+	})
 })
