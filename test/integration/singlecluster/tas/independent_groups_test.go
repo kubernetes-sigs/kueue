@@ -206,4 +206,38 @@ var _ = ginkgo.Describe("Independent PodSet topology groups", func() {
 			}
 		}
 	})
+
+	ginkgo.DescribeTable("should enforce independent group dependencies in the CRD schema",
+		func(request *kueue.PodSetTopologyRequest, message string) {
+			wl.Spec.PodSets[0].TopologyRequest = request
+			gomega.Expect(k8sClient.Create(ctx, wl)).To(integration.BeInvalidErrorWithMessage(message))
+		},
+		ginkgo.Entry("missing required topology",
+			&kueue.PodSetTopologyRequest{PodSetGroupName: new("pair"), PodSetGroupRequiredTopology: new(zone)},
+			"independent PodSet groups require nonempty required topology"),
+		ginkgo.Entry("empty required topology",
+			&kueue.PodSetTopologyRequest{Required: new(""), PodSetGroupName: new("pair"), PodSetGroupRequiredTopology: new(zone)},
+			"independent PodSet groups require nonempty required topology"),
+		ginkgo.Entry("missing group name",
+			&kueue.PodSetTopologyRequest{Required: new(rack), PodSetGroupRequiredTopology: new(zone)},
+			"independent PodSet groups require a nonempty podSetGroupName"),
+		ginkgo.Entry("empty group name",
+			&kueue.PodSetTopologyRequest{Required: new(rack), PodSetGroupName: new(""), PodSetGroupRequiredTopology: new(zone)},
+			"independent PodSet groups require a nonempty podSetGroupName"),
+		ginkgo.Entry("preferred topology",
+			&kueue.PodSetTopologyRequest{Required: new(rack), Preferred: new(rack), PodSetGroupName: new("pair"), PodSetGroupRequiredTopology: new(zone)},
+			"independent PodSet groups forbid preferred and unconstrained topology"),
+		ginkgo.Entry("unconstrained topology set to false",
+			&kueue.PodSetTopologyRequest{Required: new(rack), Unconstrained: new(false), PodSetGroupName: new("pair"), PodSetGroupRequiredTopology: new(zone)},
+			"independent PodSet groups forbid preferred and unconstrained topology"),
+	)
+
+	ginkgo.It("should preserve ordinary topology requests with the independent-group gate disabled", func() {
+		features.SetFeatureGateDuringTest(ginkgo.GinkgoTB(), features.TASIndependentPodSetGroups, false)
+		wl.Spec.PodSets = wl.Spec.PodSets[:1]
+		wl.Spec.PodSets[0].TopologyRequest.PodSetGroupRequiredTopology = nil
+		wl.Spec.PodSets[0].TopologyRequest.PodSetGroupName = nil
+		behavioral.MustCreate(ctx, k8sClient, wl)
+		behavioral.ExpectWorkloadsToBeAdmitted(ctx, k8sClient, wl)
+	})
 })

@@ -204,6 +204,9 @@ type PriorityClassRef struct {
 const MaxIndependentPodSetGroupSize = 5
 
 // PodSetTopologyRequest defines the topology request for a PodSet.
+// +kubebuilder:validation:XValidation:rule="!has(self.podSetGroupRequiredTopology) || (has(self.required) && size(self.required) > 0)",message="independent PodSet groups require nonempty required topology"
+// +kubebuilder:validation:XValidation:rule="!has(self.podSetGroupRequiredTopology) || (has(self.podSetGroupName) && size(self.podSetGroupName) > 0)",message="independent PodSet groups require a nonempty podSetGroupName"
+// +kubebuilder:validation:XValidation:rule="!has(self.podSetGroupRequiredTopology) || (!has(self.preferred) && !has(self.unconstrained))",message="independent PodSet groups forbid preferred and unconstrained topology"
 type PodSetTopologyRequest struct {
 	// required indicates the topology level required by the PodSet, as
 	// indicated by the `kueue.x-k8s.io/podset-required-topology` PodSet

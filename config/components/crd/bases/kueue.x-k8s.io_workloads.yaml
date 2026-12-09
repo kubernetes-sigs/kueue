@@ -9211,6 +9211,18 @@ spec:
                             This is indicated by the `kueue.x-k8s.io/podset-unconstrained-topology` PodSet annotation.
                           type: boolean
                       type: object
+                      x-kubernetes-validations:
+                      - message: independent PodSet groups require nonempty required
+                          topology
+                        rule: '!has(self.podSetGroupRequiredTopology) || (has(self.required)
+                          && size(self.required) > 0)'
+                      - message: independent PodSet groups require a nonempty podSetGroupName
+                        rule: '!has(self.podSetGroupRequiredTopology) || (has(self.podSetGroupName)
+                          && size(self.podSetGroupName) > 0)'
+                      - message: independent PodSet groups forbid preferred and unconstrained
+                          topology
+                        rule: '!has(self.podSetGroupRequiredTopology) || (!has(self.preferred)
+                          && !has(self.unconstrained))'
                   required:
                   - template
                   type: object
