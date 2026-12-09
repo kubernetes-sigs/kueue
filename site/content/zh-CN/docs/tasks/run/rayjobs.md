@@ -69,7 +69,11 @@ Kueue 控制 RayJob 的 `spec.suspend` 字段。当 RayJob 被 Kueue 接纳时�
 ### d. 限制 {#d-limitations}
 
 - 一个 Kueue 管理的 RayJob 不能使用现有的 RayCluster。
-- RayCluster 应在作业执行结束后删除，`spec.ShutdownAfterJobFinishes` 应为 `true`。
+- RayCluster 应在作业执行结束后删除。`spec.shutdownAfterJobFinishes` 应为 `true`，
+  或者 `spec.deletionStrategy.deletionRules` 应在每个终止状态下删除集群：作业状态 `SUCCEEDED`、`FAILED` 和 `STOPPED`，以及作业部署状态 `Failed`
+  （策略为 `DeleteCluster` 或 `DeleteSelf`）。`DeleteWorkers` 策略不够，因为 Head Pod 会继续运行。
+  KubeRay v1.8.0 及更早版本不支持 Kueue 管理的 RayJob 使用删除规则：它们不接受删除规则中的 `STOPPED` 作业状态，
+  也不允许挂起 `spec.shutdownAfterJobFinishes` 为 `false` 的 RayJob。
 - 因为一个 Kueue 工作负载最多可以有 8 个 PodSet，`spec.rayClusterSpec.workerGroupSpecs` 的最大数量为 7。
 
 ## 示例 {#examples} RayJob
