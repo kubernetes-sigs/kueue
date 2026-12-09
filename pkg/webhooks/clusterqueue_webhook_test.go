@@ -704,11 +704,11 @@ func TestValidateClusterQueueUpdate(t *testing.T) {
 func TestValidateTotalFlavors(t *testing.T) {
 	testCases := map[string]struct {
 		numFlavors int
-		wantErr    bool
+		wantErr    field.ErrorList
 	}{
-		"within limit (10 flavors)": {10, false},
-		"At limit (256 flavors)":    {256, false},
-		"over limit (257 flavors)":  {257, true},
+		"within limit (10 flavors)": {10, nil},
+		"At limit (256 flavors)":    {256, nil},
+		"over limit (257 flavors)":  {257, field.ErrorList{field.Invalid(field.NewPath("spec", "resourceGroups"), nil, "")}},
 	}
 
 	for name, tc := range testCases {
@@ -719,7 +719,7 @@ func TestValidateTotalFlavors(t *testing.T) {
 
 			gotErr := ValidateClusterQueue(cq)
 
-			if diff := cmp.Diff(tc.wantErr, len(gotErr) > 0); diff != "" {
+			if diff := cmp.Diff(tc.wantErr, gotErr, cmpopts.IgnoreFields(field.Error{}, "BadValue", "Detail")); diff != "" {
 				t.Errorf("Unexpected error (-want,+got):\n%s", diff)
 			}
 		})
@@ -729,11 +729,11 @@ func TestValidateTotalFlavors(t *testing.T) {
 func TestValidateTotalCoveredResources(t *testing.T) {
 	testCases := map[string]struct {
 		numCoveredRes int
-		wantErr       bool
+		wantErr       field.ErrorList
 	}{
-		"within limit (10 covered resources)": {10, false},
-		"At limit (256 covered resources)":    {256, false},
-		"over limit (257 covered resources)":  {257, true},
+		"within limit (10 covered resources)": {10, nil},
+		"At limit (256 covered resources)":    {256, nil},
+		"over limit (257 covered resources)":  {257, field.ErrorList{field.Invalid(field.NewPath("spec", "resourceGroups"), nil, "")}},
 	}
 
 	for name, tc := range testCases {
@@ -744,7 +744,7 @@ func TestValidateTotalCoveredResources(t *testing.T) {
 
 			gotErr := ValidateClusterQueue(cq)
 
-			if diff := cmp.Diff(tc.wantErr, len(gotErr) > 0); diff != "" {
+			if diff := cmp.Diff(tc.wantErr, gotErr, cmpopts.IgnoreFields(field.Error{}, "BadValue", "Detail")); diff != "" {
 				t.Errorf("Unexpected error (-want,+got):\n%s", diff)
 			}
 		})
@@ -755,11 +755,11 @@ func TestValidateFlavorResourceCombinations(t *testing.T) {
 	testCases := map[string]struct {
 		numFlavors   int
 		numResources int
-		wantErr      bool
+		wantErr      field.ErrorList
 	}{
-		"within limit (1 flavor × 10 resources = 10)": {1, 10, false},
-		"at limit (8 flavors × 64 resources = 512)":   {8, 64, false},
-		"over limit (9 flavors × 64 resources = 576)": {9, 64, true},
+		"within limit (1 flavor × 10 resources = 10)": {1, 10, nil},
+		"at limit (8 flavors × 64 resources = 512)":   {8, 64, nil},
+		"over limit (9 flavors × 64 resources = 576)": {9, 64, field.ErrorList{field.Invalid(field.NewPath("spec", "resourceGroups").Index(0), nil, "")}},
 	}
 
 	for name, tc := range testCases {
@@ -770,7 +770,7 @@ func TestValidateFlavorResourceCombinations(t *testing.T) {
 
 			gotErr := ValidateClusterQueue(cq)
 
-			if diff := cmp.Diff(tc.wantErr, len(gotErr) > 0); diff != "" {
+			if diff := cmp.Diff(tc.wantErr, gotErr, cmpopts.IgnoreFields(field.Error{}, "BadValue", "Detail")); diff != "" {
 				t.Errorf("Unexpected error (-want,+got):\n%s", diff)
 			}
 		})
