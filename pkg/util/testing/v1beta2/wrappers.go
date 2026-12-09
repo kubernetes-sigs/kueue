@@ -620,6 +620,11 @@ func (p *PodSetWrapper) Clone() *PodSetWrapper {
 	return &PodSetWrapper{PodSet: *p.DeepCopy()}
 }
 
+func (p *PodSetWrapper) Name(name string) *PodSetWrapper {
+	p.PodSet.Name = kueue.PodSetReference(name)
+	return p
+}
+
 func (p *PodSetWrapper) Request(r corev1.ResourceName, q string) *PodSetWrapper {
 	p.Template.Spec.Containers[0].Resources.Requests[r] = resource.MustParse(q)
 	return p

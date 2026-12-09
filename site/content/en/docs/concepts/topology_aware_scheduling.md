@@ -84,7 +84,7 @@ defers admission when waiting for releasing Pods can avoid additional preemption
 
 {{< feature-state state="alpha" for_version="v0.22" >}}
 
-Enable `TASIndependentPodSetGroups` to place two fixed-count PodSets in a shared
+Enable `TASIndependentPodSetGroups` to place one to five fixed-count PodSets in a shared
 domain while each member fits in its own required domain.
 This default-off gate requires `TopologyAwareScheduling` and
 `TASNodeFeasibilityForAllLevels`.
@@ -110,14 +110,14 @@ Pod templates are omitted.
     podSetGroupRequiredTopology: example.org/zone
 ```
 
-Both members must use the same nonempty group name and group topology level.
+All members must use the same nonempty group name and group topology level.
 The group level must exist at or above each member's `required` level;
 member levels may differ. Members use a common flavor but keep their own
 resource requests, node constraints, and zero-based Pod indices.
 An integration must create and associate Pods with the prebuilt Workload.
 Without the new field, leader/worker grouping is unchanged.
 
-This alpha supports exactly two fixed, positive-count members with required
+This alpha supports one to five fixed, positive-count members with required
 topology only. Partial admission, reclaimable Pods, partial preemption,
 elastic Workloads, slices, subgroups, topology spreading, resource claims,
 and admission-check PodSet updates are not supported.
@@ -125,7 +125,7 @@ All PodSets in an opted-in Workload are immutable; use a new revision to change
 counts, templates, membership, or the opt-in. Drain and readmit to change an
 existing topology assignment. Replacement Pods keep their member-local indices.
 
-TAS commits capacity only when both members fit, trying at most 256 member fits
+TAS commits capacity only when all members fit, trying at most 256 member fits
 per group per call. Exhaustion or cancellation leaves the Workload pending
 with a placement failure reason. Node placement within each candidate domain
 is greedy and can miss a feasible heterogeneous packing.

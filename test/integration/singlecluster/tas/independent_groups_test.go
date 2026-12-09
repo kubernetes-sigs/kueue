@@ -162,4 +162,48 @@ var _ = ginkgo.Describe("Independent PodSet topology groups", func() {
 			g.Expect(k8sClient.Status().Update(ctx, changed)).To(gomega.MatchError(gomega.ContainSubstring("field is immutable")))
 		}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
 	})
+
+	ginkgo.It("should admit a single-member group", func() {
+		wl.Spec.PodSets = wl.Spec.PodSets[:1]
+		behavioral.MustCreate(ctx, k8sClient, wl)
+		behavioral.ExpectWorkloadsToBeAdmitted(ctx, k8sClient, wl)
+		gomega.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(wl), wl)).To(gomega.Succeed())
+		gomega.Expect(podSetAssignmentByName(wl, "first").TopologyAssignment).To(gomega.BeComparableTo(
+			utiltestingapi.MakeTopologyAssignment([]string{zone, rack}).
+				Domain(utiltestingapi.MakeTopologyDomainAssignment([]string{"z1", "r1"}, 16).Obj()).Obj()))
+	})
+
+	ginkgo.It("should admit five members and preserve each member's local indices", func() {
+		members := []struct{ name, rack string }{
+			{"one", "r1"}, {"two", "r1"}, {"three", "r1"}, {"four", "r1"}, {"five", "r2"},
+		}
+		wl.Spec.PodSets = nil
+		for _, member := range members {
+			wl.Spec.PodSets = append(wl.Spec.PodSets, *utiltestingapi.MakePodSet(kueue.PodSetReference(member.name), 4).
+				Request(corev1.ResourceCPU, "1").PodIndexLabel(new(batchv1.JobCompletionIndexAnnotation)).
+				RequiredTopologyRequest(rack).PodSetGroup("group").GroupRequiredTopologyRequest(zone).Obj())
+		}
+		behavioral.MustCreate(ctx, k8sClient, wl)
+		behavioral.ExpectWorkloadsToBeAdmitted(ctx, k8sClient, wl)
+		gomega.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(wl), wl)).To(gomega.Succeed())
+		gomega.Expect(wl.Status.Admission.PodSetAssignments).To(gomega.HaveLen(5))
+		for _, member := range members {
+			gomega.Expect(podSetAssignmentByName(wl, kueue.PodSetReference(member.name)).TopologyAssignment).To(gomega.BeComparableTo(
+				utiltestingapi.MakeTopologyAssignment([]string{zone, rack}).
+					Domain(utiltestingapi.MakeTopologyDomainAssignment([]string{"z1", member.rack}, 4).Obj()).Obj()))
+			for _, index := range []int{0, 3} {
+				pod := testingpod.MakePod(fmt.Sprintf("%s-%d", member.name, index), ns.Name).
+					Annotation(kueue.WorkloadAnnotation, wl.Name).Annotation(kueue.PodSetRequiredTopologyAnnotation, rack).
+					Label(constants.PodSetLabel, member.name).Label(batchv1.JobCompletionIndexAnnotation, strconv.Itoa(index)).
+					TopologySchedulingGate().Obj()
+				behavioral.MustCreate(ctx, k8sClient, pod)
+				gomega.Eventually(func(g gomega.Gomega) {
+					g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(pod), pod)).To(gomega.Succeed())
+					g.Expect(pod.Spec.SchedulingGates).To(gomega.BeEmpty())
+					g.Expect(pod.Spec.NodeSelector).To(gomega.HaveKeyWithValue(zone, "z1"))
+					g.Expect(pod.Spec.NodeSelector).To(gomega.HaveKeyWithValue(rack, member.rack))
+				}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
+			}
+		}
+	})
 })
