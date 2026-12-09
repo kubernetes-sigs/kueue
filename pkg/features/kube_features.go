@@ -995,10 +995,10 @@ func init() {
 }
 
 // TASNodeReplacementDeferFailFastWhenUsefulInflightEvictions intentionally has
-// no dependencies. It is on by default in 0.21, but its path is only reachable
-// through the existing fail-fast gate. Adding prerequisites here would make
-// older configs fail validation merely because they disabled TAS or failed-node
-// replacement.
+// no dependencies. Its path is only reachable through the existing fail-fast
+// gate. It is off by default in 0.20 and on by default in 0.21, where
+// prerequisites would make configs that disable TAS or failed-node replacement
+// fail validation.
 var defaultFeatureGateDependencies = map[featuregate.Feature][]featuregate.Feature{
 	TASResidualPodAccounting:                            {TopologyAwareScheduling},
 	TASFailedNodeReplacement:                            {TopologyAwareScheduling},
@@ -1132,7 +1132,7 @@ var defaultVersionedFeatureGates = map[featuregate.Feature]featuregate.Versioned
 		{Version: version.MustParse("0.14"), Default: true, PreRelease: featuregate.Beta},
 	},
 	TASNodeReplacementDeferFailFastWhenUsefulInflightEvictions: {
-		{Version: version.MustParse("0.21"), Default: true, PreRelease: featuregate.Beta},
+		{Version: version.MustParse("0.20"), Default: false, PreRelease: featuregate.Alpha},
 	},
 	TASReplaceNodeOnPodTermination: {
 		{Version: version.MustParse("0.13"), Default: false, PreRelease: featuregate.Alpha},
