@@ -128,7 +128,7 @@ func (s *variantParentCounts) refresh(key workload.Reference) {
 	if key == "" || !s.customLabels.KindConfigured(config.SourceKindWorkload) {
 		return
 	}
-	s.parentCounts.refresh(key, s.parentLabels.get(key), s.inadmissibleLabels[key], s.activeLabels[key], s.inflightLabels[key])
+	s.parentCounts.refresh(key, s.parentLabels, s.inadmissibleLabels[key], s.activeLabels[key], s.inflightLabels[key])
 }
 
 // refreshParent recounts the Parent key after its label values changed.
@@ -314,14 +314,14 @@ func subtractVariantExcess(
 		subtractCounts(active, activeVariants[key])
 		subtractCounts(active, inflightVariants[key])
 		subtractCounts(inadmissible, inadmissibleVariants[key])
-		addParent(active, parents.get(key), activeVariants[key], inflightVariants[key])
+		addParent(active, parents, key, activeVariants[key], inflightVariants[key])
 	}
 	for key, tracker := range inadmissibleVariants {
 		if activeParents.Has(key) {
 			continue
 		}
 		subtractCounts(inadmissible, tracker)
-		addParent(inadmissible, parents.get(key), tracker)
+		addParent(inadmissible, parents, key, tracker)
 	}
 }
 
@@ -335,18 +335,18 @@ func subtractCounts(tracker, variants *metrics.LabelValsTracker) {
 	}
 }
 
-// addParent counts one Parent in tracker under parentLabelVals.
-func addParent(tracker, parent *metrics.LabelValsTracker, variants ...*metrics.LabelValsTracker) {
-	tracker.Add(metrics.ValsSetFrom(parentLabelVals(parent, variants...)), 1)
+// addParent counts the Parent key in tracker under parentLabelVals.
+func addParent(tracker *metrics.LabelValsTracker, parents *parentLabels, key workload.Reference, variants ...*metrics.LabelValsTracker) {
+	tracker.Add(metrics.ValsSetFrom(parentLabelVals(parents, key, variants...)), 1)
 }
 
-// parentLabelVals returns the label values that a Parent counts under, which are those of parent.
+// parentLabelVals returns the label values that the Parent key counts under, which are those of the Parent Workload.
 // When the Parent Workload is unknown, they are the smallest label set of its Variants, so the choice does not depend on map order.
-func parentLabelVals(parent *metrics.LabelValsTracker, variants ...*metrics.LabelValsTracker) []string {
-	chosen, found := metrics.EmptyValsSet(), false
-	if parent != nil {
-		variants = []*metrics.LabelValsTracker{parent}
+func parentLabelVals(parents *parentLabels, key workload.Reference, variants ...*metrics.LabelValsTracker) []string {
+	if vals, known := parents.get(key); known {
+		return vals
 	}
+	chosen, found := metrics.EmptyValsSet(), false
 	for _, v := range variants {
 		if v == nil {
 			continue
@@ -420,7 +420,7 @@ func (t *parentCounts) untrackVariant(cl *metrics.CustomLabels, active bool, wIn
 // refresh recounts the Parent key from the label values of its Parent Workload and the label counts of its pending Variants.
 // The Parent is active when any of its Variants is active or inflight, inadmissible when only inadmissible ones are pending, and not counted otherwise.
 // A nil tracker counts as empty.
-func (t *parentCounts) refresh(key workload.Reference, parent, inadmissible *metrics.LabelValsTracker, active ...*metrics.LabelValsTracker) {
+func (t *parentCounts) refresh(key workload.Reference, parents *parentLabels, inadmissible *metrics.LabelValsTracker, active ...*metrics.LabelValsTracker) {
 	if old, ok := t.counted[key]; ok {
 		t.parents(old.active).Add(metrics.ValsSetFrom(old.labelVals), -1)
 		delete(t.counted, key)
@@ -432,7 +432,7 @@ func (t *parentCounts) refresh(key workload.Reference, parent, inadmissible *met
 		}
 		active = []*metrics.LabelValsTracker{inadmissible}
 	}
-	labelVals := parentLabelVals(parent, active...)
+	labelVals := parentLabelVals(parents, key, active...)
 	t.counted[key] = countedParent{active: isActive, labelVals: labelVals}
 	t.parents(isActive).Add(metrics.ValsSetFrom(labelVals), 1)
 }
@@ -449,28 +449,26 @@ func (t *parentCounts) replaceVariants(active, inadmissible *metrics.LabelValsTr
 // parentLabels keeps the Workload custom label values of the ConcurrentAdmission Parents that the queue manager has seen.
 type parentLabels struct {
 	sync.RWMutex
-	byParent map[workload.Reference]*metrics.LabelValsTracker
+	// byParent holds the label values of each Parent in the order of the custom label definitions.
+	// A stored slice is replaced and never modified, so get returns it without a copy.
+	byParent map[workload.Reference][]string
 }
 
 func newParentLabels() *parentLabels {
-	return &parentLabels{byParent: make(map[workload.Reference]*metrics.LabelValsTracker)}
+	return &parentLabels{byParent: make(map[workload.Reference][]string)}
 }
 
 // store records the label values of the Parent wl and returns whether they changed.
 func (p *parentLabels) store(cl *metrics.CustomLabels, wl *kueue.Workload) bool {
-	tracker := metrics.NewLabelValsTracker()
-	metrics.TrackWorkload(cl, tracker, wl)
+	vals := cl.MakeValsSet(config.SourceKindWorkload, wl.Labels, wl.Annotations)
+	// OrderedList points into vals, so the stored values are a copy.
+	labelVals := slices.Clone(vals.OrderedList())
 	key := workload.Key(wl)
 	p.Lock()
 	defer p.Unlock()
-	changed := true
-	if old := p.byParent[key]; old != nil {
-		for labelVals := range tracker.Iter() {
-			changed = old.Count(labelVals) == 0
-		}
-	}
-	p.byParent[key] = tracker
-	return changed
+	old, known := p.byParent[key]
+	p.byParent[key] = labelVals
+	return !known || !slices.Equal(old, labelVals)
 }
 
 // delete forgets the label values of the Parent key and returns whether they were known.
@@ -482,12 +480,13 @@ func (p *parentLabels) delete(key workload.Reference) bool {
 	return ok
 }
 
-// get returns the label values of the Parent as a tracker with one count, or nil when the Parent is unknown.
-func (p *parentLabels) get(key workload.Reference) *metrics.LabelValsTracker {
+// get returns the label values of the Parent key and whether the Parent is known.
+func (p *parentLabels) get(key workload.Reference) ([]string, bool) {
 	if p == nil {
-		return nil
+		return nil, false
 	}
 	p.RLock()
 	defer p.RUnlock()
-	return p.byParent[key]
+	vals, known := p.byParent[key]
+	return vals, known
 }
