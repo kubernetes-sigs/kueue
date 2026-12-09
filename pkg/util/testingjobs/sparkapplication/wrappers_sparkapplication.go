@@ -81,6 +81,12 @@ func (w *SparkApplicationWrapper) Suspend(suspend bool) *SparkApplicationWrapper
 	return w
 }
 
+// ManagedBy sets the managedBy field of the SparkApplication.
+func (w *SparkApplicationWrapper) ManagedBy(managedBy string) *SparkApplicationWrapper {
+	w.Spec.ManagedBy = new(managedBy)
+	return w
+}
+
 // Label sets the label of the SparkApplication.
 func (w *SparkApplicationWrapper) Label(key, value string) *SparkApplicationWrapper {
 	if w.Labels == nil {
