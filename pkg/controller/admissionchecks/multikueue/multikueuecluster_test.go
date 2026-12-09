@@ -2581,4 +2581,83 @@ func TestReconnectResync(t *testing.T) {
 	if diff := cmp.Diff(enqueued{name: "running", priority: 0}, nextEnqueued(), cmp.AllowUnexported(enqueued{})); diff != "" {
 		t.Errorf("unexpected event for a modified remote workload (-want/+got):\n%s", diff)
 	}
+
+	// Indexed lookup failures during resync schedule a retry and complete on the next reconcile.
+	errorCases := map[string]func(list client.ObjectList) bool{
+		"config list error": func(list client.ObjectList) bool {
+			_, ok := list.(*kueue.MultiKueueConfigList)
+			return ok
+		},
+		"admission check list error": func(list client.ObjectList) bool {
+			_, ok := list.(*kueue.AdmissionCheckList)
+			return ok
+		},
+	}
+	for name, shouldFail := range errorCases {
+		t.Run(name, func(t *testing.T) {
+			var failNext atomic.Bool
+			failNext.Store(true)
+			errClient := getClientBuilder(ctx).
+				WithObjects(cluster, &secret, config, check, otherConfig, otherCheck).
+				WithLists(&kueue.WorkloadList{Items: workloads}).
+				WithStatusSubresource(&kueue.MultiKueueCluster{}).
+				WithInterceptorFuncs(interceptor.Funcs{
+					List: func(ctx context.Context, cl client.WithWatch, list client.ObjectList, opts ...client.ListOption) error {
+						if shouldFail(list) && failNext.CompareAndSwap(true, false) {
+							return errors.New("boom")
+						}
+						return cl.List(ctx, list, opts...)
+					},
+				}).
+				Build()
+			errReconciler := newClustersReconciler(errClient, TestNamespace,
+				withAdapters(adapters),
+				withClusterProfileAccessProvider(&testClusterProfileAccessProvider{}),
+			)
+			errReconciler.rootContext = ctx
+			errReconciler.builderOverride = fakeClientBuilder(ctx)
+
+			errRC := newRemoteClient(errClient, errReconciler.wlUpdateCh, errReconciler.watchEndedCh, errReconciler.cqUpdateCh, defaultOrigin, "worker1", adapters)
+			errRC.builderOverride = errReconciler.builderOverride
+			errRC.config = &clientConfig{Kubeconfig: []byte(kubeconfig)}
+			errRC.client = NewNeverCachingClient(getClientBuilder(ctx).Build())
+			errReconciler.remoteClients["worker1"] = errRC
+			t.Cleanup(errRC.StopWatchers)
+
+			res, err := errReconciler.Reconcile(ctx, reconcile.Request{Name: "worker1"})
+			if err != nil {
+				t.Fatalf("unexpected reconcile error on initial failure: %v", err)
+			}
+			if res.RequeueAfter != resyncRetryInterval {
+				t.Fatalf("expected RequeueAfter=%v, got %v", resyncRetryInterval, res.RequeueAfter)
+			}
+			if !errRC.resyncPending {
+				t.Fatal("expected resyncPending to remain true after list failure")
+			}
+			if len(errReconciler.wlUpdateCh) != 0 {
+				t.Fatalf("expected no enqueued workloads on failed resync, got %d", len(errReconciler.wlUpdateCh))
+			}
+
+			res, err = errReconciler.Reconcile(ctx, reconcile.Request{Name: "worker1"})
+			if err != nil {
+				t.Fatalf("unexpected reconcile error on retry: %v", err)
+			}
+			if res.RequeueAfter != 0 {
+				t.Fatalf("expected RequeueAfter=0 on retry success, got %v", res.RequeueAfter)
+			}
+			if errRC.resyncPending {
+				t.Fatal("expected resyncPending to be cleared after retry success")
+			}
+
+			var retryEnqueued []enqueued
+			for len(errReconciler.wlUpdateCh) > 0 {
+				e := (<-errReconciler.wlUpdateCh).Object
+				retryEnqueued = append(retryEnqueued, enqueued{name: e.workload.Name, priority: ptr.Deref(e.priority, 0)})
+			}
+			if diff := cmp.Diff(wantEnqueued, retryEnqueued, cmp.AllowUnexported(enqueued{}),
+				cmpopts.SortSlices(func(a, b enqueued) bool { return a.name < b.name })); diff != "" {
+				t.Errorf("unexpected enqueued workloads after retry (-want/+got):\n%s", diff)
+			}
+		})
+	}
 }
