@@ -89,6 +89,7 @@ updates:
       - "/hack/testing/agnhost"
       - "/hack/testing/cypress"
       - "/hack/testing/depcheck"
+      - "/hack/testing/npm-lint"
       - "/hack/testing/linkchecker"
       - "/hack/testing/prometheus"
       - "/hack/testing/prometheus-operator"

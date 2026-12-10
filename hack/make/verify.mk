@@ -154,6 +154,7 @@ verify-checks: \
 	verify-helm-verify \
 	verify-helm-unit-test \
 	verify-npm-depcheck \
+	verify-npm-lint \
 	verify-kustomize-build \
 	verify-rbac-role-coverage \
 	verify-kustomization-resources \
@@ -288,6 +289,11 @@ endef
 define _npm_depcheck_recipe
 $(PROJECT_DIR)/hack/testing/depcheck/verify.sh $(PROJECT_DIR)/cmd/kueueviz/frontend
 $(PROJECT_DIR)/hack/testing/depcheck/verify.sh $(PROJECT_DIR)/test/e2e/kueueviz
+endef
+
+define _npm_lint_recipe
+$(PROJECT_DIR)/hack/testing/npm-lint/verify.sh $(PROJECT_DIR)/cmd/kueueviz/frontend
+$(PROJECT_DIR)/hack/testing/npm-lint/verify.sh $(PROJECT_DIR)/test/e2e/kueueviz
 endef
 
 define _kustomize_build_verify_recipe
@@ -441,6 +447,10 @@ verify-helm-unit-test: verify-tree-prereqs helm yq helm-unittest-plugin ## Helm 
 verify-npm-depcheck: verify-tree-prereqs prepare-release-branch ## Depcheck after generation
 	$(_npm_depcheck_recipe)
 
+.PHONY: verify-npm-lint
+verify-npm-lint: verify-tree-prereqs prepare-release-branch ## ESLint checks after generation
+	$(_npm_lint_recipe)
+
 .PHONY: verify-kustomize-build
 verify-kustomize-build: verify-tree-prereqs kubectl ## Verify alpha-enabled manifests render after generation
 	$(_kustomize_build_verify_recipe)
@@ -527,6 +537,10 @@ helm-unit-test: helm yq helm-unittest-plugin ## Run Helm unit tests for the kueu
 .PHONY: npm-depcheck
 npm-depcheck: ## Verify frontend and e2e npm dependencies.
 	$(_npm_depcheck_recipe)
+
+.PHONY: npm-lint
+npm-lint: ## Run ESLint checks for the KueueViz frontend and e2e tests.
+	$(_npm_lint_recipe)
 
 .PHONY: kustomize-build-verify
 kustomize-build-verify: kubectl ## Validate alpha-enabled manifests render.

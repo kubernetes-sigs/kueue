@@ -13,7 +13,9 @@
     "test": "vitest run",
     "test:coverage": "vitest run --coverage",
     "check-unused": "depcheck",
-    "serve": "serve -s build"
+    "serve": "serve -s build",
+    "lint": "eslint . --max-warnings 0",
+    "lint:fix": "eslint . --fix"
   },
   "dependencies": {
     "@emotion/react": "^11.14.0",
@@ -28,11 +30,14 @@
     "react-toastify": "^11.2.0"
   },
   "devDependencies": {
+    "@eslint/js": "^10.0.1",
     "@testing-library/jest-dom": "^8.0.0",
     "@testing-library/react": "^16.3.3",
     "@vitejs/plugin-react": "^6.3.1",
     "@vitest/coverage-v8": "^5.1.1",
     "depcheck": "^1.4.7",
+    "eslint": "^10.16.0",
+    "globals": "^17.15.0",
     "jsdom": "^31.0.1",
     "serve": "^14.2.8",
     "vite": "^8.4.1",
