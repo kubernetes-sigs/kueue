@@ -17,6 +17,7 @@ package sparkapplication
 import (
 	sparkappv1beta2 "github.com/kubeflow/spark-operator/v2/api/v1beta2"
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/types"
 
 	controllerconstants "sigs.k8s.io/kueue/pkg/controller/constants"
 )
@@ -63,6 +64,12 @@ func (w *SparkApplicationWrapper) Clone() *SparkApplicationWrapper {
 	return &SparkApplicationWrapper{*clone}
 }
 
+// UID sets the UID of the SparkApplication.
+func (w *SparkApplicationWrapper) UID(uid string) *SparkApplicationWrapper {
+	w.ObjectMeta.UID = types.UID(uid)
+	return w
+}
+
 // Image sets the container image for the SparkApplication.
 func (w *SparkApplicationWrapper) Image(image string) *SparkApplicationWrapper {
 	w.Spec.Image = new(image)
@@ -78,6 +85,12 @@ func (w *SparkApplicationWrapper) SparkVersion(version string) *SparkApplication
 // Suspend sets the suspend field of the SparkApplication.
 func (w *SparkApplicationWrapper) Suspend(suspend bool) *SparkApplicationWrapper {
 	w.Spec.Suspend = new(suspend)
+	return w
+}
+
+// ManagedBy sets the managedBy field of the SparkApplication.
+func (w *SparkApplicationWrapper) ManagedBy(managedBy string) *SparkApplicationWrapper {
+	w.Spec.ManagedBy = new(managedBy)
 	return w
 }
 
@@ -191,6 +204,18 @@ func (w *SparkApplicationWrapper) DriverTolerations(ts []corev1.Toleration) *Spa
 // DriverTemplate sets a pod template on the driver pod.
 func (w *SparkApplicationWrapper) DriverTemplate(t *corev1.PodTemplateSpec) *SparkApplicationWrapper {
 	w.Spec.Driver.Template = t
+	return w
+}
+
+// DriverInitContainers sets the role-level driver init containers.
+func (w *SparkApplicationWrapper) DriverInitContainers(containers ...corev1.Container) *SparkApplicationWrapper {
+	w.Spec.Driver.InitContainers = containers
+	return w
+}
+
+// ExecutorInitContainers sets the role-level executor init containers.
+func (w *SparkApplicationWrapper) ExecutorInitContainers(containers ...corev1.Container) *SparkApplicationWrapper {
+	w.Spec.Executor.InitContainers = containers
 	return w
 }
 

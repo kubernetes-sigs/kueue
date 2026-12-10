@@ -37,12 +37,12 @@ func TestUpdate(t *testing.T) {
 
 	seedFn := func(entry UsageLedgerEntry, found bool) UsageLedgerEntry {
 		if !found {
-			return UsageLedgerEntry{Resources: seeded, LastUpdate: seedTime, StatusAccounted: true}
+			return UsageLedgerEntry{Usage: seeded, LastUpdate: seedTime, StatusAccounted: true}
 		}
 		return entry
 	}
 	writerFn := func(entry UsageLedgerEntry, found bool) UsageLedgerEntry {
-		return UsageLedgerEntry{Resources: settled, LastUpdate: settleTime, StatusAccounted: entry.StatusAccounted}
+		return UsageLedgerEntry{Usage: settled, LastUpdate: settleTime, StatusAccounted: entry.StatusAccounted}
 	}
 
 	cases := map[string]struct {
@@ -52,17 +52,17 @@ func TestUpdate(t *testing.T) {
 	}{
 		"passes found=false and a zero entry when absent, stores the result": {
 			fn:        seedFn,
-			wantEntry: UsageLedgerEntry{Resources: seeded, LastUpdate: seedTime, StatusAccounted: true},
+			wantEntry: UsageLedgerEntry{Usage: seeded, LastUpdate: seedTime, StatusAccounted: true},
 		},
 		"passes the current entry when present": {
-			existing:  &UsageLedgerEntry{Resources: settled, LastUpdate: settleTime},
+			existing:  &UsageLedgerEntry{Usage: settled, LastUpdate: settleTime},
 			fn:        seedFn,
-			wantEntry: UsageLedgerEntry{Resources: settled, LastUpdate: settleTime},
+			wantEntry: UsageLedgerEntry{Usage: settled, LastUpdate: settleTime},
 		},
 		"a writer-style update preserves StatusAccounted": {
-			existing:  &UsageLedgerEntry{Resources: seeded, LastUpdate: seedTime, StatusAccounted: true},
+			existing:  &UsageLedgerEntry{Usage: seeded, LastUpdate: seedTime, StatusAccounted: true},
 			fn:        writerFn,
-			wantEntry: UsageLedgerEntry{Resources: settled, LastUpdate: settleTime, StatusAccounted: true},
+			wantEntry: UsageLedgerEntry{Usage: settled, LastUpdate: settleTime, StatusAccounted: true},
 		},
 	}
 	for name, tc := range cases {

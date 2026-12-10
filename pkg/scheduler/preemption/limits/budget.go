@@ -17,8 +17,6 @@ limitations under the License.
 package limits
 
 import (
-	"k8s.io/klog/v2"
-
 	schdcache "sigs.k8s.io/kueue/pkg/cache/scheduler"
 	"sigs.k8s.io/kueue/pkg/scheduler/preemption/policy"
 	"sigs.k8s.io/kueue/pkg/workload"
@@ -45,7 +43,8 @@ func (l *PreemptionLimiter) NewBudget() *PreemptionLimitBudget {
 // consumes, and returns those limits.
 //
 // If any limit has no budget left, it takes nothing and returns false along
-// with the strictest BlockingPreemptionLimit across the exhausted limits on target.
+// with the strictest BlockingPreemptionLimit across the exhausted limits on
+// target (breaking ties by lexicographically smaller limit name).
 func (b *PreemptionLimitBudget) TryConsume(
 	preemptor, target *workload.Info,
 	preemptorCQ, targetCQ *schdcache.ClusterQueueSnapshot,
@@ -59,25 +58,14 @@ func (b *PreemptionLimitBudget) TryConsume(
 		if b.remaining(limit, consumed.AggregationKey) > 0 {
 			continue
 		}
-		slotTime := b.limiter.snapshot.nextTimeSlot(limit, consumed.AggregationKey)
-		if slotTime == nil {
-			blockingLimit = &policy.BlockingPreemptionLimit{
-				Limit:       limit,
-				Aggregation: b.limiter.snapshot.aggregation(limit),
-			}
-			b.logSkipped(target, blockingLimit, consumed.AggregationKey)
-			return nil, blockingLimit, false
-		}
-		if blockingLimit == nil || slotTime.After(*blockingLimit.RetryAt) {
-			blockingLimit = &policy.BlockingPreemptionLimit{
-				Limit:       limit,
-				Aggregation: b.limiter.snapshot.aggregation(limit),
-				RetryAt:     slotTime,
-			}
-		}
+		blockingLimit = blockingLimit.Stricter(&policy.BlockingPreemptionLimit{
+			Limit:       limit,
+			Aggregation: b.limiter.aggregation(limit),
+			RetryAt:     b.limiter.nextTimeSlot(limit, consumed.AggregationKey),
+		})
 	}
 	if blockingLimit != nil {
-		b.logSkipped(target, blockingLimit, consumedLimits[blockingLimit.Limit].AggregationKey)
+		b.limiter.logSkipped(target, blockingLimit, consumedLimits[blockingLimit.Limit].AggregationKey)
 		return nil, blockingLimit, false
 	}
 	for limit, consumed := range consumedLimits {
@@ -86,24 +74,7 @@ func (b *PreemptionLimitBudget) TryConsume(
 	return consumedLimits, nil, true
 }
 
-func (b *PreemptionLimitBudget) logSkipped(
-	target *workload.Info,
-	blockingLimit *policy.BlockingPreemptionLimit,
-	aggregationKey policy.PreemptionLimitAggregationKey,
-) {
-	log := b.limiter.log.V(5)
-	if blockingLimit.RetryAt != nil {
-		log = log.WithValues("nextTimeSlot", *blockingLimit.RetryAt)
-	}
-	log.Info("Skipping preemption candidate exceeding a PreemptionLimit",
-		"candidate", klog.KObj(target.Obj),
-		"preemptionLimit", blockingLimit.Limit,
-		"aggregation", blockingLimit.Aggregation,
-		"aggregationKey", aggregationKey,
-	)
-}
-
 // remaining returns how many more preemptions can be taken from this budget for limit and aggregationKey.
 func (b *PreemptionLimitBudget) remaining(limit policy.PreemptionLimitReference, aggregationKey policy.PreemptionLimitAggregationKey) int32 {
-	return b.limiter.snapshot.allowance(limit, aggregationKey) - b.taken[limit][aggregationKey]
+	return b.limiter.allowance(limit, aggregationKey) - b.taken[limit][aggregationKey]
 }

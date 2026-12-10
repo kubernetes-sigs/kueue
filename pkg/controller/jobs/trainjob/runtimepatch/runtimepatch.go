@@ -14,19 +14,19 @@ See the License for the specific language governing permissions and
 limitations under the License.
 */
 
-package trainjob
+package runtimepatch
 
 import (
 	kftrainer "github.com/kubeflow/trainer/v2/pkg/apis/trainer/v1alpha1"
 )
 
-// KueueRuntimePatchManager is the manager name used for Kueue-owned TrainJob runtime patches.
-const KueueRuntimePatchManager = "kueue.x-k8s.io/manager"
+// KueueManagerName is the manager name used for Kueue-owned TrainJob runtime patches.
+const KueueManagerName = "kueue.x-k8s.io/manager"
 
-// KueueRuntimePatch returns the Kueue-managed RuntimePatch, if present.
-func KueueRuntimePatch(trainJob *kftrainer.TrainJob) *kftrainer.RuntimePatch {
+// KueueManaged returns the Kueue-managed RuntimePatch, if present.
+func KueueManaged(trainJob *kftrainer.TrainJob) *kftrainer.RuntimePatch {
 	for i := range trainJob.Spec.RuntimePatches {
-		if trainJob.Spec.RuntimePatches[i].Manager == KueueRuntimePatchManager {
+		if trainJob.Spec.RuntimePatches[i].Manager == KueueManagerName {
 			return &trainJob.Spec.RuntimePatches[i]
 		}
 	}

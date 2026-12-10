@@ -57,42 +57,31 @@ import (
 )
 
 func TestEnabled(t *testing.T) {
-	type args struct {
-		object metav1.Object
-	}
 	tests := map[string]struct {
-		args args
-		want bool
+		object metav1.Object
+		want   bool
 	}{
 		"NilObject": {},
 		"NilAnnotation": {
-			args: args{
-				object: &batchv1.Job{},
-			},
+			object: &batchv1.Job{},
 		},
 		"EmptyAnnotation": {
-			args: args{
-				object: &batchv1.Job{
-					Annotations: map[string]string{},
-				},
+			object: &batchv1.Job{
+				Annotations: map[string]string{},
 			},
 		},
 		"Enabled": {
-			args: args{
-				object: &batchv1.Job{
-					Annotations: map[string]string{
-						EnabledAnnotationKey: EnabledAnnotationValue,
-					},
+			object: &batchv1.Job{
+				Annotations: map[string]string{
+					EnabledAnnotationKey: EnabledAnnotationValue,
 				},
 			},
 			want: true,
 		},
 		"NotEnabled": {
-			args: args{
-				object: &batchv1.Job{
-					Annotations: map[string]string{
-						EnabledAnnotationKey: "True", // <-- value is case sensitive.
-					},
+			object: &batchv1.Job{
+				Annotations: map[string]string{
+					EnabledAnnotationKey: "True", // <-- value is case sensitive.
 				},
 			},
 		},
@@ -101,11 +90,11 @@ func TestEnabled(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			// Always false when feature is disabled.
 			features.SetFeatureGateDuringTest(t, features.ElasticJobsViaWorkloadSlices, false)
-			if got := Enabled(tt.args.object); got {
+			if got := Enabled(tt.object); got {
 				t.Error("Enabled() = true, want false when feature is not enabled")
 			}
 			features.SetFeatureGateDuringTest(t, features.ElasticJobsViaWorkloadSlices, true)
-			if got := Enabled(tt.args.object); got != tt.want {
+			if got := Enabled(tt.object); got != tt.want {
 				t.Errorf("Enabled() = %v, want %v", got, tt.want)
 			}
 		})
@@ -724,38 +713,29 @@ func TestPreviousAdmittedPodSetCounts(t *testing.T) {
 }
 
 func TestPreemptibleSliceKey(t *testing.T) {
-	type args struct {
-		wl *kueue.Workload
-	}
 	testReference := workload.NewReference("test", "test")
 	tests := map[string]struct {
-		args args
+		wl   *kueue.Workload
 		want *workload.Reference
 	}{
 		"NilAnnotations": {
-			args: args{
-				wl: &kueue.Workload{},
-			},
+			wl: &kueue.Workload{},
 		},
 		"EmptyAnnotations": {
-			args: args{
-				wl: &kueue.Workload{
-					Annotations: make(map[string]string),
-				},
+			wl: &kueue.Workload{
+				Annotations: make(map[string]string),
 			},
 		},
 		"Found": {
-			args: args{
-				wl: &kueue.Workload{
-					Annotations: map[string]string{WorkloadSliceReplacementFor: string(testReference)},
-				},
+			wl: &kueue.Workload{
+				Annotations: map[string]string{WorkloadSliceReplacementFor: string(testReference)},
 			},
 			want: &testReference,
 		},
 	}
 	for name, tt := range tests {
 		t.Run(name, func(t *testing.T) {
-			if diff := cmp.Diff(ReplacementForKey(tt.args.wl), tt.want); diff != "" {
+			if diff := cmp.Diff(ReplacementForKey(tt.wl), tt.want); diff != "" {
 				t.Errorf("ReplacementForKey() (-want,+got)\n:%s", diff)
 			}
 		})
@@ -789,84 +769,72 @@ func testWorkload(name, jobName string, jobUID types.UID, created time.Time) *ut
 }
 
 func TestFindNotFinishedWorkloads(t *testing.T) {
-	type args struct {
-		clnt         client.Client
-		jobObject    client.Object
-		jobObjectGVK schema.GroupVersionKind
-	}
-
 	// test "constants".
 	now := time.Now()
 	errListWorkloads := errors.New("list workloads failed")
 
 	// test cases.
 	tests := map[string]struct {
-		args    args
-		want    []kueue.Workload
-		wantErr error
+		clnt         client.Client
+		jobObject    client.Object
+		jobObjectGVK schema.GroupVersionKind
+		want         []kueue.Workload
+		wantErr      error
 	}{
 		"ListFailure": {
-			args: args{
-				clnt: utiltesting.NewClientBuilder().WithInterceptorFuncs(interceptor.Funcs{
-					List: func(_ context.Context, _ client.WithWatch, objs client.ObjectList, _ ...client.ListOption) error {
-						if _, ok := objs.(*kueue.WorkloadList); ok {
-							return errListWorkloads
-						}
-						return nil
-					},
-				}).Build(),
-				jobObject:    testJobObject,
-				jobObjectGVK: testJobGVK,
-			},
-			wantErr: errListWorkloads,
+			clnt: utiltesting.NewClientBuilder().WithInterceptorFuncs(interceptor.Funcs{
+				List: func(_ context.Context, _ client.WithWatch, objs client.ObjectList, _ ...client.ListOption) error {
+					if _, ok := objs.(*kueue.WorkloadList); ok {
+						return errListWorkloads
+					}
+					return nil
+				},
+			}).Build(),
+			jobObject:    testJobObject,
+			jobObjectGVK: testJobGVK,
+			wantErr:      errListWorkloads,
 		},
 		"EmptyList": {
-			args: args{
-				clnt:         testWorkloadClientBuilder().Build(),
-				jobObject:    testJobObject,
-				jobObjectGVK: testJobGVK,
-			},
-			want: []kueue.Workload{},
+			clnt:         testWorkloadClientBuilder().Build(),
+			jobObject:    testJobObject,
+			jobObjectGVK: testJobGVK,
+			want:         []kueue.Workload{},
 		},
 		"SortedAndFiltered": {
-			args: args{
-				clnt: testWorkloadClientBuilder().WithLists(&kueue.WorkloadList{
-					Items: []kueue.Workload{
-						*testWorkload("test-2", testJobObject.Name, testJobObject.UID, now).ResourceVersion("200").Obj(),
-						*testWorkload("test-1", testJobObject.Name, testJobObject.UID, now.Add(-time.Minute)).ResourceVersion("100").Obj(),
-						*testWorkload("test-0", testJobObject.Name, testJobObject.UID, now.Add(-time.Hour)).ResourceVersion("10").Finished().Obj(),
-						*testWorkload("test-4", "some-other-job", uuid.NewUUID(), now).ResourceVersion("100").Obj(),
-					},
-				}).Build(),
-				jobObject:    testJobObject,
-				jobObjectGVK: testJobGVK,
-			},
+			clnt: testWorkloadClientBuilder().WithLists(&kueue.WorkloadList{
+				Items: []kueue.Workload{
+					*testWorkload("test-2", testJobObject.Name, testJobObject.UID, now).ResourceVersion("200").Obj(),
+					*testWorkload("test-1", testJobObject.Name, testJobObject.UID, now.Add(-time.Minute)).ResourceVersion("100").Obj(),
+					*testWorkload("test-0", testJobObject.Name, testJobObject.UID, now.Add(-time.Hour)).ResourceVersion("10").Finished().Obj(),
+					*testWorkload("test-4", "some-other-job", uuid.NewUUID(), now).ResourceVersion("100").Obj(),
+				},
+			}).Build(),
+			jobObject:    testJobObject,
+			jobObjectGVK: testJobGVK,
 			want: []kueue.Workload{
 				*testWorkload("test-1", testJobObject.Name, testJobObject.UID, now.Add(-time.Minute)).ResourceVersion("100").Obj(),
 				*testWorkload("test-2", testJobObject.Name, testJobObject.UID, now).ResourceVersion("200").Obj(),
 			},
 		},
 		"TwoActiveWorkloads_WithoutTimestampCollision": {
-			args: args{
-				clnt: testWorkloadClientBuilder().WithLists(&kueue.WorkloadList{
-					// Note: the workloads names and order is deliberate to assert that workloads are sorted
-					// by creating timestamp and then (on collision) by the tiebreaker.
-					//
-					// Also note: we are deliberately using identical resourceVersion value to emphasize that
-					// resourceVersion comes into play only with creationTimestamp collision.
-					Items: []kueue.Workload{
-						*testWorkload("test-22", testJobObject.Name, testJobObject.UID, now).
-							ResourceVersion("200").
-							Annotation(WorkloadSliceReplacementFor, string(workload.NewReference("default", "test-21"))).
-							Obj(),
-						*testWorkload("test-21", testJobObject.Name, testJobObject.UID, now.Add(-time.Second)).
-							ResourceVersion("100").
-							Obj(),
-					},
-				}).Build(),
-				jobObject:    testJobObject,
-				jobObjectGVK: testJobGVK,
-			},
+			clnt: testWorkloadClientBuilder().WithLists(&kueue.WorkloadList{
+				// Note: the workloads names and order is deliberate to assert that workloads are sorted
+				// by creating timestamp and then (on collision) by the tiebreaker.
+				//
+				// Also note: we are deliberately using identical resourceVersion value to emphasize that
+				// resourceVersion comes into play only with creationTimestamp collision.
+				Items: []kueue.Workload{
+					*testWorkload("test-22", testJobObject.Name, testJobObject.UID, now).
+						ResourceVersion("200").
+						Annotation(WorkloadSliceReplacementFor, string(workload.NewReference("default", "test-21"))).
+						Obj(),
+					*testWorkload("test-21", testJobObject.Name, testJobObject.UID, now.Add(-time.Second)).
+						ResourceVersion("100").
+						Obj(),
+				},
+			}).Build(),
+			jobObject:    testJobObject,
+			jobObjectGVK: testJobGVK,
 			want: []kueue.Workload{
 				*testWorkload("test-21", testJobObject.Name, testJobObject.UID, now.Add(-time.Second)).
 					ResourceVersion("100").
@@ -878,24 +846,22 @@ func TestFindNotFinishedWorkloads(t *testing.T) {
 			},
 		},
 		"TwoActiveWorkloads_TimestampCollision": {
-			args: args{
-				clnt: testWorkloadClientBuilder().WithLists(&kueue.WorkloadList{
-					// Note: the workloads names and order is deliberate to assert that workloads are sorted
-					// by creating timestamp and then (on collision) by the tiebreaker.
-					Items: []kueue.Workload{
-						*testWorkload("test-22", testJobObject.Name, testJobObject.UID, now).
-							ResourceVersion("200").
-							Annotation(WorkloadSliceReplacementFor, string(workload.NewReference("default", "test-21"))).
-							Obj(),
-						*testWorkload("test-21", testJobObject.Name, testJobObject.UID, now).
-							ResourceVersion("100").
-							Annotation(WorkloadSliceReplacementFor, string(workload.NewReference("default", "test-20"))).
-							Obj(),
-					},
-				}).Build(),
-				jobObject:    testJobObject,
-				jobObjectGVK: testJobGVK,
-			},
+			clnt: testWorkloadClientBuilder().WithLists(&kueue.WorkloadList{
+				// Note: the workloads names and order is deliberate to assert that workloads are sorted
+				// by creating timestamp and then (on collision) by the tiebreaker.
+				Items: []kueue.Workload{
+					*testWorkload("test-22", testJobObject.Name, testJobObject.UID, now).
+						ResourceVersion("200").
+						Annotation(WorkloadSliceReplacementFor, string(workload.NewReference("default", "test-21"))).
+						Obj(),
+					*testWorkload("test-21", testJobObject.Name, testJobObject.UID, now).
+						ResourceVersion("100").
+						Annotation(WorkloadSliceReplacementFor, string(workload.NewReference("default", "test-20"))).
+						Obj(),
+				},
+			}).Build(),
+			jobObject:    testJobObject,
+			jobObjectGVK: testJobGVK,
 			want: []kueue.Workload{
 				*testWorkload("test-21", testJobObject.Name, testJobObject.UID, now).
 					ResourceVersion("100").
@@ -913,23 +879,21 @@ func TestFindNotFinishedWorkloads(t *testing.T) {
 		// v2 was finished), the comparator must return 0 rather than 1 in both
 		// directions, which would violate the antisymmetry required by slices.SortFunc.
 		"TwoActiveWorkloads_TimestampCollision_NeitherReplacesOther": {
-			args: args{
-				clnt: testWorkloadClientBuilder().WithLists(&kueue.WorkloadList{
-					Items: []kueue.Workload{
-						// test-23 (v3) has ReplacementFor pointing to test-22 (v2), not test-21 (v1).
-						*testWorkload("test-23", testJobObject.Name, testJobObject.UID, now).
-							ResourceVersion("300").
-							Annotation(WorkloadSliceReplacementFor, string(workload.NewReference("default", "test-22"))).
-							Obj(),
-						// test-21 (v1) has no ReplacementFor annotation (it was the first slice).
-						*testWorkload("test-21", testJobObject.Name, testJobObject.UID, now).
-							ResourceVersion("100").
-							Obj(),
-					},
-				}).Build(),
-				jobObject:    testJobObject,
-				jobObjectGVK: testJobGVK,
-			},
+			clnt: testWorkloadClientBuilder().WithLists(&kueue.WorkloadList{
+				Items: []kueue.Workload{
+					// test-23 (v3) has ReplacementFor pointing to test-22 (v2), not test-21 (v1).
+					*testWorkload("test-23", testJobObject.Name, testJobObject.UID, now).
+						ResourceVersion("300").
+						Annotation(WorkloadSliceReplacementFor, string(workload.NewReference("default", "test-22"))).
+						Obj(),
+					// test-21 (v1) has no ReplacementFor annotation (it was the first slice).
+					*testWorkload("test-21", testJobObject.Name, testJobObject.UID, now).
+						ResourceVersion("100").
+						Obj(),
+				},
+			}).Build(),
+			jobObject:    testJobObject,
+			jobObjectGVK: testJobGVK,
 			// Both workloads should be returned without a panic.
 			// Since neither replaces the other, the comparator returns 0 (equal).
 			want: []kueue.Workload{
@@ -946,7 +910,7 @@ func TestFindNotFinishedWorkloads(t *testing.T) {
 	for name, tt := range tests {
 		t.Run(name, func(t *testing.T) {
 			ctx, _ := utiltesting.ContextWithLog(t)
-			got, err := FindNotFinishedWorkloads(ctx, tt.args.clnt, tt.args.jobObject, tt.args.jobObjectGVK)
+			got, err := FindNotFinishedWorkloads(ctx, tt.clnt, tt.jobObject, tt.jobObjectGVK)
 			if diff := cmp.Diff(tt.wantErr, err, cmpopts.EquateErrors()); diff != "" {
 				t.Errorf("FindActiveSlices() error (-want,+got):\n%s", diff)
 				return
@@ -959,18 +923,6 @@ func TestFindNotFinishedWorkloads(t *testing.T) {
 }
 
 func TestEnsureWorkloadSlices(t *testing.T) {
-	type args struct {
-		clnt         client.Client
-		jobPodSets   []kueue.PodSet
-		jobObject    client.Object
-		jobObjectGVK schema.GroupVersionKind
-	}
-	type want struct {
-		workload          *kueue.Workload
-		compatible        bool
-		error             error
-		finishedWorkloads map[string]string
-	}
 	now := time.Now()
 	fakeClock := testingclock.NewFakeClock(now)
 	fiveMinutesAgo := now.Add(-5 * time.Minute)
@@ -980,180 +932,137 @@ func TestEnsureWorkloadSlices(t *testing.T) {
 	errTest := errors.New("test error")
 
 	tests := map[string]struct {
-		args args
-		want want
+		clnt                  client.Client
+		jobPodSets            []kueue.PodSet
+		jobObject             client.Object
+		jobObjectGVK          schema.GroupVersionKind
+		wantWorkload          *kueue.Workload
+		wantCompatible        bool
+		wantErr               error
+		wantFinishedWorkloads map[string]string
 	}{
 		"FailedListWorkloads": {
-			args: args{
-				clnt: func() client.Client {
-					listCalls := 0
-					return testWorkloadClientBuilder().
-						WithInterceptorFuncs(interceptor.Funcs{
-							List: func(ctx context.Context, c client.WithWatch, obj client.ObjectList, opts ...client.ListOption) error {
-								listCalls++
-								if listCalls == 1 {
-									return errTest
-								}
-								return c.List(ctx, obj, opts...)
-							},
-						}).
-						Build()
-				}(),
-				jobObject:    testJobObject,
-				jobObjectGVK: testJobGVK,
-			},
-			want: want{
-				error:      errTest,
-				compatible: true,
-			},
+			clnt: func() client.Client {
+				listCalls := 0
+				return testWorkloadClientBuilder().
+					WithInterceptorFuncs(interceptor.Funcs{
+						List: func(ctx context.Context, c client.WithWatch, obj client.ObjectList, opts ...client.ListOption) error {
+							listCalls++
+							if listCalls == 1 {
+								return errTest
+							}
+							return c.List(ctx, obj, opts...)
+						},
+					}).
+					Build()
+			}(),
+			jobObject:      testJobObject,
+			jobObjectGVK:   testJobGVK,
+			wantErr:        errTest,
+			wantCompatible: true,
 		},
 		// No workloads.
 		"NoWorkloadSlices": {
-			args: args{
-				clnt:         testWorkloadClientBuilder().Build(),
-				jobObject:    testJobObject,
-				jobObjectGVK: testJobGVK,
-			},
-			want: want{
-				compatible: true,
-			},
+			clnt:           testWorkloadClientBuilder().Build(),
+			jobObject:      testJobObject,
+			jobObjectGVK:   testJobGVK,
+			wantCompatible: true,
 		},
 		// One workload.
 		"OneWorkloadSlice_IncompatibleWithJob": {
-			args: args{
-				clnt: testWorkloadClientBuilder().WithObjects(
-					utiltestingapi.MakeWorkload(testJobObject.Name+"-1", testJobObject.Namespace).
-						OwnerReference(testJobGVK, testJobObject.Name, string(testJobObject.UID)).
-						ResourceVersion("1").
-						PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 1).Request(corev1.ResourceCPU, "1").Obj()).
-						Obj()).Build(),
-				jobPodSets:   []kueue.PodSet{*utiltestingapi.MakePodSet("different-name", 1).Request(corev1.ResourceCPU, "1").Obj()},
-				jobObject:    testJobObject,
-				jobObjectGVK: testJobGVK,
-			},
-		},
-		"OneWorkloadSlice_CurrentWorkload": {
-			args: args{
-				clnt: testWorkloadClientBuilder().WithObjects(
-					utiltestingapi.MakeWorkload(testJobObject.Name+"-1", testJobObject.Namespace).
-						OwnerReference(testJobGVK, testJobObject.Name, string(testJobObject.UID)).
-						ResourceVersion("1").
-						PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 1).Request(corev1.ResourceCPU, "1").Obj()).
-						Obj()).Build(),
-				jobPodSets:   []kueue.PodSet{*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 1).Request(corev1.ResourceCPU, "1").Obj()},
-				jobObject:    testJobObject,
-				jobObjectGVK: testJobGVK,
-			},
-			want: want{
-				workload: utiltestingapi.MakeWorkload(testJobObject.Name+"-1", testJobObject.Namespace).
+			clnt: testWorkloadClientBuilder().WithObjects(
+				utiltestingapi.MakeWorkload(testJobObject.Name+"-1", testJobObject.Namespace).
 					OwnerReference(testJobGVK, testJobObject.Name, string(testJobObject.UID)).
 					ResourceVersion("1").
 					PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 1).Request(corev1.ResourceCPU, "1").Obj()).
-					Obj(),
-				compatible: true,
-			},
+					Obj()).Build(),
+			jobPodSets:   []kueue.PodSet{*utiltestingapi.MakePodSet("different-name", 1).Request(corev1.ResourceCPU, "1").Obj()},
+			jobObject:    testJobObject,
+			jobObjectGVK: testJobGVK,
+		},
+		"OneWorkloadSlice_CurrentWorkload": {
+			clnt: testWorkloadClientBuilder().WithObjects(
+				utiltestingapi.MakeWorkload(testJobObject.Name+"-1", testJobObject.Namespace).
+					OwnerReference(testJobGVK, testJobObject.Name, string(testJobObject.UID)).
+					ResourceVersion("1").
+					PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 1).Request(corev1.ResourceCPU, "1").Obj()).
+					Obj()).Build(),
+			jobPodSets:   []kueue.PodSet{*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 1).Request(corev1.ResourceCPU, "1").Obj()},
+			jobObject:    testJobObject,
+			jobObjectGVK: testJobGVK,
+			wantWorkload: utiltestingapi.MakeWorkload(testJobObject.Name+"-1", testJobObject.Namespace).
+				OwnerReference(testJobGVK, testJobObject.Name, string(testJobObject.UID)).
+				ResourceVersion("1").
+				PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 1).Request(corev1.ResourceCPU, "1").Obj()).
+				Obj(),
+			wantCompatible: true,
 		},
 		"OneWorkloadSlice_ReservedQuota_ScaleUp": {
-			args: args{
-				clnt: testWorkloadClientBuilder().WithObjects(
-					utiltestingapi.MakeWorkload(testJobObject.Name+"-1", testJobObject.Namespace).
-						OwnerReference(testJobGVK, testJobObject.Name, string(testJobObject.UID)).
-						ResourceVersion("1").
-						PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 1).Request(corev1.ResourceCPU, "1").Obj()).
-						ReserveQuotaAt(utiltestingapi.MakeAdmission("default").PodSets(utiltestingapi.MakePodSetAssignment(kueue.DefaultPodSetName).Assignment(corev1.ResourceCPU, "default", "1").Obj()).Obj(), now).
-						Obj()).Build(),
-				jobPodSets:   []kueue.PodSet{*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 3).Request(corev1.ResourceCPU, "1").Obj()},
-				jobObject:    testJobObject,
-				jobObjectGVK: testJobGVK,
-			},
-			want: want{
-				compatible: true,
-			},
+			clnt: testWorkloadClientBuilder().WithObjects(
+				utiltestingapi.MakeWorkload(testJobObject.Name+"-1", testJobObject.Namespace).
+					OwnerReference(testJobGVK, testJobObject.Name, string(testJobObject.UID)).
+					ResourceVersion("1").
+					PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 1).Request(corev1.ResourceCPU, "1").Obj()).
+					ReserveQuotaAt(utiltestingapi.MakeAdmission("default").PodSets(utiltestingapi.MakePodSetAssignment(kueue.DefaultPodSetName).Assignment(corev1.ResourceCPU, "default", "1").Obj()).Obj(), now).
+					Obj()).Build(),
+			jobPodSets:     []kueue.PodSet{*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 3).Request(corev1.ResourceCPU, "1").Obj()},
+			jobObject:      testJobObject,
+			jobObjectGVK:   testJobGVK,
+			wantCompatible: true,
 		},
 		"OneWorkloadSlice_ReservedQuota_ScaleUp_MultiplePodSets": {
-			args: args{
-				clnt: testWorkloadClientBuilder().WithObjects(
-					utiltestingapi.MakeWorkload(testJobObject.Name+"-1", testJobObject.Namespace).
-						OwnerReference(testJobGVK, testJobObject.Name, string(testJobObject.UID)).
-						ResourceVersion("1").
+			clnt: testWorkloadClientBuilder().WithObjects(
+				utiltestingapi.MakeWorkload(testJobObject.Name+"-1", testJobObject.Namespace).
+					OwnerReference(testJobGVK, testJobObject.Name, string(testJobObject.UID)).
+					ResourceVersion("1").
+					PodSets(
+						*utiltestingapi.MakePodSet("scale-up", 3).Request(corev1.ResourceCPU, "1").Obj(),
+						*utiltestingapi.MakePodSet("scale-down", 3).Request(corev1.ResourceCPU, "1").Obj(),
+						*utiltestingapi.MakePodSet("stay-the-same", 3).Request(corev1.ResourceCPU, "1").Obj(),
+					).
+					ReserveQuotaAt(utiltestingapi.MakeAdmission("default").
 						PodSets(
-							*utiltestingapi.MakePodSet("scale-up", 3).Request(corev1.ResourceCPU, "1").Obj(),
-							*utiltestingapi.MakePodSet("scale-down", 3).Request(corev1.ResourceCPU, "1").Obj(),
-							*utiltestingapi.MakePodSet("stay-the-same", 3).Request(corev1.ResourceCPU, "1").Obj(),
+							utiltestingapi.MakePodSetAssignment("scaled-up").Assignment(corev1.ResourceCPU, "default", "1").Count(3).Obj(),
+							utiltestingapi.MakePodSetAssignment("scale-down").Assignment(corev1.ResourceCPU, "default", "1").Count(3).Obj(),
+							utiltestingapi.MakePodSetAssignment("stay-the-same").Assignment(corev1.ResourceCPU, "default", "1").Count(3).Obj(),
 						).
-						ReserveQuotaAt(utiltestingapi.MakeAdmission("default").
-							PodSets(
-								utiltestingapi.MakePodSetAssignment("scaled-up").Assignment(corev1.ResourceCPU, "default", "1").Count(3).Obj(),
-								utiltestingapi.MakePodSetAssignment("scale-down").Assignment(corev1.ResourceCPU, "default", "1").Count(3).Obj(),
-								utiltestingapi.MakePodSetAssignment("stay-the-same").Assignment(corev1.ResourceCPU, "default", "1").Count(3).Obj(),
-							).
-							Obj(), now).
-						Obj()).Build(),
-				jobPodSets: []kueue.PodSet{
-					*utiltestingapi.MakePodSet("scale-up", 4).Request(corev1.ResourceCPU, "1").Obj(),      // <-- scaled-up.
-					*utiltestingapi.MakePodSet("stay-the-same", 3).Request(corev1.ResourceCPU, "1").Obj(), // <-- stayed the same.
-					*utiltestingapi.MakePodSet("scale-down", 1).Request(corev1.ResourceCPU, "1").Obj(),    // <-- scaled-down.
-				},
-				jobObject:    testJobObject,
-				jobObjectGVK: testJobGVK,
+						Obj(), now).
+					Obj()).Build(),
+			jobPodSets: []kueue.PodSet{
+				*utiltestingapi.MakePodSet("scale-up", 4).Request(corev1.ResourceCPU, "1").Obj(),      // <-- scaled-up.
+				*utiltestingapi.MakePodSet("stay-the-same", 3).Request(corev1.ResourceCPU, "1").Obj(), // <-- stayed the same.
+				*utiltestingapi.MakePodSet("scale-down", 1).Request(corev1.ResourceCPU, "1").Obj(),    // <-- scaled-down.
 			},
-			want: want{
-				compatible: true,
-			},
+			jobObject:      testJobObject,
+			jobObjectGVK:   testJobGVK,
+			wantCompatible: true,
 		},
 		"OneWorkloadSlice_ReservedQuota_ScaleDown": {
-			args: args{
-				clnt: testWorkloadClientBuilder().WithObjects(
-					utiltestingapi.MakeWorkload(testJobObject.Name+"-1", testJobObject.Namespace).
-						OwnerReference(testJobGVK, testJobObject.Name, string(testJobObject.UID)).
-						ResourceVersion("1").
-						PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 3).Request(corev1.ResourceCPU, "1").Obj()).
-						ReserveQuotaAt(utiltestingapi.MakeAdmission("default").PodSets(utiltestingapi.MakePodSetAssignment(kueue.DefaultPodSetName).Assignment(corev1.ResourceCPU, "default", "1").Count(3).Obj()).Obj(), now).
-						Obj()).Build(),
-				jobPodSets:   []kueue.PodSet{*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 1).Request(corev1.ResourceCPU, "1").Obj()},
-				jobObject:    testJobObject,
-				jobObjectGVK: testJobGVK,
-			},
-			want: want{
-				compatible: true,
-				workload: utiltestingapi.MakeWorkload(testJobObject.Name+"-1", testJobObject.Namespace).
+			clnt: testWorkloadClientBuilder().WithObjects(
+				utiltestingapi.MakeWorkload(testJobObject.Name+"-1", testJobObject.Namespace).
 					OwnerReference(testJobGVK, testJobObject.Name, string(testJobObject.UID)).
-					ResourceVersion("2").
-					PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 1).Request(corev1.ResourceCPU, "1").Obj()).
+					ResourceVersion("1").
+					PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 3).Request(corev1.ResourceCPU, "1").Obj()).
 					ReserveQuotaAt(utiltestingapi.MakeAdmission("default").PodSets(utiltestingapi.MakePodSetAssignment(kueue.DefaultPodSetName).Assignment(corev1.ResourceCPU, "default", "1").Count(3).Obj()).Obj(), now).
-					Obj(),
-			},
+					Obj()).Build(),
+			jobPodSets:     []kueue.PodSet{*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 1).Request(corev1.ResourceCPU, "1").Obj()},
+			jobObject:      testJobObject,
+			jobObjectGVK:   testJobGVK,
+			wantCompatible: true,
+			wantWorkload: utiltestingapi.MakeWorkload(testJobObject.Name+"-1", testJobObject.Namespace).
+				OwnerReference(testJobGVK, testJobObject.Name, string(testJobObject.UID)).
+				ResourceVersion("2").
+				PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 1).Request(corev1.ResourceCPU, "1").Obj()).
+				ReserveQuotaAt(utiltestingapi.MakeAdmission("default").PodSets(utiltestingapi.MakePodSetAssignment(kueue.DefaultPodSetName).Assignment(corev1.ResourceCPU, "default", "1").Count(3).Obj()).Obj(), now).
+				Obj(),
 		},
 		"OneWorkloadSlice_ReservedQuota_ScaleDown_MultiplePodSets": {
-			args: args{
-				clnt: testWorkloadClientBuilder().WithObjects(
-					utiltestingapi.MakeWorkload(testJobObject.Name+"-1", testJobObject.Namespace).
-						OwnerReference(testJobGVK, testJobObject.Name, string(testJobObject.UID)).
-						ResourceVersion("1").
-						PodSets(
-							*utiltestingapi.MakePodSet("scale-down", 3).Request(corev1.ResourceCPU, "1").Obj(),
-							*utiltestingapi.MakePodSet("stay-the-same", 3).Request(corev1.ResourceCPU, "1").Obj()).
-						ReserveQuotaAt(utiltestingapi.MakeAdmission("default").
-							PodSets(
-								utiltestingapi.MakePodSetAssignment("scale-down").Assignment(corev1.ResourceCPU, "default", "1").Count(3).Obj(),
-								utiltestingapi.MakePodSetAssignment("stay-the-same").Assignment(corev1.ResourceCPU, "default", "1").Count(3).Obj(),
-							).
-							Obj(), now).
-						Obj()).Build(),
-				jobPodSets: []kueue.PodSet{
-					*utiltestingapi.MakePodSet("scale-down", 1).Request(corev1.ResourceCPU, "1").Obj(),    // <-- scaled-down.
-					*utiltestingapi.MakePodSet("stay-the-same", 3).Request(corev1.ResourceCPU, "1").Obj(), // <-- stayed the same.
-				},
-				jobObject:    testJobObject,
-				jobObjectGVK: testJobGVK,
-			},
-			want: want{
-				compatible: true,
-				workload: utiltestingapi.MakeWorkload(testJobObject.Name+"-1", testJobObject.Namespace).
+			clnt: testWorkloadClientBuilder().WithObjects(
+				utiltestingapi.MakeWorkload(testJobObject.Name+"-1", testJobObject.Namespace).
 					OwnerReference(testJobGVK, testJobObject.Name, string(testJobObject.UID)).
-					ResourceVersion("2").
+					ResourceVersion("1").
 					PodSets(
-						*utiltestingapi.MakePodSet("scale-down", 1).Request(corev1.ResourceCPU, "1").Obj(),
+						*utiltestingapi.MakePodSet("scale-down", 3).Request(corev1.ResourceCPU, "1").Obj(),
 						*utiltestingapi.MakePodSet("stay-the-same", 3).Request(corev1.ResourceCPU, "1").Obj()).
 					ReserveQuotaAt(utiltestingapi.MakeAdmission("default").
 						PodSets(
@@ -1161,562 +1070,515 @@ func TestEnsureWorkloadSlices(t *testing.T) {
 							utiltestingapi.MakePodSetAssignment("stay-the-same").Assignment(corev1.ResourceCPU, "default", "1").Count(3).Obj(),
 						).
 						Obj(), now).
-					Obj(),
+					Obj()).Build(),
+			jobPodSets: []kueue.PodSet{
+				*utiltestingapi.MakePodSet("scale-down", 1).Request(corev1.ResourceCPU, "1").Obj(),    // <-- scaled-down.
+				*utiltestingapi.MakePodSet("stay-the-same", 3).Request(corev1.ResourceCPU, "1").Obj(), // <-- stayed the same.
 			},
+			jobObject:      testJobObject,
+			jobObjectGVK:   testJobGVK,
+			wantCompatible: true,
+			wantWorkload: utiltestingapi.MakeWorkload(testJobObject.Name+"-1", testJobObject.Namespace).
+				OwnerReference(testJobGVK, testJobObject.Name, string(testJobObject.UID)).
+				ResourceVersion("2").
+				PodSets(
+					*utiltestingapi.MakePodSet("scale-down", 1).Request(corev1.ResourceCPU, "1").Obj(),
+					*utiltestingapi.MakePodSet("stay-the-same", 3).Request(corev1.ResourceCPU, "1").Obj()).
+				ReserveQuotaAt(utiltestingapi.MakeAdmission("default").
+					PodSets(
+						utiltestingapi.MakePodSetAssignment("scale-down").Assignment(corev1.ResourceCPU, "default", "1").Count(3).Obj(),
+						utiltestingapi.MakePodSetAssignment("stay-the-same").Assignment(corev1.ResourceCPU, "default", "1").Count(3).Obj(),
+					).
+					Obj(), now).
+				Obj(),
 		},
 		"OneWorkloadSlice_UnreservedQuota_ScaleUp": {
-			args: args{
-				clnt: testWorkloadClientBuilder().WithObjects(
-					utiltestingapi.MakeWorkload(testJobObject.Name+"-1", testJobObject.Namespace).
-						OwnerReference(testJobGVK, testJobObject.Name, string(testJobObject.UID)).
-						ResourceVersion("1").
-						PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 1).Request(corev1.ResourceCPU, "1").Obj()).
-						Obj()).Build(),
-				jobPodSets:   []kueue.PodSet{*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 3).Request(corev1.ResourceCPU, "1").Obj()},
-				jobObject:    testJobObject,
-				jobObjectGVK: testJobGVK,
-			},
-			want: want{
-				compatible: true,
-				workload: utiltestingapi.MakeWorkload(testJobObject.Name+"-1", testJobObject.Namespace).
+			clnt: testWorkloadClientBuilder().WithObjects(
+				utiltestingapi.MakeWorkload(testJobObject.Name+"-1", testJobObject.Namespace).
 					OwnerReference(testJobGVK, testJobObject.Name, string(testJobObject.UID)).
-					ResourceVersion("2").
-					PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 3).Request(corev1.ResourceCPU, "1").Obj()).
-					Obj(),
-			},
+					ResourceVersion("1").
+					PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 1).Request(corev1.ResourceCPU, "1").Obj()).
+					Obj()).Build(),
+			jobPodSets:     []kueue.PodSet{*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 3).Request(corev1.ResourceCPU, "1").Obj()},
+			jobObject:      testJobObject,
+			jobObjectGVK:   testJobGVK,
+			wantCompatible: true,
+			wantWorkload: utiltestingapi.MakeWorkload(testJobObject.Name+"-1", testJobObject.Namespace).
+				OwnerReference(testJobGVK, testJobObject.Name, string(testJobObject.UID)).
+				ResourceVersion("2").
+				PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 3).Request(corev1.ResourceCPU, "1").Obj()).
+				Obj(),
 		},
 		"OneWorkloadSlice_UnreservedQuota_ScaleDown": {
-			args: args{
-				clnt: testWorkloadClientBuilder().WithObjects(
-					utiltestingapi.MakeWorkload(testJobObject.Name+"-1", testJobObject.Namespace).
-						OwnerReference(testJobGVK, testJobObject.Name, string(testJobObject.UID)).
-						ResourceVersion("1").
-						PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 3).Request(corev1.ResourceCPU, "1").Obj()).
-						Obj()).Build(),
-				jobPodSets:   []kueue.PodSet{*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 1).Request(corev1.ResourceCPU, "1").Obj()},
-				jobObject:    testJobObject,
-				jobObjectGVK: testJobGVK,
-			},
-			want: want{
-				compatible: true,
-				workload: utiltestingapi.MakeWorkload(testJobObject.Name+"-1", testJobObject.Namespace).
+			clnt: testWorkloadClientBuilder().WithObjects(
+				utiltestingapi.MakeWorkload(testJobObject.Name+"-1", testJobObject.Namespace).
 					OwnerReference(testJobGVK, testJobObject.Name, string(testJobObject.UID)).
-					ResourceVersion("2").
-					PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 1).Request(corev1.ResourceCPU, "1").Obj()).
-					Obj(),
-			},
+					ResourceVersion("1").
+					PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 3).Request(corev1.ResourceCPU, "1").Obj()).
+					Obj()).Build(),
+			jobPodSets:     []kueue.PodSet{*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 1).Request(corev1.ResourceCPU, "1").Obj()},
+			jobObject:      testJobObject,
+			jobObjectGVK:   testJobGVK,
+			wantCompatible: true,
+			wantWorkload: utiltestingapi.MakeWorkload(testJobObject.Name+"-1", testJobObject.Namespace).
+				OwnerReference(testJobGVK, testJobObject.Name, string(testJobObject.UID)).
+				ResourceVersion("2").
+				PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 1).Request(corev1.ResourceCPU, "1").Obj()).
+				Obj(),
 		},
 		"OneWorkloadSlice_UpdateFailure": {
-			args: args{
-				clnt: testWorkloadClientBuilder().WithObjects(
-					utiltestingapi.MakeWorkload(testJobObject.Name+"-1", testJobObject.Namespace).
-						OwnerReference(testJobGVK, testJobObject.Name, string(testJobObject.UID)).
-						ResourceVersion("1").
-						PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 3).Request(corev1.ResourceCPU, "1").Obj()).
-						Obj()).WithInterceptorFuncs(interceptor.Funcs{
-					Update: func(ctx context.Context, client client.WithWatch, obj client.Object, opts ...client.UpdateOption) error {
-						return errTest
-					}}).Build(),
-				jobPodSets:   []kueue.PodSet{*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 1).Request(corev1.ResourceCPU, "1").Obj()},
-				jobObject:    testJobObject,
-				jobObjectGVK: testJobGVK,
-			},
-			want: want{
-				error:      errTest,
-				compatible: true,
-			},
+			clnt: testWorkloadClientBuilder().WithObjects(
+				utiltestingapi.MakeWorkload(testJobObject.Name+"-1", testJobObject.Namespace).
+					OwnerReference(testJobGVK, testJobObject.Name, string(testJobObject.UID)).
+					ResourceVersion("1").
+					PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 3).Request(corev1.ResourceCPU, "1").Obj()).
+					Obj()).WithInterceptorFuncs(interceptor.Funcs{
+				Update: func(ctx context.Context, client client.WithWatch, obj client.Object, opts ...client.UpdateOption) error {
+					return errTest
+				}}).Build(),
+			jobPodSets:     []kueue.PodSet{*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 1).Request(corev1.ResourceCPU, "1").Obj()},
+			jobObject:      testJobObject,
+			jobObjectGVK:   testJobGVK,
+			wantErr:        errTest,
+			wantCompatible: true,
 		},
 		//
 		"TwoWorkloads_BothUnreserved_NewIsCurrent": {
-			args: args{
-				clnt: testWorkloadClientBuilder().WithObjects(
-					utiltestingapi.MakeWorkload(testJobObject.Name+"-1", testJobObject.Namespace).
-						OwnerReference(testJobGVK, testJobObject.Name, string(testJobObject.UID)).
-						ResourceVersion("1").
-						Creation(fiveMinutesAgo).
-						PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 1).Request(corev1.ResourceCPU, "1").Obj()).
-						Obj(),
-					utiltestingapi.MakeWorkload(testJobObject.Name+"-2", testJobObject.Namespace).
-						OwnerReference(testJobGVK, testJobObject.Name, string(testJobObject.UID)).
-						ResourceVersion("1").
-						Creation(now).
-						PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 3).Request(corev1.ResourceCPU, "1").Obj()).
-						Obj()).
-					Build(),
-				jobPodSets:   []kueue.PodSet{*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 3).Request(corev1.ResourceCPU, "1").Obj()},
-				jobObject:    testJobObject,
-				jobObjectGVK: testJobGVK,
-			},
-			want: want{
-				compatible: true,
-				workload: utiltestingapi.MakeWorkload(testJobObject.Name+"-2", testJobObject.Namespace).
+			clnt: testWorkloadClientBuilder().WithObjects(
+				utiltestingapi.MakeWorkload(testJobObject.Name+"-1", testJobObject.Namespace).
+					OwnerReference(testJobGVK, testJobObject.Name, string(testJobObject.UID)).
+					ResourceVersion("1").
+					Creation(fiveMinutesAgo).
+					PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 1).Request(corev1.ResourceCPU, "1").Obj()).
+					Obj(),
+				utiltestingapi.MakeWorkload(testJobObject.Name+"-2", testJobObject.Namespace).
 					OwnerReference(testJobGVK, testJobObject.Name, string(testJobObject.UID)).
 					ResourceVersion("1").
 					Creation(now).
 					PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 3).Request(corev1.ResourceCPU, "1").Obj()).
-					Obj(),
-				finishedWorkloads: map[string]string{
-					testJobObject.Name + "-1": kueue.WorkloadFinishedReasonOutOfSync,
-				},
+					Obj()).
+				Build(),
+			jobPodSets:     []kueue.PodSet{*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 3).Request(corev1.ResourceCPU, "1").Obj()},
+			jobObject:      testJobObject,
+			jobObjectGVK:   testJobGVK,
+			wantCompatible: true,
+			wantWorkload: utiltestingapi.MakeWorkload(testJobObject.Name+"-2", testJobObject.Namespace).
+				OwnerReference(testJobGVK, testJobObject.Name, string(testJobObject.UID)).
+				ResourceVersion("1").
+				Creation(now).
+				PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 3).Request(corev1.ResourceCPU, "1").Obj()).
+				Obj(),
+			wantFinishedWorkloads: map[string]string{
+				testJobObject.Name + "-1": kueue.WorkloadFinishedReasonOutOfSync,
 			},
 		},
 		"TwoWorkloads_BothUnreserved_NewIsCurrent_FailureToPatchOldSliceStatus": {
-			args: args{
-				clnt: testWorkloadClientBuilder().WithObjects(
-					utiltestingapi.MakeWorkload(testJobObject.Name+"-1", testJobObject.Namespace).
-						OwnerReference(testJobGVK, testJobObject.Name, string(testJobObject.UID)).
-						ResourceVersion("1").
-						Creation(fiveMinutesAgo).
-						PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 1).Request(corev1.ResourceCPU, "1").Obj()).
-						Obj(),
-					utiltestingapi.MakeWorkload(testJobObject.Name+"-2", testJobObject.Namespace).
-						OwnerReference(testJobGVK, testJobObject.Name, string(testJobObject.UID)).
-						ResourceVersion("1").
-						Creation(now).
-						PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 3).Request(corev1.ResourceCPU, "1").Obj()).
-						Obj()).
-					WithInterceptorFuncs(interceptor.Funcs{
-						SubResourceApply: func(ctx context.Context, client client.Client, subResourceName string, applyConf runtime.ApplyConfiguration, opts ...client.SubResourceApplyOption) error {
-							return errTest
-						},
-					}).
-					Build(),
-				jobPodSets:   []kueue.PodSet{*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 3).Request(corev1.ResourceCPU, "1").Obj()},
-				jobObject:    testJobObject,
-				jobObjectGVK: testJobGVK,
-			},
-			want: want{
-				error:      errTest,
-				compatible: true,
-			},
+			clnt: testWorkloadClientBuilder().WithObjects(
+				utiltestingapi.MakeWorkload(testJobObject.Name+"-1", testJobObject.Namespace).
+					OwnerReference(testJobGVK, testJobObject.Name, string(testJobObject.UID)).
+					ResourceVersion("1").
+					Creation(fiveMinutesAgo).
+					PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 1).Request(corev1.ResourceCPU, "1").Obj()).
+					Obj(),
+				utiltestingapi.MakeWorkload(testJobObject.Name+"-2", testJobObject.Namespace).
+					OwnerReference(testJobGVK, testJobObject.Name, string(testJobObject.UID)).
+					ResourceVersion("1").
+					Creation(now).
+					PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 3).Request(corev1.ResourceCPU, "1").Obj()).
+					Obj()).
+				WithInterceptorFuncs(interceptor.Funcs{
+					SubResourceApply: func(ctx context.Context, client client.Client, subResourceName string, applyConf runtime.ApplyConfiguration, opts ...client.SubResourceApplyOption) error {
+						return errTest
+					},
+				}).
+				Build(),
+			jobPodSets:     []kueue.PodSet{*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 3).Request(corev1.ResourceCPU, "1").Obj()},
+			jobObject:      testJobObject,
+			jobObjectGVK:   testJobGVK,
+			wantErr:        errTest,
+			wantCompatible: true,
 		},
 		"TwoWorkloads_NewIsIncompatible": {
-			args: args{
-				clnt: testWorkloadClientBuilder().WithObjects(
-					utiltestingapi.MakeWorkload(testJobObject.Name+"-1", testJobObject.Namespace).
-						OwnerReference(testJobGVK, testJobObject.Name, string(testJobObject.UID)).
-						ResourceVersion("1").
-						Creation(fiveMinutesAgo).
-						PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 1).Request(corev1.ResourceCPU, "1").Obj()).
-						ReserveQuotaAt(utiltestingapi.MakeAdmission("default").PodSets(utiltestingapi.MakePodSetAssignment(kueue.DefaultPodSetName).Assignment(corev1.ResourceCPU, "default", "1").Obj()).Obj(), now).
-						Obj(),
-					utiltestingapi.MakeWorkload(testJobObject.Name+"-2", testJobObject.Namespace).
-						OwnerReference(testJobGVK, testJobObject.Name, string(testJobObject.UID)).
-						ResourceVersion("1").
-						Creation(now).
-						Annotation(WorkloadSliceReplacementFor, string(workload.Key(utiltestingapi.MakeWorkload(testJobObject.Name+"-1", testJobObject.Namespace).Obj()))).
-						PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 3).Request(corev1.ResourceCPU, "1").Obj()).
-						Obj()).
-					Build(),
-				jobPodSets:   []kueue.PodSet{*utiltestingapi.MakePodSet("different-key", 1).Request(corev1.ResourceCPU, "1").Obj()},
-				jobObject:    testJobObject,
-				jobObjectGVK: testJobGVK,
-			},
-		},
-		"TwoWorkloads_BothWithReservedQuota": {
-			args: args{
-				clnt: testWorkloadClientBuilder().WithObjects(
-					utiltestingapi.MakeWorkload(testJobObject.Name+"-1", testJobObject.Namespace).
-						OwnerReference(testJobGVK, testJobObject.Name, string(testJobObject.UID)).
-						ResourceVersion("1").
-						Creation(fiveMinutesAgo).
-						PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 1).Request(corev1.ResourceCPU, "1").Obj()).
-						ReserveQuotaAt(utiltestingapi.MakeAdmission("default").PodSets(utiltestingapi.MakePodSetAssignment(kueue.DefaultPodSetName).Assignment(corev1.ResourceCPU, "default", "1").Obj()).Obj(), now).
-						Obj(),
-					utiltestingapi.MakeWorkload(testJobObject.Name+"-2", testJobObject.Namespace).
-						OwnerReference(testJobGVK, testJobObject.Name, string(testJobObject.UID)).
-						ResourceVersion("1").
-						Creation(now).
-						PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 3).Request(corev1.ResourceCPU, "1").Obj()).
-						ReserveQuotaAt(utiltestingapi.MakeAdmission("default").PodSets(utiltestingapi.MakePodSetAssignment(kueue.DefaultPodSetName).Assignment(corev1.ResourceCPU, "default", "1").Count(3).Obj()).Obj(), now).
-						Obj()).
-					Build(),
-				jobPodSets:   []kueue.PodSet{*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 5).Request(corev1.ResourceCPU, "1").Obj()},
-				jobObject:    testJobObject,
-				jobObjectGVK: testJobGVK,
-			},
-			want: want{
-				compatible: true,
-				finishedWorkloads: map[string]string{
-					testJobObject.Name + "-1": kueue.WorkloadFinishedReasonOutOfSync,
-				},
-			},
-		},
-		"TwoWorkloads_OldWithReservedQuotaAndEvicted_NewWithoutQuotaReservation": {
-			args: args{
-				clnt: testWorkloadClientBuilder().WithObjects(
-					utiltestingapi.MakeWorkload(testJobObject.Name+"-1", testJobObject.Namespace).
-						OwnerReference(testJobGVK, testJobObject.Name, string(testJobObject.UID)).
-						ResourceVersion("1").
-						Creation(fiveMinutesAgo).
-						PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 1).Request(corev1.ResourceCPU, "1").Obj()).
-						ReserveQuotaAt(utiltestingapi.MakeAdmission("default").PodSets(utiltestingapi.MakePodSetAssignment(kueue.DefaultPodSetName).Assignment(corev1.ResourceCPU, "default", "1").Obj()).Obj(), now).
-						EvictedAt(now).
-						Obj(),
-					utiltestingapi.MakeWorkload(testJobObject.Name+"-2", testJobObject.Namespace).
-						OwnerReference(testJobGVK, testJobObject.Name, string(testJobObject.UID)).
-						ResourceVersion("1").
-						Creation(now).
-						PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 3).Request(corev1.ResourceCPU, "1").Obj()).
-						Obj()).
-					Build(),
-				jobPodSets:   []kueue.PodSet{*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 5).Request(corev1.ResourceCPU, "1").Obj()},
-				jobObject:    testJobObject,
-				jobObjectGVK: testJobGVK,
-			},
-			want: want{
-				compatible: true,
-				workload: utiltestingapi.MakeWorkload(testJobObject.Name+"-1", testJobObject.Namespace).
+			clnt: testWorkloadClientBuilder().WithObjects(
+				utiltestingapi.MakeWorkload(testJobObject.Name+"-1", testJobObject.Namespace).
 					OwnerReference(testJobGVK, testJobObject.Name, string(testJobObject.UID)).
-					ResourceVersion("1").Creation(fiveMinutesAgo).
+					ResourceVersion("1").
+					Creation(fiveMinutesAgo).
 					PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 1).Request(corev1.ResourceCPU, "1").Obj()).
 					ReserveQuotaAt(utiltestingapi.MakeAdmission("default").PodSets(utiltestingapi.MakePodSetAssignment(kueue.DefaultPodSetName).Assignment(corev1.ResourceCPU, "default", "1").Obj()).Obj(), now).
-					EvictedAt(now).Obj(),
-			},
-		},
-		"TwoWorkloadSlices_NewIsUnreservedAndCurrent": {
-			args: args{
-				clnt: testWorkloadClientBuilder().WithObjects(
-					utiltestingapi.MakeWorkload(testJobObject.Name+"-1", testJobObject.Namespace).
-						OwnerReference(testJobGVK, testJobObject.Name, string(testJobObject.UID)).
-						ResourceVersion("1").
-						Creation(fiveMinutesAgo).
-						PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 1).Request(corev1.ResourceCPU, "1").Obj()).
-						ReserveQuotaAt(utiltestingapi.MakeAdmission("default").PodSets(utiltestingapi.MakePodSetAssignment(kueue.DefaultPodSetName).Assignment(corev1.ResourceCPU, "default", "1").Obj()).Obj(), now).
-						Obj(),
-					utiltestingapi.MakeWorkload(testJobObject.Name+"-2", testJobObject.Namespace).
-						OwnerReference(testJobGVK, testJobObject.Name, string(testJobObject.UID)).
-						ResourceVersion("1").
-						Creation(now).
-						Annotation(WorkloadSliceReplacementFor, string(workload.Key(utiltestingapi.MakeWorkload(testJobObject.Name+"-1", testJobObject.Namespace).Obj()))).
-						PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 3).Request(corev1.ResourceCPU, "1").Obj()).
-						Obj()).Build(),
-				jobPodSets:   []kueue.PodSet{*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 3).Request(corev1.ResourceCPU, "1").Obj()},
-				jobObject:    testJobObject,
-				jobObjectGVK: testJobGVK,
-			},
-			want: want{
-				compatible: true,
-				workload: utiltestingapi.MakeWorkload(testJobObject.Name+"-2", testJobObject.Namespace).
+					Obj(),
+				utiltestingapi.MakeWorkload(testJobObject.Name+"-2", testJobObject.Namespace).
 					OwnerReference(testJobGVK, testJobObject.Name, string(testJobObject.UID)).
 					ResourceVersion("1").
 					Creation(now).
 					Annotation(WorkloadSliceReplacementFor, string(workload.Key(utiltestingapi.MakeWorkload(testJobObject.Name+"-1", testJobObject.Namespace).Obj()))).
 					PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 3).Request(corev1.ResourceCPU, "1").Obj()).
+					Obj()).
+				Build(),
+			jobPodSets:   []kueue.PodSet{*utiltestingapi.MakePodSet("different-key", 1).Request(corev1.ResourceCPU, "1").Obj()},
+			jobObject:    testJobObject,
+			jobObjectGVK: testJobGVK,
+		},
+		"TwoWorkloads_BothWithReservedQuota": {
+			clnt: testWorkloadClientBuilder().WithObjects(
+				utiltestingapi.MakeWorkload(testJobObject.Name+"-1", testJobObject.Namespace).
+					OwnerReference(testJobGVK, testJobObject.Name, string(testJobObject.UID)).
+					ResourceVersion("1").
+					Creation(fiveMinutesAgo).
+					PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 1).Request(corev1.ResourceCPU, "1").Obj()).
+					ReserveQuotaAt(utiltestingapi.MakeAdmission("default").PodSets(utiltestingapi.MakePodSetAssignment(kueue.DefaultPodSetName).Assignment(corev1.ResourceCPU, "default", "1").Obj()).Obj(), now).
 					Obj(),
+				utiltestingapi.MakeWorkload(testJobObject.Name+"-2", testJobObject.Namespace).
+					OwnerReference(testJobGVK, testJobObject.Name, string(testJobObject.UID)).
+					ResourceVersion("1").
+					Creation(now).
+					PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 3).Request(corev1.ResourceCPU, "1").Obj()).
+					ReserveQuotaAt(utiltestingapi.MakeAdmission("default").PodSets(utiltestingapi.MakePodSetAssignment(kueue.DefaultPodSetName).Assignment(corev1.ResourceCPU, "default", "1").Count(3).Obj()).Obj(), now).
+					Obj()).
+				Build(),
+			jobPodSets:     []kueue.PodSet{*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 5).Request(corev1.ResourceCPU, "1").Obj()},
+			jobObject:      testJobObject,
+			jobObjectGVK:   testJobGVK,
+			wantCompatible: true,
+			wantFinishedWorkloads: map[string]string{
+				testJobObject.Name + "-1": kueue.WorkloadFinishedReasonOutOfSync,
 			},
+		},
+		"TwoWorkloads_OldWithReservedQuotaAndEvicted_NewWithoutQuotaReservation": {
+			clnt: testWorkloadClientBuilder().WithObjects(
+				utiltestingapi.MakeWorkload(testJobObject.Name+"-1", testJobObject.Namespace).
+					OwnerReference(testJobGVK, testJobObject.Name, string(testJobObject.UID)).
+					ResourceVersion("1").
+					Creation(fiveMinutesAgo).
+					PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 1).Request(corev1.ResourceCPU, "1").Obj()).
+					ReserveQuotaAt(utiltestingapi.MakeAdmission("default").PodSets(utiltestingapi.MakePodSetAssignment(kueue.DefaultPodSetName).Assignment(corev1.ResourceCPU, "default", "1").Obj()).Obj(), now).
+					EvictedAt(now).
+					Obj(),
+				utiltestingapi.MakeWorkload(testJobObject.Name+"-2", testJobObject.Namespace).
+					OwnerReference(testJobGVK, testJobObject.Name, string(testJobObject.UID)).
+					ResourceVersion("1").
+					Creation(now).
+					PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 3).Request(corev1.ResourceCPU, "1").Obj()).
+					Obj()).
+				Build(),
+			jobPodSets:     []kueue.PodSet{*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 5).Request(corev1.ResourceCPU, "1").Obj()},
+			jobObject:      testJobObject,
+			jobObjectGVK:   testJobGVK,
+			wantCompatible: true,
+			wantWorkload: utiltestingapi.MakeWorkload(testJobObject.Name+"-1", testJobObject.Namespace).
+				OwnerReference(testJobGVK, testJobObject.Name, string(testJobObject.UID)).
+				ResourceVersion("1").Creation(fiveMinutesAgo).
+				PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 1).Request(corev1.ResourceCPU, "1").Obj()).
+				ReserveQuotaAt(utiltestingapi.MakeAdmission("default").PodSets(utiltestingapi.MakePodSetAssignment(kueue.DefaultPodSetName).Assignment(corev1.ResourceCPU, "default", "1").Obj()).Obj(), now).
+				EvictedAt(now).Obj(),
+		},
+		"TwoWorkloadSlices_NewIsUnreservedAndCurrent": {
+			clnt: testWorkloadClientBuilder().WithObjects(
+				utiltestingapi.MakeWorkload(testJobObject.Name+"-1", testJobObject.Namespace).
+					OwnerReference(testJobGVK, testJobObject.Name, string(testJobObject.UID)).
+					ResourceVersion("1").
+					Creation(fiveMinutesAgo).
+					PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 1).Request(corev1.ResourceCPU, "1").Obj()).
+					ReserveQuotaAt(utiltestingapi.MakeAdmission("default").PodSets(utiltestingapi.MakePodSetAssignment(kueue.DefaultPodSetName).Assignment(corev1.ResourceCPU, "default", "1").Obj()).Obj(), now).
+					Obj(),
+				utiltestingapi.MakeWorkload(testJobObject.Name+"-2", testJobObject.Namespace).
+					OwnerReference(testJobGVK, testJobObject.Name, string(testJobObject.UID)).
+					ResourceVersion("1").
+					Creation(now).
+					Annotation(WorkloadSliceReplacementFor, string(workload.Key(utiltestingapi.MakeWorkload(testJobObject.Name+"-1", testJobObject.Namespace).Obj()))).
+					PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 3).Request(corev1.ResourceCPU, "1").Obj()).
+					Obj()).Build(),
+			jobPodSets:     []kueue.PodSet{*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 3).Request(corev1.ResourceCPU, "1").Obj()},
+			jobObject:      testJobObject,
+			jobObjectGVK:   testJobGVK,
+			wantCompatible: true,
+			wantWorkload: utiltestingapi.MakeWorkload(testJobObject.Name+"-2", testJobObject.Namespace).
+				OwnerReference(testJobGVK, testJobObject.Name, string(testJobObject.UID)).
+				ResourceVersion("1").
+				Creation(now).
+				Annotation(WorkloadSliceReplacementFor, string(workload.Key(utiltestingapi.MakeWorkload(testJobObject.Name+"-1", testJobObject.Namespace).Obj()))).
+				PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 3).Request(corev1.ResourceCPU, "1").Obj()).
+				Obj(),
 		},
 		"TwoWorkloadSlices_NewIsUnreservedAndOutOfSync_ScaleUp": {
-			args: args{
-				clnt: testWorkloadClientBuilder().WithObjects(
-					utiltestingapi.MakeWorkload(testJobObject.Name+"-1", testJobObject.Namespace).
-						OwnerReference(testJobGVK, testJobObject.Name, string(testJobObject.UID)).
-						ResourceVersion("1").
-						Creation(fiveMinutesAgo).
-						PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 1).Request(corev1.ResourceCPU, "1").Obj()).
-						ReserveQuotaAt(utiltestingapi.MakeAdmission("default").PodSets(utiltestingapi.MakePodSetAssignment(kueue.DefaultPodSetName).Assignment(corev1.ResourceCPU, "default", "1").Obj()).Obj(), now).
-						Obj(),
-					utiltestingapi.MakeWorkload(testJobObject.Name+"-2", testJobObject.Namespace).
-						OwnerReference(testJobGVK, testJobObject.Name, string(testJobObject.UID)).
-						ResourceVersion("1").
-						Creation(now).
-						Annotation(WorkloadSliceReplacementFor, string(workload.Key(utiltestingapi.MakeWorkload(testJobObject.Name+"-1", testJobObject.Namespace).Obj()))).
-						PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 3).Request(corev1.ResourceCPU, "1").Obj()).
-						Obj()).
-					Build(),
-				jobPodSets:   []kueue.PodSet{*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 5).Request(corev1.ResourceCPU, "1").Obj()},
-				jobObject:    testJobObject,
-				jobObjectGVK: testJobGVK,
-			},
-			want: want{
-				compatible: true,
-				workload: utiltestingapi.MakeWorkload(testJobObject.Name+"-2", testJobObject.Namespace).
+			clnt: testWorkloadClientBuilder().WithObjects(
+				utiltestingapi.MakeWorkload(testJobObject.Name+"-1", testJobObject.Namespace).
 					OwnerReference(testJobGVK, testJobObject.Name, string(testJobObject.UID)).
-					ResourceVersion("2").
+					ResourceVersion("1").
+					Creation(fiveMinutesAgo).
+					PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 1).Request(corev1.ResourceCPU, "1").Obj()).
+					ReserveQuotaAt(utiltestingapi.MakeAdmission("default").PodSets(utiltestingapi.MakePodSetAssignment(kueue.DefaultPodSetName).Assignment(corev1.ResourceCPU, "default", "1").Obj()).Obj(), now).
+					Obj(),
+				utiltestingapi.MakeWorkload(testJobObject.Name+"-2", testJobObject.Namespace).
+					OwnerReference(testJobGVK, testJobObject.Name, string(testJobObject.UID)).
+					ResourceVersion("1").
 					Creation(now).
 					Annotation(WorkloadSliceReplacementFor, string(workload.Key(utiltestingapi.MakeWorkload(testJobObject.Name+"-1", testJobObject.Namespace).Obj()))).
-					PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 5).Request(corev1.ResourceCPU, "1").Obj()).
-					Obj(),
-			},
+					PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 3).Request(corev1.ResourceCPU, "1").Obj()).
+					Obj()).
+				Build(),
+			jobPodSets:     []kueue.PodSet{*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 5).Request(corev1.ResourceCPU, "1").Obj()},
+			jobObject:      testJobObject,
+			jobObjectGVK:   testJobGVK,
+			wantCompatible: true,
+			wantWorkload: utiltestingapi.MakeWorkload(testJobObject.Name+"-2", testJobObject.Namespace).
+				OwnerReference(testJobGVK, testJobObject.Name, string(testJobObject.UID)).
+				ResourceVersion("2").
+				Creation(now).
+				Annotation(WorkloadSliceReplacementFor, string(workload.Key(utiltestingapi.MakeWorkload(testJobObject.Name+"-1", testJobObject.Namespace).Obj()))).
+				PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 5).Request(corev1.ResourceCPU, "1").Obj()).
+				Obj(),
 		},
 		"TwoWorkloadSlices_NewIsUnreservedAndOutOfSync_ScaleDown": {
-			args: args{
-				clnt: testWorkloadClientBuilder().WithObjects(
-					utiltestingapi.MakeWorkload(testJobObject.Name+"-1", testJobObject.Namespace).
-						OwnerReference(testJobGVK, testJobObject.Name, string(testJobObject.UID)).
-						ResourceVersion("1").
-						Creation(fiveMinutesAgo).
-						PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 1).Request(corev1.ResourceCPU, "1").Obj()).
-						ReserveQuotaAt(utiltestingapi.MakeAdmission("default").PodSets(utiltestingapi.MakePodSetAssignment(kueue.DefaultPodSetName).Assignment(corev1.ResourceCPU, "default", "1").Obj()).Obj(), now).
-						Obj(),
-					utiltestingapi.MakeWorkload(testJobObject.Name+"-2", testJobObject.Namespace).
-						OwnerReference(testJobGVK, testJobObject.Name, string(testJobObject.UID)).
-						ResourceVersion("1").
-						Creation(now).
-						Annotation(WorkloadSliceReplacementFor, string(workload.Key(utiltestingapi.MakeWorkload(testJobObject.Name+"-1", testJobObject.Namespace).Obj()))).
-						PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 3).Request(corev1.ResourceCPU, "1").Obj()).
-						Obj()).
-					Build(),
-				jobPodSets:   []kueue.PodSet{*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 2).Request(corev1.ResourceCPU, "1").Obj()},
-				jobObject:    testJobObject,
-				jobObjectGVK: testJobGVK,
-			},
-			want: want{
-				compatible: true,
-				workload: utiltestingapi.MakeWorkload(testJobObject.Name+"-2", testJobObject.Namespace).
+			clnt: testWorkloadClientBuilder().WithObjects(
+				utiltestingapi.MakeWorkload(testJobObject.Name+"-1", testJobObject.Namespace).
 					OwnerReference(testJobGVK, testJobObject.Name, string(testJobObject.UID)).
-					ResourceVersion("2").
+					ResourceVersion("1").
+					Creation(fiveMinutesAgo).
+					PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 1).Request(corev1.ResourceCPU, "1").Obj()).
+					ReserveQuotaAt(utiltestingapi.MakeAdmission("default").PodSets(utiltestingapi.MakePodSetAssignment(kueue.DefaultPodSetName).Assignment(corev1.ResourceCPU, "default", "1").Obj()).Obj(), now).
+					Obj(),
+				utiltestingapi.MakeWorkload(testJobObject.Name+"-2", testJobObject.Namespace).
+					OwnerReference(testJobGVK, testJobObject.Name, string(testJobObject.UID)).
+					ResourceVersion("1").
 					Creation(now).
 					Annotation(WorkloadSliceReplacementFor, string(workload.Key(utiltestingapi.MakeWorkload(testJobObject.Name+"-1", testJobObject.Namespace).Obj()))).
-					PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 2).Request(corev1.ResourceCPU, "1").Obj()).
-					Obj(),
-			},
+					PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 3).Request(corev1.ResourceCPU, "1").Obj()).
+					Obj()).
+				Build(),
+			jobPodSets:     []kueue.PodSet{*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 2).Request(corev1.ResourceCPU, "1").Obj()},
+			jobObject:      testJobObject,
+			jobObjectGVK:   testJobGVK,
+			wantCompatible: true,
+			wantWorkload: utiltestingapi.MakeWorkload(testJobObject.Name+"-2", testJobObject.Namespace).
+				OwnerReference(testJobGVK, testJobObject.Name, string(testJobObject.UID)).
+				ResourceVersion("2").
+				Creation(now).
+				Annotation(WorkloadSliceReplacementFor, string(workload.Key(utiltestingapi.MakeWorkload(testJobObject.Name+"-1", testJobObject.Namespace).Obj()))).
+				PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 2).Request(corev1.ResourceCPU, "1").Obj()).
+				Obj(),
 		},
 		"TwoWorkloadSlices_NewIsUnreservedAndOutOfSync_UpdateFailure": {
-			args: args{
-				clnt: testWorkloadClientBuilder().WithObjects(
-					utiltestingapi.MakeWorkload(testJobObject.Name+"-1", testJobObject.Namespace).
-						OwnerReference(testJobGVK, testJobObject.Name, string(testJobObject.UID)).
-						ResourceVersion("1").
-						Creation(fiveMinutesAgo).
-						PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 1).Request(corev1.ResourceCPU, "1").Obj()).
-						ReserveQuotaAt(utiltestingapi.MakeAdmission("default").PodSets(utiltestingapi.MakePodSetAssignment(kueue.DefaultPodSetName).Assignment(corev1.ResourceCPU, "default", "1").Obj()).Obj(), now).
-						Obj(),
-					utiltestingapi.MakeWorkload(testJobObject.Name+"-2", testJobObject.Namespace).
-						OwnerReference(testJobGVK, testJobObject.Name, string(testJobObject.UID)).
-						ResourceVersion("1").
-						Creation(now).
-						Annotation(WorkloadSliceReplacementFor, string(workload.Key(utiltestingapi.MakeWorkload(testJobObject.Name+"-1", testJobObject.Namespace).Obj()))).
-						PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 3).Request(corev1.ResourceCPU, "1").Obj()).
-						Obj()).
-					WithInterceptorFuncs(interceptor.Funcs{
-						Update: func(_ context.Context, _ client.WithWatch, obj client.Object, _ ...client.UpdateOption) error {
-							// Assert that we are updating correct workload slice.
-							if obj.GetName() != testJobObject.Name+"-2" {
-								t.Errorf("unexptected workload update: %v", obj)
-							}
-							return errTest
-						},
-					}).
-					Build(),
-				jobPodSets:   []kueue.PodSet{*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 2).Request(corev1.ResourceCPU, "1").Obj()},
-				jobObject:    testJobObject,
-				jobObjectGVK: testJobGVK,
-			},
-			want: want{
-				error:      errTest,
-				compatible: true,
-			},
+			clnt: testWorkloadClientBuilder().WithObjects(
+				utiltestingapi.MakeWorkload(testJobObject.Name+"-1", testJobObject.Namespace).
+					OwnerReference(testJobGVK, testJobObject.Name, string(testJobObject.UID)).
+					ResourceVersion("1").
+					Creation(fiveMinutesAgo).
+					PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 1).Request(corev1.ResourceCPU, "1").Obj()).
+					ReserveQuotaAt(utiltestingapi.MakeAdmission("default").PodSets(utiltestingapi.MakePodSetAssignment(kueue.DefaultPodSetName).Assignment(corev1.ResourceCPU, "default", "1").Obj()).Obj(), now).
+					Obj(),
+				utiltestingapi.MakeWorkload(testJobObject.Name+"-2", testJobObject.Namespace).
+					OwnerReference(testJobGVK, testJobObject.Name, string(testJobObject.UID)).
+					ResourceVersion("1").
+					Creation(now).
+					Annotation(WorkloadSliceReplacementFor, string(workload.Key(utiltestingapi.MakeWorkload(testJobObject.Name+"-1", testJobObject.Namespace).Obj()))).
+					PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 3).Request(corev1.ResourceCPU, "1").Obj()).
+					Obj()).
+				WithInterceptorFuncs(interceptor.Funcs{
+					Update: func(_ context.Context, _ client.WithWatch, obj client.Object, _ ...client.UpdateOption) error {
+						// Assert that we are updating correct workload slice.
+						if obj.GetName() != testJobObject.Name+"-2" {
+							t.Errorf("unexptected workload update: %v", obj)
+						}
+						return errTest
+					},
+				}).
+				Build(),
+			jobPodSets:     []kueue.PodSet{*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 2).Request(corev1.ResourceCPU, "1").Obj()},
+			jobObject:      testJobObject,
+			jobObjectGVK:   testJobGVK,
+			wantErr:        errTest,
+			wantCompatible: true,
 		},
 		"TwoWorkloads_OldWithReservedQuota_NewWithReplacementAnnotationAndQuota": {
-			args: args{
-				clnt: testWorkloadClientBuilder().WithObjects(
-					utiltestingapi.MakeWorkload(testJobObject.Name+"-1", testJobObject.Namespace).
-						OwnerReference(testJobGVK, testJobObject.Name, string(testJobObject.UID)).
-						ResourceVersion("1").
-						Creation(fiveMinutesAgo).
-						PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 1).Request(corev1.ResourceCPU, "1").Obj()).
-						ReserveQuotaAt(utiltestingapi.MakeAdmission("default").PodSets(utiltestingapi.MakePodSetAssignment(kueue.DefaultPodSetName).Assignment(corev1.ResourceCPU, "default", "1").Obj()).Obj(), now).
-						Obj(),
-					utiltestingapi.MakeWorkload(testJobObject.Name+"-2", testJobObject.Namespace).
-						OwnerReference(testJobGVK, testJobObject.Name, string(testJobObject.UID)).
-						ResourceVersion("1").
-						Creation(now).
-						Annotation(WorkloadSliceReplacementFor, string(workload.NewReference(testJobObject.Namespace, testJobObject.Name+"-1"))).
-						PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 3).Request(corev1.ResourceCPU, "1").Obj()).
-						ReserveQuotaAt(utiltestingapi.MakeAdmission("default").PodSets(utiltestingapi.MakePodSetAssignment(kueue.DefaultPodSetName).Assignment(corev1.ResourceCPU, "default", "1").Count(3).Obj()).Obj(), now).
-						Obj()).
-					Build(),
-				jobPodSets:   []kueue.PodSet{*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 3).Request(corev1.ResourceCPU, "1").Obj()},
-				jobObject:    testJobObject,
-				jobObjectGVK: testJobGVK,
-			},
-			want: want{
-				compatible: true,
-				workload: utiltestingapi.MakeWorkload(testJobObject.Name+"-2", testJobObject.Namespace).
+			clnt: testWorkloadClientBuilder().WithObjects(
+				utiltestingapi.MakeWorkload(testJobObject.Name+"-1", testJobObject.Namespace).
+					OwnerReference(testJobGVK, testJobObject.Name, string(testJobObject.UID)).
+					ResourceVersion("1").
+					Creation(fiveMinutesAgo).
+					PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 1).Request(corev1.ResourceCPU, "1").Obj()).
+					ReserveQuotaAt(utiltestingapi.MakeAdmission("default").PodSets(utiltestingapi.MakePodSetAssignment(kueue.DefaultPodSetName).Assignment(corev1.ResourceCPU, "default", "1").Obj()).Obj(), now).
+					Obj(),
+				utiltestingapi.MakeWorkload(testJobObject.Name+"-2", testJobObject.Namespace).
 					OwnerReference(testJobGVK, testJobObject.Name, string(testJobObject.UID)).
 					ResourceVersion("1").
 					Creation(now).
 					Annotation(WorkloadSliceReplacementFor, string(workload.NewReference(testJobObject.Namespace, testJobObject.Name+"-1"))).
 					PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 3).Request(corev1.ResourceCPU, "1").Obj()).
 					ReserveQuotaAt(utiltestingapi.MakeAdmission("default").PodSets(utiltestingapi.MakePodSetAssignment(kueue.DefaultPodSetName).Assignment(corev1.ResourceCPU, "default", "1").Count(3).Obj()).Obj(), now).
-					Obj(),
-				finishedWorkloads: map[string]string{
-					testJobObject.Name + "-1": kueue.WorkloadSliceReplaced,
-				},
+					Obj()).
+				Build(),
+			jobPodSets:     []kueue.PodSet{*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 3).Request(corev1.ResourceCPU, "1").Obj()},
+			jobObject:      testJobObject,
+			jobObjectGVK:   testJobGVK,
+			wantCompatible: true,
+			wantWorkload: utiltestingapi.MakeWorkload(testJobObject.Name+"-2", testJobObject.Namespace).
+				OwnerReference(testJobGVK, testJobObject.Name, string(testJobObject.UID)).
+				ResourceVersion("1").
+				Creation(now).
+				Annotation(WorkloadSliceReplacementFor, string(workload.NewReference(testJobObject.Namespace, testJobObject.Name+"-1"))).
+				PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 3).Request(corev1.ResourceCPU, "1").Obj()).
+				ReserveQuotaAt(utiltestingapi.MakeAdmission("default").PodSets(utiltestingapi.MakePodSetAssignment(kueue.DefaultPodSetName).Assignment(corev1.ResourceCPU, "default", "1").Count(3).Obj()).Obj(), now).
+				Obj(),
+			wantFinishedWorkloads: map[string]string{
+				testJobObject.Name + "-1": kueue.WorkloadSliceReplaced,
 			},
 		},
 		//
 		"MoreThanTwoWorkloadSlices": {
-			args: args{
-				clnt: testWorkloadClientBuilder().WithObjects(
-					testWorkload.Clone().
-						Name(testJobObject.Name+"-1").
-						ResourceVersion("100").
-						Creation(fiveMinutesAgo).
-						PodSets(kueue.PodSet{Name: kueue.DefaultPodSetName, Count: 1}).
-						Obj(),
-					testWorkload.Clone().
-						Name(testJobObject.Name+"-2").
-						ResourceVersion("101").
-						Creation(fiveMinutesAgo.Add(time.Second)).
-						PodSets(kueue.PodSet{Name: kueue.DefaultPodSetName, Count: 2}).
-						Obj(),
-					testWorkload.Clone().
-						Name(testJobObject.Name+"-3").
-						ResourceVersion("102").
-						Creation(fiveMinutesAgo.Add(2*time.Second)).
-						PodSets(kueue.PodSet{Name: kueue.DefaultPodSetName, Count: 3}).
-						Obj()).
-					Build(),
-				jobPodSets:   []kueue.PodSet{{Name: kueue.DefaultPodSetName, Count: 3}},
-				jobObject:    testJobObject,
-				jobObjectGVK: testJobGVK,
-			},
-			want: want{
-				compatible: true,
-				workload: testWorkload.Clone().
-					Name(testJobObject.Name + "-3").
-					ResourceVersion("102").
-					Creation(fiveMinutesAgo.Add(2 * time.Second)).
-					PodSets(kueue.PodSet{Name: kueue.DefaultPodSetName, Count: 3}).
+			clnt: testWorkloadClientBuilder().WithObjects(
+				testWorkload.Clone().
+					Name(testJobObject.Name+"-1").
+					ResourceVersion("100").
+					Creation(fiveMinutesAgo).
+					PodSets(kueue.PodSet{Name: kueue.DefaultPodSetName, Count: 1}).
 					Obj(),
-				finishedWorkloads: map[string]string{
-					testJobObject.Name + "-1": kueue.WorkloadFinishedReasonOutOfSync,
-					testJobObject.Name + "-2": kueue.WorkloadFinishedReasonOutOfSync,
-				},
+				testWorkload.Clone().
+					Name(testJobObject.Name+"-2").
+					ResourceVersion("101").
+					Creation(fiveMinutesAgo.Add(time.Second)).
+					PodSets(kueue.PodSet{Name: kueue.DefaultPodSetName, Count: 2}).
+					Obj(),
+				testWorkload.Clone().
+					Name(testJobObject.Name+"-3").
+					ResourceVersion("102").
+					Creation(fiveMinutesAgo.Add(2*time.Second)).
+					PodSets(kueue.PodSet{Name: kueue.DefaultPodSetName, Count: 3}).
+					Obj()).
+				Build(),
+			jobPodSets:     []kueue.PodSet{{Name: kueue.DefaultPodSetName, Count: 3}},
+			jobObject:      testJobObject,
+			jobObjectGVK:   testJobGVK,
+			wantCompatible: true,
+			wantWorkload: testWorkload.Clone().
+				Name(testJobObject.Name + "-3").
+				ResourceVersion("102").
+				Creation(fiveMinutesAgo.Add(2 * time.Second)).
+				PodSets(kueue.PodSet{Name: kueue.DefaultPodSetName, Count: 3}).
+				Obj(),
+			wantFinishedWorkloads: map[string]string{
+				testJobObject.Name + "-1": kueue.WorkloadFinishedReasonOutOfSync,
+				testJobObject.Name + "-2": kueue.WorkloadFinishedReasonOutOfSync,
 			},
 		},
 		// The origin still reserves quota while eviction is pending, so it is returned
 		// to the job reconciler until an admitted replacement takes over its Pods.
 		"EvictedOriginWithReservedReplacement_ReplacementNotAdmitted": {
-			args: args{
-				clnt: testWorkloadClientBuilder().WithObjects(
-					utiltestingapi.MakeWorkload(testJobObject.Name+"-1", testJobObject.Namespace).
-						OwnerReference(testJobGVK, testJobObject.Name, string(testJobObject.UID)).
-						ResourceVersion("1").
-						Creation(fiveMinutesAgo).
-						PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 1).Request(corev1.ResourceCPU, "1").Obj()).
-						SimpleReserveQuota("default", "default", now).AdmittedAt(true, now).EvictedAt(now).
-						Obj(),
-					utiltestingapi.MakeWorkload(testJobObject.Name+"-2", testJobObject.Namespace).
-						OwnerReference(testJobGVK, testJobObject.Name, string(testJobObject.UID)).
-						ResourceVersion("1").
-						Creation(now).
-						Annotation(WorkloadSliceReplacementFor, string(workload.Key(utiltestingapi.MakeWorkload(testJobObject.Name+"-1", testJobObject.Namespace).Obj()))).
-						PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 2).Request(corev1.ResourceCPU, "1").Obj()).
-						SimpleReserveQuota("default", "default", now).AdmittedAt(false, now).
-						Obj()).
-					Build(),
-				jobPodSets:   []kueue.PodSet{*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 2).Request(corev1.ResourceCPU, "1").Obj()},
-				jobObject:    testJobObject,
-				jobObjectGVK: testJobGVK,
-			},
-			want: want{
-				compatible: true,
-				workload: utiltestingapi.MakeWorkload(testJobObject.Name+"-1", testJobObject.Namespace).
+			clnt: testWorkloadClientBuilder().WithObjects(
+				utiltestingapi.MakeWorkload(testJobObject.Name+"-1", testJobObject.Namespace).
 					OwnerReference(testJobGVK, testJobObject.Name, string(testJobObject.UID)).
 					ResourceVersion("1").
 					Creation(fiveMinutesAgo).
 					PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 1).Request(corev1.ResourceCPU, "1").Obj()).
 					SimpleReserveQuota("default", "default", now).AdmittedAt(true, now).EvictedAt(now).
 					Obj(),
-			},
+				utiltestingapi.MakeWorkload(testJobObject.Name+"-2", testJobObject.Namespace).
+					OwnerReference(testJobGVK, testJobObject.Name, string(testJobObject.UID)).
+					ResourceVersion("1").
+					Creation(now).
+					Annotation(WorkloadSliceReplacementFor, string(workload.Key(utiltestingapi.MakeWorkload(testJobObject.Name+"-1", testJobObject.Namespace).Obj()))).
+					PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 2).Request(corev1.ResourceCPU, "1").Obj()).
+					SimpleReserveQuota("default", "default", now).AdmittedAt(false, now).
+					Obj()).
+				Build(),
+			jobPodSets:     []kueue.PodSet{*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 2).Request(corev1.ResourceCPU, "1").Obj()},
+			jobObject:      testJobObject,
+			jobObjectGVK:   testJobGVK,
+			wantCompatible: true,
+			wantWorkload: utiltestingapi.MakeWorkload(testJobObject.Name+"-1", testJobObject.Namespace).
+				OwnerReference(testJobGVK, testJobObject.Name, string(testJobObject.UID)).
+				ResourceVersion("1").
+				Creation(fiveMinutesAgo).
+				PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 1).Request(corev1.ResourceCPU, "1").Obj()).
+				SimpleReserveQuota("default", "default", now).AdmittedAt(true, now).EvictedAt(now).
+				Obj(),
 		},
 		// Once the replacement is admitted, it takes over the origin's Pods, so the
 		// origin is finished with a "SliceReplaced" reason and the replacement is selected.
 		"EvictedOriginWithReservedReplacement_ReplacementAdmitted": {
-			args: args{
-				clnt: testWorkloadClientBuilder().WithObjects(
-					utiltestingapi.MakeWorkload(testJobObject.Name+"-1", testJobObject.Namespace).
-						OwnerReference(testJobGVK, testJobObject.Name, string(testJobObject.UID)).
-						ResourceVersion("1").
-						Creation(fiveMinutesAgo).
-						PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 1).Request(corev1.ResourceCPU, "1").Obj()).
-						SimpleReserveQuota("default", "default", now).AdmittedAt(true, now).EvictedAt(now).
-						Obj(),
-					utiltestingapi.MakeWorkload(testJobObject.Name+"-2", testJobObject.Namespace).
-						OwnerReference(testJobGVK, testJobObject.Name, string(testJobObject.UID)).
-						ResourceVersion("1").
-						Creation(now).
-						Annotation(WorkloadSliceReplacementFor, string(workload.Key(utiltestingapi.MakeWorkload(testJobObject.Name+"-1", testJobObject.Namespace).Obj()))).
-						PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 2).Request(corev1.ResourceCPU, "1").Obj()).
-						SimpleReserveQuota("default", "default", now).AdmittedAt(true, now).
-						Obj()).
-					Build(),
-				jobPodSets:   []kueue.PodSet{*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 2).Request(corev1.ResourceCPU, "1").Obj()},
-				jobObject:    testJobObject,
-				jobObjectGVK: testJobGVK,
-			},
-			want: want{
-				compatible: true,
-				workload: utiltestingapi.MakeWorkload(testJobObject.Name+"-2", testJobObject.Namespace).
+			clnt: testWorkloadClientBuilder().WithObjects(
+				utiltestingapi.MakeWorkload(testJobObject.Name+"-1", testJobObject.Namespace).
+					OwnerReference(testJobGVK, testJobObject.Name, string(testJobObject.UID)).
+					ResourceVersion("1").
+					Creation(fiveMinutesAgo).
+					PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 1).Request(corev1.ResourceCPU, "1").Obj()).
+					SimpleReserveQuota("default", "default", now).AdmittedAt(true, now).EvictedAt(now).
+					Obj(),
+				utiltestingapi.MakeWorkload(testJobObject.Name+"-2", testJobObject.Namespace).
 					OwnerReference(testJobGVK, testJobObject.Name, string(testJobObject.UID)).
 					ResourceVersion("1").
 					Creation(now).
 					Annotation(WorkloadSliceReplacementFor, string(workload.Key(utiltestingapi.MakeWorkload(testJobObject.Name+"-1", testJobObject.Namespace).Obj()))).
 					PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 2).Request(corev1.ResourceCPU, "1").Obj()).
 					SimpleReserveQuota("default", "default", now).AdmittedAt(true, now).
-					Obj(),
-				finishedWorkloads: map[string]string{
-					testJobObject.Name + "-1": kueue.WorkloadSliceReplaced,
-				},
+					Obj()).
+				Build(),
+			jobPodSets:     []kueue.PodSet{*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 2).Request(corev1.ResourceCPU, "1").Obj()},
+			jobObject:      testJobObject,
+			jobObjectGVK:   testJobGVK,
+			wantCompatible: true,
+			wantWorkload: utiltestingapi.MakeWorkload(testJobObject.Name+"-2", testJobObject.Namespace).
+				OwnerReference(testJobGVK, testJobObject.Name, string(testJobObject.UID)).
+				ResourceVersion("1").
+				Creation(now).
+				Annotation(WorkloadSliceReplacementFor, string(workload.Key(utiltestingapi.MakeWorkload(testJobObject.Name+"-1", testJobObject.Namespace).Obj()))).
+				PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 2).Request(corev1.ResourceCPU, "1").Obj()).
+				SimpleReserveQuota("default", "default", now).AdmittedAt(true, now).
+				Obj(),
+			wantFinishedWorkloads: map[string]string{
+				testJobObject.Name + "-1": kueue.WorkloadSliceReplaced,
 			},
 		},
 		// An admitted replacement that was itself evicted no longer owns the origin's Pods,
 		// so it must not replace the origin: the origin is returned and stays unfinished.
 		"EvictedOriginWithReservedReplacement_ReplacementAdmittedAndEvicted": {
-			args: args{
-				clnt: testWorkloadClientBuilder().WithObjects(
-					utiltestingapi.MakeWorkload(testJobObject.Name+"-1", testJobObject.Namespace).
-						OwnerReference(testJobGVK, testJobObject.Name, string(testJobObject.UID)).
-						ResourceVersion("1").
-						Creation(fiveMinutesAgo).
-						PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 1).Request(corev1.ResourceCPU, "1").Obj()).
-						SimpleReserveQuota("default", "default", now).AdmittedAt(true, now).EvictedAt(now).
-						Obj(),
-					utiltestingapi.MakeWorkload(testJobObject.Name+"-2", testJobObject.Namespace).
-						OwnerReference(testJobGVK, testJobObject.Name, string(testJobObject.UID)).
-						ResourceVersion("1").
-						Creation(now).
-						Annotation(WorkloadSliceReplacementFor, string(workload.Key(utiltestingapi.MakeWorkload(testJobObject.Name+"-1", testJobObject.Namespace).Obj()))).
-						PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 2).Request(corev1.ResourceCPU, "1").Obj()).
-						SimpleReserveQuota("default", "default", now).AdmittedAt(true, now).EvictedAt(now).
-						Obj()).
-					Build(),
-				jobPodSets:   []kueue.PodSet{*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 2).Request(corev1.ResourceCPU, "1").Obj()},
-				jobObject:    testJobObject,
-				jobObjectGVK: testJobGVK,
-			},
-			want: want{
-				compatible: true,
-				workload: utiltestingapi.MakeWorkload(testJobObject.Name+"-1", testJobObject.Namespace).
+			clnt: testWorkloadClientBuilder().WithObjects(
+				utiltestingapi.MakeWorkload(testJobObject.Name+"-1", testJobObject.Namespace).
 					OwnerReference(testJobGVK, testJobObject.Name, string(testJobObject.UID)).
 					ResourceVersion("1").
 					Creation(fiveMinutesAgo).
 					PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 1).Request(corev1.ResourceCPU, "1").Obj()).
 					SimpleReserveQuota("default", "default", now).AdmittedAt(true, now).EvictedAt(now).
 					Obj(),
-			},
+				utiltestingapi.MakeWorkload(testJobObject.Name+"-2", testJobObject.Namespace).
+					OwnerReference(testJobGVK, testJobObject.Name, string(testJobObject.UID)).
+					ResourceVersion("1").
+					Creation(now).
+					Annotation(WorkloadSliceReplacementFor, string(workload.Key(utiltestingapi.MakeWorkload(testJobObject.Name+"-1", testJobObject.Namespace).Obj()))).
+					PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 2).Request(corev1.ResourceCPU, "1").Obj()).
+					SimpleReserveQuota("default", "default", now).AdmittedAt(true, now).EvictedAt(now).
+					Obj()).
+				Build(),
+			jobPodSets:     []kueue.PodSet{*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 2).Request(corev1.ResourceCPU, "1").Obj()},
+			jobObject:      testJobObject,
+			jobObjectGVK:   testJobGVK,
+			wantCompatible: true,
+			wantWorkload: utiltestingapi.MakeWorkload(testJobObject.Name+"-1", testJobObject.Namespace).
+				OwnerReference(testJobGVK, testJobObject.Name, string(testJobObject.UID)).
+				ResourceVersion("1").
+				Creation(fiveMinutesAgo).
+				PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 1).Request(corev1.ResourceCPU, "1").Obj()).
+				SimpleReserveQuota("default", "default", now).AdmittedAt(true, now).EvictedAt(now).
+				Obj(),
 		},
 	}
 	for name, tt := range tests {
 		t.Run(name, func(t *testing.T) {
 			ctx, _ := utiltesting.ContextWithLog(t)
-			manager := Manager{Client: tt.args.clnt, Clock: fakeClock}
-			gotWorkload, gotCompatible, gotError := manager.EnsureWorkloadSlices(ctx, tt.args.jobPodSets, tt.args.jobObject, tt.args.jobObjectGVK)
-			if diff := cmp.Diff(tt.want.error, gotError, cmpopts.EquateErrors()); diff != "" {
+			manager := Manager{Client: tt.clnt, Clock: fakeClock}
+			gotWorkload, gotCompatible, gotError := manager.EnsureWorkloadSlices(ctx, tt.jobPodSets, tt.jobObject, tt.jobObjectGVK)
+			if diff := cmp.Diff(tt.wantErr, gotError, cmpopts.EquateErrors()); diff != "" {
 				t.Errorf("EnsureWorkloadSlices() error (-want,+got):\n%s", diff)
 				return
 			}
-			if diff := cmp.Diff(tt.want.workload, gotWorkload, cmpopts.EquateApproxTime(time.Second)); diff != "" {
+			if diff := cmp.Diff(tt.wantWorkload, gotWorkload, cmpopts.EquateApproxTime(time.Second)); diff != "" {
 				t.Errorf("EnsureWorkloadSlices() (-want,+got):\n%s", diff)
 			}
-			if gotCompatible != tt.want.compatible {
-				t.Errorf("EnsureWorkloadSlices() compatible = %v, want %v", gotCompatible, tt.want.compatible)
+			if gotCompatible != tt.wantCompatible {
+				t.Errorf("EnsureWorkloadSlices() compatible = %v, want %v", gotCompatible, tt.wantCompatible)
 			}
 			var workloads kueue.WorkloadList
-			if err := tt.args.clnt.List(ctx, &workloads); err != nil {
+			if err := tt.clnt.List(ctx, &workloads); err != nil {
 				t.Fatalf("Failed to list workloads: %v", err)
 			}
 			gotFinished := make(map[string]string)
@@ -1725,7 +1587,7 @@ func TestEnsureWorkloadSlices(t *testing.T) {
 					gotFinished[wl.Name] = cond.Reason
 				}
 			}
-			if diff := cmp.Diff(tt.want.finishedWorkloads, gotFinished, cmpopts.EquateEmpty()); diff != "" {
+			if diff := cmp.Diff(tt.wantFinishedWorkloads, gotFinished, cmpopts.EquateEmpty()); diff != "" {
 				t.Errorf("EnsureWorkloadSlices() finished workloads (-want,+got):\n%s", diff)
 			}
 		})
@@ -1742,18 +1604,14 @@ func TestNormalizeActiveSlices(t *testing.T) {
 		).Obj(), now)
 	}
 
-	type want struct {
-		survivor     string
-		keptAdmitted string
-		deleted      string
-		error        error
-	}
-
 	tests := map[string]struct {
 		partialScaleUp    bool
 		partialPreemption bool
 		workloads         []kueue.Workload
-		want              want
+		wantSurvivor      string
+		wantKeptAdmitted  string
+		wantDeleted       string
+		wantErr           error
 	}{
 		"two admitted, keep newest": {
 			workloads: []kueue.Workload{
@@ -1762,7 +1620,7 @@ func TestNormalizeActiveSlices(t *testing.T) {
 				*admitted(utiltestingapi.MakeWorkload("wl-b", "ns").ResourceVersion("1").Creation(now).
 					PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 2).Request(corev1.ResourceCPU, "1").Obj())).Obj(),
 			},
-			want: want{survivor: "wl-b"},
+			wantSurvivor: "wl-b",
 		},
 		"admitted + pending replacement, keep replacement": {
 			workloads: []kueue.Workload{
@@ -1772,7 +1630,8 @@ func TestNormalizeActiveSlices(t *testing.T) {
 					Annotation(WorkloadSliceReplacementFor, "ns/wl-a").
 					PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 2).Request(corev1.ResourceCPU, "1").Obj()).Obj(),
 			},
-			want: want{survivor: "wl-b", keptAdmitted: "wl-a"},
+			wantSurvivor:     "wl-b",
+			wantKeptAdmitted: "wl-a",
 		},
 		"evicted admitted + pending, keep pending and finish evicted": {
 			workloads: []kueue.Workload{
@@ -1782,7 +1641,7 @@ func TestNormalizeActiveSlices(t *testing.T) {
 				*utiltestingapi.MakeWorkload("wl-b", "ns").ResourceVersion("1").Creation(now).
 					PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 2).Request(corev1.ResourceCPU, "1").Obj()).Obj(),
 			},
-			want: want{survivor: "wl-b"},
+			wantSurvivor: "wl-b",
 		},
 		// wl-b is a partial scale-up probe (it carries a minCount) replacing the
 		// evicted wl-a. It's treated like any other pending replacement and kept.
@@ -1796,7 +1655,7 @@ func TestNormalizeActiveSlices(t *testing.T) {
 					Annotation(WorkloadSliceReplacementFor, "ns/wl-a").
 					PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 2).Request(corev1.ResourceCPU, "1").SetMinimumCount(2).Obj()).Obj(),
 			},
-			want: want{survivor: "wl-b"},
+			wantSurvivor: "wl-b",
 		},
 		// Same shape as above, but without the feature enabled: minCount could only
 		// have come from classic PartialAdmission here. Same outcome either way.
@@ -1809,7 +1668,7 @@ func TestNormalizeActiveSlices(t *testing.T) {
 					Annotation(WorkloadSliceReplacementFor, "ns/wl-a").
 					PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 2).Request(corev1.ResourceCPU, "1").SetMinimumCount(2).Obj()).Obj(),
 			},
-			want: want{survivor: "wl-b"},
+			wantSurvivor: "wl-b",
 		},
 		"forked DAG, both replace same finished target, keep newest": {
 			workloads: []kueue.Workload{
@@ -1820,7 +1679,7 @@ func TestNormalizeActiveSlices(t *testing.T) {
 					Annotation(WorkloadSliceReplacementFor, "ns/wl-old").
 					PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 3).Request(corev1.ResourceCPU, "1").Obj())).Obj(),
 			},
-			want: want{survivor: "wl-b"},
+			wantSurvivor: "wl-b",
 		},
 		"all non-admitted non-evicted, keep newest": {
 			workloads: []kueue.Workload{
@@ -1829,7 +1688,7 @@ func TestNormalizeActiveSlices(t *testing.T) {
 				*utiltestingapi.MakeWorkload("wl-b", "ns").ResourceVersion("1").Creation(now).
 					PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 2).Request(corev1.ResourceCPU, "1").Obj()).Obj(),
 			},
-			want: want{survivor: "wl-b"},
+			wantSurvivor: "wl-b",
 		},
 		"all evicted, survivor is nil": {
 			workloads: []kueue.Workload{
@@ -1840,7 +1699,7 @@ func TestNormalizeActiveSlices(t *testing.T) {
 					PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 2).Request(corev1.ResourceCPU, "1").Obj())).
 					EvictedAt(now).Obj(),
 			},
-			want: want{survivor: ""},
+			wantSurvivor: "",
 		},
 		"admitted + pending without replacement annotation, keep admitted": {
 			workloads: []kueue.Workload{
@@ -1849,7 +1708,7 @@ func TestNormalizeActiveSlices(t *testing.T) {
 				*utiltestingapi.MakeWorkload("wl-b", "ns").ResourceVersion("1").Creation(now).
 					PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 2).Request(corev1.ResourceCPU, "1").Obj()).Obj(),
 			},
-			want: want{survivor: "wl-a"},
+			wantSurvivor: "wl-a",
 		},
 		"three workloads, admitted + two pending, keep replacement targeting admitted": {
 			workloads: []kueue.Workload{
@@ -1862,7 +1721,8 @@ func TestNormalizeActiveSlices(t *testing.T) {
 					Annotation(WorkloadSliceReplacementFor, "ns/wl-a").
 					PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 3).Request(corev1.ResourceCPU, "1").Obj()).Obj(),
 			},
-			want: want{survivor: "wl-c", keptAdmitted: "wl-a"},
+			wantSurvivor:     "wl-c",
+			wantKeptAdmitted: "wl-a",
 		},
 		"four same-second slices, chained replacements, admitted slice survives": {
 			workloads: []kueue.Workload{
@@ -1878,7 +1738,8 @@ func TestNormalizeActiveSlices(t *testing.T) {
 					Annotation(WorkloadSliceReplacementFor, "ns/wl-c").
 					PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 4).Request(corev1.ResourceCPU, "1").Obj()).Obj(),
 			},
-			want: want{survivor: "wl-d", keptAdmitted: "wl-c"},
+			wantSurvivor:     "wl-d",
+			wantKeptAdmitted: "wl-c",
 		},
 		"forked claim in adversarial order, admitted fork wins over pending": {
 			workloads: []kueue.Workload{
@@ -1897,7 +1758,8 @@ func TestNormalizeActiveSlices(t *testing.T) {
 					Annotation(WorkloadSliceReplacementFor, "ns/wl-c").
 					PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 4).Request(corev1.ResourceCPU, "1").Obj()).Obj(),
 			},
-			want: want{survivor: "wl-d", keptAdmitted: "wl-c"},
+			wantSurvivor:     "wl-d",
+			wantKeptAdmitted: "wl-c",
 		},
 		// Neither holds a reservation, so the survivor is the latest one. The
 		// caller passes these already sorted with a UID tie-break, so the last
@@ -1920,7 +1782,8 @@ func TestNormalizeActiveSlices(t *testing.T) {
 					Annotation(WorkloadSliceReplacementFor, "ns/wl-a").
 					PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 4).Request(corev1.ResourceCPU, "1").Obj()).Obj(),
 			},
-			want: want{survivor: "wl-a", deleted: "wl-b"},
+			wantSurvivor: "wl-a",
+			wantDeleted:  "wl-b",
 		},
 		"two pending slices created in the same second": {
 			workloads: []kueue.Workload{
@@ -1929,7 +1792,7 @@ func TestNormalizeActiveSlices(t *testing.T) {
 				*utiltestingapi.MakeWorkload("wl-b", "ns").ResourceVersion("1").Creation(now).
 					PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 1).Request(corev1.ResourceCPU, "1").Obj()).Obj(),
 			},
-			want: want{survivor: "wl-b"},
+			wantSurvivor: "wl-b",
 		},
 	}
 	for name, tc := range tests {
@@ -1952,21 +1815,21 @@ func TestNormalizeActiveSlices(t *testing.T) {
 				Build()
 
 			survivor, err := normalizeActiveSlices(ctx, clnt, fakeClock, tc.workloads)
-			if diff := cmp.Diff(tc.want.error, err, cmpopts.EquateErrors()); diff != "" {
+			if diff := cmp.Diff(tc.wantErr, err, cmpopts.EquateErrors()); diff != "" {
 				t.Fatalf("normalizeActiveSlices() error (-want,+got):\n%s", diff)
 			}
 			gotName := ""
 			if survivor != nil {
 				gotName = survivor.Name
 			}
-			if gotName != tc.want.survivor {
-				t.Errorf("normalizeActiveSlices() survivor = %q, want %q", gotName, tc.want.survivor)
+			if gotName != tc.wantSurvivor {
+				t.Errorf("normalizeActiveSlices() survivor = %q, want %q", gotName, tc.wantSurvivor)
 			}
 
 			for i := range tc.workloads {
 				wl := &kueue.Workload{}
 				err := clnt.Get(ctx, client.ObjectKeyFromObject(&tc.workloads[i]), wl)
-				if tc.workloads[i].Name == tc.want.deleted {
+				if tc.workloads[i].Name == tc.wantDeleted {
 					if !apierrors.IsNotFound(err) {
 						t.Errorf("cancelled workload %q should be deleted, get error = %v", tc.workloads[i].Name, err)
 					}
@@ -1975,7 +1838,7 @@ func TestNormalizeActiveSlices(t *testing.T) {
 				if err != nil {
 					t.Fatalf("failed to get workload %s: %v", tc.workloads[i].Name, err)
 				}
-				kept := wl.Name == tc.want.survivor || wl.Name == tc.want.keptAdmitted
+				kept := wl.Name == tc.wantSurvivor || wl.Name == tc.wantKeptAdmitted
 				if !kept && !workload.IsFinished(wl) {
 					t.Errorf("workload %q should be finished but is not", wl.Name)
 				}
@@ -2072,116 +1935,96 @@ func TestFinishReplacedWorkloadSlices(t *testing.T) {
 
 func TestReplacedWorkloadSlice(t *testing.T) {
 	_, log := utiltesting.ContextWithLog(t)
-	type args struct {
-		wl   *workload.Info
-		snap *schdcache.Snapshot
-	}
-	type want struct {
-		wl      *workload.Info
-		targets []*preemption.Target
-	}
 
 	tests := map[string]struct {
 		featureGates map[featuregate.Feature]bool
-		args         args
-		want         want
+		wl           *workload.Info
+		snap         *schdcache.Snapshot
+		wantWorkload *workload.Info
+		wantTargets  []*preemption.Target
 	}{
 		"FeatureNotEnabled": {
 			featureGates: map[featuregate.Feature]bool{features.ElasticJobsViaWorkloadSlices: false},
 		},
 		"EdgeCase_WorkloadIsNil": {},
 		"EdgeCase_SnapshotIsNil": {
-			args: args{
-				wl: workload.NewInfo(log, utiltestingapi.MakeWorkload("test", "default").Obj()),
-			},
+			wl: workload.NewInfo(log, utiltestingapi.MakeWorkload("test", "default").Obj()),
 		},
 		"WorkloadWithoutReplacementAnnotation": {
-			args: args{
-				wl:   workload.NewInfo(log, utiltestingapi.MakeWorkload("test", "default").Obj()),
-				snap: &schdcache.Snapshot{},
-			},
+			wl:   workload.NewInfo(log, utiltestingapi.MakeWorkload("test", "default").Obj()),
+			snap: &schdcache.Snapshot{},
 		},
 		"ReplacedWorkloadIsNotFound_MissingClusterQueue": {
-			args: args{
-				wl: workload.NewInfo(log, utiltestingapi.MakeWorkload("test-new", "default").
-					Annotation(WorkloadSliceReplacementFor, "test-old").
-					Obj()),
-				snap: &schdcache.Snapshot{
-					Manager: hierarchy.NewManagerForTest(
-						map[kueue.CohortReference]*schdcache.CohortSnapshot{},
-						map[kueue.ClusterQueueReference]*schdcache.ClusterQueueSnapshot{}),
-				},
+			wl: workload.NewInfo(log, utiltestingapi.MakeWorkload("test-new", "default").
+				Annotation(WorkloadSliceReplacementFor, "test-old").
+				Obj()),
+			snap: &schdcache.Snapshot{
+				Manager: hierarchy.NewManagerForTest(
+					map[kueue.CohortReference]*schdcache.CohortSnapshot{},
+					map[kueue.ClusterQueueReference]*schdcache.ClusterQueueSnapshot{}),
 			},
 		},
 		"EdgeCase_ReplacedWorkloadIsNotFound_NotInClusterQueue": {
-			args: args{
-				wl: workload.NewInfo(log, utiltestingapi.MakeWorkload("test-new", "default").
-					Annotation(WorkloadSliceReplacementFor, "test-old").
-					Admission(utiltestingapi.MakeAdmission("default").Obj()).
-					Obj()),
-				snap: &schdcache.Snapshot{
-					Manager: hierarchy.NewManagerForTest(
-						map[kueue.CohortReference]*schdcache.CohortSnapshot{},
-						map[kueue.ClusterQueueReference]*schdcache.ClusterQueueSnapshot{
-							"default": {},
-						}),
-				},
+			wl: workload.NewInfo(log, utiltestingapi.MakeWorkload("test-new", "default").
+				Annotation(WorkloadSliceReplacementFor, "test-old").
+				Admission(utiltestingapi.MakeAdmission("default").Obj()).
+				Obj()),
+			snap: &schdcache.Snapshot{
+				Manager: hierarchy.NewManagerForTest(
+					map[kueue.CohortReference]*schdcache.CohortSnapshot{},
+					map[kueue.ClusterQueueReference]*schdcache.ClusterQueueSnapshot{
+						"default": {},
+					}),
 			},
 		},
 		"ReplacedWorkloadIsFound": {
-			args: args{
-				wl: workload.NewInfo(log, utiltestingapi.MakeWorkload("test-new", "default").
-					Annotation(WorkloadSliceReplacementFor, "test-old").
-					Admission(utiltestingapi.MakeAdmission("default").Obj()).
-					Obj()),
-				snap: &schdcache.Snapshot{
-					Manager: hierarchy.NewManagerForTest(
-						map[kueue.CohortReference]*schdcache.CohortSnapshot{},
-						map[kueue.ClusterQueueReference]*schdcache.ClusterQueueSnapshot{
-							"default": {
-								Workloads: map[workload.Reference]*workload.Info{
-									"test-old": workload.NewInfo(log, utiltestingapi.MakeWorkload("test-old", "default").Obj()),
-								},
+			wl: workload.NewInfo(log, utiltestingapi.MakeWorkload("test-new", "default").
+				Annotation(WorkloadSliceReplacementFor, "test-old").
+				Admission(utiltestingapi.MakeAdmission("default").Obj()).
+				Obj()),
+			snap: &schdcache.Snapshot{
+				Manager: hierarchy.NewManagerForTest(
+					map[kueue.CohortReference]*schdcache.CohortSnapshot{},
+					map[kueue.ClusterQueueReference]*schdcache.ClusterQueueSnapshot{
+						"default": {
+							Workloads: map[workload.Reference]*workload.Info{
+								"test-old": workload.NewInfo(log, utiltestingapi.MakeWorkload("test-old", "default").Obj()),
 							},
-						}),
-				},
+						},
+					}),
 			},
-			want: want{
-				wl: workload.NewInfo(log, utiltestingapi.MakeWorkload("test-old", "default").Obj()),
-				targets: []*preemption.Target{
-					{WorkloadInfo: workload.NewInfo(log, utiltestingapi.MakeWorkload("test-old", "default").Obj())},
-				},
+			wantWorkload: workload.NewInfo(log, utiltestingapi.MakeWorkload("test-old", "default").Obj()),
+			wantTargets: []*preemption.Target{
+				{WorkloadInfo: workload.NewInfo(log, utiltestingapi.MakeWorkload("test-old", "default").Obj())},
 			},
 		},
 		"CrossNamespaceReplacementIsRejected": {
-			args: args{
-				wl: workload.NewInfo(log, utiltestingapi.MakeWorkload("test-new", "other-ns").
-					Annotation(WorkloadSliceReplacementFor, "default/test-old").
-					Admission(utiltestingapi.MakeAdmission("shared-cq").Obj()).
-					Obj()),
-				snap: &schdcache.Snapshot{
-					Manager: hierarchy.NewManagerForTest(
-						map[kueue.CohortReference]*schdcache.CohortSnapshot{},
-						map[kueue.ClusterQueueReference]*schdcache.ClusterQueueSnapshot{
-							"shared-cq": {
-								Workloads: map[workload.Reference]*workload.Info{
-									"default/test-old": workload.NewInfo(log, utiltestingapi.MakeWorkload("test-old", "default").Obj()),
-								},
+			wl: workload.NewInfo(log, utiltestingapi.MakeWorkload("test-new", "other-ns").
+				Annotation(WorkloadSliceReplacementFor, "default/test-old").
+				Admission(utiltestingapi.MakeAdmission("shared-cq").Obj()).
+				Obj()),
+			snap: &schdcache.Snapshot{
+				Manager: hierarchy.NewManagerForTest(
+					map[kueue.CohortReference]*schdcache.CohortSnapshot{},
+					map[kueue.ClusterQueueReference]*schdcache.ClusterQueueSnapshot{
+						"shared-cq": {
+							Workloads: map[workload.Reference]*workload.Info{
+								"default/test-old": workload.NewInfo(log, utiltestingapi.MakeWorkload("test-old", "default").Obj()),
 							},
 						},
-					),
-				},
+					},
+				),
 			},
 		},
 	}
 	for name, tt := range tests {
 		t.Run(name, func(t *testing.T) {
 			features.SetFeatureGatesDuringTest(t, tt.featureGates)
-			targets, wl := ReplacedWorkloadSlice(tt.args.wl, tt.args.snap)
-			if diff := cmp.Diff(tt.want.targets, targets, cmpopts.IgnoreUnexported(preemption.Target{})); diff != "" {
+			targets, wl := ReplacedWorkloadSlice(tt.wl, tt.snap)
+			if diff := cmp.Diff(tt.wantTargets, targets, cmpopts.IgnoreUnexported(preemption.Target{})); diff != "" {
 				t.Errorf("ReplacedWorkloadSlice() targets (+want,-got):\n%s", diff)
 			}
-			if diff := cmp.Diff(tt.want.wl, wl); diff != "" {
+			if diff := cmp.Diff(tt.wantWorkload, wl); diff != "" {
 				t.Errorf("ReplacedWorkloadSlice() workload (+want,-got):\n%s", diff)
 			}
 		})
@@ -2189,84 +2032,71 @@ func TestReplacedWorkloadSlice(t *testing.T) {
 }
 
 func TestScaledDown(t *testing.T) {
-	type args struct {
+	tests := map[string]struct {
 		oldCounts workload.PodSetsCounts
 		newCounts workload.PodSetsCounts
-	}
-	tests := map[string]struct {
-		args args
-		want bool
+		want      bool
 	}{
 		"EmptyCounts": {},
 		"OnePodSetScaledDown": {
-			args: args{
-				oldCounts: workload.PodSetsCounts{
-					"foo": 3,
-					"bar": 5,
-				},
-				newCounts: workload.PodSetsCounts{
-					"foo": 3,
-					"bar": 4,
-				},
+			oldCounts: workload.PodSetsCounts{
+				"foo": 3,
+				"bar": 5,
+			},
+			newCounts: workload.PodSetsCounts{
+				"foo": 3,
+				"bar": 4,
 			},
 			want: true,
 		},
 		"AllPodSetsScaledDown": {
-			args: args{
-				oldCounts: workload.PodSetsCounts{
-					"foo": 3,
-					"bar": 5,
-				},
-				newCounts: workload.PodSetsCounts{
-					"foo": 2,
-					"bar": 4,
-				},
+			oldCounts: workload.PodSetsCounts{
+				"foo": 3,
+				"bar": 5,
+			},
+			newCounts: workload.PodSetsCounts{
+				"foo": 2,
+				"bar": 4,
 			},
 			want: true,
 		},
 		"OnePodSetScaledDownAndOnePodSetScaledUp": {
-			args: args{
-				oldCounts: workload.PodSetsCounts{
-					"foo": 3,
-					"bar": 5,
-				},
-				newCounts: workload.PodSetsCounts{
-					"foo": 2,
-					"bar": 6,
-				},
+			oldCounts: workload.PodSetsCounts{
+				"foo": 3,
+				"bar": 5,
+			},
+			newCounts: workload.PodSetsCounts{
+				"foo": 2,
+				"bar": 6,
 			},
 		},
 		// Edge cases.
 		"ExtraneousPodSetScaledUp": {
-			args: args{
-				oldCounts: workload.PodSetsCounts{
-					"foo": 3,
-					"bar": 5,
-				},
-				newCounts: workload.PodSetsCounts{
-					"foo": 2,
-					"baz": 6, // <-- extraneous
-				},
+			oldCounts: workload.PodSetsCounts{
+				"foo": 3,
+				"bar": 5,
+			},
+			newCounts: workload.PodSetsCounts{
+				"foo": 2,
+				"baz": 6, // <-- extraneous
 			},
 			want: true,
 		},
 		"ExtraneousPodSetScaledDown": {
-			args: args{
-				oldCounts: workload.PodSetsCounts{
-					"foo": 3,
-					"bar": 5,
-				},
-				newCounts: workload.PodSetsCounts{
-					"foo": 2,
-					"baz": 1, // <-- extraneous
-				},
+			oldCounts: workload.PodSetsCounts{
+				"foo": 3,
+				"bar": 5,
+			},
+			newCounts: workload.PodSetsCounts{
+				"foo": 2,
+				"baz": 1, // <-- extraneous
 			},
 			want: true,
 		},
 	}
 	for name, tt := range tests {
 		t.Run(name, func(t *testing.T) {
-			if got := ScaledDown(tt.args.oldCounts, tt.args.newCounts); got != tt.want {
+			if got := ScaledDown(tt.oldCounts, tt.newCounts); got != tt.want {
 				t.Errorf("ScaledDown() = %v, want %v", got, tt.want)
 			}
 		})

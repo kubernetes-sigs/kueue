@@ -795,7 +795,7 @@ func buildSnapshotSort(
 			var consumed, penalty queueafs.Usage
 			if afsUsageLedger != nil {
 				if entry, found := afsUsageLedger.Get(lqKey); found {
-					consumed = entry.Resources
+					consumed = entry.Usage
 					penalty = entry.PendingPenalty()
 				}
 			}

@@ -23,7 +23,7 @@ import (
 	"k8s.io/apimachinery/pkg/util/sets"
 	"kueueviz/middleware"
 
-	kueueapi "sigs.k8s.io/kueue/apis/kueue/v1beta2"
+	kueue "sigs.k8s.io/kueue/apis/kueue/v1beta2"
 )
 
 // NamespacesWebSocketHandler streams namespaces that are related to Kueue
@@ -42,7 +42,7 @@ func (h *Handlers) NamespacesWebSocketHandler() gin.HandlerFunc {
 
 // Fetch namespaces that have LocalQueues (Kueue-related namespaces)
 func (h *Handlers) fetchNamespaces(ctx context.Context, identity middleware.Identity) (any, error) {
-	lql := &kueueapi.LocalQueueList{}
+	lql := &kueue.LocalQueueList{}
 
 	// First, get all LocalQueues to find namespaces that have them
 	err := h.client.List(ctx, lql)

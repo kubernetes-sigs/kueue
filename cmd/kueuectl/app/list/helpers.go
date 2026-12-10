@@ -23,7 +23,7 @@ import (
 	"strings"
 
 	"github.com/spf13/cobra"
-	"k8s.io/apimachinery/pkg/api/meta"
+	apimeta "k8s.io/apimachinery/pkg/api/meta"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/cli-runtime/pkg/printers"
@@ -88,7 +88,7 @@ func addForObjectFlagVar(cmd *cobra.Command, p *string) {
 // (empty or not), whether it successfully found one, and an error.
 // Returns found=false when either the resource type or name is empty.
 // Adapted from https://github.com/kubernetes/kubernetes/blob/8565e375251450a291f0af3c6195c7a5bf890292/staging/src/k8s.io/kubectl/pkg/cmd/events/events.go#L380
-func decodeResourceTypeName(mapper meta.RESTMapper, s string) (gvk schema.GroupVersionKind, name string, found bool, err error) {
+func decodeResourceTypeName(mapper apimeta.RESTMapper, s string) (gvk schema.GroupVersionKind, name string, found bool, err error) {
 	seg := strings.Split(s, "/")
 	if len(seg) != 2 {
 		if len(seg) > 2 {
@@ -143,15 +143,15 @@ func (p *pagedListPrinter) printPage(page runtime.Object, lastPage bool, printer
 	if p.merged == nil {
 		p.merged = page
 	} else {
-		items, err := meta.ExtractList(p.merged)
+		items, err := apimeta.ExtractList(p.merged)
 		if err != nil {
 			return err
 		}
-		pageItems, err := meta.ExtractList(page)
+		pageItems, err := apimeta.ExtractList(page)
 		if err != nil {
 			return err
 		}
-		if err := meta.SetList(p.merged, append(items, pageItems...)); err != nil {
+		if err := apimeta.SetList(p.merged, append(items, pageItems...)); err != nil {
 			return err
 		}
 	}
@@ -159,7 +159,7 @@ func (p *pagedListPrinter) printPage(page runtime.Object, lastPage bool, printer
 		return nil
 	}
 	// The pagination metadata of the first page is meaningless for the merged list.
-	listMeta, err := meta.ListAccessor(p.merged)
+	listMeta, err := apimeta.ListAccessor(p.merged)
 	if err != nil {
 		return err
 	}

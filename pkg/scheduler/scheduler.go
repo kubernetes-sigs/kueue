@@ -1647,7 +1647,7 @@ func (s *Scheduler) recordWorkloadAdmissionEvents(log logr.Logger, newWorkload, 
 	s.cache.ReportCohortSubtreeAdmittedWorkload(log, newWorkload)
 	metrics.AdmittedWorkload(admission.ClusterQueue, priorityClassName, waitTime, cqWlCustomLabels, s.roleTracker)
 	if len(newWorkload.Status.AdmissionChecks) > 0 {
-		metrics.ReportAdmissionChecksWaitTime(admission.ClusterQueue, priorityClassName, 0, s.customLabels.CQGet(admission.ClusterQueue), s.roleTracker)
+		metrics.ReportAdmissionChecksWaitTime(admission.ClusterQueue, priorityClassName, quotaReservedWaitTime, s.customLabels.CQGet(admission.ClusterQueue), s.roleTracker)
 	}
 	s.cache.RecordLocalQueueMetricsForWorkload(log, newWorkload, func() {
 		lqRef := metrics.LQRefFromWorkload(newWorkload)
@@ -1661,7 +1661,7 @@ func (s *Scheduler) recordWorkloadAdmissionEvents(log logr.Logger, newWorkload, 
 		})
 		metrics.LocalQueueAdmittedWorkload(lqRef, priorityClassName, waitTime, lqCustomLabelsValues, s.roleTracker)
 		if len(newWorkload.Status.AdmissionChecks) > 0 {
-			metrics.ReportLocalQueueAdmissionChecksWaitTime(lqRef, priorityClassName, 0, lqCustomLabels, s.roleTracker)
+			metrics.ReportLocalQueueAdmissionChecksWaitTime(lqRef, priorityClassName, quotaReservedWaitTime, lqCustomLabels, s.roleTracker)
 		}
 	})
 }

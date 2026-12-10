@@ -14,16 +14,17 @@ See the License for the specific language governing permissions and
 limitations under the License.
 */
 
-import { Grid, Paper, Table, TableBody, TableCell, TableContainer, TableHead, TableRow, Tooltip, Typography, IconButton, Collapse, Button, FormControl, InputLabel, MenuItem, Select } from '@mui/material';
-import React, { useEffect, useState } from 'react';
+import { Grid, Paper, Table, TableBody, TableCell, TableContainer, TableHead, TableRow, Tooltip, Typography, IconButton, Collapse, FormControl, MenuItem, Select, TablePagination, LinearProgress, FormHelperText } from '@mui/material';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Link } from 'react-router-dom';
 import { toast, ToastContainer } from 'react-toastify';
 import KeyboardArrowDownIcon from '@mui/icons-material/KeyboardArrowDown';
 import KeyboardArrowUpIcon from '@mui/icons-material/KeyboardArrowUp';
 import useWebSocket from './useWebSocket';
+import { useAuth } from './AuthContext';
 import './App.css';
-import { AccessTime, Check, CheckBox, CheckCircle } from '@mui/icons-material';
-import ErrorMessage from './ErrorMessage';
+import { AccessTime, CheckCircle } from '@mui/icons-material';
+import ErrorMessage, { errorToString } from './ErrorMessage';
 import UsageBar, { aggregateResourceForQueue, discoverResourceNames, formatResourceValue } from './UsageBar';
 import { podCount } from './utils/workloadStatus';
 
@@ -48,60 +49,89 @@ export const splitPreemptionMessage = (message, workloadsByUid) =>
 // namespace, and the dashboard can list workloads from all namespaces.
 export const workloadKey = (workload) => `${workload.metadata?.namespace}/${workload.metadata?.name}`;
 
+// Only the subscription remounts when a page changes. The dashboard shell and
+// notifications keep their state while the next snapshot is loading.
+const DashboardSubscription = ({ url, onSnapshot }) => {
+  const { data, error } = useWebSocket(url);
+  useEffect(() => {
+    if (data || error) onSnapshot({ url, data, error });
+  }, [url, data, error, onSnapshot]);
+  return null;
+};
+
 const Dashboard = () => {
-  const [queues, setQueues] = useState([]);
-  const [clusterQueues, setClusterQueues] = useState([]);
-  const [workloads, setWorkloads] = useState([]);
+  const { token } = useAuth();
+  // Retained snapshots and notification history must not cross identities.
+  return <DashboardView key={token || ''} />;
+};
+
+const DashboardView = () => {
   const [expandedRows, setExpandedRows] = useState({});
   const [expandAll, setExpandAll] = useState(false);
-  const [loading, setLoading] = useState(true);
-  const [error, setError] = useState(null);
-  const [workloadsByUid, setWorkloadsByUid] = useState({});
   const [selectedNamespace, setSelectedNamespace] = useState('');
+  const [page, setPage] = useState(0);
+  const [pageSize, setPageSize] = useState(25);
+  const [snapshot, setSnapshot] = useState(null);
+  const [kueueData, setKueueData] = useState(null);
+  const notifiedPreemptions = useRef(new Map());
+  const onSnapshot = useCallback(next => {
+    setSnapshot(next);
+    if (next.data) setKueueData(next.data);
+  }, []);
 
-  // Fetch namespaces from our new endpoint
   const { data: namespacesData, error: namespacesError } = useWebSocket('/ws/namespaces');
-  const [namespaces, setNamespaces] = useState([]);
-
-  // Fetch dashboard data with namespace filter
-  const dashboardUrl = selectedNamespace === '' ? '/ws/workloads/dashboard' : `/ws/workloads/dashboard?namespace=${selectedNamespace}`;
-  const { data: kueueData, error: kueueError } = useWebSocket(dashboardUrl);
+  const namespaces = useMemo(() => [...(namespacesData?.namespaces || [])].sort(), [namespacesData]);
+  const params = new URLSearchParams({ page: String(page), pageSize: String(pageSize) });
+  if (selectedNamespace) params.set('namespace', selectedNamespace);
+  const dashboardUrl = `/ws/workloads/dashboard?${params}`;
+  const subscription = <DashboardSubscription key={dashboardUrl} url={dashboardUrl} onSnapshot={onSnapshot} />;
+  const loading = snapshot?.url !== dashboardUrl;
+  const kueueError = !loading && snapshot?.error;
+  const hasData = !!kueueData && !kueueError;
+  const queues = hasData ? kueueData.queues || [] : [];
+  const clusterQueues = hasData ? kueueData.clusterQueues || [] : [];
+  const pagination = hasData ? kueueData.workloads?.pagination : undefined;
+  const workloads = useMemo(() => {
+    const items = hasData ? kueueData.workloads?.items || [] : [];
+    if (pagination) return items;
+    // Legacy backends return cache order, which can change on every update.
+    return [...items].sort((a, b) =>
+      (a.metadata?.namespace || '').localeCompare(b.metadata?.namespace || '') ||
+      (a.metadata?.name || '').localeCompare(b.metadata?.name || '')
+    );
+  }, [hasData, kueueData, pagination]);
+  const workloadsByUid = hasData ? kueueData.workloads?.workloads_by_uid || {} : {};
+  const totalCount = pagination?.totalCount ?? workloads.length;
+  const finishedCount = kueueData?.workloads?.finishedCount ?? workloads.filter(workload =>
+    workload.status?.conditions?.some(condition => condition.type === 'Finished' && condition.status === 'True')
+  ).length;
 
   useEffect(() => {
-    if (namespacesData?.namespaces) {
-      // Sort namespaces alphabetically
-      const sortedNamespaces = [...namespacesData.namespaces].sort();
-      setNamespaces(sortedNamespaces);
-    }
-  }, [namespacesData]);
+    setExpandedRows({});
+    setExpandAll(false);
+  }, [dashboardUrl]);
 
   useEffect(() => {
-    if (kueueData) {
-      setQueues(kueueData.queues || []);
-      setClusterQueues(kueueData.clusterQueues || []);
-      setWorkloads([...(kueueData.workloads?.items || [])].sort((a, b) =>
-        (a.metadata?.namespace || '').localeCompare(b.metadata?.namespace || '') || (a.metadata?.name || '').localeCompare(b.metadata?.name || '')
-      ));
-      setWorkloadsByUid(kueueData.workloads.workloads_by_uid || {});
+    if (!loading && snapshot?.data && pagination && pagination.page !== page) setPage(pagination.page);
+  }, [pagination, page, loading, snapshot]);
 
-      kueueData.workloads?.items?.forEach(workload => {
-        if (workload.preemption?.preempted) {
-          toast.error(`Workload ${workload.metadata?.name} was preempted: ${workload.preemption.reason}`, {
-            toastId: workload.metadata?.uid || `${workload.metadata?.namespace}/${workload.metadata?.name}`
-          });
-        }
+  useEffect(() => {
+    const preemptions = kueueData?.workloads?.preemptions ??
+      (kueueData?.workloads?.items || []).filter(workload => workload.preemption?.preempted).map(workload => ({
+        uid: workload.metadata?.uid || workloadKey(workload),
+        name: workload.metadata?.name,
+        reason: workload.preemption.reason,
+        lastTransitionTime: workload.status?.conditions?.find(condition => condition.type === 'Preempted')?.lastTransitionTime,
+      }));
+    preemptions.forEach(preemption => {
+      const transition = `${preemption.lastTransitionTime || ''}:${preemption.reason}`;
+      if (notifiedPreemptions.current.get(preemption.uid) === transition) return;
+      notifiedPreemptions.current.set(preemption.uid, transition);
+      toast.error(`Workload ${preemption.name} was preempted: ${preemption.reason}`, {
+        toastId: `${preemption.uid}:${transition}`,
       });
-      setLoading(false);
-    }
-    if (kueueError || namespacesError) {
-      setError(kueueError || namespacesError);
-      setLoading(false);
-    }
-  }, [kueueData, kueueError, namespacesError]);
-
-  if (error) {
-    return <ErrorMessage error={error} />;
-  }
+    });
+  }, [kueueData]);
 
   const toggleRow = (key) => {
     setExpandedRows((prevExpandedRows) => ({
@@ -142,24 +172,25 @@ const Dashboard = () => {
     );
   };
 
-  if (loading) return <Typography variant="h6">Loading...</Typography>;
+  if (!snapshot) return <>{subscription}<Typography variant="h6">Loading...</Typography></>;
 
   return (
     <>
+      {subscription}
       <ToastContainer />
       <Paper className="parentContainer">
         <Grid container spacing={4} className="parentContainer">
           <Grid item xs={12} sm={6} md={4}>
             <Paper elevation={3} className="tableContainerWithBorder">
               <Typography variant="h6">Total Local Queues</Typography>
-              <Typography variant="h3">{queues.length}</Typography>
+              <Typography variant="h3">{hasData ? queues.length : '—'}</Typography>
             </Paper>
           </Grid>
 
           <Grid item xs={12} sm={6} md={4}>
             <Paper elevation={3} className="tableContainerWithBorder">
               <Typography variant="h6">Total Workloads</Typography>
-              <Typography variant="h3">{workloads.length}</Typography>
+              <Typography variant="h3">{hasData ? totalCount : '—'}</Typography>
             </Paper>
           </Grid>
 
@@ -167,11 +198,7 @@ const Dashboard = () => {
             <Paper elevation={3} className="tableContainerWithBorder">
               <Typography variant="h6">Completed Workloads</Typography>
               <Typography variant="h3">
-                {workloads.filter(wl =>
-                  wl.status?.conditions?.some(
-                    condition => condition.type === "Finished" && condition.status === "True"
-                  )
-                ).length}
+                {hasData ? finishedCount : '—'}
               </Typography>
             </Paper>
           </Grid>
@@ -248,7 +275,8 @@ const Dashboard = () => {
           Workloads
         </Typography>
 
-        <TableContainer component={Paper} className="tableContainerWithBorder">
+        <TableContainer component={Paper} className="tableContainerWithBorder" sx={{ position: 'relative' }} aria-busy={loading}>
+          {loading && <LinearProgress aria-label="Loading workloads" sx={{ position: 'absolute', top: 0, left: 0, right: 0 }} />}
           <Table>
             <TableHead>
               <TableRow>
@@ -263,7 +291,11 @@ const Dashboard = () => {
                     <FormControl variant="standard" size="small">
                       <Select
                         value={selectedNamespace}
-                        onChange={(e) => setSelectedNamespace(e.target.value)}
+                        onChange={(e) => {
+                          setSelectedNamespace(e.target.value);
+                          setPage(0);
+                        }}
+                        inputProps={{ 'aria-label': 'Filter by namespace' }}
                         displayEmpty
                         disableUnderline
                         renderValue={() => ''}
@@ -287,6 +319,7 @@ const Dashboard = () => {
                           </MenuItem>
                         ))}
                       </Select>
+                      {namespacesError && <FormHelperText error role="alert">{errorToString(namespacesError)}</FormHelperText>}
                     </FormControl>
                   </div>
                 </TableCell>
@@ -301,7 +334,8 @@ const Dashboard = () => {
                 <TableCell className="priority-class-column">Priority Class Name</TableCell>
               </TableRow>
             </TableHead>
-            <TableBody>
+            <TableBody sx={{ opacity: loading ? 0.45 : 1 }} inert={loading}>
+              {kueueError && <TableRow><TableCell colSpan={11}><ErrorMessage error={kueueError} /></TableCell></TableRow>}
               {workloads.map((workload) => {
                 const workloadPodCount = podCount(workload) || 0;
                 const isExpanded = expandedRows[workloadKey(workload)];
@@ -403,7 +437,21 @@ const Dashboard = () => {
               })}
             </TableBody>
           </Table>
-        </TableContainer></Paper>
+        </TableContainer>
+        {pagination && <TablePagination
+          disabled={loading || !!kueueError}
+          component="div"
+          count={totalCount}
+          page={pagination.page}
+          rowsPerPage={pagination.pageSize}
+          rowsPerPageOptions={[25, 50, 100]}
+          onPageChange={(_, nextPage) => setPage(nextPage)}
+          onRowsPerPageChange={(event) => {
+            setPageSize(Number(event.target.value));
+            setPage(0);
+          }}
+        />}
+      </Paper>
     </>
   );
 };

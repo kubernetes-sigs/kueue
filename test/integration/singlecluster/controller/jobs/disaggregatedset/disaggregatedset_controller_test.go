@@ -24,7 +24,6 @@ import (
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	eventsv1 "k8s.io/api/events/v1"
-	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	disaggregatedsetv1 "sigs.k8s.io/lws/api/disaggregatedset/v1"
@@ -46,6 +45,7 @@ import (
 	testingpod "sigs.k8s.io/kueue/pkg/util/testingjobs/pod"
 	testingsts "sigs.k8s.io/kueue/pkg/util/testingjobs/statefulset"
 	"sigs.k8s.io/kueue/pkg/workload"
+	"sigs.k8s.io/kueue/test/integration/framework"
 	"sigs.k8s.io/kueue/test/util/behavioral"
 	behavioralintegration "sigs.k8s.io/kueue/test/util/behavioral/integration"
 )
@@ -118,7 +118,7 @@ var _ = ginkgo.Describe("DisaggregatedSet controller", ginkgo.Label("job:disaggr
 	expectNoWorkload := func(key types.NamespacedName) {
 		ginkgo.GinkgoHelper()
 		gomega.Eventually(func(g gomega.Gomega) {
-			g.Expect(apierrors.IsNotFound(k8sClient.Get(ctx, key, &kueue.Workload{}))).To(gomega.BeTrue())
+			g.Expect(k8sClient.Get(ctx, key, &kueue.Workload{})).To(utiltesting.BeNotFoundError())
 		}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
 	}
 
@@ -305,6 +305,24 @@ var _ = ginkgo.Describe("DisaggregatedSet controller", ginkgo.Label("job:disaggr
 				g.Expect(wl.Spec.Priority).To(gomega.Equal(new(int32(200))))
 			}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
 		}
+	})
+
+	ginkgo.It("should create the Workload once the class is created, after the retries back off", framework.SlowSpec, ginkgo.Label("feature:jobswatchworkloadpriorityclasses"), func() {
+		ds := testingds.MakeDisaggregatedSet("ds", ns.Name).Queue(lq.Name).WorkloadPriorityClass("missing-wpc").Slices(1).Roles(testingds.MakeRole("prefill").Request(corev1.ResourceCPU, "100m")).Obj()
+		behavioral.MustCreate(ctx, k8sClient, ds)
+
+		ginkgo.By("waiting until the next retry is further away than the timeout", func() {
+			behavioral.ExpectNextRetryAfterTimeout(fwk.ObservedLogs, ns.Name, ds.Name, "missing-wpc")
+		})
+
+		ginkgo.By("checking the workload appears once the class is created", func() {
+			wpc := utiltestingapi.MakeWorkloadPriorityClass("missing-wpc").PriorityValue(1000).Obj()
+			behavioral.MustCreate(ctx, k8sClient, wpc)
+			ginkgo.DeferCleanup(func() {
+				behavioral.ExpectObjectToBeDeleted(ctx, k8sClient, wpc, true)
+			})
+			behavioral.ExpectWorkloadsWithWorkloadPriority(ctx, k8sClient, wpc.Name, wpc.Value, sliceKey(ds, 0))
+		})
 	})
 
 	ginkgo.It("should propagate the workload-level waitForPodsReady annotation to the spec of every slice Workload", ginkgo.Label("feature:workloadlevelwaitforpodsready"), func() {
