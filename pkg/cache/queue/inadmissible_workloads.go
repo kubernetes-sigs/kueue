@@ -31,16 +31,25 @@ import (
 
 	kueue "sigs.k8s.io/kueue/apis/kueue/v1beta2"
 	"sigs.k8s.io/kueue/pkg/cache/hierarchy"
+	"sigs.k8s.io/kueue/pkg/features"
 	"sigs.k8s.io/kueue/pkg/workload"
 )
 
 const (
-	requeueBatchPeriod = time.Second
+	requeueBatchPeriod     = time.Second
+	requeueLongBatchPeriod = 10 * time.Second
 	// Namespace cache misses should retry without continuously scanning
 	// inadmissible Workloads during informer propagation delays.
 	namespaceLookupRetryBaseDelay = 5 * time.Second
 	namespaceLookupRetryMaxDelay  = 2 * time.Minute
 )
+
+func getRequeueBatchPeriod() time.Duration {
+	if features.Enabled(features.SchedulerLongRequeueInterval) {
+		return requeueLongBatchPeriod
+	}
+	return requeueBatchPeriod
+}
 
 type requeuerOptions struct {
 	batchPeriod time.Duration
@@ -273,7 +282,7 @@ type workqueueRequeuer struct {
 
 func NewRequeuer(opts ...RequeuerOption) *workqueueRequeuer {
 	options := requeuerOptions{
-		batchPeriod: requeueBatchPeriod,
+		batchPeriod: getRequeueBatchPeriod(),
 	}
 	for _, opt := range opts {
 		opt(&options)
