@@ -41,7 +41,7 @@ type gateState struct {
 	explicitlySet bool
 }
 
-func snapshot() map[featuregate.Feature]gateState {
+func snapshotFeatureGates() map[featuregate.Feature]gateState {
 	state := make(map[featuregate.Feature]gateState)
 	for fg := range utilfeature.DefaultMutableFeatureGate.GetAll() {
 		state[fg] = gateState{
@@ -184,7 +184,7 @@ func TestSetFeatureGatesDuringTest(t *testing.T) {
 			if len(tc.initial) > 0 {
 				featuregatetesting.SetFeatureGatesDuringTest(t, utilfeature.DefaultFeatureGate, tc.initial)
 			}
-			before := snapshot()
+			before := snapshotFeatureGates()
 			t.Run("override", func(t *testing.T) {
 				SetFeatureGatesDuringTest(t, tc.input)
 				for fg, want := range tc.wantState {
@@ -193,7 +193,7 @@ func TestSetFeatureGatesDuringTest(t *testing.T) {
 					}
 				}
 				if tc.nestedInput != nil {
-					beforeNested := snapshot()
+					beforeNested := snapshotFeatureGates()
 					t.Run("nested", func(t *testing.T) {
 						SetFeatureGatesDuringTest(t, tc.nestedInput)
 						for fg, want := range tc.wantNestedState {
@@ -202,12 +202,12 @@ func TestSetFeatureGatesDuringTest(t *testing.T) {
 							}
 						}
 					})
-					if diff := cmp.Diff(beforeNested, snapshot(), cmp.AllowUnexported(gateState{})); diff != "" {
+					if diff := cmp.Diff(beforeNested, snapshotFeatureGates(), cmp.AllowUnexported(gateState{})); diff != "" {
 						t.Errorf("nested overrides leaked feature gate state (-before,+after):\n%s", diff)
 					}
 				}
 			})
-			if diff := cmp.Diff(before, snapshot(), cmp.AllowUnexported(gateState{})); diff != "" {
+			if diff := cmp.Diff(before, snapshotFeatureGates(), cmp.AllowUnexported(gateState{})); diff != "" {
 				t.Errorf("overrides leaked feature gate state (-before,+after):\n%s", diff)
 			}
 		})
@@ -215,7 +215,7 @@ func TestSetFeatureGatesDuringTest(t *testing.T) {
 }
 
 func TestRestoreFeatureGatesAfterTest(t *testing.T) {
-	before := snapshot()
+	before := snapshotFeatureGates()
 	t.Run("direct change", func(t *testing.T) {
 		RestoreFeatureGatesAfterTest(t)
 		if err := utilfeature.DefaultMutableFeatureGate.SetFromMap(map[string]bool{string(PartialAdmission): false}); err != nil {
@@ -225,7 +225,7 @@ func TestRestoreFeatureGatesAfterTest(t *testing.T) {
 			t.Errorf("unexpected state for feature gate %s: got true, want false", PartialAdmission)
 		}
 	})
-	if diff := cmp.Diff(before, snapshot(), cmp.AllowUnexported(gateState{})); diff != "" {
+	if diff := cmp.Diff(before, snapshotFeatureGates(), cmp.AllowUnexported(gateState{})); diff != "" {
 		t.Errorf("direct registry changes leaked feature gate state (-before,+after):\n%s", diff)
 	}
 }
