@@ -2436,7 +2436,22 @@ func TestPodsToReclaim(t *testing.T) {
 		Label(sparkcommon.LabelSubmissionID, "sub-1").
 		StatusPhase(corev1.PodRunning)
 
+	wl := utiltestingapi.MakeWorkload("wl", "ns").Obj()
+	// The shrink to two executors keeps the domain n1, and frees n2.
+	tasWl := utiltestingapi.MakeWorkload("wl", "ns").
+		ReserveQuotaAt(utiltestingapi.MakeAdmission("cq").
+			PodSets(utiltestingapi.MakePodSetAssignment(executorPodSetName).
+				Count(3).
+				TopologyAssignment(utiltestingapi.MakeTopologyAssignment([]string{corev1.LabelHostname}).
+					Domain(utiltestingapi.MakeTopologyDomainAssignment([]string{"n1"}, 2).Obj()).
+					Domain(utiltestingapi.MakeTopologyDomainAssignment([]string{"n2"}, 1).Obj()).
+					Obj()).
+				Obj()).
+			Obj(), created).
+		Obj()
+
 	testCases := map[string]struct {
+		wl        *kueue.Workload
 		pods      []*corev1.Pod
 		targets   map[kueue.PodSetReference]int32
 		wantNames []string
@@ -2450,7 +2465,17 @@ func TestPodsToReclaim(t *testing.T) {
 				executorPod(2).Obj(),
 			},
 			targets:   map[kueue.PodSetReference]int32{executorPodSetName: 2},
-			wantNames: []string{"exec-3", "exec-10"},
+			wantNames: []string{"exec-10", "exec-3"},
+		},
+		"evicts first an old executor outside the topology domains that the shrink keeps": {
+			wl: tasWl,
+			pods: []*corev1.Pod{
+				executorPod(1).Label(constants.PodSetLabel, string(executorPodSetName)).NodeSelector(corev1.LabelHostname, "n2").Obj(),
+				executorPod(2).Label(constants.PodSetLabel, string(executorPodSetName)).NodeSelector(corev1.LabelHostname, "n1").Obj(),
+				executorPod(3).Label(constants.PodSetLabel, string(executorPodSetName)).NodeSelector(corev1.LabelHostname, "n1").Obj(),
+			},
+			targets:   map[kueue.PodSetReference]int32{executorPodSetName: 2},
+			wantNames: []string{"exec-1"},
 		},
 		"skips gated, terminating and terminated executors": {
 			pods: []*corev1.Pod{
@@ -2487,7 +2512,11 @@ func TestPodsToReclaim(t *testing.T) {
 				builder = builder.WithObjects(pod)
 			}
 
-			got, err := (*SparkApplication)(sparkApp).PodsToReclaim(ctx, builder.Build(), nil, tc.targets)
+			caseWl := wl
+			if tc.wl != nil {
+				caseWl = tc.wl
+			}
+			got, err := (*SparkApplication)(sparkApp).PodsToReclaim(ctx, builder.Build(), caseWl, tc.targets)
 			if err != nil {
 				t.Fatalf("PodsToReclaim() returned error: %v", err)
 			}

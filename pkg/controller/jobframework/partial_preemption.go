@@ -175,10 +175,7 @@ func PodsAboveTargets(ctx context.Context, c client.Client, wl *kueue.Workload, 
 		candidates = append(candidates, p)
 	}
 	slices.SortFunc(candidates, compareForEviction)
-	outside := podsOutsideKeptDomains(wl, candidates, targets)
-	slices.SortStableFunc(candidates, func(a, b *corev1.Pod) int {
-		return cmputil.CompareBool(!outside.Has(a), !outside.Has(b))
-	})
+	SortOutsideKeptDomainsFirst(wl, candidates, targets)
 	var toEvict []*corev1.Pod
 	for _, p := range candidates {
 		ps := kueue.PodSetReference(p.Labels[constants.PodSetLabel])
@@ -188,6 +185,16 @@ func PodsAboveTargets(ctx context.Context, c client.Client, wl *kueue.Workload, 
 		}
 	}
 	return toEvict, nil
+}
+
+// SortOutsideKeptDomainsFirst moves to the front of pods, which lists Pods in eviction order, the
+// Pods outside the topology domains that the shrink of their PodSet keeps. It keeps the order of
+// pods otherwise.
+func SortOutsideKeptDomainsFirst(wl *kueue.Workload, pods []*corev1.Pod, targets map[kueue.PodSetReference]int32) {
+	outside := podsOutsideKeptDomains(wl, pods, targets)
+	slices.SortStableFunc(pods, func(a, b *corev1.Pod) int {
+		return cmputil.CompareBool(!outside.Has(a), !outside.Has(b))
+	})
 }
 
 // podsOutsideKeptDomains returns the Pods of the PodSets with a topology assignment that their

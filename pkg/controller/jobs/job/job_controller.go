@@ -543,9 +543,9 @@ func GetWorkloadNameForJob(jobName string, jobUID types.UID) string {
 	return jobframework.GetWorkloadNameForOwnerWithGVK(jobName, jobUID, gvk)
 }
 
-// PodsToReclaim implements jobframework.JobWithPartialPreemption. An Indexed Job keeps the lowest
-// `target` completion indexes and evicts the highest; a non-Indexed Job evicts its youngest Pods.
-// Terminating or gated Pods are skipped.
+// PodsToReclaim implements jobframework.JobWithPartialPreemption. It evicts first the Pods outside
+// the topology domains that the shrink keeps; then an Indexed Job evicts its highest completion
+// indexes, and a non-Indexed Job its youngest Pods. Terminating or gated Pods are skipped.
 func (j *Job) PodsToReclaim(ctx context.Context, c client.Client, wl *kueue.Workload, targets map[kueue.PodSetReference]int32) ([]*corev1.Pod, error) {
 	target, ok := targets[kueue.DefaultPodSetName]
 	if !ok {
@@ -571,14 +571,15 @@ func (j *Job) PodsToReclaim(ctx context.Context, c client.Client, wl *kueue.Work
 		completionIndex[p] = jobCompletionIndex(p)
 	}
 	slices.SortFunc(running, func(a, b *corev1.Pod) int {
-		// Keep the lowest completion indexes, evict the highest. Non-Indexed Pods (math.MaxInt) sort
-		// last; break ties by evicting the youngest.
-		if c := cmp.Compare(completionIndex[a], completionIndex[b]); c != 0 {
-			return c
-		}
-		return b.CreationTimestamp.Compare(a.CreationTimestamp.Time)
+		// Evict the highest completion indexes first. Non-Indexed Pods (math.MaxInt) sort first;
+		// break ties by evicting the youngest.
+		return cmp.Or(
+			cmp.Compare(completionIndex[b], completionIndex[a]),
+			b.CreationTimestamp.Compare(a.CreationTimestamp.Time),
+		)
 	})
-	return running[target:], nil
+	jobframework.SortOutsideKeptDomainsFirst(wl, running, targets)
+	return running[:int32(len(running))-target], nil
 }
 
 // jobCompletionIndex reads the completion-index annotation; an unparseable index sorts last.

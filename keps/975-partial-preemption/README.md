@@ -270,10 +270,9 @@ KubeRay deletes the Ray cluster, and when the RayJob is admitted again, the clus
   this interaction; Beta will define priority-aware coordination between preemption and regrowth.
 - **Freed quota is not a freed node.** Without TAS, Kueue picks the Pods to evict without looking at
   nodes, so it can free a little on several nodes. Quota then fits the preemptor, but kube-scheduler
-  may not be able to place it. Node-aware Pod selection is future work. With TAS, a SparkApplication
-  or an Indexed Job with a Pod outside the domain of its index can evict Pods outside the domains
-  that the shrink frees. The domains that the release frees may then not fit the preemptor, and
-  Kueue shrinks or evicts more (see [Topology-Aware Scheduling](#topology-aware-scheduling)).
+  may not be able to place it. Node-aware Pod selection is future work. With TAS, Kueue evicts first
+  the Pods outside the domains that the shrink keeps (see [Topology-Aware
+  Scheduling](#topology-aware-scheduling)).
 - **Downgrade.** Older versions ignore `partialPreemption` and ungate up to the admitted count,
    which is the count quota is charged at, so they don't over-use quota. An in-flight shrink stops:
    the victim's replacement Pods are ungated back up to its admitted count.
@@ -593,8 +592,8 @@ While a PodSet has a target and Pods above it, kueue-controller-manager's job re
    effect once `count` equals it. The preemptor can now use the quota.
 
 For a PodSet with a topology assignment, the release also frees the domains of the removed Pods, and
-RayCluster, RayJob and RayService choose the Pods by domain (see [Topology-Aware
-Scheduling](#topology-aware-scheduling)).
+every integration evicts first the Pods outside the domains that the shrink keeps (see
+[Topology-Aware Scheduling](#topology-aware-scheduling)).
 
 Because the release lowers the admitted count rather than reporting reclaimable Pods relative to the
 spec count, a later independent spec-count change cannot double-count against the reclaim and
@@ -632,14 +631,11 @@ frees the topology domains of the Pods that leave, and Kueue releases them toget
    the domains of an assignment in topology order (for example block, then rack, then node), so the
    freed domains are close together. Kueue places the preemptor as if each shrunk victim already had
    its reduced placement, so the preemptor never uses what the victims keep.
-2. **Which Pods leave.** TAS places Pod indexes in assignment order, so an Indexed Job, which evicts
-   its highest indexes, evicts the Pods outside the reduced placement. This holds while each Pod
-   runs in the domain of its index; TAS uses another domain when that one is full or missing, for
-   example when completions exceed parallelism. RayCluster, RayJob and RayService evict the Pods
-   outside the reduced placement first, then follow the order in [Shrinking the
-   PodSet](#shrinking-the-podset). SparkApplication evicts its newest executors wherever they run.
-   When the Pods that leave are not the ones outside the reduced placement, see [Risks and
-   Mitigations](#risks-and-mitigations).
+2. **Which Pods leave.** Every integration evicts first the Pods outside the reduced placement, then
+   follows its own order: an Indexed Job evicts its highest indexes, a SparkApplication its newest
+   executors, and RayCluster, RayJob and RayService follow [Shrinking the
+   PodSet](#shrinking-the-podset). The Job controller recreates an evicted index behind the
+   elastic-job gate, so a low index that runs outside the reduced placement can leave.
 3. **Release.** Once no Pod above the target is left, including terminating ones, Kueue rebuilds the
    PodSet's topology assignment from the nodes that the remaining Pods run on, and lowers the
    admitted count in the same update. A preemptor never finds the quota free while the domains still
@@ -842,7 +838,6 @@ make this code solid enough prior to committing the changes necessary to impleme
 - The gate is enabled by default, and all reported bugs are fixed.
 - Support MultiKueue.
 - Shrink PodSets that request topology slices of more than one Pod.
-- SparkApplication evicts first the executors on the domains that the shrink frees.
 - Shrink victims selected by `PreemptionConfig` rules.
 - Cover JobSet and the other elastic integrations.
 - Support multiple shrinkable PodSets per Workload (see [Multiple PodSets per Workload](FUTURE_WORK.md#multiple-podsets-per-workload)).

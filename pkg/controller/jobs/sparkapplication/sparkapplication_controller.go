@@ -593,9 +593,9 @@ func (j *SparkApplication) listExecutorPods(ctx context.Context, c client.Client
 }
 
 // PodsToReclaim implements jobframework.JobWithPartialPreemption. It evicts executors only, never
-// the driver, starting with the youngest. Terminating, terminated or gated
-// executors are skipped.
-func (j *SparkApplication) PodsToReclaim(ctx context.Context, c client.Client, _ *kueue.Workload, targets map[kueue.PodSetReference]int32) ([]*corev1.Pod, error) {
+// the driver: first the ones outside the topology domains that the shrink keeps, then the youngest.
+// Terminating, terminated or gated executors are skipped.
+func (j *SparkApplication) PodsToReclaim(ctx context.Context, c client.Client, wl *kueue.Workload, targets map[kueue.PodSetReference]int32) ([]*corev1.Pod, error) {
 	target, ok := targets[executorPodSetName]
 	if !ok {
 		return nil, nil
@@ -616,9 +616,10 @@ func (j *SparkApplication) PodsToReclaim(ctx context.Context, c client.Client, _
 		return nil, nil
 	}
 	slices.SortFunc(running, func(a, b *corev1.Pod) int {
-		return a.CreationTimestamp.Compare(b.CreationTimestamp.Time)
+		return b.CreationTimestamp.Compare(a.CreationTimestamp.Time)
 	})
-	return running[target:], nil
+	jobframework.SortOutsideKeptDomainsFirst(wl, running, targets)
+	return running[:int32(len(running))-target], nil
 }
 
 // podSetPreemptionMinRetainedCount returns the partial-preemption floor read from the
