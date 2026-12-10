@@ -328,6 +328,7 @@ var _ = ginkgo.Describe("StatefulSet controller", ginkgo.Label("job:statefulset"
 			Request(corev1.ResourceCPU, "100m").
 			Obj()
 		behavioral.MustCreate(ctx, k8sClient, sts)
+
 		createdSTS := &appsv1.StatefulSet{}
 		gomega.Eventually(func(g gomega.Gomega) {
 			g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(sts), createdSTS)).Should(gomega.Succeed())
@@ -363,7 +364,7 @@ var _ = ginkgo.Describe("StatefulSet controller", ginkgo.Label("job:statefulset"
 
 		ginkgo.By("Creating a StatefulSet with the low priority class")
 		sts := testingstatefulset.MakeStatefulSet("test-sts", ns.Name).
-			Queue("lq").
+			Queue(lq.Name).
 			WorkloadPriorityClass(lowPriority.Name).
 			Request(corev1.ResourceCPU, "100m").
 			Obj()
