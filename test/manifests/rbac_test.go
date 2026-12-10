@@ -29,6 +29,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	rbacv1 "k8s.io/api/rbac/v1"
 	k8syaml "k8s.io/apimachinery/pkg/util/yaml"
+	utiltesting "sigs.k8s.io/kueue/pkg/util/testing"
 	"sigs.k8s.io/yaml"
 )
 
@@ -327,40 +328,6 @@ func TestRBACManifests(t *testing.T) {
 	}
 }
 
-// makeBaseResources creates a valid baseline set of RBAC resources for testing.
-func makeBaseResources() *rbacResources {
-	res := newRBACResources()
-
-	sa := &corev1.ServiceAccount{}
-	sa.Name = "controller-manager"
-	sa.Namespace = "system"
-	res.serviceAccounts["system/controller-manager"] = sa
-
-	role := &rbacv1.Role{}
-	role.Name = "test-role"
-	role.Namespace = "system"
-	res.roles["system/test-role"] = role
-
-	clusterRole := &rbacv1.ClusterRole{}
-	clusterRole.Name = "test-cluster-role"
-	res.clusterRoles["test-cluster-role"] = clusterRole
-
-	rb := &rbacv1.RoleBinding{}
-	rb.Name = "test-rb"
-	rb.Namespace = "system"
-	rb.RoleRef = rbacv1.RoleRef{APIGroup: rbacv1.GroupName, Kind: "Role", Name: "test-role"}
-	rb.Subjects = []rbacv1.Subject{{Kind: "ServiceAccount", Name: "controller-manager", Namespace: "system"}}
-	res.roleBindings["system/test-rb"] = rb
-
-	crb := &rbacv1.ClusterRoleBinding{}
-	crb.Name = "test-crb"
-	crb.RoleRef = rbacv1.RoleRef{APIGroup: rbacv1.GroupName, Kind: "ClusterRole", Name: "test-cluster-role"}
-	crb.Subjects = []rbacv1.Subject{{Kind: "ServiceAccount", Name: "controller-manager", Namespace: "system"}}
-	res.clusterRoleBindings["test-crb"] = crb
-
-	return res
-}
-
 // TestValidateRBACRelationships verifies that validateRBACRelationships rejects invalid RBAC configurations.
 func TestValidateRBACRelationships(t *testing.T) {
 	testCases := map[string]struct {
@@ -429,7 +396,29 @@ func TestValidateRBACRelationships(t *testing.T) {
 
 	for name, tc := range testCases {
 		t.Run(name, func(t *testing.T) {
-			res := makeBaseResources()
+			res := &rbacResources{
+				serviceAccounts: map[string]*corev1.ServiceAccount{
+					"system/controller-manager": utiltesting.MakeServiceAccount("controller-manager", "system").Obj(),
+				},
+				roles: map[string]*rbacv1.Role{
+					"system/test-role": utiltesting.MakeRole("test-role", "system").Obj(),
+				},
+				clusterRoles: map[string]*rbacv1.ClusterRole{
+					"test-cluster-role": utiltesting.MakeClusterRole("test-cluster-role").Obj(),
+				},
+				roleBindings: map[string]*rbacv1.RoleBinding{
+					"system/test-rb": utiltesting.MakeRoleBinding("test-rb", "system").
+						RoleRef(rbacv1.GroupName, "Role", "test-role").
+						Subject("ServiceAccount", "controller-manager", "system").
+						Obj(),
+				},
+				clusterRoleBindings: map[string]*rbacv1.ClusterRoleBinding{
+					"test-crb": utiltesting.MakeClusterRoleBinding("test-crb").
+						RoleRef(rbacv1.GroupName, "ClusterRole", "test-cluster-role").
+						Subject("ServiceAccount", "controller-manager", "system").
+						Obj(),
+				},
+			}
 			tc.mutate(res)
 			errs := validateRBACRelationships(res, "controller-manager", "system")
 			if len(errs) == 0 {
