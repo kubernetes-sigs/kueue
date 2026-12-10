@@ -29,6 +29,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
+	config "sigs.k8s.io/kueue/apis/config/v1beta2"
 	kueue "sigs.k8s.io/kueue/apis/kueue/v1beta2"
 	controllerconstants "sigs.k8s.io/kueue/pkg/controller/constants"
 	"sigs.k8s.io/kueue/pkg/features"
@@ -767,6 +768,128 @@ var _ = ginkgo.Describe("TAS topology spreading", func() {
 				adoptWorkload(wl2)
 				gomega.Expect(blockOf(wl2)).To(gomega.Equal("b2"))
 			})
+		})
+	})
+})
+
+var _ = ginkgo.Describe("TAS topology spreading with fair sharing refill", func() {
+	var (
+		ns           *corev1.Namespace
+		nodes        []corev1.Node
+		topology     *kueue.Topology
+		tasFlavor    *kueue.ResourceFlavor
+		clusterQueue *kueue.ClusterQueue
+		localQueue   *kueue.LocalQueue
+	)
+
+	ginkgo.BeforeEach(func() {
+		features.SetFeatureGateDuringTest(ginkgo.GinkgoTB(), features.TASTopologySpreading, true)
+		features.SetFeatureGateDuringTest(ginkgo.GinkgoTB(), features.FairSharingRefill, true)
+
+		fwk.StartManagerForSpec(ctx, cfg, managerSetupWithConfig(&config.Configuration{
+			FairSharing: &config.FairSharing{},
+		}))
+
+		ns = behavioral.CreateNamespaceFromPrefixWithLog(ctx, k8sClient, "tas-spreading-refill-")
+
+		nodes = nil
+		for _, name := range slices.Sorted(maps.Keys(nodeBlocks)) {
+			nodes = append(nodes, *testingnode.MakeNode(name).
+				Label("node-group", "tas").
+				Label(utiltesting.DefaultBlockTopologyLevel, nodeBlocks[name]).
+				Label(utiltesting.DefaultRackTopologyLevel, name).
+				Label(corev1.LabelHostname, name).
+				StatusAllocatable(corev1.ResourceList{
+					corev1.ResourceCPU:  resource.MustParse("2"),
+					corev1.ResourcePods: resource.MustParse("10"),
+				}).
+				Ready().
+				Obj())
+		}
+		integration.CreateNodesWithStatus(ctx, k8sClient, nodes)
+
+		topology = utiltestingapi.MakeDefaultThreeLevelTopology("default")
+		behavioral.MustCreate(ctx, k8sClient, topology)
+
+		tasFlavor = utiltestingapi.MakeResourceFlavor("tas-flavor").
+			NodeLabel("node-group", "tas").
+			TopologyName(topology.Name).Obj()
+		behavioral.MustCreate(ctx, k8sClient, tasFlavor)
+
+		// Quota holds the spread Workloads back, so freeing it admits both in
+		// one cycle, the second through refill.
+		clusterQueue = utiltestingapi.MakeClusterQueue("cluster-queue").
+			ResourceGroup(*utiltestingapi.MakeFlavorQuotas(tasFlavor.Name).Resource(corev1.ResourceCPU, "2").Obj()).
+			Obj()
+		behavioral.CreateClusterQueuesAndWaitForActive(ctx, k8sClient, clusterQueue)
+
+		localQueue = utiltestingapi.MakeLocalQueue("local-queue", ns.Name).ClusterQueue(clusterQueue.Name).Obj()
+		behavioral.CreateLocalQueuesAndWaitForActive(ctx, k8sClient, localQueue)
+	})
+
+	ginkgo.AfterEach(func() {
+		gomega.Expect(behavioral.DeleteWorkloadsInNamespace(ctx, k8sClient, ns)).Should(gomega.Succeed())
+		gomega.Expect(behavioral.DeleteObject(ctx, k8sClient, localQueue)).Should(gomega.Succeed())
+		behavioral.ExpectObjectToBeDeleted(ctx, k8sClient, clusterQueue, true)
+		behavioral.ExpectObjectToBeDeleted(ctx, k8sClient, tasFlavor, true)
+		behavioral.ExpectObjectToBeDeleted(ctx, k8sClient, topology, true)
+		for i := range nodes {
+			behavioral.ExpectObjectToBeDeleted(ctx, k8sClient, &nodes[i], true)
+		}
+		gomega.Expect(forceDeleteNamespace(ctx, k8sClient, ns)).To(gomega.Succeed())
+	})
+
+	ginkgo.It("should spread a refilled successor away from the block its predecessor took in the same cycle", func() {
+		var blocker *kueue.Workload
+		ginkgo.By("using up the quota", func() {
+			blocker = utiltestingapi.MakeWorkload("blocker", ns.Name).
+				Queue(kueue.LocalQueueName(localQueue.Name)).
+				PodSets(*utiltestingapi.MakePodSet("main", 1).
+					RequiredTopologyRequest(utiltesting.DefaultBlockTopologyLevel).
+					Request(corev1.ResourceCPU, "2").
+					Obj()).
+				Obj()
+			behavioral.MustCreate(ctx, k8sClient, blocker)
+			behavioral.ExpectWorkloadsToBeAdmitted(ctx, k8sClient, blocker)
+		})
+
+		spread := make([]*kueue.Workload, 0, 2)
+		ginkgo.By("queueing two Workloads allowed at most half of the group per block", func() {
+			for _, name := range []string{"spread-a", "spread-b"} {
+				wl := utiltestingapi.MakeWorkload(name, ns.Name).
+					Queue(kueue.LocalQueueName(localQueue.Name)).
+					Label(groupSelectorLabel, groupSelectorValue).
+					PodSets(*utiltestingapi.MakePodSet("main", 1).
+						RequiredTopologyRequest(utiltesting.DefaultBlockTopologyLevel).
+						Annotations(map[string]string{
+							kueue.PodSetTopologySpreadingAnnotation: blockSpreadingAnnotation("0.5", utiltas.TopologySpreadingEnforcementModeRequired),
+						}).
+						Request(corev1.ResourceCPU, "1").
+						Obj()).
+					Obj()
+				behavioral.MustCreate(ctx, k8sClient, wl)
+				spread = append(spread, wl)
+			}
+			// Same-shape Workloads may share one evaluation, so check the
+			// metric rather than each Workload's condition.
+			behavioral.ExpectPendingWorkloadsMetric(clusterQueue, 0, 2)
+		})
+
+		ginkgo.By("freeing the quota in a single step", func() {
+			integration.FinishWorkloads(ctx, k8sClient, blocker)
+		})
+
+		ginkgo.By("checking the two Workloads landed in different blocks", func() {
+			behavioral.ExpectWorkloadsToBeAdmitted(ctx, k8sClient, spread...)
+			blocks := make([]string, 0, len(spread))
+			gomega.Eventually(func(g gomega.Gomega) {
+				blocks = blocks[:0]
+				for _, wl := range spread {
+					g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(wl), wl)).To(gomega.Succeed())
+					blocks = append(blocks, blockFromAssignment(g, topologyAssignmentByName(g, wl, "main")))
+				}
+			}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
+			gomega.Expect(blocks[0]).NotTo(gomega.Equal(blocks[1]), "both Workloads of the group took block %s", blocks[0])
 		})
 	})
 })

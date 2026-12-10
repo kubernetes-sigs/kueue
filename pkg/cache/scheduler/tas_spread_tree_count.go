@@ -60,6 +60,15 @@ func WithSpreadCountsSimulateEmpty(simulateEmpty bool) TopologySpreadCountsOptio
 	}
 }
 
+// RecordAdmittedThisCycle makes topology spreading count a Workload admitted
+// earlier in the same cycle.
+func (c *ClusterQueueSnapshot) RecordAdmittedThisCycle(wl *kueue.Workload) {
+	if !features.Enabled(features.TASTopologySpreading) {
+		return
+	}
+	c.admittedThisCycle = append(c.admittedThisCycle, wl)
+}
+
 // topologySpreadCountsForFlavor counts, for a single flavor, how many
 // Workloads matching each spreading PodSet group's selector already occupy the
 // flavor's domains. Returns nil when spreading applies to none of the PodSets
@@ -109,43 +118,59 @@ func (c *ClusterQueueSnapshot) topologySpreadCountsForFlavor(
 	// domain it is running in and ban itself from staying there.
 	selfKey := workload.Key(wl.Obj)
 
+	// For a Workload readmitted by a second pass, this cycle's copy has the
+	// current placement and replaces the snapshot's outdated one.
+	admittedThisCycle := make(map[workload.Reference]*kueue.Workload, len(c.admittedThisCycle))
+	for _, admitted := range c.admittedThisCycle {
+		admittedThisCycle[workload.Key(admitted)] = admitted
+	}
+
 	for groupKey, counts := range groupCounts {
 		spec := wl.TopologySpreading[groupKey]
 		selector := spec.Selector()
-		for key, existing := range c.Workloads {
+		count := func(key workload.Reference, obj *kueue.Workload) {
 			if key == selfKey {
-				continue
+				return
 			}
-			if existing.Obj.Namespace != wl.Obj.Namespace || !selector.Matches(labels.Set(existing.Obj.Labels)) {
-				continue
+			if obj.Namespace != wl.Obj.Namespace || !selector.Matches(labels.Set(obj.Labels)) {
+				return
 			}
 
-			occupied := tasFlavor.occupiedDomainsForGroup(existing, flavor, groupKey, spec.Rules)
+			occupied := tasFlavor.occupiedDomainsForGroup(obj, flavor, groupKey, spec.Rules)
 			if occupied.Len() == 0 {
-				continue
+				return
 			}
 			counts.Total++
 			for domainID := range occupied {
 				counts.ByDomain[domainID]++
 			}
 		}
+		for key, existing := range c.Workloads {
+			if _, readmitted := admittedThisCycle[key]; readmitted {
+				continue
+			}
+			count(key, existing.Obj)
+		}
+		for key, admitted := range admittedThisCycle {
+			count(key, admitted)
+		}
 	}
 	return groupCounts
 }
 
 func (s *TASFlavorSnapshot) occupiedDomainsForGroup(
-	wl *workload.Info,
+	obj *kueue.Workload,
 	flavor kueue.ResourceFlavorReference,
 	groupKey utiltas.PodSetGroupKey,
 	rules []utiltas.SpreadingRule,
 ) sets.Set[utiltas.TopologyDomainID] {
 	occupied := sets.New[utiltas.TopologyDomainID]()
-	for i := range wl.Obj.Spec.PodSets {
-		ps := &wl.Obj.Spec.PodSets[i]
+	for i := range obj.Spec.PodSets {
+		ps := &obj.Spec.PodSets[i]
 		if utiltas.GroupKeyForPodSet(ps) != groupKey {
 			continue
 		}
-		psa := findPSA(wl.Obj, ps.Name)
+		psa := findPSA(obj, ps.Name)
 		// Tested before the assignment itself so that the ordinary case - a
 		// Workload admitted to some other flavor - stays out of the log below.
 		if psa != nil && !podSetAssignmentUsesFlavor(psa, flavor) {
@@ -153,7 +178,7 @@ func (s *TASFlavorSnapshot) occupiedDomainsForGroup(
 		}
 		if psa == nil || psa.TopologyAssignment == nil {
 			s.log.V(4).Info("Skipping PodSet while counting topology spreading, no topology assignment",
-				"workload", klog.KObj(wl.Obj), "podSet", ps.Name, "resourceFlavor", klog.KRef("", string(flavor)),
+				"workload", klog.KObj(obj), "podSet", ps.Name, "resourceFlavor", klog.KRef("", string(flavor)),
 				"hasPodSetAssignment", psa != nil)
 			continue
 		}
@@ -167,7 +192,7 @@ func (s *TASFlavorSnapshot) occupiedDomainsForGroup(
 			assignedDomain := s.domainForAssignmentValues(psa.TopologyAssignment.Levels, domain.Values)
 			if assignedDomain == nil {
 				s.log.V(4).Info("Skipping domain while counting topology spreading, it is not in the flavor topology",
-					"workload", klog.KObj(wl.Obj), "podSet", ps.Name, "topology", klog.KRef("", string(s.topologyName)),
+					"workload", klog.KObj(obj), "podSet", ps.Name, "topology", klog.KRef("", string(s.topologyName)),
 					"levels", psa.TopologyAssignment.Levels, "values", domain.Values)
 				continue
 			}
