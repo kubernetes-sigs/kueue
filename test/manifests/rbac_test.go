@@ -327,41 +327,42 @@ func TestRBACManifests(t *testing.T) {
 	}
 }
 
+// makeBaseResources creates a valid baseline set of RBAC resources for testing.
+func makeBaseResources() *rbacResources {
+	res := newRBACResources()
+
+	sa := &corev1.ServiceAccount{}
+	sa.Name = "controller-manager"
+	sa.Namespace = "system"
+	res.serviceAccounts["system/controller-manager"] = sa
+
+	role := &rbacv1.Role{}
+	role.Name = "test-role"
+	role.Namespace = "system"
+	res.roles["system/test-role"] = role
+
+	clusterRole := &rbacv1.ClusterRole{}
+	clusterRole.Name = "test-cluster-role"
+	res.clusterRoles["test-cluster-role"] = clusterRole
+
+	rb := &rbacv1.RoleBinding{}
+	rb.Name = "test-rb"
+	rb.Namespace = "system"
+	rb.RoleRef = rbacv1.RoleRef{APIGroup: rbacv1.GroupName, Kind: "Role", Name: "test-role"}
+	rb.Subjects = []rbacv1.Subject{{Kind: "ServiceAccount", Name: "controller-manager", Namespace: "system"}}
+	res.roleBindings["system/test-rb"] = rb
+
+	crb := &rbacv1.ClusterRoleBinding{}
+	crb.Name = "test-crb"
+	crb.RoleRef = rbacv1.RoleRef{APIGroup: rbacv1.GroupName, Kind: "ClusterRole", Name: "test-cluster-role"}
+	crb.Subjects = []rbacv1.Subject{{Kind: "ServiceAccount", Name: "controller-manager", Namespace: "system"}}
+	res.clusterRoleBindings["test-crb"] = crb
+
+	return res
+}
+
 // TestValidateRBACRelationships verifies that validateRBACRelationships rejects invalid RBAC configurations.
 func TestValidateRBACRelationships(t *testing.T) {
-	makeBaseResources := func() *rbacResources {
-		res := newRBACResources()
-
-		sa := &corev1.ServiceAccount{}
-		sa.Name = "controller-manager"
-		sa.Namespace = "system"
-		res.serviceAccounts["system/controller-manager"] = sa
-
-		role := &rbacv1.Role{}
-		role.Name = "test-role"
-		role.Namespace = "system"
-		res.roles["system/test-role"] = role
-
-		clusterRole := &rbacv1.ClusterRole{}
-		clusterRole.Name = "test-cluster-role"
-		res.clusterRoles["test-cluster-role"] = clusterRole
-
-		rb := &rbacv1.RoleBinding{}
-		rb.Name = "test-rb"
-		rb.Namespace = "system"
-		rb.RoleRef = rbacv1.RoleRef{APIGroup: rbacv1.GroupName, Kind: "Role", Name: "test-role"}
-		rb.Subjects = []rbacv1.Subject{{Kind: "ServiceAccount", Name: "controller-manager", Namespace: "system"}}
-		res.roleBindings["system/test-rb"] = rb
-
-		crb := &rbacv1.ClusterRoleBinding{}
-		crb.Name = "test-crb"
-		crb.RoleRef = rbacv1.RoleRef{APIGroup: rbacv1.GroupName, Kind: "ClusterRole", Name: "test-cluster-role"}
-		crb.Subjects = []rbacv1.Subject{{Kind: "ServiceAccount", Name: "controller-manager", Namespace: "system"}}
-		res.clusterRoleBindings["test-crb"] = crb
-
-		return res
-	}
-
 	testCases := map[string]struct {
 		mutate  func(*rbacResources)
 		wantErr string
