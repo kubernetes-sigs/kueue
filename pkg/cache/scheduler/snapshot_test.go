@@ -1265,9 +1265,10 @@ func TestSnapshotPreemptionConfig(t *testing.T) {
 	}
 }
 
-// TestSnapshotKeepsPreemptionConfig checks that a snapshot keeps the
-// PreemptionConfig it was taken with when the cache later replaces or deletes
-// it, so one scheduling cycle uses one version of the rules.
+// TestSnapshotKeepsPreemptionConfig checks that each snapshot has its own copy
+// of the PreemptionConfig: a change to one snapshot's copy does not reach the
+// cache, and a snapshot keeps the version it was taken with when the cache later
+// replaces or deletes it, so one scheduling cycle uses one version of the rules.
 func TestSnapshotKeepsPreemptionConfig(t *testing.T) {
 	features.SetFeatureGateDuringTest(t, features.ConfigurablePreemptions, true)
 	ctx, _ := utiltesting.ContextWithLog(t)
@@ -1286,6 +1287,7 @@ func TestSnapshotKeepsPreemptionConfig(t *testing.T) {
 	}
 
 	cache.AddOrUpdatePreemptionConfig(utiltestingalpha.MakePreemptionConfig("config").Label("version", "1").Obj())
+	takeSnapshot().ClusterQueue("cq").PreemptionConfig.Labels["version"] = "changed in a snapshot"
 	snapshotV1 := takeSnapshot()
 	cache.AddOrUpdatePreemptionConfig(utiltestingalpha.MakePreemptionConfig("config").Label("version", "2").Obj())
 	snapshotV2 := takeSnapshot()
