@@ -605,6 +605,7 @@ func (c *clusterQueue) addOrUpdateWorkload(log logr.Logger, wi *workload.Info) {
 	if c.podsReadyTracking && !workload.IsPodsReady(w) {
 		c.WorkloadsNotReady.Insert(k)
 	}
+	c.reportReservingActiveWorkload(k, 1)
 	c.reportActiveWorkloads()
 	if isSlice {
 		c.sliceTracker.charge(chain, k)
@@ -672,6 +673,9 @@ func (c *clusterQueue) deleteWorkload(log logr.Logger, wlKey workload.Reference)
 	c.AllocatableResourceGeneration++
 
 	delete(c.Workloads, wlKey)
+	// Before the Workload's custom label values are deleted, so the decrement
+	// hits the series the Workload was counted in.
+	c.reportReservingActiveWorkload(wlKey, -1)
 	if features.Enabled(features.CustomMetricLabels) {
 		c.customLabels.Delete(cfg.SourceKindWorkload, string(wlKey))
 	}
@@ -680,7 +684,20 @@ func (c *clusterQueue) deleteWorkload(log logr.Logger, wlKey workload.Reference)
 
 func (c *clusterQueue) reportActiveWorkloads() {
 	c.reportCohortSubtreeAdmittedActiveWorkloads()
-	metrics.ReportReservingActiveWorkloads(c.Name, len(c.Workloads), c.GetCustomLabelValues(), c.roleTracker)
+	// With Workload-sourced custom labels the reserving gauge is split per
+	// Workload label values, so reportReservingActiveWorkload counts it instead.
+	if !c.customLabels.KindConfigured(cfg.SourceKindWorkload) {
+		metrics.ReportReservingActiveWorkloads(c.Name, len(c.Workloads), c.GetCustomLabelValues(), c.roleTracker)
+	}
+}
+
+// reportReservingActiveWorkload adds incr to the reserving series of wlRef's
+// custom label values, like reportAdmittedActiveWorkloads does for the admitted
+// series. It does nothing unless Workload-sourced custom labels are configured.
+func (c *clusterQueue) reportReservingActiveWorkload(wlRef workload.Reference, incr int) {
+	if c.customLabels.KindConfigured(cfg.SourceKindWorkload) {
+		metrics.AddReservingActiveWorkloads(c.Name, incr, c.getLabelValuesFor(wlRef), c.roleTracker)
+	}
 }
 
 func (c *clusterQueue) reportCohortSubtreeAdmittedActiveWorkloads() {
@@ -725,16 +742,24 @@ func (c *clusterQueue) reportLocalQueueAdmittedActiveWorkloads(wlRef workload.Re
 }
 
 // resyncAdmittedActiveWorkloads rebuilds only the ClusterQueue admitted and
-// pods-ready active series; the LocalQueue series are rebuilt by
+// pods-ready active series, and the reserving series when Workload-sourced
+// custom labels split it; the LocalQueue series are rebuilt by
 // resyncLocalQueueAdmittedActiveWorkloads.
 // It clears the series under the cache read lock, so a workload removal cannot
 // land between the clear and the adds.
 func (c *clusterQueue) resyncAdmittedActiveWorkloads() {
 	c.admittedActiveResync.Lock()
 	defer c.admittedActiveResync.Unlock()
+	reservingByWorkload := c.customLabels.KindConfigured(cfg.SourceKindWorkload)
+	if reservingByWorkload {
+		metrics.ClearClusterQueueReservingActiveWorkloadsSeries(c.Name)
+	}
 	metrics.ClearClusterQueueAdmittedActiveWorkloadsSeries(c.Name)
 	metrics.ClearClusterQueuePodsReadyActiveWorkloadsSeries(c.Name)
 	for wlRef, wl := range c.Workloads {
+		if reservingByWorkload {
+			c.reportReservingActiveWorkload(wlRef, 1)
+		}
 		if workload.IsActive(wl.Obj) && workload.IsAdmitted(wl.Obj) {
 			cqLabels := c.getLabelValuesFor(wlRef)
 			metrics.ReportAdmittedActiveWorkloads(c.Name, 1, cqLabels, c.roleTracker)

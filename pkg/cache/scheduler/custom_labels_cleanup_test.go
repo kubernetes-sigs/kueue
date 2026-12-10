@@ -23,12 +23,15 @@ import (
 
 	"github.com/go-logr/logr"
 	"github.com/google/go-cmp/cmp"
+	"github.com/google/go-cmp/cmp/cmpopts"
 	"github.com/prometheus/client_golang/prometheus"
 	corev1 "k8s.io/api/core/v1"
 
 	configapi "sigs.k8s.io/kueue/apis/config/v1beta2"
 	kueue "sigs.k8s.io/kueue/apis/kueue/v1beta2"
+	"sigs.k8s.io/kueue/pkg/features"
 	"sigs.k8s.io/kueue/pkg/metrics"
+	"sigs.k8s.io/kueue/pkg/util/roletracker"
 	utiltesting "sigs.k8s.io/kueue/pkg/util/testing"
 	testingmetrics "sigs.k8s.io/kueue/pkg/util/testing/metrics"
 	utiltestingapi "sigs.k8s.io/kueue/pkg/util/testing/v1beta2"
@@ -178,7 +181,8 @@ func TestDeleteClusterQueueClearsCustomLabelledSeries(t *testing.T) {
 			t.Fatalf("Expected %s to hold series for the ClusterQueue before the deletion", name)
 		}
 	}
-	// kueue_admitted_active_workloads and kueue_pods_ready_active_workloads split per distinct workload label value.
+	// kueue_reserving_active_workloads, kueue_admitted_active_workloads and kueue_pods_ready_active_workloads split per distinct workload label value.
+	expectGaugeCount(t, metrics.ReservingActiveWorkloads, 2, cqSeries)
 	if got := testingmetrics.CollectFilteredGaugeVec(metrics.AdmittedActiveWorkloads, cqSeries); len(got) != 2 {
 		t.Fatalf("Expected 2 kueue_admitted_active_workloads series before the deletion, got %v", got)
 	}
@@ -192,6 +196,86 @@ func TestDeleteClusterQueueClearsCustomLabelledSeries(t *testing.T) {
 		if got := testingmetrics.CollectFilteredGaugeVec(vec, cqSeries); len(got) != 0 {
 			t.Errorf("Expected no %s series for the deleted ClusterQueue, got %v", name, got)
 		}
+	}
+}
+
+func TestReservingActiveWorkloadsWithWorkloadLabels(t *testing.T) {
+	ctx, log := utiltesting.ContextWithLog(t)
+	now := time.Now()
+	cache, customLabels := customLabelsCleanupCache(t)
+	cq := makeCleanupClusterQueue("cq")
+	customLabels.CQStore("cq", cq.Labels, cq.Annotations)
+	if err := cache.AddClusterQueue(ctx, cq); err != nil {
+		t.Fatalf("Failed to add ClusterQueue: %v", err)
+	}
+	cache.AddOrUpdateWorkload(ctx, log, admittedWorkload("wl1", "training", "cq", now).Obj())
+	cache.AddOrUpdateWorkload(ctx, log, admittedWorkload("wl2", "inference", "cq", now).Obj())
+	waiting := utiltestingapi.MakeWorkload("waiting", "ns").Label("kind", "training").
+		Request(corev1.ResourceCPU, "1").SimpleReserveQuota("cq", "default", now).
+		AdmissionCheck(kueue.AdmissionCheckState{Name: "check", State: kueue.CheckStatePending})
+	cache.AddOrUpdateWorkload(ctx, log, waiting.Obj())
+
+	point := func(kind string, value float64) testingmetrics.MetricDataPoint {
+		return testingmetrics.MetricDataPoint{
+			Labels: map[string]string{"cluster_queue": "cq", "replica_role": roletracker.RoleStandalone, "custom_team": "platform", "custom_wl_kind": kind},
+			Value:  value,
+		}
+	}
+	sortPoints := cmpopts.SortSlices(func(a, b testingmetrics.MetricDataPoint) bool { return a.Less(&b) })
+	cqSeries := map[string]string{"cluster_queue": "cq"}
+	// The waiting workload reserves quota but is not admitted, so it never counts in admitted.
+	wantAdmitted := []testingmetrics.MetricDataPoint{point("training", 1), point("inference", 1)}
+	expectSeries := func(step string, wantReserving []testingmetrics.MetricDataPoint) {
+		t.Helper()
+		if diff := cmp.Diff(wantReserving, testingmetrics.CollectFilteredGaugeVec(metrics.ReservingActiveWorkloads, cqSeries), sortPoints); diff != "" {
+			t.Errorf("Unexpected reserving active workloads %s (-want,+got):\n%s", step, diff)
+		}
+		if diff := cmp.Diff(wantAdmitted, testingmetrics.CollectFilteredGaugeVec(metrics.AdmittedActiveWorkloads, cqSeries), sortPoints); diff != "" {
+			t.Errorf("Unexpected admitted active workloads %s (-want,+got):\n%s", step, diff)
+		}
+	}
+	expectSeries("after adding the workloads", []testingmetrics.MetricDataPoint{
+		point("training", 2), point("inference", 1),
+	})
+
+	cache.AddOrUpdateWorkload(ctx, log, waiting.Clone().Label("kind", "other").Obj())
+	expectSeries("after relabeling the waiting workload", []testingmetrics.MetricDataPoint{
+		point("training", 1), point("inference", 1), point(configapi.UntrackedCustomLabelValue, 1),
+	})
+
+	// A resync after a leader change runs without clearing the metrics first,
+	// so the rebuild must not add on top of the existing series.
+	cache.ResyncClusterQueueGaugeMetrics("cq")
+	expectSeries("after resync", []testingmetrics.MetricDataPoint{
+		point("training", 1), point("inference", 1), point(configapi.UntrackedCustomLabelValue, 1),
+	})
+
+	if err := cache.DeleteWorkload(log, workload.Key(waiting.Obj())); err != nil {
+		t.Fatalf("Failed to delete workload: %v", err)
+	}
+	expectSeries("after deleting the waiting workload", []testingmetrics.MetricDataPoint{
+		point("training", 1), point("inference", 1), point(configapi.UntrackedCustomLabelValue, 0),
+	})
+}
+
+func TestReservingActiveWorkloadsWithCustomMetricLabelsDisabled(t *testing.T) {
+	features.SetFeatureGateDuringTest(t, features.CustomMetricLabels, false)
+	ctx, log := utiltesting.ContextWithLog(t)
+	cache, _ := customLabelsCleanupCache(t)
+	cq := makeCleanupClusterQueue("cq-disabled")
+	if err := cache.AddClusterQueue(ctx, cq); err != nil {
+		t.Fatalf("Failed to add ClusterQueue: %v", err)
+	}
+	now := time.Now()
+	cache.AddOrUpdateWorkload(ctx, log, admittedWorkload("wl1", "training", "cq-disabled", now).Obj())
+	cache.AddOrUpdateWorkload(ctx, log, admittedWorkload("wl2", "inference", "cq-disabled", now).Obj())
+	want := []testingmetrics.MetricDataPoint{{
+		Labels: map[string]string{"cluster_queue": cq.Name, "replica_role": roletracker.RoleStandalone},
+		Value:  2,
+	}}
+	got := testingmetrics.CollectFilteredGaugeVec(metrics.ReservingActiveWorkloads, map[string]string{"cluster_queue": cq.Name})
+	if diff := cmp.Diff(want, got); diff != "" {
+		t.Errorf("Unexpected reserving active workloads with CustomMetricLabels disabled (-want,+got):\n%s", diff)
 	}
 }
 
