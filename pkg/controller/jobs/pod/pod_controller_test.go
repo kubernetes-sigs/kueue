@@ -579,6 +579,33 @@ func TestRun(t *testing.T) {
 				{Key: types.NamespacedName{Name: "p1", Namespace: metav1.NamespaceDefault}, EventType: corev1.EventTypeNormal, Reason: jobframework.ReasonStarted},
 			},
 		},
+		"single pod without the topology gate keeps a matching node selector from an admission check": {
+			wl:   wlSinglePodOnX1.Clone().Obj(),
+			pods: []corev1.Pod{*singlePod.Clone().KueueSchedulingGate().Obj()},
+			runInfo: []podset.PodSetInfo{{
+				Name:            kueue.DefaultPodSetName,
+				NodeSelector:    map[string]string{corev1.LabelHostname: "x1", "example.com/zone": "a"},
+				SchedulingGates: []corev1.PodSchedulingGate{{Name: kueue.TopologySchedulingGate}},
+			}},
+			wantPods: []corev1.Pod{*singlePod.Clone().
+				NodeSelector(corev1.LabelHostname, "x1").
+				NodeSelector("example.com/zone", "a").
+				Obj()},
+			wantEvents: []utiltesting.EventRecord{
+				{Key: types.NamespacedName{Name: "p1", Namespace: metav1.NamespaceDefault}, EventType: corev1.EventTypeNormal, Reason: jobframework.ReasonStarted},
+			},
+		},
+		"single pod without the topology gate stays gated when an admission check picked another node": {
+			wl:   wlSinglePodOnX1.Clone().Obj(),
+			pods: []corev1.Pod{*singlePod.Clone().KueueSchedulingGate().Obj()},
+			runInfo: []podset.PodSetInfo{{
+				Name:            kueue.DefaultPodSetName,
+				NodeSelector:    map[string]string{corev1.LabelHostname: "x2"},
+				SchedulingGates: []corev1.PodSchedulingGate{{Name: kueue.TopologySchedulingGate}},
+			}},
+			wantErr:  podset.ErrInvalidPodSetUpdate,
+			wantPods: []corev1.Pod{*singlePod.Clone().KueueSchedulingGate().Obj()},
+		},
 		"single pod with the topology gate keeps it for the topology ungater": {
 			wl:       wlSinglePodOnX1.Clone().Obj(),
 			pods:     []corev1.Pod{*singlePod.Clone().KueueSchedulingGate().TopologySchedulingGate().Obj()},

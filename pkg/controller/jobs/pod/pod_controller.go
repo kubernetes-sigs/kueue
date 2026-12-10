@@ -1969,6 +1969,10 @@ func prepare(log logr.Logger, pod *corev1.Pod, info podset.PodSetInfo, ta *kueue
 		if err != nil {
 			return err
 		}
+		// An admission check may have set a node selector of its own.
+		if err := utilmaps.HaveConflict(info.NodeSelector, nodeLabels); err != nil {
+			return podset.BadPodSetsUpdateError("nodeSelector", err)
+		}
 		nodeSelector := maps.Clone(info.NodeSelector)
 		utilmaps.Copy(&nodeSelector, nodeLabels)
 		info.NodeSelector = nodeSelector

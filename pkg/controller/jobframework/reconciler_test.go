@@ -2062,6 +2062,17 @@ func TestEquivalentToWorkload(t *testing.T) {
 			wl:   wlAdmittedWithTASWithoutTopologyRequest.DeepCopy(),
 			want: false,
 		},
+		"workload created without TAS and admitted with TAS matches a running job that requests a topology while TAS is disabled": {
+			featureGates: map[featuregate.Feature]bool{features.TopologyAwareScheduling: false},
+			job: (*job.Job)(testingjob.MakeJob(testJobName, testNS).
+				UID(testJobUID).
+				PodAnnotation(kueue.PodSetRequiredTopologyAnnotation, corev1.LabelHostname).
+				PodAnnotation(kueue.PodSetUnconstrainedTopologyAnnotation, "true").
+				Suspend(false).
+				Obj()),
+			wl:   wlAdmittedWithTASWithoutTopologyRequest.DeepCopy(),
+			want: true,
+		},
 	}
 	for name, tc := range testCases {
 		t.Run(name, func(t *testing.T) {
