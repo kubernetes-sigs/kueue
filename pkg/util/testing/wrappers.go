@@ -924,15 +924,6 @@ func (cr *ClusterRoleWrapper) Obj() *rbacv1.ClusterRole {
 	return &cr.ClusterRole
 }
 
-func (cr *ClusterRoleWrapper) Rule(apiGroups, resources, verbs []string) *ClusterRoleWrapper {
-	cr.Rules = append(cr.Rules, rbacv1.PolicyRule{
-		APIGroups: apiGroups,
-		Resources: resources,
-		Verbs:     verbs,
-	})
-	return cr
-}
-
 type ClusterRoleBindingWrapper struct{ rbacv1.ClusterRoleBinding }
 
 func MakeClusterRoleBinding(name string) *ClusterRoleBindingWrapper {
