@@ -29,8 +29,9 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	rbacv1 "k8s.io/api/rbac/v1"
 	k8syaml "k8s.io/apimachinery/pkg/util/yaml"
-	utiltesting "sigs.k8s.io/kueue/pkg/util/testing"
 	"sigs.k8s.io/yaml"
+
+	utiltesting "sigs.k8s.io/kueue/pkg/util/testing"
 )
 
 // rbacResources holds parsed RBAC Kubernetes manifests.
