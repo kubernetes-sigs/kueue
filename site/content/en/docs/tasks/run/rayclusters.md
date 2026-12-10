@@ -69,7 +69,7 @@ Kueue controls the `spec.suspend` field of the RayCluster. When a RayCluster is 
 
 #### Idle suspend
 
-{{< feature-state state="alpha" for_version="v0.21" >}}
+{{< feature-state state="alpha" for_version="v0.22" >}}
 
 KubeRay v1.8 and later can suspend a RayCluster that has no Ray driver connected. With `spec.idleTerminationOptions` and the `Suspend` policy, the Ray autoscaler sets `spec.idleSuspend` to `true` and KubeRay deletes the Pods.
 

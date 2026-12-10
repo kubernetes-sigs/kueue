@@ -572,7 +572,7 @@
   - default: false
     lockToDefault: false
     preRelease: Alpha
-    version: "0.21"
+    version: "0.22"
 - name: RayServiceValidateUpgradeStrategy
   versionedSpecs:
   - default: true
