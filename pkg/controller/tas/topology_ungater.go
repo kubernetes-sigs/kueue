@@ -258,7 +258,7 @@ func (r *topologyUngater) podsToUngateForPodSet(
 		err = fmt.Errorf("listing Pods for PodSet %s: %w", psa.Name, err)
 		return nil, utillogging.ErrorWithValues(err, "podSet", psa.Name)
 	}
-	if features.Enabled(features.PartialPreemption) && workload.HasPendingPreemptionRetainedCount(wl) {
+	if _, pending := workload.PendingPreemptionRetainedCount(wl, psa.Name); pending {
 		// Pods recreated above a partial-preemption target stay held by the elastic job gate.
 		// Leave them without a domain until the domains of the Pods that leave are released.
 		// A Pod that already holds a domain still counts against it.
@@ -369,7 +369,7 @@ func (r *topologyUngater) reconcileElasticShrink(ctx context.Context, wl *kueue.
 			continue
 		}
 		count := counts[psa.Name]
-		target, partiallyPreempted := workload.PreemptionRetainedCount(wl, psa.Name)
+		target, partiallyPreempted := workload.PendingPreemptionRetainedCount(wl, psa.Name)
 		if partiallyPreempted {
 			count = min(count, target)
 		}
