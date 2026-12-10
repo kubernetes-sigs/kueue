@@ -97,6 +97,15 @@ const syncDeferredRequeueAfter = 2 * time.Second
 // why no worker reserved quota.
 const noWorkerReservedQuotaMessagePrefix = "No worker cluster reserved quota: "
 
+// deactivatedOnAllWorkersMessagePrefix starts the admission check message of a
+// workload rejected because every worker deactivated its remote workload.
+const deactivatedOnAllWorkersMessagePrefix = "The workload was deactivated on all worker clusters: "
+
+// dispatchAttemptAnnotation records the local workload's quota-reservation attempt
+// on remote workloads created by MultiKueue, so a stale deactivated remote from an
+// earlier attempt is recreated instead of carrying its rejection over to a new attempt.
+const dispatchAttemptAnnotation = "kueue.x-k8s.io/multikueue-dispatch-attempt"
+
 type wlReconciler struct {
 	client            client.Client
 	helper            *admissioncheck.MultiKueueStoreHelper
@@ -124,6 +133,13 @@ type wlReconciler struct {
 	// workload changed since it was last admitted. It is filled from update events
 	// rather than in the dispatchers, so it also covers external dispatchers.
 	nominationRounds *utilmaps.SyncMap[workload.Reference, int]
+
+	// quotaUnreservations counts how many times a workload lost its quota
+	// reservation since the manager started, so dispatchAttempt distinguishes
+	// reservations that happen within the same second without an intervening
+	// eviction (for example after a LocalQueue or ClusterQueue Hold unreserves
+	// a non-admitted workload).
+	quotaUnreservations *utilmaps.SyncMap[workload.Reference, int]
 }
 
 var _ reconcile.Reconciler = (*wlReconciler)(nil)
@@ -137,6 +153,7 @@ type wlGroup struct {
 	jobAdapter          jobframework.MultiKueueAdapter
 	controllerKey       types.NamespacedName
 	unavailableClusters []string
+	dispatchAttempt     string
 }
 
 type Option func(reconciler *wlReconciler)
@@ -216,6 +233,53 @@ func (g *wlGroup) quotaReservationFailuresMessage() string {
 		failures = append(failures, "unreachable: "+strings.Join(g.unavailableClusters, ", "))
 	}
 	return api.TruncateConditionMessage(noWorkerReservedQuotaMessagePrefix + strings.Join(failures, "; "))
+}
+
+// hasRemoteDeactivatedOnWorker reports whether a worker deactivated its remote workload.
+func (g *wlGroup) hasRemoteDeactivatedOnWorker() bool {
+	for _, wl := range g.remotes {
+		if wl != nil && isDeactivatedOnWorker(g.local, wl, g.dispatchAttempt) {
+			return true
+		}
+	}
+	return false
+}
+
+// deactivatedOnAllWorkersMessage returns why the workers deactivated the remote
+// workloads, when every worker the workload can be dispatched to deactivated its
+// remote workload. targetCluster is the only such worker, or empty when the workload
+// can be dispatched to every worker; then no worker may be unreachable. Otherwise,
+// it returns an empty string.
+func (g *wlGroup) deactivatedOnAllWorkersMessage(targetCluster string) string {
+	targets := []string{targetCluster}
+	if targetCluster == "" {
+		if len(g.remotes) == 0 || len(g.unavailableClusters) > 0 {
+			return ""
+		}
+		targets = slices.Sorted(maps.Keys(g.remotes))
+	}
+	var reasons []string
+	for _, remote := range targets {
+		wl := g.remotes[remote]
+		if wl == nil || !isDeactivatedOnWorker(g.local, wl, g.dispatchAttempt) {
+			return ""
+		}
+		reasons = append(reasons, deactivationReason(remote, wl))
+	}
+	return api.TruncateConditionMessage(deactivatedOnAllWorkersMessagePrefix + strings.Join(reasons, "; "))
+}
+
+// deactivationReason names the worker and, when the remote workload records it, the
+// reason for its deactivation. The worker replaces the DeactivationTarget condition
+// with the Evicted condition when it evicts the workload, and an Evicted condition
+// next to a DeactivationTarget one is left from an earlier eviction.
+func deactivationReason(remote string, wl *kueue.Workload) string {
+	for _, condType := range []string{kueue.WorkloadDeactivationTarget, kueue.WorkloadEvicted} {
+		if cond := apimeta.FindStatusCondition(wl.Status.Conditions, condType); cond != nil && cond.Status == metav1.ConditionTrue {
+			return fmt.Sprintf("%s (%s): %s", remote, cond.Reason, cond.Message)
+		}
+	}
+	return remote
 }
 
 // jobHasMultipleWorkloads reports whether the job creates a workload per component,
@@ -672,6 +736,7 @@ func (w *wlReconciler) readGroup(ctx context.Context, local *kueue.Workload, acN
 		jobAdapter:          adapter,
 		controllerKey:       types.NamespacedName{Name: controllerName, Namespace: local.Namespace},
 		unavailableClusters: unavailable,
+		dispatchAttempt:     w.dispatchAttempt(local),
 	}
 
 	for remote, rClient := range rClients {
@@ -728,8 +793,11 @@ func (w *wlReconciler) reconcileGroup(ctx context.Context, group *wlGroup) (reco
 	// - workloads for which workload priority has changed
 	// - workloads for which the priority boost has changed
 	// - workloads with tolerations added to their PodSets
+	// Remote workloads deactivated by their worker are kept. Recreating them would
+	// reset their admission check retry history, and the worker would reject them again.
 	for rem, remWl := range group.remotes {
-		if remWl != nil && (isRemoteSpecOutOfSync(group.local.Spec, remWl.Spec) || !ptr.Equal(group.local.Spec.PriorityBoost, remWl.Spec.PriorityBoost)) {
+		if remWl != nil && !isDeactivatedOnWorker(group.local, remWl, group.dispatchAttempt) &&
+			(isRemoteSpecOutOfSync(group.local.Spec, remWl.Spec) || !ptr.Equal(group.local.Spec.PriorityBoost, remWl.Spec.PriorityBoost)) {
 			updated, err := updateRemoteWorkload(ctrl.LoggerInto(ctx, log), group.remoteClients[rem].getClient(), group.local, remWl)
 			if err != nil {
 				return reconcile.Result{}, fmt.Errorf("updating remote workload on worker cluster %q: %w", rem, err)
@@ -760,7 +828,21 @@ func (w *wlReconciler) reconcileGroup(ctx context.Context, group *wlGroup) (reco
 		return w.reconcileAdmittingRemote(ctx, log, group, acs, admittingRemote)
 	}
 
-	// 6c. No remote is admitted, so any status copied from an earlier remote is stale.
+	// 6c. Reject the workload when every worker it can be dispatched to deactivated
+	// its remote workload. The manager then deactivates the local workload, as for
+	// any rejected check. This runs after step 6b so an admitted remote deactivated
+	// by its worker is handled by reconcileAdmittingRemote until the worker evicts it.
+	if acs.State == kueue.CheckStatePending && group.hasRemoteDeactivatedOnWorker() {
+		targetCluster, err := w.singleTargetCluster(ctx, group)
+		if err != nil {
+			return reconcile.Result{}, fmt.Errorf("getting the target worker cluster: %w", err)
+		}
+		if message := group.deactivatedOnAllWorkersMessage(targetCluster); message != "" {
+			return reconcile.Result{}, w.updateACS(ctx, group.local, acs, kueue.CheckStateRejected, message)
+		}
+	}
+
+	// 6d. No remote is admitted, so any status copied from an earlier remote is stale.
 	// Reset it here too: if quota is reserved again before a reconcile sees the
 	// workload without one, step 2 never runs. A failed reset does not block the
 	// nomination; its error is returned so that the reconcile is retried.
@@ -1188,6 +1270,66 @@ func addRemoteTolerations(ctx context.Context, remoteClient client.Client, local
 	return true, nil
 }
 
+// isDeactivatedOnWorker reports whether the worker deactivated the remote workload
+// during the local workload's current dispatch attempt, for example because an
+// admission check of the worker was rejected. A deactivated remote with a missing or
+// different attempt annotation is stale (left over from an earlier attempt or created
+// before this annotation existed) and is recreated instead. The manager deactivates a
+// remote workload only after it evicts or deactivates the local one.
+func isDeactivatedOnWorker(local, remote *kueue.Workload, attempt string) bool {
+	if workload.IsActive(remote) || !workload.IsActive(local) || workload.IsEvicted(local) ||
+		isDeactivatedByManagerEviction(remote) {
+		return false
+	}
+	return attempt != "" && remote.Annotations[dispatchAttemptAnnotation] == attempt
+}
+
+// dispatchAttempt identifies the local workload's current quota-reservation attempt
+// using values from the manager only, so equality checks are unaffected by clock
+// skew between clusters. Including the UID, eviction count, and observed
+// unreservation count distinguishes attempts that fall within the same second
+// (including after a Hold unreservation without an eviction, or workload recreation
+// under the same name), since metav1.Time has one-second resolution.
+func (w *wlReconciler) dispatchAttempt(wl *kueue.Workload) string {
+	cond := apimeta.FindStatusCondition(wl.Status.Conditions, kueue.WorkloadQuotaReserved)
+	if cond == nil || cond.Status != metav1.ConditionTrue {
+		return ""
+	}
+	var unreservations int
+	if w.quotaUnreservations != nil {
+		unreservations, _ = w.quotaUnreservations.Get(workload.Key(wl))
+	}
+	if wl.UID != "" {
+		return fmt.Sprintf("%s/%d/%d/%s", wl.UID, totalEvictions(wl), unreservations, cond.LastTransitionTime.UTC().Format(time.RFC3339))
+	}
+	return fmt.Sprintf("%d/%d/%s", totalEvictions(wl), unreservations, cond.LastTransitionTime.UTC().Format(time.RFC3339))
+}
+
+func totalEvictions(wl *kueue.Workload) int64 {
+	if wl.Status.SchedulingStats == nil {
+		return 0
+	}
+	var total int64
+	for _, eviction := range wl.Status.SchedulingStats.Evictions {
+		total += int64(eviction.Count)
+	}
+	return total
+}
+
+// isDeactivatedByManagerEviction reports whether the remote workload was deactivated
+// because the manager evicted the local workload. The local workload can reserve quota
+// again, which clears its Evicted condition, before the manager deletes such a remote.
+// The worker records the cause in the DeactivationTarget condition until it evicts the
+// remote workload, and then in the reason of the Evicted condition.
+func isDeactivatedByManagerEviction(remote *kueue.Workload) bool {
+	if cond := apimeta.FindStatusCondition(remote.Status.Conditions, kueue.WorkloadDeactivationTarget); cond != nil && cond.Status == metav1.ConditionTrue {
+		return cond.Reason == kueue.WorkloadEvictedOnManagerCluster
+	}
+	cond := apimeta.FindStatusCondition(remote.Status.Conditions, kueue.WorkloadEvicted)
+	return cond != nil && cond.Status == metav1.ConditionTrue &&
+		cond.Reason == workloadpatching.ReasonWithCause(kueue.WorkloadDeactivated, kueue.WorkloadEvictedOnManagerCluster)
+}
+
 func isRemoteSpecOutOfSync(local, remote kueue.WorkloadSpec) bool {
 	// The priority boost is updated in place, so a difference in it is not
 	// considered as out-of-sync.
@@ -1231,6 +1373,24 @@ func listComponentWorkloads(ctx context.Context, c client.Client, wl *kueue.Work
 
 	log.V(5).Info("Listed component workloads", "count", len(componentWorkloads.Items))
 	return componentWorkloads, nil
+}
+
+// singleTargetCluster returns the only worker cluster that nominateAndSynchronizeWorkers
+// dispatches the workload to: the cluster of its component workloads or, for an elastic
+// workload, the cluster it runs on. It returns an empty string when there is no such
+// cluster.
+func (w *wlReconciler) singleTargetCluster(ctx context.Context, group *wlGroup) (string, error) {
+	componentWorkloads, err := listComponentWorkloads(ctx, w.client, group.local)
+	if err != nil {
+		return "", err
+	}
+	if clusterName, err := w.getComponentWorkloadsClusterName(group.local, componentWorkloads); clusterName != "" || err != nil {
+		return clusterName, err
+	}
+	if group.IsElasticWorkload() {
+		return workload.ClusterName(group.local), nil
+	}
+	return "", nil
 }
 
 func (w *wlReconciler) getComponentWorkloadsClusterName(wl *kueue.Workload, componentWorkloads *kueue.WorkloadList) (string, error) {
@@ -1341,7 +1501,7 @@ func (w *wlReconciler) syncToSingleCluster(ctx context.Context, group *wlGroup, 
 	for clusterName, remoteWl := range group.remotes {
 		if clusterName == targetCluster {
 			if remoteWl == nil {
-				clone := cloneForCreate(group.local, group.remoteClients[clusterName].origin, false)
+				clone := cloneForCreate(group.local, group.remoteClients[clusterName].origin, group.dispatchAttempt, false)
 				if err := group.remoteClients[clusterName].getClient().Create(ctx, clone); err != nil {
 					err = fmt.Errorf("creating remote workload on worker cluster %q: %w", clusterName, err)
 					errs = append(errs, utillogging.ErrorWithValues(err, "workerCluster", clusterName))
@@ -1465,7 +1625,7 @@ func (w *wlReconciler) nominateAndSynchronizeWorkers(ctx context.Context, group 
 	for rem, remoteWl := range group.remotes {
 		if slices.Contains(nominatedWorkers, rem) {
 			if remoteWl == nil {
-				clone := cloneForCreate(group.local, group.remoteClients[rem].origin, true)
+				clone := cloneForCreate(group.local, group.remoteClients[rem].origin, group.dispatchAttempt, true)
 				if err := group.remoteClients[rem].getClient().Create(ctx, clone); err != nil {
 					err = fmt.Errorf("creating remote workload on worker cluster %q: %w", rem, err)
 					errs = append(errs, utillogging.ErrorWithValues(err, "workerCluster", rem))
@@ -1495,6 +1655,9 @@ func (w *wlReconciler) Delete(de event.DeleteEvent) bool {
 		// The garbage collector removes the remote objects of a deleted workload.
 		w.previousClusterNames.Delete(key)
 		w.nominationRounds.Delete(workload.Key(wl))
+		if w.quotaUnreservations != nil {
+			w.quotaUnreservations.Delete(workload.Key(wl))
+		}
 		if !de.DeleteStateUnknown {
 			w.deletedWlCache.Add(key, wl)
 		}
@@ -1510,8 +1673,28 @@ func (w *wlReconciler) Update(e event.UpdateEvent) bool {
 			w.addPreviousClusterName(client.ObjectKeyFromObject(newWl).String(), clusterName)
 		}
 		w.trackNominationRounds(oldWl, newWl)
+		w.trackQuotaUnreservations(oldWl, newWl)
 	}
 	return true
+}
+
+// trackQuotaUnreservations increments a workload's unreservation count whenever it
+// loses a quota reservation, and resets the entry when a workload is recreated under
+// the same name with a new UID.
+func (w *wlReconciler) trackQuotaUnreservations(oldWl, newWl *kueue.Workload) {
+	if w.quotaUnreservations == nil {
+		return
+	}
+	key := workload.Key(newWl)
+	if oldWl.UID != newWl.UID {
+		w.quotaUnreservations.Delete(key)
+		return
+	}
+	if workload.HasQuotaReservation(oldWl) && !workload.HasQuotaReservation(newWl) {
+		w.quotaUnreservations.Update(key, func(count int, _ bool) int {
+			return count + 1
+		})
+	}
 }
 
 // addPreviousClusterName records that clusterName may still hold remote objects of the
@@ -1582,6 +1765,7 @@ func newWlReconciler(c client.Client, helper *admissioncheck.MultiKueueStoreHelp
 
 		previousClusterNames: utilmaps.NewSyncMap[string, sets.Set[string]](0),
 		nominationRounds:     utilmaps.NewSyncMap[workload.Reference, int](0),
+		quotaUnreservations:  utilmaps.NewSyncMap[workload.Reference, int](0),
 	}
 	for _, option := range options {
 		option(r)
@@ -1985,7 +2169,7 @@ func (w *wlReconciler) workloadToOpenPreemptionGate(ctx context.Context, group *
 	return workloadToUngateClusterName, singleClusterPreemptionTimeout
 }
 
-func cloneForCreate(orig *kueue.Workload, origin string, preemptionGated bool) *kueue.Workload {
+func cloneForCreate(orig *kueue.Workload, origin, attempt string, preemptionGated bool) *kueue.Workload {
 	remoteWl := &kueue.Workload{}
 	remoteWl.ObjectMeta = api.CloneObjectMetaForCreation(&orig.ObjectMeta)
 	delete(remoteWl.Labels, constants.JobUIDLabel)
@@ -1993,6 +2177,14 @@ func cloneForCreate(orig *kueue.Workload, origin string, preemptionGated bool) *
 		remoteWl.Labels = make(map[string]string, 1)
 	}
 	remoteWl.Labels[kueue.MultiKueueOriginLabel] = origin
+	if attempt != "" {
+		if remoteWl.Annotations == nil {
+			remoteWl.Annotations = make(map[string]string, 1)
+		}
+		remoteWl.Annotations[dispatchAttemptAnnotation] = attempt
+	} else {
+		delete(remoteWl.Annotations, dispatchAttemptAnnotation)
+	}
 	orig.Spec.DeepCopyInto(&remoteWl.Spec)
 
 	if features.Enabled(features.MultiKueueOrchestratedPreemption) && preemptionGated {
