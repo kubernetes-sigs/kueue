@@ -34,6 +34,7 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	apimeta "k8s.io/apimachinery/pkg/api/meta"
 	"k8s.io/apimachinery/pkg/api/resource"
+	apivalidation "k8s.io/apimachinery/pkg/api/validation"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/selection"
@@ -160,7 +161,7 @@ var _ = ginkgo.Describe("Job controller", ginkgo.Label("job:batch", "area:jobs")
 		const annotationKey = "example.com/data"
 		job := testingjob.MakeJob(jobName, ns.Name).
 			Queue("queue").
-			PodAnnotation(annotationKey, strings.Repeat("x", 262144-len(annotationKey))).
+			PodAnnotation(annotationKey, strings.Repeat("x", apivalidation.TotalAnnotationSizeLimitB-len(annotationKey))).
 			Obj()
 		behavioral.MustCreate(ctx, k8sClient, job)
 
@@ -178,18 +179,19 @@ var _ = ginkgo.Describe("Job controller", ginkgo.Label("job:batch", "area:jobs")
 		ginkgo.By("checking the Workload finishes with FailedToStart")
 		gomega.Eventually(func(g gomega.Gomega) {
 			g.Expect(k8sClient.Get(ctx, wlLookupKey, createdWorkload)).Should(gomega.Succeed())
+			g.Expect(createdWorkload.Status.Conditions).Should(
+				utiltesting.HaveConditionStatusTrueAndReason(kueue.WorkloadFinished, jobframework.FailedToStartFinishedReason),
+			)
 			finished := apimeta.FindStatusCondition(createdWorkload.Status.Conditions, kueue.WorkloadFinished)
-			g.Expect(finished).To(gomega.BeComparableTo(&metav1.Condition{
-				Type:   kueue.WorkloadFinished,
-				Status: metav1.ConditionTrue,
-				Reason: jobframework.FailedToStartFinishedReason,
-			}, cmpopts.IgnoreFields(metav1.Condition{}, "ObservedGeneration", "LastTransitionTime", "Message")))
+			g.Expect(finished.Message).Should(gomega.ContainSubstring("spec.template.annotations"))
 		}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
 
 		ginkgo.By("checking the job remains suspended")
 		createdJob := &batchv1.Job{}
-		gomega.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(job), createdJob)).Should(gomega.Succeed())
-		gomega.Expect(ptr.Deref(createdJob.Spec.Suspend, false)).Should(gomega.BeTrue())
+		gomega.Consistently(func(g gomega.Gomega) {
+			g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(job), createdJob)).Should(gomega.Succeed())
+			g.Expect(ptr.Deref(createdJob.Spec.Suspend, false)).Should(gomega.BeTrue())
+		}, behavioral.ConsistentDuration, behavioral.ShortInterval).Should(gomega.Succeed())
 	})
 
 	ginkgo.It("Should not crash the reconcile when a Workload has a non-controller owner reference matching the job", func() {
