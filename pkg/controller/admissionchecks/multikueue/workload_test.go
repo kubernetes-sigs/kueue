@@ -4776,6 +4776,15 @@ func TestWlReconcileResetsLocalStatus(t *testing.T) {
 				Condition(metav1.Condition{Type: kueue.WorkloadEvicted, Status: metav1.ConditionTrue, Reason: kueue.WorkloadDeactivated}).
 				Obj(),
 		},
+		"evicted elastic wl with reservation is not deferred while a worker is unavailable": {
+			featureGates: map[featuregate.Feature]bool{features.ElasticJobsViaWorkloadSlices: true},
+			managersWorkload: *baseWorkloadBuilder.Clone().
+				Annotation(workloadslicing.EnabledAnnotationKey, workloadslicing.EnabledAnnotationValue).
+				ReserveQuotaAt(admission, now).
+				Condition(metav1.Condition{Type: kueue.WorkloadEvicted, Status: metav1.ConditionTrue, Reason: kueue.WorkloadDeactivated}).
+				Obj(),
+			worker1Disconnected: true,
+		},
 		"elastic wl without reservation does not reset the local status": {
 			featureGates: map[featuregate.Feature]bool{features.ElasticJobsViaWorkloadSlices: true},
 			managersWorkload: *baseWorkloadBuilder.Clone().

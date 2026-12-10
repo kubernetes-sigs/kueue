@@ -160,6 +160,24 @@ func (g *wlGroup) IsFinished() bool {
 	return workload.IsFinished(g.local)
 }
 
+// localStatusResetter returns the job adapter as a MultiKueueLocalStatusResetter
+// when the status copied from a remote object onto the local job can be reset.
+//
+// All slices of an elastic workload share one job. A remote job may still run
+// while a slice has no admitted remote, for example when a new slice waits for
+// admission or is evicted, so keep the status of an elastic job.
+// Currently, no integration that supports MultiKueue autoscaling, such as
+// RayCluster, implements MultiKueueLocalStatusResetter.
+//
+// TODO(kevin85421): Revisit this if such an integration adds support for it.
+func (g *wlGroup) localStatusResetter() (jobframework.MultiKueueLocalStatusResetter, bool) {
+	resetter, ok := g.jobAdapter.(jobframework.MultiKueueLocalStatusResetter)
+	if !ok || g.IsElasticWorkload() {
+		return nil, false
+	}
+	return resetter, true
+}
+
 // IsElasticWorkload returns true if the workload is considered elastic,
 // meaning the ElasticJobsViaWorkloadSlices feature is enabled and the
 // workload has the corresponding annotation set.
@@ -772,13 +790,15 @@ func (w *wlReconciler) reconcileGroup(ctx context.Context, group *wlGroup) (reco
 	// Eviction clears status.clusterName, so while any worker is unreachable a
 	// remote there may still run: keep the status, and retry an evicted workload later.
 	var resetErr error
-	if group.mayHaveUnreadRemotes() {
-		if workload.IsEvicted(group.local) {
-			log.V(3).Info("Deferring the reset of the local job status, some clusters are unavailable", "unavailableClusters", group.unavailableClusters, "retryAfter", w.workerLostTimeout)
-			return reconcile.Result{RequeueAfter: w.workerLostTimeout}, nil
+	if _, canReset := group.localStatusResetter(); canReset {
+		if group.mayHaveUnreadRemotes() {
+			if workload.IsEvicted(group.local) {
+				log.V(3).Info("Deferring the reset of the local job status, some clusters are unavailable", "unavailableClusters", group.unavailableClusters, "retryAfter", w.workerLostTimeout)
+				return reconcile.Result{RequeueAfter: w.workerLostTimeout}, nil
+			}
+		} else if err := w.resetLocalStatus(ctx, group); err != nil {
+			resetErr = fmt.Errorf("resetting local job status: %w", err)
 		}
-	} else if err := w.resetLocalStatus(ctx, group); err != nil {
-		resetErr = fmt.Errorf("resetting local job status: %w", err)
 	}
 
 	// 7. Open the preemption gate if applicable
@@ -1100,15 +1120,8 @@ func (w *wlReconciler) syncQuotaReservationFailures(ctx context.Context, group *
 // resetLocalStatus resets the status copied from a remote object onto the local
 // job, for adapters that support it.
 func (w *wlReconciler) resetLocalStatus(ctx context.Context, group *wlGroup) error {
-	// All slices of an elastic workload share one job. A remote job may still run
-	// while a slice has no admitted remote, for example when a new slice waits for
-	// admission or is evicted, so keep the status of an elastic job.
-	// Currently, no integration that supports MultiKueue autoscaling, such as
-	// RayCluster, implements MultiKueueLocalStatusResetter.
-	//
-	// TODO(kevin85421): Revisit this if such an integration adds support for it.
-	resetter, ok := group.jobAdapter.(jobframework.MultiKueueLocalStatusResetter)
-	if !ok || group.IsElasticWorkload() {
+	resetter, ok := group.localStatusResetter()
+	if !ok {
 		return nil
 	}
 	return resetter.ResetLocalStatus(ctx, w.client, group.controllerKey)
