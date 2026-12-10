@@ -296,7 +296,7 @@ func (r *nodeReconciler) SetupWithManager(mgr ctrl.Manager, cfg *config.Configur
 		WatchesRawSource(source.TypedKind(
 			mgr.GetCache(),
 			&corev1.Node{},
-node event mapper
+			nodeHostnameEventHandler(),
 			r,
 		)).
 		Watches(&corev1.Pod{}, podHandler).
@@ -309,23 +309,9 @@ node event mapper
 }
 
 func nodeHostnameEventHandler() handler.TypedEventHandler[*corev1.Node, reconcile.Request] {
-	enqueue := func(q workqueue.TypedRateLimitingInterface[reconcile.Request], node *corev1.Node) {
-		q.Add(reconcile.Request{NamespacedName: types.NamespacedName{Name: utiltas.NodeHostname(node)}})
-	}
-	return handler.TypedFuncs[*corev1.Node, reconcile.Request]{
-		CreateFunc: func(_ context.Context, e event.TypedCreateEvent[*corev1.Node], q workqueue.TypedRateLimitingInterface[reconcile.Request]) {
-			enqueue(q, e.Object)
-		},
-		UpdateFunc: func(_ context.Context, e event.TypedUpdateEvent[*corev1.Node], q workqueue.TypedRateLimitingInterface[reconcile.Request]) {
-			enqueue(q, e.ObjectOld)
-			if utiltas.NodeHostname(e.ObjectOld) != utiltas.NodeHostname(e.ObjectNew) {
-				enqueue(q, e.ObjectNew)
-			}
-		},
-		DeleteFunc: func(_ context.Context, e event.TypedDeleteEvent[*corev1.Node], q workqueue.TypedRateLimitingInterface[reconcile.Request]) {
-			enqueue(q, e.Object)
-		},
-	}
+	return handler.TypedEnqueueRequestsFromMapFunc(func(_ context.Context, node *corev1.Node) []reconcile.Request {
+		return []reconcile.Request{{Name: utiltas.NodeHostname(node)}}
+	})
 }
 
 // / listPodsAssignedByNodeSelector returns a map of pods that are assigned to this node via nodeSelector, grouped by workload.
