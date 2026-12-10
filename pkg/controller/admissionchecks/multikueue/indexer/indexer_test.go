@@ -217,6 +217,7 @@ func TestSetup(t *testing.T) {
 	for name, tc := range cases {
 		t.Run(name, func(t *testing.T) {
 			features.SetFeatureGateDuringTest(t, features.MultiKueueClusterProfile, tc.enableClusterProfile)
+			features.SetFeatureGateDuringTest(t, features.MultiKueueMetricForClusterByStatus, false)
 			features.SetFeatureGateDuringTest(t, features.DQOMultiKueueCapacityProvider, tc.enableCapacityProvider)
 			ctx, _ := utiltesting.ContextWithLog(t)
 

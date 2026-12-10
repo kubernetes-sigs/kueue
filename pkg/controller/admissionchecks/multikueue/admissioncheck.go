@@ -180,8 +180,8 @@ func (a *ACReconciler) setupWithManager(mgr ctrl.Manager) error {
 }
 
 func admissionChecksForClusterQueue(_ context.Context, obj client.Object) []reconcile.Request {
-	cq := obj.(*kueue.ClusterQueue)
-	if cq.Spec.AdmissionChecksStrategy == nil {
+	cq, ok := obj.(*kueue.ClusterQueue)
+	if !ok || cq == nil || cq.Spec.AdmissionChecksStrategy == nil {
 		return nil
 	}
 	requests := make([]reconcile.Request, 0, len(cq.Spec.AdmissionChecksStrategy.AdmissionChecks))
@@ -192,8 +192,11 @@ func admissionChecksForClusterQueue(_ context.Context, obj client.Object) []reco
 }
 
 func clusterQueueAdmissionChecksChanged(e event.UpdateEvent) bool {
-	oldQueue := e.ObjectOld.(*kueue.ClusterQueue)
-	newQueue := e.ObjectNew.(*kueue.ClusterQueue)
+	oldQueue, oldOK := e.ObjectOld.(*kueue.ClusterQueue)
+	newQueue, newOK := e.ObjectNew.(*kueue.ClusterQueue)
+	if !oldOK || !newOK || oldQueue == nil || newQueue == nil {
+		return false
+	}
 	return !equality.Semantic.DeepEqual(oldQueue.Spec.AdmissionChecksStrategy, newQueue.Spec.AdmissionChecksStrategy)
 }
 

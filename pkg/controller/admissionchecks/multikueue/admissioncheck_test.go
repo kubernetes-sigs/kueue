@@ -392,3 +392,25 @@ func TestClusterQueueAdmissionChecksChanged(t *testing.T) {
 		})
 	}
 }
+
+func TestClusterQueueWatchIgnoresInvalidObjects(t *testing.T) {
+	queue := utiltestingapi.MakeClusterQueue("cq").AdmissionChecks("ac1").Obj()
+	cases := map[string]client.Object{
+		"nil object":       nil,
+		"nil ClusterQueue": (*kueue.ClusterQueue)(nil),
+		"wrong type":       &kueue.AdmissionCheck{},
+	}
+	for name, obj := range cases {
+		t.Run(name, func(t *testing.T) {
+			if got := admissionChecksForClusterQueue(t.Context(), obj); len(got) != 0 {
+				t.Errorf("unexpected requests for invalid object: %v", got)
+			}
+			if clusterQueueAdmissionChecksChanged(event.UpdateEvent{ObjectOld: obj, ObjectNew: queue}) {
+				t.Error("accepted update with invalid old object")
+			}
+			if clusterQueueAdmissionChecksChanged(event.UpdateEvent{ObjectOld: queue, ObjectNew: obj}) {
+				t.Error("accepted update with invalid new object")
+			}
+		})
+	}
+}
