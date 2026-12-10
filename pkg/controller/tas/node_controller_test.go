@@ -1629,6 +1629,13 @@ func TestNodeHostnameChangeReconcilesOldAndNewHostname(t *testing.T) {
 	updatedReadyNode := readyNode.DeepCopy()
 	updatedReadyNode.Labels[corev1.LabelHostname] = newHostname
 	updateEvent := event.TypedUpdateEvent[*corev1.Node]{ObjectOld: readyNode, ObjectNew: updatedReadyNode}
+	t.Run("feature gate disabled", func(t *testing.T) {
+		features.SetFeatureGateDuringTest(t, features.TASFailedNodeReplacement, false)
+		disabledReconciler := newNodeReconciler(cl, &utiltesting.EventRecorder{}, schdcache.New(cl), nil)
+		if disabledReconciler.Update(updateEvent) {
+			t.Error("Node hostname change should not pass the update predicate when TASFailedNodeReplacement is disabled")
+		}
+	})
 	if !r.Update(updateEvent) {
 		t.Fatal("Node hostname change should pass the update predicate")
 	}
