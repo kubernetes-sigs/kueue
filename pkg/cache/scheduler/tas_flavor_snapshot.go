@@ -2355,15 +2355,7 @@ func (s *TASFlavorSnapshot) selectDomainsForSlices(
 func (s *TASFlavorSnapshot) selectLeaderDomains(sel *domainSelection, sortedDomain []*domain, state *findTopologyAssignmentState) int {
 	idx := 0
 	for ; sel.remainingLeaderCount > 0 && idx < len(sortedDomain) && s.domainStateOf(sortedDomain[idx]).leaderCount > 0; idx++ {
-		d := sortedDomain[idx]
-		if useBestFitAlgorithm(state.unconstrained) && s.domainStateOf(sortedDomain[idx]).sliceCount[obligationLeader] >= sel.remainingSliceCount {
-			// optimize the last domain
-			d = s.findBestFitDomainForSlices(s.topSpreadTierDomains(sortedDomain[idx:], state.spreadRules), sel.remainingSliceCount, sel.remainingLeaderCount)
-		}
-		sel.add(d, min(s.domainStateOf(d).sliceCount[obligationLeader], sel.remainingSliceCount), true)
-
-		sel.remainingLeaderCount -= s.domainStateOf(d).leaderCount
-		sel.remainingSliceCount -= s.domainStateOf(d).sliceCount[obligationLeader]
+		s.selectSliceDomain(sel, sortedDomain[idx:], obligationLeader, state)
 	}
 	return idx
 }
@@ -2372,14 +2364,26 @@ func (s *TASFlavorSnapshot) selectLeaderDomains(sel *domainSelection, sortedDoma
 // of their worker capacity.
 func (s *TASFlavorSnapshot) selectWorkerDomains(sel *domainSelection, sortedDomain []*domain, state *findTopologyAssignmentState) {
 	for idx := 0; sel.remainingSliceCount > 0 && idx < len(sortedDomain); idx++ {
-		d := sortedDomain[idx]
-		if useBestFitAlgorithm(state.unconstrained) && s.domainStateOf(sortedDomain[idx]).sliceCount[obligationNone] >= sel.remainingSliceCount {
-			// optimize the last domain
-			d = s.findBestFitDomainForSlices(s.topSpreadTierDomains(sortedDomain[idx:], state.spreadRules), sel.remainingSliceCount, 0)
-		}
-		sel.add(d, min(s.domainStateOf(d).sliceCount[obligationNone], sel.remainingSliceCount), false)
+		s.selectSliceDomain(sel, sortedDomain[idx:], obligationNone, state)
+	}
+}
 
-		sel.remainingSliceCount -= s.domainStateOf(d).sliceCount[obligationNone]
+// selectSliceDomain selects a domain for the next slices under the given
+// obligation, using BestFit for the closing domain, and updates the selection.
+func (s *TASFlavorSnapshot) selectSliceDomain(sel *domainSelection, candidates []*domain, obligation obligationMask, state *findTopologyAssignmentState) {
+	d := candidates[0]
+	var remainingLeaderCount int32
+	if obligation.hasLeader() {
+		remainingLeaderCount = sel.remainingLeaderCount
+	}
+	if useBestFitAlgorithm(state.unconstrained) && s.domainStateOf(d).sliceCount[obligation] >= sel.remainingSliceCount {
+		d = s.findBestFitDomainForSlices(s.topSpreadTierDomains(candidates, state.spreadRules), sel.remainingSliceCount, remainingLeaderCount)
+	}
+	domainState := s.domainStateOf(d)
+	sel.add(d, min(domainState.sliceCount[obligation], sel.remainingSliceCount), obligation.hasLeader())
+	sel.remainingSliceCount -= domainState.sliceCount[obligation]
+	if obligation.hasLeader() {
+		sel.remainingLeaderCount -= domainState.leaderCount
 	}
 }
 
