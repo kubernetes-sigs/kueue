@@ -542,33 +542,26 @@ func TruncateAssignment(ta *TopologyAssignment, newCount int32) *TopologyAssignm
 	if ta == nil {
 		return nil
 	}
-	if newCount <= 0 {
-		return &TopologyAssignment{Levels: ta.Levels, Domains: nil}
-	}
-
-	result := &TopologyAssignment{
+	return &TopologyAssignment{
 		Levels:  ta.Levels,
-		Domains: make([]TopologyDomainAssignment, 0, len(ta.Domains)),
+		Domains: TruncateDomains(ta.Domains, newCount, func(d *TopologyDomainAssignment) *int32 { return &d.Count }),
 	}
+}
 
-	remaining := newCount
-	for _, domain := range ta.Domains {
-		if remaining <= 0 {
+// TruncateDomains returns the domains of the first count Pods, with the last one cut to the Pods
+// that remain. podCount returns the address of a domain's Pod count.
+func TruncateDomains[D any](domains []D, count int32, podCount func(*D) *int32) []D {
+	var kept []D
+	for _, d := range domains {
+		if count <= 0 {
 			break
 		}
-		if domain.Count <= remaining {
-			result.Domains = append(result.Domains, domain)
-			remaining -= domain.Count
-		} else {
-			result.Domains = append(result.Domains, TopologyDomainAssignment{
-				Values: domain.Values,
-				Count:  remaining,
-			})
-			remaining = 0
-		}
+		n := podCount(&d)
+		*n = min(*n, count)
+		count -= *n
+		kept = append(kept, d)
 	}
-
-	return result
+	return kept
 }
 
 // ComputeUsagePerDomain calculates resource usage per topology domain from an assignment,

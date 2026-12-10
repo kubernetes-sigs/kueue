@@ -17,6 +17,7 @@ limitations under the License.
 package workload
 
 import (
+	"slices"
 	"time"
 
 	apimeta "k8s.io/apimachinery/pkg/api/meta"
@@ -26,7 +27,9 @@ import (
 	kueue "sigs.k8s.io/kueue/apis/kueue/v1beta2"
 	"sigs.k8s.io/kueue/pkg/constants"
 	"sigs.k8s.io/kueue/pkg/features"
+	"sigs.k8s.io/kueue/pkg/resources"
 	"sigs.k8s.io/kueue/pkg/util/api"
+	"sigs.k8s.io/kueue/pkg/util/tas"
 )
 
 // IsPartialPreemptionJob reports the cheap eligibility gate for partial preemption:
@@ -65,7 +68,7 @@ func PartialPreemptionPodSet(wl *kueue.Workload, requests []PodSetResources) (ku
 			if psr.Name != ps.Name || psr.Count <= *ps.PartialPreemption.MinRetainedCount {
 				continue
 			}
-			if psr.TopologyRequest != nil || shrinkablePodSet != "" {
+			if psr.TopologyRequest != nil && !canShrinkTopology(ps) || shrinkablePodSet != "" {
 				return "", false
 			}
 			shrinkablePodSet = ps.Name
@@ -86,24 +89,55 @@ func hasReachedPodsReady(wl *kueue.Workload) bool {
 		cond.Reason == kueue.WorkloadWaitForRecovery
 }
 
+// canShrinkTopology reports whether partial preemption can shrink a PodSet with a topology
+// assignment. The topology ungater releases the domains of the Pods that leave, as it does for
+// an elastic scale-down, but not for Pods placed in slices.
+func canShrinkTopology(ps *kueue.PodSet) bool {
+	return features.Enabled(features.ElasticJobsViaWorkloadSlicesWithTAS) &&
+		!slices.ContainsFunc(tas.PodSetSliceRequiredTopologyConstraints(ps.TopologyRequest),
+			func(c kueue.PodsetSliceRequiredTopologyConstraint) bool { return c.Size > 1 })
+}
+
+// ReleasePodSetQuota lowers the admitted count of psa to count and scales its resource usage
+// with it.
+func ReleasePodSetQuota(psa *kueue.PodSetAssignment, count int32) {
+	req := resources.NewRequestsFromResourceList(psa.ResourceUsage)
+	req.Divide(int64(ptr.Deref(psa.Count, count)))
+	req.Mul(int64(count))
+	psa.ResourceUsage = req.ToResourceList(resources.NewResourceFormatter())
+	psa.Count = new(count)
+}
+
 // HasPendingPreemptionRetainedCount reports whether any admitted PodSet still has an in-flight
 // partial-preemption request above its current effective count.
 func HasPendingPreemptionRetainedCount(wl *kueue.Workload) bool {
-	if !IsPartialPreemptionJob(wl) || wl.Status.Admission == nil {
+	if wl.Status.Admission == nil {
 		return false
 	}
-	effectiveCounts := podSetsCountsAfterReclaim(wl)
 	for i := range wl.Status.Admission.PodSetAssignments {
-		psa := &wl.Status.Admission.PodSetAssignments[i]
-		if psa.PartialPreemption == nil || psa.PartialPreemption.RetainedCount == nil {
-			continue
-		}
-		effective := min(effectiveCounts[psa.Name], ptr.Deref(psa.Count, effectiveCounts[psa.Name]))
-		if effective > *psa.PartialPreemption.RetainedCount {
+		if _, pending := PendingPreemptionRetainedCount(wl, wl.Status.Admission.PodSetAssignments[i].Name); pending {
 			return true
 		}
 	}
 	return false
+}
+
+// PendingPreemptionRetainedCount returns the partial-preemption target of the named PodSet, and
+// whether the PodSet still has an in-flight request above its current effective count.
+func PendingPreemptionRetainedCount(wl *kueue.Workload, podSetName kueue.PodSetReference) (int32, bool) {
+	if !IsPartialPreemptionJob(wl) || wl.Status.Admission == nil {
+		return 0, false
+	}
+	for i := range wl.Status.Admission.PodSetAssignments {
+		psa := &wl.Status.Admission.PodSetAssignments[i]
+		if psa.Name != podSetName || psa.PartialPreemption == nil || psa.PartialPreemption.RetainedCount == nil {
+			continue
+		}
+		count := podSetsCountsAfterReclaim(wl)[psa.Name]
+		target := *psa.PartialPreemption.RetainedCount
+		return target, min(count, ptr.Deref(psa.Count, count)) > target
+	}
+	return 0, false
 }
 
 // PreemptionRetainedCount returns the requested partial-preemption target count for the named PodSet.

@@ -5779,8 +5779,25 @@ func TestJobPodsToReclaim(t *testing.T) {
 		}
 		return p.Obj()
 	}
+	created := time.Now().Truncate(time.Second)
+	basePod := testingpod.MakePod("", ns).
+		Annotation(kueue.WorkloadSliceNameAnnotation, "wl").
+		Label(constants.PodSetLabel, string(kueue.DefaultPodSetName))
+	// The shrink to two Pods keeps the domain n1, and frees n2.
+	tasWl := utiltestingapi.MakeWorkload("wl", ns).
+		ReserveQuotaAt(utiltestingapi.MakeAdmission("cq").
+			PodSets(utiltestingapi.MakePodSetAssignment(kueue.DefaultPodSetName).
+				Count(3).
+				TopologyAssignment(utiltestingapi.MakeTopologyAssignment([]string{corev1.LabelHostname}).
+					Domain(utiltestingapi.MakeTopologyDomainAssignment([]string{"n1"}, 2).Obj()).
+					Domain(utiltestingapi.MakeTopologyDomainAssignment([]string{"n2"}, 1).Obj()).
+					Obj()).
+				Obj()).
+			Obj(), created).
+		Obj()
 
 	cases := map[string]struct {
+		wl        *kueue.Workload
 		pods      []*corev1.Pod
 		target    int32
 		wantNames []string
@@ -5794,7 +5811,25 @@ func TestJobPodsToReclaim(t *testing.T) {
 				makePod("p4", 4, false, false),
 			},
 			target:    2,
-			wantNames: []string{"p2", "p3", "p4"},
+			wantNames: []string{"p4", "p3", "p2"},
+		},
+		"evicts first a low index outside the topology domains that the shrink keeps": {
+			wl: tasWl,
+			pods: []*corev1.Pod{
+				basePod.Clone().Name("p0").Annotation(batchv1.JobCompletionIndexAnnotation, "0").NodeSelector(corev1.LabelHostname, "n2").Obj(),
+				basePod.Clone().Name("p1").Annotation(batchv1.JobCompletionIndexAnnotation, "1").NodeSelector(corev1.LabelHostname, "n1").Obj(),
+				basePod.Clone().Name("p2").Annotation(batchv1.JobCompletionIndexAnnotation, "2").NodeSelector(corev1.LabelHostname, "n1").Obj(),
+			},
+			target:    2,
+			wantNames: []string{"p0"},
+		},
+		"a non-Indexed Job evicts its youngest Pods": {
+			pods: []*corev1.Pod{
+				basePod.Clone().Name("old").CreationTimestamp(created).Obj(),
+				basePod.Clone().Name("young").CreationTimestamp(created.Add(time.Second)).Obj(),
+			},
+			target:    1,
+			wantNames: []string{"young"},
 		},
 		"skips gated and terminated pods": {
 			pods: []*corev1.Pod{
@@ -5826,7 +5861,11 @@ func TestJobPodsToReclaim(t *testing.T) {
 			}
 			kClient := builder.Build()
 
-			got, err := (*Job)(job).PodsToReclaim(ctx, kClient, wl, map[kueue.PodSetReference]int32{kueue.DefaultPodSetName: tc.target})
+			caseWl := wl
+			if tc.wl != nil {
+				caseWl = tc.wl
+			}
+			got, err := (*Job)(job).PodsToReclaim(ctx, kClient, caseWl, map[kueue.PodSetReference]int32{kueue.DefaultPodSetName: tc.target})
 			if err != nil {
 				t.Fatalf("PodsToReclaim: %v", err)
 			}
