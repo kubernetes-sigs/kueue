@@ -109,6 +109,16 @@ filters:
     emeritus_approvers:
       - test-emeritus-approvers
 
+  # Generated test mocks. The filter lives here because
+  # `make generate-mocks` removes internal/mocks before regenerating it.
+  "^internal/mocks/":
+    approvers:
+      - test-approvers
+    reviewers:
+      - test-reviewers
+    emeritus_approvers:
+      - test-emeritus-approvers
+
   # Agent instructions and experimental agent
   "^AGENTS\\.md$":
     approvers:
