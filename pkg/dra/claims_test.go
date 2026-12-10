@@ -2032,6 +2032,16 @@ func TestChargesForClaimSpec(t *testing.T) {
 				field.Required(field.NewPath("devices", "requests").Index(0).Child("firstAvailable"), ""),
 			},
 		},
+		"an unmapped Exactly DeviceClass sets deviceClassNotFound origin": {
+			spec: utiltesting.NewResourceClaimSpecBuilder().
+				DeviceRequests(
+					testingdra.MakeDeviceRequest("r0", "unmapped.example.com", 1).Obj(),
+				).
+				Build(),
+			wantErr: field.ErrorList{
+				field.NotFound(field.NewPath("devices", "requests").Index(0).Child("exactly", "deviceClassName"), corev1.ResourceName("unmapped.example.com")).WithOrigin(deviceClassNotFoundError),
+			},
+		},
 	}
 
 	for name, tc := range cases {
