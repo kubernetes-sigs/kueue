@@ -39,6 +39,11 @@ Make sure the following conditions are met:
 
 ## Configuring waitForPodsReady
 
+Since Kueue v0.19, `waitForPodsReady` is enabled even when the Kueue
+configuration has no `waitForPodsReady` section. To turn it off, enable the
+`DisableWaitForPodsReady`
+[feature gate](/v0.20/docs/installation/#change-the-feature-gates-configuration).
+That gate is deprecated and planned for removal in v0.23.
 
 Follow the instructions described
 [here](/v0.20/docs/installation#install-a-custom-configured-released-version) to
