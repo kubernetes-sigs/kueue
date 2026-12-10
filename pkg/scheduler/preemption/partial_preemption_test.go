@@ -984,6 +984,77 @@ func TestPartialPreemption(t *testing.T) {
 			incoming:    utiltestingapi.MakeWorkload("in", "").Priority(1).Request(corev1.ResourceCPU, "4").Obj(),
 			wantTargets: []planTarget{evict("victim")},
 		},
+		"TAS victim shrinks with ElasticJobsViaWorkloadSlicesWithTAS": {
+			featureGates: map[featuregate.Feature]bool{
+				features.PartialPreemption:                   true,
+				features.ElasticJobsViaWorkloadSlicesWithTAS: true,
+			},
+			clusterQueues: []*kueue.ClusterQueue{
+				utiltestingapi.MakeClusterQueue("standalone").
+					ResourceGroup(*utiltestingapi.MakeFlavorQuotas("default").Resource(corev1.ResourceCPU, "6").Obj()).
+					Preemption(kueue.ClusterQueuePreemption{WithinClusterQueue: kueue.PreemptionPolicyLowerPriority}).
+					Obj(),
+			},
+			admitted: []*kueue.Workload{
+				utiltestingapi.MakeWorkload("victim", "").
+					Annotation(constants.PartialPreemptionAnnotation, "true").
+					Priority(0).
+					PodSets(*utiltestingapi.MakePodSet("main", 5).
+						Request(corev1.ResourceCPU, "1").
+						PartialPreemptionMinRetainedCount(1).
+						RequiredTopologyRequest("rack").
+						Obj()).
+					ReserveQuotaAt(utiltestingapi.MakeAdmission("standalone").
+						PodSets(utiltestingapi.MakePodSetAssignment("main").
+							Assignment(corev1.ResourceCPU, "default", "5").
+							Count(5).
+							TopologyAssignment(utiltestingapi.MakeTopologyAssignment([]string{"rack"}).
+								Domain(utiltestingapi.MakeTopologyDomainAssignment([]string{"r1"}, 3).Obj()).
+								Domain(utiltestingapi.MakeTopologyDomainAssignment([]string{"r2"}, 2).Obj()).
+								Obj()).
+							Obj()).
+						Obj(), now).
+					Obj(),
+			},
+			incoming:    utiltestingapi.MakeWorkload("in", "").Priority(1).Request(corev1.ResourceCPU, "4").Obj(),
+			wantTargets: []planTarget{shrink("victim", 2)},
+		},
+		"TAS victim that requests slices of more than one Pod is wholly evicted": {
+			featureGates: map[featuregate.Feature]bool{
+				features.PartialPreemption:                   true,
+				features.ElasticJobsViaWorkloadSlicesWithTAS: true,
+			},
+			clusterQueues: []*kueue.ClusterQueue{
+				utiltestingapi.MakeClusterQueue("standalone").
+					ResourceGroup(*utiltestingapi.MakeFlavorQuotas("default").Resource(corev1.ResourceCPU, "6").Obj()).
+					Preemption(kueue.ClusterQueuePreemption{WithinClusterQueue: kueue.PreemptionPolicyLowerPriority}).
+					Obj(),
+			},
+			admitted: []*kueue.Workload{
+				utiltestingapi.MakeWorkload("victim", "").
+					Annotation(constants.PartialPreemptionAnnotation, "true").
+					Priority(0).
+					PodSets(*utiltestingapi.MakePodSet("main", 5).
+						Request(corev1.ResourceCPU, "1").
+						PartialPreemptionMinRetainedCount(1).
+						SliceRequiredTopologyRequest("rack").
+						SliceSizeTopologyRequest(2).
+						Obj()).
+					ReserveQuotaAt(utiltestingapi.MakeAdmission("standalone").
+						PodSets(utiltestingapi.MakePodSetAssignment("main").
+							Assignment(corev1.ResourceCPU, "default", "5").
+							Count(5).
+							TopologyAssignment(utiltestingapi.MakeTopologyAssignment([]string{"rack"}).
+								Domain(utiltestingapi.MakeTopologyDomainAssignment([]string{"r1"}, 3).Obj()).
+								Domain(utiltestingapi.MakeTopologyDomainAssignment([]string{"r2"}, 2).Obj()).
+								Obj()).
+							Obj()).
+						Obj(), now).
+					Obj(),
+			},
+			incoming:    utiltestingapi.MakeWorkload("in", "").Priority(1).Request(corev1.ResourceCPU, "4").Obj(),
+			wantTargets: []planTarget{evict("victim")},
+		},
 		"multiple shrinkable PodSets are wholly evicted": {
 			featureGates: map[featuregate.Feature]bool{features.PartialPreemption: true},
 			clusterQueues: []*kueue.ClusterQueue{
