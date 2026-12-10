@@ -606,6 +606,13 @@ func (rc *remoteClient) startWatcher(ctx context.Context, kind string, w jobfram
 	return func() {
 		rc.runWatcher(func() {
 			watcher := initialWatcher
+			// The context can be cancelled before the first loop check; stop the
+			// open watcher so its stream reader is not left blocked.
+			defer func() {
+				if watcher != nil {
+					watcher.Stop()
+				}
+			}()
 			var failedAttempts uint
 			for ctx.Err() == nil {
 				if watcher == nil {

@@ -2536,6 +2536,35 @@ func TestStopWatchersJoinsParkedWatcher(t *testing.T) {
 	}
 }
 
+func TestStopWatchersStopsRemoteWatch(t *testing.T) {
+	ctx, _ := utiltesting.ContextWithLog(t)
+
+	fw := watch.NewFake()
+
+	rc := newTestClient(ctx, []byte("placeholder"), nil, nil)
+	rc.client = NewNeverCachingClient(getClientBuilder(ctx).WithInterceptorFuncs(interceptor.Funcs{
+		Watch: func(_ context.Context, _ client.WithWatch, _ client.ObjectList, _ ...client.ListOption) (watch.Interface, error) {
+			return fw, nil
+		},
+	}).Build())
+
+	watchCtx, cancel := context.WithCancel(ctx)
+	rc.setWatchCancel(cancel)
+
+	startWatcher, err := rc.establishWatcher(watchCtx, "Workload", &workloadKueueWatcher{})
+	if err != nil {
+		t.Fatalf("unexpected error establishing the watcher: %v", err)
+	}
+	// Cancel before the watcher goroutine starts, so it exits before its first loop check.
+	cancel()
+	startWatcher()
+	rc.StopWatchers()
+
+	if !fw.IsStopped() {
+		t.Error("the remote watch was not stopped after its watcher goroutine exited")
+	}
+}
+
 func TestClientConfigToRESTConfig(t *testing.T) {
 	testKubeconfigData := []byte(testKubeconfig("worker1"))
 	existingRateLimiter := flowcontrol.NewFakeNeverRateLimiter()
