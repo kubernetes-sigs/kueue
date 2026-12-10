@@ -29,9 +29,9 @@ import (
 	"sigs.k8s.io/kueue/pkg/controller/jobframework"
 	"sigs.k8s.io/kueue/pkg/controller/jobs/leaderworkerset"
 	"sigs.k8s.io/kueue/pkg/features"
-	utiltesting "sigs.k8s.io/kueue/pkg/util/testing"
 	testingleaderworkerset "sigs.k8s.io/kueue/pkg/util/testingjobs/leaderworkerset"
 	"sigs.k8s.io/kueue/test/util/behavioral"
+	"sigs.k8s.io/kueue/test/util/behavioral/integration"
 )
 
 var _ = ginkgo.Describe("LeaderWorkerSet Webhook", func() {
@@ -62,10 +62,7 @@ var _ = ginkgo.Describe("LeaderWorkerSet Webhook", func() {
 				gomega.Eventually(func(g gomega.Gomega) {
 					g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(lws), createdLws)).To(gomega.Succeed())
 					createdLws.Spec.LeaderWorkerTemplate.Size = new(int32(10))
-					g.Expect(k8sClient.Update(ctx, createdLws)).To(gomega.SatisfyAll(
-						utiltesting.BeForbiddenError(),
-						gomega.MatchError(gomega.ContainSubstring("spec.leaderWorkerTemplate.size")),
-					))
+					g.Expect(k8sClient.Update(ctx, createdLws)).To(integration.BeForbiddenErrorWithMessage("spec.leaderWorkerTemplate.size"))
 				}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
 			})
 		})
@@ -83,10 +80,7 @@ var _ = ginkgo.Describe("LeaderWorkerSet Webhook", func() {
 				gomega.Eventually(func(g gomega.Gomega) {
 					g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(lws), createdLws)).To(gomega.Succeed())
 					createdLws.Spec.LeaderWorkerTemplate.Size = new(int32(1))
-					g.Expect(k8sClient.Update(ctx, createdLws)).To(gomega.SatisfyAll(
-						utiltesting.BeForbiddenError(),
-						gomega.MatchError(gomega.ContainSubstring("spec.leaderWorkerTemplate.size")),
-					))
+					g.Expect(k8sClient.Update(ctx, createdLws)).To(integration.BeForbiddenErrorWithMessage("spec.leaderWorkerTemplate.size"))
 				}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
 			})
 		})
@@ -176,10 +170,7 @@ var _ = ginkgo.Describe("LeaderWorkerSet Webhook", func() {
 					createdLws.Spec.LeaderWorkerTemplate.WorkerTemplate.Spec.Containers[0].Resources.Requests = corev1.ResourceList{
 						corev1.ResourceCPU: resource.MustParse("1"),
 					}
-					g.Expect(k8sClient.Update(ctx, createdLws)).To(gomega.SatisfyAll(
-						utiltesting.BeForbiddenError(),
-						gomega.MatchError(gomega.ContainSubstring("spec.leaderWorkerTemplate.workerTemplate.spec.containers")),
-					))
+					g.Expect(k8sClient.Update(ctx, createdLws)).To(integration.BeForbiddenErrorWithMessage("spec.leaderWorkerTemplate.workerTemplate.spec.containers"))
 				}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
 			})
 		})
@@ -204,11 +195,8 @@ var _ = ginkgo.Describe("LeaderWorkerSet Webhook", func() {
 						createdLws.Spec.LeaderWorkerTemplate.WorkerTemplate.Spec.Containers[0].Resources.Limits = corev1.ResourceList{
 							corev1.ResourceMemory: resource.MustParse("1Gi"),
 						}
-						g.Expect(k8sClient.Update(ctx, createdLws)).To(gomega.SatisfyAll(
-							utiltesting.BeForbiddenError(),
-							gomega.MatchError(gomega.ContainSubstring(
-								"spec.leaderWorkerTemplate.workerTemplate.spec: Forbidden: "+jobframework.EffectiveRequestsChangedErrMessage,
-							)),
+						g.Expect(k8sClient.Update(ctx, createdLws)).To(integration.BeForbiddenErrorWithMessage(
+							"spec.leaderWorkerTemplate.workerTemplate.spec: Forbidden: " + jobframework.EffectiveRequestsChangedErrMessage,
 						))
 					}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
 				})
@@ -310,10 +298,7 @@ var _ = ginkgo.Describe("LeaderWorkerSet Webhook", func() {
 					WorkerTemplateSpecAnnotation(kueue.PodSetSliceSizeAnnotation, "2").
 					RolloutStrategy(leaderworkersetv1.RollingUpdateStrategyType).
 					Obj()
-				gomega.Expect(k8sClient.Create(ctx, lws)).Should(gomega.SatisfyAll(
-					utiltesting.BeForbiddenError(),
-					gomega.MatchError(gomega.ContainSubstring(kueue.PodSetGroupName)),
-				))
+				gomega.Expect(k8sClient.Create(ctx, lws)).Should(integration.BeForbiddenErrorWithMessage(kueue.PodSetGroupName))
 			})
 		})
 
