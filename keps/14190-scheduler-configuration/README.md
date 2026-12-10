@@ -7,12 +7,14 @@
   - [Non-Goals](#non-goals)
 - [Proposal](#proposal)
   - [User Stories](#user-stories)
-    - [Story 1](#story-1)
-    - [Story 2](#story-2)
+    - [Story 1: team priorities must not determine cross-ClusterQueue order](#story-1-team-priorities-must-not-determine-cross-clusterqueue-order)
+    - [Story 2: preserve ordering during an upgrade](#story-2-preserve-ordering-during-an-upgrade)
   - [Notes/Constraints/Caveats](#notesconstraintscaveats)
   - [Risks and Mitigations](#risks-and-mitigations)
 - [Design Details](#design-details)
   - [API](#api)
+  - [Validation](#validation)
+  - [Handling](#handling)
   - [Interaction with the feature gate](#interaction-with-the-feature-gate)
   - [Implementation](#implementation)
   - [Test Plan](#test-plan)
@@ -36,10 +38,14 @@
 
 Add an optional `scheduler` section to the Kueue Configuration API for
 cluster-wide scheduler behavior. This KEP adds one field to it,
-`crossClusterQueueOrdering`, which controls whether priority is used when
-ordering workloads from different ClusterQueues in the same cohort. The field
-replaces the `PrioritySortingWithinCohort` feature gate, which is deprecated and
-then removed.
+`crossClusterQueuePriority`, which controls whether workload priority is
+respected or ignored when ordering workloads across different ClusterQueues.
+Without Fair Sharing, nominated entries are ordered globally across all
+ClusterQueues (regardless of cohort membership); with Fair Sharing, priority
+applies as a tie-breaker after nominal-subtree preference and Dominant Resource
+Share (DRS) within the cohort tournament. The field replaces the
+`PrioritySortingWithinCohort` feature gate, which is deprecated and then
+removed.
 
 ## Motivation
 
@@ -64,8 +70,9 @@ a place in the Configuration API.
 
 - Add a `scheduler` section to the Configuration API for cluster-wide scheduler
   behavior.
-- Provide a permanent way to disable priority ordering across ClusterQueues in a
-  cohort.
+- Provide a permanent way to ignore priority ordering across ClusterQueues
+  (globally when Fair Sharing is disabled, and within cohorts when Fair Sharing
+  is enabled).
 - Deprecate and remove the `PrioritySortingWithinCohort` feature gate without
   breaking users who disable it.
 
@@ -78,54 +85,78 @@ a place in the Configuration API.
   ([#14477](https://github.com/kubernetes-sigs/kueue/issues/14477)). They can be
   added to the `scheduler` section later.
 - Per Cohort or per ClusterQueue ordering settings.
-- Change the ordering of workloads within a single ClusterQueue.
+- Change the ordering of workloads within a single ClusterQueue's heap, except
+  for preserving existing gate-disabled equivalence: when `Ignore` is selected,
+  the scheduler iterator skips priority comparison across all nominated
+  entries, so multiple ready second-pass workloads nominated from the same
+  ClusterQueue are also compared by queue order timestamp rather than priority.
 - Move the Configuration from a ConfigMap to a CRD
   ([#5646](https://github.com/kubernetes-sigs/kueue/issues/5646)).
 
 ## Proposal
 
-Add `scheduler.crossClusterQueueOrdering` with two values:
+Add `scheduler.crossClusterQueuePriority` with two values:
 
-- `Priority` (default): the current behavior with the feature gate enabled.
-- `Timestamp`: the current behavior with the feature gate disabled.
+- `Respect` (default): the current behavior with the feature gate enabled.
+- `Ignore`: the current behavior with the feature gate disabled.
 
-Deprecate the `PrioritySortingWithinCohort` feature gate in v0.21 and remove it
-in v0.23.
+Deprecate the `PrioritySortingWithinCohort` feature gate in v0.22 and remove it
+in v0.24.
 
 ### User Stories
 
-#### Story 1
+#### Story 1: team priorities must not determine cross-ClusterQueue order
 
 As an administrator of a cluster without fair sharing, where each team owns a
-ClusterQueue in a shared cohort, I want workloads that compete for borrowed
-quota to be considered in the order they were queued, regardless of the
-priorities each team uses.
+separate ClusterQueue (in a shared cohort or standalone), I want workloads
+competing for quota across ClusterQueues to be considered by queue order
+timestamp rather than letting one team jump ahead with higher priority values.
 
 ```yaml
 apiVersion: config.kueue.x-k8s.io/v1beta2
 kind: Configuration
 scheduler:
-  crossClusterQueueOrdering: Timestamp
+  crossClusterQueuePriority: Ignore
 ```
 
-#### Story 2
+#### Story 2: preserve ordering during an upgrade
 
 As an administrator who disables the `PrioritySortingWithinCohort` feature gate
 today, I want to upgrade Kueue without behavior changes and have time to move to
 the configuration field.
 
+During the deprecation window (v0.22–v0.23), the administrator can migrate by
+adding `crossClusterQueuePriority: Ignore` alongside the existing gate override,
+and then remove `PrioritySortingWithinCohort: false` before upgrading to v0.24
+while retaining `Ignore`:
+
+```yaml
+apiVersion: config.kueue.x-k8s.io/v1beta2
+kind: Configuration
+featureGates:
+  PrioritySortingWithinCohort: false
+scheduler:
+  crossClusterQueuePriority: Ignore
+```
+
 ### Notes/Constraints/Caveats
 
-The field only affects the priority step of the ordering. The steps before it
-are unchanged:
+The field controls priority comparison and preserves the gate-disabled
+preemption timestamp adjustment. Ordering steps before priority comparison
+remain unchanged:
 
 - without fair sharing: workloads with quota already reserved, preemptor
   workloads when `PrioritizePreemptorWorkloads` is enabled, and workloads that
-  fit within nominal quota;
-- with fair sharing: the fair sharing tournament based on dominant resource
-  share.
+  fit within nominal quota (ordered globally across all ClusterQueues);
+- with fair sharing: quota-reserved entries take precedence within each
+  ClusterQueue; across ClusterQueues, the tournament compares preemptor status
+  when `PrioritizePreemptorWorkloads` is enabled, non-borrowing subtree
+  preference when `FairSharingPrioritizeNonBorrowing` is enabled, and Dominant
+  Resource Share (DRS) before priority.
 
-With `Timestamp`, a workload preempted to reclaim quota borrowed in the cohort
+When priority comparison is skipped, the iterator falls back to the queue order
+timestamp (creation timestamp, or eviction timestamp when configured/applicable).
+With `Ignore`, a workload preempted to reclaim quota borrowed in the cohort
 (reason `InCohortReclaimWhileBorrowing`) is ordered after its preemptor. This
 prevents the preemption loop described in
 [#2821](https://github.com/kubernetes-sigs/kueue/issues/2821) and matches the
@@ -136,9 +167,11 @@ current behavior with the gate disabled.
 - Users who disable the gate may miss the deprecation. The gate keeps working
   for two releases, setting it logs a deprecation warning, and the release note
   includes an `ACTION REQUIRED` section.
-- The `scheduler` section could collect settings that are not cluster-wide.
-  Settings scoped to an integration, a Cohort or a ClusterQueue belong to those
-  APIs, as with `scheduling.quotaReleaseStrategy`
+- **Scope creep into `scheduler`:** Contributors may attempt to place
+  per-ClusterQueue, per-Cohort, or per-integration settings under `scheduler`.
+  **Mitigation:** Restrict `scheduler` strictly to cluster-wide scheduler
+  behavior; settings scoped to an integration, Cohort, or ClusterQueue belong
+  in those APIs, as with `scheduling.quotaReleaseStrategy`
   ([#13224](https://github.com/kubernetes-sigs/kueue/pull/13224), reverted in
   [#15371](https://github.com/kubernetes-sigs/kueue/pull/15371)).
 - The Configuration is decoded in strict mode, so an older Kueue fails to start
@@ -158,60 +191,98 @@ type Configuration struct {
 	Scheduler *Scheduler `json:"scheduler,omitempty"`
 }
 
-// CrossClusterQueueOrdering defines how workloads from different
-// ClusterQueues in the same cohort are ordered.
-type CrossClusterQueueOrdering string
+// CrossClusterQueuePriority defines whether workload priority is respected or
+// ignored when ordering workloads across different ClusterQueues.
+type CrossClusterQueuePriority string
 
 const (
-	// CrossClusterQueueOrderingPriority orders workloads by priority, then by
-	// the queue order timestamp.
-	CrossClusterQueueOrderingPriority CrossClusterQueueOrdering = "Priority"
+	// CrossClusterQueuePriorityRespect orders workloads by higher effective
+	// priority first, breaking ties by the queue order timestamp.
+	CrossClusterQueuePriorityRespect CrossClusterQueuePriority = "Respect"
 
-	// CrossClusterQueueOrderingTimestamp orders workloads by the queue order
-	// timestamp, ignoring priority.
-	CrossClusterQueueOrderingTimestamp CrossClusterQueueOrdering = "Timestamp"
+	// CrossClusterQueuePriorityIgnore ignores workload priority across
+	// ClusterQueues and falls back directly to the queue order timestamp.
+	CrossClusterQueuePriorityIgnore CrossClusterQueuePriority = "Ignore"
 )
 
 type Scheduler struct {
-	// CrossClusterQueueOrdering defines how workloads from different
-	// ClusterQueues in the same cohort are ordered when they compete for quota.
+	// CrossClusterQueuePriority defines whether workload priority is used when
+	// ordering workloads across different ClusterQueues.
+	// When Fair Sharing is disabled, this applies globally across all
+	// ClusterQueues. When Fair Sharing is enabled, this applies as a tie-breaker
+	// after nominal-subtree preference and Dominant Resource Share (DRS) within
+	// the cohort.
 	// Possible values are:
-	// - Priority: higher priority workloads go first. Ties are broken by the
-	//   queue order timestamp.
-	// - Timestamp: priority is ignored, and workloads go in the order of their
+	// - Respect (default): higher priority workloads go first. Ties are broken
+	//   by the queue order timestamp.
+	// - Ignore: priority is ignored across ClusterQueues, falling back to the
 	//   queue order timestamp. A workload preempted to reclaim quota borrowed in
 	//   the cohort is ordered after its preemptor.
-	// Ordering steps applied before priority, such as preferring workloads that
-	// fit within nominal quota, or the dominant resource share when fair sharing
-	// is enabled, are not affected.
-	// Defaults to Priority.
+	// Ordering steps applied before priority—such as preferring workloads with
+	// quota reserved, preemptor workloads, workloads that fit within nominal
+	// quota, or the dominant resource share when fair sharing is enabled—are not
+	// affected.
+	// Defaults to Respect.
 	// +optional
-	CrossClusterQueueOrdering *CrossClusterQueueOrdering `json:"crossClusterQueueOrdering,omitempty"`
+	CrossClusterQueuePriority *CrossClusterQueuePriority `json:"crossClusterQueuePriority,omitempty"`
 }
 ```
 
-Defaulting sets `crossClusterQueueOrdering` to `Priority`, so the effective value
-is shown in the logged configuration. Validation rejects other values.
+Defaulting sets `scheduler.crossClusterQueuePriority` to `Respect` when
+`scheduler` is configured or defaulted, so the logged configuration shows the
+defaulted field value. At startup, `kueue-controller-manager` also logs the
+effective priority mode after applying any `PrioritySortingWithinCohort`
+feature-gate override.
+
+### Validation
+
+- When `scheduler.crossClusterQueuePriority` is set, validation accepts only
+  `Respect` and `Ignore` and rejects any other value (including an empty string)
+  as unsupported.
+- Validation continues to accept `Respect` (explicit or defaulted) when
+  `PrioritySortingWithinCohort` is disabled so existing gate-disabled setups can
+  upgrade without validation failures.
+- **Mutability:** Configuration is loaded from the ConfigMap at
+  `kueue-controller-manager` startup and is immutable during a running process;
+  changing `scheduler.crossClusterQueuePriority` requires restarting
+  `kueue-controller-manager`.
+
+### Handling
+
+- **Omitted `scheduler` section or omitted `crossClusterQueuePriority`:**
+  defaults to `Respect`; effective behavior is `Respect` unless
+  `PrioritySortingWithinCohort` is disabled.
+- **`Respect` (effective):** orders workloads across ClusterQueues by higher
+  effective priority first, breaking ties by queue order timestamp.
+- **`Ignore` (effective) or `PrioritySortingWithinCohort=false`:** skips
+  cross-ClusterQueue priority comparison (falling back directly to queue order
+  timestamp) and orders workloads preempted with reason
+  `InCohortReclaimWhileBorrowing` after their preemptor.
+- **User-visible results and restarts:** `kueue-controller-manager` logs the
+  defaulted configuration at startup along with the effective priority mode
+  (and a deprecation warning if `PrioritySortingWithinCohort` is set). Changes
+  to `scheduler.crossClusterQueuePriority` or the feature gate take effect on
+  the next `kueue-controller-manager` startup.
 
 ### Interaction with the feature gate
 
-The effective ordering is computed at startup:
+The effective priority handling is computed at startup:
 
-| `PrioritySortingWithinCohort` | `crossClusterQueueOrdering` | Effective ordering |
+| `PrioritySortingWithinCohort` | `crossClusterQueuePriority` | Effective behavior |
 |-------------------------------|-----------------------------|--------------------|
-| enabled (default)             | `Priority` (default)        | `Priority`         |
-| enabled (default)             | `Timestamp`                 | `Timestamp`        |
-| disabled                      | `Priority`                  | `Timestamp`        |
-| disabled                      | `Timestamp`                 | `Timestamp`        |
+| enabled (default)             | `Respect` (default)         | `Respect`          |
+| enabled (default)             | `Ignore`                    | `Ignore`           |
+| disabled                      | `Respect`                   | `Ignore`           |
+| disabled                      | `Ignore`                    | `Ignore`           |
 
-Disabling either one selects `Timestamp`, so users who disable the gate keep
-their behavior after upgrading.
+Disabling either one selects `Ignore`, so users who disable the gate keep their
+behavior after upgrading.
 
 Gate lifecycle:
 
-- v0.21: the gate is marked `Deprecated` and stays enabled by default. Setting
+- v0.22: the gate is marked `Deprecated` and stays enabled by default. Setting
   it logs a deprecation warning.
-- v0.23: the gate is removed.
+- v0.24: the gate is removed.
 
 ### Implementation
 
@@ -242,18 +313,18 @@ None.
 
 #### Unit tests
 
-- `apis/config/v1beta2`: defaulting of `scheduler.crossClusterQueueOrdering`.
+- `apis/config/v1beta2`: defaulting of `scheduler.crossClusterQueuePriority`.
 - `pkg/config`: loading and validation of the `scheduler` section.
 - `pkg/scheduler`: ordering cases that toggle the feature gate today use the
-  field, plus the combinations from the table above.
+  field, plus the combinations from the interaction table above.
 - `pkg/workload`: `GetQueueOrderTimestamp` with both values.
 
 #### Integration tests
 
 - `test/integration/singlecluster/scheduler`: the scenarios for
   `borrowWithinCohort` with the gate disabled run with
-  `crossClusterQueueOrdering: Timestamp`. One scenario keeps using the gate
-  until it is removed.
+  `crossClusterQueuePriority: Ignore`. One scenario keeps using the gate until
+  it is removed.
 
 #### e2e tests
 
@@ -262,15 +333,16 @@ integration tests.
 
 ### Graduation Criteria
 
-The field is added to the v1beta2 Configuration API in v0.21 without a feature
+The field is added to the v1beta2 Configuration API in v0.22 without a feature
 gate.
 
-The `PrioritySortingWithinCohort` feature gate is deprecated in v0.21 and
-removed in v0.23.
+The `PrioritySortingWithinCohort` feature gate is deprecated in v0.22 and
+removed in v0.24.
 
 ## Implementation History
 
 - 2026-10-06: KEP proposed.
+- 2026-12-10: Retargeted to v0.22, updated field to `scheduler.crossClusterQueuePriority` (`Respect` | `Ignore`), and clarified global/cohort/second-pass semantics per review feedback.
 
 ## Drawbacks
 
@@ -283,7 +355,7 @@ releases.
 
 `scheduler.prioritySortingWithinCohort: false` maps one to one to the gate. Not
 chosen because the Kubernetes API conventions recommend enums over booleans,
-which leaves room for more orderings later.
+which leaves room for more priority modes later.
 
 ### Per Cohort or per ClusterQueue setting
 
