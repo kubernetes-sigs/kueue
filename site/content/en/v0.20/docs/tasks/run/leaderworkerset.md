@@ -84,6 +84,34 @@ The unit of scaling is a LWS group. By changing the number of `replicas` in the 
 or delete entire groups of Pods. As a result of scale up the newly created group of Pods is
 suspended by a scheduling gate, until the corresponding Workload is admitted.
 
+### d. Updating the Pod templates
+
+While Kueue manages a LeaderWorkerSet, it rejects changes to the fields of the Pod templates
+that affect admission, such as the resource requests, the `nodeSelector` or the `affinity`.
+
+When you enable the alpha `ValidateEffectiveRequestsOnPodTemplateUpdate`
+[feature gate](/v0.20/docs/getting-started/installation/#feature-gates-for-alpha-and-beta-features), Kueue also
+rejects changes that keep the requests in the templates but change the effective resource requests
+of the Pods, which the quota of the Workloads is based on:
+
+- Adding, changing or removing a limit of a container that has no request for that resource.
+- Changing a Pod-level limit in `resources.limits` of a resource that has no Pod-level request.
+- Turning an init container into a sidecar container with `restartPolicy: Always`.
+
+Kueue computes the effective requests as for the quota of the Workloads: limits are used as missing
+requests, for the containers and for the Pod-level resources, then the defaults of the LimitRanges
+in the namespace fill in the requests that are still missing. With Pod-level resources, the
+effective request of a resource is the larger of the Pod-level request and the requests of the
+containers (init containers count at their peak, sidecar containers together with the regular
+containers).
+A change that leaves the effective requests the same is accepted, for example raising a container
+limit that has no request while the container requests stay at or below the Pod-level limit.
+To change a Pod-level limit later, set the Pod-level request of that resource when you create the
+LeaderWorkerSet: adding a Pod-level request is rejected while Kueue manages the LeaderWorkerSet.
+
+The feature gate is disabled by default. While it is disabled, Kueue accepts these changes, so the
+quota of the Workloads can differ from what the new Pods request.
+
 ## Example
 Here is a sample LeaderWorkerSet:
 
