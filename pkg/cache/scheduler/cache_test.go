@@ -4053,45 +4053,25 @@ func TestCohortCyclesWithClusterQueue(t *testing.T) {
 	}
 }
 
-func TestCohortCyclesMetrics(t *testing.T) {
-	testCases := map[string]struct {
-		initialCohorts []*kueue.Cohort
-		cyclicCohorts  []*kueue.Cohort
-	}{
-		"ResyncGaugeMetrics does not infinitely recurse with cyclic cohorts": {
-			// AddOrUpdateCohort returns an error when a cycle is formed, but the cycle edge
-			// is already stored in the hierarchy manager before the error is returned.
-			// ResyncGaugeMetrics must not call getRootUnsafe() on cohorts that are part of
-			// a cycle, as that would cause infinite recursion and a stack overflow panic.
-			initialCohorts: []*kueue.Cohort{
-				utiltestingapi.MakeCohort("cohort-a").Parent("cohort-b").Obj(),
-			},
-			cyclicCohorts: []*kueue.Cohort{
-				utiltestingapi.MakeCohort("cohort-b").Parent("cohort-a").Obj(),
-			},
-		},
+func TestCohortCyclesResyncGaugeMetrics(t *testing.T) {
+	// AddOrUpdateCohort returns an error when a cycle is formed, but the cycle edge
+	// is already stored in the hierarchy manager before the error is returned.
+	// ResyncGaugeMetrics must not call getRootUnsafe() on cohorts that are part of
+	// a cycle, as that would cause infinite recursion and a stack overflow panic.
+	_, log := utiltesting.ContextWithLog(t)
+	cache := New(utiltesting.NewFakeClient())
+
+	cohortA := utiltestingapi.MakeCohort("cohort-a").Parent("cohort-b").Obj()
+	if err := cache.AddOrUpdateCohort(cohortA); err != nil {
+		t.Fatalf("Adding Cohort %q: %v", cohortA.Name, err)
+	}
+	cohortB := utiltestingapi.MakeCohort("cohort-b").Parent("cohort-a").Obj()
+	if err := cache.AddOrUpdateCohort(cohortB); !errors.Is(err, ErrCohortHasCycle) {
+		t.Fatalf("Creating Cohort cycle: got error %v, want %v", err, ErrCohortHasCycle)
 	}
 
-	for name, tc := range testCases {
-		t.Run(name, func(t *testing.T) {
-			_, log := utiltesting.ContextWithLog(t)
-			cache := New(utiltesting.NewFakeClient())
-
-			for _, cohort := range tc.initialCohorts {
-				if err := cache.AddOrUpdateCohort(cohort); err != nil {
-					t.Fatalf("setup failed to add initial cohort %q: %v", cohort.Name, err)
-				}
-			}
-			for _, cohort := range tc.cyclicCohorts {
-				if err := cache.AddOrUpdateCohort(cohort); !errors.Is(err, ErrCohortHasCycle) {
-					t.Fatalf("setup expected ErrCohortHasCycle for cohort %q, got: %v", cohort.Name, err)
-				}
-			}
-
-			// Must not panic with a goroutine stack overflow.
-			cache.ResyncGaugeMetrics(log)
-		})
-	}
+	// Must not panic with a goroutine stack overflow.
+	cache.ResyncGaugeMetrics(log)
 }
 
 func TestCohortCycleRequiredGuards(t *testing.T) {
