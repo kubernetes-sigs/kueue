@@ -33,7 +33,6 @@ import (
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/labels"
-	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/component-base/featuregate"
 	testingclock "k8s.io/utils/clock/testing"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -1681,28 +1680,9 @@ func TestReconciler(t *testing.T) {
 	now := time.Now().Truncate(time.Second)
 
 	testNamespace := utiltesting.MakeNamespaceWrapper("ns").Label(corev1.LabelMetadataName, "ns").Obj()
-	const testSparkAppUID types.UID = "test-sparkapp-uid"
+	const testSparkAppUID = "test-sparkapp-uid"
 	testSparkApp := sparkapplicationtesting.MakeSparkApplication("test-sparkapp", testNamespace.Name)
 
-	// Helpers for the PodsReady cases: build a SparkApplication whose status
-	// simulates "driver Running and N executors in the given state". The
-	// framework calls PodsReady() during Reconcile and we assert the resulting
-	// Workload condition.
-	withUID := func(s *sparkappv1beta2.SparkApplication) *sparkappv1beta2.SparkApplication {
-		s.UID = testSparkAppUID
-		return s
-	}
-	withExecutorsRunning := func(s *sparkappv1beta2.SparkApplication, n int32) *sparkappv1beta2.SparkApplication {
-		s.Spec.Executor.Instances = new(n)
-		s.Status.AppState.State = sparkappv1beta2.ApplicationStateRunning
-		states := make(map[string]sparkappv1beta2.ExecutorState, n)
-		for i := int32(1); i <= n; i++ {
-			states[fmt.Sprintf("%s-exec-%d", s.Name, i)] = sparkappv1beta2.ExecutorStateRunning
-		}
-		s.Status.ExecutorState = states
-		s.Status.SubmissionID = "sub-1"
-		return s
-	}
 	// readyExecutorPods are the n executor pods of s, running and ready, from which
 	// PodsReady counts the ready executors.
 	readyExecutorPods := func(s *sparkappv1beta2.SparkApplication, n int32) []corev1.Pod {
@@ -1724,15 +1704,6 @@ func TestReconciler(t *testing.T) {
 		}
 		return pods
 	}
-	withDriverRunningOnly := func(s *sparkappv1beta2.SparkApplication, expected int32) *sparkappv1beta2.SparkApplication {
-		s.Spec.Executor.Instances = new(expected)
-		s.Status.AppState.State = sparkappv1beta2.ApplicationStateRunning
-		// No ExecutorState entries — simulates the Spark Operator state where
-		// AppState flips to Running as soon as the driver starts even though
-		// executors haven't reported ready yet (the bug this fix addresses).
-		return s
-	}
-
 	// Build a workload whose PodSets are derived from the same SparkApplication
 	// the framework will Reconcile, so EquivalentToWorkload returns true and
 	// the workload is treated as "matching" rather than recreated.
@@ -1761,16 +1732,22 @@ func TestReconciler(t *testing.T) {
 	baseWaitForPodsReadyConf := &configapi.WaitForPodsReady{}
 
 	// SparkApp variants used by the PodsReady cases.
-	sparkAppDriverRunningOnly := withDriverRunningOnly(withUID(testSparkApp.DeepCopy()), 2)
-	sparkAppAllExecutorsReady := withExecutorsRunning(withUID(testSparkApp.DeepCopy()), 2)
+	// The Spark Operator flips AppState to Running as soon as the driver
+	// starts, before any executor Pod is ready.
+	sparkAppDriverRunningOnly := testSparkApp.Clone().UID(testSparkAppUID).
+		ExecutorInstances(2).AppState(sparkappv1beta2.ApplicationStateRunning).Obj()
+	sparkAppAllExecutorsReady := testSparkApp.Clone().UID(testSparkAppUID).
+		ExecutorInstances(2).AppState(sparkappv1beta2.ApplicationStateRunning).
+		SubmissionID("sub-1").Obj()
 	// Dynamic allocation variant: Instances=10, MinExecutors=5, 5 executors Running.
 	// PodsReady should use MinExecutors (5) as the expected count, not Instances (10).
-	sparkAppDynamicAllocation := withExecutorsRunning(withUID(testSparkApp.DeepCopy()), 5)
-	sparkAppDynamicAllocation.Spec.Executor.Instances = new(int32(10))
-	sparkAppDynamicAllocation.Spec.DynamicAllocation = &sparkappv1beta2.DynamicAllocation{
-		Enabled:      true,
-		MinExecutors: new(int32(5)),
-	}
+	sparkAppDynamicAllocation := testSparkApp.Clone().UID(testSparkAppUID).
+		ExecutorInstances(10).AppState(sparkappv1beta2.ApplicationStateRunning).
+		SubmissionID("sub-1").
+		DynamicAllocation(&sparkappv1beta2.DynamicAllocation{
+			Enabled:      true,
+			MinExecutors: new(int32(5)),
+		}).Obj()
 
 	roleInit := utiltesting.MakeContainer().Name("configure").Image("init").Obj()
 	init3 := utiltesting.MakeContainer().Name("prepare").Image("init").WithResourceReq(corev1.ResourceCPU, "3").Obj()
@@ -1779,14 +1756,14 @@ func TestReconciler(t *testing.T) {
 		return &utiltestingapi.MakePodSet(name, 1).InitContainers(*c).Obj().Template
 	}
 	runningApp := func() *sparkapplicationtesting.SparkApplicationWrapper {
-		return testSparkApp.Clone().Queue("q").SparkVersion("3.5.0").
+		return testSparkApp.Clone().UID(testSparkAppUID).Queue("q").SparkVersion("3.5.0").
 			Suspend(false).AppState(sparkappv1beta2.ApplicationStateRunning)
 	}
-	legacy := makeAdmittedWorkload(withUID(runningApp().ExecutorInitContainers(*roleInit).Obj())).Obj()
-	legacyOverlap := makeAdmittedWorkload(withUID(runningApp().
-		DriverInitContainers(*init3).ExecutorInitContainers(*roleInit).Obj())).Obj()
-	pendingOverlap := makeAdmittedWorkload(withUID(runningApp().
-		DriverInitContainers(*init3).ExecutorInitContainers(*roleInit).Obj())).Obj()
+	legacy := makeAdmittedWorkload(runningApp().ExecutorInitContainers(*roleInit).Obj()).Obj()
+	legacyOverlap := makeAdmittedWorkload(runningApp().
+		DriverInitContainers(*init3).ExecutorInitContainers(*roleInit).Obj()).Obj()
+	pendingOverlap := makeAdmittedWorkload(runningApp().
+		DriverInitContainers(*init3).ExecutorInitContainers(*roleInit).Obj()).Obj()
 	pendingOverlap.Status = kueue.WorkloadStatus{}
 	wantRebuilt := pendingOverlap.DeepCopy()
 	wantRebuilt.Spec.PodSets[driverPodSetIndex].Template.Spec.InitContainers = []corev1.Container{*init4}
@@ -1803,23 +1780,23 @@ func TestReconciler(t *testing.T) {
 		comparePodSets    bool
 	}{
 		"suspended app updates legacy workload": {
-			sparkApp: withUID(runningApp().Suspend(true).AppState(sparkappv1beta2.ApplicationStateSuspended).
+			sparkApp: runningApp().Suspend(true).AppState(sparkappv1beta2.ApplicationStateSuspended).
 				DriverTemplate(template(driverPodSetName, init4)).DriverInitContainers(*init3).
-				ExecutorInitContainers(*roleInit).Obj()),
+				ExecutorInitContainers(*roleInit).Obj(),
 			workloads:      []kueue.Workload{*pendingOverlap},
 			wantWorkloads:  []kueue.Workload{*wantRebuilt},
 			comparePodSets: true,
 		},
 		"running app retains legacy workload with overlapping template and role init containers": {
-			sparkApp: withUID(runningApp().DriverTemplate(template(driverPodSetName, init4)).
-				DriverInitContainers(*init3).ExecutorInitContainers(*roleInit).Obj()),
+			sparkApp: runningApp().DriverTemplate(template(driverPodSetName, init4)).
+				DriverInitContainers(*init3).ExecutorInitContainers(*roleInit).Obj(),
 			workloads:     []kueue.Workload{*legacyOverlap.DeepCopy()},
 			wantWorkloads: []kueue.Workload{*legacyOverlap.DeepCopy()},
 			wantRunning:   true,
 		},
 		"running app retains workload admitted before template init containers were included": {
-			sparkApp: withUID(runningApp().DriverTemplate(template(driverPodSetName, init3)).
-				ExecutorTemplate(template(executorPodSetName, init3)).ExecutorInitContainers(*roleInit).Obj()),
+			sparkApp: runningApp().DriverTemplate(template(driverPodSetName, init3)).
+				ExecutorTemplate(template(executorPodSetName, init3)).ExecutorInitContainers(*roleInit).Obj(),
 			wantRunning:   true,
 			workloads:     []kueue.Workload{*legacy.DeepCopy()},
 			wantWorkloads: []kueue.Workload{*legacy.DeepCopy()},
