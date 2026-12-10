@@ -820,7 +820,8 @@ func (r *JobReconciler) reconcileSuspendedJob(ctx context.Context, job GenericJo
 	if workload.IsAdmitted(wl) {
 		log.V(4).Info("Job admitted, unsuspending")
 		if err := r.startJob(ctx, job, job.Object(), wl); err != nil {
-			if podset.IsPermanent(err) || apierrors.IsInvalid(err) {
+			_, isComposable := job.(ComposableJob)
+			if podset.IsPermanent(err) || (!isComposable && apierrors.IsInvalid(err)) {
 				log.Error(err, "Job cannot start because of a permanent error")
 				// Mark the workload as finished with failure since the is no point to retry.
 				if errUpdateStatus := workload.Finish(ctx, r.client, wl, FailedToStartFinishedReason, err.Error(), r.clock); errUpdateStatus != nil {
