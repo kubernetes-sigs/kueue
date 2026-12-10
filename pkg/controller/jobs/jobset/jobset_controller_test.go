@@ -342,6 +342,60 @@ func TestPodSets(t *testing.T) {
 			},
 			featureGates: map[featuregate.Feature]bool{features.TopologyAwareScheduling: false},
 		},
+		"JobSet that cannot restart is annotated to keep a failed node with succeeded Pods": {
+			jobSet: (*JobSet)(jobSetTemplate.Clone().
+				ReplicatedJobs(
+					testingjobset.ReplicatedJobRequirements{Name: "job1", Replicas: 2, Parallelism: 1, Completions: 1},
+				).
+				Obj()),
+			wantPodSets: func(jobSet *JobSet) []kueue.PodSet {
+				return []kueue.PodSet{
+					*utiltestingapi.MakePodSet(kueue.NewPodSetReference(jobSet.Spec.ReplicatedJobs[0].Name), 2).
+						PodSpec(*jobSet.Spec.ReplicatedJobs[0].Template.Spec.Template.Spec.DeepCopy()).
+						Annotations(map[string]string{
+							kueue.PodSetFailedNodeWithSucceededPodsAnnotation: kueue.PodSetFailedNodeWithSucceededPodsKeep,
+						}).
+						PodIndexLabel(new(batchv1.JobCompletionIndexAnnotation)).
+						SubGroupIndexLabel(new(jobset.JobIndexKey)).
+						SubGroupCount(new(int32(2))).
+						Obj(),
+				}
+			},
+			featureGates: map[featuregate.Feature]bool{features.TASKeepNodeWithSucceededPods: true},
+		},
+		"JobSet that can restart overwrites Keep from the Pod template": {
+			jobSet: func() *JobSet {
+				js := jobSetTemplate.Clone().
+					ReplicatedJobs(
+						testingjobset.ReplicatedJobRequirements{
+							Name:        "job1",
+							Replicas:    2,
+							Parallelism: 1,
+							Completions: 1,
+							PodAnnotations: map[string]string{
+								kueue.PodSetFailedNodeWithSucceededPodsAnnotation: kueue.PodSetFailedNodeWithSucceededPodsKeep,
+							},
+						},
+					).
+					Obj()
+				js.Spec.FailurePolicy = &jobset.FailurePolicy{MaxRestarts: 1}
+				return (*JobSet)(js)
+			}(),
+			wantPodSets: func(jobSet *JobSet) []kueue.PodSet {
+				return []kueue.PodSet{
+					*utiltestingapi.MakePodSet(kueue.NewPodSetReference(jobSet.Spec.ReplicatedJobs[0].Name), 2).
+						PodSpec(*jobSet.Spec.ReplicatedJobs[0].Template.Spec.Template.Spec.DeepCopy()).
+						Annotations(map[string]string{
+							kueue.PodSetFailedNodeWithSucceededPodsAnnotation: kueue.PodSetFailedNodeWithSucceededPodsReplace,
+						}).
+						PodIndexLabel(new(batchv1.JobCompletionIndexAnnotation)).
+						SubGroupIndexLabel(new(jobset.JobIndexKey)).
+						SubGroupCount(new(int32(2))).
+						Obj(),
+				}
+			},
+			featureGates: map[featuregate.Feature]bool{features.TASKeepNodeWithSucceededPods: true},
+		},
 	}
 	for name, tc := range testCases {
 		t.Run(name, func(t *testing.T) {
@@ -353,6 +407,60 @@ func TestPodSets(t *testing.T) {
 			}
 			if diff := cmp.Diff(tc.wantPodSets(tc.jobSet), gotPodSets); diff != "" {
 				t.Errorf("pod sets mismatch (-want +got):\n%s", diff)
+			}
+		})
+	}
+}
+
+func TestNeverRestarts(t *testing.T) {
+	testCases := map[string]struct {
+		failurePolicy *jobset.FailurePolicy
+		want          bool
+	}{
+		"no failurePolicy": {
+			want: true,
+		},
+		"maxRestarts 0": {
+			failurePolicy: &jobset.FailurePolicy{},
+			want:          true,
+		},
+		"maxRestarts 0 with restart actions that count toward maxRestarts": {
+			failurePolicy: &jobset.FailurePolicy{
+				Rules: []jobset.FailurePolicyRule{
+					{Name: "restart-jobset", Action: jobset.RestartJobSet},
+					{Name: "restart-job", Action: jobset.RestartJob},
+				},
+			},
+			want: true,
+		},
+		"maxRestarts above 0": {
+			failurePolicy: &jobset.FailurePolicy{MaxRestarts: 1},
+			want:          false,
+		},
+		"maxRestarts 0 with RestartJobSetAndIgnoreMaxRestarts": {
+			failurePolicy: &jobset.FailurePolicy{
+				Rules: []jobset.FailurePolicyRule{
+					{Name: "fail", Action: jobset.FailJobSet},
+					{Name: "restart", Action: jobset.RestartJobSetAndIgnoreMaxRestarts},
+				},
+			},
+			want: false,
+		},
+		"maxRestarts 0 with RestartJobAndIgnoreMaxRestarts": {
+			failurePolicy: &jobset.FailurePolicy{
+				Rules: []jobset.FailurePolicyRule{
+					{Name: "restart", Action: jobset.RestartJobAndIgnoreMaxRestarts},
+				},
+			},
+			want: false,
+		},
+	}
+	for name, tc := range testCases {
+		t.Run(name, func(t *testing.T) {
+			js := testingjobset.MakeJobSet("jobset", "ns").Obj()
+			js.Spec.FailurePolicy = tc.failurePolicy
+			if got := (*JobSet)(js).neverRestarts(); got != tc.want {
+				t.Errorf("neverRestarts() = %v, want %v", got, tc.want)
 			}
 		})
 	}
