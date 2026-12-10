@@ -46,7 +46,6 @@ import (
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/sets"
-	"k8s.io/client-go/tools/events"
 	"k8s.io/component-base/featuregate"
 	"k8s.io/utils/clock"
 	testingclock "k8s.io/utils/clock/testing"
@@ -1365,27 +1364,6 @@ func TestReconcileGenericJob(t *testing.T) {
 	}
 }
 
-type composableStartErrorJob struct {
-	GenericJob
-	ComposableJob
-	workload *kueue.Workload
-	startErr error
-}
-
-var _ ComposableJob = (*composableStartErrorJob)(nil)
-
-func (j *composableStartErrorJob) Load(context.Context, client.Client, *types.NamespacedName) (*LoadResult, error) {
-	return NewLoadResult(false, true), nil
-}
-
-func (j *composableStartErrorJob) FindMatchingWorkloads(context.Context, client.Client, events.EventRecorder) (*kueue.Workload, []*kueue.Workload, error) {
-	return j.workload, nil, nil
-}
-
-func (j *composableStartErrorJob) Run(context.Context, client.Client, *kueue.Workload, []podset.PodSetInfo, events.EventRecorder, string) error {
-	return j.startErr
-}
-
 func TestReconcileGenericJobStartErrors(t *testing.T) {
 	const (
 		testJobName = "test-job"
@@ -1444,7 +1422,14 @@ func TestReconcileGenericJobStartErrors(t *testing.T) {
 				AdmittedAt(true, now).
 				Obj()
 			if tc.composable {
-				genericJob = &composableStartErrorJob{GenericJob: genericJob, workload: wl, startErr: tc.startErr}
+				mockComposableJob := mocks.NewMockComposableJob(gomock.NewController(t))
+				mockComposableJob.EXPECT().Load(gomock.Any(), gomock.Any(), gomock.Any()).Return(NewLoadResult(false, true), nil).Times(1)
+				mockComposableJob.EXPECT().FindMatchingWorkloads(gomock.Any(), gomock.Any(), gomock.Any()).Return(wl, nil, nil).Times(1)
+				mockComposableJob.EXPECT().Run(gomock.Any(), gomock.Any(), wl, gomock.Any(), gomock.Any(), gomock.Any()).Return(tc.startErr).Times(1)
+				genericJob = &struct {
+					GenericJob
+					*mocks.MockComposableJob
+				}{GenericJob: genericJob, MockComposableJob: mockComposableJob}
 			}
 
 			cl := utiltesting.NewClientBuilder().
