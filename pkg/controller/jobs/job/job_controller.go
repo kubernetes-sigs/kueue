@@ -381,6 +381,8 @@ func (j *Job) PodSets(ctx context.Context, _ client.Client) ([]kueue.PodSet, err
 			return nil, err
 		}
 		podSet.TopologyRequest = topologyRequest
+		// The Job controller never runs a succeeded Pod again.
+		jobframeworktas.SetFailedNodeWithSucceededPods(&podSet.Template.ObjectMeta, true)
 	}
 	return []kueue.PodSet{
 		podSet,

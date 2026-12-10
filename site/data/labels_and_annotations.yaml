@@ -329,6 +329,26 @@
     of the PodSet of the admitted Workload corresponding to the PodTemplate.
     The label is set when starting the Job, and removed on stopping the Job.
 
+- key: kueue.x-k8s.io/podset-failed-node-with-succeeded-pods
+  type: Annotation
+  example: '`kueue.x-k8s.io/podset-failed-node-with-succeeded-pods: "Keep"`'
+  used_on: |
+    [Workload](/docs/concepts/workload/) PodSet templates.
+  description: |
+    The annotation tells Kueue what to do with a failed node when all Pods of the
+    PodSet that are assigned to that node have succeeded.
+    With `Replace`, the default, Kueue replaces the node, because the job may run
+    a succeeded Pod again. With `Keep`, Kueue keeps the node, because the job never
+    runs a succeeded Pod again; Kueue also requires the Workload to report these
+    Pods in `reclaimablePods`.
+
+    Kueue sets the annotation for batch/v1 Jobs, JobSets, and TrainJobs. It sets `Keep`
+    for a batch/v1 Job, and for a JobSet that cannot restart. See
+    [Replace Node on Pod termination](/docs/concepts/topology_aware_scheduling/#replace-node-on-pod-termination).
+
+    Used with [Topology Aware Scheduling](/docs/concepts/topology_aware_scheduling/).
+    This annotation is alpha-level for the `TASKeepNodeWithSucceededPods` feature gate.
+
 - key: kueue.x-k8s.io/podset-group-name
   type: Annotation
   example: '`kueue.x-k8s.io/podset-group-name: "workers"`'

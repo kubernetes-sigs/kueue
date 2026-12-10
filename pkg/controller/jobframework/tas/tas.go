@@ -145,6 +145,25 @@ func DefaultPodIndexOffsetForPodSetGroup(meta *metav1.ObjectMeta) {
 	}
 }
 
+// SetFailedNodeWithSucceededPods sets PodSetFailedNodeWithSucceededPodsAnnotation
+// on a Workload's PodSet template to Keep when the job never runs a succeeded
+// Pod of the PodSet again, and to Replace otherwise. It overwrites a value copied
+// from the job's Pod template, because only the integration knows whether
+// succeeded Pods are run again.
+func SetFailedNodeWithSucceededPods(meta *metav1.ObjectMeta, keep bool) {
+	if !features.Enabled(features.TASKeepNodeWithSucceededPods) {
+		return
+	}
+	value := kueue.PodSetFailedNodeWithSucceededPodsReplace
+	if keep {
+		value = kueue.PodSetFailedNodeWithSucceededPodsKeep
+	}
+	if meta.Annotations == nil {
+		meta.Annotations = make(map[string]string, 1)
+	}
+	meta.Annotations[kueue.PodSetFailedNodeWithSucceededPodsAnnotation] = value
+}
+
 // NeedsDefaultPodIndexOffset reports whether DefaultPodIndexOffsetForPodSetGroup
 // sets the Pod index offset annotation on a Pod template with this metadata.
 func NeedsDefaultPodIndexOffset(meta *metav1.ObjectMeta) bool {

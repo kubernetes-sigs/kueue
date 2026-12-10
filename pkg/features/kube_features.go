@@ -225,7 +225,8 @@ const (
 	// issue: https://github.com/kubernetes-sigs/kueue/issues/17379
 	//
 	// In TAS, keep a failed node healthy for a Workload when every Pod index that the
-	// Workload's TopologyAssignment places on the node has succeeded, and the Workload's
+	// Workload's TopologyAssignment places on the node has succeeded, the PodSet is annotated
+	// with kueue.x-k8s.io/podset-failed-node-with-succeeded-pods: Keep, and the Workload's
 	// reclaimablePods cover those indexes, so none of them is run again.
 	TASKeepNodeWithSucceededPods featuregate.Feature = "TASKeepNodeWithSucceededPods"
 

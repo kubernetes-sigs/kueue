@@ -528,9 +528,10 @@ type podIndex struct {
 // TopologyAssignment places on the node has completed, so no pod of the
 // workload needs to run on the node again.
 //
-// The workload's reclaimablePods must also cover the completed indexes on the
-// node, because only the job integration knows whether a succeeded Pod is
-// replaced; integrations that do not report reclaimablePods keep the node unhealthy.
+// Only the job integration knows whether a succeeded Pod is run again, so the
+// PodSet must also be annotated with PodSetFailedNodeWithSucceededPodsAnnotation
+// set to Keep, and the workload's reclaimablePods must cover the completed
+// indexes on the node. Other workloads keep the node unhealthy.
 //
 // Completion is tracked per pod index rather than per Pod object: an index can
 // have several Pods (for example, a failed Pod and its successful retry, or two
@@ -572,15 +573,29 @@ func allAssignedPodsSucceeded(wl *kueue.Workload, hostname string, pods []*corev
 		if completedCount[psa.Name] < utiltas.PodCountOnNodeInPodSetAssignment(psa, hostname) {
 			return false
 		}
-		// A succeeded Pod is not run again only when the job reports it as
-		// reclaimable. For example, a Job with more completions than parallelism
-		// runs its next index in the slot that the succeeded Pod freed, and a
-		// serving workload replaces its succeeded Pods.
+		if completedCount[psa.Name] == 0 {
+			continue
+		}
+		// For example, a JobSet that can restart recreates its Jobs together with
+		// their succeeded Pods, and a serving workload replaces its succeeded Pods.
+		if !keepsNodeWithSucceededPods(wl, psa.Name) {
+			return false
+		}
+		// Keep alone is not enough: a Job with more completions than parallelism
+		// runs its next index in the slot that the succeeded Pod freed, and only
+		// reclaimablePods tells that no index is left to run.
 		if completedCount[psa.Name] > reclaimable[psa.Name] {
 			return false
 		}
 	}
 	return true
+}
+
+// keepsNodeWithSucceededPods reports whether the PodSet is annotated to keep a
+// failed node on which all its Pods have succeeded.
+func keepsNodeWithSucceededPods(wl *kueue.Workload, psName kueue.PodSetReference) bool {
+	ps := utilpodset.FindPodSetByName(wl.Spec.PodSets, psName)
+	return ps != nil && ps.Template.Annotations[kueue.PodSetFailedNodeWithSucceededPodsAnnotation] == kueue.PodSetFailedNodeWithSucceededPodsKeep
 }
 
 // podIndexKey returns the pod index of the pod within its PodSet.

@@ -29,6 +29,7 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/labels"
+	"k8s.io/component-base/featuregate"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
@@ -39,6 +40,7 @@ import (
 	"sigs.k8s.io/kueue/pkg/constants"
 	"sigs.k8s.io/kueue/pkg/controller/jobframework"
 	"sigs.k8s.io/kueue/pkg/controller/jobs/trainjob/runtimepatch"
+	"sigs.k8s.io/kueue/pkg/features"
 	"sigs.k8s.io/kueue/pkg/podset"
 	utiltesting "sigs.k8s.io/kueue/pkg/util/testing"
 	utiltestingapi "sigs.k8s.io/kueue/pkg/util/testing/v1beta2"
@@ -916,6 +918,7 @@ func TestReconciler(t *testing.T) {
 		AdmittedAt(true, now)
 
 	cases := map[string]struct {
+		featureGates      map[featuregate.Feature]bool
 		reconcilerOptions []jobframework.Option
 		trainJob          *kftrainerapi.TrainJob
 		childJobSet       *jobsetapi.JobSet
@@ -941,6 +944,39 @@ func TestReconciler(t *testing.T) {
 							Obj(),
 						*utiltestingapi.MakePodSet("foo", 1).
 							Containers(testingjobset.TestPodSpec.Containers...).
+							PodIndexLabel(new("batch.kubernetes.io/job-completion-index")).
+							SubGroupIndexLabel(new(jobsetapi.JobIndexKey)).
+							SubGroupCount(new(int32(1))).
+							Obj(),
+					).
+					Obj(),
+			},
+		},
+		"workload podsets are annotated to keep a failed node with succeeded Pods": {
+			featureGates: map[featuregate.Feature]bool{features.TASKeepNodeWithSucceededPods: true},
+			reconcilerOptions: []jobframework.Option{
+				jobframework.WithManageJobsWithoutQueueName(true),
+				jobframework.WithManagedJobsNamespaceSelector(labels.Everything()),
+			},
+			trainJob:     testTrainJob.DeepCopy(),
+			wantTrainJob: testTrainJob.DeepCopy(),
+			wantWorkloads: []kueue.Workload{
+				*utiltestingapi.MakeWorkload(testTrainJob.Name, testTrainJob.Namespace).
+					PodSets(
+						*utiltestingapi.MakePodSet("node", 1).
+							Containers(trainerContainer).
+							Annotations(map[string]string{
+								kueue.PodSetFailedNodeWithSucceededPodsAnnotation: kueue.PodSetFailedNodeWithSucceededPodsKeep,
+							}).
+							PodIndexLabel(new("batch.kubernetes.io/job-completion-index")).
+							SubGroupIndexLabel(new(jobsetapi.JobIndexKey)).
+							SubGroupCount(new(int32(1))).
+							Obj(),
+						*utiltestingapi.MakePodSet("foo", 1).
+							Containers(testingjobset.TestPodSpec.Containers...).
+							Annotations(map[string]string{
+								kueue.PodSetFailedNodeWithSucceededPodsAnnotation: kueue.PodSetFailedNodeWithSucceededPodsKeep,
+							}).
 							PodIndexLabel(new("batch.kubernetes.io/job-completion-index")).
 							SubGroupIndexLabel(new(jobsetapi.JobIndexKey)).
 							SubGroupCount(new(int32(1))).
@@ -1015,6 +1051,7 @@ func TestReconciler(t *testing.T) {
 
 	for name, tc := range cases {
 		t.Run(name, func(t *testing.T) {
+			features.SetFeatureGatesDuringTest(t, tc.featureGates)
 			ctx, _ := utiltesting.ContextWithLog(t)
 			clientBuilder := utiltesting.NewClientBuilder(kftrainerapi.AddToScheme, jobsetapi.AddToScheme)
 			kClient := clientBuilder.WithObjects(tc.trainJob, testCtr, mpiCtr, testNamespace).Build()

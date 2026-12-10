@@ -5582,11 +5582,14 @@ var _ = ginkgo.Describe("Topology Aware Scheduling", func() {
 					var wl1 *kueue.Workload
 					nodeName := nodes[0].Name
 
-					ginkgo.By("creating a workload with a single pod assigned to nodeName", func() {
+					ginkgo.By("creating a workload with a single pod assigned to nodeName, annotated to keep the node", func() {
 						wl1 = utiltestingapi.MakeWorkload("wl1", ns.Name).
 							PodSets(*utiltestingapi.MakePodSet("worker", 1).
 								RequiredTopologyRequest(utiltesting.DefaultBlockTopologyLevel).
 								NodeSelector(map[string]string{corev1.LabelHostname: nodeName}).
+								Annotations(map[string]string{
+									kueue.PodSetFailedNodeWithSucceededPodsAnnotation: kueue.PodSetFailedNodeWithSucceededPodsKeep,
+								}).
 								Obj()).
 							Queue(kueue.LocalQueueName(localQueue.Name)).Request(corev1.ResourceCPU, "1").Obj()
 						behavioral.MustCreate(ctx, k8sClient, wl1)
