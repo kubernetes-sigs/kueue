@@ -251,8 +251,8 @@ func PodUsesResources(
 	if pod.Resources != nil && resourceRequirementsUseAny(pod.Resources, resourceSet) {
 		return true
 	}
-	for name := range resourceUsage {
-		if resourceSet.Has(name) {
+	for name, quantity := range resourceUsage {
+		if resourceSet.Has(name) && !quantity.IsZero() {
 			return true
 		}
 	}

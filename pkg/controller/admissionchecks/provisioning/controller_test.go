@@ -947,6 +947,21 @@ func TestReqIsNeeded(t *testing.T) {
 			workload:         draOnlyWorkload,
 			managedResources: []corev1.ResourceName{"google.com/tpu"},
 		},
+		"podset with zero admitted usage of the managed resource does not need request": {
+			workload: utiltestingapi.MakeWorkload("wl", TestNamespace).
+				PodSets(*utiltestingapi.MakePodSet("leader", 1).Obj()).
+				ReserveQuotaAt(
+					utiltestingapi.MakeAdmission("q").
+						PodSets(utiltestingapi.MakePodSetAssignment("leader").
+							Assignment("example.com/gpu", "tas-flavor", "0").
+							Count(1).
+							Obj()).
+						Obj(),
+					time.Now(),
+				).
+				Obj(),
+			managedResources: []corev1.ResourceName{"example.com/gpu"},
+		},
 	}
 
 	for name, tc := range cases {

@@ -117,6 +117,11 @@ func TestPodUsesResources(t *testing.T) {
 			assignment:       utiltestingapi.MakePodSetAssignment("main").ResourceUsage("example.com/gpu", "1").Obj(),
 			managedResources: []corev1.ResourceName{corev1.ResourceCPU},
 		},
+		"zero quantity in resource usage without the resource in the spec": {
+			podSet:           utiltestingapi.MakePodSet("leader", 1).Obj(),
+			assignment:       utiltestingapi.MakePodSetAssignment("leader").ResourceUsage("example.com/gpu", "0").Obj(),
+			managedResources: []corev1.ResourceName{"example.com/gpu"},
+		},
 		"resource usage with empty resource set": {
 			podSet:     utiltestingapi.MakePodSet("main", 1).Obj(),
 			assignment: utiltestingapi.MakePodSetAssignment("main").ResourceUsage("example.com/gpu", "1").Obj(),
