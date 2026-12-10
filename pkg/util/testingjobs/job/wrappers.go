@@ -341,6 +341,12 @@ func (j *JobWrapper) Ready(c int32) *JobWrapper {
 	return j
 }
 
+// Terminating sets the .status.terminating
+func (j *JobWrapper) Terminating(c int32) *JobWrapper {
+	j.Status.Terminating = &c
+	return j
+}
+
 // Condition adds a condition
 func (j *JobWrapper) Condition(c batchv1.JobCondition) *JobWrapper {
 	j.Status.Conditions = append(j.Status.Conditions, c)
