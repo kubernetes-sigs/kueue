@@ -1569,6 +1569,93 @@ func TestGetWorkloadStatus(t *testing.T) {
 	}
 }
 
+func TestNodeHostnameChangeReconcilesOldAndNewHostname(t *testing.T) {
+	const (
+		oldHostname = "shared-hostname"
+		newHostname = "new-hostname"
+	)
+	features.SetFeatureGatesDuringTest(t, map[featuregate.Feature]bool{
+		features.TASFailedNodeReplacement:       true,
+		features.TASReplaceNodeOnPodTermination: false,
+	})
+
+	notReadyNode := testingnode.MakeNode("not-ready-node").
+		Label(corev1.LabelHostname, oldHostname).
+		StatusConditions(corev1.NodeCondition{Type: corev1.NodeReady, Status: corev1.ConditionFalse}).
+		Obj()
+	readyNode := testingnode.MakeNode("ready-node").
+		Label(corev1.LabelHostname, oldHostname).
+		StatusConditions(corev1.NodeCondition{Type: corev1.NodeReady, Status: corev1.ConditionTrue}).
+		Obj()
+	workload := utiltestingapi.MakeWorkload("workload", "default").
+		Finalizers(kueue.ResourceInUseFinalizerName).
+		PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 1).Request(corev1.ResourceCPU, "1").Obj()).
+		ReserveQuotaAt(utiltestingapi.MakeAdmission("cq").
+			PodSets(utiltestingapi.MakePodSetAssignment(kueue.DefaultPodSetName).
+				Assignment(corev1.ResourceCPU, "flavor", "1").
+				TopologyAssignment(utiltestingapi.MakeTopologyAssignment([]string{corev1.LabelHostname}).
+					Domains(utiltestingapi.MakeTopologyDomainAssignment([]string{oldHostname}, 1).Obj()).
+					Obj()).
+				Obj()).
+			Obj(), time.Now()).
+		AdmittedAt(true, time.Now()).
+		Obj()
+
+	clientBuilder := utiltesting.NewClientBuilder().
+		WithObjects(notReadyNode, readyNode, workload).
+		WithStatusSubresource(workload)
+	ctx, _ := utiltesting.ContextWithLog(t)
+	if err := indexer.SetupIndexes(ctx, utiltesting.AsIndexer(clientBuilder)); err != nil {
+		t.Fatalf("Failed to setup indexes: %v", err)
+	}
+	if err := utiltesting.AsIndexer(clientBuilder).IndexField(ctx, &corev1.Pod{}, coreindexer.WorkloadSliceNameKey, coreindexer.IndexPodWorkloadSliceName); err != nil {
+		t.Fatalf("Could not setup WorkloadSliceNameKey index: %v", err)
+	}
+	cl := clientBuilder.Build()
+	r := newNodeReconciler(cl, &utiltesting.EventRecorder{}, schdcache.New(cl), nil)
+
+	oldRequest := reconcile.Request{NamespacedName: types.NamespacedName{Name: oldHostname}}
+	if _, err := r.Reconcile(ctx, oldRequest); err != nil {
+		t.Fatalf("Initial Reconcile() error = %v", err)
+	}
+	gotWorkload := &kueue.Workload{}
+	if err := cl.Get(ctx, types.NamespacedName{Name: workload.Name, Namespace: workload.Namespace}, gotWorkload); err != nil {
+		t.Fatalf("Failed to get workload after duplicate-hostname reconcile: %v", err)
+	}
+	if len(gotWorkload.Status.UnhealthyNodes) != 0 {
+		t.Fatalf("Duplicate hostname should be skipped before the hostname change, got unhealthy nodes %v", gotWorkload.Status.UnhealthyNodes)
+	}
+
+	updatedReadyNode := readyNode.DeepCopy()
+	updatedReadyNode.Labels[corev1.LabelHostname] = newHostname
+	updateEvent := event.TypedUpdateEvent[*corev1.Node]{ObjectOld: readyNode, ObjectNew: updatedReadyNode}
+	if !r.Update(updateEvent) {
+		t.Fatal("Node hostname change should pass the update predicate")
+	}
+	queue := &recordingQueue{}
+	nodeHostnameEventHandler().Update(ctx, updateEvent, queue)
+	if diff := cmp.Diff([]string{oldHostname, newHostname}, queue.added); diff != "" {
+		t.Fatalf("Unexpected hostname reconcile requests (-want/+got):
+%s", diff)
+	}
+	if err := cl.Update(ctx, updatedReadyNode); err != nil {
+		t.Fatalf("Failed to update Node hostname: %v", err)
+	}
+
+	for _, hostname := range queue.added {
+		if _, err := r.Reconcile(ctx, reconcile.Request{NamespacedName: types.NamespacedName{Name: hostname}}); err != nil {
+			t.Fatalf("Reconcile(%q) error = %v", hostname, err)
+		}
+	}
+	if err := cl.Get(ctx, types.NamespacedName{Name: workload.Name, Namespace: workload.Namespace}, gotWorkload); err != nil {
+		t.Fatalf("Failed to get workload after hostname-change reconcile: %v", err)
+	}
+	if diff := cmp.Diff([]kueue.UnhealthyNode{{Name: oldHostname}}, gotWorkload.Status.UnhealthyNodes); diff != "" {
+		t.Errorf("Unexpected unhealthy nodes after hostname change (-want/+got):
+%s", diff)
+	}
+}
+
 func TestNodeFailurePodHandlerQueuesHostname(t *testing.T) {
 	cases := map[string]struct {
 		pod  *corev1.Pod
@@ -1634,6 +1721,10 @@ func TestNodeFailurePodHandlerQueuesHostname(t *testing.T) {
 type recordingQueue struct {
 	workqueue.TypedRateLimitingInterface[reconcile.Request]
 	added []string
+}
+
+func (q *recordingQueue) Add(item reconcile.Request) {
+	q.added = append(q.added, item.Name)
 }
 
 func (q *recordingQueue) AddAfter(item reconcile.Request, _ time.Duration) {
