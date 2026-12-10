@@ -838,6 +838,21 @@ func (s *SecretWrapper) Data(key string, value []byte) *SecretWrapper {
 	return s
 }
 
+type ServiceAccountWrapper struct{ corev1.ServiceAccount }
+
+func MakeServiceAccount(name, ns string) *ServiceAccountWrapper {
+	return &ServiceAccountWrapper{
+		corev1.ServiceAccount{
+			Name:      name,
+			Namespace: ns,
+		},
+	}
+}
+
+func (sa *ServiceAccountWrapper) Obj() *corev1.ServiceAccount {
+	return &sa.ServiceAccount
+}
+
 type RoleWrapper struct{ rbacv1.Role }
 
 func MakeRole(name, ns string) *RoleWrapper {
@@ -895,6 +910,20 @@ func (rb *RoleBindingWrapper) Subject(kind, name, namespace string) *RoleBinding
 	return rb
 }
 
+type ClusterRoleWrapper struct{ rbacv1.ClusterRole }
+
+func MakeClusterRole(name string) *ClusterRoleWrapper {
+	return &ClusterRoleWrapper{
+		rbacv1.ClusterRole{
+			Name: name,
+		},
+	}
+}
+
+func (cr *ClusterRoleWrapper) Obj() *rbacv1.ClusterRole {
+	return &cr.ClusterRole
+}
+
 type ClusterRoleBindingWrapper struct{ rbacv1.ClusterRoleBinding }
 
 func MakeClusterRoleBinding(name string) *ClusterRoleBindingWrapper {
@@ -913,6 +942,15 @@ func (crb *ClusterRoleBindingWrapper) RoleRef(apiGroup, kind, name string) *Clus
 		Kind:     kind,
 		Name:     name,
 	}
+	return crb
+}
+
+func (crb *ClusterRoleBindingWrapper) Subject(kind, name, namespace string) *ClusterRoleBindingWrapper {
+	crb.Subjects = append(crb.Subjects, rbacv1.Subject{
+		Kind:      kind,
+		Name:      name,
+		Namespace: namespace,
+	})
 	return crb
 }
 
