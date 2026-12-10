@@ -20,6 +20,7 @@ import (
 	"context"
 	"errors"
 	"testing"
+	"time"
 
 	"github.com/google/go-cmp/cmp"
 	"github.com/google/go-cmp/cmp/cmpopts"
@@ -260,6 +261,108 @@ func TestMultiKueueAdapter(t *testing.T) {
 				if diff := cmp.Diff(tc.wantWorkerPyTorchJobs, gotWorkerPyTorchJobs.Items, objCheckOpts...); diff != "" {
 					t.Errorf("unexpected worker's pytorchjobs (-want/+got):\n%s", diff)
 				}
+			}
+		})
+	}
+}
+
+func TestMultiKueueAdapterResetLocalStatus(t *testing.T) {
+	now := time.Now().Truncate(time.Second)
+	basePyTorchJob := kfutiltesting.MakePyTorchJob("pytorchjob1", TestNamespace).ManagedBy(kueue.MultiKueueControllerName)
+
+	withReplicas := func(b *kfutiltesting.PyTorchJobWrapper, statuses map[kftraining.ReplicaType]*kftraining.ReplicaStatus) *kftraining.PyTorchJob {
+		job := b.Clone().Obj()
+		job.Status.ReplicaStatuses = statuses
+		return job
+	}
+
+	deletingPyTorchJob := withReplicas(basePyTorchJob, map[kftraining.ReplicaType]*kftraining.ReplicaStatus{
+		kftraining.PyTorchJobReplicaTypeWorker: {Active: 1},
+	})
+	deletingPyTorchJob.Finalizers = []string{"test/finalizer"}
+	deletingPyTorchJob.DeletionTimestamp = &metav1.Time{Time: now}
+
+	cases := map[string]struct {
+		localPyTorchJob *kftraining.PyTorchJob
+		wantPyTorchJob  *kftraining.PyTorchJob
+		wantPatches     int
+	}{
+		"PyTorchJob with active replicas copied from remote": {
+			localPyTorchJob: withReplicas(basePyTorchJob.Clone().Suspend(true), map[kftraining.ReplicaType]*kftraining.ReplicaStatus{
+				kftraining.PyTorchJobReplicaTypeMaster: {Active: 1},
+				kftraining.PyTorchJobReplicaTypeWorker: {Active: 3, Failed: 1},
+			}),
+			wantPyTorchJob: withReplicas(basePyTorchJob.Clone().Suspend(true), map[kftraining.ReplicaType]*kftraining.ReplicaStatus{
+				kftraining.PyTorchJobReplicaTypeMaster: {Active: 0},
+				kftraining.PyTorchJobReplicaTypeWorker: {Active: 0, Failed: 1},
+			}),
+			wantPatches: 1,
+		},
+		"nothing to reset": {
+			localPyTorchJob: withReplicas(basePyTorchJob.Clone().Suspend(true), map[kftraining.ReplicaType]*kftraining.ReplicaStatus{
+				kftraining.PyTorchJobReplicaTypeWorker: {Active: 0, Succeeded: 2},
+			}),
+			wantPyTorchJob: withReplicas(basePyTorchJob.Clone().Suspend(true), map[kftraining.ReplicaType]*kftraining.ReplicaStatus{
+				kftraining.PyTorchJobReplicaTypeWorker: {Active: 0, Succeeded: 2},
+			}),
+		},
+		"finished PyTorchJob": {
+			localPyTorchJob: withReplicas(
+				basePyTorchJob.Clone().StatusConditions(kftraining.JobCondition{Type: kftraining.JobSucceeded, Status: corev1.ConditionTrue}),
+				map[kftraining.ReplicaType]*kftraining.ReplicaStatus{kftraining.PyTorchJobReplicaTypeWorker: {Active: 1}},
+			),
+			wantPyTorchJob: withReplicas(
+				basePyTorchJob.Clone().StatusConditions(kftraining.JobCondition{Type: kftraining.JobSucceeded, Status: corev1.ConditionTrue}),
+				map[kftraining.ReplicaType]*kftraining.ReplicaStatus{kftraining.PyTorchJobReplicaTypeWorker: {Active: 1}},
+			),
+		},
+		"PyTorchJob being deleted": {
+			localPyTorchJob: deletingPyTorchJob.DeepCopy(),
+			wantPyTorchJob:  deletingPyTorchJob.DeepCopy(),
+		},
+		"PyTorchJob not managed by MultiKueue": {
+			localPyTorchJob: withReplicas(basePyTorchJob.Clone().ManagedBy("other-controller"), map[kftraining.ReplicaType]*kftraining.ReplicaStatus{
+				kftraining.PyTorchJobReplicaTypeWorker: {Active: 1},
+			}),
+			wantPyTorchJob: withReplicas(basePyTorchJob.Clone().ManagedBy("other-controller"), map[kftraining.ReplicaType]*kftraining.ReplicaStatus{
+				kftraining.PyTorchJobReplicaTypeWorker: {Active: 1},
+			}),
+		},
+		"missing PyTorchJob": {},
+	}
+
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			ctx, _ := utiltesting.ContextWithLog(t)
+			builder := utiltesting.NewClientBuilder(kftraining.AddToScheme).WithStatusSubresource(&kftraining.PyTorchJob{})
+			if tc.localPyTorchJob != nil {
+				builder = builder.WithObjects(tc.localPyTorchJob)
+			}
+			patches := 0
+			localClient := builder.WithInterceptorFuncs(interceptor.Funcs{
+				SubResourcePatch: func(ctx context.Context, c client.Client, subResourceName string, obj client.Object, patch client.Patch, opts ...client.SubResourcePatchOption) error {
+					patches++
+					return c.SubResource(subResourceName).Patch(ctx, obj, patch, opts...)
+				},
+			}).Build()
+
+			adapter := kubeflowjob.NewMKAdapter(copyJobSpec, copyJobStatus, getEmptyList, gvk, fromObject)
+			key := types.NamespacedName{Name: "pytorchjob1", Namespace: TestNamespace}
+			if err := adapter.ResetLocalStatus(ctx, localClient, key); err != nil {
+				t.Fatalf("ResetLocalStatus() unexpected error = %v", err)
+			}
+			if patches != tc.wantPatches {
+				t.Errorf("ResetLocalStatus() status patches = %d, want %d", patches, tc.wantPatches)
+			}
+			if tc.wantPyTorchJob == nil {
+				return
+			}
+			gotPyTorchJob := &kftraining.PyTorchJob{}
+			if err := localClient.Get(ctx, key, gotPyTorchJob); err != nil {
+				t.Fatalf("Get() unexpected error = %v", err)
+			}
+			if diff := cmp.Diff(tc.wantPyTorchJob.Status, gotPyTorchJob.Status, cmpopts.EquateEmpty()); diff != "" {
+				t.Errorf("Status mismatch (-want +got):\n%s", diff)
 			}
 		})
 	}

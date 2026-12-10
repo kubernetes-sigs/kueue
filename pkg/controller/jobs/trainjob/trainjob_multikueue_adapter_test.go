@@ -20,6 +20,7 @@ import (
 	"context"
 	"errors"
 	"testing"
+	"time"
 
 	"github.com/google/go-cmp/cmp"
 	"github.com/google/go-cmp/cmp/cmpopts"
@@ -353,6 +354,97 @@ func TestMultiKueueAdapter(t *testing.T) {
 				if diff := cmp.Diff(tc.wantWorkerTrainJobs, gotWorkerTrainJobs.Items, objCheckOpts...); diff != "" {
 					t.Errorf("unexpected worker's trainjobs (-want/+got):\n%s", diff)
 				}
+			}
+		})
+	}
+}
+
+func TestMultiKueueAdapterResetLocalStatus(t *testing.T) {
+	now := time.Now().Truncate(time.Second)
+	baseTrainJob := testingtrainjob.MakeTrainJob("trainjob1", TestNamespace).ManagedBy(kueue.MultiKueueControllerName)
+	deletingTrainJob := baseTrainJob.Clone().
+		JobsStatus(testingtrainjob.MakeJobStatus("node").Active(1).Obj()).
+		Obj()
+	deletingTrainJob.Finalizers = []string{"test/finalizer"}
+	deletingTrainJob.DeletionTimestamp = &metav1.Time{Time: now}
+
+	finishedTrainJob := baseTrainJob.Clone().
+		JobsStatus(testingtrainjob.MakeJobStatus("node").Active(1).Obj()).
+		Obj()
+	finishedTrainJob.Status.Conditions = []metav1.Condition{{Type: kftrainerapi.TrainJobComplete, Status: metav1.ConditionTrue}}
+
+	cases := map[string]struct {
+		localTrainJob *kftrainerapi.TrainJob
+		wantTrainJob  *kftrainerapi.TrainJob
+		wantPatches   int
+	}{
+		"TrainJob with active status copied from remote": {
+			localTrainJob: baseTrainJob.Clone().Suspend(true).
+				JobsStatus(
+					testingtrainjob.MakeJobStatus("node").Active(2).Ready(1).Succeeded(0).Obj(),
+					testingtrainjob.MakeJobStatus("launcher").Succeeded(1).Obj(),
+				).Obj(),
+			wantTrainJob: baseTrainJob.Clone().Suspend(true).
+				JobsStatus(
+					testingtrainjob.MakeJobStatus("node").Active(0).Ready(1).Succeeded(0).Obj(),
+					testingtrainjob.MakeJobStatus("launcher").Succeeded(1).Obj(),
+				).Obj(),
+			wantPatches: 1,
+		},
+		"nothing to reset": {
+			localTrainJob: baseTrainJob.Clone().Suspend(true).
+				JobsStatus(testingtrainjob.MakeJobStatus("node").Active(0).Ready(1).Obj()).Obj(),
+			wantTrainJob: baseTrainJob.Clone().Suspend(true).
+				JobsStatus(testingtrainjob.MakeJobStatus("node").Active(0).Ready(1).Obj()).Obj(),
+		},
+		"finished TrainJob": {
+			localTrainJob: finishedTrainJob.DeepCopy(),
+			wantTrainJob:  finishedTrainJob.DeepCopy(),
+		},
+		"TrainJob being deleted": {
+			localTrainJob: deletingTrainJob.DeepCopy(),
+			wantTrainJob:  deletingTrainJob.DeepCopy(),
+		},
+		"TrainJob not managed by MultiKueue": {
+			localTrainJob: baseTrainJob.Clone().ManagedBy("other-controller").
+				JobsStatus(testingtrainjob.MakeJobStatus("node").Active(1).Obj()).Obj(),
+			wantTrainJob: baseTrainJob.Clone().ManagedBy("other-controller").
+				JobsStatus(testingtrainjob.MakeJobStatus("node").Active(1).Obj()).Obj(),
+		},
+		"missing TrainJob": {},
+	}
+
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			ctx, _ := utiltesting.ContextWithLog(t)
+			builder := utiltesting.NewClientBuilder(kftrainerapi.AddToScheme).WithStatusSubresource(&kftrainerapi.TrainJob{})
+			if tc.localTrainJob != nil {
+				builder = builder.WithObjects(tc.localTrainJob)
+			}
+			patches := 0
+			localClient := builder.WithInterceptorFuncs(interceptor.Funcs{
+				SubResourcePatch: func(ctx context.Context, c client.Client, subResourceName string, obj client.Object, patch client.Patch, opts ...client.SubResourcePatchOption) error {
+					patches++
+					return c.SubResource(subResourceName).Patch(ctx, obj, patch, opts...)
+				},
+			}).Build()
+
+			key := types.NamespacedName{Name: "trainjob1", Namespace: TestNamespace}
+			if err := (&multiKueueAdapter{}).ResetLocalStatus(ctx, localClient, key); err != nil {
+				t.Fatalf("ResetLocalStatus() unexpected error = %v", err)
+			}
+			if patches != tc.wantPatches {
+				t.Errorf("ResetLocalStatus() status patches = %d, want %d", patches, tc.wantPatches)
+			}
+			if tc.wantTrainJob == nil {
+				return
+			}
+			gotTrainJob := &kftrainerapi.TrainJob{}
+			if err := localClient.Get(ctx, key, gotTrainJob); err != nil {
+				t.Fatalf("Get() unexpected error = %v", err)
+			}
+			if diff := cmp.Diff(tc.wantTrainJob.Status, gotTrainJob.Status, cmpopts.EquateEmpty()); diff != "" {
+				t.Errorf("Status mismatch (-want +got):\n%s", diff)
 			}
 		})
 	}
