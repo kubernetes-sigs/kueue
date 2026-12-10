@@ -885,15 +885,6 @@ print([ray.get(my_task.remote(i, 1)) for i in range(20)])`,
 			TerminationGracePeriod(1).
 			Obj()
 
-		// Elastic (workload-slice) jobs name their Workload with a generation
-		// suffix, so look it up by listing the namespace.
-		getWorkload := func(g gomega.Gomega) *kueue.Workload {
-			workloadList := &kueue.WorkloadList{}
-			g.Expect(k8sClient.List(ctx, workloadList, client.InNamespace(ns.Name))).To(gomega.Succeed())
-			active := behavioral.FindNonFinishedWorkloads(workloadList.Items)
-			g.Expect(active).To(gomega.HaveLen(1), "expected exactly one non-finished workload")
-			return &active[0]
-		}
 		setIdleSuspend := func(idleSuspend bool) {
 			gomega.Eventually(func(g gomega.Gomega) {
 				createdRayCluster := &rayv1.RayCluster{}
@@ -902,24 +893,16 @@ print([ray.get(my_task.remote(i, 1)) for i in range(20)])`,
 				g.Expect(k8sClient.Update(ctx, createdRayCluster)).To(gomega.Succeed())
 			}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
 		}
-		expectAdmittedAndReady := func() {
-			gomega.Eventually(func(g gomega.Gomega) {
-				g.Expect(workload.IsAdmitted(getWorkload(g))).To(gomega.BeTrue(), "workload should be admitted")
-			}, behavioral.LongTimeout, behavioral.Interval).Should(gomega.Succeed())
-			createdRayCluster := &rayv1.RayCluster{}
-			gomega.Eventually(func(g gomega.Gomega) {
-				g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(raycluster), createdRayCluster)).To(gomega.Succeed())
-				g.Expect(createdRayCluster.Status.State).To(gomega.Equal(rayv1.Ready))
-				g.Expect(createdRayCluster.Status.ReadyWorkerReplicas).To(gomega.Equal(int32(1)))
-			}, behavioral.VeryLongTimeout, behavioral.Interval).Should(gomega.Succeed(), behavioral.AssertMsg("RayCluster did not become ready", createdRayCluster))
-		}
 
 		ginkgo.By("Creating the RayCluster", func() {
 			gomega.Expect(k8sClient.Create(ctx, raycluster)).Should(gomega.Succeed())
 		})
 
+		var createdWorkload *kueue.Workload
 		ginkgo.By("Checking the RayCluster is admitted and ready", func() {
-			expectAdmittedAndReady()
+			createdWorkload = behavioral.ExpectSingleActiveWorkload(ctx, k8sClient, ns.Name)
+			behavioral.ExpectWorkloadsToBeAdmitted(ctx, k8sClient, createdWorkload)
+			e2e.ExpectRayClusterWorkerPods(ctx, k8sClient, client.ObjectKeyFromObject(raycluster), 1, 0)
 		})
 
 		ginkgo.By("Idle-suspending the RayCluster", func() {
@@ -941,7 +924,8 @@ print([ray.get(my_task.remote(i, 1)) for i in range(20)])`,
 
 		ginkgo.By("Checking the Workload is on hold and the quota is released", func() {
 			gomega.Eventually(func(g gomega.Gomega) {
-				g.Expect(workload.IsOnHold(getWorkload(g))).To(gomega.BeTrue(), "workload should be on hold")
+				g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(createdWorkload), createdWorkload)).To(gomega.Succeed())
+				g.Expect(workload.IsOnHold(createdWorkload)).To(gomega.BeTrue(), "workload should be on hold")
 				createdClusterQueue := &kueue.ClusterQueue{}
 				g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(cq), createdClusterQueue)).To(gomega.Succeed())
 				g.Expect(createdClusterQueue.Status.ReservingWorkloads).To(gomega.BeZero())
@@ -953,7 +937,8 @@ print([ray.get(my_task.remote(i, 1)) for i in range(20)])`,
 		})
 
 		ginkgo.By("Checking the RayCluster is admitted again and ready", func() {
-			expectAdmittedAndReady()
+			behavioral.ExpectWorkloadsToBeAdmitted(ctx, k8sClient, createdWorkload)
+			e2e.ExpectRayClusterWorkerPods(ctx, k8sClient, client.ObjectKeyFromObject(raycluster), 1, 0)
 		})
 	})
 
