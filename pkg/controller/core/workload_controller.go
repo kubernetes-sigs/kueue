@@ -2041,6 +2041,9 @@ func (r *WorkloadReconciler) updateAfsConsumedUsage(log logr.Logger, wl *kueue.W
 		settled = penalty
 		remaining.Usage = newConsumed.Add(penalty)
 		remaining.LastUpdate = storedLastUpdate
+		if !found && remaining.LastSample.IsZero() {
+			remaining.LastSample = now
+		}
 		return remaining
 	})
 	if len(settled) > 0 {

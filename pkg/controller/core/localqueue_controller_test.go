@@ -1346,6 +1346,46 @@ func TestLocalQueueReconcile(t *testing.T) {
 				UsageSamplingInterval: metav1.Duration{Duration: 5 * time.Minute},
 			},
 		},
+		"entry created with LastSample stamped preserves sampling interval when StatusAccounted is false": {
+			clusterQueue: utiltestingapi.MakeClusterQueue("cq-unaccounted-recent-sample").
+				Active(metav1.ConditionTrue).
+				Obj(),
+			localQueue: utiltestingapi.MakeLocalQueue("lq-unaccounted-recent-sample", "default").
+				ClusterQueue("cq-unaccounted-recent-sample").
+				Active(metav1.ConditionTrue).
+				FairSharing(&kueue.FairSharing{
+					Weight: new(resource.MustParse("1")),
+				}).
+				Obj(),
+			initialLedgerEntry: queueafs.UsageLedgerEntry{
+				Usage: queueafs.UsageFromResourceList(corev1.ResourceList{
+					corev1.ResourceCPU: resource.MustParse("4"),
+				}),
+				LastUpdate:      clock.Now().Add(-1 * time.Minute),
+				LastSample:      clock.Now().Add(-1 * time.Minute),
+				StatusAccounted: false,
+			},
+			wantLocalQueue: utiltestingapi.MakeLocalQueue("lq-unaccounted-recent-sample", "default").
+				ClusterQueue("cq-unaccounted-recent-sample").
+				Active(metav1.ConditionTrue).
+				FairSharing(&kueue.FairSharing{
+					Weight: new(resource.MustParse("1")),
+				}).
+				Obj(),
+			wantLedgerEntry: &queueafs.UsageLedgerEntry{
+				Usage: queueafs.UsageFromResourceList(corev1.ResourceList{
+					corev1.ResourceCPU: resource.MustParse("4"),
+				}),
+				LastUpdate:      clock.Now().Add(-1 * time.Minute),
+				LastSample:      clock.Now().Add(-1 * time.Minute),
+				StatusAccounted: true,
+			},
+			wantRequeueAfter: new(4 * time.Minute),
+			afsConfig: &config.AdmissionFairSharing{
+				UsageHalfLifeTime:     metav1.Duration{Duration: 5 * time.Minute},
+				UsageSamplingInterval: metav1.Duration{Duration: 5 * time.Minute},
+			},
+		},
 	}
 
 	for name, tc := range cases {
