@@ -804,9 +804,6 @@ var _ = ginkgo.Describe("MultiKueue with ClusterProfile", ginkgo.Label("area:mul
 		)
 
 		ginkgo.BeforeEach(func() {
-			// The flag must be called before multikueue.SetupIndexer so that MultiKueueCluster ClusterProfile indexer is registered.
-			features.SetFeatureGateDuringTest(ginkgo.GinkgoTB(), features.MultiKueueClusterProfile, true)
-
 			managerTestCluster.fwk.StartManagerForSpec(managerTestCluster.ctx, managerTestCluster.cfg, func(ctx context.Context, mgr manager.Manager) {
 				managerAndMultiKueueSetup(ctx, mgr, 2*time.Second, defaultEnabledIntegrations, config.MultiKueueDispatcherModeAllAtOnce, multikueue.WithClusterProfileCRDPresent(true))
 			})
@@ -1192,9 +1189,6 @@ var _ = ginkgo.Describe("MultiKueue with ClusterProfile", ginkgo.Label("area:mul
 		)
 
 		ginkgo.BeforeEach(func() {
-			// The flag must be set before multikueue.SetupIndexer so the ClusterProfile indexer is registered.
-			features.SetFeatureGateDuringTest(ginkgo.GinkgoTB(), features.MultiKueueClusterProfile, true)
-
 			// Simulate a cluster where the ClusterProfile CRD is absent at startup: the
 			// feature gate is enabled, but WithClusterProfileCRDPresent(false) makes the
 			// controller skip the manager-cache ClusterProfile watch, so the manager still
@@ -1288,8 +1282,6 @@ var _ = ginkgo.Describe("MultiKueue with ClusterProfile", ginkgo.Label("area:mul
 
 	ginkgo.When("Feature gate enabled and ClusterProfile CRD installed after startup", func() {
 		ginkgo.It("Should watch ClusterProfiles once the ClusterProfile CRD is installed", func() {
-			features.SetFeatureGateDuringTest(ginkgo.GinkgoTB(), features.MultiKueueClusterProfile, true)
-
 			// A dedicated control plane is used so that the ClusterProfile CRD can be
 			// installed while the manager runs without affecting the shared clusters.
 			lateCRDCluster := createClusterWithDepCRDs(nil, depCRDPathsWithoutClusterProfile)

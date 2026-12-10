@@ -32,7 +32,6 @@ import (
 	"sigs.k8s.io/kueue/pkg/controller/jobframework"
 	podcontroller "sigs.k8s.io/kueue/pkg/controller/jobs/pod"
 	podconstants "sigs.k8s.io/kueue/pkg/controller/jobs/pod/constants"
-	"sigs.k8s.io/kueue/pkg/features"
 	utiltesting "sigs.k8s.io/kueue/pkg/util/testing"
 	utiltestingapi "sigs.k8s.io/kueue/pkg/util/testing/v1beta2"
 	testingpod "sigs.k8s.io/kueue/pkg/util/testingjobs/pod"
@@ -96,10 +95,6 @@ var _ = ginkgo.Describe("Pod controller verifying role requests", ginkgo.Label("
 	// the "Pod controller" suite, so these specs only run with the gate enabled.
 	ginkgo.When("verifying group pod requests against the effective PodSet spec", func() {
 		const roleHash = "role-a"
-
-		ginkgo.BeforeEach(func() {
-			features.SetFeatureGateDuringTest(ginkgo.GinkgoTB(), features.PodIntegrationVerifyRoleRequests, true)
-		})
 
 		ginkgo.It("Should ungate a prebuilt group whose template sets only limits and keep an oversized replacement gated", func() {
 			const workloadName = "limits-only"
