@@ -126,15 +126,11 @@ func (r *KueuePopulatorReconciler) Reconcile(ctx context.Context, req ctrl.Reque
 	var cqs kueue.ClusterQueueList
 	for i := range allCQs.Items {
 		cq := &allCQs.Items[i]
-		var selector labels.Selector
-		if cq.Spec.NamespaceSelector == nil {
-			selector = labels.Everything()
-		} else {
-			var err error
-			selector, err = metav1.LabelSelectorAsSelector(cq.Spec.NamespaceSelector)
-			if err != nil {
-				return ctrl.Result{}, fmt.Errorf("parsing namespaceSelector for ClusterQueue %s: %w", klog.KObj(cq), err)
-			}
+		// Same semantics as Kueue: a nil namespaceSelector matches no namespace,
+		// and an empty one matches all namespaces.
+		selector, err := metav1.LabelSelectorAsSelector(cq.Spec.NamespaceSelector)
+		if err != nil {
+			return ctrl.Result{}, fmt.Errorf("parsing namespaceSelector for ClusterQueue %s: %w", klog.KObj(cq), err)
 		}
 
 		if selector.Matches(nsLabels) {
@@ -174,20 +170,16 @@ func (r *KueuePopulatorReconciler) mapClusterQueueToNamespaces(ctx context.Conte
 
 	log := ctrl.LoggerFrom(ctx).WithValues("clusterQueue", klog.KObj(cq))
 
-	if !cq.DeletionTimestamp.IsZero() {
+	// A nil namespaceSelector matches no namespace in Kueue, so there is
+	// nothing to populate for this ClusterQueue.
+	if !cq.DeletionTimestamp.IsZero() || cq.Spec.NamespaceSelector == nil {
 		return nil
 	}
 
-	var selector labels.Selector
-	if cq.Spec.NamespaceSelector == nil {
-		selector = labels.Everything()
-	} else {
-		var err error
-		selector, err = metav1.LabelSelectorAsSelector(cq.Spec.NamespaceSelector)
-		if err != nil {
-			log.Error(err, "Failed to parse namespaceSelector")
-			return nil
-		}
+	selector, err := metav1.LabelSelectorAsSelector(cq.Spec.NamespaceSelector)
+	if err != nil {
+		log.Error(err, "Failed to parse namespaceSelector")
+		return nil
 	}
 
 	var nsList corev1.NamespaceList
