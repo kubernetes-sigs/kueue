@@ -35,7 +35,9 @@ import (
 	workloadjobset "sigs.k8s.io/kueue/pkg/controller/jobs/jobset"
 	utiltestingapi "sigs.k8s.io/kueue/pkg/util/testing/v1beta2"
 	testingjobset "sigs.k8s.io/kueue/pkg/util/testingjobs/jobset"
+	"sigs.k8s.io/kueue/pkg/workload"
 	"sigs.k8s.io/kueue/test/util/behavioral"
+	"sigs.k8s.io/kueue/test/util/behavioral/integration"
 )
 
 var _ = ginkgo.Describe("MultiKueue JobSet", ginkgo.Label("area:multikueue", "feature:multikueue"), ginkgo.Ordered, ginkgo.ContinueOnFailure, func() {
@@ -112,6 +114,101 @@ var _ = ginkgo.Describe("MultiKueue JobSet", ginkgo.Label("area:multikueue", "fe
 			}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
 
 			waitForWorkloadToFinishAndRemoteWorkloadToBeDeleted(wlLookupKey, finishJobReason)
+		})
+	})
+
+	ginkgo.It("Should finish evicting a JobSet whose remote objects are removed before the worker reports its Pods terminated", func() {
+		jobSet := testingjobset.MakeJobSet("job-set-evict", f.managerNs.Name).
+			ManagedBy(kueue.MultiKueueControllerName).
+			Queue(f.managerLq.Name).
+			ReplicatedJobs(
+				testingjobset.ReplicatedJobRequirements{
+					Name:        "replicated-job-1",
+					Replicas:    1,
+					Parallelism: 1,
+					Completions: 1,
+				},
+				testingjobset.ReplicatedJobRequirements{
+					Name:        "replicated-job-2",
+					Replicas:    1,
+					Parallelism: 1,
+					Completions: 1,
+				},
+			).
+			Obj()
+		behavioral.MustCreate(managerTestCluster.ctx, managerTestCluster.client, jobSet)
+		jobSetKey := client.ObjectKeyFromObject(jobSet)
+		wlLookupKey := types.NamespacedName{Name: workloadjobset.GetWorkloadNameForJobSet(jobSet.Name, jobSet.UID), Namespace: f.managerNs.Name}
+		admission := utiltestingapi.MakeAdmission(kueue.ClusterQueueReference(f.managerCq.Name)).PodSets(
+			utiltestingapi.MakePodSetAssignment("replicated-job-1").Flavor(corev1.ResourceCPU, multikueueTestFlavor).Obj(),
+			utiltestingapi.MakePodSetAssignment("replicated-job-2").Flavor(corev1.ResourceCPU, multikueueTestFlavor).Obj(),
+		).Obj()
+
+		ginkgo.By("admitting the workload in the manager and in worker1", func() {
+			gomega.Eventually(func(g gomega.Gomega) {
+				g.Expect(managerTestCluster.client.Get(managerTestCluster.ctx, wlLookupKey, &kueue.Workload{})).To(gomega.Succeed())
+			}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
+			integration.SetQuotaReservation(managerTestCluster.ctx, managerTestCluster.client, wlLookupKey, admission)
+			gomega.Eventually(func(g gomega.Gomega) {
+				g.Expect(worker1TestCluster.client.Get(worker1TestCluster.ctx, wlLookupKey, &kueue.Workload{})).To(gomega.Succeed())
+			}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
+			integration.SetQuotaReservation(worker1TestCluster.ctx, worker1TestCluster.client, wlLookupKey, admission)
+			gomega.Eventually(func(g gomega.Gomega) {
+				createdJobSet := &jobset.JobSet{}
+				g.Expect(managerTestCluster.client.Get(managerTestCluster.ctx, jobSetKey, createdJobSet)).To(gomega.Succeed())
+				g.Expect(createdJobSet.Spec.Suspend).To(gomega.Equal(new(false)))
+			}, behavioral.MediumTimeout, behavioral.Interval).Should(gomega.Succeed())
+		})
+
+		ginkgo.By("syncing an active Pod from the worker1 JobSet to the manager JobSet", func() {
+			gomega.Eventually(func(g gomega.Gomega) {
+				remoteJobSet := &jobset.JobSet{}
+				g.Expect(worker1TestCluster.client.Get(worker1TestCluster.ctx, jobSetKey, remoteJobSet)).To(gomega.Succeed())
+				remoteJobSet.Status.ReplicatedJobsStatus = []jobset.ReplicatedJobStatus{
+					{Name: "replicated-job-1", Active: 1, Ready: 1},
+					{Name: "replicated-job-2", Active: 0},
+				}
+				g.Expect(worker1TestCluster.client.Status().Update(worker1TestCluster.ctx, remoteJobSet)).To(gomega.Succeed())
+			}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
+			gomega.Eventually(func(g gomega.Gomega) {
+				createdJobSet := &jobset.JobSet{}
+				g.Expect(managerTestCluster.client.Get(managerTestCluster.ctx, jobSetKey, createdJobSet)).To(gomega.Succeed())
+				g.Expect(createdJobSet.Status.ReplicatedJobsStatus).To(gomega.ContainElement(gomega.HaveField("Active", gomega.Equal(int32(1)))))
+			}, behavioral.MediumTimeout, behavioral.Interval).Should(gomega.Succeed())
+		})
+
+		ginkgo.By("evicting the workload in the manager", func() {
+			gomega.Eventually(func(g gomega.Gomega) {
+				managerWl := &kueue.Workload{}
+				g.Expect(managerTestCluster.client.Get(managerTestCluster.ctx, wlLookupKey, managerWl)).To(gomega.Succeed())
+				g.Expect(workload.SetConditionAndUpdate(managerTestCluster.ctx, managerTestCluster.client, managerWl, kueue.WorkloadEvicted, metav1.ConditionTrue,
+					kueue.WorkloadEvictedByPreemption, "By test", "evict", behavioral.RealClock)).To(gomega.Succeed())
+			}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
+		})
+
+		ginkgo.By("removing the worker1 objects before the worker1 JobSet reports its Pods terminated", func() {
+			remoteJobSet := &jobset.JobSet{}
+			gomega.Eventually(func(g gomega.Gomega) {
+				g.Expect(worker1TestCluster.client.Get(worker1TestCluster.ctx, jobSetKey, remoteJobSet)).To(gomega.Succeed())
+				g.Expect(remoteJobSet.Spec.Suspend).To(gomega.Equal(new(true)))
+			}, behavioral.MediumTimeout, behavioral.Interval).Should(gomega.Succeed())
+			remoteWl := &kueue.Workload{}
+			gomega.Expect(worker1TestCluster.client.Get(worker1TestCluster.ctx, wlLookupKey, remoteWl)).To(gomega.Succeed())
+			behavioral.ExpectObjectToBeDeleted(worker1TestCluster.ctx, worker1TestCluster.client, remoteWl, true)
+			gomega.Expect(client.IgnoreNotFound(
+				worker1TestCluster.client.Delete(worker1TestCluster.ctx, remoteJobSet, client.PropagationPolicy(metav1.DeletePropagationBackground)),
+			)).To(gomega.Succeed())
+		})
+
+		ginkgo.By("checking that the manager JobSet status is reset and the workload releases its quota", func() {
+			gomega.Eventually(func(g gomega.Gomega) {
+				createdJobSet := &jobset.JobSet{}
+				g.Expect(managerTestCluster.client.Get(managerTestCluster.ctx, jobSetKey, createdJobSet)).To(gomega.Succeed())
+				g.Expect(createdJobSet.Status.ReplicatedJobsStatus).To(gomega.HaveEach(gomega.HaveField("Active", gomega.BeZero())))
+				managerWl := &kueue.Workload{}
+				g.Expect(managerTestCluster.client.Get(managerTestCluster.ctx, wlLookupKey, managerWl)).To(gomega.Succeed())
+				g.Expect(workload.HasQuotaReservation(managerWl)).To(gomega.BeFalse())
+			}, behavioral.LongTimeout, behavioral.Interval).Should(gomega.Succeed())
 		})
 	})
 })

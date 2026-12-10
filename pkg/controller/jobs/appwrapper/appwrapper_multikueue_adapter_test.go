@@ -20,6 +20,7 @@ import (
 	"context"
 	"errors"
 	"testing"
+	"time"
 
 	"github.com/google/go-cmp/cmp"
 	"github.com/google/go-cmp/cmp/cmpopts"
@@ -262,6 +263,106 @@ func TestMultiKueueAdapter(t *testing.T) {
 				if diff := cmp.Diff(tc.wantWorkerAppWrappers, gotWorkerAppWrappers.Items, objCheckOpts...); diff != "" {
 					t.Errorf("unexpected worker's appwrapper (-want/+got):\n%s", diff)
 				}
+			}
+		})
+	}
+}
+
+func TestMultiKueueAdapterResetLocalStatus(t *testing.T) {
+	now := time.Now().Truncate(time.Second)
+	baseAW := utiltestingaw.MakeAppWrapper("aw1", TestNamespace).ManagedBy(kueue.MultiKueueControllerName)
+	quotaReservedTrue := metav1.Condition{Type: string(awv1beta2.QuotaReserved), Status: metav1.ConditionTrue}
+	resourcesDeployedTrue := metav1.Condition{Type: string(awv1beta2.ResourcesDeployed), Status: metav1.ConditionTrue}
+
+	deletingAW := baseAW.Clone().
+		SetCondition(quotaReservedTrue).
+		Obj()
+	deletingAW.Finalizers = []string{"test/finalizer"}
+	deletingAW.DeletionTimestamp = &metav1.Time{Time: now}
+
+	cases := map[string]struct {
+		localAW     *awv1beta2.AppWrapper
+		wantAW      *awv1beta2.AppWrapper
+		wantPatches int
+	}{
+		"AppWrapper with QuotaReserved condition copied from remote": {
+			localAW: baseAW.Clone().Suspend(true).
+				SetPhase(awv1beta2.AppWrapperRunning).
+				SetCondition(quotaReservedTrue).
+				SetCondition(resourcesDeployedTrue).
+				Obj(),
+			wantAW: baseAW.Clone().Suspend(true).
+				SetPhase(awv1beta2.AppWrapperRunning).
+				SetCondition(resourcesDeployedTrue).
+				Obj(),
+			wantPatches: 1,
+		},
+		"nothing to reset": {
+			localAW: baseAW.Clone().Suspend(true).
+				SetPhase(awv1beta2.AppWrapperSuspended).
+				SetCondition(metav1.Condition{Type: string(awv1beta2.QuotaReserved), Status: metav1.ConditionFalse}).
+				Obj(),
+			wantAW: baseAW.Clone().Suspend(true).
+				SetPhase(awv1beta2.AppWrapperSuspended).
+				SetCondition(metav1.Condition{Type: string(awv1beta2.QuotaReserved), Status: metav1.ConditionFalse}).
+				Obj(),
+		},
+		"finished AppWrapper": {
+			localAW: baseAW.Clone().
+				SetPhase(awv1beta2.AppWrapperSucceeded).
+				SetCondition(quotaReservedTrue).
+				Obj(),
+			wantAW: baseAW.Clone().
+				SetPhase(awv1beta2.AppWrapperSucceeded).
+				SetCondition(quotaReservedTrue).
+				Obj(),
+		},
+		"AppWrapper being deleted": {
+			localAW: deletingAW.DeepCopy(),
+			wantAW:  deletingAW.DeepCopy(),
+		},
+		"AppWrapper not managed by MultiKueue": {
+			localAW: baseAW.Clone().ManagedBy(awv1beta2.AppWrapperControllerName).
+				SetCondition(quotaReservedTrue).
+				Obj(),
+			wantAW: baseAW.Clone().ManagedBy(awv1beta2.AppWrapperControllerName).
+				SetCondition(quotaReservedTrue).
+				Obj(),
+		},
+		"missing AppWrapper": {},
+	}
+
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			ctx, _ := utiltesting.ContextWithLog(t)
+			builder := utiltesting.NewClientBuilder(awv1beta2.AddToScheme).WithStatusSubresource(&awv1beta2.AppWrapper{})
+			if tc.localAW != nil {
+				builder = builder.WithObjects(tc.localAW)
+			}
+			patches := 0
+			localClient := builder.WithInterceptorFuncs(interceptor.Funcs{
+				SubResourcePatch: func(ctx context.Context, c client.Client, subResourceName string, obj client.Object, patch client.Patch, opts ...client.SubResourcePatchOption) error {
+					patches++
+					return c.SubResource(subResourceName).Patch(ctx, obj, patch, opts...)
+				},
+			}).Build()
+
+			key := types.NamespacedName{Name: "aw1", Namespace: TestNamespace}
+			if err := (&multiKueueAdapter{}).ResetLocalStatus(ctx, localClient, key); err != nil {
+				t.Fatalf("ResetLocalStatus() unexpected error = %v", err)
+			}
+			if patches != tc.wantPatches {
+				t.Errorf("ResetLocalStatus() status patches = %d, want %d", patches, tc.wantPatches)
+			}
+			if tc.wantAW == nil {
+				return
+			}
+			gotAW := &awv1beta2.AppWrapper{}
+			if err := localClient.Get(ctx, key, gotAW); err != nil {
+				t.Fatalf("Get() unexpected error = %v", err)
+			}
+			if diff := cmp.Diff(tc.wantAW.Status, gotAW.Status, cmpopts.EquateEmpty(), cmpopts.EquateApproxTime(time.Second)); diff != "" {
+				t.Errorf("Status mismatch (-want +got):\n%s", diff)
 			}
 		})
 	}

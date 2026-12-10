@@ -24,6 +24,7 @@ import (
 	"github.com/onsi/ginkgo/v2"
 	"github.com/onsi/gomega"
 	corev1 "k8s.io/api/core/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/manager"
@@ -34,7 +35,9 @@ import (
 	utiltesting "sigs.k8s.io/kueue/pkg/util/testing"
 	utiltestingapi "sigs.k8s.io/kueue/pkg/util/testing/v1beta2"
 	testingsparkapplication "sigs.k8s.io/kueue/pkg/util/testingjobs/sparkapplication"
+	"sigs.k8s.io/kueue/pkg/workload"
 	"sigs.k8s.io/kueue/test/util/behavioral"
+	"sigs.k8s.io/kueue/test/util/behavioral/integration"
 )
 
 var _ = ginkgo.Describe("MultiKueue SparkApplication", ginkgo.Label("area:multikueue", "feature:multikueue"), ginkgo.Ordered, ginkgo.ContinueOnFailure, func() {
@@ -114,6 +117,85 @@ var _ = ginkgo.Describe("MultiKueue SparkApplication", ginkgo.Label("area:multik
 				createdSparkApp := sparkv1beta2.SparkApplication{}
 				g.Expect(worker2TestCluster.client.Get(worker2TestCluster.ctx, client.ObjectKeyFromObject(sparkApp), &createdSparkApp)).To(utiltesting.BeNotFoundError())
 			}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
+		})
+	})
+
+	ginkgo.It("Should finish evicting a SparkApplication whose remote objects are removed before the worker reports it inactive", func() {
+		sparkApp := testingsparkapplication.MakeSparkApplication("sparkapp-evict", f.managerNs.Name).
+			ManagedBy(kueue.MultiKueueControllerName).
+			Queue(f.managerLq.Name).
+			Suspend(true).
+			Obj()
+		behavioral.MustCreate(managerTestCluster.ctx, managerTestCluster.client, sparkApp)
+		sparkAppKey := client.ObjectKeyFromObject(sparkApp)
+		wlLookupKey := types.NamespacedName{Name: workloadsparkapplication.GetWorkloadNameForSparkApplication(sparkApp.Name, sparkApp.UID), Namespace: f.managerNs.Name}
+		admission := utiltestingapi.MakeAdmission(kueue.ClusterQueueReference(f.managerCq.Name)).PodSets(
+			utiltestingapi.MakePodSetAssignment("driver").Flavor(corev1.ResourceCPU, multikueueTestFlavor).Obj(),
+			utiltestingapi.MakePodSetAssignment("executor").Flavor(corev1.ResourceCPU, multikueueTestFlavor).Obj(),
+		).Obj()
+
+		ginkgo.By("admitting the workload in the manager and in worker1", func() {
+			gomega.Eventually(func(g gomega.Gomega) {
+				g.Expect(managerTestCluster.client.Get(managerTestCluster.ctx, wlLookupKey, &kueue.Workload{})).To(gomega.Succeed())
+			}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
+			integration.SetQuotaReservation(managerTestCluster.ctx, managerTestCluster.client, wlLookupKey, admission)
+			gomega.Eventually(func(g gomega.Gomega) {
+				g.Expect(worker1TestCluster.client.Get(worker1TestCluster.ctx, wlLookupKey, &kueue.Workload{})).To(gomega.Succeed())
+			}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
+			integration.SetQuotaReservation(worker1TestCluster.ctx, worker1TestCluster.client, wlLookupKey, admission)
+			gomega.Eventually(func(g gomega.Gomega) {
+				createdSparkApp := &sparkv1beta2.SparkApplication{}
+				g.Expect(managerTestCluster.client.Get(managerTestCluster.ctx, sparkAppKey, createdSparkApp)).To(gomega.Succeed())
+				g.Expect(createdSparkApp.Spec.Suspend).To(gomega.Equal(new(false)))
+			}, behavioral.MediumTimeout, behavioral.Interval).Should(gomega.Succeed())
+		})
+
+		ginkgo.By("syncing an active state from the worker1 SparkApplication to the manager SparkApplication", func() {
+			gomega.Eventually(func(g gomega.Gomega) {
+				remoteSparkApp := &sparkv1beta2.SparkApplication{}
+				g.Expect(worker1TestCluster.client.Get(worker1TestCluster.ctx, sparkAppKey, remoteSparkApp)).To(gomega.Succeed())
+				remoteSparkApp.Status.AppState.State = sparkv1beta2.ApplicationStateRunning
+				g.Expect(worker1TestCluster.client.Status().Update(worker1TestCluster.ctx, remoteSparkApp)).To(gomega.Succeed())
+			}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
+			gomega.Eventually(func(g gomega.Gomega) {
+				createdSparkApp := &sparkv1beta2.SparkApplication{}
+				g.Expect(managerTestCluster.client.Get(managerTestCluster.ctx, sparkAppKey, createdSparkApp)).To(gomega.Succeed())
+				g.Expect(createdSparkApp.Status.AppState.State).To(gomega.Equal(sparkv1beta2.ApplicationStateRunning))
+			}, behavioral.MediumTimeout, behavioral.Interval).Should(gomega.Succeed())
+		})
+
+		ginkgo.By("evicting the workload in the manager", func() {
+			gomega.Eventually(func(g gomega.Gomega) {
+				managerWl := &kueue.Workload{}
+				g.Expect(managerTestCluster.client.Get(managerTestCluster.ctx, wlLookupKey, managerWl)).To(gomega.Succeed())
+				g.Expect(workload.SetConditionAndUpdate(managerTestCluster.ctx, managerTestCluster.client, managerWl, kueue.WorkloadEvicted, metav1.ConditionTrue,
+					kueue.WorkloadEvictedByPreemption, "By test", "evict", behavioral.RealClock)).To(gomega.Succeed())
+			}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
+		})
+
+		ginkgo.By("removing the worker1 objects before the worker1 SparkApplication reports it inactive", func() {
+			remoteSparkApp := &sparkv1beta2.SparkApplication{}
+			gomega.Eventually(func(g gomega.Gomega) {
+				g.Expect(worker1TestCluster.client.Get(worker1TestCluster.ctx, sparkAppKey, remoteSparkApp)).To(gomega.Succeed())
+				g.Expect(remoteSparkApp.Spec.Suspend).To(gomega.Equal(new(true)))
+			}, behavioral.MediumTimeout, behavioral.Interval).Should(gomega.Succeed())
+			remoteWl := &kueue.Workload{}
+			gomega.Expect(worker1TestCluster.client.Get(worker1TestCluster.ctx, wlLookupKey, remoteWl)).To(gomega.Succeed())
+			behavioral.ExpectObjectToBeDeleted(worker1TestCluster.ctx, worker1TestCluster.client, remoteWl, true)
+			gomega.Expect(client.IgnoreNotFound(
+				worker1TestCluster.client.Delete(worker1TestCluster.ctx, remoteSparkApp, client.PropagationPolicy(metav1.DeletePropagationBackground)),
+			)).To(gomega.Succeed())
+		})
+
+		ginkgo.By("checking that the manager SparkApplication status is reset and the workload releases its quota", func() {
+			gomega.Eventually(func(g gomega.Gomega) {
+				createdSparkApp := &sparkv1beta2.SparkApplication{}
+				g.Expect(managerTestCluster.client.Get(managerTestCluster.ctx, sparkAppKey, createdSparkApp)).To(gomega.Succeed())
+				g.Expect(createdSparkApp.Status.AppState.State).To(gomega.Equal(sparkv1beta2.ApplicationStateNew))
+				managerWl := &kueue.Workload{}
+				g.Expect(managerTestCluster.client.Get(managerTestCluster.ctx, wlLookupKey, managerWl)).To(gomega.Succeed())
+				g.Expect(workload.HasQuotaReservation(managerWl)).To(gomega.BeFalse())
+			}, behavioral.LongTimeout, behavioral.Interval).Should(gomega.Succeed())
 		})
 	})
 })
