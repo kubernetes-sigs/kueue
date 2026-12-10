@@ -1402,7 +1402,6 @@ func TestReconcileGenericJobStartErrors(t *testing.T) {
 
 	for name, tc := range cases {
 		t.Run(name, func(t *testing.T) {
-			features.SetFeatureGateDuringTest(t, features.WorkloadRequestUseMergePatch, true)
 			ctx, _ := utiltesting.ContextWithLog(t)
 			jobObj := testingjob.MakeJob(testJobName, testNS).UID(testJobName).Queue("queue").Suspend(true).Obj()
 			var genericJob GenericJob = (*job.Job)(jobObj)
