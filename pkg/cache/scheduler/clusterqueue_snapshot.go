@@ -98,6 +98,10 @@ type ClusterQueueSnapshot struct {
 
 	flavorsForProvReqACs sets.Set[kueue.ResourceFlavorReference]
 	hasMultiKueueAC      bool
+
+	// admittedThisCycle lets topology spreading see this cycle's admissions.
+	// It stays out of Workloads so the preemption candidates don't change.
+	admittedThisCycle []*kueue.Workload
 }
 
 // RGByResource returns the ResourceGroup which contains capacity

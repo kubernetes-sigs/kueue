@@ -1302,6 +1302,7 @@ func (s *Scheduler) admit(ctx context.Context, e *entry, cq *schdcache.ClusterQu
 	if err != nil {
 		return err
 	}
+	cq.RecordAdmittedThisCycle(cacheWl)
 
 	newWorkload := e.Obj.DeepCopy()
 	s.admissionRoutineWrapper.Run(func() {
