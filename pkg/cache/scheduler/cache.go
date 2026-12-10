@@ -177,7 +177,6 @@ type Cache struct {
 	// Tracks Workload's ClusterQueue assignment throughout its presence in the cache, which is when they reserve quota (`QuotaReserved=True`).
 	workloadAssignedQueues map[workload.Reference]kueue.ClusterQueueReference
 
-	// preemptionConfigs are shared with the snapshots, so they are replaced, never modified.
 	preemptionConfigs map[string]*kueuealpha.PreemptionConfig
 
 	// draBackedResources is the caller's, shared with the queue manager and written
@@ -1374,8 +1373,6 @@ func (c *Cache) ClusterQueuesUsingAdmissionCheck(ac kueue.AdmissionCheckReferenc
 	return cqs
 }
 
-// AddOrUpdatePreemptionConfig stores pc. The snapshots share it, so the caller must
-// not modify it afterwards.
 func (c *Cache) AddOrUpdatePreemptionConfig(pc *kueuealpha.PreemptionConfig) {
 	c.Lock()
 	defer c.Unlock()

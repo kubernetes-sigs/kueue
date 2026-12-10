@@ -75,9 +75,8 @@ type ClusterQueueSnapshot struct {
 	WorkloadsNotReady sets.Set[workload.Reference]
 	NamespaceSelector labels.Selector
 	Preemption        kueue.ClusterQueuePreemption
-	// PreemptionConfig is the PreemptionConfig named by PreemptionConfigName. It is
-	// shared with the Cache, so it must not be modified. It is nil when the Cache does
-	// not hold that PreemptionConfig.
+	// PreemptionConfig is a copy of the PreemptionConfig named by PreemptionConfigName,
+	// or nil when the Cache does not hold that PreemptionConfig.
 	PreemptionConfig *kueuealpha.PreemptionConfig
 	// PreemptionConfigName is the name of the PreemptionConfig referenced by the ClusterQueue.
 	// Only present when the ConfigurablePreemptions feature gate is enabled.
