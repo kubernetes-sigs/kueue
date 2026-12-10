@@ -20,6 +20,7 @@ from __future__ import annotations
 
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
+from datetime import datetime, timezone
 import re
 import shlex
 from typing import TYPE_CHECKING, Optional, Union
@@ -46,6 +47,67 @@ class ReleaseLogEntry:
     run_id: Optional[str]
     action_link: Optional[str]
     body: str
+
+
+@dataclass(frozen=True)
+class IssueComment:
+    """Minimal representation of a GitHub issue comment."""
+
+    id: int
+    body: str
+    created_at: Optional[datetime]
+    author: str = ""
+
+
+def parse_utc_timestamp(raw: Optional[str]) -> Optional[datetime]:
+    """Parse a GitHub ISO-8601 or Release Log UTC timestamp into a timezone-aware UTC datetime."""
+    if not raw:
+        return None
+    text = raw.strip()
+    if not text:
+        return None
+    try:
+        dt = datetime.fromisoformat(text.replace("Z", "+00:00"))
+        return dt.astimezone(timezone.utc) if dt.tzinfo else dt.replace(tzinfo=timezone.utc)
+    except ValueError:
+        pass
+    try:
+        return datetime.strptime(text, "%Y-%m-%d %H:%M:%S UTC").replace(tzinfo=timezone.utc)
+    except ValueError:
+        return None
+
+
+def comment_triggers_command(body: str, command: str) -> bool:
+    """Return True if an issue comment body contains `/<command>` as a standalone token."""
+    return bool(re.search(rf"(?:^|\s)/{re.escape(command)}(?:\s|$)", body))
+
+
+def find_unlogged_command_comment(
+    comments: list[IssueComment],
+    command: str,
+    before_entry: Optional[ReleaseLogEntry],
+    before_auth: Optional[ReleaseLogEntry],
+) -> Optional[IssueComment]:
+    """Return the latest `/<command>` comment posted after the last logged run, if any."""
+    cutoffs: list[datetime] = []
+    for entry in (before_entry, before_auth):
+        if entry is None:
+            continue
+        parsed = parse_utc_timestamp(entry.timestamp)
+        if parsed is None:
+            # A prior log entry exists without a parseable timestamp; cannot safely prove a comment is newer.
+            return None
+        cutoffs.append(parsed)
+    cutoff = max(cutoffs) if cutoffs else None
+
+    for comment in reversed(comments):
+        if not comment_triggers_command(comment.body, command):
+            continue
+        if cutoff is None:
+            return comment
+        if comment.created_at is not None and comment.created_at > cutoff:
+            return comment
+    return None
 
 
 @dataclass(frozen=True)
@@ -330,7 +392,11 @@ class ChatOpsStep(Step):
         return True
 
     def execute(
-        self, coordinator: ReleaseCoordinator, step_id: Optional[str] = None
+        self,
+        coordinator: ReleaseCoordinator,
+        step_id: Optional[str] = None,
+        *,
+        allow_attach_unlogged: bool = True,
     ) -> ChatOpsHandle:
         assert isinstance(self.command, str)
         sid = step_id or self.id
@@ -349,6 +415,31 @@ class ChatOpsStep(Step):
                 before_auth_entry=before_auth,
                 attached=True,
             )
+        if allow_attach_unlogged:
+            pending_comment = find_unlogged_command_comment(
+                coordinator.gh.list_issue_comments(coordinator.release_issue.number),
+                command,
+                before_entry,
+                before_auth,
+            )
+            if pending_comment is not None:
+                when = (
+                    f" at {pending_comment.created_at.strftime('%Y-%m-%d %H:%M:%S UTC')}"
+                    if pending_comment.created_at
+                    else ""
+                )
+                print(
+                    f"\nℹ️ Step [{sid}]: Found pending `/{command}` comment{when} — "
+                    "waiting for Release Log update instead of reposting."
+                )
+                return ChatOpsHandle(
+                    step_id=sid,
+                    step=self,
+                    command=command,
+                    before_entry=before_entry,
+                    before_auth_entry=before_auth,
+                    attached=False,
+                )
         print(f"\n▶ Step [{sid}]: Posting `/{command}` on #{coordinator.release_issue.number}...")
         coordinator.gh.post_comment(coordinator.release_issue.number, f"/{command}")
         return ChatOpsHandle(
@@ -367,7 +458,7 @@ class ChatOpsStep(Step):
         if chatops_log_succeeded(state, self):
             print(f"✅ Step [{step_id}] is already succeeded in Release Log — skipping.")
             return None
-        return self.execute(coordinator, step_id)
+        return self.execute(coordinator, step_id, allow_attach_unlogged=False)
 
 
 @dataclass(frozen=True)

@@ -108,6 +108,7 @@ from step import (
     AbortRelease,
     ChatOpsHandle,
     ChatOpsStep,
+    IssueComment,
     LocalScriptStep,
     ManualStep,
     ParsedStepState,
@@ -123,6 +124,7 @@ from step import (
     command_log_title,
     entry_is_newer,
     parse_pr_ref_text,
+    parse_utc_timestamp,
 )
 
 DEFAULT_REPO = "kubernetes-sigs/kueue"
@@ -496,6 +498,31 @@ class GitHubClient:
     def get_issue_body(self, issue_number: int) -> str:
         data = self._request("GET", self._url(f"/repos/{self.repo}/issues/{issue_number}"))
         return data.get("body") or ""
+
+    def list_issue_comments(self, issue_number: int) -> list[IssueComment]:
+        comments: list[IssueComment] = []
+        page = 1
+        while True:
+            items = self._request(
+                "GET",
+                self._url(
+                    f"/repos/{self.repo}/issues/{issue_number}/comments",
+                    query={"per_page": "100", "page": str(page)},
+                ),
+            ) or []
+            for item in items:
+                comments.append(
+                    IssueComment(
+                        id=int(item.get("id", 0)),
+                        body=str(item.get("body") or ""),
+                        created_at=parse_utc_timestamp(item.get("created_at")),
+                        author=str((item.get("user") or {}).get("login") or ""),
+                    )
+                )
+            if len(items) < 100:
+                break
+            page += 1
+        return comments
 
     def post_comment(self, issue_number: int, body: str) -> None:
         self._request(

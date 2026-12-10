@@ -87,6 +87,7 @@ class FakeGitHubClient:
         self.published_tags = published_tags or []
         self.fail_once_commands = set(fail_once_commands or ())
         self.comments: list[str] = []
+        self.issue_comments: list[rc.IssueComment] = []
         self.closed = False
         self.pr_states: dict[tuple[str, int], list[str]] = {}
         self.run_counter = 1000
@@ -104,6 +105,10 @@ class FakeGitHubClient:
         assert issue_number == self.issue_number
         self.get_body_calls += 1
         return self.body
+
+    def list_issue_comments(self, issue_number: int) -> list[rc.IssueComment]:
+        assert issue_number == self.issue_number
+        return list(self.issue_comments)
 
     def post_comment(self, issue_number: int, body: str) -> None:
         assert issue_number == self.issue_number
@@ -1673,6 +1678,113 @@ class CoordinatorFlowTests(unittest.TestCase):
         )
         with self.assertRaisesRegex(ValueError, "command"):
             rc.build_release_graph(bad_cmd, rc.parse_version("v0.20.8"))
+
+    def test_chatops_attaches_to_unlogged_comment_on_restart(self) -> None:
+        v = rc.parse_version("v0.20.8")
+        # Case A: No prior log entry, but /tag-release comment already exists -> attach without reposting.
+        body = make_ready_body(patch=True)
+        gh = FakeGitHubClient(body=body)
+        gh.issue_comments = [
+            rc.IssueComment(
+                id=1,
+                body="/tag-release",
+                created_at=rc.parse_utc_timestamp("2026-11-23T10:00:05Z"),
+                author="tester",
+            )
+        ]
+        graph = rc.build_release_graph(body, v)
+        step_6 = graph["6"]
+        assert isinstance(step_6, rc.ChatOpsStep)
+        coord = rc.ReleaseCoordinator(version=v, gh=gh, repo_root=REPO_ROOT, graph=graph)
+        coord.release_issue = rc.parse_release_issue(body, graph, number=gh.issue_number)
+        handle = step_6.execute(coord, "6")
+        self.assertEqual(gh.comments, [])
+        self.assertFalse(handle.attached)
+
+        # Case B: Prior failed log entry at 10:00:00 UTC + newer unlogged comment at 10:00:05Z
+        # -> attach without reposting, stay pending against old ❌ entry, succeed on newer ✅ entry.
+        failed_body = append_log_entry(
+            body,
+            "Tag release",
+            "❌ Earlier failure",
+            run_id="500",
+            ts="2026-11-23 10:00:00 UTC",
+        )
+        gh.body = failed_body
+        coord.release_issue = rc.parse_release_issue(failed_body, graph, number=gh.issue_number)
+        handle_b = step_6.execute(coord, "6")
+        self.assertEqual(gh.comments, [])
+        status, _ = handle_b.check(gh, coord.release_issue)
+        self.assertEqual(status, "pending")
+        ok_body = append_log_entry(
+            body,
+            "Tag release",
+            "✅ Tag created",
+            run_id="501",
+            ts="2026-11-23 10:00:10 UTC",
+        )
+        status, _ = handle_b.check(gh, rc.parse_release_issue(ok_body, graph, number=gh.issue_number))
+        self.assertEqual(status, "done")
+
+        # Case C: Prior failed log entry at 10:00:10 UTC is NEWER than comment at 10:00:05Z -> repost.
+        newer_failed_body = append_log_entry(
+            body,
+            "Tag release",
+            "❌ Failed after comment",
+            run_id="502",
+            ts="2026-11-23 10:00:10 UTC",
+        )
+        gh.body = newer_failed_body
+        coord.release_issue = rc.parse_release_issue(newer_failed_body, graph, number=gh.issue_number)
+        step_6.execute(coord, "6")
+        self.assertEqual(gh.comments, ["/tag-release"])
+
+        # Case D: Explicit retry() posts even if an unlogged comment exists.
+        gh.comments.clear()
+        gh.body = body
+        coord.release_issue = rc.parse_release_issue(body, graph, number=gh.issue_number)
+        step_6.retry(coord, "6")
+        self.assertEqual(gh.comments, ["/tag-release"])
+
+    def test_github_client_list_issue_comments(self) -> None:
+        class Handler(BaseHTTPRequestHandler):
+            def do_GET(self) -> None:
+                if self.path.startswith("/repos/o/r/issues/42/comments"):
+                    payload = [
+                        {
+                            "id": 101,
+                            "body": "/tag-release",
+                            "created_at": "2026-11-23T10:00:05Z",
+                            "user": {"login": "releaser"},
+                        }
+                    ]
+                    raw = json.dumps(payload).encode("utf-8")
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(raw)))
+                    self.end_headers()
+                    self.wfile.write(raw)
+                    return
+                self.send_response(404)
+                self.end_headers()
+
+            def log_message(self, format: str, *args: object) -> None:
+                return
+
+        server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            client = rc.GitHubClient(repo="o/r", api_url=f"http://127.0.0.1:{server.server_port}")
+            comments = client.list_issue_comments(42)
+            self.assertEqual(len(comments), 1)
+            self.assertEqual(comments[0].id, 101)
+            self.assertEqual(comments[0].body, "/tag-release")
+            self.assertEqual(comments[0].author, "releaser")
+            self.assertEqual(comments[0].created_at, rc.parse_utc_timestamp("2026-11-23T10:00:05Z"))
+        finally:
+            server.shutdown()
+            server.server_close()
 
 
 if __name__ == "__main__":

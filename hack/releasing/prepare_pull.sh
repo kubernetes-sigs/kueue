@@ -300,9 +300,44 @@ function prepare_local_branch() {
 # $1 - base branch
 # $2 - remote branch
 # $3 - pr name
+function find_open_pr() {
+  local rel
+  rel="$(basename "$1")"
+  local pr_num
+  pr_num=$(gh pr list \
+    --repo="${MAIN_REPO_ORG}/${MAIN_REPO_NAME}" \
+    --state open \
+    --base "${rel}" \
+    --head "${GITHUB_USER}:$2" \
+    --json number \
+    --jq '.[0].number // empty' 2>/dev/null || true)
+  if [[ -n "${pr_num}" ]]; then
+    printf '%s' "${pr_num}"
+    return 0
+  fi
+  gh pr list \
+    --repo="${MAIN_REPO_ORG}/${MAIN_REPO_NAME}" \
+    --state open \
+    --base "${rel}" \
+    --limit 100 \
+    --json number,title 2>/dev/null \
+    | python3 -c 'import json, sys; title = sys.argv[1]; prs = json.load(sys.stdin); print(next((p["number"] for p in prs if p.get("title") == title), ""))' "$3" || true
+}
+
+# $1 - base branch
+# $2 - remote branch
+# $3 - pr name
 function make_pr() {
   local rel
   rel="$(basename "$1")"
+
+  local existing_pr
+  existing_pr="$(find_open_pr "$1" "$2" "$3")"
+  if [[ -n "${existing_pr}" ]]; then
+    echo
+    echo "+++ Reusing existing open PR #${existing_pr} (${3}); skipping gh pr create."
+    return 0
+  fi
 
   echo
   echo "+++ Creating a pull request on GitHub at ${GITHUB_USER}:$2 for ${rel}"
@@ -365,10 +400,14 @@ if [[ "$TARGET" == "all" || "$TARGET" == "release" ]]; then
   # A dry run with --target all must still prepare the main branch below.
   if [[ -z "${DRY_RUN}" ]]; then
     push_and_create_pr "${RELEASE_BRANCH}" "${PREPARE_RELEASE_BRANCH}" "${PREPARE_RELEASE_BRANCH_UNIQUE}" "${PREPARE_RELEASE_PR_NAME}"
-    PREPARE_RELEASE_PR_NUMBER=$(gh pr list --repo="${MAIN_REPO_ORG}/${MAIN_REPO_NAME}" | grep "${PREPARE_RELEASE_PR_NAME}" | awk '{print $1}' || true)
+    PREPARE_RELEASE_PR_NUMBER="$(find_open_pr "${RELEASE_BRANCH}" "${PREPARE_RELEASE_BRANCH}" "${PREPARE_RELEASE_PR_NAME}")"
     if [ -n "$PREPARE_RELEASE_PR_NUMBER" ]; then
       RELEASE_ISSUE_BODY=${RELEASE_ISSUE_BODY//<!-- PREPARE_PULL_RELEASE -->/#${PREPARE_RELEASE_PR_NUMBER}}
-      RELEASE_ISSUE_BODY=$(printf '%s' "${RELEASE_ISSUE_BODY}" | python3 -c "${MARK_STEP_DONE_PY}" prepare-pull-release)
+      UPDATED_BODY=$(printf '%s' "${RELEASE_ISSUE_BODY}" | python3 -c "${MARK_STEP_DONE_PY}" prepare-pull-release) || {
+        echo "!!! Warning: failed to mark step prepare-pull-release done; continuing with PR link update." >&2
+        UPDATED_BODY="${RELEASE_ISSUE_BODY}"
+      }
+      RELEASE_ISSUE_BODY="${UPDATED_BODY}"
       printf '%s' "${RELEASE_ISSUE_BODY}" | gh issue edit "${RELEASE_ISSUE_NUMBER}" --body-file - --repo="${MAIN_REPO_ORG}/${MAIN_REPO_NAME}" || {
         echo "!!! Failed to edit release issue \"${RELEASE_ISSUE_NAME}\": gh issue edit command failed."
       }
@@ -394,10 +433,14 @@ if [[ "$TARGET" == "all" || "$TARGET" == "main" ]]; then
   fi
 
   push_and_create_pr main "${UPDATE_MAIN_WITH_LATEST_BRANCH}" "${UPDATE_MAIN_WITH_LATEST_BRANCH_UNIQUE}" "${UPDATE_MAIN_WITH_LATEST_PR_NAME}"
-  PREPARE_MAIN_PR_NUMBER=$(gh pr list --repo="${MAIN_REPO_ORG}/${MAIN_REPO_NAME}" | grep "${UPDATE_MAIN_WITH_LATEST_PR_NAME}" | awk '{print $1}' || true)
+  PREPARE_MAIN_PR_NUMBER="$(find_open_pr main "${UPDATE_MAIN_WITH_LATEST_BRANCH}" "${UPDATE_MAIN_WITH_LATEST_PR_NAME}")"
   if [ -n "$PREPARE_MAIN_PR_NUMBER" ]; then
     RELEASE_ISSUE_BODY=${RELEASE_ISSUE_BODY//<!-- PREPARE_PULL_MAIN -->/#${PREPARE_MAIN_PR_NUMBER}}
-    RELEASE_ISSUE_BODY=$(printf '%s' "${RELEASE_ISSUE_BODY}" | python3 -c "${MARK_STEP_DONE_PY}" prepare-pull-main)
+    UPDATED_BODY=$(printf '%s' "${RELEASE_ISSUE_BODY}" | python3 -c "${MARK_STEP_DONE_PY}" prepare-pull-main) || {
+      echo "!!! Warning: failed to mark step prepare-pull-main done; continuing with PR link update." >&2
+      UPDATED_BODY="${RELEASE_ISSUE_BODY}"
+    }
+    RELEASE_ISSUE_BODY="${UPDATED_BODY}"
     printf '%s' "${RELEASE_ISSUE_BODY}" | gh issue edit "${RELEASE_ISSUE_NUMBER}" --body-file - --repo="${MAIN_REPO_ORG}/${MAIN_REPO_NAME}" || {
       echo "!!! Failed to edit release issue \"${RELEASE_ISSUE_NAME}\": gh issue edit command failed."
     }
