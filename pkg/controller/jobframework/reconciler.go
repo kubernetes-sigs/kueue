@@ -713,8 +713,8 @@ func (r *JobReconciler) reconcileOnHold(ctx context.Context, job GenericJob, wl 
 		return false, ctrl.Result{}, nil
 	}
 	if jobOnHold.IsOnHold() {
-		// A deactivated Workload is handled as evicted, so that the retention
-		// policy for deactivated Workloads still applies.
+		// Leave a deactivated (spec.active: false) Workload to reconcileEvicted,
+		// so that afterDeactivatedByKueue can still delete the job.
 		if wl != nil && !workload.IsActive(wl) {
 			return false, ctrl.Result{}, nil
 		}
