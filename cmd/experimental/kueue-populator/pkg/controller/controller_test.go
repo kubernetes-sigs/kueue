@@ -686,8 +686,8 @@ func TestMapClusterQueueToNamespaces(t *testing.T) {
 				Spec: kueue.ClusterQueueSpec{NamespaceSelector: &metav1.LabelSelector{}},
 			},
 			want: []reconcile.Request{
-				{NamespacedName: types.NamespacedName{Name: "ns-eng"}},
-				{NamespacedName: types.NamespacedName{Name: "ns-ops"}},
+				{Name: "ns-eng"},
+				{Name: "ns-ops"},
 			},
 		},
 		"NamespaceSelector matches labeled namespaces": {
@@ -698,7 +698,7 @@ func TestMapClusterQueueToNamespaces(t *testing.T) {
 				},
 			},
 			want: []reconcile.Request{
-				{NamespacedName: types.NamespacedName{Name: "ns-eng"}},
+				{Name: "ns-eng"},
 			},
 		},
 	}
