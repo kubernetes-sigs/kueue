@@ -313,9 +313,8 @@ func createExecutorPod(ctx context.Context, k8sClient client.Client, sparkApp *s
 }
 
 // setAppStatus emulates the Spark Operator, which mirrors the driver state into the
-// SparkApplication status in production. envtest runs no Spark Operator. Kueue reads the
-// executor pods rather than status.executorState, so each executor state only sets the phase
-// of its pod, which is updated before the status.
+// SparkApplication status in production. envtest runs no Spark Operator. Each executor
+// state sets the phase of an executor pod.
 func setAppStatus(ctx context.Context, k8sClient client.Client, sparkApp *sparkv1beta2.SparkApplication, state sparkv1beta2.ApplicationStateType, executors ...sparkv1beta2.ExecutorState) {
 	ginkgo.GinkgoHelper()
 	for i, st := range executors {
