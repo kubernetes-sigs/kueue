@@ -263,13 +263,18 @@ func TestTopologySpreadCountsAdmittedThisCycle(t *testing.T) {
 	cases := map[string]struct {
 		inSnapshot *kueue.Workload
 		admitted   *kueue.Workload
-		want       map[utiltas.TopologyDomainID]int32
+		// removedFromSnapshot deletes inSnapshot from Workloads after it is
+		// recorded.
+		removedFromSnapshot bool
+		wantTotal           int32
+		want                map[utiltas.TopologyDomainID]int32
 	}{
 		"admitted earlier in the cycle": {
 			admitted: makeSpreadCountsWorkload("wl-1", "ns", "main", []spreadCountsPodSetPlacement{
 				{name: "a", group: "group-a", node: "n3"},
 			}),
-			want: map[utiltas.TopologyDomainID]int32{"b2": 1, "b2,r2": 1},
+			wantTotal: 1,
+			want:      map[utiltas.TopologyDomainID]int32{"b2": 1, "b2,r2": 1},
 		},
 		"second pass places a delayed topology request": {
 			inSnapshot: utiltestingapi.MakeWorkload("wl-1", "ns").
@@ -282,7 +287,8 @@ func TestTopologySpreadCountsAdmittedThisCycle(t *testing.T) {
 			admitted: makeSpreadCountsWorkload("wl-1", "ns", "main", []spreadCountsPodSetPlacement{
 				{name: "a", group: "group-a", node: "n3"},
 			}),
-			want: map[utiltas.TopologyDomainID]int32{"b2": 1, "b2,r2": 1},
+			wantTotal: 1,
+			want:      map[utiltas.TopologyDomainID]int32{"b2": 1, "b2,r2": 1},
 		},
 		"second pass replaces the placement": {
 			inSnapshot: makeSpreadCountsWorkload("wl-1", "ns", "main", []spreadCountsPodSetPlacement{
@@ -291,7 +297,18 @@ func TestTopologySpreadCountsAdmittedThisCycle(t *testing.T) {
 			admitted: makeSpreadCountsWorkload("wl-1", "ns", "main", []spreadCountsPodSetPlacement{
 				{name: "a", group: "group-a", node: "n3"},
 			}),
-			want: map[utiltas.TopologyDomainID]int32{"b2": 1, "b2,r2": 1},
+			wantTotal: 1,
+			want:      map[utiltas.TopologyDomainID]int32{"b2": 1, "b2,r2": 1},
+		},
+		"a readmitted Workload removed from the snapshot is not counted": {
+			inSnapshot: makeSpreadCountsWorkload("wl-1", "ns", "main", []spreadCountsPodSetPlacement{
+				{name: "a", group: "group-a", node: "n1"},
+			}),
+			admitted: makeSpreadCountsWorkload("wl-1", "ns", "main", []spreadCountsPodSetPlacement{
+				{name: "a", group: "group-a", node: "n3"},
+			}),
+			removedFromSnapshot: true,
+			want:                map[utiltas.TopologyDomainID]int32{},
 		},
 	}
 	for name, tc := range cases {
@@ -320,11 +337,14 @@ func TestTopologySpreadCountsAdmittedThisCycle(t *testing.T) {
 				cq.Workloads[workload.Key(tc.inSnapshot)] = workload.NewInfo(log, tc.inSnapshot)
 			}
 			cq.RecordAdmittedThisCycle(tc.admitted)
+			if tc.removedFromSnapshot {
+				delete(cq.Workloads, workload.Key(tc.inSnapshot))
+			}
 
 			requests := FlavorTASRequests{{PodSet: &incomingObj.Spec.PodSets[0], PodSetGroupName: new("group-a")}}
 			got := cq.topologySpreadCountsForFlavor(incoming, spreadCountsTestFlavor, requests)
 			want := PodSetGroupNameToTreeCount{
-				spreadKeyForGroupName("group-a"): {Total: 1, ByDomain: tc.want},
+				spreadKeyForGroupName("group-a"): {Total: tc.wantTotal, ByDomain: tc.want},
 			}
 			if diff := cmp.Diff(want, got); diff != "" {
 				t.Errorf("topologySpreadCountsForFlavor() mismatch (-want +got):\n%s", diff)
