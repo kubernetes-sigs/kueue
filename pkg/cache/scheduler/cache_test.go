@@ -3691,9 +3691,12 @@ var ignoreLendable = cmpopts.IgnoreFields(resourceNode{}, "Lendable")
 
 func TestCohortCycles(t *testing.T) {
 	testCases := map[string]struct {
-		initialCohorts []*kueue.Cohort
-		cohort         *kueue.Cohort
-		wantErr        error
+		initialCohorts      []*kueue.Cohort
+		cyclicCohorts       []*kueue.Cohort
+		cohort              *kueue.Cohort
+		wantErr             error
+		wantBeforeResources map[kueue.CohortReference]resourceNode
+		wantAfterResources  map[kueue.CohortReference]resourceNode
 	}{
 		"self cycle": {
 			cohort:  utiltestingapi.MakeCohort("cohort").Parent("cohort").Obj(),
@@ -3721,30 +3724,148 @@ func TestCohortCycles(t *testing.T) {
 			},
 			cohort: utiltestingapi.MakeCohort("cohort").Parent("root1").Obj(),
 		},
+		"update cohort to create cycle fails": {
+			initialCohorts: []*kueue.Cohort{
+				utiltestingapi.MakeCohort("cohort-a").Parent("cohort-b").Obj(),
+				utiltestingapi.MakeCohort("cohort-b").Obj(),
+			},
+			cohort:  utiltestingapi.MakeCohort("cohort-b").Parent("cohort-a").Obj(),
+			wantErr: ErrCohortHasCycle,
+		},
+		"cohort switching cohorts updates both cohort trees": {
+			initialCohorts: []*kueue.Cohort{
+				utiltestingapi.MakeCohort("root1").Obj(),
+				utiltestingapi.MakeCohort("root2").Obj(),
+				utiltestingapi.MakeCohort("cohort").Parent("root1").
+					ResourceGroup(*utiltestingapi.MakeFlavorQuotas("arm").Resource(corev1.ResourceCPU, "10").Obj()).Obj(),
+			},
+			wantBeforeResources: map[kueue.CohortReference]resourceNode{
+				"root1": {
+					Quotas: map[resources.FlavorResource]ResourceQuota{},
+					SubtreeQuota: resources.FlavorResourceQuantities{
+						{Flavor: "arm", Resource: corev1.ResourceCPU}: resources.NewAmount(10_000),
+					},
+					Usage: resources.FlavorResourceQuantities{},
+				},
+				"root2": {
+					Quotas:       map[resources.FlavorResource]ResourceQuota{},
+					SubtreeQuota: resources.FlavorResourceQuantities{},
+					Usage:        resources.FlavorResourceQuantities{},
+				},
+			},
+			cohort: utiltestingapi.MakeCohort("cohort").Parent("root2").
+				ResourceGroup(*utiltestingapi.MakeFlavorQuotas("arm").Resource(corev1.ResourceCPU, "10").Obj()).Obj(),
+			wantAfterResources: map[kueue.CohortReference]resourceNode{
+				"root1": {
+					Quotas:       map[resources.FlavorResource]ResourceQuota{},
+					SubtreeQuota: resources.FlavorResourceQuantities{},
+					Usage:        resources.FlavorResourceQuantities{},
+				},
+				"root2": {
+					Quotas: map[resources.FlavorResource]ResourceQuota{},
+					SubtreeQuota: resources.FlavorResourceQuantities{
+						{Flavor: "arm", Resource: corev1.ResourceCPU}: resources.NewAmount(10_000),
+					},
+					Usage: resources.FlavorResourceQuantities{},
+				},
+			},
+		},
+		"cohort leaving cohort with cycle successfully updates new cohort": {
+			initialCohorts: []*kueue.Cohort{
+				utiltestingapi.MakeCohort("root").Obj(),
+			},
+			cyclicCohorts: []*kueue.Cohort{
+				utiltestingapi.MakeCohort("cycle-root").Parent("cycle-root").Obj(),
+				utiltestingapi.MakeCohort("cohort").Parent("cycle-root").
+					ResourceGroup(*utiltestingapi.MakeFlavorQuotas("arm").Resource(corev1.ResourceCPU, "10").Obj()).Obj(),
+			},
+			cohort: utiltestingapi.MakeCohort("cohort").Parent("root").
+				ResourceGroup(*utiltestingapi.MakeFlavorQuotas("arm").Resource(corev1.ResourceCPU, "10").Obj()).Obj(),
+			wantAfterResources: map[kueue.CohortReference]resourceNode{
+				"root": {
+					Quotas: map[resources.FlavorResource]ResourceQuota{},
+					SubtreeQuota: resources.FlavorResourceQuantities{
+						{Flavor: "arm", Resource: corev1.ResourceCPU}: resources.NewAmount(10_000),
+					},
+					Usage: resources.FlavorResourceQuantities{},
+				},
+			},
+		},
+		"cohort joining cohort with cycle successfully updates old cohort": {
+			initialCohorts: []*kueue.Cohort{
+				utiltestingapi.MakeCohort("root").Obj(),
+				utiltestingapi.MakeCohort("cohort").Parent("root").
+					ResourceGroup(*utiltestingapi.MakeFlavorQuotas("arm").Resource(corev1.ResourceCPU, "10").Obj()).Obj(),
+			},
+			cyclicCohorts: []*kueue.Cohort{
+				utiltestingapi.MakeCohort("cycle-root").Parent("cycle-root").Obj(),
+			},
+			wantBeforeResources: map[kueue.CohortReference]resourceNode{
+				"root": {
+					Quotas: map[resources.FlavorResource]ResourceQuota{},
+					SubtreeQuota: resources.FlavorResourceQuantities{
+						{Flavor: "arm", Resource: corev1.ResourceCPU}: resources.NewAmount(10_000),
+					},
+					Usage: resources.FlavorResourceQuantities{},
+				},
+			},
+			cohort: utiltestingapi.MakeCohort("cohort").Parent("cycle-root").
+				ResourceGroup(*utiltestingapi.MakeFlavorQuotas("arm").Resource(corev1.ResourceCPU, "10").Obj()).Obj(),
+			wantErr: ErrCohortHasCycle,
+			wantAfterResources: map[kueue.CohortReference]resourceNode{
+				"root": {
+					Quotas:       map[resources.FlavorResource]ResourceQuota{},
+					SubtreeQuota: resources.FlavorResourceQuantities{},
+					Usage:        resources.FlavorResourceQuantities{},
+				},
+			},
+		},
 	}
 
 	for name, tc := range testCases {
 		t.Run(name, func(t *testing.T) {
 			cache := New(utiltesting.NewFakeClient())
 
+			assertResources := func(when string, wantMap map[kueue.CohortReference]resourceNode) {
+				t.Helper()
+				for cohortName, wantResource := range wantMap {
+					cohort := cache.hm.Cohort(cohortName)
+					if cohort == nil {
+						t.Fatalf("%s: cohort %q not found", when, cohortName)
+					}
+					if diff := cmp.Diff(wantResource, cohort.getResourceNode(), ignoreLendable); diff != "" {
+						t.Errorf("%s: unexpected resource for cohort %q (-want,+got):\n%s", when, cohortName, diff)
+					}
+				}
+			}
+
 			for _, cohort := range tc.initialCohorts {
 				if err := cache.AddOrUpdateCohort(cohort); err != nil {
 					t.Fatalf("setup failed to add initial cohort %q: %v", cohort.Name, err)
 				}
 			}
+			for _, cohort := range tc.cyclicCohorts {
+				if err := cache.AddOrUpdateCohort(cohort); !errors.Is(err, ErrCohortHasCycle) {
+					t.Fatalf("setup expected ErrCohortHasCycle for cohort %q, got: %v", cohort.Name, err)
+				}
+			}
+
+			assertResources("before update", tc.wantBeforeResources)
 
 			err := cache.AddOrUpdateCohort(tc.cohort)
 			if diff := cmp.Diff(tc.wantErr, err, cmpopts.EquateErrors()); diff != "" {
 				t.Errorf("Unexpected error (-want/+got)\n%s", diff)
 			}
+
+			assertResources("after update", tc.wantAfterResources)
 		})
 	}
 }
 
 func TestCohortCyclesWithClusterQueue(t *testing.T) {
 	type cqReadiness struct {
-		status metav1.ConditionStatus
-		reason string
+		Status metav1.ConditionStatus
+		Reason string
 	}
 
 	testCases := map[string]struct {
@@ -3764,8 +3885,8 @@ func TestCohortCyclesWithClusterQueue(t *testing.T) {
 			},
 			initialCQ: utiltestingapi.MakeClusterQueue("cq").Cohort("cohort").Obj(),
 			wantBeforeReadiness: &cqReadiness{
-				status: metav1.ConditionTrue,
-				reason: kueue.ClusterQueueActiveReasonReady,
+				Status: metav1.ConditionTrue,
+				Reason: kueue.ClusterQueueActiveReasonReady,
 			},
 		},
 		"clusterqueue becomes inactive until cohort cycle is resolved": {
@@ -3778,13 +3899,13 @@ func TestCohortCyclesWithClusterQueue(t *testing.T) {
 			},
 			initialCQ: utiltestingapi.MakeClusterQueue("cq").Cohort("cohort-a").Obj(),
 			wantBeforeReadiness: &cqReadiness{
-				status: metav1.ConditionFalse,
-				reason: kueue.ClusterQueueActiveReasonCohortCycleDetected,
+				Status: metav1.ConditionFalse,
+				Reason: kueue.ClusterQueueActiveReasonCohortCycleDetected,
 			},
 			deleteCohort: "cohort-c",
 			wantAfterReadiness: &cqReadiness{
-				status: metav1.ConditionTrue,
-				reason: kueue.ClusterQueueActiveReasonReady,
+				Status: metav1.ConditionTrue,
+				Reason: kueue.ClusterQueueActiveReasonReady,
 			},
 		},
 		"clusterqueue leaving cohort with cycle successfully updates new cohort": {
@@ -3871,8 +3992,8 @@ func TestCohortCyclesWithClusterQueue(t *testing.T) {
 					return
 				}
 				gotStatus, gotReason, _ := cache.ClusterQueueReadiness(cqName)
-				if gotStatus != want.status || gotReason != want.reason {
-					t.Errorf("ClusterQueue readiness %s = (%s, %q), want (%s, %q)", when, gotStatus, gotReason, want.status, want.reason)
+				if diff := cmp.Diff(*want, cqReadiness{Status: gotStatus, Reason: gotReason}); diff != "" {
+					t.Errorf("Unexpected readiness %s (-want,+got):\n%s", when, diff)
 				}
 			}
 
@@ -3919,153 +4040,6 @@ func TestCohortCyclesWithClusterQueue(t *testing.T) {
 
 			assertReadiness("after operation", cqName, tc.wantAfterReadiness)
 			assertResources("after operation", tc.wantAfterResources)
-		})
-	}
-}
-
-func TestCohortCyclesWithUpdate(t *testing.T) {
-	testCases := map[string]struct {
-		initialCohorts      []*kueue.Cohort
-		cyclicCohorts       []*kueue.Cohort
-		updateCohort        *kueue.Cohort
-		wantErr             error
-		wantBeforeResources map[kueue.CohortReference]resourceNode
-		wantAfterResources  map[kueue.CohortReference]resourceNode
-	}{
-		"update cohort to create cycle fails": {
-			initialCohorts: []*kueue.Cohort{
-				utiltestingapi.MakeCohort("cohort-a").Parent("cohort-b").Obj(),
-				utiltestingapi.MakeCohort("cohort-b").Obj(),
-			},
-			updateCohort: utiltestingapi.MakeCohort("cohort-b").Parent("cohort-a").Obj(),
-			wantErr:      ErrCohortHasCycle,
-		},
-		"cohort switching cohorts updates both cohort trees": {
-			initialCohorts: []*kueue.Cohort{
-				utiltestingapi.MakeCohort("root1").Obj(),
-				utiltestingapi.MakeCohort("root2").Obj(),
-				utiltestingapi.MakeCohort("cohort").Parent("root1").
-					ResourceGroup(*utiltestingapi.MakeFlavorQuotas("arm").Resource(corev1.ResourceCPU, "10").Obj()).Obj(),
-			},
-			wantBeforeResources: map[kueue.CohortReference]resourceNode{
-				"root1": {
-					Quotas: map[resources.FlavorResource]ResourceQuota{},
-					SubtreeQuota: resources.FlavorResourceQuantities{
-						{Flavor: "arm", Resource: corev1.ResourceCPU}: resources.NewAmount(10_000),
-					},
-					Usage: resources.FlavorResourceQuantities{},
-				},
-				"root2": {
-					Quotas:       map[resources.FlavorResource]ResourceQuota{},
-					SubtreeQuota: resources.FlavorResourceQuantities{},
-					Usage:        resources.FlavorResourceQuantities{},
-				},
-			},
-			updateCohort: utiltestingapi.MakeCohort("cohort").Parent("root2").
-				ResourceGroup(*utiltestingapi.MakeFlavorQuotas("arm").Resource(corev1.ResourceCPU, "10").Obj()).Obj(),
-			wantAfterResources: map[kueue.CohortReference]resourceNode{
-				"root1": {
-					Quotas:       map[resources.FlavorResource]ResourceQuota{},
-					SubtreeQuota: resources.FlavorResourceQuantities{},
-					Usage:        resources.FlavorResourceQuantities{},
-				},
-				"root2": {
-					Quotas: map[resources.FlavorResource]ResourceQuota{},
-					SubtreeQuota: resources.FlavorResourceQuantities{
-						{Flavor: "arm", Resource: corev1.ResourceCPU}: resources.NewAmount(10_000),
-					},
-					Usage: resources.FlavorResourceQuantities{},
-				},
-			},
-		},
-		"cohort leaving cohort with cycle successfully updates new cohort": {
-			initialCohorts: []*kueue.Cohort{
-				utiltestingapi.MakeCohort("root").Obj(),
-			},
-			cyclicCohorts: []*kueue.Cohort{
-				utiltestingapi.MakeCohort("cycle-root").Parent("cycle-root").Obj(),
-				utiltestingapi.MakeCohort("cohort").Parent("cycle-root").
-					ResourceGroup(*utiltestingapi.MakeFlavorQuotas("arm").Resource(corev1.ResourceCPU, "10").Obj()).Obj(),
-			},
-			updateCohort: utiltestingapi.MakeCohort("cohort").Parent("root").
-				ResourceGroup(*utiltestingapi.MakeFlavorQuotas("arm").Resource(corev1.ResourceCPU, "10").Obj()).Obj(),
-			wantAfterResources: map[kueue.CohortReference]resourceNode{
-				"root": {
-					Quotas: map[resources.FlavorResource]ResourceQuota{},
-					SubtreeQuota: resources.FlavorResourceQuantities{
-						{Flavor: "arm", Resource: corev1.ResourceCPU}: resources.NewAmount(10_000),
-					},
-					Usage: resources.FlavorResourceQuantities{},
-				},
-			},
-		},
-		"cohort joining cohort with cycle successfully updates old cohort": {
-			initialCohorts: []*kueue.Cohort{
-				utiltestingapi.MakeCohort("root").Obj(),
-				utiltestingapi.MakeCohort("cohort").Parent("root").
-					ResourceGroup(*utiltestingapi.MakeFlavorQuotas("arm").Resource(corev1.ResourceCPU, "10").Obj()).Obj(),
-			},
-			cyclicCohorts: []*kueue.Cohort{
-				utiltestingapi.MakeCohort("cycle-root").Parent("cycle-root").Obj(),
-			},
-			wantBeforeResources: map[kueue.CohortReference]resourceNode{
-				"root": {
-					Quotas: map[resources.FlavorResource]ResourceQuota{},
-					SubtreeQuota: resources.FlavorResourceQuantities{
-						{Flavor: "arm", Resource: corev1.ResourceCPU}: resources.NewAmount(10_000),
-					},
-					Usage: resources.FlavorResourceQuantities{},
-				},
-			},
-			updateCohort: utiltestingapi.MakeCohort("cohort").Parent("cycle-root").
-				ResourceGroup(*utiltestingapi.MakeFlavorQuotas("arm").Resource(corev1.ResourceCPU, "10").Obj()).Obj(),
-			wantErr: ErrCohortHasCycle,
-			wantAfterResources: map[kueue.CohortReference]resourceNode{
-				"root": {
-					Quotas:       map[resources.FlavorResource]ResourceQuota{},
-					SubtreeQuota: resources.FlavorResourceQuantities{},
-					Usage:        resources.FlavorResourceQuantities{},
-				},
-			},
-		},
-	}
-
-	for name, tc := range testCases {
-		t.Run(name, func(t *testing.T) {
-			cache := New(utiltesting.NewFakeClient())
-
-			assertResources := func(when string, wantMap map[kueue.CohortReference]resourceNode) {
-				t.Helper()
-				for cohortName, wantResource := range wantMap {
-					cohort := cache.hm.Cohort(cohortName)
-					if cohort == nil {
-						t.Fatalf("%s: cohort %q not found", when, cohortName)
-					}
-					if diff := cmp.Diff(wantResource, cohort.getResourceNode(), ignoreLendable); diff != "" {
-						t.Errorf("%s: unexpected resource for cohort %q (-want,+got):\n%s", when, cohortName, diff)
-					}
-				}
-			}
-
-			for _, cohort := range tc.initialCohorts {
-				if err := cache.AddOrUpdateCohort(cohort); err != nil {
-					t.Fatalf("setup failed to add initial cohort %q: %v", cohort.Name, err)
-				}
-			}
-			for _, cohort := range tc.cyclicCohorts {
-				if err := cache.AddOrUpdateCohort(cohort); !errors.Is(err, ErrCohortHasCycle) {
-					t.Fatalf("setup expected ErrCohortHasCycle for cohort %q, got: %v", cohort.Name, err)
-				}
-			}
-
-			assertResources("before update", tc.wantBeforeResources)
-
-			err := cache.AddOrUpdateCohort(tc.updateCohort)
-			if diff := cmp.Diff(tc.wantErr, err, cmpopts.EquateErrors()); diff != "" {
-				t.Errorf("Unexpected error (-want/+got)\n%s", diff)
-			}
-
-			assertResources("after update", tc.wantAfterResources)
 		})
 	}
 }
