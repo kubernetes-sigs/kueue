@@ -239,8 +239,8 @@ func TestHeap_GetByKey(t *testing.T) {
 func TestHeap_List(t *testing.T) {
 	h := New(testHeapObjectKeyFunc, compareInts)
 	list := h.List()
-	if len(list) != 0 {
-		t.Errorf("expected an empty list")
+	if diff := cmp.Diff([]*testHeapObject(nil), list, cmpopts.EquateEmpty()); diff != "" {
+		t.Errorf("Unexpected list (-want,+got):\n%s", diff)
 	}
 
 	wantHeaps := []*testHeapObject{
