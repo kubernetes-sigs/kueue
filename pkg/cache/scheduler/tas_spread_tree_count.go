@@ -61,12 +61,24 @@ func WithSpreadCountsSimulateEmpty(simulateEmpty bool) TopologySpreadCountsOptio
 }
 
 // RecordAdmittedThisCycle makes topology spreading count a Workload admitted
-// earlier in the same cycle.
+// earlier in the same cycle, assuming its admission write succeeds. Call it
+// outside removal simulations: it checks Workloads to spot readmissions.
 func (c *ClusterQueueSnapshot) RecordAdmittedThisCycle(wl *kueue.Workload) {
 	if !features.Enabled(features.TASTopologySpreading) {
 		return
 	}
-	c.admittedThisCycle = append(c.admittedThisCycle, wl)
+	key := workload.Key(wl)
+	if _, readmitted := c.Workloads[key]; readmitted {
+		if c.readmittedThisCycle == nil {
+			c.readmittedThisCycle = make(map[workload.Reference]*kueue.Workload)
+		}
+		c.readmittedThisCycle[key] = wl
+		return
+	}
+	if c.admittedThisCycle == nil {
+		c.admittedThisCycle = make(map[workload.Reference]*kueue.Workload)
+	}
+	c.admittedThisCycle[key] = wl
 }
 
 // topologySpreadCountsForFlavor counts, for a single flavor, how many
@@ -118,13 +130,6 @@ func (c *ClusterQueueSnapshot) topologySpreadCountsForFlavor(
 	// domain it is running in and ban itself from staying there.
 	selfKey := workload.Key(wl.Obj)
 
-	// For a Workload readmitted by a second pass, this cycle's copy has the
-	// current placement and replaces the snapshot's outdated one.
-	admittedThisCycle := make(map[workload.Reference]*kueue.Workload, len(c.admittedThisCycle))
-	for _, admitted := range c.admittedThisCycle {
-		admittedThisCycle[workload.Key(admitted)] = admitted
-	}
-
 	for groupKey, counts := range groupCounts {
 		spec := wl.TopologySpreading[groupKey]
 		selector := spec.Selector()
@@ -146,12 +151,13 @@ func (c *ClusterQueueSnapshot) topologySpreadCountsForFlavor(
 			}
 		}
 		for key, existing := range c.Workloads {
-			if _, readmitted := admittedThisCycle[key]; readmitted {
-				continue
+			obj := existing.Obj
+			if readmitted, ok := c.readmittedThisCycle[key]; ok {
+				obj = readmitted
 			}
-			count(key, existing.Obj)
+			count(key, obj)
 		}
-		for key, admitted := range admittedThisCycle {
+		for key, admitted := range c.admittedThisCycle {
 			count(key, admitted)
 		}
 	}
