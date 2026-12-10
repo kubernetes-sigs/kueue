@@ -71,7 +71,7 @@ Kueue controls the `spec.suspend` field of the RayCluster. When a RayCluster is 
 
 {{< feature-state state="alpha" for_version="v0.22" >}}
 
-KubeRay v1.8 and later can suspend a RayCluster that has no Ray driver connected. With `spec.idleTerminationOptions` and the `Suspend` policy, the Ray autoscaler sets `spec.idleSuspend` to `true` and KubeRay deletes the Pods.
+KubeRay v1.8 and later can suspend a RayCluster that has no Ray driver connected. With `spec.idleTerminationOptions` and the `Suspend` policy, the Ray autoscaler sets `spec.idleSuspend` to `true` and KubeRay deletes the Pods. See [KubeRay idle termination](https://docs.ray.io/en/master/kuberay/user-guides/idle-termination.html) for configuration details.
 
 KubeRay accepts `spec.idleTerminationOptions` only when the RayCluster uses in-tree autoscaling (`spec.enableInTreeAutoscaling: true`), the v2 autoscaler (`spec.autoscalerOptions.version: v2`), and Ray 2.60.0 or later. In Kueue, in-tree autoscaling requires an elastic RayCluster, see [Limitations](#d-limitations).
 
