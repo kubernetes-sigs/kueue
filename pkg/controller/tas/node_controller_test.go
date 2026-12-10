@@ -1633,10 +1633,10 @@ func TestNodeHostnameChangeReconcilesOldAndNewHostname(t *testing.T) {
 		t.Fatal("Node hostname change should pass the update predicate")
 	}
 	queue := &recordingQueue{}
+	// Exercise the same mapped handler used by SetupWithManager.
 	nodeHostnameEventHandler().Update(ctx, updateEvent, queue)
 	if diff := cmp.Diff([]string{oldHostname, newHostname}, queue.added); diff != "" {
-		t.Fatalf("Unexpected hostname reconcile requests (-want/+got):
-%s", diff)
+		t.Fatalf("Unexpected hostname reconcile requests (-want/+got):\n%s", diff)
 	}
 	if err := cl.Update(ctx, updatedReadyNode); err != nil {
 		t.Fatalf("Failed to update Node hostname: %v", err)
@@ -1651,8 +1651,7 @@ func TestNodeHostnameChangeReconcilesOldAndNewHostname(t *testing.T) {
 		t.Fatalf("Failed to get workload after hostname-change reconcile: %v", err)
 	}
 	if diff := cmp.Diff([]kueue.UnhealthyNode{{Name: oldHostname}}, gotWorkload.Status.UnhealthyNodes); diff != "" {
-		t.Errorf("Unexpected unhealthy nodes after hostname change (-want/+got):
-%s", diff)
+		t.Errorf("Unexpected unhealthy nodes after hostname change (-want/+got):\n%s", diff)
 	}
 }
 
