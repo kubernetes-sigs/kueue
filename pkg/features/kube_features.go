@@ -1783,19 +1783,17 @@ func SetFeatureGatesDuringTest(tb testing.TB, featureGates map[featuregate.Featu
 
 	// Aggregate overrides can affect every unset alpha/beta feature, so they
 	// require a complete snapshot.
-	var restoreGates []featuregate.Feature
 	_, allAlpha := overrides["AllAlpha"]
 	_, allBeta := overrides["AllBeta"]
 	if allAlpha || allBeta {
-		for fg := range utilfeature.DefaultMutableFeatureGate.GetAll() {
-			restoreGates = append(restoreGates, fg)
-		}
+		RestoreFeatureGatesAfterTest(tb)
 	} else {
+		var restoreGates []featuregate.Feature
 		for fg := range overrides {
 			restoreGates = append(restoreGates, fg)
 		}
+		restoreFeatureGatesAfterTest(tb, restoreGates)
 	}
-	restoreFeatureGatesAfterTest(tb, restoreGates)
 	stringValues := make(map[string]bool, len(overrides))
 	for fg, enabled := range overrides {
 		stringValues[string(fg)] = enabled
