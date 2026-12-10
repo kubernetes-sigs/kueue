@@ -820,6 +820,8 @@ func (r *JobReconciler) reconcileSuspendedJob(ctx context.Context, job GenericJo
 	if workload.IsAdmitted(wl) {
 		log.V(4).Info("Job admitted, unsuspending")
 		if err := r.startJob(ctx, job, job.Object(), wl); err != nil {
+			// A composable job may have partially started before returning an error.
+			// Finishing its Workload here would release quota while those members are still running.
 			_, isComposable := job.(ComposableJob)
 			if podset.IsPermanent(err) || (!isComposable && apierrors.IsInvalid(err)) {
 				log.Error(err, "Job cannot start because of a permanent error")
