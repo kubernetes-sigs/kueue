@@ -1757,6 +1757,34 @@ func TestPodSetResourcesScaledTo(t *testing.T) {
 				Count:    1,
 			},
 		},
+		"admitted TAS PodSet keeps the domains of its first Pods, and part of the last one": {
+			podSet: PodSetResources{
+				Name:     kueue.DefaultPodSetName,
+				Requests: resources.NewRequestsFromMap(map[corev1.ResourceName]int64{gpu: 5}),
+				Count:    5,
+				TopologyRequest: &TopologyRequest{
+					Levels: []string{corev1.LabelHostname},
+					DomainRequests: []TopologyDomainRequests{
+						{Values: []string{"n1"}, SinglePodRequests: resources.NewRequestsFromMap(map[corev1.ResourceName]int64{gpu: 1}), Count: 2},
+						{Values: []string{"n2"}, SinglePodRequests: resources.NewRequestsFromMap(map[corev1.ResourceName]int64{gpu: 1}), Count: 2},
+						{Values: []string{"n3"}, SinglePodRequests: resources.NewRequestsFromMap(map[corev1.ResourceName]int64{gpu: 1}), Count: 1},
+					},
+				},
+			},
+			newCount: 3,
+			want: PodSetResources{
+				Name:     kueue.DefaultPodSetName,
+				Requests: resources.NewRequestsFromMap(map[corev1.ResourceName]int64{gpu: 3}),
+				Count:    3,
+				TopologyRequest: &TopologyRequest{
+					Levels: []string{corev1.LabelHostname},
+					DomainRequests: []TopologyDomainRequests{
+						{Values: []string{"n1"}, SinglePodRequests: resources.NewRequestsFromMap(map[corev1.ResourceName]int64{gpu: 1}), Count: 2},
+						{Values: []string{"n2"}, SinglePodRequests: resources.NewRequestsFromMap(map[corev1.ResourceName]int64{gpu: 1}), Count: 1},
+					},
+				},
+			},
+		},
 	}
 	for name, tc := range cases {
 		t.Run(name, func(t *testing.T) {

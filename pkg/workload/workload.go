@@ -275,16 +275,10 @@ func (t *TopologyRequest) keepFirst(count int32) *TopologyRequest {
 	if t == nil {
 		return nil
 	}
-	kept := &TopologyRequest{Levels: t.Levels}
-	for _, dr := range t.DomainRequests {
-		if count <= 0 {
-			break
-		}
-		dr.Count = min(dr.Count, count)
-		count -= dr.Count
-		kept.DomainRequests = append(kept.DomainRequests, dr)
+	return &TopologyRequest{
+		Levels:         t.Levels,
+		DomainRequests: tas.TruncateDomains(t.DomainRequests, count, func(dr *TopologyDomainRequests) *int32 { return &dr.Count }),
 	}
-	return kept
 }
 
 func (p *PodSetResources) ScaledTo(newCount int32) *PodSetResources {
