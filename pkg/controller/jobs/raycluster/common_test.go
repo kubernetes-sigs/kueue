@@ -1723,11 +1723,6 @@ func TestValidateCreateRayClusterSpec(t *testing.T) {
 			if diff := cmp.Diff(tc.wantErrors, gotErrors, cmpopts.IgnoreFields(field.Error{}, "BadValue")); diff != "" {
 				t.Errorf("Unexpected errors (-want +got):\n%s", diff)
 			}
-
-			// Verify error count
-			if len(gotErrors) != len(tc.wantErrors) {
-				t.Errorf("Expected %d errors, got %d", len(tc.wantErrors), len(gotErrors))
-			}
 		})
 	}
 }
