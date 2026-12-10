@@ -99,6 +99,8 @@ aliases:
     - pbundyra
   hugo-approvers:
     - mbobrovskyi
+  site-reviewers:
+    - vladikkuzn
   visibility-approvers:
     - mbobrovskyi
   infra-approvers:

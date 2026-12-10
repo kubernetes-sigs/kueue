@@ -8,6 +8,11 @@ filters:
       - kannon92
 
 
+  # Exclude exactly static/ descendants; Go regex does not support negative lookahead.
+  "^([^/]+$|[^s]|s[^t]|st[^a]|sta[^t]|stat[^i]|stati[^c]|static[^/])":
+    reviewers:
+      - site-reviewers
+
   "^content/(en|zh-CN)/v.*$":
     approvers:
       - release-team
