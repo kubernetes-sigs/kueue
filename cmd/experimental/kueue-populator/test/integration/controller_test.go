@@ -27,6 +27,7 @@ import (
 	config "sigs.k8s.io/kueue/apis/config/v1beta2"
 	kueue "sigs.k8s.io/kueue/apis/kueue/v1beta2"
 	"sigs.k8s.io/kueue/cmd/experimental/kueue-populator/pkg/constants"
+	utiltesting "sigs.k8s.io/kueue/pkg/util/testing"
 	utiltestingapi "sigs.k8s.io/kueue/pkg/util/testing/v1beta2"
 	"sigs.k8s.io/kueue/test/util/behavioral"
 )
@@ -227,8 +228,21 @@ var _ = ginkgo.Describe("KueuePopulator controller", ginkgo.Serial, func() {
 			}, behavioral.ConsistentDuration, behavioral.Interval).Should(gomega.Succeed())
 		})
 
-		ginkgo.It("should handle ClusterQueue with nil NamespaceSelector", func() {
+		ginkgo.It("should not create a LocalQueue for a ClusterQueue with a nil NamespaceSelector", func() {
 			cq = utiltestingapi.MakeClusterQueue("cq-nil-selector").
+				NamespaceSelector(nil).
+				GeneratedName("cq-").
+				Obj()
+			gomega.Expect(k8sClient.Create(ctx, cq)).To(gomega.Succeed())
+
+			createdLQKey := types.NamespacedName{Name: "default-lq", Namespace: ns.Name}
+			gomega.Consistently(func(g gomega.Gomega) {
+				g.Expect(k8sClient.Get(ctx, createdLQKey, &kueue.LocalQueue{})).To(utiltesting.BeNotFoundError())
+			}, behavioral.ConsistentDuration, behavioral.Interval).Should(gomega.Succeed())
+		})
+
+		ginkgo.It("should handle ClusterQueue with an empty NamespaceSelector", func() {
+			cq = utiltestingapi.MakeClusterQueue("cq-empty-selector").
 				GeneratedName("cq-").
 				Obj()
 			gomega.Expect(k8sClient.Create(ctx, cq)).To(gomega.Succeed())
