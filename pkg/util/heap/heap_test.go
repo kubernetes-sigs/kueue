@@ -243,18 +243,18 @@ func TestHeap_List(t *testing.T) {
 		t.Errorf("expected an empty list")
 	}
 
-	wantList := []*testHeapObject{
+	wantHeaps := []*testHeapObject{
 		mkHeapObj("foo", 10),
 		mkHeapObj("bar", 1),
 		mkHeapObj("bal", 30),
 		mkHeapObj("baz", 11),
 		mkHeapObj("faz", 30),
 	}
-	for _, obj := range wantList {
+	for _, obj := range wantHeaps {
 		h.PushOrUpdate(mkHeapObj(obj.name, obj.val))
 	}
 	list = h.List()
-	if diff := cmp.Diff(wantList, list,
+	if diff := cmp.Diff(wantHeaps, list,
 		cmp.AllowUnexported(testHeapObject{}),
 		cmpopts.SortSlices(func(a, b *testHeapObject) bool { return a.name < b.name }),
 	); diff != "" {
