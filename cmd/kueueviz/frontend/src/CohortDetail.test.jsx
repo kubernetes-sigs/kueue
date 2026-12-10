@@ -1,7 +1,6 @@
 // @vitest-environment jsdom
 import { afterEach, describe, it, expect, vi } from 'vitest';
 import '@testing-library/jest-dom/vitest';
-import React from 'react';
 import { cleanup, screen, within } from '@testing-library/react';
 import CohortDetail from './CohortDetail';
 import { mockWebSocket, renderAtRoute } from './testing/helpers';

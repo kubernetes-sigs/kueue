@@ -17,7 +17,6 @@ limitations under the License.
 
 import { afterEach, describe, it, expect, vi } from 'vitest';
 import '@testing-library/jest-dom/vitest';
-import React from 'react';
 import { MemoryRouter } from 'react-router-dom';
 import { cleanup, fireEvent, screen, waitFor, within } from '@testing-library/react';
 import Dashboard, { PREEMPTOR_UID_PATTERN, splitPreemptionMessage } from './Dashboard';
