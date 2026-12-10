@@ -285,23 +285,25 @@ var _ = ginkgo.Describe("SchedulerWithWaitForPodsReady", func() {
 
 			devWl := utiltestingapi.MakeWorkload("dev-wl", ns.Name).Queue(kueue.LocalQueueName(devQueue.Name)).Request(corev1.ResourceCPU, "2").Obj()
 			behavioral.MustCreate(ctx, k8sClient, devWl)
-			behavioral.ExpectWorkloadsToBeWaiting(ctx, k8sClient, devWl)
+			behavioral.ExpectWorkloadToHaveConditions(ctx, k8sClient, client.ObjectKeyFromObject(devWl), metav1.Condition{
+				Type:   kueue.WorkloadQuotaReserved,
+				Status: metav1.ConditionFalse,
+				Reason: kueue.WorkloadQuotaReservedReasonWaitingForPodsReady,
+			})
 
 			ginkgo.By("deleting the waiting dev workload and creating another one in its place")
 			behavioral.ExpectObjectToBeDeleted(ctx, k8sClient, devWl, true)
 			nextDevWl := utiltestingapi.MakeWorkload("next-dev-wl", ns.Name).Queue(kueue.LocalQueueName(devQueue.Name)).Request(corev1.ResourceCPU, "2").Obj()
 			behavioral.MustCreate(ctx, k8sClient, nextDevWl)
 
+			ginkgo.By("verifying the next dev workload stays pending while the prod workload is not PodsReady")
+			gomega.Consistently(func(g gomega.Gomega) {
+				g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(nextDevWl), nextDevWl)).Should(gomega.Succeed())
+				g.Expect(workload.HasQuotaReservation(nextDevWl)).Should(gomega.BeFalse())
+			}, behavioral.ConsistentDuration, behavioral.Interval).Should(gomega.Succeed())
+
 			ginkgo.By("update the prod workload with PodsReady=True and verify the next dev workload is admitted")
-			gomega.Eventually(func(g gomega.Gomega) {
-				g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(prodWl), prodWl)).Should(gomega.Succeed())
-				apimeta.SetStatusCondition(&prodWl.Status.Conditions, metav1.Condition{
-					Type:   kueue.WorkloadPodsReady,
-					Status: metav1.ConditionTrue,
-					Reason: "PodsReady",
-				})
-				g.Expect(k8sClient.Status().Update(ctx, prodWl)).Should(gomega.Succeed())
-			}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
+			integration.SetPodsReadyCondition(ctx, k8sClient, client.ObjectKeyFromObject(prodWl), metav1.ConditionTrue)
 			behavioral.ExpectWorkloadsToHaveQuotaReservation(ctx, k8sClient, devClusterQ.Name, nextDevWl)
 
 			ginkgo.By("verifying the dev ClusterQueue holds quota only for the next dev workload")
@@ -330,6 +332,8 @@ var _ = ginkgo.Describe("SchedulerWithWaitForPodsReady", func() {
 			}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
 			behavioral.ExpectReservingActiveWorkloadsMetric(devClusterQ, 1)
 			behavioral.ExpectPendingWorkloadsMetric(devClusterQ, 0, 0)
+			behavioral.ExpectQuotaReservedWorkloadsTotalMetric(devClusterQ, "", 1)
+			behavioral.ExpectAdmittedWorkloadsTotalMetric(devClusterQ, "", 1)
 		})
 
 		ginkgo.It("Should block admission of one new workload if two are considered in the same scheduling cycle", framework.SlowSpec, func() {
