@@ -461,13 +461,6 @@ var _ = ginkgo.Describe("MultiKueue Job admission and cleanup", ginkgo.Label("ar
 				remoteJob.Status.Ready = new(int32(1))
 				g.Expect(worker1TestCluster.client.Status().Update(worker1TestCluster.ctx, remoteJob)).To(gomega.Succeed())
 			}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
-			// MultiKueue syncs the Job status on remote Workload events.
-			gomega.Eventually(func(g gomega.Gomega) {
-				remoteWl := &kueue.Workload{}
-				g.Expect(worker1TestCluster.client.Get(worker1TestCluster.ctx, wlLookupKey, remoteWl)).To(gomega.Succeed())
-				metav1.SetMetaDataAnnotation(&remoteWl.ObjectMeta, "test/sync", "1")
-				g.Expect(worker1TestCluster.client.Update(worker1TestCluster.ctx, remoteWl)).To(gomega.Succeed())
-			}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
 			gomega.Eventually(func(g gomega.Gomega) {
 				createdJob := &batchv1.Job{}
 				g.Expect(managerTestCluster.client.Get(managerTestCluster.ctx, jobKey, createdJob)).To(gomega.Succeed())
