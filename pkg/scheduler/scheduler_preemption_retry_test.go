@@ -276,7 +276,7 @@ func TestRequeueAfterRetryAtTiming(t *testing.T) {
 
 				cl := utiltesting.NewClientBuilder().
 					WithLists(&kueue.WorkloadList{Items: []kueue.Workload{*blockerA, *blockerB, *incoming}}, &kueue.LocalQueueList{Items: []kueue.LocalQueue{*lq}}).
-					WithObjects(utiltesting.MakeNamespace("ns"), topology, rfA, rfB, cq, preemptionConfig).
+					WithObjects(utiltesting.MakeNamespace("ns"), topology, rfA, rfB, cq).
 					WithStatusSubresource(&kueue.Workload{}).
 					Build()
 
@@ -284,6 +284,7 @@ func TestRequeueAfterRetryAtTiming(t *testing.T) {
 				cqCache.AddOrUpdateTopology(log, topology)
 				cqCache.AddOrUpdateResourceFlavor(log, rfA)
 				cqCache.AddOrUpdateResourceFlavor(log, rfB)
+				cqCache.AddOrUpdatePreemptionConfig(preemptionConfig)
 				cqCache.TASCache().SyncNode(makeNode("node-a", "a"))
 				cqCache.TASCache().SyncNode(makeNode("node-b", "b"))
 				if err := cqCache.AddClusterQueue(ctx, cq); err != nil {
