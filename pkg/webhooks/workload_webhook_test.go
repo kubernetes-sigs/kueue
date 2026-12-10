@@ -2390,7 +2390,6 @@ func TestValidateWorkloadUpdatePartialPreemptionRetainedCount(t *testing.T) {
 	}
 	for name, tc := range cases {
 		t.Run(name, func(t *testing.T) {
-			features.SetFeatureGateDuringTest(t, features.ElasticJobsViaWorkloadSlices, true)
 			features.SetFeatureGateDuringTest(t, features.PartialPreemption, tc.gate)
 
 			before := admittedWLMinCount(10, tc.oldCount, 1, tc.oldTarget, now)
@@ -2471,7 +2470,6 @@ func TestValidateWorkloadUpdatePartialPreemptionResourceUsage(t *testing.T) {
 	}
 	for name, tc := range cases {
 		t.Run(name, func(t *testing.T) {
-			features.SetFeatureGateDuringTest(t, features.ElasticJobsViaWorkloadSlices, true)
 			features.SetFeatureGateDuringTest(t, features.PartialPreemption, true)
 
 			before := admittedWLMinCount(10, tc.oldCount, 1, tc.oldTarget, now)
@@ -2514,7 +2512,6 @@ func TestValidateWorkloadUpdatePartialPreemptionFloor(t *testing.T) {
 	}
 	for name, tc := range cases {
 		t.Run(name, func(t *testing.T) {
-			features.SetFeatureGateDuringTest(t, features.ElasticJobsViaWorkloadSlices, true)
 			features.SetFeatureGateDuringTest(t, features.PartialPreemption, true)
 
 			before := admittedWLMinCount(10, 5, 1, 0, now)

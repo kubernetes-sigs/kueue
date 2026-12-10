@@ -1560,10 +1560,6 @@ var _ = ginkgo.Describe("Pod controller", ginkgo.Label("job:pod", "area:jobs"), 
 				})
 
 				ginkgo.When("PodIntegrationVerifyRoleRequests is enabled", func() {
-					ginkgo.BeforeEach(func() {
-						features.SetFeatureGateDuringTest(ginkgo.GinkgoTB(), features.PodIntegrationVerifyRoleRequests, true)
-					})
-
 					ginkgo.It("Should keep an oversized replacement pod gated without disrupting the group", func() {
 						ginkgo.By("creating an oversized replacement with the same role-hash")
 						replacementPod := testingpod.MakePod("replacement-oversized", ns.Name).
@@ -1680,7 +1676,6 @@ var _ = ginkgo.Describe("Pod controller", ginkgo.Label("job:pod", "area:jobs"), 
 			})
 
 			ginkgo.It("Should finish the group if one Pod has the `retriable-in-group: false` annotation", framework.SlowSpec, func() {
-				features.SetFeatureGateDuringTest(ginkgo.GinkgoTB(), features.DeclareWorkloadFailureOnUnretriablePodGroups, true)
 				ginkgo.By("Creating pods with queue name")
 				pod1 := testingpod.MakePod("test-pod1", ns.Name).
 					GroupNameLabel("test-group").
@@ -4595,8 +4590,6 @@ var _ = ginkgo.Describe("Pod controller with TopologyAwareScheduling", ginkgo.La
 	})
 
 	ginkgo.It("should refuse a pod group whose index-label annotation names a label the Pods lack when TASRejectInvalidPodIndexLabel is enabled", func() {
-		features.SetFeatureGateDuringTest(ginkgo.GinkgoTB(), features.TASRejectInvalidPodIndexLabel, true)
-
 		group := testingpod.MakePod("group-refused", ns.Name).
 			Queue(localQueue.Name).
 			Annotation(kueue.PodSetRequiredTopologyAnnotation, tasBlockLabel).

@@ -4037,8 +4037,6 @@ func TestAllAlphaFeatureGates(t *testing.T) {
 }
 
 func TestValidateDeviceClassMappings(t *testing.T) {
-	features.SetFeatureGateDuringTest(t, features.KueueDRAIntegrationConsumableCapacity, true)
-
 	testCases := map[string]struct {
 		cfg     *configapi.Configuration
 		wantErr field.ErrorList
