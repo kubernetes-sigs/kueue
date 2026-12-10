@@ -123,7 +123,7 @@ func NewPodCmd(clientGetter clientgetter.ClientGetter, streams genericiooptions.
 		},
 	}
 
-	o.PrintFlags.AddFlags(cmd)
+	flags.AddPrintFlags(cmd, o.PrintFlags, "wide")
 
 	flags.AddAllNamespacesFlagVar(cmd, &o.AllNamespaces)
 	addFieldSelectorFlagVar(cmd, &o.FieldSelector)
