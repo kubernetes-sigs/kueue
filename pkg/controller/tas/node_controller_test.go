@@ -1614,7 +1614,7 @@ func TestNodeHostnameChangeReconcilesOldAndNewHostname(t *testing.T) {
 	cl := clientBuilder.Build()
 	r := newNodeReconciler(cl, &utiltesting.EventRecorder{}, schdcache.New(cl), nil)
 
-	oldRequest := reconcile.Request{NamespacedName: types.NamespacedName{Name: oldHostname}}
+	oldRequest := reconcile.Request{Name: oldHostname}
 	if _, err := r.Reconcile(ctx, oldRequest); err != nil {
 		t.Fatalf("Initial Reconcile() error = %v", err)
 	}
@@ -1650,7 +1650,7 @@ func TestNodeHostnameChangeReconcilesOldAndNewHostname(t *testing.T) {
 	}
 
 	for _, hostname := range queue.added {
-		if _, err := r.Reconcile(ctx, reconcile.Request{NamespacedName: types.NamespacedName{Name: hostname}}); err != nil {
+		if _, err := r.Reconcile(ctx, reconcile.Request{Name: hostname}); err != nil {
 			t.Fatalf("Reconcile(%q) error = %v", hostname, err)
 		}
 	}
