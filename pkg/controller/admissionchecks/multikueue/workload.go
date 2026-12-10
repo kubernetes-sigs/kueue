@@ -142,9 +142,35 @@ func WithClock(_ testing.TB, c clock.Clock) Option {
 	}
 }
 
+// mayHaveUnreadRemotes reports whether some worker cluster could not be read,
+// so remote objects of the workload may still exist there.
+// TODO(kevin85421): Track the clusters that may hold remote objects of the workload,
+// and check only those clusters instead of requiring every cluster to be available.
+func (g *wlGroup) mayHaveUnreadRemotes() bool {
+	return len(g.unavailableClusters) > 0
+}
+
 // IsFinished returns true if the local workload is finished.
 func (g *wlGroup) IsFinished() bool {
 	return workload.IsFinished(g.local)
+}
+
+// localStatusResetter returns the job adapter as a MultiKueueLocalStatusResetter
+// when the status copied from a remote object onto the local job can be reset.
+//
+// All slices of an elastic workload share one job. A remote job may still run
+// while a slice has no admitted remote, for example when a new slice waits for
+// admission or is evicted, so keep the status of an elastic job.
+// Currently, no integration that supports MultiKueue autoscaling, such as
+// RayCluster, implements MultiKueueLocalStatusResetter.
+//
+// TODO(kevin85421): Revisit this if such an integration adds support for it.
+func (g *wlGroup) localStatusResetter() (jobframework.MultiKueueLocalStatusResetter, bool) {
+	resetter, ok := g.jobAdapter.(jobframework.MultiKueueLocalStatusResetter)
+	if !ok || g.IsElasticWorkload() {
+		return nil, false
+	}
+	return resetter, true
 }
 
 // IsElasticWorkload returns true if the workload is considered elastic,
@@ -755,13 +781,19 @@ func (w *wlReconciler) reconcileGroup(ctx context.Context, group *wlGroup) (reco
 		return w.reconcileAdmittingRemote(ctx, log, group, acs, admittingRemote)
 	}
 
-	// 6c. No remote is admitted, so any status copied from an earlier remote is stale.
-	// Reset it here too: if quota is reserved again before a reconcile sees the
-	// workload without one, step 2 never runs. A failed reset does not block the
-	// nomination; its error is returned so that the reconcile is retried.
-	resetErr := w.resetLocalStatus(ctx, group)
-	if resetErr != nil {
-		resetErr = fmt.Errorf("resetting local job status: %w", resetErr)
+	// 6c. No reachable remote is admitted, so the copied status is stale.
+	// Eviction clears status.clusterName, so while any worker is unreachable a
+	// remote there may still run: keep the status, and retry an evicted workload later.
+	var resetErr error
+	if _, canReset := group.localStatusResetter(); canReset {
+		if group.mayHaveUnreadRemotes() {
+			if workload.IsEvicted(group.local) {
+				log.V(3).Info("Deferring the reset of the local job status, some clusters are unavailable", "unavailableClusters", group.unavailableClusters, "retryAfter", w.workerLostTimeout)
+				return reconcile.Result{RequeueAfter: w.workerLostTimeout}, nil
+			}
+		} else if err := w.resetLocalStatus(ctx, group); err != nil {
+			resetErr = fmt.Errorf("resetting local job status: %w", err)
+		}
 	}
 
 	// 7. Open the preemption gate if applicable
@@ -807,7 +839,7 @@ func (w *wlReconciler) deleteRemoteWorkloads(ctx context.Context, log klog.Logge
 			errs = append(errs, fmt.Errorf("resetting local job status: %w", err))
 		}
 	}
-	if len(group.unavailableClusters) > 0 {
+	if group.mayHaveUnreadRemotes() {
 		log.V(3).Info("Retrying remote workload cleanup, some clusters are unavailable", "unavailableClusters", group.unavailableClusters, "retryAfter", w.workerLostTimeout)
 		return reconcile.Result{RequeueAfter: w.workerLostTimeout}, errors.Join(errs...)
 	}
@@ -1082,7 +1114,7 @@ func (w *wlReconciler) syncQuotaReservationFailures(ctx context.Context, group *
 // resetLocalStatus resets the status copied from a remote object onto the local
 // job, for adapters that support it.
 func (w *wlReconciler) resetLocalStatus(ctx context.Context, group *wlGroup) error {
-	resetter, ok := group.jobAdapter.(jobframework.MultiKueueLocalStatusResetter)
+	resetter, ok := group.localStatusResetter()
 	if !ok {
 		return nil
 	}

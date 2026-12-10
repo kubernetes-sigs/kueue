@@ -1153,3 +1153,83 @@ func Test_multiKueueAdapter_SyncJob_DeferredWhenLocalSuspended(t *testing.T) {
 		t.Fatalf("SyncJob() deferred = false; want true (local suspended, remote unsuspended and not finished)")
 	}
 }
+
+func Test_multiKueueAdapter_ResetLocalStatus(t *testing.T) {
+	startTime := time.Now().Truncate(time.Second)
+	finishedCondition := batchv1.JobCondition{Type: batchv1.JobComplete, Status: corev1.ConditionTrue}
+	baseJob := utiltestingjob.MakeJob("test", TestNamespace).ResourceVersion("1").ManagedBy(kueue.MultiKueueControllerName)
+
+	cases := map[string]struct {
+		localJob    *batchv1.Job
+		wantJob     *batchv1.Job
+		wantPatches int
+	}{
+		"Job with a status copied from the remote Job": {
+			localJob:    baseJob.Clone().Suspend(true).StartTime(startTime).Active(1).Ready(1).Failed(2).Terminating(1).Obj(),
+			wantJob:     baseJob.Clone().Suspend(true).StartTime(startTime).Active(0).Ready(0).Failed(2).Terminating(1).Obj(),
+			wantPatches: 1,
+		},
+		"Job without a ready count": {
+			localJob:    baseJob.Clone().Suspend(true).Active(1).Obj(),
+			wantJob:     baseJob.Clone().Suspend(true).Active(0).Obj(),
+			wantPatches: 1,
+		},
+		"Job with ready Pods and no active Pods": {
+			localJob:    baseJob.Clone().Suspend(true).Active(0).Ready(1).Obj(),
+			wantJob:     baseJob.Clone().Suspend(true).Active(0).Ready(0).Obj(),
+			wantPatches: 1,
+		},
+		"Job being deleted": {
+			localJob: baseJob.Clone().Suspend(true).Active(1).Ready(1).Finalizers("test/finalizer").DeletionTimestamp(startTime).Obj(),
+			wantJob:  baseJob.Clone().Suspend(true).Active(1).Ready(1).Obj(),
+		},
+		"nothing to reset": {
+			localJob: baseJob.Clone().Suspend(true).StartTime(startTime).Ready(0).Terminating(1).Obj(),
+			wantJob:  baseJob.Clone().Suspend(true).StartTime(startTime).Ready(0).Terminating(1).Obj(),
+		},
+		"finished Job": {
+			localJob: baseJob.Clone().Suspend(false).StartTime(startTime).Active(1).Condition(finishedCondition).Obj(),
+			wantJob:  baseJob.Clone().Suspend(false).StartTime(startTime).Active(1).Condition(finishedCondition).Obj(),
+		},
+		"Job not managed by MultiKueue": {
+			localJob: baseJob.Clone().ManagedBy(batchv1.JobControllerName).Suspend(true).StartTime(startTime).Active(1).Obj(),
+			wantJob:  baseJob.Clone().ManagedBy(batchv1.JobControllerName).Suspend(true).StartTime(startTime).Active(1).Obj(),
+		},
+		"missing Job": {},
+	}
+
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			ctx, _ := utiltesting.ContextWithLog(t)
+			builder := utiltesting.NewClientBuilder().WithStatusSubresource(&batchv1.Job{})
+			if tc.localJob != nil {
+				builder = builder.WithObjects(tc.localJob)
+			}
+			patches := 0
+			localClient := builder.WithInterceptorFuncs(interceptor.Funcs{
+				SubResourcePatch: func(ctx context.Context, c client.Client, subResourceName string, obj client.Object, patch client.Patch, opts ...client.SubResourcePatchOption) error {
+					patches++
+					return c.SubResource(subResourceName).Patch(ctx, obj, patch, opts...)
+				},
+			}).Build()
+
+			key := types.NamespacedName{Name: "test", Namespace: TestNamespace}
+			if err := (&multiKueueAdapter{}).ResetLocalStatus(ctx, localClient, key); err != nil {
+				t.Fatalf("ResetLocalStatus() unexpected error = %v", err)
+			}
+			if patches != tc.wantPatches {
+				t.Errorf("ResetLocalStatus() status patches = %d, want %d", patches, tc.wantPatches)
+			}
+			if tc.wantJob == nil {
+				return
+			}
+			gotJob := &batchv1.Job{}
+			if err := localClient.Get(ctx, key, gotJob); err != nil {
+				t.Fatalf("Get() unexpected error = %v", err)
+			}
+			if diff := cmp.Diff(tc.wantJob.Status, gotJob.Status, cmpopts.EquateApproxTime(time.Second)); diff != "" {
+				t.Errorf("unexpected Job status (-want,+got):\n%s", diff)
+			}
+		})
+	}
+}
