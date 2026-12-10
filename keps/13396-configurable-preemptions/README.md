@@ -28,6 +28,7 @@
     - [Default Candidate Ordering](#default-candidate-ordering)
     - [Workload Requeuing When No Candidates Are Available](#workload-requeuing-when-no-candidates-are-available)
   - [Integration](#integration)
+    - [Skipping Topology Candidates That Cannot Help](#skipping-topology-candidates-that-cannot-help)
   - [Observability](#observability)
     - [Eviction Statistics](#eviction-statistics)
     - [Conditions](#conditions)
@@ -1111,6 +1112,23 @@ To minimize modifications to existing scheduling and preemption logic in the ini
 As a result, `PreemptionConfig` candidates complement classical/fair sharing preemption instead of competing with it: a configurable candidate is never preferred over a classical/fair sharing candidate, even if the default ordering would place it earlier.
 
 This approach changes the existing preemption and scheduling codebase as little as possible during Alpha. More advanced candidate data structures—specifically organizing candidates into **Per-Selector, Per-ClusterQueue Priority Queues**—are deferred to [Future Work](FUTURE_WORK.md#optimized-dynamically-adjusted-candidate-generation).
+
+#### Skipping Topology Candidates That Cannot Help
+
+Yielding the candidates of the `QuotaFeasibleAndInsufficientTopology` tier one by one costs one TAS placement search per candidate. As an opt-in optimization, before yielding them, Kueue can check whether the preemptor fits with all of them preempted at once. If it does not, Kueue skips the whole tier. Two feature gates (both Alpha, disabled by default) control this shortcut.
+
+With the `ConfigurablePreemptionsTopologyMonotonicFastFail` feature gate, Kueue takes the shortcut only when it is evidently a behavioral no-op. This is when the TAS fit of the preemptor is evidently monotonic in free capacity: a preemptor that fits with some of the candidates preempted also fits with all of them preempted. This is when all of the following hold:
+
+- The preemptor has a single PodSet using TAS, so no PodSet is placed on the capacity that another one left.
+- The PodSet consists of whole slices, within a single slice layer.
+- The topology declares the `kubernetes.io/hostname` level.
+- No other placement rule applies: topology spreading, balanced placement for a preferred level, replacement of unhealthy nodes or of a Workload slice, DRA device feasibility, or WAS integration (the `SchedulerLibraryIntegration` feature gate, i.e. either shallow or deep integration).
+
+Under these conditions, the placement search succeeds if and only if enough slices fit in the topology domains, and preempting a workload never lowers that number.
+
+The `ConfigurablePreemptionsTopologyGeneralFastFail` feature gate, which requires `ConfigurablePreemptionsTopologyMonotonicFastFail`, extends the shortcut to every preemptor. The TAS placement search is greedy, so for other preemptors it can fail with all the candidates preempted while succeeding with only some of them. With the feature gate enabled, such a preemptor misses that preemption.
+
+With either feature gate, Kueue does not take the shortcut while `PreemptionLimits` are enforced, so that the limit blocking a candidate is still reported.
 
 ### Observability
 

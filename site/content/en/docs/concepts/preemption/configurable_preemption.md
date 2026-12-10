@@ -196,6 +196,14 @@ During preemption evaluation in the scheduler, candidates from `ClusterQueue.spe
    - To use **only** `PreemptionConfig` rules and disable classical or Fair Sharing preemption candidates, set `spec.preemption.reclaimWithinCohort: Never`, `spec.preemption.withinClusterQueue: Never`, and (if configured) `spec.preemption.borrowWithinCohort.policy: Never` on the `ClusterQueue`.
    - To use **only** classical or Fair Sharing preemption, omit the `kueue.x-k8s.io/preemption-config-name` annotation.
 
+### Skipping topology candidates that cannot help
+
+Evaluating the candidates of the `QuotaFeasibleAndInsufficientTopology` trigger one by one requires a topology placement search per candidate. As an opt-in optimization, Kueue can first check whether the preemptor fits with all of those candidates preempted at once. If it does not, Kueue skips the candidates of the trigger. Two Alpha feature gates, both disabled by default, control this shortcut.
+
+With the `ConfigurablePreemptionsTopologyMonotonicFastFail` feature gate, Kueue takes the shortcut only when it is evidently a no-op. This is when the Topology-Aware Scheduling fit of the preemptor is evidently monotonic in free capacity: a preemptor that fits with some of the candidates preempted also fits with all of them preempted. This is the case for a preemptor with a single PodSet using Topology-Aware Scheduling, made of whole slices in a single slice layer, as long as no other placement rule applies to it (such as topology spreading, balanced placement or node replacement). See [KEP-13396](https://github.com/kubernetes-sigs/kueue/tree/main/keps/13396-configurable-preemptions#skipping-topology-candidates-that-cannot-help) for the exact conditions. Kueue does not take the shortcut while `PreemptionLimit` resources are enforced.
+
+To take the shortcut for every preemptor, also enable the `ConfigurablePreemptionsTopologyGeneralFastFail` feature gate. The placement search is greedy, so for other preemptors (for example with several PodSets) it can fail with all the candidates preempted while succeeding with only some of them. With the feature gate enabled, such a preemptor misses that preemption.
+
 {{% alert title="Note on Beta Evolution" color="info" %}}
 In Beta+, `PreemptionConfig` will achieve full feature parity with classical and Fair Sharing preemption. The strategies will become mutually exclusive via a formal API field on `ClusterQueueSpec`, and the Alpha annotation will be retired.
 {{% /alert %}}

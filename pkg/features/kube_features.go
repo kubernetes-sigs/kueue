@@ -1065,6 +1065,24 @@ const (
 	// preemptions they issue. Requires the ConfigurablePreemptions feature gate.
 	ConfigurablePreemptionLimits featuregate.Feature = "ConfigurablePreemptionLimits"
 
+	// owner: @olekzabl
+	// kep: https://github.com/kubernetes-sigs/kueue/tree/main/keps/13396-configurable-preemptions
+	//
+	// Lets configurable preemptions skip the candidates of the
+	// QuotaFeasibleAndInsufficientTopology trigger which cannot help, for the
+	// preemptors whose topology fit is evidently monotonic in free capacity.
+	// Requires the ConfigurablePreemptions and TopologyAwareScheduling feature gates.
+	ConfigurablePreemptionsTopologyMonotonicFastFail featuregate.Feature = "ConfigurablePreemptionsTopologyMonotonicFastFail"
+
+	// owner: @olekzabl
+	// kep: https://github.com/kubernetes-sigs/kueue/tree/main/keps/13396-configurable-preemptions
+	//
+	// Extends ConfigurablePreemptionsTopologyMonotonicFastFail to every preemptor.
+	// A preemptor whose topology fit is not monotonic in free capacity may then
+	// miss a preemption.
+	// Requires the ConfigurablePreemptionsTopologyMonotonicFastFail feature gate.
+	ConfigurablePreemptionsTopologyGeneralFastFail featuregate.Feature = "ConfigurablePreemptionsTopologyGeneralFastFail"
+
 	// owner: @henry3260
 	// issue: https://github.com/kubernetes-sigs/kueue/issues/17899
 	//
@@ -1179,6 +1197,8 @@ var defaultFeatureGateDependencies = map[featuregate.Feature][]featuregate.Featu
 	DQOMultiKueueCapacityProvider:                       {DynamicQuotaOrchestration, MultiKueue},
 	KueueDRAExcludeDeviceClasses:                        {KueueDRAIntegration},
 	ConfigurablePreemptionLimits:                        {ConfigurablePreemptions},
+	ConfigurablePreemptionsTopologyMonotonicFastFail:    {ConfigurablePreemptions, TopologyAwareScheduling},
+	ConfigurablePreemptionsTopologyGeneralFastFail:      {ConfigurablePreemptionsTopologyMonotonicFastFail},
 	FairSharingPreemptWithinClusterQueueFallback:        {FairSharingVerifyFinalTargets},
 }
 
@@ -1706,6 +1726,14 @@ var defaultVersionedFeatureGates = map[featuregate.Feature]featuregate.Versioned
 
 	ConfigurablePreemptionLimits: {
 		{Version: version.MustParse("0.21"), Default: false, PreRelease: featuregate.Alpha},
+	},
+
+	ConfigurablePreemptionsTopologyMonotonicFastFail: {
+		{Version: version.MustParse("0.22"), Default: false, PreRelease: featuregate.Alpha},
+	},
+
+	ConfigurablePreemptionsTopologyGeneralFastFail: {
+		{Version: version.MustParse("0.22"), Default: false, PreRelease: featuregate.Alpha},
 	},
 
 	WorkloadValidateUniquePodSetUpdates: {
