@@ -253,6 +253,7 @@ This section is normative for how a scale-up replacement Workload ("probe") move
 3. If the probe is partially admitted, its granted counts become the baseline for the next probe for as long as it stays admitted (see [Opportunistic scale up when capacity is freed](#opportunistic-scale-up-when-capacity-is-freed)).
 4. Probing stops once granted counts equal target counts for every PodSet.
 5. The target must track the job's actual desired counts while a probe is pending: the job controller must update it upward when the desired count increases further (as in Step 2, from 10 to 12), but must never narrow it down to match the currently running count, or a later quota increase would have nothing left to scale into.
+6. A pending probe does not decide whether the Job runs. While the Job is suspended, for example after its slice was evicted and the probe was readmitted partially, the Job starts on the admitted Workload slice that the pending probe replaces. It stays suspended if that slice is being deleted.
 
 ### Eviction and readmission behavior
 
@@ -423,6 +424,7 @@ The accepted number of pods in each PodSet is recorded in `workload.Status.Admis
 - `test/integration/singlecluster/controller/jobs/rayjob/rayjob_controller_partial_scaleup_test.go`: the same flow for the RayJob integration, whose workload slice naming differs.
 - `test/integration/singlecluster/controller/jobs/job/job_controller_partial_scaleup_test.go`: the same flow for `NonIndexed` `batch/v1 Job`s (scaling `.spec.parallelism` alone).
 - `test/integration/singlecluster/controller/jobs/job/job_controller_partial_scaleup_test.go`: the same flow for `Indexed` `batch/v1 Job`s, additionally verifying ascending completion-index ungating order.
+- `test/integration/singlecluster/controller/jobs/job/job_controller_partial_scaleup_test.go` and `test/integration/singlecluster/controller/jobs/sparkapplication/sparkapplication_controller_partial_scaleup_test.go`: a suspended Job starting on its partially readmitted slice while the new probe stays pending.
 
 #### E2E tests
 
