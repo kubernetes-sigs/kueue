@@ -806,11 +806,15 @@ func (m *Manager) UpdateConcurrentAdmissionParentLabels(wl *kueue.Workload) {
 	if !features.Enabled(features.ConcurrentAdmission) || !concurrentadmission.IsParent(wl) || !m.customLabels.KindConfigured(config.SourceKindWorkload) {
 		return
 	}
+	// parentLabels has its own lock, so an update that leaves the label values unchanged, such as a status update, does not take the manager lock.
+	// Storing before the manager lock is safe: every recount reads the stored values and replaces what the Parent was counted under,
+	// so a recount that runs in between already uses the new values, and the one below repeats it.
+	if !m.parentLabels.store(m.customLabels, wl) {
+		return
+	}
 	m.Lock()
 	defer m.Unlock()
-	if m.parentLabels.store(m.customLabels, wl) {
-		m.reportParentQueues(workload.Key(wl))
-	}
+	m.reportParentQueues(workload.Key(wl))
 }
 
 // reportParentQueues recounts the Parent key after its label values changed, and reports the pending workloads, in every queue that counts a pending Variant of it.

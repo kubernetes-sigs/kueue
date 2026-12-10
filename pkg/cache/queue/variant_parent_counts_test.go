@@ -164,37 +164,37 @@ func TestPendingCountsEachParentOnce(t *testing.T) {
 			now := time.Now()
 			cq := newClusterQueueImpl(ctx, metrics.NewCustomLabels(tc.customLabels), defaultOrdering, testingclock.NewFakeClock(now))
 			lqRef := utilqueue.NewLocalQueueReference(defaultNamespace, "lq")
-			checkNoParentCounts := func(phase string) {
-				t.Helper()
-				vp, lqc := cq.workloads.variantParents.parentCounts, cq.workloads.localQueueCounts
-				if diff := cmp.Diff(0, len(vp.activeLabels)+len(vp.inadmissibleLabels)); diff != "" {
-					t.Errorf("%s: ClusterQueue per-Parent label counts (-want,+got):\n%s", phase, diff)
-				}
-				// The Variant trackers hold no label set at all, not even one with a zero count.
-				if diff := cmp.Diff(0, len(maps.Collect(vp.activeVariants.Iter()))+len(maps.Collect(vp.inadmissibleVariants.Iter()))); diff != "" {
-					t.Errorf("%s: ClusterQueue Parent counts Variant label sets (-want,+got):\n%s", phase, diff)
-				}
-				if diff := cmp.Diff(0, len(vp.counted)); diff != "" {
-					t.Errorf("%s: ClusterQueue Parent counts Parents (-want,+got):\n%s", phase, diff)
-				}
-				if diff := cmp.Diff(0, len(lqc.parentCounts)); diff != "" {
-					t.Errorf("%s: LocalQueue parentCounts (-want,+got):\n%s", phase, diff)
-				}
-			}
-
 			// Three Variants of one Parent and one regular Workload.
 			for i := range 3 {
 				cq.PushOrUpdate(makeVariantInfo(log, now.Add(time.Duration(i)*time.Second), fmt.Sprintf("variant-%d", i), "parent"))
 			}
 			cq.PushOrUpdate(makeVariantInfo(log, now.Add(3*time.Second), "regular", ""))
-			checkNoParentCounts("After insertion")
+			vp, lqc := cq.workloads.variantParents.parentCounts, cq.workloads.localQueueCounts
+			// The Variant trackers hold no label set at all, not even one with a zero count.
+			if diff := cmp.Diff([]int{0, 0, 0, 0}, []int{
+				len(vp.activeLabels) + len(vp.inadmissibleLabels),
+				len(maps.Collect(vp.activeVariants.Iter())) + len(maps.Collect(vp.inadmissibleVariants.Iter())),
+				len(vp.counted),
+				len(lqc.parentCounts),
+			}); diff != "" {
+				t.Errorf("After insertion: per-Parent label counts, Variant label sets, counted Parents and LocalQueue parentCounts (-want,+got):\n%s", diff)
+			}
 
 			// Check one Variant out and requeue another one as inadmissible.
 			if inflight := cq.Pop(); inflight == nil {
 				t.Fatal("expected to pop a workload")
 			}
 			cq.requeueIfNotPresent(log, cq.Pop(), false, RequeueReasonGeneric, "")
-			checkNoParentCounts("After status changes")
+			vp, lqc = cq.workloads.variantParents.parentCounts, cq.workloads.localQueueCounts
+			// The Variant trackers hold no label set at all, not even one with a zero count.
+			if diff := cmp.Diff([]int{0, 0, 0, 0}, []int{
+				len(vp.activeLabels) + len(vp.inadmissibleLabels),
+				len(maps.Collect(vp.activeVariants.Iter())) + len(maps.Collect(vp.inadmissibleVariants.Iter())),
+				len(vp.counted),
+				len(lqc.parentCounts),
+			}); diff != "" {
+				t.Errorf("After status changes: per-Parent label counts, Variant label sets, counted Parents and LocalQueue parentCounts (-want,+got):\n%s", diff)
+			}
 
 			active, inadmissible := cq.Pending()
 			if active != tc.wantActive || inadmissible != tc.wantInadmissible {
@@ -223,7 +223,16 @@ func TestPendingCountsEachParentOnce(t *testing.T) {
 			for i := range 3 {
 				cq.Delete(log, workload.NewReference(defaultNamespace, fmt.Sprintf("variant-%d", i)))
 			}
-			checkNoParentCounts("After deletion")
+			vp, lqc = cq.workloads.variantParents.parentCounts, cq.workloads.localQueueCounts
+			// The Variant trackers hold no label set at all, not even one with a zero count.
+			if diff := cmp.Diff([]int{0, 0, 0, 0}, []int{
+				len(vp.activeLabels) + len(vp.inadmissibleLabels),
+				len(maps.Collect(vp.activeVariants.Iter())) + len(maps.Collect(vp.inadmissibleVariants.Iter())),
+				len(vp.counted),
+				len(lqc.parentCounts),
+			}); diff != "" {
+				t.Errorf("After deletion: per-Parent label counts, Variant label sets, counted Parents and LocalQueue parentCounts (-want,+got):\n%s", diff)
+			}
 		})
 	}
 }
