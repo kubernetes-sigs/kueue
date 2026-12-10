@@ -340,6 +340,11 @@ func (w *ResourceSliceWrapper) AllNodes() *ResourceSliceWrapper {
 	return w
 }
 
+func (w *ResourceSliceWrapper) Generation(generation int64) *ResourceSliceWrapper {
+	w.SetGeneration(generation)
+	return w
+}
+
 func (w *ResourceSliceWrapper) Obj() *resourcev1.ResourceSlice {
 	return &w.ResourceSlice
 }

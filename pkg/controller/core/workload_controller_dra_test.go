@@ -2376,3 +2376,193 @@ func TestResourceClaimTemplateHandler_Generic(t *testing.T) {
 		})
 	}
 }
+
+func TestResourceSliceHandler_Create(t *testing.T) {
+	heldBackByDRA := utiltestingapi.MakeWorkload("wl-held-back", "ns").
+		Queue("lq").
+		Condition(metav1.Condition{
+			Type:   kueue.WorkloadQuotaReserved,
+			Status: metav1.ConditionFalse,
+			Reason: kueue.WorkloadQuotaReservedReasonDRAResourcesUnresolved,
+		}).
+		Condition(metav1.Condition{
+			Type:   kueue.WorkloadRequeued,
+			Status: metav1.ConditionFalse,
+			Reason: kueue.WorkloadDRAResourcesUnresolved,
+		})
+
+	testCases := map[string]struct {
+		workloads    []client.Object
+		wantRequests []reconcile.Request
+	}{
+		"requeues a workload held back by DRA": {
+			workloads:    []client.Object{heldBackByDRA.Clone().Obj()},
+			wantRequests: []reconcile.Request{{Namespace: "ns", Name: "wl-held-back"}},
+		},
+		"requeues a workload held back by DRA with the legacy Inadmissible reason": {
+			workloads: []client.Object{
+				utiltestingapi.MakeWorkload("wl-legacy", "ns").
+					Queue("lq").
+					Condition(metav1.Condition{
+						Type:   kueue.WorkloadQuotaReserved,
+						Status: metav1.ConditionFalse,
+						Reason: kueue.WorkloadInadmissible,
+					}).
+					Condition(metav1.Condition{
+						Type:   kueue.WorkloadRequeued,
+						Status: metav1.ConditionFalse,
+						Reason: kueue.WorkloadInadmissible,
+					}).
+					Obj(),
+			},
+			wantRequests: []reconcile.Request{{Namespace: "ns", Name: "wl-legacy"}},
+		},
+		"ignores a pending workload without a Requeued condition": {
+			workloads: []client.Object{
+				heldBackByDRA.Clone().Obj(),
+				utiltestingapi.MakeWorkload("wl-pending", "ns").Queue("lq").Obj(),
+			},
+			wantRequests: []reconcile.Request{{Namespace: "ns", Name: "wl-held-back"}},
+		},
+		"ignores a workload held back for a reason other than DRA": {
+			workloads: []client.Object{
+				heldBackByDRA.Clone().Obj(),
+				utiltestingapi.MakeWorkload("wl-pods-ready-timeout", "ns").
+					Queue("lq").
+					Condition(metav1.Condition{
+						Type:   kueue.WorkloadRequeued,
+						Status: metav1.ConditionFalse,
+						Reason: kueue.WorkloadEvictedByPodsReadyTimeout,
+					}).
+					Obj(),
+			},
+			wantRequests: []reconcile.Request{{Namespace: "ns", Name: "wl-held-back"}},
+		},
+		"ignores a workload whose DRA resources were resolved": {
+			workloads: []client.Object{
+				heldBackByDRA.Clone().Obj(),
+				utiltestingapi.MakeWorkload("wl-resolved", "ns").
+					Queue("lq").
+					Condition(metav1.Condition{
+						Type:   kueue.WorkloadRequeued,
+						Status: metav1.ConditionTrue,
+						Reason: kueue.WorkloadDRAResourcesResolved,
+					}).
+					Obj(),
+			},
+			wantRequests: []reconcile.Request{{Namespace: "ns", Name: "wl-held-back"}},
+		},
+		"ignores a workload with reserved quota": {
+			workloads: []client.Object{
+				heldBackByDRA.Clone().Obj(),
+				utiltestingapi.MakeWorkload("wl-reserved", "ns").
+					Queue("lq").
+					ReserveQuotaAt(utiltestingapi.MakeAdmission("cq").Obj(), time.Now()).
+					Condition(metav1.Condition{
+						Type:   kueue.WorkloadRequeued,
+						Status: metav1.ConditionFalse,
+						Reason: kueue.WorkloadDRAResourcesUnresolved,
+					}).
+					Obj(),
+			},
+			wantRequests: []reconcile.Request{{Namespace: "ns", Name: "wl-held-back"}},
+		},
+	}
+
+	for name, tc := range testCases {
+		t.Run(name, func(t *testing.T) {
+			ctx, _ := utiltesting.ContextWithLog(t)
+			cl := utiltesting.NewClientBuilder().
+				WithIndex(&kueue.Workload{}, indexer.WorkloadQuotaReservedKey, indexer.IndexWorkloadQuotaReserved).
+				WithObjects(tc.workloads...).
+				Build()
+			cqCache := schdcache.New(cl)
+			qManager := qcache.NewManagerForUnitTests(cl, cqCache)
+			h := &resourceSliceHandler{r: NewWorkloadReconciler(cl, qManager, cqCache, &utiltesting.EventRecorder{})}
+			slice := testingdra.MakeResourceSlice("slice", "gpu.example.com").Device("gpu-0").Obj()
+			q := &utiltesting.MockTypedRateLimitingInterface{}
+
+			h.Create(ctx, event.CreateEvent{Object: slice}, q)
+
+			if diff := cmp.Diff(tc.wantRequests, q.Items); diff != "" {
+				t.Errorf("Unexpected requests (-want,+got):\n%s", diff)
+			}
+		})
+	}
+}
+
+func TestResourceSliceHandler_Update(t *testing.T) {
+	heldBackByDRA := utiltestingapi.MakeWorkload("wl-held-back", "ns").
+		Queue("lq").
+		Condition(metav1.Condition{
+			Type:   kueue.WorkloadRequeued,
+			Status: metav1.ConditionFalse,
+			Reason: kueue.WorkloadDRAResourcesUnresolved,
+		}).
+		Obj()
+
+	testCases := map[string]struct {
+		oldSlice     *resourcev1.ResourceSlice
+		newSlice     *resourcev1.ResourceSlice
+		wantRequests []reconcile.Request
+	}{
+		"update that keeps the generation is ignored": {
+			oldSlice: testingdra.MakeResourceSlice("slice", "gpu.example.com").Generation(1).Device("gpu-0").Obj(),
+			newSlice: testingdra.MakeResourceSlice("slice", "gpu.example.com").Generation(1).Device("gpu-0").Obj(),
+		},
+		"update that changes the generation requeues workloads held back by DRA": {
+			oldSlice:     testingdra.MakeResourceSlice("slice", "gpu.example.com").Generation(1).Obj(),
+			newSlice:     testingdra.MakeResourceSlice("slice", "gpu.example.com").Generation(2).Device("gpu-0").Obj(),
+			wantRequests: []reconcile.Request{{Namespace: "ns", Name: "wl-held-back"}},
+		},
+	}
+
+	for name, tc := range testCases {
+		t.Run(name, func(t *testing.T) {
+			ctx, _ := utiltesting.ContextWithLog(t)
+			cl := utiltesting.NewClientBuilder().
+				WithIndex(&kueue.Workload{}, indexer.WorkloadQuotaReservedKey, indexer.IndexWorkloadQuotaReserved).
+				WithObjects(heldBackByDRA).
+				Build()
+			cqCache := schdcache.New(cl)
+			qManager := qcache.NewManagerForUnitTests(cl, cqCache)
+			h := &resourceSliceHandler{r: NewWorkloadReconciler(cl, qManager, cqCache, &utiltesting.EventRecorder{})}
+			q := &utiltesting.MockTypedRateLimitingInterface{}
+
+			h.Update(ctx, event.UpdateEvent{ObjectOld: tc.oldSlice, ObjectNew: tc.newSlice}, q)
+
+			if diff := cmp.Diff(tc.wantRequests, q.Items); diff != "" {
+				t.Errorf("Unexpected requests (-want,+got):\n%s", diff)
+			}
+		})
+	}
+}
+
+func TestResourceSliceHandler_DeleteAndGeneric(t *testing.T) {
+	heldBackByDRA := utiltestingapi.MakeWorkload("wl-held-back", "ns").
+		Queue("lq").
+		Condition(metav1.Condition{
+			Type:   kueue.WorkloadRequeued,
+			Status: metav1.ConditionFalse,
+			Reason: kueue.WorkloadDRAResourcesUnresolved,
+		}).
+		Obj()
+
+	ctx, _ := utiltesting.ContextWithLog(t)
+	cl := utiltesting.NewClientBuilder().
+		WithIndex(&kueue.Workload{}, indexer.WorkloadQuotaReservedKey, indexer.IndexWorkloadQuotaReserved).
+		WithObjects(heldBackByDRA).
+		Build()
+	cqCache := schdcache.New(cl)
+	qManager := qcache.NewManagerForUnitTests(cl, cqCache)
+	h := &resourceSliceHandler{r: NewWorkloadReconciler(cl, qManager, cqCache, &utiltesting.EventRecorder{})}
+	slice := testingdra.MakeResourceSlice("slice", "gpu.example.com").Device("gpu-0").Obj()
+	q := &utiltesting.MockTypedRateLimitingInterface{}
+
+	h.Delete(ctx, event.DeleteEvent{Object: slice}, q)
+	h.Generic(ctx, event.GenericEvent{Object: slice}, q)
+
+	if diff := cmp.Diff([]reconcile.Request(nil), q.Items); diff != "" {
+		t.Errorf("Unexpected requests (-want,+got):\n%s", diff)
+	}
+}
