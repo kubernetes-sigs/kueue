@@ -720,6 +720,8 @@ func (r *JobReconciler) reconcileOnHold(ctx context.Context, job GenericJob, wl 
 		}
 		return true, ctrl.Result{}, r.holdJob(ctx, job, wl)
 	}
+	// The job is the source of truth for the on-hold state.
+	// Clear the Workload's OnHold condition once the job is no longer on hold.
 	if wl != nil && workload.IsOnHold(wl) {
 		return true, ctrl.Result{}, r.clearOnHold(ctx, wl)
 	}
