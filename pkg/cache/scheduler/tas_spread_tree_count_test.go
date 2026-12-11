@@ -262,9 +262,12 @@ func TestTopologySpreadCountsAdmittedThisCycle(t *testing.T) {
 	levels := []string{treeTestBlockLabel, treeTestRackLabel, corev1.LabelHostname}
 	cases := map[string]struct {
 		inSnapshot *kueue.Workload
-		admitted   *kueue.Workload
-		// removedFromSnapshot deletes inSnapshot from Workloads after it is
-		// recorded.
+		// replacedSlice is in Workloads and recorded as the slice admitted
+		// replaces.
+		replacedSlice *kueue.Workload
+		admitted      *kueue.Workload
+		// removedFromSnapshot deletes inSnapshot and replacedSlice from
+		// Workloads after admitted is recorded, as a removal simulation does.
 		removedFromSnapshot bool
 		wantTotal           int32
 		want                map[utiltas.TopologyDomainID]int32
@@ -295,6 +298,40 @@ func TestTopologySpreadCountsAdmittedThisCycle(t *testing.T) {
 				{name: "a", group: "group-a", node: "n1"},
 			}),
 			admitted: makeSpreadCountsWorkload("wl-1", "ns", "main", []spreadCountsPodSetPlacement{
+				{name: "a", group: "group-a", node: "n3"},
+			}),
+			wantTotal: 1,
+			want:      map[utiltas.TopologyDomainID]int32{"b2": 1, "b2,r2": 1},
+		},
+		"a workload slice replacement is counted instead of the replaced slice": {
+			replacedSlice: makeSpreadCountsWorkload("wl-1", "ns", "main", []spreadCountsPodSetPlacement{
+				{name: "a", group: "group-a", node: "n1"},
+			}),
+			admitted: makeSpreadCountsWorkload("wl-2", "ns", "main", []spreadCountsPodSetPlacement{
+				{name: "a", group: "group-a", node: "n3"},
+			}),
+			wantTotal: 1,
+			want:      map[utiltas.TopologyDomainID]int32{"b2": 1, "b2,r2": 1},
+		},
+		"a workload slice replacement is still counted when the replaced slice is removed from the snapshot": {
+			replacedSlice: makeSpreadCountsWorkload("wl-1", "ns", "main", []spreadCountsPodSetPlacement{
+				{name: "a", group: "group-a", node: "n1"},
+			}),
+			admitted: makeSpreadCountsWorkload("wl-2", "ns", "main", []spreadCountsPodSetPlacement{
+				{name: "a", group: "group-a", node: "n3"},
+			}),
+			removedFromSnapshot: true,
+			wantTotal:           1,
+			want:                map[utiltas.TopologyDomainID]int32{"b2": 1, "b2,r2": 1},
+		},
+		"second pass of a workload slice replacement is counted once": {
+			inSnapshot: makeSpreadCountsWorkload("wl-2", "ns", "main", []spreadCountsPodSetPlacement{
+				{name: "a", group: "group-a", node: "n1"},
+			}),
+			replacedSlice: makeSpreadCountsWorkload("wl-1", "ns", "main", []spreadCountsPodSetPlacement{
+				{name: "a", group: "group-a", node: "n1"},
+			}),
+			admitted: makeSpreadCountsWorkload("wl-2", "ns", "main", []spreadCountsPodSetPlacement{
 				{name: "a", group: "group-a", node: "n3"},
 			}),
 			wantTotal: 1,
@@ -333,12 +370,21 @@ func TestTopologySpreadCountsAdmittedThisCycle(t *testing.T) {
 				Workloads:  map[workload.Reference]*workload.Info{},
 				TASFlavors: map[kueue.ResourceFlavorReference]*TASFlavorSnapshot{spreadCountsTestFlavor: tasFlavor},
 			}
+			var replacedSlice *workload.Info
 			if tc.inSnapshot != nil {
 				cq.Workloads[workload.Key(tc.inSnapshot)] = workload.NewInfo(log, tc.inSnapshot)
 			}
-			cq.RecordAdmittedThisCycle(tc.admitted)
+			if tc.replacedSlice != nil {
+				replacedSlice = workload.NewInfo(log, tc.replacedSlice)
+				cq.Workloads[workload.Key(tc.replacedSlice)] = replacedSlice
+			}
+			cq.RecordAdmittedThisCycle(tc.admitted, replacedSlice)
 			if tc.removedFromSnapshot {
-				delete(cq.Workloads, workload.Key(tc.inSnapshot))
+				for _, wl := range []*kueue.Workload{tc.inSnapshot, tc.replacedSlice} {
+					if wl != nil {
+						delete(cq.Workloads, workload.Key(wl))
+					}
+				}
 			}
 
 			requests := FlavorTASRequests{{PodSet: &incomingObj.Spec.PodSets[0], PodSetGroupName: new("group-a")}}
