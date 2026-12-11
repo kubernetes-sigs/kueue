@@ -827,8 +827,8 @@ func TestValidateWorkload(t *testing.T) {
 				if len(gotErr) == 0 {
 					t.Fatalf("expected an error but got none")
 				}
-				if gotErr[0].Detail != tc.wantDetail {
-					t.Errorf("unexpected error detail, want %q got %q", tc.wantDetail, gotErr[0].Detail)
+				if diff := cmp.Diff(tc.wantDetail, gotErr[0].Detail); diff != "" {
+					t.Errorf("unexpected error detail (-want,+got):\n%s", diff)
 				}
 			}
 			if diff := cmp.Diff(tc.wantWarnings, gotWarnings); diff != "" {
