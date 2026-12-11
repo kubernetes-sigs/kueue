@@ -100,7 +100,6 @@ func (p *wasPlanner) Plan(ctx context.Context, initialAssignment *flavorassigner
 		plan.Error = err
 		return
 	}
-	plan.PreemptionTargets = targets
 
 	if len(failures) > 0 {
 		// Record the scheduling failures of Pods that failed to secure any Placement.
@@ -115,6 +114,16 @@ func (p *wasPlanner) Plan(ctx context.Context, initialAssignment *flavorassigner
 	log := ctrl.LoggerFrom(ctx)
 	tasRequests := plan.Assignment.WorkloadsTopologyRequests(log, p.wl, cq)
 	tasAssignment := p.calculateTopologyAssignment(ctx, tasRequests, placementSummary)
+	if topologyFailures := tasAssignment.Failures(); len(topologyFailures) > 0 {
+		for _, failure := range topologyFailures {
+			log.V(3).Info("Simulated placement is outside the flavor topology", "podSet", failure.PodSetName, "reason", failure.Reason)
+		}
+		recordTopologyAssignmentFailures(plan.Assignment, topologyFailures)
+		plan.Assignment.SetRepresentativeMode(flavorassigner.NoFit)
+		plan.Assignment.NoFitReason = kueue.WorkloadQuotaReservedReasonSimulationFailed
+		return
+	}
+	plan.PreemptionTargets = targets
 	plan.Assignment.UpdateForTASResult(log, cq, p.wl, tasAssignment)
 	return
 }
@@ -228,6 +237,31 @@ func recordSimulationFailures(assignment *flavorassigner.Assignment, failures po
 			for _, flv := range psa.Flavors {
 				psa.MarkFlavorAttempt(flv.Name, flavorassigner.NoFit, kueue.WorkloadQuotaReservedReasonSimulationFailed)
 			}
+		}
+	}
+}
+
+// recordTopologyAssignmentFailures marks every PodSet whose placement has no
+// topology leaf as NoFit. Admitting one of them would leave that PodSet without
+// a domain.
+func recordTopologyAssignmentFailures(assignment *flavorassigner.Assignment, failures []*schedcache.FailureInfo) {
+	for _, failure := range failures {
+		assignment.ResolvePodSetFailure(
+			failure.PodSetName,
+			flavorassigner.NoFit,
+			flavorassigner.NewStatus(failure.Reason).WithNoFitReason(kueue.WorkloadQuotaReservedReasonSimulationFailed),
+		)
+	}
+	if !features.Enabled(features.UnadmittedWorkloadsObservability) {
+		return
+	}
+	for _, failure := range failures {
+		psa := assignment.PodSetAssignmentByName(failure.PodSetName)
+		if psa == nil {
+			continue
+		}
+		for _, flv := range psa.Flavors {
+			psa.MarkFlavorAttempt(flv.Name, flavorassigner.NoFit, kueue.WorkloadQuotaReservedReasonSimulationFailed)
 		}
 	}
 }
