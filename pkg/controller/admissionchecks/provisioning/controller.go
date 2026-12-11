@@ -407,7 +407,7 @@ func (c *Controller) ensurePodTemplates(
 	podSets := make([]provReqPodSet, 0, len(mergedPodSets))
 	for _, mergedPodSet := range mergedPodSets {
 		ptName := getProvisioningRequestPodTemplateName(requestName, mergedPodSet.Name)
-		pt, err := c.ensurePodTemplate(ctx, wl, ac, ptName, mergedPodSet)
+		pt, err := c.ensurePodTemplate(ctx, wl, ac, requestName, ptName, mergedPodSet)
 		if err != nil {
 			return nil, err
 		}
@@ -465,6 +465,7 @@ func (c *Controller) ensurePodTemplate(
 	ctx context.Context,
 	wl *kueue.Workload,
 	ac *kueue.AdmissionCheckState,
+	requestName string,
 	ptName string,
 	mergedPodSet MergedPodSet,
 ) (*corev1.PodTemplate, error) {
@@ -489,7 +490,7 @@ func (c *Controller) ensurePodTemplate(
 		}
 		log.V(3).Info("Created PodTemplate", "podTemplate", klog.KObj(desired))
 		return desired, nil
-	case podTemplateMatches(existing, desired, wl):
+	case podTemplateMatches(existing, desired, wl, requestName):
 		// Spec matches (including scheduling fields) and no foreign controller owns it.
 		log.V(5).Info("PodTemplate already up to date, skipping update", "podTemplate", klog.KObj(desired))
 		return existing, nil
@@ -518,9 +519,23 @@ func (c *Controller) ensurePodTemplate(
 	}
 }
 
-func podTemplateMatches(existing, desired *corev1.PodTemplate, wl *kueue.Workload) bool {
+func podTemplateMatches(existing, desired *corev1.PodTemplate, wl *kueue.Workload, requestName string) bool {
 	return equalityutil.CompareProvisioningPodTemplates(existing, desired) &&
-		(metav1.GetControllerOf(existing) == nil || metav1.IsControlledBy(existing, wl))
+		(metav1.GetControllerOf(existing) == nil ||
+			metav1.IsControlledBy(existing, wl) ||
+			isControlledByProvisioningRequest(existing, requestName))
+}
+
+// isControlledByProvisioningRequest matches by name, not UID: the request is
+// created after its PodTemplates, so there is no request object to compare with
+// (it may also exist on the API server but not in the cache yet).
+// transferPodTemplateOwnership later points the reference at the created request.
+func isControlledByProvisioningRequest(pt *corev1.PodTemplate, requestName string) bool {
+	controllerRef := metav1.GetControllerOf(pt)
+	return controllerRef != nil &&
+		controllerRef.APIVersion == autoscaling.SchemeGroupVersion.String() &&
+		controllerRef.Kind == "ProvisioningRequest" &&
+		controllerRef.Name == requestName
 }
 
 func (c *Controller) handleError(ctx context.Context, wl *kueue.Workload, ac *kueue.AdmissionCheckState, obj client.Object, msg string, err error) error {
