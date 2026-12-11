@@ -21,10 +21,6 @@ export default defineConfig([
     files: ["cypress/**/*.{js,jsx}", "**/*.cy.{js,jsx}"],
     extends: [pluginCypress.configs.recommended],
     rules: {
-      "cypress/no-unnecessary-waiting": "error",
-      "cypress/no-assigning-return-values": "error",
-      "cypress/unsafe-to-chain-command": "error",
-      "cypress/no-async-tests": "error",
       "cypress/no-pause": "warn",
       "cypress/no-force": "warn",
     },

@@ -14,10 +14,6 @@ export default defineConfig([
     },
   },
   {
-    files: ["**/*.test.{js,jsx}"],
-    languageOptions: { globals: { ...globals.vitest, ...globals.jest } },
-  },
-  {
     files: ["*.config.js"],
     languageOptions: { globals: globals.node },
   },
