@@ -30,6 +30,7 @@ import (
 
 	"github.com/go-logr/logr"
 	"github.com/google/go-cmp/cmp"
+	"github.com/google/go-cmp/cmp/cmpopts"
 	zaplog "go.uber.org/zap"
 	"go.uber.org/zap/zapcore"
 	"go.uber.org/zap/zaptest/observer"
@@ -55,6 +56,7 @@ import (
 	kueue "sigs.k8s.io/kueue/apis/kueue/v1beta2"
 	"sigs.k8s.io/kueue/pkg/cache/scheduler/podtracker"
 	"sigs.k8s.io/kueue/pkg/cache/scheduler/simulator"
+	"sigs.k8s.io/kueue/pkg/constants"
 	"sigs.k8s.io/kueue/pkg/features"
 	utiltas "sigs.k8s.io/kueue/pkg/util/tas"
 	utiltestingapi "sigs.k8s.io/kueue/pkg/util/testing/v1beta2"
@@ -1182,7 +1184,7 @@ func newTestSimulatorWithPodGroups(
 			opt(&cfg.Profiles[i], registry)
 		}
 	}
-	factory, err := newWASSimulatorFactory(ctx, nil, cfg, schedLibSimulator.WithOutOfTreeRegistry(registry))
+	factory, err := newWASSimulatorFactory(ctx, nil, cfg, registry)
 	if err != nil {
 		t.Fatalf("newWASSimulatorFactory failed: %v", err)
 	}
@@ -2714,4 +2716,275 @@ func TestScheduleWorkload_SharedPodSetGroupPodGroup(t *testing.T) {
 			t.Errorf("expected pod %s in block-b, got node %q", pod.Name, pl.Node)
 		}
 	}
+}
+
+func domainByNode(names ...string) map[string]utiltas.TopologyDomainID {
+	nodes := make(map[string]utiltas.TopologyDomainID, len(names))
+	for _, name := range names {
+		nodes[name] = utiltas.TopologyDomainID(name)
+	}
+	return nodes
+}
+
+func TestScheduleWorkload_TopologyNodes(t *testing.T) {
+	featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, kubefeatures.GenericWorkload, true)
+	features.SetFeatureGateDuringTest(t, features.SchedulerLibraryDeepIntegration, true)
+	ctx := klog.NewContext(t.Context(), logr.Discard())
+
+	const (
+		ns    = "default"
+		zone  = "topology.kubernetes.io/zone"
+		main  = kueue.PodSetReference("main")
+		other = kueue.PodSetReference("other")
+	)
+	west := testingnode.MakeNode("west").
+		Label(corev1.LabelHostname, "west").
+		Label(zone, "west").
+		StatusAllocatable(corev1.ResourceList{
+			corev1.ResourceCPU:    resource.MustParse("4"),
+			corev1.ResourceMemory: resource.MustParse("8Gi"),
+			corev1.ResourcePods:   resource.MustParse("10"),
+		}).
+		Ready().
+		Obj()
+	east := testingnode.MakeNode("east").
+		Label(corev1.LabelHostname, "east").
+		Label(zone, "east").
+		StatusAllocatable(corev1.ResourceList{
+			corev1.ResourceCPU:    resource.MustParse("8"),
+			corev1.ResourceMemory: resource.MustParse("8Gi"),
+			corev1.ResourcePods:   resource.MustParse("10"),
+		}).
+		Ready().
+		Obj()
+	nodes := []*corev1.Node{west, east}
+	oneMemberGroup := schedulingv1beta1.PodGroup{
+		Name: "pg", Namespace: ns,
+		Spec: schedulingv1beta1.PodGroupSpec{
+			SchedulingPolicy: schedulingv1beta1.PodGroupSchedulingPolicy{
+				Gang: &schedulingv1beta1.GangSchedulingPolicy{MinCount: 1},
+			},
+		},
+	}
+	twoMemberGroup := schedulingv1beta1.PodGroup{
+		Name: "pg", Namespace: ns,
+		Spec: schedulingv1beta1.PodGroupSpec{
+			SchedulingPolicy: schedulingv1beta1.PodGroupSchedulingPolicy{
+				Gang: &schedulingv1beta1.GangSchedulingPolicy{MinCount: 2},
+			},
+		},
+	}
+	onlyWest := simulator.TopologyNodes{main: domainByNode("west")}
+	eastZone := []corev1.NodeSelectorTerm{{
+		MatchExpressions: []corev1.NodeSelectorRequirement{{
+			Key: zone, Operator: corev1.NodeSelectorOpIn, Values: []string{"east"},
+		}},
+	}}
+	var wantErr error
+
+	t.Run("allow-list excludes the larger node", func(t *testing.T) {
+		pg := oneMemberGroup
+		sim := newTestSimulatorWithPodGroups(ctx, t, nodes, nil, []*schedulingv1beta1.PodGroup{&pg})
+		p := testingpod.MakePod("only-west", ns).
+			UID("only-west-uid").
+			Label(constants.PodSetLabel, string(main)).
+			SchedulingGroup("pg").
+			Request(corev1.ResourceCPU, "1").
+			Obj()
+		res := sim.ScheduleWorkload(ctx, []*corev1.Pod{p}, simulator.WithTopologyNodes(onlyWest))
+		if diff := cmp.Diff(&wantErr, &res.Error, cmpErrorMessage); diff != "" {
+			t.Errorf("ScheduleWorkload error (-want +got):\n%s", diff)
+		}
+		if diff := cmp.Diff(simulator.PodPlacements{
+			client.ObjectKeyFromObject(p): {Node: "west"},
+		}, res.PodPlacements, cmpopts.EquateEmpty()); diff != "" {
+			t.Errorf("placements (-want +got):\n%s", diff)
+		}
+	})
+
+	t.Run("allow-list does not apply to the next call", func(t *testing.T) {
+		pg := oneMemberGroup
+		sim := newTestSimulatorWithPodGroups(ctx, t, nodes, nil, []*schedulingv1beta1.PodGroup{&pg})
+		restricted := testingpod.MakePod("restricted", ns).
+			UID("restricted-uid").
+			Label(constants.PodSetLabel, string(main)).
+			SchedulingGroup("pg").
+			Request(corev1.ResourceCPU, "1").
+			Obj()
+		res := sim.ScheduleWorkload(ctx, []*corev1.Pod{restricted}, simulator.WithTopologyNodes(onlyWest))
+		if diff := cmp.Diff(&wantErr, &res.Error, cmpErrorMessage); diff != "" {
+			t.Errorf("restricted ScheduleWorkload error (-want +got):\n%s", diff)
+		}
+		if diff := cmp.Diff(simulator.PodPlacements{
+			client.ObjectKeyFromObject(restricted): {Node: "west"},
+		}, res.PodPlacements, cmpopts.EquateEmpty()); diff != "" {
+			t.Errorf("restricted placements (-want +got):\n%s", diff)
+		}
+		// East is the only zone this pod accepts. It stays unplaced if the
+		// previous allow-list, which named only west, is still installed.
+		free := testingpod.MakePod("free", ns).
+			UID("free-uid").
+			Label(constants.PodSetLabel, string(main)).
+			SchedulingGroup("pg").
+			Request(corev1.ResourceCPU, "1").
+			RequiredDuringSchedulingIgnoredDuringExecution(eastZone).
+			Obj()
+		before := free.Spec.Affinity.DeepCopy()
+		res = sim.ScheduleWorkload(ctx, []*corev1.Pod{free})
+		if diff := cmp.Diff(&wantErr, &res.Error, cmpErrorMessage); diff != "" {
+			t.Errorf("next ScheduleWorkload error (-want +got):\n%s", diff)
+		}
+		if diff := cmp.Diff(before, free.Spec.Affinity); diff != "" {
+			t.Errorf("ScheduleWorkload rewrote pod affinity (-before +after):\n%s", diff)
+		}
+		if diff := cmp.Diff(simulator.PodPlacements{
+			client.ObjectKeyFromObject(free): {Node: "east"},
+		}, res.PodPlacements, cmpopts.EquateEmpty()); diff != "" {
+			t.Errorf("next placements (-want +got):\n%s", diff)
+		}
+	})
+
+	t.Run("pod sets keep separate node sets", func(t *testing.T) {
+		pg := twoMemberGroup
+		sim := newTestSimulatorWithPodGroups(ctx, t, nodes, nil, []*schedulingv1beta1.PodGroup{&pg})
+		westPod := testingpod.MakePod("west-pod", ns).
+			UID("west-pod-uid").
+			Label(constants.PodSetLabel, string(main)).
+			SchedulingGroup("pg").
+			Request(corev1.ResourceCPU, "1").
+			Obj()
+		eastPod := testingpod.MakePod("east-pod", ns).
+			UID("east-pod-uid").
+			Label(constants.PodSetLabel, string(other)).
+			SchedulingGroup("pg").
+			Request(corev1.ResourceCPU, "1").
+			Obj()
+		res := sim.ScheduleWorkload(ctx, []*corev1.Pod{westPod, eastPod}, simulator.WithTopologyNodes(simulator.TopologyNodes{
+			main:  domainByNode("west"),
+			other: domainByNode("east"),
+		}))
+		if diff := cmp.Diff(&wantErr, &res.Error, cmpErrorMessage); diff != "" {
+			t.Errorf("ScheduleWorkload error (-want +got):\n%s", diff)
+		}
+		if diff := cmp.Diff(simulator.PodPlacements{
+			client.ObjectKeyFromObject(westPod): {Node: "west"},
+			client.ObjectKeyFromObject(eastPod): {Node: "east"},
+		}, res.PodPlacements, cmpopts.EquateEmpty()); diff != "" {
+			t.Errorf("placements (-want +got):\n%s", diff)
+		}
+	})
+
+	t.Run("empty allow-list matches no node", func(t *testing.T) {
+		pg := oneMemberGroup
+		sim := newTestSimulatorWithPodGroups(ctx, t, nodes, nil, []*schedulingv1beta1.PodGroup{&pg})
+		p := testingpod.MakePod("none", ns).
+			UID("none-uid").
+			Label(constants.PodSetLabel, string(main)).
+			SchedulingGroup("pg").
+			Request(corev1.ResourceCPU, "1").
+			Obj()
+		res := sim.ScheduleWorkload(ctx, []*corev1.Pod{p}, simulator.WithTopologyNodes(simulator.TopologyNodes{
+			main: domainByNode(),
+		}))
+		if diff := cmp.Diff(&wantErr, &res.Error, cmpErrorMessage); diff != "" {
+			t.Errorf("ScheduleWorkload error (-want +got):\n%s", diff)
+		}
+		if diff := cmp.Diff(simulator.PodPlacements{
+			client.ObjectKeyFromObject(p): {
+				Reasons: []string{"0/2 nodes are available: node is outside the flavor topology."},
+			},
+		}, res.PodPlacements, cmpopts.EquateEmpty()); diff != "" {
+			t.Errorf("placements (-want +got):\n%s", diff)
+		}
+	})
+
+	t.Run("pods of one PodSet share the node set", func(t *testing.T) {
+		pg := twoMemberGroup
+		sim := newTestSimulatorWithPodGroups(ctx, t, nodes, nil, []*schedulingv1beta1.PodGroup{&pg})
+		first := testingpod.MakePod("first", ns).
+			UID("first-uid").
+			Label(constants.PodSetLabel, string(main)).
+			SchedulingGroup("pg").
+			Request(corev1.ResourceCPU, "1").
+			Obj()
+		second := testingpod.MakePod("second", ns).
+			UID("second-uid").
+			Label(constants.PodSetLabel, string(main)).
+			SchedulingGroup("pg").
+			Request(corev1.ResourceCPU, "1").
+			Obj()
+		res := sim.ScheduleWorkload(ctx, []*corev1.Pod{first, second}, simulator.WithTopologyNodes(onlyWest))
+		if diff := cmp.Diff(&wantErr, &res.Error, cmpErrorMessage); diff != "" {
+			t.Errorf("ScheduleWorkload error (-want +got):\n%s", diff)
+		}
+		if diff := cmp.Diff(simulator.PodPlacements{
+			client.ObjectKeyFromObject(first):  {Node: "west"},
+			client.ObjectKeyFromObject(second): {Node: "west"},
+		}, res.PodPlacements, cmpopts.EquateEmpty()); diff != "" {
+			t.Errorf("placements (-want +got):\n%s", diff)
+		}
+	})
+
+	t.Run("PodSet missing from TopologyNodes is not limited", func(t *testing.T) {
+		pg := oneMemberGroup
+		sim := newTestSimulatorWithPodGroups(ctx, t, nodes, nil, []*schedulingv1beta1.PodGroup{&pg})
+		// Six CPU fits only east. The map names main, not this PodSet.
+		p := testingpod.MakePod("other-pod", ns).
+			UID("other-pod-uid").
+			Label(constants.PodSetLabel, string(other)).
+			SchedulingGroup("pg").
+			Request(corev1.ResourceCPU, "6").
+			Obj()
+		res := sim.ScheduleWorkload(ctx, []*corev1.Pod{p}, simulator.WithTopologyNodes(onlyWest))
+		if diff := cmp.Diff(&wantErr, &res.Error, cmpErrorMessage); diff != "" {
+			t.Errorf("ScheduleWorkload error (-want +got):\n%s", diff)
+		}
+		if diff := cmp.Diff(simulator.PodPlacements{
+			client.ObjectKeyFromObject(p): {Node: "east"},
+		}, res.PodPlacements, cmpopts.EquateEmpty()); diff != "" {
+			t.Errorf("placements (-want +got):\n%s", diff)
+		}
+	})
+
+	t.Run("preemption does not place on a node outside the topology", func(t *testing.T) {
+		pg := oneMemberGroup
+		victim := testingpod.MakePod("victim-pod", ns).
+			UID("victim-uid").
+			Annotation(kueue.WorkloadAnnotation, "victim-wl").
+			NodeName("east").
+			StatusPhase(corev1.PodRunning).
+			Request(corev1.ResourceCPU, "4").
+			Obj()
+		sim := newTestSimulatorWithPodGroups(ctx, t, nodes, []*corev1.Pod{victim}, []*schedulingv1beta1.PodGroup{&pg})
+		// West has 4 CPU. East has 8, with 4 held by the victim, so 6 CPU fits
+		// there only after preemption. The topology map names only west.
+		p := testingpod.MakePod("incoming", ns).
+			UID("incoming-uid").
+			Label(constants.PodSetLabel, string(main)).
+			SchedulingGroup("pg").
+			Request(corev1.ResourceCPU, "6").
+			Obj()
+		res := sim.ScheduleWorkload(ctx, []*corev1.Pod{p},
+			simulator.WithTopologyNodes(onlyWest),
+			simulator.WithPreemptionCandidates(slices.Values([]workload.Reference{
+				workload.NewReference(ns, "victim-wl"),
+			})),
+		)
+		if diff := cmp.Diff(&wantErr, &res.Error, cmpErrorMessage); diff != "" {
+			t.Errorf("ScheduleWorkload error (-want +got):\n%s", diff)
+		}
+		pl := res.PodPlacements[client.ObjectKeyFromObject(p)]
+		if pl == nil || pl.IsSuccess() {
+			t.Fatalf("placement = %+v, want the outside node rejected", pl)
+		}
+		got := strings.Join(pl.Reasons, " ")
+		for _, want := range []string{"Insufficient cpu", "node is outside the flavor topology"} {
+			if !strings.Contains(got, want) {
+				t.Errorf("reasons %q do not contain %q", got, want)
+			}
+		}
+		if len(res.PreemptionVictims) != 0 {
+			t.Errorf("preempted %v, want none", res.PreemptionVictims)
+		}
+	})
 }

@@ -75,6 +75,15 @@ func (b *profileBuilder) withNodeAffinity() *profileBuilder {
 	return b
 }
 
+// withTopologyNodes rejects nodes that are outside the PodSet's flavor
+// topology. NodeAffinity stays enabled and still applies the pod's selector.
+func (b *profileBuilder) withTopologyNodes() *profileBuilder {
+	plugin := schedulerconfig.Plugin{Name: tasTopologyNodesPluginName}
+	b.plugins.PreFilter.Enabled = append(b.plugins.PreFilter.Enabled, plugin)
+	b.plugins.Filter.Enabled = append(b.plugins.Filter.Enabled, plugin)
+	return b
+}
+
 func (b *profileBuilder) withNodePorts() *profileBuilder {
 	b.plugins.PreFilter.Enabled = append(b.plugins.PreFilter.Enabled, schedulerconfig.Plugin{Name: nodeports.Name})
 	b.plugins.Filter.Enabled = append(b.plugins.Filter.Enabled, schedulerconfig.Plugin{Name: nodeports.Name})

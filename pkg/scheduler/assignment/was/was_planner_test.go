@@ -84,6 +84,9 @@ var errSimulator = errors.New("simulator failure")
 type scheduleWorkloadCall struct {
 	consumedCandidates []workload.Reference
 	simulateEmpty      bool
+	// topologyNodes are the node names ScheduleWorkload received for each PodSet.
+	// Nil means the call did not limit nodes.
+	topologyNodes map[kueue.PodSetReference][]string
 }
 
 // simulationStep scripts a single ScheduleWorkload call in testSimulator.
@@ -170,6 +173,7 @@ func (s *testSimulator) ScheduleWorkload(_ context.Context, pods []*corev1.Pod, 
 	s.receivedCalls = append(s.receivedCalls, scheduleWorkloadCall{
 		consumedCandidates: consumedCandidates,
 		simulateEmpty:      scheduleOpts.SimulateEmpty,
+		topologyNodes:      recordedTopologyNodeNames(scheduleOpts.TopologyNodes),
 	})
 	return simulator.SchedulingResult{
 		PodPlacements:     step.podPlacements,
@@ -1030,6 +1034,122 @@ func TestPlan(t *testing.T) {
 			},
 			wantAdded: &addedPodGroups{cpgs: 1, pgs: 2},
 		},
+		"simulated placement on a node outside the flavor topology is a simulation failure": {
+			flavorQuotas: []kueue.FlavorQuotas{cpuQuota(testFlavor, "20")},
+			podSets:      []testPodSet{{name: kueue.DefaultPodSetName, count: 1, cpu: "1"}},
+			initialMode:  flavorassigner.Fit,
+			schedulingResult: &simulator.SchedulingResult{PodPlacements: simulator.PodPlacements{
+				podKey(kueue.DefaultPodSetName, 0): {Node: "not-in-topology"},
+			}},
+			wantMode:                flavorassigner.NoFit,
+			wantNoFitReason:         kueue.WorkloadQuotaReservedReasonSimulationFailed,
+			wantResolvedNoFitReason: kueue.WorkloadQuotaReservedReasonSimulationFailed,
+			wantCalls:               []scheduleWorkloadCall{{}},
+			wantPodSets: []flavorassigner.PodSetAssignment{{
+				Name: kueue.DefaultPodSetName,
+				Status: *flavorassigner.NewStatus(
+					"pod placement includes nodes outside the flavor topology: not-in-topology",
+				).WithNoFitReason(kueue.WorkloadQuotaReservedReasonSimulationFailed),
+				FlavorAssignmentAttempts: []flavorassigner.FlavorAssignmentAttempt{{
+					Flavor:      testFlavor,
+					Mode:        flavorassigner.NoFit,
+					NoFitReason: kueue.WorkloadQuotaReservedReasonSimulationFailed,
+				}},
+			}},
+		},
+		"simulated placement on a node outside the flavor topology is a simulation failure when the observability gate is off": {
+			flavorQuotas: []kueue.FlavorQuotas{cpuQuota(testFlavor, "20")},
+			podSets:      []testPodSet{{name: kueue.DefaultPodSetName, count: 1, cpu: "1"}},
+			initialMode:  flavorassigner.Fit,
+			schedulingResult: &simulator.SchedulingResult{PodPlacements: simulator.PodPlacements{
+				podKey(kueue.DefaultPodSetName, 0): {Node: "not-in-topology"},
+			}},
+			wantMode:        flavorassigner.NoFit,
+			wantNoFitReason: kueue.WorkloadQuotaReservedReasonSimulationFailed,
+			wantCalls:       []scheduleWorkloadCall{{}},
+			wantPodSets: []flavorassigner.PodSetAssignment{{
+				Name: kueue.DefaultPodSetName,
+				Status: *flavorassigner.NewStatus(
+					"pod placement includes nodes outside the flavor topology: not-in-topology",
+				).WithNoFitReason(kueue.WorkloadQuotaReservedReasonSimulationFailed),
+				FlavorAssignmentAttempts: []flavorassigner.FlavorAssignmentAttempt{{
+					Flavor: testFlavor,
+					Mode:   flavorassigner.Fit,
+				}},
+			}},
+		},
+		"every PodSet placed outside the flavor topology is a simulation failure": {
+			flavorQuotas: []kueue.FlavorQuotas{cpuQuota(testFlavor, "20")},
+			podSets: []testPodSet{
+				{name: "leader", count: 1, cpu: "1"},
+				{name: "workers", count: 1, cpu: "1"},
+			},
+			initialMode: flavorassigner.Fit,
+			schedulingResult: &simulator.SchedulingResult{PodPlacements: simulator.PodPlacements{
+				podKey("leader", 0):  {Node: "not-in-topology"},
+				podKey("workers", 0): {Node: "not-in-topology"},
+			}},
+			wantMode:                flavorassigner.NoFit,
+			wantNoFitReason:         kueue.WorkloadQuotaReservedReasonSimulationFailed,
+			wantResolvedNoFitReason: kueue.WorkloadQuotaReservedReasonSimulationFailed,
+			wantCalls:               []scheduleWorkloadCall{{}},
+			wantPodSets: []flavorassigner.PodSetAssignment{
+				{
+					Name: "leader",
+					Status: *flavorassigner.NewStatus(
+						"pod placement includes nodes outside the flavor topology: not-in-topology",
+					).WithNoFitReason(kueue.WorkloadQuotaReservedReasonSimulationFailed),
+					FlavorAssignmentAttempts: []flavorassigner.FlavorAssignmentAttempt{{
+						Flavor:      testFlavor,
+						Mode:        flavorassigner.NoFit,
+						NoFitReason: kueue.WorkloadQuotaReservedReasonSimulationFailed,
+					}},
+				},
+				{
+					Name: "workers",
+					Status: *flavorassigner.NewStatus(
+						"pod placement includes nodes outside the flavor topology: not-in-topology",
+					).WithNoFitReason(kueue.WorkloadQuotaReservedReasonSimulationFailed),
+					FlavorAssignmentAttempts: []flavorassigner.FlavorAssignmentAttempt{{
+						Flavor:      testFlavor,
+						Mode:        flavorassigner.NoFit,
+						NoFitReason: kueue.WorkloadQuotaReservedReasonSimulationFailed,
+					}},
+				},
+			},
+		},
+		"preemption targets are dropped when the simulated placement is outside the flavor topology": {
+			flavorQuotas: []kueue.FlavorQuotas{cpuQuota(testFlavor, "20")},
+			podSets:      []testPodSet{{name: kueue.DefaultPodSetName, count: 1, cpu: "2"}},
+			initialMode:  flavorassigner.Fit,
+			schedulingResult: &simulator.SchedulingResult{PodPlacements: simulator.PodPlacements{
+				podKey(kueue.DefaultPodSetName, 0): {Reasons: []string{reasonInsufficientCPU}},
+			}},
+			preemptionResult: &simulator.SchedulingResult{
+				PodPlacements: simulator.PodPlacements{
+					podKey(kueue.DefaultPodSetName, 0): {Node: "not-in-topology"},
+				},
+				PreemptionVictims: []workload.Reference{workload.NewReference(testNamespace, victimName)},
+			},
+			wantMode:                flavorassigner.NoFit,
+			wantNoFitReason:         kueue.WorkloadQuotaReservedReasonSimulationFailed,
+			wantResolvedNoFitReason: kueue.WorkloadQuotaReservedReasonSimulationFailed,
+			wantCalls: []scheduleWorkloadCall{
+				{},
+				{consumedCandidates: []workload.Reference{workload.NewReference(testNamespace, victimName)}},
+			},
+			wantPodSets: []flavorassigner.PodSetAssignment{{
+				Name: kueue.DefaultPodSetName,
+				Status: *flavorassigner.NewStatus(
+					"pod placement includes nodes outside the flavor topology: not-in-topology",
+				).WithNoFitReason(kueue.WorkloadQuotaReservedReasonSimulationFailed),
+				FlavorAssignmentAttempts: []flavorassigner.FlavorAssignmentAttempt{{
+					Flavor:      testFlavor,
+					Mode:        flavorassigner.NoFit,
+					NoFitReason: kueue.WorkloadQuotaReservedReasonSimulationFailed,
+				}},
+			}},
+		},
 	}
 
 	for name, tc := range cases {
@@ -1121,7 +1241,8 @@ func TestPlan(t *testing.T) {
 				t.Errorf("Plan() called ScheduleWorkload unexpected number of times: want %d, got %d", wantCallCount, len(testSim.receivedCalls))
 			}
 			if tc.wantCalls != nil {
-				if diff := cmp.Diff(tc.wantCalls, testSim.receivedCalls, cmp.AllowUnexported(scheduleWorkloadCall{})); diff != "" {
+				wantCalls := expectTopologyNodes(tc.wantCalls, podSetNames(tc.podSets))
+				if diff := cmp.Diff(wantCalls, testSim.receivedCalls, cmp.AllowUnexported(scheduleWorkloadCall{})); diff != "" {
 					t.Errorf("Plan() ScheduleWorkload calls mismatch (-want +got):\n%s", diff)
 				}
 			}
@@ -1611,7 +1732,8 @@ func TestPlan_PreemptionStrategies(t *testing.T) {
 			if gotPlan.Error != nil {
 				t.Fatalf("Plan() unexpected error: %v", gotPlan.Error)
 			}
-			if diff := cmp.Diff(tc.wantCalls, testSim.receivedCalls, cmp.AllowUnexported(scheduleWorkloadCall{})); diff != "" {
+			wantCalls := expectTopologyNodes(tc.wantCalls, []kueue.PodSetReference{kueue.DefaultPodSetName})
+			if diff := cmp.Diff(wantCalls, testSim.receivedCalls, cmp.AllowUnexported(scheduleWorkloadCall{})); diff != "" {
 				t.Errorf("Plan() ScheduleWorkload calls mismatch (-want +got):\n%s", diff)
 			}
 			var gotTargets []workload.Reference
@@ -1629,4 +1751,39 @@ func TestPlan_PreemptionStrategies(t *testing.T) {
 			}
 		})
 	}
+}
+
+func podSetNames(podSets []testPodSet) []kueue.PodSetReference {
+	names := make([]kueue.PodSetReference, len(podSets))
+	for i := range podSets {
+		names[i] = podSets[i].name
+	}
+	return names
+}
+
+// expectTopologyNodes fills a missing node set with the snapshot's nodes.
+// A call that drops TopologyNodes then fails the wantCalls diff.
+func expectTopologyNodes(calls []scheduleWorkloadCall, podSets []kueue.PodSetReference) []scheduleWorkloadCall {
+	nodes := make(map[kueue.PodSetReference][]string, len(podSets))
+	for _, ps := range podSets {
+		nodes[ps] = []string{testNode1, testNode2}
+	}
+	out := slices.Clone(calls)
+	for i := range out {
+		if out[i].topologyNodes == nil {
+			out[i].topologyNodes = nodes
+		}
+	}
+	return out
+}
+
+func recordedTopologyNodeNames(nodes simulator.TopologyNodes) map[kueue.PodSetReference][]string {
+	if len(nodes) == 0 {
+		return nil
+	}
+	recorded := make(map[kueue.PodSetReference][]string, len(nodes))
+	for ps, domainByNode := range nodes {
+		recorded[ps] = slices.Sorted(maps.Keys(domainByNode))
+	}
+	return recorded
 }

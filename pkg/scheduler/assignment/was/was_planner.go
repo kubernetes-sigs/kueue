@@ -83,6 +83,17 @@ func (p *wasPlanner) Plan(ctx context.Context, initialAssignment *flavorassigner
 	if len(pods) == 0 {
 		return
 	}
+	// The requests select one TAS flavor per PodSet, the same flavor
+	// calculateTopologyAssignment uses below. The simulation may place a Pod
+	// only on that flavor's nodes.
+	log := ctrl.LoggerFrom(ctx)
+	tasRequests := plan.Assignment.WorkloadsTopologyRequests(log, p.wl, cq)
+	// A request error, such as more than one TAS flavor, is already NoFit.
+	// Skip adding pod groups and the simulation.
+	if plan.Assignment.RepresentativeMode() == flavorassigner.NoFit {
+		return
+	}
+	topologyNodes := topologyNodesFor(cq, tasRequests)
 
 	revert, err := p.addPodGroups(ctx, vPgs)
 	if err != nil {
@@ -95,26 +106,27 @@ func (p *wasPlanner) Plan(ctx context.Context, initialAssignment *flavorassigner
 		}
 	}()
 
-	placementSummary, failures, targets, err := p.simulateWorkloadPlacement(ctx, pods, plan.Assignment)
+	placementSummary, failures, targets, err := p.simulateWorkloadPlacement(ctx, pods, plan.Assignment, topologyNodes)
 	if err != nil {
 		plan.Error = err
 		return
 	}
-	plan.PreemptionTargets = targets
 
 	if len(failures) > 0 {
-		// Record the scheduling failures of Pods that failed to secure any Placement.
-		recordSimulationFailures(plan.Assignment, failures)
-		// If any failures occurred, we can already confirm the assignment to be a no-fit.
-		plan.Assignment.SetRepresentativeMode(flavorassigner.NoFit)
-		plan.Assignment.NoFitReason = kueue.WorkloadQuotaReservedReasonSimulationFailed
+		recordSimulationFailure(plan.Assignment, simulationFailureStatuses(failures))
 		return
 	}
 
 	// Process topology assignments for PodSets with successfully calculated allotments.
-	log := ctrl.LoggerFrom(ctx)
-	tasRequests := plan.Assignment.WorkloadsTopologyRequests(log, p.wl, cq)
 	tasAssignment := p.calculateTopologyAssignment(ctx, tasRequests, placementSummary)
+	if topologyFailures := tasAssignment.Failures(); len(topologyFailures) > 0 {
+		for _, failure := range topologyFailures {
+			log.V(3).Info("Simulated placement is outside the flavor topology", "podSet", failure.PodSetName, "reason", failure.Reason)
+		}
+		recordSimulationFailure(plan.Assignment, topologyFailureStatuses(topologyFailures))
+		return
+	}
+	plan.PreemptionTargets = targets
 	plan.Assignment.UpdateForTASResult(log, cq, p.wl, tasAssignment)
 	return
 }
@@ -123,9 +135,10 @@ func (p *wasPlanner) simulateWorkloadPlacement(
 	ctx context.Context,
 	pods []*corev1.Pod,
 	assignment *flavorassigner.Assignment,
+	topologyNodes simulator.TopologyNodes,
 ) (placementSummary podSetPlacementSummary, failures podSetFailureSummary, targets []*preemption.Target, err error) {
 	if assignment.RepresentativeMode() == flavorassigner.Fit {
-		placementSummary, failures, _, err = p.schedule(ctx, pods)
+		placementSummary, failures, _, err = p.schedule(ctx, pods, topologyNodes)
 		if err != nil {
 			return nil, nil, nil, err
 		}
@@ -142,7 +155,7 @@ func (p *wasPlanner) simulateWorkloadPlacement(
 		// Lower any remaining Fit resources to Preempt so candidate selection
 		// considers every resource the workload uses.
 		assignment.DemoteTo(flavorassigner.Preempt)
-		return p.scheduleWithPreemption(ctx, pods, *assignment)
+		return p.scheduleWithPreemption(ctx, pods, *assignment, topologyNodes)
 	}
 	return placementSummary, failures, nil, nil
 }
@@ -166,8 +179,10 @@ func resolvePodSetFailures(
 func (p *wasPlanner) schedule(
 	ctx context.Context,
 	pods []*corev1.Pod,
+	topologyNodes simulator.TopologyNodes,
 	opts ...simulator.ScheduleOption,
 ) (podSetPlacementSummary, podSetFailureSummary, []workload.Reference, error) {
+	opts = append([]simulator.ScheduleOption{simulator.WithTopologyNodes(topologyNodes)}, opts...)
 	schedulingResult := p.snapshot.SchedulerSimulator.ScheduleWorkload(ctx, pods, opts...)
 	if schedulingResult.Error != nil {
 		return nil, nil, nil, fmt.Errorf("failed to schedule workload: %w", schedulingResult.Error)
@@ -180,11 +195,13 @@ func (p *wasPlanner) scheduleWithPreemption(
 	ctx context.Context,
 	pods []*corev1.Pod,
 	assignment flavorassigner.Assignment,
+	topologyNodes simulator.TopologyNodes,
 ) (podSetPlacementSummary, podSetFailureSummary, []*preemption.Target, error) {
 	for strategy := range p.preemptor.GetPreemptionStrategyIterator(ctx, *p.wl, p.snapshot, assignment, preemption.WithNodeFeasibilityEvaluator(p.snapshot.SchedulerSimulator)) {
 		placementSummary, failures, preemptedWorkloads, err := p.schedule(
 			ctx,
 			pods,
+			topologyNodes,
 			simulator.WithPreemptionCandidates(strategy.Candidates()),
 			simulator.WithPreemptionFilter(&strategy),
 		)
@@ -207,29 +224,53 @@ func (p *wasPlanner) scheduleWithPreemption(
 	// No preemption targets succeeded. Simulate against an empty cluster to check
 	// if the workload can fit at all and, if so, reserve TAS resources while waiting
 	// for quota so lower-priority workloads do not admit ahead of it.
-	placementSummary, failures, _, err := p.schedule(ctx, pods, simulator.WithSimulateEmpty(true))
+	placementSummary, failures, _, err := p.schedule(ctx, pods, topologyNodes, simulator.WithSimulateEmpty(true))
 	if err != nil {
 		return nil, nil, nil, err
 	}
 	return placementSummary, failures, nil, nil
 }
 
-func recordSimulationFailures(assignment *flavorassigner.Assignment, failures podSetFailureSummary) {
-	for psRef, summary := range failures {
+// recordSimulationFailure marks every PodSet in statuses as NoFit with
+// SchedulingSimulationFailed, and the assignment with it.
+func recordSimulationFailure(assignment *flavorassigner.Assignment, statuses map[kueue.PodSetReference]*flavorassigner.Status) {
+	for psRef, status := range statuses {
 		assignment.ResolvePodSetFailure(
 			psRef,
 			flavorassigner.NoFit,
-			summary.asStatus().WithNoFitReason(kueue.WorkloadQuotaReservedReasonSimulationFailed),
+			status.WithNoFitReason(kueue.WorkloadQuotaReservedReasonSimulationFailed),
 		)
 	}
-	if features.Enabled(features.UnadmittedWorkloadsObservability) {
-		for psRef := range failures {
-			psa := assignment.PodSetAssignmentByName(psRef)
-			for _, flv := range psa.Flavors {
-				psa.MarkFlavorAttempt(flv.Name, flavorassigner.NoFit, kueue.WorkloadQuotaReservedReasonSimulationFailed)
-			}
+	assignment.SetRepresentativeMode(flavorassigner.NoFit)
+	assignment.NoFitReason = kueue.WorkloadQuotaReservedReasonSimulationFailed
+	if !features.Enabled(features.UnadmittedWorkloadsObservability) {
+		return
+	}
+	for psRef := range statuses {
+		psa := assignment.PodSetAssignmentByName(psRef)
+		if psa == nil {
+			continue
+		}
+		for _, flv := range psa.Flavors {
+			psa.MarkFlavorAttempt(flv.Name, flavorassigner.NoFit, kueue.WorkloadQuotaReservedReasonSimulationFailed)
 		}
 	}
+}
+
+func simulationFailureStatuses(failures podSetFailureSummary) map[kueue.PodSetReference]*flavorassigner.Status {
+	statuses := make(map[kueue.PodSetReference]*flavorassigner.Status, len(failures))
+	for psRef, summary := range failures {
+		statuses[psRef] = summary.asStatus()
+	}
+	return statuses
+}
+
+func topologyFailureStatuses(failures []*schedcache.FailureInfo) map[kueue.PodSetReference]*flavorassigner.Status {
+	statuses := make(map[kueue.PodSetReference]*flavorassigner.Status, len(failures))
+	for _, failure := range failures {
+		statuses[failure.PodSetName] = flavorassigner.NewStatus(failure.Reason)
+	}
+	return statuses
 }
 
 // groupByPodSet groups the PodPlacements by PodSet
@@ -319,4 +360,26 @@ func (p *wasPlanner) addPodGroups(ctx context.Context, vPgs *wassim.WorkloadVirt
 	}
 
 	return revert, nil
+}
+
+// topologyNodesFor returns the nodeToDomain map of the flavor each PodSet's
+// topology request selected. calculateTopologyAssignment uses the same
+// requests, so the simulation and the topology assignment share one snapshot.
+// The maps are shared with the flavor tree and must not be mutated.
+func topologyNodesFor(cq *schedcache.ClusterQueueSnapshot, requests schedcache.WorkloadTASRequests) simulator.TopologyNodes {
+	var nodes simulator.TopologyNodes
+	for flavor, podSets := range requests {
+		snap := cq.TASFlavors[flavor]
+		if snap == nil {
+			continue
+		}
+		domainByNode := snap.NodeToDomain()
+		for i := range podSets {
+			if nodes == nil {
+				nodes = make(simulator.TopologyNodes)
+			}
+			nodes[podSets[i].PodSet.Name] = domainByNode
+		}
+	}
+	return nodes
 }

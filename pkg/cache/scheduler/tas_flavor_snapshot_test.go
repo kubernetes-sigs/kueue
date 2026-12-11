@@ -36,6 +36,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
 	"k8s.io/apimachinery/pkg/labels"
+	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/sets"
 	"k8s.io/component-base/featuregate"
 	"k8s.io/component-helpers/scheduling/corev1/nodeaffinity"
@@ -4112,5 +4113,62 @@ func TestFits(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+func TestBuildTopologyAssignmentsForPodSet(t *testing.T) {
+	ctx, log := utiltesting.ContextWithLog(t)
+	inside := node.MakeNode("x1").
+		Label("cloud.provider.com/topology-block", "b1").
+		Label(corev1.LabelHostname, "x1").
+		Obj()
+	snapshot := newTASFlavorSnapshot(log, flavorInformation{TopologyName: "tas-two-levels"},
+		newTopologyTree([]string{"cloud.provider.com/topology-block", corev1.LabelHostname}, []*corev1.Node{inside}, 1))
+	podSet := utiltestingapi.MakePodSet("main", 1).Obj()
+
+	cases := map[string]struct {
+		podsPerNode    map[types.NodeName]int32
+		wantFailure    string
+		wantAssignment *tas.TopologyAssignment
+	}{
+		"node in the topology": {
+			podsPerNode: map[types.NodeName]int32{"x1": 2},
+			wantAssignment: &tas.TopologyAssignment{
+				Levels: []string{corev1.LabelHostname},
+				Domains: []tas.TopologyDomainAssignment{{
+					Values: []string{"x1"},
+					Count:  2,
+				}},
+			},
+		},
+		"node outside the topology": {
+			podsPerNode: map[types.NodeName]int32{"x2": 1},
+			wantFailure: "pod placement includes nodes outside the flavor topology: x2",
+		},
+		"two nodes outside the topology": {
+			podsPerNode: map[types.NodeName]int32{"x3": 1, "x2": 1},
+			wantFailure: "pod placement includes nodes outside the flavor topology: x2, x3",
+		},
+		"many nodes outside the topology": {
+			podsPerNode: map[types.NodeName]int32{"x5": 1, "x2": 1, "x4": 1, "x3": 1},
+			wantFailure: "pod placement includes nodes outside the flavor topology: x2, x3, x4, and 1 more",
+		},
+		"one node inside and one outside": {
+			podsPerNode: map[types.NodeName]int32{"x1": 1, "x2": 1},
+			wantFailure: "pod placement includes nodes outside the flavor topology: x2",
+		},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			got := snapshot.BuildTopologyAssignmentsForPodSet(ctx, podSet, "tas-flavor", tc.podsPerNode)
+			want := &tasPodSetAssignmentResult{
+				Flavor:             "tas-flavor",
+				FailureReason:      tc.wantFailure,
+				TopologyAssignment: tc.wantAssignment,
+			}
+			if diff := cmp.Diff(want, got, cmp.AllowUnexported(tasPodSetAssignmentResult{})); diff != "" {
+				t.Errorf("BuildTopologyAssignmentsForPodSet() mismatch (-want +got):\n%s", diff)
+			}
+		})
 	}
 }
