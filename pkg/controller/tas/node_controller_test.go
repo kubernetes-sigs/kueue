@@ -1677,7 +1677,6 @@ func TestNodeHostnameChangeReconcilesOldAndNewHostname(t *testing.T) {
 	}
 	workload := makeWorkload("old-hostname-workload", oldHostname)
 	newWorkload := makeWorkload("new-hostname-workload", newHostname)
-	newWorkload.Status.UnhealthyNodes = []kueue.UnhealthyNode{{Name: newHostname}}
 
 	clientBuilder := utiltesting.NewClientBuilder().
 		WithObjects(notReadyNode, readyNode, workload, newWorkload).
@@ -1702,6 +1701,18 @@ func TestNodeHostnameChangeReconcilesOldAndNewHostname(t *testing.T) {
 	}
 	if len(gotWorkload.Status.UnhealthyNodes) != 0 {
 		t.Fatalf("Duplicate hostname should be skipped before the hostname change, got unhealthy nodes %v", gotWorkload.Status.UnhealthyNodes)
+	}
+
+	// Record the missing hostname through reconciliation so the admission field
+	// manager owns the unhealthyNodes entry before the recovery is tested.
+	if _, err := r.Reconcile(ctx, reconcile.Request{Name: newHostname}); err != nil {
+		t.Fatalf("Initial reconcile of the new hostname failed: %v", err)
+	}
+	if err := cl.Get(ctx, client.ObjectKeyFromObject(newWorkload), gotWorkload); err != nil {
+		t.Fatalf("Failed to get workload before hostname change: %v", err)
+	}
+	if diff := cmp.Diff([]kueue.UnhealthyNode{{Name: newHostname}}, gotWorkload.Status.UnhealthyNodes); diff != "" {
+		t.Fatalf("Unexpected unhealthy nodes before hostname change (-want/+got):\n%s", diff)
 	}
 
 	updatedReadyNode := readyNode.DeepCopy()
