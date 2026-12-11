@@ -2078,7 +2078,6 @@ func TestValidate(t *testing.T) {
 			},
 		},
 		"multi-capacity: same DeviceClass with different capacity names allowed": {
-			featureGates: map[featuregate.Feature]bool{features.KueueDRAIntegrationConsumableCapacity: true},
 			cfg: &configapi.Configuration{
 				Integrations: defaultIntegrations,
 				Resources: &configapi.Resources{
@@ -2114,7 +2113,6 @@ func TestValidate(t *testing.T) {
 			},
 		},
 		"multi-capacity: same DeviceClass with same capacity name rejected": {
-			featureGates: map[featuregate.Feature]bool{features.KueueDRAIntegrationConsumableCapacity: true},
 			cfg: &configapi.Configuration{
 				Integrations: defaultIntegrations,
 				Resources: &configapi.Resources{
@@ -2156,7 +2154,6 @@ func TestValidate(t *testing.T) {
 			},
 		},
 		"same DeviceClass in a counter and a capacity mapping rejected": {
-			featureGates: map[featuregate.Feature]bool{features.KueueDRAIntegrationConsumableCapacity: true},
 			cfg: &configapi.Configuration{
 				Integrations: defaultIntegrations,
 				Resources: &configapi.Resources{
@@ -2885,7 +2882,6 @@ func TestValidate(t *testing.T) {
 			},
 		},
 		"valid capacity source": {
-			featureGates: map[featuregate.Feature]bool{features.KueueDRAIntegrationConsumableCapacity: true},
 			cfg: &configapi.Configuration{
 				Integrations: defaultIntegrations,
 				Resources: &configapi.Resources{
@@ -2908,7 +2904,6 @@ func TestValidate(t *testing.T) {
 			},
 		},
 		"valid capacity source with qualified name": {
-			featureGates: map[featuregate.Feature]bool{features.KueueDRAIntegrationConsumableCapacity: true},
 			cfg: &configapi.Configuration{
 				Integrations: defaultIntegrations,
 				Resources: &configapi.Resources{
@@ -2931,7 +2926,6 @@ func TestValidate(t *testing.T) {
 			},
 		},
 		"capacity source with malformed qualified name (more than one slash)": {
-			featureGates: map[featuregate.Feature]bool{features.KueueDRAIntegrationConsumableCapacity: true},
 			cfg: &configapi.Configuration{
 				Integrations: defaultIntegrations,
 				Resources: &configapi.Resources{
@@ -2989,7 +2983,6 @@ func TestValidate(t *testing.T) {
 			},
 		},
 		"multiple capacity sources (multi-dimension)": {
-			featureGates: map[featuregate.Feature]bool{features.KueueDRAIntegrationConsumableCapacity: true},
 			cfg: &configapi.Configuration{
 				Integrations: defaultIntegrations,
 				Resources: &configapi.Resources{
@@ -3019,7 +3012,6 @@ func TestValidate(t *testing.T) {
 			},
 		},
 		"duplicate capacity driver and name rejected": {
-			featureGates: map[featuregate.Feature]bool{features.KueueDRAIntegrationConsumableCapacity: true},
 			cfg: &configapi.Configuration{
 				Integrations: defaultIntegrations,
 				Resources: &configapi.Resources{
@@ -3055,7 +3047,6 @@ func TestValidate(t *testing.T) {
 			},
 		},
 		"counter and capacity mixing rejected": {
-			featureGates: map[featuregate.Feature]bool{features.KueueDRAIntegrationConsumableCapacity: true},
 			cfg: &configapi.Configuration{
 				Integrations: defaultIntegrations,
 				Resources: &configapi.Resources{
@@ -3091,7 +3082,6 @@ func TestValidate(t *testing.T) {
 			},
 		},
 		"capacity source with mixed-case driver rejected": {
-			featureGates: map[featuregate.Feature]bool{features.KueueDRAIntegrationConsumableCapacity: true},
 			cfg: &configapi.Configuration{
 				Integrations: defaultIntegrations,
 				Resources: &configapi.Resources{
