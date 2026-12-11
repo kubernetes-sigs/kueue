@@ -160,7 +160,7 @@ func (w *RayJobWebhook) validateCreate(ctx context.Context, oldJob, job *rayv1.R
 		clusterSpec := spec.RayClusterSpec
 		clusterSpecPath := specPath.Child("rayClusterSpec")
 		var rayClusterSpecErrors field.ErrorList
-		if oldJob != nil && (w.manageJobsWithoutQueueName || jobframework.QueueName((*RayJob)(oldJob)) != "") {
+		if oldJob != nil && !(*RayJob)(oldJob).Skip(ctx) && (w.manageJobsWithoutQueueName || jobframework.QueueName((*RayJob)(oldJob)) != "") {
 			rayClusterSpecErrors = raycluster.ValidateUpdate(oldJob, job, oldJob.Spec.RayClusterSpec, clusterSpec, clusterSpecPath)
 		} else {
 			rayClusterSpecErrors = raycluster.ValidateCreate(job, clusterSpec, clusterSpecPath)
