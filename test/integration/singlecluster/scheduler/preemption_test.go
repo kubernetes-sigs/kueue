@@ -26,6 +26,7 @@ import (
 	"github.com/onsi/gomega"
 	corev1 "k8s.io/api/core/v1"
 	eventsv1 "k8s.io/api/events/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	apimeta "k8s.io/apimachinery/pkg/api/meta"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -417,6 +418,73 @@ var _ = ginkgo.Describe("Preemption", func() {
 
 			cQPath := "/" + cq.Name
 			behavioral.ExpectPreemptedCondition(ctx, k8sClient, kueue.InClusterQueueReason, metav1.ConditionTrue, lowWl, highWl, string(highWl.UID), "job-uid", cQPath, cQPath)
+		})
+
+		ginkgo.It("Should not preempt Workloads when a pending Workload has deletionTimestamp set", func() {
+			const testFinalizer = "example.com/hold-deletion"
+
+			ginkgo.By("Admitting a very-high-priority blocker and a low-priority Workload that fill the ClusterQueue")
+			blockerWl := utiltestingapi.MakeWorkload("blocker-wl", ns.Name).
+				Queue(kueue.LocalQueueName(q.Name)).
+				Priority(veryHighPriority).
+				Request(corev1.ResourceCPU, "2").
+				Obj()
+			lowWl := utiltestingapi.MakeWorkload("low-wl", ns.Name).
+				Queue(kueue.LocalQueueName(q.Name)).
+				Priority(lowPriority).
+				Request(corev1.ResourceCPU, "2").
+				Obj()
+			behavioral.MustCreate(ctx, k8sClient, blockerWl)
+			behavioral.MustCreate(ctx, k8sClient, lowWl)
+			behavioral.ExpectWorkloadsToHaveQuotaReservation(ctx, k8sClient, cq.Name, blockerWl, lowWl)
+
+			ginkgo.By("Creating a pending high-priority Workload with a finalizer that cannot fit while blocker runs")
+			deletingHighWl := utiltestingapi.MakeWorkload("deleting-high-wl", ns.Name).
+				Queue(kueue.LocalQueueName(q.Name)).
+				Priority(highPriority).
+				Request(corev1.ResourceCPU, "4").
+				Finalizers(testFinalizer).
+				Obj()
+			behavioral.MustCreate(ctx, k8sClient, deletingHighWl)
+			defer func() {
+				gomega.Eventually(func(g gomega.Gomega) {
+					var latest kueue.Workload
+					err := k8sClient.Get(ctx, client.ObjectKeyFromObject(deletingHighWl), &latest)
+					if apierrors.IsNotFound(err) {
+						return
+					}
+					g.Expect(err).To(gomega.Succeed())
+					if len(latest.Finalizers) > 0 {
+						latest.Finalizers = nil
+						g.Expect(k8sClient.Update(ctx, &latest)).To(gomega.Succeed())
+					}
+				}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
+			}()
+			behavioral.ExpectWorkloadsToBePending(ctx, k8sClient, deletingHighWl)
+			behavioral.ExpectPendingWorkloadsMetric(cq, 0, 1)
+
+			ginkgo.By("Deleting the pending high-priority Workload so deletionTimestamp is set while finalizer retains it")
+			gomega.Expect(k8sClient.Delete(ctx, deletingHighWl)).To(gomega.Succeed())
+			gomega.Eventually(func(g gomega.Gomega) {
+				var latest kueue.Workload
+				g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(deletingHighWl), &latest)).To(gomega.Succeed())
+				g.Expect(latest.DeletionTimestamp.IsZero()).To(gomega.BeFalse())
+			}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
+			behavioral.ExpectPendingWorkloadsMetric(cq, 0, 0)
+
+			ginkgo.By("Finishing the blocker Workload and verifying the deleting Workload does not preempt the low-priority Workload")
+			integration.FinishWorkloads(ctx, k8sClient, blockerWl)
+			behavioral.ExpectReservingActiveWorkloadsMetric(cq, 1)
+
+			gomega.Consistently(func(g gomega.Gomega) {
+				var latestLow, latestHigh kueue.Workload
+				g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(lowWl), &latestLow)).To(gomega.Succeed())
+				g.Expect(workload.HasQuotaReservation(&latestLow)).To(gomega.BeTrue())
+				g.Expect(workload.IsEvicted(&latestLow)).To(gomega.BeFalse())
+
+				g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(deletingHighWl), &latestHigh)).To(gomega.Succeed())
+				g.Expect(workload.HasQuotaReservation(&latestHigh)).To(gomega.BeFalse())
+			}, behavioral.LongConsistentDuration, behavioral.ShortInterval).Should(gomega.Succeed())
 		})
 	})
 

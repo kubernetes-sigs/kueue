@@ -1727,20 +1727,19 @@ func (r *WorkloadReconciler) handleUpdate(ctx context.Context, e event.TypedUpda
 
 	active := workload.IsActive(wl)
 	wlKey := workload.Key(wl)
-	onHold := workload.IsOnHold(wl)
 
 	switch {
 	case status == workload.StatusFinished || !active:
 		r.handleFinishedOrInactiveWorkload(ctx, wl, wlKey, active, prevStatus, status)
 	case prevStatus == workload.StatusPending && status == workload.StatusPending:
-		r.handlePendingWorkload(ctx, wl, wlKey, onHold)
+		r.handlePendingWorkload(ctx, wl, wlKey)
 	case prevStatus == workload.StatusPending && (status == workload.StatusQuotaReserved || status == workload.StatusAdmitted):
 		r.queues.DeleteWorkload(log, wlKey)
 		if !r.cache.AddOrUpdateWorkload(ctx, log, wl) {
 			log.V(3).Info("Workload was not added to the scheduler cache")
 		}
 	case workload.FromQuotaReservedOrAdmittedToPending(prevStatus, status):
-		r.handleBackToPendingWorkload(ctx, e.ObjectOld, wl, wlKey, onHold)
+		r.handleBackToPendingWorkload(ctx, e.ObjectOld, wl, wlKey)
 	case shouldRequeueInadmissibleWorkloads(log, prevStatus, status, e.ObjectOld, wl):
 		// trigger the move of associated inadmissibleWorkloads, if there are any.
 		r.queues.QueueAssociatedInadmissibleWorkloadsAfter(ctx, wlKey, func() {
@@ -1820,7 +1819,6 @@ func (r *WorkloadReconciler) handlePendingWorkload(
 	ctx context.Context,
 	wl *kueue.Workload,
 	wlKey workload.Reference,
-	onHold bool,
 ) {
 	log := ctrl.LoggerFrom(ctx)
 
@@ -1828,8 +1826,8 @@ func (r *WorkloadReconciler) handlePendingWorkload(
 	// scheduler assumption while the informer still reports pending.
 	r.cache.ObserveTASWorkloadIntent(wl)
 	switch {
-	case onHold:
-		log.V(3).Info("Removing workload from queue because it is on-hold")
+	case !workload.IsAdmissible(wl):
+		log.V(3).Info("Removing workload from queue because it is not admissible")
 		r.queues.DeleteWorkload(log, wlKey)
 	case r.needsDRAReconcile(ctx, wl):
 		log.V(3).Info("Skipping queue update for DRA workload - handled in Reconcile")
@@ -1845,7 +1843,6 @@ func (r *WorkloadReconciler) handleBackToPendingWorkload(
 	ctx context.Context,
 	objectOld, objectNew *kueue.Workload,
 	wlKey workload.Reference,
-	onHold bool,
 ) {
 	log := ctrl.LoggerFrom(ctx)
 
@@ -1873,8 +1870,8 @@ func (r *WorkloadReconciler) handleBackToPendingWorkload(
 		// reconciler, we would execute it on every run, which might mess up the state.
 		if immediate {
 			switch {
-			case onHold:
-				log.V(3).Info("Skipping immediate requeue for on-hold workload")
+			case !workload.IsAdmissible(objectNew):
+				log.V(3).Info("Skipping immediate requeue for inadmissible workload")
 			case r.needsDRAReconcile(ctx, objectNew):
 				log.V(3).Info("Skipping immediate requeue for DRA workload - handled in Reconcile")
 			default:
