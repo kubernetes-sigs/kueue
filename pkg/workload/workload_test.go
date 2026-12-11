@@ -138,6 +138,77 @@ func TestIsOnHold(t *testing.T) {
 	}
 }
 
+func TestIsAdmissible(t *testing.T) {
+	now := time.Now().Truncate(time.Second)
+	cases := map[string]struct {
+		featureGates map[featuregate.Feature]bool
+		wl           *kueue.Workload
+		want         bool
+	}{
+		"pending active workload": {
+			wl:   utiltestingapi.MakeWorkload("wl", "ns").Queue("lq").Obj(),
+			want: true,
+		},
+		"deleting workload": {
+			wl:   utiltestingapi.MakeWorkload("wl", "ns").Queue("lq").DeletionTimestamp(now).Obj(),
+			want: false,
+		},
+		"finished workload": {
+			wl:   utiltestingapi.MakeWorkload("wl", "ns").Queue("lq").Finished().Obj(),
+			want: false,
+		},
+		"inactive workload": {
+			wl:   utiltestingapi.MakeWorkload("wl", "ns").Queue("lq").Active(false).Obj(),
+			want: false,
+		},
+		"quota reserved workload": {
+			wl: utiltestingapi.MakeWorkload("wl", "ns").
+				Queue("lq").
+				ReserveQuotaAt(utiltestingapi.MakeAdmission("cq").Obj(), now).
+				Obj(),
+			want: false,
+		},
+		"on-hold workload": {
+			wl: utiltestingapi.MakeWorkload("wl", "ns").
+				Queue("lq").
+				Condition(metav1.Condition{
+					Type:   kueue.WorkloadQuotaReserved,
+					Status: metav1.ConditionFalse,
+					Reason: kueue.WorkloadOnHold,
+				}).
+				Obj(),
+			want: false,
+		},
+		"admission gated workload": {
+			featureGates: map[featuregate.Feature]bool{features.AdmissionGatedBy: true},
+			wl: utiltestingapi.MakeWorkload("wl", "ns").
+				Queue("lq").
+				Annotation(constants.AdmissionGatedByAnnotation, "example.com/gate").
+				Obj(),
+			want: false,
+		},
+		"waiting for replacement pods": {
+			wl: utiltestingapi.MakeWorkload("wl", "ns").
+				Queue("lq").
+				Condition(metav1.Condition{
+					Type:   kueue.WorkloadWaitingForReplacementPods,
+					Status: metav1.ConditionTrue,
+				}).
+				Obj(),
+			want: false,
+		},
+	}
+
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			features.SetFeatureGatesDuringTest(t, tc.featureGates)
+			if got := IsAdmissible(tc.wl); got != tc.want {
+				t.Fatalf("IsAdmissible() = %v, want %v", got, tc.want)
+			}
+		})
+	}
+}
+
 func TestNewInfo(t *testing.T) {
 	now := time.Now().Truncate(time.Second)
 	cases := map[string]struct {
