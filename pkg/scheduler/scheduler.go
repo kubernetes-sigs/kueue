@@ -21,7 +21,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"maps"
 	"slices"
 	"strings"
 	"testing"
@@ -44,6 +43,7 @@ import (
 	qcache "sigs.k8s.io/kueue/pkg/cache/queue"
 	queueafs "sigs.k8s.io/kueue/pkg/cache/queue/afs"
 	schdcache "sigs.k8s.io/kueue/pkg/cache/scheduler"
+	"sigs.k8s.io/kueue/pkg/cache/scheduler/simulator"
 	controllerconstants "sigs.k8s.io/kueue/pkg/controller/constants"
 	"sigs.k8s.io/kueue/pkg/features"
 	"sigs.k8s.io/kueue/pkg/metrics"
@@ -82,6 +82,7 @@ var (
 )
 
 type Scheduler struct {
+	partialPreemptionPodSelector        PartialPreemptionPodSelector
 	queues                              *qcache.Manager
 	cache                               *schdcache.Cache
 	client                              client.Client
@@ -105,6 +106,7 @@ type Scheduler struct {
 }
 
 type options struct {
+	partialPreemptionPodSelector        PartialPreemptionPodSelector
 	podsReadyRequeuingTimestamp         config.RequeuingTimestamp
 	fairSharing                         *config.FairSharing
 	admissionFairSharing                *config.AdmissionFairSharing
@@ -121,6 +123,14 @@ type options struct {
 
 // Option configures the reconciler.
 type Option func(*options)
+
+// PartialPreemptionPodSelector selects the Pods the job integration would reclaim.
+type PartialPreemptionPodSelector func(context.Context, client.Client, *kueue.Workload, map[kueue.PodSetReference]int32) ([]*corev1.Pod, error)
+
+// WithPartialPreemptionPodSelector enables simulation of the Pods released by a shrink.
+func WithPartialPreemptionPodSelector(selector PartialPreemptionPodSelector) Option {
+	return func(o *options) { o.partialPreemptionPodSelector = selector }
+}
 
 var defaultOptions = options{
 	podsReadyRequeuingTimestamp: config.EvictionTimestamp,
@@ -255,6 +265,7 @@ func New(queues *qcache.Manager, cache *schdcache.Cache, cl client.Client, recor
 		resourceFormatter:                   options.resourceFormatter,
 		refillBudget:                        options.refillBudget,
 		failedTASReplacementRecoveryTimeout: options.failedTASReplacementRecoveryTimeout,
+		partialPreemptionPodSelector:        options.partialPreemptionPodSelector,
 	}
 	return s
 }
@@ -1129,7 +1140,7 @@ func (s *Scheduler) updateAssignmentIfNeeded(
 			return schdcache.FitsCheckOk == fitsCheck, nil
 		}
 		log.V(3).Info("Re-computing the assignment as preemption targets overlap")
-		revertRemoval = simulateOtherPreemptions(ctx, log, snapshot, preemptedWorkloads)
+		revertRemoval = s.simulateOtherPreemptions(ctx, log, snapshot, preemptedWorkloads)
 	case needsLimitsRecompute:
 		// A refilled entry acts only on Fit, so defer non-Fit entries to the
 		// next cycle instead of recomputing preemptions mid-cycle.
@@ -1137,7 +1148,7 @@ func (s *Scheduler) updateAssignmentIfNeeded(
 			return schdcache.FitsCheckOk == fitsCheck, nil
 		}
 		log.V(3).Info("Re-computing the assignment as preemption targets exceed remaining preemption limits")
-		revertRemoval = simulateOtherPreemptions(ctx, log, snapshot, preemptedWorkloads)
+		revertRemoval = s.simulateOtherPreemptions(ctx, log, snapshot, preemptedWorkloads)
 	case needsTASRecompute:
 		log.V(3).Info("Re-computing the assignment as it doesn't fit for TAS")
 	default:
@@ -1275,15 +1286,37 @@ func (s *Scheduler) evictWorkloadAfterFailedTASReplacement(ctx context.Context, 
 	return nil
 }
 
-// simulateOtherPreemptions projects the victims of preemptions already decided this cycle
-// out of the snapshot and returns the single undo.
-func simulateOtherPreemptions(ctx context.Context, log logr.Logger, snapshot *schdcache.Snapshot, preemptedWorkloads preemption.PreemptedWorkloads) func() {
-	targets := slices.Collect(maps.Values(preemptedWorkloads))
-	targetWorkloads := make([]*workload.Info, 0, len(targets))
+// simulateOtherPreemptions projects preemptions already decided this cycle into
+// the snapshot, retaining reduced workloads after partial preemption, and returns the undo.
+func (s *Scheduler) simulateOtherPreemptions(ctx context.Context, log logr.Logger, snapshot *schdcache.Snapshot, preemptedWorkloads preemption.PreemptedWorkloads) func() {
+	targets := preemptedWorkloads.Workloads()
+	revertUsage := snapshot.SimulateWorkloadRemoval(preemption.WorkloadReplacements(targets))
+	var evictedWorkloads []*workload.Info
+	var reclaimedPods []simulator.PodRef
 	for _, t := range targets {
-		targetWorkloads = append(targetWorkloads, t.WorkloadInfo)
+		if t.PartialPreemption == nil {
+			evictedWorkloads = append(evictedWorkloads, t.WorkloadInfo)
+		} else if s.partialPreemptionPodSelector != nil && snapshot.SchedulerSimulator != nil && features.Enabled(features.SchedulerLibraryIntegration) {
+			pp := t.PartialPreemption
+			pods, err := s.partialPreemptionPodSelector(ctx, s.client, t.WorkloadInfo.Obj, map[kueue.PodSetReference]int32{pp.PodSet: pp.RetainedCount})
+			if err != nil {
+				log.V(3).Info("Could not select partially preempted Pods for the scheduling simulator", "workload", klog.KObj(t.WorkloadInfo.Obj), "error", err)
+				continue
+			}
+			for _, pod := range pods {
+				if pod.Spec.NodeName != "" {
+					reclaimedPods = append(reclaimedPods, simulator.PodRef{Key: client.ObjectKeyFromObject(pod), UID: pod.UID})
+				}
+			}
+		}
 	}
-	return snapshot.SimulateRemovals(ctx, log, targetWorkloads)
+	revertPods := snapshot.SimulatePodRemoval(ctx, log, evictedWorkloads)
+	revertPartialPods := snapshot.SimulatePodRemovalByRef(ctx, log, reclaimedPods)
+	return func() {
+		revertPartialPods()
+		revertPods()
+		revertUsage()
+	}
 }
 
 // admit sets the admitting clusterQueue and flavors into the workload of
