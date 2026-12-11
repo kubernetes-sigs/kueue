@@ -26,7 +26,6 @@ import (
 	resourceapi "k8s.io/api/resource/v1"
 	schedulingv1alpha3 "k8s.io/api/scheduling/v1alpha3"
 	schedulingv1beta1 "k8s.io/api/scheduling/v1beta1"
-	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/resource"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
@@ -248,7 +247,6 @@ func TestCheckerFindFeasibleNodes(t *testing.T) {
 		// user as the draNoFit count in the Workload's message.
 		wantDRANoFit int
 		wantErr      bool
-		wantNotFound bool
 		featureGates map[featuregate.Feature]bool
 	}{
 		"non-DRA pod passes through all nodes": {
@@ -508,7 +506,7 @@ func TestCheckerFindFeasibleNodes(t *testing.T) {
 			candidates: []*testCandidate{
 				{node: gpuNode, id: "gpu-node"},
 			},
-			wantNotFound: true,
+			wantErr: true,
 		},
 		"missing ResourceClaimName returns error": {
 			objects: []runtime.Object{gpuSlice, gpuDeviceClass},
@@ -1089,12 +1087,6 @@ func TestCheckerFindFeasibleNodes(t *testing.T) {
 
 			stats := &simulator.NodeExclusionStats{}
 			feasible, err := checker.FindFeasibleNodes(t.Context(), candidateSeq, &simulator.PodRequirements{PodTemplate: tc.podTemplate}, stats)
-			if tc.wantNotFound {
-				if !apierrors.IsNotFound(err) {
-					t.Fatalf("FindFeasibleNodes() error = %v, want NotFound", err)
-				}
-				return
-			}
 			if tc.wantErr {
 				if err == nil {
 					t.Fatal("expected error but got nil")

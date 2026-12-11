@@ -29,7 +29,6 @@ import (
 
 	"github.com/gin-gonic/gin"
 	"github.com/google/go-cmp/cmp"
-	"github.com/google/go-cmp/cmp/cmpopts"
 	"github.com/gorilla/websocket"
 	authorizationv1 "k8s.io/api/authorization/v1"
 	corev1 "k8s.io/api/core/v1"
@@ -99,7 +98,7 @@ func TestFetchWorkloads(t *testing.T) {
 }
 
 func TestFetchWorkloadDetails(t *testing.T) {
-	errGet := errors.New("boom")
+	errGet := apierrors.NewInternalError(errors.New("boom"))
 	preempted := metav1.Condition{
 		Type:   kueue.WorkloadPreempted,
 		Status: metav1.ConditionTrue,
@@ -122,7 +121,6 @@ func TestFetchWorkloadDetails(t *testing.T) {
 		wantAuthCalls        int
 		wantLocalQueueGets   int
 		wantErr              error
-		wantNotFound         bool
 	}{
 		"cluster queue name comes from the local queue": {
 			objs: []ctrlclient.Object{
@@ -284,7 +282,7 @@ func TestFetchWorkloadDetails(t *testing.T) {
 		},
 		"missing workload returns error": {
 			workloadName: "missing",
-			wantNotFound: true,
+			wantErr:      apierrors.NewNotFound(kueue.Resource("workloads"), "missing"),
 		},
 	}
 
@@ -325,11 +323,7 @@ func TestFetchWorkloadDetails(t *testing.T) {
 			if localQueueGets != tc.wantLocalQueueGets {
 				t.Errorf("local queue gets = %d, want %d", localQueueGets, tc.wantLocalQueueGets)
 			}
-			if tc.wantNotFound {
-				if !apierrors.IsNotFound(err) {
-					t.Fatalf("fetchWorkloadDetails() error = %v, want NotFound", err)
-				}
-			} else if diff := cmp.Diff(tc.wantErr, err, cmpopts.EquateErrors()); diff != "" {
+			if diff := cmp.Diff(tc.wantErr, errors.Unwrap(err)); diff != "" {
 				t.Fatalf("fetchWorkloadDetails() error (-want,+got):\n%s", diff)
 			}
 			if err != nil {

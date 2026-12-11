@@ -355,8 +355,8 @@ func TestMultiKueueAdapter(t *testing.T) {
 }
 
 func Test_multiKueueAdapter_SyncJob(t *testing.T) {
-	errPatch := errors.New("test-patch-error")
-	errGet := errors.New("test-error")
+	errPatch := apierrors.NewInternalError(errors.New("test-patch-error"))
+	errGet := apierrors.NewInternalError(errors.New("test-error"))
 	type fields struct {
 		featureGates map[featuregate.Feature]bool
 	}
@@ -368,8 +368,7 @@ func Test_multiKueueAdapter_SyncJob(t *testing.T) {
 		origin       string
 	}
 	type want struct {
-		err       error
-		notFound  bool
+		err       *apierrors.StatusError
 		deferred  bool
 		localJob  *batchv1.Job
 		remoteJob *batchv1.Job
@@ -397,7 +396,7 @@ func Test_multiKueueAdapter_SyncJob(t *testing.T) {
 				localClient: fake.NewClientBuilder().Build(),
 			},
 			want: want{
-				notFound: true,
+				err: apierrors.NewNotFound(batchv1.Resource("jobs"), ""),
 			},
 		},
 		"FailureToRetrieveRemoteJob": {
@@ -858,11 +857,11 @@ func Test_multiKueueAdapter_SyncJob(t *testing.T) {
 
 			// Function call under test with result (deferred, error) assertion.
 			gotDeferred, gotErr := adapter.SyncJob(ctx, tt.args.localClient, tt.args.remoteClient, tt.args.key, tt.args.workloadName, origin)
-			if tt.want.notFound {
-				if !apierrors.IsNotFound(gotErr) {
-					t.Fatalf("SyncJob() error = %v, want NotFound", gotErr)
-				}
-			} else if diff := cmp.Diff(tt.want.err, gotErr, cmpopts.EquateErrors()); diff != "" {
+			var statusErr *apierrors.StatusError
+			if gotErr != nil && !errors.As(gotErr, &statusErr) {
+				t.Fatalf("SyncJob() error = %v, want StatusError", gotErr)
+			}
+			if diff := cmp.Diff(tt.want.err, statusErr); diff != "" {
 				t.Fatalf("SyncJob() error (-want,+got):\n%s", diff)
 			}
 			if gotDeferred != tt.want.deferred {

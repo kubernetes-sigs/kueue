@@ -22,7 +22,6 @@ import (
 	"testing"
 
 	"github.com/google/go-cmp/cmp"
-	"github.com/google/go-cmp/cmp/cmpopts"
 	authorizationv1 "k8s.io/api/authorization/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"kueueviz/middleware"
@@ -142,7 +141,7 @@ func TestFetchClusterQueuesFields(t *testing.T) {
 }
 
 func TestFetchClusterQueueDetails(t *testing.T) {
-	errList := errors.New("boom")
+	errList := apierrors.NewInternalError(errors.New("boom"))
 	objs := []ctrlclient.Object{
 		makeClusterQueue("cq-a", "team", "on-demand"),
 		makeLocalQueue("ns-1", "lq-1", "cq-a"),
@@ -160,7 +159,6 @@ func TestFetchClusterQueueDetails(t *testing.T) {
 		wantOmitted   []string
 		wantAuthCalls int
 		wantErr       error
-		wantNotFound  bool
 	}{
 		"without authorizer lists every local queue of the cluster queue": {
 			objs:        objs,
@@ -195,8 +193,8 @@ func TestFetchClusterQueueDetails(t *testing.T) {
 			wantOmitted: []string{},
 		},
 		"missing cluster queue returns error": {
-			queueName:    "missing",
-			wantNotFound: true,
+			queueName: "missing",
+			wantErr:   apierrors.NewNotFound(kueue.Resource("clusterqueues"), "missing"),
 		},
 		"local queue list error is returned": {
 			objs:      objs,
@@ -219,11 +217,7 @@ func TestFetchClusterQueueDetails(t *testing.T) {
 			h := New(newFakeClient(t, tc.funcs, tc.objs...), nil, authorizer)
 
 			got, err := h.fetchClusterQueueDetails(t.Context(), tc.queueName, middleware.Identity{Username: "alice"})
-			if tc.wantNotFound {
-				if !apierrors.IsNotFound(err) {
-					t.Fatalf("fetchClusterQueueDetails() error = %v, want NotFound", err)
-				}
-			} else if diff := cmp.Diff(tc.wantErr, err, cmpopts.EquateErrors()); diff != "" {
+			if diff := cmp.Diff(tc.wantErr, errors.Unwrap(err)); diff != "" {
 				t.Fatalf("fetchClusterQueueDetails() error (-want,+got):\n%s", diff)
 			}
 			if err != nil {

@@ -22,7 +22,6 @@ import (
 	"testing"
 
 	"github.com/google/go-cmp/cmp"
-	"github.com/google/go-cmp/cmp/cmpopts"
 	authorizationv1 "k8s.io/api/authorization/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"kueueviz/middleware"
@@ -210,7 +209,7 @@ func TestFetchCohorts(t *testing.T) {
 }
 
 func TestFetchCohortDetails(t *testing.T) {
-	errList := errors.New("boom")
+	errList := apierrors.NewInternalError(errors.New("boom"))
 	objs := []ctrlclient.Object{
 		makeCohort("team", ""),
 		makeClusterQueue("cq-a", "team"),
@@ -218,14 +217,13 @@ func TestFetchCohortDetails(t *testing.T) {
 	}
 
 	tests := map[string]struct {
-		objs         []ctrlclient.Object
-		funcs        *interceptor.Funcs
-		authorizer   middleware.Authorizer
-		cohortName   string
-		wantQueues   []string
-		wantOmitted  []string
-		wantErr      error
-		wantNotFound bool
+		objs        []ctrlclient.Object
+		funcs       *interceptor.Funcs
+		authorizer  middleware.Authorizer
+		cohortName  string
+		wantQueues  []string
+		wantOmitted []string
+		wantErr     error
 	}{
 		"without authorizer lists cluster queues of the cohort": {
 			objs:        objs,
@@ -263,7 +261,7 @@ func TestFetchCohortDetails(t *testing.T) {
 			authorizer: authorizerFunc(func(authorizationv1.ResourceAttributes) (bool, error) {
 				return false, nil
 			}),
-			wantNotFound: true,
+			wantErr: apierrors.NewNotFound(kueue.Resource("cohorts"), "other"),
 		},
 		"implicit cohort referenced as a parent": {
 			objs:        []ctrlclient.Object{makeCohort("team", "org")},
@@ -272,8 +270,8 @@ func TestFetchCohortDetails(t *testing.T) {
 			wantOmitted: []string{},
 		},
 		"missing cohort returns error": {
-			cohortName:   "missing",
-			wantNotFound: true,
+			cohortName: "missing",
+			wantErr:    apierrors.NewNotFound(kueue.Resource("cohorts"), "missing"),
 		},
 		"cluster queue list error is returned": {
 			objs:       objs,
@@ -288,11 +286,7 @@ func TestFetchCohortDetails(t *testing.T) {
 			h := New(newFakeClient(t, tc.funcs, tc.objs...), nil, tc.authorizer)
 
 			got, err := h.fetchCohortDetails(t.Context(), tc.cohortName, middleware.Identity{Username: "alice"})
-			if tc.wantNotFound {
-				if !apierrors.IsNotFound(err) {
-					t.Fatalf("fetchCohortDetails() error = %v, want NotFound", err)
-				}
-			} else if diff := cmp.Diff(tc.wantErr, err, cmpopts.EquateErrors()); diff != "" {
+			if diff := cmp.Diff(tc.wantErr, errors.Unwrap(err)); diff != "" {
 				t.Fatalf("fetchCohortDetails() error (-want,+got):\n%s", diff)
 			}
 			if err != nil {
