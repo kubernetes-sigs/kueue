@@ -63,9 +63,18 @@ func WithSpreadCountsSimulateEmpty(simulateEmpty bool) TopologySpreadCountsOptio
 // RecordAdmittedThisCycle makes topology spreading count a Workload admitted
 // earlier in the same cycle, assuming its admission write succeeds. Call it
 // outside removal simulations: it checks Workloads to spot readmissions.
-func (c *ClusterQueueSnapshot) RecordAdmittedThisCycle(wl *kueue.Workload) {
+// replacedSlice is the workload slice wl replaces, if any. It stays in
+// Workloads with its usage released, but is no longer counted, so the job is
+// counted once, through wl.
+func (c *ClusterQueueSnapshot) RecordAdmittedThisCycle(wl *kueue.Workload, replacedSlice *workload.Info) {
 	if !features.Enabled(features.TASTopologySpreading) {
 		return
+	}
+	if replacedSlice != nil {
+		if c.replacedSlicesThisCycle == nil {
+			c.replacedSlicesThisCycle = sets.New[workload.Reference]()
+		}
+		c.replacedSlicesThisCycle.Insert(workload.Key(replacedSlice.Obj))
 	}
 	key := workload.Key(wl)
 	if _, readmitted := c.Workloads[key]; readmitted {
@@ -151,6 +160,9 @@ func (c *ClusterQueueSnapshot) topologySpreadCountsForFlavor(
 			}
 		}
 		for key, existing := range c.Workloads {
+			if c.replacedSlicesThisCycle.Has(key) {
+				continue
+			}
 			obj := existing.Obj
 			if readmitted, ok := c.readmittedThisCycle[key]; ok {
 				obj = readmitted

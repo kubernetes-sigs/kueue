@@ -644,8 +644,8 @@ func TestRefillNotTriggeredBySecondPassAdmission(t *testing.T) {
 }
 
 // TestScheduleForFairSharingRefillTASSpreading checks that a refilled workload
-// respects a Required spreading rule. Each block fits both workloads, so only
-// the rule keeps them apart.
+// respects a Required spreading rule. With the default nodes each block fits
+// every spread workload, so only the rule keeps them apart.
 func TestScheduleForFairSharingRefillTASSpreading(t *testing.T) {
 	now := time.Now().Truncate(time.Second)
 	eventIgnoreMessage := cmpopts.IgnoreFields(utiltesting.EventRecord{}, "Message")
@@ -753,6 +753,66 @@ func TestScheduleForFairSharingRefillTASSpreading(t *testing.T) {
 							utiltesting.MakeEventRecord("default", "spread-b", "Admitted", corev1.EventTypeNormal).Obj(),
 							utiltesting.MakeEventRecord("default", "spread-c", "QuotaReserved", corev1.EventTypeNormal).Obj(),
 							utiltesting.MakeEventRecord("default", "spread-c", "Admitted", corev1.EventTypeNormal).Obj(),
+						},
+						eventCmpOpts: cmp.Options{eventIgnoreMessage, cmpopts.SortSlices(utiltesting.SortEvents)},
+					},
+					// grow is counted and the slice it replaces is not, so b1 holds
+					// half the group and spread-b fits there; b2 has no room left.
+					"a workload slice replacement is counted once": {
+						featureGates: map[featuregate.Feature]bool{
+							features.FairSharingRefill:                           true,
+							features.TASTopologySpreading:                        true,
+							features.TASRecomputeAssignmentWithinSchedulingCycle: recompute,
+							features.ElasticJobsViaWorkloadSlicesWithTAS:         true,
+						},
+						fairSharing: &config.FairSharing{},
+						nodes: []corev1.Node{
+							*node.Clone().Obj(),
+							*node.Clone().Name("x3").Label("cloud.com/topology-block", "b2").Label(corev1.LabelHostname, "x3").
+								StatusAllocatable(corev1.ResourceList{
+									corev1.ResourceCPU:  resource.MustParse("1"),
+									corev1.ResourcePods: resource.MustParse("10"),
+								}).Obj(),
+						},
+						topologies:      topologies,
+						resourceFlavors: resourceFlavors,
+						clusterQueues:   clusterQueues,
+						workloads: []kueue.Workload{
+							*base.Clone().Name("other").Creation(now.Add(-4*time.Minute)).
+								ReserveQuotaAt(admissionOnX3.DeepCopy(), now.Add(-4*time.Minute)).Obj(),
+							*base.Clone().Name("old").Creation(now.Add(-3*time.Minute)).
+								Annotation(workloadslicing.EnabledAnnotationKey, workloadslicing.EnabledAnnotationValue).
+								PodSets(*utiltestingapi.MakePodSet("one", 1).
+									UnconstrainedTopologyRequest().
+									Request(corev1.ResourceCPU, "1").
+									Obj()).
+								ReserveQuotaAt(admissionOnX1.DeepCopy(), now.Add(-3*time.Minute)).Obj(),
+							*base.Clone().Name("grow").Creation(now.Add(-2*time.Minute)).
+								Annotation(workloadslicing.EnabledAnnotationKey, workloadslicing.EnabledAnnotationValue).
+								Annotation(workloadslicing.WorkloadSliceReplacementFor, "default/old").
+								PodSets(*utiltestingapi.MakePodSet("one", 2).
+									UnconstrainedTopologyRequest().
+									Request(corev1.ResourceCPU, "1").
+									Obj()).
+								Obj(),
+							*base.Clone().Name("spread-b").Creation(now.Add(-time.Minute)).Obj(),
+						},
+						wantNewAssignments: map[workload.Reference]kueue.Admission{
+							"default/other": *admissionOnX3.DeepCopy(),
+							"default/old":   *admissionOnX1.DeepCopy(),
+							"default/grow": *utiltestingapi.MakeAdmission("tas-refill").PodSets(
+								utiltestingapi.MakePodSetAssignment("one").Assignment(corev1.ResourceCPU, "tas-default", "2").Count(2).
+									TopologyAssignment(utiltestingapi.MakeTopologyAssignment([]string{corev1.LabelHostname}).
+										Domain(utiltestingapi.MakeTopologyDomainAssignment([]string{"x1"}, 2).Obj()).Obj()).Obj(),
+							).Obj(),
+							"default/spread-b": *admissionOnX1.DeepCopy(),
+						},
+						wantEvents: []utiltesting.EventRecord{
+							utiltesting.MakeEventRecord("default", "grow", "QuotaReserved", corev1.EventTypeNormal).Obj(),
+							utiltesting.MakeEventRecord("default", "grow", "Admitted", corev1.EventTypeNormal).Obj(),
+							utiltesting.MakeEventRecord("default", "old", "WorkloadSliceReplaced", corev1.EventTypeNormal).Obj(),
+							utiltesting.MakeEventRecord("default", "spread-b", "QuotaReserved", corev1.EventTypeNormal).Obj(),
+							utiltesting.MakeEventRecord("default", "spread-b", "Admitted", corev1.EventTypeNormal).Obj(),
 						},
 						eventCmpOpts: cmp.Options{eventIgnoreMessage, cmpopts.SortSlices(utiltesting.SortEvents)},
 					},
