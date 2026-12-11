@@ -28,6 +28,7 @@
   - [Proposed API PreemptionConfig](#proposed-api-preemptionconfig)
     - [Default Candidate Ordering](#default-candidate-ordering)
     - [Dynamically Adjusted Candidate Generation (DACG) (since v0.22)](#dynamically-adjusted-candidate-generation-dacg-since-v022)
+    - [Isolated Preemption Passes (<code>spec.passes</code>) and Non-Borrowing Reclaim (since v0.22)](#isolated-preemption-passes-specpasses-and-non-borrowing-reclaim-since-v022)
     - [Workload Requeuing When No Candidates Are Available](#workload-requeuing-when-no-candidates-are-available)
   - [Integration](#integration)
     - [Interaction with Global Fair Sharing Configuration and Admission Webhooks (since v0.22)](#interaction-with-global-fair-sharing-configuration-and-admission-webhooks-since-v022)
@@ -75,7 +76,7 @@ updates.
 
 This KEP introduces **Configurable Preemptions** in Kueue through the `PreemptionConfig` cluster-scoped CRD (with rate-limiting guardrails via `PreemptionLimit` moved to [KEP-16925](/keps/16925-preemption-limits/README.md)).
 This enables declarative preemption policies for scenarios unsupported by existing heuristics, including topology defragmentation, mission-critical "hero" workloads, Fair Sharing policies composed with custom selectors, and business SLA constraints.
-With `PreemptionConfig`, administrators can configure explicit triggers (quota or topology constraints) and candidate selectors (including priority relations, priority class selectors, queue scope inclusion and exclusion, workload and ClusterQueue label selectors, custom numeric labels, time-based duration constraints, cohort borrowing checks, and Fair Sharing checks). Dynamic candidate generation (DACG) keeps borrowing and Fair Sharing checks up to date as victims are picked, and default ordering includes Fair Sharing Dominant Resource Share (DRS) ranking in tiers with a `fairSharing` selector (while custom ordering and minimal trigger duration remain in [Future Work](FUTURE_WORK.md)). In Alpha, `PreemptionConfig` is referenced via an annotation on the `ClusterQueue` (`kueue.x-k8s.io/preemption-config-name`), keeping the defaulting of `spec.preemption` intact; configurable preemption candidates are appended after the classical/fair sharing preemption candidates (or run standalone when `spec.preemption` policies are set to `Never`). For Beta+, as `PreemptionConfig` achieves full feature parity with classical/fair sharing preemption, both strategies will become mutually exclusive via a formal API field, and the annotation will be retired.
+With `PreemptionConfig`, administrators can configure explicit triggers (quota or topology constraints) and candidate selectors (including priority relations, priority class selectors, queue scope inclusion and exclusion, workload and ClusterQueue label selectors, custom numeric labels, time-based duration constraints, cohort borrowing checks, and Fair Sharing checks). Dynamic candidate generation (DACG) keeps borrowing and Fair Sharing checks up to date as victims are picked, and default ordering includes Fair Sharing Dominant Resource Share (DRS) ranking in tiers with a `fairSharing` selector (while custom ordering and minimal trigger duration remain in [Future Work](FUTURE_WORK.md)). Rules can be grouped into isolated preemption passes (`spec.passes`) that roll back when they do not succeed, and a pass can require the preemptor ClusterQueue to end up within its nominal quota (`preemptorBorrowing: Forbidden`) for non-borrowing reclaim. In Alpha, `PreemptionConfig` is referenced via an annotation on the `ClusterQueue` (`kueue.x-k8s.io/preemption-config-name`), keeping the defaulting of `spec.preemption` intact; configurable preemption candidates are appended after the classical/fair sharing preemption candidates (or run standalone when `spec.preemption` policies are set to `Never`). For Beta+, as `PreemptionConfig` achieves full feature parity with classical/fair sharing preemption, both strategies will become mutually exclusive via a formal API field, and the annotation will be retired.
 
 ## Motivation
 
@@ -257,7 +258,7 @@ Introduce a new CRD **PreemptionConfig** that will be used to define:
 - triggers for when preemption should occur (e.g. insufficient topology to schedule the workload),
 - rules defining which workloads should be considered for preemption.
 
-In Alpha, to allow seamless integration with existing logic, configurable preemption candidates are appended after the classical/fair sharing preemption candidates (see [Integration](#integration)); setting `spec.preemption` policies to `Never` runs `PreemptionConfig` on its own. Configurable candidates use the default ordering (including Fair Sharing DRS ranking in tiers with a `fairSharing` selector) and Dynamically Adjusted Candidate Generation (DACG) so borrowing and Fair Sharing checks stay up to date after each simulated eviction. Custom candidate ordering and other extensions are deferred to [Future Work](FUTURE_WORK.md).
+In Alpha, to allow seamless integration with existing logic, configurable preemption candidates are appended after the classical/fair sharing preemption candidates (see [Integration](#integration)); setting `spec.preemption` policies to `Never` runs `PreemptionConfig` on its own. Configurable candidates use the default ordering (including Fair Sharing DRS ranking in tiers with a `fairSharing` selector) and Dynamically Adjusted Candidate Generation (DACG) so borrowing and Fair Sharing checks stay up to date after each simulated eviction. Rules can optionally be grouped into isolated passes (`spec.passes`), which also allows non-borrowing reclaim (`preemptorBorrowing: Forbidden`). Custom candidate ordering and other extensions are deferred to [Future Work](FUTURE_WORK.md).
 
 The **PreemptionConfig** object is a cluster-wide resource that can be referenced by multiple ClusterQueues.
 
@@ -596,7 +597,7 @@ spec:
 Because `fairSharing` combines with any other selector field (such as `labelSelector` or `numericLabels`), admins can narrow Fair Sharing candidates in the `Always` tier—for example, preferring same-topology victims first before falling back to general Fair Sharing in `InsufficientQuota`.
 With Topology-Aware Scheduling, built-in Fair Sharing also tries `LessThanInitialShare` when quota fits but topology does not.
 The `InsufficientQuota` rule above is skipped in that case, so to match built-in behavior, a workaround is to repeat its selector in a `QuotaFeasibleAndInsufficientTopology` rule.
-Non-borrowing reclaim policies are in [Future Work](FUTURE_WORK.md).
+Non-borrowing reclaim is expressed with an isolated pass that sets `preemptorBorrowing: Forbidden`; see [Isolated Preemption Passes](#isolated-preemption-passes-specpasses-and-non-borrowing-reclaim-since-v022) for an example.
 
 ### Notes
 
@@ -678,7 +679,50 @@ type PreemptionConfigSpec struct {
   // +listMapKey=name
   // +kubebuilder:validation:MaxItems=64
   Rules []PreemptionConfigPreemptionRule `json:"rules,omitempty"`
+
+  // passes is an optional ordered list of isolated preemption attempts.
+  // First pass that admits the workload and satisfies its pass-level constraints wins;
+  // on failure, all simulated evictions roll back before the next pass starts.
+  // When omitted, a single default pass runs all Rules with preemptorBorrowing: Allowed.
+  //
+  // +optional
+  // +listType=map
+  // +listMapKey=name
+  // +kubebuilder:validation:MaxItems=8
+  Passes []PreemptionConfigPass `json:"passes,omitempty"`
 }
+
+type PreemptionConfigPass struct {
+  // name identifies this pass.
+  // +required
+  Name string `json:"name"`
+
+  // ruleNames references entries in spec.rules[].name (no rule duplication across passes).
+  // CEL validation verifies that every referenced name exists in spec.rules and is unique within the pass.
+  // +required
+  RuleNames []string `json:"ruleNames,omitempty"`
+
+  // preemptorBorrowing specifies whether the preemptor ClusterQueue is allowed to borrow
+  // in the final post-preemption state.
+  // - Allowed (default): pass succeeds once cohort quota fits, even if the preemptor CQ borrows.
+  // - Forbidden: pass succeeds only if the preemptor CQ's final usage (with the incoming workload)
+  //   fits within its nominal quota on all requested resources.
+  //
+  // +optional
+  PreemptorBorrowing *PreemptorBorrowingPolicy `json:"preemptorBorrowing,omitempty"`
+}
+
+// PreemptorBorrowingPolicy specifies whether the preemptor ClusterQueue can borrow
+// in the final post-preemption state of a pass.
+//
+// +enum
+// +kubebuilder:validation:Enum=Allowed;Forbidden
+type PreemptorBorrowingPolicy string
+
+const (
+  PreemptorBorrowingAllowed   PreemptorBorrowingPolicy = "Allowed"
+  PreemptorBorrowingForbidden PreemptorBorrowingPolicy = "Forbidden"
+)
 
 // PreemptionConfigActivationTrigger specifies when preemption rule should be treated as active.
 // +kubebuilder:validation:Enum=Always;InsufficientQuota;QuotaFeasibleAndInsufficientTopology
@@ -773,6 +817,8 @@ Rules extend the pool of preemption candidates incrementally in tiers based on t
 3. **`QuotaFeasibleAndInsufficientTopology`**: rules evaluated only if quota is feasible after the previous tiers, but the workload cannot be placed due to unsatisfied topology requirements.
 
 After evaluating each tier, the scheduler simulates whether the preemptor workload can be scheduled with the accumulated candidate pool. If scheduling succeeds, evaluation stops and preemption proceeds using the minimal candidate set. Otherwise, the pool is expanded with candidates from the next trigger tier.
+
+For an attempt that rolls back instead of accumulating victims across tiers, group rules into [isolated passes](#isolated-preemption-passes-specpasses-and-non-borrowing-reclaim-since-v022).
 
 > [!NOTE]
 > **Relationship with Dynamic Resource Allocation (DRA)**:
@@ -1294,6 +1340,61 @@ Known differences from built-in `spec.preemption`:
 - **Partial preemption:** `PreemptionConfig` victims are always evicted whole; `PartialPreemption` does not shrink them (see [KEP-975](../975-partial-preemption/README.md)).
   A ClusterQueue that moves from `spec.preemption` to a standalone `PreemptionConfig` therefore loses partial preemption.
 
+#### Isolated Preemption Passes (`spec.passes`) and Non-Borrowing Reclaim (since v0.22)
+
+Trigger tiers (`Always` → `InsufficientQuota` → `QuotaFeasibleAndInsufficientTopology`) are cumulative: victims chosen in an earlier tier stay evicted when the next tier runs.
+Some policies instead need an all-or-nothing attempt that rolls back if the final state breaks a rule—for example:
+
+- **Non-borrowing reclaim:** Reclaim borrowed quota only if the preemptor ends up within nominal quota.
+  The built-in policies check this at different levels:
+  - `reclaimWithinCohort` with `borrowWithinCohort: Never`: the preemptor ClusterQueue must end up within its own nominal quota, except for candidates it can take through [hierarchical subtree reclaim](FUTURE_WORK.md#hierarchical-subtree-reclaim-borrowingfrompreemptorsubtree).
+  - `FairSharingPreemptWithinNominal`: the preemptor's branch just below its Lowest Common Ancestor with the candidate (AlmostLCA) must be within nominal quota on the requested resources, counting the incoming workload.
+    In a flat cohort, that branch is the preemptor ClusterQueue.
+- **Outcome-constrained runs:** e.g. Preempt lower-priority workloads of the same topology shape; otherwise roll back and fall back to normal Fair Sharing and defragmentation.
+
+`spec.rules` stays flat (preserving `v1alpha1` compatibility), and `spec.passes` adds an optional ordered list of isolated passes (capped with `MaxItems` to bound scheduler latency):
+
+- Each pass runs the rules listed in its `ruleNames` through the trigger tiers.
+- The first pass that admits the workload and satisfies its pass-level constraints wins.
+  If a pass fails, all its simulated evictions roll back before the next pass starts.
+- `preemptorBorrowing` is the pass-level constraint on the final post-preemption state:
+  - `Allowed` (default): the pass succeeds once cohort quota fits, even if the preemptor ClusterQueue borrows.
+  - `Forbidden`: the pass succeeds only if the preemptor ClusterQueue's final usage (with the incoming workload) fits within its nominal quota on all requested resources.
+- If `spec.passes` is omitted, a single default pass runs all `spec.rules` with `preemptorBorrowing: Allowed`.
+
+`preemptorBorrowing: Forbidden` is checked on the preemptor ClusterQueue.
+It therefore matches `FairSharingPreemptWithinNominal` only in a flat cohort; in a hierarchical cohort the built-in check is made at the AlmostLCA with each candidate.
+
+This example first tries to reclaim borrowed quota without a share check, and keeps the result only if the preemptor ClusterQueue ends up within its nominal quota.
+Otherwise the pass rolls back and Fair Sharing preemption runs with borrowing allowed:
+
+```yaml
+spec:
+  rules:
+    - name: reclaim-within-nominal
+      activationPolicy:
+        trigger: "Always"
+      candidateSelectors:
+        - scope: "WithinCohortTree"
+          excludeScope: "WithinClusterQueue"
+          quota: "Borrowing"
+    - name: fair-sharing
+      activationPolicy:
+        trigger: "Always"
+      candidateSelectors:
+        - scope: "WithinCohortTree"
+          excludeScope: "WithinClusterQueue"
+          quota: "Borrowing"
+          fairSharing:
+            strategy: "LessThanOrEqualToFinalShare"
+  passes:
+    - name: reclaim-only
+      ruleNames: ["reclaim-within-nominal"]
+      preemptorBorrowing: "Forbidden"
+    - name: fair-sharing
+      ruleNames: ["fair-sharing"]
+```
+
 #### Workload Requeuing When No Candidates Are Available
 If a workload cannot be admitted due to current preemption config (for example `timeConstraints.execution.minSeconds`), the candidate-finder computes a retry time indicating when candidate searching can be retried. When this timestamp elapses, Kueue moves the workload from the inadmissible queue back to the active queue, so scheduling can proceed.
 
@@ -1351,10 +1452,11 @@ Global `fairSharing` in Kueue's `Configuration` still controls cohort admission 
   When on, `fairSharing` victims are verified after backfilling ([DACG](#dynamically-adjusted-candidate-generation-dacg-since-v022) step 6).
   When off, backfilling only keeps the victim set minimal.
 - `FairSharingPreemptWithinNominal`: Ignored.
-  Known v0.22 gap: built-in Fair Sharing lets a preemptor within its nominal quota reclaim borrowed resources without the share check, which `PreemptionConfig` cannot express yet.
-  A standalone `PreemptionConfig` ClusterQueue can reclaim without a share check through a `quota: Borrowing` selector with no `fairSharing`, but it cannot limit that selector to preemptors that stay within nominal quota.
+  Built-in Fair Sharing lets a preemptor within its nominal quota reclaim borrowed resources without the share check.
+  A standalone `PreemptionConfig` ClusterQueue expresses this with a `quota: Borrowing` selector with no `fairSharing`, run in an [isolated pass](#isolated-preemption-passes-specpasses-and-non-borrowing-reclaim-since-v022) with `preemptorBorrowing: Forbidden` so that it applies only when the preemptor ClusterQueue stays within nominal quota.
+  Remaining v0.22 gap: this matches the built-in check only in a flat cohort.
+  In a hierarchical cohort the built-in check is made at the AlmostLCA with each candidate, which a pass-level check on the preemptor ClusterQueue does not reproduce.
   Built-in Fair Sharing still covers this for a ClusterQueue whose `reclaimWithinCohort` is not `Never`, when `FairSharingPreemptWithinNominal` is on and only for the candidates that policy allows.
-  Non-borrowing reclaim is in [Future Work](FUTURE_WORK.md#isolated-preemption-passes-specpasses-and-non-borrowing-reclaim).
 - `FairSharingPreemptWithinClusterQueueFallback`: Applies.
   When on and verification fails, the search is retried once over candidates in the preemptor's own ClusterQueue only, built-in and `PreemptionConfig` alike.
   The retry is the same search from the start, in the same tier order.
@@ -1434,6 +1536,11 @@ to implement this enhancement.
    - Reject new or changed `fairSharing` selectors when global Fair Sharing is off, and allow updates that remove them or leave them unchanged.
    - Emit non-blocking warnings when global Fair Sharing is on, `spec.preemption` is `Never`, and no `fairSharing` selector is configured.
    - Skip `fairSharing` selectors and log a warning at runtime if global Fair Sharing is turned off later.
+7. Isolated passes (`spec.passes`):
+   - Passes run in order and the first one that admits the workload and satisfies its constraints wins; a failed pass rolls back its simulated evictions before the next pass starts.
+   - `preemptorBorrowing: Forbidden` fails a pass that leaves the preemptor ClusterQueue above its nominal quota, and `Allowed` does not.
+   - Omitting `spec.passes` runs all rules in a single pass with `preemptorBorrowing: Allowed`.
+   - Validation rejects `ruleNames` entries that do not exist in `spec.rules` or repeat within a pass.
 
 The majority of the code will be in the `pkg/scheduler/preemption` package; configurable preemption logic lives in its `config` subpackage, with webhook validation in `pkg/webhooks`.
 
@@ -1442,7 +1549,7 @@ Small parts of the implementation like integration with the scheduler itself wil
 #### Integration tests
 
 1. New configurable preemptions are used when the `ConfigurablePreemptions` feature gate is enabled and a preemption config is specified for a ClusterQueue (old preemptions are covered by existing tests).
-2. Pre-made config tests satisfying the main user stories — defrag, hero jobs, and standalone Fair Sharing (`spec.preemption` policies set to `Never`).
+2. Pre-made config tests satisfying the main user stories — defrag, hero jobs, standalone Fair Sharing (`spec.preemption` policies set to `Never`), and non-borrowing reclaim through an isolated pass with `preemptorBorrowing: Forbidden`.
 3. Mixed-cohort integration tests with standard `spec.preemption` ClusterQueues and `PreemptionConfig` ClusterQueues sharing a cohort (both flat and hierarchical).
 4. Admission webhook integration tests covering global Fair Sharing enabled vs. disabled.
 5. Performance benchmark (`test/performance/scheduler/`): compare `PreemptionConfig` (DACG with `excludeScope`, `quota: Borrowing`, `fairSharing`, and DRS ordering) against built-in preemption on large flat and hierarchical cohorts, including cases where many candidates are parked, to ensure no significant latency or throughput regression.
@@ -1466,6 +1573,7 @@ Small parts of the implementation like integration with the scheduler itself wil
 - Workloads can be preempted according to rules defined in the preemption config.
 - Workloads that are preempted have the rule that triggered the preemption added in the eviction condition.
 - Lazy defragmentation and Fair Sharing preemption use cases are covered by available configuration rules (with global Fair Sharing webhooks and scheduler performance benchmarks).
+- Isolated preemption passes (`spec.passes`) and non-borrowing reclaim (`preemptorBorrowing`) are implemented.
 
 #### Beta
 
@@ -1526,6 +1634,7 @@ Expose the implementation under feature gate "ConfigurablePreemptions", integrat
 - Fair Sharing DRS ordering in the default candidate order (via DACG).
 - Admission webhooks (`PreemptionConfig` and `ClusterQueue`) for selector cross-field validation, global Fair Sharing checks, and runtime skip-with-warning fallback.
 - Verification of `fairSharing` victims after backfilling; when it fails, no victim is preempted.
+- Isolated preemption passes (`spec.passes`) and non-borrowing reclaim (`preemptorBorrowing: Forbidden`).
 - Performance benchmark comparing `PreemptionConfig` against built-in Fair Sharing preemption.
 
 **Step 4.** Finish remaining classical and Fair Sharing parity items (tracked in [Future Work](FUTURE_WORK.md)), enforce mutual exclusivity between strategies, introduce a formal API field on `ClusterQueueSpec` for Beta, and deprecate/retire the Alpha annotation.
