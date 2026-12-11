@@ -38,7 +38,6 @@ import (
 	"k8s.io/apimachinery/pkg/util/sets"
 	apimachineryutilvalidation "k8s.io/apimachinery/pkg/util/validation"
 	"k8s.io/apimachinery/pkg/util/validation/field"
-	utilfeature "k8s.io/apiserver/pkg/util/feature"
 	clientcmdapi "k8s.io/client-go/tools/clientcmd/api"
 	dracel "k8s.io/dynamic-resource-allocation/cel"
 	"k8s.io/utils/ptr"
@@ -857,26 +856,6 @@ func validateManagedJobsNamespaceSelector(c *configapi.Configuration) field.Erro
 		if selector.Matches(pn) {
 			allErrs = append(allErrs, field.Invalid(managedJobsNamespaceSelectorPath, c.ManagedJobsNamespaceSelector,
 				fmt.Sprintf("should not match the %q namespace", pn[corev1.LabelMetadataName])))
-		}
-	}
-
-	return allErrs
-}
-
-func LoadAndValidateFeatureGates(featureGateCLI string, featureGateMap map[string]bool) field.ErrorList {
-	var allErrs field.ErrorList
-	if featureGateCLI != "" && featureGateMap != nil {
-		allErrs = append(allErrs, field.Invalid(featureGatesPath, featureGateMap, "feature gates for CLI and configuration cannot both specified"))
-		return allErrs
-	}
-
-	if featureGateCLI != "" {
-		if err := utilfeature.DefaultMutableFeatureGate.Set(featureGateCLI); err != nil {
-			return field.ErrorList{field.Invalid(featureGatesPath, featureGateCLI, err.Error())}
-		}
-	} else {
-		if err := utilfeature.DefaultMutableFeatureGate.SetFromMap(featureGateMap); err != nil {
-			return field.ErrorList{field.Invalid(featureGatesPath, featureGateMap, err.Error())}
 		}
 	}
 

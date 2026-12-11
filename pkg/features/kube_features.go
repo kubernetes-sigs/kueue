@@ -18,10 +18,12 @@ package features
 
 import (
 	"maps"
+	"slices"
 	"testing"
 
 	"github.com/go-logr/logr"
 	utilruntime "k8s.io/apimachinery/pkg/util/runtime"
+	"k8s.io/apimachinery/pkg/util/validation/field"
 	"k8s.io/apimachinery/pkg/util/version"
 	utilfeature "k8s.io/apiserver/pkg/util/feature"
 	"k8s.io/component-base/featuregate"
@@ -1733,6 +1735,30 @@ var defaultVersionedFeatureGates = map[featuregate.Feature]featuregate.Versioned
 	},
 }
 
+var featureGatesPath = field.NewPath("featureGates")
+
+// LoadAndValidateFeatureGates applies gates from either the CLI flag or configuration map to the process-wide registry.
+// Tests should use LoadAndValidateFeatureGatesDuringTest.
+func LoadAndValidateFeatureGates(featureGateCLI string, featureGateMap map[string]bool) field.ErrorList {
+	var allErrs field.ErrorList
+	if featureGateCLI != "" && featureGateMap != nil {
+		allErrs = append(allErrs, field.Invalid(featureGatesPath, featureGateMap, "feature gates for CLI and configuration cannot both specified"))
+		return allErrs
+	}
+
+	if featureGateCLI != "" {
+		if err := utilfeature.DefaultMutableFeatureGate.Set(featureGateCLI); err != nil {
+			return field.ErrorList{field.Invalid(featureGatesPath, featureGateCLI, err.Error())}
+		}
+	} else {
+		if err := utilfeature.DefaultMutableFeatureGate.SetFromMap(featureGateMap); err != nil {
+			return field.ErrorList{field.Invalid(featureGatesPath, featureGateMap, err.Error())}
+		}
+	}
+
+	return allErrs
+}
+
 func SetFeatureGateDuringTest(tb testing.TB, f featuregate.Feature, value bool) {
 	tb.Helper()
 	SetFeatureGatesDuringTest(tb, map[featuregate.Feature]bool{f: value})
@@ -1788,11 +1814,7 @@ func SetFeatureGatesDuringTest(tb testing.TB, featureGates map[featuregate.Featu
 	if allAlpha || allBeta {
 		RestoreFeatureGatesAfterTest(tb)
 	} else {
-		var restoreGates []featuregate.Feature
-		for fg := range overrides {
-			restoreGates = append(restoreGates, fg)
-		}
-		restoreFeatureGatesOnCleanup(tb, restoreGates)
+		restoreFeatureGatesOnCleanup(tb, slices.Collect(maps.Keys(overrides)))
 	}
 	stringValues := make(map[string]bool, len(overrides))
 	for fg, enabled := range overrides {
@@ -1807,11 +1829,15 @@ func SetFeatureGatesDuringTest(tb testing.TB, featureGates map[featuregate.Featu
 // Call it before the test changes the registry directly.
 func RestoreFeatureGatesAfterTest(tb testing.TB) {
 	tb.Helper()
-	var gates []featuregate.Feature
-	for fg := range utilfeature.DefaultMutableFeatureGate.GetAll() {
-		gates = append(gates, fg)
-	}
-	restoreFeatureGatesOnCleanup(tb, gates)
+	restoreFeatureGatesOnCleanup(tb, slices.Collect(maps.Keys(utilfeature.DefaultMutableFeatureGate.GetAll())))
+}
+
+// LoadAndValidateFeatureGatesDuringTest loads feature gates and restores them at test cleanup,
+// including when loading returns errors. An unknown gate name stays in the registry and makes the restore fail.
+func LoadAndValidateFeatureGatesDuringTest(tb testing.TB, featureGateCLI string, featureGateMap map[string]bool) field.ErrorList {
+	tb.Helper()
+	RestoreFeatureGatesAfterTest(tb)
+	return LoadAndValidateFeatureGates(featureGateCLI, featureGateMap)
 }
 
 func restoreFeatureGatesOnCleanup(tb testing.TB, restoreGates []featuregate.Feature) {
