@@ -2063,7 +2063,6 @@ func TestFairPreemptions(t *testing.T) {
 			admitted:      fsFallbackAdmitted(now, fsDefaultsRejectedWls),
 			incoming:      fsFallbackIncoming("30"),
 			targetCQ:      fsFallbackPreemptorCQ,
-			featureGates:  map[featuregate.Feature]bool{features.FairSharingPreemptWithinClusterQueueFallback: true},
 			wantPreempted: sets.New(
 				targetKeyReason("/p1", kueue.InClusterQueueReason),
 				targetKeyReason("/p2", kueue.InClusterQueueReason),
@@ -2077,7 +2076,6 @@ func TestFairPreemptions(t *testing.T) {
 			incoming:      fsFallbackIncoming("4"),
 			strategies:    fsRejectedPlanStrategies,
 			targetCQ:      fsFallbackPreemptorCQ,
-			featureGates:  map[featuregate.Feature]bool{features.FairSharingPreemptWithinClusterQueueFallback: true},
 			wantPreempted: sets.New(targetKeyReason("/p_low", kueue.InClusterQueueReason)),
 		},
 		// The own workload is larger than the incoming one.
@@ -2093,7 +2091,6 @@ func TestFairPreemptions(t *testing.T) {
 			incoming:      fsFallbackIncoming("4"),
 			strategies:    fsRejectedPlanStrategies,
 			targetCQ:      fsFallbackPreemptorCQ,
-			featureGates:  map[featuregate.Feature]bool{features.FairSharingPreemptWithinClusterQueueFallback: true},
 			wantPreempted: sets.New(targetKeyReason("/p_low", kueue.InClusterQueueReason)),
 		},
 		// The own workload is smaller, and the preemptor borrows the rest from unused quota.
@@ -2109,7 +2106,6 @@ func TestFairPreemptions(t *testing.T) {
 			incoming:      fsFallbackIncoming("40"),
 			strategies:    fsRejectedPlanStrategies,
 			targetCQ:      fsFallbackPreemptorCQ,
-			featureGates:  map[featuregate.Feature]bool{features.FairSharingPreemptWithinClusterQueueFallback: true},
 			wantPreempted: sets.New(targetKeyReason("/p_low", kueue.InClusterQueueReason)),
 		},
 		// The own workloads free 3 CPU and the incoming workload needs 4, so the fallback finds no targets either.
@@ -2126,7 +2122,6 @@ func TestFairPreemptions(t *testing.T) {
 			incoming:      fsFallbackIncoming("4"),
 			strategies:    fsRejectedPlanStrategies,
 			targetCQ:      fsFallbackPreemptorCQ,
-			featureGates:  map[featuregate.Feature]bool{features.FairSharingPreemptWithinClusterQueueFallback: true},
 			wantPreempted: sets.New[string](),
 		},
 		// The fair sharing search runs out of candidates before the workload fits, so verification never runs.
@@ -2137,7 +2132,6 @@ func TestFairPreemptions(t *testing.T) {
 			incoming:      fsFallbackIncoming("40"),
 			strategies:    fsRejectedPlanStrategies,
 			targetCQ:      fsFallbackPreemptorCQ,
-			featureGates:  map[featuregate.Feature]bool{features.FairSharingPreemptWithinClusterQueueFallback: true},
 			wantPreempted: sets.New[string](),
 		},
 		// The preemptor ClusterQueue forbids preempting its own workloads, so the fallback has no candidates.
@@ -2148,7 +2142,6 @@ func TestFairPreemptions(t *testing.T) {
 			incoming:      fsFallbackIncoming("4"),
 			strategies:    fsRejectedPlanStrategies,
 			targetCQ:      fsFallbackPreemptorCQ,
-			featureGates:  map[featuregate.Feature]bool{features.FairSharingPreemptWithinClusterQueueFallback: true},
 			wantPreempted: sets.New[string](),
 		},
 	}
