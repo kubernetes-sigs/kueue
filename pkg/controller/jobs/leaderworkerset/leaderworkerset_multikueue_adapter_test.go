@@ -164,7 +164,6 @@ func TestMultiKueueAdapter(t *testing.T) {
 			},
 		},
 		"sync copies added tolerations to existing remote leaderworkerset": {
-			featureGates: map[featuregate.Feature]bool{features.AllowAddingPodTemplateTolerations: true},
 			managersLeaderWorkerSets: []leaderworkersetv1.LeaderWorkerSet{
 				*utiltestingleaderworkerset.MakeLeaderWorkerSet("lws1", TestNamespace).
 					UID("manager-uid-123").
@@ -211,7 +210,6 @@ func TestMultiKueueAdapter(t *testing.T) {
 			},
 		},
 		"sync copies added tolerations with the reset partition to existing remote leaderworkerset": {
-			featureGates: map[featuregate.Feature]bool{features.AllowAddingPodTemplateTolerations: true},
 			managersLeaderWorkerSets: []leaderworkersetv1.LeaderWorkerSet{
 				*utiltestingleaderworkerset.MakeLeaderWorkerSet("lws1", TestNamespace).
 					UID("manager-uid-123").
@@ -252,7 +250,6 @@ func TestMultiKueueAdapter(t *testing.T) {
 		},
 		"sync keeps the partition of existing remote leaderworkerset without added tolerations": {
 			featureGates: map[featuregate.Feature]bool{
-				features.AllowAddingPodTemplateTolerations:                      true,
 				features.AllowMutatingContainersWhenEffectiveRequestsDontChange: false,
 			},
 			managersLeaderWorkerSets: []leaderworkersetv1.LeaderWorkerSet{
@@ -291,7 +288,6 @@ func TestMultiKueueAdapter(t *testing.T) {
 			},
 		},
 		"sync shrinks existing remote leaderworkerset when the worker rejects the added tolerations": {
-			featureGates: map[featuregate.Feature]bool{features.AllowAddingPodTemplateTolerations: true},
 			managersLeaderWorkerSets: []leaderworkersetv1.LeaderWorkerSet{
 				*utiltestingleaderworkerset.MakeLeaderWorkerSet("lws1", TestNamespace).
 					UID("manager-uid-123").
@@ -333,7 +329,6 @@ func TestMultiKueueAdapter(t *testing.T) {
 			},
 		},
 		"sync shrinks existing remote leaderworkerset and returns the error when the worker cannot add the tolerations": {
-			featureGates: map[featuregate.Feature]bool{features.AllowAddingPodTemplateTolerations: true},
 			managersLeaderWorkerSets: []leaderworkersetv1.LeaderWorkerSet{
 				*utiltestingleaderworkerset.MakeLeaderWorkerSet("lws1", TestNamespace).
 					UID("manager-uid-123").
@@ -621,7 +616,6 @@ func TestMultiKueueAdapter(t *testing.T) {
 		},
 		"sync copies changed init containers with the partition to existing remote leaderworkerset when the worker rejects the added tolerations": {
 			featureGates: map[featuregate.Feature]bool{
-				features.AllowAddingPodTemplateTolerations:                      true,
 				features.AllowMutatingContainersWhenEffectiveRequestsDontChange: true,
 			},
 			managersLeaderWorkerSets: []leaderworkersetv1.LeaderWorkerSet{
