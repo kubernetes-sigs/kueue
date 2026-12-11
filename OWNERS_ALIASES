@@ -49,6 +49,7 @@ aliases:
   leaderworkerset-integration-approvers:
     - mbobrovskyi
   leaderworkerset-integration-reviewers:
+    - henry3260
     - vladikkuzn
   mpijob-integration-approvers:
     - mbobrovskyi
@@ -61,6 +62,7 @@ aliases:
   statefulset-integration-approvers:
     - mbobrovskyi
   statefulset-integration-reviewers:
+    - henry3260
     - vladikkuzn
   trainjob-integration-approvers:
     - mbobrovskyi
