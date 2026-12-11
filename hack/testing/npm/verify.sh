@@ -24,5 +24,6 @@ CURRENT_DIR=$(dirname "${BASH_SOURCE[0]}")
 "${DOCKER}" build \
   --output=type=cacheonly \
   --progress=plain \
+  --build-arg "NPM_SCRIPT=$1" \
   -f "${CURRENT_DIR}/Dockerfile" \
-  "$1"
+  "$2"
