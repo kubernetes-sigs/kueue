@@ -22,6 +22,9 @@ Kueue's enhanced admission requires two sequential checks:
   
     These conditions only affect non-admitted Workloads. Once admitted, they are ignored.
 
+    If the check is added to the ClusterQueue of an admitted Workload, Kueue sets it to `Ready` with "the workload was admitted before the check was added" and creates no ProvisioningRequest.
+    If the ProvisioningRequestConfig is deleted or changed, admitted Workloads keep running, their checks stay `Ready`, and Kueue keeps their ProvisioningRequest.
+
 
 Let's understand this with a real-world usage - GPU Workload:
 
