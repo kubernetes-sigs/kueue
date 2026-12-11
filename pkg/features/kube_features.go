@@ -1735,10 +1735,11 @@ var defaultVersionedFeatureGates = map[featuregate.Feature]featuregate.Versioned
 	},
 }
 
+var featureGatesPath = field.NewPath("featureGates")
+
 // LoadAndValidateFeatureGates applies gates from either the CLI flag or configuration map to the process-wide registry.
 // Tests should use LoadAndValidateFeatureGatesDuringTest.
 func LoadAndValidateFeatureGates(featureGateCLI string, featureGateMap map[string]bool) field.ErrorList {
-	featureGatesPath := field.NewPath("featureGates")
 	var allErrs field.ErrorList
 	if featureGateCLI != "" && featureGateMap != nil {
 		allErrs = append(allErrs, field.Invalid(featureGatesPath, featureGateMap, "feature gates for CLI and configuration cannot both specified"))
