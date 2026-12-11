@@ -383,6 +383,18 @@ func TestValidateUpdate(t *testing.T) {
 			featureGates: map[featuregate.Feature]bool{features.PartialPreemption: true},
 			wantErr:      field.ErrorList{field.Invalid(partialPreemptionMinRetainedCountAnnotationPath, 2, "should be less than 2")}.ToAggregate(),
 		},
+		"unchanged partial preemption floor is rejected when suspended app gains a queue": {
+			oldSparkApp:  testSparkApp.Clone().Suspend(true).ExecutorInstances(4).ExecutorAnnotation(constants.PodSetPartialPreemptionMinRetainedCountAnnotation, "-1").Obj(),
+			newSparkApp:  testSparkApp.Clone().Queue("local-queue").Suspend(true).ExecutorInstances(4).ExecutorAnnotation(constants.PodSetPartialPreemptionMinRetainedCountAnnotation, "-1").Obj(),
+			featureGates: map[featuregate.Feature]bool{features.PartialPreemption: true},
+			wantErr:      field.ErrorList{field.Invalid(partialPreemptionMinRetainedCountAnnotationPath, -1, "must be a non-negative integer")}.ToAggregate(),
+		},
+		"unchanged partial preemption floor at executor instances is rejected when suspended app gains a queue": {
+			oldSparkApp:  testSparkApp.Clone().Suspend(true).ExecutorInstances(4).ExecutorAnnotation(constants.PodSetPartialPreemptionMinRetainedCountAnnotation, "4").Obj(),
+			newSparkApp:  testSparkApp.Clone().Queue("local-queue").Suspend(true).ExecutorInstances(4).ExecutorAnnotation(constants.PodSetPartialPreemptionMinRetainedCountAnnotation, "4").Obj(),
+			featureGates: map[featuregate.Feature]bool{features.PartialPreemption: true},
+			wantErr:      field.ErrorList{field.Invalid(partialPreemptionMinRetainedCountAnnotationPath, 4, "should be less than 4")}.ToAggregate(),
+		},
 		"queue name unchanged while unsuspended": {
 			oldSparkApp: testSparkApp.Clone().Queue("local-queue").Obj(),
 			newSparkApp: testSparkApp.Clone().Queue("local-queue").Label("test-label", "test-value").Obj(),

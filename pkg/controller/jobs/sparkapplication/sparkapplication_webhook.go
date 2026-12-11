@@ -301,11 +301,14 @@ func (w *SparkApplicationWebhook) ValidateUpdate(ctx context.Context, oldSparkAp
 	}
 	allErrors = append(allErrors, validationErrs...)
 	oldApp, newApp := fromObject(oldSparkApp), fromObject(newSparkApp)
-	if minRetainedCountAnnotation(newApp) != minRetainedCountAnnotation(oldApp) ||
+	wasUnmanaged := !w.manageJobsWithoutQueueName && jobframework.QueueName(oldApp) == ""
+	if wasUnmanaged ||
+		minRetainedCountAnnotation(newApp) != minRetainedCountAnnotation(oldApp) ||
 		(oldApp.IsSuspended() && newApp.IsSuspended() && maxExecutorCount(newApp) < maxExecutorCount(oldApp)) {
-		// Revalidate the floor when the annotation is created or changed, and when the
-		// executor maximum drops while the app stays suspended, so it cannot end up at or
-		// above that maximum. A running app may still scale its executors below the floor.
+		// Revalidate the floor when an unmanaged app becomes managed, when the annotation is
+		// created or changed, and when the executor maximum drops while the app stays suspended,
+		// so it cannot end up at or above that maximum. A running app may still scale its
+		// executors below the floor.
 		allErrors = append(allErrors, validatePartialPreemptionMinRetainedCount(newApp)...)
 	}
 	return nil, allErrors.ToAggregate()
