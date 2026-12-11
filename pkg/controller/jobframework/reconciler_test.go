@@ -1474,7 +1474,7 @@ func TestReconcileChildJobWithUnadoptedAncestorSlice(t *testing.T) {
 			ctx, _ := utiltesting.ContextWithLog(t)
 			recorder := &utiltesting.EventRecorder{}
 			rec := NewReconciler(cl, recorder, WithIntegrationManager(integrationManager))
-			req := controllerruntime.Request{NamespacedName: client.ObjectKeyFromObject(childJob)}
+			req := ctrl.Request{NamespacedName: client.ObjectKeyFromObject(childJob)}
 			if _, err := rec.ReconcileGenericJob(ctx, req, (*job.Job)(childJob.DeepCopy())); err != nil {
 				t.Fatalf("Unexpected error from ReconcileGenericJob: %v", err)
 			}
