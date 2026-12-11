@@ -125,7 +125,7 @@ func (p *nativePlanner) deferForResidualTASPods(ctx context.Context, asgn *flavo
 			}
 			victims = append(victims, target.WorkloadInfo)
 		}
-		restore := p.snapshot.SimulateRemovals(ctx, log, victims)
+		restore := p.snapshot.SimulateRemovals(ctx, log, cq, victims)
 		defer restore()
 		// The fit also waits for these victims, not only for devices being deallocated.
 		onlyDevices = false
@@ -169,7 +169,7 @@ func (p *nativePlanner) updateAssignmentForTAS(
 			for _, target := range targets {
 				targetWorkloads = append(targetWorkloads, target.WorkloadInfo)
 			}
-			revertRemoval := p.snapshot.SimulateRemovals(ctx, log, targetWorkloads)
+			revertRemoval := p.snapshot.SimulateRemovals(ctx, log, cq, targetWorkloads)
 			tasResult = asgn.FindTopologyAssignments(
 				ctx,
 				cq,

@@ -216,6 +216,10 @@ func (c *contractEnforcer) RemoveCompositePodGroup(ctx context.Context, cpg *sch
 	return c.impl.RemoveCompositePodGroup(ctx, cpg)
 }
 
+func (c *contractEnforcer) BookWorkload(ctx context.Context, workloadPods []*corev1.Pod) error {
+	return c.impl.BookWorkload(ctx, workloadPods)
+}
+
 // checkPlacement enforces: success (Node set) excludes Error/Reasons, and a
 // non-success placement has an empty Node.
 func (c *contractEnforcer) checkPlacement(key client.ObjectKey, placement *simulator.PodPlacement) {

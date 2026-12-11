@@ -1315,18 +1315,58 @@ func TestScheduleWorkload(t *testing.T) {
 
 	cases := map[string]struct {
 		// nodes overrides the default two 4-CPU nodes when set.
-		nodes              []*corev1.Node
-		existingPods       []*corev1.Pod
-		podGroups          []*schedulingv1beta1.PodGroup
-		pods               []*corev1.Pod
-		simulatorOpts      []testSimulatorOption
-		scheduleOpts       []simulator.ScheduleOption
-		wantPlacements     simulator.PodPlacements
-		wantPreempted      []workload.Reference
-		wantPreemptCalls   map[workload.Reference]int
-		wantUnpreemptCalls map[workload.Reference]int
-		wantError          error
+		nodes                    []*corev1.Node
+		existingPods             []*corev1.Pod
+		podGroups                []*schedulingv1beta1.PodGroup
+		pods                     []*corev1.Pod
+		simulatorOpts            []testSimulatorOption
+		scheduleOpts             []simulator.ScheduleOption
+		wantPlacements           simulator.PodPlacements
+		wantPreempted            []workload.Reference
+		wantPreemptCalls         map[workload.Reference]int
+		wantUnpreemptCalls       map[workload.Reference]int
+		wantWaitingForPreemption bool
+		wantError                error
 	}{
+		"committed Pods: waits for the committed Pod occupying the only fitting node": {
+			existingPods: []*corev1.Pod{
+				testingpod.MakePod("terminating-pod", ns).
+					UID("terminating-uid").
+					Annotation(kueue.WorkloadAnnotation, "released-wl").
+					NodeName("node1").
+					StatusPhase(corev1.PodRunning).
+					Port(8080, 8080, corev1.ProtocolTCP).
+					Obj(),
+			},
+			podGroups: []*schedulingv1beta1.PodGroup{gangPodGroup("pg", 1)},
+			pods:      []*corev1.Pod{workloadPod("p", "pg").NodeSelector(corev1.LabelHostname, "node1").Obj()},
+			scheduleOpts: []simulator.ScheduleOption{
+				simulator.WithCommittedPreemptionPods([]simulator.PodRef{{Key: key("terminating-pod"), UID: "terminating-uid"}}),
+			},
+			wantPlacements: simulator.PodPlacements{
+				key("p"): {Node: "node1"},
+			},
+			wantWaitingForPreemption: true,
+		},
+		"committed Pods: a replaced committed Pod is not a committed victim": {
+			existingPods: []*corev1.Pod{
+				testingpod.MakePod("terminating-pod", ns).
+					UID("new-uid").
+					Annotation(kueue.WorkloadAnnotation, "released-wl").
+					NodeName("node1").
+					StatusPhase(corev1.PodRunning).
+					Port(8080, 8080, corev1.ProtocolTCP).
+					Obj(),
+			},
+			podGroups: []*schedulingv1beta1.PodGroup{gangPodGroup("pg", 1)},
+			pods:      []*corev1.Pod{workloadPod("p", "pg").NodeSelector(corev1.LabelHostname, "node1").Obj()},
+			scheduleOpts: []simulator.ScheduleOption{
+				simulator.WithCommittedPreemptionPods([]simulator.PodRef{{Key: key("terminating-pod"), UID: "old-uid"}}),
+			},
+			wantPlacements: simulator.PodPlacements{
+				key("p"): failedPlacement("0/2 nodes are available: 1 node(s) didn't have free ports for the requested pod ports, 1 node(s) didn't match Pod's node affinity/selector."),
+			},
+		},
 		"no pods: no placements": {
 			wantPlacements: simulator.PodPlacements{},
 		},
@@ -1515,6 +1555,7 @@ func TestScheduleWorkload(t *testing.T) {
 				key("p1"): {Node: "node1"},
 				key("p2"): {Node: "node2"},
 			},
+			wantWaitingForPreemption: true,
 		},
 		"duplicate names are de-duplicated": {
 			existingPods: []*corev1.Pod{
@@ -1556,6 +1597,7 @@ func TestScheduleWorkload(t *testing.T) {
 				wlRef("victim2"):         1,
 				wlRef("no-pod-workload"): 1,
 			},
+			wantWaitingForPreemption: true,
 		},
 		"committed victims are used before potential victims": {
 			existingPods: []*corev1.Pod{
@@ -1611,7 +1653,8 @@ func TestScheduleWorkload(t *testing.T) {
 			wantPlacements: simulator.PodPlacements{
 				key("p1"): {Node: "node1"},
 			},
-			wantPreempted: []workload.Reference{wlRef("candidate1")},
+			wantPreempted:            []workload.Reference{wlRef("candidate1")},
+			wantWaitingForPreemption: true,
 		},
 		"pods blocked by committed preemption targets: pods blocked by other workloads are not placed": {
 			existingPods: []*corev1.Pod{
@@ -1678,7 +1721,8 @@ func TestScheduleWorkload(t *testing.T) {
 			wantPlacements: simulator.PodPlacements{
 				key("p"): {Node: "node1"},
 			},
-			wantPreempted: []workload.Reference{wlRef("victim-wl")},
+			wantPreempted:            []workload.Reference{wlRef("victim-wl")},
+			wantWaitingForPreemption: true,
 		},
 		"preemption: reprieves candidate workload without pods when there is no filter": {
 			existingPods: []*corev1.Pod{
@@ -1698,7 +1742,8 @@ func TestScheduleWorkload(t *testing.T) {
 			wantPlacements: simulator.PodPlacements{
 				key("p"): {Node: "node1"},
 			},
-			wantPreempted: []workload.Reference{wlRef("victim-wl")},
+			wantPreempted:            []workload.Reference{wlRef("victim-wl")},
+			wantWaitingForPreemption: true,
 		},
 		"preemption: workload fits after preempting ordered candidate workloads": {
 			nodes: []*corev1.Node{makeNode("node1", "10")},
@@ -1745,7 +1790,8 @@ func TestScheduleWorkload(t *testing.T) {
 				key("p1"): {Node: "node1"},
 				key("p2"): {Node: "node1"},
 			},
-			wantPreempted: []workload.Reference{wlRef("victim-2")},
+			wantPreempted:            []workload.Reference{wlRef("victim-2")},
+			wantWaitingForPreemption: true,
 		},
 		"preemption: fails when candidate workloads do not free enough resources": {
 			nodes: []*corev1.Node{makeNode("node1", "6")},
@@ -1822,7 +1868,8 @@ func TestScheduleWorkload(t *testing.T) {
 			wantPlacements: simulator.PodPlacements{
 				key("p"): {Node: "node2"},
 			},
-			wantPreempted: []workload.Reference{wlRef("victim-2")},
+			wantPreempted:            []workload.Reference{wlRef("victim-2")},
+			wantWaitingForPreemption: true,
 		},
 		"preemption with filter: node-level fit needs one victim, filter requires both victims": {
 			nodes: []*corev1.Node{makeNode("node1", "6")},
@@ -1865,7 +1912,8 @@ func TestScheduleWorkload(t *testing.T) {
 				key("p1"): {Node: "node1"},
 				key("p2"): {Node: "node1"},
 			},
-			wantPreempted: []workload.Reference{wlRef("victim-1"), wlRef("victim-2")},
+			wantPreempted:            []workload.Reference{wlRef("victim-1"), wlRef("victim-2")},
+			wantWaitingForPreemption: true,
 		},
 		"preemption with filter: preempts candidate workload without pods to free quota": {
 			nodes:     []*corev1.Node{makeNode("node1", "6")},
@@ -1880,7 +1928,8 @@ func TestScheduleWorkload(t *testing.T) {
 			wantPlacements: simulator.PodPlacements{
 				key("p"): {Node: "node1"},
 			},
-			wantPreempted: []workload.Reference{wlRef("podless-victim")},
+			wantPreempted:            []workload.Reference{wlRef("podless-victim")},
+			wantWaitingForPreemption: true,
 		},
 		"preemption with filter: fails when preempting candidate workload without pods does not satisfy filter": {
 			nodes:     []*corev1.Node{makeNode("node1", "6")},
@@ -1955,6 +2004,11 @@ func TestScheduleWorkload(t *testing.T) {
 					t.Fatalf("PreemptWorkload(%s) failed: %v", wlKey, err)
 				}
 			}
+			if pods := simulator.BuildScheduleOptions(tc.scheduleOpts...).CommittedPreemptionPods; len(pods) > 0 {
+				if _, err := schedulerSimulator.PreemptPods(ctx, pods); err != nil {
+					t.Fatalf("PreemptPods(%v) failed: %v", pods, err)
+				}
+			}
 
 			// ScheduleWorkload runs dry, so asking twice must give the same answer:
 			// the first call must not leave its Pods on the nodes.
@@ -1984,6 +2038,9 @@ func TestScheduleWorkload(t *testing.T) {
 					if diff := cmp.Diff(tc.wantUnpreemptCalls, filter.unpreemptCalls); diff != "" {
 						t.Errorf("attempt %d: unexpected UnpreemptWorkload call counts (-want,+got):\n%s", attempt, diff)
 					}
+				}
+				if got.WaitingForPreemption != tc.wantWaitingForPreemption {
+					t.Errorf("attempt %d: WaitingForPreemption = %v, want %v", attempt, got.WaitingForPreemption, tc.wantWaitingForPreemption)
 				}
 			}
 		})
@@ -2714,4 +2771,125 @@ func TestScheduleWorkload_SharedPodSetGroupPodGroup(t *testing.T) {
 			t.Errorf("expected pod %s in block-b, got node %q", pod.Name, pl.Node)
 		}
 	}
+}
+
+func TestBookWorkload(t *testing.T) {
+	ctx := t.Context()
+	makeNode := func(taints ...corev1.Taint) *corev1.Node {
+		return testingnode.MakeNode("node1").
+			Label(corev1.LabelHostname, "node1").
+			StatusAllocatable(corev1.ResourceList{
+				corev1.ResourceCPU:  resource.MustParse("4"),
+				corev1.ResourcePods: resource.MustParse("10"),
+			}).
+			Taints(taints...).
+			Ready().
+			Obj()
+	}
+	// portSpec asks for host port 8080, so that two such Pods do not fit on one node.
+	portSpec := corev1.PodSpec{Containers: []corev1.Container{{
+		Name:  "c",
+		Ports: []corev1.ContainerPort{{HostPort: 8080, Protocol: corev1.ProtocolTCP}},
+	}}}
+	// makePlacedPods builds count Pods assigned to nodeName, asking for host port 8080.
+	makePlacedPods := func(wlName, nodeName string, count int, tolerations ...corev1.Toleration) []*corev1.Pod {
+		pods := make([]*corev1.Pod, 0, count)
+		for i := range count {
+			pod := testingpod.MakePod(fmt.Sprintf("%s-pod-%d", wlName, i), "default").
+				UID(fmt.Sprintf("%s-pod-%d-uid", wlName, i)).
+				Annotation(kueue.WorkloadAnnotation, wlName).
+				NodeName(nodeName).
+				StatusPhase(corev1.PodRunning).
+				Port(8080, 8080, corev1.ProtocolTCP).
+				Obj()
+			pod.Spec.Tolerations = tolerations
+			pods = append(pods, pod)
+		}
+		return pods
+	}
+	// portFree reports whether a Pod asking for host port 8080 fits on node.
+	portFree := func(sim simulator.SchedulerSimulator, node *corev1.Node, tolerations ...corev1.Toleration) bool {
+		t.Helper()
+		spec := *portSpec.DeepCopy()
+		spec.Tolerations = tolerations
+		candidates := func(yield func(simulator.Candidate) bool) {
+			yield(&testCandidate{node: node, id: utiltas.TopologyDomainID(node.Name)})
+		}
+		results, err := sim.FindFeasibleNodes(ctx, candidates, &simulator.PodRequirements{
+			PodTemplate: &corev1.PodTemplateSpec{Spec: spec},
+		}, &simulator.NodeExclusionStats{})
+		if err != nil {
+			t.Fatalf("FindFeasibleNodes failed: %v", err)
+		}
+		return len(results) > 0
+	}
+	newSimulator := func(node *corev1.Node) simulator.SchedulerSimulator {
+		t.Helper()
+		factory, err := NewWASSimulatorFactory(klog.NewContext(ctx, logr.Discard()), nil)
+		if err != nil {
+			t.Fatalf("NewWASSimulatorFactory failed: %v", err)
+		}
+		sim, err := factory.NewSimulator(ctx, []*corev1.Node{node}, &podtracker.Tracker{})
+		if err != nil {
+			t.Fatalf("NewSimulator failed: %v", err)
+		}
+		return sim
+	}
+
+	t.Run("the Pods of the Workload take their node", func(t *testing.T) {
+		node := makeNode()
+		sim := newSimulator(node)
+		if err := sim.BookWorkload(ctx, makePlacedPods("wl", "node1", 1)); err != nil {
+			t.Fatalf("BookWorkload failed: %v", err)
+		}
+		if portFree(sim, node) {
+			t.Error("The host port of the booked Pod is free")
+		}
+		// The booked Pods belong to their Workload.
+		if _, err := sim.PreemptWorkload(ctx, workload.NewReference("default", "wl")); err != nil {
+			t.Fatalf("PreemptWorkload failed: %v", err)
+		}
+		if !portFree(sim, node) {
+			t.Error("The host port is not free once the booked Workload is preempted")
+		}
+	})
+	t.Run("the Pods which do not fit are reported, the others stay", func(t *testing.T) {
+		node := makeNode()
+		sim := newSimulator(node)
+		if err := sim.BookWorkload(ctx, makePlacedPods("wl", "node1", 2)); err == nil {
+			t.Error("BookWorkload succeeded for two Pods asking for the same host port on one node")
+		}
+		if portFree(sim, node) {
+			t.Error("The host port is free, although the Pod which fits should take it")
+		}
+	})
+	t.Run("a Pod with a matching toleration books onto a tainted node", func(t *testing.T) {
+		taint := corev1.Taint{
+			Key:    "example.com/gpu",
+			Value:  "present",
+			Effect: corev1.TaintEffectNoSchedule,
+		}
+		toleration := corev1.Toleration{
+			Key:      "example.com/gpu",
+			Operator: corev1.TolerationOpExists,
+		}
+		node := makeNode(taint)
+		sim := newSimulator(node)
+		if err := sim.BookWorkload(ctx, makePlacedPods("wl", "node1", 1, toleration)); err != nil {
+			t.Fatalf("BookWorkload failed for Pod with toleration: %v", err)
+		}
+		if portFree(sim, node, toleration) {
+			t.Error("The host port of the booked Pod on the tainted node is free")
+		}
+	})
+	t.Run("a Pod without an assigned node is reported as an error", func(t *testing.T) {
+		node := makeNode()
+		sim := newSimulator(node)
+		if err := sim.BookWorkload(ctx, makePlacedPods("wl", "", 1)); err == nil {
+			t.Error("BookWorkload succeeded for a Pod with empty Spec.NodeName")
+		}
+		if !portFree(sim, node) {
+			t.Error("The host port should remain free after failing to book a Pod without a node")
+		}
+	})
 }

@@ -59,9 +59,14 @@ type Snapshot struct {
 	hierarchy.Manager[*ClusterQueueSnapshot, *CohortSnapshot]
 	ResourceFlavors          map[kueue.ResourceFlavorReference]*kueue.ResourceFlavor
 	InactiveClusterQueueSets sets.Set[kueue.ClusterQueueReference]
-	SchedulerSimulator       simulator.SchedulerSimulator
-	NativeNodeEvaluator      simulator.NodeFeasibilityEvaluator
-	DRAChecker               *schddra.Checker
+	// ShallowSimulator serves KubeSchedulerShallowIntegration.
+	// It is set only if there is a ClusterQueue using it.
+	ShallowSimulator simulator.SchedulerSimulator
+	// DeepSimulator serves the WAS planner, with KubeSchedulerDeepIntegration.
+	// It is set only if there is a ClusterQueue using it.
+	DeepSimulator       simulator.SchedulerSimulator
+	NativeNodeEvaluator simulator.NodeFeasibilityEvaluator
+	DRAChecker          *schddra.Checker
 
 	// hostnameLeafTASFlavors holds the flavor snapshots sharing topology
 	// capacity, fixed once the snapshot is built.
@@ -80,6 +85,9 @@ type Snapshot struct {
 	// reservation covers them. Retained only for this scheduling cycle so the
 	// planner can distinguish eventual release from capacity to preempt.
 	residualTASPods []tasPodUsageValue
+
+	// committedVictims are the Workloads and Pods whose eviction is committed, see the type comment.
+	committedVictims CommittedVictims
 }
 
 func (s *Snapshot) CandidateOrder() *CandidateOrderCache {
@@ -241,6 +249,22 @@ func (s *Snapshot) SimulateWorkloadRemoval(replacements []WorkloadReplacement) f
 			s.AddWorkload(replacement.Full)
 		}
 	}
+}
+
+// BookInSimulator places the Pods of the Workload into the deep simulator for
+// the rest of the cycle, as its usage is booked in the snapshot. It is a no-op
+// without the deep simulator or when there are no Pods to book.
+func (s *Snapshot) BookInSimulator(ctx context.Context, wl *kueue.Workload, pods []*corev1.Pod) {
+	if s.DeepSimulator == nil || len(pods) == 0 {
+		return
+	}
+	if err := s.DeepSimulator.BookWorkload(ctx, pods); err != nil {
+		// Later placements may then conflict with this Workload, which the
+		// fit checks against the snapshot still catch.
+		ctrl.LoggerFrom(ctx).V(3).Info("Could not book a Workload in the scheduling simulator",
+			"workload", klog.KObj(wl), "error", err)
+	}
+	s.forgetSimulatedFeasibility()
 }
 
 // forgetSimulatedFeasibility drops every cached node-feasibility result. Callers must
@@ -466,7 +490,9 @@ func (c *Cache) setupTAS(ctx context.Context, snap *Snapshot) error {
 	// Set up native NodeFeasibilityEvaluator
 	snap.NativeNodeEvaluator = newNativeNodeEvaluator(snap.nodesSnapshot)
 
-	useSimulator := features.Enabled(features.SchedulerLibraryIntegration)
+	needsShallow := c.needsSimulator(kueue.KubeSchedulerShallowIntegration)
+	needsDeep := c.needsSimulator(kueue.KubeSchedulerDeepIntegration)
+	useSimulator := needsShallow || needsDeep
 	useDRAChecker := features.Enabled(features.KueueDRADeviceFeasibility)
 	if !useSimulator && !useDRAChecker {
 		return nil
@@ -478,17 +504,19 @@ func (c *Cache) setupTAS(ctx context.Context, snap *Snapshot) error {
 	allNodes := snap.nodesSnapshot.nodes
 	assumed := c.assumedWorkloads()
 
-	// Set up SchedulerSimulator
-	if useSimulator {
-		var err error
-		snap.SchedulerSimulator, err = c.simulatorFactory.NewSimulator(
-			ctx,
-			allNodes,
-			c.podTracker,
-			simulator.WithAssumedWorkloads(assumed),
-		)
-		if err != nil {
-			return err
+	// Set up the scheduling simulators
+	newSimulator := func() (simulator.SchedulerSimulator, error) {
+		return c.simulatorFactory.NewSimulator(ctx, allNodes, c.podTracker, simulator.WithAssumedWorkloads(assumed))
+	}
+	var err error
+	if needsShallow {
+		if snap.ShallowSimulator, err = newSimulator(); err != nil {
+			return fmt.Errorf("setting up the shallow simulator: %w", err)
+		}
+	}
+	if needsDeep {
+		if snap.DeepSimulator, err = newSimulator(); err != nil {
+			return fmt.Errorf("setting up the deep simulator: %w", err)
 		}
 	}
 
@@ -508,12 +536,27 @@ func (c *Cache) setupTAS(ctx context.Context, snap *Snapshot) error {
 			},
 		)
 		snap.NativeNodeEvaluator = snap.DRAChecker.WrapNodeFeasibilityEvaluator(snap.NativeNodeEvaluator)
-		if snap.SchedulerSimulator != nil {
-			snap.SchedulerSimulator = snap.DRAChecker.WrapSchedulerSimulator(snap.SchedulerSimulator)
+		if snap.ShallowSimulator != nil {
+			snap.ShallowSimulator = snap.DRAChecker.WrapSchedulerSimulator(snap.ShallowSimulator)
+		}
+		if snap.DeepSimulator != nil {
+			snap.DeepSimulator = snap.DRAChecker.WrapSchedulerSimulator(snap.DeepSimulator)
 		}
 	}
 
 	return nil
+}
+
+func (c *Cache) needsSimulator(name kueue.AssignmentPlannerName) bool {
+	for _, cq := range c.hm.ClusterQueues() {
+		if len(cq.tasFlavors) == 0 || skipInactiveCQReason(cq) != "" {
+			continue
+		}
+		if cq.AssignmentPlanner == name {
+			return true
+		}
+	}
+	return false
 }
 
 func (c *Cache) assumedWorkloads() []*kueue.Workload {
@@ -630,17 +673,34 @@ func newCohortSnapshot(name kueue.CohortReference) *CohortSnapshot {
 	}
 }
 
-// SimulatePodRemoval removes the Workloads' Pods from the scheduling simulator and
-// returns a function that puts them back.
-func (s *Snapshot) SimulatePodRemoval(ctx context.Context, log logr.Logger, workloads []*workload.Info) func() {
+// SimulatorFor returns the scheduling simulator used by cq, or nil if there is none.
+func (s *Snapshot) SimulatorFor(cq *ClusterQueueSnapshot) simulator.SchedulerSimulator {
+	if cq == nil {
+		return nil
+	}
+	switch cq.AssignmentPlanner {
+	case kueue.KubeSchedulerShallowIntegration:
+		return s.ShallowSimulator
+	case kueue.KubeSchedulerDeepIntegration:
+		return s.DeepSimulator
+	}
+	return nil
+}
+
+// SimulatePodRemoval removes the Workloads' Pods from the scheduling simulator
+// used by cq, and returns a function that puts them back.
+func (s *Snapshot) SimulatePodRemoval(ctx context.Context, log logr.Logger, cq *ClusterQueueSnapshot, workloads []*workload.Info) func() {
+	sim := s.SimulatorFor(cq)
 	// The default simulator reports the same cluster whatever is running, so there is
 	// nothing to take out of it and nothing cached to drop.
-	if s.SchedulerSimulator == nil || !features.Enabled(features.SchedulerLibraryIntegration) {
+	// With the WAS planner, the Pods belong to committed victim Workloads, and
+	// hence have been already removed from the deep simulator for the whole cycle.
+	if sim == nil || !features.Enabled(features.SchedulerLibraryIntegration) || cq.UsesWASPlanner() {
 		return func() {}
 	}
 	reverts := make([]func() error, 0, len(workloads))
 	for _, w := range workloads {
-		revert, err := s.SchedulerSimulator.PreemptWorkload(ctx, workload.Key(w.Obj))
+		revert, err := sim.PreemptWorkload(ctx, workload.Key(w.Obj))
 		if err != nil {
 			// The simulation still holds this victim's Pods, so it can only be
 			// stricter than reality. Log it and keep scheduling.
@@ -669,16 +729,47 @@ func (s *Snapshot) SimulatePodRemoval(ctx context.Context, log logr.Logger, work
 // SimulateRemovals projects the workloads and their Pods out of the snapshot and
 // returns the single undo. Freeing their quota is not enough: until the simulator
 // is told, it still reports their Pods and the nodes they occupy.
-func (s *Snapshot) SimulateRemovals(ctx context.Context, log logr.Logger, workloads []*workload.Info) func() {
+func (s *Snapshot) SimulateRemovals(ctx context.Context, log logr.Logger, cq *ClusterQueueSnapshot, workloads []*workload.Info) func() {
 	replacements := make([]WorkloadReplacement, 0, len(workloads))
 	for _, w := range workloads {
 		replacements = append(replacements, WorkloadReplacement{Full: w})
 	}
 	revertUsage := s.SimulateWorkloadRemoval(replacements)
-	revertPods := s.SimulatePodRemoval(ctx, log, workloads)
+	revertPods := s.SimulatePodRemoval(ctx, log, cq, workloads)
 	return func() {
 		revertPods()
 		revertUsage()
+	}
+}
+
+// SimulatePodUsageRemoval removes the given physical usage of Pods, by node,
+// from the TAS flavors of the snapshot, and returns a function which puts it back.
+func (s *Snapshot) SimulatePodUsageRemoval(usage map[string]resources.Requests) func() {
+	if len(usage) == 0 {
+		return func() {}
+	}
+	s.adjustNonTASUsageOnNodes(usage, true)
+	return func() {
+		s.adjustNonTASUsageOnNodes(usage, false)
+	}
+}
+
+// adjustNonTASUsageOnNodes releases, or restores, the given physical usage per
+// node in every TAS flavor of the snapshot.
+func (s *Snapshot) adjustNonTASUsageOnNodes(usage map[string]resources.Requests, release bool) {
+	seen := make(map[*TASFlavorSnapshot]struct{})
+	for _, cq := range s.ClusterQueues() {
+		for _, flavor := range cq.TASFlavors {
+			if _, found := seen[flavor]; found {
+				continue
+			}
+			seen[flavor] = struct{}{}
+			for node, nodeUsage := range usage {
+				if domainID, found := flavor.nodeToDomain[node]; found {
+					flavor.adjustNonTASUsage(domainID, nodeUsage, release)
+				}
+			}
+		}
 	}
 }
 
@@ -725,8 +816,8 @@ func (s *Snapshot) SimulateResidualTASPodRelease(ctx context.Context, log logr.L
 	}
 
 	var revertSimPods func() error
-	if s.SchedulerSimulator != nil {
-		revertSimPods, err = s.SchedulerSimulator.PreemptPods(ctx, podRefs)
+	if s.ShallowSimulator != nil {
+		revertSimPods, err = s.ShallowSimulator.PreemptPods(ctx, podRefs)
 		if err != nil {
 			log.V(3).Info("Could not simulate residual TAS Pod release", "error", err)
 			revertDevices()
@@ -745,28 +836,9 @@ func (s *Snapshot) SimulateResidualTASPodRelease(ctx context.Context, log logr.L
 		s.forgetSimulatedFeasibility()
 	}
 
-	seen := make(map[*TASFlavorSnapshot]struct{})
-	for _, cq := range s.ClusterQueues() {
-		for _, flavor := range cq.TASFlavors {
-			if _, found := seen[flavor]; found {
-				continue
-			}
-			seen[flavor] = struct{}{}
-		}
-	}
-	adjust := func(release bool) {
-		for flavor := range seen {
-			for node, usage := range selected {
-				if domainID, found := flavor.nodeToDomain[node]; found {
-					flavor.adjustNonTASUsage(domainID, usage, release)
-				}
-			}
-		}
-	}
-	adjust(true)
-
+	s.adjustNonTASUsageOnNodes(selected, true)
 	return func() {
-		adjust(false)
+		s.adjustNonTASUsageOnNodes(selected, false)
 		revertDevices()
 		if revertDRAPods != nil {
 			revertDRAPods()

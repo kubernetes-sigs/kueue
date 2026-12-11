@@ -19,6 +19,8 @@ package assignment
 import (
 	"context"
 
+	corev1 "k8s.io/api/core/v1"
+
 	"sigs.k8s.io/kueue/pkg/scheduler/flavorassigner"
 	"sigs.k8s.io/kueue/pkg/scheduler/preemption"
 )
@@ -43,18 +45,35 @@ type Plan struct {
 	// and preemptions make the fit feasible.
 	// Only valid if Error is nil.
 	PreemptionTargets []*preemption.Target
+	// PlacedPods are the virtual Pods placed by the scheduling simulator,
+	// with Spec.NodeName set to the selected node and ready to be booked
+	// into the simulator if this plan is chosen.
+	// Only populated by the WAS planner when placement succeeds.
+	PlacedPods []*corev1.Pod
 
 	// Error denotes a fatal failure when trying to build the plan.
 	// If present, renders the whole plan invalid.
 	Error error
 }
 
+// CanFit reports whether the Workload can be admitted with the assignment:
+// either immediately or later (once the preemption victims or committed victims are gone).
+// Exception: waiting for residual TAS Pods does *not* count,
+// so that a reduced count which fits immediately is preferred.
 func (p *Plan) CanFit() bool {
 	if p.Error != nil {
 		return false
 	}
-	arm := p.Assignment.RepresentativeMode()
-	return arm == flavorassigner.Fit || (arm == flavorassigner.Preempt && len(p.PreemptionTargets) > 0)
+	switch p.Assignment.RepresentativeMode() {
+	case flavorassigner.Fit:
+		return true
+	case flavorassigner.Preempt:
+		return len(p.PreemptionTargets) > 0
+	case flavorassigner.DeferredFit:
+		return !p.Assignment.WaitingForResidualTASPods
+	default:
+		return false
+	}
 }
 
 type options struct{}

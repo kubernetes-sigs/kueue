@@ -83,6 +83,7 @@ var errSimulator = errors.New("simulator failure")
 
 type scheduleWorkloadCall struct {
 	consumedCandidates []workload.Reference
+	committedVictims   []workload.Reference
 	simulateEmpty      bool
 }
 
@@ -94,7 +95,9 @@ type simulationStep struct {
 	// may also preempt additional candidates to satisfy MayFit() and reprieve
 	// non-node victims in reverse order, producing SchedulingResult.PreemptionVictims.
 	nodeVictims []workload.Reference
-	err         error
+	// waitingForPreemption is reported as SchedulingResult.WaitingForPreemption.
+	waitingForPreemption bool
+	err                  error
 }
 
 func (s simulationStep) allPodsPlaced() bool {
@@ -111,9 +114,10 @@ func (s simulationStep) allPodsPlaced() bool {
 
 func stepFromSchedulingResult(res simulator.SchedulingResult) simulationStep {
 	return simulationStep{
-		podPlacements: res.PodPlacements,
-		nodeVictims:   res.PreemptionVictims,
-		err:           res.Error,
+		podPlacements:        res.PodPlacements,
+		nodeVictims:          res.PreemptionVictims,
+		waitingForPreemption: res.WaitingForPreemption,
+		err:                  res.Error,
 	}
 }
 
@@ -169,12 +173,14 @@ func (s *testSimulator) ScheduleWorkload(_ context.Context, pods []*corev1.Pod, 
 
 	s.receivedCalls = append(s.receivedCalls, scheduleWorkloadCall{
 		consumedCandidates: consumedCandidates,
+		committedVictims:   scheduleOpts.CommittedPreemptionVictims,
 		simulateEmpty:      scheduleOpts.SimulateEmpty,
 	})
 	return simulator.SchedulingResult{
-		PodPlacements:     step.podPlacements,
-		PreemptionVictims: victims,
-		Error:             step.err,
+		PodPlacements:        step.podPlacements,
+		PreemptionVictims:    victims,
+		WaitingForPreemption: step.waitingForPreemption,
+		Error:                step.err,
 	}
 }
 
@@ -279,6 +285,10 @@ func (s *testSimulator) RemoveCompositePodGroup(ctx context.Context, cpg *schedu
 	return nil
 }
 
+func (s *testSimulator) BookWorkload(_ context.Context, _ []*corev1.Pod) error {
+	return nil
+}
+
 // podKey returns the key of the virtual Pod which the planner builds for the
 // given replica of the incoming workload's PodSet. It uses CandidateVirtualPodsForPodSet
 // to ensure the keys of the predefined PodPlacements match the Pods
@@ -329,6 +339,7 @@ func newTestSnapshot(ctx context.Context, t *testing.T, log logr.Logger, flavorQ
 			Obj())
 	}
 	if err := cache.AddClusterQueue(ctx, utiltestingapi.MakeClusterQueue(testCQ).
+		Annotation(kueue.PreferredAssignmentPlannerAnnotation, string(kueue.KubeSchedulerDeepIntegration)).
 		Preemption(kueue.ClusterQueuePreemption{WithinClusterQueue: kueue.PreemptionPolicyLowerPriority}).
 		ResourceGroup(flavorQuotas...).
 		Obj()); err != nil {
@@ -445,6 +456,8 @@ func TestPlan(t *testing.T) {
 		flavorQuotas   []kueue.FlavorQuotas
 		podSets        []testPodSet
 		unhealthyNodes []string
+		// committedVictims are snapshot Workloads recorded as committed victims.
+		committedVictims []workload.Reference
 		// initialMode documents the quota-based mode computed by the flavor assigner.
 		initialMode flavorassigner.FlavorAssignmentMode
 		// When set as Nil, ScheduleWorkload is expected not to be called.
@@ -627,6 +640,103 @@ func TestPlan(t *testing.T) {
 					PreemptionPossibility: new(policy.Preempt),
 					NoFitReason:           kueue.WorkloadQuotaReservedReasonSimulationFailed,
 				}},
+			}},
+		},
+		"committed victims forwarded, needed for fitting: demotes to DeferredFit": {
+			flavorQuotas:     []kueue.FlavorQuotas{cpuQuota(testFlavor, "20")},
+			podSets:          []testPodSet{{name: kueue.DefaultPodSetName, count: 1, cpu: "2"}},
+			committedVictims: []workload.Reference{workload.NewReference(testNamespace, victimName)},
+			initialMode:      flavorassigner.Fit,
+			schedulingResult: &simulator.SchedulingResult{
+				PodPlacements: simulator.PodPlacements{
+					podKey(kueue.DefaultPodSetName, 0): {Node: testNode1},
+				},
+				WaitingForPreemption: true,
+			},
+			wantMode: flavorassigner.DeferredFit,
+			wantFit:  true,
+			wantCalls: []scheduleWorkloadCall{
+				{committedVictims: []workload.Reference{workload.NewReference(testNamespace, victimName)}},
+			},
+			wantPodSets: []flavorassigner.PodSetAssignment{{
+				Name:                     kueue.DefaultPodSetName,
+				TopologyAssignment:       onNodes(domain(testNode1, 1)),
+				FlavorAssignmentAttempts: []flavorassigner.FlavorAssignmentAttempt{{Flavor: testFlavor, Mode: flavorassigner.Fit}},
+			}},
+		},
+		"committed victims forwarded, not needed for fitting: stays Fit": {
+			flavorQuotas:     []kueue.FlavorQuotas{cpuQuota(testFlavor, "20")},
+			podSets:          []testPodSet{{name: kueue.DefaultPodSetName, count: 1, cpu: "2"}},
+			committedVictims: []workload.Reference{workload.NewReference(testNamespace, victimName)},
+			initialMode:      flavorassigner.Fit,
+			schedulingResult: &simulator.SchedulingResult{
+				PodPlacements: simulator.PodPlacements{
+					podKey(kueue.DefaultPodSetName, 0): {Node: testNode2},
+				},
+			},
+			wantMode: flavorassigner.Fit,
+			wantFit:  true,
+			wantCalls: []scheduleWorkloadCall{
+				{committedVictims: []workload.Reference{workload.NewReference(testNamespace, victimName)}},
+			},
+			wantPodSets: []flavorassigner.PodSetAssignment{{
+				Name:                     kueue.DefaultPodSetName,
+				TopologyAssignment:       onNodes(domain(testNode2, 1)),
+				FlavorAssignmentAttempts: []flavorassigner.FlavorAssignmentAttempt{{Flavor: testFlavor, Mode: flavorassigner.Fit}},
+			}},
+		},
+		"committed victims forwarded to the preemption search, but not to the empty cluster": {
+			flavorQuotas:     []kueue.FlavorQuotas{cpuQuota(testFlavor, "20")},
+			podSets:          []testPodSet{{name: kueue.DefaultPodSetName, count: 1, cpu: "2"}},
+			committedVictims: []workload.Reference{workload.NewReference(testNamespace, victimName)},
+			initialMode:      flavorassigner.Fit,
+			schedulingResult: &simulator.SchedulingResult{PodPlacements: simulator.PodPlacements{
+				podKey(kueue.DefaultPodSetName, 0): {Reasons: []string{reasonInsufficientCPU}},
+			}},
+			preemptionResult: &simulator.SchedulingResult{PodPlacements: simulator.PodPlacements{
+				podKey(kueue.DefaultPodSetName, 0): {Reasons: []string{reasonInsufficientCPU}},
+			}},
+			emptyClusterResult: &simulator.SchedulingResult{PodPlacements: simulator.PodPlacements{
+				podKey(kueue.DefaultPodSetName, 0): {Node: testNode1},
+			}},
+			wantMode: flavorassigner.Preempt,
+			// The committed victim is not a preemption candidate.
+			wantCalls: []scheduleWorkloadCall{
+				{committedVictims: []workload.Reference{workload.NewReference(testNamespace, victimName)}},
+				{committedVictims: []workload.Reference{workload.NewReference(testNamespace, victimName)}},
+				{simulateEmpty: true},
+			},
+			wantPodSets: []flavorassigner.PodSetAssignment{{
+				Name:                     kueue.DefaultPodSetName,
+				Status:                   *flavorassigner.NewStatus(podFailure(kueue.DefaultPodSetName, 0, reasonInsufficientCPU)),
+				TopologyAssignment:       onNodes(domain(testNode1, 1)),
+				FlavorAssignmentAttempts: []flavorassigner.FlavorAssignmentAttempt{{Flavor: testFlavor, Mode: flavorassigner.Fit}},
+			}},
+		},
+		"committed victims suffice in the preemption search: DeferredFit without targets": {
+			flavorQuotas:     []kueue.FlavorQuotas{cpuQuota(testFlavor, "20")},
+			podSets:          []testPodSet{{name: kueue.DefaultPodSetName, count: 1, cpu: "2"}},
+			committedVictims: []workload.Reference{workload.NewReference(testNamespace, victimName)},
+			initialMode:      flavorassigner.Fit,
+			schedulingResult: &simulator.SchedulingResult{PodPlacements: simulator.PodPlacements{
+				podKey(kueue.DefaultPodSetName, 0): {Reasons: []string{reasonInsufficientCPU}},
+			}},
+			preemptionResult: &simulator.SchedulingResult{
+				PodPlacements: simulator.PodPlacements{
+					podKey(kueue.DefaultPodSetName, 0): {Node: testNode1},
+				},
+				WaitingForPreemption: true,
+			},
+			wantMode: flavorassigner.DeferredFit,
+			wantFit:  true,
+			wantCalls: []scheduleWorkloadCall{
+				{committedVictims: []workload.Reference{workload.NewReference(testNamespace, victimName)}},
+				{committedVictims: []workload.Reference{workload.NewReference(testNamespace, victimName)}},
+			},
+			wantPodSets: []flavorassigner.PodSetAssignment{{
+				Name:                     kueue.DefaultPodSetName,
+				TopologyAssignment:       onNodes(domain(testNode1, 1)),
+				FlavorAssignmentAttempts: []flavorassigner.FlavorAssignmentAttempt{{Flavor: testFlavor, Mode: flavorassigner.Fit}},
 			}},
 		},
 		"initial assignment fits quota, ScheduleWorkload fails initially but succeeds with preemption: demotes to Preempt and fits": {
@@ -1048,7 +1158,7 @@ func TestPlan(t *testing.T) {
 			ctx := ctrllog.IntoContext(t.Context(), log)
 			snapshot := newTestSnapshot(ctx, t, log, tc.flavorQuotas...)
 			testSim := &testSimulator{
-				SchedulerSimulator: snapshot.SchedulerSimulator,
+				SchedulerSimulator: snapshot.DeepSimulator,
 				failAddCPGAt:       tc.failAddCPGAt,
 				failAddPGAt:        tc.failAddPGAt,
 				removeErr:          tc.removeErr,
@@ -1070,7 +1180,14 @@ func TestPlan(t *testing.T) {
 					testSim.steps = append(testSim.steps, firstStep, firstStep)
 				}
 			}
-			snapshot.SchedulerSimulator = testSim
+			snapshot.DeepSimulator = testSim
+			if len(tc.committedVictims) > 0 {
+				victims := make([]*workload.Info, 0, len(tc.committedVictims))
+				for _, key := range tc.committedVictims {
+					victims = append(victims, snapshot.ClusterQueue(testCQ).Workloads[key])
+				}
+				snapshot.AddCommittedVictims(ctx, victims...)
+			}
 
 			var podSets []kueue.PodSet
 			for _, ps := range tc.podSets {
@@ -1198,8 +1315,8 @@ func TestPlanVirtualPodGroupsHierarchy(t *testing.T) {
 	log := testr.New(t)
 	ctx := ctrllog.IntoContext(t.Context(), log)
 	snapshot := newTestSnapshot(ctx, t, log, cpuQuota(testFlavor, "20"))
-	testSim := &testSimulator{SchedulerSimulator: snapshot.SchedulerSimulator}
-	snapshot.SchedulerSimulator = testSim
+	testSim := &testSimulator{SchedulerSimulator: snapshot.DeepSimulator}
+	snapshot.DeepSimulator = testSim
 
 	podSetGroup := "group1"
 	wlObj := utiltestingapi.MakeWorkload(incomingName, testNamespace).
@@ -1308,6 +1425,7 @@ func TestPlan_PreemptionStrategies(t *testing.T) {
 			enableFairSharing: false,
 			cqs: []*kueue.ClusterQueue{
 				utiltestingapi.MakeClusterQueue(testCQ).
+					Annotation(kueue.PreferredAssignmentPlannerAnnotation, string(kueue.KubeSchedulerDeepIntegration)).
 					Cohort("cohort").
 					Preemption(kueue.ClusterQueuePreemption{
 						WithinClusterQueue:  kueue.PreemptionPolicyLowerPriority,
@@ -1322,12 +1440,14 @@ func TestPlan_PreemptionStrategies(t *testing.T) {
 						Obj()).
 					Obj(),
 				utiltestingapi.MakeClusterQueue("borrower-cq").
+					Annotation(kueue.PreferredAssignmentPlannerAnnotation, string(kueue.KubeSchedulerDeepIntegration)).
 					Cohort("cohort").
 					ResourceGroup(*utiltestingapi.MakeFlavorQuotas(testFlavor).
 						Resource(corev1.ResourceCPU, "0", "4").
 						Obj()).
 					Obj(),
 				utiltestingapi.MakeClusterQueue("lender-cq").
+					Annotation(kueue.PreferredAssignmentPlannerAnnotation, string(kueue.KubeSchedulerDeepIntegration)).
 					Cohort("cohort").
 					ResourceGroup(*utiltestingapi.MakeFlavorQuotas(testFlavor).
 						Resource(corev1.ResourceCPU, "2").
@@ -1378,6 +1498,7 @@ func TestPlan_PreemptionStrategies(t *testing.T) {
 			enableFairSharing: true,
 			cqs: []*kueue.ClusterQueue{
 				utiltestingapi.MakeClusterQueue(testCQ).
+					Annotation(kueue.PreferredAssignmentPlannerAnnotation, string(kueue.KubeSchedulerDeepIntegration)).
 					Cohort("cohort").
 					Preemption(kueue.ClusterQueuePreemption{
 						ReclaimWithinCohort: kueue.PreemptionPolicyAny,
@@ -1387,6 +1508,7 @@ func TestPlan_PreemptionStrategies(t *testing.T) {
 						Obj()).
 					Obj(),
 				utiltestingapi.MakeClusterQueue("borrower-cq").
+					Annotation(kueue.PreferredAssignmentPlannerAnnotation, string(kueue.KubeSchedulerDeepIntegration)).
 					Cohort("cohort").
 					ResourceGroup(*utiltestingapi.MakeFlavorQuotas(testFlavor).
 						Resource(corev1.ResourceCPU, "0", "4").
@@ -1424,6 +1546,7 @@ func TestPlan_PreemptionStrategies(t *testing.T) {
 			enableFairSharing: true,
 			cqs: []*kueue.ClusterQueue{
 				utiltestingapi.MakeClusterQueue(testCQ).
+					Annotation(kueue.PreferredAssignmentPlannerAnnotation, string(kueue.KubeSchedulerDeepIntegration)).
 					Cohort("cohort").
 					Preemption(kueue.ClusterQueuePreemption{
 						ReclaimWithinCohort: kueue.PreemptionPolicyAny,
@@ -1433,6 +1556,7 @@ func TestPlan_PreemptionStrategies(t *testing.T) {
 						Obj()).
 					Obj(),
 				utiltestingapi.MakeClusterQueue("borrower-cq").
+					Annotation(kueue.PreferredAssignmentPlannerAnnotation, string(kueue.KubeSchedulerDeepIntegration)).
 					Cohort("cohort").
 					ResourceGroup(*utiltestingapi.MakeFlavorQuotas(testFlavor).
 						Resource(corev1.ResourceCPU, "0", "4").
@@ -1476,6 +1600,7 @@ func TestPlan_PreemptionStrategies(t *testing.T) {
 			enableFairSharing: true,
 			cqs: []*kueue.ClusterQueue{
 				utiltestingapi.MakeClusterQueue(testCQ).
+					Annotation(kueue.PreferredAssignmentPlannerAnnotation, string(kueue.KubeSchedulerDeepIntegration)).
 					Cohort("cohort").
 					FairWeight(resource.MustParse("2")).
 					Preemption(kueue.ClusterQueuePreemption{
@@ -1487,6 +1612,7 @@ func TestPlan_PreemptionStrategies(t *testing.T) {
 						Obj()).
 					Obj(),
 				utiltestingapi.MakeClusterQueue("cq-b").
+					Annotation(kueue.PreferredAssignmentPlannerAnnotation, string(kueue.KubeSchedulerDeepIntegration)).
 					Cohort("cohort").
 					FairWeight(resource.MustParse("1")).
 					ResourceGroup(*utiltestingapi.MakeFlavorQuotas(testFlavor).
@@ -1572,10 +1698,10 @@ func TestPlan_PreemptionStrategies(t *testing.T) {
 			}
 
 			testSim := &testSimulator{
-				SchedulerSimulator: snapshot.SchedulerSimulator,
+				SchedulerSimulator: snapshot.DeepSimulator,
 				steps:              tc.simulationSteps,
 			}
-			snapshot.SchedulerSimulator = testSim
+			snapshot.DeepSimulator = testSim
 
 			wl := workload.NewInfo(log, utiltestingapi.MakeWorkload(incomingName, testNamespace).
 				Priority(incomingPriority).
@@ -1626,6 +1752,157 @@ func TestPlan_PreemptionStrategies(t *testing.T) {
 			}
 			if freeCapacityAfter := freeCapacity(t, snapshot); freeCapacityAfter != freeCapacityBefore {
 				t.Errorf("Plan() modified snapshot TAS free capacity: before %s, after %s", freeCapacityBefore, freeCapacityAfter)
+			}
+		})
+	}
+}
+
+func TestPlanPlacedPods(t *testing.T) {
+	flavorToleration := corev1.Toleration{
+		Key:      "example.com/gpu",
+		Operator: corev1.TolerationOpExists,
+	}
+	podKey0 := podKey(kueue.DefaultPodSetName, 0)
+
+	cases := map[string]struct {
+		steps          []simulationStep
+		wantPlacedNode string
+		wantMode       flavorassigner.FlavorAssignmentMode
+	}{
+		"Fit populates PlacedPods with node, flavor tolerations, and cleared SchedulingGroup": {
+			steps: []simulationStep{{
+				podPlacements: simulator.PodPlacements{
+					podKey0: {Node: testNode1},
+				},
+			}},
+			wantPlacedNode: testNode1,
+			wantMode:       flavorassigner.Fit,
+		},
+		"NoFit leaves PlacedPods empty": {
+			steps: []simulationStep{{
+				podPlacements: simulator.PodPlacements{
+					podKey0: {Reasons: []string{"Insufficient cpu"}},
+				},
+			}},
+			wantMode: flavorassigner.NoFit,
+		},
+		"SimulateEmpty fallback leaves PlacedPods empty": {
+			steps: []simulationStep{
+				// Initial scheduleWithoutPreemption fails -> demotes to Preempt.
+				{
+					podPlacements: simulator.PodPlacements{
+						podKey0: {Reasons: []string{"Insufficient cpu"}},
+					},
+				},
+				// No preemption candidates exist -> SimulateEmpty fallback places on testNode1.
+				{
+					podPlacements: simulator.PodPlacements{
+						podKey0: {Node: testNode1},
+					},
+				},
+			},
+			wantMode: flavorassigner.Preempt,
+		},
+	}
+
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			features.SetFeatureGatesDuringTest(t, map[featuregate.Feature]bool{
+				features.SchedulerLibraryDeepIntegration: true,
+			})
+			log := testr.New(t)
+			ctx := ctrllog.IntoContext(t.Context(), log)
+
+			simFactory, err := wascache.NewWASSimulatorFactory(ctx, nil)
+			if err != nil {
+				t.Fatalf("NewWASSimulatorFactory failed: %v", err)
+			}
+			cache := schdcache.New(utiltesting.NewFakeClient(), schdcache.WithSimulatorFactory(simFactory))
+			cache.AddOrUpdateResourceFlavor(log, utiltestingapi.MakeResourceFlavor(testFlavor).
+				NodeLabel("tas", testFlavor).
+				Toleration(flavorToleration).
+				TopologyName("topology").
+				Obj())
+			cache.AddOrUpdateTopology(log, utiltestingapi.MakeTopology("topology").Levels(testBlockLabel, corev1.LabelHostname).Obj())
+			cache.TASCache().SyncNode(testingnode.MakeNode(testNode1).
+				Label("tas", testFlavor).
+				Label(testBlockLabel, testBlock).
+				Label(corev1.LabelHostname, testNode1).
+				StatusAllocatable(corev1.ResourceList{
+					corev1.ResourceCPU:  resource.MustParse(testNodeCPUs),
+					corev1.ResourcePods: resource.MustParse("32"),
+				}).
+				Ready().
+				Obj())
+			cq := utiltestingapi.MakeClusterQueue(testCQ).
+				Annotation(kueue.PreferredAssignmentPlannerAnnotation, string(kueue.KubeSchedulerDeepIntegration)).
+				ResourceGroup(*utiltestingapi.MakeFlavorQuotas(testFlavor).Resource(corev1.ResourceCPU, testNodeCPUs).Obj()).
+				Preemption(kueue.ClusterQueuePreemption{WithinClusterQueue: kueue.PreemptionPolicyLowerPriority}).
+				Obj()
+			if err := cache.AddClusterQueue(ctx, cq); err != nil {
+				t.Fatalf("adding ClusterQueue: %v", err)
+			}
+
+			snapshot, err := cache.Snapshot(ctx)
+			if err != nil {
+				t.Fatalf("building snapshot: %v", err)
+			}
+			testSim := &testSimulator{
+				SchedulerSimulator: snapshot.DeepSimulator,
+				steps:              tc.steps,
+			}
+			snapshot.DeepSimulator = testSim
+
+			wl := workload.NewInfo(log, utiltestingapi.MakeWorkload(incomingName, testNamespace).
+				Priority(incomingPriority).
+				PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 1).
+					RequiredTopologyRequest(corev1.LabelHostname).
+					Request(corev1.ResourceCPU, "4").
+					Obj()).
+				Obj())
+			wl.ClusterQueue = testCQ
+
+			preemptor := preemption.New(
+				utiltesting.NewFakeClient(), workload.Ordering{}, &utiltesting.EventRecorder{}, nil, false,
+				clocktesting.NewFakeClock(time.Now()), nil, preemptexpectations.New(), nil, nil,
+			)
+			assigner := flavorassigner.New(
+				wl, snapshot.ClusterQueue(testCQ), snapshot.ResourceFlavors, false,
+				preemption.NewOracle(preemptor, snapshot), nil,
+				configapi.QuotaCheckBlockUndeclared, resources.NewResourceFormatter(), 0,
+			)
+			initialAssignment := assigner.AssignFlavors(ctx, log, nil)
+
+			planner := NewPlanner(wl, snapshot, preemptor)
+			gotPlan := planner.Plan(ctx, &initialAssignment)
+			if gotPlan.Error != nil {
+				t.Fatalf("Plan() unexpected error: %v", gotPlan.Error)
+			}
+			if gotMode := gotPlan.Assignment.RepresentativeMode(); gotMode != tc.wantMode {
+				t.Errorf("Plan() mode = %v, want %v", gotMode, tc.wantMode)
+			}
+
+			if tc.wantPlacedNode == "" {
+				if len(gotPlan.PlacedPods) != 0 {
+					t.Errorf("Plan() PlacedPods = %d, want 0", len(gotPlan.PlacedPods))
+				}
+				return
+			}
+			if len(gotPlan.PlacedPods) != 1 {
+				t.Fatalf("Plan() PlacedPods = %d, want 1", len(gotPlan.PlacedPods))
+			}
+			placed := gotPlan.PlacedPods[0]
+			if placed.Spec.NodeName != tc.wantPlacedNode {
+				t.Errorf("PlacedPods[0].Spec.NodeName = %q, want %q", placed.Spec.NodeName, tc.wantPlacedNode)
+			}
+			if placed.Spec.SchedulingGroup != nil {
+				t.Errorf("PlacedPods[0].Spec.SchedulingGroup = %v, want nil", placed.Spec.SchedulingGroup)
+			}
+			if placed.Status.Phase != corev1.PodRunning {
+				t.Errorf("PlacedPods[0].Status.Phase = %q, want %q", placed.Status.Phase, corev1.PodRunning)
+			}
+			if !slices.Contains(placed.Spec.Tolerations, flavorToleration) {
+				t.Errorf("PlacedPods[0].Spec.Tolerations = %v, want %v included", placed.Spec.Tolerations, flavorToleration)
 			}
 		})
 	}
