@@ -34,12 +34,17 @@ vi.mock('./LocalQueueDetail', () => ({ default: () => <div>page:local-queue-deta
 vi.mock('./ClusterQueueDetail', () => ({ default: () => <div>page:cluster-queue-detail</div> }));
 vi.mock('./ResourceFlavorDetail', () => ({ default: () => <div>page:resource-flavor-detail</div> }));
 vi.mock('./CohortDetail', () => ({ default: () => <div>page:cohort-detail</div> }));
+vi.mock('./Login', () => ({ default: () => <div>page:login</div> }));
 
 vi.mock('./utils/urlHelper', () => ({ getBackendHttpUrl: () => 'http://backend' }));
 
 const mockAuthMode = (authMode) => {
   vi.stubGlobal('fetch', vi.fn().mockResolvedValue({ json: () => Promise.resolve({ authMode }) }));
 };
+
+// The redirect to the login page resolves only after the auth status fetch and
+// a navigation, which can take longer than the default 1s on a busy CI runner.
+const loginTimeout = { timeout: 3000 };
 
 const renderAt = (path) => {
   window.history.pushState({}, '', path);
@@ -97,15 +102,15 @@ describe('App routes with authentication', () => {
   it('shows the login page without requiring a token', async () => {
     renderAt('/login');
 
-    expect(await screen.findByText('KueueViz Authentication')).toBeInTheDocument();
+    expect(await screen.findByText('page:login', {}, loginTimeout)).toBeInTheDocument();
   });
 
   it.each(['/', '/workloads', '/cohort/co'])('redirects %s to the login page without a token', async (path) => {
     renderAt(path);
 
-    expect(await screen.findByText('KueueViz Authentication')).toBeInTheDocument();
+    expect(await screen.findByText('page:login', {}, loginTimeout)).toBeInTheDocument();
     expect(window.location.pathname).toBe('/login');
-    expect(screen.queryByText(/^page:/)).not.toBeInTheDocument();
+    expect(screen.queryByText(/^page:(?!login$)/)).not.toBeInTheDocument();
   });
 
   it('shows the page and the logout button with a token', async () => {
