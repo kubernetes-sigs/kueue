@@ -218,15 +218,20 @@ def install(name, version, destination):
     identity = f"{version} {goos}/{goarch}"
     LOG.debug("Installing %s %s for %s/%s into %s", name, version, goos, goarch, destination)
     if destination.is_file() and os.access(destination, os.X_OK) and marker.is_file():
-        digest = binary_digest(destination)
-        if marker_matches(marker, identity, digest):
-            LOG.info("Reusing %s %s for %s/%s", name, version, goos, goarch)
-            return
-        if marker_matches(marker, identity, digest, source=True):
-            LOG.debug("Checking cached source build for %s", name)
-            install_source(name, version, destination)
-            marker.write_text(marker_contents(identity, binary_digest(destination), source=True))
-            return
+        try:
+            digest = binary_digest(destination)
+        except OSError as error:
+            # A cached executable may be runnable but unreadable; reinstall it.
+            LOG.debug("Could not read cached binary %s: %s", destination, error)
+        else:
+            if marker_matches(marker, identity, digest):
+                LOG.info("Reusing %s %s for %s/%s", name, version, goos, goarch)
+                return
+            if marker_matches(marker, identity, digest, source=True):
+                LOG.debug("Checking cached source build for %s", name)
+                install_source(name, version, destination)
+                marker.write_text(marker_contents(identity, binary_digest(destination), source=True))
+                return
     LOG.info("Downloading %s %s for %s/%s", name, version, goos, goarch)
     try:
         binary = release_binary(name, version, goos, goarch)
@@ -243,7 +248,8 @@ def install(name, version, destination):
         staged.write_bytes(binary)
         staged.chmod(0o755)
         shutil.move(staged, destination)
-    marker.write_text(marker_contents(identity, binary_digest(destination)))
+    # Hash this download, not a destination another installer may have replaced.
+    marker.write_text(marker_contents(identity, hashlib.sha256(binary).hexdigest()))
     LOG.info("Installed %s %s into %s", name, version, destination)
 
 

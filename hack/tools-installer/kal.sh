@@ -43,7 +43,7 @@ fi
 
 # The custom builder runs in golangci-lint's module; keep Kueue's selected Go toolchain.
 toolchain=$("$go_cmd" env GOVERSION)
-(cd "$config_dir" && "$@" GOTOOLCHAIN="$toolchain" "$linter" custom --version "$version")
+(cd "$config_dir" && GOTOOLCHAIN="$toolchain" "$@" "$linter" custom --version "$version")
 mv "$config_dir/bin/golangci-lint-kube-api-linter" "$binary"
 digest=$(sha256 "$binary") || { echo "Could not calculate SHA-256 for $binary" >&2; exit 1; }
 printf '%s\n%s\n' "$identity" "$digest" > "$marker"

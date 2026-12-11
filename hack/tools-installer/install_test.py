@@ -86,6 +86,53 @@ class InstallTest(unittest.TestCase):
             release.assert_called_once_with("kind", "v1", "linux", "amd64")
             self.assertEqual(binary.read_bytes(), b"reinstalled")
 
+    def test_unreadable_cached_binary_is_a_cache_miss(self):
+        with tempfile.TemporaryDirectory() as temp, patch.object(installer.subprocess, "check_output", return_value="linux\namd64\n"):
+            binary = Path(temp) / "kind"
+            binary.write_bytes(b"cached binary")
+            binary.chmod(0o111)
+            marker = binary.with_name("kind.release-version")
+            marker.write_text("v1 linux/amd64\n")
+            # Mock the read failure so the test also exercises it when run as root.
+            with patch.object(installer, "binary_digest", side_effect=PermissionError("unreadable binary")), patch.object(installer, "release_binary", return_value=b"reinstalled") as release:
+                installer.install("kind", "v1", binary)
+            release.assert_called_once_with("kind", "v1", "linux", "amd64")
+            self.assertEqual(binary.read_bytes(), b"reinstalled")
+            self.assertEqual(marker.read_text(), installer.marker_contents(
+                "v1 linux/amd64", hashlib.sha256(b"reinstalled").hexdigest()
+            ))
+
+    def test_release_marker_matches_download_when_destination_is_replaced(self):
+        with tempfile.TemporaryDirectory() as temp, patch.object(installer.subprocess, "check_output", return_value="linux\namd64\n"):
+            binary = Path(temp) / "kind"
+            move = shutil.move
+
+            def replace_after_move(source, destination):
+                move(source, destination)
+                destination.write_bytes(b"concurrent installation")
+
+            with patch.object(installer, "release_binary", return_value=b"verified download") as release:
+                with patch.object(installer.shutil, "move", side_effect=replace_after_move):
+                    installer.install("kind", "v1", binary)
+                marker = binary.with_name("kind.release-version")
+                self.assertEqual(binary.read_bytes(), b"concurrent installation")
+                self.assertEqual(marker.read_text(), installer.marker_contents(
+                    "v1 linux/amd64", hashlib.sha256(b"verified download").hexdigest()
+                ))
+                installer.install("kind", "v1", binary)
+                self.assertEqual(release.call_count, 2)
+                self.assertEqual(binary.read_bytes(), b"verified download")
+
+    def test_source_digest_failure_does_not_write_release_marker(self):
+        with tempfile.TemporaryDirectory() as temp, patch.object(installer.subprocess, "check_output", return_value="linux\namd64\n"):
+            binary = Path(temp) / "kind"
+            failure = PermissionError("unreadable source binary")
+            with patch.object(installer, "release_binary", side_effect=installer.NoReleaseBinary("unavailable")), patch.object(installer, "install_source"), patch.object(installer, "binary_digest", side_effect=failure):
+                with self.assertRaises(PermissionError) as raised:
+                    installer.install("kind", "v1", binary)
+            self.assertIs(raised.exception, failure)
+            self.assertFalse(binary.with_name("kind.release-version").exists())
+
     def test_undecodable_marker_is_a_cache_miss(self):
         with tempfile.TemporaryDirectory() as temp, patch.object(installer.subprocess, "check_output", return_value="linux\namd64\n"):
             binary = Path(temp) / "kind"
@@ -695,8 +742,14 @@ else:
 
     def test_custom_linter_preserves_build_and_move_failures(self):
         """Keep build and move failures distinct from checksum failures."""
-        for stage, exit_code in (("build", 23), ("move", 42)):
-            with self.subTest(stage=stage), tempfile.TemporaryDirectory() as temp:
+        cases = {
+            "build failure with wrapper": ("build", 23, "env"),
+            "move failure with wrapper": ("move", 42, "env"),
+            "build failure without wrapper": ("build", 23, ""),
+            "move failure without wrapper": ("move", 42, ""),
+        }
+        for name, (stage, exit_code, retry) in cases.items():
+            with self.subTest(name=name), tempfile.TemporaryDirectory() as temp:
                 root = Path(temp)
                 config = root / "hack/testing/kal-linter/.custom-gcl.yaml"
                 config.parent.mkdir(parents=True)
@@ -708,6 +761,7 @@ else:
                 linter = root / "bin/golangci-lint"
                 linter.write_text('''#!/bin/sh
 if [ "$1" = version ]; then echo test-linter; exit 0; fi
+[ "${GOTOOLCHAIN:-}" = go1.27.0 ] || exit 24
 echo "custom build invoked" >&2
 exit "$KAL_TEST_BUILD_EXIT"
 ''')
@@ -723,14 +777,15 @@ exit "$KAL_TEST_BUILD_EXIT"
                     "GOLANGCI_LINT_VERSION := v9.9.9\n"
                     f"include {Path(__file__).resolve().parents[1] / 'make/deps.mk'}\n"
                 )
-                env = {
-                    **os.environ,
-                    "KAL_TEST_BUILD_EXIT": "23" if stage == "build" else "0",
-                    "PATH": f"{root}{os.pathsep}{os.environ['PATH']}",
-                }
+                # Exercise isolation from the caller's command-line Make overrides.
+                with patch.dict(os.environ, {"MAKEFLAGS": "GO_CMD=false"}):
+                    env = nested_make_env(
+                        KAL_TEST_BUILD_EXIT="23" if stage == "build" else "0",
+                        PATH=f"{root}{os.pathsep}{os.environ['PATH']}",
+                    )
                 env.pop("BASH_ENV", None)
                 result = subprocess.run(
-                    ["make", "-s", "-o", "golangci-lint", "NETWORK_INSTALL_RETRY=env", "golangci-lint-kal"],
+                    ["make", "-s", "-o", "golangci-lint", f"NETWORK_INSTALL_RETRY={retry}", "golangci-lint-kal"],
                     cwd=root, env=env, capture_output=True, text=True,
                 )
                 self.assertNotEqual(result.returncode, 0)
