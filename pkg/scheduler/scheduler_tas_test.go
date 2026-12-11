@@ -724,7 +724,8 @@ func TestScheduleForTAS(t *testing.T) {
 			clusterQueues:   []kueue.ClusterQueue{defaultClusterQueue},
 			workloads:       replacedWorkloads,
 			featureGates:    map[featuregate.Feature]bool{features.TASResidualPodAccounting: true},
-			wantLeft:        map[kueue.ClusterQueueReference][]workload.Reference{"tas-main": {"default/incoming"}},
+			// incoming is not a preemptor, so it does not keep the head of its ClusterQueue.
+			wantInadmissibleLeft: map[kueue.ClusterQueueReference][]workload.Reference{"tas-main": {"default/incoming"}},
 			wantEvents: []utiltesting.EventRecord{
 				utiltesting.MakeEventRecord("default", "incoming", kueue.WorkloadQuotaReservedReasonWaitingForPreemptedWorkloads, corev1.EventTypeWarning).
 					Message("Workload will fit after bound Pods from released TAS reservations terminate or are deleted").Obj(),

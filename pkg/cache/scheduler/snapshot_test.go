@@ -66,7 +66,17 @@ var snapCmpOpts = cmp.Options{
 	cmpopts.IgnoreUnexported(hierarchy.ClusterQueue[*CohortSnapshot]{}),
 	cmpopts.IgnoreUnexported(hierarchy.Manager[*ClusterQueueSnapshot, *CohortSnapshot]{}),
 	cmpopts.IgnoreFields(metav1.Condition{}, "LastTransitionTime"),
-	cmpopts.IgnoreFields(Snapshot{}, "SchedulerSimulator", "NativeNodeEvaluator", "DRAChecker", "hostnameLeafTASFlavors", "nodesSnapshot", "candidateOrderCache", "residualTASPods"),
+	cmpopts.IgnoreFields(
+		Snapshot{},
+		"SchedulerSimulator",
+		"NativeNodeEvaluator",
+		"DRAChecker",
+		"hostnameLeafTASFlavors",
+		"nodesSnapshot",
+		"candidateOrderCache",
+		"residualTASPods",
+		"stuckResidualTASPodCutoff",
+	),
 	cmpopts.IgnoreFields(ClusterQueueSnapshot{}, "released"),
 }
 
