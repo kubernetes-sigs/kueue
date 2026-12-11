@@ -98,6 +98,14 @@ type ClusterQueueSnapshot struct {
 
 	flavorsForProvReqACs sets.Set[kueue.ResourceFlavorReference]
 	hasMultiKueueAC      bool
+
+	// This cycle's admissions, for topology spreading. Kept out of Workloads
+	// so preemption candidates don't change. A readmission counts only while
+	// its key is in Workloads, so a simulated removal stops counting it.
+	// Workload slices replaced this cycle are no longer counted.
+	admittedThisCycle       map[workload.Reference]*kueue.Workload
+	readmittedThisCycle     map[workload.Reference]*kueue.Workload
+	replacedSlicesThisCycle sets.Set[workload.Reference]
 }
 
 // RGByResource returns the ResourceGroup which contains capacity
