@@ -1010,19 +1010,12 @@ var _ = ginkgo.Describe("Provisioning", ginkgo.Label("controller:provisioning", 
 		})
 
 		ginkgo.It("Should not create a provisioning request when the check is added to the ClusterQueue of an admitted workload", func() {
-			setClusterQueueChecks := func(checks ...kueue.AdmissionCheckReference) {
+			ginkgo.By("Removing the check from the ClusterQueue", func() {
 				gomega.Eventually(func(g gomega.Gomega) {
 					g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(cq), cq)).To(gomega.Succeed())
 					cq.Spec.AdmissionChecksStrategy = nil
-					if len(checks) > 0 {
-						cq.Spec.AdmissionChecksStrategy = utiltestingapi.MakeClusterQueue("").AdmissionChecks(checks...).Obj().Spec.AdmissionChecksStrategy
-					}
 					g.Expect(k8sClient.Update(ctx, cq)).To(gomega.Succeed())
 				}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
-			}
-
-			ginkgo.By("Removing the check from the ClusterQueue", func() {
-				setClusterQueueChecks()
 				gomega.Eventually(func(g gomega.Gomega) {
 					g.Expect(k8sClient.Get(ctx, wlKey, &updatedWl)).To(gomega.Succeed())
 					g.Expect(updatedWl.Status.AdmissionChecks).To(gomega.BeEmpty())
@@ -1037,7 +1030,11 @@ var _ = ginkgo.Describe("Provisioning", ginkgo.Label("controller:provisioning", 
 			})
 
 			ginkgo.By("Adding the check to the ClusterQueue", func() {
-				setClusterQueueChecks(kueue.AdmissionCheckReference(ac.Name))
+				gomega.Eventually(func(g gomega.Gomega) {
+					g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(cq), cq)).To(gomega.Succeed())
+					cq.Spec.AdmissionChecksStrategy = utiltestingapi.MakeClusterQueue("").AdmissionChecks(kueue.AdmissionCheckReference(ac.Name)).Obj().Spec.AdmissionChecksStrategy
+					g.Expect(k8sClient.Update(ctx, cq)).To(gomega.Succeed())
+				}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
 			})
 
 			ginkgo.By("Checking that the check is ready", func() {

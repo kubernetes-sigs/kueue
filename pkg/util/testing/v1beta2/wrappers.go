@@ -1981,6 +1981,10 @@ func (pr *ProvisioningRequestWrapper) Obj() *autoscaling.ProvisioningRequest {
 	return &pr.ProvisioningRequest
 }
 
+func (pr *ProvisioningRequestWrapper) Clone() *ProvisioningRequestWrapper {
+	return &ProvisioningRequestWrapper{ProvisioningRequest: *pr.DeepCopy()}
+}
+
 func (pr *ProvisioningRequestWrapper) UID(uid types.UID) *ProvisioningRequestWrapper {
 	pr.ProvisioningRequest.UID = uid
 	return pr
