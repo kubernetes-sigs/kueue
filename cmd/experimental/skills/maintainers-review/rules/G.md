@@ -59,17 +59,18 @@ performance caveat; benchmarks are not a hard prerequisite.
 ### MR-G6 Keep existing users working across upgrades, downgrades and gate changes
 
 Follow [deleted-backwards-compatibility-code][compat-code]. In addition, set the bar by
-stage, as the Kubernetes deprecation policy does: Alpha features and APIs
+stage, as the [Kubernetes deprecation policy][k8s-deprecation] does: Alpha features and APIs
 may change with no migration, and a bug fix wins over Alpha compatibility; anything past
 Alpha never breaks in a patch release, and breaking a Beta behaviour takes a new field or
 mode. Say what happens to objects created by the previous version, and to objects a
 feature created when its gate is turned off or Kueue is downgraded to the previous minor:
 admitted charges are kept, nothing gets stuck, and recovery code runs outside the gated
-block. Keep cleanup code for old state for at least two releases, keep a replaced flag or
-field working for one release, and make a new default map to today's behaviour. New
-startup validation must load every config that loads today, unless the refusal is gated
-(MR-G5, MR-I5). Treat renames of user-facing
-resources as breaking, in a dedicated PR. Retire a CRD version in steps: storage first,
+block. Keep cleanup code for old state for at least two releases. Keep a deprecated field
+working while its API version is supported, and remove it only in a new API version.
+Deprecate a flag as that policy says for its stage. Make a new default map to today's
+behaviour. New startup validation must load every config that loads today, unless the
+refusal is gated (MR-G5, MR-I5). Treat renames of user-facing resources as breaking, in a
+dedicated PR. Retire a CRD version in steps: storage first,
 then `served: false`, then removal.
 
 ### MR-G7 Plan the exit of every feature gate
@@ -102,3 +103,4 @@ semantics, say so in the help text.
 [feature-gated-code]: ../../reviewer/feature-gated-code/SKILL.md
 [gate-interaction]: ../../reviewer/buggy-behavior/feature-gate-interaction-bugs/SKILL.md
 [compat-code]: ../../reviewer/buggy-behavior/deleted-backwards-compatibility-code/SKILL.md
+[k8s-deprecation]: https://kubernetes.io/docs/reference/deprecation-policy/
