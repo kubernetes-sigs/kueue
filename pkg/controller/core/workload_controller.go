@@ -1636,6 +1636,8 @@ func (r *WorkloadReconciler) handleCreate(ctx context.Context, e event.TypedCrea
 	log := r.logger().WithValues("workload", klog.KObj(e.Object), "localQueue", klog.KRef(e.Object.Namespace, string(e.Object.Spec.QueueName)), "status", status)
 	log.V(3).Info("Workload create event")
 
+	// A finished Parent can still have pending Variants, which count under its labels.
+	r.queues.UpdateConcurrentAdmissionParentLabels(e.Object)
 	if status == workload.StatusFinished {
 		r.queues.AddFinishedWorkload(e.Object)
 		return true
@@ -1727,6 +1729,9 @@ func (r *WorkloadReconciler) handleUpdate(ctx context.Context, e event.TypedUpda
 
 	active := workload.IsActive(wl)
 	wlKey := workload.Key(wl)
+	// A Parent keeps counting its pending Variants under its labels also after one of them is admitted.
+	r.queues.UpdateConcurrentAdmissionParentLabels(wl)
+
 	onHold := workload.IsOnHold(wl)
 
 	switch {

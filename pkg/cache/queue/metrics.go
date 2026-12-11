@@ -131,10 +131,19 @@ func reportLQPendingWorkloads(m *Manager, lq *LocalQueue) {
 		if cq := m.getClusterQueueLockless(lq.ClusterQueue); cq != nil {
 			active, inadmissible = cq.PendingBreakdownInLocalQueue(lq.Key)
 		} else {
+			// Without its ClusterQueue, every workload of the LocalQueue is inadmissible.
+			// The Parents are counted by the same parentCounts as in a ClusterQueue, built from the items.
 			active, inadmissible = metrics.NewLabelValsTracker(), metrics.NewLabelValsTracker()
+			counts := newParentCounts(m.customLabels, m.parentLabels)
 			for _, wInfo := range lq.items {
 				metrics.TrackWorkload(m.customLabels, inadmissible, wInfo.Obj)
+				counts.countVariant(false, wInfo)
 			}
+			// Each Parent is recounted once, so the label set of an unknown Parent is chosen once rather than once per Variant.
+			counts.refreshAll()
+			counts.replaceVariants(active, inadmissible)
+			// The label sets of the Variants replaced by their Parents can drop to zero, and must not be reported.
+			active, inadmissible = copyNonZero(active), copyNonZero(inadmissible)
 		}
 		if !cqActive {
 			inadmissible = metrics.MergedTracker(inadmissible, active)
@@ -150,7 +159,7 @@ func reportLQPendingWorkloads(m *Manager, lq *LocalQueue) {
 		if cq := m.getClusterQueueLockless(lq.ClusterQueue); cq != nil {
 			active, inadmissible = cq.PendingInLocalQueue(lq.Key)
 		} else {
-			inadmissible = len(lq.items)
+			inadmissible = lq.pendingCount()
 		}
 		if !cqActive {
 			inadmissible += active

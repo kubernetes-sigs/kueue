@@ -19,6 +19,7 @@ package queue
 import (
 	"sync"
 
+	config "sigs.k8s.io/kueue/apis/config/v1beta2"
 	"sigs.k8s.io/kueue/pkg/metrics"
 	utilqueue "sigs.k8s.io/kueue/pkg/util/queue"
 	"sigs.k8s.io/kueue/pkg/workload"
@@ -47,9 +48,15 @@ type localQueueCounts struct {
 	// inadmissible.
 	activeVariants       map[utilqueue.LocalQueueReference]map[workload.Reference]int
 	inadmissibleVariants map[utilqueue.LocalQueueReference]map[workload.Reference]int
+	// parentLabels holds the label values of the Parent Workloads, and may be nil.
+	parentLabels *parentLabels
+	// parentCounts count each Parent once per LocalQueue, so the pending breakdown is a copy rather than a walk over the Parents.
+	// A LocalQueue has Parent counts only while it holds pending Variants and Workload custom labels are configured.
+	parentCounts map[utilqueue.LocalQueueReference]*parentCounts
 }
 
-func newLocalQueueCounts(cl *metrics.CustomLabels) *localQueueCounts {
+// newLocalQueueCounts returns empty counts, whose Parents count under the label values in parents, which may be nil.
+func newLocalQueueCounts(cl *metrics.CustomLabels, parents *parentLabels) *localQueueCounts {
 	return &localQueueCounts{
 		customLabels: cl,
 		active:       make(map[utilqueue.LocalQueueReference]*metrics.LabelValsTracker),
@@ -57,10 +64,25 @@ func newLocalQueueCounts(cl *metrics.CustomLabels) *localQueueCounts {
 
 		activeVariants:       make(map[utilqueue.LocalQueueReference]map[workload.Reference]int),
 		inadmissibleVariants: make(map[utilqueue.LocalQueueReference]map[workload.Reference]int),
+
+		parentLabels: parents,
+		parentCounts: make(map[utilqueue.LocalQueueReference]*parentCounts),
 	}
 }
 
-func (c *localQueueCounts) track(trackers map[utilqueue.LocalQueueReference]*metrics.LabelValsTracker, variants map[utilqueue.LocalQueueReference]map[workload.Reference]int, wInfo *workload.Info) {
+// counts returns the trackers and the per-Parent Variant counts of the active status when active is true, and of the inadmissible status otherwise.
+func (c *localQueueCounts) counts(active bool) (
+	map[utilqueue.LocalQueueReference]*metrics.LabelValsTracker,
+	map[utilqueue.LocalQueueReference]map[workload.Reference]int,
+) {
+	if active {
+		return c.active, c.activeVariants
+	}
+	return c.inadmissible, c.inadmissibleVariants
+}
+
+func (c *localQueueCounts) track(active bool, wInfo *workload.Info) {
+	trackers, variants := c.counts(active)
 	lqRef := utilqueue.KeyFromWorkload(wInfo.Obj)
 	tracker, ok := trackers[lqRef]
 	if !ok {
@@ -68,15 +90,28 @@ func (c *localQueueCounts) track(trackers map[utilqueue.LocalQueueReference]*met
 		trackers[lqRef] = tracker
 	}
 	metrics.TrackWorkload(c.customLabels, tracker, wInfo.Obj)
-	if key := variantParentKey(wInfo); key != "" {
-		if variants[lqRef] == nil {
-			variants[lqRef] = make(map[workload.Reference]int)
-		}
-		variants[lqRef][key]++
+	key := variantParentKey(wInfo)
+	if key == "" {
+		return
 	}
+	if variants[lqRef] == nil {
+		variants[lqRef] = make(map[workload.Reference]int)
+	}
+	variants[lqRef][key]++
+	// The Parent counts would count nothing without Workload custom labels, so the LocalQueue gets none.
+	if !c.customLabels.KindConfigured(config.SourceKindWorkload) {
+		return
+	}
+	counts := c.parentCounts[lqRef]
+	if counts == nil {
+		counts = newParentCounts(c.customLabels, c.parentLabels)
+		c.parentCounts[lqRef] = counts
+	}
+	counts.track(active, wInfo)
 }
 
-func (c *localQueueCounts) untrack(trackers map[utilqueue.LocalQueueReference]*metrics.LabelValsTracker, variants map[utilqueue.LocalQueueReference]map[workload.Reference]int, wInfo *workload.Info) {
+func (c *localQueueCounts) untrack(active bool, wInfo *workload.Info) {
+	trackers, variants := c.counts(active)
 	lqRef := utilqueue.KeyFromWorkload(wInfo.Obj)
 	tracker, ok := trackers[lqRef]
 	if !ok {
@@ -92,30 +127,46 @@ func (c *localQueueCounts) untrack(trackers map[utilqueue.LocalQueueReference]*m
 			delete(variants, lqRef)
 		}
 	}
+	if counts := c.parentCounts[lqRef]; counts != nil {
+		counts.untrack(active, wInfo)
+		if len(counts.counted) == 0 {
+			delete(c.parentCounts, lqRef)
+		}
+	}
+}
+
+// refreshParent recounts the Parent key in every LocalQueue after its label values changed.
+// A refresh keeps a Parent counted while it has pending Variants, so no LocalQueue loses all its Parents here.
+func (c *localQueueCounts) refreshParent(key workload.Reference) {
+	c.rwm.Lock()
+	defer c.rwm.Unlock()
+	for _, counts := range c.parentCounts {
+		counts.refresh(key)
+	}
 }
 
 func (c *localQueueCounts) addActive(wInfo *workload.Info) {
 	c.rwm.Lock()
 	defer c.rwm.Unlock()
-	c.track(c.active, c.activeVariants, wInfo)
+	c.track(true, wInfo)
 }
 
 func (c *localQueueCounts) removeActive(wInfo *workload.Info) {
 	c.rwm.Lock()
 	defer c.rwm.Unlock()
-	c.untrack(c.active, c.activeVariants, wInfo)
+	c.untrack(true, wInfo)
 }
 
 func (c *localQueueCounts) addInadmissible(wInfo *workload.Info) {
 	c.rwm.Lock()
 	defer c.rwm.Unlock()
-	c.track(c.inadmissible, c.inadmissibleVariants, wInfo)
+	c.track(false, wInfo)
 }
 
 func (c *localQueueCounts) removeInadmissible(wInfo *workload.Info) {
 	c.rwm.Lock()
 	defer c.rwm.Unlock()
-	c.untrack(c.inadmissible, c.inadmissibleVariants, wInfo)
+	c.untrack(false, wInfo)
 }
 
 // updateActive replaces oldInfo with newInfo in the active counts; oldInfo may
@@ -125,31 +176,31 @@ func (c *localQueueCounts) updateActive(oldInfo, newInfo *workload.Info) {
 	c.rwm.Lock()
 	defer c.rwm.Unlock()
 	if oldInfo != nil {
-		c.untrack(c.active, c.activeVariants, oldInfo)
+		c.untrack(true, oldInfo)
 	}
-	c.track(c.active, c.activeVariants, newInfo)
+	c.track(true, newInfo)
 }
 
 // updateInadmissible replaces oldInfo with newInfo in the inadmissible counts.
 func (c *localQueueCounts) updateInadmissible(oldInfo, newInfo *workload.Info) {
 	c.rwm.Lock()
 	defer c.rwm.Unlock()
-	c.untrack(c.inadmissible, c.inadmissibleVariants, oldInfo)
-	c.track(c.inadmissible, c.inadmissibleVariants, newInfo)
+	c.untrack(false, oldInfo)
+	c.track(false, newInfo)
 }
 
 func (c *localQueueCounts) moveToActive(wInfo *workload.Info) {
 	c.rwm.Lock()
 	defer c.rwm.Unlock()
-	c.untrack(c.inadmissible, c.inadmissibleVariants, wInfo)
-	c.track(c.active, c.activeVariants, wInfo)
+	c.untrack(false, wInfo)
+	c.track(true, wInfo)
 }
 
 func (c *localQueueCounts) moveToInadmissible(wInfo *workload.Info) {
 	c.rwm.Lock()
 	defer c.rwm.Unlock()
-	c.untrack(c.active, c.activeVariants, wInfo)
-	c.track(c.inadmissible, c.inadmissibleVariants, wInfo)
+	c.untrack(true, wInfo)
+	c.track(false, wInfo)
 }
 
 // pendingInLocalQueue returns the number of active and inadmissible pending
@@ -171,11 +222,21 @@ func (c *localQueueCounts) pendingInLocalQueue(lqRef utilqueue.LocalQueueReferen
 }
 
 // pendingBreakdownInLocalQueue returns copies of the active and inadmissible
-// trackers of the LocalQueue. Active includes inflight workloads.
+// trackers of the LocalQueue, counting each Parent once.
+// Active includes inflight workloads.
 func (c *localQueueCounts) pendingBreakdownInLocalQueue(lqRef utilqueue.LocalQueueReference) (*metrics.LabelValsTracker, *metrics.LabelValsTracker) {
 	c.rwm.RLock()
 	defer c.rwm.RUnlock()
-	return copyNonZero(c.active[lqRef]), copyNonZero(c.inadmissible[lqRef])
+	counts := c.parentCounts[lqRef]
+	if counts == nil {
+		// Without Variants there is nothing to replace, so one copy is enough.
+		return copyNonZero(c.active[lqRef]), copyNonZero(c.inadmissible[lqRef])
+	}
+	active, inadmissible := metrics.Copy(c.active[lqRef]), metrics.Copy(c.inadmissible[lqRef])
+	// The active counts already include the inflight Variants.
+	// The LocalQueue metric clears all its series before reporting, so the zero counts of removed label sets don't matter.
+	counts.replaceVariants(active, inadmissible)
+	return copyNonZero(active), copyNonZero(inadmissible)
 }
 
 // copyNonZero copies the tracker without the label values whose count dropped

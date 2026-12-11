@@ -197,6 +197,9 @@ type Manager struct {
 	// Once the Evicted condition is observed by scheduler the expectation
 	// can be removed - the expectation is satisfied.
 	preemptionExpectations *expectations.Store
+
+	// parentLabels keeps the Workload custom label values of the ConcurrentAdmission Parents, for the pending metrics.
+	parentLabels *parentLabels
 }
 
 // NewManager is a factory for cache.queue.Manager. For tests,
@@ -221,6 +224,7 @@ func NewManager(client client.Client, checker StatusChecker, requeuer inadmissib
 		AfsUsageLedger:         queueafs.NewAfsUsageLedger(),
 		requeuer:               requeuer,
 		resourceFormatter:      resources.NewResourceFormatter(),
+		parentLabels:           newParentLabels(),
 	}
 	for _, option := range options {
 		option(m)
@@ -357,7 +361,7 @@ func (m *Manager) AddClusterQueue(ctx context.Context, cq *kueue.ClusterQueue) e
 	if afs.Enabled(m.admissionFairSharingConfig) {
 		afsUsageLedger = m.AfsUsageLedger
 	}
-	cqImpl, err := newClusterQueue(ctx, cq, m.customLabels, m.workloadOrdering, m.admissionFairSharingConfig, afsUsageLedger)
+	cqImpl, err := newClusterQueue(ctx, cq, m.customLabels, m.workloadOrdering, m.admissionFairSharingConfig, afsUsageLedger, withParentLabels(m.parentLabels))
 	if err != nil {
 		return err
 	}
@@ -830,6 +834,43 @@ func (m *Manager) AddOrUpdateWorkloadWithoutLock(ctx context.Context, log logr.L
 	return nil
 }
 
+// UpdateConcurrentAdmissionParentLabels records the Workload custom label values of the Parent wl, under which the pending metrics count its Variants.
+// When they change, it reports the pending workloads of every queue that holds a Variant of wl.
+func (m *Manager) UpdateConcurrentAdmissionParentLabels(wl *kueue.Workload) {
+	if !features.Enabled(features.ConcurrentAdmission) || !concurrentadmission.IsParent(wl) || !m.customLabels.KindConfigured(config.SourceKindWorkload) {
+		return
+	}
+	// parentLabels has its own lock, so an update that leaves the label values unchanged, such as a status update, does not take the manager lock.
+	// Storing before the manager lock is safe: every recount reads the stored values and replaces what the Parent was counted under,
+	// so a recount that runs in between already uses the new values, and the one below repeats it.
+	if !m.parentLabels.store(m.customLabels, wl) {
+		return
+	}
+	m.Lock()
+	defer m.Unlock()
+	m.reportParentQueues(workload.Key(wl))
+}
+
+// reportParentQueues recounts the Parent key after its label values changed, and reports the pending workloads, in every queue that counts a pending Variant of it.
+// The ClusterQueues are selected by their own Variant counts, because a checked out Variant leaves its LocalQueue while it still counts as pending.
+// A ClusterQueue without a pending Variant of the Parent has none in its LocalQueues either, so it has nothing to recount.
+// Must be called with the lock held.
+func (m *Manager) reportParentQueues(key workload.Reference) {
+	for cqRef, cq := range m.hm.ClusterQueues() {
+		if !cq.hasPendingVariantsOf(key) {
+			continue
+		}
+		cq.refreshParent(key)
+		reportPendingWorkloads(m, cqRef)
+	}
+	// A LocalQueue whose ClusterQueue does not exist yet reports from its own items.
+	for _, q := range m.localQueues {
+		if q.variantsPerParent[key] != 0 && m.hm.ClusterQueue(q.ClusterQueue) == nil {
+			reportLQPendingWorkloads(m, q)
+		}
+	}
+}
+
 // RequeueWorkload requeues the workload ensuring that the queue and the
 // workload still exist in the client cache and not admitted. It won't
 // requeue if the workload is already in the queue (possible if the workload was updated).
@@ -974,6 +1015,11 @@ func (m *Manager) DeleteAndForgetWorkload(log logr.Logger, wlKey workload.Refere
 	m.Lock()
 	defer m.Unlock()
 	m.deleteAndForgetWorkloadWithoutLock(log, wlKey)
+	// Only a deleted Parent forgets its label values, not one that moved to another LocalQueue.
+	// A Parent is not queued, so the deletion above does not report the queues that count its Variants.
+	if m.parentLabels.delete(wlKey) {
+		m.reportParentQueues(wlKey)
+	}
 }
 
 // Deletes the workload from local/cluster queue and purges queue assignment caching.
