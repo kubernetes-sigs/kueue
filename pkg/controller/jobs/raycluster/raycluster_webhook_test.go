@@ -858,6 +858,52 @@ func TestValidateUpdate(t *testing.T) {
 			}.ToAggregate(),
 			featureGates: map[featuregate.Feature]bool{features.WorkloadLevelWaitForPodsReady: true},
 		},
+		"unchanged partial-preemption min-retained-count annotation is not re-validated on update": {
+			oldJob: testingrayutil.MakeCluster("job", "ns").
+				Queue("queue").
+				NodeAnnotation(rayv1.WorkerNode, kueueconstants.PodSetPartialPreemptionMinRetainedCountAnnotation, "-1").
+				Obj(),
+			newJob: testingrayutil.MakeCluster("job", "ns").
+				Queue("queue").
+				Suspend(true).
+				NodeAnnotation(rayv1.WorkerNode, kueueconstants.PodSetPartialPreemptionMinRetainedCountAnnotation, "-1").
+				Obj(),
+			wantErr:      nil,
+			featureGates: map[featuregate.Feature]bool{features.PartialPreemption: true},
+		},
+		"changed partial-preemption min-retained-count annotation is rejected on update": {
+			oldJob: testingrayutil.MakeCluster("job", "ns").
+				Queue("queue").
+				NodeAnnotation(rayv1.WorkerNode, kueueconstants.PodSetPartialPreemptionMinRetainedCountAnnotation, "1").
+				Obj(),
+			newJob: testingrayutil.MakeCluster("job", "ns").
+				Queue("queue").
+				NodeAnnotation(rayv1.WorkerNode, kueueconstants.PodSetPartialPreemptionMinRetainedCountAnnotation, "-1").
+				Obj(),
+			wantErr: field.ErrorList{
+				field.Invalid(
+					workerGroupSpecsPath.Index(0).Child("template", "metadata", "annotations").Key(kueueconstants.PodSetPartialPreemptionMinRetainedCountAnnotation),
+					"-1", "must be a non-negative integer",
+				),
+			}.ToAggregate(),
+			featureGates: map[featuregate.Feature]bool{features.PartialPreemption: true},
+		},
+		"unchanged partial-preemption min-retained-count annotation is rejected when job gains a queue": {
+			oldJob: testingrayutil.MakeCluster("job", "ns").
+				NodeAnnotation(rayv1.WorkerNode, kueueconstants.PodSetPartialPreemptionMinRetainedCountAnnotation, "-1").
+				Obj(),
+			newJob: testingrayutil.MakeCluster("job", "ns").
+				Queue("queue").
+				NodeAnnotation(rayv1.WorkerNode, kueueconstants.PodSetPartialPreemptionMinRetainedCountAnnotation, "-1").
+				Obj(),
+			wantErr: field.ErrorList{
+				field.Invalid(
+					workerGroupSpecsPath.Index(0).Child("template", "metadata", "annotations").Key(kueueconstants.PodSetPartialPreemptionMinRetainedCountAnnotation),
+					"-1", "must be a non-negative integer",
+				),
+			}.ToAggregate(),
+			featureGates: map[featuregate.Feature]bool{features.PartialPreemption: true},
+		},
 	}
 
 	for name, tc := range testcases {
