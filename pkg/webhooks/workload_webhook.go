@@ -181,14 +181,10 @@ func validatePodSet(ps, oldPs *kueue.PodSet, path *field.Path) field.ErrorList {
 
 	// validate metadata labels and annotations
 	if features.Enabled(features.WorkloadValidationForPodSetMetadata) {
-		// A Workload stored before Kueue validated PodSet template metadata, or
-		// while this feature gate was disabled, may already hold invalid labels or
-		// annotations. Refusing them on every update would block the updates that
-		// write a condition, deactivate, or drop the finalizer, so on update each
-		// map is validated only when it differs from the one in the old PodSet with
-		// the same name. The comparison is per map, not per entry, because
-		// ValidateAnnotations also limits the total size of the map: an update that
-		// changes a legacy map must leave the whole map valid.
+		// On update, validate a labels or annotations map only when it differs
+		// from the one in the old PodSet of the same name (see ValidateWorkload).
+		// Compare whole maps, not entries, because ValidateAnnotations also limits
+		// the total size of the map: a changed map must be valid as a whole.
 		if oldPs == nil || !maps.Equal(ps.Template.Labels, oldPs.Template.Labels) {
 			allErrs = append(allErrs, metav1validation.ValidateLabels(ps.Template.Labels, path.Child("template", "metadata", "labels"))...)
 		}
