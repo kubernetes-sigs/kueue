@@ -46,6 +46,7 @@ type PendingWorkloads struct {
 	// Invariant: a pending workload is tracked in at most one of active workloads heap,
 	// inadmissible workloads list, or inflight at any time, and contributes to
 	// pendingResourcesTotal exactly once while in active workloads heap or inadmissible workloads list.
+	// The Variants of a ConcurrentAdmission Parent contribute once together, see variantResources.
 	// All transitions between these places must go through the helpers next to
 	// addPendingResources (pushActiveIfNotPresent, pushOrUpdateActive,
 	// removeActive, insertInadmissible, removeInadmissible,
@@ -77,11 +78,18 @@ type PendingWorkloads struct {
 	variantParents *variantParentCounts
 
 	// pendingResourcesTotal is the incremental sum of TotalRequests across workloads
-	// in active workloads heap and inadmissible workloads list (not inflight). Updated at each mutation site so
+	// in active workloads heap and inadmissible workloads list (not inflight), counting the
+	// requests of a ConcurrentAdmission Parent once across its Variants. Updated at each mutation site so
 	// pendingResources() is O(1) rather than O(N).
 	// Configured resources are seeded at 0 by Update() so they appear in metrics
 	// even when no workloads are pending; stale zero entries are pruned on Update().
 	pendingResourcesTotal map[corev1.ResourceName]resources.Amount
+
+	// variantResources counts the requests of each ConcurrentAdmission Parent
+	// once across its Variants in pendingResourcesTotal. The requests of a
+	// Parent whose Variants are all inflight are outside pendingResourcesTotal,
+	// and PendingResources() adds them.
+	variantResources *variantPendingResources
 
 	// localQueueCounts tracks the pending workloads per LocalQueue.
 	localQueueCounts *localQueueCounts
@@ -135,9 +143,11 @@ func (p *PendingWorkloads) PopActive() *workload.Info {
 
 	wl := p.active.Pop()
 	metrics.UntrackWorkload(p.customLabels, p.activeTracker, wl.Obj)
+	// Record the checkout first, so the requests of the Parent of a Variant are
+	// kept when its last pending Variant leaves.
+	p.setInflight(wl)
 	p.subtractPendingResources(wl)
 	wl.LastEvaluatedGeneration = wl.Obj.Generation
-	p.setInflight(wl)
 	return wl
 }
 
@@ -277,24 +287,40 @@ func (p *PendingWorkloads) RebuildActiveHeap() {
 	p.active.Init()
 }
 
-func (p *PendingWorkloads) addPendingResources(wInfo *workload.Info) {
+func addRequests(total map[corev1.ResourceName]resources.Amount, wInfo *workload.Info) {
 	for _, ps := range wInfo.TotalRequests {
 		if ps.Requests != nil {
 			ps.Requests.ForEach(func(name corev1.ResourceName, q resources.Amount) {
-				p.pendingResourcesTotal[name] = p.pendingResourcesTotal[name].Add(q)
+				total[name] = total[name].Add(q)
 			})
 		}
 	}
 }
 
-func (p *PendingWorkloads) subtractPendingResources(wInfo *workload.Info) {
+func subtractRequests(total map[corev1.ResourceName]resources.Amount, wInfo *workload.Info) {
 	for _, ps := range wInfo.TotalRequests {
 		if ps.Requests != nil {
 			ps.Requests.ForEach(func(name corev1.ResourceName, q resources.Amount) {
-				p.pendingResourcesTotal[name] = p.pendingResourcesTotal[name].Sub(q)
+				total[name] = total[name].Sub(q)
 			})
 		}
 	}
+}
+
+func (p *PendingWorkloads) addPendingResources(wInfo *workload.Info) {
+	if key := variantParentKey(wInfo); key != "" {
+		p.variantResources.addPending(p.pendingResourcesTotal, key, wInfo)
+		return
+	}
+	addRequests(p.pendingResourcesTotal, wInfo)
+}
+
+func (p *PendingWorkloads) subtractPendingResources(wInfo *workload.Info) {
+	if key := variantParentKey(wInfo); key != "" {
+		p.variantResources.removePending(p.pendingResourcesTotal, key)
+		return
+	}
+	subtractRequests(p.pendingResourcesTotal, wInfo)
 }
 
 // UpdateConfiguredResources seeds pendingResourcesTotal with 0 for newly configured
@@ -354,20 +380,19 @@ func (p *PendingWorkloads) MoveToInadmissible(key workload.Reference, wInfo *wor
 
 // PendingResources returns the total resources requested by all pending workloads,
 // aggregated by resource name. Pending workloads have not yet been assigned to flavors.
+// The requests of a ConcurrentAdmission Parent are counted once, however many
+// of its Variants are pending.
 func (p *PendingWorkloads) PendingResources() map[corev1.ResourceName]resources.Amount {
 	p.RLock()
 	defer p.RUnlock()
 
 	result := maps.Clone(p.pendingResourcesTotal)
 	for _, wl := range p.inflight {
-		for _, ps := range wl.TotalRequests {
-			if ps.Requests != nil {
-				ps.Requests.ForEach(func(name corev1.ResourceName, q resources.Amount) {
-					result[name] = result[name].Add(q)
-				})
-			}
+		if variantParentKey(wl) == "" {
+			addRequests(result, wl)
 		}
 	}
+	p.variantResources.addInflightParents(result, p.inflight)
 	return result
 }
 
@@ -474,6 +499,7 @@ func (p *PendingWorkloads) clearInflight(ref workload.Reference) {
 		p.schedulingHashes.removeInflight(wInfo)
 		p.variantParents.removeInflight(wInfo)
 		p.localQueueCounts.removeActive(wInfo)
+		p.variantResources.removeInflight(variantParentKey(wInfo))
 	}
 }
 
@@ -481,6 +507,7 @@ func (p *PendingWorkloads) setInflight(wl *workload.Info) {
 	p.inflight[workloadKey(wl)] = wl
 	p.schedulingHashes.moveActiveToInflight(wl)
 	p.variantParents.moveActiveToInflight(wl)
+	p.variantResources.addInflight(variantParentKey(wl))
 }
 
 func (p *PendingWorkloads) addActive(wInfo *workload.Info) bool {
