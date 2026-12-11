@@ -719,7 +719,6 @@ func TestScheduleForTAS(t *testing.T) {
 			resourceFlavors: []kueue.ResourceFlavor{defaultTASFlavor},
 			clusterQueues:   []kueue.ClusterQueue{defaultClusterQueue},
 			workloads:       replacedWorkloads,
-			featureGates:    map[featuregate.Feature]bool{features.TASResidualPodAccounting: true},
 			wantLeft:        map[kueue.ClusterQueueReference][]workload.Reference{"tas-main": {"default/incoming"}},
 			wantEvents: []utiltesting.EventRecord{
 				utiltesting.MakeEventRecord("default", "incoming", kueue.WorkloadQuotaReservedReasonWaitingForPreemptedWorkloads, corev1.EventTypeWarning).
@@ -733,7 +732,6 @@ func TestScheduleForTAS(t *testing.T) {
 			resourceFlavors: []kueue.ResourceFlavor{defaultTASFlavor},
 			clusterQueues:   []kueue.ClusterQueue{defaultClusterQueue},
 			workloads:       replacedWorkloads,
-			featureGates:    map[featuregate.Feature]bool{features.TASResidualPodAccounting: true},
 			wantNewAssignments: map[workload.Reference]kueue.Admission{
 				"default/incoming": *utiltestingapi.MakeAdmission("tas-main").PodSets(
 					utiltestingapi.MakePodSetAssignment("one").Assignment(corev1.ResourceCPU, "tas-default", "1000m").
