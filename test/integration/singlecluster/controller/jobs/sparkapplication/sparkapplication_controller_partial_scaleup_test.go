@@ -179,6 +179,48 @@ var _ = ginkgo.Describe("SparkApplication with partial replica scale-up for elas
 		expectSparkAppSuspended(ctx, k8sClient, testSparkApp, false)
 	})
 
+	ginkgo.It("Should partially admit the first workload down to the minimum start count", func() {
+		ginkgo.By("another sparkapplication taking 2 of the 4 pods: 1 driver + 1 executor")
+		blocker := testingsparkapplication.MakeSparkApplication("blocker", ns.Name).
+			Queue(localQueue.Name).
+			ExecutorInstances(1).
+			Obj()
+		behavioral.MustCreate(ctx, k8sClient, blocker)
+		blockerWl := &behavioral.ExpectWorkloadsInNamespace(ctx, k8sClient, ns.Name, 1)[0]
+		behavioral.ExpectWorkloadsToBeAdmitted(ctx, k8sClient, blockerWl)
+
+		// The driver starts with 3 executors: 1 driver + 3 executors = 4 pods, while only 2 are free.
+		// The SparkApplication is created suspended, as the webhook does in production.
+		testSparkApp := testingsparkapplication.MakeSparkApplication("foo", ns.Name).
+			Suspend(true).
+			Annotation(workloadslicing.EnabledAnnotationKey, workloadslicing.EnabledAnnotationValue).
+			Annotation(constants.ElasticJobScaleUpStrategyAnnotationKey, constants.ElasticJobScaleUpStrategyPartial).
+			ExecutorSchedulingGates(corev1.PodSchedulingGate{Name: kueue.ElasticJobSchedulingGate}).
+			ExecutorAnnotation(constants.PodSetPartialScaleUpMinStartCountAnnotation, "1").
+			Queue(localQueue.Name).
+			ExecutorInstances(3).
+			DynamicAllocation(&sparkv1beta2.DynamicAllocation{Enabled: true, MinExecutors: new(int32(1)), MaxExecutors: new(int32(3))}).
+			Obj()
+		behavioral.MustCreate(ctx, k8sClient, testSparkApp)
+
+		ginkgo.By("the first workload is admitted with the 1 executor that fits")
+		// The scale-up probe for the full request can appear right after the admission, so the
+		// first workload is the one that replaces no other slice.
+		var wl *kueue.Workload
+		gomega.Eventually(func(g gomega.Gomega) {
+			wls := &kueue.WorkloadList{}
+			g.Expect(k8sClient.List(ctx, wls, client.InNamespace(ns.Name))).Should(gomega.Succeed())
+			idx := slices.IndexFunc(wls.Items, func(w kueue.Workload) bool {
+				_, found := w.Annotations[workloadslicing.WorkloadSliceReplacementFor]
+				return w.Name != blockerWl.Name && !found
+			})
+			g.Expect(idx).ShouldNot(gomega.Equal(-1))
+			wl = &wls.Items[idx]
+		}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
+		behavioral.ExpectPodSetAdmittedCount(ctx, k8sClient, wl, executorPodSetName, 1)
+		expectSparkAppSuspended(ctx, k8sClient, testSparkApp, false)
+	})
+
 	ginkgo.It("Should update a pending scale-up probe when the executors drop below its minCount", func() {
 		testSparkApp := testingsparkapplication.MakeSparkApplication("foo", ns.Name).
 			Annotation(workloadslicing.EnabledAnnotationKey, workloadslicing.EnabledAnnotationValue).
@@ -240,7 +282,7 @@ var _ = ginkgo.Describe("SparkApplication with partial replica scale-up for elas
 
 	// https://github.com/kubernetes-sigs/kueue/issues/19524
 	// After an eviction a SparkApplication asks for its initial executors again, while the minCount stays lowered.
-	// The slice is then admitted partially and a scale-up probe is created for the suspended app.
+	// A minimum start count of 1 lets the slice be admitted partially, and a scale-up probe is created for the suspended app.
 	ginkgo.It("Should start the app on the partially readmitted slice after a scale-down below its initial executors and an eviction", func() {
 		ginkgo.By("the cluster queue lets a higher-priority workload preempt a lower-priority one")
 		gomega.Eventually(func(g gomega.Gomega) {
@@ -257,6 +299,7 @@ var _ = ginkgo.Describe("SparkApplication with partial replica scale-up for elas
 			Annotation(workloadslicing.EnabledAnnotationKey, workloadslicing.EnabledAnnotationValue).
 			Annotation(constants.ElasticJobScaleUpStrategyAnnotationKey, constants.ElasticJobScaleUpStrategyPartial).
 			ExecutorSchedulingGates(corev1.PodSchedulingGate{Name: kueue.ElasticJobSchedulingGate}).
+			ExecutorAnnotation(constants.PodSetPartialScaleUpMinStartCountAnnotation, "1").
 			Queue(localQueue.Name).
 			ExecutorInstances(1).
 			DynamicAllocation(&sparkv1beta2.DynamicAllocation{

@@ -2122,6 +2122,11 @@ func (r *JobReconciler) updateWorkloadToMatchJob(ctx context.Context, job Generi
 	newWl.Spec.PriorityBoost = wl.Spec.PriorityBoost
 	wl.Spec = newWl.Spec
 	PropagatePartialPreemptionAnnotation(job.Object(), wl)
+	if ElasticPartialScaleUpEnabled(job) {
+		metav1.SetMetaDataAnnotation(&wl.ObjectMeta, constants.ElasticJobScaleUpStrategyAnnotationKey, constants.ElasticJobScaleUpStrategyPartial)
+	} else {
+		delete(wl.Annotations, constants.ElasticJobScaleUpStrategyAnnotationKey)
+	}
 	if err = r.client.Update(ctx, wl); err != nil {
 		return nil, fmt.Errorf("updating existed workload: %w", err)
 	}
@@ -2397,6 +2402,9 @@ func prepareWorkloadSlice(ctx context.Context, clnt client.Client, job GenericJo
 	// associated Job object. This is particularly useful in contexts such as the
 	// MultiKueue workload controller, where the Job may not be immediately available.
 	metav1.SetMetaDataAnnotation(&wl.ObjectMeta, workloadslicing.EnabledAnnotationKey, workloadslicing.EnabledAnnotationValue)
+	if ElasticPartialScaleUpEnabled(job) {
+		metav1.SetMetaDataAnnotation(&wl.ObjectMeta, constants.ElasticJobScaleUpStrategyAnnotationKey, constants.ElasticJobScaleUpStrategyPartial)
+	}
 
 	// Lookup existing slice for a given job.
 	workloadSlices, err := workloadslicing.FindNotFinishedWorkloads(ctx, clnt, job.Object(), job.GVK())

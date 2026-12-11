@@ -359,6 +359,39 @@ func TestReconcileGenericJob(t *testing.T) {
 				GenerateWorkloadNameWithExtra(testJobName, types.UID(testJobName), testGVK, "7-scale-up-probe-3"),
 			},
 		},
+		"elastic job with the partial scale-up strategy creates a workload with the strategy annotation": {
+			featureGates: map[featuregate.Feature]bool{
+				features.ElasticJobsViaWorkloadSlicesWithPartialReplicaScaleUp: true,
+			},
+			req:     baseReq,
+			job:     elasticJob.DeepCopy(),
+			podSets: basePodSets,
+			wantWorkloads: []kueue.Workload{
+				*baseWl.Clone().Name("job-test-job-3991b").
+					Annotations(map[string]string{
+						workloadslicing.EnabledAnnotationKey:                  workloadslicing.EnabledAnnotationValue,
+						kueue.WorkloadSliceNameAnnotation:                     "job-test-job-3991b",
+						kueueconstants.ElasticJobScaleUpStrategyAnnotationKey: kueueconstants.ElasticJobScaleUpStrategyPartial,
+					}).
+					Obj(),
+			},
+		},
+		"elastic job with the partial scale-up strategy creates a workload without the strategy annotation when the feature is disabled": {
+			featureGates: map[featuregate.Feature]bool{
+				features.ElasticJobsViaWorkloadSlicesWithPartialReplicaScaleUp: false,
+			},
+			req:     baseReq,
+			job:     elasticJob.DeepCopy(),
+			podSets: basePodSets,
+			wantWorkloads: []kueue.Workload{
+				*baseWl.Clone().Name("job-test-job-3991b").
+					Annotations(map[string]string{
+						workloadslicing.EnabledAnnotationKey: workloadslicing.EnabledAnnotationValue,
+						kueue.WorkloadSliceNameAnnotation:    "job-test-job-3991b",
+					}).
+					Obj(),
+			},
+		},
 		"propagate partial preemption annotations to workload": {
 			featureGates: map[featuregate.Feature]bool{features.ElasticJobsViaWorkloadSlices: false},
 			req:          baseReq,
@@ -387,6 +420,60 @@ func TestReconcileGenericJob(t *testing.T) {
 			},
 			wantWorkloads: []kueue.Workload{
 				*baseWl.Clone().Name("job-test-job-1").ResourceVersion("2").Obj(),
+			},
+		},
+		"update workload to match job adds the partial scale-up strategy annotation": {
+			featureGates: map[featuregate.Feature]bool{
+				features.ElasticJobsViaWorkloadSlicesWithPartialReplicaScaleUp: true,
+			},
+			req:     baseReq,
+			job:     elasticJob.DeepCopy(),
+			podSets: basePodSets,
+			objs: []client.Object{
+				baseWl.Clone().Name("job-test-job-1").
+					Annotations(map[string]string{
+						workloadslicing.EnabledAnnotationKey: workloadslicing.EnabledAnnotationValue,
+						kueue.WorkloadSliceNameAnnotation:    "job-test-job-1",
+					}).
+					PodSets(*utiltestingapi.MakePodSet("old", 2).Obj()).
+					Obj(),
+			},
+			wantWorkloads: []kueue.Workload{
+				*baseWl.Clone().Name("job-test-job-1").ResourceVersion("2").
+					Annotations(map[string]string{
+						workloadslicing.EnabledAnnotationKey:                  workloadslicing.EnabledAnnotationValue,
+						kueue.WorkloadSliceNameAnnotation:                     "job-test-job-1",
+						kueueconstants.ElasticJobScaleUpStrategyAnnotationKey: kueueconstants.ElasticJobScaleUpStrategyPartial,
+					}).
+					Obj(),
+			},
+		},
+		"update workload to match job removes the partial scale-up strategy annotation after a switch to atomic": {
+			featureGates: map[featuregate.Feature]bool{
+				features.ElasticJobsViaWorkloadSlicesWithPartialReplicaScaleUp: true,
+			},
+			req: baseReq,
+			job: elasticJob.Clone().
+				SetAnnotation(kueueconstants.ElasticJobScaleUpStrategyAnnotationKey, kueueconstants.ElasticJobScaleUpStrategyAtomic).
+				Obj(),
+			podSets: basePodSets,
+			objs: []client.Object{
+				baseWl.Clone().Name("job-test-job-1").
+					Annotations(map[string]string{
+						workloadslicing.EnabledAnnotationKey:                  workloadslicing.EnabledAnnotationValue,
+						kueue.WorkloadSliceNameAnnotation:                     "job-test-job-1",
+						kueueconstants.ElasticJobScaleUpStrategyAnnotationKey: kueueconstants.ElasticJobScaleUpStrategyPartial,
+					}).
+					PodSets(*utiltestingapi.MakePodSet("old", 2).Obj()).
+					Obj(),
+			},
+			wantWorkloads: []kueue.Workload{
+				*baseWl.Clone().Name("job-test-job-1").ResourceVersion("2").
+					Annotations(map[string]string{
+						workloadslicing.EnabledAnnotationKey: workloadslicing.EnabledAnnotationValue,
+						kueue.WorkloadSliceNameAnnotation:    "job-test-job-1",
+					}).
+					Obj(),
 			},
 		},
 		"update workload to match job preserves active=true": {

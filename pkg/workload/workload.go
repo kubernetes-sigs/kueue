@@ -417,7 +417,9 @@ func (i *Info) rebuildTotalRequests(options *InfoOptions) {
 // computeSchedulingHash returns a deterministic hash of the workload's
 // scheduling-relevant shape: effective workload priority, pod spec (via
 // SpecShape), effective count, total and per-Pod requests, minCount,
-// topologyRequest, and the topology-spreading rules and their effective scope.
+// topologyRequest, the topology-spreading rules and their effective scope,
+// the partial scale-up minimum start count, and whether the Workload uses
+// elastic partial scale-up.
 func computeSchedulingHash(log logr.Logger, wl *kueue.Workload, totalRequests []PodSetResources, specs []corev1.PodSpec, spreading map[tas.PodSetGroupKey]*tas.SpreadingSpec) EquivalenceHash {
 	if !features.Enabled(features.SchedulingEquivalenceHashing) {
 		return SchedulingHashUnknown
@@ -437,13 +439,14 @@ func computeSchedulingHash(log logr.Logger, wl *kueue.Workload, totalRequests []
 			spec = &specs[i]
 		}
 		podSetShape := map[string]any{
-			"spec":              utilpod.SpecShape(spec),
-			"count":             effectiveCount,
-			"requests":          resources.ToMap(effectiveRequests),
-			"perPodRequests":    resources.ToMap(perPodRequests),
-			"minCount":          ps.MinCount,
-			"topologyRequest":   ps.TopologyRequest,
-			"topologySpreading": ps.Template.Annotations[kueue.PodSetTopologySpreadingAnnotation],
+			"spec":                        utilpod.SpecShape(spec),
+			"count":                       effectiveCount,
+			"requests":                    resources.ToMap(effectiveRequests),
+			"perPodRequests":              resources.ToMap(perPodRequests),
+			"minCount":                    ps.MinCount,
+			"topologyRequest":             ps.TopologyRequest,
+			"topologySpreading":           ps.Template.Annotations[kueue.PodSetTopologySpreadingAnnotation],
+			"partialScaleUpMinStartCount": ps.Template.Annotations[constants.PodSetPartialScaleUpMinStartCountAnnotation],
 		}
 		if len(spreading) > 0 {
 			group := tas.GroupKeyForPodSet(&ps)
@@ -477,6 +480,10 @@ func computeSchedulingHash(log logr.Logger, wl *kueue.Workload, totalRequests []
 		if val, ok := wl.GetAnnotations()[constants.WorkloadSliceReplacementForAnnotation]; ok {
 			shape["replacementFor"] = val
 		}
+	}
+	// The min-start-count annotation is ignored unless the Workload opted into partial scale-up.
+	if IsElasticPartialScaleUp(wl) {
+		shape["partialScaleUp"] = true
 	}
 	shapeJSON, err := json.Marshal(shape)
 	if err != nil {
@@ -1835,18 +1842,18 @@ func IsElasticWorkload(wl *kueue.Workload) bool {
 }
 
 // MinCountsUsable reports whether PodSet.MinCount is honored for the given Workload, i.e. whether
-// the workload may be partially admitted. MinCount is populated by two independent mechanisms, each
-// with its own feature gate: PartialAdmission (classic, e.g. batch/Job's job-min-parallelism) and
-// ElasticJobsViaWorkloadSlicesWithPartialReplicaScaleUp (elastic partial scale-up).
+// the workload may be partially admitted. MinCount is honored under two feature gates:
+// PartialAdmission (classic, e.g. batch/Job's job-min-parallelism) and, for elastic Workloads,
+// ElasticJobsViaWorkloadSlicesWithPartialReplicaScaleUp.
 //
 // Both the scheduler and the job reconciler must agree on this predicate: the reconciler clears
 // MinCounts it reports as unusable, so a looser check in the scheduler would admit on values the
 // reconciler already erased.
 //
-// The elastic branch cannot narrow further to workloads that actually opted into the "partial"
-// scale-up strategy, because the elastic-job-scale-up-strategy annotation is set on the Job and is
-// not propagated to the Workload. Opting in is instead enforced where MinCount is produced, so an
-// "atomic" workload reaches the scheduler with no MinCount to act on.
+// The elastic branch keeps MinCount on every elastic Workload, not only on those with the "partial"
+// scale-up strategy annotation, so that Workloads created before Kueue copied that annotation, and
+// Workloads that MultiKueue creates from a manager that is not upgraded yet, keep their stored
+// MinCount. The scheduler recognizes elastic partial scale-up with IsElasticPartialScaleUp instead.
 func MinCountsUsable(wl *kueue.Workload) bool {
 	return features.Enabled(features.PartialAdmission) ||
 		(features.Enabled(features.ElasticJobsViaWorkloadSlicesWithPartialReplicaScaleUp) && IsElasticWorkload(wl))

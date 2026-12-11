@@ -20,7 +20,12 @@ import (
 	"errors"
 	"strconv"
 
+	"github.com/go-logr/logr"
+	"k8s.io/klog/v2"
+
+	kueue "sigs.k8s.io/kueue/apis/kueue/v1beta2"
 	"sigs.k8s.io/kueue/pkg/constants"
+	"sigs.k8s.io/kueue/pkg/features"
 )
 
 var errInvalidPartialScaleUpMinStartCount = errors.New("must be a non-negative integer")
@@ -38,4 +43,28 @@ func ParsePartialScaleUpMinStartCount(annotations map[string]string) (*int32, er
 		return nil, errInvalidPartialScaleUpMinStartCount
 	}
 	return new(int32(minStartCount)), nil
+}
+
+// IsElasticPartialScaleUp reports whether the elastic Workload opted into partial scale-up through
+// the "partial" scale-up strategy annotation, which Kueue copies from the job.
+func IsElasticPartialScaleUp(wl *kueue.Workload) bool {
+	return features.Enabled(features.ElasticJobsViaWorkloadSlicesWithPartialReplicaScaleUp) &&
+		IsElasticWorkload(wl) &&
+		wl.Annotations[constants.ElasticJobScaleUpStrategyAnnotationKey] == constants.ElasticJobScaleUpStrategyPartial
+}
+
+// PartialScaleUpMinStartCount returns the number of Pods the PodSet may start with: the minimum
+// start count from its template annotation capped at its count, or its count when the annotation
+// is absent or malformed.
+func PartialScaleUpMinStartCount(log logr.Logger, wl *kueue.Workload, ps *kueue.PodSet) int32 {
+	val, err := ParsePartialScaleUpMinStartCount(ps.Template.Annotations)
+	if err != nil {
+		log.Error(err, "Failed to parse partial scale-up min-start-count annotation, ignoring",
+			"workload", klog.KObj(wl), "podSet", ps.Name)
+		return ps.Count
+	}
+	if val == nil {
+		return ps.Count
+	}
+	return min(ps.Count, *val)
 }
