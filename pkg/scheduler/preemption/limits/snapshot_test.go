@@ -197,6 +197,7 @@ func TestPreemptionLimitsSnapshotNextTimeSlot(t *testing.T) {
 	global := utiltestingalpha.MakePreemptionLimit("global", kueuealpha.GlobalLimitAggregation).
 		WindowSeconds(60)
 	globalOne := global.Clone().Limit(1).Obj()
+	globalTwo := global.Clone().Limit(2).Obj()
 	globalConsumed := policy.ConsumedLimits{"global": policy.NewConsumedLimit(globalOne, policy.GlobalAggregationKey)}
 
 	cases := map[string]struct {
@@ -208,19 +209,37 @@ func TestPreemptionLimitsSnapshotNextTimeSlot(t *testing.T) {
 	}{
 		"earliest active event expires after window": {
 			limits: []kueuealpha.PreemptionLimit{*globalOne},
+			events: events{now.Add(-40 * time.Second)},
+			limit:  "global",
+			want:   new(now.Add(20 * time.Second)),
+		},
+		"events above the limit have to expire too": {
+			limits: []kueuealpha.PreemptionLimit{*globalOne},
+			events: events{now.Add(-40 * time.Second), now.Add(-10 * time.Second)},
+			limit:  "global",
+			want:   new(now.Add(50 * time.Second)),
+		},
+		"lowered limit waits for all but the latest limit-1 events to expire": {
+			limits: []kueuealpha.PreemptionLimit{*globalTwo},
+			events: events{now.Add(-50 * time.Second), now.Add(-40 * time.Second), now.Add(-30 * time.Second), now.Add(-20 * time.Second)},
+			limit:  "global",
+			want:   new(now.Add(30 * time.Second)),
+		},
+		"events below the limit keep the earliest slot time": {
+			limits: []kueuealpha.PreemptionLimit{*global.Clone().Limit(3).Obj()},
 			events: events{now.Add(-40 * time.Second), now.Add(-10 * time.Second)},
 			limit:  "global",
 			want:   new(now.Add(20 * time.Second)),
 		},
 		"later event recorded in snapshot keeps earlier slot time": {
-			limits:   []kueuealpha.PreemptionLimit{*globalOne},
+			limits:   []kueuealpha.PreemptionLimit{*globalTwo},
 			events:   events{now.Add(-20 * time.Second)},
 			recorded: []time.Time{now.Add(5 * time.Second)},
 			limit:    "global",
 			want:     new(now.Add(40 * time.Second)),
 		},
 		"earlier event recorded in snapshot lowers slot time": {
-			limits:   []kueuealpha.PreemptionLimit{*globalOne},
+			limits:   []kueuealpha.PreemptionLimit{*globalTwo},
 			events:   events{now.Add(-10 * time.Second)},
 			recorded: []time.Time{now.Add(-25 * time.Second)},
 			limit:    "global",
