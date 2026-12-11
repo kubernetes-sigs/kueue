@@ -297,10 +297,11 @@ var _ = ginkgo.Describe("SchedulerWithWaitForPodsReady", func() {
 			behavioral.MustCreate(ctx, k8sClient, nextDevWl)
 
 			ginkgo.By("verifying the next dev workload stays pending while the prod workload is not PodsReady")
+			behavioral.ExpectPendingWorkloadsMetric(devClusterQ, 1, 0)
 			gomega.Consistently(func(g gomega.Gomega) {
 				g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(nextDevWl), nextDevWl)).Should(gomega.Succeed())
 				g.Expect(workload.HasQuotaReservation(nextDevWl)).Should(gomega.BeFalse())
-			}, behavioral.ConsistentDuration, behavioral.Interval).Should(gomega.Succeed())
+			}, behavioral.ConsistentDuration, behavioral.ShortInterval).Should(gomega.Succeed())
 
 			ginkgo.By("update the prod workload with PodsReady=True and verify the next dev workload is admitted")
 			integration.SetPodsReadyCondition(ctx, k8sClient, client.ObjectKeyFromObject(prodWl), metav1.ConditionTrue)
