@@ -287,13 +287,13 @@ cd $(PROJECT_DIR)/test/helm && $(GO_CMD) test -count=1 ./...
 endef
 
 define _npm_depcheck_recipe
-$(PROJECT_DIR)/hack/testing/depcheck/verify.sh $(PROJECT_DIR)/cmd/kueueviz/frontend
-$(PROJECT_DIR)/hack/testing/depcheck/verify.sh $(PROJECT_DIR)/test/e2e/kueueviz
+$(PROJECT_DIR)/hack/testing/npm/verify.sh check-unused $(PROJECT_DIR)/cmd/kueueviz/frontend
+$(PROJECT_DIR)/hack/testing/npm/verify.sh check-unused $(PROJECT_DIR)/test/e2e/kueueviz
 endef
 
 define _npm_lint_recipe
-$(PROJECT_DIR)/hack/testing/npm-lint/verify.sh $(PROJECT_DIR)/cmd/kueueviz/frontend
-$(PROJECT_DIR)/hack/testing/npm-lint/verify.sh $(PROJECT_DIR)/test/e2e/kueueviz
+$(PROJECT_DIR)/hack/testing/npm/verify.sh lint $(PROJECT_DIR)/cmd/kueueviz/frontend
+$(PROJECT_DIR)/hack/testing/npm/verify.sh lint $(PROJECT_DIR)/test/e2e/kueueviz
 endef
 
 define _kustomize_build_verify_recipe

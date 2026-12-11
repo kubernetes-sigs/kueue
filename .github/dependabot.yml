@@ -88,9 +88,8 @@ updates:
       - "/hack/releasing/krew-release-bot"
       - "/hack/testing/agnhost"
       - "/hack/testing/cypress"
-      - "/hack/testing/depcheck"
       - "/hack/testing/linkchecker"
-      - "/hack/testing/npm-lint"
+      - "/hack/testing/npm"
       - "/hack/testing/prometheus"
       - "/hack/testing/prometheus-operator"
       - "/hack/testing/ray"
@@ -153,6 +152,12 @@ updates:
           - "vite"
           - "@vitejs/*"
           - "vitest"
+      # @eslint/js requires the matching eslint major; one PR avoids npm ERESOLVE in CI.
+      eslint-stack:
+        patterns:
+          - "eslint"
+          - "@eslint/*"
+          - "eslint-plugin-*"
       all:
         update-types:
           - "minor"
@@ -162,3 +167,6 @@ updates:
           - "vite"
           - "@vitejs/*"
           - "vitest"
+          - "eslint"
+          - "@eslint/*"
+          - "eslint-plugin-*"

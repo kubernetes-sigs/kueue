@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 
-# Copyright 2026 The Kubernetes Authors.
+# Copyright 2025 The Kubernetes Authors.
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
 # you may not use this file except in compliance with the License.
@@ -24,5 +24,6 @@ CURRENT_DIR=$(dirname "${BASH_SOURCE[0]}")
 "${DOCKER}" build \
   --output=type=cacheonly \
   --progress=plain \
+  --build-arg "NPM_SCRIPT=$1" \
   -f "${CURRENT_DIR}/Dockerfile" \
-  "$1"
+  "$2"
