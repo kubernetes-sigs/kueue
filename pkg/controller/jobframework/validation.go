@@ -356,18 +356,15 @@ func validateCreateForMaxExecTime(job GenericJob) field.ErrorList {
 func validateUpdateForMaxExecTime(oldJob, newJob GenericJob) field.ErrorList {
 	newValue, newFound := newJob.Object().GetLabels()[constants.MaxExecTimeSecondsLabel]
 	oldValue, oldFound := oldJob.Object().GetLabels()[constants.MaxExecTimeSecondsLabel]
-	if !newJob.IsSuspended() || !oldJob.IsSuspended() {
-		if oldFound != newFound || oldValue != newValue {
-			return field.ErrorList{field.Invalid(maxExecTimeLabelPath, newValue, apivalidation.FieldImmutableErrorMsg)}
-		}
+	if oldFound == newFound && oldValue == newValue {
 		return nil
 	}
-	if newFound && (!oldFound || newValue != oldValue) {
-		// Only a changed value is validated, so jobs already persisted with an invalid
-		// value stay updatable, e.g. for finalizer removal.
-		return validateCreateForMaxExecTime(newJob)
+	if !newJob.IsSuspended() || !oldJob.IsSuspended() {
+		return field.ErrorList{field.Invalid(maxExecTimeLabelPath, newValue, apivalidation.FieldImmutableErrorMsg)}
 	}
-	return nil
+	// Only a changed value is validated, so jobs already persisted with an invalid
+	// value stay updatable, e.g. for finalizer removal.
+	return validateCreateForMaxExecTime(newJob)
 }
 
 // ValidateImmutablePodGroupPodSpec function is used for serving workloads to ensure no changes are allowed
