@@ -1006,14 +1006,8 @@ valid-pod-1   1/1     Running   0          <unknown>
 				if err != nil {
 					t.Fatalf("Unexpected %s output: %v", tc.podListFormat, err)
 				}
-				if podList.APIVersion != "v1" {
-					t.Errorf("Unexpected apiVersion: %q", podList.APIVersion)
-				}
-				if podList.Kind != "PodList" {
-					t.Errorf("Unexpected kind: %q", podList.Kind)
-				}
-				if len(podList.Items) != len(tc.wantPodListNames) {
-					t.Errorf("Unexpected number of Pods: got %d, want %d", len(podList.Items), len(tc.wantPodListNames))
+				if diff := cmp.Diff(metav1.TypeMeta{APIVersion: "v1", Kind: "PodList"}, podList.TypeMeta); diff != "" {
+					t.Errorf("Unexpected type meta (-want,+got):\n%s", diff)
 				}
 				gotPodNames := make([]string, len(podList.Items))
 				for i := range podList.Items {
@@ -1041,8 +1035,10 @@ valid-pod-1   1/1     Running   0          <unknown>
 				}
 			}
 
-			if tc.wantPodsPath != "" && tc.wantPodsPath != gotPodsPath {
-				t.Errorf("Unexpected pods list path: got %q, want %q", gotPodsPath, tc.wantPodsPath)
+			if tc.wantPodsPath != "" {
+				if diff := cmp.Diff(tc.wantPodsPath, gotPodsPath); diff != "" {
+					t.Errorf("Unexpected pods list path (-want,+got):\n%s", diff)
+				}
 			}
 		})
 	}
