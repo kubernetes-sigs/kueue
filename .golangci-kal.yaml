@@ -81,10 +81,6 @@ linters:
     - text: "optionalfields: field (QueueName|PriorityClassName|PriorityClassSource|ClusterQueue|ParentName|CohortName|QueueingStrategy|LocationType|Description|Policy|WhenCanBorrow|WhenCanPreempt|ReclaimWithinCohort|WithinClusterQueue|Borrowed|Total|PendingWorkloads|ReservingWorkloads|AdmittedWorkloads) should (be a pointer|have the omitempty tag)."
       path: "apis/kueue/v1beta2"
 
-    # Various optional fields intentionally not pointers for alpha API stability before graduation
-    - text: "optionalfields: field ClusterQueueSelector should be a pointer."
-      path: "apis/kueue/v1alpha1"
-
     # Name and Count fields - intentional design decisions
     - text: "(optionalfields|requiredfields): field (Name|Count) should (be a pointer|have the omitempty tag)."
       path: "apis/kueue/"

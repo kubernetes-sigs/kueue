@@ -780,11 +780,11 @@ type PreemptionConfigPreemptionCandidateSelector struct {
   NumericLabels []PreemptionConfigNumericLabelConstraint `json:"numericLabels,omitempty"`
 
   // ClusterQueueSelector defines label selector constraints on candidate ClusterQueues.
-  // Matches all ClusterQueues if not set.
+  // Accepts all if not set.
   //
   // +kubebuilder:default={}
   // +optional
-  ClusterQueueSelector metav1.LabelSelector `json:"clusterQueueSelector,omitempty"`
+  ClusterQueueSelector *metav1.LabelSelector `json:"clusterQueueSelector,omitempty"`
 
   // labelSelector defines label selector constraints on candidate Workloads.
   // Accepts all if not set.

@@ -27,7 +27,7 @@ import (
 func TestClusterQueueLabelFilter_Matches(t *testing.T) {
 	cases := map[string]struct {
 		cq        *schdcache.ClusterQueueSnapshot
-		selector  metav1.LabelSelector
+		selector  *metav1.LabelSelector
 		wantMatch bool
 	}{
 		"matching labels returns true": {
@@ -35,7 +35,7 @@ func TestClusterQueueLabelFilter_Matches(t *testing.T) {
 				Name:   "cq1",
 				Labels: map[string]string{"env": "prod", "team": "batch"},
 			},
-			selector:  metav1.LabelSelector{MatchLabels: map[string]string{"env": "prod"}},
+			selector:  &metav1.LabelSelector{MatchLabels: map[string]string{"env": "prod"}},
 			wantMatch: true,
 		},
 		"non-matching label value returns false": {
@@ -43,7 +43,7 @@ func TestClusterQueueLabelFilter_Matches(t *testing.T) {
 				Name:   "cq1",
 				Labels: map[string]string{"env": "dev"},
 			},
-			selector:  metav1.LabelSelector{MatchLabels: map[string]string{"env": "prod"}},
+			selector:  &metav1.LabelSelector{MatchLabels: map[string]string{"env": "prod"}},
 			wantMatch: false,
 		},
 		"missing required label returns false": {
@@ -51,14 +51,14 @@ func TestClusterQueueLabelFilter_Matches(t *testing.T) {
 				Name:   "cq1",
 				Labels: map[string]string{"team": "batch"},
 			},
-			selector:  metav1.LabelSelector{MatchLabels: map[string]string{"env": "prod"}},
+			selector:  &metav1.LabelSelector{MatchLabels: map[string]string{"env": "prod"}},
 			wantMatch: false,
 		},
 		"ClusterQueue with nil labels returns false": {
 			cq: &schdcache.ClusterQueueSnapshot{
 				Name: "cq1",
 			},
-			selector:  metav1.LabelSelector{MatchLabels: map[string]string{"env": "prod"}},
+			selector:  &metav1.LabelSelector{MatchLabels: map[string]string{"env": "prod"}},
 			wantMatch: false,
 		},
 		"matching matchExpressions returns true": {
@@ -66,7 +66,7 @@ func TestClusterQueueLabelFilter_Matches(t *testing.T) {
 				Name:   "cq1",
 				Labels: map[string]string{"tier": "batch"},
 			},
-			selector: metav1.LabelSelector{
+			selector: &metav1.LabelSelector{
 				MatchExpressions: []metav1.LabelSelectorRequirement{
 					{Key: "tier", Operator: metav1.LabelSelectorOpIn, Values: []string{"batch", "ml"}},
 				},
@@ -78,7 +78,7 @@ func TestClusterQueueLabelFilter_Matches(t *testing.T) {
 				Name:   "cq1",
 				Labels: map[string]string{"tier": "general"},
 			},
-			selector: metav1.LabelSelector{
+			selector: &metav1.LabelSelector{
 				MatchExpressions: []metav1.LabelSelectorRequirement{
 					{Key: "tier", Operator: metav1.LabelSelectorOpIn, Values: []string{"batch", "ml"}},
 				},
