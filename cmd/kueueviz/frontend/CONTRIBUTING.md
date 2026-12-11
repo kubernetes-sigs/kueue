@@ -27,3 +27,13 @@ Run unit tests:
 ```
 make test
 ```
+
+Run ESLint (any warning fails the check, as in CI):
+```
+make lint
+```
+
+Fix the findings ESLint can fix automatically:
+```
+npm run lint:fix
+```

@@ -17,7 +17,6 @@ limitations under the License.
 
 import { afterEach, describe, it, expect, vi } from 'vitest';
 import '@testing-library/jest-dom/vitest';
-import React from 'react';
 import { cleanup, render, screen, within } from '@testing-library/react';
 import { MemoryRouter, Routes, Route } from 'react-router-dom';
 import WorkloadDetail from './WorkloadDetail';

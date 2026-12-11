@@ -8,8 +8,6 @@ export default defineConfig({
     videosFolder: process.env.CYPRESS_VIDEOS_FOLDER || 'cypress/videos',
     specPattern: 'cypress/e2e/**/*.cy.{js,ts}',
     supportFile: false,
-    setupNodeEvents(on, config) {
-    },
   },
 
   component: {
