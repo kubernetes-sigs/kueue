@@ -267,12 +267,18 @@ func runWithOptions(ctx context.Context, args []string, out io.Writer, metricsCe
 		queueOptions = append(queueOptions, qcache.WithAdmissionFairSharing(cfg.AdmissionFairSharing))
 		cacheOptions = append(cacheOptions, schdcache.WithAdmissionFairSharing(cfg.AdmissionFairSharing))
 	}
+	var schedulerConfigMap *configapi.ConfigMapReference
+	if cfg.KubeScheduler != nil {
+		schedulerConfigMap = cfg.KubeScheduler.ConfigMap
+	}
 	if features.Enabled(features.SchedulerLibraryIntegration) {
-		simulatorFactory, err := was.NewWASSimulatorFactory(ctx, mgr.GetConfig())
+		simulatorFactory, err := was.NewWASSimulatorFactory(ctx, mgr.GetConfig(), was.WithSchedulerConfigMap(schedulerConfigMap))
 		if err != nil {
 			return fmt.Errorf("failed to initialize scheduling simulator: %w", err)
 		}
 		cacheOptions = append(cacheOptions, schdcache.WithSimulatorFactory(simulatorFactory))
+	} else if schedulerConfigMap != nil {
+		setupLog.Info("kubeScheduler.configMap is configured but SchedulerLibraryIntegration feature gate is disabled; kubeScheduler.configMap will have no effect")
 	}
 	if draBackedResources != nil {
 		cacheOptions = append(cacheOptions, schdcache.WithDRABackedResources(draBackedResources))

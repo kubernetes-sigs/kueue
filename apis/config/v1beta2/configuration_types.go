@@ -119,6 +119,11 @@ type Configuration struct {
 	// VisibilityServer configures the visibility server.
 	// +optional
 	VisibilityServer *VisibilityServerConfiguration `json:"visibilityServer,omitempty"`
+
+	// KubeScheduler configures kube-scheduler integration options used when
+	// SchedulerLibraryIntegration is enabled.
+	// +optional
+	KubeScheduler *KubeSchedulerOptions `json:"kubeScheduler,omitempty"`
 }
 
 type ControllerManager struct {
@@ -962,4 +967,29 @@ type VisibilityServerConfiguration struct {
 	// Defaults to 8082.
 	// +optional
 	BindPort *int32 `json:"bindPort,omitempty"`
+}
+
+// KubeSchedulerOptions configures the kube-scheduler library integration.
+type KubeSchedulerOptions struct {
+	// ConfigMap references a ConfigMap containing a KubeSchedulerConfiguration
+	// YAML document used by the scheduling simulator.
+	// +optional
+	ConfigMap *ConfigMapReference `json:"configMap,omitempty"`
+}
+
+// ConfigMapReference identifies a key within a ConfigMap.
+type ConfigMapReference struct {
+	// Name is the name of the ConfigMap.
+	// +required
+	Name string `json:"name"`
+
+	// Namespace is the namespace of the ConfigMap.
+	// Defaults to Kueue's namespace if empty.
+	// +optional
+	Namespace string `json:"namespace,omitempty"`
+
+	// Key is the data key in the ConfigMap containing the KubeSchedulerConfiguration YAML.
+	// Defaults to "config.yaml" if empty.
+	// +optional
+	Key string `json:"key,omitempty"`
 }

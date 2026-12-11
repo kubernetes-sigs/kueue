@@ -5263,3 +5263,62 @@ func TestValidateAdmissionFairSharingErrorValues(t *testing.T) {
 		})
 	}
 }
+
+func TestValidateKubeScheduler(t *testing.T) {
+	cases := map[string]struct {
+		opts      *configapi.KubeSchedulerOptions
+		wantField string
+		wantType  field.ErrorType
+	}{
+		"nil kubeScheduler is valid": {},
+		"nil configMap is valid": {
+			opts: &configapi.KubeSchedulerOptions{},
+		},
+		"valid reference": {
+			opts: &configapi.KubeSchedulerOptions{
+				ConfigMap: &configapi.ConfigMapReference{
+					Name:      "my-scheduler-config",
+					Namespace: "kube-system",
+					Key:       "config.yaml",
+				},
+			},
+		},
+		"missing name": {
+			opts:      &configapi.KubeSchedulerOptions{ConfigMap: &configapi.ConfigMapReference{}},
+			wantField: "kubeScheduler.configMap.name",
+			wantType:  field.ErrorTypeRequired,
+		},
+		"invalid name": {
+			opts:      &configapi.KubeSchedulerOptions{ConfigMap: &configapi.ConfigMapReference{Name: "Invalid_Name"}},
+			wantField: "kubeScheduler.configMap.name",
+			wantType:  field.ErrorTypeInvalid,
+		},
+		"invalid namespace": {
+			opts:      &configapi.KubeSchedulerOptions{ConfigMap: &configapi.ConfigMapReference{Name: "my-sched", Namespace: "bad.ns"}},
+			wantField: "kubeScheduler.configMap.namespace",
+			wantType:  field.ErrorTypeInvalid,
+		},
+		"invalid key": {
+			opts:      &configapi.KubeSchedulerOptions{ConfigMap: &configapi.ConfigMapReference{Name: "my-sched", Key: "bad/key"}},
+			wantField: "kubeScheduler.configMap.key",
+			wantType:  field.ErrorTypeInvalid,
+		},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			errs := validateKubeScheduler(&configapi.Configuration{KubeScheduler: tc.opts})
+			if tc.wantField == "" {
+				if len(errs) != 0 {
+					t.Fatalf("unexpected errors: %v", errs)
+				}
+				return
+			}
+			if len(errs) != 1 {
+				t.Fatalf("got %d errors, want 1: %v", len(errs), errs)
+			}
+			if errs[0].Field != tc.wantField || errs[0].Type != tc.wantType {
+				t.Errorf("got error %v, want field=%q type=%q", errs[0], tc.wantField, tc.wantType)
+			}
+		})
+	}
+}

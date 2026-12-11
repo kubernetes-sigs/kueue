@@ -266,6 +266,10 @@ func Load(scheme *runtime.Scheme, configFile string) (ctrl.Options, configapi.Co
 	return options, cfg, err
 }
 
+// Grants get on ConfigMaps so the scheduling simulator can read the configured
+// KubeSchedulerConfiguration ConfigMap (see Configuration.KubeScheduler.ConfigMap) at startup.
+// +kubebuilder:rbac:groups="",resources=configmaps,verbs=get
+
 // Grants get on the ClusterProfile CRD object, which the function below reads at startup to
 // decide whether MultiKueue's ClusterProfile support can be enabled. Without it the read
 // returns Forbidden instead of NotFound and the manager exits.
