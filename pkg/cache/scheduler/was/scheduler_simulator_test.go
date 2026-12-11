@@ -1315,17 +1315,18 @@ func TestScheduleWorkload(t *testing.T) {
 
 	cases := map[string]struct {
 		// nodes overrides the default two 4-CPU nodes when set.
-		nodes              []*corev1.Node
-		existingPods       []*corev1.Pod
-		podGroups          []*schedulingv1beta1.PodGroup
-		pods               []*corev1.Pod
-		simulatorOpts      []testSimulatorOption
-		scheduleOpts       []simulator.ScheduleOption
-		wantPlacements     simulator.PodPlacements
-		wantPreempted      []workload.Reference
-		wantPreemptCalls   map[workload.Reference]int
-		wantUnpreemptCalls map[workload.Reference]int
-		wantError          error
+		nodes                    []*corev1.Node
+		existingPods             []*corev1.Pod
+		podGroups                []*schedulingv1beta1.PodGroup
+		pods                     []*corev1.Pod
+		simulatorOpts            []testSimulatorOption
+		scheduleOpts             []simulator.ScheduleOption
+		wantPlacements           simulator.PodPlacements
+		wantPreempted            []workload.Reference
+		wantPreemptCalls         map[workload.Reference]int
+		wantUnpreemptCalls       map[workload.Reference]int
+		wantWaitingForPreemption bool
+		wantError                error
 	}{
 		"no pods: no placements": {
 			wantPlacements: simulator.PodPlacements{},
@@ -1515,6 +1516,7 @@ func TestScheduleWorkload(t *testing.T) {
 				key("p1"): {Node: "node1"},
 				key("p2"): {Node: "node2"},
 			},
+			wantWaitingForPreemption: true,
 		},
 		"duplicate names are de-duplicated": {
 			existingPods: []*corev1.Pod{
@@ -1556,6 +1558,7 @@ func TestScheduleWorkload(t *testing.T) {
 				wlRef("victim2"):         1,
 				wlRef("no-pod-workload"): 1,
 			},
+			wantWaitingForPreemption: true,
 		},
 		"committed victims are used before potential victims": {
 			existingPods: []*corev1.Pod{
@@ -1611,7 +1614,8 @@ func TestScheduleWorkload(t *testing.T) {
 			wantPlacements: simulator.PodPlacements{
 				key("p1"): {Node: "node1"},
 			},
-			wantPreempted: []workload.Reference{wlRef("candidate1")},
+			wantPreempted:            []workload.Reference{wlRef("candidate1")},
+			wantWaitingForPreemption: true,
 		},
 		"pods blocked by committed preemption targets: pods blocked by other workloads are not placed": {
 			existingPods: []*corev1.Pod{
@@ -1678,7 +1682,8 @@ func TestScheduleWorkload(t *testing.T) {
 			wantPlacements: simulator.PodPlacements{
 				key("p"): {Node: "node1"},
 			},
-			wantPreempted: []workload.Reference{wlRef("victim-wl")},
+			wantPreempted:            []workload.Reference{wlRef("victim-wl")},
+			wantWaitingForPreemption: true,
 		},
 		"preemption: reprieves candidate workload without pods when there is no filter": {
 			existingPods: []*corev1.Pod{
@@ -1698,7 +1703,8 @@ func TestScheduleWorkload(t *testing.T) {
 			wantPlacements: simulator.PodPlacements{
 				key("p"): {Node: "node1"},
 			},
-			wantPreempted: []workload.Reference{wlRef("victim-wl")},
+			wantPreempted:            []workload.Reference{wlRef("victim-wl")},
+			wantWaitingForPreemption: true,
 		},
 		"preemption: workload fits after preempting ordered candidate workloads": {
 			nodes: []*corev1.Node{makeNode("node1", "10")},
@@ -1745,7 +1751,8 @@ func TestScheduleWorkload(t *testing.T) {
 				key("p1"): {Node: "node1"},
 				key("p2"): {Node: "node1"},
 			},
-			wantPreempted: []workload.Reference{wlRef("victim-2")},
+			wantPreempted:            []workload.Reference{wlRef("victim-2")},
+			wantWaitingForPreemption: true,
 		},
 		"preemption: fails when candidate workloads do not free enough resources": {
 			nodes: []*corev1.Node{makeNode("node1", "6")},
@@ -1822,7 +1829,8 @@ func TestScheduleWorkload(t *testing.T) {
 			wantPlacements: simulator.PodPlacements{
 				key("p"): {Node: "node2"},
 			},
-			wantPreempted: []workload.Reference{wlRef("victim-2")},
+			wantPreempted:            []workload.Reference{wlRef("victim-2")},
+			wantWaitingForPreemption: true,
 		},
 		"preemption with filter: node-level fit needs one victim, filter requires both victims": {
 			nodes: []*corev1.Node{makeNode("node1", "6")},
@@ -1865,7 +1873,8 @@ func TestScheduleWorkload(t *testing.T) {
 				key("p1"): {Node: "node1"},
 				key("p2"): {Node: "node1"},
 			},
-			wantPreempted: []workload.Reference{wlRef("victim-1"), wlRef("victim-2")},
+			wantPreempted:            []workload.Reference{wlRef("victim-1"), wlRef("victim-2")},
+			wantWaitingForPreemption: true,
 		},
 		"preemption with filter: preempts candidate workload without pods to free quota": {
 			nodes:     []*corev1.Node{makeNode("node1", "6")},
@@ -1880,7 +1889,8 @@ func TestScheduleWorkload(t *testing.T) {
 			wantPlacements: simulator.PodPlacements{
 				key("p"): {Node: "node1"},
 			},
-			wantPreempted: []workload.Reference{wlRef("podless-victim")},
+			wantPreempted:            []workload.Reference{wlRef("podless-victim")},
+			wantWaitingForPreemption: true,
 		},
 		"preemption with filter: fails when preempting candidate workload without pods does not satisfy filter": {
 			nodes:     []*corev1.Node{makeNode("node1", "6")},
@@ -1984,6 +1994,9 @@ func TestScheduleWorkload(t *testing.T) {
 					if diff := cmp.Diff(tc.wantUnpreemptCalls, filter.unpreemptCalls); diff != "" {
 						t.Errorf("attempt %d: unexpected UnpreemptWorkload call counts (-want,+got):\n%s", attempt, diff)
 					}
+				}
+				if got.WaitingForPreemption != tc.wantWaitingForPreemption {
+					t.Errorf("attempt %d: WaitingForPreemption = %v, want %v", attempt, got.WaitingForPreemption, tc.wantWaitingForPreemption)
 				}
 			}
 		})

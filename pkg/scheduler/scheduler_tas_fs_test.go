@@ -264,6 +264,9 @@ func TestScheduleForTASFairSharingPreemptWithinClusterQueueFallback(t *testing.T
 				*x3.Obj(),
 			},
 			wantLeft: map[kueue.ClusterQueueReference][]workload.Reference{"p": entries},
+			// The preempted workload stays out of the simulator as a committed victim.
+			wantSimulatorPreemptions:      []workload.Reference{"default/p_low"},
+			wantSimulatorCommittedVictims: []workload.Reference{"default/p_low"},
 			wantEvents: []utiltesting.EventRecord{
 				utiltesting.MakeEventRecord("default", "p_high", "PreemptedWorkload", corev1.EventTypeNormal).Obj(),
 				utiltesting.MakeEventRecord("default", "p_high", kueue.WorkloadQuotaReservedReasonWaitingForPreemptedWorkloads, corev1.EventTypeWarning).Obj(),
@@ -327,8 +330,6 @@ func TestScheduleForTASFairSharingPreemptWithinClusterQueueFallback(t *testing.T
 				*x3.Obj(),
 			},
 			wantLeft: map[kueue.ClusterQueueReference][]workload.Reference{"p": entries},
-			// The shallow scheduler-library integration is on, so the native preemption path reports the victim to it too.
-			wantSimulatorPreemptions: []workload.Reference{"default/p_low"},
 			wantEvents: []utiltesting.EventRecord{
 				utiltesting.MakeEventRecord("default", "p_high", "PreemptedWorkload", corev1.EventTypeNormal).Obj(),
 				utiltesting.MakeEventRecord("default", "p_high", kueue.WorkloadQuotaReservedReasonWaitingForPreemptedWorkloads, corev1.EventTypeWarning).Obj(),

@@ -563,6 +563,13 @@ func (s *Scheduler) processEntry(
 	// If the workload only fits because of other preemptions in this cycle,
 	// we must wait for those preemptions to complete.
 	if mode == flavorassigner.DeferredFit {
+		// With the WAS planner, a DeferredFit that conflicts with workloads
+		// booked earlier in this cycle is dropped like a Fit.
+		if cq.UsesWASPlanner() && !fits {
+			e.markSkipped("Workload no longer fits after processing another workload")
+			e.quotaReservedReason = kueue.WorkloadQuotaReservedReasonWaitingForQuota
+			return
+		}
 		deferUntilPreemptionsComplete(ctx, log, e, snapshot, cq)
 		return
 	}
@@ -578,6 +585,9 @@ func (s *Scheduler) processEntry(
 	// as a preemptible target during flavor assignment. However, it should be evicted rather than preempted.
 	// Note: it is valid for either or both preemptionTargets and oldWorkloadSlice to be nil.
 	preemptionTargets, oldWorkloadSlice := workloadslicing.FindReplacedSliceTarget(e.Obj, e.preemptionTargets)
+	// The targets stay committed victims for the rest of the cycle, even if
+	// issuing their preemption fails: this only makes later decisions wait.
+	snapshot.AddCommittedVictims(ctx, targetWorkloads(preemptionTargets)...)
 
 	if mode == flavorassigner.Preempt {
 		e.quotaReservedReason = kueue.WorkloadQuotaReservedReasonWaitingForPreemptedWorkloads
@@ -766,7 +776,7 @@ func (s *Scheduler) tryDeferFailedTASReplacement(ctx context.Context, log logr.L
 	// To get the projected cluster state after the in-flight evictions complete,
 	// simulate the removal of their workloads and their Pods. The simulation is
 	// reverted below as the snapshot is shared across the scheduling cycle.
-	revertRemoval := snapshot.SimulateRemovals(ctx, log, victims)
+	revertRemoval := snapshot.SimulateRemovals(ctx, log, snapshot.ClusterQueue(e.ClusterQueue), victims)
 	// Clear the flavor scan state so that the recomputation starts from the
 	// first flavor again, mirroring updateAssignmentIfNeeded.
 	e.FlavorScanState = nil
@@ -1129,7 +1139,7 @@ func (s *Scheduler) updateAssignmentIfNeeded(
 			return schdcache.FitsCheckOk == fitsCheck, nil
 		}
 		log.V(3).Info("Re-computing the assignment as preemption targets overlap")
-		revertRemoval = simulateOtherPreemptions(ctx, log, snapshot, preemptedWorkloads)
+		revertRemoval = simulateOtherPreemptions(ctx, log, snapshot, cq, preemptedWorkloads)
 	case needsLimitsRecompute:
 		// A refilled entry acts only on Fit, so defer non-Fit entries to the
 		// next cycle instead of recomputing preemptions mid-cycle.
@@ -1137,7 +1147,7 @@ func (s *Scheduler) updateAssignmentIfNeeded(
 			return schdcache.FitsCheckOk == fitsCheck, nil
 		}
 		log.V(3).Info("Re-computing the assignment as preemption targets exceed remaining preemption limits")
-		revertRemoval = simulateOtherPreemptions(ctx, log, snapshot, preemptedWorkloads)
+		revertRemoval = simulateOtherPreemptions(ctx, log, snapshot, cq, preemptedWorkloads)
 	case needsTASRecompute:
 		log.V(3).Info("Re-computing the assignment as it doesn't fit for TAS")
 	default:
@@ -1277,13 +1287,21 @@ func (s *Scheduler) evictWorkloadAfterFailedTASReplacement(ctx context.Context, 
 
 // simulateOtherPreemptions projects the victims of preemptions already decided this cycle
 // out of the snapshot and returns the single undo.
-func simulateOtherPreemptions(ctx context.Context, log logr.Logger, snapshot *schdcache.Snapshot, preemptedWorkloads preemption.PreemptedWorkloads) func() {
+func simulateOtherPreemptions(ctx context.Context, log logr.Logger, snapshot *schdcache.Snapshot, cq *schdcache.ClusterQueueSnapshot, preemptedWorkloads preemption.PreemptedWorkloads) func() {
 	targets := slices.Collect(maps.Values(preemptedWorkloads))
 	targetWorkloads := make([]*workload.Info, 0, len(targets))
 	for _, t := range targets {
 		targetWorkloads = append(targetWorkloads, t.WorkloadInfo)
 	}
-	return snapshot.SimulateRemovals(ctx, log, targetWorkloads)
+	return snapshot.SimulateRemovals(ctx, log, cq, targetWorkloads)
+}
+
+func targetWorkloads(targets []*preemption.Target) []*workload.Info {
+	workloads := make([]*workload.Info, 0, len(targets))
+	for _, target := range targets {
+		workloads = append(workloads, target.WorkloadInfo)
+	}
+	return workloads
 }
 
 // admit sets the admitting clusterQueue and flavors into the workload of

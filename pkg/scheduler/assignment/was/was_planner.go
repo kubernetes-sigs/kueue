@@ -20,6 +20,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
+	"slices"
 
 	corev1 "k8s.io/api/core/v1"
 	schedulingv1alpha3 "k8s.io/api/scheduling/v1alpha3"
@@ -125,24 +127,16 @@ func (p *wasPlanner) simulateWorkloadPlacement(
 	assignment *flavorassigner.Assignment,
 ) (placementSummary podSetPlacementSummary, failures podSetFailureSummary, targets []*preemption.Target, err error) {
 	if assignment.RepresentativeMode() == flavorassigner.Fit {
-		placementSummary, failures, _, err = p.schedule(ctx, pods)
+		placementSummary, failures, err = p.scheduleWithoutPreemption(ctx, pods, assignment)
 		if err != nil {
 			return nil, nil, nil, err
-		}
-		if len(failures) > 0 {
-			if failures.hasErrors() {
-				return nil, failures, nil, nil
-			}
-			if !workload.HasUnhealthyNodes(p.wl.Obj) {
-				resolvePodSetFailures(assignment, failures, flavorassigner.Preempt)
-			}
 		}
 	}
 	if assignment.RepresentativeMode() == flavorassigner.Preempt && !workload.HasUnhealthyNodes(p.wl.Obj) {
 		// Lower any remaining Fit resources to Preempt so candidate selection
 		// considers every resource the workload uses.
 		assignment.DemoteTo(flavorassigner.Preempt)
-		return p.scheduleWithPreemption(ctx, pods, *assignment)
+		return p.scheduleWithPreemption(ctx, pods, assignment)
 	}
 	return placementSummary, failures, nil, nil
 }
@@ -163,37 +157,68 @@ func resolvePodSetFailures(
 	}
 }
 
-func (p *wasPlanner) schedule(
+func (p *wasPlanner) scheduleInternal(
 	ctx context.Context,
 	pods []*corev1.Pod,
 	opts ...simulator.ScheduleOption,
-) (podSetPlacementSummary, podSetFailureSummary, []workload.Reference, error) {
-	schedulingResult := p.snapshot.SchedulerSimulator.ScheduleWorkload(ctx, pods, opts...)
+) (simulator.SchedulingResult, podSetPlacementSummary, podSetFailureSummary, error) {
+	schedulingResult := p.snapshot.DeepSimulator.ScheduleWorkload(ctx, pods, opts...)
 	if schedulingResult.Error != nil {
-		return nil, nil, nil, fmt.Errorf("failed to schedule workload: %w", schedulingResult.Error)
+		return schedulingResult, nil, nil, fmt.Errorf("failed to schedule workload: %w", schedulingResult.Error)
 	}
 	placementSummary, failures := groupByPodSet(pods, schedulingResult.PodPlacements)
-	return placementSummary, failures, schedulingResult.PreemptionVictims, nil
+	return schedulingResult, placementSummary, failures, nil
+}
+
+func (p *wasPlanner) scheduleWithoutPreemption(
+	ctx context.Context,
+	pods []*corev1.Pod,
+	assignment *flavorassigner.Assignment,
+) (podSetPlacementSummary, podSetFailureSummary, error) {
+	result, placementSummary, failures, err := p.scheduleInternal(
+		ctx, pods, simulator.WithCommittedPreemptionVictims(p.sortedCommittedVictimWorkloads()))
+	if err != nil {
+		return nil, nil, err
+	}
+	switch {
+	case len(failures) > 0:
+		if !failures.hasErrors() && !workload.HasUnhealthyNodes(p.wl.Obj) {
+			resolvePodSetFailures(assignment, failures, flavorassigner.Preempt)
+		}
+	case result.WaitingForPreemption:
+		assignment.DemoteTo(flavorassigner.DeferredFit)
+	}
+	return placementSummary, failures, nil
 }
 
 func (p *wasPlanner) scheduleWithPreemption(
 	ctx context.Context,
 	pods []*corev1.Pod,
-	assignment flavorassigner.Assignment,
+	assignment *flavorassigner.Assignment,
 ) (podSetPlacementSummary, podSetFailureSummary, []*preemption.Target, error) {
-	for strategy := range p.preemptor.GetPreemptionStrategyIterator(ctx, *p.wl, p.snapshot, assignment, preemption.WithNodeFeasibilityEvaluator(p.snapshot.SchedulerSimulator)) {
-		placementSummary, failures, preemptedWorkloads, err := p.schedule(
+	committedVictims := p.sortedCommittedVictimWorkloads()
+	revert := p.snapshot.SimulateCommittedVictimsRemoval()
+	defer revert()
+	for strategy := range p.preemptor.GetPreemptionStrategyIterator(ctx, *p.wl, p.snapshot, *assignment, preemption.WithNodeFeasibilityEvaluator(p.snapshot.DeepSimulator)) {
+		filter := withCommittedVictims(p.snapshot, &strategy)
+		result, placementSummary, failures, err := p.scheduleInternal(
 			ctx,
 			pods,
 			simulator.WithPreemptionCandidates(strategy.Candidates()),
-			simulator.WithPreemptionFilter(&strategy),
+			simulator.WithPreemptionFilter(filter),
+			simulator.WithCommittedPreemptionVictims(committedVictims),
 		)
+		filter.Reset()
 		strategy.Reset()
 		if err != nil {
 			return nil, nil, nil, err
 		}
 		if len(failures) == 0 {
-			targets, err := strategy.GetTargets(preemptedWorkloads)
+			if result.WaitingForPreemption && len(result.PreemptionVictims) == 0 && len(committedVictims) > 0 {
+				setDeferredFit(assignment)
+				return placementSummary, nil, nil, nil
+			}
+			targets, err := strategy.GetTargets(result.PreemptionVictims)
 			if err != nil {
 				return nil, nil, nil, err
 			}
@@ -207,11 +232,23 @@ func (p *wasPlanner) scheduleWithPreemption(
 	// No preemption targets succeeded. Simulate against an empty cluster to check
 	// if the workload can fit at all and, if so, reserve TAS resources while waiting
 	// for quota so lower-priority workloads do not admit ahead of it.
-	placementSummary, failures, _, err := p.schedule(ctx, pods, simulator.WithSimulateEmpty(true))
+	_, placementSummary, failures, err := p.scheduleInternal(ctx, pods, simulator.WithSimulateEmpty(true))
 	if err != nil {
 		return nil, nil, nil, err
 	}
 	return placementSummary, failures, nil, nil
+}
+
+func (p *wasPlanner) sortedCommittedVictimWorkloads() []workload.Reference {
+	return slices.Sorted(maps.Keys(p.snapshot.CommittedVictims().Workloads))
+}
+
+func setDeferredFit(assignment *flavorassigner.Assignment) {
+	for i := range assignment.PodSets {
+		assignment.PodSets[i].Status = flavorassigner.Status{}
+	}
+	assignment.NoFitReason = ""
+	assignment.SetRepresentativeMode(flavorassigner.DeferredFit)
 }
 
 func recordSimulationFailures(assignment *flavorassigner.Assignment, failures podSetFailureSummary) {
@@ -291,12 +328,12 @@ func (p *wasPlanner) addPodGroups(ctx context.Context, vPgs *wassim.WorkloadVirt
 	revert := func() error {
 		var errs []error
 		for _, pg := range addedPGs {
-			if err := p.snapshot.SchedulerSimulator.RemovePodGroup(ctx, pg); err != nil {
+			if err := p.snapshot.DeepSimulator.RemovePodGroup(ctx, pg); err != nil {
 				errs = append(errs, fmt.Errorf("unable to remove pod group %q from simulator: %w", pg.Name, err))
 			}
 		}
 		for _, cpg := range addedCPGs {
-			if err := p.snapshot.SchedulerSimulator.RemoveCompositePodGroup(ctx, cpg); err != nil {
+			if err := p.snapshot.DeepSimulator.RemoveCompositePodGroup(ctx, cpg); err != nil {
 				errs = append(errs, fmt.Errorf("unable to remove composite pod group %q from simulator: %w", cpg.Name, err))
 			}
 		}
@@ -304,14 +341,14 @@ func (p *wasPlanner) addPodGroups(ctx context.Context, vPgs *wassim.WorkloadVirt
 	}
 
 	for _, cpg := range vPgs.CompositePodGroups {
-		if err := p.snapshot.SchedulerSimulator.AddCompositePodGroup(ctx, cpg); err != nil {
+		if err := p.snapshot.DeepSimulator.AddCompositePodGroup(ctx, cpg); err != nil {
 			revertErr := revert()
 			return nil, errors.Join(fmt.Errorf("unable to add composite pod group %q to simulator: %w", cpg.Name, err), revertErr)
 		}
 		addedCPGs = append(addedCPGs, cpg)
 	}
 	for _, pg := range vPgs.PodGroups {
-		if err := p.snapshot.SchedulerSimulator.AddPodGroup(ctx, pg); err != nil {
+		if err := p.snapshot.DeepSimulator.AddPodGroup(ctx, pg); err != nil {
 			revertErr := revert()
 			return nil, errors.Join(fmt.Errorf("unable to add pod group %q to simulator: %w", pg.Name, err), revertErr)
 		}
