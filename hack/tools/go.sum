@@ -570,8 +570,8 @@ github.com/gohugoio/hashstructure v1.0.0 h1:vWYuyzs1n0LdI0F54TJQeYAiB44fHX7H9hCp
 github.com/gohugoio/hashstructure v1.0.0/go.mod h1:FSbTK4QwxucJ2bC4Lvrs9a6x0DbQDXNoyBO+h4nlCgE=
 github.com/gohugoio/httpcache v0.9.0 h1:f3Jb93RAP+qlmK7Ma5uGfwJslYDqTfzYJ6AeOT7nDe8=
 github.com/gohugoio/httpcache v0.9.0/go.mod h1:YQsVn7oB30TG1QO9HoHc3Xq8dDQDVOdxBc0p7CYgbhE=
-github.com/gohugoio/hugo v0.171.1 h1:pZRkMEw1j8Q/ep7WeF60PnkBVRv5AybsIuFthCLlL3g=
-github.com/gohugoio/hugo v0.171.1/go.mod h1:4HFTIGIz6CuXvTr4h7CO7Q4k/ev9hElHdv+2hQCUMLg=
+github.com/gohugoio/hugo v0.172.0 h1:CDbiqraPd6tqCeS84O8xoCvM6M2P0NWR52huyAfbtpU=
+github.com/gohugoio/hugo v0.172.0/go.mod h1:AcESIWkYaI35HFJb85UFatgpPce8Z6ROQbY5sfyTB/I=
 github.com/gohugoio/hugo-goldmark-extensions/extras v0.7.0 h1:I/n6v7VImJ3aISLnn73JAHXyjcQsMVvbguQPTk9Ehus=
 github.com/gohugoio/hugo-goldmark-extensions/extras v0.7.0/go.mod h1:9LJNfKWFmhEJ7HW0in5znezMwH+FYMBIhNZ3VWtRcRs=
 github.com/gohugoio/hugo-goldmark-extensions/passthrough v0.6.0 h1:U8z9C2o9oc1s1PtnKG3OwJm93njX1CTi7QKvG9701VI=
