@@ -1190,6 +1190,10 @@ to implement this enhancement.
 2. New preemptions are only considered when the feature gate is enabled.
 3. New preemption candidates are appended after candidates from pre-existing preemption mechanisms, are ordered using the default preemption ordering rules (reusing classical preemption and fair sharing ordering logic), and never include workloads already selected by pre-existing preemption mechanisms.
 4. Triggers are extended incrementally in tiers until workload is schedulable, first `Always` then `InsufficientQuota`, and finally `QuotaFeasibleAndInsufficientTopology`.
+5. [Skipping topology candidates that cannot help](#skipping-topology-candidates-that-cannot-help):
+   - The shortcut is applied correctly (skips the one-by-one evaluation when preempting all candidates leads to no fit; proceeds to it otherwise).
+   - The shortcut is applied only when the two controlling feature gates and the evident monotonicity of the preemptor allow it.
+   - The shortcut is skipped for fewer than two candidates and while `PreemptionLimits` are enforced.
 
 The majority of the code will be in the `pkg/scheduler/preemption` package; a new subpackage with configurable preemptions will be created there.
 
