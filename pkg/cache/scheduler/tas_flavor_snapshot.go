@@ -1318,9 +1318,15 @@ func (s *TASFlavorSnapshot) BuildTopologyAssignmentsForPodSet(
 	result.Flavor = flavor
 
 	domainCounts := map[*domain]int32{}
+	var outside []string
 	for nodeName, count := range podsPerNode {
-		leafID := s.nodeToDomain[string(nodeName)]
-
+		// A node the snapshot excluded has no leaf. The zero domain ID is a
+		// real leaf, so a missing key must not index leaves.
+		leafID, found := s.nodeToDomain[string(nodeName)]
+		if !found {
+			outside = append(outside, string(nodeName))
+			continue
+		}
 		domain := &s.leaves[leafID].domain
 		if s.virtualHostname {
 			// The domain we read is not published.
@@ -1328,6 +1334,10 @@ func (s *TASFlavorSnapshot) BuildTopologyAssignmentsForPodSet(
 			domain = domain.parent
 		}
 		domainCounts[domain] += count
+	}
+	if len(outside) > 0 {
+		result.FailureReason = outsideTopologyFailureReason(outside)
+		return result
 	}
 
 	tasAssignment := &utiltas.TopologyAssignment{}
@@ -1342,6 +1352,26 @@ func (s *TASFlavorSnapshot) BuildTopologyAssignmentsForPodSet(
 	}
 	result.TopologyAssignment = tasAssignment
 	return result
+}
+
+// outsideTopologyNodeLimit is how many node names a Workload condition lists.
+// The rest are reported as a count so a large placement does not grow the message
+// without a bound.
+const outsideTopologyNodeLimit = 3
+
+func outsideTopologyFailureReason(nodes []string) string {
+	slices.Sort(nodes)
+	listed := nodes
+	remaining := 0
+	if len(nodes) > outsideTopologyNodeLimit {
+		listed = nodes[:outsideTopologyNodeLimit]
+		remaining = len(nodes) - outsideTopologyNodeLimit
+	}
+	reason := fmt.Sprintf("pod placement includes nodes outside the flavor topology: %s", strings.Join(listed, ", "))
+	if remaining > 0 {
+		reason += fmt.Sprintf(", and %d more", remaining)
+	}
+	return reason
 }
 
 func (s *TASFlavorSnapshot) getLevelRange() (int, int) {

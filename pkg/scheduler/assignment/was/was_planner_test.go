@@ -1030,6 +1030,90 @@ func TestPlan(t *testing.T) {
 			},
 			wantAdded: &addedPodGroups{cpgs: 1, pgs: 2},
 		},
+		"simulated placement on a node outside the flavor topology is a simulation failure": {
+			flavorQuotas: []kueue.FlavorQuotas{cpuQuota(testFlavor, "20")},
+			podSets:      []testPodSet{{name: kueue.DefaultPodSetName, count: 1, cpu: "1"}},
+			initialMode:  flavorassigner.Fit,
+			schedulingResult: &simulator.SchedulingResult{PodPlacements: simulator.PodPlacements{
+				podKey(kueue.DefaultPodSetName, 0): {Node: "not-in-topology"},
+			}},
+			wantMode:                flavorassigner.NoFit,
+			wantNoFitReason:         kueue.WorkloadQuotaReservedReasonSimulationFailed,
+			wantResolvedNoFitReason: kueue.WorkloadQuotaReservedReasonSimulationFailed,
+			wantCalls:               []scheduleWorkloadCall{{}},
+			wantPodSets: []flavorassigner.PodSetAssignment{{
+				Name: kueue.DefaultPodSetName,
+				Status: *flavorassigner.NewStatus(
+					"pod placement includes nodes outside the flavor topology: not-in-topology",
+				).WithNoFitReason(kueue.WorkloadQuotaReservedReasonSimulationFailed),
+				FlavorAssignmentAttempts: []flavorassigner.FlavorAssignmentAttempt{{
+					Flavor:      testFlavor,
+					Mode:        flavorassigner.NoFit,
+					NoFitReason: kueue.WorkloadQuotaReservedReasonSimulationFailed,
+				}},
+			}},
+		},
+		"simulated placement on a node outside the flavor topology is a simulation failure when the observability gate is off": {
+			flavorQuotas: []kueue.FlavorQuotas{cpuQuota(testFlavor, "20")},
+			podSets:      []testPodSet{{name: kueue.DefaultPodSetName, count: 1, cpu: "1"}},
+			initialMode:  flavorassigner.Fit,
+			schedulingResult: &simulator.SchedulingResult{PodPlacements: simulator.PodPlacements{
+				podKey(kueue.DefaultPodSetName, 0): {Node: "not-in-topology"},
+			}},
+			wantMode:        flavorassigner.NoFit,
+			wantNoFitReason: kueue.WorkloadQuotaReservedReasonSimulationFailed,
+			wantCalls:       []scheduleWorkloadCall{{}},
+			wantPodSets: []flavorassigner.PodSetAssignment{{
+				Name: kueue.DefaultPodSetName,
+				Status: *flavorassigner.NewStatus(
+					"pod placement includes nodes outside the flavor topology: not-in-topology",
+				).WithNoFitReason(kueue.WorkloadQuotaReservedReasonSimulationFailed),
+				FlavorAssignmentAttempts: []flavorassigner.FlavorAssignmentAttempt{{
+					Flavor: testFlavor,
+					Mode:   flavorassigner.Fit,
+				}},
+			}},
+		},
+		"every PodSet placed outside the flavor topology is a simulation failure": {
+			flavorQuotas: []kueue.FlavorQuotas{cpuQuota(testFlavor, "20")},
+			podSets: []testPodSet{
+				{name: "leader", count: 1, cpu: "1"},
+				{name: "workers", count: 1, cpu: "1"},
+			},
+			initialMode: flavorassigner.Fit,
+			schedulingResult: &simulator.SchedulingResult{PodPlacements: simulator.PodPlacements{
+				podKey("leader", 0):  {Node: "not-in-topology"},
+				podKey("workers", 0): {Node: "also-outside"},
+			}},
+			wantMode:                flavorassigner.NoFit,
+			wantNoFitReason:         kueue.WorkloadQuotaReservedReasonSimulationFailed,
+			wantResolvedNoFitReason: kueue.WorkloadQuotaReservedReasonSimulationFailed,
+			wantCalls:               []scheduleWorkloadCall{{}},
+			wantPodSets: []flavorassigner.PodSetAssignment{
+				{
+					Name: "leader",
+					Status: *flavorassigner.NewStatus(
+						"pod placement includes nodes outside the flavor topology: not-in-topology",
+					).WithNoFitReason(kueue.WorkloadQuotaReservedReasonSimulationFailed),
+					FlavorAssignmentAttempts: []flavorassigner.FlavorAssignmentAttempt{{
+						Flavor:      testFlavor,
+						Mode:        flavorassigner.NoFit,
+						NoFitReason: kueue.WorkloadQuotaReservedReasonSimulationFailed,
+					}},
+				},
+				{
+					Name: "workers",
+					Status: *flavorassigner.NewStatus(
+						"pod placement includes nodes outside the flavor topology: also-outside",
+					).WithNoFitReason(kueue.WorkloadQuotaReservedReasonSimulationFailed),
+					FlavorAssignmentAttempts: []flavorassigner.FlavorAssignmentAttempt{{
+						Flavor:      testFlavor,
+						Mode:        flavorassigner.NoFit,
+						NoFitReason: kueue.WorkloadQuotaReservedReasonSimulationFailed,
+					}},
+				},
+			},
+		},
 	}
 
 	for name, tc := range cases {
