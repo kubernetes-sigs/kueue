@@ -1631,6 +1631,108 @@ var _ = ginkgo.Describe("Scheduler", ginkgo.Label("feature:fairsharing"), func()
 			behavioral.ExpectWorkloadsToBeAdmitted(ctx, k8sClient, wlB)
 		})
 
+		ginkgo.It("applies AdmissionScope update when enabling UsageBasedAdmissionFairSharing", framework.SlowSpec, func() {
+			ginkgo.By("Creating a ClusterQueue without AdmissionScope and two LocalQueues")
+			cqDynamic := utiltestingapi.MakeClusterQueue("cq-dynamic-afs").
+				ResourceGroup(*utiltestingapi.MakeFlavorQuotas(defaultFlavor.Name).Resource(corev1.ResourceCPU, "4").Obj()).
+				Obj()
+			cqs = append(cqs, cqDynamic)
+			behavioral.MustCreate(ctx, k8sClient, cqDynamic)
+
+			lqDynA := utiltestingapi.MakeLocalQueue("lq-dyn-a", ns.Name).
+				FairSharing(&kueue.FairSharing{Weight: new(resource.MustParse("1"))}).
+				ClusterQueue(cqDynamic.Name).Obj()
+			lqDynB := utiltestingapi.MakeLocalQueue("lq-dyn-b", ns.Name).
+				FairSharing(&kueue.FairSharing{Weight: new(resource.MustParse("1"))}).
+				ClusterQueue(cqDynamic.Name).Obj()
+			lqs = append(lqs, lqDynA, lqDynB)
+			behavioral.MustCreate(ctx, k8sClient, lqDynA)
+			behavioral.MustCreate(ctx, k8sClient, lqDynB)
+
+			ginkgo.By("Saturating the ClusterQueue with a workload from lq-dyn-a")
+			wlInit := createWorkload(lqDynA.Name, "4")
+			behavioral.ExpectAdmittedWorkloadsTotalMetric(cqDynamic, "", 1)
+			behavioral.ExpectLocalQueueFairSharingUsageToBe(ctx, k8sClient, client.ObjectKeyFromObject(lqDynA), ">", 3_500)
+			behavioral.ExpectLocalQueueFairSharingUsageToBe(ctx, k8sClient, client.ObjectKeyFromObject(lqDynB), "==", 0)
+
+			ginkgo.By("Creating pending workloads ordered by priority before AFS is enabled")
+			// Higher priority in lq-dyn-a wins without AFS; lower usage in lq-dyn-b wins with AFS.
+			wlHighPrio := createWorkloadWithPriority(lqDynA.Name, "4", 100)
+			wlLowPrio := createWorkloadWithPriority(lqDynB.Name, "4", 0)
+			behavioral.ExpectPendingWorkloadsMetric(cqDynamic, 0, 2)
+			gomega.Eventually(func(g gomega.Gomega) {
+				pending := qManager.PendingWorkloadsInfo(kueue.ClusterQueueReference(cqDynamic.Name))
+				gotKeys := make([]workload.Reference, len(pending))
+				for i, info := range pending {
+					gotKeys[i] = workload.Key(info.Obj)
+				}
+				g.Expect(gotKeys).To(gomega.Equal([]workload.Reference{workload.Key(wlHighPrio), workload.Key(wlLowPrio)}))
+			}, behavioral.Timeout, behavioral.ShortInterval).Should(gomega.Succeed())
+
+			ginkgo.By("Enabling UsageBasedAdmissionFairSharing and waiting for pending order to flip")
+			gomega.Eventually(func(g gomega.Gomega) {
+				g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(cqDynamic), cqDynamic)).To(gomega.Succeed())
+				cqDynamic.Spec.AdmissionScope = &kueue.AdmissionScope{AdmissionMode: kueue.UsageBasedAdmissionFairSharing}
+				g.Expect(k8sClient.Update(ctx, cqDynamic)).To(gomega.Succeed())
+			}, behavioral.Timeout, behavioral.ShortInterval).Should(gomega.Succeed())
+			gomega.Eventually(func(g gomega.Gomega) {
+				pending := qManager.PendingWorkloadsInfo(kueue.ClusterQueueReference(cqDynamic.Name))
+				gotKeys := make([]workload.Reference, len(pending))
+				for i, info := range pending {
+					gotKeys[i] = workload.Key(info.Obj)
+				}
+				g.Expect(gotKeys).To(gomega.Equal([]workload.Reference{workload.Key(wlLowPrio), workload.Key(wlHighPrio)}))
+			}, behavioral.Timeout, behavioral.ShortInterval).Should(gomega.Succeed())
+
+			ginkgo.By("Releasing quota and verifying lower-usage wlLowPrio is admitted")
+			integration.FinishWorkloads(ctx, k8sClient, wlInit)
+			behavioral.ExpectWorkloadsToBeAdmitted(ctx, k8sClient, wlLowPrio)
+			behavioral.ExpectWorkloadsToBePending(ctx, k8sClient, wlHighPrio)
+		})
+
+		ginkgo.It("applies AdmissionScope update when disabling UsageBasedAdmissionFairSharing", framework.SlowSpec, func() {
+			ginkgo.By("Saturating cq1 with workloads from lq-a")
+			wlInit1 := createWorkload(lqA.Name, "4")
+			wlInit2 := createWorkload(lqA.Name, "4")
+			behavioral.ExpectAdmittedWorkloadsTotalMetric(cq1, "", 2)
+			behavioral.ExpectLocalQueueFairSharingUsageToBe(ctx, k8sClient, client.ObjectKeyFromObject(lqA), ">", 7_500)
+			behavioral.ExpectLocalQueueFairSharingUsageToBe(ctx, k8sClient, client.ObjectKeyFromObject(lqB), "==", 0)
+
+			ginkgo.By("Creating pending workloads ordered by AFS usage before AFS is disabled")
+			wlHighPrio := createWorkloadWithPriority(lqA.Name, "4", 100)
+			wlLowPrio := createWorkloadWithPriority(lqB.Name, "4", 0)
+			behavioral.ExpectPendingWorkloadsMetric(cq1, 0, 2)
+			gomega.Eventually(func(g gomega.Gomega) {
+				pending := qManager.PendingWorkloadsInfo(kueue.ClusterQueueReference(cq1.Name))
+				gotKeys := make([]workload.Reference, len(pending))
+				for i, info := range pending {
+					gotKeys[i] = workload.Key(info.Obj)
+				}
+				g.Expect(gotKeys).To(gomega.Equal([]workload.Reference{workload.Key(wlLowPrio), workload.Key(wlHighPrio)}))
+			}, behavioral.Timeout, behavioral.ShortInterval).Should(gomega.Succeed())
+
+			ginkgo.By("Disabling UsageBasedAdmissionFairSharing and waiting for pending order to flip")
+			gomega.Eventually(func(g gomega.Gomega) {
+				g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(cq1), cq1)).To(gomega.Succeed())
+				cq1.Spec.AdmissionScope = &kueue.AdmissionScope{AdmissionMode: kueue.NoAdmissionFairSharing}
+				g.Expect(k8sClient.Update(ctx, cq1)).To(gomega.Succeed())
+			}, behavioral.Timeout, behavioral.ShortInterval).Should(gomega.Succeed())
+			gomega.Eventually(func(g gomega.Gomega) {
+				pending := qManager.PendingWorkloadsInfo(kueue.ClusterQueueReference(cq1.Name))
+				gotKeys := make([]workload.Reference, len(pending))
+				for i, info := range pending {
+					gotKeys[i] = workload.Key(info.Obj)
+				}
+				g.Expect(gotKeys).To(gomega.Equal([]workload.Reference{workload.Key(wlHighPrio), workload.Key(wlLowPrio)}))
+			}, behavioral.Timeout, behavioral.ShortInterval).Should(gomega.Succeed())
+
+			ginkgo.By("Releasing quota and verifying higher-priority wlHighPrio is admitted")
+			integration.FinishWorkloads(ctx, k8sClient, wlInit1)
+			behavioral.ExpectWorkloadsToBeAdmitted(ctx, k8sClient, wlHighPrio)
+			behavioral.ExpectWorkloadsToBePending(ctx, k8sClient, wlLowPrio)
+			integration.FinishWorkloads(ctx, k8sClient, wlInit2)
+		})
+
 		ginkgo.It("admits workload from new LocalQueue when all others have high usage", framework.SlowSpec, func() {
 			ginkgo.By("Saturating the cq with lq-a and lq-b")
 			initialWls := []*kueue.Workload{
