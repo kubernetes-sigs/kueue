@@ -93,7 +93,7 @@ spec:
                             default: {}
                             description: |-
                               clusterQueueSelector defines label selector constraints on candidate ClusterQueues.
-                              Accepts all if not set.
+                              Defaults to an empty selector, which accepts all ClusterQueues.
                             properties:
                               matchExpressions:
                                 description: matchExpressions is a list of label selector
