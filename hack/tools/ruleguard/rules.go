@@ -82,3 +82,33 @@ func quantityEqual(m dsl.Matcher) {
 		Suggest(`!$q.Equal($r)`).
 		Report(`use !$q.Equal($r) instead of comparing Cmp with 0`)
 }
+
+// errorMatcherWithMessage reports BeForbiddenError or BeInvalidError combined
+// with a separate check of the error message. Use BeForbiddenErrorWithMessage
+// or BeInvalidErrorWithMessage from test/util/behavioral/integration instead.
+// To check more than one substring, combine the *WithMessage matcher with
+// gomega.MatchError.
+func errorMatcherWithMessage(m dsl.Matcher) {
+	m.Match(
+		`$_.SatisfyAll($*_, $_.BeForbiddenError(), $*_)`,
+		`$_.And($*_, $_.BeForbiddenError(), $*_)`,
+	).
+		Where(m["$$"].Contains(`$_.MatchError($*_)`) && !m.File().PkgPath.Matches(`test/util/behavioral/integration$`)).
+		Report(`use BeForbiddenErrorWithMessage instead of combining BeForbiddenError with a message check`)
+	m.Match(
+		`$_.SatisfyAll($*_, $_.BeInvalidError(), $*_)`,
+		`$_.And($*_, $_.BeInvalidError(), $*_)`,
+	).
+		Where(m["$$"].Contains(`$_.MatchError($*_)`) && !m.File().PkgPath.Matches(`test/util/behavioral/integration$`)).
+		Report(`use BeInvalidErrorWithMessage instead of combining BeInvalidError with a message check`)
+	m.Match(
+		`$g.Expect($err).To($_.BeForbiddenError()); $g.Expect($err.Error()).To($*_)`,
+		`$g.Expect($err).Should($_.BeForbiddenError()); $g.Expect($err.Error()).Should($*_)`,
+	).
+		Report(`use BeForbiddenErrorWithMessage instead of a separate message check`)
+	m.Match(
+		`$g.Expect($err).To($_.BeInvalidError()); $g.Expect($err.Error()).To($*_)`,
+		`$g.Expect($err).Should($_.BeInvalidError()); $g.Expect($err.Error()).Should($*_)`,
+	).
+		Report(`use BeInvalidErrorWithMessage instead of a separate message check`)
+}

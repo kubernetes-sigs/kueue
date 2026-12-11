@@ -1949,10 +1949,7 @@ var _ = ginkgo.Describe("Workload topology-spreading validation", func() {
 						Obj()).
 					Obj()
 			},
-			gomega.And(
-				utiltesting.BeForbiddenError(),
-				gomega.MatchError(gomega.ContainSubstring(kueue.PodSetTopologySpreadingAnnotation)),
-			)),
+			integration.BeForbiddenErrorWithMessage(kueue.PodSetTopologySpreadingAnnotation)),
 		ginkgo.Entry("rejects a spreading annotation without a structured required topology",
 			func() *kueue.Workload {
 				return utiltestingapi.MakeWorkload("ann-only", ns.Name).PodSets(
@@ -1964,10 +1961,7 @@ var _ = ginkgo.Describe("Workload topology-spreading validation", func() {
 						Obj(),
 				).Obj()
 			},
-			gomega.And(
-				utiltesting.BeForbiddenError(),
-				gomega.MatchError(gomega.ContainSubstring("topologyRequest.required")),
-			)),
+			integration.BeForbiddenErrorWithMessage("topologyRequest.required")),
 		ginkgo.Entry("accepts a matching spreading group with equivalent parsed annotations",
 			func() *kueue.Workload {
 				return utiltestingapi.MakeWorkload("wl", ns.Name).PodSets(
@@ -2009,10 +2003,7 @@ var _ = ginkgo.Describe("Workload topology-spreading validation", func() {
 			func(wl *kueue.Workload) {
 				wl.Spec.PodSets[0].Template.Annotations[kueue.PodSetTopologySpreadingAnnotation] = "not-json"
 			},
-			gomega.And(
-				utiltesting.BeForbiddenError(),
-				gomega.MatchError(gomega.ContainSubstring(kueue.PodSetTopologySpreadingAnnotation)),
-			)),
+			integration.BeForbiddenErrorWithMessage(kueue.PodSetTopologySpreadingAnnotation)),
 		ginkgo.Entry("rejects a mismatched spreading annotation in a group",
 			func() *kueue.Workload {
 				return utiltestingapi.MakeWorkload("wl", ns.Name).PodSets(
@@ -2032,8 +2023,7 @@ var _ = ginkgo.Describe("Workload topology-spreading validation", func() {
 				wl.Spec.PodSets[1].Template.Annotations[kueue.PodSetTopologySpreadingAnnotation] = webhookOtherSpreadingJSON
 			},
 			gomega.And(
-				utiltesting.BeForbiddenError(),
-				gomega.MatchError(gomega.ContainSubstring(kueue.PodSetTopologySpreadingAnnotation)),
+				integration.BeForbiddenErrorWithMessage(kueue.PodSetTopologySpreadingAnnotation),
 				gomega.MatchError(gomega.ContainSubstring("spec.podSets[1].template.metadata.annotations["+kueue.PodSetTopologySpreadingAnnotation+"]")),
 			)),
 	)

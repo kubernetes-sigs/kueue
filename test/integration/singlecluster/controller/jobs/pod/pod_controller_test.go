@@ -3110,10 +3110,7 @@ var _ = ginkgo.Describe("Pod controller", ginkgo.Label("job:pod", "area:jobs"), 
 					Obj()
 
 				err := k8sClient.Create(ctx, pod)
-				gomega.Expect(err).Should(gomega.And(
-					utiltesting.BeForbiddenError(),
-					gomega.MatchError(gomega.ContainSubstring("metadata.annotations")),
-				))
+				gomega.Expect(err).Should(integration.BeForbiddenErrorWithMessage("metadata.annotations"))
 			})
 
 			ginkgo.It("should reject pod with GroupNameAnnotation but missing GroupTotalCountAnnotation", func() {
@@ -3124,8 +3121,7 @@ var _ = ginkgo.Describe("Pod controller", ginkgo.Label("job:pod", "area:jobs"), 
 
 				err := k8sClient.Create(ctx, pod)
 				gomega.Expect(err).Should(gomega.And(
-					utiltesting.BeForbiddenError(),
-					gomega.MatchError(gomega.ContainSubstring(podconstants.GroupTotalCountAnnotation)),
+					integration.BeForbiddenErrorWithMessage(podconstants.GroupTotalCountAnnotation),
 					gomega.MatchError(gomega.ContainSubstring(podconstants.GroupNameAnnotation)),
 				))
 			})
@@ -4598,10 +4594,7 @@ var _ = ginkgo.Describe("Pod controller with TopologyAwareScheduling", ginkgo.La
 			MakeGroup(2)
 
 		ginkgo.By("Creating the first Pod of the group", func() {
-			gomega.Expect(k8sClient.Create(ctx, group[0])).Should(gomega.SatisfyAll(
-				utiltesting.BeForbiddenError(),
-				gomega.MatchError(gomega.ContainSubstring(kueue.PodGroupPodIndexLabelAnnotation)),
-			))
+			gomega.Expect(k8sClient.Create(ctx, group[0])).Should(integration.BeForbiddenErrorWithMessage(kueue.PodGroupPodIndexLabelAnnotation))
 		})
 	})
 })
