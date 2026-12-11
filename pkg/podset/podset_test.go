@@ -28,6 +28,7 @@ import (
 	"k8s.io/component-base/featuregate"
 
 	kueue "sigs.k8s.io/kueue/apis/kueue/v1beta2"
+	"sigs.k8s.io/kueue/pkg/constants"
 	"sigs.k8s.io/kueue/pkg/features"
 	"sigs.k8s.io/kueue/pkg/util/tas"
 	utiltesting "sigs.k8s.io/kueue/pkg/util/testing"
@@ -485,6 +486,53 @@ func TestMergeRestore(t *testing.T) {
 			},
 			wantError:  ErrInvalidPodSetUpdate,
 			wantPodSet: basePodSet.DeepCopy(),
+		},
+		"queue labels from a previous admission are replaced": {
+			podSet: utiltestingapi.MakePodSet("", 1).
+				Labels(map[string]string{
+					constants.ClusterQueueLabel: "manager-cq",
+					constants.LocalQueueLabel:   "old-lq",
+					"app":                       "inference",
+				}).Obj(),
+			info: PodSetInfo{Labels: map[string]string{
+				constants.ClusterQueueLabel: "worker-cq",
+				constants.LocalQueueLabel:   "new-lq",
+			}},
+			wantPodSet: utiltestingapi.MakePodSet("", 1).
+				Labels(map[string]string{
+					constants.ClusterQueueLabel: "worker-cq",
+					constants.LocalQueueLabel:   "new-lq",
+					"app":                       "inference",
+				}).Obj(),
+			wantRestoreChanges: true,
+		},
+		"queue labels absent from admission are preserved": {
+			podSet: utiltestingapi.MakePodSet("", 1).
+				Labels(map[string]string{constants.ClusterQueueLabel: "manager-cq"}).Obj(),
+			info: PodSetInfo{Labels: map[string]string{"app": "inference"}},
+			wantPodSet: utiltestingapi.MakePodSet("", 1).
+				Labels(map[string]string{
+					constants.ClusterQueueLabel: "manager-cq",
+					"app":                       "inference",
+				}).Obj(),
+			wantRestoreChanges: true,
+		},
+		"queue label replacement does not mask other label conflicts or mutate the template on failure": {
+			podSet: utiltestingapi.MakePodSet("", 1).
+				Labels(map[string]string{
+					constants.ClusterQueueLabel: "manager-cq",
+					"app":                       "inference",
+				}).Obj(),
+			info: PodSetInfo{Labels: map[string]string{
+				constants.ClusterQueueLabel: "worker-cq",
+				"app":                       "other-app",
+			}},
+			wantError: ErrInvalidPodSetUpdate,
+			wantPodSet: utiltestingapi.MakePodSet("", 1).
+				Labels(map[string]string{
+					constants.ClusterQueueLabel: "manager-cq",
+					"app":                       "inference",
+				}).Obj(),
 		},
 		"conflicting annotation": {
 			podSet: basePodSet.DeepCopy(),

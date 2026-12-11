@@ -35,6 +35,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	kueue "sigs.k8s.io/kueue/apis/kueue/v1beta2"
+	"sigs.k8s.io/kueue/pkg/constants"
 	"sigs.k8s.io/kueue/pkg/features"
 	utilmaps "sigs.k8s.io/kueue/pkg/util/maps"
 	utiltas "sigs.k8s.io/kueue/pkg/util/tas"
@@ -235,10 +236,17 @@ func Merge(log logr.Logger, meta *metav1.ObjectMeta, spec *corev1.PodSpec, info 
 	}
 	tmp := PodSetInfo{
 		Annotations:     meta.Annotations,
-		Labels:          meta.Labels,
+		Labels:          maps.Clone(meta.Labels),
 		NodeSelector:    spec.NodeSelector,
 		Tolerations:     spec.Tolerations,
 		SchedulingGates: spec.SchedulingGates,
+	}
+	// Queue labels describe this admission, not the original template. A
+	// MultiKueue worker may use a different ClusterQueue than its manager.
+	for _, key := range []string{constants.ClusterQueueLabel, constants.LocalQueueLabel} {
+		if value, found := info.Labels[key]; found {
+			tmp.AddOrUpdateLabel(key, value)
+		}
 	}
 	if err := tmp.Merge(info); err != nil {
 		return err
