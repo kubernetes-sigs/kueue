@@ -491,9 +491,13 @@ func (index tasReservationOwnerIndex) covers(pod *tasPodUsageValue) bool {
 	return found
 }
 
-// owns returns true only for a comparable, exact owner match. An ambiguous
-// controller chain is safe for avoiding double-accounting against an active
-// reservation, but not for crediting physical capacity to a new admission.
+// owns reports whether the Pod's physical capacity can be credited to the
+// Workload. The callers already matched the Workload name on the Pod, so owns
+// rules out a Pod without a controller, and a Pod whose controller has the kind
+// of an owner of the Workload but another UID, such as a Pod of an earlier Job
+// that reused the Workload name. A Pod controlled by a child object, such as a
+// JobSet's Job or a RayJob's RayCluster, has no owner to compare, so the
+// Workload name decides.
 func (index tasReservationOwnerIndex) owns(pod *tasPodUsageValue) bool {
 	if !index.valid {
 		return false
@@ -508,10 +512,11 @@ func (index tasReservationOwnerIndex) owns(pod *tasPodUsageValue) bool {
 	if pod.ownerUID == "" {
 		return false
 	}
-	_, found := index.identities[tasOwnerIdentity{
-		apiVersion: pod.ownerAPIVersion, kind: pod.ownerKind,
-		uid: pod.ownerUID,
-	}]
+	ownerType := tasOwnerType{apiVersion: pod.ownerAPIVersion, kind: pod.ownerKind}
+	if _, comparable := index.types[ownerType]; !comparable {
+		return true
+	}
+	_, found := index.identities[tasOwnerIdentity{tasOwnerType: ownerType, uid: pod.ownerUID}]
 	return found
 }
 

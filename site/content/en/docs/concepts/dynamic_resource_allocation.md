@@ -324,10 +324,6 @@ does for node taints. To requeue such workloads, enable
 
 ### Limitations of the check
 
-- **Preempting a workload whose Pods have another owner frees no devices**: Kueue frees the
-  devices of a preempted workload only when its Pods and the workload have the same owner.
-  For example, a child Job or a RayCluster owns the Pods of a JobSet, a TrainJob or a
-  RayJob. So a preemptor that needs their devices stays pending.
 - **Kubernetes DRA feature gates are read from the Kueue process**: the check follows
   the gates of the Kubernetes version Kueue is built with, Kubernetes 1.37 since Kueue
   v0.20, not the cluster's. This matters only when objects carry the fields of a DRA
