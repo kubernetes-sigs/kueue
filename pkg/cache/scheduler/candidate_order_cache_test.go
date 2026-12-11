@@ -25,28 +25,11 @@ import (
 	"testing"
 	"time"
 
-	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-
 	kueue "sigs.k8s.io/kueue/apis/kueue/v1beta2"
 	utiltesting "sigs.k8s.io/kueue/pkg/util/testing"
 	utiltestingapi "sigs.k8s.io/kueue/pkg/util/testing/v1beta2"
 	"sigs.k8s.io/kueue/pkg/workload"
 )
-
-func evictedInfo(t *testing.T, name string, evicted bool) *workload.Info {
-	t.Helper()
-	_, log := utiltesting.ContextWithLog(t)
-	wl := utiltestingapi.MakeWorkload(name, "ns")
-	if evicted {
-		wl = wl.Condition(metav1.Condition{
-			Type:               kueue.WorkloadEvicted,
-			Status:             metav1.ConditionTrue,
-			Reason:             "test",
-			LastTransitionTime: metav1.NewTime(time.Now()),
-		})
-	}
-	return workload.NewInfo(log, wl.Obj())
-}
 
 func orderCmp(a, b *workload.Info) int {
 	aEv, bEv := workload.IsEvicted(a.Obj), workload.IsEvicted(b.Obj)
@@ -78,10 +61,12 @@ func names(infos []*workload.Info) []string {
 // TestBuildCandidateOrderEntry checks the entry a miss produces: workloads sorted
 // by the comparator with the evicted prefix length recorded.
 func TestBuildCandidateOrderEntry(t *testing.T) {
-	e1 := evictedInfo(t, "e1", true)
-	e2 := evictedInfo(t, "e2", true)
-	n1 := evictedInfo(t, "n1", false)
-	n2 := evictedInfo(t, "n2", false)
+	_, log := utiltesting.ContextWithLog(t)
+	now := time.Now()
+	e1 := workload.NewInfo(log, utiltestingapi.MakeWorkload("e1", "ns").EvictedAt(now).Obj())
+	e2 := workload.NewInfo(log, utiltestingapi.MakeWorkload("e2", "ns").EvictedAt(now).Obj())
+	n1 := workload.NewInfo(log, utiltestingapi.MakeWorkload("n1", "ns").Obj())
+	n2 := workload.NewInfo(log, utiltestingapi.MakeWorkload("n2", "ns").Obj())
 
 	cases := map[string]struct {
 		cq                  *ClusterQueueSnapshot
@@ -121,8 +106,11 @@ func TestBuildCandidateOrderEntry(t *testing.T) {
 // returns the same cache-owned slice on a subsequent call while membership is
 // unchanged.
 func TestGetBuildsThenReuses(t *testing.T) {
+	_, log := utiltesting.ContextWithLog(t)
 	cache := newCandidateOrderCache()
-	cq := cqWith("cq", evictedInfo(t, "n1", false), evictedInfo(t, "e1", true))
+	cq := cqWith("cq",
+		workload.NewInfo(log, utiltestingapi.MakeWorkload("n1", "ns").Obj()),
+		workload.NewInfo(log, utiltestingapi.MakeWorkload("e1", "ns").EvictedAt(time.Now()).Obj()))
 
 	var first []*workload.Info
 	t.Run("miss builds and returns sorted order", func(t *testing.T) {
@@ -147,8 +135,9 @@ func TestGetBuildsThenReuses(t *testing.T) {
 // TestGetInvalidatesOnMembershipChange verifies that once a CQ's workload set
 // changes, matches rejects the stale entry and Get rebuilds it.
 func TestGetInvalidatesOnMembershipChange(t *testing.T) {
+	_, log := utiltesting.ContextWithLog(t)
 	cache := newCandidateOrderCache()
-	n1 := evictedInfo(t, "n1", false)
+	n1 := workload.NewInfo(log, utiltestingapi.MakeWorkload("n1", "ns").Obj())
 	cq := cqWith("cq", n1)
 
 	if got, _ := cache.Get(cq, orderCmp); !slices.Equal(names(got), []string{"n1"}) {
@@ -156,7 +145,7 @@ func TestGetInvalidatesOnMembershipChange(t *testing.T) {
 	}
 
 	// Add a workload under the same CQ name: the old entry no longer matches.
-	n2 := evictedInfo(t, "n2", false)
+	n2 := workload.NewInfo(log, utiltestingapi.MakeWorkload("n2", "ns").Obj())
 	cq.Workloads[workload.Key(n2.Obj)] = n2
 
 	got, _ := cache.Get(cq, orderCmp)
@@ -166,9 +155,10 @@ func TestGetInvalidatesOnMembershipChange(t *testing.T) {
 }
 
 func TestGetReusesEntryAfterSnapshotRemovalAndRestore(t *testing.T) {
+	_, log := utiltesting.ContextWithLog(t)
 	cache := newCandidateOrderCache()
-	n1 := evictedInfo(t, "n1", false)
-	n2 := evictedInfo(t, "n2", false)
+	n1 := workload.NewInfo(log, utiltestingapi.MakeWorkload("n1", "ns").Obj())
+	n2 := workload.NewInfo(log, utiltestingapi.MakeWorkload("n2", "ns").Obj())
 	cq := cqWith("cq", n1, n2)
 
 	cache.Get(cq, orderCmp)
@@ -193,9 +183,10 @@ func TestGetReusesEntryAfterSnapshotRemovalAndRestore(t *testing.T) {
 // TestMatches covers the per-read validation: an entry matches when every
 // current CQ workload key is covered by the cached ordering.
 func TestMatches(t *testing.T) {
-	n1 := evictedInfo(t, "n1", false)
-	n2 := evictedInfo(t, "n2", false)
-	n3 := evictedInfo(t, "n3", false)
+	_, log := utiltesting.ContextWithLog(t)
+	n1 := workload.NewInfo(log, utiltestingapi.MakeWorkload("n1", "ns").Obj())
+	n2 := workload.NewInfo(log, utiltestingapi.MakeWorkload("n2", "ns").Obj())
+	n3 := workload.NewInfo(log, utiltestingapi.MakeWorkload("n3", "ns").Obj())
 	base := cqWith("cq", n1, n2)
 	e := buildCandidateOrderEntry(base, orderCmp)
 
@@ -232,9 +223,12 @@ func TestMatches(t *testing.T) {
 // TestWarm verifies Warm populates entries for every CQ so later Get calls hit
 // the cache, and that already-warm entries are left untouched.
 func TestWarm(t *testing.T) {
+	_, log := utiltesting.ContextWithLog(t)
 	cache := newCandidateOrderCache()
-	cqA := cqWith("a", evictedInfo(t, "n1", false), evictedInfo(t, "e1", true))
-	cqB := cqWith("b", evictedInfo(t, "n2", false))
+	cqA := cqWith("a",
+		workload.NewInfo(log, utiltestingapi.MakeWorkload("n1", "ns").Obj()),
+		workload.NewInfo(log, utiltestingapi.MakeWorkload("e1", "ns").EvictedAt(time.Now()).Obj()))
+	cqB := cqWith("b", workload.NewInfo(log, utiltestingapi.MakeWorkload("n2", "ns").Obj()))
 
 	t.Run("populates entries for all CQs", func(t *testing.T) {
 		cache.Warm(t.Context(), []*ClusterQueueSnapshot{cqA, cqB}, orderCmp)
@@ -269,10 +263,14 @@ func TestWarmCancellation(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			ctx, cancel := context.WithCancel(t.Context())
 			defer cancel()
+			_, log := utiltesting.ContextWithLog(t)
 			cache := newCandidateOrderCache()
 			var cqs []*ClusterQueueSnapshot
+			now := time.Now()
 			for i := range 64 {
-				cqs = append(cqs, cqWith(kueue.ClusterQueueReference(fmt.Sprintf("cq-%d", i)), evictedInfo(t, "n", false), evictedInfo(t, "e", true)))
+				n := workload.NewInfo(log, utiltestingapi.MakeWorkload("n", "ns").Obj())
+				e := workload.NewInfo(log, utiltestingapi.MakeWorkload("e", "ns").EvictedAt(now).Obj())
+				cqs = append(cqs, cqWith(kueue.ClusterQueueReference(fmt.Sprintf("cq-%d", i)), n, e))
 			}
 			if tc.cancelBeforeWarm {
 				cancel()
@@ -303,10 +301,12 @@ func TestWarmCancellation(t *testing.T) {
 // hands to buildBuckets: evicted workloads rank first under CandidatesOrdering,
 // so they form a prefix whose length the binary search must find exactly.
 func TestEvictedPrefixLen(t *testing.T) {
-	e1 := evictedInfo(t, "e1", true)
-	e2 := evictedInfo(t, "e2", true)
-	n1 := evictedInfo(t, "n1", false)
-	n2 := evictedInfo(t, "n2", false)
+	_, log := utiltesting.ContextWithLog(t)
+	now := time.Now()
+	e1 := workload.NewInfo(log, utiltestingapi.MakeWorkload("e1", "ns").EvictedAt(now).Obj())
+	e2 := workload.NewInfo(log, utiltestingapi.MakeWorkload("e2", "ns").EvictedAt(now).Obj())
+	n1 := workload.NewInfo(log, utiltestingapi.MakeWorkload("n1", "ns").Obj())
+	n2 := workload.NewInfo(log, utiltestingapi.MakeWorkload("n2", "ns").Obj())
 
 	cases := map[string]struct {
 		in   []*workload.Info

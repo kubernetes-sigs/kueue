@@ -2095,24 +2095,24 @@ func TestCohortAdmittedWorkloadsRelabelSynchronizesWithCacheLock(t *testing.T) {
 		ResourceGroup(flavorQuotas).
 		Obj()
 	now := time.Now()
-	admit := func(cqName kueue.ClusterQueueReference, wlName string) *kueue.Workload {
-		return utiltestingapi.MakeWorkload(wlName, "ns").
-			Request(corev1.ResourceCPU, "1").
-			ReserveQuotaAt(utiltestingapi.MakeAdmission(cqName).
-				PodSets(utiltestingapi.MakePodSetAssignment(kueue.DefaultPodSetName).
-					Assignment(corev1.ResourceCPU, "default", "1").
-					Obj()).
-				Obj(), now).
-			AdmittedAt(true, now).
-			Obj()
-	}
-	for _, cq := range []*kueue.ClusterQueue{cqAlpha, cqBeta} {
-		customLabels.CQStore(kueue.ClusterQueueReference(cq.Name), cq.Labels, cq.Annotations)
-		if err := cache.AddClusterQueue(ctx, cq); err != nil {
+	requested := utiltestingapi.MakeWorkload("", "ns").Request(corev1.ResourceCPU, "1")
+	alpha0 := requested.Clone().Name("cq-alpha-wl-0").SimpleReserveQuota("cq-alpha", "default", now).AdmittedAt(true, now).Obj()
+	beta0 := requested.Clone().Name("cq-beta-wl-0").SimpleReserveQuota("cq-beta", "default", now).AdmittedAt(true, now).Obj()
+	alpha1 := requested.Clone().Name("cq-alpha-wl-1").SimpleReserveQuota("cq-alpha", "default", now).AdmittedAt(true, now).Obj()
+	beta1 := requested.Clone().Name("cq-beta-wl-1").SimpleReserveQuota("cq-beta", "default", now).AdmittedAt(true, now).Obj()
+	for _, item := range []struct {
+		cq *kueue.ClusterQueue
+		wl *kueue.Workload
+	}{
+		{cqAlpha, alpha0},
+		{cqBeta, beta0},
+	} {
+		customLabels.CQStore(kueue.ClusterQueueReference(item.cq.Name), item.cq.Labels, item.cq.Annotations)
+		if err := cache.AddClusterQueue(ctx, item.cq); err != nil {
 			t.Fatal(err)
 		}
-		if !cache.AddOrUpdateWorkload(ctx, log, admit(kueue.ClusterQueueReference(cq.Name), cq.Name+"-wl-0")) {
-			t.Fatalf("workload %s-wl-0 not added", cq.Name)
+		if !cache.AddOrUpdateWorkload(ctx, log, item.wl) {
+			t.Fatalf("workload %s not added", item.wl.Name)
 		}
 	}
 
@@ -2126,7 +2126,7 @@ func TestCohortAdmittedWorkloadsRelabelSynchronizesWithCacheLock(t *testing.T) {
 			ResourceGroup(flavorQuotas).
 			Obj()
 		customLabels.CQStore(kueue.ClusterQueueReference(relabeled.Name), relabeled.Labels, relabeled.Annotations)
-		if !cache.AddOrUpdateWorkload(ctx, log, admit("cq-alpha", "cq-alpha-wl-1")) {
+		if !cache.AddOrUpdateWorkload(ctx, log, alpha1) {
 			t.Error("workload cq-alpha-wl-1 not added")
 		}
 		if err := cache.UpdateClusterQueue(log, relabeled); err != nil {
@@ -2135,7 +2135,7 @@ func TestCohortAdmittedWorkloadsRelabelSynchronizesWithCacheLock(t *testing.T) {
 	})
 	wg.Go(func() {
 		<-start
-		if !cache.AddOrUpdateWorkload(ctx, log, admit("cq-beta", "cq-beta-wl-1")) {
+		if !cache.AddOrUpdateWorkload(ctx, log, beta1) {
 			t.Error("workload cq-beta-wl-1 not added")
 		}
 	})

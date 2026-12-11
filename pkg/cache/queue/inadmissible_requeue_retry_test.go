@@ -60,7 +60,7 @@ func TestInadmissibleRequeueWorkerRetry(t *testing.T) {
 		defer r.queue.ShutDown()
 		m := NewManager(cl, nil, r)
 		addInadmissibleTestQueue(ctx, t, m, "cq", "lq", "ns", "")
-		first := addInadmissibleTestWorkload(ctx, t, m, cl, "cq", "lq", "ns", "first")
+		first := addInadmissibleTestWorkload(ctx, t, m, cl, "cq", utiltestingapi.MakeWorkload("first", "ns").Queue("lq").Obj())
 		done := make(chan error, 1)
 		go func() { done <- r.Start(ctx) }()
 		defer func() {
@@ -101,7 +101,7 @@ func TestInadmissibleRequeueWorkerRetry(t *testing.T) {
 			t.Fatal("worker did not recover without a second notification")
 		}
 
-		second := addInadmissibleTestWorkload(ctx, t, m, cl, "cq", "lq", "ns", "second")
+		second := addInadmissibleTestWorkload(ctx, t, m, cl, "cq", utiltestingapi.MakeWorkload("second", "ns").Queue("lq").Obj())
 		r.notifyClusterQueue("cq")
 		time.Sleep(configapi.DefaultInadmissibleWorkloadRequeuerBatchPeriod)
 		synctest.Wait()
@@ -116,9 +116,8 @@ func TestInadmissibleRequeueWorkerRetry(t *testing.T) {
 	})
 }
 
-func addInadmissibleTestWorkload(ctx context.Context, t *testing.T, m *Manager, cl client.Client, cqName, lqName, namespace, name string) *kueue.Workload {
+func addInadmissibleTestWorkload(ctx context.Context, t *testing.T, m *Manager, cl client.Client, cqName string, wl *kueue.Workload) *kueue.Workload {
 	t.Helper()
-	wl := utiltestingapi.MakeWorkload(name, namespace).Queue(kueue.LocalQueueName(lqName)).Obj()
 	if err := cl.Create(ctx, wl); err != nil {
 		t.Fatalf("create Workload: %v", err)
 	}
@@ -127,7 +126,7 @@ func addInadmissibleTestWorkload(ctx context.Context, t *testing.T, m *Manager, 
 	_, log := utiltesting.ContextWithLog(t)
 	m.RequeueWorkload(ctx, workload.NewInfo(log, wl), RequeueReasonGeneric, "")
 	if got := m.getClusterQueue(kueue.ClusterQueueReference(cqName)).workloads.GetInadmissible(workload.Key(wl)); got == nil {
-		t.Fatalf("Workload %s was not placed in inadmissible", name)
+		t.Fatalf("Workload %s was not placed in inadmissible", wl.Name)
 	}
 	return wl
 }
@@ -166,8 +165,8 @@ func TestInadmissibleRequeueCohortPartialProgress(t *testing.T) {
 	m := NewManager(cl, nil, r)
 	addInadmissibleTestQueue(ctx, t, m, "cq-a", "lq-a", "ns-a", "shared")
 	addInadmissibleTestQueue(ctx, t, m, "cq-b", "lq-b", "ns-b", "shared")
-	wlA := addInadmissibleTestWorkload(ctx, t, m, cl, "cq-a", "lq-a", "ns-a", "wl-a")
-	wlB := addInadmissibleTestWorkload(ctx, t, m, cl, "cq-b", "lq-b", "ns-b", "wl-b")
+	wlA := addInadmissibleTestWorkload(ctx, t, m, cl, "cq-a", utiltestingapi.MakeWorkload("wl-a", "ns-a").Queue("lq-a").Obj())
+	wlB := addInadmissibleTestWorkload(ctx, t, m, cl, "cq-b", utiltestingapi.MakeWorkload("wl-b", "ns-b").Queue("lq-b").Obj())
 
 	req := requeueRequest{Cohort: "shared"}
 	r.reconcile(ctx, req)
@@ -210,7 +209,7 @@ func TestInadmissibleRequeueBackoffDoesNotRetry(t *testing.T) {
 	defer r.queue.ShutDown()
 	m := NewManager(cl, nil, r)
 	addInadmissibleTestQueue(ctx, t, m, "cq", "lq", "ns", "")
-	wl := addInadmissibleTestWorkload(ctx, t, m, cl, "cq", "lq", "ns", "in-backoff")
+	wl := addInadmissibleTestWorkload(ctx, t, m, cl, "cq", utiltestingapi.MakeWorkload("in-backoff", "ns").Queue("lq").Obj())
 	cq := m.getClusterQueue("cq")
 	cq.rwm.Lock()
 	pending := cq.workloads.GetInadmissible(workload.Key(wl))
@@ -239,7 +238,7 @@ func TestInadmissibleRequeueMissingNamespaceRetries(t *testing.T) {
 	defer r.queue.ShutDown()
 	m := NewManager(cl, nil, r)
 	addInadmissibleTestQueue(ctx, t, m, "cq", "lq", "ns", "")
-	wl := addInadmissibleTestWorkload(ctx, t, m, cl, "cq", "lq", "ns", "wl")
+	wl := addInadmissibleTestWorkload(ctx, t, m, cl, "cq", utiltestingapi.MakeWorkload("wl", "ns").Queue("lq").Obj())
 	req := requeueRequest{ClusterQueue: "cq"}
 
 	r.reconcile(ctx, req)

@@ -28,6 +28,7 @@ import (
 
 	"sigs.k8s.io/kueue/pkg/resources"
 	utiltesting "sigs.k8s.io/kueue/pkg/util/testing"
+	testingpod "sigs.k8s.io/kueue/pkg/util/testingjobs/pod"
 )
 
 func TestNonTasUsageCacheRemovedNode(t *testing.T) {
@@ -38,10 +39,10 @@ func TestNonTasUsageCacheRemovedNode(t *testing.T) {
 	}{
 		"update with succeeded pod returns node": {
 			setup: func(cache *nonTasUsageCache, log logr.Logger) {
-				cache.update(makePod("pod1", "ns", "node-a", "2"), log)
+				cache.update(testingpod.MakePod("pod1", "ns").NodeName("node-a").Request(corev1.ResourceCPU, "2").Obj(), log)
 			},
 			action: func(cache *nonTasUsageCache, log logr.Logger) string {
-				pod := makePod("pod1", "ns", "node-a", "2")
+				pod := testingpod.MakePod("pod1", "ns").NodeName("node-a").Request(corev1.ResourceCPU, "2").Obj()
 				pod.Status.Phase = corev1.PodSucceeded
 				return cache.update(pod, log)
 			},
@@ -49,10 +50,10 @@ func TestNonTasUsageCacheRemovedNode(t *testing.T) {
 		},
 		"update with failed pod returns node": {
 			setup: func(cache *nonTasUsageCache, log logr.Logger) {
-				cache.update(makePod("pod1", "ns", "node-a", "2"), log)
+				cache.update(testingpod.MakePod("pod1", "ns").NodeName("node-a").Request(corev1.ResourceCPU, "2").Obj(), log)
 			},
 			action: func(cache *nonTasUsageCache, log logr.Logger) string {
-				pod := makePod("pod1", "ns", "node-a", "2")
+				pod := testingpod.MakePod("pod1", "ns").NodeName("node-a").Request(corev1.ResourceCPU, "2").Obj()
 				pod.Status.Phase = corev1.PodFailed
 				return cache.update(pod, log)
 			},
@@ -60,42 +61,40 @@ func TestNonTasUsageCacheRemovedNode(t *testing.T) {
 		},
 		"update with terminated pod not in cache returns empty": {
 			action: func(cache *nonTasUsageCache, log logr.Logger) string {
-				pod := makePod("pod1", "ns", "node-a", "2")
+				pod := testingpod.MakePod("pod1", "ns").NodeName("node-a").Request(corev1.ResourceCPU, "2").Obj()
 				pod.Status.Phase = corev1.PodSucceeded
 				return cache.update(pod, log)
 			},
 		},
 		"update with new running pod returns empty": {
 			action: func(cache *nonTasUsageCache, log logr.Logger) string {
-				return cache.update(makePod("pod1", "ns", "node-a", "2"), log)
+				return cache.update(testingpod.MakePod("pod1", "ns").NodeName("node-a").Request(corev1.ResourceCPU, "2").Obj(), log)
 			},
 		},
 		"update existing running pod with decreased requests returns old node": {
 			setup: func(cache *nonTasUsageCache, log logr.Logger) {
-				cache.update(makePod("pod1", "ns", "node-a", "4"), log)
+				cache.update(testingpod.MakePod("pod1", "ns").NodeName("node-a").Request(corev1.ResourceCPU, "4").Obj(), log)
 			},
 			action: func(cache *nonTasUsageCache, log logr.Logger) string {
-				return cache.update(makePod("pod1", "ns", "node-a", "2"), log)
+				return cache.update(testingpod.MakePod("pod1", "ns").NodeName("node-a").Request(corev1.ResourceCPU, "2").Obj(), log)
 			},
 			wantNode: "node-a",
 		},
 		"update existing running pod with increased requests returns empty": {
 			setup: func(cache *nonTasUsageCache, log logr.Logger) {
-				cache.update(makePod("pod1", "ns", "node-a", "2"), log)
+				cache.update(testingpod.MakePod("pod1", "ns").NodeName("node-a").Request(corev1.ResourceCPU, "2").Obj(), log)
 			},
 			action: func(cache *nonTasUsageCache, log logr.Logger) string {
-				return cache.update(makePod("pod1", "ns", "node-a", "4"), log)
+				return cache.update(testingpod.MakePod("pod1", "ns").NodeName("node-a").Request(corev1.ResourceCPU, "4").Obj(), log)
 			},
 		},
 		"replacement pod without the old CPU request returns old node": {
 			setup: func(cache *nonTasUsageCache, log logr.Logger) {
-				pod := makePod("pod1", "ns", "node-a", "2")
-				pod.UID = "old-pod"
+				pod := testingpod.MakePod("pod1", "ns").NodeName("node-a").Request(corev1.ResourceCPU, "2").UID("old-pod").Obj()
 				cache.update(pod, log)
 			},
 			action: func(cache *nonTasUsageCache, log logr.Logger) string {
-				pod := makePod("pod1", "ns", "node-a", "0")
-				pod.UID = "new-pod"
+				pod := testingpod.MakePod("pod1", "ns").NodeName("node-a").Request(corev1.ResourceCPU, "0").UID("new-pod").Obj()
 				delete(pod.Spec.Containers[0].Resources.Requests, corev1.ResourceCPU)
 				return cache.update(pod, log)
 			},
@@ -103,16 +102,16 @@ func TestNonTasUsageCacheRemovedNode(t *testing.T) {
 		},
 		"update existing running pod moved to new node returns old node": {
 			setup: func(cache *nonTasUsageCache, log logr.Logger) {
-				cache.update(makePod("pod1", "ns", "node-a", "2"), log)
+				cache.update(testingpod.MakePod("pod1", "ns").NodeName("node-a").Request(corev1.ResourceCPU, "2").Obj(), log)
 			},
 			action: func(cache *nonTasUsageCache, log logr.Logger) string {
-				return cache.update(makePod("pod1", "ns", "node-b", "2"), log)
+				return cache.update(testingpod.MakePod("pod1", "ns").NodeName("node-b").Request(corev1.ResourceCPU, "2").Obj(), log)
 			},
 			wantNode: "node-a",
 		},
 		"delete existing pod returns node": {
 			setup: func(cache *nonTasUsageCache, log logr.Logger) {
-				cache.update(makePod("pod1", "ns", "node-a", "2"), log)
+				cache.update(testingpod.MakePod("pod1", "ns").NodeName("node-a").Request(corev1.ResourceCPU, "2").Obj(), log)
 			},
 			action: func(cache *nonTasUsageCache, log logr.Logger) string {
 				return cache.delete(types.NamespacedName{Namespace: "ns", Name: "pod1"}, log)
@@ -170,22 +169,6 @@ func collectNodeUsage(cache *nonTasUsageCache) map[string]resources.Requests {
 	return usage
 }
 
-func makePod(name, namespace, node string, cpu string) *corev1.Pod {
-	return &corev1.Pod{
-		Name: name, Namespace: namespace,
-		Spec: corev1.PodSpec{
-			NodeName: node,
-			Containers: []corev1.Container{{
-				Resources: corev1.ResourceRequirements{
-					Requests: corev1.ResourceList{
-						corev1.ResourceCPU: resource.MustParse(cpu),
-					},
-				},
-			}},
-		},
-	}
-}
-
 func TestNonTasUsageCacheIncrementalUpdates(t *testing.T) {
 	testCases := map[string]struct {
 		initialPods []*corev1.Pod
@@ -200,20 +183,20 @@ func TestNonTasUsageCacheIncrementalUpdates(t *testing.T) {
 		wantNodeUsage map[string]resources.Requests
 	}{
 		"add then delete same pod": {
-			initialPods: []*corev1.Pod{makePod("pod1", "ns", "node-a", "2")},
+			initialPods: []*corev1.Pod{testingpod.MakePod("pod1", "ns").NodeName("node-a").Request(corev1.ResourceCPU, "2").Obj()},
 			podsDelete:  []client.ObjectKey{{Namespace: "ns", Name: "pod1"}},
 		},
 		"multiple pods on same node": {
 			initialPods: []*corev1.Pod{
-				makePod("pod1", "ns", "node-a", "1"),
-				makePod("pod2", "ns", "node-a", "2"),
+				testingpod.MakePod("pod1", "ns").NodeName("node-a").Request(corev1.ResourceCPU, "1").Obj(),
+				testingpod.MakePod("pod2", "ns").NodeName("node-a").Request(corev1.ResourceCPU, "2").Obj(),
 			},
 			wantNodeUsage: map[string]resources.Requests{
 				"node-a": resources.NewRequestsFromMap(map[corev1.ResourceName]int64{corev1.ResourceCPU: 3000, corev1.ResourcePods: 2}),
 			},
 		},
 		"pod moves between nodes cleans up source node": {
-			initialPods: []*corev1.Pod{makePod("pod1", "ns", "node-a", "4")},
+			initialPods: []*corev1.Pod{testingpod.MakePod("pod1", "ns").NodeName("node-a").Request(corev1.ResourceCPU, "4").Obj()},
 			podsUpdate: func(pods []*corev1.Pod) {
 				pods[0].Spec.NodeName = "node-b"
 			},
@@ -222,7 +205,7 @@ func TestNonTasUsageCacheIncrementalUpdates(t *testing.T) {
 			},
 		},
 		"pod resize on same node updates usage to new requests": {
-			initialPods: []*corev1.Pod{makePod("pod1", "ns", "node-a", "1")},
+			initialPods: []*corev1.Pod{testingpod.MakePod("pod1", "ns").NodeName("node-a").Request(corev1.ResourceCPU, "1").Obj()},
 			podsUpdate: func(pods []*corev1.Pod) {
 				pods[0].Spec.Containers[0].Resources.Requests[corev1.ResourceCPU] = resource.MustParse("4")
 			},
@@ -232,8 +215,8 @@ func TestNonTasUsageCacheIncrementalUpdates(t *testing.T) {
 		},
 		"resize one of two pods on same node updates only that pod's contribution": {
 			initialPods: []*corev1.Pod{
-				makePod("pod1", "ns", "node-a", "1"),
-				makePod("pod2", "ns", "node-a", "2"),
+				testingpod.MakePod("pod1", "ns").NodeName("node-a").Request(corev1.ResourceCPU, "1").Obj(),
+				testingpod.MakePod("pod2", "ns").NodeName("node-a").Request(corev1.ResourceCPU, "2").Obj(),
 			},
 			podsUpdate: func(pods []*corev1.Pod) {
 				pods[0].Spec.Containers[0].Resources.Requests[corev1.ResourceCPU] = resource.MustParse("3")
@@ -243,7 +226,7 @@ func TestNonTasUsageCacheIncrementalUpdates(t *testing.T) {
 			},
 		},
 		"terminated pod removes usage": {
-			initialPods: []*corev1.Pod{makePod("pod1", "ns", "node-a", "2")},
+			initialPods: []*corev1.Pod{testingpod.MakePod("pod1", "ns").NodeName("node-a").Request(corev1.ResourceCPU, "2").Obj()},
 			podsUpdate: func(pods []*corev1.Pod) {
 				pods[0].Status.Phase = corev1.PodSucceeded
 			},
@@ -253,8 +236,8 @@ func TestNonTasUsageCacheIncrementalUpdates(t *testing.T) {
 		},
 		"removing one of two pods leaves node entry": {
 			initialPods: []*corev1.Pod{
-				makePod("pod1", "ns", "node-a", "1"),
-				makePod("pod2", "ns", "node-a", "1"),
+				testingpod.MakePod("pod1", "ns").NodeName("node-a").Request(corev1.ResourceCPU, "1").Obj(),
+				testingpod.MakePod("pod2", "ns").NodeName("node-a").Request(corev1.ResourceCPU, "1").Obj(),
 			},
 			podsDelete: []client.ObjectKey{{Namespace: "ns", Name: "pod1"}},
 			wantNodeUsage: map[string]resources.Requests{
@@ -263,8 +246,8 @@ func TestNonTasUsageCacheIncrementalUpdates(t *testing.T) {
 		},
 		"removing last pod cleans up node entry": {
 			initialPods: []*corev1.Pod{
-				makePod("pod1", "ns", "node-a", "1"),
-				makePod("pod2", "ns", "node-a", "1"),
+				testingpod.MakePod("pod1", "ns").NodeName("node-a").Request(corev1.ResourceCPU, "1").Obj(),
+				testingpod.MakePod("pod2", "ns").NodeName("node-a").Request(corev1.ResourceCPU, "1").Obj(),
 			},
 			podsDelete: []client.ObjectKey{
 				{Namespace: "ns", Name: "pod1"},
