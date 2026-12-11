@@ -1831,8 +1831,8 @@ func RestoreFeatureGatesAfterTest(tb testing.TB) {
 	restoreFeatureGatesOnCleanup(tb, slices.Collect(maps.Keys(utilfeature.DefaultMutableFeatureGate.GetAll())))
 }
 
-// LoadAndValidateFeatureGatesDuringTest loads feature gates and restores the registry at test cleanup,
-// including when loading returns errors.
+// LoadAndValidateFeatureGatesDuringTest loads feature gates and restores the registered gates at test cleanup,
+// including when loading returns errors. Unknown gate names cannot be removed from the registry.
 func LoadAndValidateFeatureGatesDuringTest(tb testing.TB, featureGateCLI string, featureGateMap map[string]bool) field.ErrorList {
 	tb.Helper()
 	RestoreFeatureGatesAfterTest(tb)
