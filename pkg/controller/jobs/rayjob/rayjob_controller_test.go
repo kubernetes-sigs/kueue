@@ -1044,9 +1044,9 @@ func TestRestorePodSetsInfo(t *testing.T) {
 		"matching length without submitter restores pod sets": {
 			job: baseJob.Clone().Obj(),
 			podSetsInfo: []podset.PodSetInfo{
-				{NodeSelector: map[string]string{"restored": "true"}},
-				{NodeSelector: map[string]string{"restored": "true"}},
-				{NodeSelector: map[string]string{"restored": "true"}},
+				{Name: "head", NodeSelector: map[string]string{"restored": "true"}},
+				{Name: "group1", NodeSelector: map[string]string{"restored": "true"}},
+				{Name: "group2", NodeSelector: map[string]string{"restored": "true"}},
 			},
 			wantChanged: true,
 		},
@@ -1058,10 +1058,10 @@ func TestRestorePodSetsInfo(t *testing.T) {
 		"K8sJobMode with matching length restores pod sets including the submitter": {
 			job: baseJob.Clone().WithSubmissionMode(rayv1.K8sJobMode).Obj(),
 			podSetsInfo: []podset.PodSetInfo{
-				{NodeSelector: map[string]string{"restored": "true"}},
-				{NodeSelector: map[string]string{"restored": "true"}},
-				{NodeSelector: map[string]string{"restored": "true"}},
-				{NodeSelector: map[string]string{"restored": "true"}},
+				{Name: "head", NodeSelector: map[string]string{"restored": "true"}},
+				{Name: "group1", NodeSelector: map[string]string{"restored": "true"}},
+				{Name: "group2", NodeSelector: map[string]string{"restored": "true"}},
+				{Name: "submitter", NodeSelector: map[string]string{"restored": "true"}},
 			},
 			wantChanged: true,
 		},
