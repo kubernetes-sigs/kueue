@@ -327,7 +327,14 @@ var _ = ginkgo.Describe("MultiKueue Reconnect", ginkgo.Label("area:multikueue", 
 				managerTestCluster.ctx, managerTestCluster.client, wlLookupKey,
 				f.multiKueueAC.Name, kueue.CheckStatePending,
 			)
-			gomega.Expect(worker1TestCluster.client.Get(worker1TestCluster.ctx, wlLookupKey, &kueue.Workload{})).To(utiltesting.BeNotFoundError())
+			// Wait past WithEventsBatchPeriod (250ms) so worker2's ADDED event finishes
+			// reconciling before worker1 reconnects.
+			gomega.Consistently(func(g gomega.Gomega) {
+				managerWl := &kueue.Workload{}
+				g.Expect(managerTestCluster.client.Get(managerTestCluster.ctx, wlLookupKey, managerWl)).To(gomega.Succeed())
+				g.Expect(managerWl.Status.NominatedClusterNames).To(gomega.Equal([]string{f.workerCluster2.Name}))
+				g.Expect(worker1TestCluster.client.Get(worker1TestCluster.ctx, wlLookupKey, &kueue.Workload{})).To(utiltesting.BeNotFoundError())
+			}, behavioral.ShortTimeout, behavioral.Interval).Should(gomega.Succeed())
 		})
 
 		ginkgo.By("restoring connection to worker1", func() {
