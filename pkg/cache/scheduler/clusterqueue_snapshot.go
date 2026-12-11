@@ -26,6 +26,7 @@ import (
 	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/util/sets"
 
+	kueuealpha "sigs.k8s.io/kueue/apis/kueue/v1alpha1"
 	kueue "sigs.k8s.io/kueue/apis/kueue/v1beta2"
 	"sigs.k8s.io/kueue/pkg/cache/hierarchy"
 	"sigs.k8s.io/kueue/pkg/dra"
@@ -74,6 +75,9 @@ type ClusterQueueSnapshot struct {
 	WorkloadsNotReady sets.Set[workload.Reference]
 	NamespaceSelector labels.Selector
 	Preemption        kueue.ClusterQueuePreemption
+	// PreemptionConfig is a copy of the PreemptionConfig named by PreemptionConfigName,
+	// or nil when the Cache does not hold that PreemptionConfig.
+	PreemptionConfig *kueuealpha.PreemptionConfig
 	// PreemptionConfigName is the name of the PreemptionConfig referenced by the ClusterQueue.
 	// Only present when the ConfigurablePreemptions feature gate is enabled.
 	PreemptionConfigName      *string

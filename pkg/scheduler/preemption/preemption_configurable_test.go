@@ -253,6 +253,10 @@ func TestConfigurablePreemptions(t *testing.T) {
 		wantPreempted                  sets.Set[workload.Reference]
 		wantReasons                    map[workload.Reference]string
 		wantConfigurableReasonsData    map[workload.Reference]*policy.ConfigurablePreemptionReasonData
+
+		// configNotCached puts config only in the API server, as after a start,
+		// before the PreemptionConfig controller has stored it in the cache.
+		configNotCached bool
 	}{
 		"no candidates for CQ without config": {
 			clusterQueues: []*kueue.ClusterQueue{
@@ -322,6 +326,18 @@ func TestConfigurablePreemptions(t *testing.T) {
 				*unitWl.Clone().Name("a2").SimpleReserveQuota("a", "default", now).Obj(),
 			},
 			incoming:      unitWl.Clone().Name("a_incoming").Label("team", "batch").Obj(),
+			targetCQ:      "a",
+			wantPreempted: sets.New[workload.Reference](),
+		},
+		"no candidates while the PreemptionConfig is not in the cache yet": {
+			clusterQueues:   baseCQs,
+			config:          baseConfig,
+			configNotCached: true,
+			admitted: []kueue.Workload{
+				*unitWl.Clone().Name("a1").SimpleReserveQuota("a", "default", now).Obj(),
+				*unitWl.Clone().Name("a2").SimpleReserveQuota("a", "default", now).Obj(),
+			},
+			incoming:      unitWl.Clone().Name("a_incoming").Obj(),
 			targetCQ:      "a",
 			wantPreempted: sets.New[workload.Reference](),
 		},
@@ -1096,13 +1112,18 @@ func TestConfigurablePreemptions(t *testing.T) {
 			for i := range tc.admitted {
 				tc.admitted[i].UID = types.UID(tc.admitted[i].Name)
 			}
-			cl := utiltesting.NewClientBuilder().
+			clBuilder := utiltesting.NewClientBuilder().
 				WithLists(&kueue.WorkloadList{Items: tc.admitted}).
-				WithLists(&kueuealpha.PreemptionConfigList{Items: []kueuealpha.PreemptionConfig{tc.config}}).
-				WithLists(&corev1.NodeList{Items: tc.nodes}).
-				Build()
+				WithLists(&corev1.NodeList{Items: tc.nodes})
+			if tc.configNotCached {
+				clBuilder = clBuilder.WithObjects(tc.config.DeepCopy())
+			}
+			cl := clBuilder.Build()
 
 			cqCache := schdcache.New(cl)
+			if !tc.configNotCached {
+				cqCache.AddOrUpdatePreemptionConfig(tc.config.DeepCopy())
+			}
 			cqCache.AddOrUpdateResourceFlavor(log, utiltestingapi.MakeResourceFlavor("default").Obj())
 			for _, flavor := range tc.resourceFlavors {
 				cqCache.AddOrUpdateResourceFlavor(log, flavor)
@@ -1237,10 +1258,10 @@ func TestPreemptionOracleConfigurablePreemptions(t *testing.T) {
 			}
 			cl := utiltesting.NewClientBuilder().
 				WithLists(&kueue.WorkloadList{Items: workloads}).
-				WithLists(&kueuealpha.PreemptionConfigList{Items: []kueuealpha.PreemptionConfig{preemptionConfig}}).
 				Build()
 
 			cqCache := schdcache.New(cl)
+			cqCache.AddOrUpdatePreemptionConfig(preemptionConfig.DeepCopy())
 			cqCache.AddOrUpdateResourceFlavor(log, utiltestingapi.MakeResourceFlavor("default").Obj())
 			if err := cqCache.AddClusterQueue(ctx, clusterQueue); err != nil {
 				t.Fatalf("Couldn't add ClusterQueue to cache: %v", err)

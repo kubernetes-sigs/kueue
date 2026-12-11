@@ -42,6 +42,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 
+	kueuealpha "sigs.k8s.io/kueue/apis/kueue/v1alpha1"
 	kueue "sigs.k8s.io/kueue/apis/kueue/v1beta2"
 	"sigs.k8s.io/kueue/pkg/cache/hierarchy"
 	"sigs.k8s.io/kueue/pkg/cache/scheduler/podtracker"
@@ -53,6 +54,7 @@ import (
 	"sigs.k8s.io/kueue/pkg/util/resourcegroups"
 	utiltas "sigs.k8s.io/kueue/pkg/util/tas"
 	utiltesting "sigs.k8s.io/kueue/pkg/util/testing"
+	utiltestingalpha "sigs.k8s.io/kueue/pkg/util/testing/v1alpha1"
 	utiltestingapi "sigs.k8s.io/kueue/pkg/util/testing/v1beta2"
 	testingdra "sigs.k8s.io/kueue/pkg/util/testingjobs/dra"
 	"sigs.k8s.io/kueue/pkg/util/testingjobs/node"
@@ -1171,6 +1173,139 @@ func TestSnapshot(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestSnapshotPreemptionConfig(t *testing.T) {
+	type cqPreemptionConfig struct {
+		Name   *string
+		Config *kueuealpha.PreemptionConfig
+	}
+	configV1 := utiltestingalpha.MakePreemptionConfig("config").Obj()
+	configV2 := utiltestingalpha.MakePreemptionConfig("config").Label("version", "2").Obj()
+	testCases := map[string]struct {
+		disableGate bool
+		// configs are added to the cache in order, so a later one updates an
+		// earlier one with the same name.
+		configs []*kueuealpha.PreemptionConfig
+		// deleted are deleted from the cache after configs are added.
+		deleted []string
+		want    map[kueue.ClusterQueueReference]cqPreemptionConfig
+	}{
+		"PreemptionConfig in the cache": {
+			configs: []*kueuealpha.PreemptionConfig{configV1},
+			want: map[kueue.ClusterQueueReference]cqPreemptionConfig{
+				"cq":      {Name: new("config"), Config: configV1},
+				"cq-none": {},
+			},
+		},
+		"updated PreemptionConfig": {
+			configs: []*kueuealpha.PreemptionConfig{configV1, configV2},
+			want: map[kueue.ClusterQueueReference]cqPreemptionConfig{
+				"cq":      {Name: new("config"), Config: configV2},
+				"cq-none": {},
+			},
+		},
+		"deleted PreemptionConfig": {
+			configs: []*kueuealpha.PreemptionConfig{configV1},
+			deleted: []string{"config"},
+			want: map[kueue.ClusterQueueReference]cqPreemptionConfig{
+				"cq":      {Name: new("config")},
+				"cq-none": {},
+			},
+		},
+		"PreemptionConfig not in the cache": {
+			want: map[kueue.ClusterQueueReference]cqPreemptionConfig{
+				"cq":      {Name: new("config")},
+				"cq-none": {},
+			},
+		},
+		"ConfigurablePreemptions disabled": {
+			disableGate: true,
+			configs:     []*kueuealpha.PreemptionConfig{configV1},
+			want: map[kueue.ClusterQueueReference]cqPreemptionConfig{
+				"cq":      {},
+				"cq-none": {},
+			},
+		},
+	}
+	for name, tc := range testCases {
+		t.Run(name, func(t *testing.T) {
+			features.SetFeatureGateDuringTest(t, features.ConfigurablePreemptions, !tc.disableGate)
+			ctx, _ := utiltesting.ContextWithLog(t)
+			cache := New(utiltesting.NewFakeClient())
+			for _, cq := range []*kueue.ClusterQueue{
+				utiltestingapi.MakeClusterQueue("cq").Annotation(kueuealpha.PreemptionConfigNameAnnotation, "config").Obj(),
+				utiltestingapi.MakeClusterQueue("cq-none").Obj(),
+			} {
+				if err := cache.AddClusterQueue(ctx, cq); err != nil {
+					t.Fatalf("Failed adding ClusterQueue: %v", err)
+				}
+			}
+			for _, pc := range tc.configs {
+				cache.AddOrUpdatePreemptionConfig(pc)
+			}
+			for _, name := range tc.deleted {
+				cache.DeletePreemptionConfig(name)
+			}
+
+			snapshot, err := cache.Snapshot(ctx)
+			if err != nil {
+				t.Fatalf("unexpected error while building snapshot: %v", err)
+			}
+			got := make(map[kueue.ClusterQueueReference]cqPreemptionConfig, len(tc.want))
+			for cqName := range tc.want {
+				cq := snapshot.ClusterQueue(cqName)
+				got[cqName] = cqPreemptionConfig{Name: cq.PreemptionConfigName, Config: cq.PreemptionConfig}
+			}
+			if diff := cmp.Diff(tc.want, got); diff != "" {
+				t.Errorf("Unexpected PreemptionConfigs in the snapshot (-want,+got):\n%s", diff)
+			}
+		})
+	}
+}
+
+// TestSnapshotKeepsPreemptionConfig checks that each snapshot has its own copy
+// of the PreemptionConfig: a change to one snapshot's copy does not reach the
+// cache, and a snapshot keeps the version it was taken with when the cache later
+// replaces or deletes it, so one scheduling cycle uses one version of the rules.
+func TestSnapshotKeepsPreemptionConfig(t *testing.T) {
+	features.SetFeatureGateDuringTest(t, features.ConfigurablePreemptions, true)
+	ctx, _ := utiltesting.ContextWithLog(t)
+	cache := New(utiltesting.NewFakeClient())
+	cq := utiltestingapi.MakeClusterQueue("cq").Annotation(kueuealpha.PreemptionConfigNameAnnotation, "config").Obj()
+	if err := cache.AddClusterQueue(ctx, cq); err != nil {
+		t.Fatalf("Failed adding ClusterQueue: %v", err)
+	}
+	takeSnapshot := func() *Snapshot {
+		t.Helper()
+		snapshot, err := cache.Snapshot(ctx)
+		if err != nil {
+			t.Fatalf("unexpected error while building snapshot: %v", err)
+		}
+		return snapshot
+	}
+
+	cache.AddOrUpdatePreemptionConfig(utiltestingalpha.MakePreemptionConfig("config").Label("version", "1").Obj())
+	takeSnapshot().ClusterQueue("cq").PreemptionConfig.Labels["version"] = "changed in a snapshot"
+	snapshotV1 := takeSnapshot()
+	cache.AddOrUpdatePreemptionConfig(utiltestingalpha.MakePreemptionConfig("config").Label("version", "2").Obj())
+	snapshotV2 := takeSnapshot()
+	cache.DeletePreemptionConfig("config")
+	snapshotDeleted := takeSnapshot()
+
+	want := map[string]*kueuealpha.PreemptionConfig{
+		"taken with version 1": utiltestingalpha.MakePreemptionConfig("config").Label("version", "1").Obj(),
+		"taken with version 2": utiltestingalpha.MakePreemptionConfig("config").Label("version", "2").Obj(),
+		"taken after delete":   nil,
+	}
+	got := map[string]*kueuealpha.PreemptionConfig{
+		"taken with version 1": snapshotV1.ClusterQueue("cq").PreemptionConfig,
+		"taken with version 2": snapshotV2.ClusterQueue("cq").PreemptionConfig,
+		"taken after delete":   snapshotDeleted.ClusterQueue("cq").PreemptionConfig,
+	}
+	if diff := cmp.Diff(want, got); diff != "" {
+		t.Errorf("Unexpected PreemptionConfigs in the snapshots (-want,+got):\n%s", diff)
 	}
 }
 
