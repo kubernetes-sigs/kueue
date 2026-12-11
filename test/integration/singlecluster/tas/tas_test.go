@@ -3672,6 +3672,65 @@ var _ = ginkgo.Describe("Topology Aware Scheduling", func() {
 					})
 				})
 
+				ginkgo.It("should reconcile a workload when the assigned Node hostname label changes", func() {
+					features.SetFeatureGateDuringTest(ginkgo.GinkgoTB(), features.TASFailedNodeReplacementFailFast, false)
+					const (
+						oldHostname = "x1"
+						newHostname = "renamed-x1"
+					)
+					wl := utiltestingapi.MakeWorkload("wl1", ns.Name).
+						PodSets(*utiltestingapi.MakePodSet("worker", 1).
+							RequiredTopologyRequest(corev1.LabelHostname).
+							NodeSelector(map[string]string{corev1.LabelHostname: oldHostname}).
+							Obj()).
+						Queue(kueue.LocalQueueName(localQueue.Name)).Request(corev1.ResourceCPU, "1").Obj()
+
+					ginkgo.By("admitting a workload restricted to the original hostname", func() {
+						behavioral.MustCreate(ctx, k8sClient, wl)
+						behavioral.ExpectWorkloadsToBeAdmitted(ctx, k8sClient, wl)
+						gomega.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(wl), wl)).To(gomega.Succeed())
+						gomega.Expect(wl.Status.Admission.PodSetAssignments[0].TopologyAssignment).To(gomega.BeComparableTo(
+							utiltas.V1Beta2From(&utiltas.TopologyAssignment{
+								Levels:  []string{corev1.LabelHostname},
+								Domains: []utiltas.TopologyDomainAssignment{{Count: 1, Values: []string{oldHostname}}},
+							}),
+						))
+						gomega.Expect(wl.Status.UnhealthyNodes).To(gomega.BeEmpty())
+					})
+
+					updateHostname := func(hostname string) {
+						gomega.Eventually(func(g gomega.Gomega) {
+							node := &corev1.Node{}
+							g.Expect(k8sClient.Get(ctx, client.ObjectKey{Name: oldHostname}, node)).To(gomega.Succeed())
+							node.Labels[corev1.LabelHostname] = hostname
+							g.Expect(k8sClient.Update(ctx, node)).To(gomega.Succeed())
+						}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
+					}
+
+					ginkgo.By("changing only the Node hostname label", func() {
+						updateHostname(newHostname)
+					})
+
+					ginkgo.By("verifying that the original hostname is marked unhealthy", func() {
+						gomega.Eventually(func(g gomega.Gomega) {
+							g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(wl), wl)).To(gomega.Succeed())
+							g.Expect(wl.Status.UnhealthyNodes).To(gomega.ContainElement(kueue.UnhealthyNode{Name: oldHostname}))
+						}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
+					})
+
+					ginkgo.By("restoring the original hostname", func() {
+						updateHostname(oldHostname)
+					})
+
+					ginkgo.By("verifying that the original hostname is healthy again", func() {
+						gomega.Eventually(func(g gomega.Gomega) {
+							g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(wl), wl)).To(gomega.Succeed())
+							g.Expect(wl.Status.UnhealthyNodes).To(gomega.BeEmpty())
+							g.Expect(workload.IsAdmitted(wl)).To(gomega.BeTrue())
+						}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
+					})
+				})
+
 				ginkgo.It("should mark the node by its hostname label when the label differs from the Node name", func() {
 					var wl1 *kueue.Workload
 					const hostname = "x1"
