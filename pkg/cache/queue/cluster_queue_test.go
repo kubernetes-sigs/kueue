@@ -19,7 +19,9 @@ package queue
 import (
 	"context"
 	"fmt"
+	"runtime"
 	"slices"
+	"sync"
 	"testing"
 	"time"
 
@@ -718,6 +720,221 @@ func TestHeapOrderingStableOnLocalQueueLookupError(t *testing.T) {
 			t.Fatalf("comparator not antisymmetric on call %d: compare(low,high)=%d, want %d", i+1, got, -first)
 		}
 	}
+}
+
+func TestClusterQueueUpdateAdmissionScope(t *testing.T) {
+	now := time.Now().Truncate(time.Second)
+
+	cases := map[string]struct {
+		initialCQ       *kueue.ClusterQueue
+		updatedCQ       *kueue.ClusterQueue
+		wantBeforeOrder []workload.Reference
+		wantAfterOrder  []workload.Reference
+	}{
+		"enable UsageBasedAdmissionFairSharing from unset AdmissionScope": {
+			initialCQ:       utiltestingapi.MakeClusterQueue("cq").Obj(),
+			updatedCQ:       utiltestingapi.MakeClusterQueue("cq").AdmissionMode(kueue.UsageBasedAdmissionFairSharing).Obj(),
+			wantBeforeOrder: []workload.Reference{"default/wl-high", "default/wl-low"},
+			wantAfterOrder:  []workload.Reference{"default/wl-low", "default/wl-high"},
+		},
+		"enable UsageBasedAdmissionFairSharing from NoAdmissionFairSharing": {
+			initialCQ:       utiltestingapi.MakeClusterQueue("cq").AdmissionMode(kueue.NoAdmissionFairSharing).Obj(),
+			updatedCQ:       utiltestingapi.MakeClusterQueue("cq").AdmissionMode(kueue.UsageBasedAdmissionFairSharing).Obj(),
+			wantBeforeOrder: []workload.Reference{"default/wl-high", "default/wl-low"},
+			wantAfterOrder:  []workload.Reference{"default/wl-low", "default/wl-high"},
+		},
+		"disable UsageBasedAdmissionFairSharing to NoAdmissionFairSharing": {
+			initialCQ:       utiltestingapi.MakeClusterQueue("cq").AdmissionMode(kueue.UsageBasedAdmissionFairSharing).Obj(),
+			updatedCQ:       utiltestingapi.MakeClusterQueue("cq").AdmissionMode(kueue.NoAdmissionFairSharing).Obj(),
+			wantBeforeOrder: []workload.Reference{"default/wl-low", "default/wl-high"},
+			wantAfterOrder:  []workload.Reference{"default/wl-high", "default/wl-low"},
+		},
+		"disable UsageBasedAdmissionFairSharing to nil AdmissionScope": {
+			initialCQ:       utiltestingapi.MakeClusterQueue("cq").AdmissionMode(kueue.UsageBasedAdmissionFairSharing).Obj(),
+			updatedCQ:       utiltestingapi.MakeClusterQueue("cq").Obj(),
+			wantBeforeOrder: []workload.Reference{"default/wl-low", "default/wl-high"},
+			wantAfterOrder:  []workload.Reference{"default/wl-high", "default/wl-low"},
+		},
+	}
+
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			ctx, log := utiltesting.ContextWithLog(t)
+
+			afsUsageLedger := queueafs.NewAfsUsageLedger()
+			afsUsageLedger.SetForTest("default/lq-high", corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("10")}, now)
+			afsUsageLedger.SetForTest("default/lq-low", corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("1")}, now)
+
+			cq, err := newClusterQueue(ctx, tc.initialCQ, nil, defaultOrdering,
+				&config.AdmissionFairSharing{ResourceWeights: map[corev1.ResourceName]float64{corev1.ResourceCPU: 1.0}},
+				afsUsageLedger)
+			if err != nil {
+				t.Fatalf("failed to create ClusterQueue: %v", err)
+			}
+			cq.addLocalQueue("default/lq-high", 1.0)
+			cq.addLocalQueue("default/lq-low", 1.0)
+
+			// wl-high is older so FIFO orders it before wl-low; AFS orders wl-low first.
+			wlHigh := utiltestingapi.MakeWorkload("wl-high", defaultNamespace).Queue("lq-high").Creation(now).UID("uid-1").Obj()
+			wlLow := utiltestingapi.MakeWorkload("wl-low", defaultNamespace).Queue("lq-low").Creation(now.Add(time.Second)).UID("uid-2").Obj()
+			cq.PushOrUpdate(workload.NewInfo(log, wlHigh))
+			cq.PushOrUpdate(workload.NewInfo(log, wlLow))
+
+			snapshotKeys := func() []workload.Reference {
+				snap := cq.Snapshot()
+				keys := make([]workload.Reference, 0, len(snap))
+				for _, w := range snap {
+					keys = append(keys, workload.Key(w.Obj))
+				}
+				return keys
+			}
+
+			if diff := cmp.Diff(tc.wantBeforeOrder, snapshotKeys()); diff != "" {
+				t.Fatalf("unexpected snapshot order before Update (-want,+got):\n%s", diff)
+			}
+
+			if err := cq.Update(tc.updatedCQ); err != nil {
+				t.Fatalf("failed to update ClusterQueue: %v", err)
+			}
+
+			if diff := cmp.Diff(tc.wantAfterOrder, snapshotKeys()); diff != "" {
+				t.Errorf("unexpected snapshot order after Update (-want,+got):\n%s", diff)
+			}
+
+			var gotPopOrder []workload.Reference
+			for {
+				head := cq.Pop()
+				if head == nil {
+					break
+				}
+				gotPopOrder = append(gotPopOrder, workload.Key(head.Obj))
+			}
+			if diff := cmp.Diff(tc.wantAfterOrder, gotPopOrder); diff != "" {
+				t.Errorf("unexpected pop order after Update (-want,+got):\n%s", diff)
+			}
+		})
+	}
+}
+
+func TestSnapshotConcurrentWithAdmissionScopeUpdate(t *testing.T) {
+	now := time.Now().Truncate(time.Second)
+	ctx, log := utiltesting.ContextWithLog(t)
+
+	afsUsageLedger := queueafs.NewAfsUsageLedger()
+	afsUsageLedger.SetForTest("default/lq-high", corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("10")}, now)
+	afsUsageLedger.SetForTest("default/lq-low", corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("1")}, now)
+
+	cqAfsOff := utiltestingapi.MakeClusterQueue("cq").AdmissionMode(kueue.NoAdmissionFairSharing).Obj()
+	cqAfsOn := utiltestingapi.MakeClusterQueue("cq").AdmissionMode(kueue.UsageBasedAdmissionFairSharing).Obj()
+
+	cq, err := newClusterQueue(ctx, cqAfsOff, nil, defaultOrdering,
+		&config.AdmissionFairSharing{ResourceWeights: map[corev1.ResourceName]float64{corev1.ResourceCPU: 1.0}},
+		afsUsageLedger)
+	if err != nil {
+		t.Fatalf("failed to create ClusterQueue: %v", err)
+	}
+	cq.addLocalQueue("default/lq-high", 1.0)
+	cq.addLocalQueue("default/lq-low", 1.0)
+
+	wlHigh := utiltestingapi.MakeWorkload("wl-high", defaultNamespace).Queue("lq-high").Creation(now).UID("uid-1").Obj()
+	wlLow := utiltestingapi.MakeWorkload("wl-low", defaultNamespace).Queue("lq-low").Creation(now.Add(time.Second)).UID("uid-2").Obj()
+	cq.PushOrUpdate(workload.NewInfo(log, wlHigh))
+	cq.PushOrUpdate(workload.NewInfo(log, wlLow))
+
+	stop := make(chan struct{})
+	snapshotStarted := make(chan struct{})
+	updateOverlapped := make(chan struct{})
+	mutatorOverlapped := make(chan struct{})
+	var wg sync.WaitGroup
+	wg.Go(func() {
+		afterStart := 0
+		for i := 0; ; i++ {
+			select {
+			case <-stop:
+				return
+			default:
+				if i%2 == 0 {
+					_ = cq.Update(cqAfsOn)
+				} else {
+					_ = cq.Update(cqAfsOff)
+				}
+				if afterStart < 2 {
+					select {
+					case <-snapshotStarted:
+						afterStart++
+						if afterStart == 2 {
+							close(updateOverlapped)
+						}
+					default:
+					}
+				}
+			}
+		}
+	})
+	wg.Go(func() {
+		afterStart := 0
+		for i := 0; ; i++ {
+			select {
+			case <-stop:
+				return
+			default:
+				if head := cq.Pop(); head != nil {
+					cq.requeueIfNotPresent(log, head, true, RequeueReasonFailedAfterNomination, "")
+				}
+				if i%2 == 0 {
+					cq.UpdateLocalQueueWeight("default/lq-low", 1.0)
+				} else {
+					cq.UpdateLocalQueueWeight("default/lq-low", 2.0)
+				}
+				if afterStart < 2 {
+					select {
+					case <-snapshotStarted:
+						afterStart++
+						if afterStart == 2 {
+							close(mutatorOverlapped)
+						}
+					default:
+					}
+				}
+			}
+		}
+	})
+
+	validFIFO := []workload.Reference{"default/wl-high", "default/wl-low"}
+	validAFS := []workload.Reference{"default/wl-low", "default/wl-high"}
+	close(snapshotStarted)
+	updateDone, mutatorDone := false, false
+	for i := 0; i < 500 || !updateDone || !mutatorDone; i++ {
+		snap := cq.Snapshot()
+		got := make([]workload.Reference, 0, len(snap))
+		for _, w := range snap {
+			got = append(got, workload.Key(w.Obj))
+		}
+		if len(got) == 2 && !slices.Equal(got, validFIFO) && !slices.Equal(got, validAFS) {
+			close(stop)
+			wg.Wait()
+			t.Fatalf("call %d: invalid ordering %v", i+1, got)
+		}
+		if !updateDone {
+			select {
+			case <-updateOverlapped:
+				updateDone = true
+			default:
+			}
+		}
+		if !mutatorDone {
+			select {
+			case <-mutatorOverlapped:
+				mutatorDone = true
+			default:
+			}
+		}
+		if i >= 500 && (!updateDone || !mutatorDone) {
+			runtime.Gosched()
+		}
+	}
+	close(stop)
+	wg.Wait()
 }
 
 // TestSnapshotConcurrentWithRequeueNoDataRace guards against a data race on the
