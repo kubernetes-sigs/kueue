@@ -76,6 +76,7 @@ import (
 	"sigs.k8s.io/kueue/pkg/controller/jobframework"
 	"sigs.k8s.io/kueue/pkg/features"
 	utildqo "sigs.k8s.io/kueue/pkg/util/dqo"
+	utillogging "sigs.k8s.io/kueue/pkg/util/logging"
 	"sigs.k8s.io/kueue/pkg/util/roletracker"
 	utilwait "sigs.k8s.io/kueue/pkg/util/wait"
 	"sigs.k8s.io/kueue/pkg/workload"
@@ -89,6 +90,9 @@ const (
 	retryIncrement      = 5 * time.Second
 	retryMaxSteps       = 7
 	resyncRetryInterval = 5 * time.Second
+
+	// A watch that ends sooner than this after it opened is reopened with a backoff.
+	minHealthyWatchDuration = 10 * time.Second
 
 	// Bounds how long establishWatch waits for client.Watch(). The schedule
 	// (1m, 2m, 4m, 8m, 10m, ...) catches hung remotes quickly while the cap
@@ -429,10 +433,11 @@ func (rc *remoteClient) updateConfigAndRefreshWatchers(watchCtx context.Context,
 
 	rc.setClient(remoteClient)
 
-	// Attempt to establish every watch before marking the client connected: each establishWatcher call
-	// only opens the watch and returns a func that begins consuming it. We invoke those funcs
-	// only after markConnected, so no watch
-	// goroutine delivers an event while the client still looks disconnected.
+	// Open the watches before marking the client connected: each establishWatcher call only opens
+	// the watch and returns a func that begins consuming it. We invoke those funcs only after
+	// markConnected, so no watch goroutine delivers an event while the client still looks disconnected.
+	// Without exec credentials, an adapter watch that fails to open here is retried in its goroutine
+	// after markConnected.
 	var startWatcherCallbacks []func()
 
 	startWatcher, err := rc.establishWatcher(watchCtx, kueue.SchemeGroupVersion.WithKind("Workload").GroupKind().String(), &workloadKueueWatcher{})
@@ -451,6 +456,15 @@ func (rc *remoteClient) updateConfigAndRefreshWatchers(watchCtx context.Context,
 			continue
 		}
 		startWatcher, err := rc.establishWatcher(watchCtx, kind, watcher)
+		if err != nil && rc.usesExecCredentials() {
+			// Retrying in the watcher goroutine could wait on a hung exec plugin and block
+			// StopWatchers, so fail the connection attempt and retry it from the reconciler.
+			if errors.Is(err, errWatchEstablishInProgress) {
+				return false, rc.deferConnAttempt(retryIncrement), err
+			}
+			err = fmt.Errorf("establishing watcher for %s: %w", kind, err)
+			return false, rc.increaseFailedConnAttempt(), utillogging.ErrorWithValues(err, "watchKind", kind)
+		}
 		if err != nil {
 			// Not being able to set up an adapter watcher is not ideal, but the
 			// Workload watcher is sufficient to keep the worker connected.
@@ -499,6 +513,19 @@ func (rc *remoteClient) requeueWorkloadsForCluster(ctx context.Context) *time.Du
 		rc.queueWorkloadEvent(ctx, client.ObjectKeyFromObject(wl), new(handler.LowPriority))
 	}
 	return nil
+}
+
+// resyncWorkloadsForCluster requeues the worker's Workloads, retrying a failed list until ctx is cancelled.
+func (rc *remoteClient) resyncWorkloadsForCluster(ctx context.Context) {
+	for {
+		retryAfter := rc.requeueWorkloadsForCluster(ctx)
+		if retryAfter == nil {
+			return
+		}
+		if !rc.waitOrDone(ctx, *retryAfter) {
+			return
+		}
+	}
 }
 
 // cancelOnStopWatcher carries the establishment context's cancel func so it
@@ -579,8 +606,13 @@ func (rc *remoteClient) establishWatcher(ctx context.Context, kind string, w job
 }
 
 func (rc *remoteClient) newWatcher(ctx context.Context, kind string, w jobframework.MultiKueueWatcher) (watch.Interface, error) {
-	shouldWatchHonorsCancellation := rc.config == nil || rc.config.RestConfig == nil || rc.config.RestConfig.ExecProvider == nil
-	return establishWatch(ctx, rc.getClient(), w.GetEmptyList(), rc.origin, establishBackoff.WaitTime(int(rc.getFailedConnAttempts())+1), rc.watchEstablishingFor(kind), shouldWatchHonorsCancellation)
+	return establishWatch(ctx, rc.getClient(), w.GetEmptyList(), rc.origin, establishBackoff.WaitTime(int(rc.getFailedConnAttempts())+1), rc.watchEstablishingFor(kind), !rc.usesExecCredentials())
+}
+
+// usesExecCredentials reports whether the client gets its credentials from an exec plugin.
+// A Watch call can then ignore cancellation, so establishWatch waits for it to return.
+func (rc *remoteClient) usesExecCredentials() bool {
+	return rc.config != nil && rc.config.RestConfig != nil && rc.config.RestConfig.ExecProvider != nil
 }
 
 func (rc *remoteClient) watchEstablishingFor(kind string) *atomic.Bool {
@@ -598,8 +630,10 @@ func (rc *remoteClient) watchEstablishingFor(kind string) *atomic.Bool {
 }
 
 // startWatcher returns a callback that starts a watcher and keeps it alive until its context is cancelled.
-// A Workload watcher is required to consider the worker connected. Other watcher failures are retried
-// independently, so a problem with one job kind cannot evict workloads for every other kind.
+// A Workload watcher is required to consider the worker connected. For a worker without exec credentials,
+// other watchers are reopened independently, so a problem with one job kind cannot evict workloads of
+// other kinds. With exec credentials, the end of any watch disconnects the worker and the reconciler
+// reconnects it, because reopening the watch here could wait on a hung exec plugin.
 func (rc *remoteClient) startWatcher(ctx context.Context, kind string, w jobframework.MultiKueueWatcher, initialWatcher watch.Interface) func() {
 	log := ctrl.LoggerFrom(ctx).WithValues("watchKind", kind)
 	_, isWorkloadWatcher := w.(*workloadKueueWatcher)
@@ -628,29 +662,62 @@ func (rc *remoteClient) startWatcher(ctx context.Context, kind string, w jobfram
 						}
 						failedAttempts++
 						log.Error(err, "Unable to establish the watcher; retrying", "retryAfter", retryAfter(failedAttempts))
-						select {
-						case <-ctx.Done():
+						if !rc.waitOrDone(ctx, retryAfter(failedAttempts)) {
 							return
-						case <-time.After(retryAfter(failedAttempts)):
 						}
 						continue
 					}
-					failedAttempts = 0
 					if isWorkloadWatcher && ctx.Err() == nil {
 						rc.connState.clearPendingDisconnect()
+						// The new watch replays only the remote Workloads that still exist, so
+						// requeue the worker's Workloads to catch the ones deleted while no watch was open.
+						rc.resyncWorkloadsForCluster(ctx)
 					}
 				}
 
 				log.V(3).Info("Starting watch")
+				watchStarted := rc.clock.Now()
 				rc.consumeWatch(ctx, log, watcher, w)
 				watcher.Stop()
+				watcher = nil
 				log.V(3).Info("Watch ended", "ctxErr", ctx.Err())
-				if isWorkloadWatcher && ctx.Err() == nil {
+				if ctx.Err() != nil {
+					return
+				}
+				if rc.usesExecCredentials() {
+					// Reopening the watch here could wait on a hung exec plugin, keeping the worker
+					// connected and blocking StopWatchers. Disconnect and let the reconciler reconnect.
+					if wasConnected := rc.connState.markDisconnected(rc.clock.Now()); wasConnected {
+						log.V(1).Info("Lost the watch on the worker cluster, queueing a reconcile to reconnect")
+						rc.queueWatchEndedEvent(ctx)
+					}
+					return
+				}
+				if isWorkloadWatcher {
 					rc.connState.recordPendingDisconnect(rc.clock.Now())
 				}
-				watcher = nil
+				if rc.clock.Since(watchStarted) >= minHealthyWatchDuration {
+					failedAttempts = 0
+					continue
+				}
+				// Back off a watch that keeps ending right after it opens, instead of reopening it in a tight loop.
+				failedAttempts++
+				log.V(2).Info("Watch ended soon after it started; delaying the reopen", "retryAfter", retryAfter(failedAttempts))
+				if !rc.waitOrDone(ctx, retryAfter(failedAttempts)) {
+					return
+				}
 			}
 		})
+	}
+}
+
+// waitOrDone waits for d on rc.clock. It returns false if ctx is cancelled first.
+func (rc *remoteClient) waitOrDone(ctx context.Context, d time.Duration) bool {
+	select {
+	case <-ctx.Done():
+		return false
+	case <-rc.clock.After(d):
+		return true
 	}
 }
 

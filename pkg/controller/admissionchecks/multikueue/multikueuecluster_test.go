@@ -1350,6 +1350,14 @@ func TestWorkloadWatchRecoveryTracksPendingDisconnect(t *testing.T) {
 			startWatcher()
 			firstWatcher.Stop()
 
+			// The watch ended right after it opened, so the watcher backs off before reopening it.
+			if err := wait.PollUntilContextTimeout(ctx, 10*time.Millisecond, 5*time.Second, true, func(context.Context) (bool, error) {
+				return fakeClock.HasWaiters(), nil
+			}); err != nil {
+				t.Fatalf("watcher did not back off: %v", err)
+			}
+			fakeClock.Step(retryAfter(1))
+
 			select {
 			case <-replacementStarted:
 			case <-time.After(5 * time.Second):
@@ -1376,6 +1384,143 @@ func TestWorkloadWatchRecoveryTracksPendingDisconnect(t *testing.T) {
 			rc.connState.mu.RUnlock()
 			if pendingDisconnectSince != nil {
 				t.Fatalf("pendingDisconnectSince = %v, want nil", pendingDisconnectSince)
+			}
+		})
+	}
+}
+
+func TestWorkloadWatchEndDisconnectsExecCredentialsWorker(t *testing.T) {
+	ctx, _ := utiltesting.ContextWithLog(t)
+	cluster := utiltestingapi.MakeMultiKueueCluster("worker1").Obj()
+	localClient := getClientBuilder(ctx).WithObjects(cluster).Build()
+	watchEndedCh := make(chan event.GenericEvent, 1)
+	rc := newRemoteClient(localClient, nil, watchEndedCh, nil, defaultOrigin, "worker1", nil)
+	rc.config = &clientConfig{RestConfig: testRestConfig()}
+	rc.connState.markConnected()
+
+	firstWatcher := watch.NewFake()
+	t.Cleanup(firstWatcher.Stop)
+	releaseHungWatch := make(chan struct{})
+	t.Cleanup(func() { close(releaseHungWatch) })
+	var watchCalls atomic.Int32
+	rc.client = NewNeverCachingClient(getClientBuilder(ctx).WithInterceptorFuncs(interceptor.Funcs{
+		Watch: func(_ context.Context, _ client.WithWatch, _ client.ObjectList, _ ...client.ListOption) (watch.Interface, error) {
+			if watchCalls.Add(1) == 1 {
+				return firstWatcher, nil
+			}
+			// An exec plugin that hangs and ignores cancellation.
+			<-releaseHungWatch
+			return nil, errCannotWatch
+		},
+	}).Build())
+
+	watchCtx, cancel := context.WithCancel(ctx)
+	rc.setWatchCancel(cancel)
+	startWatcher, err := rc.establishWatcher(watchCtx, "Workload.kueue.x-k8s.io", &workloadKueueWatcher{})
+	if err != nil {
+		t.Fatalf("establishing workload watcher: %v", err)
+	}
+	startWatcher()
+	firstWatcher.Stop()
+
+	select {
+	case <-watchEndedCh:
+	case <-time.After(5 * time.Second):
+		t.Fatal("watch end did not queue a reconcile to reconnect")
+	}
+	if rc.connState.isConnected() {
+		t.Fatal("worker is still connected after its Workload watch ended")
+	}
+
+	stopped := make(chan struct{})
+	go func() {
+		rc.StopWatchers()
+		close(stopped)
+	}()
+	select {
+	case <-stopped:
+	case <-time.After(5 * time.Second):
+		t.Fatal("StopWatchers is blocked")
+	}
+	if got := watchCalls.Load(); got != 1 {
+		t.Fatalf("Watch calls = %d, want 1", got)
+	}
+}
+
+func TestWatchReplacementRequeuesWorkerWorkloads(t *testing.T) {
+	type enqueued struct {
+		Key      types.NamespacedName
+		Priority int
+	}
+	cases := map[string]struct {
+		kind         string
+		watcher      jobframework.MultiKueueWatcher
+		wantEnqueued []enqueued
+	}{
+		"workload watch replacement requeues the worker's workloads": {
+			kind:    "Workload.kueue.x-k8s.io",
+			watcher: &workloadKueueWatcher{},
+			wantEnqueued: []enqueued{
+				{Key: types.NamespacedName{Namespace: TestNamespace, Name: "on-worker1"}, Priority: handler.LowPriority},
+			},
+		},
+		"adapter watch replacement does not requeue workloads": {
+			kind:    "batch/v1, Kind=Job",
+			watcher: &testMultiKueueWatcher{emptyList: &batchv1.JobList{}},
+		},
+	}
+
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			ctx, _ := utiltesting.ContextWithLog(t)
+			localClient := getClientBuilder(ctx).WithLists(&kueue.WorkloadList{Items: []kueue.Workload{
+				*utiltestingapi.MakeWorkload("on-worker1", TestNamespace).ClusterName("worker1").Obj(),
+				*utiltestingapi.MakeWorkload("on-worker2", TestNamespace).ClusterName("worker2").Obj(),
+			}}).Build()
+			wlUpdateCh := make(chan event.TypedGenericEvent[workloadEvent], 2)
+			rc := newRemoteClient(localClient, wlUpdateCh, nil, nil, defaultOrigin, "worker1", nil)
+			fakeClock := testingclock.NewFakeClock(time.Now())
+			rc.clock = fakeClock
+			rc.connState.markConnected()
+
+			firstWatcher := watch.NewFake()
+			replacementWatcher := watch.NewFake()
+			t.Cleanup(firstWatcher.Stop)
+			t.Cleanup(replacementWatcher.Stop)
+			var watchCalls atomic.Int32
+			rc.client = NewNeverCachingClient(getClientBuilder(ctx).WithInterceptorFuncs(interceptor.Funcs{
+				Watch: func(_ context.Context, _ client.WithWatch, _ client.ObjectList, _ ...client.ListOption) (watch.Interface, error) {
+					if watchCalls.Add(1) == 1 {
+						return firstWatcher, nil
+					}
+					return replacementWatcher, nil
+				},
+			}).Build())
+
+			watchCtx, cancel := context.WithCancel(ctx)
+			rc.setWatchCancel(cancel)
+			t.Cleanup(rc.StopWatchers)
+			startWatcher, err := rc.establishWatcher(watchCtx, tc.kind, tc.watcher)
+			if err != nil {
+				t.Fatalf("establishing watcher: %v", err)
+			}
+			startWatcher()
+			// The fake watch is unbuffered, so this returns once the watcher consumes the first watch.
+			firstWatcher.Action(watch.Bookmark, &kueue.Workload{})
+
+			// A watch that ends after a healthy lifetime is reopened without a backoff.
+			fakeClock.Step(minHealthyWatchDuration)
+			firstWatcher.Stop()
+			// This returns once the replacement watch is consumed, which happens after any resync.
+			replacementWatcher.Action(watch.Bookmark, &kueue.Workload{})
+
+			var gotEnqueued []enqueued
+			for len(wlUpdateCh) > 0 {
+				e := (<-wlUpdateCh).Object
+				gotEnqueued = append(gotEnqueued, enqueued{Key: client.ObjectKeyFromObject(e.workload), Priority: ptr.Deref(e.priority, 0)})
+			}
+			if diff := cmp.Diff(tc.wantEnqueued, gotEnqueued); diff != "" {
+				t.Errorf("unexpected requeued workloads (-want/+got):\n%s", diff)
 			}
 		})
 	}
@@ -2417,6 +2562,8 @@ func TestAdapterWatchRetriesReplacementFailureWithoutDisconnectingWorker(t *test
 	replacementConsumed := make(chan struct{})
 	var watchCalls atomic.Int32
 	rc := newTestClient(ctx, []byte("placeholder"), nil, nil)
+	fakeClock := testingclock.NewFakeClock(time.Now())
+	rc.clock = fakeClock
 	rc.client = NewNeverCachingClient(getClientBuilder(ctx).WithInterceptorFuncs(interceptor.Funcs{
 		Watch: func(_ context.Context, _ client.WithWatch, _ client.ObjectList, _ ...client.ListOption) (watch.Interface, error) {
 			switch watchCalls.Add(1) {
@@ -2456,14 +2603,28 @@ func TestAdapterWatchRetriesReplacementFailureWithoutDisconnectingWorker(t *test
 	startWatcher()
 	firstWatcher.Stop()
 
+	// The watch ended right after it opened, so the watcher backs off before reopening it.
+	if err := wait.PollUntilContextTimeout(ctx, 10*time.Millisecond, 5*time.Second, true, func(context.Context) (bool, error) {
+		return fakeClock.HasWaiters(), nil
+	}); err != nil {
+		t.Fatalf("watcher did not back off: %v", err)
+	}
+	fakeClock.Step(retryAfter(1))
+
 	select {
 	case <-replacementFailed:
 	case <-time.After(5 * time.Second):
 		t.Fatal("replacement adapter watcher did not fail")
 	}
+	if err := wait.PollUntilContextTimeout(ctx, 10*time.Millisecond, 5*time.Second, true, func(context.Context) (bool, error) {
+		return fakeClock.HasWaiters(), nil
+	}); err != nil {
+		t.Fatalf("watcher did not back off after the failed replacement: %v", err)
+	}
+	fakeClock.Step(retryAfter(2))
 	select {
 	case <-replacementStarted:
-	case <-time.After(10 * time.Second):
+	case <-time.After(5 * time.Second):
 		t.Fatal("adapter watcher was not re-established after a failed replacement")
 	}
 	secondWatcher.Add(&batchv1.Job{})

@@ -26,7 +26,6 @@ import (
 	rayv1 "github.com/ray-project/kuberay/ray-operator/apis/ray/v1"
 	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
-	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime/schema"
@@ -700,8 +699,8 @@ var _ = ginkgo.Describe(
 				gomega.Eventually(func(g gomega.Gomega) {
 					deletedCRD := &unstructured.Unstructured{}
 					deletedCRD.SetGroupVersionKind(rayJobCRD.GroupVersionKind())
-					err := worker1TestCluster.client.Get(worker1TestCluster.ctx, client.ObjectKeyFromObject(rayJobCRD), deletedCRD)
-					g.Expect(apierrors.IsNotFound(err)).To(gomega.BeTrue())
+					g.Expect(worker1TestCluster.client.Get(worker1TestCluster.ctx, client.ObjectKeyFromObject(rayJobCRD), deletedCRD)).
+						To(utiltesting.BeNotFoundError())
 				}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
 
 				expectNoEviction([]types.NamespacedName{wlLookupKey}, multiKueueAC.Name, testingWorkerLostTimeout*2)
