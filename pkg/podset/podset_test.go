@@ -329,6 +329,28 @@ func TestFromAssignment(t *testing.T) {
 	}
 }
 
+func TestPodSetInfoMergeQueueLabelConflicts(t *testing.T) {
+	cases := map[string]string{
+		"conflicting ClusterQueue label": constants.ClusterQueueLabel,
+		"conflicting LocalQueue label":   constants.LocalQueueLabel,
+	}
+	for name, key := range cases {
+		t.Run(name, func(t *testing.T) {
+			info := PodSetInfo{Labels: map[string]string{key: "original-queue"}}
+			update := PodSetInfo{Labels: map[string]string{key: "different-queue"}}
+			wantInfo := PodSetInfo{Labels: map[string]string{key: "original-queue"}}
+
+			gotError := info.Merge(update)
+			if diff := cmp.Diff(ErrInvalidPodSetUpdate, gotError, cmpopts.EquateErrors()); diff != "" {
+				t.Errorf("Unexpected error (-want/+got):\n%s", diff)
+			}
+			if diff := cmp.Diff(wantInfo, info); diff != "" {
+				t.Errorf("Unexpected PodSetInfo (-want/+got):\n%s", diff)
+			}
+		})
+	}
+}
+
 func TestMergeRestore(t *testing.T) {
 	basePodSet := utiltestingapi.MakePodSet("", 1).
 		NodeSelector(map[string]string{"ns0": "ns0v"}).
