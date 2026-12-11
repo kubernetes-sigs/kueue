@@ -1505,7 +1505,6 @@ func TestFairPreemptions(t *testing.T) {
 				targetKeyReason("/b1", kueue.InCohortFairSharingReason),
 				targetKeyReason("/b2", kueue.InCohortFairSharingReason),
 			),
-			featureGates: map[featuregate.Feature]bool{features.FairSharingReevaluatePreemptionCandidates: true},
 		},
 		"do not preempt workloads within nominal quota when CQ is borrowing on an uncontested flavor": {
 			flavors: []*kueue.ResourceFlavor{
@@ -1712,7 +1711,6 @@ func TestFairPreemptions(t *testing.T) {
 			incoming:      utiltestingapi.MakeWorkload("p_hero", "ns").Request(corev1.ResourceCPU, "50").Priority(10).Creation(now.Add(-time.Hour)).Obj(),
 			targetCQ:      "qp",
 			wantPreempted: nil,
-			featureGates:  map[featuregate.Feature]bool{features.FairSharingReevaluatePreemptionCandidates: true},
 		},
 		// Positive own-deflation case:
 		// 1. Initially qp (30+60=90 CPU, DRS 0.4) cannot preempt from qt (40+30=70 CPU, DRS 0.2).
@@ -1823,8 +1821,7 @@ func TestFairPreemptions(t *testing.T) {
 			targetCQ:      "qp",
 			wantPreempted: sets.New(targetKeyReason("ns/t2", kueue.InCohortReclamationReason)),
 			featureGates: map[featuregate.Feature]bool{
-				features.FairSharingReevaluatePreemptionCandidates: true,
-				features.FairSharingVerifyFinalTargets:             false,
+				features.FairSharingVerifyFinalTargets: false,
 			},
 		},
 		//                 ROOT
