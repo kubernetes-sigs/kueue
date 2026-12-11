@@ -39,6 +39,8 @@ aliases:
     - vladikkuzn
   job-integration-approvers:
     - mbobrovskyi
+  job-integration-reviewers:
+    - vladikkuzn
   jobset-integration-approvers:
     - mbobrovskyi
   kubeflow-integration-approvers:
