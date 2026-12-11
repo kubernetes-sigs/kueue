@@ -212,6 +212,28 @@ func TestReconcile(t *testing.T) {
 		).
 		AdmittedAt(true, now)
 	countsR3 := counts{NodeSelector: map[string]string{tasBlockLabel: "b1", tasRackLabel: "r3"}, Count: 1}
+	independentWorkload := utiltestingapi.MakeWorkload("unit-test", "ns").
+		Finalizers(kueue.ResourceInUseFinalizerName).
+		PodSets(
+			*utiltestingapi.MakePodSet("first", 1).RequiredTopologyRequest(tasRackLabel).
+				PodSetGroup("group").GroupRequiredTopologyRequest(tasBlockLabel).
+				PodIndexLabel(new(batchv1.JobCompletionIndexAnnotation)).Obj(),
+			*utiltestingapi.MakePodSet("second", 1).RequiredTopologyRequest(tasRackLabel).
+				PodSetGroup("group").GroupRequiredTopologyRequest(tasBlockLabel).
+				PodIndexLabel(new(batchv1.JobCompletionIndexAnnotation)).Obj(),
+		).
+		ReserveQuotaAt(utiltestingapi.MakeAdmission("cq").PodSets(
+			utiltestingapi.MakePodSetAssignment("first").Count(1).TopologyAssignment(
+				utiltestingapi.MakeTopologyAssignment(defaultTestLevels).Domains(domainR1).Obj()).Obj(),
+			utiltestingapi.MakePodSetAssignment("second").Count(1).TopologyAssignment(
+				utiltestingapi.MakeTopologyAssignment(defaultTestLevels).Domains(domainR2).Obj()).Obj(),
+		).Obj(), now).
+		AdmittedAt(true, now)
+	independentReplacement := testingpod.MakePod("replacement", "ns").
+		Annotation(kueue.WorkloadAnnotation, "unit-test").
+		Label(constants.PodSetLabel, "first").
+		Label(batchv1.JobCompletionIndexAnnotation, "0").
+		NodeSelector("example.org/pool", "batch")
 
 	testCases := map[string]struct {
 		featureGates           map[featuregate.Feature]bool
@@ -222,7 +244,66 @@ func TestReconcile(t *testing.T) {
 		wantPods               []corev1.Pod
 		wantCounts             []counts
 		wantErr                error
+		wantWorkloads          []kueue.Workload
 	}{
+		"active independent group ungates replacement within its reservation": {
+			featureGates:           map[featuregate.Feature]bool{features.TASIndependentPodSetGroups: true},
+			workloads:              []kueue.Workload{*independentWorkload.Clone().Obj()},
+			pods:                   []corev1.Pod{*independentReplacement.Clone().TopologySchedulingGate().Obj()},
+			nodeSelectorAssertMode: nodeSelectorAssertExact,
+			wantPods: []corev1.Pod{*independentReplacement.Clone().
+				NodeSelector(tasBlockLabel, "b1").NodeSelector(tasRackLabel, "r1").Obj()},
+			wantCounts: []counts{{NodeSelector: map[string]string{
+				"example.org/pool": "batch", tasBlockLabel: "b1", tasRackLabel: "r1",
+			}, Count: 1}},
+			wantWorkloads: []kueue.Workload{*independentWorkload.Clone().Obj()},
+		},
+		"inactive independent group keeps replacement gated despite retained admission": {
+			featureGates:           map[featuregate.Feature]bool{features.TASIndependentPodSetGroups: true},
+			workloads:              []kueue.Workload{*independentWorkload.Clone().Active(false).Obj()},
+			pods:                   []corev1.Pod{*independentReplacement.Clone().TopologySchedulingGate().Obj()},
+			nodeSelectorAssertMode: nodeSelectorAssertExact,
+			wantPods:               []corev1.Pod{*independentReplacement.Clone().TopologySchedulingGate().Obj()},
+			wantWorkloads:          []kueue.Workload{*independentWorkload.Clone().Active(false).Obj()},
+		},
+		"inactive independent group keeps replacement gated with feature disabled": {
+			featureGates:           map[featuregate.Feature]bool{features.TASIndependentPodSetGroups: false},
+			workloads:              []kueue.Workload{*independentWorkload.Clone().Active(false).Obj()},
+			pods:                   []corev1.Pod{*independentReplacement.Clone().TopologySchedulingGate().Obj()},
+			nodeSelectorAssertMode: nodeSelectorAssertExact,
+			wantPods:               []corev1.Pod{*independentReplacement.Clone().TopologySchedulingGate().Obj()},
+			wantWorkloads:          []kueue.Workload{*independentWorkload.Clone().Active(false).Obj()},
+		},
+		"deleting independent group keeps replacement gated despite retained admission": {
+			featureGates:           map[featuregate.Feature]bool{features.TASIndependentPodSetGroups: true},
+			workloads:              []kueue.Workload{*independentWorkload.Clone().DeletionTimestamp(now).Obj()},
+			pods:                   []corev1.Pod{*independentReplacement.Clone().TopologySchedulingGate().Obj()},
+			nodeSelectorAssertMode: nodeSelectorAssertExact,
+			wantPods:               []corev1.Pod{*independentReplacement.Clone().TopologySchedulingGate().Obj()},
+			wantWorkloads:          []kueue.Workload{*independentWorkload.Clone().DeletionTimestamp(now).Obj()},
+		},
+		"deleting independent group keeps replacement gated with feature disabled": {
+			featureGates:           map[featuregate.Feature]bool{features.TASIndependentPodSetGroups: false},
+			workloads:              []kueue.Workload{*independentWorkload.Clone().DeletionTimestamp(now).Obj()},
+			pods:                   []corev1.Pod{*independentReplacement.Clone().TopologySchedulingGate().Obj()},
+			nodeSelectorAssertMode: nodeSelectorAssertExact,
+			wantPods:               []corev1.Pod{*independentReplacement.Clone().TopologySchedulingGate().Obj()},
+			wantWorkloads:          []kueue.Workload{*independentWorkload.Clone().DeletionTimestamp(now).Obj()},
+		},
+		"evicted independent group keeps replacement gated despite retained admission": {
+			workloads:              []kueue.Workload{*independentWorkload.Clone().EvictedAt(now).Obj()},
+			pods:                   []corev1.Pod{*independentReplacement.Clone().TopologySchedulingGate().Obj()},
+			nodeSelectorAssertMode: nodeSelectorAssertExact,
+			wantPods:               []corev1.Pod{*independentReplacement.Clone().TopologySchedulingGate().Obj()},
+			wantWorkloads:          []kueue.Workload{*independentWorkload.Clone().EvictedAt(now).Obj()},
+		},
+		"finished independent group keeps replacement gated despite retained admission": {
+			workloads:              []kueue.Workload{*independentWorkload.Clone().FinishedAt(now).Obj()},
+			pods:                   []corev1.Pod{*independentReplacement.Clone().TopologySchedulingGate().Obj()},
+			nodeSelectorAssertMode: nodeSelectorAssertExact,
+			wantPods:               []corev1.Pod{*independentReplacement.Clone().TopologySchedulingGate().Obj()},
+			wantWorkloads:          []kueue.Workload{*independentWorkload.Clone().FinishedAt(now).Obj()},
+		},
 		"ungate single pod": {
 			workloads: []kueue.Workload{
 				*utiltestingapi.MakeWorkload("unit-test", "ns").Finalizers(kueue.ResourceInUseFinalizerName).
@@ -3833,8 +3914,20 @@ func TestReconcile(t *testing.T) {
 
 			kClient := kcBuilder.Build()
 			for i := range tc.workloads {
+				deleting := !tc.workloads[i].DeletionTimestamp.IsZero()
 				if err := kClient.Create(ctx, &tc.workloads[i]); err != nil {
 					t.Fatalf("Could not create workload: %v", err)
+				}
+				if deleting {
+					if err := kClient.Delete(ctx, &tc.workloads[i]); err != nil {
+						t.Fatalf("Could not delete workload: %v", err)
+					}
+					if err := kClient.Get(ctx, client.ObjectKeyFromObject(&tc.workloads[i]), &tc.workloads[i]); err != nil {
+						t.Fatalf("Could not get deleting workload: %v", err)
+					}
+					if tc.wantWorkloads != nil {
+						tc.wantWorkloads[i].DeletionTimestamp = tc.workloads[i].DeletionTimestamp
+					}
 				}
 			}
 			topologyUngater := newTopologyUngater(kClient, nil, nil)
@@ -3870,6 +3963,16 @@ func TestReconcile(t *testing.T) {
 
 			if diff := gocmp.Diff(tc.wantPods, gotPods.Items, extPodCmpOpts...); diff != "" {
 				t.Errorf("Pods after reconcile (-want,+got):\n%s", diff)
+			}
+			for i := range tc.wantWorkloads {
+				var got kueue.Workload
+				if err := kClient.Get(ctx, client.ObjectKeyFromObject(&tc.wantWorkloads[i]), &got); err != nil {
+					t.Fatalf("Could not get Workload after reconcile: %v", err)
+				}
+				if diff := gocmp.Diff(tc.wantWorkloads[i], got,
+					cmpopts.EquateEmpty(), cmpopts.IgnoreFields(kueue.Workload{}, "TypeMeta", "ObjectMeta.ResourceVersion")); diff != "" {
+					t.Errorf("Workload after reconcile (-want,+got):\n%s", diff)
+				}
 			}
 
 			wantCountsMap := make(map[string]*counts)
