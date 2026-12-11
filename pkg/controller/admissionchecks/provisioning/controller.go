@@ -77,6 +77,7 @@ const (
 
 var (
 	errInconsistentPodSetAssignments = errors.New("inconsistent podSet assignments")
+	errUnknownPodTemplate            = errors.New("no podSet is named after the PodTemplate")
 )
 
 var (
@@ -790,8 +791,12 @@ func (c *Controller) syncCheckStates(
 				case isProvisioned(pr):
 					if updateCheckState(&checkState, kueue.CheckStateReady) {
 						updated = true
+						psUpdates, err := c.podSetUpdates(ctx, wl, pr, prc)
+						if err != nil {
+							return false, err
+						}
 						// add the pod podSetUpdates
-						checkState.PodSetUpdates = podSetUpdates(log, wl, pr, prc)
+						checkState.PodSetUpdates = psUpdates
 						// propagate the message from the provisioning request status into the workload
 						// to change to the "successfully provisioned" message after provisioning
 						updateCheckMessage(&checkState, apimeta.FindStatusCondition(pr.Status.Conditions, autoscaling.Provisioned).Message)
@@ -834,33 +839,101 @@ func (c *Controller) syncCheckStates(
 	return nil
 }
 
-func podSetUpdates(log logr.Logger, wl *kueue.Workload, pr *autoscaling.ProvisioningRequest, prc *kueue.ProvisioningRequestConfig) []kueue.PodSetUpdate {
+// podSetUpdates returns an update for each PodSet that a PodTemplate of pr is
+// named after, and for the PodSets merged into it when merging them again gives
+// the count in pr and the PodTemplate pr was created with.
+func (c *Controller) podSetUpdates(ctx context.Context, wl *kueue.Workload, pr *autoscaling.ProvisioningRequest, prc *kueue.ProvisioningRequestConfig) ([]kueue.PodSetUpdate, error) {
+	log := ctrl.LoggerFrom(ctx)
+	var mergedPodSets []MergedPodSet
+	if prc.Spec.PodSetMergePolicy != nil {
+		var err error
+		// pr does not record which PodSets were merged into each PodTemplate, so merge the PodSets again.
+		if mergedPodSets, err = mergePodSets(ctx, c.client, wl, &prc.Spec); err != nil {
+			// Returning a permanent error, such as a flavor that now conflicts with a PodSet, would keep the check pending for good.
+			if !podset.IsPermanent(err) {
+				return nil, err
+			}
+			log.Error(err, "Failed to merge PodSets again, updating only the PodSets the PodTemplates are named after",
+				"provisioningRequest", klog.KObj(pr))
+		}
+	}
+	groups := slices.ToMap(mergedPodSets, func(i int) (kueue.PodSetReference, *MergedPodSet) {
+		return mergedPodSets[i].Name, &mergedPodSets[i]
+	})
 	podSets := wl.Spec.PodSets
 	refMap := slices.ToMap(podSets, func(i int) (string, kueue.PodSetReference) {
 		return getProvisioningRequestPodTemplateName(pr.Name, podSets[i].Name), podSets[i].Name
 	})
-	return slices.Map(pr.Spec.PodSets, func(ps *autoscaling.PodSet) kueue.PodSetUpdate {
-		podSetUpdate := kueue.PodSetUpdate{
-			Name: refMap[ps.PodTemplateRef.Name],
-			Annotations: map[string]string{
-				autoscaling.ProvisioningRequestPodAnnotationKey: pr.Name,
-				autoscaling.ProvisioningClassPodAnnotationKey:   pr.Spec.ProvisioningClassName,
-			},
+	covered := sets.New[kueue.PodSetReference]()
+	for _, ps := range pr.Spec.PodSets {
+		name, ok := refMap[ps.PodTemplateRef.Name]
+		if !ok {
+			// The Workload's PodSets can change after pr is created, while no quota is reserved.
+			return nil, fmt.Errorf("%w: %q", errUnknownPodTemplate, ps.PodTemplateRef.Name)
 		}
-		if psUpdate := prc.Spec.PodSetUpdates; psUpdate != nil {
-			podSetUpdate.NodeSelector = make(map[string]string, len(psUpdate.NodeSelector))
-			for _, nodeSelector := range psUpdate.NodeSelector {
-				value, ok := pr.Status.ProvisioningClassDetails[nodeSelector.ValueFromProvisioningClassDetail]
-				if !ok {
-					log.V(1).Info("Skipping node selector because its detail is missing from the ProvisioningClassDetails",
-						"provisioningRequest", klog.KObj(pr), "detail", nodeSelector.ValueFromProvisioningClassDetail)
-					continue
-				}
-				podSetUpdate.NodeSelector[nodeSelector.Key] = string(value)
+		covered.Insert(name)
+		// After podSetMergePolicy or a flavor changes, a group can hold PodSets that pr
+		// counted under another PodTemplate, which usually changes the count of the group.
+		group, found := groups[name]
+		if !found || len(group.Names) < 2 || group.Count != ps.Count {
+			continue
+		}
+		// A flavor can also change its node labels and keep the group and its count.
+		sameTemplate, err := c.podTemplateUnchanged(ctx, wl, ps.PodTemplateRef.Name, group)
+		if err != nil {
+			return nil, err
+		}
+		if sameTemplate {
+			covered.Insert(group.Names...)
+		}
+	}
+
+	podSetUpdate := kueue.PodSetUpdate{
+		Annotations: map[string]string{
+			autoscaling.ProvisioningRequestPodAnnotationKey: pr.Name,
+			autoscaling.ProvisioningClassPodAnnotationKey:   pr.Spec.ProvisioningClassName,
+		},
+	}
+	if psUpdate := prc.Spec.PodSetUpdates; psUpdate != nil {
+		podSetUpdate.NodeSelector = make(map[string]string, len(psUpdate.NodeSelector))
+		for _, nodeSelector := range psUpdate.NodeSelector {
+			value, ok := pr.Status.ProvisioningClassDetails[nodeSelector.ValueFromProvisioningClassDetail]
+			if !ok {
+				log.V(1).Info("Skipping node selector because its detail is missing from the ProvisioningClassDetails",
+					"provisioningRequest", klog.KObj(pr), "detail", nodeSelector.ValueFromProvisioningClassDetail)
+				continue
 			}
+			podSetUpdate.NodeSelector[nodeSelector.Key] = string(value)
 		}
-		return podSetUpdate
-	})
+	}
+	var updates []kueue.PodSetUpdate
+	for i := range podSets {
+		if covered.Has(podSets[i].Name) {
+			update := *podSetUpdate.DeepCopy()
+			update.Name = podSets[i].Name
+			updates = append(updates, update)
+		}
+	}
+	return updates, nil
+}
+
+// podTemplateUnchanged reports whether the stored PodTemplate templateName is still
+// the one group gets, so the nodes provisioned for it suit every PodSet of group.
+func (c *Controller) podTemplateUnchanged(ctx context.Context, wl *kueue.Workload, templateName string, group *MergedPodSet) (bool, error) {
+	stored := &corev1.PodTemplate{}
+	if err := c.client.Get(ctx, types.NamespacedName{Namespace: wl.Namespace, Name: templateName}, stored); err != nil {
+		return false, client.IgnoreNotFound(err)
+	}
+	desired, err := c.buildPodTemplate(ctx, wl, templateName, group.PodSet, group.PodSetAssignment)
+	if err != nil {
+		return false, err
+	}
+	if !equalityutil.CompareProvisioningPodTemplates(stored, desired) {
+		ctrl.LoggerFrom(ctx).V(3).Info("PodTemplate changed since the request was created, updating only the PodSet it is named after",
+			"podTemplate", klog.KObj(stored))
+		return false, nil
+	}
+	return true, nil
 }
 
 type acHandler struct {
@@ -1068,6 +1141,8 @@ type MergedPodSet struct {
 	PodSet           *kueue.PodSet
 	PodSetAssignment *kueue.PodSetAssignment
 	Count            int32
+	// Names are the Workload PodSets this MergedPodSet covers, Name first.
+	Names []kueue.PodSetReference
 }
 
 func mergePodSets(
@@ -1096,6 +1171,7 @@ func mergePodSets(
 
 		if i := findMergeTarget(effectiveTemplates, template, mergePolicy); i >= 0 {
 			mergedPodSets[i].Count += candidate.Count
+			mergedPodSets[i].Names = append(mergedPodSets[i].Names, candidate.Name)
 			continue
 		}
 		mergedPodSets = append(mergedPodSets, candidate)
@@ -1141,6 +1217,7 @@ func requestedPodSets(
 
 		requested = append(requested, MergedPodSet{
 			Name:             psName,
+			Names:            []kueue.PodSetReference{psName},
 			PodSet:           ps,
 			PodSetAssignment: psa,
 			Count:            count,
