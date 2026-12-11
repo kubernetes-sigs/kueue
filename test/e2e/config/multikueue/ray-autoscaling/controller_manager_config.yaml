@@ -13,4 +13,3 @@ integrations:
   - "ray.io/rayservice"
 featureGates:
   MultiKueueRayInTreeAutoscaling: true
-  SkipChildJobSuspension: true
