@@ -126,6 +126,8 @@ and admission-check PodSet updates are not supported.
 All PodSets in an opted-in Workload are immutable; use a new revision to change
 counts, templates, membership, or the opt-in. Drain and readmit to change an
 existing topology assignment. Replacement Pods keep their member-local indices.
+Inactive, evicted, or deleting independent-group Workloads do not ungate
+replacement Pods, even while admission is retained for draining.
 
 TAS commits capacity only when all members fit, trying at most 256 member fits
 per group per call. Exhaustion or cancellation leaves the Workload pending
