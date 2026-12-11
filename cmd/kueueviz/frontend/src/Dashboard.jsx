@@ -25,7 +25,7 @@ import { useAuth } from './AuthContext';
 import './App.css';
 import { AccessTime, CheckCircle } from '@mui/icons-material';
 import ErrorMessage, { errorToString } from './ErrorMessage';
-import UsageBar, { aggregateResourceForQueue, discoverResourceNames, formatResourceValue } from './UsageBar';
+import UsageBar, { aggregateResourceForQueue, discoverResourceNames } from './UsageBar';
 import { podCount } from './utils/workloadStatus';
 
 // Matches the preemptor workload UID in an eviction message, which Kueue

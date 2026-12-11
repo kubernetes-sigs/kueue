@@ -17,7 +17,6 @@ limitations under the License.
 
 import { afterEach, describe, it, expect, vi } from 'vitest';
 import '@testing-library/jest-dom/vitest';
-import React from 'react';
 import { cleanup, screen, within } from '@testing-library/react';
 import LocalQueueDetail from './LocalQueueDetail';
 import { mockWebSocket, renderAtRoute } from './testing/helpers';

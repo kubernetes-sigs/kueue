@@ -1,13 +1,20 @@
 {
   "name": "kueueviz-frontend-tests",
   "version": "0.21.1",
+  "type": "module",
   "scripts": {
     "cypress:run": "cypress run --headless",
-    "check-unused": "depcheck"
+    "check-unused": "depcheck",
+    "lint": "eslint . --max-warnings 0",
+    "lint:fix": "eslint . --fix"
   },
   "devDependencies": {
+    "@eslint/js": "^10.0.1",
     "@testing-library/cypress": "^10.1.3",
     "cypress": "^16.5.0",
-    "depcheck": "^1.4.7"
+    "depcheck": "^1.4.7",
+    "eslint": "^10.16.0",
+    "eslint-plugin-cypress": "^7.2.1",
+    "globals": "^17.15.0"
   }
 }

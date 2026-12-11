@@ -15,11 +15,10 @@ limitations under the License.
 */
 
 import { CircularProgress, Grid, Paper, Table, TableBody, TableCell, TableContainer, TableHead, TableRow, Tooltip, Typography, Switch, FormControlLabel } from '@mui/material';
-import React, { useEffect, useState } from 'react';
+import React, { useState } from 'react';
 import { useParams, Link } from 'react-router-dom';
 import useWebSocket from './useWebSocket';
 import './App.css';
-import FlavorTable from './FlavorTable';
 import ErrorMessage from './ErrorMessage';
 import UsageBar, { toNumber, formatResourceValue, computeEffectiveQuota } from './UsageBar';
 
@@ -139,7 +138,7 @@ const ClusterQueueDetail = () => {
               <TableBody>
                 {clusterQueue.spec.resourceGroups.map((group, groupIndex) => (
                   <React.Fragment key={`resourceGroup-${groupIndex}`}>
-                    {group.flavors.map((flavor, flavorIndex) => (
+                    {group.flavors.map((flavor) => (
                       <React.Fragment key={`${groupIndex}-${flavor.name}`}>
                         {flavor.resources?.map((resource, resourceIndex) => {
                           const usageFlavor = clusterQueue.status?.flavorsUsage?.find(f => f.name === flavor.name);
