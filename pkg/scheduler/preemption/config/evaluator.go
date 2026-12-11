@@ -267,16 +267,20 @@ func WithTopologyFastFail(workloadFits func() bool) FindCandidatesOption {
 // preemptor does not fit once all the candidates are removed from the snapshot.
 // The snapshot is restored before returning.
 //
-// The check is skipped, returning true, when workloadFits is nil, when a single
-// candidate leads the caller to the very same fit check, and when
-// PreemptionLimits are enforced, as the limit blocking a candidate would not be
-// recorded.
+// The check is skipped, returning true, when workloadFits is nil, and when a
+// single candidate leads the caller to the very same fit check.
+//
+// The check ignores PreemptionLimits: it considers the state with all the
+// candidates removed, even if the limits do not allow reaching that state.
+// Thus, when the fit is monotonic, a negative answer means that no subset of
+// the candidates makes the preemptor fit, with or without the limits. The
+// Workload is then not reported as blocked by a PreemptionLimit.
 func (p *PreemptionEvaluator) mayFitWithoutCandidates(
 	snapshot *schdcache.Snapshot,
 	candidates []*configurableCandidate,
 	workloadFits func() bool,
 ) bool {
-	if workloadFits == nil || len(candidates) < 2 || p.preemptionLimiter != nil {
+	if workloadFits == nil || len(candidates) < 2 {
 		return true
 	}
 	for _, candidate := range candidates {
