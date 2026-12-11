@@ -56,6 +56,7 @@ import (
 	schdcache "sigs.k8s.io/kueue/pkg/cache/scheduler"
 	"sigs.k8s.io/kueue/pkg/cache/scheduler/podtracker"
 	"sigs.k8s.io/kueue/pkg/cache/scheduler/simulator"
+	simulatortesting "sigs.k8s.io/kueue/pkg/cache/scheduler/simulator/testing"
 	"sigs.k8s.io/kueue/pkg/cache/scheduler/was"
 	"sigs.k8s.io/kueue/pkg/constants"
 	coreindexer "sigs.k8s.io/kueue/pkg/controller/core/indexer"
@@ -6881,6 +6882,7 @@ func runTASScheduleTestCases(t *testing.T, cfg tasScheduleTestConfig, cases map[
 						if err != nil {
 							t.Fatalf("Failed to initialize WAS scheduling simulator: %v", err)
 						}
+						simulatorFactory = simulatortesting.WrapFactoryForTest(t, simulatorFactory)
 						if tc.simulatorOverride != nil {
 							simulatorFactory = &simulatorFactoryOverride{
 								Factory:           simulatorFactory,
