@@ -24,6 +24,7 @@ import (
 
 	"github.com/google/go-cmp/cmp"
 	"github.com/google/go-cmp/cmp/cmpopts"
+	rayv1 "github.com/ray-project/kuberay/ray-operator/apis/ray/v1"
 	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
 	resourceapi "k8s.io/api/resource/v1"
@@ -160,6 +161,22 @@ func TestScheduleForTASDRA(t *testing.T) {
 		DeviceRequest("gpu", "gpu.example.com", 1).
 		Allocated("gpu", "gpu.example.com", "x2-gpus", "gpu-0").
 		ReservedFor("low-x2-0").
+		Obj()
+	// The same Pods as RayJob Pods: the RayJobs own the Workloads, and their RayClusters
+	// control the Pods.
+	rayJobGVK := rayv1.SchemeGroupVersion.WithKind("RayJob")
+	rayClusterGVK := rayv1.SchemeGroupVersion.WithKind("RayCluster")
+	lowX1RayPod := *testingpod.MakePod("low-x1-0", "default").
+		UID("low-x1-0").
+		Annotation(kueue.WorkloadAnnotation, "low-x1").
+		OwnerReferenceWithUID("low-x1-raycluster", rayClusterGVK, "low-x1-raycluster").
+		NodeName("x1").
+		Obj()
+	lowX2RayPod := *testingpod.MakePod("low-x2-0", "default").
+		UID("low-x2-0").
+		Annotation(kueue.WorkloadAnnotation, "low-x2").
+		OwnerReferenceWithUID("low-x2-raycluster", rayClusterGVK, "low-x2-raycluster").
+		NodeName("x2").
 		Obj()
 
 	cases := map[string]tasScheduleForTASCase{
@@ -2174,6 +2191,84 @@ func TestScheduleForTASDRA(t *testing.T) {
 				// The lowest priority, so the one victim is defined.
 				*utiltestingapi.MakeWorkload("low-x2", "default").
 					ControllerReference(jobGVK, "low-x2", "low-x2-job").
+					Queue("tas-main").
+					Priority(-2).
+					PodSets(*utiltestingapi.MakePodSet("main", 1).
+						RequiredTopologyRequest(corev1.LabelHostname).
+						Request(corev1.ResourceCPU, "500m").
+						ResourceClaimTemplate("gpu", "gpu-template").
+						Obj()).
+					ReserveQuotaAt(utiltestingapi.MakeAdmission("tas-main").
+						PodSets(utiltestingapi.MakePodSetAssignment("main").
+							Assignment(corev1.ResourceCPU, "tas-default", "500m").
+							Assignment("example.com/gpu", "tas-default", "1").
+							Count(1).
+							TopologyAssignment(utiltestingapi.MakeTopologyAssignment(utiltas.Levels(&topology)).
+								Domain(utiltestingapi.MakeTopologyDomainAssignment([]string{"x2"}, 1).Obj()).
+								Obj()).
+							Obj()).
+						Obj(), now).
+					AdmittedAt(true, now).
+					Obj(),
+				*utiltestingapi.MakeWorkload("wl", "default").
+					Queue("tas-main").
+					Priority(0).
+					PodSets(*utiltestingapi.MakePodSet("main", 1).
+						RequiredTopologyRequest(corev1.LabelHostname).
+						Request(corev1.ResourceCPU, "500m").
+						ResourceClaimTemplate("gpu", "gpu-template").
+						Obj()).
+					Obj(),
+			},
+			wantLeft: map[kueue.ClusterQueueReference][]workload.Reference{
+				"tas-main": {"default/wl"},
+			},
+			// The reason of the preemptor's pending event depends on UnadmittedWorkloadsObservability.
+			eventCmpOpts: cmp.Options{eventIgnoreMessage, cmpopts.IgnoreSliceElements(func(e utiltesting.EventRecord) bool {
+				return e.Key.Name == "wl" && e.EventType == corev1.EventTypeWarning
+			})},
+			wantEvents: []utiltesting.EventRecord{
+				utiltesting.MakeEventRecord("default", "low-x2", "EvictedDueToPreempted", corev1.EventTypeNormal).Obj(),
+				utiltesting.MakeEventRecord("default", "low-x2", "Preempted", corev1.EventTypeNormal).Obj(),
+				utiltesting.MakeEventRecord("default", "wl", "PreemptedWorkload", corev1.EventTypeNormal).Obj(),
+			},
+			featureGates: gates,
+		},
+		"every GPU is held by a lower-priority RayJob, whose RayCluster controls its Pods: preempts one": {
+			nodes:           nodes,
+			topologies:      []kueue.Topology{topology},
+			resourceFlavors: []kueue.ResourceFlavor{tasFlavor},
+			clusterQueues:   []kueue.ClusterQueue{preemptingClusterQueue},
+			objects:         append([]client.Object{lowX1Claim.DeepCopy(), lowX2Claim.DeepCopy()}, devices...),
+			pods:            []corev1.Pod{*lowX1RayPod.DeepCopy(), *lowX2RayPod.DeepCopy()},
+			draResources: map[workload.Reference]map[kueue.PodSetReference]corev1.ResourceList{
+				"default/wl": {"main": oneGPU},
+			},
+			workloads: []kueue.Workload{
+				*utiltestingapi.MakeWorkload("low-x1", "default").
+					ControllerReference(rayJobGVK, "low-x1", "low-x1-rayjob").
+					Queue("tas-main").
+					Priority(-1).
+					PodSets(*utiltestingapi.MakePodSet("main", 1).
+						RequiredTopologyRequest(corev1.LabelHostname).
+						Request(corev1.ResourceCPU, "500m").
+						ResourceClaimTemplate("gpu", "gpu-template").
+						Obj()).
+					ReserveQuotaAt(utiltestingapi.MakeAdmission("tas-main").
+						PodSets(utiltestingapi.MakePodSetAssignment("main").
+							Assignment(corev1.ResourceCPU, "tas-default", "500m").
+							Assignment("example.com/gpu", "tas-default", "1").
+							Count(1).
+							TopologyAssignment(utiltestingapi.MakeTopologyAssignment(utiltas.Levels(&topology)).
+								Domain(utiltestingapi.MakeTopologyDomainAssignment([]string{"x1"}, 1).Obj()).
+								Obj()).
+							Obj()).
+						Obj(), now).
+					AdmittedAt(true, now).
+					Obj(),
+				// The lowest priority, so the one victim is defined.
+				*utiltestingapi.MakeWorkload("low-x2", "default").
+					ControllerReference(rayJobGVK, "low-x2", "low-x2-rayjob").
 					Queue("tas-main").
 					Priority(-2).
 					PodSets(*utiltestingapi.MakePodSet("main", 1).

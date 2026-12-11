@@ -3459,6 +3459,8 @@ func TestSnapshotDevicesFit(t *testing.T) {
 func TestPodOwnership(t *testing.T) {
 	jobGVK := schema.GroupVersionKind{Group: "batch", Version: "v1", Kind: "Job"}
 	jobSetGVK := schema.GroupVersionKind{Group: "jobset.x-k8s.io", Version: "v1alpha2", Kind: "JobSet"}
+	rayJobGVK := schema.GroupVersionKind{Group: "ray.io", Version: "v1", Kind: "RayJob"}
+	rayClusterGVK := schema.GroupVersionKind{Group: "ray.io", Version: "v1", Kind: "RayCluster"}
 	cases := map[string]struct {
 		wl         *kueue.Workload
 		pod        *corev1.Pod
@@ -3474,6 +3476,18 @@ func TestPodOwnership(t *testing.T) {
 		"a JobSet's Pod, whose controller is a child Job": {
 			wl:         utiltestingapi.MakeWorkload("jobset", "default").ControllerReference(jobSetGVK, "jobset", "jobset-uid").Obj(),
 			pod:        testingpod.MakePod("jobset-0", "default").OwnerReferenceWithUID("jobset-job", jobGVK, "jobset-job-uid").Obj(),
+			wantCovers: true,
+			wantOwns:   true,
+		},
+		"a RayJob's Pod, whose controller is its RayCluster": {
+			wl:         utiltestingapi.MakeWorkload("rayjob", "default").ControllerReference(rayJobGVK, "rayjob", "rayjob-uid").Obj(),
+			pod:        testingpod.MakePod("rayjob-head", "default").OwnerReferenceWithUID("rayjob-raycluster", rayClusterGVK, "rayjob-raycluster-uid").Obj(),
+			wantCovers: true,
+			wantOwns:   true,
+		},
+		"a Pod without a controller": {
+			wl:         utiltestingapi.MakeWorkload("job", "default").ControllerReference(jobGVK, "job", "job-uid").Obj(),
+			pod:        testingpod.MakePod("orphan-0", "default").Obj(),
 			wantCovers: true,
 		},
 		"a Pod of another Job": {

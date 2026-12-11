@@ -103,8 +103,9 @@ func claimPods(claim *resourceapi.ResourceClaim) []resourceapi.ResourceClaimCons
 // Workload. It is the rule that TAS uses for the Pods of released reservations.
 type PodOwnership func(wl *kueue.Workload) PodMatcher
 
-// PodMatcher tells whether a Pod belongs to one Workload. covers allows an ambiguous
-// owner chain, so that a Pod is not counted twice. owns needs an exact owner match.
+// PodMatcher tells whether a Pod belongs to one Workload. covers also allows a Pod
+// without a controller, so that a Pod is not counted twice. owns needs a controller,
+// and an exact owner match when the controller has the kind of an owner of the Workload.
 type PodMatcher func(pod *corev1.Pod) (covers, owns bool)
 
 func (o *podOwners) matcher(wl *kueue.Workload) PodMatcher {
@@ -131,8 +132,8 @@ func workloadAliases(assumed []*kueue.Workload) map[workload.Reference][]*kueue.
 	return aliases
 }
 
-// podWorkloads returns the admitted Workloads the Pod belongs to, by an exact owner match
-// when exact. A Pod of a Workload that is not admitted, such as one being evicted,
+// podWorkloads returns the admitted Workloads the Pod belongs to, by owns when exact and
+// by covers otherwise. A Pod of a Workload that is not admitted, such as one being evicted,
 // belongs to the Workload it names.
 func (o *podOwners) podWorkloads(pod *corev1.Pod, exact bool) []workload.Reference {
 	var refs []workload.Reference
@@ -164,7 +165,7 @@ func (o *podOwners) podWorkloads(pod *corev1.Pod, exact bool) []workload.Referen
 	return wlKeys
 }
 
-// claimWorkloads returns the Workloads whose Pods use the claim, by an exact owner match.
+// claimWorkloads returns the Workloads whose Pods use the claim, by owns.
 // Pods of different Workloads, or a Pod Kueue does not know, give none, so preemption
 // never frees the claim.
 func (o *podOwners) claimWorkloads(namespace string, pods []resourceapi.ResourceClaimConsumerReference) []workload.Reference {
