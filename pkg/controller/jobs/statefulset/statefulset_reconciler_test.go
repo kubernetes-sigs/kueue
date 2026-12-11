@@ -629,7 +629,6 @@ func TestReconciler(t *testing.T) {
 					WorkloadPriorityClassRef("low").
 					Priority(10).
 					ReserveQuotaAt(utiltestingapi.MakeAdmission("cq").Obj(), now).
-					AdmittedAt(true, now).
 					Obj(),
 			},
 			wantStatefulSet: statefulsettesting.MakeStatefulSet("sts", "ns").
@@ -644,7 +643,6 @@ func TestReconciler(t *testing.T) {
 					OwnerReference(gvk, "sts", "sts-uid").
 					WorkloadPriorityClassRef("low").
 					Priority(10).
-					PastAdmittedTime(0).
 					Condition(metav1.Condition{
 						Type: kueue.WorkloadQuotaReserved, Status: metav1.ConditionFalse,
 						Reason: kueue.WorkloadOnHold, Message: "StatefulSet scaled to zero; workload on hold",
