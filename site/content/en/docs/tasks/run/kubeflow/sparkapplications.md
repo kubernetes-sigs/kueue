@@ -158,7 +158,7 @@ Kueue then admits the executors that the Spark driver adds or removes while the 
 - Until the driver has created its initial executors, the Workload requests the driver and the largest of
   the executor instances, `minExecutors` and `initialExecutors` executors.
   After that, the executor count follows the `Pending` and `Running` executor Pods of the current
-  submission, kept between `minExecutors` and `maxExecutors`.
+  submission, capped at `maxExecutors`.
 - When the driver adds executors, Kueue creates a new Workload slice for the larger count and removes the
   scheduling gate from the new executors once that slice is admitted.
   When the driver removes executors, Kueue lowers the count of the admitted Workload and releases their quota
@@ -166,9 +166,11 @@ Kueue then admits the executors that the Spark driver adds or removes while the 
 - By default, each Workload slice is admitted atomically: its new executors stay gated until all of them fit
   in the quota. The driver creates executors one by one, so a larger scale-up may be admitted in several slices.
   With the `partial` scale-up strategy, Kueue admits as many new executors as fit and removes the scheduling gate
-  from those only. The rest stay gated until more quota is available. The first admission is all-or-nothing,
-  as for other elastic jobs: the SparkApplication stays suspended, without holding quota, until all its
-  initial executors fit.
+  from those only. The rest stay gated until more quota is available. For dynamic allocation, the first
+  admission can be partial down to `minExecutors`; when it is unset, the initial executor target is the
+  minimum. The SparkApplication starts on the admitted executors while a scale-up probe waits for quota.
+  Without dynamic allocation, the initial executor count remains the minimum, so the first admission is
+  all-or-nothing.
 
 Dynamic allocation with Kueue has the following limitations:
 
