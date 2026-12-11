@@ -809,8 +809,8 @@ func TestValidateWorkload(t *testing.T) {
 				if len(gotErr) == 0 {
 					t.Fatalf("expected an error but got none")
 				}
-				if gotErr[0].Detail != tc.wantDetail {
-					t.Errorf("unexpected error detail, want %q got %q", tc.wantDetail, gotErr[0].Detail)
+				if diff := cmp.Diff(tc.wantDetail, gotErr[0].Detail); diff != "" {
+					t.Errorf("unexpected error detail (-want,+got):\n%s", diff)
 				}
 			}
 			if diff := cmp.Diff(tc.wantWarnings, gotWarnings); diff != "" {
@@ -838,7 +838,6 @@ func TestValidateWorkloadUpdate(t *testing.T) {
 
 		before, after *kueue.Workload
 		wantErr       error
-		wantDetail    string
 		wantWarnings  admission.Warnings
 	}{
 		"unchanged preferred topology allows finalizer removal": {
@@ -2033,15 +2032,6 @@ func TestValidateWorkloadUpdate(t *testing.T) {
 			gotWarnings, gotErr := (&WorkloadWebhook{}).ValidateUpdate(t.Context(), tc.before, tc.after)
 			if diff := cmp.Diff(tc.wantErr, gotErr, cmpopts.IgnoreFields(field.Error{}, "Detail", "BadValue")); diff != "" {
 				t.Errorf("ValidateUpdate() error mismatch (-want +got):\n%s", diff)
-			}
-			if tc.wantDetail != "" {
-				gotErr := ValidateWorkloadUpdate(tc.after, tc.before)
-				if len(gotErr) == 0 {
-					t.Fatalf("expected an error but got none")
-				}
-				if gotErr[0].Detail != tc.wantDetail {
-					t.Errorf("unexpected error detail, want %q got %q", tc.wantDetail, gotErr[0].Detail)
-				}
 			}
 			if diff := cmp.Diff(tc.wantWarnings, gotWarnings); diff != "" {
 				t.Errorf("ValidateUpdate() warnings mismatch (-want +got):\n%s", diff)
