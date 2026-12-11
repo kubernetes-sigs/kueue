@@ -21,6 +21,7 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"slices"
 	"testing"
 	"time"
 
@@ -51,9 +52,15 @@ import (
 	"sigs.k8s.io/kueue/pkg/workloadslicing"
 )
 
+// placeholderImage is the image that admissioncheck.PreparePodSpecForPodTemplate
+// sets on containers without one.
+const placeholderImage = "kueue.x-k8s.io/placeholder-image:placeholder"
+
 var (
 	errInvalidPodTemplate         = errors.New("invalid PodTemplate error")
 	errGetResourceFlavor          = errors.New("get ResourceFlavor error")
+	errGetPodTemplate             = errors.New("get PodTemplate error")
+	errListWorkloads              = errors.New("list Workloads error")
 	errInvalidProvisioningRequest = errors.New("invalid ProvisioningRequest error")
 	errProvisioningRequestExists  = apierrors.NewAlreadyExists(
 		schema.GroupResource{Group: "autoscaling.x-k8s.io", Resource: "provisioningrequests"}, "wl-check1-1")
@@ -126,168 +133,103 @@ func TestSanitizeProvisioningRequestPodTemplate(t *testing.T) {
 	}
 }
 
-func TestFindDanglingVolumeMounts(t *testing.T) {
+func TestBuildPodTemplateVolumeDevices(t *testing.T) {
 	pvc := corev1.Volume{
 		Name:                  "data",
 		PersistentVolumeClaim: &corev1.PersistentVolumeClaimVolumeSource{ClaimName: "data"},
 	}
+	ephemeral := corev1.Volume{
+		Name:      "scratch",
+		Ephemeral: &corev1.EphemeralVolumeSource{VolumeClaimTemplate: &corev1.PersistentVolumeClaimTemplate{}},
+	}
+	emptyDir := corev1.Volume{Name: "state", EmptyDir: &corev1.EmptyDirVolumeSource{}}
+	dataDevice := corev1.VolumeDevice{Name: "data", DevicePath: "/dev/data"}
+	scratchDevice := corev1.VolumeDevice{Name: "scratch", DevicePath: "/dev/scratch"}
+	stateDevice := corev1.VolumeDevice{Name: "state", DevicePath: "/dev/state"}
+	stateMount := corev1.VolumeMount{Name: "state", MountPath: "/state"}
 	cases := map[string]struct {
-		spec corev1.PodSpec
-		want []string
+		podSet   *kueue.PodSet
+		wantSpec corev1.PodSpec
 	}{
-		"no volume mounts": {
-			spec: corev1.PodSpec{Containers: []corev1.Container{{Name: "c"}}},
-		},
-		"mount with existing volume": {
-			spec: corev1.PodSpec{
-				Volumes: []corev1.Volume{pvc},
-				Containers: []corev1.Container{{
-					Name:         "c",
-					VolumeMounts: []corev1.VolumeMount{{Name: "data", MountPath: "/data"}},
-				}},
+		"devices backed by PersistentVolumeClaim or Ephemeral volumes are kept": {
+			podSet: utiltestingapi.MakePodSet("workers", 1).Volumes(pvc, ephemeral).
+				InitContainers(corev1.Container{Name: "init", Image: "image", VolumeDevices: []corev1.VolumeDevice{scratchDevice}}).
+				Containers(corev1.Container{Name: "c", Image: "image", VolumeDevices: []corev1.VolumeDevice{dataDevice, scratchDevice}}).Obj(),
+			wantSpec: corev1.PodSpec{
+				RestartPolicy:  corev1.RestartPolicyNever,
+				Volumes:        []corev1.Volume{pvc, ephemeral},
+				InitContainers: []corev1.Container{{Name: "init", Image: "image", VolumeDevices: []corev1.VolumeDevice{scratchDevice}}},
+				Containers:     []corev1.Container{{Name: "c", Image: "image", VolumeDevices: []corev1.VolumeDevice{dataDevice, scratchDevice}}},
 			},
 		},
-		"mount used only by an init container": {
-			spec: corev1.PodSpec{
-				InitContainers: []corev1.Container{{
-					Name:         "init",
-					VolumeMounts: []corev1.VolumeMount{{Name: "scratch", MountPath: "/scratch"}},
-				}},
-				Containers: []corev1.Container{{Name: "c"}},
-			},
-			want: []string{"scratch"},
-		},
-		"mounts without volume in init and regular containers are reported once each": {
-			spec: corev1.PodSpec{
-				Volumes: []corev1.Volume{pvc},
-				InitContainers: []corev1.Container{{
-					Name:         "init",
-					VolumeMounts: []corev1.VolumeMount{{Name: "state", MountPath: "/state"}},
-				}},
+		"devices without a volume are dropped from init and regular containers": {
+			podSet: utiltestingapi.MakePodSet("workers", 1).Volumes(pvc).
+				InitContainers(corev1.Container{Name: "init", Image: "image", VolumeDevices: []corev1.VolumeDevice{stateDevice}}).
+				Containers(
+					corev1.Container{Name: "c1", Image: "image", VolumeDevices: []corev1.VolumeDevice{stateDevice, dataDevice}},
+					corev1.Container{Name: "c2", Image: "image", VolumeDevices: []corev1.VolumeDevice{scratchDevice}},
+				).Obj(),
+			wantSpec: corev1.PodSpec{
+				RestartPolicy:  corev1.RestartPolicyNever,
+				Volumes:        []corev1.Volume{pvc},
+				InitContainers: []corev1.Container{{Name: "init", Image: "image"}},
 				Containers: []corev1.Container{
-					{
-						Name: "c1",
-						VolumeMounts: []corev1.VolumeMount{
-							{Name: "data", MountPath: "/data"},
-							{Name: "state", MountPath: "/state"},
-							{Name: "cache", MountPath: "/cache"},
-						},
-					},
-					{
-						Name:         "c2",
-						VolumeMounts: []corev1.VolumeMount{{Name: "cache", MountPath: "/cache", SubPath: "c2"}},
-					},
+					{Name: "c1", Image: "image", VolumeDevices: []corev1.VolumeDevice{dataDevice}},
+					{Name: "c2", Image: "image"},
 				},
 			},
-			want: []string{"state", "cache"},
+		},
+		// A StatefulSet volumeClaimTemplate replaces a pod template volume with the same name, so the Workload can keep an emptyDir for a device.
+		"device whose volume is an emptyDir is dropped": {
+			podSet: utiltestingapi.MakePodSet("workers", 1).Volumes(emptyDir).
+				Containers(corev1.Container{Name: "c", Image: "image", VolumeDevices: []corev1.VolumeDevice{stateDevice}}).Obj(),
+			wantSpec: corev1.PodSpec{
+				RestartPolicy: corev1.RestartPolicyNever,
+				Volumes:       []corev1.Volume{emptyDir},
+				Containers:    []corev1.Container{{Name: "c", Image: "image"}},
+			},
+		},
+		"device of a volume that another container mounts is dropped after the placeholder is added": {
+			podSet: utiltestingapi.MakePodSet("workers", 1).Containers(
+				corev1.Container{Name: "c1", Image: "image", VolumeMounts: []corev1.VolumeMount{stateMount}},
+				corev1.Container{Name: "c2", Image: "image", VolumeDevices: []corev1.VolumeDevice{stateDevice}},
+			).Obj(),
+			wantSpec: corev1.PodSpec{
+				RestartPolicy: corev1.RestartPolicyNever,
+				Volumes:       []corev1.Volume{emptyDir},
+				Containers: []corev1.Container{
+					{Name: "c1", Image: "image", VolumeMounts: []corev1.VolumeMount{stateMount}},
+					{Name: "c2", Image: "image"},
+				},
+			},
 		},
 	}
 
 	for name, tc := range cases {
 		t.Run(name, func(t *testing.T) {
-			got := findDanglingVolumeMounts(&tc.spec)
-			if diff := cmp.Diff(tc.want, got); diff != "" {
-				t.Errorf("Unexpected dangling volume mounts (-want,+got):\n%s", diff)
+			ctx, _ := utiltesting.ContextWithLog(t)
+			builder, ctx := getClientBuilder(ctx)
+			c := &Controller{client: builder.Build()}
+			wl := utiltestingapi.MakeWorkload("wl", TestNamespace).Obj()
+			original := tc.podSet.DeepCopy()
+			got, err := c.buildPodTemplate(ctx, wl, "template", tc.podSet, &kueue.PodSetAssignment{Name: "workers"})
+			if err != nil {
+				t.Fatalf("buildPodTemplate: %v", err)
 			}
-		})
-	}
-}
-
-func TestAddPlaceholderVolumes(t *testing.T) {
-	emptyDir := func(name string) corev1.Volume {
-		return corev1.Volume{Name: name, EmptyDir: &corev1.EmptyDirVolumeSource{}}
-	}
-	pvc := corev1.Volume{
-		Name:                  "data",
-		PersistentVolumeClaim: &corev1.PersistentVolumeClaimVolumeSource{ClaimName: "data"},
-	}
-	cases := map[string]struct {
-		names       []string
-		wantVolumes []corev1.Volume
-	}{
-		"no names": {
-			wantVolumes: []corev1.Volume{pvc},
-		},
-		"names are appended as emptyDir volumes": {
-			names:       []string{"state", "cache"},
-			wantVolumes: []corev1.Volume{pvc, emptyDir("state"), emptyDir("cache")},
-		},
-	}
-
-	for name, tc := range cases {
-		t.Run(name, func(t *testing.T) {
-			spec := corev1.PodSpec{Volumes: []corev1.Volume{pvc}}
-			addPlaceholderVolumes(&spec, tc.names)
-			if diff := cmp.Diff(tc.wantVolumes, spec.Volumes); diff != "" {
-				t.Errorf("Unexpected volumes (-want,+got):\n%s", diff)
+			wantMeta := metav1.ObjectMeta{
+				Name: "template", Namespace: TestNamespace,
+				Labels:          map[string]string{constants.ManagedByKueueLabelKey: constants.ManagedByKueueLabelValue},
+				OwnerReferences: []metav1.OwnerReference{*metav1.NewControllerRef(wl, kueue.SchemeGroupVersion.WithKind("Workload"))},
 			}
-		})
-	}
-}
-
-func TestFillEmptyContainerImages(t *testing.T) {
-	cases := map[string]struct {
-		spec corev1.PodSpec
-		want corev1.PodSpec
-	}{
-		"fills empty containers and init containers with the placeholder": {
-			spec: corev1.PodSpec{
-				InitContainers: []corev1.Container{{Name: "init"}},
-				Containers: []corev1.Container{
-					{Name: "ray-head", Image: "ray:2.9.0"},
-					{Name: "autoscaler"},
-					{Name: "ray-job-submitter"},
-				},
-			},
-			want: corev1.PodSpec{
-				InitContainers: []corev1.Container{{Name: "init", Image: placeholderImage}},
-				Containers: []corev1.Container{
-					{Name: "ray-head", Image: "ray:2.9.0"},
-					{Name: "autoscaler", Image: placeholderImage},
-					{Name: "ray-job-submitter", Image: placeholderImage},
-				},
-			},
-		},
-		"keeps images that are already set": {
-			spec: corev1.PodSpec{
-				InitContainers: []corev1.Container{{Name: "init", Image: "init:1"}},
-				Containers: []corev1.Container{
-					{Name: "a", Image: "a:1"},
-					{Name: "b", Image: "b:1"},
-				},
-			},
-			want: corev1.PodSpec{
-				InitContainers: []corev1.Container{{Name: "init", Image: "init:1"}},
-				Containers: []corev1.Container{
-					{Name: "a", Image: "a:1"},
-					{Name: "b", Image: "b:1"},
-				},
-			},
-		},
-		"fills a spec whose every image is empty": {
-			spec: corev1.PodSpec{
-				InitContainers: []corev1.Container{{Name: "init"}},
-				Containers: []corev1.Container{
-					{Name: "a"},
-					{Name: "b"},
-				},
-			},
-			want: corev1.PodSpec{
-				InitContainers: []corev1.Container{{Name: "init", Image: placeholderImage}},
-				Containers: []corev1.Container{
-					{Name: "a", Image: placeholderImage},
-					{Name: "b", Image: placeholderImage},
-				},
-			},
-		},
-	}
-
-	for name, tc := range cases {
-		t.Run(name, func(t *testing.T) {
-			spec := tc.spec.DeepCopy()
-			fillEmptyContainerImages(spec)
-			if diff := cmp.Diff(&tc.want, spec); diff != "" {
-				t.Errorf("Unexpected pod spec (-want,+got):\n%s", diff)
+			want := &corev1.PodTemplate{
+				ObjectMeta: wantMeta,
+				Template:   corev1.PodTemplateSpec{Spec: tc.wantSpec},
+			}
+			if diff := cmp.Diff(want, got, cmpopts.EquateEmpty()); diff != "" {
+				t.Errorf("Unexpected pod template (-want,+got):\n%s", diff)
+			}
+			if diff := cmp.Diff(original, tc.podSet); diff != "" {
+				t.Errorf("PodSet changed (-want,+got):\n%s", diff)
 			}
 		})
 	}
@@ -472,6 +414,207 @@ func TestPreviousSlicePodSetCounts(t *testing.T) {
 	}
 }
 
+// TestPodSetUpdates calls podSetUpdates directly: Reconcile lists the slices in
+// reqIsNeeded first, so only here can the slice that a workload replaces be
+// deleted right after the List in requestBaseline returns it.
+func TestPodSetUpdates(t *testing.T) {
+	now := time.Now()
+	cases := map[string]struct {
+		mergePolicy *kueue.ProvisioningRequestConfigPodSetMergePolicy
+		slices      []*kueue.Workload
+		// deletedAfterRead is the slice that is deleted right after a List first returns it.
+		deletedAfterRead string
+		listErr          error
+		templates        []*corev1.PodTemplate
+		workload         *kueue.Workload
+		request          *autoscaling.ProvisioningRequest
+		want             []kueue.PodSetUpdate
+		wantErr          error
+	}{
+		"slice that the workload replaces is deleted after its counts are read": {
+			// The request was created for two more ps1 pods while wl-prev held one ps1 pod and two ps2 pods.
+			// Counted from wl-older instead, ps1 and ps2 would each add one pod, which matches the request.
+			mergePolicy: new(kueue.IdenticalPodTemplates),
+			slices: []*kueue.Workload{
+				utiltestingapi.MakeWorkload("wl-older", TestNamespace).
+					Creation(now.Add(-2*time.Hour)).
+					Annotation(workloadslicing.EnabledAnnotationKey, workloadslicing.EnabledAnnotationValue).
+					Annotation(kueue.WorkloadSliceNameAnnotation, "chain").
+					PodSets(
+						*utiltestingapi.MakePodSet("ps1", 2).Request(corev1.ResourceCPU, "1").Obj(),
+						*utiltestingapi.MakePodSet("ps2", 1).Request(corev1.ResourceCPU, "1").Obj(),
+					).
+					ReserveQuotaAt(utiltestingapi.MakeAdmission("q1").PodSets(
+						utiltestingapi.MakePodSetAssignment("ps1").Assignment(corev1.ResourceCPU, "flv1", "1").Count(2).Obj(),
+						utiltestingapi.MakePodSetAssignment("ps2").Assignment(corev1.ResourceCPU, "flv1", "1").Count(1).Obj(),
+					).Obj(), now).
+					AdmittedAt(true, now).
+					FinishedAt(now).
+					Obj(),
+				utiltestingapi.MakeWorkload("wl-prev", TestNamespace).
+					Creation(now.Add(-time.Hour)).
+					Annotation(workloadslicing.EnabledAnnotationKey, workloadslicing.EnabledAnnotationValue).
+					Annotation(kueue.WorkloadSliceNameAnnotation, "chain").
+					PodSets(
+						*utiltestingapi.MakePodSet("ps1", 1).Request(corev1.ResourceCPU, "1").Obj(),
+						*utiltestingapi.MakePodSet("ps2", 2).Request(corev1.ResourceCPU, "1").Obj(),
+					).
+					ReserveQuotaAt(utiltestingapi.MakeAdmission("q1").PodSets(
+						utiltestingapi.MakePodSetAssignment("ps1").Assignment(corev1.ResourceCPU, "flv1", "1").Count(1).Obj(),
+						utiltestingapi.MakePodSetAssignment("ps2").Assignment(corev1.ResourceCPU, "flv1", "1").Count(2).Obj(),
+					).Obj(), now).
+					AdmittedAt(true, now).
+					FinishedAt(now).
+					Obj(),
+			},
+			deletedAfterRead: "wl-prev",
+			templates: []*corev1.PodTemplate{
+				utiltesting.MakePodTemplate("ppt-wl-check1-1-ps1", TestNamespace).
+					Containers(*utiltesting.MakeContainer().Name("c").Image(placeholderImage).WithResourceReq(corev1.ResourceCPU, "1").Obj()).
+					Obj(),
+			},
+			workload: utiltestingapi.MakeWorkload("wl", TestNamespace).
+				Annotation(workloadslicing.EnabledAnnotationKey, workloadslicing.EnabledAnnotationValue).
+				Annotation(kueue.WorkloadSliceNameAnnotation, "chain").
+				Annotation(workloadslicing.WorkloadSliceReplacementFor, TestNamespace+"/wl-prev").
+				PodSets(
+					*utiltestingapi.MakePodSet("ps1", 3).Request(corev1.ResourceCPU, "1").Obj(),
+					*utiltestingapi.MakePodSet("ps2", 2).Request(corev1.ResourceCPU, "1").Obj(),
+				).
+				ReserveQuotaAt(utiltestingapi.MakeAdmission("q1").PodSets(
+					utiltestingapi.MakePodSetAssignment("ps1").Assignment(corev1.ResourceCPU, "flv1", "1").Count(3).Obj(),
+					utiltestingapi.MakePodSetAssignment("ps2").Assignment(corev1.ResourceCPU, "flv1", "1").Count(2).Obj(),
+				).Obj(), now).
+				Obj(),
+			request: utiltestingapi.MakeProvisioningRequest("wl-check1-1", TestNamespace).
+				PodSet("ppt-wl-check1-1-ps1", 2).
+				ProvisioningClass("class1").
+				Obj(),
+			want: []kueue.PodSetUpdate{
+				{
+					Name: "ps1",
+					Annotations: map[string]string{
+						autoscaling.ProvisioningRequestPodAnnotationKey: "wl-check1-1",
+						autoscaling.ProvisioningClassPodAnnotationKey:   "class1",
+					},
+				},
+			},
+		},
+		"listing the slices fails for a workload that replaces another": {
+			mergePolicy: new(kueue.IdenticalPodTemplates),
+			listErr:     errListWorkloads,
+			workload: utiltestingapi.MakeWorkload("wl", TestNamespace).
+				Annotation(workloadslicing.EnabledAnnotationKey, workloadslicing.EnabledAnnotationValue).
+				Annotation(kueue.WorkloadSliceNameAnnotation, "chain").
+				Annotation(workloadslicing.WorkloadSliceReplacementFor, TestNamespace+"/wl-prev").
+				PodSets(
+					*utiltestingapi.MakePodSet("ps1", 3).Request(corev1.ResourceCPU, "1").Obj(),
+					*utiltestingapi.MakePodSet("ps2", 2).Request(corev1.ResourceCPU, "1").Obj(),
+				).
+				ReserveQuotaAt(utiltestingapi.MakeAdmission("q1").PodSets(
+					utiltestingapi.MakePodSetAssignment("ps1").Assignment(corev1.ResourceCPU, "flv1", "1").Count(3).Obj(),
+					utiltestingapi.MakePodSetAssignment("ps2").Assignment(corev1.ResourceCPU, "flv1", "1").Count(2).Obj(),
+				).Obj(), now).
+				Obj(),
+			request: utiltestingapi.MakeProvisioningRequest("wl-check1-1", TestNamespace).
+				PodSet("ppt-wl-check1-1-ps1", 2).
+				ProvisioningClass("class1").
+				Obj(),
+			wantErr: errListWorkloads,
+		},
+		"listing the slices fails for a workload that replaces none": {
+			mergePolicy: new(kueue.IdenticalPodTemplates),
+			listErr:     errListWorkloads,
+			workload: utiltestingapi.MakeWorkload("wl", TestNamespace).
+				Annotation(workloadslicing.EnabledAnnotationKey, workloadslicing.EnabledAnnotationValue).
+				Annotation(kueue.WorkloadSliceNameAnnotation, "chain").
+				PodSets(
+					*utiltestingapi.MakePodSet("ps1", 3).Request(corev1.ResourceCPU, "1").Obj(),
+					*utiltestingapi.MakePodSet("ps2", 2).Request(corev1.ResourceCPU, "1").Obj(),
+				).
+				ReserveQuotaAt(utiltestingapi.MakeAdmission("q1").PodSets(
+					utiltestingapi.MakePodSetAssignment("ps1").Assignment(corev1.ResourceCPU, "flv1", "1").Count(3).Obj(),
+					utiltestingapi.MakePodSetAssignment("ps2").Assignment(corev1.ResourceCPU, "flv1", "1").Count(2).Obj(),
+				).Obj(), now).
+				Obj(),
+			request: utiltestingapi.MakeProvisioningRequest("wl-check1-1", TestNamespace).
+				PodSet("ppt-wl-check1-1-ps1", 5).
+				ProvisioningClass("class1").
+				Obj(),
+			wantErr: errListWorkloads,
+		},
+		"without a merge policy, the slices are not listed": {
+			listErr: errListWorkloads,
+			workload: utiltestingapi.MakeWorkload("wl", TestNamespace).
+				Annotation(workloadslicing.EnabledAnnotationKey, workloadslicing.EnabledAnnotationValue).
+				Annotation(kueue.WorkloadSliceNameAnnotation, "chain").
+				Annotation(workloadslicing.WorkloadSliceReplacementFor, TestNamespace+"/wl-prev").
+				PodSets(
+					*utiltestingapi.MakePodSet("ps1", 3).Request(corev1.ResourceCPU, "1").Obj(),
+					*utiltestingapi.MakePodSet("ps2", 2).Request(corev1.ResourceCPU, "1").Obj(),
+				).
+				ReserveQuotaAt(utiltestingapi.MakeAdmission("q1").PodSets(
+					utiltestingapi.MakePodSetAssignment("ps1").Assignment(corev1.ResourceCPU, "flv1", "1").Count(3).Obj(),
+					utiltestingapi.MakePodSetAssignment("ps2").Assignment(corev1.ResourceCPU, "flv1", "1").Count(2).Obj(),
+				).Obj(), now).
+				Obj(),
+			request: utiltestingapi.MakeProvisioningRequest("wl-check1-1", TestNamespace).
+				PodSet("ppt-wl-check1-1-ps1", 2).
+				ProvisioningClass("class1").
+				Obj(),
+			want: []kueue.PodSetUpdate{
+				{
+					Name: "ps1",
+					Annotations: map[string]string{
+						autoscaling.ProvisioningRequestPodAnnotationKey: "wl-check1-1",
+						autoscaling.ProvisioningClassPodAnnotationKey:   "class1",
+					},
+				},
+			},
+		},
+	}
+
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			features.SetFeatureGateDuringTest(t, features.ElasticJobsViaWorkloadSlicesForProvisioningRequests, true)
+			ctx, _ := utiltesting.ContextWithLog(t)
+			builder, ctx := getClientBuilder(ctx)
+			builder = builder.WithObjects(utiltestingapi.MakeResourceFlavor("flv1").Obj())
+			for _, slice := range tc.slices {
+				builder = builder.WithObjects(slice)
+			}
+			for _, tmpl := range tc.templates {
+				builder = builder.WithObjects(tmpl)
+			}
+			builder = builder.WithInterceptorFuncs(interceptor.Funcs{
+				List: func(ctx context.Context, client client.WithWatch, list client.ObjectList, opts ...client.ListOption) error {
+					if _, ok := list.(*kueue.WorkloadList); ok && tc.listErr != nil {
+						return tc.listErr
+					}
+					if err := client.List(ctx, list, opts...); err != nil {
+						return err
+					}
+					wls, ok := list.(*kueue.WorkloadList)
+					if !ok || !slices.ContainsFunc(wls.Items, func(wl kueue.Workload) bool { return wl.Name == tc.deletedAfterRead }) {
+						return nil
+					}
+					return client.Delete(ctx, utiltestingapi.MakeWorkload(tc.deletedAfterRead, TestNamespace).Obj())
+				},
+			})
+			c := &Controller{client: builder.Build()}
+			prc := utiltestingapi.MakeProvisioningRequestConfig("config1").Obj()
+			prc.Spec.PodSetMergePolicy = tc.mergePolicy
+			got, err := c.podSetUpdates(ctx, tc.workload, tc.request, prc)
+			if diff := cmp.Diff(tc.wantErr, err, cmpopts.EquateErrors()); diff != "" {
+				t.Errorf("unexpected error (-want,+got):\n%s", diff)
+			}
+			if diff := cmp.Diff(tc.want, got); diff != "" {
+				t.Errorf("unexpected PodSetUpdates (-want,+got):\n%s", diff)
+			}
+		})
+	}
+}
+
 var (
 	wlCmpOptions = cmp.Options{
 		cmpopts.EquateEmpty(),
@@ -550,22 +693,33 @@ func TestMergePodSetsSkipsZeroCounts(t *testing.T) {
 		workload    *kueue.Workload
 		mergePolicy *kueue.ProvisioningRequestConfigPodSetMergePolicy
 		wantNames   []kueue.PodSetReference
+		wantGroups  [][]kueue.PodSetReference
 		wantCounts  []int32
 	}{
 		"zero spec count": {
 			workload:   makeWorkload([]int32{0, 2}, []int32{0, 2}),
 			wantNames:  []kueue.PodSetReference{"ps1"},
+			wantGroups: [][]kueue.PodSetReference{{"ps1"}},
 			wantCounts: []int32{2},
 		},
 		"zero admission count override": {
 			workload:   makeWorkload([]int32{1, 2}, []int32{0, 2}),
 			wantNames:  []kueue.PodSetReference{"ps1"},
+			wantGroups: [][]kueue.PodSetReference{{"ps1"}},
 			wantCounts: []int32{2},
 		},
 		"zero count does not block compatible merging": {
 			workload:    makeWorkload([]int32{1, 2, 3}, []int32{0, 2, 3}),
 			mergePolicy: new(kueue.IdenticalPodTemplates),
 			wantNames:   []kueue.PodSetReference{"ps1"},
+			wantGroups:  [][]kueue.PodSetReference{{"ps1", "ps2"}},
+			wantCounts:  []int32{5},
+		},
+		"zero count between compatible podSets is not a group member": {
+			workload:    makeWorkload([]int32{2, 1, 3}, []int32{2, 0, 3}),
+			mergePolicy: new(kueue.IdenticalPodTemplates),
+			wantNames:   []kueue.PodSetReference{"ps0"},
+			wantGroups:  [][]kueue.PodSetReference{{"ps0", "ps2"}},
 			wantCounts:  []int32{5},
 		},
 	}
@@ -581,13 +735,18 @@ func TestMergePodSetsSkipsZeroCounts(t *testing.T) {
 				t.Fatalf("mergePodSets() error = %v", err)
 			}
 			gotNames := make([]kueue.PodSetReference, len(got))
+			gotGroups := make([][]kueue.PodSetReference, len(got))
 			gotCounts := make([]int32, len(got))
 			for i := range got {
 				gotNames[i] = got[i].Name
+				gotGroups[i] = got[i].Names
 				gotCounts[i] = got[i].Count
 			}
 			if diff := cmp.Diff(tc.wantNames, gotNames); diff != "" {
 				t.Errorf("unexpected PodSet names (-want/+got):\n%s", diff)
+			}
+			if diff := cmp.Diff(tc.wantGroups, gotGroups); diff != "" {
+				t.Errorf("unexpected PodSet groups (-want/+got):\n%s", diff)
 			}
 			if diff := cmp.Diff(tc.wantCounts, gotCounts); diff != "" {
 				t.Errorf("unexpected PodSet counts (-want/+got):\n%s", diff)
@@ -760,6 +919,34 @@ func TestMergePodSetsComparesEffectiveTemplates(t *testing.T) {
 			},
 			want: []mergedPodSet{{Name: "ps0", Count: 4}},
 		},
+		"different overheads": {
+			flavors: []kueue.ResourceFlavor{
+				*utiltestingapi.MakeResourceFlavor("flv1").NodeLabel("zone", "a").Obj(),
+			},
+			podSets: []kueue.PodSet{
+				*utiltestingapi.MakePodSet("ps0", 2).Request(corev1.ResourceCPU, "1").PodOverHead(corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("100m")}).Obj(),
+				*utiltestingapi.MakePodSet("ps1", 2).Request(corev1.ResourceCPU, "1").PodOverHead(corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("500m")}).Obj(),
+			},
+			assignments: []kueue.PodSetAssignment{
+				utiltestingapi.MakePodSetAssignment("ps0").Assignment(corev1.ResourceCPU, "flv1", "1").Count(2).Obj(),
+				utiltestingapi.MakePodSetAssignment("ps1").Assignment(corev1.ResourceCPU, "flv1", "1").Count(2).Obj(),
+			},
+			want: []mergedPodSet{{Name: "ps0", Count: 2}, {Name: "ps1", Count: 2}},
+		},
+		"same overheads": {
+			flavors: []kueue.ResourceFlavor{
+				*utiltestingapi.MakeResourceFlavor("flv1").NodeLabel("zone", "a").Obj(),
+			},
+			podSets: []kueue.PodSet{
+				*utiltestingapi.MakePodSet("ps0", 2).Request(corev1.ResourceCPU, "1").PodOverHead(corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("100m")}).Obj(),
+				*utiltestingapi.MakePodSet("ps1", 2).Request(corev1.ResourceCPU, "1").PodOverHead(corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("100m")}).Obj(),
+			},
+			assignments: []kueue.PodSetAssignment{
+				utiltestingapi.MakePodSetAssignment("ps0").Assignment(corev1.ResourceCPU, "flv1", "1").Count(2).Obj(),
+				utiltestingapi.MakePodSetAssignment("ps1").Assignment(corev1.ResourceCPU, "flv1", "1").Count(2).Obj(),
+			},
+			want: []mergedPodSet{{Name: "ps0", Count: 4}},
+		},
 		"same tolerations in a different order": {
 			flavors: []kueue.ResourceFlavor{
 				*utiltestingapi.MakeResourceFlavor("flv1").NodeLabel("zone", "a").Obj(),
@@ -773,6 +960,69 @@ func TestMergePodSetsComparesEffectiveTemplates(t *testing.T) {
 				utiltestingapi.MakePodSetAssignment("ps1").Assignment(corev1.ResourceCPU, "flv1", "1").Count(2).Obj(),
 			},
 			want: []mergedPodSet{{Name: "ps0", Count: 4}},
+		},
+		"init containers with the same requests and a sidecar in only one PodSet": {
+			flavors: []kueue.ResourceFlavor{
+				*utiltestingapi.MakeResourceFlavor("flv1").NodeLabel("zone", "a").Obj(),
+			},
+			podSets: []kueue.PodSet{
+				*utiltestingapi.MakePodSet("ps0", 1).Request(corev1.ResourceCPU, "1").
+					InitContainers(*utiltesting.MakeContainer().Name("init").WithResourceReq(corev1.ResourceCPU, "1").Obj()).
+					Obj(),
+				*utiltestingapi.MakePodSet("ps1", 1).Request(corev1.ResourceCPU, "1").
+					InitContainers(*utiltesting.MakeContainer().Name("init").WithResourceReq(corev1.ResourceCPU, "1").AsSidecar().Obj()).
+					Obj(),
+			},
+			// The Pod of ps0 requests 1 CPU and the Pod of ps1 2 CPU.
+			assignments: []kueue.PodSetAssignment{
+				utiltestingapi.MakePodSetAssignment("ps0").Assignment(corev1.ResourceCPU, "flv1", "1").Count(1).Obj(),
+				utiltestingapi.MakePodSetAssignment("ps1").Assignment(corev1.ResourceCPU, "flv1", "2").Count(1).Obj(),
+			},
+			want: []mergedPodSet{{Name: "ps0", Count: 1}, {Name: "ps1", Count: 1}},
+		},
+		"sidecars with the same requests": {
+			flavors: []kueue.ResourceFlavor{
+				*utiltestingapi.MakeResourceFlavor("flv1").NodeLabel("zone", "a").Obj(),
+			},
+			podSets: []kueue.PodSet{
+				*utiltestingapi.MakePodSet("ps0", 1).Request(corev1.ResourceCPU, "1").
+					InitContainers(*utiltesting.MakeContainer().Name("init").WithResourceReq(corev1.ResourceCPU, "1").AsSidecar().Obj()).
+					Obj(),
+				*utiltestingapi.MakePodSet("ps1", 1).Request(corev1.ResourceCPU, "1").
+					InitContainers(*utiltesting.MakeContainer().Name("init").WithResourceReq(corev1.ResourceCPU, "1").AsSidecar().Obj()).
+					Obj(),
+			},
+			// The Pod of each PodSet requests 2 CPU.
+			assignments: []kueue.PodSetAssignment{
+				utiltestingapi.MakePodSetAssignment("ps0").Assignment(corev1.ResourceCPU, "flv1", "2").Count(1).Obj(),
+				utiltestingapi.MakePodSetAssignment("ps1").Assignment(corev1.ResourceCPU, "flv1", "2").Count(1).Obj(),
+			},
+			want: []mergedPodSet{{Name: "ps0", Count: 2}},
+		},
+		"init containers with the same requests and sidecars at different positions": {
+			flavors: []kueue.ResourceFlavor{
+				*utiltestingapi.MakeResourceFlavor("flv1").NodeLabel("zone", "a").Obj(),
+			},
+			podSets: []kueue.PodSet{
+				*utiltestingapi.MakePodSet("ps0", 1).Request(corev1.ResourceCPU, "1").
+					InitContainers(
+						*utiltesting.MakeContainer().Name("first").WithResourceReq(corev1.ResourceCPU, "2").AsSidecar().Obj(),
+						*utiltesting.MakeContainer().Name("second").WithResourceReq(corev1.ResourceCPU, "2").Obj(),
+					).
+					Obj(),
+				*utiltestingapi.MakePodSet("ps1", 1).Request(corev1.ResourceCPU, "1").
+					InitContainers(
+						*utiltesting.MakeContainer().Name("first").WithResourceReq(corev1.ResourceCPU, "2").Obj(),
+						*utiltesting.MakeContainer().Name("second").WithResourceReq(corev1.ResourceCPU, "2").AsSidecar().Obj(),
+					).
+					Obj(),
+			},
+			// The Pod of ps0 requests 4 CPU and the Pod of ps1 3 CPU.
+			assignments: []kueue.PodSetAssignment{
+				utiltestingapi.MakePodSetAssignment("ps0").Assignment(corev1.ResourceCPU, "flv1", "4").Count(1).Obj(),
+				utiltestingapi.MakePodSetAssignment("ps1").Assignment(corev1.ResourceCPU, "flv1", "3").Count(1).Obj(),
+			},
+			want: []mergedPodSet{{Name: "ps0", Count: 1}, {Name: "ps1", Count: 1}},
 		},
 	}
 
@@ -997,6 +1247,19 @@ func TestReconcile(t *testing.T) {
 		}).
 		NodeSelector("f2l1", "v1")
 
+	podLevelWorkload := baseWorkload.Clone().PodSets(
+		*utiltestingapi.MakePodSet("ps1", 4).Request(corev1.ResourceCPU, "1").Obj(),
+		*utiltestingapi.MakePodSet("ps2", 3).PodLevelRequest(corev1.ResourceMemory, "1M").Obj(),
+	).Obj()
+	podLevelWorkload.Status.Admission.PodSetAssignments[1] = utiltestingapi.MakePodSetAssignment("ps2").
+		Assignment(corev1.ResourceMemory, "flv2", "3M").Count(3).Obj()
+	podLevelTemplate := baseTemplate2.Clone().
+		Containers(*utiltesting.MakeContainer().Name("c").Image(placeholderImage).Obj()).
+		ControllerReference(autoscaling.SchemeGroupVersion.WithKind("ProvisioningRequest"), "wl-check1-1", "").Obj()
+	podLevelTemplate.Template.Spec.Resources = &corev1.ResourceRequirements{
+		Requests: corev1.ResourceList{corev1.ResourceMemory: resource.MustParse("1M")},
+	}
+
 	// Tenant-precreated PodTemplate at the deterministic name; must be replaced, not reused.
 	foreignTemplate1 := utiltesting.MakePodTemplate("ppt-wl-check1-1-ps1", TestNamespace).
 		Containers(corev1.Container{
@@ -1023,6 +1286,12 @@ func TestReconcile(t *testing.T) {
 		ControllerReference(autoscaling.SchemeGroupVersion.WithKind("ProvisioningRequest"), "wl-check1-1", "").
 		Obj()
 	identicalWantTemplate2.Template.Spec.RestartPolicy = corev1.RestartPolicyNever
+
+	// A PodTemplate already handed to the request. IsControlledBy compares only UIDs, so the request needs one.
+	requestOwnedTemplate1 := baseTemplate1.Clone().
+		ControllerReference(autoscaling.SchemeGroupVersion.WithKind("ProvisioningRequest"), "wl-check1-1", "pr-uid").
+		Obj()
+	requestOwnedTemplate1.Template.Spec.RestartPolicy = corev1.RestartPolicyNever
 
 	apiDefaultedTemplate1 := identicalTemplate1.DeepCopy()
 	apiDefaultedTemplate2 := identicalTemplate2.DeepCopy()
@@ -1194,6 +1463,65 @@ func TestReconcile(t *testing.T) {
 		Name:     "logs",
 		EmptyDir: &corev1.EmptyDirVolumeSource{},
 	}}
+
+	mergeablePodSetsWorkload := utiltestingapi.MakeWorkload("wl", TestNamespace).
+		PodSets(
+			*utiltestingapi.MakePodSet("ps1", 1).
+				Request(corev1.ResourceCPU, "1").
+				Obj(),
+			*utiltestingapi.MakePodSet("ps2", 2).
+				Request(corev1.ResourceCPU, "1").
+				Obj(),
+			*utiltestingapi.MakePodSet("ps3", 2).
+				Request(corev1.ResourceMemory, "1M").
+				Obj(),
+		).
+		ReserveQuotaAt(utiltestingapi.MakeAdmission("q1").PodSets(podSetMergePolicyAssignemnt[:3]...).Obj(), now).
+		AdmissionChecks(kueue.AdmissionCheckState{
+			Name:  "check1",
+			State: kueue.CheckStatePending,
+		}, kueue.AdmissionCheckState{
+			Name:  "not-provisioning",
+			State: kueue.CheckStatePending,
+		})
+
+	regroupedPodSetsWorkload := utiltestingapi.MakeWorkload("wl", TestNamespace).
+		PodSets(
+			*utiltestingapi.MakePodSet("ps1", 1).Request(corev1.ResourceCPU, "1").Obj(),
+			*utiltestingapi.MakePodSet("ps2", 2).Request(corev1.ResourceCPU, "1").Obj(),
+			*utiltestingapi.MakePodSet("ps3", 2).Request(corev1.ResourceCPU, "1").Obj(),
+		).
+		ReserveQuotaAt(utiltestingapi.MakeAdmission("q1").PodSets(
+			utiltestingapi.MakePodSetAssignment("ps1").Assignment(corev1.ResourceCPU, "flv2", "1").Count(1).Obj(),
+			utiltestingapi.MakePodSetAssignment("ps2").Assignment(corev1.ResourceCPU, "flv1", "2").Count(2).Obj(),
+			utiltestingapi.MakePodSetAssignment("ps3").Assignment(corev1.ResourceCPU, "flv3", "2").Count(2).Obj(),
+		).Obj(), now).
+		AdmissionChecks(kueue.AdmissionCheckState{
+			Name:  "check1",
+			State: kueue.CheckStatePending,
+		})
+
+	elasticMergeableWorkload := utiltestingapi.MakeWorkload("wl", TestNamespace).
+		Annotations(map[string]string{
+			"kueue.x-k8s.io/workload-slice-replacement-for": TestNamespace + "/wl-prev",
+			workloadslicing.EnabledAnnotationKey:            workloadslicing.EnabledAnnotationValue,
+			kueue.WorkloadSliceNameAnnotation:               "chain",
+		}).
+		PodSets(
+			*utiltestingapi.MakePodSet("ps1", 3).Request(corev1.ResourceCPU, "1").Obj(),
+			*utiltestingapi.MakePodSet("ps2", 2).Request(corev1.ResourceCPU, "1").Obj(),
+		).
+		ReserveQuotaAt(utiltestingapi.MakeAdmission("q1").PodSets(
+			utiltestingapi.MakePodSetAssignment("ps1").Assignment(corev1.ResourceCPU, "flv1", "1").Count(3).Obj(),
+			utiltestingapi.MakePodSetAssignment("ps2").Assignment(corev1.ResourceCPU, "flv1", "1").Count(2).Obj(),
+		).Obj(), now).
+		AdmissionChecks(kueue.AdmissionCheckState{
+			Name:  "check1",
+			State: kueue.CheckStatePending,
+		}, kueue.AdmissionCheckState{
+			Name:  "not-provisioning",
+			State: kueue.CheckStatePending,
+		})
 
 	cases := map[string]struct {
 		interceptorFuncsGet    func(ctx context.Context, client client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error
@@ -2395,6 +2723,52 @@ func TestReconcile(t *testing.T) {
 				},
 			},
 		},
+		"when request is provisioned after its flavors are deleted, the check becomes ready": {
+			// Without podSetMergePolicy the PodSets are not merged again, so the flavors are not read.
+			workload: baseWorkload.DeepCopy(),
+			checks:   []kueue.AdmissionCheck{*baseCheck.DeepCopy()},
+			configs:  []kueue.ProvisioningRequestConfig{*baseConfigWithRetryStrategy.DeepCopy()},
+			requests: []autoscaling.ProvisioningRequest{
+				*requestWithCondition(baseRequest, autoscaling.Provisioned, metav1.ConditionTrue),
+			},
+			templates: []corev1.PodTemplate{*baseTemplate1.DeepCopy(), *baseTemplate2.DeepCopy()},
+			wantWorkloads: map[string]*kueue.Workload{
+				baseWorkload.GetName(): (&utiltestingapi.WorkloadWrapper{Workload: *baseWorkload.DeepCopy()}).
+					AdmissionChecks(kueue.AdmissionCheckState{
+						Name:    "check1",
+						Message: "By test",
+						State:   kueue.CheckStateReady,
+						PodSetUpdates: []kueue.PodSetUpdate{
+							{
+								Name: "ps1",
+								Annotations: map[string]string{
+									autoscaling.ProvisioningRequestPodAnnotationKey: "wl-check1-1",
+									autoscaling.ProvisioningClassPodAnnotationKey:   "class1",
+								},
+							},
+							{
+								Name: "ps2",
+								Annotations: map[string]string{
+									autoscaling.ProvisioningRequestPodAnnotationKey: "wl-check1-1",
+									autoscaling.ProvisioningClassPodAnnotationKey:   "class1",
+								},
+							},
+						},
+					}, kueue.AdmissionCheckState{
+						Name:  "not-provisioning",
+						State: kueue.CheckStatePending,
+					}).
+					Obj(),
+			},
+			wantEvents: []utiltesting.EventRecord{
+				{
+					Key:       client.ObjectKeyFromObject(baseWorkload),
+					EventType: corev1.EventTypeNormal,
+					Reason:    "UpdatedAdmissionCheck",
+					Message:   `Admission check check1 updated state from Pending to Ready with message: By test`,
+				},
+			},
+		},
 		"when no request is needed": {
 			workload: baseWorkload.DeepCopy(),
 			checks:   []kueue.AdmissionCheck{*baseCheck.DeepCopy()},
@@ -2560,6 +2934,30 @@ func TestReconcile(t *testing.T) {
 					Message:   `Created ProvisioningRequest: "wl-check1-1"`,
 				},
 			},
+		},
+		"when a PodSet requests managed memory at pod level": {
+			workload: podLevelWorkload,
+			checks:   []kueue.AdmissionCheck{*baseCheck.DeepCopy()},
+			flavors:  []kueue.ResourceFlavor{*baseFlavor1.DeepCopy(), *baseFlavor2.DeepCopy()},
+			configs:  []kueue.ProvisioningRequestConfig{*baseConfig.Clone().WithManagedResource(corev1.ResourceMemory).Obj()},
+			wantWorkloads: map[string]*kueue.Workload{
+				podLevelWorkload.Name: podLevelWorkload.DeepCopy(),
+			},
+			wantRequests: map[string]*autoscaling.ProvisioningRequest{
+				"wl-check1-1": utiltestingapi.MakeProvisioningRequest("wl-check1-1", TestNamespace).
+					Label(constants.ManagedByKueueLabelKey, constants.ManagedByKueueLabelValue).
+					PodSet("ppt-wl-check1-1-ps2", 3).
+					ProvisioningClass("class1").WithParameter("p1", "v1").Obj(),
+			},
+			wantTemplates: map[string]*corev1.PodTemplate{
+				podLevelTemplate.Name: podLevelTemplate,
+			},
+			wantEvents: []utiltesting.EventRecord{{
+				Key:       client.ObjectKeyFromObject(podLevelWorkload),
+				EventType: corev1.EventTypeNormal,
+				Reason:    "ProvisioningRequestCreated",
+				Message:   `Created ProvisioningRequest: "wl-check1-1"`,
+			}},
 		},
 		"when request is needed for one PodSet (resource limit)": {
 			workload: (&utiltestingapi.WorkloadWrapper{Workload: *baseWorkload.DeepCopy()}).Limit("example.com/gpu", "1").Obj(),
@@ -3099,7 +3497,7 @@ func TestReconcile(t *testing.T) {
 					AdmissionChecks(kueue.AdmissionCheckState{
 						Name:    "check1",
 						State:   kueue.CheckStatePending,
-						Message: "Error creating PodTemplate \"ppt-wl-check1-1-main\": invalid PodTemplate error",
+						Message: `Error creating PodTemplate "ppt-wl-check1-1-main": invalid PodTemplate error`,
 					}).
 					ReserveQuotaAt(utiltestingapi.MakeAdmission("q1").Obj(), now).
 					Obj(),
@@ -3183,7 +3581,7 @@ func TestReconcile(t *testing.T) {
 						kueue.AdmissionCheckState{
 							Name:    "check1",
 							State:   kueue.CheckStatePending,
-							Message: "Error creating ProvisioningRequest \"wl-check1-1\": invalid ProvisioningRequest error",
+							Message: `Error creating ProvisioningRequest "wl-check1-1": invalid ProvisioningRequest error`,
 						},
 						kueue.AdmissionCheckState{
 							Name:  "not-provisioning",
@@ -3492,6 +3890,891 @@ func TestReconcile(t *testing.T) {
 					}, kueue.AdmissionCheckState{
 						Name:  "not-provisioning",
 						State: kueue.CheckStatePending,
+					}).
+					Obj(),
+			},
+			wantEvents: []utiltesting.EventRecord{
+				{
+					Key:       client.ObjectKeyFromObject(baseWorkload),
+					EventType: corev1.EventTypeNormal,
+					Reason:    "UpdatedAdmissionCheck",
+					Message:   `Admission check check1 updated state from Pending to Ready with message: By test`,
+				},
+			},
+		},
+		"when request is provisioned, every podSet merged into a podTemplate gets the update": {
+			workload: mergeablePodSetsWorkload.Clone().Obj(),
+			checks:   []kueue.AdmissionCheck{*baseCheck.DeepCopy()},
+			flavors:  []kueue.ResourceFlavor{*baseFlavor1.DeepCopy(), *baseFlavor2.DeepCopy()},
+			configs:  []kueue.ProvisioningRequestConfig{*baseConfigWithRetryStrategy.Clone().PodSetMergePolicy(kueue.IdenticalPodTemplates).Obj()},
+			requests: []autoscaling.ProvisioningRequest{
+				*requestWithCondition(utiltestingapi.MakeProvisioningRequest("wl-check1-1", TestNamespace).
+					UID("pr-uid").
+					Label(constants.ManagedByKueueLabelKey, constants.ManagedByKueueLabelValue).
+					OwnerReference(workloadOwnerGVK, "wl", "").
+					PodSet("ppt-wl-check1-1-ps1", 3).
+					PodSet("ppt-wl-check1-1-ps3", 2).
+					ProvisioningClass("class1").
+					WithParameter("p1", "v1").
+					Obj(), autoscaling.Provisioned, metav1.ConditionTrue),
+			},
+			templates: []corev1.PodTemplate{*requestOwnedTemplate1.DeepCopy()},
+			wantWorkloads: map[string]*kueue.Workload{
+				mergeablePodSetsWorkload.GetName(): mergeablePodSetsWorkload.Clone().
+					AdmissionChecks(kueue.AdmissionCheckState{
+						Name:    "check1",
+						State:   kueue.CheckStateReady,
+						Message: "By test",
+						PodSetUpdates: []kueue.PodSetUpdate{
+							{
+								Name: "ps1",
+								Annotations: map[string]string{
+									autoscaling.ProvisioningRequestPodAnnotationKey: "wl-check1-1",
+									autoscaling.ProvisioningClassPodAnnotationKey:   "class1",
+								},
+							},
+							{
+								Name: "ps2",
+								Annotations: map[string]string{
+									autoscaling.ProvisioningRequestPodAnnotationKey: "wl-check1-1",
+									autoscaling.ProvisioningClassPodAnnotationKey:   "class1",
+								},
+							},
+							{
+								Name: "ps3",
+								Annotations: map[string]string{
+									autoscaling.ProvisioningRequestPodAnnotationKey: "wl-check1-1",
+									autoscaling.ProvisioningClassPodAnnotationKey:   "class1",
+								},
+							},
+						},
+					}, kueue.AdmissionCheckState{
+						Name:  "not-provisioning",
+						State: kueue.CheckStatePending,
+					}).
+					Obj(),
+			},
+			wantEvents: []utiltesting.EventRecord{
+				{
+					Key:       client.ObjectKeyFromObject(baseWorkload),
+					EventType: corev1.EventTypeNormal,
+					Reason:    "UpdatedAdmissionCheck",
+					Message:   `Admission check check1 updated state from Pending to Ready with message: By test`,
+				},
+			},
+		},
+		"when request is provisioned after a flavor changes its node labels, a podSet merged into its podTemplate gets no update": {
+			// flv1 set f1l1 to v1 when the request was created, so the nodes it provisioned no longer match ps2.
+			workload: mergeablePodSetsWorkload.Clone().Obj(),
+			checks:   []kueue.AdmissionCheck{*baseCheck.DeepCopy()},
+			flavors: []kueue.ResourceFlavor{
+				*utiltestingapi.MakeResourceFlavor("flv1").NodeLabel("f1l1", "v2").
+					Toleration(corev1.Toleration{
+						Key:      "f1t1k",
+						Value:    "f1t1v",
+						Operator: corev1.TolerationOpEqual,
+						Effect:   corev1.TaintEffectNoSchedule,
+					}).
+					Obj(),
+				*baseFlavor2.DeepCopy(),
+			},
+			configs: []kueue.ProvisioningRequestConfig{*baseConfigWithRetryStrategy.Clone().PodSetMergePolicy(kueue.IdenticalPodTemplates).Obj()},
+			requests: []autoscaling.ProvisioningRequest{
+				*requestWithCondition(utiltestingapi.MakeProvisioningRequest("wl-check1-1", TestNamespace).
+					UID("pr-uid").
+					Label(constants.ManagedByKueueLabelKey, constants.ManagedByKueueLabelValue).
+					OwnerReference(workloadOwnerGVK, "wl", "").
+					PodSet("ppt-wl-check1-1-ps1", 3).
+					PodSet("ppt-wl-check1-1-ps3", 2).
+					ProvisioningClass("class1").
+					WithParameter("p1", "v1").
+					Obj(), autoscaling.Provisioned, metav1.ConditionTrue),
+			},
+			templates: []corev1.PodTemplate{*requestOwnedTemplate1.DeepCopy()},
+			wantWorkloads: map[string]*kueue.Workload{
+				mergeablePodSetsWorkload.GetName(): mergeablePodSetsWorkload.Clone().
+					AdmissionChecks(kueue.AdmissionCheckState{
+						Name:    "check1",
+						State:   kueue.CheckStateReady,
+						Message: "By test",
+						PodSetUpdates: []kueue.PodSetUpdate{
+							{
+								Name: "ps1",
+								Annotations: map[string]string{
+									autoscaling.ProvisioningRequestPodAnnotationKey: "wl-check1-1",
+									autoscaling.ProvisioningClassPodAnnotationKey:   "class1",
+								},
+							},
+							{
+								Name: "ps3",
+								Annotations: map[string]string{
+									autoscaling.ProvisioningRequestPodAnnotationKey: "wl-check1-1",
+									autoscaling.ProvisioningClassPodAnnotationKey:   "class1",
+								},
+							},
+						},
+					}, kueue.AdmissionCheckState{
+						Name:  "not-provisioning",
+						State: kueue.CheckStatePending,
+					}).
+					Obj(),
+			},
+			wantEvents: []utiltesting.EventRecord{
+				{
+					Key:       client.ObjectKeyFromObject(baseWorkload),
+					EventType: corev1.EventTypeNormal,
+					Reason:    "UpdatedAdmissionCheck",
+					Message:   `Admission check check1 updated state from Pending to Ready with message: By test`,
+				},
+			},
+		},
+		"when request is provisioned after its podTemplate is deleted, a podSet merged into that podTemplate gets no update": {
+			// Without the ps1 PodTemplate, Kueue cannot tell whether the nodes provisioned for it suit ps2.
+			workload: mergeablePodSetsWorkload.Clone().Obj(),
+			checks:   []kueue.AdmissionCheck{*baseCheck.DeepCopy()},
+			flavors:  []kueue.ResourceFlavor{*baseFlavor1.DeepCopy(), *baseFlavor2.DeepCopy()},
+			configs:  []kueue.ProvisioningRequestConfig{*baseConfigWithRetryStrategy.Clone().PodSetMergePolicy(kueue.IdenticalPodTemplates).Obj()},
+			requests: []autoscaling.ProvisioningRequest{
+				*requestWithCondition(utiltestingapi.MakeProvisioningRequest("wl-check1-1", TestNamespace).
+					UID("pr-uid").
+					Label(constants.ManagedByKueueLabelKey, constants.ManagedByKueueLabelValue).
+					OwnerReference(workloadOwnerGVK, "wl", "").
+					PodSet("ppt-wl-check1-1-ps1", 3).
+					PodSet("ppt-wl-check1-1-ps3", 2).
+					ProvisioningClass("class1").
+					WithParameter("p1", "v1").
+					Obj(), autoscaling.Provisioned, metav1.ConditionTrue),
+			},
+			wantWorkloads: map[string]*kueue.Workload{
+				mergeablePodSetsWorkload.GetName(): mergeablePodSetsWorkload.Clone().
+					AdmissionChecks(kueue.AdmissionCheckState{
+						Name:    "check1",
+						State:   kueue.CheckStateReady,
+						Message: "By test",
+						PodSetUpdates: []kueue.PodSetUpdate{
+							{
+								Name: "ps1",
+								Annotations: map[string]string{
+									autoscaling.ProvisioningRequestPodAnnotationKey: "wl-check1-1",
+									autoscaling.ProvisioningClassPodAnnotationKey:   "class1",
+								},
+							},
+							{
+								Name: "ps3",
+								Annotations: map[string]string{
+									autoscaling.ProvisioningRequestPodAnnotationKey: "wl-check1-1",
+									autoscaling.ProvisioningClassPodAnnotationKey:   "class1",
+								},
+							},
+						},
+					}, kueue.AdmissionCheckState{
+						Name:  "not-provisioning",
+						State: kueue.CheckStatePending,
+					}).
+					Obj(),
+			},
+			wantEvents: []utiltesting.EventRecord{
+				{
+					Key:       client.ObjectKeyFromObject(baseWorkload),
+					EventType: corev1.EventTypeNormal,
+					Reason:    "UpdatedAdmissionCheck",
+					Message:   `Admission check check1 updated state from Pending to Ready with message: By test`,
+				},
+			},
+		},
+		"when request is provisioned, a podSet with its own podTemplate gets the update after it merges into another podSet": {
+			// The request was created before podSetMergePolicy was set, so each PodSet has a PodTemplate of its own.
+			workload: mergeablePodSetsWorkload.Clone().Obj(),
+			checks:   []kueue.AdmissionCheck{*baseCheck.DeepCopy()},
+			flavors:  []kueue.ResourceFlavor{*baseFlavor1.DeepCopy(), *baseFlavor2.DeepCopy()},
+			configs:  []kueue.ProvisioningRequestConfig{*baseConfigWithRetryStrategy.Clone().PodSetMergePolicy(kueue.IdenticalPodTemplates).Obj()},
+			requests: []autoscaling.ProvisioningRequest{
+				*requestWithCondition(utiltestingapi.MakeProvisioningRequest("wl-check1-1", TestNamespace).
+					Label(constants.ManagedByKueueLabelKey, constants.ManagedByKueueLabelValue).
+					OwnerReference(workloadOwnerGVK, "wl", "").
+					PodSet("ppt-wl-check1-1-ps1", 1).
+					PodSet("ppt-wl-check1-1-ps2", 2).
+					PodSet("ppt-wl-check1-1-ps3", 2).
+					ProvisioningClass("class1").
+					WithParameter("p1", "v1").
+					Obj(), autoscaling.Provisioned, metav1.ConditionTrue),
+			},
+			wantWorkloads: map[string]*kueue.Workload{
+				mergeablePodSetsWorkload.GetName(): mergeablePodSetsWorkload.Clone().
+					AdmissionChecks(kueue.AdmissionCheckState{
+						Name:    "check1",
+						State:   kueue.CheckStateReady,
+						Message: "By test",
+						PodSetUpdates: []kueue.PodSetUpdate{
+							{
+								Name: "ps1",
+								Annotations: map[string]string{
+									autoscaling.ProvisioningRequestPodAnnotationKey: "wl-check1-1",
+									autoscaling.ProvisioningClassPodAnnotationKey:   "class1",
+								},
+							},
+							{
+								Name: "ps2",
+								Annotations: map[string]string{
+									autoscaling.ProvisioningRequestPodAnnotationKey: "wl-check1-1",
+									autoscaling.ProvisioningClassPodAnnotationKey:   "class1",
+								},
+							},
+							{
+								Name: "ps3",
+								Annotations: map[string]string{
+									autoscaling.ProvisioningRequestPodAnnotationKey: "wl-check1-1",
+									autoscaling.ProvisioningClassPodAnnotationKey:   "class1",
+								},
+							},
+						},
+					}, kueue.AdmissionCheckState{
+						Name:  "not-provisioning",
+						State: kueue.CheckStatePending,
+					}).
+					Obj(),
+			},
+			wantEvents: []utiltesting.EventRecord{
+				{
+					Key:       client.ObjectKeyFromObject(baseWorkload),
+					EventType: corev1.EventTypeNormal,
+					Reason:    "UpdatedAdmissionCheck",
+					Message:   `Admission check check1 updated state from Pending to Ready with message: By test`,
+				},
+			},
+		},
+		"when request is provisioned but reading a flavor to merge its podSets fails, the check stays pending": {
+			interceptorFuncsGet: func(ctx context.Context, client client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+				if _, ok := obj.(*kueue.ResourceFlavor); ok {
+					return errGetResourceFlavor
+				}
+				return client.Get(ctx, key, obj, opts...)
+			},
+			workload: mergeablePodSetsWorkload.Clone().Obj(),
+			checks:   []kueue.AdmissionCheck{*baseCheck.DeepCopy()},
+			flavors:  []kueue.ResourceFlavor{*baseFlavor1.DeepCopy(), *baseFlavor2.DeepCopy()},
+			configs:  []kueue.ProvisioningRequestConfig{*baseConfigWithRetryStrategy.Clone().PodSetMergePolicy(kueue.IdenticalPodTemplates).Obj()},
+			requests: []autoscaling.ProvisioningRequest{
+				*requestWithCondition(utiltestingapi.MakeProvisioningRequest("wl-check1-1", TestNamespace).
+					Label(constants.ManagedByKueueLabelKey, constants.ManagedByKueueLabelValue).
+					OwnerReference(workloadOwnerGVK, "wl", "").
+					PodSet("ppt-wl-check1-1-ps1", 3).
+					PodSet("ppt-wl-check1-1-ps3", 2).
+					ProvisioningClass("class1").
+					WithParameter("p1", "v1").
+					Obj(), autoscaling.Provisioned, metav1.ConditionTrue),
+			},
+			wantReconcileError: errGetResourceFlavor,
+			wantWorkloads: map[string]*kueue.Workload{
+				mergeablePodSetsWorkload.GetName(): mergeablePodSetsWorkload.Clone().Obj(),
+			},
+		},
+		"when request is provisioned but reading its podTemplate fails, the check stays pending": {
+			interceptorFuncsGet: func(ctx context.Context, client client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+				if _, ok := obj.(*corev1.PodTemplate); ok {
+					return errGetPodTemplate
+				}
+				return client.Get(ctx, key, obj, opts...)
+			},
+			workload: mergeablePodSetsWorkload.Clone().Obj(),
+			checks:   []kueue.AdmissionCheck{*baseCheck.DeepCopy()},
+			flavors:  []kueue.ResourceFlavor{*baseFlavor1.DeepCopy(), *baseFlavor2.DeepCopy()},
+			configs:  []kueue.ProvisioningRequestConfig{*baseConfigWithRetryStrategy.Clone().PodSetMergePolicy(kueue.IdenticalPodTemplates).Obj()},
+			requests: []autoscaling.ProvisioningRequest{
+				*requestWithCondition(utiltestingapi.MakeProvisioningRequest("wl-check1-1", TestNamespace).
+					Label(constants.ManagedByKueueLabelKey, constants.ManagedByKueueLabelValue).
+					OwnerReference(workloadOwnerGVK, "wl", "").
+					PodSet("ppt-wl-check1-1-ps1", 3).
+					PodSet("ppt-wl-check1-1-ps3", 2).
+					ProvisioningClass("class1").
+					WithParameter("p1", "v1").
+					Obj(), autoscaling.Provisioned, metav1.ConditionTrue),
+			},
+			wantReconcileError: errGetPodTemplate,
+			wantWorkloads: map[string]*kueue.Workload{
+				mergeablePodSetsWorkload.GetName(): mergeablePodSetsWorkload.Clone().Obj(),
+			},
+		},
+		"when request is provisioned and no podSets merge, a failed podTemplate read does not keep the check pending": {
+			// ps1 and ps2 never merge, so their podTemplates are read only when the request's podTemplates are synced, after the check is updated.
+			interceptorFuncsGet: func(ctx context.Context, client client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+				if _, ok := obj.(*corev1.PodTemplate); ok {
+					return errGetPodTemplate
+				}
+				return client.Get(ctx, key, obj, opts...)
+			},
+			workload: baseWorkload.DeepCopy(),
+			checks:   []kueue.AdmissionCheck{*baseCheck.DeepCopy()},
+			flavors:  []kueue.ResourceFlavor{*baseFlavor1.DeepCopy(), *baseFlavor2.DeepCopy()},
+			configs:  []kueue.ProvisioningRequestConfig{*baseConfigWithRetryStrategy.Clone().PodSetMergePolicy(kueue.IdenticalPodTemplates).Obj()},
+			requests: []autoscaling.ProvisioningRequest{
+				*requestWithCondition(baseRequest, autoscaling.Provisioned, metav1.ConditionTrue),
+			},
+			wantReconcileError: errGetPodTemplate,
+			wantWorkloads: map[string]*kueue.Workload{
+				baseWorkload.GetName(): (&utiltestingapi.WorkloadWrapper{Workload: *baseWorkload.DeepCopy()}).
+					AdmissionChecks(kueue.AdmissionCheckState{
+						Name:    "check1",
+						Message: "By test",
+						State:   kueue.CheckStateReady,
+						PodSetUpdates: []kueue.PodSetUpdate{
+							{
+								Name: "ps1",
+								Annotations: map[string]string{
+									autoscaling.ProvisioningRequestPodAnnotationKey: "wl-check1-1",
+									autoscaling.ProvisioningClassPodAnnotationKey:   "class1",
+								},
+							},
+							{
+								Name: "ps2",
+								Annotations: map[string]string{
+									autoscaling.ProvisioningRequestPodAnnotationKey: "wl-check1-1",
+									autoscaling.ProvisioningClassPodAnnotationKey:   "class1",
+								},
+							},
+						},
+					}, kueue.AdmissionCheckState{
+						Name:  "not-provisioning",
+						State: kueue.CheckStatePending,
+					}).
+					Obj(),
+			},
+			wantEvents: []utiltesting.EventRecord{
+				{
+					Key:       client.ObjectKeyFromObject(baseWorkload),
+					EventType: corev1.EventTypeNormal,
+					Reason:    "UpdatedAdmissionCheck",
+					Message:   `Admission check check1 updated state from Pending to Ready with message: By test`,
+				},
+			},
+		},
+		"when request is provisioned but a flavor now conflicts with a podSet, the podSets its podTemplates are named after get the update": {
+			// flv1 sets node label f1l1, which ps1 selects with another value.
+			workload: mergeablePodSetsWorkload.Clone().
+				PodSets(
+					*utiltestingapi.MakePodSet("ps1", 2).Request(corev1.ResourceCPU, "1").NodeSelector(map[string]string{"f1l1": "v2"}).Obj(),
+					*utiltestingapi.MakePodSet("ps2", 2).Request(corev1.ResourceCPU, "1").Obj(),
+					*utiltestingapi.MakePodSet("ps3", 2).Request(corev1.ResourceMemory, "1M").Obj(),
+				).
+				Obj(),
+			checks:  []kueue.AdmissionCheck{*baseCheck.DeepCopy()},
+			flavors: []kueue.ResourceFlavor{*baseFlavor1.DeepCopy(), *baseFlavor2.DeepCopy()},
+			configs: []kueue.ProvisioningRequestConfig{*baseConfigWithRetryStrategy.Clone().PodSetMergePolicy(kueue.IdenticalPodTemplates).Obj()},
+			requests: []autoscaling.ProvisioningRequest{
+				*requestWithCondition(utiltestingapi.MakeProvisioningRequest("wl-check1-1", TestNamespace).
+					Label(constants.ManagedByKueueLabelKey, constants.ManagedByKueueLabelValue).
+					OwnerReference(workloadOwnerGVK, "wl", "").
+					PodSet("ppt-wl-check1-1-ps1", 3).
+					PodSet("ppt-wl-check1-1-ps3", 2).
+					ProvisioningClass("class1").
+					WithParameter("p1", "v1").
+					Obj(), autoscaling.Provisioned, metav1.ConditionTrue),
+			},
+			wantWorkloads: map[string]*kueue.Workload{
+				mergeablePodSetsWorkload.GetName(): mergeablePodSetsWorkload.Clone().
+					PodSets(
+						*utiltestingapi.MakePodSet("ps1", 2).Request(corev1.ResourceCPU, "1").NodeSelector(map[string]string{"f1l1": "v2"}).Obj(),
+						*utiltestingapi.MakePodSet("ps2", 2).Request(corev1.ResourceCPU, "1").Obj(),
+						*utiltestingapi.MakePodSet("ps3", 2).Request(corev1.ResourceMemory, "1M").Obj(),
+					).
+					AdmissionChecks(kueue.AdmissionCheckState{
+						Name:    "check1",
+						State:   kueue.CheckStateReady,
+						Message: "By test",
+						PodSetUpdates: []kueue.PodSetUpdate{
+							{
+								Name: "ps1",
+								Annotations: map[string]string{
+									autoscaling.ProvisioningRequestPodAnnotationKey: "wl-check1-1",
+									autoscaling.ProvisioningClassPodAnnotationKey:   "class1",
+								},
+							},
+							{
+								Name: "ps3",
+								Annotations: map[string]string{
+									autoscaling.ProvisioningRequestPodAnnotationKey: "wl-check1-1",
+									autoscaling.ProvisioningClassPodAnnotationKey:   "class1",
+								},
+							},
+						},
+					}, kueue.AdmissionCheckState{
+						Name:  "not-provisioning",
+						State: kueue.CheckStatePending,
+					}).
+					Obj(),
+			},
+			wantEvents: []utiltesting.EventRecord{
+				{
+					Key:       client.ObjectKeyFromObject(baseWorkload),
+					EventType: corev1.EventTypeNormal,
+					Reason:    "UpdatedAdmissionCheck",
+					Message:   `Admission check check1 updated state from Pending to Ready with message: By test`,
+				},
+			},
+		},
+		"when the first slice of an elastic workload is provisioned, every podSet merged into its podTemplate gets the update": {
+			// A first slice replaces no other slice, so its request counts all its pods.
+			featureGates: elasticProvisioningGates,
+			workload: utiltestingapi.MakeWorkload("wl", TestNamespace).
+				Annotation(workloadslicing.EnabledAnnotationKey, workloadslicing.EnabledAnnotationValue).
+				Annotation(kueue.WorkloadSliceNameAnnotation, "chain").
+				PodSets(
+					*utiltestingapi.MakePodSet("ps1", 3).Request(corev1.ResourceCPU, "1").Obj(),
+					*utiltestingapi.MakePodSet("ps2", 2).Request(corev1.ResourceCPU, "1").Obj(),
+				).
+				ReserveQuotaAt(utiltestingapi.MakeAdmission("q1").PodSets(
+					utiltestingapi.MakePodSetAssignment("ps1").Assignment(corev1.ResourceCPU, "flv1", "1").Count(3).Obj(),
+					utiltestingapi.MakePodSetAssignment("ps2").Assignment(corev1.ResourceCPU, "flv1", "1").Count(2).Obj(),
+				).Obj(), now).
+				AdmissionChecks(kueue.AdmissionCheckState{
+					Name:  "check1",
+					State: kueue.CheckStatePending,
+				}, kueue.AdmissionCheckState{
+					Name:  "not-provisioning",
+					State: kueue.CheckStatePending,
+				}).
+				Obj(),
+			checks:  []kueue.AdmissionCheck{*baseCheck.DeepCopy()},
+			flavors: []kueue.ResourceFlavor{*baseFlavor1.DeepCopy(), *baseFlavor2.DeepCopy()},
+			configs: []kueue.ProvisioningRequestConfig{*baseConfigWithRetryStrategy.Clone().PodSetMergePolicy(kueue.IdenticalPodTemplates).Obj()},
+			requests: []autoscaling.ProvisioningRequest{
+				*requestWithCondition(utiltestingapi.MakeProvisioningRequest("wl-check1-1", TestNamespace).
+					UID("pr-uid").
+					Label(constants.ManagedByKueueLabelKey, constants.ManagedByKueueLabelValue).
+					OwnerReference(workloadOwnerGVK, "wl", "").
+					PodSet("ppt-wl-check1-1-ps1", 5).
+					ProvisioningClass("class1").
+					WithParameter("p1", "v1").
+					Obj(), autoscaling.Provisioned, metav1.ConditionTrue),
+			},
+			templates: []corev1.PodTemplate{*requestOwnedTemplate1.DeepCopy()},
+			wantWorkloads: map[string]*kueue.Workload{
+				"wl": utiltestingapi.MakeWorkload("wl", TestNamespace).
+					Annotation(workloadslicing.EnabledAnnotationKey, workloadslicing.EnabledAnnotationValue).
+					Annotation(kueue.WorkloadSliceNameAnnotation, "chain").
+					PodSets(
+						*utiltestingapi.MakePodSet("ps1", 3).Request(corev1.ResourceCPU, "1").Obj(),
+						*utiltestingapi.MakePodSet("ps2", 2).Request(corev1.ResourceCPU, "1").Obj(),
+					).
+					ReserveQuotaAt(utiltestingapi.MakeAdmission("q1").PodSets(
+						utiltestingapi.MakePodSetAssignment("ps1").Assignment(corev1.ResourceCPU, "flv1", "1").Count(3).Obj(),
+						utiltestingapi.MakePodSetAssignment("ps2").Assignment(corev1.ResourceCPU, "flv1", "1").Count(2).Obj(),
+					).Obj(), now).
+					AdmissionChecks(kueue.AdmissionCheckState{
+						Name:    "check1",
+						State:   kueue.CheckStateReady,
+						Message: "By test",
+						PodSetUpdates: []kueue.PodSetUpdate{
+							{
+								Name: "ps1",
+								Annotations: map[string]string{
+									autoscaling.ProvisioningRequestPodAnnotationKey: "wl-check1-1",
+									autoscaling.ProvisioningClassPodAnnotationKey:   "class1",
+								},
+							},
+							{
+								Name: "ps2",
+								Annotations: map[string]string{
+									autoscaling.ProvisioningRequestPodAnnotationKey: "wl-check1-1",
+									autoscaling.ProvisioningClassPodAnnotationKey:   "class1",
+								},
+							},
+						},
+					}, kueue.AdmissionCheckState{
+						Name:  "not-provisioning",
+						State: kueue.CheckStatePending,
+					}).
+					Obj(),
+			},
+			wantEvents: []utiltesting.EventRecord{
+				{
+					Key:       client.ObjectKeyFromObject(baseWorkload),
+					EventType: corev1.EventTypeNormal,
+					Reason:    "UpdatedAdmissionCheck",
+					Message:   `Admission check check1 updated state from Pending to Ready with message: By test`,
+				},
+			},
+		},
+		"when an elastic request is provisioned, every podSet merged into its podTemplate gets the update": {
+			featureGates: elasticProvisioningGates,
+			additionalWorkloads: []*kueue.Workload{
+				utiltestingapi.MakeWorkload("wl-prev", TestNamespace).
+					Annotation(workloadslicing.EnabledAnnotationKey, workloadslicing.EnabledAnnotationValue).
+					Annotation(kueue.WorkloadSliceNameAnnotation, "chain").
+					PodSets(
+						*utiltestingapi.MakePodSet("ps1", 1).Request(corev1.ResourceCPU, "1").Obj(),
+						*utiltestingapi.MakePodSet("ps2", 1).Request(corev1.ResourceCPU, "1").Obj(),
+					).
+					ReserveQuotaAt(utiltestingapi.MakeAdmission("q1").PodSets(
+						utiltestingapi.MakePodSetAssignment("ps1").Assignment(corev1.ResourceCPU, "flv1", "1").Count(1).Obj(),
+						utiltestingapi.MakePodSetAssignment("ps2").Assignment(corev1.ResourceCPU, "flv1", "1").Count(1).Obj(),
+					).Obj(), now).
+					AdmittedAt(true, now).
+					FinishedAt(now).
+					Obj(),
+			},
+			workload: elasticMergeableWorkload.Clone().Obj(),
+			checks:   []kueue.AdmissionCheck{*baseCheck.DeepCopy()},
+			flavors:  []kueue.ResourceFlavor{*baseFlavor1.DeepCopy(), *baseFlavor2.DeepCopy()},
+			configs:  []kueue.ProvisioningRequestConfig{*baseConfigWithRetryStrategy.Clone().PodSetMergePolicy(kueue.IdenticalPodTemplates).Obj()},
+			requests: []autoscaling.ProvisioningRequest{
+				*requestWithCondition(utiltestingapi.MakeProvisioningRequest("wl-check1-1", TestNamespace).
+					UID("pr-uid").
+					Label(constants.ManagedByKueueLabelKey, constants.ManagedByKueueLabelValue).
+					OwnerReference(workloadOwnerGVK, "wl", "").
+					PodSet("ppt-wl-check1-1-ps1", 3).
+					ProvisioningClass("class1").
+					WithParameter("p1", "v1").
+					Obj(), autoscaling.Provisioned, metav1.ConditionTrue),
+			},
+			templates: []corev1.PodTemplate{*requestOwnedTemplate1.DeepCopy()},
+			wantWorkloads: map[string]*kueue.Workload{
+				elasticMergeableWorkload.GetName(): elasticMergeableWorkload.Clone().
+					AdmissionChecks(kueue.AdmissionCheckState{
+						Name:    "check1",
+						State:   kueue.CheckStateReady,
+						Message: "By test",
+						PodSetUpdates: []kueue.PodSetUpdate{
+							{
+								Name: "ps1",
+								Annotations: map[string]string{
+									autoscaling.ProvisioningRequestPodAnnotationKey: "wl-check1-1",
+									autoscaling.ProvisioningClassPodAnnotationKey:   "class1",
+								},
+							},
+							{
+								Name: "ps2",
+								Annotations: map[string]string{
+									autoscaling.ProvisioningRequestPodAnnotationKey: "wl-check1-1",
+									autoscaling.ProvisioningClassPodAnnotationKey:   "class1",
+								},
+							},
+						},
+					}, kueue.AdmissionCheckState{
+						Name:  "not-provisioning",
+						State: kueue.CheckStatePending,
+					}).
+					Obj(),
+			},
+			wantEvents: []utiltesting.EventRecord{
+				{
+					Key:       client.ObjectKeyFromObject(baseWorkload),
+					EventType: corev1.EventTypeNormal,
+					Reason:    "UpdatedAdmissionCheck",
+					Message:   `Admission check check1 updated state from Pending to Ready with message: By test`,
+				},
+			},
+		},
+		"when an elastic request is provisioned after the slice it replaces reclaimed a pod, every podSet merged into its podTemplate gets the update": {
+			// One of the two ps1 pods of wl-prev was reclaimed, so the request counts two more ps1 pods and one more ps2 pod.
+			featureGates: elasticProvisioningGates,
+			additionalWorkloads: []*kueue.Workload{
+				utiltestingapi.MakeWorkload("wl-prev", TestNamespace).
+					Annotation(workloadslicing.EnabledAnnotationKey, workloadslicing.EnabledAnnotationValue).
+					Annotation(kueue.WorkloadSliceNameAnnotation, "chain").
+					PodSets(
+						*utiltestingapi.MakePodSet("ps1", 2).Request(corev1.ResourceCPU, "1").Obj(),
+						*utiltestingapi.MakePodSet("ps2", 1).Request(corev1.ResourceCPU, "1").Obj(),
+					).
+					ReserveQuotaAt(utiltestingapi.MakeAdmission("q1").PodSets(
+						utiltestingapi.MakePodSetAssignment("ps1").Assignment(corev1.ResourceCPU, "flv1", "1").Count(2).Obj(),
+						utiltestingapi.MakePodSetAssignment("ps2").Assignment(corev1.ResourceCPU, "flv1", "1").Count(1).Obj(),
+					).Obj(), now).
+					AdmittedAt(true, now).
+					ReclaimablePods(kueue.ReclaimablePod{Name: "ps1", Count: 1}).
+					FinishedAt(now).
+					Obj(),
+			},
+			workload: elasticMergeableWorkload.Clone().Obj(),
+			checks:   []kueue.AdmissionCheck{*baseCheck.DeepCopy()},
+			flavors:  []kueue.ResourceFlavor{*baseFlavor1.DeepCopy(), *baseFlavor2.DeepCopy()},
+			configs:  []kueue.ProvisioningRequestConfig{*baseConfigWithRetryStrategy.Clone().PodSetMergePolicy(kueue.IdenticalPodTemplates).Obj()},
+			requests: []autoscaling.ProvisioningRequest{
+				*requestWithCondition(utiltestingapi.MakeProvisioningRequest("wl-check1-1", TestNamespace).
+					UID("pr-uid").
+					Label(constants.ManagedByKueueLabelKey, constants.ManagedByKueueLabelValue).
+					OwnerReference(workloadOwnerGVK, "wl", "").
+					PodSet("ppt-wl-check1-1-ps1", 3).
+					ProvisioningClass("class1").
+					WithParameter("p1", "v1").
+					Obj(), autoscaling.Provisioned, metav1.ConditionTrue),
+			},
+			templates: []corev1.PodTemplate{*requestOwnedTemplate1.DeepCopy()},
+			wantWorkloads: map[string]*kueue.Workload{
+				elasticMergeableWorkload.GetName(): elasticMergeableWorkload.Clone().
+					AdmissionChecks(kueue.AdmissionCheckState{
+						Name:    "check1",
+						State:   kueue.CheckStateReady,
+						Message: "By test",
+						PodSetUpdates: []kueue.PodSetUpdate{
+							{
+								Name: "ps1",
+								Annotations: map[string]string{
+									autoscaling.ProvisioningRequestPodAnnotationKey: "wl-check1-1",
+									autoscaling.ProvisioningClassPodAnnotationKey:   "class1",
+								},
+							},
+							{
+								Name: "ps2",
+								Annotations: map[string]string{
+									autoscaling.ProvisioningRequestPodAnnotationKey: "wl-check1-1",
+									autoscaling.ProvisioningClassPodAnnotationKey:   "class1",
+								},
+							},
+						},
+					}, kueue.AdmissionCheckState{
+						Name:  "not-provisioning",
+						State: kueue.CheckStatePending,
+					}).
+					Obj(),
+			},
+			wantEvents: []utiltesting.EventRecord{
+				{
+					Key:       client.ObjectKeyFromObject(baseWorkload),
+					EventType: corev1.EventTypeNormal,
+					Reason:    "UpdatedAdmissionCheck",
+					Message:   `Admission check check1 updated state from Pending to Ready with message: By test`,
+				},
+			},
+		},
+		"when an elastic request is provisioned after the previous slice is gone, a podSet it skipped gets no update": {
+			// The request was created for two more ps1 pods while wl-prev, gone now, held one ps1 pod and two ps2 pods.
+			featureGates: elasticProvisioningGates,
+			workload:     elasticMergeableWorkload.Clone().Obj(),
+			checks:       []kueue.AdmissionCheck{*baseCheck.DeepCopy()},
+			flavors:      []kueue.ResourceFlavor{*baseFlavor1.DeepCopy(), *baseFlavor2.DeepCopy()},
+			configs:      []kueue.ProvisioningRequestConfig{*baseConfigWithRetryStrategy.Clone().PodSetMergePolicy(kueue.IdenticalPodTemplates).Obj()},
+			requests: []autoscaling.ProvisioningRequest{
+				*requestWithCondition(utiltestingapi.MakeProvisioningRequest("wl-check1-1", TestNamespace).
+					Label(constants.ManagedByKueueLabelKey, constants.ManagedByKueueLabelValue).
+					OwnerReference(workloadOwnerGVK, "wl", "").
+					PodSet("ppt-wl-check1-1-ps1", 2).
+					ProvisioningClass("class1").
+					WithParameter("p1", "v1").
+					Obj(), autoscaling.Provisioned, metav1.ConditionTrue),
+			},
+			wantWorkloads: map[string]*kueue.Workload{
+				elasticMergeableWorkload.GetName(): elasticMergeableWorkload.Clone().
+					AdmissionChecks(kueue.AdmissionCheckState{
+						Name:    "check1",
+						State:   kueue.CheckStateReady,
+						Message: "By test",
+						PodSetUpdates: []kueue.PodSetUpdate{
+							{
+								Name: "ps1",
+								Annotations: map[string]string{
+									autoscaling.ProvisioningRequestPodAnnotationKey: "wl-check1-1",
+									autoscaling.ProvisioningClassPodAnnotationKey:   "class1",
+								},
+							},
+						},
+					}, kueue.AdmissionCheckState{
+						Name:  "not-provisioning",
+						State: kueue.CheckStatePending,
+					}).
+					Obj(),
+			},
+			wantEvents: []utiltesting.EventRecord{
+				{
+					Key:       client.ObjectKeyFromObject(baseWorkload),
+					EventType: corev1.EventTypeNormal,
+					Reason:    "UpdatedAdmissionCheck",
+					Message:   `Admission check check1 updated state from Pending to Ready with message: By test`,
+				},
+			},
+		},
+		"when an elastic request is provisioned after the slice it replaces is gone, a podSet it skipped gets no update from an older slice": {
+			// The request was created for two more ps1 pods while wl-prev, gone now, held one ps1 pod and two ps2 pods.
+			// Counted from wl-older instead, ps1 and ps2 each add one pod, which matches the count in the request.
+			featureGates: elasticProvisioningGates,
+			additionalWorkloads: []*kueue.Workload{
+				utiltestingapi.MakeWorkload("wl-older", TestNamespace).
+					Annotation(workloadslicing.EnabledAnnotationKey, workloadslicing.EnabledAnnotationValue).
+					Annotation(kueue.WorkloadSliceNameAnnotation, "chain").
+					PodSets(
+						*utiltestingapi.MakePodSet("ps1", 2).Request(corev1.ResourceCPU, "1").Obj(),
+						*utiltestingapi.MakePodSet("ps2", 1).Request(corev1.ResourceCPU, "1").Obj(),
+					).
+					ReserveQuotaAt(utiltestingapi.MakeAdmission("q1").PodSets(
+						utiltestingapi.MakePodSetAssignment("ps1").Assignment(corev1.ResourceCPU, "flv1", "1").Count(2).Obj(),
+						utiltestingapi.MakePodSetAssignment("ps2").Assignment(corev1.ResourceCPU, "flv1", "1").Count(1).Obj(),
+					).Obj(), now).
+					AdmittedAt(true, now).
+					FinishedAt(now).
+					Obj(),
+			},
+			workload: elasticMergeableWorkload.Clone().Obj(),
+			checks:   []kueue.AdmissionCheck{*baseCheck.DeepCopy()},
+			flavors:  []kueue.ResourceFlavor{*baseFlavor1.DeepCopy(), *baseFlavor2.DeepCopy()},
+			configs:  []kueue.ProvisioningRequestConfig{*baseConfigWithRetryStrategy.Clone().PodSetMergePolicy(kueue.IdenticalPodTemplates).Obj()},
+			requests: []autoscaling.ProvisioningRequest{
+				*requestWithCondition(utiltestingapi.MakeProvisioningRequest("wl-check1-1", TestNamespace).
+					UID("pr-uid").
+					Label(constants.ManagedByKueueLabelKey, constants.ManagedByKueueLabelValue).
+					OwnerReference(workloadOwnerGVK, "wl", "").
+					PodSet("ppt-wl-check1-1-ps1", 2).
+					ProvisioningClass("class1").
+					WithParameter("p1", "v1").
+					Obj(), autoscaling.Provisioned, metav1.ConditionTrue),
+			},
+			templates: []corev1.PodTemplate{*requestOwnedTemplate1.DeepCopy()},
+			wantWorkloads: map[string]*kueue.Workload{
+				elasticMergeableWorkload.GetName(): elasticMergeableWorkload.Clone().
+					AdmissionChecks(kueue.AdmissionCheckState{
+						Name:    "check1",
+						State:   kueue.CheckStateReady,
+						Message: "By test",
+						PodSetUpdates: []kueue.PodSetUpdate{
+							{
+								Name: "ps1",
+								Annotations: map[string]string{
+									autoscaling.ProvisioningRequestPodAnnotationKey: "wl-check1-1",
+									autoscaling.ProvisioningClassPodAnnotationKey:   "class1",
+								},
+							},
+						},
+					}, kueue.AdmissionCheckState{
+						Name:  "not-provisioning",
+						State: kueue.CheckStatePending,
+					}).
+					Obj(),
+			},
+			wantEvents: []utiltesting.EventRecord{
+				{
+					Key:       client.ObjectKeyFromObject(baseWorkload),
+					EventType: corev1.EventTypeNormal,
+					Reason:    "UpdatedAdmissionCheck",
+					Message:   `Admission check check1 updated state from Pending to Ready with message: By test`,
+				},
+			},
+		},
+		"when request is provisioned with a podTemplate that no podSet is named after, the check stays pending": {
+			// The request still names PodSet gone, which the workload dropped while it had no quota reserved.
+			workload: mergeablePodSetsWorkload.Clone().Obj(),
+			checks:   []kueue.AdmissionCheck{*baseCheck.DeepCopy()},
+			flavors:  []kueue.ResourceFlavor{*baseFlavor1.DeepCopy(), *baseFlavor2.DeepCopy()},
+			configs:  []kueue.ProvisioningRequestConfig{*baseConfigWithRetryStrategy.Clone().PodSetMergePolicy(kueue.IdenticalPodTemplates).Obj()},
+			requests: []autoscaling.ProvisioningRequest{
+				*requestWithCondition(utiltestingapi.MakeProvisioningRequest("wl-check1-1", TestNamespace).
+					Label(constants.ManagedByKueueLabelKey, constants.ManagedByKueueLabelValue).
+					OwnerReference(workloadOwnerGVK, "wl", "").
+					PodSet("ppt-wl-check1-1-gone", 3).
+					PodSet("ppt-wl-check1-1-ps3", 2).
+					ProvisioningClass("class1").
+					WithParameter("p1", "v1").
+					Obj(), autoscaling.Provisioned, metav1.ConditionTrue),
+			},
+			wantReconcileError: errUnknownPodTemplate,
+			wantWorkloads: map[string]*kueue.Workload{
+				mergeablePodSetsWorkload.GetName(): mergeablePodSetsWorkload.Clone().Obj(),
+			},
+		},
+		"when an elastic request without elastic provisioning is provisioned after the slice it replaces is gone, every merged podSet gets the update": {
+			// Without ElasticJobsViaWorkloadSlicesForProvisioningRequests the request counts all pods, not the increment.
+			workload: elasticMergeableWorkload.Clone().Obj(),
+			checks:   []kueue.AdmissionCheck{*baseCheck.DeepCopy()},
+			flavors:  []kueue.ResourceFlavor{*baseFlavor1.DeepCopy(), *baseFlavor2.DeepCopy()},
+			configs:  []kueue.ProvisioningRequestConfig{*baseConfigWithRetryStrategy.Clone().PodSetMergePolicy(kueue.IdenticalPodTemplates).Obj()},
+			requests: []autoscaling.ProvisioningRequest{
+				*requestWithCondition(utiltestingapi.MakeProvisioningRequest("wl-check1-1", TestNamespace).
+					UID("pr-uid").
+					Label(constants.ManagedByKueueLabelKey, constants.ManagedByKueueLabelValue).
+					OwnerReference(workloadOwnerGVK, "wl", "").
+					PodSet("ppt-wl-check1-1-ps1", 5).
+					ProvisioningClass("class1").
+					WithParameter("p1", "v1").
+					Obj(), autoscaling.Provisioned, metav1.ConditionTrue),
+			},
+			templates: []corev1.PodTemplate{*requestOwnedTemplate1.DeepCopy()},
+			wantWorkloads: map[string]*kueue.Workload{
+				elasticMergeableWorkload.GetName(): elasticMergeableWorkload.Clone().
+					AdmissionChecks(kueue.AdmissionCheckState{
+						Name:    "check1",
+						State:   kueue.CheckStateReady,
+						Message: "By test",
+						PodSetUpdates: []kueue.PodSetUpdate{
+							{
+								Name: "ps1",
+								Annotations: map[string]string{
+									autoscaling.ProvisioningRequestPodAnnotationKey: "wl-check1-1",
+									autoscaling.ProvisioningClassPodAnnotationKey:   "class1",
+								},
+							},
+							{
+								Name: "ps2",
+								Annotations: map[string]string{
+									autoscaling.ProvisioningRequestPodAnnotationKey: "wl-check1-1",
+									autoscaling.ProvisioningClassPodAnnotationKey:   "class1",
+								},
+							},
+						},
+					}, kueue.AdmissionCheckState{
+						Name:  "not-provisioning",
+						State: kueue.CheckStatePending,
+					}).
+					Obj(),
+			},
+			wantEvents: []utiltesting.EventRecord{
+				{
+					Key:       client.ObjectKeyFromObject(baseWorkload),
+					EventType: corev1.EventTypeNormal,
+					Reason:    "UpdatedAdmissionCheck",
+					Message:   `Admission check check1 updated state from Pending to Ready with message: By test`,
+				},
+			},
+		},
+		"when request is provisioned after a flavor change regroups its podSets, a podSet that joined another group gets no update": {
+			// flv3 matched flv1 when the request was created, so the ps2 PodTemplate counts the ps3 pods.
+			// ps3 now merges into ps1 instead and no longer fits the nodes provisioned for ps2.
+			workload: regroupedPodSetsWorkload.Clone().Obj(),
+			checks:   []kueue.AdmissionCheck{*baseCheck.DeepCopy()},
+			flavors: []kueue.ResourceFlavor{
+				*baseFlavor1.DeepCopy(),
+				*baseFlavor2.DeepCopy(),
+				*utiltestingapi.MakeResourceFlavor("flv3").NodeLabel("f2l1", "v1").Obj(),
+			},
+			configs: []kueue.ProvisioningRequestConfig{*baseConfigWithRetryStrategy.Clone().PodSetMergePolicy(kueue.IdenticalPodTemplates).Obj()},
+			requests: []autoscaling.ProvisioningRequest{
+				*requestWithCondition(utiltestingapi.MakeProvisioningRequest("wl-check1-1", TestNamespace).
+					UID("pr-uid").
+					Label(constants.ManagedByKueueLabelKey, constants.ManagedByKueueLabelValue).
+					OwnerReference(workloadOwnerGVK, "wl", "").
+					PodSet("ppt-wl-check1-1-ps1", 1).
+					PodSet("ppt-wl-check1-1-ps2", 4).
+					ProvisioningClass("class1").
+					WithParameter("p1", "v1").
+					Obj(), autoscaling.Provisioned, metav1.ConditionTrue),
+			},
+			templates: []corev1.PodTemplate{
+				*utiltesting.MakePodTemplate("ppt-wl-check1-1-ps1", TestNamespace).
+					Label(constants.ManagedByKueueLabelKey, constants.ManagedByKueueLabelValue).
+					Containers(*utiltesting.MakeContainer().Name("c").Image(placeholderImage).WithResourceReq(corev1.ResourceCPU, "1").Obj()).
+					NodeSelector("f2l1", "v1").
+					ControllerReference(autoscaling.SchemeGroupVersion.WithKind("ProvisioningRequest"), "wl-check1-1", "pr-uid").
+					Obj(),
+			},
+			wantWorkloads: map[string]*kueue.Workload{
+				regroupedPodSetsWorkload.GetName(): regroupedPodSetsWorkload.Clone().
+					AdmissionChecks(kueue.AdmissionCheckState{
+						Name:    "check1",
+						State:   kueue.CheckStateReady,
+						Message: "By test",
+						PodSetUpdates: []kueue.PodSetUpdate{
+							{
+								Name: "ps1",
+								Annotations: map[string]string{
+									autoscaling.ProvisioningRequestPodAnnotationKey: "wl-check1-1",
+									autoscaling.ProvisioningClassPodAnnotationKey:   "class1",
+								},
+							},
+							{
+								Name: "ps2",
+								Annotations: map[string]string{
+									autoscaling.ProvisioningRequestPodAnnotationKey: "wl-check1-1",
+									autoscaling.ProvisioningClassPodAnnotationKey:   "class1",
+								},
+							},
+						},
 					}).
 					Obj(),
 			},

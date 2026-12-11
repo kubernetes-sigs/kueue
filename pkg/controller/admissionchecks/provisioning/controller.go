@@ -24,7 +24,7 @@ import (
 	"errors"
 	"fmt"
 	"maps"
-	arrayslices "slices"
+	"slices"
 
 	"github.com/go-logr/logr"
 	corev1 "k8s.io/api/core/v1"
@@ -38,6 +38,7 @@ import (
 	"k8s.io/client-go/tools/events"
 	"k8s.io/client-go/util/workqueue"
 	"k8s.io/klog/v2"
+	podutil "k8s.io/kubernetes/pkg/api/v1/pod"
 	"k8s.io/utils/clock"
 	"k8s.io/utils/ptr"
 	ctrl "sigs.k8s.io/controller-runtime"
@@ -58,7 +59,7 @@ import (
 	utillogging "sigs.k8s.io/kueue/pkg/util/logging"
 	utilresource "sigs.k8s.io/kueue/pkg/util/resource"
 	"sigs.k8s.io/kueue/pkg/util/roletracker"
-	"sigs.k8s.io/kueue/pkg/util/slices"
+	utilslices "sigs.k8s.io/kueue/pkg/util/slices"
 	utilstrings "sigs.k8s.io/kueue/pkg/util/strings"
 	"sigs.k8s.io/kueue/pkg/workload"
 	"sigs.k8s.io/kueue/pkg/workload/concurrentadmission"
@@ -77,6 +78,7 @@ const (
 
 var (
 	errInconsistentPodSetAssignments = errors.New("inconsistent podSet assignments")
+	errUnknownPodTemplate            = errors.New("no podSet is named after the PodTemplate")
 )
 
 var (
@@ -230,10 +232,10 @@ func (c *Controller) activeOrLastPRForChecks(
 		for i := range ownedPRs {
 			req := &ownedPRs[i]
 			// PRs relevant for the admission check
-			if arrayslices.ContainsFunc(req.OwnerReferences, func(owner metav1.OwnerReference) bool {
+			if slices.ContainsFunc(req.OwnerReferences, func(owner metav1.OwnerReference) bool {
 				return owner.UID == wl.UID
 			}) && matchesWorkloadAndCheck(req, wl.Name, checkName) {
-				if reqNeeded && provReqSyncedWithConfig(req, prc) {
+				if reqNeeded && provReqSyncedWithConfig(wl, req, prc) {
 					currPr, exists := activeOrLastPRForChecks[checkName]
 					if !exists || getAttempt(log, currPr, wl.Name, checkName) < getAttempt(log, req, wl.Name, checkName) {
 						activeOrLastPRForChecks[checkName] = req
@@ -434,11 +436,10 @@ func (c *Controller) createProvisioningRequest(
 		},
 		Spec: autoscaling.ProvisioningRequestSpec{
 			ProvisioningClassName: prc.Spec.ProvisioningClassName,
-			Parameters:            parametersKueueToProvisioning(prc.Spec.Parameters),
+			Parameters:            provReqParameters(wl, prc),
 			PodSets:               make([]autoscaling.PodSet, 0, len(podSets)),
 		},
 	}
-	passProvReqParams(wl, req)
 
 	for _, ps := range podSets {
 		req.Spec.PodSets = append(req.Spec.PodSets, autoscaling.PodSet{
@@ -561,11 +562,8 @@ func (c *Controller) buildPodTemplate(ctx context.Context, wl *kueue.Workload, n
 		// Deep-copy: podset.Merge mutates in place and ps.Template aliases wl.Spec.PodSets.
 		Template: *ps.Template.DeepCopy(),
 	}
-	// PodTemplates forbid ephemeral containers, and they request no resources.
-	newPt.Template.Spec.EphemeralContainers = nil
 	sanitizeProvisioningRequestPodTemplate(&newPt.Template, wl)
-	addPlaceholderVolumes(&newPt.Template.Spec, findDanglingVolumeMounts(&newPt.Template.Spec))
-	fillEmptyContainerImages(&newPt.Template.Spec)
+	admissioncheck.PreparePodSpecForPodTemplate(&newPt.Template.Spec)
 
 	// set the controller reference to workload so that the template is not left orphaned
 	// if the ProvisioningRequest creation fails. The ownership is later transferred to the
@@ -583,55 +581,6 @@ func (c *Controller) buildPodTemplate(ctx context.Context, wl *kueue.Workload, n
 	workload.UseLimitsAsMissingRequestsInPod(&newPt.Template.Spec)
 
 	return newPt, nil
-}
-
-// findDanglingVolumeMounts returns the names of volumes that are mounted by containers but missing from spec.Volumes.
-func findDanglingVolumeMounts(spec *corev1.PodSpec) []string {
-	volumes := sets.New[string]()
-	for _, v := range spec.Volumes {
-		volumes.Insert(v.Name)
-	}
-	var names []string
-	for _, containers := range [][]corev1.Container{spec.InitContainers, spec.Containers} {
-		for _, c := range containers {
-			for _, m := range c.VolumeMounts {
-				if volumes.Has(m.Name) {
-					continue
-				}
-				volumes.Insert(m.Name)
-				names = append(names, m.Name)
-			}
-		}
-	}
-	return names
-}
-
-// addPlaceholderVolumes adds an emptyDir volume for each name. Controllers such as StatefulSet and
-// LeaderWorkerSet (volumeClaimTemplates) and JobSet (volumeClaimPolicies) add those volumes only to the
-// Pods they create, so the API server rejects a PodTemplate whose volumeMounts have no matching volume.
-// The placeholder is optimistic: it does not model the real volume's storage or topology constraints.
-// shortcut: volumeDevices (block-mode claims) are not handled; emptyDir cannot back a device, so they
-// need a PVC/ephemeral placeholder if required.
-func addPlaceholderVolumes(spec *corev1.PodSpec, names []string) {
-	for _, name := range names {
-		spec.Volumes = append(spec.Volumes, corev1.Volume{Name: name, EmptyDir: &corev1.EmptyDirVolumeSource{}})
-	}
-}
-
-// fillEmptyContainerImages sets a placeholder image on every container and
-// init container without an image. The Ray integration mirrors the sidecars
-// KubeRay injects into the head Pod (autoscaler, RayJob submitter) without an
-// image, so the API server rejects the PodTemplate with "image: Required
-// value". The PodTemplate is used only for scheduling simulation, so the image
-// is never pulled. The Workload is not changed.
-func fillEmptyContainerImages(spec *corev1.PodSpec) {
-	for _, cs := range [][]corev1.Container{spec.Containers, spec.InitContainers} {
-		for i := range cs {
-			if cs[i].Image == "" {
-				cs[i].Image = placeholderImage
-			}
-		}
-	}
 }
 
 // setAdmissionCheckRetry sets the admission check to Retry using the
@@ -744,7 +693,7 @@ func (c *Controller) reqIsNeeded(ctx context.Context, wl *kueue.Workload, prc *k
 }
 
 func hasManagedResources(wl *kueue.Workload, prc *kueue.ProvisioningRequestConfig) (bool, error) {
-	assignments := slices.ToRefMap(wl.Status.Admission.PodSetAssignments, func(psa *kueue.PodSetAssignment) kueue.PodSetReference {
+	assignments := utilslices.ToRefMap(wl.Status.Admission.PodSetAssignments, func(psa *kueue.PodSetAssignment) kueue.PodSetReference {
 		return psa.Name
 	})
 	managedResources := sets.New(prc.Spec.ManagedResources...)
@@ -809,7 +758,7 @@ func (c *Controller) syncCheckStates(
 	activeOrLastPRForChecks map[kueue.AdmissionCheckReference]*autoscaling.ProvisioningRequest,
 ) error {
 	wlInfo.update(wl, c.clock)
-	checksMap := slices.ToRefMap(wl.Status.AdmissionChecks, func(c *kueue.AdmissionCheckState) kueue.AdmissionCheckReference { return c.Name })
+	checksMap := utilslices.ToRefMap(wl.Status.AdmissionChecks, func(c *kueue.AdmissionCheckState) kueue.AdmissionCheckReference { return c.Name })
 	recorderMessages := make([]string, 0, len(checkConfig))
 	updated := false
 	err := workloadpatching.PatchStatus(ctx, c.client, wl, kueue.ProvisioningRequestControllerName, func(wlPatch *kueue.Workload) (bool, error) {
@@ -890,15 +839,16 @@ func (c *Controller) syncCheckState(
 		log.V(4).Info("Skipping admission check without a ProvisioningRequest", "admissionCheck", klog.KRef("", string(checkState.Name)))
 		return false, nil
 	}
-	return c.syncCheckStateFromPR(log, wl, checkState, prc, pr), nil
+	return c.syncCheckStateFromPR(ctx, wl, checkState, prc, pr)
 }
 
 // syncCheckStateFromPR maps the conditions of the ProvisioningRequest to checkState,
 // reporting whether it changed.
 func (c *Controller) syncCheckStateFromPR(
-	log logr.Logger, wl *kueue.Workload,
+	ctx context.Context, wl *kueue.Workload,
 	checkState *kueue.AdmissionCheckState, prc *kueue.ProvisioningRequestConfig, pr *autoscaling.ProvisioningRequest,
-) bool {
+) (bool, error) {
+	log := ctrl.LoggerFrom(ctx)
 	log.V(4).Info("Synchronizing admission check state based on provisioning request",
 		"admissionCheck", klog.KRef("", string(checkState.Name)),
 		"provisioningRequest", klog.KObj(pr),
@@ -909,44 +859,48 @@ func (c *Controller) syncCheckStateFromPR(
 		"capacityRevoked", isCapacityRevoked(pr))
 	switch {
 	case isFailed(pr):
-		return c.retryOrReject(log, wl, checkState, prc, pr, autoscaling.Failed, "Retrying after failure")
+		return c.retryOrReject(log, wl, checkState, prc, pr, autoscaling.Failed, "Retrying after failure"), nil
 	case isCapacityRevoked(pr):
 		if !workload.IsActive(wl) || workload.IsFinished(wl) {
-			return false
+			return false, nil
 		}
 		// We mark the admission check as rejected to trigger workload deactivation.
 		// This is needed to prevent replacement pods being stuck in the pending phase indefinitely
 		// as the nodes are already deleted by Cluster Autoscaler.
 		updated := updateCheckState(checkState, kueue.CheckStateRejected)
-		return updateCheckMessage(checkState, conditionMessage(pr, autoscaling.CapacityRevoked)) || updated
+		return updateCheckMessage(checkState, conditionMessage(pr, autoscaling.CapacityRevoked)) || updated, nil
 	case isBookingExpired(pr):
 		if workload.IsAdmitted(wl) {
-			return false
+			return false, nil
 		}
-		return c.retryOrReject(log, wl, checkState, prc, pr, autoscaling.BookingExpired, "Retrying after booking expired")
+		return c.retryOrReject(log, wl, checkState, prc, pr, autoscaling.BookingExpired, "Retrying after booking expired"), nil
 	case isProvisioned(pr):
 		if !updateCheckState(checkState, kueue.CheckStateReady) {
-			return false
+			return false, nil
+		}
+		psUpdates, err := c.podSetUpdates(ctx, wl, pr, prc)
+		if err != nil {
+			return false, err
 		}
 		// add the pod podSetUpdates
-		checkState.PodSetUpdates = podSetUpdates(log, wl, pr, prc)
+		checkState.PodSetUpdates = psUpdates
 		// propagate the message from the provisioning request status into the workload
 		// to change to the "successfully provisioned" message after provisioning
 		updateCheckMessage(checkState, conditionMessage(pr, autoscaling.Provisioned))
-		return true
+		return true, nil
 	case isAccepted(pr):
 		provisionedCond := apimeta.FindStatusCondition(pr.Status.Conditions, autoscaling.Provisioned)
 		if provisionedCond == nil {
-			return false
+			return false, nil
 		}
 		// propagate the ETA update from the provisioning request into the workload
 		updated := updateCheckMessage(checkState, provisionedCond.Message)
-		return updateCheckState(checkState, kueue.CheckStatePending) || updated
+		return updateCheckState(checkState, kueue.CheckStatePending) || updated, nil
 	default:
 		// Nothing to report until the autoscaler sets a condition, and whatever the
 		// previous state left behind, notably a handleError message, no longer holds.
 		updated := updateCheckMessage(checkState, "")
-		return updateCheckState(checkState, kueue.CheckStatePending) || updated
+		return updateCheckState(checkState, kueue.CheckStatePending) || updated, nil
 	}
 }
 
@@ -995,33 +949,106 @@ func conditionMessage(pr *autoscaling.ProvisioningRequest, condType string) stri
 	return ""
 }
 
-func podSetUpdates(log logr.Logger, wl *kueue.Workload, pr *autoscaling.ProvisioningRequest, prc *kueue.ProvisioningRequestConfig) []kueue.PodSetUpdate {
-	podSets := wl.Spec.PodSets
-	refMap := slices.ToMap(podSets, func(i int) (string, kueue.PodSetReference) {
-		return getProvisioningRequestPodTemplateName(pr.Name, podSets[i].Name), podSets[i].Name
-	})
-	return slices.Map(pr.Spec.PodSets, func(ps *autoscaling.PodSet) kueue.PodSetUpdate {
-		podSetUpdate := kueue.PodSetUpdate{
-			Name: refMap[ps.PodTemplateRef.Name],
-			Annotations: map[string]string{
-				autoscaling.ProvisioningRequestPodAnnotationKey: pr.Name,
-				autoscaling.ProvisioningClassPodAnnotationKey:   pr.Spec.ProvisioningClassName,
-			},
+// podSetUpdates returns an update for each PodSet that a PodTemplate of pr is
+// named after, and for the PodSets merged into it when merging them again gives
+// the count in pr and the PodTemplate pr was created with.
+func (c *Controller) podSetUpdates(ctx context.Context, wl *kueue.Workload, pr *autoscaling.ProvisioningRequest, prc *kueue.ProvisioningRequestConfig) ([]kueue.PodSetUpdate, error) {
+	log := ctrl.LoggerFrom(ctx)
+	var mergedPodSets []MergedPodSet
+	if prc.Spec.PodSetMergePolicy != nil {
+		previousCounts, sameBaseline, err := c.requestBaseline(ctx, wl)
+		if err != nil {
+			return nil, err
 		}
-		if psUpdate := prc.Spec.PodSetUpdates; psUpdate != nil {
-			podSetUpdate.NodeSelector = make(map[string]string, len(psUpdate.NodeSelector))
-			for _, nodeSelector := range psUpdate.NodeSelector {
-				value, ok := pr.Status.ProvisioningClassDetails[nodeSelector.ValueFromProvisioningClassDetail]
-				if !ok {
-					log.V(1).Info("Skipping node selector because its detail is missing from the ProvisioningClassDetails",
-						"provisioningRequest", klog.KObj(pr), "detail", nodeSelector.ValueFromProvisioningClassDetail)
-					continue
+		if sameBaseline {
+			// pr does not record which PodSets were merged into each PodTemplate, so merge the PodSets again.
+			if mergedPodSets, err = mergePodSets(ctx, c.client, wl, &prc.Spec, previousCounts); err != nil {
+				// Returning a permanent error, such as a flavor that now conflicts with a PodSet, would keep the check pending for good.
+				if !podset.IsPermanent(err) {
+					return nil, err
 				}
-				podSetUpdate.NodeSelector[nodeSelector.Key] = string(value)
+				log.Error(err, "Failed to merge PodSets again, updating only the PodSets the PodTemplates are named after",
+					"provisioningRequest", klog.KObj(pr))
 			}
 		}
-		return podSetUpdate
+	}
+	groups := utilslices.ToMap(mergedPodSets, func(i int) (kueue.PodSetReference, *MergedPodSet) {
+		return mergedPodSets[i].Name, &mergedPodSets[i]
 	})
+	podSets := wl.Spec.PodSets
+	refMap := utilslices.ToMap(podSets, func(i int) (string, kueue.PodSetReference) {
+		return getProvisioningRequestPodTemplateName(pr.Name, podSets[i].Name), podSets[i].Name
+	})
+	covered := sets.New[kueue.PodSetReference]()
+	for _, ps := range pr.Spec.PodSets {
+		name, ok := refMap[ps.PodTemplateRef.Name]
+		if !ok {
+			// The Workload's PodSets can change after pr is created, while no quota is reserved.
+			return nil, fmt.Errorf("%w: %q", errUnknownPodTemplate, ps.PodTemplateRef.Name)
+		}
+		covered.Insert(name)
+		// After podSetMergePolicy or a flavor changes, a group can hold PodSets that pr
+		// counted under another PodTemplate, which usually changes the count of the group.
+		group, found := groups[name]
+		if !found || len(group.Names) < 2 || group.Count != ps.Count {
+			continue
+		}
+		// A flavor can also change its node labels and keep the group and its count.
+		sameTemplate, err := c.podTemplateUnchanged(ctx, wl, ps.PodTemplateRef.Name, group)
+		if err != nil {
+			return nil, err
+		}
+		if sameTemplate {
+			covered.Insert(group.Names...)
+		}
+	}
+
+	podSetUpdate := kueue.PodSetUpdate{
+		Annotations: map[string]string{
+			autoscaling.ProvisioningRequestPodAnnotationKey: pr.Name,
+			autoscaling.ProvisioningClassPodAnnotationKey:   pr.Spec.ProvisioningClassName,
+		},
+	}
+	if psUpdate := prc.Spec.PodSetUpdates; psUpdate != nil {
+		podSetUpdate.NodeSelector = make(map[string]string, len(psUpdate.NodeSelector))
+		for _, nodeSelector := range psUpdate.NodeSelector {
+			value, ok := pr.Status.ProvisioningClassDetails[nodeSelector.ValueFromProvisioningClassDetail]
+			if !ok {
+				log.V(1).Info("Skipping node selector because its detail is missing from the ProvisioningClassDetails",
+					"provisioningRequest", klog.KObj(pr), "detail", nodeSelector.ValueFromProvisioningClassDetail)
+				continue
+			}
+			podSetUpdate.NodeSelector[nodeSelector.Key] = string(value)
+		}
+	}
+	var updates []kueue.PodSetUpdate
+	for i := range podSets {
+		if covered.Has(podSets[i].Name) {
+			update := *podSetUpdate.DeepCopy()
+			update.Name = podSets[i].Name
+			updates = append(updates, update)
+		}
+	}
+	return updates, nil
+}
+
+// podTemplateUnchanged reports whether the stored PodTemplate templateName is still
+// the one group gets, so the nodes provisioned for it suit every PodSet of group.
+func (c *Controller) podTemplateUnchanged(ctx context.Context, wl *kueue.Workload, templateName string, group *MergedPodSet) (bool, error) {
+	stored := &corev1.PodTemplate{}
+	if err := c.client.Get(ctx, types.NamespacedName{Namespace: wl.Namespace, Name: templateName}, stored); err != nil {
+		return false, client.IgnoreNotFound(err)
+	}
+	desired, err := c.buildPodTemplate(ctx, wl, templateName, group.PodSet, group.PodSetAssignment)
+	if err != nil {
+		return false, err
+	}
+	if !equalityutil.CompareProvisioningPodTemplates(stored, desired) {
+		ctrl.LoggerFrom(ctx).V(3).Info("PodTemplate changed since the request was created, updating only the PodSet it is named after",
+			"podTemplate", klog.KObj(stored))
+		return false, nil
+	}
+	return true, nil
 }
 
 type acHandler struct {
@@ -1121,7 +1148,7 @@ func (p *prcHandler) Update(ctx context.Context, event event.UpdateEvent, q work
 	}
 
 	if oldPRC.Spec.ProvisioningClassName != newPRC.Spec.ProvisioningClassName || !maps.Equal(oldPRC.Spec.Parameters, newPRC.Spec.Parameters) ||
-		!slices.CmpNoOrder(oldPRC.Spec.ManagedResources, newPRC.Spec.ManagedResources) {
+		!utilslices.CmpNoOrder(oldPRC.Spec.ManagedResources, newPRC.Spec.ManagedResources) {
 		err := p.reconcileWorkloadsUsing(ctx, oldPRC.Name, q)
 		if err != nil {
 			ctrl.LoggerFrom(ctx).Error(err, "Failed to queue Workloads for ProvisioningRequestConfig update event", "provisioningRequestConfig", klog.KObj(oldPRC))
@@ -1149,7 +1176,7 @@ func (p *prcHandler) reconcileWorkloadsUsing(ctx context.Context, config string,
 	if err := p.client.List(ctx, acs, client.MatchingFields{AdmissionCheckUsingConfigKey: config}); client.IgnoreNotFound(err) != nil {
 		return err
 	}
-	users := slices.Map(acs.Items, func(ac *kueue.AdmissionCheck) string { return ac.Name })
+	users := utilslices.Map(acs.Items, func(ac *kueue.AdmissionCheck) string { return ac.Name })
 	for _, user := range users {
 		if p.acHandlerOverride != nil {
 			if err := p.acHandlerOverride(ctx, user, q); err != nil {
@@ -1225,6 +1252,8 @@ type MergedPodSet struct {
 	PodSet           *kueue.PodSet
 	PodSetAssignment *kueue.PodSetAssignment
 	Count            int32
+	// Names are the Workload PodSets this MergedPodSet covers, Name first.
+	Names []kueue.PodSetReference
 }
 
 // previousSlicePodSetCounts returns the admitted baseline an elastic slice's
@@ -1235,6 +1264,26 @@ func (c *Controller) previousSlicePodSetCounts(ctx context.Context, wl *kueue.Wo
 		return nil, nil
 	}
 	return workloadslicing.PreviousAdmittedPodSetCounts(ctx, c.client, wl)
+}
+
+// requestBaseline returns the counts that wl's request was created against, read in
+// the same lookup that checks they come from the slice wl replaces. It returns false
+// when that slice is no longer the latest admitted one, such as after it is deleted,
+// since merging again could then add PodSets that the request does not cover.
+func (c *Controller) requestBaseline(ctx context.Context, wl *kueue.Workload) (workload.PodSetsCounts, bool, error) {
+	replaced := workloadslicing.ReplacementForKey(wl)
+	if replaced == nil || !workloadslicing.IsEnabledForProvisioningRequests(wl) {
+		counts, err := c.previousSlicePodSetCounts(ctx, wl)
+		if err != nil {
+			return nil, false, err
+		}
+		return counts, true, nil
+	}
+	baseline, err := workloadslicing.PreviousAdmittedSlice(ctx, c.client, wl)
+	if err != nil || baseline == nil || workload.Key(baseline) != *replaced {
+		return nil, false, err
+	}
+	return workload.ExtractGrantedPodSetCountsAfterReclaim(baseline), true, nil
 }
 
 func (c *Controller) mergePodSets(
@@ -1276,6 +1325,7 @@ func mergePodSets(
 
 		if i := findMergeTarget(effectiveTemplates, template, mergePolicy); i >= 0 {
 			mergedPodSets[i].Count += candidate.Count
+			mergedPodSets[i].Names = append(mergedPodSets[i].Names, candidate.Name)
 			continue
 		}
 		mergedPodSets = append(mergedPodSets, candidate)
@@ -1288,7 +1338,7 @@ func mergePodSets(
 // findMergeTarget returns the index of the first of templates that template can
 // merge with, or -1 if there is none.
 func findMergeTarget(templates []*corev1.PodTemplateSpec, template *corev1.PodTemplateSpec, mergePolicy *kueue.ProvisioningRequestConfigPodSetMergePolicy) int {
-	return arrayslices.IndexFunc(templates, func(other *corev1.PodTemplateSpec) bool {
+	return slices.IndexFunc(templates, func(other *corev1.PodTemplateSpec) bool {
 		return canMergePodSets(other, template, mergePolicy)
 	})
 }
@@ -1303,8 +1353,8 @@ func requestedPodSets(
 ) ([]MergedPodSet, error) {
 	log := ctrl.LoggerFrom(ctx)
 	expectedPodSets := requiredPodSets(wl.Spec.PodSets, prcSpec.ManagedResources)
-	psaMap := slices.ToRefMap(wl.Status.Admission.PodSetAssignments, func(p *kueue.PodSetAssignment) kueue.PodSetReference { return p.Name })
-	podSetMap := slices.ToRefMap(wl.Spec.PodSets, func(ps *kueue.PodSet) kueue.PodSetReference { return ps.Name })
+	psaMap := utilslices.ToRefMap(wl.Status.Admission.PodSetAssignments, func(p *kueue.PodSetAssignment) kueue.PodSetReference { return p.Name })
+	podSetMap := utilslices.ToRefMap(wl.Spec.PodSets, func(ps *kueue.PodSet) kueue.PodSetReference { return ps.Name })
 
 	requested := []MergedPodSet{}
 	for _, psName := range expectedPodSets {
@@ -1333,6 +1383,7 @@ func requestedPodSets(
 
 		requested = append(requested, MergedPodSet{
 			Name:             psName,
+			Names:            []kueue.PodSetReference{psName},
 			PodSet:           ps,
 			PodSetAssignment: psa,
 			Count:            count,
@@ -1361,7 +1412,7 @@ func effectivePodTemplate(ctx context.Context, cl client.Client, ps *kueue.PodSe
 	}
 	// The flavors of an assignment are kept in a map, so tolerations coming from
 	// several flavors have no stable order.
-	arrayslices.SortFunc(template.Spec.Tolerations, func(a, b corev1.Toleration) int {
+	slices.SortFunc(template.Spec.Tolerations, func(a, b corev1.Toleration) int {
 		return cmp.Or(
 			cmp.Compare(a.Key, b.Key),
 			cmp.Compare(a.Operator, b.Operator),
@@ -1387,10 +1438,20 @@ func arePodTemplatesSimilar(template1, template2 *corev1.PodTemplateSpec) bool {
 	return areContainersEqual(template1.Spec.Containers, template2.Spec.Containers) &&
 		areContainersEqual(template1.Spec.InitContainers, template2.Spec.InitContainers) &&
 		equality.Semantic.DeepEqual(template1.Spec.Resources, template2.Spec.Resources) &&
+		equality.Semantic.DeepEqual(template1.Spec.Overhead, template2.Spec.Overhead) &&
 		equality.Semantic.DeepEqual(template1.Spec.NodeSelector, template2.Spec.NodeSelector) &&
 		equality.Semantic.DeepEqual(template1.Spec.Tolerations, template2.Spec.Tolerations) &&
 		equality.Semantic.DeepEqual(template1.Spec.Affinity, template2.Spec.Affinity) &&
-		equality.Semantic.DeepEqual(template1.Spec.ResourceClaims, template2.Spec.ResourceClaims)
+		equality.Semantic.DeepEqual(template1.Spec.ResourceClaims, template2.Spec.ResourceClaims) &&
+		haveSidecarsAtSamePositions(template1.Spec.InitContainers, template2.Spec.InitContainers)
+}
+
+// haveSidecarsAtSamePositions is needed because a sidecar's requests add to those
+// of the init containers after it and of the app containers.
+func haveSidecarsAtSamePositions(initContainers1, initContainers2 []corev1.Container) bool {
+	return slices.EqualFunc(initContainers1, initContainers2, func(c1, c2 corev1.Container) bool {
+		return podutil.IsRestartableInitContainer(&c1) == podutil.IsRestartableInitContainer(&c2)
+	})
 }
 
 // areContainersEqual reports whether the containers at each position have the same requests,

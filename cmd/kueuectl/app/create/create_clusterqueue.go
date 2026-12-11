@@ -43,6 +43,7 @@ import (
 	"sigs.k8s.io/kueue/cmd/kueuectl/app/clientgetter"
 	"sigs.k8s.io/kueue/cmd/kueuectl/app/completion"
 	"sigs.k8s.io/kueue/cmd/kueuectl/app/dryrun"
+	"sigs.k8s.io/kueue/cmd/kueuectl/app/flags"
 )
 
 const (
@@ -161,7 +162,7 @@ func NewClusterQueueCmd(clientGetter clientgetter.ClientGetter, streams generici
 		},
 	}
 
-	o.PrintFlags.AddFlags(cmd)
+	flags.AddPrintFlags(cmd, o.PrintFlags)
 
 	cmd.Flags().StringVar(&o.Cohort, cohort, o.Cohort,
 		"The cohort that this ClusterQueue belongs to.")

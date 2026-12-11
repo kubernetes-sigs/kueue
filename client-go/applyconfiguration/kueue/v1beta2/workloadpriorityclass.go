@@ -34,7 +34,8 @@ type WorkloadPriorityClassApplyConfiguration struct {
 	*v1.ObjectMetaApplyConfiguration `json:"metadata,omitempty"`
 	// value represents the integer value of this workloadPriorityClass. This is the actual priority that workloads
 	// receive when jobs have the name of this class in their workloadPriorityClass label.
-	// Changing the value of workloadPriorityClass doesn't affect the priority of workloads that were already created.
+	// Changing the value also updates the priority of existing workloads that reference this workloadPriorityClass,
+	// except MultiKueue workloads on worker clusters, which get their priority from the manager cluster.
 	Value *int32 `json:"value,omitempty"`
 	// description is an arbitrary string that usually provides guidelines on
 	// when this workloadPriorityClass should be used.

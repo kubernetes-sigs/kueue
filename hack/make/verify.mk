@@ -154,10 +154,10 @@ verify-checks: \
 	verify-helm-verify \
 	verify-helm-unit-test \
 	verify-npm-depcheck \
+	verify-npm-lint \
 	verify-kustomize-build \
 	verify-rbac-role-coverage \
 	verify-kustomization-resources \
-	verify-rbac \
 	verify-skills-lint \
 	verify-ray-version
 
@@ -287,8 +287,13 @@ cd $(PROJECT_DIR)/test/helm && $(GO_CMD) test -count=1 ./...
 endef
 
 define _npm_depcheck_recipe
-$(PROJECT_DIR)/hack/testing/depcheck/verify.sh $(PROJECT_DIR)/cmd/kueueviz/frontend
-$(PROJECT_DIR)/hack/testing/depcheck/verify.sh $(PROJECT_DIR)/test/e2e/kueueviz
+$(PROJECT_DIR)/hack/testing/npm/verify.sh check-unused $(PROJECT_DIR)/cmd/kueueviz/frontend
+$(PROJECT_DIR)/hack/testing/npm/verify.sh check-unused $(PROJECT_DIR)/test/e2e/kueueviz
+endef
+
+define _npm_lint_recipe
+$(PROJECT_DIR)/hack/testing/npm/verify.sh lint $(PROJECT_DIR)/cmd/kueueviz/frontend
+$(PROJECT_DIR)/hack/testing/npm/verify.sh lint $(PROJECT_DIR)/test/e2e/kueueviz
 endef
 
 define _kustomize_build_verify_recipe
@@ -304,13 +309,10 @@ define _kustomization_resources_verify_recipe
 YQ=$(YQ) $(PROJECT_DIR)/hack/testing/kustomization/verify.sh
 endef
 
-define _rbac_verify_recipe
-$(PROJECT_DIR)/hack/testing/rbac/verify_manifests.sh
-endef
-
 # Validates skills against https://agentskills.io/specification
 define _skills_lint_recipe
 mkdir -p $(ARTIFACTS)
+$(CONTAINER_ENGINE) image inspect $(SKILLSAW_IMAGE) >/dev/null 2>&1 || $(NETWORK_RETRY) -- $(CONTAINER_ENGINE) pull $(SKILLSAW_IMAGE)
 $(CONTAINER_ENGINE) run --rm $(CONTAINER_USERNS_OPTS) --user "$(shell id -u):$(shell id -g)" $(CONTAINER_SECURITY_OPTS) -v $(PROJECT_DIR):/workspace$(VOLUME_FLAGS) -v $(ARTIFACTS):/out$(VOLUME_FLAGS) $(SKILLSAW_IMAGE) -q --config /workspace/cmd/experimental/skills/.skillsaw.yaml --output /out/skillsaw-summary.html
 endef
 
@@ -445,6 +447,10 @@ verify-helm-unit-test: verify-tree-prereqs helm yq helm-unittest-plugin ## Helm 
 verify-npm-depcheck: verify-tree-prereqs prepare-release-branch ## Depcheck after generation
 	$(_npm_depcheck_recipe)
 
+.PHONY: verify-npm-lint
+verify-npm-lint: verify-tree-prereqs prepare-release-branch ## ESLint checks after generation
+	$(_npm_lint_recipe)
+
 .PHONY: verify-kustomize-build
 verify-kustomize-build: verify-tree-prereqs kubectl ## Verify alpha-enabled manifests render after generation
 	$(_kustomize_build_verify_recipe)
@@ -456,10 +462,6 @@ verify-rbac-role-coverage: verify-tree-prereqs yq ## Verify every resource grant
 .PHONY: verify-kustomization-resources
 verify-kustomization-resources: verify-tree-prereqs yq ## Verify manifests shipped by the Helm chart are listed in kustomizations after generation
 	$(_kustomization_resources_verify_recipe)
-
-.PHONY: verify-rbac
-verify-rbac: verify-tree-prereqs ## Verify RBAC subject and roleRef relationships after generation
-	$(_rbac_verify_recipe)
 
 .PHONY: verify-skills-lint
 verify-skills-lint: ## Lint agent skills with skillsaw
@@ -536,6 +538,10 @@ helm-unit-test: helm yq helm-unittest-plugin ## Run Helm unit tests for the kueu
 npm-depcheck: ## Verify frontend and e2e npm dependencies.
 	$(_npm_depcheck_recipe)
 
+.PHONY: npm-lint
+npm-lint: ## Run ESLint checks for the KueueViz frontend and e2e tests.
+	$(_npm_lint_recipe)
+
 .PHONY: kustomize-build-verify
 kustomize-build-verify: kubectl ## Validate alpha-enabled manifests render.
 	$(_kustomize_build_verify_recipe)
@@ -547,10 +553,6 @@ rbac-role-coverage-verify: yq ## Validate every resource granted to the manager 
 .PHONY: kustomization-resources-verify
 kustomization-resources-verify: yq ## Validate manifests shipped by the Helm chart are listed in kustomizations.
 	$(_kustomization_resources_verify_recipe)
-
-.PHONY: rbac-verify
-rbac-verify: ## Verify RBAC subject and roleRef relationships (standalone).
-	$(_rbac_verify_recipe)
 
 .PHONY: verify-website-links
 verify-website-links: ## Check for broken internal links on the public website.

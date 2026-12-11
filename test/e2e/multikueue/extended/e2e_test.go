@@ -298,6 +298,14 @@ var _ = ginkgo.Describe("MultiKueue", func() {
 			}
 		})
 
+		registerSparkApplicationTests(func() sparkApplicationTestContext {
+			return sparkApplicationTestContext{
+				managerNs:    managerNs,
+				managerLq:    managerLq,
+				multiKueueAc: multiKueueAc,
+			}
+		})
+
 		registerKubeRayTests(func() kubeRayTestContext {
 			return kubeRayTestContext{
 				managerNs:         managerNs,

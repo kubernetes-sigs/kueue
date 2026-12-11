@@ -176,6 +176,23 @@ class WorkflowTest(unittest.TestCase):
                     can_mark_done = mark_done.lower() == "true" or (mark_done.startswith("${{") and mark_done.endswith("}}"))
                     self.assertEqual(can_mark_done, step["name"] == "Report Success")
 
+    def job_steps(self, job_name: str) -> dict[str, dict]:
+        job = yaml.safe_load(WORKFLOW_PATH.read_text())["jobs"][job_name]
+        return {step["name"]: step for step in job["steps"]}
+
+    def test_create_draft_release_step_ids(self) -> None:
+        steps = self.job_steps("create-draft-release")
+        self.assertEqual(steps["Generate OpenVEX"].get("id"), "openvex")
+        self.assertEqual(steps["Generate SBOM"].get("id"), "sbom")
+        self.assertEqual(steps["Report Success"].get("id"), "report-success")
+
+    def test_create_release_candidate_step_ids(self) -> None:
+        steps = self.job_steps("create-release-candidate")
+        self.assertEqual(steps["Create and Push Tag"].get("id"), "tag")
+        self.assertEqual(steps["Create Draft Release"].get("id"), "draft")
+        self.assertEqual(steps["Publish Release"].get("id"), "publish")
+        self.assertEqual(steps["Report Success"].get("id"), "report-success")
+
 
 class MainTest(unittest.TestCase):
     def run_main(self, env: dict[str,str], issue_body: str = TEMPLATE_PATH.read_text()) -> str:
@@ -216,6 +233,27 @@ class MainTest(unittest.TestCase):
         self.assertLess(body.index("### Publish release"), body.index("### History"))
         self.assertIn("<summary><b>Tag release history</b></summary>", body)
         self.assertEqual(body.count("### Tag release"), 1)
+
+    def test_history_keeps_only_the_latest_runs(self) -> None:
+        body = TEMPLATE_PATH.read_text()
+        for run_id in range(1, 7):
+            body = self.run_main({"INPUT_COMMAND": "sync-release-notes", "GITHUB_RUN_ID": str(run_id)}, body)
+        details, history = body.split("### History")
+        self.assertIn("/actions/runs/6\n", details)
+        self.assertEqual(3, history.count("Triggered by:"))
+        for run_id in (5, 4, 3):
+            self.assertIn(f"/actions/runs/{run_id}\n", history)
+        for run_id in (1, 2):
+            self.assertNotIn(f"/actions/runs/{run_id}\n", body)
+
+    def test_history_keeps_messages_with_horizontal_rules(self) -> None:
+        message = "before\n\n---\n\nafter"
+        body = self.run_main({"INPUT_COMMAND": "sync-release-notes", "INPUT_MESSAGE": message})
+        for _ in range(3):
+            body = self.run_main({"INPUT_COMMAND": "sync-release-notes"}, body)
+        history = body.split("### History")[1]
+        self.assertEqual(3, history.count("Triggered by:"))
+        self.assertIn(message, history)
 
 
 if __name__ == "__main__":

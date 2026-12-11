@@ -34,6 +34,16 @@ Run unit tests with a coverage report (printed to the terminal and written to
 make test-coverage
 ```
 
+Run ESLint (any warning fails the check, as in CI):
+```
+make lint
+```
+
+Fix the findings ESLint can fix automatically:
+```
+npm run lint:fix
+```
+
 ### Writing tests
 
 Component tests live next to the component, as `<Component>.test.jsx`, and use

@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 
-# Copyright 2026 The Kubernetes Authors.
+# Copyright 2025 The Kubernetes Authors.
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
 # you may not use this file except in compliance with the License.
@@ -18,9 +18,12 @@ set -o errexit
 set -o nounset
 set -o pipefail
 
-ROOT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")/../../.." && pwd)
-cd "${ROOT_DIR}"
+DOCKER="${DOCKER:-docker}"
+CURRENT_DIR=$(dirname "${BASH_SOURCE[0]}")
 
-echo "Verifying generated RBAC manifests..."
-go test -v ./test/util/behavioral -run TestRBACManifests
-echo "RBAC manifest verification passed."
+"${DOCKER}" build \
+  --output=type=cacheonly \
+  --progress=plain \
+  --build-arg "NPM_SCRIPT=$1" \
+  -f "${CURRENT_DIR}/Dockerfile" \
+  "$2"

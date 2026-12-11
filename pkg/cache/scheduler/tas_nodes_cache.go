@@ -18,7 +18,6 @@ package scheduler
 
 import (
 	"maps"
-	"slices"
 	"sync"
 
 	corev1 "k8s.io/api/core/v1"
@@ -29,6 +28,54 @@ import (
 	utiltas "sigs.k8s.io/kueue/pkg/util/tas"
 )
 
+// nodesSnapshot is a read-only snapshot of nodesCache, taken at one moment.
+// Later changes to nodesCache do not change the snapshot.
+type nodesSnapshot struct {
+	// generation is the generation of nodesCache when the snapshot was taken.
+	// TASFlavorCache compares it with the generation of its cached
+	// topologyTree to decide whether the tree can be reused.
+	generation int64
+
+	// nodes are all the nodes that nodesCache held when the snapshot was
+	// taken, in their stripped form (see copyAndStripNode). Do not modify the
+	// slice or the Nodes.
+	nodes []*corev1.Node
+
+	// unschedulableOrNotReadyNodes are the names of the nodes in nodes that
+	// were unschedulable or not Ready when the snapshot was taken. It is nil
+	// when all nodes in the snapshot were schedulable and Ready.
+	unschedulableOrNotReadyNodes sets.Set[string]
+}
+
+// isSchedulableAndReady reports whether a node in the snapshot was schedulable
+// and Ready when the snapshot was taken. Callers must pass names of nodes that
+// belong to this snapshot. It returns false if the snapshot is nil.
+func (s *nodesSnapshot) isSchedulableAndReady(nodeName string) bool {
+	return s != nil && !s.unschedulableOrNotReadyNodes.Has(nodeName)
+}
+
+// find returns the nodes of the snapshot that belong to a TAS flavor: the
+// nodes that have all the given nodeLabels with the same values, and a label
+// for every topology level. With SchedulerLibraryIntegration, nodes that are
+// unschedulable or not Ready are skipped, unless the lowest level is the
+// hostname.
+func (s *nodesSnapshot) find(nodeLabels map[string]string, levels []string) []*corev1.Node {
+	filteredNodes := make([]*corev1.Node, 0, len(s.nodes))
+	shouldExcludeUnschedulableAndNotReadyNodes :=
+		features.Enabled(features.SchedulerLibraryIntegration) &&
+			(len(levels) == 0 || !utiltas.IsLowestLevelHostname(levels))
+
+	for _, node := range s.nodes {
+		if shouldExcludeUnschedulableAndNotReadyNodes && s.unschedulableOrNotReadyNodes.Has(node.Name) {
+			continue
+		}
+		if utiltas.NodeMatchesFlavor(node.Labels, nodeLabels, levels) {
+			filteredNodes = append(filteredNodes, node)
+		}
+	}
+	return filteredNodes
+}
+
 type nodesCache struct {
 	lock sync.RWMutex
 
@@ -38,38 +85,40 @@ type nodesCache struct {
 	// after sync.
 	nodes map[string]*corev1.Node
 
-	// generation counts changes to scheduling-relevant node data. It increments
-	// when a node is added or removed, or when its labels, taints, or allocatable
-	// resources change - not on every Node update event.
+	// generation increments when a node is added or removed, when its labels,
+	// taints, allocatable resources, or unschedulable flag change, or when it
+	// turns Ready or not Ready - not on every Node update event.
 	generation int64
 
-	// schedulableAndReadyNodes tracks node names that are both schedulable and ready
-	schedulableAndReadyNodes sets.Set[string]
+	// unschedulableOrNotReadyNodes tracks names of cached nodes that are
+	// unschedulable or not Ready. It stays empty when
+	// SchedulerLibraryIntegration is disabled.
+	unschedulableOrNotReadyNodes sets.Set[string]
 }
 
 func newNodesCache() *nodesCache {
 	return &nodesCache{
-		nodes:                    make(map[string]*corev1.Node),
-		schedulableAndReadyNodes: sets.New[string](),
+		nodes:                        make(map[string]*corev1.Node),
+		unschedulableOrNotReadyNodes: sets.New[string](),
 	}
 }
 
 func (t *nodesCache) sync(node *corev1.Node) {
-	schedulableAndReady := !node.Spec.Unschedulable &&
-		utiltas.IsNodeStatusConditionTrue(node.Status.Conditions, corev1.NodeReady)
+	unschedulableOrNotReady := node.Spec.Unschedulable ||
+		!utiltas.IsNodeStatusConditionTrue(node.Status.Conditions, corev1.NodeReady)
 	t.lock.Lock()
 	defer t.lock.Unlock()
 
-	if !features.Enabled(features.SchedulerLibraryIntegration) && !schedulableAndReady {
+	if !features.Enabled(features.SchedulerLibraryIntegration) && unschedulableOrNotReady {
 		t.deleteWithoutLock(node.Name)
 		return
 	}
 
-	availabilityChanged := t.schedulableAndReadyNodes.Has(node.Name) != schedulableAndReady
-	if schedulableAndReady {
-		t.schedulableAndReadyNodes.Insert(node.Name)
+	availabilityChanged := t.unschedulableOrNotReadyNodes.Has(node.Name) != unschedulableOrNotReady
+	if unschedulableOrNotReady {
+		t.unschedulableOrNotReadyNodes.Insert(node.Name)
 	} else {
-		t.schedulableAndReadyNodes.Delete(node.Name)
+		t.unschedulableOrNotReadyNodes.Delete(node.Name)
 	}
 
 	stripped := copyAndStripNode(node)
@@ -95,37 +144,29 @@ func (t *nodesCache) delete(nodeName string) {
 func (t *nodesCache) deleteWithoutLock(nodeName string) {
 	if _, found := t.nodes[nodeName]; found {
 		delete(t.nodes, nodeName)
-		t.schedulableAndReadyNodes.Delete(nodeName)
+		t.unschedulableOrNotReadyNodes.Delete(nodeName)
 		t.generation++
 	}
 }
 
-// find returns the nodes matching the flavor along with the generation at
-// which they were read, so that structures derived from the result can later
-// be revalidated against currentGeneration.
-func (t *nodesCache) find(nodeLabels map[string]string, levels []string) ([]*corev1.Node, int64) {
+// snapshot returns a nodesSnapshot with the current content of the cache.
+func (t *nodesCache) snapshot() *nodesSnapshot {
 	t.lock.RLock()
 	defer t.lock.RUnlock()
-	filteredNodes := make([]*corev1.Node, 0, len(t.nodes))
-	shouldExcludeUnschedulableAndNotReadyNodes :=
-		features.Enabled(features.SchedulerLibraryIntegration) &&
-			(len(levels) == 0 || !utiltas.IsLowestLevelHostname(levels))
 
-	for _, node := range t.nodes {
-		if shouldExcludeUnschedulableAndNotReadyNodes && !t.schedulableAndReadyNodes.Has(node.Name) {
-			continue
-		}
-		if utiltas.NodeMatchesFlavor(node.Labels, nodeLabels, levels) {
-			filteredNodes = append(filteredNodes, node)
-		}
+	nodes := make([]*corev1.Node, 0, len(t.nodes))
+	for _, n := range t.nodes {
+		nodes = append(nodes, n)
 	}
-	return filteredNodes, t.generation
-}
-
-func (t *nodesCache) currentGeneration() int64 {
-	t.lock.RLock()
-	defer t.lock.RUnlock()
-	return t.generation
+	var unschedulableOrNotReadyNodes sets.Set[string]
+	if len(t.unschedulableOrNotReadyNodes) > 0 {
+		unschedulableOrNotReadyNodes = t.unschedulableOrNotReadyNodes.Clone()
+	}
+	return &nodesSnapshot{
+		generation:                   t.generation,
+		nodes:                        nodes,
+		unschedulableOrNotReadyNodes: unschedulableOrNotReadyNodes,
+	}
 }
 
 // copyAndStripNode creates a minimal copy of the Node object containing only the
@@ -145,12 +186,6 @@ func copyAndStripNode(node *corev1.Node) *corev1.Node {
 			Allocatable: node.Status.Allocatable,
 		},
 	}
-}
-
-func (t *nodesCache) getAllNodes() (all []*corev1.Node, ready sets.Set[string]) {
-	t.lock.RLock()
-	defer t.lock.RUnlock()
-	return slices.Collect(maps.Values(t.nodes)), t.schedulableAndReadyNodes.Clone()
 }
 
 // strippedNodesEqual reports whether two stripped nodes carry semantically

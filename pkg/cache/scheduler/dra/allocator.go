@@ -23,6 +23,7 @@ import (
 	"maps"
 	"slices"
 	"sync"
+	"time"
 
 	"github.com/go-logr/logr"
 	corev1 "k8s.io/api/core/v1"
@@ -30,6 +31,7 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
+	utilcache "k8s.io/apimachinery/pkg/util/cache"
 	"k8s.io/apimachinery/pkg/util/sets"
 	utilfeature "k8s.io/apiserver/pkg/util/feature"
 	dracel "k8s.io/dynamic-resource-allocation/cel"
@@ -47,6 +49,14 @@ import (
 	utilpodset "sigs.k8s.io/kueue/pkg/util/podset"
 	utiltas "sigs.k8s.io/kueue/pkg/util/tas"
 	"sigs.k8s.io/kueue/pkg/workload"
+)
+
+const (
+	// countCacheSize is the most Pod counts kept, for all nodes together.
+	countCacheSize = 100_000
+	// countCacheTTL is how long a count is read before the Pods are counted again, so it
+	// bounds how long a kept count can differ from a new one.
+	countCacheTTL = time.Minute
 )
 
 // CELCache holds the compiled device selectors, keyed by the expression, so one survives
@@ -68,6 +78,51 @@ func (c *CELCache) get() *dracel.Cache {
 		})
 	})
 	return c.value
+}
+
+// CountCache keeps how many Pods fit on each node, so a snapshot does not count again on
+// a node whose devices are as an earlier snapshot saw them. The zero value is ready to
+// use and safe to share.
+type CountCache struct {
+	once  sync.Once
+	value *utilcache.LRUExpireCache
+}
+
+func (c *CountCache) get() *utilcache.LRUExpireCache {
+	c.once.Do(func() {
+		c.value = utilcache.NewLRUExpireCache(countCacheSize)
+	})
+	return c.value
+}
+
+// countKey names a count: Pods with these claims, next to a leader with these, on a node,
+// for the devices the node can use and the ones that are taken.
+type countKey struct {
+	node, claims, leader                string
+	deviceFingerprint, takenFingerprint uint64
+}
+
+type countEntry struct {
+	fit int32
+	// exact is whether fit is all that fit, rather than the limit it stopped at.
+	exact bool
+}
+
+// lookup returns the count kept for key, if it answers a check for limit Pods.
+func (c *CountCache) lookup(key countKey, limit int32) (int32, bool) {
+	kept, found := c.get().Get(key)
+	if !found {
+		return 0, false
+	}
+	if e := kept.(countEntry); e.exact || e.fit >= limit {
+		return min(e.fit, limit), true
+	}
+	return 0, false
+}
+
+// store keeps fit as the count for key, from a check for limit Pods.
+func (c *CountCache) store(key countKey, fit, limit int32) {
+	c.get().Add(key, countEntry{fit: fit, exact: fit < limit}, countCacheTTL)
 }
 
 // snapshotDevices is the device side of one snapshot, which simulations change in place
@@ -105,46 +160,47 @@ type snapshotDevices struct {
 	// at once.
 	released map[*deviceHold]int
 
-	// pools are the pools whose devices each node can use, so a count on a node holds
-	// while their generations stay the same.
+	// pools are the pools whose devices each node can use.
 	pools *slicePools
-	// counts are the Pod counts computed in this snapshot, so Workloads with the same
-	// claims do not count them on every node again.
-	counts map[countKey]countEntry
+	// counts are how many Pods fit on each node, in this snapshot and in earlier ones, so
+	// Workloads with the same claims do not count them again on a node that is as it was.
+	counts *CountCache
 }
 
-// countKey names a count: Pods with these claims, next to a leader with these, on a node.
-type countKey struct {
-	node, claims, leader string
+// countKeyOf names the count of Pods with these claims, next to a leader with these, on
+// node as it is now.
+func (d *snapshotDevices) countKeyOf(node *corev1.Node, claims, leader string) countKey {
+	devices := d.pools.devicesOf(node)
+	return countKey{
+		node:              node.Name,
+		claims:            claims,
+		leader:            leader,
+		deviceFingerprint: devices.fingerprint,
+		takenFingerprint:  d.state.takenIn(devices.pools),
+	}
 }
 
-type countEntry struct {
-	generation uint64
-	fit        int32
-	// exact is whether fit is all that fit, rather than the limit it stopped at.
-	exact bool
-}
-
-// cachedCount returns count(limit) for key, computed once while the devices of the node's
-// pools stay the same. A check of the empty cluster gives devices back only for its
-// duration, so its counts are not kept.
+// cachedCount returns count(limit) for key, computed once while the node can use the same
+// devices and the same ones are taken. A check of the empty cluster gives devices back for
+// its duration, so it has counts of its own.
 func (d *snapshotDevices) cachedCount(key countKey, limit int32, emptyCluster bool, count func(limit int32) (int32, error)) (int32, error) {
 	// countPods tries one Pod even at a limit of zero, so a cached count must too.
 	limit = max(limit, 1)
-	if emptyCluster {
-		return count(limit)
+	if fit, found := d.counts.lookup(key, limit); found {
+		return fit, nil
 	}
-	if e, found := d.counts[key]; found && e.generation == d.pools.generation(d.state, key.node) && (e.exact || e.fit >= limit) {
-		return min(e.fit, limit), nil
+	endProbe := func() {}
+	if !emptyCluster {
+		// Counting gives back all it takes, so the generations it changes are put back. A
+		// check of the empty cluster is inside the probe that its caller opened.
+		endProbe = d.state.beginProbe()
 	}
-	// Counting gives back all it takes, so the generations it changes are put back.
-	endProbe := d.state.beginProbe()
 	fit, err := count(limit)
 	endProbe()
 	if err != nil {
 		return fit, err
 	}
-	d.counts[key] = countEntry{generation: d.pools.generation(d.state, key.node), fit: fit, exact: fit < limit}
+	d.counts.store(key, fit, limit)
 	return fit, nil
 }
 
@@ -224,7 +280,6 @@ func (c *Checker) buildDevices(ctx context.Context) (*snapshotDevices, error) {
 	if err != nil {
 		return nil, err
 	}
-	pools := newSlicePools(deviceSlices)
 	draFeatures := allocatorFeatures()
 	devices := &snapshotDevices{
 		log:             log.FromContext(ctx),
@@ -236,8 +291,7 @@ func (c *Checker) buildDevices(ctx context.Context) (*snapshotDevices, error) {
 		byPod:           make(map[types.UID][]*deviceHold),
 		consumers:       make(map[*deviceHold]int),
 		released:        make(map[*deviceHold]int),
-		counts:          make(map[countKey]countEntry),
-		pools:           pools,
+		counts:          c.counts,
 	}
 	claims, err := c.addAllocatedClaims(ctx, devices)
 	if err != nil {
@@ -248,8 +302,9 @@ func (c *Checker) buildDevices(ctx context.Context) (*snapshotDevices, error) {
 	if err != nil {
 		return nil, fmt.Errorf("listing DeviceClasses: %w", err)
 	}
+	devices.pools = newSlicePools(deviceSlices, classLister.all)
 
-	devices.allocators, err = newNodeAllocators(ctx, draFeatures, devices.state, classLister, deviceSlices, c.celCache.get(), pools)
+	devices.allocators, err = newNodeAllocators(ctx, draFeatures, devices.state, classLister, deviceSlices, c.celCache.get(), devices.pools)
 	if err != nil {
 		return nil, fmt.Errorf("creating DRA allocator: %w", err)
 	}

@@ -14,7 +14,7 @@ See the License for the specific language governing permissions and
 limitations under the License.
 */
 
-package behavioral
+package manifests
 
 import (
 	"bytes"
@@ -30,6 +30,8 @@ import (
 	rbacv1 "k8s.io/api/rbac/v1"
 	k8syaml "k8s.io/apimachinery/pkg/util/yaml"
 	"sigs.k8s.io/yaml"
+
+	utiltesting "sigs.k8s.io/kueue/pkg/util/testing"
 )
 
 // rbacResources holds parsed RBAC Kubernetes manifests.
@@ -86,7 +88,7 @@ func loadRBACResourcesFromKustomization(dir string) (*rbacResources, error) {
 		for {
 			var raw map[string]any
 			if err := decoder.Decode(&raw); err != nil {
-				if err == io.EOF {
+				if errors.Is(err, io.EOF) {
 					break
 				}
 				return nil, fmt.Errorf("decoding yaml doc in %s: %w", path, err)
@@ -230,7 +232,7 @@ func validateRBACRelationships(res *rbacResources, targetSAName, targetSANamespa
 func findRBACDir() (string, error) {
 	candidates := []string{
 		"config/components/rbac",
-		"../../../config/components/rbac",
+		"../../config/components/rbac",
 	}
 	for _, c := range candidates {
 		if fi, err := os.Stat(c); err == nil && fi.IsDir() {
@@ -242,209 +244,197 @@ func findRBACDir() (string, error) {
 
 // TestRBACManifests verifies the generated RBAC bindings against controller ServiceAccount and roles.
 func TestRBACManifests(t *testing.T) {
-	t.Run("VerifyGeneratedRBACManifests", func(t *testing.T) {
-		rbacDir, err := findRBACDir()
-		if err != nil {
-			t.Fatalf("Failed to locate RBAC directory: %v", err)
-		}
+	rbacDir, err := findRBACDir()
+	if err != nil {
+		t.Fatalf("Failed to locate RBAC directory: %v", err)
+	}
 
-		res, err := loadRBACResourcesFromKustomization(rbacDir)
-		if err != nil {
-			t.Fatalf("Failed to load RBAC resources from kustomization: %v", err)
-		}
+	res, err := loadRBACResourcesFromKustomization(rbacDir)
+	if err != nil {
+		t.Fatalf("Failed to load RBAC resources from kustomization: %v", err)
+	}
 
-		expectedRoleBindings := []string{
-			"system/leader-election-rolebinding",
-			"system/manager-clusterprofiles-rolebinding",
-			"system/manager-secrets-rolebinding",
+	expectedRoleBindings := []string{
+		"system/leader-election-rolebinding",
+		"system/manager-clusterprofiles-rolebinding",
+		"system/manager-secrets-rolebinding",
+	}
+	for _, name := range expectedRoleBindings {
+		if _, ok := res.roleBindings[name]; !ok {
+			t.Errorf("Expected RoleBinding %q not found in kustomization resources", name)
 		}
-		for _, name := range expectedRoleBindings {
-			if _, ok := res.roleBindings[name]; !ok {
-				t.Errorf("Expected RoleBinding %q not found in kustomization resources", name)
+	}
+
+	expectedClusterRoleBindings := []string{
+		"manager-rolebinding",
+		"metrics-auth-rolebinding",
+	}
+	for _, name := range expectedClusterRoleBindings {
+		if _, ok := res.clusterRoleBindings[name]; !ok {
+			t.Errorf("Expected ClusterRoleBinding %q not found in kustomization resources", name)
+		}
+	}
+
+	totalBindings := len(res.roleBindings) + len(res.clusterRoleBindings)
+	expectedCount := len(expectedRoleBindings) + len(expectedClusterRoleBindings)
+	if totalBindings != expectedCount {
+		t.Fatalf("Expected exactly %d bindings in %s, found %d (RoleBindings: %d, ClusterRoleBindings: %d)",
+			expectedCount, rbacDir, totalBindings, len(res.roleBindings), len(res.clusterRoleBindings))
+	}
+
+	expectedRoleRefs := map[string]rbacv1.RoleRef{
+		"system/leader-election-rolebinding": {
+			Kind: "Role",
+			Name: "leader-election-role",
+		},
+		"system/manager-clusterprofiles-rolebinding": {
+			Kind: "Role",
+			Name: "manager-clusterprofiles-role",
+		},
+		"system/manager-secrets-rolebinding": {
+			Kind: "Role",
+			Name: "manager-secrets-role",
+		},
+		"manager-rolebinding": {
+			Kind: "ClusterRole",
+			Name: "manager-role",
+		},
+		"metrics-auth-rolebinding": {
+			Kind: "ClusterRole",
+			Name: "metrics-auth-role",
+		},
+	}
+	for name, expected := range expectedRoleRefs {
+		var actual rbacv1.RoleRef
+		if rb, ok := res.roleBindings[name]; ok {
+			actual = rb.RoleRef
+		} else if crb, ok := res.clusterRoleBindings[name]; ok {
+			actual = crb.RoleRef
+		} else {
+			continue
+		}
+		if actual.Kind != expected.Kind || actual.Name != expected.Name {
+			t.Errorf(
+				"Binding %q must reference %s %q, got %s %q",
+				name, expected.Kind, expected.Name, actual.Kind, actual.Name,
+			)
+		}
+	}
+
+	errs := validateRBACRelationships(res, "controller-manager", "system")
+	if len(errs) > 0 {
+		for _, err := range errs {
+			t.Errorf("RBAC verification error: %v", err)
+		}
+	}
+}
+
+// TestValidateRBACRelationships verifies that validateRBACRelationships rejects invalid RBAC configurations.
+func TestValidateRBACRelationships(t *testing.T) {
+	testCases := map[string]struct {
+		mutate  func(*rbacResources)
+		wantErr string
+	}{
+		"MissingServiceAccount": {
+			mutate: func(res *rbacResources) {
+				delete(res.serviceAccounts, "system/controller-manager")
+			},
+			wantErr: `ServiceAccount "system/controller-manager" not found`,
+		},
+		"MissingReferencedRole": {
+			mutate: func(res *rbacResources) {
+				delete(res.roles, "system/test-role")
+			},
+			wantErr: `references non-existent Role`,
+		},
+		"MissingReferencedClusterRole": {
+			mutate: func(res *rbacResources) {
+				delete(res.clusterRoles, "test-cluster-role")
+			},
+			wantErr: `references non-existent ClusterRole`,
+		},
+		"InvalidScopeForClusterRoleBinding": {
+			mutate: func(res *rbacResources) {
+				res.clusterRoleBindings["test-crb"].RoleRef.Kind = "Role"
+			},
+			wantErr: `roleRef kind must be ClusterRole`,
+		},
+		"UnexpectedSubjectServiceAccount": {
+			mutate: func(res *rbacResources) {
+				res.roleBindings["system/test-rb"].Subjects[0].Name = "wrong-sa"
+			},
+			wantErr: `unexpected subject`,
+		},
+		"AdditionalUnauthorizedSubject": {
+			mutate: func(res *rbacResources) {
+				res.clusterRoleBindings["test-crb"].Subjects = append(res.clusterRoleBindings["test-crb"].Subjects, rbacv1.Subject{
+					Kind:      "ServiceAccount",
+					Name:      "extra-sa",
+					Namespace: "system",
+				})
+			},
+			wantErr: `unexpected subject`,
+		},
+		"NonEmptyAPIGroupForServiceAccountSubject": {
+			mutate: func(res *rbacResources) {
+				res.roleBindings["system/test-rb"].Subjects[0].APIGroup = "rbac.authorization.k8s.io"
+			},
+			wantErr: `unexpected subject`,
+		},
+		"EmptySubjects": {
+			mutate: func(res *rbacResources) {
+				res.roleBindings["system/test-rb"].Subjects = nil
+			},
+			wantErr: `has no subjects`,
+		},
+		"InvalidRoleRefAPIGroup": {
+			mutate: func(res *rbacResources) {
+				res.roleBindings["system/test-rb"].RoleRef.APIGroup = "invalid.group"
+			},
+			wantErr: `roleRef apiGroup must be`,
+		},
+	}
+
+	for name, tc := range testCases {
+		t.Run(name, func(t *testing.T) {
+			res := &rbacResources{
+				serviceAccounts: map[string]*corev1.ServiceAccount{
+					"system/controller-manager": utiltesting.MakeServiceAccount("controller-manager", "system").Obj(),
+				},
+				roles: map[string]*rbacv1.Role{
+					"system/test-role": utiltesting.MakeRole("test-role", "system").Obj(),
+				},
+				clusterRoles: map[string]*rbacv1.ClusterRole{
+					"test-cluster-role": utiltesting.MakeClusterRole("test-cluster-role").Obj(),
+				},
+				roleBindings: map[string]*rbacv1.RoleBinding{
+					"system/test-rb": utiltesting.MakeRoleBinding("test-rb", "system").
+						RoleRef(rbacv1.GroupName, "Role", "test-role").
+						Subject("ServiceAccount", "controller-manager", "system").
+						Obj(),
+				},
+				clusterRoleBindings: map[string]*rbacv1.ClusterRoleBinding{
+					"test-crb": utiltesting.MakeClusterRoleBinding("test-crb").
+						RoleRef(rbacv1.GroupName, "ClusterRole", "test-cluster-role").
+						Subject("ServiceAccount", "controller-manager", "system").
+						Obj(),
+				},
 			}
-		}
-
-		expectedClusterRoleBindings := []string{
-			"manager-rolebinding",
-			"metrics-auth-rolebinding",
-		}
-		for _, name := range expectedClusterRoleBindings {
-			if _, ok := res.clusterRoleBindings[name]; !ok {
-				t.Errorf("Expected ClusterRoleBinding %q not found in kustomization resources", name)
+			tc.mutate(res)
+			errs := validateRBACRelationships(res, "controller-manager", "system")
+			if len(errs) == 0 {
+				t.Fatalf("Expected error containing %q, got no error", tc.wantErr)
 			}
-		}
-
-		totalBindings := len(res.roleBindings) + len(res.clusterRoleBindings)
-		expectedCount := len(expectedRoleBindings) + len(expectedClusterRoleBindings)
-		if totalBindings != expectedCount {
-			t.Fatalf("Expected exactly %d bindings in %s, found %d (RoleBindings: %d, ClusterRoleBindings: %d)",
-				expectedCount, rbacDir, totalBindings, len(res.roleBindings), len(res.clusterRoleBindings))
-		}
-
-		expectedRoleRefs := map[string]rbacv1.RoleRef{
-			"system/leader-election-rolebinding": {
-				Kind: "Role",
-				Name: "leader-election-role",
-			},
-			"system/manager-clusterprofiles-rolebinding": {
-				Kind: "Role",
-				Name: "manager-clusterprofiles-role",
-			},
-			"system/manager-secrets-rolebinding": {
-				Kind: "Role",
-				Name: "manager-secrets-role",
-			},
-			"manager-rolebinding": {
-				Kind: "ClusterRole",
-				Name: "manager-role",
-			},
-			"metrics-auth-rolebinding": {
-				Kind: "ClusterRole",
-				Name: "metrics-auth-role",
-			},
-		}
-		for name, expected := range expectedRoleRefs {
-			var actual rbacv1.RoleRef
-			if rb, ok := res.roleBindings[name]; ok {
-				actual = rb.RoleRef
-			} else if crb, ok := res.clusterRoleBindings[name]; ok {
-				actual = crb.RoleRef
-			} else {
-				continue
-			}
-			if actual.Kind != expected.Kind || actual.Name != expected.Name {
-				t.Errorf(
-					"Binding %q must reference %s %q, got %s %q",
-					name, expected.Kind, expected.Name, actual.Kind, actual.Name,
-				)
-			}
-		}
-
-		errs := validateRBACRelationships(res, "controller-manager", "system")
-		if len(errs) > 0 {
+			matched := false
 			for _, err := range errs {
-				t.Errorf("RBAC verification error: %v", err)
+				if strings.Contains(err.Error(), tc.wantErr) {
+					matched = true
+					break
+				}
 			}
-		}
-	})
-
-	t.Run("ValidationRejections", func(t *testing.T) {
-		makeBaseResources := func() *rbacResources {
-			res := newRBACResources()
-
-			sa := &corev1.ServiceAccount{}
-			sa.Name = "controller-manager"
-			sa.Namespace = "system"
-			res.serviceAccounts["system/controller-manager"] = sa
-
-			role := &rbacv1.Role{}
-			role.Name = "test-role"
-			role.Namespace = "system"
-			res.roles["system/test-role"] = role
-
-			clusterRole := &rbacv1.ClusterRole{}
-			clusterRole.Name = "test-cluster-role"
-			res.clusterRoles["test-cluster-role"] = clusterRole
-
-			rb := &rbacv1.RoleBinding{}
-			rb.Name = "test-rb"
-			rb.Namespace = "system"
-			rb.RoleRef = rbacv1.RoleRef{APIGroup: rbacv1.GroupName, Kind: "Role", Name: "test-role"}
-			rb.Subjects = []rbacv1.Subject{{Kind: "ServiceAccount", Name: "controller-manager", Namespace: "system"}}
-			res.roleBindings["system/test-rb"] = rb
-
-			crb := &rbacv1.ClusterRoleBinding{}
-			crb.Name = "test-crb"
-			crb.RoleRef = rbacv1.RoleRef{APIGroup: rbacv1.GroupName, Kind: "ClusterRole", Name: "test-cluster-role"}
-			crb.Subjects = []rbacv1.Subject{{Kind: "ServiceAccount", Name: "controller-manager", Namespace: "system"}}
-			res.clusterRoleBindings["test-crb"] = crb
-
-			return res
-		}
-
-		testCases := map[string]struct {
-			mutate  func(*rbacResources)
-			wantErr string
-		}{
-			"MissingServiceAccount": {
-				mutate: func(res *rbacResources) {
-					delete(res.serviceAccounts, "system/controller-manager")
-				},
-				wantErr: `ServiceAccount "system/controller-manager" not found`,
-			},
-			"MissingReferencedRole": {
-				mutate: func(res *rbacResources) {
-					delete(res.roles, "system/test-role")
-				},
-				wantErr: `references non-existent Role`,
-			},
-			"MissingReferencedClusterRole": {
-				mutate: func(res *rbacResources) {
-					delete(res.clusterRoles, "test-cluster-role")
-				},
-				wantErr: `references non-existent ClusterRole`,
-			},
-			"InvalidScopeForClusterRoleBinding": {
-				mutate: func(res *rbacResources) {
-					res.clusterRoleBindings["test-crb"].RoleRef.Kind = "Role"
-				},
-				wantErr: `roleRef kind must be ClusterRole`,
-			},
-			"UnexpectedSubjectServiceAccount": {
-				mutate: func(res *rbacResources) {
-					res.roleBindings["system/test-rb"].Subjects[0].Name = "wrong-sa"
-				},
-				wantErr: `unexpected subject`,
-			},
-			"AdditionalUnauthorizedSubject": {
-				mutate: func(res *rbacResources) {
-					res.clusterRoleBindings["test-crb"].Subjects = append(res.clusterRoleBindings["test-crb"].Subjects, rbacv1.Subject{
-						Kind:      "ServiceAccount",
-						Name:      "extra-sa",
-						Namespace: "system",
-					})
-				},
-				wantErr: `unexpected subject`,
-			},
-			"NonEmptyAPIGroupForServiceAccountSubject": {
-				mutate: func(res *rbacResources) {
-					res.roleBindings["system/test-rb"].Subjects[0].APIGroup = "rbac.authorization.k8s.io"
-				},
-				wantErr: `unexpected subject`,
-			},
-			"EmptySubjects": {
-				mutate: func(res *rbacResources) {
-					res.roleBindings["system/test-rb"].Subjects = nil
-				},
-				wantErr: `has no subjects`,
-			},
-			"InvalidRoleRefAPIGroup": {
-				mutate: func(res *rbacResources) {
-					res.roleBindings["system/test-rb"].RoleRef.APIGroup = "invalid.group"
-				},
-				wantErr: `roleRef apiGroup must be`,
-			},
-		}
-
-		for name, tc := range testCases {
-			t.Run(name, func(t *testing.T) {
-				res := makeBaseResources()
-				tc.mutate(res)
-				errs := validateRBACRelationships(res, "controller-manager", "system")
-				if len(errs) == 0 {
-					t.Fatalf("Expected error containing %q, got no error", tc.wantErr)
-				}
-				matched := false
-				for _, err := range errs {
-					if strings.Contains(err.Error(), tc.wantErr) {
-						matched = true
-						break
-					}
-				}
-				if !matched {
-					t.Errorf("Expected error containing %q, got: %v", tc.wantErr, errs)
-				}
-			})
-		}
-	})
+			if !matched {
+				t.Errorf("Expected error containing %q, got: %v", tc.wantErr, errs)
+			}
+		})
+	}
 }

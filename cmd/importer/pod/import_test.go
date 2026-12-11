@@ -177,7 +177,6 @@ func TestImportNamespace(t *testing.T) {
 		wantPods      []corev1.Pod
 		wantWorkloads []kueue.Workload
 		wantError     error
-		wantConflict  bool
 	}{
 		"returns an error when listing pods fails": {
 			pods: []corev1.Pod{
@@ -343,7 +342,7 @@ func TestImportNamespace(t *testing.T) {
 			podAtFirstUpdate: basePodWrapper.Clone().UID("replacement").Obj(),
 			wantPods:         []corev1.Pod{*basePodWrapper.Clone().UID("replacement").Obj()},
 			wantWorkloads:    []kueue.Workload{},
-			wantConflict:     true,
+			wantError:        errPodReplaced,
 		},
 		"missing cluster queue": {
 			pods: []corev1.Pod{
@@ -667,11 +666,7 @@ func TestImportNamespace(t *testing.T) {
 			}
 
 			gotErr := Import(ctx, client, mpc, 8)
-			if tc.wantConflict {
-				if !apierrors.IsConflict(gotErr) {
-					t.Errorf("Import returned error %v, want a Pod update conflict", gotErr)
-				}
-			} else if diff := cmp.Diff(tc.wantError, gotErr, cmpopts.EquateErrors()); diff != "" {
+			if diff := cmp.Diff(tc.wantError, gotErr, cmpopts.EquateErrors()); diff != "" {
 				t.Errorf("Unexpected error (-want/+got)\n%s", diff)
 			}
 

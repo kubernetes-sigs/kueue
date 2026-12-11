@@ -23,7 +23,6 @@ import (
 	"github.com/onsi/ginkgo/v2"
 	"github.com/onsi/gomega"
 	corev1 "k8s.io/api/core/v1"
-	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/intstr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -277,7 +276,7 @@ var _ = ginkgo.Describe("DisaggregatedSet integration", ginkgo.Label("area:singl
 		ginkgo.By("scaling back to one slice, which releases the quota of the removed slice", func() {
 			update(ds, func(ds *disaggregatedsetv1.DisaggregatedSet) { ds.Spec.Slices = new(int32(1)) })
 			gomega.Eventually(func(g gomega.Gomega) {
-				g.Expect(apierrors.IsNotFound(k8sClient.Get(ctx, sliceKey(ds, 1), &kueue.Workload{}))).To(gomega.BeTrue())
+				g.Expect(k8sClient.Get(ctx, sliceKey(ds, 1), &kueue.Workload{})).To(utiltesting.BeNotFoundError())
 			}, behavioral.LongTimeout, behavioral.Interval).Should(gomega.Succeed())
 			expectPodsRunning(ds, 0, client.MatchingLabels{disaggregatedsetv1.SliceLabelKey: "1"})
 			expectPodsRunning(ds, 1, client.MatchingLabels{disaggregatedsetv1.SliceLabelKey: "0"})
@@ -300,7 +299,7 @@ var _ = ginkgo.Describe("DisaggregatedSet integration", ginkgo.Label("area:singl
 				}
 			})
 			gomega.Eventually(func(g gomega.Gomega) {
-				g.Expect(apierrors.IsNotFound(k8sClient.Get(ctx, sliceKey(ds, 0), &kueue.Workload{}))).To(gomega.BeTrue())
+				g.Expect(k8sClient.Get(ctx, sliceKey(ds, 0), &kueue.Workload{})).To(utiltesting.BeNotFoundError())
 			}, behavioral.LongTimeout, behavioral.Interval).Should(gomega.Succeed())
 			expectPodsRunning(ds, 0, nil)
 		})

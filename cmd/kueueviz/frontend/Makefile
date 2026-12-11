@@ -34,6 +34,11 @@ test:
 test-coverage:
 	npm run test:coverage
 
+# Lint target: runs linter
+.PHONY: lint
+lint:
+	npm run lint
+
 # Clean target: cleans the build directory
 .PHONY: clean
 clean:

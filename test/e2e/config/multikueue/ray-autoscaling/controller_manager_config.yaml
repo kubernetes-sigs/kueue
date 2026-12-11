@@ -12,5 +12,4 @@ integrations:
   - "ray.io/rayjob"
   - "ray.io/rayservice"
 featureGates:
-  ElasticJobsViaWorkloadSlices: true
   MultiKueueRayInTreeAutoscaling: true

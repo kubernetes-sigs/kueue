@@ -265,9 +265,41 @@ func (ss *StatefulSetWrapper) Limit(r corev1.ResourceName, v string) *StatefulSe
 	return ss
 }
 
+// PodLevelRequest adds a pod-level resource request to the pod template spec.
+func (ss *StatefulSetWrapper) PodLevelRequest(r corev1.ResourceName, v string) *StatefulSetWrapper {
+	podSpec := &ss.Spec.Template.Spec
+	if podSpec.Resources == nil {
+		podSpec.Resources = &corev1.ResourceRequirements{}
+	}
+	if podSpec.Resources.Requests == nil {
+		podSpec.Resources.Requests = corev1.ResourceList{}
+	}
+	podSpec.Resources.Requests[r] = resource.MustParse(v)
+	return ss
+}
+
+// PodLevelLimit adds a pod-level resource limit to the pod template spec.
+func (ss *StatefulSetWrapper) PodLevelLimit(r corev1.ResourceName, v string) *StatefulSetWrapper {
+	podSpec := &ss.Spec.Template.Spec
+	if podSpec.Resources == nil {
+		podSpec.Resources = &corev1.ResourceRequirements{}
+	}
+	if podSpec.Resources.Limits == nil {
+		podSpec.Resources.Limits = corev1.ResourceList{}
+	}
+	podSpec.Resources.Limits[r] = resource.MustParse(v)
+	return ss
+}
+
 // RequestAndLimit adds a resource request and limit to the default container.
 func (ss *StatefulSetWrapper) RequestAndLimit(r corev1.ResourceName, v string) *StatefulSetWrapper {
 	return ss.Request(r, v).Limit(r, v)
+}
+
+// Volume adds a volume to the pod template.
+func (ss *StatefulSetWrapper) Volume(v corev1.Volume) *StatefulSetWrapper {
+	ss.Spec.Template.Spec.Volumes = append(ss.Spec.Template.Spec.Volumes, v)
+	return ss
 }
 
 // VolumeMount adds a volume mount to the default container.
@@ -276,9 +308,21 @@ func (ss *StatefulSetWrapper) VolumeMount(m corev1.VolumeMount) *StatefulSetWrap
 	return ss
 }
 
+// VolumeDevice adds a volume device to the default container.
+func (ss *StatefulSetWrapper) VolumeDevice(d corev1.VolumeDevice) *StatefulSetWrapper {
+	ss.Spec.Template.Spec.Containers[0].VolumeDevices = append(ss.Spec.Template.Spec.Containers[0].VolumeDevices, d)
+	return ss
+}
+
 // VolumeClaimTemplate adds a volume claim template.
 func (ss *StatefulSetWrapper) VolumeClaimTemplate(pvc corev1.PersistentVolumeClaim) *StatefulSetWrapper {
 	ss.Spec.VolumeClaimTemplates = append(ss.Spec.VolumeClaimTemplates, pvc)
+	return ss
+}
+
+// InitContainer adds an init container to the pod template spec.
+func (ss *StatefulSetWrapper) InitContainer(c corev1.Container) *StatefulSetWrapper {
+	ss.Spec.Template.Spec.InitContainers = append(ss.Spec.Template.Spec.InitContainers, *c.DeepCopy())
 	return ss
 }
 
