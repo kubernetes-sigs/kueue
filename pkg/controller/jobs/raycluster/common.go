@@ -407,14 +407,46 @@ func RestorePodSetsInfo(ctx context.Context, rayClusterSpec *rayv1.RayClusterSpe
 		return false
 	}
 
+	hasNames := true
+	infoByName := make(map[kueue.PodSetReference]podset.PodSetInfo, len(podSetsInfo))
+	for _, info := range podSetsInfo {
+		if info.Name == "" {
+			hasNames = false
+			break
+		}
+		infoByName[info.Name] = info
+	}
+
+	if !hasNames {
+		headPod := &rayClusterSpec.HeadGroupSpec.Template
+		changed := podset.RestorePodSpec(&headPod.ObjectMeta, &headPod.Spec, podSetsInfo[0])
+		for index := range rayClusterSpec.WorkerGroupSpecs {
+			workerPod := &rayClusterSpec.WorkerGroupSpecs[index].Template
+			changed = podset.RestorePodSpec(&workerPod.ObjectMeta, &workerPod.Spec, podSetsInfo[index+1]) || changed
+		}
+		return changed
+	}
+
+	log := ctrl.LoggerFrom(ctx)
+	changed := false
+
 	// head
-	headPod := &rayClusterSpec.HeadGroupSpec.Template
-	changed := podset.RestorePodSpec(&headPod.ObjectMeta, &headPod.Spec, podSetsInfo[0])
+	if headInfo, ok := infoByName[headGroupPodSetName]; ok {
+		headPod := &rayClusterSpec.HeadGroupSpec.Template
+		changed = podset.RestorePodSpec(&headPod.ObjectMeta, &headPod.Spec, headInfo)
+	} else {
+		log.V(1).Info("Skipping head pod set info restore because no matching PodSetInfo was found", "podSetName", headGroupPodSetName)
+	}
 
 	// workers
 	for index := range rayClusterSpec.WorkerGroupSpecs {
+		groupName := kueue.NewPodSetReference(rayClusterSpec.WorkerGroupSpecs[index].GroupName)
+		info, ok := infoByName[groupName]
+		if !ok {
+			log.V(1).Info("Skipping worker pod set info restore because no matching PodSetInfo was found", "podSetName", groupName)
+			continue
+		}
 		workerPod := &rayClusterSpec.WorkerGroupSpecs[index].Template
-		info := podSetsInfo[index+1]
 		changed = podset.RestorePodSpec(&workerPod.ObjectMeta, &workerPod.Spec, info) || changed
 	}
 
