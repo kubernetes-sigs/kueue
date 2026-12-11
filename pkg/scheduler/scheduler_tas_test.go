@@ -6664,12 +6664,13 @@ func (sfo *simulatorFactoryOverride) NewSimulator(_ context.Context, _ []*corev1
 
 // tasScheduleTestConfig carries the per-suite fixtures shared by the TAS preemption
 // and cohort scheduling run procedure.
-// recordingSimulatorFactory records which Workloads the scheduler asked the simulator to
-// preempt, and delegates everything else to the real one so feasibility is not a
+// recordingSimulatorFactory records which Workloads the scheduler asked the simulators to
+// preempt, and delegates everything else to the real ones so feasibility is not a
 // stand-in.
 type recordingSimulatorFactory struct {
 	simulatorFactory simulator.Factory
-	recorder         recordingSchedulerSimulator
+	failPreempt      bool
+	recorders        []*recordingSchedulerSimulator
 }
 
 func (s *recordingSimulatorFactory) NewSimulator(ctx context.Context, nodes []*corev1.Node, pods *podtracker.Tracker, options ...simulator.Option) (simulator.SchedulerSimulator, error) {
@@ -6677,9 +6678,34 @@ func (s *recordingSimulatorFactory) NewSimulator(ctx context.Context, nodes []*c
 	if err != nil {
 		return nil, err
 	}
-	s.recorder.SchedulerSimulator = schedulerSimulator
-	s.recorder.releasedNow = sets.New[workload.Reference]()
-	return &s.recorder, nil
+	recorder := &recordingSchedulerSimulator{
+		SchedulerSimulator: schedulerSimulator,
+		failPreempt:        s.failPreempt,
+		releasedNow:        sets.New[workload.Reference](),
+	}
+	s.recorders = append(s.recorders, recorder)
+	return recorder, nil
+}
+
+// asked returns the Workloads which the scheduler tried to release from any simulator.
+func (s *recordingSimulatorFactory) asked() []workload.Reference {
+	var asked []workload.Reference
+	for _, r := range s.recorders {
+		asked = append(asked, r.asked...)
+	}
+	return asked
+}
+
+// releasedTogether returns the most Workloads released out of one simulator at once,
+// at the time when feasibility was computed.
+func (s *recordingSimulatorFactory) releasedTogether() sets.Set[workload.Reference] {
+	var together sets.Set[workload.Reference]
+	for _, r := range s.recorders {
+		if r.releasedTogether.Len() > together.Len() {
+			together = r.releasedTogether
+		}
+	}
+	return together
 }
 
 type recordingSchedulerSimulator struct {
@@ -6861,8 +6887,7 @@ func runTASScheduleTestCases(t *testing.T, cfg tasScheduleTestConfig, cases map[
 								simulatorOverride: tc.simulatorOverride(),
 							}
 						}
-						recordingFactory = &recordingSimulatorFactory{simulatorFactory: simulatorFactory}
-						recordingFactory.recorder.failPreempt = tc.failSimulatorPreemption
+						recordingFactory = &recordingSimulatorFactory{simulatorFactory: simulatorFactory, failPreempt: tc.failSimulatorPreemption}
 						cacheOptions = append(cacheOptions, schdcache.WithSimulatorFactory(recordingFactory))
 					}
 					if tc.enableFairSharing {
@@ -7005,15 +7030,17 @@ func runTASScheduleTestCases(t *testing.T, cfg tasScheduleTestConfig, cases map[
 					qDumpInadmissible := qManager.DumpInadmissible()
 					if recordingFactory != nil {
 						sortRefs := cmpopts.SortSlices(func(a, b workload.Reference) bool { return a < b })
-						gotPreemptions := recordingFactory.recorder.asked
+						gotPreemptions := recordingFactory.asked()
 						if diff := cmp.Diff(tc.wantSimulatorPreemptions, gotPreemptions, cmpopts.EquateEmpty(), sortRefs); diff != "" {
 							t.Errorf("unexpected preemptions reported to the simulator (-want/+got):\n%s", diff)
 						}
-						if got, want := recordingFactory.recorder.reverted, recordingFactory.recorder.released; got != want {
-							t.Errorf("simulator preemptions reverted = %d, want %d: the simulated cluster must be restored", got, want)
+						for i, r := range recordingFactory.recorders {
+							if r.reverted != r.released {
+								t.Errorf("simulator %d: preemptions reverted = %d, want %d: the simulated cluster must be restored", i, r.reverted, r.released)
+							}
 						}
 						if tc.wantSimulatorReleasedTogether != nil {
-							gotTogether := sets.List(recordingFactory.recorder.releasedTogether)
+							gotTogether := sets.List(recordingFactory.releasedTogether())
 							if diff := cmp.Diff(tc.wantSimulatorReleasedTogether, gotTogether, cmpopts.EquateEmpty()); diff != "" {
 								t.Errorf("unexpected Workloads released from the simulator at once while feasibility was computed (-want/+got):\n%s", diff)
 							}

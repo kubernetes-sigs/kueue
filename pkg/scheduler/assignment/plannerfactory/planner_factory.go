@@ -43,7 +43,7 @@ func NewPlanner(
 	case kueue.KueueNative:
 		planner = native.NewPlanner(wl, snapshot, preemptor, assigner, snapshot.NativeNodeEvaluator)
 	case kueue.KubeSchedulerShallowIntegration:
-		planner = native.NewPlanner(wl, snapshot, preemptor, assigner, snapshot.SchedulerSimulator)
+		planner = native.NewPlanner(wl, snapshot, preemptor, assigner, snapshot.ShallowSimulator)
 	case kueue.KubeSchedulerDeepIntegration:
 		if snapshot.UsesDevices(wl.Obj) {
 			err = fmt.Errorf(

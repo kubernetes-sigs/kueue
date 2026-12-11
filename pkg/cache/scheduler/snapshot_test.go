@@ -67,7 +67,7 @@ var snapCmpOpts = cmp.Options{
 	cmpopts.IgnoreUnexported(hierarchy.ClusterQueue[*CohortSnapshot]{}),
 	cmpopts.IgnoreUnexported(hierarchy.Manager[*ClusterQueueSnapshot, *CohortSnapshot]{}),
 	cmpopts.IgnoreFields(metav1.Condition{}, "LastTransitionTime"),
-	cmpopts.IgnoreFields(Snapshot{}, "SchedulerSimulator", "NativeNodeEvaluator", "DRAChecker", "hostnameLeafTASFlavors", "nodesSnapshot", "candidateOrderCache", "residualTASPods"),
+	cmpopts.IgnoreFields(Snapshot{}, "ShallowSimulator", "DeepSimulator", "NativeNodeEvaluator", "DRAChecker", "hostnameLeafTASFlavors", "nodesSnapshot", "candidateOrderCache", "residualTASPods"),
 	cmpopts.IgnoreFields(ClusterQueueSnapshot{}, "released"),
 }
 
@@ -2514,7 +2514,7 @@ func TestSnapshotAddRemoveWorkload(t *testing.T) {
 	cmpOpts := append(snapCmpOpts,
 		cmpopts.IgnoreFields(ClusterQueueSnapshot{}, "NamespaceSelector", "Preemption", "Status", "AllocatableResourceGeneration"),
 		cmpopts.IgnoreFields(resourceNode{}, "Quotas"),
-		cmpopts.IgnoreFields(Snapshot{}, "ResourceFlavors", "SchedulerSimulator", "NativeNodeEvaluator", "DRAChecker"),
+		cmpopts.IgnoreFields(Snapshot{}, "ResourceFlavors", "ShallowSimulator", "DeepSimulator", "NativeNodeEvaluator", "DRAChecker"),
 		cmpopts.IgnoreTypes(&workload.Info{}))
 	for name, tc := range cases {
 		t.Run(name, func(t *testing.T) {
@@ -3098,7 +3098,7 @@ func TestSnapshotAddRemoveWorkloadWithLendingLimit(t *testing.T) {
 	cmpOpts := append(snapCmpOpts,
 		cmpopts.IgnoreFields(ClusterQueueSnapshot{}, "NamespaceSelector", "Preemption", "Status", "AllocatableResourceGeneration"),
 		cmpopts.IgnoreFields(resourceNode{}, "Quotas"),
-		cmpopts.IgnoreFields(Snapshot{}, "ResourceFlavors", "SchedulerSimulator", "NativeNodeEvaluator", "DRAChecker"),
+		cmpopts.IgnoreFields(Snapshot{}, "ResourceFlavors", "ShallowSimulator", "DeepSimulator", "NativeNodeEvaluator", "DRAChecker"),
 		cmpopts.IgnoreTypes(&workload.Info{}))
 	for name, tc := range cases {
 		t.Run(name, func(t *testing.T) {
@@ -3134,6 +3134,7 @@ func (s *stubSimulatorFactory) NewSimulator(_ context.Context, _ []*corev1.Node,
 func TestSnapshotWrapsTheDeviceCheckOnEitherSimulator(t *testing.T) {
 	cases := map[string]struct {
 		simulatorFactory     simulator.Factory
+		planner              kueue.AssignmentPlannerName
 		draEnabled           bool
 		wantNativeChecker    bool
 		wantSimulatorChecker bool
@@ -3145,26 +3146,40 @@ func TestSnapshotWrapsTheDeviceCheckOnEitherSimulator(t *testing.T) {
 		"native evaluator only, gate off": {},
 		"with simulator factory, gate on": {
 			simulatorFactory:     &stubSimulatorFactory{},
+			planner:              kueue.KubeSchedulerShallowIntegration,
 			draEnabled:           true,
 			wantNativeChecker:    true,
 			wantSimulatorChecker: true,
 		},
 		"with simulator factory, gate off": {
 			simulatorFactory: &stubSimulatorFactory{},
+			planner:          kueue.KubeSchedulerShallowIntegration,
+		},
+		"with simulator factory and the WAS planner, gate on": {
+			simulatorFactory:     &stubSimulatorFactory{},
+			planner:              kueue.KubeSchedulerDeepIntegration,
+			draEnabled:           true,
+			wantNativeChecker:    true,
+			wantSimulatorChecker: true,
 		},
 	}
 	for name, tc := range cases {
 		t.Run(name, func(t *testing.T) {
 			sliEnabled := tc.simulatorFactory != nil
+			deep := tc.planner == kueue.KubeSchedulerDeepIntegration
 			features.SetFeatureGateDuringTest(t, features.KueueDRADeviceFeasibility, tc.draEnabled)
 			features.SetFeatureGateDuringTest(t, features.SchedulerLibraryIntegration, sliEnabled)
-			ctx, _ := utiltesting.ContextWithLog(t)
+			features.SetFeatureGateDuringTest(t, features.SchedulerLibraryDeepIntegration, deep)
+			ctx, log := utiltesting.ContextWithLog(t)
 
 			opts := []Option{}
 			if tc.simulatorFactory != nil {
 				opts = append(opts, WithSimulatorFactory(tc.simulatorFactory))
 			}
 			cache := New(utiltesting.NewFakeClient(), opts...)
+			if tc.planner != "" {
+				addSimulatorTestClusterQueues(ctx, t, log, cache, simulatorTestClusterQueue{name: "cq", tas: true, planner: tc.planner})
+			}
 			snap, err := cache.Snapshot(ctx)
 			if err != nil {
 				t.Fatalf("Snapshot() returned error: %v", err)
@@ -3175,8 +3190,12 @@ func TestSnapshotWrapsTheDeviceCheckOnEitherSimulator(t *testing.T) {
 			if snap.NativeNodeEvaluator == nil {
 				t.Errorf("snapshot NativeNodeEvaluator is nil, want non-nil")
 			}
-			if got := snap.SchedulerSimulator != nil; got != sliEnabled {
-				t.Errorf("snapshot SchedulerSimulator set = %v, want %v", got, sliEnabled)
+			sim := snap.ShallowSimulator
+			if deep {
+				sim = snap.DeepSimulator
+			}
+			if got := sim != nil; got != sliEnabled {
+				t.Errorf("snapshot simulator set = %v, want %v", got, sliEnabled)
 			}
 			isDRAWrapped := func(v any) bool {
 				return v != nil && reflect.TypeOf(v).Elem().PkgPath() == "sigs.k8s.io/kueue/pkg/cache/scheduler/dra"
@@ -3184,8 +3203,116 @@ func TestSnapshotWrapsTheDeviceCheckOnEitherSimulator(t *testing.T) {
 			if got := isDRAWrapped(snap.NativeNodeEvaluator); got != tc.wantNativeChecker {
 				t.Errorf("snapshot NativeNodeEvaluator wrapped by DRA checker = %v, want %v", got, tc.wantNativeChecker)
 			}
-			if got := isDRAWrapped(snap.SchedulerSimulator); got != tc.wantSimulatorChecker {
-				t.Errorf("snapshot SchedulerSimulator wrapped by DRA checker = %v, want %v", got, tc.wantSimulatorChecker)
+			if got := isDRAWrapped(sim); got != tc.wantSimulatorChecker {
+				t.Errorf("snapshot simulator wrapped by DRA checker = %v, want %v", got, tc.wantSimulatorChecker)
+			}
+		})
+	}
+}
+
+type simulatorTestClusterQueue struct {
+	name    string
+	tas     bool
+	planner kueue.AssignmentPlannerName
+	// inactive makes the ClusterQueue use a missing flavor besides the TAS one.
+	inactive bool
+}
+
+func addSimulatorTestClusterQueues(ctx context.Context, t *testing.T, log logr.Logger, cache *Cache, cqs ...simulatorTestClusterQueue) {
+	t.Helper()
+	cache.AddOrUpdateResourceFlavor(log, utiltestingapi.MakeResourceFlavor("tas").TopologyName("topology").Obj())
+	cache.AddOrUpdateResourceFlavor(log, utiltestingapi.MakeResourceFlavor("plain").Obj())
+	cache.AddOrUpdateTopology(log, utiltestingapi.MakeDefaultOneLevelTopology("topology"))
+	for _, cq := range cqs {
+		flavors := []string{"plain"}
+		switch {
+		case cq.inactive:
+			flavors = []string{"tas", "missing"}
+		case cq.tas:
+			flavors = []string{"tas"}
+		}
+		var quotas []kueue.FlavorQuotas
+		for _, flavor := range flavors {
+			quotas = append(quotas, *utiltestingapi.MakeFlavorQuotas(flavor).Resource(corev1.ResourceCPU, "1").Obj())
+		}
+		wrapper := utiltestingapi.MakeClusterQueue(cq.name).ResourceGroup(quotas...)
+		if cq.planner != "" {
+			wrapper.Annotation(kueue.PreferredAssignmentPlannerAnnotation, string(cq.planner))
+		}
+		if err := cache.AddClusterQueue(ctx, wrapper.Obj()); err != nil {
+			t.Fatalf("Adding ClusterQueue %q: %v", cq.name, err)
+		}
+	}
+}
+
+func TestSnapshotSetsUpOnlyTheNeededSimulators(t *testing.T) {
+	cases := map[string]struct {
+		deepIntegration bool
+		cqs             []simulatorTestClusterQueue
+		wantShallow     bool
+		wantDeep        bool
+	}{
+		"no ClusterQueue": {
+			deepIntegration: true,
+		},
+		"KueueNative with a TAS flavor": {
+			deepIntegration: true,
+			cqs:             []simulatorTestClusterQueue{{name: "native", tas: true}},
+		},
+		"shallow integration with a TAS flavor": {
+			deepIntegration: true,
+			cqs:             []simulatorTestClusterQueue{{name: "shallow", tas: true, planner: kueue.KubeSchedulerShallowIntegration}},
+			wantShallow:     true,
+		},
+		"WAS planner with a TAS flavor": {
+			deepIntegration: true,
+			cqs:             []simulatorTestClusterQueue{{name: "deep", tas: true, planner: kueue.KubeSchedulerDeepIntegration}},
+			wantDeep:        true,
+		},
+		"both planners with a TAS flavor": {
+			deepIntegration: true,
+			cqs: []simulatorTestClusterQueue{
+				{name: "shallow", tas: true, planner: kueue.KubeSchedulerShallowIntegration},
+				{name: "deep", tas: true, planner: kueue.KubeSchedulerDeepIntegration},
+			},
+			wantShallow: true,
+			wantDeep:    true,
+		},
+		"no TAS flavor": {
+			deepIntegration: true,
+			cqs: []simulatorTestClusterQueue{
+				{name: "shallow", planner: kueue.KubeSchedulerShallowIntegration},
+				{name: "deep", planner: kueue.KubeSchedulerDeepIntegration},
+			},
+		},
+		"inactive ClusterQueues": {
+			deepIntegration: true,
+			cqs: []simulatorTestClusterQueue{
+				{name: "shallow", inactive: true, planner: kueue.KubeSchedulerShallowIntegration},
+				{name: "deep", inactive: true, planner: kueue.KubeSchedulerDeepIntegration},
+			},
+		},
+		"WAS planner annotation without SchedulerLibraryDeepIntegration": {
+			cqs:         []simulatorTestClusterQueue{{name: "deep", tas: true, planner: kueue.KubeSchedulerDeepIntegration}},
+			wantShallow: true,
+		},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			features.SetFeatureGateDuringTest(t, features.SchedulerLibraryIntegration, true)
+			features.SetFeatureGateDuringTest(t, features.SchedulerLibraryDeepIntegration, tc.deepIntegration)
+			ctx, log := utiltesting.ContextWithLog(t)
+			cache := New(utiltesting.NewFakeClient(), WithSimulatorFactory(&stubSimulatorFactory{}))
+			addSimulatorTestClusterQueues(ctx, t, log, cache, tc.cqs...)
+			snap, err := cache.Snapshot(ctx)
+			if err != nil {
+				t.Fatalf("Snapshot() returned error: %v", err)
+			}
+			if got := snap.ShallowSimulator != nil; got != tc.wantShallow {
+				t.Errorf("snapshot ShallowSimulator set = %v, want %v", got, tc.wantShallow)
+			}
+			if got := snap.DeepSimulator != nil; got != tc.wantDeep {
+				t.Errorf("snapshot DeepSimulator set = %v, want %v", got, tc.wantDeep)
 			}
 		})
 	}
@@ -3193,9 +3320,13 @@ func TestSnapshotWrapsTheDeviceCheckOnEitherSimulator(t *testing.T) {
 
 func TestSnapshotErrorsWhenSimulatorNotConfigured(t *testing.T) {
 	features.SetFeatureGateDuringTest(t, features.SchedulerLibraryIntegration, true)
-	ctx, _ := utiltesting.ContextWithLog(t)
+	ctx, log := utiltesting.ContextWithLog(t)
 
 	cache := New(utiltesting.NewFakeClient())
+	if _, err := cache.Snapshot(ctx); err != nil {
+		t.Fatalf("Snapshot() without a ClusterQueue which needs a simulator returned error: %v", err)
+	}
+	addSimulatorTestClusterQueues(ctx, t, log, cache, simulatorTestClusterQueue{name: "cq", tas: true})
 	snap, err := cache.Snapshot(ctx)
 	if err == nil {
 		t.Fatalf("Snapshot() returned nil error, want error; snap = %v", snap)
@@ -3478,5 +3609,66 @@ func TestSnapshotReleaseWorkloadUsage(t *testing.T) {
 				t.Error("revert lost the kept workload's accounted usage")
 			}
 		})
+	}
+}
+
+type removalRecordingSimulator struct {
+	simulator.SchedulerSimulator
+	removed []workload.Reference
+}
+
+func (s *removalRecordingSimulator) PreemptWorkload(_ context.Context, wlKey workload.Reference) (func() error, error) {
+	s.removed = append(s.removed, wlKey)
+	return func() error { return nil }, nil
+}
+
+func TestSimulatePodRemovalUsesTheSimulatorOfThePlanner(t *testing.T) {
+	cases := map[string]struct {
+		planner     kueue.AssignmentPlannerName
+		wantShallow []workload.Reference
+		wantDeep    []workload.Reference
+	}{
+		"KueueNative": {
+			planner: kueue.KueueNative,
+		},
+		"shallow integration": {
+			planner:     kueue.KubeSchedulerShallowIntegration,
+			wantShallow: []workload.Reference{"default/victim"},
+		},
+		"WAS planner": {
+			planner:  kueue.KubeSchedulerDeepIntegration,
+			wantDeep: []workload.Reference{"default/victim"},
+		},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			features.SetFeatureGateDuringTest(t, features.SchedulerLibraryIntegration, true)
+			ctx, log := utiltesting.ContextWithLog(t)
+			victim := workload.NewInfo(log, utiltestingapi.MakeWorkload("victim", "default").Obj())
+			shallow, deep := &removalRecordingSimulator{}, &removalRecordingSimulator{}
+			snap := &Snapshot{
+				Manager:          hierarchy.NewManager(newCohortSnapshot),
+				ShallowSimulator: shallow,
+				DeepSimulator:    deep,
+			}
+			cq := &ClusterQueueSnapshot{AssignmentPlanner: tc.planner}
+			snap.SimulatePodRemoval(ctx, log, cq, []*workload.Info{victim})()
+			if diff := cmp.Diff(tc.wantShallow, shallow.removed); diff != "" {
+				t.Errorf("Unexpected Workloads removed from the shallow simulator (-want,+got):\n%s", diff)
+			}
+			if diff := cmp.Diff(tc.wantDeep, deep.removed); diff != "" {
+				t.Errorf("Unexpected Workloads removed from the deep simulator (-want,+got):\n%s", diff)
+			}
+		})
+	}
+}
+
+func TestSimulatorForNilClusterQueue(t *testing.T) {
+	snap := &Snapshot{
+		ShallowSimulator: &removalRecordingSimulator{},
+		DeepSimulator:    &removalRecordingSimulator{},
+	}
+	if got := snap.SimulatorFor(nil); got != nil {
+		t.Errorf("SimulatorFor(nil) = %v, want nil", got)
 	}
 }
