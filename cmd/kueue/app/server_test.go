@@ -206,9 +206,6 @@ internalCertManagement:
 				wantMinVersion: tls.VersionTLS13,
 			},
 			"CustomMetricLabels enabled installs custom labels": {
-				featureGates: map[featuregate.Feature]bool{
-					features.CustomMetricLabels: true,
-				},
 				customLabels: []configapi.ControllerMetricsCustomLabel{
 					{Name: "team", SourceLabelKey: "team"},
 				},
