@@ -428,6 +428,15 @@ func TestRun(t *testing.T) {
 			KueueSchedulingGate().
 			Obj()
 	}
+	roleB := "role-b"
+	gatedRoleBPod := func(name string) corev1.Pod {
+		return *testingpod.MakePod(name, metav1.NamespaceDefault).
+			Image("", nil).
+			Request(corev1.ResourceCPU, "1").
+			RoleHash(roleB).
+			KueueSchedulingGate().
+			Obj()
+	}
 	ungatedGroupPod := func(name, cpu string) corev1.Pod {
 		return *testingpod.MakePod(name, metav1.NamespaceDefault).
 			Image("", nil).
@@ -671,6 +680,40 @@ func TestRun(t *testing.T) {
 			isGroup:  true,
 			wantErr:  errPodWithoutTopologyGate,
 			wantPods: []corev1.Pod{gatedGroupPod("p1", "1"), gatedGroupPod("p2", "1")},
+		},
+		"group pods without the topology gate stay gated for every role when one role conflicts with an admission check": {
+			wl: utiltestingapi.MakeWorkload("wl", metav1.NamespaceDefault).
+				PodSets(
+					*utiltestingapi.MakePodSet(kueue.NewPodSetReference(roleA), 1).Request(corev1.ResourceCPU, "1").Obj(),
+					*utiltestingapi.MakePodSet(kueue.NewPodSetReference(roleB), 1).Request(corev1.ResourceCPU, "1").Obj(),
+				).
+				Admission(utiltestingapi.MakeAdmission("cq").
+					PodSets(
+						utiltestingapi.MakePodSetAssignment(kueue.NewPodSetReference(roleA)).
+							TopologyAssignment(utiltestingapi.MakeTopologyAssignment([]string{corev1.LabelHostname}).
+								Domain(utiltas.TopologyDomainAssignment{Values: []string{"x1"}, Count: 1}).
+								Obj()).
+							Obj(),
+						utiltestingapi.MakePodSetAssignment(kueue.NewPodSetReference(roleB)).
+							TopologyAssignment(utiltestingapi.MakeTopologyAssignment([]string{corev1.LabelHostname}).
+								Domain(utiltas.TopologyDomainAssignment{Values: []string{"x2"}, Count: 1}).
+								Obj()).
+							Obj(),
+					).
+					Obj()).
+				Obj(),
+			pods: []corev1.Pod{gatedGroupPod("p1", "1"), gatedRoleBPod("p2")},
+			runInfo: []podset.PodSetInfo{
+				runInfoTopologyRoleA[0],
+				{
+					Name:            kueue.NewPodSetReference(roleB),
+					NodeSelector:    map[string]string{corev1.LabelHostname: "x3"},
+					SchedulingGates: []corev1.PodSchedulingGate{{Name: kueue.TopologySchedulingGate}},
+				},
+			},
+			isGroup:  true,
+			wantErr:  podset.ErrInvalidPodSetUpdate,
+			wantPods: []corev1.Pod{gatedGroupPod("p1", "1"), gatedRoleBPod("p2")},
 		},
 		"pod set info > 1 for the single pod": {
 			wl:       utiltestingapi.MakeWorkload("wl", metav1.NamespaceDefault).Obj(),

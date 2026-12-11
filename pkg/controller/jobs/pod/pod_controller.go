@@ -353,6 +353,21 @@ func (p *Pod) Run(ctx context.Context, c client.Client, wl *kueue.Workload, podS
 		if err != nil {
 			return err
 		}
+
+		// Check every role before the first patch so one bad role cannot leave others ungated.
+		for i := range p.list.Items {
+			pod := &p.list.Items[i]
+			if !isGated(pod) || keepGated.Has(pod.Name) {
+				continue
+			}
+			info, err := podSetInfoForPod(pod, podSetsInfo)
+			if err != nil {
+				return err
+			}
+			if _, err := tasOffPlacement(pod, info, topologyAssignment(wl, info.Name)); err != nil {
+				return err
+			}
+		}
 	}
 
 	return parallelize.Until(ctx, len(p.list.Items), func(i int) error {
@@ -363,19 +378,11 @@ func (p *Pod) Run(ctx context.Context, c client.Client, wl *kueue.Workload, podS
 		}
 
 		if err := clientutil.Patch(ctx, c, pod, func() (bool, error) {
-			roleHash, err := getRoleHash(*pod)
+			info, err := podSetInfoForPod(pod, podSetsInfo)
 			if err != nil {
 				return false, err
 			}
 
-			podSetIndex := slices.IndexFunc(podSetsInfo, func(info podset.PodSetInfo) bool {
-				return string(info.Name) == roleHash
-			})
-			if podSetIndex == -1 {
-				return false, fmt.Errorf("%w: podSetInfo with the name '%s' is not found", podset.ErrInvalidPodsetInfo, roleHash)
-			}
-
-			info := podSetsInfo[podSetIndex]
 			err = prepare(log, pod, info, topologyAssignment(wl, info.Name))
 			if err != nil {
 				return false, err
@@ -1955,28 +1962,20 @@ func isGated(pod *corev1.Pod) bool {
 
 func prepare(log logr.Logger, pod *corev1.Pod, info podset.PodSetInfo, ta *kueue.TopologyAssignment) error {
 	hasTopologyGate := utilpod.HasGate(pod, kueue.TopologySchedulingGate)
-	wantsTopologyGate := slices.ContainsFunc(info.SchedulingGates, func(g corev1.PodSchedulingGate) bool {
-		return g.Name == kueue.TopologySchedulingGate
-	})
+	nodeLabels, err := tasOffPlacement(pod, info, ta)
+	if err != nil {
+		return err
+	}
+	if nodeLabels != nil {
+		nodeSelector := maps.Clone(info.NodeSelector)
+		utilmaps.Copy(&nodeSelector, nodeLabels)
+		info.NodeSelector = nodeSelector
+	}
 	// A scheduling gate cannot be added to an existing Pod.
 	info.SchedulingGates = slices.DeleteFunc(slices.Clone(info.SchedulingGates), func(g corev1.PodSchedulingGate) bool {
 		return g.Name == kueuealpha.CapacityBufferSchedulingGate ||
 			(g.Name == kueue.TopologySchedulingGate && !hasTopologyGate)
 	})
-	if wantsTopologyGate && !hasTopologyGate {
-		// The Pod was created while TAS was disabled, so the topology ungater cannot place it.
-		nodeLabels, err := singleDomainNodeLabels(ta)
-		if err != nil {
-			return err
-		}
-		// An admission check may have set a node selector of its own.
-		if err := utilmaps.HaveConflict(info.NodeSelector, nodeLabels); err != nil {
-			return podset.BadPodSetsUpdateError("nodeSelector", err)
-		}
-		nodeSelector := maps.Clone(info.NodeSelector)
-		utilmaps.Copy(&nodeSelector, nodeLabels)
-		info.NodeSelector = nodeSelector
-	}
 	if err := podset.Merge(log, &pod.ObjectMeta, &pod.Spec, info); err != nil {
 		return err
 	}
@@ -1989,6 +1988,43 @@ func prepare(log logr.Logger, pod *corev1.Pod, info podset.PodSetInfo, ta *kueue
 		utilpod.Ungate(pod, kueue.TopologySchedulingGate)
 	}
 	return nil
+}
+
+// tasOffPlacement returns the node labels to add to a Pod created while TAS was disabled
+// and now admitted through a TAS flavor, or nil when the Pod has the topology gate or needs none.
+// It does not change the Pod.
+func tasOffPlacement(pod *corev1.Pod, info podset.PodSetInfo, ta *kueue.TopologyAssignment) (map[string]string, error) {
+	wantsTopologyGate := slices.ContainsFunc(info.SchedulingGates, func(g corev1.PodSchedulingGate) bool {
+		return g.Name == kueue.TopologySchedulingGate
+	})
+	if !wantsTopologyGate || utilpod.HasGate(pod, kueue.TopologySchedulingGate) {
+		return nil, nil
+	}
+	// The topology ungater cannot place this Pod, so use the only domain of the assignment.
+	nodeLabels, err := singleDomainNodeLabels(ta)
+	if err != nil {
+		return nil, err
+	}
+	// An admission check may have set a node selector of its own.
+	if err := utilmaps.HaveConflict(info.NodeSelector, nodeLabels); err != nil {
+		return nil, podset.BadPodSetsUpdateError("nodeSelector", err)
+	}
+	return nodeLabels, nil
+}
+
+// podSetInfoForPod returns the PodSetInfo of the role the Pod belongs to.
+func podSetInfoForPod(pod *corev1.Pod, podSetsInfo []podset.PodSetInfo) (podset.PodSetInfo, error) {
+	roleHash, err := getRoleHash(*pod)
+	if err != nil {
+		return podset.PodSetInfo{}, err
+	}
+	podSetIndex := slices.IndexFunc(podSetsInfo, func(info podset.PodSetInfo) bool {
+		return string(info.Name) == roleHash
+	})
+	if podSetIndex == -1 {
+		return podset.PodSetInfo{}, fmt.Errorf("%w: podSetInfo with the name '%s' is not found", podset.ErrInvalidPodsetInfo, roleHash)
+	}
+	return podSetsInfo[podSetIndex], nil
 }
 
 // topologyAssignment returns the topology assignment of the named PodSet, or nil.
