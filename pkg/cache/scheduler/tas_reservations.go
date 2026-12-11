@@ -17,6 +17,7 @@ limitations under the License.
 package scheduler
 
 import (
+	"maps"
 	"slices"
 
 	"k8s.io/apimachinery/pkg/util/sets"
@@ -60,6 +61,18 @@ func (r tasReservation) assignedElsewhere(pod *tasPodUsageValue) bool {
 		}
 	}
 	return true
+}
+
+// coversSamePods reports whether the reservation is listed under the same
+// references and covers the same Pods as other.
+func (r tasReservation) coversSamePods(other tasReservation) bool {
+	return r.ref == other.ref &&
+		slices.Equal(r.aliases, other.aliases) &&
+		r.owners.equal(other.owners) &&
+		maps.EqualFunc(r.hostnamesByPodSet, other.hostnamesByPodSet, func(a, b sets.Set[string]) bool {
+			// A nil set means no hostname assignment, and an empty set excludes every hostname.
+			return (a == nil) == (b == nil) && a.Equal(b)
+		})
 }
 
 func reservationHostnames(podSets []workload.PodSetResources) map[kueue.PodSetReference]sets.Set[string] {
@@ -119,17 +132,35 @@ func (r tasReservations) add(wi *workload.Info) {
 	})
 }
 
-// remove unlists the reservation of the Workload with the reference, if any.
-func (r tasReservations) remove(ref workload.Reference) {
+// get returns the reservation of the Workload with the reference, if listed.
+func (r tasReservations) get(ref workload.Reference) (tasReservation, bool) {
 	i := slices.IndexFunc(r[ref], func(listed tasReservation) bool { return listed.ref == ref })
 	if i < 0 {
+		return tasReservation{}, false
+	}
+	return r[ref][i], true
+}
+
+// remove unlists the reservation of the Workload with the reference, if any.
+func (r tasReservations) remove(ref workload.Reference) {
+	reservation, found := r.get(ref)
+	if !found {
 		return
 	}
-	aliases := r[ref][i].aliases
 	r.unlist(ref, ref)
-	for _, alias := range aliases {
+	for _, alias := range reservation.aliases {
 		r.unlist(alias, ref)
 	}
+}
+
+// listedUnder returns the references that list the reservation of the
+// Workload with the reference, or nil if it is not listed.
+func (r tasReservations) listedUnder(ref workload.Reference) []workload.Reference {
+	reservation, found := r.get(ref)
+	if !found {
+		return nil
+	}
+	return append([]workload.Reference{ref}, reservation.aliases...)
 }
 
 // unlist drops the reservation of the Workload with the reference ref from
