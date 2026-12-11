@@ -80,7 +80,7 @@ If you don't have a running cluster, you can create one using kind and install k
 kind create cluster
 kind get kubeconfig > kubeconfig
 export KUBECONFIG=$PWD/kubeconfig
-helm install kueue oci://us-central1-docker.pkg.dev/k8s-staging-images/charts/kueue \
+helm install kueue oci://registry.k8s.io/kueue/charts/kueue \
             --version="0.21.1" --create-namespace --namespace=kueue-system
 ```
 
@@ -90,7 +90,6 @@ Clone the kueue repository and build the projects:
 ```
 git clone https://github.com/kubernetes-sigs/kueue
 cd kueue/cmd/kueueviz
-KUEUE_VIZ_HOME=$PWD
 kubectl create ns kueueviz
 cd backend && make && cd ..
 cd frontend && make && cd ..
@@ -127,11 +126,11 @@ EOF
 ```
 ## Run
 
-`backend` uses `CompilerDaemon` to automatically rebuild go code.
-You may need to install `CompilerDaemon` with the following command:
+`backend` uses `CompileDaemon` to automatically rebuild go code.
+You may need to install `CompileDaemon` with the following command:
 
 ```
-go get github.com/githubnemo/CompileDaemon
+go install github.com/githubnemo/CompileDaemon@latest
 ```
 
 Then, in a first terminal run:
