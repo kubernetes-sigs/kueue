@@ -44,6 +44,7 @@ import (
 	"sigs.k8s.io/kueue/pkg/features"
 	"sigs.k8s.io/kueue/pkg/podset"
 	"sigs.k8s.io/kueue/pkg/resources"
+	"sigs.k8s.io/kueue/pkg/util/orderedgroups"
 	utilslices "sigs.k8s.io/kueue/pkg/util/slices"
 	utiltas "sigs.k8s.io/kueue/pkg/util/tas"
 	utiltolerations "sigs.k8s.io/kueue/pkg/util/tolerations"
@@ -991,10 +992,13 @@ func (s *TASFlavorSnapshot) FindTopologyAssignmentsForFlavor(ctx context.Context
 		defer state.assumedUsage.releaseDevices()
 	}
 
-	groupsOrder, groupedTASRequests := groupByPodSetGroup(flavorTASRequests)
-	for i, groupKey := range groupsOrder {
-		laterGroups := i < len(groupsOrder)-1
-		if reason := s.findGroupAssignments(ctx, state, groupKey, groupedTASRequests[groupKey], laterGroups); reason != "" {
+	groups := groupByPodSetGroup(flavorTASRequests)
+	groupCount := groups.Len()
+	groupIndex := 0
+	for groupKey, trs := range groups.InOrder {
+		laterGroups := groupIndex < groupCount-1
+		groupIndex++
+		if reason := s.findGroupAssignments(ctx, state, groupKey, trs, laterGroups); reason != "" {
 			return state.result
 		}
 	}
@@ -1011,19 +1015,14 @@ type flavorAssignmentState struct {
 	result TASAssignmentsResult
 }
 
-// groupByPodSetGroup groups the TAS requests by PodSet group, and returns the
-// group keys in the order in which they first appear.
-func groupByPodSetGroup(flavorTASRequests FlavorTASRequests) ([]utiltas.PodSetGroupKey, map[utiltas.PodSetGroupKey]FlavorTASRequests) {
-	groupedTASRequests := make(map[utiltas.PodSetGroupKey]FlavorTASRequests)
-	groupsOrder := make([]utiltas.PodSetGroupKey, 0)
+// groupByPodSetGroup groups the TAS requests by PodSet group. Groups follow
+// first-seen order, and the requests inside a group follow request order.
+func groupByPodSetGroup(flavorTASRequests FlavorTASRequests) *orderedgroups.OrderedGroups[utiltas.PodSetGroupKey, TASPodSetRequests] {
+	groups := orderedgroups.NewOrderedGroups[utiltas.PodSetGroupKey, TASPodSetRequests]()
 	for _, tr := range flavorTASRequests {
-		groupKey := utiltas.GroupKeyForPodSet(tr.PodSet)
-		if _, found := groupedTASRequests[groupKey]; !found {
-			groupsOrder = append(groupsOrder, groupKey)
-		}
-		groupedTASRequests[groupKey] = append(groupedTASRequests[groupKey], tr)
+		groups.Insert(utiltas.GroupKeyForPodSet(tr.PodSet), tr)
 	}
-	return groupsOrder, groupedTASRequests
+	return groups
 }
 
 // findGroupAssignments finds the assignments for the PodSets of one group,
