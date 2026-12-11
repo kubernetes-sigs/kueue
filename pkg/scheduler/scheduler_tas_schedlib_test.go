@@ -445,6 +445,8 @@ func TestScheduleForTASSchedulerLibrary(t *testing.T) {
 			wantEvents: []utiltesting.EventRecord{
 				utiltesting.MakeEventRecord("default", "foo", "Admitted", corev1.EventTypeNormal).Obj(),
 			},
+			wantClusterQueueACWaitTime: map[string]histogramObservations{"tas-main": {Count: 1, Sum: 1}},
+			wantLocalQueueACWaitTime:   map[string]histogramObservations{"default/tas-main": {Count: 1, Sum: 1}},
 			featureGates: map[featuregate.Feature]bool{
 				features.SchedulerLibraryIntegration: true,
 			},
