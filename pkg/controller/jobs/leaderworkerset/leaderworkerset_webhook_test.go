@@ -1240,7 +1240,6 @@ func TestValidateUpdate(t *testing.T) {
 				Obj(),
 		},
 		"add tolerations when managed": {
-			featureGates: map[featuregate.Feature]bool{features.AllowAddingPodTemplateTolerations: true},
 			oldObj: testingleaderworkerset.MakeLeaderWorkerSet("test-lws", "").
 				LeaderTemplate(corev1.PodTemplateSpec{}).
 				Queue("test-queue").
@@ -1280,7 +1279,6 @@ func TestValidateUpdate(t *testing.T) {
 			}.ToAggregate(),
 		},
 		"add tolerations when managed with a rolling update partition": {
-			featureGates: map[featuregate.Feature]bool{features.AllowAddingPodTemplateTolerations: true},
 			oldObj: testingleaderworkerset.MakeLeaderWorkerSet("test-lws", "").
 				Queue("test-queue").
 				Partition(1).
@@ -1298,7 +1296,6 @@ func TestValidateUpdate(t *testing.T) {
 			}.ToAggregate(),
 		},
 		"add tolerations when managed and the rolling update partition is reset to 0": {
-			featureGates: map[featuregate.Feature]bool{features.AllowAddingPodTemplateTolerations: true},
 			oldObj: testingleaderworkerset.MakeLeaderWorkerSet("test-lws", "").
 				Queue("test-queue").
 				Partition(1).
@@ -1310,7 +1307,6 @@ func TestValidateUpdate(t *testing.T) {
 				Obj(),
 		},
 		"keep tolerations when managed with a rolling update partition": {
-			featureGates: map[featuregate.Feature]bool{features.AllowAddingPodTemplateTolerations: true},
 			oldObj: testingleaderworkerset.MakeLeaderWorkerSet("test-lws", "").
 				Queue("test-queue").
 				Partition(1).
@@ -1323,7 +1319,6 @@ func TestValidateUpdate(t *testing.T) {
 				Obj(),
 		},
 		"remove tolerations when managed": {
-			featureGates: map[featuregate.Feature]bool{features.AllowAddingPodTemplateTolerations: true},
 			oldObj: testingleaderworkerset.MakeLeaderWorkerSet("test-lws", "").
 				LeaderTemplate(corev1.PodTemplateSpec{}).
 				Queue("test-queue").
@@ -1341,7 +1336,6 @@ func TestValidateUpdate(t *testing.T) {
 			}.ToAggregate(),
 		},
 		"change tolerationSeconds when managed": {
-			featureGates: map[featuregate.Feature]bool{features.AllowAddingPodTemplateTolerations: true},
 			oldObj: testingleaderworkerset.MakeLeaderWorkerSet("test-lws", "").
 				Queue("test-queue").
 				WorkerTemplateSpecToleration(corev1.Toleration{Key: "old", Operator: corev1.TolerationOpExists, Effect: corev1.TaintEffectNoExecute, TolerationSeconds: new(int64(10))}).
@@ -1358,7 +1352,6 @@ func TestValidateUpdate(t *testing.T) {
 			}.ToAggregate(),
 		},
 		"add tolerations and change resources when managed": {
-			featureGates: map[featuregate.Feature]bool{features.AllowAddingPodTemplateTolerations: true},
 			oldObj: testingleaderworkerset.MakeLeaderWorkerSet("test-lws", "").
 				Queue("test-queue").
 				Obj(),
