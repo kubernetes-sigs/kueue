@@ -19,21 +19,29 @@ limitations under the License.
 package was
 
 import (
+	"cmp"
 	"context"
+	"errors"
+	"fmt"
 
 	corev1 "k8s.io/api/core/v1"
 	schedulingv1alpha3 "k8s.io/api/scheduling/v1alpha3"
 	schedulingv1beta1 "k8s.io/api/scheduling/v1beta1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/sets"
 	"k8s.io/client-go/informers"
+	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/kubernetes/fake"
 	"k8s.io/client-go/rest"
 	schedulerconfig "k8s.io/kubernetes/pkg/scheduler/apis/config"
+	"k8s.io/kubernetes/pkg/scheduler/apis/config/scheme"
+	"k8s.io/kubernetes/pkg/scheduler/apis/config/validation"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	schedLibSimulator "sigs.k8s.io/scheduler-library/pkg/simulator"
 
+	configapi "sigs.k8s.io/kueue/apis/config/v1beta2"
 	kueue "sigs.k8s.io/kueue/apis/kueue/v1beta2"
 	"sigs.k8s.io/kueue/pkg/cache/scheduler/podtracker"
 	"sigs.k8s.io/kueue/pkg/cache/scheduler/simulator"
@@ -50,8 +58,9 @@ var _ simulator.Factory = (*wasSimulatorFactory)(nil)
 const offlineHost = "https://no-apiserver.invalid"
 
 type wasSimulatorFactory struct {
-	schedSim    *schedLibSimulator.SchedulingSimulator
-	virtualPods *virtualPodsPerWorkload
+	schedSim       *schedLibSimulator.SchedulingSimulator
+	virtualPods    *virtualPodsPerWorkload
+	customProfiles []string
 }
 
 const (
@@ -131,10 +140,101 @@ func newWASSchedulerConfig() *schedulerconfig.KubeSchedulerConfiguration {
 	}
 }
 
+type factoryOptions struct {
+	schedulerConfigMap *configapi.ConfigMapReference
+	kubeClient         kubernetes.Interface
+}
+
+// Option configures NewWASSimulatorFactory.
+type Option func(*factoryOptions)
+
+// WithSchedulerConfigMap configures the factory to load KubeSchedulerConfiguration
+// from the referenced ConfigMap. When ref is nil, the default simulator configuration is used.
+func WithSchedulerConfigMap(ref *configapi.ConfigMapReference) Option {
+	return func(o *factoryOptions) {
+		o.schedulerConfigMap = ref
+	}
+}
+
+func withKubeClient(c kubernetes.Interface) Option {
+	return func(o *factoryOptions) {
+		o.kubeClient = c
+	}
+}
+
+func decodeSchedulerConfig(data []byte) (*schedulerconfig.KubeSchedulerConfiguration, error) {
+	obj, gvk, err := scheme.Codecs.UniversalDecoder().Decode(data, nil, nil)
+	if err != nil {
+		return nil, err
+	}
+	cfg, ok := obj.(*schedulerconfig.KubeSchedulerConfiguration)
+	if !ok {
+		return nil, fmt.Errorf("expected KubeSchedulerConfiguration, got %s", gvk)
+	}
+	cfg.APIVersion = gvk.GroupVersion().String()
+	if err := validation.ValidateKubeSchedulerConfiguration(cfg); err != nil {
+		return nil, err
+	}
+	return cfg, nil
+}
+
+func loadSchedulerConfigFromConfigMap(ctx context.Context, kubeClient kubernetes.Interface, ref *configapi.ConfigMapReference) (*schedulerconfig.KubeSchedulerConfiguration, error) {
+	ns := cmp.Or(ref.Namespace, configapi.DefaultNamespace)
+	key := cmp.Or(ref.Key, configapi.DefaultKubeSchedulerConfigMapKey)
+	cm, err := kubeClient.CoreV1().ConfigMaps(ns).Get(ctx, ref.Name, metav1.GetOptions{})
+	if err != nil {
+		return nil, fmt.Errorf("getting scheduler ConfigMap %s/%s: %w", ns, ref.Name, err)
+	}
+	raw, ok := cm.Data[key]
+	if !ok {
+		return nil, fmt.Errorf("key %q not found in scheduler ConfigMap %s/%s", key, ns, ref.Name)
+	}
+	cfg, err := decodeSchedulerConfig([]byte(raw))
+	if err != nil {
+		return nil, fmt.Errorf("decoding scheduler ConfigMap %s/%s[%s]: %w", ns, ref.Name, key, err)
+	}
+	return cfg, nil
+}
+
 // NewWASSimulatorFactory creates the scheduler-library backed simulator factory.
 // A nil restConfig means there is no API server to talk to, e.g. in unit tests.
-func NewWASSimulatorFactory(ctx context.Context, restConfig *rest.Config) (*wasSimulatorFactory, error) {
-	return newWASSimulatorFactory(ctx, restConfig, newWASSchedulerConfig())
+func NewWASSimulatorFactory(ctx context.Context, restConfig *rest.Config, opts ...Option) (*wasSimulatorFactory, error) {
+	var o factoryOptions
+	for _, opt := range opts {
+		if opt != nil {
+			opt(&o)
+		}
+	}
+	cfg := newWASSchedulerConfig()
+	var customProfiles []string
+	if o.schedulerConfigMap != nil {
+		kubeClient := o.kubeClient
+		if kubeClient == nil {
+			if restConfig == nil {
+				return nil, errors.New("restConfig is required when kubeScheduler.configMap is set")
+			}
+			var err error
+			kubeClient, err = kubernetes.NewForConfig(restConfig)
+			if err != nil {
+				return nil, err
+			}
+		}
+		var err error
+		cfg, err = loadSchedulerConfigFromConfigMap(ctx, kubeClient, o.schedulerConfigMap)
+		if err != nil {
+			return nil, err
+		}
+		customProfiles = make([]string, len(cfg.Profiles))
+		for i, p := range cfg.Profiles {
+			customProfiles[i] = p.SchedulerName
+		}
+	}
+	factory, err := newWASSimulatorFactory(ctx, restConfig, cfg)
+	if err != nil {
+		return nil, err
+	}
+	factory.customProfiles = customProfiles
+	return factory, nil
 }
 
 func (s *wasSimulatorFactory) NewSimulator(ctx context.Context, nodes []*corev1.Node, pods *podtracker.Tracker, options ...simulator.Option) (simulator.SchedulerSimulator, error) {
@@ -170,6 +270,7 @@ func (s *wasSimulatorFactory) NewSimulator(ctx context.Context, nodes []*corev1.
 	snapshot := &wasSimulator{
 		wasSnapshot:        clusterSnap,
 		pods:               tracker,
+		customProfiles:     s.customProfiles,
 		podGroups:          make(map[client.ObjectKey]*schedulingv1beta1.PodGroup),
 		compositePodGroups: make(map[client.ObjectKey]*schedulingv1alpha3.CompositePodGroup),
 	}

@@ -90,6 +90,7 @@ var (
 	clientConnectionQPSPath               = field.NewPath("clientConnection", "qps")
 	clientConnectionBurstPath             = field.NewPath("clientConnection", "burst")
 	inadmissibleWorkloadRequeuerPath      = field.NewPath("inadmissibleWorkloadRequeuer")
+	kubeSchedulerConfigMapPath            = field.NewPath("kubeScheduler", "configMap")
 	// Values in this map should never exceed metrics.MaxCustomLabelsForSourceKind.
 	maxCustomLabelsPerSourceKind = map[configapi.SourceKind]int{
 		configapi.SourceKindWorkload:     min(2, metrics.MaxCustomLabelsForSourceKind),
@@ -120,6 +121,31 @@ func Validate(c *configapi.Configuration, scheme *runtime.Scheme, integrationMan
 	allErrs = append(allErrs, validateMetrics(c.Metrics)...)
 	allErrs = append(allErrs, validateQuotaCheckStrategy(c)...)
 	allErrs = append(allErrs, validateInadmissibleWorkloadRequeuer(c)...)
+	allErrs = append(allErrs, validateKubeScheduler(c)...)
+	return allErrs
+}
+
+func validateKubeScheduler(c *configapi.Configuration) field.ErrorList {
+	var allErrs field.ErrorList
+	if c.KubeScheduler == nil || c.KubeScheduler.ConfigMap == nil {
+		return allErrs
+	}
+	ref := c.KubeScheduler.ConfigMap
+	if ref.Name == "" {
+		allErrs = append(allErrs, field.Required(kubeSchedulerConfigMapPath.Child("name"), "must be specified"))
+	} else if errs := apimachineryutilvalidation.IsDNS1123Subdomain(ref.Name); len(errs) != 0 {
+		allErrs = append(allErrs, field.Invalid(kubeSchedulerConfigMapPath.Child("name"), ref.Name, strings.Join(errs, ",")))
+	}
+	if ref.Namespace != "" {
+		if errs := apimachineryutilvalidation.IsDNS1123Label(ref.Namespace); len(errs) != 0 {
+			allErrs = append(allErrs, field.Invalid(kubeSchedulerConfigMapPath.Child("namespace"), ref.Namespace, strings.Join(errs, ",")))
+		}
+	}
+	if ref.Key != "" {
+		if errs := apimachineryutilvalidation.IsConfigMapKey(ref.Key); len(errs) != 0 {
+			allErrs = append(allErrs, field.Invalid(kubeSchedulerConfigMapPath.Child("key"), ref.Key, strings.Join(errs, ",")))
+		}
+	}
 	return allErrs
 }
 

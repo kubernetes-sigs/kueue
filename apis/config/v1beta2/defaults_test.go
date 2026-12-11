@@ -931,3 +931,58 @@ func TestSetDefaults_ConfigurationMetricsAccessControl(t *testing.T) {
 		})
 	}
 }
+
+func TestSetDefaults_KubeSchedulerConfigMap(t *testing.T) {
+	cases := map[string]struct {
+		namespace *string
+		in        *KubeSchedulerOptions
+		want      *KubeSchedulerOptions
+	}{
+		"nil stays nil": {},
+		"nil configMap stays nil": {
+			in:   &KubeSchedulerOptions{},
+			want: &KubeSchedulerOptions{},
+		},
+		"defaults namespace to operator namespace and key to config.yaml": {
+			in: &KubeSchedulerOptions{ConfigMap: &ConfigMapReference{Name: "my-sched"}},
+			want: &KubeSchedulerOptions{ConfigMap: &ConfigMapReference{
+				Name:      "my-sched",
+				Namespace: DefaultNamespace,
+				Key:       DefaultKubeSchedulerConfigMapKey,
+			}},
+		},
+		"defaults namespace to custom Kueue namespace": {
+			namespace: new("custom-ns"),
+			in:        &KubeSchedulerOptions{ConfigMap: &ConfigMapReference{Name: "my-sched"}},
+			want: &KubeSchedulerOptions{ConfigMap: &ConfigMapReference{
+				Name:      "my-sched",
+				Namespace: "custom-ns",
+				Key:       DefaultKubeSchedulerConfigMapKey,
+			}},
+		},
+		"preserves explicit namespace and key": {
+			in: &KubeSchedulerOptions{ConfigMap: &ConfigMapReference{
+				Name:      "my-sched",
+				Namespace: "kube-system",
+				Key:       "scheduler.yaml",
+			}},
+			want: &KubeSchedulerOptions{ConfigMap: &ConfigMapReference{
+				Name:      "my-sched",
+				Namespace: "kube-system",
+				Key:       "scheduler.yaml",
+			}},
+		},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			cfg := &Configuration{
+				Namespace:     tc.namespace,
+				KubeScheduler: tc.in,
+			}
+			SetDefaults_Configuration(cfg)
+			if diff := cmp.Diff(tc.want, cfg.KubeScheduler); diff != "" {
+				t.Errorf("unexpected KubeScheduler (-want,+got):\n%s", diff)
+			}
+		})
+	}
+}
