@@ -851,6 +851,15 @@ func TestValidateWorkloadUpdate(t *testing.T) {
 	legacyNegativeWorkload := utiltestingapi.MakeWorkload(testWorkloadName, testWorkloadNamespace).
 		PodSets(*legacyNegativePodSet.Clone().Obj()).
 		Finalizers(kueue.ResourceInUseFinalizerName)
+	// Create refuses this metadata, but a Workload stored before
+	// WorkloadValidationForPodSetMetadata existed, or while it was disabled, can
+	// still hold it.
+	legacyInvalidMetadataPodSet := utiltestingapi.MakePodSet("a", 1).
+		Labels(map[string]string{"team": "invalid value with spaces"}).
+		Annotations(map[string]string{"invalid/annotation/key": "val"})
+	legacyInvalidMetadataWorkload := utiltestingapi.MakeWorkload(testWorkloadName, testWorkloadNamespace).
+		PodSets(*legacyInvalidMetadataPodSet.Clone().Obj()).
+		Finalizers(kueue.ResourceInUseFinalizerName)
 	testCases := map[string]struct {
 		featureGates map[featuregate.Feature]bool
 
@@ -1617,6 +1626,140 @@ func TestValidateWorkloadUpdate(t *testing.T) {
 					Obj()).
 				Obj(),
 			wantErr: nil,
+		},
+		"a workload with legacy invalid podSet template metadata can write an Evicted condition": {
+			before:  legacyInvalidMetadataWorkload.Clone().Obj(),
+			after:   legacyInvalidMetadataWorkload.Clone().EvictedAt(now).Obj(),
+			wantErr: nil,
+		},
+		"a workload with legacy invalid podSet template metadata can be deactivated": {
+			before:  legacyInvalidMetadataWorkload.Clone().Obj(),
+			after:   legacyInvalidMetadataWorkload.Clone().Active(false).Obj(),
+			wantErr: nil,
+		},
+		"a reserved workload with legacy invalid podSet template metadata can be deactivated": {
+			before: legacyInvalidMetadataWorkload.Clone().
+				ReserveQuotaAt(utiltestingapi.MakeAdmission("cluster-queue").
+					PodSets(kueue.PodSetAssignment{Name: "a"}).Obj(), now).
+				Obj(),
+			after: legacyInvalidMetadataWorkload.Clone().
+				ReserveQuotaAt(utiltestingapi.MakeAdmission("cluster-queue").
+					PodSets(kueue.PodSetAssignment{Name: "a"}).Obj(), now).
+				Active(false).
+				Obj(),
+			wantErr: nil,
+		},
+		"a workload with legacy invalid podSet template metadata can drop its finalizer": {
+			before:  legacyInvalidMetadataWorkload.Clone().Obj(),
+			after:   legacyInvalidMetadataWorkload.Clone().Finalizers().Obj(),
+			wantErr: nil,
+		},
+		"changing legacy invalid podSet template labels is refused": {
+			before: legacyInvalidMetadataWorkload.Clone().Obj(),
+			after: legacyInvalidMetadataWorkload.Clone().
+				PodSets(*legacyInvalidMetadataPodSet.Clone().
+					Labels(map[string]string{"team": "another invalid value"}).
+					Obj()).
+				Obj(),
+			wantErr: metav1validation.ValidateLabels(map[string]string{
+				"team": "another invalid value",
+			}, podSetsPath.Index(0).Child("template", "metadata", "labels")).ToAggregate(),
+		},
+		// ValidateAnnotations checks keys and total size, not values, so the new
+		// value is valid. The map still differs from the old one, so it is
+		// revalidated and the unchanged invalid key is reported.
+		"changing legacy invalid podSet template annotations is refused": {
+			before: legacyInvalidMetadataWorkload.Clone().Obj(),
+			after: legacyInvalidMetadataWorkload.Clone().
+				PodSets(*legacyInvalidMetadataPodSet.Clone().
+					Annotations(map[string]string{"invalid/annotation/key": "changed"}).
+					Obj()).
+				Obj(),
+			wantErr: apivalidation.ValidateAnnotations(map[string]string{
+				"invalid/annotation/key": "changed",
+			}, podSetsPath.Index(0).Child("template", "metadata", "annotations")).ToAggregate(),
+		},
+		// The labels map changed, so it is revalidated as a whole and the
+		// unchanged invalid label is reported.
+		"adding a valid label beside a legacy invalid label is refused": {
+			before: legacyInvalidMetadataWorkload.Clone().Obj(),
+			after: legacyInvalidMetadataWorkload.Clone().
+				PodSets(*legacyInvalidMetadataPodSet.Clone().
+					Labels(map[string]string{"team": "invalid value with spaces", "app": "web"}).
+					Obj()).
+				Obj(),
+			wantErr: metav1validation.ValidateLabels(map[string]string{
+				"team": "invalid value with spaces",
+			}, podSetsPath.Index(0).Child("template", "metadata", "labels")).ToAggregate(),
+		},
+		"adding a valid annotation beside a legacy invalid annotation is refused": {
+			before: legacyInvalidMetadataWorkload.Clone().Obj(),
+			after: legacyInvalidMetadataWorkload.Clone().
+				PodSets(*legacyInvalidMetadataPodSet.Clone().
+					Annotations(map[string]string{"invalid/annotation/key": "val", "example.com/key": "val"}).
+					Obj()).
+				Obj(),
+			wantErr: apivalidation.ValidateAnnotations(map[string]string{
+				"invalid/annotation/key": "val",
+			}, podSetsPath.Index(0).Child("template", "metadata", "annotations")).ToAggregate(),
+		},
+		// The old PodSet is found by name, so a renamed PodSet has no old
+		// counterpart and its metadata is validated in full.
+		"renaming a podSet with legacy invalid template metadata is refused": {
+			before: legacyInvalidMetadataWorkload.Clone().Obj(),
+			after: legacyInvalidMetadataWorkload.Clone().
+				PodSets(*utiltestingapi.MakePodSet("b", 1).
+					Labels(map[string]string{"team": "invalid value with spaces"}).
+					Annotations(map[string]string{"invalid/annotation/key": "val"}).
+					Obj()).
+				Obj(),
+			wantErr: append(
+				metav1validation.ValidateLabels(map[string]string{
+					"team": "invalid value with spaces",
+				}, podSetsPath.Index(0).Child("template", "metadata", "labels")),
+				apivalidation.ValidateAnnotations(map[string]string{
+					"invalid/annotation/key": "val",
+				}, podSetsPath.Index(0).Child("template", "metadata", "annotations"))...,
+			).ToAggregate(),
+		},
+		"reordering podSets with unchanged legacy invalid template metadata is accepted": {
+			before: legacyInvalidMetadataWorkload.Clone().
+				PodSets(
+					*legacyInvalidMetadataPodSet.Clone().Obj(),
+					*utiltestingapi.MakePodSet("b", 1).Obj(),
+				).
+				Obj(),
+			after: legacyInvalidMetadataWorkload.Clone().
+				PodSets(
+					*utiltestingapi.MakePodSet("b", 1).Obj(),
+					*legacyInvalidMetadataPodSet.Clone().Obj(),
+				).
+				Obj(),
+			wantErr: nil,
+		},
+		"fixing legacy invalid podSet template metadata is accepted": {
+			before: legacyInvalidMetadataWorkload.Clone().Obj(),
+			after: legacyInvalidMetadataWorkload.Clone().
+				PodSets(*legacyInvalidMetadataPodSet.Clone().
+					Labels(map[string]string{"team": "a"}).
+					Annotations(map[string]string{"example.com/key": "val"}).
+					Obj()).
+				Obj(),
+			wantErr: nil,
+		},
+		"a podSet added with invalid template metadata is refused": {
+			before: legacyInvalidMetadataWorkload.Clone().Obj(),
+			after: legacyInvalidMetadataWorkload.Clone().
+				PodSets(
+					*legacyInvalidMetadataPodSet.Clone().Obj(),
+					*utiltestingapi.MakePodSet("b", 1).
+						Labels(map[string]string{"team": "invalid value with spaces"}).
+						Obj(),
+				).
+				Obj(),
+			wantErr: metav1validation.ValidateLabels(map[string]string{
+				"team": "invalid value with spaces",
+			}, podSetsPath.Index(1).Child("template", "metadata", "labels")).ToAggregate(),
 		},
 		"a workload with an unchanged reserved pods request can drop its finalizer": {
 			before: utiltestingapi.MakeWorkload(testWorkloadName, testWorkloadNamespace).
