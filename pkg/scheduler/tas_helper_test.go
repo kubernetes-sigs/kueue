@@ -144,19 +144,6 @@ func collectHistogramObservations(t *testing.T, vec prometheus.Collector, keyFn 
 	return result
 }
 
-func readHistogramObservations(t *testing.T, h prometheus.Observer) histogramObservations {
-	t.Helper()
-	count, err := testutil.GetHistogramMetricCount(h)
-	if err != nil {
-		t.Fatalf("Reading histogram count: %v", err)
-	}
-	sum, err := testutil.GetHistogramMetricValue(h)
-	if err != nil {
-		t.Fatalf("Reading histogram sum: %v", err)
-	}
-	return histogramObservations{Count: count, Sum: sum}
-}
-
 // runScheduleForTASCases runs the shared "build client → schedule → assert" procedure for
 // TestScheduleForTAS and TestScheduleForTASSchedulerLibrary.
 func runScheduleForTASCases(t *testing.T, queues []kueue.LocalQueue, now time.Time, cases map[string]tasScheduleForTASCase) {
