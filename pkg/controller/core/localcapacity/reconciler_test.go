@@ -85,11 +85,13 @@ func deletingNode(node *corev1.Node) *corev1.Node {
 	return node
 }
 
+var errNodeList = errors.New("listing nodes failed")
+
 // failNodeList makes listing Nodes fail, to simulate an unavailable capacity source.
 var failNodeList = interceptor.Funcs{
 	List: func(ctx context.Context, cl client.WithWatch, list client.ObjectList, opts ...client.ListOption) error {
 		if _, ok := list.(*corev1.NodeList); ok {
-			return errors.New("listing nodes failed")
+			return errNodeList
 		}
 		return cl.List(ctx, list, opts...)
 	},
@@ -120,7 +122,7 @@ func TestReconcile(t *testing.T) {
 		topologies         []*kueue.Topology
 		nodes              []*corev1.Node
 		wantStatus         kueuealpha.CapacityProviderStatus
-		wantErr            bool
+		wantErr            error
 	}{
 		"sums allocatable of eligible nodes per flavor": {
 			provider: utiltestingalpha.MakeCapacityProvider("nodes").
@@ -454,7 +456,7 @@ func TestReconcile(t *testing.T) {
 					Message: "listing nodes failed",
 				}},
 			},
-			wantErr: true,
+			wantErr: errNodeList,
 		},
 		"more resources than the cap is misconfigured and keeps the last capacity": {
 			provider: utiltestingalpha.MakeCapacityProvider("nodes").
@@ -531,8 +533,9 @@ func TestReconcile(t *testing.T) {
 			r := NewReconciler(cl)
 
 			ctx, _ := utiltesting.ContextWithLog(t)
-			if _, err := r.Reconcile(ctx, reconcile.Request{Name: tc.provider.Name}); (err != nil) != tc.wantErr {
-				t.Fatalf("Reconcile() error = %v, wantErr %v", err, tc.wantErr)
+			_, err := r.Reconcile(ctx, reconcile.Request{Name: tc.provider.Name})
+			if diff := cmp.Diff(tc.wantErr, err, cmpopts.EquateErrors()); diff != "" {
+				t.Fatalf("Reconcile() error (-want,+got):\n%s", diff)
 			}
 
 			var got kueuealpha.CapacityProvider

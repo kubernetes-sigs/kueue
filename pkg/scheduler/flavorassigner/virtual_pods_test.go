@@ -21,16 +21,19 @@ import (
 	"testing"
 
 	"github.com/google/go-cmp/cmp"
+	"github.com/google/go-cmp/cmp/cmpopts"
 	corev1 "k8s.io/api/core/v1"
 
 	kueue "sigs.k8s.io/kueue/apis/kueue/v1beta2"
 	"sigs.k8s.io/kueue/pkg/constants"
+	"sigs.k8s.io/kueue/pkg/podset"
 	utiltesting "sigs.k8s.io/kueue/pkg/util/testing"
 	utiltestingapi "sigs.k8s.io/kueue/pkg/util/testing/v1beta2"
 	"sigs.k8s.io/kueue/pkg/workload"
 )
 
 func TestCandidateVirtualPods(t *testing.T) {
+	errPodSet := errors.New("podset failure")
 	ctx, log := utiltesting.ContextWithLog(t)
 	cq, _ := newBookmarkSnapshot(ctx, t, log, "10", "0", kueue.FlavorFungibility{})
 
@@ -113,7 +116,7 @@ func TestCandidateVirtualPods(t *testing.T) {
 		wantLabels         map[string]string
 		wantAnnotations    map[string]string
 		wantTolerationsLen int
-		wantErr            bool
+		wantErr            error
 	}{
 		"creates candidate pods for assigned count with ready updates and flavor labels": {
 			workload: wlInfo,
@@ -164,7 +167,7 @@ func TestCandidateVirtualPods(t *testing.T) {
 					},
 				},
 			},
-			wantErr: true,
+			wantErr: podset.ErrInvalidPodSetUpdate,
 		},
 		"returns error for non-TAS podset": {
 			workload: wlInfo,
@@ -180,7 +183,7 @@ func TestCandidateVirtualPods(t *testing.T) {
 					},
 				},
 			},
-			wantErr: true,
+			wantErr: ErrNoTASFlavorAssigned,
 		},
 		"returns error when podset is failing": {
 			workload: wlInfo,
@@ -189,21 +192,21 @@ func TestCandidateVirtualPods(t *testing.T) {
 					{
 						Name:   kueue.DefaultPodSetName,
 						Count:  1,
-						Status: Status{err: errors.New("podset failure")},
+						Status: Status{err: errPodSet},
 					},
 				},
 			},
-			wantErr: true,
+			wantErr: errPodSet,
 		},
 	}
 
 	for name, tc := range cases {
 		t.Run(name, func(t *testing.T) {
 			pods, err := tc.assignment.CandidateVirtualPods(tc.workload, cq, nil)
-			if (err != nil) != tc.wantErr {
-				t.Fatalf("CandidateVirtualPods() error = %v, wantErr %v", err, tc.wantErr)
+			if diff := cmp.Diff(tc.wantErr, err, cmpopts.EquateErrors()); diff != "" {
+				t.Fatalf("CandidateVirtualPods() error (-want,+got):\n%s", diff)
 			}
-			if tc.wantErr {
+			if err != nil {
 				return
 			}
 

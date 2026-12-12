@@ -23,6 +23,7 @@ import (
 	"errors"
 	"fmt"
 	"reflect"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -1805,7 +1806,7 @@ func TestEquivalentToWorkload(t *testing.T) {
 		job          GenericJob
 		wl           *kueue.Workload
 		want         bool
-		wantErr      bool
+		wantErr      error
 	}{
 		"no controller owner reference (previously panicked)": {
 			job: baseJob(),
@@ -1985,7 +1986,7 @@ func TestEquivalentToWorkload(t *testing.T) {
 			wl: baseWl.Clone().Name("owned").
 				ControllerReference(testGVK, testJobName, testJobUID).
 				Obj(),
-			wantErr: true,
+			wantErr: strconv.ErrSyntax,
 		},
 		"custom equivalence options: WithIgnoreTopologyIndexLabels matches missing index on workload": {
 			job:  &jobWithCustomEquivalence{Job: tasJob, options: []equality.ComparePodSetsOption{equality.WithIgnoreTopologyIndexLabels()}},
@@ -2041,14 +2042,11 @@ func TestEquivalentToWorkload(t *testing.T) {
 			cl := utiltesting.NewClientBuilder(batchv1.AddToScheme, kueue.AddToScheme).Build()
 
 			got, err := EquivalentToWorkload(ctx, cl, tc.job, tc.wl)
-			if tc.wantErr {
-				if err == nil {
-					t.Fatalf("EquivalentToWorkload expected error, got nil (result %t)", got)
-				}
-				return
+			if diff := cmp.Diff(tc.wantErr, err, cmpopts.EquateErrors()); diff != "" {
+				t.Fatalf("EquivalentToWorkload() error (-want,+got):\n%s", diff)
 			}
 			if err != nil {
-				t.Fatalf("EquivalentToWorkload returned error: %v", err)
+				return
 			}
 			if got != tc.want {
 				t.Errorf("EquivalentToWorkload = %t, want %t", got, tc.want)

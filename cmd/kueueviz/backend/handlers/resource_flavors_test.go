@@ -23,6 +23,7 @@ import (
 	"testing"
 
 	"github.com/google/go-cmp/cmp"
+	"github.com/google/go-cmp/cmp/cmpopts"
 	authorizationv1 "k8s.io/api/authorization/v1"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
@@ -47,12 +48,13 @@ func makeNode(name string, labels map[string]string) *corev1.Node {
 }
 
 func TestFetchResourceFlavors(t *testing.T) {
+	errList := errors.New("boom")
 	tests := map[string]struct {
 		objs           []ctrlclient.Object
 		funcs          *interceptor.Funcs
 		wantNames      []string
 		wantNodeLabels map[string]map[string]any
-		wantErr        bool
+		wantErr        error
 	}{
 		"no flavors returns nil": {},
 		"returns every flavor": {
@@ -67,8 +69,8 @@ func TestFetchResourceFlavors(t *testing.T) {
 			},
 		},
 		"list error is returned": {
-			funcs:   listErrorFuncs(errors.New("boom")),
-			wantErr: true,
+			funcs:   listErrorFuncs(errList),
+			wantErr: errList,
 		},
 	}
 
@@ -77,10 +79,10 @@ func TestFetchResourceFlavors(t *testing.T) {
 			h := New(newFakeClient(t, tc.funcs, tc.objs...), nil, nil)
 
 			got, err := h.fetchResourceFlavors(t.Context())
-			if (err != nil) != tc.wantErr {
-				t.Fatalf("fetchResourceFlavors() error = %v, wantErr %v", err, tc.wantErr)
+			if diff := cmp.Diff(tc.wantErr, err, cmpopts.EquateErrors()); diff != "" {
+				t.Fatalf("fetchResourceFlavors() error (-want,+got):\n%s", diff)
 			}
-			if tc.wantErr {
+			if err != nil {
 				return
 			}
 
