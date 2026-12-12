@@ -1755,8 +1755,10 @@ func RecordWaitForPodsReadyUpdateEvent(r events.EventRecorder, obj client.Object
 	case WaitForPodsReadyEventInvalid:
 		// Parse again for the reason; obj is unchanged since SyncWaitForPodsReady rejected it.
 		_, err := waitforpodsready.ParseValidWaitForPodsReady(obj)
+		// The error quotes the whole annotation, so the message can exceed the Event size limit.
+		msg := fmt.Sprintf("Ignored invalid WaitForPodsReady annotation: %v", err)
 		r.Eventf(obj, nil, corev1.EventTypeWarning, ReasonInvalidWaitForPodsReady, ReasonInvalidWaitForPodsReady,
-			"Ignored invalid WaitForPodsReady annotation: %v", err)
+			"%s", api.TruncateEventMessage(msg))
 	case WaitForPodsReadyEventCleared:
 		r.Eventf(obj, nil, corev1.EventTypeNormal, ReasonUpdatedWorkload, ReasonUpdatedWorkload,
 			"Cleared workload WaitForPodsReady")

@@ -17,6 +17,7 @@ limitations under the License.
 package jobframework
 
 import (
+	"strings"
 	"testing"
 
 	"github.com/google/go-cmp/cmp"
@@ -27,6 +28,7 @@ import (
 	kueue "sigs.k8s.io/kueue/apis/kueue/v1beta2"
 	controllerconsts "sigs.k8s.io/kueue/pkg/controller/constants"
 	"sigs.k8s.io/kueue/pkg/features"
+	"sigs.k8s.io/kueue/pkg/util/api"
 	utiltesting "sigs.k8s.io/kueue/pkg/util/testing"
 	utiltestingapi "sigs.k8s.io/kueue/pkg/util/testing/v1beta2"
 	testingjob "sigs.k8s.io/kueue/pkg/util/testingjobs/job"
@@ -38,6 +40,7 @@ func TestUpdateWaitForPodsReady(t *testing.T) {
 		namespace = "ns"
 	)
 	workloadName := jobName
+	longValue := strings.Repeat("x", 2048)
 
 	cases := map[string]struct {
 		// workload is the state stored in the API server before the call.
@@ -224,6 +227,21 @@ func TestUpdateWaitForPodsReady(t *testing.T) {
 				EventType: corev1.EventTypeWarning,
 				Reason:    ReasonInvalidWaitForPodsReady,
 				Message:   `Ignored invalid WaitForPodsReady annotation: metadata.annotations[kueue.x-k8s.io/wait-for-pods-ready]: Invalid value: "{\"timeoutSeconds\":60,\"recoveryTimeoutSeconds\":-1}": recoveryTimeoutSeconds must be greater than 0 seconds`,
+			},
+		},
+		"job annotation with a long invalid value gets a truncated warning; spec unchanged": {
+			workload: utiltestingapi.MakeWorkload(workloadName, namespace).
+				Obj(),
+			job: testingjob.MakeJob(jobName, namespace).
+				SetAnnotation(controllerconsts.WaitForPodsReadyAnnotation, `{"unknown":"`+longValue+`"}`).
+				Obj(),
+			wantSpec: nil,
+			wantEvent: &utiltesting.EventRecord{
+				Key:       types.NamespacedName{Namespace: namespace, Name: jobName},
+				EventType: corev1.EventTypeWarning,
+				Reason:    ReasonInvalidWaitForPodsReady,
+				Message: api.TruncateEventMessage(`Ignored invalid WaitForPodsReady annotation: metadata.annotations[kueue.x-k8s.io/wait-for-pods-ready]: Invalid value: "{\"unknown\":\"` +
+					longValue + `\"}": at least one of timeoutSeconds or recoveryTimeoutSeconds must be set`),
 			},
 		},
 	}
