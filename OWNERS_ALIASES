@@ -57,6 +57,8 @@ aliases:
     - mbobrovskyi
   pod-integration-reviewers:
     - vladikkuzn
+  ray-integration-reviewers:
+    - kevin85421
   ray-integration-approvers:
     - mbobrovskyi
   statefulset-integration-approvers:

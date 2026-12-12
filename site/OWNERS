@@ -32,3 +32,11 @@ filters:
   "^content/en/docs/(concepts|tasks)/.*topology[^/]*\\.md$":
     reviewers:
       - tas-reviewers
+
+  "^content/en/docs/tasks/run/(ray(jobs|clusters|services)\\.md|multikueue/kuberay\\.md)$":
+    reviewers:
+      - ray-integration-reviewers
+
+  "^static/examples/jobs/ray-[^/]*\\.yaml$":
+    reviewers:
+      - ray-integration-reviewers
