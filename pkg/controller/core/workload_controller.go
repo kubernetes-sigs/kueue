@@ -137,6 +137,11 @@ func isDRAInadmissibleReason(reason string) bool {
 	return reason == kueue.WorkloadInadmissible || reason == kueue.WorkloadDRAResourcesUnresolved
 }
 
+func isHeldBackByDRA(wl *kueue.Workload) bool {
+	cond := apimeta.FindStatusCondition(wl.Status.Conditions, kueue.WorkloadRequeued)
+	return cond != nil && cond.Status == metav1.ConditionFalse && isDRAInadmissibleReason(cond.Reason)
+}
+
 func draConditionReasonsWithLegacyFallback() (quotaReservedReason, requeuedReason string) {
 	return workload.UnadmittedWorkloadReasonWithFallback(
 			kueue.WorkloadQuotaReservedReasonDRAResourcesUnresolved,
@@ -221,8 +226,7 @@ func (r *WorkloadReconciler) handleDRA(ctx context.Context, wl *kueue.Workload) 
 	// persist Requeued=True now that DRA processing succeeded so the scheduler can pick it up.
 	// Non-DRA reasons (e.g. PodsReadyTimeout) are left untouched for the backoff path to handle.
 	var conditionsChanged bool
-	requeuedCond := apimeta.FindStatusCondition(wl.Status.Conditions, kueue.WorkloadRequeued)
-	if requeuedCond != nil && requeuedCond.Status == metav1.ConditionFalse && isDRAInadmissibleReason(requeuedCond.Reason) {
+	if isHeldBackByDRA(wl) {
 		if err := workloadpatching.PatchAdmissionStatus(ctx, r.client, wl, r.clock, func(wl *kueue.Workload) (bool, error) {
 			conditionsChanged = workload.SetRequeuedCondition(wl, kueue.WorkloadDRAResourcesResolved, "DRA resources were resolved after a previous inadmissible marking", true)
 			return conditionsChanged, nil
@@ -2175,6 +2179,7 @@ func (r *WorkloadReconciler) SetupWithManager(mgr ctrl.Manager, cfg *config.Conf
 	deh := &draEventHandler{}
 	dch := &deviceClassHandler{r: r}
 	rcth := &resourceClaimTemplateHandler{r: r}
+	rsh := &resourceSliceHandler{r: r}
 	weh := &workloadEventHandler{r: r}
 	workloadSource := &workloadEventSource{
 		SyncingSource: r.cache.TrackInitialSync(source.TypedKind(mgr.GetCache(), &kueue.Workload{}, weh)),
@@ -2201,6 +2206,9 @@ func (r *WorkloadReconciler) SetupWithManager(mgr ctrl.Manager, cfg *config.Conf
 		} else {
 			bld = bld.Watches(&resourcev1.DeviceClass{}, dch).
 				Watches(&resourcev1.ResourceClaimTemplate{}, rcth)
+		}
+		if r.resourceSliceAPIAvailable {
+			bld = bld.Watches(&resourcev1.ResourceSlice{}, rsh)
 		}
 	}
 	return bld.Complete(WithLeadingManager(mgr, r, &kueue.Workload{}, cfg))
@@ -2675,6 +2683,47 @@ func (h *resourceClaimTemplateHandler) requeuePendingWorkloadsUsing(ctx context.
 			continue
 		}
 		log.V(3).Info("Requeuing workload after its ResourceClaimTemplate was created", "workload", klog.KObj(w))
+		q.AddAfter(reconcile.Request{Name: w.Name, Namespace: w.Namespace}, time.Second)
+	}
+}
+
+// resourceSliceHandler requeues Workloads held back by DRA when devices are published.
+type resourceSliceHandler struct {
+	r *WorkloadReconciler
+}
+
+var _ handler.EventHandler = (*resourceSliceHandler)(nil)
+
+func (h *resourceSliceHandler) Create(ctx context.Context, e event.CreateEvent, q workqueue.TypedRateLimitingInterface[reconcile.Request]) {
+	h.requeueDRAInadmissibleWorkloads(ctx, q, e.Object)
+}
+
+// Update acts only on spec changes, which bump the generation.
+func (h *resourceSliceHandler) Update(ctx context.Context, e event.UpdateEvent, q workqueue.TypedRateLimitingInterface[reconcile.Request]) {
+	if e.ObjectOld.GetGeneration() != e.ObjectNew.GetGeneration() {
+		h.requeueDRAInadmissibleWorkloads(ctx, q, e.ObjectNew)
+	}
+}
+
+func (h *resourceSliceHandler) Delete(_ context.Context, _ event.DeleteEvent, _ workqueue.TypedRateLimitingInterface[reconcile.Request]) {
+}
+
+func (h *resourceSliceHandler) Generic(_ context.Context, _ event.GenericEvent, _ workqueue.TypedRateLimitingInterface[reconcile.Request]) {
+}
+
+func (h *resourceSliceHandler) requeueDRAInadmissibleWorkloads(ctx context.Context, q workqueue.TypedRateLimitingInterface[reconcile.Request], slice client.Object) {
+	log := h.r.logger().WithValues("resourceSlice", klog.KObj(slice))
+	lst := kueue.WorkloadList{}
+	if err := h.r.client.List(ctx, &lst, client.MatchingFields{indexer.WorkloadQuotaReservedKey: string(metav1.ConditionFalse)}); err != nil {
+		log.Error(err, "Could not list pending workloads")
+		return
+	}
+	for i := range lst.Items {
+		w := &lst.Items[i]
+		if !isHeldBackByDRA(w) {
+			continue
+		}
+		log.V(3).Info("Requeuing workload held back by DRA after a ResourceSlice change", "workload", klog.KObj(w))
 		q.AddAfter(reconcile.Request{Name: w.Name, Namespace: w.Namespace}, time.Second)
 	}
 }
