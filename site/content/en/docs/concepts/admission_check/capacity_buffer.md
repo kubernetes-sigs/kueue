@@ -174,8 +174,10 @@ The CapacityBuffer admission check is alpha. In this version:
   [`waitForPodsReady`](/docs/tasks/manage/setup_wait_for_pods_ready/), which is enabled by default with a 30 minute timeout, evicts such a Workload and deletes its CapacityBuffers.
 
 Before you disable the `CapacityBufferACC` feature gate, remove the CapacityBuffer admission checks from your ClusterQueues.
-With the gate disabled, Kueue does not run the CapacityBuffer controller, so it neither updates these checks nor removes the
-`kueue.x-k8s.io/capacity-buffer` scheduling gate from Pods. Remove the gate from such Pods by hand.
+With the gate disabled, Kueue does not run the CapacityBuffer controller.
+It marks these checks inactive with the reason `FeatureGateDisabled`, so their ClusterQueues stop admitting new Workloads.
+Workloads that already reserved quota keep it.
+Kueue does not remove the `kueue.x-k8s.io/capacity-buffer` scheduling gate from Pods. Remove the gate from such Pods by hand.
 
 ## Example
 

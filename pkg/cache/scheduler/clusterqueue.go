@@ -510,7 +510,10 @@ func (c *clusterQueue) updateWithAdmissionChecks(log logr.Logger, checks map[kue
 		if ac, found := checks[acName]; !found {
 			missing = append(missing, acName)
 		} else {
-			if !ac.Active {
+			// With the CapacityBufferACC feature gate disabled, the CapacityBuffer controller
+			// does not run, so its checks are inactive even while their Active condition is
+			// still True, for example right after Kueue restarts with the gate disabled.
+			if !ac.Active || (ac.Controller == kueuealpha.CapacityBufferControllerName && !features.Enabled(features.CapacityBufferACC)) {
 				inactive = append(inactive, acName)
 			}
 			if ac.Controller == kueue.ProvisioningRequestControllerName {
