@@ -1903,6 +1903,11 @@ func shouldRequeueInadmissibleWorkloads(
 		return true
 	}
 
+	// A change to the predecessor's cluster can unblock a queued replacement.
+	if workload.IsElasticWorkload(objectNew) && !ptr.Equal(objectOld.Status.ClusterName, objectNew.Status.ClusterName) {
+		return true
+	}
+
 	if features.Enabled(features.ElasticJobsViaWorkloadSlices) &&
 		workloadslicing.ScaledDown(
 			workload.ExtractPodSetCountsFromWorkload(objectOld),

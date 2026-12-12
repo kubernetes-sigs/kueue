@@ -34,6 +34,7 @@ import (
 	"k8s.io/apimachinery/pkg/util/sets"
 	"k8s.io/klog/v2"
 	"k8s.io/utils/clock"
+	"k8s.io/utils/ptr"
 	ctrl "sigs.k8s.io/controller-runtime"
 
 	configapi "sigs.k8s.io/kueue/apis/config/v1beta2"
@@ -55,16 +56,17 @@ import (
 type RequeueReason string
 
 const (
-	RequeueReasonFailedAfterNomination  RequeueReason = "FailedAfterNomination"
-	RequeueReasonNamespaceMismatch      RequeueReason = "NamespaceMismatch"
-	RequeueReasonGeneric                RequeueReason = ""
-	RequeueReasonPreemptionGated        RequeueReason = "PreemptionGated"
-	RequeueReasonPendingPreemption      RequeueReason = "PendingPreemption"
-	RequeueReasonPendingMigration       RequeueReason = "PendingMigration"
-	RequeueReasonPreemptionFailed       RequeueReason = "PreemptionFailed"
-	RequeueReasonNoFit                  RequeueReason = "NoFit"
-	RequeueReasonPreemptionNoCandidates RequeueReason = "PreemptionNoCandidates"
-	RequeueReasonSnapshotFailed         RequeueReason = "SnapshotFailed"
+	RequeueReasonFailedAfterNomination      RequeueReason = "FailedAfterNomination"
+	RequeueReasonNamespaceMismatch          RequeueReason = "NamespaceMismatch"
+	RequeueReasonReplacementClusterMismatch RequeueReason = "ReplacementClusterMismatch"
+	RequeueReasonGeneric                    RequeueReason = ""
+	RequeueReasonPreemptionGated            RequeueReason = "PreemptionGated"
+	RequeueReasonPendingPreemption          RequeueReason = "PendingPreemption"
+	RequeueReasonPendingMigration           RequeueReason = "PendingMigration"
+	RequeueReasonPreemptionFailed           RequeueReason = "PreemptionFailed"
+	RequeueReasonNoFit                      RequeueReason = "NoFit"
+	RequeueReasonPreemptionNoCandidates     RequeueReason = "PreemptionNoCandidates"
+	RequeueReasonSnapshotFailed             RequeueReason = "SnapshotFailed"
 )
 
 // QuotaReservedReason represents the reason for the WorkloadQuotaReserved condition
@@ -401,9 +403,11 @@ func (c *ClusterQueue) PushOrUpdate(wInfo *workload.Info) {
 		specChangedSinceEval := oldInfo.LastEvaluatedGeneration != 0 &&
 			wInfo.Obj.Generation != oldInfo.LastEvaluatedGeneration
 
+		clusterAssignmentChanged := workload.IsElasticWorkload(wInfo.Obj) &&
+			!ptr.Equal(oldInfo.Obj.Status.ClusterName, wInfo.Obj.Status.ClusterName)
 		// Update in place if the workload didn't change to potentially become admissible,
 		// unless Eviction/Requeued status changed which can affect queue order.
-		if !specChangedSinceEval &&
+		if !specChangedSinceEval && !clusterAssignmentChanged &&
 			equality.Semantic.DeepEqual(oldInfo.Obj.Spec, wInfo.Obj.Spec) &&
 			equality.Semantic.DeepEqual(oldInfo.Obj.Status.ReclaimablePods, wInfo.Obj.Status.ReclaimablePods) &&
 			equality.Semantic.DeepEqual(oldInfo.Obj.Status.RequeueState, wInfo.Obj.Status.RequeueState) &&
@@ -852,7 +856,7 @@ func (c *ClusterQueue) RequeueIfNotPresent(ctx context.Context, wInfo *workload.
 	log := ctrl.LoggerFrom(ctx)
 	var immediate bool
 	if c.queueingStrategy == kueue.StrictFIFO {
-		immediate = reason != RequeueReasonNamespaceMismatch
+		immediate = reason != RequeueReasonNamespaceMismatch && reason != RequeueReasonReplacementClusterMismatch
 	} else {
 		immediate = reason == RequeueReasonFailedAfterNomination ||
 			reason == RequeueReasonSnapshotFailed ||
