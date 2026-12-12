@@ -18,6 +18,7 @@ package statefulset
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"time"
 
@@ -287,9 +288,9 @@ func findWorkload(ctx context.Context, c client.Client, sts *appsv1.StatefulSet)
 func (r *Reconciler) reconcileWorkload(ctx context.Context, sts *appsv1.StatefulSet, wl *kueue.Workload) (time.Duration, error) {
 	replicas := ptr.Deref(sts.Spec.Replicas, 1)
 	queueName := jobframework.QueueNameForObject(sts)
+	_, isMultiKueueRemote := sts.Labels[kueue.MultiKueueOriginLabel]
 
 	if wl == nil {
-		_, isMultiKueueRemote := sts.Labels[kueue.MultiKueueOriginLabel]
 		if replicas > 0 && (queueName != "" || r.manageJobsWithoutQueueName) && !isMultiKueueRemote {
 			return 0, r.createPrebuiltWorkload(ctx, sts)
 		}
@@ -382,17 +383,34 @@ func (r *Reconciler) reconcileWorkload(ctx context.Context, sts *appsv1.Stateful
 	if waitForPodsReadyEvent != jobframework.WaitForPodsReadyEventNone {
 		jobframework.RecordWaitForPodsReadyUpdateEvent(r.record, sts, wl, waitForPodsReadyEvent)
 	}
+
+	var priorityErr error
+	if !isMultiKueueRemote {
+		priorityErr = jobframework.UpdateWorkloadPriority(ctx, r.client, r.record, sts, nil, wl)
+	}
+
+	// Putting the workload on hold at scale-down is independent of the priority
+	// result: the workload is leaving admission either way.
 	if shouldPutOnHold {
 		hasActivePods, recheckAfter, err := r.hasActiveOwnedPods(ctx, sts, time.Now())
 		if err != nil {
-			return 0, err
+			return 0, errors.Join(priorityErr, err)
 		}
 		if hasActivePods {
 			ctrl.LoggerFrom(ctx).V(4).Info("Waiting for active StatefulSet Pods before putting Workload on hold",
 				"statefulSet", klog.KObj(sts), "workload", klog.KObj(wl))
+			// Do not return priorityErr here: Reconcile drops RequeueAfter on error,
+			// and the recheck runs the priority sync again.
 			return recheckAfter, nil
 		}
-		return 0, r.putWorkloadOnHold(ctx, wl)
+		return 0, errors.Join(priorityErr, r.putWorkloadOnHold(ctx, wl))
+	}
+
+	// Scale-up must wait: clearing OnHold after a failed priority sync would
+	// send the workload back into admission carrying the old priority, and the
+	// retry cannot repair it because the hold is already gone.
+	if priorityErr != nil {
+		return 0, priorityErr
 	}
 
 	if shouldClearOnHold {
