@@ -3119,13 +3119,16 @@ func TestSnapshotAddRemoveWorkloadWithLendingLimit(t *testing.T) {
 	}
 }
 
-type stubSimulatorFactory struct{}
+type stubSimulatorFactory struct {
+	calls int
+}
 
 type stubSchedulerSimulator struct {
 	simulator.SchedulerSimulator
 }
 
 func (s *stubSimulatorFactory) NewSimulator(_ context.Context, _ []*corev1.Node, _ *podtracker.Tracker, _ ...simulator.Option) (simulator.SchedulerSimulator, error) {
+	s.calls++
 	return &stubSchedulerSimulator{}, nil
 }
 
@@ -3180,7 +3183,11 @@ func TestSnapshotWrapsTheDeviceCheckOnEitherSimulator(t *testing.T) {
 			if tc.planner != "" {
 				addSimulatorTestClusterQueues(ctx, t, log, cache, simulatorTestClusterQueue{name: "cq", tas: true, planner: tc.planner})
 			}
-			snap, err := cache.Snapshot(ctx)
+			var snapOpts []SnapshotOption
+			if sliEnabled {
+				snapOpts = append(snapOpts, WithSchedulerSimulator())
+			}
+			snap, err := cache.Snapshot(ctx, snapOpts...)
 			if err != nil {
 				t.Fatalf("Snapshot() returned error: %v", err)
 			}
@@ -3304,7 +3311,7 @@ func TestSnapshotSetsUpOnlyTheNeededSimulators(t *testing.T) {
 			ctx, log := utiltesting.ContextWithLog(t)
 			cache := New(utiltesting.NewFakeClient(), WithSimulatorFactory(&stubSimulatorFactory{}))
 			addSimulatorTestClusterQueues(ctx, t, log, cache, tc.cqs...)
-			snap, err := cache.Snapshot(ctx)
+			snap, err := cache.Snapshot(ctx, WithSchedulerSimulator())
 			if err != nil {
 				t.Fatalf("Snapshot() returned error: %v", err)
 			}
@@ -3323,16 +3330,137 @@ func TestSnapshotErrorsWhenSimulatorNotConfigured(t *testing.T) {
 	ctx, log := utiltesting.ContextWithLog(t)
 
 	cache := New(utiltesting.NewFakeClient())
-	if _, err := cache.Snapshot(ctx); err != nil {
+	if _, err := cache.Snapshot(ctx, WithSchedulerSimulator()); err != nil {
 		t.Fatalf("Snapshot() without a ClusterQueue which needs a simulator returned error: %v", err)
 	}
 	addSimulatorTestClusterQueues(ctx, t, log, cache, simulatorTestClusterQueue{name: "cq", tas: true})
-	snap, err := cache.Snapshot(ctx)
+	snap, err := cache.Snapshot(ctx, WithSchedulerSimulator())
 	if err == nil {
 		t.Fatalf("Snapshot() returned nil error, want error; snap = %v", snap)
 	}
 	if want := "scheduler-library simulator not configured"; err.Error() != want {
 		t.Errorf("Snapshot() error = %q, want %q", err.Error(), want)
+	}
+}
+
+func TestSnapshotWithSchedulerSimulator(t *testing.T) {
+	cases := map[string]struct {
+		featureGates      map[featuregate.Feature]bool
+		planner           kueue.AssignmentPlannerName
+		withFactory       bool
+		withSimulator     bool
+		wantShallow       bool
+		wantDeep          bool
+		wantNewSimCalls   int
+		wantNativeWrapped bool
+	}{
+		"without option, shallow simulator is skipped": {
+			featureGates: map[featuregate.Feature]bool{
+				features.SchedulerLibraryIntegration: true,
+			},
+			planner:         kueue.KubeSchedulerShallowIntegration,
+			withFactory:     true,
+			wantNewSimCalls: 0,
+		},
+		"without option, deep simulator is skipped": {
+			featureGates: map[featuregate.Feature]bool{
+				features.SchedulerLibraryIntegration:     true,
+				features.SchedulerLibraryDeepIntegration: true,
+			},
+			planner:         kueue.KubeSchedulerDeepIntegration,
+			withFactory:     true,
+			wantNewSimCalls: 0,
+		},
+		"with WithSchedulerSimulator, shallow simulator is initialized": {
+			featureGates: map[featuregate.Feature]bool{
+				features.SchedulerLibraryIntegration: true,
+			},
+			planner:         kueue.KubeSchedulerShallowIntegration,
+			withFactory:     true,
+			withSimulator:   true,
+			wantShallow:     true,
+			wantNewSimCalls: 1,
+		},
+		"with WithSchedulerSimulator, deep simulator is initialized": {
+			featureGates: map[featuregate.Feature]bool{
+				features.SchedulerLibraryIntegration:     true,
+				features.SchedulerLibraryDeepIntegration: true,
+			},
+			planner:         kueue.KubeSchedulerDeepIntegration,
+			withFactory:     true,
+			withSimulator:   true,
+			wantDeep:        true,
+			wantNewSimCalls: 1,
+		},
+		"with WithSchedulerSimulator and SchedulerLibraryIntegration disabled, simulator is skipped": {
+			featureGates: map[featuregate.Feature]bool{
+				features.SchedulerLibraryIntegration: false,
+			},
+			planner:         kueue.KubeSchedulerShallowIntegration,
+			withFactory:     true,
+			withSimulator:   true,
+			wantNewSimCalls: 0,
+		},
+		"without option and nil factory, snapshot succeeds": {
+			featureGates: map[featuregate.Feature]bool{
+				features.SchedulerLibraryIntegration: true,
+			},
+			planner:         kueue.KubeSchedulerShallowIntegration,
+			withFactory:     false,
+			wantNewSimCalls: 0,
+		},
+		"without option and DRA enabled, only NativeNodeEvaluator is wrapped": {
+			featureGates: map[featuregate.Feature]bool{
+				features.SchedulerLibraryIntegration: true,
+				features.KueueDRADeviceFeasibility:   true,
+			},
+			planner:           kueue.KubeSchedulerShallowIntegration,
+			withFactory:       true,
+			wantNewSimCalls:   0,
+			wantNativeWrapped: true,
+		},
+	}
+
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			features.SetFeatureGatesDuringTest(t, tc.featureGates)
+			ctx, log := utiltesting.ContextWithLog(t)
+
+			var cacheOpts []Option
+			var factory *stubSimulatorFactory
+			if tc.withFactory {
+				factory = &stubSimulatorFactory{}
+				cacheOpts = append(cacheOpts, WithSimulatorFactory(factory))
+			}
+			cache := New(utiltesting.NewFakeClient(), cacheOpts...)
+			addSimulatorTestClusterQueues(ctx, t, log, cache, simulatorTestClusterQueue{name: "cq", tas: true, planner: tc.planner})
+
+			var snapOpts []SnapshotOption
+			if tc.withSimulator {
+				snapOpts = append(snapOpts, WithSchedulerSimulator())
+			}
+			snap, err := cache.Snapshot(ctx, snapOpts...)
+			if err != nil {
+				t.Fatalf("Snapshot() returned unexpected error: %v", err)
+			}
+			if got := snap.ShallowSimulator != nil; got != tc.wantShallow {
+				t.Errorf("snapshot ShallowSimulator set = %v, want %v", got, tc.wantShallow)
+			}
+			if got := snap.DeepSimulator != nil; got != tc.wantDeep {
+				t.Errorf("snapshot DeepSimulator set = %v, want %v", got, tc.wantDeep)
+			}
+			if factory != nil {
+				if diff := cmp.Diff(tc.wantNewSimCalls, factory.calls); diff != "" {
+					t.Errorf("NewSimulator call count mismatch (-want,+got):\n%s", diff)
+				}
+			}
+			isDRAWrapped := func(v any) bool {
+				return v != nil && reflect.TypeOf(v).Elem().PkgPath() == "sigs.k8s.io/kueue/pkg/cache/scheduler/dra"
+			}
+			if got := isDRAWrapped(snap.NativeNodeEvaluator); got != tc.wantNativeWrapped {
+				t.Errorf("snapshot NativeNodeEvaluator wrapped by DRA checker = %v, want %v", got, tc.wantNativeWrapped)
+			}
+		})
 	}
 }
 
