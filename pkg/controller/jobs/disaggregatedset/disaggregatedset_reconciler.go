@@ -28,6 +28,7 @@ import (
 	"golang.org/x/sync/errgroup"
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	apimeta "k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/labels"
@@ -414,7 +415,9 @@ func (r *Reconciler) recoverWorkload(ctx context.Context, ds *disaggregatedsetv1
 			if !pod.DeletionTimestamp.IsZero() {
 				return nil
 			}
-			if err := r.client.Delete(ctx, pod); client.IgnoreNotFound(err) != nil {
+			// A UID conflict means the StatefulSet has already replaced the listed Pod.
+			err := r.client.Delete(ctx, pod, client.Preconditions{UID: &pod.UID})
+			if client.IgnoreNotFound(err) != nil && !apierrors.IsConflict(err) {
 				return fmt.Errorf("deleting Pod %s of slice %d: %w", klog.KObj(pod), sw.slice, err)
 			}
 			return nil
