@@ -101,13 +101,7 @@ golangci-lint: ## Download the pinned upstream golangci-lint binary if necessary
 
 .PHONY: golangci-lint-kal
 golangci-lint-kal: golangci-lint ## Build golangci-lint-kal from custom configuration.
-	# The custom builder runs in golangci-lint's module; keep Kueue's selected Go toolchain.
-	@identity=$$( { $(GO_CMD) env GOVERSION GOHOSTOS GOHOSTARCH; echo $(GOLANGCI_LINT_VERSION); cat hack/testing/kal-linter/.custom-gcl.yaml; $(GOLANGCI_LINT) version; } | cksum); \
-	marker="$(GOLANGCI_LINT_KAL).source-version"; \
-	if [ -x "$(GOLANGCI_LINT_KAL)" ] && [ -f "$$marker" ] && [ "$$(cat "$$marker")" = "$$identity" ]; then exit 0; fi; \
-	(cd hack/testing/kal-linter && $(NETWORK_INSTALL_RETRY) GOTOOLCHAIN=$(shell $(GO_CMD) env GOVERSION) $(GOLANGCI_LINT) custom --version $(GOLANGCI_LINT_VERSION)) && \
-	mv hack/testing/kal-linter/bin/golangci-lint-kube-api-linter "$(GOLANGCI_LINT_KAL)" && \
-	printf '%s\n' "$$identity" > "$$marker"
+	GO_CMD="$(GO_CMD)" bash $(PROJECT_DIR)/hack/tools-installer/kal.sh "$(GOLANGCI_LINT_KAL)" "$(GOLANGCI_LINT)" "$(GOLANGCI_LINT_VERSION)" $(NETWORK_INSTALL_RETRY)
 
 .PHONY: controller-gen
 controller-gen: ## Build and reuse the pinned controller-gen tool.
