@@ -924,9 +924,8 @@ func TestFairSharingPreemptionStrategy(t *testing.T) {
 				admittedWl("b1", "b", "1", 0),
 				admittedWl("b2", "b", "1", 0),
 			},
-			incoming:     incomingWl("3", 5),
-			targetCQ:     "a",
-			featureGates: map[featuregate.Feature]bool{features.FairSharingReevaluatePreemptionCandidates: true},
+			incoming: incomingWl("3", 5),
+			targetCQ: "a",
 			wantStrategies: []wantStrategy{
 				{Borrowing: true, Targets: []wantTarget{
 					{Workload: "/a1", Reason: kueue.InClusterQueueReason, CQ: "a"},
@@ -952,9 +951,8 @@ func TestFairSharingPreemptionStrategy(t *testing.T) {
 				admittedWl("b2", "b", "1", 0),
 				admittedWl("b3", "b", "1", 0),
 			},
-			incoming:     incomingWl("4", 5),
-			targetCQ:     "a",
-			featureGates: map[featuregate.Feature]bool{features.FairSharingReevaluatePreemptionCandidates: true},
+			incoming: incomingWl("4", 5),
+			targetCQ: "a",
 			wantStrategies: []wantStrategy{
 				{Borrowing: true, Targets: []wantTarget{
 					{Workload: "/a1", Reason: kueue.InClusterQueueReason, CQ: "a"},
@@ -975,9 +973,8 @@ func TestFairSharingPreemptionStrategy(t *testing.T) {
 				admittedWl("b1", "b", "1", 0),
 				admittedWl("b2", "b", "1", 0),
 			},
-			incoming:     incomingWl("3", 5),
-			targetCQ:     "a",
-			featureGates: map[featuregate.Feature]bool{features.FairSharingReevaluatePreemptionCandidates: true},
+			incoming: incomingWl("3", 5),
+			targetCQ: "a",
 			wantStrategies: []wantStrategy{
 				{Borrowing: true, Targets: []wantTarget{
 					{Workload: "/b1", Reason: kueue.InCohortReclamationReason, CQ: "b"},

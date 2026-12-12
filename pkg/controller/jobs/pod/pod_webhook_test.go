@@ -1252,9 +1252,6 @@ func TestValidateCreate(t *testing.T) {
 				Obj(),
 		},
 		"index-label annotation naming an absent label": {
-			featureGates: map[featuregate.Feature]bool{
-				features.TASRejectInvalidPodIndexLabel: true,
-			},
 			pod: testingpod.MakePod("test-pod", "test-ns").
 				GroupNameLabel("test-group").
 				GroupTotalCount("2").
@@ -1268,9 +1265,6 @@ func TestValidateCreate(t *testing.T) {
 			}.ToAggregate(),
 		},
 		"index-label annotation naming a label that holds no index": {
-			featureGates: map[featuregate.Feature]bool{
-				features.TASRejectInvalidPodIndexLabel: true,
-			},
 			pod: testingpod.MakePod("test-pod", "test-ns").
 				GroupNameLabel("test-group").
 				GroupTotalCount("2").
@@ -1285,9 +1279,6 @@ func TestValidateCreate(t *testing.T) {
 			}.ToAggregate(),
 		},
 		"index-label annotation naming an index outside the group": {
-			featureGates: map[featuregate.Feature]bool{
-				features.TASRejectInvalidPodIndexLabel: true,
-			},
 			pod: testingpod.MakePod("test-pod", "test-ns").
 				GroupNameLabel("test-group").
 				GroupTotalCount("2").
@@ -1302,9 +1293,6 @@ func TestValidateCreate(t *testing.T) {
 			}.ToAggregate(),
 		},
 		"index-label annotation naming a label that holds the index": {
-			featureGates: map[featuregate.Feature]bool{
-				features.TASRejectInvalidPodIndexLabel: true,
-			},
 			pod: testingpod.MakePod("test-pod", "test-ns").
 				GroupNameLabel("test-group").
 				GroupTotalCount("2").
@@ -1314,8 +1302,7 @@ func TestValidateCreate(t *testing.T) {
 		},
 		"index-label annotation naming an absent label, TAS disabled": {
 			featureGates: map[featuregate.Feature]bool{
-				features.TopologyAwareScheduling:       false,
-				features.TASRejectInvalidPodIndexLabel: true,
+				features.TopologyAwareScheduling: false,
 			},
 			pod: testingpod.MakePod("test-pod", "test-ns").
 				GroupNameLabel("test-group").

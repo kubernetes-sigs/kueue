@@ -1271,7 +1271,6 @@ func TestReconciler(t *testing.T) {
 			wantEvents: nil,
 		},
 		"should update tolerations on workload without quota reservation": {
-			featureGates: map[featuregate.Feature]bool{features.AllowAddingPodTemplateTolerations: true},
 			leaderWorkerSet: leaderworkerset.MakeLeaderWorkerSet(testLWS, testNS).
 				UID(testLWS).
 				Queue("queue").
@@ -1326,7 +1325,6 @@ func TestReconciler(t *testing.T) {
 			},
 		},
 		"should update tolerations on workload with quota reservation": {
-			featureGates: map[featuregate.Feature]bool{features.AllowAddingPodTemplateTolerations: true},
 			leaderWorkerSet: leaderworkerset.MakeLeaderWorkerSet(testLWS, testNS).
 				UID(testLWS).
 				Queue("queue").
@@ -1412,7 +1410,6 @@ func TestReconciler(t *testing.T) {
 			},
 		},
 		"should not update tolerations on workload of a MultiKueue remote leaderworkerset": {
-			featureGates: map[featuregate.Feature]bool{features.AllowAddingPodTemplateTolerations: true},
 			leaderWorkerSet: leaderworkerset.MakeLeaderWorkerSet(testLWS, testNS).
 				UID(testLWS).
 				Queue("queue").
@@ -3728,9 +3725,6 @@ func TestSyncWorkload(t *testing.T) {
 			wantWl:     baseWl.Clone().Queue("new-queue").Obj(),
 		},
 		"tolerations added when feature gate is enabled": {
-			featureGates: map[featuregate.Feature]bool{
-				features.AllowAddingPodTemplateTolerations: true,
-			},
 			lws:        leaderworkerset.MakeLeaderWorkerSet(testLWS, testNS).Queue("queue").WorkerTemplateSpecToleration(toleration).Obj(),
 			wl:         baseWl.Clone().Obj(),
 			wantResult: workloadSyncResult{updated: true, tolerationsUpdated: true},
@@ -3747,9 +3741,6 @@ func TestSyncWorkload(t *testing.T) {
 			wantWl: baseWl.Clone().Obj(),
 		},
 		"tolerations not synced on MultiKueue worker": {
-			featureGates: map[featuregate.Feature]bool{
-				features.AllowAddingPodTemplateTolerations: true,
-			},
 			lws:    leaderworkerset.MakeLeaderWorkerSet(testLWS, testNS).Queue("queue").Label(kueue.MultiKueueOriginLabel, "origin").WorkerTemplateSpecToleration(toleration).Obj(),
 			wl:     baseWl.Clone().Obj(),
 			wantWl: baseWl.Clone().Obj(),

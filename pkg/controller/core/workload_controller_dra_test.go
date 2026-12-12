@@ -622,8 +622,7 @@ func TestReconcileDRA(t *testing.T) {
 		},
 		"reconcile DRA firstAvailable alternatives of one count should be charged that count once and queued": {
 			featureGates: map[featuregate.Feature]bool{
-				features.KueueDRAIntegrationPrioritizedList: true,
-				features.MultiKueueOrchestratedPreemption:   false,
+				features.MultiKueueOrchestratedPreemption: false,
 			},
 			reconcilerOpts: []Option{WithDRAMapper(draMapper)},
 			workload:       wlWithFirstAvailable,
@@ -666,8 +665,7 @@ func TestReconcileDRA(t *testing.T) {
 		},
 		"reconcile DRA firstAvailable alternatives of different counts should be inadmissible": {
 			featureGates: map[featuregate.Feature]bool{
-				features.KueueDRAIntegrationPrioritizedList: true,
-				features.MultiKueueOrchestratedPreemption:   false,
+				features.MultiKueueOrchestratedPreemption: false,
 			},
 			reconcilerOpts: []Option{WithDRAMapper(draMapper)},
 			workload: utiltestingapi.MakeWorkload("wlWithUnequalFirstAvailable", "ns").
@@ -725,8 +723,7 @@ func TestReconcileDRA(t *testing.T) {
 		},
 		"reconcile DRA firstAvailable alternatives of different counts already inadmissible keeps the conditions": {
 			featureGates: map[featuregate.Feature]bool{
-				features.KueueDRAIntegrationPrioritizedList: true,
-				features.MultiKueueOrchestratedPreemption:   false,
+				features.MultiKueueOrchestratedPreemption: false,
 			},
 			reconcilerOpts: []Option{WithDRAMapper(draMapper)},
 			workload: utiltestingapi.MakeWorkload("wlWithUnequalFirstAvailable", "ns").
@@ -1173,8 +1170,7 @@ func TestReconcileDRA(t *testing.T) {
 		},
 		"reconcile DRA firstAvailable alternatives of different counts sets Requeued back to False when failing again with the same message after the resources were resolved": {
 			featureGates: map[featuregate.Feature]bool{
-				features.KueueDRAIntegrationPrioritizedList: true,
-				features.MultiKueueOrchestratedPreemption:   false,
+				features.MultiKueueOrchestratedPreemption: false,
 			},
 			reconcilerOpts: []Option{WithDRAMapper(draMapper)},
 			workload: utiltestingapi.MakeWorkload("wlWithUnequalFirstAvailable", "ns").

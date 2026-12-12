@@ -1532,7 +1532,6 @@ func TestValidateWorkloadUpdate(t *testing.T) {
 					kueue.PodSetAssignment{Name: "ps2"}).Obj(), now).Obj(),
 		},
 		"workload.podSets[].template.spec.tolerations can be added with AllowAddingPodTemplateTolerations": {
-			featureGates: map[featuregate.Feature]bool{features.AllowAddingPodTemplateTolerations: true},
 			before: utiltestingapi.MakeWorkload(testWorkloadName, testWorkloadNamespace).
 				PodSets(*utiltestingapi.MakePodSet("ps1", 3).
 					Toleration(corev1.Toleration{Key: "old", Operator: corev1.TolerationOpExists}).Obj()).
@@ -1546,7 +1545,6 @@ func TestValidateWorkloadUpdate(t *testing.T) {
 				Obj(),
 		},
 		"workload.podSets[].template.spec.tolerations cannot be removed with AllowAddingPodTemplateTolerations": {
-			featureGates: map[featuregate.Feature]bool{features.AllowAddingPodTemplateTolerations: true},
 			before: utiltestingapi.MakeWorkload(testWorkloadName, testWorkloadNamespace).
 				PodSets(*utiltestingapi.MakePodSet("ps1", 3).
 					Toleration(corev1.Toleration{Key: "old", Operator: corev1.TolerationOpExists}).

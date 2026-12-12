@@ -564,10 +564,7 @@ func TestReconciler(t *testing.T) {
 			},
 		},
 		"should copy configured labels and annotations into the created workload when CustomMetricLabels is enabled": {
-			wantEvents: createdWorkloadEvents,
-			featureGates: map[featuregate.Feature]bool{
-				features.CustomMetricLabels: true,
-			},
+			wantEvents:        createdWorkloadEvents,
 			labelKeysToCopy:   sets.New("toCopyKey"),
 			annotationsToCopy: sets.New("toCopyAnnotation"),
 			stsKey:            client.ObjectKey{Name: "sts", Namespace: "ns"},

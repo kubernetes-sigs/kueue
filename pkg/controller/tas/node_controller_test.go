@@ -1140,7 +1140,6 @@ func TestNodeFailureReconciler(t *testing.T) {
 			},
 		},
 		"Two Nodes missing with custom metric labels - workload evicted and metrics recorded": {
-			featureGates: map[featuregate.Feature]bool{features.CustomMetricLabels: true},
 			initObjs: []client.Object{
 				utiltestingapi.MakeClusterQueue("cq").Label("team", "team-a").Obj(),
 				utiltestingapi.MakeLocalQueue("lq", nsName).ClusterQueue("cq").Label("project", "proj-1").Obj(),
