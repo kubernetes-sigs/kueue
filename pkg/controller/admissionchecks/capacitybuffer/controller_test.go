@@ -267,8 +267,8 @@ func TestReconcile(t *testing.T) {
 		wantRequeueAfter   time.Duration
 		// wantGatedPods lists the Pods that keep CapacityBufferSchedulingGate,
 		// the other Pods must not have it.
-		wantGatedPods []string
-		wantErr       bool
+		wantGatedPods  []string
+		wantForeignErr *foreignObjectError
 	}{
 		"creates one buffer per podset requesting managed resources": {
 			workload:         baseWorkload.Clone().Obj(),
@@ -728,7 +728,7 @@ func TestReconcile(t *testing.T) {
 			workload:             baseWorkload.Clone().Obj(),
 			config:               gpuConfig,
 			foreignOwnedTemplate: true,
-			wantErr:              true,
+			wantForeignErr:       &foreignObjectError{kind: "PodTemplate", name: trainerBufferName},
 			wantCheck: kueue.AdmissionCheckState{Name: "check", State: kueue.CheckStatePending,
 				Message: fmt.Sprintf("PodTemplate %q already exists and is not owned by the workload", trainerBufferName)},
 			wantNoBuffers:       []string{trainerBufferName},
@@ -744,7 +744,7 @@ func TestReconcile(t *testing.T) {
 					Containers: []corev1.Container{{Name: "c", Image: "image"}},
 				}},
 			}},
-			wantErr: true,
+			wantForeignErr: &foreignObjectError{kind: "PodTemplate", name: trainerBufferName},
 			wantCheck: kueue.AdmissionCheckState{Name: "check", State: kueue.CheckStatePending,
 				Message: fmt.Sprintf("PodTemplate %q already exists and is not owned by the workload", trainerBufferName)},
 			wantNoBuffers:       []string{trainerBufferName},
@@ -756,7 +756,7 @@ func TestReconcile(t *testing.T) {
 			foreignBuffers: []*autoscaling.CapacityBuffer{
 				makeCapacityBuffer(trainerBufferName, "check", "trainer", now, provisioningCondition(metav1.ConditionTrue, ReasonFitsExistingCapacity)),
 			},
-			wantErr: true,
+			wantForeignErr: &foreignObjectError{kind: "CapacityBuffer", name: trainerBufferName},
 			wantCheck: kueue.AdmissionCheckState{Name: "check", State: kueue.CheckStatePending,
 				Message: fmt.Sprintf("CapacityBuffer %q already exists and is not owned by the workload", trainerBufferName)},
 			wantBuffers: map[string]int32{trainerBufferName: 0},
@@ -824,7 +824,11 @@ func TestReconcile(t *testing.T) {
 			}
 
 			res, err := controller.Reconcile(ctx, reconcile.Request{NamespacedName: client.ObjectKeyFromObject(tc.workload)})
-			if gotErr := err != nil; gotErr != tc.wantErr {
+			if tc.wantForeignErr != nil {
+				if gotErr, ok := errors.AsType[*foreignObjectError](err); !ok || *gotErr != *tc.wantForeignErr {
+					t.Fatalf("Reconcile() error = %v, want %v", err, tc.wantForeignErr)
+				}
+			} else if err != nil {
 				t.Fatalf("Unexpected reconcile error: %v", err)
 			}
 			if diff := cmp.Diff(tc.wantRequeueAfter, res.RequeueAfter); diff != "" {
