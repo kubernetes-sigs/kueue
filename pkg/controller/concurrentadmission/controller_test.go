@@ -3303,6 +3303,260 @@ func TestReconcile(t *testing.T) {
 	}
 }
 
+type cleanupRetryFixture struct {
+	r        *variantReconciler
+	req      reconcile.Request
+	now      time.Time
+	onDemand *kueue.Workload
+	spot     *kueue.Workload
+}
+
+type cleanupAdmissionState struct {
+	parentAdmitted   bool
+	onDemandAdmitted bool
+}
+
+func newCleanupRetryFixture(t *testing.T, initial cleanupAdmissionState, funcs interceptor.Funcs) cleanupRetryFixture {
+	t.Helper()
+	features.SetFeatureGateDuringTest(t, features.ConcurrentAdmission, true)
+	fakeNow := metav1.Now().Rfc3339Copy().Time
+
+	cq := utiltestingapi.MakeClusterQueue("cq-no-policy").
+		ResourceGroup(
+			*utiltestingapi.MakeFlavorQuotas("on-demand").Obj(),
+			*utiltestingapi.MakeFlavorQuotas("spot").Obj(),
+		).
+		Obj()
+	lq := utiltestingapi.MakeLocalQueue("lq-no-policy", "default").ClusterQueue("cq-no-policy").Obj()
+
+	parent := utiltestingapi.MakeWorkload("wl-12345", "default").
+		Queue("lq-no-policy").
+		Label(constants.ConcurrentAdmissionParentLabelKey, "true").
+		PodSets(*utiltestingapi.MakePodSet("main", 1).Request(corev1.ResourceCPU, "100m").Obj()).
+		Obj()
+
+	if initial.parentAdmitted {
+		parent = promotedParent(fakeNow, true, false)
+	}
+
+	newVariant := func(flavor string, admitted bool) *kueue.Workload {
+		v := utiltestingapi.MakeWorkload("wl-variant-"+flavor, "default").
+			Queue("lq-no-policy").
+			AllowedFlavors(kueue.ResourceFlavorReference(flavor)).
+			PreemptionGates(caGate()).
+			ControllerReference(kueue.SchemeGroupVersion.WithKind("Workload"), "wl-12345", "").
+			PodSets(*utiltestingapi.MakePodSet("main", 1).Request(corev1.ResourceCPU, "100m").Obj())
+		if admitted {
+			v = v.SimpleReserveQuota("cq-no-policy", flavor, fakeNow).AdmittedAt(true, fakeNow)
+		}
+		return v.Obj()
+	}
+	onDemand := newVariant("on-demand", initial.onDemandAdmitted)
+	spot := newVariant("spot", false)
+	objects := []client.Object{parent, onDemand, spot}
+
+	cl := utiltesting.NewClientBuilder().
+		WithObjects(objects...).
+		WithStatusSubresource(objects...).
+		WithInterceptorFuncs(funcs).
+		Build()
+	if err := cl.Create(t.Context(), cq); err != nil {
+		t.Fatalf("Creating ClusterQueue: %v", err)
+	}
+	if err := cl.Create(t.Context(), lq); err != nil {
+		t.Fatalf("Creating LocalQueue: %v", err)
+	}
+
+	qManager := qcache.NewManagerForUnitTests(cl, nil)
+	if err := qManager.AddClusterQueue(t.Context(), cq); err != nil {
+		t.Fatalf("Adding ClusterQueue: %v", err)
+	}
+	if err := qManager.AddLocalQueue(t.Context(), lq); err != nil {
+		t.Fatalf("Adding LocalQueue: %v", err)
+	}
+
+	r := &variantReconciler{
+		logName:     ConcurrentAdmissionController,
+		client:      cl,
+		queues:      qManager,
+		roleTracker: roletracker.NewFakeRoleTracker(roletracker.RoleLeader),
+		clock:       testingclock.NewFakeClock(fakeNow),
+		recorder:    &utiltesting.EventRecorder{},
+	}
+	return cleanupRetryFixture{
+		r:        r,
+		req:      reconcile.Request{NamespacedName: client.ObjectKeyFromObject(parent)},
+		now:      fakeNow,
+		onDemand: onDemand,
+		spot:     spot,
+	}
+}
+
+// promotedParent returns the parent as the cleanup leaves it after promoting the
+// admitted on-demand Variant's admission onto it.
+func promotedParent(now time.Time, labeled, handedOff bool) *kueue.Workload {
+	w := utiltestingapi.MakeWorkload("wl-12345", "default").
+		Queue("lq-no-policy").
+		PodSets(*utiltestingapi.MakePodSet("main", 1).Request(corev1.ResourceCPU, "100m").Obj()).
+		SimpleReserveQuota("cq-no-policy", "on-demand", now).
+		Condition(metav1.Condition{
+			Type:    kueue.WorkloadQuotaReserved,
+			Status:  metav1.ConditionTrue,
+			Reason:  "QuotaReserved",
+			Message: "Quota reserved in ClusterQueue cq-no-policy",
+		}).
+		Condition(metav1.Condition{
+			Type:    kueue.WorkloadAdmitted,
+			Status:  metav1.ConditionTrue,
+			Reason:  "Admitted",
+			Message: "The variant wl-variant-on-demand is admitted",
+		})
+	if labeled {
+		w = w.Label(constants.ConcurrentAdmissionParentLabelKey, "true")
+	}
+	obj := w.Obj()
+	if handedOff {
+		metav1.SetMetaDataAnnotation(&obj.ObjectMeta, constants.ConcurrentAdmissionHandoffAnnotation, "true")
+	}
+	return obj
+}
+
+// assertCleanupFamily compares the whole parent and its Variants against the
+// expected family, so a retry cannot change unrelated fields unnoticed.
+func assertCleanupFamily(t *testing.T, r *variantReconciler, key types.NamespacedName, wantParent *kueue.Workload, wantVariants []kueue.Workload) {
+	t.Helper()
+	gotParent := &kueue.Workload{}
+	if err := r.client.Get(t.Context(), key, gotParent); err != nil {
+		t.Fatalf("Getting parent: %v", err)
+	}
+	if diff := cmp.Diff(wantParent, gotParent, workloadCmpOpts); diff != "" {
+		t.Errorf("Unexpected parent (-want +got):\n%s", diff)
+	}
+
+	var all kueue.WorkloadList
+	if err := r.client.List(t.Context(), &all, client.InNamespace(key.Namespace)); err != nil {
+		t.Fatalf("Listing workloads: %v", err)
+	}
+	var gotVariants []kueue.Workload
+	for i := range all.Items {
+		if concurrentadmission.IsVariant(&all.Items[i]) {
+			gotVariants = append(gotVariants, all.Items[i])
+		}
+	}
+	if diff := cmp.Diff(wantVariants, gotVariants, workloadCmpOpts); diff != "" {
+		t.Errorf("Unexpected variants (-want +got):\n%s", diff)
+	}
+}
+
+// TestCleanupKeepsParentAdmissionAfterPartialDeleteFailure covers a cleanup pass
+// that deletes the admitted Variant and then fails on another one. The retry
+// must resume the cleanup instead of evicting the already-admitted parent.
+func TestCleanupKeepsParentAdmissionAfterPartialDeleteFailure(t *testing.T) {
+	for name, parentAdmitted := range map[string]bool{
+		"parent receives admission during cleanup": false,
+		"parent already admitted before cleanup":   true,
+	} {
+		t.Run(name, func(t *testing.T) {
+			deleteErr := apierrors.NewConflict(kueue.Resource("workloads"), "wl-variant-spot", errors.New("concurrent update"))
+			deletes := 0
+			f := newCleanupRetryFixture(t, cleanupAdmissionState{parentAdmitted: parentAdmitted, onDemandAdmitted: true}, interceptor.Funcs{
+				Delete: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.DeleteOption) error {
+					deletes++
+					if deletes == 2 {
+						return deleteErr
+					}
+					return c.Delete(ctx, obj, opts...)
+				},
+			})
+
+			if _, err := f.r.Reconcile(t.Context(), f.req); !errors.Is(err, deleteErr) {
+				t.Fatalf("First Reconcile() error = %v, want %v", err, deleteErr)
+			}
+			assertCleanupFamily(t, f.r, f.req.NamespacedName, promotedParent(f.now, true, true), []kueue.Workload{*f.spot})
+
+			if _, err := f.r.Reconcile(t.Context(), f.req); err != nil {
+				t.Fatalf("Second Reconcile() error = %v, want nil", err)
+			}
+			assertCleanupFamily(t, f.r, f.req.NamespacedName, promotedParent(f.now, false, false), nil)
+		})
+	}
+}
+
+// TestCleanupKeepsParentAdmissionAfterLabelUpdateConflict covers a cleanup pass
+// that deletes every Variant and then fails to remove the parent label. The
+// retry must not read the deleted Variants as lost admission.
+func TestCleanupKeepsParentAdmissionAfterLabelUpdateConflict(t *testing.T) {
+	for name, parentAdmitted := range map[string]bool{
+		"parent receives admission during cleanup": false,
+		"parent already admitted before cleanup":   true,
+	} {
+		t.Run(name, func(t *testing.T) {
+			conflictErr := apierrors.NewConflict(kueue.Resource("workloads"), "wl-12345", errors.New("concurrent update"))
+			failLabelUpdate := true
+			f := newCleanupRetryFixture(t, cleanupAdmissionState{parentAdmitted: parentAdmitted, onDemandAdmitted: true}, interceptor.Funcs{
+				Update: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.UpdateOption) error {
+					if failLabelUpdate {
+						if wl, ok := obj.(*kueue.Workload); ok {
+							if _, labeled := wl.Labels[constants.ConcurrentAdmissionParentLabelKey]; !labeled {
+								failLabelUpdate = false
+								return conflictErr
+							}
+						}
+					}
+					return c.Update(ctx, obj, opts...)
+				},
+			})
+
+			if _, err := f.r.Reconcile(t.Context(), f.req); !errors.Is(err, conflictErr) {
+				t.Fatalf("First Reconcile() error = %v, want %v", err, conflictErr)
+			}
+			assertCleanupFamily(t, f.r, f.req.NamespacedName, promotedParent(f.now, true, true), nil)
+
+			if _, err := f.r.Reconcile(t.Context(), f.req); err != nil {
+				t.Fatalf("Second Reconcile() error = %v, want nil", err)
+			}
+			assertCleanupFamily(t, f.r, f.req.NamespacedName, promotedParent(f.now, false, false), nil)
+		})
+	}
+}
+
+// TestCleanupRetriesAfterVariantDeleteFailure covers a cleanup pass whose
+// Variant delete fails: the parent has to keep its label so the next reconcile
+// picks the workload up again and finishes the cleanup.
+func TestCleanupRetriesAfterVariantDeleteFailure(t *testing.T) {
+	deleteErr := apierrors.NewConflict(kueue.Resource("workloads"), "wl-variant-on-demand", errors.New("concurrent update"))
+	failNextDelete := true
+	f := newCleanupRetryFixture(t, cleanupAdmissionState{}, interceptor.Funcs{
+		Delete: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.DeleteOption) error {
+			if failNextDelete {
+				failNextDelete = false
+				return deleteErr
+			}
+			return c.Delete(ctx, obj, opts...)
+		},
+	})
+
+	parent := func(labeled bool) *kueue.Workload {
+		w := utiltestingapi.MakeWorkload("wl-12345", "default").
+			Queue("lq-no-policy").
+			PodSets(*utiltestingapi.MakePodSet("main", 1).Request(corev1.ResourceCPU, "100m").Obj())
+		if labeled {
+			w = w.Label(constants.ConcurrentAdmissionParentLabelKey, "true")
+		}
+		return w.Obj()
+	}
+
+	if _, err := f.r.Reconcile(t.Context(), f.req); !errors.Is(err, deleteErr) {
+		t.Fatalf("First Reconcile() error = %v, want %v", err, deleteErr)
+	}
+	assertCleanupFamily(t, f.r, f.req.NamespacedName, parent(true), []kueue.Workload{*f.onDemand, *f.spot})
+
+	if _, err := f.r.Reconcile(t.Context(), f.req); err != nil {
+		t.Fatalf("Second Reconcile() error = %v, want nil", err)
+	}
+	assertCleanupFamily(t, f.r, f.req.NamespacedName, parent(false), nil)
+}
+
 func TestFirstCandidateVariant(t *testing.T) {
 	now := time.Now()
 	blocked := utiltestingapi.MakeWorkload("blocked", "default").
