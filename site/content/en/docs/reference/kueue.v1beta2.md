@@ -858,6 +858,11 @@ the nominal quota of its ClusterQueue, preempt any Workload in the
 cohort, irrespective of priority. <strong>Fair Sharing</strong> preempt Workloads
 in the cohort that satisfy the Fair Sharing preemptionStrategies.</li>
 </ul>
+<p>With the Fair Sharing <code>ReclaimOnly</code> preemption strategy (Alpha, behind
+the <code>FairSharingReclaimOnly</code> feature gate), <code>LowerPriority</code> and <code>Any</code>
+still filter the Workloads as above, but a Workload in another
+ClusterQueue is preempted only to reclaim nominal quota, never to
+balance shares. <code>Never</code> still disables preemption in the cohort.</p>
 </td>
 </tr>
 <tr><td><code>borrowWithinCohort</code><br/>

@@ -109,10 +109,11 @@ type PreemptionStrategy struct {
 	// If nil, any target set that fits is valid. It returns whether the target set is valid
 	// and an optional failure reason.
 	verify func(targets []*Target) (bool, string)
-	// verifyFillBack makes the fill back keep a target whenever adding it
-	// back would leave a target set that fails verify. It is needed when a
-	// target is only valid because of another one, as in ReclaimOnly.
-	verifyFillBack bool
+	// fillBackVerify makes the fill back keep a target whenever adding it
+	// back would leave a target set that fails this check. It is needed when
+	// a target is only valid because of another one, as in ReclaimOnly. If
+	// nil, the fill back only checks that the preemptor still fits.
+	fillBackVerify func(targets []*Target) (bool, string)
 	// targetsByKey indexes candidates yielded via Candidates() by their workload key.
 	targetsByKey map[workload.Reference]*Target
 }
@@ -127,11 +128,11 @@ func withVerify(verify func(targets []*Target) (bool, string)) strategyOption {
 	}
 }
 
-// withVerifyFillBack makes the fill back respect verify, see
-// PreemptionStrategy.verifyFillBack.
-func withVerifyFillBack() strategyOption {
+// withFillBackVerify sets the check the fill back must keep passing, see
+// PreemptionStrategy.fillBackVerify.
+func withFillBackVerify(verify func(targets []*Target) (bool, string)) strategyOption {
 	return func(ps *PreemptionStrategy) {
-		ps.verifyFillBack = true
+		ps.fillBackVerify = verify
 	}
 }
 
@@ -710,11 +711,7 @@ func (ps *PreemptionStrategy) searchTargets(ctx context.Context, plan *partialPl
 			continue
 		}
 		walked := plan.walkOrder(targets)
-		var fillBackVerify func([]*Target) (bool, string)
-		if ps.verifyFillBack {
-			fillBackVerify = ps.verify
-		}
-		targets = fillBackWorkloads(ctx, ps.pCtx, targets, ps.allowBorrowing, fillBackVerify)
+		targets = fillBackWorkloads(ctx, ps.pCtx, targets, ps.allowBorrowing, ps.fillBackVerify)
 		if planned := plan.evictionPass(ctx, walked); planned != nil {
 			return planned
 		}

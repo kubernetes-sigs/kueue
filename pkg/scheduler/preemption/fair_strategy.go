@@ -153,8 +153,11 @@ func fairPreemptionStrategy(
 		}
 		if preemptor.fsReclaimOnly {
 			// A ReclaimOnly target may only be valid because of the targets
-			// preempted before it, so the fill back must not drop those.
-			opts = append(opts, withVerifyFillBack())
+			// preempted before it, so the fill back must not drop those. It
+			// uses the plain check, so only the final check sets fairTargetsRejected.
+			opts = append(opts, withFillBackVerify(func(targets []*Target) (bool, string) {
+				return verifyFairSharingTargets(preemptionCtx, targets, fsStrategies, preemptor.fsReclaimOnly)
+			}))
 		}
 		if !yieldStrategy(newPreemptionStrategy(candidatesFor(candidateWls), allowBorrowing, preemptionCtx, opts...)) {
 			return

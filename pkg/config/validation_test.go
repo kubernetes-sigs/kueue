@@ -1520,12 +1520,27 @@ func TestValidate(t *testing.T) {
 				},
 			},
 		},
-		"ReclaimOnly combined with another preemption strategy": {
+		"ReclaimOnly after another preemption strategy": {
 			featureGates: map[featuregate.Feature]bool{features.FairSharingReclaimOnly: true},
 			cfg: &configapi.Configuration{
 				Integrations: defaultIntegrations,
 				FairSharing: &configapi.FairSharing{
 					PreemptionStrategies: []configapi.PreemptionStrategy{configapi.LessThanOrEqualToFinalShare, configapi.ReclaimOnly},
+				},
+			},
+			wantErr: field.ErrorList{
+				&field.Error{
+					Type:  field.ErrorTypeNotSupported,
+					Field: "fairSharing.preemptionStrategies",
+				},
+			},
+		},
+		"ReclaimOnly before another preemption strategy": {
+			featureGates: map[featuregate.Feature]bool{features.FairSharingReclaimOnly: true},
+			cfg: &configapi.Configuration{
+				Integrations: defaultIntegrations,
+				FairSharing: &configapi.FairSharing{
+					PreemptionStrategies: []configapi.PreemptionStrategy{configapi.ReclaimOnly, configapi.LessThanOrEqualToFinalShare},
 				},
 			},
 			wantErr: field.ErrorList{

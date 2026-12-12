@@ -25,6 +25,7 @@ import (
 
 	config "sigs.k8s.io/kueue/apis/config/v1beta2"
 	kueue "sigs.k8s.io/kueue/apis/kueue/v1beta2"
+	"sigs.k8s.io/kueue/pkg/features"
 	utiltestingapi "sigs.k8s.io/kueue/pkg/util/testing/v1beta2"
 	"sigs.k8s.io/kueue/pkg/workload"
 	"sigs.k8s.io/kueue/test/util/behavioral"
@@ -34,49 +35,10 @@ var _ = ginkgo.Describe("Scheduler with the ReclaimOnly FairSharing preemption s
 	var (
 		defaultFlavor *kueue.ResourceFlavor
 		ns            *corev1.Namespace
-
-		cohorts []*kueue.Cohort
-		cqs     []*kueue.ClusterQueue
-		lqs     []*kueue.LocalQueue
-		wls     []*kueue.Workload
 	)
 
-	var createCohort = func(cohort *kueue.Cohort) *kueue.Cohort {
-		behavioral.MustCreate(ctx, k8sClient, cohort)
-		cohorts = append(cohorts, cohort)
-		return cohort
-	}
-
-	var createQueue = func(name, cohort, quota string) *kueue.ClusterQueue {
-		cq := utiltestingapi.MakeClusterQueue(name).
-			Cohort(kueue.CohortReference(cohort)).
-			ResourceGroup(*utiltestingapi.MakeFlavorQuotas("default").Resource(corev1.ResourceCPU, quota).Obj()).
-			Preemption(kueue.ClusterQueuePreemption{
-				WithinClusterQueue:  kueue.PreemptionPolicyLowerPriority,
-				ReclaimWithinCohort: kueue.PreemptionPolicyAny,
-			}).
-			Obj()
-		behavioral.MustCreate(ctx, k8sClient, cq)
-		behavioral.ExpectClusterQueuesToBeActive(ctx, k8sClient, cq)
-		cqs = append(cqs, cq)
-
-		lq := utiltestingapi.MakeLocalQueue(cq.Name, ns.Name).ClusterQueue(cq.Name).Obj()
-		behavioral.MustCreate(ctx, k8sClient, lq)
-		behavioral.ExpectLocalQueuesToBeActive(ctx, k8sClient, lq)
-		lqs = append(lqs, lq)
-		return cq
-	}
-
-	var createWorkload = func(queue string, cpuRequests string) *kueue.Workload {
-		wl := utiltestingapi.MakeWorkloadWithGeneratedName("workload-", ns.Name).
-			Queue(kueue.LocalQueueName(queue)).
-			Request(corev1.ResourceCPU, cpuRequests).Obj()
-		wls = append(wls, wl)
-		behavioral.MustCreate(ctx, k8sClient, wl)
-		return wl
-	}
-
 	ginkgo.BeforeEach(func() {
+		features.SetFeatureGateDuringTest(ginkgo.GinkgoTB(), features.FairSharingReclaimOnly, true)
 		fwk.StartManager(ctx, cfg, managerAndSchedulerSetupWithFairSharing(&config.FairSharing{
 			PreemptionStrategies: []config.PreemptionStrategy{config.ReclaimOnly},
 		}, nil))
@@ -87,22 +49,9 @@ var _ = ginkgo.Describe("Scheduler with the ReclaimOnly FairSharing preemption s
 	})
 
 	ginkgo.AfterEach(func() {
-		for _, wl := range wls {
-			behavioral.ExpectObjectToBeDeleted(ctx, k8sClient, wl, true)
-		}
-		for _, lq := range lqs {
-			behavioral.ExpectObjectToBeDeleted(ctx, k8sClient, lq, true)
-		}
 		gomega.Expect(behavioral.DeleteNamespace(ctx, k8sClient, ns)).To(gomega.Succeed())
-		for _, cq := range cqs {
-			behavioral.ExpectObjectToBeDeleted(ctx, k8sClient, cq, true)
-		}
-		for _, cohort := range cohorts {
-			behavioral.ExpectObjectToBeDeleted(ctx, k8sClient, cohort, true)
-		}
 		behavioral.ExpectObjectToBeDeleted(ctx, k8sClient, defaultFlavor, true)
 		fwk.StopManager(ctx)
-		wls, lqs, cqs, cohorts = nil, nil, nil, nil
 	})
 
 	ginkgo.When("using hierarchical cohorts", func() {
@@ -111,23 +60,67 @@ var _ = ginkgo.Describe("Scheduler with the ReclaimOnly FairSharing preemption s
 		// │   ├── a      10 CPU
 		// │   └── s       0 CPU
 		// └── t           0 CPU
+		var (
+			rootCohort *kueue.Cohort
+			cohortC    *kueue.Cohort
+			cqA        *kueue.ClusterQueue
+			cqS        *kueue.ClusterQueue
+			cqT        *kueue.ClusterQueue
+		)
+
 		ginkgo.BeforeEach(func() {
-			createCohort(utiltestingapi.MakeCohort("root").Obj())
-			createCohort(utiltestingapi.MakeCohort("cohort-c").Parent("root").Obj())
-			createQueue("a", "cohort-c", "10")
-			createQueue("s", "cohort-c", "0")
-			createQueue("t", "root", "0")
+			rootCohort = utiltestingapi.MakeCohort("root").Obj()
+			behavioral.MustCreate(ctx, k8sClient, rootCohort)
+			cohortC = utiltestingapi.MakeCohort("cohort-c").Parent("root").Obj()
+			behavioral.MustCreate(ctx, k8sClient, cohortC)
+
+			cqA = utiltestingapi.MakeClusterQueue("a").
+				Cohort("cohort-c").
+				ResourceGroup(*utiltestingapi.MakeFlavorQuotas("default").Resource(corev1.ResourceCPU, "10").Obj()).
+				Preemption(kueue.ClusterQueuePreemption{
+					WithinClusterQueue:  kueue.PreemptionPolicyLowerPriority,
+					ReclaimWithinCohort: kueue.PreemptionPolicyAny,
+				}).
+				Obj()
+			behavioral.MustCreate(ctx, k8sClient, cqA)
+			cqS = utiltestingapi.MakeClusterQueue("s").
+				Cohort("cohort-c").
+				ResourceGroup(*utiltestingapi.MakeFlavorQuotas("default").Resource(corev1.ResourceCPU, "0").Obj()).
+				Obj()
+			behavioral.MustCreate(ctx, k8sClient, cqS)
+			cqT = utiltestingapi.MakeClusterQueue("t").
+				Cohort("root").
+				ResourceGroup(*utiltestingapi.MakeFlavorQuotas("default").Resource(corev1.ResourceCPU, "0").Obj()).
+				Obj()
+			behavioral.MustCreate(ctx, k8sClient, cqT)
+			behavioral.ExpectClusterQueuesToBeActive(ctx, k8sClient, cqA, cqS, cqT)
+
+			behavioral.MustCreate(ctx, k8sClient, utiltestingapi.MakeLocalQueue("a", ns.Name).ClusterQueue("a").Obj())
+			behavioral.MustCreate(ctx, k8sClient, utiltestingapi.MakeLocalQueue("s", ns.Name).ClusterQueue("s").Obj())
+			behavioral.MustCreate(ctx, k8sClient, utiltestingapi.MakeLocalQueue("t", ns.Name).ClusterQueue("t").Obj())
+		})
+
+		ginkgo.AfterEach(func() {
+			gomega.Expect(behavioral.DeleteWorkloadsInNamespace(ctx, k8sClient, ns)).To(gomega.Succeed())
+			behavioral.ExpectObjectToBeDeleted(ctx, k8sClient, cqA, true)
+			behavioral.ExpectObjectToBeDeleted(ctx, k8sClient, cqS, true)
+			behavioral.ExpectObjectToBeDeleted(ctx, k8sClient, cqT, true)
+			behavioral.ExpectObjectToBeDeleted(ctx, k8sClient, cohortC, true)
+			behavioral.ExpectObjectToBeDeleted(ctx, k8sClient, rootCohort, true)
 		})
 
 		ginkgo.It("should reclaim the nominal quota from the farthest ClusterQueue first, then from the closer one", func() {
 			ginkgo.By("Admitting workloads that borrow the quota of a")
-			wlS := createWorkload("s", "4")
+			wlS := utiltestingapi.MakeWorkload("s1", ns.Name).Queue("s").Request(corev1.ResourceCPU, "4").Obj()
+			behavioral.MustCreate(ctx, k8sClient, wlS)
 			behavioral.ExpectWorkloadsToBeAdmitted(ctx, k8sClient, wlS)
-			wlT := createWorkload("t", "6")
+			wlT := utiltestingapi.MakeWorkload("t1", ns.Name).Queue("t").Request(corev1.ResourceCPU, "6").Obj()
+			behavioral.MustCreate(ctx, k8sClient, wlT)
 			behavioral.ExpectWorkloadsToBeAdmitted(ctx, k8sClient, wlT)
 
 			ginkgo.By("Creating a workload in a that fits once t alone is reclaimed")
-			wlA1 := createWorkload("a", "6")
+			wlA1 := utiltestingapi.MakeWorkload("a1", ns.Name).Queue("a").Request(corev1.ResourceCPU, "6").Obj()
+			behavioral.MustCreate(ctx, k8sClient, wlA1)
 
 			ginkgo.By("Only the workload in the farthest ClusterQueue t should be preempted")
 			behavioral.ExpectWorkloadsToBePreempted(ctx, k8sClient, wlT)
@@ -137,7 +130,8 @@ var _ = ginkgo.Describe("Scheduler with the ReclaimOnly FairSharing preemption s
 			behavioral.ExpectPreemptedWorkloadsTotalMetric("a", kueue.InCohortReclamationReason, 1)
 
 			ginkgo.By("Creating a workload in a that needs the rest of its nominal quota")
-			wlA2 := createWorkload("a", "4")
+			wlA2 := utiltestingapi.MakeWorkload("a2", ns.Name).Queue("a").Request(corev1.ResourceCPU, "4").Obj()
+			behavioral.MustCreate(ctx, k8sClient, wlA2)
 
 			ginkgo.By("The workload in the closer ClusterQueue s should be preempted next")
 			behavioral.ExpectWorkloadsToBePreempted(ctx, k8sClient, wlS)
@@ -148,20 +142,78 @@ var _ = ginkgo.Describe("Scheduler with the ReclaimOnly FairSharing preemption s
 	})
 
 	ginkgo.When("the preemptor would borrow", func() {
+		var (
+			allCohort *kueue.Cohort
+			cqA       *kueue.ClusterQueue
+			cqB       *kueue.ClusterQueue
+		)
+
 		ginkgo.BeforeEach(func() {
-			createCohort(utiltestingapi.MakeCohort("all").Obj())
-			createQueue("a", "all", "5")
-			createQueue("b", "all", "5")
+			allCohort = utiltestingapi.MakeCohort("all").Obj()
+			behavioral.MustCreate(ctx, k8sClient, allCohort)
+
+			cqA = utiltestingapi.MakeClusterQueue("a").
+				Cohort("all").
+				ResourceGroup(*utiltestingapi.MakeFlavorQuotas("default").Resource(corev1.ResourceCPU, "5").Obj()).
+				Preemption(kueue.ClusterQueuePreemption{
+					WithinClusterQueue:  kueue.PreemptionPolicyLowerPriority,
+					ReclaimWithinCohort: kueue.PreemptionPolicyAny,
+				}).
+				Obj()
+			behavioral.MustCreate(ctx, k8sClient, cqA)
+			cqB = utiltestingapi.MakeClusterQueue("b").
+				Cohort("all").
+				ResourceGroup(*utiltestingapi.MakeFlavorQuotas("default").Resource(corev1.ResourceCPU, "5").Obj()).
+				Preemption(kueue.ClusterQueuePreemption{
+					WithinClusterQueue:  kueue.PreemptionPolicyLowerPriority,
+					ReclaimWithinCohort: kueue.PreemptionPolicyAny,
+				}).
+				Obj()
+			behavioral.MustCreate(ctx, k8sClient, cqB)
+			behavioral.ExpectClusterQueuesToBeActive(ctx, k8sClient, cqA, cqB)
+
+			behavioral.MustCreate(ctx, k8sClient, utiltestingapi.MakeLocalQueue("a", ns.Name).ClusterQueue("a").Obj())
+			behavioral.MustCreate(ctx, k8sClient, utiltestingapi.MakeLocalQueue("b", ns.Name).ClusterQueue("b").Obj())
+		})
+
+		ginkgo.AfterEach(func() {
+			gomega.Expect(behavioral.DeleteWorkloadsInNamespace(ctx, k8sClient, ns)).To(gomega.Succeed())
+			behavioral.ExpectObjectToBeDeleted(ctx, k8sClient, cqA, true)
+			behavioral.ExpectObjectToBeDeleted(ctx, k8sClient, cqB, true)
+			behavioral.ExpectObjectToBeDeleted(ctx, k8sClient, allCohort, true)
+		})
+
+		ginkgo.It("should admit a workload that fits by borrowing free quota without preemption", func() {
+			ginkgo.By("Admitting a workload in b within its nominal quota")
+			wlB := utiltestingapi.MakeWorkload("b1", ns.Name).Queue("b").Request(corev1.ResourceCPU, "2").Obj()
+			behavioral.MustCreate(ctx, k8sClient, wlB)
+			behavioral.ExpectWorkloadsToBeAdmitted(ctx, k8sClient, wlB)
+
+			ginkgo.By("Creating a workload in a that borrows the free quota of b")
+			wlA := utiltestingapi.MakeWorkload("a1", ns.Name).Queue("a").Request(corev1.ResourceCPU, "8").Obj()
+			behavioral.MustCreate(ctx, k8sClient, wlA)
+			behavioral.ExpectWorkloadsToBeAdmitted(ctx, k8sClient, wlA)
+
+			ginkgo.By("The workload in b should stay admitted")
+			gomega.Consistently(func(g gomega.Gomega) {
+				got := &kueue.Workload{}
+				g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(wlB), got)).To(gomega.Succeed())
+				g.Expect(workload.HasQuotaReservation(got)).To(gomega.BeTrue())
+				g.Expect(apimeta.IsStatusConditionTrue(got.Status.Conditions, kueue.WorkloadEvicted)).To(gomega.BeFalse())
+			}, behavioral.ConsistentDuration, behavioral.ShortInterval).Should(gomega.Succeed())
 		})
 
 		ginkgo.It("should not preempt to balance shares", func() {
 			ginkgo.By("Admitting workloads in a that borrow from b")
-			wlA1 := createWorkload("a", "4")
-			wlA2 := createWorkload("a", "4")
+			wlA1 := utiltestingapi.MakeWorkload("a1", ns.Name).Queue("a").Request(corev1.ResourceCPU, "4").Obj()
+			behavioral.MustCreate(ctx, k8sClient, wlA1)
+			wlA2 := utiltestingapi.MakeWorkload("a2", ns.Name).Queue("a").Request(corev1.ResourceCPU, "4").Obj()
+			behavioral.MustCreate(ctx, k8sClient, wlA2)
 			behavioral.ExpectWorkloadsToBeAdmitted(ctx, k8sClient, wlA1, wlA2)
 
 			ginkgo.By("Creating a workload in b that would make b borrow")
-			wlB := createWorkload("b", "6")
+			wlB := utiltestingapi.MakeWorkload("b1", ns.Name).Queue("b").Request(corev1.ResourceCPU, "6").Obj()
+			behavioral.MustCreate(ctx, k8sClient, wlB)
 			behavioral.ExpectWorkloadsToBePending(ctx, k8sClient, wlB)
 
 			gomega.Consistently(func(g gomega.Gomega) {
@@ -176,12 +228,15 @@ var _ = ginkgo.Describe("Scheduler with the ReclaimOnly FairSharing preemption s
 
 		ginkgo.It("should reclaim when the preemptor stays within its nominal quota", func() {
 			ginkgo.By("Admitting workloads in a that borrow from b")
-			wlA1 := createWorkload("a", "4")
-			wlA2 := createWorkload("a", "4")
+			wlA1 := utiltestingapi.MakeWorkload("a1", ns.Name).Queue("a").Request(corev1.ResourceCPU, "4").Obj()
+			behavioral.MustCreate(ctx, k8sClient, wlA1)
+			wlA2 := utiltestingapi.MakeWorkload("a2", ns.Name).Queue("a").Request(corev1.ResourceCPU, "4").Obj()
+			behavioral.MustCreate(ctx, k8sClient, wlA2)
 			behavioral.ExpectWorkloadsToBeAdmitted(ctx, k8sClient, wlA1, wlA2)
 
 			ginkgo.By("Creating a workload in b within its nominal quota")
-			wlB := createWorkload("b", "5")
+			wlB := utiltestingapi.MakeWorkload("b1", ns.Name).Queue("b").Request(corev1.ResourceCPU, "5").Obj()
+			behavioral.MustCreate(ctx, k8sClient, wlB)
 
 			ginkgo.By("One workload of a should be preempted")
 			var evicted []*kueue.Workload

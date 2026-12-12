@@ -104,9 +104,12 @@ func MakeClusterQueueOrdering(
 // Iter traverses globally from the root Cohort down, selecting the
 // node with the highest DominantResourceShare at every level.
 func (t *TargetClusterQueueOrdering) Iter() iter.Seq[*TargetClusterQueue] {
-	return t.iterCohorts(func(yield func(*schdcache.CohortSnapshot) bool) {
-		yield(t.preemptorCq.Parent().Root())
-	}, false)
+	// A ClusterQueue without a Cohort has no root; iterCohorts handles it.
+	var root *schdcache.CohortSnapshot
+	if t.preemptorCq.HasParent() {
+		root = t.preemptorCq.Parent().Root()
+	}
+	return t.iterCohorts(root, false)
 }
 
 // IterAtLCA yields only the target ClusterQueues whose
@@ -120,16 +123,13 @@ func (t *TargetClusterQueueOrdering) Iter() iter.Seq[*TargetClusterQueue] {
 // yield nothing. Stopping the iteration early keeps the remaining targets
 // for a later call.
 func (t *TargetClusterQueueOrdering) IterAtLCA(lca *schdcache.CohortSnapshot) iter.Seq[*TargetClusterQueue] {
-	return t.iterCohorts(func(yield func(*schdcache.CohortSnapshot) bool) {
-		yield(lca)
-	}, true)
+	return t.iterCohorts(lca, true)
 }
 
-// iterCohorts walks the given Cohorts in order and, for each of them,
-// yields target ClusterQueues from its subtree until the subtree is
-// pruned. When atLCA is set, only the subtrees which don't contain the
-// preemptor ClusterQueue are considered, see IterAtLCA.
-func (t *TargetClusterQueueOrdering) iterCohorts(cohorts iter.Seq[*schdcache.CohortSnapshot], atLCA bool) iter.Seq[*TargetClusterQueue] {
+// iterCohorts yields target ClusterQueues from the subtree of cohort until
+// the subtree is pruned. When atLCA is set, only the subtrees which don't
+// contain the preemptor ClusterQueue are considered, see IterAtLCA.
+func (t *TargetClusterQueueOrdering) iterCohorts(cohort *schdcache.CohortSnapshot, atLCA bool) iter.Seq[*TargetClusterQueue] {
 	return func(yield func(v *TargetClusterQueue) bool) {
 		// handle CQ without Cohort case.
 		if !t.preemptorCq.HasParent() {
@@ -151,19 +151,17 @@ func (t *TargetClusterQueueOrdering) iterCohorts(cohorts iter.Seq[*schdcache.Coh
 			return
 		}
 
-		for cohort := range cohorts {
-			// we stop once we have marked the cohort as pruned, or as
-			// exhausted when iterating at a LeastCommonAncestor.
-			for (atLCA && !t.exhaustedLCAs.Has(cohort)) || (!atLCA && !t.prunedCohorts.Has(cohort)) {
-				targetCq := t.nextTarget(cohort, atLCA)
+		// we stop once we have marked the cohort as pruned, or as
+		// exhausted when iterating at a LeastCommonAncestor.
+		for (atLCA && !t.exhaustedLCAs.Has(cohort)) || (!atLCA && !t.prunedCohorts.Has(cohort)) {
+			targetCq := t.nextTarget(cohort, atLCA)
 
-				// an iteration which just pruned some node(s).
-				if targetCq == nil {
-					continue
-				}
-				if !yield(targetCq) {
-					return
-				}
+			// an iteration which just pruned some node(s).
+			if targetCq == nil {
+				continue
+			}
+			if !yield(targetCq) {
+				return
 			}
 		}
 	}
