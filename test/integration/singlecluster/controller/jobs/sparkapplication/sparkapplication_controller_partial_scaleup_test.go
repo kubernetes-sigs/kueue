@@ -32,6 +32,7 @@ import (
 	"sigs.k8s.io/kueue/pkg/features"
 	utiltestingapi "sigs.k8s.io/kueue/pkg/util/testing/v1beta2"
 	testingsparkapplication "sigs.k8s.io/kueue/pkg/util/testingjobs/sparkapplication"
+	"sigs.k8s.io/kueue/pkg/workload"
 	"sigs.k8s.io/kueue/pkg/workloadslicing"
 	"sigs.k8s.io/kueue/test/util/behavioral"
 )
@@ -135,17 +136,8 @@ var _ = ginkgo.Describe("SparkApplication with partial replica scale-up for elas
 		behavioral.ExpectWorkloadsToBePending(ctx, k8sClient, probe)
 	})
 
-	ginkgo.It("Should admit the first workload all-or-nothing", func() {
-		ginkgo.By("another sparkapplication taking 2 of the 4 pods: 1 driver + 1 executor")
-		blocker := testingsparkapplication.MakeSparkApplication("blocker", ns.Name).
-			Queue(localQueue.Name).
-			ExecutorInstances(1).
-			Obj()
-		behavioral.MustCreate(ctx, k8sClient, blocker)
-		blockerWl := &behavioral.ExpectWorkloadsInNamespace(ctx, k8sClient, ns.Name, 1)[0]
-		behavioral.ExpectWorkloadsToBeAdmitted(ctx, k8sClient, blockerWl)
-
-		// The driver starts with 3 executors: 1 driver + 3 executors = 4 pods, while only 2 are free.
+	ginkgo.It("Should start on a partially admitted first slice while its scale-up probe is pending", func() {
+		// The driver starts with 5 executors: 1 driver + 5 executors = 6 pods against a 4-pod quota.
 		// The SparkApplication is created suspended, as the webhook does in production.
 		testSparkApp := testingsparkapplication.MakeSparkApplication("foo", ns.Name).
 			Suspend(true).
@@ -153,29 +145,42 @@ var _ = ginkgo.Describe("SparkApplication with partial replica scale-up for elas
 			Annotation(constants.ElasticJobScaleUpStrategyAnnotationKey, constants.ElasticJobScaleUpStrategyPartial).
 			ExecutorSchedulingGates(corev1.PodSchedulingGate{Name: kueue.ElasticJobSchedulingGate}).
 			Queue(localQueue.Name).
-			ExecutorInstances(3).
-			DynamicAllocation(&sparkv1beta2.DynamicAllocation{Enabled: true, MinExecutors: new(int32(1)), MaxExecutors: new(int32(3))}).
+			ExecutorInstances(5).
+			DynamicAllocation(&sparkv1beta2.DynamicAllocation{
+				Enabled:      true,
+				MinExecutors: new(int32(1)),
+				MaxExecutors: new(int32(5)),
+			}).
 			Obj()
 		behavioral.MustCreate(ctx, k8sClient, testSparkApp)
 
-		ginkgo.By("the first workload asks for all 3 executors and stays pending, with no scale-up probe")
+		ginkgo.By("the initial slice and its pending scale-up probe are created")
 		var wl *kueue.Workload
 		gomega.Eventually(func(g gomega.Gomega) {
 			wls := &kueue.WorkloadList{}
 			g.Expect(k8sClient.List(ctx, wls, client.InNamespace(ns.Name))).Should(gomega.Succeed())
-			g.Expect(wls.Items).Should(gomega.HaveLen(2))
-			idx := slices.IndexFunc(wls.Items, func(w kueue.Workload) bool { return w.Name != blockerWl.Name })
+			idx := slices.IndexFunc(wls.Items, func(w kueue.Workload) bool {
+				return workloadslicing.ReplacementForKey(&w) == nil
+			})
+			g.Expect(idx).Should(gomega.BeNumerically(">=", 0))
+			if idx < 0 {
+				return
+			}
 			wl = &wls.Items[idx]
 		}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
-		gomega.Expect(wl.Spec.PodSets[executorsPodSet].Count).Should(gomega.Equal(int32(3)))
-		gomega.Expect(wl.Spec.PodSets[executorsPodSet].MinCount).Should(gomega.Equal(new(int32(3))))
-		behavioral.ExpectWorkloadsToBePending(ctx, k8sClient, wl)
-		behavioral.ConsistentlyActiveWorkloadNames(ctx, k8sClient, ns.Name, blockerWl.Name, wl.Name)
-		expectSparkAppSuspended(ctx, k8sClient, testSparkApp, true)
+		gomega.Expect(wl.Spec.PodSets[executorsPodSet].Count).Should(gomega.Equal(int32(5)))
+		gomega.Expect(wl.Spec.PodSets[executorsPodSet].MinCount).Should(gomega.Equal(new(int32(1))))
 
-		ginkgo.By("the other sparkapplication is deleted, so all 3 executors fit")
-		gomega.Expect(k8sClient.Delete(ctx, blocker)).Should(gomega.Succeed())
+		ginkgo.By("3 executors fit in the first slice: 1 driver + 3 executors use all 4 pods")
 		behavioral.ExpectPodSetAdmittedCount(ctx, k8sClient, wl, executorPodSetName, 3)
+
+		ginkgo.By("the replacement probe stays pending for the remaining executors")
+		probe := behavioral.ExpectNewWorkloadSlice(ctx, k8sClient, wl)
+		gomega.Expect(workloadslicing.ReplacementForKey(probe)).Should(gomega.Equal(new(workload.Key(wl))))
+		gomega.Expect(probe.Spec.PodSets[executorsPodSet].Count).Should(gomega.Equal(int32(5)))
+		behavioral.ExpectWorkloadsToBePending(ctx, k8sClient, probe)
+
+		ginkgo.By("the SparkApplication starts on its admitted first slice")
 		expectSparkAppSuspended(ctx, k8sClient, testSparkApp, false)
 	})
 
