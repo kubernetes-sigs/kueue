@@ -194,15 +194,18 @@ type ClusterQueue struct {
 	compareFunc  func(a, b *workload.Info) int
 	snapshotSort func(elements []*workload.Info, lqWeights map[utilqueue.LocalQueueReference]float64)
 
+	log logr.Logger
+	wo  workload.Ordering
+
 	queueingStrategy kueue.QueueingStrategy
 
 	rwm sync.RWMutex
 
 	clock clock.Clock
 
-	AdmissionScope *kueue.AdmissionScope
-
-	afsUsageLedger *queueafs.AfsUsageLedger
+	afsConfig         *configapi.AdmissionFairSharing
+	enableAdmissionFs bool
+	afsUsageLedger    *queueafs.AfsUsageLedger
 
 	// lqWeights holds the LocalQueues that belong to this ClusterQueue, mapped to
 	// their fair-sharing weight. Presence denotes membership; the heap comparator
@@ -230,9 +233,16 @@ func workloadKey(i *workload.Info) workload.Reference {
 type clusterQueueOption func(*clusterQueueOptions)
 
 type clusterQueueOptions struct {
+	afsConfig         *configapi.AdmissionFairSharing
 	fsResWeights      map[corev1.ResourceName]float64
 	enableAdmissionFs bool
 	afsUsageLedger    *queueafs.AfsUsageLedger
+}
+
+func withAfsConfig(afsConfig *configapi.AdmissionFairSharing) clusterQueueOption {
+	return func(o *clusterQueueOptions) {
+		o.afsConfig = afsConfig
+	}
 }
 
 func withFSResWeights(weights map[corev1.ResourceName]float64) clusterQueueOption {
@@ -267,6 +277,7 @@ func newClusterQueue(
 		cl,
 		wo,
 		realClock,
+		withAfsConfig(afsConfig),
 		withFSResWeights(fsResWeights),
 		withEnableAdmissionFs(enableAdmissionFs),
 		withAfsUsageLedger(afsUsageLedger),
@@ -287,25 +298,9 @@ func newClusterQueueImpl(ctx context.Context, cl *metrics.CustomLabels, wo workl
 	// lqWeights is shared by reference with the ClusterQueue struct below so
 	// weight updates are visible to the comparator. All access holds rwm.
 	lqWeights := make(map[utilqueue.LocalQueueReference]float64)
-	getLQWeight := func(lqKey utilqueue.LocalQueueReference) float64 {
-		return lookupLQWeight(lqWeights, lqKey)
-	}
-	// The comparator reads the sticky workload and cached weights live; safe
-	// because those writes and heap operations all hold rwm.
-	compareFunc := queueOrderingFunc(ctx, getLQWeight, wo, options.fsResWeights, options.enableAdmissionFs, options.afsUsageLedger, pw.stickyMatches)
-	// Derive lessFunc from compareFunc for the heap.
-	lessFunc := func(a, b *workload.Info) bool { return compareFunc(a, b) < 0 }
-	// Snapshot sorts without the lock, so it captures the sticky workload once
-	// per sort rather than reading it live. See Kueue#12740.
-	snapshotSort := buildSnapshotSort(
-		ctx, wo, &pw,
-		options.enableAdmissionFs, options.fsResWeights,
-		options.afsUsageLedger,
-	)
-	return &ClusterQueue{
+	c := &ClusterQueue{
 		workloads: &PendingWorkloads{
 			customLabels:          cl,
-			active:                *heap.New(workloadKey, lessFunc),
 			activeTracker:         metrics.NewLabelValsTracker(),
 			inadmissible:          make(inadmissibleWorkloads),
 			inadmissibleTracker:   metrics.NewLabelValsTracker(),
@@ -319,14 +314,41 @@ func newClusterQueueImpl(ctx context.Context, cl *metrics.CustomLabels, wo workl
 		hashToBulkMoveReason:   make(map[workload.EquivalenceHash]QuotaReservedReason),
 		finishedWorkloads:      sets.New[workload.Reference](),
 		queueInadmissibleCycle: -1,
-		compareFunc:            compareFunc,
-		snapshotSort:           snapshotSort,
+		log:                    ctrl.LoggerFrom(ctx),
+		wo:                     wo,
 		rwm:                    sync.RWMutex{},
 		clock:                  clock,
+		afsConfig:              options.afsConfig,
 		afsUsageLedger:         options.afsUsageLedger,
 		lqWeights:              lqWeights,
 		pw:                     &pw,
 	}
+	c.setOrdering(options.enableAdmissionFs, options.fsResWeights)
+	// Derive lessFunc from c.compareFunc so Update can switch the comparator
+	// under c.rwm and rebuild the heap without recreating it.
+	c.workloads.active = *heap.New(workloadKey, func(a, b *workload.Info) bool {
+		return c.compareFunc(a, b) < 0
+	})
+	return c
+}
+
+// setOrdering configures the active-heap comparator and lock-free snapshot sort.
+// Callers must hold c.rwm (or call during construction).
+func (c *ClusterQueue) setOrdering(enableAdmissionFs bool, fsResWeights map[corev1.ResourceName]float64) {
+	c.enableAdmissionFs = enableAdmissionFs
+	getLQWeight := func(lqKey utilqueue.LocalQueueReference) float64 {
+		return lookupLQWeight(c.lqWeights, lqKey)
+	}
+	// The comparator reads the sticky workload and cached weights live; safe
+	// because those writes and heap operations all hold rwm.
+	c.compareFunc = queueOrderingFunc(c.log, getLQWeight, c.wo, fsResWeights, enableAdmissionFs, c.afsUsageLedger, c.pw.stickyMatches)
+	// Snapshot sorts without the lock, so it captures the sticky workload once
+	// per sort rather than reading it live. See Kueue#12740.
+	c.snapshotSort = buildSnapshotSort(
+		c.log, c.wo, c.pw,
+		enableAdmissionFs, fsResWeights,
+		c.afsUsageLedger,
+	)
 }
 
 // Update updates the properties of this ClusterQueue.
@@ -341,6 +363,16 @@ func (c *ClusterQueue) Update(apiCQ *kueue.ClusterQueue) error {
 	}
 	c.namespaceSelector = nsSelector
 	c.active = apimeta.IsStatusConditionTrue(apiCQ.Status.Conditions, kueue.ClusterQueueActive)
+	if c.afsConfig != nil {
+		wantEnableAdmissionFs := afs.Enabled(c.afsConfig) &&
+			apiCQ.Spec.AdmissionScope != nil &&
+			apiCQ.Spec.AdmissionScope.AdmissionMode == kueue.UsageBasedAdmissionFairSharing
+		if wantEnableAdmissionFs != c.enableAdmissionFs {
+			enableAdmissionFs, fsResWeights := afs.ResourceWeights(apiCQ.Spec.AdmissionScope, c.afsConfig)
+			c.setOrdering(enableAdmissionFs, fsResWeights)
+			c.workloads.RebuildActiveHeap()
+		}
+	}
 	if features.Enabled(features.ConcurrentAdmission) {
 		c.ConcurrentAdmissionPolicy = apiCQ.Spec.ConcurrentAdmissionPolicy
 	}
@@ -716,7 +748,7 @@ func (c *ClusterQueue) pop(newCycle bool) *workload.Info {
 }
 
 func (c *ClusterQueue) hasPendingPenalties() bool {
-	if c.afsUsageLedger == nil {
+	if !c.enableAdmissionFs || c.afsUsageLedger == nil {
 		return false
 	}
 
@@ -756,8 +788,9 @@ func (c *ClusterQueue) Snapshot() []*workload.Info {
 	c.rwm.RLock()
 	elements := c.workloads.DumpAll()
 	lqWeights := maps.Clone(c.lqWeights)
+	snapshotSort := c.snapshotSort
 	c.rwm.RUnlock()
-	c.snapshotSort(elements, lqWeights)
+	snapshotSort(elements, lqWeights)
 	return elements
 }
 
@@ -769,14 +802,13 @@ func (c *ClusterQueue) Snapshot() []*workload.Info {
 // deep-copied AFS state and a point-in-time copy of cached LocalQueue weights to
 // avoid inconsistent comparisons from concurrent updates.
 func buildSnapshotSort(
-	ctx context.Context,
+	log logr.Logger,
 	wo workload.Ordering,
 	pw *preemptorWorkload,
 	enableAdmissionFs bool,
 	fsResWeights map[corev1.ResourceName]float64,
 	afsUsageLedger *queueafs.AfsUsageLedger,
 ) func(elements []*workload.Info, lqWeights map[utilqueue.LocalQueueReference]float64) {
-	log := ctrl.LoggerFrom(ctx)
 	if !enableAdmissionFs {
 		return func(elements []*workload.Info, _ map[utilqueue.LocalQueueReference]float64) {
 			slices.SortFunc(elements, baseCompareFunc(log, wo, pw.capturedStickyMatcher()))
@@ -904,7 +936,7 @@ func baseCompareFunc(log logr.Logger, wo workload.Ordering, stickyMatches func(w
 // instead of a fallible API read, so a failed LocalQueue lookup can no longer flip
 // the ordering rule between comparisons. See Kueue#13476.
 func queueOrderingFunc(
-	ctx context.Context,
+	log logr.Logger,
 	getLQWeight func(utilqueue.LocalQueueReference) float64,
 	wo workload.Ordering,
 	fsResWeights map[corev1.ResourceName]float64,
@@ -912,7 +944,6 @@ func queueOrderingFunc(
 	afsUsageLedger *queueafs.AfsUsageLedger,
 	stickyMatches func(workload.Reference) bool,
 ) func(a, b *workload.Info) int {
-	log := ctrl.LoggerFrom(ctx)
 	baseCmp := baseCompareFunc(log, wo, stickyMatches)
 	if !enableAdmissionFs {
 		return baseCmp
