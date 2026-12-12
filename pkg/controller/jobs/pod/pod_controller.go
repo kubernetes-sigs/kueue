@@ -202,6 +202,7 @@ var (
 	_ jobframework.ComposableJob                           = (*Pod)(nil)
 	_ jobframework.JobWithCustomWorkloadConditions         = (*Pod)(nil)
 	_ jobframework.TopLevelJob                             = (*Pod)(nil)
+	_ jobframework.JobWithPrebuiltWorkloadAdoption         = (*Pod)(nil)
 	_ jobframework.JobWithCustomQueueNameChange            = (*Pod)(nil)
 	_ jobframework.JobWithCustomQueueNameChangePreparation = (*Pod)(nil)
 )
@@ -1626,6 +1627,32 @@ func (p *Pod) applyDeploymentJobUID(ctx context.Context, c client.Client, wl *ku
 	}
 	wl.Labels[ctrlconstants.JobUIDLabel] = string(deployment.UID)
 	return nil
+}
+
+// CanAdoptPrebuiltWorkload reports whether the Pod may adopt wl. The Pods that a
+// Kueue-managed ancestor suspends run on the Workload that the ancestor creates and
+// owns, so they do not adopt a Workload with that name that the ancestor does not own.
+func (p *Pod) CanAdoptPrebuiltWorkload(ctx context.Context, c client.Client, wl *kueue.Workload) (bool, error) {
+	if p.integrationManager == nil {
+		return true, nil
+	}
+	if _, suspendedByParent := p.pod.Annotations[podconstants.SuspendedByParentAnnotation]; !suspendedByParent {
+		return true, nil
+	}
+	// MultiKueue creates the Workloads on a worker cluster without owner references.
+	if _, isMultiKueueRemote := wl.Labels[kueue.MultiKueueOriginLabel]; isMultiKueueRemote {
+		return true, nil
+	}
+	ancestor, err := p.integrationManager.FindAncestorJobManagedByKueue(ctx, c, &p.pod, p.manageJobsWithoutQueueName)
+	if err != nil {
+		return false, err
+	}
+	if ancestor == nil {
+		return true, nil
+	}
+	return slices.ContainsFunc(wl.OwnerReferences, func(ref metav1.OwnerReference) bool {
+		return ref.UID == ancestor.GetUID()
+	}), nil
 }
 
 func (p *Pod) workloadName() string {

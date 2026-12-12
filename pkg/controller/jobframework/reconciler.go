@@ -1352,6 +1352,22 @@ func (r *JobReconciler) ensurePrebuiltWorkload(ctx context.Context, wlName strin
 		return nil, nil
 	}
 
+	// A Workload the job already owns stays in use, so that running Pods are not
+	// stopped when a newer Kueue version adds a condition for adoption.
+	if aj, implements := job.(JobWithPrebuiltWorkloadAdoption); implements && !workloadOwnedBy(wl, job) {
+		canAdopt, err := aj.CanAdoptPrebuiltWorkload(ctx, r.client, wl)
+		if err != nil {
+			return nil, err
+		}
+		if !canAdopt {
+			log.V(3).Info(
+				"Skipping prebuilt Workload that the job cannot adopt",
+				"workload", klog.KObj(wl),
+			)
+			return nil, nil
+		}
+	}
+
 	if cj, implements := job.(ComposableJob); implements {
 		err = cj.EnsureWorkloadOwnedByAllMembers(ctx, r.client, r.record, wl)
 	} else {
