@@ -895,11 +895,6 @@ func (a *FlavorAssigner) findFlavorForPodSets(
 		probeRequests = filterRequestedResources(probeRequests, resourceGroup.CoveredResources)
 	}
 
-	podSets := make([]*kueue.PodSet, len(psIDs))
-	for idx, psID := range psIDs {
-		podSets[idx] = &a.wl.Obj.Spec.PodSets[psID]
-	}
-
 	best := flavorEvaluation{mode: worstGranularMode()}
 	consideredFlavors := newFlavorAssignmentAttempts(len(resourceGroup.Flavors))
 
@@ -915,7 +910,7 @@ func (a *FlavorAssigner) findFlavorForPodSets(
 			continue
 		}
 
-		fits, err := a.flavorFitsPodSets(log, fName, psIDs, podSets, resourceGroup, status, &consideredFlavors)
+		fits, err := a.flavorFitsPodSets(log, fName, psIDs, resourceGroup, status, &consideredFlavors)
 		if err != nil {
 			return nil, status, consideredFlavors
 		}
@@ -1004,12 +999,11 @@ func (a *FlavorAssigner) flavorFitsPodSets(
 	log logr.Logger,
 	fName kueue.ResourceFlavorReference,
 	psIDs []int,
-	podSets []*kueue.PodSet,
 	resourceGroup *resourcegroups.ResourceGroup,
 	status *Status,
 	consideredFlavors *FlavorAssignmentAttempts,
 ) (bool, error) {
-	flavorStatus := a.checkFlavorForPodSets(log, fName, psIDs, podSets, resourceGroup)
+	flavorStatus := a.checkFlavorForPodSets(log, fName, psIDs, resourceGroup)
 	if flavorStatus.IsFit() {
 		return true, nil
 	}
@@ -1190,7 +1184,6 @@ func (a *FlavorAssigner) checkFlavorForPodSets(
 	log logr.Logger,
 	flavorName kueue.ResourceFlavorReference,
 	psIDs []int,
-	podSets []*kueue.PodSet,
 	rg *resourcegroups.ResourceGroup,
 ) *Status {
 	status := NewStatus()
@@ -1207,7 +1200,7 @@ func (a *FlavorAssigner) checkFlavorForPodSets(
 	// flavors are correctly ignored when evaluating this flavor.
 	flavorLabelKeys := sets.KeySet(flavor.Spec.NodeLabels)
 
-	for psIdx, psID := range psIDs {
+	for _, psID := range psIDs {
 		if features.Enabled(features.TopologyAwareScheduling) {
 			ps := &a.wl.Obj.Spec.PodSets[psID]
 			if message := checkPodSetAndFlavorMatchForTAS(a.cq, a.wl.TopologySpreading, ps, a.wl.PodSpec(psID), flavor, rg); message != nil {
@@ -1216,7 +1209,8 @@ func (a *FlavorAssigner) checkFlavorForPodSets(
 				return status
 			}
 		}
-		podSpec := podSets[psIdx].Template.Spec
+		// The effective spec carries the constraints the Pods end up with.
+		podSpec := *a.wl.PodSpec(psID)
 		// The PodSpec is shared, so build a new slice rather than appending to its Tolerations.
 		tolerations := slices.Concat(podSpec.Tolerations, flavor.Spec.Tolerations)
 		taint, untolerated := corev1helpers.FindMatchingUntoleratedTaint(log, flavor.Spec.NodeTaints, tolerations, utiltaints.IsSchedulingTaint, true)
