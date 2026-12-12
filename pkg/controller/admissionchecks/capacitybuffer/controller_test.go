@@ -152,6 +152,11 @@ func TestReconcile(t *testing.T) {
 		ControllerName(kueuealpha.CapacityBufferControllerName).
 		Parameters(kueue.SchemeGroupVersion.Group, "CapacityBufferConfig", "config").
 		Obj()
+	// otherCheck uses a config that no case creates.
+	otherCheck := utiltestingapi.MakeAdmissionCheck("other-check").
+		ControllerName(kueuealpha.CapacityBufferControllerName).
+		Parameters(kueue.SchemeGroupVersion.Group, "CapacityBufferConfig", "other-config").
+		Obj()
 	gpuToleration := corev1.Toleration{Key: "gpu", Operator: corev1.TolerationOpExists, Effect: corev1.TaintEffectNoSchedule}
 	partiallyAdmitted := baseWorkload.Clone().Obj()
 	partiallyAdmitted.Status.Admission.PodSetAssignments[0].Count = new(int32(2))
@@ -244,6 +249,8 @@ func TestReconcile(t *testing.T) {
 		// foreignBuffers are owned by another workload.
 		foreignBuffers []*autoscaling.CapacityBuffer
 		podTemplates   []*corev1.PodTemplate
+		// check replaces the check that the other cases create.
+		check *kueue.AdmissionCheck
 		// foreignOwnedTemplate creates the trainer PodTemplate that Kueue would
 		// create, but owned by another workload.
 		foreignOwnedTemplate bool
@@ -257,6 +264,9 @@ func TestReconcile(t *testing.T) {
 
 		wantCheck        kueue.AdmissionCheckState
 		wantTransitioned bool
+		// wantOtherCheck is the expected state of other-check, for a workload
+		// that also uses it.
+		wantOtherCheck *kueue.AdmissionCheckState
 		// wantTransitionTime is the expected transition time of a check that does
 		// not transition, if it is not one hour ago.
 		wantTransitionTime metav1.Time
@@ -463,8 +473,133 @@ func TestReconcile(t *testing.T) {
 			wantTransitioned: true,
 			wantNoBuffers:    []string{trainerBufferName, loaderBufferName},
 		},
-		"pending when the config is missing": {
-			workload:      baseWorkload.Clone().Obj(),
+		"retry when the config is missing": {
+			workload: baseWorkload.Clone().Obj(),
+			buffers: []*autoscaling.CapacityBuffer{
+				makeCapacityBuffer(trainerBufferName, "check", "trainer", now, provisioningCondition(metav1.ConditionFalse, "RequiresNewCapacity")),
+			},
+			wantCheck: kueue.AdmissionCheckState{
+				Name:                "check",
+				State:               kueue.CheckStateRetry,
+				Message:             ConfigMissingMessage,
+				RequeueAfterSeconds: new(int32(60)),
+			},
+			wantTransitioned: true,
+			wantBuffers:      map[string]int32{trainerBufferName: 0},
+		},
+		"retry when the config is missing before any buffer is created": {
+			workload: baseWorkload.Clone().Obj(),
+			wantCheck: kueue.AdmissionCheckState{
+				Name:                "check",
+				State:               kueue.CheckStateRetry,
+				Message:             ConfigMissingMessage,
+				RequeueAfterSeconds: new(int32(60)),
+			},
+			wantTransitioned: true,
+			wantNoBuffers:    []string{trainerBufferName, loaderBufferName},
+		},
+		"retry when the check has no parameters reference": {
+			workload: baseWorkload.Clone().Obj(),
+			check: utiltestingapi.MakeAdmissionCheck("check").
+				ControllerName(kueuealpha.CapacityBufferControllerName).
+				Obj(),
+			config: gpuConfig,
+			buffers: []*autoscaling.CapacityBuffer{
+				makeCapacityBuffer(trainerBufferName, "check", "trainer", now, provisioningCondition(metav1.ConditionFalse, "RequiresNewCapacity")),
+			},
+			wantCheck: kueue.AdmissionCheckState{
+				Name:                "check",
+				State:               kueue.CheckStateRetry,
+				Message:             invalidParametersRefMessage,
+				RequeueAfterSeconds: new(int32(60)),
+			},
+			wantTransitioned: true,
+			wantBuffers:      map[string]int32{trainerBufferName: 0},
+		},
+		"retry when the parameters of the check reference another kind": {
+			workload: baseWorkload.Clone().Obj(),
+			check: utiltestingapi.MakeAdmissionCheck("check").
+				ControllerName(kueuealpha.CapacityBufferControllerName).
+				Parameters(kueue.SchemeGroupVersion.Group, "ProvisioningRequestConfig", "config").
+				Obj(),
+			config: gpuConfig,
+			buffers: []*autoscaling.CapacityBuffer{
+				makeCapacityBuffer(trainerBufferName, "check", "trainer", now, provisioningCondition(metav1.ConditionFalse, "RequiresNewCapacity")),
+			},
+			wantCheck: kueue.AdmissionCheckState{
+				Name:                "check",
+				State:               kueue.CheckStateRetry,
+				Message:             invalidParametersRefMessage,
+				RequeueAfterSeconds: new(int32(60)),
+			},
+			wantTransitioned: true,
+			wantBuffers:      map[string]int32{trainerBufferName: 0},
+		},
+		"doubles the default backoff with each retry when the config is missing": {
+			workload: baseWorkload.Clone().
+				AdmissionChecks(kueue.AdmissionCheckState{
+					Name:               "check",
+					State:              kueue.CheckStatePending,
+					LastTransitionTime: earlier,
+					RetryCount:         new(int32(1)),
+				}).
+				Obj(),
+			wantCheck: kueue.AdmissionCheckState{
+				Name:                "check",
+				State:               kueue.CheckStateRetry,
+				Message:             ConfigMissingMessage,
+				RetryCount:          new(int32(1)),
+				RequeueAfterSeconds: new(int32(120)),
+			},
+			wantTransitioned: true,
+		},
+		"caps the default backoff when the config is missing": {
+			workload: baseWorkload.Clone().
+				AdmissionChecks(kueue.AdmissionCheckState{
+					Name:               "check",
+					State:              kueue.CheckStatePending,
+					LastTransitionTime: earlier,
+					RetryCount:         new(int32(5)),
+				}).
+				Obj(),
+			wantCheck: kueue.AdmissionCheckState{
+				Name:                "check",
+				State:               kueue.CheckStateRetry,
+				Message:             ConfigMissingMessage,
+				RetryCount:          new(int32(5)),
+				RequeueAfterSeconds: new(int32(1800)),
+			},
+			wantTransitioned: true,
+		},
+		"keeps a retry check when the config is missing": {
+			workload: baseWorkload.Clone().
+				AdmissionChecks(kueue.AdmissionCheckState{
+					Name:                "check",
+					State:               kueue.CheckStateRetry,
+					Message:             "CapacityBuffers did not fit existing capacity within 60s",
+					LastTransitionTime:  earlier,
+					RequeueAfterSeconds: new(int32(30)),
+				}).
+				Obj(),
+			wantCheck: kueue.AdmissionCheckState{
+				Name:                "check",
+				State:               kueue.CheckStateRetry,
+				Message:             "CapacityBuffers did not fit existing capacity within 60s",
+				RequeueAfterSeconds: new(int32(30)),
+			},
+		},
+		"keeps a rejected check when the config is missing": {
+			workload: baseWorkload.Clone().
+				AdmissionChecks(kueue.AdmissionCheckState{
+					Name:               "check",
+					State:              kueue.CheckStateRejected,
+					LastTransitionTime: earlier,
+				}).
+				Obj(),
+			wantCheck: kueue.AdmissionCheckState{Name: "check", State: kueue.CheckStateRejected},
+		},
+		"pending when the check is added to an admitted workload and the config is missing": {
+			workload:      baseWorkload.Clone().AdmittedAt(true, now).Obj(),
 			wantCheck:     kueue.AdmissionCheckState{Name: "check", State: kueue.CheckStatePending, Message: CheckInactiveMessage},
 			wantNoBuffers: []string{trainerBufferName},
 		},
@@ -480,16 +615,62 @@ func TestReconcile(t *testing.T) {
 			wantCheck:     readyCheck,
 			wantNoBuffers: []string{trainerBufferName},
 		},
-		"pending when the config of a ready check is missing before admission": {
+		"retry when the config of a ready check is missing before admission": {
 			workload: baseWorkload.Clone().
 				AdmissionChecks(readyCheck).
 				Obj(),
 			buffers: []*autoscaling.CapacityBuffer{
 				makeCapacityBuffer(trainerBufferName, "check", "trainer", now, provisioningCondition(metav1.ConditionTrue, ReasonFitsExistingCapacity)),
 			},
-			wantCheck:        kueue.AdmissionCheckState{Name: "check", State: kueue.CheckStatePending, Message: CheckInactiveMessage, PodSetUpdates: gatedTrainer},
+			wantCheck: kueue.AdmissionCheckState{
+				Name:                "check",
+				State:               kueue.CheckStateRetry,
+				Message:             ConfigMissingMessage,
+				RequeueAfterSeconds: new(int32(60)),
+				// The controller clears the updates, but the fake client merges the
+				// apply patch, so the updates of the Ready state stay.
+				PodSetUpdates: gatedTrainer,
+			},
 			wantTransitioned: true,
 			wantBuffers:      map[string]int32{trainerBufferName: 0},
+		},
+		"retry when the config of a ready check is missing while the topology is pending": {
+			workload: topologyPending(readyCheck),
+			buffers: []*autoscaling.CapacityBuffer{
+				makeCapacityBuffer(trainerBufferName, "check", "trainer", now, provisioningCondition(metav1.ConditionTrue, ReasonFitsExistingCapacity)),
+			},
+			wantCheck: kueue.AdmissionCheckState{
+				Name:                "check",
+				State:               kueue.CheckStateRetry,
+				Message:             ConfigMissingMessage,
+				RequeueAfterSeconds: new(int32(60)),
+				// The controller clears the updates, but the fake client merges the
+				// apply patch, so the updates of the Ready state stay.
+				PodSetUpdates: gatedTrainer,
+			},
+			wantTransitioned: true,
+			wantBuffers:      map[string]int32{trainerBufferName: 0},
+		},
+		"retry only the check whose config is missing": {
+			workload: baseWorkload.Clone().
+				AdmissionChecks(
+					kueue.AdmissionCheckState{Name: "check", State: kueue.CheckStatePending, LastTransitionTime: earlier},
+					kueue.AdmissionCheckState{Name: "other-check", State: kueue.CheckStatePending, LastTransitionTime: earlier},
+				).
+				Obj(),
+			config:    gpuConfig,
+			wantCheck: kueue.AdmissionCheckState{Name: "check", State: kueue.CheckStatePending, Message: buffersPendingMessage},
+			wantOtherCheck: &kueue.AdmissionCheckState{
+				Name:                "other-check",
+				State:               kueue.CheckStateRetry,
+				Message:             ConfigMissingMessage,
+				LastTransitionTime:  metav1.NewTime(now),
+				RequeueAfterSeconds: new(int32(60)),
+			},
+			wantBuffers:      map[string]int32{trainerBufferName: 4},
+			wantNoBuffers:    []string{CapacityBufferName("wl", "other-check", "trainer")},
+			wantNodeSelector: map[string]map[string]string{trainerBufferName: {"pool": "gpu"}},
+			wantTolerations:  map[string][]corev1.Toleration{trainerBufferName: {gpuToleration}},
 		},
 		"keeps the buffers while the workload is not admitted yet": {
 			workload: baseWorkload.Clone().
@@ -775,7 +956,11 @@ func TestReconcile(t *testing.T) {
 	for name, tc := range cases {
 		t.Run(name, func(t *testing.T) {
 			ctx, _ := utiltesting.ContextWithLog(t)
-			objs := append([]client.Object{tc.workload, check}, flavors...)
+			ac := check
+			if tc.check != nil {
+				ac = tc.check
+			}
+			objs := append([]client.Object{tc.workload, ac, otherCheck}, flavors...)
 			if tc.config != nil {
 				objs = append(objs, tc.config)
 			}
@@ -843,7 +1028,11 @@ func TestReconcile(t *testing.T) {
 			if tc.wantTransitioned {
 				wantCheck.LastTransitionTime = metav1.NewTime(now)
 			}
-			if diff := cmp.Diff([]kueue.AdmissionCheckState{wantCheck}, gotWl.Status.AdmissionChecks); diff != "" {
+			wantChecks := []kueue.AdmissionCheckState{wantCheck}
+			if tc.wantOtherCheck != nil {
+				wantChecks = append(wantChecks, *tc.wantOtherCheck)
+			}
+			if diff := cmp.Diff(wantChecks, gotWl.Status.AdmissionChecks); diff != "" {
 				t.Errorf("Unexpected admission checks (-want/+got):\n%s", diff)
 			}
 
