@@ -38,6 +38,7 @@ import (
 type multiKueueAdapter struct{}
 
 var _ jobframework.MultiKueueAdapter = (*multiKueueAdapter)(nil)
+var _ jobframework.MultiKueueLocalStatusResetter = (*multiKueueAdapter)(nil)
 
 func (b *multiKueueAdapter) SyncJob(ctx context.Context, localClient client.Client, remoteClient client.Client, key types.NamespacedName, workloadName, origin string) (bool, error) {
 	localJob := sparkv1beta2.SparkApplication{}
@@ -120,4 +121,24 @@ func (*multiKueueAdapter) WorkloadKeysFor(o runtime.Object) ([]types.NamespacedN
 	}
 
 	return []types.NamespacedName{{Name: prebuiltWorkload, Namespace: sparkApp.Namespace}}, nil
+}
+
+// ResetLocalStatus clears the running application state copied from the remote
+// SparkApplication so an evicted Workload whose remote SparkApplication was lost
+// can finish eviction and release quota.
+func (b *multiKueueAdapter) ResetLocalStatus(ctx context.Context, localClient client.Client, key types.NamespacedName) error {
+	localJob := sparkv1beta2.SparkApplication{}
+	if err := localClient.Get(ctx, key, &localJob); err != nil {
+		return client.IgnoreNotFound(err)
+	}
+	if ptr.Deref(localJob.Spec.ManagedBy, "") != kueue.MultiKueueControllerName || !localJob.DeletionTimestamp.IsZero() {
+		return nil
+	}
+	sa := fromObject(&localJob)
+	if _, _, finished := sa.Finished(ctx); finished || !sa.IsActive() {
+		return nil
+	}
+	localJob.Status.AppState.State = sparkv1beta2.ApplicationStateNew
+	// Send the full status for the same reason as SyncJob: driverInfo is required by the CRD.
+	return localClient.Status().Update(ctx, &localJob)
 }
