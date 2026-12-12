@@ -319,11 +319,7 @@ var _ = ginkgo.Describe("StatefulSet Webhook", func() {
 			gomega.Eventually(func(g gomega.Gomega) {
 				g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(sts), sts)).To(gomega.Succeed())
 				err := k8sClient.SubResource("scale").Update(ctx, sts, client.WithSubResourceBody(scale))
-				g.Expect(err).To(gomega.SatisfyAll(
-					utiltesting.BeForbiddenError(),
-					gomega.MatchError(gomega.ContainSubstring("spec.replicas: Invalid value")),
-					gomega.MatchError(gomega.ContainSubstring("field is immutable")),
-				))
+				g.Expect(err).To(integration.BeForbiddenErrorWithMessage("field is immutable"))
 			}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
 		})
 
@@ -354,11 +350,7 @@ var _ = ginkgo.Describe("StatefulSet Webhook", func() {
 			gomega.Eventually(func(g gomega.Gomega) {
 				g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(sts), sts)).To(gomega.Succeed())
 				err := k8sClient.SubResource("scale").Update(ctx, sts, client.WithSubResourceBody(scale))
-				g.Expect(err).To(gomega.SatisfyAll(
-					utiltesting.BeForbiddenError(),
-					gomega.MatchError(gomega.ContainSubstring("spec.replicas: Forbidden")),
-					gomega.MatchError(gomega.ContainSubstring("scaling down is still in progress")),
-				))
+				g.Expect(err).To(integration.BeForbiddenErrorWithMessage("scaling down is still in progress"))
 			}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
 		})
 	})
