@@ -26,6 +26,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/sets"
+	"k8s.io/component-base/featuregate"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
@@ -347,78 +348,6 @@ func TestPodUsageReconcilerUpdate(t *testing.T) {
 	}
 }
 
-func TestPodUsageReconcilerRecreatedNonTASPod(t *testing.T) {
-	for name, vectorized := range map[string]bool{"map requests": false, "vectorized requests": true} {
-		t.Run(name, func(t *testing.T) {
-			features.SetFeatureGateDuringTest(t, features.VectorizedResourceRequests, vectorized)
-			for name, tc := range map[string]struct {
-				requests corev1.ResourceList
-				wantNode bool
-			}{
-				"CPU request disappears": {wantNode: true},
-				"CPU disappears while memory increases": {
-					requests: corev1.ResourceList{corev1.ResourceMemory: resource.MustParse("2Gi")},
-					wantNode: true,
-				},
-				"CPU request decreases": {
-					requests: corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("1")},
-					wantNode: true,
-				},
-				"CPU request stays unchanged": {
-					requests: corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("2")},
-				},
-				"CPU request increases": {
-					requests: corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("3")},
-				},
-			} {
-				t.Run(name, func(t *testing.T) {
-					ctx, _ := utiltesting.ContextWithLog(t)
-					oldPod := testingpod.MakePod("pod", "ns").UID("old-pod").
-						NodeName("node-a").Request(corev1.ResourceCPU, "2").Obj()
-					cl := utiltesting.NewClientBuilder().WithObjects(oldPod).Build()
-					cache := schdcache.New(cl)
-					r := newPodUsageReconciler(cl, nil, cache, nil)
-					req := ctrl.Request{NamespacedName: client.ObjectKeyFromObject(oldPod)}
-					if _, err := r.Reconcile(ctx, req); err != nil {
-						t.Fatal(err)
-					}
-					if r.pending.nodes.Len() != 0 {
-						t.Fatalf("initial Pod unexpectedly freed capacity: %v", r.pending.nodes)
-					}
-
-					// Delete and create events can coalesce before reconciliation, so
-					// the next Get observes the replacement without a NotFound result.
-					if err := cl.Delete(ctx, oldPod); err != nil {
-						t.Fatal(err)
-					}
-					newPod := testingpod.MakePod("pod", "ns").UID("new-pod").NodeName("node-a").Obj()
-					newPod.Spec.Containers[0].Resources.Requests = tc.requests
-					if err := cl.Create(ctx, newPod); err != nil {
-						t.Fatal(err)
-					}
-					if _, err := r.Reconcile(ctx, req); err != nil {
-						t.Fatal(err)
-					}
-					wantNodes := sets.New[string]()
-					if tc.wantNode {
-						wantNodes.Insert("node-a")
-					}
-					if !r.pending.nodes.Equal(wantNodes) {
-						t.Errorf("pending nodes = %v, want %v", r.pending.nodes, wantNodes)
-					}
-					r.pending.drain()
-					if _, err := r.Reconcile(ctx, req); err != nil {
-						t.Fatal(err)
-					}
-					if r.pending.nodes.Len() != 0 {
-						t.Errorf("repeated reconciliation notified freed capacity: %v", r.pending.nodes)
-					}
-				})
-			}
-		})
-	}
-}
-
 func TestDrainPendingNodes(t *testing.T) {
 	tests := map[string]struct {
 		initialNodes    []string
@@ -508,9 +437,21 @@ func (f *fakeSimulatorFactory) NewSimulator(_ context.Context, _ []*corev1.Node,
 	return nil, nil
 }
 
-func TestReconcileNotifiesFreedNodeOnUntrackPod(t *testing.T) {
-	features.SetFeatureGateDuringTest(t, features.SchedulerLibraryIntegration, true)
-	podKey := types.NamespacedName{Namespace: "ns", Name: "tas-pod"}
+func TestPodUsageReconciler_Reconcile(t *testing.T) {
+	podKey := types.NamespacedName{Namespace: "ns", Name: "pod"}
+	tasPodKey := types.NamespacedName{Namespace: "ns", Name: "tas-pod"}
+	errClientGet := errors.New("boom")
+
+	oldNonTASPod := testingpod.MakePod("pod", "ns").UID("old-pod").
+		NodeName("node-a").Request(corev1.ResourceCPU, "2").Obj()
+	runningNonTASPod := testingpod.MakePod("pod", "ns").
+		NodeName("node-a").
+		StatusPhase(corev1.PodRunning).
+		Request(corev1.ResourceCPU, "1").
+		Obj()
+	terminatedNonTASPod := runningNonTASPod.DeepCopy()
+	terminatedNonTASPod.Status.Phase = corev1.PodSucceeded
+	unscheduledPod := testingpod.MakePod("pod", "ns").Request(corev1.ResourceCPU, "1").Obj()
 
 	runningTASPod := testingpod.MakePod("tas-pod", "ns").
 		NodeName("node-a").
@@ -519,74 +460,204 @@ func TestReconcileNotifiesFreedNodeOnUntrackPod(t *testing.T) {
 		StatusPhase(corev1.PodRunning).
 		Request(corev1.ResourceCPU, "1").
 		Obj()
-
 	terminatedTASPod := runningTASPod.DeepCopy()
 	terminatedTASPod.Status.Phase = corev1.PodSucceeded
 
-	tests := map[string]struct {
-		objects         []client.Object
-		seedSimulator   bool
-		seedTASUsage    bool
-		wantPendingKeys sets.Set[string]
-	}{
+	type testCase struct {
+		podKey           types.NamespacedName
+		featureGates     map[featuregate.Feature]bool
+		oldPod           *corev1.Pod
+		newPod           *corev1.Pod
+		objects          []client.Object
+		seedNonTASPod    *corev1.Pod
+		seedSimulator    bool
+		seedTASUsage     bool
+		setupTASCluster  bool
+		getErr           error
+		wantPendingNodes sets.Set[string]
+	}
+
+	tests := map[string]testCase{
+		"deleted non-TAS pod frees node": {
+			podKey:           podKey,
+			seedNonTASPod:    runningNonTASPod,
+			wantPendingNodes: sets.New("node-a"),
+		},
+		"terminated non-TAS pod frees node": {
+			podKey:           podKey,
+			objects:          []client.Object{terminatedNonTASPod},
+			seedNonTASPod:    runningNonTASPod,
+			wantPendingNodes: sets.New("node-a"),
+		},
+		"unscheduled pod does not notify freed node": {
+			podKey:           podKey,
+			objects:          []client.Object{unscheduledPod},
+			wantPendingNodes: sets.New[string](),
+		},
+		"client Get error is returned": {
+			podKey:           podKey,
+			getErr:           errClientGet,
+			wantPendingNodes: sets.New[string](),
+		},
 		"terminated TAS pod notifies freed node": {
-			objects:         []client.Object{terminatedTASPod},
-			seedSimulator:   true,
-			wantPendingKeys: sets.New[string]("node-a"),
+			podKey:           tasPodKey,
+			featureGates:     map[featuregate.Feature]bool{features.SchedulerLibraryIntegration: true},
+			objects:          []client.Object{terminatedTASPod},
+			seedSimulator:    true,
+			setupTASCluster:  true,
+			wantPendingNodes: sets.New("node-a"),
 		},
 		"deleted TAS pod notifies freed node": {
-			seedSimulator:   true,
-			wantPendingKeys: sets.New[string]("node-a"),
+			podKey:           tasPodKey,
+			featureGates:     map[featuregate.Feature]bool{features.SchedulerLibraryIntegration: true},
+			seedSimulator:    true,
+			setupTASCluster:  true,
+			wantPendingNodes: sets.New("node-a"),
 		},
 		"terminated TAS pod clears simulator and physical usage": {
-			objects:         []client.Object{terminatedTASPod},
-			seedSimulator:   true,
-			seedTASUsage:    true,
-			wantPendingKeys: sets.New[string]("node-a"),
+			podKey:           tasPodKey,
+			featureGates:     map[featuregate.Feature]bool{features.SchedulerLibraryIntegration: true},
+			objects:          []client.Object{terminatedTASPod},
+			seedSimulator:    true,
+			seedTASUsage:     true,
+			setupTASCluster:  true,
+			wantPendingNodes: sets.New("node-a"),
 		},
 		"deleted TAS pod clears simulator and physical usage": {
-			seedSimulator:   true,
-			seedTASUsage:    true,
-			wantPendingKeys: sets.New[string]("node-a"),
+			podKey:           tasPodKey,
+			featureGates:     map[featuregate.Feature]bool{features.SchedulerLibraryIntegration: true},
+			seedSimulator:    true,
+			seedTASUsage:     true,
+			setupTASCluster:  true,
+			wantPendingNodes: sets.New("node-a"),
 		},
 		"deleted TAS pod with only physical usage notifies freed node": {
-			seedTASUsage:    true,
-			wantPendingKeys: sets.New[string]("node-a"),
+			podKey:           tasPodKey,
+			featureGates:     map[featuregate.Feature]bool{features.SchedulerLibraryIntegration: true},
+			seedTASUsage:     true,
+			setupTASCluster:  true,
+			wantPendingNodes: sets.New("node-a"),
 		},
+	}
+
+	recreatedCases := map[string]struct {
+		requests corev1.ResourceList
+		wantNode bool
+	}{
+		"CPU request disappears": {wantNode: true},
+		"CPU disappears while memory increases": {
+			requests: corev1.ResourceList{corev1.ResourceMemory: resource.MustParse("2Gi")},
+			wantNode: true,
+		},
+		"CPU request decreases": {
+			requests: corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("1")},
+			wantNode: true,
+		},
+		"CPU request stays unchanged": {
+			requests: corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("2")},
+		},
+		"CPU request increases": {
+			requests: corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("3")},
+		},
+	}
+	for caseName, rc := range recreatedCases {
+		for mode, vectorized := range map[string]bool{"map requests": false, "vectorized requests": true} {
+			newPod := testingpod.MakePod("pod", "ns").UID("new-pod").NodeName("node-a").Obj()
+			newPod.Spec.Containers[0].Resources.Requests = rc.requests
+			wantNodes := sets.New[string]()
+			if rc.wantNode {
+				wantNodes.Insert("node-a")
+			}
+			tests["recreated non-TAS pod ("+caseName+", "+mode+")"] = testCase{
+				podKey:           podKey,
+				featureGates:     map[featuregate.Feature]bool{features.VectorizedResourceRequests: vectorized},
+				oldPod:           oldNonTASPod.DeepCopy(),
+				newPod:           newPod,
+				wantPendingNodes: wantNodes,
+			}
+		}
 	}
 
 	for name, tc := range tests {
 		t.Run(name, func(t *testing.T) {
+			features.SetFeatureGatesDuringTest(t, tc.featureGates)
 			ctx, log := utiltesting.ContextWithLog(t)
-			cl := utiltesting.NewClientBuilder().WithObjects(tc.objects...).Build()
-			simulatorFactory := &fakeSimulatorFactory{}
-			cache := schdcache.New(cl, schdcache.WithSimulatorFactory(simulatorFactory))
+
+			builder := utiltesting.NewClientBuilder().WithObjects(tc.objects...)
+			if tc.oldPod != nil {
+				builder = builder.WithObjects(tc.oldPod)
+			}
+			if tc.getErr != nil {
+				builder = builder.WithInterceptorFuncs(interceptor.Funcs{
+					Get: func(context.Context, client.WithWatch, client.ObjectKey, client.Object, ...client.GetOption) error {
+						return tc.getErr
+					},
+				})
+			}
+			cl := builder.Build()
+
+			var simulatorFactory *fakeSimulatorFactory
+			var cache *schdcache.Cache
+			if tc.setupTASCluster {
+				simulatorFactory = &fakeSimulatorFactory{}
+				cache = schdcache.New(cl, schdcache.WithSimulatorFactory(simulatorFactory))
+			} else {
+				cache = schdcache.New(cl)
+			}
 			r := newPodUsageReconciler(cl, nil, cache, nil)
 
-			cache.TASCache().SyncNode(testingnode.MakeNode("node-a").
-				Label(corev1.LabelHostname, "node-a").
-				StatusAllocatable(corev1.ResourceList{
-					corev1.ResourceCPU: resource.MustParse("2"), corev1.ResourcePods: resource.MustParse("10"),
-				}).Ready().Obj())
-			cache.AddOrUpdateTopology(log, utiltestingapi.MakeTopology("default").Levels(corev1.LabelHostname).Obj())
-			cache.AddOrUpdateResourceFlavor(log, utiltestingapi.MakeResourceFlavor("tas-flavor").TopologyName("default").Obj())
-			if err := cache.AddClusterQueue(ctx, utiltestingapi.MakeClusterQueue("cq").
-				ResourceGroup(*utiltestingapi.MakeFlavorQuotas("tas-flavor").Resource(corev1.ResourceCPU, "2").Obj()).Obj()); err != nil {
-				t.Fatal(err)
-			}
-			freeCapacity := func() string {
-				t.Helper()
-				snapshot, err := cache.Snapshot(ctx)
-				if err != nil {
+			var freeCapacity func() string
+			var wantCapacity string
+			if tc.setupTASCluster {
+				cache.TASCache().SyncNode(testingnode.MakeNode("node-a").
+					Label(corev1.LabelHostname, "node-a").
+					StatusAllocatable(corev1.ResourceList{
+						corev1.ResourceCPU: resource.MustParse("2"), corev1.ResourcePods: resource.MustParse("10"),
+					}).Ready().Obj())
+				cache.AddOrUpdateTopology(log, utiltestingapi.MakeTopology("default").Levels(corev1.LabelHostname).Obj())
+				cache.AddOrUpdateResourceFlavor(log, utiltestingapi.MakeResourceFlavor("tas-flavor").TopologyName("default").Obj())
+				if err := cache.AddClusterQueue(ctx, utiltestingapi.MakeClusterQueue("cq").
+					ResourceGroup(*utiltestingapi.MakeFlavorQuotas("tas-flavor").Resource(corev1.ResourceCPU, "2").Obj()).Obj()); err != nil {
 					t.Fatal(err)
 				}
-				capacity, err := snapshot.ClusterQueue("cq").TASFlavors["tas-flavor"].SerializeFreeCapacityPerDomain()
-				if err != nil {
+				freeCapacity = func() string {
+					t.Helper()
+					snapshot, err := cache.Snapshot(ctx)
+					if err != nil {
+						t.Fatal(err)
+					}
+					capacity, err := snapshot.ClusterQueue("cq").TASFlavors["tas-flavor"].SerializeFreeCapacityPerDomain()
+					if err != nil {
+						t.Fatal(err)
+					}
+					return capacity
+				}
+				wantCapacity = freeCapacity()
+			}
+
+			if tc.oldPod != nil {
+				req := ctrl.Request{NamespacedName: tc.podKey}
+				if _, err := r.Reconcile(ctx, req); err != nil {
 					t.Fatal(err)
 				}
-				return capacity
+				if r.pending.nodes.Len() != 0 {
+					t.Fatalf("initial Pod unexpectedly freed capacity: %v", r.pending.nodes)
+				}
+				// Delete and create events can coalesce before reconciliation, so
+				// the next Get observes the replacement without a NotFound result.
+				if err := cl.Delete(ctx, tc.oldPod); err != nil {
+					t.Fatal(err)
+				}
+				if tc.newPod != nil {
+					if err := cl.Create(ctx, tc.newPod); err != nil {
+						t.Fatal(err)
+					}
+				}
 			}
-			wantCapacity := freeCapacity()
+
+			if tc.seedNonTASPod != nil {
+				cache.TASCache().UpdateNonTASUsage(tc.seedNonTASPod, log)
+			}
 			if tc.seedSimulator {
 				cache.TrackPod(ctx, runningTASPod)
 			}
@@ -597,24 +668,30 @@ func TestReconcileNotifiesFreedNodeOnUntrackPod(t *testing.T) {
 				}
 			}
 
-			if _, err := r.Reconcile(ctx, ctrl.Request{NamespacedName: podKey}); err != nil {
-				t.Fatalf("Reconcile failed: %v", err)
+			req := ctrl.Request{NamespacedName: tc.podKey}
+			_, err := r.Reconcile(ctx, req)
+			if !errors.Is(err, tc.getErr) {
+				t.Fatalf("Reconcile() error = %v, want %v", err, tc.getErr)
 			}
-			if !r.pending.nodes.Equal(tc.wantPendingKeys) {
-				t.Errorf("pendingRequeueNodes = %v, want %v", r.pending.nodes, tc.wantPendingKeys)
+			if !r.pending.nodes.Equal(tc.wantPendingNodes) {
+				t.Errorf("pending nodes = %v, want %v", r.pending.nodes, tc.wantPendingNodes)
 			}
-			if pods := simulatorFactory.pods.Pods(); len(pods) != 0 {
-				t.Errorf("simulator still tracks Pods: %v", pods)
+			if tc.setupTASCluster {
+				if pods := simulatorFactory.pods.Pods(); len(pods) != 0 {
+					t.Errorf("simulator still tracks Pods: %v", pods)
+				}
+				if got := freeCapacity(); got != wantCapacity {
+					t.Errorf("physical capacity = %s, want %s", got, wantCapacity)
+				}
 			}
-			if got := freeCapacity(); got != wantCapacity {
-				t.Errorf("physical capacity = %s, want %s", got, wantCapacity)
-			}
-			r.pending.drain()
-			if _, err := r.Reconcile(ctx, ctrl.Request{NamespacedName: podKey}); err != nil {
-				t.Fatalf("repeated Reconcile failed: %v", err)
-			}
-			if r.pending.nodes.Len() != 0 {
-				t.Errorf("repeated Reconcile notified freed nodes: %v", r.pending.nodes)
+			if tc.getErr == nil {
+				r.pending.drain()
+				if _, err := r.Reconcile(ctx, req); err != nil {
+					t.Fatalf("repeated Reconcile() error = %v", err)
+				}
+				if r.pending.nodes.Len() != 0 {
+					t.Errorf("repeated Reconcile notified freed nodes: %v", r.pending.nodes)
+				}
 			}
 		})
 	}
