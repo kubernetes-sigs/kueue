@@ -22,11 +22,11 @@ aliases:
   kueueviz-reviewers:
     - danylott
     - mykysha
-  multikueue-reviewers:
-    - kevin85421
   multikueue-approvers:
     - mbobrovskyi
     - olekzabl
+  multikueue-reviewers:
+    - kevin85421
   concurrent-admission-reviewers:
     - ivnovakov
   configurable-preemptions-reviewers:
