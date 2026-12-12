@@ -120,6 +120,28 @@ var fsFallbackReproWls = []fsFallbackWl{
 // fsRejectedPlanStrategies are the fair sharing strategies that reproduce the rejected plan.
 var fsRejectedPlanStrategies = []config.PreemptionStrategy{config.LessThanInitialShare}
 
+var fsWithinNominalWls = []fsFallbackWl{
+	{name: "p_low", cq: "p", cpu: "4", prio: 1},
+	{name: "p_mid", cq: "p", cpu: "2", prio: 2},
+	{name: "s_small", cq: "s", cpu: "1", prio: 0},
+	{name: "s_big", cq: "s", cpu: "9", prio: 1},
+}
+
+var fsNotWithinNominalWls = []fsFallbackWl{
+	{name: "p_low", cq: "p", cpu: "4", prio: 1},
+	{name: "p_mid", cq: "p", cpu: "2", prio: 2},
+	{name: "p_same", cq: "p", cpu: "4", prio: 10},
+	{name: "s_small", cq: "s", cpu: "1", prio: 0},
+	{name: "s_big", cq: "s", cpu: "9", prio: 1},
+}
+
+var fsOwnSufficesWls = []fsFallbackWl{
+	{name: "p_low", cq: "p", cpu: "4", prio: 1},
+	{name: "p_mid", cq: "p", cpu: "6", prio: 2},
+	{name: "s_small", cq: "s", cpu: "1", prio: 0},
+	{name: "s_big", cq: "s", cpu: "9", prio: 1},
+}
+
 // fsDefaultsRejectedTree returns p and q in one flat cohort, where the default strategies pick a plan the final check rejects.
 func fsDefaultsRejectedTree() ([]*kueue.ClusterQueue, []*kueue.Cohort) {
 	makeCQ := func(name string) *kueue.ClusterQueue {
@@ -239,6 +261,8 @@ func TestFairPreemptions(t *testing.T) {
 	boundCQs, boundCohorts := fsFallbackTree("15", "0", false, kueue.PreemptionPolicyLowerPriority)
 	neverCQs, neverCohorts := fsFallbackTree("24", "0", false, kueue.PreemptionPolicyNever)
 	defaultsRejectedCQs, defaultsRejectedCohorts := fsDefaultsRejectedTree()
+	withinNominalCQs, withinNominalCohorts := fsFallbackTree("6", "10", false, kueue.PreemptionPolicyLowerPriority)
+	notWithinNominalCQs, notWithinNominalCohorts := fsFallbackTree("10", "10", false, kueue.PreemptionPolicyLowerPriority)
 	cases := map[string]struct {
 		clusterQueues    []*kueue.ClusterQueue
 		cohorts          []*kueue.Cohort
@@ -1709,10 +1733,48 @@ func TestFairPreemptions(t *testing.T) {
 				*utiltestingapi.MakeWorkload("t1", "ns").Request(corev1.ResourceCPU, "10").Priority(0).Creation(now.Add(time.Minute)).SimpleReserveQuota("qt", "default", now).Obj(),
 				*utiltestingapi.MakeWorkload("t2", "ns").Request(corev1.ResourceCPU, "70").Priority(0).Creation(now).SimpleReserveQuota("qt", "default", now).Obj(),
 			},
+			incoming: utiltestingapi.MakeWorkload("p_hero", "ns").Request(corev1.ResourceCPU, "50").Priority(10).Creation(now.Add(-time.Hour)).Obj(),
+			targetCQ: "qp",
+			wantPreempted: sets.New(
+				targetKeyReason("ns/p_small", kueue.InClusterQueueReason),
+				targetKeyReason("ns/t2", kueue.InCohortReclamationReason),
+			),
+			featureGates: map[featuregate.Feature]bool{features.FairSharingReevaluatePreemptionCandidates: true},
+		},
+		"re-evaluated LessThanOrEqualToFinalShare preemption is not retried when the fallback is disabled": {
+			strategies: []config.PreemptionStrategy{config.LessThanOrEqualToFinalShare},
+			clusterQueues: []*kueue.ClusterQueue{
+				utiltestingapi.MakeClusterQueue("qp").
+					Cohort("all").
+					ResourceGroup(*utiltestingapi.MakeFlavorQuotas("default").
+						Resource(corev1.ResourceCPU, "50").Obj()).
+					Preemption(kueue.ClusterQueuePreemption{
+						WithinClusterQueue:  kueue.PreemptionPolicyLowerOrNewerEqualPriority,
+						ReclaimWithinCohort: kueue.PreemptionPolicyAny,
+					}).
+					Obj(),
+				utiltestingapi.MakeClusterQueue("qt").
+					Cohort("all").
+					ResourceGroup(*utiltestingapi.MakeFlavorQuotas("default").
+						Resource(corev1.ResourceCPU, "50").Obj()).
+					Preemption(kueue.ClusterQueuePreemption{
+						WithinClusterQueue:  kueue.PreemptionPolicyLowerOrNewerEqualPriority,
+						ReclaimWithinCohort: kueue.PreemptionPolicyAny,
+					}).
+					Obj(),
+			},
+			admitted: []kueue.Workload{
+				*utiltestingapi.MakeWorkload("p_small", "ns").Request(corev1.ResourceCPU, "20").Priority(0).Creation(now).SimpleReserveQuota("qp", "default", now).Obj(),
+				*utiltestingapi.MakeWorkload("t1", "ns").Request(corev1.ResourceCPU, "10").Priority(0).Creation(now.Add(time.Minute)).SimpleReserveQuota("qt", "default", now).Obj(),
+				*utiltestingapi.MakeWorkload("t2", "ns").Request(corev1.ResourceCPU, "70").Priority(0).Creation(now).SimpleReserveQuota("qt", "default", now).Obj(),
+			},
 			incoming:      utiltestingapi.MakeWorkload("p_hero", "ns").Request(corev1.ResourceCPU, "50").Priority(10).Creation(now.Add(-time.Hour)).Obj(),
 			targetCQ:      "qp",
 			wantPreempted: nil,
-			featureGates:  map[featuregate.Feature]bool{features.FairSharingReevaluatePreemptionCandidates: true},
+			featureGates: map[featuregate.Feature]bool{
+				features.FairSharingReevaluatePreemptionCandidates:    true,
+				features.FairSharingPreemptWithinClusterQueueFallback: false,
+			},
 		},
 		// Positive own-deflation case:
 		// 1. Initially qp (30+60=90 CPU, DRS 0.4) cannot preempt from qt (40+30=70 CPU, DRS 0.2).
@@ -2149,6 +2211,82 @@ func TestFairPreemptions(t *testing.T) {
 			strategies:    fsRejectedPlanStrategies,
 			targetCQ:      fsFallbackPreemptorCQ,
 			featureGates:  map[featuregate.Feature]bool{features.FairSharingPreemptWithinClusterQueueFallback: true},
+			wantPreempted: sets.New[string](),
+		},
+		"fair sharing targets rejected, no within-nominal fallback for a ClusterQueue without nominal quota": {
+			clusterQueues: neverCQs,
+			cohorts:       neverCohorts,
+			admitted:      fsFallbackAdmitted(now, fsFallbackReproWls),
+			incoming:      fsFallbackIncoming("4"),
+			strategies:    fsRejectedPlanStrategies,
+			targetCQ:      fsFallbackPreemptorCQ,
+			wantPreempted: sets.New[string](),
+		},
+		"fair sharing targets rejected, within-nominal fallback reclaims the lent quota": {
+			clusterQueues: withinNominalCQs,
+			cohorts:       withinNominalCohorts,
+			admitted:      fsFallbackAdmitted(now, fsWithinNominalWls),
+			incoming:      fsFallbackIncoming("10"),
+			strategies:    fsRejectedPlanStrategies,
+			targetCQ:      fsFallbackPreemptorCQ,
+			wantPreempted: sets.New(
+				targetKeyReason("/p_low", kueue.InClusterQueueReason),
+				targetKeyReason("/p_mid", kueue.InClusterQueueReason),
+				targetKeyReason("/s_big", kueue.InCohortReclamationReason),
+			),
+		},
+		"fair sharing targets rejected, no within-nominal fallback when the within-ClusterQueue fallback is disabled": {
+			clusterQueues: withinNominalCQs,
+			cohorts:       withinNominalCohorts,
+			admitted:      fsFallbackAdmitted(now, fsWithinNominalWls),
+			incoming:      fsFallbackIncoming("10"),
+			strategies:    fsRejectedPlanStrategies,
+			targetCQ:      fsFallbackPreemptorCQ,
+			featureGates:  map[featuregate.Feature]bool{features.FairSharingPreemptWithinClusterQueueFallback: false},
+			wantPreempted: sets.New[string](),
+		},
+		"fair sharing targets rejected, the within-ClusterQueue fallback wins when the own workloads suffice": {
+			clusterQueues: notWithinNominalCQs,
+			cohorts:       notWithinNominalCohorts,
+			admitted:      fsFallbackAdmitted(now, fsOwnSufficesWls),
+			incoming:      fsFallbackIncoming("10"),
+			strategies:    fsRejectedPlanStrategies,
+			targetCQ:      fsFallbackPreemptorCQ,
+			wantPreempted: sets.New(
+				targetKeyReason("/p_low", kueue.InClusterQueueReason),
+				targetKeyReason("/p_mid", kueue.InClusterQueueReason),
+			),
+		},
+		"fair sharing targets rejected, the within-ClusterQueue fallback runs without FairSharingPreemptWithinNominal": {
+			clusterQueues: notWithinNominalCQs,
+			cohorts:       notWithinNominalCohorts,
+			admitted:      fsFallbackAdmitted(now, fsOwnSufficesWls),
+			incoming:      fsFallbackIncoming("10"),
+			strategies:    fsRejectedPlanStrategies,
+			targetCQ:      fsFallbackPreemptorCQ,
+			featureGates:  map[featuregate.Feature]bool{features.FairSharingPreemptWithinNominal: false},
+			wantPreempted: sets.New(
+				targetKeyReason("/p_low", kueue.InClusterQueueReason),
+				targetKeyReason("/p_mid", kueue.InClusterQueueReason),
+			),
+		},
+		"fair sharing targets rejected, no within-nominal fallback when the nominal quota is too small": {
+			clusterQueues: notWithinNominalCQs,
+			cohorts:       notWithinNominalCohorts,
+			admitted:      fsFallbackAdmitted(now, fsNotWithinNominalWls),
+			incoming:      fsFallbackIncoming("10"),
+			strategies:    fsRejectedPlanStrategies,
+			targetCQ:      fsFallbackPreemptorCQ,
+			wantPreempted: sets.New[string](),
+		},
+		"fair sharing targets rejected, no within-nominal fallback when FairSharingPreemptWithinNominal is disabled": {
+			clusterQueues: withinNominalCQs,
+			cohorts:       withinNominalCohorts,
+			admitted:      fsFallbackAdmitted(now, fsWithinNominalWls),
+			incoming:      fsFallbackIncoming("10"),
+			strategies:    fsRejectedPlanStrategies,
+			targetCQ:      fsFallbackPreemptorCQ,
+			featureGates:  map[featuregate.Feature]bool{features.FairSharingPreemptWithinNominal: false},
 			wantPreempted: sets.New[string](),
 		},
 	}

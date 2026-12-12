@@ -140,6 +140,7 @@ func TestScheduleForTASFairSharingPreemptWithinClusterQueueFallback(t *testing.T
 	// The TAS search cannot place the pods, and the WAS planner's simulator cannot either.
 	tasNoFitMessage := `couldn't assign flavors to pod set main: topology "tas-single-level" doesn't allow to fit any of 1 pod(s); all pods must fit in a single "kubernetes.io/hostname" topology domain. Total nodes: 5; excluded: resource "cpu": 5`
 	wasNoFitMessage := `couldn't assign flavors to pod set main: pod: default/virtual-p_high-main-0-a2053, failure reason: 0/5 nodes are available: 5 Insufficient cpu.`
+	wnNoQuotaMessage := "couldn't assign flavors to pod set main: insufficient unused quota for cpu in flavor tas-default, 8 more needed"
 	preemptionMessage := "Preempted to accommodate a workload (UID: p_high-uid, JobUID: p_high-job-uid) due to prioritization in the ClusterQueue; preemptor path: /root/org-a/p; preemptee path: /root/org-a/p"
 	// pendingPreemptor is the incoming workload waiting for the eviction to complete.
 	pendingPreemptor := func(reason, message string) *utiltestingapi.WorkloadWrapper {
@@ -180,6 +181,61 @@ func TestScheduleForTASFairSharingPreemptWithinClusterQueueFallback(t *testing.T
 			LastTransitionTime: metav1.NewTime(now),
 		}).
 		SchedulingStatsEviction(kueue.WorkloadSchedulingStatsEviction{Reason: kueue.WorkloadEvictedByPreemption, Count: 1})
+
+	withinNominalCohorts := []kueue.Cohort{
+		*utiltestingapi.MakeCohort("root").
+			ResourceGroup(*utiltestingapi.MakeFlavorQuotas("tas-default").Resource(corev1.ResourceCPU, "6").Obj()).
+			Obj(),
+		*utiltestingapi.MakeCohort("org-a").Parent("root").Obj(),
+		*utiltestingapi.MakeCohort("org-b").Parent("root").Obj(),
+	}
+	withinNominalClusterQueues := []kueue.ClusterQueue{
+		*utiltestingapi.MakeClusterQueue("p").
+			Cohort("org-a").
+			FairWeight(resource.MustParse("5")).
+			ResourceGroup(*utiltestingapi.MakeFlavorQuotas("tas-default").Resource(corev1.ResourceCPU, "8").Obj()).
+			Preemption(kueue.ClusterQueuePreemption{
+				WithinClusterQueue:  kueue.PreemptionPolicyLowerPriority,
+				ReclaimWithinCohort: kueue.PreemptionPolicyAny,
+			}).
+			Obj(),
+		*utiltestingapi.MakeClusterQueue("s").
+			Cohort("org-a").
+			ResourceGroup(*utiltestingapi.MakeFlavorQuotas("tas-default").Resource(corev1.ResourceCPU, "0").Obj()).
+			Obj(),
+		*utiltestingapi.MakeClusterQueue("x").
+			Cohort("org-b").
+			ResourceGroup(*utiltestingapi.MakeFlavorQuotas("tas-default").Resource(corev1.ResourceCPU, "0").Obj()).
+			Obj(),
+	}
+	withinNominalNodes := []corev1.Node{
+		*testingnode.MakeNode("n1").
+			Label("tas-node", "true").
+			Label(corev1.LabelHostname, "n1").
+			StatusAllocatable(corev1.ResourceList{
+				corev1.ResourceCPU:  resource.MustParse("8"),
+				corev1.ResourcePods: resource.MustParse("10"),
+			}).
+			Ready().
+			Obj(),
+		*testingnode.MakeNode("n2").
+			Label("tas-node", "true").
+			Label(corev1.LabelHostname, "n2").
+			StatusAllocatable(corev1.ResourceList{
+				corev1.ResourceCPU:  resource.MustParse("8"),
+				corev1.ResourcePods: resource.MustParse("10"),
+			}).
+			Ready().
+			Obj(),
+	}
+	wnPLow := admitted("p_low", "p", "p", "4", "n1", 1)
+	wnPMid := admitted("p_mid", "p", "p", "2", "n1", 2)
+	wnSSmall := admitted("s_small", "s", "s", "1", "n1", 0)
+	wnSBig := admitted("s_big", "s", "s", "7", "n2", 1)
+	withinNominalWorkloads := []kueue.Workload{
+		*wnPLow.Obj(), *wnPMid.Obj(), *wnSSmall.Obj(), *wnSBig.Obj(), *pHigh.Obj(),
+	}
+	wnReclaimMessage := "Preempted to accommodate a workload (UID: p_high-uid, JobUID: p_high-job-uid) due to reclamation within the cohort; preemptor path: /root/org-a/p; preemptee path: /root/org-a/s"
 
 	cases := map[string]tasScheduleTestCase{
 		"no cross-ClusterQueue target is kept and the fallback preempts the own workload": {
@@ -332,6 +388,110 @@ func TestScheduleForTASFairSharingPreemptWithinClusterQueueFallback(t *testing.T
 				utiltesting.MakeEventRecord("default", "p_high", kueue.WorkloadQuotaReservedReasonWaitingForPreemptedWorkloads, corev1.EventTypeWarning).Obj(),
 				utiltesting.MakeEventRecord("default", "p_low", "EvictedDueToPreempted", corev1.EventTypeNormal).Obj(),
 				utiltesting.MakeEventRecord("default", "p_low", "Preempted", corev1.EventTypeNormal).Obj(),
+			},
+			eventCmpOpts: cmp.Options{eventIgnoreMessage},
+		},
+		"within-nominal fallback preempts the own workloads and reclaims the lent quota": {
+			enableFairSharing:     true,
+			fairSharingStrategies: []config.PreemptionStrategy{config.LessThanInitialShare},
+			nodes:                 withinNominalNodes,
+			topologies:            []kueue.Topology{topology},
+			resourceFlavors:       []kueue.ResourceFlavor{resourceFlavor},
+			cohorts:               withinNominalCohorts,
+			clusterQueues:         withinNominalClusterQueues,
+			workloads:             withinNominalWorkloads,
+			wantWorkloads: []kueue.Workload{
+				*pendingPreemptor(kueue.WorkloadQuotaReservedReasonWaitingForPreemptedWorkloads, wnNoQuotaMessage+". Pending the preemption of 3 workload(s)").Obj(),
+				*wnPLow.Clone().
+					Condition(metav1.Condition{
+						Type:               kueue.WorkloadEvicted,
+						Status:             metav1.ConditionTrue,
+						Reason:             kueue.WorkloadEvictedByPreemption,
+						Message:            preemptionMessage,
+						LastTransitionTime: metav1.NewTime(now),
+					}).
+					Condition(metav1.Condition{
+						Type:               kueue.WorkloadPreempted,
+						Status:             metav1.ConditionTrue,
+						Reason:             kueue.InClusterQueueReason,
+						Message:            preemptionMessage,
+						LastTransitionTime: metav1.NewTime(now),
+					}).
+					SchedulingStatsEviction(kueue.WorkloadSchedulingStatsEviction{Reason: kueue.WorkloadEvictedByPreemption, Count: 1}).
+					Obj(),
+				*wnPMid.Clone().
+					Condition(metav1.Condition{
+						Type:               kueue.WorkloadEvicted,
+						Status:             metav1.ConditionTrue,
+						Reason:             kueue.WorkloadEvictedByPreemption,
+						Message:            preemptionMessage,
+						LastTransitionTime: metav1.NewTime(now),
+					}).
+					Condition(metav1.Condition{
+						Type:               kueue.WorkloadPreempted,
+						Status:             metav1.ConditionTrue,
+						Reason:             kueue.InClusterQueueReason,
+						Message:            preemptionMessage,
+						LastTransitionTime: metav1.NewTime(now),
+					}).
+					SchedulingStatsEviction(kueue.WorkloadSchedulingStatsEviction{Reason: kueue.WorkloadEvictedByPreemption, Count: 1}).
+					Obj(),
+				*wnSBig.Clone().
+					Condition(metav1.Condition{
+						Type:               kueue.WorkloadEvicted,
+						Status:             metav1.ConditionTrue,
+						Reason:             kueue.WorkloadEvictedByPreemption,
+						Message:            wnReclaimMessage,
+						LastTransitionTime: metav1.NewTime(now),
+					}).
+					Condition(metav1.Condition{
+						Type:               kueue.WorkloadPreempted,
+						Status:             metav1.ConditionTrue,
+						Reason:             kueue.InCohortReclamationReason,
+						Message:            wnReclaimMessage,
+						LastTransitionTime: metav1.NewTime(now),
+					}).
+					SchedulingStatsEviction(kueue.WorkloadSchedulingStatsEviction{Reason: kueue.WorkloadEvictedByPreemption, Count: 1}).
+					Obj(),
+				*wnSSmall.Obj(),
+			},
+			wantLeft: map[kueue.ClusterQueueReference][]workload.Reference{"p": entries},
+			wantEvents: []utiltesting.EventRecord{
+				utiltesting.MakeEventRecord("default", "p_high", "PreemptedWorkload", corev1.EventTypeNormal).Obj(),
+				utiltesting.MakeEventRecord("default", "p_high", "PreemptedWorkload", corev1.EventTypeNormal).Obj(),
+				utiltesting.MakeEventRecord("default", "p_high", "PreemptedWorkload", corev1.EventTypeNormal).Obj(),
+				utiltesting.MakeEventRecord("default", "p_high", kueue.WorkloadQuotaReservedReasonWaitingForPreemptedWorkloads, corev1.EventTypeWarning).Obj(),
+				utiltesting.MakeEventRecord("default", "p_low", "EvictedDueToPreempted", corev1.EventTypeNormal).Obj(),
+				utiltesting.MakeEventRecord("default", "p_low", "Preempted", corev1.EventTypeNormal).Obj(),
+				utiltesting.MakeEventRecord("default", "p_mid", "EvictedDueToPreempted", corev1.EventTypeNormal).Obj(),
+				utiltesting.MakeEventRecord("default", "p_mid", "Preempted", corev1.EventTypeNormal).Obj(),
+				utiltesting.MakeEventRecord("default", "s_big", "EvictedDueToPreempted", corev1.EventTypeNormal).Obj(),
+				utiltesting.MakeEventRecord("default", "s_big", "Preempted", corev1.EventTypeNormal).Obj(),
+			},
+			eventCmpOpts: cmp.Options{eventIgnoreMessage},
+		},
+		"the fallback disabled leaves the preemptor pending": {
+			featureGates: map[featuregate.Feature]bool{
+				features.FairSharingPreemptWithinClusterQueueFallback: false,
+			},
+			enableFairSharing:     true,
+			fairSharingStrategies: []config.PreemptionStrategy{config.LessThanInitialShare},
+			nodes:                 withinNominalNodes,
+			topologies:            []kueue.Topology{topology},
+			resourceFlavors:       []kueue.ResourceFlavor{resourceFlavor},
+			cohorts:               withinNominalCohorts,
+			clusterQueues:         withinNominalClusterQueues,
+			workloads:             withinNominalWorkloads,
+			wantWorkloads: []kueue.Workload{
+				*pendingPreemptor(kueue.WorkloadQuotaReservedReasonWaitingForQuota, wnNoQuotaMessage).Obj(),
+				*wnPLow.Obj(),
+				*wnPMid.Obj(),
+				*wnSBig.Obj(),
+				*wnSSmall.Obj(),
+			},
+			wantInadmissibleLeft: map[kueue.ClusterQueueReference][]workload.Reference{"p": entries},
+			wantEvents: []utiltesting.EventRecord{
+				utiltesting.MakeEventRecord("default", "p_high", kueue.WorkloadQuotaReservedReasonWaitingForQuota, corev1.EventTypeWarning).Obj(),
 			},
 			eventCmpOpts: cmp.Options{eventIgnoreMessage},
 		},
