@@ -183,15 +183,15 @@ func groupPodSets(wl *kueue.Workload) (map[utiltas.PodSetGroupKey][]*kueue.PodSe
 
 	for i := range wl.Spec.PodSets {
 		ps := &wl.Spec.PodSets[i]
+		if ps.Count == 0 {
+			continue
+		}
 		if tr := ps.TopologyRequest; tr != nil && tr.Preferred != nil {
 			return nil, nil, &ErrUnsupportableWorkload{
 				WorkloadName: wl.Name,
 				Reason:       ReasonPreferredTopologyNotSupported,
 				Message:      fmt.Sprintf("podset %q specified preferred topology, which is not supported with SchedulerLibraryDeepIntegration", ps.Name),
 			}
-		}
-		if ps.Count == 0 {
-			continue
 		}
 
 		psgName := utiltas.GroupKeyForPodSet(ps)
