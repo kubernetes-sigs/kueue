@@ -1693,6 +1693,31 @@ func TestValidateCreateRayClusterSpec(t *testing.T) {
 				field.Forbidden(field.NewPath("spec", "workerGroupSpecs").Index(0).Child("groupName"), fmt.Sprintf("%q is reserved for the head group", headGroupPodSetName)),
 			},
 		},
+		"worker group named 'Head'": {
+			object: testingrayutil.MakeCluster("raycluster", "ns").Obj(),
+			rayClusterSpec: &rayv1.RayClusterSpec{
+				HeadGroupSpec: validHeadGroupSpec,
+				WorkerGroupSpecs: []rayv1.WorkerGroupSpec{
+					{GroupName: "Head"},
+				},
+			},
+			wantErrors: field.ErrorList{
+				field.Forbidden(field.NewPath("spec", "workerGroupSpecs").Index(0).Child("groupName"), fmt.Sprintf("%q is reserved for the head group", headGroupPodSetName)),
+			},
+		},
+		"worker group names normalize to duplicates": {
+			object: testingrayutil.MakeCluster("raycluster", "ns").Obj(),
+			rayClusterSpec: &rayv1.RayClusterSpec{
+				HeadGroupSpec: validHeadGroupSpec,
+				WorkerGroupSpecs: []rayv1.WorkerGroupSpec{
+					{GroupName: "GPU"},
+					{GroupName: "gpu"},
+				},
+			},
+			wantErrors: field.ErrorList{
+				field.Duplicate(field.NewPath("spec", "workerGroupSpecs").Index(1).Child("groupName"), kueue.NewPodSetReference("gpu")),
+			},
+		},
 		"multiple errors": {
 			object: testingrayutil.MakeCluster("raycluster", "ns").
 				WithEnableAutoscaling(new(true)).

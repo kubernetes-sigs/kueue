@@ -457,13 +457,22 @@ func ValidateCreate(object client.Object, rayClusterSpec *rayv1.RayClusterSpec, 
 		allErrors = append(allErrors, field.TooMany(rayClusterSpecPath.Child("workerGroupSpecs"), podSetsCount, jobframework.MaxPodSets))
 	}
 
-	// None of the workerGroups should be named "head"
+	// Worker-group names become PodSet references, which are lowercase.
+	workerGroupNames := make(map[kueue.PodSetReference]struct{}, len(rayClusterSpec.WorkerGroupSpecs))
 	for i := range rayClusterSpec.WorkerGroupSpecs {
-		if rayClusterSpec.WorkerGroupSpecs[i].GroupName == headGroupPodSetName {
+		groupName := rayClusterSpec.WorkerGroupSpecs[i].GroupName
+		podSetName := kueue.NewPodSetReference(groupName)
+		groupNamePath := rayClusterSpecPath.Child("workerGroupSpecs").Index(i).Child("groupName")
+		if podSetName == headGroupPodSetName {
 			allErrors = append(
 				allErrors,
-				field.Forbidden(rayClusterSpecPath.Child("workerGroupSpecs").Index(i).Child("groupName"), fmt.Sprintf("%q is reserved for the head group", headGroupPodSetName)),
+				field.Forbidden(groupNamePath, fmt.Sprintf("%q is reserved for the head group", headGroupPodSetName)),
 			)
+		}
+		if _, found := workerGroupNames[podSetName]; found {
+			allErrors = append(allErrors, field.Duplicate(groupNamePath, podSetName))
+		} else {
+			workerGroupNames[podSetName] = struct{}{}
 		}
 	}
 
