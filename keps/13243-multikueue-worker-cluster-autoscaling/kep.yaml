@@ -33,8 +33,8 @@ milestone:
 
 # The following PRR answers are required at alpha release.
 # The feature has its own alpha gate (off by default); it additionally requires
-# the ElasticJobsViaWorkloadSlices gate, MultiKueue, and the RayCluster/RayJob
-# setting enableInTreeAutoscaling.
+# the ElasticJobsViaWorkloadSlices and SkipChildJobSuspension gates, MultiKueue,
+# and the RayCluster/RayJob setting enableInTreeAutoscaling.
 feature-gates:
   - name: MultiKueueRayInTreeAutoscaling
 disable-supported: true
