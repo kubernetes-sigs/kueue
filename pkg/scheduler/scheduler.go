@@ -399,7 +399,7 @@ func (s *Scheduler) schedule(ctx context.Context) wait.SpeedSignal {
 	log.V(3).Info("Obtained heads", "headCount", len(heads), "waitDuration", startTime.Sub(cycleStartTime))
 
 	// 2. Take a snapshot of the cache and the PreemptionLimits.
-	var snapshotOpts []schdcache.SnapshotOption
+	snapshotOpts := []schdcache.SnapshotOption{schdcache.WithSchedulerSimulator()}
 	if afs.Enabled(s.admissionFairSharing) {
 		snapshotOpts = append(snapshotOpts, schdcache.WithAfsUsageLedger(s.queues.AfsUsageLedger))
 	}
