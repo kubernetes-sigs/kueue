@@ -1070,33 +1070,49 @@ func TestReqIsNeeded(t *testing.T) {
 		}
 		return builder.ReserveQuotaAt(admission.Obj(), time.Now()).Obj()
 	}
-
-	prc := utiltestingapi.MakeProvisioningRequestConfig("config").
-		ManagedResources([]corev1.ResourceName{corev1.ResourceCPU}).
+	draOnlyWorkload := utiltestingapi.MakeWorkload("wl", TestNamespace).
+		PodSets(*utiltestingapi.MakePodSet("ps", 1).
+			ResourceClaimTemplate("gpu", "gpu-template").
+			Obj()).
+		ReserveQuotaAt(
+			utiltestingapi.MakeAdmission("q").
+				PodSets(utiltestingapi.MakePodSetAssignment("ps").
+					Assignment("example.com/gpu", "gpu-flavor", "1").
+					Count(1).
+					Obj()).
+				Obj(),
+			time.Now(),
+		).
 		Obj()
 
 	cases := map[string]struct {
-		workload *kueue.Workload
-		want     bool
-		wantErr  error
+		workload         *kueue.Workload
+		managedResources []corev1.ResourceName
+		want             bool
+		wantErr          error
 	}{
 		"positive admitted count needs request": {
-			workload: makeWorkload(1, new(int32(1)), true),
-			want:     true,
+			workload:         makeWorkload(1, new(int32(1)), true),
+			managedResources: []corev1.ResourceName{corev1.ResourceCPU},
+			want:             true,
 		},
 		"missing admitted count falls back to spec count": {
-			workload: makeWorkload(1, nil, true),
-			want:     true,
+			workload:         makeWorkload(1, nil, true),
+			managedResources: []corev1.ResourceName{corev1.ResourceCPU},
+			want:             true,
 		},
 		"zero admitted count does not need request": {
-			workload: makeWorkload(1, new(int32(0)), true),
+			workload:         makeWorkload(1, new(int32(0)), true),
+			managedResources: []corev1.ResourceName{corev1.ResourceCPU},
 		},
 		"zero spec count does not require assignment": {
-			workload: makeWorkload(0, nil, false),
+			workload:         makeWorkload(0, nil, false),
+			managedResources: []corev1.ResourceName{corev1.ResourceCPU},
 		},
 		"missing assignment returns inconsistency error": {
-			workload: makeWorkload(1, nil, false),
-			wantErr:  errInconsistentPodSetAssignments,
+			workload:         makeWorkload(1, nil, false),
+			managedResources: []corev1.ResourceName{corev1.ResourceCPU},
+			wantErr:          errInconsistentPodSetAssignments,
 		},
 		"missing assignment for a later managed podset is an inconsistency": {
 			workload: utiltestingapi.MakeWorkload("wl", TestNamespace).
@@ -1115,12 +1131,64 @@ func TestReqIsNeeded(t *testing.T) {
 					time.Now(),
 				).
 				Obj(),
-			wantErr: errInconsistentPodSetAssignments,
+			managedResources: []corev1.ResourceName{corev1.ResourceCPU},
+			wantErr:          errInconsistentPodSetAssignments,
+		},
+		"missing assignment with empty managedResources returns inconsistency error": {
+			workload: makeWorkload(1, nil, false),
+			wantErr:  errInconsistentPodSetAssignments,
+		},
+		"missing assignment for a podset without managed resources is skipped": {
+			workload: utiltestingapi.MakeWorkload("wl", TestNamespace).
+				PodSets(
+					*utiltestingapi.MakePodSet("ps1", 1).
+						Request(corev1.ResourceMemory, "1Gi").
+						Obj(),
+					*utiltestingapi.MakePodSet("ps2", 1).
+						Request(corev1.ResourceCPU, "1").
+						Obj(),
+				).
+				ReserveQuotaAt(
+					utiltestingapi.MakeAdmission("q").
+						PodSets(kueue.PodSetAssignment{Name: "ps2", Count: new(int32(1))}).
+						Obj(),
+					time.Now(),
+				).
+				Obj(),
+			managedResources: []corev1.ResourceName{corev1.ResourceCPU},
+			want:             true,
+		},
+		"DRA-only podset needs request for its logical resource": {
+			workload:         draOnlyWorkload,
+			managedResources: []corev1.ResourceName{"example.com/gpu"},
+			want:             true,
+		},
+		"DRA-only podset does not need request for another resource": {
+			workload:         draOnlyWorkload,
+			managedResources: []corev1.ResourceName{"google.com/tpu"},
+		},
+		"podset with zero admitted usage of the managed resource does not need request": {
+			workload: utiltestingapi.MakeWorkload("wl", TestNamespace).
+				PodSets(*utiltestingapi.MakePodSet("leader", 1).Obj()).
+				ReserveQuotaAt(
+					utiltestingapi.MakeAdmission("q").
+						PodSets(utiltestingapi.MakePodSetAssignment("leader").
+							Assignment("example.com/gpu", "tas-flavor", "0").
+							Count(1).
+							Obj()).
+						Obj(),
+					time.Now(),
+				).
+				Obj(),
+			managedResources: []corev1.ResourceName{"example.com/gpu"},
 		},
 	}
 
 	for name, tc := range cases {
 		t.Run(name, func(t *testing.T) {
+			prc := utiltestingapi.MakeProvisioningRequestConfig("config").
+				ManagedResources(tc.managedResources).
+				Obj()
 			got, err := (&Controller{}).reqIsNeeded(t.Context(), tc.workload, prc)
 			if diff := cmp.Diff(tc.wantErr, err, cmpopts.EquateErrors()); diff != "" {
 				t.Errorf("unexpected error (-want/+got):\n%s", diff)
@@ -1259,6 +1327,17 @@ func TestReconcile(t *testing.T) {
 	podLevelTemplate.Template.Spec.Resources = &corev1.ResourceRequirements{
 		Requests: corev1.ResourceList{corev1.ResourceMemory: resource.MustParse("1M")},
 	}
+
+	draWorkload := baseWorkload.Clone().PodSets(
+		*utiltestingapi.MakePodSet("ps1", 4).Request(corev1.ResourceCPU, "1").Obj(),
+		*utiltestingapi.MakePodSet("ps2", 3).ResourceClaimTemplate("gpu", "gpu-template").Obj(),
+	).Obj()
+	draWorkload.Status.Admission.PodSetAssignments[1] = utiltestingapi.MakePodSetAssignment("ps2").
+		Assignment("example.com/gpu", "flv2", "3").Count(3).Obj()
+	draTemplate := baseTemplate2.Clone().
+		Containers(*utiltesting.MakeContainer().Name("c").Image(placeholderImage).Obj()).
+		ResourceClaimTemplate("gpu", "gpu-template").
+		ControllerReference(autoscaling.SchemeGroupVersion.WithKind("ProvisioningRequest"), "wl-check1-1", "").Obj()
 
 	// Tenant-precreated PodTemplate at the deterministic name; must be replaced, not reused.
 	foreignTemplate1 := utiltesting.MakePodTemplate("ppt-wl-check1-1-ps1", TestNamespace).
@@ -2954,6 +3033,30 @@ func TestReconcile(t *testing.T) {
 			},
 			wantEvents: []utiltesting.EventRecord{{
 				Key:       client.ObjectKeyFromObject(podLevelWorkload),
+				EventType: corev1.EventTypeNormal,
+				Reason:    "ProvisioningRequestCreated",
+				Message:   `Created ProvisioningRequest: "wl-check1-1"`,
+			}},
+		},
+		"when a PodSet gets the managed resource only from a DRA claim": {
+			workload: draWorkload,
+			checks:   []kueue.AdmissionCheck{*baseCheck.DeepCopy()},
+			flavors:  []kueue.ResourceFlavor{*baseFlavor1.DeepCopy(), *baseFlavor2.DeepCopy()},
+			configs:  []kueue.ProvisioningRequestConfig{*baseConfig.Clone().WithManagedResource("example.com/gpu").Obj()},
+			wantWorkloads: map[string]*kueue.Workload{
+				draWorkload.Name: draWorkload.DeepCopy(),
+			},
+			wantRequests: map[string]*autoscaling.ProvisioningRequest{
+				"wl-check1-1": utiltestingapi.MakeProvisioningRequest("wl-check1-1", TestNamespace).
+					Label(constants.ManagedByKueueLabelKey, constants.ManagedByKueueLabelValue).
+					PodSet("ppt-wl-check1-1-ps2", 3).
+					ProvisioningClass("class1").WithParameter("p1", "v1").Obj(),
+			},
+			wantTemplates: map[string]*corev1.PodTemplate{
+				draTemplate.Name: draTemplate,
+			},
+			wantEvents: []utiltesting.EventRecord{{
+				Key:       client.ObjectKeyFromObject(draWorkload),
 				EventType: corev1.EventTypeNormal,
 				Reason:    "ProvisioningRequestCreated",
 				Message:   `Created ProvisioningRequest: "wl-check1-1"`,
