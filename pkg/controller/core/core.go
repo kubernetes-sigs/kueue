@@ -21,6 +21,7 @@ import (
 	"time"
 
 	resourcev1 "k8s.io/api/resource/v1"
+	"k8s.io/utils/clock"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client/apiutil"
 	"sigs.k8s.io/controller-runtime/pkg/manager"
@@ -39,12 +40,13 @@ import (
 	"sigs.k8s.io/kueue/pkg/scheduler/preemption/limits"
 	"sigs.k8s.io/kueue/pkg/util/expectations"
 	"sigs.k8s.io/kueue/pkg/util/roletracker"
-	"sigs.k8s.io/kueue/pkg/util/waitforpodsready"
 )
 
 const (
 	updateChBuffer = 10
 )
+
+var realClock = clock.RealClock{}
 
 // SetupControllersOpts holds optional dependencies for SetupControllers.
 type SetupControllersOpts struct {
@@ -127,8 +129,8 @@ func SetupControllers(mgr ctrl.Manager, qManager *qcache.Manager, cc *schdcache.
 	workloadRec := NewWorkloadReconciler(mgr.GetClient(), qManager, cc,
 		mgr.GetEventRecorder(constants.WorkloadControllerName),
 		WithWorkloadUpdateWatchers(qRec, cqRec),
-		WithWaitForPodsReady(waitForPodsReady(cfg.WaitForPodsReady)),
-		WithWorkloadRetention(workloadRetention(cfg.ObjectRetentionPolicies)),
+		WithWaitForPodsReadyConfig(cfg.WaitForPodsReady),
+		WithObjectRetentionPolicies(cfg.ObjectRetentionPolicies),
 		WithWorkloadRoleTracker(opts.RoleTracker),
 		WithPreemptionExpectations(opts.PreemptionExpectations),
 		WithWorkloadCustomLabels(opts.CustomLabels),
@@ -198,36 +200,6 @@ func SetupControllers(mgr ctrl.Manager, qManager *qcache.Manager, cc *schdcache.
 	qManager.AddWorkloadUpdateWatcher(cqRec)
 
 	return "", nil
-}
-
-func waitForPodsReady(cfg *configapi.WaitForPodsReady) *waitForPodsReadyConfig {
-	if !waitforpodsready.Enabled(cfg) {
-		return nil
-	}
-	result := waitForPodsReadyConfig{
-		timeout: cfg.Timeout.Duration,
-	}
-	result.recoveryTimeout = waitforpodsready.RecoveryTimeout(cfg)
-	if waitforpodsready.PodsScheduledTrackingEnabled(cfg) {
-		result.unscheduledTimeout = &cfg.UnscheduledTimeout.Duration
-	}
-	if cfg.RequeuingStrategy != nil {
-		result.requeuingBackoffBaseSeconds = *cfg.RequeuingStrategy.BackoffBaseSeconds
-		result.requeuingBackoffLimitCount = cfg.RequeuingStrategy.BackoffLimitCount
-		result.requeuingBackoffMaxDuration = time.Duration(*cfg.RequeuingStrategy.BackoffMaxSeconds) * time.Second
-		result.requeuingBackoffJitter = 0.0001
-	}
-	return &result
-}
-
-func workloadRetention(cfg *configapi.ObjectRetentionPolicies) *workloadRetentionConfig {
-	if cfg == nil || cfg.Workloads == nil || cfg.Workloads.AfterFinished == nil {
-		return nil
-	}
-
-	return &workloadRetentionConfig{
-		afterFinished: &cfg.Workloads.AfterFinished.Duration,
-	}
 }
 
 // ServerSupportsResourceSlice checks if the server supports the ResourceSlice API (resource.k8s.io/v1).
