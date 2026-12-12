@@ -21,6 +21,7 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	arrayslices "slices"
 	"strconv"
 	"strings"
 	"time"
@@ -1796,8 +1797,21 @@ func updateWorkloadPriority(
 		return nil
 	}
 
+	log := ctrl.LoggerFrom(ctx)
 	priorityClassRef, priority, err := ExtractPriority(ctx, c, r, obj, needsClassChange[0].Spec.PodSets, customPriorityClassFunc)
 	if err != nil {
+		// ExtractPriority has already reported a class that does not exist. The
+		// error keeps a pending workload retrying until the class is created, but
+		// a workload that reserved quota belongs to a job that may be running or
+		// done, and failing here would stop the reconcile before its finish or
+		// eviction is handled. Its priority is left as it is until a later
+		// reconcile finds the class. A reserved workload that already names the
+		// class counts too, since an earlier partial write can leave it there.
+		if apierrors.IsNotFound(err) && (arrayslices.ContainsFunc(needsClassChange, workload.HasQuotaReservation) ||
+			arrayslices.ContainsFunc(sameClassName, workload.HasQuotaReservation)) {
+			log.V(4).Info("Leaving the priority of workloads that reserved quota unchanged, since the class the object asks for is not found")
+			return nil
+		}
 		return fmt.Errorf("prepare workload priority: %w", err)
 	}
 
@@ -1808,7 +1822,6 @@ func updateWorkloadPriority(
 	targets := make([]*kueue.Workload, 0, len(sameClassName)+len(needsClassChange))
 	targets = append(targets, sameClassName...)
 	targets = append(targets, needsClassChange...)
-	log := ctrl.LoggerFrom(ctx)
 	for _, wl := range targets {
 		if priorityStateEqual(wl, priorityClassRef, priority) {
 			continue

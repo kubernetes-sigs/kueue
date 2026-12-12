@@ -133,6 +133,31 @@ func TestUpdateWorkloadPriority(t *testing.T) {
 			wantWorkloadWrites: new(0),
 		},
 
+		// An earlier partial write moved one workload to the class before it was
+		// deleted, and that workload has since reserved quota. Its sibling still
+		// needs the class, but failing would block the reserved workload's finish
+		// or eviction.
+		"does not fail on a missing class when a reserved workload already names it": {
+			workloads: []*kueue.Workload{
+				utiltestingapi.MakeWorkload("reserved", "ns").WorkloadPriorityClassRef("high").Priority(100).
+					Condition(metav1.Condition{
+						Type:               kueue.WorkloadQuotaReserved,
+						Status:             metav1.ConditionTrue,
+						Reason:             "AdmittedByTest",
+						Message:            "reserved",
+						LastTransitionTime: metav1.Now(),
+					}).Obj(),
+				utiltestingapi.MakeWorkload("pending", "ns").WorkloadPriorityClassRef("low").Priority(10).Obj(),
+			},
+			interceptors: countingWrites,
+			steps:        []step{{}},
+			want: map[string]wantWorkload{
+				"reserved": {refName: new("high"), priority: new(int32(100))},
+				"pending":  {refName: new("low"), priority: new(int32(10))},
+			},
+			wantWorkloadWrites: new(0),
+		},
+
 		// Group and kind are frozen while quota is reserved.
 		"leaves a quota-reserved workload alone when the owner falls back to a pod priority class": {
 			job: testingjob.MakeJob("job", "ns").PriorityClass("podpc").Obj(),
