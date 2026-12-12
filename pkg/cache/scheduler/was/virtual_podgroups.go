@@ -25,6 +25,7 @@ import (
 	"slices"
 	"strings"
 
+	corev1 "k8s.io/api/core/v1"
 	schedulingv1alpha3 "k8s.io/api/scheduling/v1alpha3"
 	schedulingv1beta1 "k8s.io/api/scheduling/v1beta1"
 
@@ -53,6 +54,7 @@ type UnsupportableReason string
 const (
 	ReasonPreferredTopologyNotSupported UnsupportableReason = "PreferredTopologyNotSupported"
 	ReasonHierarchyDepthExceeded        UnsupportableReason = "HierarchyDepthExceeded"
+	ReasonInconsistentTopologyLevels    UnsupportableReason = "InconsistentTopologyLevels"
 )
 
 type ErrUnsupportableWorkload struct {
@@ -143,7 +145,7 @@ func newVCPG(name schedulingGroupName, namespace, topology string, groupCount in
 }
 
 // BuildVirtualPodGroups creates the virtual PodGroup hierarchy for a workload
-func BuildVirtualPodGroups(wl *kueue.Workload) (*WorkloadVirtualPodGroups, error) {
+func BuildVirtualPodGroups(wl *kueue.Workload, topologyLevels map[kueue.PodSetReference][][]string) (*WorkloadVirtualPodGroups, error) {
 	if wl == nil {
 		return nil, errWorkloadIsNil
 	}
@@ -161,7 +163,7 @@ func BuildVirtualPodGroups(wl *kueue.Workload) (*WorkloadVirtualPodGroups, error
 		return nil, err
 	}
 
-	f := newVirtualPodGroupFactory(wl)
+	f := newVirtualPodGroupFactory(wl, topologyLevels)
 	return f.build(groups, psgOrder)
 }
 
@@ -211,20 +213,22 @@ type podSetLeafMapping struct {
 
 // virtualPodGroupFactory builds and tracks the virtual PodGroup hierarchy for a workload
 type virtualPodGroupFactory struct {
-	wl          *kueue.Workload
-	podToLeafPG map[kueue.PodSetReference]podSetLeafMapping
-	vpgMap      map[schedulingGroupName]*schedulingv1beta1.PodGroup
-	vcpgMap     map[schedulingGroupName]*schedulingv1alpha3.CompositePodGroup
-	cpgHeights  map[schedulingGroupName]int
+	wl             *kueue.Workload
+	topologyLevels map[kueue.PodSetReference][][]string
+	podToLeafPG    map[kueue.PodSetReference]podSetLeafMapping
+	vpgMap         map[schedulingGroupName]*schedulingv1beta1.PodGroup
+	vcpgMap        map[schedulingGroupName]*schedulingv1alpha3.CompositePodGroup
+	cpgHeights     map[schedulingGroupName]int
 }
 
-func newVirtualPodGroupFactory(wl *kueue.Workload) *virtualPodGroupFactory {
+func newVirtualPodGroupFactory(wl *kueue.Workload, topologyLevels map[kueue.PodSetReference][][]string) *virtualPodGroupFactory {
 	return &virtualPodGroupFactory{
-		wl:          wl,
-		podToLeafPG: make(map[kueue.PodSetReference]podSetLeafMapping),
-		vpgMap:      make(map[schedulingGroupName]*schedulingv1beta1.PodGroup),
-		vcpgMap:     make(map[schedulingGroupName]*schedulingv1alpha3.CompositePodGroup),
-		cpgHeights:  make(map[schedulingGroupName]int),
+		wl:             wl,
+		topologyLevels: topologyLevels,
+		podToLeafPG:    make(map[kueue.PodSetReference]podSetLeafMapping),
+		vpgMap:         make(map[schedulingGroupName]*schedulingv1beta1.PodGroup),
+		vcpgMap:        make(map[schedulingGroupName]*schedulingv1alpha3.CompositePodGroup),
+		cpgHeights:     make(map[schedulingGroupName]int),
 	}
 }
 
@@ -316,7 +320,8 @@ func (f *virtualPodGroupFactory) buildSubtrees(psgName utiltas.PodSetGroupKey, p
 	// PodSets that must share one required topology domain (for example the leader and workers
 	// of a LeaderWorkerSet group) form a single gang, so they share one leaf PodGroup.
 	if !hasSlices && len(podSets) > 1 && allPodSetsShareRequiredTopology(podSets, groupTopology) {
-		return []schedulingGroupName{f.buildSharedLeafPodGroup(psgName, podSets, groupTopology)}, nil
+		roots := []schedulingGroupName{f.buildSharedLeafPodGroup(psgName, podSets, groupTopology)}
+		return f.withAncestorTopologies(psgName, podSets, roots, groupTopology)
 	}
 
 	roots, err := f.buildPodSetRoots(podSets)
@@ -326,16 +331,62 @@ func (f *virtualPodGroupFactory) buildSubtrees(psgName utiltas.PodSetGroupKey, p
 
 	// Wrap in an enclosing CompositePodGroup if needed
 	needsEnclosingCPG := (hasSlices && groupTopology != "") || (!hasSlices && len(roots) > 1)
-	if !needsEnclosingCPG {
-		return roots, nil
+	if needsEnclosingCPG {
+		cpgName := virtualGroupName("cpg", f.wl.Name, "g."+strings.ReplaceAll(string(psgName), "/", "."))
+		for _, child := range roots {
+			f.setParent(child, cpgName)
+		}
+		f.vcpgMap[cpgName] = newVCPG(cpgName, f.wl.Namespace, groupTopology, int32(len(roots)))
+		roots = []schedulingGroupName{cpgName}
 	}
+	return f.withAncestorTopologies(psgName, podSets, roots, groupTopology)
+}
 
-	cpgName := virtualGroupName("cpg", f.wl.Name, "g."+strings.ReplaceAll(string(psgName), "/", "."))
-	for _, child := range roots {
-		f.setParent(child, cpgName)
+// withAncestorTopologies scopes identically named topology domains to their ancestors.
+func (f *virtualPodGroupFactory) withAncestorTopologies(psgName utiltas.PodSetGroupKey, podSets []*kueue.PodSet, roots []schedulingGroupName, groupTopology string) ([]schedulingGroupName, error) {
+	ancestors, err := f.ancestorTopologies(podSets, groupTopology)
+	if err != nil {
+		return nil, err
 	}
-	f.vcpgMap[cpgName] = newVCPG(cpgName, f.wl.Namespace, groupTopology, int32(len(roots)))
-	return []schedulingGroupName{cpgName}, nil
+	for ancestorIndex, topology := range slices.Backward(ancestors) {
+		groupID := fmt.Sprintf("a.%s.%d", strings.ReplaceAll(string(psgName), "/", "."), ancestorIndex)
+		cpgName := virtualGroupName("cpg", f.wl.Name, groupID)
+		for _, root := range roots {
+			f.setParent(root, cpgName)
+		}
+		f.vcpgMap[cpgName] = newVCPG(cpgName, f.wl.Namespace, topology, int32(len(roots)))
+		roots = []schedulingGroupName{cpgName}
+	}
+	return roots, nil
+}
+
+func (f *virtualPodGroupFactory) ancestorTopologies(podSets []*kueue.PodSet, groupTopology string) ([]string, error) {
+	if groupTopology == "" || groupTopology == corev1.LabelHostname {
+		return nil, nil
+	}
+	var ancestors []string
+	for _, podSet := range podSets {
+		levelsList := f.topologyLevels[podSet.Name]
+		if len(levelsList) == 0 {
+			return nil, nil
+		}
+		for _, levels := range levelsList {
+			idx := slices.Index(levels, groupTopology)
+			if idx < 0 {
+				return nil, nil
+			}
+			candidate := levels[:idx]
+			if ancestors != nil && !slices.Equal(ancestors, candidate) {
+				return nil, &ErrUnsupportableWorkload{
+					WorkloadName: f.wl.Name,
+					Reason:       ReasonInconsistentTopologyLevels,
+					Message:      fmt.Sprintf("podset %q has inconsistent topology levels for required topology %q", podSet.Name, groupTopology),
+				}
+			}
+			ancestors = candidate
+		}
+	}
+	return ancestors, nil
 }
 
 func (f *virtualPodGroupFactory) buildPodSetRoots(podSets []*kueue.PodSet) ([]schedulingGroupName, error) {

@@ -24,6 +24,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	schedulingv1alpha3 "k8s.io/api/scheduling/v1alpha3"
 	schedulingv1beta1 "k8s.io/api/scheduling/v1beta1"
+	"k8s.io/apimachinery/pkg/util/sets"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
@@ -64,7 +65,9 @@ func (p *wasPlanner) Plan(ctx context.Context, initialAssignment *flavorassigner
 		return
 	}
 
-	vPgs, err := wassim.BuildVirtualPodGroups(p.wl.Obj)
+	cq := p.snapshot.ClusterQueue(p.wl.ClusterQueue)
+	topologyLevels := assignedTopologyLevels(plan.Assignment, cq)
+	vPgs, err := wassim.BuildVirtualPodGroups(p.wl.Obj, topologyLevels)
 	if err != nil {
 		plan.Error = fmt.Errorf("virtualization error: unable to build virtual pod groups: %w", err)
 		return
@@ -73,7 +76,6 @@ func (p *wasPlanner) Plan(ctx context.Context, initialAssignment *flavorassigner
 		return
 	}
 
-	cq := p.snapshot.ClusterQueue(p.wl.ClusterQueue)
 	pods, err := plan.Assignment.CandidateVirtualPods(p.wl, cq, vPgs)
 	if err != nil {
 		plan.Error = fmt.Errorf("virtualization error: unable to build virtual pods: %w", err)
@@ -116,6 +118,25 @@ func (p *wasPlanner) Plan(ctx context.Context, initialAssignment *flavorassigner
 	tasAssignment := p.calculateTopologyAssignment(ctx, tasRequests, placementSummary)
 	plan.Assignment.UpdateForTASResult(log, cq, p.wl, tasAssignment)
 	return
+}
+
+func assignedTopologyLevels(assignment *flavorassigner.Assignment, cq *schedcache.ClusterQueueSnapshot) map[kueue.PodSetReference][][]string {
+	levelsByPodSet := make(map[kueue.PodSetReference][][]string, len(assignment.PodSets))
+	for _, podSet := range assignment.PodSets {
+		assignedFlavors := sets.New[kueue.ResourceFlavorReference]()
+		for _, flavorAssignment := range podSet.Flavors {
+			assignedFlavors.Insert(flavorAssignment.Name)
+		}
+		flavorNames := sets.List(assignedFlavors)
+		levels := make([][]string, 0, len(flavorNames))
+		for _, name := range flavorNames {
+			if flavor, ok := cq.TASFlavors[name]; ok && flavor != nil {
+				levels = append(levels, flavor.TopologyLevels())
+			}
+		}
+		levelsByPodSet[podSet.Name] = levels
+	}
+	return levelsByPodSet
 }
 
 func (p *wasPlanner) simulateWorkloadPlacement(

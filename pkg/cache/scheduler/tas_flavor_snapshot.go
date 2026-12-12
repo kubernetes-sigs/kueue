@@ -441,6 +441,15 @@ func (s *TASFlavorSnapshot) NodeLabels() map[string]string {
 	return s.nodeLabels
 }
 
+// TopologyLevels returns the ordered topology keys for the flavor.
+func (s *TASFlavorSnapshot) TopologyLevels() []string {
+	levels := s.levelKeys
+	if s.virtualHostname {
+		levels = levels[:len(levels)-1]
+	}
+	return slices.Clone(levels)
+}
+
 // Tolerations returns the flavor's tolerations.
 func (s *TASFlavorSnapshot) Tolerations() []corev1.Toleration {
 	return s.tolerations
