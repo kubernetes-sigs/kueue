@@ -48,7 +48,6 @@ import (
 	workloadpatching "sigs.k8s.io/kueue/pkg/workload/patching"
 	"sigs.k8s.io/kueue/test/integration/framework"
 	"sigs.k8s.io/kueue/test/util/behavioral"
-	"sigs.k8s.io/kueue/test/util/behavioral/integration"
 )
 
 var _ = ginkgo.Describe("StatefulSet controller", ginkgo.Label("job:statefulset", "area:jobs"), func() {
@@ -100,13 +99,13 @@ var _ = ginkgo.Describe("StatefulSet controller", ginkgo.Label("job:statefulset"
 		sts := testingstatefulset.MakeStatefulSet("unqueued-sts", ns.Name).Replicas(1).Obj()
 		behavioral.MustCreate(ctx, k8sClient, sts)
 
-		before := integration.SuccessfulReconciles("statefulset")
+		before := behavioral.SuccessfulReconciles("statefulset")
 		pod := testingjobspod.MakePod("unqueued-sts-0", ns.Name).
 			OwnerReferenceWithUID(sts.Name, appsv1.SchemeGroupVersion.WithKind("StatefulSet"), string(sts.UID)).Obj()
 		behavioral.MustCreate(ctx, k8sClient, pod)
 
 		ginkgo.By("Waiting for the Pod watch to complete reconciliation despite the StatefulSet event filter")
-		integration.ExpectSuccessfulReconcile("statefulset", before)
+		behavioral.ExpectSuccessfulReconcile("statefulset", before)
 
 		gomega.Consistently(func(g gomega.Gomega) {
 			var workloads kueue.WorkloadList
@@ -162,11 +161,11 @@ var _ = ginkgo.Describe("StatefulSet controller", ginkgo.Label("job:statefulset"
 			sts := testingstatefulset.MakeStatefulSet("unqueued-sts", ns.Name).Replicas(1).Obj()
 			behavioral.MustCreate(ctx, k8sClient, sts)
 
-			before := integration.SuccessfulReconciles("statefulset")
+			before := behavioral.SuccessfulReconciles("statefulset")
 			pod := testingjobspod.MakePod("unqueued-sts-0", ns.Name).
 				OwnerReferenceWithUID(sts.Name, appsv1.SchemeGroupVersion.WithKind("StatefulSet"), string(sts.UID)).Obj()
 			behavioral.MustCreate(ctx, k8sClient, pod)
-			integration.ExpectSuccessfulReconcile("statefulset", before)
+			behavioral.ExpectSuccessfulReconcile("statefulset", before)
 
 			gomega.Consistently(func(g gomega.Gomega) {
 				var workloads kueue.WorkloadList
