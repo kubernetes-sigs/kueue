@@ -19,6 +19,7 @@ package scheduler
 import (
 	"context"
 	"fmt"
+	"slices"
 	"testing"
 
 	"github.com/google/go-cmp/cmp"
@@ -55,6 +56,81 @@ func TestIndependentPodSetGroups(t *testing.T) {
 		existing      *kueue.Workload
 		initialCPU    int64
 	}{
+		"best fit preserves the larger rack even when its name sorts first": {
+			nodes: []*corev1.Node{
+				baseNode.Clone().Name("n1").Label(rack, "r1").Label(corev1.LabelHostname, "n1").Obj(),
+				baseNode.Clone().Name("n2").Label(rack, "r2").Label(corev1.LabelHostname, "n2").
+					StatusAllocatable(corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("16"), corev1.ResourcePods: resource.MustParse("30")}).Obj(),
+			},
+			first: first.Clone().Obj(),
+			wantPlacement: map[kueue.PodSetReference]map[utiltas.TopologyDomainID]int32{
+				"first": {"z1,r2": 16},
+			},
+		},
+		"ancestor ordering precedes best fit across ancestors": {
+			nodes: []*corev1.Node{
+				baseNode.Clone().Name("n1").Label(rack, "r1").Label(corev1.LabelHostname, "n1").Obj(),
+				baseNode.Clone().Name("n2").Label(zone, "z2").Label(rack, "r2").Label(corev1.LabelHostname, "n2").
+					StatusAllocatable(corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("16"), corev1.ResourcePods: resource.MustParse("30")}).Obj(),
+			},
+			first: first.Clone().Obj(),
+			wantPlacement: map[kueue.PodSetReference]map[utiltas.TopologyDomainID]int32{
+				"first": {"z1,r1": 16},
+			},
+		},
+		"fewest feasible domains precedes member name and count": {
+			nodes: []*corev1.Node{
+				baseNode.Clone().Name("n1").Label(rack, "r1").Label(corev1.LabelHostname, "n1").Obj(),
+				baseNode.Clone().Name("n2").Label(rack, "r2").Label(corev1.LabelHostname, "n2").
+					StatusAllocatable(corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("20"), corev1.ResourcePods: resource.MustParse("30"),
+						"example.org/gpu": resource.MustParse("4")}).Obj(),
+			},
+			first:  first.Clone().Count(8).Obj(),
+			second: second.Clone().Name("gpu-member").Request("example.org/gpu", "1").Obj(),
+			wantPlacement: map[kueue.PodSetReference]map[utiltas.TopologyDomainID]int32{
+				"first": {"z1,r2": 8}, "gpu-member": {"z1,r2": 4},
+			},
+		},
+		"estimated node demand precedes member name": {
+			nodes: []*corev1.Node{
+				baseNode.Clone().Name("n1").Label(rack, "r1").Label(corev1.LabelHostname, "n1").
+					StatusAllocatable(corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("8"), corev1.ResourcePods: resource.MustParse("30")}).Obj(),
+				baseNode.Clone().Name("n2").Label(rack, "r1").Label(corev1.LabelHostname, "n2").
+					StatusAllocatable(corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("8"), corev1.ResourcePods: resource.MustParse("30")}).Obj(),
+				baseNode.Clone().Name("n3").Label(rack, "r2").Label(corev1.LabelHostname, "n3").
+					StatusAllocatable(corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("8"), corev1.ResourcePods: resource.MustParse("30")}).Obj(),
+				baseNode.Clone().Name("n4").Label(rack, "r2").Label(corev1.LabelHostname, "n4").
+					StatusAllocatable(corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("8"), corev1.ResourcePods: resource.MustParse("30")}).Obj(),
+			},
+			first: second.Clone().Name("a-small").Obj(), second: first.Clone().Name("z-large").Obj(),
+			wantPlacement: map[kueue.PodSetReference]map[utiltas.TopologyDomainID]int32{
+				"z-large": {"z1,r1": 16}, "a-small": {"z1,r2": 4},
+			},
+		},
+		"member name breaks ties independently of spec order": {
+			nodes: []*corev1.Node{
+				baseNode.Clone().Name("n1").Label(rack, "r1").Label(corev1.LabelHostname, "n1").
+					StatusAllocatable(corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("8"), corev1.ResourcePods: resource.MustParse("30")}).Obj(),
+				baseNode.Clone().Name("n2").Label(rack, "r2").Label(corev1.LabelHostname, "n2").
+					StatusAllocatable(corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("8"), corev1.ResourcePods: resource.MustParse("30")}).Obj(),
+			},
+			first: first.Clone().Name("z-last").Count(8).Obj(), second: second.Clone().Name("a-first").Count(8).Obj(),
+			wantPlacement: map[kueue.PodSetReference]map[utiltas.TopologyDomainID]int32{
+				"z-last": {"z1,r2": 8}, "a-first": {"z1,r1": 8},
+			},
+		},
+		"pod slots determine eligible capacity before best fit": {
+			nodes: []*corev1.Node{
+				baseNode.Clone().Name("n1").Label(rack, "r1").Label(corev1.LabelHostname, "n1").
+					StatusAllocatable(corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("20"), corev1.ResourcePods: resource.MustParse("15")}).Obj(),
+				baseNode.Clone().Name("n2").Label(rack, "r2").Label(corev1.LabelHostname, "n2").
+					StatusAllocatable(corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("20"), corev1.ResourcePods: resource.MustParse("16")}).Obj(),
+			},
+			first: first.Clone().Obj(),
+			wantPlacement: map[kueue.PodSetReference]map[utiltas.TopologyDomainID]int32{
+				"first": {"z1,r2": 16},
+			},
+		},
 		"a single member fits its required domain": {
 			nodes: []*corev1.Node{baseNode.Clone().Name("n1").Label(rack, "r1").Label(corev1.LabelHostname, "n1").Obj()},
 			first: first.Clone().Obj(),
@@ -340,6 +416,10 @@ func TestIndependentPodSetGroups(t *testing.T) {
 						shared[id] = resources.NewRequestsFromMap(map[corev1.ResourceName]int64{corev1.ResourceCPU: tc.initialCPU})
 					}
 					before := cloneGroupUsage(newAssumedUsage(shared))
+					originalPodSets := make([]kueue.PodSet, len(requests))
+					for i, request := range requests {
+						originalPodSets[i] = *request.PodSet.DeepCopy()
+					}
 					opts := []FindTopologyAssignmentsOption{
 						WithNodeFeasibilityEvaluator(newNativeNodeEvaluator(nodeReadinessSnapshot(tc.nodes))),
 						WithAggregatedDomainUsages(shared),
@@ -348,12 +428,21 @@ func TestIndependentPodSetGroups(t *testing.T) {
 						opts = append(opts, WithWorkloadInfo(workload.NewInfo(log, tc.existing)))
 					}
 					// Repeat on the same snapshot to exercise ordering and cached feasibility.
-					for range 2 {
+					for iteration := range 2 {
 						clear(shared)
 						for id, requests := range before.perDomain {
 							shared[id] = requests.Clone()
 						}
-						result := snapshot.FindTopologyAssignmentsForFlavor(ctx, requests, opts...)
+						fitRequests := slices.Clone(requests)
+						if iteration == 1 && tc.third == nil {
+							slices.Reverse(fitRequests)
+						}
+						result := snapshot.FindTopologyAssignmentsForFlavor(ctx, fitRequests, opts...)
+						for i, request := range requests {
+							if diff := cmp.Diff(originalPodSets[i], *request.PodSet); diff != "" {
+								t.Errorf("placement mutated PodSet (-want,+got): %s", diff)
+							}
+						}
 						if tc.third != nil {
 							for _, name := range []kueue.PodSetReference{tc.first.Name, tc.second.Name} {
 								if assignment := result[name]; assignment.TopologyAssignment == nil || assignment.FailureReason != "" {
@@ -421,12 +510,35 @@ func TestIndependentPodSetGroupSearchBudget(t *testing.T) {
 		{PodSet: utiltestingapi.MakePodSet("fifth", 1).RequiredTopologyRequest(rack).PodSetGroup("pair").GroupRequiredTopologyRequest(zone).Obj(),
 			Count: 1, SinglePodRequests: resources.NewRequestsFromMap(map[corev1.ResourceName]int64{corev1.ResourceCPU: 1000})},
 	}
-	for name, budget := range map[string]int{"before first fit": 0, "before second member": 1, "before third member": 2, "before fifth member": 4} {
+	for name, budget := range map[string]int{
+		"before scoring": 0, "during initial member scoring": 1, "before last initial score": 4,
+		"before first candidate fit": 5, "before rescoring siblings": 6, "during sibling scoring": 9,
+		"before second candidate fit": 10, "before final score": 18, "before final candidate fit": 19,
+		"complete five-member fit": 20,
+	} {
 		t.Run(name, func(t *testing.T) {
 			snapshot := newTASFlavorSnapshot(log, flavorInformation{TopologyName: "default"}, newTopologyTree([]string{zone, rack}, nodes, 0))
 			usage := newAssumedUsage(nil)
 			assignments, leaves, reason := snapshot.findIndependentGroupAssignment(ctx, requests, usage,
 				&findTopologyAssignmentsOption{nodesEvaluator: newNativeNodeEvaluator(nodeReadinessSnapshot(nodes))}, budget)
+			if budget == 20 {
+				if reason != "" {
+					t.Fatalf("five-member fit failed with sufficient scoring/placement budget: %s", reason)
+				}
+				counts := make(map[kueue.PodSetReference]int32)
+				for name, assignment := range assignments {
+					counts[name] = utiltas.CountPodsInAssignment(assignment)
+				}
+				if diff := cmp.Diff(map[kueue.PodSetReference]int32{
+					"first": 16, "second": 1, "third": 1, "fourth": 1, "fifth": 1,
+				}, counts); diff != "" {
+					t.Errorf("assignment counts (-want,+got): %s", diff)
+				}
+				if diff := cmp.Diff(newAssumedUsage(nil), usage, cmp.AllowUnexported(assumedUsage{})); diff != "" {
+					t.Errorf("search changed caller capacity (-want,+got): %s", diff)
+				}
+				return
+			}
 			if diff := cmp.Diff("independent PodSet group search budget exhausted", reason); diff != "" {
 				t.Errorf("failure reason (-want,+got): %s", diff)
 			}

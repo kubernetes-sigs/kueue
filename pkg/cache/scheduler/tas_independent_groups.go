@@ -17,6 +17,7 @@ limitations under the License.
 package scheduler
 
 import (
+	"cmp"
 	"context"
 	"fmt"
 	"maps"
@@ -28,8 +29,7 @@ import (
 	utiltas "sigs.k8s.io/kueue/pkg/util/tas"
 )
 
-// Bound the extra work per group independently of Pod counts. Each attempt runs
-// the normal member fitter; exhausting the budget leaves the Workload pending.
+// Charge native capacity scoring and member fits to the same per-group budget.
 const independentGroupSearchBudget = 256
 
 func (s *TASFlavorSnapshot) assignIndependentPodSetGroup(
@@ -69,6 +69,9 @@ func (s *TASFlavorSnapshot) findIndependentGroupAssignment(
 	if len(trs) == 0 || len(trs) > kueue.MaxIndependentPodSetGroupSize {
 		return nil, nil, fmt.Sprintf("independent PodSet groups require between 1 and %d members in the same flavor", kueue.MaxIndependentPodSetGroupSize)
 	}
+	trs = slices.SortedFunc(slices.Values(trs), func(a, b TASPodSetRequests) int {
+		return cmp.Compare(a.PodSet.Name, b.PodSet.Name)
+	})
 	first := trs[0].PodSet.TopologyRequest
 	if first == nil || first.PodSetGroupName == nil || *first.PodSetGroupName == "" || first.PodSetGroupRequiredTopology == nil {
 		return nil, nil, "independent PodSet groups require a nonempty group name and group topology level"
@@ -102,34 +105,53 @@ func (s *TASFlavorSnapshot) findIndependentGroupAssignment(
 
 	assignments = make(map[kueue.PodSetReference]*utiltas.TopologyAssignment, len(trs))
 	leaves = make(map[kueue.PodSetReference]*utiltas.TopologyAssignment, len(trs))
-	// Backtrack member domains with private usage for each branch. Node packing
-	// inside a domain remains greedy and can miss a feasible placement.
-	var search func(int, utiltas.TopologyDomainID, *assumedUsage) bool
-	search = func(i int, groupID utiltas.TopologyDomainID, usage *assumedUsage) bool {
+	takeBudget := func() bool {
 		if err := ctx.Err(); err != nil {
 			reason = fmt.Sprintf("independent PodSet group search canceled: %v", err)
 			return false
 		}
-		if i == len(trs) {
+		if budget == 0 {
+			reason = "independent PodSet group search budget exhausted"
+			return false
+		}
+		budget--
+		return true
+	}
+	// Re-score after every placement: a sibling may consume a member's only
+	// feasible domain. Native node packing within a domain is unchanged.
+	var search func([]int, utiltas.TopologyDomainID, *assumedUsage) bool
+	search = func(remaining []int, groupID utiltas.TopologyDomainID, usage *assumedUsage) bool {
+		if len(remaining) == 0 {
 			return true
 		}
-		for _, d := range memberDomains[i] {
-			ancestor := utiltas.DomainID(d.levelValues[:groupLevel+1])
-			if i > 0 && ancestor != groupID {
-				continue
-			}
-			if err := ctx.Err(); err != nil {
-				reason = fmt.Sprintf("independent PodSet group search canceled: %v", err)
+		selected, minimumNodes := -1, 0
+		var choices []independentDomainChoice
+		for _, i := range remaining {
+			if !takeBudget() {
 				return false
 			}
-			if budget == 0 {
-				reason = "independent PodSet group search budget exhausted"
+			candidates, nodes, failure := s.independentGroupCandidates(ctx, trs[i], memberDomains[i], groupID, groupLevel, usage, opts)
+			if failure != "" {
+				reason = failure
 				return false
 			}
-			budget--
+			if len(candidates) == 0 {
+				return false
+			}
+			if selected == -1 || len(candidates) < len(choices) ||
+				(len(candidates) == len(choices) && (nodes > minimumNodes ||
+					(nodes == minimumNodes && trs[i].PodSet.Name < trs[selected].PodSet.Name))) {
+				selected, choices, minimumNodes = i, candidates, nodes
+			}
+		}
+		next := slices.DeleteFunc(slices.Clone(remaining), func(i int) bool { return i == selected })
+		for _, choice := range choices {
+			if !takeBudget() {
+				return false
+			}
 			trial := cloneGroupUsage(usage)
-			ta, la, failure := s.findTopologyAssignment(ctx, trs[i], nil, trial, opts.simulateEmpty,
-				new(utiltas.DomainID(d.levelValues)), opts.workload, nil, opts.nodesEvaluator, nil)
+			ta, la, failure := s.findTopologyAssignment(ctx, trs[selected], nil, trial, opts.simulateEmpty,
+				new(utiltas.DomainID(choice.domain.levelValues)), opts.workload, nil, opts.nodesEvaluator, nil)
 			if err := ctx.Err(); err != nil {
 				reason = fmt.Sprintf("independent PodSet group search canceled: %v", err)
 				return false
@@ -137,8 +159,8 @@ func (s *TASFlavorSnapshot) findIndependentGroupAssignment(
 			if failure != "" {
 				continue
 			}
-			s.addAssumedUsageForCycle(trial, ta[trs[i].PodSet.Name], la[trs[i].PodSet.Name], &trs[i])
-			if search(i+1, ancestor, trial) {
+			s.addAssumedUsageForCycle(trial, ta[trs[selected].PodSet.Name], la[trs[selected].PodSet.Name], &trs[selected])
+			if search(next, groupID, trial) {
 				maps.Copy(assignments, ta)
 				maps.Copy(leaves, la)
 				return true
@@ -149,13 +171,95 @@ func (s *TASFlavorSnapshot) findIndependentGroupAssignment(
 		}
 		return false
 	}
-	if search(0, "", usage) {
-		return assignments, leaves, ""
+	remaining := make([]int, len(trs))
+	for i := range trs {
+		remaining[i] = i
 	}
-	if reason != "" {
-		return nil, nil, reason
+	for _, ancestor := range slices.SortedFunc(maps.Values(s.domainsPerLevel[groupLevel]), s.compareDomainLevelValues) {
+		if search(remaining, utiltas.DomainID(ancestor.levelValues), usage) {
+			return assignments, leaves, ""
+		}
+		if reason != "" {
+			return nil, nil, reason
+		}
 	}
 	return nil, nil, fmt.Sprintf("independent PodSet group does not fit within one %q domain", *first.PodSetGroupRequiredTopology)
+}
+
+type independentDomainChoice struct {
+	domain   *domain
+	capacity int32
+}
+
+func (s *TASFlavorSnapshot) independentGroupCandidates(
+	ctx context.Context,
+	tr TASPodSetRequests,
+	domains []*domain,
+	groupID utiltas.TopologyDomainID,
+	groupLevel int,
+	usage *assumedUsage,
+	opts *findTopologyAssignmentsOption,
+) ([]independentDomainChoice, int, string) {
+	info, reason := podSetInfo(tr)
+	if reason != "" {
+		return nil, 0, reason
+	}
+	state, reason := s.newFindTopologyAssignmentState(tr, nil, opts.workload, nil)
+	if reason != "" {
+		return nil, 0, reason
+	}
+	requirements, reason := s.newTopologyAssignmentPodRequirements(info, tr, nil, usage, opts.simulateEmpty, &groupID, opts.workload, nil)
+	if reason != "" {
+		return nil, 0, reason
+	}
+	if err := s.fillInCounts(ctx, requirements, state, opts.nodesEvaluator); err != nil {
+		return nil, 0, fmt.Sprintf("independent PodSet group capacity scoring failed: %v", err)
+	}
+	// Capture scores before the next native fitter pass clears domainStates.
+	var choices []independentDomainChoice
+	minimumNodes := len(s.leaves) + 1
+	for _, d := range domains {
+		if err := ctx.Err(); err != nil {
+			return nil, 0, fmt.Sprintf("independent PodSet group search canceled: %v", err)
+		}
+		if utiltas.DomainID(d.levelValues[:groupLevel+1]) != groupID {
+			continue
+		}
+		capacity := s.domainStateOf(d).podCount[obligationNone]
+		if capacity < tr.Count {
+			continue
+		}
+		var leafCapacities []int32
+		for leaf := range s.leavesOf(d) {
+			if err := ctx.Err(); err != nil {
+				return nil, 0, fmt.Sprintf("independent PodSet group search canceled: %v", err)
+			}
+			if count := s.domainStateOf(&leaf.domain).podCount[obligationNone]; count > 0 {
+				leafCapacities = append(leafCapacities, count)
+			}
+		}
+		slices.SortFunc(leafCapacities, func(a, b int32) int { return cmp.Compare(b, a) })
+		remaining, nodes := int64(tr.Count), 0
+		for _, count := range leafCapacities {
+			remaining -= int64(count)
+			nodes++
+			if remaining <= 0 {
+				break
+			}
+		}
+		minimumNodes = min(minimumNodes, nodes)
+		choices = append(choices, independentDomainChoice{domain: d, capacity: capacity})
+	}
+	slices.SortFunc(choices, func(a, b independentDomainChoice) int {
+		if c := cmp.Compare(a.capacity, b.capacity); c != 0 {
+			return c
+		}
+		return s.compareDomainLevelValues(a.domain, b.domain)
+	})
+	if err := ctx.Err(); err != nil {
+		return nil, 0, fmt.Sprintf("independent PodSet group search canceled: %v", err)
+	}
+	return choices, minimumNodes, ""
 }
 
 func cloneGroupUsage(usage *assumedUsage) *assumedUsage {
