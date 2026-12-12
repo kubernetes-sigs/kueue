@@ -26,12 +26,14 @@ import (
 	"github.com/go-logr/logr"
 	"github.com/go-logr/logr/funcr"
 	"github.com/google/go-cmp/cmp"
+	promtestutil "github.com/prometheus/client_golang/prometheus/testutil"
 	corev1 "k8s.io/api/core/v1"
 	apimeta "k8s.io/apimachinery/pkg/api/meta"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/util/sets"
 	"k8s.io/component-base/featuregate"
+	"k8s.io/component-base/metrics/testutil"
 	testingclock "k8s.io/utils/clock/testing"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -44,6 +46,7 @@ import (
 	"sigs.k8s.io/kueue/pkg/features"
 	"sigs.k8s.io/kueue/pkg/metrics"
 	preemptexpectations "sigs.k8s.io/kueue/pkg/scheduler/preemption/expectations"
+	"sigs.k8s.io/kueue/pkg/util/roletracker"
 	"sigs.k8s.io/kueue/pkg/util/routine"
 	utiltesting "sigs.k8s.io/kueue/pkg/util/testing"
 	utiltestingapi "sigs.k8s.io/kueue/pkg/util/testing/v1beta2"
@@ -440,6 +443,9 @@ func TestScheduleForFairSharingRefill(t *testing.T) {
 			wantLeft: map[kueue.ClusterQueueReference][]workload.Reference{
 				"refill-rich": {"default/rich-pending"},
 			},
+			wantRefillStops: map[string]map[string]int{
+				"refill-poor": {string(metrics.RefillStopReasonQueueEmpty): 1},
+			},
 		},
 		// Same fixture with the gate off: the poor CQ has only its head in the
 		// room, which is the issue #9345 shape.
@@ -502,6 +508,10 @@ func TestScheduleForFairSharingRefill(t *testing.T) {
 			},
 			wantLeft: map[kueue.ClusterQueueReference][]workload.Reference{
 				"refill-poor": {"default/poor-c"},
+			},
+			wantRefillStops: map[string]map[string]int{
+				"refill-poor": {string(metrics.RefillStopReasonBudgetExhausted): 1},
+				"refill-rich": {string(metrics.RefillStopReasonQueueEmpty): 1},
 			},
 		},
 		// Two CPUs are free and the budget allows one extra pop. The refilled
@@ -600,6 +610,12 @@ func TestScheduleForFairSharingRefill(t *testing.T) {
 			},
 			wantInadmissibleLeft: map[kueue.ClusterQueueReference][]workload.Reference{
 				"refill-poor": {"default/poor-retry"},
+			},
+			// The poor CQ's refill stops on the successor that fails nomination.
+			// The rich CQ's head is admitted afterwards and leaves its queue empty.
+			wantRefillStops: map[string]map[string]int{
+				"refill-poor": {string(metrics.RefillStopReasonSuccessorNotNominated): 1},
+				"refill-rich": {string(metrics.RefillStopReasonQueueEmpty): 1},
 			},
 		},
 		// Chain of two refills from the same CQ, where the per-pop reranking
@@ -1656,6 +1672,7 @@ func TestTryRefillStopsBeforePopping(t *testing.T) {
 
 			// The same decision through the hook, to pin the emitted string
 			// and that EntryNotAdmitted stays silent.
+			metrics.RefillStopsTotal.Reset()
 			capture, logger := newRefillLogCapture()
 			hook := &refillPass{
 				scheduler: &Scheduler{queues: qManager, cache: cqCache},
@@ -1664,12 +1681,29 @@ func TestTryRefillStopsBeforePopping(t *testing.T) {
 			}
 			hook.afterEntryProcessed(ctrl.LoggerInto(ctx, logger), e)
 			capture.verifyStop(t, tc.want, tc.wantLabel)
+
+			if tc.wantLabel == "" {
+				if gotSeries := promtestutil.CollectAndCount(metrics.RefillStopsTotal); gotSeries != 0 {
+					t.Errorf("refill_stops_total series count = %d, want 0", gotSeries)
+				}
+				return
+			}
+			if gotSeries := promtestutil.CollectAndCount(metrics.RefillStopsTotal); gotSeries != 1 {
+				t.Errorf("refill_stops_total series count = %d, want 1", gotSeries)
+			}
+			gotCount, err := testutil.GetCounterMetricValue(metrics.RefillStopsTotal.WithLabelValues("stop-cq", tc.wantLabel, roletracker.RoleStandalone))
+			if err != nil {
+				t.Fatalf("Getting refill_stops_total metric: %v", err)
+			}
+			if int(gotCount) != 1 {
+				t.Errorf("refill_stops_total{reason=%q} = %d, want 1", tc.wantLabel, int(gotCount))
+			}
 		})
 	}
 }
 
-// TestRefillStopReasonLabels pins the label strings a future
-// refill_stops_total{reason} would inherit. Two of them are out of reach of
+// TestRefillStopReasonLabels pins the label strings emitted to
+// refill_stops_total{reason}. Two of them are out of reach of
 // TestTryRefillStopsBeforePopping, and a pair collapsing onto one label would
 // make that metric under-report: as constant keys, that is a compile error here.
 func TestRefillStopReasonLabels(t *testing.T) {
