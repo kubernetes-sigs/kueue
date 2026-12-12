@@ -246,6 +246,8 @@ func buildClusterQueueLabelFilter(
 	selector *metav1.LabelSelector,
 ) (ClusterQueueFilter, *FilterBuildError) {
 	if selector == nil {
+		// nil is only possible in tests and not upgraded clusters as newer versions have default={}
+		// on API field.
 		return nil, nil
 	}
 	ls, err := metav1.LabelSelectorAsSelector(selector)
