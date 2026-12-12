@@ -416,7 +416,7 @@ func TestReconcile_ConflictThenSuccess(t *testing.T) {
 			wantBoost:    manualBoost,
 		},
 		"manual update while clearing a boost inside the time-sharing window": {
-			wl:           makeWorkload(now.Add(-defaultTimeWindow/2), "batch", "-100000"),
+			wl:           makeWorkload(now.Add(-defaultTimeWindow / 2), "batch", "-100000"),
 			manualUpdate: true,
 			wantBoost:    manualBoost,
 		},
