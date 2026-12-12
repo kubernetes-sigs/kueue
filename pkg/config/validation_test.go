@@ -3868,6 +3868,45 @@ func TestLoadAndValidateFeatureGates(t *testing.T) {
 				},
 			},
 		},
+		"TASFlavorRetryOnPreemption requires TopologyAwareScheduling": {
+			featureGateMap: map[string]bool{
+				string(features.TASFlavorRetryOnPreemption):                  true,
+				string(features.TASPartialSlices):                            false,
+				string(features.TASGroupedPodSetSlicing):                     false,
+				string(features.TASLeaderPodSetFeasibility):                  false,
+				string(features.TopologyAwareScheduling):                     false,
+				string(features.TASResidualPodAccounting):                    false,
+				string(features.TASRejectFalseUnconstrainedTopology):         false,
+				string(features.TASNodeFeasibilityForAllLevels):              false,
+				string(features.TASFailedNodeReplacement):                    false,
+				string(features.TASFailedNodeReplacementFailFast):            false,
+				string(features.TASReplaceNodeOnPodTermination):              false,
+				string(features.TASReplaceNodeOnNodeTaints):                  false,
+				string(features.TASMultiLayerTopology):                       false,
+				string(features.TASRecomputeAssignmentWithinSchedulingCycle): false,
+			},
+			wantErr: field.ErrorList{
+				&field.Error{
+					Type:   field.ErrorTypeInvalid,
+					Field:  "featureGates",
+					Detail: "TASFlavorRetryOnPreemption is enabled, but depends on features that are disabled: [TopologyAwareScheduling]",
+				},
+			},
+		},
+		"TASFlavorRetryOnPreemption requires FlavorFungibility": {
+			featureGateMap: map[string]bool{
+				string(features.TASFlavorRetryOnPreemption):            true,
+				string(features.FlavorFungibility):                     false,
+				string(features.FlavorFungibilityPreserveScanProgress): false,
+			},
+			wantErr: field.ErrorList{
+				&field.Error{
+					Type:   field.ErrorTypeInvalid,
+					Field:  "featureGates",
+					Detail: "TASFlavorRetryOnPreemption is enabled, but depends on features that are disabled: [FlavorFungibility]",
+				},
+			},
+		},
 		"TASFailedNodeReplacementFailFast requires TASFailedNodeReplacement": {
 			featureGateMap: map[string]bool{
 				string(features.TopologyAwareScheduling):          true,

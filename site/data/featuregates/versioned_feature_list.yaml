@@ -759,6 +759,12 @@
     lockToDefault: false
     preRelease: Beta
     version: "0.14"
+- name: TASFlavorRetryOnPreemption
+  versionedSpecs:
+  - default: false
+    lockToDefault: false
+    preRelease: Alpha
+    version: "0.22"
 - name: TASGroupedPodSetSlicing
   versionedSpecs:
   - default: true

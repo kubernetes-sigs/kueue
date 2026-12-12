@@ -1121,6 +1121,14 @@ const (
 	// names it. Disable this gate to leave such objects to the reconcile retry,
 	// which can take up to about 17 minutes.
 	JobsWatchWorkloadPriorityClasses featuregate.Feature = "JobsWatchWorkloadPriorityClasses"
+
+	// owner: @mishradwaterlaw
+	//
+	// pr: https://github.com/kubernetes-sigs/kueue/pull/17590
+	// Retries flavor assignment within the same scheduling cycle when a ClusterQueue uses
+	// flavorFungibility.whenCanPreempt: TryNextFlavor and a flavor fits by quota but
+	// requires preemption in Topology-Aware Scheduling (TAS).
+	TASFlavorRetryOnPreemption featuregate.Feature = "TASFlavorRetryOnPreemption"
 )
 
 func init() {
@@ -1180,6 +1188,7 @@ var defaultFeatureGateDependencies = map[featuregate.Feature][]featuregate.Featu
 	KueueDRAExcludeDeviceClasses:                        {KueueDRAIntegration},
 	ConfigurablePreemptionLimits:                        {ConfigurablePreemptions},
 	FairSharingPreemptWithinClusterQueueFallback:        {FairSharingVerifyFinalTargets},
+	TASFlavorRetryOnPreemption:                          {TopologyAwareScheduling, FlavorFungibility},
 }
 
 // defaultVersionedFeatureGates consists of all known Kueue-specific feature keys.
@@ -1730,6 +1739,10 @@ var defaultVersionedFeatureGates = map[featuregate.Feature]featuregate.Versioned
 
 	JobsWatchWorkloadPriorityClasses: {
 		{Version: version.MustParse("0.22"), Default: true, PreRelease: featuregate.Beta},
+	},
+
+	TASFlavorRetryOnPreemption: {
+		{Version: version.MustParse("0.22"), Default: false, PreRelease: featuregate.Alpha},
 	},
 }
 
