@@ -65,6 +65,10 @@ const (
 	RequeueReasonNoFit                  RequeueReason = "NoFit"
 	RequeueReasonPreemptionNoCandidates RequeueReason = "PreemptionNoCandidates"
 	RequeueReasonSnapshotFailed         RequeueReason = "SnapshotFailed"
+	// RequeueReasonRefillDeferred marks a workload that fair sharing refill
+	// popped mid-cycle and deferred to the next cycle without acting on its
+	// assignment.
+	RequeueReasonRefillDeferred RequeueReason = "RefillDeferred"
 )
 
 // QuotaReservedReason represents the reason for the WorkloadQuotaReserved condition
@@ -562,7 +566,9 @@ func (c *ClusterQueue) requeueIfNotPresent(log logr.Logger, wInfo *workload.Info
 			logV.Info("Setting preemptor workload", "clusterQueue", klog.KRef("", string(wInfo.ClusterQueue)), "workload", klog.KObj(wInfo.Obj))
 		}
 		c.pw.set(key, c.queueingStrategy == kueue.BestEffortFIFO, wInfo.LastEvaluatedGeneration)
-	} else if c.pw.matches(key, false, 0) {
+	} else if reason != RequeueReasonRefillDeferred && c.pw.matches(key, false, 0) {
+		// A refill deferral does not evaluate the workload, so a preemptor keeps
+		// its record until it is evaluated again in the next cycle.
 		log.V(3).Info("Clearing preemptor workload", "clusterQueue", klog.KRef("", string(wInfo.ClusterQueue)), "workload", klog.KObj(wInfo.Obj), "reason", reason)
 		c.pw.clear()
 	}
@@ -855,6 +861,7 @@ func (c *ClusterQueue) RequeueIfNotPresent(ctx context.Context, wInfo *workload.
 		immediate = reason != RequeueReasonNamespaceMismatch
 	} else {
 		immediate = reason == RequeueReasonFailedAfterNomination ||
+			reason == RequeueReasonRefillDeferred ||
 			reason == RequeueReasonSnapshotFailed ||
 			reason == RequeueReasonPendingPreemption ||
 			reason == RequeueReasonPendingMigration ||
