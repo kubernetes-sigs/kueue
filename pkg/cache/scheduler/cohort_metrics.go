@@ -225,7 +225,7 @@ func (c *Cache) recordCQInfo(cq *clusterQueue, parentCohort kueue.CohortReferenc
 	}
 	customLabels := c.customLabels.CQGet(cq.Name)
 	metrics.ClearClusterQueueInfo(cq.Name)
-	metrics.ReportClusterQueueInfo(cq.Name, parentCohort, rootCohort, cq.DynamicQuotaOrchestrator, customLabels, c.roleTracker)
+	metrics.ReportClusterQueueInfo(cq.Name, parentCohort, rootCohort, cq.DynamicQuotaOrchestrator, cq.AssignmentPlanner, customLabels, c.roleTracker)
 }
 
 // updateCohortResourceAndInfoMetrics updates subtree resources then records info metrics.
