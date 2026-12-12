@@ -523,8 +523,18 @@ func (r *JobReconciler) ReconcileGenericJob(ctx context.Context, req ctrl.Reques
 		return ctrl.Result{}, err
 	}
 
-	// Workload is admitted and job is running, nothing to do. For elastic jobs,
-	// pod ungating is handled by the ElasticJobUngater controller.
+	// Workload is admitted and job is running.
+	// ResumeParent is not gated — it lifts existing Kueue-managed pauses even
+	// when DeploymentParentSuspension is disabled, so that disabling the gate
+	// does not leave Deployments paused by Kueue.
+	if js, ok := job.(JobWithParentSuspension); ok {
+		if err := js.ResumeParent(ctx, r.client, r.record); err != nil {
+			log.Error(err, "Failed to resume parent")
+			return ctrl.Result{}, err
+		}
+	}
+
+	// For elastic jobs, pod ungating is handled by the ElasticJobUngater controller.
 	log.V(3).Info("Job running with admitted workload, nothing to do")
 	return ctrl.Result{}, nil
 }
@@ -549,6 +559,13 @@ func (r *JobReconciler) loadJob(ctx context.Context, key *types.NamespacedName, 
 // ensuring proper cleanup during object deletion.
 func (r *JobReconciler) finalize(ctx context.Context, key types.NamespacedName, job GenericJob, jobFound bool) error {
 	if jobFound {
+		if js, ok := job.(JobWithParentSuspension); ok {
+			// Return the error so the resume is retried before the finalizer
+			// is dropped; otherwise a transient failure could orphan the pause.
+			if err := js.ResumeParent(ctx, r.client, r.record); err != nil {
+				return fmt.Errorf("resuming parent during finalize: %w", err)
+			}
+		}
 		if err := client.IgnoreNotFound(r.finalizeJob(ctx, job)); err != nil {
 			return err
 		}
@@ -839,6 +856,22 @@ func (r *JobReconciler) reconcileSuspendedJob(ctx context.Context, job GenericJo
 
 	if err := r.handleQueueNameChange(ctx, job, wl); err != nil {
 		return ctrl.Result{}, err
+	}
+
+	// The parent follows the feature gate: pause it while the quota wait
+	// lasts, or lift any Kueue-managed pause when the feature is disabled —
+	// including for pods that are still gated, so no Deployment is left
+	// paused by a feature that is turned off.
+	if js, ok := job.(JobWithParentSuspension); ok {
+		if features.Enabled(features.DeploymentParentSuspension) {
+			if err := js.SuspendParent(ctx, r.client, r.record); err != nil {
+				log.Error(err, "Failed to suspend parent")
+				return ctrl.Result{}, err
+			}
+		} else if err := js.ResumeParent(ctx, r.client, r.record); err != nil {
+			log.Error(err, "Failed to resume parent")
+			return ctrl.Result{}, err
+		}
 	}
 
 	log.V(3).Info("Job is suspended and workload not yet admitted by a clusterQueue, nothing to do")
