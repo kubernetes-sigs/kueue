@@ -460,6 +460,9 @@ func (r *Reconciler) updateWorkload(ctx context.Context, lws *leaderworkersetv1.
 	previousQueueName := wl.Spec.QueueName
 	res := syncWorkload(ctx, lws, wl)
 	if !res.updated {
+		if res.waitForPodsReadyEvent == jobframework.WaitForPodsReadyEventInvalid {
+			jobframework.RecordWaitForPodsReadyUpdateEvent(r.record, lws, wl, res.waitForPodsReadyEvent)
+		}
 		return nil
 	}
 	if err := r.client.Update(ctx, wl); err != nil {

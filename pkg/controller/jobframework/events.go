@@ -22,18 +22,21 @@ import (
 
 // JobReconciler event reason list
 const (
-	ReasonStarted               = "Started"
-	ReasonSuspended             = "Suspended"
-	ReasonStopped               = "Stopped"
-	ReasonDeleted               = "Deleted"
-	ReasonCreatedWorkload       = workload.ReasonCreatedWorkload
-	ReasonDeletedWorkload       = "DeletedWorkload"
-	ReasonFailedCreateWorkload  = workload.ReasonFailedCreateWorkload
-	ReasonUpdatedWorkload       = "UpdatedWorkload"
-	ReasonFinishedWorkload      = "FinishedWorkload"
-	ReasonErrWorkloadCompose    = "ErrWorkloadCompose"
-	ReasonUpdatedAdmissionCheck = "UpdatedAdmissionCheck"
-	ReasonJobNestingTooDeep     = "JobNestingTooDeep"
+	ReasonStarted              = "Started"
+	ReasonSuspended            = "Suspended"
+	ReasonStopped              = "Stopped"
+	ReasonDeleted              = "Deleted"
+	ReasonCreatedWorkload      = workload.ReasonCreatedWorkload
+	ReasonDeletedWorkload      = "DeletedWorkload"
+	ReasonFailedCreateWorkload = workload.ReasonFailedCreateWorkload
+	ReasonUpdatedWorkload      = "UpdatedWorkload"
+	// ReasonInvalidWaitForPodsReady is used when an object's WaitForPodsReady annotation is ignored
+	// because it is invalid.
+	ReasonInvalidWaitForPodsReady = "InvalidWaitForPodsReady"
+	ReasonFinishedWorkload        = "FinishedWorkload"
+	ReasonErrWorkloadCompose      = "ErrWorkloadCompose"
+	ReasonUpdatedAdmissionCheck   = "UpdatedAdmissionCheck"
+	ReasonJobNestingTooDeep       = "JobNestingTooDeep"
 
 	ReasonWorkloadPriorityClassNotFound = "WorkloadPriorityClassNotFound"
 	ReasonPriorityClassNotFound         = "PriorityClassNotFound"
