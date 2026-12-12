@@ -25,6 +25,9 @@ set -o pipefail
 
 tmp=$(mktemp -d)
 trap 'rm -rf "${tmp}"' EXIT
+# GitHub Actions and Codespaces set GITHUB_REPOSITORY. Keep the caller's value
+# out of the test.
+export GITHUB_REPOSITORY=kubernetes-sigs/kueue
 # shellcheck source=hack/testing/fetch-prow-merged-coverage.sh
 source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/fetch-prow-merged-coverage.sh"
 

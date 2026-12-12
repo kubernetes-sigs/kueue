@@ -118,13 +118,13 @@ func (yq *YQClient) buildHasExpression(key string) string {
 
 	parts := strings.Split(key, ".")
 	if len(parts) == 1 {
-		return fmt.Sprintf("has(\"%s\")", parts[0])
+		return `has("` + parts[0] + `")`
 	}
 
 	lastElement := parts[len(parts)-1]
 	prefix := strings.Join(parts[:len(parts)-1], ".")
 
-	return fmt.Sprintf(".%s | has(\"%s\")", prefix, lastElement)
+	return "." + prefix + ` | has("` + lastElement + `")`
 }
 
 func (yq *YQClient) EvaluateCondition(data []byte, condition string) (bool, error) {
@@ -148,7 +148,7 @@ func (yq *YQClient) FindKeyLines(data []byte, key, condition string) ([]int, err
 func (yq *YQClient) extractLineNumbers(data []byte, expression string) ([]int, error) {
 	result, err := yq.Evaluate(data, expression)
 	if err != nil {
-		return nil, fmt.Errorf("failed to evaluate expression '%s': %v", expression, err)
+		return nil, fmt.Errorf("failed to evaluate expression '%s': %w", expression, err)
 	}
 
 	// Parse the line numbers from the result

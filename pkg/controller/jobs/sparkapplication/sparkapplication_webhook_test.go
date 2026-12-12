@@ -238,6 +238,31 @@ func TestValidateCreate(t *testing.T) {
 			).ExecutorSchedulingGates(corev1.PodSchedulingGate{Name: kueue.ElasticJobSchedulingGate}).
 				ExecutorAnnotation(kueue.PodSetRequiredTopologyAnnotation, "cloud.com/block").Obj(),
 		},
+		"job with a prebuilt workload": {
+			sparkApp: testSparkApp.Clone().Queue("local-queue").Label(controllerconstants.PrebuiltWorkloadLabel, "workload").Obj(),
+			wantErr:  nil,
+		},
+		"job managed by MultiKueue": {
+			sparkApp: testSparkApp.Clone().Queue("local-queue").ManagedBy(kueue.MultiKueueControllerName).Obj(),
+			wantErr:  nil,
+		},
+		"elastic job managed by MultiKueue": {
+			featureGates: map[featuregate.Feature]bool{features.ElasticJobsViaWorkloadSlicesForSparkApplication: true},
+			sparkApp: testSparkApp.Clone().Queue("local-queue").ManagedBy(kueue.MultiKueueControllerName).Annotation(
+				workloadslicing.EnabledAnnotationKey, workloadslicing.EnabledAnnotationValue,
+			).ExecutorSchedulingGates(corev1.PodSchedulingGate{Name: kueue.ElasticJobSchedulingGate}).Obj(),
+			wantErr: field.ErrorList{field.Forbidden(
+				elasticJobAnnotationPath,
+				"an elastic SparkApplication is not supported with MultiKueue",
+			)}.ToAggregate(),
+		},
+		"job with the elastic annotation managed by MultiKueue without ElasticJobsViaWorkloadSlices": {
+			featureGates: map[featuregate.Feature]bool{features.ElasticJobsViaWorkloadSlices: false},
+			sparkApp: testSparkApp.Clone().Queue("local-queue").ManagedBy(kueue.MultiKueueControllerName).Annotation(
+				workloadslicing.EnabledAnnotationKey, workloadslicing.EnabledAnnotationValue,
+			).Obj(),
+			wantErr: nil,
+		},
 		"base with TAS": {
 			sparkApp: testSparkApp.Clone().Queue("local-queue").ExecutorAnnotation(
 				kueue.PodSetRequiredTopologyAnnotation, "cloud.com/block",
@@ -413,6 +438,21 @@ func TestValidateUpdate(t *testing.T) {
 			maxTimeoutOnWorkload: &metav1.Duration{Duration: 60 * time.Second},
 			featureGates:         map[featuregate.Feature]bool{features.WorkloadLevelWaitForPodsReady: true},
 		},
+		"unchanged wait-for-pods-ready annotation exceeding maxTimeoutOnWorkload is rejected when the job gains a queue": {
+			oldSparkApp: testSparkApp.Clone().Suspend(true).
+				Annotation(controllerconstants.WaitForPodsReadyAnnotation, `{"timeoutSeconds":3600}`).Obj(),
+			newSparkApp: testSparkApp.Clone().Suspend(true).Queue("local-queue").
+				Annotation(controllerconstants.WaitForPodsReadyAnnotation, `{"timeoutSeconds":3600}`).Obj(),
+			maxTimeoutOnWorkload: &metav1.Duration{Duration: 60 * time.Second},
+			wantErr: field.ErrorList{
+				field.Invalid(
+					field.NewPath("metadata", "annotations").Key(controllerconstants.WaitForPodsReadyAnnotation),
+					`{"timeoutSeconds":3600}`,
+					"timeoutSeconds must be less than or equal to 60 seconds",
+				),
+			}.ToAggregate(),
+			featureGates: map[featuregate.Feature]bool{features.WorkloadLevelWaitForPodsReady: true},
+		},
 		"changed wait-for-pods-ready annotation exceeding maxTimeoutOnWorkload is rejected on update": {
 			oldSparkApp: testSparkApp.Clone().Queue("local-queue").
 				Annotation(controllerconstants.WaitForPodsReadyAnnotation, `{"timeoutSeconds":30}`).Obj(),
@@ -464,7 +504,7 @@ func TestDefault(t *testing.T) {
 	testUnManagedNamespace := utiltesting.MakeNamespaceWrapper("ns-unmanaged").Label(corev1.LabelMetadataName, "ns-unmanaged")
 	testSparkApp := sparkapplicationtesting.MakeSparkApplication("test-sparkapp", testManagedNamespace.Name).Suspend(false)
 	testClusterQueue := utiltestingapi.MakeClusterQueue("cluster-queue")
-	testLocalQueue := utiltestingapi.MakeLocalQueue("local-queue", testManagedNamespace.Name).ClusterQueue(testClusterQueue.Name)
+	testLocalQueue := utiltestingapi.MakeLocalQueue("local-queue", testManagedNamespace.Name).ClusterQueue(testClusterQueue.Obj().Name)
 
 	testCases := map[string]struct {
 		sparkApp                      *sparkappv1beta2.SparkApplication
@@ -472,6 +512,8 @@ func TestDefault(t *testing.T) {
 		managedJobsNamespacesSelector labels.Selector
 		manageJobsWithoutQueueName    bool
 		withDefaultLocalQueue         bool
+		withMultiKueueAdmissionCheck  bool
+		featureGates                  map[featuregate.Feature]bool
 		wantSparkApp                  *sparkappv1beta2.SparkApplication
 		wantErr                       error
 	}{
@@ -510,6 +552,37 @@ func TestDefault(t *testing.T) {
 			wantSparkApp:          testSparkApp.DeepCopy(),
 			withDefaultLocalQueue: false,
 		},
+		"should set managedBy to MultiKueue if the user didn't specify any": {
+			sparkApp: testSparkApp.Clone().Queue(testLocalQueue.Name).Obj(),
+			wantSparkApp: testSparkApp.Clone().Queue(testLocalQueue.Name).
+				Suspend(true).
+				ManagedBy(kueue.MultiKueueControllerName).
+				Obj(),
+			withMultiKueueAdmissionCheck: true,
+		},
+		"should set managedBy to MultiKueue if the user specified the Spark Operator": {
+			sparkApp: testSparkApp.Clone().Queue(testLocalQueue.Name).ManagedBy(sparkcommon.SparkOperatorManagerName).Obj(),
+			wantSparkApp: testSparkApp.Clone().Queue(testLocalQueue.Name).
+				Suspend(true).
+				ManagedBy(kueue.MultiKueueControllerName).
+				Obj(),
+			withMultiKueueAdmissionCheck: true,
+		},
+		"should not set managedBy to MultiKueue if the selected ClusterQueue doesn't have the corresponding AdmissionCheck": {
+			sparkApp: testSparkApp.Clone().Queue(testLocalQueue.Name).Obj(),
+			wantSparkApp: testSparkApp.Clone().Queue(testLocalQueue.Name).
+				Suspend(true).
+				Obj(),
+			withMultiKueueAdmissionCheck: false,
+		},
+		"should not set managedBy to MultiKueue if the MultiKueue feature gate is disabled": {
+			featureGates: map[featuregate.Feature]bool{features.MultiKueue: false},
+			sparkApp:     testSparkApp.Clone().Queue(testLocalQueue.Name).Obj(),
+			wantSparkApp: testSparkApp.Clone().Queue(testLocalQueue.Name).
+				Suspend(true).
+				Obj(),
+			withMultiKueueAdmissionCheck: true,
+		},
 		"should gate the executors of an elastic SparkApplication": {
 			sparkApp: testSparkApp.Clone().Queue(testLocalQueue.Name).
 				Annotation(workloadslicing.EnabledAnnotationKey, workloadslicing.EnabledAnnotationValue).
@@ -529,25 +602,37 @@ func TestDefault(t *testing.T) {
 	for name, tc := range testCases {
 		t.Run(name, func(t *testing.T) {
 			features.SetFeatureGateDuringTest(t, features.ElasticJobsViaWorkloadSlicesForSparkApplication, true)
-			ctx, _ := utiltesting.ContextWithLog(t)
+			features.SetFeatureGatesDuringTest(t, tc.featureGates)
+			ctx, log := utiltesting.ContextWithLog(t)
 
 			kClient := utiltesting.NewClientBuilder().WithObjects(testManagedNamespace.Obj()).Build()
 			cqCache := schdcache.New(kClient)
 			queueManager := qcache.NewManagerForUnitTests(kClient, cqCache)
 
 			cq := testClusterQueue.Clone()
+			if tc.withMultiKueueAdmissionCheck {
+				admissionCheck := utiltestingapi.MakeAdmissionCheck("admission-check").
+					ControllerName(kueue.MultiKueueControllerName).
+					Active(metav1.ConditionTrue).
+					Obj()
+				cqCache.AddOrUpdateAdmissionCheck(log, admissionCheck)
+				cq.AdmissionChecks("admission-check")
+			}
 
 			if err := cqCache.AddClusterQueue(ctx, cq.Obj()); err != nil {
-				t.Fatalf("Inserting clusterQueue %s in cache: %v", cq.Name, err)
+				t.Fatalf("Inserting clusterQueue %s in cache: %v", cq.Obj().Name, err)
 			}
 
 			if err := queueManager.AddLocalQueue(ctx, testLocalQueue.Obj()); err != nil {
 				t.Fatalf("Inserting queue %s/%s in manager: %v", testLocalQueue.Namespace, testLocalQueue.Name, err)
 			}
+			if err := cqCache.AddLocalQueue(testLocalQueue.Obj()); err != nil {
+				t.Fatalf("Inserting queue %s/%s in cache: %v", testLocalQueue.Namespace, testLocalQueue.Name, err)
+			}
 
 			if tc.withDefaultLocalQueue {
 				if err := queueManager.AddLocalQueue(ctx, utiltestingapi.MakeLocalQueue("default", testManagedNamespace.Name).
-					ClusterQueue(cq.Name).Obj()); err != nil {
+					ClusterQueue(cq.Obj().Name).Obj()); err != nil {
 					t.Fatalf("failed to create default local queue: %s", err)
 				}
 			}

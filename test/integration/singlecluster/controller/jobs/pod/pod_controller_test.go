@@ -58,7 +58,6 @@ import (
 	testingnode "sigs.k8s.io/kueue/pkg/util/testingjobs/node"
 	testingpod "sigs.k8s.io/kueue/pkg/util/testingjobs/pod"
 	"sigs.k8s.io/kueue/pkg/workload"
-	workloadevict "sigs.k8s.io/kueue/pkg/workload/evict"
 	workloadpatching "sigs.k8s.io/kueue/pkg/workload/patching"
 	"sigs.k8s.io/kueue/test/integration/framework"
 	"sigs.k8s.io/kueue/test/util/behavioral"
@@ -921,6 +920,37 @@ var _ = ginkgo.Describe("Pod controller", ginkgo.Label("job:pod", "area:jobs"), 
 		})
 
 		ginkgo.When("Using pod group", func() {
+			ginkgo.It("Should create the Workload once the class is created, after the retries back off", framework.SlowSpec, ginkgo.Label("feature:jobswatchworkloadpriorityclasses"), func() {
+				pod1 := testingpod.MakePod("test-pod1", ns.Name).
+					GroupNameLabel("test-group").
+					GroupTotalCount("2").
+					Queue("test-queue").
+					WorkloadPriorityClass("missing-wpc").
+					Obj()
+				pod2 := testingpod.MakePod("test-pod2", ns.Name).
+					GroupNameLabel("test-group").
+					GroupTotalCount("2").
+					Queue("test-queue").
+					WorkloadPriorityClass("missing-wpc").
+					Obj()
+				behavioral.MustCreate(ctx, k8sClient, pod1)
+				behavioral.MustCreate(ctx, k8sClient, pod2)
+
+				ginkgo.By("waiting until the next retry is further away than the timeout", func() {
+					behavioral.ExpectNextRetryAfterTimeout(fwk.ObservedLogs, "group/"+ns.Name, "test-group", "missing-wpc")
+				})
+
+				ginkgo.By("checking the workload of the group appears once the class is created", func() {
+					wpc := utiltestingapi.MakeWorkloadPriorityClass("missing-wpc").PriorityValue(1000).Obj()
+					behavioral.MustCreate(ctx, k8sClient, wpc)
+					ginkgo.DeferCleanup(func() {
+						behavioral.ExpectObjectToBeDeleted(ctx, k8sClient, wpc, true)
+					})
+					wlLookupKey := types.NamespacedName{Namespace: ns.Name, Name: "test-group"}
+					behavioral.ExpectWorkloadsWithWorkloadPriority(ctx, k8sClient, wpc.Name, wpc.Value, wlLookupKey)
+				})
+			})
+
 			ginkgo.It("Should ungate pods when admitted and finalize Pods when succeeded", func() {
 				ginkgo.By("Creating pods with queue name")
 				pod1 := testingpod.MakePod("test-pod1", ns.Name).
@@ -1126,7 +1156,7 @@ var _ = ginkgo.Describe("Pod controller", ginkgo.Label("job:pod", "area:jobs"), 
 				gomega.Eventually(func(g gomega.Gomega) {
 					g.Expect(k8sClient.Get(ctx, wlKey, wl)).To(gomega.Succeed())
 					g.Expect(workloadpatching.PatchAdmissionStatus(ctx, k8sClient, wl, behavioral.RealClock, func(wl *kueue.Workload) (bool, error) {
-						return workloadevict.SetEvictedCondition(wl, behavioral.RealClock.Now(), "ByTest", "by test"), nil
+						return workload.SetEvictedCondition(wl, behavioral.RealClock.Now(), "ByTest", "by test"), nil
 					})).To(gomega.Succeed())
 				}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
 
@@ -1143,9 +1173,9 @@ var _ = ginkgo.Describe("Pod controller", ginkgo.Label("job:pod", "area:jobs"), 
 				}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
 
 				// Time passing alone does not enqueue the PodGroup; a Pod update triggers the check.
-				gomega.Eventually(func() bool {
-					return time.Now().After(createdPod.DeletionTimestamp.Time)
-				}, behavioral.MediumTimeout, behavioral.Interval).Should(gomega.BeTrue())
+				gomega.Eventually(func(g gomega.Gomega) {
+					g.Expect(time.Now()).To(gomega.BeTemporally(">", createdPod.DeletionTimestamp.Time))
+				}, behavioral.MediumTimeout, behavioral.Interval).Should(gomega.Succeed())
 				gomega.Eventually(func(g gomega.Gomega) {
 					g.Expect(k8sClient.Get(ctx, podKey, createdPod)).To(gomega.Succeed())
 					if createdPod.Annotations == nil {
@@ -1232,7 +1262,7 @@ var _ = ginkgo.Describe("Pod controller", ginkgo.Label("job:pod", "area:jobs"), 
 					gomega.Eventually(func(g gomega.Gomega) {
 						g.Expect(k8sClient.Get(ctx, wlLookupKey, createdWorkload)).Should(gomega.Succeed())
 						g.Expect(workloadpatching.PatchAdmissionStatus(ctx, k8sClient, createdWorkload, behavioral.RealClock, func(wl *kueue.Workload) (bool, error) {
-							return workloadevict.SetEvictedCondition(wl, behavioral.RealClock.Now(), "ByTest", "by test"), nil
+							return workload.SetEvictedCondition(wl, behavioral.RealClock.Now(), "ByTest", "by test"), nil
 						})).Should(gomega.Succeed())
 					}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
 
@@ -1530,10 +1560,6 @@ var _ = ginkgo.Describe("Pod controller", ginkgo.Label("job:pod", "area:jobs"), 
 				})
 
 				ginkgo.When("PodIntegrationVerifyRoleRequests is enabled", func() {
-					ginkgo.BeforeEach(func() {
-						features.SetFeatureGateDuringTest(ginkgo.GinkgoTB(), features.PodIntegrationVerifyRoleRequests, true)
-					})
-
 					ginkgo.It("Should keep an oversized replacement pod gated without disrupting the group", func() {
 						ginkgo.By("creating an oversized replacement with the same role-hash")
 						replacementPod := testingpod.MakePod("replacement-oversized", ns.Name).
@@ -1650,7 +1676,6 @@ var _ = ginkgo.Describe("Pod controller", ginkgo.Label("job:pod", "area:jobs"), 
 			})
 
 			ginkgo.It("Should finish the group if one Pod has the `retriable-in-group: false` annotation", framework.SlowSpec, func() {
-				features.SetFeatureGateDuringTest(ginkgo.GinkgoTB(), features.DeclareWorkloadFailureOnUnretriablePodGroups, true)
 				ginkgo.By("Creating pods with queue name")
 				pod1 := testingpod.MakePod("test-pod1", ns.Name).
 					GroupNameLabel("test-group").
@@ -1966,7 +1991,6 @@ var _ = ginkgo.Describe("Pod controller", ginkgo.Label("job:pod", "area:jobs"), 
 			})
 
 			ginkgo.It("Should not recreate the workload while all pods of the group are terminating", func() {
-				features.SetFeatureGateDuringTest(ginkgo.GinkgoTB(), features.FinalizeTerminatingPodGroups, true)
 				ginkgo.By("Creating a pod group whose pods linger Terminating via a holding finalizer")
 				const holdFinalizer = "test.example.com/hold"
 				makePod := func(name string) *corev1.Pod {
@@ -2164,7 +2188,6 @@ var _ = ginkgo.Describe("Pod controller", ginkgo.Label("job:pod", "area:jobs"), 
 			})
 
 			ginkgo.It("Should keep the existing workload while all pods of the group linger Terminating", func() {
-				features.SetFeatureGateDuringTest(ginkgo.GinkgoTB(), features.FinalizeTerminatingPodGroups, true)
 				ginkgo.By("Creating a pod group whose pods linger Terminating via a holding finalizer")
 				const holdFinalizer = "test.example.com/hold"
 				makePod := func(name string) *corev1.Pod {
@@ -2220,7 +2243,6 @@ var _ = ginkgo.Describe("Pod controller", ginkgo.Label("job:pod", "area:jobs"), 
 			})
 
 			ginkgo.It("Should create the workload for replacement pods only from the live pods when FinalizeTerminatingPodGroups is enabled", func() {
-				features.SetFeatureGateDuringTest(ginkgo.GinkgoTB(), features.FinalizeTerminatingPodGroups, true)
 				const holdFinalizer = "test.example.com/hold"
 				makePod := func(name string) *corev1.Pod {
 					return testingpod.MakePod(name, ns.Name).
@@ -2367,7 +2389,7 @@ var _ = ginkgo.Describe("Pod controller", ginkgo.Label("job:pod", "area:jobs"), 
 					gomega.Eventually(func(g gomega.Gomega) {
 						g.Expect(k8sClient.Get(ctx, wlKey, wl)).Should(gomega.Succeed())
 						g.Expect(workloadpatching.PatchAdmissionStatus(ctx, k8sClient, wl, behavioral.RealClock, func(wl *kueue.Workload) (bool, error) {
-							return workloadevict.SetEvictedCondition(wl, behavioral.RealClock.Now(), kueue.WorkloadEvictedByPreemption, "By test"), nil
+							return workload.SetEvictedCondition(wl, behavioral.RealClock.Now(), kueue.WorkloadEvictedByPreemption, "By test"), nil
 						})).Should(gomega.Succeed())
 					}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
 				})
@@ -2866,10 +2888,6 @@ var _ = ginkgo.Describe("Pod controller", ginkgo.Label("job:pod", "area:jobs"), 
 		})
 
 		ginkgo.When("WorkloadIdentifierAnnotations feature gate is enabled", func() {
-			ginkgo.BeforeEach(func() {
-				features.SetFeatureGateDuringTest(ginkgo.GinkgoTB(), features.WorkloadIdentifierAnnotations, true)
-			})
-
 			ginkgo.It("should create workload and ungate pod group using GroupNameAnnotation", framework.SlowSpec, func() {
 				pod1 := testingpod.MakePod("test-pod-annotation-1", ns.Name).
 					GroupNameAnnotation("test-group-annotation").
@@ -3604,7 +3622,6 @@ var _ = ginkgo.Describe("Pod group when waitForPodsReady enabled with recoveryTi
 	})
 
 	ginkgo.It("shouldn't evict the workload when a pod of the group has succeeded while the others keep running", func() {
-		features.SetFeatureGateDuringTest(ginkgo.GinkgoTB(), features.PodIntegrationCountSucceededPodsAsReady, true)
 		podGroupName := "pod-group"
 		pods := make([]*corev1.Pod, 2)
 		for i := range pods {
@@ -4573,8 +4590,6 @@ var _ = ginkgo.Describe("Pod controller with TopologyAwareScheduling", ginkgo.La
 	})
 
 	ginkgo.It("should refuse a pod group whose index-label annotation names a label the Pods lack when TASRejectInvalidPodIndexLabel is enabled", func() {
-		features.SetFeatureGateDuringTest(ginkgo.GinkgoTB(), features.TASRejectInvalidPodIndexLabel, true)
-
 		group := testingpod.MakePod("group-refused", ns.Name).
 			Queue(localQueue.Name).
 			Annotation(kueue.PodSetRequiredTopologyAnnotation, tasBlockLabel).
@@ -5806,12 +5821,6 @@ var _ = ginkgo.Describe("Pod controller scheduling shape ordering",
 		gomega.Expect(err).NotTo(gomega.HaveOccurred())
 
 		ginkgo.BeforeEach(func() {
-			features.SetFeatureGateDuringTest(
-				ginkgo.GinkgoTB(),
-				features.PodGroupSchedulingShapeOrdering,
-				true,
-			)
-
 			fwk.StartManagerForSpec(
 				ctx,
 				cfg,

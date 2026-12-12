@@ -93,6 +93,17 @@ var _ = ginkgo.Describe("SparkApplication Webhook", func() {
 				gomega.Expect(err).Should(gomega.HaveOccurred())
 				gomega.Expect(err).Should(utiltesting.BeForbiddenError())
 			})
+
+			ginkgo.It("should reject an elastic SparkApplication managed by MultiKueue", func() {
+				app := testingspark.MakeSparkApplication("sparkapp", ns.Name).
+					Queue("queue-name").
+					ManagedBy(kueue.MultiKueueControllerName).
+					Annotation(workloadslicing.EnabledAnnotationKey, workloadslicing.EnabledAnnotationValue).
+					Obj()
+				err := k8sClient.Create(ctx, app)
+				gomega.Expect(err).Should(gomega.HaveOccurred())
+				gomega.Expect(err).Should(utiltesting.BeForbiddenError())
+			})
 		})
 	})
 })

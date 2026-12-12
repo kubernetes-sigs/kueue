@@ -118,6 +118,12 @@ var _ = ginkgo.SynchronizedBeforeSuite(
 			e2e.WaitForLeaderWorkerSetAvailability(ctx, k8sWorker2Client, worker2Cfg)
 		}
 
+		if ginkgo.Label("feature:spark").MatchesLabelFilter(labelFilter) {
+			e2e.WaitForSparkOperatorAvailability(ctx, k8sManagerClient)
+			e2e.WaitForSparkOperatorAvailability(ctx, k8sWorker1Client)
+			e2e.WaitForSparkOperatorAvailability(ctx, k8sWorker2Client)
+		}
+
 		ginkgo.GinkgoLogr.Info(
 			"Kueue and all required operators are available in all the clusters",
 			"waitingTime", time.Since(waitForAvailableStart),

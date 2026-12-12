@@ -45,6 +45,8 @@ type LocalQueueReference struct {
 
 type PreemptionTargetRecomputationResult string
 
+type TASNodeReplacementResult string
+
 const (
 	AdmissionResultSuccess      AdmissionResult = "success"
 	AdmissionResultInadmissible AdmissionResult = "inadmissible"
@@ -61,6 +63,22 @@ const (
 	// PreemptionTargetRecomputationResultSkipped is recorded when the
 	// recomputation does not resolve the overlap and the workload is skipped.
 	PreemptionTargetRecomputationResultSkipped PreemptionTargetRecomputationResult = "skipped"
+
+	// TASNodeReplacementResultReplaced is recorded when a scheduling cycle
+	// re-admits a workload and the new topology assignment no longer uses the
+	// unhealthy node that was next in line. When TASReplaceMultipleFailedNodes
+	// is enabled and every Pod in a PodSet group is on an unhealthy node, that
+	// cycle places the whole group again at once instead of replacing one node
+	// at a time; the counter increments once for that cycle rather than once
+	// per node.
+	TASNodeReplacementResultReplaced TASNodeReplacementResult = "replaced"
+	// TASNodeReplacementResultNoReplacement is recorded when fail-fast eviction
+	// completes because no replacement fit. A skipped eviction is not recorded.
+	TASNodeReplacementResultNoReplacement TASNodeReplacementResult = "no_replacement"
+	// TASNodeReplacementResultMultipleNodeFailures is recorded when the node
+	// controller finishes evicting a workload because another node failed while
+	// replacement was already in progress. A skipped eviction is not recorded.
+	TASNodeReplacementResultMultipleNodeFailures TASNodeReplacementResult = "multiple_node_failures"
 
 	// CQStatusPending means the ClusterQueue is accepted but not yet active,
 	// this can be because of:
@@ -124,6 +142,10 @@ The label 'stage' reports the maturity of the gate at the running version and ca
 	// +metricsdoc:labels=cluster_queue="the name of the ClusterQueue",cluster="the name of the worker cluster",reason="the eviction reason reported by the worker cluster",replica_role="one of `leader`, `follower`, or `standalone`"
 	MultiKueueWorkloadsEvictedTotal *prometheus.CounterVec
 
+	// +metricsdoc:group=health
+	// +metricsdoc:labels=cluster_queue="the name of the ClusterQueue",dispatcher="the name of the MultiKueue dispatcher that nominated the worker clusters",replica_role="one of `leader`, `follower`, or `standalone`"
+	MultiKueueWorkloadNominationRounds *prometheus.HistogramVec
+
 	// +metricsdoc:group=clusterqueue
 	// +metricsdoc:labels=cluster_queue="the name of the ClusterQueue",replica_role="one of `leader`, `follower`, or `standalone`"
 	AdmissionCyclePreemptionSkips *prometheus.GaugeVec
@@ -131,6 +153,10 @@ The label 'stage' reports the maturity of the gate at the running version and ca
 	// +metricsdoc:group=clusterqueue
 	// +metricsdoc:labels=cluster_queue="the name of the ClusterQueue",result="one of `new_targets`, `deferred_fit`, or `skipped`",replica_role="one of `leader`, `follower`, or `standalone`"
 	PreemptionTargetRecomputationsTotal *prometheus.CounterVec
+
+	// +metricsdoc:group=clusterqueue
+	// +metricsdoc:labels=cluster_queue="the name of the ClusterQueue",result="one of `replaced`, `no_replacement`, or `multiple_node_failures`",replica_role="one of `leader`, `follower`, or `standalone`"
+	TASNodeReplacementsTotal *prometheus.CounterVec
 
 	// Metrics tied to the queue system.
 
@@ -249,6 +275,10 @@ The label 'stage' reports the maturity of the gate at the running version and ca
 	// +metricsdoc:group=clusterqueue
 	// +metricsdoc:labels=cluster_queue="the name of the ClusterQueue",replica_role="one of `leader`, `follower`, or `standalone`"
 	ReplacedWorkloadSlicesTotal *prometheus.CounterVec
+
+	// +metricsdoc:group=clusterqueue
+	// +metricsdoc:labels=cluster_queue="the name of the ClusterQueue, or empty when the pod group has no queue name or its LocalQueue or ClusterQueue is not found",replica_role="one of `leader`, `follower`, or `standalone`"
+	ExcessPodsDeletedTotal *prometheus.CounterVec
 
 	// +metricsdoc:group=localqueue
 	// +metricsdoc:labels=name="the name of the LocalQueue",namespace="the namespace of the LocalQueue",reason="eviction or preemption reason",underlying_cause="root cause for eviction",priority_class="the priority class name",replica_role="one of `leader`, `follower`, or `standalone`"
@@ -473,6 +503,18 @@ The label 'result' can have the following values:
 			Help:      `The total number of remote workload evictions on a worker cluster, per 'cluster_queue', 'cluster' and 'reason'. A workload may be counted more than once if it is re-admitted and evicted again.`,
 		}, []string{"cluster_queue", "cluster", "reason", "replica_role"},
 	)
+
+	MultiKueueWorkloadNominationRounds = prometheus.NewHistogramVec(
+		prometheus.HistogramOpts{
+			Subsystem: constants.MultiKueueName,
+			Name:      "workload_nomination_rounds",
+			Help: `The number of nomination rounds a workload went through before a worker cluster admitted it, per 'cluster_queue' and 'dispatcher'. A nomination round is a change of the workload's nominated worker clusters, so the metric covers every dispatcher, including external ones. The AllAtOnce dispatcher reports 1 unless the connected worker clusters change while the workload waits.
+A workload is observed once per admission, so it is observed again if it is evicted and re-admitted. Rounds are tracked in memory, so a workload that is being dispatched while the manager restarts is not observed, or is observed with fewer rounds.`,
+			// Rounds are small integers, so exponential buckets would merge adjacent values.
+			Buckets: prometheus.LinearBuckets(1, 1, 10),
+		}, []string{"cluster_queue", "dispatcher", "replica_role"},
+	)
+
 	AdmissionCyclePreemptionSkips = prometheus.NewGaugeVec(
 		prometheus.GaugeOpts{
 			Subsystem: constants.KueueName,
@@ -493,6 +535,19 @@ The label 'result' can have the following values:
 - 'new_targets' means the recomputation resolved the overlap by selecting non-overlapping targets.
 - 'deferred_fit' means the workload will fit only after earlier preemptions in the cycle complete.
 - 'skipped' means recomputation produced neither a deferred fit nor a fit with non-overlapping targets, including cases where overlap is removed but the workload still fails the fit check.
+Globally configured custom ClusterQueue labels are also appended to the base labels.`,
+		}, append([]string{"cluster_queue", "result", "replica_role"}, clusterQueueMetricsLabels...),
+	)
+
+	TASNodeReplacementsTotal = prometheus.NewCounterVec(
+		prometheus.CounterOpts{
+			Subsystem: constants.KueueName,
+			Name:      "tas_node_replacements_total",
+			Help: `The total number of TAS failed node replacement outcomes, per ClusterQueue.
+The label 'result' can have the following values:
+- 'replaced' means a scheduling cycle re-admitted the workload and the new topology assignment no longer uses the unhealthy node that was next in line. When TASReplaceMultipleFailedNodes is enabled and every Pod in a PodSet group is on an unhealthy node, that cycle places the whole group again at once instead of replacing one node at a time; the counter increments once for that cycle rather than once per node.
+- 'no_replacement' means fail-fast eviction completed because no replacement node fit. The counter is not incremented when that eviction writes nothing, or when TASFailedNodeReplacementFailFast is disabled.
+- 'multiple_node_failures' means the node controller evicted the workload because another node failed while replacement was already in progress. A skipped eviction is not counted.
 Globally configured custom ClusterQueue labels are also appended to the base labels.`,
 		}, append([]string{"cluster_queue", "result", "replica_role"}, clusterQueueMetricsLabels...),
 	)
@@ -813,6 +868,14 @@ The label 'underlying_cause' can have the following values:
 			Subsystem: constants.KueueName,
 			Name:      "replaced_workload_slices_total",
 			Help:      `The number of replaced workload slices per 'cluster_queue'`,
+		}, append([]string{"cluster_queue", "replica_role"}, clusterQueueMetricsLabels...),
+	)
+
+	ExcessPodsDeletedTotal = prometheus.NewCounterVec(
+		prometheus.CounterOpts{
+			Subsystem: constants.KueueName,
+			Name:      "excess_pods_deleted_total",
+			Help:      `The number of Pods deleted per 'cluster_queue' because their pod group, or one of its PodSets, had more Pods than declared`,
 		}, append([]string{"cluster_queue", "replica_role"}, clusterQueueMetricsLabels...),
 	)
 
@@ -1185,6 +1248,18 @@ func ReportMultiKueueWorkloadEvicted(cqName kueue.ClusterQueueReference, cluster
 	MultiKueueWorkloadsEvictedTotal.WithLabelValues(string(cqName), cluster, reason, roletracker.GetRole(tracker)).Inc()
 }
 
+func ReportMultiKueueWorkloadNominationRounds(cqName kueue.ClusterQueueReference, dispatcherName string, rounds int, tracker *roletracker.RoleTracker) {
+	MultiKueueWorkloadNominationRounds.WithLabelValues(string(cqName), dispatcherName, roletracker.GetRole(tracker)).Observe(float64(rounds))
+}
+
+// ClearMultiKueueClusterMetrics drops the workload counters reported for a worker
+// cluster, across all ClusterQueues. Called when the cluster is removed.
+func ClearMultiKueueClusterMetrics(cluster string) {
+	MultiKueueWorkloadsDispatchedTotal.DeletePartialMatch(prometheus.Labels{"cluster": cluster})
+	MultiKueueWorkloadsAdmittedTotal.DeletePartialMatch(prometheus.Labels{"cluster": cluster})
+	MultiKueueWorkloadsEvictedTotal.DeletePartialMatch(prometheus.Labels{"cluster": cluster})
+}
+
 func RecordWorkloadCreationLatency(jobKind string, latency time.Duration, tracker *roletracker.RoleTracker) {
 	WorkloadCreationLatency.WithLabelValues(jobKind, roletracker.GetRole(tracker)).Observe(latency.Seconds())
 }
@@ -1368,6 +1443,11 @@ func ReportReplacedWorkloadSlices(cqName kueue.ClusterQueueReference, customLabe
 	ReplacedWorkloadSlicesTotal.WithLabelValues(labels...).Inc()
 }
 
+func ReportExcessPodDeleted(cqName kueue.ClusterQueueReference, customLabelValues []string, tracker *roletracker.RoleTracker) {
+	labels := append([]string{string(cqName), roletracker.GetRole(tracker)}, customLabelValues...)
+	ExcessPodsDeletedTotal.WithLabelValues(labels...).Inc()
+}
+
 func ReportLocalQueueEvictedWorkloads(lq LocalQueueReference, reason, underlyingCause string, priorityClass string, customLabelValues []string, tracker *roletracker.RoleTracker) {
 	labels := append([]string{string(lq.Name), lq.Namespace, reason, underlyingCause, priorityClass, roletracker.GetRole(tracker)}, customLabelValues...)
 	LocalQueueEvictedWorkloadsTotal.WithLabelValues(labels...).Inc()
@@ -1431,20 +1511,24 @@ func ClearClusterQueueMetrics(cq kueue.ClusterQueueReference) {
 	PreemptedWorkloadsTotal.DeletePartialMatch(prometheus.Labels{"preempting_cluster_queue": cqName})
 	PartiallyPreemptedWorkloadsTotal.DeletePartialMatch(prometheus.Labels{"preempting_cluster_queue": cqName})
 	PreemptionTargetRecomputationsTotal.DeletePartialMatch(prometheus.Labels{"cluster_queue": cqName})
+	TASNodeReplacementsTotal.DeletePartialMatch(prometheus.Labels{"cluster_queue": cqName})
 	ReplacedWorkloadSlicesTotal.DeletePartialMatch(prometheus.Labels{"cluster_queue": cqName})
+	ExcessPodsDeletedTotal.DeletePartialMatch(prometheus.Labels{"cluster_queue": cqName})
 	// Histogram vec, not cleared by gauge cleanup above.
 	WorkloadEvictionLatencySeconds.DeletePartialMatch(prometheus.Labels{"cluster_queue": cqName})
 	PodSchedulingGateRemovalSeconds.DeletePartialMatch(prometheus.Labels{"cluster_queue": cqName})
 }
 
-// ClearDeletedClusterQueueMetrics also clears the MultiKueue counters, which
-// carry no ClusterQueue custom labels and so must survive a label resync.
+// ClearDeletedClusterQueueMetrics also clears the MultiKueue counters and the
+// nomination rounds histogram, which carry no ClusterQueue custom labels and so
+// must survive a label resync.
 func ClearDeletedClusterQueueMetrics(cq kueue.ClusterQueueReference) {
 	ClearClusterQueueMetrics(cq)
 	lbls := prometheus.Labels{"cluster_queue": string(cq)}
 	MultiKueueWorkloadsDispatchedTotal.DeletePartialMatch(lbls)
 	MultiKueueWorkloadsAdmittedTotal.DeletePartialMatch(lbls)
 	MultiKueueWorkloadsEvictedTotal.DeletePartialMatch(lbls)
+	MultiKueueWorkloadNominationRounds.DeletePartialMatch(lbls)
 }
 
 // ClearLocalQueueGaugeMetrics removes the LocalQueue-scoped gauges for lq.
@@ -1753,6 +1837,14 @@ func ReportPreemptionTargetRecomputation(cqName kueue.ClusterQueueReference, res
 	PreemptionTargetRecomputationsTotal.WithLabelValues(labels...).Inc()
 }
 
+// ReportTASNodeReplacement increments the counter for a TAS failed node
+// replacement outcome. The result must be one of TASNodeReplacementResultReplaced,
+// TASNodeReplacementResultNoReplacement, or TASNodeReplacementResultMultipleNodeFailures.
+func ReportTASNodeReplacement(cqName kueue.ClusterQueueReference, result TASNodeReplacementResult, customLabelValues []string, tracker *roletracker.RoleTracker) {
+	labels := append([]string{string(cqName), string(result), roletracker.GetRole(tracker)}, customLabelValues...)
+	TASNodeReplacementsTotal.WithLabelValues(labels...).Inc()
+}
+
 func clearScopedGaugeMetrics(scope gaugeCleanupScope, lbls prometheus.Labels) {
 	for _, g := range gaugeVecsByScope[scope] {
 		g.DeletePartialMatch(lbls)
@@ -1827,8 +1919,10 @@ func Register() {
 		MultiKueueWorkloadsDispatchedTotal,
 		MultiKueueWorkloadsAdmittedTotal,
 		MultiKueueWorkloadsEvictedTotal,
+		MultiKueueWorkloadNominationRounds,
 		AdmissionCyclePreemptionSkips,
 		PreemptionTargetRecomputationsTotal,
+		TASNodeReplacementsTotal,
 		PendingWorkloads,
 		PendingSchedulingHashes,
 		FinishedWorkloads,
@@ -1844,6 +1938,7 @@ func Register() {
 		AdmittedUntilReadyWaitTime,
 		EvictedWorkloadsTotal,
 		ReplacedWorkloadSlicesTotal,
+		ExcessPodsDeletedTotal,
 		EvictedWorkloadsOnceTotal,
 		PreemptedWorkloadsTotal,
 		PartiallyPreemptedWorkloadsTotal,

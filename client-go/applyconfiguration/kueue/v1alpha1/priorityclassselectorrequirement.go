@@ -30,14 +30,12 @@ import (
 type PriorityClassSelectorRequirementApplyConfiguration struct {
 	// operator represents a priority class name's relationship to a set of values.
 	// Valid operators are In and NotIn.
-	//
 	Operator *kueuev1alpha1.PriorityClassSelectorOperator `json:"operator,omitempty"`
 	// values is an array of priority class names (matched against Workload.spec.priorityClassRef.name).
 	// For In, a workload matches only if its spec.priorityClassRef.name equals any value in this list
 	// (workloads without a priorityClassRef do not match).
 	// For NotIn, a workload matches only if its spec.priorityClassRef.name does not equal any value
 	// in this list (workloads without a priorityClassRef always match).
-	//
 	Values []string `json:"values,omitempty"`
 }
 

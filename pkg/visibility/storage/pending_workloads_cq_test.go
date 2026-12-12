@@ -23,7 +23,7 @@ import (
 
 	"github.com/google/go-cmp/cmp"
 	"github.com/google/go-cmp/cmp/cmpopts"
-	"k8s.io/apimachinery/pkg/api/errors"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 
@@ -65,7 +65,6 @@ func TestPendingWorkloadsInCQ(t *testing.T) {
 		workloads     []*kueue.Workload
 		req           *req
 		wantResp      *resp
-		wantErrMatch  func(error) bool
 	}{
 		"single ClusterQueue and single LocalQueue setup with two workloads and default query parameters": {
 			clusterQueues: []*kueue.ClusterQueue{
@@ -387,9 +386,8 @@ func TestPendingWorkloadsInCQ(t *testing.T) {
 				queryParams: defaultQueryParams,
 			},
 			wantResp: &resp{
-				wantErr: errors.NewNotFound(visibility.Resource("clusterqueue"), "nonexistent-queue"),
+				wantErr: apierrors.NewNotFound(visibility.Resource("clusterqueue"), "nonexistent-queue"),
 			},
-			wantErrMatch: errors.IsNotFound,
 		},
 	}
 	for name, tc := range cases {
@@ -418,14 +416,9 @@ func TestPendingWorkloadsInCQ(t *testing.T) {
 			}
 
 			info, err := pendingWorkloadsInCqRest.Get(ctx, tc.req.queueName, tc.req.queryParams)
-			switch {
-			case tc.wantErrMatch != nil:
-				if !tc.wantErrMatch(err) {
-					t.Errorf("Error differs: (-want,+got):\n%s", cmp.Diff(tc.wantResp.wantErr.Error(), err.Error()))
-				}
-			case err != nil:
-				t.Error(err)
-			default:
+			if diff := cmp.Diff(tc.wantResp.wantErr, err); diff != "" {
+				t.Errorf("Error differs (-want,+got):\n%s", diff)
+			} else if err == nil {
 				pendingWorkloadsInfo := info.(*visibility.PendingWorkloadsSummary)
 				if diff := cmp.Diff(tc.wantResp.wantPendingWorkloads, pendingWorkloadsInfo.Items, cmpopts.EquateEmpty()); diff != "" {
 					t.Errorf("Pending workloads differ: (-want,+got):\n%s", diff)

@@ -79,6 +79,9 @@ func UpdateKueueConfiguration(ctx context.Context, k8sClient client.Client, conf
 	ginkgo.GinkgoHelper()
 	startTime := time.Now()
 	config = config.DeepCopy()
+	if config.FeatureGates == nil {
+		config.FeatureGates = make(map[string]bool)
+	}
 	for _, applyChange := range applyChanges {
 		applyChange(config)
 	}

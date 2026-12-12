@@ -34,6 +34,7 @@ import (
 	"sigs.k8s.io/kueue/cmd/kueuectl/app/clientgetter"
 	"sigs.k8s.io/kueue/cmd/kueuectl/app/completion"
 	"sigs.k8s.io/kueue/cmd/kueuectl/app/dryrun"
+	"sigs.k8s.io/kueue/cmd/kueuectl/app/flags"
 )
 
 var (
@@ -60,7 +61,7 @@ type LocalQueueOptions struct {
 
 func NewLocalQueueOptions(streams genericiooptions.IOStreams) *LocalQueueOptions {
 	return &LocalQueueOptions{
-		PrintFlags: genericclioptions.NewPrintFlags("").WithTypeSetter(scheme.Scheme),
+		PrintFlags: genericclioptions.NewPrintFlags("stopped").WithTypeSetter(scheme.Scheme),
 		IOStreams:  streams,
 	}
 }
@@ -87,7 +88,7 @@ func NewLocalQueueCmd(clientGetter clientgetter.ClientGetter, streams genericioo
 		},
 	}
 
-	o.PrintFlags.AddFlags(cmd)
+	flags.AddPrintFlags(cmd, o.PrintFlags)
 
 	addKeepAlreadyRunningFlagVar(cmd, &o.KeepAlreadyRunning)
 
@@ -137,10 +138,6 @@ func (o *LocalQueueOptions) Run(ctx context.Context) error {
 	lq, err := o.Client.LocalQueues(o.Namespace).Get(ctx, o.LocalQueueName, metav1.GetOptions{})
 	if err != nil {
 		return err
-	}
-
-	if lq == nil {
-		return nil
 	}
 
 	lqOriginal := lq.DeepCopy()

@@ -20,6 +20,7 @@ import (
 	"context"
 	"errors"
 	"testing"
+	"time"
 
 	"github.com/google/go-cmp/cmp"
 	"github.com/google/go-cmp/cmp/cmpopts"
@@ -288,7 +289,6 @@ func TestMultiKueueAdapter(t *testing.T) {
 			},
 		},
 		"sync creates missing remote job, WorkloadIdentifierAnnotations enabled": {
-			featureGates: map[featuregate.Feature]bool{features.WorkloadIdentifierAnnotations: true},
 			managersJobs: []batchv1.Job{
 				*baseJobManagedByKueueBuilder.DeepCopy(),
 			},
@@ -379,6 +379,10 @@ func Test_multiKueueAdapter_SyncJob(t *testing.T) {
 	newJob := func() *utiltestingjob.JobWrapper {
 		return utiltestingjob.MakeJob("test", TestNamespace).ResourceVersion("1")
 	}
+	startTime1 := time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)
+	startTime2 := time.Date(2026, 12, 1, 11, 0, 0, 0, time.UTC)
+	completionTime1 := time.Date(2026, 12, 1, 10, 30, 0, 0, time.UTC)
+	completionTime2 := time.Date(2026, 12, 1, 11, 30, 0, 0, time.UTC)
 	runningJobCondition := batchv1.JobCondition{
 		Type:   batchv1.JobSuccessCriteriaMet,
 		Status: corev1.ConditionFalse,
@@ -812,6 +816,226 @@ func Test_multiKueueAdapter_SyncJob(t *testing.T) {
 					Obj(),
 			},
 		},
+		// Regression tests for #20446: after a quick worker-side preempt +
+		// re-admit, the worker Job has a new (or cleared) status.startTime.
+		// The API server rejects any startTime change on an unsuspended Job
+		// (RejectStartTimeUpdateForUnsuspendedJob), so without keeping the
+		// local startTime every status sync fails and the manager Job stays
+		// active and holds quota.
+		"RedispatchWithChangedStartTime_LocalUnsuspended": {
+			args: args{
+				// Local (manager) Job is unsuspended with the old startTime.
+				localClient: fake.NewClientBuilder().WithScheme(schema).WithObjects(newJob().
+					Suspend(false).
+					StartTime(startTime1).
+					Active(1).
+					Obj()).Build(),
+				// Remote (worker) Job was re-admitted: new startTime.
+				remoteClient: fake.NewClientBuilder().WithScheme(schema).WithObjects(newJob().
+					Suspend(false).
+					StartTime(startTime2).
+					Active(1).
+					Obj()).Build(),
+				key: client.ObjectKeyFromObject(newJob().Obj()),
+			},
+			want: want{
+				// The manager keeps its own startTime; the rest of the status is synced.
+				localJob: newJob().
+					Suspend(false).
+					StartTime(startTime1).
+					Active(1).
+					Obj(),
+			},
+		},
+		"WorkerEvicted_RemoteSuspended_LocalUnsuspendedKeepsStartTime": {
+			args: args{
+				// Local (manager) Job is unsuspended with a startTime.
+				localClient: fake.NewClientBuilder().WithScheme(schema).WithObjects(newJob().
+					Suspend(false).
+					StartTime(startTime1).
+					Active(1).
+					Obj()).Build(),
+				// Remote (worker) Job was just evicted: suspended, startTime cleared.
+				remoteClient: fake.NewClientBuilder().WithScheme(schema).WithObjects(newJob().
+					Obj()).Build(),
+				key: client.ObjectKeyFromObject(newJob().Obj()),
+			},
+			want: want{
+				// Removing the startTime would be rejected for an unsuspended Job;
+				// the manager keeps it while the rest of the status is synced.
+				localJob: newJob().
+					Suspend(false).
+					StartTime(startTime1).
+					Obj(),
+			},
+		},
+		"WorkerFinishedWithNewStartTime_LocalUnsuspended": {
+			args: args{
+				// Local (manager) Job is unsuspended with the old startTime.
+				localClient: fake.NewClientBuilder().WithScheme(schema).WithObjects(newJob().
+					Suspend(false).
+					StartTime(startTime1).
+					Active(1).
+					Obj()).Build(),
+				// Remote (worker) Job finished after the re-admission, with a
+				// K8s-valid terminal status: SuccessCriteriaMet=True and a
+				// completionTime after both start times.
+				remoteClient: fake.NewClientBuilder().WithScheme(schema).WithObjects(newJob().
+					Suspend(false).
+					StartTime(startTime2).
+					CompletionTime(completionTime2).
+					Condition(batchv1.JobCondition{
+						Type:   batchv1.JobSuccessCriteriaMet,
+						Status: corev1.ConditionTrue,
+					}).
+					Condition(batchv1.JobCondition{
+						Type:   batchv1.JobComplete,
+						Status: corev1.ConditionTrue,
+					}).
+					Obj()).Build(),
+				key: client.ObjectKeyFromObject(newJob().Obj()),
+			},
+			want: want{
+				// The final sync must also succeed: Complete condition synced,
+				// local startTime kept, and the completionTime (after the kept
+				// startTime) is preserved rather than clamped.
+				localJob: newJob().
+					Suspend(false).
+					StartTime(startTime1).
+					CompletionTime(completionTime2).
+					Condition(batchv1.JobCondition{
+						Type:   batchv1.JobSuccessCriteriaMet,
+						Status: corev1.ConditionTrue,
+					}).
+					Condition(batchv1.JobCondition{
+						Type:   batchv1.JobComplete,
+						Status: corev1.ConditionTrue,
+					}).
+					Obj(),
+			},
+		},
+		"ManagerStartTimeNil_WorkerFinishedWithStartTime": {
+			args: args{
+				// The manager Job is unsuspended but has no startTime: Kueue
+				// does not set it, so the first sync must take the worker's.
+				localClient: fake.NewClientBuilder().WithScheme(schema).WithObjects(newJob().
+					Suspend(false).
+					Obj()).Build(),
+				// Remote (worker) Job finished with a startTime.
+				remoteClient: fake.NewClientBuilder().WithScheme(schema).WithObjects(newJob().
+					Suspend(false).
+					StartTime(startTime1).
+					CompletionTime(completionTime1).
+					Condition(batchv1.JobCondition{
+						Type:   batchv1.JobComplete,
+						Status: corev1.ConditionTrue,
+					}).
+					Obj()).Build(),
+				key: client.ObjectKeyFromObject(newJob().Obj()),
+			},
+			want: want{
+				// A nil-to-set transition is allowed, and a finished Job needs
+				// a startTime (RejectFinishedJobWithoutStartTime).
+				localJob: newJob().
+					Suspend(false).
+					StartTime(startTime1).
+					CompletionTime(completionTime1).
+					Condition(batchv1.JobCondition{
+						Type:   batchv1.JobComplete,
+						Status: corev1.ConditionTrue,
+					}).
+					Obj(),
+			},
+		},
+		"WorkerCompletionTimeBeforeLocalStartTime": {
+			args: args{
+				// The manager remembers a startTime later than the worker's run.
+				localClient: fake.NewClientBuilder().WithScheme(schema).WithObjects(newJob().
+					Suspend(false).
+					StartTime(startTime2).
+					Active(1).
+					Obj()).Build(),
+				// The worker finished before the manager's startTime (clocks
+				// differ across clusters).
+				remoteClient: fake.NewClientBuilder().WithScheme(schema).WithObjects(newJob().
+					Suspend(false).
+					StartTime(startTime1).
+					CompletionTime(completionTime1).
+					Condition(batchv1.JobCondition{
+						Type:   batchv1.JobComplete,
+						Status: corev1.ConditionTrue,
+					}).
+					Obj()).Build(),
+				key: client.ObjectKeyFromObject(newJob().Obj()),
+			},
+			want: want{
+				// The manager startTime cannot change on an unsuspended Job, so
+				// it is kept and the earlier completionTime is clamped up to it
+				// (completionTime must not precede startTime).
+				localJob: newJob().
+					Suspend(false).
+					StartTime(startTime2).
+					CompletionTime(startTime2).
+					Condition(batchv1.JobCondition{
+						Type:   batchv1.JobComplete,
+						Status: corev1.ConditionTrue,
+					}).
+					Obj(),
+			},
+		},
+		"WorkerCompletionTimeEqualsLocalStartTime": {
+			args: args{
+				localClient: fake.NewClientBuilder().WithScheme(schema).WithObjects(newJob().
+					Suspend(false).
+					StartTime(startTime1).
+					Obj()).Build(),
+				// The worker completionTime equals the manager startTime: the
+				// boundary is legal, so nothing is clamped.
+				remoteClient: fake.NewClientBuilder().WithScheme(schema).WithObjects(newJob().
+					Suspend(false).
+					StartTime(startTime1).
+					CompletionTime(startTime1).
+					Condition(batchv1.JobCondition{
+						Type:   batchv1.JobComplete,
+						Status: corev1.ConditionTrue,
+					}).
+					Obj()).Build(),
+				key: client.ObjectKeyFromObject(newJob().Obj()),
+			},
+			want: want{
+				localJob: newJob().
+					Suspend(false).
+					StartTime(startTime1).
+					CompletionTime(startTime1).
+					Condition(batchv1.JobCondition{
+						Type:   batchv1.JobComplete,
+						Status: corev1.ConditionTrue,
+					}).
+					Obj(),
+			},
+		},
+		"LocalRunning_WorkerReportsSameStartTime_StatusSyncs": {
+			args: args{
+				localClient: fake.NewClientBuilder().WithScheme(schema).WithObjects(newJob().
+					Suspend(false).
+					StartTime(startTime1).
+					Obj()).Build(),
+				remoteClient: fake.NewClientBuilder().WithScheme(schema).WithObjects(newJob().
+					Suspend(false).
+					StartTime(startTime1).
+					Active(1).
+					Obj()).Build(),
+				key: client.ObjectKeyFromObject(newJob().Obj()),
+			},
+			want: want{
+				// No mismatch: the sync behaves as before and picks up active=1.
+				localJob: newJob().
+					Suspend(false).
+					StartTime(startTime1).
+					Active(1).
+					Obj(),
+			},
+		},
 	}
 	for name, tt := range tests {
 		t.Run(name, func(t *testing.T) {
@@ -927,5 +1151,85 @@ func Test_multiKueueAdapter_SyncJob_DeferredWhenLocalSuspended(t *testing.T) {
 	}
 	if !deferred {
 		t.Fatalf("SyncJob() deferred = false; want true (local suspended, remote unsuspended and not finished)")
+	}
+}
+
+func Test_multiKueueAdapter_ResetLocalStatus(t *testing.T) {
+	startTime := time.Now().Truncate(time.Second)
+	finishedCondition := batchv1.JobCondition{Type: batchv1.JobComplete, Status: corev1.ConditionTrue}
+	baseJob := utiltestingjob.MakeJob("test", TestNamespace).ResourceVersion("1").ManagedBy(kueue.MultiKueueControllerName)
+
+	cases := map[string]struct {
+		localJob    *batchv1.Job
+		wantJob     *batchv1.Job
+		wantPatches int
+	}{
+		"Job with a status copied from the remote Job": {
+			localJob:    baseJob.Clone().Suspend(true).StartTime(startTime).Active(1).Ready(1).Failed(2).Terminating(1).Obj(),
+			wantJob:     baseJob.Clone().Suspend(true).StartTime(startTime).Active(0).Ready(0).Failed(2).Terminating(1).Obj(),
+			wantPatches: 1,
+		},
+		"Job without a ready count": {
+			localJob:    baseJob.Clone().Suspend(true).Active(1).Obj(),
+			wantJob:     baseJob.Clone().Suspend(true).Active(0).Obj(),
+			wantPatches: 1,
+		},
+		"Job with ready Pods and no active Pods": {
+			localJob:    baseJob.Clone().Suspend(true).Active(0).Ready(1).Obj(),
+			wantJob:     baseJob.Clone().Suspend(true).Active(0).Ready(0).Obj(),
+			wantPatches: 1,
+		},
+		"Job being deleted": {
+			localJob: baseJob.Clone().Suspend(true).Active(1).Ready(1).Finalizers("test/finalizer").DeletionTimestamp(startTime).Obj(),
+			wantJob:  baseJob.Clone().Suspend(true).Active(1).Ready(1).Obj(),
+		},
+		"nothing to reset": {
+			localJob: baseJob.Clone().Suspend(true).StartTime(startTime).Ready(0).Terminating(1).Obj(),
+			wantJob:  baseJob.Clone().Suspend(true).StartTime(startTime).Ready(0).Terminating(1).Obj(),
+		},
+		"finished Job": {
+			localJob: baseJob.Clone().Suspend(false).StartTime(startTime).Active(1).Condition(finishedCondition).Obj(),
+			wantJob:  baseJob.Clone().Suspend(false).StartTime(startTime).Active(1).Condition(finishedCondition).Obj(),
+		},
+		"Job not managed by MultiKueue": {
+			localJob: baseJob.Clone().ManagedBy(batchv1.JobControllerName).Suspend(true).StartTime(startTime).Active(1).Obj(),
+			wantJob:  baseJob.Clone().ManagedBy(batchv1.JobControllerName).Suspend(true).StartTime(startTime).Active(1).Obj(),
+		},
+		"missing Job": {},
+	}
+
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			ctx, _ := utiltesting.ContextWithLog(t)
+			builder := utiltesting.NewClientBuilder().WithStatusSubresource(&batchv1.Job{})
+			if tc.localJob != nil {
+				builder = builder.WithObjects(tc.localJob)
+			}
+			patches := 0
+			localClient := builder.WithInterceptorFuncs(interceptor.Funcs{
+				SubResourcePatch: func(ctx context.Context, c client.Client, subResourceName string, obj client.Object, patch client.Patch, opts ...client.SubResourcePatchOption) error {
+					patches++
+					return c.SubResource(subResourceName).Patch(ctx, obj, patch, opts...)
+				},
+			}).Build()
+
+			key := types.NamespacedName{Name: "test", Namespace: TestNamespace}
+			if err := (&multiKueueAdapter{}).ResetLocalStatus(ctx, localClient, key); err != nil {
+				t.Fatalf("ResetLocalStatus() unexpected error = %v", err)
+			}
+			if patches != tc.wantPatches {
+				t.Errorf("ResetLocalStatus() status patches = %d, want %d", patches, tc.wantPatches)
+			}
+			if tc.wantJob == nil {
+				return
+			}
+			gotJob := &batchv1.Job{}
+			if err := localClient.Get(ctx, key, gotJob); err != nil {
+				t.Fatalf("Get() unexpected error = %v", err)
+			}
+			if diff := cmp.Diff(tc.wantJob.Status, gotJob.Status, cmpopts.EquateApproxTime(time.Second)); diff != "" {
+				t.Errorf("unexpected Job status (-want,+got):\n%s", diff)
+			}
+		})
 	}
 }

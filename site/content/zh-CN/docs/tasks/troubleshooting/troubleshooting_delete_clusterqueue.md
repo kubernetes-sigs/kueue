@@ -47,9 +47,9 @@ kueuectl list workload --clusterqueue my-cq -A
 示例输出：
 
 ```shell
-NAMESPACE   NAME                     JOB TYPE   JOB NAME       LOCALQUEUE   CLUSTERQUEUE    STATUS     POSITION IN QUEUE   AGE
-default     my-job-job-4gk8s-7b737   job        my-job-4gk8s   my-lq        my-cq           ADMITTED                       27m
-default     my-job-job-826hp-caa72   job        my-job-826hp   my-lq        my-cq           ADMITTED                       1h
+NAMESPACE   NAME                     JOB TYPE    JOB NAME       LOCALQUEUE   CLUSTERQUEUE    STATUS     POSITION IN QUEUE   AGE
+default     my-job-job-4gk8s-7b737   job.batch   my-job-4gk8s   my-lq        my-cq           ADMITTED                       27m
+default     my-job-job-826hp-caa72   job.batch   my-job-826hp   my-lq        my-cq           ADMITTED                       1h
 ```
 
 ### 使用 `kubectl` 和 `grep` {#using-kubectl-and-grep}

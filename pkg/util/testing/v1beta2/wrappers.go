@@ -652,6 +652,11 @@ func (p *PodSetWrapper) Image(image string) *PodSetWrapper {
 	return p
 }
 
+func (p *PodSetWrapper) Count(count int32) *PodSetWrapper {
+	p.PodSet.Count = count
+	return p
+}
+
 func (p *PodSetWrapper) SetMinimumCount(mc int32) *PodSetWrapper {
 	p.MinCount = &mc
 	return p
@@ -664,6 +669,11 @@ func (p *PodSetWrapper) PartialPreemptionMinRetainedCount(mc int32) *PodSetWrapp
 
 func (p *PodSetWrapper) Toleration(t corev1.Toleration) *PodSetWrapper {
 	p.Template.Spec.Tolerations = append(p.Template.Spec.Tolerations, t)
+	return p
+}
+
+func (p *PodSetWrapper) Volumes(volumes ...corev1.Volume) *PodSetWrapper {
+	p.Template.Spec.Volumes = volumes
 	return p
 }
 
@@ -1057,6 +1067,12 @@ func (c *ClusterQueueWrapper) Clone() *ClusterQueueWrapper {
 	return &ClusterQueueWrapper{ClusterQueue: *c.DeepCopy()}
 }
 
+// Name sets the name of the ClusterQueue.
+func (c *ClusterQueueWrapper) Name(name string) *ClusterQueueWrapper {
+	c.ClusterQueue.Name = name
+	return c
+}
+
 // Obj returns the inner ClusterQueue.
 func (c *ClusterQueueWrapper) Obj() *kueue.ClusterQueue {
 	return &c.ClusterQueue
@@ -1129,7 +1145,7 @@ func (c *ClusterQueueWrapper) Active(status metav1.ConditionStatus) *ClusterQueu
 // No name should be given in the MakeClusterQueue for the GeneratedName to work.
 func (c *ClusterQueueWrapper) GeneratedName(name string) *ClusterQueueWrapper {
 	c.GenerateName = name
-	c.Name = ""
+	c.ClusterQueue.Name = ""
 
 	return c
 }
@@ -1163,6 +1179,20 @@ func ResourceGroup(flavors ...kueue.FlavorQuotas) kueue.ResourceGroup {
 func (c *ClusterQueueWrapper) ResourceGroup(flavors ...kueue.FlavorQuotas) *ClusterQueueWrapper {
 	c.Spec.ResourceGroups = append(c.Spec.ResourceGroups, ResourceGroup(flavors...))
 	return c
+}
+
+// ResourceGroupWithNFlavorsAndResources adds a ResourceGroup with numFlavors flavors named f000, f001, and so on.
+// Each flavor has numResources resources named res000, res001, and so on, each with a nominal quota of 1.
+func (c *ClusterQueueWrapper) ResourceGroupWithNFlavorsAndResources(numFlavors, numResources int) *ClusterQueueWrapper {
+	flavors := make([]kueue.FlavorQuotas, 0, numFlavors)
+	for i := range numFlavors {
+		flavor := MakeFlavorQuotas(fmt.Sprintf("f%03d", i))
+		for j := range numResources {
+			flavor.Resource(corev1.ResourceName(fmt.Sprintf("res%03d", j)), "1")
+		}
+		flavors = append(flavors, *flavor.Obj())
+	}
+	return c.ResourceGroup(flavors...)
 }
 
 // EffectiveQuotas adds a ResourceGroup with flavors to status.effectiveQuotas.
@@ -2103,4 +2133,10 @@ func (w *MatchExpressionWrapper) Values(values ...string) *MatchExpressionWrappe
 // Obj returns the built LabelSelectorRequirement.
 func (w *MatchExpressionWrapper) Obj() metav1.LabelSelectorRequirement {
 	return w.LabelSelectorRequirement
+}
+
+// ResourceVersion sets the resource version of the MultiKueueCluster.
+func (c *MultiKueueClusterWrapper) ResourceVersion(v string) *MultiKueueClusterWrapper {
+	c.SetResourceVersion(v)
+	return c
 }

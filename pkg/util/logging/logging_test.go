@@ -25,7 +25,6 @@ import (
 	"io"
 	"net"
 	"net/url"
-	"reflect"
 	"slices"
 	"strings"
 	"testing"
@@ -33,6 +32,7 @@ import (
 	"github.com/go-logr/logr"
 	"github.com/go-logr/zapr"
 	gocmp "github.com/google/go-cmp/cmp"
+	"github.com/google/go-cmp/cmp/cmpopts"
 	"go.uber.org/zap"
 	"go.uber.org/zap/zapcore"
 	"go.uber.org/zap/zaptest/observer"
@@ -59,7 +59,7 @@ func TestCustomLogProcessor(t *testing.T) {
 	logger := zap.New(NewCustomLogProcessor(core))
 
 	const reconcilerErrorMessage = "Reconciler error"
-	const concurrentModificationErrorDetails = "Operation cannot be fulfilled on workloads.kueue.x-k8s.io \"job-job2-907f9\": the object has been modified; please apply your changes to the latest version and try again"
+	const concurrentModificationErrorDetails = `Operation cannot be fulfilled on workloads.kueue.x-k8s.io "job-job2-907f9": the object has been modified; please apply your changes to the latest version and try again`
 	concurrentModificationErrorDetailsField := newErrorField(concurrentModificationErrorDetails)
 	concurrentModificationErrorDetailsFieldWithCustomPrefixAndSuffix := newErrorField(
 		fmt.Sprintf("clearing admission: %v after some other error: some other error", concurrentModificationErrorDetails),
@@ -128,15 +128,18 @@ func TestCustomLogProcessor(t *testing.T) {
 			}
 
 			log := logs[0]
-			if log.Message != tc.expectedLog.message || log.Level != tc.expectedLog.level {
-				t.Errorf("Unexpected log entry %v\n", log)
+			if diff := gocmp.Diff(tc.expectedLog.message, log.Message); diff != "" {
+				t.Errorf("Unexpected log message (-want,+got):\n%s", diff)
+			}
+			if diff := gocmp.Diff(tc.expectedLog.level, log.Level); diff != "" {
+				t.Errorf("Unexpected log level (-want,+got):\n%s", diff)
 			}
 
 			context := sortFieldsByKeys(log.Context)
 			expectedFields := sortFieldsByKeys(tc.expectedLog.fields)
 
-			if !reflect.DeepEqual(context, expectedFields) {
-				t.Errorf("Unexpected field values %v, expected %v\n", context, expectedFields)
+			if diff := gocmp.Diff(expectedFields, context, cmpopts.EquateErrors()); diff != "" {
+				t.Errorf("Unexpected field values (-want,+got):\n%s", diff)
 			}
 		})
 	}
@@ -167,7 +170,7 @@ func (panickingMarshaler) MarshalLog() any {
 }
 
 func TestCustomLogProcessorErrorValues(t *testing.T) {
-	const writeConflictMessage = "Operation cannot be fulfilled on workloads.kueue.x-k8s.io \"wl\": " +
+	const writeConflictMessage = `Operation cannot be fulfilled on workloads.kueue.x-k8s.io "wl": ` +
 		"the object has been modified; please apply your changes to the latest version and try again"
 
 	errLookup := errors.New("lookup failed")

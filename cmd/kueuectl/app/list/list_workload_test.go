@@ -31,7 +31,7 @@ import (
 	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
-	"k8s.io/apimachinery/pkg/api/meta"
+	apimeta "k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
@@ -65,6 +65,8 @@ func TestWorkloadCmd(t *testing.T) {
 		args                   []string
 		mapperKinds            []schema.GroupVersionKind
 		job                    []runtime.Object
+		// typedJob makes the REST client return job as a typed object instead of Unstructured.
+		typedJob bool
 		// forbiddenLocalQueues makes Get on these LocalQueues return Forbidden.
 		forbiddenLocalQueues  []string
 		listPages             []runtime.Object
@@ -573,31 +575,28 @@ wl1               j1         lq1          cq1            PENDING                
 		"should print workload list with Job types": {
 			apiResourceLists: []*metav1.APIResourceList{
 				{
-					GroupVersion: "batch/v1",
+					GroupVersion: batchv1.SchemeGroupVersion.String(),
 					APIResources: []metav1.APIResource{
 						{
 							SingularName: "job",
 							Kind:         "Job",
-							Group:        "",
 						},
 					},
 				},
 				{
-					GroupVersion: "ray.io/v1",
+					GroupVersion: rayv1.GroupVersion.String(),
 					APIResources: []metav1.APIResource{
 						{
 							SingularName: "rayjob",
 							Kind:         "RayJob",
-							Group:        "ray.io",
 						},
 					},
 				}, {
-					GroupVersion: "kubeflow.org/v1",
+					GroupVersion: kftraining.SchemeGroupVersion.String(),
 					APIResources: []metav1.APIResource{
 						{
 							SingularName: "pytorchjob",
 							Kind:         "PyTorchJob",
-							Group:        "kubeflow.org",
 						},
 					},
 				},
@@ -626,30 +625,53 @@ wl1               j1         lq1          cq1            PENDING                
 					Obj(),
 			},
 			wantOut: `NAME   JOB TYPE                  JOB NAME   LOCALQUEUE   CLUSTERQUEUE   STATUS    POSITION IN QUEUE   EXEC TIME   AGE
-wl1    job                       j1         lq1          cq1            PENDING                                   60m
+wl1    job.batch                 j1         lq1          cq1            PENDING                                   60m
 wl2    rayjob.ray.io             j2         lq2          cq2            PENDING                                   120m
-wl3    pytorchjob.kubeflow....   j3         lq3          cq3            PENDING                                   3h
+wl3    pytorchjob.kubeflow.org   j3         lq3          cq3            PENDING                                   3h
+`,
+		},
+		"should truncate a long job type": {
+			apiResourceLists: []*metav1.APIResourceList{
+				{
+					GroupVersion: "orchestration.platform.example.internal.alpha.io/v1",
+					APIResources: []metav1.APIResource{
+						{
+							SingularName: "job",
+							Kind:         "Job",
+						},
+					},
+				},
+			},
+			objs: []runtime.Object{
+				utiltestingapi.MakeWorkload("wl1", metav1.NamespaceDefault).
+					OwnerReference(schema.GroupVersion{Group: "orchestration.platform.example.internal.alpha.io", Version: "v1"}.WithKind("Job"), "j1", "test-uid").
+					Queue("lq1").
+					Active(true).
+					Admission(utiltestingapi.MakeAdmission("cq1").Obj()).
+					Creation(testStartTime.Add(-1 * time.Hour).Truncate(time.Second)).
+					Obj(),
+			},
+			wantOut: `NAME   JOB TYPE                                      JOB NAME   LOCALQUEUE   CLUSTERQUEUE   STATUS    POSITION IN QUEUE   EXEC TIME   AGE
+wl1    job.orchestration.platform.example.inter...   j1         lq1          cq1            PENDING                                   60m
 `,
 		},
 		"should print sorted job types and names for a workload with multiple owners": {
 			apiResourceLists: []*metav1.APIResourceList{
 				{
-					GroupVersion: "v1",
+					GroupVersion: corev1.SchemeGroupVersion.String(),
 					APIResources: []metav1.APIResource{
 						{
 							SingularName: "pod",
 							Kind:         "Pod",
-							Group:        "",
 						},
 					},
 				},
 				{
-					GroupVersion: "batch/v1",
+					GroupVersion: batchv1.SchemeGroupVersion.String(),
 					APIResources: []metav1.APIResource{
 						{
 							SingularName: "job",
 							Kind:         "Job",
-							Group:        "",
 						},
 					},
 				},
@@ -665,20 +687,19 @@ wl3    pytorchjob.kubeflow....   j3         lq3          cq3            PENDING 
 					Creation(testStartTime.Add(-1 * time.Hour).Truncate(time.Second)).
 					Obj(),
 			},
-			wantOut: `NAME   JOB TYPE   JOB NAME              LOCALQUEUE   CLUSTERQUEUE   STATUS    POSITION IN QUEUE   EXEC TIME   AGE
-wl1    job, pod   job-a, pod-b, pod-c   lq1          cq1            PENDING                                   60m
+			wantOut: `NAME   JOB TYPE         JOB NAME              LOCALQUEUE   CLUSTERQUEUE   STATUS    POSITION IN QUEUE   EXEC TIME   AGE
+wl1    job.batch, pod   job-a, pod-b, pod-c   lq1          cq1            PENDING                                   60m
 `,
 		},
 		"should print workload list with resource filter": {
 			args: []string{"--for", "job.batch/job-test"},
 			apiResourceLists: []*metav1.APIResourceList{
 				{
-					GroupVersion: "batch/v1",
+					GroupVersion: batchv1.SchemeGroupVersion.String(),
 					APIResources: []metav1.APIResource{
 						{
 							SingularName: "job",
 							Kind:         "Job",
-							Group:        "batch",
 						},
 					},
 				},
@@ -728,17 +749,16 @@ wl1    job.batch   job-test   lq1          cq1            PENDING               
 			args: []string{"--for", "pod/pod-test-1"},
 			apiResourceLists: []*metav1.APIResourceList{
 				{
-					GroupVersion: "batch/v1",
+					GroupVersion: batchv1.SchemeGroupVersion.String(),
 					APIResources: []metav1.APIResource{
 						{
 							SingularName: "job",
 							Kind:         "Job",
-							Group:        "batch",
 						},
 					},
 				},
 				{
-					GroupVersion: "v1",
+					GroupVersion: corev1.SchemeGroupVersion.String(),
 					APIResources: []metav1.APIResource{
 						{
 							SingularName: "pod",
@@ -790,22 +810,20 @@ wl2    pod        pod-test-1   lq2          cq2            PENDING              
 			args: []string{"--for", "rayjob/job-test"},
 			apiResourceLists: []*metav1.APIResourceList{
 				{
-					GroupVersion: "ray.io/v1",
+					GroupVersion: rayv1.GroupVersion.String(),
 					APIResources: []metav1.APIResource{
 						{
 							SingularName: "rayjob",
 							Kind:         "RayJob",
-							Group:        "ray.io",
 						},
 					},
 				},
 				{
-					GroupVersion: "kubeflow.org/v1",
+					GroupVersion: kftraining.SchemeGroupVersion.String(),
 					APIResources: []metav1.APIResource{
 						{
 							SingularName: "pytorchjob",
 							Kind:         "PyTorchJob",
-							Group:        "kubeflow.org",
 						},
 					},
 				},
@@ -856,22 +874,20 @@ wl1    rayjob.ray.io   job-test   lq1          cq1            PENDING           
 			args: []string{"--for", "rayjob.ray.io/job-test"},
 			apiResourceLists: []*metav1.APIResourceList{
 				{
-					GroupVersion: "ray.io/v1",
+					GroupVersion: rayv1.GroupVersion.String(),
 					APIResources: []metav1.APIResource{
 						{
 							SingularName: "rayjob",
 							Kind:         "RayJob",
-							Group:        "ray.io",
 						},
 					},
 				},
 				{
-					GroupVersion: "kubeflow.org/v1",
+					GroupVersion: kftraining.SchemeGroupVersion.String(),
 					APIResources: []metav1.APIResource{
 						{
 							SingularName: "pytorchjob",
 							Kind:         "PyTorchJob",
-							Group:        "kubeflow.org",
 						},
 					},
 				},
@@ -961,11 +977,10 @@ wl2               j2         lq2          cq2            PENDING   22           
 		"should reuse auxiliary resources across workload list pages": {
 			apiResourceLists: []*metav1.APIResourceList{
 				{
-					GroupVersion: "batch/v1",
+					GroupVersion: batchv1.SchemeGroupVersion.String(),
 					APIResources: []metav1.APIResource{{
 						SingularName: "job",
 						Kind:         "Job",
-						Group:        "batch",
 					}},
 				},
 			},
@@ -1013,11 +1028,10 @@ wl2    job.batch   j2         lq1          cq1            PENDING   2           
 			args: []string{"-A"},
 			apiResourceLists: []*metav1.APIResourceList{
 				{
-					GroupVersion: "batch/v1",
+					GroupVersion: batchv1.SchemeGroupVersion.String(),
 					APIResources: []metav1.APIResource{{
 						SingularName: "job",
 						Kind:         "Job",
-						Group:        "batch",
 					}},
 				},
 			},
@@ -1142,12 +1156,11 @@ metadata: {}
 			args: []string{"--for", "job.batch/job-test", "-l", "app=foo"},
 			apiResourceLists: []*metav1.APIResourceList{
 				{
-					GroupVersion: "batch/v1",
+					GroupVersion: batchv1.SchemeGroupVersion.String(),
 					APIResources: []metav1.APIResource{
 						{
 							SingularName: "job",
 							Kind:         "Job",
-							Group:        "batch",
 						},
 					},
 				},
@@ -1185,12 +1198,11 @@ wl1    job.batch   job-test   lq1          cq1            PENDING               
 			args: []string{"--for", "job.batch/job-test"},
 			apiResourceLists: []*metav1.APIResourceList{
 				{
-					GroupVersion: "batch/v1",
+					GroupVersion: batchv1.SchemeGroupVersion.String(),
 					APIResources: []metav1.APIResource{
 						{
 							SingularName: "job",
 							Kind:         "Job",
-							Group:        "batch",
 						},
 					},
 				},
@@ -1270,12 +1282,11 @@ wl2    job.batch   job-test   lq1          cq1            PENDING               
 			args: []string{"--for", "job.batch/job-test"},
 			apiResourceLists: []*metav1.APIResourceList{
 				{
-					GroupVersion: "batch/v1",
+					GroupVersion: batchv1.SchemeGroupVersion.String(),
 					APIResources: []metav1.APIResource{
 						{
 							SingularName: "job",
 							Kind:         "Job",
-							Group:        "batch",
 						},
 					},
 				},
@@ -1337,12 +1348,11 @@ wl2    job.batch   job-test   lq1          cq1            PENDING               
 			args: []string{"--for", "job.batch/job-test"},
 			apiResourceLists: []*metav1.APIResourceList{
 				{
-					GroupVersion: "batch/v1",
+					GroupVersion: batchv1.SchemeGroupVersion.String(),
 					APIResources: []metav1.APIResource{
 						{
 							SingularName: "job",
 							Kind:         "Job",
-							Group:        "batch",
 						},
 					},
 				},
@@ -1389,12 +1399,11 @@ wl1                          lq1          cq1            PENDING                
 			args: []string{"--for", "job.batch/job-test", "-l", "app=foo," + constants.JobUIDLabel + "=job-test-uid"},
 			apiResourceLists: []*metav1.APIResourceList{
 				{
-					GroupVersion: "batch/v1",
+					GroupVersion: batchv1.SchemeGroupVersion.String(),
 					APIResources: []metav1.APIResource{
 						{
 							SingularName: "job",
 							Kind:         "Job",
-							Group:        "batch",
 						},
 					},
 				},
@@ -1440,16 +1449,27 @@ wl1                          lq1          cq1            PENDING                
 			mapperKinds: []schema.GroupVersionKind{batchv1.SchemeGroupVersion.WithKind("Job")},
 			wantErr:     "arguments in resource/name form may not have more than one slash",
 		},
+		"should fail when --for object is not unstructured": {
+			args:        []string{"--for", "job/job-test"},
+			mapperKinds: []schema.GroupVersionKind{batchv1.SchemeGroupVersion.WithKind("Job")},
+			job: []runtime.Object{
+				&batchv1.Job{
+					Name:      "job-test",
+					Namespace: "default",
+				},
+			},
+			typedJob: true,
+			wantErr:  "unexpected type *v1.Job",
+		},
 		"should print not found error and no workloads with missing resource filter target": {
 			args: []string{"--for", "job.batch/missing-job"},
 			apiResourceLists: []*metav1.APIResourceList{
 				{
-					GroupVersion: "batch/v1",
+					GroupVersion: batchv1.SchemeGroupVersion.String(),
 					APIResources: []metav1.APIResource{
 						{
 							SingularName: "job",
 							Kind:         "Job",
-							Group:        "batch",
 						},
 					},
 				},
@@ -1496,9 +1516,9 @@ wl1                          lq1          cq1            PENDING                
 			}
 
 			if len(tc.mapperKinds) != 0 {
-				mapper := meta.NewDefaultRESTMapper([]schema.GroupVersion{})
+				mapper := apimeta.NewDefaultRESTMapper([]schema.GroupVersion{})
 				for _, k := range tc.mapperKinds {
-					mapper.Add(k, meta.RESTScopeNamespace)
+					mapper.Add(k, apimeta.RESTScopeNamespace)
 				}
 				tcg.WithRESTMapper(mapper)
 			}
@@ -1515,10 +1535,15 @@ wl1                          lq1          cq1            PENDING                
 					t.Errorf("Unexpected error\n%s", err)
 				}
 
-				codec := serializer.NewCodecFactory(scheme).LegacyCodec(scheme.PrioritizedVersionsAllGroups()...)
+				codecFactory := serializer.NewCodecFactory(scheme)
+				codec := codecFactory.LegacyCodec(scheme.PrioritizedVersionsAllGroups()...)
+				negotiatedSerializer := resource.UnstructuredPlusDefaultContentConfig().NegotiatedSerializer
+				if tc.typedJob {
+					negotiatedSerializer = codecFactory.WithoutConversion()
+				}
 
 				tcg.WithRESTClient(&restfake.RESTClient{
-					NegotiatedSerializer: resource.UnstructuredPlusDefaultContentConfig().NegotiatedSerializer,
+					NegotiatedSerializer: negotiatedSerializer,
 					Resp: &http.Response{
 						StatusCode: http.StatusOK,
 						Body:       io.NopCloser(strings.NewReader(runtime.EncodeOrDie(codec, tc.job[0]))),

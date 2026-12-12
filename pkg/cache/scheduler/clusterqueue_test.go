@@ -29,6 +29,7 @@ import (
 
 	kueuealpha "sigs.k8s.io/kueue/apis/kueue/v1alpha1"
 	kueue "sigs.k8s.io/kueue/apis/kueue/v1beta2"
+	simulatortesting "sigs.k8s.io/kueue/pkg/cache/scheduler/simulator/testing"
 	"sigs.k8s.io/kueue/pkg/cache/scheduler/was"
 	tasindexer "sigs.k8s.io/kueue/pkg/controller/tas/indexer"
 	"sigs.k8s.io/kueue/pkg/features"
@@ -1148,7 +1149,7 @@ func TestClusterQueueAssignmentPlanner(t *testing.T) {
 				if err != nil {
 					t.Fatalf("NewWASSimulatorFactory failed: %v", err)
 				}
-				cache := New(utiltesting.NewFakeClient(), WithSimulatorFactory(simFactory))
+				cache := New(utiltesting.NewFakeClient(), WithSimulatorFactory(simulatortesting.WrapFactoryForTest(t, simFactory)))
 
 				cqBuilder := utiltestingapi.MakeClusterQueue(string(cqName))
 				if tc.annotation != nil {
@@ -1294,7 +1295,7 @@ func TestClusterQueueAssignmentPlanner(t *testing.T) {
 				if err != nil {
 					t.Fatalf("NewWASSimulatorFactory failed: %v", err)
 				}
-				cache := New(utiltesting.NewFakeClient(), WithSimulatorFactory(simFactory))
+				cache := New(utiltesting.NewFakeClient(), WithSimulatorFactory(simulatortesting.WrapFactoryForTest(t, simFactory)))
 
 				cq := utiltestingapi.MakeClusterQueue(string(cqName)).Obj()
 				if err := cache.AddClusterQueue(ctx, cq); err != nil {

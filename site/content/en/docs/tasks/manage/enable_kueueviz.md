@@ -214,6 +214,21 @@ spec:
     app.kubernetes.io/component: kueueviz-frontend
 ```
 
+## Dashboard workload pagination
+
+The dashboard shows 25 Workloads per page by default. Use the controls below the
+Workloads table to select 25, 50, or 100 rows and move between pages. Changing the
+namespace filter or page size returns to the first page.
+
+Summary cards and preemption notifications cover all Workloads in the selected
+namespace (or all namespaces). Rows are ordered by namespace and name and update
+live. Additions and deletions can change page membership; when deletions remove
+the current page, the dashboard returns to the last available page. Pod expansion
+and expand-all apply to the displayed page.
+
+During a rolling upgrade, the dashboard can also display responses from older
+backends, with all Workloads shown together until the backend supports pagination.
+
 ## Upgrade
 
 ### Upgrade by Helm

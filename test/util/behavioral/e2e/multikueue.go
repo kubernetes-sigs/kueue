@@ -22,6 +22,7 @@ import (
 	"strings"
 
 	kfmpi "github.com/kubeflow/mpi-operator/pkg/apis/kubeflow/v2beta1"
+	sparkv1beta2 "github.com/kubeflow/spark-operator/v2/api/v1beta2"
 	kftrainerapi "github.com/kubeflow/trainer/v2/pkg/apis/trainer/v1alpha1"
 	kftraining "github.com/kubeflow/training-operator/pkg/apis/kubeflow.org/v1"
 	"github.com/onsi/ginkgo/v2"
@@ -122,6 +123,10 @@ var frameworkRules = map[string][]rbacv1.PolicyRule{
 	"trainer.kubeflow.org/trainjob": {
 		PolicyRule(kftrainerapi.SchemeGroupVersion.Group, "trainjobs", resourceVerbs...),
 		PolicyRule(kftrainerapi.SchemeGroupVersion.Group, "trainjobs/status", "get"),
+	},
+	"sparkoperator.k8s.io/sparkapplication": {
+		PolicyRule(sparkv1beta2.GroupVersion.Group, "sparkapplications", resourceVerbs...),
+		PolicyRule(sparkv1beta2.GroupVersion.Group, "sparkapplications/status", "get"),
 	},
 }
 

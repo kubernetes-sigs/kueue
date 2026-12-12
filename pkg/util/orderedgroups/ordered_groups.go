@@ -37,6 +37,11 @@ func (om *OrderedGroups[K, V]) Insert(key K, value V) {
 	om.groups[key] = append(om.groups[key], value)
 }
 
+// Len returns the number of groups.
+func (om *OrderedGroups[K, V]) Len() int {
+	return len(om.insertionOrder)
+}
+
 // InOrder iterates over the collected groups in order of insertion.
 func (om *OrderedGroups[K, V]) InOrder(yield func(K, []V) bool) {
 	for _, k := range om.insertionOrder {

@@ -211,7 +211,6 @@ func TestValidateWorkload(t *testing.T) {
 			wantErr: nil,
 		},
 		"should reject invalid podSet template label value": {
-			featureGates: map[featuregate.Feature]bool{features.WorkloadValidationForPodSetMetadata: true},
 			workload: utiltestingapi.MakeWorkload(testWorkloadName, testWorkloadNamespace).
 				PodSets(
 					kueue.PodSet{
@@ -232,7 +231,6 @@ func TestValidateWorkload(t *testing.T) {
 			}, podSetsPath.Index(0).Child("template", "metadata", "labels")).ToAggregate(),
 		},
 		"should reject invalid podSet template annotation key": {
-			featureGates: map[featuregate.Feature]bool{features.WorkloadValidationForPodSetMetadata: true},
 			workload: utiltestingapi.MakeWorkload(testWorkloadName, testWorkloadNamespace).
 				PodSets(
 					kueue.PodSet{
@@ -811,8 +809,8 @@ func TestValidateWorkload(t *testing.T) {
 				if len(gotErr) == 0 {
 					t.Fatalf("expected an error but got none")
 				}
-				if gotErr[0].Detail != tc.wantDetail {
-					t.Errorf("unexpected error detail, want %q got %q", tc.wantDetail, gotErr[0].Detail)
+				if diff := cmp.Diff(tc.wantDetail, gotErr[0].Detail); diff != "" {
+					t.Errorf("unexpected error detail (-want,+got):\n%s", diff)
 				}
 			}
 			if diff := cmp.Diff(tc.wantWarnings, gotWarnings); diff != "" {
@@ -835,12 +833,20 @@ func TestValidateWorkloadUpdate(t *testing.T) {
 	legacyNegativeWorkload := utiltestingapi.MakeWorkload(testWorkloadName, testWorkloadNamespace).
 		PodSets(*legacyNegativePodSet.Clone().Obj()).
 		Finalizers(kueue.ResourceInUseFinalizerName)
+	// Create refuses this metadata, but a Workload stored before
+	// WorkloadValidationForPodSetMetadata existed, or while it was disabled, can
+	// still hold it.
+	legacyInvalidMetadataPodSet := utiltestingapi.MakePodSet("a", 1).
+		Labels(map[string]string{"team": "invalid value with spaces"}).
+		Annotations(map[string]string{"invalid/annotation/key": "val"})
+	legacyInvalidMetadataWorkload := utiltestingapi.MakeWorkload(testWorkloadName, testWorkloadNamespace).
+		PodSets(*legacyInvalidMetadataPodSet.Clone().Obj()).
+		Finalizers(kueue.ResourceInUseFinalizerName)
 	testCases := map[string]struct {
 		featureGates map[featuregate.Feature]bool
 
 		before, after *kueue.Workload
 		wantErr       error
-		wantDetail    string
 		wantWarnings  admission.Warnings
 	}{
 		"unchanged preferred topology allows finalizer removal": {
@@ -965,7 +971,6 @@ func TestValidateWorkloadUpdate(t *testing.T) {
 			wantErr: nil,
 		},
 		"should reject invalid podSet template label value on update": {
-			featureGates: map[featuregate.Feature]bool{features.WorkloadValidationForPodSetMetadata: true},
 			before: utiltestingapi.MakeWorkload(testWorkloadName, testWorkloadNamespace).
 				PodSets(*utiltestingapi.MakePodSet("driver", 1).Obj()).
 				Obj(),
@@ -1681,19 +1686,16 @@ func TestValidateWorkloadUpdate(t *testing.T) {
 		// strand it: an update is how it writes a condition, deactivates,
 		// and drops its finalizer (kueue#14373).
 		"a workload with a legacy negative request can write an Evicted condition": {
-			featureGates: map[featuregate.Feature]bool{features.WorkloadValidateResourcesAreNonNegative: true},
-			before:       legacyNegativeWorkload.Clone().Obj(),
-			after:        legacyNegativeWorkload.Clone().EvictedAt(now).Obj(),
-			wantErr:      nil,
+			before:  legacyNegativeWorkload.Clone().Obj(),
+			after:   legacyNegativeWorkload.Clone().EvictedAt(now).Obj(),
+			wantErr: nil,
 		},
 		"a workload with a legacy negative request can be deactivated": {
-			featureGates: map[featuregate.Feature]bool{features.WorkloadValidateResourcesAreNonNegative: true},
-			before:       legacyNegativeWorkload.Clone().Obj(),
-			after:        legacyNegativeWorkload.Clone().Active(false).Obj(),
-			wantErr:      nil,
+			before:  legacyNegativeWorkload.Clone().Obj(),
+			after:   legacyNegativeWorkload.Clone().Active(false).Obj(),
+			wantErr: nil,
 		},
 		"a reserved workload with a legacy negative request can be deactivated": {
-			featureGates: map[featuregate.Feature]bool{features.WorkloadValidateResourcesAreNonNegative: true},
 			before: legacyNegativeWorkload.Clone().
 				ReserveQuotaAt(utiltestingapi.MakeAdmission("cluster-queue").
 					PodSets(kueue.PodSetAssignment{Name: "a"}).Obj(), now).
@@ -1706,13 +1708,11 @@ func TestValidateWorkloadUpdate(t *testing.T) {
 			wantErr: nil,
 		},
 		"a workload with a legacy negative request can drop its finalizer": {
-			featureGates: map[featuregate.Feature]bool{features.WorkloadValidateResourcesAreNonNegative: true},
-			before:       legacyNegativeWorkload.Clone().Obj(),
-			after:        legacyNegativeWorkload.Clone().Finalizers().Obj(),
-			wantErr:      nil,
+			before:  legacyNegativeWorkload.Clone().Obj(),
+			after:   legacyNegativeWorkload.Clone().Finalizers().Obj(),
+			wantErr: nil,
 		},
 		"an unnamed container with a legacy negative request can drop its finalizer": {
-			featureGates: map[featuregate.Feature]bool{features.WorkloadValidateResourcesAreNonNegative: true},
 			before: utiltestingapi.MakeWorkload(testWorkloadName, testWorkloadNamespace).
 				PodSets(*utiltestingapi.MakePodSet("a", 1).
 					Containers(*utiltesting.MakeContainer().Name("").WithResourceReq(legacyNegativeGPU, "-3").Obj()).
@@ -1727,7 +1727,6 @@ func TestValidateWorkloadUpdate(t *testing.T) {
 			wantErr: nil,
 		},
 		"a workload with a legacy negative init-container request can drop its finalizer": {
-			featureGates: map[featuregate.Feature]bool{features.WorkloadValidateResourcesAreNonNegative: true},
 			before: utiltestingapi.MakeWorkload(testWorkloadName, testWorkloadNamespace).
 				PodSets(*utiltestingapi.MakePodSet("a", 1).
 					InitContainers(*utiltesting.MakeContainer().Name("init").WithResourceReq(legacyNegativeGPU, "-3").Obj()).
@@ -1742,7 +1741,6 @@ func TestValidateWorkloadUpdate(t *testing.T) {
 			wantErr: nil,
 		},
 		"a workload with a legacy negative pod-level request can drop its finalizer": {
-			featureGates: map[featuregate.Feature]bool{features.WorkloadValidateResourcesAreNonNegative: true},
 			before: utiltestingapi.MakeWorkload(testWorkloadName, testWorkloadNamespace).
 				PodSets(*utiltestingapi.MakePodSet("a", 1).
 					PodLevelRequest(legacyNegativeGPU, "-3").
@@ -1757,7 +1755,6 @@ func TestValidateWorkloadUpdate(t *testing.T) {
 			wantErr: nil,
 		},
 		"a workload with legacy negative limits can drop its finalizer": {
-			featureGates: map[featuregate.Feature]bool{features.WorkloadValidateResourcesAreNonNegative: true},
 			before: utiltestingapi.MakeWorkload(testWorkloadName, testWorkloadNamespace).
 				PodSets(*utiltestingapi.MakePodSet("a", 1).
 					Limit(legacyNegativeGPU, "-3").
@@ -1772,6 +1769,140 @@ func TestValidateWorkloadUpdate(t *testing.T) {
 					Obj()).
 				Obj(),
 			wantErr: nil,
+		},
+		"a workload with legacy invalid podSet template metadata can write an Evicted condition": {
+			before:  legacyInvalidMetadataWorkload.Clone().Obj(),
+			after:   legacyInvalidMetadataWorkload.Clone().EvictedAt(now).Obj(),
+			wantErr: nil,
+		},
+		"a workload with legacy invalid podSet template metadata can be deactivated": {
+			before:  legacyInvalidMetadataWorkload.Clone().Obj(),
+			after:   legacyInvalidMetadataWorkload.Clone().Active(false).Obj(),
+			wantErr: nil,
+		},
+		"a reserved workload with legacy invalid podSet template metadata can be deactivated": {
+			before: legacyInvalidMetadataWorkload.Clone().
+				ReserveQuotaAt(utiltestingapi.MakeAdmission("cluster-queue").
+					PodSets(kueue.PodSetAssignment{Name: "a"}).Obj(), now).
+				Obj(),
+			after: legacyInvalidMetadataWorkload.Clone().
+				ReserveQuotaAt(utiltestingapi.MakeAdmission("cluster-queue").
+					PodSets(kueue.PodSetAssignment{Name: "a"}).Obj(), now).
+				Active(false).
+				Obj(),
+			wantErr: nil,
+		},
+		"a workload with legacy invalid podSet template metadata can drop its finalizer": {
+			before:  legacyInvalidMetadataWorkload.Clone().Obj(),
+			after:   legacyInvalidMetadataWorkload.Clone().Finalizers().Obj(),
+			wantErr: nil,
+		},
+		"changing legacy invalid podSet template labels is refused": {
+			before: legacyInvalidMetadataWorkload.Clone().Obj(),
+			after: legacyInvalidMetadataWorkload.Clone().
+				PodSets(*legacyInvalidMetadataPodSet.Clone().
+					Labels(map[string]string{"team": "another invalid value"}).
+					Obj()).
+				Obj(),
+			wantErr: metav1validation.ValidateLabels(map[string]string{
+				"team": "another invalid value",
+			}, podSetsPath.Index(0).Child("template", "metadata", "labels")).ToAggregate(),
+		},
+		// ValidateAnnotations checks keys and total size, not values, so the new
+		// value is valid. The map still differs from the old one, so it is
+		// revalidated and the unchanged invalid key is reported.
+		"changing legacy invalid podSet template annotations is refused": {
+			before: legacyInvalidMetadataWorkload.Clone().Obj(),
+			after: legacyInvalidMetadataWorkload.Clone().
+				PodSets(*legacyInvalidMetadataPodSet.Clone().
+					Annotations(map[string]string{"invalid/annotation/key": "changed"}).
+					Obj()).
+				Obj(),
+			wantErr: apivalidation.ValidateAnnotations(map[string]string{
+				"invalid/annotation/key": "changed",
+			}, podSetsPath.Index(0).Child("template", "metadata", "annotations")).ToAggregate(),
+		},
+		// The labels map changed, so it is revalidated as a whole and the
+		// unchanged invalid label is reported.
+		"adding a valid label beside a legacy invalid label is refused": {
+			before: legacyInvalidMetadataWorkload.Clone().Obj(),
+			after: legacyInvalidMetadataWorkload.Clone().
+				PodSets(*legacyInvalidMetadataPodSet.Clone().
+					Labels(map[string]string{"team": "invalid value with spaces", "app": "web"}).
+					Obj()).
+				Obj(),
+			wantErr: metav1validation.ValidateLabels(map[string]string{
+				"team": "invalid value with spaces",
+			}, podSetsPath.Index(0).Child("template", "metadata", "labels")).ToAggregate(),
+		},
+		"adding a valid annotation beside a legacy invalid annotation is refused": {
+			before: legacyInvalidMetadataWorkload.Clone().Obj(),
+			after: legacyInvalidMetadataWorkload.Clone().
+				PodSets(*legacyInvalidMetadataPodSet.Clone().
+					Annotations(map[string]string{"invalid/annotation/key": "val", "example.com/key": "val"}).
+					Obj()).
+				Obj(),
+			wantErr: apivalidation.ValidateAnnotations(map[string]string{
+				"invalid/annotation/key": "val",
+			}, podSetsPath.Index(0).Child("template", "metadata", "annotations")).ToAggregate(),
+		},
+		// The old PodSet is found by name, so a renamed PodSet has no old
+		// counterpart and its metadata is validated in full.
+		"renaming a podSet with legacy invalid template metadata is refused": {
+			before: legacyInvalidMetadataWorkload.Clone().Obj(),
+			after: legacyInvalidMetadataWorkload.Clone().
+				PodSets(*utiltestingapi.MakePodSet("b", 1).
+					Labels(map[string]string{"team": "invalid value with spaces"}).
+					Annotations(map[string]string{"invalid/annotation/key": "val"}).
+					Obj()).
+				Obj(),
+			wantErr: append(
+				metav1validation.ValidateLabels(map[string]string{
+					"team": "invalid value with spaces",
+				}, podSetsPath.Index(0).Child("template", "metadata", "labels")),
+				apivalidation.ValidateAnnotations(map[string]string{
+					"invalid/annotation/key": "val",
+				}, podSetsPath.Index(0).Child("template", "metadata", "annotations"))...,
+			).ToAggregate(),
+		},
+		"reordering podSets with unchanged legacy invalid template metadata is accepted": {
+			before: legacyInvalidMetadataWorkload.Clone().
+				PodSets(
+					*legacyInvalidMetadataPodSet.Clone().Obj(),
+					*utiltestingapi.MakePodSet("b", 1).Obj(),
+				).
+				Obj(),
+			after: legacyInvalidMetadataWorkload.Clone().
+				PodSets(
+					*utiltestingapi.MakePodSet("b", 1).Obj(),
+					*legacyInvalidMetadataPodSet.Clone().Obj(),
+				).
+				Obj(),
+			wantErr: nil,
+		},
+		"fixing legacy invalid podSet template metadata is accepted": {
+			before: legacyInvalidMetadataWorkload.Clone().Obj(),
+			after: legacyInvalidMetadataWorkload.Clone().
+				PodSets(*legacyInvalidMetadataPodSet.Clone().
+					Labels(map[string]string{"team": "a"}).
+					Annotations(map[string]string{"example.com/key": "val"}).
+					Obj()).
+				Obj(),
+			wantErr: nil,
+		},
+		"a podSet added with invalid template metadata is refused": {
+			before: legacyInvalidMetadataWorkload.Clone().Obj(),
+			after: legacyInvalidMetadataWorkload.Clone().
+				PodSets(
+					*legacyInvalidMetadataPodSet.Clone().Obj(),
+					*utiltestingapi.MakePodSet("b", 1).
+						Labels(map[string]string{"team": "invalid value with spaces"}).
+						Obj(),
+				).
+				Obj(),
+			wantErr: metav1validation.ValidateLabels(map[string]string{
+				"team": "invalid value with spaces",
+			}, podSetsPath.Index(1).Child("template", "metadata", "labels")).ToAggregate(),
 		},
 		"a workload with an unchanged reserved pods request can drop its finalizer": {
 			before: utiltestingapi.MakeWorkload(testWorkloadName, testWorkloadNamespace).
@@ -1804,23 +1935,20 @@ func TestValidateWorkloadUpdate(t *testing.T) {
 			}.ToAggregate(),
 		},
 		"changing a legacy negative request to another negative value is refused": {
-			featureGates: map[featuregate.Feature]bool{features.WorkloadValidateResourcesAreNonNegative: true},
-			before:       legacyNegativeWorkload.Clone().Obj(),
-			after:        legacyNegativeWorkload.Clone().Request(legacyNegativeGPU, "-4").Obj(),
+			before: legacyNegativeWorkload.Clone().Obj(),
+			after:  legacyNegativeWorkload.Clone().Request(legacyNegativeGPU, "-4").Obj(),
 			wantErr: field.ErrorList{
 				field.Invalid(podSetsPath.Index(0).Child("template", "spec", "containers").Index(0).Child("resources", "requests").Key(string(legacyNegativeGPU)), nil, ""),
 			}.ToAggregate(),
 		},
 		"introducing a new negative request beside a legacy one is refused": {
-			featureGates: map[featuregate.Feature]bool{features.WorkloadValidateResourcesAreNonNegative: true},
-			before:       legacyNegativeWorkload.Clone().Obj(),
-			after:        legacyNegativeWorkload.Clone().Request(corev1.ResourceMemory, "-1Gi").Obj(),
+			before: legacyNegativeWorkload.Clone().Obj(),
+			after:  legacyNegativeWorkload.Clone().Request(corev1.ResourceMemory, "-1Gi").Obj(),
 			wantErr: field.ErrorList{
 				field.Invalid(podSetsPath.Index(0).Child("template", "spec", "containers").Index(0).Child("resources", "requests").Key(string(corev1.ResourceMemory)), nil, ""),
 			}.ToAggregate(),
 		},
 		"reordering containers keeps a leftover negative request allowed": {
-			featureGates: map[featuregate.Feature]bool{features.WorkloadValidateResourcesAreNonNegative: true},
 			before: utiltestingapi.MakeWorkload(testWorkloadName, testWorkloadNamespace).
 				PodSets(*utiltestingapi.MakePodSet("a", 1).
 					Containers(
@@ -1840,7 +1968,6 @@ func TestValidateWorkloadUpdate(t *testing.T) {
 			wantErr: nil,
 		},
 		"a new container name at an old index does not inherit a leftover exemption": {
-			featureGates: map[featuregate.Feature]bool{features.WorkloadValidateResourcesAreNonNegative: true},
 			before: utiltestingapi.MakeWorkload(testWorkloadName, testWorkloadNamespace).
 				PodSets(*utiltestingapi.MakePodSet("a", 1).
 					Containers(
@@ -1862,7 +1989,6 @@ func TestValidateWorkloadUpdate(t *testing.T) {
 			}.ToAggregate(),
 		},
 		"reordering init containers keeps a leftover negative request allowed": {
-			featureGates: map[featuregate.Feature]bool{features.WorkloadValidateResourcesAreNonNegative: true},
 			before: utiltestingapi.MakeWorkload(testWorkloadName, testWorkloadNamespace).
 				PodSets(*utiltestingapi.MakePodSet("a", 1).
 					InitContainers(
@@ -1882,7 +2008,6 @@ func TestValidateWorkloadUpdate(t *testing.T) {
 			wantErr: nil,
 		},
 		"a new init-container name at an old index does not inherit a leftover exemption": {
-			featureGates: map[featuregate.Feature]bool{features.WorkloadValidateResourcesAreNonNegative: true},
 			before: utiltestingapi.MakeWorkload(testWorkloadName, testWorkloadNamespace).
 				PodSets(*utiltestingapi.MakePodSet("a", 1).
 					InitContainers(
@@ -2050,15 +2175,6 @@ func TestValidateWorkloadUpdate(t *testing.T) {
 			gotWarnings, gotErr := (&WorkloadWebhook{}).ValidateUpdate(t.Context(), tc.before, tc.after)
 			if diff := cmp.Diff(tc.wantErr, gotErr, cmpopts.IgnoreFields(field.Error{}, "Detail", "BadValue")); diff != "" {
 				t.Errorf("ValidateUpdate() error mismatch (-want +got):\n%s", diff)
-			}
-			if tc.wantDetail != "" {
-				gotErr := ValidateWorkloadUpdate(tc.after, tc.before)
-				if len(gotErr) == 0 {
-					t.Fatalf("expected an error but got none")
-				}
-				if gotErr[0].Detail != tc.wantDetail {
-					t.Errorf("unexpected error detail, want %q got %q", tc.wantDetail, gotErr[0].Detail)
-				}
 			}
 			if diff := cmp.Diff(tc.wantWarnings, gotWarnings); diff != "" {
 				t.Errorf("ValidateUpdate() warnings mismatch (-want +got):\n%s", diff)
@@ -2274,6 +2390,8 @@ func admittedWLMinCount(specCount, admittedCount, minCount, target int32, now ti
 }
 
 func TestValidateWorkloadUpdatePartialPreemptionRetainedCount(t *testing.T) {
+	admissionPath := field.NewPath("status", "admission")
+	partialPreemptionPath := admissionPath.Child("podSetAssignments").Index(0).Child("partialPreemption")
 	now := time.Now().Truncate(time.Second)
 	cases := map[string]struct {
 		gate       bool
@@ -2282,7 +2400,7 @@ func TestValidateWorkloadUpdatePartialPreemptionRetainedCount(t *testing.T) {
 		oldTarget  int32
 		newCount   int32
 		newTarget  int32
-		wantErr    bool
+		wantErr    field.ErrorList
 	}{
 		"setting target count": {
 			gate:      true,
@@ -2303,21 +2421,30 @@ func TestValidateWorkloadUpdatePartialPreemptionRetainedCount(t *testing.T) {
 			oldTarget: 3,
 			newCount:  5,
 			newTarget: 4,
-			wantErr:   true,
+			wantErr: field.ErrorList{
+				field.Invalid(partialPreemptionPath.Child("retainedCount"), nil, ""),
+				field.Invalid(admissionPath, nil, ""),
+			},
 		},
 		"target cannot be cleared": {
 			gate:      true,
 			oldCount:  5,
 			oldTarget: 3,
 			newCount:  5,
-			wantErr:   true,
+			wantErr: field.ErrorList{
+				field.Forbidden(partialPreemptionPath, ""),
+				field.Invalid(admissionPath, nil, ""),
+			},
 		},
 		"target above new count": {
 			gate:      true,
 			oldCount:  5,
 			newCount:  5,
 			newTarget: 6,
-			wantErr:   true,
+			wantErr: field.ErrorList{
+				field.Invalid(partialPreemptionPath.Child("retainedCount"), nil, ""),
+				field.Invalid(admissionPath, nil, ""),
+			},
 		},
 		"count decrease with pending old target": {
 			gate:      true,
@@ -2330,14 +2457,17 @@ func TestValidateWorkloadUpdatePartialPreemptionRetainedCount(t *testing.T) {
 			gate:     true,
 			oldCount: 5,
 			newCount: 3,
-			wantErr:  true,
+			wantErr:  field.ErrorList{field.Invalid(admissionPath, nil, "")},
 		},
 		"count decrease with old target equal to old count": {
 			gate:      true,
 			oldCount:  5,
 			oldTarget: 5,
 			newCount:  3,
-			wantErr:   true,
+			wantErr: field.ErrorList{
+				field.Forbidden(partialPreemptionPath, ""),
+				field.Invalid(admissionPath, nil, ""),
+			},
 		},
 		"count increase with pending old target": {
 			gate:      true,
@@ -2345,7 +2475,7 @@ func TestValidateWorkloadUpdatePartialPreemptionRetainedCount(t *testing.T) {
 			oldTarget: 3,
 			newCount:  6,
 			newTarget: 3,
-			wantErr:   true,
+			wantErr:   field.ErrorList{field.Invalid(admissionPath, nil, "")},
 		},
 		"non-opted-in workload cannot add a target": {
 			gate:       true,
@@ -2353,7 +2483,7 @@ func TestValidateWorkloadUpdatePartialPreemptionRetainedCount(t *testing.T) {
 			oldCount:   5,
 			newCount:   5,
 			newTarget:  3,
-			wantErr:    true,
+			wantErr:    field.ErrorList{field.Invalid(admissionPath, nil, "")},
 		},
 		"non-opted-in workload cannot use the release exception": {
 			gate:       true,
@@ -2362,7 +2492,7 @@ func TestValidateWorkloadUpdatePartialPreemptionRetainedCount(t *testing.T) {
 			oldTarget:  3,
 			newCount:   3,
 			newTarget:  3,
-			wantErr:    true,
+			wantErr:    field.ErrorList{field.Invalid(admissionPath, nil, "")},
 		},
 		"gate off ignores target update": {
 			gate:      false,
@@ -2380,7 +2510,7 @@ func TestValidateWorkloadUpdatePartialPreemptionRetainedCount(t *testing.T) {
 			gate:     false,
 			oldCount: 5,
 			newCount: 3,
-			wantErr:  true,
+			wantErr:  field.ErrorList{field.Invalid(admissionPath, nil, "")},
 		},
 		"gate off rejects count decrease with stale target": {
 			gate:      false,
@@ -2388,12 +2518,11 @@ func TestValidateWorkloadUpdatePartialPreemptionRetainedCount(t *testing.T) {
 			oldTarget: 3,
 			newCount:  3,
 			newTarget: 3,
-			wantErr:   true,
+			wantErr:   field.ErrorList{field.Invalid(admissionPath, nil, "")},
 		},
 	}
 	for name, tc := range cases {
 		t.Run(name, func(t *testing.T) {
-			features.SetFeatureGateDuringTest(t, features.ElasticJobsViaWorkloadSlices, true)
 			features.SetFeatureGateDuringTest(t, features.PartialPreemption, tc.gate)
 
 			before := admittedWLMinCount(10, tc.oldCount, 1, tc.oldTarget, now)
@@ -2408,14 +2537,15 @@ func TestValidateWorkloadUpdatePartialPreemptionRetainedCount(t *testing.T) {
 			}
 
 			errList := ValidateWorkloadUpdate(after, before)
-			if gotErr := len(errList) > 0; gotErr != tc.wantErr {
-				t.Errorf("ValidateWorkloadUpdate() error = %v (wantErr %v): %v", gotErr, tc.wantErr, errList)
+			if diff := cmp.Diff(tc.wantErr, errList, cmpopts.IgnoreFields(field.Error{}, "BadValue", "Detail")); diff != "" {
+				t.Errorf("unexpected validation errors (-want,+got):\n%s", diff)
 			}
 		})
 	}
 }
 
 func TestValidateWorkloadUpdatePartialPreemptionResourceUsage(t *testing.T) {
+	admissionPath := field.NewPath("status", "admission")
 	now := time.Now().Truncate(time.Second)
 	cases := map[string]struct {
 		oldCount  int32
@@ -2424,7 +2554,7 @@ func TestValidateWorkloadUpdatePartialPreemptionResourceUsage(t *testing.T) {
 		newCount  int32
 		newTarget int32
 		newMilli  int64
-		wantErr   bool
+		wantErr   field.ErrorList
 	}{
 		"proportional decrease to the target": {
 			oldCount:  5,
@@ -2441,7 +2571,7 @@ func TestValidateWorkloadUpdatePartialPreemptionResourceUsage(t *testing.T) {
 			newCount:  5,
 			newTarget: 3,
 			newMilli:  1200,
-			wantErr:   true,
+			wantErr:   field.ErrorList{field.Invalid(admissionPath, nil, "")},
 		},
 		"non-proportional decrease": {
 			oldCount:  5,
@@ -2450,7 +2580,7 @@ func TestValidateWorkloadUpdatePartialPreemptionResourceUsage(t *testing.T) {
 			newCount:  3,
 			newTarget: 3,
 			newMilli:  900,
-			wantErr:   true,
+			wantErr:   field.ErrorList{field.Invalid(admissionPath, nil, "")},
 		},
 		"usage cannot be cleared": {
 			oldCount:  5,
@@ -2459,7 +2589,7 @@ func TestValidateWorkloadUpdatePartialPreemptionResourceUsage(t *testing.T) {
 			newCount:  3,
 			newTarget: 3,
 			newMilli:  0,
-			wantErr:   true,
+			wantErr:   field.ErrorList{field.Invalid(admissionPath, nil, "")},
 		},
 		"count cannot fall below the old target": {
 			oldCount:  5,
@@ -2468,12 +2598,11 @@ func TestValidateWorkloadUpdatePartialPreemptionResourceUsage(t *testing.T) {
 			newCount:  2,
 			newTarget: 2,
 			newMilli:  400,
-			wantErr:   true,
+			wantErr:   field.ErrorList{field.Invalid(admissionPath, nil, "")},
 		},
 	}
 	for name, tc := range cases {
 		t.Run(name, func(t *testing.T) {
-			features.SetFeatureGateDuringTest(t, features.ElasticJobsViaWorkloadSlices, true)
 			features.SetFeatureGateDuringTest(t, features.PartialPreemption, true)
 
 			before := admittedWLMinCount(10, tc.oldCount, 1, tc.oldTarget, now)
@@ -2482,19 +2611,21 @@ func TestValidateWorkloadUpdatePartialPreemptionResourceUsage(t *testing.T) {
 			after.Status.Admission.PodSetAssignments[0].ResourceUsage[corev1.ResourceCPU] = *resource.NewMilliQuantity(tc.newMilli, resource.DecimalSI)
 
 			errList := ValidateWorkloadUpdate(after, before)
-			if gotErr := len(errList) > 0; gotErr != tc.wantErr {
-				t.Errorf("ValidateWorkloadUpdate() error = %v (wantErr %v): %v", gotErr, tc.wantErr, errList)
+			if diff := cmp.Diff(tc.wantErr, errList, cmpopts.IgnoreFields(field.Error{}, "BadValue", "Detail")); diff != "" {
+				t.Errorf("unexpected validation errors (-want,+got):\n%s", diff)
 			}
 		})
 	}
 }
 
 func TestValidateWorkloadUpdatePartialPreemptionFloor(t *testing.T) {
+	admissionPath := field.NewPath("status", "admission")
+	partialPreemptionPath := admissionPath.Child("podSetAssignments").Index(0).Child("partialPreemption")
 	now := time.Now().Truncate(time.Second)
 	cases := map[string]struct {
 		floor     int32
 		newTarget int32
-		wantErr   bool
+		wantErr   field.ErrorList
 	}{
 		"target at the floor": {
 			floor:     4,
@@ -2503,7 +2634,10 @@ func TestValidateWorkloadUpdatePartialPreemptionFloor(t *testing.T) {
 		"target below the floor": {
 			floor:     4,
 			newTarget: 2,
-			wantErr:   true,
+			wantErr: field.ErrorList{
+				field.Invalid(partialPreemptionPath.Child("retainedCount"), nil, ""),
+				field.Invalid(admissionPath, nil, ""),
+			},
 		},
 		"no floor configured": {
 			newTarget: 2,
@@ -2511,7 +2645,6 @@ func TestValidateWorkloadUpdatePartialPreemptionFloor(t *testing.T) {
 	}
 	for name, tc := range cases {
 		t.Run(name, func(t *testing.T) {
-			features.SetFeatureGateDuringTest(t, features.ElasticJobsViaWorkloadSlices, true)
 			features.SetFeatureGateDuringTest(t, features.PartialPreemption, true)
 
 			before := admittedWLMinCount(10, 5, 1, 0, now)
@@ -2523,8 +2656,8 @@ func TestValidateWorkloadUpdatePartialPreemptionFloor(t *testing.T) {
 			}
 
 			errList := ValidateWorkloadUpdate(after, before)
-			if gotErr := len(errList) > 0; gotErr != tc.wantErr {
-				t.Errorf("ValidateWorkloadUpdate() error = %v (wantErr %v): %v", gotErr, tc.wantErr, errList)
+			if diff := cmp.Diff(tc.wantErr, errList, cmpopts.IgnoreFields(field.Error{}, "BadValue", "Detail")); diff != "" {
+				t.Errorf("unexpected validation errors (-want,+got):\n%s", diff)
 			}
 		})
 	}

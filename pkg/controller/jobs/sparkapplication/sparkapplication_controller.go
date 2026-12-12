@@ -26,6 +26,7 @@ import (
 	sparkv1beta2 "github.com/kubeflow/spark-operator/v2/api/v1beta2"
 	sparkcommon "github.com/kubeflow/spark-operator/v2/pkg/common"
 	corev1 "k8s.io/api/core/v1"
+	apiequality "k8s.io/apimachinery/pkg/api/equality"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
@@ -45,6 +46,7 @@ import (
 	jobframeworktas "sigs.k8s.io/kueue/pkg/controller/jobframework/tas"
 	"sigs.k8s.io/kueue/pkg/features"
 	"sigs.k8s.io/kueue/pkg/podset"
+	"sigs.k8s.io/kueue/pkg/util/equality"
 	utilpod "sigs.k8s.io/kueue/pkg/util/pod"
 	"sigs.k8s.io/kueue/pkg/workload"
 )
@@ -57,6 +59,9 @@ const (
 	FrameworkName      = "sparkoperator.k8s.io/sparkapplication"
 	driverPodSetName   = "driver"
 	executorPodSetName = "executor"
+
+	// minSparkVersionForPodTemplates is the first Spark version supporting pod templates.
+	minSparkVersionForPodTemplates = "3.0.0"
 
 	// maxExecutorIDAnnotation records the highest executor ID of the current
 	// submission, which feeds the elastic workload-slice name.
@@ -86,10 +91,12 @@ func RegisterIntegration(m *jobframework.IntegrationManager) error {
 		JobType:               &sparkv1beta2.SparkApplication{},
 		AddToScheme:           sparkv1beta2.AddToScheme,
 		CanSupportIntegration: CanSupportIntegration,
+		MultiKueueAdapter:     &multiKueueAdapter{},
 	})
 }
 
 // +kubebuilder:rbac:groups=sparkoperator.k8s.io,resources=sparkapplications,verbs=get;list;watch;update;patch;delete
+// +kubebuilder:rbac:groups=sparkoperator.k8s.io,resources=sparkapplications/status,verbs=get;update
 // +kubebuilder:rbac:groups=sparkoperator.k8s.io,resources=sparkapplications/finalizers,verbs=get;update
 
 func NewJob() jobframework.GenericJob {
@@ -133,6 +140,36 @@ var _ jobframework.GenericJob = (*SparkApplication)(nil)
 var _ jobframework.ElasticWorkloadNameProvider = (*SparkApplication)(nil)
 var _ jobframework.JobWithCustomAnnotations = (*SparkApplication)(nil)
 var _ jobframework.JobWithPartialPreemption = (*SparkApplication)(nil)
+var _ jobframework.JobWithCustomEquivalenceOptions = (*SparkApplication)(nil)
+var _ jobframework.JobWithManagedBy = (*SparkApplication)(nil)
+
+// CustomEquivalenceOptions preserves compatible running reservations across the
+// change from role-only to template-aware init-container accounting.
+// TODO(https://github.com/kubernetes-sigs/kueue/issues/20014): Revisit compatibility
+// after two minor releases containing the fix, accounting for supported upgrade paths.
+func (j *SparkApplication) CustomEquivalenceOptions(_ context.Context, _ client.Client, wl *kueue.Workload) []equality.ComparePodSetsOption {
+	if !workload.HasQuotaReservation(wl) {
+		return nil
+	}
+	// Stopped applications no longer need their previous reservation preserved.
+	if j.IsSuspended() && !j.IsActive() {
+		return nil
+	}
+	// The compatibility path expects one driver and one executor PodSet.
+	if len(wl.Spec.PodSets) != podSetsCount {
+		return nil
+	}
+	// A Workload built before template init containers were counted stores only
+	// the role-level init containers for both driver and executor.
+	roles := [...]*sparkv1beta2.SparkPodSpec{&j.Spec.Driver.SparkPodSpec, &j.Spec.Executor.SparkPodSpec}
+	for i, role := range roles {
+		stored := wl.Spec.PodSets[i].Template.Spec.InitContainers
+		if !apiequality.Semantic.DeepEqual(stored, appendInitContainers(nil, role.InitContainers)) {
+			return nil
+		}
+	}
+	return []equality.ComparePodSetsOption{equality.WithIgnoreInitContainers()}
+}
 
 func (j *SparkApplication) Object() client.Object {
 	return (*sparkv1beta2.SparkApplication)(j)
@@ -152,6 +189,26 @@ func (j *SparkApplication) Suspend() {
 
 func (j *SparkApplication) GVK() schema.GroupVersionKind {
 	return gvk
+}
+
+func (j *SparkApplication) CanDefaultManagedBy() bool {
+	managedBy := j.Spec.ManagedBy
+	return features.Enabled(features.MultiKueue) &&
+		(managedBy == nil || *managedBy == sparkcommon.SparkOperatorManagerName)
+}
+
+func (j *SparkApplication) ManagedBy() *string {
+	return j.Spec.ManagedBy
+}
+
+func (j *SparkApplication) SetManagedBy(managedBy *string) {
+	j.Spec.ManagedBy = managedBy
+}
+
+// managedByMultiKueue reports whether MultiKueue runs the SparkApplication in a
+// worker cluster.
+func (j *SparkApplication) managedByMultiKueue() bool {
+	return ptr.Deref(j.Spec.ManagedBy, "") == kueue.MultiKueueControllerName
 }
 
 func (j *SparkApplication) PodLabelSelector() string {
@@ -342,7 +399,8 @@ func (j *SparkApplication) RestorePodSetsInfo(ctx context.Context, podSetsInfo [
 			sparkPodSpec.NodeSelector = maps.Clone(podSetInfo.NodeSelector)
 			changed = true
 		}
-		if !slices.Equal(sparkPodSpec.Tolerations, podSetInfo.Tolerations) {
+		// Toleration.TolerationSeconds is a pointer, so compare values, not addresses.
+		if !apiequality.Semantic.DeepEqual(sparkPodSpec.Tolerations, podSetInfo.Tolerations) {
 			sparkPodSpec.Tolerations = slices.Clone(podSetInfo.Tolerations)
 			changed = true
 		}
@@ -403,6 +461,12 @@ func (j *SparkApplication) PodsReady(ctx context.Context, c client.Client, optio
 	// Driver must be running.
 	if j.Status.AppState.State != sparkv1beta2.ApplicationStateRunning {
 		return false
+	}
+	// The executor pods of a SparkApplication managed by MultiKueue are in the
+	// worker cluster, where Kueue checks them. Here only the status copied from
+	// the worker cluster is available.
+	if j.managedByMultiKueue() {
+		return true
 	}
 	// And enough executors must be ready: running and ready, and not being deleted.
 	// AppState.State alone goes to Running as soon as the driver starts even if

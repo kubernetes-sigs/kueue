@@ -90,7 +90,9 @@ true and the job's namespace matches ManagedJobsNamespaceSelector.</p>
    <p>WaitForPodsReady is configuration to provide a time-based all-or-nothing
 scheduling semantics for Jobs, by ensuring all pods are ready (running
 and passing the readiness probe) within the specified time. If the timeout
-is exceeded, then the workload is evicted.</p>
+is exceeded, then the workload is evicted.
+Defaults to empty, which enables it with the defaults of each field.
+Enabling the DisableWaitForPodsReady feature gate disables it.</p>
 </td>
 </tr>
 <tr><td><code>clientConnection</code><br/>
@@ -1689,7 +1691,8 @@ which is used to ensure that all Pods are ready within the specified time.</p>
 <td>
    <p>Timeout defines the time for an admitted workload to reach the
 PodsReady=true condition. When the timeout is exceeded, the workload
-evicted and requeued in the same cluster queue.</p>
+is evicted and requeued in the same cluster queue.
+Defaults to 30 minutes.</p>
 </td>
 </tr>
 <tr><td><code>blockAdmission</code><br/>

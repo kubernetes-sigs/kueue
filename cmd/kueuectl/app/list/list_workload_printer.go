@@ -25,6 +25,7 @@ import (
 	apimeta "k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/util/duration"
 	"k8s.io/apimachinery/pkg/util/sets"
 	"k8s.io/cli-runtime/pkg/printers"
@@ -35,7 +36,7 @@ import (
 	"sigs.k8s.io/kueue/pkg/workload"
 )
 
-const crdTypeMaxLength = 20
+const crdTypeMaxLength = 40
 
 type listWorkloadResources struct {
 	localQueues               map[string]*kueue.LocalQueue
@@ -181,7 +182,9 @@ func (p *listWorkloadPrinter) crdTypes(wl *kueue.Workload) []string {
 		}
 
 		if apiResource != nil {
-			crdTypes.Insert(p.apiResourceType(apiResource))
+			// Discovery leaves APIResource.Group empty except for subresources,
+			// so take the group from the owner's apiVersion.
+			crdTypes.Insert(p.apiResourceType(apiResource, schema.FromAPIVersionAndKind(ref.APIVersion, ref.Kind).Group))
 		}
 	}
 
@@ -198,15 +201,15 @@ func (p *listWorkloadPrinter) crdNames(wl *kueue.Workload) []string {
 	return sets.List(crdNames)
 }
 
-func (p *listWorkloadPrinter) apiResourceType(resource *metav1.APIResource) string {
+func (p *listWorkloadPrinter) apiResourceType(resource *metav1.APIResource, resourceGroup string) string {
 	crdTypeParts := make([]string, 0, 2)
 
 	if len(resource.SingularName) > 0 {
 		crdTypeParts = append(crdTypeParts, resource.SingularName)
 	}
 
-	if len(resource.Group) > 0 {
-		crdTypeParts = append(crdTypeParts, resource.Group)
+	if len(resourceGroup) > 0 {
+		crdTypeParts = append(crdTypeParts, resourceGroup)
 	}
 
 	crdType := strings.Join(crdTypeParts, ".")

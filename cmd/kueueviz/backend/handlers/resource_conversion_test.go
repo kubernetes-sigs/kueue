@@ -23,7 +23,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
 
-	kueueapi "sigs.k8s.io/kueue/apis/kueue/v1beta2"
+	kueue "sigs.k8s.io/kueue/apis/kueue/v1beta2"
 )
 
 func TestQuantityToFloat64(t *testing.T) {
@@ -106,13 +106,13 @@ func TestQuantityToFloat64(t *testing.T) {
 func TestConvertResourceGroups(t *testing.T) {
 	nominalQuota := resource.MustParse("4")
 
-	rgs := []kueueapi.ResourceGroup{
+	rgs := []kueue.ResourceGroup{
 		{
 			CoveredResources: []corev1.ResourceName{"cpu", "memory"},
-			Flavors: []kueueapi.FlavorQuotas{
+			Flavors: []kueue.FlavorQuotas{
 				{
 					Name: "default-flavor",
-					Resources: []kueueapi.ResourceQuota{
+					Resources: []kueue.ResourceQuota{
 						{
 							Name:           "cpu",
 							NominalQuota:   nominalQuota,
@@ -169,13 +169,13 @@ func TestConvertResourceGroups(t *testing.T) {
 func TestConvertResourceGroups_NilBorrowingLimit(t *testing.T) {
 	nominalQuota := resource.MustParse("4")
 
-	rgs := []kueueapi.ResourceGroup{
+	rgs := []kueue.ResourceGroup{
 		{
 			CoveredResources: []corev1.ResourceName{"cpu"},
-			Flavors: []kueueapi.FlavorQuotas{
+			Flavors: []kueue.FlavorQuotas{
 				{
 					Name: "default-flavor",
-					Resources: []kueueapi.ResourceQuota{
+					Resources: []kueue.ResourceQuota{
 						{
 							Name:         "cpu",
 							NominalQuota: nominalQuota,
@@ -200,10 +200,10 @@ func TestConvertResourceGroups_NilBorrowingLimit(t *testing.T) {
 }
 
 func TestConvertFlavorsUsage(t *testing.T) {
-	fus := []kueueapi.FlavorUsage{
+	fus := []kueue.FlavorUsage{
 		{
 			Name: "default-flavor",
-			Resources: []kueueapi.ResourceUsage{
+			Resources: []kueue.ResourceUsage{
 				{
 					Name:     "cpu",
 					Total:    resource.MustParse("2500m"),
@@ -260,10 +260,10 @@ func TestConvertFlavorsUsage(t *testing.T) {
 }
 
 func TestConvertLocalQueueFlavorsUsage(t *testing.T) {
-	fus := []kueueapi.LocalQueueFlavorUsage{
+	fus := []kueue.LocalQueueFlavorUsage{
 		{
 			Name: "gpu-flavor",
-			Resources: []kueueapi.LocalQueueResourceUsage{
+			Resources: []kueue.LocalQueueResourceUsage{
 				{
 					Name:  "nvidia.com/gpu",
 					Total: resource.MustParse("3"),
@@ -303,7 +303,7 @@ func TestConvertResourceGroups_Empty(t *testing.T) {
 		t.Errorf("expected empty result for nil input, got %d items", len(result))
 	}
 
-	result = convertResourceGroups([]kueueapi.ResourceGroup{})
+	result = convertResourceGroups([]kueue.ResourceGroup{})
 	if len(result) != 0 {
 		t.Errorf("expected empty result for empty input, got %d items", len(result))
 	}

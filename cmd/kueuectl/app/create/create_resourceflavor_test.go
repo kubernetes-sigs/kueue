@@ -127,6 +127,18 @@ func TestResourceFlavorOptions_parseTolerations(t *testing.T) {
 			spec:    []string{"=value:NoSchedule"},
 			wantErr: "invalid toleration spec: =value:NoSchedule",
 		},
+		"empty key with equals": {
+			spec:    []string{"="},
+			wantErr: "invalid toleration spec: =",
+		},
+		"empty key with equals and effect": {
+			spec:    []string{"=:NoSchedule"},
+			wantErr: "invalid toleration spec: =:NoSchedule",
+		},
+		"empty key and empty effect": {
+			spec:    []string{":"},
+			wantErr: "invalid toleration spec: :",
+		},
 		"invalid key": {
 			spec:    []string{"@=value:NoSchedule"},
 			wantErr: "invalid toleration spec: @=value:NoSchedule, name part must consist of alphanumeric characters, '-', '_' or '.', and must start and end with an alphanumeric character (e.g. 'MyName',  or 'my.name',  or '123-abc', regex used for validation is '([A-Za-z0-9][-A-Za-z0-9_.]*)?[A-Za-z0-9]')",
@@ -245,7 +257,7 @@ func TestResourceFlavorCmd(t *testing.T) {
 		"shouldn't create resource flavor with invalid dry-run client": {
 			rfName:  "rf",
 			args:    []string{"--dry-run", "invalid"},
-			wantErr: "invalid dry-run value (invalid). Must be \"none\", \"server\", or \"client\"",
+			wantErr: `invalid dry-run value (invalid). Must be "none", "server", or "client"`,
 		},
 		"shouldn't create resource flavor with dry-run client": {
 			rfName:  "rf",

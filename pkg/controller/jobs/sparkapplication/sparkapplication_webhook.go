@@ -142,6 +142,13 @@ func (w *SparkApplicationWebhook) ValidateCreate(ctx context.Context, obj *spark
 		validationErrs = append(validationErrs, field.Forbidden(elasticJobAnnotationPath,
 			"an elastic SparkApplication requires the ElasticJobsViaWorkloadSlicesForSparkApplication feature gate"))
 	}
+	// MultiKueue does not sync the executor count of an elastic SparkApplication
+	// between the manager and the worker cluster. This is checked on create only,
+	// as spec.managedBy and the elastic annotation are immutable.
+	if isAnElasticJob(obj) && fromObject(obj).managedByMultiKueue() {
+		validationErrs = append(validationErrs, field.Forbidden(elasticJobAnnotationPath,
+			"an elastic SparkApplication is not supported with MultiKueue"))
+	}
 	// Validated only on create so that existing elastic SparkApplications with
 	// required or preferred topology remain updatable (e.g. by Kueue) after an
 	// upgrade or after enabling ElasticJobsViaWorkloadSlicesWithTAS.

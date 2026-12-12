@@ -26,7 +26,9 @@ import (
 
 	"github.com/google/go-cmp/cmp"
 	"github.com/google/go-cmp/cmp/cmpopts"
+	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/testutil"
+	dto "github.com/prometheus/client_model/go"
 	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -1662,9 +1664,8 @@ func TestWlReconcile(t *testing.T) {
 		},
 		"elastic scale-down updates remote workload in place and preserves worker preemption gates": {
 			featureGates: map[featuregate.Feature]bool{
-				features.ElasticJobsViaWorkloadSlices:     true,
-				features.MultiKueueOrchestratedPreemption: true,
-				features.WorkloadIdentifierAnnotations:    false,
+				features.ElasticJobsViaWorkloadSlices:  true,
+				features.WorkloadIdentifierAnnotations: false,
 			},
 			reconcileFor: "wl1",
 			managersWorkloads: []kueue.Workload{
@@ -1896,10 +1897,7 @@ func TestWlReconcile(t *testing.T) {
 			wantManagersJobs: []batchv1.Job{*baseJobManagedByKueueBuilder.DeepCopy()},
 		},
 		"priority change updates remote workload and preserves worker preemption gates": {
-			featureGates: map[featuregate.Feature]bool{
-				features.MultiKueueOrchestratedPreemption: true,
-				features.WorkloadIdentifierAnnotations:    false,
-			},
+			featureGates: map[featuregate.Feature]bool{features.WorkloadIdentifierAnnotations: false},
 			reconcileFor: "wl1",
 			managersWorkloads: []kueue.Workload{
 				*baseWorkloadBuilder.Clone().
@@ -3917,9 +3915,6 @@ func TestWlReconcile(t *testing.T) {
 			},
 		},
 		"creating remote workloads with preemption gates": {
-			featureGates: map[featuregate.Feature]bool{
-				features.MultiKueueOrchestratedPreemption: true,
-			},
 			reconcileFor: "wl1",
 
 			managersWorkloads: []kueue.Workload{
@@ -3960,9 +3955,6 @@ func TestWlReconcile(t *testing.T) {
 			},
 		},
 		"opening preemption gate for first workload requiring preemption": {
-			featureGates: map[featuregate.Feature]bool{
-				features.MultiKueueOrchestratedPreemption: true,
-			},
 			reconcileFor: "wl1",
 
 			managersWorkloads: []kueue.Workload{
@@ -4065,9 +4057,6 @@ func TestWlReconcile(t *testing.T) {
 			},
 		},
 		"opening preemption gate for the second workload requiring preemption if timeout elapsed": {
-			featureGates: map[featuregate.Feature]bool{
-				features.MultiKueueOrchestratedPreemption: true,
-			},
 			reconcileFor: "wl1",
 
 			managersWorkloads: []kueue.Workload{
@@ -4154,9 +4143,6 @@ func TestWlReconcile(t *testing.T) {
 			},
 		},
 		"not opening preemption gate for the second workload if timeout did not elapse": {
-			featureGates: map[featuregate.Feature]bool{
-				features.MultiKueueOrchestratedPreemption: true,
-			},
 			reconcileFor: "wl1",
 
 			managersWorkloads: []kueue.Workload{
@@ -4243,9 +4229,6 @@ func TestWlReconcile(t *testing.T) {
 			},
 		},
 		"not opening preemption gate for the second workload if timeout elapsed but it does not require preemption": {
-			featureGates: map[featuregate.Feature]bool{
-				features.MultiKueueOrchestratedPreemption: true,
-			},
 			reconcileFor: "wl1",
 
 			managersWorkloads: []kueue.Workload{
@@ -4682,9 +4665,11 @@ func TestWlReconcileResetsLocalStatus(t *testing.T) {
 		resetErr         error
 		// worker1OnStatusUpdateError fails the status updates on worker1.
 		worker1OnStatusUpdateError error
+		worker1Disconnected        bool
 
-		wantResetKeys []types.NamespacedName
-		wantError     error
+		wantResetKeys    []types.NamespacedName
+		wantRequeueAfter time.Duration
+		wantError        error
 		// wantErrors lists errors that the returned error must all match.
 		wantErrors          []error
 		wantWorker1Workload bool
@@ -4721,6 +4706,7 @@ func TestWlReconcileResetsLocalStatus(t *testing.T) {
 		"wl with reservation admitted by a remote does not reset the local status": {
 			managersWorkload:    *baseWorkloadBuilder.Clone().ReserveQuotaAt(admission, now).Obj(),
 			worker1Workloads:    []kueue.Workload{*admittedRemoteWorkload.DeepCopy()},
+			wantRequeueAfter:    defaultWorkerLostTimeout,
 			wantWorker1Workload: true,
 		},
 		"wl with a Ready admission check and no visible admitted remote does not reset the local status": {
@@ -4729,6 +4715,61 @@ func TestWlReconcileResetsLocalStatus(t *testing.T) {
 				ControllerReference(batchv1.SchemeGroupVersion.WithKind("Job"), "job1", "uid1").
 				ReserveQuotaAt(admission, now).
 				ClusterName("worker1").
+				Obj(),
+		},
+		"evicted wl with reservation resets the local status when every worker is available": {
+			managersWorkload: *baseWorkloadBuilder.Clone().ReserveQuotaAt(admission, now).
+				Condition(metav1.Condition{Type: kueue.WorkloadEvicted, Status: metav1.ConditionTrue, Reason: kueue.WorkloadEvictedByPreemption}).
+				Obj(),
+			wantResetKeys: []types.NamespacedName{{Name: "job1", Namespace: TestNamespace}},
+		},
+		"evicted wl with reservation does not reset the local status while a worker is unavailable": {
+			managersWorkload: *baseWorkloadBuilder.Clone().ReserveQuotaAt(admission, now).
+				Condition(metav1.Condition{Type: kueue.WorkloadEvicted, Status: metav1.ConditionTrue, Reason: kueue.WorkloadEvictedByPreemption}).
+				Obj(),
+			worker1Disconnected: true,
+			wantRequeueAfter:    defaultWorkerLostTimeout,
+		},
+		"wl with reservation that is not evicted yet does not reset the local status while a worker is unavailable": {
+			managersWorkload:    *baseWorkloadBuilder.Clone().ReserveQuotaAt(admission, now).ClusterName("worker1").Obj(),
+			worker1Disconnected: true,
+		},
+		"wl without reservation resets the local status while a worker is unavailable": {
+			managersWorkload:    *baseWorkloadBuilder.Clone().Obj(),
+			worker1Disconnected: true,
+			wantResetKeys:       []types.NamespacedName{{Name: "job1", Namespace: TestNamespace}},
+			wantRequeueAfter:    defaultWorkerLostTimeout,
+		},
+		"elastic wl with reservation on the cluster of the slice it replaces does not reset the local status": {
+			featureGates: map[featuregate.Feature]bool{features.ElasticJobsViaWorkloadSlices: true},
+			managersWorkload: *baseWorkloadBuilder.Clone().
+				Annotation(workloadslicing.EnabledAnnotationKey, workloadslicing.EnabledAnnotationValue).
+				ReserveQuotaAt(admission, now).
+				ClusterName("worker1").
+				Obj(),
+			wantWorker1Workload: true,
+		},
+		"evicted elastic wl with reservation does not reset the local status": {
+			featureGates: map[featuregate.Feature]bool{features.ElasticJobsViaWorkloadSlices: true},
+			managersWorkload: *baseWorkloadBuilder.Clone().
+				Annotation(workloadslicing.EnabledAnnotationKey, workloadslicing.EnabledAnnotationValue).
+				ReserveQuotaAt(admission, now).
+				Condition(metav1.Condition{Type: kueue.WorkloadEvicted, Status: metav1.ConditionTrue, Reason: kueue.WorkloadDeactivated}).
+				Obj(),
+		},
+		"evicted elastic wl with reservation is not deferred while a worker is unavailable": {
+			featureGates: map[featuregate.Feature]bool{features.ElasticJobsViaWorkloadSlices: true},
+			managersWorkload: *baseWorkloadBuilder.Clone().
+				Annotation(workloadslicing.EnabledAnnotationKey, workloadslicing.EnabledAnnotationValue).
+				ReserveQuotaAt(admission, now).
+				Condition(metav1.Condition{Type: kueue.WorkloadEvicted, Status: metav1.ConditionTrue, Reason: kueue.WorkloadDeactivated}).
+				Obj(),
+			worker1Disconnected: true,
+		},
+		"elastic wl without reservation does not reset the local status": {
+			featureGates: map[featuregate.Feature]bool{features.ElasticJobsViaWorkloadSlices: true},
+			managersWorkload: *baseWorkloadBuilder.Clone().
+				Annotation(workloadslicing.EnabledAnnotationKey, workloadslicing.EnabledAnnotationValue).
 				Obj(),
 		},
 		"reset error for wl with reservation does not block the nomination and is returned": {
@@ -4745,7 +4786,6 @@ func TestWlReconcileResetsLocalStatus(t *testing.T) {
 			wantError:        resetErr,
 		},
 		"reset error for wl with reservation is returned with the error of opening the preemption gate of a remote": {
-			featureGates:               map[featuregate.Feature]bool{features.MultiKueueOrchestratedPreemption: true},
 			managersWorkload:           *baseWorkloadBuilder.Clone().ReserveQuotaAt(admission, now).Obj(),
 			worker1Workloads:           []kueue.Workload{*preemptionGatedRemoteWorkload.DeepCopy()},
 			worker1OnStatusUpdateError: errFake,
@@ -4799,7 +4839,9 @@ func TestWlReconcileResetsLocalStatus(t *testing.T) {
 					SubResourceApply: utiltesting.TreatSSAAsStrategicMergeForApplyConfiguration,
 				}).
 				Build())
-			w1remoteClient.connState.markConnected()
+			if !tc.worker1Disconnected {
+				w1remoteClient.connState.markConnected()
+			}
 			cRec.remoteClients["worker1"] = w1remoteClient
 
 			helper, _ := admissioncheck.NewMultiKueueStoreHelper(managerClient)
@@ -4817,7 +4859,10 @@ func TestWlReconcileResetsLocalStatus(t *testing.T) {
 				WithClock(t, fakeClock),
 			)
 
-			_, gotErr := reconciler.Reconcile(ctx, reconcile.Request{Name: "wl1", Namespace: TestNamespace})
+			gotResult, gotErr := reconciler.Reconcile(ctx, reconcile.Request{Name: "wl1", Namespace: TestNamespace})
+			if gotResult.RequeueAfter != tc.wantRequeueAfter {
+				t.Errorf("unexpected RequeueAfter, want %v, got %v", tc.wantRequeueAfter, gotResult.RequeueAfter)
+			}
 			if len(tc.wantErrors) > 0 {
 				for _, want := range tc.wantErrors {
 					if !errors.Is(gotErr, want) {
@@ -4850,6 +4895,10 @@ func TestRemoveObjectsOnPreviousClusters(t *testing.T) {
 		worker1Disconnected bool
 		// sameWorkerCluster makes worker1 and worker2 two MultiKueueClusters of one worker cluster.
 		sameWorkerCluster bool
+		// worker2Disconnected leaves worker2 disconnected.
+		worker2Disconnected bool
+		// finished marks the manager's workload as finished.
+		finished bool
 		// missing leaves the manager's workload out of the manager cluster.
 		missing bool
 		// deleted delivers the delete event of the manager's workload after the reconciles.
@@ -4923,12 +4972,34 @@ func TestRemoveObjectsOnPreviousClusters(t *testing.T) {
 			clusterName:        "worker2",
 			wantWorker1Objects: true,
 		},
+		"remote objects found by the garbage collector through another MultiKueueCluster are kept for a later retry while the cluster in use is disconnected": {
+			configClusters:           []string{"worker2"},
+			foundByGC:                []string{"worker1"},
+			sameWorkerCluster:        true,
+			worker2Disconnected:      true,
+			clusterName:              "worker2",
+			wantWorker1Objects:       true,
+			wantPreviousClusterNames: sets.New("worker1"),
+			wantRequeueAfter:         defaultWorkerLostTimeout,
+		},
+		"remote objects found by the garbage collector through another MultiKueueCluster are deleted for a finished workload while the cluster it ran on is disconnected": {
+			configClusters:      []string{"worker2"},
+			foundByGC:           []string{"worker1"},
+			sameWorkerCluster:   true,
+			worker2Disconnected: true,
+			clusterName:         "worker2",
+			finished:            true,
+			// The reconcile still waits for the disconnected worker2.
+			wantRequeueAfter: defaultWorkerLostTimeout,
+		},
 	}
 
 	for name, tc := range cases {
 		t.Run(name, func(t *testing.T) {
 			features.SetFeatureGateDuringTest(t, features.WorkloadIdentifierAnnotations, false)
 			ctx, _ := utiltesting.ContextWithLog(t)
+			now := time.Now().Truncate(time.Second)
+			fakeClock := testingclock.NewFakeClock(now)
 
 			baseWorkloadBuilder := utiltestingapi.MakeWorkload("wl1", TestNamespace)
 			managerWlBuilder := baseWorkloadBuilder.Clone().
@@ -4936,8 +5007,11 @@ func TestRemoveObjectsOnPreviousClusters(t *testing.T) {
 			if tc.clusterName != "" {
 				managerWlBuilder.
 					AdmissionCheck(kueue.AdmissionCheckState{Name: "ac1", State: kueue.CheckStateReady}).
-					ReserveQuotaAt(utiltestingapi.MakeAdmission("q1").Obj(), time.Now()).
+					ReserveQuotaAt(utiltestingapi.MakeAdmission("q1").Obj(), now).
 					ClusterName(tc.clusterName)
+				if tc.finished {
+					managerWlBuilder.FinishedAt(now)
+				}
 			} else {
 				managerWlBuilder.AdmissionCheck(kueue.AdmissionCheckState{Name: "ac1", State: kueue.CheckStatePending})
 			}
@@ -4945,7 +5019,7 @@ func TestRemoveObjectsOnPreviousClusters(t *testing.T) {
 			remoteWl := baseWorkloadBuilder.Clone().
 				UID("remote-wl1").
 				Label(kueue.MultiKueueOriginLabel, defaultOrigin).
-				ReserveQuotaAt(utiltestingapi.MakeAdmission("q1").Obj(), time.Now()).
+				ReserveQuotaAt(utiltestingapi.MakeAdmission("q1").Obj(), now).
 				Obj()
 			remoteJob := testingjob.MakeJob("job1", TestNamespace).
 				PrebuiltWorkloadLabel("wl1").
@@ -4989,7 +5063,9 @@ func TestRemoveObjectsOnPreviousClusters(t *testing.T) {
 			if tc.sameWorkerCluster {
 				w2remoteClient.client = worker1Client
 			}
-			w2remoteClient.connState.markConnected()
+			if !tc.worker2Disconnected {
+				w2remoteClient.connState.markConnected()
+			}
 			cRec.remoteClients["worker2"] = w2remoteClient
 
 			helper, _ := admissioncheck.NewMultiKueueStoreHelper(managerClient)
@@ -5004,6 +5080,7 @@ func TestRemoveObjectsOnPreviousClusters(t *testing.T) {
 				adapters,
 				config.MultiKueueDispatcherModeAllAtOnce,
 				nil,
+				WithClock(t, fakeClock),
 			)
 
 			req := reconcile.Request{Name: "wl1", Namespace: TestNamespace}
@@ -5618,6 +5695,158 @@ func TestMultiKueueWorkloadAdmittedMetricNotIncrementedOnRetryOrRejected(t *test
 				}
 			}
 		})
+	}
+}
+
+// nominationRoundsObservations returns the number of observations and their sum
+// for the workload of setupAdmittedMetricTest.
+func nominationRoundsObservations(t *testing.T) (uint64, float64) {
+	t.Helper()
+	observer, err := metrics.MultiKueueWorkloadNominationRounds.GetMetricWithLabelValues("q1", config.MultiKueueDispatcherModeAllAtOnce, roletracker.RoleStandalone)
+	if err != nil {
+		t.Fatalf("getting the nomination rounds histogram: %v", err)
+	}
+	var m dto.Metric
+	if err := observer.(prometheus.Metric).Write(&m); err != nil {
+		t.Fatalf("writing the nomination rounds histogram: %v", err)
+	}
+	return m.GetHistogram().GetSampleCount(), m.GetHistogram().GetSampleSum()
+}
+
+func TestMultiKueueWorkloadNominationRoundsMetric(t *testing.T) {
+	features.SetFeatureGateDuringTest(t, features.WorkloadIdentifierAnnotations, false)
+
+	cases := map[string]struct {
+		// nominations are the successive values of status.nominatedClusterNames
+		// seen by update events before the workload is admitted.
+		nominations [][]string
+		// recreatedAt is the index in nominations from which the workload has a new
+		// UID, as when it is deleted and created again under the same name and the
+		// informer reports that as one update.
+		recreatedAt int
+		deleted     bool
+		wantCount   uint64
+		wantSum     float64
+	}{
+		"single round": {
+			nominations: [][]string{nil, {"worker1"}},
+			wantCount:   1,
+			wantSum:     1,
+		},
+		"each change of the nominated clusters opens a round": {
+			nominations: [][]string{nil, {"worker1"}, {"worker1", "worker2"}, {"worker1", "worker2", "worker3"}},
+			wantCount:   1,
+			wantSum:     3,
+		},
+		"reordering the same clusters does not open a round": {
+			nominations: [][]string{nil, {"worker1", "worker2"}, {"worker2", "worker1"}},
+			wantCount:   1,
+			wantSum:     1,
+		},
+		"clearing the nominations does not open a round": {
+			nominations: [][]string{nil, {"worker1"}, nil},
+			wantCount:   1,
+			wantSum:     1,
+		},
+		"no rounds are known, as after a manager restart": {
+			wantCount: 0,
+		},
+		"rounds of a workload created again under the same name are dropped": {
+			nominations: [][]string{nil, {"worker1"}, {"worker1", "worker2"}, {"worker1"}},
+			recreatedAt: 3,
+			wantCount:   1,
+			wantSum:     1,
+		},
+		"rounds of a deleted workload are dropped": {
+			nominations: [][]string{nil, {"worker1"}},
+			deleted:     true,
+			wantCount:   0,
+		},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			metrics.MultiKueueWorkloadNominationRounds.Reset()
+			t.Cleanup(metrics.MultiKueueWorkloadNominationRounds.Reset)
+
+			ctx, _ := utiltesting.ContextWithLog(t)
+			reconciler := setupAdmittedMetricTest(ctx, t, kueue.CheckStatePending)
+			wlBuilder := utiltestingapi.MakeWorkload("wl1", TestNamespace)
+			uidAt := func(i int) types.UID {
+				if tc.recreatedAt > 0 && i >= tc.recreatedAt {
+					return "recreated"
+				}
+				return "original"
+			}
+			for i := 1; i < len(tc.nominations); i++ {
+				reconciler.Update(event.UpdateEvent{
+					ObjectOld: wlBuilder.Clone().UID(uidAt(i - 1)).NominatedClusterNames(tc.nominations[i-1]...).Obj(),
+					ObjectNew: wlBuilder.Clone().UID(uidAt(i)).NominatedClusterNames(tc.nominations[i]...).Obj(),
+				})
+			}
+			if tc.deleted {
+				reconciler.Delete(event.DeleteEvent{Object: wlBuilder.Clone().Obj(), DeleteStateUnknown: true})
+			}
+
+			// The first reconcile admits the workload; the second one must not observe it again.
+			req := reconcile.Request{Name: "wl1", Namespace: TestNamespace}
+			for i := range 2 {
+				if _, err := reconciler.Reconcile(ctx, req); err != nil {
+					t.Fatalf("unexpected error on reconcile %d: %v", i+1, err)
+				}
+				gotCount, gotSum := nominationRoundsObservations(t)
+				if gotCount != tc.wantCount || gotSum != tc.wantSum {
+					t.Errorf("after reconcile %d: want %d observations with sum %v, got %d with sum %v", i+1, tc.wantCount, tc.wantSum, gotCount, gotSum)
+				}
+			}
+			// The admission or the delete event drops the in-memory count, so nothing is left behind.
+			if n := reconciler.nominationRounds.Len(); n != 0 {
+				t.Errorf("want no tracked nomination rounds after the workload is admitted or deleted, got %d", n)
+			}
+		})
+	}
+}
+
+func TestMultiKueueWorkloadNominationRoundsReadmission(t *testing.T) {
+	features.SetFeatureGateDuringTest(t, features.WorkloadIdentifierAnnotations, false)
+	metrics.MultiKueueWorkloadNominationRounds.Reset()
+	t.Cleanup(metrics.MultiKueueWorkloadNominationRounds.Reset)
+
+	ctx, _ := utiltesting.ContextWithLog(t)
+	reconciler := setupAdmittedMetricTest(ctx, t, kueue.CheckStatePending)
+	wlBuilder := utiltestingapi.MakeWorkload("wl1", TestNamespace)
+	req := reconcile.Request{Name: "wl1", Namespace: TestNamespace}
+
+	// Each admission follows one nomination round, so the second admission must
+	// not report the round of the first one.
+	for admission := uint64(1); admission <= 2; admission++ {
+		if admission > 1 {
+			wl := &kueue.Workload{}
+			if err := reconciler.client.Get(ctx, client.ObjectKey{Name: "wl1", Namespace: TestNamespace}, wl); err != nil {
+				t.Fatalf("getting the workload: %v", err)
+			}
+			wl.Status.AdmissionChecks[0].State = kueue.CheckStatePending
+			if err := reconciler.client.Status().Update(ctx, wl); err != nil {
+				t.Fatalf("resetting the admission check: %v", err)
+			}
+		}
+		reconciler.Update(event.UpdateEvent{
+			ObjectOld: wlBuilder.Clone().Obj(),
+			ObjectNew: wlBuilder.Clone().NominatedClusterNames("worker1").Obj(),
+		})
+
+		// The first reconcile admits the workload; the second one must not observe it again.
+		for i := range 2 {
+			if _, err := reconciler.Reconcile(ctx, req); err != nil {
+				t.Fatalf("admission %d: unexpected error on reconcile %d: %v", admission, i+1, err)
+			}
+			gotCount, gotSum := nominationRoundsObservations(t)
+			if gotCount != admission || gotSum != float64(admission) {
+				t.Errorf("admission %d, after reconcile %d: want %d observations with sum %d, got %d with sum %v", admission, i+1, admission, admission, gotCount, gotSum)
+			}
+		}
+		if n := reconciler.nominationRounds.Len(); n != 0 {
+			t.Errorf("admission %d: want no tracked nomination rounds after the admission, got %d", admission, n)
+		}
 	}
 }
 

@@ -59,13 +59,24 @@ type Snapshot struct {
 	hierarchy.Manager[*ClusterQueueSnapshot, *CohortSnapshot]
 	ResourceFlavors          map[kueue.ResourceFlavorReference]*kueue.ResourceFlavor
 	InactiveClusterQueueSets sets.Set[kueue.ClusterQueueReference]
-	SchedulerSimulator       simulator.SchedulerSimulator
-	NativeNodeEvaluator      simulator.NodeFeasibilityEvaluator
-	DRAChecker               *schddra.Checker
+	// ShallowSimulator serves KubeSchedulerShallowIntegration.
+	// It is set only if there is a ClusterQueue using it.
+	ShallowSimulator simulator.SchedulerSimulator
+	// DeepSimulator serves the WAS planner, with KubeSchedulerDeepIntegration.
+	// It is set only if there is a ClusterQueue using it.
+	DeepSimulator       simulator.SchedulerSimulator
+	NativeNodeEvaluator simulator.NodeFeasibilityEvaluator
+	DRAChecker          *schddra.Checker
 
 	// hostnameLeafTASFlavors holds the flavor snapshots sharing topology
 	// capacity, fixed once the snapshot is built.
 	hostnameLeafTASFlavors map[kueue.ResourceFlavorReference]*TASFlavorSnapshot
+
+	// nodesSnapshot is the snapshot of the node cache taken when this Snapshot
+	// was built. The native node evaluator, the scheduler simulator, the DRA
+	// checker and the TAS flavor snapshots all read nodes from it, so that they
+	// see the same set of nodes. It is nil when TAS is disabled.
+	nodesSnapshot *nodesSnapshot
 
 	// candidateOrderCache memoizes per-CQ preemption candidate ordering per snapshot.
 	candidateOrderCache *CandidateOrderCache
@@ -322,12 +333,39 @@ func (c *Cache) Snapshot(ctx context.Context, options ...SnapshotOption) (*Snaps
 		InactiveClusterQueueSets: sets.New[kueue.ClusterQueueReference](),
 	}
 
-	if features.Enabled(features.TopologyAwareScheduling) {
+	tasEnabled := features.Enabled(features.TopologyAwareScheduling)
+	if tasEnabled {
+		snap.nodesSnapshot = c.tasCache.nodesCache.snapshot()
 		if err := c.setupTAS(ctx, &snap); err != nil {
 			return nil, err
 		}
 	}
 
+	c.snapshotCohorts(&snap)
+
+	log := ctrl.LoggerFrom(ctx)
+	clusterQueues := c.hm.ClusterQueues()
+	keepInTree := recordInactiveClusterQueues(log, &snap, clusterQueues)
+
+	var tasSnapshots map[kueue.ResourceFlavorReference]*TASFlavorSnapshot
+	if tasEnabled {
+		var err error
+		tasSnapshots, err = c.snapshotTASFlavors(ctx, log, &snap)
+		if err != nil {
+			return nil, err
+		}
+	}
+
+	if err := c.snapshotActiveClusterQueues(ctx, &snap, clusterQueues, keepInTree, opts.afsUsageLedger, tasSnapshots); err != nil {
+		return nil, err
+	}
+
+	// Shallow copy is enough
+	maps.Copy(snap.ResourceFlavors, c.resourceFlavors)
+	return &snap, nil
+}
+
+func (c *Cache) snapshotCohorts(snap *Snapshot) {
 	for _, cohort := range c.hm.Cohorts() {
 		if hierarchy.HasCycle(cohort) {
 			continue
@@ -339,122 +377,141 @@ func (c *Cache) Snapshot(ctx context.Context, options ...SnapshotOption) (*Snaps
 			snap.UpdateCohortEdge(cohort.Name, cohort.Parent().Name)
 		}
 	}
-	log := ctrl.LoggerFrom(ctx)
-	cqNames := c.hm.ClusterQueues()
-	for _, cq := range cqNames {
+}
+
+// recordInactiveClusterQueues returns the inactive ClusterQueues that stay in the snapshot tree.
+// An inactive ClusterQueue cannot admit, but its admitted Workloads still count in the Cohort's usage.
+// It stays in the tree, so that the quota it borrows can be reclaimed by preempting them.
+func recordInactiveClusterQueues(log logr.Logger, snap *Snapshot, clusterQueues map[kueue.ClusterQueueReference]*clusterQueue) sets.Set[kueue.ClusterQueueReference] {
+	keepInTree := sets.New[kueue.ClusterQueueReference]()
+	for _, cq := range clusterQueues {
 		if reason := skipInactiveCQReason(cq); reason != "" {
 			log.V(3).Info("Skipping ClusterQueue", "clusterQueue", klog.KRef("", string(cq.Name)), "reason", reason)
 			snap.InactiveClusterQueueSets.Insert(cq.Name)
-			continue
-		}
-	}
-	tasSnapshots := make(map[kueue.ResourceFlavorReference]*TASFlavorSnapshot)
-	if features.Enabled(features.TopologyAwareScheduling) {
-		flvTASCache := c.tasCache.Clone()
-		var reserved map[workload.Reference]*workload.Info
-		if features.Enabled(features.TASResidualPodAccounting) {
-			reserved = make(map[workload.Reference]*workload.Info)
-			for _, flavorCache := range flvTASCache {
-				flavorCache.RLock()
-				for ref := range flavorCache.wlUsage {
-					if cq := c.hm.ClusterQueue(c.workloadAssignedQueues[ref]); cq != nil {
-						if info := cq.Workloads[ref]; info != nil {
-							reserved[ref] = info
-						}
-					}
-				}
-				flavorCache.RUnlock()
-			}
-		}
-
-		snap.hostnameLeafTASFlavors = make(map[kueue.ResourceFlavorReference]*TASFlavorSnapshot)
-		aggregatedDomainUsages := make(map[utiltas.TopologyDomainID]resources.Requests)
-		for _, cache := range flvTASCache {
-			c.snapshotTopologyDomainUsages(cache, aggregatedDomainUsages)
-		}
-		log.V(4).Info("Aggregated TAS usage across flavors")
-
-		for flavor, cache := range flvTASCache {
-			// Only when this flavor is aggregation targets,
-			// we should propagate aggregated domain usages to snapshot constructions.
-			var aggregatedDomainUsagesForFlavor map[utiltas.TopologyDomainID]resources.Requests
-			if utiltas.IsLowestLevelHostname(cache.topology.Levels) {
-				aggregatedDomainUsagesForFlavor = aggregatedDomainUsages
-			}
-			var err error
-			tasSnapshots[flavor], err = cache.snapshot(
-				ctx,
-				log,
-				aggregatedDomainUsagesForFlavor,
-			)
-			if err != nil {
-				return nil, err
-			}
-			if tasSnapshots[flavor].declaresHostnameLevel() {
-				snap.hostnameLeafTASFlavors[flavor] = tasSnapshots[flavor]
-			}
-		}
-		unreservedTASUsage, residualTASPods := c.tasCache.nonTasUsageCache.unreservedTASUsageAndPods(reserved)
-		snap.residualTASPods = residualTASPods
-		for _, snapshot := range tasSnapshots {
-			for nodeName, usage := range unreservedTASUsage {
-				if domainID, ok := snapshot.nodeToDomain[nodeName]; ok {
-					snapshot.addNonTASUsage(domainID, usage)
-				}
+			if reason == inactiveCQReasonNotActive {
+				keepInTree.Insert(cq.Name)
 			}
 		}
 	}
-	for _, cq := range cqNames {
-		if snap.InactiveClusterQueueSets.Has(cq.Name) {
-			continue
+	return keepInTree
+}
+
+func (c *Cache) snapshotTASFlavors(
+	ctx context.Context,
+	log logr.Logger,
+	snap *Snapshot,
+) (map[kueue.ResourceFlavorReference]*TASFlavorSnapshot, error) {
+	flvTASCache := c.tasCache.Clone()
+
+	snap.hostnameLeafTASFlavors = make(map[kueue.ResourceFlavorReference]*TASFlavorSnapshot)
+	aggregatedDomainUsages := make(map[utiltas.TopologyDomainID]resources.Requests)
+	for _, cache := range flvTASCache {
+		c.snapshotTopologyDomainUsages(cache, aggregatedDomainUsages)
+	}
+	log.V(4).Info("Aggregated TAS usage across flavors")
+
+	tasSnapshots := make(map[kueue.ResourceFlavorReference]*TASFlavorSnapshot, len(flvTASCache))
+	for flavor, cache := range flvTASCache {
+		// Only when this flavor is aggregation targets,
+		// we should propagate aggregated domain usages to snapshot constructions.
+		var aggregatedDomainUsagesForFlavor map[utiltas.TopologyDomainID]resources.Requests
+		if utiltas.IsLowestLevelHostname(cache.topology.Levels) {
+			aggregatedDomainUsagesForFlavor = aggregatedDomainUsages
 		}
-		cqSnapshot, err := c.snapshotClusterQueue(ctx, cq, opts.afsUsageLedger)
+		tasSnap, err := cache.snapshot(ctx, log, snap.nodesSnapshot, aggregatedDomainUsagesForFlavor)
 		if err != nil {
 			return nil, err
+		}
+		tasSnapshots[flavor] = tasSnap
+		if tasSnap.declaresHostnameLevel() {
+			snap.hostnameLeafTASFlavors[flavor] = tasSnap
+		}
+	}
+
+	c.applyResidualTASUsage(snap, tasSnapshots)
+	return tasSnapshots, nil
+}
+
+func (c *Cache) applyResidualTASUsage(snap *Snapshot, tasSnapshots map[kueue.ResourceFlavorReference]*TASFlavorSnapshot) {
+	unreservedTASUsage, residualTASPods := c.tasCache.unreservedTASUsageAndPods()
+	snap.residualTASPods = residualTASPods
+	for _, snapshot := range tasSnapshots {
+		for nodeName, usage := range unreservedTASUsage {
+			if domainID, ok := snapshot.nodeToDomain[nodeName]; ok {
+				snapshot.addNonTASUsage(domainID, usage)
+			}
+		}
+	}
+}
+
+func (c *Cache) snapshotActiveClusterQueues(
+	ctx context.Context,
+	snap *Snapshot,
+	clusterQueues map[kueue.ClusterQueueReference]*clusterQueue,
+	keepInTree sets.Set[kueue.ClusterQueueReference],
+	afsUsageLedger *queueafs.AfsUsageLedger,
+	tasSnapshots map[kueue.ResourceFlavorReference]*TASFlavorSnapshot,
+) error {
+	for _, cq := range clusterQueues {
+		if snap.InactiveClusterQueueSets.Has(cq.Name) && !keepInTree.Has(cq.Name) {
+			continue
+		}
+		cqSnapshot, err := c.snapshotClusterQueue(ctx, cq, afsUsageLedger)
+		if err != nil {
+			return err
 		}
 		snap.AddClusterQueue(cqSnapshot)
 		if cq.HasParent() {
 			snap.UpdateClusterQueueEdge(cq.Name, cq.Parent().Name)
 		}
-		if features.Enabled(features.TopologyAwareScheduling) {
-			for tasFlv, s := range tasSnapshots {
-				if cq.flavorInUse(tasFlv) {
-					cqSnapshot.TASFlavors[tasFlv] = s
-				}
+		if !features.Enabled(features.TopologyAwareScheduling) {
+			continue
+		}
+		for tasFlv, s := range tasSnapshots {
+			if cq.flavorInUse(tasFlv) {
+				cqSnapshot.TASFlavors[tasFlv] = s
 			}
 		}
 	}
-	// Shallow copy is enough
-	maps.Copy(snap.ResourceFlavors, c.resourceFlavors)
-	return &snap, nil
+	return nil
 }
 
 func (c *Cache) setupTAS(ctx context.Context, snap *Snapshot) error {
-	allNodes, readyNodes := c.tasCache.nodesCache.getAllNodes()
+	// Set up native NodeFeasibilityEvaluator
+	snap.NativeNodeEvaluator = newNativeNodeEvaluator(snap.nodesSnapshot)
+
+	needsShallow := c.needsSimulator(kueue.KubeSchedulerShallowIntegration)
+	needsDeep := c.needsSimulator(kueue.KubeSchedulerDeepIntegration)
+	useSimulator := needsShallow || needsDeep
+	useDRAChecker := features.Enabled(features.KueueDRADeviceFeasibility)
+	if !useSimulator && !useDRAChecker {
+		return nil
+	}
+	if useSimulator && c.simulatorFactory == nil {
+		return errors.New("scheduler-library simulator not configured")
+	}
+
+	allNodes := snap.nodesSnapshot.nodes
 	assumed := c.assumedWorkloads()
 
-	// Set up native NodeFeasibilityEvaluator
-	snap.NativeNodeEvaluator = newNativeNodeEvaluator(readyNodes)
-
-	// Set up SchedulerSimulator
-	if features.Enabled(features.SchedulerLibraryIntegration) {
-		if c.simulatorFactory == nil {
-			return errors.New("scheduler-library simulator not configured")
+	// Set up the scheduling simulators
+	newSimulator := func() (simulator.SchedulerSimulator, error) {
+		return c.simulatorFactory.NewSimulator(ctx, allNodes, c.podTracker, simulator.WithAssumedWorkloads(assumed))
+	}
+	var err error
+	if needsShallow {
+		if snap.ShallowSimulator, err = newSimulator(); err != nil {
+			return fmt.Errorf("setting up the shallow simulator: %w", err)
 		}
-		var err error
-		snap.SchedulerSimulator, err = c.simulatorFactory.NewSimulator(
-			ctx,
-			allNodes,
-			c.podTracker,
-			simulator.WithAssumedWorkloads(assumed),
-		)
-		if err != nil {
-			return err
+	}
+	if needsDeep {
+		if snap.DeepSimulator, err = newSimulator(); err != nil {
+			return fmt.Errorf("setting up the deep simulator: %w", err)
 		}
 	}
 
 	// If DRA supported, wrap eligible objects with the DRA Checker
-	if features.Enabled(features.KueueDRADeviceFeasibility) {
+	if useDRAChecker {
 		snap.DRAChecker = schddra.NewChecker(
 			c.client,
 			&c.draSelectorsCache,
@@ -465,15 +522,31 @@ func (c *Cache) setupTAS(ctx context.Context, snap *Snapshot) error {
 				AssumedWorkloads:   assumed,
 				Ownership:          podOwnership,
 				DRABackedResources: c.draBackedResources,
+				Counts:             &c.draCountCache,
 			},
 		)
 		snap.NativeNodeEvaluator = snap.DRAChecker.WrapNodeFeasibilityEvaluator(snap.NativeNodeEvaluator)
-		if snap.SchedulerSimulator != nil {
-			snap.SchedulerSimulator = snap.DRAChecker.WrapSchedulerSimulator(snap.SchedulerSimulator)
+		if snap.ShallowSimulator != nil {
+			snap.ShallowSimulator = snap.DRAChecker.WrapSchedulerSimulator(snap.ShallowSimulator)
+		}
+		if snap.DeepSimulator != nil {
+			snap.DeepSimulator = snap.DRAChecker.WrapSchedulerSimulator(snap.DeepSimulator)
 		}
 	}
 
 	return nil
+}
+
+func (c *Cache) needsSimulator(name kueue.AssignmentPlannerName) bool {
+	for _, cq := range c.hm.ClusterQueues() {
+		if len(cq.tasFlavors) == 0 || skipInactiveCQReason(cq) != "" {
+			continue
+		}
+		if cq.AssignmentPlanner == name {
+			return true
+		}
+	}
+	return false
 }
 
 func (c *Cache) assumedWorkloads() []*kueue.Workload {
@@ -510,15 +583,16 @@ func (c *Cache) snapshotTopologyDomainUsages(
 // admitting workloads in this scheduler snapshot. If the CQ can be considered,
 // an empty reason is returned.
 func skipInactiveCQReason(cq *clusterQueue) inactiveCQReason {
-	if !cq.Active() {
-		return inactiveCQReasonNotActive
-	}
+	// NotActive is checked last: it is the only reason that keeps the ClusterQueue in the snapshot tree, and a ClusterQueue in a cycle is also not active.
 	if cq.HasParent() && hierarchy.HasCycle(cq.Parent()) {
 		return inactiveCQReasonHasCycle
 	}
 	if features.Enabled(features.TopologyAwareScheduling) && len(cq.tasFlavors) > 0 && !cq.isTASSynced {
 		// The CQ uses a TAS flavor, but TAS usage is not synced yet.
 		return inactiveCQReasonTASUsageNotSynced
+	}
+	if !cq.Active() {
+		return inactiveCQReasonNotActive
 	}
 	return ""
 }
@@ -590,17 +664,32 @@ func newCohortSnapshot(name kueue.CohortReference) *CohortSnapshot {
 	}
 }
 
-// SimulatePodRemoval removes the Workloads' Pods from the scheduling simulator and
-// returns a function that puts them back.
-func (s *Snapshot) SimulatePodRemoval(ctx context.Context, log logr.Logger, workloads []*workload.Info) func() {
+// SimulatorFor returns the scheduling simulator used by cq, or nil if there is none.
+func (s *Snapshot) SimulatorFor(cq *ClusterQueueSnapshot) simulator.SchedulerSimulator {
+	if cq == nil {
+		return nil
+	}
+	switch cq.AssignmentPlanner {
+	case kueue.KubeSchedulerShallowIntegration:
+		return s.ShallowSimulator
+	case kueue.KubeSchedulerDeepIntegration:
+		return s.DeepSimulator
+	}
+	return nil
+}
+
+// SimulatePodRemoval removes the Workloads' Pods from the scheduling simulator
+// used by cq, and returns a function that puts them back.
+func (s *Snapshot) SimulatePodRemoval(ctx context.Context, log logr.Logger, cq *ClusterQueueSnapshot, workloads []*workload.Info) func() {
+	sim := s.SimulatorFor(cq)
 	// The default simulator reports the same cluster whatever is running, so there is
 	// nothing to take out of it and nothing cached to drop.
-	if s.SchedulerSimulator == nil || !features.Enabled(features.SchedulerLibraryIntegration) {
+	if sim == nil || !features.Enabled(features.SchedulerLibraryIntegration) {
 		return func() {}
 	}
 	reverts := make([]func() error, 0, len(workloads))
 	for _, w := range workloads {
-		revert, err := s.SchedulerSimulator.PreemptWorkload(ctx, workload.Key(w.Obj))
+		revert, err := sim.PreemptWorkload(ctx, workload.Key(w.Obj))
 		if err != nil {
 			// The simulation still holds this victim's Pods, so it can only be
 			// stricter than reality. Log it and keep scheduling.
@@ -629,13 +718,13 @@ func (s *Snapshot) SimulatePodRemoval(ctx context.Context, log logr.Logger, work
 // SimulateRemovals projects the workloads and their Pods out of the snapshot and
 // returns the single undo. Freeing their quota is not enough: until the simulator
 // is told, it still reports their Pods and the nodes they occupy.
-func (s *Snapshot) SimulateRemovals(ctx context.Context, log logr.Logger, workloads []*workload.Info) func() {
+func (s *Snapshot) SimulateRemovals(ctx context.Context, log logr.Logger, cq *ClusterQueueSnapshot, workloads []*workload.Info) func() {
 	replacements := make([]WorkloadReplacement, 0, len(workloads))
 	for _, w := range workloads {
 		replacements = append(replacements, WorkloadReplacement{Full: w})
 	}
 	revertUsage := s.SimulateWorkloadRemoval(replacements)
-	revertPods := s.SimulatePodRemoval(ctx, log, workloads)
+	revertPods := s.SimulatePodRemoval(ctx, log, cq, workloads)
 	return func() {
 		revertPods()
 		revertUsage()
@@ -662,7 +751,8 @@ func (s *Snapshot) SimulateResidualTASPodRelease(ctx context.Context, log logr.L
 	}
 	selected := make(map[string]resources.Requests)
 	var podRefs []simulator.PodRef
-	for _, pod := range s.residualTASPods {
+	for i := range s.residualTASPods {
+		pod := &s.residualTASPods[i]
 		owned := (pod.workload == ref || (sliceRef != "" && pod.sliceWorkload == sliceRef)) && owner.owns(pod)
 		if !pod.deleting && !pod.releasing && !owned {
 			continue
@@ -684,8 +774,8 @@ func (s *Snapshot) SimulateResidualTASPodRelease(ctx context.Context, log logr.L
 	}
 
 	var revertSimPods func() error
-	if s.SchedulerSimulator != nil {
-		revertSimPods, err = s.SchedulerSimulator.PreemptPods(ctx, podRefs)
+	if s.ShallowSimulator != nil {
+		revertSimPods, err = s.ShallowSimulator.PreemptPods(ctx, podRefs)
 		if err != nil {
 			log.V(3).Info("Could not simulate residual TAS Pod release", "error", err)
 			revertDevices()

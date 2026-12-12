@@ -49,7 +49,6 @@ import (
 	"sigs.k8s.io/kueue/pkg/util/waitforpodsready"
 	"sigs.k8s.io/kueue/pkg/workload"
 	"sigs.k8s.io/kueue/pkg/workload/concurrentadmission"
-	workloadevict "sigs.k8s.io/kueue/pkg/workload/evict"
 	workloadpatching "sigs.k8s.io/kueue/pkg/workload/patching"
 	"sigs.k8s.io/kueue/pkg/workloadslicing"
 )
@@ -208,7 +207,7 @@ func countsPodsbyStatus(pods []*corev1.Pod) (nonTerminal int64, activeScheduled,
 	activeScheduled = make(map[kueue.PodSetReference]int64)
 	succeeded = make(map[kueue.PodSetReference]int64)
 	for _, pod := range pods {
-		podSetName := kueue.PodSetReference(pod.Labels[constants.PodSetLabel])
+		podSetName := utilpod.PodSetName(pod)
 		switch {
 		case pod.Status.Phase == corev1.PodSucceeded:
 			succeeded[podSetName]++
@@ -228,7 +227,7 @@ func shouldTrack(wl *kueue.Workload) bool {
 	if features.Enabled(features.ConcurrentAdmission) && concurrentadmission.IsVariant(wl) {
 		return false
 	}
-	return wl.Status.Admission != nil && workload.IsAdmitted(wl) && !workload.IsFinished(wl) && !workloadevict.IsEvicted(wl)
+	return wl.Status.Admission != nil && workload.IsAdmitted(wl) && !workload.IsFinished(wl) && !workload.IsEvicted(wl)
 }
 
 func (t *Tracker) Create(e event.TypedCreateEvent[*kueue.Workload]) bool {
@@ -294,7 +293,7 @@ func schedulingChanged(oldPod, newPod *corev1.Pod) bool {
 		oldPod.DeletionTimestamp.IsZero() != newPod.DeletionTimestamp.IsZero() ||
 		oldPod.Annotations[kueue.WorkloadAnnotation] != newPod.Annotations[kueue.WorkloadAnnotation] ||
 		oldPod.Annotations[kueue.WorkloadSliceNameAnnotation] != newPod.Annotations[kueue.WorkloadSliceNameAnnotation] ||
-		oldPod.Labels[constants.PodSetLabel] != newPod.Labels[constants.PodSetLabel]
+		utilpod.PodSetName(oldPod) != utilpod.PodSetName(newPod)
 }
 
 func (t *Tracker) SetupWithManager(mgr ctrl.Manager, cfg *configapi.Configuration) (string, error) {

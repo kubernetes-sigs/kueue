@@ -54,14 +54,23 @@ import (
 	utiltestingalpha "sigs.k8s.io/kueue/pkg/util/testing/v1alpha1"
 	utiltestingapi "sigs.k8s.io/kueue/pkg/util/testing/v1beta2"
 	"sigs.k8s.io/kueue/pkg/workload"
-	workloadevict "sigs.k8s.io/kueue/pkg/workload/evict"
 )
 
 var snapCmpOpts = cmp.Options{
 	// ignore zero values during comparison, as we consider
 	// zero FlavorResource usage to be same as no map entry.
 	cmpopts.IgnoreMapEntries(func(_ resources.FlavorResource, v resources.Amount) bool { return v.CmpInt64(0) == 0 }),
-	cmpopts.IgnoreFields(schdcache.Snapshot{}, "SchedulerSimulator", "NativeNodeEvaluator", "DRAChecker", "hostnameLeafTASFlavors", "candidateOrderCache", "residualTASPods"),
+	cmpopts.IgnoreFields(
+		schdcache.Snapshot{},
+		"ShallowSimulator",
+		"DeepSimulator",
+		"NativeNodeEvaluator",
+		"DRAChecker",
+		"hostnameLeafTASFlavors",
+		"nodesSnapshot",
+		"candidateOrderCache",
+		"residualTASPods",
+	),
 	cmp.AllowUnexported(hierarchy.Manager[*schdcache.ClusterQueueSnapshot, *schdcache.CohortSnapshot]{}),
 	cmpopts.IgnoreFields(hierarchy.Manager[*schdcache.ClusterQueueSnapshot, *schdcache.CohortSnapshot]{}, "cohortFactory"),
 	cmpopts.IgnoreFields(schdcache.CohortSnapshot{}, "Cohort"),
@@ -4848,7 +4857,7 @@ func TestIssuePreemptionsStatusPatch(t *testing.T) {
 			if err := cl.Get(ctx, client.ObjectKeyFromObject(targetWl), &gotTarget); err != nil {
 				t.Fatalf("Failed getting target workload: %v", err)
 			}
-			if workloadevict.IsEvicted(&gotTarget) {
+			if workload.IsEvicted(&gotTarget) {
 				t.Error("Target workload should not be marked evicted")
 			}
 			if !store.Satisfied(log, client.ObjectKeyFromObject(targetWl)) {
@@ -4880,7 +4889,7 @@ func TestIssuePreemptionsStatusPatch(t *testing.T) {
 			if err := cl.Get(ctx, client.ObjectKeyFromObject(targetWl), &gotTarget); err != nil {
 				t.Fatalf("Failed getting target workload: %v", err)
 			}
-			if !workloadevict.IsEvicted(&gotTarget) {
+			if !workload.IsEvicted(&gotTarget) {
 				t.Error("Target workload should be evicted in the next cycle")
 			}
 			wantEvents := []utiltesting.EventRecord{

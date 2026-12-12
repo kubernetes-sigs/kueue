@@ -48,7 +48,6 @@ import (
 	testingjob "sigs.k8s.io/kueue/pkg/util/testingjobs/job"
 	testingstatefulset "sigs.k8s.io/kueue/pkg/util/testingjobs/statefulset"
 	"sigs.k8s.io/kueue/pkg/workload"
-	workloadevict "sigs.k8s.io/kueue/pkg/workload/evict"
 	"sigs.k8s.io/kueue/pkg/workloadslicing"
 	"sigs.k8s.io/kueue/test/integration/framework"
 	"sigs.k8s.io/kueue/test/util/behavioral"
@@ -254,6 +253,11 @@ var _ = ginkgo.Describe("Provisioning", ginkgo.Label("controller:provisioning", 
 				gomega.Eventually(func(g gomega.Gomega) {
 					g.Expect(k8sClient.Get(ctx, templateKey, createdTemplate)).Should(gomega.Succeed())
 					g.Expect(k8sClient.Get(ctx, wlKey, &updatedWl)).To(gomega.Succeed())
+					g.Expect(metav1.IsControlledBy(createdTemplate, &createdRequest)).To(
+						gomega.BeTrue(),
+						"expected PodTemplate to be controlled by ProvisioningRequest, got ownerReferences: %+v",
+						createdTemplate.OwnerReferences,
+					)
 				}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
 				gomega.Expect(createdTemplate.Template.Spec.Containers).To(gomega.BeComparableTo(updatedWl.Spec.PodSets[0].Template.Spec.Containers, ignoreContainersDefaults))
 				gomega.Expect(createdTemplate.Template.Spec.NodeSelector).To(gomega.BeComparableTo(map[string]string{"ns1": "ns1v"}))
@@ -268,6 +272,11 @@ var _ = ginkgo.Describe("Provisioning", ginkgo.Label("controller:provisioning", 
 				gomega.Eventually(func(g gomega.Gomega) {
 					g.Expect(k8sClient.Get(ctx, templateKey, createdTemplate)).Should(gomega.Succeed())
 					g.Expect(k8sClient.Get(ctx, wlKey, &updatedWl)).To(gomega.Succeed())
+					g.Expect(metav1.IsControlledBy(createdTemplate, &createdRequest)).To(
+						gomega.BeTrue(),
+						"expected PodTemplate to be controlled by ProvisioningRequest, got ownerReferences: %+v",
+						createdTemplate.OwnerReferences,
+					)
 				}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
 				gomega.Expect(createdTemplate.Template.Spec.Containers).To(gomega.BeComparableTo(updatedWl.Spec.PodSets[1].Template.Spec.Containers, ignoreContainersDefaults))
 				gomega.Expect(createdTemplate.Template.Spec.NodeSelector).To(gomega.BeComparableTo(map[string]string{"ns1": "ns1v"}))
@@ -319,6 +328,11 @@ var _ = ginkgo.Describe("Provisioning", ginkgo.Label("controller:provisioning", 
 					g.Expect(k8sClient.Get(ctx, templateKey, createdTemplate)).Should(gomega.Succeed())
 					g.Expect(createdTemplate.ObjectMeta.GetLabels()).To(gomega.HaveKeyWithValue(constants.ManagedByKueueLabelKey, constants.ManagedByKueueLabelValue))
 					g.Expect(createdTemplate.Template.Spec.Containers[0].Resources.Requests).NotTo(gomega.HaveKey(resourceGPU))
+					g.Expect(metav1.IsControlledBy(createdTemplate, &createdRequest)).To(
+						gomega.BeTrue(),
+						"expected PodTemplate to be controlled by ProvisioningRequest, got ownerReferences: %+v",
+						createdTemplate.OwnerReferences,
+					)
 				}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
 			})
 
@@ -459,7 +473,7 @@ var _ = ginkgo.Describe("Provisioning", ginkgo.Label("controller:provisioning", 
 
 				gomega.Eventually(func(g gomega.Gomega) {
 					g.Expect(k8sClient.Get(ctx, wlKey, &updatedWl)).To(gomega.Succeed())
-					g.Expect(workloadevict.IsEvictedByDeactivation(&updatedWl)).To(gomega.BeTrue())
+					g.Expect(workload.IsEvictedByDeactivation(&updatedWl)).To(gomega.BeTrue())
 					behavioral.ExpectEvictedWorkloadsTotalMetric(cq.Name, "Deactivated", "AdmissionCheck", "", 1)
 				}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
 			})
@@ -520,7 +534,7 @@ var _ = ginkgo.Describe("Provisioning", ginkgo.Label("controller:provisioning", 
 					gomega.Eventually(func(g gomega.Gomega) {
 						g.Expect(k8sClient.Get(ctx, wlKey, &updatedWl)).To(gomega.Succeed())
 
-						g.Expect(workloadevict.IsEvictedByDeactivation(&updatedWl)).To(gomega.BeTrue())
+						g.Expect(workload.IsEvictedByDeactivation(&updatedWl)).To(gomega.BeTrue())
 					}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
 
 					behavioral.ExpectEvictedWorkloadsTotalMetric(cq.Name, "Deactivated", "AdmissionCheck", "", 1)
@@ -568,7 +582,7 @@ var _ = ginkgo.Describe("Provisioning", ginkgo.Label("controller:provisioning", 
 					gomega.Eventually(func(g gomega.Gomega) {
 						g.Expect(k8sClient.Get(ctx, wlKey, &updatedWl)).To(gomega.Succeed())
 
-						g.Expect(workloadevict.IsEvictedByDeactivation(&updatedWl)).To(gomega.BeTrue())
+						g.Expect(workload.IsEvictedByDeactivation(&updatedWl)).To(gomega.BeTrue())
 					}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
 
 					behavioral.ExpectEvictedWorkloadsTotalMetric(cq.Name, "Deactivated", "AdmissionCheck", "", 1)
@@ -615,7 +629,7 @@ var _ = ginkgo.Describe("Provisioning", ginkgo.Label("controller:provisioning", 
 					gomega.Eventually(func(g gomega.Gomega) {
 						g.Expect(k8sClient.Get(ctx, wlKey, &updatedWl)).To(gomega.Succeed())
 						g.Expect(workload.IsActive(&updatedWl)).To(gomega.BeTrue())
-						g.Expect(workloadevict.IsEvictedByDeactivation(&updatedWl)).To(gomega.BeFalse())
+						g.Expect(workload.IsEvictedByDeactivation(&updatedWl)).To(gomega.BeFalse())
 					}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
 					behavioral.ExpectAdmissionCheckState(ctx, k8sClient, wlKey, ac.Name, kueue.CheckStateReady)
 
@@ -721,6 +735,26 @@ var _ = ginkgo.Describe("Provisioning", ginkgo.Label("controller:provisioning", 
 				}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
 			})
 
+			ginkgo.By("Dropping a parameter from the provisioning request config", func() {
+				updatedPRC := &kueue.ProvisioningRequestConfig{}
+				prcKey := types.NamespacedName{Name: prc.Name}
+				gomega.Eventually(func(g gomega.Gomega) {
+					g.Expect(k8sClient.Get(ctx, prcKey, updatedPRC)).Should(gomega.Succeed())
+					updatedPRC.Spec.Parameters = map[string]kueue.Parameter{"p1": "v1updated"}
+					g.Expect(k8sClient.Update(ctx, updatedPRC)).Should(gomega.Succeed())
+				}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
+			})
+
+			ginkgo.By("Checking the dropped parameter leaves the request", func() {
+				gomega.Eventually(func(g gomega.Gomega) {
+					g.Expect(k8sClient.Get(ctx, provReqKey, &createdRequest)).To(gomega.Succeed())
+					g.Expect(createdRequest.Spec.Parameters).To(gomega.BeComparableTo(map[string]autoscaling.Parameter{
+						"p1":                "v1updated",
+						"ValidUntilSeconds": "0",
+					}))
+				}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
+			})
+
 			ginkgo.By("Changing the provisioning request config used by the admission check", func() {
 				updatedAC := &kueue.AdmissionCheck{}
 				acKey := types.NamespacedName{Name: ac.Name}
@@ -765,6 +799,64 @@ var _ = ginkgo.Describe("Provisioning", ginkgo.Label("controller:provisioning", 
 					ac.Name,
 					kueue.CheckStatePending,
 					provisioning.CheckInactiveMessage,
+				)
+			})
+		})
+
+		ginkgo.It("Should set the condition ready when a workload annotation overrides a config parameter", framework.SlowSpec, func() {
+			ginkgo.By("Setting on the config the parameter the workload annotation also sets", func() {
+				updatedPRC := &kueue.ProvisioningRequestConfig{}
+				prcKey := types.NamespacedName{Name: prc.Name}
+				gomega.Eventually(func(g gomega.Gomega) {
+					g.Expect(k8sClient.Get(ctx, prcKey, updatedPRC)).Should(gomega.Succeed())
+					updatedPRC.Spec.Parameters = map[string]kueue.Parameter{
+						"p1":                "v1",
+						"p2":                "v2",
+						"ValidUntilSeconds": "60",
+					}
+					g.Expect(k8sClient.Update(ctx, updatedPRC)).Should(gomega.Succeed())
+				}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
+				// The controller reads the manager cache, so wait for it to see the new parameter.
+				gomega.Eventually(func(g gomega.Gomega) {
+					var cachedPRC kueue.ProvisioningRequestConfig
+					g.Expect(managerClient.Get(ctx, prcKey, &cachedPRC)).Should(gomega.Succeed())
+					g.Expect(cachedPRC.Spec.Parameters).Should(gomega.HaveKeyWithValue("ValidUntilSeconds", kueue.Parameter("60")))
+				}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
+			})
+
+			ginkgo.By("Setting the quota reservation to the workload", func() {
+				integration.SetQuotaReservation(ctx, k8sClient, wlKey, admission)
+			})
+
+			ginkgo.By("Setting the provision request as Provisioned", func() {
+				gomega.Eventually(func(g gomega.Gomega) {
+					g.Expect(k8sClient.Get(ctx, provReqKey, &createdRequest)).Should(gomega.Succeed())
+					g.Expect(createdRequest.Spec.Parameters).Should(gomega.HaveKeyWithValue("ValidUntilSeconds", autoscaling.Parameter("0")))
+					apimeta.SetStatusCondition(&createdRequest.Status.Conditions, metav1.Condition{
+						Type:   autoscaling.Provisioned,
+						Status: metav1.ConditionTrue,
+						Reason: autoscaling.Provisioned,
+					})
+					g.Expect(k8sClient.Status().Update(ctx, &createdRequest)).Should(gomega.Succeed())
+				}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
+			})
+
+			ginkgo.By("Checking the admission check", func() {
+				behavioral.ExpectAdmissionCheckState(ctx, k8sClient, wlKey, ac.Name, kueue.CheckStateReady,
+					kueue.PodSetUpdate{
+						Name: "ps1",
+						Annotations: map[string]string{
+							autoscaling.ProvisioningRequestPodAnnotationKey: provReqKey.Name,
+							autoscaling.ProvisioningClassPodAnnotationKey:   prc.Spec.ProvisioningClassName,
+						},
+					},
+					kueue.PodSetUpdate{
+						Name: "ps2",
+						Annotations: map[string]string{
+							autoscaling.ProvisioningRequestPodAnnotationKey: provReqKey.Name,
+							autoscaling.ProvisioningClassPodAnnotationKey:   prc.Spec.ProvisioningClassName,
+						},
+					},
 				)
 			})
 		})
@@ -1039,7 +1131,7 @@ var _ = ginkgo.Describe("Provisioning", ginkgo.Label("controller:provisioning", 
 			ginkgo.By("Checking the Workload is Evicted", func() {
 				gomega.Eventually(func(g gomega.Gomega) {
 					g.Expect(k8sClient.Get(ctx, wlKey, &updatedWl)).To(gomega.Succeed())
-					_, evicted := workloadevict.IsEvictedByAdmissionCheck(&updatedWl)
+					_, evicted := workload.IsEvictedByAdmissionCheck(&updatedWl)
 					g.Expect(evicted).To(gomega.BeTrue())
 				}, behavioral.Timeout, time.Millisecond).Should(gomega.Succeed())
 			})
@@ -1073,7 +1165,7 @@ var _ = ginkgo.Describe("Provisioning", ginkgo.Label("controller:provisioning", 
 			ginkgo.By("Checking the Workload is Evicted", func() {
 				gomega.Eventually(func(g gomega.Gomega) {
 					g.Expect(k8sClient.Get(ctx, wlKey, &updatedWl)).To(gomega.Succeed())
-					_, evicted := workloadevict.IsEvictedByAdmissionCheck(&updatedWl)
+					_, evicted := workload.IsEvictedByAdmissionCheck(&updatedWl)
 					g.Expect(evicted).To(gomega.BeTrue())
 				}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
 			})
@@ -1187,7 +1279,7 @@ var _ = ginkgo.Describe("Provisioning", ginkgo.Label("controller:provisioning", 
 			ginkgo.By("Checking the Workload is Evicted", func() {
 				gomega.Eventually(func(g gomega.Gomega) {
 					g.Expect(k8sClient.Get(ctx, wlKey, &updatedWl)).To(gomega.Succeed())
-					_, evicted := workloadevict.IsEvictedByAdmissionCheck(&updatedWl)
+					_, evicted := workload.IsEvictedByAdmissionCheck(&updatedWl)
 					g.Expect(evicted).To(gomega.BeTrue())
 				}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
 			})
@@ -1296,7 +1388,7 @@ var _ = ginkgo.Describe("Provisioning", ginkgo.Label("controller:provisioning", 
 				gomega.Eventually(func(g gomega.Gomega) {
 					g.Expect(k8sClient.Get(ctx, wlKey, &updatedWl)).To(gomega.Succeed())
 
-					g.Expect(workloadevict.IsEvictedByDeactivation(&updatedWl)).To(gomega.BeTrue())
+					g.Expect(workload.IsEvictedByDeactivation(&updatedWl)).To(gomega.BeTrue())
 					behavioral.ExpectEvictedWorkloadsTotalMetric(cq.Name, "Deactivated", "AdmissionCheck", "", 1)
 				}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
 			})
@@ -1326,7 +1418,7 @@ var _ = ginkgo.Describe("Provisioning", ginkgo.Label("controller:provisioning", 
 			ginkgo.By("Checking the Workload is Evicted", func() {
 				gomega.Eventually(func(g gomega.Gomega) {
 					g.Expect(k8sClient.Get(ctx, wlKey, &updatedWl)).To(gomega.Succeed())
-					_, evicted := workloadevict.IsEvictedByAdmissionCheck(&updatedWl)
+					_, evicted := workload.IsEvictedByAdmissionCheck(&updatedWl)
 					g.Expect(evicted).To(gomega.BeTrue())
 				}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
 			})
@@ -1499,7 +1591,7 @@ var _ = ginkgo.Describe("Provisioning", ginkgo.Label("controller:provisioning", 
 			ginkgo.By("Checking the Workload is Evicted", func() {
 				gomega.Eventually(func(g gomega.Gomega) {
 					g.Expect(k8sClient.Get(ctx, wlKey, &updatedWl)).To(gomega.Succeed())
-					_, evicted := workloadevict.IsEvictedByAdmissionCheck(&updatedWl)
+					_, evicted := workload.IsEvictedByAdmissionCheck(&updatedWl)
 					g.Expect(evicted).To(gomega.BeTrue())
 				}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
 			})
@@ -1558,7 +1650,7 @@ var _ = ginkgo.Describe("Provisioning", ginkgo.Label("controller:provisioning", 
 			ginkgo.By("Checking the Workload is Evicted", func() {
 				gomega.Eventually(func(g gomega.Gomega) {
 					g.Expect(k8sClient.Get(ctx, wlKey, &updatedWl)).To(gomega.Succeed())
-					_, evicted := workloadevict.IsEvictedByAdmissionCheck(&updatedWl)
+					_, evicted := workload.IsEvictedByAdmissionCheck(&updatedWl)
 					g.Expect(evicted).To(gomega.BeTrue())
 				}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
 			})
@@ -1625,6 +1717,12 @@ var _ = ginkgo.Describe("Provisioning", ginkgo.Label("controller:provisioning", 
 			prc = baseConfig.Clone().
 				RetryLimit(0).
 				PodSetMergePolicy(kueue.IdenticalWorkloadSchedulingRequirements).
+				PodSetUpdate(kueue.ProvisioningRequestPodSetUpdates{
+					NodeSelector: []kueue.ProvisioningRequestPodSetUpdatesNodeSelector{{
+						Key:                              "provisioned-node",
+						ValueFromProvisioningClassDetail: "node-pool",
+					}},
+				}).
 				Obj()
 			behavioral.MustCreate(ctx, k8sClient, prc)
 
@@ -1727,6 +1825,11 @@ var _ = ginkgo.Describe("Provisioning", ginkgo.Label("controller:provisioning", 
 				}
 				gomega.Eventually(func(g gomega.Gomega) {
 					g.Expect(k8sClient.Get(ctx, templateKey, mergedTemplate)).Should(gomega.Succeed())
+					g.Expect(metav1.IsControlledBy(mergedTemplate, &createdRequest)).To(
+						gomega.BeTrue(),
+						"expected PodTemplate to be controlled by ProvisioningRequest, got ownerReferences: %+v",
+						mergedTemplate.OwnerReferences,
+					)
 				}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
 				gomega.Expect(k8sClient.Get(ctx, wlKey, &updatedWl)).Should(gomega.Succeed())
 				gomega.Expect(mergedTemplate.Template.Spec.Containers).To(gomega.BeComparableTo(updatedWl.Spec.PodSets[0].Template.Spec.Containers, ignoreContainersDefaults))
@@ -1795,6 +1898,68 @@ var _ = ginkgo.Describe("Provisioning", ginkgo.Label("controller:provisioning", 
 			})
 		})
 
+		ginkgo.It("Should keep PodSets with different RuntimeClass overheads in separate PodTemplates", func() {
+			smallOverhead := corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("100m")}
+			largeOverhead := corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("500m")}
+			// Like the Pods of a group, the PodSets carry the overhead of their RuntimeClass.
+			rcWl := utiltestingapi.MakeWorkload("wl-runtime-class", ns.Name).
+				Queue(kueue.LocalQueueName(lq.Name)).
+				PodSets(
+					*utiltestingapi.MakePodSet("small", 1).
+						Request(corev1.ResourceCPU, "1").
+						RuntimeClass("runc-small").
+						PodOverHead(smallOverhead).
+						Image("image").
+						Obj(),
+					*utiltestingapi.MakePodSet("large", 1).
+						Request(corev1.ResourceCPU, "1").
+						RuntimeClass("runc-large").
+						PodOverHead(largeOverhead).
+						Image("image").
+						Obj(),
+				).
+				Obj()
+			behavioral.MustCreate(ctx, k8sClient, rcWl)
+			rcWlKey := client.ObjectKeyFromObject(rcWl)
+			rcReqKey := types.NamespacedName{
+				Namespace: rcWlKey.Namespace,
+				Name:      provisioning.ProvisioningRequestName(rcWlKey.Name, kueue.AdmissionCheckReference(ac.Name), 1),
+			}
+
+			ginkgo.By("Setting the quota reservation to the workload", func() {
+				integration.SetQuotaReservation(ctx, k8sClient, rcWlKey, utiltestingapi.MakeAdmission(kueue.ClusterQueueReference(cq.Name)).
+					PodSets(
+						utiltestingapi.MakePodSetAssignment("small").
+							Assignment(corev1.ResourceCPU, kueue.ResourceFlavorReference(rf.Name), "1100m").
+							Obj(),
+						utiltestingapi.MakePodSetAssignment("large").
+							Assignment(corev1.ResourceCPU, kueue.ResourceFlavorReference(rf.Name), "1500m").
+							Obj(),
+					).
+					Obj())
+			})
+
+			ginkgo.By("Checking that the large PodSet has a PodTemplate of its own, with its overhead", func() {
+				gomega.Eventually(func(g gomega.Gomega) {
+					g.Expect(k8sClient.Get(ctx, rcReqKey, &createdRequest)).Should(gomega.Succeed())
+				}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
+				gomega.Expect(createdRequest.Spec.PodSets).To(gomega.BeComparableTo([]autoscaling.PodSet{
+					{PodTemplateRef: autoscaling.Reference{Name: fmt.Sprintf("ppt-%s-small", rcReqKey.Name)}, Count: 1},
+					{PodTemplateRef: autoscaling.Reference{Name: fmt.Sprintf("ppt-%s-large", rcReqKey.Name)}, Count: 1},
+				}))
+
+				largeTemplate := &corev1.PodTemplate{}
+				largeTemplateKey := types.NamespacedName{
+					Namespace: createdRequest.Namespace,
+					Name:      createdRequest.Spec.PodSets[1].PodTemplateRef.Name,
+				}
+				gomega.Eventually(func(g gomega.Gomega) {
+					g.Expect(k8sClient.Get(ctx, largeTemplateKey, largeTemplate)).Should(gomega.Succeed())
+				}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
+				gomega.Expect(largeTemplate.Template.Spec.Overhead).To(gomega.BeComparableTo(largeOverhead))
+			})
+		})
+
 		expectNodeSelector := func(podSet autoscaling.PodSet, want map[string]string) {
 			ginkgo.GinkgoHelper()
 			template := &corev1.PodTemplate{}
@@ -1805,6 +1970,11 @@ var _ = ginkgo.Describe("Provisioning", ginkgo.Label("controller:provisioning", 
 			gomega.Eventually(func(g gomega.Gomega) {
 				g.Expect(k8sClient.Get(ctx, templateKey, template)).Should(gomega.Succeed())
 				g.Expect(template.Template.Spec.NodeSelector).To(gomega.BeComparableTo(want))
+				g.Expect(metav1.IsControlledBy(template, &createdRequest)).To(
+					gomega.BeTrue(),
+					"expected PodTemplate to be controlled by ProvisioningRequest, got ownerReferences: %+v",
+					template.OwnerReferences,
+				)
 			}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
 		}
 
@@ -1877,6 +2047,124 @@ var _ = ginkgo.Describe("Provisioning", ginkgo.Label("controller:provisioning", 
 				gomega.Expect(createdRequest.Spec.PodSets).To(gomega.HaveLen(1))
 				gomega.Expect(createdRequest.Spec.PodSets[0].Count).To(gomega.Equal(int32(3)))
 				expectNodeSelector(createdRequest.Spec.PodSets[0], map[string]string{"ns1": "ns1v"})
+			})
+
+			ginkgo.By("Removing the quota reservation from the workload", func() {
+				integration.SetQuotaReservation(ctx, k8sClient, wlKey, nil)
+			})
+		})
+
+		ginkgo.It("Should keep a PodSet with a sidecar apart from a PodSet whose init container runs to completion", func() {
+			sidecarWl := utiltestingapi.MakeWorkload("wl-sidecar", ns.Name).
+				Queue(kueue.LocalQueueName(lq.Name)).
+				PodSets(
+					*utiltestingapi.MakePodSet("ordinary", 1).
+						Request(corev1.ResourceCPU, "1").
+						InitContainers(*utiltesting.MakeContainer().Name("init").Image("image").WithResourceReq(corev1.ResourceCPU, "1").Obj()).
+						Image("image").
+						Obj(),
+					*utiltestingapi.MakePodSet("sidecar", 2).
+						Request(corev1.ResourceCPU, "1").
+						InitContainers(*utiltesting.MakeContainer().Name("init").Image("image").WithResourceReq(corev1.ResourceCPU, "1").AsSidecar().Obj()).
+						Image("image").
+						Obj(),
+				).
+				Obj()
+			behavioral.MustCreate(ctx, k8sClient, sidecarWl)
+			sidecarWlKey := client.ObjectKeyFromObject(sidecarWl)
+			sidecarReqKey := types.NamespacedName{
+				Namespace: sidecarWlKey.Namespace,
+				Name:      provisioning.ProvisioningRequestName(sidecarWlKey.Name, kueue.AdmissionCheckReference(ac.Name), 1),
+			}
+
+			ginkgo.By("Setting the quota reservation to the workload", func() {
+				integration.SetQuotaReservation(ctx, k8sClient, sidecarWlKey, utiltestingapi.MakeAdmission(kueue.ClusterQueueReference(cq.Name)).
+					PodSets(
+						utiltestingapi.MakePodSetAssignment("ordinary").
+							Assignment(corev1.ResourceCPU, kueue.ResourceFlavorReference(rf.Name), "1").
+							Obj(),
+						utiltestingapi.MakePodSetAssignment("sidecar").
+							Assignment(corev1.ResourceCPU, kueue.ResourceFlavorReference(rf.Name), "4").
+							Count(2).
+							Obj(),
+					).
+					Obj())
+			})
+
+			ginkgo.By("Checking that the sidecar PodSet has a PodTemplate of its own, with the sidecar", func() {
+				gomega.Eventually(func(g gomega.Gomega) {
+					g.Expect(k8sClient.Get(ctx, sidecarReqKey, &createdRequest)).Should(gomega.Succeed())
+				}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
+				gomega.Expect(createdRequest.Spec.PodSets).To(gomega.BeComparableTo([]autoscaling.PodSet{
+					{PodTemplateRef: autoscaling.Reference{Name: fmt.Sprintf("ppt-%s-ordinary", sidecarReqKey.Name)}, Count: 1},
+					{PodTemplateRef: autoscaling.Reference{Name: fmt.Sprintf("ppt-%s-sidecar", sidecarReqKey.Name)}, Count: 2},
+				}))
+
+				sidecarTemplate := &corev1.PodTemplate{}
+				sidecarTemplateKey := types.NamespacedName{
+					Namespace: createdRequest.Namespace,
+					Name:      createdRequest.Spec.PodSets[1].PodTemplateRef.Name,
+				}
+				gomega.Eventually(func(g gomega.Gomega) {
+					g.Expect(k8sClient.Get(ctx, sidecarTemplateKey, sidecarTemplate)).Should(gomega.Succeed())
+				}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
+				ignoreContainersDefaults := cmpopts.IgnoreFields(corev1.Container{}, "TerminationMessagePath", "TerminationMessagePolicy", "ImagePullPolicy")
+				gomega.Expect(sidecarTemplate.Template.Spec.InitContainers).To(gomega.BeComparableTo(sidecarWl.Spec.PodSets[1].Template.Spec.InitContainers, ignoreContainersDefaults))
+			})
+
+			ginkgo.By("Removing the quota reservation from the workload", func() {
+				integration.SetQuotaReservation(ctx, k8sClient, sidecarWlKey, nil)
+			})
+		})
+
+		ginkgo.It("Should update every merged PodSet once the ProvisioningRequest is provisioned", func() {
+			ginkgo.By("Setting the quota reservation to the workload", func() {
+				integration.SetQuotaReservation(ctx, k8sClient, wlKey, admission)
+			})
+
+			ginkgo.By("Checking the request merged both PodSets into one", func() {
+				gomega.Eventually(func(g gomega.Gomega) {
+					g.Expect(k8sClient.Get(ctx, provReqKey, &createdRequest)).Should(gomega.Succeed())
+					g.Expect(createdRequest.Spec.PodSets).Should(gomega.BeComparableTo([]autoscaling.PodSet{
+						{PodTemplateRef: autoscaling.Reference{Name: fmt.Sprintf("ppt-%s-master", provReqKey.Name)}, Count: 3},
+					}))
+				}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
+			})
+
+			ginkgo.By("Setting the provision request as Provisioned", func() {
+				gomega.Eventually(func(g gomega.Gomega) {
+					g.Expect(k8sClient.Get(ctx, provReqKey, &createdRequest)).Should(gomega.Succeed())
+					createdRequest.Status.ProvisioningClassDetails = map[string]autoscaling.Detail{
+						"node-pool": "pool-xyz",
+					}
+					apimeta.SetStatusCondition(&createdRequest.Status.Conditions, metav1.Condition{
+						Type:   autoscaling.Provisioned,
+						Status: metav1.ConditionTrue,
+						Reason: autoscaling.Provisioned,
+					})
+					g.Expect(k8sClient.Status().Update(ctx, &createdRequest)).Should(gomega.Succeed())
+				}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
+			})
+
+			ginkgo.By("Checking that both merged PodSets carry the whole update", func() {
+				behavioral.ExpectAdmissionCheckState(ctx, k8sClient, wlKey, ac.Name, kueue.CheckStateReady,
+					kueue.PodSetUpdate{
+						Name: "master",
+						Annotations: map[string]string{
+							autoscaling.ProvisioningRequestPodAnnotationKey: provReqKey.Name,
+							autoscaling.ProvisioningClassPodAnnotationKey:   prc.Spec.ProvisioningClassName,
+						},
+						NodeSelector: map[string]string{"provisioned-node": "pool-xyz"},
+					},
+					kueue.PodSetUpdate{
+						Name: "worker",
+						Annotations: map[string]string{
+							autoscaling.ProvisioningRequestPodAnnotationKey: provReqKey.Name,
+							autoscaling.ProvisioningClassPodAnnotationKey:   prc.Spec.ProvisioningClassName,
+						},
+						NodeSelector: map[string]string{"provisioned-node": "pool-xyz"},
+					},
+				)
 			})
 
 			ginkgo.By("Removing the quota reservation from the workload", func() {
@@ -2267,7 +2555,14 @@ var _ = ginkgo.Describe("Provisioning with scheduling", ginkgo.Label("controller
 					Namespace: createdRequest.Namespace,
 					Name:      createdRequest.Spec.PodSets[0].PodTemplateRef.Name,
 				}
-				gomega.Expect(k8sClient.Get(ctx, templateKey, createdTemplate)).Should(gomega.Succeed())
+				gomega.Eventually(func(g gomega.Gomega) {
+					g.Expect(k8sClient.Get(ctx, templateKey, createdTemplate)).Should(gomega.Succeed())
+					g.Expect(metav1.IsControlledBy(createdTemplate, &createdRequest)).To(
+						gomega.BeTrue(),
+						"expected PodTemplate to be controlled by ProvisioningRequest, got ownerReferences: %+v",
+						createdTemplate.OwnerReferences,
+					)
+				}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
 				gomega.Expect(createdTemplate.Template.Spec.Containers).To(gomega.ConsistOf(stateMount))
 				gomega.Expect(createdTemplate.Template.Spec.Volumes).To(gomega.ConsistOf(
 					gomega.And(
@@ -2280,6 +2575,98 @@ var _ = ginkgo.Describe("Provisioning with scheduling", ginkgo.Label("controller
 				gomega.Expect(wlObj.Spec.PodSets).To(gomega.HaveLen(1))
 				gomega.Expect(wlObj.Spec.PodSets[0].Template.Spec.Containers).To(gomega.ConsistOf(stateMount))
 				gomega.Expect(wlObj.Spec.PodSets[0].Template.Spec.Volumes).To(gomega.BeEmpty())
+			})
+		})
+	})
+
+	ginkgo.When("A StatefulSet uses a block volumeClaimTemplate as a volume device", func() {
+		ginkgo.It("Should create the ProvisioningRequest with the device dropped from the PodTemplate only", func() {
+			stateDevice := corev1.VolumeDevice{Name: "state", DevicePath: "/dev/state"}
+			backedDevice := corev1.VolumeDevice{Name: "backed", DevicePath: "/dev/backed"}
+			backedVolume := corev1.Volume{Name: "backed", PersistentVolumeClaim: &corev1.PersistentVolumeClaimVolumeSource{ClaimName: "backed"}}
+			ginkgo.By("Set up ClusterQueue and LocalQueue", func() {
+				cq = utiltestingapi.MakeClusterQueue("cluster-queue").
+					ResourceGroup(*utiltestingapi.MakeFlavorQuotas(rf1.Name).Resource(corev1.ResourceCPU, "1").Obj()).
+					AdmissionChecks(ac1Ref).
+					Obj()
+				behavioral.MustCreate(ctx, k8sClient, cq)
+				behavioral.ExpectClusterQueuesToBeActive(ctx, k8sClient, cq)
+
+				lq = utiltestingapi.MakeLocalQueue("queue", ns.Name).ClusterQueue(cq.Name).Obj()
+				behavioral.MustCreate(ctx, k8sClient, lq)
+				behavioral.ExpectLocalQueuesToBeActive(ctx, k8sClient, lq)
+			})
+
+			ginkgo.By("submit a StatefulSet whose container uses a block volumeClaimTemplate as a device", func() {
+				// The API server accepts the device without a matching volume in the pod template:
+				// StatefulSet validation adds the volumeClaimTemplate volumes only to a copy, and
+				// the StatefulSet controller adds them to each Pod it creates.
+				sts := testingstatefulset.MakeStatefulSet("sts", ns.Name).
+					Queue(lq.Name).
+					Replicas(1).
+					Request(corev1.ResourceCPU, "500m").
+					VolumeDevice(stateDevice).
+					VolumeDevice(backedDevice).
+					Volume(backedVolume).
+					VolumeClaimTemplate(corev1.PersistentVolumeClaim{
+						Name: "state",
+						Spec: corev1.PersistentVolumeClaimSpec{
+							AccessModes: []corev1.PersistentVolumeAccessMode{corev1.ReadWriteOnce},
+							VolumeMode:  new(corev1.PersistentVolumeBlock),
+							Resources: corev1.VolumeResourceRequirements{
+								Requests: corev1.ResourceList{corev1.ResourceStorage: resource.MustParse("1Gi")},
+							},
+						},
+					}).
+					Obj()
+				behavioral.MustCreate(ctx, k8sClient, sts)
+				ginkgo.DeferCleanup(func() {
+					behavioral.ExpectObjectToBeDeleted(ctx, k8sClient, sts, true)
+				})
+				wl1Key = types.NamespacedName{Name: workloadstatefulset.GetWorkloadName(sts.UID, sts.Name), Namespace: ns.Name}
+			})
+
+			ginkgo.By("await for the workload to have QuotaReserved", func() {
+				gomega.Eventually(func(g gomega.Gomega) {
+					g.Expect(k8sClient.Get(ctx, wl1Key, &wlObj)).Should(gomega.Succeed())
+					g.Expect(workload.Status(&wlObj)).To(gomega.Equal(workload.StatusQuotaReserved))
+				}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
+			})
+
+			ginkgo.By("await for the ProvisioningRequest to be created", func() {
+				provReqKey = types.NamespacedName{
+					Namespace: wl1Key.Namespace,
+					Name:      provisioning.ProvisioningRequestName(wl1Key.Name, ac1Ref, 1),
+				}
+				gomega.Eventually(func(g gomega.Gomega) {
+					g.Expect(k8sClient.Get(ctx, wl1Key, &wlObj)).Should(gomega.Succeed())
+					check := admissioncheck.FindAdmissionCheck(wlObj.Status.AdmissionChecks, ac1Ref)
+					g.Expect(check).NotTo(gomega.BeNil())
+					// Makes a timeout report the PodTemplate creation error instead of a NotFound for the ProvisioningRequest.
+					g.Expect(check.Message).NotTo(gomega.ContainSubstring("Error creating PodTemplate"))
+					g.Expect(k8sClient.Get(ctx, provReqKey, &createdRequest)).Should(gomega.Succeed())
+				}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
+			})
+
+			ginkgo.By("check the PodTemplate keeps only the backed device while the Workload keeps both", func() {
+				gomega.Expect(createdRequest.Spec.PodSets).To(gomega.HaveLen(1))
+				createdTemplate := &corev1.PodTemplate{}
+				templateKey := types.NamespacedName{
+					Namespace: createdRequest.Namespace,
+					Name:      createdRequest.Spec.PodSets[0].PodTemplateRef.Name,
+				}
+				gomega.Expect(k8sClient.Get(ctx, templateKey, createdTemplate)).Should(gomega.Succeed())
+				gomega.Expect(createdTemplate.Template.Spec.Containers).To(gomega.ConsistOf(
+					gomega.HaveField("VolumeDevices", gomega.ConsistOf(backedDevice)),
+				))
+				gomega.Expect(createdTemplate.Template.Spec.Volumes).To(gomega.ConsistOf(backedVolume))
+
+				gomega.Expect(k8sClient.Get(ctx, wl1Key, &wlObj)).Should(gomega.Succeed())
+				gomega.Expect(wlObj.Spec.PodSets).To(gomega.HaveLen(1))
+				gomega.Expect(wlObj.Spec.PodSets[0].Template.Spec.Containers).To(gomega.ConsistOf(
+					gomega.HaveField("VolumeDevices", gomega.ConsistOf(stateDevice, backedDevice)),
+				))
+				gomega.Expect(wlObj.Spec.PodSets[0].Template.Spec.Volumes).To(gomega.ConsistOf(backedVolume))
 			})
 		})
 	})
@@ -2339,10 +2726,18 @@ var _ = ginkgo.Describe("Provisioning with scheduling", ginkgo.Label("controller
 			ginkgo.By("check the sidecars get the placeholder image", func() {
 				createdTemplate := &corev1.PodTemplate{}
 				gomega.Expect(createdRequest.Spec.PodSets).To(gomega.HaveLen(1))
-				gomega.Expect(k8sClient.Get(ctx, types.NamespacedName{
+				templateKey := types.NamespacedName{
 					Namespace: createdRequest.Namespace,
 					Name:      createdRequest.Spec.PodSets[0].PodTemplateRef.Name,
-				}, createdTemplate)).To(gomega.Succeed())
+				}
+				gomega.Eventually(func(g gomega.Gomega) {
+					g.Expect(k8sClient.Get(ctx, templateKey, createdTemplate)).To(gomega.Succeed())
+					g.Expect(metav1.IsControlledBy(createdTemplate, &createdRequest)).To(
+						gomega.BeTrue(),
+						"expected PodTemplate to be controlled by ProvisioningRequest, got ownerReferences: %+v",
+						createdTemplate.OwnerReferences,
+					)
+				}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
 				container := func(name, image string) gomega.OmegaMatcher {
 					return gomega.And(gomega.HaveField("Name", name), gomega.HaveField("Image", image))
 				}

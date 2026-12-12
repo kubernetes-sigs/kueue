@@ -147,10 +147,25 @@ func TestBlockingPreemptionLimitEarlier(t *testing.T) {
 			b:    &BlockingPreemptionLimit{Limit: "z", RetryAt: &t1},
 			want: &BlockingPreemptionLimit{Limit: "z", RetryAt: &t1},
 		},
-		"tie keeps first": {
+		"equal RetryAt picks lexicographically first when first is smaller": {
 			a:    &BlockingPreemptionLimit{Limit: "a", RetryAt: &t1},
 			b:    &BlockingPreemptionLimit{Limit: "b", RetryAt: &t1},
 			want: &BlockingPreemptionLimit{Limit: "a", RetryAt: &t1},
+		},
+		"equal RetryAt picks lexicographically first when second is smaller": {
+			a:    &BlockingPreemptionLimit{Limit: "b", RetryAt: &t1},
+			b:    &BlockingPreemptionLimit{Limit: "a", RetryAt: &t1},
+			want: &BlockingPreemptionLimit{Limit: "a", RetryAt: &t1},
+		},
+		"both nil RetryAt picks lexicographically first when first is smaller": {
+			a:    &BlockingPreemptionLimit{Limit: "a"},
+			b:    &BlockingPreemptionLimit{Limit: "b"},
+			want: &BlockingPreemptionLimit{Limit: "a"},
+		},
+		"both nil RetryAt picks lexicographically first when second is smaller": {
+			a:    &BlockingPreemptionLimit{Limit: "b"},
+			b:    &BlockingPreemptionLimit{Limit: "a"},
+			want: &BlockingPreemptionLimit{Limit: "a"},
 		},
 	}
 
@@ -158,6 +173,75 @@ func TestBlockingPreemptionLimitEarlier(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			if diff := cmp.Diff(tc.want, tc.a.Earlier(tc.b)); diff != "" {
 				t.Errorf("Earlier() (-want,+got):\n%s", diff)
+			}
+		})
+	}
+}
+
+func TestBlockingPreemptionLimitStricter(t *testing.T) {
+	t1 := time.Date(2026, time.January, 1, 0, 0, 10, 0, time.UTC)
+	t2 := time.Date(2026, time.January, 1, 0, 0, 20, 0, time.UTC)
+
+	cases := map[string]struct {
+		a    *BlockingPreemptionLimit
+		b    *BlockingPreemptionLimit
+		want *BlockingPreemptionLimit
+	}{
+		"both nil": {},
+		"first nil returns second": {
+			b:    &BlockingPreemptionLimit{Limit: "b", RetryAt: &t1},
+			want: &BlockingPreemptionLimit{Limit: "b", RetryAt: &t1},
+		},
+		"second nil returns first": {
+			a:    &BlockingPreemptionLimit{Limit: "a", RetryAt: &t1},
+			want: &BlockingPreemptionLimit{Limit: "a", RetryAt: &t1},
+		},
+		"nil RetryAt beats finite RetryAt on first": {
+			a:    &BlockingPreemptionLimit{Limit: "z"},
+			b:    &BlockingPreemptionLimit{Limit: "a", RetryAt: &t2},
+			want: &BlockingPreemptionLimit{Limit: "z"},
+		},
+		"nil RetryAt beats finite RetryAt on second": {
+			a:    &BlockingPreemptionLimit{Limit: "a", RetryAt: &t2},
+			b:    &BlockingPreemptionLimit{Limit: "z"},
+			want: &BlockingPreemptionLimit{Limit: "z"},
+		},
+		"later RetryAt wins when first is later": {
+			a:    &BlockingPreemptionLimit{Limit: "z", RetryAt: &t2},
+			b:    &BlockingPreemptionLimit{Limit: "a", RetryAt: &t1},
+			want: &BlockingPreemptionLimit{Limit: "z", RetryAt: &t2},
+		},
+		"later RetryAt wins when second is later": {
+			a:    &BlockingPreemptionLimit{Limit: "a", RetryAt: &t1},
+			b:    &BlockingPreemptionLimit{Limit: "z", RetryAt: &t2},
+			want: &BlockingPreemptionLimit{Limit: "z", RetryAt: &t2},
+		},
+		"equal RetryAt picks lexicographically first when first is smaller": {
+			a:    &BlockingPreemptionLimit{Limit: "a", RetryAt: &t1},
+			b:    &BlockingPreemptionLimit{Limit: "b", RetryAt: &t1},
+			want: &BlockingPreemptionLimit{Limit: "a", RetryAt: &t1},
+		},
+		"equal RetryAt picks lexicographically first when second is smaller": {
+			a:    &BlockingPreemptionLimit{Limit: "b", RetryAt: &t1},
+			b:    &BlockingPreemptionLimit{Limit: "a", RetryAt: &t1},
+			want: &BlockingPreemptionLimit{Limit: "a", RetryAt: &t1},
+		},
+		"both nil RetryAt picks lexicographically first when first is smaller": {
+			a:    &BlockingPreemptionLimit{Limit: "a"},
+			b:    &BlockingPreemptionLimit{Limit: "b"},
+			want: &BlockingPreemptionLimit{Limit: "a"},
+		},
+		"both nil RetryAt picks lexicographically first when second is smaller": {
+			a:    &BlockingPreemptionLimit{Limit: "b"},
+			b:    &BlockingPreemptionLimit{Limit: "a"},
+			want: &BlockingPreemptionLimit{Limit: "a"},
+		},
+	}
+
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			if diff := cmp.Diff(tc.want, tc.a.Stricter(tc.b)); diff != "" {
+				t.Errorf("Stricter() (-want,+got):\n%s", diff)
 			}
 		})
 	}

@@ -44,7 +44,6 @@ import (
 	utiltesting "sigs.k8s.io/kueue/pkg/util/testing"
 	"sigs.k8s.io/kueue/pkg/workload"
 	"sigs.k8s.io/kueue/pkg/workload/concurrentadmission"
-	workloadevict "sigs.k8s.io/kueue/pkg/workload/evict"
 	workloadpatching "sigs.k8s.io/kueue/pkg/workload/patching"
 	"sigs.k8s.io/kueue/pkg/workloadslicing"
 )
@@ -96,7 +95,7 @@ func ExpectWorkloadsToHaveQuotaReservationByKey(ctx context.Context, k8sClient c
 }
 
 func FilterEvictedWorkloads(ctx context.Context, k8sClient client.Client, wls ...*kueue.Workload) []*kueue.Workload {
-	return filterWorkloads(ctx, k8sClient, workloadevict.IsEvicted, wls...)
+	return filterWorkloads(ctx, k8sClient, workload.IsEvicted, wls...)
 }
 
 func filterWorkloads(ctx context.Context, k8sClient client.Client, filter func(*kueue.Workload) bool, wls ...*kueue.Workload) []*kueue.Workload {
@@ -404,7 +403,7 @@ func ExpectWorkloadsToBeEvictedByKeys(ctx context.Context, k8sClient client.Clie
 		for i, wlKey := range wlKeys {
 			wl := &kueue.Workload{}
 			g.Expect(k8sClient.Get(ctx, wlKey, wl)).To(gomega.Succeed())
-			if workloadevict.IsEvicted(wl) {
+			if workload.IsEvicted(wl) {
 				evicted = append(evicted, wlKey)
 			}
 			wlObjects[i] = wl
@@ -422,7 +421,7 @@ func ExpectWorkloadsNotEvictedConsistently(ctx context.Context, k8sClient client
 			g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(wl), got)).To(gomega.Succeed())
 			wlObjects[i] = got
 			g.Expect(got.Status.Admission).NotTo(gomega.BeNil())
-			g.Expect(workloadevict.IsEvicted(got)).To(gomega.BeFalse())
+			g.Expect(workload.IsEvicted(got)).To(gomega.BeFalse())
 		}
 	}, ConsistentDuration, ShortInterval).Should(gomega.Succeed(), AssertMsg("Workload was unexpectedly evicted or not admitted", wlObjects...))
 }
@@ -704,7 +703,7 @@ func DeleteWorkloadSliceAndAwaitDeletion(ctx context.Context, k8sClient client.C
 		if controllerutil.RemoveFinalizer(wl, kueue.ResourceInUseFinalizerName) {
 			g.Expect(client.IgnoreNotFound(k8sClient.Update(ctx, wl))).To(gomega.Succeed())
 		}
-		g.Expect(apierrors.IsNotFound(k8sClient.Get(ctx, key, wl))).To(gomega.BeTrue())
+		g.Expect(k8sClient.Get(ctx, key, wl)).To(utiltesting.BeNotFoundError())
 	}, Timeout, Interval).Should(gomega.Succeed())
 }
 

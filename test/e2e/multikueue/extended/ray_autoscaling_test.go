@@ -302,7 +302,7 @@ func runRayJobAutoscalingTest(
 		Queue(managerLq.Name).
 		WithSubmissionMode(rayv1.K8sJobMode).
 		EnableInTreeAutoscaling().
-		Entrypoint("python -c \"import time; time.sleep(3600)\"").
+		Entrypoint(`python -c "import time; time.sleep(3600)"`).
 		RayStartParam(rayv1.HeadNode, "num-cpus", "0").
 		RayStartParam(rayv1.WorkerNode, "resources", fmt.Sprintf(`'{%q: 1}'`, workerResource)).
 		RequestAndLimit(rayv1.HeadNode, corev1.ResourceCPU, "750m").
@@ -989,7 +989,7 @@ func runRayJobSliceReplacedBeforeAdoptionTest(
 		Queue(managerLq.Name).
 		WithSubmissionMode(rayv1.K8sJobMode).
 		EnableInTreeAutoscaling().
-		Entrypoint("python -c \"import time; time.sleep(3600)\"").
+		Entrypoint(`python -c "import time; time.sleep(3600)"`).
 		RayStartParam(rayv1.HeadNode, "num-cpus", "0").
 		RayStartParam(rayv1.WorkerNode, "resources", fmt.Sprintf(`'{%q: 1}'`, workerResource)).
 		RequestAndLimit(rayv1.HeadNode, corev1.ResourceCPU, "750m").
