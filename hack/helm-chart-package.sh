@@ -81,12 +81,44 @@ ${HELM} dependency build "${PRIORITY_BOOSTER_CHART_DIR}"
 ${HELM} package --app-version "${GIT_TAG}" "${KUEUE_CHART_DIR}" -d "${PRIORITY_BOOSTER_CHART_DIR}/charts"
 ${HELM} package --version "${chart_version}" --app-version "${GIT_TAG}" "${PRIORITY_BOOSTER_CHART_DIR}" -d "${DEST_CHART_DIR}"
 
+# push_chart pushes the chart archive $1 named $2, retrying on the registry errors
+# listed in REGISTRY_RETRIABLE_ERRORS. When DIGEST_DIR is set, it also writes the
+# digest that helm push prints to DIGEST_DIR/chart-<name>.digest.
+push_chart() {
+  local archive="$1"
+  local chart_name="$2"
+  local log digest
+  local -a push=(./hack/testing/retry.sh
+    --stream
+    --continue-if "grep -qiE '(${REGISTRY_RETRIABLE_ERRORS})' {output}"
+    -- "${HELM}" push "${archive}" "oci://${HELM_CHART_REPO}")
+
+  if [[ -z "${DIGEST_DIR:-}" ]]; then
+    "${push[@]}"
+    return
+  fi
+
+  # retry.sh --stream forwards the helm output to stderr; keep a copy to read the digest from.
+  log=$(mktemp)
+  if ! "${push[@]}" 2>"${log}"; then
+    cat "${log}" >&2
+    rm -f "${log}"
+    return 1
+  fi
+  cat "${log}"
+  digest=$(sed -n 's/^Digest: \(sha256:[0-9a-f]\{64\}\)[[:space:]]*$/\1/p' "${log}" | tail -n 1)
+  rm -f "${log}"
+  if [[ -z "${digest}" ]]; then
+    echo "helm push of ${chart_name} succeeded but printed no digest" >&2
+    return 1
+  fi
+  mkdir -p "${DIGEST_DIR}"
+  echo "${digest}" > "${DIGEST_DIR}/chart-${chart_name}.digest"
+}
+
 if [ "$HELM_CHART_PUSH" = "true" ]; then
   : "${REGISTRY_RETRIABLE_ERRORS:?must be set and nonempty when pushing}"
   for chart in kueue kueue-populator kueue-priority-booster; do
-    ./hack/testing/retry.sh \
-      --stream \
-      --continue-if "grep -qiE '(${REGISTRY_RETRIABLE_ERRORS})' {output}" \
-      -- "${HELM}" push "${DEST_CHART_DIR}/${chart}-${chart_version}.tgz" "oci://${HELM_CHART_REPO}"
+    push_chart "${DEST_CHART_DIR}/${chart}-${chart_version}.tgz" "${chart}"
   done
 fi
