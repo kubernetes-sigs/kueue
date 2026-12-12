@@ -1701,19 +1701,23 @@ const (
 	WaitForPodsReadyEventUpdated WaitForPodsReadyEvent = "Updated"
 	// WaitForPodsReadyEventCleared means the Workload's WaitForPodsReady configuration was removed.
 	WaitForPodsReadyEventCleared WaitForPodsReadyEvent = "Cleared"
+	// WaitForPodsReadyEventInvalid means the object's WaitForPodsReady annotation is invalid and was
+	// ignored, leaving the Workload's WaitForPodsReady unchanged.
+	WaitForPodsReadyEventInvalid WaitForPodsReadyEvent = "Invalid"
 )
 
 // SyncWaitForPodsReady migrates the WaitForPodsReady configuration from the given
 // object into the workload spec, in memory only; it does not persist the changes to the API server.
 // The legacy wait-for-pods-ready annotation is deleted from the workload if present.
 // It returns persist=true when the workload must be written back and the kind of event the change
-// warrants: WaitForPodsReadyEventUpdated or WaitForPodsReadyEventCleared, or WaitForPodsReadyEventNone
-// when the change is silent (for example removing an annotation that is redundant with the spec).
+// warrants: WaitForPodsReadyEventUpdated or WaitForPodsReadyEventCleared, WaitForPodsReadyEventInvalid
+// when the object's annotation is invalid and was ignored, or WaitForPodsReadyEventNone when the change
+// is silent (for example removing an annotation that is redundant with the spec).
 func SyncWaitForPodsReady(ctx context.Context, obj client.Object, wl *kueue.Workload) (persist bool, event WaitForPodsReadyEvent) {
 	desiredCfg, err := waitforpodsready.ParseValidWaitForPodsReady(obj)
 	if err != nil {
 		ctrl.LoggerFrom(ctx).V(3).Info("Invalid WaitForPodsReady annotation; leaving workload WaitForPodsReady unchanged", "error", err)
-		return false, WaitForPodsReadyEventNone
+		return false, WaitForPodsReadyEventInvalid
 	}
 
 	// Remove the legacy annotation as the configuration moves to the workload spec.
@@ -1741,6 +1745,11 @@ func SyncWaitForPodsReady(ctx context.Context, obj client.Object, wl *kueue.Work
 // resulting workload spec. WaitForPodsReadyEventUpdated implies wl.Spec.WaitForPodsReady is set.
 func RecordWaitForPodsReadyUpdateEvent(r events.EventRecorder, obj client.Object, wl *kueue.Workload, event WaitForPodsReadyEvent) {
 	switch event {
+	case WaitForPodsReadyEventInvalid:
+		// Parse again for the reason; obj is unchanged since SyncWaitForPodsReady rejected it.
+		_, err := waitforpodsready.ParseValidWaitForPodsReady(obj)
+		r.Eventf(obj, nil, corev1.EventTypeWarning, ReasonInvalidWaitForPodsReady, ReasonInvalidWaitForPodsReady,
+			"Ignored invalid WaitForPodsReady annotation: %v", err)
 	case WaitForPodsReadyEventCleared:
 		r.Eventf(obj, nil, corev1.EventTypeNormal, ReasonUpdatedWorkload, ReasonUpdatedWorkload,
 			"Cleared workload WaitForPodsReady")

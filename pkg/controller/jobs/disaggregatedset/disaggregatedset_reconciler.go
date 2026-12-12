@@ -335,6 +335,9 @@ func (r *Reconciler) updateWorkload(ctx context.Context, ds *disaggregatedsetv1.
 	}
 
 	if !shouldUpdate {
+		if waitForPodsReadyEvent == jobframework.WaitForPodsReadyEventInvalid {
+			jobframework.RecordWaitForPodsReadyUpdateEvent(r.record, ds, wl, waitForPodsReadyEvent)
+		}
 		return nil
 	}
 	if err := r.client.Update(ctx, wl); err != nil {
