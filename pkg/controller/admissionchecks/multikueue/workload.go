@@ -738,12 +738,21 @@ func (w *wlReconciler) reconcileGroup(ctx context.Context, group *wlGroup) (reco
 		return w.reconcileRemoteFinished(ctx, log, group, acs, remote, remoteFinishedCond)
 	}
 
-	// 4. Handle workload eviction
+	// 4a. Workload evicted on manager cluster
+	if workload.IsEvicted(group.local) {
+		if hasRemote, result, err := w.reconcileManagerEviction(ctx, log, group); hasRemote {
+			// Return so that step 5 does not delete a remote that the worker deactivated but
+			// has not evicted yet: its spec.active is then out of sync with the local workload.
+			return result, err
+		}
+	}
+
+	// 4b. Workload evicted on worker cluster
 	remoteEvictCond, evictedRemote := group.bestMatchByCondition(kueue.WorkloadEvicted)
 	if remoteEvictCond != nil {
 		log = log.WithValues("remote", evictedRemote, "remoteWorkload", klog.KObj(group.remotes[evictedRemote]))
 		ctx = ctrl.LoggerInto(ctx, log)
-		if done, result, err := w.reconcileRemoteEviction(ctx, log, group, acs, evictedRemote, remoteEvictCond); done {
+		if done, result, err := w.reconcileRemoteEviction(ctx, group, acs, evictedRemote, remoteEvictCond); done {
 			return result, err
 		}
 	}
@@ -910,44 +919,80 @@ func (w *wlReconciler) reconcileRemoteFinished(
 	return reconcile.Result{}, workload.Finish(ctx, w.client, group.local, remoteFinishedCond.Reason, remoteFinishedCond.Message, w.clock)
 }
 
-// reconcileRemoteEviction handles a workload whose remote workload is evicted.
-// When the workload is also evicted on the manager cluster, it syncs the remote job
-// status. When the admission check is Ready, it resets the check to Retry so that
-// the workload is admitted again.
+// reconcileManagerEviction propagates an eviction on the manager cluster to the remote
+// workloads. A remote that its worker has not evicted yet gets DeactivationTarget, so
+// that the worker evicts it if it is admitted, and never admits it if it is pending.
+// For a remote that its worker has evicted, it syncs the remote job, so that the worker
+// stops the job and its status reaches the local job. It reports whether the group has
+// any remote workload.
+func (w *wlReconciler) reconcileManagerEviction(ctx context.Context, log klog.Logger, group *wlGroup) (bool, reconcile.Result, error) {
+	evictedCond := apimeta.FindStatusCondition(group.local.Status.Conditions, kueue.WorkloadEvicted)
+	var (
+		hasRemote bool
+		result    reconcile.Result
+		errs      []error
+	)
+	for rem, remWl := range group.remotes {
+		if remWl == nil {
+			continue
+		}
+		hasRemote = true
+		remoteCl := group.remoteClients[rem].getClient()
+
+		if !workload.IsEvicted(remWl) {
+			if err := workloadpatching.PatchAdmissionStatus(ctx, remoteCl, remWl, w.clock, func(remWl *kueue.Workload) (bool, error) {
+				return workload.SetDeactivationTarget(
+					remWl,
+					kueue.WorkloadEvictedOnManagerCluster,
+					api.TruncateConditionMessage(fmt.Sprintf("Evicted on manager: %s", evictedCond.Message)),
+				), nil
+			}); err != nil {
+				errs = append(errs, fmt.Errorf("deactivating remote workload on worker cluster %q: %w", rem, err))
+			}
+			continue
+		}
+
+		exists, err := jobframework.ValidateRemoteObjectOwnership(ctx, remoteCl, group.controllerKey, group.jobAdapter.GVK(), w.origin)
+		if err != nil {
+			errs = append(errs, fmt.Errorf("validating remote controller object on worker cluster %q: %w", rem, err))
+			continue
+		}
+		// A remote workload that the worker evicted before admitting it has no remote job.
+		// Do not create one for a workload that is evicted on the manager.
+		if !exists {
+			continue
+		}
+		deferred, err := group.jobAdapter.SyncJob(ctx, w.client, remoteCl, group.controllerKey, group.local.Name, w.origin)
+		if err != nil {
+			errs = append(errs, fmt.Errorf("syncing remote controller object on worker cluster %q: %w", rem, err))
+			continue
+		}
+		if deferred {
+			// Eviction re-suspended the local Job; requeue short to retry the
+			// status sync instead of dropping it. See syncDeferredRequeueAfter.
+			log.V(3).Info("Sync deferred until local job is unsuspended; requeuing on short timer", "workerCluster", rem)
+			result.RequeueAfter = syncDeferredRequeueAfter
+		}
+	}
+	return hasRemote, result, errors.Join(errs...)
+}
+
+// reconcileRemoteEviction handles a workload whose remote workload is evicted on its
+// worker cluster while the workload is not evicted on the manager cluster. When the
+// admission check is Ready, it resets the check to Retry so that the workload is
+// admitted again.
 // Returns done=true when reconciliation should stop.
 func (w *wlReconciler) reconcileRemoteEviction(
 	ctx context.Context,
-	log klog.Logger,
 	group *wlGroup,
 	acs *kueue.AdmissionCheckState,
 	evictedRemote string,
 	remoteEvictCond *metav1.Condition,
 ) (done bool, result reconcile.Result, retErr error) {
-	remoteCl := group.remoteClients[evictedRemote].getClient()
 	remoteWl := group.remotes[evictedRemote]
 	defer func() {
 		retErr = utillogging.ErrorWithValues(retErr, "workerCluster", evictedRemote, "remoteWorkload", klog.KObj(remoteWl))
 	}()
-
-	// workload evicted on manager cluster
-	if workload.IsEvicted(group.local) {
-		if _, err := jobframework.ValidateRemoteObjectOwnership(ctx, remoteCl, group.controllerKey, group.jobAdapter.GVK(), w.origin); err != nil {
-			return true, reconcile.Result{}, fmt.Errorf("validating remote controller object on worker cluster %q: %w", evictedRemote, err)
-		}
-
-		deferred, err := group.jobAdapter.SyncJob(ctx, w.client, remoteCl, group.controllerKey, group.local.Name, w.origin)
-		if err != nil {
-			// We'll retry this in the next reconciling.
-			return true, reconcile.Result{}, fmt.Errorf("syncing remote controller object on worker cluster %q: %w", evictedRemote, err)
-		}
-		if deferred {
-			// Eviction re-suspended the local Job; requeue short to retry the
-			// status sync instead of dropping it. See syncDeferredRequeueAfter.
-			log.V(3).Info("Sync deferred until local job is unsuspended; requeuing on short timer")
-			return true, reconcile.Result{RequeueAfter: syncDeferredRequeueAfter}, nil
-		}
-		return true, reconcile.Result{}, nil
-	}
 
 	if acs.State == kueue.CheckStateReady {
 		// workload evicted on worker cluster
