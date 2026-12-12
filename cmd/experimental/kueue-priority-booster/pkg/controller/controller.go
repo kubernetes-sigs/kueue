@@ -126,13 +126,11 @@ func (r *PriorityBoostReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 	var requeueAfter time.Duration
 	if r.workloadInScope(&wl) {
 		newBoost, requeueAfter = r.computeBoost(&wl)
-	} else {
+	} else if !hasNegativeBoostAnnotation(&wl) {
 		// Preserve manual boosts and skip Workloads that have no boost.
-		n, err := strconv.ParseInt(wl.Annotations[constants.PriorityBoostAnnotationKey], 10, 64)
-		if err != nil || n >= 0 {
-			return ctrl.Result{}, nil
-		}
+		return ctrl.Result{}, nil
 	}
+
 	// Skip Patch only when the annotation already matches computeBoost's target. Do not use
 	// requeueAfter != 0 alone: while admitted inside timeSharingInterval, newBoost is 0 and
 	// requeueAfter is positive, but a stale non-empty annotation must still be cleared.
@@ -174,6 +172,12 @@ func (r *PriorityBoostReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 	}
 
 	return ctrl.Result{RequeueAfter: requeueAfter}, nil
+}
+
+// hasNegativeBoostAnnotation reports whether the annotation holds a valid negative boost.
+func hasNegativeBoostAnnotation(wl *kueue.Workload) bool {
+	n, err := strconv.ParseInt(wl.Annotations[constants.PriorityBoostAnnotationKey], 10, 64)
+	return err == nil && n < 0
 }
 
 // hasDesiredNegativeBoostValue reports whether the workload's current annotation already
