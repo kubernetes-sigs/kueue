@@ -556,7 +556,7 @@ func (s *Scheduler) processEntry(
 		return
 	}
 
-	if mode == flavorassigner.Preempt && s.blockPreempt(log, e, snapshot, cq) {
+	if mode == flavorassigner.Preempt && s.blockPreempt(ctx, log, e, snapshot, cq) {
 		return
 	}
 
@@ -657,10 +657,10 @@ func deferRefilledEntry(log logr.Logger, e *entry, mode flavorassigner.FlavorAss
 // blockPreempt reports whether an entry in Preempt mode cannot issue
 // preemptions, because there are no preemption candidates or its
 // preemption gate is closed.
-func (s *Scheduler) blockPreempt(log logr.Logger, e *entry, snapshot *schdcache.Snapshot, cq *schdcache.ClusterQueueSnapshot) bool {
+func (s *Scheduler) blockPreempt(ctx context.Context, log logr.Logger, e *entry, snapshot *schdcache.Snapshot, cq *schdcache.ClusterQueueSnapshot) bool {
 	if len(e.preemptionTargets) == 0 {
 		e.requeueReason = qcache.RequeueReasonPreemptionNoCandidates
-		e.quotaReservedReason = kueue.WorkloadQuotaReservedReasonWaitingForQuota
+		e.quotaReservedReason = determineReasonForBlockedPreemption(ctx, log, e, snapshot, cq)
 		s.reserveCapacityForUnreclaimablePreempt(log, e, snapshot, cq)
 		return true
 	}
@@ -672,6 +672,32 @@ func (s *Scheduler) blockPreempt(log logr.Logger, e *entry, snapshot *schdcache.
 		return true
 	}
 	return false
+}
+
+// determineReasonForBlockedPreemption explains why a workload with no eligible
+// preemption targets is waiting.
+func determineReasonForBlockedPreemption(ctx context.Context, log logr.Logger, e *entry, snapshot *schdcache.Snapshot, cq *schdcache.ClusterQueueSnapshot) string {
+	// updateAssignmentIfNeeded checks fit after simulating earlier preemptions
+	// and treats device conflicts as a topology fit failure. For the status
+	// reason, those victims still hold quota and devices are checked separately.
+	switch e.checkFits(log, snapshot, cq, nil) {
+	case schdcache.FitsCheckNoTAS:
+		// Quota fits, but the topology domains lack capacity.
+		return kueue.WorkloadQuotaReservedReasonTopologyPlacementFailed
+	case schdcache.FitsCheckOk:
+		// Capacity checks do not cover planner constraints such as spreading.
+		if !e.assignment.HasTopologyPlacementFailure() {
+			return kueue.WorkloadQuotaReservedReasonWaitingForQuota
+		}
+		// A device conflict must not be reported as a topology constraint.
+		if features.Enabled(features.KueueDRADeviceFeasibility) && !e.devicesFit(ctx, log, snapshot, cq, nil) {
+			return kueue.WorkloadQuotaReservedReasonWaitingForQuota
+		}
+		return kueue.WorkloadQuotaReservedReasonTopologyPlacementFailed
+	default:
+		// An actual quota shortage takes precedence over topology.
+		return kueue.WorkloadQuotaReservedReasonWaitingForQuota
+	}
 }
 
 // deferUntilPreemptionsComplete keeps an entry in DeferredFit mode pending

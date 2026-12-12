@@ -2825,6 +2825,28 @@ func TestScheduleMixedClusterQueuePreemptionAndContention(t *testing.T) {
 	overlapPreemptorWAS := makeWL("preemptor-was", "lq-was", 10, "shared", "4")
 	overlapPreemptorNative := makeWL("preemptor-native", "lq-native", 5, "shared", "4")
 
+	// An incumbent holds one shared node. A second shared node lets an
+	// earlier entry consume the remaining cohort quota without freeing it.
+	sharedHolder := admittedExistingWL(
+		makeWL("holder", "lq-native", 100, "shared", "4"),
+		admSharedNative4,
+	)
+	nativeBoundToHeldNode := contNativeLow.Clone()
+	nativeBoundToHeldNode.Obj().Spec.PodSets[0].Template.Spec.NodeSelector[corev1.LabelHostname] = "x-shared"
+	wasBoundToFreeNode := contWASHigh.Clone()
+	wasBoundToFreeNode.Obj().Spec.PodSets[0].Template.Spec.NodeSelector[corev1.LabelHostname] = "x-shared-free"
+	victimOnOtherSharedNode := admittedExistingWL(
+		makeWL("victim", "lq-was", 1, "shared", "2"),
+		makeAdmission("cq-was", "tas-shared", "x-shared-free", "2"),
+	)
+	noPreemption := makeCQsWithQuota("4", "4", "4", "4")
+	for i := range noPreemption {
+		noPreemption[i].Spec.Preemption = &kueue.ClusterQueuePreemption{
+			WithinClusterQueue:  kueue.PreemptionPolicyNever,
+			ReclaimWithinCohort: kueue.PreemptionPolicyNever,
+		}
+	}
+
 	cases := map[string]tasScheduleTestCase{
 		"separate flavors: native and WAS CQs independently preempt their own victims in one cycle": {
 			featureGates:    deepGates,
@@ -2894,7 +2916,7 @@ func TestScheduleMixedClusterQueuePreemptionAndContention(t *testing.T) {
 			wantWorkloads: []kueue.Workload{
 				waitingWL(
 					contNativeLow,
-					kueue.WorkloadQuotaReservedReasonWaitingForQuota,
+					kueue.WorkloadQuotaReservedReasonTopologyPlacementFailed,
 					`couldn't assign flavors to pod set main: topology "tas-single-level" doesn't allow to fit any of 1 pod(s); all pods must fit in a single "kubernetes.io/hostname" topology domain. Total nodes: 1; excluded: resource "cpu": 1`,
 					"4",
 				),
@@ -2907,7 +2929,7 @@ func TestScheduleMixedClusterQueuePreemptionAndContention(t *testing.T) {
 			wantEvents: []utiltesting.EventRecord{
 				utiltesting.MakeEventRecord("default", "wl-was", "QuotaReserved", corev1.EventTypeNormal).Obj(),
 				utiltesting.MakeEventRecord("default", "wl-was", "Admitted", corev1.EventTypeNormal).Obj(),
-				utiltesting.MakeEventRecord("default", "wl-native", kueue.WorkloadQuotaReservedReasonWaitingForQuota, corev1.EventTypeWarning).Obj(),
+				utiltesting.MakeEventRecord("default", "wl-native", kueue.WorkloadQuotaReservedReasonTopologyPlacementFailed, corev1.EventTypeWarning).Obj(),
 			},
 		},
 		"shared flavor TAS contention: higher-priority native workload admits and lower-priority WAS workload waits": {
@@ -2936,6 +2958,111 @@ func TestScheduleMixedClusterQueuePreemptionAndContention(t *testing.T) {
 				utiltesting.MakeEventRecord("default", "wl-native", "QuotaReserved", corev1.EventTypeNormal).Obj(),
 				utiltesting.MakeEventRecord("default", "wl-native", "Admitted", corev1.EventTypeNormal).Obj(),
 				utiltesting.MakeEventRecord("default", "wl-was", kueue.WorkloadQuotaReservedReasonWaitingForQuota, corev1.EventTypeWarning).Obj(),
+			},
+		},
+		"WAS reports a topology failure when quota fits and there is no preemption target": {
+			featureGates:    deepGates,
+			nodes:           nodes,
+			topologies:      []kueue.Topology{topology},
+			resourceFlavors: resourceFlavors,
+			clusterQueues:   noPreemption,
+			workloads:       []kueue.Workload{*sharedHolder.Clone().Obj(), *contWASLow.Clone().Obj()},
+			wantWorkloads: []kueue.Workload{
+				*sharedHolder.Clone().Obj(),
+				waitingWL(
+					contWASLow,
+					kueue.WorkloadQuotaReservedReasonTopologyPlacementFailed,
+					"couldn't assign flavors to pod set main: pod: default/virtual-wl-was-main-0-8baf4, failure reason: 0/3 nodes are available: 1 Insufficient cpu, 2 node(s) didn't match Pod's node affinity/selector.",
+					"4",
+				),
+			},
+			wantInadmissibleLeft: map[kueue.ClusterQueueReference][]workload.Reference{
+				"cq-was": {"default/wl-was"},
+			},
+			eventCmpOpts: cmp.Options{eventIgnoreMessage},
+			wantEvents: []utiltesting.EventRecord{
+				utiltesting.MakeEventRecord("default", "wl-was", kueue.WorkloadQuotaReservedReasonTopologyPlacementFailed, corev1.EventTypeWarning).Obj(),
+			},
+		},
+		"native preemptor reports a quota shortage after an earlier entry reserves the remaining quota": {
+			featureGates:    deepGates,
+			nodes:           append([]corev1.Node{makeNode("x-shared-free", "shared", "4")}, nodes...),
+			topologies:      []kueue.Topology{topology},
+			resourceFlavors: resourceFlavors,
+			clusterQueues:   noPreemption,
+			workloads: []kueue.Workload{
+				*sharedHolder.Clone().Obj(),
+				*nativeBoundToHeldNode.Clone().Obj(),
+				*wasBoundToFreeNode.Clone().Obj(),
+			},
+			wantNewAssignments: map[workload.Reference]kueue.Admission{
+				"default/wl-was": makeAdmission("cq-was", "tas-shared", "x-shared-free", "4"),
+			},
+			wantWorkloads: []kueue.Workload{
+				*sharedHolder.Clone().Obj(),
+				waitingWL(
+					nativeBoundToHeldNode,
+					kueue.WorkloadQuotaReservedReasonWaitingForQuota,
+					`couldn't assign flavors to pod set main: topology "tas-single-level" doesn't allow to fit any of 1 pod(s); all pods must fit in a single "kubernetes.io/hostname" topology domain. Total nodes: 2; excluded: nodeSelector: 1, resource "cpu": 1`,
+					"4",
+				),
+				newlyAdmittedWL(wasBoundToFreeNode, "cq-was", makeAdmission("cq-was", "tas-shared", "x-shared-free", "4")),
+			},
+			wantInadmissibleLeft: map[kueue.ClusterQueueReference][]workload.Reference{
+				"cq-native": {"default/wl-native"},
+			},
+			eventCmpOpts: cmp.Options{eventIgnoreMessage},
+			wantEvents: []utiltesting.EventRecord{
+				utiltesting.MakeEventRecord("default", "wl-was", "QuotaReserved", corev1.EventTypeNormal).Obj(),
+				utiltesting.MakeEventRecord("default", "wl-was", "Admitted", corev1.EventTypeNormal).Obj(),
+				utiltesting.MakeEventRecord("default", "wl-native", kueue.WorkloadQuotaReservedReasonWaitingForQuota, corev1.EventTypeWarning).Obj(),
+			},
+		},
+		"native preemptor counts quota still held by an earlier WAS preemption victim": {
+			featureGates:    deepGates,
+			nodes:           append([]corev1.Node{makeNode("x-shared-free", "shared", "4")}, nodes...),
+			topologies:      []kueue.Topology{topology},
+			resourceFlavors: resourceFlavors,
+			clusterQueues:   makeCQsWithQuota("4", "4", "6", "6"),
+			workloads: []kueue.Workload{
+				*sharedHolder.Clone().Obj(),
+				*victimOnOtherSharedNode.Clone().Obj(),
+				*nativeBoundToHeldNode.Clone().Obj(),
+				*wasBoundToFreeNode.Clone().Obj(),
+			},
+			wantWorkloads: []kueue.Workload{
+				*sharedHolder.Clone().Obj(),
+				preemptedVictimWL(
+					victimOnOtherSharedNode,
+					kueue.InClusterQueueReason,
+					"Preempted to accommodate a workload (UID: wl-was-uid, JobUID: wl-was-job-uid) due to prioritization in the ClusterQueue; preemptor path: /mixed-cohort/cq-was; preemptee path: /mixed-cohort/cq-was",
+				),
+				waitingWL(
+					nativeBoundToHeldNode,
+					kueue.WorkloadQuotaReservedReasonWaitingForQuota,
+					"couldn't assign flavors to pod set main: insufficient unused quota for cpu in flavor tas-shared, 2 more needed, skipping flavor tas-native as it is not found in the nomination mapping for resource cpu",
+					"4",
+				),
+				waitingWL(
+					wasBoundToFreeNode,
+					kueue.WorkloadQuotaReservedReasonWaitingForPreemptedWorkloads,
+					"couldn't assign flavors to pod set main: pod: default/virtual-wl-was-main-0-8baf4, failure reason: 0/4 nodes are available: 1 Insufficient cpu, 3 node(s) didn't match Pod's node affinity/selector.. Pending the preemption of 1 workload(s)",
+					"4",
+				),
+			},
+			wantLeft: map[kueue.ClusterQueueReference][]workload.Reference{
+				"cq-was": {"default/wl-was"},
+			},
+			wantInadmissibleLeft: map[kueue.ClusterQueueReference][]workload.Reference{
+				"cq-native": {"default/wl-native"},
+			},
+			eventCmpOpts: cmp.Options{eventIgnoreMessage},
+			wantEvents: []utiltesting.EventRecord{
+				utiltesting.MakeEventRecord("default", "victim", "EvictedDueToPreempted", corev1.EventTypeNormal).Obj(),
+				utiltesting.MakeEventRecord("default", "victim", "Preempted", corev1.EventTypeNormal).Obj(),
+				utiltesting.MakeEventRecord("default", "wl-was", "PreemptedWorkload", corev1.EventTypeNormal).Obj(),
+				utiltesting.MakeEventRecord("default", "wl-was", kueue.WorkloadQuotaReservedReasonWaitingForPreemptedWorkloads, corev1.EventTypeWarning).Obj(),
+				utiltesting.MakeEventRecord("default", "wl-native", kueue.WorkloadQuotaReservedReasonWaitingForQuota, corev1.EventTypeWarning).Obj(),
 			},
 		},
 		"shared flavor preemption: WAS preemptor preempts both a native victim and a WAS victim": {
