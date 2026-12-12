@@ -33,6 +33,7 @@ import (
 	kueue "sigs.k8s.io/kueue/apis/kueue/v1beta2"
 	qcache "sigs.k8s.io/kueue/pkg/cache/queue"
 	schdcache "sigs.k8s.io/kueue/pkg/cache/scheduler"
+	kueueconstants "sigs.k8s.io/kueue/pkg/constants"
 	"sigs.k8s.io/kueue/pkg/controller/constants"
 	"sigs.k8s.io/kueue/pkg/controller/jobframework"
 	"sigs.k8s.io/kueue/pkg/features"
@@ -984,6 +985,39 @@ func TestValidateUpdate(t *testing.T) {
 				),
 			}.ToAggregate(),
 			featureGates: map[featuregate.Feature]bool{features.WorkloadLevelWaitForPodsReady: true},
+		},
+		"unchanged partial-preemption annotation without elastic-job is rejected when clusterSelector RayJob switches to rayClusterSpec": {
+			oldJob: testingrayutil.MakeJob("job", "ns").
+				Queue("queue").
+				RayClusterSpec(nil).
+				ClusterSelector(map[string]string{"ray.io/cluster": "existing-cluster"}).
+				Annotation(kueueconstants.PartialPreemptionAnnotation, "true").
+				Obj(),
+			newJob: testingrayutil.MakeJob("job", "ns").
+				Queue("queue").
+				Annotation(kueueconstants.PartialPreemptionAnnotation, "true").
+				Obj(),
+			wantErr: field.ErrorList{
+				field.Invalid(
+					field.NewPath("metadata", "annotations").Key(kueueconstants.PartialPreemptionAnnotation),
+					"true",
+					fmt.Sprintf("partial preemption requires the elastic job annotation %s", kueueconstants.ElasticJobAnnotation),
+				),
+			}.ToAggregate(),
+			featureGates: map[featuregate.Feature]bool{features.PartialPreemption: true},
+		},
+		"unchanged partial-preemption annotation without elastic-job is grandfathered on update for embedded-spec RayJob": {
+			oldJob: testingrayutil.MakeJob("job", "ns").
+				Queue("queue").
+				Annotation(kueueconstants.PartialPreemptionAnnotation, "true").
+				Obj(),
+			newJob: testingrayutil.MakeJob("job", "ns").
+				Queue("queue").
+				Suspend(true).
+				Annotation(kueueconstants.PartialPreemptionAnnotation, "true").
+				Obj(),
+			wantErr:      nil,
+			featureGates: map[featuregate.Feature]bool{features.PartialPreemption: true},
 		},
 	}
 

@@ -422,6 +422,20 @@ func RestorePodSetsInfo(ctx context.Context, rayClusterSpec *rayv1.RayClusterSpe
 }
 
 func ValidateCreate(object client.Object, rayClusterSpec *rayv1.RayClusterSpec, rayClusterSpecPath *field.Path) field.ErrorList {
+	allErrors := validateRayClusterSpecCommon(object, rayClusterSpec, rayClusterSpecPath)
+	allErrors = append(allErrors, validatePartialPreemption(nil, object, nil, rayClusterSpec, rayClusterSpecPath)...)
+	return allErrors
+}
+
+// ValidateUpdate validates RayClusterSpec on update, only rechecking partial-preemption
+// annotations when they are added, changed, or when numOfHosts transitions above 1.
+func ValidateUpdate(oldObject, newObject client.Object, oldSpec, newSpec *rayv1.RayClusterSpec, rayClusterSpecPath *field.Path) field.ErrorList {
+	allErrors := validateRayClusterSpecCommon(newObject, newSpec, rayClusterSpecPath)
+	allErrors = append(allErrors, validatePartialPreemption(oldObject, newObject, oldSpec, newSpec, rayClusterSpecPath)...)
+	return allErrors
+}
+
+func validateRayClusterSpecCommon(object client.Object, rayClusterSpec *rayv1.RayClusterSpec, rayClusterSpecPath *field.Path) field.ErrorList {
 	var allErrors field.ErrorList
 
 	if len(rayClusterSpec.HeadGroupSpec.Template.Spec.Containers) == 0 {
@@ -467,31 +481,58 @@ func ValidateCreate(object client.Object, rayClusterSpec *rayv1.RayClusterSpec, 
 		}
 	}
 
-	allErrors = append(allErrors, validatePartialPreemption(object, rayClusterSpec, rayClusterSpecPath)...)
 	return allErrors
 }
 
 // validatePartialPreemption validates the partial-preemption annotations. Only single-host worker
-// groups can be shrunk; the head never is.
-func validatePartialPreemption(object client.Object, rayClusterSpec *rayv1.RayClusterSpec, rayClusterSpecPath *field.Path) field.ErrorList {
+// groups can be shrunk; the head never is. On update (when oldSpec != nil), existing annotations
+// are only rechecked when added, changed, or when numOfHosts transitions above 1.
+func validatePartialPreemption(oldObject, newObject client.Object, oldSpec, newSpec *rayv1.RayClusterSpec, rayClusterSpecPath *field.Path) field.ErrorList {
 	if !features.Enabled(features.PartialPreemption) {
 		return nil
 	}
 	var allErrors field.ErrorList
-	if object.GetAnnotations()[constants.PartialPreemptionAnnotation] == "true" && !workloadslicing.Enabled(object) {
+	newPartial := newObject.GetAnnotations()[constants.PartialPreemptionAnnotation]
+	newElastic := workloadslicing.Enabled(newObject)
+	if newPartial == "true" && !newElastic &&
+		(oldObject == nil ||
+			oldObject.GetAnnotations()[constants.PartialPreemptionAnnotation] != newPartial ||
+			workloadslicing.Enabled(oldObject) != newElastic) {
 		allErrors = append(allErrors, field.Invalid(field.NewPath("metadata", "annotations").Key(constants.PartialPreemptionAnnotation), "true",
 			fmt.Sprintf("partial preemption requires the elastic job annotation %s", constants.ElasticJobAnnotation)))
 	}
-	if _, found := rayClusterSpec.HeadGroupSpec.Template.Annotations[constants.PodSetPartialPreemptionMinRetainedCountAnnotation]; found {
-		allErrors = append(allErrors, field.Forbidden(
-			rayClusterSpecPath.Child("headGroupSpec", "template", "metadata", "annotations").Key(constants.PodSetPartialPreemptionMinRetainedCountAnnotation),
-			"partial preemption is not supported for the head group"))
+	if _, found := newSpec.HeadGroupSpec.Template.Annotations[constants.PodSetPartialPreemptionMinRetainedCountAnnotation]; found {
+		newVal := newSpec.HeadGroupSpec.Template.Annotations[constants.PodSetPartialPreemptionMinRetainedCountAnnotation]
+		oldVal, oldFound := "", false
+		if oldSpec != nil {
+			oldVal, oldFound = oldSpec.HeadGroupSpec.Template.Annotations[constants.PodSetPartialPreemptionMinRetainedCountAnnotation]
+		}
+		if oldSpec == nil || !oldFound || oldVal != newVal {
+			allErrors = append(allErrors, field.Forbidden(
+				rayClusterSpecPath.Child("headGroupSpec", "template", "metadata", "annotations").Key(constants.PodSetPartialPreemptionMinRetainedCountAnnotation),
+				"partial preemption is not supported for the head group"))
+		}
 	}
-	for i := range rayClusterSpec.WorkerGroupSpecs {
-		wgs := &rayClusterSpec.WorkerGroupSpecs[i]
+	var oldGroupsByName map[string]*rayv1.WorkerGroupSpec
+	if oldSpec != nil {
+		oldGroupsByName = make(map[string]*rayv1.WorkerGroupSpec, len(oldSpec.WorkerGroupSpecs))
+		for i := range oldSpec.WorkerGroupSpecs {
+			oldGroupsByName[oldSpec.WorkerGroupSpecs[i].GroupName] = &oldSpec.WorkerGroupSpecs[i]
+		}
+	}
+	for i := range newSpec.WorkerGroupSpecs {
+		wgs := &newSpec.WorkerGroupSpecs[i]
 		value, found := wgs.Template.Annotations[constants.PodSetPartialPreemptionMinRetainedCountAnnotation]
 		if !found {
 			continue
+		}
+		if oldGroupsByName != nil {
+			if oldGroup, exists := oldGroupsByName[wgs.GroupName]; exists {
+				oldVal, oldFound := oldGroup.Template.Annotations[constants.PodSetPartialPreemptionMinRetainedCountAnnotation]
+				if oldFound && oldVal == value && (wgs.NumOfHosts <= 1 || oldGroup.NumOfHosts > 1) {
+					continue
+				}
+			}
 		}
 		path := rayClusterSpecPath.Child("workerGroupSpecs").Index(i).Child("template", "metadata", "annotations").Key(constants.PodSetPartialPreemptionMinRetainedCountAnnotation)
 		if _, err := jobframework.ParsePartialPreemptionMinRetainedCount(wgs.Template.Annotations); err != nil {
