@@ -1618,15 +1618,10 @@ var _ = ginkgo.Describe("RayCluster controller with TopologyAwareScheduling", gi
 			}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
 		})
 
-		ginkgo.By("restarting the manager and triggering reconciliation", func() {
+		ginkgo.By("restarting the manager and waiting for reconciliation", func() {
+			before := behavioral.SuccessfulReconciles("raycluster")
 			startManager()
-
-			gomega.Eventually(func(g gomega.Gomega) {
-				createdCluster := &rayv1.RayCluster{}
-				g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(rayCluster), createdCluster)).Should(gomega.Succeed())
-				createdCluster.Labels["test-reconcile"] = "true"
-				g.Expect(k8sClient.Update(ctx, createdCluster)).Should(gomega.Succeed())
-			}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
+			behavioral.ExpectSuccessfulReconcile("raycluster", before)
 		})
 
 		ginkgo.By("verifying the pre-existing workload is consistently preserved and RayCluster remains unsuspended", func() {
