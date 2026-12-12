@@ -38,6 +38,7 @@ tags, and then generate with `hack/update-toc.sh`.
     - [Story 7](#story-7)
     - [Story 8](#story-8)
     - [Story 9: GPU Pods packed onto a node with too few devices](#story-9-gpu-pods-packed-onto-a-node-with-too-few-devices)
+    - [Story 10: transcoding jobs wait for one card model while another has capacity](#story-10-transcoding-jobs-wait-for-one-card-model-while-another-has-capacity)
   - [Notes/Constraints/Caveats (Optional)](#notesconstraintscaveats-optional)
   - [Risks and Mitigations](#risks-and-mitigations)
 - [Design Details](#design-details)
@@ -91,6 +92,7 @@ tags, and then generate with `hack/update-toc.sh`.
   - [<code>firstAvailable</code> Quota](#firstavailable-quota)
     - [Terminology](#terminology)
     - [How it works](#how-it-works)
+      - [Capacity-backed alternatives](#capacity-backed-alternatives)
     - [What is rejected](#what-is-rejected)
     - [Interaction with other scheduling features](#interaction-with-other-scheduling-features)
     - [Feature gate and version skew](#feature-gate-and-version-skew)
@@ -115,6 +117,7 @@ tags, and then generate with `hack/update-toc.sh`.
       - [KueueDRADeviceFeasibility](#kueuedradevicefeasibility)
       - [KueueDRAIntegrationDeviceTaints](#kueuedraintegrationdevicetaints)
       - [KueueDRAIntegrationPrioritizedList](#kueuedraintegrationprioritizedlist)
+      - [KueueDRAIntegrationPrioritizedListCapacity](#kueuedraintegrationprioritizedlistcapacity)
       - [KueueDRAExcludeDeviceClasses](#kueuedraexcludedeviceclasses)
     - [Beta](#beta)
       - [KueueDRAIntegration](#kueuedraintegration-1)
@@ -124,6 +127,7 @@ tags, and then generate with `hack/update-toc.sh`.
       - [KueueDRADeviceFeasibility](#kueuedradevicefeasibility-1)
       - [KueueDRAIntegrationDeviceTaints](#kueuedraintegrationdevicetaints-1)
       - [KueueDRAIntegrationPrioritizedList](#kueuedraintegrationprioritizedlist-1)
+      - [KueueDRAIntegrationPrioritizedListCapacity](#kueuedraintegrationprioritizedlistcapacity-1)
       - [KueueDRAExcludeDeviceClasses](#kueuedraexcludedeviceclasses-1)
     - [GA](#ga)
       - [KueueDRAIntegration](#kueuedraintegration-2)
@@ -281,14 +285,17 @@ a simple device class named `gpu.example.com`. This will be the way to enforce q
   ResourceClaimTemplate or requests a DRA-backed extended resource.
 - Admins can enforce quota for `firstAvailable` requests whose alternatives all ask for the same
   `count` on one logical resource.
+- With `KueueDRAIntegrationPrioritizedListCapacity` enabled, admins can enforce capacity-based
+  quota for `firstAvailable` requests whose alternatives are charged the same capacity.
 - With `KueueDRAExcludeDeviceClasses` enabled, admins can list DeviceClasses that Kueue
   does not charge. A Pod can then take companion devices, such as every RDMA NIC on its
   node with `allocationMode: All`, while Kueue keeps managing quota for its accelerators.
 
 ### Non-Goals
 
-- `firstAvailable` alternatives that differ in `count`, map to different logical resources, or
-  use a `counter` or `capacity` source. Kueue rejects them; the
+- `firstAvailable` alternatives that differ in `count` under a source-less mapping, map to
+  different logical resources, use a `counter` source, or use a `capacity` source and are charged
+  different capacities. Kueue rejects them; the
   [Beta criteria](#kueuedraintegrationprioritizedlist-1) say what supporting each one takes.
 - Quota accounting for DRADeviceTaints is not included: a tainted device is charged like
   any other. The per-node feasibility check honors taints instead, as
@@ -325,7 +332,9 @@ scheduling. This includes:
    `DRAConsumableCapacity` feature gate, beta in K8s 1.36). Kueue charges the workload's
    `capacity.requests` rounded per the device's `RequestPolicy`.
 8. Supporting quota for `firstAvailable` requests whose alternatives ask for the same `count` on
-   one logical resource, behind `KueueDRAIntegrationPrioritizedList`.
+   one logical resource, behind `KueueDRAIntegrationPrioritizedList`, and for alternatives with
+   `capacity` sources that are charged the same capacity, behind
+   `KueueDRAIntegrationPrioritizedListCapacity`.
 9. Supporting an `excludeDeviceClassNames` list in the Kueue Configuration, behind
    `KueueDRAExcludeDeviceClasses`. Kueue does not charge requests for the listed DeviceClasses,
    and does not reject them for their allocation mode or a missing mapping
@@ -573,6 +582,29 @@ spec:
 
 This story is for `KueueDRADeviceFeasibility`.
 
+#### Story 10: transcoding jobs wait for one card model while another has capacity
+
+As a user, I run video transcoding Jobs that share Quadra and Logan cards with other Jobs.
+Each Pod needs 921600 pixels of encoder capacity and runs on either card model.
+I want one claim that asks for a Quadra card, or else a Logan card, so my Job does not wait for
+Quadra capacity while Logan cards have room.
+The administrator wants the Job charged the same pixel quota whichever card it gets.
+
+```yaml
+# ResourceClaimTemplate of the Job
+spec:
+  spec:
+    devices:
+      requests:
+      - name: encoder
+        firstAvailable:
+        - {name: quadra, deviceClassName: quadra.netint.com, count: 1, capacity: {requests: {pixel: "921600"}}}
+        - {name: logan, deviceClassName: logan.netint.com, count: 1, capacity: {requests: {pixel: "921600"}}}
+```
+
+This story is for `KueueDRAIntegrationPrioritizedListCapacity`; see
+[Capacity-backed alternatives](#capacity-backed-alternatives).
+
 ### Notes/Constraints/Caveats (Optional)
 
 - The `ResourceClaims` and `ResourceClaimTemplates` APIs for DRA in k8s are immutable.
@@ -709,6 +741,21 @@ The general admission-scheduling timing gap applies equally to all DRA source ty
 `waitForPodsReady` catches scheduling failures and evicts the workload so quota is
 released.
 
+**Capacity-backed alternatives under-charged after devices appear**: Kueue skips a `firstAvailable`
+alternative that no device can serve when it charges the Workload.
+If devices for that alternative appear after the Workload reserves quota, and the alternative
+rounds the request to a larger charge, kube-scheduler can allocate it while the Workload keeps
+the smaller charge.
+Pending Workloads are not affected: Kueue charges them again on the ResourceSlice change and
+rejects them when the alternatives' charges differ.
+`waitForPodsReady` does not catch this case, because the Pod runs.
+Mitigation: write the alternatives so that each one has the same total charge on every device
+that could serve it: its `capacity.requests`, rounded to the `RequestPolicy` of those devices'
+capacities and multiplied by its `count`.
+The same `RequestPolicy` on every device is not enough when the alternatives ask for different
+amounts or counts.
+The Beta criteria include deciding whether Kueue evicts a Workload in this state.
+
 **Excluded classes escape quota**: Kueue does not charge ResourceClaimTemplate requests for a
 DeviceClass in `excludeDeviceClassNames`, or requests for an extended resource it backs. If an
 admin lists a GPU class by mistake, its devices escape quota. A listed class that backs an
@@ -737,6 +784,10 @@ Feature gates controlling DRA support in Kueue:
   `firstAvailable` requests whose alternatives ask for the same `count` on one logical resource.
   Requires `KueueDRAIntegration`. Also requires the Kubernetes `DRAPrioritizedList` feature gate
   (on by default since K8s 1.34). Other `firstAvailable` requests are rejected.
+- `KueueDRAIntegrationPrioritizedListCapacity` (Alpha since v0.22): gates quota accounting for
+  `firstAvailable` requests whose alternatives have `capacity` sources and are charged the same
+  capacity. Requires `KueueDRAIntegrationPrioritizedList` and
+  `KueueDRAIntegrationConsumableCapacity`.
 - `KueueDRARejectWorkloadsWhenDRADisabled` (Beta, default on since v0.18): rejects workloads
   that use DRA resources (ResourceClaimTemplates or ResourceClaims) when `KueueDRAIntegration`
   is disabled. Without this gate, DRA workloads submitted while `KueueDRAIntegration` is off
@@ -1903,9 +1954,11 @@ defined by Kubernetes [KEP-5075](https://github.com/kubernetes/enhancements/issu
 Kueue tracks consumed capacity dimensions such as GPU memory and compute cores from the
 device's `Capacity` field and the workload's `capacity.requests` on `ExactDeviceRequest`.
 
-Only `ExactDeviceRequest` with `count` is supported. A `firstAvailable` alternative whose
-DeviceClass mapping configures a capacity source is rejected; see
-[What is rejected](#what-is-rejected).
+Only `ExactDeviceRequest` with `count` is supported, unless `KueueDRAIntegrationPrioritizedListCapacity`
+is enabled. While that gate is disabled, a `firstAvailable` alternative whose DeviceClass mapping
+configures a capacity source is rejected; see [What is rejected](#what-is-rejected).
+With the gate enabled, Kueue charges it as
+[Capacity-backed alternatives](#capacity-backed-alternatives) describes.
 
 #### ResourceSlice Structure
 
@@ -2514,13 +2567,102 @@ For [Story 6](#story-6):
 | `slice` | `a100-mig.example.com` | `example.com/a100` | 1 |
 | **Charge per Pod** | | `example.com/a100` | **1** |
 
+##### Capacity-backed alternatives
+
+With `KueueDRAIntegrationPrioritizedListCapacity` enabled, Kueue also charges a `firstAvailable`
+request whose alternatives map to one logical resource with `capacity` sources.
+Kueue charges each alternative as it charges an `exactly` request with the same DeviceClass,
+`count` and `capacity.requests`, rounded to the `RequestPolicy` of its devices.
+It skips an alternative when no node can reach `count` devices that serve its `capacity.requests`
+within their `RequestPolicy` and published capacity, because kube-scheduler cannot allocate it.
+A device published for one node counts only for that node; a device that more than one node
+can reach counts for every node.
+Kueue considers the devices of every driver that the alternative's selectors match.
+A device serves the request only if it serves every requested capacity.
+Kueue rounds each request to the `RequestPolicy` as the kube-scheduler allocator does, and rounds
+only the charge up to whole units.
+A `RequestPolicy` with fractional values can round a request differently with and without the
+Kubernetes `DRAFractionalCapacityRange` feature gate. Kueue cannot tell which one kube-scheduler
+uses, so it rejects such a request when the difference decides whether a device serves it or
+how much it consumes.
+When the request rounded to a `RequestPolicy` cannot be represented, kube-scheduler stops the
+allocation instead of trying the next alternative, so Kueue rejects the Workload.
+An alternative is rejected when a `capacity` source of its mapping does not cover every device
+that can serve it, including a device of a driver without a `capacity` source, because
+kube-scheduler can allocate a device that Kueue would not charge.
+When every other alternative is charged the same capacity, Kueue charges that capacity once.
+If no alternative can be served, or a ResourceSlice lookup fails, the Workload is rejected and
+retried with backoff, as an `exactly` request whose devices are missing.
+When a ResourceSlice is created, deleted or changes its spec while `capacity` sources are configured,
+kueue-controller-manager charges the pending Workloads with ResourceClaimTemplates again,
+so a Workload is neither reserved on a charge that the current devices would reject nor kept
+rejected after the devices change.
+A Workload that has reserved quota keeps its charge when ResourceSlices change, whether or not it
+is admitted yet, as on a DeviceClass change.
+If devices for a skipped alternative appear after the reservation, kube-scheduler can allocate an
+alternative that Kueue did not charge; see [Risks and Mitigations](#risks-and-mitigations).
+Kueue accepts these alternatives only while the ResourceSlice API is served.
+
+For example, a transcoding job asks for 921600 pixels on a Quadra card, or else on a Logan card:
+
+```yaml
+resources:
+  deviceClassMappings:
+  - name: netint.com/pixel
+    deviceClassNames: [quadra.netint.com, logan.netint.com]
+    sources:
+    - capacity:
+        driver: netint.com
+        name: pixel
+        deviceSelector:
+          cel:
+            expression: "true"
+---
+apiVersion: resource.k8s.io/v1
+kind: ResourceClaimTemplate
+spec:
+  spec:
+    devices:
+      requests:
+      - name: encoder
+        firstAvailable:
+        - name: quadra
+          deviceClassName: quadra.netint.com
+          count: 1
+          capacity:
+            requests:
+              pixel: "921600"
+        - name: logan
+          deviceClassName: logan.netint.com
+          count: 1
+          capacity:
+            requests:
+              pixel: "921600"
+```
+
+| Alternative | `RequestPolicy` step | Charge |
+|---|---|---|
+| `quadra` | 230400 | 921600 |
+| `logan` | 307200 | 921600 |
+| **Charge per Pod** | | **921600** |
+
+A request for 600000 pixels rounds to 691200 on a Quadra and to 614400 on a Logan, so Kueue
+rejects it.
+The alternatives' counts can differ: two Quadra devices with 460800 pixels each are charged the
+same as one Logan device with 921600 pixels.
+Kueue compares the total charge of each alternative, after rounding and multiplying by `count`.
+
 #### What is rejected
 
 | Request | Why |
 |---|---|
-| alternatives whose `count` differs, such as one H100 or else two A100s | no single charge is right before kube-scheduler picks; see [Charging alternatives that differ in count](#charging-alternatives-that-differ-in-count) |
+| alternatives whose `count` differs under a source-less mapping, such as one H100 or else two A100s | no single charge is right before kube-scheduler picks; see [Charging alternatives that differ in count](#charging-alternatives-that-differ-in-count) |
 | alternatives mapped to different logical resources, such as an A100 or else a B300 budgeted apart | charging every resource makes a fallback harder to admit than no fallback |
-| an alternative whose mapping has a `counter` or `capacity` source | those sources charge `exactly` requests only |
+| an alternative whose mapping has a `counter` source, or a `capacity` source while `KueueDRAIntegrationPrioritizedListCapacity` is disabled or the ResourceSlice API is not served | those sources charge `exactly` requests only |
+| alternatives with `capacity` sources that are charged different capacities, such as one that rounds a request to a larger step | no single charge is right before kube-scheduler picks |
+| an alternative with a device that can serve it but that a `capacity` source of its mapping does not cover | kube-scheduler can allocate a device that Kueue would not charge |
+| a capacity request that a fractional `RequestPolicy` rounds differently with and without the Kubernetes `DRAFractionalCapacityRange` feature gate | Kueue cannot tell how kube-scheduler rounds it |
+| a capacity request that a `RequestPolicy` rounds past the range Kubernetes can represent | kube-scheduler stops the allocation instead of trying the next alternative |
 | an unmapped DeviceClass, or an `allocationMode` other than `ExactCount` | no finite charge |
 | a direct ResourceClaim reference | rejected for `exactly` requests today |
 
@@ -2584,6 +2726,9 @@ only features that read the claim or the Pod spec can tell the two apart.
   workers. Turn the gate on in the workers before the manager.
 - Once the gate is Beta in v0.21, an upgrade turns it on unless the configuration turns it
   off, so `firstAvailable` Workloads rejected under v0.20 become eligible for admission.
+- Turning `KueueDRAIntegrationPrioritizedListCapacity` off rejects pending Workloads whose
+  `firstAvailable` alternatives have `capacity` sources again. An admitted Workload keeps its
+  charge.
 - From v0.21 the CEL device check also applies to `firstAvailable` requests, with the limits in
   [Notes/Constraints/Caveats](#notesconstraintscaveats-optional). It has no gate of its own.
 
@@ -2783,10 +2928,15 @@ using mock ResourceClaimTemplates and DeviceClasses to simulate DRA workloads. K
   admitted Workload whose Pods are not bound yet, and a higher-priority Workload preempts
   the Workload holding the devices and is admitted on them
 - `firstAvailable`: a Workload charged the `count` its alternatives share once; Workloads
-  rejected for alternatives whose `count` differs and for alternatives mapped to different
-  logical resources; a Workload rejected while no alternative matches enough devices,
-  and admitted on a retry after a matching ResourceSlice appears; and, with
+  rejected for alternatives whose `count` differs under a source-less mapping and for
+  alternatives mapped to different logical resources; a Workload rejected while no alternative
+  matches enough devices, and admitted on a retry after a matching ResourceSlice appears; and, with
   `KueueDRADeviceFeasibility` on, a node feasible when one alternative fits on it by itself
+- `firstAvailable` with `capacity` sources: a Workload charged the capacity its alternatives
+  share once, and the charge of the only alternative devices can serve; Workloads rejected for
+  alternatives charged different capacities, and while
+  `KueueDRAIntegrationPrioritizedListCapacity` is disabled; and a rejected Workload admitted
+  after a ResourceSlice deletion leaves one charge
 - Excluded DeviceClasses: a Workload whose claim takes every device of a listed class with
   `allocationMode: All` is admitted on its other quota and charged nothing for that class.
   An `ExactCount` request on a listed class is not charged either. A listed class with a CEL
@@ -2917,6 +3067,18 @@ and that a higher-priority Job preempts one Job, not two, to get its devices.
 - user documentation stating that the feature is experimental and not for production use
 - unit and integration tests
 
+##### KueueDRAIntegrationPrioritizedListCapacity
+
+###### v0.22
+
+- quota for `firstAvailable` requests whose alternatives have `capacity` sources on one logical
+  resource and are charged the same capacity, as
+  [Capacity-backed alternatives](#capacity-backed-alternatives) describes
+- requires `KueueDRAIntegrationPrioritizedList` and `KueueDRAIntegrationConsumableCapacity`;
+  enabling it without them is rejected at startup
+- user documentation
+- unit and integration tests
+
 ##### KueueDRAExcludeDeviceClasses
 
 ###### v0.21
@@ -3035,10 +3197,11 @@ and that a higher-priority Job preempts one Job, not two, to get its devices.
 
 - feature gate enabled by default
 - keep rejecting these alternatives, so the Beta default does not change:
-  - alternatives whose `count` differs
+  - alternatives whose `count` differs under a source-less mapping
   - alternatives mapped to different logical resources, such as an A100 or else a B300 budgeted
     apart
-  - alternatives with a `counter` or `capacity` source
+  - alternatives with a `counter` source, or with `capacity` sources charged different
+    capacities
 - supporting any of the alternatives above needs its own Alpha feature gate, and first needs:
   - no over-accounting: quota, borrowing, Fair Sharing, the Admission Fair Sharing entry penalty,
     and preemption for both the preemptor and its victims see the alternative that runs, not the
@@ -3065,6 +3228,15 @@ and that a higher-priority Job preempts one Job, not two, to get its devices.
   MultiKueue support
 - e2e tests covering that kube-scheduler falls back to the next alternative and that the
   Workload is charged the shared `count` either way
+
+##### KueueDRAIntegrationPrioritizedListCapacity
+
+- feature gate enabled by default
+- feedback from users running capacity-backed alternatives
+- an e2e test covering that kube-scheduler falls back to the next alternative and that the
+  Workload is charged the shared capacity either way
+- a decision on whether Kueue evicts a Workload with reserved quota when devices appear for an
+  alternative it skipped and that alternative is charged differently
 
 ##### KueueDRAExcludeDeviceClasses
 
@@ -3165,6 +3337,7 @@ and that a higher-priority Job preempts one Job, not two, to get its devices.
 - Excluded DeviceClasses: November 2026 by @7xuanlu, following the design by
   @sohankunkerkar in [#18171](https://github.com/kubernetes-sigs/kueue/issues/18171)
 - Promoted KueueDRAIntegrationPrioritizedList to Beta: November 2026 by @sohankunkerkar
+- Quota for `firstAvailable` alternatives with `capacity` sources: December 2026 by @Anjali-Chauhan1
 - Device counts, devices of admitted Workloads and release on preemption for
   `KueueDRADeviceFeasibility`: November 2026 by @sohankunkerkar
 
@@ -3217,12 +3390,14 @@ the two in step by construction rather than by sharing an allocator.
 
 ### Charging alternatives that differ in count
 
-Kueue rejects a request whose alternatives differ in `count`. The charges considered:
+Kueue rejects a request whose alternatives differ in `count` under a source-less mapping.
+The charges considered:
 
 - **The largest `count`**, which Kubernetes `ResourceQuota` uses. It never under-charges, but the
   fallback costs quota for the Workload's life: "one device, else two" reserves two, preempts for
   two and is accounted two under Fair Sharing while it may run on one. It stays a candidate once
-  the over-accounting criterion for alternatives whose `count` differs is met.
+  the over-accounting criterion for alternatives whose `count` differs under a source-less mapping
+  is met.
 - **The first alternative's `count`**: rejected, since "one device, else two" reserves one and can
   be allocated two.
 - **Deferring the charge, or shrinking it after allocation**: deferred until these alternatives
