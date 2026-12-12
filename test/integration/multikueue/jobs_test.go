@@ -1179,6 +1179,18 @@ var _ = ginkgo.Describe("MultiKueue Job connection loss and restart", ginkgo.Lab
 		restoreConnection()
 	})
 
+	ginkgo.It("Should retry an admitted workload when the MultiKueueCluster of the admitting worker is deleted but still listed in the MultiKueueConfig", framework.SlowSpec, func() {
+		keys := admitJobsAndAgeAdmissionCheck(f.managerNs.Name, f.managerLq.Name, f.managerCq.Name, f.multiKueueAC.Name, 1)
+
+		ginkgo.By("deleting the worker2 MultiKueueCluster while keeping it in the MultiKueueConfig", func() {
+			behavioral.ExpectObjectToBeDeleted(managerTestCluster.ctx, managerTestCluster.client, f.workerCluster2, true)
+		})
+
+		ginkgo.By("the workload is retried so it can be dispatched again", func() {
+			expectEventuallyRetried(keys, f.multiKueueAC.Name, testingWorkerLostTimeout*4)
+		})
+	})
+
 	ginkgo.It("Should eventually retry an admitted workload after a manager restart while the kubeconfig Secret of the admitting worker is missing", framework.SlowSpec, func() {
 		keys := admitJobsAndAgeAdmissionCheck(f.managerNs.Name, f.managerLq.Name, f.managerCq.Name, f.multiKueueAC.Name, 1)
 

@@ -980,6 +980,18 @@ func (w *wlReconciler) reconcileRemoteEviction(
 func (w *wlReconciler) reconcileAdmittingRemoteLost(ctx context.Context, log klog.Logger, group *wlGroup, acs *kueue.AdmissionCheckState) (reconcile.Result, error) {
 	admitting := ptr.Deref(group.local.Status.ClusterName, "")
 	if admitting != "" && slices.Contains(group.unavailableClusters, admitting) {
+		// The clusters reconciler drops the client of a MultiKueueCluster that is deleted or being
+		// deleted, even while it is still listed in the MultiKueueConfig, so its loss time is never
+		// recorded. Nothing can reconnect it, so retry right away.
+		cluster := &kueue.MultiKueueCluster{}
+		err := w.client.Get(ctx, types.NamespacedName{Name: admitting}, cluster)
+		if client.IgnoreNotFound(err) != nil {
+			return reconcile.Result{}, err
+		}
+		if apierrors.IsNotFound(err) || !cluster.DeletionTimestamp.IsZero() {
+			log.V(3).Info("Admitting cluster has no MultiKueueCluster, retrying", "workerCluster", admitting)
+			return reconcile.Result{}, w.updateACS(ctx, group.local, acs, kueue.CheckStateRetry, "Admitting remote no longer exists")
+		}
 		lostSince := w.admittingWorkerLostSince(admitting)
 		if remainingWaitTime := w.workerLostTimeout - w.clock.Since(lostSince); remainingWaitTime > 0 {
 			log.V(3).Info("Admitting remote temporarily unreachable, waiting before retry", "workerCluster", admitting, "retryAfter", remainingWaitTime)

@@ -1868,6 +1868,18 @@ func (mkc *MultiKueueClusterWrapper) Generation(num int64) *MultiKueueClusterWra
 	return mkc
 }
 
+// Finalizers sets the finalizers of the MultiKueueCluster.
+func (mkc *MultiKueueClusterWrapper) Finalizers(fin ...string) *MultiKueueClusterWrapper {
+	mkc.ObjectMeta.Finalizers = fin
+	return mkc
+}
+
+// DeletionTimestamp sets the deletion timestamp of the MultiKueueCluster.
+func (mkc *MultiKueueClusterWrapper) DeletionTimestamp(t time.Time) *MultiKueueClusterWrapper {
+	mkc.ObjectMeta.DeletionTimestamp = new(metav1.NewTime(t).Rfc3339Copy())
+	return mkc
+}
+
 // ProvisioningRequestConfigWrapper wraps a ProvisioningRequestConfig
 type ProvisioningRequestConfigWrapper struct {
 	kueue.ProvisioningRequestConfig
