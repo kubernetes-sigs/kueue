@@ -393,6 +393,7 @@ func TestReconcile_ConflictThenSuccess(t *testing.T) {
 	now := time.Now()
 	batch := map[string]string{"tier": "batch"}
 	expired := now.Add(-2 * defaultTimeWindow)
+	withinWindow := now.Add(-defaultTimeWindow / 2)
 	makeWorkload := func(at time.Time, tier, boost string) *kueue.Workload {
 		wl := admittedWorkload(at)
 		wl.Labels = map[string]string{"tier": tier}
@@ -416,7 +417,7 @@ func TestReconcile_ConflictThenSuccess(t *testing.T) {
 			wantBoost:    manualBoost,
 		},
 		"manual update while clearing a boost inside the time-sharing window": {
-			wl:           makeWorkload(now.Add(-defaultTimeWindow / 2), "batch", "-100000"),
+			wl:           makeWorkload(withinWindow, "batch", "-100000"),
 			manualUpdate: true,
 			wantBoost:    manualBoost,
 		},
