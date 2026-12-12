@@ -819,7 +819,14 @@ func inFlightEvictionVictims(snapshot *schdcache.Snapshot) []*workload.Info {
 }
 
 func (s *Scheduler) handleFailedTASReplacement(ctx context.Context, log logr.Logger, e *entry) {
-	if err := s.evictWorkloadAfterFailedTASReplacement(ctx, log, e.Obj.DeepCopy()); client.IgnoreNotFound(err) != nil {
+	err := s.evictWorkloadAfterFailedTASReplacement(ctx, log, e.Obj.DeepCopy())
+	if apierrors.IsConflict(err) {
+		// The copy that decided the eviction is outdated; the requeued pass re-reads the Workload.
+		log.V(3).Info("Skipped eviction for a workload whose state changed during scheduling")
+		e.inadmissibleMsg = "Skipped eviction because the workload changed while it was being scheduled"
+		return
+	}
+	if client.IgnoreNotFound(err) != nil {
 		log.Error(err, "Failed to evict workload")
 		return
 	}
@@ -1258,14 +1265,13 @@ func (s *Scheduler) evictWorkloadAfterFailedTASReplacement(ctx context.Context, 
 	unhealthyNodesCsv := strings.Join(unhealthyNodes, ",")
 	log.V(4).Info("Evicting workload after failed try to find a node replacement; TASFailedNodeReplacementFailFast enabled", "unhealthyNodes", unhealthyNodes)
 	msg := fmt.Sprintf("Workload was evicted as there was no replacement for unhealthy node(s): %s", unhealthyNodesCsv)
+	// Strict, unlike preemption: never evict a Workload newer than the copy that decided it.
 	if err := workload.Evict(
 		ctx, s.client, s.recorder, wl, kueue.WorkloadEvictedDueToNodeFailures, msg, "", s.clock, s.cache.RecordLocalQueueMetricsForWorkload, s.roleTracker, s.customLabels,
-		workload.WithEvictLooseOnApply(), workload.WithEvictRetryOnConflict(),
 	); err != nil {
 		return fmt.Errorf("failed to evict workload after failed try to find a replacement for unhealthy nodes: %s, %w", unhealthyNodesCsv, err)
 	}
-	// A conflict retry that reads the workload without a quota reservation
-	// makes Evict write and report nothing.
+	// Evict reports nothing for a Workload without a quota reservation.
 	if wl.Status.Admission == nil {
 		log.V(4).Info("Skipped TAS no-replacement metric; workload has no quota reservation")
 		return nil

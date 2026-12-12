@@ -14131,7 +14131,7 @@ func TestScheduleForTASWhenWorkloadModifiedConcurrently(t *testing.T) {
 		).
 		AdmittedAt(true, now).
 		Obj()
-	clearedAdmission.Status.Admission = nil
+	workload.UnsetQuotaReservationWithCondition(clearedAdmission, "Pending", "Reservation cleared concurrently", now)
 	testCases := map[string]struct {
 		workload          *kueue.Workload
 		clearAdmission    bool
@@ -14139,7 +14139,7 @@ func TestScheduleForTASWhenWorkloadModifiedConcurrently(t *testing.T) {
 		wantEvents        []utiltesting.EventRecord
 		wantNoReplacement int
 	}{
-		"use patch in evictWorkloadAfterFailedTASReplacement": {
+		"the first eviction conflicts with a concurrent update and the retried second pass evicts": {
 			workload: utiltestingapi.MakeWorkload("wl", ns.Name).
 				ResourceVersion("1").
 				UnhealthyNodes("x0").
@@ -14195,13 +14195,15 @@ func TestScheduleForTASWhenWorkloadModifiedConcurrently(t *testing.T) {
 					Obj(),
 			},
 			wantEvents: []utiltesting.EventRecord{
+				utiltesting.MakeEventRecord("default", "wl", "SecondPassFailed", corev1.EventTypeWarning).
+					Message("Skipped eviction because the workload changed while it was being scheduled").Obj(),
 				utiltesting.MakeEventRecord("default", "wl", "EvictedDueToNodeFailures", corev1.EventTypeNormal).
 					Message("Workload was evicted as there was no replacement for unhealthy node(s): x0").
 					Obj(),
 			},
 			wantNoReplacement: 1,
 		},
-		"reservation is already gone when fail-fast eviction retries": {
+		"reservation is already gone when the strict fail-fast eviction is rejected": {
 			clearAdmission: true,
 			workload: utiltestingapi.MakeWorkload("wl", ns.Name).
 				ResourceVersion("1").
@@ -14224,62 +14226,82 @@ func TestScheduleForTASWhenWorkloadModifiedConcurrently(t *testing.T) {
 				).
 				AdmittedAt(true, now).
 				Obj(),
-			wantWorkloads:     []kueue.Workload{*clearedAdmission},
+			wantWorkloads: []kueue.Workload{*clearedAdmission},
+			wantEvents: []utiltesting.EventRecord{
+				utiltesting.MakeEventRecord("default", "wl", "SecondPassFailed", corev1.EventTypeWarning).
+					Message("Skipped eviction because the workload changed while it was being scheduled").Obj(),
+			},
 			wantNoReplacement: 0,
 		},
 	}
 	for name, tc := range testCases {
 		for _, useMergePatch := range []bool{false, true} {
-			if tc.clearAdmission && !useMergePatch {
-				// Only the merge-patch retry observes the cleared admission.
-				continue
-			}
 			t.Run(fmt.Sprintf("%s when the WorkloadRequestUseMergePatch feature is %t", name, useMergePatch), func(t *testing.T) {
 				features.SetFeatureGateDuringTest(t, features.WorkloadRequestUseMergePatch, useMergePatch)
 				metrics.TASNodeReplacementsTotal.Reset()
 				ctx, log := utiltesting.ContextWithLog(t)
 				var patched bool
+				var statusWrites int
+				var concurrentResourceVersion string
+				var retryReads struct {
+					sync.Mutex
+					recording        bool
+					resourceVersions []string
+				}
+				// Simulate a concurrent update so the write carries an outdated resourceVersion.
+				bumpOnce := func(ctx context.Context, c client.Client) error {
+					if patched {
+						return nil
+					}
+					patched = true
+					wlCopy := tc.workload.DeepCopy()
+					if tc.clearAdmission {
+						// Clear the reservation before the eviction write, as a concurrent status update does.
+						workload.UnsetQuotaReservationWithCondition(wlCopy, "Pending", "Reservation cleared concurrently", now)
+						if err := c.Status().Update(ctx, wlCopy); err != nil {
+							return err
+						}
+						concurrentResourceVersion = wlCopy.ResourceVersion
+						return nil
+					}
+					if wlCopy.Labels == nil {
+						wlCopy.Labels = make(map[string]string, 1)
+					}
+					wlCopy.Labels["test.kueue.x-k8s.io/timestamp"] = time.Now().String()
+					if err := c.Update(ctx, wlCopy); err != nil {
+						return err
+					}
+					concurrentResourceVersion = wlCopy.ResourceVersion
+					return nil
+				}
 				clientBuilder := utiltesting.NewClientBuilder().
 					WithObjects(ns.DeepCopy(), topology.DeepCopy(), rf.DeepCopy(), cq.DeepCopy(), lq.DeepCopy(), tc.workload.DeepCopy()).
 					WithStatusSubresource(&kueue.Workload{}).
 					WithInterceptorFuncs(interceptor.Funcs{
+						Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+							err := c.Get(ctx, key, obj, opts...)
+							retryReads.Lock()
+							defer retryReads.Unlock()
+							if retryReads.recording && err == nil && key == client.ObjectKeyFromObject(tc.workload) {
+								if wl, ok := obj.(*kueue.Workload); ok {
+									retryReads.resourceVersions = append(retryReads.resourceVersions, wl.ResourceVersion)
+								}
+							}
+							return err
+						},
 						SubResourcePatch: func(ctx context.Context, c client.Client, subResourceName string, obj client.Object, patch client.Patch, opts ...client.SubResourcePatchOption) error {
-							if _, ok := obj.(*kueue.Workload); ok && subResourceName == "status" && !patched {
-								patched = true
-								// Simulate concurrent modification by another controller
-								wlCopy := tc.workload.DeepCopy()
-								if wlCopy.Labels == nil {
-									wlCopy.Labels = make(map[string]string, 1)
-								}
-								wlCopy.Labels["test.kueue.x-k8s.io/timestamp"] = time.Now().String()
-								if tc.clearAdmission {
-									// Status is a subresource, so only a status update drops the reservation
-									// that the eviction retry will read.
-									wlCopy.Status.Admission = nil
-									if err := c.Status().Update(ctx, wlCopy); err != nil {
-										return err
-									}
-									return apierrors.NewConflict(kueue.Resource("workloads"), wlCopy.Name, errors.New("the object has been modified"))
-								}
-								if err := c.Update(ctx, wlCopy); err != nil {
+							if _, ok := obj.(*kueue.Workload); ok && subResourceName == "status" {
+								statusWrites++
+								if err := bumpOnce(ctx, c); err != nil {
 									return err
 								}
 							}
 							return c.SubResource(subResourceName).Patch(ctx, obj, patch, opts...)
 						},
 						SubResourceApply: func(ctx context.Context, c client.Client, subResourceName string, applyConf runtime.ApplyConfiguration, opts ...client.SubResourceApplyOption) error {
-							if subResourceName == "status" && !patched {
-								patched = true
-								// Simulate concurrent modification by another controller
-								wlCopy := tc.workload.DeepCopy()
-								if wlCopy.Labels == nil {
-									wlCopy.Labels = make(map[string]string, 1)
-								}
-								wlCopy.Labels["test.kueue.x-k8s.io/timestamp"] = time.Now().String()
-								if tc.clearAdmission {
-									wlCopy.Status.Admission = nil
-								}
-								if err := c.Update(ctx, wlCopy); err != nil {
+							if subResourceName == "status" {
+								statusWrites++
+								if err := bumpOnce(ctx, c); err != nil {
 									return err
 								}
 							}
@@ -14318,6 +14340,34 @@ func TestScheduleForTASWhenWorkloadModifiedConcurrently(t *testing.T) {
 				go qManager.CleanUpOnContext(ctx)
 				defer cancel()
 
+				scheduler.schedule(ctx)
+				wg.Wait()
+
+				// The outdated write conflicts, so the first cycle requeues the second pass without evicting.
+				firstCycle := &kueue.Workload{}
+				if err := cl.Get(ctx, client.ObjectKeyFromObject(tc.workload), firstCycle); err != nil {
+					t.Fatalf("Getting workload %s: %v", tc.workload.Name, err)
+				}
+				if workload.IsEvicted(firstCycle) {
+					t.Error("the first cycle evicted the workload from an outdated copy")
+				}
+				if diff := cmp.Diff(1, statusWrites); diff != "" {
+					t.Errorf("unexpected workload status writes in the first cycle (-want,+got):\n%s", diff)
+				}
+
+				// The retry re-reads the newer Workload before deciding whether another pass is needed.
+				// The fake clock runs the retry inside Step, so its reads are recorded synchronously.
+				retryReads.Lock()
+				retryReads.recording = true
+				retryReads.Unlock()
+				fakeClock.Step(time.Minute)
+				retryReads.Lock()
+				retryReads.recording = false
+				gotRetryResourceVersions := append([]string(nil), retryReads.resourceVersions...)
+				retryReads.Unlock()
+				if diff := cmp.Diff([]string{concurrentResourceVersion}, gotRetryResourceVersions); diff != "" {
+					t.Errorf("unexpected Workload resourceVersions read by the retry (-want,+got):\n%s", diff)
+				}
 				scheduler.schedule(ctx)
 				wg.Wait()
 
@@ -15590,5 +15640,281 @@ func TestSecondPassSkipsAssumeWhenWorkloadChangedInCache(t *testing.T) {
 				t.Errorf("unexpected events (-want,+got):\n%s", diff)
 			}
 		})
+	}
+}
+
+// TestSecondPassFailFastEvictionSkipsOutdatedCopy checks that an outdated copy cannot evict.
+func TestSecondPassFailFastEvictionSkipsOutdatedCopy(t *testing.T) {
+	now := time.Now().Truncate(time.Second)
+
+	ns := utiltesting.MakeNamespaceWrapper(metav1.NamespaceDefault).Obj()
+	topology := utiltestingapi.MakeDefaultOneLevelTopology("tas-single-level")
+	rf := utiltestingapi.MakeResourceFlavor("tas-default").
+		NodeLabel("tas-node", "true").
+		TopologyName(topology.Name).
+		Obj()
+	cq := utiltestingapi.MakeClusterQueue("tas-main").
+		ResourceGroup(*utiltestingapi.MakeFlavorQuotas("tas-default").
+			Resource(corev1.ResourceCPU, "50").Obj()).
+		Obj()
+	lq := utiltestingapi.MakeLocalQueue("tas-main", ns.Name).ClusterQueue(cq.Name).Obj()
+	nodeX1 := testingnode.MakeNode("x1").
+		Label("tas-node", "true").
+		Label(corev1.LabelHostname, "x1").
+		StatusAllocatable(corev1.ResourceList{
+			corev1.ResourceCPU:  resource.MustParse("1"),
+			corev1.ResourcePods: resource.MustParse("10"),
+		}).
+		Ready()
+	admissionOnX1 := utiltestingapi.MakeAdmission("tas-main").
+		PodSets(utiltestingapi.MakePodSetAssignment("one").
+			Assignment(corev1.ResourceCPU, "tas-default", "1000m").
+			TopologyAssignment(utiltestingapi.MakeTopologyAssignment([]string{corev1.LabelHostname}).
+				Domain(utiltestingapi.MakeTopologyDomainAssignment([]string{"x1"}, 1).Obj()).
+				Obj()).
+			Obj()).
+		Obj()
+	admissionOnX2 := utiltestingapi.MakeAdmission("tas-main").
+		PodSets(utiltestingapi.MakePodSetAssignment("one").
+			Assignment(corev1.ResourceCPU, "tas-default", "1000m").
+			TopologyAssignment(utiltestingapi.MakeTopologyAssignment([]string{corev1.LabelHostname}).
+				Domain(utiltestingapi.MakeTopologyDomainAssignment([]string{"x2"}, 1).Obj()).
+				Obj()).
+			Obj()).
+		Obj()
+	baseWl := utiltestingapi.MakeWorkload("wl", ns.Name).
+		Queue("tas-main").
+		PodSets(*utiltestingapi.MakePodSet("one", 1).
+			RequiredTopologyRequest(corev1.LabelHostname).
+			Request(corev1.ResourceCPU, "1").
+			Obj())
+	// wlOnFailedNode keeps its assignment on the failed node x1, so it needs a replacement.
+	wlOnFailedNode := baseWl.Clone().
+		UnhealthyNodes("x1").
+		ReserveQuotaAt(admissionOnX1, now).
+		AdmittedAt(true, now).
+		Obj()
+
+	// The failed second pass is the only event for the rejected eviction.
+	outdatedEvents := []utiltesting.EventRecord{
+		utiltesting.MakeEventRecord(ns.Name, wlOnFailedNode.Name, "SecondPassFailed", corev1.EventTypeWarning).
+			Message("Skipped eviction because the workload changed while it was being scheduled").Obj(),
+	}
+
+	cases := map[string]struct {
+		nodes []corev1.Node
+		// concurrentWrite is the Workload that another writer stores after the pass reads its copy.
+		concurrentWrite *kueue.Workload
+		// duringEvictionWrite stores concurrentWrite immediately before the eviction write.
+		duringEvictionWrite bool
+		want                *kueue.Workload
+		wantEvents          []utiltesting.EventRecord
+	}{
+		// The cache has the new assignment, but this replica has not synced x2, so no replacement fits.
+		"workload replaced after the pass read it": {
+			concurrentWrite: baseWl.Clone().ReserveQuotaAt(admissionOnX2, now).AdmittedAt(true, now).Obj(),
+			want:            baseWl.Clone().ReserveQuotaAt(admissionOnX2, now).AdmittedAt(true, now).Obj(),
+			wantEvents:      outdatedEvents,
+		},
+		// The only node is the one the workload occupies, so the replacement does not fit.
+		"node recovered just before the eviction write": {
+			nodes:               []corev1.Node{*nodeX1.Clone().Obj()},
+			concurrentWrite:     baseWl.Clone().ReserveQuotaAt(admissionOnX1, now).AdmittedAt(true, now).Obj(),
+			duringEvictionWrite: true,
+			want:                baseWl.Clone().ReserveQuotaAt(admissionOnX1, now).AdmittedAt(true, now).Obj(),
+			wantEvents:          outdatedEvents,
+		},
+		// A fresh copy is still evicted: only a newer Workload rejects the write.
+		"fresh copy": {
+			nodes: []corev1.Node{*nodeX1.Clone().Obj()},
+			want: baseWl.Clone().
+				ReserveQuotaAt(admissionOnX1, now).
+				AdmittedAt(true, now).
+				Condition(metav1.Condition{
+					Type:               kueue.WorkloadEvicted,
+					Status:             metav1.ConditionTrue,
+					Reason:             kueue.WorkloadEvictedDueToNodeFailures,
+					Message:            "Workload was evicted as there was no replacement for unhealthy node(s): x1",
+					LastTransitionTime: metav1.NewTime(now),
+				}).
+				SchedulingStatsEviction(kueue.WorkloadSchedulingStatsEviction{
+					Reason: kueue.WorkloadEvictedDueToNodeFailures,
+					Count:  1,
+				}).
+				Obj(),
+			wantEvents: []utiltesting.EventRecord{
+				utiltesting.MakeEventRecord(ns.Name, wlOnFailedNode.Name, "EvictedDueToNodeFailures", corev1.EventTypeNormal).
+					Message("Workload was evicted as there was no replacement for unhealthy node(s): x1").Obj(),
+			},
+		},
+	}
+	for name, tc := range cases {
+		for _, useMergePatch := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s when the WorkloadRequestUseMergePatch feature is %t", name, useMergePatch), func(t *testing.T) {
+				features.SetFeatureGateDuringTest(t, features.WorkloadRequestUseMergePatch, useMergePatch)
+				ctx, log := utiltesting.ContextWithLog(t)
+
+				var concurrentResourceVersion string
+				var retryReads struct {
+					sync.Mutex
+					recording        bool
+					resourceVersions []string
+				}
+				// writeConcurrently stores the case's concurrent write with a fresh resourceVersion.
+				writeConcurrently := func(ctx context.Context, c client.Client) *kueue.Workload {
+					stored := &kueue.Workload{}
+					if err := c.Get(ctx, client.ObjectKeyFromObject(wlOnFailedNode), stored); err != nil {
+						t.Fatalf("Getting workload %s: %v", wlOnFailedNode.Name, err)
+					}
+					stored.Status = *tc.concurrentWrite.Status.DeepCopy()
+					if err := c.Status().Update(ctx, stored); err != nil {
+						t.Fatalf("Writing the concurrent update: %v", err)
+					}
+					concurrentResourceVersion = stored.ResourceVersion
+					return stored
+				}
+				var statusWrites int
+				// The eviction is the cycle's first status write, so the concurrent write lands just before it.
+				beforeWrite := func(ctx context.Context, c client.Client) {
+					statusWrites++
+					if statusWrites == 1 && tc.duringEvictionWrite {
+						writeConcurrently(ctx, c)
+					}
+				}
+				clientBuilder := utiltesting.NewClientBuilder().
+					WithObjects(ns.DeepCopy(), topology.DeepCopy(), rf.DeepCopy(), cq.DeepCopy(), lq.DeepCopy(), wlOnFailedNode.DeepCopy()).
+					WithStatusSubresource(&kueue.Workload{}).
+					WithInterceptorFuncs(interceptor.Funcs{
+						Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+							err := c.Get(ctx, key, obj, opts...)
+							retryReads.Lock()
+							defer retryReads.Unlock()
+							if retryReads.recording && err == nil && key == client.ObjectKeyFromObject(wlOnFailedNode) {
+								if wl, ok := obj.(*kueue.Workload); ok {
+									retryReads.resourceVersions = append(retryReads.resourceVersions, wl.ResourceVersion)
+								}
+							}
+							return err
+						},
+						SubResourcePatch: func(ctx context.Context, c client.Client, subResourceName string, obj client.Object, patch client.Patch, opts ...client.SubResourcePatchOption) error {
+							if _, ok := obj.(*kueue.Workload); ok && subResourceName == "status" {
+								beforeWrite(ctx, c)
+							}
+							return c.SubResource(subResourceName).Patch(ctx, obj, patch, opts...)
+						},
+						SubResourceApply: func(ctx context.Context, c client.Client, subResourceName string, applyConf runtime.ApplyConfiguration, opts ...client.SubResourceApplyOption) error {
+							if subResourceName == "status" {
+								beforeWrite(ctx, c)
+							}
+							return utiltesting.TreatSSAAsStrategicMergeForApplyConfiguration(ctx, c, subResourceName, applyConf, opts...)
+						},
+					})
+				_ = tasindexer.SetupIndexes(ctx, utiltesting.AsIndexer(clientBuilder))
+				cl := clientBuilder.Build()
+				storedWl := &kueue.Workload{}
+				if err := cl.Get(ctx, client.ObjectKeyFromObject(wlOnFailedNode), storedWl); err != nil {
+					t.Fatalf("Getting workload %s: %v", wlOnFailedNode.Name, err)
+				}
+				recorder := &utiltesting.EventRecorder{}
+				fakeClock := testingclock.NewFakeClock(now)
+				cqCache := schdcache.New(cl)
+				qManager := qcache.NewManagerForUnitTests(cl, cqCache, qcache.WithClock(fakeClock))
+				for _, node := range tc.nodes {
+					cqCache.TASCache().SyncNode(&node)
+				}
+				cqCache.AddOrUpdateResourceFlavor(log, rf.DeepCopy())
+				cqCache.AddOrUpdateTopology(log, topology.DeepCopy())
+				if err := cqCache.AddClusterQueue(ctx, cq.DeepCopy()); err != nil {
+					t.Fatalf("Inserting clusterQueue %s in cache: %v", cq.Name, err)
+				}
+				if err := qManager.AddClusterQueue(ctx, cq.DeepCopy()); err != nil {
+					t.Fatalf("Inserting clusterQueue %s in manager: %v", cq.Name, err)
+				}
+				if err := qManager.AddLocalQueue(ctx, lq.DeepCopy()); err != nil {
+					t.Fatalf("Inserting queue %s/%s in manager: %v", lq.Namespace, lq.Name, err)
+				}
+				cqCache.AddOrUpdateWorkload(t.Context(), log, storedWl.DeepCopy())
+				if !qManager.QueueSecondPassIfNeeded(ctx, storedWl, 0) {
+					t.Fatal("expected the workload to be queued for a second pass")
+				}
+				// The pass re-reads after backoff, so the concurrent write must land after that read.
+				fakeClock.Step(time.Second)
+				if tc.concurrentWrite != nil && !tc.duringEvictionWrite {
+					if !cqCache.AddOrUpdateWorkload(ctx, log, writeConcurrently(ctx, cl)) {
+						t.Error("Failed to update the workload in the cache")
+					}
+				}
+
+				scheduler := New(qManager, cqCache, cl, recorder, WithClock(t, fakeClock), WithPreemptionExpectations(preemptexpectations.New()))
+				wg := sync.WaitGroup{}
+				scheduler.setAdmissionRoutineWrapper(routine.NewWrapper(
+					func() { wg.Add(1) },
+					func() { wg.Done() },
+				))
+				ctx, cancel := context.WithTimeout(ctx, queueingTimeout)
+				defer cancel()
+				go cqCache.CleanUpOnContext(ctx)
+				go qManager.CleanUpOnContext(ctx)
+
+				scheduler.schedule(ctx)
+				wg.Wait()
+
+				if diff := cmp.Diff(1, statusWrites); diff != "" {
+					t.Errorf("unexpected workload status writes (-want,+got):\n%s", diff)
+				}
+				got := &kueue.Workload{}
+				if err := cl.Get(ctx, client.ObjectKeyFromObject(wlOnFailedNode), got); err != nil {
+					t.Fatalf("Getting workload %s: %v", wlOnFailedNode.Name, err)
+				}
+				if diff := cmp.Diff(tc.wantEvents, recorder.RecordedEvents); diff != "" {
+					t.Errorf("unexpected events (-want,+got):\n%s", diff)
+				}
+				workloadCmpOpts := cmp.Options{
+					cmpopts.EquateEmpty(),
+					cmpopts.IgnoreFields(metav1.ObjectMeta{}, "ResourceVersion"),
+					cmpopts.IgnoreFields(metav1.Condition{}, "LastTransitionTime"),
+					cmpopts.SortSlices(func(a, b metav1.Condition) bool { return a.Type < b.Type }),
+				}
+				// The fake SSA client cannot clear UnhealthyNodes during the fresh-copy eviction.
+				if !useMergePatch && tc.concurrentWrite == nil {
+					workloadCmpOpts = append(workloadCmpOpts, cmpopts.IgnoreFields(kueue.WorkloadStatus{}, "UnhealthyNodes"))
+				}
+				if diff := cmp.Diff(tc.want, got, workloadCmpOpts); diff != "" {
+					t.Errorf("unexpected workload (-want,+got):\n%s", diff)
+				}
+				if tc.concurrentWrite == nil {
+					return
+				}
+
+				// The retried second pass re-reads the concurrent write and makes no more writes.
+				// The fake clock runs the retry inside Step, so its reads are recorded synchronously.
+				retryReads.Lock()
+				retryReads.recording = true
+				retryReads.Unlock()
+				fakeClock.Step(time.Minute)
+				retryReads.Lock()
+				retryReads.recording = false
+				gotRetryResourceVersions := append([]string(nil), retryReads.resourceVersions...)
+				retryReads.Unlock()
+				if diff := cmp.Diff([]string{concurrentResourceVersion}, gotRetryResourceVersions); diff != "" {
+					t.Errorf("unexpected Workload resourceVersions read by the retry (-want,+got):\n%s", diff)
+				}
+				scheduler.schedule(ctx)
+				wg.Wait()
+
+				if diff := cmp.Diff(1, statusWrites); diff != "" {
+					t.Errorf("unexpected workload status writes after the retry (-want,+got):\n%s", diff)
+				}
+				if err := cl.Get(ctx, client.ObjectKeyFromObject(wlOnFailedNode), got); err != nil {
+					t.Fatalf("Getting workload %s: %v", wlOnFailedNode.Name, err)
+				}
+				if diff := cmp.Diff(tc.want, got, workloadCmpOpts); diff != "" {
+					t.Errorf("unexpected workload after the retry (-want,+got):\n%s", diff)
+				}
+				if diff := cmp.Diff(tc.wantEvents, recorder.RecordedEvents); diff != "" {
+					t.Errorf("unexpected events after the second cycle (-want,+got):\n%s", diff)
+				}
+			})
+		}
 	}
 }
