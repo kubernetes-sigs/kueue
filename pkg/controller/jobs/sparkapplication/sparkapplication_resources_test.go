@@ -445,6 +445,61 @@ func TestSparkPodResources(t *testing.T) {
 			}(),
 			wantErr: true,
 		},
+		"zero cores from sparkConf": {
+			pod: driverPod(sparkcommon.SparkDriverContainerName),
+			app: func() *sparkv1beta2.SparkApplication {
+				app := scalaApp(sparkv1beta2.DriverSpec{}, sparkv1beta2.ExecutorSpec{})
+				app.Spec.SparkConf = map[string]string{sparkcommon.SparkDriverCores: "0"}
+				return app
+			}(),
+			wantErr: true,
+		},
+		"negative cores from sparkConf": {
+			pod: executorPod(sparkcommon.Spark3DefaultExecutorContainerName),
+			app: func() *sparkv1beta2.SparkApplication {
+				app := scalaApp(sparkv1beta2.DriverSpec{}, sparkv1beta2.ExecutorSpec{})
+				app.Spec.SparkConf = map[string]string{sparkcommon.SparkExecutorCores: "-2"}
+				return app
+			}(),
+			wantErr: true,
+		},
+		"negative coreRequest": {
+			pod: driverPod(sparkcommon.SparkDriverContainerName),
+			app: scalaApp(sparkv1beta2.DriverSpec{
+				CoreRequest: new("-500m"),
+			}, sparkv1beta2.ExecutorSpec{}),
+			wantErr: true,
+		},
+		"negative request.cores from sparkConf": {
+			pod: executorPod(sparkcommon.Spark3DefaultExecutorContainerName),
+			app: func() *sparkv1beta2.SparkApplication {
+				app := scalaApp(sparkv1beta2.DriverSpec{}, sparkv1beta2.ExecutorSpec{})
+				app.Spec.SparkConf = map[string]string{sparkcommon.SparkKubernetesExecutorRequestCores: "-1"}
+				return app
+			}(),
+			wantErr: true,
+		},
+		"NaN memoryOverheadFactor": {
+			pod: driverPod(sparkcommon.SparkDriverContainerName),
+			app: func() *sparkv1beta2.SparkApplication {
+				app := scalaApp(sparkv1beta2.DriverSpec{}, sparkv1beta2.ExecutorSpec{})
+				app.Spec.MemoryOverheadFactor = new("NaN")
+				return app
+			}(),
+			wantErr: true,
+		},
+		"infinite memoryOverheadFactor with zero memory": {
+			// Inf * 0 is NaN, which would also pass the size check.
+			pod: driverPod(sparkcommon.SparkDriverContainerName),
+			app: func() *sparkv1beta2.SparkApplication {
+				app := scalaApp(sparkv1beta2.DriverSpec{
+					Memory: new("0"),
+				}, sparkv1beta2.ExecutorSpec{})
+				app.Spec.MemoryOverheadFactor = new("Inf")
+				return app
+			}(),
+			wantErr: true,
+		},
 	}
 
 	for name, tc := range tests {
