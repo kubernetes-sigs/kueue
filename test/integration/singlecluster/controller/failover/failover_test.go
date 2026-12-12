@@ -31,14 +31,20 @@ import (
 	metricsserver "sigs.k8s.io/controller-runtime/pkg/metrics/server"
 
 	config "sigs.k8s.io/kueue/apis/config/v1beta2"
+	kueuealpha "sigs.k8s.io/kueue/apis/kueue/v1alpha1"
 	kueue "sigs.k8s.io/kueue/apis/kueue/v1beta2"
 	qcache "sigs.k8s.io/kueue/pkg/cache/queue"
 	schdcache "sigs.k8s.io/kueue/pkg/cache/scheduler"
 	"sigs.k8s.io/kueue/pkg/constants"
 	"sigs.k8s.io/kueue/pkg/controller/core"
 	"sigs.k8s.io/kueue/pkg/controller/core/indexer"
+	"sigs.k8s.io/kueue/pkg/features"
 	"sigs.k8s.io/kueue/pkg/scheduler"
 	preemptexpectations "sigs.k8s.io/kueue/pkg/scheduler/preemption/expectations"
+	"sigs.k8s.io/kueue/pkg/scheduler/preemption/limits"
+	"sigs.k8s.io/kueue/pkg/scheduler/preemption/policy"
+	"sigs.k8s.io/kueue/pkg/util/roletracker"
+	utiltestingalpha "sigs.k8s.io/kueue/pkg/util/testing/v1alpha1"
 	utiltestingapi "sigs.k8s.io/kueue/pkg/util/testing/v1beta2"
 	"sigs.k8s.io/kueue/test/util/behavioral"
 	"sigs.k8s.io/kueue/test/util/behavioral/integration"
@@ -58,9 +64,33 @@ type replica struct {
 	cache  *schdcache.Cache
 	cancel context.CancelFunc
 	done   chan struct{}
+	// limits is the in-memory state of the PreemptionLimits, set only when the
+	// replica starts withPreemptionLimits.
+	limits *limits.PreemptionLimitTracker
 }
 
-func startReplica(name, leaderElectionID string) *replica {
+type replicaOptions struct {
+	preemptionLimitPruneInterval time.Duration
+}
+
+type replicaOption func(*replicaOptions)
+
+// withPreemptionLimits starts the replica the way the manager binary does with
+// the ConfigurablePreemptionLimits feature gate: with its own tracker and a
+// RoleTracker, so that the PreemptionLimit controller can tell a follower from
+// the leader. Enable the feature gates before starting the replica.
+func withPreemptionLimits(pruneInterval time.Duration) replicaOption {
+	return func(o *replicaOptions) {
+		o.preemptionLimitPruneInterval = pruneInterval
+	}
+}
+
+func startReplica(name, leaderElectionID string, opts ...replicaOption) *replica {
+	var replicaOpts replicaOptions
+	for _, opt := range opts {
+		opt(&replicaOpts)
+	}
+
 	mgr, err := ctrl.NewManager(cfg, manager.Options{
 		Scheme:                        k8sClient.Scheme(),
 		Metrics:                       metricsserver.Options{BindAddress: "0"},
@@ -88,15 +118,27 @@ func startReplica(name, leaderElectionID string) *replica {
 	cCache := schdcache.New(mgr.GetClient())
 	queues := integration.NewManager(replicaCtx, mgr.GetClient(), cCache,
 		qcache.WithPreemptionExpectations(preemptionExpectations))
-	failedCtrl, err := core.SetupControllers(mgr, queues, cCache, controllersCfg, core.SetupControllersOpts{
-		PreemptionExpectations: preemptionExpectations,
-	})
+	setupOpts := core.SetupControllersOpts{PreemptionExpectations: preemptionExpectations}
+	schedulerOpts := []scheduler.Option{scheduler.WithPreemptionExpectations(preemptionExpectations)}
+	var limitTracker *limits.PreemptionLimitTracker
+	if replicaOpts.preemptionLimitPruneInterval > 0 {
+		limitTracker = limits.NewPreemptionLimitTracker()
+		roleTracker := roletracker.NewRoleTracker(mgr.Elected())
+		go roleTracker.Start(replicaCtx, ginkgo.GinkgoLogr)
+		setupOpts.RoleTracker = roleTracker
+		setupOpts.PreemptionLimitTracker = limitTracker
+		setupOpts.PreemptionLimitPruneInterval = replicaOpts.preemptionLimitPruneInterval
+		schedulerOpts = append(schedulerOpts,
+			scheduler.WithRoleTracker(roleTracker),
+			scheduler.WithPreemptionLimitTracker(limitTracker),
+		)
+	}
+	failedCtrl, err := core.SetupControllers(mgr, queues, cCache, controllersCfg, setupOpts)
 	gomega.Expect(err).NotTo(gomega.HaveOccurred(), "replica", name, "controller", failedCtrl)
-	sched := scheduler.New(queues, cCache, mgr.GetClient(), mgr.GetEventRecorder(constants.AdmissionName),
-		scheduler.WithPreemptionExpectations(preemptionExpectations))
+	sched := scheduler.New(queues, cCache, mgr.GetClient(), mgr.GetEventRecorder(constants.AdmissionName), schedulerOpts...)
 	gomega.Expect(mgr.Add(sched)).To(gomega.Succeed())
 
-	r := &replica{mgr: mgr, cache: cCache, cancel: cancel, done: make(chan struct{})}
+	r := &replica{mgr: mgr, cache: cCache, cancel: cancel, done: make(chan struct{}), limits: limitTracker}
 	go func() {
 		defer close(r.done)
 		defer ginkgo.GinkgoRecover()
@@ -276,6 +318,74 @@ var _ = ginkgo.Describe("Cohort cycle on a follower", func() {
 					g.Expect(r.cache.ClusterQueueActive(kueue.ClusterQueueReference(cq.Name))).To(gomega.BeTrue())
 				}, behavioral.Timeout, behavioral.ShortInterval).Should(gomega.Succeed())
 			}
+		})
+	})
+})
+
+var _ = ginkgo.Describe("PreemptionLimit on a follower", func() {
+	var (
+		leader, follower *replica
+		limit            *kueuealpha.PreemptionLimit
+	)
+
+	ginkgo.BeforeEach(func() {
+		features.SetFeatureGateDuringTest(ginkgo.GinkgoTB(), features.ConfigurablePreemptions, true)
+		features.SetFeatureGateDuringTest(ginkgo.GinkgoTB(), features.ConfigurablePreemptionLimits, true)
+		leader = startReplica("first", "kueue-failover-limit-test", withPreemptionLimits(time.Second))
+		ginkgo.DeferCleanup(leader.stop)
+		gomega.Eventually(leader.elected, behavioral.Timeout, behavioral.ShortInterval).Should(gomega.BeTrue())
+		follower = startReplica("second", "kueue-failover-limit-test", withPreemptionLimits(time.Second))
+		ginkgo.DeferCleanup(follower.stop)
+	})
+
+	ginkgo.AfterEach(func() {
+		behavioral.ExpectObjectToBeDeleted(ctx, k8sClient, limit, true)
+	})
+
+	// The scheduler of a new leader limits preemptions only for the
+	// PreemptionLimits that are in its tracker. A follower has to fill the
+	// tracker before it is elected, and only the leader reports the status.
+	ginkgo.It("should track a PreemptionLimit before the takeover and report its status after it", func() {
+		limitRef := policy.PreemptionLimitReference("failover-limit")
+		limit = utiltestingalpha.MakePreemptionLimit(string(limitRef), kueuealpha.GlobalLimitAggregation).
+			Limit(1).
+			WindowSeconds(3600).
+			Obj()
+		behavioral.MustCreate(ctx, k8sClient, limit)
+
+		ginkgo.By("tracking the PreemptionLimit on the follower", func() {
+			gomega.Expect(follower.elected()).To(gomega.BeFalse())
+			// Counts is nil for a PreemptionLimit that is not tracked.
+			gomega.Eventually(func(g gomega.Gomega) {
+				g.Expect(follower.limits.Counts(time.Now(), limitRef)).NotTo(gomega.BeNil())
+			}, behavioral.Timeout, behavioral.ShortInterval).Should(gomega.Succeed())
+			gomega.Expect(follower.elected()).To(gomega.BeFalse())
+		})
+
+		ginkgo.By("reporting the status from the leader", func() {
+			gomega.Eventually(func(g gomega.Gomega) {
+				got := &kueuealpha.PreemptionLimit{}
+				g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(limit), got)).To(gomega.Succeed())
+				g.Expect(got.Status.Window).NotTo(gomega.BeNil())
+			}, behavioral.Timeout, behavioral.ShortInterval).Should(gomega.Succeed())
+		})
+
+		ginkgo.By("reporting the status from the new leader after the takeover", func() {
+			// stop returns once the first leader has exited, so it cannot update the
+			// status any more and a newer update has to come from the new leader.
+			leader.stop()
+			stopped := &kueuealpha.PreemptionLimit{}
+			gomega.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(limit), stopped)).To(gomega.Succeed())
+			gomega.Expect(stopped.Status.Window).NotTo(gomega.BeNil())
+
+			gomega.Eventually(follower.elected, behavioral.Timeout, behavioral.ShortInterval).Should(gomega.BeTrue())
+			gomega.Expect(follower.limits.Counts(time.Now(), limitRef)).NotTo(gomega.BeNil())
+			gomega.Eventually(func(g gomega.Gomega) {
+				got := &kueuealpha.PreemptionLimit{}
+				g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(limit), got)).To(gomega.Succeed())
+				g.Expect(got.Status.Window).NotTo(gomega.BeNil())
+				g.Expect(got.Status.Window.LastUpdateTime.After(stopped.Status.Window.LastUpdateTime.Time)).To(gomega.BeTrue())
+			}, behavioral.Timeout, behavioral.ShortInterval).Should(gomega.Succeed())
 		})
 	})
 })
