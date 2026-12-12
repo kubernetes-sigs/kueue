@@ -71,4 +71,19 @@ var _ = ginkgo.Describe("AppWrapper Webhook", func() {
 		createdAppWrapper.Labels[constants.QueueLabel] = "indexed_job"
 		gomega.Expect(k8sClient.Update(ctx, createdAppWrapper)).Should(utiltesting.BeForbiddenError())
 	})
+
+	ginkgo.It("the update doesn't succeed if the maximum execution time is changed to an invalid one", func() {
+		appwrapper := testingaw.MakeAppWrapper("aw-with-max-exec-time", ns.Name).
+			Queue("default").
+			Label(constants.MaxExecTimeSecondsLabel, "10").
+			Obj()
+		behavioral.MustCreate(ctx, k8sClient, appwrapper)
+
+		lookupKey := types.NamespacedName{Name: appwrapper.Name, Namespace: appwrapper.Namespace}
+		createdAppWrapper := &awv1beta2.AppWrapper{}
+		gomega.Expect(k8sClient.Get(ctx, lookupKey, createdAppWrapper)).Should(gomega.Succeed())
+
+		createdAppWrapper.Labels[constants.MaxExecTimeSecondsLabel] = "0"
+		gomega.Expect(k8sClient.Update(ctx, createdAppWrapper)).Should(utiltesting.BeForbiddenError())
+	})
 })

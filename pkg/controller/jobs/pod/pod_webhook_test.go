@@ -1660,6 +1660,24 @@ func TestValidateUpdate(t *testing.T) {
 				},
 			}.ToAggregate(),
 		},
+		"max exec time changed to an invalid value on a gated pod": {
+			oldPod: testingpod.MakePod("test-pod", "test-ns").
+				Queue("lq1").
+				Label(constants.MaxExecTimeSecondsLabel, "10").
+				KueueSchedulingGate().
+				Obj(),
+			newPod: testingpod.MakePod("test-pod", "test-ns").
+				Queue("lq1").
+				Label(constants.MaxExecTimeSecondsLabel, "0").
+				KueueSchedulingGate().
+				Obj(),
+			wantErr: field.ErrorList{
+				&field.Error{
+					Type:  field.ErrorTypeInvalid,
+					Field: "metadata.labels[" + constants.MaxExecTimeSecondsLabel + "]",
+				},
+			}.ToAggregate(),
+		},
 	}
 
 	for name, tc := range testCases {
