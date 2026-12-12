@@ -1,22 +1,9 @@
 # See the OWNERS docs at https://go.k8s.io/owners
 
-filters:
-  ".*":
-    emeritus_approvers:
-    - test-emeritus-approvers
-    approvers:
-    - test-approvers
-    reviewers:
-    - test-reviewers
+emeritus_approvers:
+- test-emeritus-approvers
 
-  "^integration/singlecluster/controller/jobs/ray(cluster(webhook)?|job|service)/":
-    reviewers:
-    - ray-integration-reviewers
-
-  "^integration/singlecluster/webhook/jobs/ray(cluster|job|service)_.*\\.go$":
-    reviewers:
-    - ray-integration-reviewers
-
-  "(^|/)(kuberay|ray)[^/]*_test\\.go$":
-    reviewers:
-    - ray-integration-reviewers
+approvers:
+- test-approvers
+reviewers:
+- test-reviewers
