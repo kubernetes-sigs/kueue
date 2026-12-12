@@ -172,6 +172,8 @@ gate setting. Otherwise, the unknown field or gate causes startup to fail. Delet
 
 - With an elastic batch Job and limit `0`, exercise `w1` to `w2` to `w3`: protect each predecessor while its replacement
   is pending, then verify it is deleted after the replacement is admitted.
+- Repeat the overlapping scale-up case with no ProvisioningRequest owned by the baseline slice, and verify the baseline
+  remains protected until no pending replacement needs it.
 
 #### e2e tests
 
