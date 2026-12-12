@@ -119,6 +119,14 @@ type JobWithReclaimablePods interface {
 	ReclaimablePods(ctx context.Context, c client.Client) ([]kueue.ReclaimablePod, error)
 }
 
+// JobWithWorkloadReclaimablePods optionally computes reclaimable Pods relative to
+// the Workload's PodSet counts, which can differ from a partially admitted job.
+// Implementations keep JobWithReclaimablePods for callers without a Workload.
+type JobWithWorkloadReclaimablePods interface {
+	JobWithReclaimablePods
+	ReclaimablePodsForWorkload(ctx context.Context, c client.Client, wl *kueue.Workload) ([]kueue.ReclaimablePod, error)
+}
+
 // JobWithPartialPreemption is an optional interface implemented by elastic integrations that choose
 // which Pods to evict when a partial-preemption request is set on their Workload. Without it,
 // Kueue evicts no Pods for the integration.
