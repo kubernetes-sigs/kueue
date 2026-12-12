@@ -26,6 +26,7 @@ import (
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/testutil"
 	dto "github.com/prometheus/client_model/go"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 
 	configapi "sigs.k8s.io/kueue/apis/config/v1beta2"
@@ -1321,5 +1322,76 @@ func TestPodsReadyActiveWorkloadsMetrics(t *testing.T) {
 	}
 	if diff := cmp.Diff(wantLQLeaderOne, metrics.CollectFilteredGaugeVec(LocalQueuePodsReadyActiveWorkloads, map[string]string{"name": string(lqRef.Name), "namespace": lqRef.Namespace})); diff != "" {
 		t.Errorf("ClearCacheMetrics affected LocalQueue series (-want,+got):\n%s", diff)
+	}
+}
+
+func TestRegisterMultiKueueClusterStatus(t *testing.T) {
+	for name, enabled := range map[string]bool{"enabled": true, "disabled": false} {
+		t.Run(name, func(t *testing.T) {
+			features.SetFeatureGateDuringTest(t, features.MultiKueueMetricForClusterByStatus, enabled)
+			features.SetFeatureGateDuringTest(t, features.DQOMultiKueueCapacityProvider, false)
+			registry := prometheus.NewRegistry()
+			originalRegistry := ctrlmetrics.Registry
+			ctrlmetrics.Registry = registry
+			MultiKueueClusterByStatus.Reset()
+			t.Cleanup(func() {
+				ctrlmetrics.Registry = originalRegistry
+				ReportMultiKueueClusterStatuses(nil, nil)
+			})
+			Register()
+			// Populate even when disabled to verify that the collector is not exposed.
+			ReportMultiKueueClusterStatuses(map[kueue.ClusterQueueReference]map[string]metav1.ConditionStatus{
+				"cq": {"worker": metav1.ConditionTrue},
+			}, nil)
+			count, err := testutil.GatherAndCount(registry, "multikueue_cluster_status")
+			if err != nil {
+				t.Fatalf("Gathering metrics: %v", err)
+			}
+			want := 0
+			if enabled {
+				want = len(ConditionStatusValues)
+			}
+			if count != want {
+				t.Errorf("Registered series = %d, want %d", count, want)
+			}
+		})
+	}
+}
+
+func TestReportMultiKueueClusterStatusesDropsPreviousRole(t *testing.T) {
+	t.Cleanup(func() { ReportMultiKueueClusterStatuses(nil, nil) })
+	snapshot := map[kueue.ClusterQueueReference]map[string]metav1.ConditionStatus{
+		"cq": {"worker": metav1.ConditionTrue},
+	}
+
+	ReportMultiKueueClusterStatuses(snapshot, roletracker.NewFakeRoleTracker(roletracker.RoleFollower))
+	ReportMultiKueueClusterStatuses(snapshot, roletracker.NewFakeRoleTracker(roletracker.RoleLeader))
+
+	if got := testutil.CollectAndCount(MultiKueueClusterByStatus); got != len(ConditionStatusValues) {
+		t.Errorf("Expected only leader series after the role change, got %d series", got)
+	}
+	if got := testutil.ToFloat64(MultiKueueClusterByStatus.WithLabelValues("cq", "worker", string(metav1.ConditionTrue), roletracker.RoleLeader)); got != 1 {
+		t.Errorf("Leader active series = %v, want 1", got)
+	}
+}
+
+func TestMultiKueueClusterStatusCleanup(t *testing.T) {
+	t.Cleanup(func() { ReportMultiKueueClusterStatuses(nil, nil) })
+	snapshot := map[kueue.ClusterQueueReference]map[string]metav1.ConditionStatus{
+		"cq": {"worker": metav1.ConditionTrue},
+	}
+	tracker := roletracker.NewFakeRoleTracker(roletracker.RoleFollower)
+	ReportMultiKueueClusterStatuses(snapshot, tracker)
+	ClearGaugeMetricsForRole(roletracker.RoleLeader)
+	if got := testutil.CollectAndCount(MultiKueueClusterByStatus); got != len(ConditionStatusValues) {
+		t.Errorf("Follower series after clearing leader = %d, want %d", got, len(ConditionStatusValues))
+	}
+	ClearGaugeMetricsForRole(roletracker.RoleFollower)
+	if got := testutil.CollectAndCount(MultiKueueClusterByStatus); got != 0 {
+		t.Errorf("Follower series after clearing follower = %d, want 0", got)
+	}
+	InitMetricVectors(nil)
+	if got := len(multiKueueClusterStatusKeys); got != 0 {
+		t.Errorf("Tracked keys after initializing metric vectors = %d, want 0", got)
 	}
 }
