@@ -529,7 +529,7 @@ func validatePartialPreemption(oldObject, newObject client.Object, oldSpec, newS
 		if oldGroupsByName != nil {
 			if oldGroup, exists := oldGroupsByName[wgs.GroupName]; exists {
 				oldVal, oldFound := oldGroup.Template.Annotations[constants.PodSetPartialPreemptionMinRetainedCountAnnotation]
-				if oldFound && oldVal == value && !(wgs.NumOfHosts > 1 && oldGroup.NumOfHosts <= 1) {
+				if oldFound && oldVal == value && (wgs.NumOfHosts <= 1 || oldGroup.NumOfHosts > 1) {
 					continue
 				}
 			}
