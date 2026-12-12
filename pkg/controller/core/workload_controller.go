@@ -2216,7 +2216,7 @@ func parseWorkloadTimeouts(ctx context.Context, wl *kueue.Workload) (*int64, *in
 	if cfg == nil {
 		// Not yet migrated to the spec field: fall back to the legacy annotation.
 		var err error
-		cfg, err = waitforpodsready.ParseWaitForPodsReady(wl)
+		cfg, err = waitforpodsready.ParseValidWaitForPodsReady(wl)
 		if err != nil {
 			ctrl.LoggerFrom(ctx).Error(err, "Failed to parse WaitForPodsReady annotation; falling back to cluster-level configuration")
 			return nil, nil
