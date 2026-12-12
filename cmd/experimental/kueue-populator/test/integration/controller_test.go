@@ -27,6 +27,7 @@ import (
 	config "sigs.k8s.io/kueue/apis/config/v1beta2"
 	kueue "sigs.k8s.io/kueue/apis/kueue/v1beta2"
 	"sigs.k8s.io/kueue/cmd/experimental/kueue-populator/pkg/constants"
+	utiltesting "sigs.k8s.io/kueue/pkg/util/testing"
 	utiltestingapi "sigs.k8s.io/kueue/pkg/util/testing/v1beta2"
 	"sigs.k8s.io/kueue/test/util/behavioral"
 )
@@ -227,8 +228,49 @@ var _ = ginkgo.Describe("KueuePopulator controller", ginkgo.Serial, func() {
 			}, behavioral.ConsistentDuration, behavioral.Interval).Should(gomega.Succeed())
 		})
 
-		ginkgo.It("should handle ClusterQueue with nil NamespaceSelector", func() {
+		ginkgo.It("should not create a LocalQueue for a ClusterQueue with a nil NamespaceSelector", func() {
 			cq = utiltestingapi.MakeClusterQueue("cq-nil-selector").
+				NamespaceSelector(nil).
+				GeneratedName("cq-").
+				Obj()
+			gomega.Expect(k8sClient.Create(ctx, cq)).To(gomega.Succeed())
+
+			// A probe ClusterQueue created after the nil-selector one populates
+			// its own namespace. Once its LocalQueue exists, the controller has
+			// processed the earlier ClusterQueue event too.
+			probeNs := &corev1.Namespace{
+				GenerateName: "ns-probe-",
+				Labels:       map[string]string{"populator-probe": "nil-selector"},
+			}
+			gomega.Expect(k8sClient.Create(ctx, probeNs)).To(gomega.Succeed())
+			defer func() {
+				gomega.Expect(behavioral.DeleteNamespace(ctx, k8sClient, probeNs)).To(gomega.Succeed())
+			}()
+			probeCQ := utiltestingapi.MakeClusterQueue("cq-probe").
+				NamespaceSelector(&metav1.LabelSelector{
+					MatchLabels: probeNs.Labels,
+				}).
+				GeneratedName("cq-probe-").
+				Obj()
+			gomega.Expect(k8sClient.Create(ctx, probeCQ)).To(gomega.Succeed())
+			defer func() {
+				gomega.Expect(behavioral.DeleteObject(ctx, k8sClient, probeCQ)).To(gomega.Succeed())
+				behavioral.ExpectObjectToBeDeleted(ctx, k8sClient, probeCQ, true)
+			}()
+
+			probeLQKey := types.NamespacedName{Name: "default-lq", Namespace: probeNs.Name}
+			gomega.Eventually(func(g gomega.Gomega) {
+				g.Expect(k8sClient.Get(ctx, probeLQKey, &kueue.LocalQueue{})).To(gomega.Succeed())
+			}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
+
+			createdLQKey := types.NamespacedName{Name: "default-lq", Namespace: ns.Name}
+			gomega.Consistently(func(g gomega.Gomega) {
+				g.Expect(k8sClient.Get(ctx, createdLQKey, &kueue.LocalQueue{})).To(utiltesting.BeNotFoundError())
+			}, behavioral.ConsistentDuration, behavioral.Interval).Should(gomega.Succeed())
+		})
+
+		ginkgo.It("should handle ClusterQueue with an empty NamespaceSelector", func() {
+			cq = utiltestingapi.MakeClusterQueue("cq-empty-selector").
 				GeneratedName("cq-").
 				Obj()
 			gomega.Expect(k8sClient.Create(ctx, cq)).To(gomega.Succeed())
