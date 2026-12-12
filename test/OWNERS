@@ -17,6 +17,6 @@ filters:
     reviewers:
     - ray-integration-reviewers
 
-  "(^|/)(kuberay|ray(job|service)?_autoscaling|rayjob)[^/]*_test\\.go$":
+  "(^|/)(kuberay|ray)[^/]*_test\\.go$":
     reviewers:
     - ray-integration-reviewers
