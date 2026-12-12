@@ -21,7 +21,6 @@ import (
 	"strconv"
 	"time"
 
-	"github.com/go-logr/logr"
 	corev1 "k8s.io/api/core/v1"
 	apimeta "k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -37,6 +36,7 @@ import (
 
 	kueue "sigs.k8s.io/kueue/apis/kueue/v1beta2"
 	"sigs.k8s.io/kueue/cmd/experimental/kueue-priority-booster/pkg/constants"
+	clientutil "sigs.k8s.io/kueue/pkg/util/client"
 )
 
 // PriorityBoostReconciler watches Workload objects and, once a workload has
@@ -121,11 +121,18 @@ func (r *PriorityBoostReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 		return ctrl.Result{}, client.IgnoreNotFound(err)
 	}
 
-	if !r.workloadInScope(&wl) {
-		return ctrl.Result{}, r.clearBoostAnnotationIfPresent(ctx, &wl, log)
+	// When the Workload is out of scope, leave newBoost at zero to clear a controller-managed negative boost.
+	var newBoost int32
+	var requeueAfter time.Duration
+	if r.workloadInScope(&wl) {
+		newBoost, requeueAfter = r.computeBoost(&wl)
+	} else {
+		// Preserve manual boosts and skip Workloads that have no boost.
+		n, err := strconv.ParseInt(wl.Annotations[constants.PriorityBoostAnnotationKey], 10, 64)
+		if err != nil || n >= 0 {
+			return ctrl.Result{}, nil
+		}
 	}
-
-	newBoost, requeueAfter := r.computeBoost(&wl)
 	// Skip Patch only when the annotation already matches computeBoost's target. Do not use
 	// requeueAfter != 0 alone: while admitted inside timeSharingInterval, newBoost is 0 and
 	// requeueAfter is positive, but a stale non-empty annotation must still be cleared.
@@ -134,23 +141,33 @@ func (r *PriorityBoostReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 		return ctrl.Result{RequeueAfter: requeueAfter}, nil
 	}
 
-	patch := client.MergeFrom(wl.DeepCopy())
-	if newBoost != 0 {
-		r.setBoostAnnotation(&wl, newBoost)
-	} else {
-		r.clearBoostAnnotation(&wl)
-	}
-
-	if err := r.client.Patch(ctx, &wl, patch); err != nil {
+	// clientutil.Patch includes the observed resourceVersion by default. Return conflicts
+	// so the next reconcile recomputes the boost. WithRetryOnConflict would apply
+	// the stale newBoost to the re-fetched Workload.
+	if err := clientutil.Patch(ctx, r.client, &wl, func() (bool, error) {
+		if newBoost != 0 {
+			if wl.Annotations == nil {
+				wl.Annotations = make(map[string]string)
+			}
+			wl.Annotations[constants.PriorityBoostAnnotationKey] = strconv.FormatInt(int64(newBoost), 10)
+		} else {
+			delete(wl.Annotations, constants.PriorityBoostAnnotationKey)
+		}
+		return true, nil
+	}); err != nil {
 		return ctrl.Result{}, err
 	}
 	if newBoost != 0 {
+		r.recorder.Eventf(&wl, nil, corev1.EventTypeNormal, "PriorityBoostSet", "PriorityBoostSet",
+			"Set %s=%s after time-sharing window", constants.PriorityBoostAnnotationKey, strconv.FormatInt(int64(newBoost), 10))
 		log.V(3).Info("Set priority-boost annotation after time-sharing window",
 			"workload", klog.KObj(&wl),
 			"annotationKey", constants.PriorityBoostAnnotationKey,
 			"annotationValue", strconv.FormatInt(int64(newBoost), 10),
 			"requeueAfter", requeueAfter)
 	} else {
+		r.recorder.Eventf(&wl, nil, corev1.EventTypeNormal, "PriorityBoostCleared", "PriorityBoostCleared",
+			"Cleared %s (workload not in scope, not admitted, or feature disabled)", constants.PriorityBoostAnnotationKey)
 		log.V(3).Info("Removed priority-boost annotation",
 			"workload", klog.KObj(&wl),
 			"annotationKey", constants.PriorityBoostAnnotationKey)
@@ -168,48 +185,6 @@ func (r *PriorityBoostReconciler) hasDesiredNegativeBoostValue(wl *kueue.Workloa
 		desired = strconv.FormatInt(int64(newBoost), 10)
 	}
 	return wl.Annotations[constants.PriorityBoostAnnotationKey] == desired
-}
-
-func (r *PriorityBoostReconciler) setBoostAnnotation(wl *kueue.Workload, newBoost int32) {
-	desiredBoostStr := strconv.FormatInt(int64(newBoost), 10)
-	if wl.Annotations == nil {
-		wl.Annotations = make(map[string]string)
-	}
-	wl.Annotations[constants.PriorityBoostAnnotationKey] = desiredBoostStr
-	r.recorder.Eventf(wl, nil, corev1.EventTypeNormal, "PriorityBoostSet", "PriorityBoostSet",
-		"Set %s=%s after time-sharing window",
-		constants.PriorityBoostAnnotationKey, desiredBoostStr)
-}
-
-func (r *PriorityBoostReconciler) clearBoostAnnotation(wl *kueue.Workload) {
-	delete(wl.Annotations, constants.PriorityBoostAnnotationKey)
-	r.recorder.Eventf(wl, nil, corev1.EventTypeNormal, "PriorityBoostCleared", "PriorityBoostCleared",
-		"Cleared %s (workload not in scope, not admitted, or feature disabled)",
-		constants.PriorityBoostAnnotationKey)
-}
-
-// clearBoostAnnotationIfPresent patches the workload to remove the
-// priority-boost annotation only when it holds a controller-managed (negative)
-// value. Manually-set annotations (zero or positive) are left untouched.
-func (r *PriorityBoostReconciler) clearBoostAnnotationIfPresent(ctx context.Context, wl *kueue.Workload, log logr.Logger) error {
-	val := wl.Annotations[constants.PriorityBoostAnnotationKey]
-	if val == "" {
-		return nil
-	}
-	// Non-negative or unparseable values are treated as manually-set and left alone;
-	n, _ := strconv.ParseInt(val, 10, 64)
-	if n >= 0 {
-		return nil
-	}
-	patch := client.MergeFrom(wl.DeepCopy())
-	r.clearBoostAnnotation(wl)
-	if err := r.client.Patch(ctx, wl, patch); err != nil {
-		return err
-	}
-	log.V(3).Info("Removed priority-boost annotation",
-		"workload", klog.KObj(wl),
-		"annotationKey", constants.PriorityBoostAnnotationKey)
-	return nil
 }
 
 func (r *PriorityBoostReconciler) SetupWithManager(mgr ctrl.Manager) error {

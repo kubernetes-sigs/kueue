@@ -23,6 +23,7 @@ import (
 
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
@@ -388,34 +389,102 @@ func TestReconcile_NoPatchWhenAlreadyDesired(t *testing.T) {
 }
 
 func TestReconcile_ConflictThenSuccess(t *testing.T) {
-	ctx := t.Context()
-	scheme := newTestScheme(t)
-	wl := admittedWorkload(time.Now().Add(-60 * time.Minute))
-	baseClient := fake.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(wl).WithObjects(wl).Build()
-	conflictInjected := false
-	cl := interceptor.NewClient(baseClient, interceptor.Funcs{
-		Patch: func(ctx context.Context, c client.WithWatch, obj client.Object, patch client.Patch, opts ...client.PatchOption) error {
-			if !conflictInjected {
-				conflictInjected = true
-				return apierrors.NewConflict(schema.GroupResource{Group: "kueue.x-k8s.io", Resource: "workloads"}, obj.GetName(), nil)
-			}
-			return c.Patch(ctx, obj, patch, opts...)
+	const manualBoost = "500"
+	now := time.Now()
+	batch := map[string]string{"tier": "batch"}
+	expired := now.Add(-2 * defaultTimeWindow)
+	makeWorkload := func(at time.Time, tier, boost string) *kueue.Workload {
+		wl := admittedWorkload(at)
+		wl.Labels = map[string]string{"tier": tier}
+		if boost != "" {
+			wl.Annotations = map[string]string{constants.PriorityBoostAnnotationKey: boost}
+		}
+		return wl
+	}
+	cases := map[string]struct {
+		wl           *kueue.Workload
+		manualUpdate bool
+		wantBoost    string
+	}{
+		"transient conflict": {
+			wl:        makeWorkload(expired, "batch", ""),
+			wantBoost: "-100000",
 		},
-	})
-	r := NewPriorityBoostReconciler(cl, events.NewFakeRecorder(32), defaultReconcilerOpts()...)
-	req := types.NamespacedName{Name: wl.Name, Namespace: wl.Namespace}
-	if _, err := r.Reconcile(ctx, ctrlRequest(req)); err == nil {
-		t.Fatal("expected first reconcile to fail with conflict")
+		"manual update while setting a boost": {
+			wl:           makeWorkload(expired, "batch", ""),
+			manualUpdate: true,
+			wantBoost:    manualBoost,
+		},
+		"manual update while clearing a boost inside the time-sharing window": {
+			wl:           makeWorkload(now.Add(-defaultTimeWindow/2), "batch", "-100000"),
+			manualUpdate: true,
+			wantBoost:    manualBoost,
+		},
+		"manual update while clearing a boost outside the selector": {
+			wl:           makeWorkload(now, "interactive", "-100000"),
+			manualUpdate: true,
+			wantBoost:    manualBoost,
+		},
 	}
-	if _, err := r.Reconcile(ctx, ctrlRequest(req)); err != nil {
-		t.Fatalf("second reconcile: %v", err)
-	}
-	var updated kueue.Workload
-	if err := baseClient.Get(ctx, req, &updated); err != nil {
-		t.Fatalf("Get: %v", err)
-	}
-	if got, want := updated.Annotations[constants.PriorityBoostAnnotationKey], "-100000"; got != want {
-		t.Errorf("annotation=%q want %q", got, want)
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			ctx := t.Context()
+			key := client.ObjectKeyFromObject(tc.wl)
+			base := fake.NewClientBuilder().WithScheme(newTestScheme(t)).WithStatusSubresource(tc.wl).WithObjects(tc.wl).Build()
+			firstPatch := true
+			cl := interceptor.NewClient(base, interceptor.Funcs{
+				Patch: func(ctx context.Context, c client.WithWatch, obj client.Object, patch client.Patch, opts ...client.PatchOption) error {
+					if firstPatch {
+						firstPatch = false
+						if !tc.manualUpdate {
+							return apierrors.NewConflict(schema.GroupResource{Group: "kueue.x-k8s.io", Resource: "workloads"}, obj.GetName(), nil)
+						}
+						var current kueue.Workload
+						if err := c.Get(ctx, key, &current); err != nil {
+							return err
+						}
+						current.Labels["tier"] = "interactive"
+						if current.Annotations == nil {
+							current.Annotations = make(map[string]string)
+						}
+						current.Annotations[constants.PriorityBoostAnnotationKey] = manualBoost
+						if err := c.Update(ctx, &current); err != nil {
+							return err
+						}
+					}
+					return c.Patch(ctx, obj, patch, opts...)
+				},
+			})
+			recorder := events.NewFakeRecorder(4)
+			opts := append(defaultReconcilerOpts(), WithWorkloadSelector(labels.SelectorFromSet(batch)))
+			r := NewPriorityBoostReconciler(cl, recorder, opts...)
+			req := ctrlRequest(key)
+			if _, err := r.Reconcile(ctx, req); !apierrors.IsConflict(err) {
+				t.Fatalf("first reconcile returned %v, want conflict", err)
+			}
+			select {
+			case event := <-recorder.Events:
+				t.Errorf("unexpected event after conflict: %s", event)
+			default:
+			}
+			if _, err := r.Reconcile(ctx, req); err != nil {
+				t.Fatalf("second reconcile: %v", err)
+			}
+			var updated kueue.Workload
+			if err := base.Get(ctx, key, &updated); err != nil {
+				t.Fatal(err)
+			}
+			if got := updated.Annotations[constants.PriorityBoostAnnotationKey]; got != tc.wantBoost {
+				t.Errorf("annotation = %q, want %q", got, tc.wantBoost)
+			}
+			if tc.manualUpdate {
+				select {
+				case event := <-recorder.Events:
+					t.Errorf("unexpected event for preserved manual boost: %s", event)
+				default:
+				}
+			}
+		})
 	}
 }
 
