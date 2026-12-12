@@ -11202,6 +11202,7 @@ func TestPod_IsActive(t *testing.T) {
 		fields                 fields
 		enableFastQuotaRelease bool
 		want                   bool
+		wantRecheckAfter       time.Duration
 	}{
 		"RegularPod": {
 			want: false,
@@ -11273,6 +11274,42 @@ func TestPod_IsActive(t *testing.T) {
 					},
 				},
 			},
+			want:             true,
+			wantRecheckAfter: 30*time.Second + time.Nanosecond,
+		},
+		"PodGroup rechecks after the latest deletion deadline": {
+			fields: fields{
+				list: corev1.PodList{Items: []corev1.Pod{
+					*testingpod.MakePod("earlier", "ns").StatusPhase(corev1.PodRunning).
+						DeletionTimestamp(now.Add(10 * time.Second)).DeletionGracePeriod(30).Obj(),
+					*testingpod.MakePod("later", "ns").StatusPhase(corev1.PodRunning).
+						DeletionTimestamp(now.Add(20 * time.Second)).DeletionGracePeriod(30).Obj(),
+					*testingpod.MakePod("succeeded", "ns").StatusPhase(corev1.PodSucceeded).
+						DeletionTimestamp(now.Add(30 * time.Second)).DeletionGracePeriod(30).Obj(),
+				}},
+			},
+			want:             true,
+			wantRecheckAfter: 20*time.Second + time.Nanosecond,
+		},
+		"PodGroup waits for events when an active Pod has no deletion timestamp": {
+			fields: fields{
+				list: corev1.PodList{Items: []corev1.Pod{
+					*testingpod.MakePod("terminating", "ns").StatusPhase(corev1.PodRunning).
+						DeletionTimestamp(now.Add(10 * time.Second)).DeletionGracePeriod(30).Obj(),
+					*testingpod.MakePod("running", "ns").StatusPhase(corev1.PodRunning).Obj(),
+				}},
+			},
+			want: true,
+		},
+		"PodGroup waits for events when an active Pod has no deletion grace period": {
+			fields: fields{
+				list: corev1.PodList{Items: []corev1.Pod{
+					*testingpod.MakePod("unknown-deadline", "ns").StatusPhase(corev1.PodRunning).
+						DeletionTimestamp(now.Add(10 * time.Second)).Obj(),
+					*testingpod.MakePod("known-deadline", "ns").StatusPhase(corev1.PodRunning).
+						DeletionTimestamp(now.Add(20 * time.Second)).DeletionGracePeriod(30).Obj(),
+				}},
+			},
 			want: true,
 		},
 		"FastQuotaRelease_PodWithDeletionTimestamp_Inactive": {
@@ -11305,7 +11342,8 @@ func TestPod_IsActive(t *testing.T) {
 					},
 				},
 			},
-			want: true,
+			want:             true,
+			wantRecheckAfter: 30*time.Second + time.Nanosecond,
 		},
 		"FastQuotaRelease_Disabled_PodPastDeletionTimestamp_Inactive": {
 			enableFastQuotaRelease: false,
@@ -11337,7 +11375,8 @@ func TestPod_IsActive(t *testing.T) {
 					},
 				},
 			},
-			want: true,
+			want:             true,
+			wantRecheckAfter: time.Nanosecond,
 		},
 		"FastQuotaRelease_MixedGroup_SomeTerminating_SomeRunning": {
 			enableFastQuotaRelease: true,
@@ -11392,6 +11431,10 @@ func TestPod_IsActive(t *testing.T) {
 			}
 			if got := p.IsActive(); got != tt.want {
 				t.Errorf("IsActive() = %v, want %v", got, tt.want)
+			}
+			active, recheckAfter := p.IsActiveWithRecheck()
+			if active != tt.want || recheckAfter != tt.wantRecheckAfter {
+				t.Errorf("IsActiveWithRecheck() = (%v, %v), want (%v, %v)", active, recheckAfter, tt.want, tt.wantRecheckAfter)
 			}
 		})
 	}

@@ -516,12 +516,29 @@ func (p *Pod) PodSets(ctx context.Context, _ client.Client) ([]kueue.PodSet, err
 // its grace period status. This allows quota to be released as soon as
 // preempted pods begin terminating.
 func (p *Pod) IsActive() bool {
-	for i := range p.list.Items {
-		if active, _ := PodActivity(&p.list.Items[i], p.clock.Now()); active {
-			return true
-		}
+	active, _ := p.IsActiveWithRecheck()
+	return active
+}
+
+// IsActiveWithRecheck reports group activity and the delay until all active Pods
+// have passed their deletion deadlines, if every active Pod has a known deadline.
+func (p *Pod) IsActiveWithRecheck() (bool, time.Duration) {
+	if len(p.list.Items) == 0 {
+		return false, 0
 	}
-	return false
+	now := p.clock.Now()
+	var recheckAfter time.Duration
+	for i := range p.list.Items {
+		active, after := PodActivity(&p.list.Items[i], now)
+		if !active {
+			continue
+		}
+		if after == 0 {
+			return true, 0
+		}
+		recheckAfter = max(recheckAfter, after)
+	}
+	return recheckAfter > 0, recheckAfter
 }
 
 // PodActivity reports whether a Pod still consumes a reservation.
