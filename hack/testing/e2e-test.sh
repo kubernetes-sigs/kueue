@@ -43,13 +43,22 @@ function cleanup {
 
     cluster_collect_artifacts "$KIND_CLUSTER_NAME" ""
 
+    if [[ "${E2E_COVERAGE:-false}" == true ]]; then
+        if e2e_coverage_collect "$KIND_CLUSTER_NAME" ""; then
+            e2e_coverage_profile || { ((exit_code != 0)) || exit_code=1; }
+        else
+            ((exit_code != 0)) || exit_code=1
+        fi
+    fi
+
     if e2e_should_delete_cluster; then
-        cluster_cleanup "$KIND_CLUSTER_NAME"
+        cluster_cleanup "$KIND_CLUSTER_NAME" || echo "WARNING: failed to delete kind cluster '$KIND_CLUSTER_NAME'" >&2
     else
         echo "Keeping kind cluster '$KIND_CLUSTER_NAME' (E2E_MODE=${E2E_MODE})."
         echo "To delete it:"
         echo "  kind delete clusters $KIND_CLUSTER_NAME"
     fi
+    exit "$exit_code"
 }
 
 function startup {

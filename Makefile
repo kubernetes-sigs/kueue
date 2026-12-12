@@ -20,6 +20,17 @@ else
 endif
 
 GO_CMD ?= go
+export GO_CMD
+
+# Opt in for both the manager image and the e2e runner in one Make invocation.
+E2E_COVERAGE ?= false
+ifneq ($(E2E_COVERAGE),false)
+ifneq ($(E2E_COVERAGE),true)
+$(error E2E_COVERAGE must be true or false)
+endif
+endif
+export E2E_COVERAGE
+MANAGER_COVERAGE_FLAGS = $(if $(filter true,$(E2E_COVERAGE)),-cover -covermode=atomic -coverpkg=sigs.k8s.io/kueue/...)
 
 GIT_TAG ?= $(shell git describe --tags --dirty --always)
 GIT_COMMIT ?= $(shell git rev-parse HEAD)
@@ -242,7 +253,7 @@ sync-hugo-version:
 
 .PHONY: build
 build:
-	$(GO_BUILD_ENV) $(GO_CMD) build -ldflags="$(LD_FLAGS)" -o bin/manager cmd/kueue/main.go
+	$(GO_BUILD_ENV) $(GO_CMD) build $(MANAGER_COVERAGE_FLAGS) -ldflags="$(LD_FLAGS)" -o bin/manager ./cmd/kueue
 
 .PHONY: run
 run: compile-crd-manifests generate fmt vet ## Run a controller from your host.
@@ -280,6 +291,7 @@ image-build:
 		--build-arg BASE_IMAGE=$(BASE_IMAGE) \
 		--build-arg BUILDER_IMAGE=$(BUILDER_IMAGE) \
 		--build-arg CGO_ENABLED=$(CGO_ENABLED) \
+		--build-arg E2E_COVERAGE=$(E2E_COVERAGE) \
 		--build-arg GIT_TAG=$(GIT_TAG) \
 		--build-arg GIT_COMMIT=$(GIT_COMMIT) \
 		--build-arg IMAGE_BUILD_GOMAXPROCS="$(IMAGE_BUILD_GOMAXPROCS)" \
