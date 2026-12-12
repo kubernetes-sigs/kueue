@@ -75,11 +75,13 @@ func classicalPreemptionStrategy(ctx context.Context, preemptor *Preemptor, pree
 	// in which we try allowBorrowing=false before true is to keep compatibility with
 	// previous versions.
 	switch {
-	case candidatesGenerator.NoCandidateFromOtherQueues() || (borrowWithinCohortForbidden && !queueUnderNominalInResourcesNeedingPreemption(preemptionCtx)):
+	case candidatesGenerator.NoCandidateFromOtherQueues():
 		attemptPossibleOpts = []preemptionAttemptOpts{{true}}
-	case borrowWithinCohortForbidden && candidatesGenerator.NoCandidateForHierarchicalReclaim():
+	case borrowWithinCohortForbidden && candidatesGenerator.NoCandidateForHierarchicalReclaim() &&
+		queueUnderNominalInResourcesNeedingPreemption(preemptionCtx):
 		attemptPossibleOpts = []preemptionAttemptOpts{{false}, {true}}
 	default:
+		// Even at nominal quota, same-queue preemption can make room to reclaim without borrowing.
 		attemptPossibleOpts = []preemptionAttemptOpts{{true}, {false}}
 	}
 
