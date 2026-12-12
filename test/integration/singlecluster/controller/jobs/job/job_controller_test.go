@@ -48,6 +48,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 	"sigs.k8s.io/controller-runtime/pkg/manager"
+	controllermetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 
 	configapi "sigs.k8s.io/kueue/apis/config/v1beta2"
 	kueue "sigs.k8s.io/kueue/apis/kueue/v1beta2"
@@ -5295,8 +5296,13 @@ var _ = ginkgo.Describe("Job controller when TopologyAwareScheduling is enabled 
 			}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
 		})
 
-		ginkgo.By("restarting the manager with TopologyAwareScheduling enabled", func() {
-			restartManagerWithTAS(true)
+		ginkgo.By("restarting the manager with TopologyAwareScheduling enabled and waiting for reconciliation", func() {
+			stopManager()
+			before := successfulJobReconciles()
+			features.SetFeatureGateDuringTest(ginkgo.GinkgoTB(), features.TopologyAwareScheduling, true)
+			startManager()
+			gomega.Eventually(successfulJobReconciles, behavioral.Timeout, behavioral.Interval).
+				Should(gomega.BeNumerically(">", before))
 		})
 
 		ginkgo.By("verifying the Workload is consistently preserved and the Job remains unsuspended", func() {
@@ -10192,3 +10198,29 @@ var _ = ginkgo.Describe("Job controller with Concurrent Admission", ginkgo.Label
 		})
 	})
 })
+
+func successfulJobReconciles() float64 {
+	ginkgo.GinkgoHelper()
+	families, err := controllermetrics.Registry.Gather()
+	gomega.Expect(err).Should(gomega.Succeed())
+	for _, family := range families {
+		if family.GetName() != "controller_runtime_reconcile_total" {
+			continue
+		}
+		for _, metric := range family.GetMetric() {
+			var controller, result string
+			for _, label := range metric.GetLabel() {
+				switch label.GetName() {
+				case "controller":
+					controller = label.GetValue()
+				case "result":
+					result = label.GetValue()
+				}
+			}
+			if controller == "job" && result == "success" {
+				return metric.GetCounter().GetValue()
+			}
+		}
+	}
+	return 0
+}
