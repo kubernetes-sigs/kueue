@@ -1760,8 +1760,7 @@ func invalidWaitForPodsReadyReason(err error) string {
 	}
 	reasons := make([]string, 0, len(agg.Errors()))
 	for _, e := range agg.Errors() {
-		var fieldErr *field.Error
-		if errors.As(e, &fieldErr) {
+		if fieldErr, ok := errors.AsType[*field.Error](e); ok {
 			reasons = append(reasons, fieldErr.Detail)
 		} else {
 			reasons = append(reasons, e.Error())
