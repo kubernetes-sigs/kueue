@@ -755,6 +755,7 @@ var _ = ginkgo.Describe("MultiKueue Kuberay", ginkgo.Label("area:multikueue", "f
 			Spec:            *remoteService.Spec.RayClusterSpec.DeepCopy(),
 		}
 		child.Spec.Suspend = new(false)
+		jobframework.SetMultiKueueMeta(child, initialSliceKey.Name, remoteService.Labels[kueue.MultiKueueOriginLabel])
 		ginkgo.By("creating the active RayCluster as KubeRay would", func() {
 			behavioral.MustCreate(worker2TestCluster.ctx, worker2TestCluster.client, child)
 			gomega.Eventually(func(g gomega.Gomega) {
