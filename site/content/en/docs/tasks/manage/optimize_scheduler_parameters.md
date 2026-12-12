@@ -1,7 +1,7 @@
 ---
 title: "Optimize Scheduler Parameters"
 date: 2026-11-26
-weight: 14
+weight: 200
 description: >
   Tune the Kueue scheduler parameters in the Kueue Configuration.
 ---
