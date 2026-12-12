@@ -173,6 +173,19 @@ var _ = ginkgo.Describe("Independent PodSet topology groups", func() {
 				Domain(utiltestingapi.MakeTopologyDomainAssignment([]string{"z1", "r1"}, 16).Obj()).Obj()))
 	})
 
+	ginkgo.It("should use the tighter rack first when both members have the same demand", func() {
+		wl.Spec.PodSets[0].Count = 4
+		behavioral.MustCreate(ctx, k8sClient, wl)
+		behavioral.ExpectWorkloadsToBeAdmitted(ctx, k8sClient, wl)
+		gomega.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(wl), wl)).To(gomega.Succeed())
+		gomega.Expect(podSetAssignmentByName(wl, "first").TopologyAssignment).To(gomega.BeComparableTo(
+			utiltestingapi.MakeTopologyAssignment([]string{zone, rack}).
+				Domain(utiltestingapi.MakeTopologyDomainAssignment([]string{"z1", "r2"}, 4).Obj()).Obj()))
+		gomega.Expect(podSetAssignmentByName(wl, "second").TopologyAssignment).To(gomega.BeComparableTo(
+			utiltestingapi.MakeTopologyAssignment([]string{zone, rack}).
+				Domain(utiltestingapi.MakeTopologyDomainAssignment([]string{"z1", "r1"}, 4).Obj()).Obj()))
+	})
+
 	ginkgo.It("should admit five members and preserve each member's local indices", func() {
 		members := []struct{ name, rack string }{
 			{"one", "r1"}, {"two", "r1"}, {"three", "r1"}, {"four", "r1"}, {"five", "r2"},

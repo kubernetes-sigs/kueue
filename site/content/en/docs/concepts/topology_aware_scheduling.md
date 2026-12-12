@@ -129,10 +129,21 @@ existing topology assignment. Replacement Pods keep their member-local indices.
 Inactive, evicted, or deleting independent-group Workloads do not ungate
 replacement Pods, even while admission is retained for draining.
 
-TAS commits capacity only when all members fit, trying at most 256 member fits
-per group per call. Exhaustion or cancellation leaves the Workload pending
-with a placement failure reason. Node placement within each candidate domain
-is greedy and can miss a feasible heterogeneous packing.
+TAS tries shared ancestor domains in lexicographic order and uses the first
+where the whole group fits. Within an ancestor, it places the member with
+the fewest capacity-fitting domains first, breaking ties by the largest
+estimated minimum node count, then member name.
+Candidate member domains use best fit: least remaining Pod capacity after
+placement, then lexicographic domain path. Scores use each member's native
+resource and node feasibility checks, including already-tried member usage.
+The member order is recomputed after each tentative placement; stored PodSets
+are not reordered.
+
+Capacity is committed only when all members fit. Each group call permits at
+most 256 native capacity-scoring passes and member fits combined.
+Exhaustion or cancellation leaves the Workload pending with a placement
+failure reason. Existing node placement within a candidate domain is unchanged
+and can conservatively miss a feasible heterogeneous packing.
 
 ### Admin-facing APIs
 
