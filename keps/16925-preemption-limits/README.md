@@ -417,6 +417,8 @@ status:
 
 Furthermore, when a blocked workload cannot be admitted because candidate selection is blocked by active preemption limits, the workload's `QuotaReserved` condition (`Status: False`) message is extended with information about which limit blocked preemptions and when it will elapse, such as: `"preemptions blocked by PreemptionLimit <name> (aggregation <aggregation>) until <timestamp>"`.
 
+Currently, the scheduler recomputes assignments when `PreemptionLimit` budgets are exhausted, but only overlap recomputations are reported in metrics. Once [kubernetes-sigs/kueue#15065](https://github.com/kubernetes-sigs/kueue/pull/15065) lands, limits-triggered in-cycle recomputations will be observed with the generic `kueue_scheduling_assignment_recomputations_total` metric under `reason="PreemptionLimitsExceeded"`.
+
 ### Test Plan
 
 [x] I/we understand the owners of the involved components may require updates to
@@ -439,6 +441,7 @@ Apart from the new subpackage, the following existing components will receive ad
    - Recomputes preemption candidates when concurrent workloads encounter conflicting limit constraints (analogous to overlapping preemption targets).
    - Requeues inadmissible workloads when one of the limits blocking them elapses.
    - When a workload cannot be admitted because candidate selection is blocked by an active `PreemptionLimit` (e.g. `Global` or `ByPreemptorClusterQueue` limit budget exhausted), verifies that the workload's `QuotaReserved` condition (`Status: False`) message includes the blocking limit name, `aggregation`, and the timestamp when the limit window will elapse.
+   - Emits `kueue_scheduling_assignment_recomputations_total` with `reason="PreemptionLimitsExceeded"` when exhausted `PreemptionLimit` budgets trigger in-cycle recomputations (covered by unit tests in [kubernetes-sigs/kueue#15065](https://github.com/kubernetes-sigs/kueue/pull/15065)).
 
 #### Integration tests
 
