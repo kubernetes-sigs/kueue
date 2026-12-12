@@ -2036,6 +2036,552 @@ func TestFairPreemptions(t *testing.T) {
 			targetCQ:      "a",
 			wantPreempted: sets.New[string](),
 		},
+		"ReclaimOnly: reclaim nominal quota from a borrowing ClusterQueue": {
+			clusterQueues: baseCQs,
+			strategies:    []config.PreemptionStrategy{config.ReclaimOnly},
+			admitted: []kueue.Workload{
+				*unitWl.Clone().Name("a1").SimpleReserveQuota("a", "default", now).Obj(),
+				*unitWl.Clone().Name("a2").SimpleReserveQuota("a", "default", now).Obj(),
+				*unitWl.Clone().Name("a3").SimpleReserveQuota("a", "default", now).Obj(),
+				*unitWl.Clone().Name("b1").SimpleReserveQuota("b", "default", now).Obj(),
+				*unitWl.Clone().Name("b2").SimpleReserveQuota("b", "default", now).Obj(),
+				*unitWl.Clone().Name("b3").SimpleReserveQuota("b", "default", now).Obj(),
+				*unitWl.Clone().Name("b4").SimpleReserveQuota("b", "default", now).Obj(),
+				*unitWl.Clone().Name("b5").SimpleReserveQuota("b", "default", now).Obj(),
+				*unitWl.Clone().Name("c1").SimpleReserveQuota("c", "default", now).Obj(),
+			},
+			incoming:      unitWl.Clone().Name("c_incoming").Obj(),
+			targetCQ:      "c",
+			wantPreempted: sets.New(targetKeyReason("/b1", kueue.InCohortReclamationReason)),
+		},
+		"ReclaimOnly: no preemption when the preemptor would borrow, even if it has a lower share": {
+			clusterQueues: baseCQs,
+			strategies:    []config.PreemptionStrategy{config.ReclaimOnly},
+			admitted: []kueue.Workload{
+				*unitWl.Clone().Name("a1").SimpleReserveQuota("a", "default", now).Obj(),
+				*unitWl.Clone().Name("a2").SimpleReserveQuota("a", "default", now).Obj(),
+				*unitWl.Clone().Name("a3").SimpleReserveQuota("a", "default", now).Obj(),
+				*utiltestingapi.MakeWorkload("b1", "").Request(corev1.ResourceCPU, "6").SimpleReserveQuota("b", "default", now).Obj(),
+			},
+			incoming:      unitWl.Clone().Name("a_incoming").Obj(),
+			targetCQ:      "a",
+			wantPreempted: nil,
+		},
+		"ReclaimOnly: no preemption when the preemptor is within nominal on one resource and would borrow on the other": {
+			clusterQueues: []*kueue.ClusterQueue{
+				utiltestingapi.MakeClusterQueue("a").
+					Cohort("all").
+					ResourceGroup(*utiltestingapi.MakeFlavorQuotas("default").
+						Resource(corev1.ResourceCPU, "3").
+						Resource(corev1.ResourceMemory, "3Gi").Obj()).
+					Preemption(kueue.ClusterQueuePreemption{
+						WithinClusterQueue:  kueue.PreemptionPolicyLowerPriority,
+						ReclaimWithinCohort: kueue.PreemptionPolicyAny,
+					}).
+					Obj(),
+				utiltestingapi.MakeClusterQueue("b").
+					Cohort("all").
+					ResourceGroup(*utiltestingapi.MakeFlavorQuotas("default").
+						Resource(corev1.ResourceCPU, "3").
+						Resource(corev1.ResourceMemory, "3Gi").Obj()).
+					Obj(),
+			},
+			strategies: []config.PreemptionStrategy{config.ReclaimOnly},
+			admitted: []kueue.Workload{
+				*utiltestingapi.MakeWorkload("b1", "").
+					Request(corev1.ResourceCPU, "5").
+					Request(corev1.ResourceMemory, "2Gi").
+					SimpleReserveQuota("b", "default", now).Obj(),
+			},
+			incoming: utiltestingapi.MakeWorkload("a_incoming", "").
+				Request(corev1.ResourceCPU, "4").
+				Request(corev1.ResourceMemory, "2Gi").Obj(),
+			targetCQ: "a",
+			assignment: singlePodSetAssignment(flavorassigner.ResourceAssignment{
+				corev1.ResourceCPU: &flavorassigner.FlavorAssignment{
+					Name: "default", Mode: flavorassigner.Preempt,
+				},
+				corev1.ResourceMemory: &flavorassigner.FlavorAssignment{
+					Name: "default", Mode: flavorassigner.Preempt,
+				},
+			}),
+			wantPreempted: nil,
+		},
+		"ReclaimOnly: preempt lower priority workloads in the preemptor ClusterQueue": {
+			clusterQueues: baseCQs,
+			strategies:    []config.PreemptionStrategy{config.ReclaimOnly},
+			admitted: []kueue.Workload{
+				*unitWl.Clone().Name("a1").Priority(-1).SimpleReserveQuota("a", "default", now).Obj(),
+				*unitWl.Clone().Name("a2").SimpleReserveQuota("a", "default", now).Obj(),
+				*unitWl.Clone().Name("a3").SimpleReserveQuota("a", "default", now).Obj(),
+				*utiltestingapi.MakeWorkload("b1", "").Request(corev1.ResourceCPU, "6").SimpleReserveQuota("b", "default", now).Obj(),
+			},
+			incoming:      unitWl.Clone().Name("a_incoming").Obj(),
+			targetCQ:      "a",
+			wantPreempted: sets.New(targetKeyReason("/a1", kueue.InClusterQueueReason)),
+		},
+		// root
+		// ├── cohort-c   (no quota)
+		// │   ├── a      10 CPU   P: 10 (pending)
+		// │   └── s       0 CPU   S: 4  (admitted)
+		// └── t           0 CPU   T: 6  (admitted)
+		//
+		// Reclaiming from t, which is farther from a, is only possible once
+		// s has been reclaimed and cohort-c is back within its nominal quota.
+		"ReclaimOnly: nested cohorts reclaim from a farther ClusterQueue once a closer one is reclaimed": {
+			clusterQueues: []*kueue.ClusterQueue{
+				utiltestingapi.MakeClusterQueue("a").
+					Cohort("cohort-c").
+					ResourceGroup(*utiltestingapi.MakeFlavorQuotas("default").Resource(corev1.ResourceCPU, "10").Obj()).
+					Preemption(kueue.ClusterQueuePreemption{
+						WithinClusterQueue:  kueue.PreemptionPolicyLowerPriority,
+						ReclaimWithinCohort: kueue.PreemptionPolicyAny,
+					}).
+					Obj(),
+				utiltestingapi.MakeClusterQueue("s").
+					Cohort("cohort-c").
+					ResourceGroup(*utiltestingapi.MakeFlavorQuotas("default").Resource(corev1.ResourceCPU, "0").Obj()).
+					Preemption(kueue.ClusterQueuePreemption{
+						WithinClusterQueue:  kueue.PreemptionPolicyLowerPriority,
+						ReclaimWithinCohort: kueue.PreemptionPolicyAny,
+					}).
+					Obj(),
+				utiltestingapi.MakeClusterQueue("t").
+					Cohort("root").
+					ResourceGroup(*utiltestingapi.MakeFlavorQuotas("default").Resource(corev1.ResourceCPU, "0").Obj()).
+					Preemption(kueue.ClusterQueuePreemption{
+						WithinClusterQueue:  kueue.PreemptionPolicyLowerPriority,
+						ReclaimWithinCohort: kueue.PreemptionPolicyAny,
+					}).
+					Obj(),
+			},
+			cohorts: []*kueue.Cohort{
+				utiltestingapi.MakeCohort("root").Obj(),
+				utiltestingapi.MakeCohort("cohort-c").Parent("root").Obj(),
+			},
+			strategies: []config.PreemptionStrategy{config.ReclaimOnly},
+			admitted: []kueue.Workload{
+				*utiltestingapi.MakeWorkload("s1", "").Request(corev1.ResourceCPU, "4").SimpleReserveQuota("s", "default", now).Obj(),
+				*utiltestingapi.MakeWorkload("t1", "").Request(corev1.ResourceCPU, "6").SimpleReserveQuota("t", "default", now).Obj(),
+			},
+			incoming: utiltestingapi.MakeWorkload("p", "").Request(corev1.ResourceCPU, "10").Obj(),
+			targetCQ: "a",
+			wantPreempted: sets.New(
+				targetKeyReason("/s1", kueue.InCohortReclamationReason),
+				targetKeyReason("/t1", kueue.InCohortReclamationReason),
+			),
+		},
+		// cohort-c
+		// ├── a   4 CPU   L: 2 (admitted, low priority)
+		// │               P: 3 (pending)
+		// └── b   2 CPU   B: 4 (admitted)
+		//
+		// a would borrow with P admitted, so B can only be reclaimed once
+		// L is preempted within a.
+		"ReclaimOnly: reclaim after preempting within the preemptor ClusterQueue": {
+			clusterQueues: []*kueue.ClusterQueue{
+				utiltestingapi.MakeClusterQueue("a").
+					Cohort("cohort-c").
+					ResourceGroup(*utiltestingapi.MakeFlavorQuotas("default").Resource(corev1.ResourceCPU, "4").Obj()).
+					Preemption(kueue.ClusterQueuePreemption{
+						WithinClusterQueue:  kueue.PreemptionPolicyLowerPriority,
+						ReclaimWithinCohort: kueue.PreemptionPolicyAny,
+					}).
+					Obj(),
+				utiltestingapi.MakeClusterQueue("b").
+					Cohort("cohort-c").
+					ResourceGroup(*utiltestingapi.MakeFlavorQuotas("default").Resource(corev1.ResourceCPU, "2").Obj()).
+					Preemption(kueue.ClusterQueuePreemption{
+						WithinClusterQueue:  kueue.PreemptionPolicyLowerPriority,
+						ReclaimWithinCohort: kueue.PreemptionPolicyAny,
+					}).
+					Obj(),
+			},
+			strategies: []config.PreemptionStrategy{config.ReclaimOnly},
+			admitted: []kueue.Workload{
+				*utiltestingapi.MakeWorkload("l1", "").Request(corev1.ResourceCPU, "2").Priority(-1).SimpleReserveQuota("a", "default", now).Obj(),
+				*utiltestingapi.MakeWorkload("b1", "").Request(corev1.ResourceCPU, "4").SimpleReserveQuota("b", "default", now).Obj(),
+			},
+			incoming: utiltestingapi.MakeWorkload("p", "").Request(corev1.ResourceCPU, "3").Obj(),
+			targetCQ: "a",
+			wantPreempted: sets.New(
+				targetKeyReason("/l1", kueue.InClusterQueueReason),
+				targetKeyReason("/b1", kueue.InCohortReclamationReason),
+			),
+		},
+		// root
+		// ├── cohort-c   (no quota)
+		// │   ├── a      10 CPU   P: 8 (pending)
+		// │   └── s       0 CPU   S: 4 (admitted)
+		// └── t           2 CPU   T: 6 (admitted)
+		//
+		// t is farther, but cohort-c would borrow with P admitted, so T is
+		// only reclaimed after S. P can use its nominal quota.
+		"ReclaimOnly: revisit a farther ClusterQueue after reclaiming from a closer one": {
+			clusterQueues: []*kueue.ClusterQueue{
+				utiltestingapi.MakeClusterQueue("a").
+					Cohort("cohort-c").
+					ResourceGroup(*utiltestingapi.MakeFlavorQuotas("default").Resource(corev1.ResourceCPU, "10").Obj()).
+					Preemption(kueue.ClusterQueuePreemption{
+						WithinClusterQueue:  kueue.PreemptionPolicyLowerPriority,
+						ReclaimWithinCohort: kueue.PreemptionPolicyAny,
+					}).
+					Obj(),
+				utiltestingapi.MakeClusterQueue("s").
+					Cohort("cohort-c").
+					ResourceGroup(*utiltestingapi.MakeFlavorQuotas("default").Resource(corev1.ResourceCPU, "0").Obj()).
+					Preemption(kueue.ClusterQueuePreemption{
+						WithinClusterQueue:  kueue.PreemptionPolicyLowerPriority,
+						ReclaimWithinCohort: kueue.PreemptionPolicyAny,
+					}).
+					Obj(),
+				utiltestingapi.MakeClusterQueue("t").
+					Cohort("root").
+					ResourceGroup(*utiltestingapi.MakeFlavorQuotas("default").Resource(corev1.ResourceCPU, "2").Obj()).
+					Preemption(kueue.ClusterQueuePreemption{
+						WithinClusterQueue:  kueue.PreemptionPolicyLowerPriority,
+						ReclaimWithinCohort: kueue.PreemptionPolicyAny,
+					}).
+					Obj(),
+			},
+			cohorts: []*kueue.Cohort{
+				utiltestingapi.MakeCohort("root").Obj(),
+				utiltestingapi.MakeCohort("cohort-c").Parent("root").Obj(),
+			},
+			strategies: []config.PreemptionStrategy{config.ReclaimOnly},
+			admitted: []kueue.Workload{
+				*utiltestingapi.MakeWorkload("s1", "").Request(corev1.ResourceCPU, "4").SimpleReserveQuota("s", "default", now).Obj(),
+				*utiltestingapi.MakeWorkload("t1", "").Request(corev1.ResourceCPU, "6").SimpleReserveQuota("t", "default", now).Obj(),
+			},
+			incoming: utiltestingapi.MakeWorkload("p", "").Request(corev1.ResourceCPU, "8").Obj(),
+			targetCQ: "a",
+			wantPreempted: sets.New(
+				targetKeyReason("/s1", kueue.InCohortReclamationReason),
+				targetKeyReason("/t1", kueue.InCohortReclamationReason),
+			),
+		},
+		// root
+		// ├── cohort-c   (no quota)
+		// │   ├── a      4 CPU   P: 2 (pending)
+		// │   └── b      0 CPU   B: 2 (admitted)
+		// └── t          0 CPU   T: 2 (admitted)
+		//
+		// Both B and T can be reclaimed, and one of them is enough. The
+		// farthest ClusterQueue is reclaimed from first.
+		"ReclaimOnly: reclaim from the farthest ClusterQueue first": {
+			clusterQueues: []*kueue.ClusterQueue{
+				utiltestingapi.MakeClusterQueue("a").
+					Cohort("cohort-c").
+					ResourceGroup(*utiltestingapi.MakeFlavorQuotas("default").Resource(corev1.ResourceCPU, "4").Obj()).
+					Preemption(kueue.ClusterQueuePreemption{
+						WithinClusterQueue:  kueue.PreemptionPolicyLowerPriority,
+						ReclaimWithinCohort: kueue.PreemptionPolicyAny,
+					}).
+					Obj(),
+				utiltestingapi.MakeClusterQueue("b").
+					Cohort("cohort-c").
+					ResourceGroup(*utiltestingapi.MakeFlavorQuotas("default").Resource(corev1.ResourceCPU, "0").Obj()).
+					Preemption(kueue.ClusterQueuePreemption{
+						WithinClusterQueue:  kueue.PreemptionPolicyLowerPriority,
+						ReclaimWithinCohort: kueue.PreemptionPolicyAny,
+					}).
+					Obj(),
+				utiltestingapi.MakeClusterQueue("t").
+					Cohort("root").
+					ResourceGroup(*utiltestingapi.MakeFlavorQuotas("default").Resource(corev1.ResourceCPU, "0").Obj()).
+					Preemption(kueue.ClusterQueuePreemption{
+						WithinClusterQueue:  kueue.PreemptionPolicyLowerPriority,
+						ReclaimWithinCohort: kueue.PreemptionPolicyAny,
+					}).
+					Obj(),
+			},
+			cohorts: []*kueue.Cohort{
+				utiltestingapi.MakeCohort("root").Obj(),
+				utiltestingapi.MakeCohort("cohort-c").Parent("root").Obj(),
+			},
+			strategies: []config.PreemptionStrategy{config.ReclaimOnly},
+			admitted: []kueue.Workload{
+				*utiltestingapi.MakeWorkload("b1", "").Request(corev1.ResourceCPU, "2").SimpleReserveQuota("b", "default", now).Obj(),
+				*utiltestingapi.MakeWorkload("t1", "").Request(corev1.ResourceCPU, "2").SimpleReserveQuota("t", "default", now).Obj(),
+			},
+			incoming:      utiltestingapi.MakeWorkload("p", "").Request(corev1.ResourceCPU, "2").Obj(),
+			targetCQ:      "a",
+			wantPreempted: sets.New(targetKeyReason("/t1", kueue.InCohortReclamationReason)),
+		},
+		// root
+		// ├── a          4 CPU   P: 4 (pending)
+		// └── cohort-d   (no quota)
+		//     ├── u      2 CPU   U: 2 (admitted, low priority)
+		//     └── v      2 CPU   V: 4 (admitted)
+		//
+		// cohort-d is borrowing, but u is within its nominal quota, so U
+		// is protected even though it would be preempted first otherwise.
+		"ReclaimOnly: a ClusterQueue within nominal quota below the AlmostLCA is protected": {
+			clusterQueues: []*kueue.ClusterQueue{
+				utiltestingapi.MakeClusterQueue("a").
+					Cohort("root").
+					ResourceGroup(*utiltestingapi.MakeFlavorQuotas("default").Resource(corev1.ResourceCPU, "4").Obj()).
+					Preemption(kueue.ClusterQueuePreemption{
+						WithinClusterQueue:  kueue.PreemptionPolicyLowerPriority,
+						ReclaimWithinCohort: kueue.PreemptionPolicyAny,
+					}).
+					Obj(),
+				utiltestingapi.MakeClusterQueue("u").
+					Cohort("cohort-d").
+					ResourceGroup(*utiltestingapi.MakeFlavorQuotas("default").Resource(corev1.ResourceCPU, "2").Obj()).
+					Preemption(kueue.ClusterQueuePreemption{
+						WithinClusterQueue:  kueue.PreemptionPolicyLowerPriority,
+						ReclaimWithinCohort: kueue.PreemptionPolicyAny,
+					}).
+					Obj(),
+				utiltestingapi.MakeClusterQueue("v").
+					Cohort("cohort-d").
+					ResourceGroup(*utiltestingapi.MakeFlavorQuotas("default").Resource(corev1.ResourceCPU, "2").Obj()).
+					Preemption(kueue.ClusterQueuePreemption{
+						WithinClusterQueue:  kueue.PreemptionPolicyLowerPriority,
+						ReclaimWithinCohort: kueue.PreemptionPolicyAny,
+					}).
+					Obj(),
+			},
+			cohorts: []*kueue.Cohort{
+				utiltestingapi.MakeCohort("root").Obj(),
+				utiltestingapi.MakeCohort("cohort-d").Parent("root").Obj(),
+			},
+			strategies: []config.PreemptionStrategy{config.ReclaimOnly},
+			admitted: []kueue.Workload{
+				*utiltestingapi.MakeWorkload("u1", "").Request(corev1.ResourceCPU, "2").Priority(-1).SimpleReserveQuota("u", "default", now).Obj(),
+				*utiltestingapi.MakeWorkload("v1", "").Request(corev1.ResourceCPU, "4").SimpleReserveQuota("v", "default", now).Obj(),
+			},
+			incoming:      utiltestingapi.MakeWorkload("p", "").Request(corev1.ResourceCPU, "4").Obj(),
+			targetCQ:      "a",
+			wantPreempted: sets.New(targetKeyReason("/v1", kueue.InCohortReclamationReason)),
+		},
+		// ReclaimOnly ignores FairSharingPreemptWithinNominal and
+		// FairSharingVerifyFinalTargets, so turning them off changes nothing.
+		"ReclaimOnly: reclaim nominal quota from a borrowing ClusterQueue with the share gates disabled": {
+			clusterQueues: baseCQs,
+			strategies:    []config.PreemptionStrategy{config.ReclaimOnly},
+			featureGates: map[featuregate.Feature]bool{
+				features.FairSharingPreemptWithinNominal: false,
+				features.FairSharingVerifyFinalTargets:   false,
+			},
+			admitted: []kueue.Workload{
+				*unitWl.Clone().Name("a1").SimpleReserveQuota("a", "default", now).Obj(),
+				*unitWl.Clone().Name("a2").SimpleReserveQuota("a", "default", now).Obj(),
+				*unitWl.Clone().Name("a3").SimpleReserveQuota("a", "default", now).Obj(),
+				*unitWl.Clone().Name("b1").SimpleReserveQuota("b", "default", now).Obj(),
+				*unitWl.Clone().Name("b2").SimpleReserveQuota("b", "default", now).Obj(),
+				*unitWl.Clone().Name("b3").SimpleReserveQuota("b", "default", now).Obj(),
+				*unitWl.Clone().Name("b4").SimpleReserveQuota("b", "default", now).Obj(),
+				*unitWl.Clone().Name("b5").SimpleReserveQuota("b", "default", now).Obj(),
+				*unitWl.Clone().Name("c1").SimpleReserveQuota("c", "default", now).Obj(),
+			},
+			incoming:      unitWl.Clone().Name("c_incoming").Obj(),
+			targetCQ:      "c",
+			wantPreempted: sets.New(targetKeyReason("/b1", kueue.InCohortReclamationReason)),
+		},
+		"ReclaimOnly: no preemption when the preemptor would borrow, with the share gates disabled": {
+			clusterQueues: baseCQs,
+			strategies:    []config.PreemptionStrategy{config.ReclaimOnly},
+			featureGates: map[featuregate.Feature]bool{
+				features.FairSharingPreemptWithinNominal: false,
+				features.FairSharingVerifyFinalTargets:   false,
+			},
+			admitted: []kueue.Workload{
+				*unitWl.Clone().Name("a1").SimpleReserveQuota("a", "default", now).Obj(),
+				*unitWl.Clone().Name("a2").SimpleReserveQuota("a", "default", now).Obj(),
+				*unitWl.Clone().Name("a3").SimpleReserveQuota("a", "default", now).Obj(),
+				*utiltestingapi.MakeWorkload("b1", "").Request(corev1.ResourceCPU, "6").SimpleReserveQuota("b", "default", now).Obj(),
+			},
+			incoming:      unitWl.Clone().Name("a_incoming").Obj(),
+			targetCQ:      "a",
+			wantPreempted: nil,
+		},
+		// root
+		// ├── cohort-c
+		// │   ├── p   0 CPU   P: 3 (pending)
+		// │   └── q   4 CPU
+		// └── t       0 CPU   T: 4 (admitted)
+		//
+		// p borrows, but cohort-c stays within its subtree nominal quota with P
+		// admitted, so T is reclaimed.
+		"ReclaimOnly: a preemptor ClusterQueue with zero nominal quota reclaims from outside its Cohort while the Cohort stays within nominal quota": {
+			clusterQueues: []*kueue.ClusterQueue{
+				utiltestingapi.MakeClusterQueue("p").
+					Cohort("cohort-c").
+					ResourceGroup(*utiltestingapi.MakeFlavorQuotas("default").Resource(corev1.ResourceCPU, "0").Obj()).
+					Preemption(kueue.ClusterQueuePreemption{
+						WithinClusterQueue:  kueue.PreemptionPolicyLowerPriority,
+						ReclaimWithinCohort: kueue.PreemptionPolicyAny,
+					}).
+					Obj(),
+				utiltestingapi.MakeClusterQueue("q").
+					Cohort("cohort-c").
+					ResourceGroup(*utiltestingapi.MakeFlavorQuotas("default").Resource(corev1.ResourceCPU, "4").Obj()).
+					Preemption(kueue.ClusterQueuePreemption{
+						WithinClusterQueue:  kueue.PreemptionPolicyLowerPriority,
+						ReclaimWithinCohort: kueue.PreemptionPolicyAny,
+					}).
+					Obj(),
+				utiltestingapi.MakeClusterQueue("t").
+					Cohort("root").
+					ResourceGroup(*utiltestingapi.MakeFlavorQuotas("default").Resource(corev1.ResourceCPU, "0").Obj()).
+					Preemption(kueue.ClusterQueuePreemption{
+						WithinClusterQueue:  kueue.PreemptionPolicyLowerPriority,
+						ReclaimWithinCohort: kueue.PreemptionPolicyAny,
+					}).
+					Obj(),
+			},
+			cohorts: []*kueue.Cohort{
+				utiltestingapi.MakeCohort("root").Obj(),
+				utiltestingapi.MakeCohort("cohort-c").Parent("root").Obj(),
+			},
+			strategies: []config.PreemptionStrategy{config.ReclaimOnly},
+			admitted: []kueue.Workload{
+				*utiltestingapi.MakeWorkload("t1", "").Request(corev1.ResourceCPU, "4").SimpleReserveQuota("t", "default", now).Obj(),
+			},
+			incoming:      utiltestingapi.MakeWorkload("p", "").Request(corev1.ResourceCPU, "3").Obj(),
+			targetCQ:      "p",
+			wantPreempted: sets.New(targetKeyReason("/t1", kueue.InCohortReclamationReason)),
+		},
+		// root
+		// ├── parent
+		// │   ├── cohort-c
+		// │   │   └── a   2 CPU   P: 4 (pending)
+		// │   └── b       4 CPU
+		// └── t           0 CPU   T: 4 (admitted)
+		//
+		// cohort-c borrows with P admitted, but parent stays within its subtree
+		// nominal quota, so T outside parent is reclaimed.
+		"ReclaimOnly: the immediate Cohort borrows, the parent Cohort is within nominal quota, and a ClusterQueue outside the parent is reclaimed": {
+			clusterQueues: []*kueue.ClusterQueue{
+				utiltestingapi.MakeClusterQueue("a").
+					Cohort("cohort-c").
+					ResourceGroup(*utiltestingapi.MakeFlavorQuotas("default").Resource(corev1.ResourceCPU, "2").Obj()).
+					Preemption(kueue.ClusterQueuePreemption{
+						WithinClusterQueue:  kueue.PreemptionPolicyLowerPriority,
+						ReclaimWithinCohort: kueue.PreemptionPolicyAny,
+					}).
+					Obj(),
+				utiltestingapi.MakeClusterQueue("b").
+					Cohort("parent").
+					ResourceGroup(*utiltestingapi.MakeFlavorQuotas("default").Resource(corev1.ResourceCPU, "4").Obj()).
+					Preemption(kueue.ClusterQueuePreemption{
+						WithinClusterQueue:  kueue.PreemptionPolicyLowerPriority,
+						ReclaimWithinCohort: kueue.PreemptionPolicyAny,
+					}).
+					Obj(),
+				utiltestingapi.MakeClusterQueue("t").
+					Cohort("root").
+					ResourceGroup(*utiltestingapi.MakeFlavorQuotas("default").Resource(corev1.ResourceCPU, "0").Obj()).
+					Preemption(kueue.ClusterQueuePreemption{
+						WithinClusterQueue:  kueue.PreemptionPolicyLowerPriority,
+						ReclaimWithinCohort: kueue.PreemptionPolicyAny,
+					}).
+					Obj(),
+			},
+			cohorts: []*kueue.Cohort{
+				utiltestingapi.MakeCohort("root").Obj(),
+				utiltestingapi.MakeCohort("parent").Parent("root").Obj(),
+				utiltestingapi.MakeCohort("cohort-c").Parent("parent").Obj(),
+			},
+			strategies: []config.PreemptionStrategy{config.ReclaimOnly},
+			admitted: []kueue.Workload{
+				*utiltestingapi.MakeWorkload("t1", "").Request(corev1.ResourceCPU, "4").SimpleReserveQuota("t", "default", now).Obj(),
+			},
+			incoming:      utiltestingapi.MakeWorkload("p", "").Request(corev1.ResourceCPU, "4").Obj(),
+			targetCQ:      "a",
+			wantPreempted: sets.New(targetKeyReason("/t1", kueue.InCohortReclamationReason)),
+		},
+		// all
+		// ├── a   4 CPU, 2 GPU   A: 2 CPU (admitted), P: 2 CPU (pending)
+		// ├── b   4 CPU, 0 GPU   B: 2 CPU + 2 GPU (admitted, low priority)
+		// └── c   0 CPU, 0 GPU   C: 4 CPU (admitted)
+		//
+		// b borrows only GPU, so it is not reclaimed for P, which needs CPU,
+		// even though B has the lowest priority. C borrows CPU and is reclaimed.
+		"ReclaimOnly: a target that borrows only GPU is not reclaimed when the preemptor needs CPU": {
+			clusterQueues: []*kueue.ClusterQueue{
+				utiltestingapi.MakeClusterQueue("a").
+					Cohort("all").
+					ResourceGroup(*utiltestingapi.MakeFlavorQuotas("default").Resource(corev1.ResourceCPU, "4").Resource(corev1.ResourceName("gpu"), "2").Obj()).
+					Preemption(kueue.ClusterQueuePreemption{
+						WithinClusterQueue:  kueue.PreemptionPolicyLowerPriority,
+						ReclaimWithinCohort: kueue.PreemptionPolicyAny,
+					}).
+					Obj(),
+				utiltestingapi.MakeClusterQueue("b").
+					Cohort("all").
+					ResourceGroup(*utiltestingapi.MakeFlavorQuotas("default").Resource(corev1.ResourceCPU, "4").Resource(corev1.ResourceName("gpu"), "0").Obj()).
+					Preemption(kueue.ClusterQueuePreemption{
+						WithinClusterQueue:  kueue.PreemptionPolicyLowerPriority,
+						ReclaimWithinCohort: kueue.PreemptionPolicyAny,
+					}).
+					Obj(),
+				utiltestingapi.MakeClusterQueue("c").
+					Cohort("all").
+					ResourceGroup(*utiltestingapi.MakeFlavorQuotas("default").Resource(corev1.ResourceCPU, "0").Resource(corev1.ResourceName("gpu"), "0").Obj()).
+					Preemption(kueue.ClusterQueuePreemption{
+						WithinClusterQueue:  kueue.PreemptionPolicyLowerPriority,
+						ReclaimWithinCohort: kueue.PreemptionPolicyAny,
+					}).
+					Obj(),
+			},
+			strategies: []config.PreemptionStrategy{config.ReclaimOnly},
+			admitted: []kueue.Workload{
+				*utiltestingapi.MakeWorkload("a1", "").Request(corev1.ResourceCPU, "2").SimpleReserveQuota("a", "default", now).Obj(),
+				*utiltestingapi.MakeWorkload("b1", "").
+					Priority(-1).
+					Request(corev1.ResourceCPU, "2").
+					Request(corev1.ResourceName("gpu"), "2").
+					SimpleReserveQuota("b", "default", now).Obj(),
+				*utiltestingapi.MakeWorkload("c1", "").Request(corev1.ResourceCPU, "4").SimpleReserveQuota("c", "default", now).Obj(),
+			},
+			incoming:      utiltestingapi.MakeWorkload("p", "").Request(corev1.ResourceCPU, "2").Obj(),
+			targetCQ:      "a",
+			wantPreempted: sets.New(targetKeyReason("/c1", kueue.InCohortReclamationReason)),
+		},
+		"ReclaimOnly: nested cohorts don't reclaim when the preemptor's cohort would borrow": {
+			clusterQueues: []*kueue.ClusterQueue{
+				utiltestingapi.MakeClusterQueue("a").
+					Cohort("cohort-c").
+					ResourceGroup(*utiltestingapi.MakeFlavorQuotas("default").Resource(corev1.ResourceCPU, "10").Obj()).
+					Preemption(kueue.ClusterQueuePreemption{
+						WithinClusterQueue:  kueue.PreemptionPolicyLowerPriority,
+						ReclaimWithinCohort: kueue.PreemptionPolicyAny,
+					}).
+					Obj(),
+				utiltestingapi.MakeClusterQueue("s").
+					Cohort("cohort-c").
+					ResourceGroup(*utiltestingapi.MakeFlavorQuotas("default").Resource(corev1.ResourceCPU, "0").Obj()).
+					Preemption(kueue.ClusterQueuePreemption{
+						WithinClusterQueue:  kueue.PreemptionPolicyLowerPriority,
+						ReclaimWithinCohort: kueue.PreemptionPolicyAny,
+					}).
+					Obj(),
+				utiltestingapi.MakeClusterQueue("t").
+					Cohort("root").
+					ResourceGroup(*utiltestingapi.MakeFlavorQuotas("default").Resource(corev1.ResourceCPU, "10").Obj()).
+					Preemption(kueue.ClusterQueuePreemption{
+						WithinClusterQueue:  kueue.PreemptionPolicyLowerPriority,
+						ReclaimWithinCohort: kueue.PreemptionPolicyAny,
+					}).
+					Obj(),
+			},
+			cohorts: []*kueue.Cohort{
+				utiltestingapi.MakeCohort("root").Obj(),
+				utiltestingapi.MakeCohort("cohort-c").Parent("root").Obj(),
+			},
+			strategies: []config.PreemptionStrategy{config.ReclaimOnly},
+			admitted: []kueue.Workload{
+				*utiltestingapi.MakeWorkload("a1", "").Request(corev1.ResourceCPU, "8").SimpleReserveQuota("a", "default", now).Obj(),
+				*utiltestingapi.MakeWorkload("s1", "").Request(corev1.ResourceCPU, "4").Priority(10).SimpleReserveQuota("s", "default", now).Obj(),
+				*utiltestingapi.MakeWorkload("t1", "").Request(corev1.ResourceCPU, "8").SimpleReserveQuota("t", "default", now).Obj(),
+			},
+			incoming:      utiltestingapi.MakeWorkload("p", "").Request(corev1.ResourceCPU, "4").Obj(),
+			targetCQ:      "a",
+			wantPreempted: nil,
+		},
 		// Verification rejects a plan that fits, so without the fallback the incoming workload gets no targets.
 		"fair sharing targets rejected, fallback disabled: nothing is preempted": {
 			clusterQueues: fallbackCQs,
