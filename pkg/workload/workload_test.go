@@ -4005,6 +4005,35 @@ func TestSchedulingHash(t *testing.T) {
 					Request(corev1.ResourceCPU, "1").Obj()).Obj(),
 			wantSame: true,
 		},
+		"different partial scale-up minimum start counts": {
+			wl1: utiltestingapi.MakeWorkload("wl1", "ns").
+				Annotation(constants.ElasticJobAnnotation, "true").
+				Annotation(constants.ElasticJobScaleUpStrategyAnnotationKey, constants.ElasticJobScaleUpStrategyPartial).
+				PodSets(*utiltestingapi.MakePodSet("main", 5).
+					Annotations(map[string]string{constants.PodSetPartialScaleUpMinStartCountAnnotation: "1"}).
+					Request(corev1.ResourceCPU, "1").Obj()).Obj(),
+			wl2: utiltestingapi.MakeWorkload("wl2", "ns").
+				Annotation(constants.ElasticJobAnnotation, "true").
+				Annotation(constants.ElasticJobScaleUpStrategyAnnotationKey, constants.ElasticJobScaleUpStrategyPartial).
+				PodSets(*utiltestingapi.MakePodSet("main", 5).
+					Annotations(map[string]string{constants.PodSetPartialScaleUpMinStartCountAnnotation: "2"}).
+					Request(corev1.ResourceCPU, "1").Obj()).Obj(),
+			featureGates: map[featuregate.Feature]bool{features.ElasticJobsViaWorkloadSlicesWithPartialReplicaScaleUp: true},
+		},
+		"same partial scale-up minimum start count with and without the partial strategy": {
+			wl1: utiltestingapi.MakeWorkload("wl1", "ns").
+				Annotation(constants.ElasticJobAnnotation, "true").
+				Annotation(constants.ElasticJobScaleUpStrategyAnnotationKey, constants.ElasticJobScaleUpStrategyPartial).
+				PodSets(*utiltestingapi.MakePodSet("main", 5).
+					Annotations(map[string]string{constants.PodSetPartialScaleUpMinStartCountAnnotation: "1"}).
+					Request(corev1.ResourceCPU, "1").Obj()).Obj(),
+			wl2: utiltestingapi.MakeWorkload("wl2", "ns").
+				Annotation(constants.ElasticJobAnnotation, "true").
+				PodSets(*utiltestingapi.MakePodSet("main", 5).
+					Annotations(map[string]string{constants.PodSetPartialScaleUpMinStartCountAnnotation: "1"}).
+					Request(corev1.ResourceCPU, "1").Obj()).Obj(),
+			featureGates: map[featuregate.Feature]bool{features.ElasticJobsViaWorkloadSlicesWithPartialReplicaScaleUp: true},
+		},
 		// Position still matters: requests are matched to PodSets by index.
 		"PodSet requests swapped between the same names when the name is ignored": {
 			wl1: utiltestingapi.MakeWorkload("wl1", "ns").

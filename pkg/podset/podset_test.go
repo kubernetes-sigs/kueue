@@ -17,6 +17,7 @@ limitations under the License.
 package podset
 
 import (
+	"maps"
 	"testing"
 
 	"github.com/google/go-cmp/cmp"
@@ -28,6 +29,7 @@ import (
 	"k8s.io/component-base/featuregate"
 
 	kueue "sigs.k8s.io/kueue/apis/kueue/v1beta2"
+	"sigs.k8s.io/kueue/pkg/constants"
 	"sigs.k8s.io/kueue/pkg/features"
 	"sigs.k8s.io/kueue/pkg/util/tas"
 	utiltesting "sigs.k8s.io/kueue/pkg/util/testing"
@@ -762,6 +764,21 @@ func TestMergeRestore(t *testing.T) {
 				Obj(),
 			wantRestoreChanges: true,
 		},
+		"partial scale-up min start count edited on the template; restore keeps the edit": {
+			podSet: utiltestingapi.MakePodSet("", 1).
+				Annotations(map[string]string{constants.PodSetPartialScaleUpMinStartCountAnnotation: "2"}).
+				Obj(),
+			wantPodSet: utiltestingapi.MakePodSet("", 1).
+				Annotations(map[string]string{constants.PodSetPartialScaleUpMinStartCountAnnotation: "2"}).
+				Obj(),
+			restoreInfo: &PodSetInfo{
+				Annotations: map[string]string{"a1": "a1v", constants.PodSetPartialScaleUpMinStartCountAnnotation: "1"},
+			},
+			wantRestoredPodSet: utiltestingapi.MakePodSet("", 1).
+				Annotations(map[string]string{"a1": "a1v", constants.PodSetPartialScaleUpMinStartCountAnnotation: "2"}).
+				Obj(),
+			wantRestoreChanges: true,
+		},
 	}
 
 	for name, tc := range cases {
@@ -796,6 +813,89 @@ func TestMergeRestore(t *testing.T) {
 				if diff := cmp.Diff(wantRestored.Template, tc.podSet.Template); diff != "" {
 					t.Errorf("Unexpected template (-want/+got):\n%s", diff)
 				}
+			}
+		})
+	}
+}
+
+func TestRestoreAnnotations(t *testing.T) {
+	const key = constants.PodSetPartialScaleUpMinStartCountAnnotation
+	cases := map[string]struct {
+		current     map[string]string
+		target      map[string]string
+		want        map[string]string
+		wantChanged bool
+	}{
+		"no partial scale-up min start count; nil current and target": {},
+		"no partial scale-up min start count; nil current and empty target": {
+			target: map[string]string{},
+		},
+		"no partial scale-up min start count; target differs": {
+			current:     map[string]string{"a": "1"},
+			target:      map[string]string{"a": "2"},
+			want:        map[string]string{"a": "2"},
+			wantChanged: true,
+		},
+		"partial scale-up min start count absent in current; no other difference": {
+			current: map[string]string{"a": "1"},
+			target:  map[string]string{"a": "1", key: "1"},
+			want:    map[string]string{"a": "1"},
+		},
+		"partial scale-up min start count absent in current; other annotation differs": {
+			current:     map[string]string{"a": "1"},
+			target:      map[string]string{"a": "2", key: "1"},
+			want:        map[string]string{"a": "2"},
+			wantChanged: true,
+		},
+		"partial scale-up min start count absent in nil current; target has only it": {
+			target: map[string]string{key: "1"},
+		},
+		"partial scale-up min start count absent in empty current; target has only it": {
+			current: map[string]string{},
+			target:  map[string]string{key: "1"},
+			want:    map[string]string{},
+		},
+		"partial scale-up min start count absent in current; target has only it": {
+			current:     map[string]string{"a": "1"},
+			target:      map[string]string{key: "1"},
+			wantChanged: true,
+		},
+		"partial scale-up min start count present in current; nil target": {
+			current: map[string]string{key: "1"},
+			want:    map[string]string{key: "1"},
+		},
+		"partial scale-up min start count present in current; other annotation differs": {
+			current:     map[string]string{"a": "1", key: "1"},
+			target:      map[string]string{"a": "2"},
+			want:        map[string]string{"a": "2", key: "1"},
+			wantChanged: true,
+		},
+		"partial scale-up min start count edited in current": {
+			current: map[string]string{key: "2"},
+			target:  map[string]string{key: "1"},
+			want:    map[string]string{key: "2"},
+		},
+		"partial scale-up min start count empty in current": {
+			current: map[string]string{key: ""},
+			target:  map[string]string{key: "1"},
+			want:    map[string]string{key: ""},
+		},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			wantTarget := maps.Clone(tc.target)
+			got := tc.current
+
+			gotChanged := RestoreAnnotations(&got, tc.target)
+
+			if gotChanged != tc.wantChanged {
+				t.Errorf("RestoreAnnotations() = %v, want %v", gotChanged, tc.wantChanged)
+			}
+			if diff := cmp.Diff(tc.want, got); diff != "" {
+				t.Errorf("Unexpected annotations (-want/+got):\n%s", diff)
+			}
+			if diff := cmp.Diff(wantTarget, tc.target); diff != "" {
+				t.Errorf("Target annotations modified (-want/+got):\n%s", diff)
 			}
 		})
 	}
