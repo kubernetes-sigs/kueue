@@ -22,6 +22,8 @@ aliases:
   kueueviz-reviewers:
     - danylott
     - mykysha
+  multikueue-reviewers:
+    - kevin85421
   multikueue-approvers:
     - mbobrovskyi
     - olekzabl

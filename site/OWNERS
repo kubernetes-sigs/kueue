@@ -32,3 +32,7 @@ filters:
   "^content/en/docs/(concepts|tasks)/.*topology[^/]*\\.md$":
     reviewers:
       - tas-reviewers
+
+  "^content/en/docs/(concepts/(admission_check/)?multikueue\\.md|tasks/(dev/setup_multikueue_development_environment\\.md|manage/setup_multikueue\\.md|run/multikueue/.*\\.md))$":
+    reviewers:
+      - multikueue-reviewers
