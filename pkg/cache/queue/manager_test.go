@@ -3145,10 +3145,71 @@ func workloadNamesFromLQ(q *LocalQueue) sets.Set[workload.Reference] {
 	return names
 }
 
-type fakeStatusChecker struct{}
+type fakeStatusChecker struct {
+	// localQueues are the LocalQueues the checker knows, held ones included.
+	localQueues map[queue.LocalQueueReference]kueue.ClusterQueueReference
+}
 
 func (c *fakeStatusChecker) ClusterQueueActive(name kueue.ClusterQueueReference) bool {
 	return strings.Contains(string(name), "active-")
+}
+
+func (c *fakeStatusChecker) ClusterQueueForLocalQueue(lqKey queue.LocalQueueReference) (kueue.ClusterQueueReference, bool) {
+	cq, ok := c.localQueues[lqKey]
+	return cq, ok
+}
+
+func TestDefaultLocalQueueExist(t *testing.T) {
+	cases := map[string]struct {
+		managerQueues []*kueue.LocalQueue
+		checker       StatusChecker
+		want          bool
+	}{
+		"default LocalQueue in the queue manager": {
+			managerQueues: []*kueue.LocalQueue{
+				utiltestingapi.MakeLocalQueue("default", "ns").ClusterQueue("cq").Obj(),
+			},
+			checker: &fakeStatusChecker{},
+			want:    true,
+		},
+		"held default LocalQueue known only to the status checker": {
+			checker: &fakeStatusChecker{localQueues: map[queue.LocalQueueReference]kueue.ClusterQueueReference{
+				queue.NewLocalQueueReference("ns", "default"): "cq",
+			}},
+			want: true,
+		},
+		"default LocalQueue in another namespace": {
+			managerQueues: []*kueue.LocalQueue{
+				utiltestingapi.MakeLocalQueue("default", "other").ClusterQueue("cq").Obj(),
+			},
+			checker: &fakeStatusChecker{localQueues: map[queue.LocalQueueReference]kueue.ClusterQueueReference{
+				queue.NewLocalQueueReference("other", "default"): "cq",
+			}},
+		},
+		"only a non-default LocalQueue": {
+			managerQueues: []*kueue.LocalQueue{
+				utiltestingapi.MakeLocalQueue("lq", "ns").ClusterQueue("cq").Obj(),
+			},
+			checker: &fakeStatusChecker{localQueues: map[queue.LocalQueueReference]kueue.ClusterQueueReference{
+				queue.NewLocalQueueReference("ns", "lq"): "cq",
+			}},
+		},
+		"no status checker": {},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			ctx, _ := utiltesting.ContextWithLog(t)
+			manager := NewManagerForUnitTests(utiltesting.NewFakeClient(), tc.checker)
+			for _, lq := range tc.managerQueues {
+				if err := manager.AddLocalQueue(ctx, lq); err != nil {
+					t.Fatalf("Adding LocalQueue %s/%s: %v", lq.Namespace, lq.Name, err)
+				}
+			}
+			if got := manager.DefaultLocalQueueExist("ns"); got != tc.want {
+				t.Errorf("DefaultLocalQueueExist(%q) = %v, want %v", "ns", got, tc.want)
+			}
+		})
+	}
 }
 
 func TestGetPendingWorkloadsInfo(t *testing.T) {
