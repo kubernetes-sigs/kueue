@@ -173,6 +173,13 @@ test-fuzz: ## Run all fuzz tests with fuzzing enabled, FUZZTIME per target.
 ##   Run FairSharing tests: INTEGRATION_FILTERS="--label-filter=feature:fairsharing" make test-integration
 ##   Run AdmissionFairSharing tests: INTEGRATION_FILTERS="--label-filter=feature:admissionfairsharing" make test-integration
 
+# Refresh after substantial suite changes, persistent shard imbalance, or CI
+# resource/instrumentation changes. Override discovery with repeated --build URLs.
+INTEGRATION_DURATION_ARGS ?=
+.PHONY: update-integration-test-durations
+update-integration-test-durations: ## Refresh suite weights from recent comparable periodic Prow builds.
+	python3 $(PROJECT_DIR)/hack/testing/update-integration-test-durations.py $(INTEGRATION_DURATION_ARGS)
+
 .PHONY: test-integration
 test-integration: compile-crd-manifests envtest ginkgo dep-crds $(INTEGRATION_KUEUECTL_DEP) ginkgo-top test-integration-run ## Run integration tests for all singlecluster suites with dependencies.
 
