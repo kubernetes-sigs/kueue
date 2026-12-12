@@ -615,6 +615,7 @@ func (a *FlavorAssigner) AssignTopology(ctx context.Context, log logr.Logger, as
 		result := assignment.FindTopologyAssignments(ctx, a.cq, tasRequests, findOpts...)
 		if failure := result.Failure(); failure != nil {
 			// There is at least one PodSet which does not fit
+			assignment.PlacementFailure = &PlacementFailure{PodSet: failure.PodSetName, Flavor: failure.Flavor}
 			assignment.ResolvePodSetFailure(
 				failure.PodSetName,
 				Preempt,
@@ -640,6 +641,7 @@ func (a *FlavorAssigner) AssignTopology(ctx context.Context, log logr.Logger, as
 		if failure := result.Failure(); failure != nil {
 			// There is at least one PodSet which does not fit even if
 			// all workloads are preempted.
+			assignment.PlacementFailure = &PlacementFailure{PodSet: failure.PodSetName, Flavor: failure.Flavor}
 			psAssignment := assignment.PodSetAssignmentByName(failure.PodSetName)
 			if features.Enabled(features.UnadmittedWorkloadsObservability) {
 				psAssignment.MarkFlavorAttempt(failure.Flavor, NoFit, kueue.WorkloadQuotaReservedReasonTopologyPlacementFailed)
@@ -907,6 +909,10 @@ func (a *FlavorAssigner) findFlavorForPodSets(
 	triedFlavors := sets.New[kueue.ResourceFlavorReference]()
 	if !zeroCount {
 		triedFlavors = a.wl.FlavorScanState.TriedFlavorsForGroup(psIDs, resName, resourceGroup.Flavors)
+		// A flavor whose topology placement failed is skipped the same way as one
+		// the quota scan already tried: the scan stopped on it before reaching the
+		// flavors behind it, so retrying it first would never get past it.
+		triedFlavors = triedFlavors.Union(a.wl.FlavorScanState.PlacementRejectedForGroup(psIDs))
 	}
 
 	// We will only check against the flavors' labels for the resource.

@@ -499,6 +499,56 @@ func (s *Scheduler) finishEntry(ctx context.Context, log logr.Logger, e *entry) 
 	return false
 }
 
+// retryPlacementRejectedFlavors records the flavor whose topology placement failed as
+// unusable for its PodSet and recomputes the assignment, so the flavor scan moves past it
+// instead of starting on it again. The retry is bounded by the number of flavors in the
+// snapshot: once every flavor has been rejected the rejection record is dropped, so the next
+// cycle starts over rather than skipping all of them.
+func (s *Scheduler) retryPlacementRejectedFlavors(
+	ctx context.Context,
+	log logr.Logger,
+	e *entry,
+	snapshot *schdcache.Snapshot,
+) bool {
+	// One retry per flavor other than the one that failed: with a single flavor there is
+	// nothing to advance to, and rejecting it would only replace the placement message with
+	// "no TAS flavor assigned".
+	maxAttempts := len(snapshot.ResourceFlavors) - 1
+	for attempt := 0; attempt < maxAttempts; attempt++ {
+		failure := e.assignment.PlacementFailure
+		if failure == nil {
+			return e.assignment.RepresentativeMode() != flavorassigner.NoFit
+		}
+		psIdx := e.assignment.PodSetIndex(failure.PodSet)
+		if psIdx < 0 {
+			return false
+		}
+		if !e.assignment.FlavorScanState.RecordPlacementRejection(psIdx, failure.Flavor) {
+			// The flavor is already recorded: the recompute below came back to the same
+			// rejection, so there is nothing left to advance past this cycle.
+			e.assignment.FlavorScanState.ClearPlacementRejections(psIdx)
+			return false
+		}
+		log.V(3).Info("Re-computing the assignment as topology placement failed on a flavor",
+			"podSet", failure.PodSet, "flavor", failure.Flavor)
+		result, err := s.getAssignments(ctx, log, &e.Info, snapshot)
+		if err != nil {
+			log.Error(err, "Failed to re-compute the assignment after a placement failure")
+			return false
+		}
+		e.recordAssignment(result)
+		if e.assignment.RepresentativeMode() != flavorassigner.NoFit {
+			return true
+		}
+	}
+	if e.assignment.PlacementFailure != nil {
+		if psIdx := e.assignment.PodSetIndex(e.assignment.PlacementFailure.PodSet); psIdx >= 0 {
+			e.assignment.FlavorScanState.ClearPlacementRejections(psIdx)
+		}
+	}
+	return false
+}
+
 // processEntry runs the admission pipeline for a single entry: TAS replacement,
 // preempt-mode pre-checks, fits/overlap checks, preemption issuance, pods-ready
 // gating, workload-slice replacement, and admission. State (entry status,
@@ -547,6 +597,23 @@ func (s *Scheduler) processEntry(
 		}
 		s.handleFailedTASReplacement(ctx, log, e)
 		return
+	}
+
+	// The scan progress is kept: a NoFit that leaves a PodSet without a flavor is a scan
+	// that ran out of quota, and the next attempt has to resume from it or a Workload that
+	// only fits by spreading its PodSets over several flavors restarts from the same first
+	// flavor every cycle and never reaches the fit.
+	//
+	// When the NoFit came from the topology pass rejecting a flavor the scan had accepted,
+	// the record names that flavor and the scan stopped on it (MayStopSearch), so resuming
+	// from the record alone would retry it first and never reach the flavors behind it.
+	// Record the rejection and retry within this cycle instead, bounded by the number of
+	// flavors so it cannot loop.
+	if mode == flavorassigner.NoFit && e.assignment.PlacementFailure != nil {
+		if s.retryPlacementRejectedFlavors(ctx, log, e, snapshot) {
+			mode = e.assignment.RepresentativeMode()
+			fits = e.checkFitsWithDevices(ctx, log, snapshot, cq, preemptedWorkloads) == schdcache.FitsCheckOk
+		}
 	}
 
 	if mode == flavorassigner.NoFit {

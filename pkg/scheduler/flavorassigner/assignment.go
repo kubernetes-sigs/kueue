@@ -37,6 +37,13 @@ import (
 	"sigs.k8s.io/kueue/pkg/workload"
 )
 
+// PlacementFailure identifies a flavor that the quota scan accepted but the
+// topology pass could not place, for one PodSet.
+type PlacementFailure struct {
+	PodSet kueue.PodSetReference
+	Flavor kueue.ResourceFlavorReference
+}
+
 type Assignment struct {
 	PodSets []PodSetAssignment
 	// WaitingForResidualTASPods marks a deferred topology fit that depends on
@@ -78,6 +85,12 @@ type Assignment struct {
 
 	// quotaCheckStrategy is the strategy to use for quota check.
 	quotaCheckStrategy configapi.QuotaCheckStrategy
+
+	// PlacementFailure names the PodSet and the flavor whose topology placement
+	// failed. It is set only when the assignment is NoFit because a later stage
+	// rejected a flavor the quota scan accepted, which is the case the caller has
+	// to advance past rather than restart from.
+	PlacementFailure *PlacementFailure
 
 	// NoFitReason contains the reason why the overall assignment failed with NoFit.
 	NoFitReason string
@@ -152,6 +165,17 @@ func (a *Assignment) resolvePodSetFailure(psAssignment *PodSetAssignment, target
 	// update the mode for all flavors and the representative mode
 	a.demoteRepresentativeMode(targetMode)
 	psAssignment.demoteTo(targetMode)
+}
+
+// PodSetIndex returns the position of the named PodSet in the assignment, or -1
+// when the assignment has no such PodSet.
+func (a *Assignment) PodSetIndex(name kueue.PodSetReference) int {
+	for i := range a.PodSets {
+		if a.PodSets[i].Name == name {
+			return i
+		}
+	}
+	return -1
 }
 
 // SetRepresentativeMode updates the representative mode
