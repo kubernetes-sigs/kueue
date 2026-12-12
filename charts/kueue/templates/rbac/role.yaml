@@ -164,6 +164,7 @@ rules:
       - delete
       - get
       - list
+      - patch
       - watch
   - apiGroups:
       - autoscaling.x-k8s.io

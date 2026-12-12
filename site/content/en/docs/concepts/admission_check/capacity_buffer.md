@@ -20,13 +20,13 @@ With the check, a Workload goes through these steps:
    The admission check then becomes `Ready`.
 3. **Admission:** once all its admission checks are `Ready`, Kueue admits the Workload and the Job starts.
    Kueue holds the Job's Pods with a scheduling gate until all Pods of a PodSet exist,
-   then deletes that PodSet's CapacityBuffer and removes the gate, so the Pods use the capacity that the buffer kept.
+   then scales that PodSet's CapacityBuffer to zero replicas and removes the gate, so the Pods use the capacity that the buffer kept.
 
 For example, an AI training Job requests 16 GPUs in a ClusterQueue with 32 GPUs of quota:
 
 - Kueue reserves 16 GPUs of quota and creates a CapacityBuffer for the Job's PodSet.
 - The autoscaler launches four nodes with 4 GPUs each and reports `FitsExistingCapacity`.
-- Kueue admits the Job. Its Pods are created with the scheduling gate, and once all of them exist, Kueue deletes the buffer and the Pods are scheduled on the new nodes.
+- Kueue admits the Job. Its Pods are created with the scheduling gate, and once all of them exist, Kueue scales the buffer to zero and the Pods are scheduled on the new nodes.
 
 ## CapacityBuffer admission check controller
 
@@ -117,23 +117,25 @@ The CapacityBuffer uses the provisioning strategy `buffer.x-k8s.io/active-capaci
 
 Both objects are owned by the Workload and labeled `kueue.x-k8s.io/managed=true`.
 Kueue deletes them when the Workload is evicted, finished, or deleted.
+Until then, a CapacityBuffer scaled to zero stays, so you can still inspect its spec and PodTemplate after the Workload starts.
+Its conditions show the autoscaler's current view: Karpenter sets `Provisioning=False` with reason `BufferEmpty` once the buffer has zero replicas.
 
 If a CapacityBuffer with the same name already exists and is not owned by the Workload, Kueue does not use it.
 The check stays `Pending` until that object is removed, and `timeoutSeconds` still applies.
 
 ## Holding the Pods
 
-While a CapacityBuffer exists, the autoscaler keeps its capacity: it does not remove those nodes, and if other Pods use them, it adds nodes to refill the buffer.
-Kueue keeps each PodSet's CapacityBuffer while the Job creates its Pods, so that the capacity stays protected, and holds the Pods until the buffer is deleted, so that they do not cause a refill:
+While a CapacityBuffer has its replicas, the autoscaler keeps its capacity: it does not remove those nodes, and if other Pods use them, it adds nodes to refill the buffer.
+Kueue keeps the replicas of each PodSet's CapacityBuffer while the Job creates its Pods, so that the capacity stays protected, and holds the Pods until the buffer is scaled to zero, so that they do not cause a refill:
 
 - When the check becomes `Ready`, it marks each PodSet that has a CapacityBuffer.
   When Kueue starts the Job, it adds the `kueue.x-k8s.io/capacity-buffer` scheduling gate to the Pod templates of those PodSets.
-- Once all Pods of a PodSet exist, Kueue deletes the PodSet's CapacityBuffer and removes the gate from its Pods.
+- Once all Pods of a PodSet exist, Kueue sets the `replicas` of the PodSet's CapacityBuffer to `0` and removes the gate from its Pods.
   Each PodSet is released separately, so a JobSet that starts its jobs in order releases each buffer when the Pods of that job exist.
 - Pods that already exist at admission, such as plain Pods, or the Pods of a StatefulSet, LeaderWorkerSet, or Deployment,
-  cannot be gated. They count toward the PodSet, so the buffer is deleted once all of them exist.
+  cannot be gated. They count toward the PodSet, so the buffer is scaled to zero once all of them exist.
   If such Pods are created one at a time after admission, for example by a StatefulSet with ordered startup,
-  the running Pods use the buffered capacity while the buffer still exists, and the autoscaler can add nodes to refill it.
+  the running Pods use the buffered capacity while the buffer still has its replicas, and the autoscaler can add nodes to refill it.
 
 ## Admission check states
 
@@ -167,7 +169,7 @@ The CapacityBuffer admission check is alpha. In this version:
 - MultiKueue, ConcurrentAdmission, and elastic Jobs are not supported.
 - DynamicResourceAllocation and PersistentVolumeClaims are not supported: the autoscaler does not consider the ResourceClaims or volumes of the Pod template.
 - The autoscaler can report `FitsExistingCapacity` for nodes that are launched but not ready yet, so the Pods can still wait for their nodes to start.
-- After Kueue deletes a CapacityBuffer, the autoscaler can remove its nodes until the Pods are bound to them.
+- After Kueue scales a CapacityBuffer to zero, the autoscaler can remove its nodes until the Pods are bound to them.
   With Karpenter, set the NodePool's `consolidateAfter` to a value that covers the time until the Workload's Pods are bound.
 - If the Workload's Pods are never all created, for example because a namespace ResourceQuota allows only some of them,
   the created Pods stay gated and the CapacityBuffer keeps its nodes.

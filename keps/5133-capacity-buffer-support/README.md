@@ -20,6 +20,7 @@
   - [Milestone 3 - Capped buffer integration](#milestone-3---capped-buffer-integration)
   - [Risks and Mitigations](#risks-and-mitigations)
     - [Overprovisioning](#overprovisioning)
+    - [Kept CapacityBuffers add autoscaler API requests](#kept-capacitybuffers-add-autoscaler-api-requests)
     - [Wrong pod consumption race](#wrong-pod-consumption-race)
     - [Consolidation before the Pods are scheduled](#consolidation-before-the-pods-are-scheduled)
     - [No infeasibility detection](#no-infeasibility-detection)
@@ -175,7 +176,7 @@ Milestone 1 is an early-alpha integration, not a final design, with known limita
 
 * On quota reservation, the controller creates a `CapacityBuffer` shaped from the workload's PodSets. The autoscaler provisions capacity and reports readiness, which indicates to Kueue that it can go ahead and admit the workload.
 
-* Because CapacityBuffers today do not support being filled by workloads, the autoscaler refills a buffer whose capacity the workload consumes, which leads to overprovisioning. Kueue therefore deletes the buffer once all Pods of its PodSet exist, and holds those Pods with a scheduling gate until then, so the buffer keeps the capacity while the Pods are created.
+* Because CapacityBuffers today do not support being filled by workloads, the autoscaler refills a buffer whose capacity the workload consumes, which leads to overprovisioning. Kueue therefore scales the buffer to zero replicas once all Pods of its PodSet exist, and holds those Pods with a scheduling gate until then, so the buffer keeps the capacity while the Pods are created. Kueue keeps the buffer until the workload is evicted or finishes.
 
 * If `timeoutSeconds` is configured and the buffer does not reach `FitsExistingCapacity` within that duration, Kueue sets the AdmissionCheck to `Retry`. This evicts the workload and releases quota. The workload re-enters the queue and on re-admission, a new CapacityBuffer is created.
 
@@ -185,7 +186,7 @@ Milestone 1 is an early-alpha integration, not a final design, with known limita
 
 ### Milestone 3 - Capped buffer integration
 
-* Kueue integrates with capped buffers so that it no longer deletes the CapacityBuffer or holds the Pods. The autoscaler can then recognize the workload's Pods as the intended consumer of the buffer and does not refill it.
+* Kueue integrates with capped buffers so that it no longer scales the CapacityBuffer to zero or holds the Pods. The autoscaler can then recognize the workload's Pods as the intended consumer of the buffer and does not refill it.
 
 * The capped buffers API is still in the design phase upstream ([kubernetes/autoscaler#9774](https://github.com/kubernetes/autoscaler/issues/9774)) and has not been finalized, so the integration details are intentionally not specified in this KEP. They will be added once the upstream API is agreed on.
 
@@ -197,15 +198,19 @@ Milestone 1 is an early-alpha integration, not a final design, with known limita
 
 CapacityBuffers are designed to maintain a fixed amount of spare capacity in the cluster. When any pod consumes that capacity, the autoscaler refills the buffer, this is working as intended. However, in the Kueue integration, the workload consuming the buffer is the *intended* consumer, and refilling is unnecessary. Because CapacityBuffers today do not support the concept of being "filled" by a matching workload (capped buffers, an upstream proposal, would address this but has not landed), the autoscaler cannot distinguish between intended consumption and unrelated consumption.
 
-Mitigation: Kueue deletes each PodSet's CapacityBuffer once all its Pods exist, and holds those Pods with a scheduling gate until then, so they become schedulable only after the buffer is gone. The workload then uses the capacity instead of the autoscaler counting it for both the buffer and the Pods. Capped buffers would remove the need to delete the buffer.
+Mitigation: Kueue scales each PodSet's CapacityBuffer to zero replicas once all its Pods exist, and holds those Pods with a scheduling gate until then, so they become schedulable only after the buffer no longer asks for capacity. The workload then uses the capacity instead of the autoscaler counting it for both the buffer and the Pods. Capped buffers would remove the need to scale the buffer to zero.
+
+#### Kept CapacityBuffers add autoscaler API requests
+
+Karpenter patches the status of every CapacityBuffer on each provisioning cycle, including buffers with zero replicas. Buffers used to be deleted once the workload's Pods existed. Now each PodSet's buffer stays until its workload is evicted or finishes, so each running workload with a CapacityBuffer check adds one status patch per PodSet to every provisioning cycle. Once the `BufferEmpty` condition is set, these patches do not change the buffer, so they do not trigger Kueue.
 
 #### Wrong pod consumption race
 
-While the CapacityBuffer exists, other pods can still be scheduled onto the provisioned nodes, because kube-scheduler does not see the buffer. The autoscaler then provisions replacement capacity for the buffer, so the workload is delayed rather than left without capacity. After the buffer is deleted, the workload Pods are ungated and scheduled within seconds, which leaves a short window. This is the same class of race that exists with ProvisioningRequest today. See Appendix for prevention approaches.
+While the CapacityBuffer has its replicas, other pods can still be scheduled onto the provisioned nodes, because kube-scheduler does not see the buffer. The autoscaler then provisions replacement capacity for the buffer, so the workload is delayed rather than left without capacity. After the buffer is scaled to zero, the workload Pods are ungated and scheduled within seconds, which leaves a short window. This is the same class of race that exists with ProvisioningRequest today. See Appendix for prevention approaches.
 
 #### Consolidation before the Pods are scheduled
 
-While the CapacityBuffer exists, Karpenter does not consolidate its nodes. After Kueue deletes the buffer, those nodes count as empty until the ungated Pods are bound. Karpenter's NodePool `consolidateAfter` sets how long a node is protected from consolidation. It is measured from when the node was initialized or a pod was last scheduled on or removed from it, not from when the buffer is deleted. The default is `0s`, which gives no protection.
+While the CapacityBuffer has its replicas, Karpenter does not consolidate its nodes. After Kueue scales the buffer to zero, those nodes count as empty until the ungated Pods are bound. Karpenter's NodePool `consolidateAfter` sets how long a node is protected from consolidation. It is measured from when the node was initialized or a pod was last scheduled on or removed from it, not from when the buffer is scaled to zero. The default is `0s`, which gives no protection.
 
 Mitigation: set `consolidateAfter` to a non-zero value that covers the time from node initialization until the workload Pods are bound, including the wait for the buffer to fit and for the workload to be admitted.
 
@@ -288,9 +293,10 @@ sequenceDiagram
     Kueue->>K8s: Mark AdmissionCheck Ready
     Kueue->>K8s: Unsuspend JobSet, add scheduling gate to Pod templates
     K8s->>K8s: Job controller creates gated Pods
-    Kueue->>K8s: Once a PodSet's Pods exist, delete its CapacityBuffer
+    Kueue->>K8s: Once a PodSet's Pods exist, scale its CapacityBuffer to zero
     Kueue->>K8s: Remove the scheduling gate from that PodSet's Pods
     User->>K8s: JobSet completes
+    Kueue->>K8s: Delete the CapacityBuffers and PodTemplates
 ```
 
 **How it works:**
@@ -301,8 +307,9 @@ sequenceDiagram
 4. Karpenter picks up the CapacityBuffer, resolves the pod template, and provisions nodes to satisfy the buffer's replicas.
 5. Once all virtual pods fit on existing capacity, Karpenter sets `Provisioning=True` with reason `FitsExistingCapacity`.
 6. Kueue sees the condition, marks the AdmissionCheck as `Ready`, admits the workload, and unsuspends the JobSet. Kueue adds the `kueue.x-k8s.io/capacity-buffer` scheduling gate to the Pod templates, so the Pods are created but not scheduled.
-7. Once all Pods of a PodSet exist, Kueue deletes that PodSet's CapacityBuffer and removes the gate from its Pods, which then schedule onto the provisioned capacity. Each PodSet is released on its own, so with a JobSet `InOrder` startup policy, the buffers of later replicated jobs keep their capacity until their Pods are created.
+7. Once all Pods of a PodSet exist, Kueue scales that PodSet's CapacityBuffer to zero replicas and removes the gate from its Pods, which then schedule onto the provisioned capacity. Each PodSet is released on its own, so with a JobSet `InOrder` startup policy, the buffers of later replicated jobs keep their capacity until their Pods are created.
 8. Pods created later, for example replacements of failed Pods, are ungated as soon as they appear.
+9. When the workload finishes, Kueue deletes its CapacityBuffers and PodTemplates.
 
 Kueue evicts the workload if any of the following occur. Eviction is Kueue's internal action of revoking admission, it removes the quota reservation, re-suspends the underlying Job, and deletes all associated resources (CapacityBuffers, PodTemplates):
 
@@ -314,19 +321,21 @@ Kueue evicts the workload if any of the following occur. Eviction is Kueue's int
 
 After a timeout or preemption, the workload re-enters the queue. A rejected check or `.spec.active: false` deactivates it until it is reactivated. If later re-admitted, new CapacityBuffers are created.
 
-**Why hold the Pods?** While the CapacityBuffer exists, the autoscaler keeps its capacity: it does not consolidate those nodes, and if other pods use them, it provisions replacement capacity. Deleting the buffer at admission would end that until the workload Pods are created and scheduled, which can take a while for large workloads. Holding the Pods until they all exist shortens that gap to the time kube-scheduler needs to bind them.
+**Why hold the Pods?** While the CapacityBuffer has its replicas, the autoscaler keeps its capacity: it does not consolidate those nodes, and if other pods use them, it provisions replacement capacity. Scaling the buffer to zero at admission would end that until the workload Pods are created and scheduled, which can take a while for large workloads. Holding the Pods until they all exist shortens that gap to the time kube-scheduler needs to bind them.
+
+**Why keep the buffer?** A buffer scaled to zero keeps no capacity, but the object stays until the workload is evicted or finishes. Its spec and PodTemplate show what Kueue asked the autoscaler for, which helps to debug the provisioning of a running workload. Its conditions show only the autoscaler's current view: Karpenter sets `Provisioning=False` with reason `BufferEmpty` once the buffer has zero replicas, so the earlier `FitsExistingCapacity` result is not kept. Neither Kueue nor Karpenter records events on the buffer.
 
 ### Holding the Pods
 
 `PodSetUpdate` has no field for scheduling gates. When the check becomes `Ready`, it adds the `kueue.x-k8s.io/capacity-buffer-gated: "true"` annotation in its `PodSetUpdates` for each PodSet that has a CapacityBuffer. When Kueue starts the job, it adds the `kueue.x-k8s.io/capacity-buffer` scheduling gate to the Pod templates of those PodSets.
 
-A PodSet is complete when the number of its Pods that have not finished reaches its admitted count. Pods that already exist at admission, such as plain Pods, cannot be gated. They count as well, so their buffer is deleted at admission.
+A PodSet is complete when the number of its Pods that have not finished reaches its admitted count. Pods that already exist at admission, such as plain Pods, cannot be gated. They count as well, so their buffer is scaled to zero at admission.
 
-A PodSet whose Pods never all appear keeps its buffer until the workload is evicted, for example by `waitForPodsReady`, or finishes.
+A PodSet whose Pods never all appear keeps the capacity of its buffer until the workload is evicted, for example by `waitForPodsReady`, or finishes.
 
 **Alternative considered:** a generic `schedulingGates` field in `PodSetUpdate` would let the check set the gate directly, without the annotation. It changes the `v1beta2` API, so this KEP uses the annotation for alpha.
 
-**Ownership.** Each CapacityBuffer and its PodTemplate are owned by the Workload, so they are deleted with it. Kueue does not use or replace a CapacityBuffer or PodTemplate with the same name that the Workload does not own; the check stays `Pending` until that object is removed. Kueue replaces its own PodTemplate when it is out of date. A buffer deleted while the check waits is created again.
+**Ownership.** Each CapacityBuffer and its PodTemplate are owned by the Workload, so they are deleted with it. Kueue does not use or replace a CapacityBuffer or PodTemplate with the same name that the Workload does not own; the check stays `Pending` until that object is removed. Kueue replaces its own PodTemplate when it is out of date. A buffer deleted while the check waits, or one scaled to zero for an earlier admission, is created again.
 
 ### CapacityBufferConfig
 
@@ -443,7 +452,7 @@ The table lists the proposed behavior for each case.
 | No podset of the workload requests a managed resource | No CapacityBuffer is created. | Check `Ready`: "the workload has no podsets requesting managed resources" |
 | The check is added to the ClusterQueue of an admitted workload | No CapacityBuffer is created and the timeout does not apply, so the workload keeps running. | Check `Ready`: "the workload was admitted before the check was added" |
 | CapacityBuffers are created | Kueue waits for every buffer of the check to reach `Provisioning=True` with reason `FitsExistingCapacity`. | Event `CapacityBufferCreated`; check `Pending`: "waiting for CapacityBuffers to fit existing capacity" |
-| Every buffer fits existing capacity | The check is `Ready` and marks the PodSets that have a buffer to be gated. After admission, each PodSet's buffer is deleted once all its Pods exist, and its Pods are ungated. | Check `Ready`: "CapacityBuffers fit existing capacity"; Pods have the `kueue.x-k8s.io/capacity-buffer` scheduling gate until their buffer is deleted |
+| Every buffer fits existing capacity | The check is `Ready` and marks the PodSets that have a buffer to be gated. After admission, each PodSet's buffer is scaled to zero replicas once all its Pods exist, and its Pods are ungated. The buffer and its PodTemplate are kept until the workload is evicted or finishes. | Check `Ready`: "CapacityBuffers fit existing capacity"; Pods have the `kueue.x-k8s.io/capacity-buffer` scheduling gate until their buffer is scaled to zero; the buffer then has `replicas: 0`, and with Karpenter its `Provisioning` condition becomes `False` with reason `BufferEmpty` |
 | `timeoutSeconds` passes before every buffer fits | The check is `Retry`, so the workload is evicted and requeued after a backoff of about `backoffBaseSeconds * 2^(n-1)`, capped at `backoffMaxSeconds` (by default 60s, 120s, 240s, … up to 1800s). Kueue keeps retrying at the cap. The buffers are deleted. | Check `Retry` with `requeueAfterSeconds`: "CapacityBuffers did not fit existing capacity within `<n>`s"; the workload's `Evicted` condition |
 | `timeoutSeconds` passes after the check became `Ready`, but before the delayed topology is assigned (TAS) | The check is `Retry`, with the same eviction, backoff and buffer deletion as above. This also applies to a check that is `Ready` because no PodSet needs a buffer. | Check `Retry` with `requeueAfterSeconds`: "the topology was not assigned within `<n>`s after the check became Ready"; the workload's `Evicted` condition |
 | The `CapacityBufferACC` gate is disabled on a cluster that serves the CapacityBuffer API | The controller is not started, so the AdmissionCheck never becomes active and its ClusterQueues are inactive. Kueue removes the scheduling gate from Pods that still have it, including Pods created later from Pod templates that Kueue gated. Kueue keeps the existing CapacityBuffers, so that enabling the gate again resumes where it stopped. They keep their capacity provisioned until their workloads are deleted. To release it sooner, delete them by label. | ClusterQueue `Active=False`: "references inactive AdmissionCheck(s): `<name>`"; the gated Pods are scheduled; `kubectl delete capacitybuffers -A -l kueue.x-k8s.io/managed=true` releases the capacity |
@@ -572,8 +581,8 @@ If the admin wanted both PodSets buffered (e.g., in a capacity-constrained clust
 
 * Controller logic for creating CapacityBuffers from workload PodSets.
 * Status condition handling (mapping buffer conditions to admission check states).
-* Buffer lifecycle: a PodSet's buffer is kept until all its Pods exist, then deleted; buffers are deleted on eviction.
-* Scheduling gate: added only to the PodSets the check marked and only with the feature gate on; not added to existing plain Pods; removed once the PodSet's buffer is deleted, including from Pods created later.
+* Buffer lifecycle: a PodSet's buffer keeps its replicas until all its Pods exist, then is scaled to zero, and is not patched again; buffers, also the ones scaled to zero, are deleted on eviction and when the workload finishes; a buffer scaled to zero for an earlier admission does not count as ready and is created again.
+* Scheduling gate: added only to the PodSets the check marked and only with the feature gate on; not added to existing plain Pods; removed once the PodSet's buffer is scaled to zero, including from Pods created later.
 * Gate removal when the controller does not run.
 * ManagedResources filtering (skipping podsets that don't request managed resources).
 * TAS: a workload on a TAS flavor reserves quota with `DelayedTopologyRequest=Pending`, and gets its topology assignment in the second pass once the check is `Ready`.
@@ -581,8 +590,8 @@ If the admin wanted both PodSets buffered (e.g., in a capacity-constrained clust
 
 #### Integration tests
 
-* End-to-end flow: workload submitted, buffer created, check Ready, workload admitted, buffer kept until the PodSet's Pods exist, then deleted and the Pods ungated.
-* Workload eviction: buffer cleaned up, re-created on re-admission.
+* End-to-end flow: workload submitted, buffer created, check Ready, workload admitted, buffer kept until the PodSet's Pods exist, then scaled to zero and the Pods ungated.
+* Workload eviction: buffer cleaned up, also after it was scaled to zero, and re-created on re-admission.
 * Timeout: buffer pending beyond `timeoutSeconds` leads to check Retry and re-queue.
 * ManagedResources: workload with no managed resources passes check immediately.
 * Config created after its AdmissionCheck: the check becomes active, and the waiting workloads get their CapacityBuffers.
@@ -594,7 +603,7 @@ If the admin wanted both PodSets buffered (e.g., in a capacity-constrained clust
 
 The e2e tests will run on kind without an autoscaler. They will set the CapacityBuffer status in place of the autoscaler.
 
-* A Job's Pods are created gated and run once the CapacityBuffer fits existing capacity and is deleted.
+* A Job's Pods are created gated and run once the CapacityBuffer fits existing capacity and is scaled to zero.
 * A JobSet with an `InOrder` startup policy starts, with each replicated job's buffer released once its Pods exist.
 * After `timeoutSeconds`, the Job is evicted and requeued, and it runs once a new CapacityBuffer fits.
 
@@ -602,9 +611,9 @@ The e2e tests will run on kind without an autoscaler. They will set the Capacity
 
 This feature will follow the standard Kueue graduation process:
 
-* Alpha: behind `CapacityBufferACC` feature gate, basic integration (Milestone 1). This is an early-alpha approach that works around the lack of capped buffers by deleting the CapacityBuffer once the workload's Pods exist and holding the Pods until then, and has the known limitations described in [Risks and Mitigations](#risks-and-mitigations).
+* Alpha: behind `CapacityBufferACC` feature gate, basic integration (Milestone 1). This is an early-alpha approach that works around the lack of capped buffers by scaling the CapacityBuffer to zero once the workload's Pods exist and holding the Pods until then, and has the known limitations described in [Risks and Mitigations](#risks-and-mitigations).
 * Beta:
-  * Kueue integrates with capped buffers, so it no longer deletes the CapacityBuffer or holds the Pods. The autoscaler can recognize intended consumption and does not refill.
+  * Kueue integrates with capped buffers, so it no longer scales the CapacityBuffer to zero or holds the Pods. The autoscaler can recognize intended consumption and does not refill.
   * In the release that stops gating Pods, Kueue still removes the `kueue.x-k8s.io/capacity-buffer` scheduling gate from Pods gated by earlier versions. The next release drops the removal, with an `ACTION REQUIRED` release note asking admins to check that no Pods still have the gate before upgrading.
   * Infeasibility detection is available (Milestone 2).
   * Review `retryStrategy` based on user feedback.
@@ -616,7 +625,7 @@ This feature will follow the standard Kueue graduation process:
 
 Between the buffer capacity being provisioned and the workload pods being scheduled, an unrelated pod could consume the buffered capacity (sniping). Today, sniping is recovered from but not prevented:
 
-- If sniping occurs **after** the buffer is deleted: the ungated workload Pods are pending, and Karpenter provisions new nodes through normal autoscaling.
+- If sniping occurs **after** the buffer is scaled to zero: the ungated workload Pods are pending, and Karpenter provisions new nodes through normal autoscaling.
 - If sniping occurs **before** admission (buffer alive): the buffer controller may detect that virtual pods no longer fit and flip the condition back to `RequiresNewCapacity`, keeping the AdmissionCheck in `Pending` state. However, if Kueue reads a stale `FitsExistingCapacity` before the buffer controller re-evaluates, it admits on stale data and the workload falls back to normal autoscaling recovery.
 
 Preventing sniping entirely requires node-level exclusion. One approach is using a dedicated NodePool with static taints. The admin creates a NodePool with a taint (e.g., `dedicated=ml-buffer:NoSchedule`), and the buffer's PodTemplate includes a matching toleration and nodeSelector targeting that NodePool. Kueue would inject the same toleration into workload pods via `podSetUpdates`. This works with existing Karpenter machinery but has trade-offs:

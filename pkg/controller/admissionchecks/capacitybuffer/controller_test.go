@@ -216,6 +216,25 @@ func TestReconcile(t *testing.T) {
 	divergentPullPolicyTemplate.UID = staleTemplateUID
 	divergentPullPolicyTemplate.Template.Spec.Containers[0].ImagePullPolicy = corev1.PullNever
 
+	// trainerBuffer is the trainer buffer that Kueue created for the 4 Pods of the PodSet.
+	trainerBuffer := makeCapacityBuffer(trainerBufferName, "check", "trainer", now, provisioningCondition(metav1.ConditionTrue, ReasonFitsExistingCapacity))
+	trainerBuffer.Spec.Replicas = new(int32(4))
+	// releasedTrainerBuffer is the trainer buffer after Kueue scaled it to zero,
+	// before the autoscaler updated its status.
+	releasedTrainerBuffer := trainerBuffer.DeepCopy()
+	releasedTrainerBuffer.Spec.Replicas = new(int32(0))
+	// deletingReleasedTrainerBuffer has a finalizer, so its deletion does not finish.
+	deletingReleasedTrainerBuffer := releasedTrainerBuffer.DeepCopy()
+	deletingReleasedTrainerBuffer.Finalizers = []string{"example.com/autoscaler"}
+	// emptyTrainerBuffer is releasedTrainerBuffer after Karpenter updated its status:
+	// zero replicas, and Provisioning=False with the reason BufferEmpty.
+	emptyTrainerBuffer := releasedTrainerBuffer.DeepCopy()
+	emptyTrainerBuffer.Status.Replicas = new(int32(0))
+	emptyTrainerBuffer.Status.Conditions = []metav1.Condition{provisioningCondition(metav1.ConditionFalse, "BufferEmpty")}
+	injectedPatchErr := apierrors.NewInternalError(errors.New("injected patch error"))
+	forbiddenPatchErr := apierrors.NewForbidden(autoscaling.SchemeGroupVersion.WithResource("capacitybuffers").GroupResource(), trainerBufferName, errors.New("patch is not allowed"))
+	invalidPatchErr := apierrors.NewInvalid(autoscaling.SchemeGroupVersion.WithKind("CapacityBuffer").GroupKind(), trainerBufferName, nil)
+
 	gatedTrainer := []kueue.PodSetUpdate{{
 		Name:        "trainer",
 		Annotations: map[string]string{kueuealpha.CapacityBufferGatedAnnotation: "true"},
@@ -254,6 +273,11 @@ func TestReconcile(t *testing.T) {
 		wantKeptTemplateUID types.UID
 		// wantReplacedTemplateUID expects the trainer PodTemplate with this UID to be replaced.
 		wantReplacedTemplateUID types.UID
+		// patchErr is returned when patching a CapacityBuffer.
+		patchErr error
+		// deleteBeforePatch deletes a CapacityBuffer right before it is patched,
+		// as another client could.
+		deleteBeforePatch bool
 
 		wantCheck        kueue.AdmissionCheckState
 		wantTransitioned bool
@@ -261,7 +285,10 @@ func TestReconcile(t *testing.T) {
 		// not transition, if it is not one hour ago.
 		wantTransitionTime metav1.Time
 		wantBuffers        map[string]int32
+		// wantReplicas maps buffers that must exist to their spec.replicas.
+		wantReplicas       map[string]int32
 		wantNoBuffers      []string
+		wantNoPodTemplates []string
 		wantNodeSelector   map[string]map[string]string
 		wantTolerations    map[string][]corev1.Toleration
 		wantRequeueAfter   time.Duration
@@ -344,6 +371,31 @@ func TestReconcile(t *testing.T) {
 			},
 			wantCheck:   kueue.AdmissionCheckState{Name: "check", State: kueue.CheckStatePending, Message: buffersPendingMessage},
 			wantBuffers: map[string]int32{trainerBufferName: 0, loaderBufferName: 0},
+		},
+		"replaces a buffer scaled to zero that is left from an earlier admission": {
+			workload:         baseWorkload.Clone().Obj(),
+			config:           gpuConfig,
+			buffers:          []*autoscaling.CapacityBuffer{releasedTrainerBuffer.DeepCopy()},
+			wantCheck:        kueue.AdmissionCheckState{Name: "check", State: kueue.CheckStatePending, Message: buffersPendingMessage},
+			wantBuffers:      map[string]int32{trainerBufferName: 4},
+			wantNodeSelector: map[string]map[string]string{trainerBufferName: {"pool": "gpu"}},
+			wantTolerations:  map[string][]corev1.Toleration{trainerBufferName: {gpuToleration}},
+		},
+		"replaces a leftover buffer that the autoscaler reports as empty": {
+			workload:         baseWorkload.Clone().Obj(),
+			config:           gpuConfig,
+			buffers:          []*autoscaling.CapacityBuffer{emptyTrainerBuffer.DeepCopy()},
+			wantCheck:        kueue.AdmissionCheckState{Name: "check", State: kueue.CheckStatePending, Message: buffersPendingMessage},
+			wantBuffers:      map[string]int32{trainerBufferName: 4},
+			wantNodeSelector: map[string]map[string]string{trainerBufferName: {"pool": "gpu"}},
+			wantTolerations:  map[string][]corev1.Toleration{trainerBufferName: {gpuToleration}},
+		},
+		"does not count a buffer scaled to zero whose deletion has not finished": {
+			workload:     baseWorkload.Clone().Obj(),
+			config:       gpuConfig,
+			buffers:      []*autoscaling.CapacityBuffer{deletingReleasedTrainerBuffer.DeepCopy()},
+			wantCheck:    kueue.AdmissionCheckState{Name: "check", State: kueue.CheckStatePending, Message: buffersPendingMessage},
+			wantReplicas: map[string]int32{trainerBufferName: 0},
 		},
 		"requeues at the timeout deadline": {
 			workload: reservedAt(baseWorkload.Clone().Obj(), now.Add(-20*time.Second)),
@@ -476,9 +528,9 @@ func TestReconcile(t *testing.T) {
 			buffers: []*autoscaling.CapacityBuffer{
 				makeCapacityBuffer(trainerBufferName, "check", "trainer", now, provisioningCondition(metav1.ConditionTrue, ReasonFitsExistingCapacity)),
 			},
-			pods:          makeGatedPods("trainer", 4),
-			wantCheck:     readyCheck,
-			wantNoBuffers: []string{trainerBufferName},
+			pods:         makeGatedPods("trainer", 4),
+			wantCheck:    readyCheck,
+			wantReplicas: map[string]int32{trainerBufferName: 0},
 		},
 		"pending when the config of a ready check is missing before admission": {
 			workload: baseWorkload.Clone().
@@ -594,17 +646,42 @@ func TestReconcile(t *testing.T) {
 				AdmissionChecks(readyCheck).
 				AdmittedAt(true, now.Add(-time.Hour)).
 				Obj(),
+			config:  gpuConfig,
+			buffers: []*autoscaling.CapacityBuffer{trainerBuffer.DeepCopy()},
+			pods: append(makeGatedPods("trainer", 3),
+				makePod("trainer-failed", "trainer").Gate(kueuealpha.CapacityBufferSchedulingGate).StatusPhase(corev1.PodFailed).Obj()),
+			wantCheck:     readyCheck,
+			wantReplicas:  map[string]int32{trainerBufferName: 4},
+			wantGatedPods: []string{"trainer-0", "trainer-1", "trainer-2", "trainer-failed"},
+		},
+		"scales the buffer to zero and ungates the Pods once all Pods of the PodSet exist": {
+			workload: baseWorkload.Clone().
+				AdmissionChecks(readyCheck).
+				AdmittedAt(true, now).
+				Obj(),
 			config: gpuConfig,
 			buffers: []*autoscaling.CapacityBuffer{
 				makeCapacityBuffer(trainerBufferName, "check", "trainer", now, provisioningCondition(metav1.ConditionTrue, ReasonFitsExistingCapacity)),
 			},
-			pods: append(makeGatedPods("trainer", 3),
-				makePod("trainer-failed", "trainer").Gate(kueuealpha.CapacityBufferSchedulingGate).StatusPhase(corev1.PodFailed).Obj()),
-			wantCheck:     readyCheck,
-			wantBuffers:   map[string]int32{trainerBufferName: 0},
-			wantGatedPods: []string{"trainer-0", "trainer-1", "trainer-2", "trainer-failed"},
+			podTemplates:        []*corev1.PodTemplate{apiDefaultedTemplate.DeepCopy()},
+			pods:                makeGatedPods("trainer", 4),
+			wantCheck:           readyCheck,
+			wantReplicas:        map[string]int32{trainerBufferName: 0},
+			wantKeptTemplateUID: keptTemplateUID,
 		},
-		"deletes the buffer and ungates the Pods once all Pods of the PodSet exist": {
+		"does not patch a buffer that is already scaled to zero": {
+			workload: baseWorkload.Clone().
+				AdmissionChecks(readyCheck).
+				AdmittedAt(true, now).
+				Obj(),
+			config:       gpuConfig,
+			buffers:      []*autoscaling.CapacityBuffer{releasedTrainerBuffer.DeepCopy()},
+			pods:         makeGatedPods("trainer", 4),
+			patchErr:     injectedPatchErr,
+			wantCheck:    readyCheck,
+			wantReplicas: map[string]int32{trainerBufferName: 0},
+		},
+		"keeps the gates when scaling the buffer to zero fails": {
 			workload: baseWorkload.Clone().
 				AdmissionChecks(readyCheck).
 				AdmittedAt(true, now).
@@ -614,8 +691,47 @@ func TestReconcile(t *testing.T) {
 				makeCapacityBuffer(trainerBufferName, "check", "trainer", now, provisioningCondition(metav1.ConditionTrue, ReasonFitsExistingCapacity)),
 			},
 			pods:          makeGatedPods("trainer", 4),
+			patchErr:      injectedPatchErr,
+			wantErr:       true,
+			wantCheck:     readyCheck,
+			wantBuffers:   map[string]int32{trainerBufferName: 0},
+			wantGatedPods: []string{"trainer-0", "trainer-1", "trainer-2", "trainer-3"},
+		},
+		"deletes the buffer and ungates the Pods when scaling it to zero is forbidden": {
+			workload: baseWorkload.Clone().
+				AdmissionChecks(readyCheck).
+				AdmittedAt(true, now).
+				Obj(),
+			config:        gpuConfig,
+			buffers:       []*autoscaling.CapacityBuffer{trainerBuffer.DeepCopy()},
+			pods:          makeGatedPods("trainer", 4),
+			patchErr:      forbiddenPatchErr,
 			wantCheck:     readyCheck,
 			wantNoBuffers: []string{trainerBufferName},
+		},
+		"deletes the buffer and ungates the Pods when the API rejects zero replicas": {
+			workload: baseWorkload.Clone().
+				AdmissionChecks(readyCheck).
+				AdmittedAt(true, now).
+				Obj(),
+			config:        gpuConfig,
+			buffers:       []*autoscaling.CapacityBuffer{trainerBuffer.DeepCopy()},
+			pods:          makeGatedPods("trainer", 4),
+			patchErr:      invalidPatchErr,
+			wantCheck:     readyCheck,
+			wantNoBuffers: []string{trainerBufferName},
+		},
+		"ignores a buffer that is deleted before it is scaled to zero": {
+			workload: baseWorkload.Clone().
+				AdmissionChecks(readyCheck).
+				AdmittedAt(true, now).
+				Obj(),
+			config:            gpuConfig,
+			buffers:           []*autoscaling.CapacityBuffer{trainerBuffer.DeepCopy()},
+			pods:              makeGatedPods("trainer", 4),
+			deleteBeforePatch: true,
+			wantCheck:         readyCheck,
+			wantNoBuffers:     []string{trainerBufferName},
 		},
 		"counts the Pods that were created without the gate": {
 			workload: baseWorkload.Clone().
@@ -632,8 +748,8 @@ func TestReconcile(t *testing.T) {
 				makePod("trainer-2", "trainer").Obj(),
 				makePod("trainer-3", "trainer").Obj(),
 			},
-			wantCheck:     readyCheck,
-			wantNoBuffers: []string{trainerBufferName},
+			wantCheck:    readyCheck,
+			wantReplicas: map[string]int32{trainerBufferName: 0},
 		},
 		"ungates Pods created after the buffer is deleted": {
 			workload: baseWorkload.Clone().
@@ -645,6 +761,28 @@ func TestReconcile(t *testing.T) {
 			wantCheck:     readyCheck,
 			wantNoBuffers: []string{trainerBufferName},
 		},
+		"ungates Pods created after the buffer is scaled to zero": {
+			workload: baseWorkload.Clone().
+				AdmissionChecks(readyCheck).
+				AdmittedAt(true, now).
+				Obj(),
+			config:       gpuConfig,
+			buffers:      []*autoscaling.CapacityBuffer{releasedTrainerBuffer.DeepCopy()},
+			pods:         makeGatedPods("trainer", 1),
+			wantCheck:    readyCheck,
+			wantReplicas: map[string]int32{trainerBufferName: 0},
+		},
+		"keeps the check ready and ungates the Pods when the autoscaler reports the released buffer as empty": {
+			workload: baseWorkload.Clone().
+				AdmissionChecks(readyCheck).
+				AdmittedAt(true, now).
+				Obj(),
+			config:       gpuConfig,
+			buffers:      []*autoscaling.CapacityBuffer{emptyTrainerBuffer.DeepCopy()},
+			pods:         makeGatedPods("trainer", 4),
+			wantCheck:    readyCheck,
+			wantReplicas: map[string]int32{trainerBufferName: 0},
+		},
 		"releases the buffer of each PodSet separately": {
 			workload: baseWorkload.Clone().
 				AdmissionChecks(kueue.AdmissionCheckState{Name: "check", State: kueue.CheckStateReady, Message: buffersReadyMessage, LastTransitionTime: earlier}).
@@ -652,15 +790,14 @@ func TestReconcile(t *testing.T) {
 				Obj(),
 			config: allResourcesConfig,
 			buffers: []*autoscaling.CapacityBuffer{
-				makeCapacityBuffer(trainerBufferName, "check", "trainer", now, provisioningCondition(metav1.ConditionTrue, ReasonFitsExistingCapacity)),
+				trainerBuffer.DeepCopy(),
 				makeCapacityBuffer(loaderBufferName, "check", "loader", now, provisioningCondition(metav1.ConditionTrue, ReasonFitsExistingCapacity)),
 			},
 			// The loader Pods are created first, as by a JobSet with an InOrder
 			// startup policy, so only the loader buffer is released.
-			pods:          append(makeGatedPods("trainer", 0), makeGatedPods("loader", 2)...),
-			wantCheck:     kueue.AdmissionCheckState{Name: "check", State: kueue.CheckStateReady, Message: buffersReadyMessage},
-			wantBuffers:   map[string]int32{trainerBufferName: 0},
-			wantNoBuffers: []string{loaderBufferName},
+			pods:         append(makeGatedPods("trainer", 0), makeGatedPods("loader", 2)...),
+			wantCheck:    kueue.AdmissionCheckState{Name: "check", State: kueue.CheckStateReady, Message: buffersReadyMessage},
+			wantReplicas: map[string]int32{trainerBufferName: 4, loaderBufferName: 0},
 		},
 		"deletes the buffers of checks the workload no longer uses": {
 			workload: baseWorkload.Clone().Obj(),
@@ -674,6 +811,32 @@ func TestReconcile(t *testing.T) {
 			wantBuffers:      map[string]int32{trainerBufferName: 0},
 			wantNoBuffers:    []string{CapacityBufferName("wl", "removed-check", "trainer")},
 		},
+		"deletes the buffers of checks the admitted workload no longer uses": {
+			workload: baseWorkload.Clone().
+				AdmissionChecks(readyCheck).
+				AdmittedAt(true, now).
+				Obj(),
+			config: gpuConfig,
+			buffers: []*autoscaling.CapacityBuffer{
+				releasedTrainerBuffer.DeepCopy(),
+				makeCapacityBuffer(CapacityBufferName("wl", "removed-check", "trainer"), "removed-check", "trainer", now),
+			},
+			wantCheck:     readyCheck,
+			wantReplicas:  map[string]int32{trainerBufferName: 0},
+			wantNoBuffers: []string{CapacityBufferName("wl", "removed-check", "trainer")},
+		},
+		"deletes the buffer of a PodSet that is not in the admission": {
+			workload: baseWorkload.Clone().
+				AdmissionChecks(readyCheck).
+				AdmittedAt(true, now).
+				Obj(),
+			config: gpuConfig,
+			buffers: []*autoscaling.CapacityBuffer{
+				makeCapacityBuffer(CapacityBufferName("wl", "check", "removed"), "check", "removed", now),
+			},
+			wantCheck:     readyCheck,
+			wantNoBuffers: []string{CapacityBufferName("wl", "check", "removed")},
+		},
 		"deletes the buffers when the workload is evicted": {
 			workload: baseWorkload.Clone().
 				Condition(metav1.Condition{Type: kueue.WorkloadEvicted, Status: metav1.ConditionTrue, Reason: kueue.WorkloadEvictedByAdmissionCheck}).
@@ -684,6 +847,44 @@ func TestReconcile(t *testing.T) {
 			},
 			wantCheck:     kueue.AdmissionCheckState{Name: "check", State: kueue.CheckStatePending},
 			wantNoBuffers: []string{trainerBufferName},
+		},
+		// Eviction resets the checks to Pending, while the workload is still admitted.
+		"deletes the buffers scaled to zero when the admitted workload is evicted": {
+			workload: baseWorkload.Clone().
+				AdmittedAt(true, now).
+				Condition(metav1.Condition{Type: kueue.WorkloadEvicted, Status: metav1.ConditionTrue, Reason: kueue.WorkloadEvictedByPreemption}).
+				Obj(),
+			config:             gpuConfig,
+			buffers:            []*autoscaling.CapacityBuffer{releasedTrainerBuffer.DeepCopy()},
+			podTemplates:       []*corev1.PodTemplate{apiDefaultedTemplate.DeepCopy()},
+			wantCheck:          kueue.AdmissionCheckState{Name: "check", State: kueue.CheckStatePending},
+			wantNoBuffers:      []string{trainerBufferName},
+			wantNoPodTemplates: []string{trainerBufferName},
+		},
+		"deletes the buffers scaled to zero when the admitted workload finishes": {
+			workload: baseWorkload.Clone().
+				AdmissionChecks(readyCheck).
+				AdmittedAt(true, now).
+				Finished().
+				Obj(),
+			config:             gpuConfig,
+			buffers:            []*autoscaling.CapacityBuffer{releasedTrainerBuffer.DeepCopy()},
+			podTemplates:       []*corev1.PodTemplate{apiDefaultedTemplate.DeepCopy()},
+			wantCheck:          readyCheck,
+			wantNoBuffers:      []string{trainerBufferName},
+			wantNoPodTemplates: []string{trainerBufferName},
+		},
+		"deletes the buffers scaled to zero when the workload loses its quota reservation": {
+			workload: utiltestingapi.MakeWorkload("wl", testNamespace).
+				AdmissionChecks(kueue.AdmissionCheckState{Name: "check", State: kueue.CheckStatePending, LastTransitionTime: earlier}).
+				Condition(metav1.Condition{Type: kueue.WorkloadQuotaReserved, Status: metav1.ConditionFalse, Reason: kueue.WorkloadQuotaReservedReasonPendingEvaluation}).
+				Obj(),
+			config:             gpuConfig,
+			buffers:            []*autoscaling.CapacityBuffer{releasedTrainerBuffer.DeepCopy()},
+			podTemplates:       []*corev1.PodTemplate{apiDefaultedTemplate.DeepCopy()},
+			wantCheck:          kueue.AdmissionCheckState{Name: "check", State: kueue.CheckStatePending},
+			wantNoBuffers:      []string{trainerBufferName},
+			wantNoPodTemplates: []string{trainerBufferName},
 		},
 		"keeps a PodTemplate that only differs by API defaults": {
 			workload:            workloadWithImage.DeepCopy(),
@@ -797,12 +998,31 @@ func TestReconcile(t *testing.T) {
 				}
 				objs = append(objs, pt)
 			}
+			funcs := interceptor.Funcs{SubResourceApply: utiltesting.TreatSSAAsStrategicMergeForApplyConfiguration}
+			if tc.patchErr != nil {
+				funcs.Patch = func(ctx context.Context, c client.WithWatch, obj client.Object, patch client.Patch, opts ...client.PatchOption) error {
+					if _, isBuffer := obj.(*autoscaling.CapacityBuffer); isBuffer {
+						return tc.patchErr
+					}
+					return c.Patch(ctx, obj, patch, opts...)
+				}
+			}
+			if tc.deleteBeforePatch {
+				funcs.Patch = func(ctx context.Context, c client.WithWatch, obj client.Object, patch client.Patch, opts ...client.PatchOption) error {
+					if _, isBuffer := obj.(*autoscaling.CapacityBuffer); isBuffer {
+						if err := c.Delete(ctx, obj); err != nil {
+							return err
+						}
+					}
+					return c.Patch(ctx, obj, patch, opts...)
+				}
+			}
 			k8sClient := fake.NewClientBuilder().
 				WithScheme(newScheme()).
 				WithObjects(objs...).
 				WithIndex(&corev1.Pod{}, indexer.WorkloadSliceNameKey, indexer.IndexPodWorkloadSliceName).
 				WithStatusSubresource(tc.workload).
-				WithInterceptorFuncs(interceptor.Funcs{SubResourceApply: utiltesting.TreatSSAAsStrategicMergeForApplyConfiguration}).
+				WithInterceptorFuncs(funcs).
 				Build()
 
 			controller, err := NewController(k8sClient, &utiltesting.EventRecorder{}, nil)
@@ -864,6 +1084,11 @@ func TestReconcile(t *testing.T) {
 				}
 				if diff := cmp.Diff(wantSpec, cb.Spec); diff != "" {
 					t.Errorf("Unexpected spec for CapacityBuffer %q (-want/+got):\n%s", bufferName, diff)
+					continue
+				}
+				// Garbage collection deletes the buffer and its PodTemplate with the workload.
+				if !metav1.IsControlledBy(cb, gotWl) {
+					t.Errorf("CapacityBuffer %q is not controlled by the workload, owners: %v", bufferName, cb.OwnerReferences)
 				}
 				gotTemplateRef := cb.Spec.PodTemplateRef.Name
 				pt := &corev1.PodTemplate{}
@@ -882,10 +1107,28 @@ func TestReconcile(t *testing.T) {
 				}
 			}
 
+			for bufferName, wantReplicas := range tc.wantReplicas {
+				cb := &autoscaling.CapacityBuffer{}
+				if err := k8sClient.Get(ctx, client.ObjectKey{Namespace: testNamespace, Name: bufferName}, cb); err != nil {
+					t.Errorf("Getting CapacityBuffer %q: %v", bufferName, err)
+					continue
+				}
+				if diff := cmp.Diff(new(wantReplicas), cb.Spec.Replicas); diff != "" {
+					t.Errorf("Unexpected replicas for CapacityBuffer %q (-want/+got):\n%s", bufferName, diff)
+				}
+			}
+
 			for _, bufferName := range tc.wantNoBuffers {
 				cb := &autoscaling.CapacityBuffer{}
 				if err := k8sClient.Get(ctx, client.ObjectKey{Namespace: testNamespace, Name: bufferName}, cb); !apierrors.IsNotFound(err) {
 					t.Errorf("CapacityBuffer %q should not exist, got err: %v", bufferName, err)
+				}
+			}
+
+			for _, templateName := range tc.wantNoPodTemplates {
+				pt := &corev1.PodTemplate{}
+				if err := k8sClient.Get(ctx, client.ObjectKey{Namespace: testNamespace, Name: templateName}, pt); !apierrors.IsNotFound(err) {
+					t.Errorf("PodTemplate %q should not exist, got err: %v", templateName, err)
 				}
 			}
 
