@@ -973,7 +973,7 @@ The label 'reason' can have the following values:
 			Subsystem: constants.KueueName,
 			Name:      "reserving_active_workloads",
 			Help:      "The number of Workloads that are reserving quota, per 'cluster_queue'",
-		}, append([]string{"cluster_queue", "replica_role"}, clusterQueueMetricsLabels...),
+		}, append([]string{"cluster_queue", "replica_role"}, cl.LabelNames(configapi.SourceKindClusterQueue, configapi.SourceKindWorkload)...),
 	)
 	trackGaugeVec(ReservingActiveWorkloads, gaugeCleanupScopeClusterQueueCache)
 
@@ -1772,9 +1772,22 @@ func ReportReservingActiveWorkloads(cqName kueue.ClusterQueueReference, count in
 	ReservingActiveWorkloads.WithLabelValues(labels...).Set(float64(count))
 }
 
+// AddReservingActiveWorkloads adds incr to the reserving active workload series.
+// It is used instead of ReportReservingActiveWorkloads when Workload-sourced
+// custom labels split the gauge.
+func AddReservingActiveWorkloads(cqName kueue.ClusterQueueReference, incr int, customLabelValues []string, tracker *roletracker.RoleTracker) {
+	labels := append([]string{string(cqName), roletracker.GetRole(tracker)}, customLabelValues...)
+	ReservingActiveWorkloads.WithLabelValues(labels...).Add(float64(incr))
+}
+
 func ReportLocalQueueAdmittedActiveWorkloads(lq LocalQueueReference, incr int, customLabelValues []string, tracker *roletracker.RoleTracker) {
 	labels := append([]string{string(lq.Name), lq.Namespace, roletracker.GetRole(tracker)}, customLabelValues...)
 	LocalQueueAdmittedActiveWorkloads.WithLabelValues(labels...).Add(float64(incr))
+}
+
+// ClearClusterQueueReservingActiveWorkloadsSeries removes all reserving active workload series for cqName.
+func ClearClusterQueueReservingActiveWorkloadsSeries(cqName kueue.ClusterQueueReference) {
+	ReservingActiveWorkloads.DeletePartialMatch(prometheus.Labels{"cluster_queue": string(cqName)})
 }
 
 // ClearClusterQueueAdmittedActiveWorkloadsSeries removes all admitted active workload series for cqName.

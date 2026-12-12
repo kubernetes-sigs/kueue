@@ -351,6 +351,9 @@ func TestResyncPodsReadyActiveWorkloadsWithWorkloadCustomLabelsAndRoleTransition
 	if diff := cmp.Diff(wantCQLeader, gotCQLeader); diff != "" {
 		t.Errorf("Unexpected CQ pods ready series after HA leader election (-want,+got):\n%s", diff)
 	}
+	if diff := cmp.Diff(wantCQLeader, testingmetrics.CollectFilteredGaugeVec(metrics.ReservingActiveWorkloads, map[string]string{"cluster_queue": "cq1"})); diff != "" {
+		t.Errorf("Unexpected CQ reserving series after HA leader election (-want,+got):\n%s", diff)
+	}
 
 	wantLQLeader := []testingmetrics.MetricDataPoint{{
 		Labels: map[string]string{
@@ -437,6 +440,9 @@ func TestResyncPodsReadyActiveWorkloadsWithWorkloadCustomLabelsAndRoleTransition
 	}}
 	if diff := cmp.Diff(wantCQRelabeled, testingmetrics.CollectFilteredGaugeVec(metrics.PodsReadyActiveWorkloads, map[string]string{"cluster_queue": "cq1"})); diff != "" {
 		t.Errorf("Unexpected CQ pods ready series after CQ relabel and workload event (-want,+got):\n%s", diff)
+	}
+	if diff := cmp.Diff(wantCQRelabeled, testingmetrics.CollectFilteredGaugeVec(metrics.ReservingActiveWorkloads, map[string]string{"cluster_queue": "cq1"})); diff != "" {
+		t.Errorf("Unexpected CQ reserving series after CQ relabel and workload event (-want,+got):\n%s", diff)
 	}
 
 	wantLQRelabeled := []testingmetrics.MetricDataPoint{{
@@ -669,6 +675,9 @@ func TestResyncClusterQueueAdmittedActiveWorkloadsAfterRemovalBeforeRebuild(t *t
 	got := testingmetrics.CollectFilteredGaugeVec(metrics.AdmittedActiveWorkloads, map[string]string{"cluster_queue": "cq1"})
 	if diff := cmp.Diff(want, got); diff != "" {
 		t.Errorf("Unexpected admitted active workloads (-want,+got):\n%s", diff)
+	}
+	if diff := cmp.Diff(want, testingmetrics.CollectFilteredGaugeVec(metrics.ReservingActiveWorkloads, map[string]string{"cluster_queue": "cq1"})); diff != "" {
+		t.Errorf("Unexpected reserving active workloads (-want,+got):\n%s", diff)
 	}
 	gotPodsReady := testingmetrics.CollectFilteredGaugeVec(metrics.PodsReadyActiveWorkloads, map[string]string{"cluster_queue": "cq1"})
 	if diff := cmp.Diff(want, gotPodsReady); diff != "" {
