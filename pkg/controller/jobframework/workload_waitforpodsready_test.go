@@ -28,7 +28,6 @@ import (
 	kueue "sigs.k8s.io/kueue/apis/kueue/v1beta2"
 	controllerconsts "sigs.k8s.io/kueue/pkg/controller/constants"
 	"sigs.k8s.io/kueue/pkg/features"
-	"sigs.k8s.io/kueue/pkg/util/api"
 	utiltesting "sigs.k8s.io/kueue/pkg/util/testing"
 	utiltestingapi "sigs.k8s.io/kueue/pkg/util/testing/v1beta2"
 	testingjob "sigs.k8s.io/kueue/pkg/util/testingjobs/job"
@@ -183,7 +182,7 @@ func TestUpdateWaitForPodsReady(t *testing.T) {
 				Key:       types.NamespacedName{Namespace: namespace, Name: jobName},
 				EventType: corev1.EventTypeWarning,
 				Reason:    ReasonInvalidWaitForPodsReady,
-				Message:   `Ignored invalid WaitForPodsReady annotation: metadata.annotations[kueue.x-k8s.io/wait-for-pods-ready]: Invalid value: "{}": at least one of timeoutSeconds or recoveryTimeoutSeconds must be set`,
+				Message:   `Ignored invalid WaitForPodsReady annotation: at least one of timeoutSeconds or recoveryTimeoutSeconds must be set`,
 			},
 		},
 		"job annotation with an unknown key is ignored with a warning; spec unchanged": {
@@ -197,7 +196,7 @@ func TestUpdateWaitForPodsReady(t *testing.T) {
 				Key:       types.NamespacedName{Namespace: namespace, Name: jobName},
 				EventType: corev1.EventTypeWarning,
 				Reason:    ReasonInvalidWaitForPodsReady,
-				Message:   `Ignored invalid WaitForPodsReady annotation: metadata.annotations[kueue.x-k8s.io/wait-for-pods-ready]: Invalid value: "{\"timeout\":600}": at least one of timeoutSeconds or recoveryTimeoutSeconds must be set`,
+				Message:   `Ignored invalid WaitForPodsReady annotation: at least one of timeoutSeconds or recoveryTimeoutSeconds must be set`,
 			},
 		},
 		"job annotation with zero timeoutSeconds is ignored with a warning; spec unchanged": {
@@ -212,7 +211,7 @@ func TestUpdateWaitForPodsReady(t *testing.T) {
 				Key:       types.NamespacedName{Namespace: namespace, Name: jobName},
 				EventType: corev1.EventTypeWarning,
 				Reason:    ReasonInvalidWaitForPodsReady,
-				Message:   `Ignored invalid WaitForPodsReady annotation: metadata.annotations[kueue.x-k8s.io/wait-for-pods-ready]: Invalid value: "{\"timeoutSeconds\":0}": timeoutSeconds must be greater than 0`,
+				Message:   `Ignored invalid WaitForPodsReady annotation: timeoutSeconds must be greater than 0`,
 			},
 		},
 		"job annotation with negative recoveryTimeoutSeconds is ignored with a warning; spec unchanged": {
@@ -226,22 +225,21 @@ func TestUpdateWaitForPodsReady(t *testing.T) {
 				Key:       types.NamespacedName{Namespace: namespace, Name: jobName},
 				EventType: corev1.EventTypeWarning,
 				Reason:    ReasonInvalidWaitForPodsReady,
-				Message:   `Ignored invalid WaitForPodsReady annotation: metadata.annotations[kueue.x-k8s.io/wait-for-pods-ready]: Invalid value: "{\"timeoutSeconds\":60,\"recoveryTimeoutSeconds\":-1}": recoveryTimeoutSeconds must be greater than 0 seconds`,
+				Message:   `Ignored invalid WaitForPodsReady annotation: recoveryTimeoutSeconds must be greater than 0 seconds`,
 			},
 		},
-		"job annotation with a long invalid value gets a truncated warning; spec unchanged": {
+		"job annotation with a long invalid value keeps the reason in the warning; spec unchanged": {
 			workload: utiltestingapi.MakeWorkload(workloadName, namespace).
 				Obj(),
 			job: testingjob.MakeJob(jobName, namespace).
-				SetAnnotation(controllerconsts.WaitForPodsReadyAnnotation, `{"unknown":"`+longValue+`"}`).
+				SetAnnotation(controllerconsts.WaitForPodsReadyAnnotation, `{"timeoutSeconds":0,"unknown":"`+longValue+`"}`).
 				Obj(),
 			wantSpec: nil,
 			wantEvent: &utiltesting.EventRecord{
 				Key:       types.NamespacedName{Namespace: namespace, Name: jobName},
 				EventType: corev1.EventTypeWarning,
 				Reason:    ReasonInvalidWaitForPodsReady,
-				Message: api.TruncateEventMessage(`Ignored invalid WaitForPodsReady annotation: metadata.annotations[kueue.x-k8s.io/wait-for-pods-ready]: Invalid value: "{\"unknown\":\"` +
-					longValue + `\"}": at least one of timeoutSeconds or recoveryTimeoutSeconds must be set`),
+				Message:   `Ignored invalid WaitForPodsReady annotation: timeoutSeconds must be greater than 0`,
 			},
 		},
 	}
