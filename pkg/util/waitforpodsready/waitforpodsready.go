@@ -18,8 +18,11 @@ package waitforpodsready
 
 import (
 	"encoding/json"
+	"fmt"
 	"time"
 
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/util/validation/field"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	configapi "sigs.k8s.io/kueue/apis/config/v1beta2"
@@ -104,10 +107,66 @@ func ParseWaitForPodsReady(obj client.Object) (*kueue.WaitForPodsReady, error) {
 	cfg, err := ParseAnnotation(
 		obj.GetAnnotations()[controllerconstants.WaitForPodsReadyAnnotation],
 	)
-	if err != nil || cfg == nil {
+	if err != nil {
 		return nil, err
 	}
+	return ToWaitForPodsReady(cfg), nil
+}
 
+var annotationPath = field.NewPath("metadata", "annotations").Key(controllerconstants.WaitForPodsReadyAnnotation)
+
+// ValidateWorkloadLevelConfig checks the values of an already parsed
+// wait-for-pods-ready annotation. A nil maxTimeout skips the maximum timeout
+// check. It does not check the feature gate.
+func ValidateWorkloadLevelConfig(cfg *WorkloadLevelConfig, annotationValue string, maxTimeout *metav1.Duration) field.ErrorList {
+	if cfg == nil {
+		return nil
+	}
+	var allErrs field.ErrorList
+	if cfg.Timeout == nil && cfg.RecoveryTimeout == nil {
+		allErrs = append(allErrs, field.Invalid(annotationPath, annotationValue, "at least one of timeoutSeconds or recoveryTimeoutSeconds must be set"))
+	}
+	if cfg.Timeout != nil && *cfg.Timeout <= 0 {
+		allErrs = append(allErrs, field.Invalid(annotationPath, annotationValue, "timeoutSeconds must be greater than 0"))
+	}
+	if cfg.RecoveryTimeout != nil && *cfg.RecoveryTimeout <= 0 {
+		allErrs = append(allErrs, field.Invalid(annotationPath, annotationValue, "recoveryTimeoutSeconds must be greater than 0 seconds"))
+	}
+	if maxTimeout != nil && cfg.Timeout != nil && *cfg.Timeout > maxTimeout.Duration {
+		errMsg := fmt.Sprintf("timeoutSeconds must be less than or equal to %d seconds", int64(maxTimeout.Seconds()))
+		allErrs = append(allErrs, field.Invalid(annotationPath, annotationValue, errMsg))
+	}
+	if maxTimeout != nil && cfg.RecoveryTimeout != nil && *cfg.RecoveryTimeout > maxTimeout.Duration {
+		errMsg := fmt.Sprintf("recoveryTimeoutSeconds must be less than or equal to %d seconds", int64(maxTimeout.Seconds()))
+		allErrs = append(allErrs, field.Invalid(annotationPath, annotationValue, errMsg))
+	}
+	return allErrs
+}
+
+// ParseValidWaitForPodsReady returns the WaitForPodsReady configuration from the
+// annotation on obj, or an error when the webhook would reject the annotation.
+// An object created while WorkloadLevelWaitForPodsReady was disabled can carry
+// such an annotation, and copying it to the Workload spec would make the API
+// server reject the Workload. The maximum timeout is a webhook policy that the
+// Workload API does not enforce, so it is not checked here.
+func ParseValidWaitForPodsReady(obj client.Object) (*kueue.WaitForPodsReady, error) {
+	annotationValue := obj.GetAnnotations()[controllerconstants.WaitForPodsReadyAnnotation]
+	cfg, err := ParseAnnotation(annotationValue)
+	if err != nil {
+		return nil, err
+	}
+	if errs := ValidateWorkloadLevelConfig(cfg, annotationValue, nil); len(errs) > 0 {
+		return nil, errs.ToAggregate()
+	}
+	return ToWaitForPodsReady(cfg), nil
+}
+
+// ToWaitForPodsReady converts a parsed WorkloadLevelConfig into the Workload's
+// WaitForPodsReady spec. It returns nil for a nil config.
+func ToWaitForPodsReady(cfg *WorkloadLevelConfig) *kueue.WaitForPodsReady {
+	if cfg == nil {
+		return nil
+	}
 	result := &kueue.WaitForPodsReady{}
 	if cfg.Timeout != nil {
 		result.TimeoutSeconds = new(int64(*cfg.Timeout / time.Second))
@@ -116,5 +175,5 @@ func ParseWaitForPodsReady(obj client.Object) (*kueue.WaitForPodsReady, error) {
 		result.RecoveryTimeoutSeconds =
 			new(int64(*cfg.RecoveryTimeout / time.Second))
 	}
-	return result, nil
+	return result
 }

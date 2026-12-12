@@ -153,14 +153,78 @@ func TestUpdateWaitForPodsReady(t *testing.T) {
 				Message:   "Updated workload spec WaitForPodsReady to timeoutSeconds=100",
 			},
 		},
-		"unparseable job annotation is ignored; spec unchanged and no event": {
+		"unparseable job annotation is ignored with a warning; spec unchanged": {
 			workload: utiltestingapi.MakeWorkload(workloadName, namespace).
 				Obj(),
 			job: testingjob.MakeJob(jobName, namespace).
 				SetAnnotation(controllerconsts.WaitForPodsReadyAnnotation, `{"timeoutSeconds":`).
 				Obj(),
-			wantSpec:  nil,
-			wantEvent: nil,
+			wantSpec: nil,
+			wantEvent: &utiltesting.EventRecord{
+				Key:       types.NamespacedName{Namespace: namespace, Name: jobName},
+				EventType: corev1.EventTypeWarning,
+				Reason:    ReasonInvalidWaitForPodsReady,
+				Message:   `Ignored invalid WaitForPodsReady annotation: unexpected end of JSON input`,
+			},
+		},
+		// The cases below cover annotations that the webhook rejects. A job can carry one
+		// when it was created while the WorkloadLevelWaitForPodsReady feature gate was disabled.
+		"job annotation without timeouts is ignored with a warning; spec unchanged": {
+			workload: utiltestingapi.MakeWorkload(workloadName, namespace).
+				Obj(),
+			job: testingjob.MakeJob(jobName, namespace).
+				SetAnnotation(controllerconsts.WaitForPodsReadyAnnotation, `{}`).
+				Obj(),
+			wantSpec: nil,
+			wantEvent: &utiltesting.EventRecord{
+				Key:       types.NamespacedName{Namespace: namespace, Name: jobName},
+				EventType: corev1.EventTypeWarning,
+				Reason:    ReasonInvalidWaitForPodsReady,
+				Message:   `Ignored invalid WaitForPodsReady annotation: metadata.annotations[kueue.x-k8s.io/wait-for-pods-ready]: Invalid value: "{}": at least one of timeoutSeconds or recoveryTimeoutSeconds must be set`,
+			},
+		},
+		"job annotation with an unknown key is ignored with a warning; spec unchanged": {
+			workload: utiltestingapi.MakeWorkload(workloadName, namespace).
+				Obj(),
+			job: testingjob.MakeJob(jobName, namespace).
+				SetAnnotation(controllerconsts.WaitForPodsReadyAnnotation, `{"timeout":600}`).
+				Obj(),
+			wantSpec: nil,
+			wantEvent: &utiltesting.EventRecord{
+				Key:       types.NamespacedName{Namespace: namespace, Name: jobName},
+				EventType: corev1.EventTypeWarning,
+				Reason:    ReasonInvalidWaitForPodsReady,
+				Message:   `Ignored invalid WaitForPodsReady annotation: metadata.annotations[kueue.x-k8s.io/wait-for-pods-ready]: Invalid value: "{\"timeout\":600}": at least one of timeoutSeconds or recoveryTimeoutSeconds must be set`,
+			},
+		},
+		"job annotation with zero timeoutSeconds is ignored with a warning; spec unchanged": {
+			workload: utiltestingapi.MakeWorkload(workloadName, namespace).
+				WaitForPodsReady(&kueue.WaitForPodsReady{TimeoutSeconds: new(int64(50))}).
+				Obj(),
+			job: testingjob.MakeJob(jobName, namespace).
+				SetAnnotation(controllerconsts.WaitForPodsReadyAnnotation, `{"timeoutSeconds":0}`).
+				Obj(),
+			wantSpec: &kueue.WaitForPodsReady{TimeoutSeconds: new(int64(50))},
+			wantEvent: &utiltesting.EventRecord{
+				Key:       types.NamespacedName{Namespace: namespace, Name: jobName},
+				EventType: corev1.EventTypeWarning,
+				Reason:    ReasonInvalidWaitForPodsReady,
+				Message:   `Ignored invalid WaitForPodsReady annotation: metadata.annotations[kueue.x-k8s.io/wait-for-pods-ready]: Invalid value: "{\"timeoutSeconds\":0}": timeoutSeconds must be greater than 0`,
+			},
+		},
+		"job annotation with negative recoveryTimeoutSeconds is ignored with a warning; spec unchanged": {
+			workload: utiltestingapi.MakeWorkload(workloadName, namespace).
+				Obj(),
+			job: testingjob.MakeJob(jobName, namespace).
+				SetAnnotation(controllerconsts.WaitForPodsReadyAnnotation, `{"timeoutSeconds":60,"recoveryTimeoutSeconds":-1}`).
+				Obj(),
+			wantSpec: nil,
+			wantEvent: &utiltesting.EventRecord{
+				Key:       types.NamespacedName{Namespace: namespace, Name: jobName},
+				EventType: corev1.EventTypeWarning,
+				Reason:    ReasonInvalidWaitForPodsReady,
+				Message:   `Ignored invalid WaitForPodsReady annotation: metadata.annotations[kueue.x-k8s.io/wait-for-pods-ready]: Invalid value: "{\"timeoutSeconds\":60,\"recoveryTimeoutSeconds\":-1}": recoveryTimeoutSeconds must be greater than 0 seconds`,
+			},
 		},
 	}
 
