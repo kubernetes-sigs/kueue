@@ -15136,6 +15136,7 @@ func TestSecondPassAdmissionWriteNotFoundDropsWorkload(t *testing.T) {
 
 			// A deleted workload must not be requeued, so no later pass writes it again.
 			fakeClock.Step(time.Minute)
+			useNonBlockingHeads(scheduler)
 			scheduler.schedule(ctx)
 			wg.Wait()
 

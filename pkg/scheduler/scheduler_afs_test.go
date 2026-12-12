@@ -1163,6 +1163,7 @@ func TestScheduleForAFS(t *testing.T) {
 						WithAdmissionFairSharing(afsConfig),
 						WithClock(t, fakeClock),
 						WithPreemptionExpectations(preemptexpectations.New()))
+					useNonBlockingHeads(scheduler)
 					wg := sync.WaitGroup{}
 					scheduler.setAdmissionRoutineWrapper(routine.NewWrapper(
 						func() { wg.Add(1) },
