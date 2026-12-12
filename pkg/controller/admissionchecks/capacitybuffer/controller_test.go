@@ -1155,23 +1155,26 @@ func TestCapacityBufferName(t *testing.T) {
 			workloadName: strings.Repeat("w", 240),
 			check:        "check",
 			podSet:       "trainer",
+			want:         strings.Repeat("w", 240) + "-check--717e9",
 		},
 		"long name truncated at a dot": {
 			workloadName: strings.Repeat("w", 246) + ".x",
 			check:        "check",
 			podSet:       "trainer",
+			want:         strings.Repeat("w", 246) + "-8c5f8",
 		},
 		"long name truncated at a dot of the check name": {
 			workloadName: strings.Repeat("w", 240),
 			check:        "abcde.gh",
 			podSet:       "trainer",
+			want:         strings.Repeat("w", 240) + "-abcde-82310",
 		},
 	}
 	for name, tc := range cases {
 		t.Run(name, func(t *testing.T) {
 			got := CapacityBufferName(tc.workloadName, tc.check, tc.podSet)
-			if tc.want != "" && got != tc.want {
-				t.Errorf("CapacityBufferName() = %q, want %q", got, tc.want)
+			if diff := cmp.Diff(tc.want, got); diff != "" {
+				t.Errorf("Unexpected CapacityBufferName() (-want,+got):\n%s", diff)
 			}
 			if errs := validation.IsDNS1123Subdomain(got); len(errs) != 0 {
 				t.Errorf("CapacityBufferName() = %q is not a valid object name: %v", got, errs)
