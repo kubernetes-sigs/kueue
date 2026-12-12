@@ -539,6 +539,14 @@ func (a *FlavorAssigner) assignGroupFlavors(
 			groupStatus.reasons = append(groupStatus.reasons, status.reasons...)
 		}
 	}
+	if slices.ContainsFunc(podSets, func(ps indexedPodSet) bool {
+		tr := a.wl.Obj.Spec.PodSets[ps.originalIndex].TopologyRequest
+		return tr != nil && tr.PodSetGroupRequiredTopology != nil
+	}) {
+		if _, err := onlyTASFlavor(groupFlavors, a.cq.TASFlavors); err != nil {
+			return nil, *NewStatus("independent PodSet group members must use the same TAS flavor"), consideredFlavors
+		}
+	}
 	return groupFlavors, groupStatus, consideredFlavors
 }
 
