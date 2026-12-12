@@ -2,3 +2,5 @@
 
 approvers:
 - ray-integration-approvers
+reviewers:
+- ray-integration-reviewers
