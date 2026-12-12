@@ -23,6 +23,7 @@ import (
 	"github.com/google/go-cmp/cmp/cmpopts"
 	appsv1 "k8s.io/api/apps/v1"
 	autoscalingv1 "k8s.io/api/autoscaling/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/util/validation/field"
 	"sigs.k8s.io/controller-runtime/pkg/webhook/admission"
@@ -40,6 +41,7 @@ func TestScaleValidateUpdate(t *testing.T) {
 		scaleStatusReplicas int32
 		noop                bool
 		wantErr             error
+		wantNotFound        bool
 	}{
 		"reject resizing a managed StatefulSet": {
 			sts:         testingstatefulset.MakeStatefulSet("test-sts", "test-ns").Queue("test-queue").Replicas(3).Obj(),
@@ -94,18 +96,27 @@ func TestScaleValidateUpdate(t *testing.T) {
 			newReplicas: 5,
 			noop:        true,
 		},
+		"return NotFound when the StatefulSet does not exist": {
+			oldReplicas:  0,
+			newReplicas:  3,
+			wantNotFound: true,
+		},
 	}
 
 	for name, tc := range testCases {
 		t.Run(name, func(t *testing.T) {
 			integrationManager := newTestIntegrationManager(t)
 			t.Cleanup(integrationManager.EnableIntegrationsForTest(t, FrameworkName))
-			k8sClient := utiltesting.NewClientBuilder().WithRuntimeObjects(tc.sts).Build()
+			clientBuilder := utiltesting.NewClientBuilder()
+			if tc.sts != nil {
+				clientBuilder.WithRuntimeObjects(tc.sts)
+			}
+			k8sClient := clientBuilder.Build()
 			wh := &scaleWebhook{
 				webhook: &Webhook{integrationManager: integrationManager, client: k8sClient},
 				noop:    tc.noop,
 			}
-			objectMeta := metav1.ObjectMeta{Name: tc.sts.Name, Namespace: tc.sts.Namespace}
+			objectMeta := metav1.ObjectMeta{Name: "test-sts", Namespace: "test-ns"}
 			oldScale := &autoscalingv1.Scale{
 				ObjectMeta: objectMeta,
 				Spec:       autoscalingv1.ScaleSpec{Replicas: tc.oldReplicas},
@@ -118,7 +129,11 @@ func TestScaleValidateUpdate(t *testing.T) {
 
 			ctx, _ := utiltesting.ContextWithLog(t)
 			warnings, err := wh.ValidateUpdate(ctx, oldScale, newScale)
-			if diff := cmp.Diff(tc.wantErr, err, cmpopts.IgnoreFields(field.Error{}, "BadValue", "Detail")); diff != "" {
+			if tc.wantNotFound {
+				if !apierrors.IsNotFound(err) {
+					t.Errorf("Expected NotFound error, got %v", err)
+				}
+			} else if diff := cmp.Diff(tc.wantErr, err, cmpopts.IgnoreFields(field.Error{}, "BadValue", "Detail")); diff != "" {
 				t.Errorf("Unexpected error (-want,+got):\n%s", diff)
 			}
 			if diff := cmp.Diff(admission.Warnings(nil), warnings); diff != "" {
