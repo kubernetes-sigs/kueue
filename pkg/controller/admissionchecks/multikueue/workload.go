@@ -1229,6 +1229,10 @@ func isRemoteSpecOutOfSync(local, remote kueue.WorkloadSpec) bool {
 	// so any differences should not be considered as out-of-sync.
 	local.PreemptionGates = nil
 	remote.PreemptionGates = nil
+	// WaitForPodsReady may be populated on the manager during upgrade (e.g. from the
+	// wait-for-pods-ready annotation) while the remote workload still has it nil.
+	local.WaitForPodsReady = nil
+	remote.WaitForPodsReady = nil
 	return !equality.Semantic.DeepEqual(local, remote)
 }
 
