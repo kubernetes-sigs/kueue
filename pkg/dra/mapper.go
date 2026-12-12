@@ -124,6 +124,19 @@ func (m *ResourceMapper) CapacityBasedResourceNames() []corev1.ResourceName {
 	return result
 }
 
+// HasCapacitySources reports whether any DeviceClass mapping configures a capacity source.
+func (m *ResourceMapper) HasCapacitySources() bool {
+	if m == nil {
+		return false
+	}
+	for _, configs := range m.deviceClassCapacity {
+		if len(configs) > 0 {
+			return true
+		}
+	}
+	return false
+}
+
 // getCapacityConfigs returns the capacity configurations for a DeviceClass, or nil if
 // the DeviceClass does not use capacity-based quota.
 func (m *ResourceMapper) getCapacityConfigs(deviceClass corev1.ResourceName) []deviceClassCapacityConfig {

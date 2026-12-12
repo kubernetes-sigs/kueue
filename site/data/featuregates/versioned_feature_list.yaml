@@ -379,6 +379,12 @@
     lockToDefault: false
     preRelease: Beta
     version: "0.21"
+- name: KueueDRAIntegrationPrioritizedListCapacity
+  versionedSpecs:
+  - default: false
+    lockToDefault: false
+    preRelease: Alpha
+    version: "0.22"
 - name: KueueDRARejectWorkloadsWhenDRADisabled
   versionedSpecs:
   - default: true

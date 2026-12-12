@@ -2460,7 +2460,7 @@ func Test_GetResourceRequests(t *testing.T) {
 			ctx, _ := utiltesting.ContextWithLog(t)
 			testMapper.SetExcludedDeviceClasses(tc.excluded)
 			sliceCache := NewResourceSliceCache(baseClient)
-			got, err := GetResourceRequestsForResourceClaimTemplates(ctx, baseClient, sliceCache, testMapper, tc.workload, tc.skipDeviceCheck)
+			got, err := GetResourceRequestsForResourceClaimTemplates(ctx, baseClient, sliceCache, testMapper, tc.workload, tc.skipDeviceCheck, false)
 			if diff := cmp.Diff(tc.wantErr, err, cmpopts.IgnoreFields(field.Error{}, "Detail", "BadValue")); diff != "" {
 				t.Errorf("GetResourceRequestsForResourceClaimTemplates() error mismatch (-want +got):\n%s", diff)
 			}
@@ -2636,7 +2636,7 @@ func TestChargesForClaimSpec(t *testing.T) {
 			for fg, on := range tc.featureGates {
 				features.SetFeatureGateDuringTest(t, fg, on)
 			}
-			got, gotErr := chargesForClaimSpec(&tc.spec, mapper)
+			got, gotErr := chargesForClaimSpec(&tc.spec, mapper, false)
 			if diff := cmp.Diff(tc.wantErr, gotErr, cmpopts.IgnoreFields(field.Error{}, "Detail", "BadValue")); diff != "" {
 				t.Errorf("chargesForClaimSpec() error mismatch (-want +got):\n%s", diff)
 			}

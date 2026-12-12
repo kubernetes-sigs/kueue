@@ -17,17 +17,25 @@ limitations under the License.
 package dra
 
 import (
+	"context"
+	"errors"
 	"fmt"
+	"strings"
 	"testing"
 
+	"github.com/google/go-cmp/cmp"
+	"github.com/google/go-cmp/cmp/cmpopts"
 	corev1 "k8s.io/api/core/v1"
 	resourcev1 "k8s.io/api/resource/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
 	"k8s.io/apimachinery/pkg/util/validation/field"
 	"k8s.io/klog/v2/ktesting"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 
 	configapi "sigs.k8s.io/kueue/apis/config/v1beta2"
+	kueue "sigs.k8s.io/kueue/apis/kueue/v1beta2"
+	"sigs.k8s.io/kueue/pkg/features"
 	utiltesting "sigs.k8s.io/kueue/pkg/util/testing"
 	utiltestingapi "sigs.k8s.io/kueue/pkg/util/testing/v1beta2"
 	testingdra "sigs.k8s.io/kueue/pkg/util/testingjobs/dra"
@@ -376,6 +384,422 @@ func BenchmarkDetermineCapacityResourcesForWorkload(b *testing.B) {
 				if _, errs := DetermineCapacityResourcesForWorkload(ctx, cl, NewResourceSliceCache(cl), mapper, wl); len(errs) > 0 {
 					b.Fatalf("DetermineCapacityResourcesForWorkload failed: %v", errs)
 				}
+			}
+		})
+	}
+}
+
+func TestDetermineCapacityResourcesForWorkloadFirstAvailable(t *testing.T) {
+	const (
+		driver = "netint.com"
+		pixel  = "pixel"
+	)
+	quadraClass := testingdra.MakeDeviceClass("quadra.netint.com").CELSelector(`device.attributes["netint.com"].type == "quadra"`).Obj()
+	loganClass := testingdra.MakeDeviceClass("logan.netint.com").CELSelector(`device.attributes["netint.com"].type == "logan"`).Obj()
+	quadraPolicy := &resourcev1.CapacityRequestPolicy{
+		Default:    new(resource.MustParse("230400")),
+		ValidRange: &resourcev1.CapacityRequestPolicyRange{Min: new(resource.MustParse("230400")), Step: new(resource.MustParse("230400"))},
+	}
+	quadraSlice := testingdra.MakeResourceSlice("quadra", driver).
+		Pool("quadra", 1, 1).
+		Device("quadra-0").Attribute("type", "quadra").DeviceCapacity(pixel, "8294400", quadraPolicy).AllowMultipleAllocations(true).
+		Device("quadra-1").Attribute("type", "quadra").DeviceCapacity(pixel, "8294400", quadraPolicy).AllowMultipleAllocations(true).
+		Obj()
+	smallQuadraSlice := testingdra.MakeResourceSlice("quadra", driver).
+		Pool("quadra", 1, 1).
+		Device("quadra-0").Attribute("type", "quadra").DeviceCapacity(pixel, "8294400", quadraPolicy).AllowMultipleAllocations(true).
+		Device("quadra-1").Attribute("type", "quadra").
+		DeviceCapacity(pixel, "8294400", &resourcev1.CapacityRequestPolicy{
+			Default:    new(resource.MustParse("230400")),
+			ValidRange: &resourcev1.CapacityRequestPolicyRange{Min: new(resource.MustParse("230400")), Max: new(resource.MustParse("230400"))},
+		}).
+		AllowMultipleAllocations(true).
+		Obj()
+	loganSlice := testingdra.MakeResourceSlice("logan", driver).
+		Pool("logan", 1, 1).
+		Device("logan-0").Attribute("type", "logan").
+		DeviceCapacity(pixel, "8294400", &resourcev1.CapacityRequestPolicy{
+			Default:    new(resource.MustParse("307200")),
+			ValidRange: &resourcev1.CapacityRequestPolicyRange{Min: new(resource.MustParse("307200")), Step: new(resource.MustParse("307200"))},
+		}).
+		AllowMultipleAllocations(true).
+		Obj()
+
+	mapper := NewResourceMapper()
+	if err := mapper.PopulateFromConfiguration([]configapi.DeviceClassMapping{{
+		Name:             "example.com/netint-pixel",
+		DeviceClassNames: []corev1.ResourceName{"quadra.netint.com", "logan.netint.com"},
+		Sources: []configapi.DeviceClassSourceConfig{{Capacity: &configapi.DeviceClassCapacitySource{
+			Name:           pixel,
+			Driver:         driver,
+			DeviceSelector: resourcev1.DeviceSelector{CEL: &resourcev1.CELDeviceSelector{Expression: "true"}},
+		}}},
+	}}); err != nil {
+		t.Fatalf("PopulateFromConfiguration() = %v", err)
+	}
+
+	allDevices := resourcev1.DeviceSelector{CEL: &resourcev1.CELDeviceSelector{Expression: "true"}}
+	twoDimensionMapper := NewResourceMapper()
+	if err := twoDimensionMapper.PopulateFromConfiguration([]configapi.DeviceClassMapping{{
+		Name:             "example.com/netint-units",
+		DeviceClassNames: []corev1.ResourceName{"quadra.netint.com", "logan.netint.com"},
+		Sources: []configapi.DeviceClassSourceConfig{
+			{Capacity: &configapi.DeviceClassCapacitySource{Name: "memory", Driver: driver, DeviceSelector: allDevices}},
+			{Capacity: &configapi.DeviceClassCapacitySource{Name: "cores", Driver: driver, DeviceSelector: allDevices}},
+		},
+	}}); err != nil {
+		t.Fatalf("PopulateFromConfiguration() = %v", err)
+	}
+	loganOnlyMapper := NewResourceMapper()
+	if err := loganOnlyMapper.PopulateFromConfiguration([]configapi.DeviceClassMapping{{
+		Name:             "example.com/netint-pixel",
+		DeviceClassNames: []corev1.ResourceName{"quadra.netint.com", "logan.netint.com"},
+		Sources: []configapi.DeviceClassSourceConfig{{Capacity: &configapi.DeviceClassCapacitySource{
+			Name:           pixel,
+			Driver:         driver,
+			DeviceSelector: resourcev1.DeviceSelector{CEL: &resourcev1.CELDeviceSelector{Expression: `device.attributes["netint.com"].type == "logan"`}},
+		}}},
+	}}); err != nil {
+		t.Fatalf("PopulateFromConfiguration() = %v", err)
+	}
+	fractionalPolicy := &resourcev1.CapacityRequestPolicy{
+		Default:    new(resource.MustParse("1")),
+		ValidRange: &resourcev1.CapacityRequestPolicyRange{Min: new(resource.MustParse("1"))},
+	}
+	fractionalQuadraSlice := testingdra.MakeResourceSlice("quadra", driver).
+		Pool("quadra", 1, 1).
+		Device("quadra-0").Attribute("type", "quadra").
+		DeviceCapacity("memory", "1500m", fractionalPolicy).DeviceCapacity("cores", "1500m", fractionalPolicy).AllowMultipleAllocations(true).
+		Obj()
+	fractionalLoganSlice := testingdra.MakeResourceSlice("logan", driver).
+		Pool("logan", 1, 1).
+		Device("logan-0").Attribute("type", "logan").
+		DeviceCapacity("memory", "1500m", fractionalPolicy).DeviceCapacity("cores", "1500m", fractionalPolicy).AllowMultipleAllocations(true).
+		Obj()
+	unbalancedQuadraSlice := testingdra.MakeResourceSlice("quadra", driver).
+		Pool("quadra", 1, 1).
+		Device("quadra-0").Attribute("type", "quadra").DeviceCapacity("memory", "10", nil).DeviceCapacity("cores", "1", nil).AllowMultipleAllocations(true).
+		Device("quadra-1").Attribute("type", "quadra").DeviceCapacity("memory", "1", nil).DeviceCapacity("cores", "10", nil).AllowMultipleAllocations(true).
+		Obj()
+	largeLoganSlice := testingdra.MakeResourceSlice("logan", driver).
+		Pool("logan", 1, 1).
+		Device("logan-0").Attribute("type", "logan").DeviceCapacity("memory", "20", nil).DeviceCapacity("cores", "20", nil).AllowMultipleAllocations(true).
+		Obj()
+
+	tierMapper := NewResourceMapper()
+	if err := tierMapper.PopulateFromConfiguration([]configapi.DeviceClassMapping{{
+		Name:             "example.com/netint-pixel",
+		DeviceClassNames: []corev1.ResourceName{"logan.netint.com"},
+		Sources: []configapi.DeviceClassSourceConfig{{Capacity: &configapi.DeviceClassCapacitySource{
+			Name:           pixel,
+			Driver:         driver,
+			DeviceSelector: resourcev1.DeviceSelector{CEL: &resourcev1.CELDeviceSelector{Expression: `device.attributes["netint.com"].tier == "covered"`}},
+		}}},
+	}}); err != nil {
+		t.Fatalf("PopulateFromConfiguration() = %v", err)
+	}
+	partlyCoveredLoganSlice := testingdra.MakeResourceSlice("logan", driver).
+		Pool("logan", 1, 1).
+		Device("logan-0").Attribute("type", "logan").Attribute("tier", "covered").DeviceCapacity(pixel, "8294400", nil).AllowMultipleAllocations(true).
+		Device("logan-1").Attribute("type", "logan").Attribute("tier", "uncovered").DeviceCapacity(pixel, "8294400", nil).AllowMultipleAllocations(true).
+		Obj()
+	fractionalStepQuadraSlice := testingdra.MakeResourceSlice("quadra", driver).
+		Pool("quadra", 1, 1).
+		Device("quadra-0").Attribute("type", "quadra").
+		DeviceCapacity(pixel, "1500m", &resourcev1.CapacityRequestPolicy{
+			Default:    new(resource.MustParse("100m")),
+			ValidRange: &resourcev1.CapacityRequestPolicyRange{Min: new(resource.MustParse("100m")), Step: new(resource.MustParse("100m"))},
+		}).
+		AllowMultipleAllocations(true).
+		Obj()
+	hugeStepQuadraSlice := testingdra.MakeResourceSlice("quadra", driver).
+		Pool("quadra", 1, 1).
+		Device("quadra-0").Attribute("type", "quadra").
+		DeviceCapacity(pixel, "9000000000000000000", &resourcev1.CapacityRequestPolicy{
+			Default:    new(resource.MustParse("1")),
+			ValidRange: &resourcev1.CapacityRequestPolicyRange{Min: new(resource.MustParse("1")), Step: new(resource.MustParse("6000000000000000000"))},
+		}).
+		AllowMultipleAllocations(true).
+		Obj()
+	oneCoreQuadraSlice := testingdra.MakeResourceSlice("quadra", driver).
+		Pool("quadra", 1, 1).
+		Device("quadra-0").Attribute("type", "quadra").
+		DeviceCapacity("cores", "1", nil).
+		DeviceCapacity(pixel, "1500m", &resourcev1.CapacityRequestPolicy{
+			Default:    new(resource.MustParse("100m")),
+			ValidRange: &resourcev1.CapacityRequestPolicyRange{Min: new(resource.MustParse("100m")), Step: new(resource.MustParse("100m"))},
+		}).
+		AllowMultipleAllocations(true).
+		Obj()
+	loganNodeASlice := testingdra.MakeResourceSlice("logan-a", driver).
+		Pool("logan-a", 1, 1).
+		NodeName("node-a").
+		Device("logan-0").Attribute("type", "logan").DeviceCapacity(pixel, "8294400", nil).AllowMultipleAllocations(true).
+		Obj()
+	loganNodeBSlice := testingdra.MakeResourceSlice("logan-b", driver).
+		Pool("logan-b", 1, 1).
+		NodeName("node-b").
+		Device("logan-0").Attribute("type", "logan").DeviceCapacity(pixel, "8294400", nil).AllowMultipleAllocations(true).
+		Obj()
+	encoderClass := testingdra.MakeDeviceClass("encoder.example.com").CELSelector("true").Obj()
+	encoderMapper := NewResourceMapper()
+	if err := encoderMapper.PopulateFromConfiguration([]configapi.DeviceClassMapping{{
+		Name:             "example.com/netint-pixel",
+		DeviceClassNames: []corev1.ResourceName{"encoder.example.com"},
+		Sources: []configapi.DeviceClassSourceConfig{{Capacity: &configapi.DeviceClassCapacitySource{
+			Name:           pixel,
+			Driver:         driver,
+			DeviceSelector: allDevices,
+		}}},
+	}}); err != nil {
+		t.Fatalf("PopulateFromConfiguration() = %v", err)
+	}
+	otherDriverSlice := testingdra.MakeResourceSlice("other", "other.example.com").
+		Pool("other", 1, 1).
+		Device("other-0").DeviceCapacity(pixel, "8294400", nil).AllowMultipleAllocations(true).
+		Obj()
+
+	const alternativesPath = "spec.podSets[0].template.spec.resourceClaims[0].devices.requests[0].firstAvailable"
+
+	cases := map[string]struct {
+		mapper        *ResourceMapper
+		slices        []client.Object
+		alternatives  []resourcev1.DeviceSubRequest
+		capacityGate  bool
+		failFirstList bool
+		want          map[kueue.PodSetReference]corev1.ResourceList
+		wantErr       field.ErrorList
+		wantErrDetail string
+	}{
+		"alternatives charged the same capacity are charged it once": {
+			slices: []client.Object{quadraSlice, loganSlice},
+			alternatives: []resourcev1.DeviceSubRequest{
+				testingdra.MakeDeviceSubRequest("quadra", "quadra.netint.com", 1).CapacityRequests(map[string]string{pixel: "921600"}).Obj(),
+				testingdra.MakeDeviceSubRequest("logan", "logan.netint.com", 1).CapacityRequests(map[string]string{pixel: "921600"}).Obj(),
+			},
+			capacityGate: true,
+			want: map[kueue.PodSetReference]corev1.ResourceList{
+				kueue.DefaultPodSetName: {"example.com/netint-pixel": resource.MustParse("921600")},
+			},
+		},
+		"alternatives charged the same capacity with different counts are charged it once": {
+			slices: []client.Object{quadraSlice, loganSlice},
+			alternatives: []resourcev1.DeviceSubRequest{
+				testingdra.MakeDeviceSubRequest("quadra", "quadra.netint.com", 2).CapacityRequests(map[string]string{pixel: "460800"}).Obj(),
+				testingdra.MakeDeviceSubRequest("logan", "logan.netint.com", 1).CapacityRequests(map[string]string{pixel: "921600"}).Obj(),
+			},
+			capacityGate: true,
+			want: map[kueue.PodSetReference]corev1.ResourceList{
+				kueue.DefaultPodSetName: {"example.com/netint-pixel": resource.MustParse("921600")},
+			},
+		},
+		"alternatives rounded to different capacities are refused": {
+			slices: []client.Object{quadraSlice, loganSlice},
+			alternatives: []resourcev1.DeviceSubRequest{
+				testingdra.MakeDeviceSubRequest("quadra", "quadra.netint.com", 1).CapacityRequests(map[string]string{pixel: "600000"}).Obj(),
+				testingdra.MakeDeviceSubRequest("logan", "logan.netint.com", 1).CapacityRequests(map[string]string{pixel: "600000"}).Obj(),
+			},
+			capacityGate: true,
+			wantErr:      field.ErrorList{{Type: field.ErrorTypeInvalid, Field: alternativesPath + "[1]"}},
+		},
+		"an alternative no device serves is skipped": {
+			slices: []client.Object{loganSlice},
+			alternatives: []resourcev1.DeviceSubRequest{
+				testingdra.MakeDeviceSubRequest("quadra", "quadra.netint.com", 1).CapacityRequests(map[string]string{pixel: "600000"}).Obj(),
+				testingdra.MakeDeviceSubRequest("logan", "logan.netint.com", 1).CapacityRequests(map[string]string{pixel: "600000"}).Obj(),
+			},
+			capacityGate: true,
+			want: map[kueue.PodSetReference]corev1.ResourceList{
+				kueue.DefaultPodSetName: {"example.com/netint-pixel": resource.MustParse("614400")},
+			},
+		},
+		"an alternative with fewer devices its policy accepts than its count is skipped": {
+			slices: []client.Object{smallQuadraSlice, loganSlice},
+			alternatives: []resourcev1.DeviceSubRequest{
+				testingdra.MakeDeviceSubRequest("quadra", "quadra.netint.com", 2).CapacityRequests(map[string]string{pixel: "460800"}).Obj(),
+				testingdra.MakeDeviceSubRequest("logan", "logan.netint.com", 1).CapacityRequests(map[string]string{pixel: "614400"}).Obj(),
+			},
+			capacityGate: true,
+			want: map[kueue.PodSetReference]corev1.ResourceList{
+				kueue.DefaultPodSetName: {"example.com/netint-pixel": resource.MustParse("614400")},
+			},
+		},
+		"an alternative asking for more than a device's capacity is skipped": {
+			slices: []client.Object{quadraSlice, loganSlice},
+			alternatives: []resourcev1.DeviceSubRequest{
+				testingdra.MakeDeviceSubRequest("quadra", "quadra.netint.com", 1).CapacityRequests(map[string]string{pixel: "9000000"}).Obj(),
+				testingdra.MakeDeviceSubRequest("logan", "logan.netint.com", 1).CapacityRequests(map[string]string{pixel: "921600"}).Obj(),
+			},
+			capacityGate: true,
+			want: map[kueue.PodSetReference]corev1.ResourceList{
+				kueue.DefaultPodSetName: {"example.com/netint-pixel": resource.MustParse("921600")},
+			},
+		},
+		"an alternative whose capacity requests no single device serves is skipped": {
+			mapper: twoDimensionMapper,
+			slices: []client.Object{unbalancedQuadraSlice, largeLoganSlice},
+			alternatives: []resourcev1.DeviceSubRequest{
+				testingdra.MakeDeviceSubRequest("quadra", "quadra.netint.com", 1).CapacityRequests(map[string]string{"memory": "5", "cores": "5"}).Obj(),
+				testingdra.MakeDeviceSubRequest("logan", "logan.netint.com", 1).CapacityRequests(map[string]string{"memory": "6", "cores": "6"}).Obj(),
+			},
+			capacityGate: true,
+			want: map[kueue.PodSetReference]corev1.ResourceList{
+				kueue.DefaultPodSetName: {"example.com/netint-units": resource.MustParse("12")},
+			},
+		},
+		"an alternative its devices serve but its capacity source does not cover is refused": {
+			mapper: loganOnlyMapper,
+			slices: []client.Object{quadraSlice, loganSlice},
+			alternatives: []resourcev1.DeviceSubRequest{
+				testingdra.MakeDeviceSubRequest("quadra", "quadra.netint.com", 1).CapacityRequests(map[string]string{pixel: "921600"}).Obj(),
+				testingdra.MakeDeviceSubRequest("logan", "logan.netint.com", 1).CapacityRequests(map[string]string{pixel: "921600"}).Obj(),
+			},
+			capacityGate: true,
+			wantErr:      field.ErrorList{{Type: field.ErrorTypeInvalid, Field: alternativesPath + "[0]"}},
+		},
+		"an alternative with a device its capacity source does not cover is refused": {
+			mapper: tierMapper,
+			slices: []client.Object{partlyCoveredLoganSlice},
+			alternatives: []resourcev1.DeviceSubRequest{
+				testingdra.MakeDeviceSubRequest("logan", "logan.netint.com", 1).CapacityRequests(map[string]string{pixel: "921600"}).Obj(),
+			},
+			capacityGate: true,
+			wantErr:      field.ErrorList{{Type: field.ErrorTypeInvalid, Field: alternativesPath + "[0]"}},
+		},
+		"a fractional range that kube-scheduler rounds differently by feature gate is refused": {
+			slices: []client.Object{fractionalStepQuadraSlice},
+			alternatives: []resourcev1.DeviceSubRequest{
+				testingdra.MakeDeviceSubRequest("quadra", "quadra.netint.com", 1).CapacityRequests(map[string]string{pixel: "1200m"}).Obj(),
+			},
+			capacityGate: true,
+			wantErr:      field.ErrorList{{Type: field.ErrorTypeInvalid, Field: alternativesPath + "[0]"}},
+		},
+		"a request rounded past the int64 range is refused, not skipped": {
+			slices: []client.Object{hugeStepQuadraSlice, loganSlice},
+			alternatives: []resourcev1.DeviceSubRequest{
+				testingdra.MakeDeviceSubRequest("quadra", "quadra.netint.com", 1).CapacityRequests(map[string]string{pixel: "8000000000000000000"}).Obj(),
+				testingdra.MakeDeviceSubRequest("logan", "logan.netint.com", 1).CapacityRequests(map[string]string{pixel: "921600"}).Obj(),
+			},
+			capacityGate:  true,
+			wantErr:       field.ErrorList{{Type: field.ErrorTypeInvalid, Field: alternativesPath + "[0]"}},
+			wantErrDetail: "cannot be represented",
+		},
+		"a device that neither rounding mode can serve is skipped": {
+			slices: []client.Object{oneCoreQuadraSlice, loganSlice},
+			alternatives: []resourcev1.DeviceSubRequest{
+				testingdra.MakeDeviceSubRequest("quadra", "quadra.netint.com", 1).CapacityRequests(map[string]string{"cores": "5", pixel: "1200m"}).Obj(),
+				testingdra.MakeDeviceSubRequest("logan", "logan.netint.com", 1).CapacityRequests(map[string]string{pixel: "921600"}).Obj(),
+			},
+			capacityGate: true,
+			want: map[kueue.PodSetReference]corev1.ResourceList{
+				kueue.DefaultPodSetName: {"example.com/netint-pixel": resource.MustParse("921600")},
+			},
+		},
+		"an alternative whose devices are on different nodes is skipped": {
+			slices: []client.Object{quadraSlice, loganNodeASlice, loganNodeBSlice},
+			alternatives: []resourcev1.DeviceSubRequest{
+				testingdra.MakeDeviceSubRequest("logan", "logan.netint.com", 2).CapacityRequests(map[string]string{pixel: "600000"}).Obj(),
+				testingdra.MakeDeviceSubRequest("quadra", "quadra.netint.com", 1).CapacityRequests(map[string]string{pixel: "600000"}).Obj(),
+			},
+			capacityGate: true,
+			want: map[kueue.PodSetReference]corev1.ResourceList{
+				kueue.DefaultPodSetName: {"example.com/netint-pixel": resource.MustParse("691200")},
+			},
+		},
+		"an alternative served by a driver without a capacity source is refused": {
+			mapper: encoderMapper,
+			slices: []client.Object{loganSlice, otherDriverSlice},
+			alternatives: []resourcev1.DeviceSubRequest{
+				testingdra.MakeDeviceSubRequest("encoder", "encoder.example.com", 1).CapacityRequests(map[string]string{pixel: "921600"}).Obj(),
+			},
+			capacityGate:  true,
+			wantErr:       field.ErrorList{{Type: field.ErrorTypeInvalid, Field: alternativesPath + "[0]"}},
+			wantErrDetail: `driver "other.example.com"`,
+		},
+		"a fractional request that fits a fractional capacity is charged in whole units": {
+			mapper: twoDimensionMapper,
+			slices: []client.Object{fractionalQuadraSlice, fractionalLoganSlice},
+			alternatives: []resourcev1.DeviceSubRequest{
+				testingdra.MakeDeviceSubRequest("quadra", "quadra.netint.com", 1).CapacityRequests(map[string]string{"memory": "1200m", "cores": "1200m"}).Obj(),
+				testingdra.MakeDeviceSubRequest("logan", "logan.netint.com", 1).CapacityRequests(map[string]string{"memory": "1200m", "cores": "1200m"}).Obj(),
+			},
+			capacityGate: true,
+			want: map[kueue.PodSetReference]corev1.ResourceList{
+				kueue.DefaultPodSetName: {"example.com/netint-units": resource.MustParse("4")},
+			},
+		},
+		"a failed ResourceSlice lookup is returned, not skipped": {
+			slices: []client.Object{quadraSlice, loganSlice},
+			alternatives: []resourcev1.DeviceSubRequest{
+				testingdra.MakeDeviceSubRequest("quadra", "quadra.netint.com", 1).CapacityRequests(map[string]string{pixel: "921600"}).Obj(),
+				testingdra.MakeDeviceSubRequest("logan", "logan.netint.com", 1).CapacityRequests(map[string]string{pixel: "921600"}).Obj(),
+			},
+			capacityGate:  true,
+			failFirstList: true,
+			wantErr:       field.ErrorList{{Type: field.ErrorTypeInternal, Field: alternativesPath + "[0]"}},
+			wantErrDetail: "transient list failure",
+		},
+		"a request no device serves is refused": {
+			alternatives: []resourcev1.DeviceSubRequest{
+				testingdra.MakeDeviceSubRequest("quadra", "quadra.netint.com", 1).CapacityRequests(map[string]string{pixel: "921600"}).Obj(),
+				testingdra.MakeDeviceSubRequest("logan", "logan.netint.com", 1).CapacityRequests(map[string]string{pixel: "921600"}).Obj(),
+			},
+			capacityGate: true,
+			wantErr:      field.ErrorList{{Type: field.ErrorTypeInternal, Field: alternativesPath}},
+		},
+		"the request is not charged capacity while the gate is disabled": {
+			slices: []client.Object{quadraSlice, loganSlice},
+			alternatives: []resourcev1.DeviceSubRequest{
+				testingdra.MakeDeviceSubRequest("quadra", "quadra.netint.com", 1).CapacityRequests(map[string]string{pixel: "921600"}).Obj(),
+				testingdra.MakeDeviceSubRequest("logan", "logan.netint.com", 1).CapacityRequests(map[string]string{pixel: "921600"}).Obj(),
+			},
+			want: map[kueue.PodSetReference]corev1.ResourceList{},
+		},
+	}
+
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			features.SetFeatureGateDuringTest(t, features.KueueDRAIntegrationPrioritizedListCapacity, tc.capacityGate)
+			ctx, _ := utiltesting.ContextWithLog(t)
+			rct := utiltesting.MakeResourceClaimTemplate("encoder", "default").
+				DeviceRequests(testingdra.MakeFirstAvailableRequest("encoder", tc.alternatives...).Obj()).
+				Obj()
+			sliceLists := 0
+			cl := utiltesting.NewClientBuilder().
+				WithIndex(&resourcev1.ResourceSlice{}, "spec.driver", func(obj client.Object) []string {
+					return []string{obj.(*resourcev1.ResourceSlice).Spec.Driver}
+				}).
+				WithObjects(append([]client.Object{quadraClass, loganClass, encoderClass, rct}, tc.slices...)...).
+				WithInterceptorFuncs(interceptor.Funcs{
+					List: func(ctx context.Context, c client.WithWatch, list client.ObjectList, opts ...client.ListOption) error {
+						if _, ok := list.(*resourcev1.ResourceSliceList); ok {
+							sliceLists++
+							if tc.failFirstList && sliceLists == 1 {
+								return errors.New("transient list failure")
+							}
+						}
+						return c.List(ctx, list, opts...)
+					},
+				}).
+				Build()
+			wl := utiltestingapi.MakeWorkload("wl", "default").Obj()
+			wl.Spec.PodSets[0].Template.Spec.ResourceClaims = []corev1.PodResourceClaim{
+				{Name: "encoder", ResourceClaimTemplateName: new("encoder")},
+			}
+
+			caseMapper := mapper
+			if tc.mapper != nil {
+				caseMapper = tc.mapper
+			}
+			got, errs := DetermineCapacityResourcesForWorkload(ctx, cl, NewResourceSliceCache(cl), caseMapper, wl)
+			if diff := cmp.Diff(tc.wantErr, errs, cmpopts.IgnoreFields(field.Error{}, "Detail", "BadValue")); diff != "" {
+				t.Errorf("errors (-want +got):\n%s", diff)
+			}
+			if tc.wantErrDetail != "" && (len(errs) == 0 || !strings.Contains(errs[0].Detail, tc.wantErrDetail)) {
+				t.Errorf("error detail = %v, want it to contain %q", errs, tc.wantErrDetail)
+			}
+			if diff := cmp.Diff(tc.want, got); diff != "" {
+				t.Errorf("charges (-want +got):\n%s", diff)
 			}
 		})
 	}

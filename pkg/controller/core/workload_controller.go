@@ -180,7 +180,8 @@ func (r *WorkloadReconciler) handleDRA(ctx context.Context, wl *kueue.Workload) 
 	skipDeviceCheck := r.hasMultiKueueAdmissionCheck(wl)
 
 	// Process ResourceClaimTemplates (existing DRA path)
-	draResources, fieldErrs := dra.GetResourceRequestsForResourceClaimTemplates(ctx, r.client, sliceCache, r.draMapper, wl, skipDeviceCheck)
+	capacityAlternatives := features.Enabled(features.KueueDRAIntegrationPrioritizedListCapacity) && r.resourceSliceAPIAvailable
+	draResources, fieldErrs := dra.GetResourceRequestsForResourceClaimTemplates(ctx, r.client, sliceCache, r.draMapper, wl, skipDeviceCheck, capacityAlternatives)
 	if len(fieldErrs) > 0 {
 		return true, ctrl.Result{}, nil, r.markDRAInadmissible(ctx, wl, fieldErrs, "Failed to process DRA resources for workload")
 	}
@@ -2175,6 +2176,7 @@ func (r *WorkloadReconciler) SetupWithManager(mgr ctrl.Manager, cfg *config.Conf
 	deh := &draEventHandler{}
 	dch := &deviceClassHandler{r: r}
 	rcth := &resourceClaimTemplateHandler{r: r}
+	crsh := &capacityResourceSliceHandler{r: r}
 	weh := &workloadEventHandler{r: r}
 	workloadSource := &workloadEventSource{
 		SyncingSource: r.cache.TrackInitialSync(source.TypedKind(mgr.GetCache(), &kueue.Workload{}, weh)),
@@ -2201,6 +2203,9 @@ func (r *WorkloadReconciler) SetupWithManager(mgr ctrl.Manager, cfg *config.Conf
 		} else {
 			bld = bld.Watches(&resourcev1.DeviceClass{}, dch).
 				Watches(&resourcev1.ResourceClaimTemplate{}, rcth)
+		}
+		if features.Enabled(features.KueueDRAIntegrationPrioritizedListCapacity) && r.resourceSliceAPIAvailable {
+			bld = bld.Watches(&resourcev1.ResourceSlice{}, crsh)
 		}
 	}
 	return bld.Complete(WithLeadingManager(mgr, r, &kueue.Workload{}, cfg))
@@ -2675,6 +2680,54 @@ func (h *resourceClaimTemplateHandler) requeuePendingWorkloadsUsing(ctx context.
 			continue
 		}
 		log.V(3).Info("Requeuing workload after its ResourceClaimTemplate was created", "workload", klog.KObj(w))
+		q.AddAfter(reconcile.Request{Name: w.Name, Namespace: w.Namespace}, time.Second)
+	}
+}
+
+// capacityResourceSliceHandler processes pending Workloads again when devices change
+// while capacity sources are configured, because the charge of a firstAvailable request
+// depends on which alternatives the devices of any driver can serve.
+type capacityResourceSliceHandler struct {
+	r *WorkloadReconciler
+}
+
+var _ handler.EventHandler = (*capacityResourceSliceHandler)(nil)
+
+func (h *capacityResourceSliceHandler) Create(ctx context.Context, e event.CreateEvent, q workqueue.TypedRateLimitingInterface[reconcile.Request]) {
+	h.requeuePendingWorkloads(ctx, q, e.Object)
+}
+
+// Update acts only on spec changes, which bump the generation.
+func (h *capacityResourceSliceHandler) Update(ctx context.Context, e event.UpdateEvent, q workqueue.TypedRateLimitingInterface[reconcile.Request]) {
+	if e.ObjectOld.GetGeneration() != e.ObjectNew.GetGeneration() {
+		h.requeuePendingWorkloads(ctx, q, e.ObjectNew)
+	}
+}
+
+func (h *capacityResourceSliceHandler) Delete(ctx context.Context, e event.DeleteEvent, q workqueue.TypedRateLimitingInterface[reconcile.Request]) {
+	h.requeuePendingWorkloads(ctx, q, e.Object)
+}
+
+func (h *capacityResourceSliceHandler) Generic(_ context.Context, _ event.GenericEvent, _ workqueue.TypedRateLimitingInterface[reconcile.Request]) {
+}
+
+func (h *capacityResourceSliceHandler) requeuePendingWorkloads(ctx context.Context, q workqueue.TypedRateLimitingInterface[reconcile.Request], obj client.Object) {
+	slice, ok := obj.(*resourcev1.ResourceSlice)
+	if !ok || !h.r.draMapper.HasCapacitySources() {
+		return
+	}
+	log := h.r.logger().WithValues("resourceSlice", klog.KObj(slice))
+	lst := kueue.WorkloadList{}
+	if err := h.r.client.List(ctx, &lst, client.MatchingFields{indexer.WorkloadQuotaReservedKey: string(metav1.ConditionFalse)}); err != nil {
+		log.Error(err, "Could not list pending workloads")
+		return
+	}
+	for i := range lst.Items {
+		w := &lst.Items[i]
+		if !workload.HasResourceClaimTemplates(w) {
+			continue
+		}
+		log.V(3).Info("Requeuing workload after a ResourceSlice changed", "workload", klog.KObj(w))
 		q.AddAfter(reconcile.Request{Name: w.Name, Namespace: w.Namespace}, time.Second)
 	}
 }

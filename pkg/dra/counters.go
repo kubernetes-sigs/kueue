@@ -81,7 +81,8 @@ func GetCounterResourcesForWorkload(
 				claimPath := field.NewPath("spec", "podSets").Index(i).Child("template", "spec", "resourceClaims").Index(j)
 				reqPath := claimPath.Child("devices", "requests").Index(reqIdx)
 
-				classSelectors, requestSelectors, errs := prepareDeviceSelectors(ctx, cl, req.Exactly.DeviceClassName, req.Exactly.Selectors, classCache, claimPath, reqIdx)
+				classSelectors, requestSelectors, errs := prepareDeviceSelectors(ctx, cl, req.Exactly.DeviceClassName, req.Exactly.Selectors,
+					classCache, claimPath, reqIdx, reqPath.Child("exactly", "selectors"))
 				if len(errs) > 0 {
 					allErrs = append(allErrs, errs...)
 					return nil, allErrs
@@ -123,14 +124,14 @@ func prepareDeviceSelectors(
 	classCache map[string]*resourcev1.DeviceClass,
 	claimPath *field.Path,
 	reqIdx int,
+	selectorsPath *field.Path,
 ) ([]dracel.CompilationResult, []dracel.CompilationResult, field.ErrorList) {
 	classSelectors, classErr := resolveAndCompileDeviceClass(ctx, cl, deviceClassName, classCache, claimPath, reqIdx)
 	if classErr != nil {
 		return nil, nil, field.ErrorList{classErr}
 	}
 
-	reqPath := claimPath.Child("devices", "requests").Index(reqIdx)
-	requestSelectors, compErrs := compileCELSelectors(selectors, reqPath.Child("exactly", "selectors"), "CEL compilation failed")
+	requestSelectors, compErrs := compileCELSelectors(selectors, selectorsPath, "CEL compilation failed")
 	if len(compErrs) > 0 {
 		return nil, nil, compErrs
 	}

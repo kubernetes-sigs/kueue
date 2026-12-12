@@ -309,6 +309,13 @@ const (
 	// for on the logical resource every alternative maps to.
 	KueueDRAIntegrationPrioritizedList featuregate.Feature = "KueueDRAIntegrationPrioritizedList"
 
+	// owner: @Anjali-Chauhan1
+	// kep: https://github.com/kubernetes-sigs/kueue/tree/main/keps/2941-DRA
+	//
+	// Charge a DRA firstAvailable request whose alternatives have capacity-backed
+	// mappings, when every alternative is charged the same capacity.
+	KueueDRAIntegrationPrioritizedListCapacity featuregate.Feature = "KueueDRAIntegrationPrioritizedListCapacity"
+
 	// owner: @khrm
 	// kep: https://github.com/kubernetes-sigs/kueue/tree/main/keps/2349-multikueue-external-custom-job-support
 	//
@@ -1164,6 +1171,7 @@ var defaultFeatureGateDependencies = map[featuregate.Feature][]featuregate.Featu
 	KueueDRAIntegrationPartitionableDevices:             {KueueDRAIntegration},
 	KueueDRAIntegrationConsumableCapacity:               {KueueDRAIntegration},
 	KueueDRAIntegrationPrioritizedList:                  {KueueDRAIntegration},
+	KueueDRAIntegrationPrioritizedListCapacity:          {KueueDRAIntegrationPrioritizedList, KueueDRAIntegrationConsumableCapacity},
 	FlavorFungibilityPreserveScanProgress:               {FlavorFungibility},
 	SchedulingEquivalenceHashingIgnorePodSetName:        {SchedulingEquivalenceHashing},
 	MultiKueueReuseClientConnectionConfigForWorkers:     {MultiKueue},
@@ -1323,6 +1331,10 @@ var defaultVersionedFeatureGates = map[featuregate.Feature]featuregate.Versioned
 	KueueDRAIntegrationPrioritizedList: {
 		{Version: version.MustParse("0.20"), Default: false, PreRelease: featuregate.Alpha},
 		{Version: version.MustParse("0.21"), Default: true, PreRelease: featuregate.Beta},
+	},
+
+	KueueDRAIntegrationPrioritizedListCapacity: {
+		{Version: version.MustParse("0.22"), Default: false, PreRelease: featuregate.Alpha},
 	},
 
 	MultiKueueAdaptersForCustomJobs: {
