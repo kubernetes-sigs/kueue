@@ -610,6 +610,21 @@ func TestPodSets(t *testing.T) {
 					Obj(),
 			},
 		},
+		"annotated to keep a failed node with succeeded Pods": {
+			featureGates: map[featuregate.Feature]bool{
+				features.TASKeepNodeWithSucceededPods: true,
+			},
+			job: (*Job)(jobTemplate.Clone().Parallelism(3).Obj()),
+			wantPodSets: []kueue.PodSet{
+				*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 3).
+					PodSpec(*jobTemplate.Clone().Spec.Template.Spec.DeepCopy()).
+					Annotations(map[string]string{
+						kueue.PodSetFailedNodeWithSucceededPodsAnnotation: kueue.PodSetFailedNodeWithSucceededPodsKeep,
+					}).
+					PodIndexLabel(new(batchv1.JobCompletionIndexAnnotation)).
+					Obj(),
+			},
+		},
 		"with required topology annotation": {
 			job: (*Job)(
 				jobTemplate.Clone().

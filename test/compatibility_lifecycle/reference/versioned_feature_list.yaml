@@ -775,6 +775,12 @@
     lockToDefault: true
     preRelease: GA
     version: "0.21"
+- name: TASKeepNodeWithSucceededPods
+  versionedSpecs:
+  - default: false
+    lockToDefault: false
+    preRelease: Alpha
+    version: "0.22"
 - name: TASLeaderPodSetFeasibility
   versionedSpecs:
   - default: true

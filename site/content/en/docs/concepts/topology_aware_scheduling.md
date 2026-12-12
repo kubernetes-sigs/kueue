@@ -261,7 +261,18 @@ for instructions on configuring feature gates.
 
 By default, the node is assumed to have failed if it is missing (removed from the
 cluster), or if its `conditions.Status.Ready` is not `True` and the workload's Pods
-scheduled on that node are either terminated or terminating. A node with
+scheduled on that node are either terminated or terminating. With the
+`TASKeepNodeWithSucceededPods` feature gate enabled, a node is not considered
+failed when all of the workload's Pods assigned to it have succeeded, their
+PodSet has the `kueue.x-k8s.io/podset-failed-node-with-succeeded-pods: Keep`
+annotation, and the workload reports them in `reclaimablePods`, because none of
+them needs to run again. Kueue sets the annotation to `Keep` for a batch/v1 Job,
+and for a JobSet that cannot restart: one without a `failurePolicy`, or with
+`maxRestarts: 0` and no `RestartJobSetAndIgnoreMaxRestarts` or
+`RestartJobAndIgnoreMaxRestarts` rule. A TrainJob runs as a JobSet, so the same
+rule applies to the JobSet that it creates. This doesn't apply when Kueue can't tell
+the Pod index of the Pods, for example for a NonIndexed Job, or for other job
+integrations, for example a StatefulSet, which replaces its succeeded Pods. A node with
 still-running Pods is not considered failed, no matter how long its
 `conditions.Status.Ready` has not been `True`: nodes can recover after an arbitrary
 amount of time, and reassigning while the Pods are alive makes the stored assignment
@@ -339,7 +350,9 @@ tolerations added by admission checks.
 When the workload does not tolerate the taint, the node becomes a candidate for replacement.
 With `TASReplaceNodeOnPodTermination` enabled (the default), Kueue waits until the workload's
 Pods are no longer running on the node (they are terminating, terminated, or were never
-scheduled there) before treating it as failed; with `TASReplaceNodeOnPodTermination` disabled,
+scheduled there) before treating it as failed, unless `TASKeepNodeWithSucceededPods` is enabled
+and all of the workload's Pods assigned to the node have succeeded and are not run again, as
+described in [Replace Node on Pod termination](#replace-node-on-pod-termination); with `TASReplaceNodeOnPodTermination` disabled,
 the node is treated as failed as soon as the untolerated taint is observed. The two scheduling
 taint effects differ in how the Pods stop running:
 
