@@ -233,6 +233,7 @@ func TestComparePodSetSlices(t *testing.T) {
 		ignoreTopologyIndexLabels bool
 		ignoreContainerImages     bool
 		ignoreInitContainers      bool
+		ignoreMinCount            bool
 		wantEquivalent            bool
 	}{
 		"different name": {
@@ -244,6 +245,12 @@ func TestComparePodSetSlices(t *testing.T) {
 			a:              []kueue.PodSet{*utiltestingapi.MakePodSet("ps", 10).SetMinimumCount(5).Obj()},
 			b:              []kueue.PodSet{*utiltestingapi.MakePodSet("ps", 10).SetMinimumCount(2).Obj()},
 			wantEquivalent: false,
+		},
+		"min count present on one side, ignore min count": {
+			a:              []kueue.PodSet{*utiltestingapi.MakePodSet("ps", 10).SetMinimumCount(5).Obj()},
+			b:              []kueue.PodSet{*utiltestingapi.MakePodSet("ps", 10).Obj()},
+			ignoreMinCount: true,
+			wantEquivalent: true,
 		},
 		"different node selector": {
 			a:              []kueue.PodSet{*utiltestingapi.MakePodSet("ps", 10).SetMinimumCount(5).Obj()},
@@ -547,6 +554,9 @@ func TestComparePodSetSlices(t *testing.T) {
 			}
 			if tc.ignoreInitContainers {
 				options = append(options, WithIgnoreInitContainers())
+			}
+			if tc.ignoreMinCount {
+				options = append(options, WithIgnoreMinCount())
 			}
 			got := ComparePodSetSlices(tc.a, tc.b, options...)
 			if got != tc.wantEquivalent {

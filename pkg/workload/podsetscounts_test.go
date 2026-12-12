@@ -408,37 +408,7 @@ func TestApplyPodSetCounts(t *testing.T) {
 				kueue.PodSet{Name: "workers", Count: 1, MinCount: new(int32(4))},
 			).Obj(),
 		},
-		"cap minimum of a pending scale-up slice": {
-			args: args{
-				wl: pendingElasticWorkload.Clone().
-					Annotation(constants.WorkloadSliceReplacementForAnnotation, "test/old-slice").
-					PodSets(kueue.PodSet{Name: "workers", Count: 10, MinCount: new(int32(5))}).
-					Obj(),
-				counts: PodSetsCounts{"workers": 2},
-			},
-			partialScaleUp: true,
-			want: pendingElasticWorkload.Clone().
-				Annotation(constants.WorkloadSliceReplacementForAnnotation, "test/old-slice").
-				PodSets(kueue.PodSet{Name: "workers", Count: 2, MinCount: new(int32(2))}).
-				Obj(),
-		},
-		"cap minimum of a reserved scale-up slice waiting for admission checks": {
-			args: args{
-				wl: pendingElasticWorkload.Clone().
-					Annotation(constants.WorkloadSliceReplacementForAnnotation, "test/old-slice").
-					ReserveQuotaAt(utiltestingapi.MakeAdmission("cluster-queue").Obj(), now).
-					PodSets(kueue.PodSet{Name: "workers", Count: 8, MinCount: new(int32(2))}).
-					Obj(),
-				counts: PodSetsCounts{"workers": 1},
-			},
-			partialScaleUp: true,
-			want: pendingElasticWorkload.Clone().
-				Annotation(constants.WorkloadSliceReplacementForAnnotation, "test/old-slice").
-				ReserveQuotaAt(utiltestingapi.MakeAdmission("cluster-queue").Obj(), now).
-				PodSets(kueue.PodSet{Name: "workers", Count: 1, MinCount: new(int32(1))}).
-				Obj(),
-		},
-		"keep minimum of a pending initial workload": {
+		"cap minimum of a pending workload": {
 			args: args{
 				wl: pendingElasticWorkload.Clone().
 					PodSets(kueue.PodSet{Name: "workers", Count: 4, MinCount: new(int32(4))}).
@@ -447,6 +417,18 @@ func TestApplyPodSetCounts(t *testing.T) {
 			},
 			partialScaleUp: true,
 			want: pendingElasticWorkload.Clone().
+				PodSets(kueue.PodSet{Name: "workers", Count: 1, MinCount: new(int32(1))}).
+				Obj(),
+		},
+		"keep minimum of a non-elastic workload": {
+			args: args{
+				wl: utiltestingapi.MakeWorkload("wl", "test").
+					PodSets(kueue.PodSet{Name: "workers", Count: 4, MinCount: new(int32(4))}).
+					Obj(),
+				counts: PodSetsCounts{"workers": 1},
+			},
+			partialScaleUp: true,
+			want: utiltestingapi.MakeWorkload("wl", "test").
 				PodSets(kueue.PodSet{Name: "workers", Count: 1, MinCount: new(int32(4))}).
 				Obj(),
 		},

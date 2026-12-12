@@ -359,6 +359,39 @@ func TestReconcileGenericJob(t *testing.T) {
 				GenerateWorkloadNameWithExtra(testJobName, types.UID(testJobName), testGVK, "7-scale-up-probe-3"),
 			},
 		},
+		"elastic job with the partial scale-up strategy creates a workload with the strategy annotation": {
+			featureGates: map[featuregate.Feature]bool{
+				features.ElasticJobsViaWorkloadSlicesWithPartialReplicaScaleUp: true,
+			},
+			req:     baseReq,
+			job:     elasticJob.DeepCopy(),
+			podSets: basePodSets,
+			wantWorkloads: []kueue.Workload{
+				*baseWl.Clone().Name("job-test-job-3991b").
+					Annotations(map[string]string{
+						workloadslicing.EnabledAnnotationKey:                  workloadslicing.EnabledAnnotationValue,
+						kueue.WorkloadSliceNameAnnotation:                     "job-test-job-3991b",
+						kueueconstants.ElasticJobScaleUpStrategyAnnotationKey: kueueconstants.ElasticJobScaleUpStrategyPartial,
+					}).
+					Obj(),
+			},
+		},
+		"elastic job with the partial scale-up strategy creates a workload without the strategy annotation when the feature is disabled": {
+			featureGates: map[featuregate.Feature]bool{
+				features.ElasticJobsViaWorkloadSlicesWithPartialReplicaScaleUp: false,
+			},
+			req:     baseReq,
+			job:     elasticJob.DeepCopy(),
+			podSets: basePodSets,
+			wantWorkloads: []kueue.Workload{
+				*baseWl.Clone().Name("job-test-job-3991b").
+					Annotations(map[string]string{
+						workloadslicing.EnabledAnnotationKey: workloadslicing.EnabledAnnotationValue,
+						kueue.WorkloadSliceNameAnnotation:    "job-test-job-3991b",
+					}).
+					Obj(),
+			},
+		},
 		"propagate partial preemption annotations to workload": {
 			featureGates: map[featuregate.Feature]bool{features.ElasticJobsViaWorkloadSlices: false},
 			req:          baseReq,
@@ -387,6 +420,60 @@ func TestReconcileGenericJob(t *testing.T) {
 			},
 			wantWorkloads: []kueue.Workload{
 				*baseWl.Clone().Name("job-test-job-1").ResourceVersion("2").Obj(),
+			},
+		},
+		"update workload to match job adds the partial scale-up strategy annotation": {
+			featureGates: map[featuregate.Feature]bool{
+				features.ElasticJobsViaWorkloadSlicesWithPartialReplicaScaleUp: true,
+			},
+			req:     baseReq,
+			job:     elasticJob.DeepCopy(),
+			podSets: basePodSets,
+			objs: []client.Object{
+				baseWl.Clone().Name("job-test-job-1").
+					Annotations(map[string]string{
+						workloadslicing.EnabledAnnotationKey: workloadslicing.EnabledAnnotationValue,
+						kueue.WorkloadSliceNameAnnotation:    "job-test-job-1",
+					}).
+					PodSets(*utiltestingapi.MakePodSet("old", 2).Obj()).
+					Obj(),
+			},
+			wantWorkloads: []kueue.Workload{
+				*baseWl.Clone().Name("job-test-job-1").ResourceVersion("2").
+					Annotations(map[string]string{
+						workloadslicing.EnabledAnnotationKey:                  workloadslicing.EnabledAnnotationValue,
+						kueue.WorkloadSliceNameAnnotation:                     "job-test-job-1",
+						kueueconstants.ElasticJobScaleUpStrategyAnnotationKey: kueueconstants.ElasticJobScaleUpStrategyPartial,
+					}).
+					Obj(),
+			},
+		},
+		"update workload to match job removes the partial scale-up strategy annotation after a switch to atomic": {
+			featureGates: map[featuregate.Feature]bool{
+				features.ElasticJobsViaWorkloadSlicesWithPartialReplicaScaleUp: true,
+			},
+			req: baseReq,
+			job: elasticJob.Clone().
+				SetAnnotation(kueueconstants.ElasticJobScaleUpStrategyAnnotationKey, kueueconstants.ElasticJobScaleUpStrategyAtomic).
+				Obj(),
+			podSets: basePodSets,
+			objs: []client.Object{
+				baseWl.Clone().Name("job-test-job-1").
+					Annotations(map[string]string{
+						workloadslicing.EnabledAnnotationKey:                  workloadslicing.EnabledAnnotationValue,
+						kueue.WorkloadSliceNameAnnotation:                     "job-test-job-1",
+						kueueconstants.ElasticJobScaleUpStrategyAnnotationKey: kueueconstants.ElasticJobScaleUpStrategyPartial,
+					}).
+					PodSets(*utiltestingapi.MakePodSet("old", 2).Obj()).
+					Obj(),
+			},
+			wantWorkloads: []kueue.Workload{
+				*baseWl.Clone().Name("job-test-job-1").ResourceVersion("2").
+					Annotations(map[string]string{
+						workloadslicing.EnabledAnnotationKey: workloadslicing.EnabledAnnotationValue,
+						kueue.WorkloadSliceNameAnnotation:    "job-test-job-1",
+					}).
+					Obj(),
 			},
 		},
 		"update workload to match job preserves active=true": {
@@ -1800,6 +1887,20 @@ func TestEquivalentToWorkload(t *testing.T) {
 	stoppingRuntimeClassJob.Spec.Suspend = new(true)
 	stoppingRuntimeClassJob.Status.Active = 1
 
+	elasticJob := (*job.Job)(testingjob.MakeJob(testJobName, testNS).
+		UID(testJobUID).
+		SetAnnotation(workloadslicing.EnabledAnnotationKey, workloadslicing.EnabledAnnotationValue).
+		Obj())
+
+	elasticMinCountWl := utiltestingapi.MakeWorkload("owned-elastic-min-count", testNS).
+		Annotation(workloadslicing.EnabledAnnotationKey, workloadslicing.EnabledAnnotationValue).
+		PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 1).
+			PodSpec(baseJob().Spec.Template.Spec).
+			PodIndexLabel(new(batchv1.JobCompletionIndexAnnotation)).
+			SetMinimumCount(1).
+			Obj()).
+		ControllerReference(testGVK, testJobName, testJobUID)
+
 	testCases := map[string]struct {
 		featureGates map[featuregate.Feature]bool
 		job          GenericJob
@@ -1914,6 +2015,49 @@ func TestEquivalentToWorkload(t *testing.T) {
 				PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 2).
 					PodSpec(baseJob().Spec.Template.Spec).
 					PodIndexLabel(new(batchv1.JobCompletionIndexAnnotation)).
+					Obj()).
+				ControllerReference(testGVK, testJobName, testJobUID).
+				Obj(),
+			want: false,
+		},
+		"elastic workload with a minCount written before the upgrade matches": {
+			featureGates: map[featuregate.Feature]bool{
+				features.ElasticJobsViaWorkloadSlices:                          true,
+				features.ElasticJobsViaWorkloadSlicesWithPartialReplicaScaleUp: true,
+			},
+			job:  elasticJob,
+			wl:   elasticMinCountWl.Clone().Obj(),
+			want: true,
+		},
+		"non-elastic job does not match elastic workload with a minCount": {
+			featureGates: map[featuregate.Feature]bool{
+				features.ElasticJobsViaWorkloadSlices:                          true,
+				features.ElasticJobsViaWorkloadSlicesWithPartialReplicaScaleUp: true,
+			},
+			job:  baseJob(),
+			wl:   elasticMinCountWl.Clone().Obj(),
+			want: false,
+		},
+		"elastic workload with a minCount does not match when partial scale-up is disabled": {
+			featureGates: map[featuregate.Feature]bool{
+				features.ElasticJobsViaWorkloadSlices:                          true,
+				features.ElasticJobsViaWorkloadSlicesWithPartialReplicaScaleUp: false,
+			},
+			job:  elasticJob,
+			wl:   elasticMinCountWl.Clone().Obj(),
+			want: false,
+		},
+		"non-elastic workload with a minCount the job does not set does not match": {
+			featureGates: map[featuregate.Feature]bool{
+				features.ElasticJobsViaWorkloadSlices:                          true,
+				features.ElasticJobsViaWorkloadSlicesWithPartialReplicaScaleUp: true,
+			},
+			job: elasticJob,
+			wl: utiltestingapi.MakeWorkload("owned-min-count", testNS).
+				PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 1).
+					PodSpec(baseJob().Spec.Template.Spec).
+					PodIndexLabel(new(batchv1.JobCompletionIndexAnnotation)).
+					SetMinimumCount(1).
 					Obj()).
 				ControllerReference(testGVK, testJobName, testJobUID).
 				Obj(),
@@ -3549,7 +3693,6 @@ func TestConstructWorkloadForPartialScaleUp(t *testing.T) {
 		podSets         []kueue.PodSet
 		existingObjects []client.Object
 		wantCounts      map[kueue.PodSetReference]int32
-		wantMinCounts   map[kueue.PodSetReference]*int32
 		// wantExtra, when non-nil, is the full extra string the constructed workload's name
 		// should be generated from (job generation, plus a "-scale-up-probe-<admitted>" suffix
 		// for a continued chain).
@@ -3559,81 +3702,13 @@ func TestConstructWorkloadForPartialScaleUp(t *testing.T) {
 			job: job,
 			podSets: []kueue.PodSet{
 				{Name: kueue.PodSetReference("head"), Count: 1},
-				{Name: kueue.PodSetReference("workers-reservation"), Count: 4, MinCount: new(int32(4))},
-				{Name: kueue.PodSetReference("workers-spot"), Count: 20, MinCount: new(int32(20))},
-			},
-			wantCounts: map[kueue.PodSetReference]int32{
-				kueue.PodSetReference("head"):                1,
-				kueue.PodSetReference("workers-reservation"): 4,
-				kueue.PodSetReference("workers-spot"):        20,
-			},
-			wantMinCounts: map[kueue.PodSetReference]*int32{
-				kueue.PodSetReference("head"):                nil,
-				kueue.PodSetReference("workers-reservation"): new(int32(4)),
-				kueue.PodSetReference("workers-spot"):        new(int32(20)),
-			},
-		},
-		"scale-up with previous admitted workload copies minCount forward from its own recorded floor": {
-			job: job,
-			podSets: []kueue.PodSet{
-				{Name: kueue.PodSetReference("head"), Count: 1},
 				{Name: kueue.PodSetReference("workers-reservation"), Count: 4},
 				{Name: kueue.PodSetReference("workers-spot"), Count: 20},
 			},
-			existingObjects: []client.Object{job, prevWl},
 			wantCounts: map[kueue.PodSetReference]int32{
 				kueue.PodSetReference("head"):                1,
 				kueue.PodSetReference("workers-reservation"): 4,
 				kueue.PodSetReference("workers-spot"):        20,
-			},
-			wantMinCounts: map[kueue.PodSetReference]*int32{
-				// Copied forward from prevWl's own MinCount, not recomputed from what it was
-				// actually granted (1 and 4 respectively) - the predecessor's own floor traces
-				// back to the chain's origin, which a live grant snapshot wouldn't.
-				kueue.PodSetReference("head"):                nil,
-				kueue.PodSetReference("workers-reservation"): new(int32(4)),
-				kueue.PodSetReference("workers-spot"):        new(int32(20)),
-			},
-		},
-		"scale-up with reordered podsets copies minCount by name": {
-			job: job,
-			podSets: []kueue.PodSet{
-				{Name: kueue.PodSetReference("head"), Count: 1},
-				{Name: kueue.PodSetReference("workers-spot"), Count: 20, MinCount: new(int32(20))},
-				{Name: kueue.PodSetReference("workers-reservation"), Count: 8, MinCount: new(int32(8))},
-			},
-			existingObjects: []client.Object{job, prevWl},
-			wantCounts: map[kueue.PodSetReference]int32{
-				kueue.PodSetReference("head"):                1,
-				kueue.PodSetReference("workers-reservation"): 8,
-				kueue.PodSetReference("workers-spot"):        20,
-			},
-			wantMinCounts: map[kueue.PodSetReference]*int32{
-				kueue.PodSetReference("head"):                nil,
-				kueue.PodSetReference("workers-reservation"): new(int32(4)),
-				kueue.PodSetReference("workers-spot"):        new(int32(20)),
-			},
-		},
-		"defensive: an unmatched podset retains its initialized minCount": {
-			job: job,
-			podSets: []kueue.PodSet{
-				{Name: kueue.PodSetReference("head"), Count: 1},
-				{Name: kueue.PodSetReference("workers-reservation"), Count: 8, MinCount: new(int32(8))},
-				{Name: kueue.PodSetReference("workers-spot"), Count: 20, MinCount: new(int32(20))},
-				{Name: kueue.PodSetReference("workers-new"), Count: 2, MinCount: new(int32(2))},
-			},
-			existingObjects: []client.Object{job, prevWl},
-			wantCounts: map[kueue.PodSetReference]int32{
-				kueue.PodSetReference("head"):                1,
-				kueue.PodSetReference("workers-reservation"): 8,
-				kueue.PodSetReference("workers-spot"):        20,
-				kueue.PodSetReference("workers-new"):         2,
-			},
-			wantMinCounts: map[kueue.PodSetReference]*int32{
-				kueue.PodSetReference("head"):                nil,
-				kueue.PodSetReference("workers-reservation"): new(int32(4)),
-				kueue.PodSetReference("workers-spot"):        new(int32(20)),
-				kueue.PodSetReference("workers-new"):         new(int32(2)),
 			},
 		},
 		"an added podset alone does not break the scale-up-probe naming chain": {
@@ -3650,12 +3725,6 @@ func TestConstructWorkloadForPartialScaleUp(t *testing.T) {
 				kueue.PodSetReference("workers-reservation"): 4,
 				kueue.PodSetReference("workers-spot"):        20,
 				kueue.PodSetReference("workers-new"):         1,
-			},
-			wantMinCounts: map[kueue.PodSetReference]*int32{
-				kueue.PodSetReference("head"):                nil,
-				kueue.PodSetReference("workers-reservation"): new(int32(4)),
-				kueue.PodSetReference("workers-spot"):        new(int32(20)),
-				kueue.PodSetReference("workers-new"):         nil,
 			},
 			// prevWl's own granted counts: head=1, workers-reservation=1, workers-spot=4.
 			wantExtra: new("0-scale-up-probe-6"),
@@ -3675,32 +3744,7 @@ func TestConstructWorkloadForPartialScaleUp(t *testing.T) {
 				kueue.PodSetReference("workers-spot"):        20,
 				kueue.PodSetReference("workers-new"):         1,
 			},
-			wantMinCounts: map[kueue.PodSetReference]*int32{
-				kueue.PodSetReference("head"):                nil,
-				kueue.PodSetReference("workers-reservation"): new(int32(4)),
-				kueue.PodSetReference("workers-spot"):        new(int32(20)),
-				kueue.PodSetReference("workers-new"):         nil,
-			},
 			wantExtra: new("0"),
-		},
-		"a matched podset shrinking below the predecessor's own floor caps minCount at its new count": {
-			job: job,
-			podSets: []kueue.PodSet{
-				{Name: kueue.PodSetReference("head"), Count: 1},
-				{Name: kueue.PodSetReference("workers-reservation"), Count: 2},
-				{Name: kueue.PodSetReference("workers-spot"), Count: 20},
-			},
-			existingObjects: []client.Object{job, prevWl},
-			wantCounts: map[kueue.PodSetReference]int32{
-				kueue.PodSetReference("head"):                1,
-				kueue.PodSetReference("workers-reservation"): 2,
-				kueue.PodSetReference("workers-spot"):        20,
-			},
-			wantMinCounts: map[kueue.PodSetReference]*int32{
-				kueue.PodSetReference("head"):                nil,
-				kueue.PodSetReference("workers-reservation"): new(int32(2)),
-				kueue.PodSetReference("workers-spot"):        new(int32(20)),
-			},
 		},
 	}
 
@@ -3739,17 +3783,8 @@ func TestConstructWorkloadForPartialScaleUp(t *testing.T) {
 					t.Errorf("expected count=%d for podset %q, got %d", wantCount, ps.Name, ps.Count)
 				}
 
-				wantMin := tc.wantMinCounts[ps.Name]
-				if wantMin == nil {
-					if ps.MinCount != nil {
-						t.Errorf("expected minCount=nil for podset %q, got %d", ps.Name, *ps.MinCount)
-					}
-				} else {
-					if ps.MinCount == nil {
-						t.Errorf("expected minCount=%d for podset %q, got nil", *wantMin, ps.Name)
-					} else if *ps.MinCount != *wantMin {
-						t.Errorf("expected minCount=%d for podset %q, got %d", *wantMin, ps.Name, *ps.MinCount)
-					}
+				if ps.MinCount != nil {
+					t.Errorf("expected minCount=nil for podset %q, got %d", ps.Name, *ps.MinCount)
 				}
 
 				if tc.wantExtra != nil {

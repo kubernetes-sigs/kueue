@@ -35,6 +35,7 @@ import (
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/apimachinery/pkg/util/sets"
 	"k8s.io/apimachinery/pkg/util/validation/field"
 	"k8s.io/klog/v2"
 	"k8s.io/utils/ptr"
@@ -157,10 +158,6 @@ func BuildPodSets(rayClusterSpec *rayv1.RayClusterSpec, annotations map[string]s
 				return nil, err
 			}
 			workerPodSet.TopologyRequest = topologyRequest
-		}
-		if features.Enabled(features.ElasticJobsViaWorkloadSlicesWithPartialReplicaScaleUp) &&
-			annotations[constants.ElasticJobScaleUpStrategyAnnotationKey] == constants.ElasticJobScaleUpStrategyPartial {
-			workerPodSet.MinCount = new(effectiveWorkerCount(wgs))
 		}
 		// Multi-host groups are not supported: KubeRay only reaches multiples of numOfHosts.
 		if features.Enabled(features.PartialPreemption) && wgs.NumOfHosts <= 1 {
@@ -803,4 +800,71 @@ func ValidateElasticJobTopologyRequest(object metav1.Object, rayClusterSpec *ray
 		allErrs = append(allErrs, jobframeworktas.ValidateElasticJobTopologyRequest(object, workerGroupMetaPath, &rayClusterSpec.WorkerGroupSpecs[i].Template.ObjectMeta)...)
 	}
 	return allErrs
+}
+
+// ValidatePartialScaleUp validates the kueue.x-k8s.io/partial-scale-up-podset-min-start-count
+// annotation. It is forbidden on the head, which Kueue never starts partially.
+func ValidatePartialScaleUp(rayClusterSpec *rayv1.RayClusterSpec, rayClusterSpecPath *field.Path) field.ErrorList {
+	if rayClusterSpec == nil {
+		return nil
+	}
+	allErrs := validateHeadGroupPartialScaleUp(rayClusterSpec, rayClusterSpecPath)
+	for i := range rayClusterSpec.WorkerGroupSpecs {
+		wgs := &rayClusterSpec.WorkerGroupSpecs[i]
+		workerGroupMetaPath := rayClusterSpecPath.Child("workerGroupSpecs").Index(i).Child("template", "metadata")
+		allErrs = append(allErrs, validateWorkerGroupPartialScaleUp(wgs, workerGroupMetaPath)...)
+	}
+	return allErrs
+}
+
+// ValidatePartialScaleUpOnUpdate revalidates only the groups whose partial scale-up
+// annotation or single/multi-host mode changed, or that cannot be uniquely matched in oldSpec.
+func ValidatePartialScaleUpOnUpdate(oldSpec, newSpec *rayv1.RayClusterSpec, rayClusterSpecPath *field.Path) field.ErrorList {
+	if newSpec == nil {
+		return nil
+	}
+	if oldSpec == nil {
+		return ValidatePartialScaleUp(newSpec, rayClusterSpecPath)
+	}
+	var allErrs field.ErrorList
+	if jobframework.PartialScaleUpMinStartCountChanged(oldSpec.HeadGroupSpec.Template.Annotations, newSpec.HeadGroupSpec.Template.Annotations) {
+		allErrs = append(allErrs, validateHeadGroupPartialScaleUp(newSpec, rayClusterSpecPath)...)
+	}
+
+	oldGroups := make(map[string]*rayv1.WorkerGroupSpec, len(oldSpec.WorkerGroupSpecs))
+	ambiguous := sets.New[string]()
+	for i := range oldSpec.WorkerGroupSpecs {
+		wgs := &oldSpec.WorkerGroupSpecs[i]
+		if _, exists := oldGroups[wgs.GroupName]; exists {
+			ambiguous.Insert(wgs.GroupName)
+			continue
+		}
+		oldGroups[wgs.GroupName] = wgs
+	}
+
+	for i := range newSpec.WorkerGroupSpecs {
+		newWGS := &newSpec.WorkerGroupSpecs[i]
+		oldWGS, found := oldGroups[newWGS.GroupName]
+		if !found || ambiguous.Has(newWGS.GroupName) ||
+			jobframework.PartialScaleUpMinStartCountChanged(oldWGS.Template.Annotations, newWGS.Template.Annotations) ||
+			(oldWGS.NumOfHosts > 1) != (newWGS.NumOfHosts > 1) {
+			workerGroupMetaPath := rayClusterSpecPath.Child("workerGroupSpecs").Index(i).Child("template", "metadata")
+			allErrs = append(allErrs, validateWorkerGroupPartialScaleUp(newWGS, workerGroupMetaPath)...)
+		}
+	}
+	return allErrs
+}
+
+func validateHeadGroupPartialScaleUp(rayClusterSpec *rayv1.RayClusterSpec, rayClusterSpecPath *field.Path) field.ErrorList {
+	return jobframework.ForbidPartialScaleUpMinStartCount(rayClusterSpec.HeadGroupSpec.Template.Annotations,
+		rayClusterSpecPath.Child("headGroupSpec", "template", "metadata"), "partial scale-up is not supported for the head group")
+}
+
+func validateWorkerGroupPartialScaleUp(wgs *rayv1.WorkerGroupSpec, workerGroupMetaPath *field.Path) field.ErrorList {
+	if wgs.NumOfHosts > 1 {
+		// KubeRay only reaches multiples of numOfHosts.
+		return jobframework.ForbidPartialScaleUpMinStartCount(wgs.Template.Annotations, workerGroupMetaPath,
+			"partial scale-up is not supported for worker groups with numOfHosts > 1")
+	}
+	return jobframework.ValidatePartialScaleUpMinStartCount(wgs.Template.Annotations, workerGroupMetaPath)
 }

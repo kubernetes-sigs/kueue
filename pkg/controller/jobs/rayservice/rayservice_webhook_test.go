@@ -33,6 +33,7 @@ import (
 	kueue "sigs.k8s.io/kueue/apis/kueue/v1beta2"
 	qcache "sigs.k8s.io/kueue/pkg/cache/queue"
 	schdcache "sigs.k8s.io/kueue/pkg/cache/scheduler"
+	kueueconstants "sigs.k8s.io/kueue/pkg/constants"
 	"sigs.k8s.io/kueue/pkg/controller/constants"
 	"sigs.k8s.io/kueue/pkg/controller/jobframework"
 	"sigs.k8s.io/kueue/pkg/features"
@@ -248,6 +249,30 @@ func TestValidateCreate(t *testing.T) {
 				features.MultiKueueRayInTreeAutoscaling: true,
 			},
 		},
+		"partial scale-up min start count on a worker group is accepted": {
+			featureGates: map[featuregate.Feature]bool{features.ElasticJobsViaWorkloadSlicesWithPartialReplicaScaleUp: true},
+			service: testingrayservice.MakeService("rayservice", "ns").
+				Queue("queue").
+				UpgradeStrategy(rayv1.RayServiceUpgradeNone).
+				WithWorkerGroups(
+					*testingraycluster.MakeWorkerGroup("workers", 2).PodAnnotation(kueueconstants.PodSetPartialScaleUpMinStartCountAnnotation, "1").Obj(),
+				).
+				Obj(),
+		},
+		"negative partial scale-up min start count on a worker group is rejected": {
+			featureGates: map[featuregate.Feature]bool{features.ElasticJobsViaWorkloadSlicesWithPartialReplicaScaleUp: true},
+			service: testingrayservice.MakeService("rayservice", "ns").
+				Queue("queue").
+				UpgradeStrategy(rayv1.RayServiceUpgradeNone).
+				WithWorkerGroups(
+					*testingraycluster.MakeWorkerGroup("workers", 2).PodAnnotation(kueueconstants.PodSetPartialScaleUpMinStartCountAnnotation, "-1").Obj(),
+				).
+				Obj(),
+			wantErr: field.ErrorList{
+				field.Invalid(workerGroupSpecsPath.Index(0).Child("template", "metadata", "annotations").Key(kueueconstants.PodSetPartialScaleUpMinStartCountAnnotation),
+					"-1", ""),
+			},
+		},
 	}
 
 	for name, tc := range testCases {
@@ -446,6 +471,85 @@ func TestValidateUpdate(t *testing.T) {
 				),
 			}.ToAggregate(),
 			featureGates: map[featuregate.Feature]bool{features.WorkloadLevelWaitForPodsReady: true},
+		},
+		"changing the partial scale-up min start count of a worker group is accepted": {
+			featureGates: map[featuregate.Feature]bool{features.ElasticJobsViaWorkloadSlicesWithPartialReplicaScaleUp: true},
+			oldService: testingrayservice.MakeService("rayservice", "ns").
+				UpgradeStrategy(rayv1.RayServiceUpgradeNone).
+				Queue("queue").
+				WithWorkerGroups(
+					*testingraycluster.MakeWorkerGroup("workers", 2).PodAnnotation(kueueconstants.PodSetPartialScaleUpMinStartCountAnnotation, "1").Obj(),
+				).
+				Obj(),
+			newService: testingrayservice.MakeService("rayservice", "ns").
+				UpgradeStrategy(rayv1.RayServiceUpgradeNone).
+				Queue("queue").
+				WithWorkerGroups(
+					*testingraycluster.MakeWorkerGroup("workers", 2).PodAnnotation(kueueconstants.PodSetPartialScaleUpMinStartCountAnnotation, "2").Obj(),
+				).
+				Obj(),
+		},
+		"changing the partial scale-up min start count of a worker group to a negative value is rejected": {
+			featureGates: map[featuregate.Feature]bool{features.ElasticJobsViaWorkloadSlicesWithPartialReplicaScaleUp: true},
+			oldService: testingrayservice.MakeService("rayservice", "ns").
+				UpgradeStrategy(rayv1.RayServiceUpgradeNone).
+				Queue("queue").
+				WithWorkerGroups(
+					*testingraycluster.MakeWorkerGroup("workers", 2).PodAnnotation(kueueconstants.PodSetPartialScaleUpMinStartCountAnnotation, "1").Obj(),
+				).
+				Obj(),
+			newService: testingrayservice.MakeService("rayservice", "ns").
+				UpgradeStrategy(rayv1.RayServiceUpgradeNone).
+				Queue("queue").
+				WithWorkerGroups(
+					*testingraycluster.MakeWorkerGroup("workers", 2).PodAnnotation(kueueconstants.PodSetPartialScaleUpMinStartCountAnnotation, "-1").Obj(),
+				).
+				Obj(),
+			wantErr: field.ErrorList{
+				field.Invalid(workerGroupSpecsPath.Index(0).Child("template", "metadata", "annotations").Key(kueueconstants.PodSetPartialScaleUpMinStartCountAnnotation),
+					"-1", "must be a non-negative integer"),
+			}.ToAggregate(),
+		},
+		"pre-existing invalid partial scale-up min start count remains updatable on unrelated updates": {
+			featureGates: map[featuregate.Feature]bool{features.ElasticJobsViaWorkloadSlicesWithPartialReplicaScaleUp: true},
+			oldService: testingrayservice.MakeService("rayservice", "ns").
+				UpgradeStrategy(rayv1.RayServiceUpgradeNone).
+				Queue("queue").
+				Suspend(true).
+				WithWorkerGroups(
+					*testingraycluster.MakeWorkerGroup("workers", 2).PodAnnotation(kueueconstants.PodSetPartialScaleUpMinStartCountAnnotation, "-1").Obj(),
+				).
+				Obj(),
+			newService: testingrayservice.MakeService("rayservice", "ns").
+				UpgradeStrategy(rayv1.RayServiceUpgradeNone).
+				Queue("queue").
+				Suspend(false).
+				WithWorkerGroups(
+					*testingraycluster.MakeWorkerGroup("workers", 2).PodAnnotation(kueueconstants.PodSetPartialScaleUpMinStartCountAnnotation, "-1").Obj(),
+				).
+				Obj(),
+		},
+		"unmanaged RayService with invalid partial scale-up min start count is rejected when gaining a queue": {
+			featureGates: map[featuregate.Feature]bool{features.ElasticJobsViaWorkloadSlicesWithPartialReplicaScaleUp: true},
+			oldService: testingrayservice.MakeService("rayservice", "ns").
+				UpgradeStrategy(rayv1.RayServiceUpgradeNone).
+				Suspend(true).
+				WithWorkerGroups(
+					*testingraycluster.MakeWorkerGroup("workers", 2).PodAnnotation(kueueconstants.PodSetPartialScaleUpMinStartCountAnnotation, "-1").Obj(),
+				).
+				Obj(),
+			newService: testingrayservice.MakeService("rayservice", "ns").
+				UpgradeStrategy(rayv1.RayServiceUpgradeNone).
+				Queue("queue").
+				Suspend(true).
+				WithWorkerGroups(
+					*testingraycluster.MakeWorkerGroup("workers", 2).PodAnnotation(kueueconstants.PodSetPartialScaleUpMinStartCountAnnotation, "-1").Obj(),
+				).
+				Obj(),
+			wantErr: field.ErrorList{
+				field.Invalid(workerGroupSpecsPath.Index(0).Child("template", "metadata", "annotations").Key(kueueconstants.PodSetPartialScaleUpMinStartCountAnnotation),
+					"-1", "must be a non-negative integer"),
+			}.ToAggregate(),
 		},
 	}
 
