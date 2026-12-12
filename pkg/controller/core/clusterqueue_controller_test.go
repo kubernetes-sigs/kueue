@@ -1281,3 +1281,139 @@ func TestClusterQueueUpdateAssignmentPlannerRequeue(t *testing.T) {
 		})
 	}
 }
+
+func TestRecordClusterQueueLendableUnusedQuotaMetrics(t *testing.T) {
+	testCases := map[string]struct {
+		addFlavor    bool
+		stopPolicy   kueue.StopPolicy
+		lendingLimit string
+		noCohort     bool
+		deleted      bool
+		usage        string
+		wantLendable float64
+	}{
+		"active no lending limit": {
+			addFlavor:    true,
+			usage:        "4",
+			wantLendable: 6,
+		},
+		"active lending limit below nominal": {
+			addFlavor:    true,
+			lendingLimit: "6",
+			usage:        "4",
+			wantLendable: 6,
+		},
+		"active usage exceeds local quota": {
+			addFlavor:    true,
+			lendingLimit: "6",
+			usage:        "6",
+			wantLendable: 4,
+		},
+		"active lending limit zero": {
+			addFlavor:    true,
+			lendingLimit: "0",
+			usage:        "1",
+			wantLendable: 0,
+		},
+		"active fully utilized": {
+			addFlavor:    true,
+			lendingLimit: "6",
+			usage:        "10",
+			wantLendable: 0,
+		},
+		"active borrowing queue": {
+			addFlavor:    true,
+			lendingLimit: "6",
+			usage:        "12",
+			wantLendable: 0,
+		},
+		"active cluster queue without cohort reports zero": {
+			addFlavor:    true,
+			noCohort:     true,
+			usage:        "4",
+			wantLendable: 0,
+		},
+		"stopped cluster queue reports zero": {
+			addFlavor:    true,
+			stopPolicy:   kueue.Hold,
+			lendingLimit: "6",
+			usage:        "1",
+			wantLendable: 0,
+		},
+		"pending cluster queue reports zero": {
+			addFlavor:    false,
+			usage:        "1",
+			wantLendable: 0,
+		},
+		"terminating cluster queue reports zero": {
+			addFlavor:    true,
+			deleted:      true,
+			usage:        "4",
+			wantLendable: 0,
+		},
+	}
+
+	for name, tc := range testCases {
+		t.Run(name, func(t *testing.T) {
+			ctx, log := utiltesting.ContextWithLog(t)
+
+			cqBuilder := utiltestingapi.MakeClusterQueue("lendable-cq").
+				ResourceGroup(*utiltestingapi.MakeFlavorQuotas("flavor").Resource(corev1.ResourceCPU, "10", "", tc.lendingLimit).Obj()).
+				Finalizers(kueue.ResourceInUseFinalizerName)
+			if !tc.noCohort {
+				cqBuilder = cqBuilder.Cohort("cohort")
+			}
+			if tc.stopPolicy != "" {
+				cqBuilder = cqBuilder.StopPolicy(tc.stopPolicy)
+			}
+			cq := cqBuilder.Obj()
+
+			cl := utiltesting.NewClientBuilder().WithObjects(cq).WithStatusSubresource(cq).Build()
+			cqCache := schdcache.New(cl)
+			qManager := qcache.NewManagerForUnitTests(cl, cqCache)
+			if tc.addFlavor {
+				cqCache.AddOrUpdateResourceFlavor(log, utiltestingapi.MakeResourceFlavor("flavor").Obj())
+			}
+
+			t.Cleanup(func() {
+				metrics.ClearClusterQueueResourceMetrics(cq.Name)
+			})
+
+			if err := cqCache.AddClusterQueue(ctx, cq); err != nil {
+				t.Fatalf("Unexpected error adding queue: %v", err)
+			}
+			if err := qManager.AddClusterQueue(ctx, cq); err != nil {
+				t.Fatalf("Inserting clusterQueue in manager: %v", err)
+			}
+
+			if tc.usage != "0" {
+				wl := workloadForReservation("lendable-cq", []kueue.FlavorUsage{{
+					Name: "flavor",
+					Resources: []kueue.ResourceUsage{{
+						Name:  corev1.ResourceCPU,
+						Total: resource.MustParse(tc.usage),
+					}},
+				}})
+				cqCache.AddOrUpdateWorkload(ctx, log, wl)
+			}
+
+			cqCache.RecordClusterQueueResourceMetrics(log, kueue.ClusterQueueReference(cq.Name))
+			if tc.deleted {
+				r := NewClusterQueueReconciler(cl, qManager, cqCache, WithReportResourceMetrics(true))
+				if err := cl.Delete(ctx, cq); err != nil {
+					t.Fatalf("Failed to delete ClusterQueue: %v", err)
+				}
+				if _, err := r.Reconcile(ctx, ctrl.Request{Name: cq.Name}); err != nil {
+					t.Fatalf("Reconcile failed: %v", err)
+				}
+			}
+			got := testingmetrics.CollectFilteredGaugeVec(metrics.ClusterQueueLendableUnusedQuota, map[string]string{"cluster_queue": cq.Name})
+			if len(got) != 1 {
+				t.Fatalf("expected 1 lendable metric, got %d", len(got))
+			}
+			if diff := cmp.Diff(tc.wantLendable, got[0].Value); diff != "" {
+				t.Fatalf("unexpected lendable value (-want,+got):\n%s", diff)
+			}
+		})
+	}
+}

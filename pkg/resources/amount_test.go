@@ -23,6 +23,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/google/go-cmp/cmp"
 	"gopkg.in/inf.v0"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
@@ -255,6 +256,27 @@ func TestAmountSign(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			if got := tc.a.Sign(); got != tc.want {
 				t.Errorf("Sign() = %d, want %d", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestAmountNonNegative(t *testing.T) {
+	cases := map[string]struct {
+		a    Amount
+		want string
+	}{
+		"a negative int64":       {a: NewAmount(-1), want: "0"},
+		"zero":                   {a: Amount{}, want: "0"},
+		"a positive int64":       {a: NewAmount(1), want: "1"},
+		"a large value":          {a: bigAmount(t, "9223372036854775808"), want: "9223372036854775808"},
+		"a large negative value": {a: bigAmount(t, "-9223372036854775809"), want: "0"},
+	}
+
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			if diff := cmp.Diff(tc.want, tc.a.NonNegative().String()); diff != "" {
+				t.Errorf("NonNegative() mismatch (-want,+got):\n%s", diff)
 			}
 		})
 	}
