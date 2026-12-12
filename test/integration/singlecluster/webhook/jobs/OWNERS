@@ -1,0 +1,6 @@
+# See the OWNERS docs at https://go.k8s.io/owners
+
+filters:
+  "^ray(cluster|job|service)_.*\\.go$":
+    reviewers:
+    - ray-integration-reviewers
