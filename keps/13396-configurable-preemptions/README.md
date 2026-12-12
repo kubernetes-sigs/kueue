@@ -28,6 +28,8 @@
     - [Default Candidate Ordering](#default-candidate-ordering)
     - [Workload Requeuing When No Candidates Are Available](#workload-requeuing-when-no-candidates-are-available)
   - [Integration](#integration)
+  - [Performance Optimizations](#performance-optimizations)
+    - [Skipping Topology Candidates That Cannot Help](#skipping-topology-candidates-that-cannot-help)
   - [Observability](#observability)
     - [Eviction Statistics](#eviction-statistics)
     - [Conditions](#conditions)
@@ -1112,6 +1114,25 @@ As a result, `PreemptionConfig` candidates complement classical/fair sharing pre
 
 This approach changes the existing preemption and scheduling codebase as little as possible during Alpha. More advanced candidate data structures—specifically organizing candidates into **Per-Selector, Per-ClusterQueue Priority Queues**—are deferred to [Future Work](FUTURE_WORK.md#optimized-dynamically-adjusted-candidate-generation).
 
+### Performance Optimizations
+
+#### Skipping Topology Candidates That Cannot Help
+
+Yielding the candidates of the `QuotaFeasibleAndInsufficientTopology` tier one by one costs one TAS placement search per candidate. As an opt-in optimization, before yielding them, Kueue can check whether the preemptor fits with all of them preempted at once. If it does not, Kueue skips the whole tier. If it does, the check adds one TAS placement search to the one-by-one evaluation that follows. Two feature gates (both Alpha, disabled by default) control this shortcut.
+
+With the `ConfigurablePreemptionsTopologyMonotonicFastFail` feature gate, Kueue takes the shortcut only when it evidently does not change the preemption targets. This is when the TAS fit of the preemptor is evidently monotonic in free capacity: a preemptor that fits with some of the candidates preempted also fits with all of them preempted. This is when all of the following hold:
+
+- The preemptor has a single PodSet using TAS, so no PodSet is placed on the capacity that another one left.
+- The PodSet consists of whole slices, within a single slice layer.
+- The topology declares the `kubernetes.io/hostname` level.
+- No other placement rule applies: topology spreading, balanced placement for a preferred level, replacement of unhealthy nodes or of a Workload slice, DRA device feasibility, or WAS integration (the `SchedulerLibraryIntegration` feature gate, i.e. either shallow or deep integration).
+
+Under these conditions, the placement search succeeds if and only if enough slices fit in the topology domains, and preempting a workload never lowers that number.
+
+The `ConfigurablePreemptionsTopologyGeneralFastFail` feature gate, which requires `ConfigurablePreemptionsTopologyMonotonicFastFail`, extends the shortcut to every preemptor. The TAS placement search is greedy, so for other preemptors it can fail with all the candidates preempted while succeeding with only some of them. With the feature gate enabled, such a preemptor misses that preemption.
+
+The check ignores `PreemptionLimits`: it considers the state with all the candidates preempted, even if the limits do not allow reaching that state. Thus, when the TAS fit is monotonic, a negative answer means that no subset of the candidates makes the preemptor fit, with or without the limits. In that case, Kueue neither reports a limit as blocking the preemptor nor retries the preemptor when the limit allows preemptions again.
+
 ### Observability
 
 Because configurable preemptions can be significantly more complex than the classical model, determining why a workload was preempted by inspecting the `ClusterQueue` resource alone may not be straightforward. To provide better visibility into preemption causes, eviction details will be recorded in the `Workload` status under `WorkloadSchedulingStatsEviction` and in the corresponding status conditions.
@@ -1172,6 +1193,10 @@ to implement this enhancement.
 2. New preemptions are only considered when the feature gate is enabled.
 3. New preemption candidates are appended after candidates from pre-existing preemption mechanisms, are ordered using the default preemption ordering rules (reusing classical preemption and fair sharing ordering logic), and never include workloads already selected by pre-existing preemption mechanisms.
 4. Triggers are extended incrementally in tiers until workload is schedulable, first `Always` then `InsufficientQuota`, and finally `QuotaFeasibleAndInsufficientTopology`.
+5. [Skipping topology candidates that cannot help](#skipping-topology-candidates-that-cannot-help):
+   - The shortcut is applied correctly (skips the one-by-one evaluation when preempting all candidates leads to no fit; proceeds to it otherwise).
+   - The shortcut is applied only when the two controlling feature gates and the evident monotonicity of the preemptor allow it.
+   - The shortcut is skipped for fewer than two candidates, and is taken regardless of `PreemptionLimits`.
 
 The majority of the code will be in the `pkg/scheduler/preemption` package; a new subpackage with configurable preemptions will be created there.
 

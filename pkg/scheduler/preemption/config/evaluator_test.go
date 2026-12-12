@@ -40,6 +40,8 @@ import (
 	"sigs.k8s.io/kueue/pkg/features"
 	"sigs.k8s.io/kueue/pkg/resources"
 	"sigs.k8s.io/kueue/pkg/scheduler/preemption/config/filters"
+	preemptexpectations "sigs.k8s.io/kueue/pkg/scheduler/preemption/expectations"
+	"sigs.k8s.io/kueue/pkg/scheduler/preemption/limits"
 	"sigs.k8s.io/kueue/pkg/scheduler/preemption/policy"
 	utilslices "sigs.k8s.io/kueue/pkg/util/slices"
 	utiltesting "sigs.k8s.io/kueue/pkg/util/testing"
@@ -1134,9 +1136,18 @@ func TestPreemptionEvaluatorFindCandidates(t *testing.T) {
 		preemptor *kueue.Workload
 		// neverFits makes the preemptor never fit, regardless of the quota, as when
 		// no topology assignment can be found for it.
-		neverFits       bool
-		wantInterrupted bool
-		wantTargets     []string
+		neverFits bool
+		// fastFailFits is what the fit check passed to WithTopologyFastFail returns.
+		fastFailFits *bool
+		// zeroLimit enforces a PreemptionLimit of 0, which blocks every candidate.
+		zeroLimit bool
+		// wantAdmittedAtFastFail lists the admitted workloads at each run of that fit check.
+		wantAdmittedAtFastFail [][]string
+		wantInterrupted        bool
+		wantTargets            []string
+		// wantAdmittedAfter is only checked when set. The yielded targets stay removed.
+		wantAdmittedAfter []string
+		wantBlockingLimit bool
 	}{
 		"nil evaluator yields no candidates": {
 			admitted: []kueue.Workload{
@@ -1244,6 +1255,139 @@ func TestPreemptionEvaluatorFindCandidates(t *testing.T) {
 			wantInterrupted: false,
 			wantTargets:     []string{"/a1"},
 		},
+		"fast fail skips the candidates of the QuotaFeasibleAndInsufficientTopology trigger when the preemptor does not fit without all of them": {
+			config: &topologyTriggerConfig,
+			admitted: []kueue.Workload{
+				*unitWl.Clone().Name("a1").Label("preemption-tier", "1").SimpleReserveQuota("a", "default", now).Obj(),
+				*unitWl.Clone().Name("a2").SimpleReserveQuota("a", "default", now).Obj(),
+				*unitWl.Clone().Name("a3").SimpleReserveQuota("a", "default", now).Obj(),
+			},
+			// Needs 1 CPU: the Always trigger yields a1, which frees enough quota.
+			// The fit check runs with a2 and a3 removed as well, and reports that
+			// the preemptor still does not fit, so neither is yielded, and both
+			// are back in the snapshot afterwards.
+			preemptor:              unitWl.Clone().Name("a_incoming").Label("preemption-tier", "5").Obj(),
+			neverFits:              true,
+			fastFailFits:           new(false),
+			wantAdmittedAtFastFail: [][]string{{}},
+			wantInterrupted:        false,
+			wantTargets:            []string{"/a1"},
+			wantAdmittedAfter:      []string{"/a2", "/a3"},
+		},
+		"fast fail yields the candidates of the QuotaFeasibleAndInsufficientTopology trigger when the preemptor fits without all of them": {
+			config: &topologyTriggerConfig,
+			admitted: []kueue.Workload{
+				*unitWl.Clone().Name("a1").Label("preemption-tier", "1").SimpleReserveQuota("a", "default", now).Obj(),
+				*unitWl.Clone().Name("a2").SimpleReserveQuota("a", "default", now).Obj(),
+				*unitWl.Clone().Name("a3").SimpleReserveQuota("a", "default", now).Obj(),
+			},
+			// Needs 1 CPU: as above, but the fit check reports that the preemptor
+			// fits without a2 and a3, so both are yielded one by one.
+			preemptor:              unitWl.Clone().Name("a_incoming").Label("preemption-tier", "5").Obj(),
+			neverFits:              true,
+			fastFailFits:           new(true),
+			wantAdmittedAtFastFail: [][]string{{}},
+			wantInterrupted:        false,
+			wantTargets:            []string{"/a1", "/a2", "/a3"},
+			wantAdmittedAfter:      []string{},
+		},
+		"without fast fail, the PreemptionLimit blocking the candidates of the QuotaFeasibleAndInsufficientTopology trigger is reported": {
+			config: &topologyTriggerConfig,
+			admitted: []kueue.Workload{
+				*unitWl.Clone().Name("a2").SimpleReserveQuota("a", "default", now).Obj(),
+				*unitWl.Clone().Name("a3").SimpleReserveQuota("a", "default", now).Obj(),
+			},
+			// Needs 1 CPU, which is free, so only the
+			// QuotaFeasibleAndInsufficientTopology trigger applies. The limit
+			// blocks its candidates a2 and a3.
+			preemptor:         unitWl.Clone().Name("a_incoming").Label("preemption-tier", "5").Obj(),
+			neverFits:         true,
+			zeroLimit:         true,
+			wantInterrupted:   false,
+			wantTargets:       []string{},
+			wantAdmittedAfter: []string{"/a2", "/a3"},
+			wantBlockingLimit: true,
+		},
+		"fast fail skips the candidates blocked by a PreemptionLimit, without reporting the limit, when the preemptor does not fit without all of them": {
+			config: &topologyTriggerConfig,
+			admitted: []kueue.Workload{
+				*unitWl.Clone().Name("a2").SimpleReserveQuota("a", "default", now).Obj(),
+				*unitWl.Clone().Name("a3").SimpleReserveQuota("a", "default", now).Obj(),
+			},
+			// As above, but the fit check runs with a2 and a3 removed, although
+			// the limit blocks them. Lifting the limit would not make the
+			// preemptor fit, so the limit is not reported.
+			preemptor:              unitWl.Clone().Name("a_incoming").Label("preemption-tier", "5").Obj(),
+			neverFits:              true,
+			zeroLimit:              true,
+			fastFailFits:           new(false),
+			wantAdmittedAtFastFail: [][]string{{}},
+			wantInterrupted:        false,
+			wantTargets:            []string{},
+			wantAdmittedAfter:      []string{"/a2", "/a3"},
+			wantBlockingLimit:      false,
+		},
+		"fast fail reports the PreemptionLimit blocking the candidates when the preemptor fits without all of them": {
+			config: &topologyTriggerConfig,
+			admitted: []kueue.Workload{
+				*unitWl.Clone().Name("a2").SimpleReserveQuota("a", "default", now).Obj(),
+				*unitWl.Clone().Name("a3").SimpleReserveQuota("a", "default", now).Obj(),
+			},
+			preemptor:              unitWl.Clone().Name("a_incoming").Label("preemption-tier", "5").Obj(),
+			neverFits:              true,
+			zeroLimit:              true,
+			fastFailFits:           new(true),
+			wantAdmittedAtFastFail: [][]string{{}},
+			wantInterrupted:        false,
+			wantTargets:            []string{},
+			wantAdmittedAfter:      []string{"/a2", "/a3"},
+			wantBlockingLimit:      true,
+		},
+		"fast fail check does not run for a single candidate": {
+			config: &topologyTriggerConfig,
+			admitted: []kueue.Workload{
+				*unitWl.Clone().Name("a1").Label("preemption-tier", "1").SimpleReserveQuota("a", "default", now).Obj(),
+				*unitWl.Clone().Name("a2").SimpleReserveQuota("a", "default", now).Obj(),
+			},
+			// Needs 1 CPU: a2 is the only candidate of the topology trigger, so
+			// yielding it leads the caller to the same fit check.
+			preemptor:         unitWl.Clone().Name("a_incoming").Label("preemption-tier", "5").Obj(),
+			neverFits:         true,
+			fastFailFits:      new(false),
+			wantInterrupted:   false,
+			wantTargets:       []string{"/a1", "/a2"},
+			wantAdmittedAfter: []string{},
+		},
+		"fast fail check does not run while the quota does not fit": {
+			config: &topologyTriggerConfig,
+			admitted: []kueue.Workload{
+				*unitWl.Clone().Name("a1").Label("preemption-tier", "1").SimpleReserveQuota("a", "default", now).Obj(),
+				*unitWl.Clone().Name("a2").SimpleReserveQuota("a", "default", now).Obj(),
+				*unitWl.Clone().Name("a3").SimpleReserveQuota("a", "default", now).Obj(),
+			},
+			// Needs 2 CPUs: the Always trigger yields a1, which doesn't free enough
+			// quota, so the QuotaFeasibleAndInsufficientTopology trigger is not reached.
+			preemptor:         unitWl.Clone().Name("a_incoming").Label("preemption-tier", "5").Request(corev1.ResourceCPU, "2").Obj(),
+			fastFailFits:      new(false),
+			wantInterrupted:   false,
+			wantTargets:       []string{"/a1"},
+			wantAdmittedAfter: []string{"/a2", "/a3"},
+		},
+		"fast fail check does not run for the InsufficientQuota trigger": {
+			config: &multiTriggerConfig,
+			admitted: []kueue.Workload{
+				*unitWl.Clone().Name("a1").SimpleReserveQuota("a", "default", now).Obj(),
+				*unitWl.Clone().Name("a2").SimpleReserveQuota("a", "default", now).Obj(),
+				*unitWl.Clone().Name("a3").SimpleReserveQuota("a", "default", now).Obj(),
+			},
+			// Needs 3 CPUs out of the fully used quota of 3: the InsufficientQuota
+			// trigger yields all the workloads one by one.
+			preemptor:         unitWl.Clone().Name("a_incoming").Label("preemption-tier", "5").Request(corev1.ResourceCPU, "3").Obj(),
+			fastFailFits:      new(false),
+			wantInterrupted:   true,
+			wantTargets:       []string{"/a1", "/a2", "/a3"},
+			wantAdmittedAfter: []string{},
+		},
 	}
 
 	for name, tc := range cases {
@@ -1272,11 +1416,37 @@ func TestPreemptionEvaluatorFindCandidates(t *testing.T) {
 			preemptor.ClusterQueue = "a"
 			var evaluator *PreemptionEvaluator
 			if tc.config != nil {
-				evaluator = NewPreemptionEvaluator(ctx, log, testingclock.NewFakeClock(now), *tc.config, nil, preemptor, candidatesByName)
+				var preemptionLimiter *limits.PreemptionLimiter
+				if tc.zeroLimit {
+					tracker := limits.NewPreemptionLimitTracker()
+					tracker.Sync(utiltestingalpha.MakePreemptionLimit("global", kueuealpha.GlobalLimitAggregation).
+						UID("global-uid").WindowSeconds(60).Limit(0).Obj())
+					preemptionLimiter, err = limits.NewPreemptionLimiter(log, tracker.Snapshot(now), tc.config, preemptexpectations.New())
+					if err != nil {
+						t.Fatalf("unexpected error while building the PreemptionLimiter: %v", err)
+					}
+				}
+				evaluator = NewPreemptionEvaluator(ctx, log, testingclock.NewFakeClock(now), *tc.config, preemptionLimiter, preemptor, candidatesByName)
 			}
 			requestedCPU := preemptor.TotalRequests[0].Requests.ResourceValue(corev1.ResourceCPU)
 			quotaFits := func() bool {
 				return snapshot.ClusterQueue("a").Available(fr).Cmp(requestedCPU) >= 0
+			}
+			admitted := func() []string {
+				keys := make([]string, 0, len(snapshot.ClusterQueue("a").Workloads))
+				for key := range snapshot.ClusterQueue("a").Workloads {
+					keys = append(keys, string(key))
+				}
+				slices.Sort(keys)
+				return keys
+			}
+			var gotAdmittedAtFastFail [][]string
+			var opts []FindCandidatesOption
+			if tc.fastFailFits != nil {
+				opts = append(opts, WithTopologyFastFail(func() bool {
+					gotAdmittedAtFastFail = append(gotAdmittedAtFastFail, admitted())
+					return *tc.fastFailFits
+				}))
 			}
 
 			// When
@@ -1285,7 +1455,7 @@ func TestPreemptionEvaluatorFindCandidates(t *testing.T) {
 			gotInterrupted := evaluator.FindCandidates(snapshot, sets.New(fr), quotaFits, func(target *policy.Target) bool {
 				gotTargets = append(gotTargets, string(workload.Key(target.WorkloadInfo.Obj)))
 				return tc.neverFits || !quotaFits()
-			})
+			}, opts...)
 
 			// Then
 			if gotInterrupted != tc.wantInterrupted {
@@ -1293,6 +1463,17 @@ func TestPreemptionEvaluatorFindCandidates(t *testing.T) {
 			}
 			if diff := cmp.Diff(tc.wantTargets, gotTargets, cmpopts.EquateEmpty()); diff != "" {
 				t.Errorf("FindCandidates() targets (-want,+got):\n%s", diff)
+			}
+			if diff := cmp.Diff(tc.wantAdmittedAtFastFail, gotAdmittedAtFastFail, cmpopts.EquateEmpty()); diff != "" {
+				t.Errorf("Workloads admitted during the fast fail checks (-want,+got):\n%s", diff)
+			}
+			if gotBlockingLimit := evaluator.BlockingLimit() != nil; gotBlockingLimit != tc.wantBlockingLimit {
+				t.Errorf("BlockingLimit() reported a limit = %v, want %v", gotBlockingLimit, tc.wantBlockingLimit)
+			}
+			if tc.wantAdmittedAfter != nil {
+				if diff := cmp.Diff(tc.wantAdmittedAfter, admitted(), cmpopts.EquateEmpty()); diff != "" {
+					t.Errorf("Workloads admitted after FindCandidates() (-want,+got):\n%s", diff)
+				}
 			}
 		})
 	}

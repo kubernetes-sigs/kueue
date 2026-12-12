@@ -883,6 +883,27 @@ func workloadFits(ctx context.Context, preemptionCtx *preemptionCtx, allowBorrow
 	return workloadQuotaFits(preemptionCtx, allowBorrowing) && workloadTopologyFits(ctx, preemptionCtx)
 }
 
+// topologyFastFail returns the option which makes the configurable evaluator skip
+// the topology candidates which cannot help. With the
+// ConfigurablePreemptionsTopologyMonotonicFastFail feature gate, it applies when
+// the topology fit of the workload is evidently monotonic. The
+// ConfigurablePreemptionsTopologyGeneralFastFail feature gate extends it to every
+// workload.
+func topologyFastFail(ctx context.Context, preemptionCtx *preemptionCtx, allowBorrowing bool) []configurable.FindCandidatesOption {
+	if !features.Enabled(features.ConfigurablePreemptionsTopologyMonotonicFastFail) {
+		return nil
+	}
+	if !features.Enabled(features.ConfigurablePreemptionsTopologyGeneralFastFail) &&
+		!preemptionCtx.preemptorCQ.TopologyFitIsEvidentlyMonotonic(&preemptionCtx.preemptor, preemptionCtx.tasRequests, preemptionCtx.snapshot.DRAChecker) {
+		return nil
+	}
+	return []configurable.FindCandidatesOption{
+		configurable.WithTopologyFastFail(func() bool {
+			return workloadFits(ctx, preemptionCtx, allowBorrowing)
+		}),
+	}
+}
+
 // workloadQuotaFits determines if the quota requested by the workload is available in
 // the ClusterQueue and its cohort, if it belongs to one.
 func workloadQuotaFits(preemptionCtx *preemptionCtx, allowBorrowing bool) bool {

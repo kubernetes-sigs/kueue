@@ -146,6 +146,7 @@ func fairPreemptionStrategy(
 				preemptionCtx.frsNeedPreemption,
 				func() bool { return workloadQuotaFits(preemptionCtx, allowBorrowing) },
 				yieldAndRecord,
+				topologyFastFail(ctx, preemptionCtx, allowBorrowing)...,
 			)
 			cont = !interrupted
 		}

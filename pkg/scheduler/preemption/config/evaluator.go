@@ -185,7 +185,12 @@ func (p *PreemptionEvaluator) FindCandidates(
 	frsNeedPreemption sets.Set[resources.FlavorResource],
 	workloadQuotaFits func() bool,
 	yield func(*policy.Target) bool,
+	opts ...FindCandidatesOption,
 ) (interrupted bool) {
+	var options findCandidatesOptions
+	for _, opt := range opts {
+		opt(&options)
+	}
 	yield = policy.YieldFromSnapshot(snapshot, yield)
 
 	if !p.HasRules() {
@@ -225,12 +230,68 @@ func (p *PreemptionEvaluator) FindCandidates(
 		if err != nil {
 			return
 		}
+		if !p.mayFitWithoutCandidates(snapshot, candidates, options.workloadFits) {
+			p.log.V(5).Info("Skipping the candidates of the topology trigger, as the preemptor does not fit even without all of them",
+				"trigger", kueuealpha.QuotaFeasibleAndInsufficientTopology, "candidatesCount", len(candidates))
+			return
+		}
 		if p.iterateOverCandidates(snapshot, candidates, budget, yield) {
 			return true
 		}
 	}
 
 	return
+}
+
+// FindCandidatesOption configures a single FindCandidates call.
+type FindCandidatesOption func(*findCandidatesOptions)
+
+type findCandidatesOptions struct {
+	workloadFits func() bool
+}
+
+// WithTopologyFastFail makes FindCandidates skip the candidates of the
+// QuotaFeasibleAndInsufficientTopology trigger when workloadFits reports that the
+// preemptor does not fit even with all of them removed from the snapshot.
+//
+// Callers must only pass this option when the topology fit of the preemptor is
+// evidently monotonic, or when missing a preemption is acceptable. See
+// https://github.com/kubernetes-sigs/kueue/tree/main/keps/13396-configurable-preemptions#skipping-topology-candidates-that-cannot-help
+func WithTopologyFastFail(workloadFits func() bool) FindCandidatesOption {
+	return func(o *findCandidatesOptions) {
+		o.workloadFits = workloadFits
+	}
+}
+
+// mayFitWithoutCandidates returns false only if workloadFits reports that the
+// preemptor does not fit once all the candidates are removed from the snapshot.
+// The snapshot is restored before returning.
+//
+// The check is skipped, returning true, when workloadFits is nil, and when a
+// single candidate leads the caller to the very same fit check.
+//
+// The check ignores PreemptionLimits: it considers the state with all the
+// candidates removed, even if the limits do not allow reaching that state.
+// Thus, when the fit is monotonic, a negative answer means that no subset of
+// the candidates makes the preemptor fit, with or without the limits. The
+// Workload is then not reported as blocked by a PreemptionLimit.
+func (p *PreemptionEvaluator) mayFitWithoutCandidates(
+	snapshot *schdcache.Snapshot,
+	candidates []*configurableCandidate,
+	workloadFits func() bool,
+) bool {
+	if workloadFits == nil || len(candidates) < 2 {
+		return true
+	}
+	for _, candidate := range candidates {
+		snapshot.RemoveWorkload(candidate.WlInfo)
+	}
+	defer func() {
+		for _, candidate := range candidates {
+			snapshot.AddWorkload(candidate.WlInfo)
+		}
+	}()
+	return workloadFits()
 }
 
 func (p *PreemptionEvaluator) iterateOverCandidates(
