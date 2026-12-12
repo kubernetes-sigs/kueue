@@ -18,18 +18,22 @@ package queue
 
 import (
 	"context"
+	"fmt"
 	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
 
+	"github.com/google/go-cmp/cmp"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 
 	configapi "sigs.k8s.io/kueue/apis/config/v1beta2"
 	kueue "sigs.k8s.io/kueue/apis/kueue/v1beta2"
+	"sigs.k8s.io/kueue/pkg/controller/core/indexer"
 	utiltesting "sigs.k8s.io/kueue/pkg/util/testing"
 	utiltestingapi "sigs.k8s.io/kueue/pkg/util/testing/v1beta2"
 	"sigs.k8s.io/kueue/pkg/workload"
@@ -150,6 +154,7 @@ func TestInadmissibleRequeueCohortPartialProgress(t *testing.T) {
 	ctx, _ := utiltesting.ContextWithLog(t)
 	reads := map[string]int{}
 	cl := utiltesting.NewClientBuilder().WithObjects(utiltesting.MakeNamespace("ns-a"), utiltesting.MakeNamespace("ns-b")).
+		WithIndex(&corev1.LimitRange{}, indexer.LimitRangeHasContainerOrPodType, indexer.IndexLimitRangeHasContainerOrPodType).
 		WithInterceptorFuncs(interceptor.Funcs{
 			Get: func(ctx context.Context, delegate client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
 				if _, ok := obj.(*corev1.Namespace); ok {
@@ -166,7 +171,8 @@ func TestInadmissibleRequeueCohortPartialProgress(t *testing.T) {
 	m := NewManager(cl, nil, r)
 	addInadmissibleTestQueue(ctx, t, m, "cq-a", "lq-a", "ns-a", "shared")
 	addInadmissibleTestQueue(ctx, t, m, "cq-b", "lq-b", "ns-b", "shared")
-	wlA := addInadmissibleTestWorkload(ctx, t, m, cl, "cq-a", "lq-a", "ns-a", "wl-a")
+	addInadmissibleTestWorkload(ctx, t, m, cl, "cq-a", "lq-a", "ns-a", "wl-a")
+	addInadmissibleTestWorkload(ctx, t, m, cl, "cq-a", "lq-a", "ns-a", "wl-a2")
 	wlB := addInadmissibleTestWorkload(ctx, t, m, cl, "cq-b", "lq-b", "ns-b", "wl-b")
 
 	req := requeueRequest{Cohort: "shared"}
@@ -174,15 +180,18 @@ func TestInadmissibleRequeueCohortPartialProgress(t *testing.T) {
 	if got := m.getClusterQueue("cq-b").workloads.GetActive(workload.Key(wlB)); got == nil {
 		t.Error("successful Cohort child must advance despite a failing neighbor")
 	}
-	if got := m.getClusterQueue("cq-a").workloads.GetInadmissible(workload.Key(wlA)); got == nil {
-		t.Error("failed child should remain inadmissible until retry")
+	if got := reads["ns-a"]; got != 1 {
+		t.Errorf("Namespace reads after failure = %d, want 1", got)
+	}
+	if active, inadmissible := m.getClusterQueue("cq-a").Pending(); active != 0 || inadmissible != 2 {
+		t.Errorf("Failed child has %d active and %d inadmissible workloads, want 0 and 2", active, inadmissible)
 	}
 	if got := r.queue.NumRequeues(req); got != 1 {
 		t.Errorf("partially failed Cohort: NumRequeues = %d, want 1", got)
 	}
 	r.reconcile(ctx, req)
-	if got := m.getClusterQueue("cq-a").workloads.GetActive(workload.Key(wlA)); got == nil {
-		t.Error("failed Cohort child was not retried")
+	if active, inadmissible := m.getClusterQueue("cq-a").Pending(); active != 2 || inadmissible != 0 {
+		t.Errorf("Retried child has %d active and %d inadmissible workloads, want 2 and 0", active, inadmissible)
 	}
 	if got := r.queue.NumRequeues(req); got != 0 {
 		t.Errorf("successful Cohort retry: NumRequeues = %d, want 0", got)
@@ -259,5 +268,94 @@ func TestInadmissibleRequeueMissingNamespaceRetries(t *testing.T) {
 	}
 	if got := m.getClusterQueue("cq").workloads.GetActive(workload.Key(wl)); got == nil {
 		t.Error("Workload was not activated after Namespace became visible")
+	}
+}
+
+func TestInadmissibleRequeueSharedNamespace(t *testing.T) {
+	ctx, _ := utiltesting.ContextWithLog(t)
+	ns := utiltesting.MakeNamespace("ns")
+	reads := 0
+	cl := utiltesting.NewClientBuilder().WithObjects(ns).
+		WithIndex(&corev1.LimitRange{}, indexer.LimitRangeHasContainerOrPodType, indexer.IndexLimitRangeHasContainerOrPodType).
+		WithInterceptorFuncs(interceptor.Funcs{
+			Get: func(ctx context.Context, delegate client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+				if _, ok := obj.(*corev1.Namespace); ok {
+					reads++
+				}
+				return delegate.Get(ctx, key, obj, opts...)
+			},
+		}).Build()
+	r := NewRequeuer()
+	defer r.queue.ShutDown()
+	m := NewManager(cl, nil, r)
+	m.AddOrUpdateCohort(ctx, utiltestingapi.MakeCohort("child").Parent("root").Obj())
+	addInadmissibleTestQueue(ctx, t, m, "cq-a", "lq-a", "ns", "root")
+	addInadmissibleTestQueue(ctx, t, m, "cq-b", "lq-b", "ns", "child")
+	cqB := utiltestingapi.MakeClusterQueue("cq-b").Cohort("child").
+		NamespaceSelector(&metav1.LabelSelector{MatchLabels: map[string]string{"team": "blue"}}).Obj()
+	if err := m.UpdateClusterQueue(cqB, false); err != nil {
+		t.Fatal(err)
+	}
+	a := addInadmissibleTestWorkload(ctx, t, m, cl, "cq-a", "lq-a", "ns", "a")
+	b := addInadmissibleTestWorkload(ctx, t, m, cl, "cq-b", "lq-b", "ns", "b")
+
+	req := requeueRequest{Cohort: "root"}
+	r.reconcile(ctx, req)
+	if reads != 1 {
+		t.Errorf("Namespace reads across the cohort tree = %d, want 1", reads)
+	}
+	want := map[kueue.ClusterQueueReference][]workload.Reference{"cq-a": {workload.Key(a)}}
+	if diff := cmp.Diff(want, m.Dump()); diff != "" {
+		t.Errorf("Active workloads before label change (-want +got):\n%s", diff)
+	}
+
+	ns.Labels = map[string]string{"team": "blue"}
+	if err := cl.Update(ctx, ns); err != nil {
+		t.Fatal(err)
+	}
+	r.reconcile(ctx, req)
+	want["cq-b"] = []workload.Reference{workload.Key(b)}
+	if diff := cmp.Diff(want, m.Dump()); diff != "" {
+		t.Errorf("Active workloads after label change (-want +got):\n%s", diff)
+	}
+}
+
+func BenchmarkInadmissibleRequeue(b *testing.B) {
+	for _, numNamespaces := range []int{10, 5000} {
+		b.Run(fmt.Sprintf("%d-namespaces", numNamespaces), func(b *testing.B) {
+			ctx, log := utiltesting.ContextWithLog(b)
+			namespaces := make(map[string]*corev1.Namespace, numNamespaces)
+			for i := range numNamespaces {
+				name := fmt.Sprintf("ns-%d", i)
+				namespaces[name] = utiltesting.MakeNamespaceWrapper(name).Label("team", "blue").Obj()
+			}
+			reads := 0
+			cl := utiltesting.NewClientBuilder().WithInterceptorFuncs(interceptor.Funcs{
+				Get: func(_ context.Context, _ client.WithWatch, key client.ObjectKey, obj client.Object, _ ...client.GetOption) error {
+					reads++
+					namespaces[key.Name].DeepCopyInto(obj.(*corev1.Namespace))
+					return nil
+				},
+			}).Build()
+			r := NewRequeuer()
+			defer r.queue.ShutDown()
+			m := NewManager(cl, nil, r)
+			// Keep the same workloads inadmissible so each pass measures only the scan.
+			cq := utiltestingapi.MakeClusterQueue("cq").
+				NamespaceSelector(&metav1.LabelSelector{MatchLabels: map[string]string{"team": "red"}}).Obj()
+			if err := m.AddClusterQueue(ctx, cq); err != nil {
+				b.Fatal(err)
+			}
+			q := m.getClusterQueue("cq")
+			for i := range 5000 {
+				wl := utiltestingapi.MakeWorkload(fmt.Sprintf("wl-%d", i), fmt.Sprintf("ns-%d", i%numNamespaces)).Obj()
+				q.workloads.InsertInadmissible(workload.Key(wl), workload.NewInfo(log, wl))
+			}
+			b.ReportAllocs()
+			for b.Loop() {
+				requeueWorkloadsCQ(ctx, m, "cq")
+			}
+			b.ReportMetric(float64(reads)/float64(b.N), "reads/op")
+		})
 	}
 }
