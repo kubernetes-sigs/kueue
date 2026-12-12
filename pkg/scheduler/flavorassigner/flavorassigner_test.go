@@ -5541,6 +5541,150 @@ func TestAssignFlavors(t *testing.T) {
 	}
 }
 
+// A PodSet whose requests are all skipped by flavor assignment gets no flavors.
+// That must not stop the assignment: the PodSets after it still get their
+// flavors and count against the quota, whatever the PodSet order.
+func TestAssignFlavors_PodSetWithOnlySkippedResources(t *testing.T) {
+	const gpu corev1.ResourceName = "example.com/gpu"
+	const other corev1.ResourceName = "example.com/other"
+	resourceFlavors := map[kueue.ResourceFlavorReference]*kueue.ResourceFlavor{
+		"default": utiltestingapi.MakeResourceFlavor("default").Obj(),
+	}
+	head := *utiltestingapi.MakePodSet("head", 1).Request(corev1.ResourceCPU, "1").Obj()
+	headZeroOther := *utiltestingapi.MakePodSet("head", 1).Request(other, "0").Obj()
+	workers := *utiltestingapi.MakePodSet("workers", 3).Request(gpu, "4").Obj()
+
+	cases := map[string]struct {
+		strategy    configapi.QuotaCheckStrategy
+		gpuQuota    string
+		podSets     []kueue.PodSet
+		wantMode    FlavorAssignmentMode
+		wantPodSets []PodSetAssignment
+		wantUsage   resources.FlavorResourceQuantities
+	}{
+		"IgnoreUndeclared, head with only undeclared cpu comes first": {
+			strategy: configapi.QuotaCheckIgnoreUndeclared,
+			gpuQuota: "12",
+			podSets:  []kueue.PodSet{head, workers},
+			wantMode: Fit,
+			wantPodSets: []PodSetAssignment{
+				{
+					Name:     "head",
+					Count:    1,
+					Requests: corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("1")},
+				},
+				{
+					Name:     "workers",
+					Count:    3,
+					Flavors:  ResourceAssignment{gpu: {Name: "default", Mode: Fit}},
+					Requests: corev1.ResourceList{gpu: resource.MustParse("12")},
+				},
+			},
+			wantUsage: resources.FlavorResourceQuantities{{Flavor: "default", Resource: gpu}: resources.NewAmount(12)},
+		},
+		"IgnoreUndeclared, head first, workers exceed quota": {
+			strategy: configapi.QuotaCheckIgnoreUndeclared,
+			gpuQuota: "4",
+			podSets:  []kueue.PodSet{head, workers},
+			wantMode: NoFit,
+			wantPodSets: []PodSetAssignment{
+				{
+					Name:     "head",
+					Count:    1,
+					Requests: corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("1")},
+				},
+				{
+					Name:     "workers",
+					Count:    3,
+					Requests: corev1.ResourceList{gpu: resource.MustParse("12")},
+				},
+			},
+		},
+		"IgnoreUndeclared, head last (control)": {
+			strategy: configapi.QuotaCheckIgnoreUndeclared,
+			gpuQuota: "12",
+			podSets:  []kueue.PodSet{workers, head},
+			wantMode: Fit,
+			wantPodSets: []PodSetAssignment{
+				{
+					Name:     "workers",
+					Count:    3,
+					Flavors:  ResourceAssignment{gpu: {Name: "default", Mode: Fit}},
+					Requests: corev1.ResourceList{gpu: resource.MustParse("12")},
+				},
+				{
+					Name:     "head",
+					Count:    1,
+					Requests: corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("1")},
+				},
+			},
+			wantUsage: resources.FlavorResourceQuantities{{Flavor: "default", Resource: gpu}: resources.NewAmount(12)},
+		},
+		"BlockUndeclared, head with only a zero-quantity undeclared resource comes first": {
+			strategy: configapi.QuotaCheckBlockUndeclared,
+			gpuQuota: "12",
+			podSets:  []kueue.PodSet{headZeroOther, workers},
+			wantMode: Fit,
+			wantPodSets: []PodSetAssignment{
+				{
+					Name:     "head",
+					Count:    1,
+					Requests: corev1.ResourceList{other: resource.MustParse("0")},
+				},
+				{
+					Name:     "workers",
+					Count:    3,
+					Flavors:  ResourceAssignment{gpu: {Name: "default", Mode: Fit}},
+					Requests: corev1.ResourceList{gpu: resource.MustParse("12")},
+				},
+			},
+			wantUsage: resources.FlavorResourceQuantities{{Flavor: "default", Resource: gpu}: resources.NewAmount(12)},
+		},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			ctx, log := utiltesting.ContextWithLog(t)
+			features.SetFeatureGateDuringTest(t, features.QuotaCheckStrategy, true)
+			cq := utiltestingapi.MakeClusterQueue("cq-a").
+				ResourceGroup(*utiltestingapi.MakeFlavorQuotas("default").Resource(gpu, tc.gpuQuota).Obj()).
+				Obj()
+			cache := schdcache.New(utiltesting.NewFakeClient())
+			if err := cache.AddClusterQueue(ctx, cq); err != nil {
+				t.Fatalf("Failed to add CQ to cache: %v", err)
+			}
+			for _, rf := range resourceFlavors {
+				cache.AddOrUpdateResourceFlavor(log, rf)
+			}
+			snapshot, err := cache.Snapshot(ctx)
+			if err != nil {
+				t.Fatalf("unexpected error while building snapshot: %v", err)
+			}
+			cqSnapshot := snapshot.ClusterQueue(kueue.ClusterQueueReference(cq.Name))
+			wlInfo := workload.NewInfo(log, utiltestingapi.MakeWorkload("wl", "default").PodSets(tc.podSets...).Obj())
+
+			got := New(wlInfo, cqSnapshot, resourceFlavors, false, &testOracle{}, nil,
+				tc.strategy, resources.NewResourceFormatter(), 0).AssignFlavors(ctx, log, nil)
+
+			if mode := got.RepresentativeMode(); mode != tc.wantMode {
+				t.Errorf("RepresentativeMode() = %v, want %v", mode, tc.wantMode)
+			}
+			if diff := cmp.Diff(tc.wantPodSets, got.PodSets,
+				cmpopts.EquateEmpty(),
+				cmpopts.IgnoreUnexported(FlavorAssignment{}),
+				cmpopts.IgnoreFields(PodSetAssignment{}, "Status", "FlavorAssignmentAttempts"),
+			); diff != "" {
+				t.Errorf("Unexpected PodSet assignments (-want,+got):\n%s", diff)
+			}
+			if tc.wantMode == Fit {
+				gotUsage := got.Usage.Quota.Assigned
+				if diff := cmp.Diff(tc.wantUsage, gotUsage); diff != "" {
+					t.Errorf("Unexpected quota usage (-want,+got):\n%s", diff)
+				}
+			}
+		})
+	}
+}
+
 // withSpareTolerationCapacity leaves room past len in the PodSet's tolerations,
 // where an append to them would write without reallocating.
 func withSpareTolerationCapacity(ps kueue.PodSet) kueue.PodSet {
