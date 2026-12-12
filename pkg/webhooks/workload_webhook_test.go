@@ -17,7 +17,6 @@ limitations under the License.
 package webhooks
 
 import (
-	"slices"
 	"testing"
 	"time"
 
@@ -2189,10 +2188,11 @@ func TestValidateWorkloadUpdateScaleDownMinCount(t *testing.T) {
 		newCount              int32
 		newMinCount           *int32
 		disablePartialScaleUp bool
-		nonElastic            bool
+		oldNonElastic         bool
+		newNonElastic         bool
 		quotaReservedOnly     bool
 		changeTemplate        bool
-		wantImmutable         bool
+		wantErr               field.ErrorList
 	}{
 		"cap minimum at the new count": {
 			oldMinCount: new(int32(4)),
@@ -2205,55 +2205,88 @@ func TestValidateWorkloadUpdateScaleDownMinCount(t *testing.T) {
 			newMinCount: new(int32(0)),
 		},
 		"reject changing the minimum without scaling down": {
-			oldMinCount:   new(int32(4)),
-			newCount:      4,
-			newMinCount:   new(int32(1)),
-			wantImmutable: true,
+			oldMinCount: new(int32(4)),
+			newCount:    4,
+			newMinCount: new(int32(1)),
+			wantErr: field.ErrorList{
+				field.Invalid(field.NewPath("spec", "podSets", "0"), nil, ""),
+			},
 		},
 		"reject lowering the minimum below the new count": {
-			oldMinCount:   new(int32(4)),
-			newCount:      2,
-			newMinCount:   new(int32(1)),
-			wantImmutable: true,
+			oldMinCount: new(int32(4)),
+			newCount:    2,
+			newMinCount: new(int32(1)),
+			wantErr: field.ErrorList{
+				field.Invalid(field.NewPath("spec", "podSets", "0"), nil, ""),
+			},
 		},
 		"reject increasing the minimum to the new count": {
-			oldMinCount:   new(int32(2)),
-			newCount:      3,
-			newMinCount:   new(int32(3)),
-			wantImmutable: true,
+			oldMinCount: new(int32(2)),
+			newCount:    3,
+			newMinCount: new(int32(3)),
+			wantErr: field.ErrorList{
+				field.Invalid(field.NewPath("spec", "podSets", "0"), nil, ""),
+			},
 		},
 		"reject removing the minimum": {
-			oldMinCount:   new(int32(4)),
-			newCount:      1,
-			wantImmutable: true,
+			oldMinCount: new(int32(4)),
+			newCount:    1,
+			wantErr: field.ErrorList{
+				field.Invalid(field.NewPath("spec", "podSets", "0"), nil, ""),
+			},
 		},
 		"reject changing the template during scale-down": {
 			oldMinCount:    new(int32(4)),
 			newCount:       1,
 			newMinCount:    new(int32(1)),
 			changeTemplate: true,
-			wantImmutable:  true,
+			wantErr: field.ErrorList{
+				field.Invalid(field.NewPath("spec", "podSets", "0"), nil, ""),
+			},
 		},
-		"reject capping a stored minimum with partial scale-up disabled": {
+		"reject minCount and lowering minimum with partial scale-up disabled": {
 			oldMinCount:           new(int32(4)),
 			newCount:              1,
 			newMinCount:           new(int32(1)),
 			disablePartialScaleUp: true,
-			wantImmutable:         true,
+			wantErr: field.ErrorList{
+				field.Invalid(field.NewPath("spec", "podSets"), nil, ""),
+				field.Invalid(field.NewPath("spec", "podSets", "0"), nil, ""),
+			},
 		},
 		"reject capping a non-elastic workload minimum": {
 			oldMinCount:   new(int32(4)),
 			newCount:      1,
 			newMinCount:   new(int32(1)),
-			nonElastic:    true,
-			wantImmutable: true,
+			oldNonElastic: true,
+			newNonElastic: true,
+			wantErr: field.ErrorList{
+				field.Invalid(field.NewPath("spec", "podSets", "0"), nil, ""),
+			},
 		},
-		"reject capping the minimum before admission checks pass": {
+		"cap minimum before admission checks pass": {
 			oldMinCount:       new(int32(4)),
 			newCount:          1,
 			newMinCount:       new(int32(1)),
 			quotaReservedOnly: true,
-			wantImmutable:     true,
+		},
+		"reject capping the minimum of a workload that becomes elastic": {
+			oldMinCount:   new(int32(4)),
+			newCount:      1,
+			newMinCount:   new(int32(1)),
+			oldNonElastic: true,
+			wantErr: field.ErrorList{
+				field.Invalid(field.NewPath("spec", "podSets", "0"), nil, ""),
+			},
+		},
+		"reject capping the minimum of a workload that stops being elastic": {
+			oldMinCount:   new(int32(4)),
+			newCount:      1,
+			newMinCount:   new(int32(1)),
+			newNonElastic: true,
+			wantErr: field.ErrorList{
+				field.Invalid(field.NewPath("spec", "podSets", "0"), nil, ""),
+			},
 		},
 	}
 	for name, tc := range testCases {
@@ -2267,7 +2300,7 @@ func TestValidateWorkloadUpdateScaleDownMinCount(t *testing.T) {
 				PodSets(*utiltestingapi.MakePodSet("workers", 4).Obj()).
 				ReserveQuotaAt(utiltestingapi.MakeAdmission("cluster-queue").
 					PodSets(kueue.PodSetAssignment{Name: "workers", Count: new(int32(4))}).Obj(), now)
-			if !tc.nonElastic {
+			if !tc.oldNonElastic {
 				workloadBuilder.Annotation(workloadslicing.EnabledAnnotationKey, workloadslicing.EnabledAnnotationValue)
 			}
 			if !tc.quotaReservedOnly {
@@ -2278,22 +2311,18 @@ func TestValidateWorkloadUpdateScaleDownMinCount(t *testing.T) {
 			after := before.DeepCopy()
 			after.Spec.PodSets[0].Count = tc.newCount
 			after.Spec.PodSets[0].MinCount = tc.newMinCount
+			if tc.newNonElastic {
+				delete(after.Annotations, workloadslicing.EnabledAnnotationKey)
+			} else {
+				metav1.SetMetaDataAnnotation(&after.ObjectMeta, workloadslicing.EnabledAnnotationKey, workloadslicing.EnabledAnnotationValue)
+			}
 			if tc.changeTemplate {
 				after.Spec.PodSets[0].Template.Annotations = map[string]string{"example.com/changed": "true"}
 			}
 
 			gotErr := ValidateWorkloadUpdate(after, before)
-			if !tc.wantImmutable {
-				if len(gotErr) != 0 {
-					t.Errorf("ValidateWorkloadUpdate() errors = %v, want none", gotErr)
-				}
-				return
-			}
-			if !slices.ContainsFunc(gotErr, func(err *field.Error) bool {
-				return err.Type == field.ErrorTypeInvalid && err.Field == "spec.podSets.0" &&
-					err.Detail == apivalidation.FieldImmutableErrorMsg
-			}) {
-				t.Errorf("ValidateWorkloadUpdate() errors = %v, want immutable spec.podSets.0", gotErr)
+			if diff := cmp.Diff(tc.wantErr, gotErr, cmpopts.IgnoreFields(field.Error{}, "Detail", "BadValue")); diff != "" {
+				t.Errorf("ValidateWorkloadUpdate() mismatch (-want +got):\n%s", diff)
 			}
 		})
 	}

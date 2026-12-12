@@ -359,6 +359,39 @@ func TestReconcileGenericJob(t *testing.T) {
 				GenerateWorkloadNameWithExtra(testJobName, types.UID(testJobName), testGVK, "7-scale-up-probe-3"),
 			},
 		},
+		"elastic job with the partial scale-up strategy creates a workload with the strategy annotation": {
+			featureGates: map[featuregate.Feature]bool{
+				features.ElasticJobsViaWorkloadSlicesWithPartialReplicaScaleUp: true,
+			},
+			req:     baseReq,
+			job:     elasticJob.DeepCopy(),
+			podSets: basePodSets,
+			wantWorkloads: []kueue.Workload{
+				*baseWl.Clone().Name("job-test-job-3991b").
+					Annotations(map[string]string{
+						workloadslicing.EnabledAnnotationKey:                  workloadslicing.EnabledAnnotationValue,
+						kueue.WorkloadSliceNameAnnotation:                     "job-test-job-3991b",
+						kueueconstants.ElasticJobScaleUpStrategyAnnotationKey: kueueconstants.ElasticJobScaleUpStrategyPartial,
+					}).
+					Obj(),
+			},
+		},
+		"elastic job with the partial scale-up strategy creates a workload without the strategy annotation when the feature is disabled": {
+			featureGates: map[featuregate.Feature]bool{
+				features.ElasticJobsViaWorkloadSlicesWithPartialReplicaScaleUp: false,
+			},
+			req:     baseReq,
+			job:     elasticJob.DeepCopy(),
+			podSets: basePodSets,
+			wantWorkloads: []kueue.Workload{
+				*baseWl.Clone().Name("job-test-job-3991b").
+					Annotations(map[string]string{
+						workloadslicing.EnabledAnnotationKey: workloadslicing.EnabledAnnotationValue,
+						kueue.WorkloadSliceNameAnnotation:    "job-test-job-3991b",
+					}).
+					Obj(),
+			},
+		},
 		"propagate partial preemption annotations to workload": {
 			featureGates: map[featuregate.Feature]bool{features.ElasticJobsViaWorkloadSlices: false},
 			req:          baseReq,
@@ -387,6 +420,60 @@ func TestReconcileGenericJob(t *testing.T) {
 			},
 			wantWorkloads: []kueue.Workload{
 				*baseWl.Clone().Name("job-test-job-1").ResourceVersion("2").Obj(),
+			},
+		},
+		"update workload to match job adds the partial scale-up strategy annotation": {
+			featureGates: map[featuregate.Feature]bool{
+				features.ElasticJobsViaWorkloadSlicesWithPartialReplicaScaleUp: true,
+			},
+			req:     baseReq,
+			job:     elasticJob.DeepCopy(),
+			podSets: basePodSets,
+			objs: []client.Object{
+				baseWl.Clone().Name("job-test-job-1").
+					Annotations(map[string]string{
+						workloadslicing.EnabledAnnotationKey: workloadslicing.EnabledAnnotationValue,
+						kueue.WorkloadSliceNameAnnotation:    "job-test-job-1",
+					}).
+					PodSets(*utiltestingapi.MakePodSet("old", 2).Obj()).
+					Obj(),
+			},
+			wantWorkloads: []kueue.Workload{
+				*baseWl.Clone().Name("job-test-job-1").ResourceVersion("2").
+					Annotations(map[string]string{
+						workloadslicing.EnabledAnnotationKey:                  workloadslicing.EnabledAnnotationValue,
+						kueue.WorkloadSliceNameAnnotation:                     "job-test-job-1",
+						kueueconstants.ElasticJobScaleUpStrategyAnnotationKey: kueueconstants.ElasticJobScaleUpStrategyPartial,
+					}).
+					Obj(),
+			},
+		},
+		"update workload to match job removes the partial scale-up strategy annotation after a switch to atomic": {
+			featureGates: map[featuregate.Feature]bool{
+				features.ElasticJobsViaWorkloadSlicesWithPartialReplicaScaleUp: true,
+			},
+			req: baseReq,
+			job: elasticJob.Clone().
+				SetAnnotation(kueueconstants.ElasticJobScaleUpStrategyAnnotationKey, kueueconstants.ElasticJobScaleUpStrategyAtomic).
+				Obj(),
+			podSets: basePodSets,
+			objs: []client.Object{
+				baseWl.Clone().Name("job-test-job-1").
+					Annotations(map[string]string{
+						workloadslicing.EnabledAnnotationKey:                  workloadslicing.EnabledAnnotationValue,
+						kueue.WorkloadSliceNameAnnotation:                     "job-test-job-1",
+						kueueconstants.ElasticJobScaleUpStrategyAnnotationKey: kueueconstants.ElasticJobScaleUpStrategyPartial,
+					}).
+					PodSets(*utiltestingapi.MakePodSet("old", 2).Obj()).
+					Obj(),
+			},
+			wantWorkloads: []kueue.Workload{
+				*baseWl.Clone().Name("job-test-job-1").ResourceVersion("2").
+					Annotations(map[string]string{
+						workloadslicing.EnabledAnnotationKey: workloadslicing.EnabledAnnotationValue,
+						kueue.WorkloadSliceNameAnnotation:    "job-test-job-1",
+					}).
+					Obj(),
 			},
 		},
 		"update workload to match job preserves active=true": {
@@ -1800,6 +1887,20 @@ func TestEquivalentToWorkload(t *testing.T) {
 	stoppingRuntimeClassJob.Spec.Suspend = new(true)
 	stoppingRuntimeClassJob.Status.Active = 1
 
+	elasticJob := (*job.Job)(testingjob.MakeJob(testJobName, testNS).
+		UID(testJobUID).
+		SetAnnotation(workloadslicing.EnabledAnnotationKey, workloadslicing.EnabledAnnotationValue).
+		Obj())
+
+	elasticMinCountWl := utiltestingapi.MakeWorkload("owned-elastic-min-count", testNS).
+		Annotation(workloadslicing.EnabledAnnotationKey, workloadslicing.EnabledAnnotationValue).
+		PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 1).
+			PodSpec(baseJob().Spec.Template.Spec).
+			PodIndexLabel(new(batchv1.JobCompletionIndexAnnotation)).
+			SetMinimumCount(1).
+			Obj()).
+		ControllerReference(testGVK, testJobName, testJobUID)
+
 	testCases := map[string]struct {
 		featureGates map[featuregate.Feature]bool
 		job          GenericJob
@@ -1914,6 +2015,49 @@ func TestEquivalentToWorkload(t *testing.T) {
 				PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 2).
 					PodSpec(baseJob().Spec.Template.Spec).
 					PodIndexLabel(new(batchv1.JobCompletionIndexAnnotation)).
+					Obj()).
+				ControllerReference(testGVK, testJobName, testJobUID).
+				Obj(),
+			want: false,
+		},
+		"elastic workload with a minCount written before the upgrade matches": {
+			featureGates: map[featuregate.Feature]bool{
+				features.ElasticJobsViaWorkloadSlices:                          true,
+				features.ElasticJobsViaWorkloadSlicesWithPartialReplicaScaleUp: true,
+			},
+			job:  elasticJob,
+			wl:   elasticMinCountWl.Clone().Obj(),
+			want: true,
+		},
+		"non-elastic job does not match elastic workload with a minCount": {
+			featureGates: map[featuregate.Feature]bool{
+				features.ElasticJobsViaWorkloadSlices:                          true,
+				features.ElasticJobsViaWorkloadSlicesWithPartialReplicaScaleUp: true,
+			},
+			job:  baseJob(),
+			wl:   elasticMinCountWl.Clone().Obj(),
+			want: false,
+		},
+		"elastic workload with a minCount does not match when partial scale-up is disabled": {
+			featureGates: map[featuregate.Feature]bool{
+				features.ElasticJobsViaWorkloadSlices:                          true,
+				features.ElasticJobsViaWorkloadSlicesWithPartialReplicaScaleUp: false,
+			},
+			job:  elasticJob,
+			wl:   elasticMinCountWl.Clone().Obj(),
+			want: false,
+		},
+		"non-elastic workload with a minCount the job does not set does not match": {
+			featureGates: map[featuregate.Feature]bool{
+				features.ElasticJobsViaWorkloadSlices:                          true,
+				features.ElasticJobsViaWorkloadSlicesWithPartialReplicaScaleUp: true,
+			},
+			job: elasticJob,
+			wl: utiltestingapi.MakeWorkload("owned-min-count", testNS).
+				PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 1).
+					PodSpec(baseJob().Spec.Template.Spec).
+					PodIndexLabel(new(batchv1.JobCompletionIndexAnnotation)).
+					SetMinimumCount(1).
 					Obj()).
 				ControllerReference(testGVK, testJobName, testJobUID).
 				Obj(),

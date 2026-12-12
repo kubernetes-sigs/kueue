@@ -134,6 +134,8 @@ func ValidateWorkload(obj, oldObj *kueue.Workload) field.ErrorList {
 
 	// KEP-12100: elastic partial scale-up allows elastic Workloads to use minCount podSets,
 	// so both checks below are skipped for them.
+	//
+	// TODO(#20996): remove in v0.24 with the elastic branch of workload.MinCountsUsable.
 	elasticPartialScaleUp := features.Enabled(features.ElasticJobsViaWorkloadSlicesWithPartialReplicaScaleUp) &&
 		workloadslicing.Enabled(obj)
 
@@ -467,7 +469,9 @@ func ValidateWorkloadUpdate(newObj, oldObj *kueue.Workload) field.ErrorList {
 	allErrs = append(allErrs, ValidateWorkload(newObj, oldObj)...)
 
 	if workload.HasQuotaReservation(oldObj) {
-		allowMinCountReduction := workload.CanReduceMinCountOnScaleDown(oldObj) && workload.IsElasticWorkload(newObj)
+		// TODO(#20996): remove in v0.24 together with the minCount cap in workload.ApplyPodSetCounts.
+		allowMinCountReduction := features.Enabled(features.ElasticJobsViaWorkloadSlicesWithPartialReplicaScaleUp) &&
+			workload.IsElasticWorkload(oldObj) && workload.IsElasticWorkload(newObj)
 		allErrs = append(allErrs, validateImmutablePodSets(newObj.Spec.PodSets, oldObj.Spec.PodSets, specPath.Child("podSets"), allowMinCountReduction)...)
 	}
 	if workload.HasQuotaReservation(newObj) && workload.HasQuotaReservation(oldObj) {
