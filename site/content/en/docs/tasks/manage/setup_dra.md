@@ -128,7 +128,9 @@ device classes under `firstAvailable`. Complete the
 [ResourceClaimTemplate path](#set-up-the-resourceclaimtemplate-path) first.
 Every alternative of a request must use `ExactCount`, ask for the same `count`,
 and map to one logical resource that has no `counter` or `capacity` source.
-Kueue charges that count once per request.
+Kueue charges that count once per request. To charge alternatives by consumable
+capacity instead, see
+[Charge `firstAvailable` requests by capacity](#charge-firstavailable-requests-by-capacity).
 
 ### 1. Verify the DeviceClasses
 
@@ -507,6 +509,43 @@ If the Kubernetes `DRAFractionalCapacityRange` feature gate is enabled,
 kube-scheduler aligns a fractional `ValidRange` in milli units, while Kueue
 rounds `Min` and `Step` to whole units first. The quota Kueue charges can then
 be higher or lower than what the device consumes.
+
+### Charge `firstAvailable` requests by capacity
+
+{{< feature-state state="alpha" for_version="v0.22" >}}
+
+Use this when your users' `firstAvailable` alternatives name DeviceClasses of
+devices that allow multiple allocations, and you want to charge the consumed
+capacity rather than whole devices. Map every alternative's DeviceClass in one
+capacity mapping, and enable the feature gate:
+
+```yaml
+apiVersion: config.kueue.x-k8s.io/v1beta2
+kind: Configuration
+featureGates:
+  KueueDRAIntegrationPrioritizedListCapacity: true
+resources:
+  deviceClassMappings:
+  - name: netint.com/pixel
+    deviceClassNames:
+    - quadra.netint.com
+    - logan.netint.com
+    sources:
+    - capacity:
+        name: pixel
+        driver: netint.com
+        deviceSelector:
+          cel:
+            expression: "true"
+```
+
+Kueue charges each alternative as it charges an `exactly` request, rounded to
+the `RequestPolicy` of its devices, and skips an alternative that no device can
+serve. When every other alternative is charged the same capacity, Kueue charges
+that capacity once. Otherwise the Workload is rejected, because the charge would
+depend on which alternative kube-scheduler picks. The feature gate requires
+`KueueDRAIntegrationPrioritizedList` and `KueueDRAIntegrationConsumableCapacity`,
+which are enabled by default.
 
 ### Troubleshooting capacity-based quota
 

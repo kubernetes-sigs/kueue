@@ -86,6 +86,13 @@ Kueue charges this one-Pod Job `example.com/gpu: 1`, whichever alternative the
 kube-scheduler
 [allocates](https://kubernetes.io/docs/concepts/resource-management/dynamic-resource-allocation/dra-api/).
 
+If your administrator has set up
+[capacity-based quota for `firstAvailable` requests](/docs/tasks/manage/setup_dra/#charge-firstavailable-requests-by-capacity),
+the alternatives can set `capacity.requests` and differ in `count`. Kueue
+charges the request only when every alternative is charged the same total
+capacity, after rounding to its devices' `RequestPolicy` and multiplying by its
+`count`.
+
 ### Using extended resources
 
 Use this approach when a `DeviceClass` with `spec.extendedResourceName` exists
@@ -273,6 +280,23 @@ class is missing from the cluster, and `deviceClassName: Not found` alone means
 the class is not in the mapping. Name a mapped class that exists, or ask your
 administrator to create the class, or to enable the gate or map the class and
 restart the controller. Kueue admits the workload when the class is created.
+`every alternative must be charged the same capacity` means that the
+alternatives' total charges differ; make each alternative's capacity request,
+rounded to its `RequestPolicy` and multiplied by its `count`, add up to the same
+amount.
+`the capacity source "<name>" covers 1 of the 2 devices this alternative can be
+allocated` means that some devices can serve that alternative but the
+administrator's capacity source does not select them; ask your administrator to
+widen the source's `deviceSelector`. `no capacity source of its mapping covers
+that driver` means the same for a device of another driver; ask your
+administrator to add a capacity source for that driver, or narrow the
+alternative's selectors to the devices you want.
+`rounds the request differently with and without the DRAFractionalCapacityRange
+feature gate` means that a device's `RequestPolicy` has fractional values and
+Kueue cannot tell how kube-scheduler rounds your request; ask your administrator
+to publish a `RequestPolicy` with whole-unit values.
+`the request rounded to the RequestPolicy cannot be represented` means that your
+capacity request is too large for the device's `RequestPolicy`; ask for less.
 `insufficient matching devices for CEL selectors in every firstAvailable
 alternative` means that no alternative's selectors match enough devices in the
 cluster. Kueue retries with backoff, so the workload is admitted once your

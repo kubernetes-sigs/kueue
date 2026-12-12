@@ -560,8 +560,10 @@ The following limitations apply:
   alternative on a mapping with a `counter` or `capacity` source. An
   alternative that sets `capacity` on the subrequest is charged its declared
   count like any other, so Pods that share one device that allows multiple
-  allocations are each charged a whole device. Capacity sources, which charge
-  the shared amount, are not supported for `firstAvailable`. When every
+  allocations are each charged a whole device. With
+  `KueueDRAIntegrationPrioritizedListCapacity` enabled, alternatives on a
+  mapping with a `capacity` source are accepted and charged the shared amount,
+  when every alternative is charged the same capacity. When every
   alternative has a CEL selector, Kueue keeps the Workload pending until one
   alternative's selectors match enough devices in the cluster, as for an
   `exactly` request, and retries the check with backoff. Beyond that, without
