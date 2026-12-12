@@ -2665,10 +2665,15 @@ func (r *JobReconciler) handleJobWithNoWorkload(ctx context.Context, job Generic
 		}
 	}
 
-	// Wait until there are no active pods, unless this is a workload-slice job.
-	// For workload-slice enabled jobs, we allow the job to remain "Active" to accommodate
-	// the scale-up case, where the new workload slice replaces the old workload slice.
-	if job.IsActive() && !WorkloadSliceEnabled(job) {
+	// Wait until there are no active pods. An elastic scale-up is the exception:
+	// the admitted slice still owns the running pods, and the next slice is
+	// created beside it. When that slice is gone, the new Workload waits so it
+	// is not admitted while the old pods are still terminating.
+	scaleUp, err := elasticScaleUpInProgress(ctx, r.client, job)
+	if err != nil {
+		return err
+	}
+	if job.IsActive() && !scaleUp {
 		log.V(3).Info("Job is suspended but still has active pods, waiting")
 		return nil
 	}
@@ -2688,6 +2693,26 @@ func (r *JobReconciler) handleJobWithNoWorkload(ctx context.Context, job Generic
 	}
 	_, err = workload.Create(ctx, r.client, r.record, object, job.GVK().Kind, wl, RecordLocalQueueMetrics(r.queues, wl), r.customLabels, r.RoleTracker())
 	return err
+}
+
+// elasticScaleUpInProgress reports whether job is an elastic job that still
+// has an admitted slice. That slice owns the running pods during scale-up.
+func elasticScaleUpInProgress(ctx context.Context, c client.Client, job GenericJob) (bool, error) {
+	if !WorkloadSliceEnabled(job) || !job.IsActive() {
+		return false, nil
+	}
+	object := job.Object()
+	workloads := &kueue.WorkloadList{}
+	if err := c.List(ctx, workloads, client.InNamespace(object.GetNamespace()), OwnerReferenceIndexFieldMatcher(job.GVK(), object.GetName())); err != nil {
+		return false, fmt.Errorf("listing workloads for an active elastic job: %w", err)
+	}
+	for i := range workloads.Items {
+		wl := &workloads.Items[i]
+		if workload.IsAdmitted(wl) && !workload.IsFinished(wl) {
+			return true, nil
+		}
+	}
+	return false, nil
 }
 
 // admittedReplacementOfPrebuiltSlice returns the admitted, unfinished slice
