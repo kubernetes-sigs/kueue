@@ -225,6 +225,12 @@ func (r *nodeReconciler) Update(e event.TypedUpdateEvent[*corev1.Node]) bool {
 	if !features.Enabled(features.TASFailedNodeReplacement) {
 		return false
 	}
+	oldHostname := utiltas.NodeHostname(e.ObjectOld)
+	newHostname := utiltas.NodeHostname(e.ObjectNew)
+	if oldHostname != newHostname {
+		r.logger().V(4).Info("Node hostname changed, triggering reconcile", "node", klog.KObj(e.ObjectNew), "previousHostname", oldHostname, "hostname", newHostname)
+		return true
+	}
 	newReady := utiltas.IsNodeStatusConditionTrue(e.ObjectNew.Status.Conditions, corev1.NodeReady)
 	oldReady := utiltas.IsNodeStatusConditionTrue(e.ObjectOld.Status.Conditions, corev1.NodeReady)
 	if oldReady != newReady {
@@ -290,9 +296,7 @@ func (r *nodeReconciler) SetupWithManager(mgr ctrl.Manager, cfg *config.Configur
 		WatchesRawSource(source.TypedKind(
 			mgr.GetCache(),
 			&corev1.Node{},
-			handler.TypedEnqueueRequestsFromMapFunc(func(_ context.Context, node *corev1.Node) []reconcile.Request {
-				return []reconcile.Request{{Name: utiltas.NodeHostname(node)}}
-			}),
+			nodeHostnameEventHandler(),
 			r,
 		)).
 		Watches(&corev1.Pod{}, podHandler).
@@ -302,6 +306,12 @@ func (r *nodeReconciler) SetupWithManager(mgr ctrl.Manager, cfg *config.Configur
 			LogConstructor:          roletracker.NewLogConstructor(r.roleTracker, "tas-node-reconciler"),
 		}).
 		Complete(core.WithLeadingManager(mgr, r, &corev1.Node{}, cfg))
+}
+
+func nodeHostnameEventHandler() handler.TypedEventHandler[*corev1.Node, reconcile.Request] {
+	return handler.TypedEnqueueRequestsFromMapFunc(func(_ context.Context, node *corev1.Node) []reconcile.Request {
+		return []reconcile.Request{{Name: utiltas.NodeHostname(node)}}
+	})
 }
 
 // / listPodsAssignedByNodeSelector returns a map of pods that are assigned to this node via nodeSelector, grouped by workload.
