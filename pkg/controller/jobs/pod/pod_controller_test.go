@@ -62,6 +62,7 @@ import (
 	"sigs.k8s.io/kueue/pkg/resources"
 	utilpod "sigs.k8s.io/kueue/pkg/util/pod"
 	"sigs.k8s.io/kueue/pkg/util/roletracker"
+	utiltas "sigs.k8s.io/kueue/pkg/util/tas"
 	utiltesting "sigs.k8s.io/kueue/pkg/util/testing"
 	testingmetrics "sigs.k8s.io/kueue/pkg/util/testing/metrics"
 	utiltestingapi "sigs.k8s.io/kueue/pkg/util/testing/v1beta2"
@@ -408,6 +409,15 @@ func TestRun(t *testing.T) {
 			KueueSchedulingGate().
 			Obj()
 	}
+	roleB := "role-b"
+	gatedRoleBPod := func(name string) corev1.Pod {
+		return *testingpod.MakePod(name, metav1.NamespaceDefault).
+			Image("", nil).
+			Request(corev1.ResourceCPU, "1").
+			RoleHash(roleB).
+			KueueSchedulingGate().
+			Obj()
+	}
 	ungatedGroupPod := func(name, cpu string) corev1.Pod {
 		return *testingpod.MakePod(name, metav1.NamespaceDefault).
 			Image("", nil).
@@ -516,6 +526,28 @@ func TestRun(t *testing.T) {
 		PodOverhead(corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("500m")}).
 		Obj()
 	verifyRoleRequests := map[featuregate.Feature]bool{features.PodIntegrationVerifyRoleRequests: true}
+	runInfoTopology := []podset.PodSetInfo{{
+		Name:            kueue.DefaultPodSetName,
+		SchedulingGates: []corev1.PodSchedulingGate{{Name: kueue.TopologySchedulingGate}},
+	}}
+	runInfoTopologyRoleA := []podset.PodSetInfo{{
+		Name:            kueue.NewPodSetReference(roleA),
+		SchedulingGates: []corev1.PodSchedulingGate{{Name: kueue.TopologySchedulingGate}},
+	}}
+	singlePod := testingpod.MakePod("p1", metav1.NamespaceDefault).
+		Image("", nil).
+		Request(corev1.ResourceCPU, "1")
+	wlSinglePodOnX1 := utiltestingapi.MakeWorkload("wl", metav1.NamespaceDefault).
+		PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 1).
+			Request(corev1.ResourceCPU, "1").
+			Obj()).
+		Admission(utiltestingapi.MakeAdmission("cq").
+			PodSets(utiltestingapi.MakePodSetAssignment(kueue.DefaultPodSetName).
+				TopologyAssignment(utiltestingapi.MakeTopologyAssignment([]string{corev1.LabelHostname}).
+					Domain(utiltas.TopologyDomainAssignment{Values: []string{"x1"}, Count: 1}).
+					Obj()).
+				Obj()).
+			Obj())
 
 	testCases := map[string]struct {
 		initObjects  []client.Object
@@ -528,6 +560,142 @@ func TestRun(t *testing.T) {
 		wantPods     []corev1.Pod
 		wantEvents   []utiltesting.EventRecord
 	}{
+		"single pod without the topology gate is placed on its assigned domain": {
+			wl:       wlSinglePodOnX1.Clone().Obj(),
+			pods:     []corev1.Pod{*singlePod.Clone().KueueSchedulingGate().Obj()},
+			runInfo:  runInfoTopology,
+			wantPods: []corev1.Pod{*singlePod.Clone().NodeSelector(corev1.LabelHostname, "x1").Obj()},
+			wantEvents: []utiltesting.EventRecord{
+				{Key: types.NamespacedName{Name: "p1", Namespace: metav1.NamespaceDefault}, EventType: corev1.EventTypeNormal, Reason: jobframework.ReasonStarted},
+			},
+		},
+		"single pod without the topology gate keeps a matching node selector from an admission check": {
+			wl:   wlSinglePodOnX1.Clone().Obj(),
+			pods: []corev1.Pod{*singlePod.Clone().KueueSchedulingGate().Obj()},
+			runInfo: []podset.PodSetInfo{{
+				Name:            kueue.DefaultPodSetName,
+				NodeSelector:    map[string]string{corev1.LabelHostname: "x1", "example.com/zone": "a"},
+				SchedulingGates: []corev1.PodSchedulingGate{{Name: kueue.TopologySchedulingGate}},
+			}},
+			wantPods: []corev1.Pod{*singlePod.Clone().
+				NodeSelector(corev1.LabelHostname, "x1").
+				NodeSelector("example.com/zone", "a").
+				Obj()},
+			wantEvents: []utiltesting.EventRecord{
+				{Key: types.NamespacedName{Name: "p1", Namespace: metav1.NamespaceDefault}, EventType: corev1.EventTypeNormal, Reason: jobframework.ReasonStarted},
+			},
+		},
+		"single pod without the topology gate stays gated when an admission check picked another node": {
+			wl:   wlSinglePodOnX1.Clone().Obj(),
+			pods: []corev1.Pod{*singlePod.Clone().KueueSchedulingGate().Obj()},
+			runInfo: []podset.PodSetInfo{{
+				Name:            kueue.DefaultPodSetName,
+				NodeSelector:    map[string]string{corev1.LabelHostname: "x2"},
+				SchedulingGates: []corev1.PodSchedulingGate{{Name: kueue.TopologySchedulingGate}},
+			}},
+			wantErr:  podset.ErrInvalidPodSetUpdate,
+			wantPods: []corev1.Pod{*singlePod.Clone().KueueSchedulingGate().Obj()},
+		},
+		"single pod with the topology gate keeps it for the topology ungater": {
+			wl:       wlSinglePodOnX1.Clone().Obj(),
+			pods:     []corev1.Pod{*singlePod.Clone().KueueSchedulingGate().TopologySchedulingGate().Obj()},
+			runInfo:  runInfoTopology,
+			wantPods: []corev1.Pod{*singlePod.Clone().TopologySchedulingGate().Obj()},
+			wantEvents: []utiltesting.EventRecord{
+				{Key: types.NamespacedName{Name: "p1", Namespace: metav1.NamespaceDefault}, EventType: corev1.EventTypeNormal, Reason: jobframework.ReasonStarted},
+			},
+		},
+		"group pods without the topology gate are placed on their single assigned domain": {
+			wl: utiltestingapi.MakeWorkload("wl", metav1.NamespaceDefault).
+				PodSets(*utiltestingapi.MakePodSet(kueue.NewPodSetReference(roleA), 2).
+					Request(corev1.ResourceCPU, "1").
+					Obj()).
+				Admission(utiltestingapi.MakeAdmission("cq").
+					PodSets(utiltestingapi.MakePodSetAssignment(kueue.NewPodSetReference(roleA)).
+						TopologyAssignment(utiltestingapi.MakeTopologyAssignment([]string{corev1.LabelHostname}).
+							Domain(utiltas.TopologyDomainAssignment{Values: []string{"x1"}, Count: 2}).
+							Obj()).
+						Obj()).
+					Obj()).
+				Obj(),
+			pods:    []corev1.Pod{gatedGroupPod("p1", "1"), gatedGroupPod("p2", "1")},
+			runInfo: runInfoTopologyRoleA,
+			isGroup: true,
+			wantPods: []corev1.Pod{
+				*testingpod.MakePod("p1", metav1.NamespaceDefault).
+					Image("", nil).
+					Request(corev1.ResourceCPU, "1").
+					RoleHash(roleA).
+					NodeSelector(corev1.LabelHostname, "x1").
+					Obj(),
+				*testingpod.MakePod("p2", metav1.NamespaceDefault).
+					Image("", nil).
+					Request(corev1.ResourceCPU, "1").
+					RoleHash(roleA).
+					NodeSelector(corev1.LabelHostname, "x1").
+					Obj(),
+			},
+			wantEvents: []utiltesting.EventRecord{
+				{Key: types.NamespacedName{Name: "p1", Namespace: metav1.NamespaceDefault}, EventType: corev1.EventTypeNormal, Reason: jobframework.ReasonStarted},
+				{Key: types.NamespacedName{Name: "p2", Namespace: metav1.NamespaceDefault}, EventType: corev1.EventTypeNormal, Reason: jobframework.ReasonStarted},
+			},
+		},
+		"group pods without the topology gate stay gated when assigned to several domains": {
+			wl: utiltestingapi.MakeWorkload("wl", metav1.NamespaceDefault).
+				PodSets(*utiltestingapi.MakePodSet(kueue.NewPodSetReference(roleA), 2).
+					Request(corev1.ResourceCPU, "1").
+					Obj()).
+				Admission(utiltestingapi.MakeAdmission("cq").
+					PodSets(utiltestingapi.MakePodSetAssignment(kueue.NewPodSetReference(roleA)).
+						TopologyAssignment(utiltestingapi.MakeTopologyAssignment([]string{corev1.LabelHostname}).
+							Domains(
+								utiltas.TopologyDomainAssignment{Values: []string{"x1"}, Count: 1},
+								utiltas.TopologyDomainAssignment{Values: []string{"x2"}, Count: 1},
+							).
+							Obj()).
+						Obj()).
+					Obj()).
+				Obj(),
+			pods:     []corev1.Pod{gatedGroupPod("p1", "1"), gatedGroupPod("p2", "1")},
+			runInfo:  runInfoTopologyRoleA,
+			isGroup:  true,
+			wantErr:  errPodWithoutTopologyGate,
+			wantPods: []corev1.Pod{gatedGroupPod("p1", "1"), gatedGroupPod("p2", "1")},
+		},
+		"group pods without the topology gate stay gated for every role when one role conflicts with an admission check": {
+			wl: utiltestingapi.MakeWorkload("wl", metav1.NamespaceDefault).
+				PodSets(
+					*utiltestingapi.MakePodSet(kueue.NewPodSetReference(roleA), 1).Request(corev1.ResourceCPU, "1").Obj(),
+					*utiltestingapi.MakePodSet(kueue.NewPodSetReference(roleB), 1).Request(corev1.ResourceCPU, "1").Obj(),
+				).
+				Admission(utiltestingapi.MakeAdmission("cq").
+					PodSets(
+						utiltestingapi.MakePodSetAssignment(kueue.NewPodSetReference(roleA)).
+							TopologyAssignment(utiltestingapi.MakeTopologyAssignment([]string{corev1.LabelHostname}).
+								Domain(utiltas.TopologyDomainAssignment{Values: []string{"x1"}, Count: 1}).
+								Obj()).
+							Obj(),
+						utiltestingapi.MakePodSetAssignment(kueue.NewPodSetReference(roleB)).
+							TopologyAssignment(utiltestingapi.MakeTopologyAssignment([]string{corev1.LabelHostname}).
+								Domain(utiltas.TopologyDomainAssignment{Values: []string{"x2"}, Count: 1}).
+								Obj()).
+							Obj(),
+					).
+					Obj()).
+				Obj(),
+			pods: []corev1.Pod{gatedGroupPod("p1", "1"), gatedRoleBPod("p2")},
+			runInfo: []podset.PodSetInfo{
+				runInfoTopologyRoleA[0],
+				{
+					Name:            kueue.NewPodSetReference(roleB),
+					NodeSelector:    map[string]string{corev1.LabelHostname: "x3"},
+					SchedulingGates: []corev1.PodSchedulingGate{{Name: kueue.TopologySchedulingGate}},
+				},
+			},
+			isGroup:  true,
+			wantErr:  podset.ErrInvalidPodSetUpdate,
+			wantPods: []corev1.Pod{gatedGroupPod("p1", "1"), gatedRoleBPod("p2")},
+		},
 		"pod set info > 1 for the single pod": {
 			wl:       utiltestingapi.MakeWorkload("wl", metav1.NamespaceDefault).Obj(),
 			pods:     []corev1.Pod{*testingpod.MakePod("test-pod", metav1.NamespaceDefault).Obj()},

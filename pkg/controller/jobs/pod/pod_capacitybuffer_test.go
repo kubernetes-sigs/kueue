@@ -44,7 +44,7 @@ func TestPrepareCapacityBufferGate(t *testing.T) {
 	}
 	for name, tc := range cases {
 		t.Run(name, func(t *testing.T) {
-			if err := prepare(logr.Discard(), tc.pod, info); err != nil {
+			if err := prepare(logr.Discard(), tc.pod, info, nil); err != nil {
 				t.Fatalf("prepare() error: %v", err)
 			}
 			if diff := cmp.Diff(tc.wantGates, tc.pod.Spec.SchedulingGates); diff != "" {

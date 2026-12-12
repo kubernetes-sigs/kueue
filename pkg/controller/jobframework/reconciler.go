@@ -2084,6 +2084,9 @@ func EquivalentToWorkload(ctx context.Context, c client.Client, job GenericJob, 
 	if !features.Enabled(features.TopologyAwareScheduling) || admittedWithoutTAS(wl) {
 		opts = append(opts, equality.WithIgnoreTopologyRequest())
 	}
+	if admittedByTASWithoutTopologyRequest(wl) {
+		opts = append(opts, equality.WithIgnoreTopologyIndexLabels())
+	}
 	if optJob, ok := job.(JobWithCustomEquivalenceOptions); ok {
 		opts = append(opts, optJob.CustomEquivalenceOptions(ctx, c, wl)...)
 	}
@@ -2107,6 +2110,21 @@ func EquivalentToWorkload(ctx context.Context, c client.Client, job GenericJob, 
 // did not affect where its Pods run, so a mismatch must not stop the job.
 func admittedWithoutTAS(wl *kueue.Workload) bool {
 	return workload.IsAdmitted(wl) && !workload.IsAdmittedByTAS(wl)
+}
+
+// admittedByTASWithoutTopologyRequest reports whether wl was admitted with TAS
+// but has no topology request, for example because it was created while the
+// TopologyAwareScheduling gate was disabled, so it lacks its job's index labels.
+func admittedByTASWithoutTopologyRequest(wl *kueue.Workload) bool {
+	if !workload.IsAdmittedByTAS(wl) {
+		return false
+	}
+	for i := range wl.Spec.PodSets {
+		if wl.Spec.PodSets[i].TopologyRequest != nil {
+			return false
+		}
+	}
+	return true
 }
 
 func (r *JobReconciler) updateWorkloadToMatchJob(ctx context.Context, job GenericJob, object client.Object, wl *kueue.Workload) (*kueue.Workload, error) {
