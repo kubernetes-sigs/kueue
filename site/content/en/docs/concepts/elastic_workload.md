@@ -83,6 +83,33 @@ metadata:
 An optional `kueue.x-k8s.io/elastic-job-scale-up-strategy` annotation selects how scale-up is admitted: `"atomic"` (default when unset) or `"partial"`.
 The admission webhook validates this annotation only when the `ElasticJobsViaWorkloadSlicesWithPartialReplicaScaleUp` feature gate is enabled. When that gate is off, the annotation is allowed and ignored. When the gate is on, the webhook rejects the annotation unless `kueue.x-k8s.io/elastic-job` is `"true"`, the `ElasticJobsViaWorkloadSlices` feature gate is enabled, and the value is exactly `"atomic"` or `"partial"`.
 
+Since v0.22, with the `partial` strategy, the optional `kueue.x-k8s.io/partial-scale-up-podset-min-start-count` annotation sets the fewest Pods of a PodSet that Kueue may start the job with.
+Set it on the pod template of each PodSet that may start with fewer Pods.
+Without the annotation, the first admission and the readmission after eviction are all-or-nothing.
+During scale-up, while a previous slice is admitted or holds quota as a replacement slice, each PodSet's floor is that slice's granted count.
+If the first slice only holds quota and is not admitted yet, the floor is the lower of its granted count and the annotation value.
+A value higher than the PodSet count is capped at the PodSet count, so that PodSet starts all-or-nothing.
+A value of 0 lets Kueue admit the Workload with no Pods of that PodSet.
+After a start with 0 Pods of a PodSet, growth of that PodSet stays on the initial ResourceFlavor unless the `ElasticJobsViaWorkloadSlicesFlavorChangeFromZero` feature gate, disabled by default, is enabled.
+
+The admission webhook validates the `kueue.x-k8s.io/partial-scale-up-podset-min-start-count` annotation only when the `ElasticJobsViaWorkloadSlicesWithPartialReplicaScaleUp` feature gate is enabled. When that gate is off, the annotation is allowed and ignored.
+When the gate is on, the webhook rejects a value that is not a non-negative 32-bit integer, and rejects the annotation on these pod templates:
+
+* the Ray head;
+* a Ray worker group with `numOfHosts > 1`;
+* the RayJob submitter when `submissionMode` is `K8sJobMode`;
+* the Spark driver;
+* the Spark executors when dynamic allocation is disabled.
+
+The webhook does not compare the value with the PodSet count, and does not require `kueue.x-k8s.io/elastic-job: "true"` or the `partial` strategy.
+On a job without the `partial` strategy, Kueue ignores a valid annotation.
+
+The annotation is mutable.
+A change to the annotation, or to `kueue.x-k8s.io/elastic-job-scale-up-strategy`, applies to the Workload slices that Kueue creates afterwards, for example at the next scale-up.
+By itself, the change does not update an existing Workload slice, and annotation-only edits do not trigger a rebuild.
+If Kueue rebuilds a pending Workload of a suspended job after a PodSet change, the rebuilt Workload picks up the new value.
+When Kueue stops a job, it keeps the job's current value or absence of the annotation.
+
 ## Limitations
 
 * Currently available only for the following workloads: 
